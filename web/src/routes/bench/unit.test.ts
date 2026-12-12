@@ -1,15 +1,16 @@
 // Pure unit tests for bench charts, heat ramp, leaderboard, loops, readings, sentence invariants, words, and error analysis.
+import { rampFlip } from '$lib/charts/rampInk';
+import { themeIds, themes } from '$lib/design/tokens';
 import { describe, expect, it } from 'vitest';
 import { catalog } from '$lib/api/mock/benchCatalog';
 import { MockApi } from '$lib/api/mock/index';
 import type { Bench, BenchAxisScore, BenchCalibrationBin, BenchCatalog, BenchEntry, BenchGeneration, BenchLabelPoint, BenchLoop, BenchResult } from '$lib/api/types';
 import { scoreTotal } from '$lib/bench/score';
 import { metric } from '$lib/format';
-import rawTokens from '../../../../design/tokens.json?raw';
 import {
   along, assignSlots, bandEntry, bestAsPrinted, boardOrder, byWorstKept, classRows, compareIds, comparePath,
   compareReason, compareShown, conditionRows, diffAsPrinted, dotDomain, generationDomain, generationPoints,
-  heatLabelHigh, heatShare, intervalDomain, intervalScale, keepSelection, labelCurves, labelTradeoff, overlaps,
+  heatShare, intervalDomain, intervalScale, keepSelection, labelCurves, labelTradeoff, overlaps,
   ranks, reliabilityPoints, reliabilityStrip, scaleTicks, severityDomain, severityPoints, stale, TICK_GAP, toggleSelection,
 } from './charts';
 import { diagnoseImage, filterAndSortImages, summarizeGalleryErrors } from './entry/errorExport';
@@ -22,7 +23,6 @@ import {
   shareApart, sharesNote, shortFingerprint, sourceKind, teacherEligibility, unreviewedText,
 } from './words';
 
-const tokens = JSON.parse(rawTokens);
 const pt = (confidence: number, precision: number | null, recall: number, labels: number): BenchLabelPoint => ({ confidence, precision, recall, labels });
 const bin = (lo: number, count: number, confidence: number | null, precision: number | null): BenchCalibrationBin => ({ lo, hi: lo + 0.1, count, confidence, precision });
 const entry = (o: Partial<BenchEntry> = {}) => makeEntryFixture({ name: 'x', ...o });
@@ -71,7 +71,8 @@ describe('charts, heat ramp, and leaderboard', () => {
     expect([shown.shown.map((x) => x.id), shown.missing]).toEqual([['a'], ['b', 'nope']]);
   });
 
-  it.each(['dark', 'light'] as const)('robustness heat ramp keeps >= 4.5:1 contrast and monotonic darkening (%s)', (theme) => {
+  it.each(themeIds)('robustness heat ramp keeps >= 4.5:1 contrast and monotonic intensity (%s)', (id) => {
+    const { mode: theme, color } = themes[id];
     const rgb = (h: string) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
     const lin = (c: number) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
     const gam = (c: number) => (c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055);
@@ -86,11 +87,12 @@ describe('charts, heat ramp, and leaderboard', () => {
     };
     const lum = (c: number[]) => { const [r, g, b0] = c.map(lin) as [number, number, number]; return 0.2126 * r + 0.7152 * g + 0.0722 * b0; };
     const contrast = (a: number[], b0: number[]) => (Math.max(lum(a), lum(b0)) + 0.05) / (Math.min(lum(a), lum(b0)) + 0.05);
-    const ink = toOklab(rgb(tokens.color[theme].text.primary)), panel = rgb(tokens.color[theme].bg.panel), base = toOklab(panel);
+    const ink = toOklab(rgb(color.text.primary)), panel = rgb(color.bg.panel), base = toOklab(panel);
     const cell = (kept: number) => { const t = heatShare(kept, theme); return fromOklab(ink.map((x, k) => x * t + base[k]! * (1 - t))); };
     const [lo, hi] = theme === 'dark' ? [[1, 1, 1], [0, 0, 0]] : [[0, 0, 0], [1, 1, 1]];
+    const cutoff = rampFlip(themes[id]);
     let worst = Infinity;
-    for (let i = 0; i <= 1000; i++) worst = Math.min(worst, contrast(heatLabelHigh(i / 1000, theme) ? hi! : lo!, cell(i / 1000)));
+    for (let i = 0; i <= 1000; i++) worst = Math.min(worst, contrast(heatShare(i / 1000, theme) > cutoff ? hi! : lo!, cell(i / 1000)));
     expect(worst).toBeGreaterThanOrEqual(4.5);
     expect(heatShare(1, theme)).toBe(0);
     expect(heatShare(0.9, theme)).toBeGreaterThan(heatShare(0.97, theme));
@@ -273,7 +275,7 @@ describe('readings, sentence printing invariants, and words', () => {
     const apart = (t: string) => /clearly (ahead|below)/.test(t) && !/not clearly/.test(t);
     expect([apart(intervalsVerdict([ia, ib])), apart(intervalsVerdict([{ name: 'p', map: 0.7, ci: [0.6204, 0.72] }, { name: 'q', map: 0.5, ci: [0.45, 0.6201] }])), intervalsVerdict([ia])]).toEqual([false, false, '']);
     expect(intervalsVerdict([ic, ia])).toMatch(/^a is clearly ahead/);
-    expect(intervalsVerdict([ia, ib, ic])).toMatch(/^Against a, .*b overlaps .*c is clearly below/);
+    expect(intervalsVerdict([ia, ib, ic])).toMatch(/^a has the highest comparable mAP50-95\. b overlaps .*c is clearly below/);
     expect(intervalsVerdict([ia, ib, { ...ia, name: 'd' }])).toMatch(/none is clearly different/);
 
     const caveats = compareCaveats([entry({ id: 'x', name: 'Claude', images: 48, conditions: false, scored: false, conditions_run: 0 }), entry({ id: 'y', name: 'mini', conditions_run: 12, missing_classes: ['c', 'd'] }), entry({ id: 'z', name: 'ext', conditions_run: 4 })], bench4).map((x) => x.text);

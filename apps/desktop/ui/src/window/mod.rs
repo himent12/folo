@@ -5,6 +5,8 @@
 //! every callback gets `(&mut Window, &mut App)`. Platform callbacks hold only a weak reference to the app
 //! and the window's handle, and lease the window for each call.
 
+#[cfg(windows)]
+pub(crate) mod accessibility;
 mod dispatch;
 mod draw;
 mod element_api;
@@ -378,6 +380,18 @@ impl Window {
         }
     }
 
+    /// Whether a native assistive client requested this window's control tree.
+    pub fn accessibility_requested(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.platform_window.accessibility().is_some_and(|bridge| bridge.listening())
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     /// Keeps drawing: the window is dirty again right after this frame (animations).
     pub fn request_animation_frame(&mut self) {
         self.animation_frame_requested = true;
@@ -615,6 +629,23 @@ fn wire_callbacks(pw: &dyn PlatformWindow, app: Weak<AppCell>, handle: AnyWindow
         }};
     }
     pw.on_request_frame(cb!((opts) => |w, cx| w.on_request_frame(opts, cx)));
+    #[cfg(windows)]
+    if let Some(bridge) = pw.accessibility() {
+        let app = app.clone();
+        bridge.on_request(move |request| {
+            // A nested message loop must never re-enter the app.
+            let Some(app) = app.upgrade() else { return false };
+            let Some(mut cx) = app.try_borrow_mut() else {
+                if matches!(request, accessibility::Request::Snapshot) {
+                    app.defer_accessibility_snapshot(handle);
+                }
+                return false;
+            };
+            cx.update(|cx| {
+                cx.update_window_id(handle, |_, w, cx| w.accessibility_request(request, cx)).is_ok()
+            })
+        });
+    }
     pw.on_input(cb!((ev) => ret |w, cx| w.dispatch_event(ev, cx); default Default::default()));
     pw.on_resize(cb!((sz, sc) => |w, cx| w.on_resize(sz, sc, cx)));
     pw.on_moved(cb!(() => |w, cx| w.on_moved(cx)));

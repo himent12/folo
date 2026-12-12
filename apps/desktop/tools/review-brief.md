@@ -21,11 +21,12 @@ scenario: 1920 × 1200 px = a 1280 × 800 logical window). `960x620/` has the de
 (960 × 620 logical); `1680x1050/` some at 1680 × 1050. Names: screen first, then modifiers after `+` (`+light` light
 theme, `+loading`, `+empty`, `+error` (server unreachable), `+hover` (a chart hover readout), `+filter`). `palette`,
 `new-run`, `stop-confirm`, `inspector`, `toast` are overlays; `kb-focus` shows keyboard focus on the New run button.
-The other focus shots (`run-live+charts-focus`, `run-done+sample-focus`, `run-live+log-focus`, `model+table-focus`,
+The other focus shots (`run-live+charts-focus`, `run-done+sample-focus`, `run-live+log-focus`, `model+pr-focus`, `model+table-focus`, `model+matrix-focus`,
 `playground+canvas-focus`) show keyboard focus on a control with its own keys and its key hint; `run-done+bottom` is
 the run page scrolled to its end (log and config), `model+bottom` the model page's (confusion matrix and Details). A focused control with its own keys names them in a
 strip under the page (the focus shots). `inspector+sample` is the inspector opened from a run's sample tile (that epoch's
-predictions over the dashed labels). **Open every PNG**, at full resolution where details matter
+predictions over the dashed labels). `model+matrix-focus+many-classes` shows an 80-class evaluation.
+`label-job+image-error` shows the recovery action when the full image and preview both fail. **Open every PNG**, at full resolution where details matter
 (zoom in before calling something clipped).
 
 Also read the source (path in your task) for states screenshots can't show: hover, pressed, focus rings, keyboard
@@ -35,7 +36,7 @@ Known platform limits (don't score these against the app): folo-ui has no letter
 are drawn by the app.
 
 Keyboard paths that live outside the screen files (check before reporting one missing): the linked run charts, the
-PR chart and the dataset histograms are one Tab stop each through `chart_group` in `src/controls/chart_group.rs` (← / → step,
+PR chart and the dataset histograms are one Tab stop each through `chart_group` in `src/controls/inputs.rs` (← / → step,
 Shift = ×10, Home / End, Esc clears, same cursor and legend values as the mouse); every row, chip and button goes
 through `bind` / `bind_ring` (Enter / Space, focus ring).
 

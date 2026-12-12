@@ -207,9 +207,9 @@ function Fingerprint([int]$x, [int]$y, [int]$w, [int]$hh) {
     try { [FoloDrive]::Hash($b, $x - $c.Left, $y - $c.Top, $w, $hh) } finally { $b.Dispose() }
 }
 
-# Points in the title bar (physical px), from the client area: the bar is 40 px tall, the caption
-# buttons 46 px wide at the right, the search field 280 px left of them, the sidebar 232 px wide.
-function Bar { $c = Client; [int]($c.Top + 20 * $script:s) }
+# Points in the title bar (physical px), from the client area: the bar is 48 px tall, the caption
+# buttons 46 px wide at the right, the search field 320 px left of them, the sidebar 232 px wide.
+function Bar { $c = Client; [int]($c.Top + 24 * $script:s) }
 function BtnX([int]$i) { $c = Client; [int]($c.Right - (46 * $i + 23) * $script:s) }  # 0 close, 1 max, 2 min
 function DragX { $c = Client; [int]($c.Right - 500 * $script:s) }
 function BrandX { $c = Client; [int]($c.Left + 180 * $script:s) }
@@ -254,7 +254,7 @@ function OverlayChecks([string]$what, [byte]$key) {
     Check "${what}: opens and dims the title bar" ($dim -ne $plain) ""
     $c = Client
     # The dimmed search field is part of the drag band: a click neither reaches it nor dismisses.
-    Click ([int]($c.Right - (138 + 12 + 140) * $script:s)) (Bar); Settle
+    Click ([int]($c.Right - (138 + 12 + 160) * $script:s)) (Bar); Settle
     Check "${what}: a click on the dimmed search field does nothing" (((BrandFp) -eq $dim) -and (Same (Rect) $r0)) (State)
     Click (BtnX 1) (Bar); Settle
     Check "${what}: Maximize maximizes, it stays open" ((Zoomed) -and ((BrandFp) -eq $dim)) (State)
@@ -314,7 +314,7 @@ try {
     # Keyboard mode: focus went back to the search field. An arrow key turns keyboard mode on (its
     # focus ring shows); a press on the title bar's drag area turns it off, as any press does.
     Hover (DragX) (Bar); Settle 400
-    $field = @([int]($c.Right - (138 + 12 + 280 + 6) * $s), [int]($c.Top + 2 * $s), [int](292 * $s), [int](36 * $s))
+    $field = @([int]($c.Right - (138 + 12 + 320 + 6) * $s), [int]($c.Top + 2 * $s), [int](332 * $s), [int](44 * $s))
     $plain = Fingerprint $field[0] $field[1] $field[2] $field[3]
     Key 0x26 0; Settle 500   # Up
     $ring = Fingerprint $field[0] $field[1] $field[2] $field[3]

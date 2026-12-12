@@ -14,7 +14,7 @@ export default function Kbd(props: KbdProps) {
   const parts = computed(() => formatKeys(p.keys));
   return (
     <span class="kbd" class:subtle={p.subtle} class:off={p.off} aria-label={parts.get().join(' ')}>
-      <Index each={parts.get()}>{(k) => <kbd>{k()}</kbd>}</Index>
+      <Index each={parts.get()}>{(k, i) => <>{i ? ' ' : null}<kbd>{k()}</kbd></>}</Index>
     </span>
   );
 }

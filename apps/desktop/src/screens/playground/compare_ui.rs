@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, RenderImage, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AccessibleRole, AnyElement, Context, InteractiveElement, IntoElement, ParentElement, RenderImage,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use super::compare::{
@@ -66,9 +66,99 @@ fn pane_readout(
     }
 }
 
+// A/B panes share their width. Use space beyond the fitted image for the
+// biggest count changes, leaving the full canvas available at any zoom.
+fn inspection_rows(height: f32, width: f32, (iw, ih): (f32, f32)) -> usize {
+    if iw <= 0. || ih <= 0. || width < 440. {
+        return 0;
+    }
+    let fitted = (width * 0.5 - 24.).max(0.) * ih / iw + 24.;
+    let chrome = 160. + 86.; // page header & gutters, then toolbar & model headings
+    ((height - chrome - fitted - 44.) / 32.).clamp(0., 5.) as usize
+}
+
+fn comparison_preview(
+    t: &Theme,
+    summary: &CompareSummary,
+    limit: usize,
+    delta_link: impl FnOnce() -> AnyElement,
+) -> Option<AnyElement> {
+    if limit == 0 || summary.count_a.is_none() || summary.count_b.is_none() || summary.classes.is_empty() {
+        return None;
+    }
+    let total = summary.classes.len();
+    let heading = if total > limit {
+        format!("Showing {limit} of {total} classes")
+    } else {
+        "Detections by class".into()
+    };
+    let titles = row(12.)
+        .h(px(36.))
+        .child(row(8.).grow_min0().child(label_med(t, heading).min_w_0().ellipsis()).child(delta_link()))
+        .child(right_tnum(t.text_tertiary, 72., "Model A"))
+        .child(right_tnum(t.text_tertiary, 72., "Model B"))
+        .child(right_tnum(t.text_tertiary, 70., "Change"));
+    let rows = summary.classes.iter().take(limit).map(|r| {
+        row(12.)
+            .h(px(32.))
+            .child(class_swatch(t, r.color_class, 8.))
+            .child(text(ty::SM, t.text_primary).grow_min0().ellipsis().child(r.name.clone()))
+            .child(right_tnum(t.text_secondary, 72., r.count_a.unwrap_or_default().to_string()))
+            .child(right_tnum(t.text_secondary, 72., r.count_b.unwrap_or_default().to_string()))
+            .child(right_tnum(
+                if r.delta == Some(0) { t.text_tertiary } else { t.text_primary },
+                70.,
+                format_signed_delta(r.delta),
+            ))
+    });
+    Some(
+        col(0.)
+            .flex_none()
+            .bg(t.bg_panel)
+            .rule_t(t)
+            .px(px(16.))
+            .pb(px(8.))
+            .child(titles)
+            .children(rows)
+            .into_any_element(),
+    )
+}
+
+#[test]
+fn class_preview_never_takes_space_from_portrait_or_short_views() {
+    assert_eq!(inspection_rows(620., 760., (640., 960.)), 0);
+    assert_eq!(inspection_rows(620., 820., (640., 640.)), 0);
+    assert_eq!(inspection_rows(800., 650., (640., 640.)), 5);
+    assert_eq!(inspection_rows(800., 360., (640., 480.)), 0);
+}
+
 impl FoloApp {
+    /// Show the selected pane's detections and highlight its first result.
+    pub(crate) fn reveal_play_detections(&mut self, is_b: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (tab, target) =
+            if is_b { (CompareSideTab::ModelB, "det-b-0") } else { (CompareSideTab::ModelA, "det-0") };
+        self.play_compare.side_tab = tab;
+        self.play_side_scroll.scroll_to_bottom();
+        self.focus_key_and_reveal(target, window, cx);
+    }
+
+    /// Compute the A/B summary once per render and only from responses for the current inputs.
+    pub(super) fn play_comparison(&self) -> CompareSummary {
+        let eff_class = self.play_effective_class();
+        let fresh_a = self.pred_a_is_fresh().then(|| self.play_pred.ready()).flatten();
+        let fresh_b = self.pred_b_is_fresh().then(|| self.play_compare.pred_b.ready()).flatten();
+        let refs_a = fresh_a.map(|p| self.play_filter_a(&p.boxes, eff_class));
+        let refs_b = fresh_b.map(|p| self.filter_detections_b(&p.boxes));
+        summarize_comparison(refs_a.as_deref(), refs_b.as_deref(), fresh_a, fresh_b)
+    }
+
     /// Side-by-side dual canvas stage for Playground Compare A/B mode with synchronized zoom and pan.
-    pub(super) fn compare_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn compare_stage(
+        &mut self,
+        summary: &CompareSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = theme(cx);
         let img = self.play_image.as_ref().unwrap();
         let (dims, image, name) =
@@ -128,6 +218,19 @@ impl FoloApp {
         let pane_b = self.compare_pane(&t, true, &model_b, state_b, image, dims, window, cx);
         let batch_strip =
             self.play_batch.is_active().then(|| self.play_batch_filmstrip(&t, stage_w, window, cx));
+        let inspection =
+            if self.play_zoom <= 1.0 && batch_strip.is_none() && self.store.health.error().is_none() {
+                let available = f32::from(window.viewport_size().height);
+                let rows = inspection_rows(available, stage_w, dims);
+                comparison_preview(&t, summary, rows, || {
+                    self.play_ctx(window, cx).link(&t, "play-all-deltas", "View Delta", 0., |a, w, cx| {
+                        a.play_compare.side_tab = CompareSideTab::Summary;
+                        a.focus_key_and_reveal("play-compare-tab", w, cx);
+                    })
+                })
+            } else {
+                None
+            };
         stage_frame(&t)
             .child(toolbar)
             .child(
@@ -139,6 +242,7 @@ impl FoloApp {
                     .child(div().w_fix(1.).h_full().bg(t.line_default))
                     .child(pane_b),
             )
+            .children(inspection)
             .children(self.play_batch_failed_banner(&t, window, cx))
             .children(batch_strip)
             .into_any_element()
@@ -168,7 +272,7 @@ impl FoloApp {
         } else {
             let mut parts = Vec::new();
             if let Some(n) = state.count {
-                parts.push(if n == 1 { "1 det".into() } else { format!("{n} dets") });
+                parts.push(if n == 1 { "1 box".into() } else { format!("{n} boxes") });
             }
             if let Some(lat) = state.latency {
                 parts.push(lat);
@@ -180,22 +284,58 @@ impl FoloApp {
         } else {
             format!("{side} · {model_name} · {status}")
         };
+        // Keep the action and the model name stable while inspecting. Show
+        // the focused detection on the second line, under its model name,
+        // even when its outlined box has too few visible pixels to fit a chip.
+        let active = state.boxes.iter().find(|item| item.highlight);
+        let readout = match (state.loading, state.error.is_some(), active) {
+            (false, false, Some(b)) if self.play_boxes && self.play_labels => {
+                let name = b.label.as_deref().unwrap_or_default();
+                b.score.map_or_else(|| name.to_string(), |score| format!("{name} {score:.2}"))
+            }
+            _ => status,
+        };
+        // The pane and results rail scroll independently. Jump straight to a
+        // focusable detection so its highlight is also visible on the image.
+        let can_inspect = state.count.is_some_and(|n| n > 0) && !state.loading && state.error.is_none();
+        let inspect = can_inspect.then(|| {
+            let (key, label) = if is_b {
+                ("play-inspect-b", "Inspect Model B detections")
+            } else {
+                ("play-inspect-a", "Inspect Model A detections")
+            };
+            let link = row(2.)
+                .id(key)
+                .accessible(label, AccessibleRole::Button)
+                .h(px(28.))
+                .px(px(4.))
+                .flex_none()
+                .child(text(ty::SM, t.text_primary).med().child("Inspect"))
+                .child(icon("icons/chevron-right.svg", 12., t.text_secondary).flex_none())
+                .tooltip(crate::controls::tip(label, None));
+            self.play_ctx(window, cx)
+                .bind(super::hover_bg(t, link), key, radius::SM, move |app, w, cx| {
+                    app.reveal_play_detections(is_b, w, cx);
+                })
+                .into_any_element()
+        });
+        let detail_ink = if state.error.is_some() { t.danger_text } else { t.text_secondary };
         let header = row(6.)
             .id(header_id)
-            .h(px(30.))
+            .h(px(44.))
             .flex_none()
             .px(px(10.))
             .bg(t.bg_raised)
             .rule_b(t)
             .tooltip(crate::controls::tip(tip_str, None))
             .child(badge(t, side, tone).flex_none())
-            .child(text(ty::SM, t.text_primary).med().grow_min0().ellipsis().child(model_name.to_string()))
             .child(
-                text(ty::SM, if state.error.is_some() { t.danger_text } else { t.text_tertiary })
-                    .flex_none()
-                    .tnum()
-                    .child(status),
-            );
+                col(0.)
+                    .grow_min0()
+                    .child(text(ty::SM, t.text_primary).med().ellipsis().child(model_name.to_string()))
+                    .child(text(ty::SM, detail_ink).tnum().ellipsis().child(readout)),
+            )
+            .children(inspect);
         let retry_overlay = state.error.map(|msg| {
             let retry = self.play_ctx(window, cx).retry(retry_key, move |a, _, cx| {
                 if is_b { a.rerun_predict_b(cx) } else { a.rerun_predict(cx) }
@@ -349,6 +489,7 @@ impl FoloApp {
     pub(super) fn play_compare_results(
         &mut self,
         t: &Theme,
+        summary: &CompareSummary,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -360,13 +501,6 @@ impl FoloApp {
             };
         }
         let eff_class = self.play_effective_class();
-        let summary = {
-            let fresh_a = self.pred_a_is_fresh().then(|| self.play_pred.ready()).flatten();
-            let fresh_b = self.pred_b_is_fresh().then(|| self.play_compare.pred_b.ready()).flatten();
-            let refs_a = fresh_a.map(|p| self.play_filter_a(&p.boxes, eff_class));
-            let refs_b = fresh_b.map(|p| self.filter_detections_b(&p.boxes));
-            summarize_comparison(refs_a.as_deref(), refs_b.as_deref(), fresh_a, fresh_b)
-        };
         let class_scope_bar = eff_class.map(|cid| {
             let cname = self.play_class_name(cid).unwrap_or_else(|| format!("class {cid}"));
             let clear = self.play_ctx(window, cx).sec("play-cmp-class-clear", "Clear", "", |a, w, cx| {
@@ -415,7 +549,7 @@ impl FoloApp {
             }),
         );
         let body = match self.play_compare.side_tab {
-            CompareSideTab::Summary => self.compare_summary_body(t, &summary, window, cx),
+            CompareSideTab::Summary => self.compare_summary_body(t, summary, window, cx),
             CompareSideTab::ModelA => self.compare_side_list(t, false, window, cx),
             CompareSideTab::ModelB => self.compare_side_list(t, true, window, cx),
         };
@@ -434,11 +568,10 @@ impl FoloApp {
                     .h(px(32.))
                     .child(text(ty::SM, t.text_tertiary).tnum().child(hdr)),
             )
-            .child(self.play_overlay_chips(t, false, window, cx))
             .children(class_scope_bar)
-            .child(self.play_export_bar(t, window, cx))
             .child(div().pad_xy(12., 8.).child(tabs))
             .child(body)
+            .child(self.play_export_bar(t, window, cx))
             .into_any_element()
     }
 
@@ -454,11 +587,6 @@ impl FoloApp {
             ms.map_or("—".into(), |v| {
                 if cold == Some(true) { format!("{v:.1} ms (cold)") } else { format!("{v:.1} ms") }
             })
-        };
-        let delta_tone = match summary.count_delta {
-            Some(d) if d > 0 => Tone::Success,
-            Some(d) if d < 0 => Tone::Warning,
-            _ => Tone::Neutral,
         };
         let lat_color = if summary.latency_delta_ms.is_some()
             && (summary.cold_a == Some(true) || summary.cold_b == Some(true))
@@ -477,11 +605,9 @@ impl FoloApp {
         let class_rows: Vec<AnyElement> = shown
             .into_iter()
             .map(|r| {
-                let d_color = match r.delta {
-                    Some(d) if d > 0 => t.success_text,
-                    Some(d) if d < 0 => t.warning_text,
-                    _ => t.text_tertiary,
-                };
+                // More detections could be false positives. Counts alone do not indicate quality.
+                let d_color =
+                    if matches!(r.delta, Some(0) | None) { t.text_tertiary } else { t.text_primary };
                 let pill = r.status.map(|st| {
                     badge(
                         t,
@@ -605,7 +731,7 @@ impl FoloApp {
                     .child(between(0.).child(label_med(t, "Detections")).child(badge(
                         t,
                         format!("Δ {}", format_signed_delta(summary.count_delta)),
-                        delta_tone,
+                        Tone::Neutral,
                     )))
                     .child(ab_row(t.text_primary, fmt_opt(summary.count_a), fmt_opt(summary.count_b)))
                     .child(div().h(px(1.)).bg(t.line_subtle))
@@ -683,7 +809,7 @@ impl FoloApp {
                     self.play_filter_a(&p.boxes, self.play_effective_class())
                 };
                 let active = if is_b { self.play_active_b(window, cx) } else { self.play_active(window, cx) };
-                let (col_hdr, rows) = self.play_det_rows(t, is_b, &vis, active, 64., false, window, cx);
+                let (col_hdr, rows) = self.play_det_rows(t, is_b, &vis, active, 64., true, window, cx);
                 col(1.)
                     .px(px(8.))
                     .pb(px(12.))

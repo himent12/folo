@@ -754,7 +754,7 @@ impl FoloApp {
         } else if self.narrow || self.sidebar_collapsed {
             24.0
         } else {
-            crate::theme::size::SIDEBAR - 36.0
+            crate::theme::size::SIDEBAR - 38.0
         };
         let table_w = if matches!(self.route, Route::Runs | Route::Overview) { 56.0 } else { 0.0 };
         let scale = self.last_scale_factor.max(1.0);

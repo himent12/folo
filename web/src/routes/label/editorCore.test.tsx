@@ -9,14 +9,17 @@ import { tabHistory } from '$lib/tabHistory.testing';
 import EditCanvas from './EditCanvas';
 import {
   addBox, asking, boxBtn, boxCount, button, byAria, click, deferred, editor, editorStatus, firstSize, footer,
-  inEditor, makeLabelImage, noteInput, openEditor, pressKey, q, removeDialog, selectedSize, settle,
+  inEditor, loadEditorImage, makeLabelImage, noteInput, openEditor, pressKey, q, removeDialog, selectedSize, settle,
   stubClientSize, tick, until, useLabelDom,
 } from './testHelpers';
 
 const env = useLabelDom();
 const askBtn = () => until(() => { const b = inEditor('Ask Claude Code'); return b && !b.disabled ? b : null; }, 'agents loading');
 const statusLine = () => editor()!.querySelector('.dialog-status')?.textContent ?? '';
-const waitImage = (id: string) => vi.waitFor(() => expect(router.route.query.get('image')).toBe(id));
+const waitImage = async (id: string) => {
+  await vi.waitFor(() => expect(router.route.query.get('image')).toBe(id));
+  await loadEditorImage();
+};
 const firstImage = async (job = 'lb_7c21') => (await hub.api.labelImages(job, { limit: 1 })).images[0]!;
 const openModalOver = (html = '') => {
   const over = document.body.appendChild(document.createElement('dialog'));
@@ -38,12 +41,12 @@ describe('EditCanvas pointer gestures and cancel guards', () => {
     { class: 0, x1: 32, y1: 187.68, x2: 160, y2: 207.68 },
     { class: 1, x1: 224, y1: 141.12, x2: 352, y2: 261.12 },
   ];
-  const mountCanvas = (selected: number | null, boxes = signal<Box[]>(start)) => {
+  const mountCanvas = (selected: number | null, boxes = signal<Box[]>(start), touchEdit?: boolean) => {
     stubClientSize(env, 400, 300);
     vi.spyOn(hub.api, 'labelImageUrl').mockResolvedValue('data:,a');
     const sel = signal<number | null>(selected);
     const onchange = vi.fn<(b: Box[]) => void>();
-    env.mount(() => <EditCanvas jobId="lb_1" img={img} classes={['a', 'b']} boxes={boxes.get()} bind:selected={sel} hovered={null} cls={0} disabled={false} onchange={onchange} />);
+    env.mount(() => <EditCanvas touchEdit={touchEdit} jobId="lb_1" img={img} classes={['a', 'b']} boxes={boxes.get()} bind:selected={sel} hovered={null} cls={0} disabled={false} onchange={onchange} />);
     return { sel, onchange, canvas: q<HTMLElement>('.canvas', env.target) };
   };
   const selectedBox = (canvas: HTMLElement) =>
@@ -57,6 +60,41 @@ describe('EditCanvas pointer gestures and cancel guards', () => {
     for (let i = 1; i <= 4; i++) ptr(on, 'pointermove', [from[0] + ((to[0] - from[0]) * i) / 4, from[1] + ((to[1] - from[1]) * i) / 4]);
     ptr(on, 'pointerup', to);
   };
+
+  it('browses by touch without moving, adding or selecting boxes on swipes and canceled taps', async () => {
+    const { sel, onchange, canvas } = mountCanvas(null, undefined, false);
+    await Promise.resolve(); // fw installs the direct pointercancel listener on the next microtask.
+    const touch = { pointerType: 'touch' };
+    const hit = q('.hit', canvas);
+    expect(canvas.classList.contains('browse')).toBe(true);
+    for (const x of [50, 300]) {
+      ptr(hit, 'pointerdown', [x, 220], touch);
+      expect(sel.peek(), 'down').toBeNull();
+      ptr(hit, 'pointermove', [x, 130], touch);
+      ptr(hit, 'pointerup', [x, 220], touch);
+      expect(sel.peek(), 'swipe').toBeNull();
+    }
+    ptr(hit, 'pointerdown', [300, 200], touch);
+    ptr(hit, 'pointercancel', [300, 200], touch);
+    ptr(hit, 'pointerup', [300, 200], touch);
+    expect(sel.peek()).toBeNull();
+    ptr(hit, 'pointerdown', [300, 200], touch);
+    ptr(hit, 'pointerup', [300, 200], touch);
+    expect(sel.peek()).toBe(1);
+    expect(onchange).not.toHaveBeenCalled();
+    expect(canvas.querySelector('.grip')).toBeNull();
+    ptr(canvas, 'pointermove', [300, 200], { pointerType: 'mouse' });
+    expect(canvas.querySelectorAll('.grip')).toHaveLength(8);
+    ptr(canvas, 'pointerdown', [300, 200], touch);
+    ptr(canvas, 'pointerup', [300, 200], touch);
+    expect(canvas.querySelector('.grip')).toBeNull();
+    env.resetSubcase();
+    const edit = mountCanvas(null, undefined, true);
+    ptr(edit.canvas, 'pointerdown', [20, 20], touch);
+    ptr(edit.canvas, 'pointermove', [70, 80], touch);
+    ptr(edit.canvas, 'pointerup', [70, 80], touch);
+    expect(edit.onchange.mock.calls[0]?.[0].at(-1)).toMatchObject({ x1: 20, y1: 20, x2: 70, y2: 80 });
+  });
 
   it('resizes, moves, clicks to select/deselect, draws, drops stale gestures, and transfers dialog focus', async () => {
     const first = mountCanvas(1);
@@ -244,17 +282,22 @@ describe('Editor keys, focus, scroll, hover, and undo/redo', () => {
     env.resetSubcase();
     await openEditor(env, '1');
     const sent = vi.spyOn(hub.api, 'updateLabelImage');
+    q<HTMLButtonElement>('[data-add-box]', editor()!).focus();
     addBox();
+    expect(document.activeElement).toBe(q('.canvas-box', editor()!));
+    expect(editor()!.textContent).toContain('1 box · unsaved draft');
     const { width, height } = await firstImage();
     const side = Math.round(Math.min(width, height) / 4);
-    expect(selectedSize()).toBe(`bolt, ${side} by ${side} pixels`);
+    expect(selectedSize()).toBe(`bolt ${side}×${side} pixels`);
     pressKey('ArrowRight'); pressKey('ArrowDown', { shiftKey: true }); pressKey('ArrowRight', { altKey: true }); pressKey('ArrowDown', { altKey: true, shiftKey: true });
-    expect(selectedSize()).toBe(`bolt, ${side + 1} by ${side + 10} pixels`);
+    expect(selectedSize()).toBe(`bolt ${side + 1}×${side + 10} pixels`);
+    inEditor('Save')!.focus();
     click(inEditor('Save'));
     await vi.waitFor(() => expect(sent).toHaveBeenCalled());
     const x1 = Math.round((width - side) / 2) + 1, y1 = Math.round((height - side) / 2) + 10;
     expect(sent.mock.calls[0]![2]).toEqual([{ class: 0, x1, y1, x2: x1 + side + 1, y2: y1 + side + 10 } satisfies Box]);
     await until(() => /No changes yet/.test(footer()), 'saved footer');
+    expect(document.activeElement).toBe(q('.canvas-box', editor()!));
     (document.activeElement as HTMLElement | null)?.blur();
     expect(pressKey('j', {}, document.body).defaultPrevented).toBe(true);
     await waitImage('2');

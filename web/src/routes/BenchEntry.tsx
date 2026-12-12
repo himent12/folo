@@ -89,13 +89,16 @@ function JumpNav(props: { sections: { id: string; label: string }[]; label: stri
       window.removeEventListener('pointerdown', onpointer);
     };
   });
-  effect(() => {
-    void current.get();
-    const nav = el.get(), on = nav?.querySelector<HTMLElement>('a.on');
+  function reveal(on?: HTMLElement | null) {
+    const nav = el.get();
     if (!nav || !on) return;
     const left = on.offsetLeft - nav.offsetLeft;
     if (left - 48 < nav.scrollLeft || left + on.offsetWidth + 48 > nav.scrollLeft + nav.clientWidth)
       nav.scrollTo({ left: Math.max(0, left - (nav.clientWidth - on.offsetWidth) / 2), behavior: 'instant' });
+  }
+  effect(() => {
+    void current.get();
+    reveal(el.get()?.querySelector<HTMLElement>('a.on'));
   });
   function goTo(id: string, keyboard: boolean) {
     chosen = id; current.set(id);
@@ -111,10 +114,11 @@ function JumpNav(props: { sections: { id: string; label: string }[]; label: stri
     <div class="jump-bar" data-tip-chrome>
       <nav class="jump" aria-label={props.label} data-scrolls use:fadeScroll ref={el}>
         <For each={props.sections} key={(s) => s.id}>
-          {(s) => <a href={`#${s().id}`} class:on={current.get() === s().id} aria-current={current.get() === s().id ? 'location' : undefined} onclick={(e) => { e.preventDefault(); goTo(s().id, e.detail === 0); }}>{s().label}</a>}
+          {(s) => <a href={`#${s().id}`} class:on={current.get() === s().id} aria-current={current.get() === s().id ? 'location' : undefined} onfocus={(e) => reveal(e.currentTarget)} onclick={(e) => { e.preventDefault(); goTo(s().id, e.detail === 0); }}>{s().label}</a>}
         </For>
       </nav>
-      <span class="jump-more" aria-hidden="true"><ChevronRight size={16} strokeWidth={1.75} /></span>
+      <button class="jump-more prev" aria-label="Earlier sections" onclick={() => el.get()?.scrollBy({ left: -200 })}><ChevronRight size={16} strokeWidth={1.75} /></button>
+      <button class="jump-more next" aria-label="Later sections" onclick={() => el.get()?.scrollBy({ left: 200 })}><ChevronRight size={16} strokeWidth={1.75} /></button>
     </div>
   );
 }
@@ -348,10 +352,13 @@ css`
   .jump { display: flex; align-items: stretch; gap: var(--space-4); height: 44px; padding: 0 var(--space-6); overflow-x: auto; scrollbar-width: none; }
   .jump::-webkit-scrollbar { display: none; }
   .jump:global([data-fade='end']) { mask-image: linear-gradient(to right, #000 calc(100% - 80px), transparent calc(100% - 32px)); }
-  .jump:global([data-fade='start']) { mask-image: linear-gradient(to left, #000 calc(100% - 48px), transparent); }
-  .jump:global([data-fade='both']) { mask-image: linear-gradient(to right, transparent, #000 48px, #000 calc(100% - 80px), transparent calc(100% - 32px)); }
-  .jump-more { position: absolute; top: 0; right: var(--space-2); bottom: 0; display: none; align-items: center; color: var(--text-tertiary); pointer-events: none; }
-  .jump:global([data-fade='end']) + .jump-more, .jump:global([data-fade='both']) + .jump-more { display: flex; }
+  .jump:global([data-fade='start']) { mask-image: linear-gradient(to left, #000 calc(100% - 64px), transparent calc(100% - 36px)); }
+  .jump:global([data-fade='both']) { mask-image: linear-gradient(to right, transparent 36px, #000 64px, #000 calc(100% - 64px), transparent calc(100% - 36px)); }
+  .jump-more { position: absolute; inset-block: 0; width: 44px; display: none; place-items: center; color: var(--text-secondary); }
+  .jump-more.prev { left: 0; transform: rotate(180deg); }
+  .jump-more.next { right: 0; }
+  .jump:global([data-fade='start']) ~ .prev, .jump:global([data-fade='end']) ~ .next,
+  .jump:global([data-fade='both']) ~ .jump-more { display: grid; }
   .jump a { position: relative; flex-shrink: 0; display: flex; align-items: center; height: 100%; color: var(--text-secondary); font-weight: var(--weight-medium); white-space: nowrap; transition: color var(--dur-fast) var(--ease-standard); }
   .jump a::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; border-radius: 2px 2px 0 0; background: var(--text-primary); transform: scaleX(0); transition: transform var(--dur-base) var(--ease-out); }
   .jump a.on { color: var(--text-primary); }

@@ -1,6 +1,6 @@
 // Run metrics section: KPI strip (`RunKpis`), metric chart panel (`RunChart`), two-row layout (`RunCharts`), and `RunSkeleton`.
 import { computed, createUniqueId, css, For, Index, MediaQuery } from 'fw';
-import { ETA_PENDING, progressText } from '$lib/api/progress';
+import { ETA_PENDING, progressText, workerSilent } from '$lib/api/progress';
 import ChartSkeleton from '$lib/charts/ChartSkeleton';
 import { UNIT_ZOOM_NOTE, unitZoomed } from '$lib/charts/domain';
 import LineChart from '$lib/charts/LineChart';
@@ -13,6 +13,7 @@ import ErrorState from '$lib/ui/ErrorState';
 import InfoButton from '$lib/ui/InfoButton';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
+import ChartRange from './ChartRange';
 import Skeleton from '$lib/ui/Skeleton';
 import Stat from '$lib/ui/Stat';
 import { tooltip } from '$lib/ui/tooltip';
@@ -95,6 +96,7 @@ function RunKpis(props: { model: RunModel; loading: boolean }) {
     const r = run();
     if (ended()) return r.finished ? `ended ${ago(r.finished)}` : 'ended';
     if (r.status === 'queued') return 'Not started';
+    if (m.held()) return workerSilent(r) ? 'Awaiting worker' : 'Reconnecting';
     if (!m.etaReady.get()) return ETA_PENDING;
     return m.elapsed.get() !== null ? `${duration(m.elapsed.get())} elapsed` : '';
   });
@@ -110,7 +112,7 @@ function RunKpis(props: { model: RunModel; loading: boolean }) {
             aria-valuenow={completed() ? 100 : Math.floor(m.progress.get() * 100 + 1e-9)}
             aria-describedby={m.mosaicOff.get() ? closeId : undefined}
           >
-            <div class="fill" class:live={running()} style:transform={`scaleX(${completed() ? 1 : m.progress.get()})`}></div>
+            <div class="fill" class:live={running() && !m.held()} style:transform={`scaleX(${completed() ? 1 : m.progress.get()})`}></div>
             {m.mosaicOff.get() ? (
               <div class="close" class:over={completed() || m.progress.get() >= m.closeFrom.get()} style:left={`${m.closeFrom.get() * 100}%`} use:tooltip={m.closeText.get().full}></div>
             ) : null}
@@ -128,14 +130,14 @@ function RunKpis(props: { model: RunModel; loading: boolean }) {
         />
       </div>
       <div class="tile ips">
-        <Stat label={ended() && !waiting() ? 'Final throughput' : 'Throughput'} value={num(m.lastStep.get()?.imgs_per_s, 0)} unit={m.lastStep.get() ? 'img/s' : undefined} sub={ipsCap.get()} loading={props.loading} />
+        <Stat label={ended() && !waiting() ? 'Final throughput' : m.held() ? 'Last throughput' : 'Throughput'} value={num(m.lastStep.get()?.imgs_per_s, 0)} unit={m.lastStep.get() ? 'img/s' : undefined} sub={ipsCap.get()} loading={props.loading} />
         {m.ips.get().trend.length > 2 ? (
           <span class="spark" aria-hidden="true">
-            <Sparkline values={m.ips.get().trend} width={96} height={24} color="var(--text-tertiary)" endColor={running() ? 'var(--accent-line)' : undefined} fill={false} />
+            <Sparkline values={m.ips.get().trend} width={96} height={24} color="var(--text-tertiary)" endColor={running() && !m.held() ? 'var(--accent-line)' : undefined} fill={false} />
           </span>
         ) : null}
       </div>
-      <div class="tile"><Stat label={ended() ? 'Duration' : 'Time left'} value={timeValue.get()} sub={timeCap.get()} /></div>
+      <div class="tile time"><Stat label={ended() ? 'Duration' : 'Time left'} value={timeValue.get()} sub={timeCap.get()} /></div>
     </section>
   );
 }
@@ -190,7 +192,7 @@ export function RunChart(props: RunChartProps) {
       class="run-chart"
       actions={
         kind === 'map' && live.get()
-          ? () => <Segmented size="sm" label="Chart range" bind:value={m.horizon} options={[{ value: 'observed', label: 'So far' }, { value: 'full', label: `All ${m.run().epochs}` }]} />
+          ? () => <ChartRange model={m} />
           : kind === 'loss'
             ? () => (
                 <>
@@ -379,7 +381,12 @@ css`
   }
   @media (max-width: 767px) {
     .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .tile, .tile.ips { grid-column: auto; padding: var(--space-3); }
+    .tile, .tile.ips { grid-column: auto; gap: var(--space-1); padding: var(--space-2); }
+    .tile.ips { grid-template-columns: minmax(0, 1fr); }
+    .tile :global(.value) { height: var(--type-xl-line); font-size: var(--type-xl-size); line-height: var(--type-xl-line); }
+    .tile :global(.label) { white-space: normal; }
+    .tile.time :global(.stat) { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); }
+    .tile.time :global(.sub) { margin-left: auto; }
     .tile:last-child, .sk-cell:last-child { grid-column: 1 / -1; }
     .spark, .sk-row2.even, .sk-ctl :global(:first-child) { display: none; }
     .loading { padding: var(--space-4); }

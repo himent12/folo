@@ -63,6 +63,230 @@ fn wheel_settle(h: &mut AppHarness, x: f32, y: f32, dy: f32) {
     h.settle();
 }
 
+fn repeat_key(h: &mut AppHarness, key: &str) {
+    use folo_ui::{KeyDownEvent, Keystroke, PlatformInput};
+    h.app.simulate_input(
+        h.window.into(),
+        PlatformInput::KeyDown(KeyDownEvent { keystroke: Keystroke::parse(key).unwrap(), is_held: true }),
+    );
+    h.settle();
+}
+
+#[test]
+#[cfg(windows)]
+fn accessibility_class_actions_belong_to_one_selected_box() {
+    let (_, mut h) = open_job(1280., 900., Mode::Dark);
+    let im = pick_labeled(&mut h);
+    h.drive_settle(|t, _, _| {
+        let n = t.label.editor.draft.len();
+        add_draft_box(t, 0., 0., 30., 30.);
+        add_draft_box(t, 40., 40., 70., 70.);
+        let revision = t.label.editor.draft_revision();
+        select_box(t, &im.id, n, revision.clone());
+        let first = t.control_scope();
+        select_box(t, &im.id, n + 1, revision);
+        assert_ne!(first, t.control_scope());
+    });
+}
+
+#[test]
+fn canvas_box_keys_are_scoped_and_group_auto_repeat() {
+    let (_, mut h) = open_job(960., 620., Mode::Dark);
+    let im = pick_labeled(&mut h);
+    let n = im.boxes.len();
+    h.press_all(&["2", "b"]);
+    h.activate_settle("label-add-box");
+    assert!(h.is_focused("label-stage"));
+    let orig = h.read(|t| {
+        let ed = &t.label.editor;
+        assert!(t.label.show_boxes && ed.is_dirty() && ed.draft.len() == n + 1);
+        assert_eq!(t.label.selected_box.as_ref().unwrap().index, n);
+        assert_eq!(ed.draft[n].class, 1);
+        ed.draft[n]
+    });
+    repeat_key(&mut h, "n");
+    h.key_down("right");
+    repeat_key(&mut h, "right");
+    repeat_key(&mut h, "right");
+    h.press_all(&["shift-up", "ctrl-left", "ctrl-shift-down"]);
+    h.read(|t| {
+        let ed = &t.label.editor;
+        assert_eq!(ed.draft.len(), n + 1);
+        assert_eq!(ed.undo.len(), 5);
+        assert_eq!(ed.draft[n], mk_box(1, orig.x1 + 3., orig.y1 - 10., orig.x2 + 2., orig.y2));
+        assert_eq!(t.label.selected_box.as_ref().unwrap().revision, ed.draft_revision());
+    });
+    h.press_all(&["ctrl-z", "ctrl-z", "ctrl-z", "ctrl-z"]);
+    h.check_eq(|t| t.label.editor.draft[n], orig);
+    h.press("[");
+    h.check_eq(|t| t.label.selected_box.as_ref().unwrap().index, n);
+    h.press("]");
+    h.check_eq(|t| t.label.selected_box.as_ref().unwrap().index, 0);
+    h.press_all(&["escape", "right"]);
+    h.check_eq(|t| t.label.editor.pending_switch.clone(), Some(PendingImageSwitch::Step(1)));
+    h.press_all(&["n", "left", "a"]);
+    h.check(|t| {
+        t.label.editor.pending_switch == Some(PendingImageSwitch::Step(1)) && t.label.editor.draft[n] == orig
+    });
+    h.press_all(&["escape", "ctrl-z"]);
+    h.activate_settle("label-box-0");
+    assert!(h.is_focused("label-stage"));
+    h.press("n");
+    h.check_eq(|t| t.label.editor.draft.len(), n + 1);
+    h.press("alt-left");
+    h.check(|t| t.label.editor.pending_switch == Some(PendingImageSwitch::Back));
+}
+
+#[test]
+fn unavailable_pixels_block_approval_and_edits_until_retry_for_this_frame() {
+    use crate::store::ImgKind;
+    let (_, mut h) = open_job(960., 620., Mode::Dark);
+    let im = pick_labeled(&mut h);
+    h.activate_settle("label-unreview");
+    let block = |h: &mut AppHarness| {
+        h.notify_settle(|t, _| {
+            t.store.images_px.clear();
+            for kind in [ImgKind::Full, ImgKind::Thumb] {
+                let key = crate::label::label_img_key(JOB, &im.id, kind);
+                t.store.images_px.begin(&key);
+                t.store.images_px.finish(key, None);
+            }
+        });
+        assert!(h.is_mounted("label-retry-image"));
+        assert!(h.is_mounted("label-approve-disabled"));
+        assert!(h.is_mounted("label-add-box-disabled"));
+    };
+    let seq = h.read(|t| t.label.mutating_seq);
+    block(&mut h);
+    h.press_settle("a");
+    h.drive_settle(|t, _, cx| t.approve_label_image(JOB, &im.id, cx));
+    h.check(|t| t.label.mutating_seq == seq && !t.label_img(JOB, &im.id).reviewed);
+    h.activate_settle("label-retry-image");
+    h.check(|t| t.label_pixels_ready(JOB, &im.id));
+    h.activate_settle("label-add-box");
+    let draft = h.read(|t| t.label.editor.draft.clone());
+    assert_eq!(draft.len(), im.boxes.len() + 1);
+    block(&mut h);
+    h.press_all(&["n", "ctrl-z", "delete", "ctrl-d", "ctrl-s", "a"]);
+    h.drive_settle(|t, _, cx| t.save_label_edits(JOB, &im.id, true, cx));
+    h.check(|t| t.label.mutating_seq == seq && t.label.editor.draft == draft);
+    h.activate_settle("label-retry-image");
+    h.check(|t| t.label.editor.is_dirty() && t.label.editor.draft == draft);
+    h.press_settle("a");
+    h.check(|t| t.label_img(JOB, &im.id).reviewed && t.label_img(JOB, &im.id).boxes == draft);
+}
+
+#[test]
+fn keyboard_edit_guards_and_review_status_preserve_the_original_boxes() {
+    let (_, mut h) = open_job(1200., 800., Mode::Light);
+    let im = pick_labeled(&mut h);
+    assert!(im.reviewed);
+    let seq = h.read(|t| t.label.mutating_seq);
+    h.activate_settle("label-approve");
+    let next = h.read(|t| t.label.selected_image.clone());
+    repeat_key(&mut h, "enter");
+    repeat_key(&mut h, "a");
+    h.check_eq(|t| t.label.selected_image.clone(), next);
+    h.check(|t| t.label.mutating_seq == seq && t.label.selected_image.as_deref() != Some(&im.id));
+    h.press_settle("left");
+    h.activate_settle("label-unreview");
+    h.read(|t| {
+        let after = t.label_img(JOB, &im.id);
+        assert!(!after.reviewed && after.boxes == im.boxes && after.source == im.source);
+    });
+    h.press_settle("a");
+    h.check(|t| t.label_img(JOB, &im.id).reviewed);
+    h.press_settle("left");
+    h.activate_settle("label-add-box");
+    let draft = h.read(|t| t.label.editor.draft.clone());
+    assert!(h.is_mounted("label-unreview-disabled"));
+    h.drive_settle(|t, _, cx| t.mark_label_not_reviewed(JOB, &im.id, cx));
+    h.check(|t| t.label_img(JOB, &im.id).reviewed && t.label.editor.is_dirty());
+    for block in ["busy", "locked", "conflict", "menu"] {
+        h.notify_settle(|t, _| {
+            t.label.mutating = block == "busy";
+            t.label_imgs_mut(JOB)[0].status =
+                if block == "locked" { LabelImageStatus::Labeling } else { im.status };
+            t.label.editor.changed_elsewhere = block == "conflict";
+            t.menu_open = (block == "menu").then_some("label-shortcuts");
+        });
+        if block != "menu" {
+            assert!(h.is_mounted("label-add-box-disabled") && h.is_mounted("label-approve-disabled"));
+        }
+        h.press_all(&["n", "right", "ctrl-down", "a"]);
+        h.check(|t| t.label.editor.draft == draft && t.label.editor.pending_switch.is_none());
+    }
+    h.press("escape");
+    h.activate_settle("label-approve");
+    h.check(|t| {
+        t.label_img(JOB, &im.id).boxes == draft
+            && t.label_img(JOB, &im.id).reviewed
+            && t.label.selected_image.as_deref() != Some(&im.id)
+    });
+}
+
+#[test]
+fn compact_label_actions_fit_the_review_panel_with_and_without_edits() {
+    let mut h = AppHarness::open_fonts(960., 620.);
+    h.app.update(super::bind_keys);
+    h.nav(Route::LabelJob(JOB.into()));
+    h.notify_settle(|t, _| t.kb = true);
+    for width in [960., 1120., 1200., 1240., 1280., 1680.] {
+        h.resize(width, 620.);
+        h.settle();
+        let right = h.read(|t| f32::from(t.label.stage_view.get().unwrap().right()) + 12. + 216.);
+        for key in ["label-unreview", "label-approve", "label-add-box", "label-save", "label-approve"] {
+            h.focus(key);
+            let theme = h.drive(|_, _, cx| crate::theme::theme(cx));
+            let rings = quads_in(h.scene(), |q| {
+                (q.border_color == theme.focus || q.border_color == theme.text_primary)
+                    && sp(q.border_widths.top) >= 2.
+                    && sp(q.bounds.size.width) > 40.
+            });
+            let r = rings.first().unwrap_or_else(|| panic!("missing ring at {width} for {key}")).bounds;
+            assert!(sp(r.right()) <= right + 5. && sp(r.bottom()) < 620., "{width} {key}: {r:?}");
+            assert_eq!(
+                rings.iter().filter(|q| q.bounds == r).fold(rings[0].clip, |u, q| u.union(&q.clip)),
+                r
+            );
+            if key == "label-add-box" {
+                h.press_settle("enter");
+            }
+        }
+        h.press_settle("ctrl-z");
+    }
+}
+
+#[test]
+fn compact_review_keeps_the_stage_visible_and_filter_and_shortcuts_operable() {
+    let (_, mut h) = open_job(960., 620., Mode::Light);
+    h.read(|t| {
+        let stage = t.label.stage_view.get().unwrap();
+        assert!(stage.size.width >= px(560.) && stage.bottom() < t.page_scroll.bounds().bottom());
+    });
+    h.activate_settle("label-shortcuts");
+    h.check_eq(|t| t.menu_open, Some("label-shortcuts"));
+    h.press_settle("escape");
+    assert!(h.is_focused("label-shortcuts"));
+    h.check_eq(|t| t.menu_open, None);
+    assert!(h.read(|t| t.label.boxes_scroll.bounds().size.height >= px(4. * 30. + 3. * 2. + 12.)));
+    h.activate_settle("label-class-picker");
+    h.press_all(&["home", "down", "enter"]);
+    h.check_eq(|t| t.label.editor.draw_class, 1);
+    h.activate_settle("label-filter-class");
+    h.press_all(&["down", "enter"]);
+    h.check_eq(|t| t.label.class_filter, Some(0));
+    h.activate_settle("label-filter-class");
+    h.press_all(&["home", "enter"]);
+    h.check_eq(|t| t.label.class_filter, None);
+    h.activate_settle("label-jump-agent");
+    assert!(h.is_focused("label-jump-review"));
+    h.check(|t| t.page_scroll.offset().y < px(-100.));
+    h.press_settle("enter");
+    assert!(h.is_focused("label-jump-agent"));
+    h.check_eq(|t| t.page_scroll.offset().y, px(0.));
+}
+
 #[test]
 fn interactive_draw_relabel_delete_undo_redo_discard_and_save_end_to_end() {
     let (_, mut h) = open_job(1280., 800., Mode::Dark);

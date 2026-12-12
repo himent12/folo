@@ -91,21 +91,25 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let has_datasets = self.world.datasets.ready().is_some_and(|l| !l.datasets.is_empty());
-        let new_btn = self
-            .kit(window, cx)
-            .opt(
-                "world-run-new-open",
-                "New World Run",
-                Btn::Primary,
-                Some("icons/plus.svg"),
-                self.world
-                    .new_run_form
-                    .is_some()
-                    .then_some("New run form is already open")
-                    .or((!has_datasets).then_some("Create a world dataset first")),
-                |this, w, cx| this.world_open_new_run_form(w, cx),
-            )
-            .into_any_element();
+        let needs_dataset = self.world.datasets.ready().is_some_and(|l| l.datasets.is_empty());
+        let new_btn = if needs_dataset {
+            self.world_setup_action(window, cx)
+        } else {
+            self.kit(window, cx)
+                .opt(
+                    "world-run-new-open",
+                    "New World Run",
+                    Btn::Primary,
+                    Some("icons/plus.svg"),
+                    self.world
+                        .new_run_form
+                        .is_some()
+                        .then_some("New run form is already open")
+                        .or((!has_datasets).then_some("Create a world dataset first")),
+                    |this, w, cx| this.world_open_new_run_form(w, cx),
+                )
+                .into_any_element()
+        };
 
         let new_run_form = self.world_new_run_form_panel(t, window, cx);
 
@@ -121,7 +125,11 @@ impl FoloApp {
                     t,
                     "icons/activity.svg",
                     "No world training runs",
-                    "Start a flow-matching training run on one of your episode datasets.",
+                    if needs_dataset {
+                        "Generate an episode dataset before starting your first training run."
+                    } else {
+                        "Train a world model on one of your episode datasets."
+                    },
                     Tone::Neutral,
                 ))
                 .into_any_element(),

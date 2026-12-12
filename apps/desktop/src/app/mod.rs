@@ -243,6 +243,7 @@ pub struct FoloApp {
     pub run_family_filter: Option<crate::arch::ArchFamily>,
     pub run_arch_filter: Option<Arch>,
     pub run_search: Entity<TextInput>,
+    pub run_error_details: Option<String>,
     pub chart_hover: Option<f32>,
     pub chart_hover_on: Option<&'static str>,
     pub run_x_fit: Option<bool>,
@@ -285,6 +286,8 @@ pub struct FoloApp {
     pub runs_sort: Option<(&'static str, bool)>,
     pub confusion_norm: bool,
     pub cm_cell: Option<(usize, usize)>,
+    /// Actual and predicted class to keep in view when paging or resizing the confusion matrix.
+    pub cm_anchor: (usize, usize),
 
     // Playground
     pub play_model: Option<String>,
@@ -325,6 +328,9 @@ pub struct FoloApp {
     pub play_thresh_json: Entity<TextInput>,
     pub play_thresh_filter: Entity<TextInput>,
     pub play_thresh_scroll: ScrollHandle,
+
+    // Interactive example on an empty Overview
+    pub(crate) show_example_boxes: bool,
 
     // Settings & connection
     pub server_mode: ServerMode,
@@ -524,6 +530,7 @@ impl FoloApp {
             run_family_filter: None,
             run_arch_filter: None,
             run_search,
+            run_error_details: None,
             chart_hover: None,
             chart_hover_on: None,
             run_x_fit: None,
@@ -564,6 +571,7 @@ impl FoloApp {
             runs_sort: Some(("created", true)),
             confusion_norm: true,
             cm_cell: None,
+            cm_anchor: (0, 0),
             play_model: None,
             play_model_run: None,
             play_model_gone: None,
@@ -602,6 +610,7 @@ impl FoloApp {
             play_thresh_json,
             play_thresh_filter,
             play_thresh_scroll: ScrollHandle::new(),
+            show_example_boxes: true,
             server_mode: ServerMode::Mock,
             server_url,
             saved_server_url: None,

@@ -29,7 +29,6 @@ import { fallbackNotice, runEvalSource, scoresTitle } from '$lib/evaluated';
 import { ago, deviceName, eta } from '$lib/format';
 import { FROM_SCRATCH_META, origin } from '$lib/lineage';
 import { isOom } from '$lib/oom';
-import { prefs } from '$lib/prefs';
 import { href, router } from '$lib/router';
 import { setCrumbs } from '$lib/shell/crumbs';
 import Page from '$lib/shell/Page';
@@ -159,7 +158,7 @@ export default function Run() {
 
   const model = new RunModel({
     get run() { return live.run; }, steps: live.stepsLog, epochs: live.epochsLog,
-    get version() { return live.version; }, get server() { return live.server; }, get shortAnswers() { return live.shortAnswers; },
+    get version() { return live.version; }, get lost() { return live.lost; }, get server() { return live.server; }, get shortAnswers() { return live.shortAnswers; },
   });
 
   const isCloud = computed(() => !!cloud.get());
@@ -274,7 +273,7 @@ export default function Run() {
     if (!r) return [];
     const out: PageCommand[] = [];
     if (r.status === 'running' || (r.cloud && r.status === 'queued')) out.push({ id: 'run-stop', label: `Stop ${r.name}`, match: ['Stop run'], icon: CircleStop, run: () => stopOpen.set(true) });
-    if ((r.status === 'stopped' || (r.status === 'failed' && !isOom(r.error))) && canResume()) {
+    if ((r.status === 'stopped' || (r.status === 'failed' && !isOom(r.error, r.error_code))) && canResume()) {
       out.push(canContinue(r)
         ? { id: 'run-resume', label: `Resume ${r.name}`, match: ['Resume run'], icon: Play, run: () => void resume() }
         : { id: 'run-resume', label: `Start ${r.name} again`, match: ['Start again', 'Resume run'], icon: RotateCcw, run: () => void resume() });
@@ -294,7 +293,7 @@ export default function Run() {
   const cloudPanel = () => <CloudPanel cloud={cloud.get()!} provider={provider.get()} run={R()} provisions={provisions.get()} recovery={spotRecovery.get()} preemption={R().cloud_preemption} />;
   const waiting = () => (
     <>
-      {handover.get() ? phaseWhat(handover.get()!, provider.get(), prefs.units) : starting.get() ? 'Preparing data and building the model…' : place.get() !== null && place.get()! > 1 ? (
+      {handover.get() ? phaseWhat(handover.get()!, provider.get()) : starting.get() ? 'Preparing data and building the model…' : place.get() !== null && place.get()! > 1 ? (
         <>
           {wait.get()?.known ? <>Starts in {timeRange(wait.get()!.lo, wait.get()!.hi)}, after{' '}</> : wait.get() && wait.get()!.lo >= 60 ? <>Starts in more than {eta(wait.get()!.lo)}, after{' '}</> : 'Starts after '}
           {ahead.get() ? <><a class="link" href={href(`/runs/${ahead.get()!.id}`)}>{ahead.get()!.name}</a>{' '}({settledEta(ahead.get()!) !== null ? `${eta(settledEta(ahead.get()!)!)} left` : 'time left not known yet'}) and{' '}</> : null}
@@ -329,7 +328,7 @@ export default function Run() {
                   <span class="faint when-phone">{when()}</span>
                   {live.connection === 'reconnecting' ? <Badge tone="warning"><WifiOff size={12} /> Reconnecting</Badge>
                     : spotRecovery.get()?.kind === 'recovering' ? <Badge tone="warning"><RotateCcw size={12} /> {spotRecovery.get()!.badge}</Badge>
-                    : cloud.get()?.unanswered_since ? <Badge tone="warning"><WifiOff size={12} /> Worker not answering</Badge> : null}
+                    : active.get() && cloud.get()?.unanswered_since ? <Badge tone="warning"><WifiOff size={12} /> Worker not answering</Badge> : null}
                 </span>
               )}
               sub={() => (

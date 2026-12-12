@@ -74,6 +74,9 @@ describe('perClassConf JSON import/export, Batch QA, Compare, and BrowserEngine 
       macro_f1: 0.88,
     });
     expect(parseThresholdsJson(cal, classes)).toEqual({ ok: true, globalConf: 0.4, perClassConf: { 0: 0.25, 2: 0.65 }, confInclusive: true, appliedCount: 2, warnings: [] });
+    const mixed = JSON.parse(cal);
+    mixed.per_class[1].best_f1 = 0;
+    expect(parseThresholdsJson(JSON.stringify(mixed), classes)).toMatchObject({ ok: true, globalConf: 0.4, appliedCount: 1, perClassConf: { 0: 0.25 } });
     const wrapped = parseThresholdsJson(JSON.stringify({ map50: 0.82, thresholds: JSON.parse(cal) }), classes);
     expect(wrapped.ok && wrapped.perClassConf).toEqual({ 0: 0.25, 2: 0.65 });
 

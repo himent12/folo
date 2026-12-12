@@ -120,6 +120,50 @@ impl InteractiveElementState {
     }
 }
 
+/// Roles for explicitly named, focus-tracked controls.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AccessibleRole {
+    /// A command.
+    Button,
+    /// An item in a numbered set. Only a public ordinal and a non-sensitive readout are published.
+    IndexedButton { number: usize, value: SharedString },
+    /// A navigation destination. The flag marks the current page.
+    Link { current: bool },
+    /// A two-state control.
+    Toggle { on: bool },
+    /// A keyboard-editable field. The contents are private.
+    Edit,
+    /// A public numeric input. Empty or invalid text can be represented without echoing it.
+    Number { value: SharedString },
+    /// A dropdown with a public description of its selection or highlighted option.
+    ComboBox { value: SharedString, expanded: bool, enabled: bool },
+    /// A single Tab stop whose selection changes with the arrow keys.
+    Choice { value: SharedString, enabled: bool },
+    /// An adjustable numeric range.
+    Slider { value: f32, min: f32, max: f32, step: f32 },
+    /// A keyboard-inspectable chart with a public readout.
+    Chart { value: SharedString, help: &'static str },
+}
+
+/// An explicit edit from an assistive client. Delivered on the UI thread to the named control.
+#[derive(Clone, Debug)]
+pub enum AccessibleValue {
+    /// Replacement contents of a numeric input.
+    Number(SharedString),
+    /// Absolute slider position.
+    Range(f32),
+}
+
+#[cfg(windows)]
+pub(crate) type ValueListener = Rc<dyn Fn(&AccessibleValue, &mut Window, &mut App)>;
+
+#[cfg(windows)]
+pub(crate) struct AccessibleControl {
+    pub name: &'static str,
+    pub role: AccessibleRole,
+    pub setter: Option<ValueListener>,
+}
+
 /// Everything an interactive element carries. Built by the builder methods, consumed by its phases.
 #[derive(Default)]
 pub struct Interactivity {
@@ -132,6 +176,8 @@ pub struct Interactivity {
     pub(crate) key_context: Option<KeyContext>,
     pub(crate) focusable: bool,
     pub(crate) tracked_focus_handle: Option<FocusHandle>,
+    #[cfg(windows)]
+    pub(crate) accessible: Option<AccessibleControl>,
     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     pub(crate) base_style: StyleRefinement,
@@ -316,6 +362,41 @@ pub trait InteractiveElement: Sized {
     fn id(mut self, id: impl Into<ElementId>) -> Stateful<Self> {
         self.interactivity().element_id = Some(id.into());
         Stateful { element: self }
+    }
+
+    /// Exposes a static, public name and role to Windows UI Automation. Requires a tracked
+    /// focus handle. Commands require a click listener to be enabled. Pass only public values.
+    fn accessible(self, name: &'static str, role: AccessibleRole) -> Self {
+        #[cfg(windows)]
+        {
+            let mut el = self;
+            el.interactivity().accessible = Some(AccessibleControl { name, role, setter: None });
+            el
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (name, role);
+            self
+        }
+    }
+
+    /// Makes a previously declared accessible number or slider writable.
+    fn on_accessible_value(self, setter: impl Fn(&AccessibleValue, &mut Window, &mut App) + 'static) -> Self {
+        #[cfg(windows)]
+        {
+            let mut el = self;
+            if let Some(control) = &mut el.interactivity().accessible
+                && matches!(control.role, AccessibleRole::Slider { .. } | AccessibleRole::Number { .. })
+            {
+                control.setter = Some(Rc::new(setter));
+            }
+            el
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = setter;
+            self
+        }
     }
 
     /// Tracks a focus handle (focus styles, key dispatch, tab stops).

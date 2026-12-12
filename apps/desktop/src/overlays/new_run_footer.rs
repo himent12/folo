@@ -143,7 +143,7 @@ impl FoloApp {
         );
         let provisions = cloud.is_some_and(|c| self.cloud_provisions(c));
         let run_on_help: SharedString = match cloud {
-            None => "Trains here, on the device chosen under Model".into(),
+            None => "Trains here on the device selected below".into(),
             Some(c) if provisions => {
                 format!("A GPU rented from {} for this run, by the hour", self.provider_name(&c.provider))
                     .into()
@@ -287,25 +287,27 @@ impl FoloApp {
             .flex_none();
         let price = offer.as_ref().and_then(|o| o.price_per_hour);
         let limit: SharedString = match (provisions, price) {
-            (true, Some(p)) => format!("The run is stopped and the instance terminated after this long at the latest. It cannot cost more than {}.", fmt_cost(p * hours as f64)).into(),
-            (true, None) => "The run is stopped and the instance terminated after this long at the latest.".into(),
-            (false, _) => "The run is stopped after this long at the latest.".into(),
+            (true, Some(p)) => format!(
+                "At this limit, FOLO requests shutdown and release (estimated cost {}). Billing can continue until release is confirmed.",
+                fmt_cost(p * hours as f64)
+            ).into(),
+            (true, None) => "At this limit, FOLO requests shutdown and release. Billing can continue until release is confirmed.".into(),
+            (false, _) => "FOLO requests a stop at this time. You manage the remote server.".into(),
         };
-        let stop_after = vstack(8.).child(field_label(&t, "Stop after")).child(
-            hstack(12.)
-                .child(
-                    hstack(6.)
-                        .flex_none()
-                        .child(hours_box)
-                        .child(text(ty::SM, t.text_secondary).child("hours")),
-                )
-                .child(match error_on(ComputeField::StopAfter) {
-                    Some(e) => danger_wrap(&t, e).flex_1().min_w_0(),
-                    None if hours_bad => danger_wrap(&t, "Enter hours from 0.25 to 720").flex_1().min_w_0(),
-                    None => help_wrap(&t, limit).flex_1().min_w_0(),
-                }),
-        );
-        vstack(14.).child(two_col(left, right)).child(stop_after).into_any_element()
+        let stop_after = hstack(12.)
+            .child(field_label(&t, "Stop after").flex_none())
+            .child(
+                hstack(6.).flex_none().child(hours_box).child(text(ty::SM, t.text_secondary).child("hours")),
+            )
+            .child(match error_on(ComputeField::StopAfter) {
+                Some(e) => danger_wrap(&t, e).flex_1().min_w_0(),
+                None if hours_bad => danger_wrap(&t, "Enter hours from 0.25 to 720").flex_1().min_w_0(),
+                None => help_wrap(&t, limit).flex_1().min_w_0(),
+            });
+        vstack(if window.viewport_size().height < px(760.) { 8. } else { 12. })
+            .child(two_col(left, right))
+            .child(stop_after)
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -616,11 +618,13 @@ impl FoloApp {
                         cx,
                     )),
                 ))
-                .child(fact("Limit", limit_text(price, hours, hours_bad).into()))
+                .child(fact(if price.is_some() { "Est. at limit" } else { "Stop after" }, limit_text(price, hours, hours_bad).into()))
         });
-        let footer = vstack(10.)
+        let short = window.viewport_size().height < px(760.);
+        let footer = vstack(if short { 6. } else { 10. })
             .px(px(20.))
-            .py(px(14.))
+            .py(px(if short { 8. } else { 14. }))
+            .flex_none()
             .border_t_1()
             .border_color(t.line_subtle)
             .bg(t.bg_raised)
@@ -629,19 +633,18 @@ impl FoloApp {
             .child(hstack(12.).justify_between().child(estimate_line.flex_1()).child(
                 hstack(8.).flex_none().child(cancel).child(start).child(shortcut(&t, &["Ctrl", "Enter"])),
             ));
-        let subtitle: SharedString = match (&busy_with, &runs_on) {
-            (_, Some(on)) => format!("Trains on {on} and streams metrics into the run dashboard.").into(),
-            (Some(n), None) => {
-                format!("{n} is training; this run queues and starts when it finishes.").into()
-            }
-            (None, None) => "Trains on this machine and streams metrics into the run dashboard.".into(),
+        let target = match (&busy_with, &runs_on) {
+            (_, Some(on)) => on.clone(),
+            (Some(n), None) => format!("Queues after {n}"),
+            (None, None) => "This machine".to_owned(),
         };
+        let subtitle = format!("{}  ·  {imgsz} px  ·  Batch {batch}  ·  {target}", model_arch.as_str());
         self.dialog_frame(
             &t,
             "new-run",
             720.,
             "New training run",
-            Some(subtitle),
+            Some(subtitle.into()),
             body,
             footer,
             window,

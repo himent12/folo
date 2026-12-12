@@ -2,11 +2,11 @@
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AccessibleRole, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::{ScreenDivExt, cls_name, col, hstack, sm, tip, vstack, xs, xs_tnum};
+use super::{ScreenDivExt, cls_name, col, hstack, sm, sync_disabled_focus, vstack, xs, xs_tnum};
 use crate::api::{BBox, LabelImage, LabelImageStatus, LabelJob};
 use crate::app::FoloApp;
 use crate::controls::Btn;
@@ -23,14 +23,29 @@ impl FoloApp {
         draft_boxes: &[BBox],
         draft_rev: &str,
         sel_box: Option<usize>,
-        dirty: bool,
         disabled: bool,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (jid, img_id) = (job.id.clone(), active.id.clone());
         let confirming_img = self.label.confirm_delete_image.as_ref() == Some(&(jid.clone(), img_id.clone()));
+        let add_off = self.label_add_box_blocked(&jid, active);
+        sync_disabled_focus(self, "label-add-box", add_off.is_some(), window, cx);
+        let accessible = window.accessibility_requested();
+        let short = window.viewport_size().height < px(700.);
         let mut ui = self.kit(window, cx);
+        let add_box = ui.opt_tip(
+            "label-add-box",
+            "Add box",
+            Btn::Secondary,
+            Some("icons/plus.svg"),
+            add_off,
+            (
+                "Add a box in the centre of the view. Move with arrows, resize with Ctrl + arrows.",
+                Some("N on canvas"),
+            ),
+            FoloApp::add_label_box,
+        );
         let remove_img_btn = if disabled {
             ui.dis("label-rm-img", "Remove image", Btn::Secondary, None, "Busy")
         } else {
@@ -58,8 +73,17 @@ impl FoloApp {
                 let coords = format!("{:.0}×{:.0}", (b.x2 - b.x1).max(0.0), (b.y2 - b.y1).max(0.0));
                 let row = hstack(8.)
                     .id(("label-box", i))
+                    .when(accessible, |d| {
+                        let state = if is_sel { "selected" } else { "not selected" };
+                        let value = format!("Class {}, {coords} pixels, {state}", u64::from(b.class) + 1);
+                        d.accessible(
+                            "Annotation",
+                            AccessibleRole::IndexedButton { number: i + 1, value: value.into() },
+                        )
+                    })
                     .px(px(8.))
                     .h(px(30.))
+                    .flex_none()
                     .rounded(px(radius::SM))
                     .cursor_pointer()
                     .when(is_sel, |d| d.bg(t.bg_active))
@@ -76,8 +100,13 @@ impl FoloApp {
                     )
                     .child(xs_tnum(t.text_tertiary, coords));
                 let (img_for_row, rev_for_row) = (img_id.clone(), draft_rev.to_string());
-                ui.bind_any(row, &format!("label-box-{i}"), radius::SM, move |this, _, cx| {
+                ui.bind_any(row, &format!("label-box-{i}"), radius::SM, move |this, w, cx| {
                     this.toggle_label_box(img_for_row.clone(), i, rev_for_row.clone());
+                    if this.label.selected_box.is_some() {
+                        this.label.show_boxes = true;
+                        this.label.editor.tool = crate::label::EditTool::Select;
+                        this.focus_key_and_reveal("label-stage", w, cx);
+                    }
                     cx.notify();
                 })
             })
@@ -88,55 +117,72 @@ impl FoloApp {
                 .and_then(|s| draft_boxes.get(s).map(|b| b.class))
                 .unwrap_or_else(|| self.label.editor.clamped_draw_class(job.classes.len()))
                 as usize;
-            let heading = if sel_box.is_some() { "Reclassify (1–9)" } else { "Draw class (1–9)" };
+            let heading = if sel_box.is_some() { "Reclassify" } else { "Draw class" };
+            // Keep room for four full annotation rows at the minimum window height.
+            if job.classes.len() <= 3 && !short {
+                let rows = job.classes.iter().enumerate().map(|(ci, name)| {
+                    let (j, i) = (jid.clone(), img_id.clone());
+                    let key = format!("label-recls-{ci}");
+                    let on = ci == active_cls;
+                    let row = hstack(8.)
+                        .id(SharedString::from(key.clone()))
+                        .when(accessible, |d| {
+                            let value = if on { "selected" } else { "not selected" };
+                            d.accessible(
+                                "Class",
+                                AccessibleRole::IndexedButton { number: ci + 1, value: value.into() },
+                            )
+                        })
+                        .h(px(28.))
+                        .px(px(8.))
+                        .rounded(px(radius::SM))
+                        .cursor_pointer()
+                        .when(on, |d| d.bg(t.bg_selected))
+                        .hover(|s| s.bg(t.bg_hover))
+                        .active(|s| s.bg(t.bg_active))
+                        .child(class_swatch(t, ci as u32, 8.))
+                        .child(sm(t.text_primary, name.clone()).grow().ellipsis())
+                        .when(on, |d| d.child(icon("icons/check.svg", 14., t.text_primary)))
+                        .child(kbd(t, (ci + 1).to_string()))
+                        .tooltip(super::tip0(name.clone()));
+                    ui.bind_any(row, &key, radius::SM, move |this, _, cx| {
+                        this.set_label_draw_class(&j, &i, ci as u32, cx)
+                    })
+                });
+                return vstack(4.).flex_none().p(px(8.)).rule_t(t).child(overline(t, heading)).children(rows);
+            }
             let active_key_badge = (active_cls < 9).then(|| kbd(t, format!("{}", active_cls + 1)));
-            let picker_body: AnyElement = if job.classes.len() > 9 {
-                let options = job
-                    .classes
-                    .iter()
-                    .enumerate()
-                    .map(|(ci, name)| {
-                        (
-                            SharedString::from(name.clone()),
-                            (ci < 9).then(|| SharedString::from(format!("Key {}", ci + 1))),
-                        )
-                    })
-                    .collect();
-                let (j, i) = (jid.clone(), img_id.clone());
-                ui.select(
-                    "label-class-picker",
-                    cls_name(&job.classes, active_cls as u32).into(),
-                    options,
-                    active_cls,
-                    move |this, idx, cx| this.set_label_draw_class(&j, &i, idx as u32, cx),
-                )
-            } else {
-                const KEY_HINTS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
-                let chips: Vec<AnyElement> = job
-                    .classes
-                    .iter()
-                    .enumerate()
-                    .map(|(ci, name)| {
-                        let (j, i, cls_u32) = (jid.clone(), img_id.clone(), ci as u32);
-                        let tip_msg = if sel_box.is_some() {
-                            format!("Relabel selected box to {name}")
-                        } else {
-                            format!("Switch draw class to {name}")
-                        };
-                        ui.chip(
-                            &format!("label-recls-{ci}"),
-                            format!("[{}] {name}", ci + 1),
-                            active_cls == ci,
-                            Some(cls_u32),
-                            None,
-                            move |this, _, cx| this.set_label_draw_class(&j, &i, cls_u32, cx),
-                        )
-                        .tooltip(tip(tip_msg, KEY_HINTS.get(ci).copied()))
-                        .into_any_element()
-                    })
-                    .collect();
-                div().flex().flex_wrap().gap(px(4.)).children(chips).into_any_element()
-            };
+            let options = job
+                .classes
+                .iter()
+                .enumerate()
+                .map(|(ci, name)| {
+                    (
+                        SharedString::from(name.clone()),
+                        (ci < 9).then(|| SharedString::from(format!("Key {}", ci + 1))),
+                    )
+                })
+                .collect();
+            let (j, i) = (jid.clone(), img_id.clone());
+            let swatches: Vec<_> = (0..job.classes.len()).map(|i| Some(i as u32)).collect();
+            let picker_body = self.class_select(
+                "label-class-picker",
+                cls_name(&job.classes, active_cls as u32).into(),
+                options,
+                &swatches,
+                active_cls,
+                window,
+                ui.cx,
+                std::rc::Rc::new(move |this, idx, _, cx| this.set_label_draw_class(&j, &i, idx as u32, cx)),
+            );
+            if short {
+                return hstack(8.)
+                    .flex_none()
+                    .p(px(8.))
+                    .rule_t(t)
+                    .child(overline(t, heading).flex_none())
+                    .child(div().flex_1().min_w_0().child(picker_body));
+            }
             vstack(6.)
                 .flex_none()
                 .p(px(8.))
@@ -155,14 +201,18 @@ impl FoloApp {
             .child(
                 div()
                     .px(px(10.))
-                    .h(px(32.))
+                    .h(px(40.))
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_between()
                     .rule_b(t)
-                    .child(overline(t, if dirty { "Boxes · edited" } else { "Boxes" }))
-                    .child(xs_tnum(t.text_tertiary, draft_boxes.len().to_string())),
+                    .child(
+                        hstack(6.)
+                            .child(overline(t, "Boxes"))
+                            .child(xs_tnum(t.text_tertiary, draft_boxes.len().to_string())),
+                    )
+                    .child(add_box),
             )
             .child(
                 vstack(2.)

@@ -208,6 +208,7 @@ impl FoloApp {
         };
         if matches!(route, Route::Model(_)) {
             self.cm_cell = None;
+            self.cm_anchor = (0, 0);
         }
         if route == self.route {
             return;
@@ -290,6 +291,7 @@ impl FoloApp {
     }
 
     fn after_navigate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cloud.reveal_instance = None;
         if self.route == Route::Settings {
             if !self.throughput.is_loading() {
                 self.throughput = Load::Idle;

@@ -23,7 +23,7 @@ impl FoloApp {
             let body = if two_columns(window) {
                 div()
                     .flex()
-                    .child(div().w(folo_ui::relative(1. / 3.)).flex_none().grid().grid_cols(2).children(
+                    .child(div().w(px(self.side_w(window) - 1.)).flex_none().grid().grid_cols(2).children(
                         (0..4).map(|c| {
                             div()
                                 .min_w_0()
@@ -55,13 +55,13 @@ impl FoloApp {
                 .flex_col()
                 .child(
                     hstack(0.)
-                        .h(px(48.))
+                        .h(px(52.))
                         .px(px(16.))
                         .child(div().w(px(260.)).h(px(18.)).child(skeleton(&t, "hero-title"))),
                 )
-                .child(div().h(px(2.)).bg(t.bg_inset))
+                .child(div().h(px(3.)).bg(t.bg_active))
                 .child(body)
-                .child(hstack(24.).h(px(36.)).px(px(16.)).rule_t(&t).children(
+                .child(hstack(24.).h(px(40.)).px(px(16.)).rule_t(&t).children(
                     (0..3).map(|i| div().w(px(150.)).h(px(10.)).child(sk(format!("hero-meter-{i}")))),
                 ))
                 .into_any_element();
@@ -130,11 +130,15 @@ impl FoloApp {
                 .child(sm(t.text_secondary, what))
                 .into_any_element();
         };
+        if self.store.health.error().is_some() {
+            return sm(t.text_tertiary, "Hardware readings unavailable while disconnected")
+                .into_any_element();
+        }
         let cell_base = || hstack(10.).grow().px(px(16.));
         let cell = |label: SharedString, value: String, frac: f32, color: Hsla| {
             cell_base()
-                .child(sm(t.text_secondary, label).flex_none().nw())
-                .child(div().flex_1().min_w(px(80.)).child(progress(&t, frac, color, 4.)))
+                .child(sm(t.text_secondary, label).min_w_0().ellipsis())
+                .child(div().flex_1().min_w(px(36.)).child(progress(&t, frac, color, 4.)))
                 .child(sm_tnum(t.text_primary, value).flex_none().nw())
         };
         let mut row = hstack(0.).h(px(48.));
@@ -148,8 +152,8 @@ impl FoloApp {
                         if u > 0.95 { t.warning_solid } else { t.text_tertiary },
                     ),
                     None => cell_base()
-                        .child(sm(t.text_secondary, gpu_label(g)).flex_none().nw())
-                        .child(sm(t.text_tertiary, "load unknown").min_w_0().ellipsis()),
+                        .child(sm(t.text_secondary, gpu_label(g)).min_w_0().ellipsis().flex_1())
+                        .child(sm(t.text_tertiary, "Load —").flex_none().nw()),
                 })
                 .child(vline(&t));
         }

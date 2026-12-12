@@ -24,8 +24,17 @@ try {
   for (const path of paths) {
     const page = await browser.newPage();
     watchPage(page, problems, { base: server.base, prefix: path });
-    await page.goto(`${server.base}/#${path}`, { waitUntil: 'networkidle' });
-    await page.waitForTimeout(1500);
+    // A run keeps its SSE request open even after its final epoch. Wait for the screen and
+    // the visible data to load, so that a healthy live connection cannot time out the smoke test.
+    await page.goto(`${server.base}/#${path}`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => {
+      if (!document.querySelector('.conn.live, .conn.offline') || !document.querySelector('main h1, main [role=alert]')) return false;
+      return ![...document.querySelectorAll('main .sk')].some((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width && r.height && r.top < innerHeight && r.bottom > 0;
+      });
+    });
+    await page.evaluate(() => document.fonts.ready);
     const mode = await page.evaluate(() => document.querySelector('.conn')?.textContent?.trim());
     if (!mode?.startsWith('Connected')) problems.push(`${path}: not connected to the server (status: ${mode})`);
     for (const e of (await page.locator('[role=alert]').allTextContents()).filter((t) => t.trim() && !/^\s*Failed at epoch/.test(t)))

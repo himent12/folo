@@ -78,6 +78,24 @@ describe('Playground: Compare A/B and Export', () => {
     divider.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', shiftKey: true, bubbles: true }));
     flushSync();
     expect(divider.getAttribute('aria-valuenow')).toBe('60');
+
+    const surface = divider.parentElement!;
+    vi.spyOn(surface, 'getBoundingClientRect').mockReturnValue(new DOMRect(16, 50, 300, 220));
+    for (const [key, start, x] of [['Home', 0, 40], ['End', 100, 292]] as const) {
+      divider.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+      flushSync();
+      expect(divider.getAttribute('aria-valuenow')).toBe(String(start));
+      expect(surface.querySelector<HTMLElement>('.split-line')!.style.left).toBe(`${start}%`);
+      // Picking up the inset grip must not move the image split.
+      divider.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 2, clientX: x, button: 0, bubbles: true }));
+      flushSync();
+      expect(divider.getAttribute('aria-valuenow')).toBe(String(start));
+      const edge = start === 0 ? 316 : 16;
+      window.dispatchEvent(new PointerEvent('pointermove', { pointerId: 2, clientX: (edge + x) / 2 }));
+      flushSync();
+      expect(divider.getAttribute('aria-valuenow')).toBe('50');
+      window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 2 }));
+    }
     click(btn(target, /^Side by side$/, '[role="radio"]'));
     const stage = await until(() => target.querySelector('[data-compare-view="side-by-side"]'), 'side-by-side stage restored');
 

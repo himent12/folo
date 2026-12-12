@@ -25,7 +25,8 @@ function cutWhenNarrow(node: HTMLElement) {
 export default function PathText(props: PathTextProps) {
   const parts = computed(() => splitPath(props.path));
   return (
-    <span class={`ui-path mono ${props.class ?? ''}`} title={props.path} aria-label={props.path} use:cutWhenNarrow>
+    <span class={`ui-path mono ${props.class ?? ''}`} title={props.path} use:cutWhenNarrow>
+      <span class="sr-only">{props.path}</span>
       {parts.get().head ? (
         <>
           <span class="head" aria-hidden="true">{parts.get().head}</span>

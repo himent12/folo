@@ -45,8 +45,9 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = theme(cx);
-        let live = r.status == RunStatus::Running;
-        let end = run_end(r.status);
+        let stale = self.store.run_is_stale(r);
+        let live = !stale && r.status == RunStatus::Running;
+        let end = run_end(r.status, stale);
         let trail = end.trailing();
         let (cursor, hover_on) = (self.chart_hover, self.chart_hover_on);
         let hover_of = move |id: &str| cursor_on(cursor, hover_on, id);
@@ -118,7 +119,7 @@ impl FoloApp {
         };
 
         let short = window.viewport_size().height < px(700.);
-        let (primary_h, secondary_h) = if short { (140., 110.) } else { (220., 140.) };
+        let (primary_h, secondary_h) = if short { (128., 110.) } else { (220., 140.) };
         let (smooth_on, log_on) = (self.run_chart_opts.loss_smooth, self.run_chart_opts.loss_log_y);
         let ema = if smooth_on { LOSS_EMA } else { 0.0 };
         let (names, colors) = (["box", "cls", "dfl", "total"], t.loss_colors());
@@ -153,8 +154,8 @@ impl FoloApp {
         let mut map = base(
             "run-map",
             vec![
-                Series::new("mAP50-95", t.chart_series[0], d.map50_95.clone()).area().end(end).width(1.75),
-                Series::new("mAP50", t.chart_series[1], d.map50.clone()).width(1.25).dashed().end(trail),
+                Series::new("mAP50-95", t.chart_series[0], d.map50_95.clone()).area().end(end).width(2.),
+                Series::new("mAP50", t.chart_series[1], d.map50.clone()).width(1.5).dashed().end(trail),
             ],
             primary_h,
         );
@@ -198,7 +199,7 @@ impl FoloApp {
 
         let mut ips = base(
             "run-ips",
-            vec![Series::new("imgs/s", t.chart_series[4], d.ips.clone()).area().end(end)],
+            vec![Series::new("img/s", t.chart_series[4], d.ips.clone()).area().end(end)],
             secondary_h,
         );
         (ips.y_range, ips.y_ticks) = (Some((0., linear_top(d.ips_max, 3))), 3);
@@ -213,9 +214,9 @@ impl FoloApp {
             if !x.is_finite() {
                 "–".into()
             } else if x >= 100. {
-                format!("{x:.0} imgs/s")
+                format!("{x:.0} img/s")
             } else {
-                format!("{x:.1} imgs/s")
+                format!("{x:.1} img/s")
             }
         };
 
@@ -277,6 +278,24 @@ impl FoloApp {
             })
             .collect();
 
+        let plot = |spec: LineChart, validation: bool| {
+            if spec.series.iter().any(|s| !s.points.is_empty()) {
+                return line_chart(&t, spec);
+            }
+            let message = match (r.status.is_active(), validation) {
+                (true, true) => "Waiting for the first validation.",
+                (true, false) => "Waiting for training steps.",
+                (false, true) => "No validation results recorded.",
+                (false, false) => "No steps recorded for this metric.",
+            };
+            div()
+                .h(px(spec.height))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(text(ty::BASE, t.text_secondary).child(message))
+                .into_any_element()
+        };
         let card = |title: &str, sub: &str, extra: AnyElement, chart: AnyElement| {
             panel(&t).grow_min0().child(chart_section(&t, title, sub, extra, chart, short))
         };
@@ -391,7 +410,18 @@ impl FoloApp {
                 q.into()
             }
         };
-        let map_caption = zoom("per epoch", map_max);
+        let scoped = |id: &str, points: &[(f32, f32)], caption: &str| {
+            inspection_caption(caption, points, cursor.is_some(), hover_of(id).map(|x| x * total), spe)
+        };
+        let map_caption = scoped(
+            "run-map",
+            &d.map50_95,
+            &zoom(if cursor.is_some() { "validation" } else { "per epoch" }, map_max),
+        );
+        let loss_caption = scoped("run-loss", &d.loss[3], &loss_caption);
+        let pr_caption = scoped("run-pr", &d.precision, &zoom(&pr_caption(pr_conf, split, true), pr_max));
+        let lr_caption = scoped("run-lr", &d.lr, &lr_caption);
+        let ips_caption = scoped("run-ips", &d.ips, "per step · images / sec");
         let map_footer = x_switch.is_some() || crate::charts::domain::unit_zoomed(map_max);
         let map_card = custom_card(
             panel_header(&t, map_title).min_w_0().child(
@@ -403,14 +433,14 @@ impl FoloApp {
                     .children(x_switch),
             ),
             map_legend,
-            line_chart(&t, map),
+            plot(map, true),
             if map_footer { 4. } else { 6. },
             map_footer.then(|| text(ty::SM, t.text_tertiary).ellipsis().child(map_caption)),
         );
         let loss_card = custom_card(
             panel_header(&t, "Training loss").child(hstack(6.).child(loss_smooth_seg).child(loss_scale_seg)),
             loss_legend,
-            line_chart(&t, loss),
+            plot(loss, false),
             4.,
             Some(text(ty::SM, t.text_tertiary).tnum().ellipsis().child(loss_caption)),
         );
@@ -423,21 +453,12 @@ impl FoloApp {
                 if even_primary { 0.5 } else { 0.4 },
             ))
             .child(row(
-                card(
-                    "Precision / Recall",
-                    &zoom(&pr_caption(pr_conf, split, true), pr_max),
-                    pr_legend,
-                    line_chart(&t, pr),
-                )
-                .into_any_element(),
-                card("Learning rate", &lr_caption, lr_legend, line_chart(&t, lr)).into_any_element(),
+                card("Precision / Recall", &pr_caption, pr_legend, plot(pr, true)).into_any_element(),
+                card("Learning rate", &lr_caption, lr_legend, plot(lr, false)).into_any_element(),
                 0.6,
                 0.4,
             ))
-            .child(
-                card("Throughput", "per step · images / sec", ips_legend, line_chart(&t, ips))
-                    .into_any_element(),
-            );
+            .child(card("Throughput", &ips_caption, ips_legend, plot(ips, false)).into_any_element());
 
         let recorded = d.loss[3]
             .last()
@@ -488,6 +509,27 @@ impl FoloApp {
     }
 }
 
+/// A hovered legend follows the nearest recorded point. Neighbouring legends
+/// still report their last measurement, even when their x axes are aligned.
+fn inspection_caption(
+    caption: &str,
+    points: &[(f32, f32)],
+    inspecting: bool,
+    cursor_x: Option<f32>,
+    steps_per_epoch: u64,
+) -> String {
+    if !inspecting || points.is_empty() {
+        return caption.into();
+    }
+    match cursor_x {
+        Some(x) => match crate::charts::nearest(points, x) {
+            Some(i) => format!("Epoch {} · {caption}", epoch_at(points[i].0, steps_per_epoch)),
+            None => caption.into(),
+        },
+        None => format!("Latest · {caption}"),
+    }
+}
+
 fn cursor_on(cursor: Option<f32>, on: Option<&'static str>, id: &str) -> Option<f32> {
     cursor.filter(|_| on.unwrap_or(FIRST_CHART) == id)
 }
@@ -525,6 +567,17 @@ fn fitted_total(kept: u32, last_step_epoch: Option<u32>) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cursor_caption_distinguishes_the_inspected_epoch_from_the_latest_point() {
+        let p = &[(1., 0.3), (2.25, 0.4)];
+        let scope = |active, cursor| super::inspection_caption("loss", p, active, cursor, 4);
+        assert_eq!(scope(false, None), "loss");
+        assert_eq!(scope(true, None), "Latest · loss");
+        assert_eq!(scope(true, Some(4.)), "Epoch 3 · loss");
+        assert_eq!(scope(true, Some(1.2)), "Epoch 1 · loss");
+        assert_eq!(super::inspection_caption("loss", &[], true, None, 4), "loss");
+    }
+
     use super::super::{chart_hovered, log_range};
     use super::*;
 

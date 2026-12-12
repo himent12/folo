@@ -309,7 +309,7 @@ impl FoloApp {
             .min_w_0()
             .child(
                 div().id("ds-title").min_w_0().flex_shrink().tooltip(tip0(ds.name.clone())).child(
-                    text(ty::XL, t.text_primary)
+                    text(ty::X2XL, t.text_primary)
                         .max_w(px(if narrow_vp { 300. } else { 560. }))
                         .ellipsis()
                         .child(ds.name.clone()),

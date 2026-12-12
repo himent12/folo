@@ -72,7 +72,7 @@ describe('Compare runs: phone pagination, desktop diffs, shortcuts, and deep lin
     click(chipD);
     expect(chipD.getAttribute('aria-pressed')).toBe('true');
     check(names[0]!, names[2]!);
-    click(q<HTMLButtonElement>(`#cmp-table button[aria-label="Make ${names[2]} the baseline"]`, target)!);
+    click(q<HTMLButtonElement>(`#cmp-table button[aria-label="Swap baseline to ${names[2]}"]`, target)!);
     check(names[2]!, names[0]!);
     click(chipButtons(target).find((b) => b.textContent === names[1])!);
     check(names[2]!, names[0]!);

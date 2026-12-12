@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, Div, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Window, div, px,
+    AccessibleRole, AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use super::{
@@ -17,7 +18,7 @@ use crate::api::{Model, ModelEval, PrCurve, Split};
 use crate::app::FoloApp;
 use crate::charts::{HoverFn, LineChart, Series, line_chart};
 use crate::controls::{Btn, tip};
-use crate::screens::playground::fmt_threshold;
+use crate::screens::playground::{calibrated_classes, fmt_threshold};
 use crate::store::Load;
 use crate::theme::{radius, theme, ty};
 use crate::ui::*;
@@ -57,6 +58,26 @@ pub(super) fn operating_dots(m: &Model, ev: &ModelEval, lit: &[u32]) -> Vec<(f32
         .filter(|c| lit.contains(&c.class))
         .map(|c| (c.recall, c.precision, Some(c.class)));
     whole.into_iter().chain(classes).collect()
+}
+
+// Describe the same values as the plotted legend without publishing private class names.
+fn pr_readout(
+    recall: Option<f32>,
+    mean: &crate::charts::Points,
+    curves: &[(u32, crate::charts::Points)],
+    lit: &[u32],
+) -> String {
+    let Some(r) = recall else { return "Use the arrow keys to inspect precision at a recall value.".into() };
+    let value = |p: &crate::charts::Points| {
+        crate::charts::value_near(p, r, 1.).map_or("unavailable".to_string(), |x| format!("{x:.3}"))
+    };
+    let mut out = format!("Recall {r:.2}. All classes precision {}.", value(mean));
+    for &id in lit {
+        if let Some((_, points)) = curves.iter().find(|(c, _)| *c == id) {
+            out.push_str(&format!(" Class {} precision {}.", u64::from(id) + 1, value(points)));
+        }
+    }
+    out
 }
 
 impl FoloApp {
@@ -126,8 +147,10 @@ impl FoloApp {
             .map(|(r, p, c)| (r, p, c.map_or(t.text_primary, |c| t.class_stroke(c))))
             .collect();
         chart.ease_key = crate::charts::ease_key(&m.id);
+        // Leave room for the Recall axis, even when the operating point wraps in the KPI strip.
+        let plot_h = (f32::from(window.viewport_size().height) - 396.).clamp(216., PLOT_H);
         (chart.height, chart.hover, chart.on_hover, chart.readout) =
-            (PLOT_H, self.pr_hover, Some(on_hover), false);
+            (plot_h, self.pr_hover, Some(on_hover), false);
 
         let hover = self.pr_hover;
         let reading = |label: String, swatch: Div, pts: &crate::charts::Points, rest: Option<f32>| {
@@ -169,15 +192,20 @@ impl FoloApp {
             0.01,
             1.0,
             crate::controls::Cursor::Pr,
-            div().pl(px(12.)).py(px(8.)).child(line_chart(&t, chart)),
+            div().pl(px(12.)).pr(px(8.)).py(px(8.)).child(line_chart(&t, chart))
+                .when(window.accessibility_requested(), |d| d.accessible(
+                    "Precision and recall",
+                    AccessibleRole::Chart {
+                        value: pr_readout(hover, &mean, &curves, &lit).into(),
+                        help: "Left and Right change recall. Hold Shift for larger steps. Escape clears the reading.",
+                    },
+                )),
             window,
             cx,
         ));
         let stacked = self.content_width(window) < 940.;
         let table = self.class_table(m, ev, &lit, !stacked, window, cx);
-        let best_conf = super::detail::run_metrics(m)
-            .and_then(|mm| operating_conf(mm.best_f1_conf, mm.precision, mm.recall))
-            .or_else(|| ev.best_f1_conf.filter(|c| c.is_finite() && (0.0..=1.0).contains(c)));
+        let best_conf = super::recommended_conf(m, Some(ev));
         let cal_dataset = ev.dataset_id.clone().or_else(|| {
             m.run_id.as_deref().and_then(|rid| self.store.run(rid)).map(|r| r.config.dataset_id.clone())
         });
@@ -190,7 +218,7 @@ impl FoloApp {
         });
         let cal_state = self.store.calibrations.get(&m.id).cloned();
         let cal_loading = matches!(cal_state, Some(Load::Loading));
-        let cal_ready = matches!(&cal_state, Some(Load::Ready(cal)) if !cal.is_empty());
+        let cal_ready = matches!(&cal_state, Some(Load::Ready(cal)) if super::useful_calibration(cal));
 
         let (cal_btn, open_pg_btn) = {
             let mut u = self.mctx(window, cx);
@@ -218,10 +246,10 @@ impl FoloApp {
                 .into_any_element()
             });
             let mid = m.id.clone();
-            let open_pg_btn = u
-                .btn(
+            let open_pg_btn = (cal_ready || best_conf.is_some()).then(|| {
+                u.btn(
                     "pr-open-playground",
-                    if cal_ready { "Open calibrated in Playground" } else { "Open in Playground" },
+                    if cal_ready { "Use calibrated cutoffs" } else { "Use best F1 cutoff" },
                     if cal_ready { Btn::Primary } else { Btn::Secondary },
                     Some("icons/scan-eye.svg"),
                     move |t, w, cx| t.open_model_in_playground(mid.clone(), true, w, cx),
@@ -234,17 +262,22 @@ impl FoloApp {
                     },
                     None,
                 ))
-                .into_any_element();
+                .into_any_element()
+            });
             (cal_btn, open_pg_btn)
         };
 
         let bar_style = |d: Div, bg: folo_ui::Hsla| d.pad_xy(16., 8.).rule_b(&t).bg(bg);
         let cal_bar: Option<AnyElement> = match cal_state {
-            Some(Load::Ready(cal)) if cal.is_empty() => Some(
+            Some(Load::Ready(cal)) if !cal_ready => Some(
                 bar_style(row(8.), t.bg_raised)
                     .child(muted_wrap(
                         &t,
-                        "No ground-truth boxes in this split to calibrate per-class thresholds.",
+                        if cal.is_empty() {
+                            "No ground-truth boxes in this split to calibrate per-class thresholds."
+                        } else {
+                            "Calibration found no useful confidence threshold on this split."
+                        },
                     ))
                     .into_any_element(),
             ),
@@ -256,8 +289,9 @@ impl FoloApp {
                     Some("icons/copy.svg"),
                     move |t, _, cx| t.copy_model_calibration_json(&mid_copy, cx),
                 );
-                let extra = cal.per_class.len().saturating_sub(6);
-                let chips = cal.per_class.iter().take(6).map(|ct| {
+                let count = calibrated_classes(&cal).count();
+                let extra = count.saturating_sub(6);
+                let chips = calibrated_classes(&cal).take(6).map(|ct| {
                     row(4.)
                         .pad_xy(6., 2.)
                         .surface(t.bg_inset, t.line_subtle, radius::SM)
@@ -283,6 +317,12 @@ impl FoloApp {
                                 .children(chips)
                                 .when(extra > 0, |d| {
                                     d.child(text(ty::XS, t.text_tertiary).child(format!("+{extra} more")))
+                                })
+                                .when(count < cal.per_class.len(), |d| {
+                                    d.child(sm_wrap(
+                                        t.text_secondary,
+                                        "Classes with zero F1 use the global cutoff.",
+                                    ))
                                 }),
                         )
                         .child(copy_btn)
@@ -314,13 +354,16 @@ impl FoloApp {
             _ => None,
         };
 
-        let header_meta = best_conf
-            .map_or_else(|| "IoU 0.50".into(), |c| format!("IoU 0.50 · best F1 @ {}", fmt_threshold(c)));
+        let header_meta = match best_conf {
+            Some(c) => format!("IoU 0.50 · best F1 @ {}", fmt_threshold(c)),
+            None if ev.best_f1_conf.is_some() => "IoU 0.50 · no useful threshold".into(),
+            None => "IoU 0.50".into(),
+        };
         panel_col(&t)
             .grow_min0()
             .child(
                 panel_header(&t, "Precision–recall").child(
-                    wrap_row(8.).child(caption(&t, &header_meta)).children(cal_btn).child(open_pg_btn),
+                    wrap_row(8.).child(caption(&t, &header_meta)).children(cal_btn).children(open_pg_btn),
                 ),
             )
             .children(cal_bar)
@@ -365,6 +408,16 @@ mod tests {
     }
 
     #[test]
+    fn accessible_pr_values_include_only_the_mean_and_lit_classes() {
+        let mean = Arc::new(vec![(0., 1.), (0.5, 0.67)]);
+        let curves = [(0, mean.clone()), (3, Arc::new(vec![(0.5, 0.25)]))];
+        assert_eq!(
+            pr_readout(Some(0.5), &mean, &curves, &[3]),
+            "Recall 0.50. All classes precision 0.670. Class 4 precision 0.250."
+        );
+    }
+
+    #[test]
     fn the_mean_curve_is_the_classes_mean_precision_at_each_recall() {
         let pr = [curve(0, &[1., 0.8, 0.6, 0.]), curve(1, &[0.6, 0.4, 0., 0.])];
         let m = mean_curve(&pr);
@@ -378,6 +431,21 @@ mod tests {
     fn a_curve_ends_at_its_last_recall_with_precision() {
         assert_eq!(trim_tail(vec![(0., 1.), (0.5, 0.5), (1., 0.)]), vec![(0., 1.), (0.5, 0.5)]);
         assert!(trim_tail(vec![(0., 0.), (1., 0.)]).is_empty());
+    }
+
+    #[test]
+    fn zero_f1_has_no_recommended_cutoff_even_if_the_model_has_older_metrics() {
+        use crate::api::{Backend, mock::MockBackend};
+        let api = MockBackend::new(4200, true);
+        let m = api.models().unwrap().into_iter().find(|m| m.run_id.is_some()).unwrap();
+        let mut ev = api.model_eval(&m.id).unwrap();
+        ev.best_f1_conf = Some(1.);
+        assert_eq!(super::super::recommended_conf(&m, Some(&ev)), Some(1.));
+        for c in &mut ev.per_class {
+            c.precision = 0.;
+            c.recall = 0.;
+        }
+        assert_eq!(super::super::recommended_conf(&m, Some(&ev)), None);
     }
 
     #[test]

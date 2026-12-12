@@ -133,10 +133,20 @@ describe('the Datasets list: refresh, sort, gating, ?add= dialogs, generation po
     expect(phoneIds(tDesk)).toEqual([]);
     for (const [v, want] of expected) { if (v) chooseOpt(q<HTMLSelectElement>('#datasets-sort', tDesk)!, v); expect(cardIds(tDesk)).toEqual(want); }
 
+    const layout = qa<HTMLButtonElement>('[aria-label="Dataset view"] button', tDesk);
+    click(layout[1]!);
+    expect(q('.cards', tDesk)).toBeNull();
+    expect(qa('.dataset-list .m-row .split', tDesk)).toHaveLength(fixtures.length);
+    expect(router.route.query.get('view')).toBe('list');
+    click(layout[0]!);
+    expect(cardIds(tDesk)).toEqual(expected.at(-1)![1]);
+    expect(router.route.query.has('view')).toBe(false);
+
     const mm = stubMatchMedia(true);
     const { target: tPhone } = openDatasets('/datasets', sortApi);
     await until(() => q('.phone-list .m-row', tPhone), 'phone rows');
     expect(cardIds(tPhone)).toEqual([]);
+    expect(q('[aria-label="Dataset view"]', tPhone)).toBeNull();
     for (const [v, want] of expected) { if (v) chooseOpt(q<HTMLSelectElement>('#datasets-sort', tPhone)!, v); expect(phoneIds(tPhone)).toEqual(want); }
     mm.setPhone(false);
 

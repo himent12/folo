@@ -36,6 +36,7 @@ export default function PrCurves(props: PrCurvesProps) {
   const phoneQuery = new MediaQuery(media.phone, false);
   const narrow = () => phoneQuery.current;
   const side = () => p.view === 'all' && width.get() >= SIDE_MIN;
+  const context = computed(() => prContext(p.ev, false));
   const many = computed(() => p.classes.length > 10);
   const order = computed(() => [...p.ev.perClass].sort((a, b) => (many.get() ? b.instances - a.instances : b.ap50 - a.ap50)));
   const toggle = (i: number) => selected.set((s) => (s.includes(i) ? s.filter((x) => x !== i) : [...s, i]));
@@ -167,7 +168,7 @@ export default function PrCurves(props: PrCurvesProps) {
               ) : <span class="hint">{narrow() ? 'Tap a class to trace its curve, the arrow for its details' : side() ? 'Hover a class to see its curve, click to trace it' : 'Select classes to trace their curves'}</span>}
             </p>
           </div>
-          <div class="scroll">
+          <div class="scroll" data-scrolls>
             <table class="table dense" class:fixed={narrow() || side()}>
               {narrow() ? <colgroup><col /><col class="c-ap" /><col class="c-ap95" /><col class="c-inst" /></colgroup>
                 : side() ? <colgroup><col /><col class="s-ap" /><col class="s-ap95" /><col class="s-p" /><col class="s-r" /><col class="s-inst" /></colgroup> : null}
@@ -212,7 +213,7 @@ export default function PrCurves(props: PrCurvesProps) {
                           <tr class="detail" class:on={on()} id={`pr-detail-${c().class}`}>
                             <td colspan={COLS_NARROW}>
                               <dl><For each={classMetrics(c())} key={(d) => d.label}>{(d) => <div><dt>{d().label}</dt><dd class="num">{d().value}</dd></div>}</For></dl>
-                              <p class="ctx">{prContext(p.ev.bestF1Conf)}</p>
+                              <p class="ctx">{prContext(p.ev) ?? 'No useful confidence threshold at IoU 0.50'}</p>
                             </td>
                           </tr>
                         ) : null}
@@ -226,7 +227,7 @@ export default function PrCurves(props: PrCurvesProps) {
           {!query.get() && !side() && listed.get().length > ROWS_MAX ? (
             <button type="button" class="more" aria-expanded={all.get()} onclick={() => all.set(!all.get())}>{all.get() ? `Show the first ${ROWS_MAX}` : `Show all ${listed.get().length}`}</button>
           ) : null}
-          <p class="foot">Evaluated on {imagesOf(p.ev.source, p.ev.images)} at IoU 0.50. Precision and recall {prContext(p.ev.bestF1Conf, false)}; instances are ground-truth boxes per class.</p>
+          <p class="foot">Evaluated on {imagesOf(p.ev.source, p.ev.images)} at IoU 0.50. {context.get() ? <>Precision and recall {context.get()}. </> : null}Instances are ground-truth boxes per class.</p>
         </div>
       </div>
     </div>
@@ -241,8 +242,10 @@ css`
   .side > .part { display: flex; flex-direction: column; min-width: 0; }
   .side > .legend-t { position: relative; border-left: 1px solid var(--line-subtle); }
   .side .t-in { position: absolute; inset: 0; display: flex; flex-direction: column; }
-  .side .scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
-  .side .scroll thead th { position: sticky; top: 0; z-index: 1; background: var(--bg-panel); }
+  /* Reserve the second legend line so tracing a class does not move the last row under the footer. */
+  .side .legend { min-height: calc(2 * var(--type-sm-line) + var(--space-4)); align-content: center; }
+  .side .scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scroll-padding-block: calc(var(--size-row) + var(--space-2)) var(--space-2); }
+  .side .scroll thead th { position: sticky; top: 0; z-index: 1; background: var(--bg-raised); box-shadow: 0 1px 0 var(--line-default); }
   .side .cls { max-width: 100%; }
   .side .fixed { table-layout: fixed; }
   .s-ap { width: 56px; }

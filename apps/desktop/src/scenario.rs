@@ -308,15 +308,17 @@ pub const ALL: &[&str] = &[
     "run-live+charts-focus", "run-live+log-focus", "run-done", "run-done+bottom", "run-done+sample-focus",
     "run-failed", "run-done+no-history", "new-run", "new-run+amp", "new-run+light", "stop-confirm",
     "stop-confirm+light", "delete-confirm", "delete-confirm+dataset", "models", "model", "model+light",
-    "model+table-focus", "model+bottom", "playground", "playground+compare", "playground+nms",
+    "model+table-focus", "model+pr-focus", "model+matrix-focus", "model+matrix-focus+many-classes",
+    "model+bottom", "playground", "playground+compare", "playground+nms",
     "playground+empty", "playground+light", "playground+canvas-focus", "settings", "settings+reference",
     "settings+bottom", "settings+bottom+light", "benchmarks", "benchmarks+light", "benchmarks+empty",
-    "bench-new", "bench", "bench+light", "bench-plan", "bench-design", "bench-design+proposal",
+    "bench-new", "bench", "bench+light", "bench+score-key", "bench-plan", "bench-design", "bench-design+proposal",
     "bench-loops", "bench-loop-new", "bench-entry", "bench-entry+light", "bench-entry+bottom",
     "bench-compare", "bench-compare+light", "bench-external", "labeling", "labeling+light", "label-job",
-    "label-job+light", "world", "overview+cloud", "runs+cloud", "settings+cloud", "settings+cloud+light",
+    "label-job+light", "label-job+review", "label-job+image-error", "world", "world+light", "world+empty", "world+frame-error", "overview+cloud", "runs+cloud", "settings+cloud", "settings+cloud+light",
     "settings+cloud+empty", "settings+cloud+trouble", "settings+cloud+trouble+light", "cloud-connect",
     "cloud-connect+light", "cloud-connect+rejected", "cloud-connect+remote", "cloud-connect+remote+light",
+    "cloud-connect+colab", "cloud-connect+colab+light",
     "cloud-disconnect", "cloud-disconnect+light", "cloud-terminate", "cloud-terminate+light",
     "new-run+cloud", "new-run+cloud+light", "run-cloud+syncing", "run-cloud+training",
     "run-cloud+training+light", "run-cloud+released", "run-cloud+silent", "run-cloud+preempted",
@@ -335,12 +337,16 @@ const SCREEN_MODIFIERS: &[(&str, &[&str])] = &[
     ("run-failed", &["no-history"]),
     ("delete-confirm", &["dataset"]),
     ("new-run", &["deleted", "amp"]),
-    ("model", &["bottom", "table-focus"]),
-    ("playground", &["nms", "canvas-focus", "compare"]),
+    ("model", &["bottom", "table-focus", "matrix-focus", "many-classes", "pr-focus"]),
+    ("playground", &["nms", "canvas-focus", "compare", "inspect-a", "inspect-b"]),
     ("settings", &["reference", "bottom"]),
     ("bench-design", &["proposal"]),
     ("bench-entry", &["bottom"]),
-    ("cloud-connect", &["remote", "rejected"]),
+    ("bench-compare", &["bottom", "partial"]),
+    ("bench", &["score-key"]),
+    ("label-job", &["review", "image-error"]),
+    ("world", &["frame-error"]),
+    ("cloud-connect", &["remote", "colab", "rejected"]),
     ("run-cloud", &["syncing", "training", "released", "no-history"]),
 ];
 
@@ -542,7 +548,9 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
         }
         _ => {}
     }
-    if matches!(screen, "run-done" | "bench-entry" | "model" | "settings") && s.has("bottom") {
+    if matches!(screen, "run-done" | "bench-entry" | "bench-compare" | "model" | "settings")
+        && s.has("bottom")
+    {
         app.scroll_end_pending = 60;
     }
     if (s.has("cloud") || screen.starts_with("cloud-") || screen == "run-cloud") && !s.fail {
@@ -550,18 +558,48 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
     }
     if !s.fail && !app.hold_loading {
         if screen.starts_with("bench") || screen == "benchmarks" {
-            preload_bench(app, &app.route.clone());
+            preload_bench(app, &app.route.clone(), s.has("partial"));
         } else if screen == "labeling" || screen == "label-job" {
             preload_label(app, &app.route.clone());
+            if (s.has("review") || s.has("image-error"))
+                && let Route::LabelJob(id) = &app.route
+            {
+                app.label.selected_image = app
+                    .label
+                    .images
+                    .get(id)
+                    .and_then(Load::ready)
+                    .and_then(|images| {
+                        images
+                            .iter()
+                            .find(|im| !im.reviewed && im.status == crate::api::LabelImageStatus::Labeled)
+                    })
+                    .map(|im| im.id.clone());
+                if s.has("image-error")
+                    && let Some(image) = &app.label.selected_image
+                {
+                    use crate::store::ImgKind;
+                    for kind in [ImgKind::Full, ImgKind::Thumb] {
+                        let key = crate::label::label_img_key(id, image, kind);
+                        app.store.images_px.begin(&key);
+                        app.store.images_px.finish(key, None);
+                    }
+                }
+            }
+        } else if screen == "model" && s.has("many-classes") {
+            preload_many_classes(app);
         } else if screen == "world" {
-            preload_world(app);
+            preload_world(app, s.has("frame-error"));
         }
     }
     match screen {
         "cloud-connect" => {
             app.open_connect(window, cx);
-            if s.has("remote") {
-                app.set_connect_provider(1, cx);
+            if let Some(provider) = ["remote", "colab"].into_iter().find(|name| s.has(name))
+                && let Some(index) =
+                    app.cloud.providers.ready().and_then(|ps| ps.iter().position(|p| p.id == provider))
+            {
+                app.set_connect_provider(index, cx);
             }
             if s.has("rejected") {
                 if let Some(f) = app.cloud.connect.as_ref() {
@@ -656,10 +694,16 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
             app.store.models = app.store.api.models().into();
             app.play_model = Some(if s.has("nms") { "m_31aa" } else { "m_44c0" }.into());
             (app.play_conf, app.play_hover) = (0.35, Some(0));
-            if s.has("compare") {
+            let inspect = s.has("inspect-a") || s.has("inspect-b");
+            if s.has("compare") || inspect {
                 app.set_play_compare(true, cx);
             }
             app.play_dataset_image("ds_3b91", "img_03417", cx);
+            if inspect {
+                app.play_hover = None;
+                app.reveal_play_detections(s.has("inspect-b"), window, cx);
+                app.reveal_pending = 90;
+            }
         }
         "kb-focus" => {
             app.kb = true;
@@ -672,7 +716,10 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
         ("sample-focus", "smp-2"),
         ("log-focus", "log-scroll"),
         ("table-focus", "pc-row-1"),
+        ("pr-focus", "pr-chart"),
+        ("matrix-focus", "cm-grid"),
         ("canvas-focus", "stage-canvas"),
+        ("score-key", "bench-score-key"),
     ]
     .into_iter()
     .find(|(part, _)| s.has(part))
@@ -692,6 +739,30 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
     }
 }
 
+// A large vocabulary with an off-diagonal error, a miss and false positives on every page.
+fn preload_many_classes(app: &mut FoloApp) {
+    let Route::Model(id) = &app.route else { return };
+    let (Ok(mut models), Ok(mut ev)) = (app.store.api.models(), app.store.api.model_eval(id)) else { return };
+    let Some(m) = models.iter_mut().find(|m| m.id == *id) else { return };
+    const N: usize = 80;
+    m.classes = (1..=N).map(|i| format!("Part {i:02}")).collect();
+    ev.per_class = ev.per_class.iter().cycle().take(N).cloned().collect();
+    ev.pr = ev.pr.iter().cycle().take(N).cloned().collect();
+    ev.confusion = vec![vec![0; N + 1]; N + 1];
+    for i in 0..N {
+        ev.per_class[i].class = i as u32;
+        ev.pr[i].class = i as u32;
+        ev.confusion[i][i] = 60 + (i % 15) as u32;
+        ev.confusion[i][(i + 2) % N] = 2 + (i % 7) as u32;
+        ev.confusion[i][N] = 5 + (i % 11) as u32;
+        ev.confusion[N][i] = 1 + (i % 5) as u32;
+    }
+    app.store.models = Load::Ready(models);
+    app.store.evals.insert(id.clone(), Load::Ready(ev));
+    app.cm_anchor = (72, 74);
+    app.cm_cell = Some(app.cm_anchor);
+}
+
 fn preload_system(app: &mut FoloApp) {
     if let Ok(s) = app.store.api.system() {
         (app.store.features, app.store.capabilities, app.store.system) =
@@ -699,7 +770,7 @@ fn preload_system(app: &mut FoloApp) {
     }
 }
 
-fn preload_bench(app: &mut FoloApp, route: &Route) {
+fn preload_bench(app: &mut FoloApp, route: &Route, partial: bool) {
     preload_system(app);
     let api = app.store.api.clone();
     app.store.models = api
@@ -723,7 +794,9 @@ fn preload_bench(app: &mut FoloApp, route: &Route) {
         _ => return,
     };
     let entries_res = api.bench_entries(&bench);
-    let compare_ids = if compare {
+    let compare_ids = if compare && partial {
+        ["be_3c01", "be_3c02", "be_3c03", "be_3c05"].map(String::from).to_vec()
+    } else if compare {
         entries_res.as_ref().map(|l| crate::bench::default_compare_entries(l, None)).unwrap_or_default()
     } else {
         Vec::new()
@@ -763,7 +836,7 @@ fn preload_label(app: &mut FoloApp, route: &Route) {
     }
 }
 
-fn preload_world(app: &mut FoloApp) {
+fn preload_world(app: &mut FoloApp, fail_last_frame: bool) {
     use crate::api::*;
     preload_system(app);
     let api = app.store.api.clone();
@@ -802,6 +875,7 @@ fn preload_world(app: &mut FoloApp) {
             format: WorldStepFormat::Url,
         };
         if let Ok(mut sess) = api.world_create_session(&req) {
+            let mut previous = None;
             for act in [WorldAction::Discrete(1), WorldAction::Discrete(2), WorldAction::Discrete(1)] {
                 let sreq = WorldStepRequest {
                     action: act,
@@ -811,6 +885,9 @@ fn preload_world(app: &mut FoloApp) {
                     format: WorldStepFormat::Url,
                 };
                 if let Ok(res) = api.world_step_session(&sess.id, &sreq) {
+                    if fail_last_frame {
+                        previous = Some((sess.step, sess.frame.url.clone()));
+                    }
                     sess.step = res.step;
                     sess.frame = res.frame;
                     app.world.last_reward = res.reward;
@@ -822,10 +899,18 @@ fn preload_world(app: &mut FoloApp) {
                     }
                 }
             }
-            if let Some(key) = sess.frame.url.as_deref().and_then(crate::world::frame_key_from_url)
+            let (displayed, url) = if let Some(last) = previous {
+                app.world.session_error =
+                    Some(ApiError::new("bad_response", "Couldn’t display the current frame."));
+                last
+            } else {
+                (sess.step, sess.frame.url.clone())
+            };
+            if let Some(key) = url.as_deref().and_then(crate::world::frame_key_from_url)
                 && let Ok(img_data) = api.world_session_frame(&sess.id, &key)
+                && let Some(image) = crate::store::world_frame_image(img_data)
             {
-                app.world.session_frame = crate::store::to_render_image(img_data);
+                app.world.set_session_frame(displayed, image);
             }
             app.world.session = Some(sess);
         }

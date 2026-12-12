@@ -361,6 +361,14 @@ fn touch(p: &Arc<Mutex<Predictor>>) -> Arc<Mutex<Predictor>> {
 
 /// Drop all cached predictors and bump generation so in-flight loads do not publish.
 pub fn forget_all() {
+    // App tests also switch backends. Keep those switches out of a cache test's
+    // generation while its worker threads race one another.
+    #[cfg(test)]
+    let _serial = lock(&tests::SERIAL);
+    invalidate_cache();
+}
+
+fn invalidate_cache() {
     GENERATION.fetch_add(1, Ordering::SeqCst);
     lock(&CACHE).clear();
 }
@@ -438,7 +446,7 @@ fn run(
 mod tests {
     use super::*;
 
-    static SERIAL: Mutex<()> = Mutex::new(());
+    pub(super) static SERIAL: Mutex<()> = Mutex::new(());
 
     fn weights() -> Vec<u8> {
         static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
@@ -627,14 +635,14 @@ mod tests {
         let (bytes, srv) = (weights(), "test-switch");
         assert!(
             predictor_with(srv, "m_s", Target::Cpu, generation(), |_| {
-                forget_all();
+                invalidate_cache();
                 Ok(Some(Weights { bytes: bytes.clone(), etag: "\"s\"".into() }))
             })
             .is_ok()
         );
         assert!(!lock(&CACHE).iter().any(|l| l.server == srv));
         let scheduled = generation();
-        forget_all();
+        invalidate_cache();
         assert!(
             predictor_with(srv, "m_s", Target::Cpu, scheduled, |_| Ok(Some(Weights {
                 bytes: bytes.clone(),

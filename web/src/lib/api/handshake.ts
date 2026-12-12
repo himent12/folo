@@ -11,6 +11,7 @@ export function isHealth(h: unknown): h is Health {
 export const featuresOf = (h: Health): readonly string[] | null => (Array.isArray(h.features) ? h.features : null);
 export const NOT_FOLO = 'This address answered, but not as a FOLO server.';
 export const TOKEN_WALL = "This server needs a token (folo serve --token), which Studio can't send.";
+export const SIGN_IN = 'This server asks for sign-in (401).';
 export const NO_WALL = 200;
 export const REFUSES_ACCESS = 'This server refuses access (403).';
 export type AccessAnswer = 'in' | 401 | 403 | null;
@@ -48,7 +49,7 @@ export function earlyTokenWall(base: string, signal: AbortSignal): { answer: Pro
 export function refusal(e: unknown): string | null {
   if (!(e instanceof ApiError) || e.status === 0) return null;
   if ((e.status === 500 && e.code === 'http_500') || (e.status >= 502 && e.status <= 504)) return null;
-  if (e.status === 401) return e.code === 'token_wall' ? TOKEN_WALL : 'This server asks for sign-in (401).';
+  if (e.status === 401) return e.code === 'token_wall' ? TOKEN_WALL : SIGN_IN;
   if (e.status === 403) return REFUSES_ACCESS;
   return NOT_FOLO;
 }

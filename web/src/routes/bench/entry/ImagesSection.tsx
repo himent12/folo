@@ -140,15 +140,15 @@ const SORT_SENTENCE: Record<ErrorSort, string> = {
   'lowest-score': 'Images with the lowest confidence detections first.', order: 'In the benchmark’s order.',
 };
 const EXPORTS = [
-  { kind: 'csv', icon: Download, label: 'Export errors CSV', run: exportBenchErrorsCsv },
-  { kind: 'json', icon: FileJson, label: 'Export errors JSON', run: exportBenchErrorsJson },
+  { kind: 'csv', icon: Download, label: 'CSV', run: exportBenchErrorsCsv },
+  { kind: 'json', icon: FileJson, label: 'JSON', run: exportBenchErrorsJson },
 ] as const;
 
 export default function ImagesSection(props: ImagesSectionProps) {
   const phone = new MediaQuery(media.phone, false);
   const errorFilter = signal<ErrorFilter>('all'), errorSort = signal<ErrorSort>('worst');
   const showTruth = signal(true), showPred = signal(true), showErrors = signal(true);
-  const layerDefs: readonly { label: string; sig: Signal<boolean> }[] = [{ label: 'GT', sig: showTruth }, { label: 'Pred', sig: showPred }, { label: 'Errors', sig: showErrors }];
+  const layerDefs: readonly { label: string; sig: Signal<boolean> }[] = [{ label: 'GT', sig: showTruth }, { label: 'Pred', sig: showPred }, { label: 'Error marks', sig: showErrors }];
 
   const images = signal<BenchEntryImage[]>([]), total = signal<number | null>(null), takenAt = signal<number | null>(null);
   const loading = signal(false), error = signal<unknown>(undefined), urls = signal<Record<string, string>>({});
@@ -194,7 +194,7 @@ export default function ImagesSection(props: ImagesSectionProps) {
       { value: 'all' as const, label: 'All', meta: meta(s.total) },
       { value: 'fn' as const, label: c ? 'FN' : 'Missed (FN)', meta: meta(s.withFn) },
       { value: 'fp' as const, label: c ? 'FP' : 'False pos (FP)', meta: meta(s.withFp) },
-      { value: 'errors' as const, label: c ? 'Errors' : 'Any error', meta: meta(s.withErrors) },
+      { value: 'errors' as const, label: 'Any error', meta: meta(s.withErrors) },
     ];
   });
   const ratio = computed(() => (images.get().length ? dominantAspect(images.get().map((im) => im.image)) : 4 / 3));
@@ -271,9 +271,9 @@ export default function ImagesSection(props: ImagesSectionProps) {
     <>
       {showErrors.get() ? (
         <>
-          <span class="err-pill tp">TP {d().tp}</span>
-          {d().fp ? <span class="err-pill fp">FP {d().fp}</span> : null}
-          {d().fn ? <span class="err-pill fn">FN {d().fn}</span> : null}
+          <span class="err-pill tp">TP {d().tp}</span>{' '}
+          {d().fp ? <span class="err-pill fp">FP {d().fp}</span> : null}{' '}
+          {d().fn ? <span class="err-pill fn">FN {d().fn}</span> : null}{' '}
           {!d().fp && !d().fn ? <span class="ok">{d().truthCount ? 'Clean' : 'Empty'}</span> : null}
           {showIou && d().meanIou !== null ? <span class="t-item faint">mIoU {num(d().meanIou, 2)}</span> : null}
         </>
@@ -300,11 +300,18 @@ export default function ImagesSection(props: ImagesSectionProps) {
             <Segmented size="sm" label="Filter images by error" bind:value={errorFilter} options={filterOptions.get()} />
             <div class="explorer-right">
               {layerToggles()}
-              <div class="export-acts" role="group" aria-label="Export error analysis">
+              <div class="export-acts" role="group" aria-label="Export loaded errors">
+                <span class="scope">
+                  <strong>Export loaded errors</strong>
+                  <span class="num" aria-live="polite">
+                    {total.get() == null ? `${num(images.get().length)} loaded` : `${num(images.get().length)} of ${num(total.get()!)} loaded`}
+                    {isFiltered.get() ? ` · ${num(visible.get().length)} matching` : ''}
+                  </span>
+                </span>
                 <For each={EXPORTS} key={(x) => x.kind}>
                   {(x) => (
                     <span use:tooltip={!hasExportErrors.get() ? 'No failure cases in the current filter' : undefined}>
-                      <Button size="sm" variant="ghost" icon={x().icon} disabled={!hasExportErrors.get()} data-bench-error-export={x().kind} aria-label={x().label} onclick={() => x().run(exportInput())}>{x().label}</Button>
+                      <Button size="sm" variant="secondary" icon={phone.current ? undefined : x().icon} disabled={!hasExportErrors.get()} data-bench-error-export={x().kind} aria-label={`Export loaded errors as ${x().label}`} onclick={() => x().run(exportInput())}>{x().label}</Button>
                     </span>
                   )}
                 </For>
@@ -332,7 +339,8 @@ export default function ImagesSection(props: ImagesSectionProps) {
                     const im = () => entry().item, d = () => entry().diag;
                     return (
                       <li>
-                        <button type="button" class="tile" aria-label={`${im().image.file}: ${d().tp} of ${d().truthCount} found, ${d().fn} missed, ${d().fp} wrong. Open`} onclick={() => openId.set(im().image.id)}>
+                        <button type="button" class="tile" onclick={() => openId.set(im().image.id)}>
+                          <span class="sr-only image-description">{`${im().image.file}: ${d().tp} of ${d().truthCount} found, ${d().fn} missed, ${d().fp} wrong. Open`}</span>
                           <span class="img" style:aspect-ratio={ratio.get()}>
                             <MatchView src={urls.get()[im().image.id] ?? null} width={im().image.width} height={im().image.height} truth={im().image.boxes} detections={im().detections} classes={props.bench.classes} showTruth={showTruth.get()} showPred={showPred.get()} showErrors={showErrors.get()} alt="" />
                           </span>
@@ -431,8 +439,10 @@ css`
   .what { min-width: 0; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .explorer-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2) var(--space-3); min-width: 0; max-width: 100%; }
   .explorer-bar :global(.seg button) { flex-shrink: 0; }
+  .export-acts .scope { display: grid; gap: 2px; font-size: var(--type-sm-size); color: var(--text-secondary); margin-right: var(--space-1); }
+  .export-acts strong { font-weight: var(--weight-medium); color: var(--text-primary); }
   .explorer-right, .layers, .export-acts { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); }
-  .explorer-right { gap: var(--space-2); }
+  .explorer-right { gap: var(--space-2) var(--space-4); }
   .legend { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .lg, .t-item { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
   .err-pill { display: inline-flex; align-items: center; padding: 0 6px; border-radius: var(--radius-xs); font-size: var(--type-sm-size); line-height: var(--type-sm-line); font-weight: var(--weight-medium); white-space: nowrap; }
@@ -473,5 +483,16 @@ css`
   .v-pos { margin-right: auto; align-self: center; font-size: var(--type-sm-size); color: var(--text-secondary); }
   @media (min-width: 768px) { :global(dialog.lg.viewer) { width: min(1140px, calc(100vw - 48px)); } }
   @media (max-width: 1023px) { .v-body { grid-template-columns: minmax(0, 1fr); } }
-  @media (max-width: 767px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); } }
+  @media (pointer: coarse) {
+    .explorer-bar :global(.btn) { --h: 44px; }
+  }
+  @media (max-width: 767px) {
+    .explorer-bar :global(.seg) { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); width: 100%; }
+    .explorer-bar :global(.seg button) { height: 44px; padding: 0; flex-direction: column; gap: 0; }
+    .explorer-right, .export-acts { width: 100%; }
+    .export-acts { padding-top: var(--space-2); border-top: 1px solid var(--line-subtle); }
+    .export-acts .scope { flex: 1; min-width: 0; }
+    .export-acts :global(.btn) { min-width: 44px; padding-inline: var(--space-2); }
+    .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
+  }
 `;

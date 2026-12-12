@@ -95,7 +95,7 @@ describe('PrCurves on phones', () => {
     expect([disc.getAttribute('aria-expanded'), trBtn.getAttribute('aria-pressed')]).toEqual(['true', 'false']);
     expect(t3.querySelector(`#${disc.getAttribute('aria-controls')}`)).not.toBeNull();
     const at = `at conf ${raw.best_f1_conf!.toFixed(2)} (best F1)`;
-    expect([q('.foot', t3)!.textContent?.includes(`Precision and recall ${at};`), q('tr.detail .ctx', t3)!.textContent]).toEqual([true, `${at}, IoU 0.50`]);
+    expect([q('.foot', t3)!.textContent?.includes(`Precision and recall ${at}.`), q('tr.detail .ctx', t3)!.textContent]).toEqual([true, `${at}, IoU 0.50`]);
     click(trBtn);
     expect([trBtn.getAttribute('aria-pressed'), disc.getAttribute('aria-expanded')]).toEqual(['true', 'true']);
     expect(qa('tr.detail button', t3).some((b) => b.textContent?.includes('View curve'))).toBe(false);

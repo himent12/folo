@@ -10,6 +10,23 @@ import {
 /** @type {Scene[]} */
 export const overviewScenes = [
   { name: 'overview', path: '/', advance: 4000, viewports: VP_WIDE },
+  {
+    name: 'overview-all-epochs', path: '/', advance: 4000, viewports: VP_DM,
+    setup: async (page) => {
+      await clickWhen(page, '.live [aria-label="Chart range"] button:last-child');
+      await until(page, '.live [aria-label="Chart range"] button:last-child[aria-checked="true"]');
+      await park(page);
+    },
+  },
+  {
+    name: 'overview-example', path: '/', search: 'scenario=empty', viewports: VP_ALL_S,
+    setup: async (page) => {
+      await until(page, 'figure [data-box]');
+      await clickWhen(page, 'figure .switch');
+      await page.locator('figure [data-box]').first().waitFor({ state: 'detached', timeout: 3000 });
+      await park(page);
+    },
+  },
   { name: 'overview-train-split', path: '/', search: 'scenario=train-split', viewports: VP_ALL },
   { name: 'overview-cloud-upload', path: '/', search: 'scenario=cloud-upload', fullPage: false, advance: 4000, viewports: VP_ALL },
 ];
@@ -103,7 +120,7 @@ const rn = (/** @type {string} */ name, /** @type {Partial<Scene>} */ extra = {}
 /** @type {Scene[]} */
 export const runNewScenes = [
   rn('run-new', { viewports: VP_ALL }),
-  rn('run-new-oom-retry', { path: '/runs/run_a2f0', viewports: VP_ALL, setup: async (page) => (await clickWhen(page, 'a.btn.primary:has-text("Retry with")'), await until(page, '.oom-note'), await until(page, '.summary .est-how > summary'), park(page, 500)) }),
+  rn('run-new-oom-retry', { path: '/runs/run_a2f0', viewports: VP_ALL, setup: async (page) => (await clickWhen(page, 'a.btn.primary:has-text("Review with")'), await until(page, '.oom-note'), await until(page, '.summary .est-how > summary'), park(page, 500)) }),
   rn('run-new-oom-still-over', { path: '/runs/new?from=run_a2f0&batch=16', viewports: VP_DM, setup: wait('.start .btn.primary:has-text("Use batch")') }),
   rn('run-new-device-not-found', { search: 'scenario=gpu-unplugged', fullPage: true, viewports: VP_DLM, setup: unplugGpu }),
   rn('run-new-device-details', { search: 'scenario=gpu-unplugged', fullPage: false, viewports: ['laptop'], setup: async (page) => (await unplugGpu(page), await page.locator('.dev-detail summary').click(), page.locator('#device').scrollIntoViewIfNeeded()) }),

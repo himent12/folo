@@ -8,6 +8,48 @@ use folo_ui::{SharedString, Window};
 
 use super::{LineChart, Series};
 
+/// Series identity is independent of the current baseline and the table's
+/// display order. Both comparison screens accept up to four items.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ComparisonSlots([Option<String>; 4]);
+
+impl ComparisonSlots {
+    /// Keep each visible item's color and line pattern. Reuse a slot only
+    /// after its owner leaves the selection.
+    pub(crate) fn sync(&mut self, ids: &[String]) {
+        for slot in &mut self.0 {
+            if slot.as_ref().is_some_and(|id| !ids.contains(id)) {
+                *slot = None;
+            }
+        }
+        for id in ids {
+            if !self.0.iter().flatten().any(|s| s == id)
+                && let Some(slot) = self.0.iter_mut().find(|s| s.is_none())
+            {
+                *slot = Some(id.clone());
+            }
+        }
+    }
+
+    /// Palette slot for an item in the reconciled selection.
+    pub(crate) fn slot(&self, id: &str) -> usize {
+        self.0.iter().position(|s| s.as_deref() == Some(id)).unwrap_or_default()
+    }
+}
+
+#[test]
+fn changing_baselines_and_replacing_one_series_preserve_the_others() {
+    let mut slots = ComparisonSlots::default();
+    slots.sync(&["a", "b", "c", "d"].map(String::from));
+    slots.sync(&["c", "a", "d", "b"].map(String::from));
+    assert_eq!(["c", "a", "d", "b"].map(|id| slots.slot(id)), [2, 0, 3, 1]);
+    slots.sync(&["d", "a", "c", "e"].map(String::from));
+    assert_eq!(["d", "a", "c", "e"].map(|id| slots.slot(id)), [3, 0, 2, 1]);
+    slots.sync(&[]);
+    slots.sync(&["b", "e"].map(String::from));
+    assert_eq!([slots.slot("b"), slots.slot("e")], [0, 1]);
+}
+
 /// Shared series point slice.
 pub type Points = Arc<Vec<(f32, f32)>>;
 

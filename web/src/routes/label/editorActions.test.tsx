@@ -4,7 +4,6 @@ import { flush as flushSync, signal } from 'fw';
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
-import { MockApi } from '$lib/api/mock';
 import { boxRevision } from '$lib/label';
 import { parse, router } from '$lib/router';
 import { toast } from '$lib/ui/toast';
@@ -12,7 +11,7 @@ import LabelJobPage from '../LabelJob';
 import { EditorHints } from './EditCanvas';
 import {
   addBox, asking, boxBtn, boxCount, button, byAria, captureLabelStream, click, deferred, editor,
-  editorStatus, footer, holdApiMethod, inEditor, mockSoleImage, noteInput, openEditor, pressKey,
+  editorStatus, footer, holdApiMethod, inEditor, loadEditorImage, mockSoleImage, noteInput, openEditor, pressKey,
   q, qa, removeDialog, until, useLabelDom,
 } from './testHelpers';
 
@@ -36,10 +35,74 @@ async function openFromGrid(job = 'lb_7c21') {
   const cell = await until(() => env.target.querySelector<HTMLElement>('[data-i="0"]'), 'grid tile');
   const depth = history.length; cell.click();
   await until(() => hash().includes('image=') && editor()?.open, 'editor open');
+  await loadEditorImage();
   return { depth };
 }
 
 describe('Editor external-change conflicts (#318/#334), keyboard saves, and stale links', () => {
+  it('requires a decoded image for approval and edits, and keeps the draft across a retry', async () => {
+    vi.spyOn(hub, 'suspect').mockResolvedValue(false);
+    const review = vi.spyOn(hub.api, 'reviewLabelImage'), save = vi.spyOn(hub.api, 'updateLabelImage');
+    await openEditor(env, '23', 'lb_51d0');
+    const fail = () => {
+      q('.canvas img', editor()!).dispatchEvent(new Event('error')); flushSync();
+      expect(inEditor('Retry')).toBeDefined();
+      expect(inEditor('Add box')?.disabled).toBe(true);
+      expect(inEditor('Looks right')).toBeUndefined();
+      expect(byAria('Next image').disabled).toBe(false);
+    };
+    const count = boxCount();
+    expect(inEditor('Looks right')).toBeDefined();
+    fail();
+    pressKey('Enter'); pressKey('p'); pressKey('d'); pressKey('s', { ctrlKey: true });
+    expect(review).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(boxCount()).toBe(count);
+    const retry = inEditor('Retry')!;
+    retry.focus();
+    click(retry);
+    expect(inEditor('Add box')?.disabled).toBe(true);
+    await loadEditorImage();
+    expect(document.activeElement).toBe(q('.canvas-box', editor()!));
+    expect(pressKey('Enter', { repeat: true }, document.activeElement!).defaultPrevented).toBe(true);
+    expect(review).not.toHaveBeenCalled();
+    addBox();
+    expect(boxCount()).toBe(count + 1);
+    fail();
+    expect(inEditor('Save')?.disabled).toBe(true);
+    pressKey('Delete'); pressKey('z', { ctrlKey: true }); pressKey('Enter');
+    expect(save).not.toHaveBeenCalled();
+    inEditor('Retry')!.focus();
+    click(inEditor('Retry'));
+    byAria('Next image').focus();
+    await loadEditorImage();
+    expect(document.activeElement).toBe(byAria('Next image'));
+    expect(pressKey('Enter', { repeat: true }, document.body).defaultPrevented).toBe(true);
+    expect(save).not.toHaveBeenCalled();
+    expect(boxCount()).toBe(count + 1);
+    expect(inEditor('Save')?.disabled).toBe(false);
+    expect(footer()).toMatch(/Unsaved changes/);
+  });
+
+  it('requires a fresh Enter after approval even when the next image is already decoded', async () => {
+    const review = vi.spyOn(hub.api, 'reviewLabelImage'), save = vi.spyOn(hub.api, 'updateLabelImage');
+    await openEditor(env, '23', 'lb_51d0');
+    const canvas = () => q('.canvas-box', editor()!);
+    expect(pressKey('Enter', {}, canvas()).defaultPrevented).toBe(true);
+    await vi.waitFor(() => expect(router.route.query.get('image')).toBe('24'));
+    await loadEditorImage();
+    expect(pressKey('Enter', { repeat: true }, canvas()).defaultPrevented).toBe(true);
+    expect(pressKey('Enter', { repeat: true }, inEditor('Looks right')!).defaultPrevented).toBe(true);
+    addBox();
+    expect(pressKey('Enter', { repeat: true }, canvas()).defaultPrevented).toBe(true);
+    expect(review).toHaveBeenCalledTimes(1);
+    expect(save).not.toHaveBeenCalled();
+    expect(router.route.query.get('image')).toBe('24');
+    expect(pressKey('Enter', {}, canvas()).defaultPrevented).toBe(true);
+    await vi.waitFor(() => expect(router.route.query.get('image')).toBe('25'));
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
   async function clearedUntold() {
     const events = captureLabelStream();
     await openEditor(env, '23', 'lb_51d0'); await events.ready();
@@ -305,7 +368,7 @@ describe('Editor keyboard ergonomics (1–9, Undo tooltips, EditorHints, U, D, P
     expect([pressKey('u', {}, note).defaultPrevented, router.route.query.get('image')]).toEqual([false, '1']);
     addBox();
     expect([pressKey('u').defaultPrevented, !!asking(), router.route.query.get('image')]).toEqual([true, true, '1']);
-    hub.api = new MockApi('normal', 0);
+    env.resetSubcase();
     await openEditor(env, '1', 'lb_51d0');
     expect([pressKey('u').defaultPrevented, router.route.query.get('image'), editor()!.querySelector('[role="status"]')?.textContent]).toEqual([true, '1', expect.stringContaining('No more unlabeled images')]);
   });
@@ -328,6 +391,7 @@ describe('Editor keyboard ergonomics (1–9, Undo tooltips, EditorHints, U, D, P
     addBox(); pressKey('d'); click(inEditor('Save'));
     await until(() => !footer().includes('Unsaved changes'), 'saved');
     pressKey('j'); await until(() => router.route.query.get('image') === '2', 'image 2');
+    await loadEditorImage();
     const copyBtn2 = q<HTMLButtonElement>('[data-copy-prev]', editor()!);
     expect([boxCount(), copyBtn2.disabled, copyBtn2.textContent?.includes('(2)')]).toEqual([0, false, true]);
     click(copyBtn2);

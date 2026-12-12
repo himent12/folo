@@ -316,6 +316,20 @@ impl App {
                         window.refresh();
                     }
                 }
+                // The outer update has returned its window by now. Build the
+                // tree for the retained UIA root even if nothing invalidated
+                // this frame. Drop the queue borrow before rendering.
+                #[cfg(windows)]
+                if let Some(handle) =
+                    self.this.upgrade().and_then(|app| app.pending_snapshots.borrow_mut().pop())
+                {
+                    let _ = self.update_window_id(handle, |_, window, cx| {
+                        if !window.removed && window.accessibility_requested() {
+                            window.draw(cx);
+                        }
+                    });
+                    continue;
+                }
                 if self.pending_effects.is_empty() {
                     break;
                 }

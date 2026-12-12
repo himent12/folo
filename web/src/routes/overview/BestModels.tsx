@@ -36,8 +36,8 @@ export default function BestModels(props: BestModelsProps) {
               <For each={[0, 1, 2, 3]} key={(i) => i}>
                 {() => (
                   <tr aria-hidden="true">
-                    <td><Skeleton w="min(72px, 100%)" h="12px" /></td>
-                    <td class="w-min"><Skeleton w="112px" h="12px" /></td>
+                    <td class="ds"><Skeleton w="min(72px, 100%)" h="12px" /></td>
+                    <td class="w-min"><Skeleton w="min(112px, 100%)" h="12px" /></td>
                     <td class="r"><span class="end"><Skeleton w="40px" h="12px" /></span></td>
                   </tr>
                 )}
@@ -68,6 +68,7 @@ export default function BestModels(props: BestModelsProps) {
                           </td>
                           <td class="w-min">
                             <a class="name cut" href={href(`/models/${t().m.id}`)} onclick={(e) => e.stopPropagation()} use:tooltip={t().m.name}>{t().m.name}</a>
+                            <span class="compact-ds cut" use:tooltip={evalOn()}>{evalOn()}</span>
                           </td>
                           <td class="r num"><span class="sr-only">mAP50-95 </span>{metric(t().m.metrics?.map50_95)}</td>
                         </tr>
@@ -97,9 +98,18 @@ css`
   .r.num { font-weight: var(--weight-medium); color: var(--text-primary); }
   .ds { color: var(--text-secondary); font-weight: var(--weight-regular); }
   .m-tag { flex: none; color: var(--text-tertiary); }
+  .compact-ds { display: none; }
   @container (max-width: 479.98px) {
     .ds-line { flex-direction: column; }
     .sep { display: none; }
+  }
+  @container (max-width: 399.98px) {
+    .table { table-layout: fixed; }
+    .ds, .w-ds { display: none; }
+    .w-min { width: auto; padding-left: var(--space-4); padding-block: var(--space-2); }
+    .name.cut { max-width: 100%; }
+    .compact-ds { display: block; font-size: var(--type-sm-size); color: var(--text-secondary); }
+    th.r { width: 100px; }
   }
   .unranked { margin-top: auto; padding: var(--space-3) var(--space-4); font-size: var(--type-sm-size); color: var(--text-secondary); }
 `;

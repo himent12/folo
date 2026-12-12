@@ -30,9 +30,9 @@ pub fn axis_compact(a: BenchAxis) -> &'static str {
 pub fn axis_name(a: BenchAxis) -> &'static str {
     axis_labels(a).2
 }
-/// An axis value (0..=1) on the score's 0–100 scale; "–" when it was not measured.
+/// A score axis on Studio’s 0–1 scale, or “–” if it was not measured.
 pub fn axis_text(v: Option<f32>) -> String {
-    v.map_or_else(|| "–".into(), |v| format!("{:.0}", (v * 100.).clamp(0., 100.)))
+    v.filter(|v| v.is_finite()).map_or_else(|| "–".into(), |v| format!("{:.2}", v.clamp(0., 1.)))
 }
 /// A score on its 0–100 scale as the leaderboard shows it: 53.4.
 pub fn score_text(total: f32) -> String {
@@ -456,11 +456,13 @@ mod tests {
     }
 
     #[test]
-    fn axes_read_on_the_score_scale() {
+    fn score_axes_match_studio_while_the_total_stays_out_of_100() {
         assert_eq!(
             (axis_text(Some(0.834)), axis_text(None), axis_text(Some(1.2)), pct(0.5)),
-            ("83".into(), "–".into(), "100".into(), "50%".into())
+            ("0.83".into(), "–".into(), "1.00".into(), "50%".into())
         );
+        assert_eq!(axis_text(Some(f32::NAN)), "–");
+        assert_eq!(score_text(83.4), "83.4");
     }
 
     #[test]

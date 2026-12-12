@@ -1,7 +1,8 @@
 // Shell-polled run list, epoch isolation, terminal SSE reconciliation, and active-run badge counts.
 import { batch, signal, untrack } from 'fw';
 import { hub } from '$lib/api/index';
-import { streamedStatus } from '$lib/api/live';
+import { streamedStatus, streamedWorkerSilent } from '$lib/api/live';
+import { workerSilent } from '$lib/api/progress';
 import { currentResourceSeq, type Resource } from '$lib/api/resource';
 import type { Run } from '$lib/api/types';
 
@@ -81,7 +82,8 @@ export const training = (r: { status: string }) => r.status === 'running' || r.s
 export function activeRuns(): { training: number; queued: number; live: boolean; held: boolean } {
   const list = effectiveRuns(watched.runs) ?? [], now = list.filter(training), held = watched.since !== null;
   const streaming = (r: Run) => { const st = streamedStatus(r.id); return st !== undefined && training({ status: st }); };
-  return { training: now.length, queued: list.filter((r) => r.status === 'queued').length, live: held ? now.some(streaming) : now.length > 0, held };
+  const live = now.some((r) => (!held || streaming(r)) && !(streamedWorkerSilent(r.id) ?? workerSilent(r)));
+  return { training: now.length, queued: list.filter((r) => r.status === 'queued').length, live, held: held || (now.length > 0 && !live) };
 }
 
 export function runsBadgeText(): string {

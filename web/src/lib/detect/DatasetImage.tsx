@@ -6,13 +6,17 @@ import Skeleton from '$lib/ui/Skeleton';
 import DetectionView, { type DetectionViewProps, type ViewBox } from './DetectionView';
 
 export interface DatasetImageProps extends Omit<DetectionViewProps, 'src' | 'trails' | 'truthOnly' | 'keepPrevious' | 'onload'> {
+  /** Changes after decode and whenever this image is replaced, retried or fails. */
+  onready?: (id: string, ready: boolean) => void;
+  /** Move keyboard focus before the standalone retry button is removed. */
+  onretryfocus?: () => void;
   datasetId?: string; jobId?: string; imageId: string; rev?: number; thumb?: number;
 }
 
 const NO_BOXES: ViewBox[] = [];
 
 export default function DatasetImage(props: DatasetImageProps) {
-  const [, rest] = splitProps(props, ['datasetId', 'jobId', 'imageId', 'rev', 'thumb', 'boxes', 'truth']);
+  const [, rest] = splitProps(props, ['datasetId', 'jobId', 'imageId', 'rev', 'thumb', 'boxes', 'truth', 'onready', 'onretryfocus']);
   const src = signal<string | null>(null), phase = signal<'loading' | 'ready' | 'error'>('loading'), attempt = signal(0), el = signal<HTMLElement>();
   const host = computed(() => el.get()?.parentElement?.closest<HTMLElement>('button, a[href]') ?? null);
   const nested = computed(() => !!host.get());
@@ -28,13 +32,17 @@ export default function DatasetImage(props: DatasetImageProps) {
 
   let since = 0, back = untrack(() => hub.back), rechecked = false, gone = false;
   onCleanup(() => (gone = true));
-  const failed = () => { if (untrack(() => hub.back) !== since) attempt.set((a) => a + 1); else phase.set('error'); };
+  function setPhase(next: 'loading' | 'ready' | 'error') {
+    phase.set(next);
+    if (props.onready) untrack(() => props.onready?.(props.imageId, next === 'ready'));
+  }
+  const failed = () => { if (untrack(() => hub.back) !== since) attempt.set((a) => a + 1); else setPhase('error'); };
 
   effect(() => {
     void attempt.get();
     let live = true;
     since = untrack(() => hub.back);
-    src.set(null); phase.set('loading');
+    src.set(null); setPhase('loading');
     const { jobId, imageId, thumb, rev } = props;
     (jobId ? hub.api.labelImageUrl(jobId, imageId, thumb) : hub.api.imageUrl(props.datasetId ?? '', imageId, thumb)).then(
       (u: string) => { if (live) src.set(rev && !/^(blob|data):/.test(u) ? `${u}${u.includes('?') ? '&' : '?'}rev=${rev}` : u); },
@@ -57,7 +65,12 @@ export default function DatasetImage(props: DatasetImageProps) {
     failed();
   }
 
-  function retry(e: Event) { e.stopPropagation(); e.preventDefault(); rechecked = false; attempt.set((a) => a + 1); }
+  function retry(e: Event) {
+    e.stopPropagation(); e.preventDefault();
+    if (!nested.peek() && e.currentTarget === document.activeElement) props.onretryfocus?.();
+    rechecked = false;
+    attempt.set((a) => a + 1);
+  }
 
   return (
     <div class="dsimg" ref={el} aria-busy={phase.get() === 'loading'}>
@@ -65,7 +78,7 @@ export default function DatasetImage(props: DatasetImageProps) {
         src={phase.get() === 'error' ? null : src.get()}
         boxes={phase.get() === 'ready' ? (props.boxes ?? NO_BOXES) : NO_BOXES}
         truth={phase.get() === 'ready' ? (props.truth ?? NO_BOXES) : NO_BOXES}
-        onload={(ok) => { if (ok) ((rechecked = false), phase.set('ready')); else imageFailed(); }}
+        onload={(ok) => { if (ok) ((rechecked = false), setPhase('ready')); else imageFailed(); }}
         {...(rest as Omit<DetectionViewProps, 'src'>)}
       />
       {phase.get() === 'loading' ? <span class="cover"><Skeleton w="100%" h="100%" r="0" image /></span>

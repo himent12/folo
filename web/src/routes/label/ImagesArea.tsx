@@ -70,14 +70,14 @@ export function LabelTile(props: LabelTileProps) {
           <span class="mark"><CircleAlert size={12} strokeWidth={2} class="bad" aria-hidden="true" />Failed</span>
         ) : labeled() && props.img.boxes.length === 0 ? (
           <span class="mark">No objects</span>
-        ) : null}
+        ) : null}{' '}
         {props.img.source === 'manual' && props.img.status !== 'labeling' ? (
           <span class="mark"><Pencil size={12} strokeWidth={2} aria-hidden="true" />Edited</span>
-        ) : null}
+        ) : null}{' '}
         {labeled() && props.img.reviewed ? (
           <span class="mark"><Check size={12} strokeWidth={2} aria-hidden="true" />Reviewed</span>
         ) : null}
-      </span>
+      </span>{' '}
       {props.density !== 's' ? <span class="file"><span class="mono truncate">{props.img.file}</span></span> : null}
     </span>
   );
@@ -135,7 +135,15 @@ export default function ImagesArea(props: ImagesAreaProps) {
 
   const label = (i: number) => {
     const img = shown.get()[i];
-    return img ? `${img.file}, ${img.status === 'labeled' ? `${count(img.boxes.length, 'box')}${img.reviewed ? ', reviewed' : ''}` : img.status}` : 'Image';
+    if (!img) return 'Image';
+    const labeled = img.status === 'labeled';
+    return [
+      labeled && !img.boxes.length ? 'No objects' : '',
+      img.source === 'manual' && img.status !== 'labeling' ? 'Edited' : '',
+      labeled && img.reviewed ? 'Reviewed' : '',
+      img.file,
+      labeled ? count(img.boxes.length, 'box') : img.status,
+    ].filter(Boolean).join(' ');
   };
 
   // Keyed tile pool: each visible image owns one LabelTile node moved across grid cells so shifts never reload thumbnails.

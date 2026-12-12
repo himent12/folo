@@ -539,7 +539,7 @@ describe('Settings › Cloud & ConnectDialog', () => {
     expect(toast.items).toEqual([]); clickFooter(d1, 'Cancel');
 
     const row = await until(() => qa('table.inst tbody tr', t1).find((r) => findByText(r, 'Terminate')), 'live instance');
-    expect([textOf(q('.st', row)), textOf(row).includes('stops by')]).toEqual(['Running', true]);
+    expect([textOf(q('.st', row)), textOf(row).includes('stop request at')]).toEqual(['Running', true]);
     btn(row, 'Terminate').click();
     const d2 = (await until(openDlg, 'dialog'))!, desc = textOf(q('header p', d2));
     expect([desc.includes('fasteners-l'), desc.includes('Billing continues until RunPod confirms it is stopped'), desc.includes('is shut down now')]).toEqual([true, true, false]);

@@ -103,6 +103,9 @@ impl FoloApp {
         let (paint_cell, wheel_cell, bounds_cell) =
             (args.bounds_cell.clone(), args.bounds_cell.clone(), args.bounds_cell);
         let (hover_boxes, paint_boxes) = (args.boxes.clone(), args.boxes);
+        // Keep the compact thumbnail rules out of the interactive A/B workspace.
+        // The image renderer still separates colliding chips and prioritizes focus.
+        let reveal_labels = self.play_compare.enabled;
         let (dims, zoom, pan, is_b, pad_px, show_labels, image) =
             (args.dims, args.zoom, args.pan, args.is_b, args.pad_px, args.show_labels, args.image);
 
@@ -200,7 +203,7 @@ impl FoloApp {
                                 zoom,
                                 pan,
                                 show_labels,
-                                false,
+                                reveal_labels,
                                 0.,
                             );
                         },
@@ -226,7 +229,12 @@ impl FoloApp {
             .into_any_element()
     }
 
-    pub(super) fn stage(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn stage(
+        &mut self,
+        comparison: Option<&super::compare::CompareSummary>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = theme(cx);
         let no_models = self.store.models.ready().is_some_and(|m| m.is_empty());
         if self.play_image.is_none() {
@@ -268,8 +276,8 @@ impl FoloApp {
                 .child(batch_strip)
                 .into_any_element();
         }
-        if self.play_compare.enabled && !no_models {
-            return self.compare_stage(window, cx);
+        if let Some(summary) = comparison {
+            return self.compare_stage(summary, window, cx);
         }
 
         let active = self.play_active(window, cx);

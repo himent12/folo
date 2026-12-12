@@ -78,7 +78,7 @@ export const settingsScenes = [
 /** @type {Scene[]} */
 export const shellScenes = [
   { name: 'toast-run-finished', path: '/models', search: 'scenario=finishing', fullPage: false, viewports: VP_DM, setup: waitPark('text=finished training', 0, 12000) },
-  { name: 'palette-open', fullPage: false, path: '/', viewports: VP_DM, setup: async (page) => (await page.keyboard.press('Control+k'), page.keyboard.type('fas')) },
+  { name: 'palette-open', fullPage: false, path: '/', viewports: VP_DM, setup: async (page) => (await page.keyboard.press('Control+k'), await page.keyboard.type('fas'), await until(page, '#palette-list [role=option]'), park(page)) },
   { name: 'shortcuts-open', fullPage: false, path: '/runs', viewports: ['desktop', 'laptop'], setup: async (page) => (await page.keyboard.press('Shift+?'), page.locator('dialog[open]').waitFor()) },
   { name: 'not-found', path: '/nope', viewports: VP_DM },
   { name: 'shortcuts-off', touch: false, path: '/settings', fullPage: false, themes: ['light'], viewports: VP_DM, setup: async (page) => (await page.getByRole('switch', { name: /Single-key shortcuts/ }).click({ force: true }), await btnClick(page, 'Show shortcuts'), page.locator('dialog[open]').waitFor()) },

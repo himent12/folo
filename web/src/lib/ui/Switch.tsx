@@ -25,12 +25,13 @@ css`
   .label { color: var(--text-primary); }
   .hint { max-inline-size: var(--measure); font-size: var(--type-sm-size); color: var(--text-tertiary); }
   input { position: absolute; opacity: 0; width: 1px; height: 1px; }
-  .track { flex-shrink: 0; position: relative; width: 30px; height: 18px; border-radius: 999px; background: var(--bg-active); box-shadow: inset 0 0 0 1px var(--line-control); transition: background-color var(--dur-fast) var(--ease-standard); }
-  .thumb { position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--text-secondary); transition: transform var(--dur-base) var(--ease-out), background-color var(--dur-fast) var(--ease-standard); }
-  input:checked + .track { background: var(--text-primary); box-shadow: none; }
-  input:checked + .track .thumb { transform: translateX(12px); background: var(--text-inverse); }
+  .track { flex-shrink: 0; position: relative; width: 34px; height: 20px; border-radius: 999px; background: var(--bg-active); box-shadow: inset 0 0 0 1px var(--line-control); transition: background-color var(--dur-fast) var(--ease-standard); }
+  .thumb { position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--text-secondary); transition: transform var(--dur-base) var(--ease-out), background-color var(--dur-fast) var(--ease-standard); }
+  input:checked + .track { background: var(--accent-solid); box-shadow: inset 0 0 0 1px var(--accent-line); }
+  input:checked + .track .thumb { transform: translateX(14px); background: var(--accent-on); }
   .disabled { cursor: not-allowed; }
   .disabled .label { color: var(--text-disabled); }
-  .disabled .thumb { background: var(--text-disabled); }
+  .disabled .track { opacity: 0.55; }
+  @media (pointer: coarse) { .switch { min-height: 44px; } }
   input:focus-visible + .track { outline: 2px solid var(--focus); outline-offset: 2px; }
 `;

@@ -213,7 +213,10 @@ pub fn class_swatch(t: &Theme, class: u32, size: f32) -> Div {
 }
 
 pub fn kpi_label(t: &Theme, label: &str) -> Div {
-    text(ty::SM, t.text_secondary).whitespace_nowrap().child(label.to_string())
+    text(ty::SM, t.text_secondary)
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .child(label.to_string())
 }
 
 pub fn kpi_note(t: &Theme) -> Div {
@@ -372,8 +375,8 @@ pub fn panel_header(t: &Theme, title: &str) -> Div {
         .h(px(40.))
         .px(px(16.))
         .border_b_1()
-        .border_color(t.line_subtle)
-        .child(text(ty::BASE, t.text_primary).font_weight(FontWeight::MEDIUM).child(title.to_string()))
+        .border_color(t.line_default)
+        .child(text(ty::MD, t.text_primary).font_weight(FontWeight::SEMIBOLD).child(title.to_string()))
 }
 
 pub fn vline(t: &Theme) -> Div {
@@ -424,21 +427,27 @@ pub fn empty_state(t: &Theme, icon_path: &'static str, title: &str, body: &str, 
         .px(px(24.))
         .child(
             div()
-                .size(px(40.))
+                .size(px(44.))
+                .flex_none()
                 .rounded(px(radius::LG))
                 .bg(icon_bg)
                 .border_1()
                 .border_color(t.line_subtle)
                 .center()
-                .child(icon(icon_path, 18., icon_fg)),
+                .child(icon(icon_path, 20., icon_fg)),
         )
         .child(
             div()
                 .col()
                 .items_center()
                 .gap(px(4.))
-                .child(text(ty::MD, t.text_primary).font_weight(FontWeight::MEDIUM).child(title.to_string()))
-                .child(rich(t, ty::SM, t.text_secondary, body).max_w(px(400.))),
+                .child(
+                    text(ty::LG, t.text_primary)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_center()
+                        .child(title.to_string()),
+                )
+                .child(rich(t, ty::BASE, t.text_secondary, body).max_w(px(448.))),
         )
 }
 
@@ -590,12 +599,9 @@ pub fn status_cell(
     word: impl Into<SharedString>,
     id: impl Into<SharedString>,
 ) -> Div {
-    div()
-        .row()
-        .gap(px(6.))
-        .min_w_0()
-        .child(status_mark(kind, kind.hue(t), id))
-        .child(text(ty::SM, kind.ink(t)).whitespace_nowrap().child(word.into()))
+    div().row().gap(px(6.)).min_w_0().child(status_mark(kind, kind.hue(t), id)).child(
+        text(ty::SM, kind.ink(t)).font_weight(FontWeight::MEDIUM).whitespace_nowrap().child(word.into()),
+    )
 }
 
 fn pill_text(t: &Theme, tone: Tone, r: f32) -> (Div, Hsla) {
@@ -617,7 +623,7 @@ pub fn status_badge_of(
     word: impl Into<SharedString>,
     id: impl Into<SharedString>,
 ) -> Div {
-    let (el, fg) = pill_text(t, kind.tone(), radius::SM);
+    let (el, fg) = pill_text(t, kind.tone(), radius::FULL);
     el.pl(px(6.)).pr(px(8.)).gap(px(6.)).child(status_mark(kind, fg, id)).child(word.into())
 }
 
@@ -654,25 +660,27 @@ pub fn status_label(r: &Run) -> &'static str {
     r.cloud_pending().map_or(r.status.label(), |c| c.phase.label())
 }
 
-pub fn status_dot(t: &Theme, r: &Run, id: &str) -> Div {
+pub fn status_dot(t: &Theme, r: &Run, id: &str, stale: bool) -> Div {
+    if stale {
+        return text(ty::SM, t.text_secondary).whitespace_nowrap().child("Last known");
+    }
     status_cell(t, StatusKind::of_run(r.status), status_label(r), format!("sd-{id}"))
 }
 
-pub fn status_badge(t: &Theme, r: &Run, id: &str) -> Div {
+pub fn status_badge(t: &Theme, r: &Run, id: &str, stale: bool) -> Div {
+    if stale {
+        return badge(t, format!("Last known · {}", status_label(r)), Tone::Warning);
+    }
     status_badge_of(t, StatusKind::of_run(r.status), status_label(r), format!("badge-{id}"))
 }
 
-pub fn run_progress_cell(t: &Theme, r: &Run, rail: bool, num_w: f32) -> Div {
-    let bar = if rail {
-        div().flex_1().min_w_0().child(progress(
-            t,
-            r.progress(),
-            if r.status == RunStatus::Running { t.accent_fill() } else { t.text_tertiary },
-            2.,
-        ))
-    } else {
-        div().flex_1()
-    };
+pub fn run_progress_cell(t: &Theme, r: &Run, stale: bool, num_w: f32) -> Div {
+    let bar = div().flex_1().min_w_0().child(progress(
+        t,
+        r.progress(),
+        if !stale && r.status == RunStatus::Running { t.accent_fill() } else { t.text_tertiary },
+        3.,
+    ));
     div().row().gap(px(8.)).child(bar).child(
         text(ty::SM, t.text_secondary)
             .tnum()

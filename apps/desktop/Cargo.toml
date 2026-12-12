@@ -56,7 +56,7 @@ serde = { version = "1", features = ["derive"] }
 # limit) read the same in Desktop as in Studio (design/THEMES.md, Custom themes; no new crate, only slower float parsing).
 serde_json = { version = "1", features = ["float_roundtrip"] }
 # Same major as folo-ui's own `image` dependency, so RenderImage frames are the same type.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
 # Tie a spawned `folo serve` to the app's lifetime (Job Object, kill on close). `Win32_Security` gates
 # `CreateJobObjectW`. `Win32_Networking_WinSock` and `Win32_System_IO` (which gates `WSAIoctl`): the probe's

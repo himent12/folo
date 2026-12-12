@@ -5,7 +5,7 @@ import ChevronUp from '$icons/chevron-up';
 import CircleAlert from '$icons/circle-alert';
 import Play from '$icons/play';
 import TriangleAlert from '$icons/triangle-alert';
-import { computed, css, For } from 'fw';
+import { computed, css, effect, For, signal } from 'fw';
 import { limitText, validHours } from '$lib/cloud';
 import { bytes, count, num, usdRange } from '$lib/format';
 import { useLabel } from '$lib/oom';
@@ -94,7 +94,7 @@ export function EstimateFigures(props: { s: EstimateFiguresState; where: string 
             {s.onCloud.get() && s.cloudPick.offer.get() ? (
               <>
                 {s.cloudCost.get() ? <><dt>Est. cost</dt><dd class="num" class:rough={s.shown.get().rough} class:stale={s.estStale.get()}>{usdRange(s.cloudCost.get()!.lo, s.cloudCost.get()!.hi)}</dd><dd class="cost-note">Training only: booting and the upload come on top.</dd></> : null}
-                {validHours(s.cloudPick.hours.get()) ? <><dt>Limit</dt><dd class="num">{limitText(s.cloudPick.offer.get()!.price_per_hour, s.cloudPick.hours.get()!)}</dd></> : null}
+                {validHours(s.cloudPick.hours.get()) ? <><dt>{s.cloudPick.offer.get()!.price_per_hour === null ? 'Stop after' : 'Est. at limit'}</dt><dd class="num">{limitText(s.cloudPick.offer.get()!.price_per_hour, s.cloudPick.hours.get()!)}</dd></> : null}
               </>
             ) : null}
             {s.memShown.get() ? (
@@ -141,8 +141,8 @@ function ReviewList(props: { withName: boolean; name: string; errors: FormErrors
       <For each={rows()} key={(r) => r.key}>
         {(r) => (
           <li>
-            <button type="button" class="rv" class:warn={!!r().warn} onclick={() => props.jump(r().key)} aria-label={`${r().label}: ${r().key === 'name' && !props.name.trim() ? 'none' : r().value}${r().warn ? ', needs attention' : ''}. Edit`}>
-              <span class="rv-k">{r().label}</span>
+            <button type="button" class="rv" class:warn={!!r().warn} onclick={() => props.jump(r().key)} aria-label={`${r().label} ${r().key === 'name' && !props.name.trim() ? 'none' : r().value}${r().warn ? ', needs attention' : ''}. Edit`}>
+              <span class="rv-k">{r().label}</span>{' '}
               <span class="rv-end">{r().warn ? <CircleAlert class="rv-mark" size={14} strokeWidth={2} aria-hidden="true" /> : null}<span class="rv-v" class:mono={!!r().mono}>{r().value}</span></span>
             </button>
           </li>
@@ -212,11 +212,30 @@ export function SummarySheet(props: { s: RunNewState }) {
 
 /** Narrow-screen fixed bottom dock showing the estimate (opening the Summary sheet) and Start or OOM fix action. */
 export function StartDock(props: { s: RunNewState }) {
-  const s = props.s;
+  const s = props.s, dockHeight = signal(0), visible = signal(false), focused = signal(false);
+  const away = computed(() => visible.get() && !focused.get());
+  effect(() => {
+    const el = s.startEl.get(), height = dockHeight.get();
+    visible.set(false);
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    // The full group (including a memory fix or validation hint) must clear both pieces of fixed chrome.
+    const style = getComputedStyle(document.documentElement);
+    const top = Math.ceil(parseFloat(style.scrollPaddingTop) || 0);
+    const bottom = Math.max(height, Math.ceil(parseFloat(style.scrollPaddingBottom) || 0));
+    const io = new IntersectionObserver((entries) => {
+      const last = entries.at(-1);
+      visible.set(!!last?.isIntersecting && last.intersectionRatio >= 1);
+    }, { threshold: 1, rootMargin: `-${top}px 0px -${bottom}px 0px` });
+    io.observe(el);
+    return () => io.disconnect();
+  });
   return (
-    <div use:dock data-tip-chrome class="dock cta-row" class:away={s.startVisible.get()} role="region" aria-label="Start training" inert={s.startVisible.get()} style={{ '--dock-left': sidebar.collapsed ? 'var(--size-sidebar-collapsed)' : 'var(--size-sidebar)' }}>
+    <div use:dock bind:offsetHeight={dockHeight} data-tip-chrome class="dock cta-row" class:away={away.get()}
+      onfocusin={() => focused.set(true)} onfocusout={(e) => focused.set(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))}
+      role="region" aria-label="Start training" inert={away.get()} style={{ '--dock-left': sidebar.collapsed ? 'var(--size-sidebar-collapsed)' : 'var(--size-sidebar)' }}>
       {s.showWhy.get() && s.why.get() ? <WhyLine id="dock-why" cls="dock-why" why={s.why.get()} jump={s.jump} /> : (
-        <button type="button" class="dock-est num" aria-haspopup="dialog" aria-label="Show the run summary" onclick={() => s.sumOpen.set(true)}>
+        <button type="button" class="dock-est num" aria-haspopup="dialog" onclick={() => s.sumOpen.set(true)}>
+          <span class="sr-only">Show the run summary</span>{' '}
           <Meta>
             <span class:rough={s.shown.get().rough || !s.estReady.get()} class:stale={s.estStale.get()}>
               {s.estReady.get() && s.estStale.get() ? <span class="dock-spin"><Spinner size={12} /></span> : null}
@@ -244,6 +263,7 @@ export function StartDock(props: { s: RunNewState }) {
 
 css`
   .summary { position: sticky; top: calc(var(--size-topbar) + var(--space-4)); }
+  .start :global(.btn.lg) { --h: var(--control-xl); font-size: var(--type-md-size); }
   .sum, .sum-col { display: grid; align-content: start; gap: var(--space-4); min-width: 0; }
   .start .start-tip { display: block; }
   .dock .start-tip { display: inline-flex; }

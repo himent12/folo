@@ -197,7 +197,17 @@ export default function LineChart(props: LineChartProps) {
     else if (hover.get() === null) ptr.pinned.set(false);
   });
 
-  const compact = computed(() => width.get() > 0 && width.get() < 480);
+  // Leave the shared epoch readout in a single-series legend when it fits beside the value.
+  // Multi-series panels and narrow touch views use the axis pill instead.
+  const compact = computed(() => {
+    const w = width.get();
+    if (w <= 0 || w >= 480) return false;
+    const entries = keyed.get();
+    if (phone.current || !p.legendNote || entries.length !== 1 || p.legendBest) return true;
+    const only = entries[0]!, v = latest(only);
+    const item = 26 + legendMeasure(only.label) + legendMeasure(v == null ? '—' : fmtValue.get()(v));
+    return item + Math.max(96, legendMeasure(p.legendNote)) + 12 > w;
+  });
   const pill = computed(() => pillOf(compact.get(), hover.get(), width.get()));
   const summary = computed(() => seriesSummary(keyed.get()));
   const restNote = computed(() => (compact.get() && !phone.current ? undefined : p.legendNote));
@@ -543,8 +553,8 @@ css`
     font-size: var(--type-xs-size); /* small: chart tick */
     font-variant-numeric: tabular-nums;
   }
-  .line { fill: none; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; transition: stroke-width var(--dur-fast) var(--ease-standard); }
-  .line.dashed { stroke-width: 1.5; }
+  .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; transition: stroke-width var(--dur-fast) var(--ease-standard); }
+  .line.dashed { stroke-width: 1.75; }
   :global([data-theme='light']) .line.dashed:not(.thin) { stroke-width: 2; }
   .line.dotted { stroke-width: 2.25; }
   .line.thin { stroke-width: 1; }
@@ -555,7 +565,7 @@ css`
   .line.context { stroke: var(--chart-context); stroke-width: 1; }
   .band { stroke: none; opacity: 0.16; }
   .area { stroke: none; }
-  .area-top { stop-opacity: calc(var(--chart-area-opacity) / var(--chart-area-opacity-default) * 0.08); }
+  .area-top { stop-opacity: calc(var(--chart-area-opacity) / var(--chart-area-opacity-default) * 0.16); }
   .cursor { stroke: var(--chart-cursor); stroke-width: 1; stroke-dasharray: 2 2; shape-rendering: crispEdges; }
   .cursor.pinned { stroke-dasharray: none; }
   .dot { stroke: var(--plot-bg); stroke-width: 2; }

@@ -3,7 +3,7 @@ import { batch, effect, ReactiveSet, signal, untrack } from 'fw';
 import { AppendLog } from './appendLog';
 import { ApiError, defaultBackoff } from './client';
 import { hub } from './index';
-import { heldResults, type HeldResults } from './progress';
+import { heldResults, type HeldResults, workerSilent } from './progress';
 import type { Epoch, LogLine, Run, RunCloud, RunLogs, RunMetrics, RunStatus, Step } from './types';
 
 export const MAX_LOGS = 2000;
@@ -131,6 +131,12 @@ export function streamedStatus(id: string | undefined): RunStatus | undefined {
   return undefined;
 }
 
+/** Track worker availability for status indicators independently of 10 Hz progress events. */
+export function streamedWorkerSilent(id: string): boolean | undefined {
+  for (const s of streams) if (s.runId === id && s.lost === null && !s.loading) return s.workerSilent;
+  return undefined;
+}
+
 type SnapHandle = { run: Run; claim: () => boolean };
 type EndCb = (run: Run | null, terminal: { status: RunStatus; error: string | null }) => void;
 
@@ -140,12 +146,20 @@ export class LiveRun extends LiveBase {
   #runId = signal<string | undefined>(undefined);
   #status = signal<RunStatus | undefined>(undefined);
   #server = signal<Run | undefined>(undefined);
+  #silent = signal(false);
   #short = signal(0);
   #waiting = signal<number | null>(null);
   #version = signal(0);
 
   get run(): Run | undefined { return this.#run.get(); }
-  set run(v: Run | undefined) { this.#run.set(v); this.#runId.set(v?.id); this.#status.set(v?.status); this.#notifyEnded(); }
+  set run(v: Run | undefined) {
+    this.#run.set(v);
+    this.#runId.set(v?.id);
+    this.#status.set(v?.status);
+    this.#silent.set(!!v && workerSilent(v));
+    this.#notifyEnded();
+  }
+  get workerSilent(): boolean { return this.#silent.get(); }
   get runId(): string | undefined { return this.#runId.get(); }
   get status(): RunStatus | undefined { return this.#status.get(); }
   get server(): Run | undefined { return this.#server.get(); }

@@ -8,7 +8,6 @@ import Redo from '$icons/redo-2';
 import Sparkles from '$icons/sparkles';
 import Trash from '$icons/trash-2';
 import Undo from '$icons/undo-2';
-import X from '$icons/x';
 import { computed, createUniqueId, css, effect, Index, MediaQuery, onCleanup, onWindow, signal, untrack } from 'fw';
 import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
@@ -33,7 +32,7 @@ import { tooltip } from '$lib/ui/tooltip';
 import type { AgentChoice } from './agentChoice';
 import EditCanvas, {
   adaptBoxesToImage, boxDimensions, copyPrevTooltip, duplicateBox, EditorHints, History, historyTooltip,
-  keyStep, newBox, nextToReview, nextUnlabeled, nudge, previousLabeledImage, sameBox, sameBoxes, stretch, tidy,
+  newBox, nextToReview, nextUnlabeled, nudge, previousLabeledImage, sameBox, sameBoxes, stretch, tidy,
 } from './EditCanvas';
 import { askOutcome, imageState, leaveDescription } from './words';
 
@@ -71,7 +70,9 @@ export default function Editor(props: EditorProps) {
 
   const base = signal<Box[]>([]), saving = signal(false), draft = signal<Box[]>([]);
   const selected = signal<number | null>(null), hovered = signal<number | null>(null);
-  const lastClass = signal(0), scale = signal(0);
+  const lastClass = signal(0);
+  const touchInput = new MediaQuery('(any-pointer: coarse)', false);
+  const drawing = signal(false);
   let shownId: string | null = null;
   const dirty = computed(() => !sameBoxes(draft.get(), base.get()));
   const elsewhere = signal(false);
@@ -99,7 +100,7 @@ export default function Editor(props: EditorProps) {
   const removeStatus = new DialogStatus();
 
   function resetDraft(boxes: Box[], close: boolean) {
-    base.set(boxes); draft.set(boxes); selected.set(null); hovered.set(null);
+    base.set(boxes); draft.set(boxes); selected.set(null); hovered.set(null); drawing.set(false);
     note.set(''); asked.set(null); status.clear(); elsewhere.set(false);
     if (close) { leaving.set(null); removing.set(null); removeStatus.clear(); }
     untrack(forget);
@@ -132,7 +133,20 @@ export default function Editor(props: EditorProps) {
     }
   });
 
-  const locked = computed(() => (img.get()?.status === 'labeling' ? 'The agent is labeling this image. You can edit it once it is done.' : null));
+  const readyImage = signal<string | null>(null);
+  function focusCanvas(reveal = false) {
+    const canvas = body.peek()?.querySelector<HTMLElement>('.canvas-box');
+    canvas?.focus({ preventScroll: true });
+    if (reveal) canvas?.scrollIntoView?.({ block: 'nearest' });
+  }
+  function imageReady(id: string, ready: boolean) {
+    if (props.imageId !== id) return;
+    readyImage.set(ready ? id : null);
+    if (!ready) drawing.set(false);
+  }
+  const agentBusy = computed(() => img.get()?.status === 'labeling');
+  const locked = computed(() => agentBusy.get() ? 'The agent is labeling this image. You can edit it once it is done.'
+    : img.get()?.id !== readyImage.get() ? 'Load the image to edit or review it.' : null);
   const isLocked = () => !!locked.get();
   const canCopyPrev = () => !isLocked() && prevLabeled.get() !== null;
 
@@ -184,7 +198,15 @@ export default function Editor(props: EditorProps) {
     if (s === null) return;
     queueMicrotask(() => {
       if (disposed || !open.peek()) return;
-      const list = body.peek()?.querySelector<HTMLElement>('.boxes'), btn = list?.querySelectorAll<HTMLButtonElement>('button')[s];
+      // The phone editor stacks the list below the frame. Bring the edited
+      // image back into the sheet without moving the page behind the dialog.
+      const root = body.peek(), sheet = root?.closest<HTMLElement>('.body');
+      const canvas = root?.querySelector<HTMLElement>('.canvas-box');
+      if (touchInput.current && sheet && canvas) {
+        const frame = canvas.getBoundingClientRect(), port = sheet.getBoundingClientRect();
+        if (frame.top < port.top || frame.bottom > port.bottom) sheet.scrollTop += frame.top - port.top - 8;
+      }
+      const list = root?.querySelector<HTMLElement>('.boxes'), btn = list?.querySelectorAll<HTMLButtonElement>('button')[s];
       if (!list || !btn) return;
       const lr = list.getBoundingClientRect(), br = btn.getBoundingClientRect();
       if (lr.height <= 0 || br.height <= 0) return;
@@ -197,7 +219,10 @@ export default function Editor(props: EditorProps) {
     const cur = img.peek();
     if (!cur || locked.peek()) return;
     edit([...draft.peek(), newBox(cur.width, cur.height, drawClass.peek())]);
+    if (touchInput.current) drawing.set(true);
     selected.set(draft.peek().length - 1);
+    // Return Enter to the editor after insertion, including keyboard activation of Add box.
+    focusCanvas();
   }
   function duplicateSelectedBox() {
     const b = picked.peek(), cur = img.peek();
@@ -221,7 +246,7 @@ export default function Editor(props: EditorProps) {
   function arrow(e: KeyboardEvent): boolean {
     const d = ARROWS[e.key], b = picked.peek(), cur = img.peek();
     if (!d || !b || !cur || locked.peek()) return false;
-    const by = keyStep(scale.peek()) * (e.shiftKey ? 10 : 1);
+    const by = e.shiftKey ? 10 : 1;
     const next = (e.altKey ? stretch : nudge)(b, d[0] * by, d[1] * by, cur.width, cur.height);
     const s = selected.peek();
     edit(draft.peek().map((x, i) => (i === s ? next : x)), `${e.altKey ? 'size' : 'move'} ${s}`);
@@ -234,6 +259,16 @@ export default function Editor(props: EditorProps) {
   const reviewable = computed(() => !!img.get() && img.get()!.status === 'labeled' && !img.get()!.reviewed && !dirty.get() && !locked.get());
   const reviewing = signal(false);
   const touch = new MediaQuery(TOUCH_ONLY, false);
+
+  async function saveFromButton(event: MouseEvent) {
+    // The focused button becomes disabled during the request and disappears
+    // for a saved phone draft. Leave any newer focus choice alone.
+    const trigger = event.currentTarget, restore = trigger === document.activeElement;
+    const id = shownId, jobId = props.job.id, epoch = hub.epoch;
+    if (id === null || !await save() || !restore || !open.peek() || !isCurrent(jobId, epoch, id)) return;
+    if (document.activeElement !== document.body && document.activeElement !== trigger) return;
+    focusCanvas(true);
+  }
 
   async function save(): Promise<boolean> {
     const cur = img.peek();
@@ -260,7 +295,7 @@ export default function Editor(props: EditorProps) {
 
   async function review(reviewed: boolean) {
     const cur = img.peek();
-    if (!cur || reviewing.peek() || saving.peek()) return;
+    if (!cur || locked.peek() || reviewing.peek() || saving.peek()) return;
     const jobId = props.job.id, epoch = hub.epoch, next = reviewed ? nextToReview(props.images, cur.id) : null;
     const expect = boxRevision(cur.boxes), mark = props.live.mark();
     reviewing.set(true); status.clear();
@@ -343,7 +378,7 @@ export default function Editor(props: EditorProps) {
     const inEditor = dropped || (!!dialog?.open && e.target instanceof Node && dialog.contains(e.target));
     const lower = e.key.toLowerCase();
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && lower === 's' && inEditor && !e.defaultPrevented) {
-      e.preventDefault(); if (savable.peek() && !locked.peek()) void save(); return;
+      e.preventDefault(); if (!e.repeat && savable.peek() && !locked.peek()) void save(); return;
     }
     if ((e.ctrlKey || e.metaKey) && !e.altKey && (lower === 'z' || (lower === 'y' && !e.shiftKey)) && inEditor && !isTyping(e) && !e.defaultPrevented) {
       e.preventDefault(); undo(lower === 'y' || e.shiftKey); return;
@@ -351,7 +386,8 @@ export default function Editor(props: EditorProps) {
     if (dropped ? e.defaultPrevented || e.metaKey || e.ctrlKey : !dialogKey(e, dialog)) return;
     if (dropped) dialog!.focus();
     const k = e.key;
-    if (k === 'Escape') { if (selected.peek() === null) return; selected.set(null); }
+    if (k === 'Escape' && drawing.peek()) drawing.set(false);
+    else if (k === 'Escape') { if (selected.peek() === null) return; selected.set(null); }
     else if (k in ARROWS) { if (!arrow(e)) return; }
     else if (e.altKey) return;
     else if (lower === 'j') step(1);
@@ -369,6 +405,16 @@ export default function Editor(props: EditorProps) {
     else return;
     e.preventDefault();
   }
+  // Enter also activates a focused button. Stop repeats before the browser can click
+  // a newly enabled approval button, even if Retry or navigation moved focus.
+  onWindow('keydown', (e) => {
+    if (!e.repeat || e.key !== 'Enter' || !open.peek() || isTyping(e)) return;
+    const dialog = body.peek()?.closest('dialog');
+    if (dialog?.open && (e.target === document.body || (e.target instanceof Node && dialog.contains(e.target)))) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, { capture: true });
   onWindow('keydown', onkeydown);
   onWindow('keyup', (e) => e.key in ARROWS && history.seal());
 
@@ -383,12 +429,13 @@ export default function Editor(props: EditorProps) {
   const askWhy = computed(() =>
     props.job.status !== 'idle' ? 'The agent is busy with a run; ask once it is done'
       : !props.choice.agent ? 'No agent is installed on the server’s machine'
+      : locked.get() ? locked.get()
       : dirty.get() ? 'Save or discard your changes first'
       : note.get().length > NOTE_MAX ? 'Shorten the note first' : null,
   );
   async function ask() {
     const req = props.choice.request(), cur = img.peek();
-    if (!cur || !req || asking.peek()) return;
+    if (!cur || !req || asking.peek() || locked.peek()) return;
     const jobId = props.job.id, epoch = hub.epoch, agentName = props.choice.agent?.name ?? 'The agent';
     asking.set(true); status.clear();
     try {
@@ -422,28 +469,30 @@ export default function Editor(props: EditorProps) {
   return (
     <>
       <Dialog
-        bind:open={open} title={img.get()?.file ?? 'Image'} description={img.get() ? imageState(img.get()!) : undefined}
+        bind:open={open} title={img.get()?.file ?? 'Image'} description={dirty.get()
+          ? `${num(draft.get().length)} ${draft.get().length === 1 ? 'box' : 'boxes'} · unsaved draft`
+          : img.get() ? imageState(img.get()!) : undefined}
         size="lg" class="label-editor" status={status}
         onbeforeclose={() => (!unsaved() ? true : (leaving.set({ to: null }), false))}
         onclose={() => props.imageId !== null && !leaving.peek() && props.onnavigate(null)}
         footer={() => (
           <>
             {dirty.get() ? (
-              <p class="state" data-gate-why>Unsaved changes{locked.get() || touch.current ? null : <>. <Kbd keys="Enter" subtle /> saves them and opens the next image to review.</>}</p>
+              <p class="state" class:brief={touch.current} data-gate-why>Unsaved changes{locked.get() || touch.current ? null : <>. <Kbd keys="Enter" subtle /> on the canvas saves them and opens the next image to review.</>}</p>
             ) : savable.get() && !locked.get() ? (
               <p class="state">Save keeps it as labeled by hand, {draft.get().length ? 'with these boxes' : 'with no boxes: a background image'}.</p>
             ) : reviewable.get() ? (
               <p class="state">Labels right? {touch.current ? 'Looks right' : <Kbd keys="Enter" subtle />} marks them reviewed and opens the next image to review.</p>
             ) : img.get()?.reviewed && !locked.get() ? (
-              <p class="state">Reviewed. Edit and save to change the labels.</p>
+              <p class="state" class:brief={touch.current}>{touch.current ? 'Reviewed' : 'Reviewed. Edit and save to change the labels.'}</p>
             ) : !locked.get() ? <p class="state" data-gate-why>No changes yet</p> : null}
-            <Button variant="ghost" disabled={!dirty.get() || isLocked() || saving.get()} onclick={discard}>Discard</Button>
+            {dirty.get() || !touch.current ? <Button variant="ghost" disabled={!dirty.get() || isLocked() || saving.get()} onclick={discard}>Discard</Button> : null}
             {img.get()?.reviewed && !dirty.get() && !locked.get() ? <Button variant="ghost" loading={reviewing.get()} onclick={() => review(false)}>Mark not reviewed</Button> : null}
             {reviewable.get() ? (
               <Button variant="primary" icon={Check} loading={reviewing.get()} onclick={() => review(true)}>Looks right</Button>
-            ) : (
-              <Gate reason={locked.get() ? 'The image is with the agent' : savable.get() ? null : 'No changes yet'}>
-                {(why) => <Button variant="primary" loading={saving.get()} disabled={!!why()} aria-describedby={why()} onclick={save}>Save</Button>}
+            ) : touch.current && img.get()?.reviewed && !dirty.get() ? null : (
+              <Gate reason={locked.get() ?? (savable.get() ? null : 'No changes yet')}>
+                {(why) => <Button variant="primary" loading={saving.get()} disabled={!!why()} aria-describedby={why()} onclick={saveFromButton}>Save</Button>}
               </Gate>
             )}
           </>
@@ -453,16 +502,25 @@ export default function Editor(props: EditorProps) {
           <div class="ed" ref={body}>
             <div class="stage">
               <div class="nav">
-                <span use:tooltip={{ text: 'Previous', keys: 'K' }}><Button variant="ghost" size="sm" icon={ChevronLeft} aria-label="Previous image" disabled={idx.get() <= 0} onclick={() => step(-1)} /></span>
+                <span use:tooltip={{ text: 'Previous', keys: 'K', side: 'bottom' }}><Button variant="ghost" size="sm" icon={ChevronLeft} aria-label="Previous image" disabled={idx.get() <= 0} onclick={() => step(-1)} /></span>
                 <span class="pos num">{idx.get() >= 0 ? `${num(idx.get() + 1)} of ${num(props.images.length)}` : 'Not in this filter'}</span>
                 <span class="sr-only" aria-live="polite" data-nav-status>{navStatus.get()}</span>
-                <span use:tooltip={{ text: 'Next', keys: 'J' }}><Button variant="ghost" size="sm" icon={ChevronRight} aria-label="Next image" disabled={idx.get() < 0 || idx.get() >= props.images.length - 1} onclick={() => step(1)} /></span>
-                {locked.get() ? <p class="lock" role="status"><span class="dot" aria-hidden="true"></span>{locked.get()}</p>
-                  : <p class="tip">Drag to draw, move or resize a box. Arrows move the selected box, Alt+arrows resize it.</p>}
+                <span use:tooltip={{ text: 'Next', keys: 'J', side: 'bottom' }}><Button variant="ghost" size="sm" icon={ChevronRight} aria-label="Next image" disabled={idx.get() < 0 || idx.get() >= props.images.length - 1} onclick={() => step(1)} /></span>
+                {touchInput.current ? <Button size="sm" variant="ghost" class="next-unlabeled" onclick={jumpUnlabeled}>Next unlabeled</Button> : null}
+                {locked.get() ? <p class="lock" role="status">{agentBusy.get() ? <span class="dot" aria-hidden="true"></span> : null}{locked.get()}</p>
+                  : touch.current ? null : <p class="tip">Drag to draw, move or resize a box. Arrows move the selected box, Alt+arrows resize it.</p>}
               </div>
-              <div class="canvas-box">
-                <EditCanvas jobId={props.job.id} img={img.get()!} classes={props.job.classes} boxes={draft.get()} bind:selected={selected} bind:scale={scale} hovered={hovered.get()} cls={drawClass.get()} disabled={isLocked()} onchange={edit} />
+              <div class="canvas-box" role="group" aria-label="Edit boxes" tabindex={-1} style={{ '--image-ratio': `${img.get()!.width} / ${img.get()!.height}` }}>
+                <EditCanvas onready={imageReady} onretryfocus={focusCanvas} touchEdit={touchInput.current ? drawing.get() : undefined} jobId={props.job.id} img={img.get()!} classes={props.job.classes} boxes={draft.get()} bind:selected={selected} hovered={hovered.get()} cls={drawClass.get()} disabled={isLocked()} onchange={edit} />
               </div>
+              {touchInput.current && !isLocked() ? (
+                <div class="touch-edit">
+                  <Button size="sm" variant={drawing.get() ? 'primary' : 'secondary'} data-touch-draw aria-pressed={drawing.get()} onclick={() => drawing.set(!drawing.peek())}>
+                    {drawing.get() ? 'Done' : 'Draw'}
+                  </Button>
+                  <p class="draw-tip" role="status">{drawing.get() ? 'Drag to draw, move or resize. Tap Done to scroll.' : 'Tap a box to select it. Swipe to scroll.'}</p>
+                </div>
+              ) : null}
               <EditorHints classes={props.job.classes} activeClass={activeClass.get()} hasSelection={selected.get() !== null} disabled={isLocked()} touch={touch.current} onselectclass={setClass} />
             </div>
 
@@ -485,7 +543,7 @@ export default function Editor(props: EditorProps) {
                   <span class="seq-wrap" class:off={!canCopyPrev()} use:tooltip={copyPrevTooltip(prevLabeled.get(), isLocked())}>
                     <Button
                       variant="secondary" size="sm" icon={Copy} disabled={!canCopyPrev()} data-copy-prev
-                      aria-label={prevLabeled.get() ? `Copy previous frame boxes (${prevLabeled.get()!.boxes.length} from ${prevLabeled.get()!.file})` : 'Copy previous frame boxes'}
+                      aria-label={prevLabeled.get() ? `Copy prev (${prevLabeled.get()!.boxes.length}) · Copy boxes from ${prevLabeled.get()!.file}` : 'Copy prev · Copy previous frame boxes'}
                       onclick={copyPreviousBoxes}
                     >
                       Copy prev{prevLabeled.get() ? ` (${prevLabeled.get()!.boxes.length})` : ''}
@@ -495,6 +553,20 @@ export default function Editor(props: EditorProps) {
 
                 {undoCount.get() > 0 || redoCount.get() > 0 ? <p class="hist-depth num">History: {undoCount.get()} undo · {redoCount.get()} redo</p> : null}
 
+                {picked.get() ? (
+                  <div class="sel" role="group" aria-label={`Box ${selected.get()! + 1} of ${draft.get().length}`}>
+                    <Field label="Class" for={`${uid}-class`} hint={touch.current ? undefined : 'Keys 1–9 set it too.'}>
+                      <Select id={`${uid}-class`} value={String(picked.get()!.class)} options={props.job.classes.map((c, i) => ({ value: String(i), label: `${i + 1} · ${c}` }))} disabled={isLocked()} onchange={(v) => setClass(Number(v))} />
+                    </Field>
+                    <div class="sel-actions">
+                      <span class="seq-wrap" class:off={isLocked()} use:tooltip={{ text: 'Duplicate box', keys: 'D' }}>
+                        <Button size="sm" aria-label="Duplicate box" icon={Copy} disabled={isLocked()} data-duplicate-box onclick={duplicateSelectedBox}><span class="box-action">Duplicate</span></Button>
+                      </span>
+                      <Button size="sm" aria-label="Delete box" icon={Trash} disabled={isLocked()} onclick={removeBox}><span class="box-action">Delete box</span></Button>
+                    </div>
+                  </div>
+                ) : null}
+
                 {draft.get().length ? (
                   <ul class="boxes scroll-shade" onpointerleave={() => hovered.set(null)}>
                     <Index each={draft.get()}>
@@ -502,47 +574,34 @@ export default function Editor(props: EditorProps) {
                         <li>
                           <button
                             type="button" class:on={selected.get() === i} aria-current={selected.get() === i ? 'true' : undefined}
-                            aria-label={`${className(b().class)}, ${Math.round(b().x2 - b().x1)} by ${Math.round(b().y2 - b().y1)} pixels`}
+                            aria-label={`${className(b().class)} ${boxDimensions(b())} pixels`}
                             onpointerenter={(e) => e.pointerType !== 'touch' && hovered.set(i)}
                             onclick={() => selected.set(selected.peek() === i ? null : i)}
                           >
                             <span class="sw" style:background={classColor(b().class)}></span>
-                            <span class="cn truncate">{className(b().class)}</span>
+                            <span class="cn truncate">{className(b().class)}</span>{' '}
                             <span class="sz num">{boxDimensions(b())}</span>
                           </button>
                         </li>
                       )}
                     </Index>
                   </ul>
-                ) : <p class="none">No boxes. Saved like this, the image is a background image: no objects.</p>}
+                ) : <p class="none">Saving without boxes marks this as a background image.</p>}
 
-                {picked.get() ? (
-                  <div class="sel">
-                    <Field label="Class" for={`${uid}-class`} hint="Keys 1–9 set it too.">
-                      <Select id={`${uid}-class`} value={String(picked.get()!.class)} options={props.job.classes.map((c, i) => ({ value: String(i), label: `${i + 1} · ${c}` }))} disabled={isLocked()} onchange={(v) => setClass(Number(v))} />
-                    </Field>
-                    <div class="sel-actions">
-                      <span class="seq-wrap" class:off={isLocked()} use:tooltip={{ text: 'Duplicate box', keys: 'D' }}>
-                        <Button size="sm" icon={Copy} disabled={isLocked()} data-duplicate-box onclick={duplicateSelectedBox}>Duplicate</Button>
-                      </span>
-                      <Button size="sm" icon={X} disabled={isLocked()} onclick={removeBox}>Delete box</Button>
-                    </div>
-                  </div>
-                ) : null}
               </section>
 
               <section>
-                <Field label="Ask the agent again" for={`${uid}-note`} hint="It labels this image alone; its new boxes replace these.">
+                <Field label="Ask the agent again" for={`${uid}-note`} hint="New boxes replace the labels on this image only.">
                   <Input id={`${uid}-note`} bind:value={note} placeholder="What should it do differently?" autocomplete="off" />
                 </Field>
                 <Gate reason={askWhy.get()}>
                   {(why) => <Button icon={Sparkles} loading={asking.get()} disabled={!!why()} aria-describedby={why()} onclick={ask}>Ask {props.choice.agent?.name ?? 'the agent'}</Button>}
                 </Gate>
-                {askWhy.get() ? <p class="why" data-gate-why>{askWhy.get()}</p> : null}
+                {askWhy.get() && askWhy.get() !== locked.get() ? <p class="why" data-gate-why>{askWhy.get()}</p> : null}
               </section>
 
               <section class="foot">
-                <Button variant="danger" icon={Trash} disabled={isLocked()} onclick={openRemove}>Remove image</Button>
+                <Button variant="danger" icon={Trash} disabled={agentBusy.get()} onclick={openRemove}>Remove image</Button>
               </section>
             </aside>
           </div>
@@ -550,7 +609,7 @@ export default function Editor(props: EditorProps) {
       </Dialog>
 
       <Dialog
-        open={!!leaving.get()} title="Save your changes?" description={leaveDescription(img.get()?.file, isLocked(), elsewhere.get())}
+        open={!!leaving.get()} title="Save your changes?" description={leaveDescription(img.get()?.file, agentBusy.get(), elsewhere.get(), img.get()?.id !== readyImage.get())}
         size="sm" onclose={() => leaving.set(null)}
         footer={() => (
           <>
@@ -580,7 +639,12 @@ css`
   .ed { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: var(--space-4); }
   .stage { display: grid; grid-template-columns: minmax(0, 1fr); align-self: start; align-content: start; gap: var(--space-2); min-width: 0; }
   .canvas-box { height: min(576px, calc(100dvh - 324px)); min-height: 240px; }
-  .nav { display: flex; align-items: center; gap: var(--space-1); min-height: var(--control-sm); }
+  .canvas-box:focus-visible { outline: var(--size-focus-ring) solid var(--focus); outline-offset: var(--size-focus-offset); border-radius: var(--radius-md); }
+  @media (min-width: 768px) { .stage { padding-bottom: var(--space-2); } }
+  .touch-edit { display: flex; align-items: center; gap: var(--space-3); }
+  .touch-edit :global(.btn) { min-width: 64px; min-height: 44px; }
+  .draw-tip { font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .nav { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); min-height: var(--control-sm); }
   .pos { font-size: var(--type-sm-size); color: var(--text-secondary); min-width: 72px; text-align: center; }
   .tip, .lock { margin-left: var(--space-2); font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .lock { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--text-secondary); }
@@ -588,7 +652,7 @@ css`
   .side { display: grid; align-content: start; gap: var(--space-4); min-width: 0; }
   .side section { display: grid; gap: var(--space-2); }
   .side section + section { padding-top: var(--space-4); border-top: 1px solid var(--line-subtle); }
-  h3 { font-size: var(--type-base-size); font-weight: var(--weight-medium); }
+  h3 { font-size: var(--type-md-size); font-weight: var(--weight-semibold); }
   .head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
   .tools { display: flex; align-items: center; gap: var(--space-1); }
   .tools > span, .seq-wrap { display: inline-flex; }
@@ -597,23 +661,43 @@ css`
   .seq-row { display: flex; align-items: center; gap: var(--space-2); }
   .hist-depth { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .meta { margin-left: var(--space-1); color: var(--text-tertiary); font-weight: var(--weight-regular); }
-  .boxes { max-height: 220px; overflow-y: auto; }
+  .boxes { max-height: 224px; overflow-y: auto; background: var(--bg-panel); border: 1px solid var(--line-panel); border-radius: var(--radius-md); }
+  .boxes button:focus-visible { outline-offset: -2px; }
   .boxes button { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); width: 100%; height: 28px; padding: 0 var(--space-2); border-radius: var(--radius-sm); text-align: left; }
-  .boxes button.on { background: var(--bg-active); box-shadow: var(--select-bar); border-radius: 0 var(--radius-sm) var(--radius-sm) 0; }
+  .boxes button.on { background: var(--bg-selected); box-shadow: inset 3px 0 var(--accent-line); border-radius: 0; font-weight: var(--weight-medium); }
   .sw { width: 8px; height: 8px; border-radius: 2px; }
-  .sz { font-size: var(--type-sm-size); color: var(--text-tertiary); }
+  .sz { font-size: var(--type-sm-size); color: var(--text-secondary); }
   .why, .state, .none { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
-  .sel { display: grid; gap: var(--space-2); justify-items: start; }
+  .sel { display: grid; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--line-default); border-radius: var(--radius-md); background: var(--bg-inset); }
   .sel :global(.field) { width: 100%; }
   .sel-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
   .foot { justify-items: start; }
   .state { margin-right: auto; align-self: center; }
   @media (hover: hover) { .boxes button:hover:not(.on) { background: var(--bg-hover); } }
-  @media (pointer: coarse) { .boxes button { height: 44px; } }
+  @media (any-pointer: coarse) {
+    .boxes button, .nav :global(.btn), .head :global(.btn), .sel-actions :global(.btn),
+    .seq-row :global(.btn), :global(dialog.label-editor footer .btn) { --h: 44px; min-height: 44px; }
+    .nav :global(.btn), .tools :global(.btn) { min-width: 44px; }
+  }
   @media (max-width: 767px) {
-    .ed { grid-template-columns: minmax(0, 1fr); }
-    .canvas-box { height: min(56dvh, 420px); min-height: 220px; }
+    .ed { grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
+    .side { gap: var(--space-2); }
+    .canvas-box { width: 100%; height: auto; aspect-ratio: var(--image-ratio); min-height: min(220px, 32dvh); max-height: min(56dvh, 420px); }
+    .nav { justify-content: center; gap: var(--space-1); }
+    .pos { min-width: 0; }
+    .nav :global(.next-unlabeled) { margin-left: auto; }
+    .sel { order: -1; grid-template-columns: minmax(0, 1fr) auto; align-items: end; padding: var(--space-2); }
+    .sel :global(.field) { grid-template-columns: auto minmax(0, 1fr); align-items: center; }
+    .sel :global(.msg) { grid-column: 1 / -1; }
+    .sel-actions { align-self: start; flex-wrap: nowrap; gap: var(--space-1); }
+    .sel-actions :global(.btn) { width: 44px; padding-inline: 0; gap: 0; }
+    .box-action { display: none; }
+    .nav :global(.btn) { min-width: 44px; min-height: 44px; }
+    .lock { margin-left: 0; }
     .tip { display: none; }
     .state { flex-basis: 100%; }
+    .state.brief { flex: 0 0 auto; }
+    .tools :global(.btn) { scroll-margin-block-end: var(--space-3); }
+    :global(dialog.label-editor footer) { padding-block: var(--space-2) calc(var(--space-2) + env(safe-area-inset-bottom)); }
   }
 `;

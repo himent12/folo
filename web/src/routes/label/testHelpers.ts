@@ -34,6 +34,8 @@ export function useLabelDom(opts: { scenario?: Scenario; latency?: number; bumpE
 
   const init = (scenario?: Scenario) => {
     api = setupHub(new MockApi(scenario ?? opts.scenario ?? 'normal', opts.latency ?? 0), { mode: 'mock', features: null, bumpEpoch: opts.bumpEpoch });
+    // Mock image generation needs Canvas, which Happy DOM doesn't implement.
+    vi.spyOn(api, 'labelImageUrl').mockImplementation(async (_, id) => 'data:,' + id);
     stubDialogEnv();
     stubMatchMedia(false);
     target = hostEl('div');
@@ -100,12 +102,20 @@ export const editorStatus = () => editor()!.querySelector('[role="status"]')?.te
 export const selectedSize = () => editor()!.querySelector('.boxes button.on')?.getAttribute('aria-label');
 export const firstSize = () => editor()!.querySelector('.boxes button')?.getAttribute('aria-label');
 
+/** Happy DOM does not load the editor's image. Resolve the current source like a browser. */
+export async function loadEditorImage() {
+  const img = await until(() => editor()?.querySelector<HTMLImageElement>('.canvas img[src]'), 'editor image');
+  img.dispatchEvent(new Event('load'));
+  flushSync();
+}
+
 export async function openEditor(env: LabelDomEnv, image = '1', job = 'lb_7c21', extraQuery = '') {
   const at = `#/datasets/label/${job}?image=${image}${extraQuery}`;
   history.replaceState(history.state, '', at);
   router.route = parse(at);
   env.open(LabelJobPage);
   await until(() => editor()?.open && editor()?.querySelector('.ed'), 'editor open');
+  await loadEditorImage();
 }
 
 export async function openJobPage(env: LabelDomEnv, path: string, scenario?: Scenario): Promise<MockApi> {

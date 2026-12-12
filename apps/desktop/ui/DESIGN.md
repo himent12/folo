@@ -289,6 +289,21 @@ usually needs a small part); `raster::MaskCache` (the window's glyph and icon ma
   `set_frame_appearance(Option<WindowAppearance>)` (a default no-op; Win32 draws DWM's frame dark or light and keeps
   that override across `WM_SETTINGCHANGE`), and
   `present(&mut self, frame: &Framebuffer, damage: &[Bounds<DevicePixels>])` in place of `draw(scene)`.
+- **Windows UI Automation.** A Win32 window answers `WM_GETOBJECT` for the UIA root. The first query
+  enables publication and draws a flat snapshot of explicitly named controls in Tab order. Dynamic
+  descriptions are built on demand. The window owns the current frame's click and edit callbacks.
+  Only public metadata crosses into COM. Names are static and the
+  provider never reads rendered text. The window clips each control to the content mask and viewport
+  and omits it when a later blocking hitbox covers its center. A retained child is valid only while
+  its slot, scope, focus handle, role, name and enabled state stay the same. Desktop sets the scope
+  from the connection, route and confirmation target to distinguish reused focus keys.
+  Changes to values, slider limits and expansion state preserve identity and raise property events.
+  Focus, Invoke, Toggle, ExpandCollapse and writable Value and RangeValue requests post a wake to
+  that HWND. The UI thread redraws if dirty and resolves the request again before focusing, calling
+  the current setter or dispatching `ClickEvent::Accessibility`. Expansion requests specify the desired
+  state, and slider edits are checked against the current range again at dispatch. Closing invalidates
+  all children and drops queued requests. UIA events run outside paint and the snapshot lock.
+  Off-screen checks disable this provider because a client may activate the window.
 - **A cancelled press.** When a button pressed in the window will never be released there (the mouse
   capture went elsewhere, the window was deactivated), the backend reports a mouse up outside the window,
   where a real release lands when the button comes up elsewhere: it ends drags and selections

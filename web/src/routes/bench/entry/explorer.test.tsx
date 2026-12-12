@@ -76,7 +76,7 @@ describe('bench/entry errorExport & ImagesSection explorer', () => {
 
     env.mount(() => <ImagesSection bench={bench} entry={entry} accuracy={acc} />);
     await waitUntil(() => env.target.querySelectorAll('#images .tile:not(.sk)').length === 3, 'all 3 tiles loaded');
-    const tileFiles = () => [...env.target.querySelectorAll('#images .tile:not(.sk)')].map((t) => t.getAttribute('aria-label')!.split(':')[0]);
+    const tileFiles = () => [...env.target.querySelectorAll('#images .tile:not(.sk)')].map((t) => t.querySelector('.image-description')!.textContent!.split(':')[0]);
     expect(tileFiles()).toEqual(['mismatch_fp.jpg', 'missed_only.jpg', 'clean.jpg']);
 
     const filterGroup = env.target.querySelector('[role="radiogroup"][aria-label="Filter images by error"]')!;
@@ -87,6 +87,9 @@ describe('bench/entry errorExport & ImagesSection explorer', () => {
     const csvBtn = env.target.querySelector<HTMLButtonElement>('[data-bench-error-export="csv"]')!;
     const jsonBtn = env.target.querySelector<HTMLButtonElement>('[data-bench-error-export="json"]')!;
     expect([csvBtn.disabled, jsonBtn.disabled]).toEqual([false, false]);
+    expect(csvBtn.getAttribute('aria-label')).toBe('Export loaded errors as CSV');
+    expect(jsonBtn.getAttribute('aria-label')).toBe('Export loaded errors as JSON');
+    expect(env.target.querySelector('.export-acts .num')?.textContent).toMatch(/3 of 3 loaded · 1 matching/);
     csvBtn.click(); jsonBtn.click();
     expect(dl.click).toHaveBeenCalledTimes(2);
     const [csv, json] = await dl.read();
@@ -109,7 +112,7 @@ describe('bench/entry errorExport & ImagesSection explorer', () => {
     const dlg = await waitUntil(() => env.target.querySelector('dialog[open]'), 'image inspector modal');
     const listText = dlg.querySelector('.v-list')?.textContent ?? '';
     expect(listText).toContain('Class mismatch (GT: nut)'); expect(listText).toContain('Background FP'); expect(listText).toContain('Missed · pred bolt');
-    button('Errors', dlg.querySelector('[aria-label="Canvas box layers"]')!)!.click(); flush();
+    button('Error marks', dlg.querySelector('[aria-label="Canvas box layers"]')!)!.click(); flush();
     expect([dlg.querySelectorAll('.box .x').length, dlg.querySelectorAll('.box.plain-pred').length, dlg.querySelectorAll('.box.plain-truth').length]).toEqual([0, 2, 1]);
 
     api.benchEntryImages = vi.fn(async () => ({ total: 1, conf: 0.5, images: [sample[2]!] }));

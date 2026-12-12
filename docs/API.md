@@ -1728,7 +1728,10 @@ mostly shown) for the others.
   confidence thresholds (`global`, `macro_f1`, `per_class`). To apply them on `POST /api/predict` when `per_class` is
   non-empty, set `conf` to `thresholds.global.best_conf` (fallback for classes absent from `per_class`), build
   `per_class_conf` mapping each entry's `class` to `best_conf`, and set `conf_inclusive: true` (when `per_class` is
-  empty, keep the caller's confidence settings). Passing `diagnostics: true` or `worst` (`1..=50`, implies `diagnostics: true`; requires `val_diagnostics`
+  empty, keep the caller's confidence settings). Studio and Desktop offer a recommendation only for a
+  positive global F1. They omit classes with zero `best_f1` from the calibrated overrides they apply or
+  export. Every cutoff was tied for those classes, so they use the global setting.
+  Passing `diagnostics: true` or `worst` (`1..=50`, implies `diagnostics: true`; requires `val_diagnostics`
   in `features`) includes per-image detection error diagnostics (`conf`, `tp_iou`, `bg_iou`, `images_diagnosed`,
   `failing_images`, `summary`, and `worst_images` ranked by total errors descending); passing `diag_*` without
   `diagnostics: true` or `worst`, or `diag_bg_iou > diag_tp_iou`, is `400 invalid_body`.

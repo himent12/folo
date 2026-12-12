@@ -27,6 +27,7 @@ impl FoloApp {
         };
         let show_providers_retry =
             self.cloud.providers.error().is_some() && self.cloud.connections.error().is_none();
+        super::sync_disabled_focus(self, "cloud-connect", connect_off.is_some(), window, cx);
         let providers_retry_anchor = retry_anchor(self, "cloud-providers-retry", show_providers_retry, cx);
         let cloud_retry_anchor =
             retry_anchor(self, "cloud-retry", self.cloud.connections.error().is_some(), cx);
@@ -200,7 +201,7 @@ impl FoloApp {
         let measure = |window: &mut Window, s: &str| {
             f32::from(crate::charts::text_width(window, s, ty::SM.size)).ceil()
         };
-        let heading_w = (measure(window, "Stops by") * 1.04).ceil();
+        let heading_w = (measure(window, "Stop request") * 1.04).ceil();
         let stops_w = list.iter().map(|i| measure(window, &deadline(i))).fold(heading_w, f32::max);
         let gpu_need = list.iter().map(|i| measure(window, &offer_line(&i.offer))).fold(0., f32::max);
         const GAP: f32 = 12.;
@@ -215,7 +216,7 @@ impl FoloApp {
             .child(cell(100., false, th(&t, "Status")))
             .when(show_started, |d| d.child(cell(72., true, th(&t, "Started"))))
             .child(cell(64., true, th(&t, "Cost")))
-            .child(cell(stops_w, true, th(&t, "Stops by")))
+            .child(cell(stops_w, true, th(&t, "Stop request")))
             .child(cell(88., false, div()));
         let inst_err =
             self.cloud.instances.error().map(|e| format!("Couldn't load the instances: {}", e.message));

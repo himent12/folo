@@ -552,6 +552,7 @@ mod tests {
             provider: 0,
             fields: Vec::new(),
             name: cx.new(|cx| TextInput::new("", cx)),
+            show_command: false,
             submitting,
             error,
         }
@@ -573,6 +574,24 @@ mod tests {
         {
             assert_eq!(persistable_server_url(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn accessibility_confirmations_track_the_target_even_if_the_dialog_stays_open() {
+        let (mut app, window) = open();
+        drive(&mut app, window, |this, _, _| {
+            let confirm = |id: &str| Some(Confirm { id: id.into(), busy: false, error: None });
+            this.cloud.disconnect = confirm("c1");
+            let connection = this.control_scope();
+            this.cloud.disconnect = confirm("c2");
+            assert_ne!(this.control_scope(), connection);
+            this.cloud.disconnect = None;
+            this.cloud.terminate = confirm("i1");
+            let instance = this.control_scope();
+            this.cloud.terminate = confirm("i2");
+            assert_ne!(this.control_scope(), instance);
+        });
     }
 
     #[test]

@@ -213,6 +213,32 @@ describe('ImagePanel sheet focus, backend switches, and viewport transitions', (
     expect(target.querySelector('.vb-facts')?.textContent).not.toContain('hidden');
   });
 
+  it('keeps phone model setup available without putting it ahead of every A/B result', async () => {
+    const { target } = mountPlaygroundView(pg, { path: '#/playground?model=m_hard_s&compare=1&modelB=m_shapes_n' });
+    setViewportWidth(390);
+    const panel = () => q<HTMLElement>(target, '#compare-models');
+    const sample = await until(() => target.querySelector<HTMLButtonElement>('button.sample'), 'sample');
+    expect(panel().hidden).toBe(false);
+    click(sample);
+    const toggle = await until(() => target.querySelector<HTMLButtonElement>('button[aria-controls="compare-models"]'), 'comparison setup');
+    expect(panel().hidden).toBe(true);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    click(toggle);
+    expect(panel().hidden).toBe(false);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    const names = () => [...target.querySelectorAll('.pane-model')].map((el) => el.textContent);
+    const before = names();
+    expect(before).toHaveLength(2);
+    click(q<HTMLButtonElement>(panel(), 'button[aria-label="Swap Model A and Model B"]'));
+    expect(names()).toEqual(before.reverse());
+    click(toggle);
+    expect(panel().hidden).toBe(true);
+    await until(() => target.querySelector('#pg-panel tbody tr'), 'updated detections');
+    setViewportWidth(800);
+    await until(() => !panel().hidden, 'tablet pickers');
+    expect(target.querySelector('button[aria-controls="compare-models"]')).toBeNull();
+  });
+
   it('closes narrow sheet on widen to desktop and remounts/refocuses #pg-more across phone <-> tablet', async () => {
     const { target } = mountPlaygroundView(pg, { path: '#/playground?model=m_hard_s' });
     await until(() => target.querySelector('aside.rail'), 'initial desktop rail');
@@ -258,14 +284,25 @@ describe('ZoomStage, confidence summary, quick JSON copy, and deep-link recovery
     const { container: target } = mountView(() => <ZoomStage resetKey={key.get()}><div class="inner-box" onclick={clicked}>Box</div></ZoomStage>);
     const stage = q(target, '.zoom-stage'), canvas = q(target, '.zoom-canvas'), box = q(target, '.inner-box');
     vi.spyOn(stage, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300, x: 0, y: 0, toJSON: () => ({}) });
-    const zoomIn = q<HTMLButtonElement>(stage, 'button[aria-label="Zoom in"]');
-    const resetBtn = q<HTMLButtonElement>(stage, 'button[aria-label="Reset zoom"]');
-    const pctBtn = q<HTMLButtonElement>(stage, '.zoom-pct');
+    const zoomIn = q<HTMLButtonElement>(target, 'button[aria-label="Zoom in"]');
+    const resetBtn = q<HTMLButtonElement>(target, 'button[aria-label="Reset zoom"]');
+    const pctBtn = q<HTMLButtonElement>(target, '.zoom-pct');
     expect([pctBtn.textContent?.trim(), resetBtn.disabled]).toEqual(['Fit', true]);
 
     click(zoomIn);
     expect([pctBtn.textContent?.trim(), resetBtn.disabled, stage.classList.contains('zoomed')]).toEqual(['150%', false, true]);
     expect(canvas.style.transform).toContain('scale(1.5)');
+    stage.focus();
+    const arrow = (key: string, shiftKey = false) => {
+      const event = new KeyboardEvent('keydown', { key, shiftKey, bubbles: true, cancelable: true });
+      stage.dispatchEvent(event); flush(); return event.defaultPrevented;
+    };
+    expect(stage.tabIndex).toBe(0);
+    expect(arrow('ArrowRight')).toBe(true);
+    expect(arrow('ArrowDown', true)).toBe(true);
+    expect(canvas.style.transform).toContain('translate(-32px, -75px)');
+    expect(arrow('Home')).toBe(true);
+    expect(canvas.style.transform).toContain('translate(0px, 0px)');
 
     const ptr = (el: EventTarget, type: string, pointerId: number, clientX: number, clientY: number, buttons = 0) =>
       el.dispatchEvent(new PointerEvent(type, { bubbles: true, button: 0, buttons, pointerId, clientX, clientY }));
@@ -292,6 +329,8 @@ describe('ZoomStage, confidence summary, quick JSON copy, and deep-link recovery
     stage.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, clientX: 200, clientY: 150 }));
     flush();
     expect([pctBtn.textContent?.trim(), stage.classList.contains('zoomed'), stage.classList.contains('clip'), canvas.style.transform]).toEqual(['Fit', false, true, '']);
+    expect(arrow('ArrowRight')).toBe(false);
+    expect(stage.hasAttribute('tabindex')).toBe(false);
     canvas.dispatchEvent(Object.defineProperty(new Event('transitionend', { bubbles: true }), 'propertyName', { value: 'transform' }));
     flush();
     expect(stage.classList.contains('clip')).toBe(false);
@@ -320,7 +359,7 @@ describe('ZoomStage, confidence summary, quick JSON copy, and deep-link recovery
     expect(summary).toContain('0.64');
     expect(summary).toContain('0.35–0.92');
 
-    expect(target.querySelector('.zoom-stage .zoom-hud')).not.toBeNull();
+    expect(target.querySelector('.zoom-stage + .zoom-tools .zoom-hud')).not.toBeNull();
     const firstRow = q<HTMLTableRowElement>(target, '#pg-panel tbody tr');
     click(firstRow);
     expect(firstRow.getAttribute('aria-selected')).toBe('true');

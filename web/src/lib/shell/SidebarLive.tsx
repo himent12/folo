@@ -1,8 +1,9 @@
 // Active training run row pinned above Settings in the sidebar (expanded row or collapsed rail tile).
+import Activity from '$icons/activity';
 import { computed, css, effect, signal } from 'fw';
 import { asOf, etaText, Now } from '$lib/api/freshness';
 import { streamedRun } from '$lib/api/live';
-import { ETA_PENDING, etaSettled, runProgress } from '$lib/api/progress';
+import { ETA_PENDING, etaSettled, runProgress, workerSilent } from '$lib/api/progress';
 import type { Run } from '$lib/api/types';
 import { href } from '$lib/router';
 import Progress from '$lib/ui/Progress';
@@ -25,19 +26,37 @@ export default function SidebarLive(props: { collapsed: boolean }) {
     seen = id;
   });
 
-  const run = () => live.get(), held = () => since.get() !== null;
+  const run = () => live.get();
+  const silent = () => { const r = run(); return !!r && workerSilent(r); };
+  const held = () => silent() || since.get() !== null;
+  const freshness = () => silent() ? 'Worker not answering' : since.get() !== null ? asOf(since.get()!, now.current) : '';
   const percent = () => `${Math.floor(progress.get() * 100 + 1e-9)}%`;
-  const left = (r: Run) => (etaSettled(r) ? `${held() && r.eta_s !== null ? '~' : ''}${etaText(r.eta_s, null, now.current)}` : ETA_PENDING);
+  const left = (r: Run) => (silent() ? 'Time unavailable' : etaSettled(r) ? `${held() && r.eta_s !== null ? '~' : ''}${etaText(r.eta_s, null, now.current)}` : ETA_PENDING);
+  const remaining = computed(() => { const r = run(); return !held() && r && etaSettled(r) && r.eta_s !== null ? left(r) : null; });
   const facts = () => { const r = run(); return r ? `${r.name} · epoch ${r.epoch} of ${r.epochs} · ${left(r)}` : ''; };
-  const name = () => { const r = run(); return !r ? '' : held() ? `${r.name}, last known ${asOf(since.get() as number, now.current)}: epoch ${r.epoch} of ${r.epochs}` : `Live run ${facts()}`; };
+  const name = () => {
+    const r = run();
+    if (!r) return '';
+    const stage = held() ? 'Last known' : 'Training';
+    const summary = [stage, remaining.get(), r.name, percent()].filter(Boolean).join(' ');
+    const time = held() ? freshness() : !remaining.get() ? left(r) : null;
+    return [summary, `epoch ${r.epoch} of ${r.epochs}`, time].filter(Boolean).join(' · ');
+  };
 
   return (
     <>
       <p class="sr-only" aria-live="polite">{said.get()}</p>
       {live.get() ? (
-        <a href={href(`/runs/${run()?.id ?? ''}`)} class="live-run" class:rail={props.collapsed} class:held={held()} aria-label={name()} use:tooltip={{ text: held() ? `Last known · ${asOf(since.get() as number, now.current)} · ${facts()}` : facts(), side: props.collapsed ? 'right' : 'top' }}>
-          {props.collapsed ? <span class="pct num">{percent()}</span> : <span class="line"><span class="name truncate">{run()?.name ?? ''}</span><span class="pct num">{percent()}</span></span>}
-          <Progress value={progress.get()} size="xs" tone={held() ? 'neutral' : 'accent'} />
+        <a href={href(`/runs/${run()?.id ?? ''}`)} class="live-run" class:rail={props.collapsed} class:held={held()} aria-label={name()} use:tooltip={{ text: held() ? `Last known · ${freshness()} · ${facts()}` : facts(), side: props.collapsed ? 'right' : 'top' }}>
+          {!props.collapsed ? (
+            <span class="summary">
+              <Activity size={14} strokeWidth={1.75} aria-hidden="true" />
+              {held() ? 'Last known' : 'Training'}{' '}
+              {remaining.get() ? <span class="eta num">{remaining.get()}</span> : null}
+            </span>
+          ) : null}{' '}
+          {props.collapsed ? <span class="pct num">{percent()}</span> : <span class="line"><span class="name truncate">{run()?.name ?? ''}</span>{' '}<span class="pct num">{percent()}</span></span>}
+          <Progress label="Training progress" value={progress.get()} size={props.collapsed ? 'xs' : 'sm'} tone={held() ? 'neutral' : 'accent'} />
         </a>
       ) : null}
     </>
@@ -45,10 +64,13 @@ export default function SidebarLive(props: { collapsed: boolean }) {
 }
 
 css`
-  .live-run { display: flex; flex-direction: column; justify-content: center; gap: var(--space-1-5); height: var(--size-row); padding: 0 var(--space-2); border-radius: var(--radius-md); transition: background-color var(--dur-fast) var(--ease-standard); }
+  .live-run { display: flex; flex-direction: column; justify-content: center; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--line-default); background: var(--bg-raised); border-radius: var(--radius-lg); transition: background-color var(--dur-fast) var(--ease-standard); }
   .live-run:hover { background: var(--bg-hover); }
+  .summary { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1-5); font-size: var(--type-sm-size); color: var(--accent-text); }
+  .held .summary, .eta { color: var(--text-secondary); }
+  .eta { margin-left: auto; }
   .line { display: flex; align-items: center; gap: var(--space-2); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
-  .name { flex: 1; min-width: 0; color: var(--text-primary); }
+  .name { font-size: var(--type-base-size); font-weight: var(--weight-medium); flex: 1; min-width: 0; color: var(--text-primary); }
   .pct { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .live-run.rail { align-items: center; width: var(--control-xl); height: var(--control-xl); margin: 0 auto; padding: 0; gap: var(--space-1); background: var(--bg-raised); border: 1px solid var(--line-subtle); border-radius: var(--radius-lg); }
   .live-run.rail:hover { border-color: var(--line-default); }

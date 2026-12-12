@@ -81,6 +81,8 @@ pub struct Inspector {
     pub drag_from: Option<(folo_ui::Point<Pixels>, (f32, f32))>,
     pub hover_box: Option<usize>,
     pub hover_from_stage: bool,
+    /// Whether the shortcut list is expanded in a short window.
+    pub shortcuts_open: bool,
     pub focused_box: Option<usize>,
     pub boxes: bool,
     pub labels: bool,
@@ -387,6 +389,7 @@ impl FoloApp {
             shown: None,
             sample: None,
             sample_snapshot: None,
+            shortcuts_open: false,
         });
         self.inspector_return = window.focused(cx);
         window.focus(&self.inspector_focus);

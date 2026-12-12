@@ -20,8 +20,8 @@ const PREFIX = /^the GPU ran out of memory\s*/i;
 const GPU_WORDINGS = [PREFIX, /^gpu(:\d+)? out of memory\b/i, /\bwgpu backend: out ?of ?memory\b/i];
 
 /** Whether a failed run's `error` or API error indicates GPU out-of-memory. */
-export function isOom(e: unknown): boolean {
-  if (e instanceof ApiError && e.code === OOM_CODE) return true;
+export function isOom(e: unknown, code?: string): boolean {
+  if (code === OOM_CODE || (e instanceof ApiError && e.code === OOM_CODE)) return true;
   const msg = (typeof e === 'string' ? e : e instanceof Error ? e.message : '').trim();
   return GPU_WORDINGS.some((re) => re.test(msg));
 }
@@ -49,13 +49,13 @@ export const halfBatch = (b: number) => Math.max(1, Math.floor(b / 2));
 /** Candidate fixes ordered by likelihood: halve batch above `SMALL_BATCH`, else smaller imgsz, smaller arch, then CPU fallback. */
 export function oomFixes(c: Pick<TrainConfig, 'batch' | 'imgsz' | 'arch' | 'device'>): OomFix[] {
   const hb = halfBatch(c.batch);
-  const batch: OomFix[] = c.batch > 1 ? [{ kind: 'batch', label: `Retry with batch ${hb}`, query: { batch: String(hb) } }] : [];
+  const batch: OomFix[] = c.batch > 1 ? [{ kind: 'batch', label: `Review with batch ${hb}`, query: { batch: String(hb) } }] : [];
   const size = [...IMGSZ_STEPS].reverse().find((s) => s < c.imgsz);
-  const imgsz: OomFix[] = size ? [{ kind: 'imgsz', label: `Retry at ${size} px`, query: { imgsz: String(size) } }] : [];
+  const imgsz: OomFix[] = size ? [{ kind: 'imgsz', label: `Review at ${size} px`, query: { imgsz: String(size) } }] : [];
   const smaller = smallerArchInFamily(c.arch);
-  const arch: OomFix[] = smaller ? [{ kind: 'arch', label: `Retry with ${smaller}`, query: { arch: smaller } }] : [];
+  const arch: OomFix[] = smaller ? [{ kind: 'arch', label: `Review with ${smaller}`, query: { arch: smaller } }] : [];
   const out = c.batch > SMALL_BATCH ? [...batch, ...imgsz, ...arch] : [...imgsz, ...arch, ...batch];
-  if (!out.length && c.device !== 'cpu') out.push({ kind: 'cpu', label: 'Retry on the CPU', query: { device: 'cpu' } });
+  if (!out.length && c.device !== 'cpu') out.push({ kind: 'cpu', label: 'Review on the CPU', query: { device: 'cpu' } });
   return out;
 }
 
@@ -121,11 +121,11 @@ export async function fitFixes(c: TrainConfig, gpuBytes: number | null, vramOf: 
     if (!found) return fix;
     if (!found.fits) return { ...fix, vram: found.bytes, fits: false };
     return fix.kind === 'batch'
-      ? { ...fix, label: `Retry with batch ${found.batch}`, query: { batch: String(found.batch) }, vram: found.bytes, fits: true }
+      ? { ...fix, label: `Review with batch ${found.batch}`, query: { batch: String(found.batch) }, vram: found.bytes, fits: true }
       : { ...fix, label: `${fix.label}, batch ${found.batch}`, query: { ...fix.query, batch: String(found.batch) }, vram: found.bytes, fits: true };
   }));
   const fit = out.filter((f) => f.fits !== false);
-  return fit.length ? fit : [{ kind: 'cpu', label: 'Retry on the CPU', query: { device: 'cpu' }, fits: true }, ...out];
+  return fit.length ? fit : [{ kind: 'cpu', label: 'Review on the CPU', query: { device: 'cpu' }, fits: true }, ...out];
 }
 
 /** First non-CPU fix from `fitFixes` that fits, or null. */
@@ -133,9 +133,9 @@ export const fitFix = async (c: TrainConfig, gpuBytes: number | null, vramOf: Vr
   (await fitFixes(c, gpuBytes, vramOf, scale)).find((f) => f.fits === true && f.kind !== 'cpu') ?? null;
 
 /** Formats an `OomFix` label as a New run action ("Use batch 8", "Use 640 px, batch 16", "Use the CPU"). */
-export const useLabel = (f: OomFix) => f.label.replace(/^Retry (with|at|on) /, 'Use ');
+export const useLabel = (f: OomFix) => f.label.replace(/^Review (with|at|on) /, 'Use ');
 /** `/runs/new?from=<id>&…`: New run prefilled from the run, with the fix applied. */
 export const retryPath = (runId: string, fix?: OomFix): string => `/runs/new?${new URLSearchParams({ from: runId, ...(fix?.query ?? {}) })}`;
 /** Short cause shown in run lists for a failed run ("Out of GPU memory"), or null. */
-export const failureCause = (run: { status: string; error: string | null }): string | null =>
-  run.status === 'failed' && isOom(run.error) ? OOM_LABEL : null;
+export const failureCause = (run: { status: string; error: string | null; error_code?: string }): string | null =>
+  run.status === 'failed' && isOom(run.error, run.error_code) ? OOM_LABEL : null;

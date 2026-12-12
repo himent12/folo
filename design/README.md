@@ -7,7 +7,13 @@ screen (shell, page parts, charts, every screen). `THEMES.md` is the theme syste
 themes of each mode, custom theme files, and how each app picks and applies one.
 
 The folder is the source of truth for the tokens (`tokens.json`), the fonts (`fonts/`), the logo (the `logo*.svg`
-files) and the shared look (`UNIFIED.md`). How the tokens reach each consumer:
+files) and the shared look (`UNIFIED.md`).
+
+Both apps bundle the same first-run example. `fasteners.webp` is a generated image of a bolt, nut and washer.
+`fasteners.json` holds the source dimensions, class names and hand-marked boxes in image pixels. Keep the pair
+together when updating the example. Showing or hiding the boxes is local and creates no training data.
+
+## How the tokens reach each consumer
 
 - Web: `cd web && npm run tokens` (`web/scripts/tokens.mjs`) writes `web/src/lib/design/tokens.css` (CSS custom
   properties, and `@font-face` rules for the `.woff2` files in `fonts/`) and `tokens.ts` (typed values for canvas/SVG
@@ -17,6 +23,9 @@ files) and the shared look (`UNIFIED.md`). How the tokens reach each consumer:
   `tokens.json` and writes the theme's tables to `$OUT_DIR/tokens.rs`, which `apps/desktop/src/theme/mod.rs` includes.
 - Docs site: `site/scripts/tokens.ts` turns `tokens.json` into CSS variables with the same names as Studio's, and
   `@font-face` rules, each time the site is generated (`npm run dev`, `build` or `check` in `site/`).
+- The [documentation charts](../tools/charts/README.md) also read the shared palette. After changing chart
+  colours, run `node tools/charts/render.mjs` from the root and commit any updated SVGs in `docs/img/charts/`.
+  Verify them with `node tools/charts/render.mjs --check`, the same check the site workflow runs.
 - Contrast: `node design/contrast.mjs` measures every colour pairing documented under Colour below (WCAG 2: text
   4.5:1, non-text marks 3:1), in every theme (`THEMES.md`: each built-in theme and each example in `themes/`), with
   tints and overlays composited (exactly, no 8-bit rounding) over each surface and over hovered and selected rows,
@@ -81,9 +90,10 @@ comment saying why; `lint-spacing.mjs` rejects any other media width.
 ## Space and shape
 - 4 px grid (`space`): 2 / 4 / 6 / 8 / 12 / 16 / 20 / 24 / 32 / 40 / 48 / 64. Paddings inside panels are 16 (12 when
   dense); gaps between panels are 12 or 16.
-- Radii: `xs` 3 (chips), `sm` 4 (small controls), `md` 6 (controls, inputs), `lg` 8 (panels, cards), `xl` 12
-  (dialogs, palette). Detection boxes are square (radius 0): they are measurements.
-- Controls: heights 20 / 24 / 28 / 32 / 40 (`size.control`). Default 28. Table rows 36, dense 28.
+- Use `xs` 3 for small chips, `sm` 5 for small controls, `md` 8 for controls and inputs, `lg` 12 for panels and
+  cards, and `xl` 16 for dialogs and the palette. Detection boxes are square to preserve their measured bounds.
+- Controls: heights 20 / 24 / 28 / 32 / 40 (`size.control`). The default is 28. The shared row is 36 and the dense row 28.
+  Studio uses 40 for standard data rows, 32 for list filters and 36 for primary page actions with a mouse.
 - Lines are 1 px hairlines (`line.subtle` inside panels, `line.default` for panel edges, `line.strong` for hover /
   emphasis and separators). Never 2 px borders, except the focus ring. A line that is the only thing marking a
   control (an input or select edge, an unchecked checkbox or radio, an off switch track, a slider's unfilled rail) is
@@ -104,15 +114,16 @@ and rules below hold in every theme, measured by `contrast.mjs`; the hex values 
   metadata. All three meet WCAG AA (4.5:1) on every surface in every theme; `text.disabled` is for disabled controls
   only.
 - **Accent "signal" lime** (`accent.solid` #C5F82A): the focus-confirm green of a viewfinder. Used for the primary
-  button, focus rings, the live/running state and the selected detection. On a chart lime marks only the live end
+  button, focus rings, live state, active navigation, checked controls and selected detections.
+  On a chart lime marks only the live end
   of a line, so it always means now; the best epoch is a hollow ring in `text.primary` (`UNIFIED.md` §3). Never for
   hero numbers, meters, links or decorative fills. On light surfaces the primary button carries a neutral 1 px edge, not a lime one. Text on a lime fill is
   `accent.on` (near black). On light backgrounds lime is too pale for text and strokes, so use `accent.text` /
   `accent.line` (deeper olive) there; on dark they equal the solid. The same applies to **non-text marks that must be
   seen against the surface** (progress bars, live/status dots, slider and switch fills, checkmarks, selection strokes,
   focus rings): use `accent.line` (light #679400 is ≥ 3:1 on every light surface, `accent.on` text on it is 5.4:1).
-  `accent.solid` stays for the primary button, whose `accent.on` label carries the contrast; don't use a pale lime fill
-  as the only cue for a state. Chart areas are not covered here: they use `chart.series` at `area_opacity`, and the
+  Use `accent.solid` behind a contrasting `accent.on` label or switch thumb. Pair the colour with a second
+  cue such as position, weight or an icon to communicate state. Chart areas are not covered here: they use `chart.series` at `area_opacity`, and the
   series line carries the data.
 - Status: `success` (completed, healthy), `warning` (degraded, stopping), `danger` (failed, errors; never
   for navigation such as a link to findings), `info` (informational notices). Waiting states (queued) are neutral

@@ -56,6 +56,8 @@ impl FoloApp {
 
         let busy = reading || submitting;
         let mut u = self.bui(t, w, cx);
+        let path_field = u.text_field(file_path, 220., check_err.is_some(), false).flex_1().min_w(px(220.));
+        let name_field = u.text_field(name_ent, 240., check_ok.is_some() && name_val.is_empty(), false);
         let pick_btn = u.opt(
             "bench-ext-pick",
             if !busy && file_name.is_some() { "Choose another…" } else { "Choose file…" },
@@ -200,18 +202,13 @@ impl FoloApp {
             this.close_bench_form(BenchForm::External, w, cx)
         });
         let body = form_body()
-            .child(
-                hwrap(8.)
-                    .child(pick_btn)
-                    .child(div().flex_1().min_w(px(220.)).child(file_path))
-                    .child(check_btn),
-            )
+            .child(hwrap(8.).child(pick_btn).child(path_field).child(check_btn))
             .child(status_el)
-            .child(
-                form_row()
-                    .child(field(&t, "Name on the leaderboard", div().w(px(240.)).child(name_ent)))
-                    .child(field(&t, "Confidences", scored_ctl)),
-            )
+            .child(form_row().child(field(&t, "Name on the leaderboard", name_field)).child(field(
+                &t,
+                "Confidences",
+                scored_ctl,
+            )))
             .child(sm(t.text_tertiary, scored_hint).whitespace_normal())
             .child(div().flex().child(how_btn))
             .children(how_box);

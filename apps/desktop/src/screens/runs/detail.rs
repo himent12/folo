@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use folo_ui::prelude::FluentBuilder;
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
+use folo_ui::{AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, Window, div, px};
 
 use super::{
     RunDivExt, delta_color, duration_of, flex_panel, fmt_optimizer_name, head_label, hstack, mono_sm,
@@ -172,7 +172,7 @@ impl FoloApp {
             }
             RunStatus::Failed => {
                 let mut cfg = r.config.clone();
-                let oom = r.error.as_deref().is_some_and(is_gpu_oom);
+                let oom = is_gpu_oom(r.error_code.as_deref(), r.error.as_deref());
                 let no_amp = r.error_code.as_deref() == Some("not_supported") && cfg.amp;
                 if !oom && !no_amp {
                     actions.push(self.resume_button(&r, window, cx));
@@ -184,19 +184,25 @@ impl FoloApp {
                     oom.then(|| crate::app::retry_batch(cfg.batch)).flatten().map(|to| {
                         let from = cfg.batch;
                         cfg.batch = to;
-                        format!("Batch lowered from {from} to {to} so the run fits in GPU memory.")
+                        format!("Batch reduced from {from} to {to} to use less GPU memory. Review the settings before starting.")
                     })
+                };
+                let retry_name = if cfg.batch < r.config.batch {
+                    "Review with smaller batch"
+                } else {
+                    "New run from this config"
                 };
                 let run_retry = r.clone();
                 let mut ui = self.ui_ctx(window, cx);
                 actions.push(
                     ui.btn(
                         "run-retry-cfg",
-                        "New run from this config",
+                        retry_label(r.config.batch, cfg.batch),
                         Btn::Primary,
                         Some("icons/refresh-cw.svg"),
                         move |this, w, cx| this.open_new_run_from_run(&run_retry, &cfg, note.clone(), w, cx),
                     )
+                    .accessible(retry_name, folo_ui::AccessibleRole::Button)
                     .into_any_element(),
                 );
             }
@@ -246,8 +252,13 @@ impl FoloApp {
         let title = hstack(12.)
             .w_full()
             .min_w_0()
-            .child(text(ty::XL, t.text_primary).min_w_0().ellipsis().child(r.name.clone()))
-            .child(div().flex_none().child(status_badge(&t, &r, &format!("hdr-{}", r.id))))
+            .child(text(ty::X2XL, t.text_primary).min_w_0().ellipsis().child(r.name.clone()))
+            .child(div().flex_none().child(status_badge(
+                &t,
+                &r,
+                &format!("hdr-{}", r.id),
+                self.store.run_is_stale(&r),
+            )))
             .when_some(spot_badge, |d, (ic, label, tone)| {
                 d.child(div().flex_none().child(badge_icon(&t, ic, label, tone)))
             })
@@ -267,15 +278,26 @@ impl FoloApp {
                     cx,
                 )))
             });
-        let header = detail_header(&t, title, subtitle, actions);
+        // On compact completed runs, preserve the run name and primary action.
+        // Keep secondary commands in a separate row with their normal tab order.
+        let header = if self.content_width(window) < 1136. && actions.len() >= 4 {
+            let primary = actions.pop().into_iter().collect();
+            vstack(4.)
+                .child(detail_header(&t, title, subtitle, primary))
+                .child(hstack(8.).flex_wrap().children(actions))
+        } else {
+            detail_header(&t, title, subtitle, actions)
+        };
 
-        let mut body = vstack(16.);
+        // Leave room for both chart footers below a failure message on short windows.
+        let short = window.viewport_size().height < px(700.);
+        let mut body = vstack(if short { 10. } else { 16. });
         if r.status == RunStatus::Failed {
-            body = body.child(self.failure_banner(&r, cx));
+            body = body.child(self.failure_banner(&r, short, window, cx));
         }
         if let Some(c) = r.cloud.clone() {
             body = body.child(self.cloud_run_panel(&r, &c, now, window, cx));
-        } else if r.status == RunStatus::Queued {
+        } else if r.status == RunStatus::Queued && !self.store.run_is_stale(&r) {
             let runs = self.store.runs.ready().map_or(&[][..], Vec::as_slice);
             let ahead = crate::api::training_now(runs, &r.id).map(|a| (a.name.as_str(), a.eta_s));
             body = body.child(notice_panel(
@@ -300,14 +322,43 @@ impl FoloApp {
             _ => Err(None),
         });
         match data {
+            Some(Ok((d, _, _, _)))
+                if d.loss.iter().all(|points| points.is_empty())
+                    && d.ips.is_empty()
+                    && d.lr.is_empty()
+                    && d.map50_95.is_empty()
+                    && d.map50.is_empty()
+                    && d.precision.is_empty()
+                    && d.recall.is_empty() =>
+            {
+                let (title, detail) = if r.status.is_active() {
+                    (
+                        "Waiting for metrics",
+                        "Loss and throughput appear after the first step. Validation adds accuracy, samples and per-class scores.",
+                    )
+                } else {
+                    (
+                        "No metrics recorded",
+                        "This run ended without reporting a training step or validation result.",
+                    )
+                };
+                body = body.child(notice_panel(&t, "icons/activity.svg", title.into(), detail.into()));
+            }
             Some(Ok((d, ips, last, prev))) => {
                 let window_w = f32::from(window.viewport_size().width);
-                let short = window.viewport_size().height < px(700.);
                 body = body
                     .child(self.kpi_strip(&r, &ips, last.as_ref(), prev, now, window_w, short, cx))
                     .child(self.run_charts(&r, &d, window, cx));
             }
-            Some(Err(Some(e))) => body = body.child(self.error_panel(&e, "run-data-retry", window, cx)),
+            Some(Err(Some(e))) => {
+                body = body.child(self.error_panel_for(
+                    Some("Training history unavailable"),
+                    &e,
+                    "run-data-retry",
+                    window,
+                    cx,
+                ));
+            }
             _ => {
                 body = body
                     .child(panel(&t).h(px(96.)).child(loading_rows(&t, "kpi", 2)))
@@ -316,8 +367,13 @@ impl FoloApp {
         }
 
         let stack = window.viewport_size().width < px(1120.);
-        let samples = self.samples_panel(&r, window, cx);
-        let per_class = self.per_class_panel(&r, !stack, window, cx);
+        // Before the first evaluation, keep logs and configuration in reach instead
+        // of showing unavailable sample filters and two identical empty states.
+        if self.evaluated_epoch(&r) > 0 || self.ready_run_data(&r.id).is_none() {
+            let samples = self.samples_panel(&r, window, cx);
+            let per_class = self.per_class_panel(&r, !stack, window, cx);
+            body = body.child(two_col(samples, per_class, 2. / 3., 1. / 3., stack, true));
+        }
         let ckpt_cli = self.run_checkpoint_cli_panel(&r, window, cx);
         let logs = self.logs_panel(&r, !stack, ckpt_cli.is_some(), window, cx);
         let logs_col = match ckpt_cli {
@@ -325,29 +381,37 @@ impl FoloApp {
             None => logs,
         };
         let config = self.config_panel(&r, &ds_name, window, cx);
-        body = body.child(two_col(samples, per_class, 2. / 3., 1. / 3., stack, true)).child(two_col(
-            logs_col,
-            config,
-            2. / 3.,
-            1. / 3.,
-            stack,
-            true,
-        ));
+        body = body.child(two_col(logs_col, config, 2. / 3., 1. / 3., stack, true));
         self.page_frame(&t, header, body, cx)
     }
 
-    fn failure_banner(&self, r: &Run, cx: &mut Context<Self>) -> AnyElement {
+    fn failure_banner(&self, r: &Run, short: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
-        let msg = r.error.clone().unwrap_or_else(|| "The run failed.".into());
+        let oom = is_gpu_oom(r.error_code.as_deref(), r.error.as_deref());
+        let expanded = self.run_error_details.as_deref() == Some(&r.id);
+        let details = (oom && r.error.is_some()).then(|| {
+            let id = r.id.clone();
+            self.ui_ctx(window, cx)
+                .sec(
+                    "run-error-details",
+                    if expanded { "Hide details" } else { "Technical details" },
+                    Some(if expanded { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" }),
+                    move |a, _, cx| {
+                        a.run_error_details = (!expanded).then(|| id.clone());
+                        cx.notify();
+                    },
+                )
+                .h(px(24.))
+        });
         let spot_hint = r.cloud.as_ref().and_then(|c| self.run_spot_recovery(r, c).failure_hint());
         let hint = if r.error_code.as_deref() == Some("not_supported") && r.config.amp {
-            "Mixed precision needs a GPU with tensor cores (and folo serve --tensor-cores); this run's device had none. New run from this config trains without it.".into()
+            "This device cannot use mixed precision. New run from this config opens the settings with mixed precision turned off.".into()
         } else if let Some(h) = spot_hint {
             h
-        } else if is_gpu_oom(&msg) {
+        } else if oom {
             match crate::app::retry_batch(r.config.batch) {
-                Some(to) => format!("The batch didn't fit in GPU memory. New run from this config starts with batch {to}; a smaller image size or architecture also helps."),
-                None => "The batch didn't fit in GPU memory and can't go lower: lower the image size or pick a smaller architecture in New run from this config.".into(),
+                Some(to) => format!("Batch {} exceeded GPU memory. Review a new run with batch {to} before starting, or choose a smaller image size or model.", r.config.batch),
+                None => "The smallest batch exceeded GPU memory. Choose a smaller image size or model in New run from this config.".into(),
             }
         } else {
             "See the log below for details.".into()
@@ -355,7 +419,7 @@ impl FoloApp {
         div()
             .flex()
             .gap(px(12.))
-            .pad(14.)
+            .pad_xy(14., if short { 10. } else { 14. })
             .rounded(px(radius::LG))
             .surface(t.danger_muted, crate::theme::alpha(t.danger_solid, 0.35))
             .child(icon("icons/circle-x.svg", 18., t.danger_solid))
@@ -363,16 +427,28 @@ impl FoloApp {
                 vstack(4.)
                     .grow_min0()
                     .child(
-                        text(ty::BASE, t.text_primary).med().child(failed_title(r.failed_epoch(), r.epochs)),
+                        hstack(8.)
+                            .justify_between()
+                            .child(
+                                text(ty::BASE, t.text_primary)
+                                    .med()
+                                    .child(failed_title(r.failed_epoch(), r.epochs)),
+                            )
+                            .children(details),
                     )
-                    .child(
-                        div()
-                            .font_family(crate::theme::MONO)
-                            .text_size(px(ty::SM.size))
-                            .text_color(t.danger_text)
-                            .child(msg),
-                    )
-                    .child(text(ty::SM, t.text_secondary).child(hint)),
+                    .when(oom, |d| d.child(text(ty::SM, t.text_secondary).child(hint.clone())))
+                    .when(!oom || expanded, |d| {
+                        d.when_some(r.error.as_ref(), |d, msg| {
+                            d.child(
+                                div()
+                                    .font_family(crate::theme::MONO)
+                                    .text_size(px(ty::SM.size))
+                                    .text_color(t.danger_text)
+                                    .child(msg.clone()),
+                            )
+                        })
+                    })
+                    .when(!oom, |d| d.child(text(ty::SM, t.text_secondary).child(hint))),
             )
             .into_any_element()
     }
@@ -392,7 +468,8 @@ impl FoloApp {
         let t = theme(cx);
         let (narrow, compact) = (window_w < 1000., short);
         let big = if narrow { ty::XL } else { KPI_VALUE };
-        let live = r.status == RunStatus::Running;
+        let stale = self.store.run_is_stale(r);
+        let live = !stale && r.status == RunStatus::Running;
         let unstarted = r.status == RunStatus::Queued && r.epoch == 0;
         let delta = match (last, prev) {
             (Some(l), Some(p)) if live => {
@@ -412,7 +489,9 @@ impl FoloApp {
         let ips_avg = (!ips.is_empty()).then(|| ips.iter().sum::<f32>() / ips.len() as f32);
         let pts: Vec<(f32, f32)> = ips.iter().enumerate().map(|(i, v)| (i as f32, *v)).collect();
         let smooth: Vec<f32> = crate::charts::ema(&pts, 0.85).into_iter().map(|p| p.1).collect();
-        let (time_label, time_secs, time_detail) = if live || r.status == RunStatus::Queued {
+        let (time_label, time_secs, time_detail) = if stale {
+            ("Time left", None, "Awaiting update".to_owned())
+        } else if live || r.status == RunStatus::Queued {
             (
                 "Time left",
                 r.eta_s,
@@ -473,7 +552,16 @@ impl FoloApp {
                     false,
                 ))),
             vstack(6.)
-                .child(kpi_label(&t, if live || unstarted { "Throughput" } else { "Final throughput" }))
+                .child(kpi_label(
+                    &t,
+                    if stale {
+                        "Last throughput"
+                    } else if live || unstarted {
+                        "Throughput"
+                    } else {
+                        "Final throughput"
+                    },
+                ))
                 .child(
                     div()
                         .flex()
@@ -625,6 +713,17 @@ impl FoloApp {
                 move |this, _, cx| this.copy_run_cli(rid.clone(), cx),
             )
         });
+        let column = |items: Vec<(&str, AnyElement)>| {
+            div().col().grow_min0().children(items.into_iter().map(|(k, v)| kv(&t, k, v)))
+        };
+        // The config panel occupies a full row below the logs when the two panels stack.
+        // Keep the run inputs together on the left, with optimization and augmentation at right.
+        let columns = if window.viewport_size().width < px(1120.) && self.content_width(window) >= 760. {
+            let rest = rows.split_off(9);
+            div().flex().gap(px(32.)).child(column(rows)).child(column(rest))
+        } else {
+            div().flex().child(column(rows))
+        };
         flex_panel(&t)
             .child(
                 panel_header(&t, "Config").child(
@@ -633,7 +732,7 @@ impl FoloApp {
                         .children(copy_cli),
                 ),
             )
-            .child(div().col().pad_xy(16., 8.).children(rows.into_iter().map(|(k, v)| kv(&t, k, v))))
+            .child(columns.pad_xy(16., 8.))
             .into_any_element()
     }
 }
@@ -654,9 +753,21 @@ fn notice_panel(t: &Theme, icon_path: &'static str, title: String, detail: Strin
         .into_any_element()
 }
 
-fn is_gpu_oom(message: &str) -> bool {
-    let m = message.to_ascii_lowercase();
+fn is_gpu_oom(code: Option<&str>, message: Option<&str>) -> bool {
+    if code == Some("gpu_out_of_memory") {
+        return true;
+    }
+    // Older runs may carry only the driver's failure message.
+    let m = message.unwrap_or_default().to_ascii_lowercase();
     m.contains("out of memory") || m.contains("outofmemory")
+}
+
+fn retry_label(original: u32, proposed: u32) -> String {
+    if proposed < original {
+        format!("Review with batch {proposed}")
+    } else {
+        "New run from this config".into()
+    }
 }
 
 fn failed_title(failed_epoch: u32, epochs: u32) -> String {
@@ -671,10 +782,17 @@ fn failed_title(failed_epoch: u32, epochs: u32) -> String {
 mod tests {
     #[test]
     fn failed_title_and_oom_recognition() {
+        assert_eq!(super::retry_label(64, 32), "Review with batch 32");
+        assert_eq!(super::retry_label(1, 1), "New run from this config");
         assert_eq!(super::failed_title(0, 2), "Failed before training started");
         assert_eq!(super::failed_title(2, 3), "Failed in epoch 2 of 3");
-        assert!(super::is_gpu_oom("the GPU ran out of memory (Out of Memory: tried to allocate 2.1 GiB)"));
-        assert!(super::is_gpu_oom("wgpu: OutOfMemory"));
-        assert!(!super::is_gpu_oom("invalid dataset: no training images"));
+        assert!(super::is_gpu_oom(Some("gpu_out_of_memory"), Some("Allocation failed")));
+        assert!(super::is_gpu_oom(Some("gpu_out_of_memory"), None));
+        assert!(super::is_gpu_oom(
+            None,
+            Some("the GPU ran out of memory (Out of Memory: tried to allocate 2.1 GiB)")
+        ));
+        assert!(super::is_gpu_oom(None, Some("wgpu: OutOfMemory")));
+        assert!(!super::is_gpu_oom(None, Some("invalid dataset: no training images")));
     }
 }

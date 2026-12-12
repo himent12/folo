@@ -39,6 +39,7 @@ pub enum CompareXAxis {
 #[derive(Clone, Debug)]
 pub struct RunCompareState {
     pub ids: Vec<String>,
+    pub(crate) styles: crate::charts::ComparisonSlots,
     pub seeded: bool,
     pub select_mode: bool,
     pub pinned_run: Option<String>,
@@ -57,6 +58,7 @@ impl Default for RunCompareState {
     fn default() -> Self {
         Self {
             ids: Vec::new(),
+            styles: Default::default(),
             seeded: false,
             select_mode: false,
             pinned_run: None,

@@ -168,11 +168,14 @@ impl FoloApp {
             .group(group.clone())
             .px(px(6.))
             .mr(px(-6.))
-            .h(px(22.))
+            .h(px(28.))
             .rounded(px(radius::SM))
             .click_bg(&t)
             .child(
-                sm(t.text_secondary, label).nw().group_hover(group.clone(), |s| s.text_color(t.text_primary)),
+                sm(t.text_secondary, label)
+                    .med()
+                    .nw()
+                    .group_hover(group.clone(), |s| s.text_color(t.text_primary)),
             )
             .child(
                 icon("icons/arrow-right.svg", 12., t.text_secondary)

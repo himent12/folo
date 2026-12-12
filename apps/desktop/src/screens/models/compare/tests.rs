@@ -51,6 +51,17 @@ fn sample_eval(pairs: &[(u32, f32, f32)]) -> ModelEval {
 }
 
 #[test]
+fn summary_omits_a_tied_cutoff_with_no_correct_detections() {
+    let mut model = sample_model("m_zero", "untrained", Arch::N, 0., 0.);
+    let metrics = model.metrics.as_mut().unwrap();
+    metrics.best_f1_conf = Some(1.);
+    metrics.precision = 0.;
+    metrics.recall = 0.;
+    let (_, get_conf, ..) = data::SUMMARY_METRICS.iter().find(|row| row.0 == "Best F1 conf").unwrap();
+    assert_eq!(get_conf(&model), None);
+}
+
+#[test]
 fn csv_export_has_uniform_columns_signed_deltas_and_formula_injection_protection() {
     let mut a = sample_model("m_a", "=CMD(\"calc\")", Arch::N, 0.700, 0.900);
     a.classes = vec!["=circle".into(), "square".into()];

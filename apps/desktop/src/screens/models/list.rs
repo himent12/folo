@@ -111,6 +111,7 @@ impl FoloApp {
         let c = ModelCols::fit(content);
         let name_w = (content - c.fixed() - MODEL_SLACK).clamp(MODEL_NAME_MIN, 520.);
         let head = row_rule(&t, 16.)
+            .bg(t.bg_hover)
             .h(px(36.))
             .child(th(&t, "Model").flex_1().min_w(px(MODEL_NAME_MIN)))
             .child(th(&t, "Architecture").w_fix(ARCH_W))

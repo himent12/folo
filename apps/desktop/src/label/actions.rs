@@ -84,23 +84,40 @@ impl FoloApp {
         self.select_label_image(shown[next].id.clone(), cx);
     }
 
-    /// Approves (marks reviewed) the current image, optionally advancing to the next image in view.
-    pub fn approve_label_image(
-        &mut self,
-        job_id: &str,
-        image_id: &str,
-        advance: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(im) = self.prepare_editable_image(job_id, image_id, cx) else { return };
-        if self.label.editor.is_dirty_for(job_id, image_id) {
-            return self.save_label_edits(job_id, image_id, advance, cx);
+    /// Return a clean, reviewed frame to the review queue without rewriting its boxes or source.
+    pub(crate) fn mark_label_not_reviewed(&mut self, job_id: &str, image_id: &str, cx: &mut Context<Self>) {
+        let Some(im) = self.label_image_by_id(job_id, image_id) else { return };
+        if !im.reviewed
+            || im.status != LabelImageStatus::Labeled
+            || self.label_edit_blocked(job_id, im).is_some()
+            || self.label.editor.is_dirty()
+        {
+            return;
         }
-        self.label.editor.pending_switch = None;
-        let next_after = advance.then(|| self.next_image_after(job_id, image_id)).flatten();
+        let req = UpdateLabelImage {
+            boxes: None,
+            reviewed: Some(false),
+            expect: Some(self.label.editor.expect_rev.clone()),
+        };
+        self.send_label_image_update(job_id, image_id, req, None, None, false, cx);
+    }
+
+    /// Save edits or approve an unreviewed image, then advance. Reviewed frames need no write.
+    pub fn approve_label_image(&mut self, job_id: &str, image_id: &str, cx: &mut Context<Self>) {
+        let Some(im) = self.label_image_by_id(job_id, image_id) else { return };
+        if self.label_edit_blocked(job_id, im).is_some() {
+            return;
+        }
+        if self.label.editor.is_dirty_for(job_id, image_id) {
+            return self.save_label_edits(job_id, image_id, true, cx);
+        }
+        if im.status == LabelImageStatus::Labeled && im.reviewed {
+            return self.request_step_label_image(job_id, 1, cx);
+        }
+        let next_after = self.next_image_after(job_id, image_id);
         let expect = Some(label_box_revision(&im.boxes));
         let req = if im.status == LabelImageStatus::Labeled {
-            UpdateLabelImage { boxes: None, reviewed: Some(!im.reviewed || advance), expect }
+            UpdateLabelImage { boxes: None, reviewed: Some(true), expect }
         } else {
             UpdateLabelImage { boxes: Some(im.boxes.clone()), reviewed: Some(true), expect }
         };

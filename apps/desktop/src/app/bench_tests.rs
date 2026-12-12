@@ -53,6 +53,25 @@ fn check_band_unclipped(h: &mut AppHarness, min_y: f32, min_x_any: f32, max_x: f
 }
 
 #[test]
+fn compare_grades_only_objects_from_the_submitted_images() {
+    let api = mock();
+    let bench = api.benches().unwrap().into_iter().find(|b| b.id == B_CMP).unwrap();
+    let full = api.bench_result(B_CMP, "be_3c01").unwrap();
+    let part = api.bench_result(B_CMP, "be_3c05").unwrap();
+    assert!(part.entry.images < bench.images);
+    let rows = compare_class_rows(&bench, &[Some(&full), Some(&part), None]);
+    assert_eq!(rows.len(), bench.classes.len());
+    for row in rows {
+        let (_, graded) = row.values[1].unwrap();
+        let result = part.accuracy.per_class.iter().find(|c| c.class == row.class).unwrap();
+        assert_eq!(row.values[0].unwrap().1, row.truths);
+        assert_eq!(graded, result.truths);
+        assert!(graded > 0 && graded < row.truths);
+        assert!(row.values[2].is_none());
+    }
+}
+
+#[test]
 fn compare_selection_caveats_intervals_agent_calibration_and_sse_cleanup() {
     let api = mock();
     let benches = api.benches().unwrap();
@@ -93,6 +112,9 @@ fn compare_selection_caveats_intervals_agent_calibration_and_sse_cleanup() {
         ("be_ov".into(), "close".into(), Some(0.78), Some([0.72, 0.84]));
     let dom = intervals_domain(&[a.clone(), b_lo.clone()]).unwrap();
     assert!(dom.0 < 0.55 && dom.1 > 0.85);
+    let mut unscored = a.clone();
+    unscored.scored = false;
+    assert!(intervals_verdict(&[unscored, b_lo.clone()], bench).contains("confidence scores"));
     assert!(intervals_verdict(&[a.clone(), b_lo], bench).contains("non-overlapping"));
     assert!(intervals_verdict(&[a, b_ov], bench).contains("overlapping"));
     assert_eq!(
@@ -102,11 +124,13 @@ fn compare_selection_caveats_intervals_agent_calibration_and_sse_cleanup() {
 
     let mut h = AppHarness::open();
     h.nav(Route::Bench(B_CMP.into()));
-    h.assert_keys(&["bench-compare-open", "bench-external-open"]);
+    h.assert_keys(&["bench-compare-open", "bench-external-open", "bench-score-key"]);
     h.drive_settle(|t, w, cx| {
         t.open_bench_compare(B_CMP, None, w, cx);
         assert_eq!(t.route, Route::BenchCompare(B_CMP.into()));
     });
+    let second = h.read(|t| t.bench.compare[B_CMP][1].clone());
+    assert_eq!(h.read(|t| t.bench.styles[B_CMP].slot(&second)), 1);
     h.drive_frame(|t, _, cx| {
         let cmp = t.bench.compare[B_CMP].clone();
         assert_eq!(cmp.len(), 4);
@@ -117,6 +141,7 @@ fn compare_selection_caveats_intervals_agent_calibration_and_sse_cleanup() {
         assert_eq!(t.bench.compare[B_CMP].len(), 3);
         t.compare_add_entry(B_CMP, last, cx);
     });
+    assert_eq!(h.read(|t| t.bench.styles[B_CMP].slot(&second)), 1);
     h.notify_frame(|t, _| {
         let cmp = t.bench.compare[B_CMP].clone();
         t.bench_entries_mut(B_CMP).retain(|e| e.id != cmp[3]);
@@ -678,22 +703,35 @@ fn bench_narrow_viewports_leaderboard_plan_show_more_kpi_and_compare_headers() {
         let mut h = AppHarness::open_at(width, height);
         h.nav(Route::BenchCompare(B_CMP.into()));
         assert_eq!(h.is_mounted("bench-cmp-head-be_3c03"), width <= 800.);
-        let mut swatches = quads_in(h.scene(), |q| {
+        let scene = h.scene();
+        let mut swatches = quads_in(scene, |q| {
             (sp(q.bounds.size.width) - 12.).abs() <= 1.
                 && (sp(q.bounds.size.height) - 4.).abs() <= 1.
                 && (260. ..=480.).contains(&sp(q.bounds.origin.y))
         });
         swatches.sort_by(|a, b| sp(a.bounds.origin.y).total_cmp(&sp(b.bounds.origin.y)));
-        let head: Vec<_> = swatches.into_iter().take(4).collect();
+        let mut head: Vec<_> = swatches.into_iter().take(4).collect();
         assert_eq!(head.len(), 4);
+        head.sort_by(|a, b| sp(a.bounds.origin.x).total_cmp(&sp(b.bounds.origin.x)));
         let y0 = sp(head[0].bounds.origin.y);
         assert!(head.iter().all(|sw| (sp(sw.bounds.origin.y) - y0).abs() <= 1.5));
-        let names = sprites_in(h.scene(), |s| (y0 - 12. ..=y0 + 18.).contains(&sp(s.bounds.origin.y)));
-        assert!(!names.is_empty());
+        // Measure the text beside each swatch. A window-wide strip also
+        // catches sidebar icons and the tops of the baseline buttons below.
+        let mut names = Vec::new();
+        for (i, swatch) in head.iter().enumerate() {
+            let left = sp(swatch.bounds.right());
+            let right = head.get(i + 1).map_or(width, |s| sp(s.bounds.origin.x));
+            let glyphs = sprites_in(scene, |s| {
+                let (x, y, _, bottom) = rect_of(s.bounds);
+                (left..right).contains(&x) && (y0 - 7. ..=y0 + 11.).contains(&((y + bottom) / 2.))
+            });
+            assert!(!glyphs.is_empty(), "missing entry name in column {i} at {width}×{height}");
+            names.extend(glyphs);
+        }
         let (min_y, _) = span(names.iter().map(|s| sp(s.bounds.origin.y)));
         let (_, max_b) = span(names.iter().map(|s| sp(s.bounds.bottom())));
-        assert!(max_b - min_y <= 18.);
-        assert_sprites_unclipped(names, None, &format!("compare headers {width}×{height}"));
+        assert!(max_b - min_y <= 18., "compare names at {width}×{height} span {min_y} to {max_b}");
+        assert_sprites_unclipped(names, Some(width), &format!("compare headers {width}×{height}"));
     }
 
     // Deleting a benchmark clears pinned entry, expanded errors, plan preview, and selected image.

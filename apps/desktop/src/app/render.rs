@@ -500,6 +500,10 @@ impl FoloApp {
             && self.label.add_folder.is_none()
             && self.label.export_ds.is_none()
         {
+            if ev.is_held && matches!(key, "a" | "A") && !(m.control || m.alt || m.platform) {
+                cx.stop_propagation();
+                return;
+            }
             let handled = if m.control && !m.alt && !m.platform {
                 self.handle_label_review_shortcut(&job_id, key, m.shift, cx)
             } else if !(m.control || m.alt || m.platform) {
@@ -634,6 +638,12 @@ impl Render for FoloApp {
         let page = self.page(window, cx);
         let key_hint = self.key_hint.borrow_mut().take().filter(|_| self.kb && !self.modal_open());
         let overlays = self.overlays(window, cx);
+        // Page construction may synchronize the selected image and its draft revision.
+        // Publish the identity that belongs to this frame's controls.
+        #[cfg(windows)]
+        if window.accessibility_requested() {
+            window.set_accessibility_scope(self.control_scope());
+        }
         let lost = self.lost_banner_shown().then(|| lost_banner(&t, self.reached));
         let verify_focus = self.verify_focus.take().map(|expected| {
             let root = self.root_focus.clone();

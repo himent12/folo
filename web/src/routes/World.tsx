@@ -12,7 +12,6 @@ import {
 import { num } from '$lib/format';
 import { href, router } from '$lib/router';
 import Page from '$lib/shell/Page';
-import PhoneSections from '$lib/shell/PhoneSections';
 import { setCrumbs } from '$lib/shell/crumbs';
 import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
@@ -104,6 +103,20 @@ export default function World() {
   const runs = new Resource((s) => (lacksFeature.get() ? Promise.resolve<WorldRun[]>([]) : hub.api.worldRuns(s)), { poll: 10_000 });
   const models = new Resource((s) => (lacksFeature.get() ? Promise.resolve<WorldModel[]>([]) : hub.api.worldModels(s)));
 
+  // Empty tabs open the next useful dialog directly. Clear the previous
+  // dialog on tab navigation, including Back, so it cannot reopen on return.
+  const generateOpen = signal(false), trainingOpen = signal(false);
+  effect(() => {
+    if (tab.get() !== 'datasets') generateOpen.set(false);
+    if (tab.get() !== 'runs') trainingOpen.set(false);
+  });
+  const setupAction = () => datasets.error && !datasets.data
+    ? <Button onclick={() => selectTab('datasets')}>Check datasets</Button>
+    : !datasets.data ? null
+      : datasets.data.length
+        ? <Button variant="primary" onclick={() => { selectTab('runs'); trainingOpen.set(true); }}>New world run</Button>
+        : <Button variant="primary" onclick={() => { selectTab('datasets'); generateOpen.set(true); }}>Generate dataset</Button>;
+
   // Refresh the world model catalog whenever a run transitions to terminal or publishes a new model_id
   let seenRuns: Map<string, { status: string; modelId: string | null }> | null = null;
   effect(() => {
@@ -148,12 +161,12 @@ export default function World() {
   const facts = computed<string[] | null>(() => {
     if (unsupported.get()) return null;
     const m = models.data, d = datasets.data, r = runs.data;
-    if (!m && !d && !r) return null;
-    const active = (r ?? []).filter((x) => x.status === 'running' || x.status === 'queued').length;
+    if (!m || !d || !r) return null;
+    const active = r.filter((x) => x.status === 'running' || x.status === 'queued').length;
     return [
-      `${num(m?.length ?? 0)} ${(m?.length ?? 0) === 1 ? 'model' : 'models'}`,
-      `${num(d?.length ?? 0)} ${(d?.length ?? 0) === 1 ? 'dataset' : 'datasets'}`,
-      `${num(r?.length ?? 0)} ${(r?.length ?? 0) === 1 ? 'run' : 'runs'}`,
+      `${num(m.length)} ${m.length === 1 ? 'model' : 'models'}`,
+      `${num(d.length)} ${d.length === 1 ? 'dataset' : 'datasets'}`,
+      `${num(r.length)} ${r.length === 1 ? 'run' : 'runs'}`,
       active ? `${active} active` : '',
     ].filter(Boolean);
   });
@@ -171,20 +184,13 @@ export default function World() {
       sub={facts.get() ? () => <span class="num">{facts.get()!.join(' · ')}</span> : undefined}
       subPhone={facts.get() ? () => <span class="num">{facts.get()!.slice(0, 2).join(' · ')}</span> : undefined}
     >
-      <PhoneSections
-        label="Playground and world models"
-        items={[
-          { label: 'Playground', path: '/playground', current: false },
-          { label: 'World Models', path: '/world', current: true },
-        ]}
-      />
-
+      {/* The phone tab bar already links back to Playground. Keep one row of local tabs here. */}
       {unsupported.get() ? (
         <Panel pad="none">
           <EmptyState
             icon={Globe}
             title="World models are not enabled on this server"
-            description="Interactive world models require a `folo serve` build that advertises the `world_models` feature on `/api/system`."
+            description="Connect to a server that supports the `world_models` feature."
             actions={() => <Button icon={ArrowLeft} href={href('/playground')}>Back to Playground</Button>}
           />
         </Panel>
@@ -215,10 +221,11 @@ export default function World() {
                 onRefresh={() => { models.refresh(); runs.refresh(); envs.refresh(); datasets.refresh(); }}
                 onSelectModel={onPlaygroundModelSelect}
                 onSelectRunCheckpoint={onPlaygroundRunCheckpointSelect}
-                onGoModels={() => selectTab('models')}
+                setupAction={setupAction}
               />
             ) : tab.get() === 'datasets' ? (
               <DatasetsTab
+                bind:createOpen={generateOpen}
                 datasets={datasets.data ?? []}
                 envs={envs.data ?? []}
                 loading={!datasets.data && !datasets.error}
@@ -227,6 +234,8 @@ export default function World() {
               />
             ) : tab.get() === 'runs' ? (
               <RunsTab
+                bind:createOpen={trainingOpen}
+                setupAction={setupAction}
                 runs={runs.data ?? []}
                 datasets={datasets.data ?? []}
                 models={models.data ?? []}
@@ -238,6 +247,7 @@ export default function World() {
               />
             ) : (
               <ModelsTab
+                setupAction={setupAction}
                 models={models.data ?? []}
                 loading={!models.data && !models.error}
                 error={models.error}

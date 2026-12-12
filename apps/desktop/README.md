@@ -26,9 +26,9 @@ Two folders are called `ui`: `src/ui/` is a module of this app (its stateless bu
 | `src/app/` | `FoloApp`, the root view: `Route` and navigation (`navigation.rs`), title bar and sidebar (`chrome.rs`), routing a route to its page and applying themes (`render.rs`), fetching and the live event pump (`data.rs`), dataset paging and card previews (`datasets.rs`: one small page per card, those with boxes first; a dataset's whole image list is read only when it is opened), finding or starting a server (`connection.rs`), actions and key bindings (`mod.rs`, `actions.rs`), lists/overlays/forms/playground state (`lists.rs`, `overlay_state.rs`, `new_run.rs`, `forms.rs`, `playground*.rs`); most of the app's behaviour tests (`tests.rs`, `*_tests.rs`, `world_tests/`) |
 | `src/screens/` | one folder per page, each `impl FoloApp` methods that return it: `overview/`, `datasets/` (the index, a dataset's images, statistics, class-balance & annotation quality strip in `balance.rs`, Health Report CSV/JSON export in `report.rs`, and verified `folo dataset` Curate, Convert & COCO Export CLI builder in `curate_cli/`), `runs/` (the list with v1/v2 family & scale filters, the live training dashboard with cloud spot preemption auto-resume status in `cloud.rs`, metrics CSV/JSON export & checkpoint CLI quick-copy in `export.rs`, per-image validation error explorer in `samples.rs`, and side-by-side Run Compare in `compare.rs` / `compare_data.rs`), `models/` (the list with v1/v2 family & scale filters, a model's evaluation with on-demand `POST /api/val` threshold calibration & Playground handoff in `pr.rs` / `detail.rs`, export, interactive Export / Validate (`--save-thresholds`) / Predict (`--thresholds`) CLI builder with selective-`f32` INT8 quantize presets in `export_builder/`, and side-by-side Model Compare with summary metrics, per-class AP deltas, and RFC 4180 CSV / GFM Markdown export in `compare/`), `bench/` (Benchmarks: the list, New benchmark supporting dataset splits, labeling jobs, and server-side generated scenes, a benchmark's leaderboard, external predictions import, side-by-side compare, plan and loops, an entry with error-analysis image filters and TP/FP/FN detail inspection in `entry_images.rs` / `entry_image_detail.rs` / `error_analysis.rs`), `playground/` (Single and side-by-side Model A/B Visual Compare with per-class confidence threshold overrides & `ThresholdCalibration` JSON import/copy/export in `thresholds.rs`, interactive `Both` / `Only A` / `Only B` class-diff filters and A/B JSON export in `compare.rs` / `compare_ui.rs`, multi-image / folder batch filmstrip, sequential Run All, and Batch QA filters (`All` / `With detections` / `Empty` / `By class`) in `batch.rs` / `batch_ui.rs`, plus annotated PNG, formatted JSON, and Batch JSON/CSV/Summary CSV export in `export.rs` / `batch_export.rs`), `label/` (Agent Labeling: job list, creation/import/export forms, interactive bounding-box review stage with draw, move, 8-handle resize, undo/redo, `1`–`9` class hotkeys, and sequence accelerators (`U` next unlabeled, `Ctrl+D` duplicate box, `P` copy previous frame) in `stage.rs` / `box_rail.rs` / `review.rs` / `notices.rs` / `filmstrip.rs` and agent panel), `world/` (World Models: interactive World Playground with model/checkpoint/env/seed/solver/denoise controls, rectangular W×H rendered frames, discrete & continuous actions, non-mutating counterfactual branching rollouts, and live KPI/sparkline strip in `playground.rs`, plus `datasets.rs`, `runs/` with New World Run W×H/SOTA/VAE/cloud controls in `new_run.rs` and rollout PSNR/SSIM decay & ACS diagnostic charts plus mid-run checkpoint Playground launch in `diagnostics.rs`, and `models.rs`), `settings/` (connection, throughput, cloud, appearance, shortcuts); `first_step.rs` is what an empty Runs or Models page asks for |
 | `src/overlays/` | what sits above the page: the command palette (`palette.rs`), the New run dialog (`new_run.rs`, `new_run_footer.rs`), the Generate synthetic, confirmation and cloud dialogs (`dialogs.rs`), the image inspector (`inspector.rs`, `inspector_ui.rs`), and toasts (`mod.rs`) |
-| `src/controls/` | focusable controls, each an `impl FoloApp` method taking a stable key (`mod.rs`, `inputs.rs`, `select.rs`): buttons, segmented, tabs, chips and switches, slider, select, search, tooltip, scroll |
+| `src/controls/` | focusable controls, each an `impl FoloApp` method taking a stable key (`mod.rs`, `inputs.rs`, `select.rs`), with public names and values for Windows in `accessibility.rs`: buttons, segmented, tabs, chips and switches, slider, select, search, tooltip, scroll |
 | `src/ui/` | the app's stateless pieces (`mod.rs`, `elements.rs`, `format.rs`, `scroll.rs`): type, surfaces, badges and status, metrics, legends, number and text formatting, motion |
-| `src/charts/` | canvas charts (`mod.rs`, `line.rs`, `axis.rs`, `marks.rs`, `series.rs`): line (raw + smoothed, area, markers, hover cursor), sparkline, histogram |
+| `src/charts/` | canvas charts (`mod.rs`, `line.rs`, `axis.rs`, `marks.rs`, `series.rs`): line (raw + smoothed, area, markers, hover cursor), sparkline, histogram and stable comparison colors |
 | `src/viz.rs` | images with detection boxes and label chips (the box spec of design/README.md) |
 | `src/store/` | client state (`mod.rs`, `live.rs`, `images.rs`): fetched values (`Load<T>`), live run data from the SSE events, the decoded-image cache, the "best model" rule |
 | `src/api/` | the `Backend` trait and wire types (`mod.rs`, with `pub mod types` re-exported from `crates/folo-api`), timestamps (`time.rs`); `http/`, the client of `folo serve` (`mod.rs` transport/SSE/images/inference, `server.rs`, which starts a local `folo serve`, and `refused.rs`, which tells a closed port on this machine at once); `mock/` and `mock_bench/`, the built-in demo |
@@ -168,6 +168,70 @@ for its second click) or go up · `Ctrl Enter` submit the open dialog or form ·
 `F6` next region. Text fields: `Home` / `End`, `Ctrl ←/→` word, `Ctrl Backspace` / `Ctrl Delete` delete a word,
 `Shift` with any of these moves select, `Ctrl A` all.
 
+## Navigation and Overview
+
+The sidebar groups Overview, Datasets, Runs and Models under Workspace. Tools holds Benchmarks, Playground,
+Labeling and World Models. Below 680 px tall the headings give way to a divider. Below 1120 px wide, or when
+collapsed with `Ctrl B`, the sidebar shows icons with labels on hover or keyboard focus. The live run opens its
+dashboard, and the connection status opens Settings. Search in the title bar opens the same palette as `Ctrl K`.
+
+When the server has no datasets, runs or models, Overview shows how to start and an example from
+`design/fasteners.webp`. Use **Show boxes** to see the annotations in `design/fasteners.json`. For an unreachable
+server, copy `folo serve` to run it in a terminal. During a disconnect or a silent cloud worker, the dashboard
+marks the last known progress and withholds the ETA. Before measurements arrive, the plots explain when
+to expect data. Try `--scenario overview+empty`, `overview+error`, `overview+lost` and `run-cloud+silent`.
+
+In **Settings**, use **Jump to** to reach Connection, Appearance or Shortcuts by keyboard or mouse. Cloud and
+Throughput appear when the server supports them. In **New run**, Model scale and Batch size have separate
+controls. The summary stays visible as you scroll. To check provider setup, use `--scenario cloud-connect+remote`
+for a remote FOLO server and `--scenario cloud-connect+colab` for Colab.
+If a run exhausts GPU memory, the recovery button shows the smaller batch size when one is available.
+It opens the new run form so you can review the settings before training. Choose **Technical details**
+in the failure notice to read the original memory diagnostic.
+
+In Playground **Compare A/B**, choose **Inspect** on either image to open that model’s detection
+list. Moving focus down the list highlights each box and shows its class and confidence above the image.
+The **Boxes** and **Labels** toggles stay in view as you scroll. Use **Setup** to jump to the model
+choices and **Results** to jump to the **Delta**, **A** and **B** tabs.
+Try `--scenario playground+inspect-a` or `--scenario playground+inspect-b` to check each pane.
+
+On a model page, **Try in Playground** keeps your current confidence settings. In the precision–recall
+panel, **Use best F1 cutoff** or **Use calibrated cutoffs** opens the model with the indicated settings.
+Models with no correct detections in validation offer no recommended threshold. You can still try them
+with the usual Playground settings. When only some classes have positive F1 scores, the other classes
+use the global cutoff in Playground and in the calibrated JSON you copy.
+
+On Windows, [UI Automation](ui/README.md#windows-ui-automation) exposes the sidebar, named buttons and
+switches, numeric New run fields, and selected sliders, dropdowns and segmented controls. Focus Training
+charts to read the epoch and values. Arrow keys move through measurements and switch metrics. Loss readings
+use raw values. On a model, focus the precision–recall chart and use Left and Right to inspect the curve.
+Select a numbered class row to pin its curve. In the confusion matrix, the arrows move between cells and
+announce both class numbers, the count and row percentage. Match these one-based numbers to the visible
+class table or the selected cell’s readout, even after sorting the table. With many classes, use the row and column
+arrows in the header to page each axis. Misses and false positives stay visible. Try
+`--scenario model+matrix-focus+many-classes` to inspect an 80-class example.
+
+Training datasets announce split and class counts. Model choices announce architecture,
+input size and available scores. Annotation rows report class number, dimensions and selection. File paths
+and user-supplied names stay private. Custom canvases and controls without a public name still need the
+app’s keyboard shortcuts.
+
+In **Labeling**, filter by review status or class. **Add box** focuses the canvas for keyboard editing.
+If neither the image nor the preview loads, choose **Retry image**. Your draft stays in the editor.
+The `label-job+image-error` scenario lets you exercise this recovery.
+Open **Shortcuts** for movement, resizing and selection keys. Hover or focus a thumbnail to read the filename
+and its review status. Small windows let you jump between the image and **Agent** with **Back to review**. See the
+[labeling guide](../../docs/LABELING.md#review-in-folo-desktop) for the class picker and review workflow.
+
+In **World Models → Playground**, the live frame sits beside a directional pad for the built-in Arena actions.
+Click a direction or **No-op** to advance one step. Custom action sets keep their own controls. **Compare branches**
+previews different actions from that step without advancing the session. If a new image fails to load,
+**Previous frame** identifies the step on screen. **Retry frame** fetches the current image again without
+stepping the simulation. **Reset to seed** uses the selected environment and seed in the current
+session. **Restart with settings** starts a new session with all selected options. **Est. steps/s**
+uses the latest step latency. Use `--scenario world+frame-error`
+to check recovery. In short windows, the frame header also shows reward, latency and completion.
+
 ## Window
 
 The app draws its own title bar (`titlebar()` in `src/app/chrome.rs`) and tells Windows which parts of it are caption
@@ -252,8 +316,9 @@ on your desktop take the request and open their window on your screen.
 - `name-chars.mjs` (Node): writes `src/theme/name_chars.rs`, the Mark and Format ranges a custom theme's name is
   checked against, from Node's Unicode data.
 - `shoot.ps1`: one headless screenshot (`folo-desktop --scenario … --shot`; Screenshots, below).
-- `shoot-all.ps1`: every review scenario headless, in parallel (111 PNGs in a few seconds on a release build),
+- `shoot-all.ps1`: every review scenario headless, in parallel,
   as `<Dir>\<W>x<H>\<scenario>.png`: all scenarios at 1280 x 800, the densest at 960 x 620 and 1680 x 1050.
+  `review-sizes.ps1` defines these sizes for both headless renders and off-screen captures.
 - `parity.py` (Python with numpy and Pillow): compares two such trees pixel by pixel (the per-pixel difference
   is the largest channel difference): per pair the share of pixels above `--tol`, the largest difference, the
   regions that differ, and a triptych (A | B | difference) for the worst; `summary.md` and `summary.json`.
@@ -350,12 +415,15 @@ With a server that lists the `vision_bench` feature (docs/BENCH.md), **Benchmark
 the server's benchmarks and makes new ones (from a dataset split, or the labeled images of a labeling job, with the
 default plan). A benchmark's page has three underline tabs, each with its count:
 
-- **Leaderboard**: the entries ranked by score, with the five axes on the score's 0–100 scale, running entries with
+- **Leaderboard** ranks entries by total score out of 100. The five axes each run from 0 to 1.
+  Focus the information button beside the title for a key to the column names. The board shows running entries with
   their progress (live over the benchmark's event stream), **Compare** (2 to 4 finished entries side by side with a
   selectable baseline, 95% confidence intervals, robustness, calibration, self-labeling and per-class AP50-95),
   **Import predictions** (JSON/JSONL external predictions validated against the benchmark and uploaded in bounded
   parts), and Run: a model of the server that knows the benchmark's classes (the others are listed, off), or a coding
   agent (servers with `agent_labeling`, reporting confidences for calibration when available).
+  The per-condition and per-class charts label each bar with its entry. Use
+  `--scenario bench-compare+bottom` to check the per-class comparison.
 - **Plan**: each condition with the benchmark's first image under it, its severities and its share of robustness;
   **Design with an agent** proposes a plan beside the current one while no entry has run.
 - **Loops**: the self-improvement loops with their verdicts, and **New loop** (a teacher with the benchmark's
@@ -436,9 +504,12 @@ As [design/THEMES.md](../../design/THEMES.md) says, with Desktop's parts:
 
 `--scenario <name>` freezes the mock clock and puts the app in a state: a screen, an overlay, a hover. Names compose
 with `+` (`dataset+light`, `overview+empty`). `folo-desktop --list-scenarios` prints the review set.
+Use `world+frame-error` to check how the last loaded frame is identified after a failed update,
+`label-job+review` to inspect an unreviewed image, and `bench+score-key` to read the scoring guide.
+The compact review set covers all three at 960 × 620.
 
 ```powershell
-tools\shoot-all.ps1 -Dir shots\round1      # every scenario + the minimum and wide window sizes (111 PNGs in <W>x<H> folders; a few seconds on a release build)
+tools\shoot-all.ps1 -Dir shots\round1      # every scenario + the minimum and wide window sizes (PNGs in <W>x<H> folders)
 tools\shoot.ps1 -Scenario palette -Out shots\palette.png -Width 960 -Height 620
 tools\shoot.ps1 -Scenario settings+bottom -Out shots\appearance.png -ExtraArgs "--theme midnight"   # any theme
 tools\shoot.ps1 -Scenario none -Out shots\run.png -ExtraArgs "--server http://127.0.0.1:7878 --open run:run_9d9d"   # real data

@@ -223,7 +223,7 @@ export default function Samples(props: SamplesProps) {
                     class="cell"
                     style:aspect-ratio={`${s().width} / ${s().height}`}
                     onclick={() => open.set(samples.data?.samples.indexOf(s()) ?? null)}
-                    aria-label={`Open sample ${s().image_id}: ${hits(s())} predictions, ${s().truth.length} ground-truth boxes`}
+                    aria-label={`${props.datasetGone ? 'The dataset was removed ' : ''}${hits(s())}/${s().truth.length} predictions / ground-truth boxes. Open sample ${s().image_id}`}
                   >
                     {props.datasetGone ? (
                       <span class="gone"><ImageOff size={16} strokeWidth={1.75} aria-hidden="true" />The dataset was removed</span>

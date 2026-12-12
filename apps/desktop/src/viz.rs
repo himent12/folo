@@ -246,8 +246,29 @@ impl ChipCtx<'_> {
         };
         let spots = candidates.iter().copied().chain(inside);
         let open = |o: &Point<Pixels>| fits(*o) && free(&Bounds::new(*o, size(cw, ch)));
+        // A comparison pane often puts several small objects against the top
+        // of the image. Try a free outer edge before covering their pixels.
+        // The chip stays attached to its box, inside the visible crop.
+        let beside = [
+            point(clamp_x(lx), vb + px(1.)),
+            point(clamp_x(rx), vb + px(1.)),
+            point(visible.right() + px(1.), vt),
+            point(visible.left() - cw - px(1.), vt),
+            point(visible.right() + px(1.), vb - ch),
+            point(visible.left() - cw - px(1.), vb - ch),
+        ];
         let clear = (!self.dense)
-            .then(|| spots.clone().find(|o| open(o) && !crosses(&Bounds::new(*o, size(cw, ch)))))
+            .then(|| {
+                let outer = beside
+                    .into_iter()
+                    .filter(|o| self.reveal && o.x >= self.clip.left() && o.x + cw <= self.clip.right());
+                candidates[..2]
+                    .iter()
+                    .copied()
+                    .chain(outer)
+                    .chain(spots.clone().skip(2))
+                    .find(|o| open(o) && !crosses(&Bounds::new(*o, size(cw, ch))))
+            })
             .flatten();
         let free_spot = clear.or_else(|| {
             if self.dense || b.highlight {
@@ -584,6 +605,43 @@ mod tests {
             (-1., -1.)
         );
         assert_eq!(clamp_pan(valid_b, 640., 480., Fit::Contain, 2.0, (f32::NAN, f32::INFINITY)), (0., 0.));
+    }
+
+    #[test]
+    fn comparison_labels_use_a_free_edge_without_hiding_the_detection() {
+        use folo_ui::{AppContext, Context, IntoElement, Render, div};
+        struct Pane;
+        impl Render for Pane {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+        let (mut app, window, _) = crate::ui::open_headless(1.5, true, |_| Pane);
+        app.update(|cx| {
+            cx.update_window(window, |_, w, cx| {
+                let clip = Bounds::new(point(px(0.), px(0.)), size(px(200.), px(120.)));
+                let object = Bounds::new(point(px(8.), px(0.)), size(px(32.), px(32.)));
+                let b = DrawBox { label: Some("bolt".into()), ..DrawBox::new(0, 8., 0., 40., 32.) };
+                let ctx = ChipCtx {
+                    t: &crate::theme::theme(cx),
+                    bounds: clip,
+                    clip,
+                    rects: &[Some(object)],
+                    strong: &[object],
+                    reveal: true,
+                    dense: false,
+                };
+                let first = ctx.place(w, &b, object, 0, &[]).unwrap().bounds;
+                let next = ctx.place(w, &b, object, 0, &[first]).unwrap().bounds;
+                assert!(!first.intersects(&next));
+                for chip in [first, next] {
+                    assert!(!object.intersects(&chip));
+                    assert!(chip.left() >= clip.left() && chip.right() <= clip.right());
+                    assert!(chip.top() >= clip.top() && chip.bottom() <= clip.bottom());
+                }
+            })
+        })
+        .unwrap();
     }
 
     #[test]

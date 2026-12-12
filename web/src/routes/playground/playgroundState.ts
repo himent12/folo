@@ -442,6 +442,12 @@ export function usePlaygroundSelection(o: {
   const tabRow = computed(() => tableSelectedIdx.get() ?? tableRows.get()[0]?.i ?? null);
   const rowEl = (i: number) => o.tbody.peek()?.querySelector<HTMLTableRowElement>(`tr[data-det="${i}"]`) ?? null;
 
+  // The image and table share one inspection readout. Keep exactly one active selection.
+  function setPicked(side: 'a' | 'b', box: Det | null) {
+    o.pickedA.set(side === 'a' ? box : null);
+    o.pickedB.set(side === 'b' ? box : null);
+  }
+
   function pickFromSide(side: 'a' | 'b', i: number) {
     const b = (side === 'b' ? o.keptB : o.keptA)()[i];
     if (!b) return;
@@ -450,7 +456,7 @@ export function usePlaygroundSelection(o: {
     if (needSide) o.inspectSide.set(side);
     const sig = side === 'b' ? o.pickedB : o.pickedA;
     const next = sig.peek() === b ? null : b;
-    sig.set(next);
+    setPicked(side, next);
     if (!next) return;
     if (o.tab.peek() !== 'detections') o.tab.set('detections');
     if (switched) queueMicrotask(() => scrollRowIntoView(rowEl(i), o.isNarrow()));
@@ -477,6 +483,7 @@ export function usePlaygroundSelection(o: {
 
   return {
     showingB, tableResult, tableRows, tableSelectedIdx, tableActiveIdx, tabRow,
+    pickFromTable: (box: Det | null) => setPicked(showingB.peek() ? 'b' : 'a', box),
     pickFromImage: (i: number) => pickFromSide('a', i), pickFromImageB: (i: number) => pickFromSide('b', i), onrowkey,
   };
 }

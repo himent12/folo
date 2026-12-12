@@ -40,7 +40,7 @@ describe('CloudPanel phases, ledger polling, and warnings', () => {
     expect(fact(target, 'Instance')).toBe('RTX 4090 · 24.0 GiB · Secure Cloud');
     expect(target.querySelector('#cloud .facts a')?.getAttribute('href')).toBe('#/settings?section=cloud');
     expect(fact(target, 'Cost')).toBe('$0.42 so far');
-    expect(fact(target, 'Limit')).toBe('12 h · stops by 13:00');
+    expect(fact(target, 'Limit')).toBe('12 h · stop request at 13:00');
     expect(fact(target, 'Last checkpoint copy')).toBe('none yet');
 
     ({ target } = mountRunView(() => <CloudPanel cloud={makeCloud({ phase: 'released', progress: null, cost_usd: 1.84 })} provider="RunPod" />));
@@ -224,7 +224,8 @@ describe('CloudPanel & Run cloud SSE integration', () => {
     target = await openCloudRun(uploadApi, 'run_c9e4');
     const callout = await until(() => target.querySelector('.callout'), 'waiting state');
     expect(textOf(callout.querySelector('.c-title'))).toMatch(/^Uploading data · \d+%$/);
-    expect(textOf(callout.querySelector('.c-msg'))).toMatch(/ of 460\.0 MiB sent\. Training starts once the dataset is there\.$/);
+    expect(textOf(callout.querySelector('.c-msg'))).toContain('Loss and throughput appear after the first step');
+    expect(textOf(target.querySelector('#cloud'))).toContain('460.0 MiB');
     expect(target.querySelector('#queue')).toBeNull();
     expect(textOf(callout)).not.toContain('queue');
     expect(textOf(target.querySelector('.dev.cloud'))).toBe('RunPod · RTX 4090');
@@ -246,8 +247,15 @@ describe('CloudPanel & Run cloud SSE integration', () => {
     expect(badges()).not.toContain('Worker not answering');
     handlers.cloud?.({ ...liveRun.cloud!, unanswered_since: new Date().toISOString() });
     await until(() => badges().includes('Worker not answering'), 'badge shown');
+    const summary = () => textOf(target.querySelector('[aria-label="Run summary"]'));
+    expect(summary()).toContain('Last throughput');
+    expect(summary()).toContain('Awaiting worker');
+    expect(target.querySelector('.status-row .badge.running.held')).not.toBeNull();
     handlers.cloud?.({ ...liveRun.cloud!, unanswered_since: null });
     await until(() => !badges().includes('Worker not answering'), 'badge gone');
+    expect(summary()).not.toContain('Last throughput');
+    expect(summary()).not.toContain('Awaiting worker');
+    expect(target.querySelector('.status-row .badge.running.held')).toBeNull();
 
     handlers.cloud?.({ ...liveRun.cloud!, phase: 'provisioning', instance_id: null, progress: null });
     handlers.log?.(autoLine(5, 1, 3, ' after 5.0s backoff'));

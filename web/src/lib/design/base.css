@@ -2,12 +2,11 @@
 
 :root {
   --line-panel: var(--line-default); --measure: 40ch; --measure-dialog: 60ch;
-  --select-bar: inset 2px 0 0 var(--text-primary); --line-control-hover: var(--text-tertiary);
+  --select-bar: inset 3px 0 0 var(--accent-line); --line-control-hover: var(--text-tertiary);
   --tabbar-h: 56px; --dock-h: 0px; --toast-h: 0px;
 }
-:root[data-theme='dark'] { --line-panel: var(--line-subtle); }
 :root[data-dock] { --tabbar-h: 0px; }
-@media (min-width: 768px) { :root { --size-topbar: var(--control-xl); } }
+@media (min-width: 768px) { :root { --size-topbar: 56px; } }
 
 *, *::before, *::after { box-sizing: border-box; }
 * { margin: 0; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
@@ -72,7 +71,9 @@ a.ident:hover, :where(.table) td a:hover { text-decoration: underline; text-unde
 
 /* Data tables (DESIGN_DIRECTION §2.7, design/UNIFIED.md §2 Tables) */
 .table { width: 100%; font-variant-numeric: tabular-nums; }
+:where(.table) thead { background: color-mix(in srgb, var(--bg-raised) 70%, var(--bg-panel)); }
 :where(.table) :is(th, td) { height: var(--size-row); padding: 0 var(--space-3); white-space: nowrap; border-bottom: 1px solid var(--line-subtle); }
+:where(.table:not(.dense, .tall)) td { height: var(--control-xl); }
 :where(.table) th { text-align: left; font-size: var(--type-sm-size); line-height: var(--type-sm-line); font-weight: var(--weight-medium); color: var(--text-secondary); }
 :where(.table) :is(th, td):first-child { padding-left: var(--space-4); }
 :where(.table) :is(th, td):last-child { padding-right: var(--space-4); }
@@ -85,7 +86,7 @@ a.ident:hover, :where(.table) td a:hover { text-decoration: underline; text-unde
 .table td.r > .sk { margin-left: auto; }
 :where(.table) tbody tr.link { cursor: pointer; transition: background-color var(--dur-fast) var(--ease-standard); }
 @media (hover: hover) { :where(.table) tbody tr.link:hover:not(.on, [aria-selected='true']) { background: var(--bg-hover); } }
-:where(.table) tbody tr:is(.on, [aria-selected='true']) { background: var(--bg-active); }
+:where(.table) tbody tr:is(.on, [aria-selected='true']) { background: var(--bg-selected); }
 :where(.table) tbody tr:is(.on, [aria-selected='true']) > :first-child { box-shadow: var(--select-bar); }
 :where(.table) tbody tr[tabindex]:focus-visible { outline: var(--size-focus-ring) solid var(--focus); outline-offset: calc(-1 * (var(--size-focus-ring) + var(--space-1))); border-radius: 0; }
 :where(.table) tbody tr[tabindex]:focus-visible:not(.on, [aria-selected='true']) { background: var(--bg-hover); }
@@ -96,7 +97,7 @@ a.ident:hover, :where(.table) td a:hover { text-decoration: underline; text-unde
 @media (max-width: 767px) { .table :is(th, td).hide-sm { display: none; } }
 
 /* List toolbars & footers */
-.list-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-4); }
+.list-toolbar { --control-md: var(--control-lg); display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-4); }
 .list-toolbar .lt-filter { min-width: 0; max-width: 100%; }
 .list-toolbar .lt-search { width: 280px; margin-left: auto; }
 @media (max-width: 1023px) {

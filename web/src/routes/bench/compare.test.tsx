@@ -13,7 +13,8 @@ import Benchmark from '../Benchmark';
 import BenchCompare from '../BenchCompare';
 import Benchmarks from '../Benchmarks';
 import Models from '../Models';
-import { diffAsPrinted } from './charts';
+import { setViewportWidth } from '../routeTestHarness.testing';
+import { diffAsPrinted, dotOffsets } from './charts';
 import { buildBenchCompareCli, parseMinDelta } from './compare/cli';
 import { entryLabels } from './compare/state';
 import { compareExport, compareMarkdown, leaderboardExport } from './export';
@@ -24,6 +25,53 @@ import {
 
 const env = useBenchDom();
 const page = (comp: Parameters<typeof env.page>[0], path: string, rounds = 20) => env.page(comp, path, rounds);
+
+it('keeps partial grading counts with the right entry after switching the phone baseline', async () => {
+  setViewportWidth(320, 640);
+  await page(BenchCompare, '#/benchmarks/bn_3c90/compare?entries=be_f101,be_f102,be_f104,be_f106');
+  const checkSamples = () => {
+    const chart = q('.dots[aria-label^="AP50-95 per class"]', env.target);
+    const row = q('li.row', chart);
+    expect(q('.sub', row).textContent).toBe('49–370 graded');
+    click(row);
+    const entries = qa('.readout .rv', row);
+    expect(entries).toHaveLength(4);
+    const partial = entries.find((e) => q('.entry', e).textContent?.includes('Claude Code'))!;
+    expect(q('.sample', partial).textContent).toBe('49 of 370 graded');
+    expect(q('[aria-live]', chart).textContent).toMatch(/Claude Code[^,]+49 of 370 graded/);
+  };
+  checkSamples();
+  pickOption(q<HTMLSelectElement>('.sbs-base select', env.target), 'be_f104');
+  await settle(6);
+  expect(q<HTMLSelectElement>('.sbs-base select', env.target).value).toBe('be_f104');
+  checkSamples();
+});
+
+it('holds a laptop reading still across a scroll and keeps each sample size beside its entry', async () => {
+  setViewportWidth(1024, 640);
+  await page(BenchCompare, '#/benchmarks/bn_3c90/compare?entries=be_f101,be_f102,be_f104,be_f106');
+  const chart = q<HTMLElement>('.dots[aria-label^="AP50-95 per class"]', env.target);
+  const [first, next] = qa('li.row', chart);
+  const move = (row: Element, y: number) => {
+    row.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'mouse', clientX: 260, clientY: y, bubbles: true }));
+    flushSync();
+  };
+  const heading = () => q('.readings .t', chart).textContent;
+  move(first!, 425);
+  expect(heading()).toBe('screw');
+  const partial = qa('.readings .rv', chart).find((e) => q('.entry', e).textContent?.includes('Claude Code'))!;
+  expect(q('.sample', partial).textContent).toBe('49 of 370 graded');
+  move(next!, 425);
+  expect(heading()).toBe('screw');
+  move(next!, 428);
+  expect(heading()).toBe(q('.nm', next!).textContent);
+});
+
+it('keeps close marks distinct in legend order and leaves missing or separated marks alone', () => {
+  expect(dotOffsets([0, 1], [0.49, 0.45, 0.51, 0.49], 100)).toEqual([-18, -6, 6, 18]);
+  expect(dotOffsets([0, 1], [0.49, 0.45, 0.51, null], 400)).toEqual([-6, 0, 6, 0]);
+  expect(dotOffsets([0, 1], [0.49, 0.45, 0.51, null], 1000)).toEqual([0, 0, 0, 0]);
+});
 
 function splitGfmCells(line: string): string[] {
   const inner = line.trim().replace(/^\|/, '').replace(/\|$/, '');
@@ -88,6 +136,10 @@ describe('BenchCompare page & keyboard shortcuts', () => {
     await settle(40);
     expect(text()).toContain('ran no conditions: it has no dots here.');
     const chips = () => qa<HTMLButtonElement>('.chips .chip button.ck');
+    const bars = () => qa<HTMLElement>('.cmp .score-track > span').map((bar) => bar.style.width);
+    const initial = bars();
+    expect(initial).toHaveLength(3);
+    expect(qa<HTMLElement>('.sbs .score-track > span').map((bar) => bar.style.width)).toEqual(initial);
     expect(chips().map((b) => b.getAttribute('aria-keyshortcuts'))).toEqual(['1', '2', '3']);
 
     pressKey(window, '2');
@@ -100,6 +152,7 @@ describe('BenchCompare page & keyboard shortcuts', () => {
     const go = stubRouterGo();
     click(q<HTMLButtonElement>('.chip button.rm[aria-label="Remove Claude Code (sonnet)"]'));
     expect(chips()).toHaveLength(2);
+    expect(bars()).toEqual(initial.slice(0, 2));
     pressKey(document.body, 'Escape');
     expect(go).toHaveBeenLastCalledWith('/benchmarks/bn_3c90');
 
@@ -107,6 +160,7 @@ describe('BenchCompare page & keyboard shortcuts', () => {
     go.mockClear();
     pressKey(window, 'b');
     expect(go).toHaveBeenLastCalledWith('/benchmarks/bn_3c90/compare?entries=be_f102,be_f104,be_f101', { replace: true });
+    expect(bars()).toEqual([initial[1], initial[2], initial[0]]);
     pressKey(window, 'b');
     expect(go).toHaveBeenLastCalledWith('/benchmarks/bn_3c90/compare?entries=be_f104,be_f101,be_f102', { replace: true });
 
@@ -280,11 +334,13 @@ describe('Export, Markdown/CSV, and a11y', () => {
     expect(scrollSpy).toHaveBeenCalledWith({ block: 'nearest' });
     expect([pressKey(dots, 'Escape').defaultPrevented, firstDotRow.classList.contains('on'), firstPin.getAttribute('aria-pressed')]).toEqual([true, false, 'true']);
     expect([pressKey(dots, 'Escape').defaultPrevented, firstPin.getAttribute('aria-pressed')]).toEqual([true, 'false']);
+    click(firstDotRow);
+    firstDotRow.dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'touch' }));
+    flushSync();
+    expect(q('.readout .t', dots).textContent).toBe(q('.nm', firstDotRow).textContent);
+    expect(qa('.readout .rv', dots)).toHaveLength(qa('.chips .chip', env.target).length);
 
-    const win = window as unknown as { happyDOM?: { setViewport(v: { width: number }): void } };
-    const prevWidth = window.innerWidth;
-    win.happyDOM?.setViewport({ width: 390 });
-    env.onCleanup(() => win.happyDOM?.setViewport({ width: prevWidth }));
+    setViewportWidth(390);
     await page(BenchCompare, `#/benchmarks/bn_3c90/compare?entries=${e0!.id},${e1!.id}`, 18);
     expect(q('[role="menu"]', env.target)).toBeNull();
     pressKey(window, '1');
@@ -414,6 +470,7 @@ describe('Export, Markdown/CSV, and a11y', () => {
     expect(['be_1', 'be_2', 'be_3', 'be_4'].map((id) => uLabels.get(id))).toEqual(['dup · score 82.4 (be_1)', 'dup · score 82.4 (be_2)', 'dup · earlier version · score 79.1', 'solo']);
 
     await page(BenchCompare, '#/benchmarks/bn_3c90/compare?entries=be_f101,be_f100,be_f102', 18);
+    expect(qa('.score-track')).toHaveLength(0);
     const pinLabels = qa<HTMLButtonElement>('.chips .chip button.ck', env.target).map((x) => x.getAttribute('aria-label') ?? x.textContent?.trim());
     expect([
       new Set(pinLabels).size,
@@ -435,6 +492,18 @@ describe('Export, Markdown/CSV, and a11y', () => {
     );
     await page(BenchCompare, '#/benchmarks/bn_3c90/compare?entries=be_f101,be_f102', 18);
     expect((q('.verdict', env.target)?.textContent?.match(/fasteners-s-v1 · score /g) ?? []).length).toBe(2);
+  });
+
+  it('shows unscored intervals without treating single-point AP as a comparable result', async () => {
+    const entries = hub.api.benchEntries.bind(hub.api);
+    vi.spyOn(hub.api, 'benchEntries').mockImplementation(async (id, s) =>
+      (await entries(id, s)).map((e) => e.id === 'be_f102' ? { ...e, scored: false, map50_95: 0.99, ci95: [0.98, 1] as [number, number] } : e));
+    await page(BenchCompare, '#/benchmarks/bn_3c90/compare?entries=be_f101,be_f102', 18);
+    expect(qa('.iv-plot', env.target)).toHaveLength(2);
+    expect(q('.verdict', env.target).textContent).toBe('');
+    const row = qa('table.cmp tbody tr', env.target).find((x) => x.textContent?.includes('Accuracy'));
+    expect(row).toBeDefined();
+    expect(qa('.best, .dd', row!)).toHaveLength(0);
   });
 });
 

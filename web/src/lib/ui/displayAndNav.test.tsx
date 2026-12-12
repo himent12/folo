@@ -79,7 +79,7 @@ describe('ErrorState', () => {
     const cr = show({ error: new ApiError(0, 'connect_refused', "This server needs a token (folo serve --token), which Studio can't send."), title: 'Could not load the overview', retry: () => {} });
     expect([cr.text('.title'), cr.target.querySelector('details.code')]).toEqual(['Could not load the overview', null]);
     expect(cr.text('.msg')).toContain('folo serve --token');
-    expect([...cr.target.querySelectorAll('.acts button, .acts a')].map((el) => el.textContent?.trim())).toEqual(['Retry', 'Connection settings']);
+    expect([...cr.target.querySelectorAll('.acts button, .acts a')].map((el) => el.textContent?.trim())).toEqual(['Connection settings', 'Retry']);
   });
 });
 

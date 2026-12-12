@@ -205,9 +205,9 @@ export function AgentPanel(props: AgentPanelProps) {
       <div class="sec">
         <Field
           label="Instructions" for={`${uid}-instructions`} error={props.instructionsError}
-          hint={running.get() ? 'The agent has these for this run; change them once it is done.' : props.instructionsSaved ? 'Saved. Sent with every image.' : 'What counts as each class and what to leave out, in your own words. Sent with every image.'}
+          hint={running.get() ? 'You can edit these after the run.' : props.instructionsSaved ? 'Saved. Sent with every image.' : 'Describe what to include or ignore. Sent with every image.'}
         >
-          <TextArea id={`${uid}-instructions`} bind:value={instructions} rows={5} readonly={running.get() || props.starting} placeholder="None: the agent goes by the class names alone." onblur={props.onsaveinstructions} />
+          <TextArea id={`${uid}-instructions`} bind:value={instructions} rows={running.get() ? 3 : 5} readonly={running.get() || props.starting} placeholder="None: the agent goes by the class names alone." onblur={props.onsaveinstructions} />
         </Field>
         <Field
           label="Classes"
@@ -229,17 +229,17 @@ export function AgentPanel(props: AgentPanelProps) {
 css`
   .sk { display: grid; gap: var(--space-2); }
   .sec { display: grid; gap: var(--space-4); padding: var(--space-4); border-top: 1px solid var(--line-subtle); }
-  .sec:first-child { border-top: 0; padding-top: 0; }
+  .sec:first-child { border-top: 0; }
   .sec.run { gap: var(--space-3); }
   .sec :global(.seg) { justify-self: start; }
   .chips { display: flex; flex-wrap: wrap; gap: var(--space-1); }
-  .chip { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 var(--space-2); border-radius: var(--radius-sm); background: var(--bg-active); font-size: var(--type-sm-size); }
-  .sw { width: 8px; height: 8px; border-radius: 2px; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; min-height: 24px; padding: 0 var(--space-2); border-radius: var(--radius-sm); background: var(--bg-active); font-size: var(--type-sm-size); overflow-wrap: anywhere; }
+  .sw { flex: none; width: 8px; height: 8px; border-radius: 2px; }
   .progress { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
   .p-head { display: flex; justify-content: space-between; gap: var(--space-3); }
   .p-head b { font-weight: var(--weight-medium); }
   .p-meta, .p-wait, .note { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); max-inline-size: none; }
-  .last { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-1); }
+  .last { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-1); padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); }
   .line { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .last-note { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   :global(.ui-meta) > .model { display: flex; white-space: normal; }

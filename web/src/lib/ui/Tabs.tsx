@@ -33,7 +33,7 @@ css`
   .tabs { display: flex; width: 100%; min-width: 0; gap: var(--space-4); border-bottom: 1px solid var(--line-subtle); overflow-x: auto; scrollbar-width: none; }
   .tabs:focus { outline: none; }
   button { position: relative; display: inline-flex; align-items: center; gap: 6px; height: 36px; color: var(--text-secondary); font-weight: var(--weight-medium); white-space: nowrap; transition: color var(--dur-fast) var(--ease-standard); }
-  button::after { content: ''; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; border-radius: 2px 2px 0 0; background: var(--text-primary); transform: scaleX(0); transition: transform var(--dur-base) var(--ease-out); }
+  button::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; border-radius: 2px 2px 0 0; background: var(--accent-line); transform: scaleX(0); transition: transform var(--dur-base) var(--ease-out); }
   button:hover, button.on { color: var(--text-primary); }
   button.on::after { transform: scaleX(1); }
   @media (pointer: coarse) { button { height: 44px; } }

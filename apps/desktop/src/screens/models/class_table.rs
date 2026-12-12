@@ -105,10 +105,30 @@ impl FoloApp {
                 let (class, on, pinned) = (c.class, lit.contains(&c.class), pin == Some(c.class));
                 let key = format!("pc-row-{class}");
                 let name = m.classes.get(class as usize).cloned().unwrap_or_default();
-                let tip_txt =
-                    format!("{name} · {}", if pinned { "click to unpin" } else { "click to pin its curve" });
+                let tip_txt = format!(
+                    "{name} · class {} · {}",
+                    u64::from(class) + 1,
+                    if pinned { "click to unpin" } else { "click to pin its curve" }
+                );
+                // The scrollport clips the outside focus ring. Reserve its four pixels
+                // inside the port while keeping each cell aligned with its heading.
                 let el = row_rule(&t, 8.)
+                    .px(px(12.))
                     .id(SharedString::from(key.clone()))
+                    .when(window.accessibility_requested(), |d| {
+                        let state = if pinned { "Pinned" } else { "Not pinned" };
+                        let value = format!(
+                            "AP50 {:.3}, AP50 to 95 {:.3}, precision {:.3}, recall {:.3}. {state}.",
+                            c.map50, c.map50_95, c.precision, c.recall,
+                        );
+                        d.accessible(
+                            "Class curve",
+                            folo_ui::AccessibleRole::IndexedButton {
+                                number: class as usize + 1,
+                                value: value.into(),
+                            },
+                        )
+                    })
                     .h(px(ROW))
                     .flex_none()
                     .cursor_pointer()
@@ -134,6 +154,11 @@ impl FoloApp {
                         row(8.)
                             .grow_min0()
                             .child(div().w_fix(10.).child(class_swatch(&t, class, 8.)))
+                            .child(
+                                sm_tnum(t.text_tertiary, (u64::from(class) + 1).to_string())
+                                    .w_fix(if m.classes.len() <= 9 { 10. } else { 24. })
+                                    .text_right(),
+                            )
                             .child(
                                 sm(if on || pinned { t.text_primary } else { t.text_secondary }, name)
                                     .min_w_0()
@@ -166,6 +191,7 @@ impl FoloApp {
         };
         let list = div()
             .id("pc-scroll")
+            .p(px(4.))
             .flex()
             .flex_col()
             .overflow_y_scroll()

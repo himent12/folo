@@ -177,12 +177,20 @@ pub(super) fn synthesize_result(
         (0.44 + 0.50 * map).min(0.96),
     );
     let missing_lc: Vec<String> = entry.missing_classes.iter().map(|c| c.to_lowercase()).collect();
+    // The demo's partial submissions cover the same prefix of the image
+    // list used for detection totals. Count only those ground-truth boxes.
+    let mut graded = vec![0_u64; bench.classes.len()];
+    for truth in images.iter().take(entry.images as usize).flat_map(|image| &image.boxes) {
+        if let Some(count) = graded.get_mut(truth.class as usize) {
+            *count += 1;
+        }
+    }
     let per_class = bench
         .classes
         .iter()
         .enumerate()
         .filter_map(|(i, cname)| {
-            let truths = bench.class_boxes.get(i).copied().unwrap_or(0);
+            let truths = graded[i];
             if truths == 0 {
                 return None;
             }

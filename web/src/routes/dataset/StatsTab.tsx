@@ -364,8 +364,8 @@ export default function StatsTab(props: StatsTabProps) {
       <div class="report-bar" data-dataset-report-bar>
         <span class="report-title">Health &amp; class-balance report</span>
         <div class="report-actions">
-          <Button size="sm" variant="ghost" icon={Download} data-dataset-report-export="csv" aria-label="Export dataset health report CSV" onclick={() => exportDatasetReportCsv(props.dataset, props.stats, props.counts)}>Export CSV</Button>
-          <Button size="sm" variant="ghost" icon={FileJson} data-dataset-report-export="json" aria-label="Export dataset health report JSON" onclick={() => exportDatasetReportJson(props.dataset, props.stats, props.counts)}>Export JSON</Button>
+          <Button size="sm" variant="ghost" icon={Download} data-dataset-report-export="csv" aria-label="Export CSV dataset health report" onclick={() => exportDatasetReportCsv(props.dataset, props.stats, props.counts)}>Export CSV</Button>
+          <Button size="sm" variant="ghost" icon={FileJson} data-dataset-report-export="json" aria-label="Export JSON dataset health report" onclick={() => exportDatasetReportJson(props.dataset, props.stats, props.counts)}>Export JSON</Button>
           <Button size="sm" variant="ghost" aria-expanded={curateOpen.get()} data-stats-curate-toggle onclick={() => curateOpen.set(!curateOpen.peek())}>CLI</Button>
         </div>
         {curateOpen.get() ? <DatasetCurateCli dataset={props.dataset} stats={props.stats} activeClass={props.activeClass} activeSplit={props.activeSplit} /> : null}
@@ -479,12 +479,12 @@ export default function StatsTab(props: StatsTabProps) {
                   <button
                     type="button" class:active={active()} class:absent={b().count === 0} aria-current={active() ? 'true' : undefined}
                     onclick={() => props.onclass(b().cls)}
-                    aria-label={`${b().name}: ${count(b().count, 'box')}, ${share(b().count).toFixed(1)}%. ${active() ? 'Active filter; show images' : 'Show images'}`}
+                    aria-label={`${b().name} ${num(b().count)} ${share(b().count).toFixed(1)}% of all boxes. ${active() ? 'Active filter. Show images' : 'Show images'}`}
                   >
                     <span class="sw" style={swatchStyle(b().cls, b().count === 0)}></span>
-                    <span class="cname truncate">{b().name}</span>
+                    <span class="cname truncate">{b().name}</span>{' '}
                     <span class="track"><span class="fill sw" style:width={`${(b().count / maxCount.get()) * 100}%`} style:background={classInk(b().cls)}></span></span>
-                    <span class="count num">{num(b().count)}</span>
+                    <span class="count num">{num(b().count)}</span>{' '}
                     <span class="pct num">{share(b().count).toFixed(1)}<small>%</small></span>
                     <span class="go" aria-hidden="true"><ArrowRight size={12} /></span>
                   </button>
@@ -615,6 +615,7 @@ css`
   .haction:hover { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-strong); }
   .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; background: var(--line-subtle); background-clip: padding-box; border: 1px solid var(--line-panel); border-radius: var(--radius-lg); overflow: hidden; }
   .kpi { display: grid; grid-template-rows: 16px 32px minmax(16px, auto); gap: 6px; padding: var(--space-4); background: var(--bg-panel); min-width: 0; }
+  .kpi .k-sub:not(.splits) { white-space: normal; text-wrap: pretty; }
   .k-label, .k-sub { font-size: var(--type-sm-size); line-height: 16px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .k-value { font-size: var(--type-2xl-size); line-height: 32px; letter-spacing: var(--type-2xl-tracking); font-weight: var(--weight-semibold); }
   .stats .splits:global(.wrap) { white-space: normal; }

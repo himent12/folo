@@ -450,7 +450,37 @@ impl FoloApp {
                     )
                     .children(insp_chrome),
             )
-            .child(inspector_key_hints(t))
+            .when(window.viewport_size().height < px(748.), |d| {
+                let expanded = self.inspector.as_ref().is_some_and(|i| i.shortcuts_open);
+                d.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .border_t_1()
+                        .border_color(t.line_subtle)
+                        .child(self.button(
+                            "insp-keys",
+                            if expanded { "Hide shortcuts" } else { "Show shortcuts" },
+                            Btn::Secondary,
+                            Some("icons/keyboard.svg"),
+                            window,
+                            cx,
+                            act(|this, _, cx| {
+                                if let Some(i) = this.inspector.as_mut() {
+                                    i.shortcuts_open = !i.shortcuts_open;
+                                }
+                                cx.notify();
+                            }),
+                        )),
+                )
+            })
+            .when(
+                window.viewport_size().height >= px(748.)
+                    || self.inspector.as_ref().is_some_and(|i| i.shortcuts_open),
+                |d| d.child(inspector_key_hints(t)),
+            )
             .into_any_element()
     }
 

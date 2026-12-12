@@ -21,6 +21,31 @@ use crate::world::{WORLD_DENOISE_STEPS, WORLD_ENV_OPTIONS, WORLD_SOLVERS, is_wor
 
 use super::{fmt_world_size, world_arch_meta_badges, world_field};
 
+// Match only the built-in directional vocabulary. Every other action set keeps its own
+// names and ordering. In particular a custom action must never disappear into an empty cell.
+const PAD_ACTIONS: [(&str, &str); 9] = [
+    ("up_left", "Up left"),
+    ("up", "Up"),
+    ("up_right", "Up right"),
+    ("left", "Left"),
+    ("noop", "No-op"),
+    ("right", "Right"),
+    ("down_left", "Down left"),
+    ("down", "Down"),
+    ("down_right", "Down right"),
+];
+
+fn action_pad(names: &[String]) -> Option<[Option<usize>; 9]> {
+    let mut pad = [None; 9];
+    for (idx, name) in names.iter().enumerate() {
+        let slot = PAD_ACTIONS.iter().position(|(key, _)| name == key)?;
+        if pad[slot].replace(idx).is_some() {
+            return None;
+        }
+    }
+    [1, 3, 4, 5, 7].iter().all(|&i| pad[i].is_some()).then_some(pad)
+}
+
 impl FoloApp {
     pub(super) fn world_playground_tab(
         &mut self,
@@ -44,14 +69,7 @@ impl FoloApp {
                 let runnable: Vec<WorldModel> =
                     list.models.iter().filter(|m| !is_world_vae(m)).cloned().collect();
                 if runnable.is_empty() && !has_run_or_session {
-                    return empty_panel(
-                        t,
-                        "icons/layers.svg",
-                        "No world models available",
-                        "Generate a synthetic dataset and train a world model in the Datasets and Runs tabs first.",
-                        Tone::Neutral,
-                        None,
-                    );
+                    return self.world_setup(t, window, cx);
                 }
                 runnable
             }
@@ -79,7 +97,23 @@ impl FoloApp {
         let busy = self.world.session_busy;
         let rollout_busy = self.world.rollout_busy;
 
-        // Controls bar
+        // Keep the frame and directional controls in reach on short laptop windows. The
+        // fields can still wrap when a long seed or the model menu needs more space.
+        let content_width = self.content_width(window);
+        let compact = content_width < 968.;
+        // Allow for the header, tabs, one settings row and bottom scroll fade. Keep the
+        // complete frame and Compare branches visible together at the minimum height.
+        let height = f32::from(window.viewport_size().height);
+        // On larger screens grow the stage with the window while leaving
+        // the telemetry strip visible below it.
+        let frame_height = if compact || height <= 832. {
+            (height - 396.).clamp(224., 320.)
+        } else {
+            (height - 512.).min(600.)
+        };
+        let short = frame_height < 288.;
+        // Reserve one row for the segmented controls, seed stepper and their gaps.
+        let model_width = (content_width - 704.).clamp(136., tsize::SIDEBAR);
         let model_opts: SelOpts = models
             .iter()
             .map(|m| {
@@ -140,7 +174,7 @@ impl FoloApp {
                     this.world.seed = this.world.seed.wrapping_add(17) % 10_000;
                     cx.notify();
                 });
-            let start_label = if has_session { "Restart session" } else { "Start session" };
+            let start_label = if has_session { "Restart with settings" } else { "Start session" };
             let start_btn = ui.opt(
                 "world-start-session",
                 start_label,
@@ -151,7 +185,7 @@ impl FoloApp {
             );
             let reset_btn = ui.opt(
                 "world-reset-session",
-                "Reset",
+                "Reset to seed",
                 Btn::Secondary,
                 Some("icons/refresh-cw.svg"),
                 (!has_session).then_some("Start a session first").or(busy.then_some("Busy")),
@@ -160,14 +194,14 @@ impl FoloApp {
 
             panel_col(t)
                 .child(
-                    panel_header(t, "Session Controls")
+                    panel_header(t, "Session settings")
                         .child(hstack(space::S_2).child(reset_btn).child(start_btn)),
                 )
                 .child(
-                    hwrap(space::S_4)
-                        .pad_xy(space::S_4, space::S_3)
-                        .child(div().w(px(tsize::SIDEBAR)).child(world_field(t, "Model", model_sel)))
-                        .child(world_field(t, "Seed Env", env_seg))
+                    hwrap(if compact { space::S_2 } else { space::S_4 })
+                        .pad_xy(if compact { space::S_3 } else { space::S_4 }, space::S_3)
+                        .child(w_fix(model_width).child(world_field(t, "Model", model_sel)))
+                        .child(world_field(t, "Environment", env_seg))
                         .child(world_field(
                             t,
                             "Seed",
@@ -190,15 +224,15 @@ impl FoloApp {
                                 .child(seed_inc)
                                 .child(seed_rand),
                         ))
-                        .child(world_field(t, "ODE Solver", solver_seg))
-                        .child(world_field(t, "Denoise Steps", denoise_seg)),
+                        .child(world_field(t, "ODE solver", solver_seg))
+                        .child(world_field(t, "Denoise steps", denoise_seg)),
                 )
         };
 
         // Live KPI strip + latency sparkline
         let step_str = self.world.session.as_ref().map_or_else(|| "–".into(), |s| int(s.step));
         let lat_str = self.world.last_latency_ms.map_or_else(|| "–".into(), |ms| format!("{ms:.1}"));
-        let fps_str = self
+        let step_rate = self
             .world
             .last_latency_ms
             .filter(|&ms| ms > 0.0)
@@ -209,18 +243,30 @@ impl FoloApp {
             Some(false) => "No",
             None => "–",
         };
+        let live_readout = (short && has_session).then(|| {
+            let state = match self.world.last_done {
+                Some(true) => "Episode ended",
+                Some(false) => "In progress",
+                None => "Ready",
+            };
+            sm(
+                t.text_secondary,
+                format!("Step {step_str}  ·  Reward {reward_str}  ·  {lat_str} ms  ·  {state}"),
+            )
+            .tnum()
+        });
         let lat_points = Arc::new(self.world.latency_history.clone());
 
         let kpi_strip = panel(t).pad_xy(space::S_4, space::S_3).child(
             hstack(space::S_6)
                 .child(div().grow().child(stat_at(t, "Step", step_str, "", None, KPI_VALUE)))
                 .child(div().grow().child(stat_at(t, "Latency", lat_str, "ms", None, KPI_VALUE)))
-                .child(div().grow().child(stat_at(t, "Frame Rate", fps_str, "fps", None, KPI_VALUE)))
+                .child(div().grow().child(stat_at(t, "Est. steps/s", step_rate, "", None, KPI_VALUE)))
                 .child(div().grow().child(stat_at(t, "Reward", reward_str, "", None, KPI_VALUE)))
                 .child(div().grow().child(stat_at(t, "Done", done_str, "", None, KPI_VALUE)))
                 .child(
                     div().w(px(space::S_16 * 2.5)).flex_none().child(
-                        vstack(space::S_1).child(kpi_label(t, "Latency History")).child(
+                        vstack(space::S_1).child(kpi_label(t, "Latency history")).child(
                             div()
                                 .w_full()
                                 .h(px(tsize::CONTROL_LG))
@@ -247,8 +293,32 @@ impl FoloApp {
 
         // Main interactive stage + Action Pad
         let session_snap = self.world.session.clone();
-        let frame_img = self.world.session_frame.clone();
+        let frame_img = self.world.session_frame.as_ref().map(|frame| frame.image.clone());
+        let displayed_step = self.world.session_frame.as_ref().map(|frame| frame.step);
+        let missing_frame = has_session && displayed_step.is_none();
+        let previous =
+            self.world.session.as_ref().is_some_and(|s| displayed_step.is_some_and(|n| n != s.step));
         let session_err = self.world.session_error.clone();
+        let needs_frame = missing_frame || previous;
+        let retryable = needs_frame
+            && session_snap
+                .as_ref()
+                .and_then(|s| s.frame.url.as_deref())
+                .and_then(crate::world::frame_key_from_url)
+                .is_some();
+        let retry = (retryable && session_err.is_some()).then(|| {
+            self.kit(window, cx).opt(
+                "world-retry-frame",
+                if busy { "Retrying…" } else { "Retry frame" },
+                Btn::Secondary,
+                Some("icons/refresh-cw.svg"),
+                (busy || rollout_busy).then_some("Session request in flight"),
+                |this, window, cx| {
+                    this.focus_key("world-rollout-btn", window, cx);
+                    this.world_retry_frame(cx);
+                },
+            )
+        });
         let (stage_w, stage_h) = match &session_snap {
             Some(s) => (
                 s.width.unwrap_or(s.frame.width.max(s.resolution)).max(8) as f32,
@@ -275,7 +345,26 @@ impl FoloApp {
             },
         };
         let ckpt_badge = active_run_label.map(|lbl| badge(t, format!("Checkpoint · {lbl}"), Tone::Info));
+        let frame_title = if !has_session {
+            "Preview"
+        } else if missing_frame {
+            "Frame unavailable"
+        } else if previous {
+            "Previous frame"
+        } else {
+            "Live frame"
+        };
         let stage_badge = match (&session_snap, busy) {
+            (Some(s), _) if previous => badge(
+                t,
+                if short {
+                    format!("Showing step {}", displayed_step.unwrap_or_default())
+                } else {
+                    format!("Showing step {} · current {}", displayed_step.unwrap_or_default(), s.step)
+                },
+                Tone::Warning,
+            ),
+            (Some(s), _) if missing_frame => badge(t, format!("Step {}", s.step), Tone::Warning),
             (_, true) => badge(t, "Stepping…", Tone::Accent),
             (Some(s), false) => {
                 let sz = fmt_world_size(s.width, s.height, s.resolution);
@@ -286,12 +375,25 @@ impl FoloApp {
 
         let stage_canvas: AnyElement = if let Some(img) = frame_img {
             image_canvas(t, Some(img), (stage_w, stage_h), Vec::new(), Fit::Contain, false, false)
+        } else if missing_frame {
+            empty_state(
+                t,
+                "icons/play.svg",
+                "No image for this step",
+                if retryable {
+                    "Retry to see the current step without advancing."
+                } else {
+                    "Choose an action or reset the session."
+                },
+                Tone::Warning,
+            )
+            .into_any_element()
         } else {
             empty_state(
                 t,
                 "icons/play.svg",
                 "Ready to simulate",
-                "Click Start session to seed the world model and step frames interactively.",
+                "Start a session, then choose an action to advance one frame.",
                 Tone::Neutral,
             )
             .into_any_element()
@@ -312,26 +414,49 @@ impl FoloApp {
             .unwrap_or(WorldActionSpace::Unknown);
         let continuous_vals = self.world.continuous_values.clone();
 
+        let pad = match &action_space {
+            WorldActionSpace::Discrete { names } if content_width >= 720. => action_pad(names),
+            _ => None,
+        };
         let action_controls: AnyElement = match action_space {
             WorldActionSpace::Discrete { names } => {
                 let mut ui = self.kit(window, cx);
-                let btns: Vec<AnyElement> = names
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, name)| {
-                        let key = format!("world-act-{idx}");
-                        ui.opt(
-                            &key,
-                            name,
-                            Btn::Secondary,
-                            None,
-                            (!has_session).then_some("Start a session first").or(busy.then_some("Stepping")),
-                            move |this, _, cx| this.world_step(WorldAction::Discrete(idx as u32), cx),
+                let mut action_button = |idx: usize, label: SharedString| {
+                    ui.opt(
+                        &format!("world-act-{idx}"),
+                        label,
+                        Btn::Secondary,
+                        None,
+                        (!has_session).then_some("Start a session first").or(busy.then_some("Stepping")),
+                        move |this, _, cx| this.world_step(WorldAction::Discrete(idx as u32), cx),
+                    )
+                };
+                if let Some(slots) = pad {
+                    let mut grid = vstack(space::S_2);
+                    for row in 0..3 {
+                        let mut line = hstack(space::S_2);
+                        for col in 0..3 {
+                            let i = row * 3 + col;
+                            line =
+                                match slots[i] {
+                                    Some(idx) => line.child(
+                                        action_button(idx, PAD_ACTIONS[i].1.into())
+                                            .w(px(96.))
+                                            .h(px(if short { 36. } else { 48. })),
+                                    ),
+                                    None => line.child(w_fix(96.)),
+                                };
+                        }
+                        grid = grid.child(line);
+                    }
+                    grid.into_any_element()
+                } else {
+                    hwrap(space::S_2)
+                        .children(
+                            names.into_iter().enumerate().map(|(idx, name)| action_button(idx, name.into())),
                         )
                         .into_any_element()
-                    })
-                    .collect();
-                hwrap(space::S_2).children(btns).into_any_element()
+                }
             }
             WorldActionSpace::Continuous { dim, names, low, high } => {
                 let n = dim as usize;
@@ -373,7 +498,7 @@ impl FoloApp {
                 }
                 let step_btn = ui.opt(
                     "world-act-cont-step",
-                    "Step Action",
+                    "Step action",
                     Btn::Secondary,
                     Some("icons/play.svg"),
                     (!has_session).then_some("Start a session first").or(busy.then_some("Stepping")),
@@ -394,7 +519,7 @@ impl FoloApp {
             .kit(window, cx)
             .opt(
                 "world-rollout-btn",
-                if rollout_busy { "Comparing…" } else { "Compare Counterfactuals" },
+                if rollout_busy { "Comparing…" } else { "Compare branches" },
                 Btn::Secondary,
                 Some("icons/git-compare-arrows.svg"),
                 (!has_session)
@@ -405,18 +530,29 @@ impl FoloApp {
             )
             .into_any_element();
 
-        let stage_panel = panel_col(t)
-            .grow()
-            .child(panel_header(t, "Interactive Frame Stage").child(
-                hstack(space::S_2).children(ckpt_badge).children(stage_meta_badges).child(stage_badge),
-            ))
-            .when_some(session_err, |d, e| {
-                d.child(div().pad_xy(space::S_4, space::S_2).rule_b(t).child(sm(t.danger_text, e.message)))
-            })
-            .child(
-                div().w_full().h(px(space::S_16 * 5.)).bg(t.bg_inset).p(px(space::S_3)).child(stage_canvas),
-            )
-            .child(
+        let frame = div()
+            .h(px(if short && session_err.is_some() { (frame_height - 44.).max(188.) } else { frame_height }))
+            .bg(t.bg_inset)
+            .p(px(if short { space::S_2 } else { space::S_3 }))
+            .child(stage_canvas);
+        let stage = if pad.is_some() {
+            let title = text(ty::MD, t.text_primary).med().child("Actions");
+            let controls = if short {
+                vstack(space::S_3)
+                    .child(hstack(space::S_2).justify_between().child(title).child(compare_btn))
+                    .child(action_controls)
+            } else {
+                vstack(space::S_4)
+                    .child(title)
+                    .child(action_controls)
+                    .child(hstack(space::S_2).justify_center().child(compare_btn))
+            };
+            div()
+                .flex()
+                .child(frame.grow())
+                .child(controls.rule_l(t).p(px(if short { space::S_3 } else { space::S_5 })).justify_center())
+        } else {
+            vstack(0.).child(frame.w_full()).child(
                 div().rule_t(t).pad_xy(space::S_4, space::S_3).child(
                     vstack(space::S_2)
                         .child(
@@ -427,15 +563,42 @@ impl FoloApp {
                         )
                         .child(action_controls),
                 ),
-            );
+            )
+        };
+        let stage_panel = panel_col(t)
+            .grow()
+            .child(
+                panel_header(t, frame_title).child(
+                    hstack(space::S_2)
+                        .children(live_readout)
+                        .children(ckpt_badge)
+                        .children(stage_meta_badges)
+                        .child(stage_badge),
+                ),
+            )
+            .when_some(session_err, |d, e| {
+                let message = if needs_frame && !retryable {
+                    "This step has no frame URL. Choose an action or reset the session.".into()
+                } else {
+                    e.message
+                };
+                d.child(
+                    hstack(space::S_3)
+                        .pad_xy(space::S_4, space::S_2)
+                        .rule_b(t)
+                        .child(sm(t.danger_text, message).grow().wrap())
+                        .children(retry),
+                )
+            })
+            .child(stage);
 
         // Counterfactual comparison panel (non-mutating branches)
         let rollout_panel = self.world_rollout_panel(t);
 
         vstack(space::S_4)
             .child(controls_panel)
-            .child(kpi_strip)
             .child(stage_panel)
+            .child(kpi_strip)
             .children(rollout_panel)
             .into_any_element()
     }
@@ -444,7 +607,7 @@ impl FoloApp {
         if let Some(err) = &self.world.rollout_error {
             return Some(
                 panel_col(t)
-                    .child(panel_header(t, "Counterfactual Branches"))
+                    .child(panel_header(t, "Counterfactual branches"))
                     .child(div().p(px(space::S_4)).child(sm(t.danger_text, err.message.clone())))
                     .into_any_element(),
             );
@@ -460,7 +623,8 @@ impl FoloApp {
                     .map_or((64.0, 64.0), |f| (f.width.max(1) as f32, f.height.max(1) as f32));
                 let preview =
                     image_canvas(t, br.decoded.clone(), (bw, bh), Vec::new(), Fit::Contain, false, false);
-                let rew = br.cumulative_reward.map_or_else(|| "–".into(), |r| format!("{r:+.2} rew"));
+                let rew =
+                    br.cumulative_reward.map_or_else(|| "Reward —".into(), |r| format!("Reward {r:+.2}"));
                 let done_badge = if br.any_done {
                     badge(t, "Terminal", Tone::Warning)
                 } else {
@@ -498,12 +662,33 @@ impl FoloApp {
 
         Some(
             panel_col(t)
-                .child(panel_header(t, "Counterfactual Branching Rollouts").child(sm_tnum(
+                .child(panel_header(t, "Counterfactual branches").child(sm_tnum(
                     t.text_tertiary,
-                    format!("Non-mutating preview from step {} · {:.1} ms", view.start_step, view.latency_ms),
+                    format!("From step {} · {:.1} ms", view.start_step, view.latency_ms),
                 )))
                 .child(row(space::S_3).p(px(space::S_4)).children(cards))
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::action_pad;
+
+    #[test]
+    fn controller_keeps_original_action_ids_and_never_hides_an_action() {
+        let mut names = ["right", "up", "noop", "left", "down"].map(String::from).to_vec();
+        assert_eq!(
+            action_pad(&names),
+            Some([None, Some(1), None, Some(3), Some(2), Some(0), None, Some(4), None])
+        );
+        names.extend(["up_left", "down_left", "up_right", "down_right"].map(String::from));
+        assert_eq!(action_pad(&names), Some([5, 1, 7, 3, 2, 0, 6, 4, 8].map(Some)));
+        names.push("fire".into());
+        assert_eq!(action_pad(&names), None);
+        names[9] = "up".into();
+        assert_eq!(action_pad(&names), None);
+        assert_eq!(action_pad(&names[..3]), None);
     }
 }

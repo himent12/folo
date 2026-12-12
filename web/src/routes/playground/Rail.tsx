@@ -4,10 +4,11 @@
  * (`RailThresholds`, `SecondarySliders`, `MoreBody`), `DisplayToggles`, and `Swatch`.
  */
 import ArrowLeftRight from '$icons/arrow-left-right';
+import ArrowUp from '$icons/arrow-up';
 import ArrowUpRight from '$icons/arrow-up-right';
 import Check from '$icons/check';
 import ChevronRight from '$icons/chevron-right';
-import { bindable, computed, css, type Signal } from 'fw';
+import { bindable, computed, css, signal, type Signal } from 'fw';
 import type { Model, Prediction } from '$lib/api/types';
 import { ms } from '$lib/format';
 import { href } from '$lib/router';
@@ -27,6 +28,8 @@ export const CONF_HINT = 'Hide boxes scored below this.';
 const IOU_HINT = 'Suppress same-class overlaps above this.', MAX_HINT = 'Keep at most this many boxes.';
 const round = (v: number) => String(Math.round(v));
 const VIEW_MODES: { value: CompareViewMode; label: string }[] = [{ value: 'side-by-side', label: 'Side by side' }, { value: 'split', label: 'Split' }];
+
+const STACKED_MODES = VIEW_MODES.map((m) => m.value === 'side-by-side' ? { ...m, label: 'Stacked' } : m);
 
 export function Swatch(props: { color: string }) {
   return <span class="sw" style:background={props.color} aria-hidden="true"></span>;
@@ -125,12 +128,15 @@ function CompareSide(p: {
 }
 
 export function ModelPickers(props: {
-  compare: boolean; inRail: boolean; ranked: Model[]; choices: ModelChoice<Model>[];
+  compare: boolean; inRail: boolean; phone?: boolean; compact?: boolean; ranked: Model[]; choices: ModelChoice<Model>[];
   modelAId: string | null; modelBId: string | null; modelA: Model | null; modelB: Model | null;
   metaA: string | null; metaB: string | null; chooseModelA: (id: string) => void; chooseModelB: (id: string) => void;
   swapModels: () => void; runOnA: Signal<RunOn>; runOnB: Signal<RunOn>; compareView: Signal<CompareViewMode>;
   webgpu: boolean; browserOff: string | null; runOnNote: string | null;
 }) {
+  const expanded = signal(false);
+  const compact = computed(() => !!props.compact && !!props.modelA && !!props.modelB);
+  const layout = () => <Segmented label="Compare layout" size="sm" bind:value={props.compareView} options={props.phone ? STACKED_MODES : VIEW_MODES} />;
   const options = computed(() => props.choices.map((c) => ({ value: c.model.id, label: c.label, group: c.group, short: c.short })));
   const backendOptions = computed(() => [
     { value: 'server' as const, label: 'Server' },
@@ -141,15 +147,23 @@ export function ModelPickers(props: {
   return (
     <>
       {props.compare ? (
-        <div class={props.inRail ? 'ab-rail' : 'ab-tools'}>
-          <div class="ab-sides">
+        <div class={props.inRail ? 'ab-rail' : 'ab-tools'} class:compact={compact.get()}>
+          {compact.get() ? (
+            <div class="ab-view">
+              <Button variant="ghost" aria-expanded={expanded.get()} aria-controls="compare-models" iconRight={ChevronRight} onclick={() => expanded.set((v) => !v)}>Models</Button>
+              {layout()}
+            </div>
+          ) : null}
+          <div id="compare-models" class="ab-sides" hidden={compact.get() && !expanded.get()}>
             <CompareSide badge="A" label="Model A" id={props.modelAId} model={props.modelA} meta={props.metaA} options={options.get()} backendOptions={backendOptions.get()} choose={props.chooseModelA} runOn={props.runOnA} browserOff={props.browserOff} swapDisabled={props.modelAId === props.modelBId && props.runOnA.get() === props.runOnB.get()} swapModels={props.swapModels} />
             <CompareSide badge="B" label="Model B" id={props.modelBId} model={props.modelB} meta={props.metaB} options={options.get()} backendOptions={backendOptions.get()} choose={props.chooseModelB} runOn={props.runOnB} browserOff={props.browserOff} />
           </div>
-          <div class="ab-view" role="group" aria-label="Compare layout">
-            <span class="ab-label">Layout</span>
-            <Segmented label="Compare layout" size="sm" bind:value={props.compareView} options={VIEW_MODES} />
-          </div>
+          {compact.get() ? null : (
+            <div class="ab-view">
+              <span class="ab-label">Layout</span>
+              {layout()}
+            </div>
+          )}
         </div>
       ) : (
         <div class={props.inRail ? 'pg-rail' : 'pg-tools'}>
@@ -179,12 +193,13 @@ export function ModelPickers(props: {
 }
 
 export default function Rail(props: {
+  inspecting?: { model: string; side: string | null; conf: number; perClass: boolean } | null;
   pickers: () => JSX.Element; inferenceOptions?: (() => JSX.Element) | null; thresholds: () => JSX.Element;
   resetButton: () => JSX.Element; toggles: (() => JSX.Element) | null; compareSummary?: (() => JSX.Element) | null;
   detections: () => JSX.Element; timing: () => JSX.Element; where: string | null;
 }) {
   return (
-    <aside class="rail" aria-label="Model and results">
+    <aside class="rail" class:inspecting={!!props.inspecting} aria-label="Model and results" data-scrolls>
       <section class="sec" aria-label="Model">{props.pickers}</section>
       {props.inferenceOptions ? <section class="sec inf" aria-label="Inference options">{props.inferenceOptions}</section> : null}
       <section class="sec" aria-labelledby="pg-thresholds">
@@ -197,6 +212,21 @@ export default function Rail(props: {
           <div class="sec-head"><h2 id="pg-compare-summary">A/B Summary</h2></div>
           {props.compareSummary}
         </section>
+      ) : null}
+      {props.inspecting ? (
+        <button class="inspect-bar num" type="button" title="Back to model settings"
+          onclick={(e) => {
+            const rail = e.currentTarget.closest('aside')!;
+            rail.scrollTop = 0;
+            const fields = rail.querySelectorAll<HTMLSelectElement>('section:first-child select');
+            (fields[props.inspecting?.side === 'B' ? 1 : 0] ?? fields[0])?.focus({ preventScroll: true });
+          }}>
+          {props.inspecting.side ? <b>{props.inspecting.side}</b> : null}
+          <span class="truncate">{props.inspecting.model}</span>
+          <span class="conf">{props.inspecting.perClass ? 'Per class' : 'Conf ≥ ' + formatConfThreshold(props.inspecting.conf)}</span>
+          <ArrowUp size={14} aria-hidden="true" />
+          <span class="sr-only">Back to model settings</span>
+        </button>
       ) : null}
       <section class="sec det">{props.detections}</section>
       <section class="sec" aria-labelledby="pg-timing">
@@ -299,6 +329,7 @@ css`
   .pick-label { color: var(--text-tertiary); font-size: var(--type-sm-size); }
   .runon-seg { display: flex; }
   .ab-sides { display: grid; gap: var(--space-3); }
+  .ab-sides[hidden] { display: none; }
   .ab-side { display: grid; gap: var(--space-1); min-width: 0; }
   .ab-head { display: flex; align-items: center; gap: var(--space-2); min-height: 24px; }
   .ab-tag {
@@ -315,8 +346,15 @@ css`
   .ab-tools .ab-sides { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }
   .rail {
     display: flex; flex-direction: column; max-height: var(--fit-h); overflow-y: auto; overscroll-behavior: contain;
+    scroll-padding-block: var(--space-4); --control-md: var(--control-lg);
     background: var(--bg-panel); border: 1px solid var(--line-panel); border-radius: var(--radius-lg);
   }
+  .rail.inspecting { scroll-padding-top: 48px; }
+  .inspect-bar { position: sticky; top: 0; z-index: 3; flex: none; display: flex; align-items: center; gap: var(--space-2); width: 100%; min-height: 36px; padding: var(--space-1) var(--space-4); background: var(--bg-raised); border-block: 1px solid var(--line-subtle); color: var(--text-primary); font-size: var(--type-sm-size); font-weight: var(--weight-medium); }
+  .inspect-bar:focus-visible { outline-offset: -2px; }
+  .inspect-bar .conf { margin-left: auto; color: var(--text-secondary); white-space: nowrap; font-weight: var(--weight-regular); }
+  .inspect-bar:hover .conf { color: var(--text-primary); }
+  @media (pointer: coarse) { .inspect-bar { min-height: 44px; } }
   .sec { padding: var(--space-4); }
   .sec + .sec { border-top: 1px solid var(--line-subtle); }
   .sec.det { padding: 0 0 var(--space-4); }
@@ -359,10 +397,15 @@ css`
     .pg-tools .model-pick { flex: none; }
     .pg-tools .runon { justify-content: space-between; }
     .ab-tools { padding: var(--space-3); }
+    .ab-tools.compact { padding: var(--space-1) var(--space-2); }
+    .ab-tools.compact .ab-view { padding-top: 0; border: 0; }
+    .ab-tools.compact .ab-sides { padding: 0 var(--space-1) var(--space-2); }
+    .ab-view :global(.btn) { min-height: 44px; }
+    .ab-view :global(.btn[aria-expanded='true'] svg) { transform: rotate(90deg); }
     .ab-tools .ab-sides { grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
     .aside.tucked { display: none; }
   }
   @media (pointer: coarse) {
-    :global(.more-toggles) .tog { height: 44px; }
+    .ab-swap :global(.btn), :global(.more-toggles) .tog { min-height: 44px; }
   }
 `;

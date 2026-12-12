@@ -9,13 +9,13 @@ import ConfusionMatrix, { type ConfusionMatrixApi } from '$lib/charts/ConfusionM
 import { sharePct } from '$lib/charts/confusionInk';
 import { classInk } from '$lib/design/classInk';
 import { matrixCounted, matrixVsPr, type EvalSource } from '$lib/evaluated';
-import { atBestF1, num } from '$lib/format';
+import { num } from '$lib/format';
 import Button from '$lib/ui/Button';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
 import Skeleton from '$lib/ui/Skeleton';
 import type { ModelSection } from '../Model';
-import { cmIndex, rankConfusions, type ConfusionEntry } from './helpers';
+import { cmIndex, prContext, rankConfusions, type ConfusionEntry } from './helpers';
 
 export interface ConfusionPanelProps {
   m: Model;
@@ -33,15 +33,27 @@ export default function ConfusionPanel(props: ConfusionPanelProps) {
   const section = bindable(props, 'section');
   const phone = () => props.phone.current;
   const matrixLine = computed(() => (props.ev ? matrixCounted(props.source, props.ev.images, props.ev.matrixAt) : ''));
-  const matrixHow = computed(() => (props.ev ? matrixVsPr(props.ev.matrixAt, atBestF1(props.ev.bestF1Conf)) : ''));
+  const matrixHow = computed(() => (props.ev ? matrixVsPr(props.ev.matrixAt, prContext(props.ev, false)) : ''));
   const matrixAtMeta = computed(() => (props.ev?.matrixAt ? `conf ${props.ev.matrixAt.conf.toFixed(2)} · IoU ${props.ev.matrixAt.iou.toFixed(2)}` : null));
 
+  const fromRank = signal<ConfusionEntry | null>(null);
   const cm = computed(() => {
     const { m, ev } = props;
     if (!m || !ev) return null;
-    if (m.classes.length <= CM_MAX) return { classes: m.classes, ids: undefined as number[] | undefined, matrix: ev.confusion, partial: false };
-    const keep = [...ev.perClass].sort((a, b) => b.instances - a.instances).slice(0, CM_MAX).map((c) => c.class).sort((a, b) => a - b);
-    return { classes: [...keep.map((i) => m.classes[i] ?? `class ${i}`), 'Other'], ids: [...keep, -1] as number[] | undefined, matrix: reduceConfusion(ev.confusion, keep), partial: true };
+    const full = { classes: m.classes, ids: undefined as number[] | undefined, matrix: ev.confusion, partial: false, groupedCorrect: undefined };
+    if (m.classes.length <= CM_MAX) return full;
+    const common = [...ev.perClass].sort((a, b) => b.instances - a.instances).slice(0, CM_MAX).map((c) => c.class).sort((a, b) => a - b);
+    // Reveal the exact ranked pair, even for rare classes. Put the pair
+    // first on phones and keep the common columns stable on wider screens.
+    const e = fromRank.get();
+    const pair = e ? (e.kind === 'missed' ? [e.r] : [e.r, e.c]) : [];
+    const keep = [...new Set(phone() ? [...pair, ...common] : [...common, ...pair])];
+    if (keep.length === m.classes.length) return full;
+    // The collapsed diagonal also counts confusions between two omitted
+    // classes. Only the original diagonal represents correct classifications.
+    const groupedCorrect = m.classes.reduce((sum, _, i) =>
+      sum + (keep.includes(i) ? 0 : ev.confusion[i]?.[i] ?? 0), 0);
+    return { classes: [...keep.map((i) => m.classes[i] ?? `class ${i}`), 'Other'], ids: [...keep, -1], matrix: reduceConfusion(ev.confusion, keep), partial: true, groupedCorrect };
   });
 
   const missed = computed(() => {
@@ -77,14 +89,27 @@ export default function ConfusionPanel(props: ConfusionPanelProps) {
     return r === null || c === null ? null : { r, c };
   }
 
-  const focusBack = () => document.querySelector<HTMLElement>('#cm .to-list')?.focus({ preventScroll: true });
-  async function reveal(at: { r: number; c: number } | null) {
-    if (phone() && (section.get() !== 'confusion' || !cmExplore.get())) { section.set('confusion'); cmExplore.set(true); await tick(); }
-    if (at) matrixView?.reveal(at.r, at.c);
-    else focusBack();
+  async function openMatrix(entry: ConfusionEntry | null) {
+    fromRank.set(entry);
+    section.set('confusion');
+    if (phone()) cmExplore.set(true);
+    await tick();
+    const panel = document.getElementById('cm');
+    if (phone()) panel?.scrollIntoView({ block: 'start' });
+    const at = entry && cellOf(entry);
+    if (at) matrixView?.reveal(at.r, at.c, phone() ? 'nearest' : 'center');
+    else panel?.querySelector<HTMLElement>('.to-list')?.focus({ preventScroll: true });
   }
-  const openMatrix = async () => { cmExplore.set(true); await tick(); focusBack(); };
-  const closeMatrix = async () => { cmExplore.set(false); await tick(); document.querySelector<HTMLElement>('#cm .explore')?.focus({ preventScroll: true }); };
+  async function closeMatrix() {
+    const entry = fromRank.peek();
+    fromRank.set(null);
+    cmExplore.set(false);
+    await tick();
+    const origin = entry && document.querySelector<HTMLElement>(`#cm [data-rank="${entry.r}-${entry.c}"]`);
+    const target = origin ?? document.querySelector<HTMLElement>('#cm .explore');
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: 'center' });
+  }
 
   const values = signal<'share' | 'count'>('share');
   const valuesSwitch = () => <Segmented size="sm" label="Cell values" bind:value={values} options={[{ value: 'share', label: 'Row %' }, { value: 'count', label: 'Counts' }]} />;
@@ -100,7 +125,7 @@ export default function ConfusionPanel(props: ConfusionPanelProps) {
           ? 'largest share of a class first'
           : [
               cm.get()?.partial
-                ? (phone() ? `top ${CM_MAX} + Other` : `${CM_MAX} most common classes + Other + background`)
+                ? (phone() ? `${c().classes.length - 1} classes + Other` : `${c().classes.length - 1} classes + Other + background`)
                 : phone() ? null : values.get() === 'count' ? 'objects per true class' : 'share of each true class',
               matrixAtMeta.get(),
             ].filter(Boolean).join(' · ') || undefined
@@ -126,7 +151,7 @@ export default function ConfusionPanel(props: ConfusionPanelProps) {
                   <For each={g().rows} key={(e) => `${e.r}-${e.c}`}>
                     {(e) => (
                       <li>
-                        <button type="button" class="rk" onclick={() => reveal(cellOf(e()))}>
+                        <button type="button" class="rk" data-rank={`${e().r}-${e().c}`} onclick={() => openMatrix(e())}>
                           <span class="rk-what">
                             <span class="sw" style:background={classInk(e().r)} aria-hidden="true"></span>
                             {e().kind === 'missed' ? <><b>{name(e().r)}</b> missed</> : <><b>{name(e().r)}</b> → <b>{name(e().c)}</b></>}
@@ -143,13 +168,13 @@ export default function ConfusionPanel(props: ConfusionPanelProps) {
           </For>
           <div class="rank-foot">
             <p>{missed.get() ? <><span class="num">{sharePct(missed.get()!.v) || '0'}%</span> of all objects missed overall. </> : null}{matrixLine.get()}</p>
-            <Button class="explore" onclick={openMatrix}>Explore the matrix</Button>
+            <Button class="explore" onclick={() => openMatrix(null)}>Explore the matrix</Button>
           </div>
         </>
       ) : cm.get() ? (
         <div class="cm-layout" class:few={c().classes.length < 5}>
           <div class="cm-main">
-            <ConfusionMatrix expose={(api) => (matrixView = api)} classes={c().classes} classIds={c().ids} matrix={c().matrix} label={`Confusion matrix of ${props.m.name}`} minCell={32} maxCell={48} values={phone() ? 'share' : values.get()} scale />
+            <ConfusionMatrix expose={(api) => (matrixView = api)} classes={c().classes} classIds={c().ids} groupedCorrect={c().groupedCorrect} matrix={c().matrix} label={`Confusion matrix of ${props.m.name}`} minCell={32} maxCell={48} values={phone() ? 'share' : values.get()} scale />
           </div>
           <div class="cm-rail">
             <div class="rail-in">
@@ -160,28 +185,24 @@ export default function ConfusionPanel(props: ConfusionPanelProps) {
                       <h3 class="rl-h" id={`cm-rl-${g().kind}`}>{g().title}</h3>
                       <ol>
                         <For each={g().rows} key={(e) => `${e.r}-${e.c}`}>
-                          {(e) => {
-                            const at = () => cellOf(e());
-                            return (
-                              <li>
-                                <button
-                                  type="button"
-                                  class="rl-row"
-                                  disabled={!at()}
-                                  title={at() ? 'Show in the matrix' : undefined}
-                                  aria-label={`${e().kind === 'missed' ? `${name(e().r)} missed` : `${name(e().r)} taken for ${name(e().c)}`}: ${num(e().count)} of ${num(e().total)}, ${sharePct(e().v)}%${at() ? '. Show in the matrix' : ''}`}
-                                  onclick={() => reveal(at())}
-                                >
-                                  <span class="rl-what">
-                                    <span class="sw" style:background={classInk(e().r)} aria-hidden="true"></span>
-                                    {e().kind === 'missed' ? <b class="truncate">{name(e().r)}</b> : <span class="truncate"><b>{name(e().r)}</b> → <b>{name(e().c)}</b></span>}
-                                  </span>
-                                  <span class="rl-n num">{num(e().count)} of {num(e().total)}</span>
-                                  <span class="rl-pct num">{sharePct(e().v)}%</span>
-                                </button>
-                              </li>
-                            );
-                          }}
+                          {(e) => (
+                            <li>
+                              <button
+                                type="button"
+                                class="rl-row"
+                                title="Show in the matrix"
+                                aria-label={`${e().kind === 'missed' ? name(e().r) : `${name(e().r)} → ${name(e().c)}`} ${num(e().count)} of ${num(e().total)} ${sharePct(e().v)}% ${e().kind === 'missed' ? 'missed' : 'misclassified'}. Show in the matrix`}
+                                onclick={() => openMatrix(e())}
+                              >
+                                <span class="rl-what">
+                                  <span class="sw" style:background={classInk(e().r)} aria-hidden="true"></span>
+                                  {e().kind === 'missed' ? <b class="truncate">{name(e().r)}</b> : <span class="truncate"><b>{name(e().r)}</b> → <b>{name(e().c)}</b></span>}
+                                </span>{' '}
+                                <span class="rl-n num">{num(e().count)} of {num(e().total)}</span>{' '}
+                                <span class="rl-pct num">{sharePct(e().v)}%</span>
+                              </button>
+                            </li>
+                          )}
                         </For>
                       </ol>
                     </section>
@@ -190,14 +211,14 @@ export default function ConfusionPanel(props: ConfusionPanelProps) {
               ) : null}
               <div class="cm-notes">
                 {missed.get() && !phone() ? <p><span class="num strong">{sharePct(missed.get()!.v) || '0'}%</span> of all objects missed overall.</p> : null}
-                <p>{matrixLine.get()} Each row is one true class, split by what the model predicted for its objects. The diagonal is right; the background column is objects it missed.</p>
+                <p>{matrixLine.get()} Each row shows how the model classified those objects. The background column counts misses. The background row counts false detections.</p>
+                <p>For named classes, the diagonal counts correct predictions.{c().partial ? ' Other → Other also counts mistakes between classes grouped under Other.' : ''}</p>
                 <details class="how">
                   <summary><ChevronDown size={14} aria-hidden="true" />How the shares are computed</summary>
                   <div class="how-body">
                     <p>{matrixHow.get()}</p>
                     <p>Each row sums to 100% of that class's ground-truth boxes, in whole percentages ("{'<'}1" under half a percent). A cell too small for its number shows a dot instead; hover, tap or focus any cell for its count. An empty cell had no objects at all.</p>
-                    <p>The background row splits the false detections (boxes on no object) by the class they were given.</p>
-                    {c().partial ? <p>The {CM_MAX} classes with the most ground-truth boxes are shown by name; the other {props.m.classes.length - CM_MAX} are folded into Other.</p> : null}
+                    {c().partial ? <p>The matrix names the {CM_MAX} most common classes{fromRank.get() ? ' and the classes in your selection' : ''}. Other combines the remaining {props.m.classes.length - c().classes.length + 1} classes.</p> : null}
                   </div>
                 </details>
               </div>
@@ -241,8 +262,7 @@ css`
   }
   .rl-h { display: flex; align-items: center; height: 28px; font-size: var(--type-sm-size); font-weight: var(--weight-medium); color: var(--text-secondary); border-bottom: 1px solid var(--line-subtle); }
   .rl-row { display: grid; grid-template-columns: minmax(0, 1fr) auto 40px; align-items: center; gap: var(--space-3); width: calc(100% + var(--space-4)); height: 32px; margin: 0 calc(var(--space-2) * -1); padding: 0 var(--space-2); border-radius: var(--radius-sm); font-size: var(--type-sm-size); text-align: left; color: var(--text-secondary); }
-  .rl-row:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-primary); }
-  .rl-row:disabled { cursor: default; }
+  .rl-row:hover { background: var(--bg-hover); color: var(--text-primary); }
   .rl-what { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
   .rl-n, .none { color: var(--text-tertiary); }
   .rl-pct { text-align: right; color: var(--text-primary); font-weight: var(--weight-medium); }

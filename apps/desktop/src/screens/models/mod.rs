@@ -35,6 +35,30 @@ use crate::store::Store;
 use crate::theme::{Theme, radius, ty};
 use crate::ui::{StyledExt, Tone, badge, panel, text};
 
+/// Use the same operating point for the chart caption and Playground handoff.
+/// A sweep with no correct predictions can report a cutoff of one, tied at zero F1.
+pub(crate) fn recommended_conf(m: &Model, ev: Option<&ModelEval>) -> Option<f32> {
+    if let Some(ev) = ev {
+        if !ev.per_class.iter().any(|c| c.precision > 0. && c.recall > 0.) {
+            return None;
+        }
+        if let Some(conf) = ev.best_f1_conf {
+            return (0.0..=1.0).contains(&conf).then_some(conf);
+        }
+    }
+    detail::run_metrics(m)
+        .and_then(|mm| crate::ui::operating_conf(mm.best_f1_conf, mm.precision, mm.recall))
+        .filter(|c| (0.0..=1.0).contains(c))
+}
+
+/// A calibration must have measured a useful point before we offer it for inference.
+pub(crate) fn useful_calibration(cal: &folo_vision::ThresholdCalibration) -> bool {
+    (0.0..=1.0).contains(&cal.global.best_conf)
+        && (0.0..=1.0).contains(&cal.global.best_f1)
+        && cal.global.best_f1 > 0.
+        && crate::screens::playground::calibrated_classes(cal).next().is_some()
+}
+
 /// Concise zero-wrapper layout/border shorthands over `folo_ui::Styled`.
 pub(super) trait ModelDivExt: Styled {
     fn pad_xy(self, x: f32, y: f32) -> Self {

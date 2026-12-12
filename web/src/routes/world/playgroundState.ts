@@ -121,11 +121,22 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
   const busy = signal<boolean>(false);
   const error = signal<unknown>(null);
 
+  function clearRollout() {
+    frame.set({ url: null, rgba: null, realRgba: null, width: 64, height: 64 });
+    stepCount.set(0);
+    lastReward.set(null);
+    lastDone.set(null);
+    lastLatencyMs.set(null);
+    latencyHistory.set([]);
+    rewardHistory.set([]);
+  }
+
   // Counterfactual branching
   const cfSelected = signal<string[]>([]);
   const cfHorizon = signal<number>(4);
   const cfRunning = signal<boolean>(false);
   const cfBranches = signal<CounterfactualBranchView[]>([]);
+  const cfOrigin = signal(0);
   const cfLatencyMs = signal<number | null>(null);
   const cfError = signal<unknown>(null);
 
@@ -201,7 +212,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
   const browserDisabledReason = computed<string | null>(() => {
     if (runTarget.get()) return 'Mid-run checkpoint sessions run on the server.';
     if (model.get()?.latent_space) return 'Latent-space models run on the server.';
-    if (hub.mode === 'mock') return 'In-browser FoloWorld needs a live server with .folo weights.';
+    if (hub.mode === 'mock') return 'Browser inference requires model weights from a live server.';
     if (wasmWorldReady.get() === false) return 'folo-wasm is not built in public/folo-wasm/. Run scripts/build-wasm.sh (or build-wasm.ps1).';
     return null;
   });
@@ -435,6 +446,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
     if (!init) return;
     const seq = ++sessionSeq;
     const api = hub.api;
+    clearRollout();
     busy.set(true);
     error.set(null);
     cfRunning.set(false);
@@ -487,11 +499,6 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
         browserInfo.set(null);
         frame.set({ url, rgba: null, realRgba: null, width: created.frame.width, height: created.frame.height });
         stepCount.set(created.step);
-        lastReward.set(null);
-        lastDone.set(null);
-        lastLatencyMs.set(null);
-        latencyHistory.set([]);
-        rewardHistory.set([]);
       } else {
         await closeServerSession();
         if (!alive || seq !== sessionSeq) return;
@@ -517,12 +524,6 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
           width: browser.width ?? fallbackW,
           height: browser.height ?? fallbackH,
         });
-        stepCount.set(0);
-        lastReward.set(null);
-        lastDone.set(null);
-        lastLatencyMs.set(null);
-        latencyHistory.set([]);
-        rewardHistory.set([]);
       }
     } catch (e) {
       if (alive && seq === sessionSeq) error.set(e);
@@ -545,7 +546,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
         cfRunning.set(false);
         browser.dispose();
         browserInfo.set(null);
-        frame.set({ url: null, rgba: null, realRgba: null, width: 64, height: 64 });
+        clearRollout();
         void closeServerSession();
       });
       return;
@@ -576,16 +577,12 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
       try {
         const next = await api.resetWorldSession(s.id, { init, seed: seed.peek(), format: 'url' });
         if (!alive || seq !== sessionSeq) return;
+        clearRollout();
+        session.set(next);
+        stepCount.set(next.step);
         const url = next.frame.url ? await api.worldFrameUrl(next.frame.url) : null;
         if (!alive || seq !== sessionSeq) return;
-        session.set(next);
         frame.set({ url, rgba: null, realRgba: null, width: next.frame.width, height: next.frame.height });
-        stepCount.set(next.step);
-        lastReward.set(null);
-        lastDone.set(null);
-        lastLatencyMs.set(null);
-        latencyHistory.set([]);
-        rewardHistory.set([]);
       } catch (e) {
         if (alive && seq === sessionSeq) error.set(e);
       } finally {
@@ -666,6 +663,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
     const seq = sessionSeq;
     const api = sessionApi ?? hub.api;
 
+    const origin = stepCount.peek();
     cfRunning.set(true);
     cfError.set(null);
     try {
@@ -698,6 +696,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
         }
         if (!alive || seq !== sessionSeq) return;
         cfBranches.set(views);
+        cfOrigin.set(res.start_step);
         cfLatencyMs.set(res.latency_ms);
       } else {
         const res = await browser.rollout(branches, { solver: solver.peek(), denoiseSteps: denoiseSteps.peek() });
@@ -714,6 +713,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
             anyDone: b.dones.some((d) => d === true),
           };
         }));
+        cfOrigin.set(origin);
         cfLatencyMs.set(res.latencyMs);
       }
     } catch (e) {
@@ -739,7 +739,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
     frame, stepCount, lastReward, lastDone, lastLatencyMs, fps, latencyHistory, rewardHistory,
     continuousValues, busy, error,
     browserDisabledReason, webgpuDisabledReason, cpuDisabledReason,
-    counterfactualChoices, cfSelected, cfHorizon, cfRunning, cfBranches, cfLatencyMs, cfError,
+    counterfactualChoices, cfSelected, cfHorizon, cfRunning, cfBranches, cfOrigin, cfLatencyMs, cfError,
     startSession, reset, step, toggleCounterfactual, runCounterfactuals,
   };
 }

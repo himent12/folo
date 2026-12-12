@@ -1,6 +1,6 @@
 // Pure chart geometry, domains, leaderboard ranking/selection, interval scales, comparison alignment, and heat ramp.
-import type { BenchCalibration, BenchConditionResult, BenchEntry, BenchGeneration, BenchLabelPoint, BenchResult } from '$lib/api/types';
-import { rankEntries } from '$lib/bench/rules';
+import type { BenchAxis, BenchCalibration, BenchConditionResult, BenchEntry, BenchGeneration, BenchLabelPoint, BenchResult } from '$lib/api/types';
+import { AXES, rankEntries } from '$lib/bench/rules';
 import { unitDomain, unitFitDomain, type Fit } from '$lib/charts/domain';
 import type { XYPoint } from '$lib/charts/xy';
 
@@ -12,6 +12,9 @@ export const RELIABILITY_X: [number, number] = [0.1, 1];
 export const SLOTS = [1, 2, 3, 4] as const;
 export const SLOT_PATTERN = [undefined, undefined, 'dash', 'dot'] as const;
 
+/** One theme color per score axis across the board, the points breakdown and its total. */
+export const axisColor = (axis: BenchAxis) => `var(--chart-${AXES.indexOf(axis) + 1})`;
+
 export const COMPARE_MIN = 2;
 export const COMPARE_MAX = 4;
 export const COMPARE_CAP_TIP = `Compare up to ${COMPARE_MAX} entries`;
@@ -19,10 +22,27 @@ export const FOCUS = 0.1;
 export const TICK_GAP = 36;
 export const LOST_FULL = 0.6;
 const STEPS = [0.05, 0.1, 0.2, 0.25, 0.5, 1];
-const RAMP = { dark: { from: 0.1, end: 0.9, flip: 0.5 }, light: { from: 0.07, end: 0.9, flip: 0.52 } } as const;
+const RAMP = { dark: { from: 0.1, end: 0.9 }, light: { from: 0.07, end: 0.9 } } as const;
 
 export const finished = (e: BenchEntry) => e.status === 'done' && !!e.score;
 export const stale = (e: Pick<BenchEntry, 'fingerprint'>, fingerprint: string) => !!e.fingerprint && e.fingerprint !== fingerprint;
+/** Stack neighbouring marks vertically without changing the x position that encodes their value. */
+export function dotOffsets(domain: [number, number], values: (number | null)[], width: number) {
+  const y = values.map(() => 0);
+  if (!width) return y;
+  const points = values.flatMap((v, i) => v === null ? [] : [{ x: along(domain, v) * width, i }])
+    .sort((a, b) => a.x - b.x);
+  for (let start = 0; start < points.length;) {
+    let end = start + 1;
+    while (end < points.length && points[end]!.x - points[end - 1]!.x < 12) end++;
+    // Keep the same vertical order as the key even when two entries trade places.
+    const cluster = points.slice(start, end).sort((a, b) => a.i - b.i);
+    cluster.forEach(({ i }, j) => { y[i] = (j - (cluster.length - 1) / 2) * 12; });
+    start = end;
+  }
+  return y;
+}
+
 export const along = (domain: readonly [number, number], v: number) =>
   domain[1] > domain[0] ? Math.max(0, Math.min(1, (v - domain[0]) / (domain[1] - domain[0]))) : 0.5;
 export const overlaps = (x: readonly [number, number], y: readonly [number, number]) => {
@@ -36,7 +56,6 @@ export function heatShare(kept: number, theme: 'dark' | 'light'): number {
   const r = RAMP[theme];
   return r.from + Math.min(1, lost / LOST_FULL) * (r.end - r.from);
 }
-export const heatLabelHigh = (kept: number, theme: 'dark' | 'light') => heatShare(kept, theme) > RAMP[theme].flip;
 
 // ---------- leaderboard ranking, selection & interval scale ----------
 

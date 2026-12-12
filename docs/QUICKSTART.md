@@ -230,20 +230,39 @@ folo serve                      # http://127.0.0.1:7878
 
 - **Data dir.** `folo serve` keeps its datasets, runs, models and exports in the data dir: `--data-dir`, or
   `FOLO_DATA_DIR`, default `$FOLO_HOME` or `~/.folo`.
-- **In Studio.** Register a dataset folder, or generate a synthetic one. Start a run and follow it live, with
-  metrics, validation samples, per-class mAP and logs.
+- **First run.** On an empty Overview, choose **Add dataset** for a YOLO or COCO folder, or **Generate sample set**
+  for labeled shapes. The bolt, nut and washer illustrate how boxes work. Switch **Show boxes** off to see the
+  original image. Studio and Desktop both keep this example local and separate from your training data.
+- **Train and inspect.** Open a dataset and choose **Train on this dataset**. Follow validation scores on Overview.
+  **So far** focuses on measured epochs. **All** shows the planned run. Open the run for validation samples,
+  per-class mAP and logs, then try a saved model on a new image in the Playground.
+- **Inspect an image.** In the Playground, use **Replace** beside the image to switch inputs. Open **Export**
+  on a phone to save an annotated PNG or the detections as JSON. In **Compare A/B**, open **Models** to
+  change either model or its compute location. After zooming in, focus the image and use the arrow keys to
+  pan. Hold **Shift** for larger steps or press **Home** to centre the view. The two images move together.
+  On phones, choose **Stacked** to see both images or **Split** to slide between them. Focus the split
+  handle to adjust how much of the image each model covers. A and B count detections at the current
+  settings. An extra detection might be a false positive, so check the boxes before choosing a model.
+- **World Models.** With an empty workspace, open **World Models** in Studio and choose **Generate dataset**.
+  Once a dataset is available, choose **New world run**. With a model ready, click or tab to the live frame in
+  **Playground** to use the action keys. Press **Escape** to return focus to **Keyboard controls**.
+  If **Previous frame** appears, the image is from the step shown in the warning. **Retry frame** tries
+  to display the current step again without advancing the simulation. On a phone, **Back to frame**
+  returns from **Session settings** to the simulation.
+  **Compare branches** previews several choices from the same step without changing the live session.
+  **Est. steps/s** estimates how many steps could run in a second using the last step's latency.
+  For repeatable starts, enter a nonnegative whole number as the seed in **Session settings**.
 - **Models.** Models are the finished runs' weights, plus every `.folo` file under `<data dir>/models/`. To bring in
   a model you trained with the CLI, copy it there: `mkdir -p ~/.folo/models && cp runs/shapes-n/weights/best.folo
   ~/.folo/models/shapes-n.folo` (with `--data-dir D`, use `D/models/`).
-- **Mock mode.** `folo serve --mock` serves deterministic demo data instead, which is handy for a look around.
+- **Mock mode.** `folo serve --mock` serves deterministic demo data. If Studio cannot reach the server, choose
+  **Use demo data** on Overview to explore the app locally. Return with **Settings → Connection → Leave demo data**.
 - **Ports.** If port 7878 is taken, `folo serve` says so and exits; `--port 0` picks a free one. Its first line
   (`FOLO 0.1.0 … serving the real store on http://127.0.0.1:<port>`), or with `--json` the `listening` record's
   `url`, shows the address.
 
-The desktop app (`apps/desktop`, `cargo run --release` there) shows the main screens natively (Overview, Datasets,
-Runs, Models, Benchmarks, Playground and Settings) and connects to the same server
-([apps/desktop/README.md](../apps/desktop/README.md)); agent labeling, run compare, benchmark compare and
-importing external predictions stay in Studio.
+[FOLO Desktop](../apps/desktop/README.md) connects to the same server. Run `cargo run --release` in `apps/desktop`
+for a native workspace with the same training, labeling, comparison and World Models workflows.
 
 ## 8. Run the model in a browser
 

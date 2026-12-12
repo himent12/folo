@@ -17,7 +17,7 @@ import { buildWasmDetectOptions, DEFAULTS, hasFoloQuantMetadata, looksLikeFolo }
 import { fromUrl, playgroundPath, session, type Session } from './session';
 import { cleanupPlayground, clearToasts, makeBox, makeFileSource, makeModel, makePred, mockCanvas2d, mockDownloads, onTestCleanup, sleep } from './testHelpers';
 import { comparePredictionJson, formatCompareTimingMeta, formatLatencyComparison, formatSignedDelta, pickDefaultModelB, summarizeComparison } from './useCompare';
-import { fittedImageRect, panToPx, pxToNormPan, viewportSplitToImagePct } from './ZoomStage';
+import { createZoomState, fittedImageRect, panToPx, pxToNormPan, splitGeometry, visibleLabelSlice } from './ZoomStage';
 
 afterEach(() => { cleanupPlayground(); document.body.innerHTML = ''; });
 
@@ -218,9 +218,26 @@ describe('compare & zoom math', () => {
     const unavailPayload = comparePredictionJson({ view: 'side-by-side', predA, predB: null, hasResultA: true, hasResultB: false, boxesA: predA.boxes, boxesB: [], modelAName: 'shapes-s', modelBName: 'shapes-n', runOnA: 'server', runOnB: 'server', o2oA: false, o2oB: false, filter: { conf: 0.25, iou: 0.7, maxDet: 300 }, summary: unavail });
     expect([unavailPayload?.a !== null, unavailPayload?.b, unavailPayload?.comparison]).toEqual([true, null, expect.objectContaining({ count_a: 2, count_b: null, count_delta: null, class_diff: null })]);
 
-    for (const [splitPct, expected] of [[40, 0], [50, 50], [60, 100]] as const) {
-      expect(viewportSplitToImagePct({ splitPct, viewportW: 1000, viewportH: 400, imgW: 200, imgH: 400, z: 1, nx: 0 })).toBeCloseTo(expected);
+    const zoom = createZoomState();
+    zoom.viewportW.set(400); zoom.viewportH.set(400);
+    expect(visibleLabelSlice(zoom, 640, 640)).toBeUndefined();
+    zoom.z.set(2);
+    expect(visibleLabelSlice(zoom, 640, 640)).toEqual([25, 75, 25, 75]);
+    zoom.ny.set(-0.5);
+    expect(visibleLabelSlice(zoom, 640, 640, [25, 50])).toEqual([25, 50, 50, 100]);
+    expect(visibleLabelSlice(zoom, 640, 320)).toEqual([25, 75, 25, 100]);
+    const portrait = { viewportW: 1000, viewportH: 400, imgW: 200, imgH: 400, z: 1, nx: 0 };
+    for (const [splitPct, expected] of [[0, 40], [10, 42], [50, 50], [100, 60]] as const) {
+      const split = splitGeometry({ ...portrait, splitPct });
+      expect(split.divider).toBeCloseTo(expected);
+      expect(split.imagePct).toBeCloseTo(splitPct);
     }
+    const crop = splitGeometry({ ...portrait, imgW: 1000, z: 2, nx: 0.2, splitPct: 10 });
+    expect(crop.divider).toBeCloseTo(10);
+    expect(crop.imagePct).toBeCloseTo(20);
+    expect(crop.start).toBeCloseTo(15);
+    expect(crop.end).toBeCloseTo(65);
+    expect(panToPx(4, 200, 1000, 4)).toBe(300);
     const sideRect = fittedImageRect(400, 400, 1200, 400), splitRect = fittedImageRect(800, 400, 1200, 400), z = 2;
     expect(panToPx(pxToNormPan(-0.15 * sideRect.rw * z, sideRect.rw, 400, z), splitRect.rw, 800, z) / (splitRect.rw * z)).toBeCloseTo(-0.15);
     expect(panToPx(pxToNormPan(0.2 * sideRect.rh * z, sideRect.rh, 400, z), splitRect.rh, 400, z) / (splitRect.rh * z)).toBeCloseTo(0.2);

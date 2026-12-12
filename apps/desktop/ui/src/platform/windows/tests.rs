@@ -1,5 +1,7 @@
 //! Win32 backend tests on hidden real windows driven by posted/sent messages on the test thread.
 
+mod accessibility;
+
 use super::WindowsPlatform;
 use super::util::{client_rect, logical_point, window_rect};
 use crate::*;

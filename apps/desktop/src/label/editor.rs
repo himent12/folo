@@ -298,7 +298,17 @@ pub fn hit_resize_handle(
         return None;
     }
     let (r2, px_, py_) = (radius_px * radius_px, f32::from(pos.x), f32::from(pos.y));
-    handle_points(bbox, rect, dims)
+    let handles = handle_points(bbox, rect, dims);
+    // A small box still needs a draggable centre. Keep the full resize
+    // radius outside the bounds, even on an image fitted to a small pane.
+    let (_, nw) = handles[0];
+    let (_, se) = handles[2];
+    let centre_x = (nw.x + se.x) * 0.5;
+    let centre_y = (nw.y + se.y) * 0.5;
+    if (pos.x - centre_x).abs() < (se.x - nw.x) * 0.25 && (pos.y - centre_y).abs() < (se.y - nw.y) * 0.25 {
+        return None;
+    }
+    handles
         .into_iter()
         .enumerate()
         .filter_map(|(i, (handle, pt))| {
@@ -329,10 +339,14 @@ pub struct LabelEditor {
     pub hover_move: bool,
     pub changed_elsewhere: bool,
     pub pending_switch: Option<PendingImageSwitch>,
+    // Only OS repeats of the same gesture may reuse the last undo snapshot.
+    repeat: Option<(usize, TransformKind, i8, i8)>,
 }
 
 impl LabelEditor {
-    pub(super) fn clear_drag(&mut self) {
+    /// Cancel transient gestures while keeping the draft and its undo history.
+    pub(crate) fn clear_drag(&mut self) {
+        self.end_nudge();
         (self.drawing, self.transforming, self.hover_handle, self.hover_move) = (None, None, None, false);
     }
 
@@ -480,6 +494,54 @@ impl LabelEditor {
     /// Replaces `draft[index]` with `next_box` (used by Move and Resize), pushing one undo step.
     pub fn update_box(&mut self, index: usize, next_box: BBox) -> bool {
         index < self.draft.len() && self.edit_draft(|next| next[index] = next_box)
+    }
+
+    /// End the current key gesture when focus, selection, or editability changes.
+    pub(crate) fn end_nudge(&mut self) {
+        self.repeat = None;
+    }
+
+    /// Move or resize one selected box. A held arrow is a single undoable gesture.
+    pub(super) fn nudge(
+        &mut self,
+        index: usize,
+        delta: (i8, i8),
+        resize: bool,
+        held: bool,
+        dims: (f32, f32),
+    ) -> bool {
+        let Some(&orig) = self.draft.get(index) else { return false };
+        let (dx, dy) = delta;
+        let kind = if resize {
+            TransformKind::Resize(if dx != 0 { ResizeHandle::E } else { ResizeHandle::S })
+        } else {
+            TransformKind::Move
+        };
+        let gesture = (index, kind, dx, dy);
+        if held && self.repeat != Some(gesture) {
+            return false;
+        }
+        if !held {
+            self.end_nudge();
+        }
+        let (w, h) = dims;
+        let (x, y) = (f32::from(dx), f32::from(dy));
+        let next = match kind {
+            TransformKind::Move => apply_box_move(orig, x, y, w, h),
+            TransformKind::Resize(edge) => apply_box_resize(orig, edge, (x, y), w, h),
+        };
+        if next == orig {
+            return false;
+        }
+        if held {
+            self.draft[index] = next;
+            self.draft_gen += 1;
+            self.reconcile_clean(false);
+        } else {
+            self.update_box(index, next);
+            self.repeat = Some(gesture);
+        }
+        true
     }
 
     /// Deletes `draft[index]`. Returns `true` if a box was removed.
@@ -643,6 +705,27 @@ mod tests {
     }
 
     #[test]
+    fn nudges_at_edges_do_not_create_history_or_join_an_unrelated_edit() {
+        let mut ed = LabelEditor::default();
+        let b = bb(1, 0., 0., 6., 7.);
+        ed.sync_image("job", &sample_image("img", vec![b]), 2, false);
+        let dims = (12., 12.);
+        assert!(!ed.nudge(0, (-10, 0), false, false, dims));
+        assert!(!ed.nudge(0, (10, 0), false, true, dims));
+        assert!(!ed.can_undo());
+        assert!(ed.nudge(0, (10, 0), false, false, dims));
+        assert_eq!(ed.draft[0], bb(1, 6., 0., 12., 7.));
+        assert!(!ed.nudge(0, (10, 0), false, true, dims));
+        assert!(ed.nudge(0, (0, 10), true, false, dims));
+        assert!(ed.nudge(0, (-10, 0), true, false, dims));
+        assert_eq!(ed.draft[0], bb(1, 6., 0., 10., 12.));
+        assert_eq!(ed.undo.len(), 3);
+        assert!(ed.undo());
+        assert!(!ed.nudge(0, (-10, 0), true, true, dims));
+        assert!(ed.redo());
+    }
+
+    #[test]
     fn clamp_move_resize_and_handle_hit_geometry() {
         assert_eq!(
             clamp_box_coords((700.0, 500.0), (-20.0, 10.24), 640.0, 480.0),
@@ -713,6 +796,11 @@ mod tests {
         );
 
         let rect = Bounds::new(point(px(0.), px(0.)), size(px(640.), px(480.)));
+        let small = bb(0, 50., 50., 62., 62.);
+        let at = |x, y| hit_resize_handle(small, rect, (640., 480.), point(px(x), px(y)), 8.);
+        assert_eq!(at(56., 56.), None);
+        assert_eq!(at(54., 58.), None);
+        assert_eq!(at(63., 56.), Some(ResizeHandle::E));
         let hb = bb(0, 100.0, 100.0, 300.0, 200.0);
         for (p, want) in [
             ((101., 99.), Some(ResizeHandle::Nw)),

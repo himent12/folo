@@ -196,7 +196,8 @@ pub fn ordered_filtered_samples(
     filter_and_sort_samples(analyzed, filter, sort).into_iter().map(|(_, s, _)| s.clone()).collect()
 }
 
-pub(super) fn sample_epochs(latest: u32) -> Vec<u32> {
+/// Saved sample epochs in dropdown order, excluding the live "Latest" slot.
+pub(crate) fn sample_epochs(latest: u32) -> Vec<u32> {
     (1..latest).rev().filter(|&e| e == 1 || e % 5 == 0).collect()
 }
 
@@ -384,18 +385,7 @@ impl FoloApp {
                             .overflow_hidden()
                             .bg(t.bg_inset)
                             .child(painted)
-                            .when(failed, |s| s.child(crate::screens::unavailable_mark(&t, true)))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(5.))
-                                    .bottom(px(5.))
-                                    .max_w(folo_ui::relative(0.92))
-                                    .pad_xy(4., 2.)
-                                    .rounded(px(radius::SM))
-                                    .bg(crate::theme::alpha(t.bg_app, 0.84))
-                                    .child(sample_error_badges(&t, stats)),
-                            );
+                            .when(failed, |s| s.child(crate::screens::unavailable_mark(&t, true)));
                         square.style().aspect_ratio = Some(1.0);
                         let key = format!("smp-{n}");
                         if self.ring(&self.fh(key.clone(), cx), window) {
@@ -434,6 +424,7 @@ impl FoloApp {
                                         }),
                                 ),
                             )
+                            .child(div().w_full().pt(px(6.)).child(sample_error_badges(&t, stats)))
                             .group(gkey);
                         self.bind(
                             tile,

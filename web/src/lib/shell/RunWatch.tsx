@@ -23,7 +23,7 @@ export function runEnds(prev: readonly Run[] | undefined, next: readonly Run[]):
     const before = was.get(run.id);
     if (!before || !ACTIVE.has(before)) continue;
     if (run.status === 'completed') out.push({ run, kind: 'completed' });
-    else if (run.status === 'failed') out.push({ run, kind: isOom(run.error) ? 'oom' : 'failed' });
+    else if (run.status === 'failed') out.push({ run, kind: isOom(run.error, run.error_code) ? 'oom' : 'failed' });
   }
   return out;
 }

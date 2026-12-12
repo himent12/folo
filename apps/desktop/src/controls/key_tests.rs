@@ -214,6 +214,7 @@ fn buttons_selects_tabs_sliders_and_modal_focus_trap() {
             index: 0,
             sample: None,
             sample_snapshot: None,
+            shortcuts_open: false,
             zoom: 1.0,
             pan: (0., 0.),
             boxes: true,
@@ -294,4 +295,59 @@ fn tiny_charts_do_not_panic_or_emit_nan_hover() {
     );
     app.frame(win.into());
     assert!(!saw_nan.get());
+}
+
+#[test]
+fn accessible_chart_readout_tracks_the_focused_series_and_epoch() {
+    let (mut app, window) = open_keyed();
+    nav(&mut app, window, Route::Run("run_52e8".into()));
+    app.run_until_idle();
+    focus_and_frame(&mut app, window, "run-charts");
+    let read = |app: &mut HeadlessApp| {
+        drive(app, window, |this, _, _| {
+            let total = this.store.run("run_52e8").unwrap().epochs;
+            this.run_chart_readout(1. / total as f32)
+        })
+    };
+    press(&mut app, window, "home");
+    let first = read(&mut app);
+    assert!(first.starts_with("Validation, epoch 1, mAP50-95"), "{first}");
+    press(&mut app, window, "end");
+    assert_ne!(first, read(&mut app));
+    for title in ["Raw training loss", "Precision and recall", "Learning rate", "Throughput"] {
+        press(&mut app, window, "down");
+        let value = read(&mut app);
+        assert!(value.starts_with(title) && value.contains(", epoch "), "{value}");
+    }
+}
+
+#[test]
+fn accessible_descriptions_only_name_public_controls() {
+    use super::accessibility::{choice, dropdown, slider_name};
+    use folo_ui::AccessibleRole;
+    assert!(choice("private", Some("content"), true).is_none());
+    assert!(slider_name("private").is_none());
+    assert!(dropdown("private", 0, 0, false, &[false], None).is_none());
+    assert_eq!(
+        choice("nr-device", Some("private device name"), true),
+        Some(("Device", AccessibleRole::Choice { value: "Custom device".into(), enabled: true }))
+    );
+    assert_eq!(
+        dropdown("nr-dataset", 0, 1, true, &[false, false], Some("45 images".into())),
+        Some((
+            "Training dataset",
+            AccessibleRole::ComboBox {
+                value: "2 of 2, highlighted, 45 images".into(),
+                expanded: true,
+                enabled: true
+            }
+        ))
+    );
+    assert_eq!(
+        dropdown("play-model", 0, 0, false, &[], None),
+        Some((
+            "Model",
+            AccessibleRole::ComboBox { value: "No options".into(), expanded: false, enabled: false }
+        ))
+    );
 }

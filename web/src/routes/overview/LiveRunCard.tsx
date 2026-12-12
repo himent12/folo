@@ -1,10 +1,14 @@
 // Overview live training hero (`LiveRunCard`), its machine-meters footer (`MachineFoot`), and non-training activity (`AlsoRunning`).
 import ArrowRight from '$icons/arrow-right';
+import Clock from '$icons/clock';
+import Gauge from '$icons/gauge';
+import Repeat from '$icons/repeat';
+import Target from '$icons/target';
 import { bindable, computed, css, effect, For, MediaQuery, untrack } from 'fw';
 import { asOf, lastKnown, Now } from '$lib/api/freshness';
 import { ApiError, hub } from '$lib/api/index';
 import { LiveRun } from '$lib/api/live';
-import { ETA_PENDING, etaSettled, progressText, runProgress, trainingSeconds } from '$lib/api/progress';
+import { ETA_PENDING, etaSettled, progressText, runProgress, trainingSeconds, workerSilent } from '$lib/api/progress';
 import { hasFeature } from '$lib/api/queue';
 import { Resource } from '$lib/api/resource';
 import { abortError } from '$lib/api/share';
@@ -29,6 +33,7 @@ import Skeleton from '$lib/ui/Skeleton';
 import Stat from '$lib/ui/Stat';
 import StatusBadge, { statusWord, type OwnStatus } from '$lib/ui/StatusBadge';
 import { loopStatus, progressFacts } from '../bench/words';
+import ChartRange from '../run/ChartRange';
 import { RunModel } from '../run/runModel';
 import { runGpu, starting, STARTING } from './newDatasets';
 
@@ -41,7 +46,7 @@ export interface LiveRunCardProps {
   onended?: (run: Run) => void;
 }
 
-const SIDE_CHART_H = 166;
+const SIDE_CHART_H = 194;
 const atWork = (label: string): OwnStatus => ({ status: 'running', label });
 const isMissing = (e: unknown) => e instanceof ApiError && (e.status === 404 || e.status === 501);
 const failedOf = (r: { stale: unknown; error: unknown }) => (r.stale !== undefined && !isMissing(r.stale)) || (r.error !== undefined && !isMissing(r.error));
@@ -53,7 +58,7 @@ function Meter(props: { label: string; value?: number | null; text?: string; ari
       <span class="m-label">{props.label}</span>
       {props.value != null ? (
         <>
-          <span class="m-bar"><Progress value={props.value} size="xs" tone={props.tone ?? 'neutral'} label={props.aria} /></span>
+          <span class="m-bar"><Progress value={props.value} size="sm" tone={props.tone ?? 'neutral'} label={props.aria} /></span>
           <span class="m-val num">{props.text}</span>
         </>
       ) : null}
@@ -181,13 +186,13 @@ export function AlsoRunning(props: { system: SystemInfo | undefined }) {
       {items.get().length || hiddenStale.get().length ? (
         <section class="activity" aria-label="Also running">
           {items.get().length ? (
-            <ul>
+            <ul class:grouped={items.get().length > 1 && items.get().length <= 3}>
               <For each={items.get()} key={(i) => i.id}>
                 {(i) => (
-                  <li>
+                  <li class:warning={i().kind === 'Cloud'}>
                     <a href={href(i().path)}>
                       <StatusBadge plain state={i().state ?? atWork(i().kind)} />{' '}
-                      <span class="name truncate">{i().name}</span>{' '}
+                      <span class="name truncate" title={i().name}>{i().name}</span>{' '}
                       <span class="detail-cell">
                         {i().detail ? <span class="detail num truncate" title={i().detail}>{i().detail}</span> : null}
                         {i().refreshNote ? <span class="refresh-note" data-fact data-refresh-failed="true">{i().refreshNote}</span> : null}
@@ -221,11 +226,19 @@ export default function LiveRunCard(props: LiveRunCardProps) {
   const run = computed(() => live.run ?? propRun.get());
   effect(() => lost.set(live.lost));
   const now = new Now(() => live.lost !== null);
-  const quiet = () => live.lost !== null;
+  const silent = () => workerSilent(run.get());
+  const quiet = () => live.lost !== null || silent();
+  const heldLabel = (word: string) => silent() ? 'Worker not answering' : live.lost !== null ? lastKnown(word, live.lost, now.current) : undefined;
 
-  const model = new RunModel({ get run() { return run.get(); }, steps: live.stepsLog, epochs: live.epochsLog, get version() { return live.version; } });
+  const model = new RunModel({
+    get run() { return run.get(); }, steps: live.stepsLog, epochs: live.epochsLog,
+    get version() { return live.version; }, get lost() { return live.lost; },
+  });
+  // Fit the dashboard chart to the points available. The run detail still opens on the full schedule.
+  model.horizon.set('observed');
   const phoneQuery = new MediaQuery(media.phone, false);
   const sideQuery = new MediaQuery(media.desktop, false);
+  const kpiSize = computed(() => sideQuery.current ? 'lg' : 'md');
   const chartH = computed(() => (phoneQuery.current ? 186 : sideQuery.current ? SIDE_CHART_H : 246));
   const fit = model.unitFit(() => model.mapSeries.get(), () => chartH.get());
   const zoomed = computed(() => unitZoomed(fit.get()));
@@ -236,8 +249,9 @@ export default function LiveRunCard(props: LiveRunCardProps) {
   const r = () => run.get();
   const timeLeft = computed(() => (!etaSettled(r()) || r().eta_s === null ? '—' : quiet() ? `~${eta(r().eta_s!)}` : eta(r().eta_s!)));
   const timeCap = computed(() => {
+    if (silent()) return 'Awaiting worker';
     if (!etaSettled(r())) return ETA_PENDING;
-    if (quiet()) return `as of ${asOf(live.lost!, now.current)}`;
+    if (live.lost !== null) return `as of ${asOf(live.lost, now.current)}`;
     const e = trainingSeconds(r());
     return e !== null ? `${duration(e)} elapsed` : '';
   });
@@ -247,9 +261,9 @@ export default function LiveRunCard(props: LiveRunCardProps) {
       <header>
         <h2 id="live-title" class="truncate"><a href={href(`/runs/${r().id}`)}>{r().name}</a></h2>
         {starting(r()) ? (
-          <StatusBadge state={STARTING} lastKnown={quiet() ? lastKnown(STARTING.label, live.lost!, now.current) : undefined} />
+          <StatusBadge state={STARTING} lastKnown={heldLabel(STARTING.label)} />
         ) : (
-          <StatusBadge run={r()} lastKnown={quiet() ? lastKnown(statusWord(r()), live.lost!, now.current) : undefined} />
+          <StatusBadge run={r()} lastKnown={heldLabel(statusWord(r()))} />
         )}
         <span class="meta">
           <Meta line>
@@ -260,7 +274,7 @@ export default function LiveRunCard(props: LiveRunCardProps) {
             {r().cloud ? <span>{cloudGpu({ device: r().device, cloud: r().cloud! })}</span> : r().device ? <span>{deviceName(r().device)}</span> : null}
           </Meta>
         </span>
-        <span class="cta"><Button size="sm" variant="ghost" iconRight={ArrowRight} href={href(`/runs/${r().id}`)}>Open run</Button></span>
+        <span class="cta"><Button size="md" iconRight={ArrowRight} href={href(`/runs/${r().id}`)}>Open run</Button></span>
         <div class="rail" class:quiet={quiet()} role="progressbar" aria-label="Training progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.floor(progress.get() * 100 + 1e-9)}>
           <div class="fill" style:transform={`scaleX(${progress.get()})`}></div>
         </div>
@@ -268,10 +282,10 @@ export default function LiveRunCard(props: LiveRunCardProps) {
       <div class="body">
         <div class="kpis">
           <KpiStrip flush label="Training summary">
-            <div class="tile"><Stat label="Epoch" value={num(r().epoch)} unit={`/ ${r().epochs}`} sub={`${progressText(r())} complete`} /></div>
+            <div class="tile"><Stat label="Epoch" size={kpiSize.get()} icon={phoneQuery.current ? undefined : Repeat} value={num(r().epoch)} unit={`/ ${r().epochs}`} sub={`${progressText(r())} complete`} /></div>
             <div class="tile">
               <Stat
-                label="mAP50-95 · latest"
+                label="mAP50-95 · latest" size={kpiSize.get()} icon={phoneQuery.current ? undefined : Target}
                 value={metric(model.lastEpoch.get()?.val.map50_95)}
                 sub={r().best ? (r().best!.map50_95 === 0 ? 'no detections yet' : `best ${metric(r().best!.map50_95)} @ ${r().best!.epoch}`) : 'after the first epoch'}
                 loading={live.loading}
@@ -279,19 +293,20 @@ export default function LiveRunCard(props: LiveRunCardProps) {
             </div>
             <div class="tile">
               <Stat
-                label="Throughput"
+                label={quiet() ? 'Last throughput' : 'Throughput'} size={kpiSize.get()} icon={phoneQuery.current ? undefined : Gauge}
                 value={num(model.lastStep.get()?.imgs_per_s, 0)}
                 unit="img/s"
                 sub={model.ips.get().avg !== null ? `avg ${num(model.ips.get().avg, 0)}` : 'after the first step'}
                 loading={live.loading}
               />
             </div>
-            <div class="tile"><Stat label="Time left" value={timeLeft.get()} sub={timeCap.get()} /></div>
+            <div class="tile"><Stat label="Time left" size={kpiSize.get()} icon={phoneQuery.current ? undefined : Clock} value={timeLeft.get()} sub={timeCap.get()} /></div>
           </KpiStrip>
         </div>
         <div class="chart">
           <div class="chart-head">
             <h3 class="chart-title">{scores.get() ? scores.get() : <Skeleton inline w="72px" h="12px" />} mAP <span class="faint">by epoch</span></h3>
+            {model.live.get() ? <ChartRange model={model} /> : null}
           </div>
           <div class="chart-body">
             {live.loading ? (
@@ -330,31 +345,45 @@ export default function LiveRunCard(props: LiveRunCardProps) {
 css`
   /* LiveRunCard */
   .card { position: relative; background: var(--bg-panel); border: 1px solid var(--line-panel); border-radius: var(--radius-lg); overflow: hidden; }
-  header { position: relative; display: flex; align-items: center; gap: var(--space-3); height: 48px; padding: 0 var(--space-2) 0 var(--space-4); }
+  header { position: relative; display: flex; align-items: center; gap: var(--space-3); height: 56px; padding: 0 var(--space-4) 0 var(--space-5); }
   h2 { flex: 0 1 auto; min-width: 80px; font-size: var(--type-lg-size); line-height: var(--type-lg-line); letter-spacing: var(--type-lg-tracking); }
   h2 a:hover { text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 4px; }
   .meta { flex: 1 1 0; min-width: 0; overflow: hidden; color: var(--text-tertiary); font-size: var(--type-sm-size); }
   .cta { flex: none; }
-  .rail { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--bg-inset); overflow: hidden; }
+  .rail { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; background: var(--bg-active); overflow: hidden; }
   .rail .fill { position: absolute; inset: 0; transform-origin: left; background: var(--accent-line); transition: transform var(--dur-slow) var(--ease-standard); }
   .rail.quiet .fill { background: var(--text-tertiary); }
   .body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
   .kpis { --kpi-columns: repeat(2, minmax(0, 1fr)); display: grid; min-width: 0; border-right: 1px solid var(--line-subtle); }
-  .tile { min-width: 0; }
+  .tile { display: grid; align-items: center; min-width: 0; }
+  @media (min-width: 1280px) {
+    .tile { padding: var(--space-5); }
+    .tile :global(.stat) { gap: var(--space-2); }
+  }
   .chart { min-width: 0; display: flex; flex-direction: column; }
-  .chart-head { display: flex; align-items: center; min-height: var(--control-xl); padding: var(--space-1) var(--space-3) var(--space-1) var(--space-4); border-bottom: 1px solid var(--line-subtle); }
-  .chart-title { font-size: var(--type-base-size); line-height: var(--type-base-line); letter-spacing: var(--type-base-tracking); font-weight: var(--weight-medium); white-space: nowrap; }
+  .chart-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2); min-height: 48px; padding: var(--space-2) var(--space-4); border-bottom: 1px solid var(--line-subtle); }
+  .chart-title { font-size: var(--type-md-size); line-height: var(--type-md-line); letter-spacing: var(--type-md-tracking); }
   .chart-title .faint { margin-left: var(--space-1); font-size: var(--type-sm-size); letter-spacing: 0; font-weight: var(--weight-regular); color: var(--text-tertiary); }
   .chart-body { flex: 1; padding: var(--space-4); }
   /* MachineFoot */
-  .foot { display: flex; align-items: center; gap: var(--space-6); height: 36px; padding: 0 var(--space-4); border-top: 1px solid var(--line-subtle); font-size: var(--type-sm-size); overflow: hidden; white-space: nowrap; }
-  .meter { flex: none; display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; }
+  .foot { display: flex; align-items: center; gap: var(--space-8); min-height: 44px; padding: var(--space-2) var(--space-5); border-top: 1px solid var(--line-subtle); font-size: var(--type-sm-size); overflow: hidden; white-space: nowrap; }
+  .meter { flex: 1 1 auto; display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; }
   .m-label { color: var(--text-tertiary); min-width: 0; }
-  .m-bar { flex: none; width: 48px; }
-  .m-val { color: var(--text-secondary); }
+  .m-bar { flex: 1; min-width: 48px; }
+  .m-val { color: var(--text-primary); }
   /* AlsoRunning */
-  .activity { background: var(--bg-panel); border: 1px solid var(--line-panel); border-radius: var(--radius-lg); padding: var(--space-1); }
+  .activity { container-type: inline-size; background: var(--bg-panel); border: 1px solid var(--line-panel); border-radius: var(--radius-lg); padding: var(--space-1); }
   .activity a { display: grid; grid-template-columns: 112px fit-content(45%) minmax(0, 1fr) auto; align-items: center; gap: var(--space-3); min-height: var(--size-row); padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); color: var(--text-tertiary); transition: background-color var(--dur-fast) var(--ease-standard); }
+  .activity li { min-width: 0; }
+  .warning .detail { white-space: normal; color: var(--danger-text); }
+  @container (min-width: 864px) {
+    .grouped { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+    .grouped li + li { border-left: 1px solid var(--line-default); }
+    .grouped a { height: 100%; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-1) var(--space-2); padding: var(--space-3) var(--space-4); font-size: var(--type-sm-size); }
+    .grouped .name { grid-area: 2 / 1 / 3 / -1; font-size: var(--type-md-size); font-weight: var(--weight-semibold); }
+    .grouped .detail-cell { grid-area: 3 / 1 / 4 / -1; color: var(--text-secondary); }
+    .grouped :global(a > svg) { grid-area: 1 / 2; }
+  }
   .activity a:hover { background: var(--bg-hover); }
   .activity .name { font-weight: var(--weight-medium); color: var(--text-primary); }
   .detail-cell { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); min-width: 0; }
@@ -365,7 +394,7 @@ css`
     .body { grid-template-columns: minmax(0, 1fr); }
     .kpis { --kpi-columns: repeat(4, minmax(0, 1fr)); border-right: 0; border-bottom: 1px solid var(--line-subtle); }
     .foot { flex-wrap: wrap; height: auto; min-height: 36px; gap: var(--space-1) var(--space-5); padding: var(--space-2) var(--space-4); white-space: normal; }
-    .meter { white-space: nowrap; }
+    .meter { flex-basis: auto; white-space: nowrap; }
   }
   @media (max-width: 1023px) {
     header { flex-wrap: wrap; height: auto; min-height: 48px; padding: var(--space-2) var(--space-2) var(--space-2) var(--space-4); gap: var(--space-1) var(--space-3); }
@@ -377,7 +406,9 @@ css`
     .kpis { --kpi-columns: repeat(2, minmax(0, 1fr)); }
     .chart-body { padding: var(--space-3); }
     .foot { gap: var(--space-1) var(--space-4); padding: var(--space-2) var(--space-3); }
-    .meter:first-child { flex: 0 1 auto; }
+    .meter { flex: 0 1 auto; }
+    .chart-head { padding: var(--space-2) var(--space-3); }
+    .chart-title .faint { display: none; }
     .m-bar { display: none; }
     .activity a { grid-template-columns: 104px minmax(0, 1fr) auto; row-gap: 0; }
     .detail-cell { grid-column: 2; grid-row: 2; }

@@ -22,7 +22,7 @@ import Progress from '$lib/ui/Progress';
 import { rowNav } from '$lib/ui/rowNav';
 import StatusBadge from '$lib/ui/StatusBadge';
 import { tooltip } from '$lib/ui/tooltip';
-import { along, bandEntry, boardOrder, COMPARE_CAP_TIP, COMPARE_MAX, COMPARE_MIN, compareHint, finished, intervalScale, overlaps, ranks, scaleTicks, stale, toggleSelection } from './charts';
+import { along, axisColor, bandEntry, boardOrder, COMPARE_CAP_TIP, COMPARE_MAX, COMPARE_MIN, compareHint, finished, intervalScale, overlaps, ranks, scaleTicks, stale, toggleSelection } from './charts';
 import { IntervalPlot } from './dialogForm';
 import { contestantFacts, costFacts, coverageFacts, entryStatus, hintText, partialWhy, progressFacts, progressShare, scoreText, SPEED_HELP, STALE_HELP } from './words';
 
@@ -42,7 +42,6 @@ export interface LeaderboardProps {
 
 const SCORE_HELP = AXES.map((a) => `${AXIS_NAME[a]} ${pct(AXIS_WEIGHT[a], 0)}`).join(' · ');
 const AXES_LABEL = `Axes: ${AXES.map((a) => AXIS_NAME[a]).join(', ')}`;
-const KEY_LINE = `The bars by each score, left to right: ${AXES.map((a) => AXIS_NAME[a]).join(', ')}, each 0–1.`;
 
 function ScoreAxes(props: { axes: readonly BenchAxisScore[] }) {
   const text = computed(() => props.axes.map((a) => `${AXIS_NAME[a.axis]} ${a.value === null ? 'not measured' : a.value.toFixed(2)}`).join(' · '));
@@ -55,7 +54,7 @@ function ScoreAxes(props: { axes: readonly BenchAxisScore[] }) {
               <span class="bar none" data-axis={a().axis} use:tooltip={`${AXIS_NAME[a().axis]}: not measured`} />
             ) : (
               <span class="bar" data-axis={a().axis} use:tooltip={`${AXIS_NAME[a().axis]} ${a().value!.toFixed(2)}`}>
-                <span class="fill" style:height={`${Math.max(0, Math.min(1, a().value!)) * 100}%`} />
+                <span class="fill" style:background={axisColor(a().axis)} style:height={`${Math.max(0, Math.min(1, a().value!)) * 100}%`} />
               </span>
             )}
           </>
@@ -115,21 +114,30 @@ export default function Leaderboard(props: LeaderboardProps) {
         {!entries.get().length ? (
           <EmptyState
             icon={Target} title="No entries yet"
-            description="An entry is one contestant's run of this benchmark: a model of this server, Claude Code, Codex or Antigravity looking at the images, or any other model's predictions. The first entry fixes the plan, so look over the conditions first."
+            description="Review the conditions before adding your first entry. Running a model, asking an agent or importing predictions locks the plan."
             actions={() => <Gate reason={props.addWhy ?? null}>{(why) => <Button icon={Plus} disabled={!!why()} aria-describedby={why()} onclick={props.onadd}>Add entry</Button>}</Gate>}
           />
         ) : (
           <>
+            {doneCount.get() ? (
+              <div class="axis-legend">
+                <span>Score axes (0–1)</span>
+                <For each={AXES} key={(a) => a}>
+                  {(a) => <span class="legend-item"><i aria-hidden="true" style:background={axisColor(a())} />{AXIS_NAME[a()]}</span>}
+                </For>
+              </div>
+            ) : null}
             <div class="scroll">
               <table class="table tall board" class:picking={selected.get().length > 0} class:pickable={doneCount.get() >= 2} aria-label={`Leaderboard of ${props.bench.name}`} use:rowNav={{ toggle: (row: HTMLElement) => toggle(row.dataset.id ?? '') }}>
                 <thead>
                   <tr>
                     <th class="check"><span class="sr-only">Select for comparison</span></th>
-                    <th class="r rank">#</th>
+                    <th class="r rank" aria-label="Rank">#</th>
                     <th class="lead">Entry</th>
                     <th class="r score">Score</th>
                     <th class="axes-col">
-                      <span class="axes-key" aria-label={AXES_LABEL}>
+                      <span class="sr-only">{AXES_LABEL}</span>
+                      <span class="axes-key">
                         <For each={AXES} key={(a) => a}>{(a) => <span class="ak" use:tooltip={`${AXIS_NAME[a()]} · ${pct(AXIS_WEIGHT[a()], 0)} of the score`} aria-hidden="true">{AXIS_NAME[a()][0]}</span>}</For>
                       </span>
                     </th>
@@ -168,7 +176,7 @@ export default function Leaderboard(props: LeaderboardProps) {
                                       const off = () => scale.get()?.below.has(e().id) ?? false;
                                       return (
                                         <span class="plot" use:tooltip={`95% interval ${metric(ci(e())![0])}–${metric(ci(e())![1])}${off() ? `: below this scale, which starts at ${domain.get()![0].toFixed(2)}` : tied(e()) ? `: overlaps ${leader.get()?.name}’s, so not clearly different from it` : ''}`}>
-                                          <IntervalPlot value={e().map50_95 ?? 0} ci={ci(e())!} domain={domain.get()!} band={band.get()} height={47} below={off()} />
+                                          <IntervalPlot value={e().map50_95 ?? 0} ci={ci(e())!} domain={domain.get()!} band={band.get()} below={off()} />
                                         </span>
                                       );
                                     })()
@@ -186,7 +194,7 @@ export default function Leaderboard(props: LeaderboardProps) {
                                     return (
                                       <span class="prog">
                                         {e().status === 'running' ? <Progress value={progressShare(e())} size="xs" tone={props.lost ? 'neutral' : 'accent'} label={`${e().name} progress`} /> : null}
-                                        <span class="prog-text"><Meta line><span>{p.get().where}</span>{p.get().pct && e().status === 'running' ? <span class="num">{p.get().pct}</span> : null}</Meta></span>
+                                        <span class="prog-text"><Meta><span>{p.get().where}</span>{p.get().pct && e().status === 'running' ? <span class="num">{p.get().pct}</span> : null}</Meta></span>
                                       </span>
                                     );
                                   })()
@@ -230,7 +238,7 @@ export default function Leaderboard(props: LeaderboardProps) {
               </table>
             </div>
             {doneCount.get() >= 2 ? (
-              <div class="phone-pick">
+              <div class="phone-pick" class:selecting={phonePicking.get()}>
                 {phonePicking.get() ? (
                   <>
                     <span class="pick-why" data-gate-why>{compareHint(selected.get().length)}</span>
@@ -255,9 +263,8 @@ export default function Leaderboard(props: LeaderboardProps) {
                       <a href={href(`/benchmarks/${props.bench.id}/entries/${e().id}`)}>
                         <span class="m-rank num">{rank.get().get(e().id) ?? ''}</span>
                         <span class="m-main">
-                          <span class="name truncate">{e().name}</span>
+                          <span class="name">{e().name}</span>
                           <span class="m-meta">{who(e)}</span>
-                          {done() && f.get().length ? <span class="m-meta"><Meta><For each={f.get()} key={(x) => x}>{(x) => <span>{x()}</span>}</For></Meta></span> : null}
                           {isEntryActive(e()) ? <span class="m-meta"><Meta><span>{progressFacts(e(), props.catalog).where}</span>{e().status === 'running' ? <span class="num">{progressFacts(e(), props.catalog).pct}</span> : null}</Meta></span> : null}
                           {e().status === 'failed' ? <span class="m-cause" data-fact><CodeText text={sentence(e().error ?? 'The entry failed.')} /></span> : null}
                         </span>
@@ -269,6 +276,16 @@ export default function Leaderboard(props: LeaderboardProps) {
                             </>
                           ) : <StatusBadge plain state={entryStatus(e())} />}
                         </span>
+                        {done() && f.get().length ? <span class="m-meta m-coverage">{f.get().join(' · ')}</span> : null}
+                        {done() && e().map50_95 != null ? (
+                          <span class="m-map num">
+                            <span>mAP50-95 <b>{metric(e().map50_95)}</b></span>
+                            {ci(e()) ? (
+                              <span>95% interval <b>{metric(ci(e())![0])}–{metric(ci(e())![1])}</b></span>
+                            ) : <span>No interval reported</span>}
+                            {!isStale(e()) && tied(e()) ? <span>Overlaps the leader’s interval</span> : null}
+                          </span>
+                        ) : null}
                       </a>
                       {e().status === 'running' ? <span class="m-prog" aria-hidden="true" style:transform={`scaleX(${progressShare(e())})`} /> : null}
                     </li>
@@ -290,7 +307,6 @@ export default function Leaderboard(props: LeaderboardProps) {
               {doneCount.get() >= 2 ? <span class="tablet-only" data-gate-why>{compareHint(selected.get().length)}</span> : null}
             </Meta>
           </p>{' '}
-          <p class="list-foot key-line">{KEY_LINE}</p>
         </>
       ) : null}
     </>
@@ -298,9 +314,12 @@ export default function Leaderboard(props: LeaderboardProps) {
 }
 
 css`
+  .axis-legend { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-4); padding: var(--space-3) var(--space-4); color: var(--text-secondary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); border-bottom: 1px solid var(--line-subtle); }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+  .legend-item i { width: 8px; height: 8px; border-radius: 2px; box-shadow: inset 0 0 0 1px var(--chart-swatch-edge); }
   .axes { display: inline-flex; align-items: flex-end; gap: 4px; height: 20px; vertical-align: middle; }
   .bar { position: relative; width: 10px; height: 20px; border-radius: 2px; background: var(--bg-active); overflow: hidden; }
-  .fill { position: absolute; left: 0; right: 0; bottom: 0; background: var(--text-secondary); }
+  .fill { position: absolute; left: 0; right: 0; bottom: 0; }
   .bar.none { background: none; box-shadow: none; border: 1px dashed var(--line-strong); }
   .scroll { overflow-x: auto; }
   .board .check { position: relative; width: 32px; min-width: 32px; padding: 0; }
@@ -309,8 +328,10 @@ css`
   .board .axes-col { width: 80px; }
   .board th.map { width: 188px; }
   .board th.ran { width: 148px; }
-  .board td.ran { white-space: normal; font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
-  .board td.map { height: 48px; padding-top: 0; padding-bottom: 0; }
+  .board td.ran { white-space: normal; font-size: var(--type-sm-size); line-height: var(--type-sm-line); padding-block: var(--space-2); }
+  .board td.state-cell { padding-block: var(--space-2); }
+  .board td.map { padding-top: 0; padding-bottom: 0; }
+  @media (min-width: 1280px) { .board td.map { min-width: clamp(188px, calc(100vw - 1120px), 284px); } }
   .board th.cost { width: 100px; }
   .board .act { width: 40px; padding: 0 var(--space-2) 0 0; text-align: right; }
   .board td.lead, .state-cell { max-width: 0; }
@@ -318,9 +339,9 @@ css`
   .board tr.faded .name { color: var(--text-secondary); }
   .hit { position: absolute; inset: 0; display: flex; align-items: center; padding-left: var(--space-3); cursor: pointer; }
   .hit:has(> input:disabled), .m-check:has(> input:disabled) { cursor: not-allowed; }
-  .board input[type='checkbox'], .m-check input[type='checkbox'] { width: 14px; height: 14px; margin: 0; accent-color: var(--text-primary); cursor: pointer; }
+  .board input[type='checkbox'], .m-check input[type='checkbox'] { width: 16px; height: 16px; margin: 0; accent-color: var(--accent-solid); cursor: pointer; }
   .board input[type='checkbox']:disabled, .m-check input[type='checkbox']:disabled { cursor: not-allowed; pointer-events: none; }
-  .board .check input { opacity: 0; transition: opacity var(--dur-fast) var(--ease-standard); }
+  .board .check input { opacity: 0.7; transition: opacity var(--dur-fast) var(--ease-standard); }
   .board tbody tr:is(:hover, :focus-within, .on) .check input, .board:is(.picking, .pickable) .check input, .board .check input:focus-visible { opacity: 1; }
   @media (pointer: coarse) {
     .board .check { width: 44px; }
@@ -338,19 +359,24 @@ css`
   .ticks { position: relative; display: block; height: 16px; }
   .tk { position: absolute; top: 0; transform: translateX(-50%); color: var(--chart-label); /* small: chart tick */ font-size: var(--type-xs-size); }
   .phone-pick, .m-check, .rows, .tablet-only { display: none; }
-  .list-foot.key-line { margin-top: calc(var(--space-1) - var(--space-5)); }
   .stale-note { align-self: center; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); white-space: normal; }
   .map-v { text-align: right; color: var(--text-secondary); }
-  .plot { display: block; align-self: stretch; min-width: 0; }
+  .plot { position: relative; display: block; align-self: stretch; min-width: 0; }
+  .plot :global(.iv-plot-svg) { position: absolute; inset: 0; height: 100%; }
   .ran, .cost, .fail-why { color: var(--text-secondary); }
   .prog { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .prog-text { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
+  .prog-text :global(.ui-meta) > span { white-space: normal; overflow-wrap: anywhere; }
   .fail { display: grid; white-space: normal; }
   .fail-hint { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   @media (max-width: 1279px) { .wide-only { display: none; } }
   @media (min-width: 768px) and (max-width: 1023px) { .tablet-only { display: inline; } }
   @media (max-width: 767px) {
-    .phone-pick { display: flex; align-items: center; gap: var(--space-2); min-height: 52px; padding: var(--space-2) var(--space-4); border-top: 1px solid var(--line-subtle); }
+    .axis-legend { gap: var(--space-1) var(--space-3); }
+    .phone-pick.selecting { position: sticky; top: var(--size-topbar); z-index: 3; background: var(--bg-panel); box-shadow: var(--shadow-sm); }
+    .phone-pick :global(.btn) { min-height: 44px; }
+    .rows.picking li { scroll-margin-top: 64px; }
+    .phone-pick { display: flex; align-items: center; gap: var(--space-2); min-height: 52px; padding: var(--space-2) var(--space-4); border-bottom: 1px solid var(--line-subtle); }
     .pick-why { flex: 1; min-width: 0; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
     .rows.picking .m-check { position: absolute; left: var(--space-1); top: 0; bottom: 0; z-index: 1; display: grid; place-items: center; width: 44px; }
     .rows.picking li > a { padding-left: calc(var(--space-4) + 36px); }
@@ -360,14 +386,20 @@ css`
     .rows { display: block; }
     .rows li { position: relative; }
     .rows li + li { border-top: 1px solid var(--line-subtle); }
-    .rows a { display: flex; align-items: center; gap: var(--space-3); min-height: 56px; padding: var(--space-2) var(--space-4); }
+    .rows a { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: var(--space-1) var(--space-3); min-height: 56px; padding: var(--space-3) var(--space-4); }
+    .m-map { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: 2px var(--space-3); color: var(--text-tertiary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
+    .m-map b { font-weight: var(--weight-medium); color: var(--text-secondary); white-space: nowrap; }
     .rows a:active { background: var(--bg-hover); }
     .m-rank { flex-shrink: 0; width: 16px; align-self: flex-start; padding-top: 2px; color: var(--text-tertiary); text-align: right; }
-    .m-main { flex: 1; min-width: 0; display: grid; gap: 2px; }
-    .rows .name { font-weight: var(--weight-medium); }
+    .m-main { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+    .m-main .m-meta :global(.ui-meta) { display: block; clip-path: none; margin: 0; }
+    .m-main .m-meta :global(.ui-meta > *) { white-space: normal; overflow-wrap: anywhere; }
+    .m-main .m-meta :global(.ui-meta > *::before) { display: inline; content: ' · '; width: auto; }
+    .m-main .m-meta :global(.ui-meta > *:first-child::before) { content: none; }
+    .m-coverage { grid-column: 2 / -1; overflow-wrap: anywhere; }
+    .rows .name { font-weight: var(--weight-medium); white-space: normal; overflow-wrap: anywhere; }
     .rows li.faded .name { color: var(--text-secondary); }
-    .m-meta, .m-cause { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
-    .m-cause { color: var(--text-secondary); }
+    .m-meta, .m-cause { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
     .m-side { flex-shrink: 0; display: grid; justify-items: end; gap: 4px; }
     .m-score { font-size: var(--type-lg-size); line-height: var(--type-lg-line); font-weight: var(--weight-semibold); }
     .m-partial { margin-right: var(--space-2); font-size: var(--type-sm-size); font-weight: var(--weight-regular); color: var(--text-tertiary); }

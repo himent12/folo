@@ -7,7 +7,7 @@ import { prefs } from '$lib/prefs';
 import { AgentChoice, Instructions } from './agentChoice';
 import {
   adaptBoxesToImage, CLICK_SLOP, clampBox, dragTo, duplicateBox, fit, grab, handleAt, History,
-  HISTORY_MAX, isClick, keyStep, MIN_SIDE, newBox, nudge, previousLabeledImage, sameBoxes,
+  HISTORY_MAX, isClick, MIN_SIDE, newBox, nudge, previousLabeledImage, sameBoxes,
   settle, stretch, tidy, toImage, toScreen, tooSmall, type Drag,
 } from './EditCanvas';
 import { emptyFilterDescription } from './ImagesArea';
@@ -114,6 +114,12 @@ describe('boxEdit geometry, History, and sequence helpers', () => {
     expect([p, toScreen(p, 320, 240), toImage(p, 400, 400), toImage(p, 0, 100)]).toEqual([{ s: 1.25, ox: 0, oy: 100 }, [400, 400], [320, 240], [0, 0]]);
 
     const boxes = [box(100, 100, 300, 300), box(150, 150, 200, 200)];
+    const small = [box(50, 50, 62, 62)];
+    for (const reach of [8, 16]) {
+      expect(grab(small, 0, 56, 56, reach)).toEqual({ kind: 'move', index: 0 });
+      expect(grab(small, 0, 54, 58, reach)).toEqual({ kind: 'move', index: 0 });
+      expect(grab(small, 0, 63, 56, reach)).toEqual({ kind: 'resize', index: 0, handle: 'e' });
+    }
     expect([grab(boxes, 0, 103, 98, 6), grab(boxes, 0, 300, 201, 6), grab(boxes, 0, 200, 305, 6), handleAt(boxes[0]!, 'se')]).toEqual([
       { kind: 'resize', index: 0, handle: 'nw' }, { kind: 'resize', index: 0, handle: 'e' }, { kind: 'resize', index: 0, handle: 's' }, [300, 300],
     ]);
@@ -152,10 +158,10 @@ describe('boxEdit geometry, History, and sequence helpers', () => {
     expect([
       clampBox(box(700, -5, 600, 20), W, H), tooSmall(box(0, 0, 1.9, 10)), tooSmall(box(0, 0, 2, 2)),
       sameBoxes([box(1, 2, 3, 4)], [box(1, 2, 3, 4)]), sameBoxes([box(1, 2, 3, 4)], [box(1, 2, 3, 4, 1)]), sameBoxes([], [box(1, 2, 3, 4)]),
-      tidy(box(1.04, 2.06, 3.15, 4.449)), keyStep(0.069), keyStep(1.3), keyStep(20), keyStep(0),
+      tidy(box(1.04, 2.06, 3.15, 4.449)),
       newBox(W, H, 2), tooSmall(tiny3), clampBox(tiny3, 3, 5), newBox(1, 1, 0),
     ]).toEqual([
-      box(600, 0, 640, 20), true, false, true, false, false, box(1, 2.1, 3.2, 4.4), 14, 1, 1, 1, box(260, 180, 380, 300, 2), false, tiny3, box(0, 0, 1, 1, 0),
+      box(600, 0, 640, 20), true, false, true, false, false, box(1, 2.1, 3.2, 4.4), box(260, 180, 380, 300, 2), false, tiny3, box(0, 0, 1, 1, 0),
     ]);
     expect([
       nudge(b, 1, 0, W, H), nudge(b, -10, 10, W, H), nudge(box(0, 0, 50, 50), -1, -10, W, H), nudge(box(600, 470, 640, 480), 10, 10, W, H),

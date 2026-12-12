@@ -4,14 +4,13 @@
 
 use std::rc::Rc;
 
-use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
     AnyElement, BorderStyle, Bounds, Context, CursorStyle, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, ParentElement, ScrollWheelEvent, StatefulInteractiveElement, Styled,
-    canvas, div, point, px, quad, size,
+    Window, canvas, div, point, px, quad, size,
 };
 
-use super::cls_name;
+use super::{cls_name, sm, vstack};
 use crate::api::{ApiError, BBox, LabelImage, LabelImageStatus, LabelJob};
 use crate::app::FoloApp;
 use crate::label::{EditTool, SelectedBox, TransformKind, handle_points, hit_resize_handle};
@@ -31,12 +30,45 @@ impl FoloApp {
         draft_boxes: &[BBox],
         draft_rev: &str,
         sel_box: Option<usize>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let img = self
             .label_image_px(&job.id, &active.id, ImgKind::Full, cx)
             .or_else(|| self.label_image_px(&job.id, &active.id, ImgKind::Thumb, cx));
+        const RETRY: &str = "label-retry-image";
         let failed = img.is_none() && self.label_image_failed(&job.id, &active.id, ImgKind::Full);
+        if !failed && self.fh(RETRY, cx).is_focused(window) {
+            self.focus_key("label-stage", window, cx);
+        }
+        if img.is_none() {
+            self.label.stage_view.set(None);
+            self.label.editor.clear_drag();
+            let mut message =
+                vstack(8.).size_full().items_center().justify_center().rounded(px(radius::MD)).bg(t.bg_app);
+            if failed {
+                let (jid, iid) = (job.id.clone(), active.id.clone());
+                let retry = self.kit(window, cx).sec(
+                    RETRY,
+                    "Retry image",
+                    Some("icons/refresh-cw.svg"),
+                    move |this, w, cx| {
+                        this.focus_key("label-stage", w, cx);
+                        this.retry_label_pixels(&jid, &iid, cx);
+                    },
+                );
+                message = message
+                    .child(sm(t.text_primary, "Image unavailable"))
+                    .child(sm(
+                        t.text_secondary,
+                        "Retry to edit or approve this image, or skip to the next one.",
+                    ))
+                    .child(retry);
+            } else {
+                message = message.child(sm(t.text_secondary, "Loading image…"));
+            }
+            return message.into_any_element();
+        }
         let dims = (active.width.max(1) as f32, active.height.max(1) as f32);
         let class_filter = self.label.class_filter;
         let is_drawing = self.label.editor.drawing.is_some();
@@ -195,8 +227,10 @@ impl FoloApp {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     let Some(b) = view_click.get() else { return };
+                    this.focus_key("label-stage", window, cx);
+                    this.label.editor.end_nudge();
                     let (ix, iy) =
                         to_image(b, dims, Fit::Contain, this.label.zoom, this.label.pan, ev.position);
                     let px_pos = (f32::from(ev.position.x), f32::from(ev.position.y));
@@ -302,7 +336,6 @@ impl FoloApp {
                 }
             }))
             .child(canvas_el)
-            .when(failed, |d| d.child(crate::screens::unavailable_mark(t, true)))
             .into_any_element()
     }
 }

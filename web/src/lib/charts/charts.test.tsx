@@ -33,6 +33,38 @@ describe('ConfusionMatrix', () => {
     return { target, reveal: (r: number, c: number) => api.reveal(r, c), cell: (r: number, c: number) => target.querySelector<HTMLElement>(`[data-r="${r}"][data-c="${c}"]`)! };
   };
 
+  it('keeps focus and reverses instant column jumps before the browser delivers a scroll event', async () => {
+    const { target } = env.mount(
+      () => <ConfusionMatrix classes={['cat', 'dog']} matrix={[[8, 1, 1], [2, 6, 2], [1, 0, 0]]} minCell={32} />,
+      { width: 166, plotSelector: '.cm', protoWidth: true },
+    );
+    await tick(); flushSync();
+    const grid = target.querySelector<HTMLElement>('.cm')!, jump = target.querySelector<HTMLButtonElement>('.jump')!;
+    vi.stubGlobal('matchMedia', () => ({ matches: true }));
+    Object.defineProperty(grid, 'scrollWidth', { value: 200 });
+    grid.scrollTo = (o: ScrollToOptions | number = {}) => {
+      grid.scrollLeft = Math.min(34, typeof o === 'number' ? o : o.left ?? 0);
+    };
+    jump.focus();
+    jump.click(); flushSync();
+    expect(jump.textContent).toContain('First columns');
+    const labels = target.querySelector<HTMLElement>('.headers')!;
+    expect(labels.scrollLeft).toBe(34);
+    expect(grid.querySelector('[tabindex="0"]')?.getAttribute('data-c')).toBe('2');
+    jump.click(); flushSync();
+    expect(grid.scrollLeft).toBe(0);
+    expect(labels.scrollLeft).toBe(0);
+    expect(jump.textContent).toContain('Background');
+    expect(document.activeElement).toBe(jump);
+    expect(grid.querySelector('[tabindex="0"]')?.getAttribute('data-c')).toBe('0');
+    const next = target.querySelector<HTMLButtonElement>('button[aria-label^="Next columns"]')!;
+    next.focus();
+    next.click(); flushSync();
+    expect(next.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(next);
+    expect(grid.querySelector('[tabindex="0"]')?.getAttribute('data-c')).toBe('1');
+  });
+
   it('reveals active cells, formats whole-percentage labels/aria, delegates pointer/focus, and throttles scroll', () => {
     const a = mountCM({ classes: ['cat', 'dog'], matrix: [[8, 1, 1], [2, 6, 2], [1, 0, 0]], minCell: 32 });
     a.reveal(1, 2); flushSync();
@@ -41,20 +73,22 @@ describe('ConfusionMatrix', () => {
     expect(c.classList.contains('pin')).toBe(true);
     expect(c.tabIndex).toBe(0);
     expect(a.target.querySelectorAll('.cell.pin').length).toBe(1);
-    expect(a.target.querySelector('.readout')!.textContent).toMatch(/dog\s+predicted as\s+background:\s+2 of\s+10\s+\(20%\)/);
+    expect(a.target.querySelector('.readout')!.textContent).toMatch(/dog\s+missed:\s+2 of\s+10\s+\(20%\)/);
     env.teardown();
 
     const b = mountCM({ classes: ['bolt', 'nut', 'bearing'], matrix: [[40, 0, 0, 0], [0, 30, 0, 0], [2, 5, 50, 3], [1, 0, 0, 0]], minCell: 32 });
     expect([b.cell(2, 1).textContent!.trim(), b.cell(2, 3).textContent!.trim(), b.cell(2, 2).textContent!.trim()]).toEqual(['8', '5', '83']);
     expect(b.cell(2, 0).getAttribute('aria-label')).toBe('bearing predicted as bolt: 2 of 60, 3%');
     expect(b.cell(0, 1).getAttribute('aria-label')).toBe('bolt predicted as nut: 0 of 40, 0%');
-    for (const el of b.target.querySelectorAll('.cell')) expect(el.getAttribute('aria-label')).toMatch(/: \d+ of \d+, (<1|\d+)%$/);
+    expect(b.cell(3, 0).getAttribute('aria-label')).toBe('False detection of bolt: 1 of 1 false detection, 100%');
+    expect(b.cell(3, 3).getAttribute('aria-label')).toContain('not applicable');
+    for (const el of b.target.querySelectorAll('.cell:not([data-r="3"][data-c="3"])')) expect(el.getAttribute('aria-label')).toMatch(/: \d+ of \d+(?: false detections?)?, (<1|\d+)%$/);
     env.teardown();
 
     vi.useFakeTimers(); env.defer(() => vi.useRealTimers());
     const d = mountCM({ classes: ['cat', 'dog'], matrix: [[8, 2, 0], [1, 9, 0], [0, 0, 0]], minCell: 32 });
     const grid = d.target.querySelector<HTMLElement>('.cm')!, c00 = d.cell(0, 0), c00Val = c00.querySelector<HTMLElement>('.v')!, c01 = d.cell(0, 1);
-    sendPtr(c00, 'pointerover', { relatedTarget: grid });
+    sendPtr(c00, 'pointermove', { relatedTarget: grid });
     expect(c00.classList.contains('hl')).toBe(true);
     expect(d.target.querySelector('.readout')!.textContent).toMatch(/cat\s+predicted as\s+cat/);
     sendPtr(c00, 'pointerout', { relatedTarget: c00Val });
@@ -70,6 +104,32 @@ describe('ConfusionMatrix', () => {
     for (let i = 0; i < 3; i++) grid.dispatchEvent(new Event('scroll'));
     expect(rafSpy).toHaveBeenCalledTimes(1);
     vi.advanceTimersByTime(20);
+  });
+
+  it('distinguishes correct predictions from errors inside the collapsed diagonal', () => {
+    const cm = mountCM({ classes: ['Other', 'Other'], classIds: [3, -1], groupedCorrect: 6,
+      matrix: [[1, 2, 0], [1, 9, 0], [0, 1, 0]], minCell: 32 });
+    cm.reveal(1, 1); flushSync();
+    const detail = '6 correct · 3 confused with another grouped class';
+    expect(cm.cell(1, 1).getAttribute('aria-label')).toContain(detail);
+    expect(cm.target.querySelector('.readout')!.textContent).toContain(detail);
+    expect(cm.cell(0, 0).getAttribute('aria-label')).not.toContain('grouped');
+  });
+
+  it('keeps the keyboard reading when a scroll puts another cell under the mouse', () => {
+    const { target, cell } = mountCM({ classes: ['cat', 'dog'], matrix: [[8, 1, 1], [2, 6, 2], [1, 0, 0]], minCell: 32 });
+    const position = { clientX: 110, clientY: 350, pointerType: 'mouse' };
+    sendPtr(cell(0, 2), 'pointerdown', position);
+    cell(0, 2).focus();
+    sendKey(cell(0, 2), 'ArrowDown');
+    sendPtr(cell(0, 0), 'pointerover', position);
+    sendPtr(cell(0, 0), 'pointermove', position);
+    expect(document.activeElement).toBe(cell(1, 2));
+    expect(target.querySelector('.readout')!.textContent).toMatch(/dog missed: 2 of 10/);
+    sendPtr(cell(0, 0), 'pointermove', { ...position, clientX: 111 });
+    expect(target.querySelector('.readout')!.textContent).toContain('cat predicted as cat');
+    sendPtr(cell(0, 0), 'pointerout', { relatedTarget: target });
+    expect(target.querySelector('.readout')!.textContent).toContain('dog missed');
   });
 
   it('supports Ctrl+Home/End, Escape blockers, ignores Alt+Arrow, and clamps roving focus when classes shrink', () => {

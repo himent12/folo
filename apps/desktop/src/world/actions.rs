@@ -8,7 +8,7 @@ use folo_ui::{BackgroundExecutor, Context, RenderImage};
 
 use crate::api::*;
 use crate::app::{FoloApp, Route};
-use crate::store::{Load, to_render_image};
+use crate::store::{Load, world_frame_image};
 use crate::ui::Tone;
 
 use super::state::{WorldBranchPreview, WorldRolloutView, WorldTab, is_world_vae};
@@ -127,8 +127,8 @@ fn decode_session_frame(
             ApiError::new("bad_response", "World session response did not include a frame URL")
         })?;
     let data = api.world_session_frame(session_id, &key)?;
-    to_render_image(data)
-        .ok_or_else(|| ApiError::new("bad_response", "Could not decode world session frame image"))
+    world_frame_image(data)
+        .ok_or_else(|| ApiError::new("bad_response", "Couldn’t display the current frame."))
 }
 
 fn spawn_delete_world_session(api: Arc<dyn Backend>, id: String, cx: &mut Context<FoloApp>) {
@@ -636,6 +636,7 @@ impl FoloApp {
                             cx.drop_image(t, None);
                         }
                         this.world.sync_continuous_for(&sess.action_space);
+                        let step = sess.step;
                         this.world.session = Some(sess);
                         this.world.session_backend = Some(sess_api);
                         this.world.last_reward = None;
@@ -643,21 +644,58 @@ impl FoloApp {
                         this.world.last_latency_ms = None;
                         this.world.latency_history.clear();
                         this.world.reward_history.clear();
-                        match frame_res {
-                            Ok(img) => {
-                                this.world.session_frame = Some(img);
-                                this.world.session_error = None;
-                            }
-                            Err(e) => {
-                                this.world.session_frame = None;
-                                this.world.session_error = Some(e);
-                            }
-                        }
+                        this.apply_world_frame(step, frame_res, cx);
                     }
                     Err(e) => {
                         this.world.session_error = Some(e);
                     }
                 }
+            },
+        );
+    }
+
+    fn apply_world_frame(&mut self, step: u64, frame: ApiResult<Arc<RenderImage>>, cx: &mut Context<Self>) {
+        match frame {
+            Ok(img) => {
+                if let Some(old) = self.world.set_session_frame(step, img) {
+                    cx.drop_image(old, None);
+                }
+                self.world.session_error = None;
+            }
+            // A step may have committed even if its image failed. Keep the old texture
+            // and its own step number until we have replacement pixels.
+            Err(error) => self.world.session_error = Some(error),
+        }
+    }
+
+    /// Fetch an already committed step again without stepping, resetting or changing the rollout.
+    pub(crate) fn world_retry_frame(&mut self, cx: &mut Context<Self>) {
+        if self.hold_loading || self.world.session_busy || self.world.rollout_busy {
+            return;
+        }
+        let Some(session) = &self.world.session else { return };
+        if self.world.session_frame.as_ref().is_some_and(|f| f.step == session.step)
+            || session.frame.url.as_deref().and_then(frame_key_from_url).is_none()
+        {
+            return;
+        }
+        let (id, step, frame) = (session.id.clone(), session.step, session.frame.clone());
+        self.world.session_seq += 1;
+        let (epoch, seq) = (self.world.epoch, self.world.session_seq);
+        self.world.session_busy = true;
+        cx.notify();
+        self.fetch(
+            cx,
+            move |api| decode_session_frame(api, &id, &frame),
+            move |this, result, cx| {
+                if (this.world.epoch, this.world.session_seq) != (epoch, seq) {
+                    if let Ok(img) = result {
+                        cx.drop_image(img, None);
+                    }
+                    return;
+                }
+                this.world.session_busy = false;
+                this.apply_world_frame(step, result, cx);
             },
         );
     }
@@ -722,18 +760,7 @@ impl FoloApp {
                         if let Some(rw) = res.reward {
                             this.world.push_reward(rw);
                         }
-                        match frame_res {
-                            Ok(img) => {
-                                if let Some(old) = this.world.session_frame.replace(img) {
-                                    cx.drop_image(old, None);
-                                }
-                                this.world.session_error = None;
-                            }
-                            Err(e) => {
-                                // Preserve the last valid frame while surfacing the fetch/decode error.
-                                this.world.session_error = Some(e);
-                            }
-                        }
+                        this.apply_world_frame(res.step, frame_res, cx);
                     }
                     Err(e) => {
                         this.world.session_error = Some(e);
@@ -788,7 +815,10 @@ impl FoloApp {
                 this.world.session_busy = false;
                 match r {
                     Ok((sess, frame_res)) => {
-                        for t in this.world.take_rollout_textures() {
+                        // Step zero after a reset can have a different seed. Never reuse
+                        // pixels from the preceding simulation when this decode fails.
+                        let step = sess.step;
+                        for t in this.world.take_textures() {
                             cx.drop_image(t, None);
                         }
                         this.world.session = Some(sess);
@@ -798,18 +828,7 @@ impl FoloApp {
                         this.world.latency_history.clear();
                         this.world.reward_history.clear();
                         this.world.rollout_error = None;
-                        match frame_res {
-                            Ok(img) => {
-                                if let Some(old) = this.world.session_frame.replace(img) {
-                                    cx.drop_image(old, None);
-                                }
-                                this.world.session_error = None;
-                            }
-                            Err(e) => {
-                                // Preserve the last valid frame while surfacing the fetch/decode error.
-                                this.world.session_error = Some(e);
-                            }
-                        }
+                        this.apply_world_frame(step, frame_res, cx);
                     }
                     Err(e) => {
                         this.world.session_error = Some(e);

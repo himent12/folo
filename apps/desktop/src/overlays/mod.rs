@@ -144,7 +144,7 @@ pub(super) fn dialog_footer(t: &Theme) -> Div {
         .px(px(20.))
         .py(px(14.))
         .border_t_1()
-        .border_color(t.line_subtle)
+        .border_color(t.line_default)
         .bg(t.bg_raised)
         .rounded_b(px(radius::XL - 1.))
 }
@@ -296,6 +296,9 @@ impl FoloApp {
         cx: &Context<Self>,
     ) -> Div {
         let fh = input.read(cx).focus_handle(cx);
+        if window.accessibility_requested() {
+            input.read(cx).label_for_render(self.dialog_field(&input));
+        }
         let (ring, focused) = (self.ring(&fh, window), fh.is_focused(window));
         div()
             .relative()
@@ -438,6 +441,7 @@ impl FoloApp {
         let close_btn =
             self.icon_button("dialog-close", "icons/x.svg", "Close (Esc)", window, cx, on_close.clone());
         let scrolled = self.dialog_scroll.offset().y < px(-1.);
+        let pad_y = if window.viewport_size().height < px(720.) { 10. } else { 16. };
         crate::ui::appear(
             fill_layer().child(self.scrim(t, "dialog-scrim", window, cx, on_close)).child(
                 fill_layer().flex().items_center().justify_center().child(
@@ -453,8 +457,9 @@ impl FoloApp {
                                 .items_start()
                                 .justify_between()
                                 .px(px(20.))
-                                .pt(px(18.))
-                                .pb(px(14.))
+                                .bg(t.bg_raised)
+                                .rounded_t(px(radius::XL - 1.))
+                                .py(px(pad_y))
                                 .child(
                                     vstack(4.)
                                         .flex_1()
@@ -466,7 +471,7 @@ impl FoloApp {
                                                 .child(title.into()),
                                         )
                                         .when_some(subtitle, |d, s| {
-                                            d.child(text(ty::SM, t.text_secondary).child(s))
+                                            d.child(text(ty::BASE, t.text_secondary).child(s))
                                         }),
                                 )
                                 .child(close_btn),
@@ -479,11 +484,7 @@ impl FoloApp {
                                 .flex()
                                 .flex_col()
                                 .border_t_1()
-                                .border_color(if scrolled {
-                                    t.line_subtle
-                                } else {
-                                    folo_ui::transparent_black()
-                                })
+                                .border_color(if scrolled { t.line_strong } else { t.line_default })
                                 .child(
                                     div()
                                         .id("dialog-body")
@@ -496,7 +497,7 @@ impl FoloApp {
                                                 cx.notify();
                                             }
                                         }))
-                                        .child(body),
+                                        .child(div().pt(px(pad_y)).child(body)),
                                 )
                                 .children(self.scroll_chrome(
                                     self.dialog_scroll.clone(),

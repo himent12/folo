@@ -15,7 +15,7 @@ export default function ShortcutsDialog(props: { open?: boolean }) {
   const groups = computed(() => [...new Set(working.get().map((s) => s.group))]);
 
   return (
-    <Dialog bind:open={open} title="Keyboard shortcuts" description={keyPrefs.singleKeys ? 'Everything in Studio works from the keyboard.' : `Single-key shortcuts are off in Settings. ${isApple ? '⌘ K' : 'Ctrl K'}, the arrow keys and the image inspector's keys still work.`} size="lg" class="shortcuts">
+    <Dialog focusableBody bind:open={open} title="Keyboard shortcuts" description={keyPrefs.singleKeys ? 'Everything in Studio works from the keyboard.' : `Single-key shortcuts are off in Settings. ${isApple ? '⌘ K' : 'Ctrl K'}, the arrow keys and the image inspector's keys still work.`} size="lg" class="shortcuts">
       <div class="groups">
         <For each={groups.get()} key={(g) => g}>
           {(g) => (

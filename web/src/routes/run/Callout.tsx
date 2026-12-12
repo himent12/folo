@@ -126,7 +126,7 @@ function stoppedTitle(run: Run) {
 /** Run outcome banner under the header: OOM fixes, failure summaries, stopped/interrupted, queued wait, and schedule warnings. */
 export function Outcome(props: OutcomeProps) {
   const warnings = () => props.warnings ?? NONE;
-  const oom = computed(() => props.run.status === 'failed' && isOom(props.run.error));
+  const oom = computed(() => props.run.status === 'failed' && isOom(props.run.error, props.run.error_code));
   const fixes = signal<OomFix[] | null>(null);
   const gpuBytes = computed(() => {
     const d = props.run.config.device;
@@ -191,7 +191,7 @@ export function Outcome(props: OutcomeProps) {
           tone="danger" icon={TriangleAlert} title="Ran out of GPU memory" role="alert" stack moreLabel="More fixes" also={short.get()}
           actions={() =>
             fixes.get() === null ? (
-              <Button size="sm" variant="primary" icon={RotateCcw} loading>Retry with smaller settings</Button>
+              <Button size="sm" variant="primary" icon={RotateCcw} loading>Review with smaller settings</Button>
             ) : fixes.get()![0] ? (
               <Button size="sm" variant="primary" icon={RotateCcw} href={href(retryPath(props.run.id, fixes.get()![0]))}>{fixLabel(fixes.get()![0]!)}</Button>
             ) : (
@@ -295,8 +295,17 @@ css`
     .run-in .c-msg { display: inline; font-size: inherit; line-height: inherit; }
     .c-acts:has(> :global(.btn)), .stack .c-detail { grid-column: 1 / -1; }
     .two .c-acts { grid-column: 2; }
+    .c-acts.cta-stack > :global(.btn.btn), .alts > :global(.btn.btn) {
+      min-width: 0;
+      height: auto;
+      min-height: 44px;
+      padding: var(--space-2) var(--space-3);
+      white-space: normal;
+      font-size: var(--type-md-size);
+      line-height: var(--type-md-line);
+      text-align: center;
+    }
     .brief .c-msg, .brief .facts :global(.ui-meta > :not(:first-child)) { display: none; }
     .alts { flex-direction: column; align-items: stretch; }
-    .alts > :global(.btn.btn) { min-width: 0; }
   }
 `;

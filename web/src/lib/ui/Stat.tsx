@@ -1,6 +1,7 @@
 /** Labelled KPI metric tile (`Stat`) and value formatter (`Figure`, `figureParts`). */
-import { css, defaults, Index } from 'fw';
+import { css, defaults, Dynamic, Index } from 'fw';
 import Skeleton from './Skeleton';
+import type { IconType } from './types';
 
 type Part = { t: string; k: 'n' | 'u' | 'slash' };
 const DURATION = /^~?\d+[hms]( \d+[hms])?$/;
@@ -25,13 +26,13 @@ export function Figure(props: { value: string; unit?: string }) {
   );
 }
 
-export interface StatProps { label: string; value: string; unit?: string; sub?: JSX.Element | string; size?: 'sm' | 'md' | 'lg'; loading?: boolean; }
+export interface StatProps { label: string; icon?: IconType; value: string; unit?: string; sub?: JSX.Element | string; size?: 'sm' | 'md' | 'lg'; loading?: boolean; }
 
 export default function Stat(props: StatProps) {
   const p = defaults(props, { size: 'md', loading: false });
   return (
     <div class={`stat ${p.size}`}>
-      <span class="label">{p.label}</span>
+      <span class="label">{p.icon ? <Dynamic component={p.icon} size={14} strokeWidth={1.75} aria-hidden="true" /> : null}{p.label}</span>
       {p.loading ? (
         <>
           <span class="value ph"><Skeleton w={p.size === 'lg' ? '96px' : '64px'} h={p.size === 'lg' ? '28px' : p.size === 'sm' ? '12px' : '16px'} /></span>
@@ -48,8 +49,8 @@ export default function Stat(props: StatProps) {
 }
 
 css`
-  .stat { display: grid; align-content: start; gap: 2px; min-width: 0; }
-  .label { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); white-space: nowrap; }
+  .stat { display: grid; align-content: start; gap: var(--space-1); min-width: 0; }
+  .label { display: flex; gap: var(--space-1-5); align-items: center; font-weight: var(--weight-medium); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); white-space: nowrap; }
   .value { display: block; height: var(--type-2xl-line); font-size: var(--type-2xl-size); line-height: var(--type-2xl-line); letter-spacing: var(--type-2xl-tracking); font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .sm .value { height: var(--type-md-line); font-size: var(--type-md-size); line-height: var(--type-md-line); letter-spacing: var(--type-md-tracking); font-weight: var(--weight-medium); }
   .lg .value { height: var(--type-3xl-line); font-size: var(--type-3xl-size); line-height: var(--type-3xl-line); letter-spacing: var(--type-3xl-tracking); font-weight: var(--weight-semibold); }

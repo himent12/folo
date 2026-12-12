@@ -87,7 +87,7 @@ describe('OfflineNotice', () => {
 
     // Refusal wording preserved mid-probe.
     offline.set(true); refused.set('This server refuses access (403).'); flush();
-    const checkCopy = () => expect([el.querySelector('.long')?.textContent, el.querySelector('.short')?.textContent]).toEqual(['This server refuses access (403). Retrying…', 'Not connected']);
+    const checkCopy = () => expect([el.querySelector('.long')?.textContent, el.querySelector('.short')?.textContent]).toEqual(['This server refuses access (403). Retrying…', 'Blocked']);
     checkCopy();
     el.querySelector<HTMLButtonElement>('.notice button.action')!.click(); flush();
     checkCopy();
@@ -148,7 +148,7 @@ describe('Shell chrome: Runs badge, scroll padding, Topbar, ConnectionStatus, Pa
     const runsRow = (root: HTMLElement) => root.querySelector<HTMLAnchorElement>('a[href="#/runs"]')!;
     expect(runsRow(s1.target).querySelector('.badge')).toBeNull();
     watched.runs = await makeMockRuns(1, 2); flush();
-    expect([runsRow(s1.target).querySelector('.badge')!.textContent, runsRow(s1.target).getAttribute('aria-label'), s1.target.querySelectorAll('.badge').length]).toEqual(['3', 'Runs, 1 training, 2 queued', 1]);
+    expect([runsRow(s1.target).querySelector('.badge')!.textContent, runsRow(s1.target).getAttribute('aria-label'), s1.target.querySelectorAll('.badge').length]).toEqual(['3', 'Runs 3, 1 training, 2 queued', 1]);
     s1.unmount();
 
     prefs.sidebarCollapsed = true;
@@ -175,6 +175,20 @@ describe('Shell chrome: Runs badge, scroll padding, Topbar, ConnectionStatus, Pa
     expect([tab.querySelector('.live-dot'), tab.getAttribute('aria-label')]).toEqual([null, null]);
     watched.runs = await makeMockRuns(1, 1); flush();
     expect([tab.querySelector('.live-dot') !== null, tab.getAttribute('aria-label')]).toEqual([true, 'Runs, 1 training, 1 queued']);
+  });
+
+  it('keeps grouped phone navigation distinct from the current page', () => {
+    const { target } = mountShell(() => <TabBar />);
+    for (const [route, parent, section] of [['/benchmarks/bn123', 'models', 'Benchmarks'], ['/world', 'playground', 'World Models']] as const) {
+      router.route = parse('#' + route); flush();
+      const active = target.querySelector('.active')!;
+      expect(active.getAttribute('href')).toBe('#/' + parent);
+      expect(active.getAttribute('aria-label')).toContain('current section ' + section);
+      expect(active.getAttribute('aria-current')).toBe('location');
+      expect(target.querySelectorAll('[aria-current]')).toHaveLength(1);
+      router.route = parse('#/' + parent); flush();
+      expect(active.getAttribute('aria-current')).toBe('page');
+    }
   });
 
   it('clears topbar/tabbar in base.css scroll padding without double-counting --size-topbar', () => {

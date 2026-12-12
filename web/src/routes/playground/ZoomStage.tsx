@@ -36,18 +36,52 @@ export function clampPan(offset: number, size: number, scale: number): number {
 }
 
 export const panToPx = (norm: number, basis: number, viewportSize: number, scale: number): number =>
-  !Number.isFinite(norm) || basis <= 0 || viewportSize <= 0 || scale <= 1.001 ? 0 : clampPan(norm * basis, viewportSize, scale);
+  !Number.isFinite(norm) || basis <= 0 || viewportSize <= 0 || scale <= 1.001 ? 0 : clampPan(norm * basis, Math.min(basis, viewportSize), scale);
 
 export const pxToNormPan = (px: number, basis: number, viewportSize: number, scale: number): number =>
-  !Number.isFinite(px) || basis <= 0 || viewportSize <= 0 || scale <= 1.001 ? 0 : clampPan(px, viewportSize, scale) / basis;
+  !Number.isFinite(px) || basis <= 0 || viewportSize <= 0 || scale <= 1.001 ? 0 : clampPan(px, Math.min(basis, viewportSize), scale) / basis;
 
-export function viewportSplitToImagePct(opts: { splitPct: number; viewportW: number; viewportH: number; imgW: number; imgH: number; z: number; nx: number }): number {
+/** Map a fraction of the visible image to the divider in the viewport and the cut in a full-resolution export. */
+export function splitGeometry(opts: { splitPct: number; viewportW: number; viewportH: number; imgW: number; imgH: number; z: number; nx: number }) {
   const pct = clamp(opts.splitPct, 0, 100), { viewportW: vw, viewportH: vh, imgW, imgH, z, nx } = opts;
-  if (!vw || !vh || !imgW || !imgH) return pct;
-  const { ox, rw } = fittedImageRect(vw, vh, imgW, imgH);
-  if (rw <= 0) return pct;
+  const { rw } = fittedImageRect(vw, vh, imgW, imgH);
+  if (rw <= 0 || !imgW || !imgH) return { left: 0, right: 100, divider: pct, imagePct: pct, start: 0, end: 100 };
   const scale = Number.isFinite(z) && z > 1.001 ? z : 1, tx = panToPx(nx, rw, vw, scale);
-  return clamp(((vw / 2 + ((pct / 100) * vw - vw / 2 - tx) / scale - ox) / rw) * 100, 0, 100);
+  const width = rw * scale, origin = (vw - width) / 2 + tx;
+  const left = Math.max(0, origin), right = Math.min(vw, origin + width);
+  const cut = left + (right - left) * pct / 100;
+  const imageX = (x: number) => clamp((x - origin) / width * 100, 0, 100);
+  return { left: left / vw * 100, right: right / vw * 100, divider: cut / vw * 100, imagePct: imageX(cut), start: imageX(left), end: imageX(right) };
+}
+
+/** Portion of the source image visible under the pan and zoom transform, in percent.
+ * Split views further restrict the horizontal extent at their divider. */
+export function visibleLabelSlice(zoom: ZoomState, w: number, h: number, split?: readonly [number, number]) {
+  const z = zoom.z.get();
+  if (z <= 1.001) return split;
+  const viewportW = zoom.viewportW.get(), viewportH = zoom.viewportH.get();
+  const horizontal = splitGeometry({ viewportW, viewportH, imgW: w, imgH: h, z, nx: zoom.nx.get(), splitPct: 0 });
+  const vertical = splitGeometry({ viewportW: viewportH, viewportH: viewportW, imgW: h, imgH: w, z, nx: zoom.ny.get(), splitPct: 0 });
+  return [split?.[0] ?? horizontal.start, split?.[1] ?? horizontal.end, vertical.start, vertical.end] as const;
+}
+
+/** Move the viewport over the image. Only a focused stage owns the arrow keys. */
+export function panWithKeys(e: KeyboardEvent, state: ZoomState, imgW?: number, imgH?: number) {
+  if (e.target !== e.currentTarget || e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return;
+  const z = state.z.peek();
+  if (z <= 1.001) return;
+  const dx = e.key === 'ArrowLeft' ? 1 : e.key === 'ArrowRight' ? -1 : 0;
+  const dy = e.key === 'ArrowUp' ? 1 : e.key === 'ArrowDown' ? -1 : 0;
+  if (!dx && !dy && e.key !== 'Home') return;
+  const { width, height } = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  const { rw, rh } = fittedImageRect(width, height, imgW, imgH);
+  if (!rw || !rh) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const step = e.shiftKey ? 96 : 32;
+  state.glide.set(false);
+  state.nx.set(e.key === 'Home' ? 0 : pxToNormPan(panToPx(state.nx.peek(), rw, width, z) + dx * step, rw, width, z));
+  state.ny.set(e.key === 'Home' ? 0 : pxToNormPan(panToPx(state.ny.peek(), rh, height, z) + dy * step, rh, height, z));
 }
 
 export function zoomToward(current: { z: number; tx: number; ty: number }, factor: number, px: number, py: number, width: number, height: number): { z: number; tx: number; ty: number } {
@@ -72,7 +106,7 @@ export function zoomCenter(state: ZoomState, factor: number, eased = true): void
   state.glide.set(eased); state.z.set(nz); state.nx.set(state.nx.peek() * ratio); state.ny.set(state.ny.peek() * ratio);
 }
 
-export interface ZoomStageProps { resetKey: string | null; imageWidth?: number; imageHeight?: number; zoom?: ZoomState; hideHud?: boolean; children?: JSX.Element }
+export interface ZoomStageProps { resetKey: string | null; imageWidth?: number; imageHeight?: number; zoom?: ZoomState; hideHud?: boolean; panLabel?: string | false; children?: JSX.Element }
 export interface ZoomHudProps { zoom: ZoomState; onZoom?: (factor: number) => void; onReset?: () => void; elevated?: boolean }
 
 function listenWin<K extends keyof WindowEventMap>(events: K[], fn: (e: WindowEventMap[K]) => void, opts?: AddEventListenerOptions): () => void {
@@ -112,7 +146,7 @@ export function ZoomHud(props: ZoomHudProps) {
     <div class="zoom-hud" class:elevated={!!props.elevated} ref={hud} role="group" aria-label="Image zoom">
       <span use:tooltip={'Zoom out'}><Button size="sm" variant="ghost" icon={Minus} data-zoom="out" aria-label="Zoom out" disabled={!zoomed.get()} onclick={() => step(1 / ZOOM_STEP)} /></span>
       <span class="zoom-tip" use:tooltip={zoomed.get() ? 'Reset zoom (double-click)' : 'Double-click image to zoom'}>
-        <button type="button" class="zoom-pct num" disabled={!zoomed.get()} aria-label={zoomed.get() ? `Zoom ${Math.round(props.zoom.z.get() * 100)}%, reset to fit` : 'Zoom 100%, fitted'} onclick={reset}>
+        <button type="button" class="zoom-pct num" disabled={!zoomed.get()} aria-label={zoomed.get() ? `Zoom ${Math.round(props.zoom.z.get() * 100)}%, reset to fit` : 'Fit · Zoom 100%'} onclick={reset}>
           {zoomLabel.get()}
         </button>
       </span>
@@ -267,17 +301,32 @@ export default function ZoomStage(props: ZoomStageProps) {
   }
 
   return (
-    <div class="zoom-stage" class:zoomed={zoomed.get()} class:clip={zoomed.get() || clipping.get()} class:panning={panning.get()} ref={viewport} onpointerdown={onpointerdown} onpointermove={onpointermove} onpointerup={finishDrag} onpointercancel={finishDrag} onlostpointercapture={finishDrag} ondblclick={ondblclick}>
-      <div class="zoom-canvas" class:glide={glide.get()} style={canvasStyle.get()} ontransitionend={oncanvastransitionend}>{props.children}</div>
-      {props.hideHud ? null : <ZoomHud zoom={state} onZoom={(f) => zoomAt(f)} onReset={() => reset(true)} />}
-    </div>
+    <>
+      <div class="zoom-stage" class:zoomed={zoomed.get()} class:clip={zoomed.get() || clipping.get()} class:panning={panning.get()}
+        role={props.panLabel === false ? undefined : 'group'} tabindex={zoomed.get() && props.panLabel !== false ? 0 : undefined}
+        aria-label={props.panLabel === false ? undefined : props.panLabel ?? 'Image viewport'}
+        aria-description={zoomed.get() && props.panLabel !== false ? 'Arrow keys pan, Shift moves farther, Home centers the image.' : undefined}
+        onkeydown={(e) => { if (props.panLabel !== false && !drag) { stageSize(); panWithKeys(e, state, props.imageWidth, props.imageHeight); } }}
+        ref={viewport} onpointerdown={onpointerdown} onpointermove={onpointermove} onpointerup={finishDrag} onpointercancel={finishDrag} onlostpointercapture={finishDrag} ondblclick={ondblclick}>
+        <div class="zoom-canvas" class:glide={glide.get()} style={canvasStyle.get()} ontransitionend={oncanvastransitionend}>{props.children}</div>
+      </div>
+      {props.hideHud ? null : (
+        <div class="zoom-tools">
+          {props.imageWidth && props.imageHeight ? <span class="pixels num">{props.imageWidth}×{props.imageHeight} px</span> : null}
+          <ZoomHud zoom={state} onZoom={(f) => zoomAt(f)} onReset={() => reset(true)} />
+        </div>
+      )}
+    </>
   );
 }
 
 css`
   .zoom-stage { position: relative; isolation: isolate; width: 100%; height: 100%; }
+  .zoom-tools { display: contents; }
+  .pixels { display: none; }
   .zoom-stage.clip { overflow: hidden; }
   .zoom-stage.zoomed { cursor: grab; touch-action: none; }
+  .zoom-stage:focus-visible::after { content: ''; position: absolute; inset: 0; z-index: 2; border: 2px solid var(--focus); box-shadow: inset 0 0 0 1px var(--bg-inset); pointer-events: none; }
   .zoom-stage.panning { cursor: grabbing; user-select: none; }
   .zoom-canvas { position: relative; z-index: 0; isolation: isolate; width: 100%; height: 100%; transform-origin: center center; }
   .zoom-canvas.glide { transition: transform var(--dur-fast) var(--ease-out); }
@@ -300,6 +349,14 @@ css`
   }
   .zoom-pct:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-primary); }
   .zoom-pct:disabled { cursor: default; color: var(--text-tertiary); }
+  @media (max-width: 767px) {
+    .zoom-tools {
+      display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-1) var(--space-2);
+      background: var(--bg-panel); border-top: 1px solid var(--line-subtle);
+    }
+    .zoom-tools .zoom-hud { position: static; margin-left: auto; box-shadow: none; }
+    .pixels { display: block; color: var(--text-secondary); font-size: var(--type-sm-size); }
+  }
   @media (pointer: coarse) {
     .zoom-pct { height: 44px; }
   }

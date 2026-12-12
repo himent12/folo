@@ -556,6 +556,10 @@ describe('the benchmark page & plan editing', () => {
     expect(ran('Failed')).toHaveLength(1);
     expect(ran('Failed')[0]).not.toContain('Complete');
     expect(ran('Running')[0]).not.toContain('Complete');
+    const map = q('table.board tbody .map-v').textContent;
+    expect(q('ul.rows .m-map b').textContent).toBe(map);
+    expect(q('ul.rows .m-map').textContent).toMatch(/95% interval [\d.]+–[\d.]+/);
+    expect(q('table.board th.axes-col .sr-only').textContent).toContain('Accuracy');
 
     const box = (id: string) => q<HTMLInputElement>(`table.board tbody tr[data-id="${id}"] input[type="checkbox"]`);
     click(box('be_f100'));

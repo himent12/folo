@@ -114,10 +114,10 @@ stopped run shows exactly where it stopped):
 - **Stopping.** `POST /api/runs/{id}/stop` stops the worker's run, collects its checkpoint and releases the
   instance; before `training` it releases at once. `Run.model_id` is set as for a local run, and a stop after the
   worker's last batch changes nothing, as for a local run: the run ends `completed` with all its results.
-- **Deadline.** `compute.max_hours` (default 12) bounds what a run can cost: the instance is asked to stop the run
-  when the time is up (it ends `stopped`, with its checkpoint, and can be resumed), and is terminated whatever
-  happens. Providers that can (`self_terminates`) also arm the instance to terminate itself 10 minutes after the
-  deadline, so the bound holds when this machine is off.
+- **Deadline.** At `compute.max_hours` (default 12), FOLO requests a stop, collects the checkpoint and asks
+  the provider to release the instance. A stopped run can resume from its checkpoint. The price at this time is
+  an estimate. Billing can continue while release is pending. Providers with `self_terminates` also ask the
+  instance to terminate itself 10 minutes after the deadline, even if the coordinating machine is off.
 - **Failure.** Anything that fails after an instance exists still releases it (also a bug: the release runs
   while the panic unwinds). A worker that stops answering for 10 minutes while the provider says the instance is
   gone (for `remote`: while it does not answer at all) fails the run with `cloud_instance_lost`, and so does an
@@ -226,7 +226,7 @@ Rented GPUs cost money by the hour, so the ledger is written before the provider
   `cloud_instance_lost`.
 - A connection cannot be removed while it has live instances (`409 connection_in_use`).
 
-Cost is an estimate: `price_per_hour` of the offer times the time from the launch to the confirmed termination.
+FOLO estimates cost by multiplying the offer's `price_per_hour` by the time from launch to confirmed termination.
 An instance that was gone when FOLO looked again (this machine was off, the server crashed) ended at a time nobody
 saw. When its provider arms it to terminate itself (`self_terminates`) and its worker had answered, its cost is
 counted to when it should have done so: its time limit, the 10 minutes and the few it keeps trying, after that
@@ -294,6 +294,11 @@ when the run ends.
     --client-id-file=client_secret.json \
     --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory
   ```
+  In Desktop’s Colab connection dialog, **Show command** expands the login example. **Copy command**
+  copies the public example on one line even when the preview is closed.
+  Enable the API separately, then run the command where you saved `client_secret.json`. Paste the contents
+  of the resulting `application_default_credentials.json` into the credentials field.
+
   Refreshable user credentials (`authorized_user` ADC JSON) are required so FOLO can always refresh its token and
   delete the runtime (`DeleteRuntime`) when a long run finishes; service account keys and short-lived (~1 hour) static
   access tokens are rejected with an actionable hint. Optional `quota_project` sets the `x-goog-user-project` header
@@ -475,8 +480,13 @@ folo cloud check cc_9b1c               # re-verify reachability, token and worke
 - **Studio / Desktop**: **Settings → Cloud** adds connections (with masked secret inputs, live balance/status and any
   connection `note`) and lists live/recent instances with a manual Terminate button. **New run → Run on** lets you
   pick a connection and offer, shows the reference-based cost estimate (`est_usd` and `max_usd` from `max_hours`),
-  and launches the cloud run. The run detail page tracks `Run.cloud.phase`, upload/download `progress`,
+  and launches the cloud run. Desktop keeps the selected model, image size, batch size and compute target in
+  view as you scroll through the form. The run detail page tracks `Run.cloud.phase`, upload/download `progress`,
   `unanswered_since` ("Worker not answering"), `ended_in`, instance status and running cost.
+  Desktop gives the scheduled stop request its own local date and time. Open the instance link to go to
+  **Settings → Cloud**. When the matching instance is listed, Desktop focuses its run link.
+  While the worker is silent, Studio and Desktop identify the last reported throughput and hide the time
+  remaining. The ETA returns when the worker responds and there is enough progress to estimate it.
 - **API**: docs/API.md, *Cloud compute*, *Uploads* and `TrainConfig.compute`.
 - **MCP**: `cloud_connections`, `cloud_offers`, `cloud_instances`, `cloud_terminate`, and `train` takes `compute`
   (docs/MCP.md). Credentials are never entered through MCP.

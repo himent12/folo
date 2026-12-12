@@ -211,6 +211,28 @@ fn world_model_switch_invalidates_active_session_and_syncs_controls() {
 }
 
 #[test]
+fn empty_world_setup_opens_the_right_form_and_keeps_a_draft() {
+    let mut h = AppHarness::open_keys(960., 620., Mode::Dark);
+    h.nav(Route::World);
+    h.notify_settle(|t, _| {
+        t.world.models.ready_mut().unwrap().models.clear();
+    });
+    h.activate_settle("world-first-train");
+    h.check(|t| t.world.tab == WorldTab::Runs && t.world.new_run_form.is_some());
+    h.notify_settle(|t, cx| {
+        t.world.datasets.ready_mut().unwrap().datasets.clear();
+        t.world_close_new_run_form(cx);
+        t.world_set_tab(WorldTab::Models, cx);
+    });
+    h.activate_settle("world-first-generate");
+    h.check(|t| t.world.tab == WorldTab::Datasets && t.world.synth_form.is_some());
+    let draft = h.read(|t| t.world.form_seq);
+    h.notify_settle(|t, cx| t.world_set_tab(WorldTab::Runs, cx));
+    h.activate_settle("world-first-generate");
+    h.check(|t| t.world.tab == WorldTab::Datasets && t.world.form_seq == draft);
+}
+
+#[test]
 fn world_playground_idle_models_shows_loading_skeleton_not_empty_state() {
     let mut h = AppHarness::open_keys(1280., 800., Mode::Dark);
     h.nav(Route::World);
@@ -252,6 +274,34 @@ fn world_frame_decode_failure_preserves_last_frame_and_surfaces_error() {
         h.read(|t| t.world.session_error.is_some()),
         "frame fetch/decode failure must surface session_error"
     );
+    let displayed = |t: &crate::app::FoloApp| {
+        (t.world.session.as_ref().unwrap().step, t.world.session_frame.as_ref().map(|image| image.step))
+    };
+    assert_eq!(h.read(displayed), (1, Some(0)));
+    api.fail_next_frame.store(true, Ordering::SeqCst);
+    h.activate_settle("world-act-1");
+    assert_eq!(h.read(displayed), (2, Some(0)));
+    let stats = |t: &crate::app::FoloApp| {
+        (t.world.last_reward, t.world.last_latency_ms, t.world.latency_history.len())
+    };
+    let before = h.read(stats);
+    api.fail_next_frame.store(true, Ordering::SeqCst);
+    h.activate_settle("world-retry-frame");
+    assert_eq!(h.read(displayed), (2, Some(0)));
+    h.activate_settle("world-retry-frame");
+    assert_eq!(h.read(displayed), (2, Some(2)));
+    assert_eq!(h.read(stats), before);
+    assert!(!h.is_mounted("world-retry-frame"));
+    h.activate_settle("world-act-1");
+    assert_eq!(h.read(displayed), (3, Some(3)));
+    assert!(h.read(|t| t.world.session_error.is_none()));
+    api.fail_next_frame.store(true, Ordering::SeqCst);
+    h.activate_settle("world-reset-session");
+    assert_eq!(h.read(displayed), (0, None));
+    assert!(h.read(|t| t.world.session_error.is_some()));
+    h.activate_settle("world-retry-frame");
+    assert_eq!(h.read(displayed), (0, Some(0)));
+    assert!(h.read(|t| t.world.session_error.is_none()));
 }
 
 #[test]

@@ -22,7 +22,13 @@ pub(super) const SUMMARY_METRICS: [SummaryMetric; 5] = [
     ("mAP50", |m| m.metrics.as_ref().map(|x| x.map50), 3, true, true),
     ("Precision", |m| m.metrics.as_ref().map(|x| x.precision), 3, false, true),
     ("Recall", |m| m.metrics.as_ref().map(|x| x.recall), 3, false, true),
-    ("Best F1 conf", |m| m.metrics.as_ref().and_then(|x| x.best_f1_conf), 2, false, false),
+    (
+        "Best F1 conf",
+        |m| m.metrics.as_ref().and_then(|x| crate::ui::operating_conf(x.best_f1_conf, x.precision, x.recall)),
+        2,
+        false,
+        false,
+    ),
 ];
 
 /// State owned by `FoloApp` for side-by-side model comparison (`Route::ModelCompare`).

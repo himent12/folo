@@ -97,6 +97,7 @@ export function parseThresholdsJson(raw: string, classes: readonly string[]): Pa
     root.per_class.every((e) => e && typeof e === 'object' && !('best_conf' in (e as Record<string, unknown>)) && !('conf' in (e as Record<string, unknown>)))
   ) {
     if (!isFiniteUnit(root.best_f1_conf)) return fail(`best_f1_conf must be a finite number in [0, 1], got ${String(root.best_f1_conf)}.`);
+    if (root.precision === 0 && root.recall === 0) return fail('Validation found no useful confidence threshold. Your current settings are unchanged.');
     warnings.push('No per-class best_conf entries found; applied global best_f1_conf only.');
     return { ok: true, globalConf: roundConf(root.best_f1_conf), perClassConf: {}, confInclusive: true, appliedCount: 0, warnings };
   }
@@ -115,7 +116,14 @@ export function parseThresholdsJson(raw: string, classes: readonly string[]): Pa
         }
       } else return fail('global must be an object with best_conf or a number in [0, 1].');
     }
+    // Desktop v1 manual exports fill the measurement fields with zeros for CLI compatibility.
+    const manual = root.schema === 'folo.thresholds.v1' && isPlainObject(root.global) && root.global.best_f1 === 0 &&
+      Array.isArray(root.per_class) && root.per_class.every((c) => isPlainObject(c) && c.truths === 0 && c.preds === 0);
+    if (!manual && isPlainObject(root.global) && root.global.best_f1 === 0) {
+      return fail('Validation found no useful confidence threshold. Your current settings are unchanged.');
+    }
     const perClassConf: PerClassConfMap = {}, seen = new Set<number>();
+    let tied = 0;
     if (root.per_class != null) {
       if (!Array.isArray(root.per_class)) return fail('per_class must be an array of { class, best_conf } objects.');
       for (let i = 0; i < root.per_class.length; i++) {
@@ -135,9 +143,11 @@ export function parseThresholdsJson(raw: string, classes: readonly string[]): Pa
         if (!isFiniteUnit(rawVal)) return fail(`per_class[${i}].best_conf must be a finite number in [0, 1].`);
         if (seen.has(classId)) return fail(`Duplicate per_class entry for class ${classId}.`);
         seen.add(classId);
+        if (!manual && entry.best_f1 === 0) { tied++; continue; }
         perClassConf[classId] = roundConf(rawVal);
       }
     }
+    if (tied) warnings.push(`${tied} ${tied === 1 ? 'class uses' : 'classes use'} the global threshold because validation found no correct detections.`);
     return { ok: true, globalConf, perClassConf, confInclusive: true, appliedCount: Object.keys(perClassConf).length, warnings };
   }
 

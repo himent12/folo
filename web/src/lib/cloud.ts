@@ -76,12 +76,12 @@ export function phaseTitle(cloud: RunCloud, provider: string): string {
   }
 }
 
-export function phaseWhat(cloud: RunCloud, provider: string, units: 'binary' | 'metric' = 'binary'): string {
+export function phaseWhat(cloud: RunCloud, provider: string): string {
   const gpu = cloud.offer.gpu;
   switch (cloud.phase) {
     case 'provisioning': return `${provider} is asked for ${article(gpu)} ${gpu}${cloud.offer.price_per_hour === null ? '' : ` at ${pricePerHour(cloud.offer.price_per_hour)}`}. Once it has booted, the dataset is uploaded and training starts.`;
     case 'booting': return cloud.instance_id ? 'The instance is starting. FOLO waits for its worker to answer, then checks it.' : `FOLO waits for ${provider} to answer, then checks it.`;
-    case 'syncing': return cloud.progress ? `${transferText(cloud.progress, units)} sent. Training starts once the dataset is there.` : 'Training starts once the dataset is there.';
+    case 'syncing': return 'Training starts after upload. Loss and throughput appear after the first step, accuracy after validation.';
     case 'training': return 'The worker has the run and starts it as soon as its GPU is free.';
     default: return '';
   }
@@ -107,5 +107,12 @@ export function pickOffer(offers: readonly CloudOffer[], needBytes: number | nul
 export const defaultMaxHours = (highSeconds: number | null | undefined): number =>
   highSeconds == null || !Number.isFinite(highSeconds) ? DEFAULT_HOURS : Math.min(MAX_HOURS, Math.max(1, Math.ceil((highSeconds * 1.5) / 3600 + 0.5)));
 export const maxCost = (price: number | null, hours: number): number | null => (price === null ? null : price * hours);
+/** The deadline triggers a stop request. Provider billing can continue during release. */
+export function stopAfterHint(provisions: boolean, estimate: number | null): string {
+  if (!provisions) return 'FOLO requests a stop at this time. You manage the remote server.';
+  const cost = estimate === null ? '' : ` (estimated cost ${usd(estimate)})`;
+  return `At this limit, FOLO requests shutdown and release${cost}. Billing can continue until release is confirmed.`;
+}
+
 export const limitText = (price: number | null, hours: number): string => { const most = maxCost(price, hours); return most === null ? hoursText(hours) : `${usd(most)} at ${hoursText(hours)}`; };
 export const isAlive = (s: CloudInstanceStatus): boolean => s !== 'terminated' && s !== 'lost';

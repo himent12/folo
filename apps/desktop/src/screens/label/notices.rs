@@ -62,7 +62,7 @@ impl FoloApp {
         active: &LabelImage,
         changed_elsewhere: bool,
         has_pending_switch: bool,
-        locked: bool,
+        lock: Option<&'static str>,
         busy: bool,
         window: &Window,
         cx: &mut Context<Self>,
@@ -87,13 +87,7 @@ impl FoloApp {
             ));
         }
         let mut ui = self.kit(window, cx);
-        let locked_or_busy = if locked {
-            Some("Agent is labeling this image")
-        } else if busy {
-            Some("Saving…")
-        } else {
-            None
-        };
+        let locked_or_busy = lock.or(busy.then_some("Saving…"));
         let busy_off = busy.then_some("Saving…");
         if changed_elsewhere {
             let (j_ov, i_ov) = (jid.to_string(), active.id.clone());

@@ -385,7 +385,7 @@ describe('G-chord, staggered route preloading, and lazy overlays', () => {
 
   for (const cfg of [
     { key: 'shortcuts', prop: 'loadShortcuts' as const, title: 'Could not load keyboard shortcuts', first: () => press('?'), second: () => press('?'), reopen: () => press('?') },
-    { key: 'palette', prop: 'loadPalette' as const, title: 'Could not load command palette', first: () => press('k', { ctrlKey: true }), second: () => target.querySelector<HTMLButtonElement>('header button[aria-label="Search and commands"]')!.click(), reopen: () => press('k', { metaKey: true }) },
+    { key: 'palette', prop: 'loadPalette' as const, title: 'Could not load command palette', first: () => press('k', { ctrlKey: true }), second: () => target.querySelector<HTMLButtonElement>('header button[aria-label^="Search and commands"]')!.click(), reopen: () => press('k', { metaKey: true }) },
   ]) {
     it(`lazy-loads ${cfg.key} on first open, retries after fetch failure, and caches across close/reopen`, async () => {
       let attempts = 0;

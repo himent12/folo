@@ -14,7 +14,7 @@ import Scan from '$icons/scan';
 import TriangleAlert from '$icons/triangle-alert';
 import Upload from '$icons/upload';
 import X from '$icons/x';
-import { bindable, computed, css, defaults, effect, For, Index, Key, MediaQuery, Show, signal, untrack, type Signal } from 'fw';
+import { bindable, computed, css, defaults, effect, For, Index, Key, MediaQuery, onCleanup, Show, signal, untrack, type Signal } from 'fw';
 import { hub } from '$lib/api/index';
 import { Resource } from '$lib/api/resource';
 import type { Dataset, DatasetImage as Img, Model, Prediction, Split } from '$lib/api/types';
@@ -41,7 +41,7 @@ import { formatConfThreshold } from './perClassConf';
 import { FORMATS, type Seg } from './playgroundState';
 import { BACKEND_NAME, DEFAULTS, px, score, sourceImageKey, type Det, type Source } from './predict';
 import { Swatch } from './Rail';
-import ZoomStage from './ZoomStage';
+import ZoomStage, { createZoomState, resetZoomState, visibleLabelSlice } from './ZoomStage';
 
 const SIX = Array.from({ length: 6 }), TWELVE = Array.from({ length: 12 }), PAGE = 24, SPLITS: Split[] = ['val', 'train', 'test'];
 const SOURCES: { value: Seg; label: string; icon: typeof ImageIcon }[] = [
@@ -71,17 +71,19 @@ function DropZone(props: {
           )}
           actions={() => (
             <>
-              <Button variant="primary" icon={Upload} onclick={p.onbrowse}>{touch() ? 'Choose an image' : 'Browse files'}</Button>
-              <Button icon={Images} onclick={p.onpick}>Pick from a dataset</Button>
-              {p.onvideo ? <Button icon={Play} onclick={p.onvideo}>Open video</Button> : null}
-              {p.oncamera ? <Button icon={Scan} onclick={p.oncamera}>Live camera</Button> : null}
+              <div class="sources">
+                <Button size="lg" variant="primary" icon={Upload} onclick={p.onbrowse}>{touch() ? 'Choose an image' : 'Browse files'}</Button>
+                <Button size="lg" icon={Images} onclick={p.onpick}>Pick from a dataset</Button>
+                {p.onvideo ? <Button size="lg" icon={Play} onclick={p.onvideo}>Open video</Button> : null}
+                {p.oncamera ? <Button size="lg" icon={Scan} onclick={p.oncamera}>Live camera</Button> : null}
+              </div>
             </>
           )}
         />
       </div>
       {p.samples === undefined || p.samples.length > 0 ? (
         <div class="samples">
-          <p class="overline">Or try a sample</p>
+          <p class="overline">Try a sample</p>
           <ul>
             {p.samples === undefined ? (
               <Index each={SIX}>{() => <li><Skeleton h="100%" r="var(--radius-sm)" image /></li>}</Index>
@@ -173,21 +175,41 @@ export interface ImagePanelProps {
   result: { boxes: Det[]; ms: number } | null; rows: { b: Det; i: number }[]; hidden: Set<number>; maxDet: number; weightsMissing: boolean;
   moreBtn?: HTMLElement | undefined; closeSheet: () => void; moreOpen?: boolean; sheetTitle: string; sheetEl?: HTMLElement | undefined;
   resetButton: () => JSX.Element; moreBody: () => JSX.Element; compareStage?: (() => JSX.Element) | null;
-  compareFacts?: { countA: number | null; countB: number | null; deltaText: string | null } | null;
+  compareFacts?: { countA: number | null; countB: number | null; deltaText: string | null; side: string; selected: Det | undefined } | null;
   phone?: boolean; mediaActive?: boolean; mediaLabel?: string; liveStage?: (() => JSX.Element) | null;
   mediaBar?: (() => JSX.Element) | null; batchBar?: (() => JSX.Element) | null; zoomResetKey?: string; keepPrevious?: boolean;
   onOpenVideo?: () => void; onStartWebcam?: () => void;
 }
 
 export default function ImagePanel(props: ImagePanelProps) {
+  const singleZoom = createZoomState();
+  effect(() => {
+    if (!props.source || !props.dims || props.imageError || props.compareStage) {
+      resetZoomState(singleZoom, false);
+      singleZoom.clipping.set(false);
+    }
+  });
   const noticeEl = bindable(props, 'noticeEl') as Signal<HTMLElement | undefined>, runOn = bindable(props, 'runOn', 'server');
   const retryTick = bindable(props, 'retryTick', 0), seg = bindable(props, 'seg', 'file'), pickerOpen = bindable(props, 'pickerOpen', false);
   const hover = bindable(props, 'hover', null), conf = bindable(props, 'conf', DEFAULTS.conf), iou = bindable(props, 'iou', DEFAULTS.iou);
   const moreBtn = bindable(props, 'moreBtn') as Signal<HTMLElement | undefined>, moreOpen = bindable(props, 'moreOpen', false);
   const sheetEl = bindable(props, 'sheetEl') as Signal<HTMLElement | undefined>;
 
-  const sel = () => (props.selectedIdx !== null ? props.kept[props.selectedIdx] : undefined);
+  const sel = () => props.compareStage ? props.compareFacts?.selected : props.selectedIdx !== null ? props.kept[props.selectedIdx] : undefined;
   const hasStageContent = () => !!props.source || !!props.mediaActive;
+  let viewer: HTMLDivElement | undefined;
+  // Replacing a tall sample picker can leave the new image above the phone viewport.
+  // Follow a new still once, never a stream, a threshold update or a background prediction.
+  const still = computed(() => props.source && !props.mediaActive && props.dims ? sourceImageKey(props.source) : null);
+  let lastImage = still.peek();
+  effect(() => {
+    const next = still.get();
+    if (next === lastImage) return;
+    lastImage = next;
+    if (!next || !untrack(() => props.phone || props.tablet)) return;
+    const frame = requestAnimationFrame(() => viewer?.scrollIntoView?.({ block: 'start' }));
+    onCleanup(() => cancelAnimationFrame(frame));
+  });
   const whereOn = () => `${props.model?.name} on ${runOn.get() === 'server' ? 'the server' : `this browser · ${BACKEND_NAME[runOn.get() as Backend]}`}`;
   const waitingText = () =>
     props.predicting ? 'Running inference…' : props.unsyncedPreview === 'error' ? 'Video unavailable' : props.unsyncedPreview ? 'Preview frame — not yet detected' : props.weightsMissing ? 'Waiting for the model file' : 'Waiting for a model';
@@ -202,10 +224,14 @@ export default function ImagePanel(props: ImagePanelProps) {
   const dropHint = () => <>{props.dragging ? <div class="drop-hint"><span>Drop to replace</span></div> : null}</>;
 
   return (
-    <div class="viewer" class:loaded={hasStageContent()} ondragover={props.ondragover} ondragleave={props.ondragleave} ondrop={props.ondrop}>
+    <div class="viewer" ref={(el) => (viewer = el)} class:loaded={hasStageContent()} ondragover={props.ondragover} ondragleave={props.ondragleave} ondrop={props.ondrop}>
       <Panel pad="none">
         <div class="vbar">
-          <span class="seg"><Segmented label="Image source" size="sm" iconOnly={props.phone || !!props.source} bind:value={seg} onchange={props.onSeg} options={SOURCES} /></span>
+          {props.phone && props.source ? (
+            <span class="source-picker"><Select<Seg> label="Image source" size="sm" bind:value={seg} onchange={props.onSeg} options={SOURCES} /></span>
+          ) : (
+            <span class="seg"><Segmented label="Image source" size="sm" iconOnly={props.phone || !!props.source} bind:value={seg} onchange={props.onSeg} options={SOURCES} /></span>
+          )}
           {props.runOnNote && !hasStageContent() ? <span class="vbar-note" aria-hidden="true">{props.runOnNote}</span> : null}
           {props.source ? (
             <>
@@ -230,7 +256,7 @@ export default function ImagePanel(props: ImagePanelProps) {
                   ) : props.notice === 'error' ? <span class="fi truncate" title={whereOn()}>{whereOn()}</span> : <span class="fi">{waitingText()}</span>}
                 </span>
               ) : null}
-              <Button size="sm" variant="ghost" class="replace" aria-label="Replace image" icon={props.source.kind === 'dataset' ? Images : Upload} onclick={() => (props.source?.kind === 'dataset' ? pickerOpen.set(true) : props.browse())}>Replace</Button>
+              <Button size="sm" variant="ghost" class="replace" aria-label="Replace image" icon={props.phone ? undefined : props.source.kind === 'dataset' ? Images : Upload} onclick={() => (props.source?.kind === 'dataset' ? pickerOpen.set(true) : props.browse())}>Replace</Button>
               <Button size="sm" variant="ghost" class="clear" icon={X} aria-label="Clear image" onclick={props.clear} />
             </>
           ) : props.mediaActive ? (
@@ -286,7 +312,7 @@ export default function ImagePanel(props: ImagePanelProps) {
           </Key>
         ) : null}
 
-        <div class="stage" class:empty={!hasStageContent()} class:compare={!!props.compareStage} style={{ '--ar': props.dims ? `${props.dims.width} / ${props.dims.height}` : undefined }}>
+        <div class="stage" class:empty={!hasStageContent()} class:compare={!!props.compareStage} class:single-view={!!props.source && !!props.dims && !props.compareStage && !props.imageError && !props.liveStage} style={{ '--ar': props.dims ? `${props.dims.width} / ${props.dims.height}` : undefined }}>
           {!hasStageContent() ? (
             <DropZone dragging={props.dragging} samples={props.samples} onbrowse={() => props.browse()} onpick={() => pickerOpen.set(true)} onvideo={props.onOpenVideo} oncamera={props.onStartWebcam} onsample={(ds, img) => props.setSource({ kind: 'dataset', ds, img })} />
           ) : props.liveStage ? (
@@ -296,11 +322,12 @@ export default function ImagePanel(props: ImagePanelProps) {
               {props.imageError ? (
                 <div class="image-failed" role="status"><ImageOff size={18} strokeWidth={1.75} aria-hidden="true" /><span>Image unavailable</span>{props.onImageRetry ? <Button size="sm" variant="secondary" onclick={props.onImageRetry}>Retry</Button> : null}</div>
               ) : props.compareStage ? props.compareStage : (
-                <ZoomStage resetKey={props.zoomResetKey ?? sourceImageKey(props.source)}>
+                <ZoomStage zoom={singleZoom} resetKey={props.zoomResetKey ?? sourceImageKey(props.source)} imageWidth={props.dims.width} imageHeight={props.dims.height}>
                   <DetectionView
                     src={props.src} width={props.dims.width} height={props.dims.height} boxes={props.pred ? props.kept : []}
                     trails={props.pred ? props.trails : undefined} truth={props.truthBoxes} truthOnly={props.truthOnly}
                     classes={props.classes} labels={props.labels} scores={props.scores} only={props.only}
+                    labelSlice={visibleLabelSlice(singleZoom, props.dims.width, props.dims.height)}
                     active={props.activeIdx} selected={props.selectedIdx} onhover={(i) => hover.set(i === null ? null : (props.kept[i] ?? null))}
                     onselect={props.pickFromImage} onload={props.onImageLoad} keepPrevious={props.keepPrevious} alt={props.sourceName}
                   />
@@ -331,16 +358,22 @@ export default function ImagePanel(props: ImagePanelProps) {
           </div>
         ) : null}
 
-        {props.source && props.result ? (
+        {props.source && (props.result || props.compareFacts) ? (
           <p class="pick-line num" class:empty={!sel()} aria-live="polite">
-            <Show when={sel()}>{(s) => <><Swatch color={classColor(s().class)} /><b>{s().name}</b> {score(s().score)}<span class="sep" aria-hidden="true">·</span>{px(s().x2 - s().x1)}×{px(s().y2 - s().y1)} px</>}</Show>
+            <Show when={sel()}>{(s) => <>{props.compareFacts ? <b>{props.compareFacts.side}</b> : null}<Swatch color={classColor(s().class)} /><b>{s().name}</b> {score(s().score)}<span class="sep" aria-hidden="true">·</span>{px(s().x2 - s().x1)}×{px(s().y2 - s().y1)} px</>}</Show>
           </p>
         ) : null}
 
         {props.source && !props.rail ? (
           <>
             <div class="vfoot num">
-              {props.result ? (
+              {props.compareFacts ? (
+                <>
+                  <span class="fi">A <b>{props.compareFacts.countA ?? '—'}</b> · B <b>{props.compareFacts.countB ?? '—'}</b></span>
+                  <span class="fi wide">conf ≥ {conf.get().toFixed(2)}</span>
+                  <span class="grow"></span>
+                </>
+              ) : props.result ? (
                 <>
                   <span class="fi"><b>{props.rows.length}</b> shown <span class="wide">of {num(props.pred?.boxes.length)}{props.cut ? '+' : ''} candidates</span></span>
                   <span class="fi wide">conf ≥ {conf.get().toFixed(2)}</span>
@@ -383,13 +416,23 @@ export default function ImagePanel(props: ImagePanelProps) {
 
 css`
   .zone { display: flex; flex-direction: column; align-items: center; gap: var(--space-4); height: 100%; padding: var(--space-4) var(--space-4) var(--space-8); background: var(--bg-inset); transition: background-color var(--dur-fast) var(--ease-standard); }
-  .finder { display: grid; width: 100%; flex: none; height: clamp(280px, calc(100dvh - 420px), 480px); --vf-pad: var(--space-8) var(--space-6); }
+  .finder { display: grid; width: 100%; flex: none; min-height: clamp(280px, calc(100dvh - 420px), 480px); --vf-pad: var(--space-6); container-type: inline-size; }
+  .sources { display: flex; align-items: center; justify-content: center; gap: var(--space-2); flex-wrap: wrap; }
+  @container (max-width: 639px) {
+    .sources { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: min(100%, 360px); }
+    .sources :global(.btn) { padding-inline: var(--space-2); }
+  }
+  @container (max-width: 359px) {
+    .sources { grid-template-columns: 1fr; width: min(100%, 240px); }
+  }
   .zone.dragging { background: color-mix(in srgb, var(--bg-inset), var(--accent-solid) 6%); }
-  .samples { display: grid; justify-items: center; gap: var(--space-2); width: 100%; max-width: 560px; }
+  .samples { display: grid; justify-items: center; gap: var(--space-3); width: 100%; max-width: 600px; }
+  .samples .overline { display: flex; align-items: center; gap: var(--space-3); width: 100%; color: var(--text-secondary); font-weight: var(--weight-medium); }
+  .samples .overline::before, .samples .overline::after { content: ''; flex: 1; border-top: 1px solid var(--line-default); }
   .samples ul { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--space-2); width: 100%; }
   .samples li { aspect-ratio: 1; }
-  .sample { position: relative; width: 100%; height: 100%; border-radius: var(--radius-sm); overflow: hidden; box-shadow: 0 0 0 1px var(--line-default); transition: box-shadow var(--dur-fast) var(--ease-standard), transform var(--dur-fast) var(--ease-standard); }
-  .sample:hover { box-shadow: 0 0 0 1px var(--text-tertiary); }
+  .sample { position: relative; width: 100%; height: 100%; border-radius: var(--radius-md); overflow: hidden; box-shadow: 0 0 0 1px var(--line-default); transition: box-shadow var(--dur-fast) var(--ease-standard), transform var(--dur-fast) var(--ease-standard); }
+  .sample:hover { box-shadow: 0 0 0 2px var(--accent-line); transform: translateY(-2px); }
   .sample:focus-visible { outline-offset: 2px; }
   .tag { position: absolute; left: 4px; bottom: 4px; max-width: calc(100% - 8px); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding: 0 4px; border-radius: var(--radius-xs); background: var(--bg-overlay); color: var(--text-secondary); font-size: var(--type-sm-size); line-height: 16px; }
   .bar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-3); flex-wrap: wrap; }
@@ -457,6 +500,10 @@ css`
   .more-btn { display: none; flex-shrink: 0; }
   .more-btn :global(svg) { transition: transform var(--dur-fast) var(--ease-standard); }
   .more-btn :global([aria-expanded='true'] svg) { transform: rotate(180deg); }
+  @media (pointer: coarse) {
+    .vfoot { height: auto; min-height: 48px; }
+    .more-btn :global(.btn) { min-height: 44px; }
+  }
   @media (max-width: 1023px) {
     :global(.layout.fit) .stage { height: auto; aspect-ratio: var(--ar); max-height: var(--stage-h); padding: var(--space-1); }
     .stage.empty { height: auto; min-height: 0; }
@@ -464,7 +511,7 @@ css`
   }
   @media (min-width: 768px) and (max-width: 1023px) {
     .zone { padding-bottom: var(--space-4); }
-    .finder { height: auto; --vf-pad: var(--space-6); }
+    .finder { min-height: 0; --vf-pad: var(--space-6); }
     .qconf { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-6); align-items: center; min-height: 48px; padding: 0 var(--space-4); border-top: 1px solid var(--line-subtle); }
     .qconf.single { grid-template-columns: minmax(0, 1fr); }
     .qconf :global(.slider.inline) { grid-template-columns: auto minmax(0, 1fr) 48px; }
@@ -484,7 +531,7 @@ css`
   }
   @media (max-width: 767px) {
     .zone { gap: var(--space-6); padding: var(--space-3) var(--space-3) var(--space-6); }
-    .finder { height: auto; --vf-pad: var(--space-8) var(--space-4); }
+    .finder { min-height: 0; --vf-pad: var(--space-8) var(--space-4); }
     .samples ul, .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .ds-select { width: 100%; }
     .viewer.loaded { margin: 0 calc(-1 * var(--space-4)); }
@@ -492,11 +539,13 @@ css`
     .viewer.loaded .vbar, .viewer.loaded .vfoot, .viewer.loaded .notice, .viewer.loaded .pick-line, .viewer.loaded .qconf { padding-left: var(--space-4); padding-right: var(--space-4); }
     .viewer.loaded .vbar { padding-right: var(--space-2); gap: var(--space-2); }
     .viewer.loaded .vfoot { height: auto; min-height: 40px; flex-wrap: wrap; row-gap: var(--space-1); padding-top: var(--space-1); padding-bottom: var(--space-1); padding-right: var(--space-2); }
-    .vfoot .grow, .vbar .src-dims, .vbar-gap, .vbar :global(.replace .label), .vfoot .wide { display: none; }
+    .vfoot .grow, .vbar .src-dims, .vbar-gap, .vfoot .wide { display: none; }
     .vfoot .more-btn { margin-left: auto; }
     .more-btn { display: inline-flex; }
     .vbar .src-name { display: block; flex: 1; }
-    .vbar :global(.replace) { width: var(--control-sm); padding: 0; }
+    .source-picker { flex: none; width: 100px; }
+    .vbar :global(.replace) { --h: 44px; padding-inline: var(--space-1); }
+    .vbar:has(.source-picker) { gap: var(--space-1); }
     .tap { display: inline; color: var(--text-tertiary); }
     .pick-line { display: flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 var(--space-3); border-top: 1px solid var(--line-subtle); font-size: var(--type-sm-size); color: var(--text-secondary); white-space: nowrap; overflow: hidden; }
     .pick-line.empty { min-height: 0; border-top: 0; }
@@ -505,7 +554,17 @@ css`
     .qconf.covered { visibility: hidden; }
     .qconf { display: flex; align-items: center; gap: var(--space-3); min-height: 48px; padding: 0 var(--space-3); border-top: 1px solid var(--line-subtle); }
     .stage, :global(.layout.fit) .stage { height: auto; aspect-ratio: var(--ar, 4 / 3); max-height: 70vh; }
-    .stage.compare, :global(.layout.fit) .stage.compare { aspect-ratio: auto; max-height: none; height: 440px; }
+    /* The split view leaves space for the divider, model picker and phone dock. */
+    .stage.compare:not(.empty), :global(.layout.fit) .stage.compare:not(.empty) {
+      aspect-ratio: auto; max-height: none; height: clamp(360px, min(62dvh, 100dvh - 308px - env(safe-area-inset-bottom)), 608px);
+    }
+    /* In stacked view the two images share the available height. Keep
+       both images and linked controls in view when scrolled to the stage. */
+    .stage.compare:not(.empty):has(:global(.compare-grid)), :global(.layout.fit) .stage.compare:not(.empty):has(:global(.compare-grid)) {
+      height: clamp(400px, 100dvh - 144px - env(safe-area-inset-bottom), 760px);
+    }
+    .stage.single-view, :global(.layout.fit) .stage.single-view { aspect-ratio: auto; max-height: none; }
+    .stage.single-view :global(.zoom-stage) { aspect-ratio: var(--ar); height: auto; max-height: 65dvh; }
     .stage:not(.empty) { padding: var(--space-1); }
     .stage.empty { aspect-ratio: auto; max-height: none; min-height: 0; }
     .vfoot .faint { display: none; }

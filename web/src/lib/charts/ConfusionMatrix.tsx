@@ -6,7 +6,8 @@ import ChevronsRight from '$icons/chevrons-right';
 import { computed, createUniqueId, css, defaults, effect, Index, onCleanup, signal, tick } from 'fw';
 import { classColor } from '$lib/design/tokens';
 import { prefs } from '$lib/prefs';
-import { FLOOR, labelHigh, rampShare, sharePct } from './confusionInk';
+import { FLOOR, rampShare, sharePct } from './confusionInk';
+import { rampFlip } from './rampInk';
 import { canDismissChartOnEscape } from './pin';
 
 export interface OverviewGeometry { cell: number; gap: number; size: number; }
@@ -21,6 +22,8 @@ export interface ConfusionMatrixProps {
   scale?: boolean;
   values?: 'share' | 'count';
   classIds?: number[];
+  /** Correct matches in the original classes combined into the synthetic (-1) row. */
+  groupedCorrect?: number;
   expose?: (api: ConfusionMatrixApi) => void;
 }
 
@@ -52,10 +55,12 @@ const countText = (n: number) => (n < 1000 ? String(n) : n < 9950 ? `${(n / 1000
 /** Accessible confusion matrix grid with stepped luminance shading, roving tabindex, and horizontal column paging. */
 export default function ConfusionMatrix(props: ConfusionMatrixProps) {
   const p = defaults(props, { label: 'Confusion matrix', maxCell: 72, scale: false });
+  const flip = computed(() => rampFlip(prefs.activeTheme));
   const theme = computed(() => prefs.resolvedTheme), uid = createUniqueId();
   const hovered = signal<At | null>(null), pinned = signal<At | null>(null), focus = signal<At>({ r: 0, c: 0 });
-  const moreRight = signal(false), range = signal<{ first: number; last: number } | null>(null), fit = signal<{ cols: number; cell: number } | null>(null), labelH = signal<number | null>(null);
-  let root!: HTMLDivElement, restoreFocus = false, scrollRaf = 0;
+  const moreRight = signal(false), range = signal<{ first: number; last: number } | null>(null), fit = signal<{ cols: number; cell: number } | null>(null);
+  const readoutH = signal(0), headerH = signal(0);
+  let root!: HTMLDivElement, header!: HTMLDivElement, restoreFocus = false, scrollRaf = 0;
 
   const fixed = computed(() => p.minCell !== undefined);
   const names = computed(() => [...p.classes, 'background']), n = computed(() => names.get().length);
@@ -85,12 +90,19 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
   const rowSums = computed(() => p.matrix.map((row) => row.reduce((a, b) => a + b, 0)));
   const norm = (r: number, c: number) => { const s = rowSums.get()[r] ?? 0; return s ? (p.matrix[r]?.[c] ?? 0) / s : 0; };
   const cells = computed(() => {
-    const t = theme.get(), nm = names.get(), sums = rowSums.get();
+    const t = theme.get(), cutoff = flip.get(), nm = names.get(), sums = rowSums.get();
     return nm.map((rname, r) => nm.map((cname, c) => {
-      const count = p.matrix[r]?.[c] ?? 0, v = norm(r, c), share = sharePct(v);
+      const count = p.matrix[r]?.[c] ?? 0, v = norm(r, c), share = sharePct(v), s = rampShare(v, t);
+      const total = (sums[r] ?? 0).toLocaleString('en-US') + (r !== nm.length - 1 ? '' : sums[r] === 1 ? ' false detection' : ' false detections');
+      const tally = `${count.toLocaleString('en-US')} of ${total}`;
+      const breakdown = r === c && p.classIds?.[r] === -1 && p.groupedCorrect != null
+        ? `${p.groupedCorrect.toLocaleString('en-US')} correct · ${(count - p.groupedCorrect).toLocaleString('en-US')} confused with another grouped class`
+        : '';
       return {
-        zero: !count, v, t: p.values === 'count' ? countText(count) : share, hi: labelHigh(v, t), s: rampShare(v, t),
-        label: `${rname} predicted as ${cname}: ${count.toLocaleString('en-US')} of ${(sums[r] ?? 0).toLocaleString('en-US')}, ${share || '0'}%`,
+        zero: !count, v, t: p.values === 'count' ? countText(count) : share, hi: s > cutoff, s,
+        tally, breakdown, percent: `${share || '0'}%`,
+        label: r === nm.length - 1 && c === nm.length - 1 ? 'Background to background, not applicable'
+          : `${r === nm.length - 1 ? `False detection of ${cname}` : c === nm.length - 1 ? `${rname} missed` : `${rname} predicted as ${cname}`}: ${tally}, ${share || '0'}%${breakdown ? '. ' + breakdown : ''}`,
       };
     }));
   });
@@ -102,25 +114,42 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
   }
   function measureScroll() {
     if (!root || !root.isConnected) return;
+    header.scrollLeft = root.scrollLeft;
     const f = fit.peek();
-    if (!f) return (moreRight.set(root.scrollLeft + root.clientWidth < root.scrollWidth - 1), range.set(null), labelH.set(null));
+    if (!f) return (moreRight.set(root.scrollLeft + root.clientWidth < root.scrollWidth - 1), range.set(null));
     const count = n.peek(), step = f.cell + 2, next = pageRange(root.scrollLeft, step, f.cols, count), cur = range.peek();
     moreRight.set(false);
-    if (!cur || cur.first !== next.first || cur.last !== next.last) range.set(next);
-    const lo = Math.max(0, Math.floor(root.scrollLeft / step)), hi = Math.min(count - 1, Math.ceil((root.scrollLeft + root.clientWidth - HEAD) / step) - 1);
-    const lbls = root.querySelectorAll<HTMLElement>('.colhead .lbl');
-    let maxH = 0;
-    for (let i = lo; i <= hi && i < lbls.length; i++) maxH = Math.max(maxH, Math.min(lbls[i]!.scrollHeight, 72));
-    labelH.set(maxH);
+    if (!cur || cur.first !== next.first || cur.last !== next.last) {
+      range.set(next);
+      // After paging, Tab enters a visible cell instead of scrolling back to
+      // the old column. Never move an already-focused cell during a pan.
+      const at = focus.peek();
+      if (!root.contains(document.activeElement) && (at.c < next.first - 1 || at.c >= next.last)) {
+        focus.set({ r: at.r, c: next.first - 1 });
+      }
+    }
   }
   onCleanup(() => scrollRaf && cancelAnimationFrame(scrollRaf));
-  const onscroll = () => { if (!scrollRaf) scrollRaf = requestAnimationFrame(() => ((scrollRaf = 0), measureScroll())); };
+  const onscroll = () => {
+    header.scrollLeft = root.scrollLeft;
+    if (!scrollRaf) scrollRaf = requestAnimationFrame(() => ((scrollRaf = 0), measureScroll()));
+  };
   const behavior = (): ScrollBehavior => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth');
+  function scrollColumns(left: number) {
+    // Commit the page and its Tab stop together. An animated jump would
+    // temporarily move the stop onto columns that are passing through.
+    root.scrollTo({ left, behavior: 'instant' });
+    measureScroll();
+  }
   const page = (dir: 1 | -1) => {
     const f = fit.peek(), r = range.peek();
-    if (f && r) root.scrollTo({ left: Math.max(0, (r.first - 1 + dir * f.cols) * (f.cell + 2)), behavior: behavior() });
+    if (!f || !r || (dir < 0 ? r.first <= 1 : r.last >= n.peek())) return;
+    scrollColumns(Math.max(0, (r.first - 1 + dir * f.cols) * (f.cell + 2)));
   };
-  const toEdge = (dir: 1 | -1) => root.scrollTo({ left: dir > 0 ? root.scrollWidth : 0, behavior: behavior() });
+  const toEdge = (dir: 1 | -1) => {
+    focus.set({ r: focus.peek().r, c: dir > 0 ? n.peek() - 1 : 0 });
+    scrollColumns(dir > 0 ? root.scrollWidth : 0);
+  };
   const activate = (at: At) => { focus.set(at); hovered.set(at); pinned.set(at); };
   props.expose?.({
     reveal(r: number, c: number, block: ScrollLogicalPosition = 'center') {
@@ -136,10 +165,9 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
     if (!fixed.get()) return;
     void n.get();
     measure();
-    const ro = new ResizeObserver(measure), lro = new ResizeObserver(measureScroll);
+    const ro = new ResizeObserver(measure);
     ro.observe(root);
-    for (const l of root.querySelectorAll('.colhead .lbl')) lro.observe(l);
-    return () => { ro.disconnect(); lro.disconnect(); };
+    return () => ro.disconnect();
   });
   effect(() => {
     if (!fixed.get()) return;
@@ -156,7 +184,16 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
     const r = Number(cell.dataset.r), c = Number(cell.dataset.c);
     return Number.isInteger(r) && Number.isInteger(c) ? { r, c } : null;
   }
-  const onpointerover = (e: PointerEvent) => { const to = cellCoords(e.target), from = to && cellCoords(e.relatedTarget); if (to && !(from && from.r === to.r && from.c === to.c)) hovered.set(to); };
+  // Scrolling a cell under a stationary pointer fires pointerover. Only
+  // actual movement or a click may override the keyboard's pinned reading.
+  let pointerX = NaN, pointerY = NaN;
+  const rememberPointer = (e: PointerEvent) => { pointerX = e.clientX; pointerY = e.clientY; };
+  const onpointermove = (e: PointerEvent) => {
+    if (e.pointerType === 'touch' || (e.clientX === pointerX && e.clientY === pointerY)) return;
+    rememberPointer(e);
+    const at = cellCoords(e.target), old = hovered.peek();
+    if (at && (at.r !== old?.r || at.c !== old.c)) hovered.set(at);
+  };
   const onpointerout = (e: PointerEvent) => { if (cellCoords(e.target) && !cellCoords(e.relatedTarget)) hovered.set(pinned.peek()); };
   const onfocusin = (e: FocusEvent) => { const at = cellCoords(e.target); if (at) activate(at); };
   const onfocusout = (e: FocusEvent) => { if (cellCoords(e.target) && !cellCoords(e.relatedTarget)) (hovered.set(null), pinned.set(null)); };
@@ -181,7 +218,11 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
     const at = { r, c };
     focus.set(at);
     const next = root.querySelector<HTMLElement>(`[data-r="${r}"][data-c="${c}"]`);
-    if (next) (document.activeElement === next ? activate(at) : next.focus());
+    if (next) {
+      if (document.activeElement === next) activate(at);
+      else next.focus({ preventScroll: true });
+      next.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
   }
 
   const dotColor = (i: number) => { const id = i < p.classes.length ? (p.classIds?.[i] ?? i) : -1; return id >= 0 ? classColor(id) : 'var(--text-tertiary)'; };
@@ -197,14 +238,21 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
     root.scrollTo({ left: root.scrollLeft + at.left - box.left - (box.width - at.width) / 2, behavior: behavior() });
   }
 
+  const reading = computed(() => {
+    const at = activeHovered.get();
+    return at && cells.get()[at.r]?.[at.c];
+  });
   const readout = () => (
-    <p class="readout" class:faint={!activeHovered.get()} class:below={!!range.get()} id={`${uid}-readout`}>
+    <p class="readout" class:faint={!activeHovered.get()} class:tracker={fixed.get()} id={`${uid}-readout`} bind:offsetHeight={readoutH}>
       {activeHovered.get() ? (
+        activeHovered.get()!.r === n.get() - 1 && activeHovered.get()!.c === n.get() - 1 ?
+          'Background to background · not applicable' :
         <>
-          <b>{names.get()[activeHovered.get()!.r]}</b> predicted as <b>{names.get()[activeHovered.get()!.c]}</b>:{' '}
-          <span class="num">{(p.matrix[activeHovered.get()!.r]?.[activeHovered.get()!.c] ?? 0).toLocaleString('en-US')}</span> of{' '}
-          <span class="num">{(rowSums.get()[activeHovered.get()!.r] ?? 0).toLocaleString('en-US')}</span> (
-          <span class="num">{`${sharePct(norm(activeHovered.get()!.r, activeHovered.get()!.c)) || '0'}%`}</span>)
+          {activeHovered.get()!.r === n.get() - 1 ? <>False detection of <b>{names.get()[activeHovered.get()!.c]}</b></> :
+            activeHovered.get()!.c === n.get() - 1 ? <><b>{names.get()[activeHovered.get()!.r]}</b> missed</> :
+            <><b>{names.get()[activeHovered.get()!.r]}</b> predicted as <b>{names.get()[activeHovered.get()!.c]}</b></>}:{' '}
+          <span class="num measure">{reading.get()?.tally} ({reading.get()?.percent})</span>
+          {reading.get()?.breakdown ? <span class="num breakdown">{reading.get()!.breakdown}</span> : null}
         </>
       ) : range.get() ? 'Tap a cell for its counts.' : 'Hover, tap or arrow through the cells for counts.'}
     </p>
@@ -257,55 +305,59 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
           </svg>
           <div class="ov-side">
             <div class="range num" role="group" aria-label="Columns in view">
-              <button type="button" class="pg" aria-label="Previous columns" disabled={range.get()!.first <= 1} onclick={() => page(-1)}><ChevronLeft size={16} aria-hidden="true" /></button>
-              <span aria-live="polite">{`Columns ${range.get()!.first}–${range.get()!.last} of ${n.get()}`}</span>
-              <button type="button" class="pg" aria-label={`Next columns${range.get()!.last < n.get() ? ', up to background' : ''}`} disabled={range.get()!.last >= n.get()} onclick={() => page(1)}><ChevronRight size={16} aria-hidden="true" /></button>
+              <button type="button" class="pg" aria-label="Previous columns" aria-disabled={range.get()!.first <= 1} onclick={() => page(-1)}><ChevronLeft size={16} aria-hidden="true" /></button>
+              <span aria-live="polite"><span class="col-caption">Columns </span>{`${range.get()!.first}–${range.get()!.last} of ${n.get()}`}</span>
+              <button type="button" class="pg" aria-label={`Next columns${range.get()!.last < n.get() ? ', up to background' : ''}`} aria-disabled={range.get()!.last >= n.get()} onclick={() => page(1)}><ChevronRight size={16} aria-hidden="true" /></button>
             </div>
-            <span class="sep" aria-hidden="true">·</span>
-            {range.get()!.last < n.get() ? (
-              <button type="button" class="jump" aria-label="Jump to the background column (misses)" onclick={() => toEdge(1)}>Background<ChevronsRight size={14} aria-hidden="true" /></button>
-            ) : (
-              <button type="button" class="jump" onclick={() => toEdge(-1)}><ChevronsLeft size={14} aria-hidden="true" />First columns</button>
-            )}
+            <button
+              type="button" class="jump"
+              aria-label={range.get()!.last < n.get() ? 'Jump to the background column (misses)' : 'First columns'}
+              onclick={() => toEdge(range.get()!.last < n.get() ? 1 : -1)}
+            >
+              {range.get()!.last < n.get() ? <>Background<ChevronsRight size={14} aria-hidden="true" /></> : <><ChevronsLeft size={14} aria-hidden="true" />First columns</>}
+            </button>
           </div>
         </div>
       ) : null}
+      {fixed.get() ? readout() : null}
       <div
-        class="cm"
-        data-scrolls={fit.get() ? true : undefined}
+        class="matrix"
         class:fixed={fixed.get()}
         class:paged={!!fit.get()}
-        class:more-r={moreRight.get()}
-        style={{ '--fit': fit.get() ? `${fit.get()!.cell}px` : undefined, '--label-h': labelH.get() !== null ? `${labelH.get()}px` : undefined, '--n': n.get(), '--min-cell': p.minCell !== undefined ? `${p.minCell}px` : undefined, '--max-cell': `${p.maxCell}px` }}
+        style={{ '--readout-h': `${readoutH.get()}px`, '--header-h': `${headerH.get()}px`, '--fit': fit.get() ? `${fit.get()!.cell}px` : undefined, '--n': n.get(), '--min-cell': p.minCell !== undefined ? `${p.minCell}px` : undefined, '--max-cell': `${p.maxCell}px` }}
         role="grid"
         aria-label={p.label}
         aria-describedby={`${uid}-readout`}
-        ref={(e) => (root = e)}
-        onkeydown={onkeydown}
-        onscroll={onscroll}
-        onpointerover={onpointerover}
-        onpointerout={onpointerout}
-        onfocusin={onfocusin}
-        onfocusout={onfocusout}
-        onclick={onclick}
       >
-        <div class="row" role="row">
-          <div class="corner" role="columnheader"><span>Predicted →</span><span>True ↓</span></div>
+        <div class="tracks headers" role="row" data-scrolls={fit.get() ? true : undefined}
+          ref={(el) => (header = el)} bind:offsetHeight={headerH}>
+          <div class="corner" role="columnheader"><span>Predicted →</span><span>True ↓ · row %</span></div>
           <Index each={names.get()}>{(name, c) => <div class="colhead" role="columnheader" title={name()}><span class="dot" style:background={dotColor(c)}></span><span class="lbl">{name()}</span></div>}</Index>
         </div>
-        <Index each={names.get()}>
-          {(rname, r) => (
-            <div class="row" role="row">
-              <div class="rowhead" role="rowheader" title={rname()}><span class="dot" style:background={dotColor(r)}></span><span class="lbl">{rname()}</span></div>
-              <Index each={names.get()}>{(_c, c) => cellAt(r, c)}</Index>
-            </div>
-          )}
-        </Index>
+        <div class="tracks cm" data-scrolls={fit.get() ? true : undefined} class:more-r={moreRight.get()}
+          ref={(e) => (root = e)}
+          onkeydown={onkeydown}
+          onscroll={onscroll}
+          onpointerdown={rememberPointer}
+          onpointermove={onpointermove}
+          onpointerout={onpointerout}
+          onfocusin={onfocusin}
+          onfocusout={onfocusout}
+          onclick={onclick}
+        >
+          <Index each={names.get()}>
+            {(rname, r) => (
+              <div class="row" role="row">
+                <div class="rowhead" role="rowheader" title={rname()}><span class="dot" style:background={dotColor(r)}></span><span class="lbl">{rname()}</span></div>
+                <Index each={names.get()}>{(_c, c) => cellAt(r, c)}</Index>
+              </div>
+            )}
+          </Index>
+        </div>
       </div>
-      {range.get() ? readout() : null}
       {p.scale ? (
         <div class="scale" aria-hidden="true">
-          <span class="scale-name">Share of the true class</span>
+          <span class="scale-name">Share of row total</span>
           <span class="ramp-key">
             <span class="none"></span>
             <Index each={[0.005, FLOOR[0], FLOOR[1]]}>{(v) => <span class="step" style={{ '--s': rampShare(v(), theme.get()) }}></span>}</Index>
@@ -316,23 +368,27 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
           </span>
         </div>
       ) : null}
-      {!range.get() ? readout() : null}
+      {!fixed.get() ? readout() : null}
     </>
   );
 }
 
 css`
   .row { display: contents; }
-  .cm { display: grid; grid-template-columns: minmax(64px, 96px) repeat(var(--n), minmax(22px, 1fr)); gap: 2px; font-size: var(--type-sm-size); line-height: var(--type-sm-line); overflow-x: auto; }
-  .cm.fixed { grid-template-columns: 96px repeat(var(--n), minmax(var(--min-cell), var(--max-cell))); overscroll-behavior-x: contain; scroll-padding-inline: 98px 24px; }
-  .cm.paged { grid-template-columns: 96px repeat(var(--n), var(--fit)); scroll-snap-type: x mandatory; scroll-padding-inline: 98px 0; }
-  .cm.paged .colhead { scroll-snap-align: start; min-height: 0; height: calc(var(--label-h, 48px) + 16px); }
-  .cm.paged .colhead .lbl { flex-shrink: 0; }
-  .cm.paged .cell { min-width: 0; }
+  .matrix { min-width: 0; }
+  .tracks { display: grid; grid-template-columns: 96px repeat(var(--n), minmax(22px, 1fr)); gap: 2px; font-size: var(--type-sm-size); line-height: var(--type-sm-line); overflow-x: auto; }
+  .headers { overflow: hidden; margin-bottom: 2px; background: var(--bg-panel); }
+  .fixed .headers { position: sticky; z-index: 2; top: calc(var(--size-topbar) + var(--pick-height, 0px) + var(--readout-h)); box-shadow: 0 2px 0 var(--bg-panel); }
+  .fixed .tracks { grid-template-columns: 96px repeat(var(--n), minmax(var(--min-cell), var(--max-cell))); overscroll-behavior-x: contain; scroll-padding-inline: 98px 24px; }
+  .paged .tracks { grid-template-columns: 96px repeat(var(--n), var(--fit)); }
+  .paged .cm { scroll-snap-type: x mandatory; scroll-padding-inline: 98px 0; }
+  .paged .cell[data-r='0'] { scroll-snap-align: start; }
+  .paged .colhead .lbl { flex-shrink: 0; }
+  .paged .cell { min-width: 0; }
   .cm.more-r { mask-image: linear-gradient(to left, transparent, #000 24px); }
   .fixed .corner, .fixed .rowhead { position: sticky; left: 0; z-index: 1; background: var(--bg-panel); box-shadow: 2px 0 0 var(--bg-panel); }
   .fixed .cell { min-width: var(--min-cell); }
-  @media (pointer: coarse) { .cm.fixed { --min-cell: 44px !important; } }
+  @media (pointer: coarse) { .matrix.fixed { --min-cell: 44px !important; } }
   .corner { display: flex; flex-direction: column; justify-content: flex-end; gap: 2px; color: var(--text-tertiary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); padding: 0 0 4px; white-space: nowrap; }
   .colhead { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 4px; min-height: 64px; padding-bottom: 4px; color: var(--text-secondary); }
   .colhead .lbl { writing-mode: vertical-rl; transform: rotate(180deg); max-height: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -352,21 +408,38 @@ css`
   :global([data-theme='dark']) .cell :is(.v, .mark).hi, :global([data-theme='light']) .cell :is(.v, .mark) { color: #000000; }
   :global([data-theme='light']) .cell :is(.v, .mark).hi { color: #ffffff; }
   .cell .v.hi { font-weight: var(--weight-medium); }
-  .range { display: flex; align-items: center; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); white-space: nowrap; }
-  .pg { position: relative; display: grid; place-items: center; width: 28px; height: 28px; border-radius: var(--radius-sm); color: var(--text-secondary); }
-  .pg::after { content: ''; position: absolute; inset: -8px; }
-  .pg:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-primary); }
-  .pg:disabled { color: var(--text-disabled); }
+  .range { display: grid; grid-template-columns: 44px minmax(0, 1fr) 44px; align-items: center; gap: var(--space-1-5); text-align: center; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); white-space: nowrap; }
+  .pg { display: grid; place-items: center; width: 44px; height: 44px; border-radius: var(--radius-md); color: var(--text-secondary); }
+  .pg:focus-visible { outline-offset: -3px; }
+  .pg:hover:not([aria-disabled='true']) { background: var(--bg-hover); color: var(--text-primary); }
+  .pg[aria-disabled='true'] { cursor: default; color: var(--text-disabled); }
   .readout { margin-top: var(--space-3); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
-  .ov { display: flex; align-items: center; gap: var(--space-2); min-height: 44px; margin-bottom: var(--space-3); }
-  .readout.below { min-height: calc(2 * var(--type-sm-line)); }
-  .ov .sep { color: var(--text-tertiary); }
+  .ov { display: flex; align-items: center; gap: var(--space-2); container: matrix-nav / inline-size; margin-bottom: var(--space-3); }
+  .readout.tracker {
+    position: sticky; top: var(--size-topbar); z-index: 3; margin: 0; padding-block: var(--space-2);
+    background: var(--bg-panel); border-bottom: 1px solid var(--line-subtle); overflow-wrap: anywhere;
+  }
+  .fixed .cell { scroll-margin-top: calc(var(--pick-height, 0px) + var(--readout-h) + var(--header-h) + 2px); }
+  .matrix .cell:focus-visible { outline-offset: -3px; box-shadow: inset 0 0 0 4px var(--bg-panel); }
+  @media (max-width: 767px) {
+    .readout.tracker { top: calc(var(--size-topbar) + var(--pick-height, 0px)); min-height: calc(2 * var(--type-sm-line) + var(--space-4) + 1px); }
+  }
+  .measure { display: inline-block; max-width: 100%; white-space: normal; color: var(--text-primary); }
+  .breakdown { display: block; }
   .jump { position: relative; display: inline-flex; align-items: center; gap: var(--space-1); justify-self: start; min-height: 28px; margin-left: calc(var(--space-2) * -1); padding: 0 var(--space-2); border-radius: var(--radius-sm); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary); }
   .jump:hover { background: var(--bg-hover); }
   .jump::after { content: ''; position: absolute; inset: -8px 0; }
   @media (pointer: coarse) { .jump { min-height: 44px; } .jump::after { content: none; } }
-  .ov-side { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--space-1); min-width: 0; }
-  .ov-side .jump { margin-left: 0; padding: 0 var(--space-1); }
+  .ov-side { display: grid; grid-template-columns: 232px 120px; align-items: center; gap: 0 var(--space-2); min-width: 0; }
+  .ov-side .jump { justify-self: stretch; justify-content: center; margin-left: 0; padding: 0 var(--space-1); }
+  @container matrix-nav (max-width: 424px) {
+    .ov-side { grid-template-columns: 1fr; flex: 1; }
+    .ov-side .jump { min-height: 44px; }
+    .ov-side .jump::after { content: none; }
+  }
+  @container matrix-nav (max-width: 292px) {
+    .col-caption { display: block; }
+  }
   .ov-map { display: block; overflow: visible; cursor: pointer; touch-action: manipulation; }
   .ov-cell { fill: color-mix(in oklab, var(--text-primary) calc(var(--s) * 100%), var(--bg-panel)); }
   .ov-cell.zero { fill: var(--bg-panel); stroke: var(--line-subtle); stroke-width: 1; }

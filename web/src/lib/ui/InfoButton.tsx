@@ -9,7 +9,7 @@ import { boundsFor, placeTip, popovers, type Side } from './tooltip';
 /** Maximum characters for a short help definition (two lines at 13 px in a 320 px popover). */
 export const HELP_MAX = 100;
 
-export interface InfoButtonProps { label: string; text?: string; children?: JSX.Element; trigger?: JSX.Element; controls?: string; chart?: boolean; open?: boolean; side?: Side; class?: string; how?: string | (() => JSX.Element); howLabel?: string; }
+export interface InfoButtonProps { label: string; text?: string; children?: JSX.Element; trigger?: JSX.Element; decorativeTrigger?: boolean; controls?: string; chart?: boolean; open?: boolean; side?: Side; class?: string; how?: string | (() => JSX.Element); howLabel?: string; }
 
 export default function InfoButton(props: InfoButtonProps) {
   const p = defaults(props, { chart: false, side: 'bottom', class: '', howLabel: "How it's computed" });
@@ -91,8 +91,8 @@ export default function InfoButton(props: InfoButtonProps) {
 
   return (
     <>
-      <button ref={(el) => (btn = el)} type="button" class={`info-btn ${p.class}`} class:words={!!props.trigger} aria-label={props.trigger ? undefined : p.label} aria-expanded={open.get()} aria-controls={controls.get() ?? popId} onpointerdown={() => (pressedOpen = open.peek())} onclick={onclick}>
-        {props.trigger ? <>{props.trigger}<span class="sr-only">{`. ${p.label}`}</span></> : <Info size={14} aria-hidden="true" />}
+      <button ref={(el) => (btn = el)} type="button" class={`info-btn ${p.class}`} class:words={!!props.trigger} aria-label={props.trigger && !p.decorativeTrigger ? undefined : p.label} aria-expanded={open.get()} aria-controls={controls.get() ?? popId} onpointerdown={() => (pressedOpen = open.peek())} onclick={onclick}>
+        {props.trigger ? <>{props.trigger}{!p.decorativeTrigger ? <span class="sr-only">{`. ${p.label}`}</span> : null}</> : <Info size={14} aria-hidden="true" />}
       </button>{' '}
       {!controls.get() ? (
         <span ref={pop} id={popId} class="info-pop" class:open={open.get() && !native} popover={native ? 'auto' : undefined} ontoggle={(e: Event) => open.set((e as ToggleEvent).newState === 'open')}>

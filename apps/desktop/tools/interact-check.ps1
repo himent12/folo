@@ -88,13 +88,16 @@ function Key([int]$vk, [string]$mods = "") {
 function Keys([string]$text) { [FoloDrive]::Type($script:h, $text); Settle 200 }
 function Wheel([double]$x, [double]$y, [int]$notches) { [FoloDrive]::Wheel($script:h, (D $x), (D $y), 120 * $notches); Settle }
 function Cap { [FoloDrive]::Capture($script:h) }
-# Pixels that animate by themselves (the breathing status dot, a progress shimmer) are learned from two
-# captures of a still state and left out of every comparison; a launch or a resize starts over.
+# Learn pixels that animate by themselves (the breathing status dot, a progress shimmer) from a still
+# window. A launch or a resize starts over.
 $script:mask = $null
 function Learn {
-    $a = Cap; Settle 450; $b = Cap
-    $m = [FoloDrive]::LiveMask($a, $b, 2)
-    $a.Dispose(); $b.Dispose()
+    # Dots can start on different frames. One can keep the same opacity on
+    # either side of a peak even while another changes. Learn both intervals
+    # in the still window, before sending any input.
+    $a = Cap; Settle 240; $b = Cap; Settle 270; $c = Cap
+    $m = [FoloDrive]::Or([FoloDrive]::LiveMask($a, $b, 2), [FoloDrive]::LiveMask($b, $c, 2))
+    $a.Dispose(); $b.Dispose(); $c.Dispose()
     $script:mask = if ($script:mask -and $script:mask.Length -eq $m.Length) { [FoloDrive]::Or($script:mask, $m) } else { $m }
 }
 function Snap { Cap }
@@ -153,7 +156,7 @@ function Guard {
 }
 
 # Sidebar rows (logical y) at 1280x800.
-$nav = [ordered]@{ overview = 62.7; datasets = 94.7; runs = 126.7; models = 158.7; benchmarks = 190.7; playground = 222.7 }
+$nav = [ordered]@{ overview = 106; datasets = 144; runs = 182; models = 220; benchmarks = 298; playground = 336 }
 # The palette's panel (logical) at 1280x800.
 $panel = @(320, 88, 640, 490)
 
@@ -187,19 +190,19 @@ try {
             # immediate WM_MOUSELEAVE, so hover cannot be held there. The off-screen run covers it.
             "SKIP  hover, button hover and tooltip steps: no cursor on a private desktop (see the off-screen run)"
         } else {
-        Point 66 94.7; Settle
+        Point 66 $nav.datasets; Settle
         Pass "hover a sidebar item: the hover style appears" (-not (Same $before (Snap))) ""
         Away
         Pass "the mouse leaves: it clears" (Same $before (Snap)) ""
-        $newRun = @(604, 54, 110, 40)
-        Point 660 73; Settle
+        $newRun = @(1156, 64, 104, 40)
+        Point 1206 84; Settle
         Pass "hover a button (New run): the hover style appears" (-not (Same $before (Snap) $newRun)) ""
         Point 120 560; Settle
         Pass "moving off the button clears it" (Same $before (Snap) $newRun) ""
         Away
 
         # Tooltip: the Runs count badge has one; it shows after the 500 ms delay, goes when the mouse leaves.
-        Point 205 127; Settle 150
+        Point 205 $nav.runs; Settle 150
         $early = Snap
         Settle 800
         $late = Snap
@@ -217,7 +220,7 @@ try {
         $pre = Snap
         Click 66 $nav.playground; Away
         Pass "click sidebar playground: the page changes" (-not (Same $pre (Snap))) ""
-        Click 66 712.7; Away
+        Click 66 692; Away
         MatchStep "click sidebar settings" "settings" "nav-settings"
         Click 66 $nav.overview; Away
         MatchStep "click sidebar overview" "overview" "nav-overview"
@@ -309,7 +312,7 @@ try {
         Learn
         $corner = @(860, 640, 420, 160)
         $plain = Snap
-        Click 1049 73; Away
+        Click 1049 84; Away
         Pass "a toast appears" (-not (Same $plain (Snap) $corner)) ""
         Settle 4600
         $ok = Same $plain (Snap) $corner
@@ -333,15 +336,15 @@ try {
     if (Wants "playground") {
         Launch @("--scenario", "playground", "--width", "1280", "--height", "800")
         Learn
-        $value = @(1195, 330, 50, 26)   # the "0.35" label
+        $value = @(1195, 338, 50, 26)   # the "0.35" label
         $before = Snap
-        [FoloDrive]::Drag($script:h, (D 1104.7), (D 343.3), (D 50), 0, 10); Away
+        [FoloDrive]::Drag($script:h, (D 1104.7), (D 351.3), (D 50), 0, 10); Away
         $dragged = Snap
-        [FoloDrive]::Drag($script:h, (D 1154.7), (D 343.3), (D -50), 0, 10); Away
+        [FoloDrive]::Drag($script:h, (D 1154.7), (D 351.3), (D -50), 0, 10); Away
         Pass "drag the slider: the value follows, and back" ((-not (Same $before $dragged $value)) -and (Same $before (Snap) $value)) ""
-        $sel = @(953, 173, 287, 32)
+        $sel = @(953, 185, 287, 32)
         $model = Snap
-        Click 1096 189; Settle 400
+        Click 1096 201; Settle 400
         $open = Snap
         Key 0x28; Key 0x0D; Settle 400; Away
         $picked = Snap
@@ -358,12 +361,12 @@ try {
         Key 0x4E "ctrl"; Settle 600
         $open = Snap
         Pass "Ctrl+N opens the New run dialog (its scrim dims the sidebar)" (-not (Same $runs $open $brand)) ""
-        $name = @(300, 138, 334, 34)
+        $name = @(300, 158, 334, 34)
         Keys "my-run"; Settle 200
         Pass "fill: the name field takes typing" (-not (Same $open (Snap) $name)) ""
-        $ds = @(648, 138, 334, 34)
+        $ds = @(648, 158, 334, 34)
         $d0 = Snap
-        Click 814 154; Settle 400
+        Click 814 174; Settle 400
         Key 0x28; Key 0x0D; Settle 400; Away
         Pass "the Dataset select picks with the keyboard" (-not (Same $d0 (Snap) $ds)) ""
         # Scroll Schedule (and the Epochs slider) into view before interacting with it, and assert the

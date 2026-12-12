@@ -45,7 +45,7 @@ export default function Segmented<T extends string>(props: SegmentedProps<T>) {
 }
 
 css`
-  .seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--seg-edge, var(--line-control)); max-width: 100%; justify-self: start; overflow-x: auto; scrollbar-width: none; }
+  .seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--seg-edge, var(--line-default)); max-width: 100%; justify-self: start; overflow-x: auto; scrollbar-width: none; }
   .seg.wrap { flex-wrap: wrap; overflow-x: visible; }
   .seg:focus { outline: none; }
   button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: calc(var(--control-md) - 6px); padding: 0 var(--space-3); border-radius: var(--radius-sm); border: 1px solid transparent; color: var(--text-secondary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); font-weight: var(--weight-regular); white-space: nowrap; transition: background-color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
@@ -56,7 +56,9 @@ css`
   .tip { display: inline-flex; cursor: not-allowed; }
   .tip > button { pointer-events: none; }
   button:disabled, [aria-disabled='true'] button.on { color: var(--text-disabled); }
-  button.on { background: var(--bg-raised); border-color: var(--line-control); color: var(--text-primary); font-weight: var(--weight-medium); }
+  button.on { background: var(--bg-raised); border-color: var(--line-control); color: var(--text-primary); font-weight: var(--weight-semibold); box-shadow: var(--shadow-sm); }
+  :global([data-theme='light']) button.on { background: var(--bg-panel); }
+  button.on .meta { color: var(--text-secondary); }
   .meta { color: var(--text-tertiary); font-weight: var(--weight-regular); font-variant-numeric: tabular-nums; }
   button:focus-visible { outline-offset: 0; }
   @media (pointer: coarse) { button, .sm button { height: 44px; min-width: 44px; padding: 0 12px; } button.icon-only, .sm button.icon-only { width: 44px; } }

@@ -45,6 +45,7 @@ pub use export::{
 #[cfg(test)]
 pub(crate) use page::filter_detections;
 pub(crate) use page::{detections_json, pick_val_samples};
+pub(crate) use thresholds::calibrated_classes;
 pub use thresholds::{
     MAX_THRESHOLDS_JSON_BYTES, PlayThresholdsState, calibration_to_overrides, effective_conf,
     export_calibration_json, export_thresholds_json, filter_detections_with_per_class, fmt_threshold,

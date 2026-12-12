@@ -169,6 +169,7 @@ export function keepSession(k: Kept): (model: string, s: Source, runOn: string, 
     k.onRestorePerClassOrigin?.(perClassOrigin);
     if (notify) {
       const n = Object.keys(norm).length, from = h.modelName ? ` from ${h.modelName}` : '';
+      toast.clear('model-thresholds');
       toast.success(
         'Calibrated thresholds applied',
         n > 0 ? `Global ${formatConfThreshold(h.globalConf)} and ${n} ${n === 1 ? 'class threshold' : 'class thresholds'}${from}.` : `Global confidence ${formatConfThreshold(h.globalConf)}${from}.`,

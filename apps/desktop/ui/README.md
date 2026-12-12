@@ -120,7 +120,7 @@ Where the tests are:
 | `src/app/tests.rs`, `src/elements/tests/`, `src/window/tests/` | unit tests on the headless platform: the runtime (entities, effects, subscriptions, executors); the elements; the window's layout, frames, keys and mouse (asserting on the `Scene` and on callbacks, never on pixels) |
 | `src/text/tests/`, `src/geometry/tests.rs` | the text front against `FixedTextSystem` (layout cache, wrapping, truncation, painting); the geometry types |
 | `src/raster/quad.rs` | the quads' span decomposition against the shader formula at every pixel |
-| `src/platform/windows/tests.rs` | the Win32 backend on real windows that are never shown, driven by their messages |
+| `src/platform/windows/tests.rs`, `src/platform/windows/tests/accessibility.rs` | hidden Win32 windows, including COM navigation, activation and stale providers |
 | `tests/raster/` | the renderer: the incremental invariant on random scenes, exactness against GPUI's formulas, degenerate input, cache bounds |
 | `tests/style/` | style refinement, the `Styled` methods the app calls (`styled.rs` fails to compile if one is missing), the taffy mapping, painting, paths, SVG icons, images, easing |
 | `tests/portable_text.rs` | the cosmic-text backend with the bundled Geist fonts (off Windows, or with `portable-text`) |
@@ -150,6 +150,50 @@ whose view renders a closure, and its first frame drawn. The app's own tests use
 
 The winit backend's shared code (events, keys, the custom caption, presenting) also runs on Windows through the
 `winit` feature, which is how it is exercised without a Linux or macOS desktop.
+
+## Windows UI Automation
+
+`window/accessibility.rs` records explicitly named controls during paint. The Win32 backend in
+`platform/windows/accessibility/` exposes them in Tab order, including their clipped bounds, keyboard focus,
+enabled state and supported patterns. Use `.accessible("Public label", AccessibleRole::Button)` with
+`.track_focus` and a single click listener for Invoke. Disabled buttons keep their name and Tab stop
+without a click listener. Named switches use Toggle. For a number or slider, add `.on_accessible_value`
+to support writing through Value or RangeValue. Without a setter the value is read-only. Build dynamic
+descriptions only when `window.accessibility_requested()` is true. If a client attaches during a nested
+update, the outer update publishes the initial tree for the retained root. There is no provider on winit,
+headless or in `FOLO_UI_OFFSCREEN` mode. The Win32 bridge's `accessibility/nullable.rs` initializes
+optional COM interface outputs so a missing sibling, pattern, host or focus returns a null pointer.
+
+Keep names static and values explicitly public. Never pass element keys, paths, IDs, arbitrary labels,
+secrets or free-form text. Desktop's shared controls opt in as follows.
+
+- New run exposes the name field for focus only. Epochs, final epochs without mosaic, learning rate and
+  maximum hours expose their numeric text when shown. Invalid nonnumeric input stays private.
+- Selected New run, Playground and Run controls expose slider ranges and the current segmented choice.
+  Focus a segmented control and use the arrows. Dropdowns support ExpandCollapse and announce the highlighted
+  option, its position and whether it is selected. A dataset includes image, split and class counts. A model
+  includes its architecture, input size, detection head and mAP when available. Use arrows to browse and Enter
+  to select. Private names stay out of the descriptions.
+- In Labeling, `IndexedButton` adds a number to a fixed name. Each visible annotation reports its class
+  number, pixel size and selection state. Invoke it to toggle selection. The numbered class buttons change
+  the drawing class or reclassify the selection. Changing images or editing the draft invalidates old controls.
+- Focus Training charts on a Run to read the epoch and values. Left and Right step through epochs,
+  Up and Down switch metrics, Home and End jump, and Escape clears the cursor. Loss reports raw values
+  for visible series, including when the plotted curve is smoothed.
+- On a model, focus Precision and recall. Use Left and Right to inspect mean precision and any highlighted
+  curve at a given recall. Each numbered class row reports AP50, AP50–95, precision, recall and pin state.
+  Invoke a row to pin or unpin it. Try `--scenario model+pr-focus`.
+- In the same model, focus the confusion matrix. The arrow keys change the cell. Its read-only value reports
+  class numbers, count and row share. The last row covers false positives and the last column covers
+  misses. Use `--scenario model+matrix-focus` to try it.
+
+Run `ui\examples\uia-smoke.ps1 -Exe "$env:CARGO_TARGET_DIR\debug\folo-desktop.exe"` from
+`apps/desktop` after building Desktop. It runs the demo and a .NET UI Automation client on a private
+desktop via `tools/sandbox-run.ps1`. The client verifies navigation, focus, bounds, opening and closing
+a dialog, numeric edits, sliders, dropdowns, segmented choices, Run and model chart readouts, pinning a curve,
+matrix navigation, retrying an unavailable image, annotation selection and
+reclassification, rejection of stale and disabled actions and the state change of a switch. UI Automation clients
+can activate a window even when it is off screen. Use this sandbox for real client checks.
 
 ## System appearance
 

@@ -96,6 +96,33 @@ fn run_history_on_completion_supersedes_held_and_failed_reads_and_draws_retry() 
 }
 
 #[test]
+fn memory_recovery_keeps_the_raw_diagnostic_available_on_demand() {
+    let mut h = AppHarness::open_at(960., 620.);
+    h.nav(Route::Run("run_e4f0".into()));
+    h.assert_keys(&["run-retry-cfg", "run-error-details"]);
+    h.activate_settle("run-error-details");
+    h.check(|t| t.run_error_details.as_deref() == Some("run_e4f0"));
+    h.activate_settle("run-error-details");
+    h.check(|t| t.run_error_details.is_none());
+}
+
+#[test]
+fn cloud_instance_link_opens_the_matching_settings_row() {
+    let api = Arc::new(MockBackend::with_cloud_runs(4200, true).cloud_trouble());
+    let mut h = AppHarness::open_api_keys(api, 960., 620., Mode::Dark);
+    h.nav(Route::Run("run_c2e1".into()));
+    let id = h.read(|t| cloud_run(t).instance_id.unwrap());
+    h.activate_settle("cloud-instance");
+    h.check_eq(|t| t.route.clone(), Route::Settings);
+    assert!(h.is_focused(&format!("cloud-run-{id}")));
+    assert!(h.read(|t| t.page_scroll.offset().y < px(0.)));
+    h.nav(Route::Overview);
+    h.drive_settle(|t, w, cx| t.open_cloud_settings(Some("no-longer-listed".into()), w, cx));
+    assert!(h.is_focused("set-jump-Cloud"));
+    assert!(h.read(|t| t.cloud.reveal_instance.is_none() && t.page_scroll.offset().y < px(0.)));
+}
+
+#[test]
 fn cloud_phases_billing_warnings_silent_worker_ledger_and_spot_preemption() {
     use CloudPhase as CP;
     use PhaseState::*;
@@ -189,6 +216,10 @@ fn cloud_phases_billing_warnings_silent_worker_ledger_and_spot_preemption() {
     h.read(|t| {
         let c = cloud_run(t);
         assert_eq!(c.phase, CP::Training);
+        let mut run = t.store.run("run_c2e1").unwrap().clone();
+        assert!(t.store.run_is_stale(&run));
+        run.cloud.as_mut().unwrap().unanswered_since = None;
+        assert!(!t.store.run_is_stale(&run));
         let since = c.unanswered_since.as_deref().and_then(crate::api::time::parse).unwrap();
         let (mark, words, to_settings) = panel_warning(&c, false, false, since).unwrap();
         let at = crate::api::time::local_deadline(since, since);

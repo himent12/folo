@@ -36,23 +36,56 @@ images you may not share with them.
    place, not copied). A job holds up to 10000 images; JPEG, PNG, BMP and WebP.
 3. **Pick the agent and press Label.** Images turn from pending to labeled as the calls come back; the panel
    shows progress, the tokens the agent reported, and the log. Stop ends the run at once and keeps what is done.
-4. **Review.** Open an image to move, resize, relabel, delete or draw boxes: press `1`–`9` (or click the quick class
+4. **Review.** If the picture fails to load, use **Retry** on the image. Studio keeps your draft and
+   pauses editing, saving and approval until you can see the image. You can still move to another image.
+   Use `Enter` on **Retry** to return to the editor. Release the key and press it again to save or
+   approve the visible image. Holding it down never approves a sequence of images. Choosing **Save**
+   with the keyboard returns focus to **Edit boxes** if you’re still on the same image.
+   On a touch screen, tap a box to select it or swipe to scroll. Choose **Draw** to draw, move
+   or resize by dragging, then **Done** to scroll again. **Add box** starts a box in the centre of the image.
+   Drag from the centre of a small box to move it, or from a handle to resize it. The header counts unsaved
+   boxes as you work. Use **Next unlabeled** to jump to an image that still needs boxes.
+
+   With a keyboard, press `1`–`9` (or click the quick class
    bar) to switch the active drawing class or reclassify the selected box, `D` to duplicate the selected box, `P` (or
    **Copy prev**) to copy boxes from the nearest preceding labeled image in the current filter (falling back to the
    job's full image order when filtering to unlabeled images), `Delete`/`Backspace` to remove
-   it, arrow keys to nudge or `Alt`+arrows to resize (`Shift` for 10× steps), and `Ctrl+Z`/`⌘Z` to undo or
+   it, arrow keys to nudge or `Alt`+arrows to resize by one image pixel (`Shift` for ten), and `Ctrl+Z`/`⌘Z` to undo or
    `Ctrl+Shift+Z`/`Ctrl+Y` (`⌘Shift+Z`/`⌘Y`) to redo across up to 200 states per image (held-arrow nudges or resizes
    group into one step until released; desktop viewports also show a compact keyboard hint strip). Saving marks it as labeled by hand
-   and reviewed (Enter saves and opens the next image to review, Ctrl+S or ⌘S saves and stays; its tile then says
-   Edited and Reviewed). When the agent's boxes are right, **Looks right** (Enter) marks them reviewed and opens the next
+   and reviewed. With focus on the canvas, `Enter` saves and advances. `Ctrl+S` or `⌘S` saves and stays on
+   the image. Its tile then says Edited and Reviewed. When the agent's boxes are right, **Looks right** (Enter) marks them reviewed and opens the next
    image to review; the To review and Reviewed filters and the count in the header show how far you are. A save or
    a Looks right is made on the boxes you see: if another tab, the CLI or an agent changed them first, nothing is
-   saved or marked, your edits stay, and the editor shows the new boxes to look at again. If the agent got an image wrong in a way you can describe, ask it again with a note ("the boxes are too
-   loose", "that is a van, not a truck"). If the agent cannot answer, the image keeps the boxes it had, reviewed or
-   not, and the editor says why. Failed images wait for the next run.
+   saved or marked, your edits stay, and the editor shows the new boxes to look at again. To ask the agent for
+   a correction, describe the change in the editor, for example “Tighten the box around the handle.” If the
+   request fails, the editor explains why and keeps the boxes and review status. Failed images wait for the next run.
 5. **Create dataset.** The labeled images become a YOLO dataset under the server's data dir, split into train and
    val, registered and ready for a training run. Images without labels are left out; a labeled image without
    boxes is kept as a background image. The job stays, so you can add images, label them and export again.
+
+## Review in FOLO Desktop
+
+Open **Labeling**, choose a job and filter the images by review status or class. Use the numbered colour
+buttons to choose a drawing class or reclassify the selected box. Short windows and jobs with more than
+three classes use a swatch menu to leave room for the box list. On Windows, assistive tools can select
+numbered boxes and read each box's class number, dimensions and selection state.
+**Shortcuts** lists the keys for moving between images, editing boxes, saving and approving.
+In compact windows, **Agent** takes you to the labeling controls and **Back to review** returns to the image.
+Hover or focus a thumbnail for its filename and status. A check marks a reviewed image, a ring means it needs
+review, a clock means the agent is labeling it, a dot means pending, and a cross marks a failure.
+
+Choose **Add box** to place a box in the centre and focus the canvas. While the canvas has focus, press
+`N` to add another box, `[` or `]` to select a box, the arrow keys to move it and `Ctrl` + arrows to resize it.
+Hold `Shift` to work in ten-pixel steps. Holding down an arrow key counts as one edit for undo.
+
+While the image and its preview are unavailable, Desktop keeps your draft and pauses edits and approval.
+Choose **Retry image** to reload the same frame or **Skip** to move on. Each approval needs a new key press
+or click.
+
+**Approve & next** marks an image reviewed. On an already reviewed image, **Next** advances without saving
+again. To undo approval without changing the boxes or their source, choose **Mark not reviewed**. Save or
+discard any edits and resolve conflicts first.
 
 ## From a script or an agent
 An agent (Claude Code, Codex, Antigravity, any MCP client) can run the whole loop itself through FOLO's MCP server
@@ -293,7 +326,6 @@ own images, and prints what the agent reported using.
 - Boxes only (no masks or keypoints), up to 80 classes and 10000 images per job.
 - One agent run per job at a time; several jobs can run side by side.
 - `folo serve --mock` has no agent labeling. Studio's own demo mode (`?mock=1`) simulates it for a look around.
-- Not yet in FOLO Desktop: use Studio, `folo label`, the MCP tools or the HTTP API.
 - A run lives in the process that started it: `folo label start` without a `folo serve` on the data dir, and
   `folo mcp` in embedded mode, keep running until it ends (the MCP server stops it when the client disconnects).
 - An agent reviewing through MCP sees each image at 1024 px on the long side by default (`size` goes up to 1568):

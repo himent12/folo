@@ -58,7 +58,15 @@ pub enum InputEvent {
     Changed(SharedString),
 }
 
+/// Opt-in metadata for the shared dialog widget. Only numeric fields expose a value.
+#[derive(Clone, Copy)]
+pub(crate) enum PublicField {
+    Label(&'static str),
+    Number(&'static str),
+}
+
 pub struct TextInput {
+    public_field: std::cell::Cell<Option<PublicField>>,
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
@@ -90,6 +98,7 @@ impl EventEmitter<InputEvent> for TextInput {}
 impl TextInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
+            public_field: Default::default(),
             focus_handle: cx.focus_handle().tab_stop(true),
             content: SharedString::default(),
             placeholder: placeholder.into(),
@@ -102,6 +111,34 @@ impl TextInput {
             scroll_x: px(0.),
             masked: false,
         }
+    }
+
+    /// Bind the public label of this field for its next render. Masked inputs always stay private.
+    pub(crate) fn label_for_render(&self, field: Option<PublicField>) {
+        self.public_field.set(field);
+    }
+
+    fn accessible_role(&self) -> Option<(&'static str, folo_ui::AccessibleRole)> {
+        use folo_ui::AccessibleRole;
+        let field = self.public_field.take()?;
+        if self.masked {
+            return None;
+        }
+        Some(match field {
+            PublicField::Label(name) => (name, AccessibleRole::Edit),
+            PublicField::Number(name) => {
+                let value = if self.content.len() <= 64
+                    && self.content.trim().parse::<f64>().is_ok_and(f64::is_finite)
+                {
+                    self.content.clone()
+                } else if self.content.is_empty() {
+                    "".into()
+                } else {
+                    "Invalid number".into()
+                };
+                (name, AccessibleRole::Number { value })
+            }
+        })
     }
 
     pub fn masked(mut self) -> Self {
@@ -571,8 +608,28 @@ impl Render for TextInput {
                 $el $( .on_action(cx.listener(|$this, _: &$act, $w, $cx| { $body })) )+
             };
         }
+        let mut field = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .key_context("TextInput")
+            .track_focus(&self.focus_handle(cx))
+            .cursor(CursorStyle::IBeam);
+        if let Some((name, role)) = self.accessible_role() {
+            let editable = matches!(role, folo_ui::AccessibleRole::Number { .. });
+            field = field.accessible(name, role).when(editable, |d| {
+                d.on_accessible_value(cx.listener(|this, v, _, cx| {
+                    if !this.masked
+                        && let folo_ui::AccessibleValue::Number(text) = v
+                    {
+                        this.set_text(text.clone(), cx);
+                    }
+                }))
+            });
+        }
         on_actions!(
-            div().flex().flex_1().min_w_0().overflow_hidden().key_context("TextInput").track_focus(&self.focus_handle(cx)).cursor(CursorStyle::IBeam);
+            field;
             Backspace => |t, w, cx| t.delete_to(t.prev_char(), w, cx),
             Delete => |t, w, cx| t.delete_to(t.next_char(t.cursor_offset()), w, cx),
             Left => |t, _, cx| t.move_to(if t.selected_range.is_empty() { t.prev_char() } else { t.selected_range.start }, cx),
@@ -657,6 +714,38 @@ fn utf16_to_utf8(s: &str, offset: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{follow_caret, mask, masked_offset, one_line, unmasked_offset, utf16_to_utf8};
+
+    #[test]
+    fn numeric_accessibility_is_opt_in_and_never_echoes_private_or_masked_text() {
+        use super::{PublicField, TextInput};
+        use folo_ui::{AccessibleRole, AppContext, HeadlessApp};
+        HeadlessApp::new(Default::default()).update(|cx| {
+            let entity = cx.new(|cx| TextInput::new("100", cx));
+            entity.update(cx, |field, cx| {
+                field.set_text("123", cx);
+                assert!(field.accessible_role().is_none());
+                field.label_for_render(Some(PublicField::Label("Run name")));
+                assert_eq!(field.accessible_role(), Some(("Run name", AccessibleRole::Edit)));
+                let numeric = Some(PublicField::Number("Epochs"));
+                field.label_for_render(numeric);
+                assert_eq!(
+                    field.accessible_role(),
+                    Some(("Epochs", AccessibleRole::Number { value: "123".into() }))
+                );
+                assert!(field.accessible_role().is_none());
+                field.set_text("private text", cx);
+                field.label_for_render(numeric);
+                assert_eq!(
+                    field.accessible_role(),
+                    Some(("Epochs", AccessibleRole::Number { value: "Invalid number".into() }))
+                );
+                field.set_text("123", cx);
+                field.masked = true;
+                field.label_for_render(numeric);
+                assert!(field.accessible_role().is_none());
+            });
+        });
+    }
 
     #[test]
     fn pasted_text_becomes_one_line_without_control_characters() {

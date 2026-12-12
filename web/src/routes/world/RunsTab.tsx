@@ -1,16 +1,16 @@
-// World Training Runs tab: runs table with W×H/memory/latent/cloud badges, live SSE Run Detail, and New World Run dialog.
+// World Training Runs tab: runs table with W×H/memory/latent/cloud badges, live SSE Run Detail, and New world run dialog.
 import Activity from '$icons/activity';
 import CircleStop from '$icons/circle-stop';
 import Cloud from '$icons/cloud';
 import Play from '$icons/play';
 import Plus from '$icons/plus';
 import Trash2 from '$icons/trash-2';
-import { computed, css, effect, For, onCleanup, signal, untrack } from 'fw';
+import { bindable, computed, css, effect, For, onCleanup, signal, untrack } from 'fw';
 import { hub } from '$lib/api/index';
 import type {
   SystemInfo, WorldDataset, WorldEpoch, WorldModel, WorldRun, WorldSample, WorldStep,
 } from '$lib/api/types';
-import { deviceName, num, pct } from '$lib/format';
+import { deviceName, pct } from '$lib/format';
 import Badge from '$lib/ui/Badge';
 import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
@@ -25,6 +25,8 @@ import WorldRunDetail, { type ResolvedWorldSample, type WorldPlaygroundTarget } 
 import { formatPsnr, formatWorldSize } from './worldCanvas';
 
 export interface RunsTabProps {
+  createOpen?: boolean;
+  setupAction?: JSX.Element;
   runs: WorldRun[];
   datasets: WorldDataset[];
   models: WorldModel[];
@@ -86,7 +88,7 @@ export default function RunsTab(props: RunsTabProps) {
   const epochs = signal<WorldEpoch[]>([]);
   const samples = signal<ResolvedWorldSample[]>([]);
   const detailErr = signal<unknown>(null);
-  const createOpen = signal(false);
+  const createOpen = bindable(props, 'createOpen', false);
 
   // Auto-select first run (without clobbering a freshly created run before list refresh finishes)
   effect(() => {
@@ -276,8 +278,8 @@ export default function RunsTab(props: RunsTabProps) {
   return (
     <div class="world-runs" data-world-tab="runs">
       <Panel
-        title="World Training Runs"
-        meta={props.runs.length ? `${num(props.runs.length)} runs` : undefined}
+        title="Training runs"
+        meta={!props.datasets.length && !props.loading ? 'Add a dataset first' : undefined}
         pad="none"
         actions={() => (
           <Button
@@ -287,22 +289,22 @@ export default function RunsTab(props: RunsTabProps) {
             disabled={props.datasets.length === 0}
             onclick={() => createOpen.set(true)}
           >
-            New World Run
+            New world run
           </Button>
         )}
       >
-        <div class="scroll">
+        <div>
           <table class="table" aria-label="World training runs">
             {props.runs.length > 0 ? (
               <thead>
                 <tr>
                   <th>Name</th>
-                  <th style:width="92px">Status</th>
-                  <th class="hide-md" style:width="180px">Arch · Size</th>
+                  <th class="hide-sm" style:width="92px">Status</th>
+                  <th class="hide-md" style:width="180px">Architecture</th>
                   <th class="hide-md" style:width="124px">Dataset</th>
                   <th class="r hide-sm" style:width="88px">Epoch</th>
                   <th class="r hide-sm" style:width="98px">Best PSNR</th>
-                  <th class="r hide-lg" style:width="84px">ACS Acc</th>
+                  <th class="r hide-lg" style:width="84px">ACS</th>
                   <th class="hide-lg" style:width="156px">Device</th>
                   <th class="r" style:width="76px">Actions</th>
                 </tr>
@@ -311,13 +313,15 @@ export default function RunsTab(props: RunsTabProps) {
             <tbody>
               {props.error && !props.runs.length ? (
                 <TableState cols={9}><ErrorState error={props.error} title="Could not load world runs" retry={props.onRefresh} /></TableState>
-              ) : !props.loading && props.runs.length === 0 ? (
+              ) : props.loading && !props.runs.length ? (
+                <TableState cols={9}><p role="status">Loading runs…</p></TableState>
+              ) : props.runs.length === 0 ? (
                 <TableState cols={9}>
                   <EmptyState
                     icon={Activity}
                     title="No world runs yet"
-                    description="Start a world training run on any registered world dataset to watch live flow-matching loss, PSNR, action conditioning accuracy, and rollout samples."
-                    actions={props.datasets.length > 0 ? () => <Button icon={Plus} onclick={() => createOpen.set(true)}>New World Run</Button> : undefined}
+                    description={props.datasets.length ? "Start training to follow loss, validation metrics and predicted frames." : "Generate an episode dataset in Datasets before starting a run."}
+                    actions={props.setupAction}
                   />
                 </TableState>
               ) : (
@@ -341,25 +345,29 @@ export default function RunsTab(props: RunsTabProps) {
                         <td>
                           <div class="name-cell">
                             <span class="name">{r().name}</span>
+                            <span class="sub phone-progress">
+                              <StatusBadge plain run={r()} />
+                              <span>{`Epoch ${r().epoch} / ${r().epochs}`}</span>
+                            </span>
                             <div class="row-badges hide-sm">
-                              {mem() > 0 ? <Badge mono>{`mem ${mem()}ch`}</Badge> : null}
+                              {mem() > 0 ? <Badge>{`mem ${mem()}ch`}</Badge> : null}
                               {r().config.vae_id ? <Badge tone="accent">Latent</Badge> : null}
                               {isCloud() ? <Badge tone="info"><Cloud size={11} strokeWidth={1.75} aria-hidden="true" /><span>Cloud</span></Badge> : null}
                             </div>
                           </div>
                         </td>
-                        <td><StatusBadge plain run={r()} /></td>
+                        <td class="hide-sm"><StatusBadge plain run={r()} /></td>
                         <td class="hide-md">
                           <span class="arch-size">
                             <Ident value={r().config.arch} />
                             <span class="num muted">{formatWorldSize(r().config.width, r().config.height, r().config.imgsz)}</span>
                           </span>
                         </td>
-                        <td class="hide-md muted">{r().dataset_name ?? r().config.dataset_id}</td>
+                        <td class="hide-md muted wrap">{r().dataset_name ?? r().config.dataset_id}</td>
                         <td class="r num hide-sm">{`${r().epoch} / ${r().epochs}`}</td>
                         <td class="r num hide-sm">{formatPsnr(r().best?.val_psnr_1step)}</td>
                         <td class="r num hide-lg">{r().best ? pct(r().best!.acs_acc, 1) : '—'}</td>
-                        <td class="hide-lg muted">{deviceName(r().device)}</td>
+                        <td class="hide-lg muted wrap">{deviceName(r().device)}</td>
                         <td class="r" onclick={(e) => e.stopPropagation()}>
                           <div class="row-acts">
                             {playable() ? (
@@ -419,15 +427,17 @@ export default function RunsTab(props: RunsTabProps) {
 
 css`
   .world-runs { display: flex; flex-direction: column; gap: var(--space-4); }
-  .scroll { overflow-x: auto; }
+  .table td:first-child, .table .wrap { white-space: normal; overflow-wrap: anywhere; padding-block: var(--space-2); }
+  .table .phone-progress { display: none; }
   .name-cell { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; min-width: 0; }
   .name { font-weight: var(--weight-medium); color: var(--text-primary); min-width: 0; overflow-wrap: anywhere; }
   .row-badges { display: inline-flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; }
-  .arch-size { display: inline-flex; align-items: center; gap: var(--space-2); }
+  .arch-size { display: inline-flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
   .row-acts { display: inline-flex; align-items: center; gap: var(--space-1); justify-content: flex-end; }
   @media (max-width: 767px) {
     .row-badges { display: none; }
-    .table td:first-child { white-space: normal; }
-    .table :is(th, td) { padding: 0 var(--space-2); }
+    .name-cell { gap: var(--space-1); }
+    .table .phone-progress { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--space-2); width: 100%; }
+    .table :is(th, td) { padding-inline: var(--space-2); }
   }
 `;

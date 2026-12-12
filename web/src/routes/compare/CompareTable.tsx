@@ -287,7 +287,7 @@ export default function CompareTable(props: CompareTableProps) {
         <table class="table fixed" class:two={pairMode.get()} style:min-width={pairMode.get() ? undefined : `${SETTING_COL + props.chosen.length * RUN_COL_MIN}px`}>
           <thead>
             <tr>
-              <th style:width={shared.get() ? undefined : `${pairMode.get() ? PAIR_SETTING_COL : SETTING_COL}px`}></th>
+              <th style:width={shared.get() ? undefined : `${pairMode.get() ? PAIR_SETTING_COL : SETTING_COL}px`} scope="col"><span class="sr-only">Setting</span></th>
               <For each={shown.get()} key={(r) => r.id}>
                 {(r) => (
                   <th>
@@ -295,7 +295,7 @@ export default function CompareTable(props: CompareTableProps) {
                       <span class="th-name" class:truncate={!pairMode.get()} title={pairMode.get() ? undefined : r().name}>{r().name}</span>
                       {props.chosen.length > 1 ? (
                         r() === base.get() ? <span class="base-tag">Baseline</span> : (
-                          <button type="button" class="set-base" aria-label={`Make ${r().name} the baseline`} title="Make this run the baseline" onclick={() => setBaseline(r())}>
+                          <button type="button" class="set-base" aria-label={`Swap baseline to ${r().name}`} title="Make this run the baseline" onclick={() => setBaseline(r())}>
                             <ArrowLeftRight size={12} aria-hidden="true" />Swap
                           </button>
                         )

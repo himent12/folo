@@ -22,13 +22,7 @@ $capture = Join-Path $PSScriptRoot "capture.ps1"
 
 $scenarios = @(& $Exe --list-scenarios | Where-Object { $_ })
 if ($Only.Count -gt 0) { $scenarios = @($scenarios | Where-Object { $Only -contains $_ }) }
-# The extra sizes, as in shoot-all.ps1.
-$minSet = @("overview", "overview+empty", "run-live", "run-live+charts-focus", "dataset", "playground", "models", "new-run", "settings+cloud", "settings+cloud+trouble", "cloud-connect", "cloud-connect+remote", "new-run+cloud", "run-cloud+syncing", "run-cloud+training")
-$wideSet = @("overview", "overview+empty", "run-live", "model", "settings+cloud", "run-cloud+training")
-$jobs = New-Object System.Collections.Generic.List[object]
-foreach ($s in $scenarios) { $jobs.Add(@($s, 1280, 800)) }
-foreach ($s in $minSet) { if ($scenarios -contains $s) { $jobs.Add(@($s, 960, 620)) } }
-foreach ($s in $wideSet) { if ($scenarios -contains $s) { $jobs.Add(@($s, 1680, 1050)) } }
+$jobs = @(& (Join-Path $PSScriptRoot "review-sizes.ps1") -Scenarios $scenarios)
 
 # Warm-up launch (font and file caches), so the first real capture isn't caught mid-load.
 & $capture -Exe $Exe -Scenario $scenarios[0] -Out (Join-Path $Dir "warmup.png") -DelayMs $DelayMs | Out-Null

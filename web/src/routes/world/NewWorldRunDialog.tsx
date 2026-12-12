@@ -10,7 +10,7 @@ import type {
 } from '$lib/api/types';
 import {
   availabilityNote, DEFAULT_HOURS, hasCloud, MAX_HOURS, maxCost, menuOrder, MIN_HOURS, offerLine, pickOffer,
-  providerName, validHours,
+  providerName, stopAfterHint, validHours,
 } from '$lib/cloud';
 import { pricePerHour, sentence, usd } from '$lib/format';
 import { prefs } from '$lib/prefs';
@@ -18,6 +18,7 @@ import { href } from '$lib/router';
 import Button from '$lib/ui/Button';
 import Dialog from '$lib/ui/Dialog';
 import Field from '$lib/ui/Field';
+import { DialogStatus } from '$lib/ui/feedback';
 import Input from '$lib/ui/Input';
 import Meta from '$lib/ui/Meta';
 import Segmented from '$lib/ui/Segmented';
@@ -101,7 +102,7 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
   let refreshOffers = false;
 
   const createBusy = signal(false);
-  const createErr = signal<string | null>(null);
+  const status = new DialogStatus();
 
   const cloudOn = computed(() => hasCloud(props.system));
   const onCloud = computed(() => cloudOn.get() && cloudTarget.get() !== LOCAL);
@@ -149,7 +150,7 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
 
   // Clear stale error when dialog re-opens
   effect(() => {
-    if (props.open) untrack(() => createErr.set(null));
+    if (props.open) untrack(() => status.clear());
   });
 
   const datasetOptions = computed(() => props.datasets.map((d) => ({ value: d.id, label: d.name })));
@@ -202,43 +203,43 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
   async function submitCreate(e: SubmitEvent) {
     e.preventDefault();
     if (createBusy.peek()) return;
-    if (!formDatasetId.peek()) { createErr.set('Select a world dataset first.'); return; }
+    if (!formDatasetId.peek()) { status.show('error', 'Select a world dataset first.'); return; }
 
     const epochs = parseWholeInt(formEpochs.peek());
     if (epochs === null || epochs < 1 || epochs > 10_000) {
-      createErr.set('Epochs must be an integer between 1 and 10,000.');
+      status.show('error', 'Epochs must be an integer between 1 and 10,000.');
       return;
     }
     const batch = parseWholeInt(formBatch.peek());
     if (batch === null || batch < 1 || batch > 1024) {
-      createErr.set('Batch size must be an integer between 1 and 1,024.');
+      status.show('error', 'Batch size must be an integer between 1 and 1,024.');
       return;
     }
     const width = parseWholeInt(formWidth.peek());
     if (width === null || width < 8 || width > 512 || width % 8 !== 0) {
-      createErr.set('Width must be a multiple of 8 between 8 and 512 px.');
+      status.show('error', 'Width must be a multiple of 8 between 8 and 512 px.');
       return;
     }
     const height = parseWholeInt(formHeight.peek());
     if (height === null || height < 8 || height > 512 || height % 8 !== 0) {
-      createErr.set('Height must be a multiple of 8 between 8 and 512 px.');
+      status.show('error', 'Height must be a multiple of 8 between 8 and 512 px.');
       return;
     }
     const contextFrames = parseWholeInt(formContext.peek());
     if (contextFrames === null || contextFrames < 1 || contextFrames > 16) {
-      createErr.set('Context frames must be an integer between 1 and 16.');
+      status.show('error', 'Context frames must be an integer between 1 and 16.');
       return;
     }
     const denoiseSteps = parseWholeInt(formDenoise.peek());
     if (denoiseSteps === null || denoiseSteps < 1 || denoiseSteps > 128) {
-      createErr.set('Denoise steps must be an integer between 1 and 128.');
+      status.show('error', 'Denoise steps must be an integer between 1 and 128.');
       return;
     }
 
     const memoryChannels = Number(formMemory.peek()) || 0;
     const bpttSteps = parseWholeInt(formBptt.peek());
     if (bpttSteps === null || bpttSteps < 1 || bpttSteps > 64) {
-      createErr.set('BPTT steps must be an integer between 1 and 64.');
+      status.show('error', 'BPTT steps must be an integer between 1 and 64.');
       advancedOpen.set(true);
       return;
     }
@@ -248,7 +249,7 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
     if (sfRaw !== '') {
       const sf = Number(sfRaw);
       if (!Number.isFinite(sf) || sf < 0 || sf > 1) {
-        createErr.set('Self-forcing probability must be a number between 0 and 1.');
+        status.show('error', 'Self-forcing probability must be a number between 0 and 1.');
         advancedOpen.set(true);
         return;
       }
@@ -260,7 +261,7 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
     if (termRaw !== '') {
       const t = parseWholeInt(termRaw);
       if (t === null || t < 1 || t > 64) {
-        createErr.set('Terminal oversample must be an integer between 1 and 64.');
+        status.show('error', 'Terminal oversample must be an integer between 1 and 64.');
         advancedOpen.set(true);
         return;
       }
@@ -273,12 +274,12 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
     if (onCloud.peek()) {
       const offer = selectedOffer.peek();
       if (!offer) {
-        createErr.set('Pick a cloud GPU offer first.');
+        status.show('error', 'Pick a cloud GPU offer first.');
         return;
       }
       const hours = Number(cloudHours.peek());
       if (!Number.isFinite(hours) || !validHours(hours)) {
-        createErr.set(`Stop-after limit must be between ${MIN_HOURS} and ${MAX_HOURS} hours.`);
+        status.show('error', `Stop-after limit must be between ${MIN_HOURS} and ${MAX_HOURS} hours.`);
         return;
       }
       compute = { connection_id: cloudTarget.peek(), offer_id: offer.id, max_hours: hours };
@@ -309,14 +310,14 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
     };
 
     createBusy.set(true);
-    createErr.set(null);
+    status.clear();
     try {
       const created = await hub.api.createWorldRun(payload);
       props.onOpenChange(false);
       formName.set('');
       props.onCreated(created);
     } catch (err) {
-      createErr.set(err instanceof Error ? err.message : String(err));
+      status.show('error', err instanceof Error ? err.message : String(err));
     } finally {
       createBusy.set(false);
     }
@@ -327,79 +328,91 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
       size="lg"
       open={props.open}
       onclose={() => props.onOpenChange(false)}
-      title="New World Training Run"
-      description="Train an action-conditioned flow-matching world model on a registered dataset."
+      title="New world run"
+      status={status}
       footer={() => (
         <>
           <Button variant="ghost" onclick={() => props.onOpenChange(false)}>Cancel</Button>
-          <Button variant="primary" type="submit" form="world-run-form" loading={createBusy.get()}>Start Training</Button>
+          <Button variant="primary" type="submit" form="world-run-form" loading={createBusy.get()}>Start training</Button>
         </>
       )}
     >
       <form id="world-run-form" class="dialog-form" onsubmit={(e) => void submitCreate(e)}>
-        <Field label="World dataset" for="wrun-ds" error={createErr.get()}>
-          <Select id="wrun-ds" label="World dataset" value={formDatasetId.get()} options={datasetOptions.get()} onchange={(v) => formDatasetId.set(v)} />
-        </Field>
-        <Field label="Run name" for="wrun-name" optional>
-          <Input id="wrun-name" placeholder="Auto from dataset + arch" value={formName.get()} oninput={(e) => formName.set((e.currentTarget as HTMLInputElement).value)} />
-        </Field>
-        <Field label="Architecture">
-          <Segmented<WorldArch> label="World model architecture" size="sm" value={formArch.get()} onchange={(v) => formArch.set(v)} options={ARCH_OPTIONS} />
-        </Field>
+        <div class="two-col source">
+          <Field label="World dataset" for="wrun-ds">
+            <Select id="wrun-ds" label="World dataset" value={formDatasetId.get()} options={datasetOptions.get()} onchange={(v) => formDatasetId.set(v)} />
+          </Field>
+          <Field label="Run name" for="wrun-name" optional>
+            <Input id="wrun-name" placeholder="Use dataset and architecture" value={formName.get()} oninput={(e) => formName.set((e.currentTarget as HTMLInputElement).value)} />
+          </Field>
+        </div>
+        <section class="group">
+          <h3>Model and frames</h3>
+          <Field label="Architecture">
+            <Segmented<WorldArch> wrap label="World model architecture" size="sm" value={formArch.get()} onchange={(v) => formArch.set(v)} options={ARCH_OPTIONS} />
+          </Field>
 
-        {/* Rectangular Width × Height resolution presets + custom inputs */}
-        <Field label="Resolution (W × H)" hint="Multiples of 8 between 8 and 512 px.">
-          <div class="res-stack">
-            <div class="preset-row" role="group" aria-label="Resolution presets">
-              <For each={WORLD_SIZE_PRESETS} key={(p) => p.label}>
-                {(p) => {
-                  const active = () => Number(formWidth.get()) === p().width && Number(formHeight.get()) === p().height;
-                  return (
-                    <button
-                      type="button"
-                      class="preset-chip num"
-                      class:on={active()}
-                      aria-pressed={active()}
-                      onclick={() => applyPreset(p().width, p().height)}
-                    >
-                      {p().label}
-                    </button>
-                  );
-                }}
-              </For>
+          {/* Rectangular Width × Height resolution presets + custom inputs */}
+          <Field label="Resolution presets" hint="Multiples of 8 between 8 and 512 px.">
+            <div class="res-stack">
+              <div class="preset-row" role="group" aria-label="Resolution presets">
+                <For each={WORLD_SIZE_PRESETS} key={(p) => p.label}>
+                  {(p) => {
+                    const active = () => Number(formWidth.get()) === p().width && Number(formHeight.get()) === p().height;
+                    return (
+                      <button
+                        type="button"
+                        class="preset-chip num"
+                        class:on={active()}
+                        aria-pressed={active()}
+                        onclick={() => applyPreset(p().width, p().height)}
+                      >
+                        {p().label}
+                      </button>
+                    );
+                  }}
+                </For>
+              </div>
+              <div class="two-col">
+                <Field label="Width (px)" for="wrun-width">
+                  <Input id="wrun-width" type="number" min={8} max={512} step={8} value={formWidth.get()} oninput={(e) => formWidth.set((e.currentTarget as HTMLInputElement).value)} />
+                </Field>
+                <Field label="Height (px)" for="wrun-height">
+                  <Input id="wrun-height" type="number" min={8} max={512} step={8} value={formHeight.get()} oninput={(e) => formHeight.set((e.currentTarget as HTMLInputElement).value)} />
+                </Field>
+              </div>
             </div>
-            <div class="two-col">
-              <Field label="Width (px)" for="wrun-width">
-                <Input id="wrun-width" type="number" min={8} max={512} step={8} value={formWidth.get()} oninput={(e) => formWidth.set((e.currentTarget as HTMLInputElement).value)} />
-              </Field>
-              <Field label="Height (px)" for="wrun-height">
-                <Input id="wrun-height" type="number" min={8} max={512} step={8} value={formHeight.get()} oninput={(e) => formHeight.set((e.currentTarget as HTMLInputElement).value)} />
-              </Field>
-            </div>
+          </Field>
+        </section>
+        <section class="group">
+          <h3>Training</h3>
+          <div class="two-col">
+            <Field label="Epochs" for="wrun-ep">
+              <Input id="wrun-ep" type="number" min={1} max={10000} value={formEpochs.get()} oninput={(e) => formEpochs.set((e.currentTarget as HTMLInputElement).value)} />
+            </Field>
+            <Field label="Batch size" for="wrun-batch">
+              <Input id="wrun-batch" type="number" min={1} max={1024} value={formBatch.get()} oninput={(e) => formBatch.set((e.currentTarget as HTMLInputElement).value)} />
+            </Field>
           </div>
-        </Field>
 
-        <div class="two-col">
-          <Field label="Epochs" for="wrun-ep">
-            <Input id="wrun-ep" type="number" min={1} max={10000} value={formEpochs.get()} oninput={(e) => formEpochs.set((e.currentTarget as HTMLInputElement).value)} />
-          </Field>
-          <Field label="Batch size" for="wrun-batch">
-            <Input id="wrun-batch" type="number" min={1} max={1024} value={formBatch.get()} oninput={(e) => formBatch.set((e.currentTarget as HTMLInputElement).value)} />
-          </Field>
-        </div>
+          <div class="two-col">
+            <Field label="Context frames" for="wrun-ctx">
+              <Input id="wrun-ctx" type="number" min={1} max={16} value={formContext.get()} oninput={(e) => formContext.set((e.currentTarget as HTMLInputElement).value)} />
+            </Field>
+            <Field label="Denoise steps" for="wrun-denoise">
+              <Input id="wrun-denoise" type="number" min={1} max={128} value={formDenoise.get()} oninput={(e) => formDenoise.set((e.currentTarget as HTMLInputElement).value)} />
+            </Field>
+          </div>
 
-        <div class="two-col">
-          <Field label="Context frames" for="wrun-ctx">
-            <Input id="wrun-ctx" type="number" min={1} max={16} value={formContext.get()} oninput={(e) => formContext.set((e.currentTarget as HTMLInputElement).value)} />
+          <Field label="ODE solver">
+            <Segmented<WorldOdeSolver> wrap label="ODE solver" size="sm" value={formSolver.get()} onchange={(v) => formSolver.set(v)} options={SOLVER_OPTIONS} />
           </Field>
-          <Field label="Denoise steps" for="wrun-denoise">
-            <Input id="wrun-denoise" type="number" min={1} max={128} value={formDenoise.get()} oninput={(e) => formDenoise.set((e.currentTarget as HTMLInputElement).value)} />
-          </Field>
-        </div>
 
-        <Field label="ODE solver">
-          <Segmented<WorldOdeSolver> label="ODE solver" size="sm" value={formSolver.get()} onchange={(v) => formSolver.set(v)} options={SOLVER_OPTIONS} />
-        </Field>
+          <div class="switches prediction">
+            <Switch label="Predict reward" checked={formReward.get()} onchange={(v) => formReward.set(v)} />
+            <Switch label="Predict episode end" checked={formDone.get()} onchange={(v) => formDone.set(v)} />
+          </div>
+        </section>
 
         {/* Cloud compute picker (reuses detector New Run cloud connection/offer pattern) */}
         {cloudOn.get() ? (
@@ -445,7 +458,7 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
                 <Field
                   label="Stop after"
                   for="wrun-hours"
-                  hint={selectedProvisions.get() && maxCostUsd.get() !== null ? `Max ${usd(maxCostUsd.get()!)}` : '0.25–720 hours'}
+                  hint={stopAfterHint(selectedProvisions.get(), maxCostUsd.get())}
                 >
                   <Input
                     id="wrun-hours"
@@ -463,11 +476,6 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
           </div>
         ) : null}
 
-        <div class="switches">
-          <Switch label="Predict scalar reward" checked={formReward.get()} onchange={(v) => formReward.set(v)} />
-          <Switch label="Predict terminal (done) flag" checked={formDone.get()} onchange={(v) => formDone.set(v)} />
-        </div>
-
         {/* Advanced / SOTA recipe section */}
         <details
           class="advanced"
@@ -476,12 +484,12 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
         >
           <summary>
             <ChevronRight size={14} aria-hidden="true" />
-            <span>Advanced · SOTA recipe</span>
-            <span class="faint">memory, BPTT, self-forcing, cache, VAE</span>
+            <span>Advanced settings</span>
+            <span class="faint">Memory, BPTT, self-forcing, cache and VAE</span>
           </summary>
           <div class="adv-body">
-            <Field label="Recurrent spatial memory" hint="Bottleneck spatial memory channels across autoregressive steps.">
-              <Segmented<string>
+            <Field label="Recurrent spatial memory" hint="Keep these channels between rollout steps.">
+              <Segmented<string> wrap
                 label="Recurrent spatial memory channels"
                 size="sm"
                 value={formMemory.get()}
@@ -493,7 +501,7 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
               <Field label="BPTT steps" for="wrun-bptt" hint="1–64 rollout steps per batch">
                 <Input id="wrun-bptt" type="number" min={1} max={64} value={formBptt.get()} oninput={(e) => formBptt.set((e.currentTarget as HTMLInputElement).value)} />
               </Field>
-              <Field label="Self-forcing prob" for="wrun-sf" optional hint="0–1 (blank = trainer default)">
+              <Field label="Self-forcing probability" for="wrun-sf" optional hint="0–1, or leave blank for the default">
                 <Input id="wrun-sf" type="number" min={0} max={1} step="any" placeholder="Default" value={formSelfForcing.get()} oninput={(e) => formSelfForcing.set((e.currentTarget as HTMLInputElement).value)} />
               </Field>
             </div>
@@ -507,9 +515,9 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
                 optional
                 hint={
                   onCloud.get()
-                    ? 'Local only — cloud world runs train in pixel space'
+                    ? 'Cloud runs train in pixel space.'
                     : vaeSuggestions.get().length
-                      ? `${vaeSuggestions.get().length} registered WorldVae available · leave empty for pixel space`
+                      ? 'Choose a VAE or leave blank for pixel space.'
                       : 'Leave empty for pixel space'
                 }
               >
@@ -517,7 +525,7 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
                   id="wrun-vae"
                   disabled={onCloud.get()}
                   list={!onCloud.get() && vaeSuggestions.get().length ? 'wrun-vae-options' : undefined}
-                  placeholder={onCloud.get() ? 'Local only' : 'Optional registered WorldVae ID (leave empty for pixel space)'}
+                  placeholder={onCloud.get() ? 'Local only' : 'VAE ID'}
                   value={onCloud.get() ? '' : formVaeId.get()}
                   oninput={(e) => formVaeId.set((e.currentTarget as HTMLInputElement).value)}
                 />
@@ -552,22 +560,38 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
 }
 
 css`
-  .dialog-form { display: flex; flex-direction: column; gap: var(--space-3); }
-  .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
+  .dialog-form, .group { display: flex; flex-direction: column; min-width: 0; gap: var(--space-4); }
+  .group { gap: var(--space-3); border-top: 1px solid var(--line-subtle); padding-top: var(--space-4); }
+  h3 { font-size: var(--type-md-size); font-weight: var(--weight-semibold); }
+  .dialog-form :global(.seg) { width: 100%; }
+  .dialog-form :global(.seg button) { flex: 1; }
+  .two-col { display: grid; align-items: start; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
   .res-stack { display: flex; flex-direction: column; gap: var(--space-2); }
-  .preset-row { display: flex; flex-wrap: wrap; gap: var(--space-1); }
-  .preset-chip { height: var(--control-sm); padding: 0 var(--space-2); border-radius: var(--radius-sm); border: 1px solid var(--line-control); background: var(--bg-inset); color: var(--text-secondary); font-size: var(--type-sm-size); cursor: pointer; }
+  .preset-row { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+  .res-stack { container-type: inline-size; }
+  @container (max-width: 379px) { .preset-row .preset-chip { flex-basis: 27%; } }
+  .preset-chip { flex: 1 1 auto; min-height: var(--control-md); padding: 0 var(--space-2); border-radius: var(--radius-sm); border: 1px solid var(--line-control); background: var(--bg-inset); color: var(--text-secondary); font-size: var(--type-sm-size); cursor: pointer; }
   .preset-chip.on { background: var(--bg-active); border-color: var(--text-primary); color: var(--text-primary); font-weight: var(--weight-medium); }
-  .switches { display: flex; flex-direction: column; gap: var(--space-2); }
+  .prediction { display: grid; gap: var(--space-6); grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .adv-body .switches { display: flex; flex-direction: column; gap: var(--space-2); }
   .cloud-box { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3); border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--line-subtle); }
   .cloud-hint { font-size: var(--type-sm-size); color: var(--text-secondary); }
   .hint-link { color: var(--accent-text); text-decoration: underline; }
   .offer-err { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
   .err-inline { font-size: var(--type-sm-size); color: var(--danger-text); }
   .advanced { border-top: 1px solid var(--line-subtle); padding-top: var(--space-3); }
-  .advanced summary { display: flex; align-items: center; gap: var(--space-2); cursor: pointer; font-size: var(--type-sm-size); font-weight: var(--weight-medium); color: var(--text-primary); list-style: none; }
+  .advanced summary { display: flex; flex-wrap: wrap; min-height: var(--control-lg); align-items: center; gap: var(--space-2); cursor: pointer; font-size: var(--type-sm-size); font-weight: var(--weight-medium); color: var(--text-primary); list-style: none; }
   .advanced summary::-webkit-details-marker { display: none; }
-  .advanced[open] summary svg { transform: rotate(90deg); }
+  .advanced[open] summary :global(svg) { transform: rotate(90deg); }
   .adv-body { display: flex; flex-direction: column; gap: var(--space-3); margin-top: var(--space-3); }
-  @media (max-width: 767px) { .two-col { grid-template-columns: minmax(0, 1fr); } }
+  @media (hover: hover) { .preset-chip:hover { border-color: var(--line-control-hover); } }
+  @media (pointer: coarse) {
+    .preset-chip, .advanced summary, .switches :global(.switch) { min-height: 44px; }
+    .dialog-form :global(.seg button) { padding-inline: var(--space-2); }
+  }
+  @media (max-width: 767px) {
+    .source, .prediction, .adv-body .two-col, .cloud-box .two-col { grid-template-columns: minmax(0, 1fr); }
+    .prediction { gap: var(--space-2); }
+    .advanced summary .faint { width: 100%; }
+  }
 `;

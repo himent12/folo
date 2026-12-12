@@ -30,6 +30,8 @@ describe('oom', () => {
       new ApiError(507, 'gpu_out_of_memory', 'the GPU ran out of memory (x)', 'lower `batch`'),
       new ApiError(500, 'internal', 'wgpu backend: OutOfMemory'),
     ]) expect(isOom(yes)).toBe(true);
+    expect(isOom('Allocation failed', 'gpu_out_of_memory')).toBe(true);
+    expect(isOom(null, 'gpu_out_of_memory')).toBe(true);
     for (const no of [
       'dataset folder is gone', 'invalid config: out of memory? no',
       new ApiError(400, 'invalid_config', 'batch 4096 would run out of memory'),
@@ -43,7 +45,7 @@ describe('oom', () => {
       oomDetail('the GPU ran out of memory'), oomDetail(null),
     ]).toEqual(['wgpu backend: Out of Memory', 'gpu:0 out of memory: tried to allocate 2.25 GiB', null, null]);
 
-    expect(oomFixes(cfg({ batch: 32, imgsz: 960, arch: 'folo-m' })).map((f) => f.label)).toEqual(['Retry with batch 16', 'Retry at 640 px', 'Retry with folo-s']);
+    expect(oomFixes(cfg({ batch: 32, imgsz: 960, arch: 'folo-m' })).map((f) => f.label)).toEqual(['Review with batch 16', 'Review at 640 px', 'Review with folo-s']);
     expect(oomFixes(cfg({ batch: 4 })).map((f) => f.kind)).toEqual(['imgsz', 'arch', 'batch']);
     expect(oomFixes(cfg({ batch: 1 })).map((f) => f.kind)).toEqual(['imgsz', 'arch']);
     const [b, s] = oomFixes(cfg({ batch: 7, imgsz: 1024 }));
@@ -56,16 +58,16 @@ describe('oom', () => {
 
   it('fits fixes with headroom/calibration, bounds search concurrency, and falls back in vramForecaster', async () => {
     const fixes = await fitFixes(full(), 16 * GiB, reference);
-    expect(fixes[0]).toMatchObject({ kind: 'batch', label: 'Retry with batch 8', query: { batch: '8' }, fits: true });
+    expect(fixes[0]).toMatchObject({ kind: 'batch', label: 'Review with batch 8', query: { batch: '8' }, fits: true });
     expect(fixes[0]!.vram! / GiB).toBeCloseTo(13.6, 1);
     expect(referenceVram('folo-m', 960, 16, false) / GiB).toBeCloseTo(26.9, 1);
     expect([fitsGpu(fixes[0]!.vram!, 16 * GiB), fitsGpu(referenceVram('folo-m', 960, 9, false), 16 * GiB)]).toEqual([true, false]);
-    expect(fixes.map((f) => f.label)).toEqual(['Retry with batch 8', 'Retry at 640 px, batch 19', 'Retry with folo-s, batch 16']);
+    expect(fixes.map((f) => f.label)).toEqual(['Review with batch 8', 'Review at 640 px, batch 19', 'Review with folo-s, batch 16']);
     expect(fixes.every((f) => f.fits && fitsGpu(f.vram!, 16 * GiB))).toBe(true);
     expect(fixes[1]!.query).toEqual({ imgsz: '640', batch: '19' });
 
     const tight: VramOf = async (c) => ({ bytes: c.batch >= 16 ? 15 * GiB : 7 * GiB, measured: false });
-    expect((await fitFixes(full({ batch: 32, imgsz: 320, arch: 'folo-n' }), 16 * GiB, tight))[0]).toMatchObject({ label: 'Retry with batch 15', fits: true });
+    expect((await fitFixes(full({ batch: 32, imgsz: 320, arch: 'folo-n' }), 16 * GiB, tight))[0]).toMatchObject({ label: 'Review with batch 15', fits: true });
 
     const low = full({ arch: 'folo-n', batch: 32, imgsz: 640 });
     const k = oomCalibration(low, 16 * GiB);
@@ -80,7 +82,7 @@ describe('oom', () => {
     expect(huge.slice(1).every((f) => f.fits === false)).toBe(true);
     expect(await fitFixes(full(), null, reference)).toEqual(oomFixes(full()));
     expect((await fitFixes(full({ batch: 32 }), 16 * GiB, async (c) => ({ bytes: c.batch * GiB, measured: false })))[0]).toMatchObject({
-      kind: 'batch', label: 'Retry with batch 14', query: { batch: '14' }, vram: 14 * GiB, fits: true,
+      kind: 'batch', label: 'Review with batch 14', query: { batch: '14' }, vram: 14 * GiB, fits: true,
     });
 
     let out = 0, peak = 0;
@@ -112,8 +114,8 @@ describe('oom', () => {
 
     const f = await fitFix(full({ batch: 16 }), 16 * GiB, reference);
     expect([
-      f && useLabel(f), useLabel({ kind: 'imgsz', label: 'Retry at 640 px, batch 16', query: {} }),
-      useLabel({ kind: 'cpu', label: 'Retry on the CPU', query: {} }),
+      f && useLabel(f), useLabel({ kind: 'imgsz', label: 'Review at 640 px, batch 16', query: {} }),
+      useLabel({ kind: 'cpu', label: 'Review on the CPU', query: {} }),
       await fitFix(full(), 16 * GiB, async () => ({ bytes: 99 * GiB, measured: false })),
     ]).toEqual(['Use batch 8', 'Use 640 px, batch 16', 'Use the CPU', null]);
 

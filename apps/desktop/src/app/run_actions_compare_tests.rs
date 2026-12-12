@@ -312,6 +312,8 @@ fn run_compare_routing_pinning_hyperparams_controls_tooltips_and_viewports() {
         t.open_run_compare(None, w, cx);
         assert_eq!((&t.route, t.parent_route()), (&Route::RunCompare, Some(Route::Runs)));
     });
+    let prior = h.read(|t| t.run_compare.styles.slot(&t.run_compare.ids[1]));
+    assert_eq!(prior, 1);
     let (second_id, removed_id) = h.drive_settle(|t, _, cx| {
         let ids = t.run_compare.ids.clone();
         assert!(ids.len() >= 2);
@@ -323,6 +325,7 @@ fn run_compare_routing_pinning_hyperparams_controls_tooltips_and_viewports() {
         assert_eq!(t.run_compare.ids.len(), ids.len() - 1);
         (second, last)
     });
+    assert_eq!(h.read(|t| t.run_compare.styles.slot(&second_id)), prior);
     h.assert_keys(&["run-cmp-add"]);
     h.drive_settle(|t, _, cx| {
         t.run_compare_add(removed_id.clone(), cx);

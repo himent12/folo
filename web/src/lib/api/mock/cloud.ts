@@ -180,7 +180,7 @@ export function cloudLog(c: CloudTimeline, trainEnd: number, now: number, datase
   const price = c.offer.price_per_hour === null ? 'not billed' : `$${c.offer.price_per_hour.toFixed(2)}/h`;
   const lines: [number, LogLevel, string][] = [];
   if (c.instanceId) {
-    lines.push([c.launchedAt, 'info', `launching ${c.instanceName}: ${c.offer.gpu}, ${c.offer.detail ?? c.offer.id}, ${price}; terminated after ${c.maxHours} h at the latest`]);
+    lines.push([c.launchedAt, 'info', `launching ${c.instanceName}: ${c.offer.gpu}, ${c.offer.detail ?? c.offer.id}, ${price}; stop requested after ${c.maxHours} h`]);
     lines.push([booted, 'info', `instance ${c.providerRef} is up; waiting for its worker`]);
   }
   lines.push([booted + c.bootMs, 'info', `worker checked: folo 0.1.0 on ${c.offer.gpu} (vulkan); uploading ${dataset} (${bytes(c.uploadBytes)})`]);

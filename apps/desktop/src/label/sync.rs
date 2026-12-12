@@ -44,7 +44,7 @@ pub(crate) fn merge_log_lines(snapshot: &mut Vec<LogLine>, buffered: Vec<LogLine
     snapshot.extend(buffered.into_iter().skip(overlap));
 }
 
-fn label_img_key(job_id: &str, image_id: &str, kind: ImgKind) -> ImgKey {
+pub(crate) fn label_img_key(job_id: &str, image_id: &str, kind: ImgKind) -> ImgKey {
     ImgKey { dataset: format!("label:{job_id}"), image: image_id.to_string(), kind }
 }
 
@@ -343,6 +343,29 @@ impl FoloApp {
     /// Whether a labeling image failed to decode or fetch.
     pub fn label_image_failed(&self, job_id: &str, image_id: &str, kind: ImgKind) -> bool {
         self.store.images_px.failed(&label_img_key(job_id, image_id, kind))
+    }
+
+    /// The editor can show either the full image or its decoded preview.
+    pub(crate) fn label_pixels_ready(&self, job_id: &str, image_id: &str) -> bool {
+        [ImgKind::Full, ImgKind::Thumb].into_iter().any(|kind| {
+            matches!(
+                self.store.images_px.get(&label_img_key(job_id, image_id, kind)),
+                Some(ImgSlot::Ready(_))
+            )
+        })
+    }
+
+    /// Reset exhausted retries for this frame without replacing the editor or its draft.
+    pub(crate) fn retry_label_pixels(&mut self, job_id: &str, image_id: &str, cx: &mut Context<Self>) {
+        if !self.label.editor.is_for(job_id, image_id)
+            || self.label.selected_image.as_deref() != Some(image_id)
+        {
+            return;
+        }
+        for kind in [ImgKind::Full, ImgKind::Thumb] {
+            self.store.images_px.retry(&label_img_key(job_id, image_id, kind));
+        }
+        cx.notify();
     }
 
     /// Clears all labeling state (advancing `epoch` so in-flight callbacks cannot write stale state).

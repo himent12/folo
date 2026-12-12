@@ -150,7 +150,8 @@ right.
   whether to believe its 0.9, the label chart what a confidence threshold costs in coverage.
 - Compare entries of one benchmark (one fingerprint). A score from another benchmark is another test.
 - A contestant without confidences has an AP made of one precision / recall point. Compare it with scored
-  entries on precision, recall and the self-labeling axis rather than on AP.
+  entries on precision, recall and the self-labeling axis. Studio and Desktop show its mAP interval for
+  reference and exclude it from mAP winner badges, deltas and interval verdicts.
 - With a few dozen images the intervals are wide. That is what they are for.
 
 ## Who can run
@@ -281,16 +282,35 @@ from"). It can still be run with a confidence set by hand; the entry's label cha
 3. **Add entry.** A model of the server, an agent, or a file of predictions from anywhere else (Studio parses and
    validates external prediction files off the UI thread in a Web Worker, transferring bounded upload parts on demand
    so large files stay responsive, falling back to UI-thread parsing when a worker is unavailable or its transport
-   fails). The **leaderboard** ranks the entries by score, with the five axes and each entry's mAP interval on one
-   scale, so an overlap is visible as an overlap. The Benchmarks list, leaderboard, and Compare views each export to
+   fails). The **leaderboard** ranks entries by total score out of 100. Both apps show each of the five axes on
+   a scale of 0 to 1. The interval belongs to mAP50–95. On phones, Studio shows mAP50–95 and its 95% interval
+   below each scored entry when available. Desktop puts them together in a column. Focus the information
+   button by **Leaderboard** to read the axis names. An overlap warns you to take small accuracy differences
+   with care. Desktop's comparison shows accuracy (mAP50–95) and its difference from the baseline to three
+   decimal places. Changing the baseline keeps each entry's colour.
+   The Benchmarks list, leaderboard, and Compare views each export to
    CSV and JSON (with RFC-4180 quoting and spreadsheet formula neutralization).
 4. **Open an entry** for the whole result: where the score comes from, accuracy per class and object size, the
    accuracy kept under each condition and severity (and what that condition looks like), the reliability of its
    confidence, what its own labels would be worth, how tight its boxes are, and the images it gets most wrong
-   with every missed and wrong box drawn.
+   with every missed and wrong box drawn. In Studio, **Export loaded errors** shows how many images you’ve
+   loaded. CSV and JSON include only the errors matching your filter in those images. Load more images
+   before exporting if you want to include them.
 5. **Compare** two to four entries side by side: who wins under which condition and on which class, and whether
    the difference is larger than the intervals (`B` cycles the baseline, `1`–`4` pin or unpin an entry, and `Escape`
-   unpins). From the command line or CI, `folo bench compare BENCH BASELINE CANDIDATE [--format table|markdown|csv] [--out PATH] [--fail-on-regression [--min-delta POINTS]]`
+   unpins). In the comparison dot plots, tap a row or move the pointer over it to read exact values. With a
+   keyboard, focus the plot and use the up and down arrows to read each row. On larger screens, the
+   entry names and values stay above the plot as you scroll. On a phone, choose **Select**
+   on the leaderboard. **Compare** stays in reach as you scroll. The values in a comparison dot plot appear
+   immediately below the selected row. When entries cover different numbers of boxes, the per-class row
+   summarizes the range. Tap it to see each entry’s score and how many boxes it was graded on.
+   **Charts** on a phone jumps from the entry list to the confidence intervals.
+   Desktop repeats entry names beside the bars for each condition and class. If entries cover different
+   samples, look for **Partial** beside a per-class AP. The count shows how many objects were graded
+   out of the total for that class. Only the graded objects contribute to that
+   entry’s score. A shorter calibration error bar means the reported confidence is closer to the measured
+   accuracy. Try `--scenario bench-compare+partial+bottom` to see a partial entry beside full entries.
+   From the command line or CI, `folo bench compare BENCH BASELINE CANDIDATE [--format table|markdown|csv] [--out PATH] [--fail-on-regression [--min-delta POINTS]]`
    (and MCP `compare_bench_entries`) computes head-to-head overall score, per-axis, clean accuracy (with 95% CI
    overlap), calibration, localization, speed, and per-condition deltas across both local stores and `--server`.
 6. **Loops → New loop** runs a self-improvement loop from a model of the server and shows each generation
@@ -328,5 +348,6 @@ and rayon thread counts in `crates/folo-bench/tests/world_bench.rs`.
   scores; agent contestants, agent-designed plans and loops are Studio's, FOLO
   Desktop's and the HTTP API's. FOLO Desktop has the searchable/filterable/sortable benchmarks list,
   the sortable leaderboard with baseline pinning and expandable error details with error copy (models and agents), the
-  plan with severity preview chips and agent design, loops, and every entry's result with an entry image inspector
-  (apps/desktop/README.md, Benchmarks); external predictions and Compare are Studio's.
+  plan with severity preview chips and agent design, loops, and every entry's result with an entry image inspector.
+  Both apps can import external predictions and compare two to four entries. Each entry keeps its color when
+  you change the baseline. See [Desktop benchmarks](../apps/desktop/README.md#benchmarks).

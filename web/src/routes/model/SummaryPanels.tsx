@@ -51,6 +51,7 @@ export function KpiSummary(props: KpiSummaryProps) {
   const kpiOpen = bindable(props, 'kpiOpen');
   const helpOpen = bindable(props, 'helpOpen');
   const fromFile = () => !p.m.run_id;
+  const noCutoff = () => p.m.metrics?.best_f1_conf != null && p.m.metrics.precision === 0 && p.m.metrics.recall === 0;
   const label = () => (fromFile() ? 'Metrics stored with the file' : metricsLabel(p.source));
   const tiles = () => {
     const [m, mm] = [p.m, p.m.metrics];
@@ -60,7 +61,7 @@ export function KpiSummary(props: KpiSummaryProps) {
     return [
       { key: 'map', label: 'mAP50-95', value: metric(mm?.map50_95), sub: where ? `IoU 0.50–0.95 · ${where}` : 'IoU 0.50–0.95' },
       { key: 'map50', label: 'mAP50', value: metric(mm?.map50), sub: 'IoU 0.50' },
-      { key: 'pr', label: 'Precision / Recall', pair: [metric(mm?.precision), metric(mm?.recall)] as const, sub: atBestF1(mm?.best_f1_conf) },
+      { key: 'pr', label: 'Precision / Recall', pair: [metric(mm?.precision), metric(mm?.recall)] as const, sub: noCutoff() ? 'No useful threshold' : atBestF1(mm?.best_f1_conf) },
       { key: 'params', label: 'Parameters', value: pv, unit: pu, sub: `${num(m.flops_g, 1)} GFLOPs` },
       { key: 'size', label: 'File size', value: bv, unit: bu, sub: ['.folo', dtype].filter(Boolean).join(' · ') },
     ] as { key: string; label: string; value?: string; unit?: string; pair?: readonly [string, string]; sub: string }[];
@@ -74,7 +75,7 @@ export function KpiSummary(props: KpiSummaryProps) {
         <dt>Precision, recall</dt>
         <dd>
           Measured at the confidence that gives the best F1 (precision and recall balanced, averaged over classes, at IoU 0.50): the model's best trade-off between missed objects and false boxes.{' '}
-          {p.m.metrics?.best_f1_conf != null ? <>Here conf {conf(p.m.metrics.best_f1_conf)}, from the epoch that wrote these weights.</> : <>This model's file does not say which threshold that was.</>}
+          {noCutoff() ? <>These weights had no correct detections at that point.</> : p.m.metrics?.best_f1_conf != null ? <>Here conf {conf(p.m.metrics.best_f1_conf)}, from the epoch that wrote these weights.</> : <>This model's file does not say which threshold that was.</>}
         </dd>
       </div>
       <div>
@@ -144,7 +145,7 @@ export function ThresholdsBar(props: ThresholdsBarProps) {
         <span class="thr-title">{cal() ? 'Calibrated thresholds' : 'Operating point'}</span>
         <span class="thr-meta num">{cal() ? 'global conf' : 'best-F1 conf'} {formatConfThreshold(globalConf())} · macro-F1 {metric(macroF1())} · {n()} {n() === 1 ? 'class' : 'classes'}</span>
         <span class="thr-hint">
-          {cal() ? 'Server-calibrated 0.001-grid per-class F1 thresholds ready for folo predict --thresholds or Playground.'
+          {cal() ? 'Only classes with a positive F1 get an override. All other classes use the global confidence threshold.'
             : props.canCalibrate ? 'Calibrate via validation for per-class thresholds.json download and Playground overrides, or apply the global threshold now.'
               : <>Measured global best-F1 threshold; run <span class="mono">folo val --save-thresholds</span> for per-class thresholds.json.</>}
         </span>
@@ -181,16 +182,16 @@ export function DetailsList(props: DetailsListProps) {
 
   return (
     <>
-      <dl class="details" id="model-details">
-        <div class="col">
+      <div class="details" id="model-details">
+        <dl class="col">
           <div class="kv"><dt>Architecture</dt><dd><Ident value={m().arch} /></dd></div>
           <div class="kv"><dt>Input size</dt><dd class="num">{m().imgsz} × {m().imgsz} px</dd></div>
           <div class="kv"><dt>Parameters</dt><dd class="num">{compact(m().params)} <span class="faint">({m().params.toLocaleString('en-US')})</span></dd></div>
           <div class="kv"><dt>Compute</dt><dd class="num">{num(m().flops_g, 1)} GFLOPs</dd></div>
           <div class="kv"><dt>Head</dt><dd>{HEAD_LABEL[props.head]}</dd></div>
           {m().trained_with ? <div class="kv"><dt>Trained in</dt><dd>{m().trained_with!.amp ? PRECISION_LABEL.amp : PRECISION_LABEL.f32}</dd></div> : null}
-        </div>
-        <div class="col">
+        </dl>
+        <dl class="col">
           {m().trained_with ? <div class="kv" id="model-trained-for"><dt>Trained for</dt><dd class="num">{trainedFor(m(), props.run, done())}</dd></div> : null}
           {epochLabel() ? <div class="kv"><dt>Weights from</dt><dd class="num">{epochLabel()}</dd></div> : null}
           {props.stored ? <div class="kv"><dt>Stored as</dt><dd>{props.stored}</dd></div> : null}
@@ -234,8 +235,8 @@ export function DetailsList(props: DetailsListProps) {
               ) : <span class="muted">Imported .folo file</span>}
             </dd>
           </div>
-        </div>
-        <div class="col">
+        </dl>
+        <dl class="col">
           <div class="kv">
             <dt>Evaluated on</dt>
             <dd class="evald">
@@ -266,8 +267,8 @@ export function DetailsList(props: DetailsListProps) {
               ) : <span class="faint">Not measured for <Ident value={m().arch} /> yet</span>}
             </dd>
           </div>
-        </div>
-      </dl>
+        </dl>
+      </div>
       {provErrorParts.get().length ? (
         <div class="prov-err" role="status" data-provenance-error>
           <span>Could not load {provErrorParts.get().join(', ')}.</span>{' '}

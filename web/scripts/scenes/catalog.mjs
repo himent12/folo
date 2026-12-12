@@ -14,6 +14,14 @@ const gridLoaded = async (/** @type {Page} */ page, ms = 400) => (await page.loc
 /** @type {Scene[]} */
 export const datasetScenes = [
   { name: 'datasets', path: '/datasets', viewports: VP_DLM },
+  {
+    name: 'datasets-list', path: '/datasets', viewports: ['desktop', 'wide', 'laptop', 'tablet'],
+    setup: async (page) => {
+      await clickWhen(page, '[aria-label="Dataset view"] button:last-child');
+      await until(page, '.dataset-list .split');
+      await park(page);
+    },
+  },
   { name: 'datasets-class-balance', path: '/datasets', viewports: VP_DM, fullPage: false, setup: async (page) => { const s = page.locator('.cs-btn:visible').first(); await s.waitFor(); await s.click(); await park(page); } },
   { name: 'datasets-add', path: '/datasets', fullPage: false, setup: openAdd },
   { name: 'datasets-add-focus', path: '/datasets', fullPage: false, viewports: VP_DM, setup: async (page) => (await openAdd(page), await tabClick(page, 'Generate sample set', false), tabTo(page, 'dialog[open] .chips input')) },
@@ -85,7 +93,22 @@ const mFast = (/** @type {string} */ name, /** @type {Partial<Scene>} */ extra =
 export const modelScenes = [
   { name: 'models', path: '/models', viewports: VP_ALL },
   mFast('model-detail', { viewports: VP_WIDE, setup: waitModel }),
-  { name: 'model-coco-table-scrolled', path: '/models/m_coco_s', viewports: ['desktop', 'wide'], fullPage: false, keepScroll: true, setup: async (page) => (await until(page, '#cm .cell'), await page.locator('#pr').scrollIntoViewIfNeeded(), await page.locator('#pr .scroll').evaluate((el) => (el.scrollTop = el.scrollHeight)), park(page)) },
+  {
+    name: 'model-coco-table-scrolled', path: '/models/m_coco_s', viewports: ['desktop', 'wide'], fullPage: false, keepScroll: true,
+    setup: async (page) => {
+      await until(page, '#cm .cell');
+      await page.locator('#pr').scrollIntoViewIfNeeded();
+      const classes = page.locator('#pr .scroll button.cls');
+      // Confirm actual pointer reachability throughout the list, including below its sticky header.
+      const scroller = page.locator('#pr .scroll');
+      if (await scroller.evaluate((el) => el.scrollHeight > el.clientHeight)) {
+        for (const button of [classes.first(), classes.nth(Math.floor(await classes.count() / 2)), classes.last()])
+          await button.click({ trial: true, timeout: 4000 });
+      }
+      await park(page);
+      await scroller.evaluate((el) => (el.scrollTop = el.scrollHeight));
+    },
+  },
   mFast('model-detail-details', { viewports: VP_TM, fullPage: true, setup: async (page, { vp }) => (vp === 'mobile' ? (await until(page, '#pr svg'), tabClick(page, 'Details')) : until(page, '#cm .cell')) }),
   { name: 'model-o2o', path: '/models/m_shapes_s', viewports: VP_ALL, fullPage: true, setup: openDetailsMobile },
   { name: 'model-f16', path: '/models/m_fast_n_f16', viewports: VP_DM, fullPage: true, setup: openDetailsMobile },

@@ -48,7 +48,8 @@ async function until<T>(get: () => T | null | undefined | false, what = 'conditi
 
 describe('ClassStrip', () => {
   it('is one disclosure that opens a name / count / share breakdown, with no native titles', () => {
-    const { host } = mount(() => <ClassStrip counts={[300, 0, 100, 600]} classes={['bolt', 'nut', 'washer', 'screw']} />);
+    const { host } = mount(() => <ClassStrip dataset="Fasteners" counts={[300, 0, 100, 600]} classes={['bolt', 'nut', 'washer', 'screw']} />);
+    expect(host.querySelector('button')!.getAttribute('aria-label')).toBe('Class balance for Fasteners');
     const buttons = host.querySelectorAll('button');
     expect(buttons).toHaveLength(1);
     const b = buttons[0]!;
@@ -65,6 +66,30 @@ describe('DetectionView', () => {
     { class: 0, x1: 10, y1: 10, x2: 120, y2: 120, score: 0.91 },
     { class: 1, x1: 180, y1: 40, x2: 300, y2: 180, score: 0.77 },
   ];
+
+  it('keeps split-view labels on their own side and leaves narrow detections selectable', () => {
+    stubClientSize(640, 480, true);
+    const slice = signal<[number, number, number?, number?]>([0, 30]);
+    const selected: number[] = [];
+    const { container } = mount(() => (
+      <DetectionView src="data:image/png;base64,AA==" width={640} height={480} boxes={BOXES} classes={['cat', 'dog']}
+        selected={1} labelSlice={slice.get()} onselect={(i) => selected.push(i)} />
+    ));
+    const box = container.querySelector<HTMLElement>('[data-box="1"]')!;
+    const chip = () => box.querySelector<HTMLElement>('.chip');
+    expect(180 + parseFloat(chip()!.style.left) + 64).toBeLessThanOrEqual(192);
+    slice.set([30, 35]); flushSync();
+    expect(chip()).toBeNull();
+    box.click();
+    expect(selected).toEqual([1]);
+    slice.set([30, 100]); flushSync();
+    expect(180 + parseFloat(chip()!.style.left)).toBeGreaterThanOrEqual(192);
+    expect(container.querySelector('[data-box="0"] .chip')).toBeNull();
+    slice.set([0, 100, 25, 75]); flushSync();
+    expect(40 + parseFloat(chip()!.style.top)).toBeGreaterThanOrEqual(120);
+    slice.set([0, 100, 50, 100]); flushSync();
+    expect(chip()).toBeNull();
+  });
 
   it('sets decoding="async" and delegates hover/click on .layer without flickering across box children', () => {
     stubClientSize(640, 480, true);
