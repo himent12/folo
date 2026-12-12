@@ -347,6 +347,45 @@ fn fused_batch_norm_and_conv_bn_act_parity() {
     let wh = Tensor::from_slice(&[1.0f32, -2.0, 0.5, 3.0, -1.0, 2.0, 0.25, -0.5], [2, 1, 2, 2]).unwrap();
     let g_h = yh.mul(&to_dev(&wh, dev)).unwrap().sum_all().unwrap().backward().unwrap();
     assert!(f32s(g_h.get(&xh).unwrap()).iter().all(|d| d.is_finite() && d.abs() < 1e-13));
+    let wv = f32s(&wh);
+    let db_want: f32 = wv.iter().sum();
+    let dg_want: f32 = wv.iter().zip(&ys).map(|(w, y)| w * y).sum();
+    assert!((f32s(g_h.get(&bh).unwrap())[0] - db_want).abs() < 1e-3);
+    assert!((f32s(g_h.get(&gh).unwrap())[0] - dg_want).abs() < 1e-2);
+
+    // Ordinary large-mean (1000 ± 0.5) SiLU forward/backward vs CPU reference.
+    let x1k = Tensor::from_vec(
+        (0..8).map(|i| 1000.0f32 + if i % 2 == 0 { 0.5 } else { -0.5 }).collect(),
+        [2, 1, 2, 2],
+    )
+    .unwrap();
+    let (g1k, b1k) =
+        (Tensor::from_slice(&[1.3f32], [1]).unwrap(), Tensor::from_slice(&[-0.2f32], [1]).unwrap());
+    let (x1c, g1c, b1c) =
+        (x1k.detach().requires_grad_(), g1k.detach().requires_grad_(), b1k.detach().requires_grad_());
+    let y1c =
+        BatchNorm2d::from_tensors(g1c.clone(), b1c.clone(), Tensor::zeros([1]), Tensor::ones([1]), 1e-3, 0.1)
+            .unwrap()
+            .forward_act(&x1c, Activation::Silu)
+            .unwrap();
+    let g1_ref = y1c.mul(&wh).unwrap().sum_all().unwrap().backward().unwrap();
+    let (x1g, g1g, b1g) = (to_gpu_leaf(&x1k, dev), to_gpu_leaf(&g1k, dev), to_gpu_leaf(&b1k, dev));
+    let y1g = BatchNorm2d::from_tensors(
+        g1g.clone(),
+        b1g.clone(),
+        gpu_zeros(&[1], dev),
+        to_dev(&Tensor::ones([1]), dev),
+        1e-3,
+        0.1,
+    )
+    .unwrap()
+    .forward_act(&x1g, Activation::Silu)
+    .unwrap();
+    let g1_got = y1g.mul(&to_dev(&wh, dev)).unwrap().sum_all().unwrap().backward().unwrap();
+    close(&y1g, &y1c, 1e-4, 1e-4, "1000 silu y");
+    close(g1_got.get(&x1g).unwrap(), g1_ref.get(&x1c).unwrap(), 1e-4, 1e-4, "1000 silu dx");
+    close(g1_got.get(&g1g).unwrap(), g1_ref.get(&g1c).unwrap(), 1e-4, 1e-4, "1000 silu dg");
+    close(g1_got.get(&b1g).unwrap(), g1_ref.get(&b1c).unwrap(), 1e-4, 1e-4, "1000 silu db");
 
     let inputs = [
         Tensor::randn([2, 3, 5, 4], 0.3, 1.5, rng),

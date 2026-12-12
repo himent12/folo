@@ -170,15 +170,19 @@ fn fused_muon_parity_edge_cases_and_overflow() {
     );
 
     let rng = &mut Rng::seed(41);
+    let mut mixed = vec![1.0f32; 16 * 64];
+    (mixed[0], mixed[500]) = (3e14, 1e14);
     let ops = [
         Tensor::rand_uniform([1, 1], -1.0, 1.0, rng),
         Tensor::rand_uniform([16, 16], -1.0, 1.0, rng),
         Tensor::rand_uniform([4, 4], -1.0, 1.0, rng),
+        Tensor::rand_uniform([16, 64], -1.0, 1.0, rng),
     ];
     let oms = [
         Tensor::from_slice(&[2e19_f32], [1, 1]).unwrap(),
         Tensor::from_vec(vec![1e19_f32; 256], [16, 16]).unwrap(),
         Tensor::from_vec(vec![1e38_f32; 16], [4, 4]).unwrap(),
+        Tensor::from_vec(mixed, [16, 64]).unwrap(),
     ];
     check_fused_vs_ref(
         dev,
@@ -206,6 +210,55 @@ fn musgd_multi_group_geomuon_alias_and_overflow() {
         run_5param_musgd(dev, shapes, 31, ortho, MuonGeoMode::Legacy, false, 3);
     }
     run_5param_musgd(dev, shapes, 77, MuonOrtho::Polar4, MuonGeoMode::Geo, true, 4);
+
+    // Same-device bitwise NS5 parity: multi-group folded LRs (including legacy contract without muon_ortho)
+    // must match explicit per-group GPU steps bit-for-bit.
+    let mut rng_bw = Rng::seed(59);
+    let (w0, w1, g0, g1) = (
+        Tensor::rand_uniform([8, 12], -0.5, 0.5, &mut rng_bw),
+        Tensor::rand_uniform([12, 8], -0.5, 0.5, &mut rng_bw),
+        Tensor::rand_uniform([8, 12], -0.2, 0.2, &mut rng_bw),
+        Tensor::rand_uniform([12, 8], -0.2, 0.2, &mut rng_bw),
+    );
+    let (p0_m, p1_m, p0_s, p1_s) =
+        (to_gpu_leaf(&w0, dev), to_gpu_leaf(&w1, dev), to_gpu_leaf(&w0, dev), to_gpu_leaf(&w1, dev));
+    let (g0_g, g1_g) = (to_dev(&g0, dev), to_dev(&g1, dev));
+    let mut multi = MuSgd::new(vec![
+        ParamGroup::new("g0", vec![("w0".into(), p0_m.clone())]).lr(0.03).momentum(0.9).weight_decay(0.01),
+        ParamGroup::new("g1", vec![("w1".into(), p1_m.clone())]).lr(0.07).momentum(0.9).weight_decay(0.01),
+    ])
+    .unwrap();
+    let mut s0 = MuSgd::new(vec![
+        ParamGroup::new("g0", vec![("w0".into(), p0_s.clone())]).lr(0.03).momentum(0.9).weight_decay(0.01),
+    ])
+    .unwrap();
+    let mut s1 = MuSgd::new(vec![
+        ParamGroup::new("g1", vec![("w1".into(), p1_s.clone())]).lr(0.07).momentum(0.9).weight_decay(0.01),
+    ])
+    .unwrap();
+    let (mut gm, mut gs0, mut gs1) = (Grads::default(), Grads::default(), Grads::default());
+    gm.insert(&p0_m, g0_g.clone());
+    gm.insert(&p1_m, g1_g.clone());
+    gs0.insert(&p0_s, g0_g);
+    gs1.insert(&p1_s, g1_g);
+    for _ in 0..2 {
+        multi.step(&gm).unwrap();
+        s0.step(&gs0).unwrap();
+        s1.step(&gs1).unwrap();
+    }
+    let mut legacy_val = serde_json::to_value(multi.contract()).unwrap();
+    legacy_val.as_object_mut().unwrap().remove("muon_ortho");
+    let legacy_contract: folo_nn::optim::OptimContract = serde_json::from_value(legacy_val).unwrap();
+    multi.apply_contract(&legacy_contract).unwrap();
+    assert_eq!(multi.ortho(), MuonOrtho::Ns5);
+    assert_eq!(
+        f32s(&p0_m).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        f32s(&p0_s).iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        f32s(&p1_m).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        f32s(&p1_s).iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
 
     // Cross-group grad alias + folded scale overflow fallback.
     let mut rng = Rng::seed(71);

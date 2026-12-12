@@ -390,7 +390,22 @@ fn muon_dw_step_tensor(p: &Tensor, u: &Tensor, lr: f32) -> Result<()> {
     }
     let u_cpu = u.to_device(Device::Cpu)?.to_vec::<f32>()?;
     let mut o_cpu = vec![0.0f32; u_cpu.len()];
-    muon_dw_polar_step_slice(&mut o_cpu, &u_cpu, rows, cols, -1.0, NS_EPS);
+    for r in 0..rows {
+        let row = &u_cpu[r * cols..(r + 1) * cols];
+        let sc_big = if row.iter().fold(0.0f32, |m, &v| m.max(v.abs())) > crate::optim::simd::BIG_THRESH {
+            crate::optim::simd::DOWN_SCALE
+        } else {
+            1.0
+        };
+        let sq = row.iter().fold(0.0f32, |acc, &v| {
+            let vs = if sc_big != 1.0 { v * sc_big } else { v };
+            acc + vs * vs
+        });
+        let denom = sq.sqrt() + NS_EPS * sc_big;
+        for (dst, &v) in o_cpu[r * cols..(r + 1) * cols].iter_mut().zip(row) {
+            *dst = (if sc_big != 1.0 { v * sc_big } else { v }) / denom;
+        }
+    }
     p.add_scaled_assign(&Tensor::from_vec(o_cpu, p.shape().clone())?.to_device(p.device())?, -lr)?;
     Ok(())
 }
@@ -595,5 +610,21 @@ impl Optimizer for MuSgd {
             b.copy_from(&t.to_device(b.device())?)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dw_fallback_preserves_scalar_left_to_right_reduction_bits() {
+        // Non-contiguous [1, 1, 3, 3] view forces the fallback path in muon_dw_step_tensor.
+        let p = Tensor::zeros([1, 1, 3, 3]).transpose(2, 3).unwrap();
+        let mut row = [2.0f32.powi(-12); 9];
+        row[0] = 1.0;
+        let u = Tensor::from_slice(&row, [1, 1, 3, 3]).unwrap();
+        muon_dw_step_tensor(&p, &u, 1.0).unwrap();
+        assert_eq!(p.to_vec::<f32>().unwrap()[0].to_bits(), 0xbf7f_fffe);
     }
 }

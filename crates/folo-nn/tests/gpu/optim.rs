@@ -293,6 +293,41 @@ fn mixed_step_adamw_and_amp_layers_gpu() {
         (bp0, bm0, 25, Some(5))
     );
 
+    // Non-uniform mixed-step cross-group alias: g1's grad aliases g0's p0 while g0 has distinct per-param steps.
+    let (a0, a1, a2) = (Tensor::full([8], 0.1f32), Tensor::full([8], -0.2f32), Tensor::full([8], 0.3f32));
+    let (ac, ag) = (
+        [a0.detach().requires_grad_(), a1.detach().requires_grad_(), a2.detach().requires_grad_()],
+        [to_gpu_leaf(&a0, dev), to_gpu_leaf(&a1, dev), to_gpu_leaf(&a2, dev)],
+    );
+    let mk_ma = |p: &[Tensor; 3]| {
+        AdamW::new(vec![
+            ParamGroup::new("g0", vec![("p0".into(), p[0].clone()), ("p1".into(), p[1].clone())]).lr(0.5),
+            ParamGroup::new("g1", vec![("p2".into(), p[2].clone())]).lr(0.25),
+        ])
+        .unwrap()
+    };
+    let (mut oac, mut oag) = (mk_ma(&ac), mk_ma(&ag));
+    let mut g_seed_c = Grads::default();
+    g_seed_c.insert(&ac[1], Tensor::full([8], 0.4f32));
+    let mut g_seed_g = Grads::default();
+    g_seed_g.insert(&ag[1], to_dev(&Tensor::full([8], 0.4f32), dev));
+    oac.step(&g_seed_c).unwrap();
+    oag.step(&g_seed_g).unwrap();
+    assert_eq!((oag.param_step(0, 0), oag.param_step(0, 1)), (Some(0), Some(1)));
+    let (mut g_al_c, mut g_al_g) = (Grads::default(), Grads::default());
+    g_al_c.insert(&ac[0], Tensor::full([8], 1.0f32));
+    g_al_c.insert(&ac[1], Tensor::full([8], -0.3f32));
+    g_al_c.insert(&ac[2], ac[0].clone());
+    g_al_g.insert(&ag[0], to_dev(&Tensor::full([8], 1.0f32), dev));
+    g_al_g.insert(&ag[1], to_dev(&Tensor::full([8], -0.3f32), dev));
+    g_al_g.insert(&ag[2], ag[0].clone());
+    oac.step(&g_al_c).unwrap();
+    oag.step(&g_al_g).unwrap();
+    assert!(f32s(&ag[0])[0] < 0.0, "p0 write must flip sign of aliased grad");
+    for i in 0..3 {
+        close(&ag[i], &ac[i], 1e-5, 1e-5, &format!("mixed-step alias {i}"));
+    }
+
     // Mixed empty CPU + GPU global_grad_norm uses host f64.
     let (p_cpu, p_gpu) = (Tensor::zeros([0]).requires_grad_(), gpu_zeros(&[2], dev).requires_grad_());
     let small = 2.0f32.powi(-12);
@@ -340,6 +375,25 @@ fn mixed_step_adamw_and_amp_layers_gpu() {
     }
     let y_post = in_amp(&|| lin.forward(&x_ng).unwrap()).to_dtype(DType::F32).unwrap();
     assert!(f32s(&y_pre).iter().zip(&f32s(&y_post)).all(|(a, b)| ((b - a) - 10.0).abs() < 5e-2));
+
+    // Partial requires_grad AMP Linear backward: frozen bias (lin_no_b) and bias-only (lin_only_b).
+    let lin_no_b =
+        Linear::from_tensors(to_gpu_leaf(&Tensor::full([4, 4], 0.25f32), dev), Some(gpu_zeros(&[4], dev)))
+            .unwrap();
+    let g_nb = in_amp(&|| lin_no_b.forward(&x).unwrap()).backward_with(&g_up).unwrap();
+    assert!(g_nb.get(lin_no_b.bias.as_ref().unwrap()).is_none() && g_nb.get(&lin_no_b.weight).is_some());
+    let lin_only_b = Linear::from_tensors(
+        to_dev(&Tensor::full([4, 4], 0.25f32), dev),
+        Some(gpu_zeros(&[4], dev).requires_grad_()),
+    )
+    .unwrap();
+    let g_ob = in_amp(&|| lin_only_b.forward(&x_ng).unwrap()).backward_with(&g_up).unwrap();
+    let gb_only = g_ob.get(lin_only_b.bias.as_ref().unwrap()).unwrap();
+    assert!(
+        g_ob.get(&lin_only_b.weight).is_none()
+            && gb_only.dtype() == DType::F32
+            && f32s(gb_only).iter().all(|&v| (v - 131_072.0).abs() < 1e-1)
+    );
 
     // BatchNorm2d eval F16 input + F32 master params, and frozen ConvBnAct (forward & forward_cat).
     let mut bn = BatchNorm2d::new(3);

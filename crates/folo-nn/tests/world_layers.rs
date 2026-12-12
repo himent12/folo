@@ -475,6 +475,20 @@ fn checkpoint_module_standard_groups_and_folo_file() {
     for (n, p) in blk.named_parameters() {
         close(g_c.get(&p).unwrap(), g_e.get(&p).unwrap(), 1e-5, &n);
     }
+    let b_gc = blk.clone();
+    let wl_gc = wl.clone();
+    gc(
+        &[x.detach(), t.detach()],
+        &GradCheck { eps: 1e-3, atol: 2e-3, rtol: 2e-2, max_checks: 16, seed: 81 },
+        |ins| {
+            let b_in = b_gc.clone();
+            Ok(checkpoint_module(b_gc.as_ref(), &[&ins[0], &ins[1]], move |a| {
+                b_in.forward_block(&a[0], &a[1])
+            })?
+            .mul(&wl_gc)?
+            .sum_all()?)
+        },
+    );
 
     // Mutating registered buffer before backward triggers ModifiedInPlace.
     let b2 = blk.clone();
@@ -663,13 +677,20 @@ fn gpu_world_layers_parity_amp_and_forward_plans() {
     });
 
     // 3. AMP: WorldBlock, causal MHA + RoPE, large-logit non-qk_norm MHA, and KvCache + attn_mask.
+    let f16 = folo_core::backend::computes_f16(dev);
     {
         let _a = autocast();
         let ya = gpu_blk.forward_block(&xg, &tg).unwrap();
+        if f16 {
+            assert_eq!(ya.dtype(), DType::F16);
+        }
         close(&ya, &yc, 2e-2, "amp WorldBlock");
         let ga = ya.to_dtype(DType::F32).unwrap().mul(&wg).unwrap().sum_all().unwrap().backward().unwrap();
         assert!(f32s(ga.get(&xg).unwrap()).iter().all(|v| v.is_finite()));
         let ca = cmha.forward_with(&seq_g, Some(&rope), None, None, None).unwrap();
+        if f16 {
+            assert_eq!(ca.dtype(), DType::F16);
+        }
         close(&ca, &want_c, 2e-2, "amp causal");
         assert!(
             f32s(
@@ -687,13 +708,17 @@ fn gpu_world_layers_parity_amp_and_forward_plans() {
         Linear::from_tensors(Tensor::full([64, 64], 1.0 / 64.0).requires_grad_(), None).unwrap(),
     )
     .unwrap();
-    let bx_c = Tensor::full([1, 4, 64], 40.0);
+    // Q = K = 200 -> scaled logits = 200*200*64/sqrt(64) = 320_000 > f16::MAX (65_504).
+    let bx_c = Tensor::full([1, 4, 64], 200.0);
     let want_b = big.forward(&bx_c).unwrap();
     big.to_device(dev).unwrap();
     let bx_g = up(&bx_c).requires_grad_();
     {
         let _a = autocast();
         let gb = big.forward(&bx_g).unwrap();
+        if f16 {
+            assert_eq!(gb.dtype(), DType::F16);
+        }
         close(&gb, &want_b, 5e-2, "amp large-logit");
         assert!(
             f32s(gb.to_dtype(DType::F32).unwrap().sum_all().unwrap().backward().unwrap().get(&bx_g).unwrap())

@@ -115,7 +115,19 @@ fn detection_byte_identity_and_custom_metadata_validation() {
         let mut m = Metadata::new(FileKind::Weights, cfg, classes(3), 64).unwrap();
         m.version = Some("0.1.0".into());
         let mp = m.to_map();
-        assert_eq!(mp.keys().count(), 8);
+        assert_eq!(
+            mp.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "folo.arch",
+                "folo.classes",
+                "folo.config",
+                "folo.dtype",
+                "folo.format",
+                "folo.imgsz",
+                "folo.kind",
+                "folo.version"
+            ]
+        );
         assert_eq!((mp["folo.arch"].as_str(), mp["folo.config"].as_str()), (arch, cfg_json));
     }
 

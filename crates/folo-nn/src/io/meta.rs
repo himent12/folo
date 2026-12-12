@@ -577,7 +577,17 @@ mod tests {
         )
         .unwrap();
         (ckpt.created, ckpt.version) = (Some("2026-11-21T00:00:00Z".into()), Some("0.0.1".into()));
-        ckpt.extra.extend(CHECKPOINT_KEYS.into_iter().map(|k| (k.into(), "1".into())));
+        const EXPECTED_CKPT_KEYS: [&str; 8] = [
+            "folo.train",
+            "folo.optim",
+            "folo.sched",
+            "folo.ema",
+            "folo.rng",
+            "folo.epoch",
+            "folo.best",
+            "folo.amp",
+        ];
+        ckpt.extra.extend(EXPECTED_CKPT_KEYS.into_iter().map(|k| (k.into(), "1".into())));
         ckpt.extra
             .extend([("folo.nonfinite_streak".into(), "2".into()), ("folo.custom".into(), "keep".into())]);
         let w = ckpt.for_weights();
@@ -592,6 +602,19 @@ mod tests {
             ),
             (Some("2"), Some("keep"))
         );
-        assert!(CHECKPOINT_KEYS.iter().all(|k| !w.extra.contains_key(*k)));
+        assert!(EXPECTED_CKPT_KEYS.iter().all(|k| !w.extra.contains_key(*k)));
+
+        let mut custom = super::super::CustomMetadata::new(
+            super::super::TaskKind::World,
+            FileKind::Checkpoint,
+            "folo-world-n",
+            serde_json::json!({ "family": "folo-world", "spec": 1 }),
+        )
+        .unwrap();
+        custom.extra.extend(EXPECTED_CKPT_KEYS.into_iter().map(|k| (k.into(), "1".into())));
+        custom.extra.insert("folo.custom".into(), "keep".into());
+        let cw = custom.for_weights();
+        assert_eq!(cw.extra.get("folo.custom").map(String::as_str), Some("keep"));
+        assert!(EXPECTED_CKPT_KEYS.iter().all(|k| !cw.extra.contains_key(*k)));
     }
 }

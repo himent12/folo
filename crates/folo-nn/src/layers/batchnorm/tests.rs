@@ -171,6 +171,30 @@ fn one_pass_statistics_match_two_pass_reference() {
     let (n, k, r) = (1.0e6f64, 1.0e6f64, 0.1f32 as f64);
     let want = (k - r) * (k - r) * (n - 1.0) / (n * n);
     assert!((v.to_vec::<f32>().unwrap()[0] as f64 - want).abs() <= f32::EPSILON as f64 * want);
+
+    // Exact f64 cancellation and non-finite propagation in train_cpu.
+    let (_, m_cancel, _) = train_cpu::<ACT_NONE>(
+        &Tensor::from_slice(&[1.0e16f32, -1.0e16, 1.0, 1.0], [1, 1, 2, 2]).unwrap(),
+        &Tensor::ones([1]),
+        &Tensor::zeros([1]),
+        BN_EPS,
+    )
+    .unwrap();
+    assert_eq!(m_cancel.to_vec::<f32>().unwrap()[0], 0.5);
+    for bad in [f32::INFINITY, f32::NAN] {
+        let (y_bad, m_bad, v_bad) = train_cpu::<ACT_NONE>(
+            &Tensor::from_slice(&[0.0f32, bad], [1, 1, 1, 2]).unwrap(),
+            &Tensor::ones([1]),
+            &Tensor::zeros([1]),
+            BN_EPS,
+        )
+        .unwrap();
+        assert!(
+            !y_bad.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite())
+                && !m_bad.to_vec::<f32>().unwrap()[0].is_finite()
+                && !v_bad.to_vec::<f32>().unwrap()[0].is_finite()
+        );
+    }
 }
 
 #[test]
@@ -251,7 +275,7 @@ fn running_stats_and_no_bn_stats_update_guards() {
     model.eval();
     assert!(RunningStats::all_finite_eval(&model).unwrap());
     let mut frozen = RunningStats::capture_training(&model).unwrap();
-    assert!(frozen.is_empty() && frozen.len() == 0);
+    assert!(frozen.is_empty());
     frozen.recapture().unwrap();
     frozen.restore().unwrap();
     assert!(frozen.all_finite_live().unwrap());
