@@ -327,6 +327,16 @@ impl HeadOutput {
     /// columns of `box_raw` are gathered on the device before computing DFL stats (cutting compute and readback
     /// by up to 200× while preserving bit-for-bit parity with the dense column kernels).
     pub(super) fn candidates_on_device(&self, nms: &NmsConfig) -> Result<Option<Vec<ImageCandidates>>> {
+        self.candidates_on_device_with_iou(nms, None, 0.0)
+    }
+
+    /// Compact dense decode using the same score and DFL arithmetic as the site kernels.
+    pub(super) fn candidates_on_device_with_iou(
+        &self,
+        nms: &NmsConfig,
+        iou_raw: Option<&Tensor>,
+        iou_alpha: f32,
+    ) -> Result<Option<Vec<ImageCandidates>>> {
         let (b, a, nc, rm) = (self.batch(), self.num_anchors(), self.num_classes, self.reg_max);
         if self.box_raw.dims() != [b, 4 * rm, a] || self.cls_raw.dims() != [b, nc, a] || a == 0 || nc == 0 {
             return Ok(None);
@@ -342,7 +352,12 @@ impl HeadOutput {
         } else {
             (&self.box_raw, &self.cls_raw)
         };
-        let Some(cands) = Tensor::detect_candidates(box_ref, cls_ref, &anchors, &p)? else {
+        if iou_raw.is_some_and(|iou| iou.dtype() != box_ref.dtype() || iou.device() != dev) {
+            return Ok(None);
+        }
+        let Some(cands) =
+            Tensor::detect_candidates_with_iou(box_ref, cls_ref, iou_raw, &anchors, &p, iou_alpha)?
+        else {
             return Ok(None);
         };
         const W: usize = DETECT_RECORD_WORDS;

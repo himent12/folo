@@ -15,22 +15,6 @@
 @group(0) @binding(4) var<storage, read_write> OUT: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read> IOU: array<T>;
 
-fn fuse_cls_iou_f(p_cls: f32, p_iou: f32, iou_fac: f32, iou_alpha: f32, has_iou: u32) -> f32 {
-    if (has_iou == 0u) {
-        return p_cls;
-    }
-    if (iou_alpha == 0.5) {
-        return sqrt(p_cls * p_iou);
-    }
-    if (p_cls <= 0.0) {
-        return 0.0;
-    }
-    if (p_cls >= 1.0) {
-        return iou_fac;
-    }
-    return pow(p_cls, 1.0 - iou_alpha) * iou_fac;
-}
-
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
         @builtin(local_invocation_index) lid: u32) {

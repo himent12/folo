@@ -492,6 +492,86 @@ fn v2_gpu_lazy_head_matches_dense_bit_for_bit_f32_and_f16() {
 }
 
 #[test]
+fn quality_decode_keeps_finite_soft_winners_and_tiny_fused_probabilities() {
+    use folo_vision::model::v2::HeadOutputV2;
+    use folo_vision::nms::NmsKind;
+
+    let Some((dev, _, _guard)) = gpu_with_tc(false) else { return };
+    let _g = no_grad();
+    let x = rand_input([1, 3, 64, 64], 182, dev, DType::F32);
+    let m = v2_model(2, HeadMode::O2m, true, dev, DType::F32, 0.0);
+    let mut out = m.forward(&x).unwrap();
+    let a = out.num_anchors();
+    let mut cls = vec![-1000.0f32; 2 * a];
+    cls[0] = f32::NAN;
+    cls[a] = 0.0;
+    out.cls_raw = on_dev(&Tensor::from_vec(cls, [1, 2, a]).unwrap(), dev);
+    out.iou_raw = Some(on_dev(&Tensor::from_vec(vec![0.0f32; a], [1, 1, a]).unwrap(), dev));
+    let alpha = DEFAULT_IOU_FUSION_ALPHA;
+    for nms_kind in [NmsKind::SoftLinear, NmsKind::MatrixLinear] {
+        let nms =
+            NmsConfig { conf: 0.7, per_class_conf: Some([(1, 0.4)].into()), nms_kind, ..Default::default() };
+        assert!(!HeadOutputV2::gpu_iou_candidates_apply(out.mode, &nms, alpha));
+        let detections = out.detections(&nms, alpha).unwrap();
+        assert_eq!(detections[0].len(), 1);
+        assert_eq!((detections[0][0].class, detections[0][0].score), (1, 0.5));
+        assert_batch_det_bits_eq(
+            &finish_v2(&m, &x, &nms),
+            &m.forward(&x).unwrap().detections(&nms, alpha).unwrap(),
+            "soft fallback",
+        );
+    }
+    let mut cls = vec![-1000.0f32; 2 * a];
+    cls[0] = 0.0;
+    out.cls_raw = on_dev(&Tensor::from_vec(cls, [1, 2, a]).unwrap(), dev);
+    out.iou_raw = Some(on_dev(&Tensor::from_vec(vec![-90.0f32; a], [1, 1, a]).unwrap(), dev));
+    let nms = NmsConfig { conf: 1e-21, ..Default::default() };
+    let dets = out.detections(&nms, alpha).unwrap();
+    assert_eq!(dets[0].len(), 1);
+    assert!(dets[0][0].score > 1e-20);
+}
+
+#[test]
+fn small_iou_heads_replay_dense_scores_at_class_cutoffs() {
+    let Some((dev, _, _guard)) = gpu_with_tc(false) else { return };
+    let _g = no_grad();
+    let x = on_dev(&Tensor::rand_uniform([1, 3, 128, 128], 0.0, 1.0, &mut Rng::seed(92)), dev);
+    for mode in [HeadMode::O2m, HeadMode::O2o] {
+        let m = v2_model(4, mode, true, dev, DType::F32, 0.0);
+        m.set_forward_plans(true);
+        let dense = m.forward(&x).unwrap();
+        let alpha = DEFAULT_IOU_FUSION_ALPHA;
+        let mut nms = NmsConfig { conf: 0.01, max_det: 40, ..NmsConfig::default() };
+        let probe = dense.detections(&nms, alpha).unwrap();
+        let best = &probe[0][0];
+        nms.per_class_conf = Some([(best.class, best.score)].into());
+        for inclusive in [false, true, false] {
+            nms.conf_inclusive = inclusive;
+            let want = dense.detections(&nms, alpha).unwrap();
+            // A strict floor and an inclusive one use different shader parameters. Exercise
+            // eager, record and replay for each key, including the return to the strict one.
+            let before = m.plan_replays();
+            for _ in 0..3 {
+                assert_batch_det_bits_eq(&finish_v2(&m, &x, &nms), &want, "small IoU head");
+            }
+            assert!(m.plan_replays() > before, "{:?}", m.plan_refusal());
+        }
+        if mode == HeadMode::O2m {
+            // Switching DFL statistics changes the recorded output layout.
+            let stats = NmsConfig { fusion: BoxFusion::Sebf, score: ScoreRule::DflConsensus, ..nms.clone() };
+            let want = dense.detections(&stats, alpha).unwrap();
+            let before = m.plan_replays();
+            for _ in 0..3 {
+                assert_batch_det_bits_eq(&finish_v2(&m, &x, &stats), &want, "planned IoU and DFL");
+            }
+            assert!(m.plan_replays() > before, "{:?}", m.plan_refusal());
+            let plain = dense.detections(&nms, alpha).unwrap();
+            assert_batch_det_bits_eq(&finish_v2(&m, &x, &nms), &plain, "restored plain IoU");
+        }
+    }
+}
+
+#[test]
 fn v2_gpu_forward_plans_dense_iou_head_and_predictor_parity() {
     let Some((dev, _, _guard)) = gpu_with_tc(true) else { return };
     let m_gpu = v2_model(4, HeadMode::O2o, true, dev, DType::F32, -0.2);

@@ -150,6 +150,17 @@ pub(crate) fn finish_sites_on_device(
 ) -> Result<Option<Vec<Tensor>>> {
     let refs: Vec<_> = parts.iter().map(|(r, s, c, w, st, a)| (r, s, c, *w, *st, *a)).collect();
     let Some(out) = Tensor::detect_decode_sites(&refs, rm)? else { return Ok(None) };
+    pack_site_records(parts, out, rm, wants, bins)
+}
+
+/// Keep the common no-stats path to one compact readback, also for quality-fused records.
+pub(crate) fn pack_site_records(
+    parts: Vec<SitePart>,
+    out: Tensor,
+    rm: usize,
+    wants: DflWants,
+    bins: Option<&Tensor>,
+) -> Result<Option<Vec<Tensor>>> {
     if !wants.any_stats() {
         return Ok(Some(vec![out]));
     }

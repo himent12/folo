@@ -14,7 +14,56 @@ use folo_vision::fusion::BoxFusion;
 use folo_vision::nms::NmsConfig;
 use folo_vision::predict::{Precision, PredictConfig, Predictor};
 
+/// Fixed-input, weights-free timing of the V2 IoU predictor, including decode and readback.
+fn bench_iou_replay() {
+    use folo_core::rng::Rng;
+    use folo_nn::Module;
+    use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
+
+    folo_gpu::request_tensor_cores();
+    let dev = folo_gpu::init().expect("IoU replay bench requires a GPU");
+    let image = folo_data::Image::new(256, 256, [67, 121, 102]);
+    let rounds = env("FOLO_BENCH_ROUNDS", 80usize).max(1);
+    for prec in [Precision::F32, Precision::F16] {
+        let cfg = FoloV2Config::new("n", 4).unwrap().with_iou_head(true);
+        let mut model = FoloV2Model::with_rng(cfg, &mut Rng::seed(71)).unwrap();
+        model.eval();
+        model.fuse().unwrap();
+        model.to_device(dev).unwrap();
+        let pred = Predictor::from_detector_with_precision(
+            model.into(),
+            PredictConfig { imgsz: 256, conf: 0.25, ..Default::default() },
+            prec,
+        )
+        .unwrap();
+        if pred.precision() != prec {
+            continue;
+        }
+        for _ in 0..12 {
+            black_box(pred.predict(&image).unwrap());
+        }
+        let start = pred.detector().plan_replays();
+        let mut times = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let now = Instant::now();
+            black_box(pred.predict(&image).unwrap());
+            times.push(ms(now.elapsed()));
+        }
+        let replays = pred.detector().plan_replays() - start;
+        times.sort_unstable_by(f64::total_cmp);
+        println!(
+            "folo2-n 4 classes + IoU 256x256 {prec:?} median {:.3} ms p90 {:.3} ms replays {replays}/{rounds} refusal {:?}",
+            times[rounds / 2],
+            times[9 * rounds / 10],
+            pred.detector().plan_refusal(),
+        );
+    }
+}
+
 fn main() {
+    if std::env::args().any(|arg| arg == "--iou-replay") {
+        return bench_iou_replay();
+    }
     let (Some(weights), Some(dir)) =
         (env_opt::<String>("FOLO_BENCH_WEIGHTS"), env_opt::<String>("FOLO_BENCH_IMAGES"))
     else {

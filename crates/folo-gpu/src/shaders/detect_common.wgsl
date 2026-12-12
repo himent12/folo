@@ -57,6 +57,24 @@ fn sigmoid_f(x: f32) -> f32 {
     return select(e * r, r, x >= 0.0);
 }
 
+// Fuses class probability `p_cls` with IoU quality `p_iou` (`iou_fac = pow(p_iou, iou_alpha)` when
+// `iou_alpha != 0.5 && p_iou < 1.0`, else `1.0`) in f32, shared by `detect.wgsl` and `sites_decode_iou.wgsl`.
+fn fuse_cls_iou_f(p_cls: f32, p_iou: f32, iou_fac: f32, iou_alpha: f32, has_iou: u32) -> f32 {
+    if (has_iou == 0u) {
+        return p_cls;
+    }
+    if (iou_alpha == 0.5) {
+        return sqrt(p_cls * p_iou);
+    }
+    if (p_cls <= 0.0) {
+        return 0.0;
+    }
+    if (p_cls >= 1.0) {
+        return iou_fac;
+    }
+    return pow(p_cls, 1.0 - iou_alpha) * iou_fac;
+}
+
 // Branch-free 1-division 3-region Remez atan(w / h), kept finite if a malformed box makes h == 0.
 fn atan_wh(w: f32, h: f32) -> f32 {
     let aw = abs(w);
