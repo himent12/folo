@@ -456,6 +456,21 @@ impl OmniQCriticEnsemble {
     }
 }
 
+impl super::OmniActorCritic {
+    /// Every trunk starts with a biased projection since num_layers is at least one.
+    pub(super) fn input_projections(&self) -> impl Iterator<Item = &Linear> {
+        let values =
+            self.critics.nets.iter().chain(&self.target_critics.nets).map(|net| &net.layers[0].linear);
+        let actions = self
+            .q_critics
+            .iter()
+            .chain(&self.target_q_critics)
+            .flat_map(|ensemble| &ensemble.nets)
+            .map(|net| &net.layers[0].linear);
+        std::iter::once(&self.actor.layers[0].linear).chain(values).chain(actions)
+    }
+}
+
 impl Module for OmniQCriticEnsemble {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
         for (i, net) in self.nets.iter().enumerate() {
