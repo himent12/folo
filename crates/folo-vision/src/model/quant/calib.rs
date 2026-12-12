@@ -604,6 +604,7 @@ where
     calibrate_with(batches, method, |c, x| c.observe(model, x), || super::fingerprint(model))
 }
 
+/// Calibrate `model` on a deterministic sample of up to `images` from `part` and apply sensitivity selection.
 pub fn calibrate_sample(
     model: &FoloModel,
     part: &folo_data::FileDataset,

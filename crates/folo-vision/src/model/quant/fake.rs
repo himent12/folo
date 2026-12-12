@@ -142,15 +142,19 @@ impl<'a> FakeQuant<'a> {
         &mut self,
         name: &str,
         conv: &ConvBnAct,
-        in_c: usize,
-        able: bool,
+        x: &Tensor,
+        able: impl FnOnce([usize; 4]) -> bool,
         quant_in: impl FnOnce() -> Result<Tensor>,
         f32_out: impl FnOnce() -> Result<Tensor>,
     ) -> Result<Fq> {
         let q = self.cal.param(name)?;
-        let grids = self.cal.channel_params(name, conv.conv.config().out_channels)?;
-        if self.cal.u8_stem && !self.cal.is_f32(name) && able {
-            let pixel_grids = vec![QParam { scale: PIXEL_SCALE, zero: 0 }; in_c];
+        let cfg = conv.conv.config();
+        let grids = self.cal.channel_params(name, cfg.out_channels)?;
+        if self.cal.u8_stem
+            && !self.cal.is_f32(name)
+            && x.dims4().is_ok_and(|(n, c, h, w)| able([n, c, h, w]))
+        {
+            let pixel_grids = vec![QParam { scale: PIXEL_SCALE, zero: 0 }; cfg.in_channels];
             let y = run_quant_conv_parts(ConvView::from_cba(conv), &[&quant_in()?], &[&pixel_grids], false)?;
             self.wrap_conv_out(y, q, grids, false)
         } else {
@@ -242,7 +246,7 @@ impl<'a> FakeQuant<'a> {
 }
 
 /// Run an integer-code quantised conv over pre-normalised `norm_parts` with exact `QConv` rounding, scale/bias
-/// epilogue, and `silu_q8` activation (shared by decoupled/coupled `run_view` and `run_u8_stem`).
+/// epilogue, and `silu_q8` activation (shared by decoupled/coupled `run_view` and `stem_inner`).
 fn run_quant_conv_parts(
     conv: ConvView<'_>,
     norm_parts: &[&Tensor],
@@ -358,8 +362,8 @@ impl Exec for FakeQuant<'_> {
         self.stem_inner(
             name,
             &stem.conv,
-            12,
-            spd_stem_int8_able(&stem.conv, dims4(x)).is_some(),
+            x,
+            |d| spd_stem_int8_able(&stem.conv, d).is_some(),
             || space_to_depth_2x2(&quantize_pixels_tensor(x)?),
             || stem.forward(x),
         )
@@ -378,8 +382,8 @@ impl Exec for FakeQuant<'_> {
         self.stem_inner(
             name,
             conv,
-            3,
-            stem_int8_able(conv, dims4(x)).is_some(),
+            x,
+            |d| stem_int8_able(conv, d).is_some(),
             || quantize_pixels_tensor(x),
             || conv.forward(x),
         )

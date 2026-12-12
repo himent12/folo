@@ -89,11 +89,10 @@ fn scratch_pool_step_cache_rejects_overlapping_write_race() {
     assert!(!pool.borrow().conv_hit(0, cv, &part_specs, true));
 
     let (qc_mid, live_mid) = exec.qconv_view(cv, &parts).unwrap();
-    if let Some(bias) = &conv.conv.bias {
-        bias.copy_from(&Tensor::full([8], 1.5)).unwrap();
-        pool.borrow_mut().store_conv(0, cv, &part_specs, true, live_mid.unwrap(), qc_mid);
-        assert!(!pool.borrow().conv_hit(0, cv, &part_specs, true));
-    }
+    let live_mid = live_mid.expect("conv liveness token");
+    conv.conv.bias.as_ref().expect("fused conv bias").copy_from(&Tensor::full([8], 1.5)).unwrap();
+    pool.borrow_mut().store_conv(0, cv, &part_specs, true, live_mid, qc_mid);
+    assert!(!pool.borrow().conv_hit(0, cv, &part_specs, true));
 
     // 2. Overlapping weight write and overlapping bias write for a stem entry.
     let stem = fused_conv(&mut rng, 3, 16, 3, 2);
@@ -103,11 +102,10 @@ fn scratch_pool_step_cache_rejects_overlapping_write_race() {
     assert!(!pool.borrow().stem_hit(&stem));
 
     let (qs_mid, slive_mid) = load_qstem(&stem).unwrap();
-    if let Some(bias) = &stem.conv.bias {
-        bias.copy_from(&Tensor::full([16], -0.5)).unwrap();
-        pool.borrow_mut().store_stem(&stem, slive_mid.unwrap(), qs_mid);
-        assert!(!pool.borrow().stem_hit(&stem));
-    }
+    let slive_mid = slive_mid.expect("stem liveness token");
+    stem.conv.bias.as_ref().expect("fused stem bias").copy_from(&Tensor::full([16], -0.5)).unwrap();
+    pool.borrow_mut().store_stem(&stem, slive_mid, qs_mid);
+    assert!(!pool.borrow().stem_hit(&stem));
 }
 
 /// Per-step `ScratchPool` conv and stem caches must invalidate immediately when a weight or bias tensor is

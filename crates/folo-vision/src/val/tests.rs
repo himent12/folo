@@ -52,7 +52,10 @@ fn check_against_serial(
         for (i, img) in pred.images.iter().enumerate() {
             let meta = &batch.meta[i];
             ev.add_image(&clipped_to_image(&img.detections, meta), &truths[i]);
-            let unmap = |b: &Xyxy| unmap_box(meta, b);
+            let unmap = |b: &Xyxy| {
+                let [x1, y1, x2, y2] = meta.unmap_xyxy([b.x1, b.y1, b.x2, b.y2]);
+                Xyxy::new(x1, y1, x2, y2)
+            };
             if index < vc.samples {
                 samples.push(ValSample {
                     index: meta.index,

@@ -46,7 +46,16 @@ impl Iterator for Feeder {
     type Item = Result<(Batch, Staged)>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.rx.as_ref()?.recv().ok()
+        match self.rx.as_ref()?.recv() {
+            Ok(item) => Some(item),
+            Err(_) => {
+                self.rx = None;
+                match self.thread.take()?.join() {
+                    Ok(()) => None,
+                    Err(_) => Some(Err(Error::Failed("batch feeder thread panicked".into()))),
+                }
+            }
+        }
     }
 }
 
