@@ -467,6 +467,7 @@ impl GpuContext {
             });
         }
         if let Some(u) = &uniform {
+            let _write = self.device_use()?;
             self.inner.queue.write_buffer(u, 0, &bytes);
         }
         Ok(Frozen { steps, dynamic, uniform })
@@ -474,13 +475,13 @@ impl GpuContext {
 
     /// Encodes a [`Frozen`] list into the open command batch.
     pub fn replay_frozen(&self, f: &Frozen) {
-        let mut b = self.inner.batch.lock().expect("batch lock");
+        let mut b = self.lock_for_submit();
         self.encode_steps(&mut b, f, &[], &[], &mut []);
     }
 
-    fn encode_steps(
-        &self,
-        b: &mut super::Batch,
+    fn encode_steps<'a>(
+        &'a self,
+        b: &mut super::batch::LockedBatch<'a>,
         f: &Frozen,
         inputs: &[&wgpu::Buffer],
         results: &[&wgpu::Buffer],
@@ -548,7 +549,9 @@ impl GpuContext {
             }
             b.dispatches += 1;
             if b.dispatches >= b.limit.min(plan_every) {
-                self.submit(b);
+                if self.submit(b).is_none() {
+                    break;
+                }
                 b.limit = plan_every;
             }
         }
@@ -747,7 +750,7 @@ impl GpuContext {
     }
 
     pub(crate) fn replay_plan(&self, plan: &Plan, inputs: &[&wgpu::Buffer], results: &[&wgpu::Buffer]) {
-        let mut b = self.inner.batch.lock().expect("batch lock");
+        let mut b = self.lock_for_submit();
         let mut last = lock_unpoison(&plan.last);
         self.encode_steps(&mut b, &plan.frozen, inputs, results, &mut last);
     }

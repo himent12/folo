@@ -87,13 +87,21 @@ impl GpuContext {
         self.record_taint("a readback");
         // Hold `batch` across `submit` and `take_error_locked` so concurrent threads cannot drain our error.
         let (submission, submit_err) = {
-            let mut b = self.inner.batch.lock().expect("batch lock");
+            let mut b = self.lock_for_submit();
             let enc = self.encoder(&mut b);
             for (idx, staging, _, len4) in prepared.iter().flatten() {
                 let (buf, offset, _) = reads[*idx];
                 enc.copy_buffer_to_buffer(buf, offset, staging.raw(), 0, *len4);
             }
-            (self.submit(&mut b), self.take_error_locked())
+            let submission = self.submit(&mut b);
+            let status = if submission.is_none() {
+                // The encoder above always has work. Loss discarded that work
+                // before submission, so never map the unfilled staging buffers.
+                Err(GpuError::DeviceLost(self.lost_reason().expect("discarded on loss")))
+            } else {
+                self.take_error_locked()
+            };
+            (submission, status)
         };
         if let Err(e) = submit_err {
             for (_, mut staging, _, _) in prepared.into_iter().flatten() {
@@ -293,15 +301,22 @@ impl PendingRead {
     }
 
     pub(crate) fn finish<R>(self, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
-        let out = self
+        let ctx = self.ctx.clone();
+        let access = ctx.device_use()?;
+        // Also unmap before releasing the guard if the callback unwinds.
+        let read = self;
+        let out = read
             .staging
             .raw()
-            .slice(..self.len4)
+            .slice(..read.len4)
             .get_mapped_range()
-            .map(|view| f(&view[..self.len as usize]))
+            .map(|view| f(&view[..read.len as usize]))
             .map_err(|e| GpuError::Map(e.to_string()));
-        let ctx = self.ctx.clone();
-        drop(self);
+        drop(read);
+        drop(access);
+        if let Some(why) = ctx.lost_reason() {
+            return Err(GpuError::DeviceLost(why));
+        }
         ctx.take_error()?;
         out
     }

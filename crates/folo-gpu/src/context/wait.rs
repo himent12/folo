@@ -6,12 +6,83 @@ use super::{FIRST_DISPATCHES_PER_BATCH, GpuContext};
 use crate::error::{GpuError, Result};
 use crate::lock_unpoison;
 
+/// Coordinates explicit destruction with queue writes, submissions, polls and mapped buffers.
+/// Keep the counter and the loss check under the same lock, never the callback.
+#[derive(Default)]
+pub(super) struct DeviceLoss {
+    pub(super) reason: Option<String>,
+    active: usize,
+    destroy_requested: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    drain_pending: bool,
+}
+
+pub(super) struct DeviceUse<'a>(&'a GpuContext);
+
+impl Drop for DeviceUse<'_> {
+    fn drop(&mut self) {
+        let mut loss = lock_unpoison(&self.0.inner.lost);
+        loss.active -= 1;
+        if loss.active == 0 && loss.destroy_requested {
+            drop(loss);
+            self.0.finish_destroy();
+        }
+    }
+}
+
 impl GpuContext {
     /// Submits the open batch, waits until the GPU is idle (no-op wait in browser), and reports captured errors.
     pub fn sync(&self) -> Result<()> {
         self.flush();
-        self.wait_idle()?;
+        let idle = self.wait_idle();
+        // Like a normal sync, drive submitted-work callbacks even if the
+        // device was explicitly destroyed. Never start this poll from
+        // destroy_device or a guard's destructor: callers can be inside
+        // a raw wgpu callback and hold locks that the next callback needs.
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(idle, Err(GpuError::DeviceLost(_))) {
+            let drain = std::mem::take(&mut lock_unpoison(&self.inner.lost).drain_pending);
+            if drain {
+                let _ = self.poll_driver(wgpu::PollType::wait_indefinitely());
+            }
+        }
+        idle?;
         self.take_error()
+    }
+
+    /// Destroys the device (for testing [`GpuError::DeviceLost`] handling).
+    /// Clones see the loss immediately. Teardown waits for active queue work,
+    /// polls and mapped FOLO callbacks to return. Destruction does not poll.
+    /// On native targets, call [`Self::sync`] afterwards to drain submitted-work callbacks.
+    pub fn destroy_device(&self) {
+        let mut loss = lock_unpoison(&self.inner.lost);
+        if loss.destroy_requested {
+            return;
+        }
+        loss.destroy_requested = true;
+        loss.reason.get_or_insert_with(|| "Destroyed: explicit device destruction".into());
+        if loss.active == 0 {
+            drop(loss);
+            self.finish_destroy();
+        }
+    }
+
+    /// Delay teardown while using the queue, running callbacks or borrowing a mapped byte slice.
+    pub(super) fn device_use(&self) -> Result<DeviceUse<'_>> {
+        let mut loss = lock_unpoison(&self.inner.lost);
+        if let Some(why) = &loss.reason {
+            return Err(GpuError::DeviceLost(why.clone()));
+        }
+        loss.active += 1;
+        Ok(DeviceUse(self))
+    }
+
+    fn finish_destroy(&self) {
+        self.inner.device.destroy();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            lock_unpoison(&self.inner.lost).drain_pending = true;
+        }
     }
 
     pub(super) fn wait_idle(&self) -> Result<()> {
@@ -88,9 +159,13 @@ impl GpuContext {
     }
 
     fn poll_status(&self, how: wgpu::PollType) -> Result<wgpu::PollStatus> {
-        if let Some(why) = self.lost_reason() {
-            return Err(GpuError::DeviceLost(why));
-        }
+        // An ordinary poll can drive callbacks that request destruction.
+        // Let those callbacks unwind before telling wgpu to destroy the device.
+        let _poll = self.device_use()?;
+        self.poll_driver(how)
+    }
+
+    fn poll_driver(&self, how: wgpu::PollType) -> Result<wgpu::PollStatus> {
         let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.inner.device.poll(how)))
         {
             Ok(r) => r.map_err(|e| GpuError::Poll(e.to_string())),
@@ -101,7 +176,7 @@ impl GpuContext {
                     .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
                     .unwrap_or_else(|| "Device::poll panicked".into());
                 let mut lost = lock_unpoison(&self.inner.lost);
-                return Err(GpuError::DeviceLost(lost.get_or_insert(msg).clone()));
+                return Err(GpuError::DeviceLost(lost.reason.get_or_insert(msg).clone()));
             }
         };
         match self.lost_reason() {
@@ -111,12 +186,12 @@ impl GpuContext {
     }
 
     pub(crate) fn is_lost(&self) -> bool {
-        self.inner.lost.lock().map_or(true, |l| l.is_some())
+        self.inner.lost.lock().map_or(true, |l| l.reason.is_some())
     }
 
     /// Why the device was lost, if it was.
     pub fn lost_reason(&self) -> Option<String> {
-        lock_unpoison(&self.inner.lost).clone()
+        lock_unpoison(&self.inner.lost).reason.clone()
     }
 
     pub(super) fn or_lost(&self, e: GpuError) -> GpuError {
