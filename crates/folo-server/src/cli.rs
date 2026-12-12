@@ -5,6 +5,10 @@
 
 use folo_api::{CliCommand, DatasetFormat, Head, Optimizer, TrainConfig};
 
+fn default_api_config() -> TrainConfig {
+    serde_json::from_value(serde_json::json!({ "dataset_id": "" })).expect("TrainConfig has defaults")
+}
+
 /// The command that trains `config` on the dataset at `data` (a path on the server's machine) read as `format`
 /// (the registered format: `--format` unless it is `auto`), starting from `weights` (a `.folo` path there, or a
 /// published name; `None` trains from scratch).
@@ -20,8 +24,7 @@ pub fn train_command(
     format: DatasetFormat,
     weights: Option<&str>,
 ) -> CliCommand {
-    let d: TrainConfig =
-        serde_json::from_value(serde_json::json!({ "dataset_id": "" })).expect("TrainConfig has defaults");
+    let d = default_api_config();
     let mut argv: Vec<String> = ["folo", "train"].map(String::from).to_vec();
     let mut arg = |flag: &str, value: String| {
         if value.starts_with('-') {
@@ -58,30 +61,28 @@ pub fn train_command(
     if !config.name.trim().is_empty() {
         arg("name", config.name.clone());
     }
-    if config.epochs != d.epochs {
-        arg("epochs", config.epochs.to_string());
-    }
-    if config.batch != d.batch {
-        arg("batch", config.batch.to_string());
-    }
-    if config.imgsz != d.imgsz {
-        arg("imgsz", config.imgsz.to_string());
+    for (flag, v, dv) in [
+        ("epochs", config.epochs.to_string(), d.epochs.to_string()),
+        ("batch", config.batch.to_string(), d.batch.to_string()),
+        ("imgsz", config.imgsz.to_string(), d.imgsz.to_string()),
+    ] {
+        if v != dv {
+            arg(flag, v);
+        }
     }
     if swarm.is_none() && config.device != d.device {
         arg("device", config.device.clone());
     }
-    if config.optimizer != d.optimizer {
-        let o = match config.optimizer {
+    if config.optimizer != d.optimizer
+        && let Some(o) = match config.optimizer {
             Optimizer::Auto => Some("auto"),
             Optimizer::Sgd => Some("sgd"),
             Optimizer::Adamw => Some("adamw"),
             Optimizer::Musgd => Some("musgd"),
-            // Refused by `check_optimizer` before a command is built for a run.
             Optimizer::Unknown => None,
-        };
-        if let Some(o) = o {
-            arg("optimizer", o.to_string());
         }
+    {
+        arg("optimizer", o.to_string());
     }
     if config.lr0 != d.lr0 {
         arg("lr0", config.lr0.to_string());
@@ -171,8 +172,7 @@ pub(crate) fn with_swarm_options(
 }
 
 /// Refuses (`invalid_config`) the command of a config whose optimizer this build does not know
-/// ([`Optimizer::Unknown`]: a run made by a newer FOLO): no `--optimizer` value here says what it trained with, and
-/// leaving the flag out would train `auto` instead.
+/// ([`Optimizer::Unknown`]: a run made by a newer FOLO).
 pub fn check_optimizer(config: &TrainConfig) -> crate::error::Result<()> {
     if config.optimizer != Optimizer::Unknown {
         return Ok(());
@@ -185,11 +185,6 @@ pub fn check_optimizer(config: &TrainConfig) -> crate::error::Result<()> {
     .hint("use the CLI of the FOLO version that made the run, or start a new run with --optimizer auto, sgd, adamw or musgd"))
 }
 
-/// The trainer config a run trained with (the `train` object of the `config.json` the trainer wrote into its
-/// folder), or, when the folder has no `config.json`, the `folo.train` of its checkpoint (`weights/last.folo`, else
-/// `weights/best.folo`; only the file's header is read). A cloud run's folder has no `config.json`: the server
-/// mirrors its history and copies its weights (docs/CLOUD.md). `None` when the run has neither (it never started,
-/// and starts with the current defaults).
 fn recorded_train(run_dir: &std::path::Path) -> Option<serde_json::Value> {
     if let Ok(bytes) = std::fs::read(run_dir.join("config.json")) {
         let mut v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
@@ -202,24 +197,18 @@ fn recorded_train(run_dir: &std::path::Path) -> Option<serde_json::Value> {
     })
 }
 
-/// The `auto` rule (`TrainConfig.auto_rule`, docs/MODEL.md §8.2) a run trained with ([`recorded_train`]): its
-/// `auto_rule`, or rule 1 when the key is absent (written before it existed). `None` when nothing records the run's
-/// config (it never started, and starts with the current rule).
+/// The `auto` rule (`TrainConfig.auto_rule`, docs/MODEL.md §8.2) a run trained with.
 pub fn recorded_auto_rule(run_dir: &std::path::Path) -> Option<u32> {
     let train = recorded_train(run_dir)?;
     Some(train.get("auto_rule").and_then(serde_json::Value::as_u64).map_or(1, |r| r as u32))
 }
 
-/// Whether a generated command selects a `folo2-*` architecture via `--model`.
 fn targets_v2_model(cmd: &CliCommand) -> bool {
     cmd.argv.windows(2).any(|w| w[0] == "--model" && w[1].starts_with("folo2-"))
         || cmd.argv.iter().any(|a| a.starts_with("--model=folo2-"))
 }
 
-/// `cmd` (a [`train_command`] of `config`) with `--set auto_rule=N` when `config` asks for the `auto` optimizer and
-/// the run trained under `rule`, an older rule than a new run would take: the command then trains what the run did
-/// (rule 1 or 2: SGD for long runs, where rule 3 picks MuSGD; rule 5 vs 6 differs only for `folo2-*` scratch runs,
-/// so v1 runs recorded under rule 5 do not need an extra pin).
+/// `cmd` with `--set auto_rule=N` when `config` asks for `auto` and the run trained under an older rule.
 pub fn with_auto_rule(mut cmd: CliCommand, config: &TrainConfig, rule: Option<u32>) -> CliCommand {
     let current = folo_vision::TrainConfig::default().auto_rule;
     if let Some(r) = rule
@@ -233,16 +222,13 @@ pub fn with_auto_rule(mut cmd: CliCommand, config: &TrainConfig, rule: Option<u3
     cmd
 }
 
-/// The warmup floor (`TrainConfig.warmup_floor`, docs/MODEL.md §8.4) a run trained with ([`recorded_train`]): its
-/// `warmup_floor`, or 100 when the key is absent (written before it existed). `None` when nothing records the run's
-/// config (it starts with the current default).
+/// The warmup floor (`TrainConfig.warmup_floor`, docs/MODEL.md §8.4) a run trained with.
 pub fn recorded_warmup_floor(run_dir: &std::path::Path) -> Option<u64> {
     let train = recorded_train(run_dir)?;
     Some(train.get("warmup_floor").and_then(serde_json::Value::as_u64).unwrap_or(folo_nn::WARMUP_FLOOR))
 }
 
-/// `cmd` with `--set warmup_floor=N` when the run trained with another floor than a new run takes, so the command
-/// warms up as the run did (runs made before the key: 100 iterations).
+/// `cmd` with `--set warmup_floor=N` when the run trained with another floor than a new run takes.
 pub fn with_warmup_floor(mut cmd: CliCommand, floor: Option<u64>) -> CliCommand {
     if let Some(f) = floor
         && f != folo_vision::TrainConfig::default().warmup_floor
@@ -253,20 +239,13 @@ pub fn with_warmup_floor(mut cmd: CliCommand, floor: Option<u64>) -> CliCommand 
     cmd
 }
 
-/// The EMA window fraction (`TrainConfig.ema_run_fraction`, docs/MODEL.md §8.5) a run trained with
-/// ([`recorded_train`]): its `ema_run_fraction`, or 0 (the default window) when the key is absent (written before it
-/// existed). `None` when nothing records the run's config (it starts with the current default).
+/// The EMA window fraction (`TrainConfig.ema_run_fraction`, docs/MODEL.md §8.5) a run trained with.
 pub fn recorded_ema_run_fraction(run_dir: &std::path::Path) -> Option<f64> {
     let train = recorded_train(run_dir)?;
     Some(train.get("ema_run_fraction").and_then(serde_json::Value::as_f64).unwrap_or(0.0))
 }
 
-/// `cmd` with `--set ema_run_fraction=F` when the command starts from weights (`--weights`: a fine-tune, the only
-/// kind of run the fraction changes) and the run trained with another fraction than a new run takes, so the command
-/// averages as the run did (fine-tunes made before the key, also those made before `transfer` was recorded: the
-/// default window, 0). A command without `--weights` trains from scratch, whatever the run was (a run whose starting
-/// weights are no longer there), so a pin would change nothing and none is added: such a command cannot repeat a
-/// scaled EMA (docs/API.md).
+/// `cmd` with `--set ema_run_fraction=F` when the command starts from weights (`--weights`) and differs from default.
 pub fn with_ema_run_fraction(mut cmd: CliCommand, fraction: Option<f64>) -> CliCommand {
     if let Some(f) = fraction
         && starts_from_weights(&cmd)
@@ -278,34 +257,28 @@ pub fn with_ema_run_fraction(mut cmd: CliCommand, fraction: Option<f64>) -> CliC
     cmd
 }
 
-/// Whether a generated command starts from weights (`--weights`).
 fn starts_from_weights(cmd: &CliCommand) -> bool {
     cmd.argv.iter().any(|a| a == "--weights" || a.starts_with("--weights="))
 }
 
-/// Whether a run started from pretrained weights (`TrainConfig.transfer`, docs/MODEL.md §8.2) ([`recorded_train`]):
-/// `false` when the key is absent (written before it existed). `None` when nothing records the run's config.
+/// Whether a run started from pretrained weights (`TrainConfig.transfer`, docs/MODEL.md §8.2).
 pub fn recorded_transfer(run_dir: &std::path::Path) -> Option<bool> {
     let train = recorded_train(run_dir)?;
     Some(train.get("transfer").and_then(serde_json::Value::as_bool).unwrap_or(false))
 }
 
-/// The MuSGD step weights a run's config records (`musgd.muon`, `musgd.sgd`; [`recorded_train`]), the defaults
-/// 0.2 / 1.0 when absent. `None` when nothing records the run's config.
+/// The MuSGD step weights a run's config records (`musgd.muon`, `musgd.sgd`).
 pub fn recorded_musgd_weights(run_dir: &std::path::Path) -> Option<folo_nn::optim::MuSgdWeights> {
     let train = recorded_train(run_dir)?;
     let d = folo_nn::optim::MuSgdWeights::default();
-    let w = |k: &str, d: f64| {
-        train.get("musgd").and_then(|m| m.get(k)).and_then(serde_json::Value::as_f64).unwrap_or(d)
+    let w = |k: &str, def: f64| {
+        train.get("musgd").and_then(|m| m.get(k)).and_then(serde_json::Value::as_f64).unwrap_or(def)
     };
     Some(folo_nn::optim::MuSgdWeights { muon: w("muon", d.muon), sgd: w("sgd", d.sgd) })
 }
 
-/// `cmd` with `--set auto_rule=4` for an `auto` run under rule 5+ that trained as a transfer run (`transfer`)
-/// while the command has no `--weights` (e.g. a run continued from an imported checkpoint): the command would train
-/// from scratch, which rules 5 and 6 resolve to from-scratch MuSGD step weights (and `lr0 = 0.012` on `folo2-*`);
-/// rule 4 resolves the same optimizer with `lr0 = 0.01` and `musgd.*`, so the run's own `musgd` weights (`weights`)
-/// follow when they are not the defaults. Runs under rule 4 or older already carry their rule.
+/// `cmd` with `--set auto_rule=4` for an `auto` run under rule 5+ that trained as a transfer run
+/// while the command has no `--weights`.
 pub fn with_transfer(
     mut cmd: CliCommand,
     config: &TrainConfig,
@@ -335,19 +308,16 @@ pub fn with_transfer(
     cmd
 }
 
-/// The distillation settings a run trained with (`distill`, docs/MODEL.md §8.9; [`recorded_train`]), `None` when it
-/// had no teacher or nothing records its config.
+/// The distillation settings a run trained with (`distill`, docs/MODEL.md §8.9).
 pub fn recorded_distill(run_dir: &std::path::Path) -> Option<folo_vision::DistillConfig> {
     serde_json::from_value(recorded_train(run_dir)?.get("distill")?.clone()).ok()
 }
 
-/// `cmd` with `--teacher` and `--set distill.<key>=<value>` for each setting that differs from the starting values,
-/// when the run distilled from a teacher (a run continued from a CLI run's checkpoint: the API itself takes none).
+/// `cmd` with `--teacher` and `--set distill.<key>=<value>` for each non-default setting.
 pub fn with_distill(mut cmd: CliCommand, distill: Option<folo_vision::DistillConfig>) -> CliCommand {
     let Some(d) = distill else { return cmd };
     let start = folo_vision::DistillConfig::new(d.teacher.clone());
     cmd.argv.extend(["--teacher".to_string(), d.teacher.clone()]);
-    let mut set = |k: &str, v: String| cmd.argv.extend(["--set".to_string(), format!("distill.{k}={v}")]);
     for (k, v, s) in [
         ("cls_gain", d.cls_gain, start.cls_gain),
         ("dfl_gain", d.dfl_gain, start.dfl_gain),
@@ -355,7 +325,7 @@ pub fn with_distill(mut cmd: CliCommand, distill: Option<folo_vision::DistillCon
         ("cross_kd_gain", d.cross_kd_gain, start.cross_kd_gain),
     ] {
         if v != s {
-            set(k, v.to_string());
+            cmd.argv.extend(["--set".to_string(), format!("distill.{k}={v}")]);
         }
     }
     cmd.cli = shell_join(&cmd.argv);
@@ -377,8 +347,7 @@ pub fn recorded_lr0(run_dir: &std::path::Path) -> Option<f32> {
     recorded_train(run_dir)?.get("lr0")?.as_f64().map(|v| v as f32)
 }
 
-/// `cmd` with `--model <arch>` when `arch` names a `folo2-*` architecture (and the command has no `--weights`,
-/// which excludes `--model`). Replaces any existing `--model` value emitted from `TrainConfig.arch`.
+/// `cmd` with `--model <arch>` when `arch` names a `folo2-*` architecture (and no `--weights`).
 pub fn with_arch(mut cmd: CliCommand, arch: Option<&str>) -> CliCommand {
     let Some(arch) = arch.filter(|a| a.starts_with("folo2-")) else { return cmd };
     if starts_from_weights(&cmd) {
@@ -391,7 +360,6 @@ pub fn with_arch(mut cmd: CliCommand, arch: Option<&str>) -> CliCommand {
     } else if let Some(pos) = cmd.argv.iter().position(|a| a.starts_with("--model=")) {
         cmd.argv[pos] = format!("--model={arch}");
     } else {
-        // Insert right after `--format <v>` if present, else after `--data <v>` (matching `train_command`).
         let insert_at = cmd
             .argv
             .iter()
@@ -406,9 +374,7 @@ pub fn with_arch(mut cmd: CliCommand, arch: Option<&str>) -> CliCommand {
 }
 
 /// `cmd` with `--set` pins for any unified training-recipe field whose recorded value in `run_dir` differs
-/// from what a fresh run with `(config, arch)` would take (`docs/MODEL.md` §11.5). Runs recorded before the
-/// unified recipe landed keep their exact legacy `ciou` / `box_gain=7.5` / `dfl_ot_weight=0` /
-/// `musgd.geo=legacy` / `weight_decay=0.0005` settings; new runs emit nothing extra.
+/// from what a fresh run with `(config, arch)` would take (`docs/MODEL.md` §11.5).
 pub fn with_recorded_v2_recipe(
     mut cmd: CliCommand,
     config: &TrainConfig,
@@ -417,115 +383,87 @@ pub fn with_recorded_v2_recipe(
 ) -> CliCommand {
     let arch = arch.unwrap_or(config.arch.as_str());
     let Some(train_val) = recorded_train(run_dir) else { return cmd };
-    let Ok(recorded) = serde_json::from_value::<folo_vision::TrainConfig>(train_val) else { return cmd };
-    let Ok(defaults) = folo_vision::TrainConfig::from_api_with_arch(config, Some(arch)) else { return cmd };
+    let Ok(r) = serde_json::from_value::<folo_vision::TrainConfig>(train_val) else { return cmd };
+    let Ok(d) = folo_vision::TrainConfig::from_api_with_arch(config, Some(arch)) else { return cmd };
     let mut set = |k: &str, v: String| cmd.argv.extend(["--set".to_string(), format!("{k}={v}")]);
-    if recorded.musgd.geo != defaults.musgd.geo {
-        set("musgd.geo", recorded.musgd.geo.as_str().to_string());
+    macro_rules! pin {
+        (eq $k:literal, $a:expr, $b:expr) => {
+            if $a != $b {
+                set($k, $a.to_string());
+            }
+        };
+        (str $k:literal, $a:expr, $b:expr) => {
+            if $a != $b {
+                set($k, $a.as_str().to_string());
+            }
+        };
+        (eps $k:literal, $a:expr, $b:expr, $tol:expr) => {
+            if ($a - $b).abs() > $tol {
+                set($k, $a.to_string());
+            }
+        };
+        (serde $k:literal, $a:expr, $b:expr) => {
+            if $a != $b
+                && let Ok(v) = serde_json::to_value($a)
+                && let Some(s) = v.as_str()
+            {
+                set($k, s.to_string());
+            }
+        };
+        (opt $k:literal, $a:expr, $b:expr) => {
+            if $a != $b
+                && let Some(v) = $a
+            {
+                set($k, v.to_string());
+            }
+        };
     }
-    if recorded.loss.tal.eps_free != defaults.loss.tal.eps_free {
-        set("loss.tal.eps_free", recorded.loss.tal.eps_free.to_string());
-    }
-    if recorded.loss.box_loss != defaults.loss.box_loss
-        && let Ok(s) = serde_json::to_value(recorded.loss.box_loss)
-        && let Some(name) = s.as_str()
-    {
-        set("loss.box_loss", name.to_string());
-    }
-    if recorded.loss.box_gain != defaults.loss.box_gain {
-        set("loss.box_gain", recorded.loss.box_gain.to_string());
-    }
-    if (recorded.loss.dfl_ot_weight - defaults.loss.dfl_ot_weight).abs() > 1e-6 {
-        set("loss.dfl_ot_weight", recorded.loss.dfl_ot_weight.to_string());
-    }
-    if recorded.decoupled_wd != defaults.decoupled_wd {
-        set("decoupled_wd", recorded.decoupled_wd.to_string());
-    }
-    if recorded.cautious_wd != defaults.cautious_wd {
-        set("cautious_wd", recorded.cautious_wd.to_string());
-    }
-    if (recorded.weight_decay - defaults.weight_decay).abs() > 1e-12 {
-        set("weight_decay", recorded.weight_decay.to_string());
-    }
-    if recorded.wd_eff != defaults.wd_eff
-        && let Some(wd_eff) = recorded.wd_eff
-    {
-        set("wd_eff", wd_eff.to_string());
-    }
-    if recorded.lr_schedule != defaults.lr_schedule {
-        set("lr_schedule", recorded.lr_schedule.as_str().to_string());
-    }
-    if recorded.cos_lr != defaults.cos_lr {
-        set("cos_lr", recorded.cos_lr.to_string());
-    }
-    if recorded.patience != defaults.patience {
-        set("patience", recorded.patience.to_string());
-    }
-    if (recorded.lrf - defaults.lrf).abs() > 1e-12 {
-        set("lrf", recorded.lrf.to_string());
-    }
-    if (recorded.warmup_epochs - defaults.warmup_epochs).abs() > 1e-12 {
-        set("warmup_epochs", recorded.warmup_epochs.to_string());
-    }
-    if (recorded.wsd_decay_fraction - defaults.wsd_decay_fraction).abs() > 1e-12 {
-        set("wsd_decay_fraction", recorded.wsd_decay_fraction.to_string());
-    }
-    if recorded.wsd_tail != defaults.wsd_tail
-        && let Ok(s) = serde_json::to_value(recorded.wsd_tail)
-        && let Some(name) = s.as_str()
-    {
-        set("wsd_tail", name.to_string());
-    }
-    if recorded.restarts_cycles != defaults.restarts_cycles {
-        set("restarts_cycles", recorded.restarts_cycles.to_string());
-    }
-    if (recorded.multi_scale - defaults.multi_scale).abs() > 1e-6 {
-        set("multi_scale", recorded.multi_scale.to_string());
-    }
-    if recorded.ema_bn_recalibrate_batches != defaults.ema_bn_recalibrate_batches {
-        set("ema_bn_recalibrate_batches", recorded.ema_bn_recalibrate_batches.to_string());
-    }
-    for (k, v, d) in [
-        ("v2_plus", recorded.v2_plus, defaults.v2_plus),
-        ("v2_iou_head", recorded.v2_iou_head, defaults.v2_iou_head),
-        ("v2_spd_stem", recorded.v2_spd_stem, defaults.v2_spd_stem),
-        ("v2_fullpad", recorded.v2_fullpad, defaults.v2_fullpad),
-    ] {
-        if v != d
-            && let Some(b) = v
-        {
-            set(k, b.to_string());
-        }
-    }
+    pin!(str "musgd.geo", r.musgd.geo, d.musgd.geo);
+    pin!(eq "loss.tal.eps_free", r.loss.tal.eps_free, d.loss.tal.eps_free);
+    pin!(serde "loss.box_loss", r.loss.box_loss, d.loss.box_loss);
+    pin!(eq "loss.box_gain", r.loss.box_gain, d.loss.box_gain);
+    pin!(eps "loss.dfl_ot_weight", r.loss.dfl_ot_weight, d.loss.dfl_ot_weight, 1e-6);
+    pin!(eq "decoupled_wd", r.decoupled_wd, d.decoupled_wd);
+    pin!(eq "cautious_wd", r.cautious_wd, d.cautious_wd);
+    pin!(eps "weight_decay", r.weight_decay, d.weight_decay, 1e-12);
+    pin!(opt "wd_eff", r.wd_eff, d.wd_eff);
+    pin!(str "lr_schedule", r.lr_schedule, d.lr_schedule);
+    pin!(eq "cos_lr", r.cos_lr, d.cos_lr);
+    pin!(eq "patience", r.patience, d.patience);
+    pin!(eps "lrf", r.lrf, d.lrf, 1e-12);
+    pin!(eps "warmup_epochs", r.warmup_epochs, d.warmup_epochs, 1e-12);
+    pin!(eps "wsd_decay_fraction", r.wsd_decay_fraction, d.wsd_decay_fraction, 1e-12);
+    pin!(serde "wsd_tail", r.wsd_tail, d.wsd_tail);
+    pin!(eq "restarts_cycles", r.restarts_cycles, d.restarts_cycles);
+    pin!(eps "multi_scale", r.multi_scale, d.multi_scale, 1e-6);
+    pin!(eq "ema_bn_recalibrate_batches", r.ema_bn_recalibrate_batches, d.ema_bn_recalibrate_batches);
+    pin!(opt "v2_plus", r.v2_plus, d.v2_plus);
+    pin!(opt "v2_iou_head", r.v2_iou_head, d.v2_iou_head);
+    pin!(opt "v2_spd_stem", r.v2_spd_stem, d.v2_spd_stem);
+    pin!(opt "v2_fullpad", r.v2_fullpad, d.v2_fullpad);
     cmd.cli = shell_join(&cmd.argv);
     cmd
 }
 
-/// Auto-batch sizing recorded in a run's `config.json` / checkpoint (`auto_batch`, `auto_batch_target`),
-/// `None` when disabled or unrecorded.
+/// Auto-batch sizing recorded in a run's `config.json` / checkpoint (`auto_batch`, `auto_batch_target`).
 pub fn recorded_auto_batch(run_dir: &std::path::Path) -> Option<crate::store::AutoBatchOptions> {
     let train = recorded_train(run_dir)?;
-    let enabled = train.get("auto_batch").and_then(serde_json::Value::as_bool).unwrap_or(false);
-    if !enabled {
-        return None;
-    }
-    let target = train.get("auto_batch_target").and_then(serde_json::Value::as_f64);
-    Some(crate::store::AutoBatchOptions { enabled: true, target_utilization: target })
+    train.get("auto_batch").and_then(serde_json::Value::as_bool).unwrap_or(false).then(|| {
+        crate::store::AutoBatchOptions {
+            enabled: true,
+            target_utilization: train.get("auto_batch_target").and_then(serde_json::Value::as_f64),
+        }
+    })
 }
 
-/// `cmd` with auto-batch flags (`--batch auto`, or `--batch <N> --set auto_batch=true` when a non-default
-/// integer batch was requested alongside `auto_batch: true`, plus `--auto-batch-target` when non-default) if the
-/// run used GPU VRAM-budget auto-batch sizing.
+/// `cmd` with auto-batch flags (`--batch auto` or `--set auto_batch=true`, plus `--auto-batch-target`).
 pub fn with_auto_batch(
     mut cmd: CliCommand,
     config: &TrainConfig,
     auto_batch: Option<crate::store::AutoBatchOptions>,
 ) -> CliCommand {
     let Some(opts) = auto_batch.filter(|o| o.enabled) else { return cmd };
-    let default_batch: u32 = serde_json::from_value::<TrainConfig>(serde_json::json!({ "dataset_id": "" }))
-        .expect("TrainConfig has defaults")
-        .batch;
-    if config.batch == default_batch {
+    if config.batch == default_api_config().batch {
         if let Some(pos) = cmd.argv.iter().position(|a| a == "--batch") {
             if pos + 1 < cmd.argv.len() {
                 cmd.argv[pos + 1] = "auto".into();
@@ -536,9 +474,8 @@ pub fn with_auto_batch(
     } else {
         cmd.argv.extend(["--set".to_string(), "auto_batch=true".to_string()]);
     }
-    let default_target = folo_vision::train::DEFAULT_AUTO_BATCH_UTILIZATION;
     if let Some(t) = opts.target_utilization
-        && (t - default_target).abs() > 1e-12
+        && (t - folo_vision::train::DEFAULT_AUTO_BATCH_UTILIZATION).abs() > 1e-12
     {
         cmd.argv.extend(["--auto-batch-target".to_string(), t.to_string()]);
     }
@@ -546,29 +483,20 @@ pub fn with_auto_batch(
     cmd
 }
 
-/// `argv` as one command line, quoted for PowerShell (as Studio shows commands): an argument with characters a shell
-/// treats specially is single-quoted, with each quote inside doubled (`'O''Brien'`; PowerShell also reads the
-/// typographic quotes U+2018 to U+201B as single quotes, so they are doubled too). POSIX shells read the same words
-/// unless an argument holds a quote; `argv` is exact either way.
+/// `argv` as one command line, quoted for PowerShell (as Studio shows commands).
 pub fn shell_join(argv: &[String]) -> String {
     argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")
 }
 
-/// A single quote to PowerShell.
-fn is_quote(c: char) -> bool {
-    matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
-}
-
 fn quote(a: &str) -> String {
-    let plain = !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=".contains(c));
-    if plain {
+    if !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=".contains(c)) {
         return a.to_string();
     }
     let mut q = String::with_capacity(a.len() + 2);
     q.push('\'');
     for c in a.chars() {
         q.push(c);
-        if is_quote(c) {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
             q.push(c);
         }
     }
@@ -579,6 +507,15 @@ fn quote(a: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use folo_test_support::TestDir;
+    use serde_json::json;
+
+    fn cfg() -> TrainConfig {
+        serde_json::from_value(json!({ "dataset_id": "ds_1" })).unwrap()
+    }
+    fn write_cfg(dir: &std::path::Path, train: serde_json::Value) {
+        std::fs::write(dir.join("config.json"), json!({ "train": train }).to_string()).unwrap();
+    }
 
     #[test]
     fn swarm_cli_refuses_settings_that_only_the_api_can_repeat() {
@@ -597,208 +534,156 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_left_out_and_arguments_quoted() {
-        let mut c: TrainConfig = serde_json::from_value(serde_json::json!({ "dataset_id": "ds_1" })).unwrap();
-        let cmd = train_command(&c, "D:/data/fasteners", DatasetFormat::Auto, None);
-        assert_eq!(cmd.cli, "folo train --data D:/data/fasteners");
-        c.name = "fasteners n".into();
-        c.amp = true;
-        c.augment.hsv = [0.0, 0.5, 0.25];
+    fn defaults_quoting_and_unknown_optimizer() {
+        let mut c = cfg();
+        assert_eq!(
+            train_command(&c, "D:/data/fasteners", DatasetFormat::Auto, None).cli,
+            "folo train --data D:/data/fasteners"
+        );
+        (c.name, c.amp, c.augment.hsv) = ("fasteners n".into(), true, [0.0, 0.5, 0.25]);
         let cmd = train_command(&c, "C:/Users/a b/data", DatasetFormat::Coco, Some("folo-n-coco"));
         assert_eq!(
             cmd.cli,
-            "folo train --data 'C:/Users/a b/data' --format coco --weights folo-n-coco --name 'fasteners n' --head o2m \
-             --hsv '0,0.5,0.25' --amp"
+            "folo train --data 'C:/Users/a b/data' --format coco --weights folo-n-coco --name 'fasteners n' --head o2m --hsv '0,0.5,0.25' --amp"
         );
         assert_eq!(cmd.argv[3], "C:/Users/a b/data");
-        // A value that looks like a flag is attached.
         c.name = "--amp".into();
-        let cmd = train_command(&c, "d", DatasetFormat::Auto, None);
-        assert!(cmd.argv.contains(&"--name=--amp".to_string()), "{:?}", cmd.argv);
+        assert!(train_command(&c, "d", DatasetFormat::Auto, None).argv.contains(&"--name=--amp".to_string()));
 
-        // Optional schedule / patience overrides emit CLI flags only when differing from defaults.
-        let mut sched: TrainConfig =
-            serde_json::from_value(serde_json::json!({ "dataset_id": "ds_1" })).unwrap();
-        sched.cos_lr = Some(false);
-        sched.lrf = Some(0.01);
-        sched.warmup_epochs = Some(3.0);
-        sched.patience = Some(100);
+        let mut sched = cfg();
+        (sched.cos_lr, sched.lrf, sched.warmup_epochs, sched.patience) =
+            (Some(false), Some(0.01), Some(3.0), Some(100));
         assert_eq!(train_command(&sched, "D:/d", DatasetFormat::Auto, None).cli, "folo train --data D:/d");
-        sched.cos_lr = Some(true);
-        sched.lrf = Some(0.05);
-        sched.warmup_epochs = Some(1.5);
-        sched.patience = Some(25);
+        (sched.cos_lr, sched.lrf, sched.warmup_epochs, sched.patience) =
+            (Some(true), Some(0.05), Some(1.5), Some(25));
         assert_eq!(
             train_command(&sched, "D:/d", DatasetFormat::Auto, None).cli,
             "folo train --data D:/d --lrf 0.05 --warmup-epochs 1.5 --patience 25 --cos-lr"
         );
-    }
 
-    /// A run made before `auto` rule 3 repeats with its own rule (rule 1 when its config.json predates the key), so
-    /// the command trains SGD for a long run as it did, not MuSGD; current-rule runs, explicit optimizers and runs
-    /// that never started get no `--set`.
-    #[test]
-    fn auto_runs_repeat_with_their_rule() {
-        use folo_test_support::TestDir;
-        let dir = TestDir::new("cli-auto-rule");
-        let write = |v: serde_json::Value| std::fs::write(dir.join("config.json"), v.to_string()).unwrap();
-        assert_eq!(recorded_auto_rule(&dir), None, "no config.json");
-        write(serde_json::json!({ "train": { "epochs": 300 } }));
-        assert_eq!(recorded_auto_rule(&dir), Some(1), "written before the key");
-        write(serde_json::json!({ "train": { "epochs": 300, "auto_rule": 2 } }));
-        assert_eq!(recorded_auto_rule(&dir), Some(2));
-        let mut c: TrainConfig = serde_json::from_value(serde_json::json!({ "dataset_id": "ds_1" })).unwrap();
-        let base = || train_command(&c, "D:/coco", DatasetFormat::Coco, None);
-        let cmd = with_auto_rule(base(), &c, Some(1));
-        assert_eq!(cmd.cli, "folo train --data D:/coco --format coco --set auto_rule=1");
-        assert_eq!(cmd.argv[cmd.argv.len() - 2..], ["--set", "auto_rule=1"]);
-        let current = folo_vision::TrainConfig::default().auto_rule;
-        assert_eq!(with_auto_rule(base(), &c, Some(current)).cli, base().cli);
-        assert_eq!(with_auto_rule(base(), &c, None).cli, base().cli);
-        c.optimizer = Optimizer::Sgd;
-        let sgd = train_command(&c, "D:/coco", DatasetFormat::Coco, None);
-        assert_eq!(with_auto_rule(sgd.clone(), &c, Some(1)).cli, sgd.cli, "an explicit optimizer");
-    }
-
-    /// A run made before `warmup_floor` (100 iterations then) repeats with `--set warmup_floor=100`; a run with
-    /// the current default, or that never started, gets no `--set`.
-    #[test]
-    fn runs_repeat_with_their_warmup_floor() {
-        use folo_test_support::TestDir;
-        let dir = TestDir::new("cli-warmup-floor");
-        let write = |v: serde_json::Value| std::fs::write(dir.join("config.json"), v.to_string()).unwrap();
-        assert_eq!(recorded_warmup_floor(&dir), None, "no config.json");
-        write(serde_json::json!({ "train": { "epochs": 100 } }));
-        assert_eq!(recorded_warmup_floor(&dir), Some(100), "written before the key");
-        let c: TrainConfig = serde_json::from_value(serde_json::json!({ "dataset_id": "ds_1" })).unwrap();
-        let base = || train_command(&c, "D:/bccd", DatasetFormat::Yolo, None);
-        let cmd = with_warmup_floor(base(), Some(100));
-        assert_eq!(cmd.argv[cmd.argv.len() - 2..], ["--set", "warmup_floor=100"]);
-        let current = folo_vision::TrainConfig::default().warmup_floor;
-        assert_eq!(with_warmup_floor(base(), Some(current)).cli, base().cli);
-        assert_eq!(with_warmup_floor(base(), None).cli, base().cli);
-    }
-
-    /// A fine-tune made before `ema_run_fraction` (the default window then) repeats with `--set ema_run_fraction=0`;
-    /// a fine-tune with the current default, a run from scratch and a run that never started get no `--set`.
-    #[test]
-    fn fine_tunes_repeat_with_their_ema_window() {
-        use folo_test_support::TestDir;
-        let dir = TestDir::new("cli-ema-window");
-        let write = |v: serde_json::Value| std::fs::write(dir.join("config.json"), v.to_string()).unwrap();
-        assert_eq!(recorded_ema_run_fraction(&dir), None, "no config.json");
-        write(serde_json::json!({ "train": { "epochs": 100, "transfer": true } }));
-        assert_eq!(recorded_ema_run_fraction(&dir), Some(0.0), "written before the key");
-        write(serde_json::json!({ "train": { "ema_run_fraction": 0.1 } }));
-        assert_eq!(recorded_ema_run_fraction(&dir), Some(0.1));
-        let c: TrainConfig = serde_json::from_value(serde_json::json!({ "dataset_id": "ds_1" })).unwrap();
-        let tune = || train_command(&c, "D:/bccd", DatasetFormat::Yolo, Some("folo-n-coco-v5"));
-        let cmd = with_ema_run_fraction(tune(), Some(0.0));
-        assert_eq!(cmd.argv[cmd.argv.len() - 2..], ["--set", "ema_run_fraction=0"]);
-        let current = folo_vision::TrainConfig::default().ema_run_fraction;
-        assert_eq!(with_ema_run_fraction(tune(), Some(current)).cli, tune().cli);
-        assert_eq!(with_ema_run_fraction(tune(), None).cli, tune().cli);
-        // A command from scratch: the pin would change nothing.
-        let scratch = || train_command(&c, "D:/bccd", DatasetFormat::Yolo, None);
-        assert_eq!(with_ema_run_fraction(scratch(), Some(0.0)).cli, scratch().cli);
-    }
-
-    /// A run folder without `config.json` (a cloud run's) reads the recipe from `weights/last.folo`, else
-    /// `weights/best.folo`; a `config.json` wins over both.
-    #[test]
-    fn recipe_falls_back_to_the_checkpoint() {
-        use folo_test_support::TestDir;
-        let dir = TestDir::new("cli-recipe-checkpoint");
-        std::fs::create_dir_all(dir.join("weights")).unwrap();
-        let checkpoint = |file: &str, train: serde_json::Value| {
-            let meta = std::collections::BTreeMap::from([("folo.train".to_string(), train.to_string())]);
-            let t = folo_core::Tensor::from_vec(vec![0f32], [1]).unwrap();
-            let path = dir.join("weights").join(file);
-            folo_nn::io::safetensors::write_file(&path, Some(&meta), &[("w".into(), t)]).unwrap();
-        };
-        checkpoint("best.folo", serde_json::json!({ "auto_rule": 2 }));
-        assert_eq!((recorded_auto_rule(&dir), recorded_warmup_floor(&dir)), (Some(2), Some(100)));
-        checkpoint("last.folo", serde_json::json!({ "auto_rule": 4, "warmup_floor": 0 }));
-        assert_eq!((recorded_auto_rule(&dir), recorded_warmup_floor(&dir)), (Some(4), Some(0)));
-        let config = serde_json::json!({ "train": { "auto_rule": 3, "warmup_floor": 50 } });
-        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
-        assert_eq!((recorded_auto_rule(&dir), recorded_warmup_floor(&dir)), (Some(3), Some(50)));
-    }
-
-    /// A run whose optimizer this build does not know gets no command (one without `--optimizer` would train
-    /// `auto`): `invalid_config`, naming the unknown optimizer; known ones pass.
-    #[test]
-    fn unknown_optimizer_has_no_command() {
-        let mut c: TrainConfig = serde_json::from_value(serde_json::json!({ "dataset_id": "ds_1" })).unwrap();
         for o in [Optimizer::Auto, Optimizer::Sgd, Optimizer::Adamw, Optimizer::Musgd] {
             c.optimizer = o;
-            assert!(check_optimizer(&c).is_ok(), "{o:?}");
+            assert!(check_optimizer(&c).is_ok());
         }
-        c.optimizer = serde_json::from_value(serde_json::json!("lion")).unwrap();
+        c.optimizer = serde_json::from_value(json!("lion")).unwrap();
         let e = check_optimizer(&c).unwrap_err().body;
-        assert_eq!(e.code, "invalid_config");
-        assert!(e.message.contains("optimizer is unknown"), "{}", e.message);
+        assert!(e.code == "invalid_config" && e.message.contains("optimizer is unknown"));
+
+        for (raw, want) in [
+            ("D:/a-b_c.folo", "D:/a-b_c.folo"),
+            ("a b", "'a b'"),
+            ("0,0.5", "'0,0.5'"),
+            ("O'Brien $HOME", "'O''Brien $HOME'"),
+            ("it\u{2019}s", "'it\u{2019}\u{2019}s'"),
+            ("", "''"),
+        ] {
+            assert_eq!(quote(raw), want);
+        }
     }
 
-    /// A run that distilled from a teacher (`distill` in its config) repeats with `--teacher` and the settings that
-    /// differ from the starting values; a run without one gets nothing.
     #[test]
-    fn distillation_runs_repeat_with_their_teacher() {
-        use folo_test_support::TestDir;
-        let dir = TestDir::new("cli-distill");
-        let c: TrainConfig = serde_json::from_value(serde_json::json!({ "dataset_id": "ds_1" })).unwrap();
-        let base = || train_command(&c, "D:/coco", DatasetFormat::Coco, None);
-        assert_eq!(with_distill(base(), recorded_distill(&dir)).cli, base().cli, "no config.json");
-        let write = |v: serde_json::Value| std::fs::write(dir.join("config.json"), v.to_string()).unwrap();
-        write(serde_json::json!({ "train": { "epochs": 3 } }));
-        assert_eq!(recorded_distill(&dir), None);
-        let distill = serde_json::json!({
-            "teacher": "folo-s-coco", "cls_gain": 0.5, "dfl_gain": 1.5, "temperature": 2.0
-        });
-        write(serde_json::json!({ "train": { "distill": distill } }));
-        let cmd = with_distill(base(), recorded_distill(&dir));
+    fn recorded_pins_and_checkpoint_fallback() {
+        let dir = TestDir::new("cli-recorded");
+        let mut c = cfg();
+        let base = |c: &TrainConfig| train_command(c, "D:/coco", DatasetFormat::Coco, None);
+        let tune = || train_command(&c, "D:/bccd", DatasetFormat::Yolo, Some("folo-n-coco-v5"));
+        let tv = folo_vision::TrainConfig::default();
+
+        // Missing config.json -> None; legacy config.json -> legacy defaults.
         assert_eq!(
-            cmd.cli,
+            (recorded_auto_rule(&dir), recorded_warmup_floor(&dir), recorded_ema_run_fraction(&dir)),
+            (None, None, None)
+        );
+        assert_eq!(with_distill(base(&c), recorded_distill(&dir)).cli, base(&c).cli);
+        write_cfg(&dir, json!({ "epochs": 300, "transfer": true }));
+        assert_eq!(
+            (
+                recorded_auto_rule(&dir),
+                recorded_warmup_floor(&dir),
+                recorded_ema_run_fraction(&dir),
+                recorded_distill(&dir)
+            ),
+            (Some(1), Some(100), Some(0.0), None)
+        );
+        write_cfg(
+            &dir,
+            json!({ "auto_rule": 2, "ema_run_fraction": 0.1, "distill": { "teacher": "folo-s-coco", "cls_gain": 0.5, "dfl_gain": 1.5, "temperature": 2.0 } }),
+        );
+        assert_eq!((recorded_auto_rule(&dir), recorded_ema_run_fraction(&dir)), (Some(2), Some(0.1)));
+        assert_eq!(
+            with_distill(base(&c), recorded_distill(&dir)).cli,
             "folo train --data D:/coco --format coco --teacher folo-s-coco --set distill.temperature=2"
         );
-    }
 
-    #[test]
-    fn auto_batch_cli_preserves_nondefault_batch_and_target() {
-        let default_cfg: TrainConfig =
-            serde_json::from_value(serde_json::json!({ "dataset_id": "ds_1" })).unwrap();
-        let base = train_command(&default_cfg, "D:/coco", DatasetFormat::Coco, None);
-        let opts = crate::store::AutoBatchOptions { enabled: true, target_utilization: Some(0.75) };
-        let cmd = with_auto_batch(base, &default_cfg, Some(opts));
-        assert_eq!(cmd.cli, "folo train --data D:/coco --format coco --batch auto --auto-batch-target 0.75");
-
-        let mut custom_cfg = default_cfg.clone();
-        custom_cfg.batch = 24;
-        let base_custom = train_command(&custom_cfg, "D:/coco", DatasetFormat::Coco, None);
-        let cmd_custom = with_auto_batch(base_custom, &custom_cfg, Some(opts));
+        // Auto rule, warmup floor, EMA window, and auto-batch pinning.
         assert_eq!(
-            cmd_custom.cli,
+            with_auto_rule(base(&c), &c, Some(1)).cli,
+            "folo train --data D:/coco --format coco --set auto_rule=1"
+        );
+        assert_eq!(with_auto_rule(base(&c), &c, Some(tv.auto_rule)).cli, base(&c).cli);
+        assert_eq!(with_auto_rule(base(&c), &c, None).cli, base(&c).cli);
+        assert!(
+            with_warmup_floor(base(&c), Some(100))
+                .argv
+                .ends_with(&["--set".into(), "warmup_floor=100".into()])
+        );
+        assert_eq!(with_warmup_floor(base(&c), Some(tv.warmup_floor)).cli, base(&c).cli);
+        assert!(
+            with_ema_run_fraction(tune(), Some(0.0))
+                .argv
+                .ends_with(&["--set".into(), "ema_run_fraction=0".into()])
+        );
+        assert_eq!(with_ema_run_fraction(tune(), Some(tv.ema_run_fraction)).cli, tune().cli);
+        assert_eq!(with_ema_run_fraction(base(&c), Some(0.0)).cli, base(&c).cli);
+
+        let opts = crate::store::AutoBatchOptions { enabled: true, target_utilization: Some(0.75) };
+        assert_eq!(
+            with_auto_batch(base(&c), &c, Some(opts)).cli,
+            "folo train --data D:/coco --format coco --batch auto --auto-batch-target 0.75"
+        );
+        let mut custom = cfg();
+        custom.batch = 24;
+        assert_eq!(
+            with_auto_batch(base(&custom), &custom, Some(opts)).cli,
             "folo train --data D:/coco --format coco --batch 24 --set auto_batch=true --auto-batch-target 0.75"
         );
+
+        c.optimizer = Optimizer::Sgd;
+        assert_eq!(with_auto_rule(base(&c), &c, Some(1)).cli, base(&c).cli);
+
+        // Checkpoint header fallback when config.json is absent.
+        let ckpt_dir = TestDir::new("cli-recipe-checkpoint");
+        std::fs::create_dir_all(ckpt_dir.join("weights")).unwrap();
+        let ckpt = |file: &str, train: serde_json::Value| {
+            let meta = std::collections::BTreeMap::from([("folo.train".to_string(), train.to_string())]);
+            let t = folo_core::Tensor::from_vec(vec![0f32], [1]).unwrap();
+            folo_nn::io::safetensors::write_file(
+                &ckpt_dir.join("weights").join(file),
+                Some(&meta),
+                &[("w".into(), t)],
+            )
+            .unwrap();
+        };
+        ckpt("best.folo", json!({ "auto_rule": 2 }));
+        assert_eq!((recorded_auto_rule(&ckpt_dir), recorded_warmup_floor(&ckpt_dir)), (Some(2), Some(100)));
+        ckpt("last.folo", json!({ "auto_rule": 4, "warmup_floor": 0 }));
+        assert_eq!((recorded_auto_rule(&ckpt_dir), recorded_warmup_floor(&ckpt_dir)), (Some(4), Some(0)));
+        write_cfg(&ckpt_dir, json!({ "auto_rule": 3, "warmup_floor": 50 }));
+        assert_eq!((recorded_auto_rule(&ckpt_dir), recorded_warmup_floor(&ckpt_dir)), (Some(3), Some(50)));
     }
 
     #[test]
     fn folo2_recorded_recipe_pins_only_legacy_differences() {
-        use folo_test_support::TestDir;
         let dir = TestDir::new("cli-folo2-recipe");
-        let c: TrainConfig = serde_json::from_value(serde_json::json!({ "dataset_id": "ds_1" })).unwrap();
+        let c = cfg();
         let base = || with_arch(train_command(&c, "D:/coco", DatasetFormat::Coco, None), Some("folo2-n"));
 
-        // New folo2 run: matches defaults, emits no extra `--set`.
-        let new_cfg = folo_vision::TrainConfig::for_arch("folo2-n");
-        std::fs::write(dir.join("config.json"), serde_json::json!({ "train": new_cfg }).to_string()).unwrap();
+        write_cfg(&dir, serde_json::to_value(folo_vision::TrainConfig::for_arch("folo2-n")).unwrap());
         assert_eq!(with_recorded_v2_recipe(base(), &c, Some("folo2-n"), &dir).cli, base().cli);
 
-        // Legacy folo2 run recorded before the unified recipe landed: pins every legacy field.
-        let legacy_cfg =
+        let legacy =
             folo_vision::TrainConfig { arch: "folo2-n".into(), ..folo_vision::TrainConfig::default() };
-        std::fs::write(dir.join("config.json"), serde_json::json!({ "train": legacy_cfg }).to_string())
-            .unwrap();
+        write_cfg(&dir, serde_json::to_value(legacy).unwrap());
         let cmd = with_recorded_v2_recipe(base(), &c, Some("folo2-n"), &dir);
         for needle in [
             "musgd.geo=legacy",
@@ -813,33 +698,19 @@ mod tests {
             assert!(cmd.cli.contains(needle), "missing {needle} in: {}", cmd.cli);
         }
 
-        // Legacy v1 runs pin the same legacy differences; fresh v1 runs emit nothing extra.
         let v1_base = train_command(&c, "D:/coco", DatasetFormat::Coco, None);
         let v1_legacy = with_recorded_v2_recipe(v1_base.clone(), &c, Some("folo-n"), &dir);
         assert!(
             v1_legacy.cli.contains("loss.box_loss=ciou") && v1_legacy.cli.contains("loss.dfl_ot_weight=0")
         );
-        let new_v1 = folo_vision::TrainConfig::for_arch("folo-n");
-        std::fs::write(dir.join("config.json"), serde_json::json!({ "train": new_v1 }).to_string()).unwrap();
+        write_cfg(&dir, serde_json::to_value(folo_vision::TrainConfig::for_arch("folo-n")).unwrap());
         assert_eq!(with_recorded_v2_recipe(v1_base.clone(), &c, Some("folo-n"), &dir).cli, v1_base.cli);
 
-        // Rule-5 folo2 scratch gets `--set auto_rule=5`, while rule-5 folo2 transfer without `--weights`
-        // downgrades cleanly to a single `--set auto_rule=4`.
         let r5_v2 = with_auto_rule(base(), &c, Some(5));
         assert!(r5_v2.cli.ends_with("--set auto_rule=5"), "{}", r5_v2.cli);
         let r5_v2_t = with_transfer(r5_v2, &c, Some(5), Some(true), None);
         assert_eq!(r5_v2_t.argv.iter().filter(|a| a.starts_with("auto_rule=")).count(), 1);
         assert!(r5_v2_t.cli.ends_with("--set auto_rule=4"), "{}", r5_v2_t.cli);
         assert_eq!(with_auto_rule(v1_base.clone(), &c, Some(5)).cli, v1_base.cli);
-    }
-
-    #[test]
-    fn quoting_is_powershells() {
-        assert_eq!(quote("D:/a-b_c.folo"), "D:/a-b_c.folo");
-        assert_eq!(quote("a b"), "'a b'");
-        assert_eq!(quote("0,0.5"), "'0,0.5'", "a bare comma list is an array in PowerShell");
-        assert_eq!(quote("O'Brien $HOME"), "'O''Brien $HOME'");
-        assert_eq!(quote("it\u{2019}s"), "'it\u{2019}\u{2019}s'");
-        assert_eq!(quote(""), "''");
     }
 }

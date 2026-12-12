@@ -34,6 +34,7 @@ use crate::store::{ImageData, SseFrame, Weights};
 use crate::util::{fnv1a, mix64, rfc3339, unique_id, unix_now};
 use crate::world::datasets::open_world_checked;
 use crate::world::envs::{canonical_env, catalog};
+use crate::world::sessions::BoundedSessionPool;
 use crate::world::{
     RegisterWorldModel, WorldEpisodeQuery, WorldRunSseResync, WorldRunSseSubscription, WorldStore,
     action_space_to_api, action_space_to_data, action_to_api, default_world_run_name, encode_png,
@@ -46,7 +47,6 @@ use runs::{
     EVENT_BUFFER, MockEvalCurve, MockRun, MockRunState, mock_eval_report, seeded_completed_run,
     simulate_mock_run,
 };
-use sessions::MockSessionPool;
 
 pub(super) type EpisodeRollout = (Vec<folo_data::Image>, Vec<WorldAction>, Vec<f32>, Vec<bool>);
 
@@ -142,8 +142,7 @@ impl MockDataset {
     }
 
     pub(super) fn parse_episode_idx(&self, episode_id: &str) -> Option<u64> {
-        let prefix = format!("{}-ep", self.env_name);
-        let idx: u64 = episode_id.strip_prefix(&prefix)?.parse().ok()?;
+        let idx: u64 = episode_id.strip_prefix(&format!("{}-ep", self.env_name))?.parse().ok()?;
         (idx < self.meta.episodes).then_some(idx)
     }
 
@@ -164,10 +163,13 @@ impl MockDataset {
         let mut rng = folo_data::Rng::derive(&[ep_seed, 0xA1C7_1045]);
 
         let first = env.reset(ep_seed);
-        let mut frames = Vec::with_capacity(self.steps_per_ep as usize + 1);
-        let mut actions = Vec::with_capacity(self.steps_per_ep as usize);
-        let mut rewards = Vec::with_capacity(self.steps_per_ep as usize);
-        let mut dones = Vec::with_capacity(self.steps_per_ep as usize);
+        let cap = self.steps_per_ep as usize;
+        let (mut frames, mut actions, mut rewards, mut dones) = (
+            Vec::with_capacity(cap + 1),
+            Vec::with_capacity(cap),
+            Vec::with_capacity(cap),
+            Vec::with_capacity(cap),
+        );
         frames.push(first.frame);
         let mut info = first.info;
         for _ in 0..self.steps_per_ep {
@@ -199,7 +201,7 @@ pub struct MockWorlds {
     datasets: RwLock<Vec<MockDataset>>,
     runs: RwLock<Vec<Arc<MockRun>>>,
     models: Arc<RwLock<Vec<MockModelEntry>>>,
-    sessions: Mutex<MockSessionPool>,
+    sessions: BoundedSessionPool<sessions::MockSession>,
     weights_cache: Mutex<HashMap<String, axum::body::Bytes>>,
 }
 
@@ -212,176 +214,145 @@ impl Default for MockWorlds {
 impl MockWorlds {
     /// Seeds deterministic mock world datasets, finished runs, and models.
     pub fn new() -> Self {
-        let ds_arena = MockDataset::from_spec(MockDatasetSpec {
-            id: "wds_arena".into(),
-            name: "arena-64".into(),
-            env_name: "arena",
-            episodes: 20,
-            steps: 24,
-            resolution: 64,
-            val_fraction: 0.2,
-            seed: 101,
-            created: "2026-11-05T10:00:00Z".into(),
-        });
-        let ds_breakout = MockDataset::from_spec(MockDatasetSpec {
-            id: "wds_breakout".into(),
-            name: "breakout-64".into(),
-            env_name: "breakout",
-            episodes: 16,
-            steps: 24,
-            resolution: 64,
-            val_fraction: 0.25,
-            seed: 202,
-            created: "2026-11-06T12:00:00Z".into(),
-        });
-        let ds_drive = MockDataset::from_spec(MockDatasetSpec {
-            id: "wds_drive".into(),
-            name: "drive-64".into(),
-            env_name: "drive",
-            episodes: 12,
-            steps: 24,
-            resolution: 64,
-            val_fraction: 0.25,
-            seed: 303,
-            created: "2026-11-07T14:00:00Z".into(),
-        });
+        let datasets: Vec<MockDataset> = [
+            ("wds_arena", "arena-64", "arena", 20, 0.2, 101, "2026-11-05T10:00:00Z"),
+            ("wds_breakout", "breakout-64", "breakout", 16, 0.25, 202, "2026-11-06T12:00:00Z"),
+            ("wds_drive", "drive-64", "drive", 12, 0.25, 303, "2026-11-07T14:00:00Z"),
+        ]
+        .into_iter()
+        .map(|(id, name, env_name, episodes, val_fraction, seed, created)| {
+            MockDataset::from_spec(MockDatasetSpec {
+                id: id.into(),
+                name: name.into(),
+                env_name,
+                episodes,
+                steps: 24,
+                resolution: 64,
+                val_fraction,
+                seed,
+                created: created.into(),
+            })
+        })
+        .collect();
 
-        let eval_arena = mock_eval_report(MockEvalCurve {
-            psnr_1: 28.4,
-            ssim_1: 0.91,
-            delta_psnr: 4.6,
-            acs_acc: 0.94,
-            acs_div: 0.085,
-            has_reward: true,
-            has_done: true,
-            horizon: 4,
-        });
-        let eval_breakout = mock_eval_report(MockEvalCurve {
-            psnr_1: 27.1,
-            ssim_1: 0.89,
-            delta_psnr: 3.9,
-            acs_acc: 0.91,
-            acs_div: 0.072,
-            has_reward: true,
-            has_done: true,
-            horizon: 4,
-        });
-        let eval_drive = mock_eval_report(MockEvalCurve {
-            psnr_1: 26.2,
-            ssim_1: 0.87,
-            delta_psnr: 3.4,
-            acs_acc: 0.88,
-            acs_div: 0.068,
-            has_reward: true,
-            has_done: true,
-            horizon: 4,
-        });
-
-        let run_a =
-            seeded_completed_run("wrun_a101", "arena-world-n", &ds_arena, "wm_arena", "2026-11-06T08:00:00Z");
-        let run_b = seeded_completed_run(
-            "wrun_b202",
-            "breakout-world-n",
-            &ds_breakout,
-            "wm_breakout",
-            "2026-11-07T09:00:00Z",
-        );
-
-        let models = vec![
-            MockModelEntry {
-                model: WorldModel {
-                    id: "wm_arena".into(),
-                    name: "arena-world-n".into(),
-                    arch: WorldArch::FoloWorldN,
-                    imgsz: 64,
-                    context_frames: 4,
-                    denoise_steps: 4,
-                    solver: WorldOdeSolver::Euler,
-                    action_space: ds_arena.meta.action_space.clone(),
-                    predict_reward: true,
-                    predict_done: true,
-                    params: 3_420_000,
-                    bytes: 13_698_432,
-                    created: "2026-11-06T08:12:00Z".into(),
-                    run_id: Some("wrun_a101".into()),
-                    dataset_id: Some("wds_arena".into()),
-                    eval: Some(eval_arena),
-                    precision: Some(ModelPrecision::F32),
-                    path: None,
-                    width: Some(64),
-                    height: Some(64),
-                    memory_channels: 0,
-                    latent_space: false,
-                },
-                env_name: "arena".into(),
-                is_vae: false,
-                vae_config: None,
-            },
-            MockModelEntry {
-                model: WorldModel {
-                    id: "wm_breakout".into(),
-                    name: "breakout-world-n".into(),
-                    arch: WorldArch::FoloWorldN,
-                    imgsz: 64,
-                    context_frames: 4,
-                    denoise_steps: 4,
-                    solver: WorldOdeSolver::Euler,
-                    action_space: ds_breakout.meta.action_space.clone(),
-                    predict_reward: true,
-                    predict_done: true,
-                    params: 3_415_000,
-                    bytes: 13_678_432,
-                    created: "2026-11-07T09:15:00Z".into(),
-                    run_id: Some("wrun_b202".into()),
-                    dataset_id: Some("wds_breakout".into()),
-                    eval: Some(eval_breakout),
-                    precision: Some(ModelPrecision::F32),
-                    path: None,
-                    width: Some(64),
-                    height: Some(64),
-                    memory_channels: 0,
-                    latent_space: false,
-                },
-                env_name: "breakout".into(),
-                is_vae: false,
-                vae_config: None,
-            },
-            MockModelEntry {
-                model: WorldModel {
-                    id: "wm_drive".into(),
-                    name: "drive-world-s".into(),
-                    arch: WorldArch::FoloWorldS,
-                    imgsz: 64,
-                    context_frames: 4,
-                    denoise_steps: 4,
-                    solver: WorldOdeSolver::Midpoint,
-                    action_space: ds_drive.meta.action_space.clone(),
-                    predict_reward: true,
-                    predict_done: true,
-                    params: 11_240_000,
-                    bytes: 44_978_432,
-                    created: "2026-11-07T15:00:00Z".into(),
-                    run_id: None,
-                    dataset_id: Some("wds_drive".into()),
-                    eval: Some(eval_drive),
-                    precision: Some(ModelPrecision::F32),
-                    path: None,
-                    width: Some(64),
-                    height: Some(64),
-                    memory_channels: 0,
-                    latent_space: false,
-                },
-                env_name: "drive".into(),
-                is_vae: false,
-                vae_config: None,
-            },
+        let runs = vec![
+            seeded_completed_run(
+                "wrun_a101",
+                "arena-world-n",
+                &datasets[0],
+                "wm_arena",
+                "2026-11-06T08:00:00Z",
+            ),
+            seeded_completed_run(
+                "wrun_b202",
+                "breakout-world-n",
+                &datasets[1],
+                "wm_breakout",
+                "2026-11-07T09:00:00Z",
+            ),
         ];
 
+        let model_specs = [
+            (
+                0,
+                "wm_arena",
+                "arena-world-n",
+                WorldArch::FoloWorldN,
+                WorldOdeSolver::Euler,
+                3_420_000,
+                13_698_432,
+                "2026-11-06T08:12:00Z",
+                Some("wrun_a101"),
+                (28.4, 0.91, 4.6, 0.94, 0.085),
+            ),
+            (
+                1,
+                "wm_breakout",
+                "breakout-world-n",
+                WorldArch::FoloWorldN,
+                WorldOdeSolver::Euler,
+                3_415_000,
+                13_678_432,
+                "2026-11-07T09:15:00Z",
+                Some("wrun_b202"),
+                (27.1, 0.89, 3.9, 0.91, 0.072),
+            ),
+            (
+                2,
+                "wm_drive",
+                "drive-world-s",
+                WorldArch::FoloWorldS,
+                WorldOdeSolver::Midpoint,
+                11_240_000,
+                44_978_432,
+                "2026-11-07T15:00:00Z",
+                None,
+                (26.2, 0.87, 3.4, 0.88, 0.068),
+            ),
+        ];
+        let models: Vec<MockModelEntry> = model_specs
+            .into_iter()
+            .map(
+                |(
+                    di,
+                    id,
+                    name,
+                    arch,
+                    solver,
+                    params,
+                    bytes,
+                    created,
+                    run_id,
+                    (psnr_1, ssim_1, delta_psnr, acs_acc, acs_div),
+                )| {
+                    let ds = &datasets[di];
+                    MockModelEntry {
+                        model: WorldModel {
+                            id: id.into(),
+                            name: name.into(),
+                            arch,
+                            imgsz: 64,
+                            context_frames: 4,
+                            denoise_steps: 4,
+                            solver,
+                            action_space: ds.meta.action_space.clone(),
+                            predict_reward: true,
+                            predict_done: true,
+                            params,
+                            bytes,
+                            created: created.into(),
+                            run_id: run_id.map(Into::into),
+                            dataset_id: Some(ds.meta.id.clone()),
+                            eval: Some(mock_eval_report(MockEvalCurve {
+                                psnr_1,
+                                ssim_1,
+                                delta_psnr,
+                                acs_acc,
+                                acs_div,
+                                has_reward: true,
+                                has_done: true,
+                                horizon: 4,
+                            })),
+                            precision: Some(ModelPrecision::F32),
+                            path: None,
+                            width: Some(64),
+                            height: Some(64),
+                            memory_channels: 0,
+                            latent_space: false,
+                        },
+                        env_name: ds.env_name.clone(),
+                        is_vae: false,
+                        vae_config: None,
+                    }
+                },
+            )
+            .collect();
+
         Self {
-            datasets: RwLock::new(vec![ds_arena, ds_breakout, ds_drive]),
-            runs: RwLock::new(vec![run_a, run_b]),
+            datasets: RwLock::new(datasets),
+            runs: RwLock::new(runs),
             models: Arc::new(RwLock::new(models)),
-            sessions: Mutex::new(MockSessionPool::default()),
+            sessions: sessions::new_mock_session_pool(),
             weights_cache: Mutex::new(HashMap::new()),
         }
     }
@@ -441,7 +412,7 @@ impl WorldStore for MockWorlds {
             );
         let [tr, va, _] = loaded.split_sizes();
         let total = (tr + va).max(1) as u32;
-        let val_frac = if total > 0 { va as f32 / total as f32 } else { 0.2 };
+        let val_frac = va as f32 / total as f32;
         let res = loaded.manifest.resolution[0].max(loaded.manifest.resolution[1]).max(32);
         let mut list = self.datasets.write().unwrap_or_else(|p| p.into_inner());
         let id = unique_id("wds", fnv1a(path_str.as_bytes()) ^ unix_now().to_bits(), |c| {
@@ -515,22 +486,21 @@ impl WorldStore for MockWorlds {
         };
         let start = q.offset.min(total);
         let end = q.offset.saturating_add(q.limit).min(total);
-        let mut episodes = Vec::with_capacity((end - start) as usize);
-        for rel in start..end {
-            let idx = base_idx + rel;
-            let ep_id = ds.episode_id(idx);
-            let enc_ep = folo_client::encode(&ep_id);
-            let split = ds.split_of(idx);
-            let rew = ((mix64(ds.seed ^ idx) % 40) as f32) * 0.25;
-            episodes.push(WorldEpisodeSummary {
-                thumb_url: Some(format!("/api/world/datasets/{id}/episodes/{enc_ep}/frames/0")),
-                id: ep_id,
-                split,
-                frames: ds.steps_per_ep + 1,
-                total_reward: Some(rew),
-                terminated: false,
-            });
-        }
+        let episodes = (start..end)
+            .map(|rel| {
+                let idx = base_idx + rel;
+                let ep_id = ds.episode_id(idx);
+                let enc_ep = folo_client::encode(&ep_id);
+                WorldEpisodeSummary {
+                    thumb_url: Some(format!("/api/world/datasets/{id}/episodes/{enc_ep}/frames/0")),
+                    id: ep_id,
+                    split: ds.split_of(idx),
+                    frames: ds.steps_per_ep + 1,
+                    total_reward: Some(((mix64(ds.seed ^ idx) % 40) as f32) * 0.25),
+                    terminated: false,
+                }
+            })
+            .collect();
         Ok(WorldEpisodePage { total, episodes })
     }
 
@@ -599,13 +569,13 @@ impl WorldStore for MockWorlds {
                 ds.meta.id
             )));
         }
-        if config.flip_augment {
-            let space = action_space_to_data(&ds.meta.action_space)?;
-            if folo_data::world::infer_flip_action_map(&space).is_none() {
-                return Err(err_invalid_config(
-                    "flip_augment: horizontal flip augmentation could not be inferred for this dataset's action space",
-                ));
-            }
+        if config.flip_augment
+            && folo_data::world::infer_flip_action_map(&action_space_to_data(&ds.meta.action_space)?)
+                .is_none()
+        {
+            return Err(err_invalid_config(
+                "flip_augment: horizontal flip augmentation could not be inferred for this dataset's action space",
+            ));
         }
         if let Some(ref vae_id) = config.vae_id {
             let vae = self.find_model(vae_id)?;
@@ -622,11 +592,7 @@ impl WorldStore for MockWorlds {
         if config.name.trim().is_empty() {
             config.name = default_world_run_name(&ds.meta.name, config.arch);
         }
-        let device = if config.device == "cpu" {
-            "CPU".to_string()
-        } else {
-            "NVIDIA GeForce RTX 4080 SUPER (vulkan)".to_string()
-        };
+        let device = if config.device == "cpu" { "CPU" } else { "NVIDIA GeForce RTX 4080 SUPER (vulkan)" };
         let mut runs = self.runs.write().unwrap_or_else(|p| p.into_inner());
         let id = unique_id("wrun", fnv1a(config.name.as_bytes()) ^ unix_now().to_bits(), |c| {
             runs.iter().any(|r| r.id == c)
@@ -647,7 +613,7 @@ impl WorldStore for MockWorlds {
             steps_per_epoch,
             eta_s: None,
             best: None,
-            device,
+            device: device.into(),
             model_id: None,
             error: None,
             error_code: None,
@@ -675,17 +641,14 @@ impl WorldStore for MockWorlds {
         drop(runs);
 
         let models = self.models.clone();
-        let ds_clone = ds.clone();
         let _ = std::thread::Builder::new().name(format!("mock-{id}")).spawn(move || {
-            simulate_mock_run(entry, models, ds_clone, model_id, steps_per_epoch);
+            simulate_mock_run(entry, models, ds, model_id, steps_per_epoch);
         });
         Ok(run)
     }
 
     fn get_run(&self, id: &str) -> Result<WorldRun> {
-        let r = self.find_run(id)?;
-        let st = r.state.lock().unwrap_or_else(|p| p.into_inner());
-        Ok(st.run.clone())
+        Ok(self.find_run(id)?.state.lock().unwrap_or_else(|p| p.into_inner()).run.clone())
     }
 
     fn stop_run(&self, id: &str) -> Result<WorldRun> {
@@ -726,23 +689,19 @@ impl WorldStore for MockWorlds {
     fn run_samples(&self, id: &str, epoch: Option<u32>) -> Result<WorldRunSamples> {
         let r = self.find_run(id)?;
         let st = r.state.lock().unwrap_or_else(|p| p.into_inner());
+        let not_avail = |msg: String| Error::new(StatusCode::NOT_FOUND, "epoch_not_available", msg);
         let ep = match epoch {
             Some(e) => e,
-            None => *st.samples.keys().max().ok_or_else(|| {
-                Error::new(
-                    StatusCode::NOT_FOUND,
-                    "epoch_not_available",
-                    format!("world run '{id}' has no samples yet"),
-                )
-            })?,
+            None => *st
+                .samples
+                .keys()
+                .max()
+                .ok_or_else(|| not_avail(format!("world run '{id}' has no samples yet")))?,
         };
-        st.samples.get(&ep).cloned().ok_or_else(|| {
-            Error::new(
-                StatusCode::NOT_FOUND,
-                "epoch_not_available",
-                format!("world run '{id}' has no samples for epoch {ep}"),
-            )
-        })
+        st.samples
+            .get(&ep)
+            .cloned()
+            .ok_or_else(|| not_avail(format!("world run '{id}' has no samples for epoch {ep}")))
     }
 
     fn run_sample_png(&self, id: &str, sample_id: &str) -> Result<ImageData> {
@@ -762,18 +721,13 @@ impl WorldStore for MockWorlds {
         let r = self.find_run(id)?;
         let (initial, stream) = {
             let st = r.state.lock().unwrap_or_else(|p| p.into_inner());
-            let rx = r.sse_tx.subscribe();
-            let snap = SseFrame::world(&WorldEvent::Status(MockRun::status_event(&st.run)));
-            (snap, rx)
+            (SseFrame::world(&WorldEvent::Status(MockRun::status_event(&st.run))), r.sse_tx.subscribe())
         };
         let weak = Arc::downgrade(&r);
         let resync: WorldRunSseResync = Arc::new(move || {
             let run = weak.upgrade()?;
             let st = run.state.lock().unwrap_or_else(|p| p.into_inner());
-            if st.deleted {
-                return None;
-            }
-            Some((MockRun::status_event(&st.run), run.sse_tx.subscribe()))
+            (!st.deleted).then(|| (MockRun::status_event(&st.run), run.sse_tx.subscribe()))
         });
         Ok(WorldRunSseSubscription { initial, stream, resync: Some(resync) })
     }
@@ -781,55 +735,42 @@ impl WorldStore for MockWorlds {
     fn list_models(&self) -> Result<Vec<WorldModel>> {
         self.list_models_impl()
     }
-
     fn register_model(&self, req: RegisterWorldModel) -> Result<WorldModel> {
         self.register_model_impl(req)
     }
-
     fn get_model(&self, id: &str) -> Result<WorldModel> {
         Ok(self.find_model(id)?.model)
     }
-
     fn eval_model(&self, id: &str, req: WorldEvalRequest) -> Result<WorldEvalReport> {
         self.eval_model_impl(id, req)
     }
-
     fn export_model(&self, id: &str, spec: WorldExportSpec) -> Result<WorldExportResult> {
         self.export_model_impl(id, spec)
     }
-
     fn model_weights(&self, id: &str) -> Result<Weights> {
         self.model_weights_impl(id)
     }
-
     fn delete_model(&self, id: &str) -> Result<()> {
         self.delete_model_impl(id)
     }
-
     fn create_session(&self, req: CreateWorldSession) -> Result<WorldSession> {
         self.create_session_impl(req)
     }
-
     fn get_session(&self, id: &str) -> Result<WorldSession> {
         self.get_session_impl(id)
     }
-
     fn step_session(&self, id: &str, req: WorldStepRequest) -> Result<WorldStepResponse> {
         self.step_session_impl(id, req)
     }
-
     fn reset_session(&self, id: &str, req: WorldResetRequest) -> Result<WorldSession> {
         self.reset_session_impl(id, req)
     }
-
     fn rollout_session(&self, id: &str, req: WorldRolloutRequest) -> Result<WorldRolloutResponse> {
         self.rollout_session_impl(id, req)
     }
-
     fn session_frame(&self, id: &str, key: &str) -> Result<ImageData> {
         self.session_frame_impl(id, key)
     }
-
     fn delete_session(&self, id: &str) -> Result<()> {
         self.delete_session_impl(id)
     }

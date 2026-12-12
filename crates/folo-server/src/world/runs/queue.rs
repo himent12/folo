@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
-use folo_api::{LogLevel, RunStatus, WorldEvent, WorldRun, WorldTrainConfig};
+use folo_api::{LogLevel, RunCloud, RunStatus, WorldEvent, WorldRun, WorldTrainConfig};
 use folo_data::world::{LoadedWorldDataset, WorldDataset as DataWorldDataset, infer_flip_action_map};
 
 use crate::cloud::{self, WorldJob};
@@ -16,9 +16,10 @@ use crate::error::{Error, Result};
 use crate::index::write_atomic;
 use crate::util::{fnv1a, unique_id, unix_now};
 
+use super::super::models::read_model_bytes;
 use super::super::{
-    default_world_run_name, err_invalid_config, err_invalid_dataset, err_model_not_found, err_run_not_active,
-    err_run_not_found, validate_latent_size, validate_world_train_config,
+    default_world_run_name, err_invalid_config, err_invalid_dataset, err_run_not_active, err_run_not_found,
+    validate_latent_size, validate_world_train_config,
 };
 use super::{INTERRUPTED, WorldRunEntry, WorldRunFile, WorldRuns, now, shutting_down};
 
@@ -40,10 +41,50 @@ impl Queue {
 }
 
 impl WorldRuns {
+    fn allocate_entry(
+        &self,
+        list: &[Arc<WorldRunEntry>],
+        config: WorldTrainConfig,
+        ds_name: String,
+        ds_path: String,
+        device: String,
+        cloud: Option<RunCloud>,
+    ) -> Result<(Arc<WorldRunEntry>, PathBuf)> {
+        let seed = fnv1a(config.name.as_bytes()) ^ unix_now().to_bits();
+        let id =
+            unique_id("wrun", seed, |cand| list.iter().any(|e| e.id == cand) || self.dir.join(cand).exists());
+        let dir = self.dir.join(&id);
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|e| Error::io(format!("creating {}: {e}", self.dir.display())))?;
+        std::fs::create_dir(&dir).map_err(|e| Error::io(format!("creating {}: {e}", dir.display())))?;
+        let run = WorldRun {
+            id: id.clone(),
+            name: config.name.clone(),
+            status: RunStatus::Queued,
+            epochs: config.epochs,
+            config,
+            created: now(),
+            started: None,
+            finished: None,
+            epoch: 0,
+            step: 0,
+            steps_per_epoch: 0,
+            eta_s: None,
+            best: None,
+            device,
+            model_id: None,
+            error: None,
+            error_code: None,
+            queue_position: None,
+            dataset_name: Some(ds_name),
+            cloud,
+            has_checkpoint: false,
+            has_best: false,
+        };
+        Ok((Arc::new(WorldRunEntry::new(id, dir.clone(), WorldRunFile { run, dataset_path: ds_path })), dir))
+    }
+
     /// Validates, persists, and enqueues a new world training run.
-    ///
-    /// Keeps the opened [`LoadedWorldDataset`] snapshot attached to the queued item so unregistering
-    /// the dataset afterward never breaks an already-accepted run.
     pub fn create(self: &Arc<Self>, mut config: WorldTrainConfig) -> Result<WorldRun> {
         if self.queue.lock().unwrap_or_else(|p| p.into_inner()).shutdown {
             return Err(shutting_down());
@@ -58,19 +99,13 @@ impl WorldRuns {
                 "flip_augment: horizontal flip augmentation could not be inferred for this dataset's action space",
             ));
         }
-        let vae_snapshot_bytes = if let Some(ref vae_id) = config.vae_id {
-            let (path, vae_meta) = self.resolve_vae(vae_id)?;
-            validate_latent_size(config.resolved_size(), &vae_meta.vae)?;
-            let bytes = std::fs::read(&path).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    err_model_not_found(vae_id)
-                } else {
-                    Error::io(format!("reading {}: {e}", path.display()))
-                }
-            })?;
-            Some(bytes)
-        } else {
-            None
+        let vae_snapshot_bytes = match config.vae_id.as_deref() {
+            Some(vae_id) => {
+                let (path, vae_meta) = self.resolve_vae(vae_id)?;
+                validate_latent_size(config.resolved_size(), &vae_meta.vae)?;
+                Some(read_model_bytes(&path, vae_id)?)
+            }
+            None => None,
         };
         if config.name.trim().is_empty() {
             config.name = default_world_run_name(&ds.name, config.arch);
@@ -93,42 +128,8 @@ impl WorldRuns {
                 if self.queue.lock().unwrap_or_else(|p| p.into_inner()).shutdown {
                     return Err(shutting_down());
                 }
-                let seed = fnv1a(config.name.as_bytes()) ^ unix_now().to_bits();
-                let id = unique_id("wrun", seed, |cand| {
-                    list.iter().any(|e| e.id == cand) || self.dir.join(cand).exists()
-                });
-                let dir = self.dir.join(&id);
-                std::fs::create_dir_all(&self.dir)
-                    .map_err(|e| Error::io(format!("creating {}: {e}", self.dir.display())))?;
-                std::fs::create_dir(&dir)
-                    .map_err(|e| Error::io(format!("creating {}: {e}", dir.display())))?;
-
-                let run = WorldRun {
-                    id: id.clone(),
-                    name: config.name.clone(),
-                    status: RunStatus::Queued,
-                    epochs: config.epochs,
-                    config,
-                    created: now(),
-                    started: None,
-                    finished: None,
-                    epoch: 0,
-                    step: 0,
-                    steps_per_epoch: 0,
-                    eta_s: None,
-                    best: None,
-                    device: dev_desc,
-                    model_id: None,
-                    error: None,
-                    error_code: None,
-                    queue_position: None,
-                    dataset_name: Some(ds.name.clone()),
-                    cloud: Some(run_cloud),
-                    has_checkpoint: false,
-                    has_best: false,
-                };
-                let file = WorldRunFile { run, dataset_path: ds.path };
-                let entry = Arc::new(WorldRunEntry::new(id, dir.clone(), file));
+                let (entry, dir) =
+                    self.allocate_entry(&list, config, ds.name.clone(), ds.path, dev_desc, Some(run_cloud))?;
                 {
                     let mut st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
                     st.claimed = true;
@@ -159,84 +160,35 @@ impl WorldRuns {
             folo_vision::train::amp_available(device).map_err(engine::engine_error)?;
         }
         let dev_desc = engine::describe(device);
-
-        // Start the worker before touching disk or the registry so spawn failures leave no orphan state.
         self.ensure_worker()?;
 
         let (entry, pos, out) = {
             let mut list = self.list.write().unwrap_or_else(|p| p.into_inner());
-            let seed = fnv1a(config.name.as_bytes()) ^ unix_now().to_bits();
-            let id = unique_id("wrun", seed, |cand| {
-                list.iter().any(|e| e.id == cand) || self.dir.join(cand).exists()
-            });
-            let dir = self.dir.join(&id);
-            std::fs::create_dir_all(&self.dir)
-                .map_err(|e| Error::io(format!("creating {}: {e}", self.dir.display())))?;
-            std::fs::create_dir(&dir).map_err(|e| Error::io(format!("creating {}: {e}", dir.display())))?;
-
-            let run = WorldRun {
-                id: id.clone(),
-                name: config.name.clone(),
-                status: RunStatus::Queued,
-                epochs: config.epochs,
-                config,
-                created: now(),
-                started: None,
-                finished: None,
-                epoch: 0,
-                step: 0,
-                steps_per_epoch: 0,
-                eta_s: None,
-                best: None,
-                device: dev_desc,
-                model_id: None,
-                error: None,
-                error_code: None,
-                queue_position: None,
-                dataset_name: Some(ds.name),
-                cloud: None,
-                has_checkpoint: false,
-                has_best: false,
-            };
-            let file = WorldRunFile { run, dataset_path: ds.path };
-            let entry = Arc::new(WorldRunEntry::new(id, dir.clone(), file));
-
+            let (entry, dir) = self.allocate_entry(&list, config, ds.name, ds.path, dev_desc, None)?;
             // Canonical lock order: list -> entry.state -> queue.
-            let enqueue = {
+            let enqueue = (|| -> Result<(u32, WorldRun)> {
                 let st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
-                let vae_path = if let Some(ref bytes) = vae_snapshot_bytes {
-                    let vae_dest = dir.join("weights").join("vae.folo");
-                    write_atomic(&vae_dest, bytes)
-                        .map_err(|e| Error::io(format!("snapshotting VAE to {}: {e}", vae_dest.display())))
-                        .map(|()| Some(vae_dest))
-                } else {
-                    Ok(None)
-                };
-                match vae_path {
-                    Err(err) => Err(err),
-                    Ok(vae_path) => {
-                        if let Err(err) = entry.persist_checked(&st) {
-                            Err(err)
-                        } else {
-                            let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-                            if q.shutdown {
-                                Err(shutting_down())
-                            } else {
-                                q.runs.push_back(QueuedWorldRun {
-                                    entry: entry.clone(),
-                                    dataset: loaded,
-                                    vae_path,
-                                });
-                                let pos = q.runs.len() as u32;
-                                let mut out = st.file.run.clone();
-                                out.queue_position = Some(pos);
-                                Ok((pos, out))
-                            }
-                        }
+                let vae_path = match vae_snapshot_bytes.as_deref() {
+                    Some(bytes) => {
+                        let vae_dest = dir.join("weights").join("vae.folo");
+                        write_atomic(&vae_dest, bytes).map_err(|e| {
+                            Error::io(format!("snapshotting VAE to {}: {e}", vae_dest.display()))
+                        })?;
+                        Some(vae_dest)
                     }
+                    None => None,
+                };
+                entry.persist_checked(&st)?;
+                let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+                if q.shutdown {
+                    return Err(shutting_down());
                 }
-            };
-
+                q.runs.push_back(QueuedWorldRun { entry: entry.clone(), dataset: loaded, vae_path });
+                let pos = q.runs.len() as u32;
+                let mut out = st.file.run.clone();
+                out.queue_position = Some(pos);
+                Ok((pos, out))
+            })();
             match enqueue {
                 Ok((pos, out)) => {
                     list.push(entry.clone());
@@ -354,8 +306,7 @@ impl WorldRuns {
                 e.finish(&mut st, RunStatus::Stopped, None, Some(INTERRUPTED.to_string()));
             }
         }
-        let active = self.active.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        if let Some(e) = active {
+        if let Some(e) = self.active.lock().unwrap_or_else(|p| p.into_inner()).clone() {
             e.stop.store(true, Ordering::Release);
         }
         for e in self.entries() {

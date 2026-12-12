@@ -25,7 +25,7 @@ use crate::util::{rfc3339, unix_now};
 
 use super::{
     DEFAULT_LOG_LINES, LogsParams, MAX_LOG_LINES, Path1, St, blocking, created, deserialize_err,
-    invalid_body, json, resync_sse_frames, sse_response,
+    invalid_body, json, sse_response, status_resync_sse_frames,
 };
 
 pub(super) fn routes() -> Router<AppState> {
@@ -269,39 +269,27 @@ struct SamplesParams {
     epoch: Option<u32>,
 }
 
-fn lag_warning_frame(dropped: u64) -> SseFrame {
-    SseFrame::run(&RunEvent::Log(LogLine {
-        t: rfc3339(unix_now()),
-        level: LogLevel::Warn,
-        message: format!(
-            "client fell behind; {dropped} events dropped (reload /metrics for the full history)"
-        ),
-    }))
-}
-
 fn run_sse_frames(sub: RunSseSubscription) -> std::pin::Pin<Box<dyn Stream<Item = SseFrame> + Send>> {
     match sub.stream {
-        RunSseStream::Frames(rx) => {
-            let resync = sub.resync;
-            Box::pin(resync_sse_frames(sub.initial, rx, move |dropped, rx, pending| {
-                let Some(resync_fn) = resync.as_ref() else {
-                    pending.push_back(lag_warning_frame(dropped));
-                    return Some(None);
-                };
-                let (status, new_rx) = resync_fn()?;
-                pending.push_back(lag_warning_frame(dropped.saturating_add(rx.len() as u64)));
-                pending.push_back(SseFrame::run(&RunEvent::Status(status)));
-                Some(Some(new_rx))
-            }))
-        }
-        RunSseStream::Events(rx) => {
-            Box::pin(stream::once(std::future::ready(sub.initial)).chain(BroadcastStream::new(rx).map(|r| {
-                match r {
-                    Ok(ev) => SseFrame::run(&ev),
-                    Err(BroadcastStreamRecvError::Lagged(dropped)) => lag_warning_frame(dropped),
-                }
-            })))
-        }
+        RunSseStream::Frames(rx) => Box::pin(status_resync_sse_frames(
+            sub.initial,
+            rx,
+            sub.resync,
+            |l| SseFrame::run(&RunEvent::Log(l)),
+            |s| SseFrame::run(&RunEvent::Status(s)),
+        )),
+        RunSseStream::Events(rx) => Box::pin(stream::once(std::future::ready(sub.initial)).chain(
+            BroadcastStream::new(rx).map(|r| match r {
+                Ok(ev) => SseFrame::run(&ev),
+                Err(BroadcastStreamRecvError::Lagged(dropped)) => SseFrame::run(&RunEvent::Log(LogLine {
+                    t: rfc3339(unix_now()),
+                    level: LogLevel::Warn,
+                    message: format!(
+                        "client fell behind; {dropped} events dropped (reload /metrics for the full history)"
+                    ),
+                })),
+            }),
+        )),
     }
 }
 

@@ -3,7 +3,7 @@
 use std::sync::{OnceLock, mpsc};
 use std::time::Instant;
 
-use folo_api::{CloudInstanceStatus, Run};
+use folo_api::Run;
 use folo_client::{Client, encode};
 use folo_cloud::InstanceState;
 
@@ -193,21 +193,15 @@ impl Exec {
     }
 
     pub(super) fn instance_state(&self) -> Option<InstanceState> {
-        let provider_ref = self.core.ledger.get(self.private.instance_id.as_ref()?).ok()?.provider_ref?;
-        self.c.provider.state(&self.c.connection.values(), &provider_ref).ok()
+        super::lookup_instance_state(&self.core, &self.c, self.private.instance_id.as_deref())
     }
 
     pub(super) fn instance_ended(&self) -> bool {
-        self.private.instance_id.iter().chain(&self.private.swarm_instances).any(|id| {
-            self.core.ledger.get(id).is_ok_and(|i| {
-                matches!(
-                    i.status,
-                    CloudInstanceStatus::Terminating
-                        | CloudInstanceStatus::Terminated
-                        | CloudInstanceStatus::Lost
-                )
-            })
-        })
+        self.private
+            .instance_id
+            .iter()
+            .chain(&self.private.swarm_instances)
+            .any(|id| super::is_instance_ended(&self.core, Some(id)))
     }
 
     pub(super) fn lost_by_hand(&self) -> Halt {

@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use folo_api::{
-    LogLevel, LogLine, ModelPrecision, RunStatus, StatusEvent, WorldArch, WorldBestEpoch, WorldEpoch,
-    WorldEvalReport, WorldEvent, WorldHorizonMetric, WorldLoss, WorldModel, WorldOdeSolver, WorldRun,
-    WorldRunSamples, WorldSample, WorldStep, WorldTrainConfig,
+    LogLevel, LogLine, ModelPrecision, RunStatus, StatusEvent, WorldBestEpoch, WorldEpoch, WorldEvalReport,
+    WorldEvent, WorldHorizonMetric, WorldLoss, WorldModel, WorldRun, WorldRunSamples, WorldSample, WorldStep,
+    WorldTrainConfig,
 };
 use tokio::sync::broadcast;
 
@@ -61,18 +61,56 @@ impl MockRun {
     }
 }
 
+pub(super) fn model_entry_from_run(
+    model_id: String,
+    run_id: &str,
+    name: &str,
+    cfg: &WorldTrainConfig,
+    ds: &MockDataset,
+    created: String,
+) -> MockModelEntry {
+    MockModelEntry {
+        model: WorldModel {
+            id: model_id,
+            name: name.to_string(),
+            arch: cfg.arch,
+            imgsz: cfg.imgsz,
+            context_frames: cfg.context_frames,
+            denoise_steps: cfg.denoise_steps,
+            solver: cfg.solver,
+            action_space: ds.meta.action_space.clone(),
+            predict_reward: cfg.predict_reward,
+            predict_done: cfg.predict_done,
+            params: 3_420_000,
+            bytes: 13_698_432,
+            created,
+            run_id: Some(run_id.to_string()),
+            dataset_id: Some(ds.meta.id.clone()),
+            eval: None,
+            precision: Some(ModelPrecision::F32),
+            path: None,
+            width: Some(cfg.resolved_size()[0]),
+            height: Some(cfg.resolved_size()[1]),
+            memory_channels: cfg.memory_channels,
+            latent_space: cfg.vae_id.is_some(),
+        },
+        env_name: ds.env_name.clone(),
+        is_vae: false,
+        vae_config: None,
+    }
+}
+
 pub(super) fn mock_eval_report(c: MockEvalCurve) -> WorldEvalReport {
     let rollout: Vec<WorldHorizonMetric> = (1..=c.horizon)
         .map(|h| {
             let decay = (h - 1) as f32;
             let psnr = (c.psnr_1 - 0.9 * decay).max(12.0);
             let ssim = (c.ssim_1 - 0.03 * decay).max(0.4);
-            let mse = 10f32.powf(-psnr / 10.0);
             WorldHorizonMetric {
                 horizon: h as u32,
                 psnr: Some(psnr),
                 ssim,
-                mse,
+                mse: 10f32.powf(-psnr / 10.0),
                 delta_l1: 0.04 + 0.01 * decay,
             }
         })
@@ -98,37 +136,13 @@ pub(super) fn seeded_completed_run(
     model_id: &str,
     created: &str,
 ) -> Arc<MockRun> {
-    let config = WorldTrainConfig {
-        name: name.into(),
-        dataset_id: ds.meta.id.clone(),
-        arch: WorldArch::FoloWorldN,
-        epochs: 5,
-        batch: 16,
-        imgsz: 64,
-        context_frames: 4,
-        rollout_horizon: 4,
-        denoise_steps: 4,
-        solver: WorldOdeSolver::Euler,
-        lr0: 3e-4,
-        optimizer: folo_api::Optimizer::Adamw,
-        device: "auto".into(),
-        amp: false,
-        seed: 0,
-        predict_reward: true,
-        predict_done: true,
-        width: None,
-        height: None,
-        memory_channels: 0,
-        bptt_steps: 1,
-        self_forcing_prob: None,
-        terminal_oversample: None,
-        cache_ram: false,
-        flip_augment: false,
-        vae_id: None,
-        compute: None,
-    };
-    let mut steps = Vec::new();
-    let mut epochs = Vec::new();
+    let config: WorldTrainConfig = serde_json::from_value(serde_json::json!({
+        "name": name, "dataset_id": ds.meta.id, "epochs": 5, "batch": 16, "imgsz": 64,
+        "context_frames": 4, "rollout_horizon": 4, "denoise_steps": 4, "lr0": 3e-4,
+        "predict_reward": true, "predict_done": true
+    }))
+    .expect("valid seeded WorldTrainConfig");
+    let (mut steps, mut epochs) = (Vec::with_capacity(5), Vec::with_capacity(5));
     for ep in 1..=5u32 {
         let loss_v = 0.45 / (ep as f32).sqrt();
         let loss =
@@ -167,8 +181,7 @@ pub(super) fn seeded_completed_run(
             duration_s: 1.4,
         });
     }
-    let mut samples = HashMap::new();
-    let mut sample_pngs = HashMap::new();
+    let (mut samples, mut sample_pngs) = (HashMap::new(), HashMap::new());
     if let Ok((frames, _, _, _)) = ds.rollout_episode(0)
         && frames.len() >= 5
         && let Ok(png) = render_filmstrip_png(&frames[1..5], &frames[1..5])
@@ -358,37 +371,9 @@ pub(super) fn simulate_mock_run(
     st.run.eta_s = None;
     if !stopped {
         st.run.model_id = Some(model_id.clone());
-        let cfg = st.run.config.clone();
-        let name = st.run.name.clone();
-        models.write().unwrap_or_else(|p| p.into_inner()).push(MockModelEntry {
-            model: WorldModel {
-                id: model_id,
-                name,
-                arch: cfg.arch,
-                imgsz: cfg.imgsz,
-                context_frames: cfg.context_frames,
-                denoise_steps: cfg.denoise_steps,
-                solver: cfg.solver,
-                action_space: ds.meta.action_space.clone(),
-                predict_reward: cfg.predict_reward,
-                predict_done: cfg.predict_done,
-                params: 3_420_000,
-                bytes: 13_698_432,
-                created: rfc3339(unix_now()),
-                run_id: Some(entry.id.clone()),
-                dataset_id: Some(ds.meta.id.clone()),
-                eval: None,
-                precision: Some(ModelPrecision::F32),
-                path: None,
-                width: Some(cfg.resolved_size()[0]),
-                height: Some(cfg.resolved_size()[1]),
-                memory_channels: cfg.memory_channels,
-                latent_space: cfg.vae_id.is_some(),
-            },
-            env_name: ds.env_name,
-            is_vae: false,
-            vae_config: None,
-        });
+        let model_entry =
+            model_entry_from_run(model_id, &entry.id, &st.run.name, &st.run.config, &ds, rfc3339(unix_now()));
+        models.write().unwrap_or_else(|p| p.into_inner()).push(model_entry);
     }
     entry.broadcast(&WorldEvent::Status(MockRun::status_event(&st.run)));
 }

@@ -13,7 +13,7 @@ pub mod models;
 pub mod runs;
 pub mod sessions;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,7 +27,7 @@ use folo_api::{
 };
 use folo_data::Image;
 use folo_data::world::{Action, ActionSpace};
-use folo_world::{OdeSolver, WorldError, WorldScale, WorldVaeConfig};
+use folo_world::{OdeSolver, WorldActionConfig, WorldError, WorldScale, WorldVaeConfig};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -465,99 +465,60 @@ pub fn from_data_split(s: folo_data::Split) -> Split {
     }
 }
 
-/// `404 world_env_not_found`.
-pub fn err_env_not_found(id: &str) -> Error {
-    Error::new(
-        StatusCode::NOT_FOUND,
-        "world_env_not_found",
-        format!("world environment '{id}' does not exist"),
-    )
-    .hint("GET /api/world/envs lists the built-in environments (arena, breakout, drive)")
+macro_rules! world_err_fn {
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),*) => $status:ident, $code:literal, $msg:expr, $hint:expr) => {
+        $(#[$m])*
+        $vis fn $name($($arg: $ty),*) -> Error {
+            Error::new(StatusCode::$status, $code, $msg).hint($hint)
+        }
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($msg:ident) => $code:literal) => {
+        $(#[$m])*
+        $vis fn $name($msg: impl Into<String>) -> Error {
+            Error::new(StatusCode::BAD_REQUEST, $code, $msg)
+        }
+    };
 }
 
-/// `404 world_dataset_not_found`.
-pub fn err_dataset_not_found(id: &str) -> Error {
-    Error::new(
-        StatusCode::NOT_FOUND,
-        "world_dataset_not_found",
-        format!("world dataset '{id}' does not exist"),
-    )
-    .hint("GET /api/world/datasets lists the registered world datasets")
-}
-
-/// `404 world_episode_not_found`.
-pub fn err_episode_not_found(dataset_id: &str, episode_id: &str) -> Error {
-    Error::new(
-        StatusCode::NOT_FOUND,
-        "world_episode_not_found",
-        format!("episode '{episode_id}' does not exist in world dataset '{dataset_id}'"),
-    )
-    .hint(format!("GET /api/world/datasets/{dataset_id}/episodes lists its episodes"))
-}
-
-/// `404 world_run_not_found`.
-pub fn err_run_not_found(id: &str) -> Error {
-    Error::new(StatusCode::NOT_FOUND, "world_run_not_found", format!("world run '{id}' does not exist"))
-        .hint("GET /api/world/runs lists the world training runs")
-}
-
-/// `404 world_model_not_found`.
-pub fn err_model_not_found(id: &str) -> Error {
-    Error::new(StatusCode::NOT_FOUND, "world_model_not_found", format!("world model '{id}' does not exist"))
-        .hint("GET /api/world/models lists the available world models")
-}
-
-/// `404 world_session_not_found`.
-pub fn err_session_not_found(id: &str) -> Error {
-    Error::new(
-        StatusCode::NOT_FOUND,
-        "world_session_not_found",
-        format!("world session '{id}' does not exist"),
-    )
-    .hint("create one with POST /api/world/sessions")
-}
-
-/// `409 world_run_active`.
-pub fn err_run_active(id: &str) -> Error {
-    Error::new(StatusCode::CONFLICT, "world_run_active", format!("world run '{id}' is still active"))
-        .hint(format!("stop it first: POST /api/world/runs/{id}/stop"))
-}
-
-/// `409 world_run_not_active`.
-pub fn err_run_not_active(id: &str, status: &str) -> Error {
-    Error::new(StatusCode::CONFLICT, "world_run_not_active", format!("world run '{id}' is already {status}"))
-        .hint("nothing to stop: the world run has already finished")
-}
-
-/// `409 world_session_limit`.
-pub fn err_session_limit(max: usize) -> Error {
-    Error::new(
-        StatusCode::CONFLICT,
-        "world_session_limit",
-        format!("maximum concurrent interactive world sessions ({max}) reached"),
-    )
-    .hint("close an unused session with DELETE /api/world/sessions/{id}")
-}
-
-/// `400 invalid_action`.
-pub fn err_invalid_action(msg: impl Into<String>) -> Error {
-    Error::new(StatusCode::BAD_REQUEST, "invalid_action", msg)
-}
-
-/// `400 invalid_config`.
-pub fn err_invalid_config(msg: impl Into<String>) -> Error {
-    Error::new(StatusCode::BAD_REQUEST, "invalid_config", msg)
-}
-
-/// `400 unknown_format`.
-pub fn err_unknown_format(msg: impl Into<String>) -> Error {
-    Error::new(StatusCode::BAD_REQUEST, "unknown_format", msg)
-}
-
-/// `400 invalid_dataset`.
-pub fn err_invalid_dataset(msg: impl Into<String>) -> Error {
-    Error::new(StatusCode::BAD_REQUEST, "invalid_dataset", msg)
-}
+world_err_fn!(/// `404 world_env_not_found`.
+    pub fn err_env_not_found(id: &str) => NOT_FOUND, "world_env_not_found",
+    format!("world environment '{id}' does not exist"),
+    "GET /api/world/envs lists the built-in environments (arena, breakout, drive)");
+world_err_fn!(/// `404 world_dataset_not_found`.
+    pub fn err_dataset_not_found(id: &str) => NOT_FOUND, "world_dataset_not_found",
+    format!("world dataset '{id}' does not exist"),
+    "GET /api/world/datasets lists the registered world datasets");
+world_err_fn!(/// `404 world_episode_not_found`.
+    pub fn err_episode_not_found(dataset_id: &str, episode_id: &str) => NOT_FOUND, "world_episode_not_found",
+    format!("episode '{episode_id}' does not exist in world dataset '{dataset_id}'"),
+    format!("GET /api/world/datasets/{dataset_id}/episodes lists its episodes"));
+world_err_fn!(/// `404 world_run_not_found`.
+    pub fn err_run_not_found(id: &str) => NOT_FOUND, "world_run_not_found",
+    format!("world run '{id}' does not exist"), "GET /api/world/runs lists the world training runs");
+world_err_fn!(/// `404 world_model_not_found`.
+    pub fn err_model_not_found(id: &str) => NOT_FOUND, "world_model_not_found",
+    format!("world model '{id}' does not exist"), "GET /api/world/models lists the available world models");
+world_err_fn!(/// `404 world_session_not_found`.
+    pub fn err_session_not_found(id: &str) => NOT_FOUND, "world_session_not_found",
+    format!("world session '{id}' does not exist"), "create one with POST /api/world/sessions");
+world_err_fn!(/// `409 world_run_active`.
+    pub fn err_run_active(id: &str) => CONFLICT, "world_run_active",
+    format!("world run '{id}' is still active"), format!("stop it first: POST /api/world/runs/{id}/stop"));
+world_err_fn!(/// `409 world_run_not_active`.
+    pub fn err_run_not_active(id: &str, status: &str) => CONFLICT, "world_run_not_active",
+    format!("world run '{id}' is already {status}"), "nothing to stop: the world run has already finished");
+world_err_fn!(/// `409 world_session_limit`.
+    pub fn err_session_limit(max: usize) => CONFLICT, "world_session_limit",
+    format!("maximum concurrent interactive world sessions ({max}) reached"),
+    "close an unused session with DELETE /api/world/sessions/{id}");
+world_err_fn!(/// `400 invalid_action`.
+    pub fn err_invalid_action(msg) => "invalid_action");
+world_err_fn!(/// `400 invalid_config`.
+    pub fn err_invalid_config(msg) => "invalid_config");
+world_err_fn!(/// `400 unknown_format`.
+    pub fn err_unknown_format(msg) => "unknown_format");
+world_err_fn!(/// `400 invalid_dataset`.
+    pub fn err_invalid_dataset(msg) => "invalid_dataset");
 
 /// Validates a world training config's static field bounds (`400 invalid_config`).
 pub fn validate_world_train_config(c: &WorldTrainConfig) -> Result<()> {
@@ -722,4 +683,91 @@ pub fn validate_synthetic_world_req(req: &SyntheticWorldDataset) -> Result<&'sta
         ));
     }
     Ok(env_id)
+}
+
+pub(crate) fn check_guard(path: &Path) -> Result<()> {
+    folo_data::guard::check(path)
+        .map_err(|e| Error::new(StatusCode::FORBIDDEN, "path_outside_data_dir", e.to_string()))
+}
+
+pub(crate) fn invalid_weights_err(msg: impl Into<String>) -> Error {
+    Error::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_weights", msg)
+}
+
+pub(crate) fn parse_vae_id_opt(raw: Option<&str>) -> Result<Option<String>> {
+    match raw {
+        Some(r) => {
+            let trimmed = r.trim();
+            if trimmed.is_empty() {
+                Err(err_invalid_config("vae_id: must not be empty when specified"))
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn empty_split_eval_err(target_split: Split, has_train: bool) -> Error {
+    let name = match target_split {
+        Split::Train => "train",
+        Split::Val => "val",
+        Split::Test => "test",
+    };
+    let err = err_invalid_dataset(format!("split '{name}' has no episodes to evaluate"));
+    if target_split == Split::Val && has_train {
+        err.hint("pass `\"split\": \"train\"` to evaluate on the training split")
+    } else {
+        err
+    }
+}
+
+pub(crate) fn read_model_bytes(path: &Path, id: &str) -> Result<Vec<u8>> {
+    std::fs::read(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            err_model_not_found(id)
+        } else {
+            Error::io(format!("reading {}: {e}", path.display()))
+        }
+    })
+}
+
+pub(crate) fn open_regular_file(src: &Path) -> Result<std::fs::File> {
+    let file = std::fs::File::open(src).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound
+            || (e.kind() == std::io::ErrorKind::PermissionDenied
+                && std::fs::metadata(src).is_ok_and(|m| m.is_dir()))
+        {
+            Error::new(
+                StatusCode::NOT_FOUND,
+                "path_not_found",
+                format!("weights file '{}' does not exist", src.display()),
+            )
+        } else {
+            Error::io(format!("opening {}: {e}", src.display()))
+        }
+    })?;
+    let meta = file.metadata().map_err(|e| Error::io(format!("stat {}: {e}", src.display())))?;
+    if !meta.is_file() {
+        return Err(Error::new(
+            StatusCode::NOT_FOUND,
+            "path_not_found",
+            format!("weights file '{}' is not a regular file", src.display()),
+        ));
+    }
+    Ok(file)
+}
+
+pub(crate) fn fallback_action_space(cfg: &WorldActionConfig) -> WorldActionSpace {
+    match *cfg {
+        WorldActionConfig::Discrete { num_actions } => {
+            WorldActionSpace::Discrete { names: (0..num_actions).map(|i| format!("action_{i}")).collect() }
+        }
+        WorldActionConfig::Continuous { dim } => WorldActionSpace::Continuous {
+            dim: dim as u32,
+            names: (0..dim).map(|i| format!("dim_{i}")).collect(),
+            low: vec![-1.0; dim],
+            high: vec![1.0; dim],
+        },
+    }
 }
