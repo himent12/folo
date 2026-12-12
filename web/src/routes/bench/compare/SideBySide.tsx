@@ -9,7 +9,7 @@ import Button from '$lib/ui/Button';
 import NoValue from '$lib/ui/NoValue';
 import Panel from '$lib/ui/Panel';
 import Select from '$lib/ui/Select';
-import { along, diffAsPrinted } from '../charts';
+import { along, diffAsPrinted, dotOffsets } from '../charts';
 import CompareCli from './CompareCli';
 import type { Row } from './state';
 
@@ -129,8 +129,10 @@ export default function SideBySide(props: SideBySideProps) {
                             {v() === null ? <NoValue label="not measured" /> : (
                               <>
                                 {row().fmt(v()!)}
-                                {i() > 0 ? (diffOf(row, v as () => number, i()) ? <span class="dd">{diffOf(row, v as () => number, i())}</span> : null) : <span class="dd">baseline</span>}
-                                {b.get().has(i()) ? <span class="dd">best</span> : null}
+                                <span class="sbs-notes">
+                                  {i() > 0 ? (diffOf(row, v as () => number, i()) ? <span class="dd">{diffOf(row, v as () => number, i())}</span> : null) : <span class="dd">baseline</span>}
+                                  {b.get().has(i()) ? <span class="dd">best</span> : null}
+                                </span>
                               </>
                             )}
                           </span>
@@ -176,6 +178,7 @@ const dotShape = (k: () => DotKey) => (
 /** Aligned dot plot: one row per condition or class, one shaped mark per compared entry on a shared scale. */
 export function DotRows(props: DotRowsProps) {
   const highlight = () => props.highlight ?? null;
+  const trackWidth = signal(0);
   const pointed = signal<string | null>(null), spoken = signal('');
   const ticks = computed(() => capTicks(props.domain[0], props.domain[1], 5));
   const pos = (v: number) => `${(along(props.domain, v) * 100).toFixed(2)}%`;
@@ -230,30 +233,31 @@ export function DotRows(props: DotRowsProps) {
       </div>
       <div class="row axis" aria-hidden="true">
         <span />
-        <span class="scale"><For each={ticks.get()} key={(t) => t}>{(t) => <span class="tk num" style:left={pos(t())}>{tickText(t())}</span>}</For></span>
+        <span class="scale" bind:clientWidth={trackWidth}><For each={ticks.get()} key={(t) => t}>{(t) => <span class="tk num" style:left={pos(t())}>{tickText(t())}</span>}</For></span>
       </div>
       <ul ref={(el) => (listEl = el)}>
         <For each={props.rows} key={(r) => r.key}>
-          {(r) => (
-            <li
+          {(r) => {
+            const offset = computed(() => dotOffsets(props.domain, r().values, trackWidth.get()));
+            return <li
               class="row" class:on={pointed.get() === r().key}
               onpointerenter={(e) => !props.inline && e.pointerType !== 'touch' && pointed.set(r().key)}
               onpointerleave={(e) => !props.inline && e.pointerType !== 'touch' && pointed.set(null)}
               onclick={() => readRow(r())}
             >
               <span class="name"><span class="nm">{r().name}</span>{props.sub ? <span class="sub">{props.sub(r().key)}</span> : null}</span>
-              <span class="track">
+              <span class="track" style:height={`${Math.max(28, ...offset.get().map((v) => 2 * Math.abs(v) + 16))}px`}>
                 <For each={ticks.get()} key={(t) => t}>{(t) => <span class="grid" style:left={pos(t())} />}</For>
                 <For each={order.get()} key={(o) => o.k.id}>
                   {(o) => {
                     const v = () => r().values[o().i] ?? null;
-                    return <>{v() !== null ? <svg class="m" class:dim={highlight() !== null && highlight() !== o().k.id} style:left={pos(v()!)} width="12" height="12" viewBox="-6 -6 12 12" aria-hidden="true">{dotShape(() => o().k)}</svg> : null}</>;
+                    return <>{v() !== null ? <svg class="m" class:dim={highlight() !== null && highlight() !== o().k.id} style:left={pos(v()!)} style:transform={`translateY(${offset.get()[o().i] ?? 0}px)`} width="12" height="12" viewBox="-6 -6 12 12" aria-hidden="true">{dotShape(() => o().k)}</svg> : null}</>;
                   }}
                 </For>
               </span>
               {props.inline && pointed.get() === r().key ? readout() : null}
-            </li>
-          )}
+            </li>;
+          }}
         </For>
       </ul>
       <p class="sr-only" aria-live="polite">{spoken.get()}</p>
@@ -319,7 +323,8 @@ css`
     .sbs-v { display: grid; grid-template-rows: 1fr auto; min-width: 0; row-gap: var(--space-1); }
     .sbs-n { display: flex; align-items: baseline; gap: var(--space-2); min-width: 0; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); overflow-wrap: anywhere; }
     .sbs-v .score-track { margin-top: var(--space-1); }
-    .sbs-v .dd { min-width: 0; }
+    .sbs-notes { display: flex; gap: var(--space-2); min-height: var(--type-sm-line); line-height: var(--type-sm-line); }
+    .sbs-v .dd { margin: 0; min-width: 0; }
     .dots .row { grid-template-columns: minmax(84px, 112px) minmax(0, 1fr); gap: var(--space-2); }
     .dots li.row { min-height: 44px; }
     .dots li.on { padding-block: var(--space-2); }

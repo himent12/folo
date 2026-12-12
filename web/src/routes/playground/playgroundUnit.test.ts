@@ -227,6 +227,8 @@ describe('compare & zoom math', () => {
     const crop = splitGeometry({ ...portrait, imgW: 1000, z: 2, nx: 0.2, splitPct: 10 });
     expect(crop.divider).toBeCloseTo(10);
     expect(crop.imagePct).toBeCloseTo(20);
+    expect(crop.start).toBeCloseTo(15);
+    expect(crop.end).toBeCloseTo(65);
     expect(panToPx(4, 200, 1000, 4)).toBe(300);
     const sideRect = fittedImageRect(400, 400, 1200, 400), splitRect = fittedImageRect(800, 400, 1200, 400), z = 2;
     expect(panToPx(pxToNormPan(-0.15 * sideRect.rw * z, sideRect.rw, 400, z), splitRect.rw, 800, z) / (splitRect.rw * z)).toBeCloseTo(-0.15);

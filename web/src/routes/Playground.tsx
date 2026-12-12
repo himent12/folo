@@ -202,7 +202,7 @@ export default function Playground() {
 
   const selectedIdx = computed(() => detectionIndex(picked.get(), kept.get(), hidden.get()));
   const activeIdx = computed(() => detectionIndex(hover.get(), kept.get(), hidden.get()) ?? selectedIdx.get());
-  const { showingB, tableResult, tableRows, tableSelectedIdx, tableActiveIdx, tabRow, pickFromImage, pickFromImageB, onrowkey } = usePlaygroundSelection({
+  const { showingB, tableResult, tableRows, tableSelectedIdx, tableActiveIdx, tabRow, pickFromImage, pickFromImageB, pickFromTable, onrowkey } = usePlaygroundSelection({
     compare: cmp.compare, inspectSide: cmp.inspectSide, tab, tbody, keptA: () => kept.peek(), keptB: () => cmp.keptB.peek(),
     pickedA: picked, pickedB: cmp.pickedB, rowsA: () => rows.get(), rowsB: () => cmp.rowsB.get(), resultA: () => result.get(), resultB: () => cmp.resultB.get(),
     selectedIdxA: () => selectedIdx.get(), selectedIdxB: () => cmp.selectedIdxB.get(), activeIdxA: () => activeIdx.get(), activeIdxB: () => cmp.activeIdxB.get(),
@@ -341,7 +341,7 @@ export default function Playground() {
       hasPerClassOverrides={hasPerClassConf(showingB.get() ? cmp.perClassConfB.get() : perClassConf.get())} onResetPerClass={() => perClassConf.set({})}
       hidden={sideHidden()} bind:tbody={tbody} tabRow={tabRow.get()} activeIdx={tableActiveIdx.get()} selectedIdx={tableSelectedIdx.get()}
       hover={showingB.get() ? cmp.hoverB.get() : hover.get()} picked={showingB.get() ? cmp.pickedB.get() : picked.get()}
-      onHover={(b) => (showingB.peek() ? cmp.hoverB.set(b) : hover.set(b))} onPick={(b) => (showingB.peek() ? cmp.pickedB.set(b) : picked.set(b))} onrowkey={onrowkey}
+      onHover={(b) => (showingB.peek() ? cmp.hoverB.set(b) : hover.set(b))} onPick={pickFromTable} onrowkey={onrowkey}
     />
   );
 

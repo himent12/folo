@@ -95,7 +95,7 @@ export default function CompareStage(props: CompareStageProps) {
       <div class="pane-badge num" class:b={isB}>
         <span class="side-dot" class:b={isB}>{side}</span>
         <span class="pane-model truncate" title={d().model?.name ?? `Model ${side}`}>{d().model?.name ?? `Model ${side}`}</span>
-        <span class="pane-stat">{d().predicting ? '…' : d().error ? 'Failed' : d().pred ? `${d().visibleCount} · ${ms(d().pred!.timing.total_ms)}` : '—'}</span>
+        <span class="pane-stat">{d().predicting ? '…' : d().error ? 'Failed' : d().pred ? `${d().visibleCount} ${d().visibleCount === 1 ? 'box' : 'boxes'} · ${ms(d().pred!.timing.total_ms)}` : '—'}</span>
       </div>
     );
   };
@@ -108,6 +108,7 @@ export default function CompareStage(props: CompareStageProps) {
           src={props.src} width={props.dims.width} height={props.dims.height} boxes={d().pred ? d().kept : []}
           truth={props.truthBoxes} truthOnly={props.truthOnly} classes={d().classes} labels={props.labels} scores={props.scores}
           only={d().only} active={d().activeIdx} selected={d().selectedIdx}
+          labelSlice={props.view !== 'split' ? undefined : isB ? [split.get().imagePct, split.get().end] : [split.get().start, split.get().imagePct]}
           onhover={(i) => d().onHover(i === null ? null : (d().kept[i] ?? null))} onselect={d().onSelect}
           onload={isB ? undefined : props.onImageLoad} keepPrevious={props.keepPrevious}
           alt={`${props.sourceName} — Model ${side} (${d().model?.name ?? side})`}

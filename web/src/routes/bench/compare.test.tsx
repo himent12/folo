@@ -13,7 +13,7 @@ import Benchmark from '../Benchmark';
 import BenchCompare from '../BenchCompare';
 import Benchmarks from '../Benchmarks';
 import Models from '../Models';
-import { diffAsPrinted } from './charts';
+import { diffAsPrinted, dotOffsets } from './charts';
 import { buildBenchCompareCli, parseMinDelta } from './compare/cli';
 import { entryLabels } from './compare/state';
 import { compareExport, compareMarkdown, leaderboardExport } from './export';
@@ -24,6 +24,12 @@ import {
 
 const env = useBenchDom();
 const page = (comp: Parameters<typeof env.page>[0], path: string, rounds = 20) => env.page(comp, path, rounds);
+
+it('keeps close marks distinct in legend order and leaves missing or separated marks alone', () => {
+  expect(dotOffsets([0, 1], [0.49, 0.45, 0.51, 0.49], 100)).toEqual([-18, -6, 6, 18]);
+  expect(dotOffsets([0, 1], [0.49, 0.45, 0.51, null], 400)).toEqual([-6, 0, 6, 0]);
+  expect(dotOffsets([0, 1], [0.49, 0.45, 0.51, null], 1000)).toEqual([0, 0, 0, 0]);
+});
 
 function splitGfmCells(line: string): string[] {
   const inner = line.trim().replace(/^\|/, '').replace(/\|$/, '');

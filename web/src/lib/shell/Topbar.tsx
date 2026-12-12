@@ -136,6 +136,8 @@ css`
     .actions { gap: 0; }
     .shortcuts { display: none; }
     .mobile-logo, .mobile-only { display: inline-flex; }
+    .mobile-logo { flex: none; align-items: center; justify-content: center; width: 44px; height: 44px; margin-inline: calc(-1 * var(--space-3)); border-radius: var(--radius-md); }
+    .mobile-logo:hover { background: var(--bg-hover); }
     .mobile-back { display: grid; place-items: center; width: 44px; height: 44px; margin-left: calc(-1 * var(--space-3)); margin-right: calc(-1 * var(--space-2)); border-radius: var(--radius-md); color: var(--text-secondary); }
     .mobile-back:hover { background: var(--bg-hover); color: var(--text-primary); }
     .crumbs li { display: none; }

@@ -26,6 +26,23 @@ const RAMP = { dark: { from: 0.1, end: 0.9 }, light: { from: 0.07, end: 0.9 } } 
 
 export const finished = (e: BenchEntry) => e.status === 'done' && !!e.score;
 export const stale = (e: Pick<BenchEntry, 'fingerprint'>, fingerprint: string) => !!e.fingerprint && e.fingerprint !== fingerprint;
+/** Stack neighbouring marks vertically without changing the x position that encodes their value. */
+export function dotOffsets(domain: [number, number], values: (number | null)[], width: number) {
+  const y = values.map(() => 0);
+  if (!width) return y;
+  const points = values.flatMap((v, i) => v === null ? [] : [{ x: along(domain, v) * width, i }])
+    .sort((a, b) => a.x - b.x);
+  for (let start = 0; start < points.length;) {
+    let end = start + 1;
+    while (end < points.length && points[end]!.x - points[end - 1]!.x < 12) end++;
+    // Keep the same vertical order as the key even when two entries trade places.
+    const cluster = points.slice(start, end).sort((a, b) => a.i - b.i);
+    cluster.forEach(({ i }, j) => { y[i] = (j - (cluster.length - 1) / 2) * 12; });
+    start = end;
+  }
+  return y;
+}
+
 export const along = (domain: readonly [number, number], v: number) =>
   domain[1] > domain[0] ? Math.max(0, Math.min(1, (v - domain[0]) / (domain[1] - domain[0]))) : 0.5;
 export const overlaps = (x: readonly [number, number], y: readonly [number, number]) => {

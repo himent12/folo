@@ -45,12 +45,13 @@ export const pxToNormPan = (px: number, basis: number, viewportSize: number, sca
 export function splitGeometry(opts: { splitPct: number; viewportW: number; viewportH: number; imgW: number; imgH: number; z: number; nx: number }) {
   const pct = clamp(opts.splitPct, 0, 100), { viewportW: vw, viewportH: vh, imgW, imgH, z, nx } = opts;
   const { rw } = fittedImageRect(vw, vh, imgW, imgH);
-  if (rw <= 0 || !imgW || !imgH) return { left: 0, right: 100, divider: pct, imagePct: pct };
+  if (rw <= 0 || !imgW || !imgH) return { left: 0, right: 100, divider: pct, imagePct: pct, start: 0, end: 100 };
   const scale = Number.isFinite(z) && z > 1.001 ? z : 1, tx = panToPx(nx, rw, vw, scale);
   const width = rw * scale, origin = (vw - width) / 2 + tx;
   const left = Math.max(0, origin), right = Math.min(vw, origin + width);
   const cut = left + (right - left) * pct / 100;
-  return { left: left / vw * 100, right: right / vw * 100, divider: cut / vw * 100, imagePct: clamp((cut - origin) / width * 100, 0, 100) };
+  const imageX = (x: number) => clamp((x - origin) / width * 100, 0, 100);
+  return { left: left / vw * 100, right: right / vw * 100, divider: cut / vw * 100, imagePct: imageX(cut), start: imageX(left), end: imageX(right) };
 }
 
 /** Move the viewport over the image. Only a focused stage owns the arrow keys. */

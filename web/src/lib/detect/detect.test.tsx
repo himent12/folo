@@ -67,6 +67,26 @@ describe('DetectionView', () => {
     { class: 1, x1: 180, y1: 40, x2: 300, y2: 180, score: 0.77 },
   ];
 
+  it('keeps split-view labels on their own side and leaves narrow detections selectable', () => {
+    stubClientSize(640, 480, true);
+    const slice = signal<[number, number]>([0, 30]);
+    const selected: number[] = [];
+    const { container } = mount(() => (
+      <DetectionView src="data:image/png;base64,AA==" width={640} height={480} boxes={BOXES} classes={['cat', 'dog']}
+        selected={1} labelSlice={slice.get()} onselect={(i) => selected.push(i)} />
+    ));
+    const box = container.querySelector<HTMLElement>('[data-box="1"]')!;
+    const chip = () => box.querySelector<HTMLElement>('.chip');
+    expect(180 + parseFloat(chip()!.style.left) + 64).toBeLessThanOrEqual(192);
+    slice.set([30, 35]); flushSync();
+    expect(chip()).toBeNull();
+    box.click();
+    expect(selected).toEqual([1]);
+    slice.set([30, 100]); flushSync();
+    expect(180 + parseFloat(chip()!.style.left)).toBeGreaterThanOrEqual(192);
+    expect(container.querySelector('[data-box="0"] .chip')).toBeNull();
+  });
+
   it('sets decoding="async" and delegates hover/click on .layer without flickering across box children', () => {
     stubClientSize(640, 480, true);
     const hovered: Array<number | null> = [], selected: number[] = [];
