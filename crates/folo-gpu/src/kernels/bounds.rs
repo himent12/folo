@@ -16,6 +16,28 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
     let rank = u("RANK", 0) <= super::elementwise::MAX_RANK;
     let cat_fits = (1..=super::gemm_cat::MAX_CAT_PARTS).contains(&u("CAT", 1));
     let eb_fits = [1, 2, 4, 8].contains(&spec.get_u32("EB", 4));
+    let gemm_extra_ok = |kind: &str| {
+        let (has_res, sites, cat, up2x, split, mode) = (
+            spec.get_bool("HAS_RESIDUAL"),
+            spec.get_bool("SITES"),
+            u("CAT", 1),
+            spec.get_bool("UP2X"),
+            spec.get_bool("SPLIT"),
+            spec.get_u32("CONV_MODE", 0),
+        );
+        match kind {
+            "res" => has_res && !split && !sites && cat == 1 && !up2x,
+            "sites" => sites && !has_res && cat == 1 && !up2x,
+            "cat" => (2..=super::gemm_cat::MAX_CAT_PARTS).contains(&cat) && !has_res && !sites && !up2x,
+            _ => {
+                !has_res
+                    && !sites
+                    && cat == 1
+                    && (!up2x
+                        || (mode == 1 && !spec.get_bool("SUBPIXEL") && !(spec.get_bool("VEC_C") && !split)))
+            }
+        }
+    };
     match name {
         "conv2d_depthwise" => super::conv::depthwise_fits(spec),
         "conv2d_depthwise_grad" => super::conv::depthwise_grad_fits(spec),
@@ -30,33 +52,9 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 tm: spec.get_u32("TM", 8),
                 tn: spec.get_u32("TN", 8),
             };
-            let (has_res, sites, cat, up2x, split, mode) = (
-                spec.get_bool("HAS_RESIDUAL"),
-                spec.get_bool("SITES"),
-                u("CAT", 1),
-                spec.get_bool("UP2X"),
-                spec.get_bool("SPLIT"),
-                spec.get_u32("CONV_MODE", 0),
-            );
-            let extra_ok = match name {
-                "gemm_res" => has_res && !split && !sites && cat == 1 && !up2x,
-                "gemm_sites" => sites && !has_res && cat == 1 && !up2x,
-                "gemm_cat" => {
-                    (2..=super::gemm_cat::MAX_CAT_PARTS).contains(&cat) && !has_res && !sites && !up2x
-                }
-                _ => {
-                    !has_res
-                        && !sites
-                        && cat == 1
-                        && (!up2x
-                            || (mode == 1
-                                && !spec.get_bool("SUBPIXEL")
-                                && !(spec.get_bool("VEC_C") && !split)))
-                }
-            };
             cfg.valid()
                 && cat_fits
-                && extra_ok
+                && gemm_extra_ok(name.strip_prefix("gemm_").unwrap_or(""))
                 && (1..=cfg.bk).contains(&spec.get_u32("WG_RUN", cfg.bk.min(16)))
         }
         "coop_gemm" | "coop_gemm_cat" | "coop_gemm_sites" | "coop_gemm_res" => {
@@ -79,31 +77,11 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 }
                 Some(_) => false,
             };
-            let (has_res, sites, cat, up2x, split, mode) = (
-                spec.get_bool("HAS_RESIDUAL"),
-                spec.get_bool("SITES"),
-                u("CAT", 1),
-                spec.get_bool("UP2X"),
-                spec.get_bool("SPLIT"),
-                spec.get_u32("CONV_MODE", 0),
-            );
-            let extra_ok = match name {
-                "coop_gemm_res" => has_res && !split && !sites && cat == 1 && !up2x,
-                "coop_gemm_sites" => sites && !has_res && cat == 1 && !up2x,
-                "coop_gemm_cat" => {
-                    (2..=super::gemm_cat::MAX_CAT_PARTS).contains(&cat) && !has_res && !sites && !up2x
-                }
-                _ => {
-                    !has_res
-                        && !sites
-                        && cat == 1
-                        && (!up2x
-                            || (mode == 1
-                                && !spec.get_bool("SUBPIXEL")
-                                && !(spec.get_bool("VEC_C") && !split)))
-                }
-            };
-            cfg.valid() && cat_fits && extra_ok && (1..=cfg.bk).contains(&spec.get_u32("WG_RUN", 8)) && dx_ok
+            cfg.valid()
+                && cat_fits
+                && gemm_extra_ok(name.strip_prefix("coop_gemm_").unwrap_or(""))
+                && (1..=cfg.bk).contains(&spec.get_u32("WG_RUN", 8))
+                && dx_ok
         }
         "ew1" | "ew2" | "ew3" => rank && (1..=4).contains(&u("KIND", 1)) && u("BCAST", 0) < 8,
         "binary" => rank && u("BCAST", 0) < 4,
@@ -189,11 +167,19 @@ mod tests {
         (@ $s:expr; $k:ident = false $(, $($r:tt)*)?) => { sp!(@ $s.bool(stringify!($k), false); $($($r)*)?) };
         (@ $s:expr; $k:ident = i($v:expr) $(, $($r:tt)*)?) => { sp!(@ $s.i32(stringify!($k), $v); $($($r)*)?) };
         (@ $s:expr; $k:ident = $v:expr $(, $($r:tt)*)?) => { sp!(@ $s.u32(stringify!($k), $v); $($($r)*)?) };
+        (base $b:expr $(, $($t:tt)*)?) => { sp!(@ $b; $($($t)*)?) };
         ($($t:tt)*) => { sp!(@ Spec::new(); $($t)*) };
     }
 
     #[test]
     fn call_site_constants_fit_and_others_do_not() {
+        let g64 = || sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4);
+        let cg = |m, n| sp!(BM = m, BN = n, BK = 32, WGM = 2, WGN = 2);
+        let c32_dx = || sp!(base cg(32, 32), CONV_MODE = 2, DX_DIRECT_W = true, KH = 3, KW = 3);
+        let gn_base = || sp!(HAS_W = true, HAS_B = true, VEC4 = true, HW_VEC4 = true, sg);
+        let gn_film = |act| sp!(base gn_base(), ACT = act, HAS_FS = true, HAS_FB = true);
+        let mu = |m, b, t, d| sp!(MODE = m, BM = b, BN = b, TM = t, TN = t, DEPTH = d);
+
         let ok = [
             ("conv2d_depthwise", sp!(KH = 3, KW = 3, SW = 2, DH = 1, DW = 1)),
             (
@@ -258,61 +244,14 @@ mod tests {
             ("swiglu_bwd", sp!(MODE = 3, STRIDED = true, VEC4 = true, f16)),
             ("swiglu_split_fwd", sp!(VEC4 = true, f16)),
             ("swiglu_split_bwd", sp!(VEC4 = false)),
-            (
-                "gn_fwd",
-                sp!(
-                    HAS_W = true,
-                    HAS_B = true,
-                    VEC4 = true,
-                    HW_VEC4 = true,
-                    CACHE = true,
-                    f16,
-                    W_F16 = true,
-                    B_F16 = true,
-                    sg
-                ),
-            ),
+            ("gn_fwd", sp!(base gn_base(), CACHE = true, f16, W_F16 = true, B_F16 = true)),
             ("gn_bwd_dx", sp!(HAS_W = true, VEC4 = true, HW_VEC4 = false, CACHE = false, f16, sg)),
             ("gn_bwd_dwb", sp!(VEC4 = true, f16, sg)),
             ("gn_bwd_param", sp!(VEC4 = false, MODE = 1, nosg)),
-            (
-                "gn_fwd",
-                sp!(ACT = 1, HAS_W = true, HAS_B = true, VEC4 = true, HW_VEC4 = true, CACHE = true, sg),
-            ),
-            (
-                "gn_film_fwd",
-                sp!(
-                    ACT = 2,
-                    HAS_W = true,
-                    HAS_B = true,
-                    HAS_FS = true,
-                    HAS_FB = true,
-                    VEC4 = true,
-                    HW_VEC4 = true,
-                    CACHE = true,
-                    f16,
-                    sg
-                ),
-            ),
-            (
-                "gn_act_bwd_dx",
-                sp!(ACT = 1, HAS_W = true, HAS_B = true, VEC4 = true, HW_VEC4 = true, CACHE = true, sg),
-            ),
-            (
-                "gn_film_bwd_dx",
-                sp!(
-                    ACT = 1,
-                    HAS_W = true,
-                    HAS_B = true,
-                    HAS_FS = true,
-                    HAS_FB = true,
-                    VEC4 = true,
-                    HW_VEC4 = true,
-                    CACHE = false,
-                    f16,
-                    sg
-                ),
-            ),
+            ("gn_fwd", sp!(base gn_base(), ACT = 1, CACHE = true)),
+            ("gn_film_fwd", sp!(base gn_film(2), CACHE = true, f16)),
+            ("gn_act_bwd_dx", sp!(base gn_base(), ACT = 1, CACHE = true)),
+            ("gn_film_bwd_dx", sp!(base gn_film(1), CACHE = false, f16)),
             ("gn_act_bwd_dwb", sp!(ACT = 2, HAS_W = true, HAS_B = true, VEC4 = true, sg)),
             ("gn_act_bwd_param", sp!(ACT = 1, MODE = 0, HAS_W = true, HAS_B = true, VEC4 = false, nosg)),
             (
@@ -332,56 +271,15 @@ mod tests {
             ("gn_film_bwd_reduce_c", sp!(MODE = 3, sg)),
             ("gn_film_bwd_reduce_nc", sp!(MODE = 1)),
             ("gn_stats_part", sp!(VEC4 = true, f16, sg)),
-            ("gn_apply_split", sp!(HAS_W = true, HAS_B = true, VEC4 = true, HW_VEC4 = true, f16, sg)),
-            ("gn_apply_split", sp!(ACT = 2, HAS_W = true, HAS_B = true, VEC4 = true, HW_VEC4 = true, sg)),
-            (
-                "gn_film_apply_split",
-                sp!(
-                    ACT = 1,
-                    HAS_W = true,
-                    HAS_B = true,
-                    HAS_FS = true,
-                    HAS_FB = true,
-                    VEC4 = true,
-                    HW_VEC4 = true,
-                    f16,
-                    sg
-                ),
-            ),
+            ("gn_apply_split", sp!(base gn_base(), f16)),
+            ("gn_apply_split", sp!(base gn_base(), ACT = 2)),
+            ("gn_film_apply_split", sp!(base gn_film(1), f16)),
             ("gn_bwd_dx_part", sp!(HAS_W = true, VEC4 = true, HW_VEC4 = true, sg)),
             ("gn_bwd_dx_apply", sp!(HAS_W = true, VEC4 = true, HW_VEC4 = true, sg)),
-            ("gn_act_bwd_dx_part", sp!(ACT = 1, HAS_W = true, HAS_B = true, VEC4 = true, HW_VEC4 = true, sg)),
-            (
-                "gn_act_bwd_dx_apply",
-                sp!(ACT = 2, HAS_W = true, HAS_B = true, VEC4 = true, HW_VEC4 = true, sg),
-            ),
-            (
-                "gn_film_bwd_dx_part",
-                sp!(
-                    ACT = 0,
-                    HAS_W = true,
-                    HAS_B = true,
-                    HAS_FS = true,
-                    HAS_FB = true,
-                    VEC4 = true,
-                    HW_VEC4 = true,
-                    sg
-                ),
-            ),
-            (
-                "gn_film_bwd_dx_apply",
-                sp!(
-                    ACT = 2,
-                    HAS_W = true,
-                    HAS_B = true,
-                    HAS_FS = true,
-                    HAS_FB = true,
-                    VEC4 = true,
-                    HW_VEC4 = true,
-                    f16,
-                    sg
-                ),
-            ),
+            ("gn_act_bwd_dx_part", sp!(base gn_base(), ACT = 1)),
+            ("gn_act_bwd_dx_apply", sp!(base gn_base(), ACT = 2)),
+            ("gn_film_bwd_dx_part", gn_film(0)),
+            ("gn_film_bwd_dx_apply", sp!(base gn_film(2), f16)),
             ("softmax_bwd_rows", sp!(LOG = false, VEC4 = true, CACHE = true)),
             ("softmax_bwd_cols", sp!(LOG = true, VEC4 = true, f16)),
             ("bn_fused_fwd", sp!(REGS = 0, WG = 512, VEC4 = true, sg)),
@@ -405,37 +303,18 @@ mod tests {
             ("letterbox", sp!(PREFILTER = false, PACKED_SRC = false, VEC4 = false)),
             ("coop_gemm", sp!(BM = 16, BN = 256, BK = 32, WGM = 1, WGN = 8)),
             ("coop_gemm", sp!(BM = 16, BN = 32, BK = 32, WGM = 1, WGN = 2, WG_RUN = 16, B_COL = true)),
-            (
-                "coop_gemm",
-                sp!(
-                    BM = 32,
-                    BN = 32,
-                    BK = 32,
-                    WGM = 2,
-                    WGN = 2,
-                    CONV_MODE = 2,
-                    DX_DIRECT_W = true,
-                    KH = 3,
-                    KW = 3
-                ),
-            ),
-            (
-                "coop_gemm",
-                sp!(BM = 32, BN = 64, BK = 32, WGM = 2, WGN = 2, CONV_MODE = 1, DX_DIRECT_W = false),
-            ),
+            ("coop_gemm", c32_dx()),
+            ("coop_gemm", sp!(base cg(32, 64), CONV_MODE = 1, DX_DIRECT_W = false)),
             ("conv2d_wgrad_reduce", sp!(FLAT = true)),
             ("conv2d_wgrad_reduce", sp!(FLAT = false, sg)),
             ("strided_transpose", sp!(EB = 4)),
             ("strided_transpose", sp!(EB = 2, f16)),
-            ("muon_gemm", sp!(MODE = 1, BM = 32, BN = 32, TM = 4, TN = 4, DEPTH = 32, DIAG_BIAS = true)),
-            (
-                "muon_gemm",
-                sp!(MODE = 1, BM = 32, BN = 32, TM = 4, TN = 4, DEPTH = 32, S8 = true, INPLACE_SR = true),
-            ),
+            ("muon_gemm", sp!(base mu(1, 32, 4, 32), DIAG_BIAS = true)),
+            ("muon_gemm", sp!(base mu(1, 32, 4, 32), S8 = true, INPLACE_SR = true)),
             ("muon_gemm", sp!(MODE = 2, BM = 64, BN = 128, TM = 4, TN = 8, DEPTH = 16)),
-            ("muon_gemm", sp!(MODE = 2, BM = 64, BN = 64, TM = 4, TN = 4, DEPTH = 16, S4 = true)),
-            ("muon_gemm", sp!(MODE = 0, BM = 32, BN = 32, TM = 4, TN = 4, DEPTH = 32, DBUF = true)),
-            ("muon_gemm", sp!(MODE = 1, BM = 32, BN = 32, TM = 4, TN = 4, DEPTH = 32, S4 = true)),
+            ("muon_gemm", sp!(base mu(2, 64, 4, 16), S4 = true)),
+            ("muon_gemm", sp!(base mu(0, 32, 4, 32), DBUF = true)),
+            ("muon_gemm", sp!(base mu(1, 32, 4, 32), S4 = true)),
             ("arg_reduce_rows", sp!(MAX = true, MODE = 1, VEC4 = true, sg)),
             ("reduce_var_rows", sp!(MODE = 1, VEC4 = true, sg)),
             ("reduce_var_cols", sp!(VEC4 = true, SMALL = true)),
@@ -451,13 +330,13 @@ mod tests {
             ("conv_split_finish_res", sp!(S = 4, HAS_RESIDUAL = true)),
             ("conv_up2x_split_finish", sp!(S = 4, HAS_BIAS = true)),
             ("gemm", sp!(BM = 64, BN = 128, BK = 16, TM = 4, TN = 8)),
-            ("gemm_res", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, HAS_RESIDUAL = true)),
-            ("gemm_cat", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, CAT = 4, CONV_MODE = 1)),
-            ("gemm_sites", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, SITES = true)),
-            ("coop_gemm_sites", sp!(BM = 64, BN = 64, BK = 32, WGM = 2, WGN = 2, SITES = true)),
-            ("coop_gemm_res", sp!(BM = 64, BN = 64, BK = 32, WGM = 2, WGN = 2, HAS_RESIDUAL = true)),
-            ("coop_gemm_cat", sp!(BM = 32, BN = 32, BK = 32, WGM = 2, WGN = 2, CONV_MODE = 1, CAT = 2)),
-            ("coop_gemm", sp!(BM = 64, BN = 64, BK = 32, WGM = 2, WGN = 2, CONV_MODE = 1, UP2X = true)),
+            ("gemm_res", sp!(base g64(), HAS_RESIDUAL = true)),
+            ("gemm_cat", sp!(base g64(), CAT = 4, CONV_MODE = 1)),
+            ("gemm_sites", sp!(base g64(), SITES = true)),
+            ("coop_gemm_sites", sp!(base cg(64, 64), SITES = true)),
+            ("coop_gemm_res", sp!(base cg(64, 64), HAS_RESIDUAL = true)),
+            ("coop_gemm_cat", sp!(base cg(32, 32), CONV_MODE = 1, CAT = 2)),
+            ("coop_gemm", sp!(base cg(64, 64), CONV_MODE = 1, UP2X = true)),
             ("ew2", sp!(KIND = 3, RANK = 8)),
             ("move", sp!(EB = 2, MODE = 1, RANK = 0)),
             ("move_vec4", sp!(MODE = 1, RANK = 0)),
@@ -505,24 +384,18 @@ mod tests {
             ("conv_split_finish_res", sp!(S = 9, HAS_RESIDUAL = true)),
             ("conv_split_finish_res", sp!(S = 4)),
             ("conv_up2x_split_finish", sp!(S = 9)),
-            ("gemm", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, HAS_RESIDUAL = true)),
-            ("gemm", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, UP2X = true, CONV_MODE = 0)),
-            (
-                "gemm",
-                sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, UP2X = true, CONV_MODE = 1, VEC_C = true),
-            ),
+            ("gemm", sp!(base g64(), HAS_RESIDUAL = true)),
+            ("gemm", sp!(base g64(), UP2X = true, CONV_MODE = 0)),
+            ("gemm", sp!(base g64(), UP2X = true, CONV_MODE = 1, VEC_C = true)),
             ("gemm_res", sp!(BM = 65536, HAS_RESIDUAL = true)),
-            ("gemm_res", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4)),
-            ("gemm_res", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, HAS_RESIDUAL = true, SPLIT = true)),
-            ("coop_gemm", sp!(BM = 64, BN = 64, BK = 32, WGM = 2, WGN = 2, HAS_RESIDUAL = true)),
-            ("coop_gemm", sp!(BM = 64, BN = 64, BK = 32, WGM = 2, WGN = 2, UP2X = true, CONV_MODE = 0)),
-            (
-                "coop_gemm",
-                sp!(BM = 64, BN = 64, BK = 32, WGM = 2, WGN = 2, UP2X = true, CONV_MODE = 1, VEC_C = true),
-            ),
+            ("gemm_res", g64()),
+            ("gemm_res", sp!(base g64(), HAS_RESIDUAL = true, SPLIT = true)),
+            ("coop_gemm", sp!(base cg(64, 64), HAS_RESIDUAL = true)),
+            ("coop_gemm", sp!(base cg(64, 64), UP2X = true, CONV_MODE = 0)),
+            ("coop_gemm", sp!(base cg(64, 64), UP2X = true, CONV_MODE = 1, VEC_C = true)),
             ("coop_gemm_res", sp!(BK = 65536, HAS_RESIDUAL = true)),
-            ("coop_gemm_res", sp!(BM = 64, BN = 64, BK = 32, WGM = 2, WGN = 2)),
-            ("coop_gemm_cat", sp!(BM = 32, BN = 32, BK = 32, WGM = 2, WGN = 2, CONV_MODE = 1, CAT = 1)),
+            ("coop_gemm_res", cg(64, 64)),
+            ("coop_gemm_cat", sp!(base cg(32, 32), CONV_MODE = 1, CAT = 1)),
             ("max_pool2d", sp!(TILED = true, KH = 8, KW = 5)),
             ("max_pool2d", sp!(TILED = true, KH = 1, KW = 3)),
             ("max_pool2d", sp!(TILED = true, KH = i(5), KW = 5)),
@@ -559,7 +432,7 @@ mod tests {
             ("bn_fused_bwd", sp!(REGS = 8, WG = 512)),
             ("gemm", sp!(BM = 65536)),
             ("gemm", sp!(TM = 0)),
-            ("gemm", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, WG_RUN = 0)),
+            ("gemm", sp!(base g64(), WG_RUN = 0)),
             ("move_vec4", sp!(MODE = 2)),
             ("move_vec4", sp!(RANK = 9)),
             ("strided_transpose", sp!(EB = 1)),
@@ -575,108 +448,24 @@ mod tests {
             ("sites_decode_iou", sp!()),
             ("sites_decode_iou", sp!(R = 33)),
             ("muon_gemm", sp!(MODE = 3)),
-            ("muon_gemm", sp!(MODE = 0, BM = 32, BN = 32, TM = 4, TN = 4, DEPTH = 32, S8 = true)),
-            ("muon_gemm", sp!(MODE = 1, BM = 32, BN = 32, TM = 4, TN = 4, DEPTH = 32, S4 = true, S8 = true)),
-            ("muon_gemm", sp!(MODE = 2, BM = 64, BN = 64, TM = 4, TN = 4, DEPTH = 16, DIAG_BIAS = true)),
+            ("muon_gemm", sp!(base mu(0, 32, 4, 32), S8 = true)),
+            ("muon_gemm", sp!(base mu(1, 32, 4, 32), S4 = true, S8 = true)),
+            ("muon_gemm", sp!(base mu(2, 64, 4, 16), DIAG_BIAS = true)),
             ("muon_gemm", sp!(MODE = 0, BM = 64, BN = 128, TM = 4, TN = 8)),
-            ("muon_gemm", sp!(MODE = 1, BM = 64, BN = 64, TM = 4, TN = 4, DEPTH = 16)),
+            ("muon_gemm", mu(1, 64, 4, 16)),
             ("muon_gemm", sp!(MODE = 2, BM = 32, BN = 32, TM = 8, TN = 8)),
             ("arg_reduce_rows", sp!(MODE = 3)),
             ("reduce_var_rows", sp!(MODE = 3)),
             ("gemm_sites", sp!(BM = 65536)),
-            ("gemm_cat", sp!(BM = 64, BN = 64, BK = 16, TM = 4, TN = 4, CAT = 5)),
+            ("gemm_cat", sp!(base g64(), CAT = 5)),
             ("coop_gemm", sp!(BK = 65536)),
-            (
-                "coop_gemm",
-                sp!(
-                    BM = 32,
-                    BN = 32,
-                    BK = 32,
-                    WGM = 2,
-                    WGN = 2,
-                    CONV_MODE = 1,
-                    DX_DIRECT_W = true,
-                    KH = 3,
-                    KW = 3
-                ),
-            ),
-            (
-                "coop_gemm",
-                sp!(
-                    BM = 32,
-                    BN = 32,
-                    BK = 32,
-                    WGM = 2,
-                    WGN = 2,
-                    CONV_MODE = 2,
-                    PHASE = true,
-                    DX_DIRECT_W = true,
-                    KH = 3,
-                    KW = 3
-                ),
-            ),
-            (
-                "coop_gemm",
-                sp!(
-                    BM = 32,
-                    BN = 32,
-                    BK = 32,
-                    WGM = 2,
-                    WGN = 2,
-                    CONV_MODE = 2,
-                    TRANS_A = true,
-                    DX_DIRECT_W = true,
-                    KH = 3,
-                    KW = 3
-                ),
-            ),
-            (
-                "coop_gemm",
-                sp!(
-                    BM = 32,
-                    BN = 32,
-                    BK = 32,
-                    WGM = 2,
-                    WGN = 2,
-                    CONV_MODE = 2,
-                    VEC_A = true,
-                    DX_DIRECT_W = true,
-                    KH = 3,
-                    KW = 3
-                ),
-            ),
-            (
-                "coop_gemm",
-                sp!(
-                    BM = 32,
-                    BN = 32,
-                    BK = 32,
-                    WGM = 2,
-                    WGN = 2,
-                    CONV_MODE = 2,
-                    DX_DIRECT_W = true,
-                    KH = 0,
-                    KW = 3
-                ),
-            ),
-            (
-                "coop_gemm",
-                sp!(BM = 32, BN = 32, BK = 32, WGM = 2, WGN = 2, CONV_MODE = 2, DX_DIRECT_W = true, KH = 3),
-            ),
-            (
-                "coop_gemm",
-                sp!(
-                    BM = 32,
-                    BN = 32,
-                    BK = 32,
-                    WGM = 2,
-                    WGN = 2,
-                    CONV_MODE = 2,
-                    DX_DIRECT_W = 1,
-                    KH = 3,
-                    KW = 3
-                ),
-            ),
+            ("coop_gemm", sp!(base cg(32, 32), CONV_MODE = 1, DX_DIRECT_W = true, KH = 3, KW = 3)),
+            ("coop_gemm", sp!(base c32_dx(), PHASE = true)),
+            ("coop_gemm", sp!(base c32_dx(), TRANS_A = true)),
+            ("coop_gemm", sp!(base c32_dx(), VEC_A = true)),
+            ("coop_gemm", sp!(base cg(32, 32), CONV_MODE = 2, DX_DIRECT_W = true, KH = 0, KW = 3)),
+            ("coop_gemm", sp!(base cg(32, 32), CONV_MODE = 2, DX_DIRECT_W = true, KH = 3)),
+            ("coop_gemm", sp!(base cg(32, 32), CONV_MODE = 2, DX_DIRECT_W = 1, KH = 3, KW = 3)),
             ("coop_gemm_sites", sp!(BK = 65536)),
             ("ew1", sp!(RANK = 9)),
             ("move", sp!(EB = 0)),

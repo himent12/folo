@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::{scalar_read_ty, scalar_x_prelude};
+use crate::kernels::{emit_binds, scalar_io};
 use crate::pipeline::{Access, KernelDef, Source, Spec};
 
 const QKV_COMMON: &str = "\
@@ -20,18 +20,6 @@ fn clamp_t(spec: &Spec) -> u32 {
     match spec.get_u32("GRP", 16) {
         8 | 16 | 32 | 256 => spec.get_u32("GRP", 16),
         _ => 16,
-    }
-}
-
-fn emit_binds(s: &mut String, reads: &[(&str, &str)], rws: &[(&str, &str)]) {
-    let mut b = 1u32;
-    for &(n, ty) in reads {
-        let _ = writeln!(s, "@group(0) @binding({b}) var<storage, read> {n}: array<{ty}>;");
-        b += 1;
-    }
-    for &(n, ty) in rws {
-        let _ = writeln!(s, "@group(0) @binding({b}) var<storage, read_write> {n}: array<{ty}>;");
-        b += 1;
     }
 }
 
@@ -84,13 +72,13 @@ fn emit_reduce2(s: &mut String, t: u32, sg: bool) {
 
 fn emit_qkv_prelude(s: &mut String, spec: &Spec, has_rope: bool, need_weights: bool, need_red: bool, t: u32) {
     let f16 = spec.is_f16();
-    s.push_str(scalar_x_prelude(f16 && spec.get_bool("X_F16")));
+    s.push_str(&scalar_io("XE", "XL", Some("XOUT"), f16 && spec.get_bool("X_F16")));
     if need_weights {
-        s.push_str(&scalar_read_ty("WQE", "WQL", f16 && spec.get_bool("WQ_F16")));
-        s.push_str(&scalar_read_ty("WKE", "WKL", f16 && spec.get_bool("WK_F16")));
+        s.push_str(&scalar_io("WQE", "WQL", None, f16 && spec.get_bool("WQ_F16")));
+        s.push_str(&scalar_io("WKE", "WKL", None, f16 && spec.get_bool("WK_F16")));
     }
     if has_rope {
-        s.push_str(&scalar_read_ty("TE", "TL", f16 && spec.get_bool("T_F16")));
+        s.push_str(&scalar_io("TE", "TL", None, f16 && spec.get_bool("T_F16")));
     }
     s.push_str(QKV_COMMON);
     if need_red {
@@ -115,7 +103,7 @@ fn gen_qkv_fwd(spec: &Spec, has_rope: bool, save_rstd: bool) -> String {
     if save_rstd {
         rws.push(("RSTD_QK", "f32"));
     }
-    emit_binds(&mut s, &reads, &rws);
+    s.push_str(&emit_binds(&reads, &rws));
 
     let _ = writeln!(
         s,
@@ -300,7 +288,7 @@ fn gen_qkv_bwd_dx(spec: &Spec, has_rope: bool) -> String {
     if has_rope {
         reads.extend([("COS_H", "TE"), ("SIN_H", "TE"), ("COS_W", "TE"), ("SIN_W", "TE")]);
     }
-    emit_binds(&mut s, &reads, &[("D_QKV", "XE")]);
+    s.push_str(&emit_binds(&reads, &[("D_QKV", "XE")]));
 
     let _ = writeln!(
         s,
@@ -443,16 +431,16 @@ fn gen_qkv_bwd_dw(spec: &Spec, has_rope: bool) -> String {
     let (need_wq, need_wk) = (spec.get_bool("NEED_WQ"), spec.get_bool("NEED_WK"));
 
     let mut s = String::with_capacity(2048);
-    s.push_str(scalar_x_prelude(x_f16));
+    s.push_str(&scalar_io("XE", "XL", Some("XOUT"), x_f16));
     if has_rope {
-        s.push_str(&scalar_read_ty("TE", "TL", t_f16));
+        s.push_str(&scalar_io("TE", "TL", None, t_f16));
     }
     s.push_str(QKV_COMMON);
     let mut reads = vec![("QKV", "XE"), ("DQ", "XE"), ("DK", "XE"), ("RSTD_QK", "f32")];
     if has_rope {
         reads.extend([("COS_H", "TE"), ("SIN_H", "TE"), ("COS_W", "TE"), ("SIN_W", "TE")]);
     }
-    emit_binds(&mut s, &reads, &[("DW_Q", "f32"), ("DW_K", "f32")]);
+    s.push_str(&emit_binds(&reads, &[("DW_Q", "f32"), ("DW_K", "f32")]));
 
     let _ = writeln!(
         s,

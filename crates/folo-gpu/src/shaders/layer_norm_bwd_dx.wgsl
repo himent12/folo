@@ -1,13 +1,5 @@
-// Backward `dx` kernel for LayerNorm (`!RMS`) and RMSNorm (`RMS`) over dense `[outer, d]` (`F32` or `F16` activations, `F32` or `F16` weight, `F32` stats).
-// `layer_norm.rs` prepends `vec_prelude` / `vec_prelude_f16`, `PW` param prelude, `CACHE_ROW`, `LANE_HELPERS`, reduction helpers, and `@compute fn main`.
-// Params: 0 = rows (`outer`), 1 = units (`d / 4` when `VEC4` else `d`), 2 = `inv_d`.
-// Bindings: 1 = X, 2 = G, 3 = W, 4 = MEAN, 5 = RSTD, 6 = DX.
-@group(0) @binding(1) var<storage, read> X: array<E>;
-@group(0) @binding(2) var<storage, read> G: array<E>;
-@group(0) @binding(3) var<storage, read> W: array<PW>;
-@group(0) @binding(4) var<storage, read> MEAN: array<f32>;
-@group(0) @binding(5) var<storage, read> RSTD: array<f32>;
-@group(0) @binding(6) var<storage, read_write> DX: array<E>;
+// Backward `dx` kernel for LayerNorm (`!RMS`), LayerNorm+AdaLN, and RMSNorm (`RMS`) over dense `[outer, d]`.
+// `layer_norm/shader.rs` prepends bindings, `load_stats`, `row_sc_base`, `apply_gw`, preludes, and `@compute fn main`.
 
 fn norm_bwd_dx_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {
     let row = wid.y * nwg.x + wid.x;
@@ -16,11 +8,13 @@ fn norm_bwd_dx_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u3
     let inv_d = pf(2u);
     let valid = row < rows;
     let base = row * units;
+    let sc_base = row_sc_base(row);
     var mean = 0.0;
     var rstd = 0.0;
     if (valid) {
-        if (!RMS) { mean = MEAN[row]; }
-        rstd = RSTD[row];
+        let st = load_stats(row);
+        mean = st.x;
+        rstd = st.y;
     }
 
     if (CACHE_ROW) {
@@ -41,29 +35,25 @@ fn norm_bwd_dx_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u3
         var s3 = 0.0;
         if (h0) {
             xh0 = norm_xh(V4(X[base + i0]), mean, rstd);
-            gw0 = V4(G[base + i0]);
-            if (HAS_W) { gw0 *= PW4(W[i0]); }
+            gw0 = apply_gw(V4(G[base + i0]), i0, sc_base);
             s2 += lane_sum(gw0 * xh0);
             if (!RMS) { s1 += lane_sum(gw0); s3 += lane_sum(xh0); }
         }
         if (h1) {
             xh1 = norm_xh(V4(X[base + i1]), mean, rstd);
-            gw1 = V4(G[base + i1]);
-            if (HAS_W) { gw1 *= PW4(W[i1]); }
+            gw1 = apply_gw(V4(G[base + i1]), i1, sc_base);
             s2 += lane_sum(gw1 * xh1);
             if (!RMS) { s1 += lane_sum(gw1); s3 += lane_sum(xh1); }
         }
         if (h2) {
             xh2 = norm_xh(V4(X[base + i2]), mean, rstd);
-            gw2 = V4(G[base + i2]);
-            if (HAS_W) { gw2 *= PW4(W[i2]); }
+            gw2 = apply_gw(V4(G[base + i2]), i2, sc_base);
             s2 += lane_sum(gw2 * xh2);
             if (!RMS) { s1 += lane_sum(gw2); s3 += lane_sum(xh2); }
         }
         if (h3) {
             xh3 = norm_xh(V4(X[base + i3]), mean, rstd);
-            gw3 = V4(G[base + i3]);
-            if (HAS_W) { gw3 *= PW4(W[i3]); }
+            gw3 = apply_gw(V4(G[base + i3]), i3, sc_base);
             s2 += lane_sum(gw3 * xh3);
             if (!RMS) { s1 += lane_sum(gw3); s3 += lane_sum(xh3); }
         }
@@ -93,8 +83,7 @@ fn norm_bwd_dx_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u3
     if (valid) {
         for (var i = lid; i < units; i += 256u) {
             let xh = norm_xh(V4(X[base + i]), mean, rstd);
-            var gw = V4(G[base + i]);
-            if (HAS_W) { gw *= PW4(W[i]); }
+            let gw = apply_gw(V4(G[base + i]), i, sc_base);
             s2 += lane_sum(gw * xh);
             if (!RMS) { s1 += lane_sum(gw); s3 += lane_sum(xh); }
         }
@@ -104,8 +93,7 @@ fn norm_bwd_dx_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u3
         if (!valid) { return; }
         for (var i = lid; i < units; i += 256u) {
             let xh = norm_xh(V4(X[base + i]), 0.0, rstd);
-            var gw = V4(G[base + i]);
-            if (HAS_W) { gw *= PW4(W[i]); }
+            let gw = apply_gw(V4(G[base + i]), i, sc_base);
             DX[base + i] = OUT(rstd * (gw - xh * c_d));
         }
     } else {
@@ -115,8 +103,7 @@ fn norm_bwd_dx_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u3
         let c1_adj = sums.x * inv_d - (sums.z * inv_d) * c2_d;
         for (var i = lid; i < units; i += 256u) {
             let xh = norm_xh(V4(X[base + i]), mean, rstd);
-            var gw = V4(G[base + i]);
-            if (HAS_W) { gw *= PW4(W[i]); }
+            let gw = apply_gw(V4(G[base + i]), i, sc_base);
             DX[base + i] = OUT(rstd * (gw - (vec4<f32>(c1_adj) + xh * c2_d)));
         }
     }

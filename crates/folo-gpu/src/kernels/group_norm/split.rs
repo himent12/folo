@@ -10,7 +10,7 @@
 //!   subgroup-capable adapters; packs `(mean, rstd_s, scale)` into `PART` so FiLM stays within 8
 //!   storage buffers).
 
-use super::{FilmBuf, GN_CACHE_MAX, GroupNormAct, split_shader};
+use super::{FilmBuf, GN_CACHE_MAX, GroupNormAct, push_film_params, spec_with_opt_f16, split_shader};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
@@ -155,24 +155,24 @@ pub(super) fn dispatch_fwd_split(
     ctx.dispatch(&k1, &[x, part.raw()], &p1, grid)?;
 
     // Pass 2: merge partials, write STATS on s==0, normalize + affine/FiLM/act.
-    let mut spec2 = Spec::new()
-        .bool("HAS_W", weight.is_some())
-        .bool("HAS_B", bias.is_some())
-        .bool("VEC4", vec4)
-        .bool("HW_VEC4", hw_vec4)
-        .f16(half)
-        .subgroups(sg);
+    let mut spec2 = spec_with_opt_f16(
+        Spec::new()
+            .bool("HAS_W", weight.is_some())
+            .bool("VEC4", vec4)
+            .bool("HW_VEC4", hw_vec4)
+            .f16(half)
+            .subgroups(sg),
+        weight,
+        bias,
+        film_scale,
+        film_shift,
+        true,
+        has_film,
+    );
     if has_film || act != GroupNormAct::None {
         spec2 = spec2.u32("ACT", act.code());
     }
-    if weight.is_some_and(|(_, dt)| dt == DType::F16) {
-        spec2 = spec2.bool("W_F16", true);
-    }
-    if bias.is_some_and(|(_, dt)| dt == DType::F16) {
-        spec2 = spec2.bool("B_F16", true);
-    }
-    let step_c = 256 / hw_or_hwu;
-    let step_s = 256 % hw_or_hwu;
+    let (step_c, step_s) = (256 / hw_or_hwu, 256 % hw_or_hwu);
     let mut p2 = Params::new()
         .uz(units)?
         .uz(splits)?
@@ -185,51 +185,16 @@ pub(super) fn dispatch_fwd_split(
         .f(eps.sqrt())
         .uz(step_c)?
         .uz(step_s)?;
-
+    let (wb, bb) = (weight.map_or(ctx.dummy(), |(b, _)| b), bias.map_or(ctx.dummy(), |(b, _)| b));
     if has_film {
-        spec2 = spec2.bool("HAS_FS", film_scale.is_some()).bool("HAS_FB", film_shift.is_some());
-        if film_scale.is_some_and(|f| f.dtype == DType::F16) {
-            spec2 = spec2.bool("FS_F16", true);
-        }
-        if film_shift.is_some_and(|f| f.dtype == DType::F16) {
-            spec2 = spec2.bool("FB_F16", true);
-        }
-        p2 = p2
-            .uz(film_scale.map_or(0, |f| f.offset))?
-            .uz(film_scale.map_or(0, |f| f.row_stride))?
-            .uz(film_shift.map_or(0, |f| f.offset))?
-            .uz(film_shift.map_or(0, |f| f.row_stride))?;
+        p2 = push_film_params(p2, film_scale, film_shift)?;
         let k2 = ctx.kernel(&GN_FILM_APPLY_SPLIT, spec2)?;
-        ctx.dispatch(
-            &k2,
-            &[
-                x,
-                weight.map_or(ctx.dummy(), |(b, _)| b),
-                bias.map_or(ctx.dummy(), |(b, _)| b),
-                film_scale.map_or(ctx.dummy(), |f| f.buf),
-                film_shift.map_or(ctx.dummy(), |f| f.buf),
-                part.raw(),
-                y,
-                stats,
-            ],
-            &p2,
-            grid,
-        )
+        let (fsb, fbb) =
+            (film_scale.map_or(ctx.dummy(), |f| f.buf), film_shift.map_or(ctx.dummy(), |f| f.buf));
+        ctx.dispatch(&k2, &[x, wb, bb, fsb, fbb, part.raw(), y, stats], &p2, grid)
     } else {
         let k2 = ctx.kernel(&GN_APPLY_SPLIT, spec2)?;
-        ctx.dispatch(
-            &k2,
-            &[
-                x,
-                weight.map_or(ctx.dummy(), |(b, _)| b),
-                bias.map_or(ctx.dummy(), |(b, _)| b),
-                part.raw(),
-                y,
-                stats,
-            ],
-            &p2,
-            grid,
-        )
+        ctx.dispatch(&k2, &[x, wb, bb, part.raw(), y, stats], &p2, grid)
     }
 }
 
@@ -273,18 +238,25 @@ pub(super) fn dispatch_bwd_dx_split(
     let part = ctx.alloc(DType::F32.bytes(part_elems))?;
     let grid = [splits as u32, ng as u32, 1];
 
-    let step_c = 256 / hw_or_hwu;
-    let step_s = 256 % hw_or_hwu;
-    let mut spec = Spec::new()
-        .bool("HAS_W", weight.is_some())
-        .bool("VEC4", vec4)
-        .bool("HW_VEC4", hw_vec4)
-        .f16(half)
-        .subgroups(sg);
-    if weight.is_some_and(|(_, dt)| dt == DType::F16) {
-        spec = spec.bool("W_F16", true);
+    let (step_c, step_s) = (256 / hw_or_hwu, 256 % hw_or_hwu);
+    let need_b = has_film || act != GroupNormAct::None;
+    let mut spec = spec_with_opt_f16(
+        Spec::new()
+            .bool("HAS_W", weight.is_some())
+            .bool("VEC4", vec4)
+            .bool("HW_VEC4", hw_vec4)
+            .f16(half)
+            .subgroups(sg),
+        weight,
+        bias,
+        film_scale,
+        film_shift,
+        need_b,
+        has_film,
+    );
+    if need_b {
+        spec = spec.u32("ACT", act.code());
     }
-
     let mut p1 = Params::new()
         .uz(units)?
         .uz(splits)?
@@ -304,42 +276,17 @@ pub(super) fn dispatch_bwd_dx_split(
         .f((1.0 / m as f64) as f32)
         .uz(step_c)?
         .uz(step_s)?;
-
-    let w_buf = weight.map_or(ctx.dummy(), |(b, _)| b);
-    let b_buf = bias.map_or(ctx.dummy(), |(b, _)| b);
-
+    let (w_buf, b_buf) = (weight.map_or(ctx.dummy(), |(b, _)| b), bias.map_or(ctx.dummy(), |(b, _)| b));
     if has_film {
-        spec = spec
-            .u32("ACT", act.code())
-            .bool("HAS_B", bias.is_some())
-            .bool("HAS_FS", film_scale.is_some())
-            .bool("HAS_FB", film_shift.is_some());
-        if bias.is_some_and(|(_, dt)| dt == DType::F16) {
-            spec = spec.bool("B_F16", true);
-        }
-        if film_scale.is_some_and(|f| f.dtype == DType::F16) {
-            spec = spec.bool("FS_F16", true);
-        }
-        if film_shift.is_some_and(|f| f.dtype == DType::F16) {
-            spec = spec.bool("FB_F16", true);
-        }
-        let fs_off = film_scale.map_or(0, |f| f.offset);
-        let fs_st = film_scale.map_or(0, |f| f.row_stride);
-        let fb_off = film_shift.map_or(0, |f| f.offset);
-        let fb_st = film_shift.map_or(0, |f| f.row_stride);
-        p1 = p1.uz(fs_off)?.uz(fs_st)?.uz(fb_off)?.uz(fb_st)?;
-        p2 = p2.uz(fs_off)?.uz(fs_st)?.uz(fb_off)?.uz(fb_st)?;
-        let fs_buf = film_scale.map_or(ctx.dummy(), |f| f.buf);
-        let fb_buf = film_shift.map_or(ctx.dummy(), |f| f.buf);
+        p1 = push_film_params(p1, film_scale, film_shift)?;
+        p2 = push_film_params(p2, film_scale, film_shift)?;
+        let (fs_buf, fb_buf) =
+            (film_scale.map_or(ctx.dummy(), |f| f.buf), film_shift.map_or(ctx.dummy(), |f| f.buf));
         let k1 = ctx.kernel(&GN_FILM_BWD_DX_PART, spec.clone())?;
         ctx.dispatch(&k1, &[x, grad, w_buf, b_buf, fs_buf, fb_buf, stats, part.raw()], &p1, grid)?;
         let k2 = ctx.kernel(&GN_FILM_BWD_DX_APPLY, spec)?;
         ctx.dispatch(&k2, &[x, grad, w_buf, b_buf, fs_buf, fb_buf, part.raw(), dx_buf], &p2, grid)
     } else if act != GroupNormAct::None {
-        spec = spec.u32("ACT", act.code()).bool("HAS_B", bias.is_some());
-        if bias.is_some_and(|(_, dt)| dt == DType::F16) {
-            spec = spec.bool("B_F16", true);
-        }
         let k1 = ctx.kernel(&GN_ACT_BWD_DX_PART, spec.clone())?;
         ctx.dispatch(&k1, &[x, grad, w_buf, b_buf, stats, part.raw()], &p1, grid)?;
         let k2 = ctx.kernel(&GN_ACT_BWD_DX_APPLY, spec)?;

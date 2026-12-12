@@ -16,73 +16,9 @@ use super::{BACKEND_NAME, GpuBackend, core_err};
 use crate::error::GpuError;
 use crate::kernels::ew::EwOp;
 use crate::kernels::reduce::{self, ReduceOp as GpuReduce};
-use crate::kernels::strided::{self, Indices};
+use crate::kernels::strided;
 use crate::kernels::{conv, layout, optim, pool_grad, pooling};
 use crate::profile;
-
-impl GpuBackend {
-    fn via_f32(&self, x: View<'_>, f: impl FnOnce(View<'_>) -> Result<Storage>) -> Result<Storage> {
-        if x.storage.dtype() != CoreDType::F16 {
-            return f(x);
-        }
-        let tmp = self.cast(x, CoreDType::F32)?;
-        let out = f(View::new(&tmp, &Layout::contiguous(x.shape().clone())))?;
-        let whole = Layout::contiguous(Shape::new(&[out.len()]));
-        self.cast(View::new(&out, &whole), CoreDType::F16)
-    }
-
-    fn run_scatter(
-        &self,
-        op: &'static str,
-        x: View<'_>,
-        dim: usize,
-        idx: View<'_>,
-        src: View<'_>,
-        di: Option<usize>,
-    ) -> Result<Storage> {
-        let dims = split3(x.shape().dims(), dim);
-        let out = self.copy_strided(x)?;
-        let ((id, i64), sd) = (self.indices(&idx, op)?, self.dense(&src)?);
-        let (ix, ob) = (Indices { buf: id.raw(), i64, len: idx.layout.numel() }, self.storage_buf(&out)?);
-        match di {
-            None => strided::index_add(&self.ctx, ob, dims, ix, sd.raw()).core()?,
-            Some(di) => strided::scatter_add(&self.ctx, ob, dims, ix, di, sd.raw()).core()?,
-        }
-        Ok(out)
-    }
-
-    fn run_gather(
-        &self,
-        op: &'static str,
-        x: View<'_>,
-        dim: usize,
-        idx: View<'_>,
-        di: Option<usize>,
-    ) -> Result<Storage> {
-        let (dtype, dims, l) = (x.storage.dtype(), split3(x.shape().dims(), dim), idx.layout.numel());
-        let len = if di.is_some() { l } else { dims.0 * l * dims.2 };
-        self.alloc_wrap(dtype, len, |out| {
-            let ((id, i64), xd) = (self.indices(&idx, op)?, self.dense(&x)?);
-            let ix = Indices { buf: id.raw(), i64, len: l };
-            match di {
-                None => strided::index_select(&self.ctx, elem(dtype), xd.raw(), dims, ix, out).core(),
-                Some(di) => strided::gather(&self.ctx, elem(dtype), xd.raw(), dims, ix, di, out).core(),
-            }
-        })
-    }
-
-    fn pool_setup(
-        &self,
-        x: &View<'_>,
-        p: &Pool2dParams,
-    ) -> Result<((usize, usize, usize), pool_grad::Pool2d, usize)> {
-        let (n, c, h, w) = nchw(x.shape());
-        let win = pool2d(p);
-        let (oh, ow) = win.output(h, w).core()?;
-        let len = crate::kernels::prod(&[n, c, oh, ow]).core()?;
-        Ok(((n * c, h, w), win, len))
-    }
-}
 
 impl Backend for GpuBackend {
     fn name(&self) -> &'static str {
@@ -314,7 +250,7 @@ impl Backend for GpuBackend {
         b: Option<View<'_>>,
         eps: f32,
     ) -> Result<(Storage, Storage)> {
-        self.run_group_norm_fwd(x, num_groups, w, b, eps)
+        self.run_group_norm_fwd_impl("group_norm", x, num_groups, w, b, None, None, eps, NormAct::None)
     }
     fn group_norm_backward(
         &self,
@@ -327,7 +263,20 @@ impl Backend for GpuBackend {
         need_w: bool,
         need_b: bool,
     ) -> Result<(Option<Storage>, Option<Storage>, Option<Storage>)> {
-        self.run_group_norm_bwd(x, grad, num_groups, w, stats, need_x, need_w, need_b)
+        let [dx, dw, db, _, _] = self.run_group_norm_bwd_impl(
+            "group_norm_backward",
+            x,
+            grad,
+            num_groups,
+            w,
+            None,
+            None,
+            None,
+            stats,
+            NormAct::None,
+            [need_x, need_w, need_b, false, false],
+        )?;
+        Ok((dx, dw, db))
     }
     fn group_norm_film_act(
         &self,
@@ -340,7 +289,7 @@ impl Backend for GpuBackend {
         eps: f32,
         act: NormAct,
     ) -> Result<(Storage, Storage)> {
-        self.run_group_norm_film_act_fwd(x, num_groups, w, b, fs, fb, eps, act)
+        self.run_group_norm_fwd_impl("group_norm_film_act", x, num_groups, w, b, fs, fb, eps, act)
     }
     fn group_norm_film_act_backward(
         &self,
@@ -355,7 +304,19 @@ impl Backend for GpuBackend {
         act: NormAct,
         need: [bool; 5],
     ) -> Result<[Option<Storage>; 5]> {
-        self.run_group_norm_film_act_bwd(x, grad, num_groups, w, b, fs, fb, stats, act, need)
+        self.run_group_norm_bwd_impl(
+            "group_norm_film_act_backward",
+            x,
+            grad,
+            num_groups,
+            w,
+            b,
+            fs,
+            fb,
+            stats,
+            act,
+            need,
+        )
     }
     fn layer_norm_adaln(
         &self,

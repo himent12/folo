@@ -61,6 +61,79 @@ pub(super) fn cpu_f32(t: &Tensor) -> Tensor {
     if t.dtype() == DType::F16 { t.to_dtype(DType::F32).unwrap() } else { t.clone() }
 }
 
+pub(super) fn to_dev(t: &Tensor, dev: Device, dt: DType) -> Tensor {
+    let g = t.to_device(dev).unwrap();
+    if g.dtype() == dt { g } else { g.to_dtype(dt).unwrap() }
+}
+
+pub(super) fn lift(t: &Tensor, dev: Device, dt: DType) -> Tensor {
+    to_dev(t, dev, dt).detach().requires_grad_()
+}
+
+#[track_caller]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_selective_grads<F>(
+    dev: Device,
+    inputs: &[Tensor],
+    need: &[bool],
+    go: &Tensor,
+    atol: f32,
+    rtol: f32,
+    what: &str,
+    f: F,
+) where
+    F: Fn(&[Tensor]) -> Result<Tensor>,
+{
+    let run = |d: Device| {
+        let ts: Vec<Tensor> = inputs
+            .iter()
+            .zip(need)
+            .map(|(t, &req)| {
+                let x = t.to_device(d).unwrap().detach();
+                if req { x.requires_grad_() } else { x }
+            })
+            .collect();
+        let gr = f(&ts).unwrap().backward_with(&go.to_device(d).unwrap()).unwrap();
+        ts.iter()
+            .zip(need)
+            .map(|(t, &req)| {
+                if req {
+                    Some(gr.get(t).unwrap().clone())
+                } else {
+                    assert!(gr.get(t).is_none(), "{what}: unexpected grad");
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    for (i, (g, c)) in run(dev).iter().zip(&run(Device::Cpu)).enumerate() {
+        if let (Some(g), Some(c)) = (g, c) {
+            assert_close_t(g, c, atol, rtol, &format!("{what} idx={i}"));
+        }
+    }
+}
+
+#[track_caller]
+pub(super) fn check_plans_replay_many<F>(key: u64, ins: &[&Tensor], ext: &[&Tensor], f: F, what: &str)
+where
+    F: Fn(&[&Tensor]) -> Result<Vec<Tensor>>,
+{
+    let _ng = folo_core::no_grad();
+    let plans = crate::ForwardPlans::with_enabled(true);
+    let mut outs = Vec::new();
+    for _ in 0..4 {
+        let res = plans.run_many(&[key], ins, &|v| ext.iter().for_each(|t| v(t)), &f).unwrap();
+        outs.push(res.iter().map(|t| t.to_vec::<f32>().unwrap()).collect::<Vec<_>>());
+    }
+    assert!(
+        plans.replays() >= 2 && plans.refusal().is_none(),
+        "{what}: replays={} refusal={:?}",
+        plans.replays(),
+        plans.refusal()
+    );
+    assert_eq!(outs[0], outs[3], "{what}: ForwardPlans replay must be bit-identical");
+}
+
 pub(super) fn trace_ops<R>(ctx: &crate::GpuContext, f: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
     ctx.trace_begin();
     let r = f();

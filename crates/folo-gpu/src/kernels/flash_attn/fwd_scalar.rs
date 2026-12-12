@@ -295,7 +295,7 @@ fn gen_fwd_gen(spec: &Spec, save_lse: bool) -> String {
     let max_u = (GEN_MAX_HD / 64) as u32;
 
     let mut s = String::with_capacity(2048);
-    s.push_str(scalar_x_prelude(x_f16));
+    s.push_str(&scalar_x_prelude(x_f16));
     s.push_str(WGSL_FLASH_HELPERS);
     let _ = writeln!(
         s,

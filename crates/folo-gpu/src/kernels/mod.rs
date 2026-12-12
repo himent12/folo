@@ -70,9 +70,11 @@ pub mod swiglu;
 pub mod vision;
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 use crate::DType;
+use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::pipeline::{KernelDef, Spec};
 
@@ -330,6 +332,103 @@ pub(crate) fn shape_numel(shape: &[usize]) -> Result<usize> {
 
 fn overflow(dims: &[usize]) -> GpuError {
     GpuError::Limit(format!("size {dims:?} overflows"))
+}
+
+/// Emits `@group(0) @binding(1..)` storage buffer declarations for read-only and read-write bindings.
+pub(crate) fn emit_binds(reads: &[(&str, &str)], rws: &[(&str, &str)]) -> String {
+    let mut s = String::new();
+    let mut b = 1u32;
+    for &(name, ty) in reads {
+        let _ = writeln!(s, "@group(0) @binding({b}) var<storage, read> {name}: array<{ty}>;");
+        b += 1;
+    }
+    for &(name, ty) in rws {
+        let _ = writeln!(s, "@group(0) @binding({b}) var<storage, read_write> {name}: array<{ty}>;");
+        b += 1;
+    }
+    s
+}
+
+/// Emits scalar `f32`/`f16` type alias, load-to-`f32` helper, and optional IEEE-754 RNE bitcast-safe store helper.
+pub(crate) fn scalar_io(alias: &str, load: &str, store: Option<&str>, f16: bool) -> String {
+    let mut s = if f16 {
+        format!("alias {alias} = f16;\nfn {load}(x: {alias}) -> f32 {{ return f32(x); }}\n")
+    } else {
+        format!("alias {alias} = f32;\nfn {load}(x: {alias}) -> f32 {{ return x; }}\n")
+    };
+    if let Some(st) = store {
+        if f16 {
+            let _ = write!(
+                s,
+                "fn {st}(x: f32) -> {alias} {{\n\
+                 \x20 let b = bitcast<u32>(x); let a = b & 0x7fffffffu;\n\
+                 \x20 let inf = bitcast<f32>((b & 0x80000000u) | 0x7f800000u);\n\
+                 \x20 let fin = clamp(x, -65504.0, 65504.0);\n\
+                 \x20 return f16(select(select(fin, inf, a >= 0x477ff000u), x, a > 0x7f800000u));\n\
+                 }}\n"
+            );
+        } else {
+            let _ = writeln!(s, "fn {st}(x: f32) -> {alias} {{ return x; }}");
+        }
+    }
+    s
+}
+
+/// Emits a 256-thread workgroup sum reduction over one or more `(acc_var, sh_var)` pairs using 32-wide
+/// subgroups when `sg` is true or a portable shared-memory tree otherwise, then runs `on_zero(vals)` on
+/// `lid == 0u` (plus optional `guard`, e.g. `"valid"`).
+pub(crate) fn wg256_reduce_sums(
+    sg: bool,
+    items: &[(&str, &str)],
+    guard: Option<&str>,
+    on_zero: impl FnOnce(&[String]) -> String,
+) -> String {
+    let mut r = String::new();
+    let cond = match guard {
+        Some(g) => format!("lid == 0u && {g}"),
+        None => "lid == 0u".into(),
+    };
+    let vals: Vec<String> = if sg {
+        for (i, &(acc, _)) in items.iter().enumerate() {
+            let _ = writeln!(r, "    let _r{i} = subgroupAdd({acc});");
+        }
+        r.push_str("    let _sg = min(sgid, 7u);\n    if (lane == 0u) {\n");
+        for (i, &(_, sh)) in items.iter().enumerate() {
+            let _ = writeln!(r, "        {sh}[_sg] = _r{i};");
+        }
+        r.push_str("    }\n    workgroupBarrier();\n");
+        items
+            .iter()
+            .map(|&(_, sh)| {
+                format!("(({sh}[0] + {sh}[1]) + ({sh}[2] + {sh}[3])) + (({sh}[4] + {sh}[5]) + ({sh}[6] + {sh}[7]))")
+            })
+            .collect()
+    } else {
+        for &(acc, sh) in items {
+            let _ = writeln!(r, "    {sh}[lid] = {acc};");
+        }
+        r.push_str(
+            "    workgroupBarrier();\n    for (var step = 128u; step > 0u; step >>= 1u) {\n        if (lid < step) {\n",
+        );
+        for &(_, sh) in items {
+            let _ = writeln!(r, "            {sh}[lid] += {sh}[lid + step];");
+        }
+        r.push_str("        }\n        workgroupBarrier();\n    }\n");
+        items.iter().map(|&(_, sh)| format!("{sh}[0]")).collect()
+    };
+    let _ = write!(r, "    if ({cond}) {{\n{}    }}\n", on_zero(&vals));
+    r
+}
+
+/// Fails unless `ctx` supports at least `need` storage buffer bindings per compute stage.
+pub(crate) fn check_storage_slots(ctx: &GpuContext, need: u32, op: &'static str) -> Result<()> {
+    if ctx.caps().max_storage_buffers < need {
+        return Err(GpuError::Limit(format!(
+            "{op}: requires {need} storage buffers, adapter supports {}",
+            ctx.caps().max_storage_buffers
+        )));
+    }
+    Ok(())
 }
 
 /// Fails unless `buf` holds at least `elems` elements of `dtype`.

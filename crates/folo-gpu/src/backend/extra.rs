@@ -22,6 +22,16 @@ enum RopeTab<'a> {
     Dense(Dense<'a>),
 }
 
+struct PreparedRope<'a> {
+    ch: RopeTab<'a>,
+    sh: RopeTab<'a>,
+    cw: RopeTab<'a>,
+    sw: RopeTab<'a>,
+    gh: usize,
+    gw: usize,
+    dt: CoreDType,
+}
+
 impl GpuBackend {
     fn rope_tab<'a>(&self, v: &View<'a>, table_dt: CoreDType) -> Result<RopeTab<'a>> {
         if v.storage.dtype() == table_dt {
@@ -36,6 +46,54 @@ impl GpuBackend {
             RopeTab::Cast(st) => self.storage_buf(st),
             RopeTab::Dense(d) => Ok(d.raw()),
         }
+    }
+
+    fn prepare_rope<'a>(
+        &self,
+        rope: &Option<folo_core::backend::Rope2dViews<'a>>,
+        r_dt: Option<CoreDType>,
+    ) -> Result<Option<PreparedRope<'a>>> {
+        let (Some(r), Some(dt)) = (rope, r_dt) else { return Ok(None) };
+        Ok(Some(PreparedRope {
+            ch: self.rope_tab(&r.cos_h, dt)?,
+            sh: self.rope_tab(&r.sin_h, dt)?,
+            cw: self.rope_tab(&r.cos_w, dt)?,
+            sw: self.rope_tab(&r.sin_w, dt)?,
+            gh: r.grid_h,
+            gw: r.grid_w,
+            dt,
+        }))
+    }
+
+    fn rope_bufs<'a>(&self, prep: &'a Option<PreparedRope<'a>>) -> Result<Option<Rope2dBufs<'a>>> {
+        let Some(p) = prep else { return Ok(None) };
+        Ok(Some(Rope2dBufs {
+            cos_h: self.rope_tab_buf(&p.ch)?,
+            sin_h: self.rope_tab_buf(&p.sh)?,
+            cos_w: self.rope_tab_buf(&p.cw)?,
+            sin_w: self.rope_tab_buf(&p.sw)?,
+            grid_h: p.gh,
+            grid_w: p.gw,
+            dtype: kdt(p.dt),
+        }))
+    }
+
+    fn check_view_dt_shape(
+        &self,
+        v: &View<'_>,
+        dt: CoreDType,
+        dims: &[usize],
+        op: &'static str,
+    ) -> Result<()> {
+        self.buf(v)?;
+        self.check_fits(v, op)?;
+        if v.storage.dtype() != dt {
+            return Err(Error::DTypeMismatch { op, expected: dt, got: v.storage.dtype() });
+        }
+        if v.shape().dims() != dims {
+            return Err(Error::ShapeMismatch { op, lhs: Shape::new(dims), rhs: v.shape().clone() });
+        }
+        Ok(())
     }
 
     pub(super) fn run_reduce_as(
@@ -486,30 +544,8 @@ impl GpuBackend {
             let qkv_d = self.dense(&qkv)?;
             let wq_d = p.w_q.as_ref().map(|v| self.dense(v)).transpose()?;
             let wk_d = p.w_k.as_ref().map(|v| self.dense(v)).transpose()?;
-            let rope_tabs = match (&p.rope2d, r_dt) {
-                (Some(r), Some(dt)) => Some((
-                    self.rope_tab(&r.cos_h, dt)?,
-                    self.rope_tab(&r.sin_h, dt)?,
-                    self.rope_tab(&r.cos_w, dt)?,
-                    self.rope_tab(&r.sin_w, dt)?,
-                    r.grid_h,
-                    r.grid_w,
-                    dt,
-                )),
-                _ => None,
-            };
-            let rope_arg = match &rope_tabs {
-                Some((ch, sh, cw, sw, gh, gw, dt)) => Some(Rope2dBufs {
-                    cos_h: self.rope_tab_buf(ch)?,
-                    sin_h: self.rope_tab_buf(sh)?,
-                    cos_w: self.rope_tab_buf(cw)?,
-                    sin_w: self.rope_tab_buf(sw)?,
-                    grid_h: *gh,
-                    grid_w: *gw,
-                    dtype: kdt(*dt),
-                }),
-                None => None,
-            };
+            let rope_tabs = self.prepare_rope(&p.rope2d, r_dt)?;
+            let rope_arg = self.rope_bufs(&rope_tabs)?;
             rope::qkv_qk_norm_rope2d_fwd(
                 &self.ctx,
                 qkv_d.raw(),
@@ -556,32 +592,13 @@ impl GpuBackend {
         let x_dt = qkv.storage.dtype();
         let exp_g = [cfg.b, cfg.heads, cfg.n, cfg.head_dim];
         for g in [dq, dk, dv].into_iter().flatten() {
-            self.buf(&g)?;
-            self.check_fits(&g, OP)?;
-            if g.storage.dtype() != x_dt {
-                return Err(Error::DTypeMismatch { op: OP, expected: x_dt, got: g.storage.dtype() });
-            }
-            if g.shape().dims() != exp_g {
-                return Err(Error::ShapeMismatch { op: OP, lhs: Shape::new(&exp_g), rhs: g.shape().clone() });
-            }
+            self.check_view_dt_shape(&g, x_dt, &exp_g, OP)?;
         }
         if cfg.qk_norm && rstd_qk.is_none() {
             return Err(Error::InvalidArgument { op: OP, msg: "missing rstd_qk".into() });
         }
         if let Some(r) = &rstd_qk {
-            self.buf(r)?;
-            self.check_fits(r, OP)?;
-            if r.storage.dtype() != CoreDType::F32 {
-                return Err(Error::DTypeMismatch {
-                    op: OP,
-                    expected: CoreDType::F32,
-                    got: r.storage.dtype(),
-                });
-            }
-            let exp_r = [2, cfg.b, cfg.heads, cfg.n];
-            if r.shape().dims() != exp_r {
-                return Err(Error::ShapeMismatch { op: OP, lhs: Shape::new(&exp_r), rhs: r.shape().clone() });
-            }
+            self.check_view_dt_shape(r, CoreDType::F32, &[2, cfg.b, cfg.heads, cfg.n], OP)?;
         }
         let qkv_elems = qkv.layout.numel();
         let dqkv_buf = need[0].then(|| self.alloc(x_dt, qkv_elems)).transpose()?;
@@ -599,30 +616,8 @@ impl GpuBackend {
             let r_d = rstd_qk.as_ref().map(|v| self.dense(v)).transpose()?;
             let wq_d = p.w_q.as_ref().map(|v| self.dense(v)).transpose()?;
             let wk_d = p.w_k.as_ref().map(|v| self.dense(v)).transpose()?;
-            let rope_tabs = match (&p.rope2d, r_dt) {
-                (Some(r), Some(dt)) => Some((
-                    self.rope_tab(&r.cos_h, dt)?,
-                    self.rope_tab(&r.sin_h, dt)?,
-                    self.rope_tab(&r.cos_w, dt)?,
-                    self.rope_tab(&r.sin_w, dt)?,
-                    r.grid_h,
-                    r.grid_w,
-                    dt,
-                )),
-                _ => None,
-            };
-            let rope_arg = match &rope_tabs {
-                Some((ch, sh, cw, sw, gh, gw, dt)) => Some(Rope2dBufs {
-                    cos_h: self.rope_tab_buf(ch)?,
-                    sin_h: self.rope_tab_buf(sh)?,
-                    cos_w: self.rope_tab_buf(cw)?,
-                    sin_w: self.rope_tab_buf(sw)?,
-                    grid_h: *gh,
-                    grid_w: *gw,
-                    dtype: kdt(*dt),
-                }),
-                None => None,
-            };
+            let rope_tabs = self.prepare_rope(&p.rope2d, r_dt)?;
+            let rope_arg = self.rope_bufs(&rope_tabs)?;
             rope::qkv_qk_norm_rope2d_bwd(
                 &self.ctx,
                 qkv_d.raw(),
@@ -791,34 +786,14 @@ impl GpuBackend {
             return Err(Error::NotSupported { op: OP, backend: BACKEND_NAME });
         }
         let (cfg, dt) = self.flash_attn_cfg(&q, &k, &v, p, OP)?;
-        for view in [&o, &grad, &lse] {
-            self.buf(view)?;
-            self.check_fits(view, OP)?;
-        }
-        if o.storage.dtype() != dt {
-            return Err(Error::DTypeMismatch { op: OP, expected: dt, got: o.storage.dtype() });
-        }
-        if grad.storage.dtype() != dt {
-            return Err(Error::DTypeMismatch { op: OP, expected: dt, got: grad.storage.dtype() });
-        }
-        if lse.storage.dtype() != CoreDType::F32 {
-            return Err(Error::DTypeMismatch { op: OP, expected: CoreDType::F32, got: lse.storage.dtype() });
-        }
         let exp_o = if cfg.out_bnhd {
             [cfg.b, cfg.n_q, cfg.heads, cfg.head_dim]
         } else {
             [cfg.b, cfg.heads, cfg.n_q, cfg.head_dim]
         };
-        if o.shape().dims() != exp_o {
-            return Err(Error::ShapeMismatch { op: OP, lhs: Shape::new(&exp_o), rhs: o.shape().clone() });
-        }
-        if grad.shape().dims() != exp_o {
-            return Err(Error::ShapeMismatch { op: OP, lhs: Shape::new(&exp_o), rhs: grad.shape().clone() });
-        }
-        let exp_lse = [cfg.b, cfg.heads, cfg.n_q];
-        if lse.shape().dims() != exp_lse {
-            return Err(Error::ShapeMismatch { op: OP, lhs: Shape::new(&exp_lse), rhs: lse.shape().clone() });
-        }
+        self.check_view_dt_shape(&o, dt, &exp_o, OP)?;
+        self.check_view_dt_shape(&grad, dt, &exp_o, OP)?;
+        self.check_view_dt_shape(&lse, CoreDType::F32, &[cfg.b, cfg.heads, cfg.n_q], OP)?;
         let q_elems = q.layout.numel();
         let kv_elems = k.layout.numel();
         let _p = profile::scope(|| {

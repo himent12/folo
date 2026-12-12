@@ -106,7 +106,7 @@ fn gen_fwd_coop(spec: &Spec, save_lse: bool) -> String {
     );
 
     let mut s = String::with_capacity(6144);
-    s.push_str(scalar_x_prelude(true));
+    s.push_str(&scalar_x_prelude(true));
     s.push_str(WGSL_FLASH_HELPERS);
     let _ = writeln!(
         s,

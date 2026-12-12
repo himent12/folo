@@ -20,7 +20,7 @@ mod fwd_scalar;
 pub use bwd::flash_attn_backward;
 
 use super::layer_norm::{check_storage_buf, check_u32_span};
-use super::{prod, strided};
+use super::{check_storage_slots, prod, scalar_io, strided};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
@@ -90,18 +90,8 @@ pub(crate) static DEFS: &[&KernelDef] = &[
     bwd_scalar::DEFS[3],
 ];
 
-pub(super) fn scalar_x_prelude(f16: bool) -> &'static str {
-    if f16 {
-        "alias XE = f16;\nfn XL(x: XE) -> f32 { return f32(x); }\n\
-         fn XOUT(x: f32) -> XE {\n\
-           let b = bitcast<u32>(x); let a = b & 0x7fffffffu;\n\
-           let inf = bitcast<f32>((b & 0x80000000u) | 0x7f800000u);\n\
-           let fin = clamp(x, -65504.0, 65504.0);\n\
-           return f16(select(select(fin, inf, a >= 0x477ff000u), x, a > 0x7f800000u));\n\
-         }\n"
-    } else {
-        "alias XE = f32;\nfn XL(x: XE) -> f32 { return x; }\nfn XOUT(x: f32) -> XE { return x; }\n"
-    }
+pub(super) fn scalar_x_prelude(f16: bool) -> String {
+    scalar_io("XE", "XL", Some("XOUT"), f16)
 }
 
 pub(super) fn vec4_x_prelude(f16: bool) -> &'static str {
@@ -176,13 +166,7 @@ pub fn flash_attn_forward(
     cfg: FlashAttnConfig,
 ) -> Result<()> {
     let op = "flash_attn_fwd";
-    let need = if lse.is_some() { 5 } else { 4 };
-    if (ctx.caps().max_storage_buffers as usize) < need {
-        return Err(GpuError::Limit(format!(
-            "{op}: requires {need} storage buffers, adapter supports {}",
-            ctx.caps().max_storage_buffers
-        )));
-    }
+    check_storage_slots(ctx, if lse.is_some() { 5 } else { 4 }, op)?;
     let (cfg, q_elems, kv_elems) = validate_common(ctx, cfg, op)?;
     let lse_elems = prod(&[cfg.b, cfg.heads, cfg.n_q])?;
     check_storage_buf(q, q_elems, cfg.dtype, op)?;

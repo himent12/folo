@@ -211,7 +211,7 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
     );
 
     let mut s = String::with_capacity(6144);
-    s.push_str(scalar_x_prelude(true));
+    s.push_str(&scalar_x_prelude(true));
     s.push_str(WGSL_FLASH_HELPERS);
     let _ = writeln!(
         s,
@@ -344,7 +344,7 @@ fn gen_bwd_dkv_coop(spec: &Spec) -> String {
     );
 
     let mut s = String::with_capacity(6144);
-    s.push_str(scalar_x_prelude(true));
+    s.push_str(&scalar_x_prelude(true));
     s.push_str(WGSL_FLASH_HELPERS);
     let _ = writeln!(
         s,

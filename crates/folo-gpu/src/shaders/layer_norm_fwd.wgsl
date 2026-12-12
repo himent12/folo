@@ -1,20 +1,5 @@
-// Forward LayerNorm (`!RMS`) / RMSNorm (`RMS`) over dense `[outer, d]` (`F32` or `F16` activations, `F32` or `F16` params, `F32` stats).
-// `layer_norm.rs` prepends `vec_prelude` / `vec_prelude_f16`, `PW`/`PB` param preludes, `CACHE_ROW`, `LANE_HELPERS`, reduction helpers, and `@compute fn main`.
-// Params: 0 = rows (`outer`), 1 = units (`d / 4` when `VEC4` else `d`), 2 = `inv_d`, 3 = `eps`, 4 = `sqrt(eps)`.
-// Bindings: 1 = X, 2 = W, 3 = B, 4 = Y, 5 = MEAN (LayerNorm; scratch for RMS), 6 = RSTD.
-@group(0) @binding(1) var<storage, read> X: array<E>;
-@group(0) @binding(2) var<storage, read> W: array<PW>;
-@group(0) @binding(3) var<storage, read> B: array<PB>;
-@group(0) @binding(4) var<storage, read_write> Y: array<E>;
-@group(0) @binding(5) var<storage, read_write> MEAN: array<f32>;
-@group(0) @binding(6) var<storage, read_write> RSTD: array<f32>;
-
-fn apply_affine(xh: vec4<f32>, idx: u32) -> E {
-    var v = xh;
-    if (HAS_W) { v *= PW4(W[idx]); }
-    if (HAS_B) { v += PB4(B[idx]); }
-    return OUT(v);
-}
+// Forward LayerNorm (`!RMS`), LayerNorm+AdaLN, and RMSNorm (`RMS`) over dense `[outer, d]`.
+// `layer_norm/shader.rs` prepends bindings, `apply_out`, `row_bases`, `write_stats`, preludes, and `@compute fn main`.
 
 fn norm_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {
     let row = wid.y * nwg.x + wid.x;
@@ -25,6 +10,9 @@ fn norm_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) 
     let eps_sqrt = pf(4u);
     let valid = row < rows;
     let base = row * units;
+    let rb = row_bases(row);
+    let sc_base = rb.x;
+    let sh_base = rb.y;
 
     if (CACHE_ROW) {
         var v0 = vec4<f32>(0.0);
@@ -101,22 +89,19 @@ fn norm_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) 
             rstd = ldexp(inv_rms_s * inv_adj, shift_s);
         }
         if (!valid) { return; }
-        if (lid == 0u) {
-            if (!RMS) { MEAN[row] = mean; }
-            RSTD[row] = rstd;
-        }
+        if (lid == 0u) { write_stats(row, mean, rstd); }
         if (need_scale) {
             let sv = vec4<i32>(shift_s);
             let ms_s = select(vec4<f32>(ldexp(mean, shift_s)), vec4<f32>(0.0), RMS);
-            if (h0) { Y[base + i0] = apply_affine(((ldexp(v0, sv) - ms_s) * inv_adj) * inv_rms_s, i0); }
-            if (h1) { Y[base + i1] = apply_affine(((ldexp(v1, sv) - ms_s) * inv_adj) * inv_rms_s, i1); }
-            if (h2) { Y[base + i2] = apply_affine(((ldexp(v2, sv) - ms_s) * inv_adj) * inv_rms_s, i2); }
-            if (h3) { Y[base + i3] = apply_affine(((ldexp(v3, sv) - ms_s) * inv_adj) * inv_rms_s, i3); }
+            if (h0) { Y[base + i0] = apply_out(((ldexp(v0, sv) - ms_s) * inv_adj) * inv_rms_s, i0, sc_base, sh_base); }
+            if (h1) { Y[base + i1] = apply_out(((ldexp(v1, sv) - ms_s) * inv_adj) * inv_rms_s, i1, sc_base, sh_base); }
+            if (h2) { Y[base + i2] = apply_out(((ldexp(v2, sv) - ms_s) * inv_adj) * inv_rms_s, i2, sc_base, sh_base); }
+            if (h3) { Y[base + i3] = apply_out(((ldexp(v3, sv) - ms_s) * inv_adj) * inv_rms_s, i3, sc_base, sh_base); }
         } else {
-            if (h0) { Y[base + i0] = apply_affine((v0 - mv) * rstd, i0); }
-            if (h1) { Y[base + i1] = apply_affine((v1 - mv) * rstd, i1); }
-            if (h2) { Y[base + i2] = apply_affine((v2 - mv) * rstd, i2); }
-            if (h3) { Y[base + i3] = apply_affine((v3 - mv) * rstd, i3); }
+            if (h0) { Y[base + i0] = apply_out((v0 - mv) * rstd, i0, sc_base, sh_base); }
+            if (h1) { Y[base + i1] = apply_out((v1 - mv) * rstd, i1, sc_base, sh_base); }
+            if (h2) { Y[base + i2] = apply_out((v2 - mv) * rstd, i2, sc_base, sh_base); }
+            if (h3) { Y[base + i3] = apply_out((v3 - mv) * rstd, i3, sc_base, sh_base); }
         }
         return;
     }
@@ -187,16 +172,13 @@ fn norm_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) 
         rstd = ldexp(inv_rms_s * inv_adj, shift_s);
     }
     if (!valid) { return; }
-    if (lid == 0u) {
-        if (!RMS) { MEAN[row] = mean; }
-        RSTD[row] = rstd;
-    }
+    if (lid == 0u) { write_stats(row, mean, rstd); }
     let sv = vec4<i32>(shift_s);
     let ms_s = select(vec4<f32>(ldexp(mean, shift_s)), vec4<f32>(0.0), RMS);
     let mv = select(vec4<f32>(mean), vec4<f32>(0.0), RMS);
     for (var i = lid; i < units; i += 256u) {
         let vx = V4(X[base + i]);
         let xh = select((vx - mv) * rstd, ((ldexp(vx, sv) - ms_s) * inv_adj) * inv_rms_s, need_scale);
-        Y[base + i] = apply_affine(xh, i);
+        Y[base + i] = apply_out(xh, i, sc_base, sh_base);
     }
 }

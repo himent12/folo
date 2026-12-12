@@ -459,7 +459,7 @@ fn gen_bwd_dq_gen(spec: &Spec) -> String {
     let do_off = if out_bnhd { "((bi * n_q + q_row) * heads + hi) * hd" } else { "(bh * n_q + q_row) * hd" };
     let max_k = if causal { "min(n_kv, past + q_row + 1u)" } else { "n_kv" };
     let mut s = String::with_capacity(2048);
-    s.push_str(scalar_x_prelude(x_f16));
+    s.push_str(&scalar_x_prelude(x_f16));
     s.push_str(WGSL_FLASH_HELPERS);
     let _ = writeln!(
         s,
@@ -520,7 +520,7 @@ fn gen_bwd_dkv_gen(spec: &Spec) -> String {
     let do_off = if out_bnhd { "((bi * n_q + q) * heads + hi) * hd" } else { "(bh * n_q + q) * hd" };
     let q_start = if causal { "select(0u, k_row - past, k_row > past)" } else { "0u" };
     let mut s = String::with_capacity(2048);
-    s.push_str(scalar_x_prelude(x_f16));
+    s.push_str(&scalar_x_prelude(x_f16));
     s.push_str(WGSL_FLASH_HELPERS);
     let _ = writeln!(
         s,

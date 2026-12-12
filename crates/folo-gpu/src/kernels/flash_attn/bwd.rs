@@ -34,7 +34,7 @@ fn gen_bwd_d(spec: &Spec) -> String {
     let items_per_wg = 256 / t;
 
     let mut s = String::with_capacity(1536);
-    s.push_str(scalar_x_prelude(x_f16));
+    s.push_str(&scalar_x_prelude(x_f16));
     let _ = writeln!(
         s,
         "@group(0) @binding(1) var<storage, read> O: array<XE>;\n\

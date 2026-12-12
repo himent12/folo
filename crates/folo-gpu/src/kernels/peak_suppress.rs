@@ -10,7 +10,10 @@
 //! saved pooling index buffers and zero float atomics.
 
 use super::detect::common_prelude;
-use super::{check_buf, prod, strided, use_subgroups, wg256_entry, wg256_reduce_sum_fn};
+use super::{
+    WGSL_ISNAN1, check_buf, check_storage_slots, emit_binds, prod, scalar_io, strided, use_subgroups,
+    wg256_entry, wg256_reduce_sum_fn,
+};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
@@ -46,8 +49,7 @@ pub struct PeakSuppressGradOut<'a> {
     pub d_gate: Option<&'a wgpu::Buffer>,
 }
 
-const MATH_EXTRA: &str = "\
-fn isnan1(v: f32) -> bool { return (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u; }\n\
+const SOFTPLUS_SAFE: &str = "\
 fn softplus_safe(x: f32) -> f32 {\n\
   if (isnan1(x)) { return x; }\n\
   if (x > 88.0) { return x; }\n\
@@ -55,194 +57,122 @@ fn softplus_safe(x: f32) -> f32 {\n\
   return max(x, 0.0) + log1p_unit(fexp(-abs(x)));\n\
 }\n";
 
-fn scalar_io(alias: &str, load: &str, store: Option<&str>, f16: bool) -> String {
-    let mut s = if f16 {
-        format!("alias {alias} = f16;\nfn {load}(x: {alias}) -> f32 {{ return f32(x); }}\n")
-    } else {
-        format!("alias {alias} = f32;\nfn {load}(x: {alias}) -> f32 {{ return x; }}\n")
-    };
-    if let Some(st) = store {
-        if f16 {
-            s.push_str(&format!(
-                "fn {st}(x: f32) -> {alias} {{\n\
-                 \x20 let b = bitcast<u32>(x); let a = b & 0x7fffffffu;\n\
-                 \x20 let inf = bitcast<f32>((b & 0x80000000u) | 0x7f800000u);\n\
-                 \x20 let fin = clamp(x, -65504.0, 65504.0);\n\
-                 \x20 return f16(select(select(fin, inf, a >= 0x477ff000u), x, a > 0x7f800000u));\n\
-                 }}\n"
-            ));
-        } else {
-            s.push_str(&format!("fn {st}(x: f32) -> {alias} {{ return x; }}\n"));
-        }
+const LOAD_SH_Z18: &str = "\
+for (var idx = lid; idx < 324u; idx += 256u) {\n\
+  let ly = idx / 18u; let lx = idx - ly * 18u;\n\
+  let sy = i32(ty0 + ly) - 1; let sx = i32(tx0 + lx) - 1;\n\
+  if (sy >= 0 && sy < i32(h) && sx >= 0 && sx < i32(w)) { sh_z[idx] = CL(CLS[base + u32(sy) * w + u32(sx)]); }\n\
+  else { sh_z[idx] = bitcast<f32>(0xff800000u); }\n\
+}\n";
+
+const MAX3X3_SH_Z18: &str = "\
+let r0 = ly * 18u + lx; var best = bitcast<f32>(0xff800000u);\n\
+for (var dy = 0u; dy < 3u; dy++) {\n\
+  let row = r0 + dy * 18u;\n\
+  for (var dx = 0u; dx < 3u; dx++) {\n\
+    let v = sh_z[row + dx]; if (v > best || (isnan1(v) && !isnan1(best))) { best = v; }\n\
+  }\n\
+}\n";
+
+const TILE_HDR: &str = "\
+let tile_id = wid.y * nwg.x + wid.x; let valid = tile_id < pu(0u);\n\
+let c_dim = pu(1u); let h = pu(2u); let w = pu(3u); let tiles_x = pu(4u); let tiles_y = pu(5u);\n\
+let tx = tile_id % tiles_x; let tmp = tile_id / tiles_x; let ty = tmp % tiles_y; let p = tmp / tiles_y;\n\
+let b_idx = p / c_dim; let c_idx = p - b_idx * c_dim;\n\
+let tx0 = tx * 16u; let ty0 = ty * 16u; let hw = h * w; let base = p * hw;\n";
+
+const ALPHA_FINISH: &str = "\
+let tile_sum = wg_sum(lid, sgid, lane, alpha_term);\n\
+if (valid && lid == 0u) {\n\
+  let tiles_per_c = pu(6u);\n\
+  if (tiles_per_c == 1u) { PART_ALPHA[c_idx] = tile_sum * sigmoid_f(AL(ALPHA[c_idx])); }\n\
+  else { PART_ALPHA[c_idx * tiles_per_c + (b_idx * tiles_y + ty) * tiles_x + tx] = tile_sum; }\n\
+}\n";
+
+fn ps_prelude(spec: &Spec, c_out: bool, g_out: bool, has_dy: bool) -> String {
+    let f16 = spec.is_f16();
+    let mut s = common_prelude(WGSL_ISNAN1);
+    s.push_str(SOFTPLUS_SAFE);
+    s.push_str(&scalar_io("CE", "CL", c_out.then_some("COUT"), f16 && spec.get_bool("C_F16")));
+    s.push_str(&scalar_io("AE", "AL", None, f16 && spec.get_bool("A_F16")));
+    s.push_str(&scalar_io("GE", "GL", g_out.then_some("GOUT"), f16 && spec.get_bool("G_F16")));
+    if has_dy {
+        s.push_str(&scalar_io("DYE", "DYL", None, f16 && spec.get_bool("DY_F16")));
     }
     s
 }
 
 fn gen_fwd(spec: &Spec) -> String {
-    let f16 = spec.is_f16();
-    let c_f16 = f16 && spec.get_bool("C_F16");
-    let a_f16 = f16 && spec.get_bool("A_F16");
-    let g_f16 = f16 && spec.get_bool("G_F16");
-    let mut s = common_prelude(MATH_EXTRA);
-    s.push_str(&scalar_io("CE", "CL", Some("COUT"), c_f16));
-    s.push_str(&scalar_io("AE", "AL", None, a_f16));
-    s.push_str(&scalar_io("GE", "GL", None, g_f16));
-    s.push_str(
-        "@group(0) @binding(1) var<storage, read> CLS: array<CE>;\n\
-         @group(0) @binding(2) var<storage, read> ALPHA: array<AE>;\n\
-         @group(0) @binding(3) var<storage, read> GATE: array<GE>;\n\
-         @group(0) @binding(4) var<storage, read_write> OUT: array<CE>;\n\
-         var<workgroup> sh_z: array<f32, 324>;\n\
-         fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, _sgid: u32, _lane: u32) {\n\
-           let tile_id = wid.y * nwg.x + wid.x; let valid = tile_id < pu(0u);\n\
-           let c_dim = pu(1u); let h = pu(2u); let w = pu(3u);\n\
-           let tiles_x = pu(4u); let tiles_y = pu(5u);\n\
-           let tx = tile_id % tiles_x; let tmp = tile_id / tiles_x;\n\
-           let ty = tmp % tiles_y; let p = tmp / tiles_y;\n\
-           let tx0 = tx * 16u; let ty0 = ty * 16u; let hw = h * w; let base = p * hw;\n\
-           if (valid) {\n\
-             for (var idx = lid; idx < 324u; idx += 256u) {\n\
-               let ly = idx / 18u; let lx = idx - ly * 18u;\n\
-               let sy = i32(ty0 + ly) - 1; let sx = i32(tx0 + lx) - 1;\n\
-               if (sy >= 0 && sy < i32(h) && sx >= 0 && sx < i32(w)) {\n\
-                 sh_z[idx] = CL(CLS[base + u32(sy) * w + u32(sx)]);\n\
-               } else {\n\
-                 sh_z[idx] = bitcast<f32>(0xff800000u);\n\
-               }\n\
-             }\n\
-           }\n\
-           workgroupBarrier();\n\
-           if (!valid) { return; }\n\
-           let lx = lid & 15u; let ly = lid >> 4u;\n\
-           let iy = ty0 + ly; let ix = tx0 + lx;\n\
-           if (iy < h && ix < w) {\n\
-             let r0 = ly * 18u + lx;\n\
-             var best = bitcast<f32>(0xff800000u);\n\
-             for (var dy = 0u; dy < 3u; dy++) {\n\
-               let row = r0 + dy * 18u;\n\
-               for (var dx = 0u; dx < 3u; dx++) {\n\
-                 let v = sh_z[row + dx];\n\
-                 if (v > best || (isnan1(v) && !isnan1(best))) { best = v; }\n\
-               }\n\
-             }\n\
-             let z = sh_z[(ly + 1u) * 18u + (lx + 1u)];\n\
-             let b_idx = p / c_dim; let c_idx = p - b_idx * c_dim;\n\
+    format!(
+        "{}{}var<workgroup> sh_z: array<f32, 324>;\n\
+         fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, _sgid: u32, _lane: u32) {{\n\
+           {TILE_HDR}if (valid) {{ {LOAD_SH_Z18} }} workgroupBarrier(); if (!valid) {{ return; }}\n\
+           let lx = lid & 15u; let ly = lid >> 4u; let iy = ty0 + ly; let ix = tx0 + lx;\n\
+           if (iy < h && ix < w) {{\n\
+             {MAX3X3_SH_Z18}let z = sh_z[(ly + 1u) * 18u + (lx + 1u)];\n\
              let g = sigmoid_f(GL(GATE[(b_idx * h + iy) * w + ix]));\n\
              let a = softplus_safe(AL(ALPHA[c_idx]));\n\
              OUT[base + iy * w + ix] = COUT(z - ((best - z) * g) * a);\n\
-           }\n\
-         }\n",
-    );
-    s.push_str(&wg256_entry("run", false));
-    s
+           }}\n\
+         }}{}",
+        ps_prelude(spec, true, false, false),
+        emit_binds(&[("CLS", "CE"), ("ALPHA", "AE"), ("GATE", "GE")], &[("OUT", "CE")]),
+        wg256_entry("run", false),
+    )
 }
 
 fn gen_bwd_cls_impl(spec: &Spec, write_alpha: bool) -> String {
-    let f16 = spec.is_f16();
     let sg = write_alpha && spec.is_subgroups();
-    let c_f16 = f16 && spec.get_bool("C_F16");
-    let a_f16 = f16 && spec.get_bool("A_F16");
-    let g_f16 = f16 && spec.get_bool("G_F16");
-    let dy_f16 = f16 && spec.get_bool("DY_F16");
-    let mut s = common_prelude(MATH_EXTRA);
-    s.push_str(&scalar_io("CE", "CL", Some("COUT"), c_f16));
-    s.push_str(&scalar_io("AE", "AL", None, a_f16));
-    s.push_str(&scalar_io("GE", "GL", None, g_f16));
-    s.push_str(&scalar_io("DYE", "DYL", None, dy_f16));
-    s.push_str(
-        "@group(0) @binding(1) var<storage, read> CLS: array<CE>;\n\
-         @group(0) @binding(2) var<storage, read> ALPHA: array<AE>;\n\
-         @group(0) @binding(3) var<storage, read> GATE: array<GE>;\n\
-         @group(0) @binding(4) var<storage, read> GRAD: array<DYE>;\n\
-         @group(0) @binding(5) var<storage, read_write> D_CLS: array<CE>;\n",
-    );
+    let mut rws = vec![("D_CLS", "CE")];
     if write_alpha {
-        s.push_str("@group(0) @binding(6) var<storage, read_write> PART_ALPHA: array<f32>;\n");
+        rws.push(("PART_ALPHA", "f32"));
     }
-    s.push_str(
-        "var<workgroup> sh_z: array<f32, 400>;\n\
-         var<workgroup> sh_dg: array<f32, 324>;\n\
-         var<workgroup> sh_idx: array<u32, 324>;\n",
-    );
-    if write_alpha {
+    let red_hdr = if write_alpha {
         let n_red = if sg { 8 } else { 256 };
-        s.push_str(&format!("var<workgroup> sh_red: array<f32, {n_red}>;\n"));
-        s.push_str(&wg256_reduce_sum_fn("wg_sum", "sh_red", sg, false));
-    }
+        format!(
+            "var<workgroup> sh_red: array<f32, {n_red}>;\n{}",
+            wg256_reduce_sum_fn("wg_sum", "sh_red", sg, false)
+        )
+    } else {
+        String::new()
+    };
     let alpha_accum = if write_alpha {
-        "    let wy = win_q / w; let wx = win_q - wy * w;\n\
-         \x20   let m_q = sh_z[u32(i32(wy) - i32(ty0) + 2) * 20u + u32(i32(wx) - i32(tx0) + 2)];\n\
-         \x20   let z_q = sh_z[(ly + 2u) * 20u + (lx + 2u)];\n\
-         \x20   alpha_term = -(dy_q * g_q) * (m_q - z_q);\n"
+        "let wy = win_q / w; let wx = win_q - wy * w;\n\
+         let m_q = sh_z[u32(i32(wy) - i32(ty0) + 2) * 20u + u32(i32(wx) - i32(tx0) + 2)];\n\
+         let z_q = sh_z[(ly + 2u) * 20u + (lx + 2u)]; alpha_term = -(dy_q * g_q) * (m_q - z_q);\n"
     } else {
         ""
     };
-    let alpha_finish = if write_alpha {
-        "  let tile_sum = wg_sum(lid, sgid, lane, alpha_term);\n\
-         \x20 if (valid && lid == 0u) {\n\
-         \x20   let tiles_per_c = pu(6u);\n\
-         \x20   if (tiles_per_c == 1u) {\n\
-         \x20     PART_ALPHA[c_idx] = tile_sum * sigmoid_f(AL(ALPHA[c_idx]));\n\
-         \x20   } else {\n\
-         \x20     let c_tile = (b_idx * tiles_y + ty) * tiles_x + tx;\n\
-         \x20     PART_ALPHA[c_idx * tiles_per_c + c_tile] = tile_sum;\n\
-         \x20   }\n\
-         \x20 }\n"
-    } else {
-        ""
-    };
-    s.push_str(&format!(
-        "fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
-           let tile_id = wid.y * nwg.x + wid.x; let valid = tile_id < pu(0u);\n\
-           let c_dim = pu(1u); let h = pu(2u); let w = pu(3u);\n\
-           let tiles_x = pu(4u); let tiles_y = pu(5u);\n\
-           let tx = tile_id % tiles_x; let tmp = tile_id / tiles_x;\n\
-           let ty = tmp % tiles_y; let p = tmp / tiles_y;\n\
-           let b_idx = p / c_dim; let c_idx = p - b_idx * c_dim;\n\
-           let tx0 = tx * 16u; let ty0 = ty * 16u; let hw = h * w; let base = p * hw;\n\
-           if (valid) {{\n\
+    let alpha_fin = if write_alpha { ALPHA_FINISH } else { "" };
+    format!(
+        "{}{}var<workgroup> sh_z: array<f32, 400>;\nvar<workgroup> sh_dg: array<f32, 324>;\nvar<workgroup> sh_idx: array<u32, 324>;\n{red_hdr}\
+         fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
+           {TILE_HDR}if (valid) {{\n\
              for (var idx = lid; idx < 400u; idx += 256u) {{\n\
-               let ly = idx / 20u; let lx = idx - ly * 20u;\n\
-               let sy = i32(ty0 + ly) - 2; let sx = i32(tx0 + lx) - 2;\n\
-               if (sy >= 0 && sy < i32(h) && sx >= 0 && sx < i32(w)) {{\n\
-                 sh_z[idx] = CL(CLS[base + u32(sy) * w + u32(sx)]);\n\
-               }} else {{\n\
-                 sh_z[idx] = 0.0;\n\
-               }}\n\
+               let ly = idx / 20u; let lx = idx - ly * 20u; let sy = i32(ty0 + ly) - 2; let sx = i32(tx0 + lx) - 2;\n\
+               if (sy >= 0 && sy < i32(h) && sx >= 0 && sx < i32(w)) {{ sh_z[idx] = CL(CLS[base + u32(sy) * w + u32(sx)]); }} else {{ sh_z[idx] = 0.0; }}\n\
              }}\n\
              let g_base = b_idx * hw;\n\
              for (var idx = lid; idx < 324u; idx += 256u) {{\n\
-               let ly = idx / 18u; let lx = idx - ly * 18u;\n\
-               let sy = i32(ty0 + ly) - 1; let sx = i32(tx0 + lx) - 1;\n\
-               if (sy >= 0 && sy < i32(h) && sx >= 0 && sx < i32(w)) {{\n\
-                 let off = u32(sy) * w + u32(sx);\n\
-                 sh_dg[idx] = DYL(GRAD[base + off]) * sigmoid_f(GL(GATE[g_base + off]));\n\
-               }} else {{\n\
-                 sh_dg[idx] = 0.0;\n\
-               }}\n\
+               let ly = idx / 18u; let lx = idx - ly * 18u; let sy = i32(ty0 + ly) - 1; let sx = i32(tx0 + lx) - 1;\n\
+               if (sy >= 0 && sy < i32(h) && sx >= 0 && sx < i32(w)) {{ let off = u32(sy) * w + u32(sx); sh_dg[idx] = DYL(GRAD[base + off]) * sigmoid_f(GL(GATE[g_base + off])); }}\n\
+               else {{ sh_dg[idx] = 0.0; }}\n\
              }}\n\
            }}\n\
            workgroupBarrier();\n\
            if (valid) {{\n\
              for (var idx = lid; idx < 324u; idx += 256u) {{\n\
-               let ly = idx / 18u; let lx = idx - ly * 18u;\n\
-               let py = i32(ty0 + ly) - 1; let px = i32(tx0 + lx) - 1;\n\
-               if (py < 0 || py >= i32(h) || px < 0 || px >= i32(w)) {{\n\
-                 sh_idx[idx] = 0xffffffffu;\n\
-               }} else {{\n\
-                 var best = bitcast<f32>(0xff800000u);\n\
-                 var bi = 0xffffffffu;\n\
+               let ly = idx / 18u; let lx = idx - ly * 18u; let py = i32(ty0 + ly) - 1; let px = i32(tx0 + lx) - 1;\n\
+               if (py < 0 || py >= i32(h) || px < 0 || px >= i32(w)) {{ sh_idx[idx] = 0xffffffffu; }}\n\
+               else {{\n\
+                 var best = bitcast<f32>(0xff800000u); var bi = 0xffffffffu;\n\
                  for (var ky = 0u; ky < 3u; ky++) {{\n\
-                   let ny = py + i32(ky) - 1;\n\
-                   if (ny < 0 || ny >= i32(h)) {{ continue; }}\n\
+                   let ny = py + i32(ky) - 1; if (ny < 0 || ny >= i32(h)) {{ continue; }}\n\
                    let zrow = (ly + ky) * 20u + lx;\n\
                    for (var kx = 0u; kx < 3u; kx++) {{\n\
-                     let nx = px + i32(kx) - 1;\n\
-                     if (nx < 0 || nx >= i32(w)) {{ continue; }}\n\
+                     let nx = px + i32(kx) - 1; if (nx < 0 || nx >= i32(w)) {{ continue; }}\n\
                      let v = sh_z[zrow + kx];\n\
-                     if (bi == 0xffffffffu || v > best || (isnan1(v) && !isnan1(best))) {{\n\
-                       best = v; bi = u32(ny) * w + u32(nx);\n\
-                     }}\n\
+                     if (bi == 0xffffffffu || v > best || (isnan1(v) && !isnan1(best))) {{ best = v; bi = u32(ny) * w + u32(nx); }}\n\
                    }}\n\
                  }}\n\
                  sh_idx[idx] = bi;\n\
@@ -250,229 +180,95 @@ fn gen_bwd_cls_impl(spec: &Spec, write_alpha: bool) -> String {
              }}\n\
            }}\n\
            workgroupBarrier();\n\
-           let lx = lid & 15u; let ly = lid >> 4u;\n\
-           let iy = ty0 + ly; let ix = tx0 + lx;\n\
-           var alpha_term = 0.0;\n\
+           let lx = lid & 15u; let ly = lid >> 4u; let iy = ty0 + ly; let ix = tx0 + lx; var alpha_term = 0.0;\n\
            if (valid && iy < h && ix < w) {{\n\
-             let own = iy * w + ix;\n\
-             let a = softplus_safe(AL(ALPHA[c_idx]));\n\
-             let dy_q = DYL(GRAD[base + own]);\n\
-             let g_q = sigmoid_f(GL(GATE[b_idx * hw + own]));\n\
-             let w_q = a * g_q;\n\
+             let own = iy * w + ix; let a = softplus_safe(AL(ALPHA[c_idx]));\n\
+             let dy_q = DYL(GRAD[base + own]); let g_q = sigmoid_f(GL(GATE[b_idx * hw + own])); let w_q = a * g_q;\n\
              let win_q = sh_idx[(ly + 1u) * 18u + (lx + 1u)];\n\
-             var acc: f32;\n\
-             if (win_q == own && is_finite_f(w_q)) {{\n\
-               acc = dy_q;\n\
-             }} else {{\n\
-               acc = dy_q * (1.0 + w_q);\n\
-               if (win_q == own) {{ acc -= dy_q * w_q; }}\n\
-             }}\n\
+             var acc = select(dy_q * (1.0 + w_q), dy_q, win_q == own && is_finite_f(w_q));\n\
+             if (win_q == own && !is_finite_f(w_q)) {{ acc -= dy_q * w_q; }}\n\
              for (var dy = 0u; dy < 3u; dy++) {{\n\
                let row = (ly + dy) * 18u + lx;\n\
-               for (var dx = 0u; dx < 3u; dx++) {{\n\
-                 if (dy == 1u && dx == 1u) {{ continue; }}\n\
-                 let nb = row + dx;\n\
-                 if (sh_idx[nb] == own) {{ acc -= a * sh_dg[nb]; }}\n\
-               }}\n\
+               for (var dx = 0u; dx < 3u; dx++) {{ if ((dy != 1u || dx != 1u) && sh_idx[row + dx] == own) {{ acc -= a * sh_dg[row + dx]; }} }}\n\
              }}\n\
-             D_CLS[base + own] = COUT(acc);\n\
-             {alpha_accum}\
+             D_CLS[base + own] = COUT(acc); {alpha_accum}\
            }}\n\
-           {alpha_finish}\
-         }}\n"
-    ));
-    s.push_str(&wg256_entry("run", sg));
-    s
-}
-
-fn gen_bwd_cls(spec: &Spec) -> String {
-    gen_bwd_cls_impl(spec, false)
-}
-
-fn gen_bwd_cls_alpha(spec: &Spec) -> String {
-    gen_bwd_cls_impl(spec, true)
+           {alpha_fin}\
+         }}{}",
+        ps_prelude(spec, true, false, true),
+        emit_binds(&[("CLS", "CE"), ("ALPHA", "AE"), ("GATE", "GE"), ("GRAD", "DYE")], &rws),
+        wg256_entry("run", sg),
+    )
 }
 
 fn gen_bwd_alpha_part(spec: &Spec) -> String {
-    let f16 = spec.is_f16();
     let sg = spec.is_subgroups();
-    let c_f16 = f16 && spec.get_bool("C_F16");
-    let a_f16 = f16 && spec.get_bool("A_F16");
-    let g_f16 = f16 && spec.get_bool("G_F16");
-    let dy_f16 = f16 && spec.get_bool("DY_F16");
     let n_red = if sg { 8 } else { 256 };
-    let mut s = common_prelude(MATH_EXTRA);
-    s.push_str(&scalar_io("CE", "CL", None, c_f16));
-    s.push_str(&scalar_io("AE", "AL", None, a_f16));
-    s.push_str(&scalar_io("GE", "GL", None, g_f16));
-    s.push_str(&scalar_io("DYE", "DYL", None, dy_f16));
-    s.push_str(&format!(
-        "@group(0) @binding(1) var<storage, read> CLS: array<CE>;\n\
-         @group(0) @binding(2) var<storage, read> ALPHA: array<AE>;\n\
-         @group(0) @binding(3) var<storage, read> GATE: array<GE>;\n\
-         @group(0) @binding(4) var<storage, read> GRAD: array<DYE>;\n\
-         @group(0) @binding(5) var<storage, read_write> PART_ALPHA: array<f32>;\n\
-         var<workgroup> sh_z: array<f32, 324>;\n\
-         var<workgroup> sh_red: array<f32, {n_red}>;\n"
-    ));
-    s.push_str(&wg256_reduce_sum_fn("wg_sum", "sh_red", sg, false));
-    s.push_str(
-        "fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {\n\
-           let tile_id = wid.y * nwg.x + wid.x; let valid = tile_id < pu(0u);\n\
-           let c_dim = pu(1u); let h = pu(2u); let w = pu(3u);\n\
-           let tiles_x = pu(4u); let tiles_y = pu(5u);\n\
-           let tx = tile_id % tiles_x; let tmp = tile_id / tiles_x;\n\
-           let ty = tmp % tiles_y; let p = tmp / tiles_y;\n\
-           let b_idx = p / c_dim; let c_idx = p - b_idx * c_dim;\n\
-           let tx0 = tx * 16u; let ty0 = ty * 16u; let hw = h * w; let base = p * hw;\n\
-           if (valid) {\n\
-             for (var idx = lid; idx < 324u; idx += 256u) {\n\
-               let ly = idx / 18u; let lx = idx - ly * 18u;\n\
-               let sy = i32(ty0 + ly) - 1; let sx = i32(tx0 + lx) - 1;\n\
-               if (sy >= 0 && sy < i32(h) && sx >= 0 && sx < i32(w)) {\n\
-                 sh_z[idx] = CL(CLS[base + u32(sy) * w + u32(sx)]);\n\
-               } else {\n\
-                 sh_z[idx] = bitcast<f32>(0xff800000u);\n\
-               }\n\
-             }\n\
-           }\n\
-           workgroupBarrier();\n\
-           let lx = lid & 15u; let ly = lid >> 4u;\n\
-           let iy = ty0 + ly; let ix = tx0 + lx;\n\
-           var alpha_term = 0.0;\n\
-           if (valid && iy < h && ix < w) {\n\
-             let r0 = ly * 18u + lx;\n\
-             var best = bitcast<f32>(0xff800000u);\n\
-             for (var dy = 0u; dy < 3u; dy++) {\n\
-               let row = r0 + dy * 18u;\n\
-               for (var dx = 0u; dx < 3u; dx++) {\n\
-                 let v = sh_z[row + dx];\n\
-                 if (v > best || (isnan1(v) && !isnan1(best))) { best = v; }\n\
-               }\n\
-             }\n\
-             let z = sh_z[(ly + 1u) * 18u + (lx + 1u)];\n\
-             let off = iy * w + ix;\n\
-             let dy_q = DYL(GRAD[base + off]);\n\
-             let g_q = sigmoid_f(GL(GATE[b_idx * hw + off]));\n\
-             alpha_term = -(dy_q * g_q) * (best - z);\n\
-           }\n\
-           let tile_sum = wg_sum(lid, sgid, lane, alpha_term);\n\
-           if (valid && lid == 0u) {\n\
-             let tiles_per_c = pu(6u);\n\
-             if (tiles_per_c == 1u) {\n\
-               PART_ALPHA[c_idx] = tile_sum * sigmoid_f(AL(ALPHA[c_idx]));\n\
-             } else {\n\
-               let c_tile = (b_idx * tiles_y + ty) * tiles_x + tx;\n\
-               PART_ALPHA[c_idx * tiles_per_c + c_tile] = tile_sum;\n\
-             }\n\
-           }\n\
-         }\n",
-    );
-    s.push_str(&wg256_entry("run", sg));
-    s
+    format!(
+        "{}{}var<workgroup> sh_z: array<f32, 324>;\nvar<workgroup> sh_red: array<f32, {n_red}>;\n{}\
+         fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
+           {TILE_HDR}if (valid) {{ {LOAD_SH_Z18} }} workgroupBarrier();\n\
+           let lx = lid & 15u; let ly = lid >> 4u; let iy = ty0 + ly; let ix = tx0 + lx; var alpha_term = 0.0;\n\
+           if (valid && iy < h && ix < w) {{\n\
+             {MAX3X3_SH_Z18}let z = sh_z[(ly + 1u) * 18u + (lx + 1u)]; let off = iy * w + ix;\n\
+             alpha_term = -(DYL(GRAD[base + off]) * sigmoid_f(GL(GATE[b_idx * hw + off]))) * (best - z);\n\
+           }}\n\
+           {ALPHA_FINISH}\
+         }}{}",
+        ps_prelude(spec, false, false, true),
+        emit_binds(
+            &[("CLS", "CE"), ("ALPHA", "AE"), ("GATE", "GE"), ("GRAD", "DYE")],
+            &[("PART_ALPHA", "f32")]
+        ),
+        wg256_reduce_sum_fn("wg_sum", "sh_red", sg, false),
+        wg256_entry("run", sg),
+    )
 }
 
 fn gen_bwd_alpha_reduce(spec: &Spec) -> String {
-    let a_f16 = spec.is_f16() && spec.get_bool("A_F16");
-    let sg = spec.is_subgroups();
+    let (a_f16, sg) = (spec.is_f16() && spec.get_bool("A_F16"), spec.is_subgroups());
     let n_red = if sg { 8 } else { 256 };
-    let mut s = common_prelude(MATH_EXTRA);
-    s.push_str(&scalar_io("AE", "AL", None, a_f16));
-    s.push_str(&format!(
-        "@group(0) @binding(1) var<storage, read> PART: array<f32>;\n\
-         @group(0) @binding(2) var<storage, read> ALPHA: array<AE>;\n\
-         @group(0) @binding(3) var<storage, read_write> D_ALPHA: array<f32>;\n\
-         var<workgroup> sh_red: array<f32, {n_red}>;\n"
-    ));
-    s.push_str(&wg256_reduce_sum_fn("wg_sum", "sh_red", sg, false));
-    s.push_str(
-        "fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {\n\
-           let c_idx = wid.y * nwg.x + wid.x; let valid = c_idx < pu(0u);\n\
-           let tiles_per_c = pu(1u);\n\
-           var s = 0.0;\n\
-           if (valid) {\n\
-             let base = c_idx * tiles_per_c;\n\
-             for (var i = lid; i < tiles_per_c; i += 256u) { s += PART[base + i]; }\n\
-           }\n\
+    format!(
+        "{}{}{}var<workgroup> sh_red: array<f32, {n_red}>;\n{}\
+         fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
+           let c_idx = wid.y * nwg.x + wid.x; let valid = c_idx < pu(0u); let tiles_per_c = pu(1u); var s = 0.0;\n\
+           if (valid) {{ let base = c_idx * tiles_per_c; for (var i = lid; i < tiles_per_c; i += 256u) {{ s += PART[base + i]; }} }}\n\
            let total = wg_sum(lid, sgid, lane, s);\n\
-           if (valid && lid == 0u) {\n\
-             D_ALPHA[c_idx] = total * sigmoid_f(AL(ALPHA[c_idx]));\n\
-           }\n\
-         }\n",
-    );
-    s.push_str(&wg256_entry("run", sg));
-    s
+           if (valid && lid == 0u) {{ D_ALPHA[c_idx] = total * sigmoid_f(AL(ALPHA[c_idx])); }}\n\
+         }}{}",
+        common_prelude(WGSL_ISNAN1),
+        scalar_io("AE", "AL", None, a_f16),
+        emit_binds(&[("PART", "f32"), ("ALPHA", "AE")], &[("D_ALPHA", "f32")]),
+        wg256_reduce_sum_fn("wg_sum", "sh_red", sg, false),
+        wg256_entry("run", sg),
+    )
 }
 
 fn gen_bwd_gate(spec: &Spec) -> String {
-    let f16 = spec.is_f16();
-    let c_f16 = f16 && spec.get_bool("C_F16");
-    let a_f16 = f16 && spec.get_bool("A_F16");
-    let g_f16 = f16 && spec.get_bool("G_F16");
-    let dy_f16 = f16 && spec.get_bool("DY_F16");
-    let mut s = common_prelude(MATH_EXTRA);
-    s.push_str(&scalar_io("CE", "CL", None, c_f16));
-    s.push_str(&scalar_io("AE", "AL", None, a_f16));
-    s.push_str(&scalar_io("GE", "GL", Some("GOUT"), g_f16));
-    s.push_str(&scalar_io("DYE", "DYL", None, dy_f16));
-    s.push_str(
-        "@group(0) @binding(1) var<storage, read> CLS: array<CE>;\n\
-         @group(0) @binding(2) var<storage, read> ALPHA: array<AE>;\n\
-         @group(0) @binding(3) var<storage, read> GATE: array<GE>;\n\
-         @group(0) @binding(4) var<storage, read> GRAD: array<DYE>;\n\
-         @group(0) @binding(5) var<storage, read_write> D_GATE: array<GE>;\n\
-         var<workgroup> sh_z: array<f32, 324>;\n\
-         fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, _sgid: u32, _lane: u32) {\n\
+    format!(
+        "{}{}var<workgroup> sh_z: array<f32, 324>;\n\
+         fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, _sgid: u32, _lane: u32) {{\n\
            let tile_id = wid.y * nwg.x + wid.x; let valid = tile_id < pu(0u);\n\
-           let c_dim = pu(1u); let h = pu(2u); let w = pu(3u);\n\
-           let tiles_x = pu(4u); let tiles_y = pu(5u);\n\
-           let tx = tile_id % tiles_x; let tmp = tile_id / tiles_x;\n\
-           let ty = tmp % tiles_y; let b_idx = tmp / tiles_y;\n\
+           let c_dim = pu(1u); let h = pu(2u); let w = pu(3u); let tiles_x = pu(4u); let tiles_y = pu(5u);\n\
+           let tx = tile_id % tiles_x; let tmp = tile_id / tiles_x; let ty = tmp % tiles_y; let b_idx = tmp / tiles_y;\n\
            let tx0 = tx * 16u; let ty0 = ty * 16u; let hw = h * w;\n\
-           let lx = lid & 15u; let ly = lid >> 4u;\n\
-           let iy = ty0 + ly; let ix = tx0 + lx;\n\
-           let in_px = valid && iy < h && ix < w;\n\
-           var acc = 0.0;\n\
-           for (var c_idx = 0u; c_idx < c_dim; c_idx++) {\n\
+           let lx = lid & 15u; let ly = lid >> 4u; let iy = ty0 + ly; let ix = tx0 + lx;\n\
+           let in_px = valid && iy < h && ix < w; var acc = 0.0;\n\
+           for (var c_idx = 0u; c_idx < c_dim; c_idx++) {{\n\
              let base = (b_idx * c_dim + c_idx) * hw;\n\
-             if (valid) {\n\
-               for (var idx = lid; idx < 324u; idx += 256u) {\n\
-                 let sy_l = idx / 18u; let sx_l = idx - sy_l * 18u;\n\
-                 let sy = i32(ty0 + sy_l) - 1; let sx = i32(tx0 + sx_l) - 1;\n\
-                 if (sy >= 0 && sy < i32(h) && sx >= 0 && sx < i32(w)) {\n\
-                   sh_z[idx] = CL(CLS[base + u32(sy) * w + u32(sx)]);\n\
-                 } else {\n\
-                   sh_z[idx] = bitcast<f32>(0xff800000u);\n\
-                 }\n\
-               }\n\
-             }\n\
+             if (valid) {{ {LOAD_SH_Z18} }} workgroupBarrier();\n\
+             if (in_px) {{\n\
+               {MAX3X3_SH_Z18}let z = sh_z[(ly + 1u) * 18u + (lx + 1u)];\n\
+               acc -= (DYL(GRAD[base + iy * w + ix]) * softplus_safe(AL(ALPHA[c_idx]))) * (best - z);\n\
+             }}\n\
              workgroupBarrier();\n\
-             if (in_px) {\n\
-               let r0 = ly * 18u + lx;\n\
-               var best = bitcast<f32>(0xff800000u);\n\
-               for (var dy = 0u; dy < 3u; dy++) {\n\
-                 let row = r0 + dy * 18u;\n\
-                 for (var dx = 0u; dx < 3u; dx++) {\n\
-                   let v = sh_z[row + dx];\n\
-                   if (v > best || (isnan1(v) && !isnan1(best))) { best = v; }\n\
-                 }\n\
-               }\n\
-               let z = sh_z[(ly + 1u) * 18u + (lx + 1u)];\n\
-               let dy_v = DYL(GRAD[base + iy * w + ix]);\n\
-               let a = softplus_safe(AL(ALPHA[c_idx]));\n\
-               acc -= (dy_v * a) * (best - z);\n\
-             }\n\
-             workgroupBarrier();\n\
-           }\n\
-           if (in_px) {\n\
-             let goff = (b_idx * h + iy) * w + ix;\n\
-             let g = sigmoid_f(GL(GATE[goff]));\n\
-             D_GATE[goff] = GOUT(acc * (g * (1.0 - g)));\n\
-           }\n\
-         }\n",
-    );
-    s.push_str(&wg256_entry("run", false));
-    s
+           }}\n\
+           if (in_px) {{ let goff = (b_idx * h + iy) * w + ix; let g = sigmoid_f(GL(GATE[goff])); D_GATE[goff] = GOUT(acc * (g * (1.0 - g))); }}\n\
+         }}{}",
+        ps_prelude(spec, false, true, true),
+        emit_binds(&[("CLS", "CE"), ("ALPHA", "AE"), ("GATE", "GE"), ("GRAD", "DYE")], &[("D_GATE", "GE")]),
+        wg256_entry("run", false),
+    )
 }
 
 use Access::{Read as R, ReadWrite as RW};
@@ -482,12 +278,12 @@ static PEAK_SUPPRESS_FWD: KernelDef =
 static PEAK_SUPPRESS_BWD_CLS: KernelDef = KernelDef {
     name: "peak_suppress_bwd_cls",
     storage: &[R, R, R, R, RW],
-    source: Source::Generated(gen_bwd_cls),
+    source: Source::Generated(|s| gen_bwd_cls_impl(s, false)),
 };
 static PEAK_SUPPRESS_BWD_CLS_ALPHA: KernelDef = KernelDef {
     name: "peak_suppress_bwd_cls_alpha",
     storage: &[R, R, R, R, RW, RW],
-    source: Source::Generated(gen_bwd_cls_alpha),
+    source: Source::Generated(|s| gen_bwd_cls_impl(s, true)),
 };
 static PEAK_SUPPRESS_BWD_ALPHA_PART: KernelDef = KernelDef {
     name: "peak_suppress_bwd_alpha_part",
@@ -531,9 +327,7 @@ pub fn peak_suppress_forward(
     cfg: PeakSuppressConfig,
 ) -> Result<()> {
     const OP: &str = "peak_suppress";
-    if ctx.caps().max_storage_buffers < 4 {
-        return Err(GpuError::Limit("peak_suppress requires at least 4 storage buffers".into()));
-    }
+    check_storage_slots(ctx, 4, OP)?;
     let (total, gate_n) = validate_cfg(ctx, cfg, OP)?;
     check_buf(cls, total, cfg.cls_dtype, "peak_suppress cls")?;
     check_buf(alpha, cfg.c, cfg.alpha_dtype, "peak_suppress alpha")?;
@@ -606,9 +400,7 @@ pub fn peak_suppress_backward(
         }
         return Ok(());
     }
-    if ctx.caps().max_storage_buffers < 5 {
-        return Err(GpuError::Limit("peak_suppress_backward requires at least 5 storage buffers".into()));
-    }
+    check_storage_slots(ctx, 5, OP)?;
 
     let (tiles_x, tiles_y) = (cfg.w.div_ceil(16), cfg.h.div_ceil(16));
     let tiles_per_c = prod(&[cfg.b, tiles_y, tiles_x])?;
