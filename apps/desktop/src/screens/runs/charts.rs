@@ -199,7 +199,7 @@ impl FoloApp {
 
         let mut ips = base(
             "run-ips",
-            vec![Series::new("imgs/s", t.chart_series[4], d.ips.clone()).area().end(end)],
+            vec![Series::new("img/s", t.chart_series[4], d.ips.clone()).area().end(end)],
             secondary_h,
         );
         (ips.y_range, ips.y_ticks) = (Some((0., linear_top(d.ips_max, 3))), 3);
@@ -214,9 +214,9 @@ impl FoloApp {
             if !x.is_finite() {
                 "–".into()
             } else if x >= 100. {
-                format!("{x:.0} imgs/s")
+                format!("{x:.0} img/s")
             } else {
-                format!("{x:.1} imgs/s")
+                format!("{x:.1} img/s")
             }
         };
 

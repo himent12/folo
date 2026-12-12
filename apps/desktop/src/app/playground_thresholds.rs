@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use folo_ui::{Context, Window};
 
 use crate::api::*;
+use crate::screens::models::{recommended_conf, useful_calibration};
 use crate::screens::playground::{
     MAX_THRESHOLDS_JSON_BYTES, calibration_to_overrides, export_calibration_json, export_filename,
     export_thresholds_json, fmt_threshold, map_per_class_to_classes, parse_thresholds_json, round_conf,
@@ -267,7 +268,7 @@ impl FoloApp {
                 .calibrations
                 .get(&model_id)
                 .and_then(|l| l.ready())
-                .filter(|c| !c.is_empty())
+                .filter(|c| useful_calibration(c))
                 .cloned()
             {
                 let (global, per_class) = calibration_to_overrides(&cal, &classes);
@@ -283,19 +284,8 @@ impl FoloApp {
                 );
                 self.note_thresholds_applied("Opened with calibrated thresholds", note, cx);
             } else {
-                let ev_conf = self
-                    .store
-                    .evals
-                    .get(&model_id)
-                    .and_then(|l| l.ready())
-                    .and_then(|ev| ev.best_f1_conf)
-                    .filter(|c| c.is_finite() && (0.0..=1.0).contains(c));
-                let model_conf = self
-                    .store
-                    .model(&model_id)
-                    .and_then(|m| m.metrics.as_ref())
-                    .and_then(|mm| operating_conf(mm.best_f1_conf, mm.precision, mm.recall));
-                if let Some(best) = model_conf.or(ev_conf) {
+                let eval = self.store.evals.get(&model_id).and_then(|l| l.ready());
+                if let Some(best) = self.store.model(&model_id).and_then(|m| recommended_conf(m, eval)) {
                     self.play_conf = round_conf(best);
                     self.play_thresholds.per_class.clear();
                     let note = format!("Applied optimal F1 threshold ({}).", fmt_threshold(self.play_conf));
@@ -345,6 +335,7 @@ impl FoloApp {
                 match res {
                     Ok(cal) => {
                         let empty = cal.is_empty();
+                        let useful = useful_calibration(&cal);
                         let summary = format!(
                             "Global {} · macro F1 {:.3} · {}",
                             fmt_threshold(cal.global.best_conf),
@@ -362,6 +353,13 @@ impl FoloApp {
                                 ),
                                 cx,
                             );
+                        } else if !useful {
+                            this.toast(
+                                Tone::Neutral,
+                                "No useful confidence threshold",
+                                Some("Validation found no correct detections on this split.".into()),
+                                cx,
+                            );
                         } else {
                             this.toast(Tone::Success, "Thresholds calibrated", Some(summary.into()), cx);
                         }
@@ -376,8 +374,13 @@ impl FoloApp {
     }
 
     pub fn copy_model_calibration_json(&mut self, model_id: &str, cx: &mut Context<Self>) {
-        let Some(cal) =
-            self.store.calibrations.get(model_id).and_then(|l| l.ready()).filter(|c| !c.is_empty()).cloned()
+        let Some(cal) = self
+            .store
+            .calibrations
+            .get(model_id)
+            .and_then(|l| l.ready())
+            .filter(|c| useful_calibration(c))
+            .cloned()
         else {
             return;
         };

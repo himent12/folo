@@ -43,6 +43,23 @@ $check = {
         } while ([DateTime]::UtcNow -lt $deadline)
         throw $Failure
     }
+    function Focus-DemoChart([string]$Name) {
+        # A new window can scroll to the requested chart while its first controls
+        # are still attaching. Reacquire only during initial focus. All readout
+        # and navigation assertions below use the same retained provider.
+        $deadline = [DateTime]::UtcNow.AddSeconds(6)
+        do {
+            try {
+                $control = Find-DemoControl $Name
+                $control.SetFocus()
+                Wait-DemoState { $control.Current.HasKeyboardFocus } "No keyboard focus on $Name"
+                return $control
+            } catch [System.Windows.Automation.ElementNotAvailableException] {
+                if ($process.HasExited) { throw "Demo exited" }
+            }
+        } while ([DateTime]::UtcNow -lt $deadline)
+        throw "Chart replaced while focusing $Name"
+    }
 
     $tmp = if ($env:FOLO_TEST_TMP) { $env:FOLO_TEST_TMP } else { [IO.Path]::GetTempPath() }
     $dir = [IO.Directory]::CreateDirectory((Join-Path $tmp ("folo-uia-" + [guid]::NewGuid()))).FullName
@@ -62,8 +79,7 @@ $check = {
         $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
         if ($root.Current.ProcessId -ne $process.Id) { throw "Unexpected window" }
 
-        $chart = Find-DemoControl "Training charts"
-        $chart.SetFocus()
+        $chart = Focus-DemoChart "Training charts"
         $readout = Get-DemoValue $chart
         Wait-DemoState { $chart.Current.HasKeyboardFocus -and $readout.Current.Value -match "epoch .*mAP50" } "Chart focus or readout missing"
         if (-not $readout.Current.IsReadOnly) { throw "Chart is writable" }
@@ -147,10 +163,8 @@ $check = {
         if ($hwnd -eq [IntPtr]::Zero) { throw "No chart window" }
         $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
         if ($root.Current.ProcessId -ne $process.Id) { throw "Unexpected chart window" }
-        $pr = Find-DemoControl "Precision and recall"
-        $pr.SetFocus()
+        $pr = Focus-DemoChart "Precision and recall"
         $cursor = Get-DemoValue $pr
-        Wait-DemoState { $pr.Current.HasKeyboardFocus } "No keyboard focus on the precision and recall chart"
         [FoloDrive]::Key($hwnd, 0x24, 0)
         Wait-DemoState { $cursor.Current.Value -match '^Recall 0\.00\. All classes precision \d\.\d{3}\.' } "Missing precision reading"
         [FoloDrive]::Key($hwnd, 0x27, 0)
@@ -167,10 +181,8 @@ $check = {
         if ($hwnd -eq [IntPtr]::Zero) { throw "No model window" }
         $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
         if ($root.Current.ProcessId -ne $process.Id) { throw "Unexpected model window" }
-        $grid = Find-DemoControl "Confusion matrix"
-        $grid.SetFocus()
+        $grid = Focus-DemoChart "Confusion matrix"
         $cell = Get-DemoValue $grid
-        Wait-DemoState { $grid.Current.HasKeyboardFocus } "No keyboard focus on the matrix"
         if (-not $cell.Current.IsReadOnly -or $grid.Current.HelpText -notmatch "Rows are actual classes") { throw "Unexpected matrix pattern or help" }
         # The harness only sends keys to the process window on this private desktop.
         [FoloDrive]::Key($hwnd, 0x27, 0)

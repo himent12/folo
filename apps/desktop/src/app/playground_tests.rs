@@ -572,6 +572,22 @@ fn playground_overlays_copy_json_hover_shortcuts_and_failed_datasets_retry() {
 }
 
 #[test]
+fn compare_pane_shortcuts_reveal_the_matching_detection_and_follow_focus() {
+    let mut h = AppHarness::open_at(960., 620.);
+    h.stage_play_image();
+    h.drive_settle(|t, _, cx| t.set_play_compare(true, cx));
+    for (key, row, is_b) in [("play-inspect-b", "det-b-0", true), ("play-inspect-a", "det-0", false)] {
+        h.activate_enter(key);
+        h.settle();
+        assert!(h.is_focused(row));
+        h.drive(|t, w, cx| {
+            assert!(f32::from(t.play_side_scroll.offset().y) < 0.);
+            assert_eq!(if is_b { t.play_active_b(w, cx) } else { t.play_active(w, cx) }, Some(0));
+        });
+    }
+}
+
+#[test]
 fn playground_compare_ab_lifecycle_freshness_drag_pan_and_png_json_exports() {
     let mut h = AppHarness::open();
     let (model_a, model_b) = h.stage_play_image();

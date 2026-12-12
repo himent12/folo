@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, RenderImage, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AccessibleRole, AnyElement, Context, InteractiveElement, IntoElement, ParentElement, RenderImage,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use super::compare::{
@@ -133,6 +133,15 @@ fn class_preview_never_takes_space_from_portrait_or_short_views() {
 }
 
 impl FoloApp {
+    /// Show the selected pane's detections and highlight its first result.
+    pub(crate) fn reveal_play_detections(&mut self, is_b: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (tab, target) =
+            if is_b { (CompareSideTab::ModelB, "det-b-0") } else { (CompareSideTab::ModelA, "det-0") };
+        self.play_compare.side_tab = tab;
+        self.play_side_scroll.scroll_to_bottom();
+        self.focus_key_and_reveal(target, window, cx);
+    }
+
     /// Compute the A/B summary once per render and only from responses for the current inputs.
     pub(super) fn play_comparison(&self) -> CompareSummary {
         let eff_class = self.play_effective_class();
@@ -289,6 +298,38 @@ impl FoloApp {
                 .map_or_else(String::new, |n| if n == 1 { "1 box".into() } else { format!("{n} boxes") }),
             _ => status,
         };
+        // The pane and results rail scroll independently. Jump straight to a
+        // focusable detection so its highlight is also visible on the image.
+        let readout_width = px(self.play_stage_width(window) * 0.23);
+        let inspect = if state.count.is_some_and(|n| n > 0) && !state.loading && state.error.is_none() {
+            let (key, label) = if is_b {
+                ("play-inspect-b", "Inspect Model B detections")
+            } else {
+                ("play-inspect-a", "Inspect Model A detections")
+            };
+            let link = row(2.)
+                .id(key)
+                .accessible(label, AccessibleRole::Button)
+                .h(px(22.))
+                .px(px(4.))
+                .flex_none()
+                .max_w(readout_width)
+                .child(text(ty::SM, t.text_secondary).tnum().min_w_0().ellipsis().child(readout))
+                .child(icon("icons/chevron-right.svg", 12., t.text_secondary).flex_none())
+                .tooltip(crate::controls::tip(label, None));
+            self.play_ctx(window, cx)
+                .bind(super::hover_bg(t, link), key, radius::SM, move |app, w, cx| {
+                    app.reveal_play_detections(is_b, w, cx);
+                })
+                .into_any_element()
+        } else {
+            text(ty::SM, if state.error.is_some() { t.danger_text } else { t.text_tertiary })
+                .max_w(readout_width)
+                .tnum()
+                .ellipsis()
+                .child(readout)
+                .into_any_element()
+        };
         let header = row(6.)
             .id(header_id)
             .h(px(30.))
@@ -299,13 +340,7 @@ impl FoloApp {
             .tooltip(crate::controls::tip(tip_str, None))
             .child(badge(t, side, tone).flex_none())
             .child(text(ty::SM, t.text_primary).med().grow_min0().ellipsis().child(model_name.to_string()))
-            .child(
-                text(ty::SM, if state.error.is_some() { t.danger_text } else { t.text_tertiary })
-                    .max_w(px(self.play_stage_width(window) * 0.23))
-                    .tnum()
-                    .ellipsis()
-                    .child(readout),
-            );
+            .child(inspect);
         let retry_overlay = state.error.map(|msg| {
             let retry = self.play_ctx(window, cx).retry(retry_key, move |a, _, cx| {
                 if is_b { a.rerun_predict_b(cx) } else { a.rerun_predict(cx) }
@@ -780,7 +815,7 @@ impl FoloApp {
                     self.play_filter_a(&p.boxes, self.play_effective_class())
                 };
                 let active = if is_b { self.play_active_b(window, cx) } else { self.play_active(window, cx) };
-                let (col_hdr, rows) = self.play_det_rows(t, is_b, &vis, active, 64., false, window, cx);
+                let (col_hdr, rows) = self.play_det_rows(t, is_b, &vis, active, 64., true, window, cx);
                 col(1.)
                     .px(px(8.))
                     .pb(px(12.))

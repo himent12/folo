@@ -4,7 +4,8 @@
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, Div, FontWeight, Hsla, IntoElement, ParentElement, Styled, Window, div, px, relative,
+    AnyElement, Context, Div, FontWeight, Hsla, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled, Window, div, px, relative,
 };
 
 use super::cells::{delta_el, tnum_right};
@@ -465,6 +466,7 @@ impl FoloApp {
             .collect();
         let failed: Vec<_> =
             loads.iter().enumerate().filter_map(|(i, l)| l.error().map(|e| (i, e.clone()))).collect();
+        let name_width = (self.content_width(w) * 0.21).clamp(160., 248.);
         let mut u = self.bui(t, w, cx);
         if !loads.iter().any(|l| l.ready().is_some()) {
             if let Some((idx, err)) = failed.first() {
@@ -504,6 +506,19 @@ impl FoloApp {
         });
         let results: Vec<Option<&BenchResult>> = loads.iter().map(|l| l.ready()).collect();
 
+        // Keep the entry name beside every bar, including missing results.
+        // The comparison header can be several viewports above these groups.
+        let bar_name = |id: String, slot: usize| {
+            let entry = &shown[slot];
+            id_div(id)
+                .w(px(name_width))
+                .flex_none()
+                .tooltip(crate::controls::tip(entry.name.clone(), None))
+                .child(
+                    sm(if slot == 0 { t.text_primary } else { t.text_secondary }, entry.name.clone())
+                        .ellipsis(),
+                )
+        };
         let cond_rows = compare_condition_rows(b, &results);
         let no_rob: Vec<&str> = shown
             .iter()
@@ -513,7 +528,7 @@ impl FoloApp {
             .collect();
         let robustness_panel = (!cond_rows.is_empty()).then(|| {
             let body = vpad(10., 16., 10.)
-                .children(cond_rows.iter().map(|row| {
+                .children(cond_rows.iter().enumerate().map(|(index, row)| {
                     let base_v = (!stale[0]).then_some(row.values[0]).flatten();
                     bar_group_row(
                         sm(t.text_secondary, u.app.bench_condition_name(&row.condition))
@@ -522,22 +537,19 @@ impl FoloApp {
                             .ellipsis(),
                         row.values.iter().enumerate().map(|(slot, val)| {
                             let track = bar_track(&t, *val, self.entry_color(&t, b, &shown[slot]));
+                            let bar = hstack(8.)
+                                .h(px(16.))
+                                .child(bar_name(format!("bench-condition-{index}-{slot}"), slot))
+                                .child(track);
                             match val {
                                 Some(v) => {
                                     let delta = (slot > 0 && !stale[slot])
                                         .then(|| base_v.map(|bv| delta_el(&t, v * 100., bv * 100., 0, true)))
                                         .flatten();
-                                    hstack(8.)
-                                        .h(px(16.))
-                                        .child(track)
-                                        .child(tnum_right(38., t.text_primary, pct(*v)))
+                                    bar.child(tnum_right(38., t.text_primary, pct(*v)))
                                         .child(w_fix(36.).flex().justify_end().children(delta))
                                 }
-                                None => hstack(8.).h(px(16.)).child(track).child(tnum_right(
-                                    82.,
-                                    t.text_tertiary,
-                                    "–",
-                                )),
+                                None => bar.child(tnum_right(82., t.text_tertiary, "–")),
                             }
                         }),
                     )
@@ -613,6 +625,7 @@ impl FoloApp {
                     row.values.iter().enumerate().map(|(slot, val)| {
                         hstack(8.)
                             .h(px(16.))
+                            .child(bar_name(format!("bench-class-{}-{slot}", row.class), slot))
                             .child(bar_track(&t, *val, self.entry_color(&t, b, &shown[slot])))
                             .child(tnum_right(
                                 46.,

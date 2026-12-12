@@ -184,7 +184,7 @@ impl FoloApp {
                     oom.then(|| crate::app::retry_batch(cfg.batch)).flatten().map(|to| {
                         let from = cfg.batch;
                         cfg.batch = to;
-                        format!("Batch lowered from {from} to {to} so the run fits in GPU memory.")
+                        format!("Batch reduced from {from} to {to} to use less GPU memory. Review the settings before starting.")
                     })
                 };
                 let run_retry = r.clone();
@@ -192,7 +192,7 @@ impl FoloApp {
                 actions.push(
                     ui.btn(
                         "run-retry-cfg",
-                        "New run from this config",
+                        retry_label(r.config.batch, cfg.batch),
                         Btn::Primary,
                         Some("icons/refresh-cw.svg"),
                         move |this, w, cx| this.open_new_run_from_run(&run_retry, &cfg, note.clone(), w, cx),
@@ -376,13 +376,13 @@ impl FoloApp {
         let msg = r.error.clone().unwrap_or_else(|| "The run failed.".into());
         let spot_hint = r.cloud.as_ref().and_then(|c| self.run_spot_recovery(r, c).failure_hint());
         let hint = if r.error_code.as_deref() == Some("not_supported") && r.config.amp {
-            "Mixed precision needs a GPU with tensor cores (and folo serve --tensor-cores); this run's device had none. New run from this config trains without it.".into()
+            "This device cannot use mixed precision. New run from this config opens the settings with mixed precision turned off.".into()
         } else if let Some(h) = spot_hint {
             h
         } else if is_gpu_oom(&msg) {
             match crate::app::retry_batch(r.config.batch) {
-                Some(to) => format!("The batch didn't fit in GPU memory. New run from this config starts with batch {to}; a smaller image size or architecture also helps."),
-                None => "The batch didn't fit in GPU memory and can't go lower: lower the image size or pick a smaller architecture in New run from this config.".into(),
+                Some(to) => format!("Batch {} exceeded GPU memory. Review a new run with batch {to} before starting, or choose a smaller image size or model.", r.config.batch),
+                None => "The smallest batch exceeded GPU memory. Choose a smaller image size or model in New run from this config.".into(),
             }
         } else {
             "See the log below for details.".into()
@@ -717,6 +717,14 @@ fn is_gpu_oom(message: &str) -> bool {
     m.contains("out of memory") || m.contains("outofmemory")
 }
 
+fn retry_label(original: u32, proposed: u32) -> String {
+    if proposed < original {
+        format!("Review with batch {proposed}")
+    } else {
+        "New run from this config".into()
+    }
+}
+
 fn failed_title(failed_epoch: u32, epochs: u32) -> String {
     if failed_epoch == 0 {
         "Failed before training started".into()
@@ -729,6 +737,8 @@ fn failed_title(failed_epoch: u32, epochs: u32) -> String {
 mod tests {
     #[test]
     fn failed_title_and_oom_recognition() {
+        assert_eq!(super::retry_label(64, 32), "Review with batch 32");
+        assert_eq!(super::retry_label(1, 1), "New run from this config");
         assert_eq!(super::failed_title(0, 2), "Failed before training started");
         assert_eq!(super::failed_title(2, 3), "Failed in epoch 2 of 3");
         assert!(super::is_gpu_oom("the GPU ran out of memory (Out of Memory: tried to allocate 2.1 GiB)"));

@@ -338,10 +338,11 @@ const SCREEN_MODIFIERS: &[(&str, &[&str])] = &[
     ("delete-confirm", &["dataset"]),
     ("new-run", &["deleted", "amp"]),
     ("model", &["bottom", "table-focus", "matrix-focus", "many-classes", "pr-focus"]),
-    ("playground", &["nms", "canvas-focus", "compare"]),
+    ("playground", &["nms", "canvas-focus", "compare", "inspect-a", "inspect-b"]),
     ("settings", &["reference", "bottom"]),
     ("bench-design", &["proposal"]),
     ("bench-entry", &["bottom"]),
+    ("bench-compare", &["bottom"]),
     ("bench", &["score-key"]),
     ("label-job", &["review", "image-error"]),
     ("world", &["frame-error"]),
@@ -547,7 +548,9 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
         }
         _ => {}
     }
-    if matches!(screen, "run-done" | "bench-entry" | "model" | "settings") && s.has("bottom") {
+    if matches!(screen, "run-done" | "bench-entry" | "bench-compare" | "model" | "settings")
+        && s.has("bottom")
+    {
         app.scroll_end_pending = 60;
     }
     if (s.has("cloud") || screen.starts_with("cloud-") || screen == "run-cloud") && !s.fail {
@@ -691,10 +694,16 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
             app.store.models = app.store.api.models().into();
             app.play_model = Some(if s.has("nms") { "m_31aa" } else { "m_44c0" }.into());
             (app.play_conf, app.play_hover) = (0.35, Some(0));
-            if s.has("compare") {
+            let inspect = s.has("inspect-a") || s.has("inspect-b");
+            if s.has("compare") || inspect {
                 app.set_play_compare(true, cx);
             }
             app.play_dataset_image("ds_3b91", "img_03417", cx);
+            if inspect {
+                app.play_hover = None;
+                app.reveal_play_detections(s.has("inspect-b"), window, cx);
+                app.reveal_pending = 90;
+            }
         }
         "kb-focus" => {
             app.kb = true;

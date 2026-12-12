@@ -205,9 +205,7 @@ impl FoloApp {
         ));
         let stacked = self.content_width(window) < 940.;
         let table = self.class_table(m, ev, &lit, !stacked, window, cx);
-        let best_conf = super::detail::run_metrics(m)
-            .and_then(|mm| operating_conf(mm.best_f1_conf, mm.precision, mm.recall))
-            .or_else(|| ev.best_f1_conf.filter(|c| c.is_finite() && (0.0..=1.0).contains(c)));
+        let best_conf = super::recommended_conf(m, Some(ev));
         let cal_dataset = ev.dataset_id.clone().or_else(|| {
             m.run_id.as_deref().and_then(|rid| self.store.run(rid)).map(|r| r.config.dataset_id.clone())
         });
@@ -220,7 +218,7 @@ impl FoloApp {
         });
         let cal_state = self.store.calibrations.get(&m.id).cloned();
         let cal_loading = matches!(cal_state, Some(Load::Loading));
-        let cal_ready = matches!(&cal_state, Some(Load::Ready(cal)) if !cal.is_empty());
+        let cal_ready = matches!(&cal_state, Some(Load::Ready(cal)) if super::useful_calibration(cal));
 
         let (cal_btn, open_pg_btn) = {
             let mut u = self.mctx(window, cx);
@@ -259,8 +257,10 @@ impl FoloApp {
                 .tooltip(tip(
                     if cal_ready {
                         "Open in Playground with calibrated per-class thresholds applied"
-                    } else {
+                    } else if best_conf.is_some() {
                         "Open in Playground at this model's best F1 operating threshold"
+                    } else {
+                        "Inspect predictions with the current Playground settings"
                     },
                     None,
                 ))
@@ -270,11 +270,15 @@ impl FoloApp {
 
         let bar_style = |d: Div, bg: folo_ui::Hsla| d.pad_xy(16., 8.).rule_b(&t).bg(bg);
         let cal_bar: Option<AnyElement> = match cal_state {
-            Some(Load::Ready(cal)) if cal.is_empty() => Some(
+            Some(Load::Ready(cal)) if !cal_ready => Some(
                 bar_style(row(8.), t.bg_raised)
                     .child(muted_wrap(
                         &t,
-                        "No ground-truth boxes in this split to calibrate per-class thresholds.",
+                        if cal.is_empty() {
+                            "No ground-truth boxes in this split to calibrate per-class thresholds."
+                        } else {
+                            "Calibration found no useful confidence threshold on this split."
+                        },
                     ))
                     .into_any_element(),
             ),
@@ -344,8 +348,11 @@ impl FoloApp {
             _ => None,
         };
 
-        let header_meta = best_conf
-            .map_or_else(|| "IoU 0.50".into(), |c| format!("IoU 0.50 · best F1 @ {}", fmt_threshold(c)));
+        let header_meta = match best_conf {
+            Some(c) => format!("IoU 0.50 · best F1 @ {}", fmt_threshold(c)),
+            None if ev.best_f1_conf.is_some() => "IoU 0.50 · no useful threshold".into(),
+            None => "IoU 0.50".into(),
+        };
         panel_col(&t)
             .grow_min0()
             .child(
@@ -418,6 +425,21 @@ mod tests {
     fn a_curve_ends_at_its_last_recall_with_precision() {
         assert_eq!(trim_tail(vec![(0., 1.), (0.5, 0.5), (1., 0.)]), vec![(0., 1.), (0.5, 0.5)]);
         assert!(trim_tail(vec![(0., 0.), (1., 0.)]).is_empty());
+    }
+
+    #[test]
+    fn zero_f1_has_no_recommended_cutoff_even_if_the_model_has_older_metrics() {
+        use crate::api::{Backend, mock::MockBackend};
+        let api = MockBackend::new(4200, true);
+        let m = api.models().unwrap().into_iter().find(|m| m.run_id.is_some()).unwrap();
+        let mut ev = api.model_eval(&m.id).unwrap();
+        ev.best_f1_conf = Some(1.);
+        assert_eq!(super::super::recommended_conf(&m, Some(&ev)), Some(1.));
+        for c in &mut ev.per_class {
+            c.precision = 0.;
+            c.recall = 0.;
+        }
+        assert_eq!(super::super::recommended_conf(&m, Some(&ev)), None);
     }
 
     #[test]

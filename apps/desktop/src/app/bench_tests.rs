@@ -681,22 +681,35 @@ fn bench_narrow_viewports_leaderboard_plan_show_more_kpi_and_compare_headers() {
         let mut h = AppHarness::open_at(width, height);
         h.nav(Route::BenchCompare(B_CMP.into()));
         assert_eq!(h.is_mounted("bench-cmp-head-be_3c03"), width <= 800.);
-        let mut swatches = quads_in(h.scene(), |q| {
+        let scene = h.scene();
+        let mut swatches = quads_in(scene, |q| {
             (sp(q.bounds.size.width) - 12.).abs() <= 1.
                 && (sp(q.bounds.size.height) - 4.).abs() <= 1.
                 && (260. ..=480.).contains(&sp(q.bounds.origin.y))
         });
         swatches.sort_by(|a, b| sp(a.bounds.origin.y).total_cmp(&sp(b.bounds.origin.y)));
-        let head: Vec<_> = swatches.into_iter().take(4).collect();
+        let mut head: Vec<_> = swatches.into_iter().take(4).collect();
         assert_eq!(head.len(), 4);
+        head.sort_by(|a, b| sp(a.bounds.origin.x).total_cmp(&sp(b.bounds.origin.x)));
         let y0 = sp(head[0].bounds.origin.y);
         assert!(head.iter().all(|sw| (sp(sw.bounds.origin.y) - y0).abs() <= 1.5));
-        let names = sprites_in(h.scene(), |s| (y0 - 12. ..=y0 + 18.).contains(&sp(s.bounds.origin.y)));
-        assert!(!names.is_empty());
+        // Measure the text beside each swatch. A window-wide strip also
+        // catches sidebar icons and the tops of the baseline buttons below.
+        let mut names = Vec::new();
+        for (i, swatch) in head.iter().enumerate() {
+            let left = sp(swatch.bounds.right());
+            let right = head.get(i + 1).map_or(width, |s| sp(s.bounds.origin.x));
+            let glyphs = sprites_in(scene, |s| {
+                let (x, y, _, bottom) = rect_of(s.bounds);
+                (left..right).contains(&x) && (y0 - 7. ..=y0 + 11.).contains(&((y + bottom) / 2.))
+            });
+            assert!(!glyphs.is_empty(), "missing entry name in column {i} at {width}×{height}");
+            names.extend(glyphs);
+        }
         let (min_y, _) = span(names.iter().map(|s| sp(s.bounds.origin.y)));
         let (_, max_b) = span(names.iter().map(|s| sp(s.bounds.bottom())));
-        assert!(max_b - min_y <= 18.);
-        assert_sprites_unclipped(names, None, &format!("compare headers {width}×{height}"));
+        assert!(max_b - min_y <= 18., "compare names at {width}×{height} span {min_y} to {max_b}");
+        assert_sprites_unclipped(names, Some(width), &format!("compare headers {width}×{height}"));
     }
 
     // Deleting a benchmark clears pinned entry, expanded errors, plan preview, and selected image.

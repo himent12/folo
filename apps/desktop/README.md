@@ -185,6 +185,14 @@ In **Settings**, use **Jump to** to reach Connection, Appearance or Shortcuts by
 Throughput appear when the server supports them. In **New run**, Model scale and Batch size have separate
 controls. The summary stays visible as you scroll. To check provider setup, use `--scenario cloud-connect+remote`
 for a remote FOLO server and `--scenario cloud-connect+colab` for Colab.
+If a run exhausts GPU memory, the recovery button shows the smaller batch size when one is available.
+It opens the new run form so you can review the settings before training.
+
+In Playground **Compare A/B**, activate the box count on either image to open that model’s detection
+list. Moving focus down the list highlights each box and shows its class and confidence above the image.
+Try `--scenario playground+inspect-a` or `--scenario playground+inspect-b` to check each pane.
+Models with no correct detections in validation offer no recommended threshold. You can still try them
+with the usual Playground settings.
 
 On Windows, [UI Automation](ui/README.md#windows-ui-automation) exposes the sidebar, named buttons and
 switches, numeric New run fields, and selected sliders, dropdowns and segmented controls. Focus Training
@@ -406,6 +414,8 @@ default plan). A benchmark's page has three underline tabs, each with its count:
   **Import predictions** (JSON/JSONL external predictions validated against the benchmark and uploaded in bounded
   parts), and Run: a model of the server that knows the benchmark's classes (the others are listed, off), or a coding
   agent (servers with `agent_labeling`, reporting confidences for calibration when available).
+  The per-condition and per-class charts label each bar with its entry. Use
+  `--scenario bench-compare+bottom` to check the per-class comparison.
 - **Plan**: each condition with the benchmark's first image under it, its severities and its share of robustness;
   **Design with an agent** proposes a plan beside the current one while no entry has run.
 - **Loops**: the self-improvement loops with their verdicts, and **New loop** (a teacher with the benchmark's
