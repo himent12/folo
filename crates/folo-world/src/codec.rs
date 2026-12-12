@@ -100,16 +100,17 @@ pub(crate) fn to_device_dtype(mut t: Tensor, device: Device, dtype: DType) -> Re
 
 #[inline]
 pub(crate) fn tensor_to_cpu_f32(t: &Tensor) -> Result<Vec<f32>> {
-    let cpu = to_device_dtype(t.clone(), Device::Cpu, DType::F32)?;
-    Ok(cpu.to_vec::<f32>()?)
+    let f32_t = if t.dtype() == DType::F32 { t.clone() } else { t.to_dtype(DType::F32)? };
+    Ok(f32_t.to_vec::<f32>()?)
 }
 
-/// Move `m` to `(dtype, device)` only when either differs from default `F32` / `Cpu`.
+/// Move `m` to `(dtype, device)` when any tensor differs from the target dtype or device.
 pub(crate) fn move_module_to(m: &mut dyn Module, dt: DType, dev: Device) -> Result<()> {
-    if dt != DType::F32 {
+    let tensors = m.named_tensors();
+    if tensors.iter().any(|t| t.tensor.dtype() != dt) {
         m.to_dtype(dt)?;
     }
-    if !dev.is_cpu() {
+    if tensors.iter().any(|t| t.tensor.device() != dev) {
         m.to_device(dev)?;
     }
     Ok(())
@@ -234,14 +235,16 @@ fn pack_episode_context(
     for slot in 0..context_len {
         let img = if slot < pad { &frames[0] } else { &frames[src_start + (slot - pad)] };
         if img.width != ew || img.height != eh {
+            let ctx = branch_idx.map_or(String::new(), |i| format!(" of branch {i}"));
             return Err(WorldError::Invalid(format!(
-                "context frame {slot} has resolution {}x{}, expected {ew}x{eh}",
+                "context frame {slot}{ctx} has resolution {}x{}, expected {ew}x{eh}",
                 img.width, img.height
             )));
         }
         if img.data.len() != frame_elems {
+            let ctx = branch_idx.map_or(String::new(), |i| format!(" of branch {i}"));
             return Err(WorldError::Invalid(format!(
-                "context frame {slot} buffer length {} does not match {ew}x{eh}x3",
+                "context frame {slot}{ctx} buffer length {} does not match {ew}x{eh}x3",
                 img.data.len()
             )));
         }
@@ -261,10 +264,20 @@ pub fn images_to_context_tensor(
     device: Device,
     dtype: DType,
 ) -> Result<Tensor> {
+    if frames.is_empty() {
+        return Err(WorldError::Invalid("context frames cannot be empty".into()));
+    }
     check_pos_usize(context_len, "context_len")?;
     let [ew, eh] = expected_size;
     let (w, h) = (ew as usize, eh as usize);
-    let mut buf = vec![0.0f32; context_len * 3 * w * h];
+    let total_elems = context_len
+        .checked_mul(3)
+        .and_then(|c| c.checked_mul(w))
+        .and_then(|cw| cw.checked_mul(h))
+        .ok_or_else(|| {
+            WorldError::Invalid(format!("context tensor [1, 3*{context_len}, {h}, {w}] overflows"))
+        })?;
+    let mut buf = vec![0.0f32; total_elems];
     pack_episode_context(frames, context_len, expected_size, None, &mut buf)?;
     to_device_dtype(Tensor::from_vec(buf, [1, 3 * context_len, h, w])?, device, dtype)
 }
@@ -281,11 +294,22 @@ pub(crate) fn images_batch_to_context_tensor(
     if episodes.is_empty() {
         return Err(WorldError::Invalid("context episode batch cannot be empty".into()));
     }
+    for (ep_idx, frames) in episodes.iter().enumerate() {
+        if frames.is_empty() {
+            return Err(WorldError::Invalid(format!("context frames for branch {ep_idx} cannot be empty")));
+        }
+    }
     check_pos_usize(context_len, "context_len")?;
     let b = episodes.len();
     let [ew, eh] = expected_size;
     let (w, h) = (ew as usize, eh as usize);
-    let ep_elems = context_len * 3 * w * h;
+    let ep_elems = context_len
+        .checked_mul(3)
+        .and_then(|c| c.checked_mul(w))
+        .and_then(|cw| cw.checked_mul(h))
+        .ok_or_else(|| {
+            WorldError::Invalid(format!("context batch tensor [{b}, 3*{context_len}, {h}, {w}] overflows"))
+        })?;
     let total_elems = b.checked_mul(ep_elems).ok_or_else(|| {
         WorldError::Invalid(format!("context batch tensor [{b}, {}, {h}, {w}] overflows", 3 * context_len))
     })?;

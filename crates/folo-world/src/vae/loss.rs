@@ -157,10 +157,12 @@ impl VaeLoss {
             let l1_t = charbonnier_mean_from_sq(&sq, eps, eps_sq)?;
 
             let grad_t = if cfg.grad_weight > 0.0 && h >= 2 && w >= 2 {
-                let dx_d = diff.narrow(3, 1, w - 1)?.sub(&diff.narrow(3, 0, w - 1)?)?;
-                let dy_d = diff.narrow(2, 1, h - 1)?.sub(&diff.narrow(2, 0, h - 1)?)?;
-                let dx_l = charbonnier_mean(&dx_d, eps, eps_sq)?;
-                let dy_l = charbonnier_mean(&dy_d, eps, eps_sq)?;
+                let pred_dx = recon_f32.narrow(3, 1, w - 1)?.sub(&recon_f32.narrow(3, 0, w - 1)?)?;
+                let tgt_dx = target_f32.narrow(3, 1, w - 1)?.sub(&target_f32.narrow(3, 0, w - 1)?)?;
+                let pred_dy = recon_f32.narrow(2, 1, h - 1)?.sub(&recon_f32.narrow(2, 0, h - 1)?)?;
+                let tgt_dy = target_f32.narrow(2, 1, h - 1)?.sub(&target_f32.narrow(2, 0, h - 1)?)?;
+                let dx_l = charbonnier_mean(&pred_dx.sub(&tgt_dx)?, eps, eps_sq)?;
+                let dy_l = charbonnier_mean(&pred_dy.sub(&tgt_dy)?, eps, eps_sq)?;
                 Some(dx_l.add(&dy_l)?.mul_scalar(0.5)?)
             } else {
                 None

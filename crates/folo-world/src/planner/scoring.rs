@@ -279,8 +279,11 @@ impl TrajectoryAccumulator {
             let a = a_raw.clamp(0.0, 1.0);
             let s = self.survivals[b];
             let next_surv = (s * a).clamp(0.0, 1.0);
-            let weight = if self.survival_weighting { s } else { 1.0 };
-            let step_val = weight * (r - self.terminal_penalty * d);
+            let step_val = if self.survival_weighting {
+                s * r - self.terminal_penalty * s * d
+            } else {
+                r - self.terminal_penalty * d
+            };
             let mut term_val = 0.0f64;
             for &(tb, surv_weighted, kind) in &bonuses {
                 if let Some(tb) = tb {

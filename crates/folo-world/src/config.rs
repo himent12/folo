@@ -423,11 +423,14 @@ impl WorldModelConfig {
                 || !self.memory_channels.is_multiple_of(4)
                 || !self.memory_channels.is_multiple_of(group_align)
             {
+                let rule = if spec.groups <= 4 {
+                    "0 or a multiple of 4".into()
+                } else {
+                    format!("0, 4, or a multiple of {}", spec.groups)
+                };
                 return Err(WorldError::Invalid(format!(
-                    "memory_channels must be 0 or aligned to {} in 4..={MAX_MEMORY_CHANNELS} for scale {:?}, got {}",
-                    spec.groups.max(4),
-                    self.scale,
-                    self.memory_channels
+                    "memory_channels must be {rule} in 4..={MAX_MEMORY_CHANNELS} for scale {:?}, got {}",
+                    self.scale, self.memory_channels
                 )));
             }
         }

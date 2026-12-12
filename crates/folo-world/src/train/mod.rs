@@ -57,8 +57,8 @@ pub(crate) fn is_better_fitness(
 ) -> bool {
     fitness.is_finite()
         && match (best_from_val, from_val, best_fitness) {
-            (_, _, None) | (false, true, _) => true,
             (true, false, _) => false,
+            (false, true, _) | (_, _, None) => true,
             (_, _, Some(prev)) => !prev.is_finite() || fitness > prev,
         }
 }
