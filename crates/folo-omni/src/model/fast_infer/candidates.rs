@@ -17,15 +17,17 @@ pub(crate) const OMNI_CANDIDATE_READBACK: usize = 1024;
 /// `(device, nms, iou_alpha)` without changing semantics.
 #[inline]
 pub(crate) fn can_use_gpu_candidate_decode(device: Device, nms: &NmsConfig, iou_alpha: f32) -> bool {
+    // The shader extracts a superset with one strict threshold. With no score
+    // adjustment the extraction floor is identical for O2m and O2o. Keep
+    // degenerate/subnormal cutoffs on the reference path (GPU flush-to-zero).
+    let floor = nms.candidate_conf();
     !device.is_cpu()
         && !nms.multi_label
         && nms.fusion == BoxFusion::None
         && nms.score == ScoreRule::None
-        && nms.per_class_conf.is_none()
-        && !nms.conf_inclusive
-        && nms.conf.is_finite()
-        && nms.conf > 0.0
-        && nms.conf < 1.0
+        && (f32::MIN_POSITIVE..1.0).contains(&floor)
+        && (0.0..=1.0).contains(&nms.conf)
+        && nms.per_class_conf.as_ref().is_none_or(|m| m.values().all(|v| (0.0..=1.0).contains(v)))
         && iou_alpha.is_finite()
         && (0.0..=1.0).contains(&iou_alpha)
 }
@@ -128,12 +130,15 @@ pub(crate) fn decode_one_image_records(rec: &[u32], mode: HeadMode, nms: &NmsCon
     if rec.is_empty() {
         return Vec::new();
     }
+    // Leave class cutoffs to the shared selectors. An O2o top-k slot can be
+    // occupied by a class that is later filtered out, without backfilling it.
+    let floor = nms.candidate_conf_for(mode);
     let mut cands = Vec::with_capacity(rec.len() / W);
     for chunk in rec.as_chunks::<W>().0 {
         let anchor = chunk[0];
         let class = chunk[1];
         let score = f32::from_bits(chunk[2]);
-        if score.is_nan() || score <= nms.conf {
+        if score.is_nan() || score <= floor {
             continue;
         }
         let bbox = Xyxy::new(
@@ -239,6 +244,48 @@ mod tests {
     use super::decode_candidate_records_host;
 
     #[test]
+    fn class_cutoffs_preserve_inclusive_scores_and_head_specific_ranking() {
+        // The strongest box fails its own cutoff. O2o selects its top-k first,
+        // while O2m should give the second anchor the vacant place.
+        let record = |anchor: u32, class: u32, score: f32| {
+            [anchor, class, score.to_bits(), 0, 0, 1f32.to_bits(), 1f32.to_bits()]
+        };
+        let records = [record(1, 1, 0.125), record(0, 0, 0.75)].concat();
+        let mut nms = NmsConfig {
+            conf: 0.5,
+            max_det: 1,
+            per_class_conf: Some([(0, 0.8), (1, 0.125)].into()),
+            conf_inclusive: true,
+            ..NmsConfig::default()
+        };
+        assert!(super::can_use_gpu_candidate_decode(folo_core::Device::Gpu(0), &nms, 0.0));
+        let o2m = super::decode_one_image_records(&records, HeadMode::O2m, &nms);
+        assert_eq!(o2m.len(), 1);
+        assert_eq!((o2m[0].class, o2m[0].score), (1, 0.125));
+        assert!(super::decode_one_image_records(&records, HeadMode::O2o, &nms).is_empty());
+        nms.conf_inclusive = false;
+        assert!(super::decode_one_image_records(&records, HeadMode::O2m, &nms).is_empty());
+        nms.max_det = 2;
+        assert_eq!(
+            super::decode_one_image_records(
+                &[record(2, 2, 0.6), record(1, 1, 0.2)].concat(),
+                HeadMode::O2o,
+                &nms
+            )
+            .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn unsupported_class_cutoffs_stay_on_the_reference_path() {
+        for threshold in [0., f32::from_bits(2), -0.1, 1.1, f32::INFINITY, f32::NAN] {
+            let nms = NmsConfig::default().with_per_class_conf([(1, threshold)].into());
+            assert!(!super::can_use_gpu_candidate_decode(folo_core::Device::Gpu(0), &nms, 0.5));
+        }
+    }
+
+    #[test]
     fn decode_candidate_records_host_rejects_mismatched_len() {
         let cands_host = vec![0u32; 5];
         let nms = NmsConfig::default();
@@ -318,5 +365,31 @@ mod tests {
             "GPU sparse IoU tie-breaking must match dense HeadOutputV2::detections"
         );
         assert!((sparse_dets[0].score - dense_dets[0].score).abs() < 1e-6);
+
+        // The winning score is exactly 0.5; the scalar fallback alone would discard it.
+        let calibrated =
+            NmsConfig { conf: 0.7, conf_inclusive: true, per_class_conf: Some([(0, 0.5)].into()), ..nms };
+        let dense = dense_head.detections(&calibrated, alpha).unwrap().pop().unwrap();
+        let candidates = super::gpu_detect_candidates_in_plan(
+            &box_raw,
+            &cls_raw,
+            Some(&iou_raw),
+            &anchors_t,
+            reg_max,
+            num_classes,
+            calibrated.candidate_conf_for(HeadMode::O2m),
+            alpha,
+        )
+        .unwrap()
+        .expect("GPU detect_candidates supported");
+        let sparse =
+            super::finish_gpu_candidate_tensors(&candidates, num_anchors, HeadMode::O2m, &calibrated)
+                .unwrap()
+                .pop()
+                .unwrap();
+        assert_eq!(dense.len(), 1);
+        assert_eq!(sparse.len(), 1);
+        assert_eq!(sparse[0].class, dense[0].class);
+        assert_eq!(sparse[0].score, dense[0].score);
     }
 }

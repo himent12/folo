@@ -279,6 +279,20 @@ training regime with zero extra ODE evaluations), and compiles the full step int
 `fork_state()` and `restore_state()` are O(1) with zero GPU copies, and `OmniRolloutStep::anticipated_detections()`
 decodes next-frame boxes directly from `FuturePyramid` with zero pixel re-encoding.
 
+### Class-specific confidence in GPU inference
+
+Use `NmsConfig::with_per_class_conf` to lower the threshold for a hard-to-see class while
+keeping the default cutoff for other classes. For example, `NmsConfig::default().with_per_class_conf([(1, 0.14)].into())`
+keeps the default 0.25 for classes other than class 1. These values illustrate the API. Choose
+cutoffs on labeled validation data for the environment.
+
+Single-label detection, reflex, temporal and future prediction can reuse GPU plans with class-specific
+or inclusive thresholds. The shader extracts candidates at a shared lower bound. The host applies
+the individual thresholds in the normal NMS or top-k order. Changing that lower bound selects a
+different plan. Multi-label decoding, box fusion, score adjustments and unsupported cutoffs (including
+zero) keep the reference path. Run `cargo bench -p folo-omni --bench omni_speed -- --reflex-thresholds`
+to compare planned and eager execution.
+
 ### `TemporalDetectEngine` (streaming predictive detection & anticipation)
 Streams live frames through `FoloOmniModel` or `LatentOmniModel`, compiling hot streaming steps into a single cached
 `folo_gpu::ForwardPlans::run_many` command list (with in-plan `Tensor::detect_candidates`, decoder-skipping action

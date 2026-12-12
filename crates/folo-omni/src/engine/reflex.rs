@@ -426,8 +426,8 @@ impl OmniReflexRunner {
             Some(_) => 2u64,
             None => 0u64,
         };
-        let conf_alpha_bits =
-            (self.nms.conf.to_bits() as u64) | ((canonical_f32_bits(eff_iou_alpha) as u64) << 32);
+        let floor = self.nms.candidate_conf_for(head_mode);
+        let conf_alpha_bits = (floor.to_bits() as u64) | ((canonical_f32_bits(eff_iou_alpha) as u64) << 32);
         let strides_01 = (strides[0] as u64) | ((strides[1] as u64) << 32);
         let ac_meta_a =
             ac.map_or(0u64, |a| (a.config().feature_dim as u64) | ((a.config().action.size() as u64) << 32));
@@ -508,7 +508,7 @@ impl OmniReflexRunner {
                     &anchors_t,
                     reg_max,
                     num_classes,
-                    self.nms.conf,
+                    floor,
                     eff_iou_alpha,
                 )?
                 else {

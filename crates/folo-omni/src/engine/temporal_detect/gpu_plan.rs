@@ -251,8 +251,9 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             };
             let strides_01 = (strides[0] as u64) | ((strides[1] as u64) << 32);
             let strides_2 = strides[2] as u64;
+            let floor = self.nms.candidate_conf_for(head_mode);
             let conf_alpha_bits =
-                (self.nms.conf.to_bits() as u64) | ((canonical_f32_bits(eff_iou_alpha) as u64) << 32);
+                (floor.to_bits() as u64) | ((canonical_f32_bits(eff_iou_alpha) as u64) << 32);
             let plan_key: TemporalPlanKey = [
                 flags,
                 dt_tag,
@@ -391,7 +392,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     &anchors_t,
                     reg_max,
                     num_classes,
-                    self.nms.conf,
+                    floor,
                     eff_iou_alpha,
                 )?
                 else {
@@ -532,7 +533,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                             &anchors_t,
                             reg_max,
                             num_classes,
-                            self.nms.conf,
+                            floor,
                             eff_iou_alpha,
                         )?
                         else {

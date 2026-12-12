@@ -561,7 +561,8 @@ impl FoloOmniModel {
         };
         let anchors_t = cached_omni_anchors_tensor(dev, pixel_hw, strides)?;
         let (s01, s2) = pack_strides_key(strides);
-        let conf_alpha_bits = (nms.conf.to_bits() as u64) | ((eff_iou_alpha.to_bits() as u64) << 32);
+        let floor = nms.candidate_conf_for(mode);
+        let conf_alpha_bits = (floor.to_bits() as u64) | ((eff_iou_alpha.to_bits() as u64) << 32);
         let plan_key = [
             VISION_PLAN_DETECT_CANDS_TAG,
             eval_o2o as u64,
@@ -593,7 +594,7 @@ impl FoloOmniModel {
                 &anchors_t,
                 reg_max,
                 num_classes,
-                nms.conf,
+                floor,
                 eff_iou_alpha,
             )?
             else {
@@ -648,7 +649,8 @@ impl FoloOmniModel {
             let use_iou = has_iou_head && iou_alpha > 0.0;
             let eff_iou_alpha = if use_iou { iou_alpha } else { 0.0 };
             let anchors_t = cached_omni_anchors_tensor(dev, input_hw, strides)?;
-            let conf_alpha_bits = (nms.conf.to_bits() as u64) | ((eff_iou_alpha.to_bits() as u64) << 32);
+            let floor = nms.candidate_conf_for(mode);
+            let conf_alpha_bits = (floor.to_bits() as u64) | ((eff_iou_alpha.to_bits() as u64) << 32);
             let plan_key = [
                 FUTURE_PLAN_CANDS_TAG,
                 eval_o2o as u64,
@@ -676,7 +678,7 @@ impl FoloOmniModel {
                     &anchors_t,
                     reg_max,
                     num_classes,
-                    nms.conf,
+                    floor,
                     eff_iou_alpha,
                 )?
                 else {

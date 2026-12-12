@@ -28,7 +28,7 @@ use folo_nn::Module;
 use folo_omni::engine::BatchedPriorMode;
 use folo_omni::{
     BatchedOmniRolloutEngine, FoloOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniModelConfig,
-    OmniPlanner, OmniPlannerConfig, OmniRolloutEngine, OmniScale, TemporalDetectEngine,
+    OmniPlanner, OmniPlannerConfig, OmniReflexRunner, OmniRolloutEngine, OmniScale, TemporalDetectEngine,
 };
 use folo_vision::model::v2::{DEFAULT_IOU_FUSION_ALPHA, FoloV2Config, FoloV2Model};
 use folo_vision::nms::NmsConfig;
@@ -561,6 +561,41 @@ fn bench_planners(dtypes: &[(&str, DType)], dev: Device) {
     }
 }
 
+/// Compare per-class cutoffs on the reference and cached paths with identical images and weights.
+fn bench_reflex_thresholds(dtypes: &[(&str, DType)], dev: Device) {
+    let frames = make_arena_frames(256, 8);
+    let nms = NmsConfig {
+        conf: 0.25,
+        per_class_conf: Some([(1, 0.14), (2, 0.45)].into()),
+        conf_inclusive: true,
+        ..NmsConfig::default()
+    };
+    for &(label, dtype) in dtypes {
+        let model = make_omni_nano(256, 9, dtype, dev);
+        for planned in [false, true] {
+            let mut runner = OmniReflexRunner::new(nms.clone(), DEFAULT_IOU_FUSION_ALPHA).unwrap();
+            runner.set_plans_enabled(planned);
+            for frame in &frames {
+                runner.step(&model, None, frame).unwrap();
+            }
+            let before = runner.plan_replays();
+            let mut elapsed = Vec::with_capacity(40);
+            for frame in frames.iter().cycle().take(40) {
+                let start = Instant::now();
+                std::hint::black_box(runner.step(&model, None, frame).unwrap());
+                elapsed.push(start.elapsed().as_secs_f64() * 1e3);
+            }
+            elapsed.sort_by(f64::total_cmp);
+            println!(
+                "Reflex 256x256 {label} plans={planned} replays={}/40 median={:.3} ms p90={:.3} ms",
+                runner.plan_replays() - before,
+                (elapsed[19] + elapsed[20]) * 0.5,
+                elapsed[35]
+            );
+        }
+    }
+}
+
 fn main() {
     let force_cpu = std::env::args().any(|a| a == "--cpu");
     let use_tensor_cores = std::env::args().any(|a| a == "--tensor-cores");
@@ -597,6 +632,10 @@ fn main() {
         }
     };
 
+    if std::env::args().any(|a| a == "--reflex-thresholds") {
+        bench_reflex_thresholds(&dtypes, dev);
+        return;
+    }
     println!("\n=== Parameter counts (64x64, context=4, discrete=9, 4 classes, reward/done=true) ===");
     let classes = arena_classes();
     for scale in OmniScale::ALL {
