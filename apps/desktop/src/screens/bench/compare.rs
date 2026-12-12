@@ -665,14 +665,23 @@ impl FoloApp {
                             ap.map_or_else(|| "–".into(), f3),
                         ))
                         .when(coverage, |d| {
-                            let graded = match result {
+                            let (graded, partial) = match result {
                                 Some((_, n)) if !stale[slot] && *n < row.truths => {
-                                    format!("{} of {} graded", int(*n), int(row.truths))
+                                    (format!("{} of {} graded", int(*n), int(row.truths)), true)
                                 }
-                                Some((_, n)) => format!("{} graded", int(*n)),
-                                None => "–".into(),
+                                Some((_, n)) => (format!("{} graded", int(*n)), false),
+                                None => ("–".into(), false),
                             };
-                            d.child(tnum_right(144., t.text_secondary, graded))
+                            d.child(
+                                hstack(6.)
+                                    .w(px(204.))
+                                    .flex_none()
+                                    .justify_end()
+                                    .when(partial, |d| {
+                                        d.child(badge(&t, "Partial", Tone::Neutral).h(px(16.)))
+                                    })
+                                    .child(sm_tnum(t.text_secondary, graded)),
+                            )
                         })
                 }),
             )

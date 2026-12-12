@@ -547,7 +547,16 @@ fn model_export_cli_builder_quantize_and_calibrated_thresholds_handoff() {
     });
     h.assert_keys(&["pr-copy-thresholds"]);
 
-    h.drive_settle(|t, w, cx| t.open_model_in_playground(mid.clone(), true, w, cx));
+    // Trying a model keeps the current confidence, even when calibration is available.
+    h.notify_frame(|t, _| t.play_conf = 0.53);
+    h.activate_settle("model-try");
+    h.read(|t| {
+        assert_eq!(t.route, Route::Playground);
+        assert_eq!(t.play_conf, 0.53);
+        assert!(t.play_thresholds.per_class.is_empty());
+    });
+    h.nav(Route::Model(mid.clone()));
+    h.activate_settle("pr-open-playground");
     h.read(|t| {
         let want_conf = crate::screens::playground::round_conf(expected);
         assert_eq!((t.route.clone(), t.play_model.as_deref()), (Route::Playground, Some(mid.as_str())));

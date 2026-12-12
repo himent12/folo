@@ -116,13 +116,10 @@ impl FoloApp {
                     Btn::Primary,
                     Some("icons/scan-eye.svg"),
                     move |t, w, cx| {
-                        t.open_model_in_playground(mid.clone(), true, w, cx);
+                        t.open_model_in_playground(mid.clone(), false, w, cx);
                     },
                 )
-                .tooltip(tip(
-                    "Open in Playground with calibrated or optimal F1 thresholds when available",
-                    None,
-                ))
+                .tooltip(tip("Inspect predictions with the current Playground settings", None))
                 .into_any_element();
             acts.extend([export_btn, try_btn]);
             acts

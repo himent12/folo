@@ -105,8 +105,11 @@ impl FoloApp {
                 let (class, on, pinned) = (c.class, lit.contains(&c.class), pin == Some(c.class));
                 let key = format!("pc-row-{class}");
                 let name = m.classes.get(class as usize).cloned().unwrap_or_default();
-                let tip_txt =
-                    format!("{name} · {}", if pinned { "click to unpin" } else { "click to pin its curve" });
+                let tip_txt = format!(
+                    "{name} · class {} · {}",
+                    u64::from(class) + 1,
+                    if pinned { "click to unpin" } else { "click to pin its curve" }
+                );
                 // The scrollport clips the outside focus ring. Reserve its four pixels
                 // inside the port while keeping each cell aligned with its heading.
                 let el = row_rule(&t, 8.)
@@ -151,6 +154,11 @@ impl FoloApp {
                         row(8.)
                             .grow_min0()
                             .child(div().w_fix(10.).child(class_swatch(&t, class, 8.)))
+                            .child(
+                                sm_tnum(t.text_tertiary, (u64::from(class) + 1).to_string())
+                                    .w_fix(if m.classes.len() <= 9 { 10. } else { 24. })
+                                    .text_right(),
+                            )
                             .child(
                                 sm(if on || pinned { t.text_primary } else { t.text_secondary }, name)
                                     .min_w_0()

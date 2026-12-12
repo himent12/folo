@@ -246,10 +246,10 @@ impl FoloApp {
                 .into_any_element()
             });
             let mid = m.id.clone();
-            let open_pg_btn = u
-                .btn(
+            let open_pg_btn = (cal_ready || best_conf.is_some()).then(|| {
+                u.btn(
                     "pr-open-playground",
-                    if cal_ready { "Open calibrated in Playground" } else { "Open in Playground" },
+                    if cal_ready { "Use calibrated cutoffs" } else { "Use best F1 cutoff" },
                     if cal_ready { Btn::Primary } else { Btn::Secondary },
                     Some("icons/scan-eye.svg"),
                     move |t, w, cx| t.open_model_in_playground(mid.clone(), true, w, cx),
@@ -257,14 +257,13 @@ impl FoloApp {
                 .tooltip(tip(
                     if cal_ready {
                         "Open in Playground with calibrated per-class thresholds applied"
-                    } else if best_conf.is_some() {
-                        "Open in Playground at this model's best F1 operating threshold"
                     } else {
-                        "Inspect predictions with the current Playground settings"
+                        "Open in Playground at this model's best F1 operating threshold"
                     },
                     None,
                 ))
-                .into_any_element();
+                .into_any_element()
+            });
             (cal_btn, open_pg_btn)
         };
 
@@ -364,7 +363,7 @@ impl FoloApp {
             .grow_min0()
             .child(
                 panel_header(&t, "Precision–recall").child(
-                    wrap_row(8.).child(caption(&t, &header_meta)).children(cal_btn).child(open_pg_btn),
+                    wrap_row(8.).child(caption(&t, &header_meta)).children(cal_btn).children(open_pg_btn),
                 ),
             )
             .children(cal_bar)

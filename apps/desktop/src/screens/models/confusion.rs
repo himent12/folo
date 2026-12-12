@@ -21,7 +21,7 @@ use crate::theme::{radius, theme, ty};
 use crate::ui::*;
 
 const LABEL_W: f32 = 84.;
-const CELL_MAX: f32 = 76.;
+const CELL_MAX: f32 = 88.;
 const RAIL_W: f32 = 300.;
 const MIN_ROW: u32 = 20;
 
@@ -140,8 +140,9 @@ impl FoloApp {
         let columns = col_page.end() - col_page.start + 1;
         let mut labels: Vec<_> = (0..classes).map(|i| class_name(&m.classes, i)).collect();
         labels.push("Missed".into());
-        let row_sums: Vec<u32> = ev.confusion.iter().map(|r| r.iter().sum::<u32>().max(1)).collect();
-        let share = |r: usize, v: u32| v as f32 / row_sums[r] as f32;
+        let row_sums: Vec<u64> =
+            ev.confusion.iter().map(|r| r.iter().copied().map(u64::from).sum()).collect();
+        let share = |r: usize, v: u32| v as f32 / row_sums[r].max(1) as f32;
         let cols = self.cm_cols.clone();
         let wide = |window: &mut Window, s: &str| crate::charts::text_width(window, s, ty::SM.size) * 1.04;
         let missed_need = wide(window, "Missed") + px(4.);
@@ -208,20 +209,34 @@ impl FoloApp {
         let readout = sel.map(|(r, c)| {
             let v = ev.confusion[r][c];
             let pct = if v == 0 { "0%".into() } else { format!("{}%", share_pct(share(r, v))) };
-            let name = |i: usize| labels.get(i).map_or("", String::as_str);
+            // Match the numbered curve rows and public UI Automation descriptions
+            // without publishing arbitrary dataset text through the provider.
+            let name = |i: usize| format!("{} (#{})", labels[i], i + 1);
             let count = int(v as u64);
             match (r == n - 1, c == n - 1) {
                 (true, true) => "No actual object or prediction for this cell.".into(),
+                (true, false) if row_sums[r] == 0 => "No false positives recorded.".into(),
+                (false, _) if row_sums[r] == 0 => {
+                    format!("No actual {} objects in this evaluation.", name(r))
+                }
                 (true, false) => format!(
-                    "False positives predicted as {}: {count} · {pct} of all false positives",
-                    name(c)
+                    "False detection of {} · {count} of {} false positives ({pct})",
+                    name(c),
+                    int(row_sums[r])
                 ),
-                (false, true) => format!("{} missed: {count} · {pct} of {} objects", name(r), name(r)),
+                (false, true) => {
+                    format!("{} missed · {count} of {} objects ({pct})", name(r), int(row_sums[r]))
+                }
                 (false, false) if r == c => {
-                    format!("{} found: {count} · {pct} of {} objects", name(r), name(r))
+                    format!("{} found · {count} of {} objects ({pct})", name(r), int(row_sums[r]))
                 }
                 (false, false) => {
-                    format!("{} predicted as {}: {count} · {pct} of {} objects", name(r), name(c), name(r))
+                    format!(
+                        "{} predicted as {} · {count} of {} objects ({pct})",
+                        name(r),
+                        name(c),
+                        int(row_sums[r])
+                    )
                 }
             }
         });
@@ -342,7 +357,7 @@ impl FoloApp {
                 });
                 d.accessible("Confusion matrix", folo_ui::AccessibleRole::Chart {
                     value,
-                    help: "Rows are actual classes, columns are predictions. Use arrows to move, Home and End within a row, Escape to clear.",
+                    help: "Rows are actual classes, columns are predictions. Numbers match the class table. Use arrows to move, Home and End within a row, Escape to clear.",
                 })
             })
             .relative()
@@ -425,7 +440,9 @@ impl FoloApp {
             .when_some(ev.split_fallback.as_ref(), |d, f| {
                 d.child(sm_wrap(t.text_secondary, f.message.clone()).full_min0())
             });
-        let rail = self.confusion_rail(ev, &labels, window, cx);
+        let matrix_max = LABEL_W + 6. + columns.max(6) as f32 * (CELL_MAX + 2.);
+        let paired = body_w >= matrix_max + 24. + RAIL_W * 2. + 24.;
+        let rail = self.confusion_rail(ev, &labels, paired, window, cx);
         let mut header = panel_header(&t, "Confusion matrix");
         if row_page.size < classes {
             header = header.child(self.matrix_pages(row_page, true, window, cx));
@@ -442,13 +459,12 @@ impl FoloApp {
                     .when(stacked, |d| d.flex_col())
                     .gap(px(24.))
                     .pad_xy(16., 12.)
+                    .child(div().grow_min0().max_w(px(matrix_max)).child(matrix))
                     .child(
                         div()
-                            .grow_min0()
-                            .max_w(px(LABEL_W + 6. + (columns.max(6) as f32) * (CELL_MAX + 2.)))
-                            .child(matrix),
-                    )
-                    .child(div().when(!stacked, |d| d.w_fix(RAIL_W)).child(rail)),
+                            .when(!stacked, |d| d.w_fix(if paired { RAIL_W * 2. + 24. } else { RAIL_W }))
+                            .child(rail),
+                    ),
             )
             .into_any_element()
     }
@@ -457,13 +473,14 @@ impl FoloApp {
         &mut self,
         ev: &ModelEval,
         labels: &[String],
+        paired: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = theme(cx);
         let all = rank_confusions(&ev.confusion, usize::MAX, MIN_ROW);
         let name = |i: usize| class_name(labels, i);
-        let mut stack = col(12.);
+        let mut groups = div().flex().when(!paired, |d| d.flex_col()).gap(px(if paired { 24. } else { 12. }));
         for (kind, title) in [(Kind::Confused, "Most confused"), (Kind::Missed, "Most missed")] {
             let lines: Vec<_> = all.iter().filter(|e| e.kind == kind).take(RANK_MAX).copied().collect();
             if lines.is_empty() {
@@ -503,8 +520,9 @@ impl FoloApp {
                     cx.notify();
                 }));
             }
-            stack = stack.child(list);
+            groups = groups.child(list.when(paired, |d| d.w_fix(RAIL_W)));
         }
+        let mut stack = col(12.).when(!all.is_empty(), |d| d.child(groups));
         if all.is_empty() {
             stack = stack.child(muted_wrap(&t, empty_rank_summary(&ev.confusion)));
         }
