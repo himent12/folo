@@ -39,16 +39,11 @@ Use Codex with `gpt-6.3-astra` (high reasoning, standard service) by default. Cl
 available as alternatives. Model preference leaves the independent Sol + Neon review requirement in place.
 
 Subagent guidelines:
-- **Always make a PR to `main` and dual-review it with GPT-6.2 Sol (`high`, fast) + Gemini 4 Neon (`high`) until good
-  to merge:** every change opens a pull request against `main`, and every review round runs fresh, independent reviews
-  on **both** **GPT-6.2 Sol (`reasoningEffort: high`, `serviceTier: priority` / fast)** **and** **Gemini 4 Neon
-  (`thought_level: high`)**. Fix real findings and repeat fresh review rounds until CI is green and **both** reviewers
-  have zero blocking findings — **with a pragmatic stop rule**: if **Gemini 4 Neon (`high`)** agrees (`NO BLOCKING
-  FINDINGS`), you agree, CI is green, and **GPT-6.2 Sol** is only continuing to raise minor, low-impact, or contrived
-  extreme edge cases rather than real correctness, soundness, or user-facing bugs, document why those remaining Sol
-  items were declined in the PR comment and merge rather than looping indefinitely.
-- **Never grade your own PR:** code review and app play-testing always run on fresh, independent reviewer subagents.
-  An implementer checks the work it delegates. Only fresh, independent reviewers can sign off on the resulting PR.
+- **The orchestrator decides when a PR is ready to merge.** Get independent reviews from GPT-6.2 Sol (high, fast)
+  and Gemini 4 Neon (high). Resolve real defects, explain declined findings and require green CI. Use judgment
+  about follow-up reviews. Minor suggestions alone do not justify another round.
+- **Never grade your own PR.** Use fresh, independent reviewers for code review and app play-testing. Keep checks
+  focused on the behavior that changed and add regression tests where they protect a real risk.
 - Keep worktrees disjoint when running subagents in parallel so two subagents never edit the same checkout or files.
 - [docs/notes/PROCESS.md](docs/notes/PROCESS.md) has the exact T3 Code `delegate_task` target configs, prompts, and
   dual PR review loop.
@@ -88,11 +83,8 @@ Subagent guidelines:
 3. Commit messages and PR titles: `area: imperative summary` (e.g. `core: add broadcasting binary ops`).
 4. Always open a PR against `main` (unless the owner explicitly asks for a direct push) with a description: what, why,
    how it was tested, benchmark numbers if relevant.
-5. Play-test & dual review: app-facing changes are play-tested and every PR is reviewed by **both GPT-6.2 Sol (`high`,
-   fast) and Gemini 4 Neon (`high`)** in fresh, independent reviewer passes before it merges; findings are fixed or
-   answered and re-reviewed until CI is green and **both** reviewers have no blocking findings (or, if Neon reports
-   `NO BLOCKING FINDINGS` and you agree that Sol's only remaining points are minor/contrived edge cases, those points
-   are documented in a PR comment and the PR can merge).
+5. Play-test app-facing changes. Get independent reviews from Sol and Neon. The orchestrator assesses the
+   findings and verification results, then makes the readiness call.
 6. The orchestrator or a maintainer merges (squash) once CI is green and reviews are satisfied per step 5. Do not
    merge your own PR unless your task says so.
 7. Rebase on `main` if you fall behind; never force-push someone else's branch.

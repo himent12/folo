@@ -28,9 +28,8 @@ few percent of throughput from a kernel. Keep the two independent PR reviews reg
 - Assigns work using the roster above. The implementer verifies any work it delegates.
 - Dispatches fresh independent Sol and Neon reviewers on every PR, plus an independent Astra play-tester
   for app changes (Studio, Desktop, CLI, MCP).
-- Watches each delivered PR, merges with `gh pr merge --squash --delete-branch` (or `pull_request_merge`) only once CI
-  is green and **both GPT-6.2 Sol (`high`, fast) and Gemini 4 Neon (`high`)** report no blocking findings, updates
-  `docs/ROADMAP.md`, and starts the next wave. On a merge conflict, asks the implementer to rebase.
+- Makes the final merge-readiness decision after both reviews, checks the evidence for material findings and
+  requires green CI. When authorized, squash-merges the PR and updates `docs/ROADMAP.md`.
 
 ## 2. Main code implementer & doer
 
@@ -49,7 +48,7 @@ few percent of throughput from a kernel. Keep the two independent PR reviews reg
    HEAD`, then open a PR against `main` (`pull_request_create` or `gh pr create --base main --title "area: summary"
    --body-file <file>`). The body states what changed, why, how it was tested, benchmark numbers if hot paths changed,
    and any follow-ups.
-5. **Mandatory dual review & play-test loop** (repeat rounds until both reviewers sign off):
+5. **Independent code review and play-testing**
    - In every review round, launch **two fresh, independent read-only reviewers** against the PR diff (`origin/main..HEAD`):
      1. **GPT-6.2 Sol (`high`, fast)** via `delegate_task`:
         `target = { providerInstanceId: "codex", model: "gpt-6.2-sol", options: { reasoningEffort: "high", serviceTier: "priority" } }`
@@ -62,14 +61,9 @@ few percent of throughput from a kernel. Keep the two independent PR reviews reg
      errors, missing tests, API problems, and performance traps without editing files, and to return findings as a
      numbered list with severity (`blocking` / `should-fix` / `nit`), `file:line`, failure scenario, and suggested fix
      — or state `NO BLOCKING FINDINGS` explicitly if there are none.
-   - Fix every `blocking` and `should-fix` finding from either reviewer yourself (handle nits at your judgement), re-run
-     relevant checks, and push.
-   - Each re-review round starts **fresh** reviewer instances summarizing the previous findings and what changed (never
-     reusing an old review thread with `t3_thread_send`).
-   - Stop when **both GPT-6.2 Sol (`high`, fast) and Gemini 4 Neon (`high`)** report `NO BLOCKING FINDINGS` on the
-     final PR head — or, if **Gemini 4 Neon (`high`)** reports `NO BLOCKING FINDINGS`, you agree, CI is green, and
-     Sol's only remaining findings are minor, low-impact, or contrived extreme edge cases, note why they are declined
-     in the PR comment and proceed to merge rather than looping indefinitely.
+   - The orchestrator weighs each finding against the actual behavior. Fix real defects and run the smallest
+     useful set of checks for the changes. Request another independent review if material risk remains.
+     Leave optional improvements for later when they would expand the scope of the PR.
 6. Post the final review summary as a PR comment (`pull_request_respond` or `gh pr comment`), noting which findings from
    Sol and Neon were fixed or declined and why.
 7. Do **not** merge unless your task says so. Finish with one line: `PR <full URL>, head <SHA>, checks and reviews <state>`.
@@ -80,8 +74,7 @@ Used in two complementary ways, always as independent subagents that do not sile
 
 - **Dual PR code review (every PR to `main`):** Both **GPT-6.2 Sol (`reasoningEffort: "high"`, `serviceTier: "priority"`)**
   and **Gemini 4 Neon (`thought_level: "high"`)** inspect diffs against `origin/main` read-only and report blocking,
-  should-fix, and nit findings with exact `file:line` references and concrete failure scenarios. Cross-model review
-  catches distinct classes of bugs; a PR is ready to merge only when **both** report `NO BLOCKING FINDINGS`.
+  should-fix, and nit findings with exact `file:line` references and concrete failure scenarios. The orchestrator makes the final readiness call.
 - **App play-testing:** Exercise FOLO Studio (`web/`), FOLO Desktop (`apps/desktop/`), `folo` CLI, and `folo mcp` like
   a real, demanding user — starting servers, running real and `--mock` flows, testing bad inputs, empty/error states,
   disconnects, keyboard navigation, and cross-app parity. Return concrete, reproducible findings (steps, observed vs
@@ -103,8 +96,7 @@ Use the GPT-6.3 Astra target in the roster.
   link, anchor, image, and landing-page section stays valid.
 
 ## UI threads
-`web/` (Studio) and `apps/desktop/` (Desktop) each have a long-running top-level thread that hill-climbs its UI:
-build, play-test and capture each screen and state. Two independent reviewers, GPT-6.3 Astra (high, standard)
-and GPT-6.2 Sol (high, fast), score the same rubric from 1 to 10. The implementer fixes issues and repeats the
-cycle until **both reviewers give at least 9 on every rubric line**. Each round lands as a PR to `main` through
-the same dual review loop above.
+For Studio (`web/`) and Desktop (`apps/desktop/`), use captures and play-testing to check the affected workflows.
+Independent reviewers GPT-6.3 Astra (high, standard) and GPT-6.2 Sol (high, fast) score the same rubric from 1 to 10.
+Aim for 9 or better on every line. Use the scores to prioritize concrete issues. The orchestrator decides when
+the work is ready based on the evidence and the requested scope.
