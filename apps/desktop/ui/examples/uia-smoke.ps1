@@ -204,8 +204,15 @@ $check = {
             } catch [System.Windows.Automation.ElementNotAvailableException] { $false }
         } "Could not select annotation"
         Wait-DemoState { (Find-DemoControl "Annotation 1").Current.ItemStatus -match ", selected$" } "Selection failed"
-        $selected = Get-DemoInvoke (Find-DemoControl "Annotation 1")
         $nextClass = if ((Find-DemoControl "Annotation 1").Current.ItemStatus -match "^Class 2,") { 1 } else { 2 }
+        $oldClass = Get-DemoInvoke (Find-DemoControl "Class $nextClass")
+        (Get-DemoInvoke (Find-DemoControl "Annotation 2")).Invoke()
+        Wait-DemoState { (Find-DemoControl "Annotation 2").Current.ItemStatus -match ", selected$" } "Second annotation not selected"
+        try { $oldClass.Invoke(); throw "Stale class action accepted for a different annotation" }
+        catch [System.Windows.Automation.ElementNotAvailableException] {}
+        (Get-DemoInvoke (Find-DemoControl "Annotation 1")).Invoke()
+        Wait-DemoState { (Find-DemoControl "Annotation 1").Current.ItemStatus -match ", selected$" } "Reselection failed"
+        $selected = Get-DemoInvoke (Find-DemoControl "Annotation 1")
         (Get-DemoInvoke (Find-DemoControl "Class $nextClass")).Invoke()
         Wait-DemoState { (Find-DemoControl "Annotation 1").Current.ItemStatus -match "^Class $nextClass," } "Reclassification failed"
         try { $selected.Invoke(); throw "Stale annotation action accepted" }

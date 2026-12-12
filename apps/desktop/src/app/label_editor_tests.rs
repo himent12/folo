@@ -73,6 +73,23 @@ fn repeat_key(h: &mut AppHarness, key: &str) {
 }
 
 #[test]
+#[cfg(windows)]
+fn accessibility_class_actions_belong_to_one_selected_box() {
+    let (_, mut h) = open_job(1280., 900., Mode::Dark);
+    let im = pick_labeled(&mut h);
+    h.drive_settle(|t, _, _| {
+        let n = t.label.editor.draft.len();
+        add_draft_box(t, 0., 0., 30., 30.);
+        add_draft_box(t, 40., 40., 70., 70.);
+        let revision = t.label.editor.draft_revision();
+        select_box(t, &im.id, n, revision.clone());
+        let first = t.control_scope();
+        select_box(t, &im.id, n + 1, revision);
+        assert_ne!(first, t.control_scope());
+    });
+}
+
+#[test]
 fn canvas_box_keys_are_scoped_and_group_auto_repeat() {
     let (_, mut h) = open_job(960., 620., Mode::Dark);
     let im = pick_labeled(&mut h);

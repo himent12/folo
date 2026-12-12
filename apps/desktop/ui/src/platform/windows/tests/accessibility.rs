@@ -1,8 +1,19 @@
 //! Exercise the COM interfaces and posted requests on our own hidden window.
 use super::{destroy, open_app, platform, pump};
 use crate::*;
-use ::windows::{Win32::UI::Accessibility::*, core::Interface};
-use std::{cell::Cell, rc::Rc};
+use ::windows::{
+    Win32::{Foundation::S_OK, UI::Accessibility::*},
+    core::{HRESULT, Interface},
+};
+use std::{cell::Cell, ffi::c_void, ptr, rc::Rc};
+
+// The projected API starts with a null interface. Exercise the raw ABI as a
+// native client would, with a non-null sentinel in each output slot.
+fn check_absent(call: impl FnOnce(*mut *mut c_void) -> HRESULT) {
+    let mut slot = ptr::dangling_mut::<c_void>();
+    assert_eq!(call(&mut slot), S_OK);
+    assert!(slot.is_null());
+}
 
 #[derive(Default)]
 struct State {
@@ -68,6 +79,21 @@ impl Render for Controls {
 }
 
 #[test]
+fn uia_retries_the_first_snapshot_after_a_nested_window_update() {
+    let bridge = super::super::accessibility::Accessibility::new(Default::default());
+    let attempts = Rc::new(Cell::new(0));
+    let requests = attempts.clone();
+    bridge.on_request(move |_| {
+        requests.set(requests.get() + 1);
+        requests.get() > 1
+    });
+    for _ in 0..3 {
+        assert!(bridge.root_provider().is_some());
+    }
+    assert_eq!(attempts.get(), 2);
+}
+
+#[test]
 fn uia_uses_current_visible_controls_and_rejects_stale_actions() {
     let platform = platform();
     let state = Rc::new(State::default());
@@ -95,6 +121,9 @@ fn uia_uses_current_visible_controls_and_rejects_stale_actions() {
     let tree: IRawElementProviderFragmentRoot = root.cast().unwrap();
     // SAFETY: live local providers, valid generated COM parameters. No OS focus or input.
     unsafe {
+        check_absent(|out| (tree.vtable().GetFocus)(tree.as_raw(), out));
+        check_absent(|out| (root.vtable().GetPatternProvider)(root.as_raw(), UIA_InvokePatternId, out));
+        check_absent(|out| (fragment.vtable().Navigate)(fragment.as_raw(), NavigateDirection_Parent, out));
         let disabled = fragment.Navigate(NavigateDirection_FirstChild).unwrap();
         let button: IRawElementProviderSimple = disabled.cast().unwrap();
         assert_eq!(button.GetPropertyValue(UIA_NamePropertyId).unwrap().to_string(), "Save");
@@ -105,7 +134,12 @@ fn uia_uses_current_visible_controls_and_rejects_stale_actions() {
         let toggle = disabled.Navigate(NavigateDirection_NextSibling).unwrap();
         let row = toggle.Navigate(NavigateDirection_NextSibling).unwrap();
         assert!(row.Navigate(NavigateDirection_NextSibling).is_err());
+        check_absent(|out| (row.vtable().Navigate)(row.as_raw(), NavigateDirection_NextSibling, out));
         let numbered: IRawElementProviderSimple = row.cast().unwrap();
+        check_absent(|out| (numbered.vtable().HostRawElementProvider)(numbered.as_raw(), out));
+        check_absent(|out| {
+            (numbered.vtable().GetPatternProvider)(numbered.as_raw(), UIA_TogglePatternId, out)
+        });
         assert_eq!(numbered.GetPropertyValue(UIA_NamePropertyId).unwrap().to_string(), "Annotation 3");
         let status: IValueProvider = numbered.GetPatternProvider(UIA_ValuePatternId).unwrap().cast().unwrap();
         assert!(status.IsReadOnly().unwrap().as_bool());

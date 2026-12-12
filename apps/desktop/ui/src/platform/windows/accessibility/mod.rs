@@ -1,5 +1,6 @@
 //! Win32 UI Automation. Only small, public metadata and opaque requests cross threads.
 //! No COM callback borrows the app, calls a listener or sends synchronous window input.
+mod nullable;
 mod provider;
 
 use super::WM_FOLO_ACCESSIBILITY;
@@ -96,8 +97,9 @@ fn unavailable() -> Error {
 /// Per-window bridge. The callback and event delivery stay on the owning window thread.
 pub struct Accessibility {
     shared: Arc<Shared>,
-    callback: OnceCell<Box<dyn Fn(Request)>>,
+    callback: OnceCell<Box<dyn Fn(Request) -> bool>>,
     listening: Cell<bool>,
+    retry_snapshot: Cell<bool>,
     structure_changed: Cell<bool>,
     focus_changed: Cell<bool>,
     changes: RefCell<Vec<(u64, AccessibleRole, AccessibleRole)>>,
@@ -109,13 +111,14 @@ impl Accessibility {
             shared: Arc::new(Shared { hwnd: hwnd.0 as usize, tree: Mutex::default() }),
             callback: OnceCell::new(),
             listening: Cell::new(false),
+            retry_snapshot: Cell::new(false),
             structure_changed: Cell::new(false),
             focus_changed: Cell::new(false),
             changes: Default::default(),
         }
     }
 
-    pub(crate) fn on_request(&self, callback: impl Fn(Request) + 'static) {
+    pub(crate) fn on_request(&self, callback: impl Fn(Request) -> bool + 'static) {
         let _ = self.callback.set(Box::new(callback));
     }
 
@@ -128,8 +131,10 @@ impl Accessibility {
             return None;
         }
         let callback = self.callback.get()?;
-        if !self.listening.replace(true) {
-            callback(Request::Snapshot);
+        // During a nested native loop the app may already be borrowed. Keep
+        // collecting controls on the next draw and retry on the next request.
+        if !self.listening.replace(true) || self.retry_snapshot.replace(false) {
+            self.retry_snapshot.set(!callback(Request::Snapshot));
         }
         Some(provider::root(&self.shared))
     }
@@ -169,6 +174,7 @@ impl Accessibility {
     }
 
     pub(crate) fn publish(&self, controls: &mut [Control], scope: u64, focus: Option<FocusId>, scale: f32) {
+        self.retry_snapshot.set(false);
         let mut tree = self.shared.tree.lock();
         if tree.closed {
             return;

@@ -1,7 +1,11 @@
 //! A flat UIA fragment: the HWND root and its visible controls in Tab order.
 #![allow(non_upper_case_globals)] // Windows constants in match patterns.
 
-use super::{Node, Shared, unavailable};
+use super::{
+    Node, Shared,
+    nullable::{Fragment, FragmentRoot, Simple},
+    unavailable,
+};
 use crate::{
     AccessibleRole::{self, *},
     AccessibleValue,
@@ -22,12 +26,12 @@ use ::windows::{
 };
 use std::{ptr, sync::Arc};
 
-#[implement(IRawElementProviderSimple, IRawElementProviderFragment, IRawElementProviderFragmentRoot)]
+#[implement(Simple, Fragment, FragmentRoot)]
 struct Root(Arc<Shared>);
 
 #[implement(
-    IRawElementProviderSimple,
-    IRawElementProviderFragment,
+    Simple,
+    Fragment,
     IInvokeProvider,
     IToggleProvider,
     IValueProvider,
@@ -37,22 +41,25 @@ struct Root(Arc<Shared>);
 struct Child(Arc<Shared>, u64);
 
 pub(super) fn root(shared: &Arc<Shared>) -> IRawElementProviderSimple {
-    Root(shared.clone()).into()
+    Simple::from(Root(shared.clone())).0
 }
 
 pub(super) fn child(shared: &Arc<Shared>, id: u64) -> IRawElementProviderSimple {
-    Child(shared.clone(), id).into()
+    Simple::from(Child(shared.clone(), id)).0
 }
 
-// windows-rs projects nullable COM out parameters as Result<Interface>. Error::empty()
-// returns S_OK with the caller's null interface untouched (no sibling, pattern, host, etc.).
+// nullable.rs clears the COM output slot before this S_OK is returned.
 fn absent<T>() -> Result<T> {
     Err(Error::empty())
 }
 
 fn origin(shared: &Shared) -> Result<POINT> {
+    let tree = shared.tree.lock();
+    if tree.closed {
+        return Err(unavailable());
+    }
     let mut point = POINT::default();
-    // SAFETY: query only. HWND is owned by the window thread, POINT is local.
+    // SAFETY: read-only query with a local POINT. The lock excludes HWND invalidation.
     unsafe { ClientToScreen(shared.hwnd(), &mut point) }.ok()?;
     Ok(point)
 }
@@ -111,7 +118,10 @@ impl IRawElementProviderFragment_Impl for Root_Impl {
     }
 
     fn BoundingRectangle(&self) -> Result<UiaRect> {
-        self.check()?;
+        let tree = self.0.tree.lock();
+        if tree.closed {
+            return Err(unavailable());
+        }
         let r = super::super::util::window_rect(self.0.hwnd());
         Ok(UiaRect {
             left: r.left.into(),
@@ -131,7 +141,7 @@ impl IRawElementProviderFragment_Impl for Root_Impl {
 
     fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
         self.check()?;
-        Ok(self.to_interface())
+        Ok(self.to_interface::<FragmentRoot>().0)
     }
 }
 
@@ -153,7 +163,7 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
             })
             .map(|n| n.id);
         if id.is_none() {
-            return Ok(self.to_interface());
+            return Ok(self.to_interface::<Fragment>().0);
         }
         self.fragment(id)
     }
@@ -196,6 +206,14 @@ impl IRawElementProviderSimple_Impl for Child_Impl {
     fn GetPropertyValue(&self, property: UIA_PROPERTY_ID) -> Result<VARIANT> {
         let tree = self.0.tree.lock();
         let node = tree.node(self.1)?;
+        // Keep the HWND valid through these non-reentrant queries only.
+        if property == UIA_IsEnabledPropertyId {
+            return Ok((node.enabled && self.0.enabled()).into());
+        }
+        if property == UIA_IsOffscreenPropertyId {
+            // SAFETY: read-only query for a live node's host.
+            return Ok(unsafe { IsIconic(self.0.hwnd()) }.as_bool().into());
+        }
         let focused = tree.focus() == Some(self.1);
         drop(tree);
         Ok(match property {
@@ -231,10 +249,7 @@ impl IRawElementProviderSimple_Impl for Child_Impl {
                 }
                 _ => VARIANT::default(),
             },
-            UIA_IsEnabledPropertyId => (node.enabled && self.0.enabled()).into(),
             UIA_HasKeyboardFocusPropertyId => focused.into(),
-            // SAFETY: read-only query for a previously validated node's host.
-            UIA_IsOffscreenPropertyId => unsafe { IsIconic(self.0.hwnd()) }.as_bool().into(),
             UIA_ItemStatusPropertyId if node.role == (Link { current: true }) => "Current page".into(),
             UIA_ItemStatusPropertyId if matches!(node.role, IndexedButton { .. }) => {
                 public_text(&node.role).map(VARIANT::from).unwrap_or_default()

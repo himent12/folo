@@ -65,11 +65,15 @@ impl FoloApp {
                 self.label.editor.image_id.hash(&mut scope);
                 self.label.editor.expect_rev.hash(&mut scope);
                 self.label.editor.draft_gen.hash(&mut scope);
+                // A class action targets the current selection, even between identical boxes.
+                self.label.selected_box.as_ref().map(|b| b.index).hash(&mut scope);
             }
             Route::BenchEntry(b, e) => (b, e).hash(&mut scope),
             _ => {}
         }
         self.confirm_stop.hash(&mut scope);
+        self.cloud.disconnect.as_ref().map(|c| &c.id).hash(&mut scope);
+        self.cloud.terminate.as_ref().map(|c| &c.id).hash(&mut scope);
         if let Some(target) = &self.confirm_delete {
             std::mem::discriminant(target).hash(&mut scope);
             let (DeleteTarget::Dataset(id) | DeleteTarget::Run(id)) = target;

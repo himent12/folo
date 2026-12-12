@@ -160,7 +160,8 @@ enabled state and supported patterns. Use `.accessible("Public label", Accessibl
 without a click listener. Named switches use Toggle. For a number or slider, add `.on_accessible_value`
 to support writing through Value or RangeValue. Without a setter the value is read-only. Build dynamic
 descriptions only when `window.accessibility_requested()` is true. There is no provider on winit,
-headless or in `FOLO_UI_OFFSCREEN` mode.
+headless or in `FOLO_UI_OFFSCREEN` mode. The Win32 bridge's `accessibility/nullable.rs` initializes
+optional COM interface outputs so a missing sibling, pattern, host or focus returns a null pointer.
 
 Keep names static and values explicitly public. Never pass element keys, paths, IDs, arbitrary labels,
 secrets or free-form text. Desktop's shared controls opt in as follows.

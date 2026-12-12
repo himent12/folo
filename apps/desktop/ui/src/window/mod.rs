@@ -637,10 +637,11 @@ fn wire_callbacks(pw: &dyn PlatformWindow, app: Weak<AppCell>, handle: AnyWindow
             if let Some(app) = app.upgrade()
                 && let Some(mut cx) = app.try_borrow_mut()
             {
-                cx.update(|cx| {
-                    let _ = cx.update_window_id(handle, |_, w, cx| w.accessibility_request(request, cx));
+                return cx.update(|cx| {
+                    cx.update_window_id(handle, |_, w, cx| w.accessibility_request(request, cx)).is_ok()
                 });
             }
+            false
         });
     }
     pw.on_input(cb!((ev) => ret |w, cx| w.dispatch_event(ev, cx); default Default::default()));
