@@ -69,7 +69,7 @@ describe('DetectionView', () => {
 
   it('keeps split-view labels on their own side and leaves narrow detections selectable', () => {
     stubClientSize(640, 480, true);
-    const slice = signal<[number, number]>([0, 30]);
+    const slice = signal<[number, number, number?, number?]>([0, 30]);
     const selected: number[] = [];
     const { container } = mount(() => (
       <DetectionView src="data:image/png;base64,AA==" width={640} height={480} boxes={BOXES} classes={['cat', 'dog']}
@@ -85,6 +85,10 @@ describe('DetectionView', () => {
     slice.set([30, 100]); flushSync();
     expect(180 + parseFloat(chip()!.style.left)).toBeGreaterThanOrEqual(192);
     expect(container.querySelector('[data-box="0"] .chip')).toBeNull();
+    slice.set([0, 100, 25, 75]); flushSync();
+    expect(40 + parseFloat(chip()!.style.top)).toBeGreaterThanOrEqual(120);
+    slice.set([0, 100, 50, 100]); flushSync();
+    expect(chip()).toBeNull();
   });
 
   it('sets decoding="async" and delegates hover/click on .layer without flickering across box children', () => {

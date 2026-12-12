@@ -118,9 +118,10 @@ hue. One rule at 3 classes and at 80. *From Studio → Desktop* (it drew every c
 beside it, and a Row % / Counts switch in the header. Studio chooses light or dark label ink against the active
 palette's ramp for both the matrix and benchmark heatmaps. In Desktop, page the two axes separately,
 keep **Missed** and the false-positive row visible and show exact values above the grid. Row percentages
-always use the full row, including classes on other pages. On phones, Studio starts with the ranked
-lists. Picking a result brings its classes into the grid and selects that cell. Keep the exact reading
-in view while moving across the grid and return focus to the original list action on the way back.
+always use the full row, including classes on other pages. Studio keeps column labels and the current
+reading in view as the rows scroll. A ranked error opens the exact cell, including rare classes that
+usually belong to **Other**. Arrow keys keep control of the reading until the pointer moves or a new
+cell is selected. Phones start with ranked lists. **Back to lists** returns focus to the original row.
 
 ## 4. Screens
 
@@ -190,7 +191,8 @@ weights came from, what it was evaluated on, its id, its measured and reference 
 plot-with-its-legend panel from Desktop → Studio (its separate Per class panel and sticky Details rail go); the
 wider class table, the curve colours, the matrix and the Details facts from Studio → Desktop.*
 Offer a confidence threshold only if validation found a useful operating point. When every F1 score
-is zero, explain why there is no recommendation and keep **Try in Playground** available.
+is zero, explain why there is no recommendation and keep **Try in Playground** available. When the
+global threshold is useful, classes with no correct detections inherit it.
 
 **Benchmarks.** The list shows the benchmark, image source, image and class counts, conditions, entries,
 leader and date. Studio keeps the source name and kind together in the Images from column and omits a redundant
@@ -198,6 +200,8 @@ kind for generated scenes. In compact rows the source can wrap. The leaderboard 
 one scale. Phones retain a numeric mAP50–95 and 95% interval. Desktop pairs them in one column.
 Both clients show the total out of 100 and individual axes from 0 to 1. Changing the baseline preserves
 series colors and line patterns. Studio comparison plots support pointer, touch and keyboard readouts.
+Show how many boxes each entry graded when the samples differ. Plot calibration error directly, with
+smaller values indicating closer agreement between confidence and accuracy.
 
 **Playground.** One screen without scrolling at 1280 × 800. Header: title, one line, Open image. Left: the image
 panel, as tall as the window allows, its 40 px header holding the file, the timing, the count shown and the zoom

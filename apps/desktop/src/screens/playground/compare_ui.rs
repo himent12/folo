@@ -73,7 +73,7 @@ fn inspection_rows(height: f32, width: f32, (iw, ih): (f32, f32)) -> usize {
         return 0;
     }
     let fitted = (width * 0.5 - 24.).max(0.) * ih / iw + 24.;
-    let chrome = 160. + 72.; // page header & gutters, then toolbar & model headings
+    let chrome = 160. + 86.; // page header & gutters, then toolbar & model headings
     ((height - chrome - fitted - 44.) / 32.).clamp(0., 5.) as usize
 }
 
@@ -284,8 +284,8 @@ impl FoloApp {
         } else {
             format!("{side} · {model_name} · {status}")
         };
-        // A narrow pane has room for identity plus a count. Timing stays available
-        // in the tooltip and Delta. During inspection mirror the active label here
+        // Keep the action and the model name stable while inspecting. Show
+        // the focused detection on the second line, under its model name,
         // even when its outlined box has too few visible pixels to fit a chip.
         let active = state.boxes.iter().find(|item| item.highlight);
         let readout = match (state.loading, state.error.is_some(), active) {
@@ -293,15 +293,12 @@ impl FoloApp {
                 let name = b.label.as_deref().unwrap_or_default();
                 b.score.map_or_else(|| name.to_string(), |score| format!("{name} {score:.2}"))
             }
-            (false, false, _) if self.play_stage_width(window) < 760. => state
-                .count
-                .map_or_else(String::new, |n| if n == 1 { "1 box".into() } else { format!("{n} boxes") }),
             _ => status,
         };
         // The pane and results rail scroll independently. Jump straight to a
         // focusable detection so its highlight is also visible on the image.
-        let readout_width = px(self.play_stage_width(window) * 0.23);
-        let inspect = if state.count.is_some_and(|n| n > 0) && !state.loading && state.error.is_none() {
+        let can_inspect = state.count.is_some_and(|n| n > 0) && !state.loading && state.error.is_none();
+        let inspect = can_inspect.then(|| {
             let (key, label) = if is_b {
                 ("play-inspect-b", "Inspect Model B detections")
             } else {
@@ -310,11 +307,10 @@ impl FoloApp {
             let link = row(2.)
                 .id(key)
                 .accessible(label, AccessibleRole::Button)
-                .h(px(22.))
+                .h(px(28.))
                 .px(px(4.))
                 .flex_none()
-                .max_w(readout_width)
-                .child(text(ty::SM, t.text_secondary).tnum().min_w_0().ellipsis().child(readout))
+                .child(text(ty::SM, t.text_primary).med().child("Inspect"))
                 .child(icon("icons/chevron-right.svg", 12., t.text_secondary).flex_none())
                 .tooltip(crate::controls::tip(label, None));
             self.play_ctx(window, cx)
@@ -322,25 +318,24 @@ impl FoloApp {
                     app.reveal_play_detections(is_b, w, cx);
                 })
                 .into_any_element()
-        } else {
-            text(ty::SM, if state.error.is_some() { t.danger_text } else { t.text_tertiary })
-                .max_w(readout_width)
-                .tnum()
-                .ellipsis()
-                .child(readout)
-                .into_any_element()
-        };
+        });
+        let detail_ink = if state.error.is_some() { t.danger_text } else { t.text_secondary };
         let header = row(6.)
             .id(header_id)
-            .h(px(30.))
+            .h(px(44.))
             .flex_none()
             .px(px(10.))
             .bg(t.bg_raised)
             .rule_b(t)
             .tooltip(crate::controls::tip(tip_str, None))
             .child(badge(t, side, tone).flex_none())
-            .child(text(ty::SM, t.text_primary).med().grow_min0().ellipsis().child(model_name.to_string()))
-            .child(inspect);
+            .child(
+                col(0.)
+                    .grow_min0()
+                    .child(text(ty::SM, t.text_primary).med().ellipsis().child(model_name.to_string()))
+                    .child(text(ty::SM, detail_ink).tnum().ellipsis().child(readout)),
+            )
+            .children(inspect);
         let retry_overlay = state.error.map(|msg| {
             let retry = self.play_ctx(window, cx).retry(retry_key, move |a, _, cx| {
                 if is_b { a.rerun_predict_b(cx) } else { a.rerun_predict(cx) }
@@ -575,9 +570,9 @@ impl FoloApp {
             )
             .child(self.play_overlay_chips(t, false, window, cx))
             .children(class_scope_bar)
-            .child(self.play_export_bar(t, window, cx))
             .child(div().pad_xy(12., 8.).child(tabs))
             .child(body)
+            .child(self.play_export_bar(t, window, cx))
             .into_any_element()
     }
 

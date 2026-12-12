@@ -435,6 +435,7 @@ css`
     .table :is(th, td) { padding-inline: var(--space-2); }
     .col-acts { width: auto; }
     .row-extra { display: none; }
+    .row-acts :global(.btn) { min-height: 44px; }
     .eval-report { --kpi-columns: repeat(2, minmax(0, 1fr)); }
     .eval-report :global(.stat) { padding-inline: var(--space-2); }
     .eval-report :global(.value) { font-size: var(--type-xl-size); white-space: normal; height: auto; overflow-wrap: anywhere; }

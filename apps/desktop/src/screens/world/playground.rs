@@ -103,7 +103,14 @@ impl FoloApp {
         let compact = content_width < 968.;
         // Allow for the header, tabs, one settings row and bottom scroll fade. Keep the
         // complete frame and Compare branches visible together at the minimum height.
-        let frame_height = (f32::from(window.viewport_size().height) - 396.).clamp(224., 320.);
+        let height = f32::from(window.viewport_size().height);
+        // On larger screens grow the stage with the window while leaving
+        // the telemetry strip visible below it.
+        let frame_height = if compact || height <= 832. {
+            (height - 396.).clamp(224., 320.)
+        } else {
+            (height - 512.).min(600.)
+        };
         let short = frame_height < 288.;
         // Reserve one row for the segmented controls, seed stepper and their gaps.
         let model_width = (content_width - 704.).clamp(136., tsize::SIDEBAR);

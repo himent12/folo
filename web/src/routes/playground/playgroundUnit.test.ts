@@ -17,7 +17,7 @@ import { buildWasmDetectOptions, DEFAULTS, hasFoloQuantMetadata, looksLikeFolo }
 import { fromUrl, playgroundPath, session, type Session } from './session';
 import { cleanupPlayground, clearToasts, makeBox, makeFileSource, makeModel, makePred, mockCanvas2d, mockDownloads, onTestCleanup, sleep } from './testHelpers';
 import { comparePredictionJson, formatCompareTimingMeta, formatLatencyComparison, formatSignedDelta, pickDefaultModelB, summarizeComparison } from './useCompare';
-import { fittedImageRect, panToPx, pxToNormPan, splitGeometry } from './ZoomStage';
+import { createZoomState, fittedImageRect, panToPx, pxToNormPan, splitGeometry, visibleLabelSlice } from './ZoomStage';
 
 afterEach(() => { cleanupPlayground(); document.body.innerHTML = ''; });
 
@@ -218,6 +218,14 @@ describe('compare & zoom math', () => {
     const unavailPayload = comparePredictionJson({ view: 'side-by-side', predA, predB: null, hasResultA: true, hasResultB: false, boxesA: predA.boxes, boxesB: [], modelAName: 'shapes-s', modelBName: 'shapes-n', runOnA: 'server', runOnB: 'server', o2oA: false, o2oB: false, filter: { conf: 0.25, iou: 0.7, maxDet: 300 }, summary: unavail });
     expect([unavailPayload?.a !== null, unavailPayload?.b, unavailPayload?.comparison]).toEqual([true, null, expect.objectContaining({ count_a: 2, count_b: null, count_delta: null, class_diff: null })]);
 
+    const zoom = createZoomState();
+    zoom.viewportW.set(400); zoom.viewportH.set(400);
+    expect(visibleLabelSlice(zoom, 640, 640)).toBeUndefined();
+    zoom.z.set(2);
+    expect(visibleLabelSlice(zoom, 640, 640)).toEqual([25, 75, 25, 75]);
+    zoom.ny.set(-0.5);
+    expect(visibleLabelSlice(zoom, 640, 640, [25, 50])).toEqual([25, 50, 50, 100]);
+    expect(visibleLabelSlice(zoom, 640, 320)).toEqual([25, 75, 25, 100]);
     const portrait = { viewportW: 1000, viewportH: 400, imgW: 200, imgH: 400, z: 1, nx: 0 };
     for (const [splitPct, expected] of [[0, 40], [10, 42], [50, 50], [100, 60]] as const) {
       const split = splitGeometry({ ...portrait, splitPct });

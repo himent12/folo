@@ -188,11 +188,12 @@ for a remote FOLO server and `--scenario cloud-connect+colab` for Colab.
 If a run exhausts GPU memory, the recovery button shows the smaller batch size when one is available.
 It opens the new run form so you can review the settings before training.
 
-In Playground **Compare A/B**, activate the box count on either image to open that model’s detection
+In Playground **Compare A/B**, choose **Inspect** on either image to open that model’s detection
 list. Moving focus down the list highlights each box and shows its class and confidence above the image.
 Try `--scenario playground+inspect-a` or `--scenario playground+inspect-b` to check each pane.
 Models with no correct detections in validation offer no recommended threshold. You can still try them
-with the usual Playground settings.
+with the usual Playground settings. When only some classes have positive F1 scores, the other classes
+use the global cutoff in Playground and in the calibrated JSON you copy.
 
 On Windows, [UI Automation](ui/README.md#windows-ui-automation) exposes the sidebar, named buttons and
 switches, numeric New run fields, and selected sliders, dropdowns and segmented controls. Focus Training

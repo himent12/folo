@@ -54,6 +54,17 @@ export function splitGeometry(opts: { splitPct: number; viewportW: number; viewp
   return { left: left / vw * 100, right: right / vw * 100, divider: cut / vw * 100, imagePct: imageX(cut), start: imageX(left), end: imageX(right) };
 }
 
+/** Portion of the source image visible under the pan and zoom transform, in percent.
+ * Split views further restrict the horizontal extent at their divider. */
+export function visibleLabelSlice(zoom: ZoomState, w: number, h: number, split?: readonly [number, number]) {
+  const z = zoom.z.get();
+  if (z <= 1.001) return split;
+  const viewportW = zoom.viewportW.get(), viewportH = zoom.viewportH.get();
+  const horizontal = splitGeometry({ viewportW, viewportH, imgW: w, imgH: h, z, nx: zoom.nx.get(), splitPct: 0 });
+  const vertical = splitGeometry({ viewportW: viewportH, viewportH: viewportW, imgW: h, imgH: w, z, nx: zoom.ny.get(), splitPct: 0 });
+  return [split?.[0] ?? horizontal.start, split?.[1] ?? horizontal.end, vertical.start, vertical.end] as const;
+}
+
 /** Move the viewport over the image. Only a focused stage owns the arrow keys. */
 export function panWithKeys(e: KeyboardEvent, state: ZoomState, imgW?: number, imgH?: number) {
   if (e.target !== e.currentTarget || e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return;

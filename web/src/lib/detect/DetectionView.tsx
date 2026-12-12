@@ -8,8 +8,8 @@ export interface ViewTrail { track_id: number; class: number; points: readonly {
 export interface DetectionViewProps {
   src: string | null; width: number; height: number; boxes?: ViewBox[]; truth?: ViewBox[]; trails?: readonly ViewTrail[];
   classes: readonly string[]; labels?: boolean; scores?: boolean; only?: ReadonlySet<number> | null; truthOnly?: ReadonlySet<number> | null;
-  /** Visible horizontal range in percent of the source image in a split comparison. */
-  labelSlice?: readonly [number, number];
+  /** Visible left, right and optionally top and bottom edges, in percent of the source image. */
+  labelSlice?: readonly [number, number, number?, number?];
   active?: number | null; onhover?: (i: number | null) => void; selected?: number | null; onselect?: (i: number) => void;
   fit?: 'contain' | 'cover'; compact?: boolean; priority?: 'high' | 'low' | 'auto'; keepPrevious?: boolean; alt?: string; onload?: (ok: boolean) => void;
 }
@@ -46,17 +46,19 @@ export default function DetectionView(props: DetectionViewProps) {
     if (!g || !p.labels || p.compact) return [];
     const sm = small.get(), { scores, width, height } = p, w = cw.get(), h = ch.get();
     const slice = p.labelSlice, from = (slice?.[0] ?? 0) * width / 100, to = (slice?.[1] ?? 100) * width / 100;
+    const top = (slice?.[2] ?? 0) * height / 100, bottom = (slice?.[3] ?? 100) * height / 100;
+    const minY = Math.max(0, g.oy + top * g.s) + 2, maxY = Math.min(h, g.oy + bottom * g.s) - 2;
     const minX = Math.max(0, g.ox + from * g.s) + 4, maxX = Math.min(w, g.ox + to * g.s) - 4;
     return placeChips(
       p.boxes.map((b) => {
-        if (!shown(b) || (slice && (b.x2 <= from || b.x1 >= to))) return null;
+        if (!shown(b) || (slice && (b.x2 <= from || b.x1 >= to || b.y2 <= top || b.y1 >= bottom))) return null;
         const chipW = Math.ceil(chipLabel(b).length * (sm ? 5.8 : 6.4) + (sm ? 10 : 12) + (scores && b.score !== undefined ? (sm ? 28 : 32) : 0));
         // Keep the box interactive when the visible slice has no room for its label.
-        if (slice && chipW > maxX - minX) return null;
+        if (slice && (chipW > maxX - minX || chipH.get() > maxY - minY)) return null;
         return { x: g.ox + b.x1 * g.s, y: g.oy + b.y1 * g.s, w: chipW,
           bw: (b.x2 - b.x1) * g.s, bh: (b.y2 - b.y1) * g.s, reserve: !tiny(b) };
       }),
-      { minX, maxX, minY: Math.max(0, g.oy) + 2, maxY: Math.min(h, g.oy + height * g.s) - 2 },
+      { minX, maxX, minY, maxY },
       chipH.get(), { small: sm },
     );
   });
@@ -122,7 +124,7 @@ export default function DetectionView(props: DetectionViewProps) {
             {(b, i) => {
               const c = () => chips.get()[i];
               const corners = () => p.selected === i && small32(b()) && !c()?.inside;
-              const clear = () => (corners() && c()?.side !== 'beside' ? (c()?.side === 'below' ? 8 : -8) : 0);
+              const clear = () => (!p.labelSlice && corners() && c()?.side !== 'beside' ? (c()?.side === 'below' ? 8 : -8) : 0);
               const clearX = () => (!p.labelSlice && corners() && c()?.side === 'beside' ? (c()!.dx < 0 ? -8 : 8) : 0);
               return (
                 <>

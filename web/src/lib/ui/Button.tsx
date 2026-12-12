@@ -58,7 +58,7 @@ css`
   :global([data-theme='light']) .primary { border-color: var(--line-default); background-clip: padding-box; box-shadow: 0 1px 2px #0a0e1414; }
   .btn:disabled:not(.ghost, [aria-busy='true']) { background: var(--bg-raised); border-color: var(--line-control); color: var(--text-disabled); box-shadow: none; }
   .ghost:disabled:not([aria-busy='true']) { color: var(--text-disabled); }
-  @media (pointer: coarse) { .btn { position: relative; } .btn::after { content: ''; position: absolute; inset: min(0px, calc((var(--h) - 44px) / 2)) auto; left: 50%; width: max(100%, 44px); translate: -50% 0; } .btn.square { --h: 44px; } .btn.square::after { display: none; } }
+  @media (pointer: coarse) { .btn { position: relative; } .btn::after { content: ''; position: absolute; inset: min(0px, calc((100% - 44px) / 2)) auto; left: 50%; width: max(100%, 44px); translate: -50% 0; } .btn.square { --h: 44px; } .btn.square::after { display: none; } }
   .label { display: inline-flex; align-items: center; gap: var(--space-1-5); }
   @media (max-width: 767px) {
     :global(.cta-row) .btn { --h: 44px; padding: 0 var(--space-4); font-size: var(--type-lg-size); border-radius: var(--radius-md); }

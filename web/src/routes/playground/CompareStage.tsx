@@ -20,7 +20,7 @@ import { errorDetail } from '$lib/ui/toast';
 import { sourceImageKey, type Det, type RunOn, type Source } from './predict';
 import { Swatch } from './Rail';
 import { formatLatencyComparison, formatSignedDelta, type CompareClassPresence, type CompareSummary, type CompareViewMode } from './useCompare';
-import ZoomStage, { panWithKeys, splitGeometry, ZoomHud, type ZoomState } from './ZoomStage';
+import ZoomStage, { panWithKeys, splitGeometry, visibleLabelSlice, ZoomHud, type ZoomState } from './ZoomStage';
 
 export interface ComparePaneData {
   model: Model | null; pred: Prediction | null; kept: Det[]; visibleCount: number; classes: string[];
@@ -108,7 +108,8 @@ export default function CompareStage(props: CompareStageProps) {
           src={props.src} width={props.dims.width} height={props.dims.height} boxes={d().pred ? d().kept : []}
           truth={props.truthBoxes} truthOnly={props.truthOnly} classes={d().classes} labels={props.labels} scores={props.scores}
           only={d().only} active={d().activeIdx} selected={d().selectedIdx}
-          labelSlice={props.view !== 'split' ? undefined : isB ? [split.get().imagePct, split.get().end] : [split.get().start, split.get().imagePct]}
+          labelSlice={visibleLabelSlice(props.zoom, props.dims.width, props.dims.height,
+            props.view !== 'split' ? undefined : isB ? [split.get().imagePct, split.get().end] : [split.get().start, split.get().imagePct])}
           onhover={(i) => d().onHover(i === null ? null : (d().kept[i] ?? null))} onselect={d().onSelect}
           onload={isB ? undefined : props.onImageLoad} keepPrevious={props.keepPrevious}
           alt={`${props.sourceName} — Model ${side} (${d().model?.name ?? side})`}

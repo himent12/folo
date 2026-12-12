@@ -41,7 +41,7 @@ import { formatConfThreshold } from './perClassConf';
 import { FORMATS, type Seg } from './playgroundState';
 import { BACKEND_NAME, DEFAULTS, px, score, sourceImageKey, type Det, type Source } from './predict';
 import { Swatch } from './Rail';
-import ZoomStage from './ZoomStage';
+import ZoomStage, { createZoomState, resetZoomState, visibleLabelSlice } from './ZoomStage';
 
 const SIX = Array.from({ length: 6 }), TWELVE = Array.from({ length: 12 }), PAGE = 24, SPLITS: Split[] = ['val', 'train', 'test'];
 const SOURCES: { value: Seg; label: string; icon: typeof ImageIcon }[] = [
@@ -182,6 +182,13 @@ export interface ImagePanelProps {
 }
 
 export default function ImagePanel(props: ImagePanelProps) {
+  const singleZoom = createZoomState();
+  effect(() => {
+    if (!props.source || !props.dims || props.imageError || props.compareStage) {
+      resetZoomState(singleZoom, false);
+      singleZoom.clipping.set(false);
+    }
+  });
   const noticeEl = bindable(props, 'noticeEl') as Signal<HTMLElement | undefined>, runOn = bindable(props, 'runOn', 'server');
   const retryTick = bindable(props, 'retryTick', 0), seg = bindable(props, 'seg', 'file'), pickerOpen = bindable(props, 'pickerOpen', false);
   const hover = bindable(props, 'hover', null), conf = bindable(props, 'conf', DEFAULTS.conf), iou = bindable(props, 'iou', DEFAULTS.iou);
@@ -315,11 +322,12 @@ export default function ImagePanel(props: ImagePanelProps) {
               {props.imageError ? (
                 <div class="image-failed" role="status"><ImageOff size={18} strokeWidth={1.75} aria-hidden="true" /><span>Image unavailable</span>{props.onImageRetry ? <Button size="sm" variant="secondary" onclick={props.onImageRetry}>Retry</Button> : null}</div>
               ) : props.compareStage ? props.compareStage : (
-                <ZoomStage resetKey={props.zoomResetKey ?? sourceImageKey(props.source)} imageWidth={props.dims.width} imageHeight={props.dims.height}>
+                <ZoomStage zoom={singleZoom} resetKey={props.zoomResetKey ?? sourceImageKey(props.source)} imageWidth={props.dims.width} imageHeight={props.dims.height}>
                   <DetectionView
                     src={props.src} width={props.dims.width} height={props.dims.height} boxes={props.pred ? props.kept : []}
                     trails={props.pred ? props.trails : undefined} truth={props.truthBoxes} truthOnly={props.truthOnly}
                     classes={props.classes} labels={props.labels} scores={props.scores} only={props.only}
+                    labelSlice={visibleLabelSlice(singleZoom, props.dims.width, props.dims.height)}
                     active={props.activeIdx} selected={props.selectedIdx} onhover={(i) => hover.set(i === null ? null : (props.kept[i] ?? null))}
                     onselect={props.pickFromImage} onload={props.onImageLoad} keepPrevious={props.keepPrevious} alt={props.sourceName}
                   />
@@ -546,9 +554,14 @@ css`
     .qconf.covered { visibility: hidden; }
     .qconf { display: flex; align-items: center; gap: var(--space-3); min-height: 48px; padding: 0 var(--space-3); border-top: 1px solid var(--line-subtle); }
     .stage, :global(.layout.fit) .stage { height: auto; aspect-ratio: var(--ar, 4 / 3); max-height: 70vh; }
-    /* Keep both panes above the phone dock on short portrait displays. */
+    /* The split view leaves space for the divider, model picker and phone dock. */
     .stage.compare:not(.empty), :global(.layout.fit) .stage.compare:not(.empty) {
       aspect-ratio: auto; max-height: none; height: clamp(360px, min(62dvh, 100dvh - 308px - env(safe-area-inset-bottom)), 608px);
+    }
+    /* In stacked view the two images share the available height. Keep
+       both images and linked controls in view when scrolled to the stage. */
+    .stage.compare:not(.empty):has(:global(.compare-grid)), :global(.layout.fit) .stage.compare:not(.empty):has(:global(.compare-grid)) {
+      height: clamp(400px, 100dvh - 144px - env(safe-area-inset-bottom), 760px);
     }
     .stage.single-view, :global(.layout.fit) .stage.single-view { aspect-ratio: auto; max-height: none; }
     .stage.single-view :global(.zoom-stage) { aspect-ratio: var(--ar); height: auto; max-height: 65dvh; }
