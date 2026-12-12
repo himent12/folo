@@ -1,20 +1,43 @@
 //! Conditioning layers for diffusion, flow-matching, and world-model blocks ([`FiLM`], [`AdaLNZero`]).
 
-use folo_core::{DType, Tensor};
+use folo_core::{Shape, Tensor};
 
+use crate::layers::match_dtype;
 use crate::layers::simple::Linear;
 use crate::module::{Forward, Module};
 use crate::{Error, Result};
 
-fn match_dtype(t: &Tensor, target: DType) -> Result<Tensor> {
-    if t.dtype() == target { Ok(t.clone()) } else { Ok(t.to_dtype(target)?) }
+fn zero_cond_linear(op: &str, cond_dim: usize, dim: usize, mult: usize) -> Result<Linear> {
+    if cond_dim == 0 || dim == 0 {
+        return Err(Error::Invalid(format!("{op}: cond_dim ({cond_dim}) and dim ({dim}) must be > 0")));
+    }
+    let out_f =
+        dim.checked_mul(mult).ok_or_else(|| Error::Invalid(format!("{op}: {mult} * dim overflow")))?;
+    Linear::from_tensors(
+        Tensor::zeros([out_f, cond_dim]).requires_grad_(),
+        Some(Tensor::zeros([out_f]).requires_grad_()),
+    )
 }
 
-fn zero_linear(in_features: usize, out_features: usize) -> Result<Linear> {
-    Linear::from_tensors(
-        Tensor::zeros([out_features, in_features]).requires_grad_(),
-        Some(Tensor::zeros([out_features]).requires_grad_()),
-    )
+fn validate_cond_linear(op: &str, proj: &Linear, mult: usize) -> Result<usize> {
+    let (out_f, in_f) = proj.weight.dims2()?;
+    if in_f == 0 || out_f == 0 || !out_f.is_multiple_of(mult) {
+        return Err(Error::Invalid(format!(
+            "{op}: proj weight {:?} must have positive dims and out_features divisible by {mult}",
+            proj.weight.dims()
+        )));
+    }
+    Ok(out_f / mult)
+}
+
+fn check_cond_2d(op: &str, cond: &Tensor, expected: usize) -> Result<usize> {
+    let (b, cd) = cond
+        .dims2()
+        .map_err(|_| Error::Invalid(format!("{op}: cond must be [B, cond_dim], got {:?}", cond.dims())))?;
+    if cd != expected {
+        return Err(Error::Invalid(format!("{op}: cond has dim {cd}, expected {expected}")));
+    }
+    Ok(b)
 }
 
 /// Feature-wise Linear Modulation (AdaGN conditioning): `y = x * (1 + scale) + shift`.
@@ -32,26 +55,13 @@ pub struct FiLM {
 impl FiLM {
     /// Zero-initialised `FiLM` mapping `[B, cond_dim]` to `(scale, shift)` for `channels`.
     pub fn new(cond_dim: usize, channels: usize) -> Result<Self> {
-        if cond_dim == 0 || channels == 0 {
-            return Err(Error::Invalid(format!(
-                "FiLM: cond_dim ({cond_dim}) and channels ({channels}) must be > 0"
-            )));
-        }
-        let out_features =
-            channels.checked_mul(2).ok_or_else(|| Error::Invalid("FiLM: 2 * channels overflow".into()))?;
-        Ok(Self { proj: zero_linear(cond_dim, out_features)?, channels })
+        Ok(Self { proj: zero_cond_linear("FiLM", cond_dim, channels, 2)?, channels })
     }
 
     /// Wrap an existing `Linear(cond_dim, 2 * channels)` projection.
     pub fn from_linear(proj: Linear) -> Result<Self> {
-        let (out_f, in_f) = proj.weight.dims2()?;
-        if in_f == 0 || out_f == 0 || !out_f.is_multiple_of(2) {
-            return Err(Error::Invalid(format!(
-                "FiLM: proj weight {:?} must have positive dims and even out_features",
-                proj.weight.dims()
-            )));
-        }
-        Ok(Self { proj, channels: out_f / 2 })
+        let channels = validate_cond_linear("FiLM", &proj, 2)?;
+        Ok(Self { proj, channels })
     }
 
     /// Conditioning input dimension.
@@ -66,19 +76,34 @@ impl FiLM {
 
     /// Project `cond` (`[B, cond_dim]`) into `(scale, shift)`, each of shape `[B, channels]`.
     pub fn project(&self, cond: &Tensor) -> Result<(Tensor, Tensor)> {
-        let (_, cd) = cond.dims2().map_err(|_| {
-            Error::Invalid(format!("FiLM::project: cond must be [B, cond_dim], got {:?}", cond.dims()))
-        })?;
-        if cd != self.cond_dim() {
+        check_cond_2d("FiLM::project", cond, self.cond_dim())?;
+        let p = self.proj.forward(cond)?;
+        Ok((p.narrow(1, 0, self.channels)?, p.narrow(1, self.channels, self.channels)?))
+    }
+
+    fn modulate_with(
+        &self,
+        op: &str,
+        x: &Tensor,
+        b: usize,
+        c: usize,
+        shape: impl Into<Shape>,
+        cond: &Tensor,
+    ) -> Result<Tensor> {
+        if c != self.channels {
+            return Err(Error::Invalid(format!("{op}: input has {c} channels, expected {}", self.channels)));
+        }
+        let (scale, shift) = self.project(cond)?;
+        if scale.dims()[0] != b {
             return Err(Error::Invalid(format!(
-                "FiLM::project: cond has dim {cd}, expected {}",
-                self.cond_dim()
+                "{op}: batch mismatch (input {b}, cond {})",
+                scale.dims()[0]
             )));
         }
-        let projected = self.proj.forward(cond)?;
-        let scale = projected.narrow(1, 0, self.channels)?;
-        let shift = projected.narrow(1, self.channels, self.channels)?;
-        Ok((scale, shift))
+        let (dt, shape) = (x.dtype(), shape.into());
+        let scale = match_dtype(&scale, dt)?.reshape(shape.clone())?.add_scalar(1.0)?;
+        let shift = match_dtype(&shift, dt)?.reshape(shape)?;
+        Ok(x.mul(&scale)?.add(&shift)?)
     }
 
     /// Modulate a 4-D `NCHW` tensor `[B, C, H, W]` with `cond` (`[B, cond_dim]`):
@@ -90,23 +115,7 @@ impl FiLM {
                 normed_4d.dims()
             ))
         })?;
-        if c != self.channels {
-            return Err(Error::Invalid(format!(
-                "FiLM::modulate_4d: input has {c} channels, expected {}",
-                self.channels
-            )));
-        }
-        let (scale, shift) = self.project(cond)?;
-        if scale.dims()[0] != b {
-            return Err(Error::Invalid(format!(
-                "FiLM::modulate_4d: batch mismatch (input {b}, cond {})",
-                scale.dims()[0]
-            )));
-        }
-        let dt = normed_4d.dtype();
-        let scale = match_dtype(&scale, dt)?.reshape([b, c, 1, 1])?.add_scalar(1.0)?;
-        let shift = match_dtype(&shift, dt)?.reshape([b, c, 1, 1])?;
-        Ok(normed_4d.mul(&scale)?.add(&shift)?)
+        self.modulate_with("FiLM::modulate_4d", normed_4d, b, c, [b, c, 1, 1], cond)
     }
 
     /// Modulate a 3-D token tensor `[B, N, C]` with `cond` (`[B, cond_dim]`):
@@ -115,23 +124,7 @@ impl FiLM {
         let (b, _, c) = normed_3d.dims3().map_err(|_| {
             Error::Invalid(format!("FiLM::modulate_3d: input must be [B, N, C], got {:?}", normed_3d.dims()))
         })?;
-        if c != self.channels {
-            return Err(Error::Invalid(format!(
-                "FiLM::modulate_3d: input has {c} channels, expected {}",
-                self.channels
-            )));
-        }
-        let (scale, shift) = self.project(cond)?;
-        if scale.dims()[0] != b {
-            return Err(Error::Invalid(format!(
-                "FiLM::modulate_3d: batch mismatch (input {b}, cond {})",
-                scale.dims()[0]
-            )));
-        }
-        let dt = normed_3d.dtype();
-        let scale = match_dtype(&scale, dt)?.reshape([b, 1, c])?.add_scalar(1.0)?;
-        let shift = match_dtype(&shift, dt)?.reshape([b, 1, c])?;
-        Ok(normed_3d.mul(&scale)?.add(&shift)?)
+        self.modulate_with("FiLM::modulate_3d", normed_3d, b, c, [b, 1, c], cond)
     }
 }
 
@@ -173,26 +166,13 @@ pub struct AdaLNZero {
 impl AdaLNZero {
     /// Zero-initialised `AdaLNZero` mapping `[B, cond_dim]` to six `[B, 1, dim]` modulation tensors.
     pub fn new(cond_dim: usize, dim: usize) -> Result<Self> {
-        if cond_dim == 0 || dim == 0 {
-            return Err(Error::Invalid(format!(
-                "AdaLNZero: cond_dim ({cond_dim}) and dim ({dim}) must be > 0"
-            )));
-        }
-        let out_features =
-            dim.checked_mul(6).ok_or_else(|| Error::Invalid("AdaLNZero: 6 * dim overflow".into()))?;
-        Ok(Self { proj: zero_linear(cond_dim, out_features)?, dim })
+        Ok(Self { proj: zero_cond_linear("AdaLNZero", cond_dim, dim, 6)?, dim })
     }
 
     /// Wrap an existing `Linear(cond_dim, 6 * dim)` projection.
     pub fn from_linear(proj: Linear) -> Result<Self> {
-        let (out_f, in_f) = proj.weight.dims2()?;
-        if in_f == 0 || out_f == 0 || !out_f.is_multiple_of(6) {
-            return Err(Error::Invalid(format!(
-                "AdaLNZero: proj weight {:?} must have positive dims and out_features divisible by 6",
-                proj.weight.dims()
-            )));
-        }
-        Ok(Self { proj, dim: out_f / 6 })
+        let dim = validate_cond_linear("AdaLNZero", &proj, 6)?;
+        Ok(Self { proj, dim })
     }
 
     /// Conditioning input dimension.
@@ -207,17 +187,8 @@ impl AdaLNZero {
 
     /// Project `cond` (`[B, cond_dim]`) into [`AdaLNZeroMod`] (six `[B, 1, D]` tensors).
     pub fn forward(&self, cond: &Tensor) -> Result<AdaLNZeroMod> {
-        let (b, cd) = cond.dims2().map_err(|_| {
-            Error::Invalid(format!("AdaLNZero::forward: cond must be [B, cond_dim], got {:?}", cond.dims()))
-        })?;
-        if cd != self.cond_dim() {
-            return Err(Error::Invalid(format!(
-                "AdaLNZero::forward: cond has dim {cd}, expected {}",
-                self.cond_dim()
-            )));
-        }
-        let d = self.dim;
-        let p = self.proj.forward(cond)?;
+        let b = check_cond_2d("AdaLNZero::forward", cond, self.cond_dim())?;
+        let (d, p) = (self.dim, self.proj.forward(cond)?);
         let part = |idx: usize| -> Result<Tensor> { Ok(p.narrow(1, idx * d, d)?.reshape([b, 1, d])?) };
         Ok(AdaLNZeroMod {
             shift_msa: part(0)?,
@@ -232,15 +203,12 @@ impl AdaLNZero {
     /// Apply affine modulation `x * (1 + scale) + shift`, casting `scale`/`shift` to `x`'s dtype if needed.
     pub fn modulate(x: &Tensor, shift: &Tensor, scale: &Tensor) -> Result<Tensor> {
         let dt = x.dtype();
-        let scale = match_dtype(scale, dt)?.add_scalar(1.0)?;
-        let shift = match_dtype(shift, dt)?;
-        Ok(x.mul(&scale)?.add(&shift)?)
+        Ok(x.mul(&match_dtype(scale, dt)?.add_scalar(1.0)?)?.add(&match_dtype(shift, dt)?)?)
     }
 
     /// Apply residual gating `residual * gate`, casting `gate` to `residual`'s dtype if needed.
     pub fn gate(residual: &Tensor, gate: &Tensor) -> Result<Tensor> {
-        let gate = match_dtype(gate, residual.dtype())?;
-        Ok(residual.mul(&gate)?)
+        Ok(residual.mul(&match_dtype(gate, residual.dtype())?)?)
     }
 }
 

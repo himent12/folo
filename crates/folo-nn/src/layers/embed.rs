@@ -4,6 +4,7 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Tensor};
 
 use crate::init;
+use crate::layers::match_dtype;
 use crate::module::{Forward, Module, TensorKind};
 use crate::{Error, Result};
 
@@ -182,22 +183,9 @@ impl Forward for SinusoidalTimeEmbedding {
                 )));
             }
         };
-        let half = self.dim / 2;
-        let t_col = t.reshape([b, 1])?;
-        let freqs_row = self.freqs.reshape([1, half])?;
-        // Always evaluate phase multiplication and trig in F32 to preserve accuracy at large timesteps
-        // (and support CPU F16 inputs where elementwise trig kernels require F32).
-        let (t_in, freqs_in, out_dtype) = if t_col.dtype() == DType::F32 && freqs_row.dtype() == DType::F32 {
-            (t_col, freqs_row, None)
-        } else {
-            let dt = t_col.dtype();
-            (t_col.to_dtype(DType::F32)?, freqs_row.to_dtype(DType::F32)?, Some(dt))
-        };
-        let angles = t_in.mul(&freqs_in)?;
-        let emb = Tensor::cat(&[angles.cos()?, angles.sin()?], 1)?;
-        Ok(match out_dtype {
-            Some(dt) => emb.to_dtype(dt)?,
-            None => emb,
-        })
+        let (dt, half) = (t.dtype(), self.dim / 2);
+        let angles = match_dtype(&t.reshape([b, 1])?, DType::F32)?
+            .mul(&match_dtype(&self.freqs.reshape([1, half])?, DType::F32)?)?;
+        match_dtype(&Tensor::cat(&[angles.cos()?, angles.sin()?], 1)?, dt)
     }
 }

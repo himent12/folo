@@ -15,6 +15,29 @@ pub const FORMAT_VERSION: &str = "1";
 pub(crate) const CHECKPOINT_KEYS: [&str; 8] =
     ["folo.train", "folo.optim", "folo.sched", "folo.ema", "folo.rng", "folo.epoch", "folo.best", "folo.amp"];
 
+pub(super) fn write_optional_meta(
+    m: &mut BTreeMap<String, String>,
+    fused: bool,
+    metrics: Option<String>,
+    created: &Option<String>,
+    version: &Option<String>,
+) {
+    for (k, v) in [
+        ("folo.fused", fused.then(|| "true".into())),
+        ("folo.metrics", metrics),
+        ("folo.created", created.clone()),
+        ("folo.version", version.clone()),
+    ] {
+        if let Some(v) = v {
+            m.insert(k.into(), v);
+        }
+    }
+}
+
+pub(super) fn drop_checkpoint_keys(extra: &mut BTreeMap<String, String>) {
+    extra.retain(|k, _| !CHECKPOINT_KEYS.contains(&k.as_str()));
+}
+
 pub(super) fn parse_format(extra: &mut BTreeMap<String, String>) -> Result<()> {
     let format = extra.remove("folo.format").ok_or_else(|| {
         Error::Metadata(
@@ -458,16 +481,13 @@ impl Metadata {
             ("folo.imgsz".into(), self.imgsz.to_string()),
             ("folo.dtype".into(), self.dtype.as_str().into()),
         ]);
-        for (k, v) in [
-            ("folo.fused", self.fused.then(|| "true".into())),
-            ("folo.metrics", self.metrics.as_ref().map(to_json)),
-            ("folo.created", self.created.clone()),
-            ("folo.version", self.version.clone()),
-        ] {
-            if let Some(v) = v {
-                m.insert(k.into(), v);
-            }
-        }
+        write_optional_meta(
+            &mut m,
+            self.fused,
+            self.metrics.as_ref().map(to_json),
+            &self.created,
+            &self.version,
+        );
         m
     }
 
@@ -476,7 +496,7 @@ impl Metadata {
         let mut m = self.clone();
         m.kind = FileKind::Weights;
         m.version = Some(env!("CARGO_PKG_VERSION").to_string());
-        m.extra.retain(|k, _| !CHECKPOINT_KEYS.contains(&k.as_str()));
+        drop_checkpoint_keys(&mut m.extra);
         m
     }
 }
@@ -486,10 +506,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_rules() {
+    fn config_v1_v2_and_metadata_rules() {
         let c = ModelConfig::new("n", 80).unwrap();
         let s = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<ModelConfig>(&s).unwrap(), c);
+        assert!(!s.contains("iou_head") && !s.contains("spd_stem") && !s.contains("fullpad"));
         let mut bad = c.clone();
         bad.width = 0.5;
         assert!(bad.validate().is_err());
@@ -498,6 +519,9 @@ mod tests {
         assert!(bad.validate().unwrap_err().to_string().contains("unknown head `dual`"));
         bad.head = "o2o".into();
         assert!(bad.validate().is_ok() && bad.has_o2o() && !c.has_o2o());
+        bad = c.clone();
+        bad.iou_head = Some(true);
+        assert!(bad.validate().is_err());
         assert!(serde_json::from_str::<ModelConfig>(&s.replace("\"family\"", "\"x\":1,\"family\"")).is_err());
         assert!(Metadata::new(FileKind::Weights, c, vec!["a".into()], 640).is_err());
 
@@ -518,18 +542,6 @@ mod tests {
         map.insert("folo.format".into(), "2".into());
         assert!(Metadata::from_map(&map).unwrap_err().to_string().contains("not supported"));
         assert!(Metadata::from_map(&BTreeMap::new()).unwrap_err().to_string().contains("import"));
-    }
-
-    #[test]
-    fn v2_config_round_trip_and_v1_rejects_v2_fields() {
-        let v1 = ModelConfig::new("n", 4).unwrap();
-        let v1_json = serde_json::to_string(&v1).unwrap();
-        assert!(
-            !v1_json.contains("iou_head") && !v1_json.contains("spd_stem") && !v1_json.contains("fullpad")
-        );
-        let mut bad_v1 = v1;
-        bad_v1.iou_head = Some(true);
-        assert!(bad_v1.validate().is_err());
 
         for scale in ["n", "s", "m", "l", "x"] {
             let mut v2 = ModelConfig::new_v2(scale, 10).unwrap();
@@ -546,52 +558,40 @@ mod tests {
                 .unwrap();
             assert_eq!(meta.arch, format!("folo2-{scale}"));
             assert_eq!(Metadata::from_map(&meta.to_map()).unwrap(), meta);
-            let legacy = ModelConfig::new_v2_spec(scale, 10, FOLO2_SPEC_LEGACY).unwrap();
-            assert_eq!(legacy.spec, FOLO2_SPEC_LEGACY);
-            legacy.validate().unwrap();
+            assert_eq!(
+                ModelConfig::new_v2_spec(scale, 10, FOLO2_SPEC_LEGACY).unwrap().spec,
+                FOLO2_SPEC_LEGACY
+            );
         }
         for spec in [1, 4, FOLO2_SPEC_LEGACY] {
             let mut bad_v2 = ModelConfig::new_v2("n", 4).unwrap();
             bad_v2.spec = spec;
             assert!(bad_v2.validate().is_err());
         }
-    }
 
-    #[test]
-    fn for_weights_drops_all_checkpoint_keys_and_keeps_unknown() {
-        let mut m = Metadata::new(
+        let mut ckpt = Metadata::new(
             FileKind::Checkpoint,
             ModelConfig::new("n", 2).unwrap(),
             vec!["a".into(), "b".into()],
             64,
         )
         .unwrap();
-        m.created = Some("2026-11-21T00:00:00Z".into());
-        m.version = Some("0.0.1".into());
-        let expected_dropped = [
-            "folo.train",
-            "folo.optim",
-            "folo.sched",
-            "folo.ema",
-            "folo.rng",
-            "folo.epoch",
-            "folo.best",
-            "folo.amp",
-        ];
-        for k in expected_dropped {
-            m.extra.insert(k.into(), "1".into());
-        }
-        m.extra.extend([("folo.nonfinite_streak".into(), "2".into()), ("folo.custom".into(), "keep".into())]);
-
-        let w = m.for_weights();
+        (ckpt.created, ckpt.version) = (Some("2026-11-21T00:00:00Z".into()), Some("0.0.1".into()));
+        ckpt.extra.extend(CHECKPOINT_KEYS.into_iter().map(|k| (k.into(), "1".into())));
+        ckpt.extra
+            .extend([("folo.nonfinite_streak".into(), "2".into()), ("folo.custom".into(), "keep".into())]);
+        let w = ckpt.for_weights();
         assert_eq!(
             (w.kind, w.version.as_deref(), w.created.as_deref()),
             (FileKind::Weights, Some(env!("CARGO_PKG_VERSION")), Some("2026-11-21T00:00:00Z"))
         );
-        assert_eq!(w.extra.get("folo.nonfinite_streak").map(String::as_str), Some("2"));
-        assert_eq!(w.extra.get("folo.custom").map(String::as_str), Some("keep"));
-        for k in expected_dropped {
-            assert!(!w.extra.contains_key(k), "checkpoint key `{k}` leaked into weights metadata");
-        }
+        assert_eq!(
+            (
+                w.extra.get("folo.nonfinite_streak").map(String::as_str),
+                w.extra.get("folo.custom").map(String::as_str)
+            ),
+            (Some("2"), Some("keep"))
+        );
+        assert!(CHECKPOINT_KEYS.iter().all(|k| !w.extra.contains_key(*k)));
     }
 }

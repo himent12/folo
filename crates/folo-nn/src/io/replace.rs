@@ -115,7 +115,6 @@ mod tests {
     fn meta(v: &str) -> BTreeMap<String, String> {
         BTreeMap::from([("v".into(), v.into())])
     }
-
     fn bytes(v: &str) -> Vec<u8> {
         let mut out = Vec::new();
         write(&mut out, Some(&meta(v)), &[]).unwrap();
@@ -138,33 +137,31 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_write_replaces_the_file() {
+    fn plain_replace_and_non_held_error_fail_fast() {
         let dir = TestDir::new("nn-replace-plain");
         let path = dir.join("last.folo");
         write_file(&path, Some(&meta("old")), &[]).unwrap();
         write_file(&path, Some(&meta("new")), &[]).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), bytes("new"));
-        assert_eq!(dir_names(&dir), ["last.folo"]);
-    }
+        assert_eq!(
+            (std::fs::read(&path).unwrap(), dir_names(&dir)),
+            (bytes("new"), vec!["last.folo".into()])
+        );
 
-    #[test]
-    fn an_error_that_is_not_a_held_file_fails_at_once() {
-        let dir = TestDir::new("nn-replace-dir");
-        let (path, tmp) = (dir.join("last.folo"), dir.join(".last.folo.tmp"));
-        std::fs::create_dir(&path).unwrap();
+        let d2 = TestDir::new("nn-replace-dir");
+        let (p2, tmp) = (d2.join("last.folo"), d2.join(".last.folo.tmp"));
+        std::fs::create_dir(&p2).unwrap();
         std::fs::write(&tmp, b"new").unwrap();
         let slow = RenameRetry { budget: Duration::from_secs(5), ..SHORT };
         let mut retries = 0;
-        assert!(super::rename_over_observed(&tmp, &path, slow, &mut || retries += 1).is_err());
-        assert_eq!(retries, 0);
+        assert!(super::rename_over_observed(&tmp, &p2, slow, &mut || retries += 1).is_err() && retries == 0);
         std::fs::remove_file(&tmp).unwrap();
-        assert!(write_file_with(&path, Some(&meta("new")), &[], slow).is_err());
-        assert_eq!(dir_names(&dir), ["last.folo"]);
+        assert!(write_file_with(&p2, Some(&meta("new")), &[], slow).is_err());
+        assert_eq!(dir_names(&d2), ["last.folo"]);
     }
 
     #[cfg(windows)]
     #[test]
-    fn a_rename_waits_for_a_reader_that_lets_go() {
+    fn windows_held_file_retry_budget_readonly_and_bounds() {
         let (dir, path, tmp) = pair("nn-replace-reader");
         let (mut held, mut retries) = (Some(hold(&path)), 0);
         let patient = RenameRetry { budget: Duration::from_secs(60), ..SHORT };
@@ -173,74 +170,70 @@ mod tests {
             held = None;
         })
         .unwrap();
-        assert!(retries >= 1 && held.is_none());
-        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert!(retries >= 1 && held.is_none() && std::fs::read(&path).unwrap() == b"new");
         assert_eq!(dir_names(&dir), ["last.folo"]);
-    }
 
-    #[cfg(windows)]
-    #[test]
-    fn a_reader_that_holds_on_past_the_budget_fails_the_write() {
-        let dir = TestDir::new("nn-replace-lock");
-        let path = dir.join("last.folo");
-        write_file(&path, Some(&meta("old")), &[]).unwrap();
-        let held = hold(&path);
-        let (t, (done, result), p) = (std::time::Instant::now(), std::sync::mpsc::channel(), path.clone());
+        let d_lock = TestDir::new("nn-replace-lock");
+        let p_lock = d_lock.join("last.folo");
+        write_file(&p_lock, Some(&meta("old")), &[]).unwrap();
+        let held = hold(&p_lock);
+        let (t, (done, result), p) = (std::time::Instant::now(), std::sync::mpsc::channel(), p_lock.clone());
         std::thread::spawn(move || {
             let _ = done.send(write_file_with(&p, Some(&meta("new")), &[], SHORT).map_err(|e| e.to_string()));
         });
         let err = result.recv_timeout(Duration::from_secs(300)).expect("retry gave up").unwrap_err();
         assert!(t.elapsed() >= SHORT.budget);
-        assert!(err.contains("another program may hold it open") && err.contains("last.folo"), "{err}");
         assert!(
-            err.contains("its permissions may not allow replacing it")
+            err.contains("another program may hold it open")
+                && err.contains("last.folo")
+                && err.contains("its permissions may not allow replacing it")
                 && !err.contains("not a permissions problem"),
             "{err}"
         );
         drop(held);
-        assert_eq!(std::fs::read(&path).unwrap(), bytes("old"));
-        assert_eq!(dir_names(&dir), ["last.folo"]);
-    }
+        assert_eq!(
+            (std::fs::read(&p_lock).unwrap(), dir_names(&d_lock)),
+            (bytes("old"), vec!["last.folo".into()])
+        );
 
-    #[cfg(windows)]
-    #[test]
-    fn held_open_retries_writable_access_denied_but_not_readonly_or_dir() {
-        let dir = TestDir::new("nn-replace-held-open");
-        let file = dir.join("last.folo");
-        std::fs::write(&file, b"old").unwrap();
+        let d_ro = TestDir::new("nn-replace-held-open");
+        let f_ro = d_ro.join("last.folo");
+        std::fs::write(&f_ro, b"old").unwrap();
         let e5 = std::io::Error::from_raw_os_error(5);
-        assert!(super::held_open(&e5, &file));
-        let orig = std::fs::metadata(&file).unwrap().permissions();
+        assert!(super::held_open(&e5, &f_ro));
+        let orig = std::fs::metadata(&f_ro).unwrap().permissions();
         let mut ro = orig.clone();
         ro.set_readonly(true);
-        std::fs::set_permissions(&file, ro).unwrap();
-        let retried_ro = super::held_open(&e5, &file);
-        std::fs::set_permissions(&file, orig).unwrap();
+        std::fs::set_permissions(&f_ro, ro).unwrap();
+        let retried_ro = super::held_open(&e5, &f_ro);
+        std::fs::set_permissions(&f_ro, orig).unwrap();
         assert!(!retried_ro);
-        let sub = dir.join("sub");
+        let sub = d_ro.join("sub");
         std::fs::create_dir(&sub).unwrap();
         assert!(!super::held_open(&e5, &sub));
+
+        let (_dr, pr, tmpr) = pair("nn-replace-range");
+        let held_r = hold(&pr);
+        let zero =
+            RenameRetry { first: Duration::ZERO, cap: Duration::ZERO, budget: Duration::from_millis(50) };
+        let mut attempts = 0;
+        assert!(
+            super::rename_over_observed(&tmpr, &pr, zero, &mut || attempts += 1).is_err() && attempts <= 60
+        );
+        let huge =
+            RenameRetry { first: Duration::MAX, cap: Duration::MAX, budget: Duration::from_millis(30) };
+        assert!(super::rename_over_with(&tmpr, &pr, huge).is_err());
+        drop(held_r);
+        assert_eq!(std::fs::read(&pr).unwrap(), b"old");
     }
 
     #[cfg(windows)]
     struct Deny(Vec<PathBuf>);
-
     #[cfg(windows)]
     impl Deny {
         fn icacls(p: &Path, args: &[&str]) -> bool {
-            match std::process::Command::new("icacls").arg(p).args(args).output() {
-                Ok(o) if o.status.success() => true,
-                Ok(o) => {
-                    eprintln!("icacls {args:?} on {}: {}", p.display(), String::from_utf8_lossy(&o.stdout));
-                    false
-                }
-                Err(e) => {
-                    eprintln!("icacls {args:?} on {}: {e}", p.display());
-                    false
-                }
-            }
+            std::process::Command::new("icacls").arg(p).args(args).output().is_ok_and(|o| o.status.success())
         }
-
         fn new(rules: &[(&Path, &str)]) -> Option<Self> {
             let mut deny = Self(Vec::new());
             for (p, rights) in rules {
@@ -251,7 +244,6 @@ mod tests {
             }
             Some(deny)
         }
-
         fn enforces_rename_denial() -> bool {
             let (probe, dst, src) = pair("nn-replace-acl-probe");
             let Some(guard) = Self::new(&[(probe.path(), "(DC)"), (&dst, "(DE)")]) else { return false };
@@ -260,7 +252,6 @@ mod tests {
             denied
         }
     }
-
     #[cfg(windows)]
     impl Drop for Deny {
         fn drop(&mut self) {
@@ -272,7 +263,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_target_whose_permissions_deny_replacing_it_says_permissions_may_be_why() {
+    fn acl_denied_target_mentions_permissions() {
         if !Deny::enforces_rename_denial() {
             return;
         }
@@ -287,24 +278,9 @@ mod tests {
                 && !err.contains("not a permissions problem"),
             "{err}"
         );
-        assert_eq!(std::fs::read(&path).unwrap(), bytes("old"));
-        assert_eq!(dir_names(&dir), ["last.folo"]);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn retry_settings_out_of_range_neither_spin_nor_panic() {
-        let (_dir, path, tmp) = pair("nn-replace-range");
-        let held = hold(&path);
-        let zero =
-            RenameRetry { first: Duration::ZERO, cap: Duration::ZERO, budget: Duration::from_millis(50) };
-        let mut attempts = 0;
-        assert!(super::rename_over_observed(&tmp, &path, zero, &mut || attempts += 1).is_err());
-        assert!(attempts <= 60, "{attempts} attempts in 50 ms");
-        let huge =
-            RenameRetry { first: Duration::MAX, cap: Duration::MAX, budget: Duration::from_millis(30) };
-        assert!(super::rename_over_with(&tmp, &path, huge).is_err());
-        drop(held);
-        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(
+            (std::fs::read(&path).unwrap(), dir_names(&dir)),
+            (bytes("old"), vec!["last.folo".into()])
+        );
     }
 }

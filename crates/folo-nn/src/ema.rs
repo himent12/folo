@@ -660,25 +660,9 @@ impl<M: Module> EmaState for ModelEma<M> {
 mod tests {
     use super::*;
 
-    fn assert_ema_bits(init: &[f32], src: &[f32], d: f32, w: f32, msg: &str) {
-        assert_eq!(init.len(), src.len());
-        let (mut a, mut b) = (init.to_vec(), init.to_vec());
-        a.iter_mut().zip(src).for_each(|(e, &m)| *e = *e * d + m * w);
-        axpby_slice(&mut b, src, d, w);
-        assert_eq!(
-            a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-            b.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-            "{msg}"
-        );
-    }
-
     #[test]
-    fn ema_avx2_matches_scalar_bitwise() {
-        for n in [0, 1, 7, 8, 15, 31, 32, 33, 63, 64, 65, 1023] {
-            let init: Vec<f32> = (0..n).map(|i| (i as f32) * 0.13 - 5.0).collect();
-            let src: Vec<f32> = (0..n).map(|i| (i as f32) * -0.07 + 1.25).collect();
-            assert_ema_bits(&init, &src, 0.9993, 0.0007, &format!("len={n}"));
-        }
+    fn ema_special_ieee_and_pc_pema_contract() {
+        // Signed zeros, subnormals, and infinities match scalar bitwise (`simd/tests.rs` covers all lengths).
         let se = [
             0.0f32,
             -0.0,
@@ -701,11 +685,14 @@ mod tests {
             0.0,
             -0.0,
         ];
-        assert_ema_bits(&se, &sm, 0.5, 0.5, "special IEEE-754 values");
-    }
+        let (mut a, mut b) = (se.to_vec(), se.to_vec());
+        a.iter_mut().zip(&sm).for_each(|(e, &m)| *e = *e * 0.5 + m * 0.5);
+        axpby_slice(&mut b, &sm, 0.5, 0.5);
+        assert_eq!(
+            a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            b.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
 
-    #[test]
-    fn pc_pema_formula_prior_shift_and_contract_round_trip() {
         let scratch = EmaPowerConfig::new(0.0);
         scratch.validate().unwrap();
         assert_eq!(scratch.decay_at(1, 1.0), 0.0);
@@ -724,9 +711,10 @@ mod tests {
 
         let leg = EmaContract { decay: EMA_DECAY, tau: EMA_TAU, power: None };
         let leg_s = serde_json::to_string(&leg).unwrap();
-        assert_eq!(leg_s, r#"{"decay":0.9999,"tau":2000.0}"#);
-        assert_eq!(serde_json::from_str::<EmaContract>(&leg_s).unwrap(), leg);
-
+        assert_eq!(
+            (leg_s.as_str(), serde_json::from_str::<EmaContract>(&leg_s).unwrap()),
+            (r#"{"decay":0.9999,"tau":2000.0}"#, leg)
+        );
         let pwr = EmaContract { decay: EMA_DECAY, tau: EMA_TAU, power: Some(xfer) };
         let pwr_s = serde_json::to_string(&pwr).unwrap();
         assert!(pwr_s.contains("power") && serde_json::from_str::<EmaContract>(&pwr_s).unwrap() == pwr);
@@ -749,14 +737,10 @@ mod tests {
         ] {
             assert!(bad.validate().is_err());
         }
-
         let zero_g = EmaPowerConfig { gamma_0: 0.0, rho: 1000.0, lf_min: 0.01, t_0: 0.0 };
-        zero_g.validate().unwrap();
-        let d_z = zero_g.decay_at(10, 0.01);
-        assert!(d_z.is_finite() && (d_z - 0.9).abs() < 1e-14);
+        assert!(zero_g.validate().is_ok() && (zero_g.decay_at(10, 0.01) - 0.9).abs() < 1e-14);
         let huge_eff = EmaPowerConfig { gamma_0: 1.0, rho: 1000.0, lf_min: 0.01, t_0: 0.0 };
-        huge_eff.validate().unwrap();
-        assert_eq!(huge_eff.decay_at(10, 0.01), 0.0);
+        assert!(huge_eff.validate().is_ok() && huge_eff.decay_at(10, 0.01) == 0.0);
 
         let mut rng = folo_core::rng::Rng::seed(1);
         let src = crate::Conv2d::new(crate::Conv2dConfig::new(3, 4, 1), &mut rng);
@@ -777,8 +761,9 @@ mod tests {
             m.weight.set_requires_grad(true);
             m.weight.dims()[0]
         });
-        assert_eq!(ch, 4);
-        assert!(!bn_ema.module().is_training());
-        assert!(!bn_ema.module().weight.requires_grad());
+        assert_eq!(
+            (ch, bn_ema.module().is_training(), bn_ema.module().weight.requires_grad()),
+            (4, false, false)
+        );
     }
 }

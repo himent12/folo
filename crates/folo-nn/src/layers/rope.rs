@@ -6,6 +6,7 @@
 
 use folo_core::{DType, Tensor};
 
+use crate::layers::match_dtype;
 use crate::module::{Module, TensorKind};
 use crate::{Error, Result};
 
@@ -17,10 +18,6 @@ fn validate_base(op: &str, base: f32) -> Result<()> {
         return Err(Error::Invalid(format!("{op}: base must be finite and > 0, got {base}")));
     }
     Ok(())
-}
-
-fn match_dtype(t: &Tensor, target: DType) -> Result<Tensor> {
-    if t.dtype() == target { Ok(t.clone()) } else { Ok(t.to_dtype(target)?) }
 }
 
 fn build_cos_sin_table(max_len: usize, rot_dim: usize, base: f32) -> Result<(Tensor, Tensor)> {
@@ -194,14 +191,16 @@ impl RoPE2d {
         self.base
     }
 
-    /// Apply 2-D spatial rotary embeddings to `x` (`[B, H, h * w, D]`).
-    pub fn apply(&self, x: &Tensor, h: usize, w: usize) -> Result<Tensor> {
-        let (_, _, n, d) = x.dims4().map_err(|_| {
-            Error::Invalid(format!("RoPE2d::apply: expected [B, H, h * w, D], got {:?}", x.dims()))
-        })?;
-        if d != self.head_dim {
+    pub(crate) fn slice_tables(
+        &self,
+        head_dim: usize,
+        n: usize,
+        h: usize,
+        w: usize,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        if head_dim != self.head_dim {
             return Err(Error::Invalid(format!(
-                "RoPE2d::apply: head_dim mismatch (input {d}, table {})",
+                "RoPE2d::apply: head_dim mismatch (input {head_dim}, table {})",
                 self.head_dim
             )));
         }
@@ -214,14 +213,23 @@ impl RoPE2d {
         if h.checked_mul(w) != Some(n) {
             return Err(Error::Invalid(format!("RoPE2d::apply: sequence length {n} != h * w ({h} * {w})")));
         }
-        let ch = self.cos_h.narrow(0, 0, h)?;
-        let sh = self.sin_h.narrow(0, 0, h)?;
-        let cw = self.cos_w.narrow(0, 0, w)?;
-        let sw = self.sin_w.narrow(0, 0, w)?;
+        Ok((
+            self.cos_h.narrow(0, 0, h)?,
+            self.sin_h.narrow(0, 0, h)?,
+            self.cos_w.narrow(0, 0, w)?,
+            self.sin_w.narrow(0, 0, w)?,
+        ))
+    }
+
+    /// Apply 2-D spatial rotary embeddings to `x` (`[B, H, h * w, D]`).
+    pub fn apply(&self, x: &Tensor, h: usize, w: usize) -> Result<Tensor> {
+        let (_, _, n, d) = x.dims4().map_err(|_| {
+            Error::Invalid(format!("RoPE2d::apply: expected [B, H, h * w, D], got {:?}", x.dims()))
+        })?;
+        let (ch, sh, cw, sw) = self.slice_tables(d, n, h, w)?;
         if !folo_core::backend::computes_f16(x.device()) {
             let dt = x.dtype();
-            let x32 = match_dtype(x, DType::F32)?;
-            let y = x32.rope2d(
+            let y = match_dtype(x, DType::F32)?.rope2d(
                 &match_dtype(&ch, DType::F32)?,
                 &match_dtype(&sh, DType::F32)?,
                 &match_dtype(&cw, DType::F32)?,

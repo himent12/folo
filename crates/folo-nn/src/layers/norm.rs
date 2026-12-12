@@ -29,6 +29,80 @@ fn validate_param_1d(op: &str, name: &str, t: &Tensor, len: usize) -> Result<()>
     Ok(())
 }
 
+fn validate_group_dims(num_groups: usize, num_channels: usize) -> Result<()> {
+    if num_groups == 0 || num_channels == 0 {
+        return Err(Error::Invalid(format!(
+            "GroupNorm: num_groups ({num_groups}) and num_channels ({num_channels}) must be > 0"
+        )));
+    }
+    if !num_channels.is_multiple_of(num_groups) {
+        return Err(Error::Invalid(format!(
+            "GroupNorm: num_channels ({num_channels}) must be divisible by num_groups ({num_groups})"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_nchw(x: &Tensor, num_channels: usize) -> Result<()> {
+    let (_, c, _, _) = x
+        .dims4()
+        .map_err(|_| Error::Invalid(format!("GroupNorm: expected NCHW input, got {:?}", x.dims())))?;
+    if c != num_channels {
+        return Err(Error::Invalid(format!("GroupNorm: input has {c} channels, expected {num_channels}")));
+    }
+    Ok(())
+}
+
+fn validate_last_dim(op: &str, x: &Tensor, dim: usize, min_rank: usize) -> Result<()> {
+    if x.rank() < min_rank {
+        return Err(Error::Invalid(format!("{op}: expected rank >= {min_rank} input, got {:?}", x.dims())));
+    }
+    let last = *x.dims().last().expect("rank >= min_rank >= 1");
+    if last != dim {
+        return Err(Error::Invalid(format!(
+            "{op}: input {:?} has last dim {last}, expected {dim}",
+            x.dims()
+        )));
+    }
+    Ok(())
+}
+
+fn align_mod_dtype(x: &Tensor, p: Option<&Tensor>) -> Result<Option<Tensor>> {
+    let Some(t) = p else { return Ok(None) };
+    if x.dtype() == DType::F32 && t.dtype() == DType::F16 {
+        Ok(Some(t.to_dtype(DType::F32)?))
+    } else {
+        Ok(Some(t.clone()))
+    }
+}
+
+fn set_affine(weight: &mut Option<Tensor>, bias: Option<&mut Option<Tensor>>, dim: usize, on: bool) {
+    if on {
+        weight.get_or_insert_with(|| Tensor::ones([dim]).requires_grad_());
+        if let Some(b) = bias {
+            b.get_or_insert_with(|| Tensor::zeros([dim]).requires_grad_());
+        }
+    } else {
+        *weight = None;
+        if let Some(b) = bias {
+            *b = None;
+        }
+    }
+}
+
+fn visit_affine(
+    weight: Option<&Tensor>,
+    bias: Option<&Tensor>,
+    f: &mut dyn FnMut(&str, &Tensor, TensorKind),
+) {
+    if let Some(w) = weight {
+        f("weight", w, TensorKind::Parameter);
+    }
+    if let Some(b) = bias {
+        f("bias", b, TensorKind::Parameter);
+    }
+}
+
 /// Group normalisation over `NCHW` tensors (`[N, C, H, W]`).
 ///
 /// Tensor names (when affine): `weight`, `bias`.
@@ -45,17 +119,7 @@ pub struct GroupNorm {
 impl GroupNorm {
     /// `GroupNorm(num_groups, num_channels)` with `eps = 1e-5` and `affine = true`.
     pub fn new(num_groups: usize, num_channels: usize) -> Result<Self> {
-        if num_groups == 0 {
-            return Err(Error::Invalid("GroupNorm: num_groups must be > 0".into()));
-        }
-        if num_channels == 0 {
-            return Err(Error::Invalid("GroupNorm: num_channels must be > 0".into()));
-        }
-        if !num_channels.is_multiple_of(num_groups) {
-            return Err(Error::Invalid(format!(
-                "GroupNorm: num_channels ({num_channels}) must be divisible by num_groups ({num_groups})"
-            )));
-        }
+        validate_group_dims(num_groups, num_channels)?;
         Ok(Self {
             weight: Some(Tensor::ones([num_channels]).requires_grad_()),
             bias: Some(Tensor::zeros([num_channels]).requires_grad_()),
@@ -74,17 +138,7 @@ impl GroupNorm {
 
     /// Enable or disable learnable per-channel `weight` and `bias`.
     pub fn affine(mut self, on: bool) -> Self {
-        if on {
-            if self.weight.is_none() {
-                self.weight = Some(Tensor::ones([self.num_channels]).requires_grad_());
-            }
-            if self.bias.is_none() {
-                self.bias = Some(Tensor::zeros([self.num_channels]).requires_grad_());
-            }
-        } else {
-            self.weight = None;
-            self.bias = None;
-        }
+        set_affine(&mut self.weight, Some(&mut self.bias), self.num_channels, on);
         self
     }
 
@@ -96,17 +150,7 @@ impl GroupNorm {
         bias: Option<Tensor>,
         eps: f64,
     ) -> Result<Self> {
-        if num_groups == 0 {
-            return Err(Error::Invalid("GroupNorm: num_groups must be > 0".into()));
-        }
-        if num_channels == 0 {
-            return Err(Error::Invalid("GroupNorm: num_channels must be > 0".into()));
-        }
-        if !num_channels.is_multiple_of(num_groups) {
-            return Err(Error::Invalid(format!(
-                "GroupNorm: num_channels ({num_channels}) must be divisible by num_groups ({num_groups})"
-            )));
-        }
+        validate_group_dims(num_groups, num_channels)?;
         validate_eps("GroupNorm", eps)?;
         if let Some(w) = &weight {
             validate_param_1d("GroupNorm", "weight", w, num_channels)?;
@@ -151,25 +195,8 @@ impl GroupNorm {
         film_shift: Option<&Tensor>,
         act: NormAct,
     ) -> Result<Tensor> {
-        let (_, c, _, _) = x
-            .dims4()
-            .map_err(|_| Error::Invalid(format!("GroupNorm: expected NCHW input, got {:?}", x.dims())))?;
-        if c != self.num_channels {
-            return Err(Error::Invalid(format!(
-                "GroupNorm: input has {c} channels, expected {}",
-                self.num_channels
-            )));
-        }
-        let align_film = |p: Option<&Tensor>| -> Result<Option<Tensor>> {
-            let Some(t) = p else { return Ok(None) };
-            if x.dtype() == DType::F32 && t.dtype() == DType::F16 {
-                Ok(Some(t.to_dtype(DType::F32)?))
-            } else {
-                Ok(Some(t.clone()))
-            }
-        };
-        let fs = align_film(film_scale)?;
-        let fb = align_film(film_shift)?;
+        validate_nchw(x, self.num_channels)?;
+        let (fs, fb) = (align_mod_dtype(x, film_scale)?, align_mod_dtype(x, film_shift)?);
         Ok(x.group_norm_film_act(
             self.num_groups,
             self.weight.as_ref(),
@@ -184,26 +211,13 @@ impl GroupNorm {
 
 impl Module for GroupNorm {
     fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        if let Some(w) = &self.weight {
-            f("weight", w, TensorKind::Parameter);
-        }
-        if let Some(b) = &self.bias {
-            f("bias", b, TensorKind::Parameter);
-        }
+        visit_affine(self.weight.as_ref(), self.bias.as_ref(), f);
     }
 }
 
 impl Forward for GroupNorm {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let (_, c, _, _) = x
-            .dims4()
-            .map_err(|_| Error::Invalid(format!("GroupNorm: expected NCHW input, got {:?}", x.dims())))?;
-        if c != self.num_channels {
-            return Err(Error::Invalid(format!(
-                "GroupNorm: input has {c} channels, expected {}",
-                self.num_channels
-            )));
-        }
+        validate_nchw(x, self.num_channels)?;
         Ok(x.group_norm(self.num_groups, self.weight.as_ref(), self.bias.as_ref(), self.eps as f32)?)
     }
 }
@@ -243,17 +257,7 @@ impl LayerNorm {
 
     /// Enable or disable learnable `weight` and `bias`.
     pub fn affine(mut self, on: bool) -> Self {
-        if on {
-            if self.weight.is_none() {
-                self.weight = Some(Tensor::ones([self.dim]).requires_grad_());
-            }
-            if self.bias.is_none() {
-                self.bias = Some(Tensor::zeros([self.dim]).requires_grad_());
-            }
-        } else {
-            self.weight = None;
-            self.bias = None;
-        }
+        set_affine(&mut self.weight, Some(&mut self.bias), self.dim, on);
         self
     }
 
@@ -295,30 +299,8 @@ impl LayerNorm {
         scale: Option<&Tensor>,
         shift: Option<&Tensor>,
     ) -> Result<Tensor> {
-        if x.rank() < 2 {
-            return Err(Error::Invalid(format!(
-                "LayerNorm::forward_adaln: expected rank >= 2 input, got {:?}",
-                x.dims()
-            )));
-        }
-        let last = *x.dims().last().expect("rank >= 2");
-        if last != self.dim {
-            return Err(Error::Invalid(format!(
-                "LayerNorm::forward_adaln: input {:?} has last dim {last}, expected {}",
-                x.dims(),
-                self.dim
-            )));
-        }
-        let align_mod = |p: Option<&Tensor>| -> Result<Option<Tensor>> {
-            let Some(t) = p else { return Ok(None) };
-            if x.dtype() == DType::F32 && t.dtype() == DType::F16 {
-                Ok(Some(t.to_dtype(DType::F32)?))
-            } else {
-                Ok(Some(t.clone()))
-            }
-        };
-        let sc = align_mod(scale)?;
-        let sh = align_mod(shift)?;
+        validate_last_dim("LayerNorm::forward_adaln", x, self.dim, 2)?;
+        let (sc, sh) = (align_mod_dtype(x, scale)?, align_mod_dtype(x, shift)?);
         Ok(x.layer_norm_adaln(
             self.weight.as_ref(),
             self.bias.as_ref(),
@@ -331,25 +313,13 @@ impl LayerNorm {
 
 impl Module for LayerNorm {
     fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        if let Some(w) = &self.weight {
-            f("weight", w, TensorKind::Parameter);
-        }
-        if let Some(b) = &self.bias {
-            f("bias", b, TensorKind::Parameter);
-        }
+        visit_affine(self.weight.as_ref(), self.bias.as_ref(), f);
     }
 }
 
 impl Forward for LayerNorm {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let last = *x.dims().last().ok_or_else(|| Error::Invalid("LayerNorm: scalar input".into()))?;
-        if last != self.dim {
-            return Err(Error::Invalid(format!(
-                "LayerNorm: input {:?} has last dim {last}, expected {}",
-                x.dims(),
-                self.dim
-            )));
-        }
+        validate_last_dim("LayerNorm", x, self.dim, 1)?;
         Ok(x.layer_norm(self.weight.as_ref(), self.bias.as_ref(), self.eps as f32)?)
     }
 }
@@ -382,13 +352,7 @@ impl RmsNorm {
 
     /// Enable or disable the learnable `weight` parameter.
     pub fn affine(mut self, on: bool) -> Self {
-        if on {
-            if self.weight.is_none() {
-                self.weight = Some(Tensor::ones([self.dim]).requires_grad_());
-            }
-        } else {
-            self.weight = None;
-        }
+        set_affine(&mut self.weight, None, self.dim, on);
         self
     }
 
@@ -422,22 +386,13 @@ impl RmsNorm {
 
 impl Module for RmsNorm {
     fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        if let Some(w) = &self.weight {
-            f("weight", w, TensorKind::Parameter);
-        }
+        visit_affine(self.weight.as_ref(), None, f);
     }
 }
 
 impl Forward for RmsNorm {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let last = *x.dims().last().ok_or_else(|| Error::Invalid("RmsNorm: scalar input".into()))?;
-        if last != self.dim {
-            return Err(Error::Invalid(format!(
-                "RmsNorm: input {:?} has last dim {last}, expected {}",
-                x.dims(),
-                self.dim
-            )));
-        }
+        validate_last_dim("RmsNorm", x, self.dim, 1)?;
         Ok(x.rms_norm(self.weight.as_ref(), self.eps as f32)?)
     }
 }

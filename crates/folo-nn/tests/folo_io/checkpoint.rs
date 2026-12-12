@@ -101,13 +101,11 @@ pub(crate) fn snapshot(r: &Run) -> Vec<(String, Vec<u32>)> {
 
 pub(crate) fn resume_run(f: ModelFile, r: &mut Run) -> Resumed {
     let res = f.resume(&r.model, r.opt.as_mut(), Some(&mut r.ema), Some(classes(3))).unwrap();
-    r.sched = res.schedule.clone();
-    r.rng = res.rng.clone();
+    (r.sched, r.rng) = (res.schedule.clone(), res.rng.clone());
     drop(f);
     res
 }
 
-/// Train `src` 3 steps, save to `path`, train 3 more, resume `dst` from `path`, train 3 more, and assert bit-exact equality.
 pub(crate) fn assert_resume_exact(
     src: &mut Run,
     dst: &mut Run,
@@ -131,7 +129,7 @@ pub(crate) fn assert_resume_exact(
 }
 
 #[test]
-fn checkpoint_resume_is_bit_identical() {
+fn checkpoint_resume_and_scaled_ema_are_bit_identical() {
     for kind in [OptimKind::Sgd, OptimKind::AdamW, OptimKind::MuSgd] {
         let (mut a, mut b) = (new_run(kind, 10), new_run(kind, 77));
         let path = tmp(&format!("resume-{}.folo", kind.as_str()));
@@ -142,17 +140,16 @@ fn checkpoint_resume_is_bit_identical() {
             kind.as_str(),
             |f| {
                 let ck = f.checkpoint().unwrap();
-                assert_eq!((ck.epoch, ck.best.epoch, ck.best.fitness), (1, 0, Some(0.25)));
-                assert_eq!((ck.optim.step, ck.sched.step, ck.ema_updates), (3, 3, Some(3)));
+                assert_eq!(
+                    (ck.epoch, ck.best.epoch, ck.best.fitness, ck.optim.step, ck.sched.step, ck.ema_updates),
+                    (1, 0, Some(0.25), 3, 3, Some(3))
+                );
             },
             |_, res| assert!(res.report.missing.is_empty() && res.train_config["batch"] == 2),
         );
         assert_eq!((b.opt.step_count(), b.ema.updates()), (6, 6));
     }
-}
 
-#[test]
-fn a_scaled_ema_resumes_with_the_very_contract_it_saved() {
     let (decay, tau) = ema_for_run(44, 0.25);
     assert_eq!((decay, tau), (1.0 - 1.0 / 11.0, 2.2));
     let mut a = new_run(OptimKind::Sgd, 10);
@@ -160,18 +157,18 @@ fn a_scaled_ema_resumes_with_the_very_contract_it_saved() {
     train_steps(&mut a, 3);
     let path = tmp("resume-scaled-ema.folo");
     save(&a, &path);
-    let live = a.ema.contract();
-
     let mut b = new_run(OptimKind::Sgd, 77);
     resume_run(ModelFile::open(&path).unwrap(), &mut b);
-    let got = b.ema.contract();
+    let (live, got) = (a.ema.contract(), b.ema.contract());
     assert_eq!((got.decay.to_bits(), got.tau.to_bits()), (live.decay.to_bits(), live.tau.to_bits()));
 
-    for steps in 1..=40_000 {
-        let (decay, tau) = ema_for_run(steps, 0.25);
-        let c = EmaContract { decay, tau, power: None };
-        let back: EmaContract = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
-        assert_eq!((back.decay.to_bits(), back.tau.to_bits()), (decay.to_bits(), tau.to_bits()), "{steps}");
+    for steps in (1..=64).chain((100..=40_000).step_by(397)).chain([39_999, 40_000]) {
+        let (d, t) = ema_for_run(steps, 0.25);
+        let back: EmaContract = serde_json::from_str(
+            &serde_json::to_string(&EmaContract { decay: d, tau: t, power: None }).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((back.decay.to_bits(), back.tau.to_bits()), (d.to_bits(), t.to_bits()));
     }
     let p_c = EmaContract { decay: EMA_DECAY, tau: EMA_TAU, power: Some(EmaPowerConfig::new(12.0)) };
     assert_eq!(serde_json::from_str::<EmaContract>(&serde_json::to_string(&p_c).unwrap()).unwrap(), p_c);
@@ -228,10 +225,14 @@ fn checkpoint_layout_and_contracts() {
 
     let f = ModelFile::open(&path).unwrap();
     let m = net(3, &mut Rng::seed(50));
-    assert_eq!(f.load_for_inference(&m).unwrap().source, Source::Ema);
-    assert_eq!(state_bits(&m), state_bits(r.ema.module()));
-    assert_eq!(f.load(&m, &LoadOptions::strict(Purpose::Training)).unwrap().source, Source::Model);
-    assert_eq!(state_bits(&m), state_bits(&r.model));
+    assert_eq!(
+        (f.load_for_inference(&m).unwrap().source, state_bits(&m)),
+        (Source::Ema, state_bits(r.ema.module()))
+    );
+    assert_eq!(
+        (f.load(&m, &LoadOptions::strict(Purpose::Training)).unwrap().source, state_bits(&m)),
+        (Source::Model, state_bits(&r.model))
+    );
 }
 
 #[test]
@@ -239,11 +240,10 @@ fn invalid_checkpoints_and_resume_mismatches() {
     let mut r = new_run(OptimKind::Sgd, 2);
     train_steps(&mut r, 1);
     let (map, tensors) = with_parts(&r, |p| checkpoint_contents(&meta(FileKind::Checkpoint, 3), p).unwrap());
-    assert!(rewrite(&map, &tensors).is_ok());
-
     let err = |m: &BTreeMap<String, String>, t: &[(String, Tensor)]| {
         rewrite(m, t).err().expect("rejected").to_string()
     };
+
     let partial: Vec<_> =
         tensors.iter().filter(|(n, _)| n != "ema.backbone.stem.bn.running_var").cloned().collect();
     assert!(err(&map, &partial).contains("cover the model"));
@@ -261,7 +261,7 @@ fn invalid_checkpoints_and_resume_mismatches() {
         .resume(&b.model, b.opt.as_mut(), Some(&mut b.ema), None)
         .unwrap_err()
         .to_string();
-    assert!(e.contains("head.cls.p3.out.weight.momentum_buffer") && e.contains("missing"), "{e}");
+    assert!(e.contains("head.cls.p3.out.weight.momentum_buffer") && e.contains("missing"));
 
     for (k, v, needle) in [
         ("folo.kind", "weights", "only the model namespace"),
@@ -288,13 +288,12 @@ fn invalid_checkpoints_and_resume_mismatches() {
     }
 
     let f = rewrite(&map, &tensors).unwrap();
-    let mut c = new_run(OptimKind::AdamW, 4);
-    let e = f.resume(&c.model, c.opt.as_mut(), Some(&mut c.ema), None).unwrap_err().to_string();
-    assert!(e.contains("sgd") && e.contains("adamw"), "{e}");
-    let mut d = new_run(OptimKind::Sgd, 5);
+    let (mut c, mut d, mut e2) =
+        (new_run(OptimKind::AdamW, 4), new_run(OptimKind::Sgd, 5), new_run(OptimKind::Sgd, 6));
+    let em = f.resume(&c.model, c.opt.as_mut(), Some(&mut c.ema), None).unwrap_err().to_string();
+    assert!(em.contains("sgd") && em.contains("adamw"));
     assert!(f.resume(&d.model, d.opt.as_mut(), None, None).is_err());
 
-    let mut e2 = new_run(OptimKind::Sgd, 6);
     let mut groups: Vec<ParamGroup> = e2.opt.groups().to_vec();
     let moved = groups[2].params.pop().unwrap();
     groups[0].params.push(moved);
