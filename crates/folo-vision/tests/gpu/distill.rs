@@ -186,20 +186,29 @@ fn gpu_distill_edge_cases_f16_seed_validation_and_amp_teacher_run() {
     let ((sb, sc), (tb, tc_t)) = (raw(21, 2, 3, 200), raw(22, 2, 3, 200));
     let side0: Vec<usize> = (0..R).map(|r| r * 200 + 17).collect();
     let base = [&sb, &sc, &tb, &tc_t];
-    for (which, at, val, finite) in [
-        (0, vec![17], f32::NAN, false),
-        (0, vec![17], f32::INFINITY, false),
-        (1, vec![17], f32::NAN, false),
-        (2, vec![17], f32::NEG_INFINITY, true),
-        (2, side0, f32::NEG_INFINITY, false),
-        (3, vec![17], f32::INFINITY, true),
-        (3, vec![17], f32::NAN, false),
-    ] {
-        let mut v = base.map(f32s);
-        at.iter().for_each(|&i| v[which][i] = val);
-        let t: Vec<_> =
-            v.into_iter().zip(base).map(|(v, t)| Tensor::from_vec(v, t.dims()).unwrap()).collect();
-        check_finite_pair(dev, [&t[0], &t[1]], [&t[2], &t[3]], &cfg, (finite, 1e-5, true), "nonfinite");
+    for half in if tc { &[false, true][..] } else { &[false][..] } {
+        for (which, at, val, finite) in [
+            (0, vec![17], f32::NAN, false),
+            (0, vec![17], f32::INFINITY, false),
+            (1, vec![17], f32::NAN, false),
+            (2, vec![17], f32::NEG_INFINITY, true),
+            (2, side0.clone(), f32::NEG_INFINITY, false),
+            (3, vec![17], f32::INFINITY, true),
+            (3, vec![17], f32::NAN, false),
+        ] {
+            let mut v = base.map(f32s);
+            at.iter().for_each(|&i| v[which][i] = val);
+            let t: Vec<_> = v
+                .into_iter()
+                .zip(base)
+                .enumerate()
+                .map(|(idx, (v, t))| {
+                    let ten = Tensor::from_vec(v, t.dims()).unwrap();
+                    if *half && idx >= 2 { ten.to_dtype(DType::F16).unwrap() } else { ten }
+                })
+                .collect();
+            check_finite_pair(dev, [&t[0], &t[1]], [&t[2], &t[3]], &cfg, (finite, 1e-5, true), "nonfinite");
+        }
     }
 
     // 2. f32 extremes & gain overflow scaling
@@ -243,7 +252,7 @@ fn gpu_distill_edge_cases_f16_seed_validation_and_amp_teacher_run() {
         same_term(&term(dev, true, s, t, &c), &term(dev, false, s, t, &c), 1e-5, "1e38 scale");
     }
 
-    // 3. f16 backward seed + modified teacher refusal + bad inputs
+    // 3. f32 & f16 backward seed (cls + box) + modified teacher (cls + box) refusal + bad inputs
     let (z, x, gtb, gtc) = (
         on_dev(&sb, dev).requires_grad_(),
         on_dev(&sc, dev).requires_grad_(),
@@ -251,14 +260,19 @@ fn gpu_distill_edge_cases_f16_seed_validation_and_amp_teacher_run() {
         on_dev(&tc_t, dev),
     );
     let out = distill_loss_fused(&z, &x, &gtb, &gtc, 7.5, &cfg).unwrap();
-    let (g1, g16) = (
-        out.total.backward().unwrap(),
-        out.total.backward_with(&Tensor::full_with([0usize; 0], -2.5, DType::F16, dev).unwrap()).unwrap(),
-    );
-    let want: Vec<f32> = f32s(g1.get(&x).unwrap()).iter().map(|g| -2.5 * g).collect();
-    close_scale(&f32s(g16.get(&x).unwrap()), &want, 0.0, 1e-6, true, "f16 seed");
+    let g1 = out.total.backward().unwrap();
+    let want_x: Vec<f32> = f32s(g1.get(&x).unwrap()).iter().map(|g| -2.5 * g).collect();
+    let want_z: Vec<f32> = f32s(g1.get(&z).unwrap()).iter().map(|g| -2.5 * g).collect();
+    for dt in [DType::F32, DType::F16] {
+        let gs = out.total.backward_with(&Tensor::full_with([0usize; 0], -2.5, dt, dev).unwrap()).unwrap();
+        close_scale(&f32s(gs.get(&x).unwrap()), &want_x, 0.0, 1e-6, true, "seed cls");
+        close_scale(&f32s(gs.get(&z).unwrap()), &want_z, 0.0, 1e-6, true, "seed box");
+    }
     gtc.copy_from(&gtc.add_scalar(1.0).unwrap()).unwrap();
     assert!(out.total.backward().is_err());
+    let out_tb = distill_loss_fused(&z, &x, &gtb, &on_dev(&tc_t, dev), 7.5, &cfg).unwrap();
+    gtb.copy_from(&gtb.add_scalar(1.0).unwrap()).unwrap();
+    assert!(out_tb.total.backward().is_err());
     assert!(distill_loss_fused(&sb, &sc, &tb, &tc_t, 2.0, &cfg).is_err());
     assert!(
         distill_loss_fused(

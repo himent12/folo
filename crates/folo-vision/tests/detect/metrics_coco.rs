@@ -39,6 +39,10 @@ fn evaluator_hand_computed_math_and_edge_cases() {
     assert!(close(c.precision[80], 0.5) && close(c.recall[80], 0.5) && close(c.precision[100], 0.0));
     let v = serde_json::to_value(&r).unwrap();
     assert!(["map50", "map50_95", "precision", "recall", "per_class"].iter().all(|k| v.get(k).is_some()));
+    let pc0 = &v["per_class"][0];
+    assert!(
+        ["class", "map50", "map50_95", "precision", "recall", "truths"].iter().all(|k| pc0.get(k).is_some())
+    );
     assert_eq!(serde_json::from_value::<EvalReport>(v).unwrap().per_class[0].class, 0);
 
     // Inclusive IoU thresholds, duplicates, greedy matching

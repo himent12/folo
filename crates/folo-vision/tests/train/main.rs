@@ -563,10 +563,16 @@ fn musgd_o2o_branch_and_transfer_weights_resume_bit_exactly() {
     let tuned = Trainer::new(
         TrainConfig { transfer: false, ..auto_cfg },
         data(&shapes(2, 1, 64)),
-        TrainOptions { weights: Some(sp), ..train_opts(None).0 },
+        TrainOptions { weights: Some(sp.clone()), ..train_opts(None).0 },
     )
     .unwrap();
     assert_eq!((tuned.optimizer().musgd, tuned.config().transfer), (MuSgdWeights::default(), true));
+    let tp = root.join("auto-tuned.folo");
+    tuned.save_checkpoint(&tp).unwrap();
+    let r_sc = resume(&sp, data(&shapes(2, 1, 64)), train_opts(None).0);
+    let r_tu = resume(&tp, data(&shapes(2, 1, 64)), train_opts(None).0);
+    assert_eq!((r_sc.optimizer().musgd, r_sc.config().transfer), (AUTO_MUSGD_SCRATCH_WEIGHTS, false));
+    assert_eq!((r_tu.optimizer().musgd, r_tu.config().transfer), (MuSgdWeights::default(), true));
 }
 
 #[test]
@@ -610,11 +616,9 @@ fn ema_window_resume_and_pc_pema_bit_exact_resume() {
         train.as_object_mut().unwrap().remove("ema_run_fraction");
         map.insert("folo.train".into(), train.to_string());
     });
+    let r_knob = resume(&knob, data(&ds), train_opts(None).0);
     assert_eq!(
-        (
-            resume(&knob, data(&ds), train_opts(None).0).resolved_train().ema_decay,
-            resume(&knob, data(&ds), train_opts(None).0).resolved_train().ema_tau
-        ),
+        (r_knob.resolved_train().ema_decay, r_knob.resolved_train().ema_tau),
         (Some(0.9375), Some(3.2))
     );
     resume(dir_b.join("weights/last.folo"), data(&ds), train_opts(Some(&dir_b)).0).run().unwrap();

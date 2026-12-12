@@ -88,6 +88,34 @@ fn folo2_trainer_default_recipe_ema_and_bit_exact_resume() {
         (ep_b2[0].train_loss.total.to_bits(), ep_b2[0].val.map50_95.to_bits())
     );
 
+    // Explicit AdamW bit-exact resume on v2
+    let (da_w, db_w) = (TestDir::new("folo2-adamw-cont"), TestDir::new("folo2-adamw-resume"));
+    let cfg_w = TrainConfig {
+        optimizer: OptimizerChoice::Adamw,
+        cautious_wd: false,
+        lr0: 1e-3,
+        ..TrainConfig {
+            device: "cpu".into(),
+            epochs: 2,
+            batch: 2,
+            nbs: 4,
+            imgsz: 64,
+            warmup_epochs: 1.0,
+            workers: 1,
+            augment: AugmentConfig { close_mosaic: 1, ..Default::default() },
+            ..TrainConfig::for_arch("folo2-n")
+        }
+    };
+    run_and_assert_resume_bit_exact_with(
+        cfg_w,
+        &data,
+        &da_w,
+        &db_w,
+        "folo2 adamw resume",
+        |a| assert_eq!(a.optimizer().kind, OptimKind::AdamW),
+        |b2| assert_eq!(b2.optimizer().kind, OptimKind::AdamW),
+    );
+
     let mf = ModelFile::open(dir_a.join("weights/last.folo")).unwrap();
     let meta = mf.metadata();
     assert!(

@@ -181,6 +181,9 @@ fn onnx_dynamic_axes_v2_scales_variants_and_file_metadata() {
         (custom_e2e.outputs[0].shape.as_slice(), custom_e2e.outputs[0].dtype),
         ([1, 84, 6].map(dv).as_slice(), "float")
     );
+    let sp = custom_e2e.ops.iter().position(|op| op == "Sqrt").expect("Sqrt op");
+    let tp = custom_e2e.ops.iter().position(|op| op == "TopK").expect("TopK op");
+    assert!(sp < tp && custom_e2e.ops[sp..tp].iter().all(|op| op != "Cast"));
 
     // export_file & Detector wrapper metadata preservation
     let dir = TestDir::new("vision-onnx-v2-file");

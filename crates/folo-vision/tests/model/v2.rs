@@ -227,6 +227,21 @@ fn ws_qarep_equivalence_full_model_fuse_parity_and_o2o_detach() {
                 .iter()
                 .any(|&v| v.abs() > 1e-8)
     );
+    assert_eq!(
+        f32s(&m_det.head.levels[0].box_branch.conv0.bn.as_ref().unwrap().running_mean),
+        f32s(&m_nodet.head.levels[0].box_branch.conv0.bn.as_ref().unwrap().running_mean)
+    );
+    assert_eq!(
+        f32s(&m_det.head.levels[0].box_branch.conv0.bn.as_ref().unwrap().running_var),
+        f32s(&m_nodet.head.levels[0].box_branch.conv0.bn.as_ref().unwrap().running_var)
+    );
+    m_det.head.levels[0].box_branch.eval();
+    let (_, g_frozen) = run_head(&m_det);
+    assert!(
+        f32s(g_frozen.get(&m_det.head.levels[0].box_branch.out.weight).unwrap())
+            .iter()
+            .any(|&v| v.abs() > 1e-8)
+    );
 }
 
 #[test]

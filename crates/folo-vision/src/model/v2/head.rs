@@ -530,10 +530,14 @@ impl LazyAlignHead {
                 )));
             }
             if (bb, hb, wb) != (bc, hc, wc) {
-                return Err(bad(format!("level {l} box_feats/cls_feats spatial/batch mismatch")));
+                return Err(bad(format!(
+                    "level {l} box_feats ({bb}x{hb}x{wb}) and cls_feats ({bc}x{hc}x{wc}) spatial/batch mismatch"
+                )));
             }
-            if batch.is_some_and(|b0| b0 != bb) {
-                return Err(bad(format!("level {l} batch {bb} != level 0")));
+            if let Some(b0) = batch
+                && b0 != bb
+            {
+                return Err(bad(format!("level {l} batch {bb} != level 0 batch {b0}")));
             }
             batch = Some(bb);
         }

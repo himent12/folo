@@ -187,15 +187,17 @@ fn int8_calibration_metadata_validation_and_cache_invalidation() {
     let _g = no_grad();
     m.forward(&x).unwrap();
     m.backbone.down2.act = folo_nn::Activation::Identity;
+    let mut fresh = model(5);
+    fresh.backbone.down2.act = folo_nn::Activation::Identity;
+    fresh.set_int8(Some(cal_nw.clone())).unwrap();
+    assert_bits_eq(&m.forward(&x).unwrap().box_raw, &fresh.forward(&x).unwrap().box_raw, "act repack");
     let bias = m.backbone.down2.conv.bias.as_ref().unwrap();
     let shifted_b =
         Tensor::from_vec(f32s(bias).into_iter().map(|v| v + 0.5).collect(), bias.dims().to_vec()).unwrap();
     bias.copy_from(&shifted_b).unwrap();
-    let mut fresh = model(5);
-    fresh.backbone.down2.act = folo_nn::Activation::Identity;
     fresh.backbone.down2.conv.bias.as_ref().unwrap().copy_from(&shifted_b).unwrap();
     fresh.set_int8(Some(cal_nw.clone())).unwrap();
-    assert_bits_eq(&m.forward(&x).unwrap().box_raw, &fresh.forward(&x).unwrap().box_raw, "act+bias repack");
+    assert_bits_eq(&m.forward(&x).unwrap().box_raw, &fresh.forward(&x).unwrap().box_raw, "bias repack");
 
     let mut bytes = Vec::new();
     let tensors = other.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();

@@ -411,8 +411,14 @@ fn detection_loss_reference_parity_scaling_dfl_and_grad_check() {
     .unwrap();
     let xv = f32s(&cl0);
     let sp: f64 = xv.iter().map(|&v| (v as f64).max(0.0) + (1.0 + (-(v as f64).abs()).exp()).ln()).sum();
-    assert!(out0.num_fg == 0 && rel_close(out0.items.cls as f64, 0.5 * sp, 1e-5));
+    assert!(
+        out0.num_fg == 0
+            && out0.items.box_ == 0.0
+            && out0.items.dfl == 0.0
+            && rel_close(out0.items.cls as f64, 0.5 * sp, 1e-5)
+    );
     let g0 = out0.total.backward().unwrap();
+    assert!(g0.get(&bx0).is_none_or(|gb| f32s(gb).iter().all(|&v| v == 0.0)));
     assert!(
         f32s(g0.get(&cl0).unwrap())
             .iter()

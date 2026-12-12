@@ -472,7 +472,38 @@ fn v2_gpu_lazy_head_iou_head_plans_predictor_and_distillation() {
         }
     }
 
-    // 3. Dense v2 ForwardPlans + activation mutation invalidation + Predictor GPU-vs-CPU parity
+    // 3. Dense v2 ForwardPlans (incl. O2O + IoU-head raw tensors) + activation mutation invalidation + Predictor GPU-vs-CPU parity
+    {
+        let _g = no_grad();
+        let mo = v2_model(3, HeadMode::O2o, true, dev, DType::F32, -0.3);
+        let mut mo_cpu = mo.fused_eval_clone().unwrap();
+        mo_cpu.to_device(Device::Cpu).unwrap();
+        let x_cpu = Tensor::rand_uniform([1, 3, 128, 128], 0.0, 1.0, &mut Rng::seed(90));
+        let x_gpu = on_dev(&x_cpu, dev);
+        let ref_c = mo_cpu.forward(&x_cpu).unwrap();
+        mo.set_forward_plans(false);
+        let unpl = mo.forward(&x_gpu).unwrap();
+        let bits = |t: &Tensor| f32s(t).into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        let close = |g: &Tensor, w: &Tensor, tag: &str| {
+            let (gv, wv) = (f32s(g), f32s(w));
+            assert_eq!(gv.len(), wv.len(), "{tag}");
+            for (i, (&a, &b)) in gv.iter().zip(&wv).enumerate() {
+                assert!((a - b).abs() <= 2e-3 + 1e-2 * b.abs(), "{tag}[{i}]: {a} vs {b}");
+            }
+        };
+        close(&unpl.box_raw, &ref_c.box_raw, "dense o2o iou box cpu");
+        close(&unpl.cls_raw, &ref_c.cls_raw, "dense o2o iou cls cpu");
+        close(unpl.iou_raw.as_ref().unwrap(), ref_c.iou_raw.as_ref().unwrap(), "dense o2o iou raw cpu");
+        mo.set_forward_plans(true);
+        let b0 = mo.plan_replays();
+        for _ in 0..3 {
+            let pl = mo.forward(&x_gpu).unwrap();
+            assert_eq!(bits(&pl.box_raw), bits(&unpl.box_raw));
+            assert_eq!(bits(&pl.cls_raw), bits(&unpl.cls_raw));
+            assert_eq!(bits(pl.iou_raw.as_ref().unwrap()), bits(unpl.iou_raw.as_ref().unwrap()));
+        }
+        assert!(mo.plan_replays() > b0);
+    }
     let mut m_mut = v2_model(3, HeadMode::O2m, false, dev, DType::F32, -0.3);
     m_mut.set_forward_plans(true);
     let xg = rand_input([1, 3, 128, 128], 91, dev, DType::F32);

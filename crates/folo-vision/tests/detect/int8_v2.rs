@@ -165,6 +165,9 @@ fn folo2_int8_dot_folo_io_invalidation_predictor_and_validator() {
     let reloaded = FoloV2Model::open_int8(&path_q8).unwrap();
     reloaded.load(&ModelFile::open(&path_other).unwrap(), strict.clone()).unwrap();
     assert!(reloaded.int8().is_none());
+    let direct_v2 = FoloV2Model::open_int8(&path_q8).unwrap();
+    ModelFile::open(&path_other).unwrap().load(&direct_v2, &strict).unwrap();
+    assert!(direct_v2.int8().is_none());
     let mut cast = FoloV2Model::open_int8(&path_q8).unwrap();
     assert!(cast.to_dtype(DType::U8).is_err() && cast.int8().is_some());
     folo_nn::Module::to_dtype(&mut cast, DType::F16).unwrap();

@@ -475,7 +475,9 @@ fn post_process_and_consensus_match_naive() {
             Detection { bbox: first, score: 0.8, class: 0 },
             Detection { bbox: second, score: 0.6, class: 0 },
         ];
-        for d in nms_detections(&dets, &c_cfg) {
+        let kept = nms_detections(&dets, &c_cfg);
+        assert_eq!(kept.len(), 2);
+        for d in kept {
             let was = dets
                 .iter()
                 .find(|q| q.bbox.to_array().map(f32::to_bits) == d.bbox.to_array().map(f32::to_bits))
@@ -526,6 +528,7 @@ fn parse_fusion_image(im: &Value, rm: usize, nc: usize) -> FusionImage<'_> {
 }
 
 #[test]
+#[allow(clippy::excessive_precision)]
 fn dfl_fusion_and_repulse_match_the_python_reference() {
     let (fx, rm, nc) = load_fusion_fixture();
     let (c, f) = (&fx["cfg"], &fx["cfg"]["fuse"]);

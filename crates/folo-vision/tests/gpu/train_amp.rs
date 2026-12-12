@@ -93,8 +93,8 @@ fn gpu_f32_training_learns_resumes_and_recovers_from_nonfinite_batches() {
     );
     assert!(RunningStats::all_finite(tn.model()).unwrap());
 
-    let (fslot, fwarns): (Arc<Mutex<Option<(Tensor, Tensor, Vec<Tensor>)>>>, _) =
-        (Arc::default(), Arc::new(AtomicUsize::new(0)));
+    type FSlot = Arc<Mutex<Option<(Tensor, Tensor, Vec<Tensor>)>>>;
+    let (fslot, fwarns): (FSlot, _) = (Arc::default(), Arc::new(AtomicUsize::new(0)));
     let (fcb, fwcb) = (Arc::clone(&fslot), Arc::clone(&fwarns));
     let mut tf = Trainer::new(
         cfg8.clone(),
@@ -225,9 +225,12 @@ fn assert_overflow_preserves_state(ckpt: &Path, td: TrainData, after_path: &Path
     let s = gpu_resume(ckpt, td, stopping_opts(None, None)).unwrap();
     assert_eq!(s.epochs_completed(), 2);
     s.save_checkpoint(after_path).unwrap();
-    for ((n, a), (_, b)) in before.iter().zip(ckpt_tensors(after_path)) {
+    let after = ckpt_tensors(after_path);
+    assert_eq!(before.len(), after.len(), "overflow checkpoint tensor count changed");
+    for ((n, a), (n2, b)) in before.iter().zip(&after) {
+        assert_eq!(n, n2, "overflow checkpoint tensor names diverged");
         if !(n.contains("running_") && !n.starts_with("ema.")) {
-            assert!(*a == b, "{n} changed on overflow");
+            assert!(*a == *b, "{n} changed on overflow");
         }
     }
     let c =
@@ -380,12 +383,21 @@ fn amp_gradients_unscale_clip_o2o_and_v2_autocast_parity() {
             .filter_map(|(_, p)| gv2.get(p))
             .all(|g| g.dtype() == DType::F32 && f32s(g).iter().all(|v| v.is_finite()))
     );
+    let nms = folo_vision::nms::NmsConfig { conf: 0.0, max_det: 10, ..Default::default() };
+    mv2.eval();
+    let mixed = {
+        let _a = autocast();
+        mv2.forward(&x64).unwrap()
+    };
+    assert_eq!(
+        (mixed.box_raw.dtype(), mixed.cls_raw.dtype(), mixed.detections(&nms, 0.0).unwrap().len()),
+        (DType::F16, DType::F32, 2)
+    );
     mv2.fuse().unwrap();
     let ev2 = {
         let (_ng, _a) = (no_grad(), autocast());
         mv2.forward(&x64).unwrap()
     };
-    let nms = folo_vision::nms::NmsConfig { conf: 0.0, max_det: 10, ..Default::default() };
     assert_eq!(
         (ev2.box_raw.dtype(), ev2.cls_raw.dtype(), ev2.detections(&nms, 0.5).unwrap().len()),
         (DType::F16, DType::F16, 2)

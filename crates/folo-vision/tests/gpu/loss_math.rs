@@ -182,6 +182,11 @@ fn new_math_formulas_and_extreme_edge_cases_match_host() {
         &gt24,
         &rpiou_only(3, 0.5, 3e38, 1e20, 1.0, 0.0),
     );
+    let ke2_d20 = 3e38f64 * 0.25 * (1.0 / (1.0 + 1e40));
+    let ref_d20 = (r_d20.want.target_score_sum as f64 * (0.75 * 1.125 + ke2_d20 / (1.0 + ke2_d20))) as f32;
+    assert!(
+        (r_d20.want.total_value - ref_d20).abs() <= 1e-5 && (r_d20.got.total_value - ref_d20).abs() <= 1e-5
+    );
     close_vec(&r_d20.g_box_gpu, &r_d20.g_box_cpu, 1e-5, 1e-4, "delta1e20");
 
     let b1 = Tensor::from_slice(&[1.25e-38f32, 0., 2.5e-20, 1.], [1, 4]).unwrap().requires_grad_();
@@ -193,14 +198,19 @@ fn new_math_formulas_and_extreme_edge_cases_match_host() {
         1e-30,
     )
     .unwrap();
+    let g_rp = f32s(l_rp.backward().unwrap().get(&b1).unwrap());
+    let denom = (2.5e-20f64).powi(2) + (1e-30f64).powi(2);
+    let ke2 = 1e38f64 * 0.25 * (1.25e-38f64).powi(2) / denom;
+    let grad_ref = (0.5f64 * 1e38 * 1.25e-38 / (denom * (1.0 + ke2).powi(2))) as f32;
     assert!(
-        l_rp.item::<f32>().unwrap().is_finite()
-            && f32s(l_rp.backward().unwrap().get(&b1).unwrap())[0].is_finite()
+        (l_rp.item::<f32>().unwrap() - (1.0 + (ke2 / (1.0 + ke2)) as f32)).abs() <= 1e-5
+            && (g_rp[0] - grad_ref).abs() <= 1e-4 * grad_ref
     );
 
-    for (tag, p_left, delta, gain) in
-        [("exp_scaled", 1.25e-38f32, 2.5e-20f32, 1.0f32), ("ext_gain", 1e-20f32, 0.1f32, 1e25f32)]
-    {
+    for (tag, p_left, delta, gain, check_loss) in [
+        ("exp_scaled", 1.25e-38f32, 2.5e-20f32, 1.0f32, true),
+        ("ext_gain", 1e-20f32, 0.1f32, 1e25f32, false),
+    ] {
         let l_left = p_left.ln();
         let d_left = f32s(&Tensor::from_slice(&[0.0f32, l_left], [1, 2]).unwrap().softmax(1).unwrap())[1];
         let ax = 2.0 * d_left;
@@ -213,7 +223,25 @@ fn new_math_formulas_and_extreme_edge_cases_match_host() {
             &single_gt(0., 0., ax, 1.),
             &rpiou_only(2, 0.5, 1e38, delta, gain, 1.0),
         );
-        assert!(r.got.is_finite() && r.want.is_finite());
+        let t_w = r.want.target_score_sum as f64;
+        let d2 = (delta as f64).powi(2);
+        let ke2 = 1e38f64 * 0.25 * (d_left as f64).powi(2) / ((ax as f64).powi(2) + d2);
+        let coord_g = 0.5 * (t_w * gain as f64) * 1e38 * d_left as f64
+            / (((ax as f64).powi(2) + d2) * (1.0 + ke2).powi(2));
+        let logit_ref = -(coord_g * d_left as f64) as f32;
+        if check_loss {
+            let ref_l = (t_w * (1.0 + ke2 / (1.0 + ke2))) as f32;
+            assert!(
+                (r.want.total_value - ref_l).abs() <= 1e-4 * ref_l
+                    && (r.got.total_value - ref_l).abs() <= 1e-3 * ref_l
+            );
+        }
+        assert!(
+            r.got.is_finite()
+                && r.want.is_finite()
+                && (check_loss || (r.g_box_cpu[1] - logit_ref).abs() <= 1e-3 * logit_ref.abs())
+                && (r.g_box_gpu[1] - logit_ref).abs() <= 2e-2 * logit_ref.abs()
+        );
         close_vec(&r.g_box_gpu, &r.g_box_cpu, 2e-2 * max_abs(&r.g_box_cpu).max(1e-12), 2e-2, tag);
     }
 
@@ -248,6 +276,50 @@ fn new_math_formulas_and_extreme_edge_cases_match_host() {
     ] {
         let r = p1(dev, pt, 1.0, pat, gt, &rpiou_only(pat.len(), 0.5, 2.0, 0.5, gain, 0.0));
         assert!(r.got.is_finite() && r.want.is_finite(), "{tag}");
+        match tag {
+            "match3x3" => {
+                let (t_w, uni) = (r.want.target_score_sum as f64, 9.0 + 1e-7);
+                let ref_l = (t_w * (1e-7 / uni) * (1.0 + 0.5 * (9.0 / uni)) * 2e38) as f32;
+                let bin2_ref = (t_w * 2e38 * (-(0.5 + 9.0 / uni) * 1e-7 * 1.5 / (uni * uni)) * 0.25) as f32;
+                assert!(
+                    ref_l > 1e30
+                        && (r.want.total_value - ref_l).abs() <= 1e-4 * ref_l
+                        && (r.got.total_value - ref_l).abs() <= 1e-3 * ref_l
+                        && (r.g_box_cpu[2] - bin2_ref).abs() <= 1e-3 * bin2_ref.abs()
+                        && (r.g_box_gpu[2] - bin2_ref).abs() <= 2e-3 * bin2_ref.abs()
+                );
+            }
+            "subnorm_jac" => assert!(r.g_box_cpu[0].abs() > 0.01 && r.g_box_gpu[0].abs() > 0.01),
+            "dom_bin_r4" => {
+                for s in 0..4 {
+                    let (c0, c1, u0, u1) = (
+                        r.g_box_cpu[s * 4],
+                        r.g_box_cpu[s * 4 + 1],
+                        r.g_box_gpu[s * 4],
+                        r.g_box_gpu[s * 4 + 1],
+                    );
+                    assert!(c0 > 0.04 && c1 < -0.04 && u0 > 0.04 && u1 < -0.04);
+                }
+            }
+            "sym_r5" => {
+                for s in 0..4 {
+                    let (c0, c2, u0, u2) = (
+                        r.g_box_cpu[s * 5],
+                        r.g_box_cpu[s * 5 + 2],
+                        r.g_box_gpu[s * 5],
+                        r.g_box_gpu[s * 5 + 2],
+                    );
+                    assert!(c0 > 0.01 && c2 < -0.01 && u0 > 0.01 && u2 < -0.01);
+                }
+            }
+            _ => {}
+        }
+        for s in 0..4 {
+            let sum_c: f32 = r.g_box_cpu[s * pat.len()..(s + 1) * pat.len()].iter().sum();
+            let sum_g: f32 = r.g_box_gpu[s * pat.len()..(s + 1) * pat.len()].iter().sum();
+            let lim = 1e-3 * max_abs(&r.g_box_cpu).max(1.0);
+            assert!(sum_c.abs() <= lim && sum_g.abs() <= lim, "{tag} side {s} zero-sum");
+        }
         close_vec(&r.g_box_gpu, &r.g_box_cpu, 2e-3 * max_abs(&r.g_box_cpu).max(1e-4), 2e-3, tag);
     }
 }

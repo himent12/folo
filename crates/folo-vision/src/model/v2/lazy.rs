@@ -432,7 +432,14 @@ mod tests {
                             .min_by(|(_, a), (_, b)| dist(a).total_cmp(&dist(b)))
                             .expect("matched det");
                         used[j] = true;
-                        assert!((dl.score - dd.score).abs() < 1e-5 && dist(dd) < 4e-4);
+                        let max_coord = dd
+                            .bbox
+                            .to_array()
+                            .iter()
+                            .zip(dl.bbox.to_array())
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!((dl.score - dd.score).abs() < 1e-5 && max_coord < 1e-4);
                     }
                 }
             }

@@ -185,7 +185,13 @@ fn dense_forward_plans_shapes_modes_retirement_threads_and_refusals() {
         (0..3).for_each(|_| assert_eq!(bits(&m, &x7), prev));
         assert_eq!(m.plan_replays(), b1);
         ctx.set_forward_plans(true);
+        let tc0 = ctx.tensor_cores();
+        ctx.set_tensor_cores(!tc0);
+        assert!(bits(&m, &x7).len() == prev.len());
+        ctx.set_tensor_cores(tc0);
+        let held = ctx.plan_stats().0;
         drop(m);
+        assert!(ctx.plan_stats().0 < held || held == 0);
 
         // 4. Multi-threaded forwarding on one model + refusals (grad, train, trace) + Predictor opt-in
         let mt = model(dev, 4, 0);
@@ -208,6 +214,23 @@ fn dense_forward_plans_shapes_modes_retirement_threads_and_refusals() {
             let _ = mr.forward(&x9).unwrap();
         });
         assert_eq!(mr.plan_replays(), 0);
+        // Trace refusal
+        let mtr = model(dev, 4, 0);
+        ctx.trace_begin();
+        (0..4).for_each(|_| {
+            let _ = mtr.forward(&x9).unwrap();
+        });
+        let _ = ctx.trace_end();
+        assert_eq!(mtr.plan_replays(), 0);
+        // Autograd-enabled refusal (explicitly drop _g or run inside with_grad)
+        let mg = model(dev, 4, 0);
+        let xg_req = x9.detach().requires_grad_();
+        folo_core::with_grad(|| {
+            for _ in 0..4 {
+                let _ = mg.forward(&xg_req).unwrap();
+            }
+        });
+        assert_eq!(mg.plan_replays(), 0);
         let mp = bare(dev, 4, 0);
         let pred = Predictor::new(mp, PredictConfig::default()).unwrap();
         (0..4).for_each(|_| {
