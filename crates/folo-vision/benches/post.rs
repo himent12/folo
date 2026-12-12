@@ -6,12 +6,14 @@ use common::{Rng, bench_med_min as bench};
 use folo_vision::assign::{TalConfig, assign};
 use folo_vision::cocoeval::{CocoEval, CocoTruth};
 use folo_vision::decode::{decode_head, make_anchors, sigmoid};
+use folo_vision::fusion;
 use folo_vision::nms::{batched_nms, non_max_suppression, topk_detections};
 use folo_vision::{Detection, EvalConfig, Evaluator, NmsConfig, Truth, Xyxy};
 
 fn main() {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     println!("folo-vision post bench, {threads} threads available");
+    clustered_fusion();
     let mut rng = Rng::new(0xBE7C);
     let (nc, reg_max) = (80usize, 16usize);
     let anchors = make_anchors(640, 640, &[8, 16, 32], 0.5);
@@ -122,4 +124,52 @@ fn main() {
     bench("cocoeval compute (5000 images)", 10, || cev.compute());
     let cs = cev.compute();
     println!("  coco ap {:.4}  ap50 {:.4}  ar100 {:.4}", cs.ap, cs.ap50, cs.ar100);
+}
+
+fn clustered_fusion() {
+    // One kept detection and four nearby proposals per cluster. Use a
+    // separate seed so adding fixtures does not change the evaluation bench.
+    for (count, nc) in [(20, 4), (500, 4), (500, 1)] {
+        let mut rng = Rng::new(0xF053);
+        let mut boxes = Vec::new();
+        let mut scores = Vec::new();
+        let mut classes = Vec::new();
+        let mut owners = Vec::new();
+        let mut kept = Vec::new();
+        for i in 0..count {
+            let base = rng.bbox(640., 14., 105.);
+            let class = rng.below(nc) as u32;
+            kept.push(boxes.len());
+            for j in 0..5 {
+                boxes.push(if j == 0 { base } else { rng.jitter(&base, 0.09) });
+                scores.push(if j == 0 { rng.range(0.7, 1.) } else { rng.range(0.1, 0.65) });
+                classes.push(class);
+                owners.push(i as u32);
+            }
+        }
+        let label = format!("{} boxes, {count} kept, {nc} classes", boxes.len());
+        bench(&format!("vote {label}"), 51, || {
+            fusion::fuse_boxes(&kept, &boxes, &scores, &classes, false, 0.75, None)
+        });
+        bench(&format!("exclusive {label}"), 51, || {
+            fusion::fuse_boxes_sebf(&kept, &boxes, &scores, &classes, false, 0.75, Some(&owners), 0.75, None)
+        });
+        bench(&format!("consensus {label}"), 51, || {
+            fusion::consensus_scores(&kept, &boxes, &scores, &classes)
+        });
+        let selected: Vec<_> = kept.iter().map(|&k| boxes[k]).collect();
+        bench(&format!("DFL-CGR-DIoU {label}"), 51, || {
+            fusion::dfl_cgr_diou_scores(
+                &kept,
+                &boxes,
+                &selected,
+                &scores,
+                &classes,
+                Some(&owners),
+                0.75,
+                None,
+                None,
+            )
+        });
+    }
 }
