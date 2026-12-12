@@ -113,14 +113,35 @@ fn dropped_deferred_readback_unmaps_cleanly() {
 }
 
 #[test]
+fn destroy_device_drives_submitted_callbacks() {
+    let ctx = private_gpu!();
+    ctx.sync().unwrap();
+    let (done, check) = std::sync::mpsc::channel();
+    ctx.queue().on_submitted_work_done(move || {
+        let _ = done.send(());
+    });
+    ctx.destroy_device();
+    assert!(matches!(ctx.sync(), Err(GpuError::DeviceLost(_))));
+    assert!(check.try_recv().is_ok(), "submitted work callback was left queued");
+}
+
+#[test]
 fn deferred_readback_reports_device_loss() {
     let ctx = private_gpu!();
     let buf = ctx.upload(&[7u8; 64]).unwrap();
+    let mapped = ctx.read_deferred(buf.raw(), 0, 64).unwrap();
+    let mapped_async = ctx.read_deferred(buf.raw(), 0, 64).unwrap();
     ctx.sync().unwrap();
+    assert!(mapped.poll_ready().unwrap());
+    assert!(mapped_async.poll_ready().unwrap());
     let rb = ctx.read_deferred(buf.raw(), 0, 64).unwrap();
     let rb2 = ctx.read_deferred(buf.raw(), 0, 64).unwrap();
-    ctx.destroy_device();
-    let _ = rb.poll_ready();
+    ctx.clone().destroy_device();
+    assert!(ctx.lost_reason().is_some());
+    assert!(matches!(mapped.poll_ready(), Err(GpuError::DeviceLost(_))));
+    assert!(matches!(mapped.into_vec(), Err(GpuError::DeviceLost(_))));
+    assert!(matches!(pollster::block_on(mapped_async.into_vec_async()), Err(GpuError::DeviceLost(_))));
+    assert!(matches!(rb.poll_ready(), Err(GpuError::DeviceLost(_))));
     assert!(matches!(rb.into_vec(), Err(GpuError::DeviceLost(_))));
     assert!(matches!(rb2.poll_ready(), Err(GpuError::DeviceLost(_))));
     assert!(matches!(rb2.into_vec(), Err(GpuError::DeviceLost(_))));

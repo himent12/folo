@@ -52,9 +52,11 @@ The kernel layer sees neither a `GpuTensor` nor a folo-core tensor: both front e
   OOM-scoped and cleanly skip plan caching on OOM without invalidating existing caches. A kernel that fails to compile
   returns an error
   from the call that needed it.
-  A lost device (driver reset / TDR, `destroy`) is `GpuError::DeviceLost`: wgpu panics inside `Device::poll` then, so
-  FOLO polls under `catch_unwind`, remembers the loss (`lost_reason()`) and fails every later wait; folo-core sees it
-  as a backend error that `folo_gpu::is_device_lost` recognises.
+  On a driver reset, FOLO catches panics from `Device::poll` and reports `GpuError::DeviceLost`. Calling
+  `GpuContext::destroy_device()` records the loss before asking wgpu to destroy the device. All clones see the
+  first recorded reason via `lost_reason()`. Later waits and attempts to collect pending readbacks fail even if
+  the mapping succeeded before destruction. On native targets, explicit destruction also polls the driver to
+  drain callbacks for work already submitted. In folo-core, `folo_gpu::is_device_lost` recognises the backend error.
 
 ### Buffer pool
 

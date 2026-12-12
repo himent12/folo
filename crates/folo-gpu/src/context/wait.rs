@@ -14,6 +14,20 @@ impl GpuContext {
         self.take_error()
     }
 
+    /// Destroys the device (for testing [`GpuError::DeviceLost`] handling).
+    /// Clones see the loss immediately. On native targets this drains submitted work callbacks.
+    pub fn destroy_device(&self) {
+        // A successful map can be signalled before wgpu delivers its loss callback.
+        // Publish the first reason now and release the lock before invoking the driver.
+        lock_unpoison(&self.inner.lost)
+            .get_or_insert_with(|| "Destroyed: explicit device destruction".into());
+        self.inner.device.destroy();
+        // Later waits short-circuit on loss. Give wgpu a chance to release resources
+        // and run pending callbacks here, with the normal panic guard still in place.
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = self.poll_driver(wgpu::PollType::wait_indefinitely());
+    }
+
     pub(super) fn wait_idle(&self) -> Result<()> {
         let polled = self.spin().and_then(|done| {
             let counter = if done { &self.inner.stats.spin_waits } else { &self.inner.stats.blocked_waits };
@@ -91,6 +105,10 @@ impl GpuContext {
         if let Some(why) = self.lost_reason() {
             return Err(GpuError::DeviceLost(why));
         }
+        self.poll_driver(how)
+    }
+
+    fn poll_driver(&self, how: wgpu::PollType) -> Result<wgpu::PollStatus> {
         let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.inner.device.poll(how)))
         {
             Ok(r) => r.map_err(|e| GpuError::Poll(e.to_string())),

@@ -497,11 +497,6 @@ impl GpuContext {
         &self.inner.device
     }
 
-    /// Destroys the device (for testing [`GpuError::DeviceLost`] handling).
-    pub fn destroy_device(&self) {
-        self.inner.device.destroy();
-    }
-
     /// Whether the device was created with experimental cooperative matrices enabled.
     pub fn experimental_features(&self) -> bool {
         self.inner.experimental
