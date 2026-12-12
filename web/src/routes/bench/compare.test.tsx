@@ -47,6 +47,26 @@ it('keeps partial grading counts with the right entry after switching the phone 
   checkSamples();
 });
 
+it('holds a laptop reading still across a scroll and keeps each sample size beside its entry', async () => {
+  setViewportWidth(1024, 640);
+  await page(BenchCompare, '#/benchmarks/bn_3c90/compare?entries=be_f101,be_f102,be_f104,be_f106');
+  const chart = q<HTMLElement>('.dots[aria-label^="AP50-95 per class"]', env.target);
+  const [first, next] = qa('li.row', chart);
+  const move = (row: Element, y: number) => {
+    row.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'mouse', clientX: 260, clientY: y, bubbles: true }));
+    flushSync();
+  };
+  const heading = () => q('.readings .t', chart).textContent;
+  move(first!, 425);
+  expect(heading()).toBe('screw');
+  const partial = qa('.readings .rv', chart).find((e) => q('.entry', e).textContent?.includes('Claude Code'))!;
+  expect(q('.sample', partial).textContent).toBe('49 of 370 graded');
+  move(next!, 425);
+  expect(heading()).toBe('screw');
+  move(next!, 428);
+  expect(heading()).toBe(q('.nm', next!).textContent);
+});
+
 it('keeps close marks distinct in legend order and leaves missing or separated marks alone', () => {
   expect(dotOffsets([0, 1], [0.49, 0.45, 0.51, 0.49], 100)).toEqual([-18, -6, 6, 18]);
   expect(dotOffsets([0, 1], [0.49, 0.45, 0.51, null], 400)).toEqual([-6, 0, 6, 0]);

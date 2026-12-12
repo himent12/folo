@@ -203,15 +203,14 @@ export default function BenchCompare() {
           rows={clsShown.get()} keys={keys.get()} domain={clsDomain.get()}
           format={metric} tickFormat={(v) => v.toFixed(2)} label="AP50-95 per class, one dot per entry" highlight={highlight.get()}
           sub={(k) => {
-            const row = clsRows.get().find((r) => r.key === k), n = row?.truths ?? 0, b = bench();
-            if (phone.current && row) {
+            const row = clsRows.get().find((r) => r.key === k), n = row?.truths ?? 0;
+            if (row) {
               const samples = row.graded.filter((v): v is number => v !== null);
               const lo = Math.min(...samples), hi = Math.max(...samples);
               if (samples.length && lo !== hi) return `${num(lo)}–${num(hi)} graded`;
               if (samples.length && lo < n) return `${num(lo)} of ${num(n)} graded`;
             }
-            const part = shown.get().flatMap((e, i) => (b && e.images < b.images && row?.graded[i] != null ? [`${num(row.graded[i]!)} for ${e.name}`] : []));
-            return `${num(n)} true ${n === 1 ? 'box' : 'boxes'}${!phone.current && part.length ? ` (graded on ${part.join(', ')})` : ''}`;
+            return `${num(n)} true ${n === 1 ? 'box' : 'boxes'}`;
           }}
         />{' '}
         {clsRows.get().length > CLS_SHOWN ? <Button size="sm" variant="ghost" onclick={() => allClasses.set((a) => !a)}>{allClasses.get() ? `Show the ${CLS_SHOWN} hardest` : `Show all ${clsRows.get().length} classes`}</Button> : null}

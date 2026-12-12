@@ -185,7 +185,17 @@ export function DotRows(props: DotRowsProps) {
   const ticks = computed(() => capTicks(props.domain[0], props.domain[1], Math.max(2, Math.min(5, 1 + Math.floor(trackWidth.get() / 32)))));
   const pos = (v: number) => `${(along(props.domain, v) * 100).toFixed(2)}%`;
   const read = computed(() => props.rows.find((r) => r.key === pointed.get()));
+  const hasCoverage = computed(() => props.rows.some((r) => !!r.graded));
+  const legendHeight = signal(0);
   let listEl: HTMLUListElement | undefined;
+  let lastPointer: [number, number] | undefined;
+
+  function inspect(e: PointerEvent, row: DotRow) {
+    if (props.inline || e.pointerType === 'touch') return;
+    if (lastPointer?.[0] === e.clientX && lastPointer[1] === e.clientY) return;
+    lastPointer = [e.clientX, e.clientY];
+    pointed.set(row.key);
+  }
 
   function coverage(row: DotRow | undefined, i: number) {
     const n = row?.graded?.[i];
@@ -220,7 +230,7 @@ export function DotRows(props: DotRowsProps) {
   const order = computed(() => { const h = highlight(); return props.keys.map((k, i) => ({ k, i })).sort((a, b) => Number(a.k.id === h) - Number(b.k.id === h)); });
   const readText = (i: number) => (!read.get() ? '' : read.get()!.values[i] === null ? 'not run' : props.format(read.get()!.values[i]!));
   const tickText = (t: number) => (props.tickFormat ?? props.format)(t);
-  const readout = () => (
+  const inlineReadout = () => (
     <p class="readout num" aria-hidden="true">
       {read.get() ? (
         <>
@@ -229,8 +239,8 @@ export function DotRows(props: DotRowsProps) {
             {(k, i) => (
               <span class="rv">
                 <svg class="g" width="12" height="12" viewBox="-6 -6 12 12" aria-hidden="true">{dotShape(k)}</svg>
-                {props.inline ? <span class="entry">{k().name}</span> : null}
-                {props.inline && read.get()?.graded ? <span class="sample">{coverage(read.get(), i())}</span> : null}
+                <span class="entry">{k().name}</span>
+                {read.get()?.graded ? <span class="sample">{coverage(read.get(), i())}</span> : null}
                 <span class="score">{readText(i())}</span>
               </span>
             )}
@@ -242,23 +252,38 @@ export function DotRows(props: DotRowsProps) {
 
   return (
     <div class="dots" role="group" aria-roledescription="chart" aria-label={`${props.label}. Focus and use the up and down arrow keys to read each row.`} tabindex={0} onkeydown={onkeydown} onblur={() => pointed.set(null)}>
-      <div class="legend" aria-hidden="true">
-        <For each={props.keys} key={(k) => k.id}>
-          {(k) => <span class="rv"><svg class="g" width="12" height="12" viewBox="-6 -6 12 12">{dotShape(k)}</svg>{k().name}</span>}
-        </For>
-      </div>
+      {props.inline ? (
+        <div class="legend" aria-hidden="true">
+          <For each={props.keys} key={(k) => k.id}>
+            {(k) => <span class="rv"><svg class="g" width="12" height="12" viewBox="-6 -6 12 12">{dotShape(k)}</svg>{k().name}</span>}
+          </For>
+        </div>
+      ) : (
+        <div class="readout readings" bind:offsetHeight={legendHeight} style={{ '--entries': props.keys.length }} aria-hidden="true">
+          <span class="t">{read.get()?.name ?? 'Point to a row or use ↑ ↓'}</span>
+          <For each={props.keys} key={(k) => k.id}>
+            {(k, i) => (
+              <div class="rv">
+                <svg class="g" width="12" height="12" viewBox="-6 -6 12 12">{dotShape(k)}</svg>
+                <span class="entry">{k().name}</span>
+                <span class="num score">{read.get() ? readText(i()) : '—'}</span>
+                {hasCoverage.get() ? <span class="num sample">{coverage(read.get(), i())}</span> : null}
+              </div>
+            )}
+          </For>
+        </div>
+      )}
       <div class="row axis" aria-hidden="true">
         <span />
         <span class="scale" bind:clientWidth={trackWidth}><For each={ticks.get()} key={(t) => t}>{(t) => <span class="tk num" style:left={pos(t())}>{tickText(t())}</span>}</For></span>
       </div>
-      <ul ref={(el) => (listEl = el)}>
+      <ul ref={(el) => (listEl = el)} style={{ '--legend-h': props.inline ? '0px' : `${legendHeight.get()}px` }}>
         <For each={props.rows} key={(r) => r.key}>
           {(r) => {
             const offset = computed(() => dotOffsets(props.domain, r().values, trackWidth.get()));
             return <li
               class="row" class:on={pointed.get() === r().key}
-              onpointerenter={(e) => !props.inline && e.pointerType !== 'touch' && pointed.set(r().key)}
-              onpointerleave={(e) => !props.inline && e.pointerType !== 'touch' && pointed.set(null)}
+              onpointermove={(e) => inspect(e, r())}
               onclick={() => readRow(r())}
             >
               <span class="name"><span class="nm">{r().name}</span>{props.sub ? <span class="sub">{props.sub(r().key)}</span> : null}</span>
@@ -271,13 +296,13 @@ export function DotRows(props: DotRowsProps) {
                   }}
                 </For>
               </span>
-              {props.inline && pointed.get() === r().key ? readout() : null}
+              {props.inline && pointed.get() === r().key ? inlineReadout() : null}
             </li>;
           }}
         </For>
       </ul>
       <p class="sr-only" aria-live="polite">{spoken.get()}</p>
-      {!props.inline || !read.get() ? readout() : null}
+      {props.inline && !read.get() ? inlineReadout() : null}
     </div>
   );
 }
@@ -323,6 +348,14 @@ css`
   .dots .t { color: var(--text-secondary); }
   .dots .rv { display: inline-flex; align-items: center; gap: 6px; color: var(--text-primary); }
   .dots .g { flex-shrink: 0; }
+  .dots .readings { display: grid; grid-template-columns: minmax(96px, 140px) repeat(var(--entries), minmax(0, 1fr)); position: sticky; top: var(--size-topbar); z-index: 2; padding-block: var(--space-2); margin-bottom: var(--space-2); border-top: none; border-bottom: 1px solid var(--line-subtle); background: var(--bg-panel); }
+  .readings .t { font-weight: var(--weight-medium); }
+  .readings .rv { display: grid; grid-template-columns: 12px minmax(0, 1fr); gap: 0 var(--space-1-5); align-content: start; align-self: stretch; }
+  .readings .entry { overflow-wrap: anywhere; }
+  .readings .score, .readings .sample { grid-column: 2; min-height: var(--type-sm-line); }
+  .readings .score { font-weight: var(--weight-semibold); font-size: var(--type-md-size); line-height: var(--type-md-line); }
+  .readings .sample { color: var(--text-secondary); }
+  .dots:has(.readings) li { scroll-margin-top: calc(var(--size-topbar) + var(--legend-h) + var(--space-2)); }
   @media (max-width: 1279px) { .cmp .dd { display: block; min-width: 0; margin-left: 0; } }
   @media (max-width: 767px) {
     .sbs-export-actions :global(.btn) { --h: 44px; padding: 0 var(--space-2); }

@@ -87,6 +87,9 @@ describe('bench/entry errorExport & ImagesSection explorer', () => {
     const csvBtn = env.target.querySelector<HTMLButtonElement>('[data-bench-error-export="csv"]')!;
     const jsonBtn = env.target.querySelector<HTMLButtonElement>('[data-bench-error-export="json"]')!;
     expect([csvBtn.disabled, jsonBtn.disabled]).toEqual([false, false]);
+    expect(csvBtn.getAttribute('aria-label')).toBe('Export loaded errors as CSV');
+    expect(jsonBtn.getAttribute('aria-label')).toBe('Export loaded errors as JSON');
+    expect(env.target.querySelector('.export-acts .num')?.textContent).toMatch(/3 of 3 loaded · 1 matching/);
     csvBtn.click(); jsonBtn.click();
     expect(dl.click).toHaveBeenCalledTimes(2);
     const [csv, json] = await dl.read();

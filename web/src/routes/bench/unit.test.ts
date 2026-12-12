@@ -275,7 +275,7 @@ describe('readings, sentence printing invariants, and words', () => {
     const apart = (t: string) => /clearly (ahead|below)/.test(t) && !/not clearly/.test(t);
     expect([apart(intervalsVerdict([ia, ib])), apart(intervalsVerdict([{ name: 'p', map: 0.7, ci: [0.6204, 0.72] }, { name: 'q', map: 0.5, ci: [0.45, 0.6201] }])), intervalsVerdict([ia])]).toEqual([false, false, '']);
     expect(intervalsVerdict([ic, ia])).toMatch(/^a is clearly ahead/);
-    expect(intervalsVerdict([ia, ib, ic])).toMatch(/^Against a, .*b overlaps .*c is clearly below/);
+    expect(intervalsVerdict([ia, ib, ic])).toMatch(/^a has the highest comparable mAP50-95\. b overlaps .*c is clearly below/);
     expect(intervalsVerdict([ia, ib, { ...ia, name: 'd' }])).toMatch(/none is clearly different/);
 
     const caveats = compareCaveats([entry({ id: 'x', name: 'Claude', images: 48, conditions: false, scored: false, conditions_run: 0 }), entry({ id: 'y', name: 'mini', conditions_run: 12, missing_classes: ['c', 'd'] }), entry({ id: 'z', name: 'ext', conditions_run: 4 })], bench4).map((x) => x.text);

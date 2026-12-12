@@ -302,12 +302,16 @@ export function intervalsVerdict(items: readonly { name: string; map: number; ci
   const [lead, ...rest] = [...known].sort((a, b) => b.map - a.map);
   const tied = rest.filter((x) => overlaps(x.ci, lead!.ci));
   const behind = rest.filter((x) => !tied.includes(x));
-  if (known.length === 2)
-    return tied.length ? 'Not clearly different on this benchmark: their 95% intervals overlap.' : `${lead!.name} is clearly ahead on mAP50-95: its interval is above ${rest[0]!.name}’s.`;
-  if (!behind.length) return `Against ${lead!.name}, the highest: every other interval overlaps ${lead!.name}’s, so none is clearly different from it on this benchmark.`;
-  if (!tied.length) return `${lead!.name} is clearly ahead on mAP50-95: its interval is above each of the others’.`;
+  if (known.length === 2) {
+    return tied.length
+      ? 'The two comparable entries are not clearly different on this benchmark. Their 95% intervals overlap.'
+      : `${lead!.name} is clearly ahead of ${rest[0]!.name} on mAP50-95. Its entire 95% interval is higher.`;
+  }
+  const top = `${lead!.name} has the highest comparable mAP50-95.`;
+  if (!behind.length) return `${top} All other comparable intervals overlap its interval, so none is clearly different.`;
+  if (!tied.length) return `${top} Its 95% interval is above all other comparable intervals.`;
   const v = (xs: readonly unknown[], one: string, many: string) => (xs.length === 1 ? one : many);
-  return `Against ${lead!.name}, the highest: ${joinList(tied.map((x) => x.name), 'and')} ${v(tied, 'overlaps', 'overlap')} its interval, so ${v(tied, 'is', 'are')} not clearly different from it; ${joinList(behind.map((x) => x.name), 'and')} ${v(behind, 'is', 'are')} clearly below it.`;
+  return `${top} ${joinList(tied.map((x) => x.name), 'and')} ${v(tied, 'overlaps', 'overlap')} its interval. ${joinList(behind.map((x) => x.name), 'and')} ${v(behind, 'is', 'are')} clearly below it.`;
 }
 
 export function compareCaveats(entries: readonly BenchEntry[], b: Pick<Bench, 'images' | 'classes' | 'plan'> & Partial<Pick<Bench, 'fingerprint'>>): { id: string; text: string }[] {

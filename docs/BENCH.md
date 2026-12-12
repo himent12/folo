@@ -292,17 +292,21 @@ from"). It can still be run with a confidence set by hand; the entry's label cha
 4. **Open an entry** for the whole result: where the score comes from, accuracy per class and object size, the
    accuracy kept under each condition and severity (and what that condition looks like), the reliability of its
    confidence, what its own labels would be worth, how tight its boxes are, and the images it gets most wrong
-   with every missed and wrong box drawn.
+   with every missed and wrong box drawn. In Studio, **Export loaded errors** shows how many images you’ve
+   loaded. CSV and JSON include only the errors matching your filter in those images. Load more images
+   before exporting if you want to include them.
 5. **Compare** two to four entries side by side: who wins under which condition and on which class, and whether
    the difference is larger than the intervals (`B` cycles the baseline, `1`–`4` pin or unpin an entry, and `Escape`
    unpins). In the comparison dot plots, tap a row or move the pointer over it to read exact values. With a
-   keyboard, focus the plot and use the up and down arrows to read each row. On a phone, choose **Select**
+   keyboard, focus the plot and use the up and down arrows to read each row. On larger screens, the
+   entry names and values stay above the plot as you scroll. On a phone, choose **Select**
    on the leaderboard. **Compare** stays in reach as you scroll. The values in a comparison dot plot appear
    immediately below the selected row. When entries cover different numbers of boxes, the per-class row
    summarizes the range. Tap it to see each entry’s score and how many boxes it was graded on.
    **Charts** on a phone jumps from the entry list to the confidence intervals.
    Desktop repeats entry names beside the bars for each condition and class. If entries cover different
-   samples, check the object count beside each per-class AP. Only the graded objects contribute to that
+   samples, look for **Partial** beside a per-class AP. The count shows how many objects were graded
+   out of the total for that class. Only the graded objects contribute to that
    entry’s score. A shorter calibration error bar means the reported confidence is closer to the measured
    accuracy. Try `--scenario bench-compare+partial+bottom` to see a partial entry beside full entries.
    From the command line or CI, `folo bench compare BENCH BASELINE CANDIDATE [--format table|markdown|csv] [--out PATH] [--fail-on-regression [--min-delta POINTS]]`
