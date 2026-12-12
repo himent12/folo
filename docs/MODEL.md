@@ -1334,6 +1334,11 @@ four edges move.
 the 30000 cap) with `class_j = class_k` (any class with `agnostic`) and `IoU(b_k, b_j) >= fusion_iou`, computed in
 f32 as NMS computes it; `k ∈ C(k)`.
 
+For large clusters the CPU implementation uses ordered bit masks to skip candidates whose projections
+cannot overlap enough on either axis. It checks the remaining pairs with the same f32 IoU in original candidate
+order. Exclusive fusion groups candidates by NMS owner once. Greedy repulsion caches the best remaining box in
+each group of 64, with ties resolved in the same order as a full scan.
+
 **Fused edge.** For each side `e ∈ {x1, y1, x2, y2}`, with member weights `w_{j,e}`:
 
     x̂_{k,e} = Σ_{j ∈ C(k), w_{j,e} > 0} w_{j,e} · x_{j,e}  /  Σ_{j ∈ C(k), w_{j,e} > 0} w_{j,e}

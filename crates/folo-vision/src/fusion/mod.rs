@@ -127,30 +127,8 @@ impl ScoreRule {
     }
 }
 
-struct Buckets<'a> {
-    order: Vec<u32>,
-    classes: &'a [u32],
-    agnostic: bool,
-}
-
-impl<'a> Buckets<'a> {
-    fn new(n: usize, classes: &'a [u32], agnostic: bool) -> Self {
-        let mut order: Vec<u32> = (0..n as u32).collect();
-        if !agnostic {
-            order.sort_by_key(|&i| classes[i as usize]);
-        }
-        Buckets { order, classes, agnostic }
-    }
-
-    fn of(&self, c: u32) -> &[u32] {
-        if self.agnostic {
-            return &self.order;
-        }
-        let lo = self.order.partition_point(|&i| self.classes[i as usize] < c);
-        let hi = self.order.partition_point(|&i| self.classes[i as usize] <= c);
-        &self.order[lo..hi]
-    }
-}
+mod prefilter;
+use prefilter::{Bands, Buckets, Members};
 
 #[inline]
 fn overlap(b: &Xyxy, ba: f32, c: &Xyxy) -> f32 {
@@ -202,7 +180,7 @@ fn resolve_owners<'a>(
     boxes: &[Xyxy],
     scores: &[f32],
     classes: &[u32],
-    buckets: &Buckets<'_>,
+    agnostic: bool,
     owner: Option<&'a [u32]>,
     nms_iou: f32,
     skip_non_finite: bool,
@@ -211,6 +189,7 @@ fn resolve_owners<'a>(
         assert_eq!(o.len(), boxes.len(), "{ctx}: owner length mismatch");
         return Cow::Borrowed(o);
     }
+    let mut buckets = Buckets::new(kept, boxes, classes, agnostic, nms_iou);
     let score_key = |s: f32| if s.is_nan() { f32::NEG_INFINITY } else { s };
     let mut own = vec![u32::MAX; boxes.len()];
     for (kp, &k) in kept.iter().enumerate() {
@@ -222,8 +201,7 @@ fn resolve_owners<'a>(
             continue;
         }
         let (sk, ba) = (score_key(scores[k]), b.area());
-        for &j in buckets.of(classes[k]) {
-            let j = j as usize;
+        for &j in buckets.of(k) {
             let sj = score_key(scores[j]);
             let lower = sj.total_cmp(&sk).is_lt() || (sj.total_cmp(&sk).is_eq() && j > k);
             if own[j] == u32::MAX
@@ -244,9 +222,7 @@ fn for_exclusive_members(
     k: usize,
     boxes: &[Xyxy],
     scores: &[f32],
-    classes: &[u32],
-    buckets: &Buckets<'_>,
-    owners: &[u32],
+    members: &Members,
     mut f: impl FnMut(usize, f64),
 ) {
     let b = boxes[k];
@@ -254,11 +230,10 @@ fn for_exclusive_members(
         f(k, scores[k] as f64);
         return;
     }
-    let (ba, kp_u32) = (b.area(), kp as u32);
-    for &j in buckets.of(classes[k]) {
-        let j = j as usize;
+    let ba = b.area();
+    for j in members.of(kp, k) {
         let c = &boxes[j];
-        let member = j == k || (owners[j] == kp_u32 && c.is_finite() && overlap(&b, ba, c) >= ELC_IOU);
+        let member = j == k || (c.is_finite() && overlap(&b, ba, c) >= ELC_IOU);
         if member && scores[j].is_finite() && scores[j] > 0.0 {
             f(j, scores[j] as f64);
         }
@@ -267,7 +242,7 @@ fn for_exclusive_members(
 
 /// Consensus scores of `kept` (`s'_k = s_k · min(M_k / s_k, R)^0.5 / R^0.5`).
 pub fn consensus_scores(kept: &[usize], boxes: &[Xyxy], scores: &[f32], classes: &[u32]) -> Vec<f32> {
-    let buckets = Buckets::new(boxes.len(), classes, false);
+    let mut buckets = Buckets::new(kept, boxes, classes, false, CONSENSUS_IOU);
     kept.iter()
         .map(|&k| {
             if scores[k].is_nan() || scores[k] <= 0.0 {
@@ -277,10 +252,9 @@ pub fn consensus_scores(kept: &[usize], boxes: &[Xyxy], scores: &[f32], classes:
             let mass = if b.is_finite() {
                 let ba = b.area();
                 buckets
-                    .of(classes[k])
+                    .of(k)
                     .iter()
                     .filter_map(|&j| {
-                        let j = j as usize;
                         let member =
                             j == k || (overlap(&b, ba, &boxes[j]) >= CONSENSUS_IOU && boxes[j].is_finite());
                         (member && scores[j] > 0.0).then_some(scores[j] as f64)
@@ -316,9 +290,9 @@ pub fn dfl_consensus_scores(
     nms_iou: f32,
     bin_precision: Option<&dyn Fn(usize) -> [f32; 4]>,
 ) -> Vec<f32> {
-    let buckets = Buckets::new(boxes.len(), classes, false);
     let owners =
-        resolve_owners("dfl_consensus_scores", kept, boxes, scores, classes, &buckets, owner, nms_iou, true);
+        resolve_owners("dfl_consensus_scores", kept, boxes, scores, classes, false, owner, nms_iou, true);
+    let grouped = Members::new(kept, classes, false, &owners);
     kept.iter()
         .enumerate()
         .map(|(kp, &k)| {
@@ -327,7 +301,7 @@ pub fn dfl_consensus_scores(
             }
             let s = scores[k] as f64;
             let (mut mass, mut prec_sum, mut prec_mass) = (0f64, [0f64; 4], [0f64; 4]);
-            for_exclusive_members(kp, k, boxes, scores, classes, &buckets, &owners, |j, sj| {
+            for_exclusive_members(kp, k, boxes, scores, &grouped, |j, sj| {
                 mass += sj;
                 if let Some(bp_fn) = bin_precision {
                     for (e, &p) in bp_fn(j).iter().enumerate() {
@@ -425,9 +399,9 @@ fn dfl_repulse_scores_impl(
     assert_eq!(repulse_boxes.len(), kept.len(), "dfl_repulse_scores: repulse_boxes length mismatch");
     assert_eq!(scores.len(), boxes.len(), "dfl_repulse_scores: boxes/scores length mismatch");
     assert_eq!(classes.len(), boxes.len(), "dfl_repulse_scores: boxes/classes length mismatch");
-    let buckets = Buckets::new(boxes.len(), classes, false);
     let owners =
-        resolve_owners("dfl_repulse_scores", kept, boxes, scores, classes, &buckets, owner, nms_iou, true);
+        resolve_owners("dfl_repulse_scores", kept, boxes, scores, classes, false, owner, nms_iou, true);
+    let grouped = Members::new(kept, classes, false, &owners);
     let n_kept = kept.len();
     let (mut z, mut valid) = (vec![0.0f64; n_kept], vec![false; n_kept]);
     for (kp, &k) in kept.iter().enumerate() {
@@ -439,7 +413,7 @@ fn dfl_repulse_scores_impl(
         let (sq, st_k_valid) = (s * s.sqrt(), st_k.is_finite() && st_k > 0.0);
         let (mut mass_q, mut ent_sum, mut ent_mass, mut cross_mass, mut stride_mass) =
             (0f64, 0f64, 0f64, 0f64, 0f64);
-        for_exclusive_members(kp, k, boxes, scores, classes, &buckets, &owners, |j, sj| {
+        for_exclusive_members(kp, k, boxes, scores, &grouped, |j, sj| {
             mass_q += sj * sj.sqrt();
             if let Some(ent_fn) = entropy {
                 let h = ent_fn(j) as f64;
@@ -474,36 +448,8 @@ fn dfl_repulse_scores_impl(
             (0..n_kept).filter(|&kp| valid[kp] && repulse_boxes[kp].is_finite()).collect();
         order.sort_by_key(|&kp| classes[kept[kp]]);
         for grp in order.chunk_by(|&a, &b| classes[kept[a]] == classes[kept[b]]) {
-            let m = grp.len();
-            if m <= 1 {
-                continue;
-            }
-            let areas: Vec<f32> = grp.iter().map(|&kp| repulse_boxes[kp].area()).collect();
-            let mut active = vec![true; m];
-            for _ in 0..m - 1 {
-                let Some(best_u) = (0..m)
-                    .filter(|&u| active[u])
-                    .max_by(|&a, &b| z[grp[a]].total_cmp(&z[grp[b]]).then(b.cmp(&a)))
-                else {
-                    break;
-                };
-                active[best_u] = false;
-                let gate = if psi > 0.0 { branch_safe_sigmoid(z[grp[best_u]]).powf(psi) } else { 1.0 };
-                let (bb, ba) = (repulse_boxes[grp[best_u]], areas[best_u]);
-                for u in 0..m {
-                    if !active[u] {
-                        continue;
-                    }
-                    let cb = &repulse_boxes[grp[u]];
-                    if bb.x2 <= cb.x1 || cb.x2 <= bb.x1 || bb.y2 <= cb.y1 || cb.y2 <= bb.y1 {
-                        continue;
-                    }
-                    let o = if use_diou { diou_pos(&bb, ba, cb) } else { overlap(&bb, ba, cb) as f64 };
-                    if o > 0.0 {
-                        let o2 = o * o;
-                        z[grp[u]] += gamma * (1.0 - gate * (o2 * o2)).max(DFL_REPULSE_FLOOR).ln();
-                    }
-                }
+            if grp.len() > 1 {
+                repulse_group(grp, repulse_boxes, &mut z, gamma, psi, use_diou);
             }
         }
     }
@@ -511,6 +457,65 @@ fn dfl_repulse_scores_impl(
     (0..n_kept)
         .map(|kp| if valid[kp] { branch_safe_sigmoid(z[kp]) as f32 } else { scores[kept[kp]] })
         .collect()
+}
+
+/// Greedy repulsion visits one winner at a time. A block keeps its best
+/// active position until that position is removed or its score changes.
+fn repulse_group(group: &[usize], boxes: &[Xyxy], z: &mut [f64], gamma: f64, psi: f64, use_diou: bool) {
+    const DIRTY: usize = usize::MAX;
+    let m = group.len();
+    let masks = (m >= 96).then(|| Bands::new(group, boxes, 0.));
+    let mut active: Vec<_> = group.chunks(64).map(|slice| (u64::MAX >> (64 - slice.len()), DIRTY)).collect();
+    let better = |i: usize, j: usize, z: &[f64]| {
+        j == DIRTY || z[group[i]].total_cmp(&z[group[j]]).then(j.cmp(&i)).is_gt()
+    };
+    for _ in 1..m {
+        let mut winner = DIRTY;
+        for (word, &mut (mut bits, ref mut leader)) in active.iter_mut().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            if *leader == DIRTY {
+                while bits != 0 {
+                    let pos = 64 * word + bits.trailing_zeros() as usize;
+                    if better(pos, *leader, z) {
+                        *leader = pos;
+                    }
+                    bits &= bits - 1;
+                }
+            }
+            if better(*leader, winner, z) {
+                winner = *leader;
+            }
+        }
+        active[winner / 64].0 &= !(1 << (winner % 64));
+        active[winner / 64].1 = DIRTY;
+        let best = group[winner];
+        let gate = if psi > 0.0 { branch_safe_sigmoid(z[best]).powf(psi) } else { 1.0 };
+        let (bb, ba) = (boxes[best], boxes[best].area());
+        let inside = masks.as_ref().map(|grid| grid.query(bb));
+        for (word, (active, leader)) in active.iter_mut().enumerate() {
+            let mut bits = *active & inside.as_ref().map_or(u64::MAX, |mask| mask(word));
+            while bits != 0 {
+                let pos = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let kp = group[pos];
+                let cb = &boxes[kp];
+                if bb.x2 <= cb.x1 || cb.x2 <= bb.x1 || bb.y2 <= cb.y1 || cb.y2 <= bb.y1 {
+                    continue;
+                }
+                let o = if use_diou { diou_pos(&bb, ba, cb) } else { overlap(&bb, ba, cb) as f64 };
+                if o > 0.0 {
+                    let o2 = o * o;
+                    z[kp] += gamma * (1.0 - gate * (o2 * o2)).max(DFL_REPULSE_FLOOR).ln();
+                    // A penalty cannot raise another box above an unchanged leader.
+                    if *leader == pos {
+                        *leader = DIRTY;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// How kept boxes are refined from their NMS cluster.
@@ -565,9 +570,9 @@ pub fn fuse_boxes_sebf(
     nms_iou: f32,
     precision: Option<&dyn Fn(usize) -> [f32; 4]>,
 ) -> Vec<Xyxy> {
-    let buckets = Buckets::new(boxes.len(), classes, agnostic);
     let owners =
-        resolve_owners("fuse_boxes_sebf", kept, boxes, scores, classes, &buckets, owner, nms_iou, false);
+        resolve_owners("fuse_boxes_sebf", kept, boxes, scores, classes, agnostic, owner, nms_iou, false);
+    let grouped = Members::new(kept, classes, agnostic, &owners);
     let mut members: Vec<(usize, f32, [f32; 4])> = Vec::new();
     kept.iter()
         .enumerate()
@@ -576,16 +581,15 @@ pub fn fuse_boxes_sebf(
             if !b.is_finite() {
                 return b;
             }
-            let (ba, kp_u32) = (b.area(), kp as u32);
+            let ba = b.area();
             members.clear();
-            for &j in buckets.of(classes[k]) {
-                let j = j as usize;
+            for j in grouped.of(kp, k) {
                 if !scores[j].is_finite() || scores[j] <= 0.0 {
                     continue;
                 }
                 if j == k {
                     members.push((j, 1.0, precision.map_or([1.0; 4], |f| f(j))));
-                } else if owners[j] == kp_u32 && boxes[j].is_finite() {
+                } else if boxes[j].is_finite() {
                     let o = overlap(&b, ba, &boxes[j]);
                     if !o.is_nan() && o >= iou {
                         members.push((j, o, precision.map_or([1.0; 4], |f| f(j))));
@@ -661,13 +665,12 @@ pub fn fuse_boxes(
     iou: f32,
     precision: Option<&dyn Fn(usize) -> [f32; 4]>,
 ) -> Vec<Xyxy> {
-    let buckets = Buckets::new(boxes.len(), classes, agnostic);
+    let mut buckets = Buckets::new(kept, boxes, classes, agnostic, iou);
     kept.iter()
         .map(|&k| {
             let (b, ba) = (boxes[k], boxes[k].area());
             let (mut acc, mut sum) = ([0f64; 4], [0f64; 4]);
-            for &j in buckets.of(classes[k]) {
-                let j = j as usize;
+            for &j in buckets.of(k) {
                 let o = overlap(&b, ba, &boxes[j]);
                 if o.is_nan() || o < iou {
                     continue;

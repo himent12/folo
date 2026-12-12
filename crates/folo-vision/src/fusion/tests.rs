@@ -348,3 +348,218 @@ fn dfl_cgr_diou_matches_concentric_duplicates_and_relaxes_offset_crowd_repulsion
     assert_eq!(out_diou[0].bbox, out_cgr[0].bbox);
     assert!(out_diou[1].score > out_cgr[1].score);
 }
+
+#[test]
+fn prefilter_pathological_boundary_and_order_match_naive_bit_for_bit() {
+    // Extreme dimensions force ordinary bounds. Verify the full accumulated
+    // results, including the direct scan fallback for unordered thresholds.
+    let mut boxes = vec![b(100.0, 100.0, 200.0, 200.0)];
+    let dx_exact = 100.0f32 / 7.0;
+    for delta in [-1e-5f32, 0.0, 1e-5] {
+        let dx = dx_exact + delta;
+        boxes.extend_from_slice(&[
+            b(100.0 + dx, 100.0, 200.0 + dx, 200.0),
+            b(100.0 - dx, 100.0, 200.0 - dx, 200.0),
+            b(100.0, 100.0 + dx, 200.0, 200.0 + dx),
+            b(100.0, 100.0 - dx, 200.0, 200.0 - dx),
+            b(100.0, 100.0, 175.0 + delta * 10.0, 200.0),
+            b(100.0, 100.0, 100.0 + 400.0 / 3.0 + delta * 10.0, 200.0),
+        ]);
+    }
+    for i in 0..96 {
+        let (x, y) = ((i % 12) as f32 * 45.0, (i / 12) as f32 * 45.0);
+        boxes.push(b(x, y, x + 36.0, y + 36.0));
+    }
+    boxes.extend_from_slice(&[
+        b(1e20, 1e20, 1e20 + 1e14, 1e20 + 1e14),
+        b(-1e20, -1e20, -1e20 + 1e14, -1e20 + 1e14),
+        b(0.0, 0.0, 1e25, 1e25),
+        b(0.0, 0.0, 1e-22, 1e-22),
+        b(f32::NAN, 0.0, 10.0, 10.0),
+        b(0.0, f32::INFINITY, 10.0, 10.0),
+        b(50.0, 50.0, 10.0, 10.0),
+        b(5.0, 5.0, 5.0, 9.0),
+    ]);
+    let n = boxes.len();
+    let scores: Vec<f32> = (0..n)
+        .map(|i| match i % 7 {
+            0 => 0.999_999,
+            1 => 1e-6,
+            2 => 0.5,
+            6 => 0.5,
+            _ => 0.123_456 + (i % 5) as f32 * 0.13,
+        })
+        .collect();
+    let classes = vec![0u32; n];
+    let kept: Vec<usize> = (0..n).step_by(2).collect();
+    let prec = |j: usize| [1.0 + j as f32 * 0.017, 0.7, 3.1, 0.25];
+
+    let naive_fuse = |thr: f32| -> Vec<[u32; 4]> {
+        kept.iter()
+            .map(|&k| {
+                let (bk, ba) = (boxes[k], boxes[k].area());
+                let (mut acc, mut sum) = ([0f64; 4], [0f64; 4]);
+                for j in 0..n {
+                    let o = overlap(&bk, ba, &boxes[j]);
+                    if o.is_nan() || o < thr {
+                        continue;
+                    }
+                    let (s, p, x) = (scores[j] as f64, prec(j), boxes[j].to_array());
+                    for e in 0..4 {
+                        let wt = s * p[e] as f64;
+                        if wt.is_finite() && wt > 0.0 && x[e].is_finite() {
+                            acc[e] += wt * x[e] as f64;
+                            sum[e] += wt;
+                        }
+                    }
+                }
+                let old = bk.to_array();
+                std::array::from_fn(|e| {
+                    (if sum[e] > 0.0 && sum[e].is_finite() && acc[e].is_finite() {
+                        (acc[e] / sum[e]) as f32
+                    } else {
+                        old[e]
+                    })
+                    .to_bits()
+                })
+            })
+            .collect()
+    };
+
+    for thr in [0.75f32, 0.10, 0.0, -0.5, 1.25, f32::NAN] {
+        let got: Vec<[u32; 4]> = fuse_boxes(&kept, &boxes, &scores, &classes, false, thr, Some(&prec))
+            .into_iter()
+            .map(|x| x.to_array().map(f32::to_bits))
+            .collect();
+        assert_eq!(got, naive_fuse(thr), "fuse_boxes thr={thr}");
+    }
+
+    let naive_cons: Vec<u32> = kept
+        .iter()
+        .map(|&k| {
+            if scores[k].is_nan() || scores[k] <= 0.0 {
+                return scores[k].to_bits();
+            }
+            let (bk, s) = (boxes[k], scores[k] as f64);
+            let mass: f64 = if bk.is_finite() {
+                let ba = bk.area();
+                (0..n)
+                    .filter(|&j| {
+                        (j == k || (overlap(&bk, ba, &boxes[j]) >= CONSENSUS_IOU && boxes[j].is_finite()))
+                            && scores[j] > 0.0
+                    })
+                    .map(|j| scores[j] as f64)
+                    .sum()
+            } else {
+                s
+            };
+            ((s * (mass / s).min(CONSENSUS_CAP).sqrt() / CONSENSUS_CAP.sqrt()) as f32).to_bits()
+        })
+        .collect();
+    let got_cons: Vec<u32> =
+        consensus_scores(&kept, &boxes, &scores, &classes).into_iter().map(f32::to_bits).collect();
+    assert_eq!(got_cons, naive_cons);
+}
+
+#[test]
+fn inverse_owners_keep_input_order_class_membership_and_self() {
+    let classes = [2, 2, 5, 2, 2, 2, 5, 5, 2];
+    let keep = [3, 7, 4];
+    let own = [0, 2, 1, 2, 2, 0, 0, u32::MAX, 9];
+    for agnostic in [false, true] {
+        let groups = Members::new(&keep, &classes, agnostic, &own);
+        for (pos, &k) in keep.iter().enumerate() {
+            let expected: Vec<_> = (0..own.len())
+                .filter(|&j| j == k || (own[j] as usize == pos && (agnostic || classes[j] == classes[k])))
+                .collect();
+            assert_eq!(groups.of(pos, k).collect::<Vec<_>>(), expected);
+        }
+    }
+}
+
+#[test]
+fn bands_preserve_all_eligible_pairs_in_order_across_class_and_word_boundaries() {
+    // Interleaved classes, lengths 65, 65 and 64. Include equal boxes,
+    // nested boxes, and horizontal and vertical shifts near a 3/4 IoU.
+    let classes: Vec<_> = (0..194).map(|j| [u32::MAX, 1, 0][j % 3]).collect();
+    let boxes: Vec<_> = (0..classes.len())
+        .map(|j| {
+            let x = ((j * 3) % 37) as f32 - 22.;
+            let y = ((j * 5) % 41) as f32 - 12.;
+            match j / 3 {
+                0 | 1 => b(0., 0., 28., 28.),
+                2 => b(4., 0., 32., 28.),
+                3 => b(0., 4., 28., 32.),
+                4 => b(0., 0., 28., 21.),
+                _ => b(x, y, x + (j % 11 + 2) as f32, y + (j % 19 + 3) as f32),
+            }
+        })
+        .collect();
+    let keep: Vec<_> = (0..boxes.len()).collect();
+    for thr in [0.01, 0.1, 0.75f32.next_down(), 0.75, 0.75f32.next_up(), 1.] {
+        let compact: Vec<_> = classes.iter().map(|&id| id.min(2)).collect();
+        for (classes, agnostic) in [(&classes, false), (&compact, false), (&classes, true)] {
+            let mut index = Buckets::new(&keep, &boxes, classes, agnostic, thr);
+            let mut removed = false;
+            for (k, bb) in boxes.iter().enumerate() {
+                let eligible = |&j: &usize| {
+                    (agnostic || classes[k] == classes[j]) && overlap(bb, bb.area(), &boxes[j]) >= thr
+                };
+                let hits = index.of(k);
+                removed |= hits.len() < 64;
+                assert!(hits.iter().all(|&j| agnostic || classes[j] == classes[k]));
+                assert!(
+                    hits.iter().copied().filter(eligible).eq(keep.iter().copied().filter(eligible)),
+                    "box {k}, IoU {thr}"
+                );
+            }
+            assert!(removed);
+        }
+    }
+}
+
+#[test]
+fn blocked_repulsion_matches_sequential_ties_and_penalties_bit_for_bit() {
+    // Deliberately make the first maximum in group order differ from the
+    // lowest original index. Tied block leaders are often penalized.
+    let boxes: Vec<_> = (0..205)
+        .map(|i| {
+            let x = (i % 17) as f32;
+            let y = ((i * 9) % 23) as f32;
+            b(x, y, x + 7., y + 8.)
+        })
+        .collect();
+    for n in [2, 63, 64, 65, 95, 96, 127, 128, 193, 205] {
+        let group: Vec<_> = (0..n).map(|i| 204 - i * 19 % 205).collect();
+        for (psi, use_diou) in [(0., false), (DFL_CGR_PSI, false), (DFL_CGR_PSI, true)] {
+            let mut z: Vec<_> = (0..boxes.len()).map(|i| (i % 3) as f64 * 0.1).collect();
+            let mut actual = z.clone();
+            repulse_group(&group, &boxes, &mut actual, DFL_CGR_GAMMA, psi, use_diou);
+            let mut remain = group.clone();
+            while remain.len() > 1 {
+                let pos = (0..remain.len())
+                    .max_by(|&i, &j| z[remain[i]].total_cmp(&z[remain[j]]).then(j.cmp(&i)))
+                    .unwrap();
+                let best = remain.remove(pos);
+                let bb = &boxes[best];
+                let gate = if psi > 0. { branch_safe_sigmoid(z[best]).powf(psi) } else { 1. };
+                for &kp in &remain {
+                    let cb = &boxes[kp];
+                    let o = if use_diou {
+                        diou_pos(bb, bb.area(), cb)
+                    } else {
+                        overlap(bb, bb.area(), cb) as f64
+                    };
+                    if o > 0. {
+                        let o2 = o * o;
+                        z[kp] += DFL_CGR_GAMMA * (1. - gate * (o2 * o2)).max(DFL_REPULSE_FLOOR).ln();
+                    }
+                }
+            }
+            assert!(
+                z.iter().zip(actual).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "len {n}, psi {psi}, diou {use_diou}"
+            );
+        }
+    }
+}
