@@ -1,34 +1,49 @@
-//! Shared timing and buffer-allocation helpers for `folo-gpu` micro-benchmarks.
+//! Shared timing, table formatting, and buffer-allocation helpers for `folo-gpu` micro-benchmarks.
 #![allow(dead_code)]
 
 use std::time::Instant;
 
 use folo_core::Device;
 use folo_gpu::kernels::conv::Conv2dDesc;
-use folo_gpu::kernels::optim::OptimUpdate;
+use folo_gpu::kernels::coop::CoopConfig;
+use folo_gpu::kernels::optim::{ManyItem, OptimUpdate};
 use folo_gpu::{DType, GpuBuffer, GpuContext};
 
+pub const COOP_CONFIGS: [CoopConfig; 5] =
+    [CoopConfig::C128X128, CoopConfig::C64X128, CoopConfig::C64X64, CoopConfig::C32X128, CoopConfig::C16X256];
+
+/// `(target_secs, warmup, probe, min_iters, max_iters)`.
+pub type Timing = (f64, usize, usize, usize, usize);
+pub const FAST: Timing = (0.06, 5, 5, 5, 300);
+pub const STD: Timing = (0.15, 3, 1, 3, 300);
+pub const GEMM: Timing = (0.15, 3, 1, 3, 200);
+pub const EW: Timing = (0.15, 3, 1, 3, 500);
+
+pub fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok()
+}
+
+pub fn with_tensor_cores<R>(ctx: &GpuContext, on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = ctx.tensor_cores();
+    ctx.set_tensor_cores(on);
+    let out = f();
+    ctx.set_tensor_cores(prev);
+    out
+}
+
 pub fn init_ctx(name: &str) -> Option<GpuContext> {
-    match GpuContext::new() {
-        Ok(ctx) => {
-            println!("adapter: {}", ctx.summary());
-            Some(ctx)
-        }
-        Err(e) => {
-            eprintln!("skipping {name} bench: {e}");
-            None
-        }
-    }
+    GpuContext::new()
+        .map_err(|e| eprintln!("skipping {name} bench: {e}"))
+        .ok()
+        .inspect(|ctx| println!("adapter: {}", ctx.summary()))
 }
 
 pub fn init_dev(name: &str) -> Option<(Device, GpuContext)> {
-    match folo_gpu::init() {
-        Ok(dev) => Some((dev, GpuContext::shared().unwrap())),
-        Err(e) => {
-            eprintln!("skipping {name} bench: {e}");
-            None
-        }
-    }
+    folo_gpu::init().map_err(|e| eprintln!("skipping {name} bench: {e}")).ok().map(|dev| {
+        let ctx = GpuContext::shared().unwrap();
+        println!("adapter: {}", ctx.summary());
+        (dev, ctx)
+    })
 }
 
 pub fn dtypes(ctx: &GpuContext) -> &'static [DType] {
@@ -42,14 +57,30 @@ pub fn alloc_zeroed(ctx: &GpuContext, bytes: u64) -> GpuBuffer {
 }
 
 pub fn alloc_conv_bufs(ctx: &GpuContext, d: &Conv2dDesc) -> (GpuBuffer, GpuBuffer, GpuBuffer, GpuBuffer) {
-    let (oh, ow) = d.output().unwrap();
-    let (kh, kw) = d.win.kernel;
-    let es = d.dtype.size() as u64;
-    let x = alloc_zeroed(ctx, es * (d.n * d.c_in * d.h * d.w) as u64);
-    let w = alloc_zeroed(ctx, es * (d.c_out * d.c_in / d.groups * kh * kw) as u64);
-    let b = alloc_zeroed(ctx, es * d.c_out as u64);
-    let y = ctx.alloc(es * (d.n * d.c_out * oh * ow) as u64).unwrap();
-    (x, w, b, y)
+    let ((oh, ow), (kh, kw), es) = (d.output().unwrap(), d.win.kernel, d.dtype.size() as u64);
+    (
+        alloc_zeroed(ctx, es * (d.n * d.c_in * d.h * d.w) as u64),
+        alloc_zeroed(ctx, es * (d.c_out * d.c_in / d.groups * kh * kw) as u64),
+        alloc_zeroed(ctx, es * d.c_out as u64),
+        ctx.alloc(es * (d.n * d.c_out * oh * ow) as u64).unwrap(),
+    )
+}
+
+pub fn alloc_many_optim(ctx: &GpuContext, lens: &[usize]) -> [Vec<GpuBuffer>; 4] {
+    [0; 4].map(|_| lens.iter().map(|&n| alloc_zeroed(ctx, DType::F32.bytes(n))).collect())
+}
+
+pub fn many_items<'a>(bufs: &'a [Vec<GpuBuffer>; 4], lens: &[usize]) -> Vec<ManyItem<'a>> {
+    lens.iter()
+        .enumerate()
+        .map(|(i, &n)| ManyItem {
+            p: bufs[0][i].raw(),
+            g: bufs[1][i].raw(),
+            s0: Some(bufs[2][i].raw()),
+            s1: Some(bufs[3][i].raw()),
+            n,
+        })
+        .collect()
 }
 
 pub fn median(mut v: Vec<f64>) -> f64 {
@@ -83,15 +114,7 @@ fn best_of_3(iters: usize, mut run: impl FnMut(usize)) -> f64 {
 }
 
 /// Best of three timed runs of `f` on `ctx` (flushing every 8 dispatches), auto-calibrated to `target_secs`.
-pub fn time_ctx(
-    ctx: &GpuContext,
-    target_secs: f64,
-    warmup: usize,
-    probe: usize,
-    min_iters: usize,
-    max_iters: usize,
-    mut f: impl FnMut(),
-) -> f64 {
+pub fn time_ctx(ctx: &GpuContext, (target, warmup, probe, min, max): Timing, mut f: impl FnMut()) -> f64 {
     let mut run = |n: usize| {
         for i in 0..n {
             if i % 8 == 7 {
@@ -104,8 +127,7 @@ pub fn time_ctx(
     run(warmup);
     let t = Instant::now();
     run(probe);
-    let per = (t.elapsed().as_secs_f64() / probe as f64).max(1e-6);
-    let iters = ((target_secs / per) as usize).clamp(min_iters, max_iters);
+    let iters = ((target / (t.elapsed().as_secs_f64() / probe as f64).max(1e-6)) as usize).clamp(min, max);
     best_of_3(iters, run)
 }
 
@@ -120,8 +142,11 @@ pub fn time_dev(dev: Device, mut f: impl FnMut()) -> f64 {
     run(3);
     let t = Instant::now();
     run(1);
-    let iters = ((0.15 / t.elapsed().as_secs_f64().max(1e-6)) as usize).clamp(3, 300);
-    best_of_3(iters, run)
+    best_of_3(((0.15 / t.elapsed().as_secs_f64().max(1e-6)) as usize).clamp(3, 300), run)
+}
+
+pub fn row(w: usize, (ms_p, rate_p): (usize, usize), name: &str, secs: f64, units: f64) {
+    println!("{name:<w$} {:>10.ms_p$} {:>10.rate_p$}", secs * 1e3, units / secs / 1e9);
 }
 
 pub fn adamw_sample() -> OptimUpdate {

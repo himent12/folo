@@ -16,11 +16,7 @@ fn build_taps(pw: usize, ph: usize, rw: usize, rh: usize) -> Vec<u32> {
         }
         out
     };
-    let mut taps = Vec::with_capacity(3 * (rw + rh));
-    for v in axis(pw, rw).into_iter().chain(axis(ph, rh)) {
-        taps.extend(v);
-    }
-    taps
+    axis(pw, rw).into_iter().chain(axis(ph, rh)).flatten().collect()
 }
 
 fn main() {
@@ -38,9 +34,10 @@ fn main() {
     for &dt in common::dtypes(&ctx) {
         for &(label, sw, sh, ow, oh, rw, rh, px, py, fx, fy) in &cases {
             let src_bytes = sw * sh * 3;
-            let src = common::alloc_zeroed(&ctx, (src_bytes.div_ceil(4) * 4) as u64);
-            let taps_vec = build_taps(sw.div_ceil(fx), sh.div_ceil(fy), rw, rh);
-            let taps = ctx.upload(bytemuck::cast_slice(&taps_vec)).unwrap();
+            let src = common::alloc_zeroed(&ctx, src_bytes.next_multiple_of(4) as u64);
+            let taps = ctx
+                .upload(bytemuck::cast_slice(&build_taps(sw.div_ceil(fx), sh.div_ceil(fy), rw, rh)))
+                .unwrap();
             let out_elems = 3 * ow * oh;
             let out = ctx.alloc(dt.bytes(out_elems)).unwrap();
             let desc = LetterboxDesc {
@@ -55,11 +52,16 @@ fn main() {
                 out_offset: 0,
                 taps: 0,
             };
-            let secs = common::time_ctx(&ctx, 0.06, 5, 5, 5, 300, || {
+            let secs = common::time_ctx(&ctx, common::FAST, || {
                 vision::letterbox_rgb8(&ctx, src.raw(), taps.raw(), out.raw(), &desc, dt).unwrap();
             });
-            let traffic = (src_bytes as u64 + dt.bytes(out_elems)) as f64;
-            println!("{:<46} {:>10.4} {:>10.1}", format!("{label} {dt:?}"), secs * 1e3, traffic / secs / 1e9);
+            common::row(
+                46,
+                (4, 1),
+                &format!("{label} {dt:?}"),
+                secs,
+                (src_bytes as u64 + dt.bytes(out_elems)) as f64,
+            );
         }
     }
 }

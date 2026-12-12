@@ -29,9 +29,23 @@ impl std::ops::DerefMut for LockedBatch<'_> {
     }
 }
 
+macro_rules! timed {
+    ($self:expr, $label:expr, $target:expr, $body:expr) => {{
+        let mut prof = $self.profiler();
+        let q = prof.as_mut().map(|p| p.begin($label));
+        if let (Some(p), Some(q)) = (&prof, q) {
+            $target.write_timestamp(&p.set, q);
+        }
+        $body;
+        if let (Some(p), Some(q)) = (&prof, q) {
+            $target.write_timestamp(&p.set, q + 1);
+        }
+    }};
+}
+
 impl GpuContext {
     pub(super) fn lock_for_submit(&self) -> LockedBatch<'_> {
-        LockedBatch { batch: self.inner.batch.lock().expect("batch lock"), device_use: None }
+        LockedBatch { batch: self.batch(), device_use: None }
     }
 
     /// Number of compiled pipelines in the cache.
@@ -58,17 +72,8 @@ impl GpuContext {
             kind: kind(),
         });
         let mut b = self.lock_for_submit();
-        let mut prof = self.profiler();
-        let q = prof.as_mut().map(|p| p.begin(name));
         let enc = self.encoder(&mut b);
-        if let (Some(p), Some(q)) = (&prof, q) {
-            enc.write_timestamp(&p.set, q);
-        }
-        f(enc);
-        if let (Some(p), Some(q)) = (&prof, q) {
-            enc.write_timestamp(&p.set, q + 1);
-        }
-        drop(prof);
+        timed!(self, name, enc, f(enc));
         self.bump(&mut b);
         captured
     }
@@ -273,7 +278,7 @@ impl GpuContext {
         let pass = b.pass.as_mut().expect("pass");
         let mut created = false;
         let cacheable = |bufs: &[&wgpu::Buffer], ids: &[u64]| {
-            let pool = self.inner.pool.lock().expect("pool lock");
+            let pool = self.pool();
             bufs.iter().zip(ids).all(|(&buf, &id)| pool.owns(id) || *buf == self.inner.dummy)
         };
         let uniform = &b.chunks[b.chunk].buf;
@@ -291,24 +296,14 @@ impl GpuContext {
         if created {
             self.inner.stats.bind_groups.fetch_add(1, Ordering::Relaxed);
         }
-        let mut prof = self.profiler();
-        let q = prof.as_mut().map(|p| p.begin(kernel.name));
-        if let (Some(p), Some(q)) = (&prof, q) {
-            pass.write_timestamp(&p.set, q);
-        }
-        pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
-        if let (Some(p), Some(q)) = (&prof, q) {
-            pass.write_timestamp(&p.set, q + 1);
-        }
-        drop(prof);
+        timed!(self, kernel.name, pass, pass.dispatch_workgroups(groups[0], groups[1], groups[2]));
         self.inner.stats.dispatches.fetch_add(1, Ordering::Relaxed);
         self.bump(&mut guard);
         Ok(())
     }
 
     pub(super) fn sweep_binds(&self, b: &mut Batch) {
-        let retired = self.inner.pool.lock().expect("pool lock").take_retired();
-        match retired {
+        match self.pool().take_retired() {
             Retired::None => {}
             Retired::Some(ids) => b.binds.retire(&ids),
             Retired::All => b.binds.clear(),
@@ -317,7 +312,7 @@ impl GpuContext {
 
     /// Toggles the bind-group cache on or off (turning it off clears existing entries).
     pub fn set_bind_cache(&self, on: bool) {
-        let mut b = self.inner.batch.lock().expect("batch lock");
+        let mut b = self.batch();
         b.binds.off = !on;
         if !on {
             b.binds.clear();
@@ -326,12 +321,12 @@ impl GpuContext {
 
     /// Number of cached bind groups.
     pub fn bind_cache_len(&self) -> usize {
-        self.inner.batch.lock().expect("batch lock").binds.len()
+        self.batch().binds.len()
     }
 
     #[cfg(test)]
     pub(crate) fn bind_index_size(&self) -> (usize, usize) {
-        self.inner.batch.lock().expect("batch lock").binds.index_size()
+        self.batch().binds.index_size()
     }
 
     /// 1-D launch grid folded into x/y when exceeding `max_workgroups_per_dim`.

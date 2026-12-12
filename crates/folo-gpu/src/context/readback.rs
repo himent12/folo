@@ -117,7 +117,7 @@ impl GpuContext {
                     let state: Arc<MapSignal> = Arc::default();
                     let sink = state.clone();
                     staging.raw().slice(..len4).map_async(wgpu::MapMode::Read, move |r| {
-                        let mut s = sink.state.lock().expect("map state lock");
+                        let mut s = sink.lock();
                         s.result = Some(r.map_err(|e| e.to_string()));
                         if let Some(w) = s.waker.take() {
                             w.wake();
@@ -176,17 +176,13 @@ impl Readback {
     pub fn poll_ready(&self) -> Result<bool> {
         let Some(p) = &self.inner else { return Ok(true) };
         if p.is_signaled_ok() {
-            if let Some(why) = p.ctx.lost_reason() {
-                return Err(GpuError::DeviceLost(why));
-            }
+            p.ctx.check_lost()?;
             return Ok(true);
         }
         #[cfg(not(target_arch = "wasm32"))]
         p.ctx.poll_checked(wgpu::PollType::Poll)?;
         #[cfg(target_arch = "wasm32")]
-        if let Some(why) = p.ctx.lost_reason() {
-            return Err(GpuError::DeviceLost(why));
-        }
+        p.ctx.check_lost()?;
         Ok(p.is_signaled())
     }
 
@@ -227,6 +223,12 @@ struct MapSignal {
     ready: Condvar,
 }
 
+impl MapSignal {
+    fn lock(&self) -> std::sync::MutexGuard<'_, MapState> {
+        self.state.lock().expect("map state lock")
+    }
+}
+
 pub(crate) struct PendingRead {
     ctx: GpuContext,
     staging: GpuBuffer,
@@ -241,12 +243,12 @@ pub(crate) struct PendingRead {
 impl PendingRead {
     #[inline]
     fn is_signaled(&self) -> bool {
-        self.state.state.lock().expect("map state lock").result.is_some()
+        self.state.lock().result.is_some()
     }
 
     #[inline]
     fn is_signaled_ok(&self) -> bool {
-        matches!(self.state.state.lock().expect("map state lock").result, Some(Ok(())))
+        matches!(self.state.lock().result, Some(Ok(())))
     }
 
     fn complete_map(&mut self, r: std::result::Result<(), String>) -> Result<()> {
@@ -257,12 +259,12 @@ impl PendingRead {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn wait_blocking(&mut self) -> Result<()> {
-        let ready = self.state.state.lock().expect("map state lock").result.take();
+        let ready = self.state.lock().result.take();
         if let Some(r) = ready {
             return self.complete_map(r);
         }
         self.ctx.wait_submission(self.submission.as_ref(), || self.is_signaled())?;
-        let mut s = self.state.state.lock().expect("map state lock");
+        let mut s = self.state.lock();
         loop {
             if let Some(r) = s.result.take() {
                 drop(s);
@@ -277,14 +279,14 @@ impl PendingRead {
             if timeout.timed_out() && s.result.is_none() {
                 drop(s);
                 self.ctx.wait_submission(self.submission.as_ref(), || self.is_signaled())?;
-                s = self.state.state.lock().expect("map state lock");
+                s = self.state.lock();
             }
         }
     }
 
     #[cfg(target_arch = "wasm32")]
     fn wait_blocking(&mut self) -> Result<()> {
-        let ready = self.state.state.lock().expect("map state lock").result.take();
+        let ready = self.state.lock().result.take();
         match ready {
             Some(r) => self.complete_map(r),
             None => Err(GpuError::Unsupported(NO_BLOCKING)),
@@ -296,7 +298,7 @@ impl PendingRead {
         if !self.is_signaled() {
             self.ctx.wait_submission(self.submission.as_ref(), || self.is_signaled())?;
         }
-        let r = MapWait { state: &self.state.state }.await;
+        let r = MapWait { signal: &self.state }.await;
         self.complete_map(r)
     }
 
@@ -314,9 +316,7 @@ impl PendingRead {
             .map_err(|e| GpuError::Map(e.to_string()));
         drop(read);
         drop(access);
-        if let Some(why) = ctx.lost_reason() {
-            return Err(GpuError::DeviceLost(why));
-        }
+        ctx.check_lost()?;
         ctx.take_error()?;
         out
     }
@@ -332,14 +332,14 @@ impl Drop for PendingRead {
 }
 
 struct MapWait<'a> {
-    state: &'a Mutex<MapState>,
+    signal: &'a MapSignal,
 }
 
 impl Future for MapWait<'_> {
     type Output = std::result::Result<(), String>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut s = self.state.lock().expect("map state lock");
+        let mut s = self.signal.lock();
         match s.result.take() {
             Some(r) => Poll::Ready(r),
             None => {

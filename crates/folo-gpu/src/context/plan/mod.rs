@@ -128,42 +128,11 @@ fn storage_binding<'a>(
     }
 }
 
-fn create_plan_bind<'a>(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    uniform: &wgpu::Buffer,
-    count: usize,
-    mut entry: impl FnMut(usize) -> (&'a wgpu::Buffer, Option<wgpu::BufferSize>),
-) -> wgpu::BindGroup {
-    const INLINE: usize = 24;
-    let uniform_entry = || wgpu::BindGroupEntry {
-        binding: 0,
-        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-            buffer: uniform,
-            offset: 0,
-            size: wgpu::BufferSize::new(UNIFORM_SLOT),
-        }),
-    };
-    let n = count + 1;
-    if n <= INLINE {
-        let entries: [wgpu::BindGroupEntry<'_>; INLINE] = std::array::from_fn(|i| {
-            if i == 0 || i > count {
-                uniform_entry()
-            } else {
-                let (buf, size) = entry(i - 1);
-                wgpu::BindGroupEntry { binding: i as u32, resource: storage_binding(buf, size) }
-            }
-        });
-        let desc = wgpu::BindGroupDescriptor { label: None, layout, entries: &entries[..n] };
-        return device.create_bind_group(&desc);
-    }
-    let mut entries = Vec::with_capacity(n);
-    entries.push(uniform_entry());
-    entries.extend((0..count).map(|i| {
-        let (buf, size) = entry(i);
-        wgpu::BindGroupEntry { binding: i as u32 + 1, resource: storage_binding(buf, size) }
-    }));
-    device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries })
+enum BufRole {
+    Input(usize),
+    External,
+    Output(usize),
+    Internal(usize),
 }
 
 /// Traced operations frozen for direct replay ([`GpuContext::freeze`], [`GpuContext::replay_frozen`]).
@@ -431,13 +400,13 @@ impl GpuContext {
                     let all_fixed = mapped.iter().all(|b| matches!(b, Buf::Fixed(_, _)));
                     let bind = if all_fixed {
                         self.inner.stats.bind_groups.fetch_add(1, Ordering::Relaxed);
-                        Bind::Static(create_plan_bind(
+                        Bind::Static(super::binds::create_with(
                             &self.inner.device,
                             &kernel.layout,
                             u,
                             mapped.len(),
                             |i| match &mapped[i] {
-                                Buf::Fixed(b, sz) => (b, *sz),
+                                Buf::Fixed(b, sz) => storage_binding(b, *sz),
                                 _ => unreachable!(),
                             },
                         ))
@@ -507,13 +476,13 @@ impl GpuContext {
                             );
                             if !hit {
                                 let u = f.uniform.as_ref().expect("a dispatch makes the buffer");
-                                let g = create_plan_bind(
+                                let g = super::binds::create_with(
                                     &self.inner.device,
                                     &d.layout,
                                     u,
                                     d.buffers.len(),
                                     |j| {
-                                        (
+                                        storage_binding(
                                             resolve_buf(&d.buffers[j], inputs, results),
                                             d.buffers[j].bind_size(),
                                         )
@@ -569,16 +538,29 @@ impl GpuContext {
             return Err(format!("the call made {why}"));
         }
         let ext: FxMap<&wgpu::Buffer> = externals.iter().map(|b| (id_of(b), b)).collect();
-        for inp in inputs {
-            if inp == self.dummy() || ext.get(&id_of(inp)).is_some_and(|e| *e == inp) {
-                return Err("an input shares a buffer with a listed external tensor".into());
-            }
+        let dummy = self.dummy();
+        if inputs.iter().any(|inp| inp == dummy || ext.get(&id_of(inp)).is_some_and(|e| *e == inp)) {
+            return Err("an input shares a buffer with a listed external tensor".into());
         }
-        for b in externals {
-            if rec.taken.contains_key(&id_of(b)) {
-                return Err("a listed external tensor was allocated during the call".into());
-            }
+        if externals.iter().any(|b| rec.taken.contains_key(&id_of(b))) {
+            return Err("a listed external tensor was allocated during the call".into());
         }
+        let classify = |buf: &wgpu::Buffer, id: u64, op_idx: usize| -> Option<BufRole> {
+            if let Some(k) = inputs.iter().position(|inp| inp == buf) {
+                return Some(BufRole::Input(k));
+            }
+            if buf == dummy || ext.get(&id).is_some_and(|e| *e == buf) {
+                return Some(BufRole::External);
+            }
+            let takes = rec.taken.get(&id)?;
+            let gen_idx = takes.partition_point(|&t| t <= op_idx).checked_sub(1)?;
+            if gen_idx + 1 == takes.len()
+                && let Some(k) = outputs.iter().position(|o| o == buf)
+            {
+                return Some(BufRole::Output(k));
+            }
+            Some(BufRole::Internal(gen_idx))
+        };
         let mut seen_bufs: FxMap<wgpu::Buffer> = FxMap::default();
         let mut internal_by_gen: FxHashMap<(u64, usize), usize> = FxHashMap::default();
         let mut internal_bufs: Vec<wgpu::Buffer> = Vec::new();
@@ -596,46 +578,34 @@ impl GpuContext {
                 } else {
                     seen_bufs.insert(id, buf.clone());
                 }
-                if let Some(k) = inputs.iter().position(|inp| inp == buf) {
-                    input_min_sizes[k] = input_min_sizes[k].max(min_end);
-                    return Ok(());
-                }
-                if buf == self.dummy() || ext.get(&id).is_some_and(|e| *e == buf) {
-                    return Ok(());
-                }
-                let Some(takes) = rec.taken.get(&id) else {
-                    return Err(format!(
-                        "{} reads a buffer from outside the call that is not listed",
-                        op.name
-                    ));
-                };
-                let gen_count = takes.partition_point(|&t| t <= op_idx);
-                if gen_count == 0 {
-                    return Err(format!(
-                        "{} reads a buffer from outside the call that is not listed",
-                        op.name
-                    ));
-                }
-                let gen_idx = gen_count - 1;
-                if gen_idx + 1 == takes.len()
-                    && let Some(k) = outputs.iter().position(|o| o == buf)
-                {
-                    output_written[k] = true;
-                    output_min_sizes[k] = output_min_sizes[k].max(min_end);
-                    return Ok(());
-                }
-                if let Some(&idx) = internal_by_gen.get(&(id, gen_idx)) {
-                    intervals[idx].last_use = op_idx;
-                } else {
-                    let idx = internal_bufs.len();
-                    internal_bufs.push(buf.clone());
-                    intervals.push(LiveInterval {
-                        size: buf.size(),
-                        usage: buf.usage(),
-                        first_use: op_idx,
-                        last_use: op_idx,
-                    });
-                    internal_by_gen.insert((id, gen_idx), idx);
+                match classify(buf, id, op_idx) {
+                    Some(BufRole::Input(k)) => input_min_sizes[k] = input_min_sizes[k].max(min_end),
+                    Some(BufRole::External) => {}
+                    Some(BufRole::Output(k)) => {
+                        output_written[k] = true;
+                        output_min_sizes[k] = output_min_sizes[k].max(min_end);
+                    }
+                    Some(BufRole::Internal(gen_idx)) => {
+                        if let Some(&idx) = internal_by_gen.get(&(id, gen_idx)) {
+                            intervals[idx].last_use = op_idx;
+                        } else {
+                            let idx = internal_bufs.len();
+                            internal_bufs.push(buf.clone());
+                            intervals.push(LiveInterval {
+                                size: buf.size(),
+                                usage: buf.usage(),
+                                first_use: op_idx,
+                                last_use: op_idx,
+                            });
+                            internal_by_gen.insert((id, gen_idx), idx);
+                        }
+                    }
+                    None => {
+                        return Err(format!(
+                            "{} reads a buffer from outside the call that is not listed",
+                            op.name
+                        ));
+                    }
                 }
                 Ok(())
             };
@@ -672,7 +642,7 @@ impl GpuContext {
             }
         }
         let adopted: Vec<Option<wgpu::Buffer>> = {
-            let mut pool = self.inner.pool.lock().expect("pool lock");
+            let mut pool = self.pool();
             let mut tried = FxSet::default();
             let mut try_adopt = |member: usize, slot: &BufferSlot| -> Option<wgpu::Buffer> {
                 let cand = &internal_bufs[member];
@@ -713,18 +683,11 @@ impl GpuContext {
         let frozen = self
             .freeze_mapped(&rec.ops, |op_idx, b| {
                 let id = id_of(b);
-                if let Some(k) = inputs.iter().position(|inp| inp == b) {
-                    Buf::Input(k)
-                } else if b == self.dummy() || ext.get(&id).is_some_and(|e| *e == b) {
-                    Buf::Fixed(b.clone(), None)
-                } else {
-                    let takes = &rec.taken[&id];
-                    let gen_idx = takes.partition_point(|&t| t <= op_idx) - 1;
-                    if gen_idx + 1 == takes.len()
-                        && let Some(k) = outputs.iter().position(|o| o == b)
-                    {
-                        Buf::Output(k)
-                    } else {
+                match classify(b, id, op_idx).expect("classified in first pass") {
+                    BufRole::Input(k) => Buf::Input(k),
+                    BufRole::External => Buf::Fixed(b.clone(), None),
+                    BufRole::Output(k) => Buf::Output(k),
+                    BufRole::Internal(gen_idx) => {
                         let idx = internal_by_gen[&(id, gen_idx)];
                         Buf::Fixed(internal[slot_of[idx]].clone(), wgpu::BufferSize::new(intervals[idx].size))
                     }

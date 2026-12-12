@@ -174,34 +174,28 @@ fn conv2d_at(
     if plan.tiles.is_none() && d.dtype == DType::F16 && ctx.tensor_cores() && g.k > 0 {
         let bias_buf = bias.unwrap_or(ctx.dummy());
         let done = if d.is_pointwise() {
-            if let Some(res_buf) = res {
-                coop::encode_gemm_res(
-                    ctx,
-                    &g,
-                    DType::F16,
-                    weight,
-                    x,
-                    bias_buf,
-                    res_buf,
-                    y,
-                    coop::conv_config_batched(ctx, g.m, g.n, g.batch.0 * g.batch.1),
-                )?
-            } else {
-                coop::encode_gemm(
-                    ctx,
-                    &g,
-                    DType::F16,
-                    weight,
-                    x,
-                    bias_buf,
-                    y,
-                    coop::conv_config_batched(ctx, g.m, g.n, g.batch.0 * g.batch.1),
-                )?
+            let cfg = coop::conv_config_batched(ctx, g.m, g.n, g.batch.0 * g.batch.1);
+            match res {
+                Some(r) => coop::encode_gemm_res(ctx, &g, DType::F16, weight, x, bias_buf, r, y, cfg)?,
+                None => coop::encode_gemm(ctx, &g, DType::F16, weight, x, bias_buf, y, cfg)?,
             }
-        } else if let Some(res_buf) = res {
-            coop::encode_conv_res(ctx, d, &g, DType::F16, x, weight, bias_buf, res_buf, y, None, plan.splits)?
         } else {
-            coop::encode_conv(ctx, d, &g, DType::F16, x, weight, bias_buf, y, None, plan.splits)?
+            match res {
+                Some(r) => coop::encode_conv_res(
+                    ctx,
+                    d,
+                    &g,
+                    DType::F16,
+                    x,
+                    weight,
+                    bias_buf,
+                    r,
+                    y,
+                    None,
+                    plan.splits,
+                )?,
+                None => coop::encode_conv(ctx, d, &g, DType::F16, x, weight, bias_buf, y, None, plan.splits)?,
+            }
         };
         if done {
             return Ok((oh, ow));

@@ -34,6 +34,10 @@ pub(super) fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v != "0" && !v.is_empty())
 }
 
+pub(super) fn env_parse<T: std::str::FromStr>(name: &str) -> Option<T> {
+    std::env::var(name).ok().and_then(|v| v.trim().parse().ok())
+}
+
 /// Environment variable picking the adapter by index or name substring.
 pub const ENV_ADAPTER: &str = "FOLO_GPU_ADAPTER";
 /// Environment variable restricting backends (comma-separated: `vulkan`, `dx12`, `metal`, `webgpu`).
@@ -351,11 +355,11 @@ impl Drop for Staged {
         }
         let Some(inner) = self.ctx.upgrade() else { return };
         let ctx = GpuContext { inner };
-        if ctx.is_lost() || ctx.inner.staging.lock().expect("staging lock").generation != self.generation {
+        if ctx.is_lost() || ctx.staging().generation != self.generation {
             return;
         }
         if self.uploaded.load(Ordering::Acquire) {
-            let mut b = ctx.inner.batch.lock().expect("batch lock");
+            let mut b = ctx.batch();
             if b.encoder.is_some() {
                 b.pending_staging_remap.push((buf, self.generation));
                 return;
@@ -530,6 +534,25 @@ impl GpuContext {
     /// Current wait spin duration ([`GpuContext::set_wait_spin`]).
     pub fn wait_spin(&self) -> std::time::Duration {
         std::time::Duration::from_nanos(self.inner.wait_spin_ns.load(Ordering::Relaxed))
+    }
+
+    fn pool(&self) -> std::sync::MutexGuard<'_, BufferPool> {
+        self.inner.pool.lock().expect("pool lock")
+    }
+
+    fn batch(&self) -> std::sync::MutexGuard<'_, Batch> {
+        self.inner.batch.lock().expect("batch lock")
+    }
+
+    fn staging(&self) -> std::sync::MutexGuard<'_, StagingFree> {
+        self.inner.staging.lock().expect("staging lock")
+    }
+
+    fn check_lost(&self) -> crate::error::Result<()> {
+        match self.lost_reason() {
+            Some(why) => Err(crate::error::GpuError::DeviceLost(why)),
+            None => Ok(()),
+        }
     }
 
     pub(super) fn create_buf(

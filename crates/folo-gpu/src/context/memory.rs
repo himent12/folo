@@ -37,20 +37,24 @@ fn touch_static<T: std::any::Any + Send + Sync>(
     Some(val)
 }
 
+fn alloc_kind(usage: wgpu::BufferUsages) -> AllocationKind {
+    if usage.contains(wgpu::BufferUsages::STORAGE) { AllocationKind::Storage } else { AllocationKind::Buffer }
+}
+
 impl GpuContext {
     /// Buffer pool counters.
     pub fn pool_stats(&self) -> PoolStats {
-        self.inner.pool.lock().expect("pool lock").stats()
+        self.pool().stats()
     }
 
     /// Snapshot of live, cached, and peak pooled buffer bytes.
     pub fn peak_memory(&self) -> PeakMemory {
-        self.inner.pool.lock().expect("pool lock").peak_memory()
+        self.pool().peak_memory()
     }
 
     /// Atomically reads [`PeakMemory`] and resets the pool's peak watermarks to current live/held bytes.
     pub fn take_peak_memory(&self) -> PeakMemory {
-        self.inner.pool.lock().expect("pool lock").take_peak()
+        self.pool().take_peak()
     }
 
     /// Device memory `(allocated, reserved)` reported by wgpu's allocator, or `None` where unavailable.
@@ -63,7 +67,7 @@ impl GpuContext {
 
     /// Resets the pool's peak-memory watermarks to current live/held bytes.
     pub fn reset_peak_memory(&self) {
-        self.inner.pool.lock().expect("pool lock").reset_peak();
+        self.pool().reset_peak();
     }
 
     /// Hardware per-buffer limits and dedicated VRAM total for this context.
@@ -79,8 +83,7 @@ impl GpuContext {
             let plan_bytes = self.plans().exclusive_bytes();
             let anchor_bytes: u64 =
                 lock_unpoison(&self.inner.anchors).entries.iter().map(|e| e.buf.size()).sum();
-            let staging_bytes: u64 =
-                self.inner.staging.lock().expect("staging lock").bufs.iter().map(|b| b.size()).sum();
+            let staging_bytes: u64 = self.staging().bufs.iter().map(|b| b.size()).sum();
             (pool, plan_bytes, anchor_bytes, staging_bytes)
         };
         let mut cur = sample();
@@ -99,8 +102,7 @@ impl GpuContext {
                 break;
             }
         }
-        let uniform_bytes: u64 =
-            self.inner.batch.lock().expect("batch lock").chunks.iter().map(|c| c.buf.size()).sum();
+        let uniform_bytes: u64 = self.batch().chunks.iter().map(|c| c.buf.size()).sum();
         MemoryUsage {
             pool: cur.0,
             plan_bytes: cur.1,
@@ -131,8 +133,8 @@ impl GpuContext {
     /// Drops every cached free buffer in the pool and sweeps cached bind groups holding them.
     pub fn trim_pool(&self) {
         // Lock order: batch -> pool (same as encode/alloc).
-        let mut b = self.inner.batch.lock().expect("batch lock");
-        self.inner.pool.lock().expect("pool lock").clear();
+        let mut b = self.batch();
+        self.pool().clear();
         self.sweep_binds(&mut b);
     }
 
@@ -152,20 +154,20 @@ impl GpuContext {
         let released = {
             let mut b = self.lock_for_submit();
             let cached = {
-                let mut pool = self.inner.pool.lock().expect("pool lock");
+                let mut pool = self.pool();
                 let c = pool.stats().cached_bytes;
                 pool.clear();
                 c
             };
             self.submit(&mut b);
             let staged: u64 = {
-                let mut free = self.inner.staging.lock().expect("staging lock");
+                let mut free = self.staging();
                 free.generation += 1;
                 free.bufs.drain(..).map(|b| b.size()).sum()
             };
             b.chunks.clear();
             b.binds.clear();
-            self.inner.pool.lock().expect("pool lock").take_retired();
+            self.pool().take_retired();
             cached + staged + planned + anchors
         };
         self.wait_idle()?;
@@ -295,12 +297,12 @@ impl GpuContext {
 
     #[cfg(test)]
     pub(crate) fn set_pool_cap(&self, bytes: u64) {
-        self.inner.pool.lock().expect("pool lock").max_cached_bytes = bytes;
+        self.pool().max_cached_bytes = bytes;
     }
 
     #[cfg(test)]
     pub(crate) fn idle_staging(&self) -> usize {
-        self.inner.staging.lock().expect("staging lock").bufs.len()
+        self.staging().bufs.len()
     }
 
     /// Allocates a pooled storage buffer of at least `bytes` bytes (contents unspecified).
@@ -333,16 +335,9 @@ impl GpuContext {
         usage: wgpu::BufferUsages,
         mapped: bool,
     ) -> Result<wgpu::Buffer> {
-        if let Some(why) = self.lost_reason() {
-            return Err(GpuError::DeviceLost(why));
-        }
+        self.check_lost()?;
         if size > self.inner.caps.max_buffer_size {
-            let kind = if usage.contains(wgpu::BufferUsages::STORAGE) {
-                AllocationKind::Storage
-            } else {
-                AllocationKind::Buffer
-            };
-            return Err(GpuError::Limit(self.limit_diagnostic(size, kind)));
+            return Err(GpuError::Limit(self.limit_diagnostic(size, alloc_kind(usage))));
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -395,7 +390,7 @@ impl GpuContext {
             // Lock order: batch -> pool (same as trim_pool / release_memory).
             let mut b = self.lock_for_submit();
             let (evicted, over_soft_live) = {
-                let mut pool = self.inner.pool.lock().expect("pool lock");
+                let mut pool = self.pool();
                 let live = pool.stats().live_bytes;
                 let target = soft_limit.saturating_sub(live.saturating_add(requested));
                 (pool.evict_to(target), live.saturating_add(requested) > soft_limit)
@@ -420,46 +415,41 @@ impl GpuContext {
         Ok(())
     }
 
+    fn wrap_pooled(&self, buf: wgpu::Buffer, class: u64) -> GpuBuffer {
+        let gpu_buf = GpuBuffer::new(buf, class, self.inner.pool.clone());
+        self.record_taken(gpu_buf.raw());
+        gpu_buf
+    }
+
     pub(super) fn alloc_usage(&self, bytes: u64, usage: wgpu::BufferUsages) -> Result<GpuBuffer> {
-        let kind = if usage.contains(wgpu::BufferUsages::STORAGE) {
-            AllocationKind::Storage
-        } else {
-            AllocationKind::Buffer
-        };
+        let kind = alloc_kind(usage);
         let limit = self.memory_limits().single_buffer_limit(kind);
         let Some(class) = aligned_within_limit(bytes, limit) else {
             return Err(GpuError::Limit(self.limit_diagnostic(bytes, kind)));
         };
         // Fast path: reuse an idle pooled buffer with zero pressure checks or error scopes.
-        if let Some(buf) = self.inner.pool.lock().expect("pool lock").take_hit(class, usage) {
-            let gpu_buf = GpuBuffer::new(buf, class, self.inner.pool.clone());
-            self.record_taken(gpu_buf.raw());
-            return Ok(gpu_buf);
+        if let Some(buf) = self.pool().take_hit(class, usage) {
+            return Ok(self.wrap_pooled(buf, class));
         }
         // Slow path: fresh driver allocation with VRAM pressure trimming and OOM guard.
-        if let Some(why) = self.lost_reason() {
-            return Err(GpuError::DeviceLost(why));
-        }
+        self.check_lost()?;
         if let Some(msg) = self.take_oom_error() {
             return Err(GpuError::OutOfMemory(self.oom_diagnostic(class, &msg)));
         }
         let vram = self.vram_stats();
-        let under_pressure = vram.soft_limit_bytes > 0
-            && vram.live_bytes.saturating_add(vram.pooled_bytes).saturating_add(class)
-                > vram.soft_limit_bytes;
-        if under_pressure && vram.pooled_bytes > 0 {
+        if vram.soft_limit_bytes > 0
+            && vram.pooled_bytes > 0
+            && vram.live_bytes.saturating_add(vram.pooled_bytes).saturating_add(class) > vram.soft_limit_bytes
+        {
             self.trim_pool_for_pressure(class, vram.soft_limit_bytes)?;
         }
-        let evicted = self.inner.pool.lock().expect("pool lock").prepare_miss(class, usage);
-        if evicted > 0 {
-            let mut b = self.inner.batch.lock().expect("batch lock");
+        if self.pool().prepare_miss(class, usage) > 0 {
+            let mut b = self.batch();
             self.sweep_binds(&mut b);
         }
         let buf = self.create_buf_oom_guarded("folo-gpu pooled", class, usage, false)?;
-        self.inner.pool.lock().expect("pool lock").commit_miss(&buf, class, usage);
-        let gpu_buf = GpuBuffer::new(buf, class, self.inner.pool.clone());
-        self.record_taken(gpu_buf.raw());
-        Ok(gpu_buf)
+        self.pool().commit_miss(&buf, class, usage);
+        Ok(self.wrap_pooled(buf, class))
     }
 
     /// Uploads `data` into a new pooled storage buffer.
@@ -470,14 +460,12 @@ impl GpuContext {
     }
 
     fn take_staging(&self, class: u64, label: &'static str) -> Result<(wgpu::Buffer, u64)> {
-        if let Some(why) = self.lost_reason() {
-            return Err(GpuError::DeviceLost(why));
-        }
+        self.check_lost()?;
         let pop = |free: &mut super::StagingFree| {
             free.bufs.iter().position(|b| b.size() == class).map(|i| free.bufs.swap_remove(i))
         };
         let (reused, try_poll, generation) = {
-            let mut free = self.inner.staging.lock().expect("staging lock");
+            let mut free = self.staging();
             let reused = pop(&mut free);
             let try_poll = reused.is_none() && free.in_flight > 0;
             (reused, try_poll, free.generation)
@@ -487,14 +475,14 @@ impl GpuContext {
             Some(b) => (Some(b), generation),
             None if try_poll => {
                 self.poll_checked(wgpu::PollType::Poll)?;
-                let mut free = self.inner.staging.lock().expect("staging lock");
+                let mut free = self.staging();
                 (pop(&mut free), free.generation)
             }
             None => (None, generation),
         };
         #[cfg(target_arch = "wasm32")]
         let _ = try_poll;
-        let (buf, generation) = match reused {
+        Ok(match reused {
             Some(b) => (b, generation),
             None => {
                 let b = self.create_buf_oom_guarded(
@@ -503,11 +491,9 @@ impl GpuContext {
                     wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
                     true,
                 )?;
-                let generation = self.inner.staging.lock().expect("staging lock").generation;
-                (b, generation)
+                (b, self.staging().generation)
             }
-        };
-        Ok((buf, generation))
+        })
     }
 
     pub(super) fn recycle_staging(&self, buf: wgpu::Buffer, generation: u64) {
@@ -543,16 +529,12 @@ impl GpuContext {
         taint: bool,
         fill: impl FnOnce(wgpu::BufferViewMut, u64) -> R,
     ) -> Result<(wgpu::Buffer, u64, u64, R)> {
-        let Some(size) = len
+        let limit = self.memory_limits().single_buffer_limit(kind);
+        let size = len
             .checked_next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
             .map(|s| s.max(wgpu::COPY_BUFFER_ALIGNMENT))
-        else {
-            return Err(GpuError::Limit(self.limit_diagnostic(len, kind)));
-        };
-        let limit = self.memory_limits().single_buffer_limit(kind);
-        if aligned_within_limit(size, limit).is_none() {
-            return Err(GpuError::Limit(self.limit_diagnostic(len, kind)));
-        }
+            .filter(|&s| aligned_within_limit(s, limit).is_some())
+            .ok_or_else(|| GpuError::Limit(self.limit_diagnostic(len, kind)))?;
         let class = aligned_within_limit(size, self.inner.caps.max_buffer_size).unwrap_or(size);
         if taint {
             self.record_taint("an upload");
@@ -566,9 +548,7 @@ impl GpuContext {
             .map_err(|e| self.or_lost(GpuError::Map(e.to_string())));
         buf.unmap();
         drop(access);
-        if let Some(why) = self.lost_reason() {
-            return Err(GpuError::DeviceLost(why));
-        }
+        self.check_lost()?;
         Ok((buf, size, generation, written?))
     }
 
@@ -614,9 +594,7 @@ impl GpuContext {
         let out = self.alloc(len4)?;
         let captured = self.copy_recorded(&buf, 0, out.raw(), 0, len4);
         self.flush();
-        if let Some(why) = self.lost_reason() {
-            return Err(GpuError::DeviceLost(why));
-        }
+        self.check_lost()?;
         if !captured {
             self.recycle_staging(buf, generation);
         }
@@ -626,9 +604,7 @@ impl GpuContext {
     /// Copies `staged` into a new pooled storage buffer in stream order (no submission, no wait).
     pub fn upload_staged(&self, staged: &Staged) -> Result<GpuBuffer> {
         self.record_taint("an upload");
-        if let Some(why) = self.lost_reason() {
-            return Err(GpuError::DeviceLost(why));
-        }
+        self.check_lost()?;
         let out = self.alloc(staged.len.max(1))?;
         let len = staged.len.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
         let buf = staged.buf.as_ref().expect("live Staged holds its buffer");

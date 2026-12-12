@@ -307,9 +307,7 @@ pub const DEFAULT_MAX_PRECOMPILE_THREADS: usize = 12;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn worker_count() -> usize {
-    std::env::var(ENV_PRECOMPILE_THREADS)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
+    super::env_parse::<usize>(ENV_PRECOMPILE_THREADS)
         .unwrap_or_else(|| {
             let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
             (cores / 2).min(DEFAULT_MAX_PRECOMPILE_THREADS)
