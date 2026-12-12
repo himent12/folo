@@ -29,6 +29,13 @@ pub(super) fn read_bounded_line<R: BufRead>(
 ) -> std::io::Result<Option<String>> {
     let too_long =
         || std::io::Error::new(ErrorKind::InvalidData, format!("stdout line exceeded {max_bytes} bytes"));
+    let finish = |buf: Vec<u8>| -> std::io::Result<Option<String>> {
+        if buf.len() > max_bytes {
+            Err(too_long())
+        } else {
+            String::from_utf8(buf).map(Some).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))
+        }
+    };
     let (mut buf, mut saw_any) = (Vec::new(), false);
     loop {
         let avail = match reader.fill_buf() {
@@ -37,14 +44,7 @@ pub(super) fn read_bounded_line<R: BufRead>(
             Err(e) => return Err(e),
         };
         if avail.is_empty() {
-            if !saw_any {
-                return Ok(None);
-            }
-            return if buf.len() > max_bytes {
-                Err(too_long())
-            } else {
-                String::from_utf8(buf).map(Some).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))
-            };
+            return if !saw_any { Ok(None) } else { finish(buf) };
         }
         saw_any = true;
         let nl = avail.iter().position(|&b| b == b'\n');
@@ -61,12 +61,7 @@ pub(super) fn read_bounded_line<R: BufRead>(
             if buf.last() == Some(&b'\r') {
                 buf.pop();
             }
-            if buf.len() > max_bytes {
-                return Err(too_long());
-            }
-            return String::from_utf8(buf)
-                .map(Some)
-                .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e));
+            return finish(buf);
         }
     }
 }

@@ -18,7 +18,7 @@ use crate::util::fnv1a;
 
 use super::job::{Job, Record, State, stem_key, unique_file_name};
 use super::validate::check_boxes;
-use super::{BULK_IMAGES, Labeler, MAX_IMAGES, Upload, folder_path, invalid, io_error, path_not_found};
+use super::{Labeler, MAX_IMAGES, Upload, folder_path, invalid, io_error, path_not_found};
 
 const NOT_IMAGE: &str = "not a JPEG, PNG, BMP or WebP file";
 const UNREADABLE_IMAGE: &str = "not a readable image";
@@ -322,13 +322,9 @@ impl Labeler {
                 );
                 return Err(e);
             }
-            if changed.len() > BULK_IMAGES {
-                job.emit(LabelEvent::Reload);
-            } else {
-                for (id, _, _) in &changed {
-                    job.emit(LabelEvent::Image(state.image(state.record(id)?)));
-                }
-            }
+            let imgs: Vec<_> =
+                changed.iter().map(|(id, _, _)| Ok(state.image(state.record(id)?))).collect::<Result<_>>()?;
+            job.emit_images(&imgs);
             job.emit_job(&state);
         }
         let to_review = state
@@ -350,18 +346,14 @@ impl Labeler {
             .iter()
             .position(|r| r.id == image_id)
             .ok_or_else(|| crate::error::Error::not_found("image", image_id))?;
-        state.check_editable(image_id)?;
-        let record = state.file.images[pos].clone();
-        let mut next = state.file.clone();
-        next.images.remove(pos);
-        if state.is_waiting(image_id)
-            && let Some(run) = next.run.as_mut()
-        {
-            run.total = run.total.saturating_sub(1);
-        }
-        job.save_file(&state, &next)?;
+        let (waiting, total) = (state.is_waiting(image_id), state.file.run.as_ref().map(|r| r.total));
         state.claim(image_id)?;
-        state.file.images.remove(pos);
+        let record = state.file.images.remove(pos);
+        if let Err(e) = job.save(&state) {
+            state.file.images.insert(pos, record);
+            restore_waiting(&mut state, total, waiting.then_some(image_id));
+            return Err(e);
+        }
         if record.external.is_none() {
             let _ = std::fs::remove_file(job.image_path(&record));
         }
@@ -535,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn parallel_folder_probe_preserves_order_and_room_semantics() {
+    fn parallel_folder_probe_and_delete_rollback() {
         let (dir, jpeg) = (TestDir::new("label-probe-order"), test_jpeg(128));
         let names = [
             "01-known.jpg",
@@ -547,8 +539,8 @@ mod tests {
             "07-known-after-full.jpg",
         ];
         for n in names {
-            std::fs::write(dir.join(n), if n.contains("bad") { b"not an image".as_slice() } else { &jpeg })
-                .unwrap();
+            let bytes = if n.contains("bad") { b"not an image".as_slice() } else { &jpeg };
+            std::fs::write(dir.join(n), bytes).unwrap();
         }
         let known = HashSet::from([
             dir.join("01-known.jpg"),
@@ -567,16 +559,13 @@ mod tests {
                 ("01-known.jpg", ALREADY_HAS_FILE),
                 ("02-bad.jpg", UNREADABLE_IMAGE),
                 ("04-known2.jpg", ALREADY_HAS_FILE),
-                ("07-known-after-full.jpg", ALREADY_HAS_FILE)
+                ("07-known-after-full.jpg", ALREADY_HAS_FILE),
             ]
         );
         assert_eq!(over, 1);
-    }
 
-    #[test]
-    fn delete_image_rolls_back_on_save_failure_and_succeeds_on_retry() {
-        let dir = TestDir::new("label-delete-save-fail");
-        let labeler = Labeler::open(dir.path());
+        let dir2 = TestDir::new("label-delete-save-fail");
+        let labeler = Labeler::open(dir2.path());
         let job_id = labeler
             .create(folo_api::CreateLabelJob {
                 name: "test".into(),
@@ -586,14 +575,13 @@ mod tests {
             })
             .unwrap()
             .id;
-        let uploads = [("a.jpg", 128), ("b.jpg", 64)]
-            .into_iter()
-            .map(|(n, v)| Upload { name: n.into(), bytes: test_jpeg(v) })
-            .collect();
+        let uploads = Vec::from(
+            [("a.jpg", 128), ("b.jpg", 64)].map(|(n, v)| Upload { name: n.into(), bytes: test_jpeg(v) }),
+        );
         let imgs = labeler.add_uploads(&job_id, uploads).unwrap().added;
         let (id_a, id_b) = (imgs[0].id.clone(), imgs[1].id.clone());
-        let upload_a = dir.join("label").join(&job_id).join("images").join(&imgs[0].file);
-        let job_json = dir.join("label").join(&job_id).join("job.json");
+        let jdir = dir2.join("label").join(&job_id);
+        let (upload_a, job_json) = (jdir.join("images").join(&imgs[0].file), jdir.join("job.json"));
         std::fs::remove_file(&job_json).unwrap();
         std::fs::create_dir(&job_json).unwrap();
 
@@ -627,15 +615,13 @@ mod tests {
         }
         std::fs::remove_dir(&job_json).unwrap();
         labeler.delete_image(&job_id, &id_a).unwrap();
-        {
-            let s = job.lock();
-            assert!(
-                s.file.images.len() == 1
-                    && s.file.images[0].id == id_b
-                    && !s.is_waiting(&id_a)
-                    && s.is_waiting(&id_b)
-            );
-            assert!(s.file.run.as_ref().unwrap().total == 1 && !upload_a.exists());
-        }
+        let s = job.lock();
+        assert!(
+            s.file.images.len() == 1
+                && s.file.images[0].id == id_b
+                && !s.is_waiting(&id_a)
+                && s.is_waiting(&id_b)
+        );
+        assert!(s.file.run.as_ref().unwrap().total == 1 && !upload_a.exists());
     }
 }

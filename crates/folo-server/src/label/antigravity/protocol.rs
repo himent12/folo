@@ -13,31 +13,13 @@ use crate::label::agent::{AgentError, AgentRequest, Failure, user_home};
 
 pub(super) const LABEL_AGENT_NAME: &str = "folo-labeler";
 pub(super) const LABEL_CLI_DIR: &str = "folo-label";
+pub(super) const NO_TOOLS_NOTE: &str = "Do not call any tools or read any files; every image is already attached inline. Reply with one JSON object and nothing else.";
 
 const LABEL_AGENT_MD: &str = "---\nname: folo-labeler\ndescription: FOLO single-turn image labeler with native tools and customizations disabled.\nmainAgent: true\nsubagent: false\ntools:\n  - send_message\ncommandExecutionPolicy: \"off\"\ninheritMcp: false\ninheritCustomizations: false\n---\nDo not call any tools or read any files; every image is already attached inline. Reply with one JSON object and nothing else.\n";
-const STRICT_SETTINGS_JSON: &str = r#"{
-  "agentMode": "",
-  "toolPermission": "strict",
-  "allowNonWorkspaceAccess": false,
-  "enableTerminalSandbox": true,
-  "permissions": {
-    "allow": [],
-    "ask": [],
-    "deny": [
-      "read_file(*)",
-      "write_file(*)",
-      "command(*)",
-      "unsandboxed(*)",
-      "read_url(*)",
-      "execute_url(*)",
-      "download_url(*)",
-      "mcp(*)"
-    ]
-  }
-}
-"#;
+const STRICT_SETTINGS_JSON: &str = r#"{"agentMode":"","toolPermission":"strict","allowNonWorkspaceAccess":false,"enableTerminalSandbox":true,"permissions":{"allow":[],"ask":[],"deny":["read_file(*)","write_file(*)","command(*)","unsandboxed(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}"#;
 const RESTRICTED_MODES: &[&str] =
     &["strict", "default", "request-review", "request_review", "ask", "read-only", "read_only", "plan"];
+const EFFORT_IDS: &[&str] = &["thought_level", "thinking_level", "effort"];
 const TOKEN_KEYS: [&[&str]; 5] = [
     &["inputTokens", "input_tokens"],
     &["cachedReadTokens", "cached_read_tokens", "cachedInputTokens", "cached_input_tokens"],
@@ -65,9 +47,10 @@ pub(super) fn resolve_executable(path: &Path) -> PathBuf {
     let has_dir = path.components().count() > 1
         || matches!(path.components().next(), Some(Component::CurDir | Component::ParentDir));
     if path.is_absolute() || !has_dir {
-        return path.to_path_buf();
+        path.to_path_buf()
+    } else {
+        abs_dir(path).unwrap_or_else(|_| path.to_path_buf())
     }
-    abs_dir(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 pub(super) fn abs_dir(path: &Path) -> std::io::Result<PathBuf> {
@@ -81,22 +64,23 @@ pub(super) fn abs_dir(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 pub(super) fn prepare_isolation(scratch: &Path, home: Option<&Path>) -> Result<Isolation, AgentError> {
-    let err = |what: &'static str| move |e: std::io::Error| AgentError::Unavailable(format!("{what}: {e}"));
-    let work_raw = scratch.join("work");
-    std::fs::create_dir_all(&work_raw).map_err(err("preparing Antigravity scratch workspace"))?;
-    let work = abs_dir(&work_raw).map_err(err("resolving Antigravity scratch workspace"))?;
-    let scratch_abs = abs_dir(scratch).map_err(err("resolving Antigravity scratch directory"))?;
-    let agent_dir = work.join(".agents/agents").join(LABEL_AGENT_NAME);
-    std::fs::create_dir_all(&agent_dir).map_err(err("preparing Antigravity restricted agent"))?;
-    std::fs::write(agent_dir.join("agent.md"), LABEL_AGENT_MD)
-        .map_err(err("writing Antigravity restricted agent"))?;
+    let iso = (|| -> std::io::Result<Isolation> {
+        let work_raw = scratch.join("work");
+        std::fs::create_dir_all(&work_raw)?;
+        let (work, scratch_abs) = (abs_dir(&work_raw)?, abs_dir(scratch)?);
+        let agent_dir = work.join(".agents/agents").join(LABEL_AGENT_NAME);
+        std::fs::create_dir_all(&agent_dir)?;
+        std::fs::write(agent_dir.join("agent.md"), LABEL_AGENT_MD)?;
+        Ok(Isolation { work, log_file: scratch_abs.join("agy-acp.log") })
+    })()
+    .map_err(|e| AgentError::Unavailable(format!("preparing Antigravity scratch isolation: {e}")))?;
     let home_dir = home.map(Path::to_path_buf).or_else(user_home).ok_or_else(|| {
         AgentError::Unavailable(
             "cannot establish isolated Antigravity permissions: user home directory is unset".into(),
         )
     })?;
     write_strict_settings(&home_dir)?;
-    Ok(Isolation { work, log_file: scratch_abs.join("agy-acp.log") })
+    Ok(iso)
 }
 
 fn write_strict_settings(home: &Path) -> Result<(), AgentError> {
@@ -107,9 +91,8 @@ fn write_strict_settings(home: &Path) -> Result<(), AgentError> {
     let path = dir.join("settings.json");
     if std::fs::read_to_string(&path).is_ok_and(|s| {
         s == STRICT_SETTINGS_JSON
-            || serde_json::from_str::<Value>(&s).is_ok_and(|v| {
-                v == serde_json::from_str::<Value>(STRICT_SETTINGS_JSON).expect("strict settings JSON")
-            })
+            || serde_json::from_str::<Value>(&s).ok()
+                == serde_json::from_str::<Value>(STRICT_SETTINGS_JSON).ok()
     }) {
         return Ok(());
     }
@@ -148,6 +131,14 @@ impl ConfigOption {
     }
 }
 
+pub(super) fn parse_pairs(arr: Option<&Value>, id_k: &str, name_k: &str) -> Vec<(String, String)> {
+    arr.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some((e[id_k].as_str()?.into(), e[name_k].as_str().or(e[id_k].as_str())?.into())))
+        .collect()
+}
+
 pub(super) fn parse_config_options(list: Option<&Value>) -> Vec<ConfigOption> {
     list.and_then(Value::as_array)
         .into_iter()
@@ -181,13 +172,13 @@ fn find_option<'a>(options: &'a [ConfigOption], cat: &str, ids: &[&str]) -> Opti
 
 pub(super) fn is_effort_option(o: &ConfigOption) -> bool {
     o.category.as_deref() == Some("thought_level")
-        || ["thought_level", "thinking_level", "effort"].iter().any(|id| o.id.eq_ignore_ascii_case(id))
+        || EFFORT_IDS.iter().any(|id| o.id.eq_ignore_ascii_case(id))
 }
 pub(super) fn find_model_option(o: &[ConfigOption]) -> Option<&ConfigOption> {
     find_option(o, "model", &["model"])
 }
 pub(super) fn find_effort_option(o: &[ConfigOption]) -> Option<&ConfigOption> {
-    find_option(o, "thought_level", &["thought_level", "thinking_level", "effort"])
+    find_option(o, "thought_level", EFFORT_IDS)
 }
 pub(super) fn find_mode_option(o: &[ConfigOption]) -> Option<&ConfigOption> {
     find_option(o, "mode", &["mode"])
@@ -222,25 +213,19 @@ pub(super) fn resolve_model_and_effort(
     let Some(raw) = requested_model.map(str::trim).filter(|m| !m.is_empty()) else {
         return (None, def.into());
     };
-    let values = model_opt.map_or(&[][..], |o| o.values.as_slice());
-    let split = split_effort_suffix(raw);
+    let (values, split) = (model_opt.map_or(&[][..], |o| o.values.as_slice()), split_effort_suffix(raw));
     let (m, e) = if !has_effort_opt
         && split.is_none()
-        && let Some((v, s)) = find_suffixed(values, raw, def)
+        && let Some(hit) = find_suffixed(values, raw, def)
     {
-        (v, s)
+        hit
     } else if let Some(exact) = match_option_value(values, raw) {
         (exact, split.map_or(def, |(_, s)| s))
     } else if let Some((base, suffix)) = split {
-        if let Some(m) = match_option_value(values, base) {
-            (m, suffix)
-        } else if let Some((v, s)) = find_suffixed(values, base, suffix) {
-            (v, s)
-        } else if values.is_empty() {
-            (base, suffix)
-        } else {
-            (raw, def)
-        }
+        match_option_value(values, base)
+            .map(|m| (m, suffix))
+            .or_else(|| find_suffixed(values, base, suffix))
+            .unwrap_or(if values.is_empty() { (base, suffix) } else { (raw, def) })
     } else {
         find_suffixed(values, raw, def).unwrap_or((raw, def))
     };
@@ -265,17 +250,6 @@ fn find_suffixed<'a>(
         }
     }
     fallback
-}
-
-pub(super) fn parse_legacy_models(models: &Value) -> Vec<(String, String)> {
-    models["availableModels"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|m| {
-            Some((m["modelId"].as_str()?.into(), m["name"].as_str().or(m["modelId"].as_str())?.into()))
-        })
-        .collect()
 }
 
 pub(super) fn suffix_matches_effort(suffix: &str, desired: &str) -> bool {
@@ -316,21 +290,21 @@ impl UsageTracker {
         self.tokens[..4].iter().any(Option::is_some) || self.cost_usd.is_some()
     }
 
-    pub(super) fn observe_usage_update(&mut self, update: &Value) {
-        self.observe_cost(&update["cost"]);
-        self.observe_obj(update);
-        if let Some(meta) = update.get("_meta") {
+    pub(super) fn observe_usage_update(&mut self, u: &Value) {
+        self.observe_cost(&u["cost"]);
+        self.observe_obj(u);
+        if let Some(meta) = u.get("_meta") {
             self.observe_obj(meta);
             self.observe_meta_usage(meta);
         }
     }
 
-    pub(super) fn observe_prompt_result(&mut self, result: &Value) {
-        if let Some(u) = result.get("usage") {
+    pub(super) fn observe_prompt_result(&mut self, res: &Value) {
+        if let Some(u) = res.get("usage") {
             self.observe_obj(u);
         }
-        self.observe_cost(&result["cost"]);
-        if let Some(meta) = result.get("_meta") {
+        self.observe_cost(&res["cost"]);
+        if let Some(meta) = res.get("_meta") {
             self.observe_meta_usage(meta);
             self.observe_cost(&meta["cost"]);
         }
@@ -457,10 +431,7 @@ pub(super) fn prompt_blocks(req: &AgentRequest<'_>, system_appended: bool) -> Ve
     let lead = if system_appended {
         req.prompt.to_string()
     } else {
-        format!(
-            "{}\n\nDo not call any tools or read any files; every image is already attached inline. Reply with one JSON object and nothing else.\n\n{}",
-            req.system, req.prompt
-        )
+        format!("{}\n\n{NO_TOOLS_NOTE}\n\n{}", req.system, req.prompt)
     };
     let mut blocks = Vec::with_capacity(1 + req.images.len() * 2);
     blocks.push(json!({ "type": "text", "text": lead }));

@@ -2,14 +2,15 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use folo_api::{LabelEffort, LabelEvent, LabelImageStatus, LabelOutcome, LabelSource, LabelUsage, LogLevel};
 
-use super::agent::{Agent, AgentRequest, BatchError, CALL_TIMEOUT, Event, ask, failure_hint};
-use super::dataset::{WriteError, read_verified_image};
+use super::agent::{Agent, AgentRequest};
+use super::ask::{BatchState, ScratchDir};
+use super::dataset::read_verified_image;
 use super::job::{Job, State};
 use super::prompt::{self, ImageSize, Labels};
 use crate::util::{rfc3339, unix_now};
@@ -58,8 +59,7 @@ struct Run<'a> {
     instructions: String,
     schema: serde_json::Value,
     queue: Mutex<VecDeque<(usize, Vec<String>)>>,
-    soft_failures: AtomicU32,
-    fatal: Mutex<Option<(String, Option<String>)>>,
+    batch: BatchState,
     unsaved: AtomicBool,
     noticed: Mutex<Vec<String>>,
 }
@@ -77,8 +77,7 @@ pub fn run(job: &Job, plan: &Plan) {
         classes,
         instructions,
         queue: Mutex::new(plan.batches.iter().cloned().enumerate().map(|(i, b)| (i + 1, b)).collect()),
-        soft_failures: AtomicU32::new(0),
-        fatal: Mutex::new(None),
+        batch: BatchState::new(plan.cancel.clone()),
         unsaved: AtomicBool::new(false),
         noticed: Mutex::new(Vec::new()),
     };
@@ -104,12 +103,8 @@ impl Run<'_> {
     fn agent_name(&self) -> &'static str {
         self.plan.agent.id().display_name()
     }
-    fn cancelled(&self) -> bool {
-        self.plan.cancel.load(Ordering::Relaxed)
-    }
-
     fn work(&self) {
-        while !self.cancelled() {
+        while !self.batch.cancelled() {
             let Some((n, ids)) = self.queue.lock().unwrap().pop_front() else { break };
             self.call(n, ids);
         }
@@ -126,11 +121,6 @@ impl Run<'_> {
         }
         let mut state = self.job.lock();
         self.job.log(&mut state, LogLevel::Warn, format!("{}: {notice}", self.agent_name()));
-    }
-
-    fn fail(&self, why: String, hint: Option<String>) {
-        self.fatal.lock().unwrap().get_or_insert((why, hint));
-        self.plan.cancel.store(true, Ordering::Relaxed);
     }
 
     fn call(&self, n: usize, ids: Vec<String>) {
@@ -172,11 +162,17 @@ impl Run<'_> {
 
     fn ask(&self, n: usize, batch: &Batch, usage: &mut LabelUsage) -> Vec<(String, Outcome)> {
         let untouched = || batch.ids.iter().map(|id| (id.clone(), Outcome::Untouched)).collect();
-        let failed =
-            |why: &str| batch.ids.iter().map(|id| (id.clone(), Outcome::Failed(why.into()))).collect();
-        let scratch = self.job.dir.join("tmp").join(format!("call-{n}"));
-        if let Err(e) = std::fs::create_dir_all(&scratch) {
-            self.fail(format!("creating {}: {e}", scratch.display()), None);
+        let scratch = match ScratchDir::create(self.job.dir.join("tmp").join(format!("call-{n}"))) {
+            Ok(s) => s,
+            Err(e) => {
+                self.batch.fail(
+                    format!("creating {}: {e}", self.job.dir.join("tmp").join(format!("call-{n}")).display()),
+                    None,
+                );
+                return untouched();
+            }
+        };
+        if self.batch.cancelled() {
             return untouched();
         }
         let sent: Vec<(u32, u32)> = batch.sizes.iter().map(|s| s.sent).collect();
@@ -189,80 +185,35 @@ impl Run<'_> {
             model: self.plan.model.as_deref(),
             effort: self.plan.effort,
             fast: self.plan.fast,
-            scratch: &scratch,
+            scratch: &scratch.0,
             cancel: &self.plan.cancel,
         };
-        if self.cancelled() {
-            let _ = std::fs::remove_dir_all(&scratch);
-            return untouched();
-        }
-        let on = |event: Event<'_>| match event {
-            Event::Unreadable(why) => self.soft_failure(why, self.plan.agent.hint(why)),
-            Event::Again { why, wait } => {
-                let again = wait.map_or_else(
-                    || "asking once more".into(),
-                    |w| format!("asking again in {} s", w.as_secs()),
-                );
-                self.job.log(&mut self.job.lock(), LogLevel::Warn, format!("call {n}: {why}; {again}"));
-            }
-        };
-        let answer = ask(
+        let answer = self.batch.ask_batch(
             &*self.plan.agent,
             &request,
             self.plan.backoff,
             usage,
             |t| prompt::parse_reply(t, &self.classes, &batch.sizes),
-            on,
+            |why, wait| {
+                let again = wait.map_or_else(
+                    || "asking once more".into(),
+                    |w| format!("asking again in {} s", w.as_secs()),
+                );
+                self.job.log(&mut self.job.lock(), LogLevel::Warn, format!("call {n}: {why}; {again}"));
+            },
         );
         self.notice();
-        let outcomes = match answer {
-            Ok(labels) => {
-                self.soft_failures.store(0, Ordering::Relaxed);
-                batch
-                    .ids
-                    .iter()
-                    .zip(labels)
-                    .map(|(id, l)| {
-                        (id.clone(), prompt::image_answer(l).map_or_else(Outcome::Failed, Outcome::Labeled))
-                    })
-                    .collect()
-            }
-            Err(BatchError::Cancelled) => untouched(),
-            Err(BatchError::Unreadable(why)) => failed(&why),
-            Err(BatchError::Timeout | BatchError::Transient(_)) => {
-                let (why, hint) = match answer.unwrap_err() {
-                    BatchError::Timeout => {
-                        let w = format!(
-                            "{} did not answer within {} s",
-                            self.agent_name(),
-                            CALL_TIMEOUT.as_secs()
-                        );
-                        let h = self.plan.agent.hint(&w);
-                        (w, h)
-                    }
-                    BatchError::Transient(f) => (f.shown(), failure_hint(&*self.plan.agent, &f)),
-                    _ => unreachable!(),
-                };
-                self.soft_failure(&why, hint);
-                failed(&why)
-            }
-            Err(BatchError::Failed(f)) => {
-                self.fail(f.shown(), failure_hint(&*self.plan.agent, &f));
-                untouched()
-            }
-            Err(BatchError::Unavailable(why)) => {
-                let hint = self.plan.agent.hint(&why);
-                self.fail(why, hint);
-                untouched()
-            }
-        };
-        let _ = std::fs::remove_dir_all(&scratch);
-        outcomes
-    }
-
-    fn soft_failure(&self, why: &str, hint: Option<String>) {
-        if self.soft_failures.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_SOFT_FAILURES {
-            self.fail(format!("{MAX_SOFT_FAILURES} calls in a row failed; the last one: {why}"), hint);
+        match answer {
+            Some(Ok(labels)) => batch
+                .ids
+                .iter()
+                .zip(labels)
+                .map(|(id, l)| {
+                    (id.clone(), prompt::image_answer(l).map_or_else(Outcome::Failed, Outcome::Labeled))
+                })
+                .collect(),
+            Some(Err(why)) => batch.ids.iter().map(|id| (id.clone(), Outcome::Failed(why.clone()))).collect(),
+            None => untouched(),
         }
     }
 
@@ -339,13 +290,13 @@ impl Run<'_> {
     }
 
     fn finish(&self) {
-        let fatal = self.fatal.lock().unwrap().take();
+        let fatal = self.batch.take_fatal();
         let _ = std::fs::remove_dir_all(self.job.dir.join("tmp"));
         let mut state = self.job.lock();
         let (error, hint) = fatal.map_or((None, None), |(w, h)| (Some(w), h));
         let outcome = match &error {
             Some(_) => LabelOutcome::Failed,
-            None if self.cancelled() => LabelOutcome::Stopped,
+            None if self.batch.cancelled() => LabelOutcome::Stopped,
             None => LabelOutcome::Completed,
         };
         if let Some((level, msg)) = close_run(&mut state, outcome, error, hint, Some(self.agent_name())) {
@@ -448,27 +399,9 @@ fn agent_jpeg_verified(
     expected_sha256: Option<&str>,
 ) -> Result<AgentImage, String> {
     folo_data::guard::check(path).map_err(|e| e.to_string())?;
-    let (_, decoded) =
-        read_verified_image(path, "", expected_size, expected_sha256).map_err(|e| match e {
-            WriteError::Missing(p) => {
-                format!("{}: {}", p.display(), std::io::Error::from(std::io::ErrorKind::NotFound))
-            }
-            WriteError::Io(e) => format!("{}: {e}", path.display()),
-            WriteError::Unreadable { path, reason, .. } => format!("{}: {reason}", path.display()),
-            WriteError::DimensionsChanged { path, expected, actual, .. } => {
-                format!(
-                    "{} changed size on disk: expected {}x{}, found {}x{}",
-                    path.display(),
-                    expected.0,
-                    expected.1,
-                    actual.0,
-                    actual.1
-                )
-            }
-            WriteError::ContentChanged { path, .. } => {
-                format!("{} changed on disk since it was added to the job", path.display())
-            }
-        })?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let (_, _, decoded) =
+        read_verified_image(path, name, expected_size, expected_sha256, false).map_err(|e| e.to_string())?;
     agent_jpeg_of(decoded, side)
 }
 

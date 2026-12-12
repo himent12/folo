@@ -4,7 +4,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use axum::http::StatusCode;
 use folo_api::{
     Bench, BenchDesign, BenchImage, BenchImagePage, BenchPlan, BenchSource, CreateBench, DesignBench, Split,
     UpdateBench,
@@ -13,6 +12,7 @@ use folo_bench::{Condition, GeneratedSourceSpec, conditions};
 use rayon::prelude::*;
 
 use crate::error::{Error, Result};
+use crate::label::dataset::{hex_digest, read_verified_image, sha256_bytes};
 use crate::label::job::unique_file_name;
 use crate::label::{check_name, check_text};
 use crate::store::{ImageData, Store};
@@ -24,7 +24,7 @@ use super::state::{
 };
 use super::{
     Benches, DEFAULT_IMAGES, MAX_CLASSES, MAX_DESCRIPTION_CHARS, MAX_IMAGES, MAX_SEED, bad_query, design,
-    images, invalid, io_error, sha256, source, state,
+    images, invalid, io_error, source, state,
 };
 
 /// Synthetic `dataset_id` persisted in `BenchSource::Dataset` for generated-scene benchmarks.
@@ -197,7 +197,7 @@ impl Benches {
                 let list = self.benches.read().unwrap();
                 let taken = |id: &str| list.iter().any(|b| b.id == id) || self.root.join(id).exists();
                 let mut bytes = [0u8; 6];
-                match getrandom::fill(&mut bytes).map(|()| format!("bn_{}", state::hex(&bytes))) {
+                match getrandom::fill(&mut bytes).map(|()| format!("bn_{}", hex_digest(&bytes))) {
                     Ok(id) if !taken(&id) => id,
                     _ => unique_id("bn", fnv1a(name.as_bytes()) ^ unix_now().to_bits(), taken),
                 }
@@ -346,7 +346,7 @@ fn write_generated_images(
                     width: im.width,
                     height: im.height,
                     bytes: im.jpeg.len() as u64,
-                    sha256: sha256(&im.jpeg),
+                    sha256: sha256_bytes(&im.jpeg),
                     boxes,
                 })
             })
@@ -363,47 +363,9 @@ fn copy_source_image(
     file: &str,
     classes: usize,
 ) -> Result<ImageRecord> {
-    let disp = im.path.display();
-    let bytes = std::fs::read(&im.path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            let msg = format!("image '{}' ({disp}) is no longer on disk", im.file);
-            Error::new(StatusCode::NOT_FOUND, "image_not_found", msg)
-                .hint("restore the missing image file, or remove it from the source")
-        } else {
-            io_error("reading", &im.path, e)
-        }
-    })?;
-    let digest = sha256(&bytes);
-    let dec_err = |r: String| {
-        let msg = format!("image '{}' ({disp}) cannot be decoded: {r}", im.file);
-        Error::new(StatusCode::UNPROCESSABLE_ENTITY, "image_decode_failed", msg)
-            .hint("restore the original image file, or remove the corrupt image from the source")
-    };
-    if folo_data::jpeg_truncated(&bytes) {
-        return Err(dec_err("truncated JPEG (missing end-of-image marker)".into()));
-    }
-    let decoded = folo_data::decode(&bytes).map_err(|e| {
-        dec_err(match e {
-            folo_data::DataError::Image { message, .. } => message,
-            o => o.to_string(),
-        })
-    })?;
-    if (decoded.width, decoded.height) != (im.width, im.height) {
-        let msg = format!(
-            "image '{}' ({disp}) changed size on disk: expected {}x{}, found {}x{}",
-            im.file, im.width, im.height, decoded.width, decoded.height
-        );
-        let hint =
-            "restore the original image, or remove it from the source, add the new image and label it again";
-        return Err(source::empty(msg, hint));
-    }
-    if im.sha256.as_deref().is_some_and(|exp| digest != exp) {
-        let msg =
-            format!("labeled image '{}' ({disp}) changed on disk since it was added to the job", im.file);
-        let hint =
-            "restore the original image, or remove it from the job, add the new image and label it again";
-        return Err(source::empty(msg, hint));
-    }
+    let (bytes, digest, _) =
+        read_verified_image(&im.path, &im.file, (im.width, im.height), im.sha256.as_deref(), true)
+            .map_err(|e| e.into_api_error(false, "reading", &im.path))?;
     let to = images_dir.join(file);
     std::fs::write(&to, &bytes).map_err(|e| io_error("writing", &to, e))?;
     Ok(ImageRecord {

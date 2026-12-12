@@ -4,9 +4,11 @@ use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use axum::http::StatusCode;
 use folo_api::BBox;
 use sha2::{Digest, Sha256};
 
+use crate::error::Error;
 use crate::util::Rng;
 
 /// The provenance line of a dataset made from a labeling job.
@@ -18,15 +20,14 @@ pub(crate) fn sha256_bytes(bytes: &[u8]) -> String {
 
 pub(crate) fn sha256_file(path: &Path) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 8192];
+    let (mut hasher, mut buf) = (Sha256::new(), [0u8; 8192]);
     while let n @ 1.. = file.read(&mut buf)? {
         hasher.update(&buf[..n]);
     }
     Ok(hex_digest(&hasher.finalize()))
 }
 
-fn hex_digest(bytes: &[u8]) -> String {
+pub(crate) fn hex_digest(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
         let _ = write!(s, "{b:02x}");
@@ -37,7 +38,7 @@ fn hex_digest(bytes: &[u8]) -> String {
 /// Why writing a labeling job's dataset failed.
 #[derive(Debug)]
 pub enum WriteError {
-    Missing(PathBuf),
+    Missing { file: String, path: PathBuf },
     Unreadable { file: String, path: PathBuf, reason: String },
     DimensionsChanged { file: String, path: PathBuf, expected: (u32, u32), actual: (u32, u32) },
     ContentChanged { file: String, path: PathBuf },
@@ -53,7 +54,9 @@ impl From<std::io::Error> for WriteError {
 impl std::fmt::Display for WriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            WriteError::Missing(p) => write!(f, "{} is no longer on disk", p.display()),
+            WriteError::Missing { file, path } => {
+                write!(f, "'{file}' ({}) is no longer on disk", path.display())
+            }
             WriteError::Unreadable { file, path, reason } => {
                 write!(f, "'{file}' ({}) cannot be decoded: {reason}", path.display())
             }
@@ -74,17 +77,52 @@ impl std::fmt::Display for WriteError {
     }
 }
 
+impl WriteError {
+    /// Maps a verification/write failure to its HTTP API error for label export (`for_job = true`) or bench snapshotting.
+    pub(crate) fn into_api_error(self, for_job: bool, io_what: &str, io_path: &Path) -> Error {
+        let (kind, src) = if for_job { ("labeled image", "the job") } else { ("image", "the source") };
+        let changed_hint = format!(
+            "restore the original image, or remove it from {src}, add the new image and label it again"
+        );
+        match self {
+            WriteError::Missing { path, .. } if for_job => super::export::missing_image_error(1, &path),
+            e @ WriteError::Missing { .. } => {
+                Error::new(StatusCode::NOT_FOUND, "image_not_found", format!("{kind} {e}"))
+                    .hint("restore the missing image file, or remove it from the source")
+            }
+            e @ WriteError::Unreadable { .. } => {
+                Error::new(StatusCode::UNPROCESSABLE_ENTITY, "image_decode_failed", format!("{kind} {e}"))
+                    .hint(format!("restore the original image file, or remove the corrupt image from {src}"))
+            }
+            e @ WriteError::DimensionsChanged { .. } => {
+                Error::new(StatusCode::BAD_REQUEST, "invalid_dataset", format!("{kind} {e}"))
+                    .hint(changed_hint)
+            }
+            e @ WriteError::ContentChanged { .. } => Error::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_dataset",
+                format!("labeled image {e} to the job"),
+            )
+            .hint(
+                "restore the original image, or remove it from the job, add the new image and label it again",
+            ),
+            WriteError::Io(e) => Error::internal(format!("{io_what} {}: {e}", io_path.display())),
+        }
+    }
+}
+
 /// Reads `path` once, verifies it is not a truncated JPEG, decodes it, and checks its dimensions and optional
-/// SHA-256 digest. Shared by dataset export and labeling runs.
-pub(super) fn read_verified_image(
+/// SHA-256 digest. Returns `(bytes, sha256_or_empty, decoded)`.
+pub(crate) fn read_verified_image(
     path: &Path,
     file: &str,
     expected_size: (u32, u32),
     expected_sha256: Option<&str>,
-) -> std::result::Result<(Vec<u8>, folo_data::Image), WriteError> {
+    need_hash: bool,
+) -> std::result::Result<(Vec<u8>, String, folo_data::Image), WriteError> {
     let bytes = std::fs::read(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            WriteError::Missing(path.to_path_buf())
+            WriteError::Missing { file: file.into(), path: path.to_path_buf() }
         } else {
             WriteError::Io(e)
         }
@@ -111,10 +149,11 @@ pub(super) fn read_verified_image(
             actual: (decoded.width, decoded.height),
         });
     }
-    if expected_sha256.is_some_and(|expected| sha256_bytes(&bytes) != expected) {
+    let digest = if need_hash || expected_sha256.is_some() { sha256_bytes(&bytes) } else { String::new() };
+    if expected_sha256.is_some_and(|expected| digest != expected) {
         return Err(WriteError::ContentChanged { file: file.into(), path: path.to_path_buf() });
     }
-    Ok((bytes, decoded))
+    Ok((bytes, digest, decoded))
 }
 
 /// A labeled image to write.
@@ -156,11 +195,12 @@ pub fn write(
         std::fs::create_dir_all(&labels)?;
         for &i in part {
             let item = &items[i];
-            let (bytes, _) = read_verified_image(
+            let (bytes, _, _) = read_verified_image(
                 &item.source,
                 &item.file,
                 (item.width, item.height),
                 item.sha256.as_deref(),
+                false,
             )?;
             std::fs::write(images.join(&item.file), &bytes)?;
             let stem = Path::new(&item.file).file_stem().unwrap_or_default().to_string_lossy();

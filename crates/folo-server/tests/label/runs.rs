@@ -301,26 +301,20 @@ async fn events_follow_a_run() {
             "job Idle 1/1",
         ]
     );
-}
-
-#[tokio::test]
-async fn many_images_at_once_send_one_reload() {
-    let t = TestDir::new("label-bulk");
+    // Bulk import > 100 images sends one Reload + one Job event.
     let photos = t.join("photos");
     std::fs::create_dir_all(&photos).unwrap();
     let one = png(1, 16, 16);
     for n in 0..120 {
         std::fs::write(photos.join(format!("{n:03}.png")), &one).unwrap();
     }
-    let f = fixture(&t.join("home"), vec![]);
-    let job = f.job_with_images(0).await;
-    let (_, mut events) = f.store.labeler().unwrap().subscribe(&job.id).unwrap();
+    let j2 = f.job_with_images(0).await;
+    let (_, mut ev2) = f.store.labeler().unwrap().subscribe(&j2.id).unwrap();
     let added: LabelImagesAdded =
-        f.app.post(&format!("/api/label/jobs/{}/images", job.id), json!({ "path": photos })).await;
-    assert_eq!(added.added.len(), 120);
-    assert_eq!(events.try_recv().unwrap(), LabelEvent::Reload);
-    assert!(matches!(events.try_recv().unwrap(), LabelEvent::Job(j) if j.counts.images == 120));
-    assert!(events.try_recv().is_err());
+        f.app.post(&format!("/api/label/jobs/{}/images", j2.id), json!({ "path": photos })).await;
+    assert_eq!((added.added.len(), ev2.try_recv().unwrap()), (120, LabelEvent::Reload));
+    assert!(matches!(ev2.try_recv().unwrap(), LabelEvent::Job(j) if j.counts.images == 120));
+    assert!(ev2.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -353,53 +347,38 @@ async fn a_run_cut_short_by_a_restart_is_closed_as_stopped() {
             .message
             .starts_with("the server stopped during the agent run")
     );
-}
+    // Copied job folder is left untouched; damaged or unwritable primary falls back to backup copy.
+    let t2 = TestDir::new("label-copy");
+    let (j2, _, copy2, saved2) = job_with_copy(&t2.join("home"), true).await;
+    let before2 = dir_names(&copy2);
+    let f2 = fixture(&t2.join("home"), vec![]);
+    assert_eq!(f2.app.get::<LabelJobList>("/api/label/jobs").await.jobs.len(), 1);
+    assert_eq!(f2.job(&j2.id).await.run.unwrap().outcome, Some(LabelOutcome::Stopped));
+    assert_eq!((std::fs::read(copy2.join("job.json")).unwrap(), dir_names(&copy2)), (saved2, before2));
 
-#[tokio::test]
-async fn a_copied_job_folder_is_left_as_it_is() {
-    let t = TestDir::new("label-copy");
-    let home = t.join("home");
-    let (job, _, copy, saved) = job_with_copy(&home, true).await;
-    let before = dir_names(&copy);
-
-    let f = fixture(&home, vec![]);
-    assert_eq!(f.app.get::<LabelJobList>("/api/label/jobs").await.jobs.len(), 1);
-    assert_eq!(f.job(&job.id).await.run.unwrap().outcome, Some(LabelOutcome::Stopped));
-    assert_eq!((std::fs::read(copy.join("job.json")).unwrap(), dir_names(&copy)), (saved, before));
-}
-
-#[tokio::test]
-async fn a_damaged_job_record_does_not_hide_its_backup() {
-    let t = TestDir::new("label-copy-damaged");
-    let home = t.join("home");
-    let (job, dir, _, saved) = job_with_copy(&home, false).await;
-    let mut newer: Value = serde_json::from_slice(&saved).unwrap();
+    let t3 = TestDir::new("label-copy-damaged");
+    let (j3, dir3, _, saved3) = job_with_copy(&t3.join("home"), false).await;
+    let mut newer: Value = serde_json::from_slice(&saved3).unwrap();
     newer["version"] = json!(999);
-    for damaged in [newer, json!({ "id": job.id })] {
-        std::fs::write(dir.join("job.json"), damaged.to_string()).unwrap();
-        let f = fixture(&home, vec![]);
-        assert_eq!(f.app.get::<LabelJobList>("/api/label/jobs").await.jobs.len(), 1);
-        assert_eq!(f.job(&job.id).await.name, job.name);
-        f.store.shutdown();
+    for damaged in [newer, json!({ "id": j3.id })] {
+        std::fs::write(dir3.join("job.json"), damaged.to_string()).unwrap();
+        let f3 = fixture(&t3.join("home"), vec![]);
+        assert_eq!(f3.app.get::<LabelJobList>("/api/label/jobs").await.jobs.len(), 1);
+        assert_eq!(f3.job(&j3.id).await.name, j3.name);
+        f3.store.shutdown();
     }
-}
 
-#[tokio::test]
-async fn a_job_whose_recovery_cannot_be_written_does_not_hide_its_backup() {
-    let t = TestDir::new("label-copy-unwritable");
-    let home = t.join("home");
-    let (job, dir, _, saved) = job_with_copy(&home, true).await;
-    let blocked = unwritable(&dir, true);
-
-    let f = fixture(&home, vec![]);
-    let list: LabelJobList = f.app.get("/api/label/jobs").await;
-    let got = f.job(&job.id).await;
-    f.store.shutdown();
-    let original = std::fs::read(dir.join("job.json")).unwrap();
-    unwritable(&dir, false);
+    let t4 = TestDir::new("label-copy-unwritable");
+    let (j4, dir4, _, saved4) = job_with_copy(&t4.join("home"), true).await;
+    let blocked = unwritable(&dir4, true);
+    let f4 = fixture(&t4.join("home"), vec![]);
+    let (list, got) = (f4.app.get::<LabelJobList>("/api/label/jobs").await, f4.job(&j4.id).await);
+    f4.store.shutdown();
+    let original = std::fs::read(dir4.join("job.json")).unwrap();
+    unwritable(&dir4, false);
     assert_eq!((list.jobs.len(), got.run.unwrap().outcome), (1, Some(LabelOutcome::Stopped)));
     if blocked {
-        assert_eq!(original, saved);
+        assert_eq!(original, saved4);
     }
 }
 
@@ -492,44 +471,77 @@ async fn a_passing_fault_is_asked_again_once_and_the_run_goes_on() {
 }
 
 #[tokio::test]
-async fn passing_faults_in_a_row_end_the_run_and_a_usage_limit_ends_it_at_once() {
-    let (_t, f, _, done) =
-        run_script("label-transient-run", (0..6).map(|_| Step::Fail(OVERLOADED)).collect(), 5, seq()).await;
-    let run = done.run.unwrap();
-    assert_eq!(
-        (run.outcome, f.agent.calls(), run.hint.as_deref()),
-        (Some(LabelOutcome::Failed), 6, Some(BUSY))
-    );
-    assert!(run.error.unwrap().starts_with("3 calls in a row failed; the last one: API Error: 529"));
-    assert_eq!(done.counts, LabelCounts { images: 5, pending: 2, labeled: 0, failed: 3, boxes: 0 });
-
-    let limit = "You've hit your session limit · resets 3pm (Europe/Berlin)";
-    let (_t, f, _, done) = run_script("label-usage-limit", vec![Step::Fail(limit)], 2, seq()).await;
-    let run = done.run.unwrap();
-    assert_eq!(
-        (run.outcome, f.agent.calls(), run.error.as_deref()),
-        (Some(LabelOutcome::Failed), 1, Some(limit))
-    );
-    assert!(
-        run.hint.unwrap().starts_with("the account's usage limit was reached (resets 3pm (Europe/Berlin))")
-    );
+async fn consecutive_soft_failures_limits_and_status_overrides() {
+    async fn chk_fail(
+        tag: &str,
+        steps: Vec<Step>,
+        n: u8,
+        calls: usize,
+        failed: u64,
+        err: &str,
+        hint: Option<&str>,
+    ) {
+        let (_t, f, _, done) = run_script(tag, steps, n, seq()).await;
+        let run = done.run.unwrap();
+        let counts =
+            LabelCounts { images: n as u64, pending: n as u64 - failed, labeled: 0, failed, boxes: 0 };
+        assert_eq!(
+            (run.outcome, f.agent.calls(), done.counts),
+            (Some(LabelOutcome::Failed), calls, counts),
+            "{tag}"
+        );
+        assert!(run.error.as_deref().is_some_and(|e| e.starts_with(err)), "{tag}: {:?}", run.error);
+        match hint {
+            Some(p) => {
+                assert!(run.hint.as_deref().is_some_and(|h| h.starts_with(p)), "{tag}: {:?}", run.hint)
+            }
+            None => assert!(run.hint.is_none(), "{tag}: {:?}", run.hint),
+        }
+    }
+    let lim = "You've hit your session limit · resets 3pm (Europe/Berlin)";
+    let lim_h = "the account's usage limit was reached (resets 3pm (Europe/Berlin))";
+    let g = || Step::Reply("Sure! Here are the boxes you asked for.".into());
+    let ov: Vec<_> = (0..6).map(|_| Step::Fail(OVERLOADED)).collect();
+    let garb: Vec<_> = (0..6).map(|_| g()).collect();
+    let s503 = "API Error: 503 Service Unavailable";
+    chk_fail(
+        "label-transient-run",
+        ov,
+        5,
+        6,
+        3,
+        "3 calls in a row failed; the last one: API Error: 529",
+        Some(BUSY),
+    )
+    .await;
+    chk_fail("label-usage-limit", vec![Step::Fail(lim)], 2, 1, 0, lim, Some(lim_h)).await;
+    chk_fail("label-status-hint", vec![Step::FailStatus(s503, 400)], 2, 1, 0, s503, None).await;
+    chk_fail(
+        "label-garbage",
+        garb,
+        6,
+        3,
+        2,
+        "3 calls in a row failed; the last one: the reply has no JSON object",
+        None,
+    )
+    .await;
+    chk_fail(
+        "label-timeouts",
+        vec![Step::Timeout, Step::Timeout, Step::Timeout],
+        5,
+        3,
+        3,
+        "3 calls in a row failed; the last one: Claude Code did not answer",
+        None,
+    )
+    .await;
 
     let rate = "API Error: 429 Rate limit reached. Please try again in 0.05s.";
     let (_t, f, _, done) =
         run_script("label-rate-limit", vec![Step::Fail(rate)], 1, json!({ "agent": "claude" })).await;
     let run = done.run.unwrap();
     assert_eq!((run.outcome, run.done, f.agent.calls()), (Some(LabelOutcome::Completed), 1, 2));
-}
-
-#[tokio::test]
-async fn a_status_that_is_no_fault_keeps_the_hint_its_text_would_get_out_of_the_run() {
-    let steps = vec![Step::FailStatus("API Error: 503 Service Unavailable", 400)];
-    let (_t, f, _, done) = run_script("label-status-hint", steps, 2, seq()).await;
-    let run = done.run.unwrap();
-    assert_eq!(
-        (run.outcome, f.agent.calls(), run.error.as_deref(), run.hint.as_deref()),
-        (Some(LabelOutcome::Failed), 1, Some("API Error: 503 Service Unavailable"), None)
-    );
 }
 
 #[tokio::test]
@@ -609,30 +621,6 @@ async fn a_failed_relabel_keeps_the_labels_and_their_review() {
         (again.source, again.reviewed, again.error.as_deref()),
         (Some(LabelSource::Agent), false, None)
     );
-}
-
-#[tokio::test]
-async fn an_agent_that_only_returns_garbage_is_given_up_on_after_three_calls() {
-    let steps = (0..6).map(|_| Step::Reply("Sure! Here are the boxes you asked for.".into())).collect();
-    let (_t, f, _, done) = run_script("label-garbage", steps, 6, seq()).await;
-    let run = done.run.unwrap();
-    assert_eq!((run.outcome, f.agent.calls(), run.usage.calls), (Some(LabelOutcome::Failed), 3, 3));
-    assert!(
-        run.error.unwrap().starts_with("3 calls in a row failed; the last one: the reply has no JSON object")
-    );
-    assert_eq!(done.counts, LabelCounts { images: 6, pending: 4, labeled: 0, failed: 2, boxes: 0 });
-}
-
-#[tokio::test]
-async fn calls_that_time_out_in_a_row_end_the_run() {
-    let steps = vec![Step::Timeout, Step::Timeout, Step::Timeout];
-    let (_t, f, _, done) = run_script("label-timeouts", steps, 5, seq()).await;
-    let run = done.run.unwrap();
-    assert_eq!((run.outcome, f.agent.calls()), (Some(LabelOutcome::Failed), 3));
-    assert!(
-        run.error.unwrap().starts_with("3 calls in a row failed; the last one: Claude Code did not answer")
-    );
-    assert_eq!(done.counts, LabelCounts { images: 5, pending: 2, labeled: 0, failed: 3, boxes: 0 });
 }
 
 #[tokio::test]

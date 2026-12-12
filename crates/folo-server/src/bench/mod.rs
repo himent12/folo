@@ -23,7 +23,6 @@ use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use folo_api::{Bench, BenchCatalog, BenchEvent, BenchLoop, BenchLoopStatus, BenchRemoved, StartBenchLoop};
-use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
 pub use benchmarks::{CreateGeneratedBench, GENERATED_SOURCE_ID, check_create};
@@ -36,6 +35,7 @@ pub use folo_bench::{
 pub use model::InferenceGuard;
 
 use crate::error::{Error, Result};
+pub(super) use crate::label::{invalid, io_error};
 use crate::store::{SseFrame, Store};
 use crate::util::{parse_rfc3339_millis, rfc3339, unix_now};
 use entries::{add_entry, enqueue_model, status_name, stop_entry_in};
@@ -57,17 +57,8 @@ pub const AGENT_IMAGES: u32 = 48;
 /// Largest seed (`2^53 - 1`, exact JS integer limit).
 pub const MAX_SEED: u64 = (1 << 53) - 1;
 
-fn invalid(message: impl Into<String>) -> Error {
-    Error::new(StatusCode::BAD_REQUEST, "invalid_body", message)
-}
 fn bad_query(message: impl Into<String>) -> Error {
     Error::new(StatusCode::BAD_REQUEST, "invalid_query", message)
-}
-fn io_error(what: &str, path: &Path, e: std::io::Error) -> Error {
-    Error::internal(format!("{what} {}: {e}", path.display()))
-}
-fn sha256(bytes: &[u8]) -> String {
-    state::hex(&Sha256::digest(bytes))
 }
 
 /// The benchmarks of a data dir, their entries and loops.
@@ -331,17 +322,8 @@ mod tests {
     use folo_test_support::TestDir;
 
     #[test]
-    fn bench_sweeper_shuts_down_promptly() {
+    fn sweeper_shutdown_and_enqueue_after_shutdown() {
         let dir = TestDir::new("bench-sweeper-shutdown");
-        let benches = Benches::open(dir.path(), None);
-        let t0 = Instant::now();
-        benches.shutdown();
-        assert!(t0.elapsed() < Duration::from_secs(2) && benches.worker.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn enqueue_model_during_or_after_shutdown_finalizes_entry_instead_of_leaving_it_queued() {
-        let dir = TestDir::new("bench-enqueue-after-shutdown");
         let benches = Benches::open(dir.path(), None);
         let bdir = dir.join("bn_1");
         std::fs::create_dir_all(bdir.join("entries")).unwrap();
@@ -354,7 +336,10 @@ mod tests {
             deleted: false,
         };
         let slot = Arc::new(Slot::new(bdir.clone(), st));
+        let t0 = Instant::now();
         benches.shutdown();
+        assert!(t0.elapsed() < Duration::from_secs(2) && benches.worker.lock().unwrap().is_empty());
+
         let contestant = folo_api::BenchContestant::Model {
             model_id: "m_1".into(),
             arch: "folo-n".into(),
@@ -369,8 +354,8 @@ mod tests {
         };
         let entry = enqueue_model(&benches.engine, &slot, resolved, None, None, false, None).unwrap();
         assert!(entry.status == BenchEntryStatus::Failed && benches.engine.drain().is_empty());
-        let path = bdir.join("entries").join(format!("{}.json", entry.id));
-        let on_disk: state::EntryFile = state::read_json(&path).unwrap();
+        let on_disk: state::EntryFile =
+            state::read_json(&bdir.join("entries").join(format!("{}.json", entry.id))).unwrap();
         assert_eq!(on_disk.entry.status, BenchEntryStatus::Failed);
     }
 

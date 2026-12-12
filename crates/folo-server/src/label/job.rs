@@ -267,11 +267,13 @@ impl Job {
 
     pub fn load(dir: PathBuf) -> Result<Job> {
         let path = dir.join("job.json");
-        let bad = |e: &dyn std::fmt::Display| Error::internal(format!("reading {}: {e}", path.display()));
-        let mut file: JobFile =
-            serde_json::from_slice(&std::fs::read(&path).map_err(|e| bad(&e))?).map_err(|e| bad(&e))?;
+        let mut file: JobFile = read_json(&path)?;
         if file.version != VERSION {
-            return Err(bad(&format!("version {} is not one this server reads", file.version)));
+            return Err(Error::internal(format!(
+                "reading {}: version {} is not one this server reads",
+                path.display(),
+                file.version
+            )));
         }
         let interrupted = file.run.as_mut().filter(|r| r.finished.is_none()).map(|run| {
             run.finished = Some(rfc3339(unix_now()));
@@ -317,15 +319,7 @@ impl Job {
         self.dir.join("images")
     }
     pub fn save(&self, state: &State) -> Result<()> {
-        self.save_file(state, &state.file)
-    }
-    pub fn save_file(&self, state: &State, file: &JobFile) -> Result<()> {
-        if state.deleted {
-            return Ok(());
-        }
-        let path = self.dir.join("job.json");
-        write_atomic(&path, &serde_json::to_vec(file).expect("jobs serialize"))
-            .map_err(|e| Error::internal(format!("writing {}: {e}", path.display())))
+        if state.deleted { Ok(()) } else { write_json(&self.dir.join("job.json"), &state.file) }
     }
 
     pub fn emit(&self, event: LabelEvent) {
@@ -423,6 +417,17 @@ pub fn unique_file_name(name: &str, taken: &mut HashSet<String>) -> String {
         candidate = format!("{stem}-{n}");
     }
     format!("{candidate}.{ext}")
+}
+
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let err = |e: &dyn std::fmt::Display| Error::internal(format!("reading {}: {e}", path.display()));
+    let bytes = std::fs::read(path).map_err(|e| err(&e))?;
+    serde_json::from_slice(&bytes).map_err(|e| err(&e))
+}
+
+pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let bytes = serde_json::to_vec(value).expect("JSON files serialize");
+    write_atomic(path, &bytes).map_err(|e| Error::internal(format!("writing {}: {e}", path.display())))
 }
 
 pub fn stem_key(file: &str) -> String {

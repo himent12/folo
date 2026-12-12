@@ -92,16 +92,11 @@ pub fn sample_order(n: usize, max: usize, seed: u64) -> Vec<usize> {
 }
 
 /// Clips true boxes to `(width, height)`, normalizing corners and dropping non-finite, out-of-range, or <1px boxes.
-pub fn clip_truth(boxes: &[BBox], classes: usize, (width, height): (u32, u32)) -> Vec<BBox> {
-    let (w, h) = (width as f32, height as f32);
+pub fn clip_truth(boxes: &[BBox], classes: usize, size: (u32, u32)) -> Vec<BBox> {
     boxes
         .iter()
         .filter(|b| (b.class as usize) < classes && [b.x1, b.y1, b.x2, b.y2].iter().all(|v| v.is_finite()))
-        .filter_map(|b| {
-            let (x1, x2) = (b.x1.min(b.x2).clamp(0.0, w), b.x1.max(b.x2).clamp(0.0, w));
-            let (y1, y2) = (b.y1.min(b.y2).clamp(0.0, h), b.y1.max(b.y2).clamp(0.0, h));
-            (x2 - x1 >= 1.0 && y2 - y1 >= 1.0).then_some(BBox { class: b.class, x1, y1, x2, y2 })
-        })
+        .filter_map(|b| crate::label::clip_box(b, size))
         .collect()
 }
 
@@ -110,21 +105,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn samples_are_seeded_shuffles_and_prefixes() {
+    fn sampling_and_truth_clipping() {
         let a = sample_order(100, 100, 7);
         let mut sorted = a.clone();
         sorted.sort();
-        assert_eq!(sorted, (0..100).collect::<Vec<_>>());
-        assert_ne!(a, (0..100).collect::<Vec<_>>(), "shuffled");
-        assert_eq!(sample_order(100, 100, 7), a, "seeded");
-        assert_ne!(sample_order(100, 100, 8), a);
-        assert_eq!(sample_order(100, 10, 7), a[..10]);
-        assert_eq!(sample_order(3, 10, 7).len(), 3);
-        assert!(sample_order(0, 10, 7).is_empty());
-    }
+        assert!(sorted == (0..100).collect::<Vec<_>>() && a != sorted);
+        assert!(sample_order(100, 100, 7) == a && sample_order(100, 100, 8) != a);
+        assert!(
+            sample_order(100, 10, 7) == a[..10]
+                && sample_order(3, 10, 7).len() == 3
+                && sample_order(0, 10, 7).is_empty()
+        );
 
-    #[test]
-    fn truth_is_clipped_and_degenerate_boxes_dropped() {
         let b = |class, x1, y1, x2, y2| BBox { class, x1, y1, x2, y2 };
         let kept = clip_truth(
             &[
