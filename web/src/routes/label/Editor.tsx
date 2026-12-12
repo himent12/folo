@@ -134,7 +134,11 @@ export default function Editor(props: EditorProps) {
   });
 
   const readyImage = signal<string | null>(null);
-  function focusCanvas() { body.peek()?.querySelector<HTMLElement>('.canvas-box')?.focus({ preventScroll: true }); }
+  function focusCanvas(reveal = false) {
+    const canvas = body.peek()?.querySelector<HTMLElement>('.canvas-box');
+    canvas?.focus({ preventScroll: true });
+    if (reveal) canvas?.scrollIntoView?.({ block: 'nearest' });
+  }
   function imageReady(id: string, ready: boolean) {
     if (props.imageId !== id) return;
     readyImage.set(ready ? id : null);
@@ -255,6 +259,16 @@ export default function Editor(props: EditorProps) {
   const reviewable = computed(() => !!img.get() && img.get()!.status === 'labeled' && !img.get()!.reviewed && !dirty.get() && !locked.get());
   const reviewing = signal(false);
   const touch = new MediaQuery(TOUCH_ONLY, false);
+
+  async function saveFromButton(event: MouseEvent) {
+    // The focused button becomes disabled during the request and disappears
+    // for a saved phone draft. Leave any newer focus choice alone.
+    const trigger = event.currentTarget, restore = trigger === document.activeElement;
+    const id = shownId, jobId = props.job.id, epoch = hub.epoch;
+    if (id === null || !await save() || !restore || !open.peek() || !isCurrent(jobId, epoch, id)) return;
+    if (document.activeElement !== document.body && document.activeElement !== trigger) return;
+    focusCanvas(true);
+  }
 
   async function save(): Promise<boolean> {
     const cur = img.peek();
@@ -478,7 +492,7 @@ export default function Editor(props: EditorProps) {
               <Button variant="primary" icon={Check} loading={reviewing.get()} onclick={() => review(true)}>Looks right</Button>
             ) : touch.current && img.get()?.reviewed && !dirty.get() ? null : (
               <Gate reason={locked.get() ?? (savable.get() ? null : 'No changes yet')}>
-                {(why) => <Button variant="primary" loading={saving.get()} disabled={!!why()} aria-describedby={why()} onclick={save}>Save</Button>}
+                {(why) => <Button variant="primary" loading={saving.get()} disabled={!!why()} aria-describedby={why()} onclick={saveFromButton}>Save</Button>}
               </Gate>
             )}
           </>
@@ -488,10 +502,10 @@ export default function Editor(props: EditorProps) {
           <div class="ed" ref={body}>
             <div class="stage">
               <div class="nav">
-                <span use:tooltip={{ text: 'Previous', keys: 'K' }}><Button variant="ghost" size="sm" icon={ChevronLeft} aria-label="Previous image" disabled={idx.get() <= 0} onclick={() => step(-1)} /></span>
+                <span use:tooltip={{ text: 'Previous', keys: 'K', side: 'bottom' }}><Button variant="ghost" size="sm" icon={ChevronLeft} aria-label="Previous image" disabled={idx.get() <= 0} onclick={() => step(-1)} /></span>
                 <span class="pos num">{idx.get() >= 0 ? `${num(idx.get() + 1)} of ${num(props.images.length)}` : 'Not in this filter'}</span>
                 <span class="sr-only" aria-live="polite" data-nav-status>{navStatus.get()}</span>
-                <span use:tooltip={{ text: 'Next', keys: 'J' }}><Button variant="ghost" size="sm" icon={ChevronRight} aria-label="Next image" disabled={idx.get() < 0 || idx.get() >= props.images.length - 1} onclick={() => step(1)} /></span>
+                <span use:tooltip={{ text: 'Next', keys: 'J', side: 'bottom' }}><Button variant="ghost" size="sm" icon={ChevronRight} aria-label="Next image" disabled={idx.get() < 0 || idx.get() >= props.images.length - 1} onclick={() => step(1)} /></span>
                 {touchInput.current ? <Button size="sm" variant="ghost" class="next-unlabeled" onclick={jumpUnlabeled}>Next unlabeled</Button> : null}
                 {locked.get() ? <p class="lock" role="status">{agentBusy.get() ? <span class="dot" aria-hidden="true"></span> : null}{locked.get()}</p>
                   : touch.current ? null : <p class="tip">Drag to draw, move or resize a box. Arrows move the selected box, Alt+arrows resize it.</p>}

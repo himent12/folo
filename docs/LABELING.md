@@ -39,7 +39,8 @@ images you may not share with them.
 4. **Review.** If the picture fails to load, use **Retry** on the image. Studio keeps your draft and
    pauses editing, saving and approval until you can see the image. You can still move to another image.
    Use `Enter` on **Retry** to return to the editor. Release the key and press it again to save or
-   approve the visible image. Holding it down never approves a sequence of images.
+   approve the visible image. Holding it down never approves a sequence of images. Choosing **Save**
+   with the keyboard returns focus to **Edit boxes** if you’re still on the same image.
    On a touch screen, tap a box to select it or swipe to scroll. Choose **Draw** to draw, move
    or resize by dragging, then **Done** to scroll again. **Add box** starts a box in the centre of the image.
    Drag from the centre of a small box to move it, or from a handle to resize it. The header counts unsaved

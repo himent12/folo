@@ -291,11 +291,13 @@ describe('Editor keys, focus, scroll, hover, and undo/redo', () => {
     expect(selectedSize()).toBe(`bolt ${side}×${side} pixels`);
     pressKey('ArrowRight'); pressKey('ArrowDown', { shiftKey: true }); pressKey('ArrowRight', { altKey: true }); pressKey('ArrowDown', { altKey: true, shiftKey: true });
     expect(selectedSize()).toBe(`bolt ${side + 1}×${side + 10} pixels`);
+    inEditor('Save')!.focus();
     click(inEditor('Save'));
     await vi.waitFor(() => expect(sent).toHaveBeenCalled());
     const x1 = Math.round((width - side) / 2) + 1, y1 = Math.round((height - side) / 2) + 10;
     expect(sent.mock.calls[0]![2]).toEqual([{ class: 0, x1, y1, x2: x1 + side + 1, y2: y1 + side + 10 } satisfies Box]);
     await until(() => /No changes yet/.test(footer()), 'saved footer');
+    expect(document.activeElement).toBe(q('.canvas-box', editor()!));
     (document.activeElement as HTMLElement | null)?.blur();
     expect(pressKey('j', {}, document.body).defaultPrevented).toBe(true);
     await waitImage('2');

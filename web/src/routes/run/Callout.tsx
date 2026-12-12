@@ -295,8 +295,17 @@ css`
     .run-in .c-msg { display: inline; font-size: inherit; line-height: inherit; }
     .c-acts:has(> :global(.btn)), .stack .c-detail { grid-column: 1 / -1; }
     .two .c-acts { grid-column: 2; }
+    .c-acts.cta-stack > :global(.btn.btn), .alts > :global(.btn.btn) {
+      min-width: 0;
+      height: auto;
+      min-height: 44px;
+      padding: var(--space-2) var(--space-3);
+      white-space: normal;
+      font-size: var(--type-md-size);
+      line-height: var(--type-md-line);
+      text-align: center;
+    }
     .brief .c-msg, .brief .facts :global(.ui-meta > :not(:first-child)) { display: none; }
     .alts { flex-direction: column; align-items: stretch; }
-    .alts > :global(.btn.btn) { min-width: 0; }
   }
 `;
