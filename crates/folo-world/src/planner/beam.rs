@@ -14,7 +14,8 @@ use crate::error::Result;
 use crate::model::WorldModel;
 use crate::rollout::RolloutState;
 
-use super::scoring::{BranchScorer, TrajectoryAccumulator, checked_f64_to_f32};
+use super::cem::finalize_plan_result;
+use super::scoring::{BranchScorer, TrajectoryAccumulator};
 use super::{PlanResult, PlannerConfig, midpoint_action, midpoint_f32, sample_continuous_perturbation};
 
 /// Persisted warm-start nominal action sequence for continuous beam search.
@@ -326,17 +327,9 @@ fn finalize_beam_result(
     branches_evaluated: usize,
     imagined_steps: usize,
 ) -> Result<(PlanResult, BeamWarmStart)> {
-    let expected_return = checked_f64_to_f32(ret, "BeamSearch expected_return")?;
-    let survival_prob = checked_f64_to_f32(surv.clamp(0.0, 1.0), "BeamSearch survival_prob")?;
     let best_seq = actions.to_vec();
-    let result = PlanResult {
-        best_action: best_seq[0].clone(),
-        action_sequence: best_seq.clone(),
-        expected_return,
-        survival_prob,
-        branches_evaluated,
-        imagined_steps,
-    };
+    let result =
+        finalize_plan_result(best_seq.clone(), ret, surv, branches_evaluated, imagined_steps, "BeamSearch")?;
     Ok((result, BeamWarmStart { nominal: best_seq }))
 }
 

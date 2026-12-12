@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
-use crate::model::{VelocityOutput, WorldModel};
+use crate::model::{VelocityOutput, WorldModel, match_dtype};
 
 /// Explicit ODE solver for integrating `dx/dt = v_theta(x, context, t, tau, action)` from `t = 0` to `1`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -340,105 +340,60 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
     let mut last_done = None;
     let mut last_memory = None;
 
+    let eval = |x_in: &Tensor, t_in: &Tensor| {
+        eval_velocity(
+            model,
+            x_in,
+            context,
+            t_in,
+            &tau,
+            action,
+            null_action.as_ref(),
+            memory,
+            cfg.cfg_scale,
+            cfg.cfg_rescale,
+        )
+    };
+
     for step in 0..cfg.num_steps {
         let t0 = cfg.schedule.t_at(step, cfg.num_steps);
         let t1 = cfg.schedule.t_at(step + 1, cfg.num_steps);
         let dt = t1 - t0;
         let t0_tensor = Tensor::full_with([b], t0 as f64, dtype, device)?;
 
-        match cfg.solver {
+        let out = match cfg.solver {
             OdeSolver::Euler => {
-                let out = eval_velocity(
-                    model,
-                    &x,
-                    context,
-                    &t0_tensor,
-                    &tau,
-                    action,
-                    null_action.as_ref(),
-                    memory,
-                    cfg.cfg_scale,
-                    cfg.cfg_rescale,
-                )?;
+                let out = eval(&x, &t0_tensor)?;
                 x = x.add(&out.velocity.mul_scalar(dt)?)?;
-                last_reward = out.reward;
-                last_done = out.done_logits;
-                last_memory = out.memory_out;
+                out
             }
             OdeSolver::Midpoint => {
-                let out1 = eval_velocity(
-                    model,
-                    &x,
-                    context,
-                    &t0_tensor,
-                    &tau,
-                    action,
-                    null_action.as_ref(),
-                    memory,
-                    cfg.cfg_scale,
-                    cfg.cfg_rescale,
-                )?;
+                let out1 = eval(&x, &t0_tensor)?;
                 let x_mid = x.add(&out1.velocity.mul_scalar(0.5 * dt)?)?;
                 let t_mid = Tensor::full_with([b], (0.5 * (t0 + t1)) as f64, dtype, device)?;
-                let out2 = eval_velocity(
-                    model,
-                    &x_mid,
-                    context,
-                    &t_mid,
-                    &tau,
-                    action,
-                    null_action.as_ref(),
-                    memory,
-                    cfg.cfg_scale,
-                    cfg.cfg_rescale,
-                )?;
+                let out2 = eval(&x_mid, &t_mid)?;
                 x = x.add(&out2.velocity.mul_scalar(dt)?)?;
-                last_reward = out2.reward;
-                last_done = out2.done_logits;
-                last_memory = out2.memory_out;
+                out2
             }
             OdeSolver::Heun => {
-                let out1 = eval_velocity(
-                    model,
-                    &x,
-                    context,
-                    &t0_tensor,
-                    &tau,
-                    action,
-                    null_action.as_ref(),
-                    memory,
-                    cfg.cfg_scale,
-                    cfg.cfg_rescale,
-                )?;
+                let out1 = eval(&x, &t0_tensor)?;
                 let x_pred = x.add(&out1.velocity.mul_scalar(dt)?)?;
                 if step + 1 < cfg.num_steps {
                     let t1_tensor = Tensor::full_with([b], t1 as f64, dtype, device)?;
-                    let out2 = eval_velocity(
-                        model,
-                        &x_pred,
-                        context,
-                        &t1_tensor,
-                        &tau,
-                        action,
-                        null_action.as_ref(),
-                        memory,
-                        cfg.cfg_scale,
-                        cfg.cfg_rescale,
-                    )?;
+                    let out2 = eval(&x_pred, &t1_tensor)?;
                     let v_avg = out1.velocity.add(&out2.velocity)?.mul_scalar(0.5 * dt)?;
                     x = x.add(&v_avg)?;
-                    last_reward = out2.reward;
-                    last_done = out2.done_logits;
-                    last_memory = out2.memory_out;
+                    out2
                 } else {
                     // Final Heun step finishes at t = 1 via explicit Euler (standard EDM Alg. 1).
                     x = x_pred;
-                    last_reward = out1.reward;
-                    last_done = out1.done_logits;
-                    last_memory = out1.memory_out;
+                    out1
                 }
             }
-        }
+        };
+        last_reward = out.reward;
+        last_done = out.done_logits;
+        last_memory = out.memory_out;
     }
 
     let should_clamp = cfg.clamp_output && model.codec().is_pixel_identity();
@@ -509,21 +464,9 @@ fn eval_velocity<W: WorldModel + ?Sized>(
     let uncond = model.predict_velocity_with_memory(x, context, t, tau, null_act, memory)?;
     let velocity = if cfg_rescale > 0.0 {
         // Lin et al. (2024) per-sample CFG variance rescaling in F32 with zero host sync.
-        // Promote before forming the guided velocity so F16 guidance cannot overflow before
-        // rescaling brings the magnitude back into range.
-        let cond_f32 = if cond.velocity.dtype() == DType::F32 {
-            cond.velocity
-        } else {
-            cond.velocity.to_dtype(DType::F32)?
-        };
-        let uncond_f32 = if uncond.velocity.dtype() == DType::F32 {
-            uncond.velocity
-        } else {
-            uncond.velocity.to_dtype(DType::F32)?
-        };
+        let cond_f32 = match_dtype(&cond.velocity, DType::F32)?;
+        let uncond_f32 = match_dtype(&uncond.velocity, DType::F32)?;
         let guided_f32 = uncond_f32.add(&cond_f32.sub(&uncond_f32)?.mul_scalar(cfg_scale)?)?;
-        // Anchor each sample to its first element before variance reduction so exactly constant
-        // fields reduce to 0.0 without F32 summation roundoff crossing the epsilon threshold.
         let anchor_cond = cond_f32.narrow(1, 0, 1)?.narrow(2, 0, 1)?.narrow(3, 0, 1)?;
         let anchor_cfg = guided_f32.narrow(1, 0, 1)?.narrow(2, 0, 1)?.narrow(3, 0, 1)?;
         let std_cond =
@@ -532,27 +475,17 @@ fn eval_velocity<W: WorldModel + ?Sized>(
             guided_f32.sub(&anchor_cfg)?.var([1, 2, 3], false, true)?.maximum_scalar(0.0)?.sqrt()?;
         let eps = Tensor::full_with([1, 1, 1, 1], 1e-6, DType::F32, x.device())?;
         let one = Tensor::full_with([1, 1, 1, 1], 1.0, DType::F32, x.device())?;
-        let has_var = std_cfg.gt(&eps)?;
-        let raw_factor = std_cond.div(&std_cfg.maximum_scalar(1e-6)?)?;
-        let factor = has_var.where_cond(&raw_factor, &one)?;
+        let factor = std_cfg.gt(&eps)?.where_cond(&std_cond.div(&std_cfg.maximum_scalar(1e-6)?)?, &one)?;
         let rescaled = guided_f32.mul(&factor)?;
         let blended = if cfg_rescale == 1.0 {
             rescaled
         } else {
             rescaled.mul_scalar(cfg_rescale)?.add(&guided_f32.mul_scalar(1.0 - cfg_rescale)?)?
         };
-        if blended.dtype() == x.dtype() { blended } else { blended.to_dtype(x.dtype())? }
+        match_dtype(&blended, x.dtype())?
     } else {
-        let cond_v = if cond.velocity.dtype() == x.dtype() {
-            cond.velocity
-        } else {
-            cond.velocity.to_dtype(x.dtype())?
-        };
-        let uncond_v = if uncond.velocity.dtype() == x.dtype() {
-            uncond.velocity
-        } else {
-            uncond.velocity.to_dtype(x.dtype())?
-        };
+        let cond_v = match_dtype(&cond.velocity, x.dtype())?;
+        let uncond_v = match_dtype(&uncond.velocity, x.dtype())?;
         uncond_v.add(&cond_v.sub(&uncond_v)?.mul_scalar(cfg_scale)?)?
     };
     Ok(VelocityOutput {

@@ -1,14 +1,15 @@
 //! Evaluation and counterfactual action-sensitivity probes against built-in environments.
 
+use folo_data::mix_seed;
 use folo_data::world::{
-    DoneFlag, EnvConfig, Policy, PolicyKind, ScriptedPolicy, create_env, l1, mean_tracking_error,
-    track_entities_by_color, visibility_recall,
+    DoneFlag, EnvConfig, Policy, create_env, l1, mean_tracking_error, track_entities_by_color,
+    visibility_recall,
 };
-use folo_data::{Rng, mix_seed};
 
 use super::accum::{HorizonAccum, RewardDoneAccum, StepTimer, pair_actions};
 use super::batched::{
     BatchedCorePool, EnvBatchAccum, evaluate_env_counterfactuals_batched, evaluate_env_episodes_batched,
+    warmup_env_prefix,
 };
 use super::{WorldEvalConfig, WorldEvalResult};
 use crate::config::WorldActionConfig;
@@ -62,29 +63,23 @@ pub(super) fn evaluate_env<W: WorldModel>(
         evaluate_env_episodes_batched(engine.model(), batch_pool, env_name, &env_cfg, cfg, &mut batch_accum)?;
     } else {
         for ep_idx in 0..cfg.max_episodes {
-            let mut env = create_env(env_name, env_cfg.clone())?;
-            let space = env.action_space();
             let ep_seed = mix_seed(&[cfg.seed, 0xE7A1_0001, ep_idx as u64]);
-            let mut pol_rng = Rng::derive(&[cfg.seed, 0xE7A1_0002, ep_idx as u64]);
-            let mut policy = ScriptedPolicy::new(PolicyKind::default());
-            policy.reset();
-
-            let init = env.reset(ep_seed);
-            let mut ctx_frames = Vec::with_capacity(ctx_len);
-            let mut ctx_actions = Vec::with_capacity(ctx_len.saturating_sub(1));
-            ctx_frames.push(init.frame);
-            let mut cur_info = init.info;
-            let mut prefix_terminated = matches!(init.done, DoneFlag::Terminated);
-            for _ in 0..ctx_len.saturating_sub(1) {
-                let a = policy.act(env_name, &space, &cur_info, &mut pol_rng);
-                let out = env.step(&a);
-                if matches!(out.done, DoneFlag::Terminated) {
-                    prefix_terminated = true;
-                }
-                ctx_actions.push(a);
-                ctx_frames.push(out.frame);
-                cur_info = out.info;
-            }
+            let (
+                mut env,
+                space,
+                mut pol_rng,
+                mut policy,
+                mut cur_info,
+                ctx_frames,
+                ctx_actions,
+                prefix_terminated,
+            ) = warmup_env_prefix(
+                env_name,
+                &env_cfg,
+                ep_seed,
+                &[cfg.seed, 0xE7A1_0002, ep_idx as u64],
+                ctx_len,
+            )?;
             let ctx_last = ctx_frames.last().expect("non-empty").clone();
             engine.reset_frames_with_actions(
                 &ctx_frames,
@@ -172,25 +167,14 @@ fn evaluate_env_counterfactuals<W: WorldModel>(
     let mut div_sum = 0.0f64;
 
     for pair_idx in 0..cfg.counterfactual_pairs {
-        let mut env = create_env(env_name, env_cfg.clone())?;
-        let space = env.action_space();
         let ep_seed = mix_seed(&[cfg.seed, 0xCF01_0001, pair_idx as u64]);
-        let mut pol_rng = Rng::derive(&[cfg.seed, 0xCF01_0002, pair_idx as u64]);
-        let mut policy = ScriptedPolicy::new(PolicyKind::default());
-        policy.reset();
-
-        let init = env.reset(ep_seed);
-        let mut ctx_frames = Vec::with_capacity(ctx_len);
-        let mut ctx_actions = Vec::with_capacity(ctx_len.saturating_sub(1));
-        ctx_frames.push(init.frame);
-        let mut cur_info = init.info;
-        for _ in 0..ctx_len.saturating_sub(1) {
-            let a = policy.act(env_name, &space, &cur_info, &mut pol_rng);
-            let out = env.step(&a);
-            ctx_actions.push(a);
-            ctx_frames.push(out.frame);
-            cur_info = out.info;
-        }
+        let (env, space, _, _, _, ctx_frames, ctx_actions, _) = warmup_env_prefix(
+            env_name,
+            env_cfg,
+            ep_seed,
+            &[cfg.seed, 0xCF01_0002, pair_idx as u64],
+            ctx_len,
+        )?;
 
         let (a1, a2) = pair_actions(&space, pair_idx);
         let mut gt_env1 = env.clone_box();

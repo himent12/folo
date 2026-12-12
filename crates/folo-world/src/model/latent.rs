@@ -4,7 +4,7 @@
 use folo_core::Tensor;
 use folo_nn::Module;
 
-use super::{FlowWorldModel, VelocityOutput, WorldModel};
+use super::{FlowWorldModel, VelocityOutput, WorldModel, validate_latent_vae_pair};
 use crate::codec::SpatialCodec;
 use crate::config::WorldModelConfig;
 use crate::error::{Result, WorldError};
@@ -35,44 +35,17 @@ impl LatentFlowWorldModel {
     /// RGB `image_size` divisibility by `vae.spatial_downsample()` (and latent-grid divisibility by `8`
     /// required by the 4-level UNet), device, or floating dtype.
     pub fn new(flow: FlowWorldModel, vae: WorldVae) -> Result<Self> {
-        let fcfg = flow.config();
-        let vcfg = vae.config();
-        if !fcfg.latent_space {
-            return Err(WorldError::Invalid(
-                "LatentFlowWorldModel: FlowWorldModel config must have latent_space = true (use with_latent_channels or with_latent_space(true))".into(),
-            ));
-        }
-        if fcfg.latent_channels != vcfg.latent_channels {
-            return Err(WorldError::Invalid(format!(
-                "LatentFlowWorldModel: FlowWorldModel latent_channels ({}) != WorldVae latent_channels ({})",
-                fcfg.latent_channels, vcfg.latent_channels
-            )));
-        }
-        let ds = vae.spatial_downsample();
-        let [w, h] = fcfg.image_size;
-        if !(w as usize).is_multiple_of(ds) || !(h as usize).is_multiple_of(ds) {
-            return Err(WorldError::Invalid(format!(
-                "LatentFlowWorldModel: image_size [{w}, {h}] must be divisible by WorldVae downsample {ds}"
-            )));
-        }
-        let (lw, lh) = ((w as usize) / ds, (h as usize) / ds);
+        let (lw, lh) = validate_latent_vae_pair(
+            flow.config(),
+            flow.device(),
+            flow.weight_dtype(),
+            &vae,
+            "LatentFlowWorldModel",
+            "FlowWorldModel",
+        )?;
         if lw < 8 || lh < 8 || !lw.is_multiple_of(8) || !lh.is_multiple_of(8) {
             return Err(WorldError::Invalid(format!(
-                "LatentFlowWorldModel: latent spatial size {lw}x{lh} (from {w}x{h} / {ds}) must be >= 8 and divisible by 8"
-            )));
-        }
-        if flow.device() != vae.device() {
-            return Err(WorldError::Invalid(format!(
-                "LatentFlowWorldModel: FlowWorldModel device ({:?}) != WorldVae device ({:?})",
-                flow.device(),
-                vae.device()
-            )));
-        }
-        if flow.weight_dtype() != vae.weight_dtype() {
-            return Err(WorldError::Invalid(format!(
-                "LatentFlowWorldModel: FlowWorldModel dtype ({}) != WorldVae dtype ({})",
-                flow.weight_dtype(),
-                vae.weight_dtype()
+                "LatentFlowWorldModel: latent spatial size {lw}x{lh} must be >= 8 and divisible by 8"
             )));
         }
         Ok(Self { flow, vae })

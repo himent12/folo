@@ -173,7 +173,7 @@ pub fn load_world_weights_from_bytes(bytes: Vec<u8>) -> Result<(FlowWorldModel, 
     load_from_opened_file(&file)
 }
 
-fn load_from_opened_file(file: &FoloFile) -> Result<(FlowWorldModel, WorldWeightsMeta)> {
+fn parse_world_meta(file: &FoloFile) -> Result<(&CustomMetadata, WorldWeightsMeta)> {
     if file.task() != TaskKind::World {
         return Err(WorldError::Invalid(format!("expected folo.task = `world`, found `{}`", file.task())));
     }
@@ -182,6 +182,11 @@ fn load_from_opened_file(file: &FoloFile) -> Result<(FlowWorldModel, WorldWeight
         .ok_or_else(|| WorldError::Invalid("world .folo file is missing CustomMetadata".into()))?;
     let meta: WorldWeightsMeta = cm.parse_config()?;
     meta.validate()?;
+    Ok((cm, meta))
+}
+
+fn load_from_opened_file(file: &FoloFile) -> Result<(FlowWorldModel, WorldWeightsMeta)> {
+    let (_, meta) = parse_world_meta(file)?;
     let c0 = meta.model.scale.spec_for_format(meta.spec).channels[0];
     for (name, want_shape) in [
         ("in_conv.weight", [c0, meta.model.in_channels(), 3, 3]),
@@ -212,14 +217,14 @@ mod native {
     use folo_nn::amp::GradScaler;
     use folo_nn::io::{
         BestState, CheckpointParts, FileKind, FileMetadata, FloatDType, FoloFile, Resumed, RngState,
-        TaskKind, export_module_any, save_checkpoint_any, save_weights_any,
+        export_module_any, save_checkpoint_any, save_weights_any,
     };
     use folo_nn::optim::Optimizer;
     use folo_nn::{EmaState, LrSchedule};
 
-    use super::{WorldWeightsMeta, check_meta_matches_model, load_from_opened_file};
+    use super::{WorldWeightsMeta, check_meta_matches_model, load_from_opened_file, parse_world_meta};
     use crate::error::{Result, WorldError};
-    use crate::model::{FlowWorldModel, WorldModel};
+    use crate::model::FlowWorldModel;
 
     /// Save inference weights (`folo.kind = "weights"`, `folo.task = "world"`) atomically to `path`.
     pub fn save_world_weights(
@@ -330,31 +335,8 @@ mod native {
         ema: Option<&mut dyn EmaState>,
     ) -> Result<WorldResumed> {
         let file = FoloFile::open(path)?;
-        if file.task() != TaskKind::World {
-            return Err(WorldError::Invalid(format!(
-                "expected world checkpoint (folo.task = `world`), found `{}`",
-                file.task()
-            )));
-        }
-        let cm = file
-            .as_custom_metadata()
-            .ok_or_else(|| WorldError::Invalid("world checkpoint is missing CustomMetadata".into()))?;
-        let meta: WorldWeightsMeta = cm.parse_config()?;
-        meta.validate()?;
-        if meta.spec != model.format_spec() {
-            return Err(WorldError::Invalid(format!(
-                "checkpoint format spec {} does not match target model format spec {}",
-                meta.spec,
-                model.format_spec()
-            )));
-        }
-        if !meta.model.same_architecture(model.config()) {
-            return Err(WorldError::Invalid(format!(
-                "checkpoint model config {:?} does not match target model config {:?}",
-                meta.model,
-                model.config()
-            )));
-        }
+        let (cm, meta) = parse_world_meta(&file)?;
+        check_meta_matches_model(model, &meta)?;
         let scaler = cm.extra.get("folo.amp").map(|s| GradScaler::from_json(s)).transpose()?;
         let best_from_val = match cm.extra.get("folo.world.best_from_val").map(String::as_str) {
             Some("true") => Some(true),
@@ -373,18 +355,7 @@ mod native {
     /// Inspect only the [`WorldWeightsMeta`] of a world `.folo` file without building or loading weights.
     pub fn inspect_world_meta(path: impl AsRef<Path>) -> Result<WorldWeightsMeta> {
         let file = FoloFile::open(path)?;
-        if file.task() != TaskKind::World {
-            return Err(WorldError::Invalid(format!(
-                "expected folo.task = `world`, found `{}`",
-                file.task()
-            )));
-        }
-        let cm = file
-            .as_custom_metadata()
-            .ok_or_else(|| WorldError::Invalid("world .folo file is missing CustomMetadata".into()))?;
-        let meta: WorldWeightsMeta = cm.parse_config()?;
-        meta.validate()?;
-        Ok(meta)
+        Ok(parse_world_meta(&file)?.1)
     }
 
     /// Helper to reconstruct an empty [`FlowWorldModel`] matching a checkpoint on disk before calling

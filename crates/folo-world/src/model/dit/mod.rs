@@ -23,7 +23,10 @@ use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, LayerNorm, Linear, Module, Ro
 
 use super::blocks::CondEmbed;
 use super::memory::SpatialMemoryCell;
-use super::{VelocityOutput, WorldModel, match_dtype};
+use super::{
+    VelocityOutput, WorldModel, match_dtype, prepare_spatial_memory_input, validate_latent_vae_pair,
+    world_to_nn_err, x1_residual_velocity,
+};
 use crate::codec::SpatialCodec;
 use crate::config::WorldModelConfig;
 use crate::error::{Result, WorldError};
@@ -44,14 +47,6 @@ impl Module for DiTBlockCheckpointPair {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
         f("block", self.block.as_ref());
         f("rope", self.rope.as_ref());
-    }
-}
-
-fn world_to_nn_err(e: WorldError) -> folo_nn::Error {
-    match e {
-        WorldError::Core(c) => folo_nn::Error::Core(c),
-        WorldError::Nn(n) => n,
-        other => folo_nn::Error::Invalid(other.to_string()),
     }
 }
 
@@ -344,26 +339,13 @@ impl WorldModel for DiTWorldModel {
 
         let memory_out = match &self.spatial_memory {
             Some(cell) => {
-                let expected = [b, self.config.base.memory_channels, h_p, w_p];
-                let h_in = match memory {
-                    Some(h_prev) => {
-                        if h_prev.dims() != expected {
-                            return Err(WorldError::Invalid(format!(
-                                "DiTWorldModel: memory shape {:?} does not match expected {expected:?}",
-                                h_prev.dims()
-                            )));
-                        }
-                        if h_prev.device() != tokens.device() {
-                            return Err(WorldError::Invalid(format!(
-                                "DiTWorldModel: memory device {:?} does not match model device {:?}",
-                                h_prev.device(),
-                                tokens.device()
-                            )));
-                        }
-                        h_prev.clone()
-                    }
-                    None => Tensor::zeros_with(expected, tokens.dtype(), tokens.device())?,
-                };
+                let h_in = prepare_spatial_memory_input(
+                    memory,
+                    [b, self.config.base.memory_channels, h_p, w_p],
+                    tokens.dtype(),
+                    tokens.device(),
+                    "DiTWorldModel",
+                )?;
                 let feat_grid = tokens.transpose(1, 2)?.contiguous()?.reshape([b, d, h_p, w_p])?;
                 let (fused, h_next) = cell.forward(&feat_grid, &h_in)?;
                 tokens = fused.reshape([b, d, n_tokens])?.transpose(1, 2)?.contiguous()?;
@@ -388,17 +370,8 @@ impl WorldModel for DiTWorldModel {
         };
         let patches = self.final_proj.forward(&h_final)?;
         let delta = unpatchify(&patches, b, c_z, h_p, w_p, p)?;
-
-        // Rectified-Flow x1-residual parameterization (matching `FlowWorldModel`):
-        //   x1_hat = (1 - tau) * c_last + delta,   v = (x1_hat - x_t) / max(1 - t, 0.05)
-        let out_dt = delta.dtype();
-        let c_last = context.narrow(1, c_z * (self.config.base.context_len - 1), c_z)?;
-        let c_last = match_dtype(&c_last, out_dt)?;
-        let x_t_c = match_dtype(x_t, out_dt)?;
-        let keep_ctx = match_dtype(&tau.reshape([b, 1, 1, 1])?.rsub_scalar(1.0)?, out_dt)?;
-        let x1_hat = c_last.mul(&keep_ctx)?.add(&delta)?;
-        let denom = match_dtype(&t.reshape([b, 1, 1, 1])?.rsub_scalar(1.0)?.maximum_scalar(0.05)?, out_dt)?;
-        let velocity = x1_hat.sub(&x_t_c)?.div(&denom)?;
+        let velocity =
+            x1_residual_velocity(&delta, context, x_t, t, tau, b, c_z, self.config.base.context_len)?;
         Ok(VelocityOutput { velocity, reward, done_logits, memory_out })
     }
 }
@@ -416,31 +389,18 @@ impl LatentDiTWorldModel {
     /// owned compatible [`WorldVae`].
     pub fn new(dit: DiTWorldModel, vae: WorldVae) -> Result<Self> {
         let dcfg = dit.dit_config();
-        let fcfg = &dcfg.base;
-        let vcfg = vae.config();
-        if !fcfg.latent_space {
-            return Err(WorldError::Invalid(
-                "LatentDiTWorldModel: DiTWorldModel config must have latent_space = true (use with_latent_channels or with_latent_space(true))".into(),
-            ));
-        }
-        if fcfg.latent_channels != vcfg.latent_channels {
-            return Err(WorldError::Invalid(format!(
-                "LatentDiTWorldModel: DiTWorldModel latent_channels ({}) != WorldVae latent_channels ({})",
-                fcfg.latent_channels, vcfg.latent_channels
-            )));
-        }
-        let ds = vae.spatial_downsample();
-        let [w, h] = fcfg.image_size;
-        if !(w as usize).is_multiple_of(ds) || !(h as usize).is_multiple_of(ds) {
-            return Err(WorldError::Invalid(format!(
-                "LatentDiTWorldModel: image_size [{w}, {h}] must be divisible by WorldVae downsample {ds}"
-            )));
-        }
-        let (lw, lh) = ((w as usize) / ds, (h as usize) / ds);
+        let (lw, lh) = validate_latent_vae_pair(
+            &dcfg.base,
+            dit.device(),
+            dit.weight_dtype(),
+            &vae,
+            "LatentDiTWorldModel",
+            "DiTWorldModel",
+        )?;
         let p = dcfg.patch_size;
         if lw < p || lh < p || !lw.is_multiple_of(p) || !lh.is_multiple_of(p) {
             return Err(WorldError::Invalid(format!(
-                "LatentDiTWorldModel: latent spatial size {lw}x{lh} (from {w}x{h} / {ds}) must be >= patch_size ({p}) and divisible by {p}"
+                "LatentDiTWorldModel: latent spatial size {lw}x{lh} must be >= patch_size ({p}) and divisible by {p}"
             )));
         }
         if (lw / p) > dit.rope2d.max_w() || (lh / p) > dit.rope2d.max_h() {
@@ -456,20 +416,6 @@ impl LatentDiTWorldModel {
             .checked_mul(lw / p)
             .ok_or_else(|| WorldError::Invalid("LatentDiTWorldModel: token count overflows usize".into()))?;
         validate_attention_score_budget(1, dcfg.num_heads, latent_tokens)?;
-        if dit.device() != vae.device() {
-            return Err(WorldError::Invalid(format!(
-                "LatentDiTWorldModel: DiTWorldModel device ({:?}) != WorldVae device ({:?})",
-                dit.device(),
-                vae.device()
-            )));
-        }
-        if dit.weight_dtype() != vae.weight_dtype() {
-            return Err(WorldError::Invalid(format!(
-                "LatentDiTWorldModel: DiTWorldModel dtype ({}) != WorldVae dtype ({})",
-                dit.weight_dtype(),
-                vae.weight_dtype()
-            )));
-        }
         Ok(Self { dit, vae })
     }
 

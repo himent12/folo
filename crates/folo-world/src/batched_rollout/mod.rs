@@ -11,7 +11,7 @@
 //! Compiles cleanly to `wasm32-unknown-unknown`.
 
 mod core;
-mod helpers;
+pub(crate) mod helpers;
 mod state;
 
 use folo_core::Tensor;

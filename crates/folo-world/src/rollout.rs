@@ -12,6 +12,11 @@ use folo_data::Image;
 use folo_data::world::{Action, DoneFlag};
 use folo_gpu::ForwardPlans;
 
+use crate::batched_rollout::helpers::{
+    build_single_action_history, empty_batched_action_history, encode_context_rgb, init_batched_memory,
+    validate_action_history, validate_memory, validate_rollout_model, validate_state_context,
+    validate_step_memory,
+};
 use crate::codec::{
     images_to_context_tensor, neg_one_tensor_to_image, neg_one_tensor_to_image_checked, tensor_all_finite,
 };
@@ -191,36 +196,10 @@ impl<W: WorldModel> RolloutEngine<W> {
         let device = model.device();
         let dtype = model.weight_dtype();
         let cfg = model.config();
-        let codec = model.codec();
-        let c_z = codec.latent_channels();
-        let ds = codec.spatial_downsample();
-        if c_z == 0 || ds == 0 {
-            return Err(WorldError::Invalid(format!(
-                "RolloutEngine::new: codec latent_channels ({c_z}) and spatial_downsample ({ds}) must be >= 1"
-            )));
-        }
-        if c_z != cfg.latent_channels {
-            return Err(WorldError::Invalid(format!(
-                "RolloutEngine::new: codec latent_channels ({c_z}) != model.config().latent_channels ({}); wrap latent backbones with a paired SpatialCodec (e.g. LatentFlowWorldModel)",
-                cfg.latent_channels
-            )));
-        }
-        if cfg.latent_space && codec.is_pixel_identity() {
-            return Err(WorldError::Invalid(
-                "RolloutEngine::new: latent-space model (latent_space=true) cannot run with PixelIdentityCodec; pair it with a SpatialCodec via LatentFlowWorldModel".into(),
-            ));
-        }
-        let [w, h] = cfg.image_size;
-        if !(w as usize).is_multiple_of(ds) || !(h as usize).is_multiple_of(ds) {
-            return Err(WorldError::Invalid(format!(
-                "RolloutEngine::new: image_size [{w}, {h}] must be divisible by codec spatial_downsample {ds}"
-            )));
-        }
-        let latent_h = (h as usize) / ds;
-        let latent_w = (w as usize) / ds;
+        let (c_z, _ds, latent_h, latent_w) = validate_rollout_model(&model, "RolloutEngine::new")?;
         let context = Tensor::zeros_with([1, c_z * cfg.context_len, latent_h, latent_w], dtype, device)?;
-        let action_history = empty_action_history(&cfg.action, cfg.context_len, dtype, device)?;
-        let memory = init_memory(&model, [latent_h, latent_w], dtype, device)?;
+        let action_history = empty_batched_action_history(&cfg.action, 1, cfg.context_len, dtype, device)?;
+        let memory = init_batched_memory(&model, 1, [latent_h, latent_w], dtype, device)?;
         let externals: Vec<Tensor> = model.named_tensors().into_iter().map(|nt| nt.tensor).collect();
         let use_history = model.supports_action_history() && cfg.context_len > 1;
         let discrete_actions = build_discrete_action_cache(&cfg.action, use_history, device)?;
@@ -308,38 +287,16 @@ impl<W: WorldModel> RolloutEngine<W> {
             )));
         }
         let cfg = self.model.config();
-        let codec = self.model.codec();
-        let c_z = codec.latent_channels();
-        let ds = codec.spatial_downsample();
         let ctx_rgb =
             images_to_context_tensor(frames, cfg.context_len, cfg.image_size, self.device, self.dtype)?;
-        let ctx = if codec.is_pixel_identity() {
-            // Fast path exclusively for `PixelIdentityCodec` (already `[-1, 1]` matching `encode(pixels_01)`).
-            ctx_rgb
-        } else {
-            let _ng = no_grad();
-            with_autocast(false, || -> Result<Tensor> {
-                let [w, h] = cfg.image_size;
-                let pixels_01 = ctx_rgb
-                    .reshape([cfg.context_len, 3, h as usize, w as usize])?
-                    .add_scalar(1.0)?
-                    .mul_scalar(0.5)?;
-                let latents = codec.encode(&pixels_01)?;
-                let (_, lc, lh, lw) = latents.dims4()?;
-                if lc != c_z || lh != (h as usize) / ds || lw != (w as usize) / ds {
-                    return Err(WorldError::Invalid(format!(
-                        "codec::encode returned {:?}, expected [{}, {c_z}, {}, {}]",
-                        latents.dims(),
-                        cfg.context_len,
-                        (h as usize) / ds,
-                        (w as usize) / ds
-                    )));
-                }
-                Ok(latents.reshape([1, c_z * cfg.context_len, lh, lw])?)
-            })?
-        };
-        let action_history =
-            build_action_history(&cfg.action, cfg.context_len, context_actions, self.dtype, self.device)?;
+        let ctx = encode_context_rgb(&self.model, ctx_rgb, 1, self.device, self.dtype, false)?;
+        let action_history = build_single_action_history(
+            &cfg.action,
+            cfg.context_len,
+            context_actions,
+            self.dtype,
+            self.device,
+        )?;
         self.reset_tensor_with_history(ctx, action_history, seed)
     }
 
@@ -347,7 +304,8 @@ impl<W: WorldModel> RolloutEngine<W> {
     /// action history to null tokens.
     pub fn reset_tensor(&mut self, context: Tensor, seed: Option<u64>) -> Result<()> {
         let cfg = self.model.config();
-        let action_history = empty_action_history(&cfg.action, cfg.context_len, self.dtype, self.device)?;
+        let action_history =
+            empty_batched_action_history(&cfg.action, 1, cfg.context_len, self.dtype, self.device)?;
         self.reset_tensor_with_history(context, action_history, seed)
     }
 
@@ -376,7 +334,7 @@ impl<W: WorldModel> RolloutEngine<W> {
         if ctx.device() != self.device {
             ctx = ctx.to_device(self.device)?;
         }
-        let memory = init_memory(&self.model, [h, w], self.dtype, self.device)?;
+        let memory = init_batched_memory(&self.model, 1, [h, w], self.dtype, self.device)?;
         self.state = RolloutState {
             context: ctx,
             action_history,
@@ -395,75 +353,34 @@ impl<W: WorldModel> RolloutEngine<W> {
 
     /// Restore a previously snapshotted [`RolloutState`].
     pub fn restore_state(&mut self, state: RolloutState) -> Result<()> {
-        let expected_c = self.model.codec().latent_channels() * self.model.config().context_len;
-        let (b, c, h, w) = state.context.dims4().map_err(|_| {
-            WorldError::Invalid(format!(
-                "RolloutEngine::restore_state: invalid context shape {:?}",
-                state.context.dims()
-            ))
-        })?;
-        if b != 1 || c != expected_c {
-            return Err(WorldError::Invalid(format!(
-                "RolloutEngine::restore_state: context channels {c} != expected {expected_c}"
-            )));
-        }
-        if state.context.device() != self.device || state.context.dtype() != self.dtype {
-            return Err(WorldError::Invalid(format!(
-                "RolloutEngine::restore_state: state ({:?}, {}) does not match engine ({:?}, {})",
-                state.context.device(),
-                state.context.dtype(),
-                self.device,
-                self.dtype
-            )));
-        }
         let cfg = self.model.config();
-        let expected_ah_dt = match cfg.action {
-            WorldActionConfig::Discrete { .. } => DType::U32,
-            WorldActionConfig::Continuous { .. } => self.dtype,
-        };
-        let valid_ah_shape = match cfg.action {
-            WorldActionConfig::Discrete { .. } => state.action_history.dims() == [1, cfg.context_len],
-            WorldActionConfig::Continuous { dim } => {
-                state.action_history.dims() == [1, cfg.context_len, dim + 1]
-            }
-        };
-        if !valid_ah_shape
-            || state.action_history.device() != self.device
-            || state.action_history.dtype() != expected_ah_dt
-        {
-            return Err(WorldError::Invalid(format!(
-                "RolloutEngine::restore_state: invalid action_history ({:?}, {:?}, {})",
-                state.action_history.dims(),
-                state.action_history.device(),
-                state.action_history.dtype(),
-            )));
-        }
-        match (self.model.memory_shape(1, [h, w]), &state.memory) {
-            (None, None) => {}
-            (Some(expected_shape), Some(mem)) => {
-                if mem.dims() != expected_shape || mem.device() != self.device || mem.dtype() != self.dtype {
-                    return Err(WorldError::Invalid(format!(
-                        "RolloutEngine::restore_state: invalid memory ({:?}, {:?}, {}), expected ({expected_shape:?}, {:?}, {})",
-                        mem.dims(),
-                        mem.device(),
-                        mem.dtype(),
-                        self.device,
-                        self.dtype,
-                    )));
-                }
-            }
-            (Some(expected_shape), None) => {
-                return Err(WorldError::Invalid(format!(
-                    "RolloutEngine::restore_state: missing recurrent memory tensor (expected {expected_shape:?})"
-                )));
-            }
-            (None, Some(mem)) => {
-                return Err(WorldError::Invalid(format!(
-                    "RolloutEngine::restore_state: unexpected recurrent memory tensor {:?} for stateless model",
-                    mem.dims()
-                )));
-            }
-        }
+        let expected_c = self.model.codec().latent_channels() * cfg.context_len;
+        let (h, w) = validate_state_context(
+            &state.context,
+            1,
+            expected_c,
+            self.device,
+            self.dtype,
+            "RolloutEngine::restore_state",
+        )?;
+        validate_action_history(
+            &state.action_history,
+            &cfg.action,
+            1,
+            cfg.context_len,
+            self.device,
+            self.dtype,
+            "RolloutEngine::restore_state",
+        )?;
+        validate_memory(
+            &self.model,
+            &state.memory,
+            1,
+            [h, w],
+            self.device,
+            self.dtype,
+            "RolloutEngine::restore_state",
+        )?;
         self.state = state;
         Ok(())
     }
@@ -610,36 +527,15 @@ impl<W: WorldModel> RolloutEngine<W> {
                     out.push(full_action);
                     mask |= SLOT_NEXT_ACT_HIST;
                 }
-                match (expected_mem_shape, sampled.memory) {
-                    (Some(exp_shape), Some(next_mem)) => {
-                        if next_mem.dims() != exp_shape || next_mem.device() != engine_device {
-                            return Err(WorldError::Invalid(format!(
-                                "RolloutEngine::step: model returned memory ({:?}, {:?}), expected ({exp_shape:?}, {:?})",
-                                next_mem.dims(),
-                                next_mem.device(),
-                                engine_device,
-                            )));
-                        }
-                        let next_mem = if next_mem.dtype() == engine_dtype {
-                            next_mem
-                        } else {
-                            next_mem.to_dtype(engine_dtype)?
-                        };
-                        out.push(next_mem);
-                        mask |= SLOT_NEXT_MEMORY;
-                    }
-                    (Some(exp_shape), None) => {
-                        return Err(WorldError::Invalid(format!(
-                            "RolloutEngine::step: stateful model omitted memory_out (expected {exp_shape:?})"
-                        )));
-                    }
-                    (None, Some(next_mem)) => {
-                        return Err(WorldError::Invalid(format!(
-                            "RolloutEngine::step: stateless model unexpectedly returned memory_out {:?}",
-                            next_mem.dims()
-                        )));
-                    }
-                    (None, None) => {}
+                if let Some(next_mem) = validate_step_memory(
+                    expected_mem_shape,
+                    sampled.memory,
+                    engine_device,
+                    engine_dtype,
+                    "RolloutEngine::step",
+                )? {
+                    out.push(next_mem);
+                    mask |= SLOT_NEXT_MEMORY;
                 }
                 recorded_mask.set(Some(mask));
                 Ok(out)
@@ -741,23 +637,6 @@ impl<W: WorldModel> RolloutEngine<W> {
     }
 }
 
-fn init_memory<W: WorldModel>(
-    model: &W,
-    latent_hw: [usize; 2],
-    dtype: DType,
-    device: Device,
-) -> Result<Option<Tensor>> {
-    let Some(shape) = model.memory_shape(1, latent_hw) else {
-        return Ok(None);
-    };
-    if shape.contains(&0) {
-        return Err(WorldError::Invalid(format!(
-            "RolloutEngine: invalid memory_shape {shape:?} for latent_hw {latent_hw:?}"
-        )));
-    }
-    Ok(Some(Tensor::zeros_with(shape, dtype, device)?))
-}
-
 fn build_discrete_action_cache(
     cfg: &WorldActionConfig,
     use_history: bool,
@@ -777,80 +656,5 @@ fn build_discrete_action_cache(
             Ok(cache)
         }
         WorldActionConfig::Continuous { .. } => Ok(Vec::new()),
-    }
-}
-
-fn empty_action_history(
-    cfg: &WorldActionConfig,
-    context_len: usize,
-    dtype: DType,
-    device: Device,
-) -> Result<Tensor> {
-    Ok(match *cfg {
-        WorldActionConfig::Discrete { num_actions } => {
-            Tensor::full_with([1, context_len], num_actions as f64, DType::U32, device)?
-        }
-        WorldActionConfig::Continuous { dim } => {
-            Tensor::zeros_with([1, context_len, dim + 1], dtype, device)?
-        }
-    })
-}
-
-fn build_action_history(
-    cfg: &WorldActionConfig,
-    context_len: usize,
-    context_actions: &[Action],
-    dtype: DType,
-    device: Device,
-) -> Result<Tensor> {
-    let keep = context_actions.len().min(context_len.saturating_sub(1));
-    if keep == 0 {
-        return empty_action_history(cfg, context_len, dtype, device);
-    }
-    let tail_start = context_actions.len() - keep;
-    let tail = &context_actions[tail_start..];
-    let start_slot = context_len - keep;
-    match *cfg {
-        WorldActionConfig::Discrete { num_actions } => {
-            let mut buf = vec![num_actions as u32; context_len];
-            for (offset, act) in tail.iter().enumerate() {
-                match act {
-                    Action::Discrete(idx) if (*idx as usize) < num_actions => {
-                        buf[start_slot + offset] = *idx;
-                    }
-                    other => {
-                        return Err(WorldError::Invalid(format!(
-                            "context_actions[{}] {other:?} invalid for Discrete({num_actions})",
-                            tail_start + offset
-                        )));
-                    }
-                }
-            }
-            let t = Tensor::from_vec(buf, [1, context_len])?;
-            Ok(if device.is_cpu() { t } else { t.to_device(device)? })
-        }
-        WorldActionConfig::Continuous { dim } => {
-            let mut buf = vec![0.0f32; context_len * (dim + 1)];
-            for (offset, act) in tail.iter().enumerate() {
-                match act {
-                    Action::Continuous(vals) if vals.len() == dim && vals.iter().all(|v| v.is_finite()) => {
-                        let base = (start_slot + offset) * (dim + 1);
-                        buf[base..base + dim].copy_from_slice(vals);
-                        buf[base + dim] = 1.0;
-                    }
-                    other => {
-                        return Err(WorldError::Invalid(format!(
-                            "context_actions[{}] {other:?} invalid for Continuous({dim})",
-                            tail_start + offset
-                        )));
-                    }
-                }
-            }
-            let mut t = Tensor::from_vec(buf, [1, context_len, dim + 1])?;
-            if dtype != DType::F32 {
-                t = t.to_dtype(dtype)?;
-            }
-            Ok(if device.is_cpu() { t } else { t.to_device(device)? })
-        }
     }
 }
