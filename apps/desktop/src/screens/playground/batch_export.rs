@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use super::batch::{BatchItemResult, BatchItemStatus, batch_tile_label};
 use super::{box_class_name, safe_score, slugify};
-use crate::api::{PredictResponse, ScoredBox};
+use crate::api::{PredictResponse, ScoredBox, Timing};
 use crate::app::FoloApp;
 use crate::ui::{counted, plural, push_csv_safe_text};
 
@@ -47,38 +47,60 @@ pub fn batch_detections_json(
     total_images: usize,
     entries: &[BatchImageExport<'_>],
 ) -> anyhow::Result<String> {
-    let images: Vec<_> = entries
+    #[derive(serde::Serialize)]
+    struct ImageEntry<'a> {
+        filename: &'a str,
+        width: u32,
+        height: u32,
+        device: &'a str,
+        cold: bool,
+        timing: &'a Timing,
+        detection_count: usize,
+        detections: &'a [&'a ScoredBox],
+    }
+    #[derive(serde::Serialize)]
+    struct BatchExport<'a> {
+        mode: &'static str,
+        model: &'a str,
+        model_id: &'a str,
+        conf: f32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        per_class_conf: Option<&'a BTreeMap<u32, f32>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        iou: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        class_filter: Option<u32>,
+        total_images: usize,
+        exported_images: usize,
+        total_detections: usize,
+        images: Vec<ImageEntry<'a>>,
+    }
+    let images = entries
         .iter()
-        .map(|e| {
-            serde_json::json!({
-                "filename": e.filename, "width": e.width, "height": e.height,
-                "device": e.pred.device, "cold": e.pred.cold, "timing": e.pred.timing,
-                "detection_count": e.boxes.len(), "detections": e.boxes,
-            })
+        .map(|e| ImageEntry {
+            filename: e.filename,
+            width: e.width,
+            height: e.height,
+            device: &e.pred.device,
+            cold: e.pred.cold,
+            timing: &e.pred.timing,
+            detection_count: e.boxes.len(),
+            detections: e.boxes,
         })
         .collect();
-    let mut obj = serde_json::Map::from_iter([
-        ("mode".into(), serde_json::json!("batch")),
-        ("model".into(), serde_json::json!(model)),
-        ("model_id".into(), serde_json::json!(model_id)),
-        ("conf".into(), serde_json::json!(conf)),
-    ]);
-    if let Some(m) = per_class_conf.filter(|m| !m.is_empty()) {
-        obj.insert("per_class_conf".into(), serde_json::to_value(m)?);
-    }
-    if let Some(v) = iou {
-        obj.insert("iou".into(), serde_json::json!(v));
-    }
-    if let Some(v) = class_filter {
-        obj.insert("class_filter".into(), serde_json::json!(v));
-    }
-    obj.extend([
-        ("total_images".into(), serde_json::json!(total_images)),
-        ("exported_images".into(), serde_json::json!(entries.len())),
-        ("total_detections".into(), serde_json::json!(entries.iter().map(|e| e.boxes.len()).sum::<usize>())),
-        ("images".into(), serde_json::Value::Array(images)),
-    ]);
-    Ok(serde_json::to_string_pretty(&serde_json::Value::Object(obj))?)
+    Ok(serde_json::to_string_pretty(&BatchExport {
+        mode: "batch",
+        model,
+        model_id,
+        conf,
+        per_class_conf: per_class_conf.filter(|m| !m.is_empty()),
+        iou,
+        class_filter,
+        total_images,
+        exported_images: entries.len(),
+        total_detections: entries.iter().map(|e| e.boxes.len()).sum(),
+        images,
+    })?)
 }
 
 /// Formats completed Playground batch detections as RFC 4180 CSV with LF (`\n`) record endings.
@@ -335,20 +357,22 @@ mod tests {
                 "\"dir/img, 01.jpg\",class 2,0.0000,50.00,40.00,30.00,60.00,0.00,20.00",
             ]
         );
-        let v: serde_json::Value = serde_json::from_str(
-            &batch_detections_json(
-                "folo-n",
-                "m_1",
-                0.25,
-                None,
-                Some(0.7),
-                None,
-                3,
-                &[exp("a.jpg", 640, 480, &p3, &r3), exp("b.jpg", 640, 480, &p2, &r2)],
-            )
-            .unwrap(),
+        let raw = batch_detections_json(
+            "folo-n",
+            "m_1",
+            0.3,
+            None,
+            Some(0.7),
+            None,
+            3,
+            &[exp("a.jpg", 640, 480, &p3, &r3), exp("b.jpg", 640, 480, &p2, &r2)],
         )
         .unwrap();
+        assert!(raw.contains("\"conf\": 0.3,") && raw.contains("\"iou\": 0.7,"));
+        assert!(!raw.contains("\"per_class_conf\"") && !raw.contains("\"class_filter\""));
+        assert!(raw.find("\"mode\"").unwrap() < raw.find("\"conf\"").unwrap());
+        assert!(raw.find("\"conf\"").unwrap() < raw.find("\"images\"").unwrap());
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert!(
             v["mode"] == "batch"
                 && v["model"] == "folo-n"

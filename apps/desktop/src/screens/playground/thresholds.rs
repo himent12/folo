@@ -136,43 +136,62 @@ pub fn map_per_class_to_classes(
         .collect()
 }
 
-fn class_row_json(
+#[derive(serde::Serialize)]
+struct ClassRow<'a> {
     class: u32,
-    classes: &[String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
     best_conf: f32,
     best_f1: f32,
     precision: f32,
     recall: f32,
     truths: u64,
     preds: u64,
-) -> Value {
-    let mut m = serde_json::Map::from_iter([("class".into(), class.into())]);
-    if let Some(name) = classes.get(class as usize) {
-        m.insert("name".into(), name.clone().into());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn class_row<'a>(
+    class: u32,
+    classes: &'a [String],
+    best_conf: f32,
+    best_f1: f32,
+    precision: f32,
+    recall: f32,
+    truths: u64,
+    preds: u64,
+) -> ClassRow<'a> {
+    ClassRow {
+        class,
+        name: classes.get(class as usize).map(String::as_str),
+        best_conf,
+        best_f1,
+        precision,
+        recall,
+        truths,
+        preds,
     }
-    m.extend([
-        ("best_conf".into(), serde_json::json!(best_conf)),
-        ("best_f1".into(), serde_json::json!(best_f1)),
-        ("precision".into(), serde_json::json!(precision)),
-        ("recall".into(), serde_json::json!(recall)),
-        ("truths".into(), truths.into()),
-        ("preds".into(), preds.into()),
-    ]);
-    Value::Object(m)
 }
 
 fn serialize_thresholds(
     global: OperatingPoint,
     macro_f1: f32,
-    per_class: Vec<Value>,
+    per_class: Vec<ClassRow<'_>>,
 ) -> anyhow::Result<String> {
-    Ok(serde_json::to_string_pretty(&serde_json::json!({
-        "schema": "folo.thresholds.v1",
-        "default_conf": global.best_conf,
-        "global": global,
-        "macro_f1": macro_f1,
-        "per_class": per_class,
-    }))?)
+    #[derive(serde::Serialize)]
+    struct Export<'a> {
+        schema: &'static str,
+        default_conf: f32,
+        global: OperatingPoint,
+        macro_f1: f32,
+        per_class: Vec<ClassRow<'a>>,
+    }
+    Ok(serde_json::to_string_pretty(&Export {
+        schema: "folo.thresholds.v1",
+        default_conf: global.best_conf,
+        global,
+        macro_f1,
+        per_class,
+    })?)
 }
 
 /// Exports the active global and per-class thresholds as pretty-printed JSON compatible with
@@ -183,7 +202,7 @@ pub fn export_thresholds_json(
     classes: &[String],
 ) -> anyhow::Result<String> {
     let g = round_conf(global_conf);
-    let mk = |c: u32, v: f32| class_row_json(c, classes, round_conf(v), 0., 0., 0., 0, 0);
+    let mk = |c: u32, v: f32| class_row(c, classes, round_conf(v), 0., 0., 0., 0, 0);
     let entries = if !per_class.is_empty() {
         per_class.iter().filter(|(_, v)| valid_unit(**v)).map(|(&c, &v)| mk(c, v)).collect()
     } else if !classes.is_empty() {
@@ -209,7 +228,7 @@ pub(crate) fn calibrated_classes(
 pub fn export_calibration_json(cal: &ThresholdCalibration, classes: &[String]) -> anyhow::Result<String> {
     let entries = calibrated_classes(cal)
         .map(|c| {
-            class_row_json(c.class, classes, c.best_conf, c.best_f1, c.precision, c.recall, c.truths, c.preds)
+            class_row(c.class, classes, c.best_conf, c.best_f1, c.precision, c.recall, c.truths, c.preds)
         })
         .collect();
     serialize_thresholds(cal.global, cal.macro_f1, entries)
@@ -858,6 +877,11 @@ mod tests {
 
         let ov2 = BTreeMap::from([(0, 0.375), (1, 0.62)]);
         let json = export_thresholds_json(0.30, &ov2, &from[..2]).unwrap();
+        assert!(json.contains("\"default_conf\": 0.3,") && json.contains("\"best_conf\": 0.62,"));
+        assert!(json.find("\"schema\"").unwrap() < json.find("\"default_conf\"").unwrap());
+        assert!(json.find("\"default_conf\"").unwrap() < json.find("\"per_class\"").unwrap());
+        let no_name = export_thresholds_json(0.30, &BTreeMap::from([(9, 0.62)]), &from[..2]).unwrap();
+        assert!(!no_name.contains("\"name\""));
         let cal: ThresholdCalibration = serde_json::from_str(&json).expect("valid ThresholdCalibration");
         cal.validate().expect("passes folo_vision validation");
         assert!(

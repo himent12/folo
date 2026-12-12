@@ -36,7 +36,13 @@ impl ImageSort {
         [Self::Default, Self::NameAsc, Self::NameDesc, Self::MostBoxes, Self::FewestBoxes];
 
     pub fn label(self) -> &'static str {
-        ["Order", "Name A–Z", "Name Z–A", "Most boxes", "Fewest boxes"][self as usize]
+        match self {
+            Self::Default => "Order",
+            Self::NameAsc => "Name A–Z",
+            Self::NameDesc => "Name Z–A",
+            Self::MostBoxes => "Most boxes",
+            Self::FewestBoxes => "Fewest boxes",
+        }
     }
 }
 
