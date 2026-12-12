@@ -103,7 +103,9 @@ export function pickOffer(offers: readonly CloudOffer[], needBytes: number | nul
   const cheapest = (list: CloudOffer[]) => list.reduce((a, b) => ((b.price_per_hour ?? 0) < (a.price_per_hour ?? 0) ? b : a));
   if (needBytes === null) return cheapest(open).id;
   const fit = open.filter((o) => o.vram_bytes >= needBytes);
-  return cheapest(fit.length ? fit : open.filter((o) => o.vram_bytes === Math.max(...open.map((x) => x.vram_bytes)))).id;
+  if (fit.length) return cheapest(fit).id;
+  const most = open.reduce((m, o) => Math.max(m, o.vram_bytes), 0);
+  return cheapest(open.filter((o) => o.vram_bytes === most)).id;
 }
 
 export const defaultMaxHours = (highSeconds: number | null | undefined): number =>

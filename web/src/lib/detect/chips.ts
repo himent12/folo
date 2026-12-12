@@ -18,7 +18,10 @@ export function placeChips(boxes: (ChipBox | null)[], b: ChipBounds, chipH = CHI
   const others: SizedBox[] = [], rowOthers: SizedBox[] = [], rowPlaced: { x: number; y: number; w: number }[] = [];
   const rows: { side: ChipSide; y: number; rank: number }[] = [], xs = new Set<number>(), out: (Placement | null)[] = new Array(n);
 
-  const hitsRow = (x: number, w: number) => rowPlaced.some((p) => x < p.x + p.w && x + w > p.x);
+  const hitsRow = (x: number, w: number) => {
+    for (let k = 0; k < rowPlaced.length; k++) { const p = rowPlaced[k]!; if (x < p.x + p.w && x + w > p.x) return true; }
+    return false;
+  };
   const coversRow = (x: number, w: number) => {
     let count = 0;
     for (let k = 0; k < rowOthers.length; k++) { const o = rowOthers[k]!; if (x < o.x + o.w - 2 && x + w > o.x + 2) count++; }
@@ -66,7 +69,8 @@ export function placeChips(boxes: (ChipBox | null)[], b: ChipBounds, chipH = CHI
       for (let k = 0; k < others.length; k++) { const o = others[k]!; if (ry < o.y + o.h - 2 && ry2 > o.y + 2) rowOthers.push(o); }
 
       if (row.side === 'beside') {
-        for (const x of [own!.x - box.w - 3, own!.x + own!.w + 3]) {
+        for (let s = 0; s < 2; s++) {
+          const x = s === 0 ? own!.x - box.w - 3 : own!.x + own!.w + 3;
           if (x < b.minX || x + box.w > b.maxX) continue;
           const cv = coversRow(x, box.w);
           consider(x, ry, 'beside', cv * 100 + row.rank * 10, !hitsRow(x, box.w) && !cv);

@@ -45,11 +45,11 @@ const PARTS: Record<string, string> = {
   issues: 'the dataset check', system: 'the system information', throughput: 'the throughput table',
   cli: 'the command', catalog: 'the conditions', result: 'the result', estimate: 'the estimate',
 };
-const REFUSED_HINT: Record<string, string> = {
-  [NOT_FOLO]: 'Check the server address in Connection settings and test it again.',
-  [SIGN_IN]: 'Sign in with your server provider, then retry. You can also switch servers in Connection settings.',
-  [TOKEN_WALL]: 'Choose a FOLO server that allows access from Studio.',
-};
+const REFUSED_HINT = new Map<string, string>([
+  [NOT_FOLO, 'Check the server address in Connection settings and test it again.'],
+  [SIGN_IN, 'Sign in with your server provider, then retry. You can also switch servers in Connection settings.'],
+  [TOKEN_WALL, 'Choose a FOLO server that allows access from Studio.'],
+]);
 
 export function readOf(request: string | undefined): string | null {
   const m = /^GET \/api\/(.+)$/.exec(request ?? '');
@@ -84,7 +84,7 @@ export default function ErrorState(props: ErrorStateProps) {
     if (offline.get()) return props.featured ? 'Check the server address or start a local server in your terminal.' : 'Start `folo serve`, or check the server URL.';
     if (gone.get()) return undefined;
     if (props.hint) return props.hint;
-    if (connectRefused.get()) return REFUSED_HINT[raw.get()] ?? 'Ask the server owner for access or choose another server in Connection settings.';
+    if (connectRefused.get()) return REFUSED_HINT.get(raw.get()) ?? 'Ask the server owner for access or choose another server in Connection settings.';
     const h = props.error instanceof ApiError ? userHint(props.error) : null;
     return h ? sentence(h) : undefined;
   });
