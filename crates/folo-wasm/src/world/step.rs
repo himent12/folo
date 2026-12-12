@@ -10,7 +10,7 @@ use super::WorldRuntime;
 use super::options::{WorldStepOptions, WorldStepOutput};
 use crate::detector::{Instant, err, ms};
 use crate::runtime::{
-    TensorDownloadBatch, TxnGuard, decode_done_host, decode_reward_host, ensure_f32, step_shadow_env,
+    TensorDownloadBatch, TxnGuard, decode_done_flag_host, decode_reward_host, ensure_f32, step_shadow_env,
     validate_step_action,
 };
 
@@ -76,7 +76,7 @@ impl WorldRuntime {
 
         let rgba = neg_one_planar_to_rgba(&frame_h.to_vec::<f32>().map_err(err)?, width, height)?;
         let reward = decode_reward_host(reward_h.as_ref())?;
-        let (_, done) = decode_done_host(done_h.as_ref())?;
+        let done = decode_done_flag_host(done_h.as_ref())?;
 
         let real = {
             let mut inner = self.inner.borrow_mut();

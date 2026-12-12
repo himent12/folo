@@ -3,7 +3,7 @@
 //! shadow-environment creation/stepping, and backend loading.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -103,16 +103,16 @@ impl<W: OmniModel + 'static> OmniModel for SharedModel<W> {
     }
 }
 
-/// Bounded O(1) snapshot table with oldest-entry eviction and wrapping non-zero `u32` handles.
+/// Bounded snapshot table with oldest-entry FIFO eviction and wrapping non-zero `u32` handles.
 pub(crate) struct SnapshotTable<S> {
-    entries: BTreeMap<u32, S>,
+    entries: VecDeque<(u32, S)>,
     max: usize,
     next_id: u32,
 }
 
 impl<S> SnapshotTable<S> {
     pub(crate) fn new(max: usize) -> Self {
-        Self { entries: BTreeMap::new(), max: max.max(1), next_id: 1 }
+        Self { entries: VecDeque::new(), max: max.max(1), next_id: 1 }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -120,26 +120,28 @@ impl<S> SnapshotTable<S> {
     }
 
     pub(crate) fn get(&self, id: u32) -> Option<&S> {
-        self.entries.get(&id)
+        self.entries.iter().find(|(k, _)| *k == id).map(|(_, v)| v)
     }
 
     pub(crate) fn remove(&mut self, id: u32) {
-        self.entries.remove(&id);
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == id) {
+            self.entries.remove(pos);
+        }
     }
 
     pub(crate) fn insert(&mut self, snap: S) -> u32 {
         while self.entries.len() >= self.max {
-            self.entries.pop_first();
+            self.entries.pop_front();
         }
         let mut id = self.next_id;
-        while id == 0 || self.entries.contains_key(&id) {
+        while id == 0 || self.entries.iter().any(|(k, _)| *k == id) {
             id = id.wrapping_add(1);
         }
         self.next_id = id.wrapping_add(1);
         if self.next_id == 0 {
             self.next_id = 1;
         }
-        self.entries.insert(id, snap);
+        self.entries.push_back((id, snap));
         id
     }
 }
@@ -290,6 +292,7 @@ pub(crate) fn apply_gpu_precision<F: FnOnce() -> Result<(), String>>(
 }
 
 /// Try loading onto WebGPU when `backend != Cpu`, falling back to CPU on `BackendChoice::Auto`.
+/// `parse` receives `keep_source`: `true` only when a second CPU fallback parse may still be needed.
 pub(crate) async fn load_with_backend_fallback<M, T, Parse, LoadGpu, Fut, BuildCpu>(
     backend: BackendChoice,
     mut parse: Parse,
@@ -297,18 +300,18 @@ pub(crate) async fn load_with_backend_fallback<M, T, Parse, LoadGpu, Fut, BuildC
     build_cpu: BuildCpu,
 ) -> Result<T, String>
 where
-    Parse: FnMut() -> Result<M, String>,
+    Parse: FnMut(bool) -> Result<M, String>,
     LoadGpu: FnOnce(M) -> Fut,
     Fut: Future<Output = Result<T, String>>,
     BuildCpu: FnOnce(M, Option<String>) -> Result<T, String>,
 {
-    let model = parse()?;
+    let model = parse(backend == BackendChoice::Auto)?;
     if backend == BackendChoice::Cpu {
         return build_cpu(model, None);
     }
     match load_gpu(model).await {
         Ok(rt) => Ok(rt),
-        Err(e) if backend == BackendChoice::Auto => build_cpu(parse()?, Some(e)),
+        Err(e) if backend == BackendChoice::Auto => build_cpu(parse(false)?, Some(e)),
         Err(e) => Err(format!("WebGPU backend unavailable: {e}")),
     }
 }
@@ -405,16 +408,52 @@ pub(crate) fn decode_reward_host(t: Option<&Tensor>) -> Result<Option<f32>, Stri
     Ok(Some(symexp_f32(v.first().copied().unwrap_or(0.0))))
 }
 
-pub(crate) fn decode_done_host(t: Option<&Tensor>) -> Result<(Option<f32>, Option<bool>), String> {
-    let Some(t) = t else { return Ok((None, None)) };
+fn decode_done_logits_host(t: Option<&Tensor>) -> Result<Option<(f32, f32)>, String> {
+    let Some(t) = t else { return Ok(None) };
     let v = t.to_vec::<f32>().map_err(err)?;
     if v.len() < 2 {
         return Err(format!("done_logits expected 2 values, got {}", v.len()));
     }
-    let (running, done_logit) = (v[0], v[1]);
+    Ok(Some((v[0], v[1])))
+}
+
+/// World-model done flag matching native `RolloutStep::done()` (`done_logit > running`).
+pub(crate) fn decode_done_flag_host(t: Option<&Tensor>) -> Result<Option<bool>, String> {
+    Ok(decode_done_logits_host(t)?.map(|(running, done_logit)| done_logit > running))
+}
+
+/// Strict Omni done decoder returning `(done_prob, done_flag)` and rejecting non-finite logits.
+pub(crate) fn decode_done_host(t: Option<&Tensor>) -> Result<(Option<f32>, Option<bool>), String> {
+    let Some((running, done_logit)) = decode_done_logits_host(t)? else { return Ok((None, None)) };
     if !running.is_finite() || !done_logit.is_finite() {
         return Err(format!("done_logits contains non-finite values ({running}, {done_logit})"));
     }
     let prob = folo_omni::OmniRolloutStep::done_prob_from_logits(running, done_logit).map_err(err)?;
     Ok((Some(prob), Some(done_logit > running)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_table_evicts_oldest_across_u32_wraparound() {
+        let mut table = SnapshotTable::new(2);
+        table.next_id = u32::MAX;
+        let oldest = table.insert("a");
+        let newer = table.insert("b");
+        assert_eq!((oldest, newer), (u32::MAX, 1));
+        let newest = table.insert("c");
+        assert_eq!(
+            (newest, table.get(oldest), table.get(newer), table.get(newest)),
+            (2, None, Some(&"b"), Some(&"c"))
+        );
+    }
+
+    #[test]
+    fn decode_done_flag_matches_native_for_infinite_logits() {
+        let t = Tensor::from_slice(&[0.0f32, f32::INFINITY], [1, 2]).unwrap();
+        assert_eq!(decode_done_flag_host(Some(&t)).unwrap(), Some(true));
+        assert!(decode_done_host(Some(&t)).is_err());
+    }
 }

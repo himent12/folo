@@ -27,7 +27,7 @@ impl BestTracker {
         self.imagined_steps = self.imagined_steps.saturating_add(eval.imagined_steps);
         self.branches_evaluated = self.branches_evaluated.saturating_add(sequences.len());
         for (idx, &ret) in eval.returns.iter().enumerate() {
-            if self.seq.is_empty() || ret > self.ret {
+            if self.seq.is_empty() || cmp_desc_f64(ret, self.ret) == std::cmp::Ordering::Less {
                 self.ret = ret;
                 self.surv = eval.survivals[idx];
                 self.seq = sequences[idx].clone();

@@ -21,10 +21,16 @@ impl WorldRuntime {
     /// or CPU, and construct a ready-to-step [`WorldRuntime`].
     pub async fn load(bytes: Vec<u8>, opts: WorldLoadOptions) -> Result<Self, String> {
         opts.validate()?;
+        let mut raw = Some(bytes);
         load_with_backend_fallback(
             opts.backend,
-            || {
-                let (model, meta) = load_world_weights_from_bytes(bytes.clone()).map_err(err)?;
+            |keep_source| {
+                let buf = if keep_source {
+                    raw.as_ref().expect("bytes available for first load").clone()
+                } else {
+                    raw.take().expect("bytes available for final load")
+                };
+                let (model, meta) = load_world_weights_from_bytes(buf).map_err(err)?;
                 if model.config().latent_space {
                     return Err(
                         "this world model operates in latent space (latent_space=true) and requires paired WorldVae weights; call load_with_vae (JS: FoloWorld.loadWithVae) with both model and VAE .folo bytes"
@@ -50,7 +56,7 @@ impl WorldRuntime {
         opts.validate()?;
         load_with_backend_fallback(
             opts.backend,
-            || load_latent_pair(model_bytes, vae_bytes),
+            |_| load_latent_pair(model_bytes, vae_bytes),
             |(m, meta)| Self::load_gpu_model(m, meta, &opts, WorldEngine::latent),
             |(m, meta), fb| Self::build_cpu_model(m, meta, &opts, fb, WorldEngine::latent),
         )

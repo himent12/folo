@@ -487,7 +487,10 @@ impl WorldPlanOptions {
                 "plan: combined imagined transitions ({branch_work}) exceeds browser cap ({MAX_WORLD_PLAN_IMAGINED_STEPS}); reduce horizon, branches, iterations, or actionRepeat"
             ));
         }
-        let nfe_per_step = if sample_cfg.solver == OdeSolver::Euler { 1 } else { 2 };
+        let nfe_per_step = match sample_cfg.solver {
+            OdeSolver::Euler => 1,
+            OdeSolver::Midpoint | OdeSolver::Heun => 2,
+        };
         let total_nfe = branch_work.saturating_mul(sample_cfg.num_steps).saturating_mul(nfe_per_step);
         if total_nfe > MAX_WORLD_PLAN_NFE_WORK {
             return Err(format!(

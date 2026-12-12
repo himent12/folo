@@ -32,7 +32,7 @@ impl OmniRuntime {
         if let Some(ref vae_bytes) = opts.vae_bytes {
             return load_with_backend_fallback(
                 opts.backend,
-                || {
+                |_| {
                     let pair = load_latent_omni_pair(&bytes, vae_bytes)?;
                     validate_model_dimensions(&pair.0)?;
                     Ok(pair)
@@ -42,10 +42,16 @@ impl OmniRuntime {
             )
             .await;
         }
+        let mut raw = Some(bytes);
         load_with_backend_fallback(
             opts.backend,
-            || {
-                let (model, meta) = load_omni_weights_from_bytes(bytes.clone()).map_err(err)?;
+            |keep_source| {
+                let buf = if keep_source {
+                    raw.as_ref().expect("bytes available for first load").clone()
+                } else {
+                    raw.take().expect("bytes available for final load")
+                };
+                let (model, meta) = load_omni_weights_from_bytes(buf).map_err(err)?;
                 if model.config().latent_space {
                     return Err(
                         "this omni model operates in latent space (latent_space=true) and requires paired WorldVae weights via options.vaeBytes"

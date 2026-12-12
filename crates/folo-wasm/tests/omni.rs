@@ -619,6 +619,19 @@ fn omni_objectives_continuous_and_gpu_parity() {
         assert!(out.step.shadow_rgba.is_some());
     }
 
+    // Also verify `serde_json::from_value` (used by JS bindings) with flattened aliases and explicit nulls.
+    let via_val: OmniPlanOptions = serde_json::from_value(serde_json::json!({
+        "strategy": "cem",
+        "numSamples": 8,
+        "numElites": 2,
+        "valueWeight": null,
+        "policyPriorFraction": null
+    }))
+    .unwrap();
+    assert_eq!(
+        (via_val.world.strategy, via_val.world.branches, via_val.world.elites, via_val.value_weight),
+        (Some(WorldPlanStrategy::Cem), Some(8), Some(2), None)
+    );
     // camelCase JSON deserialization of OmniPlanOptions (objectives + wave-2 policy fields).
     let parsed: OmniPlanOptions = serde_json::from_str(
         r#"{"strategy":"beam","horizon":3,"beamWidth":2,"valueWeight":0.75,"policyPriorFraction":0.35,"policyPriorWeight":0.2,"fastFuturePrior":true,"fastFutureRlFeatures":true,"objectives":[{"kind":"neuralReward","weight":0.5},{"kind":"approach","actorClass":"player","targetClass":"goal"},{"kind":"avoid","actorClass":"player","hazardClass":"hazard","minDistNorm":0.25,"penalty":3.0},{"kind":"alignAxis","actorClass":"player","targetClass":"goal","axis":"y"},{"kind":"keepVisible","className":"goal","bonus":0.75}]}"#,
@@ -721,6 +734,7 @@ fn omni_objectives_continuous_and_gpu_parity() {
     assert!(sg.rgba.iter().zip(&sc.rgba).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0) <= 2);
     assert!(
         (sg.reward.unwrap() - sc.reward.unwrap()).abs() < 1e-2
+            && (sg.done_prob.unwrap() - sc.done_prob.unwrap()).abs() < 1e-2
             && sg.done == sc.done
             && sg.anticipated_detections.len() == sc.anticipated_detections.len()
     );
@@ -738,7 +752,10 @@ fn omni_objectives_continuous_and_gpu_parity() {
             pollster::block_on(gpu.detect_next_rgba(&f, 32, 32, act, to)).unwrap(),
         );
         assert_eq!((tg.used_prior, tg.detections.len()), (fuse, tc.detections.len()));
-        assert!((tg.reward.unwrap() - tc.reward.unwrap()).abs() < 1e-2);
+        assert!(
+            (tg.reward.unwrap() - tc.reward.unwrap()).abs() < 1e-2
+                && (tg.done_prob.unwrap() - tc.done_prob.unwrap()).abs() < 1e-2
+        );
     }
     assert_eq!(
         pollster::block_on(gpu.plan_and_step(OmniPlanOptions {
