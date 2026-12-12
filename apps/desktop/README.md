@@ -189,13 +189,20 @@ for a remote FOLO server and `--scenario cloud-connect+colab` for Colab.
 On Windows, [UI Automation](ui/README.md#windows-ui-automation) exposes the sidebar, named buttons and
 switches, numeric New run fields, and selected sliders, dropdowns and segmented controls. Focus Training
 charts to read the epoch and values. Arrow keys move through measurements and switch metrics. Loss readings
-use raw values. On a model, focus the confusion matrix and use the arrows to hear the actual and predicted
-class numbers, count and row percentage. Training datasets announce split and class counts. Model choices announce architecture,
+use raw values. On a model, focus the precision–recall chart and use Left and Right to inspect the curve.
+Select a numbered class row to pin its curve. In the confusion matrix, the arrows move between cells and
+announce both class numbers, the count and row percentage. With many classes, use the row and column
+arrows in the header to page each axis. Misses and false positives stay visible. Try
+`--scenario model+matrix-focus+many-classes` to inspect an 80-class example.
+
+Training datasets announce split and class counts. Model choices announce architecture,
 input size and available scores. Annotation rows report class number, dimensions and selection. File paths
 and user-supplied names stay private. Custom canvases and controls without a public name still need the
 app’s keyboard shortcuts.
 
 In **Labeling**, filter by review status or class. **Add box** focuses the canvas for keyboard editing.
+If neither the image nor the preview loads, choose **Retry image**. Your draft stays in the editor.
+The `label-job+image-error` scenario lets you exercise this recovery.
 Open **Shortcuts** for movement, resizing and selection keys. Hover or focus a thumbnail to read the filename
 and its review status. Small windows let you jump between the image and **Agent** with **Back to review**. See the
 [labeling guide](../../docs/LABELING.md#review-in-folo-desktop) for the class picker and review workflow.
@@ -204,7 +211,9 @@ In **World Models → Playground**, the live frame sits beside a directional pad
 Click a direction or **No-op** to advance one step. Custom action sets keep their own controls. **Compare branches**
 previews different actions from that step without advancing the session. If a new image fails to load,
 **Previous frame** identifies the step on screen. **Retry frame** fetches the current image again without
-stepping the simulation. Reset clears the previous simulation’s image. Use `--scenario world+frame-error`
+stepping the simulation. **Reset to seed** uses the selected environment and seed in the current
+session. **Restart with settings** starts a new session with all selected options. **Est. steps/s**
+uses the latest step latency. Use `--scenario world+frame-error`
 to check recovery. In short windows, the frame header also shows reward, latency and completion.
 
 ## Window

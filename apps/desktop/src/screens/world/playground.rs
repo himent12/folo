@@ -167,7 +167,7 @@ impl FoloApp {
                     this.world.seed = this.world.seed.wrapping_add(17) % 10_000;
                     cx.notify();
                 });
-            let start_label = if has_session { "Restart session" } else { "Start session" };
+            let start_label = if has_session { "Restart with settings" } else { "Start session" };
             let start_btn = ui.opt(
                 "world-start-session",
                 start_label,
@@ -178,7 +178,7 @@ impl FoloApp {
             );
             let reset_btn = ui.opt(
                 "world-reset-session",
-                "Reset",
+                "Reset to seed",
                 Btn::Secondary,
                 Some("icons/refresh-cw.svg"),
                 (!has_session).then_some("Start a session first").or(busy.then_some("Busy")),
@@ -225,7 +225,7 @@ impl FoloApp {
         // Live KPI strip + latency sparkline
         let step_str = self.world.session.as_ref().map_or_else(|| "–".into(), |s| int(s.step));
         let lat_str = self.world.last_latency_ms.map_or_else(|| "–".into(), |ms| format!("{ms:.1}"));
-        let fps_str = self
+        let step_rate = self
             .world
             .last_latency_ms
             .filter(|&ms| ms > 0.0)
@@ -245,7 +245,7 @@ impl FoloApp {
             hstack(space::S_6)
                 .child(div().grow().child(stat_at(t, "Step", step_str, "", None, KPI_VALUE)))
                 .child(div().grow().child(stat_at(t, "Latency", lat_str, "ms", None, KPI_VALUE)))
-                .child(div().grow().child(stat_at(t, "Frame rate", fps_str, "fps", None, KPI_VALUE)))
+                .child(div().grow().child(stat_at(t, "Est. steps/s", step_rate, "", None, KPI_VALUE)))
                 .child(div().grow().child(stat_at(t, "Reward", reward_str, "", None, KPI_VALUE)))
                 .child(div().grow().child(stat_at(t, "Done", done_str, "", None, KPI_VALUE)))
                 .child(

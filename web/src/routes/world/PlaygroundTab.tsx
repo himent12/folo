@@ -363,7 +363,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
               <div class="telemetry">
                 <KpiStrip flush label="Live rollout telemetry">
                   <Stat size="sm" label="Step" value={num(st.stepCount.get())} sub={st.lastDone.get() === null ? 'Done —' : st.lastDone.get() ? 'Done · Yes' : 'Done · No'} />
-                  <Stat size="sm" label="Frame rate" value={st.fps.get() !== null ? num(st.fps.get(), 1) : '—'} unit={st.fps.get() !== null ? 'fps' : undefined} />
+                  <Stat size="sm" label="Est. steps/s" value={st.fps.get() !== null ? num(st.fps.get(), 1) : '—'} />
                   <Stat size="sm" label="Latency" value={st.lastLatencyMs.get() !== null ? num(st.lastLatencyMs.get(), 1) : '—'} unit={st.lastLatencyMs.get() !== null ? 'ms' : undefined}
                     sub={() => <Sparkline values={st.latencyHistory.get()} width={88} height={16} color="var(--chart-1)" />} />
                   <Stat size="sm" label="Reward" value={st.lastReward.get() !== null ? num(st.lastReward.get(), 3) : '—'}

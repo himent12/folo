@@ -212,7 +212,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
   const browserDisabledReason = computed<string | null>(() => {
     if (runTarget.get()) return 'Mid-run checkpoint sessions run on the server.';
     if (model.get()?.latent_space) return 'Latent-space models run on the server.';
-    if (hub.mode === 'mock') return 'In-browser FoloWorld needs a live server with .folo weights.';
+    if (hub.mode === 'mock') return 'Browser inference requires model weights from a live server.';
     if (wasmWorldReady.get() === false) return 'folo-wasm is not built in public/folo-wasm/. Run scripts/build-wasm.sh (or build-wasm.ps1).';
     return null;
   });

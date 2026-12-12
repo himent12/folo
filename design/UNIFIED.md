@@ -116,7 +116,9 @@ hue. One rule at 3 classes and at 80. *From Studio → Desktop* (it drew every c
 
 **Confusion matrix.** Use one luminance ramp, the share in each cell, "Most confused" and "Most missed" lists
 beside it, and a Row % / Counts switch in the header. Studio chooses light or dark label ink against the active
-palette's ramp for both the matrix and benchmark heatmaps.
+palette's ramp for both the matrix and benchmark heatmaps. In Desktop, page the two axes separately,
+keep **Missed** and the false-positive row visible and show exact values above the grid. Row percentages
+always use the full row, including classes on other pages.
 
 ## 4. Screens
 
@@ -224,11 +226,12 @@ compute target visible while the form scrolls.
 **Labeling and World Models.** Keep progress, the selected item and the next action visible while editing boxes
 or inspecting episodes. Use the same horizon measurements in World Models run and evaluation reports, and
 align branch previews to the same step. On touch screens, Studio lets a swipe scroll until the user chooses
-**Draw**. In Desktop, **Add box** focuses the canvas for arrow-key edits. Shortcuts keeps help nearby and
+**Draw**. Both apps protect the draft and pause editing and approval while an image is unavailable.
+Require a fresh key press for each approval. In Desktop, **Add box** focuses the canvas for arrow-key edits. Shortcuts keeps help nearby and
 compact windows have jumps between review and agent controls. In Studio, the World Playground shows when
 the live frame has keyboard focus. Escape moves focus to Keyboard controls. Both apps label the last good
 image with its own step if the next frame fails to load. Reset clears the image. Both apps can retry the same
-frame without sending another action.
+frame without sending another action. Label the reciprocal of the latest step latency **Est. steps/s**.
 
 ## 5. What does not change
 

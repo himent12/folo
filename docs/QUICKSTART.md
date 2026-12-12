@@ -250,6 +250,7 @@ folo serve                      # http://127.0.0.1:7878
   to display the current step again without advancing the simulation. On a phone, **Back to frame**
   returns from **Session settings** to the simulation.
   **Compare branches** previews several choices from the same step without changing the live session.
+  **Est. steps/s** estimates how many steps could run in a second using the last step's latency.
   For repeatable starts, enter a nonnegative whole number as the seed in **Session settings**.
 - **Models.** Models are the finished runs' weights, plus every `.folo` file under `<data dir>/models/`. To bring in
   a model you trained with the CLI, copy it there: `mkdir -p ~/.folo/models && cp runs/shapes-n/weights/best.folo

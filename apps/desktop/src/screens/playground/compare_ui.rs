@@ -88,7 +88,7 @@ fn comparison_preview(
     }
     let total = summary.classes.len();
     let heading = if total > limit {
-        format!("Top changes · {limit} of {total}")
+        format!("Showing {limit} of {total} classes")
     } else {
         "Detections by class".into()
     };
@@ -263,7 +263,7 @@ impl FoloApp {
         } else {
             let mut parts = Vec::new();
             if let Some(n) = state.count {
-                parts.push(if n == 1 { "1 det".into() } else { format!("{n} dets") });
+                parts.push(if n == 1 { "1 box".into() } else { format!("{n} boxes") });
             }
             if let Some(lat) = state.latency {
                 parts.push(lat);
@@ -286,7 +286,7 @@ impl FoloApp {
             }
             (false, false, _) if self.play_stage_width(window) < 760. => state
                 .count
-                .map_or_else(String::new, |n| if n == 1 { "1 det".into() } else { format!("{n} dets") }),
+                .map_or_else(String::new, |n| if n == 1 { "1 box".into() } else { format!("{n} boxes") }),
             _ => status,
         };
         let header = row(6.)

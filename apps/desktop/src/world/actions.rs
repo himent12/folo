@@ -128,7 +128,7 @@ fn decode_session_frame(
         })?;
     let data = api.world_session_frame(session_id, &key)?;
     world_frame_image(data)
-        .ok_or_else(|| ApiError::new("bad_response", "Could not decode world session frame image"))
+        .ok_or_else(|| ApiError::new("bad_response", "Couldn’t display the current frame."))
 }
 
 fn spawn_delete_world_session(api: Arc<dyn Backend>, id: String, cx: &mut Context<FoloApp>) {

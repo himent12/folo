@@ -360,7 +360,7 @@ pub fn compare_pane_caption_parts(
     let meta = match count {
         None => "unavailable".into(),
         Some(n) => {
-            let det = if n == 1 { "1 det".into() } else { format!("{n} dets") };
+            let det = if n == 1 { "1 box".into() } else { format!("{n} boxes") };
             match total_ms.filter(|ms| ms.is_finite()) {
                 Some(ms) if cold => format!("{det} · {ms:.1} ms (cold)"),
                 Some(ms) => format!("{det} · {ms:.1} ms"),
@@ -610,7 +610,7 @@ mod tests {
         pb_c.cold = false;
         let sc = summarize_comparison(Some(&ra), Some(&rb), Some(&pa_c), Some(&pb_c));
         let cap = compare_pane_caption_parts("A", "shapes-n", Some(1), Some(2.0), true);
-        assert_eq!((cap.title.as_str(), cap.meta.as_str()), ("A · shapes-n", "1 det · 2.0 ms (cold)"));
+        assert_eq!((cap.title.as_str(), cap.meta.as_str()), ("A · shapes-n", "1 box · 2.0 ms (cold)"));
         let vc = export_json("val_001.png", None, None, None, &sc, &pa_c, &ra, &pb_c, &rb);
         assert!(
             vc["comparison"]["cold_a"] == true
