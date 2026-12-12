@@ -2,6 +2,8 @@
 import type { CloudAvailability, CloudInstanceStatus, CloudOffer, CloudPhase, CloudProvider, Run, RunCloud, SystemInfo, TransferProgress } from './api/types';
 import { bytes, deviceName, hoursText, pct, pricePerHour, usd } from './format';
 
+export const COLAB_SWARM_FEATURE = 'colab_swarm', MAX_SWARM_SIZE = 8;
+export const validSwarmSize = (n: number | null | undefined): n is number => n != null && Number.isInteger(n) && n >= 1 && n <= MAX_SWARM_SIZE;
 export const CLOUD_SPOT_RESUME_FEATURE = 'cloud_spot_resume', DEFAULT_MAX_PREEMPT_RETRIES = 3, MAX_PREEMPT_RETRIES = 20;
 export const MIN_HOURS = 0.25, MAX_HOURS = 720, DEFAULT_HOURS = 12;
 export const PHASES: readonly CloudPhase[] = ['provisioning', 'booting', 'syncing', 'training', 'collecting', 'releasing', 'released'];
@@ -44,8 +46,11 @@ export function transferText(p: TransferProgress, units: 'binary' | 'metric' = '
 
 export const article = (name: string): 'a' | 'an' => ((/^[A-Z][A-Z0-9]/.test(name) ? /^[AEFHILMNORSX]/ : /^[aeiou]/i).test(name) ? 'an' : 'a');
 export const providerName = (id: string, providers: readonly CloudProvider[] | undefined): string => providers?.find((p) => p.id === id)?.name ?? KNOWN_PROVIDERS[id] ?? id;
-export const cloudGpu = (run: Pick<Run, 'device'> & { cloud: RunCloud }): string =>
-  deviceName(!run.device || run.device.startsWith(`${run.cloud.offer.gpu} at `) ? run.cloud.offer.gpu : run.device);
+export function cloudGpu(run: Pick<Run, 'device'> & { cloud: RunCloud; config?: Pick<Run['config'], 'compute'> }): string {
+  const width = run.config?.compute?.swarm_size ?? 1;
+  if (width > 1) return `${width} × ${deviceName(run.cloud.offer.gpu)}`;
+  return deviceName(!run.device || run.device.startsWith(`${run.cloud.offer.gpu} at `) ? run.cloud.offer.gpu : run.device);
+}
 
 export function phaseStates(cloud: RunCloud, run: PhaseRun | undefined, provisions: boolean, unconfirmed = false): { phase: CloudPhase; state: PhaseState }[] {
   const shown = provisions ? PHASES : PHASES.filter((p) => p !== 'provisioning' && p !== 'releasing'), at = phaseIndex(cloud.phase);
@@ -66,7 +71,8 @@ export const panelPhaseLabel = (phase: CloudPhase, provisions: boolean): string 
   provisions ? PHASE_LABEL[phase] : phase === 'booting' ? 'Connecting' : phase === 'released' ? 'Done' : PHASE_LABEL[phase];
 export const validHours = (h: number | null): h is number => h !== null && h >= MIN_HOURS && h <= MAX_HOURS;
 
-export function phaseTitle(cloud: RunCloud, provider: string): string {
+export function phaseTitle(cloud: RunCloud, provider: string, width = 1): string {
+  if (width > 1) return `${phaseLabel(cloud.phase)} · ${width} × ${cloud.offer.gpu}`;
   switch (cloud.phase) {
     case 'provisioning': return `Provisioning ${article(cloud.offer.gpu)} ${cloud.offer.gpu} at ${provider}`;
     case 'booting': return cloud.instance_id ? 'Booting the instance' : `Connecting to ${provider}`;
@@ -76,7 +82,10 @@ export function phaseTitle(cloud: RunCloud, provider: string): string {
   }
 }
 
-export function phaseWhat(cloud: RunCloud, provider: string): string {
+export function phaseWhat(cloud: RunCloud, provider: string, width = 1): string {
+  if (width > 1) return cloud.phase === 'syncing'
+    ? 'Each GPU gets the full dataset. Progress shows the lead worker. Training starts when all workers are ready.'
+    : `Waiting for ${width} GPUs at ${provider}. Each runtime consumes compute units during setup and training.`;
   const gpu = cloud.offer.gpu;
   switch (cloud.phase) {
     case 'provisioning': return `${provider} is asked for ${article(gpu)} ${gpu}${cloud.offer.price_per_hour === null ? '' : ` at ${pricePerHour(cloud.offer.price_per_hour)}`}. Once it has booted, the dataset is uploaded and training starts.`;

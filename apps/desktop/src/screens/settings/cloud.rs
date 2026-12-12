@@ -271,8 +271,11 @@ impl FoloApp {
                             })
                             .into_any_element()
                         };
-                        let cost: SharedString =
-                            i.cost_usd.map_or_else(|| "—".into(), |c| fmt_cost(c).into());
+                        let cost: SharedString = if i.provider == "colab" {
+                            "Compute units".into()
+                        } else {
+                            i.cost_usd.map_or_else(|| "—".into(), |c| fmt_cost(c).into())
+                        };
                         cols()
                             .id(SharedString::from(format!("cloud-inst-{}", i.id)))
                             .tooltip(tip0(format!("{line} · {}", i.name)))

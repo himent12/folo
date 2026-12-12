@@ -1,9 +1,9 @@
 //! The cloud test harness: in-process `TestCloud` provider, HTTP proxy gates, `Env` fixture, and polling helpers.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
@@ -23,15 +23,29 @@ pub(super) use super::common::{Live, patch_json, wait_sync};
 const TIMEOUT: Duration = Duration::from_secs(600);
 pub(super) const SECRET: &str = "test-secret-key-0123456789";
 
+/// Explicit local acceptance only. All HTTP workers share the host GPU (docs/CLOUD.md).
+fn gpu_acceptance() -> bool {
+    static GPU: OnceLock<bool> = OnceLock::new();
+    *GPU.get_or_init(|| {
+        let enabled = std::env::var("FOLO_TEST_CLOUD_GPU").as_deref() == Ok("1");
+        if enabled {
+            folo_gpu::context::request_tensor_cores();
+        } else {
+            // SAFETY: called before spawning threads. Other cloud tests synchronize via this OnceLock.
+            unsafe { std::env::set_var("FOLO_GPU_ADAPTER", "folo-cloud-tests-no-such-adapter") };
+        }
+        enabled
+    })
+}
+
 pub(super) fn no_gpu() {
-    static ONCE: Once = Once::new();
-    // SAFETY: called before spawning threads; all other tests synchronize via `Once`.
-    ONCE.call_once(|| unsafe { std::env::set_var("FOLO_GPU_ADAPTER", "folo-cloud-tests-no-such-adapter") });
+    gpu_acceptance();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Call {
     Check,
+    Balance,
     Offers,
     Launch,
     State,
@@ -57,6 +71,10 @@ pub(super) struct Gates {
     pub(super) cut: AtomicBool,
     pub(super) weights: AtomicBool,
     pub(super) weights_held: AtomicU32,
+    pub(super) metrics: AtomicBool,
+    pub(super) metrics_held: AtomicU32,
+    pub(super) metrics_down: AtomicBool,
+    pub(super) stop_requests: AtomicU32,
 }
 
 async fn hold_while(flag: &AtomicBool, counter: &AtomicU32) {
@@ -74,6 +92,15 @@ async fn proxy_gate(
     next: Next,
 ) -> Response {
     let path = req.uri().path().to_string();
+    if path.ends_with("/metrics") {
+        hold_while(&g.metrics, &g.metrics_held).await;
+        if g.metrics_down.load(Ordering::SeqCst) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    }
+    if path.ends_with("/stop") {
+        g.stop_requests.fetch_add(1, Ordering::SeqCst);
+    }
     if path.ends_with("/weights") {
         hold_while(&g.weights, &g.weights_held).await;
     }
@@ -115,7 +142,7 @@ struct Instance {
 struct Script {
     calls: Vec<(Call, String)>,
     faults: Vec<(Call, Fault, usize)>,
-    held: HashSet<Call>,
+    held: HashMap<Call, usize>,
     instances: BTreeMap<String, Instance>,
     launched: u32,
     stopped: Vec<Live>,
@@ -131,6 +158,8 @@ pub(super) struct TestCloud {
     pub(super) gates: Arc<Gates>,
     hold_epochs: AtomicBool,
     pub(super) starting: AtomicU32,
+    pub(super) swarm: AtomicBool,
+    pub(super) quota: AtomicU32,
 }
 
 pub(super) fn offer(id: &str, availability: CloudAvailability) -> CloudOffer {
@@ -155,6 +184,8 @@ impl TestCloud {
             gates: Arc::default(),
             hold_epochs: AtomicBool::new(false),
             starting: AtomicU32::new(1),
+            swarm: AtomicBool::new(false),
+            quota: AtomicU32::new(u32::MAX),
         })
     }
 
@@ -165,7 +196,10 @@ impl TestCloud {
         self.script.lock().unwrap().faults.retain(|f| f.0 != call);
     }
     pub(super) fn hold(&self, call: Call) {
-        self.script.lock().unwrap().held.insert(call);
+        self.hold_after(call, 0);
+    }
+    pub(super) fn hold_after(&self, call: Call, count: usize) {
+        self.script.lock().unwrap().held.insert(call, count);
     }
     pub(super) fn release(&self, call: Call) {
         self.script.lock().unwrap().held.remove(&call);
@@ -218,7 +252,7 @@ impl TestCloud {
     fn call(&self, call: Call, arg: &str) -> folo_cloud::Result<bool> {
         let mut s = self.script.lock().unwrap();
         s.calls.push((call, arg.into()));
-        while s.held.contains(&call) {
+        while s.held.get(&call).is_some_and(|n| s.calls.iter().filter(|(c, _)| *c == call).count() > *n) {
             s = self.released.wait(s).unwrap();
         }
         let Some(i) = s.faults.iter().position(|f| f.0 == call) else { return Ok(false) };
@@ -292,15 +326,34 @@ impl Provider for TestCloud {
         self.call(Call::Offers, "")?;
         Ok(vec![offer("cpu@test", CloudAvailability::High), offer("none@test", CloudAvailability::None)])
     }
+    fn supports_swarm(&self) -> bool {
+        self.swarm.load(Ordering::SeqCst)
+    }
+    fn check_swarm_balance(&self, _: &Values) -> folo_cloud::Result<()> {
+        self.call(Call::Balance, "").map(drop)
+    }
+    fn launch_swarm_worker(
+        &self,
+        values: &Values,
+        spec: &LaunchSpec,
+        _: &dyn Fn() -> bool,
+    ) -> folo_cloud::Result<String> {
+        self.launch(values, spec)
+    }
     fn launch(&self, _: &Values, spec: &LaunchSpec) -> folo_cloud::Result<String> {
         let lost = self.call(Call::Launch, &spec.name)?;
         if spec.offer_id != "cpu@test" {
             return Err(folo_cloud::Error::new(ErrorKind::Refused, "no capacity for this offer"));
         }
         let mut s = self.script.lock().unwrap();
+        if s.launched >= self.quota.load(Ordering::SeqCst) {
+            return Err(folo_cloud::Error::new(ErrorKind::Refused, "runtime quota exhausted"));
+        }
         s.launched += 1;
         let r = format!("pod-{}", s.launched);
-        let store = Arc::new(RealStore::open(self.root.join(&r)).recheck_every(Duration::ZERO).device("cpu"));
+        let device = if gpu_acceptance() { "gpu:0" } else { "cpu" };
+        let store = RealStore::open(self.root.join(&r)).recheck_every(Duration::ZERO).device(device);
+        let store = Arc::new(if self.supports_swarm() { store.loopback_swarm_worker() } else { store });
         store.hold_runs_after_epochs(self.hold_epochs.load(Ordering::SeqCst));
         let gone_flag = Arc::new(AtomicBool::new(false));
         let router = Server::new(
@@ -325,14 +378,14 @@ impl Provider for TestCloud {
         Ok(r)
     }
     fn state(&self, _: &Values, r: &str) -> folo_cloud::Result<InstanceState> {
-        self.call(Call::State, r)?;
+        let hide_loss = self.call(Call::State, r)?;
         let mut s = self.script.lock().unwrap();
         Ok(match s.instances.get_mut(r) {
             Some(i) if i.live.is_some() && i.starting > 0 => {
                 i.starting -= 1;
                 InstanceState::Starting
             }
-            Some(i) if i.live.is_some() => InstanceState::running(i.url.clone()),
+            Some(i) if i.live.is_some() || hide_loss => InstanceState::running(i.url.clone()),
             _ => InstanceState::Gone,
         })
     }
@@ -369,7 +422,7 @@ pub(super) fn fast() -> Tuning {
         reaper_every: Duration::from_millis(100),
         lost_grace: Duration::from_millis(400),
         release_wait: Duration::from_millis(500),
-        require_gpu: false,
+        require_gpu: gpu_acceptance(),
         max_run: None,
         max_preemption_retries: 3,
         preemption_backoff: Duration::from_millis(50),

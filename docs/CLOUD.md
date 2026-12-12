@@ -325,6 +325,92 @@ when the run ends.
   [`examples/colab/folo_worker.ipynb`](https://github.com/himent12/folo-examples/blob/main/colab/README.md) and connect the printed HTTPS URL and token with
   the `remote` provider.
 
+### Train one detector on a Colab GPU swarm
+
+Start with **two GPUs** and a sufficiently long run. A swarm trains one model, produces one validation curve and
+saves one set of weights. The default is one GPU. The manual notebook and `remote` connection above are for
+single workers. Swarms use the **Google Colab** connection, with one account and one GPU offer.
+
+1. Use the [Colab setup](#colab) above to enable the API and make the connection. Check that the account has a
+   **positive paid compute-unit balance** and allows simultaneous GPU runtimes. The
+   [Colab usage rules](https://research.google.com/colaboratory/faq.html) restrict distributed workers without
+   paid units. FOLO never pools free sessions or rotates accounts to get past a quota.
+2. In **New run** in Studio or Desktop, choose a detector and a dataset, select the Colab connection under
+   **Run on**, choose a GPU and set **GPU swarm** to **2**. Set the batch that fits **one GPU**. Two 16 GB
+   cards each have to fit the model and that batch. Set **Stop after** to a wall-clock limit for the group.
+3. Or use the CLI. Replace `cc_example` and `L4` with the connection and offer IDs shown by the first two
+   commands, and `./data` with your dataset or its registered ID.
+
+   ```sh
+   folo cloud connections
+   folo cloud offers cc_example
+   folo train --data ./data --model folo-n --epochs 50 --batch 16 --imgsz 640 \
+     --cloud cc_example --offer L4 --swarm-size 2 --max-hours 2 --max-preempt-retries 0
+   ```
+
+4. Watch the run log. It reports the number of images each worker owns, synchronization time, MiB sent in each
+   direction per peer and whole-epoch images/s including validation. Live batch loss and step rate are for the
+   leader. Find all runtimes by the same `run_id` in **Settings → Cloud** or `GET /api/cloud/instances`.
+   Stop the run to release the entire group. The CLI also handles Ctrl+C.
+
+**Billing and startup.** Each runtime consumes units during setup, upload, training, validation and waiting.
+Two runtimes for two hours can consume four runtime-hours, with the rate in units set by Colab. Deletion can take
+additional time. An absent USD price does not mean free compute. FOLO checks the balance using the same
+[usage endpoint as Google's CLI](https://github.com/googlecolab/google-colab-cli/blob/main/src/colab_cli/client.py)
+before allocating, again before training and about once a minute while following training. A missing or
+empty balance blocks startup. During training FOLO retries temporary errors up to three times while still
+following the run. These checks continue even if a metrics download stalls. If the balance stays unknown
+or is empty, FOLO asks the leader to stop. Once the leader stops, FOLO queues the followers for deletion
+and tries to save both `last.folo` and `best.folo` independently, even if final metrics are unavailable.
+Each file has a 90-second download budget including retries. Stop, collection and deletion can extend
+billing past the training limit. Keep the controller online to enforce that limit and confirm deletion.
+If it goes offline, the workers can keep training. Restart it on the same data directory to resume supervision.
+Check Colab's runtime manager if the controller cannot reconnect.
+
+The fastest startup uses a tagged Linux release or a trusted `worker_base_url` mirror of a matching release.
+For a development checkout or missing release, FOLO checks that its exact Git revision is public in
+`himent12/folo`, even when an older release has the same package version. Each swarm runtime can build
+that revision with Rust stable and the locked dependencies.
+Cold builds can take many minutes and count toward the time limit. Unpublished local changes are excluded.
+If neither build is available, supply a worker download URL. Every worker must report a usable GPU and the
+matching exchange protocol. If Colab grants only part of the request, FOLO releases the group and reports
+the failure. Try fewer GPUs or a different offer.
+
+**When it helps.** Each worker receives the entire dataset and any starting weights. The workers train disjoint
+parts of the same shuffled epoch using local SGD. They average model parameters and BatchNorm statistics every
+128 full accumulation windows on long epochs. At epoch end they combine the live model, EMA, optimizer buffers,
+loss state and metrics weighted by the size of each shard. Only the leader validates and saves checkpoints.
+The leader and followers communicate directly through authenticated HTTPS tunnels. The controller never
+relays the model updates. Training data, starting weights and updates therefore pass through the cloud and
+tunnel providers. Use datasets you can send there.
+
+For example, the loopback test below measured **39.6 MiB per peer in each direction** at the end of an
+epoch with a two-class `folo-n`, the default optimizer choice and batch 8. With four workers the leader
+would send about 119 MiB and receive about 119 MiB at that boundary, plus protocol overhead. Larger models
+can transfer much more. Check the actual size and time in the run log.
+
+Run the same model, seed, batch per GPU and dataset once with one GPU and once with two. Compare elapsed time
+to reach the same validation score, and check units used. Long compute-heavy epochs with a fast uplink are
+the best candidates. Small datasets, slow peers, large models or a slow upload can make a swarm slower.
+The time estimate is a single-GPU reference. Local SGD changes the number of optimizer steps and the
+learning trajectory. Check validation accuracy and adjust the number of epochs if needed.
+
+**Recovery.** Exchanges retry temporary tunnel errors for up to 30 seconds. The controller checks follower
+health with the periodic balance check and confirms a suspected disappearance before interrupting the leader.
+With retries enabled, an unexpected runtime loss can replace the group from the last synchronized
+`last.folo` within the original deadline. Set `--max-preempt-retries 0` to avoid automatic replacement, as in
+the example. Manual termination of a member ends the run. A continuation must keep the same swarm size. To
+change the count, start a fresh run using the saved weights. For local acceptance without an account or charges,
+`cargo test -p folo-server --test cloud swarm -- --include-ignored --test-threads=1` exercises real HTTP workers,
+quota and balance refusal, checkpoint collection during balance exhaustion, manual termination, controller
+restart, stop, resume and replacement over loopback. Add `--nocapture` to see the
+`swarm_loopback_overhead` measurements for one and two CPU workers sharing the same host. Set
+`FOLO_TEST_CLOUD_WORKERS=8` to test the largest group. These measurements isolate communication overhead
+on a small model. To exercise GPU transfers as well, run
+`FOLO_TEST_CLOUD_GPU=1 cargo test -p folo-server --test cloud swarm::swarm_loopback_overhead -- --exact --ignored --nocapture`.
+Add `FOLO_TEST_CLOUD_AMP=1` to exercise mixed-precision training and inspect the saved loss scaler on a
+supported GPU. All workers use the same physical GPU in this test. Measure speedup on separate Colab GPUs.
+
 ### `gcp`
 Launches an on-demand (`@standard`) or Spot (`@spot`) GPU VM per run on **Google Compute Engine**
 (`https://compute.googleapis.com/compute/v1`) using your GCP project and billing credits (including monthly Google
@@ -509,7 +595,8 @@ folo cloud check cc_9b1c               # re-verify reachability, token and worke
 | `cloud/connections.json` malformed (`internal`) | File was hand-edited into invalid JSON. FOLO never overwrites it. | Fix the JSON syntax or move the file aside so FOLO can create a fresh one. |
 
 ## Limits
-- One GPU per run; provisioned runs automatically recover from mid-run spot/preemptible worker loss once a checkpoint
+- One GPU per run by default. [Colab swarms](#train-one-detector-on-a-colab-gpu-swarm) support up to eight
+  runtimes for detector training, subject to account limits. Provisioned runs can recover from worker loss once a checkpoint
   has synced (up to 3 retries by default), while RunPod's catalog currently launches on-demand Secure/Community pods.
 - Validation (`/api/val`, `/eval`), inference and export of a cloud run's models run on this machine, as for any
   model.

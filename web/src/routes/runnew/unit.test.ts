@@ -343,7 +343,7 @@ describe('FOLO v2 helpers, MockApi, and HttpApi arch hydration contracts', () =>
     expect(trainCommand(makeTrainConfig({ name: 'shapes-folo2-s', arch: 'folo2-s', epochs: 20 }), 'D:/data/shapes').line).toContain('--model folo2-s');
     expect(parseInitialQuery(new URLSearchParams('arch=folo2-m&dataset=ds_shapes'), null, null).arch).toBe('folo2-m');
     expect(isDraft(makeDraft({ server: '', datasetId: 'ds_shapes', arch: 'folo2-l', epochs: 50, name: 'shapes-folo2-l' }))).toBe(true);
-    expect(formErrors({ name: 'shapes-folo2-s', epochs: 50, lr0: 0.01, seed: '0', augment: DEFAULT_AUGMENT, dataset: { id: 'ds_shapes', name: 'shapes', splits: { train: 100, val: 20, test: 0 }, classes: ['circle'] } as never, gone: null, weights: 'none', picked: undefined, arch: 'folo2-s', deviceErr: null, onCloud: true, device: 'auto', ampErr: null, ampOn: false, cloudOn: true, cloudErrors: { runon: null, offer: null, hours: null, preempt: null } }).runon).toContain('FOLO v2 trains locally only');
+    expect(formErrors({ name: 'shapes-folo2-s', epochs: 50, lr0: 0.01, seed: '0', augment: DEFAULT_AUGMENT, dataset: { id: 'ds_shapes', name: 'shapes', splits: { train: 100, val: 20, test: 0 }, classes: ['circle'] } as never, gone: null, weights: 'none', picked: undefined, arch: 'folo2-s', deviceErr: null, onCloud: true, device: 'auto', ampErr: null, ampOn: false, cloudOn: true, cloudErrors: { runon: null, offer: null, swarm: null, hours: null, preempt: null } }).runon).toContain('FOLO v2 trains locally only');
     expect([archFromCli({ argv: ['folo', 'train', '--model', 'folo2-m'] }), archFromCli({ argv: ['folo', 'train', '--model=folo2-l'] }), archFromCli({ argv: ['folo', 'train', '--model', 'folo-s'] })]).toEqual(['folo2-m', 'folo2-l', 'folo-s']);
   });
 

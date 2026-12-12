@@ -204,6 +204,7 @@ impl Runs {
             run,
             dataset,
             weights,
+            from_checkpoint: checkpoint.is_some(),
             val_offset,
             epochs_done: 0,
             last_metrics: None,
@@ -294,9 +295,12 @@ impl Runs {
             let _gate = self.gate.lock().unwrap_or_else(|p| p.into_inner());
             if entry.claim(attempt) {
                 entry.execute(|| {
-                    execute(&entry, &self.throughput, &self.hold);
+                    execute(&entry, &self.throughput, &self.hold, self.swarm.get());
                     Ended::Finished
                 });
+                if let Some(worker) = self.swarm.get() {
+                    worker.close();
+                }
             }
             *self.active.lock().unwrap() = None;
             self.activity.fetch_add(1, Ordering::SeqCst);

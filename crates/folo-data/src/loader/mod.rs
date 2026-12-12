@@ -412,12 +412,33 @@ impl DataLoader {
 
     /// Starts `epoch` (0-based) and returns an iterator over its batches.
     pub fn epoch(&self, epoch: u32) -> EpochIter {
+        self.start(epoch, self.order(epoch), 0)
+    }
+
+    /// One contiguous slice of the same shuffled epoch, preserving global augmentation positions.
+    /// The first `len % size` ranks get one extra image. No padding or repeated samples.
+    pub fn epoch_shard(&self, epoch: u32, rank: usize, size: usize) -> Result<EpochIter> {
+        let mut order = self.order(epoch);
+        if rank >= size || size > order.len() || self.shared.cfg.drop_last {
+            return Err(DataError::Config(
+                "an epoch shard needs rank < size <= images and drop_last = false".into(),
+            ));
+        }
+        let (base, extra) = (order.len() / size, order.len() % size);
+        let offset = rank * base + rank.min(extra);
+        let len = base + usize::from(rank < extra);
+        order.copy_within(offset..offset + len, 0);
+        order.truncate(len);
+        Ok(self.start(epoch, order, offset))
+    }
+
+    fn start(&self, epoch: u32, order: Vec<usize>, offset: usize) -> EpochIter {
         let cfg = &self.shared.cfg;
         let transform = match cfg.augment {
             Some(a) => TrainTransform::train(cfg.imgsz, a, epoch, cfg.epochs),
             None => TrainTransform::val(cfg.imgsz),
         };
-        let order = Arc::new(self.order(epoch));
+        let order = Arc::new(order);
         let num_batches = order.len().div_ceil(cfg.batch_size);
         let mut it = EpochIter {
             started: Instant::now(),
@@ -425,10 +446,16 @@ impl DataLoader {
             batches: 0,
             num_batches,
             pool: self.shared.batch_pool.clone(),
-            inner: Inner::Sync { shared: self.shared.clone(), transform, order: order.clone(), epoch },
+            inner: Inner::Sync {
+                shared: self.shared.clone(),
+                transform,
+                order: order.clone(),
+                epoch,
+                offset,
+            },
         };
         if cfg.workers > 0 {
-            it.inner = spawn(self.shared.clone(), transform, order, epoch, num_batches);
+            it.inner = spawn(self.shared.clone(), transform, order, epoch, num_batches, offset);
         }
         it
     }
@@ -552,7 +579,7 @@ struct DoneSample {
 }
 
 enum Inner {
-    Sync { shared: Arc<Shared>, transform: TrainTransform, order: Arc<Vec<usize>>, epoch: u32 },
+    Sync { shared: Arc<Shared>, transform: TrainTransform, order: Arc<Vec<usize>>, epoch: u32, offset: usize },
     Threads { rx: Option<Receiver<Result<Batch>>>, gate: Arc<Gate>, threads: Vec<JoinHandle<()>> },
 }
 
@@ -562,6 +589,7 @@ fn spawn(
     order: Arc<Vec<usize>>,
     epoch: u32,
     num_batches: usize,
+    offset: usize,
 ) -> Inner {
     let cfg = &shared.cfg;
     let total = order.len();
@@ -602,7 +630,7 @@ fn spawn(
                                     &transform,
                                     slot_size,
                                     epoch,
-                                    pos,
+                                    offset + pos,
                                     order[pos],
                                     &mut slot.planar_dst(),
                                 )
@@ -753,7 +781,7 @@ impl Iterator for EpochIter {
             return None;
         }
         let batch = match &mut self.inner {
-            Inner::Sync { shared, transform, order, epoch } => {
+            Inner::Sync { shared, transform, order, epoch, offset } => {
                 let bs = shared.cfg.batch_size;
                 let size = if shared.cfg.multi_scale > 0.0 {
                     let s_b = multi_scale_imgsz(
@@ -785,7 +813,7 @@ impl Iterator for EpochIter {
                     } else {
                         PlanarDst::from_f32_div255(&mut images[k * 3 * plane..(k + 1) * 3 * plane], plane)
                     };
-                    match shared.produce_into(transform, size, *epoch, p, order[p], &mut dst) {
+                    match shared.produce_into(transform, size, *epoch, *offset + p, order[p], &mut dst) {
                         Ok(m) => push_sample_meta(&mut targets, &mut meta, k, &m),
                         Err(e) if err.is_none() => err = Some(e),
                         Err(_) => {}

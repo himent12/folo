@@ -254,6 +254,12 @@ pub(super) fn world_synth_input() -> JsonObject {
 /// and forbids any other option when `stop_run_id` is used.
 pub(super) fn world_train_input() -> JsonObject {
     let mut s = terse_input::<WorldTrainArgs>();
+    // Compute is shared with detector runs. World training only supports one worker.
+    if let Some(Value::Object(fields)) =
+        s.get_mut("$defs").and_then(|defs| defs.pointer_mut("/Compute/properties"))
+    {
+        fields.remove("swarm_size");
+    }
     s.insert(
         "oneOf".into(),
         json!([

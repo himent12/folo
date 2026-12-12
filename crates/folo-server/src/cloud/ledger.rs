@@ -196,7 +196,9 @@ impl Ledger {
         self.change(id, |r| change(&mut r.instance))
     }
 
-    pub fn begin_preemption_release(&self, id: &str) -> Result<bool> {
+    /// Atomically claim the first release request. A false result means the caller
+    /// must not attribute an existing termination to its own cleanup.
+    pub fn begin_release(&self, id: &str) -> Result<bool> {
         self.edit(id, |r| {
             if !r.instance.status.is_alive() || r.instance.status == CloudInstanceStatus::Terminating {
                 return (false, false);

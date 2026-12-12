@@ -116,6 +116,23 @@ fn studio_train_commands_parse() {
     }
 }
 
+#[test]
+fn server_swarm_command_keeps_registered_inputs_and_paid_compute_flags() {
+    let c: folo_api::TrainConfig = serde_json::from_value(serde_json::json!({
+        "dataset_id": "ds_1", "weights": "model_1", "device": "gpu:0",
+        "compute": {"connection_id":"cc_example", "offer_id":"L4", "swarm_size": 2, "max_hours": 1.5, "disk_gb": 25}
+    })).unwrap();
+    let cmd =
+        folo_server::cli::train_command(&c, "/data", folo_api::DatasetFormat::Yolo, Some("/weights.folo"));
+    assert_eq!(split(&cmd.cli), cmd.argv);
+    let cli = Cli::try_parse_from(&cmd.argv).unwrap();
+    let Command::Train(t) = cli.command else { panic!("not train") };
+    assert_eq!((t.data.as_deref(), t.weights.as_deref()), (Some("ds_1"), Some("model_1")));
+    assert_eq!((t.cloud.as_deref(), t.offer.as_deref()), (Some("cc_example"), Some("L4")));
+    assert_eq!((t.swarm_size, t.max_hours, t.disk_gb), (2, Some(1.5), Some(25)));
+    assert!(!cmd.argv.iter().any(|v| v == "--device" || v == "--format"));
+}
+
 /// The server's command (`RunEstimate.cli`, `GET /api/runs/{id}/cli`) splits by the same PowerShell rules into its
 /// `argv`, including names with straight and typographic quotes, and parses.
 #[test]

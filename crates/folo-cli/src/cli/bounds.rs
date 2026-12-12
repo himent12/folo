@@ -214,6 +214,8 @@ pub const TRAIN_SCALE: NumericBounds = NumericBounds::float_range(0.0, true, 1.0
 pub const CLOUD_MAX_HOURS: NumericBounds = NumericBounds::float_range(0.25, true, 720.0, true);
 /// `folo train --cloud --disk-gb`.
 pub const CLOUD_DISK_GB: NumericBounds = NumericBounds::int_range(10, 4096);
+/// `folo train --cloud --swarm-size`.
+pub const CLOUD_SWARM_SIZE: NumericBounds = NumericBounds::int_range(1, folo_api::MAX_SWARM_SIZE as u64);
 /// `folo train --cloud --max-preempt-retries`.
 pub const CLOUD_MAX_PREEMPT_RETRIES: NumericBounds =
     NumericBounds::int_range(0, folo_server::store::MAX_PREEMPT_RETRIES as u64);
@@ -299,6 +301,7 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
     ("folo train", "translate", NON_NEGATIVE_FLOAT),
     ("folo train", "max_hours", CLOUD_MAX_HOURS),
     ("folo train", "disk_gb", CLOUD_DISK_GB),
+    ("folo train", "swarm_size", CLOUD_SWARM_SIZE),
     ("folo train", "max_preempt_retries", CLOUD_MAX_PREEMPT_RETRIES),
     ("folo val", "batch", POSITIVE_INT),
     ("folo val", "imgsz", VAL_IMGSZ),
@@ -524,6 +527,7 @@ pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = &[
     ("folo train", "offer", &["cloud"]),
     ("folo train", "max_hours", &["cloud"]),
     ("folo train", "disk_gb", &["cloud"]),
+    ("folo train", "swarm_size", &["cloud"]),
     ("folo train", "max_preempt_retries", &["cloud"]),
     ("folo world import", "chunk_overlap", &["episode_len"]),
     ("folo world eval", "split", &["data"]),
@@ -551,6 +555,7 @@ pub const ARG_CLI_REQUIRES: &[(&str, &str, &[&str])] = &[
 pub const ARG_EFFECTIVE_DEFAULTS: &[(&str, &str, &str)] = &[
     ("folo train", "auto_batch_target", "0.80"),
     ("folo train", "max_hours", "12"),
+    ("folo train", "swarm_size", "1"),
     ("folo train", "max_preempt_retries", "3"),
     ("folo bench compare", "min_delta", "0.0"),
     ("folo world train", "self_forcing", "0.2"),

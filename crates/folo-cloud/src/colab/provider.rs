@@ -95,8 +95,12 @@ impl Provider for Colab {
             other => reply.scrub(other),
         };
         let mut notes = Vec::new();
-        if let Some(problem) = self.download_problem(&base_url) {
-            notes.push(sentence(&problem));
+        let problem = self.download_problem(&base_url);
+        if let Some(problem) = &problem {
+            notes.push(sentence(problem));
+        }
+        if needs_source(&base_url, TAGGED, problem.is_some()) {
+            notes.push("A GPU swarm needs a public FOLO revision or a matching worker mirror. Building from source uses compute units.".into());
         }
         Ok(Account {
             label: Some(label),
@@ -111,99 +115,64 @@ impl Provider for Colab {
         self.catalog(&token, &creds, quota_project.as_deref())
     }
 
-    fn launch(&self, values: &Values, spec: &LaunchSpec) -> Result<String> {
-        let (creds, quota_project) = self.parse_connection(values)?;
-        let (accelerator, shape) = parse_offer(&spec.offer_id).ok_or_else(|| {
-            Error::new(ErrorKind::NoOffer, format!("Google Colab has no offer `{}`", spec.offer_id))
-        })?;
-        if spec.token.is_empty() {
-            return Err(Error::new(ErrorKind::Invalid, "a worker needs a token"));
-        }
-        let script = bootstrap_script(&spec.worker_base_url, WORKER_PORT, spec.lifetime_s)?;
-        if let Some(problem) = self.download_problem(&spec.worker_base_url) {
-            return Err(Error::new(ErrorKind::NoWorker, problem));
-        }
-        let token = self.token(&creds)?;
-        let runtime_id = runtime_id_of(&spec.name);
-        let request_id = random_uuid_v4()?;
-        let headers = quota_headers(quota_project.as_deref());
-        let create_url = format!(
-            "{}/v1beta/runtimes?runtimeId={}&requestId={}",
-            self.api_base,
-            folo_client::encode(&runtime_id),
-            folo_client::encode(&request_id),
-        );
-        // Google's CreateRuntime takes variant/accelerator/shape directly under `runtimeSpec` (no `key` wrapper).
-        let body = json!({
-            "runtimeSpec": {
-                "variant": "VARIANT_GPU",
-                "accelerator": accelerator,
-                "shape": shape,
-            }
-        });
-        let mut extra = creds.secrets();
-        extra.push(&spec.token);
-        let reply = self.api.post_with_headers(&create_url, &token, &headers, &body, &extra)?;
-        if !reply.is_success() {
-            return Err(self.failure(&reply, &creds));
-        }
-        let op: Operation = reply.json()?;
-        let runtime = match self.wait_operation(&token, &creds, quota_project.as_deref(), op) {
-            Ok(rt) => rt,
-            Err(err) => {
-                // If the operation outcome is unknown (poll error / timeout), best-effort delete the runtime
-                // id we requested and keep returning `Unavailable` so the control-plane reaper stays armed.
-                if err.kind == ErrorKind::Unavailable
-                    && let Ok(fresh) = self.token(&creds)
-                {
-                    let _ = self.delete_runtime(&fresh, &creds, quota_project.as_deref(), &runtime_id);
-                }
-                return Err(err);
-            }
-        };
-        let created_id = runtime.name.strip_prefix("runtimes/").unwrap_or(&runtime_id).to_string();
-        if let Err(err) = check_runtime_id(&created_id) {
-            return Err(self.cleanup_after_bootstrap_failure(
-                &creds,
-                quota_project.as_deref(),
-                &runtime_id,
-                err,
-            ));
-        }
+    fn supports_swarm(&self) -> bool {
+        true
+    }
 
-        let fresh_token = self.token(&creds).unwrap_or(token);
-        let conn = match runtime.connection_info {
-            Some(c) if !c.url.is_empty() && !c.token.is_empty() => c,
-            _ => match self
-                .get_runtime(&fresh_token, &creds, quota_project.as_deref(), &created_id)
-                .ok()
-                .flatten()
-                .and_then(|r| r.connection_info)
-                .filter(|c| !c.url.is_empty() && !c.token.is_empty())
-            {
-                Some(c) => c,
-                None => {
-                    return Err(self.cleanup_after_bootstrap_failure(
-                        &creds,
-                        quota_project.as_deref(),
-                        &created_id,
-                        Error::new(
-                            ErrorKind::Unavailable,
-                            "Google Colab created a runtime without connectionInfo",
-                        ),
-                    ));
-                }
-            },
+    fn check_swarm_balance(&self, values: &Values) -> Result<()> {
+        let (creds, _) = self.parse_connection(values)?;
+        let token = self.token(&creds)?;
+        // Same usage endpoint as Google's Colab CLI. The subscription endpoint alone cannot tell
+        // whether paid compute units remain. Do not include a usage response in errors or logs.
+        let host =
+            if self.allow_insecure_loopback { &self.api_base } else { "https://colab.research.google.com" };
+        let headers = [
+            ("Accept", "application/json"),
+            ("X-Colab-Client-Agent", concat!("folo/", env!("CARGO_PKG_VERSION"))),
+        ];
+        let reply = self.api.get_with_headers(
+            &format!("{host}/tun/m/ccu-info?authuser=0"),
+            &token,
+            &headers,
+            &creds.secrets(),
+        )?;
+        let unknown = || {
+            Error::new(
+                ErrorKind::Unavailable,
+                "cannot verify a positive Google Colab compute-unit balance for distributed training",
+            )
         };
-        if let Err(err) = self.bootstrap_runtime(&conn, &spec.token, &script) {
-            return Err(self.cleanup_after_bootstrap_failure(
-                &creds,
-                quota_project.as_deref(),
-                &created_id,
-                err,
+        if !reply.is_success() {
+            return Err(unknown());
+        }
+        let body = reply.body.strip_prefix(b")]}'").unwrap_or(&reply.body);
+        let usage: serde_json::Value = serde_json::from_slice(body).map_err(|_| unknown())?;
+        let balance = &usage["currentBalance"];
+        let units = balance
+            .as_f64()
+            .or_else(|| balance.as_str()?.parse::<f64>().ok())
+            .filter(|n| n.is_finite())
+            .ok_or_else(unknown)?;
+        if units <= 0.0 {
+            return Err(Error::new(
+                ErrorKind::Refused,
+                "distributed training requires a positive paid Google Colab compute-unit balance",
             ));
         }
-        Ok(created_id)
+        Ok(())
+    }
+
+    fn launch_swarm_worker(
+        &self,
+        values: &Values,
+        spec: &LaunchSpec,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<String> {
+        self.launch_worker(values, spec, Some(cancelled))
+    }
+
+    fn launch(&self, values: &Values, spec: &LaunchSpec) -> Result<String> {
+        self.launch_worker(values, spec, None)
     }
 
     fn state(&self, values: &Values, provider_ref: &str) -> Result<InstanceState> {
@@ -265,7 +234,149 @@ impl Provider for Colab {
     }
 }
 
+const TAGGED: bool = matches!(env!("FOLO_RELEASE_TAGGED").as_bytes(), b"true");
+
+pub(super) fn needs_source(base: &str, tagged: bool, missing: bool) -> bool {
+    let official = concat!("https://github.com/himent12/folo/releases/download/v", env!("CARGO_PKG_VERSION"));
+    base.trim_end_matches('/') == official && (!tagged || missing)
+}
+
+fn check_pending(cancelled: &dyn Fn() -> bool) -> Result<()> {
+    if cancelled() {
+        return Err(Error::new(ErrorKind::Unavailable, "Colab swarm launch cancelled during allocation"));
+    }
+    Ok(())
+}
+
 impl Colab {
+    // Only a tagged build can assume the versioned installer has this worker protocol.
+    // For a checkout use the exact public source. Explicit mirrors remain authoritative.
+    fn worker_source(&self, base: &str, swarm: bool) -> Result<Option<&'static str>> {
+        let problem =
+            if swarm && needs_source(base, TAGGED, false) { None } else { self.download_problem(base) };
+        if swarm && needs_source(base, TAGGED, problem.is_some()) {
+            let sha = env!("FOLO_SOURCE_REVISION");
+            if !sha.is_empty()
+                && matches!(
+                    crate::http::status_of(&format!(
+                        "https://raw.githubusercontent.com/himent12/folo/{sha}/crates/folo-server/src/swarm/mod.rs"
+                    )),
+                    Ok(200)
+                )
+            {
+                return Ok(Some(sha));
+            }
+            return Err(Error::new(
+                ErrorKind::NoWorker,
+                "this FOLO revision is not available for Colab swarm workers. Use a public build or set worker_base_url to a matching Linux release",
+            ));
+        }
+        problem.map_or(Ok(None), |message| Err(Error::new(ErrorKind::NoWorker, message)))
+    }
+
+    fn launch_worker(
+        &self,
+        values: &Values,
+        spec: &LaunchSpec,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<String> {
+        let swarm = cancel.is_some();
+        let cancelled = cancel.unwrap_or(&|| false);
+        let (creds, quota_project) = self.parse_connection(values)?;
+        let (accelerator, shape) = parse_offer(&spec.offer_id).ok_or_else(|| {
+            Error::new(ErrorKind::NoOffer, format!("Google Colab has no offer `{}`", spec.offer_id))
+        })?;
+        if spec.token.is_empty() {
+            return Err(Error::new(ErrorKind::Invalid, "a worker needs a token"));
+        }
+        let source = self.worker_source(&spec.worker_base_url, swarm)?;
+        let script = bootstrap_script(&spec.worker_base_url, WORKER_PORT, spec.lifetime_s, swarm, source)?;
+        let token = self.token(&creds)?;
+        let runtime_id = runtime_id_of(&spec.name);
+        let request_id = random_uuid_v4()?;
+        let headers = quota_headers(quota_project.as_deref());
+        let create_url = format!(
+            "{}/v1beta/runtimes?runtimeId={}&requestId={}",
+            self.api_base,
+            folo_client::encode(&runtime_id),
+            folo_client::encode(&request_id),
+        );
+        // Google's CreateRuntime takes variant/accelerator/shape directly under `runtimeSpec` (no `key` wrapper).
+        let body = json!({
+            "runtimeSpec": {
+                "variant": "VARIANT_GPU",
+                "accelerator": accelerator,
+                "shape": shape,
+            }
+        });
+        let mut extra = creds.secrets();
+        extra.push(&spec.token);
+        if cancelled() {
+            return Err(Error::new(ErrorKind::Refused, "Colab swarm launch cancelled before allocation"));
+        }
+        let reply = self.api.post_with_headers(&create_url, &token, &headers, &body, &extra)?;
+        if !reply.is_success() {
+            return Err(self.failure(&reply, &creds));
+        }
+        let op: Operation = reply.json()?;
+        let runtime = match self.wait_operation(&token, &creds, quota_project.as_deref(), op, cancelled) {
+            Ok(rt) => rt,
+            Err(err) => {
+                // If the operation outcome is unknown (poll error / timeout), best-effort delete the runtime
+                // id we requested and keep returning `Unavailable` so the control-plane reaper stays armed.
+                if err.kind == ErrorKind::Unavailable
+                    && let Ok(fresh) = self.token(&creds)
+                {
+                    let _ = self.delete_runtime(&fresh, &creds, quota_project.as_deref(), &runtime_id);
+                }
+                return Err(err);
+            }
+        };
+        let created_id = runtime.name.strip_prefix("runtimes/").unwrap_or(&runtime_id).to_string();
+        if let Err(err) = check_runtime_id(&created_id) {
+            return Err(self.cleanup_after_bootstrap_failure(
+                &creds,
+                quota_project.as_deref(),
+                &runtime_id,
+                err,
+            ));
+        }
+
+        let fresh_token = self.token(&creds).unwrap_or(token);
+        let conn = match runtime.connection_info {
+            Some(c) if !c.url.is_empty() && !c.token.is_empty() => c,
+            _ => match self
+                .get_runtime(&fresh_token, &creds, quota_project.as_deref(), &created_id)
+                .ok()
+                .flatten()
+                .and_then(|r| r.connection_info)
+                .filter(|c| !c.url.is_empty() && !c.token.is_empty())
+            {
+                Some(c) => c,
+                None => {
+                    return Err(self.cleanup_after_bootstrap_failure(
+                        &creds,
+                        quota_project.as_deref(),
+                        &created_id,
+                        Error::new(
+                            ErrorKind::Unavailable,
+                            "Google Colab created a runtime without connectionInfo",
+                        ),
+                    ));
+                }
+            },
+        };
+        if let Err(err) = self.bootstrap_runtime(&conn, &spec.token, &script, cancelled) {
+            return Err(self.cleanup_after_bootstrap_failure(
+                &creds,
+                quota_project.as_deref(),
+                &created_id,
+                err,
+            ));
+        }
+        Ok(created_id)
+    }
+
     fn parse_connection(&self, values: &Values) -> Result<(Credentials, Option<String>)> {
         let creds = Credentials::from_values(values, self.default_token_uri())?;
         if creds.is_service_account() || creds.is_static_token() {
@@ -328,10 +439,12 @@ impl Colab {
         creds: &Credentials,
         quota_project: Option<&str>,
         mut op: Operation,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Runtime> {
         let headers = quota_headers(quota_project);
         let mut last_token = initial_token.to_string();
         for _ in 0..MAX_OP_POLLS {
+            check_pending(cancelled)?;
             if op.done {
                 let mut all_secrets = creds.secrets();
                 all_secrets.push(last_token.as_str());
@@ -373,7 +486,13 @@ impl Colab {
                     "Google Colab returned an unfinished operation without a name",
                 ));
             }
-            std::thread::sleep(self.op_poll_interval);
+            let mut remaining = self.op_poll_interval;
+            while !remaining.is_zero() {
+                let step = remaining.min(std::time::Duration::from_millis(100));
+                std::thread::sleep(step);
+                check_pending(cancelled)?;
+                remaining -= step;
+            }
             // Refresh OAuth token inside the poll loop and always return `Unavailable` on poll failures
             // so the control plane keeps its ledger entry armed when CreateRuntime's outcome is unknown.
             last_token = self.token(creds).map_err(|e| Error::new(ErrorKind::Unavailable, e.message))?;
@@ -435,7 +554,14 @@ impl Colab {
         }
     }
 
-    fn bootstrap_runtime(&self, conn: &ConnectionInfo, worker_token: &str, script: &str) -> Result<()> {
+    fn bootstrap_runtime(
+        &self,
+        conn: &ConnectionInfo,
+        worker_token: &str,
+        script: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        check_pending(cancelled)?;
         validate_proxy_url(&conn.url, self.allow_insecure_loopback)?;
         let base = conn.url.trim_end_matches('/');
         let hdrs = [(PROXY_TOKEN_HEADER, conn.token.as_str())];
@@ -456,6 +582,7 @@ impl Colab {
             ));
         }
         // 2. Write the bootstrap script to /content/folo-worker.sh.
+        check_pending(cancelled)?;
         let script_body = json!({ "type": "file", "format": "text", "content": script });
         let r2 = self.api.put_with_headers(
             &format!("{base}/api/contents/{CONTENT_PREFIX}/{WORKER_SCRIPT_FILE}"),
@@ -471,6 +598,7 @@ impl Colab {
             ));
         }
         // 3. Create a Jupyter terminal and launch the script in the background over WebSocket.
+        check_pending(cancelled)?;
         let r3 =
             self.api.post_with_headers(&format!("{base}/api/terminals"), "", &hdrs, &json!({}), &secrets)?;
         if !r3.is_success() {
@@ -487,6 +615,7 @@ impl Colab {
         ws::send_terminal_command(base, &term.name, &conn.token, &cmd, self.allow_insecure_loopback)?;
         // 4. Confirm the bootstrap script actually started executing before returning success.
         for _ in 0..MAX_START_CONFIRM_POLLS {
+            check_pending(cancelled)?;
             if self.read_content(conn, WORKER_FAILED_FILE)?.is_some() {
                 return Err(Error::new(
                     ErrorKind::Unavailable,
@@ -539,7 +668,7 @@ fn validate_proxy_url(url: &str, allow_insecure_loopback: bool) -> Result<()> {
 }
 
 /// Constrains worker URLs read from Colab's readiness file to `https://<slug>.trycloudflare.com`.
-fn is_valid_tunnel_url(url: &str) -> bool {
+pub fn is_valid_tunnel_url(url: &str) -> bool {
     if !url.starts_with("https://") || folo_client::check_base_url(url).is_err() {
         return false;
     }

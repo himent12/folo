@@ -88,6 +88,7 @@ fn queued_file(id: &str, config: TrainConfig) -> RunFile {
         auto_batch: Default::default(),
         arch_override: None,
         max_preempt_retries: None,
+        from_checkpoint: false,
     }
 }
 

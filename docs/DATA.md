@@ -315,6 +315,13 @@ the geometry.
 
 ## DataLoader and determinism
 
+`DataLoader::epoch_shard(epoch, rank, size)` divides the same seeded permutation into contiguous pieces for
+[Colab training](CLOUD.md#train-one-detector-on-a-colab-gpu-swarm). The first `N % size` ranks each receive
+one extra image. Each primary sample appears once per epoch, with its original global augmentation index.
+This includes an incomplete final batch on each rank. Shards require `drop_last = false` and at least one
+sample per rank. All workers keep the full dataset for augmentations that draw other images.
+
+
 - `DataLoader::new_rect(dataset, cfg, [width, height])` returns batches shaped `[N, 3, height, width]`.
   Use `output_size()` for the nominal size. Each side must be at least 8 pixels. The loader reports the
   longer side in `config().imgsz`. Unequal sides require `multi_scale = 0.0`. Equal sides use the same

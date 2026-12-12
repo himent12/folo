@@ -18,8 +18,8 @@ use serde_json::json;
 
 use crate::bench::{StoreTarget, connect_store, not_found_err, usage_err};
 use crate::cli::bounds::{
-    CLOUD_DISK_GB, CLOUD_MAX_HOURS, CLOUD_MAX_PREEMPT_RETRIES, NON_NEGATIVE_FLOAT, TRAIN_EPOCHS, TRAIN_IMGSZ,
-    TRAIN_LR0, TRAIN_SCALE, UNIT_INTERVAL,
+    CLOUD_DISK_GB, CLOUD_MAX_HOURS, CLOUD_MAX_PREEMPT_RETRIES, CLOUD_SWARM_SIZE, NON_NEGATIVE_FLOAT,
+    TRAIN_EPOCHS, TRAIN_IMGSZ, TRAIN_LR0, TRAIN_SCALE, UNIT_INTERVAL,
 };
 use crate::cli::{FormatArg, HeadArg, JsonEvents, OptimizerArg, TrainArgs};
 use crate::output::{CliError, ExitCode, Out};
@@ -74,6 +74,10 @@ pub(super) fn validate_cloud_args(args: &TrainArgs) -> Result<(folo_api::Arch, O
         .hint("omit local-only flags when using `--cloud`"));
     }
     let check = |ok: bool, msg: String| if ok { Ok(()) } else { Err(invalid_config(msg)) };
+    check(
+        CLOUD_SWARM_SIZE.contains_u64(u64::from(args.swarm_size)),
+        format!("--swarm-size must be in 1..={}, got {}", folo_api::MAX_SWARM_SIZE, args.swarm_size),
+    )?;
     if let Some(h) = args.max_hours {
         check(CLOUD_MAX_HOURS.contains_f64(h), format!("--max-hours must be finite in 0.25..=720, got {h}"))?;
     }
@@ -251,6 +255,7 @@ pub(super) fn train_cloud(args: TrainArgs, out: Out) -> Result<(), CliError> {
             offer_id: offer_id.clone(),
             max_hours: args.max_hours.map_or(folo_api::DEFAULT_MAX_HOURS, |h| h as f32),
             disk_gb: args.disk_gb,
+            swarm_size: args.swarm_size,
         }),
         cos_lr: None,
         patience: None,
@@ -267,6 +272,12 @@ pub(super) fn train_cloud(args: TrainArgs, out: Out) -> Result<(), CliError> {
     };
 
     let stop = Arc::new(AtomicBool::new(false));
+    if args.swarm_size > 1 {
+        out.human(format!(
+            "Colab swarm: {} paid runtimes, {} images per GPU per batch. Each runtime uses compute units.",
+            args.swarm_size, cfg.batch
+        ));
+    }
     super::watch_interrupt(stop.clone(), "stopping the cloud run (interrupt again to abort)…");
 
     let run = session.store.create_run_with_options(cfg, options).map_err(api_error)?;
@@ -274,6 +285,7 @@ pub(super) fn train_cloud(args: TrainArgs, out: Out) -> Result<(), CliError> {
     out.record(&json!({
         "event": "started", "run_id": run.id, "name": run.name, "status": run.status,
         "connection_id": connection_id, "offer_id": offer_id, "max_preempt_retries": retries,
+        "swarm_size": args.swarm_size,
     }));
     out.human(format!(
         "started cloud run {} '{}' on {} (offer {}, max spot retries: {retries})",
@@ -511,6 +523,8 @@ mod tests {
         }
 
         for (extra, needle) in [
+            ("--swarm-size 0", "--swarm-size"),
+            ("--swarm-size 9", "--swarm-size"),
             ("--format voc", "--format voc"),
             ("--batch auto", "--batch auto"),
             ("--model folo2-n", "folo2-n"),
@@ -523,8 +537,10 @@ mod tests {
         }
 
         let ok = parse_train_cmd(
-            "folo train --data d --cloud cc_1 --offer rtx4090 --max-hours 2.5 --disk-gb 80 --max-preempt-retries 5 --model folo-s",
+            "folo train --data d --cloud cc_1 --offer t4 --swarm-size 3 --max-hours 2.5 --disk-gb 80 --max-preempt-retries 5 --model folo-s",
         );
+        assert_eq!(ok.swarm_size, 3);
+        assert!(Cli::try_parse_from(["folo", "train", "--data", "d", "--swarm-size", "2"]).is_err());
         assert_eq!(validate_cloud_args(&ok).unwrap(), (folo_api::Arch::S, None));
     }
 

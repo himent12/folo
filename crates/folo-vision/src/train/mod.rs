@@ -14,6 +14,7 @@ pub(crate) mod feed;
 pub mod gauge;
 mod run;
 mod setup;
+pub mod swarm;
 mod teacher;
 #[cfg(test)]
 mod tests;
@@ -88,8 +89,10 @@ pub struct TrainData {
     pub classes: Vec<String>,
 }
 
-/// How a run is observed and controlled (none of this changes the numbers it produces).
+/// How a run is observed and controlled, including optional distributed training.
 pub struct TrainOptions {
+    /// Data-parallel local SGD on an explicitly configured group of workers.
+    pub swarm: Option<swarm::Swarm>,
     /// Write `config.json`, `metrics.jsonl`, checkpoints and samples here.
     pub run_dir: Option<PathBuf>,
     /// Event consumer.
@@ -119,6 +122,7 @@ pub trait EpochHook: Send {
 impl Default for TrainOptions {
     fn default() -> Self {
         Self {
+            swarm: None,
             run_dir: None,
             events: None,
             step_interval: Duration::from_millis(100),
@@ -166,6 +170,7 @@ pub struct TrainSummary {
 
 /// The training loop of docs/MODEL.md §8.
 pub struct Trainer {
+    swarm: Option<swarm::Swarm>,
     cfg: TrainConfig,
     data: TrainData,
     device: Device,
@@ -334,6 +339,9 @@ impl Trainer {
         });
         if let (Some(plan), Some(map)) = (&self.auto_batch_plan, obj.as_object_mut()) {
             map.insert("auto_batch".into(), serde_json::json!(plan));
+        }
+        if let Some(s) = &self.swarm {
+            obj["swarm"] = serde_json::json!({"rank": s.rank(), "size": s.size(), "local_images": s.images(self.data.train.len())});
         }
         obj
     }

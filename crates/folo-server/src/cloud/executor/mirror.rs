@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use folo_api::{
     CloudPhase, Run, RunEvent, RunLogs, RunMetrics, RunSamples, RunStatus, StatusEvent, TransferProgress,
@@ -31,6 +31,31 @@ impl Exec {
         let run: Run = client.get(&format!("/runs/{id}"))?;
         step("its run");
         self.follow_status(&run);
+        // A terminal status is authoritative even when the worker's event history
+        // is unavailable. Don't lose both checkpoints while retrying telemetry.
+        let terminal = !run.status.is_active();
+        let bounded = (terminal && self.swarm_size() > 1)
+            .then(|| client.until(Instant::now() + Duration::from_secs(5)));
+        if let Err(error) =
+            self.mirror_history(bounded.as_ref().unwrap_or(client), run_id, &id, !terminal, step)
+        {
+            if bounded.is_none() {
+                return Err(error);
+            }
+            self.save();
+            self.warn(format!("the worker finished but its final metrics or logs were unavailable ({error}); collecting weights"));
+        }
+        Ok(terminal.then_some(run))
+    }
+
+    fn mirror_history(
+        &mut self,
+        client: &Client,
+        run_id: &str,
+        id: &str,
+        active: bool,
+        mut step: impl FnMut(&str),
+    ) -> folo_client::Result<()> {
         let history: RunMetrics = client.get(&format!(
             "/runs/{id}/metrics?after_step={}&after_epoch={}",
             self.private.after_step, self.private.after_epoch
@@ -38,8 +63,15 @@ impl Exec {
         step("its new steps and epochs");
         let (newest, mut epoch_done) = (history.steps.last().map(|s| s.step), false);
         for ev in worker::in_order(history) {
-            if let RunEvent::Epoch(e) = &ev {
-                self.copy_samples(client, &id, e.epoch)?;
+            if let RunEvent::Epoch(e) = &ev
+                && let Err(error) = self.copy_samples(client, id, e.epoch)
+            {
+                if active || self.swarm_size() == 1 {
+                    return Err(error);
+                }
+                // Preserve the metrics already received even if a final preview
+                // exceeds the remaining time for fetching worker history.
+                self.warn(format!("could not copy samples from epoch {} ({error})", e.epoch));
             }
             crate::runs::append_line(
                 &self.entry.metrics_path(),
@@ -79,10 +111,10 @@ impl Exec {
         let every = self.core.tuning.checkpoint_every;
         let due = self.private.synced.is_none_or(|t| unix_now() - t >= every.as_secs_f64())
             && self.copy_failed.is_none_or(|t| t.elapsed() >= COPY_RETRY_EVERY.min(every));
-        if epoch_done && run.status.is_active() && due && self.copying.is_none() {
+        if epoch_done && active && due && self.copying.is_none() {
             self.start_copy(client, run_id);
         }
-        Ok((!run.status.is_active()).then_some(run))
+        Ok(())
     }
 
     fn start_copy(&mut self, client: &Client, run_id: &str) {
@@ -162,12 +194,15 @@ impl Exec {
             return;
         }
         let local = self.entry.run();
+        let size = local.config.compute.as_ref().map_or(1, |c| c.swarm_size);
+        let device =
+            if size > 1 { format!("{size} Colab GPUs (leader: {})", w.device) } else { w.device.clone() };
         let spe = if w.steps_per_epoch > 0 { w.steps_per_epoch } else { local.steps_per_epoch };
-        if (local.device != w.device || local.steps_per_epoch != spe || local.resolved != w.resolved)
+        if (local.device != device || local.steps_per_epoch != spe || local.resolved != w.resolved)
             && w.resolved.is_some()
         {
             self.entry.update(|r| {
-                (r.device, r.steps_per_epoch, r.resolved) = (w.device.clone(), spe, w.resolved.clone());
+                (r.device, r.steps_per_epoch, r.resolved) = (device, spe, w.resolved.clone());
             });
         }
         if local.status == RunStatus::Queued {
@@ -202,14 +237,26 @@ impl Exec {
         let path = format!("/models/{}/weights", encode(&run_model_id(run_id, last)));
         let mut shown = None::<Instant>;
         let mut progress = |p: TransferProgress| self.emit_progress(&mut shown, p, p.total_bytes);
-        let stop = || self.core.halt.is_on();
+        // Bound all chunks, retries and backoff for this file together. The other
+        // checkpoint gets its own full window even if this one cannot be read.
+        let deadline =
+            (self.swarm_size() > 1).then(|| Instant::now() + self.core.tuning.swarm_checkpoint_timeout);
+        let bounded = deadline.map(|limit| client.until(limit));
+        let timed_out = || deadline.is_some_and(|limit| Instant::now() >= limit);
+        let stop = || self.core.halt.is_on() || timed_out();
         let mut ctl = Control { progress: &mut progress, stop: &stop, backoff: transfer::FIRST_BACKOFF };
         let (staged, dest) = (weights.join(format!(".{file}.final.download")), weights.join(file));
-        match transfer::download(client, &path, &staged, &mut ctl)
+        match transfer::download(bounded.as_ref().unwrap_or(client), &path, &staged, &mut ctl)
             .and_then(|_| publish(&staged, &dest, &mut || {}).map_err(TransferError::Io))
         {
             Ok(()) => {}
             Err(TransferError::Failed(e)) if e.code() == "model_not_found" => return Ok(false),
+            Err(_) if timed_out() && !self.core.halt.is_on() => {
+                return Err(TransferError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "checkpoint download timed out",
+                )));
+            }
             Err(e) => return Err(e),
         }
         if last {
@@ -230,24 +277,41 @@ impl Exec {
         self.reap_copy();
         self.copying = None;
         self.phase(CloudPhase::Collecting, "the run ended on the worker; copying its weights");
+        // Followers have no more work. Detach them before marking the ledger so a
+        // restarted controller won't mistake an intentional release for manual loss.
+        // The reaper can delete them during a slow download. Release also sweeps any
+        // pending deletions as soon as collection finishes.
+        let followers = std::mem::take(&mut self.private.swarm_instances);
+        if !followers.is_empty() {
+            self.save();
+            for id in followers {
+                let _ = self.core.ledger.begin_release(&id);
+            }
+        }
+        // This is our last chance to recover each checkpoint before releasing the
+        // runtime. A failed transfer or local rename must not skip the other file.
+        let mut errors = Vec::new();
         for last in [true, false] {
             match self.copy(client, run_id, last) {
                 Ok(_) => {}
                 Err(TransferError::Stopped) => return Err(Halt::LetGo),
                 Err(e) => {
                     let file = if last { "last.folo" } else { "best.folo" };
-                    if self.instance_state().is_some_and(|s| s.is_lost()) {
-                        let allow =
-                            !time_up && end.as_ref().is_some_and(|r| r.status == RunStatus::Completed);
-                        return Err(self.preempt_or_lost(
-                            allow,
-                            format!("copying weights/{file}: {e}; its instance disappeared before final weights were collected"),
-                            format!("copying weights/{file}: {e}; its instance is gone, so the weights copied so far stay (resume the run to continue from them)"),
-                        ));
-                    }
-                    return Err(failed("cloud_sync_failed", format!("copying weights/{file}: {e}")));
+                    errors.push(format!("copying weights/{file}: {e}"));
                 }
             }
+        }
+        if !errors.is_empty() {
+            let message = errors.join("; ");
+            if self.instance_state().is_some_and(|s| s.is_lost()) {
+                let allow = !time_up && end.as_ref().is_some_and(|r| r.status == RunStatus::Completed);
+                return Err(self.preempt_or_lost(
+                    allow,
+                    format!("{message}; its instance disappeared before final weights were collected"),
+                    format!("{message}; its instance is gone, so the weights copied so far stay (resume the run to continue from them)"),
+                ));
+            }
+            return Err(failed("cloud_sync_failed", message));
         }
         let outcome = match end {
             Some(r) => Outcome { status: r.status, error: r.error, error_code: r.error_code },

@@ -40,7 +40,7 @@ export interface Shown {
 export interface ReviewRow { key: Jump; label: string; value: string; mono?: boolean; warn?: boolean; }
 export interface ReviewRowsInput {
   dataset: Dataset | undefined; errors: FormErrors; arch: string; epochs: number; batchN: number; imgszN: number;
-  onCloud: boolean; cloudPick: Pick<CloudPick, 'provider' | 'provisions' | 'offer' | 'preemptRetries'>;
+  onCloud: boolean; cloudPick: Pick<CloudPick, 'provider' | 'provisions' | 'offer' | 'preemptRetries'> & { width?: number };
   deviceLabel: string; deviceMsg: string | null; caps: Capabilities | undefined; ampOn: boolean;
   weights: string; picked: Model | undefined; optimizer: Optimizer; e2e: boolean; spotResumeOn?: boolean;
 }
@@ -206,19 +206,21 @@ export function cloudCostOf(onCloud: boolean, cloudPick: CloudPick, served: { ke
 /** Builds the Summary's clickable review rows. */
 export function reviewRows(i: ReviewRowsInput): ReviewRow[] {
   const offer = i.cloudPick.offer.get(), retries = i.cloudPick.preemptRetries.get();
+  const swarm = i.onCloud && (i.cloudPick.width ?? 1) > 1;
   const showPreempt = i.onCloud && i.cloudPick.provisions && !!i.spotResumeOn && (!!i.errors.preempt || (retries !== null && retries !== DEFAULT_MAX_PREEMPT_RETRIES));
   const invalidRow = (key: Jump, label: string, bad: string | null): ReviewRow[] => (bad ? [{ key, label, value: 'Invalid', warn: true }] : []);
   return [
     { key: 'data', label: 'Data', value: i.dataset ? `${i.dataset.name} · ${compact(i.dataset.splits.train)} ${i.dataset.splits.train === 1 ? 'image' : 'images'}` : '—', warn: !!i.errors.dataset },
     { key: 'model', label: 'Model', value: i.arch },
     { key: 'epochs', label: 'Epochs', value: i.errors.epochs ? '—' : num(i.epochs), warn: !!i.errors.epochs },
-    { key: 'batch', label: 'Batch', value: String(i.batchN) },
+    { key: 'batch', label: swarm ? 'Batch per GPU' : 'Batch', value: String(i.batchN) },
     { key: 'imgsz', label: 'Image size', value: `${i.imgszN} px` },
     i.onCloud
       ? { key: 'runon', label: 'Runs on', value: offer ? `${i.cloudPick.provider} · ${deviceName(offer.gpu)}` : i.cloudPick.provider, warn: !!i.errors.runon || !!i.errors.offer }
       : { key: 'device', label: 'Device', value: i.deviceLabel, warn: !!i.deviceMsg },
+    ...(i.onCloud && (swarm || i.errors.swarm) ? [{ key: 'swarm' as const, label: 'GPU swarm', value: i.errors.swarm ? 'Invalid' : `${i.cloudPick.width} paid runtimes`, warn: !!i.errors.swarm }] : []),
     ...invalidRow('hours', 'Stop after', i.onCloud ? i.errors.hours : null),
-    ...(showPreempt ? [{ key: 'preempt' as const, label: 'Spot auto-resume', value: i.errors.preempt ? 'Invalid' : retries === 0 ? 'Off' : `${retries} ${retries === 1 ? 'retry' : 'retries'}`, warn: !!i.errors.preempt }] : []),
+    ...(showPreempt ? [{ key: 'preempt' as const, label: swarm ? 'Swarm retries' : 'Spot auto-resume', value: i.errors.preempt ? 'Invalid' : retries === 0 ? 'Off' : `${retries} ${retries === 1 ? 'retry' : 'retries'}`, warn: !!i.errors.preempt }] : []),
     ...(i.caps || i.onCloud ? [{ key: 'amp' as const, label: 'Mixed precision', value: i.ampOn ? 'On' : 'Off', warn: !!i.errors.amp }] : []),
     { key: 'weights', label: 'Start from', value: i.weights === 'none' ? FROM_SCRATCH : (i.picked?.name ?? i.weights), mono: i.weights !== 'none' && !i.picked, warn: !!i.errors.weights },
     ...(i.optimizer !== 'auto' ? [{ key: 'opt' as const, label: 'Optimizer', value: optimizerLabel(i.optimizer) }] : []),

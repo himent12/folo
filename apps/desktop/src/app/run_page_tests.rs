@@ -188,7 +188,7 @@ fn cloud_phases_billing_warnings_silent_worker_ledger_and_spot_preemption() {
         assert!(w.1 == "Termination not confirmed: the instance may still be billed." && w.2);
         let inst_cost = crate::ui::fmt_cost(i.cost_usd.unwrap());
         assert_eq!(panel_cost(&c, Some(&i), false), format!("{inst_cost} so far"));
-        let mut gone = i;
+        let mut gone = i.clone();
         gone.status = CloudInstanceStatus::Terminated;
         assert!(
             panel_cost(&c, Some(&gone), false) == inst_cost && panel_warning(&c, false, false, 0).is_none()
@@ -206,6 +206,9 @@ fn cloud_phases_billing_warnings_silent_worker_ledger_and_spot_preemption() {
         let mut own = c.clone();
         own.offer.price_per_hour = None;
         assert_eq!(panel_cost(&own, None, true), "not billed");
+        own.provider = "colab".into();
+        assert_eq!(panel_cost(&own, None, false), "Compute units");
+        assert_eq!(panel_cost(&own, Some(&i), true), "Compute units");
 
         t.cloud.instances = Load::Loading;
         assert!(t.released_instance_unverified(&c) && !t.released_instance_unknown(&c));

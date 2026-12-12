@@ -47,6 +47,7 @@ export const FLAGS: readonly Flag[] = [
   { flag: '--name', get: (c) => c.name.trim() || null },
   { flag: '--cloud', get: (c) => c.compute?.connection_id || null },
   { flag: '--offer', get: (c) => (c.compute?.connection_id ? (c.compute.offer_id || null) : null) },
+  { flag: '--swarm-size', get: (c) => (c.compute?.connection_id ? (c.compute.swarm_size ?? null) : null), default: '1' },
   { flag: '--max-hours', get: (c) => (c.compute?.connection_id ? (c.compute.max_hours ?? null) : null), default: '12' },
   { flag: '--disk-gb', get: (c) => (c.compute?.connection_id ? (c.compute.disk_gb ?? null) : null) },
 ];

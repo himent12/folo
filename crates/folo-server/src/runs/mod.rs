@@ -51,6 +51,8 @@ struct RunFile {
     dataset: DatasetRef,
     #[serde(default)]
     weights: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    from_checkpoint: bool,
     #[serde(default)]
     val_offset: u64,
     #[serde(default)]
@@ -221,6 +223,7 @@ pub const STOP_REQUESTED: &str = concat!(
 
 /// Run registry, FIFO queue, and single worker thread.
 pub struct Runs {
+    pub(crate) swarm: std::sync::OnceLock<Arc<crate::SwarmWorker>>,
     dir: PathBuf,
     list: RwLock<Vec<Arc<RunEntry>>>,
     queue: Mutex<Queue>,

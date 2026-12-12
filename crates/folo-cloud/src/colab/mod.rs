@@ -5,6 +5,7 @@
 
 mod offers;
 mod provider;
+pub use provider::is_valid_tunnel_url;
 #[cfg(test)]
 mod tests;
 mod ws;
@@ -228,7 +229,43 @@ pub(crate) fn random_uuid_v4() -> crate::Result<String> {
 /// (including `/usr/lib64-nvidia` and EGL fallback), installs `folo` via `install.sh`, establishes a `cloudflared`
 /// HTTPS quick tunnel to `127.0.0.1:$PORT`, starts `folo serve --allow-host <tunnel-host> --tensor-cores` with
 /// `FOLO_TOKEN`, and publishes the tunnel URL to `/content/folo-worker-url`.
-pub(crate) fn bootstrap_script(base_url: &str, port: u16, lifetime_s: u64) -> crate::Result<String> {
+pub(crate) fn bootstrap_script(
+    base_url: &str,
+    port: u16,
+    lifetime_s: u64,
+    swarm: bool,
+    source: Option<&str>,
+) -> crate::Result<String> {
+    let worker_env = if swarm { "export FOLO_COLAB_SWARM_WORKER=1" } else { "" };
+    let install = if let Some(sha) = source {
+        if !swarm || sha.len() != 40 || !sha.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(Error::new(ErrorKind::Invalid, "invalid Colab worker revision"));
+        }
+        format!(
+            r#"log "building FOLO at {sha}"
+TMPDIR_INSTALL="$(mktemp -d)"
+(
+  cd "$TMPDIR_INSTALL"
+  curl -fsSL --retry 3 --max-time 300 --proto '=https' -o src.tar.gz "https://codeload.github.com/himent12/folo/tar.gz/{sha}"
+  tar -xzf src.tar.gz --strip-components=1
+  curl -fsSL --retry 3 --max-time 120 --proto '=https' -o rustup.sh https://sh.rustup.rs
+  sh rustup.sh -y --profile minimal --default-toolchain stable --no-modify-path
+  export PATH="$HOME/.cargo/bin:$PATH"
+  jobs="$(nproc)"
+  if [ "$jobs" -gt 8 ]; then jobs=8; fi
+  export CARGO_TARGET_DIR="$PWD/target"
+  FOLO_GIT_SHA={sha} CARGO_PROFILE_FAST_INCREMENTAL=false cargo +stable build --locked --profile fast -p folo-cli -j "$jobs"
+  install -m 0755 target/fast/folo /usr/local/bin/folo
+)
+rm -rf "$TMPDIR_INSTALL""#
+        )
+    } else {
+        r#"log "installing folo from $BASE"
+TMPDIR_INSTALL="$(mktemp -d)"
+curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 --proto '=https,http' -o "$TMPDIR_INSTALL/install.sh" "$BASE/install.sh"
+timeout 600 sh "$TMPDIR_INSTALL/install.sh" --base-url "$BASE" --dir /usr/local/bin
+rm -rf "$TMPDIR_INSTALL""#.to_owned()
+    };
     bootstrap::check_base_url(base_url)?;
     let base = bootstrap::quote(base_url.trim_end_matches('/'));
     let watchdog_s = lifetime_s.saturating_add(bootstrap::GRACE_S);
@@ -266,10 +303,13 @@ trap cleanup EXIT
 trap 'exit 143' TERM INT
 
 # Arm local deadline watchdog early so setup stalls or disconnects interrupt foreground commands and run cleanup.
-# Ignore TERM inside the watchdog and skip $BASHPID so it never terminates itself before signaling $$.
+# Disarm the timer on normal cleanup. Once it has fired, finish enforcing the deadline.
 (
+  sleep {watchdog_s} &
+  TIMER_PID=$!
+  trap 'kill "$TIMER_PID" 2>/dev/null || true; exit 0' TERM
+  wait "$TIMER_PID"
   trap '' TERM
-  sleep {watchdog_s}
   log "deadline reached"
   kill -TERM $$ 2>/dev/null || true
   for p in $(pgrep -P $$ 2>/dev/null || true); do
@@ -290,7 +330,6 @@ if [ ! -s "$TOKEN_FILE" ]; then
 fi
 FOLO_TOKEN="$(tr -d '\r\n' < "$TOKEN_FILE")"
 rm -f "$TOKEN_FILE"
-export FOLO_TOKEN
 
 # 2. Ensure Vulkan loader and NVIDIA library paths are visible inside the Colab container.
 export DEBIAN_FRONTEND=noninteractive
@@ -309,12 +348,8 @@ EOF_ICD
   fi
 fi
 
-# 3. Install folo via install.sh (SHA-256 verified).
-log "installing folo from $BASE"
-TMPDIR_INSTALL="$(mktemp -d)"
-curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 --proto '=https,http' -o "$TMPDIR_INSTALL/install.sh" "$BASE/install.sh"
-timeout 600 sh "$TMPDIR_INSTALL/install.sh" --base-url "$BASE" --dir /usr/local/bin
-rm -rf "$TMPDIR_INSTALL"
+# 3. Install the same FOLO build on every runtime.
+{install}
 
 # 4. Verify GPU visibility, falling back to NVIDIA EGL ICD when headless GLX yields no device.
 has_gpu() {{
@@ -367,6 +402,8 @@ log "tunnel ready at $TUNNEL_URL"
 
 # 6. Start folo serve on loopback restricted to the tunnel host + FOLO_TOKEN, then publish URL.
 folo doctor --tensor-cores || log "warning: folo doctor failed"
+export FOLO_TOKEN
+{worker_env}
 folo serve --host 127.0.0.1 --port "$PORT" --allow-host "$TUNNEL_HOST" --tensor-cores &
 FOLO_PID=$!
 
@@ -386,10 +423,13 @@ if [ "$HEALTH_OK" -ne 1 ]; then
   log "error: timed out waiting for folo serve /api/health"
   exit 1
 fi
+kill -0 "$FOLO_PID" "$TUNNEL_PID"
 printf '%s\n' "$TUNNEL_URL" > "$URL_FILE.tmp"
 mv "$URL_FILE.tmp" "$URL_FILE"
 log "worker published to $URL_FILE"
-wait "$FOLO_PID"
+# Losing either process invalidates this endpoint. EXIT removes the URL, records the
+# failure for the controller and stops the other process even on a clean child exit.
+wait -n "$FOLO_PID" "$TUNNEL_PID"
 "#
     ))
 }

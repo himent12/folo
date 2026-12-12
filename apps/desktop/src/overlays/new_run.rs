@@ -174,7 +174,7 @@ impl FoloApp {
         let (mosaic, mixup, fliplr, scale) = (f.mosaic, f.mixup, f.fliplr, f.scale);
         let auto_pick = ds.filter(|_| opt == 0).map(|d| {
             let a = folo_nn::optim::auto_optimizer(
-                d.splits.train as usize,
+                d.splits.train.div_ceil(u64::from(self.colab_swarm_size())) as usize,
                 batch_val as usize,
                 64,
                 epochs.round().max(1.) as usize,
@@ -544,7 +544,7 @@ impl FoloApp {
             "Batch size",
             "nr-help-batch",
             "Images per training step.",
-            "Images per step".into(),
+            if self.colab_swarm_size() > 1 { "Images per GPU" } else { "Images per step" }.into(),
             batch_seg,
         );
         let device_col = match &cloud {
@@ -553,7 +553,9 @@ impl FoloApp {
                     &t,
                     crate::theme::size::CONTROL_MD,
                     8.,
-                    text(ty::SM, t.text_secondary).child(if self.cloud_provisions(c) {
+                    text(ty::SM, t.text_secondary).child(if self.colab_swarm_size() > 1 {
+                        "One GPU per runtime"
+                    } else if self.cloud_provisions(c) {
                         "The instance's GPU"
                     } else {
                         "The server's device"

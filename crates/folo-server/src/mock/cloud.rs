@@ -369,7 +369,11 @@ impl MockStore {
     pub(super) fn cloud_offer(&self, config: &TrainConfig, compute: &Compute) -> Result<CloudOffer> {
         crate::cloud::check_device(config)?;
         crate::cloud::check_limits(compute)?;
-        crate::cloud::find_offer(Self::offers_of(&self.connection(&compute.connection_id)?), compute)
+        let connection = self.connection(&compute.connection_id)?;
+        if compute.swarm_size > 1 && connection.provider != "colab" {
+            return Err(Error::bad_request("compute.swarm_size above 1 requires Google Colab"));
+        }
+        crate::cloud::find_offer(Self::offers_of(&connection), compute)
     }
 
     pub(super) fn instances(&self) -> Vec<CloudInstance> {

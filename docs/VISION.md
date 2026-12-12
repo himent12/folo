@@ -202,6 +202,25 @@ Opt-in post-processing on `o2m` NMS clusters (MODEL.md §9.4, configured via `Nm
 
 ## The Trainer
 `folo_vision::train::Trainer` implements MODEL.md §8.
+
+### Synchronous local SGD
+
+`TrainOptions.swarm` supplies a zero-based rank, group size and an `Exchange` for
+[Colab swarm training](CLOUD.md#train-one-detector-on-a-colab-gpu-swarm). The data loader partitions a
+shared permutation. Each rank runs ordinary local optimizer steps. The largest shard determines the common
+schedule, optimizer choice and EMA window. Intermediate synchronizations average the live parameters and
+BatchNorm buffers after every 128 accumulation windows shared by all ranks. An epoch ends with a mean
+weighted by shard size that also covers optimizer slots, EMA, WIoU statistics and loss. Workers exchange finite
+f32 blocks of up to 8 MiB. Rank zero sums in rank order in f64 and broadcasts the f32 result.
+
+Rank zero validates and publishes the checkpoint. Its early-stop decision, optimizer and schedule counters
+and per-parameter AdamW step overrides govern the next epoch, including after uneven tails. For mixed
+precision, rank zero collects the loss scalers before validation. All ranks and the checkpoint adopt the
+smallest scale, the shortest growth progress and the largest skip counters. A follower's overflow therefore
+persists across the epoch boundary. Followers can wait for validation until the run's remaining budget expires.
+Resuming requires the saved group size. Using the model as starting weights permits a different size.
+
+### Training loop
 - **Data to step:** folo-data's `DataLoader` (seeded per epoch and sample, so batches do not depend on the worker
   count) → tensors → train-mode forward → loss → backward into a `GradAccumulator` (nominal batch 64) → schedule
   (warmup + linear / cosine, in optimizer steps), global-norm clipping, SGD / AdamW / MuSGD with `decay` / `bn` /

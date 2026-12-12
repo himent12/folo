@@ -69,6 +69,35 @@ fn flaky(inner: Arc<dyn Dataset>, bad: Vec<usize>) -> Arc<dyn Dataset> {
 }
 
 #[test]
+fn disjoint_epoch_shards_keep_the_global_shuffle_and_augmentation_streams() {
+    let ds = rect_dataset(17);
+    let loader = DataLoader::new(ds.clone(), cfg(0)).unwrap();
+    let flat = |batches: Vec<Batch>| {
+        let mut pixels = Vec::new();
+        let mut indices = Vec::new();
+        for b in batches {
+            pixels.extend(b.images);
+            indices.extend(b.meta.iter().map(|m| m.index));
+        }
+        (pixels, indices)
+    };
+    for workers in [0, 2] {
+        let sharded = DataLoader::new(ds.clone(), cfg(workers)).unwrap();
+        for e in [0, 1] {
+            let batches = (0..3)
+                .flat_map(|rank| sharded.epoch_shard(e, rank, 3).unwrap())
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(batches.iter().map(Batch::len).collect::<Vec<_>>(), [4, 2, 4, 2, 4, 1]);
+            assert_eq!(flat(batches), flat(collect(&loader, e)));
+        }
+    }
+    for (rank, size) in [(0, 0), (3, 3), (0, 18)] {
+        assert!(loader.epoch_shard(0, rank, size).is_err());
+    }
+}
+
+#[test]
 fn deterministic_for_any_worker_count() {
     let ds = rect_dataset(23);
     let reference = collect(&DataLoader::new(ds.clone(), cfg(0)).unwrap(), 0);

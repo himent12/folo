@@ -7,7 +7,7 @@ import { computed, css, deep, For, Index, signal } from 'fw';
 import { rng } from '$lib/api/mock/rng';
 import type { Augment, DatasetImage as Img } from '$lib/api/types';
 import { isFolo2Arch } from '$lib/arch';
-import { availabilityNote, maxCost, menuOrder, offerLine, stopAfterHint, validHours } from '$lib/cloud';
+import { MAX_SWARM_SIZE, availabilityNote, maxCost, menuOrder, offerLine, stopAfterHint, validHours } from '$lib/cloud';
 import DatasetImage from '$lib/detect/DatasetImage';
 import { deviceName, num, pricePerHour, sentence, usd } from '$lib/format';
 import { prefs } from '$lib/prefs';
@@ -98,16 +98,24 @@ export default function TrainingSection(props: { s: RunNewState }) {
                         options={offers() ? menuOrder(offers()!).map((o) => ({ value: o.id, label: [offerLine(o, prefs.units), pricePerHour(o.price_per_hour), availabilityNote(o.availability)].filter(Boolean).join(' · '), short: offerLine({ ...o, detail: null }, prefs.units), disabled: o.availability === 'none' })) : [{ value: cp.offerId.get() ?? '', label: 'Loading offers…' }]} />
                       {err().offer ? <AlertLine id="offer-error" text={err().offer!} />
                         : chosen() ? (
-                          <p class="dev-hint num" id="offer-hint"><Meta><span class="price">{chosen()!.price_per_hour === null ? 'Not billed' : pricePerHour(chosen()!.price_per_hour)}</span>{chosen()!.detail ? <span>{chosen()!.detail}</span> : null}{chosen()!.region ? <span>{chosen()!.region}</span> : null}{availabilityNote(chosen()!.availability) ? <span>{availabilityNote(chosen()!.availability)}</span> : null}</Meta></p>
+                          <p class="dev-hint num" id="offer-hint"><Meta><span class="price">{cp.connection.get()?.provider === 'colab' ? 'Colab compute units' : chosen()!.price_per_hour === null ? 'Not billed' : pricePerHour(chosen()!.price_per_hour)}</span>{chosen()!.detail ? <span>{chosen()!.detail}</span> : null}{chosen()!.region ? <span>{chosen()!.region}</span> : null}{availabilityNote(chosen()!.availability) ? <span>{availabilityNote(chosen()!.availability)}</span> : null}</Meta></p>
                         ) : <p class="dev-hint" id="offer-hint">{offers() ? 'Nothing is available on this connection now.' : 'Asking the provider what it can run on.'}</p>}
                     </>
                   )}
                 </div>
-                <Field label="Stop after" for="hours" error={err().hours} hint={stopAfterHint(cp.provisions, estimateAtStop())}>
+                {cp.canSwarm ? (
+                  <Field label="GPU swarm" for="swarm" error={err().swarm}
+                    hint={cp.width > 1
+                      ? `Split each epoch across ${cp.width} paid runtimes. Each GPU gets a batch of ${s.batchN.get()} and uses compute units. Colab must allow ${cp.width} simultaneous runtimes.`
+                      : 'Choose more than one GPU to train a single model across paid Colab runtimes. A positive compute-unit balance is required.'}>
+                    <Input id="swarm" type="number" min="1" max={String(MAX_SWARM_SIZE)} step="1" bind:value={cp.swarmSize} invalid={!!err().swarm} suffix={cp.width === 1 ? 'GPU' : 'GPUs'} />
+                  </Field>
+                ) : null}
+                <Field label="Stop after" for="hours" error={err().hours} hint={cp.width > 1 ? `One wall-clock limit for all ${cp.width} runtimes, including setup.` : stopAfterHint(cp.provisions, estimateAtStop())}>
                   <Input id="hours" type="number" min="0.25" max="720" step="0.25" bind:value={{ get: () => cp.hours.get(), set: (v) => cp.editHours(v) }} oninput={() => cp.hoursEdited.set(true)} invalid={!!err().hours} suffix="hours" />
                 </Field>
                 {cp.provisions && s.spotResumeOn.get() ? (
-                  <Field label="Spot auto-resume" for="preempt" error={err().preempt} hint={cp.preemptRetries.get() === 0 ? 'Disabled: a preempted spot instance ends the run instead of re-provisioning.' : 'Automatic recovery attempts from synced checkpoints on spot preemption (0 disables).'}>
+                  <Field label={cp.width > 1 ? "Swarm retries" : "Spot auto-resume"} for="preempt" error={err().preempt} hint={cp.width > 1 ? 'If Colab removes a GPU, restart the group from the latest synced checkpoint. Set 0 to disable.' : cp.preemptRetries.get() === 0 ? 'Disabled: a preempted spot instance ends the run instead of re-provisioning.' : 'Automatic recovery attempts from synced checkpoints on spot preemption (0 disables).'}>
                     <Input id="preempt" type="number" min="0" max="20" step="1" bind:value={cp.preemptRetries} invalid={!!err().preempt} suffix="retries" />
                   </Field>
                 ) : null}

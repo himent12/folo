@@ -413,6 +413,10 @@ pub struct TrainArgs {
     /// Train on a connected cloud provider instead of locally: the connection id (`cc_…`, `folo cloud connections`).
     #[arg(long, value_name = "CONNECTION_ID", conflicts_with = "resume", value_parser = NonEmptyStringValueParser::new())]
     pub cloud: Option<String>,
+    /// Paid Colab GPU runtimes training one detector (1 to 8). Each consumes compute units.
+    /// Requires a positive balance. --batch is per GPU.
+    #[arg(long, value_name = "N", requires = "cloud", default_value_t = 1)]
+    pub swarm_size: u32,
     /// With --cloud: GPU offer id (`folo cloud offers CONNECTION_ID`) [default: cheapest available offer].
     #[arg(long, value_name = "OFFER_ID", requires = "cloud", value_parser = NonEmptyStringValueParser::new())]
     pub offer: Option<String>,

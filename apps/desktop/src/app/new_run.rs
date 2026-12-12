@@ -169,6 +169,7 @@ impl FoloApp {
             (f.note, f.weights, f.base, f.name_suggested) =
                 (note, config.weights.clone(), Some(config.clone()), None);
             if let Some(c) = config.compute.as_ref().filter(|_| cloud_on) {
+                f.swarm_size = c.swarm_size;
                 (f.run_on, f.want_offer, f.max_hours, f.hours_edited) =
                     (Some(c.connection_id.clone()), Some(c.offer_id.clone()), c.max_hours, true);
                 set_input(&f.hours_input.clone(), hours_value(c.max_hours), cx);
@@ -342,6 +343,7 @@ impl FoloApp {
             e2e: false,
             advanced: false,
             run_on: None,
+            swarm_size: 1,
             offer: None,
             max_hours: folo_api::DEFAULT_MAX_HOURS,
             hours_input,
@@ -434,12 +436,15 @@ impl FoloApp {
     /// Builds the `TrainConfig` that the New run form would submit (or estimate).
     pub fn form_config(&self, cx: &App) -> Option<TrainConfig> {
         let form = self.new_run.as_ref()?;
-        let compute = crate::cloud::form_compute(
+        let mut compute = crate::cloud::form_compute(
             self.cloud_on(),
             form.run_on.as_deref(),
             form.offer.as_deref(),
             form.max_hours,
         );
+        if let Some(target) = &mut compute {
+            target.swarm_size = self.colab_swarm_size();
+        }
         let device_val = form.device_value();
         let amp_ok = compute.is_some() || self.amp_blocked(device_val).is_none();
         let ds = self.store.dataset_summary(&form.dataset)?;
@@ -513,6 +518,15 @@ impl FoloApp {
         let conn = f.run_on.as_deref().filter(|_| self.cloud_on())?;
         if f.hours_invalid {
             Some("Fix the highlighted fields first")
+        } else if f.swarm_size > 1 && !self.colab_swarm_available() {
+            Some("Choose a Colab connection with swarm support")
+        } else if f.swarm_size > 1
+            && self
+                .store
+                .dataset_summary(&f.dataset)
+                .is_some_and(|d| d.splits.train < u64::from(f.swarm_size))
+        {
+            Some("Choose at most one GPU per training image")
         } else if f.offer.is_some() {
             None
         } else if self.cloud.offers.get(conn).is_none_or(|l| l.is_loading()) {

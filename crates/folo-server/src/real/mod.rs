@@ -362,6 +362,22 @@ impl RealStore {
         self
     }
 
+    /// Enable the private one-job exchange on a provisioned Colab worker.
+    #[doc(hidden)]
+    pub fn colab_swarm_worker(self, enabled: bool) -> RealStore {
+        if enabled {
+            self.runs.swarm.get_or_init(|| Arc::new(crate::SwarmWorker::new(false)));
+        }
+        self
+    }
+
+    /// In-process integration tests only, permitting ephemeral IPv4 loopback peers.
+    #[doc(hidden)]
+    pub fn loopback_swarm_worker(self) -> RealStore {
+        self.runs.swarm.get_or_init(|| Arc::new(crate::SwarmWorker::new(true)));
+        self
+    }
+
     /// Overrides GPU pool and predictor idle release timeouts.
     pub fn gpu_idle_release(self, pool: Duration, predictors: Duration) -> RealStore {
         self.idle.release_after_ms.store(pool.as_millis() as u64, Ordering::Relaxed);

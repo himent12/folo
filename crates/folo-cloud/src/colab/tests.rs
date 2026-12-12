@@ -23,6 +23,62 @@ fn oauth_ok() -> Answer {
     Answer::json(200, r#"{"access_token":"ya29.colab_access_1","expires_in":3600}"#)
 }
 
+#[test]
+fn swarm_requires_verified_positive_paid_compute_units() {
+    let f = Fixture::serve(vec![
+        oauth_ok(),
+        Answer::json(200, ")]}'\n{\"currentBalance\":\"2.5\"}"),
+        Answer::json(200, r#"{"currentBalance":1}"#),
+        Answer::json(200, r#"{"currentBalance":0}"#),
+        Answer::json(200, r#"{"currentBalance":"NaN"}"#),
+        Answer::json(200, r#"{"tier":"SUBSCRIPTION_TIER_PRO"}"#),
+        Answer::json(403, r#"{"error":"ya29.colab_access_1"}"#),
+    ]);
+    let colab = Colab::with_urls(f.base(), f.url("/token"));
+    let check = || colab.check_swarm_balance(&adc_values());
+    check().unwrap();
+    check().unwrap();
+    assert_eq!(check().unwrap_err().kind, ErrorKind::Refused);
+    for _ in 0..3 {
+        assert_error(
+            &check().unwrap_err(),
+            ErrorKind::Unavailable,
+            "compute-unit balance",
+            &["ya29.colab_access_1"],
+        );
+    }
+    assert!(f.requests()[1..].iter().all(|r| r.path == "/tun/m/ccu-info?authuser=0"
+        && r.header("x-colab-client-agent").is_some_and(|v| v.starts_with("folo/"))));
+}
+
+#[test]
+fn untagged_controller_never_chooses_a_stale_release_over_its_own_revision() {
+    let official = concat!("https://github.com/himent12/folo/releases/download/v", env!("CARGO_PKG_VERSION"));
+    assert!(provider::needs_source(official, false, false));
+    assert!(provider::needs_source(official, true, true));
+    assert!(!provider::needs_source(official, true, false));
+    assert!(!provider::needs_source("https://mirror.example", false, false));
+}
+
+#[test]
+fn swarm_bootstrap_pins_source_and_exports_the_token_only_to_serve() {
+    let sha = "a".repeat(40);
+    let script = |swarm, source| bootstrap_script("https://example.com", 7878, 3600, swarm, source);
+    assert!(script(true, Some("main")).is_err());
+    assert!(!script(false, None).unwrap().contains("FOLO_COLAB_SWARM_WORKER"));
+    for source in [None, Some(sha.as_str())] {
+        let code = script(true, source).unwrap();
+        assert!(code.contains("export FOLO_TOKEN\nexport FOLO_COLAB_SWARM_WORKER=1\nfolo serve"));
+        assert!(code.contains("wait -n \"$FOLO_PID\" \"$TUNNEL_PID\""));
+        assert_eq!(code.contains(&format!("/tar.gz/{sha}")), source.is_some());
+        assert_eq!(code.contains("cargo +stable build --locked"), source.is_some());
+        assert_eq!(code.contains("$BASE/install.sh"), source.is_none());
+        if let Some(result) = bash_syntax(&code) {
+            assert_eq!(result, Ok(()));
+        }
+    }
+}
+
 struct JupyterState {
     ws_cmds: Mutex<Vec<String>>,
     put_paths: Mutex<Vec<String>>,
@@ -214,6 +270,34 @@ fn offers_lists_only_eligible_gpus_sorted_by_tier() {
 }
 
 #[test]
+fn cancelled_operation_deletes_the_requested_runtime_and_leaves_the_reaper_armed() {
+    let f = Fixture::serve(vec![
+        oauth_ok(),
+        Answer::json(200, r#"{"name":"operations/op-1","done":false}"#),
+        Answer::json(200, "{}"),
+    ]);
+    let colab = Colab::with_urls(f.base(), f.url("/token"));
+    let spec = LaunchSpec {
+        name: "folo-run_1-ab".into(),
+        offer_id: "L4".into(),
+        disk_gb: 40,
+        token: WORKER_TOKEN.into(),
+        lifetime_s: 3600,
+        worker_base_url: "https://example.com/folo".into(),
+    };
+    let err = colab
+        .launch_swarm_worker(&adc_values(), &spec, &|| {
+            f.requests().iter().any(|r| r.path.starts_with("/v1beta/runtimes?"))
+        })
+        .unwrap_err();
+    assert_error(&err, ErrorKind::Unavailable, "cancelled", &[WORKER_TOKEN, REFRESH, CLIENT_SECRET]);
+    let requests = f.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].method, "DELETE");
+    assert_eq!(requests[2].path, "/v1beta/runtimes/folo-run-1-ab");
+}
+
+#[test]
 fn launch_flattens_spec_bootstraps_under_content_and_prioritizes_failure_marker() {
     let jstate = JupyterState::new(None);
     let (jupyter_base, jaddr, jupyter_thread) = spawn_jupyter_fixture(jstate.clone());
@@ -347,7 +431,7 @@ fn operation_error_scrubs_access_token_and_script_parses_with_bash() {
         &["ya29.colab_access_1", REFRESH, CLIENT_SECRET],
     );
 
-    let script = bootstrap_script("https://example.com/it's", 7878, 3600).unwrap();
+    let script = bootstrap_script("https://example.com/it's", 7878, 3600, false, None).unwrap();
     assert!(script.contains("--allow-host \"$TUNNEL_HOST\" --tensor-cores"));
     assert!(script.contains("/usr/lib64-nvidia"));
     assert!(script.contains("HEALTH_OK"));

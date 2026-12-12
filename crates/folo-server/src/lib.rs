@@ -43,6 +43,9 @@ mod routes;
 mod runs;
 mod stats;
 pub mod store;
+mod swarm;
+#[doc(hidden)]
+pub use swarm::Worker as SwarmWorker;
 pub mod system;
 pub mod throughput;
 pub mod tls;
@@ -164,6 +167,8 @@ pub struct AppState {
     shutdown: Arc<watch::Sender<bool>>,
     /// The served Studio includes the in-browser runtime (`/api/system`'s `web_wasm` feature).
     web_wasm: bool,
+    /// Only a token-protected, dedicated worker exposes the in-memory exchange.
+    swarm_worker: bool,
 }
 
 /// A configured server: the router plus the shutdown switch that ends open SSE streams.
@@ -410,14 +415,19 @@ impl Server {
             system_ready: Arc::default(),
             shutdown: shutdown.clone(),
             web_wasm,
+            swarm_worker: opts.token.is_some() && store.swarm_worker().is_some(),
         };
         let token = opts.token.is_some();
         let check_host = opts.bind.is_none_or(|ip| ip.to_canonical().is_loopback());
         let allow_hosts: Arc<[String]> =
             opts.allow_hosts.iter().filter_map(|h| host_name(h.trim())).collect();
+        let mut api = routes::api();
+        if state.swarm_worker {
+            api = api.merge(swarm::routes());
+        }
         let api = match opts.token {
-            Some(t) => routes::api().layer(axum::middleware::from_fn_with_state(t, require_token)),
-            None => routes::api(),
+            Some(t) => api.layer(axum::middleware::from_fn_with_state(t, require_token)),
+            None => api,
         };
         let mut router = Router::new().nest("/api", api).with_state(state);
         router = match (opts.web, embedded) {

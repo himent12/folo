@@ -163,7 +163,7 @@ export interface CloudInstance {
   id: string; connection_id: string; provider: string; provider_ref: string | null; name: string; run_id: string | null;
   offer: CloudOffer; status: CloudInstanceStatus; created: Time; ended: Time | null; deadline: Time | null; cost_usd: number | null; error: string | null;
 }
-export interface Compute { connection_id: string; offer_id: string; max_hours?: number; disk_gb?: number; }
+export interface Compute { connection_id: string; offer_id: string; max_hours?: number; disk_gb?: number; swarm_size?: number; }
 export type CloudPhase = 'provisioning' | 'booting' | 'syncing' | 'training' | 'collecting' | 'releasing' | 'released';
 export interface TransferProgress { done_bytes: number; total_bytes: number; }
 export interface RunCloud {

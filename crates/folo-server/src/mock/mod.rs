@@ -394,7 +394,12 @@ impl Store for MockStore {
         if self.cloud == MockCloud::Off {
             &[folo_api::FEATURE_RUN_CURSORS, folo_api::FEATURE_WORLD_MODELS]
         } else {
-            &[folo_api::FEATURE_RUN_CURSORS, folo_api::FEATURE_CLOUD, folo_api::FEATURE_WORLD_MODELS]
+            &[
+                folo_api::FEATURE_RUN_CURSORS,
+                folo_api::FEATURE_CLOUD,
+                folo_api::FEATURE_COLAB_SWARM,
+                folo_api::FEATURE_WORLD_MODELS,
+            ]
         }
     }
     fn gpus(&self) -> Vec<GpuInfo> {
@@ -509,7 +514,8 @@ impl Store for MockStore {
     fn run_cli(&self, id: &str) -> Result<CliCommand> {
         let (run, ds) = self.run(id)?;
         crate::cli::check_optimizer(&run.config)?;
-        Ok(train_cli(&run.config, ds.meta(), run.arch_override.as_deref(), run.auto_batch))
+        let cmd = train_cli(&run.config, ds.meta(), run.arch_override.as_deref(), run.auto_batch);
+        crate::cli::with_swarm_options(cmd, &run.config, run.arch_override.as_deref(), None)
     }
     fn stop_run(&self, id: &str) -> Result<Run> {
         let (run, _) = self.run(id)?;

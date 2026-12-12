@@ -43,7 +43,12 @@ impl Measure {
     }
 }
 
-pub(super) fn execute(e: &Arc<RunEntry>, throughput: &Arc<Throughput>, hold: &Arc<EpochHold>) {
+pub(super) fn execute(
+    e: &Arc<RunEntry>,
+    throughput: &Arc<Throughput>,
+    hold: &Arc<EpochHold>,
+    worker: Option<&Arc<crate::SwarmWorker>>,
+) {
     let (config, dataset, weights, auto_batch, arch_override) = {
         let st = e.state.lock().unwrap();
         (
@@ -54,7 +59,7 @@ pub(super) fn execute(e: &Arc<RunEntry>, throughput: &Arc<Throughput>, hold: &Ar
             st.file.arch_override.clone(),
         )
     };
-    let mut trainer = match build(e, &config, &dataset, weights, auto_batch, arch_override, hold) {
+    let mut trainer = match build(e, &config, &dataset, weights, auto_batch, arch_override, hold, worker) {
         Ok(t) => t,
         Err((code, msg)) => {
             if let Ok(device) = engine::resolve(&config.device) {
@@ -80,7 +85,7 @@ pub(super) fn execute(e: &Arc<RunEntry>, throughput: &Arc<Throughput>, hold: &Ar
     let rc = trainer.run_config();
     let count = |k: &str| rc[k].as_u64().unwrap_or(0);
     let (train_images, val_images) = (count("train_images"), count("val_images"));
-    if e.arch_override().is_none() {
+    if e.arch_override().is_none() && worker.is_none() {
         *e.measure.lock().unwrap() = Some(Measure {
             throughput: throughput.clone(),
             key: TrainKey {
@@ -107,6 +112,7 @@ pub(super) fn execute(e: &Arc<RunEntry>, throughput: &Arc<Throughput>, hold: &Ar
     engine::release_gpu_memory(device);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build(
     e: &Arc<RunEntry>,
     config: &TrainConfig,
@@ -115,6 +121,7 @@ fn build(
     auto_batch: crate::store::AutoBatchOptions,
     arch_override: Option<String>,
     hold: &Arc<EpochHold>,
+    worker: Option<&Arc<crate::SwarmWorker>>,
 ) -> std::result::Result<Trainer, (String, String)> {
     let device =
         engine::resolve(&config.device).map_err(|err| (err.body.code.to_string(), err.body.message))?;
@@ -132,6 +139,10 @@ fn build(
     };
     let (sink, hold) = (e.clone(), hold.clone());
     let opts = TrainOptions {
+        swarm: worker
+            .map(|w| w.join(&config.name, ds.train.len()))
+            .transpose()
+            .map_err(|err| (err.code().to_string(), err.summary()))?,
         run_dir: Some(e.dir.clone()),
         events: Some(Box::new(move |ev: &RunEvent| sink.on_event(ev))),
         after_epoch: Some(Box::new(HoldHook(hold))),

@@ -61,9 +61,14 @@ impl Store for RealStore {
             folo_api::FEATURE_RUN_CURSORS,
             folo_api::FEATURE_RUN_CHECKPOINT,
             folo_api::FEATURE_CLOUD,
+            folo_api::FEATURE_COLAB_SWARM,
             folo_api::FEATURE_WORLD_MODELS,
             crate::store::FEATURE_CLOUD_SPOT_RESUME,
         ]
+    }
+
+    fn swarm_worker(&self) -> Option<&crate::SwarmWorker> {
+        self.runs.swarm.get().map(|w| w.as_ref())
     }
 
     fn throughput(&self) -> Result<ThroughputTable> {
@@ -95,7 +100,7 @@ impl Store for RealStore {
         check_run_options(&options, config.compute.is_some(), false)?;
         let e = self.entry(&config.dataset_id)?;
         let idx = self.fresh_index(&e)?;
-        check_trainable(&idx)?;
+        check_trainable(&idx, &config)?;
         let (weights, target) = self.run_settings(&mut config, &mut options.arch)?;
         let check =
             crate::engine::train_config_from_api(&config, options.arch.as_deref()).map_err(engine_error)?;
@@ -129,7 +134,16 @@ impl Store for RealStore {
             train_images: train,
             val_images: if val == 0 { train } else { val },
         });
-        estimate.cli = Some(cli.cli);
+        let command = crate::cli::with_swarm_options(
+            cli,
+            &config,
+            options.arch.as_deref(),
+            options.max_preempt_retries,
+        );
+        estimate.cli = command.ok().map(|cmd| cmd.cli);
+        if let Some(c) = config.compute.filter(|c| c.swarm_size > 1) {
+            return Ok(cloud::swarm_estimate(estimate, c.swarm_size));
+        }
         Ok(match cloud {
             Some((offer, max_hours)) => cloud::cloud_estimate(estimate, &offer, max_hours),
             None => estimate,
@@ -139,6 +153,13 @@ impl Store for RealStore {
     fn run_cli(&self, id: &str) -> Result<CliCommand> {
         let e = self.runs.get(id)?;
         let config = e.run().config;
+        if config.compute.as_ref().is_some_and(|c| c.swarm_size > 1) && e.started_from_checkpoint() {
+            return Err(Error::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_config",
+                "folo train --cloud cannot continue a checkpoint. Use the run API with checkpoint instead.",
+            ));
+        }
         let mut cli_config = config.clone();
         let dir = e.dir();
         if let Some(optimizer) = crate::cli::recorded_optimizer(dir) {
@@ -175,7 +196,8 @@ impl Store for RealStore {
         let cmd = crate::cli::with_warmup_floor(cmd, crate::cli::recorded_warmup_floor(dir));
         let cmd = crate::cli::with_ema_run_fraction(cmd, crate::cli::recorded_ema_run_fraction(dir));
         let cmd = crate::cli::with_distill(cmd, crate::cli::recorded_distill(dir));
-        Ok(crate::cli::with_auto_batch(cmd, &cli_config, auto_batch))
+        let cmd = crate::cli::with_auto_batch(cmd, &cli_config, auto_batch);
+        crate::cli::with_swarm_options(cmd, &cli_config, arch.as_deref(), e.max_preempt_retries())
     }
 
     fn benchmark(&self, req: BenchmarkRequest) -> Result<BenchmarkReport> {
@@ -418,6 +440,12 @@ impl Store for RealStore {
         let staged = stage_checkpoint(&self.data_dir, &m.path)?;
         let file = engine::read_model_file(staged.path())?;
         let ckpt = crate::runs::validate_checkpoint(&file, checkpoint, &m.model.name, None)?;
+        let size = self
+            .swarm_worker()
+            .and_then(crate::SwarmWorker::size)
+            .unwrap_or_else(|| config.compute.as_ref().map_or(1, |c| c.swarm_size as usize));
+        folo_vision::train::swarm::check_resume(&file.checkpoint().expect("validated").train, size)
+            .map_err(engine_error)?;
         let snapshot = CheckpointSnapshot {
             staged: staged.path(),
             origin: &m.path,

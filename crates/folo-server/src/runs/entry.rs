@@ -84,6 +84,10 @@ impl RunEntry {
     pub fn max_preempt_retries(&self) -> Option<u32> {
         self.state.lock().unwrap().file.max_preempt_retries
     }
+    /// Whether this run was created by continuing a full checkpoint from another run.
+    pub fn started_from_checkpoint(&self) -> bool {
+        self.state.lock().unwrap().file.from_checkpoint
+    }
 
     pub(super) fn persist(&self, st: &RunState) {
         let bytes = serde_json::to_vec_pretty(&st.file).expect("runs serialize");

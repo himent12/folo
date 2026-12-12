@@ -50,6 +50,10 @@ pub struct Tuning {
     pub boot_timeout: Duration,
     pub remote_boot_timeout: Duration,
     pub checkpoint_every: Duration,
+    /// Interval between paid Colab balance and follower checks during training.
+    pub swarm_check_every: Duration,
+    /// Whole-transfer budget for each of the leader's two final checkpoint downloads.
+    pub swarm_checkpoint_timeout: Duration,
     pub reaper_every: Duration,
     pub unseen_every: Duration,
     pub unseen_late_every: Duration,
@@ -70,6 +74,8 @@ impl Default for Tuning {
             boot_timeout: s(900),
             remote_boot_timeout: s(60),
             checkpoint_every: s(600),
+            swarm_check_every: s(60),
+            swarm_checkpoint_timeout: s(90),
             reaper_every: s(30),
             unseen_every: s(600),
             unseen_late_every: s(3600),
@@ -141,6 +147,7 @@ pub(crate) struct Core {
     pub halt: Halt,
 }
 
+#[derive(Clone)]
 pub(crate) struct Connected {
     pub connection: Stored,
     pub provider: Arc<dyn Provider>,
@@ -337,6 +344,13 @@ impl Cloud {
     pub(crate) fn target(&self, compute: &Compute) -> Result<(Connected, CloudOffer)> {
         check_limits(compute)?;
         let c = self.core.connected(&compute.connection_id)?;
+        if compute.swarm_size > 1 && !c.provider.supports_swarm() {
+            return Err(Error::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_config",
+                "compute.swarm_size above 1 requires Google Colab",
+            ));
+        }
         let offer = find_offer(self.core.offers(&c, false)?.offers, compute)?;
         Ok((c, offer))
     }
@@ -409,6 +423,20 @@ pub(crate) fn estimate_device(offer: &CloudOffer) -> crate::throughput::DeviceId
     crate::throughput::DeviceId { device: device.into(), device_name: offer.gpu.clone() }
 }
 
+pub(crate) fn swarm_estimate(mut e: folo_api::RunEstimate, size: u32) -> folo_api::RunEstimate {
+    e.device = "cloud".into();
+    e.device_name = format!("{size} Colab GPUs (single GPU reference)");
+    e.basis.note = format!(
+        "Single GPU reference only. Each of {size} Colab runtimes uses compute units. Startup, data transfer, averaging and the slowest worker determine the swarm's actual time. {}",
+        e.basis.note
+    );
+    if e.cli.is_none() {
+        e.basis.note.push_str(" The cloud CLI cannot repeat all settings. Use the run API instead.");
+    }
+    e.cost = None;
+    e
+}
+
 pub(crate) fn cloud_estimate(
     mut e: folo_api::RunEstimate,
     offer: &CloudOffer,
@@ -432,6 +460,9 @@ pub(crate) fn cloud_estimate(
 
 pub(crate) fn check_limits(compute: &Compute) -> Result<()> {
     let bad = |m: String| Error::new(StatusCode::BAD_REQUEST, "invalid_config", m);
+    if !(1..=folo_api::MAX_SWARM_SIZE).contains(&compute.swarm_size) {
+        return Err(bad(format!("compute.swarm_size must be in 1..={}", folo_api::MAX_SWARM_SIZE)));
+    }
     if !(MIN_MAX_HOURS..=MAX_MAX_HOURS).contains(&compute.max_hours) {
         let msg = format!(
             "compute.max_hours must be in {MIN_MAX_HOURS}..={MAX_MAX_HOURS}, got {}",

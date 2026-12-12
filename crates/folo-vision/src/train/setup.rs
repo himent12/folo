@@ -69,12 +69,20 @@ pub fn schedule_warnings(
     out
 }
 
+fn validate_setup(cfg: &TrainConfig, data: &TrainData, opts: &TrainOptions) -> Result<()> {
+    // TrainConfig::validate can already initialize a GPU and test model placement.
+    if let Some(swarm) = &opts.swarm {
+        swarm.validate(cfg, data.train.len())?;
+    }
+    cfg.validate()
+}
+
 impl Trainer {
     /// A new run of `cfg` on `data`.
     pub fn new(cfg: TrainConfig, data: TrainData, opts: TrainOptions) -> Result<Self> {
         let weights = opts.weights.clone();
         let cfg = TrainConfig { transfer: weights.is_some(), ..cfg };
-        cfg.validate()?;
+        validate_setup(&cfg, &data, &opts)?;
         let opened =
             weights.as_ref().map(|w| Ok::<_, Error>((w.clone(), ModelFile::open(w)?))).transpose()?;
         let v2_mc = opened.as_ref().and_then(|(_, file)| {
@@ -91,7 +99,7 @@ impl Trainer {
             })?
         });
         let mut t = Self::build(cfg, data, opts, false, v2_mc.as_ref())?;
-        t.warnings = schedule_warnings(&t.cfg, &t.sched, t.data.train.len(), weights.is_none());
+        t.warnings = schedule_warnings(&t.cfg, &t.sched, t.schedule_images(), weights.is_none());
         if let Some((w, file)) = opened {
             let report = t.model.transfer_from_with_ema(&file, t.cfg.transfer_load_ema)?;
             if t.cfg.gauge_norm {
@@ -144,6 +152,7 @@ impl Trainer {
             .ok_or_else(|| Error::Config(format!("{shown} is a weights file, not a training checkpoint")))?;
         let mut cfg: TrainConfig = serde_json::from_value(c.train.clone())
             .map_err(|e| Error::Config(format!("{shown}: folo.train is not a TrainConfig: {e}")))?;
+        super::swarm::check_resume(&c.train, opts.swarm.as_ref().map_or(1, |s| s.size()))?;
         cfg.workers = overrides.workers.unwrap_or(cfg.workers);
         cfg.device = overrides.device.unwrap_or(cfg.device);
         cfg.data_format = overrides.data_format.unwrap_or(cfg.data_format);
@@ -164,6 +173,7 @@ impl Trainer {
                 data.classes
             )));
         }
+        validate_setup(&cfg, &data, &opts)?;
         let mut t = Self::build(cfg, data, opts, true, Some(&file.metadata().config))?;
         let ema = t.ema.as_mut().map(|e| e as &mut dyn EmaState);
         let r = file.resume(&t.model, t.opt.as_mut(), ema, Some(t.data.classes.clone()))?;
@@ -182,7 +192,7 @@ impl Trainer {
             )));
         }
         t.sched = r.schedule;
-        t.warnings = schedule_warnings(&t.cfg, &t.sched, t.data.train.len(), false);
+        t.warnings = schedule_warnings(&t.cfg, &t.sched, t.schedule_images(), false);
         let extra = &file.metadata().extra;
         if t.scaler.is_some() {
             let v = extra.get(AMP_KEY).ok_or_else(|| {
@@ -240,7 +250,6 @@ impl Trainer {
         is_resume: bool,
         resume_mconf: Option<&ModelConfig>,
     ) -> Result<Self> {
-        cfg.validate()?;
         let (n_train, nc) = (data.train.len(), data.classes.len());
         if nc == 0 || n_train == 0 || data.train.class_names().len() > nc {
             return Err(Error::Dataset(if nc == 0 {
@@ -297,7 +306,18 @@ impl Trainer {
             .transpose()?
             .flatten();
 
-        let resolved = cfg.resolve_optimizer(n_train, nc);
+        let (local, largest) = match &opts.swarm {
+            Some(s) => {
+                let local = s.images(n_train);
+                pending_logs.push((LogLevel::Info, format!(
+                    "swarm worker {} of {}: {local} of {n_train} training images per epoch, batch {} per GPU",
+                    s.rank() + 1, s.size(), cfg.batch,
+                )));
+                (local, n_train.div_ceil(s.size()))
+            }
+            None => (n_train, n_train),
+        };
+        let resolved = cfg.resolve_optimizer(largest, nc);
         let pre_tag = format!(
             "train {} {} head {} {} nc {nc}",
             cfg.arch,
@@ -319,8 +339,8 @@ impl Trainer {
         let model = place_detector(model, device)?;
         model.train();
 
-        let (accumulate, nb) = (cfg.accumulate(), n_train.div_ceil(cfg.batch));
-        let spe = nb.div_ceil(accumulate) as u64;
+        let (accumulate, nb) = (cfg.accumulate(), local.div_ceil(cfg.batch));
+        let spe = largest.div_ceil(cfg.batch).div_ceil(accumulate) as u64;
         let ema = cfg.ema.then(|| build_ema(&cfg, &mconf, &model, &data.classes, device, spe)).transpose()?;
         let teacher = cfg
             .distill
@@ -370,6 +390,7 @@ impl Trainer {
         let emitter = Emitter::new(opts.events, file, opts.step_interval, (cfg.epochs, nb as u64));
         let scaler = cfg.amp.then(GradScaler::new);
         Ok(Trainer {
+            swarm: opts.swarm,
             cfg,
             data,
             device,

@@ -404,6 +404,23 @@ fn older_server_rejects_folo2_arch_and_proxy_reads_arch_header() {
 }
 
 #[test]
+fn swarm_targets_require_an_explicit_server_capability() {
+    let older = old_proxy();
+    let body = json!({ "dataset_id": "ds_1", "compute": { "connection_id": "cc_1", "offer_id": "o1", "max_hours": 12.0, "swarm_size": 2 } });
+    let cfg: TrainConfig = serde_json::from_value(body.clone()).unwrap();
+    assert_not_impl(older.create_run(cfg.clone()).unwrap_err());
+    assert_not_impl(older.estimate_run(cfg.clone()).unwrap_err());
+    assert_not_impl(older.resume_run("run_1", &obj(body.clone())).unwrap_err());
+    let srv = MockApi::raw(move |req, bytes, _| {
+        assert_eq!(req, "POST /api/runs");
+        assert_eq!(serde_json::from_str::<Value>(bytes).unwrap()["compute"], body["compute"]);
+        Reply::json("200 OK", run_json("run_c1", "queued", body.clone(), None))
+    });
+    let p = HttpStore::new(&srv.base, None).assume_features(vec![folo_api::FEATURE_COLAB_SWARM.into()]);
+    assert_eq!(p.create_run(cfg).unwrap().config.compute.unwrap().swarm_size, 2);
+}
+
+#[test]
 fn spot_resume_capability_gating_preemption_and_system_simd() {
     let older = old_proxy();
     let cloud_j = json!({ "dataset_id": "ds_1", "compute": { "connection_id": "cc_1", "offer_id": "o1" } });

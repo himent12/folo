@@ -55,6 +55,9 @@ impl Trainer {
         };
         let mut train = serde_json::to_value(&self.cfg).expect("config serialises");
         train[TRAIN_IMAGES_KEY] = serde_json::json!(self.data.train.len());
+        if let Some(swarm) = &self.swarm {
+            train["swarm_size"] = serde_json::json!(swarm.size());
+        }
         train[CLOSE_MOSAIC_KEY] = serde_json::json!(self.cfg.augment.close_mosaic_epochs(self.cfg.epochs));
         let parts = CheckpointParts {
             model: &self.model,

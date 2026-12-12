@@ -176,18 +176,28 @@ export class SpotRecoveryTracker {
   }
 }
 
-export interface CloudPanelProps { cloud: RunCloud; provider: string; run?: PhaseRun; provisions?: boolean; recovery?: SpotRecovery | null; preemption?: CloudPreemptionStatus | null; }
+export interface CloudPanelProps { cloud: RunCloud; provider: string; run?: PhaseRun & { id?: string; config?: Pick<Run['config'], 'compute'> }; provisions?: boolean; recovery?: SpotRecovery | null; preemption?: CloudPreemptionStatus | null; }
 const UNCONFIRMED_POLL_MS = 30_000;
 const isFailureRecovery = (kind: SpotRecovery['kind']) => kind === 'exhausted' || kind === 'no_checkpoint' || kind === 'failed';
 
 export default function CloudPanel(props: CloudPanelProps) {
   const provisions = () => props.provisions ?? true;
   const released = computed(() => props.cloud.phase === 'released');
-  const instanceId = computed(() => (released.get() && provisions() ? props.cloud.instance_id : null));
-  const instance = new Resource(async (s) => { const id = instanceId.get(); return id ? ((await hub.api.cloudInstances(s)).find((i) => i.id === id) ?? null) : null; });
-  const own = computed(() => (instance.data && instance.data.id === instanceId.get() ? instance.data : null));
+  const width = () => props.run?.config?.compute?.swarm_size ?? 1;
+  const swarm = () => width() > 1;
+  const offer = () => (swarm() ? `${width()} × ` : '') + offerLine(props.cloud.offer, prefs.units);
+  // A partial launch may never get a leader ID. Check every runtime on this run, including prior attempts.
+  const ledgerKey = computed(() => released.get() && provisions() ? (swarm() ? props.run?.id : props.cloud.instance_id) : null);
+  const instance = new Resource(async (s) => {
+    const key = ledgerKey.get(), group = swarm();
+    if (!key) return null;
+    const rows = await hub.api.cloudInstances(s);
+    const item = group ? rows.find((i) => i.run_id === key && isAlive(i.status)) : rows.find((i) => i.id === key);
+    return { key, item };
+  });
+  const own = computed(() => instance.data?.key === ledgerKey.get() ? instance.data?.item ?? null : null);
   const unconfirmed = computed(() => (own.get() && isAlive(own.get()!.status) ? own.get() : null));
-  const unknown = computed(() => !!instanceId.get() && !own.get() && instance.error !== undefined);
+  const unknown = computed(() => !!ledgerKey.get() && !own.get() && instance.error !== undefined);
 
   effect(() => {
     if (!unconfirmed.get() && !unknown.get()) return;
@@ -199,6 +209,7 @@ export default function CloudPanel(props: CloudPanelProps) {
   const states = computed(() => phaseStates(props.cloud, props.run, provisions(), !!unconfirmed.get()));
   const share = computed(() => transferShare(props.cloud.progress));
   const cost = computed(() => {
+    if (props.cloud.provider === 'colab') return 'Colab compute units';
     const i = own.get();
     if (i) return i.cost_usd === null ? 'not billed' : isAlive(i.status) ? `${usd(i.cost_usd)} so far` : usd(i.cost_usd);
     const c = props.cloud;
@@ -271,14 +282,14 @@ export default function CloudPanel(props: CloudPanelProps) {
             ) : unconfirmed.get() || unknown.get() ? (
               <p class="warn-line" role="status">
                 <TriangleAlert size={14} strokeWidth={2} aria-hidden="true" />
-                <span>{unconfirmed.get() ? 'Termination not confirmed: the instance may still be billed.' : 'Could not check that the instance is terminated.'}{' '}<a class="link" href={href('/settings?section=cloud')}>Settings › Cloud</a></span>
+                <span>{swarm() ? 'Some runtimes may still be consuming compute units. Check their status.' : unconfirmed.get() ? 'Termination not confirmed: the instance may still be billed.' : 'Could not check that the instance is terminated.'}{' '}<a class="link" href={href('/settings?section=cloud')}>Settings › Cloud</a></span>
               </p>
             ) : null}
-            <div><dt>{provisions() ? 'Instance' : 'GPU'}</dt><dd>{props.cloud.instance_id ? <a class="link" href={href('/settings?section=cloud')}>{offerLine(props.cloud.offer, prefs.units)}</a> : offerLine(props.cloud.offer, prefs.units)}</dd></div>
+            <div><dt>{swarm() ? 'GPU swarm' : provisions() ? 'Instance' : 'GPU'}</dt><dd>{swarm() || props.cloud.instance_id ? <a class="link" href={href('/settings?section=cloud')}>{offer()}</a> : offer()}</dd></div>
             <div><dt>Cost</dt><dd class="num">{cost.get()}</dd></div>
             <div><dt>Limit</dt><dd class="num">{limit.get()}</dd></div>
             <div><dt>Last checkpoint copy</dt><dd class="num">{props.cloud.synced ? ago(props.cloud.synced, now.get()) : released.get() ? 'none' : 'none yet'}</dd></div>
-            {recoveryFact.get() ? <div><dt>Spot recoveries</dt><dd class="num">{recoveryFact.get()}</dd></div> : spotPolicyFact.get() ? <div><dt>Spot auto-resume</dt><dd class="num">{spotPolicyFact.get()}</dd></div> : null}
+            {recoveryFact.get() ? <div><dt>{swarm() ? 'Swarm recoveries' : 'Spot recoveries'}</dt><dd class="num">{recoveryFact.get()}</dd></div> : spotPolicyFact.get() ? <div><dt>{swarm() ? 'Swarm retries' : 'Spot auto-resume'}</dt><dd class="num">{spotPolicyFact.get()}</dd></div> : null}
           </dl>
         </div>
       </div>

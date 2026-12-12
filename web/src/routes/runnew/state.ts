@@ -6,7 +6,7 @@ import { Resource } from '$lib/api/resource';
 import { runsChanged } from '$lib/api/runs';
 import type { Arch, Augment, CloudConnection, CloudProvider, Compute, DatasetImage, Device, Model, Optimizer, SystemInfo, TrainConfig } from '$lib/api/types';
 import { archFromCli, archNameSuffix, archScale, archWithFamily, isFolo2Arch, supportsFolo2 } from '$lib/arch';
-import { DEFAULT_HOURS, DEFAULT_MAX_PREEMPT_RETRIES, defaultMaxHours, hasCloud, hasCloudSpotResume, MAX_HOURS, MAX_PREEMPT_RETRIES, MIN_HOURS, pickOffer, providerName, validPreemptRetries } from '$lib/cloud';
+import { COLAB_SWARM_FEATURE, MAX_SWARM_SIZE, validSwarmSize, DEFAULT_HOURS, DEFAULT_MAX_PREEMPT_RETRIES, defaultMaxHours, hasCloud, hasCloudSpotResume, MAX_HOURS, MAX_PREEMPT_RETRIES, MIN_HOURS, pickOffer, providerName, validPreemptRetries } from '$lib/cloud';
 import { sentence } from '$lib/format';
 import { isTyping } from '$lib/keys';
 import { fitFix, isOom, oomCalibration, vramForecaster, type OomFix } from '$lib/oom';
@@ -33,7 +33,7 @@ import {
 } from './estimate';
 
 export const LOCAL = 'local', START_KEYS = 'Mod+Enter';
-export type CloudField = 'runon' | 'offer' | 'hours' | 'preempt';
+export type CloudField = 'runon' | 'offer' | 'hours' | 'preempt' | 'swarm';
 const FROM_TOAST = 'runnew-from', WEIGHTS_TOAST = 'runnew-weights';
 
 /** Reactive cloud target, GPU offer, time-limit, and spot-retry selector for New run. */
@@ -43,6 +43,7 @@ export class CloudPick {
   readonly offerChosen = signal(false);
   readonly hours = signal<number | null>(DEFAULT_HOURS);
   readonly hoursEdited = signal(false);
+  readonly swarmSize = signal<number | null>(1);
   readonly preemptRetries = signal<number | null>(DEFAULT_MAX_PREEMPT_RETRIES);
   readonly refused = signal<{ field: CloudField; value: string; message: string } | null>(null);
   readonly lost = signal<string | null>(null);
@@ -55,19 +56,27 @@ export class CloudPick {
   readonly connection = computed(() => (this.target.get() === LOCAL ? undefined : this.connections.data?.find((c) => c.id === this.target.get())));
   readonly offerList = computed(() => (this.offers.data?.id === this.target.get() ? this.offers.data.offers : null));
   readonly offer = computed(() => this.offerList.get()?.find((o) => o.id === this.offerId.get()));
-  readonly compute = computed((): Compute | null => { const o = this.offer.get(), h = this.hours.get(); return this.cloud && o && h !== null ? { connection_id: this.target.get(), offer_id: o.id, max_hours: h } : null; });
+  get canSwarm(): boolean { return this.connection.get()?.provider === 'colab' && !!this.system()?.features?.includes(COLAB_SWARM_FEATURE); }
+  get width(): number { const n = this.swarmSize.get(); return this.canSwarm && validSwarmSize(n) ? n : 1; }
+  readonly compute = computed((): Compute | null => {
+    const o = this.offer.get(), h = this.hours.get(), n = this.width;
+    return this.cloud && o && h !== null ? { connection_id: this.target.get(), offer_id: o.id, max_hours: h, ...(n > 1 ? { swarm_size: n } : {}) } : null;
+  });
   readonly errors = computed((): Record<CloudField, string | null> => {
     const r = this.refused.get(), at = (f: CloudField, v: string) => (r && r.field === f && r.value === v ? r.message : null);
     const h = this.hours.get(), p = this.preemptRetries.get();
     return {
-      runon: at('runon', this.target.get()),
+      runon: this.cloud && (this.swarmSize.get() ?? 1) > 1 && !this.canSwarm
+        ? 'This run needs a server with Colab swarm support. To use one GPU, select This machine and pick Colab again.'
+        : at('runon', this.target.get()),
+      swarm: !this.canSwarm ? null : !validSwarmSize(this.swarmSize.get()) ? `A whole number from 1 to ${MAX_SWARM_SIZE}.` : at('swarm', String(this.width)),
       offer: this.cloud && this.offerList.get() && !this.offer.get() ? 'Pick a GPU.' : at('offer', this.offerId.get() ?? ''),
       hours: !this.cloud ? null : h === null || !(h >= MIN_HOURS && h <= MAX_HOURS) ? `From ${MIN_HOURS} to ${MAX_HOURS} hours.` : at('hours', String(h)),
       preempt: !this.cloud || !this.provisions ? null : !validPreemptRetries(p) ? `A whole number from 0 to ${MAX_PREEMPT_RETRIES}.` : at('preempt', String(p)),
     };
   });
 
-  constructor(system: () => SystemInfo | undefined) {
+  constructor(readonly system: () => SystemInfo | undefined) {
     const on = () => hasCloud(system());
     this.connections = new Resource((s) => (on() ? hub.api.cloudConnections(s) : Promise.resolve(null)));
     this.providers = new Resource((s) => (on() ? hub.api.cloudProviders(s) : Promise.resolve(null)));
@@ -96,14 +105,15 @@ export class CloudPick {
   get provider(): string { const c = this.connection.get(); return c ? providerName(c.provider, this.providers.data ?? undefined) : ''; }
   get provisions(): boolean { const c = this.connection.get(); return !!c && !!this.providers.data?.find((p) => p.id === c.provider)?.provisions; }
   get cloud(): boolean { return this.target.get() !== LOCAL; }
-  get draft(): CloudDraft { return { target: this.target.get(), offerId: this.offerId.get(), offerChosen: this.offerChosen.get(), hours: this.hours.get(), hoursEdited: this.hoursEdited.get(), preemptRetries: this.preemptRetries.get() }; }
-  choose(target: string) { this.target.set(target); this.offerId.set(null); this.offerChosen.set(false); this.lost.set(null); this.#wanted.set(null); }
+  get draft(): CloudDraft { return { target: this.target.get(), offerId: this.offerId.get(), offerChosen: this.offerChosen.get(), hours: this.hours.get(), hoursEdited: this.hoursEdited.get(), preemptRetries: this.preemptRetries.get(), swarmSize: this.swarmSize.get() }; }
+  choose(target: string) { this.swarmSize.set(1); this.target.set(target); this.offerId.set(null); this.offerChosen.set(false); this.lost.set(null); this.#wanted.set(null); }
   preselect(needBytes: number | null) { const list = this.offerList.get(); if (list && !this.#wanted.get() && !(this.offerChosen.get() && this.offer.get())) this.offerId.set(pickOffer(list, needBytes)); }
   follow(highSeconds: number | null) { if (!this.hoursEdited.get()) this.hours.set(defaultMaxHours(highSeconds)); }
   editHours(v: number | null) { this.hoursEdited.set(true); this.hours.set(v); }
   prefill(compute: Compute | null | undefined, gpu: string, maxPreemptRetries?: number) {
     if (!compute) return;
     this.choose(compute.connection_id); this.#wanted.set({ compute, gpu });
+    if (validSwarmSize(compute.swarm_size)) this.swarmSize.set(compute.swarm_size);
     if (compute.max_hours !== undefined) { this.hours.set(compute.max_hours); this.hoursEdited.set(true); }
     if (validPreemptRetries(maxPreemptRetries)) this.preemptRetries.set(maxPreemptRetries);
   }
@@ -112,6 +122,7 @@ export class CloudPick {
     if (d.preemptRetries !== undefined) this.preemptRetries.set(d.preemptRetries);
     if (d.target === LOCAL) return;
     this.choose(d.target);
+    if (validSwarmSize(d.swarmSize)) this.swarmSize.set(d.swarmSize);
     this.#wanted.set({ compute: { connection_id: d.target, offer_id: d.offerChosen && d.offerId ? d.offerId : '', max_hours: d.hours ?? undefined }, gpu: 'GPU', draft: true });
   }
   #drop(why: string) { this.choose(LOCAL); this.lost.set(why); }
@@ -120,10 +131,11 @@ export class CloudPick {
     const field: CloudField | null =
       err.code === 'offer_not_found' || err.code === 'cloud_refused' ? 'offer'
         : err.code === 'connection_not_found' || err.code === 'cloud_auth_failed' ? 'runon'
+          : err.code === 'invalid_config' && /swarm/.test(err.message) ? 'swarm'
           : err.code === 'invalid_config' && /max_hours/.test(err.message) ? 'hours'
             : err.code === 'invalid_config' && /max_preempt_retries/.test(err.message) ? 'preempt' : null;
     if (!field) return null;
-    const values: Record<CloudField, string> = { offer: this.offerId.get() ?? '', runon: this.target.get(), hours: String(this.hours.get()), preempt: String(this.preemptRetries.get()) };
+    const values: Record<CloudField, string> = { swarm: String(this.width), offer: this.offerId.get() ?? '', runon: this.target.get(), hours: String(this.hours.get()), preempt: String(this.preemptRetries.get()) };
     this.refused.set({ field, value: values[field], message: sentence(err.message, true) });
     if (field === 'offer') this.retryOffers();
     if (field === 'runon') void this.connections.refresh();
@@ -192,7 +204,7 @@ export function runNewState() {
   if (draft) cloudPick.restore(draft.cloud);
   const cloudOn = computed(() => hasCloud(system.data)), spotResumeOn = computed(() => hasCloudSpotResume(system.data)), onCloud = computed(() => cloudOn.get() && cloudPick.cloud);
   const models = new Resource((s) => hub.api.models(s)), runs = new Resource((s) => hub.api.runs(s), { startFrom: () => watched.source });
-  const ahead = computed(() => aheadOf(watched.runs ?? runs.data, onCloud.get())), startLabel = computed(() => (ahead.get() ? 'Queue run' : 'Start training'));
+  const ahead = computed(() => aheadOf(watched.runs ?? runs.data, onCloud.get())), startLabel = computed(() => (onCloud.get() && cloudPick.width > 1 ? `Start on ${cloudPick.width} GPUs` : ahead.get() ? 'Queue run' : 'Start training'));
   const taken = computed(() => new Set((runs.data ?? []).map((r) => r.name)));
   const tp = new Resource((s) => (hasFeature(system.data, 'throughput') ? hub.api.throughput(s).catch(() => null) : Promise.resolve(null)));
 
@@ -363,7 +375,8 @@ export function runNewState() {
   const refMachine = computed(() => !onCloud.get() && (onCpu.get() ? system.data?.cpu.name === REF_CPU : gpu.get()?.name === REF_GPU));
 
   const est = computed(() => estimate(arch.get(), dataset.get()?.splits.train ?? 0, epochs.get(), batchN.get(), imgszN.get(), onCpu.get(), ampOn.get(), { valImages: dataset.get()?.splits.val ?? 0, closeEpochs: augment.get().mosaic <= 0 ? epochs.get() : closeMosaicEpochs(augment.get().close_mosaic, epochs.get()), sameMachine: refMachine.get() }));
-  const sched = computed(() => warmup(dataset.get()?.splits.train ?? 0, Number.isInteger(epochs.get()) && epochs.get() > 0 ? epochs.get() : 1, batchN.get()));
+  const shardImages = computed(() => Math.ceil((dataset.get()?.splits.train ?? 0) / (onCloud.get() ? cloudPick.width : 1)));
+  const sched = computed(() => warmup(shardImages.get(), Number.isInteger(epochs.get()) && epochs.get() > 0 ? epochs.get() : 1, batchN.get()));
   const estReady = computed(() => !!dataset.get() && (system.data !== undefined || system.error !== undefined) && (!onCloud.get() || !!cloudPick.offer.get()));
   const gpuMem = computed(() => (onCloud.get() ? cloudPick.offer.get()?.vram_bytes || null : gpu.get() && gpu.get()!.memory_bytes > 0 ? gpu.get()!.memory_bytes : null));
   const memShown = computed(() => (onCloud.get() ? !!cloudPick.offer.get() : !onCpu.get() && !!gpu.get()));
@@ -389,12 +402,12 @@ export function runNewState() {
   const deviceErr = computed(() => { const e = deviceError.get(); return e && e.device === device.get() ? e : onCloud.get() ? null : missingDevice(device.get(), system.data); });
   const deviceMsg = computed(() => deviceMessage(deviceErr.get(), system));
 
-  const rawErrors = computed(() => seedCopy.errors(formErrors({ name: name.get(), epochs: epochs.get(), lr0: lr0.get(), seed: seed.get(), augment: augment.get(), dataset: dataset.get(), gone: gone.get(), weights: weights.get(), picked: picked.get(), arch: arch.get(), deviceErr: deviceErr.get(), onCloud: onCloud.get(), device: device.get(), ampErr: ampErr.get(), ampOn: ampOn.get(), cloudOn: cloudOn.get(), cloudErrors: cloudPick.errors.get(), spotResumeOn: spotResumeOn.get() })));
+  const rawErrors = computed(() => seedCopy.errors(formErrors({ name: name.get(), epochs: epochs.get(), lr0: lr0.get(), seed: seed.get(), augment: augment.get(), dataset: dataset.get(), gone: gone.get(), weights: weights.get(), picked: picked.get(), arch: arch.get(), deviceErr: deviceErr.get(), onCloud: onCloud.get(), device: device.get(), ampErr: ampErr.get(), ampOn: ampOn.get(), cloudOn: cloudOn.get(), cloudErrors: cloudPick.errors.get(), swarmSize: cloudPick.width, spotResumeOn: spotResumeOn.get() })));
   const errors = computed(() => (resolvingWeights.get() && rawErrors.get().weights ? { ...rawErrors.get(), weights: null } : rawErrors.get()));
   const valid = computed(() => prefilled.get() && !pendingWeights.get() && !resolvingWeights.get() && errorCount(errors.get()) === 0);
   const noFigures = computed(() => !!errors.get().dataset || !isInt(epochs.get(), 1, 10000) || !!errors.get().close);
   const why = computed(() => firstError(errors.get())), showWhy = computed(() => !valid.get() && !!why.get() && prefilled.get() && !pendingWeights.get() && !resolvingWeights.get());
-  const short = computed(() => (errors.get().epochs ? null : shortRun(dataset.get()?.splits.train ?? 0, epochs.get(), batchN.get(), weights.get() === 'none')));
+  const short = computed(() => (errors.get().epochs ? null : shortRun(shardImages.get(), epochs.get(), batchN.get(), weights.get() === 'none')));
 
   const config = computed<TrainConfig>(() => ({
     name: runName(name.get()), dataset_id: datasetId.get(), arch: arch.get(), epochs: epochs.get(), batch: batchN.get(), imgsz: imgszN.get(),
@@ -438,7 +451,7 @@ export function runNewState() {
   const cloudServerUrl = computed(() => (onCloud.get() ? cliServerUrl(prefs.serverUrl, hub.mode) : null));
   const cliBlocked = computed(() => {
     if (!onCloud.get()) return null;
-    const e = errors.get(), fieldErr = e.runon ?? e.offer ?? e.hours ?? e.preempt;
+    const e = errors.get(), fieldErr = e.runon ?? e.offer ?? e.swarm ?? e.hours ?? e.preempt;
     if (fieldErr) return `${fieldErr} Fix this before copying the command.`;
     if (cloudPick.offers.loading) return 'Loading cloud GPU offers…';
     return cloudPick.compute.get() ? null : 'Finish cloud compute settings first: the command needs a valid cloud target.';
