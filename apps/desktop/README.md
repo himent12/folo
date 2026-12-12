@@ -186,11 +186,17 @@ Throughput appear when the server supports them. In **New run**, Model scale and
 controls. The summary stays visible as you scroll. To check provider setup, use `--scenario cloud-connect+remote`
 for a remote FOLO server and `--scenario cloud-connect+colab` for Colab.
 If a run exhausts GPU memory, the recovery button shows the smaller batch size when one is available.
-It opens the new run form so you can review the settings before training.
+It opens the new run form so you can review the settings before training. Choose **Technical details**
+in the failure notice to read the original memory diagnostic.
 
 In Playground **Compare A/B**, choose **Inspect** on either image to open that model’s detection
 list. Moving focus down the list highlights each box and shows its class and confidence above the image.
+The **Boxes** and **Labels** toggles stay in view as you scroll. Use **Setup** to jump to the model
+choices and **Results** to jump to the **Delta**, **A** and **B** tabs.
 Try `--scenario playground+inspect-a` or `--scenario playground+inspect-b` to check each pane.
+
+On a model page, **Try in Playground** keeps your current confidence settings. In the precision–recall
+panel, **Use best F1 cutoff** or **Use calibrated cutoffs** opens the model with the indicated settings.
 Models with no correct detections in validation offer no recommended threshold. You can still try them
 with the usual Playground settings. When only some classes have positive F1 scores, the other classes
 use the global cutoff in Playground and in the calibrated JSON you copy.
@@ -200,7 +206,8 @@ switches, numeric New run fields, and selected sliders, dropdowns and segmented 
 charts to read the epoch and values. Arrow keys move through measurements and switch metrics. Loss readings
 use raw values. On a model, focus the precision–recall chart and use Left and Right to inspect the curve.
 Select a numbered class row to pin its curve. In the confusion matrix, the arrows move between cells and
-announce both class numbers, the count and row percentage. With many classes, use the row and column
+announce both class numbers, the count and row percentage. Match these one-based numbers to the visible
+class table or the selected cell’s readout, even after sorting the table. With many classes, use the row and column
 arrows in the header to page each axis. Misses and false positives stay visible. Try
 `--scenario model+matrix-focus+many-classes` to inspect an 80-class example.
 

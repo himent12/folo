@@ -120,8 +120,11 @@ palette's ramp for both the matrix and benchmark heatmaps. In Desktop, page the 
 keep **Missed** and the false-positive row visible and show exact values above the grid. Row percentages
 always use the full row, including classes on other pages. Studio keeps column labels and the current
 reading in view as the rows scroll. A ranked error opens the exact cell, including rare classes that
-usually belong to **Other**. Arrow keys keep control of the reading until the pointer moves or a new
-cell is selected. Phones start with ranked lists. **Back to lists** returns focus to the original row.
+usually belong to **Other**. The **Other** diagonal breaks out correct predictions and mistakes between
+grouped classes. The background row gives the share of false detections. In Desktop, use matching class
+numbers in the curve table, matrix readout and accessibility descriptions. Arrow keys keep control of
+the reading until the pointer moves or a new cell is selected. Phones start with ranked lists.
+**Back to lists** returns focus to the original row.
 
 ## 4. Screens
 
@@ -192,7 +195,8 @@ plot-with-its-legend panel from Desktop → Studio (its separate Per class panel
 wider class table, the curve colours, the matrix and the Details facts from Studio → Desktop.*
 Offer a confidence threshold only if validation found a useful operating point. When every F1 score
 is zero, explain why there is no recommendation and keep **Try in Playground** available. When the
-global threshold is useful, classes with no correct detections inherit it.
+global threshold is useful, classes with no correct detections inherit it. In Desktop, **Try in Playground**
+keeps the current settings. The precision–recall panel offers a separate action to apply best F1 or calibrated cutoffs.
 
 **Benchmarks.** The list shows the benchmark, image source, image and class counts, conditions, entries,
 leader and date. Studio keeps the source name and kind together in the Images from column and omits a redundant
@@ -213,7 +217,8 @@ images in comparison mode. Keep A/B captions outside the image and the split han
 at 0% and 100%. Measure the split across the visible image, excluding the gutters. Keep both panes aligned
 when panning by keyboard or pointer. Show signed detection counts in neutral ink. More boxes can mean
 more false positives. Keep the inspected model’s name and confidence setting beside its results.
-In Desktop, use the count in either pane to open that model’s detections and focus the first result.
+In Desktop, **Inspect** in either pane opens that model’s detections and focuses the first result.
+Keep the overlay toggles and the **Setup** and **Results** shortcuts above the scrolling comparison controls.
 *Arrangement from Desktop →
 Studio (its model picker sat in the page header, and the detections table under the image made the page two screens
 long).* Studio's phone layout keeps the bottom sheet, a labeled Replace action by the image and one Export
