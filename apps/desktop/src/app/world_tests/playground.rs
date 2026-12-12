@@ -274,6 +274,20 @@ fn world_frame_decode_failure_preserves_last_frame_and_surfaces_error() {
         h.read(|t| t.world.session_error.is_some()),
         "frame fetch/decode failure must surface session_error"
     );
+    let displayed = |t: &crate::app::FoloApp| {
+        (t.world.session.as_ref().unwrap().step, t.world.session_frame.as_ref().map(|image| image.step))
+    };
+    assert_eq!(h.read(displayed), (1, Some(0)));
+    api.fail_next_frame.store(true, Ordering::SeqCst);
+    h.activate_settle("world-act-1");
+    assert_eq!(h.read(displayed), (2, Some(0)));
+    h.activate_settle("world-act-1");
+    assert_eq!(h.read(displayed), (3, Some(3)));
+    assert!(h.read(|t| t.world.session_error.is_none()));
+    api.fail_next_frame.store(true, Ordering::SeqCst);
+    h.activate_settle("world-reset-session");
+    assert_eq!(h.read(displayed), (0, None));
+    assert!(h.read(|t| t.world.session_error.is_some()));
 }
 
 #[test]

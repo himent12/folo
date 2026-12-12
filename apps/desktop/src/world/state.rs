@@ -123,6 +123,13 @@ pub struct WorldRolloutView {
     pub branches: Vec<WorldBranchPreview>,
 }
 
+/// A decoded session image and the step it actually shows. The simulation can
+/// advance even when downloading the next image fails.
+pub struct SessionFrame {
+    pub step: u64,
+    pub image: Arc<RenderImage>,
+}
+
 /// All World Models UI state held per connected server.
 pub struct WorldState {
     pub epoch: u64,
@@ -143,7 +150,7 @@ pub struct WorldState {
     pub denoise_steps: u32,
     pub session: Option<WorldSession>,
     pub session_backend: Option<Arc<dyn Backend>>,
-    pub session_frame: Option<Arc<RenderImage>>,
+    pub session_frame: Option<SessionFrame>,
     pub session_busy: bool,
     pub session_error: Option<ApiError>,
     pub last_reward: Option<f32>,
@@ -232,6 +239,11 @@ impl Default for WorldState {
 }
 
 impl WorldState {
+    /// Installs a successful decode, returning the old texture for release on the UI thread.
+    pub fn set_session_frame(&mut self, step: u64, image: Arc<RenderImage>) -> Option<Arc<RenderImage>> {
+        self.session_frame.replace(SessionFrame { step, image }).map(|old| old.image)
+    }
+
     /// True if any inline World form text field currently holds focus.
     pub fn any_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.synth_form.as_ref().is_some_and(|f| f.name.read(cx).focus_handle(cx).is_focused(window))
@@ -265,8 +277,8 @@ impl WorldState {
     /// Collects all currently held `RenderImage` textures so they can be dropped cleanly.
     pub fn take_textures(&mut self) -> Vec<Arc<RenderImage>> {
         let mut out = self.take_rollout_textures();
-        if let Some(img) = self.session_frame.take() {
-            out.push(img);
+        if let Some(frame) = self.session_frame.take() {
+            out.push(frame.image);
         }
         out
     }

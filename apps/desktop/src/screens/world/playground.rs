@@ -274,7 +274,11 @@ impl FoloApp {
 
         // Main interactive stage + Action Pad
         let session_snap = self.world.session.clone();
-        let frame_img = self.world.session_frame.clone();
+        let frame_img = self.world.session_frame.as_ref().map(|frame| frame.image.clone());
+        let displayed_step = self.world.session_frame.as_ref().map(|frame| frame.step);
+        let missing_frame = has_session && displayed_step.is_none();
+        let previous =
+            self.world.session.as_ref().is_some_and(|s| displayed_step.is_some_and(|n| n != s.step));
         let session_err = self.world.session_error.clone();
         let (stage_w, stage_h) = match &session_snap {
             Some(s) => (
@@ -302,7 +306,22 @@ impl FoloApp {
             },
         };
         let ckpt_badge = active_run_label.map(|lbl| badge(t, format!("Checkpoint · {lbl}"), Tone::Info));
+        let frame_title = if !has_session {
+            "Preview"
+        } else if missing_frame {
+            "Frame unavailable"
+        } else if previous {
+            "Previous frame"
+        } else {
+            "Live frame"
+        };
         let stage_badge = match (&session_snap, busy) {
+            (Some(s), _) if previous => badge(
+                t,
+                format!("Showing step {} · current {}", displayed_step.unwrap_or_default(), s.step),
+                Tone::Warning,
+            ),
+            (Some(s), _) if missing_frame => badge(t, format!("Step {}", s.step), Tone::Warning),
             (_, true) => badge(t, "Stepping…", Tone::Accent),
             (Some(s), false) => {
                 let sz = fmt_world_size(s.width, s.height, s.resolution);
@@ -313,6 +332,15 @@ impl FoloApp {
 
         let stage_canvas: AnyElement = if let Some(img) = frame_img {
             image_canvas(t, Some(img), (stage_w, stage_h), Vec::new(), Fit::Contain, false, false)
+        } else if missing_frame {
+            empty_state(
+                t,
+                "icons/play.svg",
+                "No image for this step",
+                "Choose an action to continue or reset the session.",
+                Tone::Warning,
+            )
+            .into_any_element()
         } else {
             empty_state(
                 t,
@@ -492,7 +520,7 @@ impl FoloApp {
         };
         let stage_panel = panel_col(t)
             .grow()
-            .child(panel_header(t, if has_session { "Live frame" } else { "Preview" }).child(
+            .child(panel_header(t, frame_title).child(
                 hstack(space::S_2).children(ckpt_badge).children(stage_meta_badges).child(stage_badge),
             ))
             .when_some(session_err, |d, e| {

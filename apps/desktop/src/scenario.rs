@@ -829,7 +829,9 @@ fn preload_world(app: &mut FoloApp) {
             if let Some(key) = sess.frame.url.as_deref().and_then(crate::world::frame_key_from_url)
                 && let Ok(img_data) = api.world_session_frame(&sess.id, &key)
             {
-                app.world.session_frame = crate::store::world_frame_image(img_data);
+                if let Some(image) = crate::store::world_frame_image(img_data) {
+                    app.world.set_session_frame(sess.step, image);
+                }
             }
             app.world.session = Some(sess);
         }

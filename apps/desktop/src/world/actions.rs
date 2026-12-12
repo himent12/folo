@@ -636,6 +636,7 @@ impl FoloApp {
                             cx.drop_image(t, None);
                         }
                         this.world.sync_continuous_for(&sess.action_space);
+                        let step = sess.step;
                         this.world.session = Some(sess);
                         this.world.session_backend = Some(sess_api);
                         this.world.last_reward = None;
@@ -645,7 +646,7 @@ impl FoloApp {
                         this.world.reward_history.clear();
                         match frame_res {
                             Ok(img) => {
-                                this.world.session_frame = Some(img);
+                                this.world.set_session_frame(step, img);
                                 this.world.session_error = None;
                             }
                             Err(e) => {
@@ -724,7 +725,7 @@ impl FoloApp {
                         }
                         match frame_res {
                             Ok(img) => {
-                                if let Some(old) = this.world.session_frame.replace(img) {
+                                if let Some(old) = this.world.set_session_frame(res.step, img) {
                                     cx.drop_image(old, None);
                                 }
                                 this.world.session_error = None;
@@ -788,7 +789,10 @@ impl FoloApp {
                 this.world.session_busy = false;
                 match r {
                     Ok((sess, frame_res)) => {
-                        for t in this.world.take_rollout_textures() {
+                        // Step zero after a reset can have a different seed. Never reuse
+                        // pixels from the preceding simulation when this decode fails.
+                        let step = sess.step;
+                        for t in this.world.take_textures() {
                             cx.drop_image(t, None);
                         }
                         this.world.session = Some(sess);
@@ -800,13 +804,10 @@ impl FoloApp {
                         this.world.rollout_error = None;
                         match frame_res {
                             Ok(img) => {
-                                if let Some(old) = this.world.session_frame.replace(img) {
-                                    cx.drop_image(old, None);
-                                }
+                                this.world.set_session_frame(step, img);
                                 this.world.session_error = None;
                             }
                             Err(e) => {
-                                // Preserve the last valid frame while surfacing the fetch/decode error.
                                 this.world.session_error = Some(e);
                             }
                         }
