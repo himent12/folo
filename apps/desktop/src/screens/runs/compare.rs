@@ -42,7 +42,8 @@ pub(crate) fn compare_best_badge_label(same_ds: bool) -> &'static str {
     if same_ds { "best" } else { "best in dataset" }
 }
 
-fn slot_swatch(color: Hsla, slot: usize) -> AnyElement {
+fn slot_swatch(t: &Theme, slot: usize) -> AnyElement {
+    let color = run_slot_color(t, slot);
     line_swatch(color, slot == 1, slot == 2, if slot == 0 { 2.5 } else { 2.0 }).into_any_element()
 }
 
@@ -162,6 +163,7 @@ impl FoloApp {
             self.run_compare.pinned_run = None;
         }
 
+        self.run_compare.styles.sync(&reconciled);
         let chosen: Vec<Run> =
             reconciled.iter().filter_map(|id| all_runs.iter().find(|r| r.id == *id).cloned()).collect();
         let candidates: Vec<Run> =
@@ -272,7 +274,7 @@ impl FoloApp {
                         if is_focused { t.bg_active } else { t.bg_panel },
                         if is_focused || is_base { t.accent_line } else { t.line_default },
                     )
-                    .child(slot_swatch(run_slot_color(&t, slot), slot))
+                    .child(slot_swatch(&t, self.run_compare.styles.slot(&r.id)))
                     .child(
                         text(ty::SM, t.text_primary).med().max_w(px(180.)).ellipsis().child(r.name.clone()),
                     )
@@ -419,7 +421,8 @@ impl FoloApp {
             hover_cb(view.clone(), id, |this| (&mut this.run_compare.hover, &mut this.run_compare.hover_on))
         };
 
-        let style_series = |slot: usize, run: &Run, pts: Arc<Vec<(f32, f32)>>, smooth: f32| -> Series {
+        let style_series = |run: &Run, pts: Arc<Vec<(f32, f32)>>, smooth: f32| -> Series {
+            let slot = self.run_compare.styles.slot(&run.id);
             let mut s = Series::new(run.name.clone(), run_slot_color(&t, slot), pts).smooth(smooth);
             if pinned.as_deref().is_some_and(|p| p != run.id) {
                 s.color = alpha(s.color, 0.25);
@@ -454,7 +457,7 @@ impl FoloApp {
         let map_series = chosen
             .iter()
             .enumerate()
-            .map(|(slot, r)| style_series(slot, r, Arc::new(map_pts[slot].clone()), 0.0))
+            .map(|(slot, r)| style_series(r, Arc::new(map_pts[slot].clone()), 0.0))
             .collect();
         let mut map_chart = init_chart("cmp-map", map_series);
         map_chart.unit_max = Some(map_pts.iter().flat_map(|p| p.iter()).map(|p| p.1).fold(0.0f32, f32::max));
@@ -462,7 +465,7 @@ impl FoloApp {
         let loss_series = chosen
             .iter()
             .enumerate()
-            .map(|(slot, r)| style_series(slot, r, loss_arcs[slot].clone(), ema))
+            .map(|(slot, r)| style_series(r, loss_arcs[slot].clone(), ema))
             .collect();
         let loss_max = loss_arcs.iter().flat_map(|p| p.iter()).map(|p| p.1).fold(0.0f32, f32::max);
         let loss_min = loss_arcs
@@ -488,9 +491,9 @@ impl FoloApp {
                             .child(text(ty::XS, t.text_tertiary).whitespace_nowrap().child(scope)),
                     )
                 })
-                .children(chosen.iter().enumerate().zip(vals).map(|((slot, r), val)| {
+                .children(chosen.iter().zip(vals).map(|(r, val)| {
                     hstack(5.)
-                        .child(slot_swatch(run_slot_color(&t, slot), slot))
+                        .child(slot_swatch(&t, self.run_compare.styles.slot(&r.id)))
                         .child(text(ty::SM, t.text_secondary).whitespace_nowrap().child(r.name.clone()))
                         .when_some(val, |d, v| d.child(sci(ty::SM, t.text_primary, v)))
                 }))
@@ -641,7 +644,7 @@ impl FoloApp {
                                 .justify_end()
                                 .w_full()
                                 .min_w_0()
-                                .child(slot_swatch(run_slot_color(&t, slot), slot))
+                                .child(slot_swatch(&t, self.run_compare.styles.slot(&r.id)))
                                 .child(ell_sm(t.text_primary, r.name.clone()).med().flex_shrink()),
                         )
                         .child(role),

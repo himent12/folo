@@ -158,10 +158,12 @@ pub(super) fn cmp_opt_f32(a: Option<f32>, b: Option<f32>, desc: bool) -> Orderin
     cmp_opt(a.filter(|v| v.is_finite()), b.filter(|v| v.is_finite()), desc, f32::total_cmp)
 }
 pub(super) fn axis_val(e: &BenchEntry, a: BenchAxis) -> Option<f32> {
-    e.score.as_ref().and_then(|s| s.axes.iter().find(|x| x.axis == a)).and_then(|x| x.value)
-}
-pub(super) fn axis_pct(e: &BenchEntry, a: BenchAxis) -> Option<f32> {
-    axis_val(e, a).filter(|v| v.is_finite()).map(|v| (v * 100.).clamp(0., 100.))
+    e.score
+        .as_ref()
+        .and_then(|s| s.axes.iter().find(|x| x.axis == a))
+        .and_then(|x| x.value)
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0., 1.))
 }
 pub(super) fn readiness_tone(r: BenchReadiness) -> Tone {
     match r {

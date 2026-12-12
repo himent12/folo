@@ -13,7 +13,7 @@ use super::format::{
     score_text,
 };
 use super::{
-    axis_pct, axis_val, cmp_opt_f32, col, hstack, hwrap, id_div, sm, sm_tnum, table_head, tip0, vstack, w_fix,
+    axis_val, cmp_opt_f32, col, hstack, hwrap, id_div, sm, sm_tnum, table_head, tip0, vstack, w_fix,
 };
 use crate::api::{Bench, BenchAxis, BenchEntry, BenchEntryStatus, Label};
 use crate::app::{FoloApp, Route};
@@ -73,11 +73,11 @@ pub(crate) fn axis_key(a: BenchAxis) -> &'static str {
     }
 }
 
-/// Numeric value for leaderboard sorting (Score on 0–100, axes on 0–100).
+/// Numeric value for leaderboard sorting (Score on 0–100, axes on 0–1).
 pub(crate) fn entry_metric(e: &BenchEntry, key: &str) -> Option<f32> {
     match key {
         "score" => e.score.as_ref().map(|s| s.total).filter(|v| v.is_finite()),
-        k => BenchAxis::ALL.iter().find(|a| axis_key(**a) == k).and_then(|a| axis_pct(e, *a)),
+        k => BenchAxis::ALL.iter().find(|a| axis_key(**a) == k).and_then(|a| axis_val(e, *a)),
     }
 }
 
@@ -300,7 +300,17 @@ impl FoloApp {
                 .child(num_cell(MAP_W, map_head))
                 .children(axis_ths)
                 .child(w_fix(bc.actions_w));
-            (panel_header(&t, "Leaderboard").child(run_controls), head)
+            let score_key = self.help_icon(
+                "bench-score-key",
+                "Score combines the measured axes into a weighted total out of 100. The five columns show accuracy, robustness, self-labeling, calibration and localization, each from 0 to 1. The 95% interval applies to mAP50–95.",
+                w, cx,
+            );
+            (
+                panel_header(&t, "Leaderboard")
+                    .child(div().flex_1().flex().child(score_key))
+                    .child(run_controls),
+                head,
+            )
         };
 
         let board = match entries {
@@ -373,7 +383,7 @@ impl FoloApp {
                             .py(px(10.))
                             .justify_between()
                             .child(vstack(4.).flex_1().min_w(px(220.))
-                                .child(sm(t.text_secondary, "Score axes (0–100) · Accuracy · Robustness · Self-labeling · Calibration · Localization").whitespace_normal())
+                                .child(sm(t.text_secondary, "Score axes (0–1) · Accuracy · Robustness · Self-labeling · Calibration · Localization").whitespace_normal())
                                 .child(sm(t.text_tertiary, "Intervals describe mAP on unchanged images. Overlap can make close results hard to distinguish. Partial entries rank after complete ones.").whitespace_normal()))
                             .children(footer_actions),
                     )
@@ -577,7 +587,7 @@ impl FoloApp {
                 );
                 let delta = v.and_then(|val| {
                     let bv = compare_base.and_then(|base| axis_val(base, *a))?;
-                    Some(delta_el(&t, (val * 100.).clamp(0., 100.), (bv * 100.).clamp(0., 100.), 0, true))
+                    Some(delta_el(&t, val, bv, 2, true))
                 });
                 num_cell(cw, stack_delta(main, delta))
             }))

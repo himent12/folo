@@ -102,11 +102,13 @@ fn compare_selection_caveats_intervals_agent_calibration_and_sse_cleanup() {
 
     let mut h = AppHarness::open();
     h.nav(Route::Bench(B_CMP.into()));
-    h.assert_keys(&["bench-compare-open", "bench-external-open"]);
+    h.assert_keys(&["bench-compare-open", "bench-external-open", "bench-score-key"]);
     h.drive_settle(|t, w, cx| {
         t.open_bench_compare(B_CMP, None, w, cx);
         assert_eq!(t.route, Route::BenchCompare(B_CMP.into()));
     });
+    let second = h.read(|t| t.bench.compare[B_CMP][1].clone());
+    assert_eq!(h.read(|t| t.bench.styles[B_CMP].slot(&second)), 1);
     h.drive_frame(|t, _, cx| {
         let cmp = t.bench.compare[B_CMP].clone();
         assert_eq!(cmp.len(), 4);
@@ -117,6 +119,7 @@ fn compare_selection_caveats_intervals_agent_calibration_and_sse_cleanup() {
         assert_eq!(t.bench.compare[B_CMP].len(), 3);
         t.compare_add_entry(B_CMP, last, cx);
     });
+    assert_eq!(h.read(|t| t.bench.styles[B_CMP].slot(&second)), 1);
     h.notify_frame(|t, _| {
         let cmp = t.bench.compare[B_CMP].clone();
         t.bench_entries_mut(B_CMP).retain(|e| e.id != cmp[3]);

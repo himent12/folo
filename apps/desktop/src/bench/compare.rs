@@ -316,6 +316,7 @@ impl FoloApp {
                 defaults
             }
         };
+        self.bench.styles.entry(bench_id.to_owned()).or_default().sync(&ids);
         ids.iter()
             .filter_map(|id| entries.iter().find(|e| e.id == *id && is_comparable(e)).cloned())
             .collect()

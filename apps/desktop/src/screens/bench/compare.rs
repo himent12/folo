@@ -10,7 +10,7 @@ use folo_ui::{
 use super::cells::{delta_el, tnum_right};
 use super::format::{axis_name, calibration_none, pct, score_text};
 use super::{
-    axis_pct, col, grow, hrow, hstack, hwrap, id_div, panel_card_sub, panel_sub, readiness_tone, sm, sm_tnum,
+    axis_val, col, grow, hrow, hstack, hwrap, id_div, panel_card_sub, panel_sub, readiness_tone, sm, sm_tnum,
     vpad, vstack, w_fix, wrap_gap,
 };
 use crate::api::{Bench, BenchAxis, BenchEntry, BenchResult, Label};
@@ -41,6 +41,10 @@ fn finite_vals(shown: &[BenchEntry], f: impl Fn(&BenchEntry) -> Option<f32>) -> 
 }
 
 impl FoloApp {
+    fn entry_color(&self, t: &Theme, b: &Bench, entry: &BenchEntry) -> Hsla {
+        slot_color(t, self.bench.styles[&b.id].slot(&entry.id))
+    }
+
     pub fn bench_compare_view(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         self.ensure_bench(id, cx);
@@ -162,7 +166,7 @@ impl FoloApp {
                     .bg(t.bg_panel)
                     .border_1()
                     .border_color(if is_base { t.accent_line } else { t.line_default })
-                    .child(slot_swatch(slot_color(&t, slot)))
+                    .child(slot_swatch(self.entry_color(&t, b, e)))
                     .child(
                         sm(t.text_primary, e.name.clone())
                             .font_weight(FontWeight::MEDIUM)
@@ -276,7 +280,7 @@ impl FoloApp {
                             .gap(px(6.))
                             .w_full()
                             .min_w_0()
-                            .child(slot_swatch(slot_color(&t, i)))
+                            .child(slot_swatch(self.entry_color(&t, b, e)))
                             .child(
                                 sm(t.text_primary, e.name.clone())
                                     .font_weight(FontWeight::MEDIUM)
@@ -342,9 +346,9 @@ impl FoloApp {
             .children(BenchAxis::ALL.into_iter().map(|a| {
                 make_row(
                     axis_name(a),
-                    shown.iter().map(|e| axis_pct(e, a)).collect(),
-                    (0, true, false),
-                    |v| format!("{v:.0}"),
+                    shown.iter().map(|e| axis_val(e, a)).collect(),
+                    (2, true, false),
+                    |v| format!("{v:.2}"),
                     "",
                 )
             }))
@@ -352,7 +356,7 @@ impl FoloApp {
         if speeds.iter().any(Option::is_some) {
             rows = rows.child(make_row("Speed", speeds, (1, false, false), |v| format!("{v:.1}"), " ms"));
         }
-        panel_sub(&t, "Side by side", "against the baseline (first column)")
+        panel_sub(&t, "Side by side", "Score out of 100 · axes from 0 to 1 · changes from the first column")
             .overflow_hidden()
             .child(head)
             .child(rows)
@@ -365,8 +369,8 @@ impl FoloApp {
         let span = (hi - lo).max(1e-4);
         let frac = |v: f32| ((v - lo) / span).clamp(0., 1.);
         let rows = vpad(10., 16., 12.)
-            .children(shown.iter().enumerate().map(|(slot, e)| {
-                let color = slot_color(&t, slot);
+            .children(shown.iter().map(|e| {
+                let color = self.entry_color(&t, b, e);
                 let (m, ci) = (
                     e.map50_95.filter(|v| v.is_finite()),
                     e.ci95.filter(|c| c[0].is_finite() && c[1].is_finite()),
@@ -509,7 +513,7 @@ impl FoloApp {
                             .flex_none()
                             .ellipsis(),
                         row.values.iter().enumerate().map(|(slot, val)| {
-                            let track = bar_track(&t, *val, slot_color(&t, slot));
+                            let track = bar_track(&t, *val, self.entry_color(&t, b, &shown[slot]));
                             match val {
                                 Some(v) => {
                                     let delta = (slot > 0 && !stale[slot])
@@ -543,7 +547,8 @@ impl FoloApp {
         });
 
         let cal_body = vpad(8., 16., 10.).children(shown.iter().enumerate().map(|(slot, e)| {
-            let (color, cal) = (slot_color(&t, slot), results[slot].and_then(|r| r.calibration.as_ref()));
+            let (color, cal) =
+                (self.entry_color(&t, b, e), results[slot].and_then(|r| r.calibration.as_ref()));
             let right = match (results[slot], cal) {
                 (None, _) => "–".into(),
                 (Some(_), Some(c)) => format!("ECE {} · {} dets", f3(c.ece), int(c.detections)),
@@ -562,7 +567,7 @@ impl FoloApp {
         }));
         let sl_body = vpad(8., 16., 10.).children(shown.iter().enumerate().map(|(slot, e)| {
             let row = hstack(8.)
-                .child(slot_swatch(slot_color(&t, slot)))
+                .child(slot_swatch(self.entry_color(&t, b, e)))
                 .child(sm(t.text_primary, e.name.clone()).flex_1().min_w_0().ellipsis());
             match results[slot].map(|r| &r.self_labeling) {
                 Some(sl) => {
@@ -591,22 +596,24 @@ impl FoloApp {
         } else {
             format!("{total_cls} classes, hardest first")
         };
-        let mut cls_body = vpad(10., 16., 10.).children(cls_rows.iter().take(visible_cls).map(|row| {
-            bar_group_row(
-                hstack(6.)
-                    .w(px(152.))
-                    .flex_none()
-                    .child(class_swatch(&t, row.class, 9.))
-                    .child(sm(t.text_secondary, format!("{} · {}", row.name, int(row.truths))).ellipsis()),
-                row.values.iter().enumerate().map(|(slot, val)| {
-                    hstack(8.).h(px(16.)).child(bar_track(&t, *val, slot_color(&t, slot))).child(tnum_right(
-                        46.,
-                        if val.is_some() { t.text_primary } else { t.text_tertiary },
-                        val.map_or_else(|| "–".into(), f3),
-                    ))
-                }),
-            )
-        }));
+        let mut cls_body =
+            vpad(10., 16., 10.).children(cls_rows.iter().take(visible_cls).map(|row| {
+                bar_group_row(
+                    hstack(6.).w(px(152.)).flex_none().child(class_swatch(&t, row.class, 9.)).child(
+                        sm(t.text_secondary, format!("{} · {}", row.name, int(row.truths))).ellipsis(),
+                    ),
+                    row.values.iter().enumerate().map(|(slot, val)| {
+                        hstack(8.)
+                            .h(px(16.))
+                            .child(bar_track(&t, *val, self.entry_color(&t, b, &shown[slot])))
+                            .child(tnum_right(
+                                46.,
+                                if val.is_some() { t.text_primary } else { t.text_tertiary },
+                                val.map_or_else(|| "–".into(), f3),
+                            ))
+                    }),
+                )
+            }));
         if total_cls > COMPARE_CLS_SHOWN {
             let label = if show_all {
                 format!("Show {COMPARE_CLS_SHOWN} hardest")

@@ -12,6 +12,7 @@ pub mod domain {
 pub use axis::{axis_pow, in_pow, nice_step, superscript};
 pub use line::line_chart;
 pub use marks::End;
+pub(crate) use series::ComparisonSlots;
 pub use series::{Points, ease_key, ema, nearest, smoothed, value_at, value_near};
 
 use std::cell::Cell;

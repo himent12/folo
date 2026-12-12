@@ -215,6 +215,7 @@ pub struct BenchState {
     pub design: Option<DesignForm>,
     pub external: Option<ExternalEntryForm>,
     pub compare: HashMap<String, Vec<String>>,
+    pub(crate) styles: HashMap<String, crate::charts::ComparisonSlots>,
     pub compare_all_classes: bool,
     pub form_seq: u64,
     pub ev_seq: u64,
