@@ -34,6 +34,18 @@ async function setupPreview(shouldFail: (q?: BenchImagesQuery) => boolean) {
   return { bench, catalog, real, list };
 }
 
+async function retryRecovery(list: { mock: { calls: unknown[] } }, errRe: RegExp, clearFail: () => void, exactDelta?: number) {
+  expect(text(env.target)).toMatch(errRe);
+  const retry = button(/Retry|Try again/, env.target)!;
+  expect(retry).toBeDefined();
+  clearFail();
+  const calls = list.mock.calls.length;
+  retry.click(); await settle();
+  if (exactDelta !== undefined) expect(list.mock.calls.length).toBe(calls + exactDelta);
+  else expect(list.mock.calls.length).toBeGreaterThan(calls);
+  expect(text(env.target)).not.toMatch(errRe);
+}
+
 it('recovers from distance truth failure and initial image list failure without stale boxes', async () => {
   let failTruth = false;
   const { bench, catalog, real, list } = await setupPreview((q) => failTruth && q?.condition === 'distance');
@@ -46,15 +58,7 @@ it('recovers from distance truth failure and initial image list failure without 
 
   failTruth = true; cond.set('distance'); await settle();
   expect(truth('changed')).toBe('[]');
-  expect(text(env.target)).toMatch(/Could not load the boxes under/);
-  const retry = button(/Retry|Try again/, env.target)!;
-  expect(retry).toBeDefined();
-
-  failTruth = false;
-  const calls = list.mock.calls.length;
-  retry.click(); await settle();
-  expect(list.mock.calls.length).toBe(calls + 1);
-  expect(text(env.target)).not.toMatch(/Could not load the boxes under/);
+  await retryRecovery(list, /Could not load the boxes under/, () => { failTruth = false; }, 1);
   const far = (await real(bench.id, { offset: 0, limit: 1, condition: 'distance', severity: 3 })).images[0]!.boxes;
   expect(truth('changed')).toBe(JSON.stringify(far));
   expect(truth('changed')).not.toBe(plain);
@@ -64,13 +68,6 @@ it('recovers from distance truth failure and initial image list failure without 
   const init = await setupPreview(() => failInit);
   env.mount(() => <Preview bench={init.bench} catalog={init.catalog} condition="haze" />);
   await settle();
-  expect(text(env.target)).toMatch(/Could not load the images/);
-  const retryInit = button(/Retry|Try again/, env.target)!;
-  expect(retryInit).toBeDefined();
-  failInit = false;
-  const initCalls = init.list.mock.calls.length;
-  retryInit.click(); await settle();
-  expect(init.list.mock.calls.length).toBeGreaterThan(initCalls);
-  expect(text(env.target)).not.toMatch(/Could not load the images/);
+  await retryRecovery(init.list, /Could not load the images/, () => { failInit = false; });
   expect(JSON.parse(truth('plain')!).length).toBeGreaterThan(0);
 });

@@ -18,18 +18,18 @@ import Select from '$lib/ui/Select.tsx';
 import Skeleton from '$lib/ui/Skeleton';
 import Slider from '$lib/ui/Slider';
 
-export interface SamplesProps {
+interface SamplesProps {
   runId: string; classes: string[]; epochsDone: number; title?: string;
   unavailable?: boolean; datasetGone?: boolean; ended?: boolean; pending?: boolean;
 }
-
-export interface SampleInspectorProps {
+interface SampleInspectorProps {
   samples: Sample[]; index: number | null; onindex: (i: number | null) => void;
   epoch: number | undefined; classes: string[]; preds: (s: Sample) => ScoredBox[];
   truth: (s: Sample) => Box[]; describe: (s: Sample) => string; datasetGone?: boolean;
 }
 
 const fileCaches = new WeakMap<object, Map<string, Promise<string | null>>>();
+const SHOW_OPTIONS = [{ value: 'both' as const, label: 'Both' }, { value: 'pred' as const, label: 'Predicted' }, { value: 'truth' as const, label: 'Truth' }];
 
 /** Resolves a dataset image's base file name once per API instance, or null when unavailable. */
 export function imageFileName(datasetId: string, imageId: string): Promise<string | null> {
@@ -39,9 +39,7 @@ export function imageFileName(datasetId: string, imageId: string): Promise<strin
   const key = `${datasetId}/${imageId}`;
   let p = names.get(key);
   if (!p) {
-    const digits = imageId.replace(/^\D+/, '');
-    const at = digits !== '' ? Number(digits) : NaN;
-    const cache = names;
+    const digits = imageId.replace(/^\D+/, ''), at = digits !== '' ? Number(digits) : NaN, cache = names;
     p = Number.isFinite(at)
       ? api.datasetImages(datasetId, { offset: at, limit: 1 }).then(
           (r) => { const img = r.images[0]; return img && img.id === imageId ? (img.file.split(/[\\/]/).pop() ?? img.file) : null; },
@@ -56,8 +54,7 @@ export function imageFileName(datasetId: string, imageId: string): Promise<strin
 
 /** Modal inspector for stepping through evaluation samples with buttons or Left/Right arrow keys. */
 export function SampleInspector(props: SampleInspectorProps) {
-  const sample = computed(() => (props.index === null ? null : (props.samples[props.index] ?? null)));
-  const file = signal<string | null>(null);
+  const sample = computed(() => (props.index === null ? null : (props.samples[props.index] ?? null))), file = signal<string | null>(null);
   effect(() => {
     const s = sample.get();
     file.set(null);
@@ -69,19 +66,14 @@ export function SampleInspector(props: SampleInspectorProps) {
 
   const count = () => props.samples.length;
   const step = (d: number) => {
-    const i = props.index;
-    if (i === null) return;
-    const next = i + d;
+    const i = props.index, next = i === null ? -1 : i + d;
     if (next >= 0 && next < count()) props.onindex(next);
   };
-
   effect(() => {
     if (props.index === null) return;
     const onkey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
-      if (document.querySelectorAll('dialog[open]').length > 1) return;
-      const t = e.target;
-      if (t instanceof Element && t.closest('input, select, textarea, [role="slider"]')) return;
+      if (document.querySelectorAll('dialog[open]').length > 1 || (e.target instanceof Element && e.target.closest('input, select, textarea, [role="slider"]'))) return;
       e.preventDefault();
       step(e.key === 'ArrowLeft' ? -1 : 1);
     };
@@ -98,11 +90,8 @@ export function SampleInspector(props: SampleInspectorProps) {
 
   return (
     <Dialog
-      open={props.index !== null}
-      onclose={() => props.onindex(null)}
-      title={title.get()}
-      description={sample.get() ? props.describe(sample.get()!) : undefined}
-      size="lg"
+      open={props.index !== null} onclose={() => props.onindex(null)} title={title.get()}
+      description={sample.get() ? props.describe(sample.get()!) : undefined} size="lg"
       footer={() => (
         <>
           <span class="pos num" aria-live="polite">{(props.index ?? 0) + 1} of {count()}</span>
@@ -114,16 +103,8 @@ export function SampleInspector(props: SampleInspectorProps) {
       {sample.get() && props.datasetGone ? (
         <p class="none">The dataset was removed, so this image is gone; the counts above are from the run.</p>
       ) : sample.get() ? (
-        <div
-          class="big"
-          style:aspect-ratio={`${sample.get()!.width} / ${sample.get()!.height}`}
-          style:width={`min(100%, calc((min(720px, 100dvh - 48px) - 200px) * ${sample.get()!.width / sample.get()!.height}))`}
-        >
-          <DatasetImage
-            datasetId={sample.get()!.dataset_id} imageId={sample.get()!.image_id}
-            width={sample.get()!.width} height={sample.get()!.height}
-            boxes={props.preds(sample.get()!)} truth={props.truth(sample.get()!)} classes={props.classes}
-          />
+        <div class="big" style:aspect-ratio={`${sample.get()!.width} / ${sample.get()!.height}`} style:width={`min(100%, calc((min(720px, 100dvh - 48px) - 200px) * ${sample.get()!.width / sample.get()!.height}))`}>
+          <DatasetImage datasetId={sample.get()!.dataset_id} imageId={sample.get()!.image_id} width={sample.get()!.width} height={sample.get()!.height} boxes={props.preds(sample.get()!)} truth={props.truth(sample.get()!)} classes={props.classes} />
         </div>
       ) : null}
     </Dialog>
@@ -131,14 +112,9 @@ export function SampleInspector(props: SampleInspectorProps) {
 }
 
 export default function Samples(props: SamplesProps) {
-  const pick = signal<string>('latest');
-  const show = signal<'both' | 'pred' | 'truth'>('both');
-  const conf = signal(0.25);
-  const open = signal<number | null>(null);
-  const cols = signal(4);
+  const pick = signal('latest'), show = signal<'both' | 'pred' | 'truth'>('both'), conf = signal(0.25);
+  const open = signal<number | null>(null), cols = signal(4), showAll = signal(false), gridEl = signal<HTMLElement>();
   const FIRST = computed(() => cols.get() * Math.max(1, Math.round(8 / cols.get())));
-  const gridEl = signal<HTMLElement>();
-
   effect(() => {
     const el = gridEl.get();
     if (!el) return;
@@ -149,11 +125,8 @@ export default function Samples(props: SamplesProps) {
     return () => ro.disconnect();
   });
 
-  const showAll = signal(false);
-  const phone = new MediaQuery(media.phone, false);
-  const wide = new MediaQuery(media.desktop, false);
-  const rid = computed(() => props.runId);
-  const done = computed(() => props.epochsDone);
+  const phone = new MediaQuery(media.phone, false), wide = new MediaQuery(media.desktop, false);
+  const rid = computed(() => props.runId), done = computed(() => props.epochsDone);
   const epoch = computed(() => { const n = done.get(), p = pick.get(); return p === 'latest' || Number(p) > n ? n : Number(p); });
   const samples = new Resource((s) => (done.get() > 0 ? hub.api.runSamples(rid.get(), epoch.get(), s) : Promise.resolve(null)));
 
@@ -167,10 +140,10 @@ export default function Samples(props: SamplesProps) {
       ...Array.from({ length: n }, (_, i) => n - i).filter((e) => e === 1 || e % 5 === 0).map((e) => ({ value: String(e), label: `Epoch ${e}` })),
     ];
   });
-
-  const preds = (s: Sample) => (show.get() === 'truth' ? [] : s.pred.filter((p) => p.score >= conf.get()));
+  const keepPreds = (s: Sample) => s.pred.filter((p) => p.score >= conf.get());
+  const preds = (s: Sample) => (show.get() === 'truth' ? [] : keepPreds(s));
   const truth = (s: Sample) => (show.get() === 'pred' ? [] : s.truth);
-  const hits = (s: Sample) => s.pred.filter((p) => p.score >= conf.get()).length;
+  const hits = (s: Sample) => keepPreds(s).length;
   const shown = computed(() => { const all = samples.data?.samples ?? []; return showAll.get() ? all : all.slice(0, FIRST.get()); });
   const confSlider = () => <div class="conf"><Slider label="Min confidence" bind:value={conf} min={0.05} max={0.95} step={0.05} inline /></div>;
 
@@ -178,13 +151,12 @@ export default function Samples(props: SamplesProps) {
     <>
       <Panel
         title={props.title ?? `${scoresTitle(null)} samples`}
-        meta={samples.data && !phone.current && !wide.current ? `epoch ${samples.data.epoch}` : undefined}
-        id="samples"
+        meta={samples.data && !phone.current && !wide.current ? `epoch ${samples.data.epoch}` : undefined} id="samples"
         actions={() => (
           <>
             {props.epochsDone > 0 ? (
               <div class="ctl">
-                <Segmented size="sm" label="Show boxes" bind:value={show} options={[{ value: 'both', label: 'Both' }, { value: 'pred', label: 'Predicted' }, { value: 'truth', label: 'Truth' }]} />
+                <Segmented size="sm" label="Show boxes" bind:value={show} options={SHOW_OPTIONS} />
                 <Select size="sm" label="Epoch" bind:value={pick} options={options.get()} />
                 {wide.current ? confSlider() : null}
               </div>
@@ -196,8 +168,8 @@ export default function Samples(props: SamplesProps) {
           <div class="bar-c">
             <div class="bar">
               <div class="legend" aria-hidden="true">
-                <span><i class="solid"></i>prediction</span>
-                <span><i class="dashed"></i><span class="long">ground truth</span><span class="short">truth</span></span>
+                <span><i class="solid" />prediction</span>
+                <span><i class="dashed" /><span class="long">ground truth</span><span class="short">truth</span></span>
                 <span class="count-key"><span class="long">n/m = predictions / true boxes</span><span class="short">n/m = predicted / true</span></span>
               </div>
               {!wide.current ? confSlider() : null}
@@ -219,17 +191,9 @@ export default function Samples(props: SamplesProps) {
             <div class="grid" ref={gridEl}>
               <For each={shown.get()} key={(s) => s.image_id}>
                 {(s) => (
-                  <button
-                    class="cell"
-                    style:aspect-ratio={`${s().width} / ${s().height}`}
-                    onclick={() => open.set(samples.data?.samples.indexOf(s()) ?? null)}
-                    aria-label={`${props.datasetGone ? 'The dataset was removed ' : ''}${hits(s())}/${s().truth.length} predictions / ground-truth boxes. Open sample ${s().image_id}`}
-                  >
-                    {props.datasetGone ? (
-                      <span class="gone"><ImageOff size={16} strokeWidth={1.75} aria-hidden="true" />The dataset was removed</span>
-                    ) : (
-                      <DatasetImage datasetId={s().dataset_id} imageId={s().image_id} width={s().width} height={s().height} thumb={384} boxes={preds(s())} truth={truth(s())} classes={props.classes} compact />
-                    )}
+                  <button class="cell" style:aspect-ratio={`${s().width} / ${s().height}`} onclick={() => open.set(samples.data?.samples.indexOf(s()) ?? null)} aria-label={`${props.datasetGone ? 'The dataset was removed ' : ''}${hits(s())}/${s().truth.length} predictions / ground-truth boxes. Open sample ${s().image_id}`}>
+                    {props.datasetGone ? <span class="gone"><ImageOff size={16} strokeWidth={1.75} aria-hidden="true" />The dataset was removed</span>
+                      : <DatasetImage datasetId={s().dataset_id} imageId={s().image_id} width={s().width} height={s().height} thumb={384} boxes={preds(s())} truth={truth(s())} classes={props.classes} compact />}
                     <span class="count num">{hits(s())}<span class="faint">/{s().truth.length}</span></span>
                   </button>
                 )}
@@ -244,15 +208,9 @@ export default function Samples(props: SamplesProps) {
         )}
       </Panel>
       <SampleInspector
-        samples={samples.data?.samples ?? []}
-        index={open.get()}
-        onindex={(i) => open.set(i)}
-        epoch={samples.data?.epoch}
-        classes={props.classes}
-        preds={preds}
-        truth={truth}
-        describe={(x) => `${hits(x)} predictions ≥ ${conf.get().toFixed(2)} · ${x.truth.length} ground-truth boxes`}
-        datasetGone={props.datasetGone}
+        samples={samples.data?.samples ?? []} index={open.get()} onindex={(i) => open.set(i)} epoch={samples.data?.epoch}
+        classes={props.classes} preds={preds} truth={truth}
+        describe={(x) => `${hits(x)} predictions ≥ ${conf.get().toFixed(2)} · ${x.truth.length} ground-truth boxes`} datasetGone={props.datasetGone}
       />
     </>
   );
@@ -281,9 +239,9 @@ css`
   .cell:focus-visible { outline-offset: 2px; }
   .count { position: absolute; right: 4px; bottom: 4px; padding: 1px 6px; border-radius: var(--radius-xs); background: #000000b3; color: #fff; font-size: var(--type-micro-size); /* small: image chip */ line-height: 14px; }
   .count .faint { color: #ffffff99; }
-  .none { color: var(--text-tertiary); }
-  .gone { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-1); width: 100%; height: 100%; padding: var(--space-2); font-size: var(--type-sm-size); color: var(--text-tertiary); text-align: center; background: var(--bg-inset); }
+  .none, .gone, .pos { color: var(--text-tertiary); }
+  .gone { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-1); width: 100%; height: 100%; padding: var(--space-2); font-size: var(--type-sm-size); text-align: center; background: var(--bg-inset); }
   .big { margin-inline: auto; border-radius: var(--radius-md); overflow: hidden; }
-  .pos { margin-right: auto; align-self: center; font-size: var(--type-sm-size); color: var(--text-tertiary); }
+  .pos { margin-right: auto; align-self: center; font-size: var(--type-sm-size); }
   @media (max-width: 767px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .ctl :global(.seg) { display: none; } }
 `;

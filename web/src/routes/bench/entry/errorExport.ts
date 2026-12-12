@@ -5,40 +5,30 @@ import { num } from '$lib/format';
 import { exportTableCsv, exportTableJson, type CsvCell } from '$lib/tableExport';
 import { toast } from '$lib/ui/toast';
 
-/** Match outcome encoding (solid line = right, solid + cross = wrong, dashed = missed). */
 export type Outcome = 'right' | 'wrong' | 'missed';
 export type ErrorFilter = 'all' | 'fn' | 'fp' | 'errors';
 export type ErrorSort = 'worst' | 'order' | 'fn' | 'fp' | 'lowest-iou' | 'lowest-score';
-export type BoxCause = 'tp' | 'class-mismatch' | 'localization' | 'duplicate' | 'background' | 'missed';
-export type ErrorCategory = Exclude<BoxCause, 'tp'>;
+type BoxCause = 'tp' | 'class-mismatch' | 'localization' | 'duplicate' | 'background' | 'missed';
+type ErrorCategory = Exclude<BoxCause, 'tp'>;
 
-export interface BoxDiagnostic {
-  key: string;
-  outcome: Outcome;
-  cause: BoxCause;
-  cls: number;
-  otherCls: number | null;
-  score: number | null;
-  iou: number | null;
-  box: { x1: number; y1: number; x2: number; y2: number };
-  detail: string;
+interface BoxDiagnostic {
+  key: string; outcome: Outcome; cause: BoxCause; cls: number; otherCls: number | null;
+  score: number | null; iou: number | null; box: { x1: number; y1: number; x2: number; y2: number }; detail: string;
 }
-
 export interface ImageDiagnostics {
   tp: number; fp: number; fn: number; errors: number; truthCount: number;
-  meanIou: number | null; minIou: number | null; minScore: number | null; meanScore: number | null;
-  boxes: BoxDiagnostic[];
+  meanIou: number | null; minIou: number | null; minScore: number | null; meanScore: number | null; boxes: BoxDiagnostic[];
 }
-export interface AnalyzedImage { item: BenchEntryImage; index: number; diag: ImageDiagnostics; }
-export interface GalleryErrorSummary { total: number; withFn: number; withFp: number; withErrors: number; tp: number; fp: number; fn: number; }
-
-export interface BenchErrorExportRow {
-  image_id: string; image_file: string; image_width: number; image_height: number;
-  condition: string; severity: number | null; box_key: string;
-  error_type: 'FP' | 'FN'; error_category: ErrorCategory;
-  class_id: number; class_name: string; other_class_id: number | null; other_class_name: string | null;
-  confidence: number | null; iou: number | null;
-  x1: number; y1: number; x2: number; y2: number; detail: string;
+interface AnalyzedImage { item: BenchEntryImage; index: number; diag: ImageDiagnostics; }
+interface GalleryErrorSummary { total: number; withFn: number; withFp: number; withErrors: number; tp: number; fp: number; fn: number; }
+interface BenchErrorExportRow {
+  image_id: string; image_file: string; image_width: number; image_height: number; condition: string; severity: number | null; box_key: string;
+  error_type: 'FP' | 'FN'; error_category: ErrorCategory; class_id: number; class_name: string; other_class_id: number | null; other_class_name: string | null;
+  confidence: number | null; iou: number | null; x1: number; y1: number; x2: number; y2: number; detail: string;
+}
+interface BenchErrorExportInput {
+  bench: Pick<Bench, 'id' | 'name' | 'classes'>; entry: Pick<BenchEntry, 'id' | 'name' | 'scored'>;
+  analyzed: readonly AnalyzedImage[]; filter: ErrorFilter; sort: ErrorSort; conf: number | null; loadedImages: number; totalImages: number | null;
 }
 
 export const ERROR_EXPORT_CSV_HEADERS = [
@@ -47,23 +37,13 @@ export const ERROR_EXPORT_CSV_HEADERS = [
   'confidence', 'iou', 'x1', 'y1', 'x2', 'y2', 'detail',
 ] as const satisfies readonly (keyof BenchErrorExportRow)[];
 
-export interface BenchErrorExportInput {
-  bench: Pick<Bench, 'id' | 'name' | 'classes'>;
-  entry: Pick<BenchEntry, 'id' | 'name' | 'scored'>;
-  analyzed: readonly AnalyzedImage[];
-  filter: ErrorFilter;
-  sort: ErrorSort;
-  conf: number | null;
-  loadedImages: number;
-  totalImages: number | null;
-}
-
 const OUTCOME_ORDER: Record<Outcome, number> = { wrong: 0, missed: 1, right: 2 };
-const OVERLAP_FLOOR = 0.1;
-const TOAST_KEY = 'bench-error-export';
+const OVERLAP_FLOOR = 0.1, TOAST_KEY = 'bench-error-export';
 const clsName = (classes: readonly string[], c: number) => classes[c] ?? `class ${c}`;
 const round = (v: number, digits: number) => Number(v.toFixed(digits));
 const coord = (v: number) => (Number.isFinite(v) ? round(v, 2) : 0);
+const matchesFilter = (diag: ImageDiagnostics, filter: ErrorFilter, allPasses: boolean) =>
+  filter === 'fn' ? diag.fn > 0 : filter === 'fp' ? diag.fp > 0 : filter === 'errors' ? diag.errors > 0 : allPasses || diag.errors > 0;
 
 function bestOverlaps(target: Box, candidates: readonly Box[]) {
   let same = 0, diff = 0, diffCls: number | null = null;
@@ -77,9 +57,8 @@ function bestOverlaps(target: Box, candidates: readonly Box[]) {
 
 /** Diagnoses every detection and missed ground-truth box in an evaluated benchmark image. */
 export function diagnoseImage(im: BenchEntryImage, classes: readonly string[]): ImageDiagnostics {
-  const truth = im.image.boxes, match = matchImage(truth, im.detections);
+  const truth = im.image.boxes, match = matchImage(truth, im.detections), boxes: BoxDiagnostic[] = [];
   let iouSum = 0, iouCount = 0, minIou = Infinity, scoreSum = 0, scoreCount = 0, minScore = Infinity;
-  const boxes: BoxDiagnostic[] = [];
   const push = (key: string, outcome: Outcome, cause: BoxCause, b: Box, score: number | null, boxIou: number | null, detail: string, otherCls: number | null = null) =>
     boxes.push({ key, outcome, cause, cls: b.class, otherCls, score, iou: boxIou, box: { x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 }, detail });
 
@@ -102,10 +81,10 @@ export function diagnoseImage(im: BenchEntryImage, classes: readonly string[]): 
   const wrongBoxes = match.detections.filter((d) => d.truth === null).map((d) => d.det);
   truth.forEach((gt, idx) => {
     if (match.found[idx] !== null) return;
-    const key = `t${idx}`, { same, diff, diffCls } = bestOverlaps(gt, wrongBoxes);
-    if (diff >= OVERLAP_FLOOR && diffCls !== null && diff >= same) push(key, 'missed', 'class-mismatch', gt, null, diff, `Missed · pred ${clsName(classes, diffCls)} (IoU ${num(diff, 2)})`, diffCls);
-    else if (same >= OVERLAP_FLOOR) push(key, 'missed', 'localization', gt, null, same, `Missed · low IoU (${num(same, 2)})`);
-    else push(key, 'missed', 'missed', gt, null, null, 'Missed · no detection');
+    const { same, diff, diffCls } = bestOverlaps(gt, wrongBoxes);
+    if (diff >= OVERLAP_FLOOR && diffCls !== null && diff >= same) push(`t${idx}`, 'missed', 'class-mismatch', gt, null, diff, `Missed · pred ${clsName(classes, diffCls)} (IoU ${num(diff, 2)})`, diffCls);
+    else if (same >= OVERLAP_FLOOR) push(`t${idx}`, 'missed', 'localization', gt, null, same, `Missed · low IoU (${num(same, 2)})`);
+    else push(`t${idx}`, 'missed', 'missed', gt, null, null, 'Missed · no detection');
   });
 
   boxes.sort((a, b) => OUTCOME_ORDER[a.outcome] - OUTCOME_ORDER[b.outcome]);
@@ -139,14 +118,11 @@ const SORTS: Record<ErrorSort, (a: AnalyzedImage, b: AnalyzedImage) => number> =
 
 /** Filters and sorts loaded benchmark entry images by error focus and diagnostic metric. */
 export const filterAndSortImages = (images: readonly BenchEntryImage[], filter: ErrorFilter, sort: ErrorSort, classes: readonly string[]): AnalyzedImage[] =>
-  images
-    .map((item, index) => ({ item, index, diag: diagnoseImage(item, classes) }))
-    .filter(({ diag }) => (filter === 'fn' ? diag.fn > 0 : filter === 'fp' ? diag.fp > 0 : filter === 'errors' ? diag.errors > 0 : true))
-    .sort(SORTS[sort]);
+  images.map((item, index) => ({ item, index, diag: diagnoseImage(item, classes) })).filter(({ diag }) => matchesFilter(diag, filter, true)).sort(SORTS[sort]);
 
 /** Fast short-circuit check for whether the active filtered gallery contains at least one exportable error box. */
 export const hasBenchErrorRows = (analyzed: readonly AnalyzedImage[], filter: ErrorFilter): boolean =>
-  analyzed.some(({ diag }) => (filter === 'fn' ? diag.fn > 0 : filter === 'fp' ? diag.fp > 0 : diag.errors > 0));
+  analyzed.some(({ diag }) => matchesFilter(diag, filter, false));
 
 /** Collects FP / FN / localization failure rows matching the active gallery filter in sorted image order. */
 export function collectBenchErrorRows(analyzed: readonly AnalyzedImage[], filter: ErrorFilter, classes: readonly string[], scored: boolean): BenchErrorExportRow[] {
@@ -173,17 +149,12 @@ export function buildBenchErrorExportJson(input: BenchErrorExportInput) {
   const errors = collectBenchErrorRows(input.analyzed, input.filter, input.bench.classes, input.entry.scored);
   let fp = 0, fn = 0;
   const byCategory: Record<ErrorCategory, number> = { duplicate: 0, 'class-mismatch': 0, localization: 0, background: 0, missed: 0 };
-  for (const row of errors) {
-    if (row.error_type === 'FP') fp++; else fn++;
-    byCategory[row.error_category]++;
-  }
+  for (const row of errors) ((row.error_type === 'FP' ? fp++ : fn++), byCategory[row.error_category]++);
   return {
     benchmark: { id: input.bench.id, name: input.bench.name },
     entry: { id: input.entry.id, name: input.entry.name, scored: input.entry.scored, conf: input.conf },
-    filter: input.filter, sort: input.sort,
-    loaded_images: input.loadedImages, total_images: input.totalImages, matching_images: input.analyzed.length,
-    summary: { total_errors: errors.length, fp, fn, by_category: byCategory },
-    errors,
+    filter: input.filter, sort: input.sort, loaded_images: input.loadedImages, total_images: input.totalImages,
+    matching_images: input.analyzed.length, summary: { total_errors: errors.length, fp, fn, by_category: byCategory }, errors,
   };
 }
 
@@ -191,27 +162,23 @@ export function buildBenchErrorExportJson(input: BenchErrorExportInput) {
 export const buildBenchErrorExportCsvRows = (rows: readonly BenchErrorExportRow[]): CsvCell[][] =>
   rows.map((r) => ERROR_EXPORT_CSV_HEADERS.map((h) => r[h]));
 
-const errorFilenameBase = (input: Pick<BenchErrorExportInput, 'bench' | 'entry' | 'filter'>) =>
-  `bench-${input.bench.name}-${input.entry.name}-${input.filter === 'all' || input.filter === 'errors' ? 'errors' : `${input.filter}-errors`}`;
-
-function notifyExport(ok: boolean, format: 'CSV' | 'JSON', rows: readonly BenchErrorExportRow[], input: BenchErrorExportInput): boolean {
+function runErrorExport(format: 'CSV' | 'JSON', input: BenchErrorExportInput): boolean {
+  const payload = buildBenchErrorExportJson(input), rows = payload.errors;
+  if (!rows.length) return false;
+  const base = `bench-${input.bench.name}-${input.entry.name}-${input.filter === 'all' || input.filter === 'errors' ? 'errors' : `${input.filter}-errors`}`;
+  const ok = format === 'CSV'
+    ? exportTableCsv(base, ERROR_EXPORT_CSV_HEADERS, buildBenchErrorExportCsvRows(rows), TOAST_KEY)
+    : exportTableJson(base, payload, TOAST_KEY);
   if (ok) {
     const n = rows.length, imgs = new Set(rows.map((r) => r.image_id)).size;
-    const base = `${n} ${n === 1 ? 'error' : 'errors'} across ${imgs} ${imgs === 1 ? 'image' : 'images'}`;
-    const detail = input.totalImages !== null && input.loadedImages < input.totalImages ? `${base} (${input.loadedImages} of ${input.totalImages} loaded).` : `${base}.`;
-    toast.success(`Error analysis ${format} exported`, detail, undefined, { key: TOAST_KEY });
+    const summary = `${n} ${n === 1 ? 'error' : 'errors'} across ${imgs} ${imgs === 1 ? 'image' : 'images'}`;
+    toast.success(`Error analysis ${format} exported`, input.totalImages !== null && input.loadedImages < input.totalImages ? `${summary} (${input.loadedImages} of ${input.totalImages} loaded).` : `${summary}.`, undefined, { key: TOAST_KEY });
   }
   return ok;
 }
 
 /** Downloads filtered FP / FN / localization failure cases as formula-safe RFC-4180 CSV. */
-export function exportBenchErrorsCsv(input: BenchErrorExportInput): boolean {
-  const rows = collectBenchErrorRows(input.analyzed, input.filter, input.bench.classes, input.entry.scored);
-  return rows.length > 0 && notifyExport(exportTableCsv(errorFilenameBase(input), ERROR_EXPORT_CSV_HEADERS, buildBenchErrorExportCsvRows(rows), TOAST_KEY), 'CSV', rows, input);
-}
+export const exportBenchErrorsCsv = (input: BenchErrorExportInput): boolean => runErrorExport('CSV', input);
 
 /** Downloads filtered FP / FN / localization failure cases as structured JSON. */
-export function exportBenchErrorsJson(input: BenchErrorExportInput): boolean {
-  const payload = buildBenchErrorExportJson(input);
-  return payload.errors.length > 0 && notifyExport(exportTableJson(errorFilenameBase(input), payload, TOAST_KEY), 'JSON', payload.errors, input);
-}
+export const exportBenchErrorsJson = (input: BenchErrorExportInput): boolean => runErrorExport('JSON', input);

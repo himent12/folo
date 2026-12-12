@@ -14,25 +14,15 @@ import { along, diffAsPrinted, dotOffsets } from '../charts';
 import CompareCli from './CompareCli';
 import type { Row } from './state';
 
-export interface SideBySideProps {
-  benchId?: string;
-  shown: BenchEntry[];
-  rows: Row[];
-  old: boolean[];
-  labelOf: (e: BenchEntry) => string;
-  best: (key: string, values: (number | null)[], d: number) => Set<number>;
-  makeBaseline: (eid: string) => void;
-  keyMark: (eid: string) => JSX.Element;
-  color: (eid: string) => string;
-  onCopyMarkdown?: () => void;
-  onDownloadCsv?: () => void;
-  copiedMd?: boolean;
-  exportDisabled?: boolean;
+interface SideBySideProps {
+  benchId?: string; shown: BenchEntry[]; rows: Row[]; old: boolean[]; labelOf: (e: BenchEntry) => string;
+  best: (key: string, values: (number | null)[], d: number) => Set<number>; makeBaseline: (eid: string) => void;
+  keyMark: (eid: string) => JSX.Element; color: (eid: string) => string;
+  onCopyMarkdown?: () => void; onDownloadCsv?: () => void; copiedMd?: boolean; exportDisabled?: boolean;
 }
 
 export default function SideBySide(props: SideBySideProps) {
-  const baseId = `${createUniqueId()}-base`;
-  const baselineOptions = computed(() => props.shown.map((e) => ({ value: e.id, label: props.labelOf(e) })));
+  const baseId = `${createUniqueId()}-base`, baselineOptions = computed(() => props.shown.map((e) => ({ value: e.id, label: props.labelOf(e) })));
   let tableEl: HTMLTableElement | undefined;
   const diffOf = (row: () => Row, v: () => number, i: number) =>
     props.old[i] || props.old[0] || (row().key === 'accuracy' && (!props.shown[i]?.scored || !props.shown[0]?.scored))
@@ -155,74 +145,53 @@ export default function SideBySide(props: SideBySideProps) {
 }
 
 export interface DotKey { id: string; name: string; color: string; shape: 'circle' | 'square' | 'diamond' | 'triangle'; }
-export interface DotRow { key: string; name: string; values: (number | null)[]; note?: string; graded?: (number | null)[]; truths?: number; }
-export interface DotRowsProps {
-  rows: DotRow[];
-  inline?: boolean;
-  keys: DotKey[];
-  domain: [number, number];
-  format: (v: number) => string;
-  tickFormat?: (v: number) => string;
-  label: string;
-  highlight?: string | null;
-  sub?: (key: string) => string;
+interface DotRow { key: string; name: string; values: (number | null)[]; note?: string; graded?: (number | null)[]; truths?: number; }
+interface DotRowsProps {
+  rows: DotRow[]; inline?: boolean; keys: DotKey[]; domain: [number, number];
+  format: (v: number) => string; tickFormat?: (v: number) => string; label: string; highlight?: string | null; sub?: (key: string) => string;
 }
 
 const dotShape = (k: () => DotKey) => (
   <>
     {k().shape === 'circle' ? <circle r="4.5" style:fill={k().color} />
       : k().shape === 'square' ? <rect x="-4" y="-4" width="8" height="8" style:fill={k().color} />
-      : k().shape === 'diamond' ? <path d="M0 -5.5 L5.5 0 L0 5.5 L-5.5 0 Z" style:fill={k().color} />
-      : <path d="M0 -5 L5 4.5 L-5 4.5 Z" style:fill={k().color} />}
+        : k().shape === 'diamond' ? <path d="M0 -5.5 L5.5 0 L0 5.5 L-5.5 0 Z" style:fill={k().color} />
+          : <path d="M0 -5 L5 4.5 L-5 4.5 Z" style:fill={k().color} />}
   </>
 );
+const dotGlyph = (k: () => DotKey) => <svg class="g" width="12" height="12" viewBox="-6 -6 12 12" aria-hidden="true">{dotShape(k)}</svg>;
 
 /** Aligned dot plot: one row per condition or class, one shaped mark per compared entry on a shared scale. */
 export function DotRows(props: DotRowsProps) {
-  const highlight = () => props.highlight ?? null;
-  const trackWidth = signal(0);
-  const pointed = signal<string | null>(null), spoken = signal('');
-  // Generate a single evenly spaced set for grid and labels at the available width.
+  const highlight = () => props.highlight ?? null, trackWidth = signal(0), pointed = signal<string | null>(null), spoken = signal('');
   const ticks = computed(() => capTicks(props.domain[0], props.domain[1], Math.max(2, Math.min(5, 1 + Math.floor(trackWidth.get() / 32)))));
   const pos = (v: number) => `${(along(props.domain, v) * 100).toFixed(2)}%`;
   const read = computed(() => props.rows.find((r) => r.key === pointed.get()));
   const hasCoverage = computed(() => props.rows.some((r) => !!r.graded));
   const legendHeight = signal(0);
-  let listEl: HTMLUListElement | undefined;
-  let lastPointer: [number, number] | undefined;
+  let listEl: HTMLUListElement | undefined, lastPointer: [number, number] | undefined;
 
   function inspect(e: PointerEvent, row: DotRow) {
-    if (props.inline || e.pointerType === 'touch') return;
-    if (lastPointer?.[0] === e.clientX && lastPointer[1] === e.clientY) return;
+    if (props.inline || e.pointerType === 'touch' || (lastPointer?.[0] === e.clientX && lastPointer[1] === e.clientY)) return;
     lastPointer = [e.clientX, e.clientY];
     pointed.set(row.key);
   }
-
-  function coverage(row: DotRow | undefined, i: number) {
+  const coverage = (row: DotRow | undefined, i: number) => {
     const n = row?.graded?.[i];
     return n == null ? '' : `${num(n)}${row?.truths != null && row.truths > n ? ` of ${num(row.truths)}` : ''} graded`;
-  }
-
+  };
   function readRow(row: DotRow) {
     pointed.set(row.key);
-    // Put handheld values with the chosen mark, and reveal the entire row above the fixed dock.
-    if (props.inline) queueMicrotask(() => {
-      if (pointed.peek() === row.key) listEl?.querySelector('.row.on')?.scrollIntoView?.({ block: 'nearest' });
-    });
+    if (props.inline) queueMicrotask(() => { if (pointed.peek() === row.key) listEl?.querySelector('.row.on')?.scrollIntoView?.({ block: 'nearest' }); });
     spoken.set([row.name, ...props.keys.map((k, i) => [k.name, row.values[i] == null ? 'not run' : props.format(row.values[i]!), coverage(row, i)].filter(Boolean).join(' '))].join(', '));
   }
-
   function onkeydown(e: KeyboardEvent) {
     const rows = props.rows;
     if (!rows.length) return;
     const i = rows.findIndex((r) => r.key === pointed.peek());
-    let j = i;
-    if (e.key === 'ArrowDown') j = Math.min(rows.length - 1, i + 1);
-    else if (e.key === 'ArrowUp') j = i < 0 ? 0 : Math.max(0, i - 1);
-    else if (e.key === 'Home') j = 0;
-    else if (e.key === 'End') j = rows.length - 1;
-    else if (e.key === 'Escape') { if (i >= 0) e.preventDefault(); pointed.set(null); spoken.set(''); return; }
-    else return;
+    if (e.key === 'Escape') { if (i >= 0) e.preventDefault(); pointed.set(null); spoken.set(''); return; }
+    const j = e.key === 'ArrowDown' ? Math.min(rows.length - 1, i + 1) : e.key === 'ArrowUp' ? (i < 0 ? 0 : Math.max(0, i - 1)) : e.key === 'Home' ? 0 : e.key === 'End' ? rows.length - 1 : -1;
+    if (j < 0) return;
     e.preventDefault();
     readRow(rows[j]!);
     if (!props.inline) listEl?.children[j]?.scrollIntoView?.({ block: 'nearest' });
@@ -237,14 +206,7 @@ export function DotRows(props: DotRowsProps) {
         <>
           <span class="t">{read.get()?.name}</span>
           <For each={props.keys} key={(k) => k.id}>
-            {(k, i) => (
-              <span class="rv">
-                <svg class="g" width="12" height="12" viewBox="-6 -6 12 12" aria-hidden="true">{dotShape(k)}</svg>
-                <span class="entry">{k().name}</span>
-                {read.get()?.graded ? <span class="sample">{coverage(read.get(), i())}</span> : null}
-                <span class="score">{readText(i())}</span>
-              </span>
-            )}
+            {(k, i) => <span class="rv">{dotGlyph(k)}<span class="entry">{k().name}</span>{read.get()?.graded ? <span class="sample">{coverage(read.get(), i())}</span> : null}<span class="score">{readText(i())}</span></span>}
           </For>
         </>
       ) : <span class="t">Tap or point at a row to read its values.</span>}
@@ -254,19 +216,14 @@ export function DotRows(props: DotRowsProps) {
   return (
     <div class="dots" role="group" aria-roledescription="chart" aria-label={`${props.label}. Focus and use the up and down arrow keys to read each row.`} tabindex={0} onkeydown={onkeydown} onblur={() => pointed.set(null)}>
       {props.inline ? (
-        <div class="legend" aria-hidden="true">
-          <For each={props.keys} key={(k) => k.id}>
-            {(k) => <span class="rv"><svg class="g" width="12" height="12" viewBox="-6 -6 12 12">{dotShape(k)}</svg>{k().name}</span>}
-          </For>
-        </div>
+        <div class="legend" aria-hidden="true"><For each={props.keys} key={(k) => k.id}>{(k) => <span class="rv">{dotGlyph(k)}{k().name}</span>}</For></div>
       ) : (
         <div class="readout readings" bind:offsetHeight={legendHeight} style={{ '--entries': props.keys.length }} aria-hidden="true">
           <span class="t">{read.get()?.name ?? 'Point to a row or use ↑ ↓'}</span>
           <For each={props.keys} key={(k) => k.id}>
             {(k, i) => (
               <div class="rv">
-                <svg class="g" width="12" height="12" viewBox="-6 -6 12 12">{dotShape(k)}</svg>
-                <span class="entry">{k().name}</span>
+                {dotGlyph(k)}<span class="entry">{k().name}</span>
                 <span class="num score">{read.get() ? readText(i()) : '—'}</span>
                 {hasCoverage.get() ? <span class="num sample">{coverage(read.get(), i())}</span> : null}
               </div>
@@ -282,23 +239,21 @@ export function DotRows(props: DotRowsProps) {
         <For each={props.rows} key={(r) => r.key}>
           {(r) => {
             const offset = computed(() => dotOffsets(props.domain, r().values, trackWidth.get()));
-            return <li
-              class="row" class:on={pointed.get() === r().key}
-              onpointermove={(e) => inspect(e, r())}
-              onclick={() => readRow(r())}
-            >
-              <span class="name"><span class="nm">{r().name}</span>{props.sub ? <span class="sub">{props.sub(r().key)}</span> : null}</span>
-              <span class="track" style:height={`${Math.max(28, ...offset.get().map((v) => 2 * Math.abs(v) + 16))}px`}>
-                <For each={ticks.get()} key={(t) => t}>{(t) => <span class="grid" style:left={pos(t())} />}</For>
-                <For each={order.get()} key={(o) => o.k.id}>
-                  {(o) => {
-                    const v = () => r().values[o().i] ?? null;
-                    return <>{v() !== null ? <svg class="m" class:dim={highlight() !== null && highlight() !== o().k.id} style:left={pos(v()!)} style:transform={`translateY(${offset.get()[o().i] ?? 0}px)`} width="12" height="12" viewBox="-6 -6 12 12" aria-hidden="true">{dotShape(() => o().k)}</svg> : null}</>;
-                  }}
-                </For>
-              </span>
-              {props.inline && pointed.get() === r().key ? inlineReadout() : null}
-            </li>;
+            return (
+              <li class="row" class:on={pointed.get() === r().key} onpointermove={(e) => inspect(e, r())} onclick={() => readRow(r())}>
+                <span class="name"><span class="nm">{r().name}</span>{props.sub ? <span class="sub">{props.sub(r().key)}</span> : null}</span>
+                <span class="track" style:height={`${Math.max(28, ...offset.get().map((v) => 2 * Math.abs(v) + 16))}px`}>
+                  <For each={ticks.get()} key={(t) => t}>{(t) => <span class="grid" style:left={pos(t())} />}</For>
+                  <For each={order.get()} key={(o) => o.k.id}>
+                    {(o) => {
+                      const v = () => r().values[o().i] ?? null;
+                      return <>{v() !== null ? <svg class="m" class:dim={highlight() !== null && highlight() !== o().k.id} style:left={pos(v()!)} style:transform={`translateY(${offset.get()[o().i] ?? 0}px)`} width="12" height="12" viewBox="-6 -6 12 12" aria-hidden="true">{dotShape(() => o().k)}</svg> : null}</>;
+                    }}
+                  </For>
+                </span>
+                {props.inline && pointed.get() === r().key ? inlineReadout() : null}
+              </li>
+            );
           }}
         </For>
       </ul>
@@ -335,7 +290,7 @@ css`
   .dots li.row.on { background: var(--bg-hover); }
   .dots .row.axis { min-height: 20px; }
   .dots .name { display: grid; min-width: 0; }
-  .dots .nm, .dots .t { overflow-wrap: anywhere; }
+  .dots .nm, .dots .t, .readings .entry, .dots .row .entry { overflow-wrap: anywhere; }
   .dots .sub { font-size: var(--type-sm-size); line-height: 14px; color: var(--text-tertiary); }
   .dots .scale, .dots .track { position: relative; display: block; margin: 0 8px; }
   .dots .scale { height: 16px; }
@@ -352,16 +307,14 @@ css`
   .dots .readings { display: grid; grid-template-columns: minmax(96px, 140px) repeat(var(--entries), minmax(0, 1fr)); position: sticky; top: var(--size-topbar); z-index: 2; padding-block: var(--space-2); margin-bottom: var(--space-2); border-top: none; border-bottom: 1px solid var(--line-subtle); background: var(--bg-panel); }
   .readings .t { font-weight: var(--weight-medium); }
   .readings .rv { display: grid; grid-template-columns: 12px minmax(0, 1fr); gap: 0 var(--space-1-5); align-content: start; align-self: stretch; }
-  .readings .entry { overflow-wrap: anywhere; }
   .readings .score, .readings .sample { grid-column: 2; min-height: var(--type-sm-line); }
   .readings .score { font-weight: var(--weight-semibold); font-size: var(--type-md-size); line-height: var(--type-md-line); }
-  .readings .sample { color: var(--text-secondary); }
+  .readings .sample, .dots .row .sample { color: var(--text-secondary); }
   .dots:has(.readings) li { scroll-margin-top: calc(var(--legend-h) + var(--space-2)); }
   @media (max-width: 1279px) { .cmp .dd { display: block; min-width: 0; margin-left: 0; } }
   @media (max-width: 767px) {
     .sbs-export-actions :global(.btn) { --h: 44px; padding: 0 var(--space-2); }
-    .csv-label { display: none; }
-    .scroll:has(.cmp) { display: none; }
+    .csv-label, .scroll:has(.cmp), .dots .row .readout .t { display: none; }
     .sbs-base { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3) var(--space-4); border-bottom: 1px solid var(--line-subtle); }
     .sbs-base-lbl { flex-shrink: 0; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
     .sbs-base :global(.select) { flex: 1; }
@@ -380,9 +333,7 @@ css`
     .dots li.on { padding-block: var(--space-2); }
     .dots .row .readout { display: grid; grid-column: 1 / -1; padding: 0; border-top: none; min-height: 0; }
     .dots .row .rv { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto; gap: 0 var(--space-2); }
-    .dots .row .entry { overflow-wrap: anywhere; }
-    .dots .row .sample { grid-column: 2; color: var(--text-secondary); }
+    .dots .row .sample { grid-column: 2; }
     .dots .row .score { grid-column: 3; grid-row: 1; font-weight: var(--weight-medium); }
-    .dots .row .readout .t { display: none; }
   }
 `;

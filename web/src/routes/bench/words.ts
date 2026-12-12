@@ -1,7 +1,7 @@
 // Shared wording, formatting, and reading helpers for benchmark screens (docs/BENCH.md vocabulary).
 import type {
   Bench, BenchAccuracy, BenchAxis, BenchAxisScore, BenchCalibration, BenchCalibrationBin, BenchCatalog,
-  BenchEntry, BenchGeneration, BenchLabelPoint, BenchLabels, BenchLoop, BenchLoopPhase, BenchLoopVerdict,
+  BenchEntry, BenchLabelPoint, BenchLabels, BenchLoop, BenchLoopPhase, BenchLoopVerdict,
   BenchReadiness, BenchResult, BenchSelfLabeling, BenchSource, LabelAgent, Model, RunStatus,
 } from '$lib/api/types';
 import { AXIS_NAME, isGeneratedBenchSource, TARGET_PRECISION } from '$lib/bench/rules';
@@ -12,6 +12,8 @@ import { modelLabel, tokens } from '../label/words';
 import { overlaps } from './charts';
 
 interface OwnStatus { status: RunStatus; label: string; }
+type CalibrationTone = 'close' | 'over' | 'under';
+type StepState = 'done' | 'now' | 'next';
 
 const pl = (n: number, one: string, many: string) => `${num(n)} ${n === 1 ? one : many}`;
 const joinList = (xs: readonly string[], conj: 'or' | 'and', max?: number): string => {
@@ -19,6 +21,7 @@ const joinList = (xs: readonly string[], conj: 'or' | 'and', max?: number): stri
   const shown = max && xs.length > max ? [...xs.slice(0, max), `${num(xs.length - max)} more`] : [...xs];
   return `${shown.slice(0, -1).join(', ')} ${conj} ${shown.at(-1)}`;
 };
+const orList = (names: readonly string[], max = 4) => joinList(names, 'or', max);
 
 /** Fewest decimals in [min, max] where `a` and `b` print differently. */
 export function digitsApart(a: number, b: number, min = 3, max = 7): number {
@@ -39,7 +42,6 @@ export const classesText = (n: number) => pl(n, 'class', 'classes');
 export const conditionsText = (n: number) => pl(n, 'condition', 'conditions');
 export const keptText = (r: number) => pct(r, 0);
 export const shortFingerprint = (f: string) => (f.length > 10 ? `${f.slice(0, 4)}…${f.slice(-4)}` : f);
-export const orList = (names: readonly string[], max = 4) => joinList(names, 'or', max);
 
 const SPLIT: Record<string, string> = { train: 'training split', val: 'validation split', test: 'test split' };
 export const sourceKind = (s: BenchSource) =>
@@ -57,12 +59,9 @@ export function noModelHelp(b: Pick<Bench, 'classes' | 'source' | 'source_name'>
 }
 
 const BASE_STATUS: Record<string, OwnStatus> = {
-  done: { status: 'completed', label: 'Done' },
-  queued: { status: 'queued', label: 'Queued' },
-  stopping: { status: 'stopping', label: 'Stopping' },
-  failed: { status: 'failed', label: 'Failed' },
+  done: { status: 'completed', label: 'Done' }, queued: { status: 'queued', label: 'Queued' },
+  stopping: { status: 'stopping', label: 'Stopping' }, failed: { status: 'failed', label: 'Failed' },
 };
-
 export const receiving = (e: Pick<BenchEntry, 'status'> & Partial<Pick<BenchEntry, 'contestant'>>) => e.status === 'running' && e.contestant?.kind === 'external';
 export const entryStatus = (e: Pick<BenchEntry, 'status'> & Partial<Pick<BenchEntry, 'contestant'>>): OwnStatus =>
   e.status === 'running' ? { status: 'running', label: receiving(e) ? 'Receiving' : 'Running' } : (BASE_STATUS[e.status] ?? { status: 'stopped', label: 'Stopped' });
@@ -88,7 +87,7 @@ export function loopStatus(l: Pick<BenchLoop, 'status' | 'phase'> & Partial<Pick
   return { status: 'running', label: l.phase ? PHASE[l.phase] : 'Running' };
 }
 
-export const noConfidences = (e: Pick<BenchEntry, 'contestant'>) => (e.contestant?.kind === 'external' ? 'scored without confidences' : 'no confidences');
+const noConfidences = (e: Pick<BenchEntry, 'contestant'>) => (e.contestant?.kind === 'external' ? 'scored without confidences' : 'no confidences');
 export const calibrationNone = (e: Pick<BenchEntry, 'contestant' | 'scored'>) =>
   e.scored ? 'no detection on the unchanged images reached confidence 0.1' : noConfidences(e);
 export const givesNone = (e: Pick<BenchEntry, 'contestant'>) => (e.contestant?.kind === 'external' ? 'was scored without confidences' : 'gives no confidences');
@@ -97,33 +96,27 @@ export function contestantFacts(e: Pick<BenchEntry, 'contestant' | 'scored' | 'n
   const c = e.contestant;
   if (c.kind === 'model') return { arch: c.arch, facts: [`${compact(c.params)} params`] };
   if (c.kind === 'agent') {
-    const model = modelLabel(c.model, agents?.find((x) => x.id === c.agent));
-    const name = e.name.toLowerCase();
-    return {
-      facts: ['Agent', ...(name.includes(AGENT_NAME[c.agent].toLowerCase()) ? [] : [AGENT_NAME[c.agent]]), ...(name.includes(model.toLowerCase()) ? [] : [model]), `${c.effort} effort`],
-    };
+    const model = modelLabel(c.model, agents?.find((x) => x.id === c.agent)), name = e.name.toLowerCase();
+    return { facts: ['Agent', ...(name.includes(AGENT_NAME[c.agent].toLowerCase()) ? [] : [AGENT_NAME[c.agent]]), ...(name.includes(model.toLowerCase()) ? [] : [model]), `${c.effort} effort`] };
   }
   return { facts: ['External', e.scored ? 'with confidences' : noConfidences(e)] };
 }
 
-export const STALE_FACT = 'earlier version of this benchmark';
+const STALE_FACT = 'earlier version of this benchmark', CALIBRATION_NONE = 'calibration not measured';
 export const STALE_HELP = 'Graded on an earlier version of this benchmark (its fingerprint differs: the engine that grades changed since): its numbers do not compare with the current entries. Run it again to compare.';
-export const CALIBRATION_NONE = 'calibration not measured';
 export const SPEED_HELP = 'Wall time per image over the unchanged images, run in batches with the first batch (loading the model, warming up the device) left out: a throughput on this server, not how long one image takes alone.';
 export const FINGERPRINT_HELP = 'A hash of the images, their truth, the plan and the seed. Entries compare when their fingerprints agree.';
 export const FROZEN = 'This benchmark has finished or running entries; its plan is fixed so they stay comparable.';
 export const LOOP_CAVEAT = 'A loop is as honest as its benchmark is held out: if the teacher trained on the benchmark’s images, every generation inherits that.';
 
 export function coverageFacts(
-  e: BenchEntry,
-  b: Pick<Bench, 'images' | 'classes' | 'plan'> & Partial<Pick<Bench, 'fingerprint'>>,
+  e: BenchEntry, b: Pick<Bench, 'images' | 'classes' | 'plan'> & Partial<Pick<Bench, 'fingerprint'>>,
   conditionsRun: number | undefined = e.status === 'done' ? e.conditions_run : undefined,
 ): string[] {
   const axis = (a: BenchAxis) => e.score?.axes.find((x) => x.axis === a);
-  const out: string[] = [];
+  const out: string[] = [], planned = b.plan.conditions.length;
   if (b.fingerprint && e.fingerprint && e.fingerprint !== b.fingerprint && e.status === 'done') out.push(STALE_FACT);
   if (e.images < b.images) out.push(`${num(e.images)} of ${num(b.images)} images`);
-  const planned = b.plan.conditions.length;
   if (planned && !e.conditions && !receiving(e)) out.push('unchanged only');
   else if (planned && conditionsRun !== undefined && conditionsRun < planned) out.push(`${conditionsRun} of ${planned} conditions`);
   if (!e.scored) out.push(noConfidences(e));
@@ -156,11 +149,8 @@ export function hintText(hint: string | null | undefined): string | null {
 }
 
 export function unreviewedText(unreviewed: number, labeled: number): string {
-  const which = unreviewed < labeled
-    ? `${num(unreviewed)} of its ${num(labeled)} labeled images ${unreviewed === 1 ? 'has' : 'have'} not been reviewed`
-    : labeled === 1
-      ? 'Its labeled image has not been reviewed'
-      : `None of its ${num(labeled)} labeled images has been reviewed`;
+  const which = unreviewed < labeled ? `${num(unreviewed)} of its ${num(labeled)} labeled images ${unreviewed === 1 ? 'has' : 'have'} not been reviewed`
+    : labeled === 1 ? 'Its labeled image has not been reviewed' : `None of its ${num(labeled)} labeled images has been reviewed`;
   return `${which}: ${unreviewed === 1 ? 'its' : 'their'} boxes become this benchmark's truth as the agent drew them. Review them on the job's page first, or the benchmark grades agreement with the agent.`;
 }
 
@@ -177,11 +167,9 @@ export const progressShare = (e: Pick<BenchEntry, 'progress'>) => (e.progress.to
 
 export function costFacts(e: Pick<BenchEntry, 'speed' | 'usage' | 'contestant'>): { value: string; sub: string } | null {
   if (e.speed) return { value: ms(e.speed.ms_per_image), sub: `per image · ${e.speed.device}` };
-  if (e.usage?.calls) {
-    const t = `${tokens(e.usage.input_tokens + e.usage.output_tokens)} tokens`;
-    return e.usage.cost_usd !== null ? { value: usd(e.usage.cost_usd), sub: `${num(e.usage.calls)} calls · ${t}` } : { value: t, sub: `${num(e.usage.calls)} calls` };
-  }
-  return null;
+  if (!e.usage?.calls) return null;
+  const t = `${tokens(e.usage.input_tokens + e.usage.output_tokens)} tokens`;
+  return e.usage.cost_usd !== null ? { value: usd(e.usage.cost_usd), sub: `${num(e.usage.calls)} calls · ${t}` } : { value: t, sub: `${num(e.usage.calls)} calls` };
 }
 
 // ---------- reading a result ----------
@@ -227,16 +215,13 @@ export function axisWhyNot(axis: BenchAxis, e: Pick<BenchEntry, 'conditions' | '
 export function sharesNote(axes: readonly BenchAxisScore[]): string | null {
   const left = axes.filter((a) => a.value === null);
   if (!left.length) return null;
-  const kept = axes.length - left.length;
-  const w = axes.reduce((s, a) => s + (a.value !== null ? a.weight : 0), 0);
+  const kept = axes.length - left.length, w = axes.reduce((s, a) => s + (a.value !== null ? a.weight : 0), 0);
   const n = ['no', 'one', 'two', 'three', 'four', 'five'][kept] ?? String(kept);
   return `${joinList(left.map((a) => AXIS_NAME[a.axis]), 'and')} ${left.length === 1 ? 'was' : 'were'} not measured: the other ${n} ${kept === 1 ? 'axis carries' : 'axes share'} the score, each counting its weight over ${pct(w, 0)}.`;
 }
 
 export const intervalReading = (ci: readonly [number, number], images: number) =>
   `Resampling these ${imagesText(images)} puts it between ${metric(ci[0])} and ${metric(ci[1])} (95%). Entries whose intervals overlap are not clearly different on this benchmark; more images make the interval narrower.`;
-
-export type CalibrationTone = 'close' | 'over' | 'under';
 
 export function calibrationReading(c: Pick<BenchCalibration, 'ece' | 'bins'>): { tone: CalibrationTone; sentence: string } {
   const filled = c.bins.filter((b) => b.count > 0 && b.confidence !== null && b.precision !== null);
@@ -248,12 +233,10 @@ export function calibrationReading(c: Pick<BenchCalibration, 'ece' | 'bins'>): {
   const ece = `ECE ${num(c.ece, 2)}`;
   if (c.ece < 0.03) {
     const near = meaningful.filter((b) => Math.abs(gapOf(b)) <= 0.05).sort((a, b) => b.count - a.count)[0];
-    const far = meaningful.some((b) => Math.abs(gapOf(b)) > 0.1);
     const head = near ? `Close to the diagonal (${ece}): ${says(near)}.` : `Close to the diagonal on average (${ece}).`;
-    return { tone: 'close', sentence: `${head} ${far ? 'Some of its scores are off by more: read the bins.' : 'Its confidence can be taken at its word.'}` };
+    return { tone: 'close', sentence: `${head} ${meaningful.some((b) => Math.abs(gapOf(b)) > 0.1) ? 'Some of its scores are off by more: read the bins.' : 'Its confidence can be taken at its word.'}` };
   }
-  const gap = filled.reduce((s, b) => s + b.count * gapOf(b), 0) / n;
-  const over = gap >= 0;
+  const gap = filled.reduce((s, b) => s + b.count * gapOf(b), 0) / n, over = gap >= 0;
   const pick = meaningful
     .filter((b) => (over ? gapOf(b) >= 0.02 : gapOf(b) <= -0.02))
     .reduce<BenchCalibrationBin | null>((a, b) => (!a || Math.abs(gapOf(b)) > Math.abs(gapOf(a)) ? b : a), null);
@@ -263,11 +246,9 @@ export function calibrationReading(c: Pick<BenchCalibration, 'ece' | 'bins'>): {
 
 export function selfLabelReading(
   s: Pick<BenchSelfLabeling, 'threshold' | 'precision' | 'recall' | 'mean_iou' | 'labels_per_image' | 'labels' | 'curve'>,
-  scored: boolean,
-  e?: Pick<BenchEntry, 'contestant'>,
+  scored: boolean, e?: Pick<BenchEntry, 'contestant'>,
 ): string {
-  const per = perImageText(s.labels_per_image, s.labels);
-  const iou = s.mean_iou !== null ? `, mean IoU ${num(s.mean_iou, 2)}` : '';
+  const per = perImageText(s.labels_per_image, s.labels), iou = s.mean_iou !== null ? `, mean IoU ${num(s.mean_iou, 2)}` : '';
   if (!scored) {
     const head = `It ${e ? givesNone(e) : 'gives no confidences'}, so it has one operating point: its ${labelsText(s.labels)} (${per}) ${s.labels === 1 ? 'is' : 'are'}`;
     if (s.recall > 0) return `${head} ${pct(s.precision, 0)} right and cover ${share(s.recall)} of all objects${iou}.`;
@@ -300,23 +281,17 @@ export function intervalsVerdict(items: readonly { name: string; map: number; ci
   const known = items.filter((i): i is { name: string; map: number; ci: readonly [number, number] } => !!i.ci);
   if (known.length < 2) return '';
   const [lead, ...rest] = [...known].sort((a, b) => b.map - a.map);
-  const tied = rest.filter((x) => overlaps(x.ci, lead!.ci));
-  const behind = rest.filter((x) => !tied.includes(x));
-  if (known.length === 2) {
-    return tied.length
-      ? 'The two comparable entries are not clearly different on this benchmark. Their 95% intervals overlap.'
-      : `${lead!.name} is clearly ahead of ${rest[0]!.name} on mAP50-95. Its entire 95% interval is higher.`;
-  }
+  const tied = rest.filter((x) => overlaps(x.ci, lead!.ci)), behind = rest.filter((x) => !tied.includes(x));
+  if (known.length === 2)
+    return tied.length ? 'The two comparable entries are not clearly different on this benchmark. Their 95% intervals overlap.' : `${lead!.name} is clearly ahead of ${rest[0]!.name} on mAP50-95. Its entire 95% interval is higher.`;
   const top = `${lead!.name} has the highest comparable mAP50-95.`;
   if (!behind.length) return `${top} All other comparable intervals overlap its interval, so none is clearly different.`;
   if (!tied.length) return `${top} Its 95% interval is above all other comparable intervals.`;
-  const v = (xs: readonly unknown[], one: string, many: string) => (xs.length === 1 ? one : many);
-  return `${top} ${joinList(tied.map((x) => x.name), 'and')} ${v(tied, 'overlaps', 'overlap')} its interval. ${joinList(behind.map((x) => x.name), 'and')} ${v(behind, 'is', 'are')} clearly below it.`;
+  return `${top} ${joinList(tied.map((x) => x.name), 'and')} ${tied.length === 1 ? 'overlaps' : 'overlap'} its interval. ${joinList(behind.map((x) => x.name), 'and')} ${behind.length === 1 ? 'is' : 'are'} clearly below it.`;
 }
 
 export function compareCaveats(entries: readonly BenchEntry[], b: Pick<Bench, 'images' | 'classes' | 'plan'> & Partial<Pick<Bench, 'fingerprint'>>): { id: string; text: string }[] {
-  const out: { id: string; text: string }[] = [];
-  const planned = b.plan.conditions.length;
+  const out: { id: string; text: string }[] = [], planned = b.plan.conditions.length;
   for (const e of entries)
     if (b.fingerprint && e.fingerprint && e.fingerprint !== b.fingerprint)
       out.push({ id: e.id, text: `${e.name} was graded on an earlier version of this benchmark (another fingerprint: the engine changed since): its numbers do not compare with the others’, and it is left out of “best” and the intervals’ verdict. Run it again to compare.` });
@@ -338,15 +313,13 @@ export function loopVerdictText(l: Pick<BenchLoop, 'verdict' | 'generations'>): 
   if (!l.verdict || !first?.ci95 || last?.map50_95 == null) return null;
   const edge = l.verdict === 'improved' ? first.ci95[1] : l.verdict === 'regressed' ? first.ci95[0] : null;
   const d = edge === null ? 3 : digitsApart(last.map50_95, edge);
-  const g = `generation ${last.generation} (${num(last.map50_95, d)})`;
-  const iv = `the first teacher’s 95% interval (${num(first.ci95[0], d)}–${num(first.ci95[1], d)})`;
+  const g = `generation ${last.generation} (${num(last.map50_95, d)})`, iv = `the first teacher’s 95% interval (${num(first.ci95[0], d)}–${num(first.ci95[1], d)})`;
   return l.verdict === 'improved' ? `Improved: ${g} is above ${iv}. Its own labels made a better model.` : l.verdict === 'regressed' ? `Regressed: ${g} is below ${iv}.` : `Held: ${g} is inside ${iv}: no measurable change.`;
 }
 
 export function loopPlanText(o: { generations: number; epochs: number; poolImages: number | null; teacherEntry: boolean }): string {
   const g = o.generations, entries = g + (o.teacherEntry ? 0 : 1);
-  const on = o.poolImages !== null ? ` on up to ${imagesText(o.poolImages)}` : '';
-  return `${pl(g, 'generation', 'generations')}: ${g} training ${g === 1 ? 'run' : 'runs'} of ${pl(o.epochs, 'epoch', 'epochs')}${on}, ${num(entries)} benchmark ${entries === 1 ? 'entry' : 'entries'}`;
+  return `${pl(g, 'generation', 'generations')}: ${pl(g, 'training run', 'training runs')} of ${pl(o.epochs, 'epoch', 'epochs')}${o.poolImages !== null ? ` on up to ${imagesText(o.poolImages)}` : ''}, ${pl(entries, 'benchmark entry', 'benchmark entries')}`;
 }
 
 export function teacherEligibility(m: Pick<Model, 'classes'>, b: Pick<Bench, 'classes'>): { ok: true } | { ok: false; why: string } {
@@ -359,7 +332,6 @@ export function teacherEligibility(m: Pick<Model, 'classes'>, b: Pick<Bench, 'cl
   return { ok: false, why: `Knows ${known} of these ${theirs.length} classes` };
 }
 
-export type StepState = 'done' | 'now' | 'next';
 const LOOP_STEPS: { phase: BenchLoopPhase; name: string }[] = [
   { phase: 'labeling', name: 'Teacher labels the pool' },
   { phase: 'training', name: 'Student trains' },
@@ -368,22 +340,19 @@ const LOOP_STEPS: { phase: BenchLoopPhase; name: string }[] = [
 const TEACHER_STEP: { phase: BenchLoopPhase; name: string } = { phase: 'benchmarking', name: 'Benchmark grades the teacher' };
 
 export function loopSteps(l: Pick<BenchLoop, 'status' | 'phase' | 'generations'>): { generation: number; steps: { phase: BenchLoopPhase; name: string; state: StepState }[] } | null {
-  if (l.status !== 'running' && l.status !== 'stopping') return null;
-  const g = l.generations.at(-1);
+  const g = l.status === 'running' || l.status === 'stopping' ? l.generations.at(-1) : undefined;
   if (!g) return null;
   let now = false;
   const steps = (g.generation === 0 ? [TEACHER_STEP] : LOOP_STEPS).map((st) => {
     const done = st.phase === 'labeling' ? g.labels !== null : st.phase === 'training' ? g.model_id !== null : g.map50_95 !== null;
-    const state: StepState = done ? 'done' : now ? 'next' : 'now';
-    if (!done) now = true;
+    const state: StepState = done ? 'done' : now ? 'next' : ((now = true), 'now');
     return { ...st, state };
   });
   return { generation: g.generation, steps };
 }
 
-export const THIN_LABELS = 0.1;
+const THIN_LABELS = 0.1, STARVED_RECALL = 0.1;
 export const MIN_LABELED_IMAGES = 10;
-export const STARVED_RECALL = 0.1;
 
 export function labelsLine(l: Pick<BenchLabels, 'threshold' | 'images' | 'labeled_images' | 'boxes' | 'excluded'>): { text: string; thin: boolean } {
   const left = l.excluded ? `; ${num(l.excluded)} left out as benchmark ${l.excluded === 1 ? 'image' : 'images'}` : '';
@@ -394,24 +363,15 @@ export function labelsLine(l: Pick<BenchLabels, 'threshold' | 'images' | 'labele
 }
 
 export interface LabelForecast {
-  threshold: number | null;
-  from: 'entry' | 'chosen' | 'none';
-  precision: number | null;
-  recall: number;
-  perImage: number;
-  readiness: BenchReadiness;
-  images: number | null;
-  starved: boolean;
-  stops: boolean;
+  threshold: number | null; from: 'entry' | 'chosen' | 'none'; precision: number | null; recall: number;
+  perImage: number; readiness: BenchReadiness; images: number | null; starved: boolean; stops: boolean;
 }
 
 export function labelForecast(s: Pick<BenchSelfLabeling, 'threshold' | 'readiness' | 'curve'>, entryImages: number, poolImages: number | null, chosen: number | null): LabelForecast {
-  const from: LabelForecast['from'] = chosen !== null ? 'chosen' : s.threshold !== null ? 'entry' : 'none';
-  const threshold = chosen ?? s.threshold;
+  const from: LabelForecast['from'] = chosen !== null ? 'chosen' : s.threshold !== null ? 'entry' : 'none', threshold = chosen ?? s.threshold;
   if (threshold === null) return { threshold: null, from, precision: null, recall: 0, perImage: 0, readiness: s.readiness, images: null, starved: true, stops: true };
   const p = s.curve.length ? s.curve.reduce((a, x) => (Math.abs(x.confidence - threshold) < Math.abs(a.confidence - threshold) ? x : a)) : null;
-  const recall = p?.recall ?? 0;
-  const perImage = p && entryImages > 0 ? p.labels / entryImages : 0;
+  const recall = p?.recall ?? 0, perImage = p && entryImages > 0 ? p.labels / entryImages : 0;
   const images = poolImages !== null ? Math.round(poolImages * (1 - Math.exp(-perImage))) : null;
   const stops = images !== null && images < MIN_LABELED_IMAGES;
   return { threshold, from, precision: p?.precision ?? null, recall, perImage, readiness: s.readiness, images, starved: stops || recall < STARVED_RECALL || (from !== 'chosen' && s.readiness === 'not_ready'), stops };
@@ -442,9 +402,7 @@ export const bestF1Conf = (a: Pick<BenchAccuracy, 'f1' | 'best_conf'>) => (a.f1 
 export function imagesShownText(at: number, bestConf: number | null, noneMade: boolean): string {
   if (bestConf !== null && at === bestConf) return `Its detections from confidence ${conf(at)} up (its best F1), on the unchanged images.`;
   if (at <= 0) return noneMade ? 'It made no detections on the unchanged images.' : 'Its detections at every confidence (there is no best-F1 confidence), on the unchanged images.';
-  return bestConf !== null
-    ? `Its detections from confidence ${conf(at)} up, on the unchanged images.`
-    : `Its detections from confidence ${conf(at)} up, on the unchanged images: an older FOLO graded it, and running the benchmark again shows every detection.`;
+  return `Its detections from confidence ${conf(at)} up, on the unchanged images${bestConf !== null ? '.' : ': an older FOLO graded it, and running the benchmark again shows every detection.'}`;
 }
 
 export const lowerConfidence = (threshold: number, bestConf: number | null) =>
@@ -454,9 +412,8 @@ export function roundToTotal(values: readonly (number | null)[], total: number, 
   const k = 10 ** decimals, raw = values.map((v) => (v === null ? null : v * k)), out = raw.map((v) => (v === null ? null : Math.floor(v)));
   let left = Math.round(total * k) - out.reduce<number>((s, v) => s + (v ?? 0), 0);
   for (const { i } of raw.map((v, i) => ({ i, rem: v === null ? -1 : v - Math.floor(v) })).filter((x) => x.rem >= 0).sort((a, b) => b.rem - a.rem)) {
-    if (left <= 0) break;
+    if (left-- <= 0) break;
     out[i] = out[i]! + 1;
-    left--;
   }
   return out.map((v) => (v === null ? null : v / k));
 }
@@ -466,9 +423,5 @@ export function loopErrorField(e: { code?: string; message?: string } | null | u
   const m = (e.message ?? '').toLowerCase();
   if (e.code === 'model_not_found') return hasWeights && !/teacher/.test(m) ? 'weights' : null;
   if (e.code !== 'invalid_config' && e.code !== 'invalid_body') return null;
-  if (/\bimgsz\b|image size/.test(m)) return 'imgsz';
-  if (/\bepochs?\b/.test(m)) return 'epochs';
-  if (/\bweights\b/.test(m)) return 'weights';
-  if (/\barch\b|architecture/.test(m)) return 'arch';
-  return null;
+  return /\bimgsz\b|image size/.test(m) ? 'imgsz' : /\bepochs?\b/.test(m) ? 'epochs' : /\bweights\b/.test(m) ? 'weights' : /\barch\b|architecture/.test(m) ? 'arch' : null;
 }

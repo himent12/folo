@@ -31,14 +31,14 @@ const tile = (root: ParentNode, label: string) => {
   const t = qa('.kpis .tile', root).find((x) => x.querySelector('.label')?.textContent?.startsWith(label));
   return t ? { value: textOf(t.querySelector('.value')), sub: t.querySelector('.sub')?.textContent?.trim() } : undefined;
 };
+const CHART_IDS = ['chart-map', 'chart-loss', 'chart-pr', 'chart-lr'] as const;
 
 describe('RunCharts & KPI strip', () => {
   it('renders live/completed KPIs, mosaic-off captions, history errors, zero detections, and immediate unit-fit on late first non-zero validation', async () => {
     const base = await new MockApi('normal', 0).run('run_7d1e');
     const run = { ...base, status: 'running' as const, epoch: 1, epochs: 5, step: 3, steps_per_epoch: 50, eta_s: 240, best: null };
     let { target } = showCharts(run, { steps: [makeStep(3)] });
-    expect(tile(target, 'Epoch')).toEqual({ value: '1/ 5', sub: '1%' });
-    expect(tile(target, 'Time left')).toEqual({ value: '—', sub: ETA_PENDING });
+    expect([tile(target, 'Epoch'), tile(target, 'Time left')]).toEqual([{ value: '1/ 5', sub: '1%' }, { value: '—', sub: ETA_PENDING }]);
 
     ({ target } = showCharts({ ...run, step: 50 }, { steps: [makeStep(50)] }));
     expect(tile(target, 'Time left')?.value).toBe('4m');
@@ -47,12 +47,10 @@ describe('RunCharts & KPI strip', () => {
 
     const run2 = { ...base, status: 'running' as const, epoch: 2, epochs: 5, step: 100, steps_per_epoch: 50, eta_s: 240, best: { epoch: 1, map50_95: 0.312 } };
     ({ target } = showCharts(run2, { steps: [makeStep(100)], epochs: [makeEpoch(1, 0.312), makeEpoch(2, 0.3)] }));
-    expect(tile(target, 'mAP50-95 · latest')).toEqual({ value: '0.300', sub: '▼ 0.012 vs last · best 0.312' });
-    expect(tile(target, 'Precision / Recall')?.value).toBe('0.500 / 0.400');
+    expect([tile(target, 'mAP50-95 · latest'), tile(target, 'Precision / Recall')?.value]).toEqual([{ value: '0.300', sub: '▼ 0.012 vs last · best 0.312' }, '0.500 / 0.400']);
 
     ({ target } = showCharts({ ...run2, status: 'completed', epoch: 5 }, { steps: [makeStep(250)], epochs: [1, 2, 3, 4, 5].map((n) => makeEpoch(n, n === 1 ? 0.312 : 0.3)) }));
-    expect(tile(target, 'mAP50-95 · final')?.sub).toBe('best 0.312 · ep 1');
-    expect([!!tile(target, 'Duration'), tile(target, 'Time left'), !!tile(target, 'Final throughput')]).toEqual([true, undefined, true]);
+    expect([tile(target, 'mAP50-95 · final')?.sub, !!tile(target, 'Duration'), tile(target, 'Time left'), !!tile(target, 'Final throughput')]).toEqual(['best 0.312 · ep 1', true, undefined, true]);
 
     for (const [over, epochs, cap, full] of [
       [{ status: 'running', epoch: 2, step: 60 }, [], 'Mosaic off after epoch 2', undefined],
@@ -81,9 +79,8 @@ describe('RunCharts & KPI strip', () => {
     expect([tile(target, 'mAP50-95')?.sub, tile(target, 'Precision / Recall')?.sub]).toEqual(['no detections yet', 'no detections yet']);
     expect(target.textContent).not.toMatch(/best 0\.000|conf 1\.00/);
 
-    const steps = new AppendLog<Step>(), epochs = new AppendLog<Epoch>();
+    const steps = new AppendLog<Step>(), epochs = new AppendLog<Epoch>(), version = signal(1);
     steps.push(makeStep(115)); epochs.push(makeEpoch(1, 0));
-    const version = signal(1);
     const mFit = new RunModel({ run: { ...base, status: 'running', epoch: 3, epochs: 5, step: 115, steps_per_epoch: 50, best: null }, steps, epochs, get version() { return version.get(); } });
     const fit = mFit.unitFit(() => mFit.mapSeries.get(), () => 240);
     expect(fit.get()?.domain).toEqual([0, 1]);
@@ -95,52 +92,48 @@ describe('RunCharts & KPI strip', () => {
   it('renders four charts, toggles LR/Throughput, applies end marks, syncs crosshairs, and handles loss log fallback', async () => {
     const base = await new MockApi('normal', 0).run('run_7d1e');
     const evalOn: EvalSource = { datasetId: base.config.dataset_id, datasetName: 'shapes', split: 'val', fallback: null };
-    let { target } = showCharts({ ...base, status: 'completed', epoch: 2, best: { epoch: 1, map50_95: 0.3 } }, { steps: [makeStep(50), makeStep(100)], epochs: [makeEpoch(1), makeEpoch(2)], evalOn });
+    const { target } = showCharts({ ...base, status: 'completed', epoch: 2, best: { epoch: 1, map50_95: 0.3 } }, { steps: [makeStep(50), makeStep(100)], epochs: [makeEpoch(1), makeEpoch(2)], evalOn });
     const title = (t: Element) => t.textContent!.replace(t.querySelector('.meta')?.textContent ?? '', '').trim();
-    expect(qa('.run-chart .title', target).map(title)).toEqual(['Validation mAP', 'Training loss', 'Precision / Recall', 'Learning rate']);
-    expect(target.querySelector('[role=tablist], select[aria-label="Metric to chart"]')).toBeNull();
     const legend = (id: string) => qa(`#${id} .legend li .name`, target).map(textOf);
-    expect(legend('chart-map')).toEqual(['mAP50-95', 'mAP50', 'best']);
-    expect(legend('chart-pr')).toEqual(['precision', 'recall']);
+    expect([qa('.run-chart .title', target).map(title), target.querySelector('[role=tablist], select[aria-label="Metric to chart"]'), legend('chart-map'), legend('chart-pr')]).toEqual([
+      ['Validation mAP', 'Training loss', 'Precision / Recall', 'Learning rate'], null, ['mAP50-95', 'mAP50', 'best'], ['precision', 'recall'],
+    ]);
 
     const steps300 = Array.from({ length: 300 }, (_, i) => makeStep(i + 1, 50, { imgs_per_s: i < 100 ? 20 : 40 }));
     const rIps = showCharts({ ...base, status: 'completed', epochs: 6, epoch: 6, step: 300 }, { steps: steps300, epochs: [makeEpoch(1), makeEpoch(2)] });
     const chartLr = () => rIps.target.querySelector('#chart-lr')!;
     expect(chartLr().querySelector('.title')!.firstChild?.textContent?.trim()).toBe('Learning rate');
     findControl(chartLr(), 'Throughput').click(); flushSync();
-    expect([rIps.model.lrView.get(), chartLr().querySelector('.title')!.firstChild?.textContent?.trim(), qa('.legend li .name', chartLr()).map(textOf)]).toEqual(['ips', 'Throughput', ['img/s']]);
-    expect([rIps.model.ipsSeries.get()[0]!.points[0]!.y, rIps.model.ipsSeries.get()[0]!.points.length, rIps.model.ips.get().n]).toEqual([20, 300, 120]);
+    expect([rIps.model.lrView.get(), chartLr().querySelector('.title')!.firstChild?.textContent?.trim(), qa('.legend li .name', chartLr()).map(textOf), rIps.model.ipsSeries.get()[0]!.points[0]!.y, rIps.model.ipsSeries.get()[0]!.points.length, rIps.model.ips.get().n]).toEqual([
+      'ips', 'Throughput', ['img/s'], 20, 300, 120,
+    ]);
 
     const steps130 = Array.from({ length: 130 }, (_, i) => makeStep(i + 1));
-    expect(showCharts({ ...base, status: 'failed', epochs: 5, epoch: 2, step: 130, steps_per_epoch: 50 }, { steps: steps130, epochs: [makeEpoch(1), makeEpoch(2)] }).model.failEvent.get()).toEqual({ x: 2.6, label: 'failed during epoch 3' });
-    for (const status of ['completed', 'stopped', 'running'] as const) {
-      expect(showCharts({ ...base, status, epochs: 5, epoch: 2, step: 130, steps_per_epoch: 50 }, { steps: steps130, epochs: [makeEpoch(1), makeEpoch(2)] }).model.failEvent.get()).toBeUndefined();
+    for (const [status, expected] of [['failed', { x: 2.6, label: 'failed during epoch 3' }], ['completed', undefined], ['stopped', undefined], ['running', undefined]] as const) {
+      expect(showCharts({ ...base, status, epochs: 5, epoch: 2, step: 130, steps_per_epoch: 50 }, { steps: steps130, epochs: [makeEpoch(1), makeEpoch(2)] }).model.failEvent.get()).toEqual(expected);
     }
 
     for (const n of [1201, 1202, 1999]) {
       const steps = Array.from({ length: n }, (_, i) => makeStep(i + 1, 100, { lr: 1e-3 * (1 - i / n), imgs_per_s: 30 + (i % 7) }));
       const { model } = showCharts({ ...base, status: 'completed', epochs: 20, epoch: 20, step: n, steps_per_epoch: 100 }, { steps, epochs: [makeEpoch(1), makeEpoch(2)] });
       const last = steps.at(-1)!, lr = model.lrSeries.get()[0]!.points;
-      expect(lr.at(-1)).toEqual({ x: last.step / 100, y: last.lr });
-      expect(lr.length).toBeLessThanOrEqual(1201);
-      expect([model.ipsSeries.get()[0]!.points.at(-1)!.x, model.ipsSeries.get()[0]!.points.length]).toEqual([last.step / 100, n]);
+      expect([lr.at(-1), lr.length <= 1201, model.ipsSeries.get()[0]!.points.at(-1)!.x, model.ipsSeries.get()[0]!.points.length]).toEqual([{ x: last.step / 100, y: last.lr }, true, last.step / 100, n]);
     }
 
     const first = (m: RunModel) => [m.mapSeries.get()[0]!, m.prSeries.get()[0]!, m.lossSeries.get().find((s) => s.id === 'total')!, m.lrSeries.get()[0]!, m.ipsSeries.get()[0]!];
     const rest = (m: RunModel) => [m.mapSeries.get()[1]!, m.prSeries.get()[1]!, ...m.lossSeries.get().filter((s) => s.id !== 'total' && !s.ghost)];
     const data = { steps: [makeStep(50), makeStep(100)], epochs: [makeEpoch(1), makeEpoch(2)] };
-    const liveM = showCharts({ ...base, status: 'running' }, data).model;
-    expect(first(liveM).map((s) => s.end)).toEqual(['live', 'live', 'live', 'live', 'live']);
-    expect(rest(liveM).map((s) => s.end)).toEqual([undefined, undefined, undefined, undefined, undefined]);
-    for (const status of ['stopped', 'failed'] as const) {
-      const ended = showCharts({ ...base, status }, data).model;
-      expect(first(ended).map((s) => s.end)).toEqual([status, status, status, status, status]);
-      expect(rest(ended).map((s) => s.end)).toEqual([status, status, status, status, status]);
-      expect(ended.lossSeries.get().find((s) => s.ghost)!.end).toBeUndefined();
+    for (const [over, fEnd, rEnd, checkGhost] of [
+      [{ status: 'running' as const }, 'live', undefined, false],
+      [{ status: 'stopped' as const }, 'stopped', 'stopped', true],
+      [{ status: 'failed' as const }, 'failed', 'failed', true],
+      [{ status: 'completed' as const, epoch: 2, best: { epoch: 1, map50_95: 0.3 } }, undefined, undefined, false],
+    ] as const) {
+      const m = showCharts({ ...base, ...over }, data).model;
+      expect(first(m).map((s) => s.end)).toEqual(Array(5).fill(fEnd));
+      expect(rest(m).map((s) => s.end)).toEqual(Array(5).fill(rEnd));
+      if (checkGhost) expect(m.lossSeries.get().find((s) => s.ghost)!.end).toBeUndefined();
     }
-    const doneM = showCharts({ ...base, status: 'completed', epoch: 2, best: { epoch: 1, map50_95: 0.3 } }, data).model;
-    expect(first(doneM).map((s) => s.end)).toEqual([undefined, undefined, undefined, undefined, undefined]);
-    expect(rest(doneM).map((s) => s.end)).toEqual([undefined, undefined, undefined, undefined, undefined]);
 
     await withClientWidth(600, async () => {
       const { target: tX } = showCharts(
@@ -149,38 +142,43 @@ describe('RunCharts & KPI strip', () => {
       );
       const svg = tX.querySelector<SVGSVGElement>('#chart-map svg[aria-roledescription=chart]')!;
       svg.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true })); flushSync(); await tick();
-      for (const id of ['chart-map', 'chart-loss', 'chart-pr', 'chart-lr']) {
+      for (const id of CHART_IDS) {
         expect(tX.querySelector(`#${id} line.cursor`), id).not.toBeNull();
         expect(tX.querySelector(`#${id} .legend`)?.textContent, id).toContain('Epoch 1');
       }
       svg.dispatchEvent(new FocusEvent('blur')); flushSync(); await tick();
-      for (const id of ['chart-map', 'chart-loss', 'chart-pr', 'chart-lr']) expect(tX.querySelector(`#${id} line.cursor`), id).toBeNull();
+      for (const id of CHART_IDS) expect(tX.querySelector(`#${id} line.cursor`), id).toBeNull();
 
-      const doneRun = { ...base, status: 'completed' as const, epoch: 2, epochs: 2, step: 100, steps_per_epoch: 50 };
-      const epochs = [makeEpoch(1), makeEpoch(2)];
+      const doneRun = { ...base, status: 'completed' as const, epoch: 2, epochs: 2, step: 100, steps_per_epoch: 50 }, epochs = [makeEpoch(1), makeEpoch(2)];
       const f1 = showCharts(doneRun, { steps: [makeStep(50), makeStep(100)], epochs });
       f1.model.smoothing.set('0'); f1.model.scale.set('lin'); flushSync();
-      expect([prefs.lossSmoothing, prefs.lossScale]).toEqual(['0', 'lin']);
       const f2 = showCharts(doneRun, { steps: [makeStep(50), makeStep(100)], epochs });
-      expect([f2.model.smoothing.get(), f2.model.scale.get()]).toEqual(['0', 'lin']);
+      expect([prefs.lossSmoothing, prefs.lossScale, f2.model.smoothing.get(), f2.model.scale.get()]).toEqual(['0', 'lin', '0', 'lin']);
 
-      prefs.lossScale = 'log';
-      const zero = showCharts(doneRun, { steps: [makeStep(50, 50, { loss: { box: 0, cls: 0, dfl: 0, total: 0 } }), makeStep(100, 50, { loss: { box: -0.2, cls: 0, dfl: 0, total: -0.2 } })], epochs });
-      expect([zero.model.lossLogStatus.get().fallbackLinear, zero.model.lossFit(() => 266).get()?.log]).toEqual([true, false]);
-      expect(zero.target.querySelector('#chart-loss .trigger')?.textContent).toContain('Raw · Linear');
-      expect(zero.target.querySelector('#chart-loss .meta')?.textContent).toContain('values ≤ 0');
-
-      const mixed = showCharts(doneRun, { steps: [makeStep(50, 50, { loss: { box: 0.5, cls: 1, dfl: 1, total: 2.5 } }), makeStep(100, 50, { loss: { box: 0, cls: 0.8, dfl: 0.7, total: 1.5 } })], epochs });
-      expect([mixed.model.lossLogStatus.get().skippedNonPositive, mixed.model.lossFit(() => 266).get()?.log]).toEqual([true, true]);
-      expect(mixed.target.querySelector('#chart-loss .meta')?.textContent).toContain('≤ 0 omitted');
-      const lossSvg = mixed.target.querySelector('#chart-loss svg[aria-roledescription=chart]')!;
-      expect(lossSvg.innerHTML).not.toContain('NaN');
-      expect(qa('.end-label', lossSvg).map(textOf).sort()).toEqual(['cls', 'dfl', 'total']);
-
-      prefs.lossSmoothing = '0.98'; prefs.lossScale = 'log';
-      const ghostOnly = showCharts(doneRun, { steps: [makeStep(50, 50, { loss: { box: -10, cls: 0, dfl: 0, total: -10 } }), makeStep(100, 50, { loss: { box: 0, cls: 0, dfl: 0, total: 1 } })], epochs });
-      expect([ghostOnly.model.lossLogStatus.get().fallbackLinear, ghostOnly.model.lossFit(() => 266).get()?.log]).toEqual([true, false]);
-      expect(ghostOnly.target.querySelector('#chart-loss .trigger')?.textContent).toContain('EMA 0.98 · Linear');
+      for (const [sm, steps, check] of [
+        ['0', [makeStep(50, 50, { loss: { box: 0, cls: 0, dfl: 0, total: 0 } }), makeStep(100, 50, { loss: { box: -0.2, cls: 0, dfl: 0, total: -0.2 } })],
+          (r: ReturnType<typeof showCharts>) => {
+            expect([r.model.lossLogStatus.get().fallbackLinear, r.model.lossFit(() => 266).get()?.log]).toEqual([true, false]);
+            expect(r.target.querySelector('#chart-loss .trigger')?.textContent).toContain('Raw · Linear');
+            expect(r.target.querySelector('#chart-loss .meta')?.textContent).toContain('values ≤ 0');
+          }],
+        ['0', [makeStep(50, 50, { loss: { box: 0.5, cls: 1, dfl: 1, total: 2.5 } }), makeStep(100, 50, { loss: { box: 0, cls: 0.8, dfl: 0.7, total: 1.5 } })],
+          (r: ReturnType<typeof showCharts>) => {
+            expect([r.model.lossLogStatus.get().skippedNonPositive, r.model.lossFit(() => 266).get()?.log]).toEqual([true, true]);
+            expect(r.target.querySelector('#chart-loss .meta')?.textContent).toContain('≤ 0 omitted');
+            const lossSvg = r.target.querySelector('#chart-loss svg[aria-roledescription=chart]')!;
+            expect(lossSvg.innerHTML).not.toContain('NaN');
+            expect(qa('.end-label', lossSvg).map(textOf).sort()).toEqual(['cls', 'dfl', 'total']);
+          }],
+        ['0.98', [makeStep(50, 50, { loss: { box: -10, cls: 0, dfl: 0, total: -10 } }), makeStep(100, 50, { loss: { box: 0, cls: 0, dfl: 0, total: 1 } })],
+          (r: ReturnType<typeof showCharts>) => {
+            expect([r.model.lossLogStatus.get().fallbackLinear, r.model.lossFit(() => 266).get()?.log]).toEqual([true, false]);
+            expect(r.target.querySelector('#chart-loss .trigger')?.textContent).toContain('EMA 0.98 · Linear');
+          }],
+      ] as const) {
+        prefs.lossSmoothing = sm; prefs.lossScale = 'log';
+        check(showCharts(doneRun, { steps: [...steps], epochs }));
+      }
     });
   });
 });
@@ -190,42 +188,33 @@ describe('SampleInspector, imageFileName & Samples rewind', () => {
     const api = setupHub('normal');
     const done = (await api.runs()).find((r) => r.status === 'completed' && r.config.dataset_id === 'ds_shapes')!;
     const { samples, epoch } = await api.runSamples(done.id);
-    const files = await Promise.all(
-      samples.slice(0, 2).map(async (s) => (await api.datasetImages('ds_shapes', { offset: Number(s.image_id.replace(/^\D+/, '')), limit: 1 })).images[0]!.file.split('/').pop()),
-    );
+    const files = await Promise.all(samples.slice(0, 2).map(async (s) => (await api.datasetImages('ds_shapes', { offset: Number(s.image_id.replace(/^\D+/, '')), limit: 1 })).images[0]!.file.split('/').pop()));
     const index = signal<number | null>(0);
     mountRunView(() => <SampleInspector samples={samples} index={index.get()} onindex={(i) => index.set(i)} epoch={epoch} classes={['circle', 'square', 'triangle']} preds={(s) => s.pred} truth={(s) => s.truth} describe={() => ''} />);
     const title = () => document.querySelector('dialog h2')?.textContent;
+    const key = (k: string) => (window.dispatchEvent(new KeyboardEvent('keydown', { key: k })), flushSync());
     await until(() => title() === `${files[0]} · epoch ${epoch}`, 'first file title');
     expect(findControl(document, 'Previous', 'dialog footer button').disabled).toBe(true);
     findControl(document, 'Next', 'dialog footer button').click(); flushSync();
     expect(index.get()).toBe(1);
     await until(() => title() === `${files[1]} · epoch ${epoch}`, 'second file title');
 
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' })); flushSync();
-    expect(index.get()).toBe(0);
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }));
-    expect(index.get()).toBe(0);
+    key('ArrowLeft'); expect(index.get()).toBe(0);
+    key('ArrowLeft'); expect(index.get()).toBe(0);
     expect(document.querySelector('dialog footer .pos')!.getAttribute('aria-live')).toBe('polite');
 
-    const topDialog = document.createElement('dialog');
-    topDialog.open = true;
+    const topDialog = Object.assign(document.createElement('dialog'), { open: true });
     document.body.appendChild(topDialog);
-    try {
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' })); flushSync();
-      expect(index.get()).toBe(0);
-    } finally { topDialog.remove(); }
+    try { key('ArrowRight'); expect(index.get()).toBe(0); } finally { topDialog.remove(); }
 
     resetSubcase();
-    const a = new MockApi('normal', 0), b = new MockApi('normal', 0), c = new MockApi('normal', 0);
+    const [a, b, c] = [0, 0, 0].map(() => new MockApi('normal', 0)) as [MockApi, MockApi, MockApi];
     const ask = (m: MockApi, file: string) => vi.spyOn(m, 'datasetImages').mockResolvedValue({ total: 1, images: [{ id: 'img_3', file, split: 'val', width: 64, height: 64, boxes: [] }] });
     const fromA = ask(a, 'D:/a/one.jpg'), fromB = ask(b, 'E:/b/other.jpg'), spyC = vi.spyOn(c, 'datasetImages');
     hub.api = a;
-    expect(await imageFileName('ds_x', 'img_3')).toBe('one.jpg');
-    expect(await imageFileName('ds_x', 'img_3')).toBe('one.jpg');
+    expect([await imageFileName('ds_x', 'img_3'), await imageFileName('ds_x', 'img_3')]).toEqual(['one.jpg', 'one.jpg']);
     hub.api = b;
-    expect(await imageFileName('ds_x', 'img_3')).toBe('other.jpg');
-    expect([fromA.mock.calls.length, fromB.mock.calls.length]).toEqual([1, 1]);
+    expect([await imageFileName('ds_x', 'img_3'), fromA.mock.calls.length, fromB.mock.calls.length]).toEqual(['other.jpg', 1, 1]);
     hub.api = c;
     expect(await imageFileName('ds_x', 'no_digits')).toBeNull();
     expect(spyC).not.toHaveBeenCalled();

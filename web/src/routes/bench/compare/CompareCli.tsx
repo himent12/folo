@@ -11,7 +11,7 @@ import Segmented from '$lib/ui/Segmented';
 import Select from '$lib/ui/Select';
 import { buildBenchCompareCli, type BenchCompareCliFormat } from './cli';
 
-export interface CompareCliProps { benchId: string; shown: readonly BenchEntry[]; old: readonly boolean[]; labelOf: (e: BenchEntry) => string; }
+interface CompareCliProps { benchId: string; shown: readonly BenchEntry[]; old: readonly boolean[]; labelOf: (e: BenchEntry) => string; }
 
 const FORMATS: { value: BenchCompareCliFormat; label: string }[] = [
   { value: 'table', label: 'Table' }, { value: 'markdown', label: 'Markdown' }, { value: 'csv', label: 'CSV' },
@@ -20,9 +20,8 @@ const FORMATS: { value: BenchCompareCliFormat; label: string }[] = [
 export default function CompareCli(props: CompareCliProps) {
   const uid = createUniqueId(), open = signal(false), format = signal<BenchCompareCliFormat>('table');
   const failOnRegression = signal(true), minDelta = signal(''), pickedCandidate = signal('');
+  const baseline = computed(() => props.shown[0]), candidates = computed(() => props.shown.slice(1));
 
-  const baseline = computed(() => props.shown[0]);
-  const candidates = computed(() => props.shown.slice(1));
   effect(() => {
     const list = candidates.get();
     if (list.length && !list.some((e) => e.id === untrack(() => pickedCandidate.get()))) pickedCandidate.set(list[0]!.id);
@@ -66,14 +65,14 @@ export default function CompareCli(props: CompareCliProps) {
             )}
             <div class="cmp-cli-gate">
               <label class="cmp-cli-check">
-                <input type="checkbox" data-compare-cli-fail checked={failOnRegression.get()} onchange={(e) => failOnRegression.set((e.currentTarget as HTMLInputElement).checked)} />
+                <input type="checkbox" data-compare-cli-fail bind:checked={failOnRegression} />
                 <span class="cbox" aria-hidden="true"><Check size={11} strokeWidth={2.5} /></span>
                 <span>Fail on regression (<span class="mono">--fail-on-regression</span>)</span>
               </label>
               {failOnRegression.get() ? (
                 <div class="cmp-cli-delta">
                   <label class="cmp-cli-lbl" for={`${uid}-min-delta`}>Min delta (pts)</label>
-                  <input id={`${uid}-min-delta`} type="text" inputmode="decimal" class="delta-in num" class:invalid={!!cli.get()!.minDeltaError} placeholder="0.0" aria-invalid={cli.get()!.minDeltaError ? 'true' : undefined} aria-describedby={cli.get()!.minDeltaError ? `${uid}-min-delta-err` : undefined} data-compare-cli-min-delta value={minDelta.get()} oninput={(e) => minDelta.set((e.currentTarget as HTMLInputElement).value)} />
+                  <input id={`${uid}-min-delta`} type="text" inputmode="decimal" class="delta-in num" class:invalid={!!cli.get()!.minDeltaError} placeholder="0.0" aria-invalid={cli.get()!.minDeltaError ? 'true' : undefined} aria-describedby={cli.get()!.minDeltaError ? `${uid}-min-delta-err` : undefined} data-compare-cli-min-delta bind:value={minDelta} />
                 </div>
               ) : null}
             </div>
@@ -100,10 +99,10 @@ css`
   .cmp-cli-meta { margin-left: auto; font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .cmp-cli-body { display: grid; gap: var(--space-3); padding-top: var(--space-1); min-width: 0; }
   .cmp-cli-head, .cmp-cli-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-3); }
-  .cmp-cli-shell, .cmp-cli-pair, .cmp-cli-note { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
+  .cmp-cli-shell, .cmp-cli-pair, .cmp-cli-note, .cmp-cli-lbl, .cmp-cli-err { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
+  .cmp-cli-lbl, .cmp-cli-note .mono, .cmp-cli-check .mono { color: var(--text-secondary); }
   .pair-name { color: var(--text-secondary); font-weight: var(--weight-medium); }
   .cmp-cli-field, .cmp-cli-delta { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
-  .cmp-cli-lbl { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .cmp-cli-gate { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
   .cmp-cli-check { position: relative; display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); cursor: pointer; width: fit-content; }
   .cmp-cli-check input { position: absolute; opacity: 0; width: 1px; height: 1px; }
@@ -113,8 +112,7 @@ css`
   .delta-in { width: 80px; height: var(--control-sm); padding: 0 var(--space-2); border-radius: var(--radius-sm); border: 1px solid var(--line-control); background: var(--bg-inset); color: var(--text-primary); font-size: var(--type-sm-size); font-family: var(--font-mono); }
   .delta-in:focus-visible { outline: var(--size-focus-ring) solid var(--focus); outline-offset: 1px; }
   .delta-in.invalid { border-color: var(--danger-solid); }
-  .cmp-cli-err { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--danger-text); }
-  .cmp-cli-note .mono, .cmp-cli-check .mono { color: var(--text-secondary); }
+  .cmp-cli-err { color: var(--danger-text); }
   @media (pointer: coarse) {
     .cmp-cli-toggle, .cmp-cli-check { min-height: 44px; }
     .delta-in { height: 44px; font-size: var(--type-lg-size); }

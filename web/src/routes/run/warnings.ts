@@ -7,18 +7,14 @@ const SCHEDULE = [/^this run takes only \d+ optimizer steps?\b/, /^warmup takes 
 const SHORT = /^this run takes only (\d+) optimizer steps? \((\d+) epochs? × (\d+):/;
 const WARMUP = /^warmup takes (\d+) of the run's (\d+) optimizer steps?\b/;
 const ROUND_EPOCHS = [10, 20, 30, 50, 100, 150, 200, 300, 500, 1000, 2000, 5000, 10000];
+const SHORT_RUN_STEPS = 200;
 
-export const SHORT_RUN_STEPS = 200;
 export const LEARNED_MAP = 0.2;
 
 const isScheduleWarn = (l: LogLine) => l.level === 'warn' && SCHEDULE.some((re) => re.test(l.message));
 
 /** Deduplicated schedule warnings from `logs`, in order. */
-export function scheduleWarnings(logs: readonly LogLine[]): string[] {
-  const out: string[] = [];
-  for (const l of logs) if (isScheduleWarn(l) && !out.includes(l.message)) out.push(l.message);
-  return out;
-}
+export const scheduleWarnings = (logs: readonly LogLine[]): string[] => [...new Set(logs.filter(isScheduleWarn).map((l) => l.message))];
 
 /** Minimum epochs that clear the short-run warning (`ceil(200 / spe)` or message fallback), or null. */
 export function minimumEpochs(warnings: readonly string[]): number | null {
@@ -52,14 +48,15 @@ export function shortCause(warnings: readonly string[]): string {
 
 /** Rewrites an engine warning in plain sentences without config key jargon. */
 export function plain(message: string, learned = false): string {
-  const text = (learned ? message.replace(/\bto learn anything, so expect an mAP near 0\b/, 'before it stops improving') : message)
-    .replace(/\b1 optimizer steps\b/g, '1 optimizer step')
-    .replace(/\(\d+ epochs? × (\d+): /, (_, spe: string) => `(${spe} per epoch: `)
-    .replace(/\bthe learning rate reaches lr0\b/g, 'the learning rate reaches its initial value')
-    .replace(/\blr0\b/g, 'the initial learning rate')
-    .replace(/\blower warmup_epochs \(now ([\d.]+)\)/g, (_, n: string) => `shorten the warmup (now ${n} ${n === '1' ? 'epoch' : 'epochs'})`)
-    .replace(/\bwarmup_epochs\b/g, 'the warmup');
-  return sentences(text);
+  return sentences(
+    (learned ? message.replace(/\bto learn anything, so expect an mAP near 0\b/, 'before it stops improving') : message)
+      .replace(/\b1 optimizer steps\b/g, '1 optimizer step')
+      .replace(/\(\d+ epochs? × (\d+): /, (_, spe: string) => `(${spe} per epoch: `)
+      .replace(/\bthe learning rate reaches lr0\b/g, 'the learning rate reaches its initial value')
+      .replace(/\blr0\b/g, 'the initial learning rate')
+      .replace(/\blower warmup_epochs \(now ([\d.]+)\)/g, (_, n: string) => `shorten the warmup (now ${n} ${n === '1' ? 'epoch' : 'epochs'})`)
+      .replace(/\bwarmup_epochs\b/g, 'the warmup'),
+  );
 }
 
 /** Formats semicolon-separated engine clauses as capitalised sentences. */
@@ -81,19 +78,14 @@ export class WarningsLog {
     const r = log.read(this.#cursor);
     this.#cursor = r.cursor;
     let changed = false;
-    if (r.reset) {
-      changed = this.#kept.length > 0;
-      this.#kept = [];
-    } else if (r.dropped) {
+    if (r.reset) (changed = this.#kept.length > 0, this.#kept = []);
+    else if (r.dropped) {
       let n = 0;
       while (n < this.#kept.length && this.#kept[n]!.at < r.cursor.start) n++;
-      if (n) (this.#kept.splice(0, n), (changed = true));
+      if (n) (this.#kept.splice(0, n), changed = true);
     }
     let at = r.cursor.end - r.added.length;
-    for (const line of r.added) {
-      if (isScheduleWarn(line)) (this.#kept.push({ line, at }), (changed = true));
-      at++;
-    }
+    for (const line of r.added) (isScheduleWarn(line) && (this.#kept.push({ line, at }), changed = true), at++);
     if (changed) {
       const next = scheduleWarnings(this.#kept.map((k) => k.line));
       if (next.length !== this.#out.length || next.some((w, i) => w !== this.#out[i])) this.#out = next;

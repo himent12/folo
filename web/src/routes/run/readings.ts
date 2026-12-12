@@ -9,27 +9,22 @@ const PLAIN: Record<string, string> = { '⁻': '−', '⁰': '0', '¹': '1', '²
 export function mosaicOffText(
   n: number, epochs: number, epoch: number, live: boolean, early = false, ended: 'stopped' | 'failed' | null = null, trained = epoch,
 ): { cap: string; full: string } {
-  const from = epochs - n;
-  const last = `${n} ${n === 1 ? 'epoch' : 'epochs'}`;
+  const from = epochs - n, last = `${n} ${n === 1 ? 'epoch' : 'epochs'}`, offFrom = `Mosaic off from epoch ${from + 1}`;
   if (early) {
     return epoch <= from
       ? { cap: 'Stopped early, before mosaic off', full: `Stopped early at epoch ${epoch}: mosaic was to be off after epoch ${from}` }
-      : { cap: `Mosaic off from epoch ${from + 1}`, full: `Mosaic off from epoch ${from + 1} until the early stop at epoch ${epoch}` };
+      : { cap: offFrom, full: `${offFrom} until the early stop at epoch ${epoch}` };
   }
   if (ended && !live && epoch < epochs) {
-    const how = ended === 'failed' ? 'Failed' : 'Stopped';
-    if (epoch <= from && trained > from + 1e-9) {
-      const into = Math.ceil(trained - 1e-9);
-      return { cap: `Mosaic off from epoch ${from + 1}`, full: `Mosaic off from epoch ${from + 1} until the run ${ended} part-way through epoch ${into}` };
+    if (epoch <= from && trained > from + 1e-9) return { cap: offFrom, full: `${offFrom} until the run ${ended} part-way through epoch ${Math.ceil(trained - 1e-9)}` };
+    if (epoch <= from) {
+      const how = ended === 'failed' ? 'Failed' : 'Stopped';
+      return { cap: `${how} before mosaic off`, full: `${how} after ${epoch} finished ${epoch === 1 ? 'epoch' : 'epochs'}: mosaic was to be off after epoch ${from}` };
     }
-    if (epoch <= from) return { cap: `${how} before mosaic off`, full: `${how} after ${epoch} finished ${epoch === 1 ? 'epoch' : 'epochs'}: mosaic was to be off after epoch ${from}` };
-    return { cap: `Mosaic off from epoch ${from + 1}`, full: `Mosaic off from epoch ${from + 1} until the run ${ended} after epoch ${epoch}` };
+    return { cap: offFrom, full: `${offFrom} until the run ${ended} after epoch ${epoch}` };
   }
   if (epoch < from) return { cap: `Mosaic off after epoch ${from}`, full: `Mosaic off after epoch ${from}: the last ${last} train without mosaic` };
-  if (live) {
-    const final = n === 1 ? 'final epoch' : `final ${n} epochs`;
-    return { cap: `Mosaic off · ${final}`, full: `Mosaic off now: the ${final} train without mosaic` };
-  }
+  if (live) { const final = n === 1 ? 'final epoch' : `final ${n} epochs`; return { cap: `Mosaic off · ${final}`, full: `Mosaic off now: the ${final} train without mosaic` }; }
   return { cap: `Last ${last}: mosaic off`, full: `Last ${last}: mosaic off` };
 }
 
@@ -65,8 +60,7 @@ export function scoreDelta(now: number, prev: number): string {
 
 /** Epoch in which a run failed, or null before step 1. */
 export function failedEpoch(run: Pick<Run, 'epoch' | 'step' | 'steps_per_epoch'>): number | null {
-  const fromSteps = run.steps_per_epoch > 0 && run.step > 0 ? Math.ceil(run.step / run.steps_per_epoch) : 0;
-  const e = Math.max(run.epoch, fromSteps);
+  const e = Math.max(run.epoch, run.steps_per_epoch > 0 && run.step > 0 ? Math.ceil(run.step / run.steps_per_epoch) : 0);
   return e > 0 ? e : null;
 }
 
@@ -97,9 +91,7 @@ export function failureSummary(code: string | undefined, dataset: string, traine
 export function goneEvalOn(name: string | null, logs: readonly LogLine[]): EvalSource {
   const onTrain = logs.some((l) => l.level === 'warn' && l.message.startsWith('the dataset has no validation images'));
   return {
-    datasetId: null,
-    datasetName: name,
-    split: onTrain ? 'train' : 'val',
+    datasetId: null, datasetName: name, split: onTrain ? 'train' : 'val',
     fallback: onTrain ? { requested: 'val', reason: 'empty_split', message: `${name ?? 'the dataset'} has no validation images` } : null,
   };
 }

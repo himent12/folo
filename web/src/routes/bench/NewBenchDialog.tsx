@@ -32,8 +32,10 @@ const FIX: Record<string, string> = {
   genImages: 'Fix the scene count first', genClasses: 'Fix the classes first', genSeed: 'Fix the seed first',
 };
 const GEN_SIZES = ['320', '480', '640', '1024'] as const;
+const GEN_SIZE_OPTIONS = GEN_SIZES.map((s) => ({ value: s, label: s }));
 type GenSize = (typeof GEN_SIZES)[number];
 const SPLIT_LABELS: Record<Split, [string, string]> = { val: ['Validation', 'validation'], test: ['Test', 'test'], train: ['Training', 'training'] };
+const RANGE_MSG = `A whole number from 1 to ${num(IMAGES_MAX)}.`;
 
 async function countUnreviewed(id: string, s: AbortSignal): Promise<{ n: number; labeled: number } | null> {
   let n = 0, total: number | null = null;
@@ -99,8 +101,7 @@ export default function NewBenchDialog(props: { open?: boolean }) {
   });
   effect(() => {
     const list = jobs.data;
-    if (!open.get() || !list?.length || jobId.get()) return;
-    untrack(() => jobId.set((list.find((j) => j.counts.labeled > 0) ?? list[0]!).id));
+    if (open.get() && list?.length && !jobId.get()) untrack(() => jobId.set((list.find((j) => j.counts.labeled > 0) ?? list[0]!).id));
   });
 
   const dataset = computed(() => datasets.data?.find((d) => d.id === datasetId.get()));
@@ -108,10 +109,7 @@ export default function NewBenchDialog(props: { open?: boolean }) {
   const unreviewed = new Resource(async (s): Promise<{ job: string; n: number; labeled: number } | null> => {
     const id = jobId.get();
     if (kind.get() !== 'label_job' || !id) return null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const c = await countUnreviewed(id, s);
-      if (c !== null) return { job: id, ...c };
-    }
+    for (let attempt = 0; attempt < 3; attempt++) { const c = await countUnreviewed(id, s); if (c !== null) return { job: id, ...c }; }
     return null;
   });
   const unreviewedHere = computed(() => { const u = unreviewed.data; return u && !unreviewed.loading && !unreviewed.error && u.job === jobId.get() && u.n ? u : null; });
@@ -123,14 +121,12 @@ export default function NewBenchDialog(props: { open?: boolean }) {
   const effectiveGenClasses = computed(() => (genClassDraft.get().trim() ? addClasses(genClasses.get(), genClassDraft.get().trim(), GENERATED_CLASSES_MAX) : genClasses.get()));
   effect(() => { if (kind.get() !== 'generated' || genClasses.get().length < GENERATED_CLASSES_MAX) untrack(() => genLeftOut.peek().length && genLeftOut.set([])); });
 
-  const rangeMsg = `A whole number from 1 to ${num(IMAGES_MAX)}.`;
   const errs = computed(() => {
     const base = { name: benchNameError(name.get()), description: descriptionError(description.get()) };
-    if (kind.get() !== 'generated') return { ...base, max: wholeInRange(maxText.get(), 1, IMAGES_MAX) ? null : rangeMsg, genImages: null, genClasses: null, genSeed: null };
+    if (kind.get() !== 'generated') return { ...base, max: wholeInRange(maxText.get(), 1, IMAGES_MAX) ? null : RANGE_MSG, genImages: null, genClasses: null, genSeed: null };
     const cls = effectiveGenClasses.get(), dropped = pendingLeftOut.get(), dup = generatedShapeCollision(cls);
     return {
-      ...base, max: null,
-      genImages: wholeInRange(genImagesText.get(), 1, IMAGES_MAX) ? null : rangeMsg,
+      ...base, max: null, genImages: wholeInRange(genImagesText.get(), 1, IMAGES_MAX) ? null : RANGE_MSG,
       genClasses: dropped.length ? `At most ${GENERATED_CLASSES_MAX} classes: ${dropped.join(', ')} did not fit.` : !cls.length ? 'Add at least one class.' : dup ? `Two classes claim the built-in "${dup}" shape.` : null,
       genSeed: seedError(genSeed.get()),
     };
@@ -147,10 +143,8 @@ export default function NewBenchDialog(props: { open?: boolean }) {
   });
   const missing = computed(() => (!name.get().trim() ? 'Enter a name' : sourceWhy.get()));
   const shownError = computed(() =>
-    form.touched.get()
-      ? Object.entries(errs.get()).find(([, e]) => e)?.[0]
-      : kind.get() === 'generated'
-        ? (genClassesError.get() ? 'genClasses' : genImagesError.get() ? 'genImages' : genSeedError.get() ? 'genSeed' : undefined)
+    form.touched.get() ? Object.entries(errs.get()).find(([, e]) => e)?.[0]
+      : kind.get() === 'generated' ? (genClassesError.get() ? 'genClasses' : genImagesError.get() ? 'genImages' : genSeedError.get() ? 'genSeed' : undefined)
         : (maxError.get() ? 'max' : undefined),
   );
   const connecting = computed(() => hub.mode === 'connecting');
@@ -203,9 +197,7 @@ export default function NewBenchDialog(props: { open?: boolean }) {
 
   return (
     <Dialog
-      bind:open={open}
-      onbeforeclose={() => !form.busy.peek()}
-      title="New benchmark"
+      bind:open={open} onbeforeclose={() => !form.busy.peek()} title="New benchmark"
       description="Choose a fixed set of labeled images. You can adjust the test conditions until you add the first entry."
       footer={() => (
         <DialogFooter
@@ -226,8 +218,7 @@ export default function NewBenchDialog(props: { open?: boolean }) {
         <div class="source">
           <Field label="Images from">
             <Segmented
-              label="Images from"
-              bind:value={kind}
+              label="Images from" bind:value={kind}
               options={[
                 { value: 'dataset', label: 'A dataset split' },
                 { value: 'label_job', label: 'A labeling job', disabled: labelOff.get(), tip: labelOff.get() ? 'This server does not label images' : undefined },
@@ -239,12 +230,8 @@ export default function NewBenchDialog(props: { open?: boolean }) {
         {kind.get() === 'dataset' ? (
           <>
             <div class="pair">
-              <Field label="Dataset" for={`${uid}-ds`}>
-                <Select id={`${uid}-ds`} bind:value={datasetId} disabled={!datasets.data?.length} options={(datasets.data ?? []).map((d) => ({ value: d.id, label: d.name }))} />
-              </Field>
-              <Field label="Split" hint={dataset.get() ? `${imagesText(sourceImages.get())} in the ${SPLIT_LABELS[split.get()][1]} split of ${dataset.get()!.name}.` : undefined}>
-                <Segmented label="Split" bind:value={split} options={splitOptions.get()} />
-              </Field>
+              <Field label="Dataset" for={`${uid}-ds`}><Select id={`${uid}-ds`} bind:value={datasetId} disabled={!datasets.data?.length} options={(datasets.data ?? []).map((d) => ({ value: d.id, label: d.name }))} /></Field>
+              <Field label="Split" hint={dataset.get() ? `${imagesText(sourceImages.get())} in the ${SPLIT_LABELS[split.get()][1]} split of ${dataset.get()!.name}.` : undefined}><Segmented label="Split" bind:value={split} options={splitOptions.get()} /></Field>
             </div>
             {datasets.error && !datasets.data ? <ErrorState error={datasets.error} title="Could not load datasets" retry={() => datasets.refresh()} compact /> : null}
           </>
@@ -261,20 +248,13 @@ export default function NewBenchDialog(props: { open?: boolean }) {
               <ClassChips id={`${uid}-gcls`} bind:classes={genClasses} bind:draft={genClassDraft} max={GENERATED_CLASSES_MAX} placeholder="circle, square, …" invalid={!!genClassesError.get()} onleftout={(names) => genLeftOut.set(names)} />
             </Field>
             <div class="gen-row">
-              <Field label="Scenes" for={`${uid}-gimg`} error={genImagesError.get()} hint={`1 to ${num(IMAGES_MAX)} scenes.`}>
-                <Input id={`${uid}-gimg`} bind:value={genImagesText} inputmode="numeric" suffix="images" invalid={!!genImagesError.get()} />
-              </Field>
-              <Field label="Seed" for={`${uid}-gseed`} error={genSeedError.get()} hint="Same seed produces byte-identical scenes.">
-                <Input id={`${uid}-gseed`} inputmode="numeric" bind:value={genSeed} onkeydown={seedArrows(genSeed)} invalid={!!genSeedError.get()} />
-              </Field>
+              <Field label="Scenes" for={`${uid}-gimg`} error={genImagesError.get()} hint={`1 to ${num(IMAGES_MAX)} scenes.`}><Input id={`${uid}-gimg`} bind:value={genImagesText} inputmode="numeric" suffix="images" invalid={!!genImagesError.get()} /></Field>
+              <Field label="Seed" for={`${uid}-gseed`} error={genSeedError.get()} hint="Same seed produces byte-identical scenes."><Input id={`${uid}-gseed`} inputmode="numeric" bind:value={genSeed} onkeydown={seedArrows(genSeed)} invalid={!!genSeedError.get()} /></Field>
             </div>
             <Field label="Image size" hint={varyAspect.get() ? `Long side ${genImgsz.get()} px with mixed aspect ratios.` : `Square images, ${genImgsz.get()} × ${genImgsz.get()} px.`}>
-              <Segmented label="Image size" bind:value={genImgsz} options={GEN_SIZES.map((s) => ({ value: s, label: s }))} />
+              <Segmented label="Image size" bind:value={genImgsz} options={GEN_SIZE_OPTIONS} />
             </Field>
-            <label class="aspect-toggle">
-              <input type="checkbox" bind:checked={varyAspect} />
-              <span>Mix aspect ratios (1:1, 4:3, 3:4, 16:9, 3:2)</span>
-            </label>
+            <label class="aspect-toggle"><input type="checkbox" bind:checked={varyAspect} /><span>Mix aspect ratios (1:1, 4:3, 3:4, 16:9, 3:2)</span></label>
           </>
         )}
         {kind.get() !== 'generated' ? (
@@ -292,24 +272,17 @@ export default function NewBenchDialog(props: { open?: boolean }) {
   );
 }
 
-export interface EditBenchDialogProps {
-  open?: boolean;
-  bench: Bench;
-  onsave: (change: { name: string; description: string }) => Promise<unknown>;
-}
+interface EditBenchDialogProps { open?: boolean; bench: Bench; onsave: (change: { name: string; description: string }) => Promise<unknown>; }
 
 /** Edit benchmark name and camera description dialog. */
 export function EditBenchDialog(props: EditBenchDialogProps) {
   const open = bindable(props, 'open', false), uid = createUniqueId(), form = useDialogForm();
   const name = signal(''), description = signal('');
-  effect(() => {
-    if (!open.get()) return;
-    untrack(() => { form.reset(); name.set(props.bench.name); description.set(props.bench.description); });
-  });
+  effect(() => { if (open.get()) untrack(() => { form.reset(); name.set(props.bench.name); description.set(props.bench.description); }); });
   const errs = computed(() => ({ name: benchNameError(name.get()), description: descriptionError(description.get()) }));
   const unchanged = computed(() => name.get().trim() === props.bench.name && description.get().trim() === props.bench.description.trim());
   const reason = computed(() =>
-    !name.get().trim() ? 'Enter a name' : form.touched.get() && errs.get().name ? 'Fix the name first' : form.touched.get() && errs.get().description ? 'Shorten the description first' : unchanged.get() ? 'No changes yet' : null,
+    !name.get().trim() ? 'Enter a name' : form.touched.get() && errs.get().name ? FIX.name! : form.touched.get() && errs.get().description ? FIX.description! : unchanged.get() ? 'No changes yet' : null,
   );
   async function submit(e: SubmitEvent) {
     e.preventDefault();
@@ -347,7 +320,5 @@ css`
   .note { display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: var(--space-2); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .note :global(svg) { margin-top: 1px; color: var(--text-tertiary); }
   .note.warn :global(svg) { color: var(--warning-solid); }
-  @media (max-width: 767px) {
-    .pair, .gen-row { grid-template-columns: minmax(0, 1fr); }
-  }
+  @media (max-width: 767px) { .pair, .gen-row { grid-template-columns: minmax(0, 1fr); } }
 `;

@@ -24,18 +24,11 @@ import { tooltip } from '$lib/ui/tooltip';
 import type { IconType } from '$lib/ui/types';
 import CheckpointCli from './CheckpointCli';
 import { batchSetting, closeMosaicSetting, effectiveBatchSetting, headSetting, lrSetting, optimizerSetting, precisionSetting, resolvedRows, type Setting } from './resolved';
-import type { CheckpointCliBundle } from './runExport';
+import { buildLatestPerClass, type CheckpointCliBundle } from './runExport';
 
 export interface ConfigPanelProps {
-  config: TrainConfig;
-  resolved?: ResolvedTrain | null;
-  datasetName?: string;
-  compact?: boolean;
-  essential?: boolean;
-  weights?: Origin | null;
-  cli?: string | null;
-  checkpointCli?: CheckpointCliBundle | null;
-  runId?: string;
+  config: TrainConfig; resolved?: ResolvedTrain | null; datasetName?: string; compact?: boolean; essential?: boolean;
+  weights?: Origin | null; cli?: string | null; checkpointCli?: CheckpointCliBundle | null; runId?: string;
 }
 
 type Row = [string, Setting];
@@ -44,9 +37,7 @@ const plain = (value: string): Setting => ({ value });
 const isLong = (v: Setting) => v.value.length + (v.note ? v.note.length + 1 : 0) > 32;
 
 export default function ConfigPanel(props: ConfigPanelProps) {
-  const resolved = () => props.resolved ?? null;
-  const compact = () => props.compact ?? false;
-  const essential = () => props.essential ?? false;
+  const resolved = () => props.resolved ?? null, compact = () => props.compact ?? false, essential = () => props.essential ?? false;
   const effective = computed<Row[]>(() => (resolved() ? [['Effective batch', effectiveBatchSetting(resolved()!)]] : []));
   const core = computed<Row[]>(() => {
     const c = props.config;
@@ -81,8 +72,7 @@ export default function ConfigPanel(props: ConfigPanelProps) {
     catch (e) { toast.error(e, 'Could not copy'); }
   }
   const copy = () => copyClip(
-    JSON.stringify(withoutInexactSeed(props.config), null, 2),
-    'Config copied',
+    JSON.stringify(withoutInexactSeed(props.config), null, 2), 'Config copied',
     `The request as POST /api/runs and MCP train take it.${exactSeed(props.config.seed) ? '' : ` ${SEED_LEFT_OUT}`}`,
   );
   const copyCli = () => copyClip(props.cli ?? '', `${SHELL} command copied`, "The run's folo train command, for the server's machine.");
@@ -96,11 +86,9 @@ export default function ConfigPanel(props: ConfigPanelProps) {
           return (
             <>
               <dt class:long={long()}>{k()}{v().about ? <span class="sub">{v().about}</span> : null}</dt>
-              {k() === 'Weights' && props.weights ? (
-                <dd>{props.weights.kind === 'scratch' ? FROM_SCRATCH : <Lineage origin={props.weights} />}</dd>
-              ) : (
-                <dd class="num" class:long={long()}><span class:mono={v().ident ?? false}>{v().value}</span>{v().note ? <Note text={v().note!} /> : null}</dd>
-              )}
+              {k() === 'Weights' && props.weights
+                ? <dd>{props.weights.kind === 'scratch' ? FROM_SCRATCH : <Lineage origin={props.weights} />}</dd>
+                : <dd class="num" class:long={long()}><span class:mono={v().ident ?? false}>{v().value}</span>{v().note ? <Note text={v().note!} /> : null}</dd>}
             </>
           );
         }}
@@ -109,11 +97,8 @@ export default function ConfigPanel(props: ConfigPanelProps) {
   );
   const fold = (title: string, items: () => Row[]) => <details><summary>{title}</summary>{list(null, items)}</details>;
 
-  const laptop = new MediaQuery(media.laptopUp, false);
-  const belowDesktop = new MediaQuery(media.upToDesktop, false);
-  const phone = new MediaQuery(media.phone, false);
+  const laptop = new MediaQuery(media.laptopUp, false), belowDesktop = new MediaQuery(media.upToDesktop, false), phone = new MediaQuery(media.phone, false);
   const tight = () => (laptop.current && belowDesktop.current) || phone.current;
-
   const headerBtn = (tip: string, icon: IconType, label: string, onclick: () => void) => (
     <span class="act-tip" use:tooltip={tip}>
       {tight() ? <Button size="sm" variant="ghost" icon={icon} aria-label={label} onclick={onclick} /> : <Button size="sm" variant="ghost" icon={icon} onclick={onclick}>{label}</Button>}
@@ -122,8 +107,7 @@ export default function ConfigPanel(props: ConfigPanelProps) {
 
   return (
     <Panel
-      title="Config"
-      id="config"
+      title="Config" id="config"
       actions={() => (
         <>
           {props.runId ? <Ident value={props.runId} class="run-id" /> : null}
@@ -160,15 +144,9 @@ export default function ConfigPanel(props: ConfigPanelProps) {
   );
 }
 
-export interface PerClassProps {
-  classes: string[];
-  epochs: Epoch[];
-  version: number;
-  loading: boolean;
-  compact?: boolean;
-  unavailable?: boolean;
-  ended?: boolean;
-  exportItems?: MenuItem[];
+interface PerClassProps {
+  classes: string[]; epochs: Epoch[]; version: number; loading: boolean;
+  compact?: boolean; unavailable?: boolean; ended?: boolean; exportItems?: MenuItem[];
 }
 
 const sameTwo = (a: [Epoch | undefined, Epoch | undefined], b: [Epoch | undefined, Epoch | undefined]) => a[0] === b[0] && a[1] === b[1];
@@ -185,29 +163,18 @@ export function PerClass(props: PerClassProps) {
   const lastTwo = computed((): [Epoch | undefined, Epoch | undefined] => (void props.version, [props.epochs.at(-1), props.epochs.at(-2)]), { equals: sameTwo });
   const rows = computed(() => {
     const [last, prev] = lastTwo.get();
-    if (!last) return [];
-    return last.val.per_class
-      .map((c) => ({
-        ...c,
-        name: props.classes[c.class] ?? `class ${c.class}`,
-        delta: prev ? c.map50_95 - (prev.val.per_class.find((p) => p.class === c.class)?.map50_95 ?? c.map50_95) : 0,
-      }))
-      .sort((a, b) => b.map50_95 - a.map50_95);
+    return last ? buildLatestPerClass(prev ? [prev, last] : [last], props.classes) : [];
   });
   const barTop = computed(() => {
-    const max = Math.max(0, ...rows.get().map((r) => r.map50_95));
-    const top = unitTop(max);
+    const max = Math.max(0, ...rows.get().map((r) => r.map50_95)), top = unitTop(max);
     return max > 0 && top < 0.5 ? top : 1;
   });
-  const epochNo = computed(() => lastTwo.get()[0]?.epoch ?? null);
-  const compact = () => props.compact ?? false;
+  const epochNo = computed(() => lastTwo.get()[0]?.epoch ?? null), compact = () => props.compact ?? false;
 
   return (
     <Panel
-      title="Per class"
-      meta={epochNo.get() ? `epoch ${epochNo.get()}${barTop.get() < 1 ? ` · bars 0–${formatBarTop(barTop.get())}` : ''}` : undefined}
-      pad="none"
-      id="per-class"
+      title="Per class" meta={epochNo.get() ? `epoch ${epochNo.get()}${barTop.get() < 1 ? ` · bars 0–${formatBarTop(barTop.get())}` : ''}` : undefined}
+      pad="none" id="per-class"
       actions={props.exportItems?.length ? () => <Menu variant="ghost" icon={Download} text="Export" label="Export run metrics" items={props.exportItems!} /> : undefined}
     >
       {props.unavailable ? (
@@ -225,34 +192,28 @@ export function PerClass(props: PerClassProps) {
           <table class="table dense">
             <thead>
               <tr>
-                <th>Class</th>
-                <th class="r">AP50-95</th>
-                <th class="r delta-h" use:tooltip={'Change since the previous epoch'}>
-                  <span aria-hidden="true">Δ prev</span><span class="sr-only">Change since the previous epoch</span>
-                </th>
-                <th class="bar-col">
-                  <span class="sr-only">{barTop.get() < 1 ? `AP50-95 bar, scaled to 0–${formatBarTop(barTop.get())}` : 'AP50-95 bar'}</span>
-                </th>
+                <th>Class</th><th class="r">AP50-95</th>
+                <th class="r delta-h" use:tooltip={'Change since the previous epoch'}><span aria-hidden="true">Δ prev</span><span class="sr-only">Change since the previous epoch</span></th>
+                <th class="bar-col"><span class="sr-only">{barTop.get() < 1 ? `AP50-95 bar, scaled to 0–${formatBarTop(barTop.get())}` : 'AP50-95 bar'}</span></th>
                 {!compact() ? <><th class="r">AP50</th><th class="r">Precision</th><th class="r">Recall</th></> : null}
               </tr>
             </thead>
             <tbody>
               <For each={rows.get()} key={(c) => c.class}>
-                {(c) => (
-                  <tr>
-                    <td class="c-name">
-                      <span class="cls"><span class="sw" style:background={classInk(c().class)}></span><span class="truncate" title={c().name}>{c().name}</span></span>
-                    </td>
-                    <td class="r num">{score(c().map50_95)}</td>
-                    <td class="r num delta" class:up={c().delta > 0.0005} class:down={c().delta < -0.0005}>
-                      {Math.abs(c().delta) >= 0.0005 ? (
-                        <span aria-label={`${c().delta > 0 ? 'up' : 'down'} ${Math.abs(c().delta).toFixed(3)}`}>{c().delta > 0 ? '▲' : '▼'}&#8201;{Math.abs(c().delta).toFixed(3)}</span>
-                      ) : <span aria-label="no change">·</span>}
-                    </td>
-                    <td class="bar-col"><span class="bar"><span style:width={`${Math.min(1, c().map50_95 / barTop.get()) * 100}%`}></span></span></td>
-                    {!compact() ? <><td class="r num">{score(c().map50)}</td><td class="r num faint">{score(c().precision)}</td><td class="r num faint">{score(c().recall)}</td></> : null}
-                  </tr>
-                )}
+                {(c) => {
+                  const d = () => c().delta_prev ?? 0;
+                  return (
+                    <tr>
+                      <td class="c-name"><span class="cls"><span class="sw" style:background={classInk(c().class)} /><span class="truncate" title={c().name}>{c().name}</span></span></td>
+                      <td class="r num">{score(c().map50_95)}</td>
+                      <td class="r num delta" class:up={d() > 0.0005} class:down={d() < -0.0005}>
+                        {Math.abs(d()) >= 0.0005 ? <span aria-label={`${d() > 0 ? 'up' : 'down'} ${Math.abs(d()).toFixed(3)}`}>{d() > 0 ? '▲' : '▼'}&#8201;{Math.abs(d()).toFixed(3)}</span> : <span aria-label="no change">·</span>}
+                      </td>
+                      <td class="bar-col"><span class="bar"><span style:width={`${Math.min(1, c().map50_95 / barTop.get()) * 100}%`} /></span></td>
+                      {!compact() ? <><td class="r num">{score(c().map50)}</td><td class="r num faint">{score(c().precision)}</td><td class="r num faint">{score(c().recall)}</td></> : null}
+                    </tr>
+                  );
+                }}
               </For>
             </tbody>
           </table>
@@ -280,7 +241,7 @@ css`
   summary::before { content: ''; width: 6px; height: 6px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); transition: transform var(--dur-fast) var(--ease-standard); }
   details[open] summary::before { transform: rotate(45deg); }
   summary:hover { color: var(--text-primary); }
-  dt { color: var(--text-tertiary); }
+  dt, .none, .delta, .delta.down { color: var(--text-tertiary); }
   dt .sub { display: block; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   dd { padding-left: var(--space-4); text-align: right; overflow-wrap: anywhere; }
   @container (max-width: 359px) {
@@ -290,13 +251,12 @@ css`
   @media (max-width: 767px) { .cols { grid-template-columns: 1fr; } }
   .scroll { overflow-x: auto; }
   .sk { display: grid; gap: var(--space-3); padding: var(--space-4); }
-  .none { padding: 0 var(--space-4) var(--space-4); color: var(--text-tertiary); }
+  .none { padding: 0 var(--space-4) var(--space-4); }
   .cls { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
   td.c-name { width: 60%; max-width: 0; }
   .sw { flex: none; width: 8px; height: 8px; border-radius: 2px; box-shadow: 0 0 0 1px var(--class-halo); }
-  .delta { font-size: var(--type-sm-size); color: var(--text-tertiary); white-space: nowrap; }
+  .delta { font-size: var(--type-sm-size); white-space: nowrap; }
   .delta.up { color: var(--text-secondary); }
-  .delta.down { color: var(--text-tertiary); }
   .bar-col { width: 20%; min-width: 40px; }
   .bar { display: block; height: 4px; border-radius: 2px; background: var(--bg-active); overflow: hidden; }
   th.delta-h { white-space: nowrap; }

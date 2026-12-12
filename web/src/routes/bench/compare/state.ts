@@ -7,7 +7,7 @@ import type { XYSeries } from '$lib/charts/xy';
 import { metric, num } from '$lib/format';
 import { router } from '$lib/router';
 import { setCrumbs } from '$lib/shell/crumbs';
-import { assignSlots, bestAsPrinted, classRows, COMPARE_MAX, compareIds, compareShown, conditionRows, dotDomain, finished, intervalDomain, labelTradeoff, SLOT_PATTERN, SLOTS, stale } from '../charts';
+import { assignSlots, bestAsPrinted, classRows, COMPARE_MAX, compareIds, compareShown, conditionRows, dotDomain, finished, intervalDomain, labelTradeoff, reliabilityPoints, SLOT_PATTERN, SLOTS, stale } from '../charts';
 import { useBenchLive } from '../dialogForm';
 import { compareCaveats, intervalsVerdict, scoreText } from '../words';
 import type { DotKey } from './SideBySide';
@@ -44,14 +44,8 @@ class BenchResults {
         let next = 0;
         const worker = async () => {
           for (let e = todo[next++]; e; e = todo[next++]) {
-            try {
-              const res = await api.benchResult(id, e.id);
-              if (myGen !== this.#gen) return;
-              this.#results.set(e.id, res); this.#errors.delete(e.id);
-            } catch (err) {
-              if (myGen !== this.#gen) return;
-              this.#errors.set(e.id, err);
-            }
+            try { const res = await api.benchResult(id, e.id); if (myGen === this.#gen) (this.#results.set(e.id, res), this.#errors.delete(e.id)); }
+            catch (err) { if (myGen === this.#gen) this.#errors.set(e.id, err); }
           }
         };
         for (let k = 0; k < Math.min(4, todo.length); k++) void worker();
@@ -60,24 +54,20 @@ class BenchResults {
   }
   get = (entryId: string) => this.#results.get(entryId);
   error = (entryId: string) => this.#errors.get(entryId);
-  retry() {
-    for (const id of this.#errors.keys()) this.#asked.delete(id);
-    this.#errors.clear(); this.#again.set((n) => n + 1);
-  }
+  retry() { for (const id of this.#errors.keys()) this.#asked.delete(id); this.#errors.clear(); this.#again.set((n) => n + 1); }
 }
 
 /** Disambiguates duplicate entry names in a comparison using version, score, or entry ID. */
 export function entryLabels(shown: readonly BenchEntry[], old: readonly boolean[]): Map<string, string> {
-  const nameCounts = new Map<string, number>();
-  for (const e of shown) nameCounts.set(e.name, (nameCounts.get(e.name) ?? 0) + 1);
+  const count = (xs: readonly string[]) => { const m = new Map<string, number>(); for (const x of xs) m.set(x, (m.get(x) ?? 0) + 1); return m; };
+  const names = count(shown.map((e) => e.name));
   const draft = shown.map((e, i) => {
-    if ((nameCounts.get(e.name) ?? 0) <= 1) return { id: e.id, label: e.name };
+    if ((names.get(e.name) ?? 0) <= 1) return { id: e.id, label: e.name };
     const parts = [old[i] ? 'earlier version' : null, e.score ? `score ${scoreText(e.score.total)}` : null].filter(Boolean);
     return { id: e.id, label: parts.length ? `${e.name} · ${parts.join(' · ')}` : `${e.name} · ${e.id}` };
   });
-  const labelCounts = new Map<string, number>();
-  for (const d of draft) labelCounts.set(d.label, (labelCounts.get(d.label) ?? 0) + 1);
-  return new Map(draft.map((d) => [d.id, (labelCounts.get(d.label) ?? 0) > 1 ? `${d.label} (${d.id})` : d.label]));
+  const labels = count(draft.map((d) => d.label));
+  return new Map(draft.map((d) => [d.id, (labels.get(d.label) ?? 0) > 1 ? `${d.label} (${d.id})` : d.label]));
 }
 
 /** Reactive state, URL sync, and derived chart/table datasets for the BenchCompare screen. */
@@ -125,10 +115,10 @@ export function compareState() {
   const results = new BenchResults(() => id.get() || null, () => shown.get());
   effect(() => setCrumbs({ label: 'Benchmarks', path: '/benchmarks' }, { label: bench()?.name ?? id.get(), path: `/benchmarks/${id.get()}` }, { label: 'Compare entries' }));
 
-  function setIds(next: string[]) {
-    if (router.location.name !== 'bench-compare' || router.location.params.id !== id.peek()) return;
-    router.go(`/benchmarks/${encodeURIComponent(id.peek())}/compare${next.length ? `?entries=${next.map(encodeURIComponent).join(',')}` : ''}`, { replace: true });
-  }
+  const setIds = (next: string[]) => {
+    if (router.location.name === 'bench-compare' && router.location.params.id === id.peek())
+      router.go(`/benchmarks/${encodeURIComponent(id.peek())}/compare${next.length ? `?entries=${next.map(encodeURIComponent).join(',')}` : ''}`, { replace: true });
+  };
   const candidates = computed(() => { const now = new Set(shown.get().map((e) => e.id)); return live.entries.filter((e) => finished(e) && !now.has(e.id)); });
   const old = computed(() => shown.get().map((e) => !!bench() && stale(e, bench()!.fingerprint)));
   const labels = computed(() => entryLabels(shown.get(), old.get()));
@@ -166,30 +156,26 @@ export function compareState() {
   });
   const best = (key: string, values: (number | null)[], d: number) => {
     const o = old.get(), entries = shown.get(), accuracy = key === 'accuracy';
-    const eligible = values.map((v, i) => o[i] || (accuracy && !entries[i]?.scored) ? null : v);
-    return bestAsPrinted(eligible, d, accuracy ? entries.map((e) => e.ci95) : null);
+    return bestAsPrinted(values.map((v, i) => (o[i] || (accuracy && !entries[i]?.scored) ? null : v)), d, accuracy ? entries.map((e) => e.ci95) : null);
   };
-  const pendingIds = () => pending.peek().map((e) => e.id);
-  const makeBaseline = (eid: string) => setIds([eid, ...shown.peek().map((e) => e.id).filter((x) => x !== eid), ...pendingIds()]);
-  const rotateBaseline = () => { const cur = shown.peek().map((e) => e.id); if (cur.length >= 2) setIds([...cur.slice(1), cur[0]!, ...pendingIds()]); };
+  const shownIds = () => shown.peek().map((e) => e.id), pendingIds = () => pending.peek().map((e) => e.id);
+  const makeBaseline = (eid: string) => setIds([eid, ...shownIds().filter((x) => x !== eid), ...pendingIds()]);
+  const rotateBaseline = () => { const cur = shownIds(); if (cur.length >= 2) setIds([...cur.slice(1), cur[0]!, ...pendingIds()]); };
   const appendEntry = (eid: string): boolean => {
-    const cur = shown.peek().map((e) => e.id), active = pendingIds();
+    const cur = shownIds(), active = pendingIds();
     if (cur.length + active.length >= COMPARE_MAX || cur.includes(eid) || active.includes(eid)) return false;
     setIds([...cur, eid, ...active]); return true;
   };
-  const dropShown = (eid: string) => setIds([...shown.peek().map((e) => e.id).filter((x) => x !== eid), ...pendingIds()]);
+  const dropShown = (eid: string) => setIds([...shownIds().filter((x) => x !== eid), ...pendingIds()]);
 
   const ivDomain = computed(() => intervalDomain(shown.get().flatMap((e) => (e.ci95 ? [e.ci95] : []))));
-  const verdict = computed(() => intervalsVerdict(shown.get().flatMap((e, i) =>
-    e.scored && !old.get()[i] && e.map50_95 != null ? [{ name: labelOf(e), map: e.map50_95, ci: e.ci95 }] : [])));
+  const verdict = computed(() => intervalsVerdict(shown.get().flatMap((e, i) => (e.scored && !old.get()[i] && e.map50_95 != null ? [{ name: labelOf(e), map: e.map50_95, ci: e.ci95 }] : []))));
   const condRows = computed(() => (bench() && loaded.get() ? conditionRows(bench()!.plan.conditions.map((c) => c.condition), res.get()) : []));
   const condDomain = computed(() => dotDomain(condRows.get().flatMap((r) => r.values)));
   const noRobust = computed(() => shown.get().filter((_, i) => !res.get()[i]?.robustness));
   const calSeries = computed<XYSeries[]>(() => shown.get().flatMap((e, i) => {
     const c = res.get()[i]?.calibration;
-    if (!c) return [];
-    const n = c.bins.reduce((s, b) => s + b.count, 0);
-    return [{ id: e.id, label: labelOf(e), color: color(e.id), pattern: SLOT_PATTERN[slotOf(e.id)], points: c.bins.filter((b) => b.count > 0).map((b) => ({ x: b.confidence!, y: b.precision!, r: 3.5, hollow: b.count < 0.05 * n })) }];
+    return c ? [{ id: e.id, label: labelOf(e), color: color(e.id), pattern: SLOT_PATTERN[slotOf(e.id)], points: reliabilityPoints(c, 3.5) }] : [];
   }));
   const noCal = computed(() => shown.get().filter((_, i) => res.get()[i] && !res.get()[i]!.calibration));
   const calCursor = signal<number | null>(null);

@@ -29,24 +29,12 @@ import {
   type ErrorFilter, type ErrorSort, type ImageDiagnostics, type Outcome,
 } from './errorExport';
 
-/** Images per gallery page. */
 export const GALLERY_PAGE = 24;
 
-export interface MatchViewProps {
-  src: string | null;
-  width: number;
-  height: number;
-  truth: readonly Box[];
-  detections: readonly BenchDetection[];
-  classes: readonly string[];
-  full?: boolean;
-  active?: string | null;
-  showTruth?: boolean;
-  showPred?: boolean;
-  showErrors?: boolean;
-  alt?: string;
+interface MatchViewProps {
+  src: string | null; width: number; height: number; truth: readonly Box[]; detections: readonly BenchDetection[];
+  classes: readonly string[]; full?: boolean; active?: string | null; showTruth?: boolean; showPred?: boolean; showErrors?: boolean; alt?: string;
 }
-
 interface Mark { key: string; box: Box; outcome: Outcome; visual: Outcome | 'plain-pred' | 'plain-truth'; score: number | undefined; }
 
 /** Image canvas rendering matched TP/FP/FN or plain GT/Pred boxes with edge-safe thumbnail insets and full-view chips. */
@@ -113,9 +101,7 @@ export function MatchView(props: MatchViewProps) {
                   {k().visual === 'wrong' ? <span class="x" /> : null}
                   {full() && chip() && (!chip()!.hidden || active() === k().key) ? (
                     <span class="chip" style:left={`${chip()!.dx - 2 + (k().visual === 'wrong' ? 12 : 0)}px`} style:top={`${chip()!.dy - 2}px`}>
-                      {k().visual === 'missed' ? `missed ${name(k().box.class)}` : k().visual === 'plain-truth' ? `GT ${name(k().box.class)}` : (
-                        <>{name(k().box.class)}{k().score !== undefined && k().score! < 1 ? <span class="sc">{k().score!.toFixed(2)}</span> : null}</>
-                      )}
+                      {k().visual === 'missed' ? `missed ${name(k().box.class)}` : k().visual === 'plain-truth' ? `GT ${name(k().box.class)}` : <>{name(k().box.class)}{k().score !== undefined && k().score! < 1 ? <span class="sc">{k().score!.toFixed(2)}</span> : null}</>}
                     </span>
                   ) : null}
                 </div>
@@ -128,7 +114,7 @@ export function MatchView(props: MatchViewProps) {
   );
 }
 
-export interface ImagesSectionProps { bench: Bench; entry: BenchEntry; accuracy: BenchAccuracy; }
+interface ImagesSectionProps { bench: Bench; entry: BenchEntry; accuracy: BenchAccuracy; }
 
 const SORT_OPTIONS: { value: ErrorSort; label: string }[] = [
   { value: 'worst', label: 'Highest errors' }, { value: 'fn', label: 'Most missed (FN)' }, { value: 'fp', label: 'Most false pos (FP)' },
@@ -165,14 +151,9 @@ export default function ImagesSection(props: ImagesSectionProps) {
       total.set(page.total);
       takenAt.set(page.conf ?? props.accuracy.best_conf);
       for (const { image: { id } } of page.images) {
-        if (urls.peek()[id]) continue;
-        hub.api.benchImageUrl(props.bench.id, id, { thumb: 384 }).then((u) => urls.set((all) => ({ ...all, [id]: u })), () => {});
+        if (!urls.peek()[id]) hub.api.benchImageUrl(props.bench.id, id, { thumb: 384 }).then((u) => urls.set((all) => ({ ...all, [id]: u })), () => {});
       }
-    } catch (e) {
-      if (my === seq) error.set(e);
-    } finally {
-      if (my === seq) loading.set(false);
-    }
+    } catch (e) { if (my === seq) error.set(e); } finally { if (my === seq) loading.set(false); }
   }
 
   const benchId = computed(() => props.bench.id), entryId = computed(() => props.entry.id);
@@ -219,8 +200,7 @@ export default function ImagesSection(props: ImagesSectionProps) {
     const list = visible.peek(), at = list.findIndex((v) => v.item.image.id === currentId), next = at + d;
     if (at < 0 || next < 0) return;
     if (next >= list.length) {
-      const t = total.peek();
-      if (t !== null && images.peek().length >= t) return;
+      if (total.peek() !== null && images.peek().length >= total.peek()!) return;
       await load(false);
       if (openId.peek() !== currentId) return;
       const updated = visible.peek(), idxNow = updated.findIndex((v) => v.item.image.id === currentId);
@@ -239,8 +219,7 @@ export default function ImagesSection(props: ImagesSectionProps) {
   const shownText = () => {
     if (!props.entry.scored) return 'Every box it gave, on the unchanged images.';
     const at = takenAt.get();
-    if (at === null) return 'Its detections on the unchanged images.';
-    return imagesShownText(at, bestF1Conf(props.accuracy), images.get().length >= (total.get() ?? Infinity) && images.get().every((im) => !im.detections.length));
+    return at === null ? 'Its detections on the unchanged images.' : imagesShownText(at, bestF1Conf(props.accuracy), images.get().length >= (total.get() ?? Infinity) && images.get().every((im) => !im.detections.length));
   };
   const name = (c: number) => props.bench.classes[c] ?? `class ${c}`;
 
@@ -254,16 +233,9 @@ export default function ImagesSection(props: ImagesSectionProps) {
   const legend = () => (
     <>
       {showErrors.get() ? (
-        <>
-          <span class="lg"><i class="k right" aria-hidden="true" />TP (Right)</span>
-          <span class="lg"><i class="k wrong" aria-hidden="true"><b /></i>FP (Wrong)</span>
-          <span class="lg"><i class="k missed" aria-hidden="true" />FN (Missed GT)</span>
-        </>
+        <><span class="lg"><i class="k right" aria-hidden="true" />TP (Right)</span><span class="lg"><i class="k wrong" aria-hidden="true"><b /></i>FP (Wrong)</span><span class="lg"><i class="k missed" aria-hidden="true" />FN (Missed GT)</span></>
       ) : (
-        <>
-          <span class="lg"><i class="k plain-pred" aria-hidden="true" />Predicted</span>
-          <span class="lg"><i class="k plain-truth" aria-hidden="true" />Ground truth</span>
-        </>
+        <><span class="lg"><i class="k plain-pred" aria-hidden="true" />Predicted</span><span class="lg"><i class="k plain-truth" aria-hidden="true" />Ground truth</span></>
       )}
     </>
   );
@@ -279,6 +251,9 @@ export default function ImagesSection(props: ImagesSectionProps) {
         </>
       ) : <span class="t-item faint">{d().truthCount} GT · {d().tp + d().fp} pred</span>}
     </>
+  );
+  const renderMatch = (im: () => BenchEntryImage, src: () => string | null, full = false, alt?: () => string) => (
+    <MatchView src={src()} width={im().image.width} height={im().image.height} truth={im().image.boxes} detections={im().detections} classes={props.bench.classes} showTruth={showTruth.get()} showPred={showPred.get()} showErrors={showErrors.get()} full={full} active={full ? active.get() : undefined} alt={alt ? alt() : ''} />
   );
 
   const isFiltered = computed(() => errorFilter.get() !== 'all');
@@ -341,9 +316,7 @@ export default function ImagesSection(props: ImagesSectionProps) {
                       <li>
                         <button type="button" class="tile" onclick={() => openId.set(im().image.id)}>
                           <span class="sr-only image-description">{`${im().image.file}: ${d().tp} of ${d().truthCount} found, ${d().fn} missed, ${d().fp} wrong. Open`}</span>
-                          <span class="img" style:aspect-ratio={ratio.get()}>
-                            <MatchView src={urls.get()[im().image.id] ?? null} width={im().image.width} height={im().image.height} truth={im().image.boxes} detections={im().detections} classes={props.bench.classes} showTruth={showTruth.get()} showPred={showPred.get()} showErrors={showErrors.get()} alt="" />
-                          </span>
+                          <span class="img" style:aspect-ratio={ratio.get()}>{renderMatch(im, () => urls.get()[im().image.id] ?? null)}</span>
                           <span class="cap num">{tally(d)}</span>
                         </button>
                       </li>
@@ -382,7 +355,7 @@ export default function ImagesSection(props: ImagesSectionProps) {
         {shownEntry.get() ? (
           <div class="v-body">
             <div class="v-img" style={{ 'aspect-ratio': `${shown.get()!.image.width} / ${shown.get()!.image.height}`, '--ar': shown.get()!.image.width / shown.get()!.image.height }}>
-              <MatchView src={fullUrl.get()} width={shown.get()!.image.width} height={shown.get()!.image.height} truth={shown.get()!.image.boxes} detections={shown.get()!.detections} classes={props.bench.classes} showTruth={showTruth.get()} showPred={showPred.get()} showErrors={showErrors.get()} full active={active.get()} alt={shown.get()!.image.file} />
+              {renderMatch(() => shown.get()!, () => fullUrl.get(), true, () => shown.get()!.image.file)}
             </div>
             <div class="v-side">
               <p class="v-tally num">{tally(() => shownEntry.get()!.diag, true)}</p>
@@ -436,14 +409,15 @@ css`
   .mv.full .box.on { margin: -3px; /* grid-ok: equals the stroke width */ border-width: 3px; }
   .mv .box.dim { opacity: 0.35; }
   .head { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); margin-bottom: var(--space-3); }
-  .what { min-width: 0; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
+  .what, .legend { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
+  .what { min-width: 0; }
   .explorer-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2) var(--space-3); min-width: 0; max-width: 100%; }
   .explorer-bar :global(.seg button) { flex-shrink: 0; }
   .export-acts .scope { display: grid; gap: 2px; font-size: var(--type-sm-size); color: var(--text-secondary); margin-right: var(--space-1); }
   .export-acts strong { font-weight: var(--weight-medium); color: var(--text-primary); }
   .explorer-right, .layers, .export-acts { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); }
   .explorer-right { gap: var(--space-2) var(--space-4); }
-  .legend { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
+  .legend { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); }
   .lg, .t-item { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
   .err-pill { display: inline-flex; align-items: center; padding: 0 6px; border-radius: var(--radius-xs); font-size: var(--type-sm-size); line-height: var(--type-sm-line); font-weight: var(--weight-medium); white-space: nowrap; }
   .err-pill.tp { background: color-mix(in srgb, var(--success-solid) 14%, transparent); color: var(--success-text); }
@@ -464,7 +438,7 @@ css`
   @media (hover: hover) { .tile:not(.sk):hover .img { box-shadow: 0 0 0 1px var(--line-strong); } }
   .cap { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); min-height: 20px; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary); }
   .ok { color: var(--text-secondary); }
-  .faint { color: var(--text-tertiary); }
+  .faint, .v-sc, .v-none { color: var(--text-tertiary); }
   .foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-top: var(--space-4); }
   .count { font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .v-body { display: grid; grid-template-columns: minmax(0, 1fr) 296px; gap: var(--space-4); align-items: start; }
@@ -478,14 +452,11 @@ css`
   .v-cls { color: var(--text-primary); font-weight: var(--weight-medium); }
   .v-what { color: var(--text-secondary); }
   .v-what.mismatch { color: var(--warning-text); }
-  .v-sc, .v-none { color: var(--text-tertiary); }
   .v-sc { text-align: right; }
   .v-pos { margin-right: auto; align-self: center; font-size: var(--type-sm-size); color: var(--text-secondary); }
   @media (min-width: 768px) { :global(dialog.lg.viewer) { width: min(1140px, calc(100vw - 48px)); } }
   @media (max-width: 1023px) { .v-body { grid-template-columns: minmax(0, 1fr); } }
-  @media (pointer: coarse) {
-    .explorer-bar :global(.btn) { --h: 44px; }
-  }
+  @media (pointer: coarse) { .explorer-bar :global(.btn) { --h: 44px; } }
   @media (max-width: 767px) {
     .explorer-bar :global(.seg) { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); width: 100%; }
     .explorer-bar :global(.seg button) { height: 44px; padding: 0; flex-direction: column; gap: 0; }

@@ -29,10 +29,8 @@ export async function moveQueued(
     return r;
   } catch (e) {
     undo();
-    if (e instanceof ApiError && e.code === 'run_not_queued') {
-      toast.info('It already started', `${run.name} left the queue before the move.`);
-      refresh();
-    } else toast.error(e, `Could not move ${run.name}`);
+    if (e instanceof ApiError && e.code === 'run_not_queued') (toast.info('It already started', `${run.name} left the queue before the move.`), refresh());
+    else toast.error(e, `Could not move ${run.name}`);
     return null;
   }
 }
@@ -55,16 +53,14 @@ export async function removeQueued(run: Pick<Run, 'id' | 'started'>): Promise<Ru
 }
 
 /** Builds canonical queue action menu items (`Start next`, `Move up`, `Move down`, `Remove from queue`). */
-export function queueItems(
+export const queueItems = (
   position: number, waiting: number, training: Pick<Run, 'name'> | null | undefined, move: (req: QueueRequest) => void, remove: () => void,
-): MenuItem[] {
-  const out: MenuItem[] = [];
-  if (position > 1 || !training) out.push({ label: startLabel(training), icon: ChevronsUp, onclick: () => move({ action: 'start' }) });
-  if (position > 1) out.push({ label: 'Move up', icon: ArrowUp, onclick: () => move({ action: 'up' }) });
-  if (position < waiting) out.push({ label: 'Move down', icon: ArrowDown, onclick: () => move({ action: 'down' }) });
-  out.push({ label: REMOVE_LABEL, icon: X, danger: true, onclick: remove });
-  return out;
-}
+): MenuItem[] => [
+  ...(position > 1 || !training ? [{ label: startLabel(training), icon: ChevronsUp, onclick: () => move({ action: 'start' }) }] : []),
+  ...(position > 1 ? [{ label: 'Move up', icon: ArrowUp, onclick: () => move({ action: 'up' }) }] : []),
+  ...(position < waiting ? [{ label: 'Move down', icon: ArrowDown, onclick: () => move({ action: 'down' }) }] : []),
+  { label: REMOVE_LABEL, icon: X, danger: true, onclick: remove },
+];
 
 export type Length = { lo: number; hi: number } | null;
 
@@ -72,6 +68,5 @@ export type Length = { lo: number; hi: number } | null;
 export function queueWait(left: number | null | undefined, lengths: readonly Length[]): { lo: number; hi: number; known: boolean } | null {
   const parts: Length[] = [...(left === undefined ? [] : [left === null ? null : { lo: left, hi: left }]), ...lengths];
   const got = parts.filter((p): p is { lo: number; hi: number } => p !== null);
-  if (!got.length) return null;
-  return { lo: got.reduce((a, p) => a + p.lo, 0), hi: got.reduce((a, p) => a + p.hi, 0), known: got.length === parts.length };
+  return got.length ? { lo: got.reduce((a, p) => a + p.lo, 0), hi: got.reduce((a, p) => a + p.hi, 0), known: got.length === parts.length } : null;
 }

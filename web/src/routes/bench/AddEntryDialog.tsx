@@ -1,7 +1,7 @@
 // "Add entry" dialog: run a local model, a coding agent, or upload external predictions (single or multi-part).
 import FileJson from '$icons/file-json';
 import Plus from '$icons/plus';
-import { bindable, computed, createUniqueId, css, effect, For, onCleanup, signal, tick, untrack } from 'fw';
+import { bindable, computed, createUniqueId, css, effect, For, onCleanup, signal, tick, untrack, type Signal } from 'fw';
 import { hub } from '$lib/api/index';
 import type { Bench, BenchCatalog, BenchEntry, LabelAgent, Model, StartBenchEntry } from '$lib/api/types';
 import { ExternalSendError, sendExternal, type PredictionSummary } from '$lib/bench/external';
@@ -29,20 +29,10 @@ import { agentMissingWhy, DialogFooter, useDialogForm, wholeInRange } from './di
 import { imagesText, noModelHelp } from './words';
 
 export type EntryKind = 'model' | 'agent' | 'external';
-export interface AddEntryDialogProps {
-  open?: boolean;
-  kind?: EntryKind;
-  bench: Bench;
-  catalog: BenchCatalog | undefined;
-  entries: readonly BenchEntry[];
-  models: readonly Model[] | undefined;
-  modelsError: unknown;
-  agents: readonly LabelAgent[] | undefined;
-  agentsError: unknown;
-  retryAgents: () => void;
-  choice: AgentChoice;
-  blockedReason?: string | null;
-  registerClose?: (fn: () => boolean) => void;
+interface AddEntryDialogProps {
+  open?: boolean; kind?: EntryKind; bench: Bench; catalog: BenchCatalog | undefined; entries: readonly BenchEntry[];
+  models: readonly Model[] | undefined; modelsError: unknown; agents: readonly LabelAgent[] | undefined; agentsError: unknown;
+  retryAgents: () => void; choice: AgentChoice; blockedReason?: string | null; registerClose?: (fn: () => boolean) => void;
   onstarted: (entry: BenchEntry) => void;
 }
 
@@ -67,10 +57,7 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
 
   effect(() => {
     cancelParse();
-    if (!open.get()) {
-      untrack(() => { disposeCheck(); check.set(null); reading.set(false); });
-      return;
-    }
+    if (!open.get()) return untrack(() => { disposeCheck(); check.set(null); reading.set(false); });
     nameEdited = false;
     untrack(() => {
       disposeCheck(); form.reset(); modelId.set(''); modelImages.set(''); modelConditions.set(true);
@@ -125,11 +112,7 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
         }
         if (imageIdsBenchId === id) imageIds.set(ids);
         return ids;
-      } catch {
-        return null;
-      } finally {
-        if (imageIdsTask === task) imageIdsTask = null;
-      }
+      } catch { return null; } finally { if (imageIdsTask === task) imageIdsTask = null; }
     })();
     return (imageIdsTask = task);
   }
@@ -150,16 +133,12 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
       const resolvedImageIds = imageIds.peek() && imageIdsBenchId === props.bench.id ? imageIds.peek() : await raceAbort(loadImageIds(), ctl.signal);
       if (isStale()) return;
       const catalog = props.catalog;
-      const c = await parseExternalPredictionsFile(
-        f,
-        {
-          imageIds: resolvedImageIds, classes: props.bench.classes.length,
-          plan: { conditions: props.bench.plan.conditions.map((x) => ({ condition: x.condition, severities: [...x.severities], weight: x.weight })) },
-          catalog: catalog?.conditions.map((x) => x.id) ?? props.bench.plan.conditions.map((x) => x.condition),
-          names: Object.fromEntries((catalog?.conditions ?? []).map((x) => [x.id, x.name])),
-        },
-        { signal: ctl.signal },
-      );
+      const c = await parseExternalPredictionsFile(f, {
+        imageIds: resolvedImageIds, classes: props.bench.classes.length,
+        plan: { conditions: props.bench.plan.conditions.map((x) => ({ condition: x.condition, severities: [...x.severities], weight: x.weight })) },
+        catalog: catalog?.conditions.map((x) => x.id) ?? props.bench.plan.conditions.map((x) => x.condition),
+        names: Object.fromEntries((catalog?.conditions ?? []).map((x) => [x.id, x.name])),
+      }, { signal: ctl.signal });
       if (isStale()) { if (c.ok) c.session.dispose(); return; }
       check.set(c);
       if (c.ok) {
@@ -177,10 +156,11 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
     }
   }
 
+  const okSession = computed(() => { const c = check.get(); return c?.ok ? c.session : null; });
   const condName = (id: string) => props.catalog?.conditions.find((c) => c.id === id)?.name ?? id;
-  const parts = computed(() => (check.get()?.ok ? (check.get() as { ok: true; session: { partsCount: number } }).session.partsCount : 0));
+  const parts = computed(() => okSession.get()?.partsCount ?? 0);
   const api = computed(() => `${hub.serverUrl.replace(/\/$/, '')}/api/bench/benchmarks/${props.bench.id}`);
-  const okSummary = (): PredictionSummary => (check.get()?.ok ? (check.get() as { ok: true; session: { summary: PredictionSummary } }).session.summary : EMPTY_SUMMARY);
+  const okSummary = (): PredictionSummary => okSession.get()?.summary ?? EMPTY_SUMMARY;
   const okText = () => {
     const s = okSummary();
     return `${imagesText(s.images)} answered · ${s.conditions.length ? `${s.conditions.length} of ${props.bench.plan.conditions.length} conditions` : 'unchanged only'} · ${num(s.boxes)} boxes${s.scores ? ' with confidences' : ', no confidences'}`;
@@ -222,16 +202,11 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
     const benchId = props.bench.id;
     let resumeNav: (() => void) | null = null;
     try {
-      const entry = await sendExternal(
-        {
-          start: (b) => hub.api.startBenchEntry(benchId, b), send: (id, ps) => hub.api.sendBenchPredictions(benchId, id, ps),
-          finish: (id) => hub.api.finishBenchEntry(benchId, id), get: (id) => hub.api.benchEntry(benchId, id),
-          stop: (id) => hub.api.stopBenchEntry(benchId, id), remove: (id) => hub.api.deleteBenchEntry(benchId, id),
-        },
-        { name: extName.peek().trim(), scored: scored.peek(), source: c.session, plan: props.bench.plan },
-        (p) => sending.set({ sent: p.sent, total: p.total }),
-        abort.signal,
-      );
+      const entry = await sendExternal({
+        start: (b) => hub.api.startBenchEntry(benchId, b), send: (id, ps) => hub.api.sendBenchPredictions(benchId, id, ps),
+        finish: (id) => hub.api.finishBenchEntry(benchId, id), get: (id) => hub.api.benchEntry(benchId, id),
+        stop: (id) => hub.api.stopBenchEntry(benchId, id), remove: (id) => hub.api.deleteBenchEntry(benchId, id),
+      }, { name: extName.peek().trim(), scored: scored.peek(), source: c.session, plan: props.bench.plan }, (p) => sending.set({ sent: p.sent, total: p.total }), abort.signal);
       sending.set(null); confirmStop.set(false); abort = null; pendingNav = null;
       open.set(false); props.onstarted(entry);
     } catch (err) {
@@ -261,12 +236,16 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
       if (!b) return;
       const entry = await hub.api.startBenchEntry(props.bench.id, b);
       open.set(false); props.onstarted(entry);
-    } catch (err) {
-      form.error.set(err);
-    } finally {
-      form.busy.set(false);
-    }
+    } catch (err) { form.error.set(err); } finally { form.busy.set(false); }
   }
+
+  const imagesField = (id: string, val: Signal<string>, hint: () => string, placeholder?: string) => (
+    <Field label="Images" for={`${uid}-${id}`} error={imagesShown.get()} hint={hint()}>
+      <div class="narrow"><Input id={`${uid}-${id}`} bind:value={val} inputmode="numeric" placeholder={placeholder} invalid={!!imagesShown.get()} /></div>
+    </Field>
+  );
+  const condSwitch = (label: string, val: Signal<boolean>, hint: () => string) =>
+    props.bench.plan.conditions.length ? <Switch label={label} bind:checked={val} hint={hint()} /> : null;
 
   return (
     <Dialog
@@ -319,24 +298,14 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
                   <For each={props.bench.classes} key={(c) => c}>
                     {(c, i) => {
                       const has = () => knows.get().has(c().toLowerCase());
-                      return (
-                        <li class="chip" class:miss={!has()}>
-                          {has() ? <span class="sw" style:background={classColor(i())} /> : null}
-                          <span>{c()}</span>
-                          <span class="sr-only">{has() ? ', known' : ', missing: scores 0'}</span>
-                        </li>
-                      );
+                      return <li class="chip" class:miss={!has()}>{has() ? <span class="sw" style:background={classColor(i())} /> : null}<span>{c()}</span><span class="sr-only">{has() ? ', known' : ', missing: scores 0'}</span></li>;
                     }}
                   </For>
                 </ul>
               </div>
             ) : null}
-            <Field label="Images" for={`${uid}-mimages`} error={imagesShown.get()} hint="Empty runs all of them. Fewer runs the first of the benchmark's seeded order, a fair sample, but the entry is partial.">
-              <div class="narrow"><Input id={`${uid}-mimages`} bind:value={modelImages} inputmode="numeric" placeholder={`All ${num(props.bench.images)}`} invalid={!!imagesShown.get()} /></div>
-            </Field>
-            {props.bench.plan.conditions.length ? (
-              <Switch label="Run the plan's conditions" bind:checked={modelConditions} hint={modelConditions.get() ? `${passes.get()} more passes over each image: ${props.bench.plan.conditions.length} conditions at their severities.` : 'Off: the unchanged images only. There is no robustness axis, and the entry is partial.'} />
-            ) : null}
+            {imagesField('mimages', modelImages, () => "Empty runs all of them. Fewer runs the first of the benchmark's seeded order, a fair sample, but the entry is partial.", `All ${num(props.bench.images)}`)}
+            {condSwitch("Run the plan's conditions", modelConditions, () => modelConditions.get() ? `${passes.get()} more passes over each image: ${props.bench.plan.conditions.length} conditions at their severities.` : 'Off: the unchanged images only. There is no robustness axis, and the entry is partial.')}
             {ahead.get() ? <p class="note">Model entries run one at a time: it waits for {ahead.get()!.name}.</p> : null}
           </>
         ) : kind.get() === 'agent' ? (
@@ -348,12 +317,8 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
             <div class="agent">
               <AgentFields agents={props.agents} agentsError={props.agentsError} retryAgents={props.retryAgents} choice={props.choice} effortHint={(a) => `More effort means more reasoning tokens per image and a slower entry. The default, ${a.default_effort}, is the best value for ${a.name}.`} />
             </div>
-            <Field label="Images" for={`${uid}-aimages`} error={imagesShown.get()} hint={agent.get() && agentCalls.get() ? `The first of the benchmark's seeded order, a fair sample: about ${num(agentCalls.get())} calls to ${agent.get()!.name} (${modelLabel(props.choice.model || null, agent.get())}).` : "The first of the benchmark's seeded order, a fair sample."}>
-              <div class="narrow"><Input id={`${uid}-aimages`} bind:value={agentImages} inputmode="numeric" invalid={!!imagesShown.get()} /></div>
-            </Field>
-            {props.bench.plan.conditions.length ? (
-              <Switch label="Also run the plan's conditions" bind:checked={agentConditions} hint={agentConditions.get() ? `Each image again under ${passes.get()} conditions and severities: ${1 + passes.get()} times the calls.` : 'Off by default: every condition is another call per image.'} />
-            ) : null}
+            {imagesField('aimages', agentImages, () => agent.get() && agentCalls.get() ? `The first of the benchmark's seeded order, a fair sample: about ${num(agentCalls.get())} calls to ${agent.get()!.name} (${modelLabel(props.choice.model || null, agent.get())}).` : "The first of the benchmark's seeded order, a fair sample.")}
+            {condSwitch("Also run the plan's conditions", agentConditions, () => agentConditions.get() ? `Each image again under ${passes.get()} conditions and severities: ${1 + passes.get()} times the calls.` : 'Off by default: every condition is another call per image.')}
           </>
         ) : (
           <>
@@ -371,7 +336,7 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
                   <Progress value={sending.get()!.total ? sending.get()!.sent / sending.get()!.total : 0} size="sm" tone="accent" label="Predictions sent" />
                   <p class="f-state num">Sending predictions · {num(sending.get()!.sent)} of {num(sending.get()!.total)} records</p>
                 </div>
-              ) : check.get()?.ok ? (
+              ) : okSession.get() ? (
                 <p class="f-state ok num" role="status">
                   {okText()}
                   {okSummary().missing.length && okSummary().conditions.length ? `. Left out: ${okSummary().missing.map(condName).join(', ')}; the entry is partial.` : ''}
@@ -439,7 +404,5 @@ css`
   .how[open] .chev { transform: rotate(45deg); }
   .how-body { margin-top: var(--space-2); color: var(--text-secondary); }
   .why { margin-right: auto; align-self: center; font-size: var(--type-sm-size); color: var(--text-secondary); }
-  @media (max-width: 767px) {
-    .why { flex-basis: 100%; }
-  }
+  @media (max-width: 767px) { .why { flex-basis: 100%; } }
 `;
