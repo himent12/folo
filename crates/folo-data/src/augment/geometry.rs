@@ -408,11 +408,35 @@ pub(crate) fn long_side_dims(w: u32, h: u32, long: u32) -> (u32, u32) {
     (((w as f64 * r).round() as u32).max(1), ((h as f64 * r).round() as u32).max(1))
 }
 
+/// Target `(width, height)` after scaling `(w, h)` to fit inside `out_w x out_h` while keeping its aspect ratio.
+/// Matches `Letterbox::compute(w, h, out_w, out_h, &LetterboxOptions::default()).resized` and delegates to
+/// [`long_side_dims`] when `out_w == out_h` so the square path stays bit-for-bit identical.
+pub(crate) fn fit_rect_dims(w: u32, h: u32, out_w: u32, out_h: u32) -> (u32, u32) {
+    if out_w == out_h {
+        return long_side_dims(w, h, out_w);
+    }
+    let r = (out_w as f64 / w as f64).min(out_h as f64 / h as f64);
+    (((w as f64 * r).round() as u32).clamp(1, out_w), ((h as f64 * r).round() as u32).clamp(1, out_h))
+}
+
 /// Resizes a sample so its long side is `long` pixels (keeping the aspect ratio). Boxes are normalised, so they do
 /// not change.
 pub fn resize_long_side(s: Sample, long: u32) -> Sample {
     let (w, h) = (s.image.width, s.image.height);
     let (nw, nh) = long_side_dims(w, h, long);
+    if (nw, nh) == (w, h) {
+        return s;
+    }
+    let image = crate::resize::resize(&s.image, nw, nh);
+    crate::buffers::recycle(s.image.data);
+    Sample { image, boxes: s.boxes }
+}
+
+/// Resizes a sample to fit inside `out_w x out_h` (keeping the aspect ratio). Boxes are normalised, so they do not
+/// change.
+pub(crate) fn resize_fit_rect(s: Sample, out_w: u32, out_h: u32) -> Sample {
+    let (w, h) = (s.image.width, s.image.height);
+    let (nw, nh) = fit_rect_dims(w, h, out_w, out_h);
     if (nw, nh) == (w, h) {
         return s;
     }

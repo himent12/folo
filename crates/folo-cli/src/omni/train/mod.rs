@@ -522,13 +522,6 @@ fn build_vision_trainer(
         Some(sz) => parse_size(sz, 32, 1024, 32)?,
         None => [64, 64],
     };
-    if res[0] != res[1] {
-        return Err(invalid_config(format!(
-            "`--mode vision-only` requires a square `--size`, got {}x{}",
-            res[0], res[1]
-        ))
-        .hint("pass a square multiple of 32 such as `--size 64` or `--size 128`"));
-    }
     let class_names = train_ds.class_names().to_vec();
     if class_names.is_empty() {
         return Err(rt_err("invalid_dataset", "vision dataset has zero classes"));

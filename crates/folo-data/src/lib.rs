@@ -120,7 +120,7 @@ pub use loader::{
     Batch, BatchRecycler, DataLoader, EpochIter, ImageMeta, LoaderConfig, Throughput, multi_scale_bounds,
     multi_scale_imgsz,
 };
-pub use ram_cache::{CacheMode, RAM_CACHE_SHARE, ram_cache_bytes};
+pub use ram_cache::{CacheMode, RAM_CACHE_SHARE, ram_cache_bytes, ram_cache_bytes_rect};
 pub use rng::{Rng, mix_seed, splitmix64};
 pub use split::{
     SplitConfig, SplitIndices, split_dataset, split_file_dataset, split_indices, stratified_indices,

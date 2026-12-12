@@ -29,6 +29,7 @@ mod objective_grad;
 mod perceptual_and_fp_cal;
 mod r1_review_regressions;
 mod rare_class_oversample;
+mod rect_vision;
 mod resume_and_gpu;
 mod vision_transfer;
 

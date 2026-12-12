@@ -72,13 +72,8 @@ impl AuxVisionState {
                     .into(),
             ));
         }
-        if mcfg.image_size[0] != mcfg.image_size[1] {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainer::with_aux_vision_dataset requires square model image_size for DataLoader, got {:?}",
-                mcfg.image_size
-            )));
-        }
-        let imgsz = mcfg.image_size[0] as u32;
+        let size = [mcfg.image_size[0] as u32, mcfg.image_size[1] as u32];
+        let imgsz = size[0].max(size[1]);
         validate_dataset_classes("auxiliary vision dataset", ds.class_names(), mcfg)?;
         if tcfg.mode == OmniTrainMode::Joint
             && let Some(world_classes) = world_box_classes
@@ -90,7 +85,7 @@ impl AuxVisionState {
             )));
         }
         let cache = if tcfg.cache_ram { CacheMode::Ram } else { CacheMode::None };
-        let loader = DataLoader::new(
+        let loader = DataLoader::new_rect(
             ds,
             LoaderConfig {
                 batch_size: tcfg.batch_size,
@@ -107,6 +102,7 @@ impl AuxVisionState {
                 cache,
                 ..LoaderConfig::default()
             },
+            size,
         )?;
         if loader.batches_per_epoch() == 0 {
             return Err(OmniError::Invalid(

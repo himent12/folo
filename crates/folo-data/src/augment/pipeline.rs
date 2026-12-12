@@ -3,19 +3,19 @@
 
 use super::copy_paste::copy_paste;
 use super::geometry::{
-    flip_lr_image, flip_ud_image, long_side_dims, random_affine_matrix, transform_boxes_in_place,
+    fit_rect_dims, flip_lr_image, flip_ud_image, random_affine_matrix, transform_boxes_in_place,
 };
 use super::hsv::{HsvTables, apply_hsv_tables, random_hsv_tables};
-use super::mosaic::{mixup_weight, mosaic_plane};
+use super::mosaic::{mixup_weight, mosaic_affine_rect, mosaic_plane_rect};
 use super::photometric::{
     apply_erasing_image, apply_erasing_planar, box_blur_3x3, filter_erased_boxes, plan_erasing,
     random_erasing, to_grayscale,
 };
-use super::{AugmentConfig, flip_lr, flip_ud, mixup, mosaic_affine, random_hsv};
+use super::{AugmentConfig, flip_lr, flip_ud, mixup, random_hsv};
 use crate::bbox::BBox;
 use crate::buffers::{self, scratch_u8};
 use crate::dataset::Dataset;
-use crate::error::Result;
+use crate::error::{DataError, Result};
 use crate::image::{Image, Sample};
 use crate::letterbox::{Letterbox, LetterboxOptions, PAD_VALUE, letterbox};
 use crate::ram_cache::Entry as RamEntry;
@@ -76,9 +76,9 @@ impl FetchedSample {
         }
     }
 
-    fn into_resized_long_side(self, long: u32) -> Self {
+    fn into_fit_rect(self, [out_w, out_h]: [u32; 2]) -> Self {
         let (w, h) = (self.sample().image.width, self.sample().image.height);
-        let (nw, nh) = long_side_dims(w, h, long);
+        let (nw, nh) = fit_rect_dims(w, h, out_w, out_h);
         if (nw, nh) == (w, h) {
             return self;
         }
@@ -111,13 +111,13 @@ fn map_letterbox_boxes(
     src: &Sample,
     orig_size: [u32; 2],
     lb_img: Letterbox,
-    s: u32,
+    [ow, oh]: [u32; 2],
     opts: &LetterboxOptions,
 ) -> (Vec<BBox>, Letterbox) {
     let lb = if [src.image.width, src.image.height] == orig_size {
         lb_img
     } else {
-        let orig = Letterbox::compute(orig_size[0], orig_size[1], s, s, opts);
+        let orig = Letterbox::compute(orig_size[0], orig_size[1], ow, oh, opts);
         if (orig.resized, orig.out, orig.pad) == (lb_img.resized, lb_img.out, lb_img.pad) {
             orig
         } else {
@@ -162,10 +162,10 @@ struct LetterboxTile {
 }
 
 impl LetterboxTile {
-    fn prepare(f: FetchedSample, s: u32) -> Self {
+    fn prepare(f: FetchedSample, out: [u32; 2]) -> Self {
         let (opts, src) = (LetterboxOptions::default(), f.sample());
-        let lb_img = Letterbox::compute(src.image.width, src.image.height, s, s, &opts);
-        let (boxes, letterbox) = map_letterbox_boxes(src, f.orig_size(), lb_img, s, &opts);
+        let lb_img = Letterbox::compute(src.image.width, src.image.height, out[0], out[1], &opts);
+        let (boxes, letterbox) = map_letterbox_boxes(src, f.orig_size(), lb_img, out, &opts);
         let ([rw, rh], [left, top]) = (lb_img.resized, lb_img.pad.map(|v| v as i64));
         let resized = ((src.image.width, src.image.height) != (rw, rh))
             .then(|| crate::resize::resize(&src.image, rw, rh));
@@ -173,11 +173,11 @@ impl LetterboxTile {
         LetterboxTile { f, resized, dst_rect: [left, top, left + rw as i64, top + rh as i64], boxes, meta }
     }
 
-    fn plane(&self, s: u32) -> Plane<'_> {
+    fn plane(&self, [ow, oh]: [u32; 2]) -> Plane<'_> {
         let img = self.resized.as_ref().unwrap_or(&self.f.sample().image);
         Plane {
-            width: s,
-            height: s,
+            width: ow,
+            height: oh,
             fill: [PAD_VALUE; 3],
             tiles: PlaneTiles::single(Tile { img, dst: self.dst_rect, src: [0, 0] }),
         }
@@ -194,21 +194,37 @@ impl LetterboxTile {
 fn fetch_mosaic_parts<F: Fn(usize) -> Result<FetchedSample>>(
     index: usize,
     len: usize,
-    s: u32,
+    out: [u32; 2],
     fetch: &F,
     rng: &mut Rng,
 ) -> Result<([FetchedSample; 4], PrimaryMeta)> {
     let ids = [index, rng.below(len), rng.below(len), rng.below(len)];
     let p0 = fetch(ids[0])?;
-    let meta =
-        PrimaryMeta { index: p0.index(), orig_size: p0.orig_size(), letterbox: Letterbox::identity(s, s) };
+    let meta = PrimaryMeta {
+        index: p0.index(),
+        orig_size: p0.orig_size(),
+        letterbox: Letterbox::identity(out[0], out[1]),
+    };
     let parts = [
-        p0.into_resized_long_side(s),
-        fetch(ids[1])?.into_resized_long_side(s),
-        fetch(ids[2])?.into_resized_long_side(s),
-        fetch(ids[3])?.into_resized_long_side(s),
+        p0.into_fit_rect(out),
+        fetch(ids[1])?.into_fit_rect(out),
+        fetch(ids[2])?.into_fit_rect(out),
+        fetch(ids[3])?.into_fit_rect(out),
     ];
     Ok((parts, meta))
+}
+
+fn check_output_size([ow, oh]: [u32; 2]) -> Result<()> {
+    if ow == 0 || oh == 0 || ow > u32::MAX / 2 || oh > u32::MAX / 2 {
+        return Err(DataError::Config(format!(
+            "output size must be in 1..={} per side, got {ow}x{oh}",
+            u32::MAX / 2
+        )));
+    }
+    if u64::from(ow) * u64::from(oh) > (isize::MAX as u64) / 3 {
+        return Err(DataError::Config(format!("output {ow}x{oh} overflows the RGB buffer")));
+    }
+    Ok(())
 }
 
 /// Metadata and transformed boxes of a sample written straight into a planar batch buffer.
@@ -366,6 +382,17 @@ impl TrainTransform {
         self.apply(index, ds.len(), &|i| ds.get(i).map(|s| Fetched::decoded(i, s)), rng)
     }
 
+    /// Produces the transformed sample for `index` of `ds` at rectangular output `size = [width, height]`.
+    pub fn apply_dataset_rect(
+        &self,
+        size: [u32; 2],
+        ds: &dyn Dataset,
+        index: usize,
+        rng: &mut Rng,
+    ) -> Result<Transformed> {
+        self.apply_rect(size, index, ds.len(), &|i| ds.get(i).map(|s| Fetched::decoded(i, s)), rng)
+    }
+
     /// Produces the transformed sample for dataset `index`.
     pub fn apply<F: Fn(usize) -> Result<Fetched>>(
         &self,
@@ -374,13 +401,25 @@ impl TrainTransform {
         fetch: &F,
         rng: &mut Rng,
     ) -> Result<Transformed> {
+        self.apply_rect([self.imgsz, self.imgsz], index, len, fetch, rng)
+    }
+
+    /// Produces the transformed sample for dataset `index` at rectangular output `size = [width, height]`.
+    pub fn apply_rect<F: Fn(usize) -> Result<Fetched>>(
+        &self,
+        size: [u32; 2],
+        index: usize,
+        len: usize,
+        fetch: &F,
+        rng: &mut Rng,
+    ) -> Result<Transformed> {
+        check_output_size(size)?;
         let fetch_owned = |i| fetch(i).map(FetchedSample::Owned);
         let Some(cfg) = &self.augment else {
             let f = fetch_owned(index)?;
             let opts = LetterboxOptions::default();
-            let (image, lb_img) = letterbox(&f.sample().image, self.imgsz, self.imgsz, &opts);
-            let (boxes, letterbox) =
-                map_letterbox_boxes(f.sample(), f.orig_size(), lb_img, self.imgsz, &opts);
+            let (image, lb_img) = letterbox(&f.sample().image, size[0], size[1], &opts);
+            let (boxes, letterbox) = map_letterbox_boxes(f.sample(), f.orig_size(), lb_img, size, &opts);
             let (out_index, orig_size) = (f.index(), f.orig_size());
             f.recycle();
             return Ok(Transformed {
@@ -390,14 +429,14 @@ impl TrainTransform {
                 letterbox,
             });
         };
-        let mut out = self.one(cfg, index, len, &fetch_owned, rng)?;
+        let mut out = self.one(cfg, size, index, len, &fetch_owned, rng)?;
         if self.mosaic && rng.chance(cfg.copy_paste) {
-            let donor = fetch_owned(rng.below(len))?.into_resized_long_side(self.imgsz);
+            let donor = fetch_owned(rng.below(len))?.into_fit_rect(size);
             copy_paste(&mut out.sample, donor.sample(), &cfg.box_filter(), rng);
             donor.recycle();
         }
         if self.mosaic && rng.chance(cfg.mixup) {
-            let other = self.one(cfg, rng.below(len), len, &fetch_owned, rng)?;
+            let other = self.one(cfg, size, rng.below(len), len, &fetch_owned, rng)?;
             mixup(&mut out.sample, &other.sample, rng);
             buffers::recycle(other.sample.image.data);
         }
@@ -420,18 +459,19 @@ impl TrainTransform {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn warp_or_fuse_plane(
         &self,
         plane: &Plane,
+        [ow, oh]: [u32; 2],
         boxes: &mut Vec<BBox>,
         orig_areas: Option<&[f32]>,
         cfg: &AugmentConfig,
         rng: &mut Rng,
         dst: &mut PlanarDst<'_>,
     ) -> PlaneOutcome {
-        let s = self.imgsz;
-        let m = random_affine_matrix(plane.width, plane.height, s, s, cfg, rng);
-        let is_id = m.is_identity() && (plane.width, plane.height) == (s, s);
+        let m = random_affine_matrix(plane.width, plane.height, ow, oh, cfg, rng);
+        let is_id = m.is_identity() && (plane.width, plane.height) == (ow, oh);
         if !is_id {
             transform_boxes_in_place(
                 boxes,
@@ -439,8 +479,8 @@ impl TrainTransform {
                 plane.width,
                 plane.height,
                 &m,
-                s,
-                s,
+                ow,
+                oh,
                 &cfg.box_filter(),
             );
         }
@@ -448,14 +488,14 @@ impl TrainTransform {
             return PlaneOutcome::NeedsCopyPaste(if is_id {
                 plane.render()
             } else {
-                warp_plane(plane, &m, s, s)
+                warp_plane(plane, &m, ow, oh)
             });
         }
         if self.mosaic && rng.chance(cfg.mixup) {
             return PlaneOutcome::NeedsMixup(if is_id {
                 plane.render()
             } else {
-                warp_plane(plane, &m, s, s)
+                warp_plane(plane, &m, ow, oh)
             });
         }
         let hsv = random_hsv_tables(cfg.hsv, rng);
@@ -464,7 +504,7 @@ impl TrainTransform {
             (rng.chance(cfg.blur_prob), rng.chance(cfg.gray_prob), rng.chance(cfg.erasing_prob));
         flip_boxes(boxes, do_ud, do_lr);
         if do_blur || do_gray {
-            let mut img = if is_id { plane.render() } else { warp_plane(plane, &m, s, s) };
+            let mut img = if is_id { plane.render() } else { warp_plane(plane, &m, ow, oh) };
             finish_image_post_flip(
                 &mut img,
                 boxes,
@@ -480,50 +520,51 @@ impl TrainTransform {
             buffers::recycle(img.data);
             return PlaneOutcome::Fused;
         }
-        warp_plane_fused(plane, &m, s, s, hsv.as_ref(), do_ud, do_lr, dst);
+        warp_plane_fused(plane, &m, ow, oh, hsv.as_ref(), do_ud, do_lr, dst);
         if do_erase {
-            let plan = plan_erasing(s, s, rng);
-            apply_erasing_planar(dst, s, &plan);
-            filter_erased_boxes(boxes, s, s, &plan);
+            let plan = plan_erasing(ow, oh, rng);
+            apply_erasing_planar(dst, ow, &plan);
+            filter_erased_boxes(boxes, ow, oh, &plan);
         }
         PlaneOutcome::Fused
     }
 
-    /// Produces the transformed sample straight into planar `dst` (`u8` or `f32 / 255.0`), bit-exact with [`Self::apply`].
+    /// Write directly into planar `dst` for `[width, height]`, matching [`Self::apply_rect`].
     pub(crate) fn apply_into_planar<F: Fn(usize) -> Result<FetchedSample>>(
         &self,
+        size: [u32; 2],
         index: usize,
         len: usize,
         fetch: &F,
         rng: &mut Rng,
         dst: &mut PlanarDst<'_>,
     ) -> Result<ProducedMeta> {
-        let s = self.imgsz;
+        check_output_size(size)?;
         let Some(cfg) = &self.augment else {
             let f = fetch(index)?;
             let (opts, src) = (LetterboxOptions::default(), f.sample());
-            let lb_img = Letterbox::compute(src.image.width, src.image.height, s, s, &opts);
+            let lb_img = Letterbox::compute(src.image.width, src.image.height, size[0], size[1], &opts);
             lb_img.apply_planar_dst(&src.image, PAD_VALUE, dst);
             let (orig_size, out_index) = (f.orig_size(), f.index());
-            let (boxes, letterbox) = map_letterbox_boxes(src, orig_size, lb_img, s, &opts);
+            let (boxes, letterbox) = map_letterbox_boxes(src, orig_size, lb_img, size, &opts);
             f.recycle();
             return Ok(ProducedMeta { index: out_index, orig_size, letterbox, boxes });
         };
 
         let (meta, boxes, outcome) = if self.mosaic && rng.chance(cfg.mosaic) {
-            let (parts, meta) = fetch_mosaic_parts(index, len, s, fetch, rng)?;
-            let (plane, mut boxes, orig_areas) = mosaic_plane(
+            let (parts, meta) = fetch_mosaic_parts(index, len, size, fetch, rng)?;
+            let (plane, mut boxes, orig_areas) = mosaic_plane_rect(
                 [parts[0].sample(), parts[1].sample(), parts[2].sample(), parts[3].sample()],
-                s,
+                size,
                 rng,
             );
-            let outcome = self.warp_or_fuse_plane(&plane, &mut boxes, Some(&orig_areas), cfg, rng, dst);
+            let outcome = self.warp_or_fuse_plane(&plane, size, &mut boxes, Some(&orig_areas), cfg, rng, dst);
             parts.into_iter().for_each(FetchedSample::recycle);
             (meta, boxes, outcome)
         } else {
-            let mut tile = LetterboxTile::prepare(fetch(index)?, s);
+            let mut tile = LetterboxTile::prepare(fetch(index)?, size);
             let (meta, mut boxes) = (tile.meta, std::mem::take(&mut tile.boxes));
-            let outcome = self.warp_or_fuse_plane(&tile.plane(s), &mut boxes, None, cfg, rng, dst);
+            let outcome = self.warp_or_fuse_plane(&tile.plane(size), size, &mut boxes, None, cfg, rng, dst);
             tile.recycle();
             (meta, boxes, outcome)
         };
@@ -531,10 +572,10 @@ impl TrainTransform {
         match outcome {
             PlaneOutcome::Fused => Ok(meta.into_produced(boxes)),
             PlaneOutcome::NeedsCopyPaste(img) => {
-                self.finish_copy_paste_into_planar(cfg, meta, img, boxes, len, fetch, rng, dst)
+                self.finish_copy_paste_into_planar(cfg, size, meta, img, boxes, len, fetch, rng, dst)
             }
             PlaneOutcome::NeedsMixup(img) => {
-                self.finish_mixup_into_planar(cfg, meta, img, boxes, len, fetch, rng, dst)
+                self.finish_mixup_into_planar(cfg, size, meta, img, boxes, len, fetch, rng, dst)
             }
         }
     }
@@ -543,6 +584,7 @@ impl TrainTransform {
     fn finish_copy_paste_into_planar<F: Fn(usize) -> Result<FetchedSample>>(
         &self,
         cfg: &AugmentConfig,
+        size: [u32; 2],
         meta: PrimaryMeta,
         img: Image,
         boxes: Vec<BBox>,
@@ -552,7 +594,7 @@ impl TrainTransform {
         dst: &mut PlanarDst<'_>,
     ) -> Result<ProducedMeta> {
         let donor = match fetch(rng.below(len)) {
-            Ok(d) => d.into_resized_long_side(self.imgsz),
+            Ok(d) => d.into_fit_rect(size),
             Err(e) => {
                 buffers::recycle(img.data);
                 return Err(e);
@@ -563,7 +605,7 @@ impl TrainTransform {
         donor.recycle();
         let Sample { mut image, mut boxes } = sample;
         if self.mosaic && rng.chance(cfg.mixup) {
-            return self.finish_mixup_into_planar(cfg, meta, image, boxes, len, fetch, rng, dst);
+            return self.finish_mixup_into_planar(cfg, size, meta, image, boxes, len, fetch, rng, dst);
         }
         let hsv = random_hsv_tables(cfg.hsv, rng);
         let (do_ud, do_lr) = (rng.chance(cfg.flipud), rng.chance(cfg.fliplr));
@@ -590,6 +632,7 @@ impl TrainTransform {
     fn finish_mixup_into_planar<F: Fn(usize) -> Result<FetchedSample>>(
         &self,
         cfg: &AugmentConfig,
+        size: [u32; 2],
         meta: PrimaryMeta,
         mut img: Image,
         mut boxes: Vec<BBox>,
@@ -598,7 +641,7 @@ impl TrainTransform {
         rng: &mut Rng,
         dst: &mut PlanarDst<'_>,
     ) -> Result<ProducedMeta> {
-        let other = match self.one(cfg, rng.below(len), len, fetch, rng) {
+        let other = match self.one(cfg, size, rng.below(len), len, fetch, rng) {
             Ok(o) => o,
             Err(e) => {
                 buffers::recycle(img.data);
@@ -634,9 +677,9 @@ impl TrainTransform {
             buffers::recycle(other.sample.image.data);
             buffers::recycle(img.data);
             if do_erase {
-                let plan = plan_erasing(self.imgsz, self.imgsz, rng);
-                apply_erasing_planar(dst, self.imgsz, &plan);
-                filter_erased_boxes(&mut boxes, self.imgsz, self.imgsz, &plan);
+                let plan = plan_erasing(size[0], size[1], rng);
+                apply_erasing_planar(dst, size[0], &plan);
+                filter_erased_boxes(&mut boxes, size[0], size[1], &plan);
             }
         }
         Ok(meta.into_produced(boxes))
@@ -645,32 +688,33 @@ impl TrainTransform {
     fn one<F: Fn(usize) -> Result<FetchedSample>>(
         &self,
         cfg: &AugmentConfig,
+        out: [u32; 2],
         index: usize,
         len: usize,
         fetch: &F,
         rng: &mut Rng,
     ) -> Result<Transformed> {
-        let s = self.imgsz;
+        let [ow, oh] = out;
         if self.mosaic && rng.chance(cfg.mosaic) {
-            let (parts, meta) = fetch_mosaic_parts(index, len, s, fetch, rng)?;
-            let sample = mosaic_affine(
+            let (parts, meta) = fetch_mosaic_parts(index, len, out, fetch, rng)?;
+            let sample = mosaic_affine_rect(
                 [parts[0].sample(), parts[1].sample(), parts[2].sample(), parts[3].sample()],
-                s,
+                out,
                 cfg,
                 rng,
             );
             parts.into_iter().for_each(FetchedSample::recycle);
             Ok(meta.into_transformed(sample))
         } else {
-            let mut tile = LetterboxTile::prepare(fetch(index)?, s);
+            let mut tile = LetterboxTile::prepare(fetch(index)?, out);
             let (meta, mut boxes) = (tile.meta, std::mem::take(&mut tile.boxes));
-            let m = random_affine_matrix(s, s, s, s, cfg, rng);
-            let plane = tile.plane(s);
+            let m = random_affine_matrix(ow, oh, ow, oh, cfg, rng);
+            let plane = tile.plane(out);
             let image = if m.is_identity() {
                 plane.render()
             } else {
-                transform_boxes_in_place(&mut boxes, None, s, s, &m, s, s, &cfg.box_filter());
-                warp_plane(&plane, &m, s, s)
+                transform_boxes_in_place(&mut boxes, None, ow, oh, &m, ow, oh, &cfg.box_filter());
+                warp_plane(&plane, &m, ow, oh)
             };
             tile.recycle();
             Ok(meta.into_transformed(Sample { image, boxes }))
@@ -681,6 +725,7 @@ impl TrainTransform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::augment::mosaic_affine;
     use crate::dataset::{InMemoryDataset, Split};
 
     #[test]
@@ -752,7 +797,7 @@ mod tests {
                 && applied.sample.boxes.iter().any(|b| b.class == 1)
         );
 
-        let (ds, plane) = (make_ds(parts), (s * s) as usize);
+        let ds = make_ds(parts);
         for aug in [
             cfg,
             AugmentConfig { degrees: 12.0, shear: 4.0, fliplr: 0.5, flipud: 0.5, ..cfg },
@@ -777,32 +822,41 @@ mod tests {
             },
         ] {
             let tf = TrainTransform::train(s, aug, 0, 0);
-            let mut rng_apply = Rng::new(42);
-            let want = tf.apply_dataset(&ds, 0, &mut rng_apply).unwrap();
-            let (mut r, mut g, mut b) = (vec![0u8; plane], vec![0u8; plane], vec![0u8; plane]);
-            let mut rng_planar = Rng::new(42);
-            let meta = tf
-                .apply_into_planar(
-                    0,
-                    ds.len(),
-                    &|i| ds.get(i).map(|sm| FetchedSample::decoded(i, sm)),
-                    &mut rng_planar,
-                    &mut PlanarDst::U8 { r: &mut r, g: &mut g, b: &mut b },
-                )
+            for size in [[s, s], [s, s / 2], [s / 2, s]] {
+                let plane = (size[0] * size[1]) as usize;
+                let mut rng_apply = Rng::new(42);
+                let want = if size == [s, s] {
+                    tf.apply_dataset(&ds, 0, &mut rng_apply)
+                } else {
+                    tf.apply_dataset_rect(size, &ds, 0, &mut rng_apply)
+                }
                 .unwrap();
-            assert_eq!(rng_apply.next_u64(), rng_planar.next_u64(), "rng stream diverged for {aug:?}");
-            assert_eq!(meta.boxes.len(), want.sample.boxes.len());
-            for (gb, wb) in meta.boxes.iter().zip(&want.sample.boxes) {
-                assert_eq!(gb.class, wb.class);
-                assert_eq!(
-                    [gb.cx.to_bits(), gb.cy.to_bits(), gb.w.to_bits(), gb.h.to_bits()],
-                    [wb.cx.to_bits(), wb.cy.to_bits(), wb.w.to_bits(), wb.h.to_bits()],
-                );
-            }
-            let pixels = want.sample.image.data.as_chunks::<3>().0;
-            assert_eq!(pixels.len(), plane);
-            for (i, px) in pixels.iter().enumerate() {
-                assert_eq!([r[i], g[i], b[i]], *px);
+                let (mut r, mut g, mut b) = (vec![0u8; plane], vec![0u8; plane], vec![0u8; plane]);
+                let mut rng_planar = Rng::new(42);
+                let meta = tf
+                    .apply_into_planar(
+                        size,
+                        0,
+                        ds.len(),
+                        &|i| ds.get(i).map(|sm| FetchedSample::decoded(i, sm)),
+                        &mut rng_planar,
+                        &mut PlanarDst::U8 { r: &mut r, g: &mut g, b: &mut b },
+                    )
+                    .unwrap();
+                assert_eq!(rng_apply.next_u64(), rng_planar.next_u64(), "rng stream diverged for {aug:?}");
+                assert_eq!(meta.boxes.len(), want.sample.boxes.len());
+                for (gb, wb) in meta.boxes.iter().zip(&want.sample.boxes) {
+                    assert_eq!(gb.class, wb.class);
+                    assert_eq!(
+                        [gb.cx.to_bits(), gb.cy.to_bits(), gb.w.to_bits(), gb.h.to_bits()],
+                        [wb.cx.to_bits(), wb.cy.to_bits(), wb.w.to_bits(), wb.h.to_bits()],
+                    );
+                }
+                let pixels = want.sample.image.data.as_chunks::<3>().0;
+                assert_eq!(pixels.len(), plane);
+                for (i, px) in pixels.iter().enumerate() {
+                    assert_eq!([r[i], g[i], b[i]], *px, "{size:?} at pixel {i} for {aug:?}");
+                }
             }
         }
     }

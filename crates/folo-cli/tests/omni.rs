@@ -290,13 +290,13 @@ fn omni_train_joint_resume_transfer_and_modes() {
     assert_eq!(ss["mode"], "world_self_supervised");
     assert!(ss["transfer"]["loaded"].as_u64().unwrap() > 0);
 
-    // 4. Vision-only mode on a tiny YOLO dataset.
+    // 4. Vision-only mode with a non-square canvas on a tiny YOLO dataset.
     let yolo_ds = dir.join("yolo_ds");
     synth_cli(&yolo_ds, 4, 32, "--val-frac 0.25 --seed 5");
     let run_vis = dir.join("run_vis");
     let vis = cmd_ok(
         &["omni", "train", "--dataset", s(&yolo_ds), "--output", s(&run_vis)],
-        "--scale tiny-test --mode vision-only --device cpu --steps 1 --batch 2 --size 32 --context 2 --no-ema",
+        "--scale tiny-test --mode vision-only --device cpu --steps 1 --batch 2 --size 64x32 --context 2 --no-ema",
     );
     assert_eq!(vis["event"], "done");
     assert_eq!(vis["mode"], "vision_only");

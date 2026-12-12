@@ -180,9 +180,10 @@ fn clip_detections_to_image(
     pixel_h: u32,
 ) -> Vec<Detection> {
     if let Some(m) = meta {
+        let (fw, fh) = (pixel_w as f32, pixel_h as f32);
         let ([rx, ry], [px, py]) = (m.ratio, m.pad);
-        let (x2, y2) = (px + m.orig_size[0] as f32 * rx, py + m.orig_size[1] as f32 * ry);
-        clip_detections_to_bounds(dets, px, py, x2, y2)
+        let (x2, y2) = ((px + m.orig_size[0] as f32 * rx).min(fw), (py + m.orig_size[1] as f32 * ry).min(fh));
+        clip_detections_to_bounds(dets, px.max(0.0), py.max(0.0), x2, y2)
     } else {
         clip_detections_to_bounds(dets, 0.0, 0.0, pixel_w as f32, pixel_h as f32)
     }
@@ -326,6 +327,13 @@ impl OmniTrainer {
                     let b_n = batch.len();
                     if b_n == 0 {
                         continue;
+                    }
+                    if batch.shape[2] != pixel_h as usize || batch.shape[3] != pixel_w as usize {
+                        return Err(OmniError::Invalid(format!(
+                            "vision validation batch spatial shape {:?} does not match model image_size {:?}",
+                            &batch.shape[2..],
+                            mcfg.image_size
+                        )));
                     }
                     let imgs = vision_batch_to_neg_one_tensor(&batch, self.cfg.device)?;
                     let img_targets = targets_from_normalized(&batch.targets, b_n, pixel_h, pixel_w)?;

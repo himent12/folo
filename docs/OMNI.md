@@ -212,6 +212,12 @@ zero duplicate encoder/neck passes:
 | `VisionOnly` | Any standard YOLO / COCO / synthetic `folo_data::Dataset` | Shared encoder/neck/head detection (`R-PIoU` + `OT-DFL` + `NWD` + optional `iou_head`/`o2o_head`) |
 | `WorldSelfSupervised` | Unlabeled `.fep` world dataset (no bounding boxes) | Pseudo-saliency-weighted Object-Aware Flow + optional perceptual + `ObjectPriorInjector` + self-supervised calibrated JEPA `future_feat` + reward/done + optional shortcut |
 
+For a fixed 16:9 camera feed, `folo omni train --mode vision-only --dataset ./frames --size 512x288`
+fits each frame into a 512×288 canvas. Both dimensions must be multiples of 32 from 32 to 1024.
+In Rust, `OmniTrainer::new_vision` uses the model's `image_size` in width-first order for training and
+validation. `with_aux_vision_dataset` also uses that size for static images during joint training.
+See [rectangular batches and caching](DATA.md#dataloader-and-determinism).
+
 Training recipe highlights:
 - **Optimizer, adaptive task balancing, warm-start protection & schedule:** `AdamW` (default `lr0 = 3e-4`,
   `weight_decay = 1e-2`, `grad_clip = 5.0`) or `MuSgd`, with `predictive_gate.*.gamma` excluded from weight decay and

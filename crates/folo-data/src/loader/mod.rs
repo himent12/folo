@@ -192,6 +192,8 @@ pub struct Throughput {
 struct Shared {
     ds: Arc<dyn Dataset>,
     cfg: LoaderConfig,
+    /// Nominal output `[width, height]` in pixels (`[cfg.imgsz, cfg.imgsz]` for square loaders).
+    output_size: [u32; 2],
     failures: Mutex<BTreeMap<usize, String>>,
     /// With [`CacheMode::Ram`].
     ram: Option<RamCache>,
@@ -233,13 +235,15 @@ impl Shared {
     fn produce_into(
         &self,
         transform: &TrainTransform,
+        size: [u32; 2],
         epoch: u32,
         pos: usize,
         index: usize,
         dst: &mut PlanarDst<'_>,
     ) -> Result<ProducedMeta> {
         let mut rng = Rng::derive(&[self.cfg.seed, epoch as u64, pos as u64]);
-        let run = || transform.apply_into_planar(index, self.ds.len(), &|i| self.fetch(i), &mut rng, dst);
+        let run =
+            || transform.apply_into_planar(size, index, self.ds.len(), &|i| self.fetch(i), &mut rng, dst);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|p| {
             let msg = p
                 .downcast_ref::<&str>()
@@ -258,11 +262,33 @@ pub struct DataLoader {
 impl DataLoader {
     /// Creates a loader. Fails on an empty dataset or invalid settings.
     pub fn new(ds: Arc<dyn Dataset>, cfg: LoaderConfig) -> Result<Self> {
+        let imgsz = cfg.imgsz;
+        Self::new_inner(ds, cfg, [imgsz, imgsz])
+    }
+
+    /// Creates a deterministic loader producing fixed rectangular `[B, 3, height, width]` batches for
+    /// `size = [width, height]` (each side `>= 8`).
+    ///
+    /// When `width == height`, sets `cfg.imgsz = width` and uses the same path as [`Self::new`] so the square output
+    /// and `multi_scale` behaviour remain identical. When `width != height`, `cfg.multi_scale` must be `0.0`, and
+    /// `cfg.imgsz` is normalised to `width.max(height)`.
+    pub fn new_rect(ds: Arc<dyn Dataset>, mut cfg: LoaderConfig, size: [u32; 2]) -> Result<Self> {
+        cfg.imgsz = size[0].max(size[1]);
+        Self::new_inner(ds, cfg, size)
+    }
+
+    fn new_inner(ds: Arc<dyn Dataset>, cfg: LoaderConfig, output_size: [u32; 2]) -> Result<Self> {
         if cfg.batch_size == 0 {
             return Err(DataError::Config("batch_size must be at least 1".into()));
         }
-        if cfg.imgsz < 8 {
-            return Err(DataError::Config(format!("imgsz must be at least 8, got {}", cfg.imgsz)));
+        let [ow, oh] = output_size;
+        if ow.min(oh) < 8 {
+            let msg = if ow == oh {
+                format!("imgsz must be at least 8, got {ow}")
+            } else {
+                format!("output size sides must be at least 8, got {ow}x{oh}")
+            };
+            return Err(DataError::Config(msg));
         }
         if !(cfg.multi_scale.is_finite() && (0.0..=0.5).contains(&cfg.multi_scale)) {
             return Err(DataError::Config(format!(
@@ -270,44 +296,58 @@ impl DataLoader {
                 cfg.multi_scale
             )));
         }
+        if ow != oh && cfg.multi_scale > 0.0 {
+            return Err(DataError::Config(format!("multi_scale requires a square output, got {ow}x{oh}")));
+        }
+        if ow != oh && ow.max(oh) > u32::MAX / 2 {
+            return Err(DataError::Config(format!("output {ow}x{oh} exceeds the mosaic size limit")));
+        }
         if let Some(a) = &cfg.augment {
             a.validate().map_err(DataError::Config)?;
         }
         if ds.is_empty() {
             return Err(DataError::Config("dataset is empty".into()));
         }
-        let max_imgsz = if cfg.multi_scale > 0.0 {
-            multi_scale_bounds(cfg.imgsz, cfg.multi_scale).1.max(cfg.imgsz)
+        let [max_w, max_h] = if ow == oh && cfg.multi_scale > 0.0 {
+            let s = multi_scale_bounds(cfg.imgsz, cfg.multi_scale).1.max(cfg.imgsz);
+            [s, s]
         } else {
-            cfg.imgsz
+            output_size
         };
         let elem_bytes = if cfg.u8_images { size_of::<u8>() } else { size_of::<f32>() };
-        let batch_bytes = (max_imgsz as usize)
-            .checked_mul(max_imgsz as usize)
+        let batch_bytes = (max_w as usize)
+            .checked_mul(max_h as usize)
             .and_then(|p| p.checked_mul(3))
             .and_then(|slot| slot.checked_mul(cfg.batch_size))
             .and_then(|elems| elems.checked_mul(elem_bytes))
             .filter(|&b| b <= isize::MAX as usize);
         if batch_bytes.is_none() {
-            return Err(DataError::Config(format!(
-                "batch_size {} at imgsz {} overflows batch buffer size",
-                cfg.batch_size, max_imgsz
-            )));
+            let msg = if ow == oh {
+                format!("batch_size {} at imgsz {} overflows batch buffer size", cfg.batch_size, max_w)
+            } else {
+                format!(
+                    "batch_size {} at size {}x{} overflows batch buffer size",
+                    cfg.batch_size, max_w, max_h
+                )
+            };
+            return Err(DataError::Config(msg));
         }
         let reserve_cap = if cfg.multi_scale > 0.0 {
-            cfg.batch_size.min(ds.len()) * 3 * (max_imgsz as usize) * (max_imgsz as usize)
+            cfg.batch_size.min(ds.len()) * 3 * (max_w as usize) * (max_h as usize)
         } else {
             0
         };
         let ram = match cfg.cache {
-            CacheMode::Ram if cfg.multi_scale > 0.0 => Some(RamCache::new_raw(&*ds, max_imgsz)?),
-            CacheMode::Ram => Some(RamCache::new(&*ds, cfg.imgsz)?),
+            CacheMode::Ram if cfg.multi_scale > 0.0 => Some(RamCache::new_raw(&*ds, max_w)?),
+            CacheMode::Ram if ow == oh => Some(RamCache::new(&*ds, cfg.imgsz)?),
+            CacheMode::Ram => Some(RamCache::new_rect(&*ds, output_size)?),
             CacheMode::None => None,
         };
         Ok(DataLoader {
             shared: Arc::new(Shared {
                 ds,
                 cfg,
+                output_size,
                 failures: Mutex::new(BTreeMap::new()),
                 ram,
                 batch_pool: Arc::new(BatchBufPool::new(reserve_cap)),
@@ -318,6 +358,11 @@ impl DataLoader {
     /// The configuration.
     pub fn config(&self) -> &LoaderConfig {
         &self.shared.cfg
+    }
+
+    /// Nominal output `[width, height]` in pixels (`[cfg.imgsz, cfg.imgsz]` for square loaders).
+    pub fn output_size(&self) -> [u32; 2] {
+        self.shared.output_size
     }
 
     /// The dataset.
@@ -395,12 +440,12 @@ struct BatchEntry {
     alloc: Arc<OnceLock<Arc<BatchAlloc>>>,
     next_slot: usize,
     len: usize,
-    imgsz: u32,
+    size: [u32; 2],
 }
 
 impl BatchEntry {
-    fn new(len: usize, imgsz: u32) -> Self {
-        BatchEntry { alloc: Arc::new(OnceLock::new()), next_slot: 0, len, imgsz }
+    fn new(len: usize, size: [u32; 2]) -> Self {
+        BatchEntry { alloc: Arc::new(OnceLock::new()), next_slot: 0, len, size }
     }
 
     fn take_slot(&mut self) -> (Arc<OnceLock<Arc<BatchAlloc>>>, usize, bool) {
@@ -418,7 +463,7 @@ struct Gate {
     cv: Condvar,
     stop: AtomicBool,
     batch_size: usize,
-    imgsz: u32,
+    output_size: [u32; 2],
     multi_scale: f32,
     seed: u64,
     epoch: u32,
@@ -436,7 +481,7 @@ struct GateState {
 
 impl Gate {
     fn claim(&self, total: usize, window: usize) -> Option<(usize, Slot)> {
-        let (pos, batch_len, batch_imgsz, cell, slot_idx) = {
+        let (pos, batch_len, batch_size_wh, cell, slot_idx) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             loop {
                 if self.stop.load(Ordering::Acquire) || st.next >= total {
@@ -449,15 +494,26 @@ impl Gate {
                     let lo = b * self.batch_size;
                     let batch_len = (lo + self.batch_size).min(total) - lo;
                     let entry = st.current_batch.get_or_insert_with(|| {
-                        let s_b = multi_scale_imgsz(self.imgsz, self.multi_scale, self.seed, self.epoch, b);
-                        BatchEntry::new(batch_len, s_b)
+                        let wh = if self.multi_scale > 0.0 {
+                            let s_b = multi_scale_imgsz(
+                                self.output_size[0],
+                                self.multi_scale,
+                                self.seed,
+                                self.epoch,
+                                b,
+                            );
+                            [s_b, s_b]
+                        } else {
+                            self.output_size
+                        };
+                        BatchEntry::new(batch_len, wh)
                     });
-                    let batch_imgsz = entry.imgsz;
+                    let batch_size_wh = entry.size;
                     let (cell, slot_idx, last) = entry.take_slot();
                     if last {
                         st.current_batch = None;
                     }
-                    break (pos, batch_len, batch_imgsz, cell, slot_idx);
+                    break (pos, batch_len, batch_size_wh, cell, slot_idx);
                 }
                 st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
             }
@@ -470,7 +526,7 @@ impl Gate {
         // once all slots of the batch have been returned and finished.
         let alloc = cell
             .get_or_init(|| {
-                Arc::new(BatchAlloc::new(batch_len, batch_imgsz, self.u8_images, self.pool.clone()))
+                Arc::new(BatchAlloc::new(batch_len, batch_size_wh, self.u8_images, self.pool.clone()))
             })
             .clone();
         drop(cell);
@@ -522,7 +578,7 @@ fn spawn(
         cv: Condvar::new(),
         stop: false.into(),
         batch_size: cfg.batch_size,
-        imgsz: cfg.imgsz,
+        output_size: shared.output_size,
         multi_scale: cfg.multi_scale,
         seed: cfg.seed,
         epoch,
@@ -540,10 +596,16 @@ fn spawn(
                 buffers::pooled(|| {
                     par::serial(|| {
                         while let Some((pos, mut slot)) = gate.claim(total, window) {
-                            let mut tf = transform;
-                            tf.imgsz = slot.imgsz();
+                            let slot_size = slot.size();
                             let out = shared
-                                .produce_into(&tf, epoch, pos, order[pos], &mut slot.planar_dst())
+                                .produce_into(
+                                    &transform,
+                                    slot_size,
+                                    epoch,
+                                    pos,
+                                    order[pos],
+                                    &mut slot.planar_dst(),
+                                )
                                 .map(|meta| DoneSample { meta, slot });
                             if tx.send((pos, out)).is_err() {
                                 break;
@@ -644,10 +706,11 @@ fn finish_batch(items: &mut Vec<DoneSample>) -> Batch {
     }
     let alloc = Arc::into_inner(last_alloc.expect("non-empty batch"))
         .expect("all batch slots finished before finish_batch");
-    let s = alloc.imgsz() as usize;
+    let [w_u32, h_u32] = alloc.size();
+    let (w, h) = (w_u32 as usize, h_u32 as usize);
     let (images, images_u8) = alloc.into_vecs();
-    debug_assert_eq!(images.len().max(images_u8.len()), n * 3 * s * s);
-    Batch { images, images_u8, shape: [n, 3, s, s], targets, meta }
+    debug_assert_eq!(images.len().max(images_u8.len()), n * 3 * h * w);
+    Batch { images, images_u8, shape: [n, 3, h, w], targets, meta }
 }
 
 /// Iterator over one epoch's batches. Dropping it stops the workers and joins them.
@@ -692,17 +755,20 @@ impl Iterator for EpochIter {
         let batch = match &mut self.inner {
             Inner::Sync { shared, transform, order, epoch } => {
                 let bs = shared.cfg.batch_size;
-                let s_u32 = multi_scale_imgsz(
-                    shared.cfg.imgsz,
-                    shared.cfg.multi_scale,
-                    shared.cfg.seed,
-                    *epoch,
-                    self.batches,
-                );
-                let s = s_u32 as usize;
-                let plane = s * s;
-                let mut tf = *transform;
-                tf.imgsz = s_u32;
+                let size = if shared.cfg.multi_scale > 0.0 {
+                    let s_b = multi_scale_imgsz(
+                        shared.output_size[0],
+                        shared.cfg.multi_scale,
+                        shared.cfg.seed,
+                        *epoch,
+                        self.batches,
+                    );
+                    [s_b, s_b]
+                } else {
+                    shared.output_size
+                };
+                let (w, h) = (size[0] as usize, size[1] as usize);
+                let plane = w * h;
                 let (lo, hi) = (self.batches * bs, ((self.batches + 1) * bs).min(order.len()));
                 let n = hi - lo;
                 let (mut images, mut images_u8) = if shared.cfg.u8_images {
@@ -719,7 +785,7 @@ impl Iterator for EpochIter {
                     } else {
                         PlanarDst::from_f32_div255(&mut images[k * 3 * plane..(k + 1) * 3 * plane], plane)
                     };
-                    match shared.produce_into(&tf, *epoch, p, order[p], &mut dst) {
+                    match shared.produce_into(transform, size, *epoch, p, order[p], &mut dst) {
                         Ok(m) => push_sample_meta(&mut targets, &mut meta, k, &m),
                         Err(e) if err.is_none() => err = Some(e),
                         Err(_) => {}
@@ -730,7 +796,7 @@ impl Iterator for EpochIter {
                         shared.batch_pool.put_vecs(images, images_u8);
                         Err(e)
                     }
-                    None => Ok(Batch { images, images_u8, shape: [n, 3, s, s], targets, meta }),
+                    None => Ok(Batch { images, images_u8, shape: [n, 3, h, w], targets, meta }),
                 }
             }
             Inner::Threads { rx, .. } => match rx.as_ref()?.recv() {
