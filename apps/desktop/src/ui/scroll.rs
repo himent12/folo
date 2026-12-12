@@ -84,19 +84,20 @@ pub fn scroll_edges(
             let y = h.offset().y;
             let (inset, r) = (px(inset), px(radius));
             let w = b.size.width - inset * 2.;
+            let depth = px(14.);
             let mut paint_fade = |top: bool| {
-                let at = if top { b.top() + inset } else { b.bottom() - inset - px(24.) };
+                let at = if top { b.top() + inset } else { b.bottom() - inset - depth };
                 let corners = if top {
                     folo_ui::Corners { top_left: r, top_right: r, ..Default::default() }
                 } else {
                     folo_ui::Corners { bottom_left: r, bottom_right: r, ..Default::default() }
                 };
                 window.paint_quad(folo_ui::quad(
-                    Bounds::new(point(b.left() + inset, at), size(w, px(24.))),
+                    Bounds::new(point(b.left() + inset, at), size(w, depth)),
                     corners,
                     folo_ui::linear_gradient(
                         if top { 180. } else { 0. },
-                        folo_ui::linear_color_stop(bg, 0.25),
+                        folo_ui::linear_color_stop(bg, 0.),
                         folo_ui::linear_color_stop(crate::theme::alpha(bg, 0.), 1.),
                     ),
                     px(0.),

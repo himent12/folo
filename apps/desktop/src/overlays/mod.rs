@@ -441,6 +441,7 @@ impl FoloApp {
         let close_btn =
             self.icon_button("dialog-close", "icons/x.svg", "Close (Esc)", window, cx, on_close.clone());
         let scrolled = self.dialog_scroll.offset().y < px(-1.);
+        let pad_y = if window.viewport_size().height < px(720.) { 10. } else { 16. };
         crate::ui::appear(
             fill_layer().child(self.scrim(t, "dialog-scrim", window, cx, on_close)).child(
                 fill_layer().flex().items_center().justify_center().child(
@@ -458,7 +459,7 @@ impl FoloApp {
                                 .px(px(20.))
                                 .bg(t.bg_raised)
                                 .rounded_t(px(radius::XL - 1.))
-                                .py(px(16.))
+                                .py(px(pad_y))
                                 .child(
                                     vstack(4.)
                                         .flex_1()
@@ -496,7 +497,7 @@ impl FoloApp {
                                                 cx.notify();
                                             }
                                         }))
-                                        .child(div().pt(px(16.)).child(body)),
+                                        .child(div().pt(px(pad_y)).child(body)),
                                 )
                                 .children(self.scroll_chrome(
                                     self.dialog_scroll.clone(),

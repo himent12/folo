@@ -568,7 +568,6 @@ impl FoloApp {
                     .h(px(32.))
                     .child(text(ty::SM, t.text_tertiary).tnum().child(hdr)),
             )
-            .child(self.play_overlay_chips(t, false, window, cx))
             .children(class_scope_bar)
             .child(div().pad_xy(12., 8.).child(tabs))
             .child(body)

@@ -14,7 +14,8 @@ use super::{
     surface, wrap_row,
 };
 use crate::api::{PredictResponse, ScoredBox, SystemInfo};
-use crate::app::FoloApp;
+use crate::app::{FoloApp, act};
+use crate::controls::Btn;
 use crate::screens::{image_canvas, loading_rows};
 use crate::store::{ImgKind, Load};
 use crate::theme::{Theme, radius, theme, ty};
@@ -183,6 +184,45 @@ impl FoloApp {
         let best_conf = model.as_ref().and_then(|m| m.metrics.as_ref()).and_then(offered_conf);
         let simulated = self.play_target.is_none() && !self.store.api.local_inference();
         let empty_lbl = if self.store.models.error().is_some() { "Models didn't load" } else { "No models" };
+
+        // Keep display options and both ends of the comparison rail one click
+        // away, even when per-class settings or a long results list are open.
+        let qa_zero_match = self.play_batch_qa_zero_match();
+        let stage_excluded = qa_zero_match || self.play_stage_excluded_by_qa();
+        let tools = (comparison.is_some() && self.play_image.is_some() && !stage_excluded).then(|| {
+            let options = self.play_overlay_chips(&t, false, window, cx);
+            let setup = self
+                .button(
+                    "play-jump-setup",
+                    "Setup",
+                    Btn::Secondary,
+                    None,
+                    window,
+                    cx,
+                    act(|a, w, cx| {
+                        a.play_side_scroll.set_offset(Default::default());
+                        a.focus_key_and_reveal("play-model", w, cx);
+                    }),
+                )
+                .px(px(6.))
+                .h(px(24.));
+            let results = self
+                .button(
+                    "play-jump-results",
+                    "Results",
+                    Btn::Secondary,
+                    None,
+                    window,
+                    cx,
+                    act(|a, w, cx| {
+                        a.play_side_scroll.scroll_to_bottom();
+                        a.focus_key_and_reveal("play-compare-tab", w, cx);
+                    }),
+                )
+                .px(px(6.))
+                .h(px(24.));
+            options.flex_none().px(px(10.)).child(div().flex_1()).child(setup).child(results)
+        });
         let select = self.play_model_select(
             "play-model",
             &models,
@@ -303,8 +343,6 @@ impl FoloApp {
 
         let active = self.play_active(window, cx);
         let mut timing: Option<AnyElement> = None;
-        let qa_zero_match = self.play_batch_qa_zero_match();
-        let stage_excluded = qa_zero_match || self.play_stage_excluded_by_qa();
         let detections = if stage_excluded {
             self.play_batch_qa_excluded_rail(
                 &t,
@@ -557,32 +595,50 @@ impl FoloApp {
             .w_fix(rail_width(window))
             .overflow_hidden()
             .col()
+            .children(tools)
             .child(
                 div()
-                    .id("play-side")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .mb(px(1.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.play_side_scroll)
-                    .on_scroll_wheel(cx.listener(|this, _, window, cx| {
-                        if window.default_prevented() && this.close_menus() {
-                            cx.notify();
-                        }
-                    }))
+                    .col()
                     .child(
                         div()
-                            .col()
-                            .child(controls)
-                            .children(picker)
+                            .id("play-side")
+                            .flex_1()
+                            .min_h_0()
+                            .mb(px(1.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.play_side_scroll)
+                            .on_scroll_wheel(cx.listener(|this, _, window, cx| {
+                                if window.default_prevented() && this.close_menus() {
+                                    cx.notify();
+                                }
+                            }))
                             .child(
-                                div().col().rule_t(&t).children(standalone_batch_exports).child(detections),
-                            )
-                            .children(timing)
-                            .child(div().h(px(8.))),
-                    ),
+                                div()
+                                    .col()
+                                    .child(controls)
+                                    .children(picker)
+                                    .child(
+                                        div()
+                                            .col()
+                                            .rule_t(&t)
+                                            .children(standalone_batch_exports)
+                                            .child(detections),
+                                    )
+                                    .children(timing)
+                                    .child(div().h(px(8.))),
+                            ),
+                    )
+                    .children(self.scroll_chrome(
+                        self.play_side_scroll.clone(),
+                        t.bg_panel,
+                        0.,
+                        radius::LG - 1.,
+                        cx,
+                    )),
             )
-            .children(self.scroll_chrome(self.play_side_scroll.clone(), t.bg_panel, 0., radius::LG - 1., cx))
             .into_any_element()
     }
 }

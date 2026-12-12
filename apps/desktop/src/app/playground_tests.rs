@@ -576,6 +576,12 @@ fn compare_pane_shortcuts_reveal_the_matching_detection_and_follow_focus() {
     let mut h = AppHarness::open_at(960., 620.);
     h.stage_play_image();
     h.drive_settle(|t, _, cx| t.set_play_compare(true, cx));
+    h.activate_settle("play-jump-results");
+    assert!(h.is_focused("play-compare-tab"));
+    h.check(|t| t.play_side_scroll.offset().y < px(0.));
+    h.activate_settle("play-jump-setup");
+    assert!(h.is_focused("play-model"));
+    h.check_eq(|t| t.play_side_scroll.offset().y, px(0.));
     for (key, row, is_b) in [("play-inspect-b", "det-b-0", true), ("play-inspect-a", "det-0", false)] {
         h.activate_enter(key);
         h.settle();
