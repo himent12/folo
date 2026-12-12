@@ -59,6 +59,35 @@ fn reflex_replay_tracks_changes_to_the_class_extraction_floor() {
     assert!(counts[0] < counts[1] && counts[0] == counts[2]);
 }
 
+#[test]
+fn reflex_preserves_a_subnormal_iou_that_fuses_above_the_class_cutoff() {
+    let Some(dev) = gpu() else { return };
+    let _lock = gpu_plan_lock();
+    let _ng = no_grad();
+    let mut model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, false, 79);
+    for level in &model.detect_head.levels {
+        let cls = &level.cls_branch.out;
+        let iou = level.box_branch.iou_out.as_ref().unwrap();
+        folo_nn::init::constant_(&cls.weight, 0.0).unwrap();
+        folo_nn::init::constant_(cls.bias.as_ref().unwrap(), 0.0).unwrap();
+        folo_nn::init::constant_(&iou.weight, 0.0).unwrap();
+        folo_nn::init::constant_(iou.bias.as_ref().unwrap(), -90.0).unwrap();
+    }
+    model.to_device(dev).unwrap();
+    let frame = make_test_image(32, 32, 1);
+    let nms = NmsConfig { conf: 0.7, per_class_conf: Some([(0, 0.15)].into()), ..Default::default() };
+    let mut planned = folo_omni::OmniReflexRunner::new(nms.clone(), 0.01).unwrap();
+    let mut reference = folo_omni::OmniReflexRunner::new(nms, 0.01).unwrap();
+    reference.set_plans_enabled(false);
+    let expected = reference.step(&model, None, &frame).unwrap();
+    assert!(!expected.detections.is_empty());
+    assert!((expected.detections[0].score - 0.2047).abs() < 0.0001);
+    for _ in 0..3 {
+        let got = planned.step(&model, None, &frame).unwrap();
+        assert_dets_close(&got.detections, &expected.detections, 1e-5, 1e-5, "subnormal IoU");
+    }
+}
+
 pub(crate) fn assert_dets_close(
     got: &[Detection],
     want: &[Detection],

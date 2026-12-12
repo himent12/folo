@@ -21,6 +21,17 @@ pub(crate) fn can_use_gpu_candidate_decode(device: Device, nms: &NmsConfig, iou_
     // adjustment the extraction floor is identical for O2m and O2o. Keep
     // degenerate/subnormal cutoffs on the reference path (GPU flush-to-zero).
     let floor = nms.candidate_conf();
+    // The host can preserve a subnormal sigmoid that the GPU flushes to
+    // zero. A small fusion exponent can then turn it into a large score.
+    // Both factors are at most one, so the smaller exponent bounds either
+    // contribution. At alpha = 1/2 this also covers a flushed product
+    // before sqrt. At the endpoints the unused factor drops out entirely.
+    if iou_alpha > 0.0 && iou_alpha < 1.0 {
+        let exponent = iou_alpha.min(1.0 - iou_alpha);
+        if floor <= f32::MIN_POSITIVE.powf(exponent) {
+            return false;
+        }
+    }
     !device.is_cpu()
         && !nms.multi_label
         && nms.fusion == BoxFusion::None
@@ -283,6 +294,20 @@ mod tests {
             let nms = NmsConfig::default().with_per_class_conf([(1, threshold)].into());
             assert!(!super::can_use_gpu_candidate_decode(folo_core::Device::Gpu(0), &nms, 0.5));
         }
+    }
+
+    #[test]
+    fn a_flushed_probability_must_not_exceed_the_extraction_floor_after_fusion() {
+        let dev = folo_core::Device::Gpu(0);
+        let nms = NmsConfig { conf: 0.7, per_class_conf: Some([(0, 0.15)].into()), ..Default::default() };
+        for alpha in [0.01, 0.99] {
+            assert!(!super::can_use_gpu_candidate_decode(dev, &nms, alpha));
+        }
+        for alpha in [0.0, 0.5, 1.0] {
+            assert!(super::can_use_gpu_candidate_decode(dev, &nms, alpha));
+        }
+        let small = NmsConfig { conf: f32::MIN_POSITIVE.sqrt(), ..Default::default() };
+        assert!(!super::can_use_gpu_candidate_decode(dev, &small, 0.5));
     }
 
     #[test]

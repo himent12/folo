@@ -290,7 +290,9 @@ Single-label detection, reflex, temporal and future prediction can reuse GPU pla
 or inclusive thresholds. The shader extracts candidates at a shared lower bound. The host applies
 the individual thresholds in the normal NMS or top-k order. Changing that lower bound selects a
 different plan. Multi-label decoding, box fusion, score adjustments and unsupported cutoffs (including
-zero) keep the reference path. Run `cargo bench -p folo-omni --bench omni_speed -- --reflex-thresholds`
+zero) keep the reference path. This also applies when IoU fusion could lift a subnormal probability
+above the extraction threshold on the host while the GPU rounds that probability to zero.
+Run `cargo bench -p folo-omni --bench omni_speed -- --reflex-thresholds`
 to compare planned and eager execution.
 
 ### `TemporalDetectEngine` (streaming predictive detection & anticipation)
