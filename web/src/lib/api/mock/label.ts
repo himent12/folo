@@ -29,10 +29,11 @@ const inRange = (v: number | null | undefined, max: number) => v == null || (Num
 /** Validates agent id, model syntax, availability, and effort resolution across labeling and benchmarks. */
 export function resolveAvailableAgent(
   agents: readonly LabelAgent[], agentId: string, rawModel: string | null | undefined, explicitEffort: LabelEffort | null | undefined,
-  beforeAvail?: (model: string | null) => void,
+  beforeAvail?: (model: string | null) => void, beforeModel?: () => void,
 ): { agent: LabelAgentId; model: string | null; effort: LabelEffort } {
   if (agentId !== 'claude' && agentId !== 'codex' && agentId !== 'antigravity')
     throw new ApiError(422, 'invalid_body', `field \`agent\`: unknown variant \`${String(agentId)}\`, expected \`claude\`, \`codex\` or \`antigravity\``);
+  beforeModel?.();
   const model = rawModel?.trim() || null;
   if (model && !/^[A-Za-z0-9._:/[\]-]{1,100}$/.test(model))
     throw badBody('model must be at most 100 characters of A-Z a-z 0-9 . _ : / - [ ]');
@@ -362,14 +363,15 @@ export class MockLabeling {
   start(id: string, body: StartLabeling, now: number): LabelJob {
     const j = this.#job(id, now);
     const resolved = resolveAvailableAgent(mockAgents(this.codex), body.agent, body.model, body.effort, (model) => {
-      if ([...(body.note ?? '')].length > NOTE_MAX) throw badBody(`note must be at most ${NOTE_MAX} characters`);
-      if (!inRange(body.batch, 16)) throw badBody('batch must be in 1..=16');
-      if (!inRange(body.parallel, 8)) throw badBody('parallel must be in 1..=8');
       if (body.fast) {
         const offers = mockAgents(true).find((a) => a.id === body.agent);
         const why = !offers?.fast ? `${AGENT_NAME[body.agent]} has no faster service tier` : model && !offers.models.find((m) => m.id === model)?.fast ? `Codex's model catalog lists no faster service tier for ${model}` : null;
         if (why) throw badBody(`${why}: send "fast": false`);
       }
+    }, () => {
+      if ([...(body.note ?? '')].length > NOTE_MAX) throw badBody(`note must be at most ${NOTE_MAX} characters`);
+      if (!inRange(body.batch, 16)) throw badBody('batch must be in 1..=16');
+      if (!inRange(body.parallel, 8)) throw badBody('parallel must be in 1..=8');
     });
     if (this.#active(j)) throw conflict('label_job_active', `An agent is already labeling ${j.name}.`, 'Wait for the run to finish, or stop it first.');
     const unknown = body.image_ids?.find((x) => !j.images.some((i) => i.id === x));

@@ -133,6 +133,7 @@ export class LiveBase {
     onGone: (e: unknown) => void;
     ping?: (signal: AbortSignal) => Promise<unknown>;
     onStop?: () => void;
+    refreshOnOpen?: boolean;
   }) {
     let [closed, checking, heard] = [false, false, Date.now()];
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -170,7 +171,7 @@ export class LiveBase {
         if (s === 'open' && this.connectionSig.peek() === 'idle') onOpenIdle?.();
         this.connection = s;
         if (s === 'reconnecting') onReconnect?.();
-        if (s === 'open') { clearGrace(); if (this.lostSig.peek() === null) heard = Date.now(); }
+        if (s === 'open') { clearGrace(); if (opts.refreshOnOpen && this.lostSig.peek() === null) heard = Date.now(); }
         else if (this.lostSig.peek() === null && graceTimer === undefined) {
           const since = heard;
           graceTimer = setTimeout(() => { graceTimer = undefined; if (!closed && this.connection === 'reconnecting') this.lost = since; }, STREAM_GRACE_MS);
@@ -320,6 +321,7 @@ export class LiveRun extends LiveBase {
         onGone: (e) => this.#resetState(false, e, true, false),
         ping: (s) => api.run(runId, s),
         onStop: () => { this.viewSeq++; clearTimeout(replayTimer); },
+        refreshOnOpen: true,
       });
 
       const snapshot = (): Promise<SnapHandle> => {

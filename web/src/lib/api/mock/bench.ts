@@ -389,7 +389,7 @@ export class MockBench {
 
   design(id: string, body: DesignBench, now: number): BenchDesign {
     const b = this.#ready(id, now);
-    const { model } = resolveAvailableAgent(this.host.agents(), body.agent, body.model, body.effort, () => {
+    const { model } = resolveAvailableAgent(this.host.agents(), body.agent, body.model, body.effort, undefined, () => {
       if ((body.note ?? '').length > DESIGN_NOTE_MAX) throw badBody(`note must be at most ${DESIGN_NOTE_MAX} characters`);
     });
     if (this.designFails) throw new ApiError(502, 'agent_failed', `${AGENT_NAME[body.agent]} answered, but not with a plan: its reply had no \`conditions\` array.`, 'Ask again; a larger model (Sonnet) follows the format more reliably.');
@@ -423,12 +423,13 @@ export class MockBench {
     return { map: map * (0.97 + r() * 0.05), fragility: big * (0.95 + r() * 0.1), ece: 0.035 + r() * 0.04, iou: 0.76 + r() * 0.05, selfRecall: Math.min(0.9, 0.2 + map * 0.8) };
   }
 
-  #gradeExternal(b: MBench, e: MEntry, records: readonly BenchPrediction[], now: number): BenchEntry {
-    const check = checkPredictions(records, this.#ctx(b, e.scored));
+  #gradeExternal(b: MBench, records: readonly BenchPrediction[], scored: boolean, now: number, getEntry: () => MEntry, useChecked: boolean): BenchEntry {
+    const check = checkPredictions(records, this.#ctx(b, scored));
     if (!check.ok) throw badBody(check.error);
+    const e = getEntry();
     e.conditions = check.summary.conditions.length > 0;
     e.conditionsRun = check.summary.conditions.length < b.plan.conditions.length ? check.summary.conditions : null;
-    e.skill = externalSkill(b, check.predictions, e.scored);
+    e.skill = externalSkill(b, useChecked ? check.predictions : records, scored);
     e.open = null;
     this.#finish(e, now);
     return this.#emitEntry(b, e, now, true);
@@ -465,10 +466,12 @@ export class MockBench {
       if (!check.ok) throw badBody(check.error);
       e = makeEntry(b, { id: this.#id('be', (body.name ?? '') + now), name: (body.name ?? '').trim(), createdAt: now, contestant: { kind: 'external' }, conditions: false, scored, skill: { map: 0, fragility: 1, ece: 0, iou: 0.6, selfRecall: 0 }, startedAt: now, duration: Infinity, open: { records: [...first], keys, byKey: new Map(first.map((r) => [predictionKey(r.image, r.condition, r.severity), boxesKey(r.boxes, scored)])), lastPart: now, boxes: first.reduce((n, r) => n + r.boxes.length, 0) } });
     } else {
-      e = makeEntry(b, { id: this.#id('be', (body.name ?? '') + now), name: (body.name ?? '').trim(), createdAt: now, contestant: { kind: 'external' }, conditions: false, scored: c.scored ?? true, skill: { map: 0, fragility: 1, ece: 0, iou: 0.6, selfRecall: 0 }, startedAt: now });
-      const out = this.#gradeExternal(b, e, c.predictions ?? [], now);
-      this.addEntry(e);
-      return out;
+      const scored = c.scored ?? true;
+      return this.#gradeExternal(b, c.predictions ?? [], scored, now, () => {
+        const entry = makeEntry(b, { id: this.#id('be', (body.name ?? '') + now), name: (body.name ?? '').trim(), createdAt: now, contestant: { kind: 'external' }, conditions: false, scored, skill: { map: 0, fragility: 1, ece: 0, iou: 0.6, selfRecall: 0 }, startedAt: now });
+        this.addEntry(entry);
+        return entry;
+      }, true);
     }
     this.addEntry(e);
     this.advance(now);
@@ -506,7 +509,7 @@ export class MockBench {
   finishEntry(id: string, entryId: string, now: number): BenchEntry {
     const b = this.#ready(id, now);
     const e = this.#open(b, entryId, now);
-    return this.#gradeExternal(b, e, e.open.records, now);
+    return this.#gradeExternal(b, e.open.records, e.scored, now, () => e, false);
   }
 
   #doneEntry(b: MBench, entryId: string, now: number) {
