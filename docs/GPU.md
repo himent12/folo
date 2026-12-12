@@ -56,8 +56,9 @@ The kernel layer sees neither a `GpuTensor` nor a folo-core tensor: both front e
   `GpuContext::destroy_device()` records the loss before asking wgpu to destroy the device. All clones see the
   first recorded reason via `lost_reason()`. Later waits and attempts to collect pending readbacks fail even if
   the mapping succeeded before destruction. A callback using a mapped FOLO read or upload can request
-  destruction through another clone. FOLO keeps the bytes valid until the last mapped view is released,
-  then destroys the device and, on native targets, drains callbacks for work already submitted. In folo-core, `folo_gpu::is_device_lost` recognises the backend error.
+  destruction through another clone. FOLO keeps the bytes valid while any mapped view is in use. It defers
+  teardown until those views and active submissions have released their locks. On native targets, teardown
+  drains callbacks for work already submitted. In folo-core, `folo_gpu::is_device_lost` recognises the backend error.
 
 ### Buffer pool
 

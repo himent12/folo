@@ -6,22 +6,22 @@ use super::{FIRST_DISPATCHES_PER_BATCH, GpuContext};
 use crate::error::{GpuError, Result};
 use crate::lock_unpoison;
 
-/// Coordinates explicit destruction with host access to mapped buffers.
+/// Coordinates explicit destruction with submissions and host access to mapped buffers.
 /// Keep the counter and the loss check under the same lock, never the callback.
 #[derive(Default)]
 pub(super) struct DeviceLoss {
     pub(super) reason: Option<String>,
-    views: usize,
+    active: usize,
     destroy_requested: bool,
 }
 
-pub(super) struct MappedAccess<'a>(&'a GpuContext);
+pub(super) struct DeviceUse<'a>(&'a GpuContext);
 
-impl Drop for MappedAccess<'_> {
+impl Drop for DeviceUse<'_> {
     fn drop(&mut self) {
         let mut loss = lock_unpoison(&self.0.inner.lost);
-        loss.views -= 1;
-        if loss.views == 0 && loss.destroy_requested {
+        loss.active -= 1;
+        if loss.active == 0 && loss.destroy_requested {
             drop(loss);
             self.0.finish_destroy();
         }
@@ -38,7 +38,7 @@ impl GpuContext {
 
     /// Destroys the device (for testing [`GpuError::DeviceLost`] handling).
     /// Clones see the loss immediately. Teardown and the native callback drain
-    /// wait for any mapped FOLO read or write callbacks to return.
+    /// wait for active submissions and mapped FOLO callbacks to return.
     pub fn destroy_device(&self) {
         let mut loss = lock_unpoison(&self.inner.lost);
         if loss.destroy_requested {
@@ -46,20 +46,20 @@ impl GpuContext {
         }
         loss.destroy_requested = true;
         loss.reason.get_or_insert_with(|| "Destroyed: explicit device destruction".into());
-        if loss.views == 0 {
+        if loss.active == 0 {
             drop(loss);
             self.finish_destroy();
         }
     }
 
-    /// Protect a mapped byte slice even if its consumer destroys a clone of the context.
-    pub(super) fn mapped_access(&self) -> Result<MappedAccess<'_>> {
+    /// Delay teardown while submitting or borrowing a mapped byte slice.
+    pub(super) fn device_use(&self) -> Result<DeviceUse<'_>> {
         let mut loss = lock_unpoison(&self.inner.lost);
         if let Some(why) = &loss.reason {
             return Err(GpuError::DeviceLost(why.clone()));
         }
-        loss.views += 1;
-        Ok(MappedAccess(self))
+        loss.active += 1;
+        Ok(DeviceUse(self))
     }
 
     fn finish_destroy(&self) {

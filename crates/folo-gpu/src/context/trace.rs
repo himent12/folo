@@ -91,6 +91,12 @@ impl GpuContext {
         self.inner.pipeline_cache.as_deref().and_then(|d| d.cache.get_data()).map(|d| d.len())
     }
 
+    #[cfg(test)]
+    pub(crate) fn profile_idle(&self) -> bool {
+        self.inner.batch.try_lock().is_ok()
+            && self.inner.profiler.as_ref().is_none_or(|p| p.try_lock().is_ok_and(|prof| prof.pending() == 0))
+    }
+
     /// Flushes and returns per-label GPU timings (largest first), resetting totals.
     pub fn profile_take(&self) -> Vec<ProfileRow> {
         if !self.profiling() {

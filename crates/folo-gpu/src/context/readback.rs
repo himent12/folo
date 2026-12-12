@@ -87,7 +87,7 @@ impl GpuContext {
         self.record_taint("a readback");
         // Hold `batch` across `submit` and `take_error_locked` so concurrent threads cannot drain our error.
         let (submission, submit_err) = {
-            let mut b = self.inner.batch.lock().expect("batch lock");
+            let mut b = self.lock_for_submit();
             let enc = self.encoder(&mut b);
             for (idx, staging, _, len4) in prepared.iter().flatten() {
                 let (buf, offset, _) = reads[*idx];
@@ -294,7 +294,7 @@ impl PendingRead {
 
     pub(crate) fn finish<R>(self, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
         let ctx = self.ctx.clone();
-        let access = ctx.mapped_access()?;
+        let access = ctx.device_use()?;
         // Also unmap before releasing the guard if the callback unwinds.
         let read = self;
         let out = read

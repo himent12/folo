@@ -111,8 +111,13 @@ impl Profiler {
         2 * (self.labels.len() as u32 - 1)
     }
 
+    /// Number of timestamp pairs waiting for collection in the current batch.
+    pub fn pending(&self) -> u32 {
+        self.labels.len() as u32
+    }
+
     pub fn resolve(&self, enc: &mut wgpu::CommandEncoder) -> Option<u64> {
-        let n = self.labels.len() as u32;
+        let n = self.pending();
         if n == 0 {
             return None;
         }
@@ -135,8 +140,13 @@ impl Profiler {
                 e.1 += t[1].saturating_sub(t[0]) as f64 * self.period * 1e-6;
             }
         }
-        self.labels.clear();
+        self.discard_pending();
         self.read.unmap();
+    }
+
+    /// Forget the outstanding timestamp slots when device loss prevents readback.
+    pub fn discard_pending(&mut self) {
+        self.labels.clear();
     }
 
     pub fn take(&mut self) -> Vec<ProfileRow> {

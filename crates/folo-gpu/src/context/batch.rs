@@ -8,7 +8,32 @@ use crate::error::{GpuError, Result};
 use crate::pipeline::{Kernel, KernelDef, KernelKey, Params, Spec, UNIFORM_SLOT};
 use crate::pool::Retired;
 
+/// Field order matters. A last use can drain callbacks that re-enter the
+/// context, so the batch mutex must be released before the device guard.
+pub(super) struct LockedBatch<'a> {
+    batch: std::sync::MutexGuard<'a, Batch>,
+    device_use: Option<super::wait::DeviceUse<'a>>,
+}
+
+impl std::ops::Deref for LockedBatch<'_> {
+    type Target = Batch;
+
+    fn deref(&self) -> &Batch {
+        &self.batch
+    }
+}
+
+impl std::ops::DerefMut for LockedBatch<'_> {
+    fn deref_mut(&mut self) -> &mut Batch {
+        &mut self.batch
+    }
+}
+
 impl GpuContext {
+    pub(super) fn lock_for_submit(&self) -> LockedBatch<'_> {
+        LockedBatch { batch: self.inner.batch.lock().expect("batch lock"), device_use: None }
+    }
+
     /// Number of compiled pipelines in the cache.
     pub fn pipeline_count(&self) -> usize {
         self.inner.kernels.read().expect("kernel lock").len()
@@ -32,7 +57,7 @@ impl GpuContext {
             groups: [(bytes / 4).min(u32::MAX as u64) as u32, 1, 1],
             kind: kind(),
         });
-        let mut b = self.inner.batch.lock().expect("batch lock");
+        let mut b = self.lock_for_submit();
         let mut prof = self.profiler();
         let q = prof.as_mut().map(|p| p.begin(name));
         let enc = self.encoder(&mut b);
@@ -83,7 +108,7 @@ impl GpuContext {
 
     /// Submits the open batch without waiting.
     pub fn flush(&self) {
-        let mut b = self.inner.batch.lock().expect("batch lock");
+        let mut b = self.lock_for_submit();
         self.submit(&mut b);
     }
 
@@ -113,7 +138,7 @@ impl GpuContext {
         }
     }
 
-    pub(super) fn bump(&self, b: &mut Batch) {
+    fn bump<'a>(&'a self, b: &mut LockedBatch<'a>) {
         b.dispatches += 1;
         let every = self.inner.flush_every.load(Ordering::Relaxed);
         if b.dispatches >= b.limit.min(every) {
@@ -122,13 +147,19 @@ impl GpuContext {
         }
     }
 
-    pub(super) fn submit(&self, b: &mut Batch) -> Option<wgpu::SubmissionIndex> {
+    pub(super) fn submit<'a>(&'a self, guard: &mut LockedBatch<'a>) -> Option<wgpu::SubmissionIndex> {
+        let b = &mut *guard.batch;
         b.pass = None;
         b.last_pipeline = None;
         if self.inner.retired.load(Ordering::Relaxed) {
             self.sweep_binds(b);
         }
         let mut enc = b.encoder.take()?;
+        // Both queue submission and the profiling wait can run user callbacks.
+        // Protect a real submission once, even for a plan spanning many batches.
+        if guard.device_use.is_none() {
+            guard.device_use = self.device_use().ok();
+        }
         let mut prof = self.profiler();
         let timed = prof.as_ref().and_then(|p| p.resolve(&mut enc));
         let used = if b.cursor == 0 { b.chunk } else { b.chunk + 1 };
@@ -143,10 +174,12 @@ impl GpuContext {
         for (buf, generation) in b.pending_staging_remap.drain(..) {
             self.recycle_staging(buf, generation);
         }
-        if let (Some(p), Some(bytes)) = (prof.as_mut(), timed)
-            && let Ok(_access) = self.mapped_access()
-        {
-            p.collect(bytes, || self.poll_checked(wgpu::PollType::wait_indefinitely()).is_ok());
+        if let (Some(p), Some(bytes)) = (prof.as_mut(), timed) {
+            if guard.device_use.is_some() && !self.is_lost() {
+                p.collect(bytes, || self.poll_checked(wgpu::PollType::wait_indefinitely()).is_ok());
+            } else {
+                p.discard_pending();
+            }
         }
         b.dispatches = 0;
         b.chunk = 0;
@@ -202,7 +235,7 @@ impl GpuContext {
                 params: Box::new(params.clone()),
             },
         });
-        let mut guard = self.inner.batch.lock().expect("batch lock");
+        let mut guard = self.lock_for_submit();
         let b = &mut *guard;
         if self.inner.retired.load(Ordering::Relaxed) {
             self.sweep_binds(b);
@@ -258,7 +291,7 @@ impl GpuContext {
         }
         drop(prof);
         self.inner.stats.dispatches.fetch_add(1, Ordering::Relaxed);
-        self.bump(b);
+        self.bump(&mut guard);
         Ok(())
     }
 

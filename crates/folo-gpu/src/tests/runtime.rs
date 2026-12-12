@@ -234,6 +234,31 @@ fn map_outcome_prefers_a_recorded_loss() {
 }
 
 #[test]
+fn destroy_device_drains_after_profile_locks_are_released() {
+    let _shared = gpu!();
+    let ctx = GpuContext::with_options(&GpuOptions { profile: true, ..GpuOptions::from_env() }).unwrap();
+    if !ctx.profiling() {
+        return;
+    }
+    let buf = ctx.alloc(256).unwrap();
+    ctx.sync().unwrap();
+    let (done, check) = std::sync::mpsc::channel();
+    let other = ctx.clone();
+    ctx.queue().on_submitted_work_done(move || {
+        let probe = other.clone();
+        other.queue().on_submitted_work_done(move || {
+            // Check the locks needed by profile_take without hanging on a regression.
+            let _ = done.send(probe.profile_idle());
+        });
+        other.destroy_device();
+    });
+    ctx.clear(buf.raw(), 256);
+    ctx.flush();
+    assert!(ctx.lost_reason().is_some());
+    assert_eq!(check.try_recv(), Ok(true), "teardown callback needs both locks");
+}
+
+#[test]
 fn profiling_context_survives_device_loss() {
     let _shared = gpu!();
     let ctx = GpuContext::with_options(&GpuOptions { profile: true, ..GpuOptions::from_env() }).unwrap();
@@ -250,6 +275,7 @@ fn profiling_context_survives_device_loss() {
     ctx.copy(a.raw(), 0, b.raw(), 0, 256);
     assert!(matches!(ctx.sync(), Err(GpuError::DeviceLost(_))));
     let _ = ctx.profile_take();
+    assert!(ctx.profile_idle(), "a skipped readback must release its timestamp slots");
 }
 
 #[test]

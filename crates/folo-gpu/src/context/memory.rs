@@ -150,7 +150,7 @@ impl GpuContext {
         };
         drop(old_static);
         let released = {
-            let mut b = self.inner.batch.lock().expect("batch lock");
+            let mut b = self.lock_for_submit();
             let cached = {
                 let mut pool = self.inner.pool.lock().expect("pool lock");
                 let c = pool.stats().cached_bytes;
@@ -392,7 +392,7 @@ impl GpuContext {
     fn trim_pool_for_pressure(&self, requested: u64, soft_limit: u64) -> Result<()> {
         let (evicted, over_soft_live) = {
             // Lock order: batch -> pool (same as trim_pool / release_memory).
-            let mut b = self.inner.batch.lock().expect("batch lock");
+            let mut b = self.lock_for_submit();
             let (evicted, over_soft_live) = {
                 let mut pool = self.inner.pool.lock().expect("pool lock");
                 let live = pool.stats().live_bytes;
@@ -557,7 +557,7 @@ impl GpuContext {
             self.record_taint("an upload");
         }
         let (buf, generation) = self.take_staging(class, label)?;
-        let access = self.mapped_access()?;
+        let access = self.device_use()?;
         let written = buf
             .slice(..size)
             .get_mapped_range_mut()
