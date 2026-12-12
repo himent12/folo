@@ -283,8 +283,9 @@ on your desktop take the request and open their window on your screen.
 - `name-chars.mjs` (Node): writes `src/theme/name_chars.rs`, the Mark and Format ranges a custom theme's name is
   checked against, from Node's Unicode data.
 - `shoot.ps1`: one headless screenshot (`folo-desktop --scenario … --shot`; Screenshots, below).
-- `shoot-all.ps1`: every review scenario headless, in parallel (111 PNGs in a few seconds on a release build),
+- `shoot-all.ps1`: every review scenario headless, in parallel,
   as `<Dir>\<W>x<H>\<scenario>.png`: all scenarios at 1280 x 800, the densest at 960 x 620 and 1680 x 1050.
+  `review-sizes.ps1` defines these sizes for both headless renders and off-screen captures.
 - `parity.py` (Python with numpy and Pillow): compares two such trees pixel by pixel (the per-pixel difference
   is the largest channel difference): per pair the share of pixels above `--tol`, the largest difference, the
   regions that differ, and a triptych (A | B | difference) for the worst; `summary.md` and `summary.json`.
@@ -469,7 +470,7 @@ As [design/THEMES.md](../../design/THEMES.md) says, with Desktop's parts:
 with `+` (`dataset+light`, `overview+empty`). `folo-desktop --list-scenarios` prints the review set.
 
 ```powershell
-tools\shoot-all.ps1 -Dir shots\round1      # every scenario + the minimum and wide window sizes (111 PNGs in <W>x<H> folders; a few seconds on a release build)
+tools\shoot-all.ps1 -Dir shots\round1      # every scenario + the minimum and wide window sizes (PNGs in <W>x<H> folders)
 tools\shoot.ps1 -Scenario palette -Out shots\palette.png -Width 960 -Height 620
 tools\shoot.ps1 -Scenario settings+bottom -Out shots\appearance.png -ExtraArgs "--theme midnight"   # any theme
 tools\shoot.ps1 -Scenario none -Out shots\run.png -ExtraArgs "--server http://127.0.0.1:7878 --open run:run_9d9d"   # real data

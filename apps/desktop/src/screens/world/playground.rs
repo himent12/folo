@@ -69,14 +69,7 @@ impl FoloApp {
                 let runnable: Vec<WorldModel> =
                     list.models.iter().filter(|m| !is_world_vae(m)).cloned().collect();
                 if runnable.is_empty() && !has_run_or_session {
-                    return empty_panel(
-                        t,
-                        "icons/layers.svg",
-                        "No world models available",
-                        "Generate a synthetic dataset and train a world model in the Datasets and Runs tabs first.",
-                        Tone::Neutral,
-                        None,
-                    );
+                    return self.world_setup(t, window, cx);
                 }
                 runnable
             }
@@ -108,6 +101,10 @@ impl FoloApp {
         // fields can still wrap when a long seed or the model menu needs more space.
         let content_width = self.content_width(window);
         let compact = content_width < 968.;
+        // Allow for the header, tabs, one settings row and bottom scroll fade. Keep the
+        // complete frame and Compare branches visible together at the minimum height.
+        let frame_height = (f32::from(window.viewport_size().height) - 396.).clamp(224., 320.);
+        let short = frame_height < 288.;
         // Reserve one row for the segmented controls, seed stepper and their gaps.
         let model_width = (content_width - 704.).clamp(136., tsize::SIDEBAR);
         let model_opts: SelOpts = models
@@ -349,7 +346,7 @@ impl FoloApp {
         let action_controls: AnyElement = match action_space {
             WorldActionSpace::Discrete { names } => {
                 let mut ui = self.kit(window, cx);
-                let mut action_button = |idx: usize, label: String| {
+                let mut action_button = |idx: usize, label: SharedString| {
                     ui.opt(
                         &format!("world-act-{idx}"),
                         label,
@@ -365,18 +362,24 @@ impl FoloApp {
                         let mut line = hstack(space::S_2);
                         for col in 0..3 {
                             let i = row * 3 + col;
-                            line = match slots[i] {
-                                Some(idx) => line
-                                    .child(action_button(idx, PAD_ACTIONS[i].1.into()).w(px(96.)).h(px(48.))),
-                                None => line.child(w_fix(96.)),
-                            };
+                            line =
+                                match slots[i] {
+                                    Some(idx) => line.child(
+                                        action_button(idx, PAD_ACTIONS[i].1.into())
+                                            .w(px(96.))
+                                            .h(px(if short { 36. } else { 48. })),
+                                    ),
+                                    None => line.child(w_fix(96.)),
+                                };
                         }
                         grid = grid.child(line);
                     }
                     grid.into_any_element()
                 } else {
                     hwrap(space::S_2)
-                        .children(names.into_iter().enumerate().map(|(idx, name)| action_button(idx, name)))
+                        .children(
+                            names.into_iter().enumerate().map(|(idx, name)| action_button(idx, name.into())),
+                        )
                         .into_any_element()
                 }
             }
@@ -452,17 +455,27 @@ impl FoloApp {
             )
             .into_any_element();
 
-        let frame = div().h(px(space::S_16 * 5.)).bg(t.bg_inset).p(px(space::S_3)).child(stage_canvas);
+        let frame = div()
+            .h(px(frame_height))
+            .bg(t.bg_inset)
+            .p(px(if short { space::S_2 } else { space::S_3 }))
+            .child(stage_canvas);
         let stage = if pad.is_some() {
-            div().flex().child(frame.grow()).child(
-                vstack(space::S_4)
-                    .rule_l(t)
-                    .p(px(space::S_5))
-                    .justify_center()
-                    .child(text(ty::MD, t.text_primary).med().child("Actions"))
+            let title = text(ty::MD, t.text_primary).med().child("Actions");
+            let controls = if short {
+                vstack(space::S_3)
+                    .child(hstack(space::S_2).justify_between().child(title).child(compare_btn))
                     .child(action_controls)
-                    .child(hstack(space::S_2).justify_center().child(compare_btn)),
-            )
+            } else {
+                vstack(space::S_4)
+                    .child(title)
+                    .child(action_controls)
+                    .child(hstack(space::S_2).justify_center().child(compare_btn))
+            };
+            div()
+                .flex()
+                .child(frame.grow())
+                .child(controls.rule_l(t).p(px(if short { space::S_3 } else { space::S_5 })).justify_center())
         } else {
             vstack(0.).child(frame.w_full()).child(
                 div().rule_t(t).pad_xy(space::S_4, space::S_3).child(

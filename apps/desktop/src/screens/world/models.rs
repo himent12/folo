@@ -79,16 +79,7 @@ impl FoloApp {
                 .child(loading_rows(t, "world-models-load", 3))
                 .into_any_element(),
             Load::Failed(e) => self.error_panel(e, "world-models-retry", window, cx),
-            Load::Ready(list) if list.models.is_empty() => panel_col(t)
-                .child(panel_header(t, "Trained World Models"))
-                .child(empty_state(
-                    t,
-                    "icons/box.svg",
-                    "No trained world models yet",
-                    "Complete a world training run in the Runs tab to produce interactive world weights.",
-                    Tone::Neutral,
-                ))
-                .into_any_element(),
+            Load::Ready(list) if list.models.is_empty() => self.world_setup(t, window, cx),
             Load::Ready(list) => {
                 let models = list.models.clone();
                 let selected_id = self.world.selected_model_detail_id.clone();

@@ -211,6 +211,28 @@ fn world_model_switch_invalidates_active_session_and_syncs_controls() {
 }
 
 #[test]
+fn empty_world_setup_opens_the_right_form_and_keeps_a_draft() {
+    let mut h = AppHarness::open_keys(960., 620., Mode::Dark);
+    h.nav(Route::World);
+    h.notify_settle(|t, _| {
+        t.world.models.ready_mut().unwrap().models.clear();
+    });
+    h.activate_settle("world-first-train");
+    h.check(|t| t.world.tab == WorldTab::Runs && t.world.new_run_form.is_some());
+    h.notify_settle(|t, cx| {
+        t.world.datasets.ready_mut().unwrap().datasets.clear();
+        t.world_close_new_run_form(cx);
+        t.world_set_tab(WorldTab::Models, cx);
+    });
+    h.activate_settle("world-first-generate");
+    h.check(|t| t.world.tab == WorldTab::Datasets && t.world.synth_form.is_some());
+    let draft = h.read(|t| t.world.form_seq);
+    h.notify_settle(|t, cx| t.world_set_tab(WorldTab::Runs, cx));
+    h.activate_settle("world-first-generate");
+    h.check(|t| t.world.tab == WorldTab::Datasets && t.world.form_seq == draft);
+}
+
+#[test]
 fn world_playground_idle_models_shows_loading_skeleton_not_empty_state() {
     let mut h = AppHarness::open_keys(1280., 800., Mode::Dark);
     h.nav(Route::World);

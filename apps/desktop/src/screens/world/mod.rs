@@ -89,6 +89,47 @@ pub(super) fn world_field(t: &Theme, label: &'static str, control: impl IntoElem
 }
 
 impl FoloApp {
+    /// Open the next useful setup form without discarding a draft from another tab.
+    fn world_setup_action(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let ready = self.world.datasets.ready().map(|list| !list.datasets.is_empty());
+        let (label, key) = match ready {
+            Some(true) => ("New world run", "world-first-train"),
+            Some(false) => ("Generate dataset", "world-first-generate"),
+            None => ("View datasets", "world-first-datasets"),
+        };
+        self.kit(window, cx)
+            .pri(key, label, Some("icons/arrow-right.svg"), move |this, w, cx| {
+                if ready == Some(true) {
+                    this.world_set_tab(WorldTab::Runs, cx);
+                    if this.world.new_run_form.is_none() {
+                        this.world_open_new_run_form(w, cx);
+                    }
+                } else {
+                    this.world_set_tab(WorldTab::Datasets, cx);
+                    if ready.is_some() && this.world.synth_form.is_none() {
+                        this.world_open_synth_form(w, cx);
+                    }
+                }
+            })
+            .into_any_element()
+    }
+
+    fn world_setup(&self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let help = if self.world.datasets.ready().is_some_and(|list| !list.datasets.is_empty()) {
+            "Train on an episode dataset, then open the model here to try different actions."
+        } else {
+            "Generate episodes in Arena, Breakout or Drive, then train a model to predict what happens next."
+        };
+        empty_panel(
+            t,
+            "icons/layers.svg",
+            "No playable world models yet",
+            help,
+            Tone::Neutral,
+            Some(self.world_setup_action(window, cx)),
+        )
+    }
+
     /// Root World Models screen (`Route::World`).
     pub fn world_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);

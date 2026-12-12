@@ -319,7 +319,7 @@ impl FoloApp {
                 let (title, detail) = if r.status.is_active() {
                     (
                         "Waiting for metrics",
-                        "Loss and throughput appear after the first training step. Accuracy follows the first validation.",
+                        "Loss and throughput appear after the first step. Validation adds accuracy, samples and per-class scores.",
                     )
                 } else {
                     (
@@ -344,8 +344,13 @@ impl FoloApp {
         }
 
         let stack = window.viewport_size().width < px(1120.);
-        let samples = self.samples_panel(&r, window, cx);
-        let per_class = self.per_class_panel(&r, !stack, window, cx);
+        // Before the first evaluation, keep logs and configuration in reach instead
+        // of showing unavailable sample filters and two identical empty states.
+        if self.evaluated_epoch(&r) > 0 || self.ready_run_data(&r.id).is_none() {
+            let samples = self.samples_panel(&r, window, cx);
+            let per_class = self.per_class_panel(&r, !stack, window, cx);
+            body = body.child(two_col(samples, per_class, 2. / 3., 1. / 3., stack, true));
+        }
         let ckpt_cli = self.run_checkpoint_cli_panel(&r, window, cx);
         let logs = self.logs_panel(&r, !stack, ckpt_cli.is_some(), window, cx);
         let logs_col = match ckpt_cli {
@@ -353,14 +358,7 @@ impl FoloApp {
             None => logs,
         };
         let config = self.config_panel(&r, &ds_name, window, cx);
-        body = body.child(two_col(samples, per_class, 2. / 3., 1. / 3., stack, true)).child(two_col(
-            logs_col,
-            config,
-            2. / 3.,
-            1. / 3.,
-            stack,
-            true,
-        ));
+        body = body.child(two_col(logs_col, config, 2. / 3., 1. / 3., stack, true));
         self.page_frame(&t, header, body, cx)
     }
 
