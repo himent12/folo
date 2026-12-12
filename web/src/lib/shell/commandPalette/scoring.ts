@@ -125,9 +125,6 @@ function matchSpans(pq: PreparedQuery, pt: PreparedText): [number, number][] {
   return [];
 }
 
-/** Scores how well `query` matches `text` (higher is better), or -1 for no match. */
-export const fuzzy = (query: string, text: string) => scorePrepared(prepareQuery(query), prepareText(text));
-
 function sliceHighlight(text: string, spans: [number, number][]): { s: string; m: boolean }[] {
   if (!spans.length) return [{ s: text, m: false }];
   const out: { s: string; m: boolean }[] = [];
@@ -154,9 +151,6 @@ export const highlightItem = (query: string, item: Rankable) => highlightPrepare
 
 const idScorePrepared = (idNorm: string, idLower: string) =>
   idNorm === idLower ? 2100 : idNorm.length >= 4 && (idLower.startsWith(idNorm) || idLower.endsWith(idNorm)) ? 1500 : -1;
-
-/** Scores how well `query` matches entity id `id` (exact, or >=4-char prefix/suffix), else -1. */
-export const idScore = (query: string, id: string) => idScorePrepared(prepareQuery(query).idNorm, id.toLowerCase());
 
 /** Orders palette items for `query` (unscoped items when empty; scored matches best-first up to `limit` otherwise). */
 export function rank<T extends Rankable>(items: T[], query: string, limit = 40): T[] {

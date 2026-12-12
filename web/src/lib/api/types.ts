@@ -3,8 +3,6 @@ import type { InferenceMeta, ServerTilePayload, ServerTtaPayload } from '$lib/in
 
 /** RFC 3339 timestamp. */
 export type Time = string;
-/** Error body of every non-2xx answer (`hint` is always present on the server, null when absent). */
-export interface ApiErrorBody { error: { code: string; message: string; hint: string | null }; }
 
 // ---------- System ----------
 export interface Health { status: 'ok'; version: string; api: string; mock: boolean; features?: string[]; }
@@ -248,7 +246,6 @@ export type BenchContestantSpec =
   | { kind: 'model'; model_id: string }
   | { kind: 'agent'; agent: LabelAgentId; model?: string | null; effort?: LabelEffort | null }
   | { kind: 'external'; scored?: boolean; open?: boolean; predictions?: BenchPrediction[] };
-export interface BenchPredictions { predictions: BenchPrediction[]; }
 export interface StartBenchEntry { contestant: BenchContestantSpec; name?: string | null; max_images?: number | null; conditions?: boolean | null; }
 export type BenchContestant =
   | { kind: 'model'; model_id: string; arch: Arch; params: number; imgsz: number }
