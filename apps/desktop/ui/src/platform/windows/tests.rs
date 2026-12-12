@@ -62,12 +62,8 @@ fn lparam_xy(x: i32, y: i32) -> isize {
 
 fn set_keys(down: &[VIRTUAL_KEY], toggled: &[VIRTUAL_KEY]) {
     let mut state = [0u8; 256];
-    for k in down {
-        state[k.0 as usize] |= 0x80;
-    }
-    for k in toggled {
-        state[k.0 as usize] |= 0x01;
-    }
+    down.iter().for_each(|k| state[k.0 as usize] |= 0x80);
+    toggled.iter().for_each(|k| state[k.0 as usize] |= 0x01);
     // SAFETY: 256-byte keyboard state for this thread.
     unsafe { SetKeyboardState(&state).expect("SetKeyboardState") };
 }
@@ -110,11 +106,14 @@ fn destroy(hwnd: HWND) {
 }
 
 #[test]
-fn dpi_change_and_hidden_window_size() {
+fn dpi_hidden_size_offscreen_park_and_caption_disarm() {
+    use crate::platform::services::{Recorder as SvcRecorder, call_each};
+    use ::windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+    };
     let platform = platform();
     let window = platform.open_windows_window(hidden_params()).unwrap();
-    let hwnd = window.hwnd();
-    let resizes: Rc<RefCell<Vec<f32>>> = Rc::default();
+    let (hwnd, resizes) = (window.hwnd(), Rc::new(RefCell::new(Vec::new())));
     let r2 = resizes.clone();
     window.on_resize(Box::new(move |_, s| r2.borrow_mut().push(s)));
     let new_dpi = if window.scale_factor() == 2.0 { 144 } else { 192 };
@@ -140,226 +139,8 @@ fn dpi_change_and_hidden_window_size() {
         );
         destroy(hwnd);
     }
-}
 
-#[test]
-fn losing_capture_or_activation_releases_pressed_buttons_and_clamps_position() {
-    let platform = platform();
-    let window = platform.open_windows_window(hidden_params()).unwrap();
-    let (hwnd, scale, client) = (window.hwnd(), window.scale_factor(), client_rect(window.hwnd()));
-    let seen: Rc<RefCell<Vec<String>>> = Rc::default();
-    let ups: Rc<RefCell<Vec<Point<Pixels>>>> = Rc::default();
-    let (s2, u2) = (seen.clone(), ups.clone());
-    window.on_input(Box::new(move |input| {
-        match input {
-            PlatformInput::MouseDown(e) => s2.borrow_mut().push(format!("down {:?}", e.button)),
-            PlatformInput::MouseUp(e) => {
-                s2.borrow_mut().push(format!("up {:?}", e.button));
-                u2.borrow_mut().push(e.position);
-            }
-            _ => {}
-        }
-        DispatchEventResult::default()
-    }));
-    let take = || std::mem::take(&mut *seen.borrow_mut());
-    // SAFETY: plain query.
-    let captured = || unsafe { GetCapture() == hwnd };
-    let at = lparam_xy(10, 10);
-
-    send(hwnd, WM_LBUTTONDOWN, 0, at);
-    assert!(captured());
-    send(hwnd, WM_LBUTTONUP, 0, at);
-    assert!(!captured() && take() == ["down Left", "up Left"]);
-
-    send(hwnd, WM_LBUTTONDOWN, 0, at);
-    // SAFETY: ending this thread's capture.
-    unsafe { ReleaseCapture().unwrap() };
-    assert_eq!(take(), ["down Left", "up Left"]);
-    send(hwnd, WM_LBUTTONUP, 0, at);
-    assert_eq!(take(), ["up Left"]);
-
-    send(hwnd, WM_LBUTTONDOWN, 0, at);
-    send(hwnd, WM_RBUTTONDOWN, 0, at);
-    send(hwnd, WM_LBUTTONUP, 0, at);
-    assert!(captured());
-    send(hwnd, WM_CANCELMODE, 0, 0);
-    assert!(!captured() && take() == ["down Left", "down Right", "up Left", "up Right"]);
-
-    send(hwnd, WM_LBUTTONDOWN, 0, at);
-    send(hwnd, WM_ACTIVATE, WA_INACTIVE as usize, 0);
-    pump();
-    assert_eq!(take(), ["down Left", "up Left"]);
-
-    ups.borrow_mut().clear();
-    let inside = POINT { x: client.right / 2, y: client.bottom / 2 };
-    let outside = POINT { x: client.right + 25, y: client.bottom + 15 };
-    let clamped = logical_point((client.left - 1) as f32, (client.top - 1) as f32, scale);
-    for (cursor, want) in [
-        (inside, clamped),
-        (POINT { x: client.right, y: client.bottom }, clamped),
-        (outside, logical_point(outside.x as f32, outside.y as f32, scale)),
-    ] {
-        platform.set_test_client_cursor(Some(cursor));
-        send(hwnd, WM_LBUTTONDOWN, 0, lparam_xy(inside.x, inside.y));
-        send(hwnd, WM_CANCELMODE, 0, 0);
-        assert_eq!(std::mem::take(&mut *ups.borrow_mut()), vec![want]);
-    }
-    destroy(hwnd);
-}
-
-struct Clickable(Rc<RefCell<usize>>, Rc<RefCell<usize>>);
-impl Render for Clickable {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let (c, u) = (self.0.clone(), self.1.clone());
-        div()
-            .id("clickable")
-            .size_full()
-            .on_click(move |_, _, _| *c.borrow_mut() += 1)
-            .on_mouse_up_out(MouseButton::Left, move |_, _, _| *u.borrow_mut() += 1)
-    }
-}
-
-#[test]
-fn a_cancelled_press_does_not_click() {
-    let platform = platform();
-    let (clicks, up_out): (Rc<RefCell<usize>>, Rc<RefCell<usize>>) = Default::default();
-    let (c, u) = (clicks.clone(), up_out.clone());
-    let (app, handle, hwnd) = open_app(&platform, move |_, cx| cx.new(|_| Clickable(c, u)));
-    let draw = || app.update(|cx| cx.update_window(handle.into(), |_, w, cx| w.draw(cx))).unwrap();
-    let client = client_rect(hwnd);
-    let inside = POINT { x: client.right / 2, y: client.bottom / 2 };
-    let at = lparam_xy(inside.x, inside.y);
-    let take = || (std::mem::take(&mut *clicks.borrow_mut()), std::mem::take(&mut *up_out.borrow_mut()));
-
-    platform.set_test_client_cursor(Some(inside));
-    for msg in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
-        send(hwnd, msg, 0, at);
-    }
-    assert_eq!(take(), (1, 0));
-
-    draw();
-    send(hwnd, WM_LBUTTONDOWN, 0, at);
-    // SAFETY: ending this thread's capture.
-    unsafe { ReleaseCapture().unwrap() };
-    assert_eq!(take(), (0, 1));
-
-    for (cursor, cancel_msg, cancel_wp) in [
-        (inside, WM_CANCELMODE, 0),
-        (inside, WM_ACTIVATE, WA_INACTIVE as usize),
-        (POINT { x: client.right + 20, y: client.bottom + 20 }, WM_CANCELMODE, 0),
-    ] {
-        platform.set_test_client_cursor(Some(cursor));
-        draw();
-        send(hwnd, WM_LBUTTONDOWN, 0, at);
-        send(hwnd, cancel_msg, cancel_wp, 0);
-        pump();
-        assert_eq!(take(), (0, 1));
-    }
-    draw();
-    send(hwnd, WM_LBUTTONUP, 0, at);
-    assert_eq!(take(), (0, 0));
-
-    platform.set_test_client_cursor(Some(inside));
-    draw();
-    for msg in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
-        send(hwnd, msg, 0, at);
-    }
-    assert_eq!(take(), (1, 0));
-    destroy(hwnd);
-    drop(app);
-}
-
-struct Field(FocusHandle, Rc<RefCell<Vec<String>>>, Rc<Cell<usize>>);
-impl Render for Field {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let (focus, typed, marked) = (self.0.clone(), self.1.clone(), self.2.clone());
-        div().key_context("Field").track_focus(&self.0).on_action(|_: &Handled, _, _| {}).size_full().child(
-            canvas(|_, _, _| (), move |_, _, w, cx| w.handle_input(&focus, Recorder(typed, marked), cx))
-                .size_full(),
-        )
-    }
-}
-
-struct Recorder(Rc<RefCell<Vec<String>>>, Rc<Cell<usize>>);
-#[rustfmt::skip]
-impl InputHandler for Recorder {
-    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut App) -> Option<UTF16Selection> { None }
-    fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> { let n = self.1.get(); (n > 0).then_some(0..n) }
-    fn text_for_range(&mut self, _: Range<usize>, _: &mut Option<Range<usize>>, _: &mut Window, _: &mut App) -> Option<String> { None }
-    fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: &mut Window, _: &mut App) {
-        self.1.set(0);
-        self.0.borrow_mut().push(text.to_string());
-    }
-    fn replace_and_mark_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: Option<Range<usize>>, _: &mut Window, _: &mut App) {
-        self.1.set(text.encode_utf16().count());
-        self.0.borrow_mut().push(format!("mark {text}"));
-    }
-    fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
-    fn bounds_for_range(&mut self, _: Range<usize>, _: &mut Window, _: &mut App) -> Option<Bounds<Pixels>> { None }
-    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut App) -> Option<usize> { None }
-}
-
-#[test]
-fn typed_text_is_windows_translation() {
-    let platform = platform();
-    let typed: Rc<RefCell<Vec<String>>> = Rc::default();
-    let t2 = typed.clone();
-    let (app, _handle, hwnd) = open_app(&platform, move |w, cx| {
-        cx.bind_keys([KeyBinding::new("ctrl-k", Handled, Some("Field"))]);
-        let focus = cx.focus_handle();
-        w.focus(&focus);
-        cx.new(|_| Field(focus, t2, Rc::default()))
-    });
-    let take = || std::mem::take(&mut *typed.borrow_mut());
-
-    for (vk, down, toggled, want) in [
-        (VK_A, &[][..], &[][..], &["a"][..]),
-        (VK_A, &[VK_SHIFT, VK_LSHIFT][..], &[][..], &["A"][..]),
-        (VK_A, &[][..], &[VK_CAPITAL][..], &["A"][..]),
-        (VK_A, &[VK_SHIFT, VK_LSHIFT][..], &[VK_CAPITAL][..], &["a"][..]),
-        (VK_K, &[VK_CONTROL, VK_LCONTROL][..], &[][..], &[][..]),
-    ] {
-        press(hwnd, vk, down, toggled);
-        assert_eq!(take(), want);
-    }
-    for vk in [VK_RETURN, VK_TAB, VK_BACK, VK_ESCAPE] {
-        press(hwnd, vk, &[], &[]);
-    }
-    assert!(take().is_empty());
-
-    press(hwnd, VK_Q, &[VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU], &[]);
-    post(hwnd, WM_CHAR, '@' as usize, 1);
-    pump();
-    let text = take();
-    assert!(!text.iter().any(|t| t == "q") && text.last().map(String::as_str) == Some("@"));
-
-    post(hwnd, WM_DEADCHAR, '\u{B4}' as usize, 1);
-    post(hwnd, WM_CHAR, '\u{E9}' as usize, 1);
-    pump();
-    assert_eq!(take(), ["mark \u{B4}", "\u{E9}"]);
-
-    send(hwnd, WM_IME_COMPOSITION, 0, 0);
-    assert!(take().is_empty());
-    post(hwnd, WM_DEADCHAR, '\u{B4}' as usize, 1);
-    pump();
-    send(hwnd, WM_IME_COMPOSITION, 0, 0);
-    assert_eq!(take(), ["mark \u{B4}", ""]);
-
-    post(hwnd, WM_CHAR, 0xD83D, 1);
-    post(hwnd, WM_CHAR, 0xDE00, 1);
-    pump();
-    assert_eq!(take(), ["\u{1F600}"]);
-    destroy(hwnd);
-    drop(app);
-}
-
-#[test]
-fn park_and_offscreen_gate_and_caption_disarm() {
-    use crate::platform::services::{Recorder as SvcRecorder, call_each};
-    use ::windows::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
-    };
-
+    // Off-screen parking, child window rejection, service gate, and caption disarm.
     // SAFETY: thread-local DPI awareness restored below.
     let before = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let make = |x, y, style, parent| {
@@ -408,13 +189,11 @@ fn park_and_offscreen_gate_and_caption_disarm() {
             |d, n| p.prompt_for_new_path(d, n),
         )
     };
-    assert_eq!(run(&svc_platform), (true, true));
-    assert!(rec.0.borrow().is_empty());
+    assert!(run(&svc_platform) == (true, true) && rec.0.borrow().is_empty());
     svc_platform.launch_with(false, Box::new(rec.clone()));
     run(&svc_platform);
     assert_eq!(rec.0.borrow().len(), 4);
 
-    let platform = platform();
     let window = platform.open_windows_window(hidden_params()).unwrap();
     let hwnd = window.hwnd();
     let (close_asks, cancelled_ups) = (Rc::new(Cell::new(0usize)), Rc::new(Cell::new(0usize)));
@@ -436,7 +215,6 @@ fn park_and_offscreen_gate_and_caption_disarm() {
     send(hwnd, WM_NCLBUTTONUP, HTCLOSE as usize, 0);
     pump();
     assert_eq!(close_asks.replace(0), 1);
-
     let client = client_rect(hwnd);
     platform.set_test_client_cursor(Some(POINT { x: client.right / 2, y: client.bottom / 2 }));
     for (msg, wp) in [(WM_ACTIVATE, WA_INACTIVE as usize), (WM_CANCELMODE, 0)] {
@@ -449,40 +227,237 @@ fn park_and_offscreen_gate_and_caption_disarm() {
         assert_eq!((close_asks.replace(0), cancelled_ups.replace(0)), (0, 0));
     }
     destroy(hwnd);
-}
 
-#[test]
-fn offscreen_window_sets_noactivate_and_does_not_take_foreground() {
-    let platform = platform();
+    // Offscreen window uses WS_EX_NOACTIVATE, hidden owner, and never takes foreground.
     for immediate_show in [true, false] {
-        let window = platform
+        let w = platform
             .open_with_offscreen(WindowParams { show: immediate_show, ..hidden_params() }, true)
             .unwrap();
-        let hwnd = window.hwnd();
+        let hwnd = w.hwnd();
         if !immediate_show {
             // SAFETY: plain query.
             assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
-            window.activate();
+            w.activate();
         }
         pump();
         // SAFETY: read-only queries on our own window and hidden owner.
         unsafe {
-            assert!(IsWindowVisible(hwnd).as_bool());
             let ex = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
-            assert!(ex.contains(WS_EX_NOACTIVATE) && !ex.contains(WS_EX_APPWINDOW));
             let owner = GetWindow(hwnd, GW_OWNER).expect("off-screen owner");
+            assert!(
+                IsWindowVisible(hwnd).as_bool()
+                    && ex.contains(WS_EX_NOACTIVATE)
+                    && !ex.contains(WS_EX_APPWINDOW)
+            );
             assert!(!owner.is_invalid() && !IsWindowVisible(owner).as_bool());
             assert!(WINDOW_EX_STYLE(GetWindowLongW(owner, GWL_EXSTYLE) as u32).contains(WS_EX_NOACTIVATE));
-            assert!(!super::offscreen::on_a_display(&window_rect(owner)));
+            assert!(
+                !super::offscreen::on_a_display(&window_rect(owner))
+                    && !super::offscreen::on_a_display(&window_rect(hwnd))
+            );
             assert_eq!(
                 SendMessageW(hwnd, WM_MOUSEACTIVATE, Some(WPARAM(0)), Some(LPARAM(0))).0,
                 MA_NOACTIVATE as isize
             );
-            assert!(!super::offscreen::on_a_display(&window_rect(hwnd)));
-            assert_ne!(GetForegroundWindow(), hwnd);
-            assert_ne!(GetActiveWindow(), hwnd);
+            assert!(GetForegroundWindow() != hwnd && GetActiveWindow() != hwnd);
             destroy(hwnd);
             assert!(!IsWindow(Some(owner)).as_bool());
         }
     }
+}
+
+struct Clickable(Rc<RefCell<usize>>, Rc<RefCell<usize>>);
+impl Render for Clickable {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let (c, u) = (self.0.clone(), self.1.clone());
+        div()
+            .id("clickable")
+            .size_full()
+            .on_click(move |_, _, _| *c.borrow_mut() += 1)
+            .on_mouse_up_out(MouseButton::Left, move |_, _, _| *u.borrow_mut() += 1)
+    }
+}
+
+#[test]
+fn capture_loss_cancellation_and_click_suppression() {
+    let platform = platform();
+    let window = platform.open_windows_window(hidden_params()).unwrap();
+    let (hwnd, scale, client) = (window.hwnd(), window.scale_factor(), client_rect(window.hwnd()));
+    let (seen, ups) = (Rc::new(RefCell::new(Vec::new())), Rc::new(RefCell::new(Vec::new())));
+    let (s2, u2) = (seen.clone(), ups.clone());
+    window.on_input(Box::new(move |input| {
+        match input {
+            PlatformInput::MouseDown(e) => s2.borrow_mut().push(format!("down {:?}", e.button)),
+            PlatformInput::MouseUp(e) => {
+                s2.borrow_mut().push(format!("up {:?}", e.button));
+                u2.borrow_mut().push(e.position);
+            }
+            _ => {}
+        }
+        DispatchEventResult { propagate: true, default_prevented: false }
+    }));
+    let take = || std::mem::take(&mut *seen.borrow_mut());
+    // SAFETY: plain query.
+    let captured = || unsafe { GetCapture() == hwnd };
+    let at = lparam_xy(10, 10);
+
+    send(hwnd, WM_LBUTTONDOWN, 0, at);
+    assert!(captured());
+    send(hwnd, WM_LBUTTONUP, 0, at);
+    assert!(!captured() && take() == ["down Left", "up Left"]);
+
+    send(hwnd, WM_LBUTTONDOWN, 0, at);
+    // SAFETY: ending this thread's capture.
+    unsafe { ReleaseCapture().unwrap() };
+    assert_eq!(take(), ["down Left", "up Left"]);
+    send(hwnd, WM_LBUTTONUP, 0, at);
+    assert_eq!(take(), ["up Left"]);
+
+    send(hwnd, WM_LBUTTONDOWN, 0, at);
+    send(hwnd, WM_RBUTTONDOWN, 0, at);
+    send(hwnd, WM_LBUTTONUP, 0, at);
+    assert!(captured());
+    send(hwnd, WM_CANCELMODE, 0, 0);
+    assert!(!captured() && take() == ["down Left", "down Right", "up Left", "up Right"]);
+
+    send(hwnd, WM_LBUTTONDOWN, 0, at);
+    send(hwnd, WM_ACTIVATE, WA_INACTIVE as usize, 0);
+    pump();
+    assert_eq!(take(), ["down Left", "up Left"]);
+
+    ups.borrow_mut().clear();
+    let inside = POINT { x: client.right / 2, y: client.bottom / 2 };
+    let outside = POINT { x: client.right + 25, y: client.bottom + 15 };
+    let clamped = logical_point((client.left - 1) as f32, (client.top - 1) as f32, scale);
+    for (cursor, want) in [
+        (inside, clamped),
+        (POINT { x: client.right, y: client.bottom }, clamped),
+        (outside, logical_point(outside.x as f32, outside.y as f32, scale)),
+    ] {
+        platform.set_test_client_cursor(Some(cursor));
+        send(hwnd, WM_LBUTTONDOWN, 0, lparam_xy(inside.x, inside.y));
+        send(hwnd, WM_CANCELMODE, 0, 0);
+        assert_eq!(std::mem::take(&mut *ups.borrow_mut()), vec![want]);
+    }
+    destroy(hwnd);
+
+    // Cancelled press fires mouse_up_out instead of click.
+    let (clicks, up_out): (Rc<RefCell<usize>>, Rc<RefCell<usize>>) = Default::default();
+    let (c, u) = (clicks.clone(), up_out.clone());
+    let (app, handle, hwnd) = open_app(&platform, move |_, cx| cx.new(|_| Clickable(c, u)));
+    let draw = || app.update(|cx| cx.update_window(handle.into(), |_, w, cx| w.draw(cx))).unwrap();
+    let client = client_rect(hwnd);
+    let inside = POINT { x: client.right / 2, y: client.bottom / 2 };
+    let at = lparam_xy(inside.x, inside.y);
+    let take = || (std::mem::take(&mut *clicks.borrow_mut()), std::mem::take(&mut *up_out.borrow_mut()));
+
+    platform.set_test_client_cursor(Some(inside));
+    [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP].into_iter().for_each(|m| send(hwnd, m, 0, at));
+    assert_eq!(take(), (1, 0));
+
+    draw();
+    send(hwnd, WM_LBUTTONDOWN, 0, at);
+    // SAFETY: ending this thread's capture.
+    unsafe { ReleaseCapture().unwrap() };
+    assert_eq!(take(), (0, 1));
+
+    for (cursor, msg, wp) in [
+        (inside, WM_CANCELMODE, 0),
+        (inside, WM_ACTIVATE, WA_INACTIVE as usize),
+        (POINT { x: client.right + 20, y: client.bottom + 20 }, WM_CANCELMODE, 0),
+    ] {
+        platform.set_test_client_cursor(Some(cursor));
+        draw();
+        send(hwnd, WM_LBUTTONDOWN, 0, at);
+        send(hwnd, msg, wp, 0);
+        pump();
+        assert_eq!(take(), (0, 1));
+    }
+    draw();
+    send(hwnd, WM_LBUTTONUP, 0, at);
+    assert_eq!(take(), (0, 0));
+
+    platform.set_test_client_cursor(Some(inside));
+    draw();
+    [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP].into_iter().for_each(|m| send(hwnd, m, 0, at));
+    assert_eq!(take(), (1, 0));
+    destroy(hwnd);
+    drop(app);
+}
+
+struct Field(FocusHandle, Rc<RefCell<Vec<String>>>, Rc<Cell<usize>>);
+impl Render for Field {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let (focus, typed, marked) = (self.0.clone(), self.1.clone(), self.2.clone());
+        div().key_context("Field").track_focus(&self.0).on_action(|_: &Handled, _, _| {}).size_full().child(
+            canvas(|_, _, _| (), move |_, _, w, cx| w.handle_input(&focus, Recorder(typed, marked), cx))
+                .size_full(),
+        )
+    }
+}
+
+struct Recorder(Rc<RefCell<Vec<String>>>, Rc<Cell<usize>>);
+#[rustfmt::skip]
+impl InputHandler for Recorder {
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut App) -> Option<UTF16Selection> { None }
+    fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> { let n = self.1.get(); (n > 0).then_some(0..n) }
+    fn text_for_range(&mut self, _: Range<usize>, _: &mut Option<Range<usize>>, _: &mut Window, _: &mut App) -> Option<String> { None }
+    fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: &mut Window, _: &mut App) { self.1.set(0); self.0.borrow_mut().push(text.to_string()); }
+    fn replace_and_mark_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: Option<Range<usize>>, _: &mut Window, _: &mut App) { self.1.set(text.encode_utf16().count()); self.0.borrow_mut().push(format!("mark {text}")); }
+    fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
+    fn bounds_for_range(&mut self, _: Range<usize>, _: &mut Window, _: &mut App) -> Option<Bounds<Pixels>> { None }
+    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut App) -> Option<usize> { None }
+}
+
+#[test]
+fn typed_text_is_windows_translation() {
+    let platform = platform();
+    let typed: Rc<RefCell<Vec<String>>> = Rc::default();
+    let t2 = typed.clone();
+    let (app, _handle, hwnd) = open_app(&platform, move |w, cx| {
+        cx.bind_keys([KeyBinding::new("ctrl-k", Handled, Some("Field"))]);
+        let focus = cx.focus_handle();
+        w.focus(&focus);
+        cx.new(|_| Field(focus, t2, Rc::default()))
+    });
+    let take = || std::mem::take(&mut *typed.borrow_mut());
+    #[rustfmt::skip]
+    let cases = [
+        (VK_A, &[][..], &[][..], &["a"][..]), (VK_A, &[VK_SHIFT, VK_LSHIFT][..], &[][..], &["A"][..]),
+        (VK_A, &[][..], &[VK_CAPITAL][..], &["A"][..]), (VK_A, &[VK_SHIFT, VK_LSHIFT][..], &[VK_CAPITAL][..], &["a"][..]),
+        (VK_K, &[VK_CONTROL, VK_LCONTROL][..], &[][..], &[][..]),
+    ];
+    for (vk, down, toggled, want) in cases {
+        press(hwnd, vk, down, toggled);
+        assert_eq!(take(), want);
+    }
+    for vk in [VK_RETURN, VK_TAB, VK_BACK, VK_ESCAPE] {
+        press(hwnd, vk, &[], &[]);
+    }
+    assert!(take().is_empty());
+
+    press(hwnd, VK_Q, &[VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU], &[]);
+    post(hwnd, WM_CHAR, '@' as usize, 1);
+    pump();
+    let text = take();
+    assert!(!text.iter().any(|t| t == "q") && text.last().map(String::as_str) == Some("@"));
+
+    post(hwnd, WM_DEADCHAR, '\u{B4}' as usize, 1);
+    post(hwnd, WM_CHAR, '\u{E9}' as usize, 1);
+    pump();
+    assert_eq!(take(), ["mark \u{B4}", "\u{E9}"]);
+
+    send(hwnd, WM_IME_COMPOSITION, 0, 0);
+    assert!(take().is_empty());
+    post(hwnd, WM_DEADCHAR, '\u{B4}' as usize, 1);
+    pump();
+    send(hwnd, WM_IME_COMPOSITION, 0, 0);
+    assert_eq!(take(), ["mark \u{B4}", ""]);
+
+    post(hwnd, WM_CHAR, 0xD83D, 1);
+    post(hwnd, WM_CHAR, 0xDE00, 1);
+    pump();
+    assert_eq!(take(), ["\u{1F600}"]);
+    destroy(hwnd);
+    drop(app);
 }

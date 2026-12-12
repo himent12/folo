@@ -469,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn pool_runs_every_item_once_and_propagates_panics() {
+    fn pool_for_each_binning_damage_and_parallel_diff() {
         let pool = Pool::new(3);
         for _ in 0..50 {
             let (next, sum) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -488,107 +488,88 @@ mod tests {
             n.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(n.load(Ordering::Relaxed), pool.threads());
-    }
 
-    #[test]
-    fn for_each_runs_tasks_concurrently() {
-        use std::time::{Duration, Instant};
-
-        let pool = Pool::new(1);
+        // for_each runs tasks concurrently even with a 1-worker pool.
+        let p1 = Pool::new(1);
         let gate = (Mutex::new((0usize, false)), Condvar::new());
-        let deadline = Instant::now() + Duration::from_secs(2);
-        for_each(Some(&pool), vec![0u8, 1], &|_| {
-            let mut state = lock(&gate.0);
-            state.0 += 1;
-            if state.0 >= 2 {
-                state.1 = true;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        for_each(Some(&p1), vec![0u8, 1], &|_| {
+            let mut s = lock(&gate.0);
+            s.0 += 1;
+            if s.0 >= 2 {
+                s.1 = true;
                 gate.1.notify_all();
             } else {
-                while !state.1 {
-                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                        break;
-                    };
-                    let (g, wait) = gate.1.wait_timeout(state, rem).unwrap_or_else(|e| e.into_inner());
-                    state = g;
+                while !s.1 {
+                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
+                    let (g, wait) = gate.1.wait_timeout(s, rem).unwrap_or_else(|e| e.into_inner());
+                    s = g;
                     if wait.timed_out() {
                         break;
                     }
                 }
             }
-            state.0 -= 1;
+            s.0 -= 1;
         });
-        assert!(lock(&gate.0).1, "for_each serialized tasks instead of running concurrently");
-    }
+        assert!(lock(&gate.0).1);
 
-    #[test]
-    fn binning_keeps_fitting_items_and_catches_huge_entry_counts() {
+        // Binning limits, overflow protection, and fitting_items.
         let mut t = Tiles::default();
         t.resize(64 * 3, 64 * 2);
         let items = [item([0, 0, 3, 2]), item([0, 0, 0, 0]), item([0, 0, 3, 2]), item([0, 0, 3, 2])];
+        fn slice(t: &Tiles, k: usize) -> &[u32] {
+            &t.list[t.offsets[k] as usize..t.offsets[k + 1] as usize]
+        }
         for parts in [1, 2, 4] {
             assert_eq!(t.bin_within(&items, parts, None, 15), 3);
-            for tile in 0..t.len() {
-                assert_eq!(&t.list[t.offsets[tile] as usize..t.offsets[tile + 1] as usize], &[0, 2]);
-            }
-            assert_eq!(t.offsets[t.len()], 12);
+            assert!(t.offsets[t.len()] == 12 && (0..t.len()).all(|k| slice(&t, k) == [0, 2]));
             assert_eq!(t.bin_within(&items, parts, None, 18), 4);
-            assert_eq!(t.list.len(), 18);
-            for tile in 0..t.len() {
-                assert_eq!(&t.list[t.offsets[tile] as usize..t.offsets[tile + 1] as usize], &[0, 2, 3]);
-            }
+            assert!(t.list.len() == 18 && (0..t.len()).all(|k| slice(&t, k) == [0, 2, 3]));
         }
-        assert_eq!(t.bin_within(&items, 1, None, 5), 0);
-        assert!(t.list.is_empty());
-        assert_eq!(t.bin(&items, 2, None), 4);
+        assert!(t.bin_within(&items, 1, None, 5) == 0 && t.list.is_empty() && t.bin(&items, 2, None) == 4);
+        let huge = vec![item([0, 0, 128, 128]); 262_144];
+        assert!(
+            fitting_items(&huge, u32::MAX as u64) == 262_143
+                && fitting_items(&huge[..262_143], u32::MAX as u64) == 262_143
+                && fitting_items(&huge, MAX_ENTRIES) == (MAX_ENTRIES / 16_384) as usize
+        );
 
-        let full = item([0, 0, 128, 128]);
-        let huge = vec![full; 262_144];
-        assert_eq!(fitting_items(&huge, u32::MAX as u64), 262_143);
-        assert_eq!(fitting_items(&huge[..262_143], u32::MAX as u64), 262_143);
-        assert_eq!(fitting_items(&huge, MAX_ENTRIES), (MAX_ENTRIES / 16_384) as usize);
-    }
-
-    #[test]
-    fn damage_merges_and_diff_matches_parallel_pool() {
-        let mut t = Tiles::default();
+        // Damage rect merging and single-vs-parallel diff parity.
         t.resize(64 * 4, 64 * 3 + 10);
         let r: Vec<_> = t
             .damage(&[1, 2, 5, 6, 12])
             .iter()
             .map(|b| (b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0))
             .collect();
-        assert_eq!(r.len(), 2);
-        assert!(r.contains(&(64, 0, 128, 128)) && r.contains(&(0, 192, 64, 10)));
-        assert_eq!(t.damage(&[0, 8]).len(), 2);
+        assert!(
+            r.len() == 2
+                && r.contains(&(64, 0, 128, 128))
+                && r.contains(&(0, 192, 64, 10))
+                && t.damage(&[0, 8]).len() == 2
+        );
 
-        let pool = Pool::new(2);
+        let pool2 = Pool::new(2);
         let items = [
             Item { tiles: [0, 0, 3, 2], opaque: IRect::new(0, 0, 64, 64), sig: 11, ..Item::default() },
             Item { tiles: [1, 0, 3, 2], opaque: IRect::EMPTY, sig: 29, ..Item::default() },
             Item { tiles: [2, 1, 3, 2], opaque: IRect::new(128, 64, 192, 128), sig: 47, ..Item::default() },
         ];
-        let (mut single, mut parallel) = (Tiles::default(), Tiles::default());
-        single.resize(192, 128);
-        parallel.resize(192, 128);
-        single.bin(&items, 1, None);
-        parallel.bin(&items, 2, Some(&pool));
+        let (mut s, mut p) = (Tiles::default(), Tiles::default());
+        s.resize(192, 128);
+        p.resize(192, 128);
+        s.bin(&items, 1, None);
+        p.bin(&items, 2, Some(&pool2));
         let (mut ds, mut dp) = (vec![99], vec![99]);
-        single.diff(&items, 7, &mut ds, 1, None);
-        parallel.diff(&items, 7, &mut dp, 2, Some(&pool));
-        assert_eq!(ds, vec![0, 1, 2, 3, 4, 5]);
-        assert_eq!(ds, dp);
-        for tile in 0..single.len() {
-            assert_eq!(single.entries(tile), parallel.entries(tile));
-        }
-        single.diff(&items, 7, &mut ds, 1, None);
-        parallel.diff(&items, 7, &mut dp, 2, Some(&pool));
+        s.diff(&items, 7, &mut ds, 1, None);
+        p.diff(&items, 7, &mut dp, 2, Some(&pool2));
+        assert!(ds == [0, 1, 2, 3, 4, 5] && ds == dp && (0..s.len()).all(|k| s.entries(k) == p.entries(k)));
+        s.diff(&items, 7, &mut ds, 1, None);
+        p.diff(&items, 7, &mut dp, 2, Some(&pool2));
         assert!(ds.is_empty() && dp.is_empty());
-
         let mut changed = items;
         changed[2].sig = 999;
-        single.diff(&changed, 7, &mut ds, 1, None);
-        parallel.diff(&changed, 7, &mut dp, 2, Some(&pool));
-        assert_eq!(ds, vec![5]);
-        assert_eq!(ds, dp);
+        s.diff(&changed, 7, &mut ds, 1, None);
+        p.diff(&changed, 7, &mut dp, 2, Some(&pool2));
+        assert!(ds == [5] && ds == dp);
     }
 }

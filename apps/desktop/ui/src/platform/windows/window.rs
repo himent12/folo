@@ -499,32 +499,24 @@ impl PlatformWindow for WindowsWindow {
             set_pos_noactivate(inner.hwnd, o.x.0, o.y.0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE);
         });
     }
-    fn scale_factor(&self) -> f32 {
-        self.0.state.borrow().scale_factor
-    }
-    fn appearance(&self) -> WindowAppearance {
-        self.0.state.borrow().appearance
-    }
-    fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
-        Some(Rc::new(self.0.state.borrow().display))
-    }
+    #[rustfmt::skip]
+    fn scale_factor(&self) -> f32 { self.0.state.borrow().scale_factor }
+    #[rustfmt::skip]
+    fn appearance(&self) -> WindowAppearance { self.0.state.borrow().appearance }
+    #[rustfmt::skip]
+    fn display(&self) -> Option<Rc<dyn PlatformDisplay>> { Some(Rc::new(self.0.state.borrow().display)) }
     fn mouse_position(&self) -> Point<Pixels> {
         let p = self.0.client_cursor_pos(self.0.hwnd);
         logical_point(p.x as f32, p.y as f32, self.scale_factor())
     }
-    fn modifiers(&self) -> Modifiers {
-        super::keyboard::current_modifiers()
-    }
-    fn capslock(&self) -> Capslock {
-        super::keyboard::current_capslock()
-    }
-    fn set_input_handler(&mut self, h: Box<dyn PlatformInputHandler>) {
-        let prev = { self.0.state.borrow_mut().input_handler.replace(h) };
-        drop(prev);
-    }
-    fn take_input_handler(&mut self) -> Option<Box<dyn PlatformInputHandler>> {
-        self.0.state.borrow_mut().input_handler.take()
-    }
+    #[rustfmt::skip]
+    fn modifiers(&self) -> Modifiers { super::keyboard::current_modifiers() }
+    #[rustfmt::skip]
+    fn capslock(&self) -> Capslock { super::keyboard::current_capslock() }
+    #[rustfmt::skip]
+    fn set_input_handler(&mut self, h: Box<dyn PlatformInputHandler>) { let prev = self.0.state.borrow_mut().input_handler.replace(h); drop(prev); }
+    #[rustfmt::skip]
+    fn take_input_handler(&mut self) -> Option<Box<dyn PlatformInputHandler>> { self.0.state.borrow_mut().input_handler.take() }
     fn activate(&self) {
         if self.0.offscreen {
             return self.0.apply_initial_placement();

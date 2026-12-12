@@ -36,41 +36,45 @@ pub fn layout_id(ts: &dyn PlatformTextSystem, font_id: FontId, text: &str, size:
     ts.layout_line(text, px(size), &[FontRun { len: text.len(), font_id }])
 }
 
-pub fn glyph_params(
-    font_id: FontId,
-    glyph_id: GlyphId,
-    size: f32,
-    scale: f32,
-    variant_x: u8,
-) -> RenderGlyphParams {
+pub fn glyph_params(font_id: FontId, glyph_id: GlyphId, size: f32, scale: f32, x: u8) -> RenderGlyphParams {
     RenderGlyphParams {
         font_id,
         glyph_id,
         font_size: px(size),
-        subpixel_variant: Point { x: variant_x, y: 0 },
+        subpixel_variant: Point { x, y: 0 },
         scale_factor: scale,
         is_emoji: false,
     }
 }
 
-/// Asserts glyph indices start at 0, are ascending char boundaries covering `text`, with positive width.
 pub fn assert_covers(text: &str, line: &LineLayout) {
     let indices: Vec<usize> = line.runs.iter().flat_map(|r| r.glyphs.iter().map(|g| g.index)).collect();
-    assert!(!indices.is_empty(), "{text:?}: no glyphs");
-    assert_eq!(indices[0], 0, "{text:?}: first glyph not at 0");
-    assert!(indices.windows(2).all(|w| w[0] <= w[1]), "{text:?}: indices out of order {indices:?}");
-    for &i in &indices {
-        assert!(i < text.len() && text.is_char_boundary(i), "{text:?}: index {i} is not a char boundary");
-    }
-    assert_eq!(line.len, text.len());
-    assert!(line.width > px(0.));
-    assert!(*indices.last().unwrap() <= text.char_indices().last().unwrap().0);
-    let distinct: std::collections::BTreeSet<usize> = indices.iter().copied().collect();
-    let chars = text.chars().count();
-    assert!(distinct.len() * 2 >= chars, "{text:?}: {} clusters for {chars} chars", distinct.len());
+    assert!(
+        !indices.is_empty() && indices[0] == 0 && indices.windows(2).all(|w| w[0] <= w[1]),
+        "{text:?}: {indices:?}"
+    );
+    assert!(indices.iter().all(|&i| i < text.len() && text.is_char_boundary(i)), "{text:?}: bad boundary");
+    assert!(
+        line.len == text.len()
+            && line.width > px(0.)
+            && *indices.last().unwrap() <= text.char_indices().last().unwrap().0
+    );
+    let distinct: std::collections::BTreeSet<usize> = indices.into_iter().collect();
+    assert!(distinct.len() * 2 >= text.chars().count(), "{text:?}: too few clusters");
 }
 
-/// Asserts all `SUBPIXEL_VARIANTS_X` subpixel rasterizations of `'l'` are pairwise distinct.
+pub fn assert_tnum_equal_advances(ts: &dyn PlatformTextSystem, weight: f32) {
+    let tnum_id = ts.font_id(&tnum(geist(weight))).unwrap();
+    let plain_id = ts.font_id(&geist(weight)).unwrap();
+    assert_ne!(plain_id, tnum_id);
+    let line = layout_id(ts, tnum_id, "0123456789", 13.);
+    let xs: Vec<f32> =
+        line.runs[0].glyphs.iter().map(|g| f32::from(g.position.x)).chain([f32::from(line.width)]).collect();
+    let adv: Vec<f32> = xs.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(adv.len() == 10 && adv.iter().all(|a| (a - adv[0]).abs() < 1e-3), "{adv:?}");
+    assert_ne!(layout_id(ts, plain_id, "1", 13.).width, layout_id(ts, plain_id, "0", 13.).width);
+}
+
 pub fn assert_subpixel_variants_differ(ts: &dyn PlatformTextSystem, font_id: FontId) {
     let glyph = ts.glyph_for_char(font_id, 'l').unwrap();
     let masks: Vec<(Bounds<DevicePixels>, Vec<u8>)> = (0..SUBPIXEL_VARIANTS_X)
@@ -82,12 +86,11 @@ pub fn assert_subpixel_variants_differ(ts: &dyn PlatformTextSystem, font_id: Fon
         .collect();
     for i in 0..masks.len() {
         for j in i + 1..masks.len() {
-            assert_ne!(masks[i], masks[j], "variants {i} and {j} rasterize the same");
+            assert_ne!(masks[i], masks[j], "variants {i} and {j} match");
         }
     }
 }
 
-/// Asserts `"ok 😀"` shapes the emoji as a premultiplied colour BGRA mask and returns its pixels.
 pub fn assert_emoji_color_mask(
     ts: &dyn PlatformTextSystem,
     base_font: FontId,
@@ -100,14 +103,14 @@ pub fn assert_emoji_color_mask(
         .iter()
         .flat_map(|r| r.glyphs.iter().map(move |g| (r.font_id, g)))
         .find(|(_, g)| g.index == 3)
-        .expect("a glyph for the emoji");
-    assert!(glyph.is_emoji, "emoji must be marked is_emoji");
+        .expect("emoji glyph");
+    assert!(glyph.is_emoji);
     let p = RenderGlyphParams { is_emoji: true, ..glyph_params(font_id, glyph.id, size, scale, 0) };
     let bounds = ts.glyph_raster_bounds(&p).unwrap();
     let (sz, bgra) = ts.rasterize_glyph(&p, bounds).unwrap();
     assert_eq!(bgra.len(), (sz.width.0 * sz.height.0 * 4) as usize);
     let pixels = bgra.as_chunks::<4>().0.to_vec();
-    assert!(pixels.iter().all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]), "not premultiplied");
-    assert!(pixels.iter().any(|p| p[3] > 200 && (p[0] != p[1] || p[1] != p[2])), "not colourful");
+    assert!(pixels.iter().all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
+    assert!(pixels.iter().any(|p| p[3] > 200 && (p[0] != p[1] || p[1] != p[2])));
     (font_id, pixels)
 }

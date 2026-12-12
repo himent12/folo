@@ -384,49 +384,35 @@ impl Drop for WindowsPlatform {
     }
 }
 
+#[rustfmt::skip]
 impl Platform for WindowsPlatform {
-    fn dispatcher(&self) -> Arc<dyn PlatformDispatcher> {
-        self.shared.dispatcher.clone()
-    }
-    fn text_system(&self) -> Arc<dyn PlatformTextSystem> {
-        self.text_system.clone()
-    }
+    fn dispatcher(&self) -> Arc<dyn PlatformDispatcher> { self.shared.dispatcher.clone() }
+    fn text_system(&self) -> Arc<dyn PlatformTextSystem> { self.text_system.clone() }
     impl_service_forwarding!(self => self.services);
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
         on_finish_launching();
         let mut msg = MSG::default();
         // SAFETY: standard blocking message loop; keys are translated only when unhandled.
-        unsafe {
-            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                DispatchMessageW(&msg);
-            }
-        }
-        for cb in self.quit_callbacks.borrow_mut().iter_mut() {
-            cb();
-        }
+        unsafe { while GetMessageW(&mut msg, None, 0, 0).0 > 0 { DispatchMessageW(&msg); } }
+        self.quit_callbacks.borrow_mut().iter_mut().for_each(|cb| cb());
         self.shared.dispatcher.shut_down();
         self.shared.pacer.shut_down();
     }
 
     fn quit(&self) {
         // SAFETY: posting to our own message window.
-        let _ =
-            unsafe { PostMessageW(Some(self.shared.message_window()), WM_FOLO_QUIT, WPARAM(0), LPARAM(0)) };
+        let _ = unsafe { PostMessageW(Some(self.shared.message_window()), WM_FOLO_QUIT, WPARAM(0), LPARAM(0)) };
     }
     fn activate(&self, _: bool) {}
-    fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
-        WindowsDisplay::all()
-    }
+    fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> { WindowsDisplay::all() }
     fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
         WindowsDisplay::primary().map(|d| Rc::new(d) as Rc<dyn PlatformDisplay>)
     }
     fn open_window(&self, options: WindowParams) -> Result<Box<dyn PlatformWindow>> {
         Ok(Box::new(self.open_windows_window(options)?))
     }
-    fn window_appearance(&self) -> WindowAppearance {
-        system_appearance()
-    }
+    fn window_appearance(&self) -> WindowAppearance { system_appearance() }
     fn set_cursor_style(&self, style: CursorStyle) {
         let cursor = load_cursor(style);
         if self.shared.cursor.replace(cursor).is_some() != cursor.is_some() {
@@ -434,12 +420,8 @@ impl Platform for WindowsPlatform {
             unsafe { SetCursor(cursor) };
         }
     }
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        shell::write_to_clipboard(self.shared.message_window(), item);
-    }
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        shell::read_from_clipboard(self.shared.message_window())
-    }
+    fn write_to_clipboard(&self, item: ClipboardItem) { shell::write_to_clipboard(self.shared.message_window(), item); }
+    fn read_from_clipboard(&self) -> Option<ClipboardItem> { shell::read_from_clipboard(self.shared.message_window()) }
 }
 
 struct Win32Launcher(Rc<Shared>);

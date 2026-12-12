@@ -1,4 +1,4 @@
-//! Hit testing over the caption areas and the resize frame, mouse, wheel, keys and text.
+//! Hit testing over caption areas and resize frame, mouse, wheel, keys and text.
 
 use crate::common::*;
 use ::windows::Win32::Foundation::*;
@@ -9,14 +9,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 pub fn hit_tests(checks: &mut Checks, hwnd: HWND, scale: f32, log: &Rc<RefCell<Log>>) {
-    let o = client_origin(hwnd);
-    let r = rect(hwnd);
+    let (o, r) = (client_origin(hwnd), rect(hwnd));
     let at = |x: f32, y: f32| (o.x + (x * scale) as i32, o.y + (y * scale) as i32);
-    let cases: [(&str, (i32, i32), u32); 9] = [
-        ("title bar (Drag)", at(400., 20.), HTCAPTION),
-        ("Minimize", at(830., 20.), HTMINBUTTON),
-        ("Maximize", at(890., 20.), HTMAXBUTTON),
-        ("Close", at(940., 20.), HTCLOSE),
+    #[rustfmt::skip]
+    let cases = [
+        ("title bar (Drag)", at(400., 20.), HTCAPTION), ("Minimize", at(830., 20.), HTMINBUTTON),
+        ("Maximize", at(890., 20.), HTMAXBUTTON), ("Close", at(940., 20.), HTCLOSE),
         ("the page", at(400., 300.), HTCLIENT),
         ("the top edge strip", (o.x + (400. * scale) as i32, o.y + 1), HTTOP),
         ("the left edge", (r.left + 3, (r.top + r.bottom) / 2), HTLEFT),
@@ -48,20 +46,23 @@ pub fn mouse(checks: &mut Checks, hwnd: HWND, scale: f32, log: &Rc<RefCell<Log>>
         format!("{:?}", log.borrow().hover),
     );
 
-    // Two quick left clicks: counts 1 then 2, with capture while pressed.
     post(hwnd, WM_LBUTTONDOWN, 1, lp(200., 100.));
     pump();
-    // SAFETY: a plain query.
+    // SAFETY: plain query.
     let captured = unsafe { GetCapture() } == hwnd;
-    post(hwnd, WM_MOUSEMOVE, 1, lp(201., 100.));
-    post(hwnd, WM_LBUTTONUP, 0, lp(201., 100.));
-    post(hwnd, WM_LBUTTONDOWN, 1, lp(201., 101.));
-    post(hwnd, WM_LBUTTONUP, 0, lp(201., 101.));
+    for (m, w, p) in [
+        (WM_MOUSEMOVE, 1, lp(201., 100.)),
+        (WM_LBUTTONUP, 0, lp(201., 100.)),
+        (WM_LBUTTONDOWN, 1, lp(201., 101.)),
+        (WM_LBUTTONUP, 0, lp(201., 101.)),
+    ] {
+        post(hwnd, m, w, p);
+    }
     pump();
-    // SAFETY: a plain query.
+    // SAFETY: plain query.
     let released = unsafe { GetCapture() }.is_invalid();
     let got = take_inputs(log);
-    let counts: Vec<(String, usize)> = got
+    let counts: Vec<_> = got
         .iter()
         .filter_map(|i| match i {
             PlatformInput::MouseDown(d) => Some((format!("down {:?}", d.button), d.click_count)),
@@ -76,20 +77,20 @@ pub fn mouse(checks: &mut Checks, hwnd: HWND, scale: f32, log: &Rc<RefCell<Log>>
     checks.check("move while pressed reports the button", drag, "");
     checks.check("capture while pressed, released after", captured && released, "");
 
-    // Right, middle and the navigation buttons; Shift held.
     set_keys(&[VK_SHIFT, VK_LSHIFT]);
-    post(hwnd, WM_RBUTTONDOWN, 2, lp(10., 20.));
-    post(hwnd, WM_RBUTTONUP, 0, lp(10., 20.));
-    post(hwnd, WM_MBUTTONDOWN, 0x10, lp(11., 20.));
-    post(hwnd, WM_MBUTTONUP, 0, lp(11., 20.));
-    post(hwnd, WM_XBUTTONDOWN, 1 << 16, lp(12., 20.));
-    post(hwnd, WM_XBUTTONUP, 1 << 16, lp(12., 20.));
-    post(hwnd, WM_XBUTTONDOWN, 2 << 16, lp(13., 20.));
-    post(hwnd, WM_XBUTTONUP, 2 << 16, lp(13., 20.));
+    #[rustfmt::skip]
+    let btns = [
+        (WM_RBUTTONDOWN, 2, lp(10., 20.)), (WM_RBUTTONUP, 0, lp(10., 20.)),
+        (WM_MBUTTONDOWN, 0x10, lp(11., 20.)), (WM_MBUTTONUP, 0, lp(11., 20.)),
+        (WM_XBUTTONDOWN, 1 << 16, lp(12., 20.)), (WM_XBUTTONUP, 1 << 16, lp(12., 20.)),
+        (WM_XBUTTONDOWN, 2 << 16, lp(13., 20.)), (WM_XBUTTONUP, 2 << 16, lp(13., 20.)),
+    ];
+    for (m, w, p) in btns {
+        post(hwnd, m, w, p);
+    }
     pump();
-    let got = take_inputs(log);
-    let downs: Vec<(MouseButton, bool, usize)> = got
-        .iter()
+    let downs: Vec<_> = take_inputs(log)
+        .into_iter()
         .filter_map(|i| match i {
             PlatformInput::MouseDown(d) => Some((d.button, d.modifiers.shift, d.click_count)),
             _ => None,
@@ -103,9 +104,7 @@ pub fn mouse(checks: &mut Checks, hwnd: HWND, scale: f32, log: &Rc<RefCell<Log>>
     ];
     checks.check("right, middle, back, forward with shift", downs == want, format!("{downs:?}"));
 
-    // Wheel: lines, by the system setting; shift makes it horizontal; WM_MOUSEHWHEEL is horizontal.
-    let mut lines = 3u32;
-    let mut chars = 3u32;
+    let (mut lines, mut chars) = (3u32, 3u32);
     // SAFETY: u32 parameters.
     unsafe {
         let _ = SystemParametersInfoW(
@@ -123,18 +122,17 @@ pub fn mouse(checks: &mut Checks, hwnd: HWND, scale: f32, log: &Rc<RefCell<Log>>
     }
     let o = client_origin(hwnd);
     let screen = pt(o.x + (300. * scale) as i32, o.y + (200. * scale) as i32);
-    set_keys(&[]);
-    post(hwnd, WM_MOUSEWHEEL, (120usize) << 16, screen);
-    pump();
-    set_keys(&[VK_SHIFT, VK_LSHIFT]);
-    post(hwnd, WM_MOUSEWHEEL, ((-120i16 as u16) as usize) << 16, screen);
-    pump();
-    set_keys(&[]);
-    post(hwnd, WM_MOUSEHWHEEL, (120usize) << 16, screen);
-    pump();
-    let got = take_inputs(log);
-    let deltas: Vec<(f32, f32, bool)> = got
-        .iter()
+    for (held, msg, wp) in [
+        (&[][..], WM_MOUSEWHEEL, 120usize << 16),
+        (&[VK_SHIFT, VK_LSHIFT][..], WM_MOUSEWHEEL, ((-120i16 as u16) as usize) << 16),
+        (&[][..], WM_MOUSEHWHEEL, 120usize << 16),
+    ] {
+        set_keys(held);
+        post(hwnd, msg, wp, screen);
+        pump();
+    }
+    let deltas: Vec<_> = take_inputs(log)
+        .into_iter()
         .filter_map(|i| match i {
             PlatformInput::ScrollWheel(w) if near(w.position, 300., 200.) => match w.delta {
                 ScrollDelta::Lines(d) => Some((d.x, d.y, w.modifiers.shift)),
@@ -147,11 +145,10 @@ pub fn mouse(checks: &mut Checks, hwnd: HWND, scale: f32, log: &Rc<RefCell<Log>>
     checks.check(
         "wheel lines (vertical, shift horizontal, horizontal)",
         deltas == want,
-        format!("{deltas:?}, want {want:?}"),
+        format!("{deltas:?}"),
     );
 }
 
-/// One key check: name, keys held, virtual key, then the expected key, shift, ctrl, key_char, text.
 type KeyCase = (
     &'static str,
     &'static [VIRTUAL_KEY],
@@ -166,7 +163,7 @@ type KeyCase = (
 pub fn keys(checks: &mut Checks, hwnd: HWND, log: &Rc<RefCell<Log>>) {
     take_inputs(log);
     take_text(log);
-    // (name, keys held, virtual key, key, shift, ctrl, key_char, text inserted)
+    #[rustfmt::skip]
     let cases: [KeyCase; 10] = [
         ("a", &[], VK_A, "a", false, false, Some("a"), &["replace:a"]),
         ("A", &[VK_SHIFT, VK_LSHIFT], VK_A, "a", true, false, Some("A"), &["replace:A"]),
@@ -174,10 +171,8 @@ pub fn keys(checks: &mut Checks, hwnd: HWND, log: &Rc<RefCell<Log>>) {
         ("Ctrl+K (handled: no text)", &[VK_CONTROL, VK_LCONTROL], VK_K, "k", false, true, None, &[]),
         ("Shift+Tab", &[VK_SHIFT, VK_LSHIFT], VK_TAB, "tab", true, false, None, &[]),
         ("F11", &[], VK_F11, "f11", false, false, None, &[]),
-        ("Left", &[], VK_LEFT, "left", false, false, None, &[]),
-        ("Up", &[], VK_UP, "up", false, false, None, &[]),
-        ("Right", &[], VK_RIGHT, "right", false, false, None, &[]),
-        ("Down", &[], VK_DOWN, "down", false, false, None, &[]),
+        ("Left", &[], VK_LEFT, "left", false, false, None, &[]), ("Up", &[], VK_UP, "up", false, false, None, &[]),
+        ("Right", &[], VK_RIGHT, "right", false, false, None, &[]), ("Down", &[], VK_DOWN, "down", false, false, None, &[]),
     ];
     for (name, held, vk, key, shift, ctrl, key_char, text) in cases {
         set_keys(held);
@@ -185,8 +180,7 @@ pub fn keys(checks: &mut Checks, hwnd: HWND, log: &Rc<RefCell<Log>>) {
         pump();
         post(hwnd, WM_KEYUP, vk.0 as usize, key_lparam(vk, false, true));
         pump();
-        let got = take_inputs(log);
-        let inserted = take_text(log);
+        let (got, inserted) = (take_inputs(log), take_text(log));
         let down = got.iter().find_map(|i| match i {
             PlatformInput::KeyDown(k) => Some(k.clone()),
             _ => None,
@@ -206,7 +200,6 @@ pub fn keys(checks: &mut Checks, hwnd: HWND, log: &Rc<RefCell<Log>>) {
             format!("{:?}, text {inserted:?}", down.map(|d| d.keystroke)),
         );
     }
-    // Auto-repeat: the previous-state bit makes is_held.
     set_keys(&[]);
     post(hwnd, WM_KEYDOWN, VK_LEFT.0 as usize, key_lparam(VK_LEFT, true, false));
     pump();
@@ -216,7 +209,7 @@ pub fn keys(checks: &mut Checks, hwnd: HWND, log: &Rc<RefCell<Log>>) {
         matches!(got.as_slice(), [PlatformInput::KeyDown(k)] if k.is_held),
         format!("{got:?}"),
     );
-    // A modifier press reports the change once.
+
     set_keys(&[VK_SHIFT, VK_LSHIFT]);
     post(hwnd, WM_KEYDOWN, VK_SHIFT.0 as usize, key_lparam(VK_SHIFT, false, false));
     post(hwnd, WM_KEYDOWN, VK_SHIFT.0 as usize, key_lparam(VK_SHIFT, true, false));
@@ -224,16 +217,15 @@ pub fn keys(checks: &mut Checks, hwnd: HWND, log: &Rc<RefCell<Log>>) {
     set_keys(&[]);
     post(hwnd, WM_KEYUP, VK_SHIFT.0 as usize, key_lparam(VK_SHIFT, false, true));
     pump();
-    let got = take_inputs(log);
-    let changes: Vec<bool> = got
-        .iter()
+    let changes: Vec<bool> = take_inputs(log)
+        .into_iter()
         .filter_map(|i| match i {
             PlatformInput::ModifiersChanged(m) => Some(m.modifiers.shift),
             _ => None,
         })
         .collect();
     checks.check("modifiers changed: shift on (once), off", changes == [true, false], format!("{changes:?}"));
-    // A surrogate pair in two WM_CHARs is one character.
+
     post(hwnd, WM_CHAR, 0xD83D, 1);
     post(hwnd, WM_CHAR, 0xDE00, 1);
     pump();

@@ -14,9 +14,8 @@ struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     }
     fn i(&mut self, lo: i32, hi: i32) -> i32 {
@@ -50,13 +49,12 @@ impl Assets {
                 let mut y = 0.5f32;
                 (0..500)
                     .map(|i| {
-                        let py = if random_walk_paths {
-                            y = (y + (rng.f() - 0.5) * 0.08).clamp(0., 1.);
-                            y
+                        y = if random_walk_paths {
+                            (y + (rng.f() - 0.5) * 0.08).clamp(0., 1.)
                         } else {
                             rng.f()
                         };
-                        (i as f32 / 499., py)
+                        (i as f32 / 499., y)
                     })
                     .collect()
             })
@@ -143,8 +141,7 @@ impl<'a> SceneGen<'a> {
 
 fn busy_scene(a: &Assets, w: f32, h: f32, scroll: f32, hover: bool) -> Scene {
     let frame = rect(0., 0., w, h);
-    let mut g = SceneGen { s: Scene::new(), a, clip: frame };
-    let mut rng = Rng(1234);
+    let (mut g, mut rng) = (SceneGen { s: Scene::new(), a, clip: frame }, Rng(1234));
     let text =
         [hsla(0., 0., 0.92, 1.), hsla(0., 0., 0.62, 1.), hsla(0.58, 0.8, 0.65, 1.), hsla(0., 0., 0.45, 1.)];
     let (panel, border) = (hsla(0.62, 0.1, 0.12, 1.), hsla(0., 0., 1., 0.08));
@@ -161,7 +158,6 @@ fn busy_scene(a: &Assets, w: f32, h: f32, scroll: f32, hover: bool) -> Scene {
     }
     g.glyphs(&mut rng, 20., 38., 14, text[0]);
 
-    // Sidebar.
     let side = rect(0., title_h, side_w, h - title_h);
     g.q(side, hsla(0.62, 0.12, 0.08, 1.), None, 0.);
     g.q(rect(side_w - SCALE, title_h, SCALE, h - title_h), border, None, 0.);
@@ -188,18 +184,16 @@ fn busy_scene(a: &Assets, w: f32, h: f32, scroll: f32, hover: bool) -> Scene {
         k += 1;
     }
 
-    // Scrolling card grid.
     let grid = rect(side_w, title_h, w - side_w - insp_w, h - title_h);
     g.clip = grid;
     let (cw, ch, gap) = (248., 228., 8.);
     let cols = ((w - side_w - insp_w - gap) / (cw + gap)) as i32;
-    let first_row = (scroll / (ch + gap)) as i32;
-    let rows = ((h - title_h) / (ch + gap)).ceil() as i32 + 1;
+    let (first_row, rows) = ((scroll / (ch + gap)) as i32, ((h - title_h) / (ch + gap)).ceil() as i32 + 1);
     for row in first_row..first_row + rows {
         for col in 0..cols {
             let mut crng = Rng((row * 1000 + col) as u64);
-            let x = side_w + gap + col as f32 * (cw + gap);
-            let y = title_h + gap + row as f32 * (ch + gap) - scroll;
+            let (x, y) =
+                (side_w + gap + col as f32 * (cw + gap), title_h + gap + row as f32 * (ch + gap) - scroll);
             g.q(rect(x, y, cw, ch), panel, Some(border), 8. * SCALE);
             g.s.push_image(Image {
                 bounds: rect(x + 4., y + 4., 240., 180.),
@@ -229,9 +223,7 @@ fn busy_scene(a: &Assets, w: f32, h: f32, scroll: f32, hover: bool) -> Scene {
         }
     }
 
-    // Inspector column: buttons and elevated chart panels.
-    let ix = w - insp_w;
-    let insp = rect(ix, title_h, insp_w, h - title_h);
+    let (ix, insp) = (w - insp_w, rect(w - insp_w, title_h, insp_w, h - title_h));
     g.clip = frame;
     g.q(insp, hsla(0.62, 0.12, 0.08, 1.), None, 0.);
     g.clip = insp;
@@ -246,8 +238,10 @@ fn busy_scene(a: &Assets, w: f32, h: f32, scroll: f32, hover: bool) -> Scene {
     let chart_w = insp_w / chart_cols as f32 - 16.;
     let chart_h = (h - title_h - 170.) / (charts as f32 / chart_cols as f32).ceil() - 12.;
     for c in 0..charts {
-        let cx = ix + 8. + (c % chart_cols) as f32 * (chart_w + 16.);
-        let cy = title_h + 160. + (c / chart_cols) as f32 * (chart_h + 12.);
+        let (cx, cy) = (
+            ix + 8. + (c % chart_cols) as f32 * (chart_w + 16.),
+            title_h + 160. + (c / chart_cols) as f32 * (chart_h + 12.),
+        );
         if c % 4 < 3 {
             g.s.push_shadow(Shadow {
                 bounds: rect(cx, cy + 6., chart_w, chart_h),
@@ -376,8 +370,7 @@ fn run(name: &str, w: u32, h: u32, a: &Assets) {
     let (mut pool, mut fb) = (Renderer::new(), Framebuffer::new(w, h));
     let t = Instant::now();
     pool.render(&base, BLEND, &mut fb);
-    let cold = t.elapsed();
-    let st = pool.stats().clone();
+    let (cold, st) = (t.elapsed(), pool.stats().clone());
     println!(
         "  cold first frame (pool):     {}  (prepare {}, raster {})",
         ms(cold),
@@ -469,8 +462,8 @@ fn breakdown(a: &Assets) {
     fn plain(q: &Quad) -> bool {
         q.corner_radii == Corners::default() && q.border_widths == Edges::default()
     }
-    type Keep = fn(&Primitive) -> bool;
-    let kinds: [(&str, Keep); 9] = [
+    type KindPred = (&'static str, fn(&Primitive) -> bool);
+    let kinds: [KindPred; 9] = [
         ("all", |_| true),
         ("quads", |p| matches!(p, Primitive::Quad(_))),
         ("plain", |p| matches!(p, Primitive::Quad(q) if plain(q))),
@@ -502,8 +495,7 @@ fn breakdown(a: &Assets) {
 fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
     if arg == "breakdown" {
-        breakdown(&Assets::generate(false));
-        return;
+        return breakdown(&Assets::generate(false));
     }
     let a = Assets::generate(true);
     if arg != "4k" {

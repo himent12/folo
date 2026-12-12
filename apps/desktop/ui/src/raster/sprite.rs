@@ -9,10 +9,6 @@ use super::{
 };
 use crate::{AlphaMask, ColorMask, DevicePixels, GlyphBlend, Size};
 
-fn color_brightness(c: [f32; 3]) -> f32 {
-    c[0] * 0.30 + c[1] * 0.59 + c[2] * 0.11
-}
-
 /// `apply_contrast_and_gamma_correction` from GPUI's `alpha_correction.hlsl`.
 pub(crate) fn apply_contrast_and_gamma_correction(
     sample: f32,
@@ -20,11 +16,10 @@ pub(crate) fn apply_contrast_and_gamma_correction(
     contrast: f32,
     g: [f32; 4],
 ) -> f32 {
-    let b = color_brightness(c);
+    let b = c[0] * 0.30 + c[1] * 0.59 + c[2] * 0.11;
     let k = contrast * sat(4.0 * (0.75 - b));
     let a = sample * (k + 1.0) / (sample * k + 1.0);
-    let correction = (g[0] * b + g[1]) * a + (g[2] * b + g[3]);
-    a + a * (1.0 - a) * correction
+    a + a * (1.0 - a) * ((g[0] * b + g[1]) * a + (g[2] * b + g[3]))
 }
 
 pub(crate) fn glyph_alpha_f32(m: u8, c: [f32; 4], blend: &GlyphBlend) -> f32 {

@@ -412,58 +412,44 @@ mod tests {
         marked: Option<Range<usize>>,
     }
 
+    #[rustfmt::skip]
     impl PlatformInputHandler for Field {
-        fn selected_text_range(&mut self, _: bool) -> Option<crate::UTF16Selection> {
-            Some(crate::UTF16Selection { range: self.selection.clone(), reversed: false })
-        }
-        fn marked_text_range(&mut self) -> Option<Range<usize>> {
-            self.marked.clone()
-        }
-        fn text_for_range(&mut self, r: Range<usize>, _: &mut Option<Range<usize>>) -> Option<String> {
-            self.text.get(r).map(str::to_owned)
-        }
+        fn selected_text_range(&mut self, _: bool) -> Option<crate::UTF16Selection> { Some(crate::UTF16Selection { range: self.selection.clone(), reversed: false }) }
+        fn marked_text_range(&mut self) -> Option<Range<usize>> { self.marked.clone() }
+        fn text_for_range(&mut self, r: Range<usize>, _: &mut Option<Range<usize>>) -> Option<String> { self.text.get(r).map(str::to_owned) }
         fn replace_text_in_range(&mut self, r: Option<Range<usize>>, text: &str) {
             let r = r.or(self.marked.take()).unwrap_or(self.selection.clone());
             self.text.replace_range(r.clone(), text);
             self.selection = r.start + text.len()..r.start + text.len();
             self.marked = None;
         }
-        fn replace_and_mark_text_in_range(
-            &mut self,
-            r: Option<Range<usize>>,
-            text: &str,
-            _: Option<Range<usize>>,
-        ) {
+        fn replace_and_mark_text_in_range(&mut self, r: Option<Range<usize>>, text: &str, _: Option<Range<usize>>) {
             let r = r.or(self.marked.clone()).unwrap_or(self.selection.clone());
             self.text.replace_range(r.clone(), text);
             self.marked = Some(r.start..r.start + text.len());
             self.selection = r.start + text.len()..r.start + text.len();
         }
-        fn unmark_text(&mut self) {
-            self.marked = None;
-        }
-        fn bounds_for_range(&mut self, _: Range<usize>) -> Option<crate::Bounds<crate::Pixels>> {
-            None
-        }
-        fn character_index_for_point(&mut self, _: crate::Point<crate::Pixels>) -> Option<usize> {
-            None
-        }
+        fn unmark_text(&mut self) { self.marked = None; }
+        fn bounds_for_range(&mut self, _: Range<usize>) -> Option<crate::Bounds<crate::Pixels>> { None }
+        fn character_index_for_point(&mut self, _: crate::Point<crate::Pixels>) -> Option<usize> { None }
     }
 
     #[test]
     fn utf16_cancelled_composition_buttons_and_ime_dedup() {
-        assert_eq!(utf16_range("abc", 1..2), 1..2);
-        assert_eq!(utf16_range("日本😀x", 3..6), 1..2);
-        assert_eq!(utf16_range("日本😀x", 6..10), 2..4);
-        assert_eq!(utf16_range("ab", 5..9), 2..2);
+        assert!(
+            utf16_range("abc", 1..2) == (1..2)
+                && utf16_range("日本😀x", 3..6) == (1..2)
+                && utf16_range("日本😀x", 6..10) == (2..4)
+                && utf16_range("ab", 5..9) == (2..2)
+        );
 
         let mut field = Field { text: "ab".into(), selection: 2..2, marked: None };
         field.replace_and_mark_text_in_range(None, "ni", Some(2..2));
-        assert_eq!((field.text.as_str(), field.marked.clone()), ("abni", Some(2..4)));
+        assert!(field.text == "abni" && field.marked == Some(2..4));
         cancel_composition(&mut field);
-        assert_eq!((field.text.as_str(), field.marked.clone(), field.selection.clone()), ("ab", None, 2..2));
+        assert!(field.text == "ab" && field.marked.is_none() && field.selection == (2..2));
         cancel_composition(&mut field);
-        assert_eq!((field.text.as_str(), field.selection.clone()), ("ab", 2..2));
+        assert!(field.text == "ab" && field.selection == (2..2));
 
         let (mut pressed, mut cancelled) = (Vec::new(), Vec::new());
         record_press(&mut pressed, &mut cancelled, MouseButton::Left);
@@ -476,8 +462,6 @@ mod tests {
         record_press(&mut pressed, &mut cancelled, MouseButton::Right);
         assert!(consume_release(&mut pressed, &mut cancelled, MouseButton::Right));
 
-        // Events: 'P'=preedit, 'E'=empty preedit (clears active), 'e'=duplicate empty preedit,
-        // 'K'=key("o"), 'C'=commit("o")
         for (seq, want) in [("KCKC", "oo"), ("CKCK", "oo"), ("PECK", "oo"), ("PEeCK", "oo"), ("PEKC", "o")] {
             let (mut ime, mut typed) = (ImeBatchState::default(), String::new());
             for ev in seq.bytes() {
@@ -485,16 +469,9 @@ mod tests {
                     b'P' => assert!(!ime.on_preedit(false)),
                     b'E' => assert!(ime.on_preedit(true)),
                     b'e' => assert!(!ime.on_preedit(true)),
-                    b'K' => {
-                        if !ime.on_key_char(Some("o")) {
-                            typed.push('o');
-                        }
-                    }
-                    b'C' => {
-                        if !ime.on_commit("o") {
-                            typed.push('o');
-                        }
-                    }
+                    b'K' if !ime.on_key_char(Some("o")) => typed.push('o'),
+                    b'C' if !ime.on_commit("o") => typed.push('o'),
+                    b'K' | b'C' => {}
                     _ => unreachable!(),
                 }
             }

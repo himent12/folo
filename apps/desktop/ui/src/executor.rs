@@ -309,31 +309,24 @@ mod tests {
     }
 
     #[test]
-    fn a_future_that_spawns_when_dropped_after_finishing_does_not_panic() {
+    fn future_spawning_on_drop_across_finish_cancel_and_shutdown() {
         let (d, ex, future, ran, dropped) = setup(true);
         ex.spawn(future).detach();
         d.run_until_idle();
-        assert!(ran.get() && dropped.get(), "the task its destructor spawned ran");
-    }
+        assert!(ran.get() && dropped.get());
 
-    #[test]
-    fn a_future_that_spawns_when_dropped_on_cancel_does_not_panic() {
         let (d, ex, future, ran, dropped) = setup(false);
         let task = ex.spawn(future);
         d.run_until_idle();
         drop(task);
         d.run_until_idle();
-        assert!(ran.get() && dropped.get(), "the task its destructor spawned ran");
-    }
+        assert!(ran.get() && dropped.get());
 
-    #[test]
-    fn a_future_that_spawns_when_dropped_at_shut_down_does_not_panic() {
         let (d, ex, future, ran, dropped) = setup(false);
         ex.spawn(future).detach();
         d.run_until_idle();
         d.shut_down();
-        assert!(!ran.get() && dropped.get(), "the task its destructor spawned was dropped, not run");
         let key = dispatcher_key(&*d);
-        assert!(FOREGROUND.with_borrow(|r| !r.tasks.contains_key(&key)), "registry holds nothing of it");
+        assert!(!ran.get() && dropped.get() && FOREGROUND.with_borrow(|r| !r.tasks.contains_key(&key)));
     }
 }

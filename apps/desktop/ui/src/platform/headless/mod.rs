@@ -32,16 +32,11 @@ pub struct HeadlessDisplay {
     pub(crate) bounds: Bounds<Pixels>,
 }
 
+#[rustfmt::skip]
 impl PlatformDisplay for HeadlessDisplay {
-    fn id(&self) -> DisplayId {
-        DisplayId::new(1)
-    }
-    fn uuid(&self) -> Result<uuid::Uuid> {
-        Ok(uuid::Uuid::nil())
-    }
-    fn bounds(&self) -> Bounds<Pixels> {
-        self.bounds
-    }
+    fn id(&self) -> DisplayId { DisplayId::new(1) }
+    fn uuid(&self) -> Result<uuid::Uuid> { Ok(uuid::Uuid::nil()) }
+    fn bounds(&self) -> Bounds<Pixels> { self.bounds }
 }
 
 /// The headless platform.
@@ -129,61 +124,32 @@ impl Drop for HeadlessPlatform {
     }
 }
 
+#[rustfmt::skip]
 impl Platform for HeadlessPlatform {
-    fn dispatcher(&self) -> Arc<dyn PlatformDispatcher> {
-        self.dispatcher.clone()
-    }
-    fn text_system(&self) -> Arc<dyn PlatformTextSystem> {
-        self.text_system.clone()
-    }
-    fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
-        on_finish_launching()
-    }
-    fn quit(&self) {
-        self.quit_requested.set(true)
-    }
+    fn dispatcher(&self) -> Arc<dyn PlatformDispatcher> { self.dispatcher.clone() }
+    fn text_system(&self) -> Arc<dyn PlatformTextSystem> { self.text_system.clone() }
+    fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) { on_finish_launching() }
+    fn quit(&self) { self.quit_requested.set(true) }
     fn activate(&self, _: bool) {}
-    fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
-        vec![self.display.clone()]
-    }
-    fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
-        Some(self.display.clone())
-    }
+    fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> { vec![self.display.clone()] }
+    fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> { Some(self.display.clone()) }
     fn open_window(&self, _: WindowParams) -> Result<Box<dyn PlatformWindow>> {
         let state = Rc::new(HeadlessWindowState {
-            size: Cell::new(self.size),
-            scale_factor: self.scale_factor,
+            size: Cell::new(self.size), scale_factor: self.scale_factor,
             mouse_position: Cell::new(crate::point(crate::px(-10_000.), crate::px(-10_000.))),
-            appearance: self.appearance.clone(),
-            ..Default::default()
+            appearance: self.appearance.clone(), ..Default::default()
         });
         self.windows.borrow_mut().push(state.clone());
         Ok(Box::new(HeadlessWindow { state, display: self.display.clone() }))
     }
-    fn window_appearance(&self) -> WindowAppearance {
-        self.appearance.get()
-    }
-    fn open_url(&self, url: &str) {
-        self.opened.borrow_mut().push(url.to_string());
-    }
-    fn reveal_path(&self, path: &Path) {
-        self.opened.borrow_mut().push(path.display().to_string());
-    }
-    fn set_cursor_style(&self, style: CursorStyle) {
-        self.cursor_style.set(style)
-    }
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        *self.clipboard.borrow_mut() = Some(item);
-    }
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.clipboard.borrow().clone()
-    }
-    fn prompt_for_paths(&self, _: PathPromptOptions) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
-        oneshot::resolved(Ok(self.prompt_answer.borrow().clone()))
-    }
-    fn prompt_for_new_path(&self, _: &Path, _: Option<&str>) -> oneshot::Receiver<Result<Option<PathBuf>>> {
-        oneshot::resolved(Ok(self.prompt_answer.borrow().as_ref().and_then(|p| p.first().cloned())))
-    }
+    fn window_appearance(&self) -> WindowAppearance { self.appearance.get() }
+    fn open_url(&self, url: &str) { self.opened.borrow_mut().push(url.to_string()); }
+    fn reveal_path(&self, path: &Path) { self.opened.borrow_mut().push(path.display().to_string()); }
+    fn set_cursor_style(&self, style: CursorStyle) { self.cursor_style.set(style) }
+    fn write_to_clipboard(&self, item: ClipboardItem) { *self.clipboard.borrow_mut() = Some(item); }
+    fn read_from_clipboard(&self) -> Option<ClipboardItem> { self.clipboard.borrow().clone() }
+    fn prompt_for_paths(&self, _: PathPromptOptions) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> { oneshot::resolved(Ok(self.prompt_answer.borrow().clone())) }
+    fn prompt_for_new_path(&self, _: &Path, _: Option<&str>) -> oneshot::Receiver<Result<Option<PathBuf>>> { oneshot::resolved(Ok(self.prompt_answer.borrow().as_ref().and_then(|p| p.first().cloned()))) }
 }
 
 #[derive(Default)]
@@ -210,79 +176,34 @@ pub struct HeadlessWindow {
     pub(crate) display: Rc<HeadlessDisplay>,
 }
 
+#[rustfmt::skip]
 impl PlatformWindow for HeadlessWindow {
-    fn bounds(&self) -> Bounds<Pixels> {
-        Bounds::new(Point::default(), self.state.size.get())
-    }
-    fn is_maximized(&self) -> bool {
-        self.state.maximized.get()
-    }
-    fn window_bounds(&self) -> WindowBounds {
-        WindowBounds::Windowed(self.bounds())
-    }
-    fn content_size(&self) -> Size<Pixels> {
-        self.state.size.get()
-    }
-    fn resize(&mut self, size: Size<Pixels>) {
-        self.state.size.set(size)
-    }
-    fn scale_factor(&self) -> f32 {
-        self.state.scale_factor
-    }
-    fn appearance(&self) -> WindowAppearance {
-        self.state.appearance.get()
-    }
-    fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
-        Some(self.display.clone())
-    }
-    fn mouse_position(&self) -> Point<Pixels> {
-        self.state.mouse_position.get()
-    }
-    fn modifiers(&self) -> Modifiers {
-        self.state.modifiers.get()
-    }
-    fn capslock(&self) -> Capslock {
-        Capslock::default()
-    }
-    fn set_input_handler(&mut self, h: Box<dyn PlatformInputHandler>) {
-        let prev = { self.state.input_handler.borrow_mut().replace(h) };
-        drop(prev);
-    }
-    fn take_input_handler(&mut self) -> Option<Box<dyn PlatformInputHandler>> {
-        self.state.input_handler.borrow_mut().take()
-    }
+    fn bounds(&self) -> Bounds<Pixels> { Bounds::new(Point::default(), self.state.size.get()) }
+    fn is_maximized(&self) -> bool { self.state.maximized.get() }
+    fn window_bounds(&self) -> WindowBounds { WindowBounds::Windowed(self.bounds()) }
+    fn content_size(&self) -> Size<Pixels> { self.state.size.get() }
+    fn resize(&mut self, size: Size<Pixels>) { self.state.size.set(size) }
+    fn scale_factor(&self) -> f32 { self.state.scale_factor }
+    fn appearance(&self) -> WindowAppearance { self.state.appearance.get() }
+    fn display(&self) -> Option<Rc<dyn PlatformDisplay>> { Some(self.display.clone()) }
+    fn mouse_position(&self) -> Point<Pixels> { self.state.mouse_position.get() }
+    fn modifiers(&self) -> Modifiers { self.state.modifiers.get() }
+    fn capslock(&self) -> Capslock { Capslock::default() }
+    fn set_input_handler(&mut self, h: Box<dyn PlatformInputHandler>) { let prev = self.state.input_handler.borrow_mut().replace(h); drop(prev); }
+    fn take_input_handler(&mut self) -> Option<Box<dyn PlatformInputHandler>> { self.state.input_handler.borrow_mut().take() }
     fn activate(&self) {}
-    fn is_active(&self) -> bool {
-        true
-    }
-    fn is_hovered(&self) -> bool {
-        true
-    }
-    fn set_title(&mut self, title: &str) {
-        *self.state.title.borrow_mut() = title.to_string();
-    }
+    fn is_active(&self) -> bool { true }
+    fn is_hovered(&self) -> bool { true }
+    fn set_title(&mut self, title: &str) { *self.state.title.borrow_mut() = title.to_string(); }
     fn minimize(&self) {}
-    fn zoom(&self) {
-        self.state.maximized.set(!self.state.maximized.get())
-    }
-    fn toggle_fullscreen(&self) {
-        self.state.fullscreen.set(!self.state.fullscreen.get())
-    }
-    fn is_fullscreen(&self) -> bool {
-        self.state.fullscreen.get()
-    }
-    fn request_frame(&self) {
-        self.state.frame_requested.set(true)
-    }
+    fn zoom(&self) { self.state.maximized.set(!self.state.maximized.get()) }
+    fn toggle_fullscreen(&self) { self.state.fullscreen.set(!self.state.fullscreen.get()) }
+    fn is_fullscreen(&self) -> bool { self.state.fullscreen.get() }
+    fn request_frame(&self) { self.state.frame_requested.set(true) }
     impl_callback_setters!(self => self.state.callbacks.borrow_mut());
-    fn set_frame_appearance(&self, a: Option<WindowAppearance>) {
-        self.state.frame_appearance.set(a);
-    }
+    fn set_frame_appearance(&self, a: Option<WindowAppearance>) { self.state.frame_appearance.set(a); }
     fn update_ime_position(&self, _: Bounds<Pixels>) {}
-    fn inserts_key_text(&self) -> bool {
-        true
-    }
-
+    fn inserts_key_text(&self) -> bool { true }
     fn present(&mut self, frame: &Framebuffer, damage: &[Bounds<DevicePixels>]) {
         let mut presented = self.state.presented.borrow_mut();
         if presented.width == frame.width && presented.height == frame.height {

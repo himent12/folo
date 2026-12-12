@@ -337,82 +337,40 @@ impl Drop for WinitWindow {
     }
 }
 
+#[rustfmt::skip]
 impl PlatformWindow for WinitWindow {
-    fn bounds(&self) -> Bounds<Pixels> {
-        self.inner.outer_bounds()
-    }
-    fn is_maximized(&self) -> bool {
-        self.inner.window.is_maximized()
-    }
+    fn bounds(&self) -> Bounds<Pixels> { self.inner.outer_bounds() }
+    fn is_maximized(&self) -> bool { self.inner.window.is_maximized() }
     fn window_bounds(&self) -> WindowBounds {
         let restore = self.inner.state.borrow().restore_bounds;
-        if self.inner.window.fullscreen().is_some() {
-            WindowBounds::Fullscreen(restore)
-        } else if self.inner.window.is_maximized() {
-            WindowBounds::Maximized(restore)
-        } else {
-            WindowBounds::Windowed(self.inner.outer_bounds())
-        }
+        if self.inner.window.fullscreen().is_some() { WindowBounds::Fullscreen(restore) }
+        else if self.inner.window.is_maximized() { WindowBounds::Maximized(restore) }
+        else { WindowBounds::Windowed(self.inner.outer_bounds()) }
     }
-    fn content_size(&self) -> Size<Pixels> {
-        self.inner.content_size()
-    }
-    fn resize(&mut self, size: Size<Pixels>) {
-        let _ = self
-            .inner
-            .window
-            .request_inner_size(LogicalSize::new(f32::from(size.width), f32::from(size.height)));
-    }
-    fn scale_factor(&self) -> f32 {
-        self.inner.scale_factor()
-    }
-    fn appearance(&self) -> WindowAppearance {
-        appearance(self.inner.window.theme())
-    }
+    fn content_size(&self) -> Size<Pixels> { self.inner.content_size() }
+    fn resize(&mut self, s: Size<Pixels>) { let _ = self.inner.window.request_inner_size(LogicalSize::new(f32::from(s.width), f32::from(s.height))); }
+    fn scale_factor(&self) -> f32 { self.inner.scale_factor() }
+    fn appearance(&self) -> WindowAppearance { appearance(self.inner.window.theme()) }
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
-        let current = self.inner.window.current_monitor()?;
-        let index = self.inner.window.available_monitors().position(|m| m == current).unwrap_or(0);
-        Some(Rc::new(WinitDisplay::new(index, current)))
+        let cur = self.inner.window.current_monitor()?;
+        let ix = self.inner.window.available_monitors().position(|m| m == cur).unwrap_or(0);
+        Some(Rc::new(WinitDisplay::new(ix, cur)))
     }
-    fn mouse_position(&self) -> Point<Pixels> {
-        self.inner.state.borrow().mouse_position
-    }
-    fn modifiers(&self) -> Modifiers {
-        self.inner.state.borrow().modifiers
-    }
-    fn capslock(&self) -> Capslock {
-        self.inner.state.borrow().capslock
-    }
+    fn mouse_position(&self) -> Point<Pixels> { self.inner.state.borrow().mouse_position }
+    fn modifiers(&self) -> Modifiers { self.inner.state.borrow().modifiers }
+    fn capslock(&self) -> Capslock { self.inner.state.borrow().capslock }
     fn set_input_handler(&mut self, h: Box<dyn PlatformInputHandler>) {
-        let prev = { self.inner.input_handler.borrow_mut().replace(h) };
+        let prev = self.inner.input_handler.borrow_mut().replace(h);
         drop(prev);
-        if !std::mem::replace(&mut self.inner.state.borrow_mut().ime_allowed, true) {
-            self.inner.window.set_ime_allowed(true);
-        }
+        if !std::mem::replace(&mut self.inner.state.borrow_mut().ime_allowed, true) { self.inner.window.set_ime_allowed(true); }
     }
-    fn take_input_handler(&mut self) -> Option<Box<dyn PlatformInputHandler>> {
-        self.inner.input_handler.borrow_mut().take()
-    }
-    fn activate(&self) {
-        if !self.inner.offscreen {
-            self.inner.window.focus_window();
-        }
-    }
-    fn is_active(&self) -> bool {
-        self.inner.state.borrow().active
-    }
-    fn is_hovered(&self) -> bool {
-        self.inner.state.borrow().hovered
-    }
-    fn set_title(&mut self, title: &str) {
-        self.inner.window.set_title(title);
-    }
-    fn minimize(&self) {
-        self.inner.window.set_minimized(true);
-    }
-    fn zoom(&self) {
-        self.inner.window.set_maximized(!self.inner.window.is_maximized());
-    }
+    fn take_input_handler(&mut self) -> Option<Box<dyn PlatformInputHandler>> { self.inner.input_handler.borrow_mut().take() }
+    fn activate(&self) { if !self.inner.offscreen { self.inner.window.focus_window(); } }
+    fn is_active(&self) -> bool { self.inner.state.borrow().active }
+    fn is_hovered(&self) -> bool { self.inner.state.borrow().hovered }
+    fn set_title(&mut self, title: &str) { self.inner.window.set_title(title); }
+    fn minimize(&self) { self.inner.window.set_minimized(true); }
+    fn zoom(&self) { self.inner.window.set_maximized(!self.inner.window.is_maximized()); }
     fn toggle_fullscreen(&self) {
         if self.inner.window.fullscreen().is_some() {
             self.inner.window.set_fullscreen(None);
@@ -421,19 +379,11 @@ impl PlatformWindow for WinitWindow {
             self.inner.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
         }
     }
-    fn is_fullscreen(&self) -> bool {
-        self.inner.window.fullscreen().is_some()
-    }
-    fn request_frame(&self) {
-        self.inner.state.borrow_mut().frame_requested = true;
-    }
+    fn is_fullscreen(&self) -> bool { self.inner.window.fullscreen().is_some() }
+    fn request_frame(&self) { self.inner.state.borrow_mut().frame_requested = true; }
     impl_callback_setters!(self => self.inner.callbacks.borrow_mut());
-    fn present(&mut self, frame: &Framebuffer, damage: &[Bounds<DevicePixels>]) {
-        self.inner.present(frame, damage);
-    }
-    fn update_ime_position(&self, bounds: Bounds<Pixels>) {
-        self.inner.set_ime_area(bounds);
-    }
+    fn present(&mut self, frame: &Framebuffer, damage: &[Bounds<DevicePixels>]) { self.inner.present(frame, damage); }
+    fn update_ime_position(&self, bounds: Bounds<Pixels>) { self.inner.set_ime_area(bounds); }
 }
 
 pub(crate) fn appearance(theme: Option<Theme>) -> WindowAppearance {

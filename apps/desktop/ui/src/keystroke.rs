@@ -421,84 +421,41 @@ fn unparse(m: &Modifiers, key: &str) -> String {
 mod tests {
     use super::*;
 
-    const APP_BINDINGS: &[&str] = &[
-        "alt-left",
-        "backspace",
-        "ctrl-,",
-        "ctrl-1",
-        "ctrl-2",
-        "ctrl-3",
-        "ctrl-4",
-        "ctrl-5",
-        "ctrl-6",
-        "ctrl-a",
-        "ctrl-backspace",
-        "ctrl-c",
-        "ctrl-enter",
-        "ctrl-k",
-        "ctrl-left",
-        "ctrl-n",
-        "ctrl-o",
-        "ctrl-p",
-        "ctrl-right",
-        "ctrl-shift-l",
-        "ctrl-v",
-        "ctrl-x",
-        "delete",
-        "end",
-        "escape",
-        "f11",
-        "f6",
-        "home",
-        "left",
-        "right",
-        "shift-f6",
-        "shift-left",
-        "shift-right",
-        "shift-tab",
-        "tab",
-    ];
-
     #[test]
-    fn app_bindings_round_trip() {
-        for &s in APP_BINDINGS {
+    fn keystroke_parse_unparse_and_match() {
+        #[rustfmt::skip]
+        let bindings = [
+            "alt-left", "backspace", "ctrl-,", "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6",
+            "ctrl-a", "ctrl-backspace", "ctrl-c", "ctrl-enter", "ctrl-k", "ctrl-left", "ctrl-n", "ctrl-o",
+            "ctrl-p", "ctrl-right", "ctrl-shift-l", "ctrl-v", "ctrl-x", "delete", "end", "escape", "f11",
+            "f6", "home", "left", "right", "shift-f6", "shift-left", "shift-right", "shift-tab", "tab",
+        ];
+        for s in bindings {
             let k = Keystroke::parse(s).unwrap_or_else(|e| panic!("{s}: {e}"));
-            assert_eq!((k.unparse().as_str(), k.key_char.as_deref()), (s, None));
-            assert_eq!(Keystroke::parse(&k.unparse()).unwrap(), k);
+            assert!(k.unparse() == s && k.key_char.is_none() && Keystroke::parse(&k.unparse()).unwrap() == k);
         }
-    }
-
-    #[test]
-    fn parses_modifiers_and_keys_as_gpui() {
         let k = Keystroke::parse("ctrl-shift-l").unwrap();
-        assert_eq!(
-            (k.key.as_str(), k.modifiers, k.modifiers.number_of_modifiers()),
-            ("l", Modifiers::control_shift(), 2)
+        assert!(
+            k.key == "l"
+                && k.modifiers == Modifiers::control_shift()
+                && k.modifiers.number_of_modifiers() == 2
         );
         assert!((k.modifiers.secondary() || cfg!(target_os = "macos")) && k.modifiers.modified());
-
-        let k = Keystroke::parse("A").unwrap();
-        assert_eq!((k.key.as_str(), k.modifiers), ("a", Modifiers::shift()));
-        assert_eq!(
-            (
-                Keystroke::parse("Enter").unwrap().key.as_str(),
-                Keystroke::parse("ctrl--").unwrap().key.as_str()
-            ),
-            ("enter", "-")
+        let a = Keystroke::parse("A").unwrap();
+        assert!(a.key == "a" && a.modifiers == Modifiers::shift());
+        assert!(
+            Keystroke::parse("Enter").unwrap().key == "enter"
+                && Keystroke::parse("ctrl--").unwrap().key == "-"
         );
-        let k = Keystroke::parse("alt-s->ß").unwrap();
-        assert_eq!((k.key.as_str(), k.key_char.as_deref()), ("s", Some("ß")));
-        let k = Keystroke::parse("shift").unwrap();
-        assert_eq!((k.key.as_str(), k.modifiers), ("shift", Modifiers::none()));
-        assert!(Keystroke::parse("ctrl-a-b").is_err());
+        let s = Keystroke::parse("alt-s->ß").unwrap();
+        assert!(s.key == "s" && s.key_char.as_deref() == Some("ß"));
+        let sh = Keystroke::parse("shift").unwrap();
+        assert!(
+            sh.key == "shift" && sh.modifiers == Modifiers::none() && Keystroke::parse("ctrl-a-b").is_err()
+        );
         assert!(Keystroke::parse("").is_err() || Keystroke::parse("").unwrap().key.is_empty());
-
-        let k = Keystroke::parse("fn-ctrl-alt-shift-pageup").unwrap();
-        assert_eq!((k.key.as_str(), k.unparse().as_str()), ("pageup", "fn-ctrl-alt-shift-pageup"));
-    }
-
-    #[test]
-    fn should_match_compares_modifiers_and_key() {
+        let f = Keystroke::parse("fn-ctrl-alt-shift-pageup").unwrap();
+        assert!(f.key == "pageup" && f.unparse() == "fn-ctrl-alt-shift-pageup");
         let typed = Keystroke::parse("ctrl-k").unwrap();
         let bind = |s| KeybindingKeystroke::from_keystroke(Keystroke::parse(s).unwrap());
         assert!(typed.should_match(&bind("ctrl-k")) && !typed.should_match(&bind("k")));

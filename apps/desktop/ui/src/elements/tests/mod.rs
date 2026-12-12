@@ -1,4 +1,4 @@
-//! Harness tests for the elements: a headless window with `FixedTextSystem`, asserting on the `Scene`.
+//! Harness tests for elements: headless window with `FixedTextSystem`, asserting on the `Scene`.
 
 mod layout;
 mod lists;
@@ -13,19 +13,14 @@ use crate::{
 };
 
 pub(super) type RenderFn = Box<dyn FnMut(&mut Window, &mut Context<TestView>) -> AnyElement>;
-
-pub(super) struct TestView {
-    pub(super) render: RenderFn,
-}
-
+pub(super) struct TestView(pub(super) RenderFn);
 impl Render for TestView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        (self.render)(window, cx)
+        (self.0)(window, cx)
     }
 }
 
 pub(super) struct Assets;
-
 const SQUARE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect x="0" y="0" width="16" height="16" fill="black"/></svg>"#;
 
 impl crate::AssetSource for Assets {
@@ -52,40 +47,35 @@ pub(super) fn open_sized(
         HeadlessApp::new(HeadlessOptions { size: window_size, scale_factor, text: TextBackend::Fixed })
             .with_assets(Assets);
     let window = app.update(|cx: &mut App| {
-        let options = WindowOptions {
+        let opts = WindowOptions {
             window_bounds: Some(crate::WindowBounds::Windowed(Bounds::new(
                 point(px(0.), px(0.)),
                 window_size,
             ))),
             ..Default::default()
         };
-        cx.open_window(options, |_, cx| cx.new(|_| TestView { render: Box::new(render) }))
-            .expect("open window")
-            .into()
+        cx.open_window(opts, |_, cx| cx.new(|_| TestView(Box::new(render)))).expect("open window").into()
     });
     (app, window)
 }
 
-pub(super) fn draw(app: &mut HeadlessApp, window: AnyWindowHandle) -> Scene {
-    app.frame(window);
-    app.scene(window).clone()
+pub(super) fn draw(app: &mut HeadlessApp, w: AnyWindowHandle) -> Scene {
+    app.frame(w);
+    app.scene(w).clone()
 }
-
 pub(super) fn draw_one(
     render: impl FnMut(&mut Window, &mut Context<TestView>) -> AnyElement + 'static,
 ) -> Scene {
     let (mut app, w) = open(render);
     draw(&mut app, w)
 }
-
-pub(super) fn refresh_draw(app: &mut HeadlessApp, window: AnyWindowHandle) -> Scene {
+pub(super) fn refresh_draw(app: &mut HeadlessApp, w: AnyWindowHandle) -> Scene {
     app.update(|cx| cx.refresh_windows());
-    draw(app, window)
+    draw(app, w)
 }
-
-pub(super) fn wheel(app: &mut HeadlessApp, window: AnyWindowHandle, x: f32, y: f32, dy: f32) {
+pub(super) fn wheel(app: &mut HeadlessApp, w: AnyWindowHandle, x: f32, y: f32, dy: f32) {
     app.simulate_input(
-        window,
+        w,
         PlatformInput::ScrollWheel(ScrollWheelEvent {
             position: point(px(x), px(y)),
             delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
@@ -94,27 +84,29 @@ pub(super) fn wheel(app: &mut HeadlessApp, window: AnyWindowHandle, x: f32, y: f
         }),
     );
 }
-
 pub(super) fn quads(scene: &Scene) -> Vec<Quad> {
     scene
         .primitives
         .iter()
-        .filter_map(|p| if let Primitive::Quad(q) = p { Some(q.clone()) } else { None })
+        .filter_map(|p| match p {
+            Primitive::Quad(q) => Some(q.clone()),
+            _ => None,
+        })
         .collect()
 }
-
 pub(super) fn sprites(scene: &Scene) -> Vec<MonoSprite> {
     scene
         .primitives
         .iter()
-        .filter_map(|p| if let Primitive::MonoSprite(s) = p { Some(s.clone()) } else { None })
+        .filter_map(|p| match p {
+            Primitive::MonoSprite(s) => Some(s.clone()),
+            _ => None,
+        })
         .collect()
 }
-
 pub(super) fn sb(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
     Bounds::new(point(ScaledPixels(x), ScaledPixels(y)), size(ScaledPixels(w), ScaledPixels(h)))
 }
-
 pub(super) fn solid(quad: &Quad) -> crate::Hsla {
     quad.background.solid
 }

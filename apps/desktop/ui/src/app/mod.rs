@@ -460,15 +460,6 @@ impl App {
         })
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn close_window(&mut self, handle: AnyWindowHandle) {
-        self.update(|cx| {
-            if matches!(cx.windows.get(&handle.id), Some(Some(_))) {
-                cx.finish_close_window(handle.id, None);
-            }
-        })
-    }
-
     fn finish_close_window(&mut self, id: WindowId, leased: Option<Box<Window>>) {
         let removed = self.windows.remove(&id);
         self.window_order.retain(|w| *w != id);
@@ -689,28 +680,7 @@ pub(crate) mod trace {
     }
 
     fn since_process_start_ms() -> f64 {
-        #[cfg(windows)]
-        if let Some(ms) = windows_process_age_ms() {
-            return ms;
-        }
-        mark_start().elapsed().as_secs_f64() * 1000.0
-    }
-
-    #[cfg(windows)]
-    fn windows_process_age_ms() -> Option<f64> {
-        use ::windows::Win32::{
-            Foundation::FILETIME,
-            System::{
-                SystemInformation::GetSystemTimeAsFileTime,
-                Threading::{GetCurrentProcess, GetProcessTimes},
-            },
-        };
-        let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
-        let (mut created, mut exited, mut kernel, mut user) = Default::default();
-        // SAFETY: current process pseudo-handle is always valid; out-pointers are live locals.
-        unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) }
-            .ok()?;
-        // SAFETY: no preconditions.
-        Some(ticks(unsafe { GetSystemTimeAsFileTime() }).saturating_sub(ticks(created)) as f64 / 10_000.0)
+        crate::platform::services::process_age().unwrap_or_else(|| mark_start().elapsed()).as_secs_f64()
+            * 1000.0
     }
 }

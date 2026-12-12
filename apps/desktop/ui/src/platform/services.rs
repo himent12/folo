@@ -155,47 +155,20 @@ pub(crate) fn with_slot<S, C: ?Sized, R>(
 /// Generates the 10 `PlatformWindow::on_*` callback setter methods delegating to a `WindowCallbacks` expr.
 /// Each setter drops any previously registered callback after releasing the borrow from `$cb`.
 macro_rules! impl_callback_setters {
+    (@one $self:ident, $cb:expr, $method:ident, $field:ident, $ty:ty) => {
+        fn $method(&$self, cb: $ty) { let prev = { $cb.$field.replace(cb) }; drop(prev); }
+    };
     ($self:ident => $cb:expr) => {
-        fn on_request_frame(&$self, cb: Box<dyn FnMut(crate::RequestFrameOptions)>) {
-            let prev = { $cb.request_frame.replace(cb) };
-            drop(prev);
-        }
-        fn on_input(&$self, cb: Box<dyn FnMut(crate::PlatformInput) -> crate::DispatchEventResult>) {
-            let prev = { $cb.input.replace(cb) };
-            drop(prev);
-        }
-        fn on_active_status_change(&$self, cb: Box<dyn FnMut(bool)>) {
-            let prev = { $cb.active_status_change.replace(cb) };
-            drop(prev);
-        }
-        fn on_hover_status_change(&$self, cb: Box<dyn FnMut(bool)>) {
-            let prev = { $cb.hover_status_change.replace(cb) };
-            drop(prev);
-        }
-        fn on_resize(&$self, cb: Box<dyn FnMut(crate::Size<crate::Pixels>, f32)>) {
-            let prev = { $cb.resize.replace(cb) };
-            drop(prev);
-        }
-        fn on_moved(&$self, cb: Box<dyn FnMut()>) {
-            let prev = { $cb.moved.replace(cb) };
-            drop(prev);
-        }
-        fn on_should_close(&$self, cb: Box<dyn FnMut() -> bool>) {
-            let prev = { $cb.should_close.replace(cb) };
-            drop(prev);
-        }
-        fn on_hit_test_window_control(&$self, cb: Box<dyn FnMut() -> Option<crate::WindowControlArea>>) {
-            let prev = { $cb.hit_test_window_control.replace(cb) };
-            drop(prev);
-        }
-        fn on_close(&$self, cb: Box<dyn FnOnce()>) {
-            let prev = { $cb.close.replace(cb) };
-            drop(prev);
-        }
-        fn on_appearance_changed(&$self, cb: Box<dyn FnMut()>) {
-            let prev = { $cb.appearance_changed.replace(cb) };
-            drop(prev);
-        }
+        $crate::platform::services::impl_callback_setters!(@one $self, $cb, on_request_frame, request_frame, Box<dyn FnMut(crate::RequestFrameOptions)>);
+        $crate::platform::services::impl_callback_setters!(@one $self, $cb, on_input, input, Box<dyn FnMut(crate::PlatformInput) -> crate::DispatchEventResult>);
+        $crate::platform::services::impl_callback_setters!(@one $self, $cb, on_active_status_change, active_status_change, Box<dyn FnMut(bool)>);
+        $crate::platform::services::impl_callback_setters!(@one $self, $cb, on_hover_status_change, hover_status_change, Box<dyn FnMut(bool)>);
+        $crate::platform::services::impl_callback_setters!(@one $self, $cb, on_resize, resize, Box<dyn FnMut(crate::Size<crate::Pixels>, f32)>);
+        $crate::platform::services::impl_callback_setters!(@one $self, $cb, on_moved, moved, Box<dyn FnMut()>);
+        $crate::platform::services::impl_callback_setters!(@one $self, $cb, on_should_close, should_close, Box<dyn FnMut() -> bool>);
+        $crate::platform::services::impl_callback_setters!(@one $self, $cb, on_hit_test_window_control, hit_test_window_control, Box<dyn FnMut() -> Option<crate::WindowControlArea>>);
+        $crate::platform::services::impl_callback_setters!(@one $self, $cb, on_close, close, Box<dyn FnOnce()>);
+        $crate::platform::services::impl_callback_setters!(@one $self, $cb, on_appearance_changed, appearance_changed, Box<dyn FnMut()>);
     };
 }
 pub(crate) use impl_callback_setters;
@@ -673,21 +646,12 @@ impl TimerWorker {
 pub(crate) struct Recorder(pub(crate) std::rc::Rc<RefCell<Vec<String>>>);
 
 #[cfg(test)]
+#[rustfmt::skip]
 impl Launcher for Recorder {
-    fn open_url(&self, url: &str) {
-        self.0.borrow_mut().push(format!("url {url}"));
-    }
-    fn reveal_path(&self, path: &Path) {
-        self.0.borrow_mut().push(format!("reveal {}", path.display()));
-    }
-    fn prompt_for_paths(&self, _: PathPromptOptions) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
-        self.0.borrow_mut().push("open dialog".into());
-        oneshot::resolved(Ok(None))
-    }
-    fn prompt_for_new_path(&self, _: &Path, _: Option<&str>) -> oneshot::Receiver<Result<Option<PathBuf>>> {
-        self.0.borrow_mut().push("save dialog".into());
-        oneshot::resolved(Ok(None))
-    }
+    fn open_url(&self, url: &str) { self.0.borrow_mut().push(format!("url {url}")); }
+    fn reveal_path(&self, path: &Path) { self.0.borrow_mut().push(format!("reveal {}", path.display())); }
+    fn prompt_for_paths(&self, _: PathPromptOptions) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> { self.0.borrow_mut().push("open dialog".into()); oneshot::resolved(Ok(None)) }
+    fn prompt_for_new_path(&self, _: &Path, _: Option<&str>) -> oneshot::Receiver<Result<Option<PathBuf>>> { self.0.borrow_mut().push("save dialog".into()); oneshot::resolved(Ok(None)) }
 }
 
 #[cfg(test)]
@@ -722,7 +686,7 @@ mod tests {
     }
 
     #[test]
-    fn services_gate_process_age_clicks_and_cancelled_position() {
+    fn services_gate_process_age_clicks_and_callbacks() {
         let rec = Recorder::default();
         let run = |s: &Services| {
             call_each(
@@ -732,8 +696,9 @@ mod tests {
                 |d, n| s.prompt_for_new_path(d, n),
             )
         };
-        assert_eq!(run(&Services::new(true, Box::new(rec.clone()))), (true, true));
-        assert!(rec.0.borrow().is_empty());
+        assert!(
+            run(&Services::new(true, Box::new(rec.clone()))) == (true, true) && rec.0.borrow().is_empty()
+        );
         let on = Services::new(false, Box::new(rec.clone()));
         assert_eq!(run(&on), (false, false));
         assert_eq!(
@@ -766,13 +731,11 @@ mod tests {
         for (pos, max, want) in clamp_cases {
             assert_eq!(clamp_cancelled_position(pos.0, pos.1, 0., 0., max.0, max.1), want);
         }
-    }
 
-    #[test]
-    fn callback_replacement_drops_old_callback_after_releasing_borrow() {
+        // Replacing a callback drops the old one after releasing the borrow.
         use crate::headless::HeadlessPlatform;
         use crate::{Bounds, FixedTextSystem, Platform, PlatformWindow, WindowKind, WindowParams, px, size};
-        let platform = HeadlessPlatform::new(size(px(100.), px(100.)), 1.0, Arc::new(FixedTextSystem::new()));
+        let p = HeadlessPlatform::new(size(px(100.), px(100.)), 1.0, Arc::new(FixedTextSystem::new()));
         let params = WindowParams {
             bounds: Bounds::default(),
             titlebar: None,
@@ -786,13 +749,13 @@ mod tests {
             window_min_size: None,
             app_id: None,
         };
-        let win = std::rc::Rc::new(platform.open_window(params).unwrap());
-        let nested_ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (win, nested_ran) =
+            (std::rc::Rc::new(p.open_window(params).unwrap()), std::rc::Rc::new(std::cell::Cell::new(false)));
         struct ReregisterOnDrop(std::rc::Rc<Box<dyn PlatformWindow>>, std::rc::Rc<std::cell::Cell<bool>>);
         impl Drop for ReregisterOnDrop {
             fn drop(&mut self) {
-                let flag = self.1.clone();
-                self.0.on_close(Box::new(move || flag.set(true)));
+                let f = self.1.clone();
+                self.0.on_close(Box::new(move || f.set(true)));
                 self.1.set(true);
             }
         }
@@ -801,7 +764,7 @@ mod tests {
             let _ = &guard;
         }));
         win.on_moved(Box::new(|| {}));
-        assert!(nested_ran.get(), "old callback dropped and re-registered another without panicking");
+        assert!(nested_ran.get());
     }
 
     #[test]
@@ -828,17 +791,16 @@ mod tests {
             );
         }
         let arrived = {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let mut s = gate.0.lock();
+            let (deadline, mut s) = (Instant::now() + Duration::from_secs(10), gate.0.lock());
             while s.0 < 40 && !gate.1.wait_until(&mut s, deadline).timed_out() {}
             let n = s.0;
             s.1 = true;
             gate.1.notify_all();
             n
         };
-        assert_eq!(arrived, 40, "40 workers did not run concurrently before timeout");
+        assert_eq!(arrived, 40);
         for _ in 0..40 {
-            rx.recv_timeout(Duration::from_secs(10)).expect("job ran");
+            rx.recv_timeout(Duration::from_secs(10)).unwrap();
         }
         assert!(pool.threads() >= 40);
         let done = Arc::new(AtomicUsize::new(0));
@@ -866,9 +828,9 @@ mod tests {
             push_delayed(&mut heap, base + Duration::from_millis(ms), r);
         }
         let mut pop = |ms| {
-            for r in pop_due(&mut heap, base + Duration::from_millis(ms)) {
+            pop_due(&mut heap, base + Duration::from_millis(ms)).into_iter().for_each(|r| {
                 r.run();
-            }
+            });
             std::mem::take(&mut *ran.lock())
         };
         assert_eq!((pop(19), pop(40), pop(79), pop(1000)), (vec![], vec![1, 4, 2], vec![0], vec![3]));
@@ -893,7 +855,7 @@ mod tests {
         let (rearms, p) = (Rearms(pair.clone()), pair.clone());
         spawn(move |r| p.0.schedule(Duration::from_secs(3600), r, &p.1), move || drop(rearms));
         let _ = shut(pair.clone(), tx);
-        rx.recv_timeout(Duration::from_secs(10)).expect("shutdown returns");
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(matches!(*pair.0.slot.lock(), TimerSlot::ShutDown));
 
         let pair = new_pair();
@@ -906,7 +868,7 @@ mod tests {
         let p2 = pair.clone();
         let starter =
             thread::spawn(move || spawn(move |r| p2.0.schedule(Duration::from_secs(3600), r, &p2.1), || {}));
-        erx.recv_timeout(Duration::from_secs(5)).expect("timer starting");
+        erx.recv_timeout(Duration::from_secs(5)).unwrap();
         let stopper = shut(pair.clone(), dtx);
         assert!(drx.recv_timeout(Duration::from_millis(200)).is_err());
         gtx.send(()).unwrap();

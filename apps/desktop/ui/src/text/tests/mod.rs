@@ -14,30 +14,24 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 pub(super) fn text_system() -> Arc<TextSystem> {
     Arc::new(TextSystem::new(Arc::new(FixedTextSystem::new())))
 }
-
 pub(super) fn window_text_system() -> WindowTextSystem {
     WindowTextSystem::new(text_system())
 }
-
 pub(super) fn dummy_font() -> Font {
     font("Dummy")
 }
-
 pub(super) fn run(len: usize, color: Hsla) -> TextRun {
     TextRun { len, font: dummy_font(), color, background_color: None, underline: None, strikethrough: None }
 }
-
 pub(super) fn runs(lens: &[usize]) -> Vec<TextRun> {
     lens.iter().map(|&len| run(len, Hsla::default())).collect()
 }
-
 pub(super) fn mono() -> Font {
     font(".ZedMono")
 }
 
 pub(super) type MockGlyph = (u32, f32, usize, bool);
 
-/// Builds a manual `LineLayout` from `(font_id, &[(glyph_id, x, byte_index, is_emoji)])` runs.
 pub(super) fn mock_layout(
     width: f32,
     ascent: f32,
@@ -69,8 +63,6 @@ pub(super) fn mock_layout(
     }
 }
 
-/// Configurable `FixedTextSystem` wrapper that counts `layout_line` and `font_metrics` calls, and
-/// optionally doubles glyph widths after `add_fonts`.
 #[derive(Default)]
 pub(super) struct MockPlatform {
     inner: FixedTextSystem,
@@ -129,9 +121,8 @@ impl PlatformTextSystem for MockPlatform {
 }
 
 fn counting() -> (Arc<MockPlatform>, WindowTextSystem) {
-    let platform = Arc::new(MockPlatform::default());
-    let window = WindowTextSystem::new(Arc::new(TextSystem::new(platform.clone())));
-    (platform, window)
+    let p = Arc::new(MockPlatform::default());
+    (p.clone(), WindowTextSystem::new(Arc::new(TextSystem::new(p))))
 }
 
 fn shape(window: &WindowTextSystem, text: &'static str, size: f32) -> crate::ShapedLine {
@@ -139,153 +130,125 @@ fn shape(window: &WindowTextSystem, text: &'static str, size: f32) -> crate::Sha
 }
 
 #[test]
-fn cache_reuses_across_frames_and_evicts_unused() {
-    let (platform, window) = counting();
-    shape(&window, "best F1 · conf 0.41", 13.);
-    shape(&window, "epoch 12", 13.);
-    shape(&window, "best F1 · conf 0.41", 13.);
-    assert_eq!(platform.layout_calls(), 2, "repeat within frame is a hit");
-    window.finish_frame();
-
+fn cache_reuse_keys_ranges_truncation_and_font_invalidation() {
+    // Reuse across frames + unused eviction.
+    let (p, w) = counting();
+    shape(&w, "best F1 · conf 0.41", 13.);
+    shape(&w, "epoch 12", 13.);
+    shape(&w, "best F1 · conf 0.41", 13.);
+    assert_eq!(p.layout_calls(), 2);
     for _ in 0..3 {
-        shape(&window, "best F1 · conf 0.41", 13.);
-        shape(&window, "epoch 12", 13.);
-        window.finish_frame();
+        w.finish_frame();
+        shape(&w, "best F1 · conf 0.41", 13.);
+        shape(&w, "epoch 12", 13.);
     }
-    assert_eq!((platform.layout_calls(), window.shaped_line_count()), (2, 2));
+    assert_eq!((p.layout_calls(), w.shaped_line_count()), (2, 2));
+    w.finish_frame();
+    shape(&w, "other", 13.);
+    w.finish_frame();
+    shape(&w, "epoch 12", 13.);
+    assert_eq!(p.layout_calls(), 4);
 
-    let (platform, window) = counting();
-    shape(&window, "a", 13.);
-    window.finish_frame();
-    shape(&window, "b", 13.);
-    window.finish_frame();
-    shape(&window, "a", 13.);
-    assert_eq!(platform.layout_calls(), 3);
-}
-
-#[test]
-fn cache_key_includes_size_runs_wrap_clamp_and_force_width() {
-    let (platform, window) = counting();
-    let text = SharedString::from("abc def");
-    let one = runs(&[7]);
-    window.layout_line(&text, px(13.), &one, None);
-    window.layout_line(&text, px(14.), &one, None);
-    window.layout_line(&text, px(13.), &one, Some(px(8.)));
-    let two = vec![run(3, Hsla::default()), run(4, crate::red())];
-    window.layout_line(&text, px(13.), &two, None);
-    assert_eq!(platform.layout_calls(), 4);
+    // Key includes size, force_width, font runs (not bg alone), wrap sharing, line clamp.
+    let (p, w) = counting();
+    let (text, one) = (SharedString::from("abc def"), runs(&[7]));
+    w.layout_line(&text, px(13.), &one, None);
+    w.layout_line(&text, px(14.), &one, None);
+    w.layout_line(&text, px(13.), &one, Some(px(8.)));
+    w.layout_line(&text, px(13.), &[run(3, Hsla::default()), run(4, crate::red())], None);
     let mut bg = runs(&[3, 4]);
     bg[1].background_color = Some(crate::red());
-    window.layout_line(&text, px(13.), &bg, None);
-    assert_eq!(platform.layout_calls(), 4, "background alone does not split font runs");
-
-    for w in [30., 40., 40.] {
-        window.shape_text(text.clone(), px(13.), &one, Some(px(w)), None).unwrap();
+    w.layout_line(&text, px(13.), &bg, None);
+    for width in [30., 40., 40.] {
+        w.shape_text(text.clone(), px(13.), &one, Some(px(width)), None).unwrap();
     }
-    assert_eq!(platform.layout_calls(), 4, "wrapped widths share one unwrapped layout");
+    assert_eq!(p.layout_calls(), 4);
 
-    let (platform, window) = counting();
-    let text = SharedString::from("alpha beta gamma delta epsilon zeta eta theta");
-    let one = runs(&[text.len()]);
+    let (p, w) = counting();
+    let long = SharedString::from("alpha beta gamma delta epsilon zeta eta theta");
+    let one = runs(&[long.len()]);
     let lines = |clamp| {
-        window
-            .shape_text(text.clone(), px(10.), &one, Some(px(65.)), clamp)
+        w.shape_text(long.clone(), px(10.), &one, Some(px(65.)), clamp)
             .unwrap()
             .iter()
             .map(|l| l.wrap_boundaries().len() + 1)
             .sum::<usize>()
     };
     assert_eq!((lines(Some(2)), lines(Some(4)), lines(None)), (2, 4, 7));
-    window.finish_frame();
-    assert_eq!((lines(Some(4)), lines(Some(2))), (4, 2));
-    assert_eq!(platform.layout_calls(), 1);
-    window.finish_frame();
+    w.finish_frame();
+    assert_eq!((lines(Some(4)), lines(Some(2)), p.layout_calls()), (4, 2, 1));
+    w.finish_frame();
     assert_eq!(lines(Some(4)), 4);
-    window.finish_frame();
+    w.finish_frame();
     assert_eq!(lines(Some(2)), 2);
-}
 
-#[test]
-fn cache_reuse_ranges_truncation_and_borrowed_sharing() {
-    let (platform, window) = counting();
-    let start = window.layout_index();
-    let line = shape(&window, "cached element", 13.);
-    let wrapped =
-        window.shape_text("wrapped\ntext".into(), px(13.), &runs(&[12]), Some(px(50.)), None).unwrap();
-    let end = window.layout_index();
+    // Reuse ranges + truncation + borrowed/owned Arc sharing.
+    let (p, w) = counting();
+    let start = w.layout_index();
+    let line = shape(&w, "cached element", 13.);
+    let wrapped = w.shape_text("wrapped\ntext".into(), px(13.), &runs(&[12]), Some(px(50.)), None).unwrap();
+    let (end, shaped) = (w.layout_index(), p.layout_calls());
     assert_ne!(start, end);
-    let shaped = platform.layout_calls();
-    window.finish_frame();
+    w.finish_frame();
+    let r1_start = w.layout_index();
+    w.reuse_layouts(start.clone()..end.clone());
+    let r1_end = w.layout_index();
+    w.reuse_layouts(start..end);
+    shape(&w, "cached element", 13.);
+    w.finish_frame();
+    w.reuse_layouts(r1_start..r1_end);
+    w.finish_frame();
+    let line2 = shape(&w, "cached element", 13.);
+    let wrapped2 = w.shape_text("wrapped\ntext".into(), px(13.), &runs(&[12]), Some(px(50.)), None).unwrap();
+    assert!(Arc::ptr_eq(&line.layout, &line2.layout) && Arc::ptr_eq(&wrapped[0].layout, &wrapped2[0].layout));
+    assert!(Arc::ptr_eq(&wrapped[1].layout, &wrapped2[1].layout) && p.layout_calls() == shaped);
 
-    // Duplicate reuse + direct hit in frame 2, then reuse across frame 3.
-    let r1_start = window.layout_index();
-    window.reuse_layouts(start.clone()..end.clone());
-    let r1_end = window.layout_index();
-    window.reuse_layouts(start..end);
-    shape(&window, "cached element", 13.);
-    window.finish_frame();
+    let (p, w) = counting();
+    let start = w.layout_index();
+    shape(&w, "kept", 13.);
+    let mid = w.layout_index();
+    shape(&w, "discarded", 13.);
+    w.truncate_layouts(mid.clone());
+    assert_eq!(w.layout_index(), mid);
+    w.finish_frame();
+    w.reuse_layouts(start..mid);
+    w.finish_frame();
+    shape(&w, "kept", 13.);
+    assert_eq!(p.layout_calls(), 2);
+    shape(&w, "discarded", 13.);
+    assert_eq!(p.layout_calls(), 3);
 
-    window.reuse_layouts(r1_start..r1_end);
-    window.finish_frame();
+    let (p, w) = counting();
+    let (owned, one) = (String::from("square 0.94"), runs(&[11]));
+    let first = w.layout_line(&owned, px(13.), &one, None);
+    let idx = w.layout_index();
+    assert!(Arc::ptr_eq(&first, &w.layout_line(&owned, px(13.), &one, None)));
+    assert_eq!((w.layout_index(), p.layout_calls()), (idx, 1));
+    w.finish_frame();
+    assert!(Arc::ptr_eq(
+        &first,
+        &w.shape_line(SharedString::from(owned.clone()), px(13.), &one, None).layout
+    ));
+    w.finish_frame();
+    w.finish_frame();
+    assert!(!Arc::ptr_eq(&first, &w.layout_line(&owned, px(13.), &one, None)) && p.layout_calls() == 2);
 
-    let line2 = shape(&window, "cached element", 13.);
-    let wrapped2 =
-        window.shape_text("wrapped\ntext".into(), px(13.), &runs(&[12]), Some(px(50.)), None).unwrap();
-    assert!(Arc::ptr_eq(&line.layout, &line2.layout));
-    assert!(Arc::ptr_eq(&wrapped[0].layout, &wrapped2[0].layout));
-    assert!(Arc::ptr_eq(&wrapped[1].layout, &wrapped2[1].layout));
-    assert_eq!(platform.layout_calls(), shaped);
-
-    // Truncated layouts are not carried over by reuse.
-    let (platform, window) = counting();
-    let start = window.layout_index();
-    shape(&window, "kept", 13.);
-    let mid = window.layout_index();
-    shape(&window, "discarded", 13.);
-    window.truncate_layouts(mid.clone());
-    assert_eq!(window.layout_index(), mid);
-    window.finish_frame();
-    window.reuse_layouts(start..mid);
-    window.finish_frame();
-    shape(&window, "kept", 13.);
-    assert_eq!(platform.layout_calls(), 2);
-    shape(&window, "discarded", 13.);
-    assert_eq!(platform.layout_calls(), 3);
-
-    // Borrowed layout_line and shape_line share the exact Arc across frames, then evict on skipped frame.
-    let (platform, window) = counting();
-    let owned = String::from("square 0.94");
-    let one = runs(&[owned.len()]);
-    let first = window.layout_line(&owned, px(13.), &one, None);
-    let idx = window.layout_index();
-    assert!(Arc::ptr_eq(&first, &window.layout_line(&owned, px(13.), &one, None)));
-    assert_eq!((window.layout_index(), platform.layout_calls()), (idx, 1));
-    window.finish_frame();
-    let shaped = window.shape_line(SharedString::from(owned.clone()), px(13.), &one, None);
-    assert!(Arc::ptr_eq(&first, &shaped.layout) && platform.layout_calls() == 1);
-    window.finish_frame();
-    window.finish_frame();
-    assert!(!Arc::ptr_eq(&first, &window.layout_line(&owned, px(13.), &one, None)));
-    assert_eq!(platform.layout_calls(), 2);
-}
-
-#[test]
-fn layouts_from_before_fonts_were_added_are_not_reused() {
-    let text_system = Arc::new(TextSystem::new(Arc::new(MockPlatform::widening())));
-    let window = WindowTextSystem::new(text_system.clone());
-    let text = SharedString::from("abc def");
+    // Font generation invalidation.
+    let ts = Arc::new(TextSystem::new(Arc::new(MockPlatform::widening())));
+    let w = WindowTextSystem::new(ts.clone());
     let check = || {
-        let w = shape(&window, "abc def", 10.).width;
-        let wraps = window.shape_text(text.clone(), px(10.), &runs(&[7]), Some(px(50.)), None).unwrap()[0]
-            .wrap_boundaries()
-            .len();
-        (w, wraps)
+        (
+            shape(&w, "abc def", 10.).width,
+            w.shape_text("abc def".into(), px(10.), &runs(&[7]), Some(px(50.)), None).unwrap()[0]
+                .wrap_boundaries()
+                .len(),
+        )
     };
     assert_eq!(check(), (px(42.), 0));
-    window.finish_frame();
+    w.finish_frame();
     assert_eq!(check(), (px(42.), 0));
-    text_system.add_fonts(Vec::new()).unwrap();
+    ts.add_fonts(Vec::new()).unwrap();
     assert_eq!(check(), (px(84.), 1));
-    window.finish_frame();
+    w.finish_frame();
     assert_eq!(check(), (px(84.), 1));
 }

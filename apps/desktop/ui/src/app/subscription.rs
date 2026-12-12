@@ -183,11 +183,10 @@ impl fmt::Debug for Subscription {
 
 #[cfg(test)]
 mod tests {
+    use super::{SubscriberSet, Subscription};
     use std::cell::RefCell;
 
-    use super::{SubscriberSet, Subscription};
-
-    fn insert_active(set: &SubscriberSet<u8, u32>, val: u32) -> Subscription {
+    fn add(set: &SubscriberSet<u8, u32>, val: u32) -> Subscription {
         let (sub, activate) = set.insert(0, val);
         activate();
         sub
@@ -203,26 +202,25 @@ mod tests {
     }
 
     #[test]
-    fn nested_dispatch_preserves_outer_and_inner_cancellations() {
+    fn nested_dispatch_and_panicking_callback() {
         let set = SubscriberSet::<u8, u32>::new();
-        let a = RefCell::new(Some(insert_active(&set, 10)));
-        let b: RefCell<Option<Subscription>> = RefCell::new(None);
-        set.retain(&0, |value| {
-            if *value == 10 {
-                *b.borrow_mut() = Some(insert_active(&set, 20));
+        let (a, b) = (RefCell::new(Some(add(&set, 10))), RefCell::new(None));
+        set.retain(&0, |v| {
+            if *v == 10 {
+                *b.borrow_mut() = Some(add(&set, 20));
                 drop(a.borrow_mut().take());
                 set.retain(&0, |_| true);
             }
             true
         });
-        assert_eq!(values(&set), [20], "A was dropped during the outer dispatch");
+        assert_eq!(values(&set), [20]);
         drop(b.take());
         assert!(!set.has(&0) && set.0.borrow().dropped_subscribers.is_empty());
 
-        let a = insert_active(&set, 10);
-        set.retain(&0, |value| {
-            if *value == 10 {
-                *b.borrow_mut() = Some(insert_active(&set, 20));
+        let a = add(&set, 10);
+        set.retain(&0, |v| {
+            if *v == 10 {
+                *b.borrow_mut() = Some(add(&set, 20));
                 set.retain(&0, |v| {
                     if *v == 20 {
                         drop(b.borrow_mut().take());
@@ -235,25 +233,17 @@ mod tests {
         assert_eq!(values(&set), [10]);
         drop(a);
         assert!(!set.has(&0) && set.0.borrow().dropped_subscribers.is_empty());
-    }
 
-    #[test]
-    fn a_panicking_callback_leaves_no_key_marked_and_keeps_the_callbacks() {
-        let set = SubscriberSet::<u8, u32>::new();
-        let (a, b) = (insert_active(&set, 10), insert_active(&set, 20));
+        let (a, b) = (add(&set, 10), add(&set, 20));
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            set.retain(&0, |value| {
-                if *value == 10 {
-                    panic!("callback panics");
-                }
+            set.retain(&0, |v| {
+                assert_ne!(*v, 10, "callback panics");
                 true
             })
         }));
-        assert!(panicked.is_err() && set.0.borrow().dispatching.is_empty());
-        assert_eq!(values(&set), [10, 20]);
+        assert!(panicked.is_err() && set.0.borrow().dispatching.is_empty() && values(&set) == [10, 20]);
         drop(a);
-        assert!(set.0.borrow().dropped_subscribers.is_empty());
-        assert_eq!(values(&set), [20]);
+        assert!(set.0.borrow().dropped_subscribers.is_empty() && values(&set) == [20]);
         drop(b);
         assert!(!set.has(&0));
     }

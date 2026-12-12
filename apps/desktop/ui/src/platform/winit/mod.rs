@@ -111,16 +111,11 @@ fn display_uuid(name: Option<&str>, x: i32, y: i32) -> Uuid {
     Uuid::new_v5(&Uuid::NAMESPACE_DNS, format!("{}@{x},{y}", name.unwrap_or("display")).as_bytes())
 }
 
+#[rustfmt::skip]
 impl PlatformDisplay for WinitDisplay {
-    fn id(&self) -> DisplayId {
-        self.id
-    }
-    fn uuid(&self) -> Result<Uuid> {
-        Ok(self.uuid)
-    }
-    fn bounds(&self) -> Bounds<Pixels> {
-        self.bounds
-    }
+    fn id(&self) -> DisplayId { self.id }
+    fn uuid(&self) -> Result<Uuid> { Ok(self.uuid) }
+    fn bounds(&self) -> Bounds<Pixels> { self.bounds }
 }
 
 impl fmt::Debug for WinitDisplay {
@@ -428,16 +423,12 @@ impl Platform for WinitPlatform {
 
     fn set_cursor_style(&self, style: CursorStyle) {
         self.shared.cursor.set(style);
-        for window in self.shared.live_windows() {
-            window.apply_cursor(style);
-        }
+        self.shared.live_windows().into_iter().for_each(|w| w.apply_cursor(style));
     }
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.shared.clipboard.borrow_mut().write(item);
-    }
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.shared.clipboard.borrow_mut().read()
-    }
+    #[rustfmt::skip]
+    fn write_to_clipboard(&self, item: ClipboardItem) { self.shared.clipboard.borrow_mut().write(item); }
+    #[rustfmt::skip]
+    fn read_from_clipboard(&self) -> Option<ClipboardItem> { self.shared.clipboard.borrow_mut().read() }
 }
 
 fn log_error(message: &str) {

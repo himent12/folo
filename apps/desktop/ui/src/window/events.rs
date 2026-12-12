@@ -306,25 +306,7 @@ impl Window {
     ) {
         let path = self.rendered_frame.dispatch_tree.dispatch_path(node);
         let action_type = action.as_any().type_id();
-        let dispatch_global = |phase: DispatchPhase, cx: &mut App| -> bool {
-            let Some(listeners) = cx.global_action_listeners.get(&action_type).cloned() else {
-                return true;
-            };
-            let run = |listener: &crate::app::GlobalActionListener, cx: &mut App| {
-                if phase == DispatchPhase::Bubble {
-                    cx.propagate_event = false;
-                }
-                listener(action.as_any(), phase, cx);
-                cx.propagate_event
-            };
-            match phase {
-                DispatchPhase::Capture => listeners.iter().all(|l| run(l, cx)),
-                DispatchPhase::Bubble => listeners.iter().rev().all(|l| run(l, cx)),
-            }
-        };
-
-        cx.propagate_event = true;
-        if !dispatch_global(DispatchPhase::Capture, cx) {
+        if !cx.dispatch_global_action(action, DispatchPhase::Capture) {
             return;
         }
         for phase in [DispatchPhase::Capture, DispatchPhase::Bubble] {
@@ -345,7 +327,7 @@ impl Window {
                 return;
             }
         }
-        let _ = dispatch_global(DispatchPhase::Bubble, cx);
+        let _ = cx.dispatch_global_action(action, DispatchPhase::Bubble);
     }
 
     /// Leaving the window clears hover via a synthetic mouse-move with an empty hit test.

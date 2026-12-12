@@ -4,22 +4,16 @@ use folo_ui::raster::{Mask, Renderer};
 use folo_ui::*;
 use std::sync::Arc;
 
-/// DirectWrite-like glyph blend inputs used across incremental & exact tests.
 pub const TEST_GAMMA_RATIOS: [f32; 4] = [0.149_355_4, -0.226_006_7, 0.026_559_83, -0.034_591_47];
 pub const TEST_CONTRAST: f32 = 1.0;
-
-/// DirectWrite-like glyph blend used across incremental & exact tests.
 pub const TEST_BLEND: GlyphBlend = GlyphBlend::new(TEST_GAMMA_RATIOS, TEST_CONTRAST);
 
-/// splitmix64.
 pub struct Rng(pub u64);
-
 impl Rng {
     pub fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     }
     pub fn f(&mut self, lo: f32, hi: f32) -> f32 {
@@ -39,11 +33,9 @@ impl Rng {
 pub fn sp(v: f32) -> ScaledPixels {
     ScaledPixels::from(v)
 }
-
 pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
     Bounds::new(point(sp(x), sp(y)), size(sp(w), sp(h)))
 }
-
 pub fn dsize(w: i32, h: i32) -> Size<DevicePixels> {
     size(DevicePixels(w), DevicePixels(h))
 }
@@ -66,15 +58,13 @@ pub fn plain_quad(
 
 pub fn scene_of(prims: impl IntoIterator<Item = Primitive>) -> Scene {
     let mut s = Scene::new();
-    for p in prims {
-        s.push(p);
-    }
+    prims.into_iter().for_each(|p| s.push(p));
     s
 }
 
 pub fn fresh_render(s: &Scene, w: u32, h: u32, threads: usize, blend: GlyphBlend) -> Framebuffer {
     let mut fb = Framebuffer::new(w, h);
-    fb.fill(0x00de_adbe); // Garbage: a fresh render must write every pixel.
+    fb.fill(0x00de_adbe);
     Renderer::with_threads(threads).render(s, blend, &mut fb);
     fb
 }
@@ -83,7 +73,6 @@ pub fn alpha_mask(w: i32, h: i32, fill: u8) -> Mask {
     Mask::Alpha(Arc::new(AlphaMask::new(dsize(w, h), vec![fill; (w * h) as usize])))
 }
 
-/// A straight-alpha BGRA image of random pixels (some translucent when `alpha`).
 pub fn image(rng: &mut Rng, w: u32, h: u32, alpha: bool) -> Arc<RenderImage> {
     let mut buf = ::image::RgbaImage::new(w, h);
     for p in buf.pixels_mut() {
@@ -93,7 +82,6 @@ pub fn image(rng: &mut Rng, w: u32, h: u32, alpha: bool) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(vec![::image::Frame::new(buf)]))
 }
 
-/// Shared masks and images so ids repeat across frames.
 pub struct Assets {
     pub glyphs: Vec<Arc<AlphaMask>>,
     pub icons: Vec<Arc<AlphaMask>>,
@@ -168,7 +156,6 @@ fn clip(rng: &mut Rng, w: f32, h: f32) -> Bounds<ScaledPixels> {
     }
 }
 
-/// One random primitive inside (and around) a `w` x `h` frame.
 pub fn primitive(rng: &mut Rng, a: &Assets, w: f32, h: f32) -> Primitive {
     let (x, y) = (rng.f(-40., w + 10.), rng.f(-40., h + 10.));
     let frac = |rng: &mut Rng, v: f32| if rng.chance(2) { v.round() } else { v };
@@ -248,32 +235,30 @@ pub fn primitive(rng: &mut Rng, a: &Assets, w: f32, h: f32) -> Primitive {
             })
         }
         14 => {
-            let n = rng.i(3, 12);
-            let points = (0..n).map(|_| point(sp(x + rng.f(0., 80.)), sp(y + rng.f(0., 60.)))).collect();
+            let points =
+                (0..rng.i(3, 12)).map(|_| point(sp(x + rng.f(0., 80.)), sp(y + rng.f(0., 60.)))).collect();
             let kind = if rng.chance(2) {
                 PathKind::Fill(if rng.chance(2) { FillRule::NonZero } else { FillRule::EvenOdd })
             } else {
                 PathKind::Stroke(StrokeStyle { width: sp(rng.f(0.5, 4.)), ..Default::default() })
             };
-            let closed = matches!(kind, PathKind::Fill(_));
+            let paint = if rng.chance(3) {
+                linear_gradient(180., linear_color_stop(color(rng), 0.), linear_color_stop(color(rng), 1.))
+            } else {
+                color(rng).into()
+            };
             Primitive::Path(Path {
                 bounds: rect(x - 4., y - 4., 88., 68.),
                 clip: c,
-                path: Arc::new(PathData::new(vec![Contour { points, closed }], kind)),
-                paint: if rng.chance(3) {
-                    linear_gradient(
-                        180.,
-                        linear_color_stop(color(rng), 0.),
-                        linear_color_stop(color(rng), 1.),
-                    )
-                } else {
-                    color(rng).into()
-                },
+                path: Arc::new(PathData::new(
+                    vec![Contour { points, closed: matches!(kind, PathKind::Fill(_)) }],
+                    kind,
+                )),
+                paint,
             })
         }
         _ => {
-            let wavy = rng.chance(2);
-            let t = rng.pick(&[1., 1.5, 2.]);
+            let (wavy, t) = (rng.chance(2), rng.pick(&[1., 1.5, 2.]));
             Primitive::Underline(Underline {
                 bounds: rect(x, y, rng.f(5., 100.), if wavy { t * 3. } else { t }),
                 clip: c,
@@ -285,19 +270,15 @@ pub fn primitive(rng: &mut Rng, a: &Assets, w: f32, h: f32) -> Primitive {
     }
 }
 
-/// A scene of `n` random primitives.
 pub fn scene(rng: &mut Rng, a: &Assets, n: usize, w: f32, h: f32) -> Scene {
     let mut s = Scene::new();
     if rng.chance(2) {
         s.push_quad(plain_quad(rect(0., 0., w, h), rect(0., 0., w, h), hsla(0.6, 0.1, 0.1, 1.)));
     }
-    for _ in 0..n {
-        s.push(primitive(rng, a, w, h));
-    }
+    (0..n).for_each(|_| s.push(primitive(rng, a, w, h)));
     s
 }
 
-/// `s` with a few primitives changed: moved, replaced, removed or inserted.
 pub fn mutate(rng: &mut Rng, a: &Assets, s: &Scene, w: f32, h: f32) -> Scene {
     let mut out = s.clone();
     for _ in 0..rng.i(1, 5) {

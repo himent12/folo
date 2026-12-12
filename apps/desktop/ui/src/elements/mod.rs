@@ -27,18 +27,13 @@ use crate::{App, Bounds, LayoutId, Pixels, Size, Style, Window, point};
 
 /// Implements identity `IntoElement` (`type Element = Self`) for concrete or generic elements.
 macro_rules! impl_into_element {
-    ([$($gen:tt)+] $ty:ty) => {
-        impl<$($gen)+> crate::IntoElement for $ty {
+    ([$($gen:tt)*] $ty:ty) => {
+        impl<$($gen)*> crate::IntoElement for $ty {
             type Element = Self;
             fn into_element(self) -> Self::Element { self }
         }
     };
-    ($ty:ty) => {
-        impl crate::IntoElement for $ty {
-            type Element = Self;
-            fn into_element(self) -> Self::Element { self }
-        }
-    };
+    ($ty:ty) => { crate::elements::impl_into_element!([] $ty); };
 }
 pub(crate) use impl_into_element;
 
