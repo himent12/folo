@@ -319,18 +319,33 @@ mod tests {
     #[test]
     fn enums_defaults_objectives_and_non_finite_serde() {
         assert_eq!((OmniScale::default(), OmniTrainMode::default()), (OmniScale::N, OmniTrainMode::Joint));
-        for s in OmniScale::ALL {
-            assert_eq!(OmniScale::parse(s.as_str()), Some(s));
-            assert_eq!(serde_json::from_value::<OmniScale>(serde_json::to_value(s).unwrap()).unwrap(), s);
+        let scales =
+            [(OmniScale::Tiny, "tiny"), (OmniScale::N, "n"), (OmniScale::S, "s"), (OmniScale::M, "m")];
+        assert_eq!(scales.len(), OmniScale::ALL.len());
+        for (s, wire) in scales {
+            assert_eq!((s.as_str(), OmniScale::parse(wire)), (wire, Some(s)));
+            assert_eq!(serde_json::to_value(s).unwrap(), json!(wire));
+            assert_eq!(serde_json::from_value::<OmniScale>(json!(wire)).unwrap(), s);
         }
         assert_eq!(serde_json::from_value::<OmniScale>(json!("xl")).unwrap(), OmniScale::Unknown);
         assert_eq!(OmniScale::Unknown.as_str(), "unknown");
-        for m in OmniTrainMode::ALL {
-            assert_eq!(OmniTrainMode::parse(m.as_str()), Some(m));
-            assert_eq!(serde_json::from_value::<OmniTrainMode>(serde_json::to_value(m).unwrap()).unwrap(), m);
+        let modes = [
+            (OmniTrainMode::Joint, "joint"),
+            (OmniTrainMode::VisionOnly, "vision_only"),
+            (OmniTrainMode::WorldSelfSupervised, "world_self_supervised"),
+        ];
+        assert_eq!(modes.len(), OmniTrainMode::ALL.len());
+        for (m, wire) in modes {
+            assert_eq!((m.as_str(), OmniTrainMode::parse(wire)), (wire, Some(m)));
+            assert_eq!(serde_json::to_value(m).unwrap(), json!(wire));
+            assert_eq!(serde_json::from_value::<OmniTrainMode>(json!(wire)).unwrap(), m);
         }
         assert_eq!(serde_json::from_value::<OmniTrainMode>(json!("future")).unwrap(), OmniTrainMode::Unknown);
-        assert_eq!(OmniAxis::parse("x"), Some(OmniAxis::X));
+        for (ax, wire) in [(OmniAxis::X, "x"), (OmniAxis::Y, "y")] {
+            assert_eq!(OmniAxis::parse(wire), Some(ax));
+            assert_eq!(serde_json::to_value(ax).unwrap(), json!(wire));
+            assert_eq!(serde_json::from_value::<OmniAxis>(json!(wire)).unwrap(), ax);
+        }
         assert!(OmniAxis::parse("z").is_none() && serde_json::from_value::<OmniAxis>(json!("X")).is_err());
 
         assert_eq!(serde_json::from_str::<OmniTrainConfig>("{}").unwrap(), OmniTrainConfig::default());

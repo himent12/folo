@@ -222,10 +222,12 @@ fn get_range_to_streams_validates_headers_and_checks_stop() {
         (StreamedPart { written: total as u64, total: total as u64, etag: "\"v1\"".into() }, payload)
     );
 
-    for range in [0..4, 0..4, 0..6, 10..14] {
-        let err = client.get_range_to("/m/weights", range, None, &mut Vec::new(), || false).unwrap_err();
+    for (range, expect_empty) in [(0..4, true), (0..4, true), (0..6, false), (10..14, true)] {
+        let mut sink = Vec::new();
+        let err = client.get_range_to("/m/weights", range, None, &mut sink, || false).unwrap_err();
         assert!(
-            matches!(err, StreamError::Http(ref e) if e.status == Some(StatusCode::BAD_GATEWAY)),
+            sink.is_empty() == expect_empty
+                && matches!(err, StreamError::Http(ref e) if e.status == Some(StatusCode::BAD_GATEWAY)),
             "{err:?}"
         );
     }

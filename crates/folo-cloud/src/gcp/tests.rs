@@ -142,6 +142,7 @@ fn launch_state_guest_attrs_find_and_terminate_lifecycle() {
         .unwrap()
         .json();
     assert_eq!(body["machineType"], "zones/us-central1-a/machineTypes/g2-standard-4");
+    assert_eq!(body["labels"][LABEL_NAME], "folo-run-1-ab");
     assert_eq!(body["disks"][0]["initializeParams"]["sourceImage"], IMAGE_G2);
     assert!(body.get("guestAccelerators").is_none() && body.get("serviceAccounts").is_none());
     assert_eq!(
@@ -203,6 +204,27 @@ fn failure_mapping_secret_scrubbing_and_startup_script() {
         &[REFRESH, WORKER_TOKEN],
     );
     assert_eq!(gcp.launch(&v, &t4).unwrap_err().kind, ErrorKind::Unavailable);
+    let t4_body = f
+        .requests()
+        .into_iter()
+        .find(|r| r.method == "POST" && r.path.ends_with("/instances"))
+        .unwrap()
+        .json();
+    assert_eq!(
+        (
+            &t4_body["guestAccelerators"][0]["acceleratorType"],
+            &t4_body["guestAccelerators"][0]["acceleratorCount"],
+            &t4_body["labels"][LABEL_NAME]
+        ),
+        (&"zones/us-central1-a/acceleratorTypes/nvidia-tesla-t4".into(), &1.into(), &"folo-run-3-ef".into())
+    );
+    assert!(
+        t4_body["metadata"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|it| it["key"] == "folo-token" && it["value"] == WORKER_TOKEN)
+    );
     assert_error(
         &gcp.launch(&v, &test_spec("folo-run_2-cd", "nvidia-l4@standard", 50)).unwrap_err(),
         ErrorKind::Refused,

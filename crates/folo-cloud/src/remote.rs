@@ -322,15 +322,21 @@ mod tests {
     fn check_over_scheme(scheme: &str, answer: &'static [u8]) -> Error {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_s = done.clone();
         let server = std::thread::spawn(move || {
             use std::io::{Read, Write};
-            if let Ok((mut s, _)) = listener.accept() {
+            if let Ok((mut s, _)) = listener.accept()
+                && !done_s.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
                 let _ = s.read(&mut [0u8; 1024]);
                 let _ = s.write_all(answer);
             }
         });
         let e = Remote.check_with_ca(&values(&format!("{scheme}://{addr}"), TOKEN), None).unwrap_err();
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(addr);
         server.join().unwrap();
         e
     }

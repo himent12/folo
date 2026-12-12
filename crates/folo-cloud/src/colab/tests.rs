@@ -105,7 +105,18 @@ struct JupyterState {
     ready: AtomicBool,
     failed: AtomicBool,
     reject_ws_status: Option<u16>,
+    ws_rejected: std::sync::atomic::AtomicUsize,
     stop: AtomicBool,
+}
+
+impl JupyterFixture {
+    fn finish(mut self) {
+        self.state.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(t) = self.thread.take() {
+            t.join().unwrap();
+        }
+    }
 }
 
 impl Drop for JupyterFixture {
@@ -127,6 +138,7 @@ fn spawn_jupyter(reject_ws_status: Option<u16>) -> JupyterFixture {
         ready: AtomicBool::new(false),
         failed: AtomicBool::new(false),
         reject_ws_status,
+        ws_rejected: std::sync::atomic::AtomicUsize::new(0),
         stop: AtomicBool::new(false),
     });
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -170,6 +182,7 @@ fn spawn_jupyter(reject_ws_status: Option<u16>) -> JupyterFixture {
             assert!(got_proxy_hdr, "missing proxy token header on {method} {path}");
             if is_ws {
                 if let Some(code) = st.reject_ws_status {
+                    st.ws_rejected.fetch_add(1, Ordering::SeqCst);
                     let _ = stream.write_all(
                         format!(
                             "HTTP/1.1 {code} Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -365,6 +378,8 @@ fn launch_bootstraps_under_content_prioritizes_failure_marker_and_cleans_up() {
         "cleanup of Colab runtime folo-run-2-cd also failed",
         &[PROXY_TOKEN, WORKER_TOKEN],
     );
+    assert_eq!(jf2.state.ws_rejected.load(Ordering::SeqCst), 1);
+    jf2.finish();
 }
 
 #[test]

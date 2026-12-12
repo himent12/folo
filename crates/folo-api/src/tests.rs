@@ -63,6 +63,35 @@ fn unknown_enums_additive_fields_and_events() {
     assert!(
         fb.reason == "empty_split" && fb.message.contains("'shapes'") && fb.message.contains("training-set")
     );
+
+    // Additive wire compatibility: ModelEval explicit null provenance keys, LabelRun empty id omission, legacy Step.
+    let ev_val = serde_json::to_value(ModelEval {
+        pr: vec![],
+        confusion: vec![],
+        per_class: vec![],
+        images: 0,
+        best_f1_conf: None,
+        dataset_id: None,
+        dataset_name: None,
+        split: None,
+        split_fallback: None,
+        confusion_conf: None,
+        confusion_iou: None,
+    })
+    .unwrap();
+    for k in ["dataset_id", "dataset_name", "split", "split_fallback", "confusion_conf", "confusion_iou"] {
+        assert!(ev_val.as_object().unwrap().get(k).is_some_and(Value::is_null), "missing null `{k}`");
+    }
+    let lr: LabelRun = serde_json::from_str(
+        r#"{"agent":"claude","model":null,"effort":"medium","started":"2026-01-01T00:00:00Z","finished":null,"total":0,"done":0,"failed":0,"outcome":null,"error":null,"usage":{"calls":0,"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"cost_usd":null}}"#,
+    )
+    .unwrap();
+    assert!(lr.id.is_empty() && serde_json::to_value(&lr).unwrap().get("id").is_none());
+    let step: Step = serde_json::from_str(
+        r#"{"epoch":1,"step":2,"lr":0.01,"loss":{"box":0.5,"cls":0.3,"dfl":0.2,"total":1.0},"imgs_per_s":10.0,"eta_s":5.0}"#,
+    )
+    .unwrap();
+    assert_eq!((step.steps_per_epoch, step.epochs), (0, 0));
 }
 
 #[test]

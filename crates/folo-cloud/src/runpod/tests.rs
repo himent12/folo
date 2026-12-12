@@ -337,6 +337,28 @@ fn state_find_terminate_and_secret_scrubbing() {
     assert_eq!(f.requests()[2].path, format!("/v2/pods/p{KEY}"));
 
     let ekey = escaped(KEY);
+    // Catalog echoes escaped key in GPU display name (must be scrubbed) while GPU id carries KEY intact for launch.
+    let raw_gpu_id = format!("gpu-{KEY}");
+    let sec = format!(
+        r#"{{"gpus":[{{"id":"{raw_gpu_id}","name":"RTX {ekey}","manufacturer":"NVIDIA","memory":24,"secure":true,"community":false,"price":{{"secure":0.4}},"availability":"HIGH"}}]}}"#
+    );
+    let f = Fixture::serve_concurrent(move |r| {
+        if r.path.contains("cloud=SECURE") {
+            Answer::json(200, sec.clone())
+        } else if r.path.contains("cloud=COMMUNITY") {
+            Answer::json(200, EMPTY_GPUS)
+        } else {
+            Answer::json(201, r#"{"id":"pod-raw-gpu","status":"PROVISIONING"}"#)
+        }
+    });
+    let p = runpod(&f);
+    let offers = p.offers(&values()).unwrap();
+    assert_eq!(offers.len(), 1);
+    assert!(!offers[0].gpu.contains(KEY) && offers[0].id == format!("{raw_gpu_id}@secure"));
+    p.launch(&values(), &spec(&offers[0].id)).unwrap();
+    let launch_req = f.requests().into_iter().find(|r| r.method == "POST").unwrap();
+    assert_eq!(launch_req.json()["gpu"]["id"], raw_gpu_id);
+
     let f = Fixture::serve(vec![Answer::json(200, format!(r#"{{"id":"abc","status":"{ekey}"}}"#))]);
     assert_error(&runpod(&f).state(&values(), "abc").unwrap_err(), ErrorKind::Unavailable, "a status");
     let f = Fixture::serve(vec![
