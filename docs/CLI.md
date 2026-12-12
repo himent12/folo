@@ -544,6 +544,10 @@ folo world inspect ./runs/arena-world/weights/best-f16.folo
 | `omni bench --model PATH [--env ENV] [--episodes 4] [--horizon 8] [--stress SPEC]... [--counterfactual-pairs N] [--mpc-episodes 0] [--solver euler\|midpoint\|heun] [--denoise-steps K] [--conf 0.001] [--iou 0.7] [--device auto] [--out PATH] [--seed 0]` | Evaluates a `.folo` omni checkpoint across the deterministic 6-axis `folo-bench::omni` benchmark suite (clean detection, temporal stress recovery, anticipatory forecast, world fidelity + pixel/object ACS + reward/done, speed, and optional closed-loop MPC return). `--stress` accepts repeatable/comma-separated `name[:severity]` (`occlusion`, `noise`, `low_light`, `motion_blur` at severity `1..=5`, or `none`). Emits the structured `OmniEvalReport` JSON (`--json`) and optionally writes it atomically to `--out PATH`. |
 | `omni export --model PATH [--dtype f16\|f32] [--output PATH \| --info]` | Exports unfused `.folo` omni weights (EMA weights when present) in `f16` or `f32` atomically to `--output` (refusing to overwrite existing files with `output_exists`), or inspects `.folo` omni header metadata (`mode: "inspect"`, architecture, `OmniModelSummary`, precision, EMA presence, parameter count, and size) when `--info` is passed or `--output` is omitted. |
 
+For `--mode vision-only`, `--size` accepts a single side or `WIDTHxHEIGHT`. Each side must be a
+multiple of 32 in 32–1024. For example, `folo omni train --dataset ./frames --mode vision-only --size 512x288`
+uses a 16:9 canvas for both training and validation. The default is 64×64.
+
 ```sh
 folo omni synth --env arena --out ./arena-omni --episodes 32 --steps 32 --size 64
 folo omni train --dataset ./arena-omni --output ./runs/arena-omni --scale nano --mode joint --sota-v2 --adaptive-task-balance --best-metric joint-composite --tensor-cores --epochs 12 --val-every 1

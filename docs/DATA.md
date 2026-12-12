@@ -309,18 +309,28 @@ sector dispatch, and exact division-free `/ 255` and `/ 65280` integer arithmeti
 kernel on all 2^24 colours. Inside `DataLoader`, workers write straight into their disjoint planar batch slots, fusing
 warp (16-pixel unrolled on AVX2+FMA for `u8_images`) or letterbox, HSV, flips and planar `u8`/`f32` conversion in a
 single L1-resident row pass without allocating an intermediate warp output HWC buffer or a separate collator copy pass (when mixup triggers, it blends two
-materialised `imgsz x imgsz` interleaved images before running the fused HSV, flips and planar pass; every path stays
+materialised interleaved images at the requested dimensions before running the fused HSV, flips and planar pass; every path stays
 bit for bit identical, pinned by `tests/golden.rs`). With `augment: None` (validation) it only letterboxes straight into the planar slot and records
 the geometry.
 
 ## DataLoader and determinism
+
+- `DataLoader::new_rect(dataset, cfg, [width, height])` returns batches shaped `[N, 3, height, width]`.
+  Use `output_size()` for the nominal size. Each side must be at least 8 pixels. The loader reports the
+  longer side in `config().imgsz`. Unequal sides require `multi_scale = 0.0`. Equal sides use the same
+  sampling and transforms as `DataLoader::new`.
+- `TrainTransform::apply_dataset_rect` and `apply_rect` use the same width-first convention. Images keep
+  their aspect ratio. A 1280×720 source fits a 512×288 validation batch without padding. A square source
+  occupies the middle 288×288 pixels, with 112 columns of padding on each side. `ImageMeta::unmap_xyxy`
+  maps a prediction back to the original image. The RAM cache stores the fitted image before padding.
+  Estimate its footprint with `ram_cache_bytes_rect`.
 - `LoaderConfig { batch_size, imgsz, workers, shuffle, drop_last, seed, augment, epochs, prefetch_batches,
   u8_images, cache, multi_scale }`. `workers` defaults to the logical CPU count, at most 16. When `multi_scale` is in
   `(0.0, 0.5]`, each batch deterministically samples a square multiple-of-32 resolution in
   `[round_to_32(imgsz * (1 - multi_scale)), round_to_32(imgsz * (1 + multi_scale))]` (clamped `>= 64`), seeded by
   `(seed, epoch, batch_idx)`, and the batch buffer pool pre-reserves up to the maximum scale so variable-resolution
   batches reuse buffers without reallocations (`multi_scale == 0.0` is bit-identical to fixed `imgsz`).
-- `cache: CacheMode::Ram` (`folo train --cache ram`) keeps every image decoded and resized to long side `imgsz`
+- On square batches, `cache: CacheMode::Ram` (`folo train --cache ram`) keeps every image decoded and resized to long side `imgsz`
   (what `resize_long_side` makes of it; when `multi_scale > 0`, kept at full decoded resolution so every sampled
   batch resizes directly from the decoded image without double-resizing) in memory, filled the first time a worker
   loads it, so later epochs skip the decode and (at fixed `imgsz`) the resize (for 1080p JPEGs about 89% of a mosaic

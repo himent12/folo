@@ -270,13 +270,8 @@ impl OmniTrainer {
                 mcfg.latent_space, mcfg.latent_channels
             )));
         }
-        if mcfg.image_size[0] != mcfg.image_size[1] {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainer::new_vision requires square model image_size for DataLoader, got {:?}",
-                mcfg.image_size
-            )));
-        }
-        let imgsz = mcfg.image_size[0] as u32;
+        let size = [mcfg.image_size[0] as u32, mcfg.image_size[1] as u32];
+        let imgsz = size[0].max(size[1]);
         let train_classes = train_ds.class_names();
         validate_dataset_classes("training vision dataset", train_classes, &mcfg)?;
         if let Some(ref vds) = val_ds {
@@ -289,7 +284,7 @@ impl OmniTrainer {
             }
         }
         let cache = if cfg.cache_ram { CacheMode::Ram } else { CacheMode::None };
-        let loader = DataLoader::new(
+        let loader = DataLoader::new_rect(
             train_ds,
             LoaderConfig {
                 batch_size: cfg.batch_size,
@@ -304,6 +299,7 @@ impl OmniTrainer {
                 cache,
                 ..LoaderConfig::default()
             },
+            size,
         )?;
         let val_loader = val_ds
             .map(|vds| {
@@ -311,7 +307,7 @@ impl OmniTrainer {
                 vcfg.workers = cfg.loader_workers;
                 vcfg.seed = cfg.seed ^ 0xA11A;
                 vcfg.u8_images = !cfg.device.is_cpu();
-                DataLoader::new(vds, vcfg)
+                DataLoader::new_rect(vds, vcfg, size)
             })
             .transpose()?;
 

@@ -192,15 +192,15 @@ impl Drop for RawBatchBuf {
 pub(super) struct BatchAlloc {
     buf: RawBatchBuf,
     pool: Arc<BatchBufPool>,
-    imgsz: u32,
+    size: [u32; 2],
     slot_elems: usize,
     plane: usize,
 }
 
 impl BatchAlloc {
-    pub(super) fn new(len: usize, imgsz: u32, u8_images: bool, pool: Arc<BatchBufPool>) -> Self {
-        let s = imgsz as usize;
-        let plane = s.checked_mul(s).expect("imgsz overflow");
+    pub(super) fn new(len: usize, size: [u32; 2], u8_images: bool, pool: Arc<BatchBufPool>) -> Self {
+        let [w, h] = [size[0] as usize, size[1] as usize];
+        let plane = w.checked_mul(h).expect("image size overflow");
         let slot_elems = plane.checked_mul(3).expect("slot size overflow");
         let total_elems = len.checked_mul(slot_elems).expect("batch size overflow");
         let elem_bytes = if u8_images { size_of::<u8>() } else { size_of::<f32>() };
@@ -209,12 +209,12 @@ impl BatchAlloc {
             "batch buffer exceeds isize::MAX bytes"
         );
         let buf = RawBatchBuf::new(total_elems, u8_images, &pool);
-        BatchAlloc { buf, pool, imgsz, slot_elems, plane }
+        BatchAlloc { buf, pool, size, slot_elems, plane }
     }
 
     #[inline]
-    pub(super) fn imgsz(&self) -> u32 {
-        self.imgsz
+    pub(super) fn size(&self) -> [u32; 2] {
+        self.size
     }
 
     pub(super) fn into_vecs(mut self) -> (Vec<f32>, Vec<u8>) {
@@ -235,7 +235,7 @@ impl Drop for BatchAlloc {
 unsafe impl Send for BatchAlloc {}
 unsafe impl Sync for BatchAlloc {}
 
-/// Exclusive write handle to one image's planar `[3, s, s]` slice inside a shared [`BatchAlloc`].
+/// Exclusive write handle to one image's planar `[3, h, w]` slice inside a shared [`BatchAlloc`].
 pub(super) struct Slot {
     alloc: Arc<BatchAlloc>,
     slot_idx: usize,
@@ -247,8 +247,8 @@ impl Slot {
     }
 
     #[inline]
-    pub(super) fn imgsz(&self) -> u32 {
-        self.alloc.imgsz
+    pub(super) fn size(&self) -> [u32; 2] {
+        self.alloc.size
     }
 
     pub(super) fn into_alloc(self) -> Arc<BatchAlloc> {

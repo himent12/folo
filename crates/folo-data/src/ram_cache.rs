@@ -7,7 +7,7 @@
 //! for pixel and box for box, with or without the cache. Images are cached the first time a worker loads them
 //! (any order: the result does not depend on it); an image that cannot be read is not cached.
 
-use crate::augment::resize_long_side;
+use crate::augment::{fit_rect_dims, resize_fit_rect, resize_long_side};
 use crate::dataset::Dataset;
 use crate::error::{DataError, Result};
 use crate::image::Sample;
@@ -64,9 +64,16 @@ impl Drop for Reservation {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum CacheResize {
+    None,
+    LongSide(u32),
+    FitRect([u32; 2]),
+}
+
 /// Images decoded once (optionally resized to `imgsz`), by dataset index.
 pub(crate) struct RamCache {
-    imgsz: Option<u32>,
+    resize: CacheResize,
     slots: Vec<OnceLock<Entry>>,
     _reserved: Reservation,
 }
@@ -86,17 +93,34 @@ const ENTRY_OVERHEAD: u64 = (size_of::<OnceLock<Entry>>()
 /// Bytes a RAM cache of `ds` at `imgsz` holds: every image resized (its size from the dataset when known, else a
 /// full `imgsz x imgsz`), 3 bytes a pixel, plus its boxes and its entry.
 pub fn ram_cache_bytes(ds: &dyn Dataset, imgsz: u32) -> u64 {
-    ram_cache_bytes_inner(ds, Some(imgsz), imgsz)
+    ram_cache_bytes_inner(ds, CacheResize::LongSide(imgsz), [imgsz, imgsz])
 }
 
-fn ram_cache_bytes_inner(ds: &dyn Dataset, resize_to: Option<u32>, fallback_imgsz: u32) -> u64 {
+/// Bytes a RAM cache of `ds` fitted to rectangular `size = [width, height]` holds: every image fitted to `size`
+/// preserving aspect ratio (fallback `width x height` when unknown), 3 bytes a pixel, plus its boxes and entry.
+/// Returns `u64::MAX` for a zero dimension, which cannot form a cache.
+pub fn ram_cache_bytes_rect(ds: &dyn Dataset, size: [u32; 2]) -> u64 {
+    if size.contains(&0) {
+        return u64::MAX;
+    }
+    if size[0] == size[1] {
+        return ram_cache_bytes(ds, size[0]);
+    }
+    ram_cache_bytes_inner(ds, CacheResize::FitRect(size), size)
+}
+
+fn ram_cache_bytes_inner(ds: &dyn Dataset, resize: CacheResize, fallback: [u32; 2]) -> u64 {
     (0..ds.len())
         .map(|i| {
             let (w, h) =
-                ds.image_size(i).filter(|&(w, h)| w > 0 && h > 0).unwrap_or((fallback_imgsz, fallback_imgsz));
-            let (rw, rh) = match resize_to {
-                Some(sz) => resized(w, h, sz),
-                None => (w as u64, h as u64),
+                ds.image_size(i).filter(|&(w, h)| w > 0 && h > 0).unwrap_or((fallback[0], fallback[1]));
+            let (rw, rh) = match resize {
+                CacheResize::LongSide(sz) => resized(w, h, sz),
+                CacheResize::FitRect([ow, oh]) => {
+                    let (fw, fh) = fit_rect_dims(w, h, ow, oh);
+                    (fw as u64, fh as u64)
+                }
+                CacheResize::None => (w as u64, h as u64),
             };
             rw.saturating_mul(rh)
                 .saturating_mul(3)
@@ -292,7 +316,16 @@ impl RamCache {
     /// reserved, in [`RAM_CACHE_SHARE`] of the memory available to this process (an error saying how much it
     /// needs otherwise). Its size stays reserved until it is dropped.
     pub fn new(ds: &dyn Dataset, imgsz: u32) -> Result<Self> {
-        Self::new_inner(ds, Some(imgsz), imgsz)
+        Self::new_inner(ds, CacheResize::LongSide(imgsz), [imgsz, imgsz])
+    }
+
+    /// A cache for `ds` pre-resized to fit inside rectangular `size = [width, height]` (matching
+    /// `Letterbox::compute(..., default).resized` so batches stay bit-exact with [`CacheMode::None`]).
+    pub fn new_rect(ds: &dyn Dataset, size: [u32; 2]) -> Result<Self> {
+        if size[0] == size[1] {
+            return Self::new(ds, size[0]);
+        }
+        Self::new_inner(ds, CacheResize::FitRect(size), size)
     }
 
     /// A cache for `ds` storing original decoded images without pre-resizing (used when `multi_scale > 0.0` so
@@ -307,11 +340,11 @@ impl RamCache {
                     .into(),
             ));
         }
-        Self::new_inner(ds, None, fallback_imgsz)
+        Self::new_inner(ds, CacheResize::None, [fallback_imgsz, fallback_imgsz])
     }
 
-    fn new_inner(ds: &dyn Dataset, imgsz: Option<u32>, fallback_imgsz: u32) -> Result<Self> {
-        let need = ram_cache_bytes_inner(ds, imgsz, fallback_imgsz);
+    fn new_inner(ds: &dyn Dataset, resize: CacheResize, fallback: [u32; 2]) -> Result<Self> {
+        let need = ram_cache_bytes_inner(ds, resize, fallback);
         let free = available_memory();
         let reserved = Reservation::take(&RESERVED, need, free).map_err(|others| {
             let held = if others > 0 {
@@ -319,9 +352,10 @@ impl RamCache {
             } else {
                 String::new()
             };
-            let size_note = match imgsz {
-                Some(sz) => format!("at imgsz {sz}"),
-                None => "at full decoded resolution (multi-scale)".to_string(),
+            let size_note = match resize {
+                CacheResize::LongSide(sz) => format!("at imgsz {sz}"),
+                CacheResize::FitRect([ow, oh]) => format!("at size {ow}x{oh}"),
+                CacheResize::None => "at full decoded resolution (multi-scale)".to_string(),
             };
             DataError::Config(format!(
                 "--cache ram needs {} for {} images {size_note}, more than {:.0}% of the {} of memory available \
@@ -332,7 +366,7 @@ impl RamCache {
                 gib(free)
             ))
         })?;
-        Ok(RamCache { imgsz, slots: (0..ds.len()).map(|_| OnceLock::new()).collect(), _reserved: reserved })
+        Ok(RamCache { resize, slots: (0..ds.len()).map(|_| OnceLock::new()).collect(), _reserved: reserved })
     }
 
     /// Sample `i` resized, and its decoded size, shared from the cache (loaded with `load` and kept on first
@@ -351,9 +385,10 @@ impl RamCache {
                 let orig = [s.image.width, s.image.height];
                 // Kept for the whole run: exactly its size (a pooled buffer of a larger class would hold memory
                 // the cache's reservation does not count).
-                let mut kept = match self.imgsz {
-                    Some(sz) => resize_long_side(s, sz),
-                    None => s,
+                let mut kept = match self.resize {
+                    CacheResize::LongSide(sz) => resize_long_side(s, sz),
+                    CacheResize::FitRect([ow, oh]) => resize_fit_rect(s, ow, oh),
+                    CacheResize::None => s,
                 };
                 kept.image.data.shrink_to_fit();
                 Arc::new((kept, orig))

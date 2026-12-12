@@ -23,8 +23,18 @@ pub fn mosaic4(parts: [&Sample; 4], s: u32, rng: &mut Rng) -> Sample {
 /// the same warped pixels bit for bit and drawing the same numbers from `rng`, without painting the `2s x 2s` canvas:
 /// the warp reads the four tiles where they lie on it, and box filtering uses each box's original pre-clip tile area.
 pub fn mosaic_affine(parts: [&Sample; 4], s: u32, cfg: &AugmentConfig, rng: &mut Rng) -> Sample {
-    let (plane, boxes, orig_areas) = mosaic_plane(parts, s, rng);
-    random_affine_plane(&plane, &boxes, Some(&orig_areas), s, s, cfg, rng)
+    mosaic_affine_rect(parts, [s, s], cfg, rng)
+}
+
+/// Rectangular generalisation of [`mosaic_affine`] into `out = [out_w, out_h]` from a `2*out_w x 2*out_h` plane.
+pub(crate) fn mosaic_affine_rect(
+    parts: [&Sample; 4],
+    out: [u32; 2],
+    cfg: &AugmentConfig,
+    rng: &mut Rng,
+) -> Sample {
+    let (plane, boxes, orig_areas) = mosaic_plane_rect(parts, out, rng);
+    random_affine_plane(&plane, &boxes, Some(&orig_areas), out[0], out[1], cfg, rng)
 }
 
 /// [`mosaic4`] as its canvas's tiles on a grey plane (the canvas is [`Plane::render`]), its canvas-clamped boxes, and
@@ -35,16 +45,25 @@ pub(crate) fn mosaic_plane<'a>(
     s: u32,
     rng: &mut Rng,
 ) -> (Plane<'a>, Vec<BBox>, Vec<f32>) {
-    let cs = 2 * s as i64;
-    let xc = rng.uniform(s as f32 * 0.5, s as f32 * 1.5) as i64;
-    let yc = rng.uniform(s as f32 * 0.5, s as f32 * 1.5) as i64;
+    mosaic_plane_rect(parts, [s, s], rng)
+}
+
+/// Rectangular generalisation of [`mosaic_plane`] on a `2*out_w x 2*out_h` grey plane.
+pub(crate) fn mosaic_plane_rect<'a>(
+    parts: [&'a Sample; 4],
+    [out_w, out_h]: [u32; 2],
+    rng: &mut Rng,
+) -> (Plane<'a>, Vec<BBox>, Vec<f32>) {
+    let (cw, ch) = (2 * out_w as i64, 2 * out_h as i64);
+    let xc = rng.uniform(out_w as f32 * 0.5, out_w as f32 * 1.5) as i64;
+    let yc = rng.uniform(out_h as f32 * 0.5, out_h as f32 * 1.5) as i64;
     let mut tiles = PlaneTiles::new();
     let total_boxes: usize = parts.iter().map(|p| p.boxes.len()).sum();
     let (mut boxes, mut orig_areas) = (Vec::with_capacity(total_boxes), Vec::with_capacity(total_boxes));
     for (i, part) in parts.into_iter().enumerate() {
         let (w, h) = (part.image.width as i64, part.image.height as i64);
-        let (x1a, x2a) = if i % 2 == 0 { ((xc - w).max(0), xc) } else { (xc, (xc + w).min(cs)) };
-        let (y1a, y2a) = if i < 2 { ((yc - h).max(0), yc) } else { (yc, (yc + h).min(cs)) };
+        let (x1a, x2a) = if i % 2 == 0 { ((xc - w).max(0), xc) } else { (xc, (xc + w).min(cw)) };
+        let (y1a, y2a) = if i < 2 { ((yc - h).max(0), yc) } else { (yc, (yc + h).min(ch)) };
         if x2a <= x1a || y2a <= y1a {
             continue;
         }
@@ -65,12 +84,12 @@ pub(crate) fn mosaic_plane<'a>(
             if c[2] > c[0] && c[3] > c[1] {
                 let orig_area = (x2.clamp(0.0, img_w) - x1.clamp(0.0, img_w)).max(0.0)
                     * (y2.clamp(0.0, img_h) - y1.clamp(0.0, img_h)).max(0.0);
-                boxes.push(BBox::from_pixel_xyxy(b.class, c, cs as u32, cs as u32));
+                boxes.push(BBox::from_pixel_xyxy(b.class, c, cw as u32, ch as u32));
                 orig_areas.push(orig_area);
             }
         }
     }
-    (Plane { width: cs as u32, height: cs as u32, fill: [PAD_VALUE; 3], tiles }, boxes, orig_areas)
+    (Plane { width: cw as u32, height: ch as u32, fill: [PAD_VALUE; 3], tiles }, boxes, orig_areas)
 }
 
 /// Draws the 8-bit fixed-point blend weight `wa ∈ 0..=256` for [`mixup`] (shared with the fused planar path).

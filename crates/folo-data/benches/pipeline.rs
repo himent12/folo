@@ -3,6 +3,7 @@
 //! `cargo bench -p folo-data --bench pipeline [-- OPTIONS]`
 //!
 //! Options: `--images N` (default 256), `--data PATH [--split train|val|test]`, `--imgsz S` (default 640),
+//! `--height H` (benchmark loaders at width S and height H, skipping the square-only stage breakdown),
 //! `--workers A,B,..` (default `1,8,<cores>`), `--batches N`, `--rounds N` (default 3), `--no-stages`,
 //! `--no-val`, `--cache ram`, `--same-epoch`, and env `SCAN_CACHE=DIR`.
 
@@ -32,6 +33,7 @@ struct Args {
     data: Option<PathBuf>,
     split: Split,
     imgsz: u32,
+    height: Option<u32>,
     workers: Vec<usize>,
     batches: usize,
     rounds: usize,
@@ -54,6 +56,7 @@ impl Args {
             None => vec![1, 8.min(threads), threads],
         };
         workers.dedup();
+        let height = val("--height").map(|v| v.parse().expect("--height needs an integer"));
         Args {
             images: num("--images", 256),
             data: val("--data").map(PathBuf::from),
@@ -66,7 +69,8 @@ impl Args {
             workers,
             batches: num("--batches", usize::MAX),
             rounds: num("--rounds", 3).max(1),
-            stages: !flag("--no-stages"),
+            height,
+            stages: height.is_none() && !flag("--no-stages"),
             val: !flag("--no-val"),
             cache: if val("--cache") == Some("ram") { CacheMode::Ram } else { CacheMode::None },
             same_epoch: flag("--same-epoch"),
@@ -86,7 +90,11 @@ impl Args {
             "{header}\n\n| workers | img/s   | range           |\n|---------|---------|-----------------|"
         );
         for &workers in self.workers.iter().filter(|&&w| w > 0) {
-            let loader = DataLoader::new(ds.clone(), make_cfg(workers))?;
+            let cfg = make_cfg(workers);
+            let loader = match self.height {
+                Some(h) => DataLoader::new_rect(ds.clone(), cfg, [self.imgsz, h])?,
+                None => DataLoader::new(ds.clone(), cfg)?,
+            };
             epoch_rate(&loader, warm_epoch, warm_batches)?;
             let mut rates = (0..self.rounds)
                 .map(|r| epoch_rate(&loader, round_epoch(r), self.batches))
@@ -140,10 +148,11 @@ fn main() -> folo_data::Result<()> {
     let train = Arc::new(ds.split(args.split).clone());
     let n = train.len();
     println!(
-        "{}: {n} images ({} split), opened in {:.2}s; imgsz {s}\n",
+        "{}: {n} images ({} split), opened in {:.2}s; canvas {s}x{}\n",
         dir.display(),
         args.split,
-        t.elapsed().as_secs_f64()
+        t.elapsed().as_secs_f64(),
+        args.height.unwrap_or(s)
     );
 
     if args.stages {
