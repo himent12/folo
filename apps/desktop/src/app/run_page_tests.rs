@@ -96,6 +96,17 @@ fn run_history_on_completion_supersedes_held_and_failed_reads_and_draws_retry() 
 }
 
 #[test]
+fn memory_recovery_keeps_the_raw_diagnostic_available_on_demand() {
+    let mut h = AppHarness::open_at(960., 620.);
+    h.nav(Route::Run("run_e4f0".into()));
+    h.assert_keys(&["run-retry-cfg", "run-error-details"]);
+    h.activate_settle("run-error-details");
+    h.check(|t| t.run_error_details.as_deref() == Some("run_e4f0"));
+    h.activate_settle("run-error-details");
+    h.check(|t| t.run_error_details.is_none());
+}
+
+#[test]
 fn cloud_instance_link_opens_the_matching_settings_row() {
     let api = Arc::new(MockBackend::with_cloud_runs(4200, true).cloud_trouble());
     let mut h = AppHarness::open_api_keys(api, 960., 620., Mode::Dark);

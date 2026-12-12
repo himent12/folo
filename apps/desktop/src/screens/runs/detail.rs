@@ -293,7 +293,7 @@ impl FoloApp {
         let short = window.viewport_size().height < px(700.);
         let mut body = vstack(if short { 10. } else { 16. });
         if r.status == RunStatus::Failed {
-            body = body.child(self.failure_banner(&r, short, cx));
+            body = body.child(self.failure_banner(&r, short, window, cx));
         }
         if let Some(c) = r.cloud.clone() {
             body = body.child(self.cloud_run_panel(&r, &c, now, window, cx));
@@ -385,15 +385,30 @@ impl FoloApp {
         self.page_frame(&t, header, body, cx)
     }
 
-    fn failure_banner(&self, r: &Run, short: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn failure_banner(&self, r: &Run, short: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
-        let msg = r.error.clone().unwrap_or_else(|| "The run failed.".into());
+        let oom = is_gpu_oom(r.error_code.as_deref(), r.error.as_deref());
+        let expanded = self.run_error_details.as_deref() == Some(&r.id);
+        let details = (oom && r.error.is_some()).then(|| {
+            let id = r.id.clone();
+            self.ui_ctx(window, cx)
+                .sec(
+                    "run-error-details",
+                    if expanded { "Hide details" } else { "Technical details" },
+                    Some(if expanded { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" }),
+                    move |a, _, cx| {
+                        a.run_error_details = (!expanded).then(|| id.clone());
+                        cx.notify();
+                    },
+                )
+                .h(px(24.))
+        });
         let spot_hint = r.cloud.as_ref().and_then(|c| self.run_spot_recovery(r, c).failure_hint());
         let hint = if r.error_code.as_deref() == Some("not_supported") && r.config.amp {
             "This device cannot use mixed precision. New run from this config opens the settings with mixed precision turned off.".into()
         } else if let Some(h) = spot_hint {
             h
-        } else if is_gpu_oom(r.error_code.as_deref(), r.error.as_deref()) {
+        } else if oom {
             match crate::app::retry_batch(r.config.batch) {
                 Some(to) => format!("Batch {} exceeded GPU memory. Review a new run with batch {to} before starting, or choose a smaller image size or model.", r.config.batch),
                 None => "The smallest batch exceeded GPU memory. Choose a smaller image size or model in New run from this config.".into(),
@@ -412,16 +427,28 @@ impl FoloApp {
                 vstack(4.)
                     .grow_min0()
                     .child(
-                        text(ty::BASE, t.text_primary).med().child(failed_title(r.failed_epoch(), r.epochs)),
+                        hstack(8.)
+                            .justify_between()
+                            .child(
+                                text(ty::BASE, t.text_primary)
+                                    .med()
+                                    .child(failed_title(r.failed_epoch(), r.epochs)),
+                            )
+                            .children(details),
                     )
-                    .child(
-                        div()
-                            .font_family(crate::theme::MONO)
-                            .text_size(px(ty::SM.size))
-                            .text_color(t.danger_text)
-                            .child(msg),
-                    )
-                    .child(text(ty::SM, t.text_secondary).child(hint)),
+                    .when(oom, |d| d.child(text(ty::SM, t.text_secondary).child(hint.clone())))
+                    .when(!oom || expanded, |d| {
+                        d.when_some(r.error.as_ref(), |d, msg| {
+                            d.child(
+                                div()
+                                    .font_family(crate::theme::MONO)
+                                    .text_size(px(ty::SM.size))
+                                    .text_color(t.danger_text)
+                                    .child(msg.clone()),
+                            )
+                        })
+                    })
+                    .when(!oom, |d| d.child(text(ty::SM, t.text_secondary).child(hint))),
             )
             .into_any_element()
     }
