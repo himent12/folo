@@ -12,7 +12,9 @@ use folo_world::{SymlogTwoHot, WorldActionConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{MAX_ACTION_SIZE, OmniModelConfig};
-use crate::error::{OmniError, Result};
+use crate::error::{
+    OmniError, Result, check_ge1, check_mul_usize, check_range_usize, check_unit_open_hi_f32,
+};
 
 /// Maximum hidden MLP depth allowed in [`OmniActorCriticConfig`].
 pub const MAX_RL_LAYERS: usize = 8;
@@ -88,30 +90,6 @@ pub enum OmniCriticAgg {
     Mean,
 }
 
-const fn default_hidden_dim() -> usize {
-    DEFAULT_RL_HIDDEN_DIM
-}
-
-const fn default_num_layers() -> usize {
-    DEFAULT_RL_NUM_LAYERS
-}
-
-const fn default_num_critics() -> usize {
-    DEFAULT_RL_NUM_CRITICS
-}
-
-const fn default_unimix() -> f32 {
-    DEFAULT_RL_UNIMIX
-}
-
-const fn default_log_std_min() -> f32 {
-    DEFAULT_RL_LOG_STD_MIN
-}
-
-const fn default_log_std_max() -> f32 {
-    DEFAULT_RL_LOG_STD_MAX
-}
-
 /// Architecture and distribution configuration for [`super::OmniActorCritic`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -125,43 +103,32 @@ pub struct OmniActorCriticConfig {
     /// Action conditioning interface (`Discrete { num_actions }` or `Continuous { dim }`).
     pub action: WorldActionConfig,
     /// Hidden width of the LayerNorm + SiLU Actor and Critic MLPs (default `256`).
-    #[serde(default = "default_hidden_dim")]
     pub hidden_dim: usize,
     /// Number of LayerNorm + SiLU hidden MLP layers per network (`1..=8`, default `2`).
-    #[serde(default = "default_num_layers")]
     pub num_layers: usize,
     /// Number of independent distributional critics in the ensemble (`1..=16`, default `2`).
-    #[serde(default = "default_num_critics")]
     pub num_critics: usize,
     /// Ensemble value aggregation strategy (`Min` [default] or `Mean`).
-    #[serde(default)]
     pub critic_agg: OmniCriticAgg,
     /// DreamerV3 symlog two-hot distributional codec for every critic (default 255 bins, `±20.0`).
-    #[serde(default)]
     pub twohot: SymlogTwoHot,
     /// DreamerV3 uniform exploration floor in `[0.0, 1.0)` mixed into discrete softmax probabilities
     /// (`(1 - unimix) * softmax(logits) + unimix / A`, default `0.01`).
-    #[serde(default = "default_unimix")]
     pub unimix: f32,
     /// Lower clamp on continuous policy `log_std` (default `-5.0`).
-    #[serde(default = "default_log_std_min")]
     pub log_std_min: f32,
     /// Upper clamp on continuous policy `log_std` (default `2.0`).
-    #[serde(default = "default_log_std_max")]
     pub log_std_max: f32,
     /// Feature pooling mode extracted from [`crate::FoloOmniModel`]'s shared perception pyramid
     /// (default [`OmniRlFeatureMode::LegacyPool`] for v1 `.folo` compatibility).
-    #[serde(default)]
     pub feature_mode: OmniRlFeatureMode,
     /// Optional TD-MPC2 SimNorm simplex group count applied to the penultimate hidden representation
     /// of Actor and Critic MLPs (`0` = disabled for legacy compatibility; when `> 0`, must divide
     /// `hidden_dim` with simplex width `hidden_dim / simnorm_groups >= 2`).
-    #[serde(default)]
     pub simnorm_groups: usize,
     /// When `true` (discrete actions only), use an ensemble of distributional action-value
     /// `Q(s, a)` critics (`[B, A, num_bins]`) with exact discrete Expected-Q soft policy gradients
     /// instead of state-value `V(s)` critics (default `false` for v1 `.folo` compatibility).
-    #[serde(default)]
     pub use_q_critic: bool,
 }
 
@@ -368,38 +335,20 @@ impl OmniActorCriticConfig {
 
     /// Validate all architecture, action, SimNorm, Q-critic, and distributional hyperparameters.
     pub fn validate(&self) -> Result<()> {
-        if self.feature_dim == 0 {
-            return Err(OmniError::Invalid("OmniActorCriticConfig: feature_dim must be >= 1".into()));
-        }
-        if self.hidden_dim == 0 {
-            return Err(OmniError::Invalid("OmniActorCriticConfig: hidden_dim must be >= 1".into()));
-        }
-        if self.num_layers == 0 || self.num_layers > MAX_RL_LAYERS {
-            return Err(OmniError::Invalid(format!(
-                "OmniActorCriticConfig: num_layers must be in 1..={MAX_RL_LAYERS}, got {}",
-                self.num_layers
-            )));
-        }
-        if self.num_critics == 0 || self.num_critics > MAX_RL_CRITICS {
-            return Err(OmniError::Invalid(format!(
-                "OmniActorCriticConfig: num_critics must be in 1..={MAX_RL_CRITICS}, got {}",
-                self.num_critics
-            )));
-        }
+        const C: &str = "OmniActorCriticConfig";
+        check_ge1(C, "feature_dim", self.feature_dim)?;
+        check_ge1(C, "hidden_dim", self.hidden_dim)?;
+        check_range_usize(C, "num_layers", self.num_layers, 1, MAX_RL_LAYERS)?;
+        check_range_usize(C, "num_critics", self.num_critics, 1, MAX_RL_CRITICS)?;
         self.action.validate()?;
         if self.action.size() > MAX_ACTION_SIZE {
             return Err(OmniError::Invalid(format!(
-                "OmniActorCriticConfig: action size ({}) exceeds MAX_ACTION_SIZE ({MAX_ACTION_SIZE})",
+                "{C}: action size ({}) exceeds MAX_ACTION_SIZE ({MAX_ACTION_SIZE})",
                 self.action.size()
             )));
         }
         self.twohot.validate()?;
-        if !self.unimix.is_finite() || !(0.0..1.0).contains(&self.unimix) {
-            return Err(OmniError::Invalid(format!(
-                "OmniActorCriticConfig: unimix must be finite and in [0.0, 1.0), got {}",
-                self.unimix
-            )));
-        }
+        check_unit_open_hi_f32(C, "unimix", self.unimix)?;
         if !self.log_std_min.is_finite()
             || !self.log_std_max.is_finite()
             || self.log_std_min < -20.0
@@ -407,53 +356,33 @@ impl OmniActorCriticConfig {
             || self.log_std_min >= self.log_std_max
         {
             return Err(OmniError::Invalid(format!(
-                "OmniActorCriticConfig: log_std bounds [{}, {}] must be finite, within [-20, 10], with min < max",
+                "{C}: log_std bounds [{}, {}] must be finite, within [-20, 10], with min < max",
                 self.log_std_min, self.log_std_max
             )));
         }
-        if self.simnorm_groups > 0 {
-            if !self.hidden_dim.is_multiple_of(self.simnorm_groups) {
-                return Err(OmniError::Invalid(format!(
-                    "OmniActorCriticConfig: hidden_dim ({}) must be divisible by simnorm_groups ({})",
-                    self.hidden_dim, self.simnorm_groups
-                )));
-            }
-            let simplex_dim = self.hidden_dim / self.simnorm_groups;
-            if simplex_dim < 2 {
-                return Err(OmniError::Invalid(format!(
-                    "OmniActorCriticConfig: simnorm simplex width hidden_dim / simnorm_groups ({} / {} = {simplex_dim}) must be >= 2",
-                    self.hidden_dim, self.simnorm_groups
-                )));
-            }
+        if self.simnorm_groups > 0
+            && (!self.hidden_dim.is_multiple_of(self.simnorm_groups)
+                || self.hidden_dim / self.simnorm_groups < 2)
+        {
+            return Err(OmniError::Invalid(format!(
+                "{C}: hidden_dim ({}) must be divisible by simnorm_groups ({}) with simplex width >= 2",
+                self.hidden_dim, self.simnorm_groups
+            )));
         }
         if self.use_q_critic && !matches!(self.action, WorldActionConfig::Discrete { .. }) {
-            return Err(OmniError::Invalid(
-                "OmniActorCriticConfig: use_q_critic = true requires WorldActionConfig::Discrete".into(),
-            ));
+            return Err(OmniError::Invalid(format!(
+                "{C}: use_q_critic = true requires WorldActionConfig::Discrete"
+            )));
         }
 
         // Checked dimension products so corrupt headers cannot overflow allocation sizes.
-        let check_mul = |a: usize, b: usize, label: &str| -> Result<()> {
-            if a.checked_mul(b).is_none() {
-                return Err(OmniError::Invalid(format!(
-                    "OmniActorCriticConfig: {label} [{a}, {b}] overflows usize"
-                )));
-            }
-            Ok(())
-        };
-        check_mul(self.hidden_dim, self.feature_dim, "input linear weight")?;
-        check_mul(self.hidden_dim, self.hidden_dim, "hidden linear weight")?;
-        check_mul(self.action.size(), self.hidden_dim, "actor output weight")?;
-        check_mul(self.twohot.num_bins, self.hidden_dim, "critic output weight")?;
+        check_mul_usize(C, "input linear weight", self.hidden_dim, self.feature_dim)?;
+        check_mul_usize(C, "hidden linear weight", self.hidden_dim, self.hidden_dim)?;
+        check_mul_usize(C, "actor output weight", self.action.size(), self.hidden_dim)?;
+        check_mul_usize(C, "critic output weight", self.twohot.num_bins, self.hidden_dim)?;
         if self.use_q_critic {
-            let q_out = self.action.size().checked_mul(self.twohot.num_bins).ok_or_else(|| {
-                OmniError::Invalid(format!(
-                    "OmniActorCriticConfig: q_critic output dim {} * {} overflows usize",
-                    self.action.size(),
-                    self.twohot.num_bins
-                ))
-            })?;
-            check_mul(q_out, self.hidden_dim, "q_critic output weight")?;
+            let q_out = check_mul_usize(C, "q_critic output dim", self.action.size(), self.twohot.num_bins)?;
+            check_mul_usize(C, "q_critic output weight", q_out, self.hidden_dim)?;
         }
         Ok(())
     }

@@ -171,11 +171,7 @@ fn save_omni_checkpoint_with_extra(
     Ok(())
 }
 
-/// Inspect [`OmniWeightsMeta`], embedded [`OmniTrainConfig`], and optional latent `WorldVae`
-/// fingerprint/scale metadata without allocating model or optimizer tensors.
-pub(super) fn inspect_omni_checkpoint_vae_meta(
-    path: impl AsRef<Path>,
-) -> Result<(OmniWeightsMeta, OmniTrainConfig, Option<u64>, Option<f32>)> {
+fn open_omni_ckpt_header(path: impl AsRef<Path>) -> Result<(FoloFile, OmniWeightsMeta)> {
     let file = FoloFile::open(path)?;
     if file.task() != omni_task_kind() {
         return Err(OmniError::Invalid(format!(
@@ -188,6 +184,43 @@ pub(super) fn inspect_omni_checkpoint_vae_meta(
         .ok_or_else(|| OmniError::Invalid("omni checkpoint is missing CustomMetadata".into()))?;
     let meta: OmniWeightsMeta = cm.parse_config()?;
     meta.validate()?;
+    Ok((file, meta))
+}
+
+pub(super) fn validate_resume_vae_meta(
+    vae: &folo_world::WorldVae,
+    saved_fp: Option<u64>,
+    saved_scale: Option<f32>,
+) -> Result<()> {
+    let Some(saved_fp) = saved_fp else {
+        return Err(OmniError::Invalid(
+            "cannot resume_latent: checkpoint is missing folo.omni.vae_fingerprint metadata".into(),
+        ));
+    };
+    if let Some(scale) = saved_scale
+        && vae.config().latent_scale.to_bits() != scale.to_bits()
+    {
+        return Err(OmniError::Invalid(format!(
+            "cannot resume_latent: WorldVae latent_scale {} does not match checkpoint latent_scale {scale}",
+            vae.config().latent_scale
+        )));
+    }
+    if vae_fingerprint(vae)? != saved_fp {
+        return Err(OmniError::Invalid(
+            "cannot resume_latent: WorldVae config (including latent_scale) or weights do not match checkpoint"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Inspect [`OmniWeightsMeta`], embedded [`OmniTrainConfig`], and optional latent `WorldVae`
+/// fingerprint/scale metadata without allocating model or optimizer tensors.
+pub(super) fn inspect_omni_checkpoint_vae_meta(
+    path: impl AsRef<Path>,
+) -> Result<(OmniWeightsMeta, OmniTrainConfig, Option<u64>, Option<f32>)> {
+    let (file, meta) = open_omni_ckpt_header(path)?;
+    let cm = file.as_custom_metadata().expect("checked");
     let ckpt = file
         .checkpoint()
         .ok_or_else(|| OmniError::Invalid("omni file is weights-only (not a checkpoint)".into()))?;
@@ -241,18 +274,8 @@ pub fn resume_omni_checkpoint(
     optimizer: &mut dyn Optimizer,
     ema: Option<&mut dyn EmaState>,
 ) -> Result<OmniResumed> {
-    let file = FoloFile::open(path)?;
-    if file.task() != omni_task_kind() {
-        return Err(OmniError::Invalid(format!(
-            "expected omni checkpoint (folo.task = `{OMNI_TASK}`), found `{}`",
-            file.task()
-        )));
-    }
-    let cm = file
-        .as_custom_metadata()
-        .ok_or_else(|| OmniError::Invalid("omni checkpoint is missing CustomMetadata".into()))?;
-    let meta: OmniWeightsMeta = cm.parse_config()?;
-    meta.validate()?;
+    let (file, meta) = open_omni_ckpt_header(path)?;
+    let cm = file.as_custom_metadata().expect("checked");
     if !meta.model.same_architecture(model.config()) {
         return Err(OmniError::Invalid(format!(
             "checkpoint model config {:?} does not match target model config {:?}",
@@ -514,26 +537,7 @@ impl OmniTrainer {
         validate_resume_config_compat(&saved_cfg, &self.cfg)?;
 
         if let Some(ref vae) = self.vae {
-            let Some(saved_fp) = resumed.vae_fingerprint else {
-                return Err(OmniError::Invalid(
-                    "cannot resume_latent: checkpoint is missing folo.omni.vae_fingerprint metadata".into(),
-                ));
-            };
-            if let Some(saved_scale) = resumed.vae_latent_scale
-                && vae.config().latent_scale.to_bits() != saved_scale.to_bits()
-            {
-                return Err(OmniError::Invalid(format!(
-                    "cannot resume_latent: WorldVae latent_scale {} does not match checkpoint latent_scale {saved_scale}",
-                    vae.config().latent_scale
-                )));
-            }
-            let cur_fp = vae_fingerprint(vae)?;
-            if cur_fp != saved_fp {
-                return Err(OmniError::Invalid(
-                    "cannot resume_latent: WorldVae config (including latent_scale) or weights do not match checkpoint"
-                        .into(),
-                ));
-            }
+            validate_resume_vae_meta(vae, resumed.vae_fingerprint, resumed.vae_latent_scale)?;
         } else if resumed.vae_fingerprint.is_some() || resumed.vae_latent_scale.is_some() {
             return Err(OmniError::Invalid(
                 "checkpoint was trained in latent space with a WorldVae; use OmniTrainer::resume_latent"
@@ -626,23 +630,18 @@ impl OmniTrainer {
             self.best_step = resumed.best_step;
             self.best_hash = resumed.best_hash;
             if let Some(ref metrics) = resumed.metrics {
-                if self.best_from_val {
-                    self.best_val_psnr = metrics
-                        .get("best_val_psnr")
+                let read_f32 = |k: &str| {
+                    metrics
+                        .get(k)
                         .and_then(serde_json::Value::as_f64)
                         .map(|v| v as f32)
-                        .filter(|v| v.is_finite());
+                        .filter(|v| v.is_finite())
+                };
+                if self.best_from_val {
+                    self.best_val_psnr = read_f32("best_val_psnr");
                 }
-                self.best_val_det_loss = metrics
-                    .get("best_val_det_loss")
-                    .and_then(serde_json::Value::as_f64)
-                    .map(|v| v as f32)
-                    .filter(|v| v.is_finite());
-                self.best_val_map50 = metrics
-                    .get("best_val_map50")
-                    .and_then(serde_json::Value::as_f64)
-                    .map(|v| v as f32)
-                    .filter(|v| v.is_finite());
+                self.best_val_det_loss = read_f32("best_val_det_loss");
+                self.best_val_map50 = read_f32("best_val_map50");
             } else if self.best_from_val
                 && let Some(fit) = self.best.fitness
                 && fit.is_finite()
@@ -678,20 +677,16 @@ impl OmniTrainer {
             || self.best_val_map50.is_some())
         .then(|| {
             let mut m = serde_json::Map::new();
-            if let Some(p) = self.best_val_psnr
-                && p.is_finite()
-            {
-                m.insert("best_val_psnr".into(), serde_json::json!(f64::from(p)));
-            }
-            if let Some(dl) = self.best_val_det_loss
-                && dl.is_finite()
-            {
-                m.insert("best_val_det_loss".into(), serde_json::json!(f64::from(dl)));
-            }
-            if let Some(m50) = self.best_val_map50
-                && m50.is_finite()
-            {
-                m.insert("best_val_map50".into(), serde_json::json!(f64::from(m50)));
+            for (k, val) in [
+                ("best_val_psnr", self.best_val_psnr),
+                ("best_val_det_loss", self.best_val_det_loss),
+                ("best_val_map50", self.best_val_map50),
+            ] {
+                if let Some(v) = val
+                    && v.is_finite()
+                {
+                    m.insert(k.into(), serde_json::json!(f64::from(v)));
+                }
             }
             serde_json::Value::Object(m)
         });

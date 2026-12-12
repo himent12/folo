@@ -1,129 +1,119 @@
 //! Integration test suite for `folo-omni` engines (`OmniRolloutEngine`, `TemporalDetectEngine`,
-//! `BatchedOmniRolloutEngine`) and Object-Aware GPU MPC planner (`ObjectAwareBranchScorer`,
-//! `OmniPlanner`).
+//! `BatchedOmniRolloutEngine`, `OmniReflexRunner`), `OmniNeck` algebraic optimizations, ODE
+//! hoisting, and Object-Aware GPU MPC planner (`ObjectAwareBranchScorer`, `OmniPlanner`).
+
+#[path = "../common/mod.rs"]
+pub mod common;
 
 mod batched;
-mod fast_inference_mpc_cfg;
-mod fast_inference_review_regressions;
+mod fast_inference_mpc;
 mod neck_algebra_parity;
-mod ode_hoist_parity;
 mod planner;
 mod rollout_and_temporal;
-mod sampler_calibration;
-mod speed_parity;
-mod speed_review_fixes;
+mod sampler_and_hoist;
+mod speed_and_temporal_plans;
 
-use std::sync::{Mutex, MutexGuard};
+pub use common::{
+    assert_bits_eq, assert_close, gpu, gpu_plan_lock, make_test_image, make_tiny_latent_model,
+    make_tiny_model, max_abs_diff, perturb_zero_inits, to_cpu_f32,
+};
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
-use folo_data::Image;
 use folo_nn::Module;
-use folo_world::{WorldActionConfig, WorldVae, WorldVaeConfig};
+use folo_vision::nms::Detection;
+use folo_world::SymlogTwoHot;
 
-use folo_omni::{FoloOmniModel, LatentOmniModel, OmniModelConfig, OmniScale};
+use folo_omni::{FoloOmniModel, OmniActorCritic, OmniActorCriticConfig};
 
-/// Serialize GPU tests that assert exact `ForwardPlans` replay counts against the process-global
-/// `GpuContext` plan store (`MAX_PLANS = 8`, single active recorder).
-pub fn gpu_plan_lock() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+pub fn gpu_supports_f16(dev: Device) -> bool {
+    folo_gpu::context_for(dev).is_some_and(|ctx| ctx.caps().shader_f16)
 }
 
-pub fn gpu() -> Option<Device> {
-    let ctx = match folo_gpu::GpuContext::shared() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("note: skipping GPU test, no adapter: {e}");
-            return None;
+pub fn assert_all_finite(t: &Tensor, label: &str) {
+    let vals = to_cpu_f32(t);
+    assert!(!vals.is_empty() && vals.iter().all(|v| v.is_finite()), "{label}: empty or non-finite");
+}
+
+pub fn max_and_mean_abs_diff(got: &Tensor, want: &Tensor) -> (f32, f32) {
+    assert_eq!(got.dims(), want.dims(), "shape mismatch: {:?} vs {:?}", got.dims(), want.dims());
+    let (g, w) = (to_cpu_f32(got), to_cpu_f32(want));
+    let mut max_d = 0.0f32;
+    let mut sum_d = 0.0f64;
+    for (&a, &b) in g.iter().zip(&w) {
+        let d = (a - b).abs();
+        if d > max_d {
+            max_d = d;
         }
-    };
-    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-        eprintln!("note: skipping GPU test on software adapter {}", ctx.summary().name);
-        return None;
+        sum_d += d as f64;
     }
-    folo_gpu::init().ok()
+    (max_d, (sum_d / g.len().max(1) as f64) as f32)
 }
 
-pub fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
-    assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
-    let g = got.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-    let w = want.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-    for (i, (&a, &b)) in g.iter().zip(&w).enumerate() {
+pub fn assert_max_abs(got: &Tensor, want: &Tensor, tol: f32, label: &str) {
+    let (diff, _) = max_and_mean_abs_diff(got, want);
+    assert!(diff < tol, "{label}: max_abs_diff {diff:.6e} >= {tol:.6e}");
+}
+
+pub fn tensor_max_abs(a: &Tensor, b: &Tensor) -> f32 {
+    max_abs_diff(&to_cpu_f32(a), &to_cpu_f32(b))
+}
+
+pub fn clone_eval_on(base: &FoloOmniModel, dev: Device, dt: DType) -> FoloOmniModel {
+    let mut m = base.clone_weights().unwrap();
+    if dt != DType::F32 {
+        m.to_dtype(dt).unwrap();
+    }
+    if !dev.is_cpu() {
+        m.to_device(dev).unwrap();
+    }
+    m.eval();
+    m
+}
+
+pub fn boost_cls_bias(model: &FoloOmniModel, val: f32) {
+    let _ng = no_grad();
+    for (name, p) in model.named_parameters() {
+        if name.contains("detect_head.cls.") && name.ends_with(".out.bias") {
+            folo_nn::init::constant_(&p, val).unwrap();
+        }
+    }
+}
+
+pub fn make_perturbed_actor_critic(model: &FoloOmniModel, seed: u64, bias_val: f32) -> OmniActorCritic {
+    let ac_cfg = OmniActorCriticConfig::for_model(model.config())
+        .with_hidden_dim(24)
+        .with_num_layers(1)
+        .with_num_critics(2)
+        .with_twohot(SymlogTwoHot::new(21, 10.0).unwrap());
+    let ac = OmniActorCritic::new(ac_cfg, &mut Rng::seed(seed)).unwrap();
+    {
+        let _ng = no_grad();
+        for nt in ac.critics.named_tensors() {
+            if nt.name.ends_with(".out.bias") {
+                let mut b = vec![0.0f32; nt.tensor.numel()];
+                *b.last_mut().unwrap() = bias_val;
+                nt.tensor.copy_from(&Tensor::from_vec(b, nt.tensor.dims()).unwrap()).unwrap();
+            }
+        }
+    }
+    ac.eval();
+    ac
+}
+
+pub fn assert_dets_close(got: &[Detection], want: &[Detection], score_tol: f32, box_tol: f32, label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}: count mismatch ({} vs {})", got.len(), want.len());
+    for (i, (a, b)) in got.iter().zip(want).enumerate() {
+        assert_eq!(a.class, b.class, "{label}[{i}]: class mismatch");
+        assert!((a.score - b.score).abs() <= score_tol, "{label}[{i}]: score {} vs {}", a.score, b.score);
         assert!(
-            (a - b).abs() <= atol + rtol * b.abs(),
-            "{label}[{i}]: got {a}, want {b} (atol {atol}, rtol {rtol})"
+            (a.bbox.x1 - b.bbox.x1).abs() <= box_tol
+                && (a.bbox.y1 - b.bbox.y1).abs() <= box_tol
+                && (a.bbox.x2 - b.bbox.x2).abs() <= box_tol
+                && (a.bbox.y2 - b.bbox.y2).abs() <= box_tol,
+            "{label}[{i}]: bbox {:?} vs {:?}",
+            a.bbox,
+            b.bbox
         );
     }
-}
-
-pub fn perturb_zero_inits(model: &FoloOmniModel, rng: &mut Rng) {
-    let _g = no_grad();
-    for (name, p) in model.named_parameters() {
-        if name.contains("spatial_proj.")
-            || name.contains("cond_fc2.")
-            || name.contains("out_conv.")
-            || name.contains("film.proj.")
-            || name.contains("fuse_out.")
-            || name.ends_with(".gamma")
-        {
-            p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.15, rng)).unwrap();
-        }
-    }
-}
-
-pub fn make_test_image(w: u32, h: u32, phase: u8) -> Image {
-    let mut data = Vec::with_capacity((w * h * 3) as usize);
-    for y in 0..h {
-        for x in 0..w {
-            data.push(((x * 7 + phase as u32 * 19) & 0xFF) as u8);
-            data.push(((y * 11 + phase as u32 * 31) & 0xFF) as u8);
-            data.push((((x + y) * 5 + phase as u32 * 13) & 0xFF) as u8);
-        }
-    }
-    Image { width: w, height: h, data }
-}
-
-pub fn make_tiny_model(
-    action: WorldActionConfig,
-    context_len: usize,
-    memory_channels: usize,
-    o2o_head: bool,
-    seed: u64,
-) -> FoloOmniModel {
-    let mut rng = Rng::seed(seed);
-    let cfg = OmniModelConfig::new(OmniScale::TinyTest, [32, 32], 3, context_len, action)
-        .with_class_names(vec!["actor".into(), "target".into(), "hazard".into()])
-        .with_memory_channels(memory_channels)
-        .with_reward_done(true)
-        .with_object_prior(true)
-        .with_predictive_fusion(true)
-        .with_o2o_head(o2o_head);
-    let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-    perturb_zero_inits(&model, &mut rng);
-    model.eval();
-    model
-}
-
-pub fn make_tiny_latent_model(seed: u64) -> LatentOmniModel {
-    let mut rng = Rng::seed(seed);
-    let vae_cfg = WorldVaeConfig::new(4, 4).with_base_channels(8);
-    let vae = WorldVae::new(vae_cfg, &mut rng).unwrap();
-    let cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [128, 128],
-        3,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_class_names(vec!["actor".into(), "target".into(), "hazard".into()])
-    .with_latent(4, 4)
-    .with_memory_channels(8)
-    .with_reward_done(true)
-    .with_object_prior(true);
-    let omni = FoloOmniModel::new(cfg, &mut rng).unwrap();
-    perturb_zero_inits(&omni, &mut rng);
-    let latent = LatentOmniModel::new(omni, vae).unwrap();
-    latent.eval();
-    latent
 }

@@ -220,17 +220,21 @@ impl FoloOmniModel {
         Ok([px_h, px_w])
     }
 
+    fn encode_neck_raw(&self, image_neg1_to_1: &Tensor) -> Result<([usize; 2], OmniNeckFeatures)> {
+        let pixel_hw = self.check_vision_input(image_neg1_to_1)?;
+        let x = ops::match_dtype(image_neg1_to_1, self.weight_dtype())?;
+        let pyr = self.encoder.forward_neck_inputs_opt(&x, false)?;
+        let neck = self.neck.forward_from_inputs(&pyr)?;
+        Ok((pixel_hw, neck))
+    }
+
     pub(crate) fn forward_vision_inner(
         &self,
         image_neg1_to_1: &Tensor,
         prior: Option<&FuturePyramid>,
         eval_mode: bool,
     ) -> Result<(HeadOutputV2, OmniNeckFeatures, [Tensor; 3])> {
-        let pixel_hw = self.check_vision_input(image_neg1_to_1)?;
-        let x = ops::match_dtype(image_neg1_to_1, self.weight_dtype())?;
-        let pyr = self.encoder.forward_neck_inputs_opt(&x, false)?;
-        let neck = self.neck.forward_from_inputs(&pyr)?;
-        drop(pyr);
+        let (pixel_hw, neck) = self.encode_neck_raw(image_neg1_to_1)?;
         let neck = match (prior, &self.predictive_gate) {
             (Some(p), Some(gate)) => gate.forward(&neck, p)?,
             _ => neck,
@@ -257,11 +261,7 @@ impl FoloOmniModel {
         image_neg1_to_1: &Tensor,
         prior: &FuturePyramid,
     ) -> Result<(HeadOutputV2, OmniNeckFeatures)> {
-        let pixel_hw = self.check_vision_input(image_neg1_to_1)?;
-        let x = ops::match_dtype(image_neg1_to_1, self.weight_dtype())?;
-        let pyr = self.encoder.forward_neck_inputs_opt(&x, false)?;
-        let neck_raw = self.neck.forward_from_inputs(&pyr)?;
-        drop(pyr);
+        let (pixel_hw, neck_raw) = self.encode_neck_raw(image_neg1_to_1)?;
         let neck_fused = match &self.predictive_gate {
             Some(gate) => gate.forward(&neck_raw, prior)?,
             None => neck_raw.clone(),
@@ -489,6 +489,28 @@ impl FoloOmniModel {
         )
     }
 
+    fn eval_object_prior(
+        &self,
+        context: &Tensor,
+        cached_ctx: Option<&OmniPerceptionContext>,
+        want_grounding: bool,
+    ) -> Result<(Option<Tensor>, Option<Tensor>, Option<(Tensor, Tensor)>)> {
+        let Some(injector) = &self.object_prior else {
+            return Ok((None, None, None));
+        };
+        let owned;
+        let ctx = match cached_ctx {
+            Some(c) => c,
+            None => {
+                owned = self.extract_perception_context(context)?;
+                &owned
+            }
+        };
+        let (sp, cd) = injector.forward(ctx)?;
+        let grounding = want_grounding.then(|| (ctx.s3.clone(), ctx.delta_n3.clone()));
+        Ok((Some(sp), Some(cd), grounding))
+    }
+
     /// Internal velocity-field evaluation with fine-grained [`OmniVelocityOpts`] (allowing callers
     /// that discard reward/done outputs to skip [`OmniRewardDoneHead`]).
     #[allow(clippy::too_many_arguments)]
@@ -503,23 +525,8 @@ impl FoloOmniModel {
         cached_ctx: Option<&OmniPerceptionContext>,
         opts: OmniVelocityOpts,
     ) -> Result<OmniVelocityOutput> {
-        let owned_ctx;
-        let (prior_spatial, prior_cond, obj_grounding) = match &self.object_prior {
-            Some(injector) => {
-                let ctx = match cached_ctx {
-                    Some(c) => c,
-                    None => {
-                        owned_ctx = self.extract_perception_context(context)?;
-                        &owned_ctx
-                    }
-                };
-                let (sp, cd) = injector.forward(ctx)?;
-                let grounding = opts.compute_reward_done.then_some((&ctx.s3, &ctx.delta_n3));
-                (Some(sp), Some(cd), grounding)
-            }
-            None => (None, None, None),
-        };
-
+        let (prior_spatial, prior_cond, grounding) =
+            self.eval_object_prior(context, cached_ctx, opts.compute_reward_done)?;
         let dyn_out = self.dynamics.forward_opts(
             x_t,
             context,
@@ -529,16 +536,13 @@ impl FoloOmniModel {
             memory,
             prior_spatial.as_ref(),
             prior_cond.as_ref(),
-            obj_grounding,
+            grounding.as_ref().map(|(s, d)| (s, d)),
             opts.compute_reward_done,
         )?;
-
-        let future_pyramid = if opts.emit_future {
-            Some(self.future_adapter.forward(&dyn_out.d3, &dyn_out.cond_eff)?)
-        } else {
-            None
-        };
-
+        let future_pyramid = opts
+            .emit_future
+            .then(|| self.future_adapter.forward(&dyn_out.d3, &dyn_out.cond_eff))
+            .transpose()?;
         Ok(OmniVelocityOutput {
             velocity: dyn_out.velocity,
             reward: dyn_out.reward,
@@ -574,22 +578,7 @@ impl FoloOmniModel {
             )));
         }
 
-        let owned_ctx;
-        let (prior_spatial, prior_cond) = match &self.object_prior {
-            Some(injector) => {
-                let ctx = match cached_ctx {
-                    Some(c) => c,
-                    None => {
-                        owned_ctx = self.extract_perception_context(context)?;
-                        &owned_ctx
-                    }
-                };
-                let (sp, cd) = injector.forward(ctx)?;
-                (Some(sp), Some(cd))
-            }
-            None => (None, None),
-        };
-
+        let (prior_spatial, prior_cond, _) = self.eval_object_prior(context, cached_ctx, false)?;
         let enc = self.dynamics.forward_encoder_mid(
             x_t,
             context,
@@ -625,26 +614,21 @@ impl FoloOmniModel {
             let dev = x_t.device();
             let idx_cpu = Tensor::from_slice(subset_idx, [k])?;
             let idx_dev = if dev.is_cpu() { idx_cpu } else { idx_cpu.to_device(dev)? };
-            let d3_sub = enc.d3.index_select(0, &idx_dev)?;
-            let cond_sub = enc.cond_eff.index_select(0, &idx_dev)?;
-            let mut skips_sub = Vec::with_capacity(enc.skips.len());
-            for sk in enc.skips {
-                skips_sub.push(sk.index_select(0, &idx_dev)?);
-            }
-            let x_t_sub = x_t.index_select(0, &idx_dev)?;
-            let c_last_sub = c_last_full.index_select(0, &idx_dev)?;
-            let t_sub = t.index_select(0, &idx_dev)?;
-            let tau_sub = tau.index_select(0, &idx_dev)?;
+            let skips_sub = enc
+                .skips
+                .into_iter()
+                .map(|sk| sk.index_select(0, &idx_dev))
+                .collect::<folo_core::Result<Vec<_>>>()?;
             self.dynamics
                 .decode_velocity(
-                    &d3_sub,
-                    &cond_sub,
+                    &enc.d3.index_select(0, &idx_dev)?,
+                    &enc.cond_eff.index_select(0, &idx_dev)?,
                     skips_sub,
                     None,
-                    &x_t_sub,
-                    &c_last_sub,
-                    &t_sub,
-                    &tau_sub,
+                    &x_t.index_select(0, &idx_dev)?,
+                    &c_last_full.index_select(0, &idx_dev)?,
+                    &t.index_select(0, &idx_dev)?,
+                    &tau.index_select(0, &idx_dev)?,
                     None,
                     false,
                 )?
@@ -668,22 +652,7 @@ impl FoloOmniModel {
         memory: Option<&Tensor>,
         cached_ctx: Option<&OmniPerceptionContext>,
     ) -> Result<FuturePyramid> {
-        let owned_ctx;
-        let (prior_spatial, prior_cond) = match &self.object_prior {
-            Some(injector) => {
-                let ctx = match cached_ctx {
-                    Some(c) => c,
-                    None => {
-                        owned_ctx = self.extract_perception_context(context)?;
-                        &owned_ctx
-                    }
-                };
-                let (sp, cd) = injector.forward(ctx)?;
-                (Some(sp), Some(cd))
-            }
-            None => (None, None),
-        };
-
+        let (prior_spatial, prior_cond, _) = self.eval_object_prior(context, cached_ctx, false)?;
         let (d3, cond_eff) = self.dynamics.forward_bottleneck(
             x_t,
             context,

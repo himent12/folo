@@ -1,65 +1,75 @@
 //! Integration tests for `folo_omni::objective` and `folo_omni::train`:
-//! - `objective_grad`: Object-Aware flow `grad_check` + object/background ratio, JEPA & temporal
-//!   occlusion gradient checks, pseudo-saliency & corruption determinism, empty-GT zero-NaN safety.
-//! - `convergence`: deterministic CPU Joint convergence, temporal occlusion recovery, `VisionOnly`
-//!   convergence on synthetic shapes, `WorldSelfSupervised` on unboxed world episodes, weight transfer.
-//! - `resume_and_gpu`: bit-exact CPU checkpoint resume (`AdamW` & `MuSgd`, BPTT + memory +
-//!   Self-Forcing + Diffusion Forcing) and GPU F16 AMP `GradScaler` smoke test.
-//! - `vision_transfer`: pretrained `folo-vision` v1/v2 warm-start transfer (BN & WS-QARep folding,
-//!   EMA preference, GroupNorm preservation, incomplete/corrupt rejection, broadcast-view rollback).
-//! - `rare_class_oversample`: `rare_class_oversample` config validation, strided gap-frame exclusion,
-//!   `Split::Train` scoping, `run_steps` + `grad_accum_steps` parity, and bit-exact resume.
-//! - `best_and_val_det` & `best_resume_and_val_edges`: `into_best_model()` peak-epoch restoration
-//!   (`run_dir = Some`/`None`, crash-recovery staging promotion, stale/corrupt/standalone resume
-//!   guards, `run_steps` fallback) and `Joint`-mode `val_det_loss` validation (sparse labels,
-//!   all-background episodes, rectangular O2O, non-finite rollout isolation).
-//! - `fast_train_parity`: split-neck `forward_p3_only` parity, subset-decoded temporal prior &
-//!   clean-row `target_neck` reuse parity, ROI + rayon object weight map parity, zero-clone batched
-//!   validation parity, BPTT live `prev_n3` & multi-step Self-Forcing resume, and GPU fused
-//!   detection loss + deferred `grad_accum_steps` parity.
+//! - `objective_and_losses`: flow/JEPA/Laplacian/straight-flow/perceptual/temporal gradient checks,
+//!   zero-`x1` leakage, `prior_grad_scale`, corruption, weight maps, and config validation.
+//! - `trainer_core`: Joint / VisionOnly / WorldSelfSupervised / `sota_v2` convergence, temporal
+//!   occlusion recovery, bit-exact CPU resume (`AdamW`, `MuSgd`, co-training, adaptive balance),
+//!   rectangular VisionOnly + aux co-training, `freeze_encoder_epochs`, and GPU F16 AMP smoke.
+//! - `best_and_val`: `into_best_model()` peak restoration, crash-recovery staging promotion,
+//!   standalone/corrupt/rev-2 resume guards, `val_det_loss` / `val_map50` / `JointComposite`, and
+//!   non-finite rollout / partial-NaN / sidecar rejection.
+//! - `fast_parity_and_rare`: split-neck, ROI weight map, clean-row reuse, zero-clone validation,
+//!   BPTT/SF resume, GPU fused det + deferred `grad_accum`, and `rare_class_oversample`.
+//! - `latent_and_transfer`: latent-space `OmniTrainer` (Joint, WorldSelfSupervised, `flip_lr`,
+//!   VAE fingerprint, sidecar, rare-class, aux vision) and `transfer_from_world_or_vision`
+//!   (`omni`, `FlowWorldModel`, `FoloModel` v1, `FoloV2Model` v2, atomic rollback, coverage warning).
 
-mod accuracy_math_and_fast_sota;
-mod accuracy_upgrades;
-mod best_and_val_det;
-mod best_resume_and_val_edges;
-mod convergence;
-mod fast_train_parity;
-mod latent_trainer;
-mod objective_grad;
-mod perceptual_and_fp_cal;
-mod r1_review_regressions;
-mod rare_class_oversample;
-mod rect_vision;
-mod resume_and_gpu;
-mod vision_transfer;
+#[path = "../common/mod.rs"]
+pub mod common;
 
+mod best_and_val;
+mod causal_and_perceptual;
+mod co_train_and_rect;
+mod fast_parity_and_rare;
+mod latent_and_transfer;
+mod objective_and_losses;
+mod trainer_core;
+
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use folo_data::world::{WorldDataset, WorldSynthConfig, open_world, write_world_synth};
-use folo_omni::{OmniModelConfig, OmniScale};
+use folo_api::OmniTrainMode;
+use folo_core::rng::Rng;
+use folo_core::{Device, Tensor, no_grad};
+use folo_data::synthetic::{SyntheticConfig, write_yolo};
+use folo_data::world::{
+    ActionSpace, DoneFlag, EpisodeTransitions, FrameBox, WorldBoxSidecar, WorldDataset, WorldSynthConfig,
+    open_world, write_world_synth,
+};
+use folo_data::{BBox, Dataset, Image, ImageFormat, Sample, Split, open};
+use folo_nn::Module;
+use folo_omni::{FoloOmniModel, OmniModelConfig, OmniScale, OmniTrainConfig};
 use folo_test_support::TestDir;
-use folo_world::WorldActionConfig;
+use folo_world::{WorldActionConfig, WorldVae, WorldVaeConfig};
 
-/// Build a compact 32×32 `TinyTest` [`OmniModelConfig`] matching `arena` (4 classes, 9 actions).
-pub fn tiny_arena_model_cfg(context_len: usize, memory_channels: usize) -> OmniModelConfig {
-    let classes: Vec<String> = folo_data::world::env_entity_classes("arena")
-        .expect("arena classes")
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        classes.len(),
-        context_len,
-        WorldActionConfig::Discrete { num_actions: 9 },
-    )
-    .with_class_names(classes)
-    .with_memory_channels(memory_channels)
+pub use common::{make_arena_world_ds, tiny_arena_model_cfg};
+
+pub fn perturb_zero_inits(model: &FoloOmniModel, seed: u64) {
+    common::perturb_zero_inits(model, &mut Rng::seed(seed));
 }
 
-/// Generate a deterministic tiny `arena` 32×32 world dataset inside `dir` and open its train split.
-pub fn make_arena_world_ds(
+pub fn make_arena_train_val_ds(
+    dir: &TestDir,
+    episodes: usize,
+    max_steps: u32,
+    seed: u64,
+) -> (Arc<dyn WorldDataset>, Arc<dyn WorldDataset>) {
+    let synth_cfg = WorldSynthConfig {
+        environment: "arena".into(),
+        episodes,
+        val_fraction: 0.5,
+        resolution: [32, 32],
+        max_steps,
+        seed,
+        include_boxes: true,
+        ..WorldSynthConfig::default()
+    };
+    write_world_synth(&synth_cfg, dir.path()).expect("write synthetic arena train+val dataset");
+    let loaded = open_world(dir.path()).expect("open synthetic arena train+val dataset");
+    assert!(!loaded.train.is_empty() && !loaded.val.is_empty());
+    (Arc::new(loaded.train), Arc::new(loaded.val))
+}
+
+pub fn make_arena_128_ds(
     dir: &TestDir,
     episodes: usize,
     max_steps: u32,
@@ -70,13 +80,319 @@ pub fn make_arena_world_ds(
         environment: "arena".into(),
         episodes,
         val_fraction: 0.0,
-        resolution: [32, 32],
+        resolution: [128, 128],
         max_steps,
         seed,
         include_boxes,
         ..WorldSynthConfig::default()
     };
-    write_world_synth(&synth_cfg, dir.path()).expect("write synthetic arena dataset");
-    let loaded = open_world(dir.path()).expect("open synthetic arena dataset");
-    Arc::new(loaded.train)
+    write_world_synth(&synth_cfg, dir.path()).expect("write synthetic 128x128 arena dataset");
+    Arc::new(open_world(dir.path()).expect("open synthetic 128x128 arena dataset").train)
+}
+
+pub fn tiny_d4_vae(seed: u64) -> WorldVae {
+    let vcfg = WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4);
+    WorldVae::new(vcfg, &mut Rng::seed(seed)).expect("tiny d4 WorldVae")
+}
+
+pub fn tiny_latent_arena_cfg() -> OmniModelConfig {
+    let classes = common::arena_classes();
+    OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [128, 128],
+        classes.len(),
+        2,
+        WorldActionConfig::Discrete { num_actions: 9 },
+    )
+    .with_class_names(classes)
+    .with_latent(4, 4)
+    .with_reward_done(true)
+}
+
+pub fn make_tiny_vision_ds(
+    dir: &TestDir,
+    images: usize,
+    imgsz: u32,
+    seed: u64,
+) -> (Arc<dyn Dataset>, Arc<dyn Dataset>, OmniModelConfig) {
+    let synth_cfg = SyntheticConfig { images, imgsz, seed, ..Default::default() };
+    write_yolo(&synth_cfg, dir.path(), ImageFormat::Png).unwrap();
+    let loaded = open(dir.path()).unwrap();
+    let train_ds: Arc<dyn Dataset> = Arc::new(loaded.split(Split::Train).clone());
+    let val_ds: Arc<dyn Dataset> = Arc::new(loaded.split(Split::Val).clone());
+    let mcfg = OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [imgsz as usize, imgsz as usize],
+        loaded.classes.len(),
+        2,
+        WorldActionConfig::Discrete { num_actions: 4 },
+    )
+    .with_class_names(loaded.classes.clone());
+    (train_ds, val_ds, mcfg)
+}
+
+pub fn joint_cfg(epochs: u32, batch_size: usize, seed: u64) -> OmniTrainConfig {
+    OmniTrainConfig {
+        mode: OmniTrainMode::Joint,
+        epochs,
+        batch_size,
+        lr0: 1e-3,
+        weight_decay: 0.0,
+        warmup_epochs: 0.0,
+        use_ema: false,
+        self_forcing_prob: 0.0,
+        terminal_oversample: 1,
+        val_every: 0,
+        seed,
+        device: Device::Cpu,
+        ..OmniTrainConfig::default()
+    }
+}
+
+pub fn vision_cfg(epochs: u32, batch_size: usize, seed: u64) -> OmniTrainConfig {
+    OmniTrainConfig {
+        mode: OmniTrainMode::VisionOnly,
+        epochs,
+        batch_size,
+        lr0: 1e-3,
+        weight_decay: 0.0,
+        warmup_epochs: 0.0,
+        use_ema: false,
+        val_every: 0,
+        seed,
+        device: Device::Cpu,
+        ..OmniTrainConfig::default()
+    }
+}
+
+pub fn freeze_model(model: &FoloOmniModel) {
+    for p in model.parameters() {
+        p.set_requires_grad(false);
+    }
+}
+
+pub fn snapshot_param_bits(m: &FoloOmniModel) -> Vec<(String, Vec<u32>)> {
+    m.named_parameters()
+        .into_iter()
+        .map(|(n, p)| (n, p.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect()))
+        .collect()
+}
+
+pub fn tensor_bits_map(m: &dyn Module) -> BTreeMap<String, Vec<u32>> {
+    m.named_tensors()
+        .into_iter()
+        .map(|nt| {
+            let v = nt.tensor.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+            (nt.name, v.into_iter().map(f32::to_bits).collect())
+        })
+        .collect()
+}
+
+pub fn assert_models_bit_identical(a: &FoloOmniModel, b: &FoloOmniModel, label: &str) {
+    let ta = a.named_tensors();
+    let tb = b.named_tensors();
+    assert_eq!(ta.len(), tb.len(), "{label}: tensor count mismatch");
+    for (na, nb) in ta.iter().zip(&tb) {
+        assert_eq!(na.name, nb.name, "{label}: tensor name mismatch");
+        common::assert_bits_eq(&na.tensor, &nb.tensor, &format!("{label}/{}", na.name));
+    }
+}
+
+pub fn models_differ(a: &FoloOmniModel, b: &FoloOmniModel) -> bool {
+    a.named_tensors().iter().zip(b.named_tensors()).any(|(na, nb)| {
+        let va = common::to_cpu_f32(&na.tensor);
+        let vb = common::to_cpu_f32(&nb.tensor);
+        va.iter().zip(&vb).any(|(x, y)| x.to_bits() != y.to_bits())
+    })
+}
+
+pub fn corrupt_tensor_nan(model: &FoloOmniModel, pred: impl Fn(&str) -> bool) {
+    let _ng = no_grad();
+    let w = model.named_tensors().into_iter().find(|nt| pred(&nt.name)).expect("matching tensor").tensor;
+    let nan_t = Tensor::full_with(w.dims(), f64::NAN, w.dtype(), w.device()).unwrap();
+    w.copy_from(&nan_t).unwrap();
+}
+
+pub fn find_param(model: &FoloOmniModel, name: &str) -> Tensor {
+    model
+        .named_parameters()
+        .into_iter()
+        .find(|(n, _)| n == name)
+        .unwrap_or_else(|| panic!("missing param `{name}`"))
+        .1
+}
+
+/// Configurable wrapper over any `WorldDataset` for overriding episode IDs, box sidecar, or action space.
+pub struct WrapWorldDs {
+    pub inner: Arc<dyn WorldDataset>,
+    pub episode_ids: Option<Vec<String>>,
+    pub sidecar: Option<WorldBoxSidecar>,
+    pub action_space_override: Option<ActionSpace>,
+}
+
+impl WorldDataset for WrapWorldDs {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+    fn split(&self) -> Split {
+        self.inner.split()
+    }
+    fn action_space(&self) -> &ActionSpace {
+        self.action_space_override.as_ref().unwrap_or_else(|| self.inner.action_space())
+    }
+    fn fps(&self) -> f32 {
+        self.inner.fps()
+    }
+    fn resolution(&self) -> [u32; 2] {
+        self.inner.resolution()
+    }
+    fn has_rewards(&self) -> bool {
+        self.inner.has_rewards()
+    }
+    fn has_dones(&self) -> bool {
+        self.inner.has_dones()
+    }
+    fn episode_len(&self, ep: usize) -> usize {
+        self.inner.episode_len(ep)
+    }
+    fn episode_id(&self, ep: usize) -> &str {
+        self.episode_ids.as_ref().map_or_else(|| self.inner.episode_id(ep), |ids| ids[ep].as_str())
+    }
+    fn episode_resolution(&self, ep: usize) -> [u32; 2] {
+        self.inner.episode_resolution(ep)
+    }
+    fn get_frame(&self, ep: usize, frame: usize) -> folo_data::Result<Image> {
+        self.inner.get_frame(ep, frame)
+    }
+    fn get_raw_rgb24(&self, ep: usize, frame: usize) -> Option<&[u8]> {
+        self.inner.get_raw_rgb24(ep, frame)
+    }
+    fn get_transitions(&self, ep: usize) -> folo_data::Result<EpisodeTransitions> {
+        self.inner.get_transitions(ep)
+    }
+    fn get_meta_json(&self, ep: usize) -> folo_data::Result<Option<String>> {
+        self.inner.get_meta_json(ep)
+    }
+    fn load_boxes(&self) -> folo_data::Result<Option<WorldBoxSidecar>> {
+        if let Some(ref sc) = self.sidecar { Ok(Some(sc.clone())) } else { self.inner.load_boxes() }
+    }
+}
+
+/// Wrapper over any `Dataset` overriding `class_names()`.
+pub struct RenamedVisionDs {
+    pub inner: Arc<dyn Dataset>,
+    pub classes: Vec<String>,
+}
+
+impl Dataset for RenamedVisionDs {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+    fn get(&self, index: usize) -> folo_data::Result<Sample> {
+        self.inner.get(index)
+    }
+    fn boxes(&self, index: usize) -> &[BBox] {
+        self.inner.boxes(index)
+    }
+    fn class_names(&self) -> &[String] {
+        &self.classes
+    }
+    fn split(&self) -> Split {
+        self.inner.split()
+    }
+}
+
+/// Synthetic in-memory `WorldDataset` with controllable per-(episode, frame) boxes and optional terminal flag.
+pub struct ImbalancedWorldDs {
+    pub split: Split,
+    pub episodes: Vec<(String, usize)>,
+    pub sidecar: WorldBoxSidecar,
+    pub action_space: ActionSpace,
+    pub terminate_ep0: bool,
+}
+
+impl ImbalancedWorldDs {
+    pub fn new(
+        split: Split,
+        num_episodes: usize,
+        ep_len: usize,
+        classes: Vec<String>,
+        terminate_ep0: bool,
+        boxes_fn: impl Fn(usize, usize) -> Vec<FrameBox>,
+    ) -> Self {
+        let mut episodes = Vec::with_capacity(num_episodes);
+        let mut ep_map = BTreeMap::new();
+        for ep in 0..num_episodes {
+            let id = format!("ep_{ep:03}");
+            let frames: Vec<Vec<FrameBox>> = (0..ep_len).map(|fi| boxes_fn(ep, fi)).collect();
+            episodes.push((id.clone(), ep_len));
+            ep_map.insert(id, frames);
+        }
+        Self {
+            split,
+            episodes,
+            sidecar: WorldBoxSidecar { classes, episodes: ep_map },
+            action_space: ActionSpace::Discrete { names: (0..4).map(|i| format!("act_{i}")).collect() },
+            terminate_ep0,
+        }
+    }
+}
+
+impl WorldDataset for ImbalancedWorldDs {
+    fn split(&self) -> Split {
+        self.split
+    }
+    fn len(&self) -> usize {
+        self.episodes.len()
+    }
+    fn episode_id(&self, ep: usize) -> &str {
+        &self.episodes[ep].0
+    }
+    fn episode_len(&self, ep: usize) -> usize {
+        self.episodes[ep].1
+    }
+    fn resolution(&self) -> [u32; 2] {
+        [32, 32]
+    }
+    fn fps(&self) -> f32 {
+        4.0
+    }
+    fn episode_resolution(&self, _ep: usize) -> [u32; 2] {
+        [32, 32]
+    }
+    fn action_space(&self) -> &ActionSpace {
+        &self.action_space
+    }
+    fn has_rewards(&self) -> bool {
+        false
+    }
+    fn has_dones(&self) -> bool {
+        self.terminate_ep0
+    }
+    fn get_frame(&self, ep: usize, frame: usize) -> folo_data::Result<Image> {
+        let v = ((ep * 17 + frame * 31) % 251) as u8;
+        Image::from_raw(32, 32, vec![v; 32 * 32 * 3])
+    }
+    fn get_transitions(&self, ep: usize) -> folo_data::Result<EpisodeTransitions> {
+        let steps = self.episodes[ep].1.saturating_sub(1);
+        let mut dones = vec![DoneFlag::Running; steps];
+        if self.terminate_ep0
+            && ep == 0
+            && let Some(last) = dones.last_mut()
+        {
+            *last = DoneFlag::Terminated;
+        }
+        Ok(EpisodeTransitions {
+            actions_discrete: vec![0u32; steps],
+            actions_continuous: Vec::new(),
+            rewards: None,
+            dones: Some(dones),
+        })
+    }
+    fn get_meta_json(&self, _ep: usize) -> folo_data::Result<Option<String>> {
+        Ok(None)
+    }
+    fn load_boxes(&self) -> folo_data::Result<Option<WorldBoxSidecar>> {
+        Ok(Some(self.sidecar.clone()))
+    }
 }

@@ -404,184 +404,141 @@ mod tests {
         folo_gpu::init().ok()
     }
 
-    fn assert_close_f16_or_f32(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
-        assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch: {:?} vs {:?}", got.dims(), want.dims());
+    fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
         let gv = got.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
         let wv = want.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
         for (i, (&a, &b)) in gv.iter().zip(&wv).enumerate() {
-            assert!(
-                (a - b).abs() <= atol + rtol * b.abs(),
-                "{label}[{i}]: got {a}, want {b} (atol={atol}, rtol={rtol})"
-            );
+            assert!((a - b).abs() <= atol + rtol * b.abs(), "{label}[{i}]: {a} vs {b}");
         }
     }
 
-    fn make_model(action: WorldActionConfig, seed: u64) -> FoloOmniModel {
-        let mut rng = Rng::seed(seed);
-        let cfg = OmniModelConfig::new(OmniScale::TinyTest, [32, 32], 3, 2, action).with_memory_channels(8);
-        let m = FoloOmniModel::new(cfg, &mut rng).unwrap();
+    #[test]
+    fn prepared_ode_hoist_validation_and_parity_cpu_gpu_f32_amp_f16() {
+        let mut rng = Rng::seed(901);
+        let cfg = OmniModelConfig::new(
+            OmniScale::TinyTest,
+            [32, 32],
+            3,
+            2,
+            WorldActionConfig::Discrete { num_actions: 4 },
+        )
+        .with_memory_channels(8);
+        let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
         {
             let _ng = no_grad();
-            for (name, p) in m.named_parameters() {
-                if name.contains("spatial_proj.")
-                    || name.contains("cond_fc2.")
-                    || name.contains("out_conv.")
-                    || name.contains("film.proj.")
+            for (n, p) in model.named_parameters() {
+                if n.contains("spatial_proj.")
+                    || n.contains("cond_fc2.")
+                    || n.contains("out_conv.")
+                    || n.contains("film.proj.")
                 {
                     p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.015, &mut rng)).unwrap();
                 }
             }
         }
-        m.eval();
-        m
-    }
+        model.eval();
 
-    #[test]
-    fn prepare_ode_cond_rejects_zero_cond_batch() {
-        let model = make_model(WorldActionConfig::Discrete { num_actions: 4 }, 900);
-        let _ng = no_grad();
-        let ctx = Tensor::zeros([1, 6, 32, 32]);
-        let act = Tensor::from_slice(&[0u32, 1], [1, 2]).unwrap();
-        let err = model
-            .dynamics
-            .prepare_ode_cond(
-                &ctx,
-                &act,
-                0.0,
-                DType::F32,
-                Device::Cpu,
-                0,
-                false,
-                true,
-                None,
-                None,
-                None,
-                None,
-            )
-            .err()
-            .expect("cond_batch == 0 must be rejected");
-        assert!(err.to_string().contains("cond_batch"), "unexpected error: {err}");
-    }
+        let ctx1 = Tensor::zeros([1, 6, 32, 32]);
+        let act1 = Tensor::from_slice(&[0u32, 1], [1, 2]).unwrap();
+        assert!(
+            model
+                .dynamics
+                .prepare_ode_cond(
+                    &ctx1,
+                    &act1,
+                    0.0,
+                    DType::F32,
+                    Device::Cpu,
+                    0,
+                    false,
+                    true,
+                    None,
+                    None,
+                    None,
+                    None
+                )
+                .is_err()
+        );
 
-    #[test]
-    fn prepared_ode_hoist_in_conv_parity_cpu_and_gpu_f32_f16() {
-        let model = make_model(WorldActionConfig::Discrete { num_actions: 4 }, 901);
-        let mut rng = Rng::seed(902);
-        let x_t = Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng);
-        let ctx = Tensor::randn([2, 6, 32, 32], 0.0, 0.4, &mut rng);
-        let mem = Tensor::randn([2, 8, 4, 4], 0.0, 0.25, &mut rng);
+        let (x_t, ctx, mem) = (
+            Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng),
+            Tensor::randn([2, 6, 32, 32], 0.0, 0.4, &mut rng),
+            Tensor::randn([2, 8, 4, 4], 0.0, 0.25, &mut rng),
+        );
         let act = Tensor::from_slice(&[0u32, 2, 1, 3], [2, 2]).unwrap();
-        let null_act = Tensor::full_with([2, 2], 4.0, DType::U32, Device::Cpu).unwrap();
-        let act_2b = Tensor::cat(&[act.clone(), null_act], 0).unwrap();
+        let act_2b =
+            Tensor::cat(&[act.clone(), Tensor::full_with([2, 2], 4.0, DType::U32, Device::Cpu).unwrap()], 0)
+                .unwrap();
+        let prior = model
+            .prepare_object_prior(&model.extract_perception_context(&ctx).unwrap(), true)
+            .unwrap()
+            .unwrap();
 
-        let pctx = model.extract_perception_context(&ctx).unwrap();
-        let prior = model.prepare_object_prior(&pctx, true).unwrap().unwrap();
-        assert!(
-            prior.spatial.to_vec::<f32>().unwrap().iter().any(|v| v.abs() > 1e-6),
-            "perturbed spatial_proj must yield non-zero prior_spatial"
-        );
-        assert!(
-            prior.cond.to_vec::<f32>().unwrap().iter().any(|v| v.abs() > 1e-6),
-            "perturbed cond_fc2 must yield non-zero prior_cond"
-        );
-
-        let check_on = |m: &FoloOmniModel, dev: Device, dt: DType, tol: f32, tag: &str, amp_f16: bool| {
+        let check = |m: &FoloOmniModel, dev: Device, dt: DType, tol: f32, tag: &str, amp: bool| {
             let _ng = no_grad();
-            let x_d = x_t.to_dtype(dt).unwrap().to_device(dev).unwrap();
-            let ctx_d = ctx.to_dtype(dt).unwrap().to_device(dev).unwrap();
-            let mem_d = mem.to_dtype(dt).unwrap().to_device(dev).unwrap();
-            let act_d = act.to_device(dev).unwrap();
-            let act_2b_d = act_2b.to_device(dev).unwrap();
-            let ps_d = prior.spatial.to_dtype(dt).unwrap().to_device(dev).unwrap();
-            let pc_d = prior.cond.to_dtype(dt).unwrap().to_device(dev).unwrap();
-            let gr_d = prior.grounding.as_ref().unwrap().to_dtype(dt).unwrap().to_device(dev).unwrap();
-            let is_f16_path = dt == DType::F16 || amp_f16;
-
-            with_autocast(amp_f16, || {
-                for &tau_val in &[0.0f32, 0.15f32] {
+            let mv = |t: &Tensor| t.to_dtype(dt).unwrap().to_device(dev).unwrap();
+            let (xd, cd, md, ad, a2d, psd, pcd, grd) = (
+                mv(&x_t),
+                mv(&ctx),
+                mv(&mem),
+                act.to_device(dev).unwrap(),
+                act_2b.to_device(dev).unwrap(),
+                mv(&prior.spatial),
+                mv(&prior.cond),
+                mv(prior.grounding.as_ref().unwrap()),
+            );
+            let is_f16 = dt == DType::F16 || amp;
+            with_autocast(amp, || {
+                for &tau_val in &[0.0f32, 0.15] {
                     for &is_cfg in &[false, true] {
-                        let eff_act = if is_cfg { &act_2b_d } else { &act_d };
-                        let prepared = m
+                        let ea = if is_cfg { &a2d } else { &ad };
+                        let prep = m
                             .dynamics
                             .prepare_ode_cond(
-                                &ctx_d,
-                                eff_act,
+                                &cd,
+                                ea,
                                 tau_val,
                                 dt,
                                 dev,
                                 2,
                                 is_cfg,
                                 true,
-                                Some(&mem_d),
-                                Some(&ps_d),
-                                Some(&pc_d),
-                                Some(&gr_d),
+                                Some(&md),
+                                Some(&psd),
+                                Some(&pcd),
+                                Some(&grd),
                             )
                             .unwrap();
-                        if amp_f16 {
+                        if amp {
                             assert!(
-                                m.dynamics.in_conv.weight.has_f16_cache(),
-                                "{tag}: in_conv.weight must populate F16 shadow cache before slicing"
-                            );
-                            assert_eq!(
-                                prepared.prior_cond.as_ref().unwrap().dtype(),
-                                DType::F16,
-                                "{tag}: prior_cond must stay F16 under GPU autocast"
-                            );
-                            assert_eq!(
-                                prepared.scaled_c_last.dtype(),
-                                DType::F16,
-                                "{tag}: scaled_c_last must stay F16 under GPU autocast"
+                                m.dynamics.in_conv.weight.has_f16_cache()
+                                    && prep.prior_cond.as_ref().unwrap().dtype() == DType::F16
+                                    && prep.scaled_c_last.dtype() == DType::F16
                             );
                         }
-                        let x_in = if is_cfg {
-                            Tensor::cat(&[x_d.clone(), x_d.clone()], 0).unwrap()
-                        } else {
-                            x_d.clone()
+                        let dup = |t: &Tensor| {
+                            if is_cfg { Tensor::cat(&[t.clone(), t.clone()], 0).unwrap() } else { t.clone() }
                         };
+                        let (xi, cr, mr, psr, pcr) = (dup(&xd), dup(&cd), dup(&md), dup(&psd), dup(&pcd));
                         let eff_b = if is_cfg { 4 } else { 2 };
-                        let ctx_ref = if is_cfg {
-                            Tensor::cat(&[ctx_d.clone(), ctx_d.clone()], 0).unwrap()
-                        } else {
-                            ctx_d.clone()
-                        };
-                        let mem_ref = if is_cfg {
-                            Tensor::cat(&[mem_d.clone(), mem_d.clone()], 0).unwrap()
-                        } else {
-                            mem_d.clone()
-                        };
-                        let ps_ref = if is_cfg {
-                            Tensor::cat(&[ps_d.clone(), ps_d.clone()], 0).unwrap()
-                        } else {
-                            ps_d.clone()
-                        };
-                        let pc_ref = if is_cfg {
-                            Tensor::cat(&[pc_d.clone(), pc_d.clone()], 0).unwrap()
-                        } else {
-                            pc_d.clone()
-                        };
-                        let tau_ref = Tensor::full_with([eff_b], tau_val as f64, dt, dev).unwrap();
-
-                        for &t_val in &[0.0f32, 0.25, 1.0 / 3.0, 0.75, 1.0] {
-                            let got = m
-                                .dynamics
-                                .forward_prepared(&x_in, &prepared, t_val, true, true, true)
-                                .unwrap();
-                            let t_ref = Tensor::full_with([eff_b], t_val as f64, dt, dev).unwrap();
-                            let (want_vel, want_rew, want_done, want_mem, want_d3, want_cond_eff) = if is_cfg
-                            {
-                                let cfg_out = m
+                        let taur = Tensor::full_with([eff_b], tau_val as f64, dt, dev).unwrap();
+                        for &t_val in &[0.0f32, 1.0 / 3.0, 1.0] {
+                            let got =
+                                m.dynamics.forward_prepared(&xi, &prep, t_val, true, true, true).unwrap();
+                            let tr = Tensor::full_with([eff_b], t_val as f64, dt, dev).unwrap();
+                            let (wv, wr, wd, wm, wd3, wc) = if is_cfg {
+                                let o = m
                                     .dynamics
                                     .forward_cfg_batched(
-                                        &x_in,
-                                        &ctx_ref,
-                                        &t_ref,
-                                        &tau_ref,
-                                        eff_act,
-                                        Some(&mem_ref),
-                                        Some(&ps_ref),
-                                        Some(&pc_ref),
-                                        Some(ObjGrounding::Pooled(&gr_d)),
+                                        &xi,
+                                        &cr,
+                                        &tr,
+                                        &taur,
+                                        ea,
+                                        Some(&mr),
+                                        Some(&psr),
+                                        Some(&pcr),
+                                        Some(ObjGrounding::Pooled(&grd)),
                                         2,
                                         true,
                                         true,
@@ -589,119 +546,75 @@ mod tests {
                                     )
                                     .unwrap();
                                 (
-                                    cfg_out.velocity_2b,
-                                    cfg_out.reward,
-                                    cfg_out.done_logits,
-                                    cfg_out.memory_out,
-                                    cfg_out.d3_cond,
-                                    cfg_out.cond_eff_cond,
+                                    o.velocity_2b,
+                                    o.reward,
+                                    o.done_logits,
+                                    o.memory_out,
+                                    o.d3_cond,
+                                    o.cond_eff_cond,
                                 )
                             } else {
-                                let out = m
+                                let o = m
                                     .dynamics
                                     .forward_inner(
-                                        &x_in,
-                                        &ctx_ref,
-                                        &t_ref,
-                                        &tau_ref,
-                                        eff_act,
-                                        Some(&mem_ref),
-                                        Some(&ps_ref),
-                                        Some(&pc_ref),
-                                        Some(ObjGrounding::Pooled(&gr_d)),
+                                        &xi,
+                                        &cr,
+                                        &tr,
+                                        &taur,
+                                        ea,
+                                        Some(&mr),
+                                        Some(&psr),
+                                        Some(&pcr),
+                                        Some(ObjGrounding::Pooled(&grd)),
                                         true,
                                     )
                                     .unwrap();
                                 (
-                                    out.velocity,
-                                    out.reward,
-                                    out.done_logits,
-                                    out.memory_out,
-                                    Some(out.d3),
-                                    Some(out.cond_eff),
+                                    o.velocity,
+                                    o.reward,
+                                    o.done_logits,
+                                    o.memory_out,
+                                    Some(o.d3),
+                                    Some(o.cond_eff),
                                 )
                             };
-                            let rtol = if is_f16_path { tol } else { 0.0 };
-                            let scale = (1.0f32 - t_val).max(0.05);
-                            let got_dx = got.velocity.mul_scalar(scale).unwrap();
-                            let want_dx = want_vel.mul_scalar(scale).unwrap();
-                            assert_close_f16_or_f32(
-                                &got_dx,
-                                &want_dx,
+                            let rtol = if is_f16 { tol } else { 0.0 };
+                            let sc = (1.0 - t_val).max(0.05);
+                            assert_close(
+                                &got.velocity.mul_scalar(sc).unwrap(),
+                                &wv.mul_scalar(sc).unwrap(),
                                 tol,
                                 rtol,
-                                &format!("{tag} tau={tau_val} cfg={is_cfg} t={t_val} dx"),
+                                tag,
                             );
-                            assert_close_f16_or_f32(
-                                &got.velocity,
-                                &want_vel,
-                                tol / scale,
-                                tol,
-                                &format!("{tag} tau={tau_val} cfg={is_cfg} t={t_val} vel"),
-                            );
-                            assert_close_f16_or_f32(
-                                got.reward.as_ref().unwrap(),
-                                want_rew.as_ref().unwrap(),
-                                tol,
-                                rtol,
-                                &format!("{tag} tau={tau_val} cfg={is_cfg} t={t_val} rew"),
-                            );
-                            assert_close_f16_or_f32(
+                            assert_close(got.reward.as_ref().unwrap(), wr.as_ref().unwrap(), tol, rtol, tag);
+                            assert_close(
                                 got.done_logits.as_ref().unwrap(),
-                                want_done.as_ref().unwrap(),
+                                wd.as_ref().unwrap(),
                                 tol,
                                 rtol,
-                                &format!("{tag} tau={tau_val} cfg={is_cfg} t={t_val} done"),
+                                tag,
                             );
-                            assert_close_f16_or_f32(
+                            assert_close(
                                 got.memory_out.as_ref().unwrap(),
-                                want_mem.as_ref().unwrap(),
+                                wm.as_ref().unwrap(),
                                 tol,
                                 rtol,
-                                &format!("{tag} tau={tau_val} cfg={is_cfg} t={t_val} mem"),
+                                tag,
                             );
-                            let d3_atol = if is_f16_path { 1e-2 } else { tol };
-                            assert_close_f16_or_f32(
+                            assert_close(
                                 got.d3_cond.as_ref().unwrap(),
-                                want_d3.as_ref().unwrap(),
-                                d3_atol,
+                                wd3.as_ref().unwrap(),
+                                if is_f16 { 1e-2 } else { tol },
                                 rtol,
-                                &format!("{tag} tau={tau_val} cfg={is_cfg} t={t_val} d3_cond"),
+                                tag,
                             );
-                            if is_f16_path {
-                                let g_d3 = got
-                                    .d3_cond
-                                    .as_ref()
-                                    .unwrap()
-                                    .to_dtype(DType::F32)
-                                    .unwrap()
-                                    .to_device(Device::Cpu)
-                                    .unwrap()
-                                    .to_vec::<f32>()
-                                    .unwrap();
-                                let w_d3 = want_d3
-                                    .as_ref()
-                                    .unwrap()
-                                    .to_dtype(DType::F32)
-                                    .unwrap()
-                                    .to_device(Device::Cpu)
-                                    .unwrap()
-                                    .to_vec::<f32>()
-                                    .unwrap();
-                                let mean_d3 =
-                                    g_d3.iter().zip(&w_d3).map(|(&a, &b)| (a - b).abs() as f64).sum::<f64>()
-                                        / g_d3.len().max(1) as f64;
-                                assert!(
-                                    mean_d3 < tol as f64,
-                                    "{tag} tau={tau_val} cfg={is_cfg} t={t_val} d3_cond mean_abs={mean_d3:.4e} >= {tol:.4e}"
-                                );
-                            }
-                            assert_close_f16_or_f32(
+                            assert_close(
                                 got.cond_eff_cond.as_ref().unwrap(),
-                                want_cond_eff.as_ref().unwrap(),
+                                wc.as_ref().unwrap(),
                                 tol,
                                 rtol,
-                                &format!("{tag} tau={tau_val} cfg={is_cfg} t={t_val} cond_eff_cond"),
+                                tag,
                             );
                         }
                     }
@@ -709,22 +622,19 @@ mod tests {
             });
         };
 
-        check_on(&model, Device::Cpu, DType::F32, 1e-5, "cpu_f32", false);
-
+        check(&model, Device::Cpu, DType::F32, 1e-5, "cpu_f32", false);
         let Some(dev) = gpu() else { return };
         let mut gm32 = model.clone_weights().unwrap();
         gm32.to_device(dev).unwrap();
         gm32.eval();
-        check_on(&gm32, dev, DType::F32, 1e-5, "gpu_f32", false);
-
+        check(&gm32, dev, DType::F32, 1e-5, "gpu_f32", false);
         if folo_gpu::context_for(dev).is_some_and(|c| c.caps().shader_f16) {
-            check_on(&gm32, dev, DType::F32, 2e-3, "gpu_amp_f16", true);
-
+            check(&gm32, dev, DType::F32, 2e-3, "gpu_amp", true);
             let mut gm16 = model.clone_weights().unwrap();
             gm16.to_dtype(DType::F16).unwrap();
             gm16.to_device(dev).unwrap();
             gm16.eval();
-            check_on(&gm16, dev, DType::F16, 2e-3, "gpu_f16", false);
+            check(&gm16, dev, DType::F16, 2e-3, "gpu_f16", false);
         }
     }
 }

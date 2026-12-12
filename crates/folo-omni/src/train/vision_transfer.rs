@@ -346,16 +346,7 @@ fn parse_4d_shape(file: &FoloFile, key: &str) -> Option<[usize; 4]> {
 }
 
 fn verify_1d_shape(file: &FoloFile, key: &str, want: usize, what: &str) -> Result<()> {
-    let info = file.info(key).ok_or_else(|| {
-        OmniError::Invalid(format!("transfer_from_world_or_vision: missing {what} tensor `{key}`"))
-    })?;
-    if info.shape.as_slice() != [want] {
-        return Err(OmniError::Invalid(format!(
-            "transfer_from_world_or_vision: {what} tensor `{key}` has shape {:?}, expected [{want}]",
-            info.shape
-        )));
-    }
-    Ok(())
+    verify_exact_shape(file, key, &[want], what)
 }
 
 fn verify_exact_shape(file: &FoloFile, key: &str, want: &[usize], what: &str) -> Result<()> {
@@ -710,73 +701,44 @@ fn exact_semantic_sources(dst_block_prefix: &str) -> &'static [&'static str] {
     }
 }
 
-/// Deterministic 3-pass 1-to-1 matching between destination `FoloOmniModel` Conv2d layers and
-/// source `folo-vision` Conv2d layers (strictly same subsystem & identical 4-D shape):
-/// 1. Exact semantic module correspondence (`stem`, `down2..5`, `sppf.cv1/2`, `p2_proj`, `neck.down3/4`, ...).
-/// 2. Same subsystem + same `ConvRole` + exact 4-D shape.
-/// 3. Same subsystem + exact 4-D shape (same kernel size & channel widths).
 fn match_convs(dst_convs: &[DstConv], src_convs: &[SrcConvMeta]) -> Vec<(usize, usize)> {
     let mut dst_assigned: Vec<Option<usize>> = vec![None; dst_convs.len()];
     let mut src_used: Vec<bool> = vec![false; src_convs.len()];
-
-    // Pass 1: exact semantic counterpart.
+    // Pass 1: exact semantic counterpart (ordered by target priority).
     for (di, dst) in dst_convs.iter().enumerate() {
-        let targets = exact_semantic_sources(&dst.block_prefix);
-        if targets.is_empty() {
-            continue;
-        }
-        'cand: for &want_prefix in targets {
-            for (si, src) in src_convs.iter().enumerate() {
-                if !src_used[si]
+        'cand: for &want in exact_semantic_sources(&dst.block_prefix) {
+            if let Some(si) = src_convs.iter().enumerate().find_map(|(si, src)| {
+                (!src_used[si]
                     && src.subsystem == dst.subsystem
-                    && src.module_prefix == want_prefix
-                    && src.shape == dst.shape
-                {
-                    dst_assigned[di] = Some(si);
-                    src_used[si] = true;
-                    break 'cand;
-                }
+                    && src.module_prefix == want
+                    && src.shape == dst.shape)
+                    .then_some(si)
+            }) {
+                dst_assigned[di] = Some(si);
+                src_used[si] = true;
+                break 'cand;
             }
         }
     }
-
+    let mut assign_pass = |pred: &dyn Fn(&DstConv, &SrcConvMeta) -> bool| {
+        for (di, dst) in dst_convs.iter().enumerate() {
+            if dst_assigned[di].is_some() {
+                continue;
+            }
+            if let Some(si) = src_convs.iter().enumerate().find_map(|(si, src)| {
+                (!src_used[si] && src.subsystem == dst.subsystem && src.shape == dst.shape && pred(dst, src))
+                    .then_some(si)
+            }) {
+                dst_assigned[di] = Some(si);
+                src_used[si] = true;
+            }
+        }
+    };
     // Pass 2: same subsystem + same role + exact 4-D shape.
-    for (di, dst) in dst_convs.iter().enumerate() {
-        if dst_assigned[di].is_some() {
-            continue;
-        }
-        for (si, src) in src_convs.iter().enumerate() {
-            if !src_used[si]
-                && src.subsystem == dst.subsystem
-                && src.role == dst.role
-                && src.shape == dst.shape
-            {
-                dst_assigned[di] = Some(si);
-                src_used[si] = true;
-                break;
-            }
-        }
-    }
-
-    // Pass 3: same subsystem + exact 4-D shape (excluding stem so non-stem convs never overwrite stem).
-    for (di, dst) in dst_convs.iter().enumerate() {
-        if dst_assigned[di].is_some() || dst.role == ConvRole::Stem {
-            continue;
-        }
-        for (si, src) in src_convs.iter().enumerate() {
-            if !src_used[si]
-                && src.role != ConvRole::Stem
-                && src.subsystem == dst.subsystem
-                && src.shape == dst.shape
-            {
-                dst_assigned[di] = Some(si);
-                src_used[si] = true;
-                break;
-            }
-        }
-    }
-
-    dst_assigned.into_iter().enumerate().filter_map(|(di, maybe_si)| maybe_si.map(|si| (di, si))).collect()
+    assign_pass(&|d, s| s.role == d.role);
+    // Pass 3: same subsystem + exact 4-D shape (excluding stem).
+    assign_pass(&|d, s| d.role != ConvRole::Stem && s.role != ConvRole::Stem);
+    dst_assigned.into_iter().enumerate().filter_map(|(di, si)| si.map(|s| (di, s))).collect()
 }
 
 fn load_f32(file: &FoloFile, key: &str) -> Result<Tensor> {
@@ -805,38 +767,37 @@ fn materialize_source_conv(
         SrcConvKind::ConvBn { conv_w, conv_b, bn_w, bn_b, bn_rm, bn_rv } => {
             let w = load_f32(file, conv_w)?;
             let cb = conv_b.as_deref().map(|k| load_f32(file, k)).transpose()?;
-            let gamma = load_f32(file, bn_w)?;
-            let beta = load_f32(file, bn_b)?;
-            let rm = load_f32(file, bn_rm)?;
-            let rv = load_f32(file, bn_rv)?;
-            check_bn_var_positive(&rv, bn_eps, label)?;
-            let (wf, bf) = fuse_conv_bn(&w, cb.as_ref(), &gamma, &beta, &rm, &rv, bn_eps)?;
-            Ok((wf, Some(bf)))
+            fold_with_bn(file, &w, cb.as_ref(), [bn_w, bn_b, bn_rm, bn_rv], bn_eps, label)
         }
         SrcConvKind::WsQARepBn { w3x3, w1x3, w3x1, w1x1, gamma_id, bn_w, bn_b, bn_rm, bn_rv } => {
             let mut w_eff = load_f32(file, w3x3)?;
-            let t13 = load_f32(file, w1x3)?;
-            let t31 = load_f32(file, w3x1)?;
-            let t11 = load_f32(file, w1x1)?;
-            w_eff = w_eff.add(&t13.pad(&[(1, 1), (0, 0)], 0.0)?)?;
-            w_eff = w_eff.add(&t31.pad(&[(0, 0), (1, 1)], 0.0)?)?;
-            w_eff = w_eff.add(&t11.pad(&[(1, 1), (1, 1)], 0.0)?)?;
+            w_eff = w_eff.add(&load_f32(file, w1x3)?.pad(&[(1, 1), (0, 0)], 0.0)?)?;
+            w_eff = w_eff.add(&load_f32(file, w3x1)?.pad(&[(0, 0), (1, 1)], 0.0)?)?;
+            w_eff = w_eff.add(&load_f32(file, w1x1)?.pad(&[(1, 1), (1, 1)], 0.0)?)?;
             if let Some(gk) = gamma_id {
                 let g = load_f32(file, gk)?;
                 let c = w_eff.dims()[0];
-                let eye = Tensor::eye(c);
-                let id_1x1 = g.reshape([c, 1])?.mul(&eye)?.reshape([c, c, 1, 1])?;
+                let id_1x1 = g.reshape([c, 1])?.mul(&Tensor::eye(c))?.reshape([c, c, 1, 1])?;
                 w_eff = w_eff.add(&id_1x1.pad(&[(1, 1), (1, 1)], 0.0)?)?;
             }
-            let gamma = load_f32(file, bn_w)?;
-            let beta = load_f32(file, bn_b)?;
-            let rm = load_f32(file, bn_rm)?;
-            let rv = load_f32(file, bn_rv)?;
-            check_bn_var_positive(&rv, bn_eps, label)?;
-            let (wf, bf) = fuse_conv_bn(&w_eff, None, &gamma, &beta, &rm, &rv, bn_eps)?;
-            Ok((wf, Some(bf)))
+            fold_with_bn(file, &w_eff, None, [bn_w, bn_b, bn_rm, bn_rv], bn_eps, label)
         }
     }
+}
+
+fn fold_with_bn(
+    file: &FoloFile,
+    w: &Tensor,
+    cb: Option<&Tensor>,
+    [bn_w, bn_b, bn_rm, bn_rv]: [&str; 4],
+    bn_eps: f64,
+    label: &str,
+) -> Result<(Tensor, Option<Tensor>)> {
+    let (gamma, beta, rm, rv) =
+        (load_f32(file, bn_w)?, load_f32(file, bn_b)?, load_f32(file, bn_rm)?, load_f32(file, bn_rv)?);
+    check_bn_var_positive(&rv, bn_eps, label)?;
+    let (wf, bf) = fuse_conv_bn(w, cb, &gamma, &beta, &rm, &rv, bn_eps)?;
+    Ok((wf, Some(bf)))
 }
 
 fn check_bn_var_positive(rv: &Tensor, bn_eps: f64, label: &str) -> Result<()> {

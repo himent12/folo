@@ -11,77 +11,12 @@ use folo_world::{SampleConfig, WorldActionConfig, WorldOptimizerChoice};
 use serde::{Deserialize, Serialize};
 
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result};
+use crate::error::{
+    OmniError, Result, check_ge1, check_nonneg_f32, check_nonneg_f64, check_pos_f32, check_pos_f64,
+    check_prob_f32, check_range_usize, check_unit_open_lo_f64,
+};
 use crate::model::FoloOmniModel;
 use crate::objective::{OmniLossValues, OmniObjectiveConfig};
-
-const fn default_epochs() -> u32 {
-    50
-}
-const fn default_batch_size() -> usize {
-    16
-}
-const fn default_lr0() -> f64 {
-    3e-4
-}
-const fn default_weight_decay() -> f64 {
-    1e-2
-}
-const fn default_warmup_epochs() -> f32 {
-    3.0
-}
-const fn default_lr_min_ratio() -> f64 {
-    0.05
-}
-const fn default_wsd_decay_fraction() -> f64 {
-    0.2
-}
-const fn default_grad_clip() -> f32 {
-    5.0
-}
-const fn default_head_lr_scale() -> f64 {
-    1.0
-}
-const fn default_one_f64() -> f64 {
-    1.0
-}
-const fn default_one_f32() -> f32 {
-    1.0
-}
-const fn default_grad_accum_steps() -> usize {
-    1
-}
-const fn default_true() -> bool {
-    true
-}
-const fn default_bptt_steps() -> usize {
-    1
-}
-const fn default_self_forcing_prob() -> f32 {
-    0.2
-}
-const fn default_self_forcing_steps() -> usize {
-    1
-}
-const fn default_terminal_oversample() -> usize {
-    4
-}
-const fn default_one() -> usize {
-    1
-}
-const fn default_val_every() -> u32 {
-    5
-}
-const fn default_val_episodes() -> usize {
-    2
-}
-const fn default_val_horizon() -> usize {
-    4
-}
-
-fn default_ema_power() -> EmaPowerConfig {
-    EmaPowerConfig::new(0.0)
-}
 
 /// Criterion used to select `weights/best.folo` during [`super::OmniTrainer`] validation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -117,16 +52,8 @@ impl OmniBestMetric {
     /// Validate that composite weights are finite, non-negative, and not both zero.
     pub fn validate(&self) -> Result<()> {
         if let Self::JointComposite { psnr_weight, map50_weight } = *self {
-            if !psnr_weight.is_finite() || psnr_weight < 0.0 {
-                return Err(OmniError::Invalid(format!(
-                    "OmniBestMetric::JointComposite: psnr_weight must be finite and >= 0.0, got {psnr_weight}"
-                )));
-            }
-            if !map50_weight.is_finite() || map50_weight < 0.0 {
-                return Err(OmniError::Invalid(format!(
-                    "OmniBestMetric::JointComposite: map50_weight must be finite and >= 0.0, got {map50_weight}"
-                )));
-            }
+            check_nonneg_f32("OmniBestMetric::JointComposite", "psnr_weight", psnr_weight)?;
+            check_nonneg_f32("OmniBestMetric::JointComposite", "map50_weight", map50_weight)?;
             if psnr_weight + map50_weight <= 0.0 {
                 return Err(OmniError::Invalid(
                     "OmniBestMetric::JointComposite: psnr_weight + map50_weight must be > 0.0".into(),
@@ -144,133 +71,97 @@ pub struct OmniTrainConfig {
     /// Training mode (`Joint`, `VisionOnly`, or `WorldSelfSupervised`).
     pub mode: OmniTrainMode,
     /// Total training epochs (`>= 1`).
-    #[serde(default = "default_epochs")]
     pub epochs: u32,
     /// Minibatch size (`>= 1`).
-    #[serde(default = "default_batch_size")]
     pub batch_size: usize,
     /// Optimizer choice (`AdamW` default, or `MuSgd`).
     pub optimizer: WorldOptimizerChoice,
     /// Peak learning rate (default `3e-4`).
-    #[serde(default = "default_lr0")]
     pub lr0: f64,
     /// Learning-rate multiplier applied to `detect_head.*` parameters during `Joint` training
     /// so the YOLO detection head (initialized with `MAL_CLS_BIAS_PRIOR = -4.595`) converges at
     /// detection-scale LR (`~1e-3`) while the Rectified Flow dynamics U-Net stays at `lr0` (`~3e-4`).
-    #[serde(default = "default_head_lr_scale")]
     pub head_lr_scale: f64,
     /// Differential learning-rate multiplier applied to `encoder.*` and `neck.*` parameters
     /// (default `1.0`; e.g. `0.25` when warm-starting from pretrained `folo-vision` weights).
-    #[serde(default = "default_one_f64")]
     pub encoder_lr_scale: f64,
     /// Differential learning-rate multiplier applied to `dynamics.*`, `future_adapter.*`, and
     /// `object_prior.*` parameters (default `1.0`).
-    #[serde(default = "default_one_f64")]
     pub dynamics_lr_scale: f64,
     /// Number of initial epochs (`0..freeze_encoder_epochs`) during which `encoder.*` and `neck.*`
     /// parameters are frozen (bitwise unchanged, zero optimizer updates) while detection heads,
     /// bridges, and dynamics warm up (`0` disables).
-    #[serde(default)]
     pub freeze_encoder_epochs: u32,
     /// Weight decay applied to the `decay` parameter group (default `1e-2`).
-    #[serde(default = "default_weight_decay")]
     pub weight_decay: f64,
     /// Linear warmup duration in epochs (`>= 0.0`, converted to `round(warmup_epochs * steps_per_epoch)`).
-    #[serde(default = "default_warmup_epochs")]
     pub warmup_epochs: f32,
     /// Final LR ratio (`lr_end / lr0` in `(0, 1]`, default `0.05`).
-    #[serde(default = "default_lr_min_ratio", alias = "lrf")]
+    #[serde(alias = "lrf")]
     pub lr_min_ratio: f64,
     /// Fraction of post-warmup WSD schedule spent decaying (`(0, 1]`, default `0.2`).
-    #[serde(default = "default_wsd_decay_fraction")]
     pub wsd_decay_fraction: f64,
     /// Decay tail shape for the WSD schedule.
     pub wsd_tail: WsdTail,
     /// Global gradient norm clipping threshold (`0.0` disables clipping).
-    #[serde(default = "default_grad_clip")]
     pub grad_clip: f32,
     /// Gradient accumulation microbatches per optimizer step (`>= 1`).
-    #[serde(default = "default_grad_accum_steps")]
     pub grad_accum_steps: usize,
     /// Maintain a `PC-PEMA` shadow copy of the model for evaluation and `weights/best.folo` export.
-    #[serde(default = "default_true")]
     pub use_ema: bool,
     /// `PC-PEMA` power-law EMA configuration.
-    #[serde(default = "default_ema_power")]
     pub ema_power: EmaPowerConfig,
     /// Enable automatic mixed precision (`F16` autocast + [`folo_nn::amp::GradScaler`]).
-    #[serde(default)]
     pub amp: bool,
     /// Consecutive rollout steps unrolled per world training microbatch for truncated BPTT through
     /// `SpatialMemoryCell` (`>= 1`, default `1`).
-    #[serde(default = "default_bptt_steps")]
     pub bptt_steps: usize,
     /// Probability in `[0.0, 1.0]` of Self-Forcing context substitution after warmup.
-    #[serde(default = "default_self_forcing_prob")]
     pub self_forcing_prob: f32,
     /// Number of consecutive detached 1-step `t = 0` Self-Forcing rollouts chained when `bptt_steps == 1`.
-    #[serde(default = "default_self_forcing_steps")]
     pub self_forcing_steps: usize,
     /// Linear ramp duration in epochs over which effective Self-Forcing probability ramps from `0.0`
     /// at warmup end to `self_forcing_prob` (`0` switches immediately).
-    #[serde(default)]
     pub self_forcing_ramp_epochs: u32,
     /// Diffusion Forcing independent per-context-frame Gaussian noise std (`0.0` disables).
-    #[serde(default)]
     pub context_noise_std: f32,
     /// Repeat factor (`1..=64`, default `4`) applied to terminal (`done == 1`) transitions.
-    #[serde(default = "default_terminal_oversample")]
     pub terminal_oversample: usize,
     /// Maximum repeat factor (`1..=16`, default `1` = disabled) applied to training windows
     /// containing minority-class entity boxes when box sidecars are present (`Joint` mode).
-    #[serde(default = "default_one")]
     pub rare_class_oversample: usize,
     /// Interleave 1 auxiliary static-image vision batch every `aux_vision_every` world optimizer
     /// steps when an auxiliary dataset is attached via
     /// [`super::OmniTrainer::with_aux_vision_dataset`] (`0` disables).
-    #[serde(default)]
     pub aux_vision_every: usize,
     /// Loss weight multiplying the auxiliary vision detection loss during interleaved co-training
     /// (default `1.0`).
-    #[serde(default = "default_one_f32")]
     pub aux_vision_weight: f32,
     /// Enable deterministic, resumable EMA running-scale balancing between flow and detection
     /// losses in `Joint` mode (clamped multiplier in `[0.5, 2.5]` applied to `det_loss_weight`;
     /// default `false` for backward compatibility).
-    #[serde(default)]
     pub adaptive_task_balance: bool,
     /// Criterion used to select `weights/best.folo` during validation (default [`OmniBestMetric::ValPsnr`]).
-    #[serde(default)]
     pub best_metric: OmniBestMetric,
     /// Cache decoded & resized world episodes in RAM (`WorldRamCache` / `CacheMode::Ram`).
-    #[serde(default)]
     pub cache_ram: bool,
     /// Temporally consistent sequence augmentation for `Joint` / `WorldSelfSupervised` training.
-    #[serde(default)]
     pub augment: SequenceAugmentConfig,
     /// Image augmentation for `VisionOnly` training (`None` disables augmentation).
-    #[serde(default)]
     pub vision_augment: Option<AugmentConfig>,
     /// Multi-task Vision-World objective settings.
-    #[serde(default)]
     pub objective: OmniObjectiveConfig,
     /// Default ODE sampling config used for validation rollouts and saved in `.folo` metadata.
-    #[serde(default)]
     pub sample: SampleConfig,
     /// Run validation every `val_every` epochs (`0` disables in-loop validation).
-    #[serde(default = "default_val_every")]
     pub val_every: u32,
     /// Maximum validation episodes evaluated per world validation pass.
-    #[serde(default = "default_val_episodes")]
     pub val_episodes: usize,
     /// Autoregressive rollout horizon during world validation.
-    #[serde(default = "default_val_horizon")]
     pub val_horizon: usize,
     /// Worker threads for `SequenceLoader` / `DataLoader` (`0` runs inline deterministically).
-    #[serde(default)]
     pub loader_workers: usize,
     /// Master deterministic RNG seed.
-    #[serde(default)]
     pub seed: u64,
     /// Target compute device (`Device::Cpu` or `Device::Gpu(ordinal)`).
     #[serde(skip)]
@@ -281,33 +172,33 @@ impl Default for OmniTrainConfig {
     fn default() -> Self {
         Self {
             mode: OmniTrainMode::Joint,
-            epochs: default_epochs(),
-            batch_size: default_batch_size(),
+            epochs: 50,
+            batch_size: 16,
             optimizer: WorldOptimizerChoice::AdamW,
-            lr0: default_lr0(),
-            head_lr_scale: default_head_lr_scale(),
-            encoder_lr_scale: default_one_f64(),
-            dynamics_lr_scale: default_one_f64(),
+            lr0: 3e-4,
+            head_lr_scale: 1.0,
+            encoder_lr_scale: 1.0,
+            dynamics_lr_scale: 1.0,
             freeze_encoder_epochs: 0,
-            weight_decay: default_weight_decay(),
-            warmup_epochs: default_warmup_epochs(),
-            lr_min_ratio: default_lr_min_ratio(),
-            wsd_decay_fraction: default_wsd_decay_fraction(),
+            weight_decay: 1e-2,
+            warmup_epochs: 3.0,
+            lr_min_ratio: 0.05,
+            wsd_decay_fraction: 0.2,
             wsd_tail: WsdTail::Cosine,
-            grad_clip: default_grad_clip(),
-            grad_accum_steps: default_grad_accum_steps(),
+            grad_clip: 5.0,
+            grad_accum_steps: 1,
             use_ema: true,
-            ema_power: default_ema_power(),
+            ema_power: EmaPowerConfig::new(0.0),
             amp: false,
-            bptt_steps: default_bptt_steps(),
-            self_forcing_prob: default_self_forcing_prob(),
-            self_forcing_steps: default_self_forcing_steps(),
+            bptt_steps: 1,
+            self_forcing_prob: 0.2,
+            self_forcing_steps: 1,
             self_forcing_ramp_epochs: 0,
             context_noise_std: 0.0,
-            terminal_oversample: default_terminal_oversample(),
-            rare_class_oversample: default_one(),
+            terminal_oversample: 4,
+            rare_class_oversample: 1,
             aux_vision_every: 0,
-            aux_vision_weight: default_one_f32(),
+            aux_vision_weight: 1.0,
             adaptive_task_balance: false,
             best_metric: OmniBestMetric::default(),
             cache_ram: false,
@@ -315,9 +206,9 @@ impl Default for OmniTrainConfig {
             vision_augment: None,
             objective: OmniObjectiveConfig::default(),
             sample: SampleConfig::default(),
-            val_every: default_val_every(),
-            val_episodes: default_val_episodes(),
-            val_horizon: default_val_horizon(),
+            val_every: 5,
+            val_episodes: 2,
+            val_horizon: 4,
             loader_workers: 0,
             seed: 0,
             device: Device::Cpu,
@@ -328,87 +219,40 @@ impl Default for OmniTrainConfig {
 impl OmniTrainConfig {
     /// Validate every training, objective, optimizer, augmentation, and model-compatibility invariant.
     pub fn validate(&self, model_cfg: &OmniModelConfig) -> Result<()> {
+        const C: &str = "OmniTrainConfig";
         model_cfg.validate()?;
         self.objective.validate()?;
         self.sample.validate()?;
-        if matches!(self.mode, OmniTrainMode::Unknown) {
-            return Err(OmniError::Invalid("OmniTrainConfig: unsupported OmniTrainMode::Unknown".into()));
-        }
-        if self.epochs == 0 {
-            return Err(OmniError::Invalid("OmniTrainConfig: epochs must be >= 1".into()));
-        }
-        if self.batch_size == 0 {
-            return Err(OmniError::Invalid("OmniTrainConfig: batch_size must be >= 1".into()));
-        }
-        if !self.lr0.is_finite() || self.lr0 <= 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainConfig: lr0 must be finite and > 0, got {}",
-                self.lr0
-            )));
-        }
-        if !self.head_lr_scale.is_finite() || self.head_lr_scale <= 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainConfig: head_lr_scale must be finite and > 0, got {}",
-                self.head_lr_scale
-            )));
-        }
-        if !self.encoder_lr_scale.is_finite() || self.encoder_lr_scale <= 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainConfig: encoder_lr_scale must be finite and > 0, got {}",
-                self.encoder_lr_scale
-            )));
-        }
-        if !self.dynamics_lr_scale.is_finite() || self.dynamics_lr_scale <= 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainConfig: dynamics_lr_scale must be finite and > 0, got {}",
-                self.dynamics_lr_scale
-            )));
-        }
-        if !self.aux_vision_weight.is_finite() || self.aux_vision_weight <= 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainConfig: aux_vision_weight must be finite and > 0, got {}",
-                self.aux_vision_weight
-            )));
-        }
         self.best_metric.validate()?;
-        if !self.lr_min_ratio.is_finite() || self.lr_min_ratio <= 0.0 || self.lr_min_ratio > 1.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainConfig: lr_min_ratio must be finite and in (0, 1], got {}",
-                self.lr_min_ratio
-            )));
+        if matches!(self.mode, OmniTrainMode::Unknown) {
+            return Err(OmniError::Invalid(format!("{C}: unsupported OmniTrainMode::Unknown")));
         }
-        if !self.weight_decay.is_finite() || self.weight_decay < 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainConfig: weight_decay must be finite and >= 0, got {}",
-                self.weight_decay
-            )));
+        for (name, v) in [
+            ("epochs", self.epochs as usize),
+            ("batch_size", self.batch_size),
+            ("grad_accum_steps", self.grad_accum_steps),
+            ("bptt_steps", self.bptt_steps),
+        ] {
+            check_ge1(C, name, v)?;
         }
-        if !self.warmup_epochs.is_finite() || self.warmup_epochs < 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainConfig: warmup_epochs must be finite and >= 0, got {}",
-                self.warmup_epochs
-            )));
+        for (name, v) in [
+            ("lr0", self.lr0),
+            ("head_lr_scale", self.head_lr_scale),
+            ("encoder_lr_scale", self.encoder_lr_scale),
+            ("dynamics_lr_scale", self.dynamics_lr_scale),
+        ] {
+            check_pos_f64(C, name, v)?;
         }
-        if !self.wsd_decay_fraction.is_finite()
-            || self.wsd_decay_fraction <= 0.0
-            || self.wsd_decay_fraction > 1.0
-        {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainConfig: wsd_decay_fraction must be in (0, 1], got {}",
-                self.wsd_decay_fraction
-            )));
-        }
-        if !self.grad_clip.is_finite() || self.grad_clip < 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainConfig: grad_clip must be finite and >= 0, got {}",
-                self.grad_clip
-            )));
-        }
-        if self.grad_accum_steps == 0 {
-            return Err(OmniError::Invalid("OmniTrainConfig: grad_accum_steps must be >= 1".into()));
-        }
-        if self.bptt_steps == 0 {
-            return Err(OmniError::Invalid("OmniTrainConfig: bptt_steps must be >= 1".into()));
+        check_pos_f32(C, "aux_vision_weight", self.aux_vision_weight)?;
+        check_unit_open_lo_f64(C, "lr_min_ratio", self.lr_min_ratio)?;
+        check_unit_open_lo_f64(C, "wsd_decay_fraction", self.wsd_decay_fraction)?;
+        check_nonneg_f64(C, "weight_decay", self.weight_decay)?;
+        for (name, v) in [
+            ("warmup_epochs", self.warmup_epochs),
+            ("grad_clip", self.grad_clip),
+            ("context_noise_std", self.context_noise_std),
+        ] {
+            check_nonneg_f32(C, name, v)?;
         }
         if self.use_ema {
             self.ema_power.validate()?;
@@ -416,51 +260,22 @@ impl OmniTrainConfig {
             && !model_cfg.latent_space
             && self.objective.perceptual_loss_weight > 0.0
         {
-            return Err(OmniError::Invalid(
-                "OmniTrainConfig: perceptual_loss_weight > 0 requires use_ema = true so perceptual gradients flow through the frozen EMA teacher encoder rather than differentiating model.encoder as the perceptual judge"
-                    .into(),
-            ));
+            return Err(OmniError::Invalid(format!(
+                "{C}: perceptual_loss_weight > 0 requires use_ema = true so perceptual gradients flow through the frozen EMA teacher encoder rather than differentiating model.encoder as the perceptual judge"
+            )));
         }
         if self.val_every > 0
             && self.mode != OmniTrainMode::VisionOnly
             && (self.val_episodes == 0 || self.val_horizon == 0)
         {
-            return Err(OmniError::Invalid(
-                "OmniTrainConfig: val_episodes and val_horizon must be >= 1 when val_every > 0".into(),
-            ));
-        }
-        const MAX_TERMINAL_OVERSAMPLE: usize = 64;
-        if self.terminal_oversample == 0 || self.terminal_oversample > MAX_TERMINAL_OVERSAMPLE {
             return Err(OmniError::Invalid(format!(
-                "OmniTrainConfig: terminal_oversample must be in 1..={MAX_TERMINAL_OVERSAMPLE}, got {}",
-                self.terminal_oversample
+                "{C}: val_episodes and val_horizon must be >= 1 when val_every > 0"
             )));
         }
-        const MAX_RARE_CLASS_OVERSAMPLE: usize = 16;
-        if self.rare_class_oversample == 0 || self.rare_class_oversample > MAX_RARE_CLASS_OVERSAMPLE {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainConfig: rare_class_oversample must be in 1..={MAX_RARE_CLASS_OVERSAMPLE}, got {}",
-                self.rare_class_oversample
-            )));
-        }
-        if !self.self_forcing_prob.is_finite() || !(0.0..=1.0).contains(&self.self_forcing_prob) {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainConfig: self_forcing_prob must be finite and in [0.0, 1.0], got {}",
-                self.self_forcing_prob
-            )));
-        }
-        if self.self_forcing_steps == 0 || self.self_forcing_steps > model_cfg.context_len {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainConfig: self_forcing_steps must be in 1..={} (model.context_len), got {}",
-                model_cfg.context_len, self.self_forcing_steps
-            )));
-        }
-        if !self.context_noise_std.is_finite() || self.context_noise_std < 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainConfig: context_noise_std must be finite and >= 0.0, got {}",
-                self.context_noise_std
-            )));
-        }
+        check_range_usize(C, "terminal_oversample", self.terminal_oversample, 1, 64)?;
+        check_range_usize(C, "rare_class_oversample", self.rare_class_oversample, 1, 16)?;
+        check_prob_f32(C, "self_forcing_prob", self.self_forcing_prob)?;
+        check_range_usize(C, "self_forcing_steps", self.self_forcing_steps, 1, model_cfg.context_len)?;
         if self.mode != OmniTrainMode::VisionOnly {
             validate_augment_for_action(&self.augment, &model_cfg.action)?;
         }

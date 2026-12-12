@@ -20,7 +20,9 @@ use folo_nn::Module;
 use folo_world::{SymlogTwoHot, WorldActionConfig, symexp, symlog};
 
 use crate::engine::{BatchedOmniState, OmniRolloutState};
-use crate::error::{OmniError, Result};
+use crate::error::{
+    OmniError, Result, check_nonneg_f32, check_pos_f32, check_prob_f32, check_unit_open_hi_f32,
+};
 use crate::model::ops::match_dtype;
 use crate::model::{FoloOmniModel, FuturePyramid, OmniPerceptionContext};
 
@@ -79,26 +81,12 @@ impl OmniActorCritic {
         let (critics, target_critics, q_critics, target_q_critics) = if config.use_q_critic {
             let qc = OmniQCriticEnsemble::new(&config, rng)?;
             let tqc = OmniQCriticEnsemble::new(&config, &mut Rng::seed(0))?;
-            {
-                let _ng = no_grad();
-                for (dst, src) in tqc.named_tensors().iter().zip(qc.named_tensors()) {
-                    dst.tensor.copy_from(&src.tensor)?;
-                    dst.tensor.set_requires_grad(false);
-                }
-            }
-            tqc.eval();
+            copy_and_freeze_module(&tqc, &qc)?;
             (OmniCriticEnsemble::empty(), OmniCriticEnsemble::empty(), Some(qc), Some(tqc))
         } else {
             let c = OmniCriticEnsemble::new(&config, rng)?;
             let tc = OmniCriticEnsemble::new(&config, &mut Rng::seed(0))?;
-            {
-                let _ng = no_grad();
-                for (dst, src) in tc.named_tensors().iter().zip(c.named_tensors()) {
-                    dst.tensor.copy_from(&src.tensor)?;
-                    dst.tensor.set_requires_grad(false);
-                }
-            }
-            tc.eval();
+            copy_and_freeze_module(&tc, &c)?;
             (c, tc, None, None)
         };
 
@@ -368,15 +356,37 @@ impl OmniActorCritic {
         })
     }
 
+    fn decode_and_agg_q(&self, logits_list: &[Tensor]) -> Result<Tensor> {
+        let qs = logits_list.iter().map(|l| self.decode_q_critic_logits(l)).collect::<Result<Vec<_>>>()?;
+        self.aggregate_values(&qs)
+    }
+
+    fn predict_value_inner(&self, features: &Tensor, target: bool) -> Result<Tensor> {
+        if self.config.use_q_critic {
+            let q_agg = if target {
+                self.predict_target_q_values(features)?
+            } else {
+                self.predict_q_values(features)?
+            };
+            let probs = with_autocast(false, || self.forward_actor(features)?.discrete_probs())?;
+            with_autocast(false, || Ok(probs.mul(&q_agg)?.sum(1, false)?))
+        } else {
+            let logits_list = if target {
+                self.forward_target_critic_logits(features)?
+            } else {
+                self.forward_critic_logits(features)?
+            };
+            let vals =
+                logits_list.iter().map(|l| self.decode_critic_logits(l)).collect::<Result<Vec<_>>>()?;
+            self.aggregate_values(&vals)
+        }
+    }
+
     /// Predict live ensemble aggregated discrete action values `Q_agg(s, a)` (`[B, A]` in `F32`,
     /// requires `use_q_critic == true`).
     pub fn predict_q_values(&self, features: &Tensor) -> Result<Tensor> {
         let logits_list = self.forward_q_critic_logits(features)?;
-        let mut qs = Vec::with_capacity(logits_list.len());
-        for logits in &logits_list {
-            qs.push(self.decode_q_critic_logits(logits)?);
-        }
-        self.aggregate_values(&qs)
+        self.decode_and_agg_q(&logits_list)
     }
 
     /// Predict slow-EMA target ensemble aggregated discrete action values `Q_target(s, a)`
@@ -384,11 +394,7 @@ impl OmniActorCritic {
     pub fn predict_target_q_values(&self, features: &Tensor) -> Result<Tensor> {
         let _ng = no_grad();
         let logits_list = self.forward_target_q_critic_logits(features)?;
-        let mut qs = Vec::with_capacity(logits_list.len());
-        for logits in &logits_list {
-            qs.push(self.decode_q_critic_logits(logits)?);
-        }
-        self.aggregate_values(&qs)
+        self.decode_and_agg_q(&logits_list)
     }
 
     /// Predict live per-critic state value estimates `Vec<[B]>` in `F32` (for epistemic ensemble
@@ -398,20 +404,18 @@ impl OmniActorCritic {
         if self.config.use_q_critic {
             let probs = with_autocast(false, || self.forward_actor(features)?.discrete_probs())?.detach();
             let logits_list = self.forward_q_critic_logits(features)?;
-            let mut vals = Vec::with_capacity(logits_list.len());
-            for logits in &logits_list {
-                let qk = self.decode_q_critic_logits(logits)?;
-                let v = with_autocast(false, || -> Result<Tensor> { Ok(probs.mul(&qk)?.sum(1, false)?) })?;
-                vals.push(v);
-            }
-            Ok(vals)
+            logits_list
+                .iter()
+                .map(|logits| {
+                    let qk = self.decode_q_critic_logits(logits)?;
+                    with_autocast(false, || Ok(probs.mul(&qk)?.sum(1, false)?))
+                })
+                .collect()
         } else {
-            let logits_list = self.forward_critic_logits(features)?;
-            let mut vals = Vec::with_capacity(logits_list.len());
-            for logits in &logits_list {
-                vals.push(self.decode_critic_logits(logits)?);
-            }
-            Ok(vals)
+            self.forward_critic_logits(features)?
+                .iter()
+                .map(|logits| self.decode_critic_logits(logits))
+                .collect()
         }
     }
 
@@ -419,18 +423,7 @@ impl OmniActorCritic {
     /// - When `use_q_critic == false`: `agg_k(V_k(s))`.
     /// - When `use_q_critic == true`: exact policy expectation `V(s) = sum_a pi(a|s) * Q_agg(s, a)`.
     pub fn predict_value(&self, features: &Tensor) -> Result<Tensor> {
-        if self.config.use_q_critic {
-            let q_agg = self.predict_q_values(features)?;
-            let probs = with_autocast(false, || self.forward_actor(features)?.discrete_probs())?;
-            with_autocast(false, || Ok(probs.mul(&q_agg)?.sum(1, false)?))
-        } else {
-            let logits_list = self.forward_critic_logits(features)?;
-            let mut vals = Vec::with_capacity(logits_list.len());
-            for logits in &logits_list {
-                vals.push(self.decode_critic_logits(logits)?);
-            }
-            self.aggregate_values(&vals)
-        }
+        self.predict_value_inner(features, false)
     }
 
     /// Predict slow-EMA target ensemble aggregated state values `[B]` in `F32` under `no_grad`:
@@ -438,18 +431,7 @@ impl OmniActorCritic {
     /// - When `use_q_critic == true`: `V_target(s) = sum_a pi(a|s) * Q_target_agg(s, a)`.
     pub fn predict_target_value(&self, features: &Tensor) -> Result<Tensor> {
         let _ng = no_grad();
-        if self.config.use_q_critic {
-            let q_agg = self.predict_target_q_values(features)?;
-            let probs = with_autocast(false, || self.forward_actor(features)?.discrete_probs())?;
-            with_autocast(false, || Ok(probs.mul(&q_agg)?.sum(1, false)?))
-        } else {
-            let logits_list = self.forward_target_critic_logits(features)?;
-            let mut vals = Vec::with_capacity(logits_list.len());
-            for logits in &logits_list {
-                vals.push(self.decode_critic_logits(logits)?);
-            }
-            self.aggregate_values(&vals)
-        }
+        self.predict_value_inner(features, true)
     }
 
     /// Compute two-hot cross-entropy loss in strict `F32` (AMP-safe) from `[B, num_bins]` logits
@@ -470,11 +452,7 @@ impl OmniActorCritic {
 
     /// Update slow-EMA target critics in place: `target <- (1 - tau) * target + tau * live`.
     pub fn ema_update_targets(&self, tau: f32) -> Result<()> {
-        if !tau.is_finite() || !(0.0..=1.0).contains(&tau) {
-            return Err(OmniError::Invalid(format!(
-                "OmniActorCritic::ema_update_targets: tau must be finite and in [0.0, 1.0], got {tau}"
-            )));
-        }
+        check_prob_f32("OmniActorCritic::ema_update_targets", "tau", tau)?;
         if tau == 0.0 {
             return Ok(());
         }
@@ -589,21 +567,9 @@ pub fn expected_q_actor_loss(
     whiten_adv: bool,
     weights: Option<&Tensor>,
 ) -> Result<(Tensor, Tensor)> {
-    if !return_scale.is_finite() || return_scale <= 0.0 {
-        return Err(OmniError::Invalid(format!(
-            "expected_q_actor_loss: return_scale must be finite and > 0.0, got {return_scale}"
-        )));
-    }
-    if !entropy_coef.is_finite() || entropy_coef < 0.0 {
-        return Err(OmniError::Invalid(format!(
-            "expected_q_actor_loss: entropy_coef must be finite and >= 0.0, got {entropy_coef}"
-        )));
-    }
-    if !ppo_clip_eps.is_finite() || !(0.0..1.0).contains(&ppo_clip_eps) {
-        return Err(OmniError::Invalid(format!(
-            "expected_q_actor_loss: ppo_clip_eps must be finite and in [0.0, 1.0), got {ppo_clip_eps}"
-        )));
-    }
+    check_pos_f32("expected_q_actor_loss", "return_scale", return_scale)?;
+    check_nonneg_f32("expected_q_actor_loss", "entropy_coef", entropy_coef)?;
+    check_unit_open_hi_f32("expected_q_actor_loss", "ppo_clip_eps", ppo_clip_eps)?;
     let OmniPolicyDist::Discrete { logits, .. } = dist else {
         return Err(OmniError::Invalid("expected_q_actor_loss: requires OmniPolicyDist::Discrete".into()));
     };
@@ -732,6 +698,18 @@ pub(super) fn validate_feature_input(
             features.device()
         )));
     }
+    Ok(())
+}
+
+fn copy_and_freeze_module(dst: &dyn Module, src: &dyn Module) -> Result<()> {
+    {
+        let _ng = no_grad();
+        for (d, s) in dst.named_tensors().iter().zip(src.named_tensors()) {
+            d.tensor.copy_from(&s.tensor)?;
+            d.tensor.set_requires_grad(false);
+        }
+    }
+    dst.eval();
     Ok(())
 }
 

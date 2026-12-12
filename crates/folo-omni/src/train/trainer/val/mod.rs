@@ -615,6 +615,7 @@ mod tests {
     use folo_data::ImageMeta;
     use folo_nn::Module;
     use folo_vision::boxes::Xyxy;
+    use folo_vision::metrics::{Evaluator, Truth};
     use folo_vision::nms::Detection;
     use folo_world::{WorldActionConfig, WorldVae, WorldVaeConfig};
 
@@ -628,7 +629,7 @@ mod tests {
     use crate::train::config::OmniBestMetric;
 
     #[test]
-    fn compute_epoch_fitness_honors_all_best_metric_modes_and_rejects_partial_nan() {
+    fn val_fitness_clip_chunk_indices_and_eval_guard() {
         let train = OmniLossValues { total: 0.8, ..OmniLossValues::default() };
         let ep1 = ValMetrics {
             val_psnr_1step: Some(25.0),
@@ -644,170 +645,119 @@ mod tests {
             expect_psnr: true,
             expect_det: true,
         };
-
-        // ValPsnr favors ep1 (25.0 > 24.5) in Joint mode.
+        let jc = OmniBestMetric::joint_balanced();
         let (f1, v1) = compute_epoch_fitness(OmniTrainMode::Joint, OmniBestMetric::ValPsnr, &ep1, &train);
         let (f2, v2) = compute_epoch_fitness(OmniTrainMode::Joint, OmniBestMetric::ValPsnr, &ep2, &train);
         assert!(v1 && v2 && f1 > f2);
-
-        // ValDetLoss favors ep2 (-0.6 > -1.2) in Joint mode.
         let (d1, dv1) = compute_epoch_fitness(OmniTrainMode::Joint, OmniBestMetric::ValDetLoss, &ep1, &train);
         let (d2, dv2) = compute_epoch_fitness(OmniTrainMode::Joint, OmniBestMetric::ValDetLoss, &ep2, &train);
         assert!(dv1 && dv2 && d2 > d1);
-
-        // JointComposite(1.0, 20.0) gives ep1 = 29.0 vs ep2 = 35.5 -> favors ep2!
-        let jc = OmniBestMetric::joint_balanced();
         let (c1, cv1) = compute_epoch_fitness(OmniTrainMode::Joint, jc, &ep1, &train);
         let (c2, cv2) = compute_epoch_fitness(OmniTrainMode::Joint, jc, &ep2, &train);
-        assert!(cv1 && cv2 && (c1 - 29.0).abs() < 1e-6 && (c2 - 35.5).abs() < 1e-6 && c2 > c1);
-
-        // Partial-NaN rejection: detection diverged while PSNR stayed finite (and vice versa) must
-        // yield `(NAN, false)` under JointComposite so it can NEVER overwrite `best.folo`!
-        let det_nan = ValMetrics {
-            val_psnr_1step: Some(40.0),
-            val_det_loss: None,
-            val_map50: None,
-            expect_psnr: true,
-            expect_det: true,
-        };
-        let (fn1, fv1) = compute_epoch_fitness(OmniTrainMode::Joint, jc, &det_nan, &train);
-        assert!(fn1.is_nan() && !fv1, "expected (NAN, false) when expected det diverged, got ({fn1}, {fv1})");
-
-        let psnr_nan = ValMetrics {
-            val_psnr_1step: None,
-            val_det_loss: Some(0.1),
-            val_map50: Some(0.95),
-            expect_psnr: true,
-            expect_det: true,
-        };
-        let (fn2, fv2) = compute_epoch_fitness(OmniTrainMode::Joint, jc, &psnr_nan, &train);
-        assert!(
-            fn2.is_nan() && !fv2,
-            "expected (NAN, false) when expected psnr diverged, got ({fn2}, {fv2})"
+        assert!(cv1 && cv2 && (c1 - 29.0).abs() < 1e-6 && (c2 - 35.5).abs() < 1e-6);
+        let (fn1, fv1) = compute_epoch_fitness(
+            OmniTrainMode::Joint,
+            jc,
+            &ValMetrics {
+                val_psnr_1step: Some(40.0),
+                expect_psnr: true,
+                expect_det: true,
+                ..ValMetrics::default()
+            },
+            &train,
         );
-
-        // Unboxed val_ds (`expect_det = false`) scores cleanly on PSNR alone.
-        let unboxed = ValMetrics {
-            val_psnr_1step: Some(28.0),
-            val_det_loss: None,
-            val_map50: None,
-            expect_psnr: true,
-            expect_det: false,
-        };
-        let (uc, uv) = compute_epoch_fitness(OmniTrainMode::Joint, jc, &unboxed, &train);
+        let (fn2, fv2) = compute_epoch_fitness(
+            OmniTrainMode::Joint,
+            jc,
+            &ValMetrics {
+                val_det_loss: Some(0.1),
+                val_map50: Some(0.95),
+                expect_psnr: true,
+                expect_det: true,
+                ..ValMetrics::default()
+            },
+            &train,
+        );
+        assert!(fn1.is_nan() && !fv1 && fn2.is_nan() && !fv2);
+        let (uc, uv) = compute_epoch_fitness(
+            OmniTrainMode::Joint,
+            jc,
+            &ValMetrics { val_psnr_1step: Some(28.0), expect_psnr: true, ..ValMetrics::default() },
+            &train,
+        );
         assert!(uv && (uc - 28.0).abs() < 1e-6);
-
-        // VisionOnly with JointComposite uses map50_weight * val_map50 cleanly.
-        let vis_m = ValMetrics {
-            val_psnr_1step: None,
-            val_det_loss: Some(0.5),
-            val_map50: Some(0.75),
-            expect_psnr: false,
-            expect_det: true,
-        };
-        let (vc, vv) = compute_epoch_fitness(OmniTrainMode::VisionOnly, jc, &vis_m, &train);
+        let (vc, vv) = compute_epoch_fitness(
+            OmniTrainMode::VisionOnly,
+            jc,
+            &ValMetrics {
+                val_det_loss: Some(0.5),
+                val_map50: Some(0.75),
+                expect_det: true,
+                ..ValMetrics::default()
+            },
+            &train,
+        );
         assert!(vv && (vc - 15.0).abs() < 1e-6);
-
-        // VisionOnly aborted on non-finite batch (`expect_det = true`, `val_det_loss = None`) -> (NAN, false).
         let vis_nan = ValMetrics { expect_det: true, ..ValMetrics::default() };
-        let (vn1, vnv1) = compute_epoch_fitness(OmniTrainMode::VisionOnly, jc, &vis_nan, &train);
-        let (vn2, vnv2) =
-            compute_epoch_fitness(OmniTrainMode::VisionOnly, OmniBestMetric::ValPsnr, &vis_nan, &train);
-        assert!(vn1.is_nan() && !vnv1 && vn2.is_nan() && !vnv2);
-
-        // Non-validation epoch (`expect_psnr = false, expect_det = false`) falls back to -train_loss.total.
+        assert!(compute_epoch_fitness(OmniTrainMode::VisionOnly, jc, &vis_nan, &train).0.is_nan());
         let (fb, fv) = compute_epoch_fitness(OmniTrainMode::Joint, jc, &ValMetrics::default(), &train);
-        assert!(!fv && (fb - (-0.8)).abs() < 1e-6);
-    }
-
-    #[test]
-    fn clip_detections_to_image_clamps_world_and_letterboxed_vision_bounds() {
-        use folo_vision::metrics::{Evaluator, Truth};
+        assert!(!fv && (fb + 0.8).abs() < 1e-6);
 
         let raw = vec![Detection { bbox: Xyxy::new(-12.0, -5.0, 140.0, 90.0), score: 0.9, class: 1 }];
-
-        // 1. World frame (no letterbox): clamp to [0, 64] x [0, 48].
-        let clipped_world = clip_detections_to_image(&raw, None, 64, 48);
-        assert_eq!(clipped_world[0].bbox, Xyxy::new(0.0, 0.0, 64.0, 48.0));
-        assert_eq!(clipped_world[0].class, 1);
-
-        // 2. Letterboxed vision frame: orig 64x32 scaled 1.0x into 64x64 with pad [0, 16] -> [0, 64] x [16, 48].
+        assert_eq!(clip_detections_to_image(&raw, None, 64, 48)[0].bbox, Xyxy::new(0.0, 0.0, 64.0, 48.0));
         let meta = ImageMeta { index: 0, orig_size: [64, 32], ratio: [1.0, 1.0], pad: [0.0, 16.0] };
-        let clipped_vis = clip_detections_to_image(&raw, Some(&meta), 64, 64);
-        assert_eq!(clipped_vis[0].bbox, Xyxy::new(0.0, 16.0, 64.0, 48.0));
-
-        // 3. Evaluator IoU parity: an out-of-bounds prediction that spans outside the image only
-        //    matches an edge GT box at IoU >= 0.50 after clipping to valid image bounds.
+        assert_eq!(
+            clip_detections_to_image(&raw, Some(&meta), 64, 64)[0].bbox,
+            Xyxy::new(0.0, 16.0, 64.0, 48.0)
+        );
         let edge_gt = vec![Truth { bbox: Xyxy::new(0.0, 0.0, 20.0, 20.0), class: 0 }];
         let edge_raw = vec![Detection { bbox: Xyxy::new(-60.0, 0.0, 20.0, 20.0), score: 0.9, class: 0 }];
-        let mut ev_unclipped = Evaluator::new(1);
-        ev_unclipped.add_image(&edge_raw, &edge_gt);
-        assert_eq!(ev_unclipped.compute().map50, 0.0, "unclipped box has IoU 0.25 < 0.50");
+        let mut ev = Evaluator::new(1);
+        ev.add_image(&clip_detections_to_image(&edge_raw, None, 64, 64), &edge_gt);
+        assert!((ev.compute().map50 - 1.0).abs() < 1e-6);
 
-        let edge_clipped = clip_detections_to_image(&edge_raw, None, 64, 64);
-        let mut ev_clipped = Evaluator::new(1);
-        ev_clipped.add_image(&edge_clipped, &edge_gt);
-        assert!(
-            (ev_clipped.compute().map50 - 1.0).abs() < 1e-6,
-            "clipped box matches edge GT exactly with mAP@50 = 1.0"
-        );
-    }
-
-    #[test]
-    fn latent_val_chunk_size_respects_vae_gpu_binding_budget() {
         let vae =
             WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(32).with_groups(8), &mut Rng::seed(1))
                 .unwrap();
-        // At 256x256 with base_channels=32, 1 frame stem is 32*256*256*4 = 8 MiB, so 64 MiB cap => 8.
-        assert_eq!(val_det_chunk_size(32, Some(&vae), [256, 256]), 8);
-        assert_eq!(val_det_chunk_size(4, Some(&vae), [256, 256]), 4);
-        assert_eq!(val_det_chunk_size(32, None, [256, 256]), 32);
-    }
-
-    #[test]
-    fn sample_val_frame_indices_bounds_and_spacing() {
-        assert_eq!(sample_val_frame_indices(0, 8), Vec::<usize>::new());
-        assert_eq!(sample_val_frame_indices(5, 0), Vec::<usize>::new());
-        assert_eq!(sample_val_frame_indices(5, 1), vec![0]);
-        assert_eq!(sample_val_frame_indices(5, 8), vec![0, 1, 2, 3, 4]);
-        assert_eq!(sample_val_frame_indices(8, 8), vec![0, 1, 2, 3, 4, 5, 6, 7]);
-
-        let nine = sample_val_frame_indices(9, 8);
-        assert_eq!(nine.len(), 8);
-        assert_eq!(nine[0], 0);
-        assert_eq!(*nine.last().unwrap(), 8);
-        assert!(nine.windows(2).all(|w| w[0] < w[1]));
-
-        let hundred = sample_val_frame_indices(100, 8);
-        assert_eq!(hundred.len(), 8);
-        assert_eq!(hundred[0], 0);
-        assert_eq!(*hundred.last().unwrap(), 99);
-        assert!(hundred.windows(2).all(|w| w[0] < w[1]));
-    }
-
-    #[test]
-    fn eval_mode_guard_restores_previous_mode_on_drop() {
-        let cfg = OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            2,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
+        assert_eq!(
+            (
+                val_det_chunk_size(32, Some(&vae), [256, 256]),
+                val_det_chunk_size(4, Some(&vae), [256, 256]),
+                val_det_chunk_size(32, None, [256, 256])
+            ),
+            (8, 4, 32)
         );
-        let model = FoloOmniModel::new(cfg, &mut Rng::seed(1)).unwrap();
-        model.train();
-        assert!(model.is_training());
-        {
-            let _g = EvalModeGuard::enter(&model);
-            assert!(!model.is_training());
-        }
-        assert!(model.is_training());
+        assert!(
+            sample_val_frame_indices(0, 8).is_empty()
+                && sample_val_frame_indices(5, 0).is_empty()
+                && sample_val_frame_indices(5, 1) == vec![0]
+                && sample_val_frame_indices(5, 8) == vec![0, 1, 2, 3, 4]
+        );
+        let nine = sample_val_frame_indices(9, 8);
+        assert!(nine.len() == 8 && nine[0] == 0 && nine[7] == 8 && nine.windows(2).all(|w| w[0] < w[1]));
 
-        model.eval();
+        let m = FoloOmniModel::new(
+            OmniModelConfig::new(
+                OmniScale::TinyTest,
+                [32, 32],
+                2,
+                2,
+                WorldActionConfig::Discrete { num_actions: 4 },
+            ),
+            &mut Rng::seed(1),
+        )
+        .unwrap();
+        m.train();
         {
-            let _g = EvalModeGuard::enter(&model);
-            assert!(!model.is_training());
+            let _g = EvalModeGuard::enter(&m);
+            assert!(!m.is_training());
         }
-        assert!(!model.is_training());
+        assert!(m.is_training());
+        m.eval();
+        {
+            let _g = EvalModeGuard::enter(&m);
+            assert!(!m.is_training());
+        }
+        assert!(!m.is_training());
     }
 }

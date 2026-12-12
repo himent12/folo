@@ -136,20 +136,7 @@ fn concat_perception_ctx(
     a: &OmniPerceptionContext,
     b: &OmniPerceptionContext,
 ) -> Result<OmniPerceptionContext> {
-    let join = |x: &Tensor, y: &Tensor| -> Result<Tensor> {
-        let y_c = match_dtype(y, x.dtype())?;
-        Ok(Tensor::cat(&[x.clone(), y_c], 0)?)
-    };
-    Ok(OmniPerceptionContext {
-        n3: join(&a.n3, &b.n3)?,
-        n4: join(&a.n4, &b.n4)?,
-        n5: join(&a.n5, &b.n5)?,
-        s3: join(&a.s3, &b.s3)?,
-        s4: join(&a.s4, &b.s4)?,
-        s5: join(&a.s5, &b.s5)?,
-        delta_n3: join(&a.delta_n3, &b.delta_n3)?,
-        scene_vec: join(&a.scene_vec, &b.scene_vec)?,
-    })
+    a.try_zip_map(b, |x, y| Ok(Tensor::cat(&[x.clone(), match_dtype(y, x.dtype())?], 0)?))
 }
 
 fn take_cached_teacher_ctx(
@@ -359,16 +346,7 @@ pub fn scale_perception_ctx_grad(ctx: &OmniPerceptionContext, alpha: f32) -> Res
     if alpha == 1.0 {
         return Ok(ctx.clone());
     }
-    Ok(OmniPerceptionContext {
-        n3: scale_grad(&ctx.n3, alpha)?,
-        n4: scale_grad(&ctx.n4, alpha)?,
-        n5: scale_grad(&ctx.n5, alpha)?,
-        s3: scale_grad(&ctx.s3, alpha)?,
-        s4: scale_grad(&ctx.s4, alpha)?,
-        s5: scale_grad(&ctx.s5, alpha)?,
-        delta_n3: scale_grad(&ctx.delta_n3, alpha)?,
-        scene_vec: scale_grad(&ctx.scene_vec, alpha)?,
-    })
+    ctx.try_map(|t| scale_grad(t, alpha))
 }
 
 /// Slice the leading `k` rows of an [`OmniPerceptionContext`] (zero-copy when `k == batch`).
@@ -380,16 +358,7 @@ fn slice_perception_ctx(
     if k == batch {
         return Ok(ctx.clone());
     }
-    Ok(OmniPerceptionContext {
-        n3: ctx.n3.narrow(0, 0, k)?.contiguous()?,
-        n4: ctx.n4.narrow(0, 0, k)?.contiguous()?,
-        n5: ctx.n5.narrow(0, 0, k)?.contiguous()?,
-        s3: ctx.s3.narrow(0, 0, k)?.contiguous()?,
-        s4: ctx.s4.narrow(0, 0, k)?.contiguous()?,
-        s5: ctx.s5.narrow(0, 0, k)?.contiguous()?,
-        delta_n3: ctx.delta_n3.narrow(0, 0, k)?.contiguous()?,
-        scene_vec: ctx.scene_vec.narrow(0, 0, k)?.contiguous()?,
-    })
+    ctx.try_map(|t| Ok(t.narrow(0, 0, k)?.contiguous()?))
 }
 
 /// Compute the strictly higher Straight-Flow reference time `t_hi` along the `(z0, x1)` ray:
@@ -491,6 +460,13 @@ pub fn straight_flow_loss(x1_pred: &Tensor, x1_ref: &Tensor, weight_map: &Tensor
     })
 }
 
+fn weighted_cosine_dist_f32(p_f32: &Tensor, q_f32: &Tensor, weight: &Tensor) -> Result<Tensor> {
+    const COS_EPS: f32 = 1e-6;
+    let p_hat = p_f32.div(&p_f32.square()?.sum([1], true)?.add_scalar(COS_EPS)?.sqrt()?)?;
+    let q_hat = q_f32.div(&q_f32.square()?.sum([1], true)?.add_scalar(COS_EPS)?.sqrt()?)?;
+    Ok(p_hat.sub(&q_hat)?.square()?.sum([1], true)?.mul_scalar(0.5)?.mul(weight)?.mean_all()?)
+}
+
 /// Multi-scale (`P3 + P4 + P5`) self-perceptual feature matching loss combining zero-anchored
 /// smooth Charbonnier L1 and epsilon-normalized feature-direction distance
 /// `0.5 * ||p / sqrt(||p||^2 + eps) - q / sqrt(||q||^2 + eps)||^2`, weighted by per-sample
@@ -504,28 +480,13 @@ pub(super) fn self_perceptual_feature_loss(
     target_p345: [&Tensor; 3],
     t_weight: &Tensor,
 ) -> Result<Tensor> {
-    const CHARB_EPS_SQ: f32 = 1e-4;
-    const CHARB_EPS: f32 = 1e-2;
-    const COS_EPS: f32 = 1e-6;
-
     let scale_loss = |p: &Tensor, q: &Tensor| -> Result<Tensor> {
         let p_f32 = match_dtype(p, DType::F32)?;
         let q_f32 = match_dtype(&q.detach(), DType::F32)?;
-
-        let diff = p_f32.sub(&q_f32)?;
-        let charb = diff.square()?.add_scalar(CHARB_EPS_SQ)?.sqrt()?.sub_scalar(CHARB_EPS)?;
-        let l_charb = charb.mul(t_weight)?.mean_all()?;
-
-        let norm_p = p_f32.square()?.sum([1], true)?.add_scalar(COS_EPS)?.sqrt()?;
-        let norm_q = q_f32.square()?.sum([1], true)?.add_scalar(COS_EPS)?.sqrt()?;
-        let p_hat = p_f32.div(&norm_p)?;
-        let q_hat = q_f32.div(&norm_q)?;
-        let cos_dist = p_hat.sub(&q_hat)?.square()?.sum([1], true)?.mul_scalar(0.5)?;
-        let l_cos = cos_dist.mul(t_weight)?.mean_all()?;
-
+        let l_charb = weighted_charbonnier_mean(&p_f32.sub(&q_f32)?, t_weight)?;
+        let l_cos = weighted_cosine_dist_f32(&p_f32, &q_f32, t_weight)?;
         Ok(l_charb.add(&l_cos)?.mul_scalar(0.5)?)
     };
-
     let l3 = scale_loss(pred_p345[0], target_p345[0])?;
     let l4 = scale_loss(pred_p345[1], target_p345[1])?;
     let l5 = scale_loss(pred_p345[2], target_p345[2])?;
@@ -549,25 +510,17 @@ pub fn jepa_future_feat_loss(
             "jepa_future_feat_loss: cosine_weight must be finite and >= 0.0, got {cosine_weight}"
         )));
     }
-    const COS_EPS: f32 = 1e-6;
     with_autocast(false, || -> Result<Tensor> {
         let weight_f32 = match_dtype(weight_4d, DType::F32)?;
         let scale_loss = |p: &Tensor, t: &Tensor| -> Result<Tensor> {
             let p_f32 = match_dtype(p, DType::F32)?;
             let t_f32 = match_dtype(&t.detach(), DType::F32)?;
-            let diff = p_f32.sub(&t_f32)?;
-            // Smooth C-infinity Pseudo-Huber (delta = 1.0): ~0.5 * diff^2 near 0, linear |diff| - 1 at infinity.
-            let huber = diff.square()?.add_scalar(1.0)?.sqrt()?.sub_scalar(1.0)?;
+            let huber = p_f32.sub(&t_f32)?.square()?.add_scalar(1.0)?.sqrt()?.sub_scalar(1.0)?;
             let l_huber = huber.mul(&weight_f32)?.mean_all()?;
             if cosine_weight == 0.0 {
                 return Ok(l_huber);
             }
-            let norm_p = p_f32.square()?.sum([1], true)?.add_scalar(COS_EPS)?.sqrt()?;
-            let norm_t = t_f32.square()?.sum([1], true)?.add_scalar(COS_EPS)?.sqrt()?;
-            let p_hat = p_f32.div(&norm_p)?;
-            let t_hat = t_f32.div(&norm_t)?;
-            let cos_dist = p_hat.sub(&t_hat)?.square()?.sum([1], true)?.mul_scalar(0.5)?;
-            let l_cos = cos_dist.mul(&weight_f32)?.mean_all()?;
+            let l_cos = weighted_cosine_dist_f32(&p_f32, &t_f32, &weight_f32)?;
             Ok(l_huber.add(&l_cos.mul_scalar(cosine_weight)?)?)
         };
         let l3 = scale_loss(&pred.f3, &target.n3)?;

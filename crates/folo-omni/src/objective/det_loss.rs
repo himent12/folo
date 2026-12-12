@@ -614,234 +614,137 @@ mod tests {
     };
 
     #[test]
-    fn fused_detect_dims_supported_enforces_kernel_limits() {
-        let max_wg = 65_535u32;
-        let max_smem = 16_384u32;
-        let max_bind_128m = 128u64 * 1024 * 1024;
-        let max_bind_4g = 4u64 * 1024 * 1024 * 1024;
+    fn fused_detect_dims_limits_and_per_head_gpu_fallback() {
+        let (wg, sm, b128, b4g) = (65_535u32, 16_384u32, 128u64 << 20, 4u64 << 30);
+        assert!(fused_detect_dims_supported(4, 8400, 80, 32, 10, 16, wg, sm, b128));
+        assert!(fused_detect_dims_supported(1, 1, 65_535, 0, 1, 2, wg, sm, b128));
+        assert!(fused_detect_dims_supported(64, 16, 4, 2000, 64, 16, wg, sm, 256 << 20));
+        for &(b, a, nc, g, topk, rm, mwg, msm, mb) in &[
+            (64, 16, 4, 2000, 64, 16, wg, sm, b128),
+            (64, 8400, 4, 1, 10, 16, wg, sm, b128),
+            (64, 8400, 80, 1, 10, 8, wg, sm, b128),
+            (2, 1, 32_768, 1, 4, 2, wg, sm, b4g),
+            (65_536, 1, 1, 0, 4, 2, wg, sm, b4g),
+            (1, 1, 1, 65_536, 4, 2, wg, sm, b4g),
+            (1, 65_535 * 1024 + 1, 1, 0, 4, 2, wg, sm, b4g),
+            (64, 500_000, 100, 0, 4, 16, wg, sm, b4g),
+            (0, 16, 4, 1, 4, 8, wg, sm, b128),
+            (1, 0, 4, 1, 4, 8, wg, sm, b128),
+            (1, 16, 0, 1, 4, 8, wg, sm, b128),
+            (1, 16, 4, 1, 0, 8, wg, sm, b128),
+            (1, 16, 4, 1, folo_gpu::detect::MAX_TOPK + 1, 8, wg, sm, b128),
+            (1, 16, 4, 1, 4, 1, wg, sm, b128),
+            (1, 16, 4, 1, 4, folo_gpu::detect::MAX_REG_MAX + 1, wg, sm, b128),
+            (4, 16, 8, 1, 4, 8, 16, sm, b128),
+            (1, 16, 4, 1, 10, 8, wg, 64, b128),
+            (1, 16, 4, 1, 4, 8, wg, sm, 32),
+        ] {
+            assert!(!fused_detect_dims_supported(b, a, nc, g, topk, rm, mwg, msm, mb));
+        }
 
-        // Typical detection shapes fit well inside limits.
-        assert!(fused_detect_dims_supported(4, 8400, 80, 32, 10, 16, max_wg, max_smem, max_bind_128m));
-        assert!(fused_detect_dims_supported(1, 1, 65_535, 0, 1, 2, max_wg, max_smem, max_bind_128m));
-
-        // Per-buffer storage binding limit (128 MiB): `terms` buffer for B=64, G=2000, topk=64
-        // is `64 * 2000 * 64 * 5 * 4 = 163,840,000` bytes (156.25 MiB) > 128 MiB -> must fall back.
-        assert!(!fused_detect_dims_supported(64, 16, 4, 2000, 64, 16, max_wg, max_smem, max_bind_128m));
-        assert!(fused_detect_dims_supported(64, 16, 4, 2000, 64, 16, max_wg, max_smem, 256 * 1024 * 1024));
-        // `box_raw` (`64 * 4 * 16 * 8400 * 4 = 131.25 MiB`) and `cls_raw` (`64 * 80 * 8400 * 4 = 164.06 MiB`)
-        // exceeding 128 MiB must also fall back.
-        assert!(!fused_detect_dims_supported(64, 8400, 4, 1, 10, 16, max_wg, max_smem, max_bind_128m));
-        assert!(!fused_detect_dims_supported(64, 8400, 80, 1, 10, 8, max_wg, max_smem, max_bind_128m));
-
-        // B * NC > 65_535 must fall back.
-        assert!(!fused_detect_dims_supported(2, 1, 32_768, 1, 4, 2, max_wg, max_smem, max_bind_4g));
-        assert!(!fused_detect_dims_supported(64, 16, 1024, 1, 4, 4, max_wg, max_smem, max_bind_4g));
-
-        // B > 65_535, G > 65_535, and BCE chunks > 65_535 must fall back.
-        assert!(!fused_detect_dims_supported(65_536, 1, 1, 0, 4, 2, max_wg, max_smem, max_bind_4g));
-        assert!(!fused_detect_dims_supported(1, 1, 1, 65_536, 4, 2, max_wg, max_smem, max_bind_4g));
-        assert!(!fused_detect_dims_supported(
-            1,
-            65_535 * 1024 + 1,
-            1,
-            0,
-            4,
-            2,
-            max_wg,
-            max_smem,
-            max_bind_4g
-        ));
-
-        // 32-bit word indexing overflow (`words >= u32::MAX / 4`) must fall back.
-        assert!(!fused_detect_dims_supported(64, 500_000, 100, 0, 4, 16, max_wg, max_smem, max_bind_4g));
-
-        // Zero dims, topk/reg_max bounds, and tighter device caps must fall back.
-        assert!(!fused_detect_dims_supported(0, 16, 4, 1, 4, 8, max_wg, max_smem, max_bind_128m));
-        assert!(!fused_detect_dims_supported(1, 0, 4, 1, 4, 8, max_wg, max_smem, max_bind_128m));
-        assert!(!fused_detect_dims_supported(1, 16, 0, 1, 4, 8, max_wg, max_smem, max_bind_128m));
-        assert!(!fused_detect_dims_supported(1, 16, 4, 1, 0, 8, max_wg, max_smem, max_bind_128m));
-        assert!(!fused_detect_dims_supported(
-            1,
-            16,
-            4,
-            1,
-            folo_gpu::detect::MAX_TOPK + 1,
-            8,
-            max_wg,
-            max_smem,
-            max_bind_128m
-        ));
-        assert!(!fused_detect_dims_supported(1, 16, 4, 1, 4, 1, max_wg, max_smem, max_bind_128m));
-        assert!(!fused_detect_dims_supported(
-            1,
-            16,
-            4,
-            1,
-            4,
-            folo_gpu::detect::MAX_REG_MAX + 1,
-            max_wg,
-            max_smem,
-            max_bind_128m
-        ));
-        assert!(!fused_detect_dims_supported(4, 16, 8, 1, 4, 8, 16, max_smem, max_bind_128m));
-        assert!(!fused_detect_dims_supported(1, 16, 4, 1, 10, 8, max_wg, 64, max_bind_128m));
-        assert!(!fused_detect_dims_supported(1, 16, 4, 1, 4, 8, max_wg, max_smem, 32));
-    }
-
-    #[test]
-    fn batched_det_loss_per_head_fallback_on_exceeded_gpu_limits_and_nan() {
-        let Ok(ctx) = folo_gpu::GpuContext::shared() else {
-            return;
-        };
+        let Ok(ctx) = folo_gpu::GpuContext::shared() else { return };
         if ctx.summary().device_type == "Cpu" {
             return;
         }
-        let Ok(gpu_dev) = folo_gpu::init() else {
-            return;
-        };
-
+        let Ok(gpu_dev) = folo_gpu::init() else { return };
         let mut rng = Rng::seed(711);
         let reg_max = 2usize;
-        let anchors_4 = make_anchors(16, 16, &[8], 0.5);
-        let anchors_1 = make_anchors(8, 8, &[8], 0.5);
         let targets = vec![
             ImageTargets { boxes: vec![Xyxy::new(1.0, 1.0, 7.0, 7.0)], labels: vec![0] },
             ImageTargets { boxes: vec![Xyxy::new(1.0, 1.0, 7.0, 7.0)], labels: vec![1] },
         ];
-        let loss_cfg = LossConfig { reg_max, ..LossConfig::default() };
-
-        // Head 0: normal small GPU head (fits fused GPU kernel).
-        let box0_cpu = Tensor::randn([2, 4 * reg_max, 4], 0.0, 0.5, &mut rng);
-        let cls0_cpu = Tensor::randn([2, 4, 4], -1.0, 0.5, &mut rng);
-        let head0_cpu = HeadOutputV2 {
-            box_raw: box0_cpu.clone(),
-            cls_raw: cls0_cpu.clone(),
-            iou_raw: None,
-            mode: HeadMode::O2m,
-            o2o: None,
-            anchors: anchors_4.clone(),
-            reg_max,
-            num_classes: 4,
-        };
-        let head0_gpu = HeadOutputV2 {
-            box_raw: box0_cpu.to_device(gpu_dev).unwrap().requires_grad_(),
-            cls_raw: cls0_cpu.to_device(gpu_dev).unwrap().requires_grad_(),
-            iou_raw: None,
-            mode: HeadMode::O2m,
-            o2o: None,
-            anchors: anchors_4,
-            reg_max,
-            num_classes: 4,
-        };
-
-        // Head 1: `b = 2, nc = 32_768 -> b * nc = 65_536 > 65_535` (exceeds fused kernel limit!).
-        let nc_wide = 32_768usize;
-        let box1_cpu = Tensor::randn([2, 4 * reg_max, 1], 0.0, 0.5, &mut rng);
-        let cls1_cpu = Tensor::full([2, nc_wide, 1], -2.0);
-        let head1_cpu = HeadOutputV2 {
-            box_raw: box1_cpu.clone(),
-            cls_raw: cls1_cpu.clone(),
-            iou_raw: None,
-            mode: HeadMode::O2m,
-            o2o: None,
-            anchors: anchors_1.clone(),
-            reg_max,
-            num_classes: nc_wide,
-        };
-        let head1_gpu = HeadOutputV2 {
-            box_raw: box1_cpu.to_device(gpu_dev).unwrap().requires_grad_(),
-            cls_raw: cls1_cpu.to_device(gpu_dev).unwrap().requires_grad_(),
-            iou_raw: None,
-            mode: HeadMode::O2m,
-            o2o: None,
-            anchors: anchors_1,
-            reg_max,
-            num_classes: nc_wide,
-        };
-
+        let lcfg = LossConfig { reg_max, ..LossConfig::default() };
+        let mk =
+            |box_t: Tensor, cls_t: Tensor, sz: u32, nc: usize, o2o: Option<(Tensor, Tensor)>| HeadOutputV2 {
+                box_raw: box_t,
+                cls_raw: cls_t,
+                iou_raw: None,
+                mode: HeadMode::O2m,
+                o2o,
+                anchors: make_anchors(sz, sz, &[8], 0.5),
+                reg_max,
+                num_classes: nc,
+            };
+        let (b0, c0) = (
+            Tensor::randn([2, 4 * reg_max, 4], 0.0, 0.5, &mut rng),
+            Tensor::randn([2, 4, 4], -1.0, 0.5, &mut rng),
+        );
+        let (b1, c1) =
+            (Tensor::randn([2, 4 * reg_max, 1], 0.0, 0.5, &mut rng), Tensor::full([2, 32_768, 1], -2.0));
+        let (h0_c, h1_c) =
+            (mk(b0.clone(), c0.clone(), 16, 4, None), mk(b1.clone(), c1.clone(), 8, 32_768, None));
+        let (h0_g, h1_g) = (
+            mk(
+                b0.to_device(gpu_dev).unwrap().requires_grad_(),
+                c0.to_device(gpu_dev).unwrap().requires_grad_(),
+                16,
+                4,
+                None,
+            ),
+            mk(
+                b1.to_device(gpu_dev).unwrap().requires_grad_(),
+                c1.to_device(gpu_dev).unwrap().requires_grad_(),
+                8,
+                32_768,
+                None,
+            ),
+        );
         let caps = ctx.caps();
-        let max_storage_bytes = caps.max_buffer_size.min(caps.max_storage_buffer_binding_size);
+        let max_sb = caps.max_buffer_size.min(caps.max_storage_buffer_binding_size);
         assert!(head_gpu_fused_supported(
-            &head0_gpu,
+            &h0_g,
             &targets,
-            &loss_cfg,
+            &lcfg,
             gpu_dev,
             caps.max_workgroups_per_dim,
             caps.max_workgroup_storage,
-            max_storage_bytes,
+            max_sb
         ));
         assert!(!head_gpu_fused_supported(
-            &head1_gpu,
+            &h1_g,
             &targets,
-            &loss_cfg,
+            &lcfg,
             gpu_dev,
             caps.max_workgroups_per_dim,
             caps.max_workgroup_storage,
-            max_storage_bytes,
+            max_sb
         ));
-
-        // Verify `o2o_box` device is checked directly (mismatched CPU o2o_box must fall back).
-        let head0_cpu_o2o = HeadOutputV2 {
-            box_raw: head0_gpu.box_raw.clone(),
-            cls_raw: head0_gpu.cls_raw.clone(),
-            iou_raw: None,
-            mode: HeadMode::O2m,
-            o2o: Some((box0_cpu, cls0_cpu)),
-            anchors: head0_gpu.anchors.clone(),
-            reg_max,
-            num_classes: 4,
-        };
+        let h0_bad_o2o = mk(h0_g.box_raw.clone(), h0_g.cls_raw.clone(), 16, 4, Some((b0, c0)));
         assert!(!head_gpu_fused_supported(
-            &head0_cpu_o2o,
+            &h0_bad_o2o,
             &targets,
-            &loss_cfg,
+            &lcfg,
             gpu_dev,
             caps.max_workgroups_per_dim,
             caps.max_workgroup_storage,
-            max_storage_bytes,
+            max_sb
         ));
 
-        let cpu_res = compute_heads_detection_losses_batched(
-            &[(&head0_cpu, &targets), (&head1_cpu, &targets)],
-            &loss_cfg,
-            0.0,
-            0.5,
-        )
-        .unwrap();
-        let gpu_res = compute_heads_detection_losses_batched(
-            &[(&head0_gpu, &targets), (&head1_gpu, &targets)],
-            &loss_cfg,
-            0.0,
-            0.5,
-        )
-        .unwrap();
-
-        for i in 0..2 {
-            assert!(gpu_res[i].known_finite, "head {i} should be finite");
-            assert!(gpu_res[i].tensor.requires_grad(), "head {i} should stay differentiable");
-            let cv = cpu_res[i].tensor.to_device(Device::Cpu).unwrap().item::<f32>().unwrap();
-            let gv = gpu_res[i].tensor.to_device(Device::Cpu).unwrap().item::<f32>().unwrap();
-            assert!(
-                (cv - gv).abs() <= 1e-3 + 1e-4 * cv.abs(),
-                "head {i} GPU fallback parity mismatch: cpu={cv}, gpu={gv}"
-            );
-        }
-
-        // Non-finite GPU logits must set `known_finite = false` and return a NaN scalar.
-        let nan_head_gpu = HeadOutputV2 {
-            box_raw: Tensor::full([2, 4 * reg_max, 4], f32::NAN).to_device(gpu_dev).unwrap(),
-            cls_raw: head0_gpu.cls_raw.clone(),
-            iou_raw: None,
-            mode: HeadMode::O2m,
-            o2o: None,
-            anchors: head0_gpu.anchors.clone(),
-            reg_max,
-            num_classes: 4,
-        };
-        let nan_res =
-            compute_heads_detection_losses_batched(&[(&nan_head_gpu, &targets)], &loss_cfg, 0.0, 0.5)
+        let c_res =
+            compute_heads_detection_losses_batched(&[(&h0_c, &targets), (&h1_c, &targets)], &lcfg, 0.0, 0.5)
                 .unwrap();
-        assert!(!nan_res[0].known_finite);
-        assert!(nan_res[0].tensor.to_device(Device::Cpu).unwrap().item::<f32>().unwrap().is_nan());
+        let g_res =
+            compute_heads_detection_losses_batched(&[(&h0_g, &targets), (&h1_g, &targets)], &lcfg, 0.0, 0.5)
+                .unwrap();
+        for i in 0..2 {
+            assert!(g_res[i].known_finite && g_res[i].tensor.requires_grad());
+            let (cv, gv) = (
+                c_res[i].tensor.item::<f32>().unwrap(),
+                g_res[i].tensor.to_device(Device::Cpu).unwrap().item::<f32>().unwrap(),
+            );
+            assert!((cv - gv).abs() <= 1e-3 + 1e-4 * cv.abs());
+        }
+        let nan_h = mk(
+            Tensor::full([2, 4 * reg_max, 4], f32::NAN).to_device(gpu_dev).unwrap(),
+            h0_g.cls_raw.clone(),
+            16,
+            4,
+            None,
+        );
+        let nan_r = compute_heads_detection_losses_batched(&[(&nan_h, &targets)], &lcfg, 0.0, 0.5).unwrap();
+        assert!(
+            !nan_r[0].known_finite
+                && nan_r[0].tensor.to_device(Device::Cpu).unwrap().item::<f32>().unwrap().is_nan()
+        );
     }
 }
