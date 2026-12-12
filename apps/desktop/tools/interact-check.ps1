@@ -88,12 +88,19 @@ function Key([int]$vk, [string]$mods = "") {
 function Keys([string]$text) { [FoloDrive]::Type($script:h, $text); Settle 200 }
 function Wheel([double]$x, [double]$y, [int]$notches) { [FoloDrive]::Wheel($script:h, (D $x), (D $y), 120 * $notches); Settle }
 function Cap { [FoloDrive]::Capture($script:h) }
-# Pixels that animate by themselves (the breathing status dot, a progress shimmer) are learned from two
-# captures of a still state and left out of every comparison; a launch or a resize starts over.
+# Learn pixels that animate by themselves (the breathing status dot, a progress shimmer) from a still
+# window. A launch or a resize starts over.
 $script:mask = $null
 function Learn {
     $a = Cap; Settle 450; $b = Cap
     $m = [FoloDrive]::LiveMask($a, $b, 2)
+    # The first two samples can have identical opacity on opposite sides of a pulse peak.
+    # Sample a different interval before concluding that nothing in this window animates.
+    if ([FoloDrive]::Count($m) -eq 0) {
+        Settle 270; $c = Cap
+        $m = [FoloDrive]::LiveMask($b, $c, 2)
+        $c.Dispose()
+    }
     $a.Dispose(); $b.Dispose()
     $script:mask = if ($script:mask -and $script:mask.Length -eq $m.Length) { [FoloDrive]::Or($script:mask, $m) } else { $m }
 }
