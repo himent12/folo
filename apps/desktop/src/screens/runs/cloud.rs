@@ -491,7 +491,9 @@ impl FoloApp {
 
         let cost = crate::cloud::panel_cost(c, ledger, unverified);
         let limit = match c.deadline.as_deref().and_then(time::parse).filter(|_| !released) {
-            Some(d) => format!("{} · stops by {}", fmt_hours(c.max_hours), time::local_deadline(d, now)),
+            Some(d) => {
+                format!("{} · stop request at {}", fmt_hours(c.max_hours), time::local_deadline(d, now))
+            }
             None => fmt_hours(c.max_hours),
         };
         let synced =

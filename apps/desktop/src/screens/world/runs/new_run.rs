@@ -501,16 +501,16 @@ impl FoloApp {
 
         let hours_box =
             text_box(t, self, hours_input, hours_invalid, tsize::CONTROL_MD, window, cx).w(px(76.));
-        let cap_note = if hours_invalid {
+        let stop_note = if hours_invalid {
             sm(t.danger_text, "Enter 0.25–720 h")
         } else if let Some(price) = offer.as_ref().and_then(|o| o.price_per_hour) {
-            sm_tnum(t.text_tertiary, format!("cap {}", fmt_cost(price * max_hours as f64)))
+            sm_tnum(t.text_tertiary, format!("est. {} at limit", fmt_cost(price * max_hours as f64)))
         } else {
             sm(t.text_tertiary, "hours")
         };
 
         row.child(div().w(px(tsize::SIDEBAR + 40.)).child(world_field(t, "Cloud GPU", gpu_ctl)))
-            .child(world_field(t, "Stop after (h)", hstack(space::S_2).child(hours_box).child(cap_note)))
+            .child(world_field(t, "Stop after (h)", hstack(space::S_2).child(hours_box).child(stop_note)))
             .into_any_element()
     }
 }

@@ -94,7 +94,7 @@ export function EstimateFigures(props: { s: EstimateFiguresState; where: string 
             {s.onCloud.get() && s.cloudPick.offer.get() ? (
               <>
                 {s.cloudCost.get() ? <><dt>Est. cost</dt><dd class="num" class:rough={s.shown.get().rough} class:stale={s.estStale.get()}>{usdRange(s.cloudCost.get()!.lo, s.cloudCost.get()!.hi)}</dd><dd class="cost-note">Training only: booting and the upload come on top.</dd></> : null}
-                {validHours(s.cloudPick.hours.get()) ? <><dt>Limit</dt><dd class="num">{limitText(s.cloudPick.offer.get()!.price_per_hour, s.cloudPick.hours.get()!)}</dd></> : null}
+                {validHours(s.cloudPick.hours.get()) ? <><dt>{s.cloudPick.offer.get()!.price_per_hour === null ? 'Stop after' : 'Est. at limit'}</dt><dd class="num">{limitText(s.cloudPick.offer.get()!.price_per_hour, s.cloudPick.hours.get()!)}</dd></> : null}
               </>
             ) : null}
             {s.memShown.get() ? (

@@ -206,7 +206,7 @@ export default function CloudPanel(props: CloudPanelProps) {
   });
   const now = signal(Date.now());
   effect(() => { if (released.get()) return; const t = setInterval(() => now.set(Date.now()), 30_000); return () => clearInterval(t); });
-  const limit = computed(() => (!released.get() && props.cloud.deadline ? `${hoursText(props.cloud.max_hours)} · stops by ${timeOfDay(props.cloud.deadline)}` : hoursText(props.cloud.max_hours)));
+  const limit = computed(() => (!released.get() && props.cloud.deadline ? `${hoursText(props.cloud.max_hours)} · stop request at ${timeOfDay(props.cloud.deadline)}` : hoursText(props.cloud.max_hours)));
   const recovery = () => props.recovery ?? null;
   const recoveryTone = computed(() => {
     const rec = recovery();

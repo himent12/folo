@@ -287,9 +287,12 @@ impl FoloApp {
             .flex_none();
         let price = offer.as_ref().and_then(|o| o.price_per_hour);
         let limit: SharedString = match (provisions, price) {
-            (true, Some(p)) => format!("The run is stopped and the instance terminated after this long at the latest. It cannot cost more than {}.", fmt_cost(p * hours as f64)).into(),
-            (true, None) => "The run is stopped and the instance terminated after this long at the latest.".into(),
-            (false, _) => "The run is stopped after this long at the latest.".into(),
+            (true, Some(p)) => format!(
+                "FOLO requests a stop and release then. Estimated cost by then is {}. Billing can continue until release is confirmed.",
+                fmt_cost(p * hours as f64)
+            ).into(),
+            (true, None) => "FOLO requests a stop and release then. Billing can continue until release is confirmed.".into(),
+            (false, _) => "FOLO requests a stop at this time. You manage the remote server.".into(),
         };
         let stop_after = hstack(12.)
             .child(field_label(&t, "Stop after").flex_none())
@@ -615,7 +618,7 @@ impl FoloApp {
                         cx,
                     )),
                 ))
-                .child(fact("Limit", limit_text(price, hours, hours_bad).into()))
+                .child(fact(if price.is_some() { "Est. at limit" } else { "Stop after" }, limit_text(price, hours, hours_bad).into()))
         });
         let short = window.viewport_size().height < px(760.);
         let footer = vstack(if short { 6. } else { 10. })

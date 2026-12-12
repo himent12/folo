@@ -80,7 +80,8 @@ describe('New run › Run on', () => {
     const runsOn = qa('.summary .rv', target).find((r) => textOf(q('.rv-k', r)) === 'Runs on');
     expect(textOf(q('.rv-v', runsOn!))).toBe('RunPod · RTX A4000');
     expect(summary(target, 'Est. cost')).toMatch(/^\$\d+\.\d\d–\$\d+\.\d\d$/);
-    expect(summary(target, 'Limit')).toBe(`$${(0.17 * Number(hours.value)).toFixed(2)} at ${hours.value} h`);
+    expect(textOf(target)).toContain('Billing can continue until release is confirmed.');
+    expect(summary(target, 'Est. at limit')).toBe(`$${(0.17 * Number(hours.value)).toFixed(2)} at ${hours.value} h`);
     const config = await start(api, target);
     expect(config.compute).toEqual({ connection_id: 'cc_4d2a', offer_id: 'NVIDIA RTX A4000@community', max_hours: Number(hours.value) });
     expect(config.device).toBe('auto');
@@ -95,7 +96,7 @@ describe('New run › Run on', () => {
     expect(q<HTMLButtonElement>('.start button[type="submit"]', target)!.disabled).toBe(true);
     for (const v of ['1000', '-3', '0', '']) {
       typeIn(hours, v);
-      expect(summary(target, 'Limit')).toBe('');
+      expect(summary(target, 'Est. at limit')).toBe('');
       expect(summary(target, 'Est. time')).not.toBe('Estimating…');
       expect(summary(target, 'Est. cost')).toMatch(/^\$\d+\.\d\d–\$\d+\.\d\d$/);
     }

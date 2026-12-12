@@ -10,7 +10,7 @@ import type {
 } from '$lib/api/types';
 import {
   availabilityNote, DEFAULT_HOURS, hasCloud, MAX_HOURS, maxCost, menuOrder, MIN_HOURS, offerLine, pickOffer,
-  providerName, validHours,
+  providerName, stopAfterHint, validHours,
 } from '$lib/cloud';
 import { pricePerHour, sentence, usd } from '$lib/format';
 import { prefs } from '$lib/prefs';
@@ -458,7 +458,7 @@ export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
                 <Field
                   label="Stop after"
                   for="wrun-hours"
-                  hint={selectedProvisions.get() && maxCostUsd.get() !== null ? `Max ${usd(maxCostUsd.get()!)}` : '0.25–720 hours'}
+                  hint={stopAfterHint(selectedProvisions.get(), maxCostUsd.get())}
                 >
                   <Input
                     id="wrun-hours"

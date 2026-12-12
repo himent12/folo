@@ -7,7 +7,7 @@ import { computed, css, deep, For, Index, signal } from 'fw';
 import { rng } from '$lib/api/mock/rng';
 import type { Augment, DatasetImage as Img } from '$lib/api/types';
 import { isFolo2Arch } from '$lib/arch';
-import { availabilityNote, maxCost, menuOrder, offerLine, validHours } from '$lib/cloud';
+import { availabilityNote, maxCost, menuOrder, offerLine, stopAfterHint, validHours } from '$lib/cloud';
 import DatasetImage from '$lib/detect/DatasetImage';
 import { deviceName, num, pricePerHour, sentence, usd } from '$lib/format';
 import { prefs } from '$lib/prefs';
@@ -44,7 +44,7 @@ export default function TrainingSection(props: { s: RunNewState }) {
   const lrHint = computed(() => (s.optimizer.get() === 'auto' ? `Not used with Auto, which picks ${isFolo2Arch(s.arch.get()) && s.weights.get() === 'none' ? '0.012' : '0.01'}. Choose an optimizer to set it.` : 'Warmup 3 epochs, then linear to 1%.'));
   const useAuto = () => { s.device.set('auto'); document.getElementById('device')?.focus(); };
   const offers = () => cp.offerList.get(), chosen = () => cp.offer.get();
-  const most = () => { const c = chosen(), h = cp.hours.get(); return c && validHours(h) ? maxCost(c.price_per_hour, h) : null; };
+  const estimateAtStop = () => { const c = chosen(), h = cp.hours.get(); return c && validHours(h) ? maxCost(c.price_per_hour, h) : null; };
 
   return (
     <Panel title="3 · Training" id="sec-train">
@@ -103,7 +103,7 @@ export default function TrainingSection(props: { s: RunNewState }) {
                     </>
                   )}
                 </div>
-                <Field label="Stop after" for="hours" error={err().hours} hint={cp.provisions ? `The run is stopped and the instance terminated after this long at the latest.${most() !== null ? ` It cannot cost more than ${usd(most()!)}.` : ''}` : 'The run is stopped after this long at the latest.'}>
+                <Field label="Stop after" for="hours" error={err().hours} hint={stopAfterHint(cp.provisions, estimateAtStop())}>
                   <Input id="hours" type="number" min="0.25" max="720" step="0.25" bind:value={{ get: () => cp.hours.get(), set: (v) => cp.editHours(v) }} oninput={() => cp.hoursEdited.set(true)} invalid={!!err().hours} suffix="hours" />
                 </Field>
                 {cp.provisions && s.spotResumeOn.get() ? (

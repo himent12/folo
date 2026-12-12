@@ -290,7 +290,7 @@ export default function Cloud() {
                             <tr class:ended={!live()}>
                               <td>{gpu(i)}<span class="sub num"><Meta><span><Ident value={i().name} /></span><span>started {ago(i().created)}</span></Meta></span></td>
                               <td class="run">{i().run_id ? <a href={href(`/runs/${i().run_id}`)}>{runName(i().run_id) ?? i().run_id}</a> : <NoValue label="no run" />}</td>
-                              <td>{status(i)}{stopsBy(i()) ? <span class="sub num">stops by {timeOfDay(i().deadline!)}</span> : null}</td>
+                              <td>{status(i)}{stopsBy(i()) ? <span class="sub num">stop request at {timeOfDay(i().deadline!)}</span> : null}</td>
                               <td class="r num">{cost(i())}</td>
                               <td class="act">{live() ? terminateBtn(i) : null}</td>
                             </tr>
@@ -307,7 +307,7 @@ export default function Cloud() {
                         const live = () => isAlive(i().status);
                         return (
                           <li class="m-row" class:ended={!live()}>
-                            <div class="m-main">{gpu(i)}<span class="sub num"><Meta>{status(i)}<span>{cost(i())}</span>{stopsBy(i()) ? <span>stops by {timeOfDay(i().deadline!)}</span> : null}{i().run_id ? <span><a href={href(`/runs/${i().run_id}`)}>{runName(i().run_id) ?? i().run_id}</a></span> : null}</Meta></span></div>
+                            <div class="m-main">{gpu(i)}<span class="sub num"><Meta>{status(i)}<span>{cost(i())}</span>{stopsBy(i()) ? <span>stop request at {timeOfDay(i().deadline!)}</span> : null}{i().run_id ? <span><a href={href(`/runs/${i().run_id}`)}>{runName(i().run_id) ?? i().run_id}</a></span> : null}</Meta></span></div>
                             {live() ? terminateBtn(i) : null}
                           </li>
                         );
