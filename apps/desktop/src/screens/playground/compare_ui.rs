@@ -275,6 +275,20 @@ impl FoloApp {
         } else {
             format!("{side} · {model_name} · {status}")
         };
+        // A narrow pane has room for identity plus a count. Timing stays available
+        // in the tooltip and Delta. During inspection mirror the active label here
+        // even when its outlined box has too few visible pixels to fit a chip.
+        let active = state.boxes.iter().find(|item| item.highlight);
+        let readout = match (state.loading, state.error.is_some(), active) {
+            (false, false, Some(b)) if self.play_boxes && self.play_labels => {
+                let name = b.label.as_deref().unwrap_or_default();
+                b.score.map_or_else(|| name.to_string(), |score| format!("{name} {score:.2}"))
+            }
+            (false, false, _) if self.play_stage_width(window) < 760. => state
+                .count
+                .map_or_else(String::new, |n| if n == 1 { "1 det".into() } else { format!("{n} dets") }),
+            _ => status,
+        };
         let header = row(6.)
             .id(header_id)
             .h(px(30.))
@@ -287,9 +301,10 @@ impl FoloApp {
             .child(text(ty::SM, t.text_primary).med().grow_min0().ellipsis().child(model_name.to_string()))
             .child(
                 text(ty::SM, if state.error.is_some() { t.danger_text } else { t.text_tertiary })
-                    .flex_none()
+                    .max_w(px(self.play_stage_width(window) * 0.23))
                     .tnum()
-                    .child(status),
+                    .ellipsis()
+                    .child(readout),
             );
         let retry_overlay = state.error.map(|msg| {
             let retry = self.play_ctx(window, cx).retry(retry_key, move |a, _, cx| {

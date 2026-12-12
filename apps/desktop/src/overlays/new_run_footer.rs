@@ -288,10 +288,10 @@ impl FoloApp {
         let price = offer.as_ref().and_then(|o| o.price_per_hour);
         let limit: SharedString = match (provisions, price) {
             (true, Some(p)) => format!(
-                "FOLO requests a stop and release then. Estimated cost by then is {}. Billing can continue until release is confirmed.",
+                "At this limit, FOLO requests shutdown and release (estimated cost {}). Billing can continue until release is confirmed.",
                 fmt_cost(p * hours as f64)
             ).into(),
-            (true, None) => "FOLO requests a stop and release then. Billing can continue until release is confirmed.".into(),
+            (true, None) => "At this limit, FOLO requests shutdown and release. Billing can continue until release is confirmed.".into(),
             (false, _) => "FOLO requests a stop at this time. You manage the remote server.".into(),
         };
         let stop_after = hstack(12.)

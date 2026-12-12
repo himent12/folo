@@ -272,7 +272,16 @@ impl FoloApp {
                     cx,
                 )))
             });
-        let header = detail_header(&t, title, subtitle, actions);
+        // On compact completed runs, preserve the run name and primary action.
+        // Keep secondary commands in a separate row with their normal tab order.
+        let header = if self.content_width(window) < 960. && actions.len() >= 4 {
+            let primary = actions.pop().into_iter().collect();
+            vstack(4.)
+                .child(detail_header(&t, title, subtitle, primary))
+                .child(hstack(8.).flex_wrap().children(actions))
+        } else {
+            detail_header(&t, title, subtitle, actions)
+        };
 
         // Leave room for both chart footers below a failure message on short windows.
         let short = window.viewport_size().height < px(700.);

@@ -266,15 +266,17 @@ impl FoloApp {
             .children(model_b_block)
             .when(!no_models, |d| {
                 let best_el = best_conf.map(|c| {
+                    // A supplies the suggested operating point for both models.
+                    let source = if compare_on { "A’s best F1" } else { "best F1" };
                     if (c - self.play_conf).abs() < 0.0005 {
                         text(ty::SM, t.text_tertiary)
-                            .child(format!("At best F1 ({})", fmt_conf(c)))
+                            .child(format!("At {source} ({})", fmt_conf(c)))
                             .into_any_element()
                     } else {
                         self.play_ctx(window, cx).link(
                             &t,
                             "play-best-conf",
-                            format!("Use {} (best F1)", fmt_conf(c)),
+                            format!("Use {source} ({})", fmt_conf(c)),
                             -4.,
                             move |this, w, cx| {
                                 this.set_play_conf(c, cx);

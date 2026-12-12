@@ -12,7 +12,7 @@ use folo_ui::{
 use super::{
     ScreenDivExt, empty_panel, hstack, panel_col, sm, sm_tnum, sync_disabled_focus, tip, vstack, w_fix,
 };
-use crate::api::{LabelImage, LabelImageStatus, LabelJob, LabelSource};
+use crate::api::{LabelImage, LabelImageStatus, LabelJob};
 use crate::app::FoloApp;
 use crate::controls::Btn;
 use crate::label::{EditTool, LabelImageFilter, filter_label_images, previous_labeled_frame};
@@ -549,16 +549,7 @@ impl FoloApp {
                     "Select a box on the image or list to delete it",
                 ),
             };
-            let (st_label, st_tone) = match (active.status, active.reviewed, active.source) {
-                (LabelImageStatus::Labeled, true, Some(LabelSource::Manual)) => {
-                    ("Edited · Reviewed", Tone::Success)
-                }
-                (LabelImageStatus::Labeled, true, _) => ("Reviewed", Tone::Success),
-                (LabelImageStatus::Labeled, false, _) => ("To review", Tone::Accent),
-                (LabelImageStatus::Labeling, _, _) => ("Labeling…", Tone::Accent),
-                (LabelImageStatus::Pending, _, _) => ("Pending", Tone::Neutral),
-                (LabelImageStatus::Failed, _, _) => ("Failed", Tone::Danger),
-            };
+            let (st_label, st_tone) = super::filmstrip::review_status(&active);
             vstack(8.)
                 .pad_xy(12., 8.)
                 .rule_b(t)

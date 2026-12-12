@@ -110,8 +110,8 @@ export const maxCost = (price: number | null, hours: number): number | null => (
 /** The deadline triggers a stop request. Provider billing can continue during release. */
 export function stopAfterHint(provisions: boolean, estimate: number | null): string {
   if (!provisions) return 'FOLO requests a stop at this time. You manage the remote server.';
-  const cost = estimate === null ? '' : ` Estimated cost by then is ${usd(estimate)}.`;
-  return `FOLO requests a stop and release at this time.${cost} Billing can continue until release is confirmed.`;
+  const cost = estimate === null ? '' : ` (estimated cost ${usd(estimate)})`;
+  return `At this limit, FOLO requests shutdown and release${cost}. Billing can continue until release is confirmed.`;
 }
 
 export const limitText = (price: number | null, hours: number): string => { const most = maxCost(price, hours); return most === null ? hoursText(hours) : `${usd(most)} at ${hoursText(hours)}`; };

@@ -103,6 +103,9 @@ impl FoloApp {
         let (paint_cell, wheel_cell, bounds_cell) =
             (args.bounds_cell.clone(), args.bounds_cell.clone(), args.bounds_cell);
         let (hover_boxes, paint_boxes) = (args.boxes.clone(), args.boxes);
+        // Keep the compact thumbnail rules out of the interactive A/B workspace.
+        // The image renderer still separates colliding chips and prioritizes focus.
+        let reveal_labels = self.play_compare.enabled;
         let (dims, zoom, pan, is_b, pad_px, show_labels, image) =
             (args.dims, args.zoom, args.pan, args.is_b, args.pad_px, args.show_labels, args.image);
 
@@ -200,7 +203,7 @@ impl FoloApp {
                                 zoom,
                                 pan,
                                 show_labels,
-                                false,
+                                reveal_labels,
                                 0.,
                             );
                         },
