@@ -155,6 +155,38 @@ impl FoloApp {
         }
     }
 
+    fn step_label_drag(
+        &mut self,
+        pos: folo_ui::Point<folo_ui::Pixels>,
+        active: bool,
+        commit: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        type UpdateFn = fn(&mut FoloApp, folo_ui::Point<folo_ui::Pixels>, &mut Context<FoloApp>);
+        type FinishFn = fn(&mut FoloApp, &mut Context<FoloApp>);
+        let ops: [(bool, UpdateFn, FinishFn); 2] = [
+            (
+                self.label.editor.transforming.is_some(),
+                Self::update_label_box_transform,
+                Self::finish_label_box_transform,
+            ),
+            (self.label.editor.drawing.is_some(), Self::update_label_box_draw, Self::finish_label_box_draw),
+        ];
+        let mut hit = false;
+        for (on, update, finish) in ops {
+            if on {
+                hit = true;
+                if active || commit {
+                    update(self, pos, cx);
+                }
+                if !active {
+                    finish(self, cx);
+                }
+            }
+        }
+        hit
+    }
+
     pub fn on_drag_move(&mut self, ev: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if !self.pointer_moved {
             self.pointer_moved = true;
@@ -176,20 +208,7 @@ impl FoloApp {
             }
             return;
         }
-        if self.label.editor.transforming.is_some() {
-            if left_down {
-                self.update_label_box_transform(ev.position, cx);
-            } else {
-                self.finish_label_box_transform(cx);
-            }
-            return;
-        }
-        if self.label.editor.drawing.is_some() {
-            if left_down {
-                self.update_label_box_draw(ev.position, cx);
-            } else {
-                self.finish_label_box_draw(cx);
-            }
+        if self.step_label_drag(ev.position, left_down, false, cx) {
             return;
         }
         let Some(id) = self.drag.as_ref().map(|d| d.id) else { return };
@@ -209,14 +228,7 @@ impl FoloApp {
         {
             cx.notify();
         }
-        if self.label.editor.transforming.is_some() {
-            self.update_label_box_transform(ev.position, cx);
-            self.finish_label_box_transform(cx);
-        }
-        if self.label.editor.drawing.is_some() {
-            self.update_label_box_draw(ev.position, cx);
-            self.finish_label_box_draw(cx);
-        }
+        self.step_label_drag(ev.position, false, true, cx);
         self.finish_slider_drag(cx);
     }
 
@@ -258,16 +270,14 @@ impl FoloApp {
         let folder = self.themes.folder.clone().unwrap_or_else(crate::theme::catalog::custom_folder);
         self.themes_loading = true;
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            let catalog = cx.background_executor().spawn(async move { Catalog::load(&folder) }).await;
-            this.update(cx, |this, cx| {
-                this.themes = catalog;
-                this.themes_loading = false;
+        self.spawn_bg(
+            cx,
+            move || Catalog::load(&folder),
+            |this, catalog, cx| {
+                (this.themes, this.themes_loading) = (catalog, false);
                 this.apply_theme(cx);
-            })
-            .ok();
-        })
-        .detach();
+            },
+        );
     }
 
     pub(crate) fn sync_frame_appearance(&mut self, window: &Window) {
@@ -294,26 +304,17 @@ impl FoloApp {
             return true;
         };
         self.close_checking = true;
-        let handle = window.window_handle();
-        cx.spawn(async move |this, cx| {
-            let stops =
-                cx.background_executor()
-                    .spawn(async move {
-                        crate::api::http::runs_now(&url).map(|r| crate::overlays::closing_stops(&r))
-                    })
-                    .await;
-            handle
-                .update(cx, |_, window, cx| {
-                    this.update(cx, |this, cx| {
-                        this.close_checking = false;
-                        if this.should_close_with(stops, window, cx) {
-                            window.remove_window();
-                        }
-                    })
-                })
-                .ok();
-        })
-        .detach();
+        self.spawn_bg_window(
+            window,
+            cx,
+            move || crate::api::http::runs_now(&url).map(|r| crate::overlays::closing_stops(&r)),
+            |this, stops, window, cx| {
+                this.close_checking = false;
+                if this.should_close_with(stops, window, cx) {
+                    window.remove_window();
+                }
+            },
+        );
         false
     }
 
@@ -371,13 +372,11 @@ impl FoloApp {
                 mode: crate::window_state::closing_mode(mode, self.shown_mode),
                 display: window.display(cx).and_then(|d| d.uuid().ok()).map(|u| u.to_string()),
             }),
-            theme: None,
-            dark_theme: None,
-            light_theme: None,
             spawn_server: Some(self.spawn_server),
             server_url: self.saved_server_url.as_deref().and_then(super::connection::persistable_server_url),
             reduce_motion: (self.reduce_motion != os_prefers_reduced_motion()).then_some(self.reduce_motion),
             sidebar_collapsed: Some(self.sidebar_collapsed),
+            ..State::default()
         };
         state.set_theme_prefs(&self.theme_prefs);
         if let Err(e) = crate::window_state::save(path, &state) {
@@ -385,29 +384,20 @@ impl FoloApp {
         }
     }
 
-    fn run_without_modal(
+    fn run_if_clear(
         &mut self,
+        close_palette: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>),
     ) {
-        if !self.modal_open() {
-            if self.palette.is_some() {
-                self.close_palette(window, cx);
-            }
-            f(self, window, cx);
+        if self.modal_open() || (!close_palette && self.palette.is_some()) {
+            return;
         }
-    }
-
-    fn run_unblocked(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>),
-    ) {
-        if !self.modal_open() && self.palette.is_none() {
-            f(self, window, cx);
+        if close_palette && self.palette.is_some() {
+            self.close_palette(window, cx);
         }
+        f(self, window, cx);
     }
 
     fn focus_step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -580,27 +570,21 @@ impl FoloApp {
         let activations = window.window_activations();
         if activations != self.window_activations {
             self.window_activations = activations;
+            let mut extra = Vec::new();
             match &self.route {
                 Route::Overview | Route::Datasets => {
                     self.refresh_list_if_idle(super::lists::List::Datasets, cx);
-                    self.ds_recheck.extend(
-                        self.store
-                            .dataset
-                            .iter()
-                            .filter(|(id, l)| !l.is_loading() && !self.ds_reads.contains_key(id.as_str()))
-                            .map(|(id, _)| id.clone()),
+                    extra.extend(
+                        self.store.dataset.iter().filter(|(_, l)| !l.is_loading()).map(|(id, _)| id.clone()),
                     );
                 }
-                Route::Dataset(id) if !self.ds_reads.contains_key(id) => {
-                    self.ds_recheck.insert(id.clone());
-                }
+                Route::Dataset(id) => extra.push(id.clone()),
                 _ => {}
             }
-            if let Some(id) = self.inspector.as_ref().map(|i| &i.dataset)
-                && !self.ds_reads.contains_key(id)
-            {
-                self.ds_recheck.insert(id.clone());
+            if let Some(i) = &self.inspector {
+                extra.push(i.dataset.clone());
             }
+            self.ds_recheck.extend(extra.into_iter().filter(|id| !self.ds_reads.contains_key(id)));
         }
     }
 }
@@ -610,12 +594,10 @@ impl Render for FoloApp {
         self.sync_pending_frame(window, cx);
         self.narrow = window.viewport_size().width < px(1120.);
         self.last_scale_factor = window.scale_factor();
-        self.shown_mode = if window.is_fullscreen() {
-            crate::window_state::WindowMode::Fullscreen
-        } else if window.is_maximized() {
-            crate::window_state::WindowMode::Maximized
-        } else {
-            crate::window_state::WindowMode::Windowed
+        self.shown_mode = match (window.is_fullscreen(), window.is_maximized()) {
+            (true, _) => crate::window_state::WindowMode::Fullscreen,
+            (false, true) => crate::window_state::WindowMode::Maximized,
+            (false, false) => crate::window_state::WindowMode::Windowed,
         };
         let t = theme(cx);
         self.ensure_core(cx);
@@ -668,34 +650,36 @@ impl Render for FoloApp {
             .line_height(px(ty::BASE.line))
             .text_color(t.text_primary)
             .bg(t.bg_app);
-        macro_rules! on_nav {
-            ($el:expr, $($act:ty => $route:expr),* $(,)?) => {
-                $el $(.on_action(cx.listener(|this, _: &$act, w, cx| this.nav_shortcut($route, w, cx))))*
+        macro_rules! on_actions {
+            ($el:expr, nav: [$($na:ty => $nr:expr),* $(,)?], act: [$($aa:ty => |$t:ident, $w:ident, $c:ident| $body:expr),* $(,)?]) => {
+                $el
+                    $(.on_action(cx.listener(|this, _: &$na, w, cx| this.nav_shortcut($nr, w, cx))))*
+                    $(.on_action(cx.listener(|$t, _: &$aa, $w, $c| $body)))*
             };
         }
-        on_nav!(root,
-            GoOverview => Route::Overview, GoDatasets => Route::Datasets, GoRuns => Route::Runs,
-            GoModels => Route::Models, GoBenchmarks => Route::Benches, GoPlayground => Route::Playground,
-            GoLabeling => Route::LabelJobs, GoWorld => Route::World, GoSettings => Route::Settings,
+        on_actions!(root,
+            nav: [
+                GoOverview => Route::Overview, GoDatasets => Route::Datasets, GoRuns => Route::Runs,
+                GoModels => Route::Models, GoBenchmarks => Route::Benches, GoPlayground => Route::Playground,
+                GoLabeling => Route::LabelJobs, GoWorld => Route::World, GoSettings => Route::Settings,
+            ],
+            act: [
+                OpenPalette => |this, w, cx| this.open_palette(w, cx),
+                NewRunAction => |this, w, cx| this.run_if_clear(true, w, cx, |t, w, cx| t.open_new_run(None, w, cx)),
+                ToggleTheme => |this, _w, cx| this.toggle_theme(cx),
+                ToggleSidebar => |this, w, cx| this.run_if_clear(false, w, cx, |t, w, cx| t.toggle_sidebar(w, cx)),
+                ToggleFullscreen => |_this, w, _cx| w.toggle_fullscreen(),
+                Back => |this, w, cx| this.run_if_clear(false, w, cx, Self::back),
+                Forward => |this, w, cx| this.run_if_clear(false, w, cx, Self::forward),
+                OpenImage => |this, w, cx| this.run_if_clear(true, w, cx, Self::pick_image),
+                Submit => |this, w, cx| this.handle_submit(w, cx),
+                FocusNext => |this, w, cx| this.focus_step(true, w, cx),
+                FocusPrev => |this, w, cx| this.focus_step(false, w, cx),
+                NextRegion => |this, w, cx| this.cycle_region(true, w, cx),
+                PrevRegion => |this, w, cx| this.cycle_region(false, w, cx),
+                Dismiss => |this, w, cx| this.dismiss(w, cx),
+            ]
         )
-        .on_action(cx.listener(|this, _: &OpenPalette, w, cx| this.open_palette(w, cx)))
-        .on_action(cx.listener(|this, _: &NewRunAction, w, cx| {
-            this.run_without_modal(w, cx, |t, w, cx| t.open_new_run(None, w, cx))
-        }))
-        .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| this.toggle_theme(cx)))
-        .on_action(cx.listener(|this, _: &ToggleSidebar, w, cx| {
-            this.run_unblocked(w, cx, |t, w, cx| t.toggle_sidebar(w, cx))
-        }))
-        .on_action(cx.listener(|_, _: &ToggleFullscreen, w, _| w.toggle_fullscreen()))
-        .on_action(cx.listener(|this, _: &Back, w, cx| this.run_unblocked(w, cx, Self::back)))
-        .on_action(cx.listener(|this, _: &Forward, w, cx| this.run_unblocked(w, cx, Self::forward)))
-        .on_action(cx.listener(|this, _: &OpenImage, w, cx| this.run_without_modal(w, cx, Self::pick_image)))
-        .on_action(cx.listener(|this, _: &Submit, w, cx| this.handle_submit(w, cx)))
-        .on_action(cx.listener(|this, _: &FocusNext, w, cx| this.focus_step(true, w, cx)))
-        .on_action(cx.listener(|this, _: &FocusPrev, w, cx| this.focus_step(false, w, cx)))
-        .on_action(cx.listener(|this, _: &NextRegion, w, cx| this.cycle_region(true, w, cx)))
-        .on_action(cx.listener(|this, _: &PrevRegion, w, cx| this.cycle_region(false, w, cx)))
-        .on_action(cx.listener(|this, _: &Dismiss, w, cx| this.dismiss(w, cx)))
         .capture_key_down(cx.listener(|this, ev: &folo_ui::KeyDownEvent, _, cx| {
             this.pointer_moved = false;
             if matches!(

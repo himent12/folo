@@ -113,6 +113,25 @@ fn load_state<T>(l: &Load<T>) -> (bool, bool, bool) {
     (l.needs_fetch(), l.ready().is_some(), l.error().is_some())
 }
 
+macro_rules! list_slot_mut {
+    ($self:expr, $list:expr, |$s:ident| $body:expr) => {
+        match $list {
+            List::Datasets => {
+                let $s = &mut $self.store.datasets;
+                $body
+            }
+            List::Models => {
+                let $s = &mut $self.store.models;
+                $body
+            }
+            List::Runs => {
+                let $s = &mut $self.store.runs;
+                $body
+            }
+        }
+    };
+}
+
 impl FoloApp {
     /// Returns `(needs_fetch, ready, failed)` for `list`.
     pub(super) fn list_state(&self, list: List) -> (bool, bool, bool) {
@@ -124,19 +143,11 @@ impl FoloApp {
     }
 
     pub(super) fn set_list_idle(&mut self, list: List) {
-        match list {
-            List::Datasets => self.store.datasets = Load::Idle,
-            List::Models => self.store.models = Load::Idle,
-            List::Runs => self.store.runs = Load::Idle,
-        }
+        list_slot_mut!(self, list, |s| *s = Load::Idle);
     }
 
     pub(super) fn set_list_loading(&mut self, list: List) {
-        match list {
-            List::Datasets => self.store.datasets = Load::Loading,
-            List::Models => self.store.models = Load::Loading,
-            List::Runs => self.store.runs = Load::Loading,
-        }
+        list_slot_mut!(self, list, |s| *s = Load::Loading);
     }
 
     pub(super) fn fetch_list(&mut self, list: List, cx: &mut Context<Self>) {
@@ -182,46 +193,39 @@ impl FoloApp {
             }
             Err(e) => {
                 if !loaded {
-                    match list {
-                        List::Datasets => self.store.datasets = Load::Failed(e),
-                        List::Models => self.store.models = Load::Failed(e),
-                        List::Runs => self.store.runs = Load::Failed(e),
-                    }
+                    list_slot_mut!(self, list, |s| *s = Load::Failed(e));
                 }
                 None
             }
         }
     }
 
+    fn fetch_list_with<T: Send + 'static>(
+        &mut self,
+        list: List,
+        ticket: u64,
+        cx: &mut Context<Self>,
+        call: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static,
+        install: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        self.fetch(cx, call, move |this, r, cx| {
+            if let Some(v) = this.take_list_answer(list, ticket, r) {
+                install(this, v, cx);
+            }
+        });
+    }
+
     fn fetch_list_as(&mut self, list: List, ticket: u64, cx: &mut Context<Self>) {
         match list {
-            List::Datasets => self.fetch(
+            List::Datasets => self.fetch_list_with(
+                list,
+                ticket,
                 cx,
-                |api| api.datasets(),
-                move |this, r, cx| {
-                    if let Some(l) = this.take_list_answer(list, ticket, r) {
-                        this.install_datasets(l, ticket, cx);
-                    }
-                },
+                |a| a.datasets(),
+                move |this, l, cx| this.install_datasets(l, ticket, cx),
             ),
-            List::Models => self.fetch(
-                cx,
-                |api| api.models(),
-                move |this, r, cx| {
-                    if let Some(l) = this.take_list_answer(list, ticket, r) {
-                        this.install_models(l, cx);
-                    }
-                },
-            ),
-            List::Runs => self.fetch(
-                cx,
-                |api| api.runs(),
-                move |this, r, cx| {
-                    if let Some(l) = this.take_list_answer(list, ticket, r) {
-                        this.install_runs(l, cx);
-                    }
-                },
-            ),
+            List::Models => self.fetch_list_with(list, ticket, cx, |a| a.models(), Self::install_models),
+            List::Runs => self.fetch_list_with(list, ticket, cx, |a| a.runs(), Self::install_runs),
         }
     }
 
@@ -399,17 +403,23 @@ impl FoloApp {
         }
     }
 
+    fn needs_model_arch_probe(&self, id: &str) -> bool {
+        !self.store.model_archs.contains_key(id)
+            && !self.store.probed_model_archs.contains(id)
+            && !self.store.probing_model_archs.contains(id)
+    }
+
     pub(super) fn probe_model_arch(&mut self, id: &str, cx: &mut Context<Self>) {
         let t = id.trim();
-        if !self.can_probe_arch() || t.is_empty() || t.contains(['/', '\\']) || t.ends_with(".folo") {
-            return;
-        }
-        if self.store.model_archs.contains_key(id)
-            || self.store.probed_model_archs.contains(id)
-            || !self.store.probing_model_archs.insert(id.to_string())
+        if !self.can_probe_arch()
+            || t.is_empty()
+            || t.contains(['/', '\\'])
+            || t.ends_with(".folo")
+            || !self.needs_model_arch_probe(id)
         {
             return;
         }
+        self.store.probing_model_archs.insert(id.to_string());
         let (probe_gen, id, mid) = (self.store.arch_probe_gen, id.to_string(), id.to_string());
         self.fetch(
             cx,
@@ -428,11 +438,7 @@ impl FoloApp {
             .ready()
             .into_iter()
             .flatten()
-            .filter(|m| {
-                !self.store.model_archs.contains_key(&m.id)
-                    && !self.store.probed_model_archs.contains(&m.id)
-                    && !self.store.probing_model_archs.contains(&m.id)
-            })
+            .filter(|m| self.needs_model_arch_probe(&m.id))
             .map(|m| m.id.clone())
             .collect();
         for id in ids {
@@ -543,9 +549,7 @@ impl FoloApp {
         self.ds_recheck.remove(id);
         self.ds_reads.remove(id);
         self.list_tickets.forget_detail(id);
-        if self.ds_scroll_anchor.as_ref().is_some_and(|a| a.dataset == id) {
-            self.ds_scroll_anchor = None;
-        }
+        self.clear_scroll_anchor_for(id);
         if self.inspector.as_ref().is_some_and(|i| i.dataset == id) {
             self.take_inspector(cx);
             (self.inspector_return, self.restore_pending) = (None, true);

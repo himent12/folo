@@ -1,21 +1,27 @@
 //! Driving select menus in headless tests via real key presses and pointer clicks.
 
-use folo_ui::{HeadlessApp, WindowHandle};
+use folo_ui::{HeadlessApp, PlatformInput, WindowHandle};
 
 use super::FoloApp;
 use super::tests::drive;
 
+fn send_input(app: &mut HeadlessApp, window: WindowHandle<FoloApp>, ev: PlatformInput, frame: bool) {
+    app.simulate_input(window.into(), ev);
+    app.run_until_idle();
+    if frame {
+        app.frame(window.into());
+    }
+}
+
 /// Dispatches a key down + key up pair with idle and frame pumps between them.
 pub(crate) fn press(app: &mut HeadlessApp, window: WindowHandle<FoloApp>, key: &str) {
-    use folo_ui::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
+    use folo_ui::{KeyDownEvent, KeyUpEvent, Keystroke};
     let keystroke = Keystroke::parse(key).unwrap();
     for ev in [
         PlatformInput::KeyDown(KeyDownEvent { keystroke: keystroke.clone(), is_held: false }),
         PlatformInput::KeyUp(KeyUpEvent { keystroke }),
     ] {
-        app.simulate_input(window.into(), ev);
-        app.run_until_idle();
-        app.frame(window.into());
+        send_input(app, window, ev, true);
     }
 }
 
@@ -32,33 +38,24 @@ pub(crate) fn click_n_at(
     y: f32,
     click_count: usize,
 ) {
-    use folo_ui::{
-        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px,
-    };
+    use folo_ui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point, px};
     let (position, modifiers, button) = (point(px(x), px(y)), Modifiers::default(), MouseButton::Left);
-    app.simulate_input(
-        window.into(),
-        PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }),
-    );
-    app.run_until_idle();
-    app.frame(window.into());
-    app.simulate_input(
-        window.into(),
-        PlatformInput::MouseDown(MouseDownEvent {
-            button,
-            position,
-            modifiers,
-            click_count,
-            first_mouse: false,
-        }),
-    );
-    app.run_until_idle();
-    app.simulate_input(
-        window.into(),
-        PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count }),
-    );
-    app.run_until_idle();
-    app.frame(window.into());
+    for (ev, frame) in [
+        (PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), true),
+        (
+            PlatformInput::MouseDown(MouseDownEvent {
+                button,
+                position,
+                modifiers,
+                click_count,
+                first_mouse: false,
+            }),
+            false,
+        ),
+        (PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count }), true),
+    ] {
+        send_input(app, window, ev, frame);
+    }
 }
 
 /// Focuses select `key`, opens it with Enter, and returns its measured trigger bounds.

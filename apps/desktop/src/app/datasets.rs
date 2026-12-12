@@ -56,28 +56,36 @@ fn is_dataset_error(e: &ApiError) -> bool {
     e.code == "dataset_not_found" || crate::screens::dataset_problem(e).is_some()
 }
 
+fn remove_if_failed<V>(map: &mut std::collections::HashMap<String, Load<V>>, id: &str) {
+    if map.get(id).is_some_and(|l| l.error().is_some()) {
+        map.remove(id);
+    }
+}
+
 impl FoloApp {
-    fn clear_pending_scroll_anchor(&mut self, id: &str, check_recheck: bool) {
+    fn clear_scroll_anchor(&mut self, id: &str, only_pending: bool, check_recheck: bool) {
         if (!check_recheck || !self.ds_recheck.contains(id))
-            && self.ds_scroll_anchor.as_ref().is_some_and(|a| a.dataset == id && a.pending_recheck)
+            && self
+                .ds_scroll_anchor
+                .as_ref()
+                .is_some_and(|a| a.dataset == id && (!only_pending || a.pending_recheck))
         {
             self.ds_scroll_anchor = None;
         }
     }
 
-    fn clear_scroll_anchor_for(&mut self, id: &str) {
-        if self.ds_scroll_anchor.as_ref().is_some_and(|a| a.dataset == id) {
-            self.ds_scroll_anchor = None;
-        }
+    pub(super) fn clear_scroll_anchor_for(&mut self, id: &str) {
+        self.clear_scroll_anchor(id, false, false);
     }
 
     fn is_images_aligned(&self, id: &str, offset: u32) -> bool {
         self.store.images.get(id).and_then(|l| l.ready()).is_some_and(|l| l.len() == offset as usize)
     }
 
-    fn is_detail_superseded_by_list(&self, id: &str, order: u64, fresh: &Dataset) -> bool {
-        order < self.list_tickets.list_installed(List::Datasets)
-            && self.store.dataset_summary(id).is_some_and(|s| dataset_summary_changed(s, fresh))
+    fn is_detail_stale(&self, id: &str, order: u64, fresh: &Dataset) -> bool {
+        order < self.list_tickets.detail_ticket(id)
+            || (order < self.list_tickets.list_installed(List::Datasets)
+                && self.store.dataset_summary(id).is_some_and(|s| dataset_summary_changed(s, fresh)))
     }
 
     fn install_dataset_detail(&mut self, id: String, order: u64, d: Dataset) {
@@ -210,11 +218,11 @@ impl FoloApp {
                     return;
                 }
                 if order < this.list_tickets.detail_ticket(&b) {
-                    return this.clear_pending_scroll_anchor(&b, true);
+                    return this.clear_scroll_anchor(&b, true, true);
                 }
                 match r {
                     Ok(d) => {
-                        if this.is_detail_superseded_by_list(&b, order, &d) {
+                        if this.is_detail_stale(&b, order, &d) {
                             if in_place {
                                 this.ds_recheck.insert(b);
                             } else {
@@ -235,10 +243,10 @@ impl FoloApp {
                             } else if deferred && !this.inspecting(&b) {
                                 this.retry_failed_image_page(&b, cx);
                             } else {
-                                this.clear_pending_scroll_anchor(&b, false);
+                                this.clear_scroll_anchor(&b, true, false);
                             }
                         } else {
-                            this.clear_pending_scroll_anchor(&b, true);
+                            this.clear_scroll_anchor(&b, true, true);
                         }
                         this.install_dataset_detail(b, order, d);
                     }
@@ -250,13 +258,13 @@ impl FoloApp {
                             }
                             this.clear_scroll_anchor_for(&b);
                         } else {
-                            this.clear_pending_scroll_anchor(&b, true);
+                            this.clear_scroll_anchor(&b, true, true);
                         }
                         this.list_tickets.note_detail(&b, order);
                         this.store.dataset.insert(b, Load::Failed(e));
                     }
                     Err(e) => {
-                        this.clear_pending_scroll_anchor(&b, !in_place);
+                        this.clear_scroll_anchor(&b, true, !in_place);
                         if !in_place {
                             this.store.dataset.insert(b, Load::Failed(e));
                         }
@@ -272,13 +280,9 @@ impl FoloApp {
             && self.store.dataset_summary(id).is_some()
         {
             self.store.dataset.remove(id);
-            if self.store.images.get(id).is_some_and(|l| l.error().is_some()) {
-                self.store.images.remove(id);
-            }
+            remove_if_failed(&mut self.store.images, id);
             self.failed_pages.remove(id);
-            if self.store.previews.get(id).is_some_and(|l| l.error().is_some()) {
-                self.store.previews.remove(id);
-            }
+            remove_if_failed(&mut self.store.previews, id);
         }
         if !self.inspecting(id) && self.ds_recheck.contains(id) {
             if !self.store.dataset.contains_key(id) {
@@ -308,6 +312,31 @@ impl FoloApp {
         drop_textures(textures, cx);
     }
 
+    fn fail_or_retry_page(
+        &mut self,
+        id: String,
+        generation: u64,
+        (offset, attempt): (u32, u8),
+        error: ApiError,
+        clear_failed_unaligned: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_images_aligned(&id, offset) {
+            self.images_more.remove(&id);
+            if clear_failed_unaligned {
+                self.failed_pages.remove(&id);
+            }
+            return false;
+        }
+        if is_transient_page_error(&error) && attempt < IMAGE_PAGE_MAX_RETRIES {
+            self.schedule_image_page_retry(id, generation, offset, attempt, cx);
+            return false;
+        }
+        self.images_more.remove(&id);
+        self.failed_pages.insert(id, FailedImagePage { offset, error });
+        true
+    }
+
     fn load_images_from(
         &mut self,
         id: String,
@@ -334,17 +363,10 @@ impl FoloApp {
                         return;
                     }
                     Err(e) => {
-                        if !this.is_images_aligned(&id, offset) {
-                            this.images_more.remove(&id);
-                            this.failed_pages.remove(&id);
-                            return;
+                        if this.fail_or_retry_page(id, generation, (offset, attempt), e, true, cx) {
+                            cx.notify();
                         }
-                        if is_transient_page_error(&e) && attempt < IMAGE_PAGE_MAX_RETRIES {
-                            return this.schedule_image_page_retry(id, generation, offset, attempt, cx);
-                        }
-                        this.images_more.remove(&id);
-                        this.failed_pages.insert(id, FailedImagePage { offset, error: e });
-                        return cx.notify();
+                        return;
                     }
                 };
                 let list = match this.store.images.get_mut(&id) {
@@ -362,8 +384,7 @@ impl FoloApp {
                 list.extend(page.images);
                 let next = offset + got;
                 this.failed_pages.remove(&id);
-                *this.ds_filter_cache.borrow_mut() = None;
-                *this.ds_split_counts.borrow_mut() = None;
+                (*this.ds_filter_cache.borrow_mut(), *this.ds_split_counts.borrow_mut()) = (None, None);
                 if got > 0 && u64::from(next) < page.total {
                     this.load_images_from(id, generation, next, 0, cx);
                 } else {
@@ -383,25 +404,20 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) {
         let (backend, wait) = (self.backend_gen, IMAGE_PAGE_RETRY * (1u32 << attempt));
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(wait).await;
-            this.update(cx, |this, cx| {
-                if this.images_more.get(&id) != Some(&generation) {
-                    return;
-                }
-                if this.backend_gen != backend || !this.is_images_aligned(&id, offset) {
-                    this.images_more.remove(&id);
-                    return;
-                }
-                if let Some(cached) = this.cached_revisioned_dataset(&id) {
-                    this.revalidate_and_load_images_from(id, generation, offset, attempt + 1, cached, cx);
-                } else {
-                    this.load_images_from(id, generation, offset, attempt + 1, cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
+        self.spawn_after(wait, cx, move |this, cx| {
+            if this.images_more.get(&id) != Some(&generation) {
+                return;
+            }
+            if this.backend_gen != backend || !this.is_images_aligned(&id, offset) {
+                this.images_more.remove(&id);
+                return;
+            }
+            if let Some(cached) = this.cached_revisioned_dataset(&id) {
+                this.revalidate_and_load_images_from(id, generation, offset, attempt + 1, cached, cx);
+            } else {
+                this.load_images_from(id, generation, offset, attempt + 1, cx);
+            }
+        });
     }
 
     fn revalidate_and_load_images_from(
@@ -427,8 +443,7 @@ impl FoloApp {
                     && !this.inspector.as_ref().is_some_and(|i| i.dataset == id && i.want.is_some());
                 match r {
                     Ok(fresh) => {
-                        let superseded = order < this.list_tickets.detail_ticket(&id)
-                            || this.is_detail_superseded_by_list(&id, order, &fresh);
+                        let superseded = this.is_detail_stale(&id, order, &fresh);
                         let unchanged = still_aligned
                             && fresh.revision.is_some()
                             && fresh.revision == cached.revision
@@ -460,18 +475,8 @@ impl FoloApp {
                             this.ensure_dataset(&id, cx);
                         }
                     }
-                    Err(e)
-                        if still_aligned
-                            && is_transient_page_error(&e)
-                            && attempt < IMAGE_PAGE_MAX_RETRIES =>
-                    {
-                        this.schedule_image_page_retry(id, generation, offset, attempt, cx);
-                    }
                     Err(e) => {
-                        this.images_more.remove(&id);
-                        if still_aligned {
-                            this.failed_pages.insert(id, FailedImagePage { offset, error: e });
-                        }
+                        this.fail_or_retry_page(id, generation, (offset, attempt), e, false, cx);
                     }
                 }
                 cx.notify();

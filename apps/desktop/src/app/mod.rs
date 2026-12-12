@@ -441,12 +441,15 @@ impl FoloApp {
             input
         };
         let server_url = text_input("http://127.0.0.1:7878", "http://127.0.0.1:7878", cx);
-        let ds_search = sub_input("Filter by name or path", cx, |_, _, _| {});
-        let run_search = sub_input("Filter by name, dataset or arch", cx, |_, _, _| {});
-        let model_search = sub_input("Filter by name, class or arch", cx, |_, _, _| {});
-        let bench_search = sub_input("Search benchmarks", cx, |_, _, _| {});
-        let label_search = sub_input("Filter by name or class", cx, |_, _, _| {});
-        let play_thresh_filter = sub_input("Filter classes…", cx, |_, _, _| {});
+        let [ds_search, run_search, model_search, bench_search, label_search, play_thresh_filter] = [
+            "Filter by name or path",
+            "Filter by name, dataset or arch",
+            "Filter by name, class or arch",
+            "Search benchmarks",
+            "Filter by name or class",
+            "Filter classes…",
+        ]
+        .map(|p| sub_input(p, cx, |_, _, _| {}));
         let ds_img_search = sub_input("Search files", cx, |this, text, _| {
             if let Route::Dataset(id) = &this.route {
                 this.ds_img_dataset = Some(id.clone());
@@ -703,5 +706,51 @@ impl FoloApp {
             async {}
         }));
         this
+    }
+
+    /// Runs `work` on the background executor, then applies the result on the UI thread.
+    pub(super) fn spawn_bg<T: Send + 'static>(
+        &self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> T + Send + 'static,
+        apply: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        let task = cx.background_executor().spawn(async move { work() });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            this.update(cx, |this, cx| apply(this, res, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Runs `work` on the background executor, then applies the result with `window` on the UI thread.
+    pub(super) fn spawn_bg_window<T: Send + 'static>(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> T + Send + 'static,
+        apply: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let handle = window.window_handle();
+        let task = cx.background_executor().spawn(async move { work() });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            handle.update(cx, |_, w, cx| this.update(cx, |this, cx| apply(this, res, w, cx))).ok();
+        })
+        .detach();
+    }
+
+    /// Runs `apply` on the UI thread after `wait`.
+    pub(super) fn spawn_after(
+        &self,
+        wait: std::time::Duration,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, apply).ok();
+        })
+        .detach();
     }
 }

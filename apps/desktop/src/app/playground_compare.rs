@@ -7,30 +7,51 @@ use folo_ui::{Context, SharedString};
 
 use crate::api::*;
 use crate::screens::playground::{
-    CompareClassFilter, ComparePaneCaption, CompareSideExport, ExportPalette, PlayPredMeta,
-    compare_detections_json, compare_pane_caption_parts, effective_conf, export_filename,
-    filter_detections_with_per_class, pick_default_model_b, render_annotated_compare_png,
-    render_annotated_single_png, render_image_to_rgba, summarize_comparison, thresholds_match,
-    write_export_bytes,
+    CompareClassFilter, ComparePaneCaption, CompareSideExport, ExportPalette, compare_detections_json,
+    compare_pane_caption_parts, effective_conf, export_filename, filter_detections_with_per_class,
+    pick_default_model_b, render_annotated_compare_png, render_annotated_single_png, render_image_to_rgba,
+    summarize_comparison, thresholds_match, write_export_bytes,
 };
 use crate::store::Load;
 use crate::theme::theme;
 use crate::ui::*;
 
-use super::playground::normalize_box_names;
-use super::{FoloApp, PLAY_CONF_FLOOR, Route, act};
+use super::{FoloApp, PLAY_CONF_FLOOR, act};
 
 impl FoloApp {
-    fn meta_is_fresh(
-        &self,
-        meta: &PlayPredMeta,
-        model_id: &str,
-        per_class: &BTreeMap<u32, f32>,
-        e2e: bool,
-    ) -> bool {
+    fn pred_is_fresh(&self, is_b: bool) -> bool {
+        let (pending, ready, model_id, meta, e2e) = if is_b {
+            (
+                self.play_compare.pred_b_pending,
+                self.play_compare.pred_b.ready().is_some(),
+                self.play_compare.model_b.as_deref(),
+                self.play_compare.pred_b_meta.as_ref(),
+                self.play_b_e2e(),
+            )
+        } else {
+            (
+                self.play_pred_pending,
+                self.play_pred.ready().is_some(),
+                self.play_model.as_deref(),
+                self.play_compare.pred_a_meta.as_ref(),
+                self.play_a_e2e(),
+            )
+        };
+        let Some(id) = model_id.filter(|_| !pending && ready) else { return false };
+        let Some(meta) = meta else {
+            return !is_b
+                && self.play_pred_for.as_ref().is_none_or(|(g, m)| *g == self.play_image_gen && m == id);
+        };
+        let per_b;
+        let per_class = if is_b {
+            per_b = self.play_per_class_b();
+            &per_b
+        } else {
+            &self.play_thresholds.per_class
+        };
         meta.matches_current(
             self.play_image_gen,
-            model_id,
+            id,
             self.play_iou,
             self.play_target,
             self.play_conf,
@@ -41,31 +62,12 @@ impl FoloApp {
 
     /// True when Model A's `Load::Ready` prediction matches current stage, model, device, IoU, and thresholds.
     pub(crate) fn pred_a_is_fresh(&self) -> bool {
-        if self.play_pred_pending || self.play_pred.ready().is_none() {
-            return false;
-        }
-        let Some(model_id) = self.play_model.as_deref() else { return false };
-        match &self.play_compare.pred_a_meta {
-            Some(meta) => {
-                self.meta_is_fresh(meta, model_id, &self.play_thresholds.per_class, self.play_a_e2e())
-            }
-            None => {
-                self.play_pred_for.as_ref().is_none_or(|(g, m)| *g == self.play_image_gen && m == model_id)
-            }
-        }
+        self.pred_is_fresh(false)
     }
 
     /// True when Model B's `Load::Ready` prediction matches current stage, model, device, IoU, and thresholds.
     pub(crate) fn pred_b_is_fresh(&self) -> bool {
-        if self.play_compare.pred_b_pending || self.play_compare.pred_b.ready().is_none() {
-            return false;
-        }
-        let Some(model_id) = self.play_compare.model_b.as_deref() else { return false };
-        let per_b = self.play_per_class_b();
-        self.play_compare
-            .pred_b_meta
-            .as_ref()
-            .is_some_and(|meta| self.meta_is_fresh(meta, model_id, &per_b, self.play_b_e2e()))
+        self.pred_is_fresh(true)
     }
 
     pub(super) fn pred_b_thresholds_stale(&self) -> bool {
@@ -79,6 +81,14 @@ impl FoloApp {
 
     pub(super) fn pred_b_needs_rerun(&self) -> bool {
         self.pred_b_thresholds_stale() || (!self.play_compare.pred_b_pending && !self.pred_b_is_fresh())
+    }
+
+    fn fresh_pred(&self, is_b: bool) -> Option<&PredictResponse> {
+        if is_b {
+            self.pred_b_is_fresh().then(|| self.play_compare.pred_b.ready()).flatten()
+        } else {
+            self.pred_a_is_fresh().then(|| self.play_pred.ready()).flatten()
+        }
     }
 
     pub(crate) fn has_play_export_json(&self) -> bool {
@@ -163,34 +173,35 @@ impl FoloApp {
         let b_pending = std::mem::replace(&mut self.play_compare.pred_b_pending, false);
         let (prev_a_classes, next_a_id) =
             (self.play_shown_model().map(|m| m.classes.clone()), self.play_compare.model_b.clone());
-        std::mem::swap(&mut self.play_model, &mut self.play_compare.model_b);
-        std::mem::swap(&mut self.play_model_run, &mut self.play_compare.model_b_run);
-        std::mem::swap(&mut self.play_pred, &mut self.play_compare.pred_b);
-        std::mem::swap(&mut self.play_pred_for, &mut self.play_compare.pred_b_for);
-        std::mem::swap(&mut self.play_compare.pred_a_meta, &mut self.play_compare.pred_b_meta);
-        std::mem::swap(&mut self.play_pred_dim, &mut self.play_compare.pred_b_dim);
-        std::mem::swap(&mut self.play_fetched_floor, &mut self.play_compare.fetched_floor_b);
-        std::mem::swap(&mut self.play_fetched_per_class, &mut self.play_compare.fetched_per_class_b);
+        macro_rules! swap_ab {
+            ($(($a:expr, $b:expr)),* $(,)?) => { $(std::mem::swap(&mut $a, &mut $b);)* };
+        }
+        swap_ab!(
+            (self.play_model, self.play_compare.model_b),
+            (self.play_model_run, self.play_compare.model_b_run),
+            (self.play_pred, self.play_compare.pred_b),
+            (self.play_pred_for, self.play_compare.pred_b_for),
+            (self.play_compare.pred_a_meta, self.play_compare.pred_b_meta),
+            (self.play_pred_dim, self.play_compare.pred_b_dim),
+            (self.play_fetched_floor, self.play_compare.fetched_floor_b),
+            (self.play_fetched_per_class, self.play_compare.fetched_per_class_b),
+        );
         self.remap_play_thresholds_for_model(prev_a_classes, next_a_id.as_deref());
         self.play_compare.class_filter = match self.play_compare.class_filter {
             CompareClassFilter::OnlyA => CompareClassFilter::OnlyB,
             CompareClassFilter::OnlyB => CompareClassFilter::OnlyA,
             other => other,
         };
-        self.clear_play_hover();
-        self.play_compare.clear_hover();
+        self.clear_all_play_hover();
         self.play_class = None;
         if self.play_image.is_some() {
-            if b_pending
-                || matches!(self.play_pred, Load::Loading)
-                || (matches!(self.play_pred, Load::Ready(_)) && !self.pred_a_is_fresh())
-            {
+            let need = |pending, pred: &Load<PredictResponse>, fresh: bool| {
+                pending || matches!(pred, Load::Loading) || (matches!(pred, Load::Ready(_)) && !fresh)
+            };
+            if need(b_pending, &self.play_pred, self.pred_a_is_fresh()) {
                 self.run_predict(cx);
             }
-            if a_pending
-                || matches!(self.play_compare.pred_b, Load::Loading)
-                || (matches!(self.play_compare.pred_b, Load::Ready(_)) && !self.pred_b_is_fresh())
-            {
+            if need(a_pending, &self.play_compare.pred_b, self.pred_b_is_fresh()) {
                 self.run_predict_b(cx);
             }
         }
@@ -198,12 +209,7 @@ impl FoloApp {
     }
 
     pub fn play_shown_model_b(&self) -> Option<&Model> {
-        self.store.model(self.play_compare.model_b.as_deref()?)
-    }
-
-    pub(super) fn play_model_b_made_by(&self, run: &str, made: &[String]) -> bool {
-        self.play_compare.model_b.as_ref().is_some_and(|m| made.contains(m))
-            || self.play_compare.model_b_run.as_deref() == Some(run)
+        self.play_model_ref(true)
     }
 
     pub(super) fn drop_play_model_b(&mut self, name: Option<String>) {
@@ -240,18 +246,12 @@ impl FoloApp {
             pick_default_model_b(self.play_shown_model(), models)
                 .map(|m| (m.id.clone(), m.name.clone(), m.run_id.clone()))
         });
-        if let Some(gone) = self
-            .play_compare
-            .model_b_gone
-            .take()
-            .filter(|_| self.play_image.is_some() || self.route == Route::Playground)
-        {
-            let body = next.as_ref().map_or_else(
-                || "No other model is left.".to_string(),
-                |(_, name, _)| format!("Model B now uses {name}."),
-            );
-            self.toast(Tone::Neutral, format!("{gone} was deleted"), Some(body.into()), cx);
-        }
+        let body = next.as_ref().map_or_else(
+            || "No other model is left.".to_string(),
+            |(_, name, _)| format!("Model B now uses {name}."),
+        );
+        let gone = self.play_compare.model_b_gone.take();
+        self.toast_deleted_model(gone, body, cx);
         if let Some((id, _, run)) = next {
             (self.play_compare.model_b, self.play_compare.model_b_run) = (Some(id), run);
             self.run_predict_b(cx);
@@ -260,42 +260,17 @@ impl FoloApp {
 
     pub(super) fn clear_play_pred_b(&mut self) {
         self.cancel_pred_b_in_flight();
-        (self.play_compare.pred_b, self.play_compare.pred_b_for, self.play_compare.pred_b_meta) =
-            (Load::Idle, None, None);
+        self.clear_stage_pred(true);
         self.play_compare.clear_hover();
     }
 
     pub fn rerun_predict_b(&mut self, cx: &mut Context<Self>) {
-        (self.play_compare.pred_b_for, self.play_compare.pred_b_meta, self.play_compare.pred_b_dim) =
-            (None, None, false);
-        self.run_predict_b(cx);
+        self.rerun_stage_predict(true, cx);
     }
 
     /// Runs real inference for Model B (server or local GPU/CPU) with independent sequence cancellation.
     pub fn run_predict_b(&mut self, cx: &mut Context<Self>) {
-        if !self.play_compare.enabled {
-            return;
-        }
-        self.ensure_play_model_b();
-        let Some(model) = self.play_compare.model_b.clone().filter(|_| self.play_image.is_some()) else {
-            return;
-        };
-        let per_b = self.play_per_class_b();
-        self.play_compare.pred_b_seq += 1;
-        let (seq, line) = (self.play_compare.pred_b_seq, self.play_compare.line_b.clone());
-        let Some((floor, key)) =
-            self.dispatch_stage_predict(model, per_b.clone(), &line, cx, move |this, key, meta, r, _| {
-                this.play_pred_b_answered_with_meta(seq, key, Some(meta), r);
-            })
-        else {
-            return;
-        };
-        (self.play_compare.fetched_floor_b, self.play_compare.fetched_per_class_b) = (floor, per_b);
-        if self.play_compare.pred_b_for.as_ref() != Some(&key) {
-            (self.play_compare.pred_b, self.play_compare.pred_b_meta) = (Load::Loading, None);
-            self.play_compare.clear_hover();
-        }
-        self.play_compare.pred_b_pending = true;
+        self.start_stage_predict(true, cx);
     }
 
     #[cfg(test)]
@@ -305,36 +280,7 @@ impl FoloApp {
         key: (u64, String),
         r: ApiResult<PredictResponse>,
     ) {
-        self.play_pred_b_answered_with_meta(seq, key, None, r);
-    }
-
-    fn play_pred_b_answered_with_meta(
-        &mut self,
-        seq: u64,
-        key: (u64, String),
-        meta: Option<PlayPredMeta>,
-        r: ApiResult<PredictResponse>,
-    ) {
-        if seq != self.play_compare.pred_b_seq {
-            return;
-        }
-        if let Err(e) = &r
-            && e.code == "server_unreachable"
-        {
-            self.store.note_reachability(Some(e));
-        }
-        let r = r.map(|mut p| {
-            normalize_box_names(&mut p);
-            p
-        });
-        self.play_compare.pred_b_meta = if r.is_ok() { meta } else { None };
-        (
-            self.play_compare.pred_b,
-            self.play_compare.pred_b_for,
-            self.play_compare.pred_b_pending,
-            self.play_compare.pred_b_dim,
-        ) = (r.into(), Some(key), false, false);
-        self.play_compare.clear_hover();
+        self.finish_stage_predict(true, seq, key, None, r);
     }
 
     fn filter_boxes_a<'a>(&self, boxes: &'a [ScoredBox]) -> Vec<&'a ScoredBox> {
@@ -346,18 +292,24 @@ impl FoloApp {
         )
     }
 
-    fn play_model_name(&self, is_b: bool) -> &str {
-        if is_b {
-            self.play_shown_model_b()
-                .map(|m| m.name.as_str())
-                .or(self.play_compare.model_b.as_deref())
-                .unwrap_or("model-b")
-        } else {
-            self.play_shown_model()
-                .map(|m| m.name.as_str())
-                .or(self.play_model.as_deref())
-                .unwrap_or("model-a")
-        }
+    fn compare_side_export<'a>(
+        &'a self,
+        is_b: bool,
+        model: &'a str,
+        e2e: bool,
+        per_class: &'a BTreeMap<u32, f32>,
+        pred: Option<&'a PredictResponse>,
+        boxes: Option<&'a [&'a ScoredBox]>,
+    ) -> Option<CompareSideExport<'a>> {
+        let model_id = if is_b { self.play_compare.model_b.as_deref() } else { self.play_model.as_deref() };
+        pred.zip(boxes).map(|(pred, boxes)| CompareSideExport {
+            model,
+            model_id: model_id.unwrap_or(""),
+            iou: (!e2e).then_some(self.play_iou),
+            per_class_conf: (!per_class.is_empty()).then_some(per_class),
+            pred,
+            boxes,
+        })
     }
 
     /// Builds the current Playground JSON export payload (Single or Compare mode) from fresh predictions.
@@ -368,7 +320,7 @@ impl FoloApp {
         let img = self.play_image.as_ref()?;
         let (image_name, model_a_name, e2e_a, eff_class) =
             (img.name.as_ref(), self.play_model_name(false), self.play_a_e2e(), self.play_effective_class());
-        let pred_a = self.pred_a_is_fresh().then(|| self.play_pred.ready()).flatten();
+        let pred_a = self.fresh_pred(false);
         if !self.play_compare.enabled {
             let vis = self.filter_boxes_a(&pred_a?.boxes);
             let json = crate::screens::playground::detections_json(
@@ -384,7 +336,7 @@ impl FoloApp {
                 (s, export_filename(image_name, model_a_name, None, "json"), plural(vis.len(), "detection"))
             }));
         }
-        let pred_b = self.pred_b_is_fresh().then(|| self.play_compare.pred_b.ready()).flatten();
+        let pred_b = self.fresh_pred(true);
         if pred_a.is_none() && pred_b.is_none() {
             return None;
         }
@@ -395,39 +347,16 @@ impl FoloApp {
             self.play_per_class_b(),
         );
         let cmp = summarize_comparison(vis_a.as_deref(), vis_b.as_deref(), pred_a, pred_b);
-        fn mk<'a>(
-            model: &'a str,
-            model_id: &'a str,
-            iou: Option<f32>,
-            per_class: &'a BTreeMap<u32, f32>,
-            pred: Option<&'a PredictResponse>,
-            boxes: Option<&'a [&'a ScoredBox]>,
-        ) -> Option<CompareSideExport<'a>> {
-            pred.zip(boxes).map(|(pred, boxes)| CompareSideExport {
-                model,
-                model_id,
-                iou,
-                per_class_conf: (!per_class.is_empty()).then_some(per_class),
-                pred,
-                boxes,
-            })
-        }
-        let side_a = mk(
+        let side_a = self.compare_side_export(
+            false,
             model_a_name,
-            self.play_model.as_deref().unwrap_or(""),
-            (!e2e_a).then_some(self.play_iou),
+            e2e_a,
             &self.play_thresholds.per_class,
             pred_a,
             vis_a.as_deref(),
         );
-        let side_b = mk(
-            model_b_name,
-            self.play_compare.model_b.as_deref().unwrap_or(""),
-            (!e2e_b).then_some(self.play_iou),
-            &per_class_b,
-            pred_b,
-            vis_b.as_deref(),
-        );
+        let side_b =
+            self.compare_side_export(true, model_b_name, e2e_b, &per_class_b, pred_b, vis_b.as_deref());
         let json = compare_detections_json(
             image_name,
             (img.width, img.height),
@@ -508,27 +437,6 @@ impl FoloApp {
         .detach();
     }
 
-    pub(super) fn save_export_bytes(
-        &mut self,
-        suggested: String,
-        ok_title: impl Into<SharedString>,
-        err_title: impl Into<SharedString>,
-        summary: String,
-        bytes_out: Vec<u8>,
-        cx: &mut Context<Self>,
-    ) {
-        self.save_export_file(
-            suggested,
-            ok_title,
-            err_title,
-            move |path| {
-                write_export_bytes(path, &bytes_out)?;
-                Ok(summary)
-            },
-            cx,
-        );
-    }
-
     pub(super) fn save_text_export(
         &mut self,
         built: anyhow::Result<(String, String, String)>,
@@ -539,7 +447,17 @@ impl FoloApp {
         let err_title = err_title.into();
         match built {
             Ok((text, suggested, summary)) => {
-                self.save_export_bytes(suggested, ok_title, err_title, summary, text.into_bytes(), cx)
+                let bytes_out = text.into_bytes();
+                self.save_export_file(
+                    suggested,
+                    ok_title,
+                    err_title,
+                    move |path| {
+                        write_export_bytes(path, &bytes_out)?;
+                        Ok(summary)
+                    },
+                    cx,
+                );
             }
             Err(e) => self.toast(Tone::Danger, err_title, Some(e.to_string().into()), cx),
         }
@@ -584,7 +502,7 @@ impl FoloApp {
             self.play_labels,
             cx.text_system().clone(),
         );
-        let fresh_a = self.pred_a_is_fresh().then(|| self.play_pred.ready()).flatten();
+        let fresh_a = self.fresh_pred(false);
         let boxes_a: Vec<ScoredBox> =
             fresh_a.map(|p| self.filter_boxes_a(&p.boxes).into_iter().cloned().collect()).unwrap_or_default();
         let (suggested, compare_extra): (
@@ -593,7 +511,7 @@ impl FoloApp {
         ) = if !self.play_compare.enabled {
             (export_filename(&image_name, &model_a_name, None, "png"), None)
         } else {
-            let fresh_b = self.pred_b_is_fresh().then(|| self.play_compare.pred_b.ready()).flatten();
+            let fresh_b = self.fresh_pred(true);
             let model_b_name = self.play_model_name(true).to_string();
             let boxes_b: Vec<ScoredBox> = fresh_b
                 .map(|p| self.filter_detections_b(&p.boxes).into_iter().cloned().collect())

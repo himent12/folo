@@ -17,7 +17,23 @@ use crate::ui::*;
 use super::playground_batch::picked_paths;
 use super::{FoloApp, PLAY_CONF_FLOOR, Route};
 
+fn overrides_text(n: usize) -> String {
+    counted(n as u64, "class override", "class overrides")
+}
+
+fn threshold_summary(global: f32, overrides: usize) -> String {
+    format!("global {} · {}", fmt_threshold(global), overrides_text(overrides))
+}
+
 impl FoloApp {
+    fn useful_model_calibration(&self, model_id: &str) -> Option<folo_vision::ThresholdCalibration> {
+        self.store
+            .calibrations
+            .get(model_id)
+            .and_then(|l| l.ready())
+            .filter(|c| useful_calibration(c))
+            .cloned()
+    }
     pub(crate) fn play_predict_threshold_params(
         &self,
         per_class: &BTreeMap<u32, f32>,
@@ -68,11 +84,10 @@ impl FoloApp {
         };
     }
 
-    fn invalidate_for_thresholds_change(&mut self) {
+    pub(super) fn invalidate_for_thresholds_change(&mut self) {
         self.cancel_play_batch();
         self.play_batch.invalidate_for_thresholds(self.play_conf, &self.play_thresholds.per_class);
-        self.clear_play_hover();
-        self.play_compare.clear_hover();
+        self.clear_all_play_hover();
     }
 
     fn after_play_thresholds_changed(&mut self, cx: &mut Context<Self>) {
@@ -137,11 +152,7 @@ impl FoloApp {
                     parts.push(format!("global {}", fmt_threshold(g)));
                 }
                 self.play_thresholds.per_class = parsed.per_class;
-                parts.push(counted(
-                    self.play_thresholds.per_class.len() as u64,
-                    "class override",
-                    "class overrides",
-                ));
+                parts.push(overrides_text(self.play_thresholds.per_class.len()));
                 let summary = match parsed.warnings.first() {
                     Some(w) => format!("Applied {} ({w})", parts.join(", ")),
                     None => format!("Applied {}.", parts.join(", ")),
@@ -175,16 +186,14 @@ impl FoloApp {
             let read = cx
                 .background_executor()
                 .spawn(async move {
-                    let meta = std::fs::metadata(&path)
-                        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-                    if meta.len() > MAX_THRESHOLDS_JSON_BYTES {
+                    let read_err = |e| format!("Could not read {}: {e}", path.display());
+                    let len = std::fs::metadata(&path).map_err(read_err)?.len();
+                    if len > MAX_THRESHOLDS_JSON_BYTES {
                         return Err(format!(
-                            "File is too large ({} bytes, max {MAX_THRESHOLDS_JSON_BYTES}).",
-                            meta.len()
+                            "File is too large ({len} bytes, max {MAX_THRESHOLDS_JSON_BYTES})."
                         ));
                     }
-                    std::fs::read_to_string(&path)
-                        .map_err(|e| format!("Could not read {}: {e}", path.display()))
+                    std::fs::read_to_string(&path).map_err(read_err)
                 })
                 .await;
             handle
@@ -197,11 +206,10 @@ impl FoloApp {
                             return;
                         }
                         match read {
-                            Ok(text) => {
-                                if this.apply_play_thresholds_json(&text, cx) {
-                                    this.focus_key("play-thr-import", window, cx);
-                                }
+                            Ok(text) if this.apply_play_thresholds_json(&text, cx) => {
+                                this.focus_key("play-thr-import", window, cx);
                             }
+                            Ok(_) => {}
                             Err(msg) => this.set_threshold_import_error(msg, cx),
                         }
                     })
@@ -218,11 +226,7 @@ impl FoloApp {
             shown.map(|m| m.name.as_str()).or(self.play_model.as_deref()).unwrap_or("playground");
         let json = export_thresholds_json(self.play_conf, &self.play_thresholds.per_class, classes)?;
         let fname = export_filename("thresholds", model_name, None, "json");
-        let summary = format!(
-            "global {} · {}",
-            fmt_threshold(self.play_conf),
-            counted(self.play_thresholds.per_class.len() as u64, "class override", "class overrides"),
-        );
+        let summary = threshold_summary(self.play_conf, self.play_thresholds.per_class.len());
         Ok((json, fname, summary))
     }
 
@@ -264,14 +268,7 @@ impl FoloApp {
         self.select_play_model(model_id.clone());
         if apply_calibrated {
             let classes = self.store.model(&model_id).map(|m| m.classes.clone()).unwrap_or_default();
-            if let Some(cal) = self
-                .store
-                .calibrations
-                .get(&model_id)
-                .and_then(|l| l.ready())
-                .filter(|c| useful_calibration(c))
-                .cloned()
-            {
+            if let Some(cal) = self.useful_model_calibration(&model_id) {
                 let (global, per_class) = calibration_to_overrides(&cal, &classes);
                 if let Some(g) = global {
                     self.play_conf = g;
@@ -281,7 +278,7 @@ impl FoloApp {
                 let note = format!(
                     "Loaded calibrated thresholds (global {}, {}).",
                     fmt_threshold(self.play_conf),
-                    counted(self.play_thresholds.per_class.len() as u64, "class override", "class overrides"),
+                    overrides_text(self.play_thresholds.per_class.len()),
                 );
                 self.note_thresholds_applied("Opened with calibrated thresholds", note, cx);
             } else {
@@ -296,10 +293,7 @@ impl FoloApp {
             self.invalidate_for_thresholds_change();
         }
         if !self.reconcile_play_batch_active(cx) {
-            self.run_predict(cx);
-            if self.play_compare.enabled {
-                self.run_predict_b(cx);
-            }
+            self.run_stage_predict(cx);
         }
         cx.notify();
     }
@@ -335,39 +329,32 @@ impl FoloApp {
                 });
                 match res {
                     Ok(cal) => {
-                        let empty = cal.is_empty();
-                        let useful = useful_calibration(&cal);
-                        let summary = format!(
-                            "Global {} · macro F1 {:.3} · {}",
-                            fmt_threshold(cal.global.best_conf),
-                            cal.macro_f1,
-                            counted(
-                                calibrated_classes(&cal).count() as u64,
-                                "class override",
-                                "class overrides"
-                            ),
-                        );
-                        this.store.calibrations.insert(model_id, Load::Ready(cal));
-                        if empty {
-                            this.toast(
+                        let (tone, title, body) = if cal.is_empty() {
+                            (
                                 Tone::Neutral,
                                 "No ground-truth boxes to calibrate",
-                                Some(
-                                    "This split has no labeled objects to derive per-class thresholds."
-                                        .into(),
-                                ),
-                                cx,
-                            );
-                        } else if !useful {
-                            this.toast(
+                                "This split has no labeled objects to derive per-class thresholds.".into(),
+                            )
+                        } else if !useful_calibration(&cal) {
+                            (
                                 Tone::Neutral,
                                 "No useful confidence threshold",
-                                Some("Validation found no correct detections on this split.".into()),
-                                cx,
-                            );
+                                "Validation found no correct detections on this split.".into(),
+                            )
                         } else {
-                            this.toast(Tone::Success, "Thresholds calibrated", Some(summary.into()), cx);
-                        }
+                            (
+                                Tone::Success,
+                                "Thresholds calibrated",
+                                format!(
+                                    "Global {} · macro F1 {:.3} · {}",
+                                    fmt_threshold(cal.global.best_conf),
+                                    cal.macro_f1,
+                                    overrides_text(calibrated_classes(&cal).count()),
+                                ),
+                            )
+                        };
+                        this.store.calibrations.insert(model_id, Load::Ready(cal));
+                        this.toast(tone, title, Some(body.into()), cx);
                     }
                     Err(err) => {
                         this.store.calibrations.insert(model_id, Load::Failed(err));
@@ -379,22 +366,9 @@ impl FoloApp {
     }
 
     pub fn copy_model_calibration_json(&mut self, model_id: &str, cx: &mut Context<Self>) {
-        let Some(cal) = self
-            .store
-            .calibrations
-            .get(model_id)
-            .and_then(|l| l.ready())
-            .filter(|c| useful_calibration(c))
-            .cloned()
-        else {
-            return;
-        };
+        let Some(cal) = self.useful_model_calibration(model_id) else { return };
         let classes = self.store.model(model_id).map(|m| m.classes.as_slice()).unwrap_or(&[]);
-        let note = format!(
-            "global {} · {}",
-            fmt_threshold(cal.global.best_conf),
-            counted(calibrated_classes(&cal).count() as u64, "class override", "class overrides")
-        );
+        let note = threshold_summary(cal.global.best_conf, calibrated_classes(&cal).count());
         let res = export_calibration_json(&cal, classes).map(|json| (json, note));
         self.copy_json_toast(res, "Copied calibrated thresholds JSON", "Threshold copy failed", cx);
     }
