@@ -9,6 +9,8 @@ use crate::kernels::gemm::check_dtype;
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
 
 const COMMON: &str = include_str!("../shaders/detect_common.wgsl");
+/// Shared first-maximum selection, for kernels that bind a class tensor named `CLS`.
+pub(super) const CLASS_CHOICE: &str = include_str!("../shaders/detect_winner.wgsl");
 
 /// `4 / π²` as the CPU CIoU computes it in f32.
 pub(crate) fn v_k() -> f32 {

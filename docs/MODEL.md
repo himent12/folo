@@ -1558,7 +1558,8 @@ For the optional FOLO v2 IoU head, the GPU first screens class probabilities wit
 conservative lower bound derived from the final confidence floor. The default geometric
 mean uses a bound just below the square of that floor. The site decoder then fuses the
 class and quality scores, applies the strict extraction floor and decodes only surviving
-boxes. It checks earlier classes when rounding could produce a tie. Dense GPU prediction
+boxes. It selects the first maximum of the computed scores, including when adjacent
+logits change order after rounding. Dense GPU prediction
 and the WebGPU detector share the same score and box arithmetic. Without DFL statistics
 the result uses seven 32-bit words per slot and two header words per image. A level that
 overflows its slots or a device without the six storage bindings uses the dense path.

@@ -1,7 +1,7 @@
 //! Candidate-first detection on the GPU (docs/MODEL.md §9.5): [`class_sites`], [`scatter_sites`],
 //! [`decode_sites`], and [`decode_sites_with_iou`].
 
-use super::detect::common_prelude;
+use super::detect::{CLASS_CHOICE, common_prelude};
 use super::{check_buf, prod};
 use crate::DType;
 use crate::context::GpuContext;
@@ -13,7 +13,7 @@ static CLASS: KernelDef = KernelDef {
     name: "sites_class",
     storage: &[Access::Read, Access::ReadWrite, Access::ReadWrite, Access::ReadWrite, Access::ReadWrite],
     source: Source::Generated(|_| {
-        format!("{}{}", common_prelude(""), include_str!("../shaders/sites_class.wgsl"))
+        format!("{}{CLASS_CHOICE}{}", common_prelude(""), include_str!("../shaders/sites_class.wgsl"))
     }),
 };
 static SCATTER: KernelDef = KernelDef {
@@ -55,7 +55,9 @@ static DECODE: KernelDef = KernelDef {
 static DECODE_IOU: KernelDef = KernelDef {
     name: "sites_decode_iou",
     storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read, Access::Read],
-    source: Source::Generated(|spec| gen_decode(spec, include_str!("../shaders/sites_decode_iou.wgsl"))),
+    source: Source::Generated(|spec| {
+        gen_decode(spec, &format!("{CLASS_CHOICE}{}", include_str!("../shaders/sites_decode_iou.wgsl")))
+    }),
 };
 
 /// Words per record of [`decode_sites`] (as [`super::vision::RECORD_WORDS`]).
@@ -221,7 +223,7 @@ pub struct DecodeIouLevel<'a> {
     pub recs: &'a wgpu::Buffer,
     /// IoU quality logits at the slots, `[B, 1, cap]`.
     pub iou: &'a wgpu::Buffer,
-    /// Dense per-level class logits, `[B, nc, H, W]` (or `[B, nc, hw]`), for post-fusion tie-break rescans.
+    /// Dense per-level class logits, `[B, nc, H, W]` (or `[B, nc, hw]`), for exact class selection after fusion.
     pub cls: &'a wgpu::Buffer,
     /// Slots per image.
     pub cap: usize,

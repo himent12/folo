@@ -131,7 +131,7 @@ struct LevelMeta {
 /// - `recs`: `[B, 2·cap]` (`U32`)
 /// - `ious[l]`: `[B, 1, cap]` (same float dtype as `raw`)
 /// - `classes[l]`: `[B, nc, H, W]` (or `[B, nc, H·W]`, same float dtype as `raw`), read in place without
-///   duplicating class logits for exact post-fusion first-class tie-break rescans.
+///   duplicating the logits when selecting the first maximum of the fused scores.
 ///
 /// Pass the `sites` and `recs` generated from the corresponding `classes` by [`Tensor::detect_class_sites`].
 /// Its prefilter must admit every site that could pass after fusion. For a positive floor and

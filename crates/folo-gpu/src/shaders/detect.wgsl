@@ -38,49 +38,15 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         if (!(bs > conf)) { return; }
     } else {
         var p_iou = 1.0;
-        var iou_fac = 1.0;
         if (has_iou != 0u) {
             let iou_x = f32(IOU[b * na + a]);
             if ((bitcast<u32>(iou_x) & 0x7fffffffu) > 0x7f800000u) { return; }
             p_iou = sigmoid_f(iou_x);
         }
-        var bx = f32(CLS[cb]);
-        // Bit-test c = 0 for NaN: compilers may lower `if (x > bx)` to `maxNum` (which drops a NaN in `bx`,
-        // notably for f16), whereas evaluating `sigmoid_f(c = 0)` keeps `bs = NaN` and drops the anchor.
-        if ((bitcast<u32>(bx) & 0x7fffffffu) > 0x7f800000u) { return; }
-        if (has_iou != 0u && p_iou == 0.0) {
-            bs = 0.0;
-            if (!(bs > conf)) { return; }
-        } else {
-            if (has_iou != 0u && iou_alpha != 0.5 && p_iou < 1.0) {
-                iou_fac = pow(p_iou, iou_alpha);
-            }
-            var prev_bx = bx;
-            for (var c = 1u; c < nc; c++) {
-                let x = f32(CLS[cb + c * na]);
-                if (x > bx) {
-                    prev_bx = bx;
-                    best = c;
-                    bx = x;
-                }
-            }
-            bs = fuse_cls_iou_f(sigmoid_f(bx), p_iou, iou_fac, iou_alpha, has_iou);
-            if (!(bs > conf)) { return; }
-            // Both `sigmoid_f` and `fuse_cls_iou_f` are non-decreasing in the class logit but can tie in f32
-            // (saturation to 1.0 / 0.0 or rounding); `prev_bx` is the max non-NaN logit in `0..best`, so
-            // rescan `0..best` only if an earlier class could tie `bs`.
-            if (best > 0u && fuse_cls_iou_f(sigmoid_f(prev_bx), p_iou, iou_fac, iou_alpha, has_iou) >= bs) {
-                for (var c = 0u; c < best; c++) {
-                    let xc = f32(CLS[cb + c * na]);
-                    if ((bitcast<u32>(xc) & 0x7fffffffu) <= 0x7f800000u) {
-                        if (fuse_cls_iou_f(sigmoid_f(xc), p_iou, iou_fac, iou_alpha, has_iou) >= bs) {
-                            best = c;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        let choice = class_choice(cb, na, nc, p_iou, iou_alpha, has_iou);
+        if (choice.index >= nc || !(choice.score > conf)) { return; }
+        best = choice.index;
+        bs = choice.score;
     }
     var d = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
     if (R > 0u) {

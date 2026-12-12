@@ -511,7 +511,7 @@ fn class_pass_and_decode_iou_match_detect_candidates_with_iou() {
 
 fn check_iou_edge_cases(ctx: &Ctx, dt: DType) {
     let (inf, ninf, nan) = (f32::INFINITY, f32::NEG_INFINITY, f32::NAN);
-    let cls_rows: [[f32; 4]; 10] = [
+    let cls_rows: [[f32; 4]; 11] = [
         [0.0, 2.0f32.powi(-22), -5.0, -5.0],
         [20.0, 25.0, -5.0, -5.0],
         [nan, 5.0, 1.0, 0.0],
@@ -522,8 +522,10 @@ fn check_iou_edge_cases(ctx: &Ctx, dt: DType) {
         [inf, inf, -5.0, -5.0],
         [ninf, -100.0, -90.0, -100.0],
         [0.0, 2.0f32.powi(-25), -5.0, -5.0],
+        // Adjacent logits can tie across an intervening lower rounded sigmoid.
+        [f32::from_bits(0xbe6f463b), f32::from_bits(0xbe6f463a), f32::from_bits(0xbe6f4636), -5.0],
     ];
-    let iou_vals = [0.0f32, 2.0, 2.0, 0.0, nan, inf, ninf, 0.0, 0.0, 0.0];
+    let iou_vals = [0.0f32, 2.0, 2.0, 0.0, nan, inf, ninf, 0.0, 0.0, 0.0, 0.0];
     let (a, nc, rm) = (cls_rows.len(), 4usize, 4usize);
     let mut cls = vec![0.0f32; nc * a];
     for (p, row) in cls_rows.iter().enumerate() {
@@ -538,7 +540,7 @@ fn check_iou_edge_cases(ctx: &Ctx, dt: DType) {
     let giou = upload_tensor(ctx, &iou_vals, dt);
     let sl = SiteLists { b: 1, h: 1, w: a, nc, cap: a, fcap: a };
 
-    for &conf in &[0.25f32, -0.1, nan] {
+    for &conf in &[0.25f32, 0.4, -0.1, nan] {
         for &alpha in &[0.0f32, 0.5, 0.7] {
             let want =
                 detect_dense_iou(ctx, (&gbox, &gcls, &giou), &[(1, a, 8.0)], (1, nc, rm, conf, alpha, dt))

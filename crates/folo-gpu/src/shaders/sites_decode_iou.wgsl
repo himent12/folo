@@ -1,10 +1,7 @@
 // IoU-fused site decode entry point appended after `sites_decode.wgsl` (`sites_decode_iou`, 6 storage bindings).
 //
-// Fuses per-site IoU quality logits `IOU [B, 1, CAP]` with `RECS`' pre-selected class probabilities in f32
-// using `sigmoid_f` and `fuse_cls_iou_f` from `detect_common.wgsl` (matching `detect.wgsl` bit for bit),
-// enforces the global post-fusion strict floor `bs > post_conf` before DFL box decoding, and rescans
-// `0..best` in `CLS [B, NC, H*W]` on surviving sites to preserve exact first-class tie-breaking across
-// post-fusion rounding.
+// Select the first maximum of the same fused scores as dense detection, then decode
+// only surviving boxes. The sparse class prefilter already selected the winner for alpha zero.
 // Extra params: 8 = post_conf (f32), 9 = iou_alpha (f32 in [0, 1)), 10 = HW (u32), 11 = NC (u32).
 @group(0) @binding(5) var<storage, read> IOU: array<T>;
 @group(0) @binding(6) var<storage, read> CLS: array<T>;
@@ -37,34 +34,13 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         let iou_x = f32(IOU[b * cap + s]);
         if ((bitcast<u32>(iou_x) & 0x7fffffffu) > 0x7f800000u) { return; }
         let p_iou = sigmoid_f(iou_x);
-        var iou_fac = 1.0;
-        if (p_iou == 0.0) {
-            best = 0u;
-            bs = 0.0;
-        } else {
-            if (iou_alpha != 0.5 && p_iou < 1.0) {
-                iou_fac = pow(p_iou, iou_alpha);
-            }
-            bs = fuse_cls_iou_f(bs, p_iou, iou_fac, iou_alpha, 1u);
-        }
-        if (!(bs > conf)) { return; }
-        // Exact first-class tie-breaking matching `detect.wgsl` on post-fusion rounding ties.
-        if (best > 0u && p_iou > 0.0) {
-            let hw = pu(10u);
-            let nc = pu(11u);
-            let cb = b * nc * hw + j;
-            for (var c = 0u; c < best; c++) {
-                let xc = f32(CLS[cb + c * hw]);
-                if ((bitcast<u32>(xc) & 0x7fffffffu) <= 0x7f800000u) {
-                    if (fuse_cls_iou_f(sigmoid_f(xc), p_iou, iou_fac, iou_alpha, 1u) >= bs) {
-                        best = c;
-                        break;
-                    }
-                }
-            }
-        }
-    } else {
-        if (!(bs > conf)) { return; }
+        let hw = pu(10u);
+        let nc = pu(11u);
+        let choice = class_choice(b * nc * hw + j, hw, nc, p_iou, iou_alpha, 1u);
+        if (choice.index >= nc) { return; }
+        best = choice.index;
+        bs = choice.score;
     }
+    if (!(bs > conf)) { return; }
     sites_decode_emit(b, s, cap, rm, j, best, bitcast<u32>(bs), region);
 }

@@ -26,7 +26,12 @@ static DETECT: KernelDef = KernelDef {
     storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read],
     source: Source::Generated(|spec| {
         let extra = format!("const R_CAP: u32 = {}u;\n", spec.get_u32("R", 0).max(1));
-        format!("{}{}", common_prelude(&extra), include_str!("../shaders/detect.wgsl"))
+        format!(
+            "{}{}{}",
+            common_prelude(&extra),
+            super::detect::CLASS_CHOICE,
+            include_str!("../shaders/detect.wgsl")
+        )
     }),
 };
 static U8_SCALE: KernelDef = KernelDef {
