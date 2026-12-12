@@ -187,8 +187,8 @@ export default function BenchCompare() {
             label="Precision of each entry's labels against the share of objects they find, as its threshold moves" series={slSeries.get()} highlight={highlight.get()}
             xDomain={[0, 1]} yDomain={[0, 1]} xTicks={UNIT_TICKS} yTicks={UNIT_TICKS} xFormat={unitTick} yFormat={unitTick}
             xLabel="Objects found (recall)" yLabel="Labels right" height={phone.current ? 240 : 280}
-            refs={[{ axis: 'y', value: TARGET_PRECISION, label: '90% right' }]} marks={slMarks.get()} stops={[]}
-            readout={(_c, hint) => <>{hint() ? <span class="hint">{hint()}</span> : <span class="lr">Each line follows one entry as its threshold changes.</span>}</>}
+            refs={[{ axis: 'y', value: TARGET_PRECISION, label: phone.current ? undefined : '90% right' }]} marks={slMarks.get()} stops={[]}
+            readout={(_c, hint) => <>{hint() ? <span class="hint">{hint()}</span> : phone.current ? <span class="target-line">90% right</span> : <span class="lr">Each line follows one entry as its threshold changes.</span>}</>}
             table={{ caption: 'Self-labeling per entry', head: ['Entry', 'Threshold t*', 'Objects at 90%', 'Labels right'], rows: shown.get().flatMap((e, i) => { const sl = res.get()[i]?.self_labeling; return sl ? [[labelOf(e), sl.threshold !== null ? conf(sl.threshold) : '—', pct(sl.recall, 0), pct(sl.precision, 0)]] : []; }) }}
           />{' '}
           <p class="note">
@@ -199,12 +199,18 @@ export default function BenchCompare() {
       </div>{' '}
       <Panel title="AP50-95 per class" meta={clsRows.get().length > CLS_SHOWN && !allClasses.get() ? `the ${CLS_SHOWN} hardest of ${clsRows.get().length}` : `${clsRows.get().length} classes, hardest first`}>
         <DotRows inline={phone.current}
-          rows={clsShown.get().map((r) => ({ key: r.key, name: r.name, values: r.values }))} keys={keys.get()} domain={clsDomain.get()}
+          rows={clsShown.get()} keys={keys.get()} domain={clsDomain.get()}
           format={metric} tickFormat={(v) => v.toFixed(2)} label="AP50-95 per class, one dot per entry" highlight={highlight.get()}
           sub={(k) => {
             const row = clsRows.get().find((r) => r.key === k), n = row?.truths ?? 0, b = bench();
+            if (phone.current && row) {
+              const samples = row.graded.filter((v): v is number => v !== null);
+              const lo = Math.min(...samples), hi = Math.max(...samples);
+              if (samples.length && lo !== hi) return `${num(lo)}–${num(hi)} graded`;
+              if (samples.length && lo < n) return `${num(lo)} of ${num(n)} graded`;
+            }
             const part = shown.get().flatMap((e, i) => (b && e.images < b.images && row?.graded[i] != null ? [`${num(row.graded[i]!)} for ${e.name}`] : []));
-            return `${num(n)} true ${n === 1 ? 'box' : 'boxes'}${part.length ? ` (graded on ${part.join(', ')})` : ''}`;
+            return `${num(n)} true ${n === 1 ? 'box' : 'boxes'}${!phone.current && part.length ? ` (graded on ${part.join(', ')})` : ''}`;
           }}
         />{' '}
         {clsRows.get().length > CLS_SHOWN ? <Button size="sm" variant="ghost" onclick={() => allClasses.set((a) => !a)}>{allClasses.get() ? `Show the ${CLS_SHOWN} hardest` : `Show all ${clsRows.get().length} classes`}</Button> : null}
@@ -365,6 +371,8 @@ css`
   .ece { max-width: 100%; flex-wrap: wrap; white-space: normal; }
   .rv { margin-left: var(--space-3); color: var(--text-primary); }
   .t, .lr { color: var(--text-tertiary); }
+  .target-line { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--text-secondary); }
+  .target-line::before { content: ''; width: 24px; border-top: 1px dashed var(--text-tertiary); }
   .hint { color: var(--text-secondary); }
   .sk-head { display: grid; gap: var(--space-2); }
   .sk-chips { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }

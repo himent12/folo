@@ -5,6 +5,7 @@ import Download from '$icons/download';
 import { computed, createUniqueId, css, For, Index, signal } from 'fw';
 import type { BenchEntry } from '$lib/api/types';
 import { capTicks } from '$lib/charts/domain';
+import { num } from '$lib/format';
 import Button from '$lib/ui/Button';
 import NoValue from '$lib/ui/NoValue';
 import Panel from '$lib/ui/Panel';
@@ -153,7 +154,7 @@ export default function SideBySide(props: SideBySideProps) {
 }
 
 export interface DotKey { id: string; name: string; color: string; shape: 'circle' | 'square' | 'diamond' | 'triangle'; }
-export interface DotRow { key: string; name: string; values: (number | null)[]; note?: string; }
+export interface DotRow { key: string; name: string; values: (number | null)[]; note?: string; graded?: (number | null)[]; truths?: number; }
 export interface DotRowsProps {
   rows: DotRow[];
   inline?: boolean;
@@ -180,10 +181,16 @@ export function DotRows(props: DotRowsProps) {
   const highlight = () => props.highlight ?? null;
   const trackWidth = signal(0);
   const pointed = signal<string | null>(null), spoken = signal('');
-  const ticks = computed(() => capTicks(props.domain[0], props.domain[1], 5));
+  // Generate a single evenly spaced set for grid and labels at the available width.
+  const ticks = computed(() => capTicks(props.domain[0], props.domain[1], Math.max(2, Math.min(5, 1 + Math.floor(trackWidth.get() / 32)))));
   const pos = (v: number) => `${(along(props.domain, v) * 100).toFixed(2)}%`;
   const read = computed(() => props.rows.find((r) => r.key === pointed.get()));
   let listEl: HTMLUListElement | undefined;
+
+  function coverage(row: DotRow | undefined, i: number) {
+    const n = row?.graded?.[i];
+    return n == null ? '' : `${num(n)}${row?.truths != null && row.truths > n ? ` of ${num(row.truths)}` : ''} graded`;
+  }
 
   function readRow(row: DotRow) {
     pointed.set(row.key);
@@ -191,7 +198,7 @@ export function DotRows(props: DotRowsProps) {
     if (props.inline) queueMicrotask(() => {
       if (pointed.peek() === row.key) listEl?.querySelector('.row.on')?.scrollIntoView?.({ block: 'nearest' });
     });
-    spoken.set(`${row.name}: ${props.keys.map((k, idx) => `${k.name} ${row.values[idx] == null ? 'not run' : props.format(row.values[idx]!)}`).join(', ')}`);
+    spoken.set([row.name, ...props.keys.map((k, i) => [k.name, row.values[i] == null ? 'not run' : props.format(row.values[i]!), coverage(row, i)].filter(Boolean).join(' '))].join(', '));
   }
 
   function onkeydown(e: KeyboardEvent) {
@@ -218,7 +225,16 @@ export function DotRows(props: DotRowsProps) {
       {read.get() ? (
         <>
           <span class="t">{read.get()?.name}</span>
-          <For each={props.keys} key={(k) => k.id}>{(k, i) => <span class="rv"><svg class="g" width="12" height="12" viewBox="-6 -6 12 12" aria-hidden="true">{dotShape(k)}</svg>{readText(i())}</span>}</For>
+          <For each={props.keys} key={(k) => k.id}>
+            {(k, i) => (
+              <span class="rv">
+                <svg class="g" width="12" height="12" viewBox="-6 -6 12 12" aria-hidden="true">{dotShape(k)}</svg>
+                {props.inline ? <span class="entry">{k().name}</span> : null}
+                {props.inline && read.get()?.graded ? <span class="sample">{coverage(read.get(), i())}</span> : null}
+                <span class="score">{readText(i())}</span>
+              </span>
+            )}
+          </For>
         </>
       ) : <span class="t">Tap or point at a row to read its values.</span>}
     </p>
@@ -328,8 +344,11 @@ css`
     .dots .row { grid-template-columns: minmax(84px, 112px) minmax(0, 1fr); gap: var(--space-2); }
     .dots li.row { min-height: 44px; }
     .dots li.on { padding-block: var(--space-2); }
-    .dots .row .readout { grid-column: 1 / -1; padding: 0; border-top: none; min-height: 0; }
+    .dots .row .readout { display: grid; grid-column: 1 / -1; padding: 0; border-top: none; min-height: 0; }
+    .dots .row .rv { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto; gap: 0 var(--space-2); }
+    .dots .row .entry { overflow-wrap: anywhere; }
+    .dots .row .sample { grid-column: 2; color: var(--text-secondary); }
+    .dots .row .score { grid-column: 3; grid-row: 1; font-weight: var(--weight-medium); }
     .dots .row .readout .t { display: none; }
-    .dots .row.axis .tk:nth-child(even):not(:last-child) { display: none; }
   }
 `;

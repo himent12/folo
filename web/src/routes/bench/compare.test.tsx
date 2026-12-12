@@ -13,6 +13,7 @@ import Benchmark from '../Benchmark';
 import BenchCompare from '../BenchCompare';
 import Benchmarks from '../Benchmarks';
 import Models from '../Models';
+import { setViewportWidth } from '../routeTestHarness.testing';
 import { diffAsPrinted, dotOffsets } from './charts';
 import { buildBenchCompareCli, parseMinDelta } from './compare/cli';
 import { entryLabels } from './compare/state';
@@ -24,6 +25,27 @@ import {
 
 const env = useBenchDom();
 const page = (comp: Parameters<typeof env.page>[0], path: string, rounds = 20) => env.page(comp, path, rounds);
+
+it('keeps partial grading counts with the right entry after switching the phone baseline', async () => {
+  setViewportWidth(320, 640);
+  await page(BenchCompare, '#/benchmarks/bn_3c90/compare?entries=be_f101,be_f102,be_f104,be_f106');
+  const checkSamples = () => {
+    const chart = q('.dots[aria-label^="AP50-95 per class"]', env.target);
+    const row = q('li.row', chart);
+    expect(q('.sub', row).textContent).toBe('49–370 graded');
+    click(row);
+    const entries = qa('.readout .rv', row);
+    expect(entries).toHaveLength(4);
+    const partial = entries.find((e) => q('.entry', e).textContent?.includes('Claude Code'))!;
+    expect(q('.sample', partial).textContent).toBe('49 of 370 graded');
+    expect(q('[aria-live]', chart).textContent).toMatch(/Claude Code[^,]+49 of 370 graded/);
+  };
+  checkSamples();
+  pickOption(q<HTMLSelectElement>('.sbs-base select', env.target), 'be_f104');
+  await settle(6);
+  expect(q<HTMLSelectElement>('.sbs-base select', env.target).value).toBe('be_f104');
+  checkSamples();
+});
 
 it('keeps close marks distinct in legend order and leaves missing or separated marks alone', () => {
   expect(dotOffsets([0, 1], [0.49, 0.45, 0.51, 0.49], 100)).toEqual([-18, -6, 6, 18]);
@@ -298,10 +320,7 @@ describe('Export, Markdown/CSV, and a11y', () => {
     expect(q('.readout .t', dots).textContent).toBe(q('.nm', firstDotRow).textContent);
     expect(qa('.readout .rv', dots)).toHaveLength(qa('.chips .chip', env.target).length);
 
-    const win = window as unknown as { happyDOM?: { setViewport(v: { width: number }): void } };
-    const prevWidth = window.innerWidth;
-    win.happyDOM?.setViewport({ width: 390 });
-    env.onCleanup(() => win.happyDOM?.setViewport({ width: prevWidth }));
+    setViewportWidth(390);
     await page(BenchCompare, `#/benchmarks/bn_3c90/compare?entries=${e0!.id},${e1!.id}`, 18);
     expect(q('[role="menu"]', env.target)).toBeNull();
     pressKey(window, '1');

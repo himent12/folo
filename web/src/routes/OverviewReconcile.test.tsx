@@ -4,7 +4,7 @@ import { flush } from 'fw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, type RunEventHandlers } from '$lib/api/client';
 import { hub } from '$lib/api/index';
-import { streamedStatus } from '$lib/api/live';
+import { STREAM_GRACE_MS, streamedStatus } from '$lib/api/live';
 import { MockApi } from '$lib/api/mock';
 import { runsChanged } from '$lib/api/runs';
 import type { Run } from '$lib/api/types';
@@ -14,7 +14,7 @@ import SidebarLive from '$lib/shell/SidebarLive';
 import { activeRuns, effectiveRuns, noteRunEnded, watched } from '$lib/shell/runList';
 import Overview from './Overview';
 import { makeCloud } from './run/testHelpers';
-import { idleRuns, onTeardown, openRoute, q, resetSubcase, teardownRoute, tickFake, unmountViews, until } from './routeTestHarness.testing';
+import { idleRuns, onTeardown, openRoute, q, resetSubcase, stubDescriptor, teardownRoute, tickFake, unmountViews, until } from './routeTestHarness.testing';
 import RunPage from './Run';
 
 afterEach(teardownRoute);
@@ -56,6 +56,28 @@ async function setupLiveCase(opts: {
 }
 
 describe('Overview & shell live reconciliation', () => {
+  it('withholds the planned chart ETA from stream loss until a fresh measurement arrives', async () => {
+    vi.useFakeTimers();
+    stubDescriptor(HTMLElement.prototype, 'clientWidth', { get: () => 800 });
+    const ctx = await setupLiveCase({ runsImpl: async (_, list) => list });
+    await tickFake(20);
+    const labels = () => txt('.live .chart-body .plot svg', ctx.target);
+    const all = q<HTMLElement>('[aria-label="Chart range"] button:last-child', ctx.target)!;
+    all.click();
+    await tickFake(20);
+    expect(labels()).toContain('ETA ');
+    ctx.handlers().connection?.('reconnecting');
+    await tickFake(STREAM_GRACE_MS + 1);
+    expect(labels()).toContain('last known');
+    expect(labels()).not.toContain('ETA ');
+    ctx.handlers().connection?.('open');
+    flush();
+    expect(labels()).toContain('last known');
+    ctx.handlers().status?.({ status: 'running', error: null });
+    await tickFake(20);
+    expect(labels()).toContain('ETA ');
+  });
+
   it('keeps the last measurements without claiming a live ETA while the worker is unreachable', async () => {
     const ctx = await setupLiveCase({ runsImpl: async (_, list) => list });
     await ctx.waitLive();

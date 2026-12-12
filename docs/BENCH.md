@@ -298,7 +298,9 @@ from"). It can still be run with a confidence set by hand; the entry's label cha
    unpins). In the comparison dot plots, tap a row or move the pointer over it to read exact values. With a
    keyboard, focus the plot and use the up and down arrows to read each row. On a phone, choose **Select**
    on the leaderboard. **Compare** stays in reach as you scroll. The values in a comparison dot plot appear
-   immediately below the selected row.
+   immediately below the selected row. When entries cover different numbers of boxes, the per-class row
+   summarizes the range. Tap it to see each entry’s score and how many boxes it was graded on.
+   Desktop repeats the entry names next to the bars for each condition and class.
    From the command line or CI, `folo bench compare BENCH BASELINE CANDIDATE [--format table|markdown|csv] [--out PATH] [--fail-on-regression [--min-delta POINTS]]`
    (and MCP `compare_bench_entries`) computes head-to-head overall score, per-axis, clean accuracy (with 95% CI
    overlap), calibration, localization, speed, and per-condition deltas across both local stores and `--server`.

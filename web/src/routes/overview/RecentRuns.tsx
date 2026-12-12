@@ -1,4 +1,4 @@
-/** Overview's Recent runs table: single-line rows dropping Arch · dataset then Created as the panel narrows. */
+/** Recent runs share a column with their status when the panel is narrow. */
 import Activity from '$icons/activity';
 import ArrowRight from '$icons/arrow-right';
 import { css, For } from 'fw';
@@ -44,10 +44,10 @@ export default function RecentRuns(props: RecentRunsProps) {
               <tr>
                 <th>Run</th>
                 <th class="hide-sm c-arch">Arch · dataset</th>
-                <th style:width="112px">Status</th>
+                <th class="c-state">Status</th>
                 <th class="hide-sm" style:width="120px">Progress</th>
-                <th class="r" style:width="128px">Best mAP50-95</th>
-                <th class="r hide-sm c-created" style:width="112px">Created</th>
+                <th class="r c-score">Best mAP50-95</th>
+                <th class="r hide-sm c-created" style:width="104px">Created</th>
               </tr>
             </thead>
           ) : null}
@@ -60,7 +60,7 @@ export default function RecentRuns(props: RecentRunsProps) {
                   <tr aria-hidden="true">
                     <td><Skeleton w="min(112px, 100%)" h="12px" /></td>
                     <td class="hide-sm c-arch"><Skeleton w="min(128px, 100%)" h="12px" /></td>
-                    <td><Skeleton w="min(72px, 100%)" h="12px" /></td>
+                    <td class="c-state"><Skeleton w="min(72px, 100%)" h="12px" /></td>
                     <td class="hide-sm"><div class="prog"><Skeleton h="4px" /><span><Skeleton w="min(40px, 100%)" h="10px" /></span></div></td>
                     <td class="r"><span class="end"><Skeleton w="min(40px, 100%)" h="12px" /></span></td>
                     <td class="r hide-sm c-created"><span class="end"><Skeleton w="min(56px, 100%)" h="12px" /></span></td>
@@ -79,7 +79,10 @@ export default function RecentRuns(props: RecentRunsProps) {
               <For each={props.recent} key={(r) => r.id}>
                 {(r) => (
                   <tr class="link" onclick={() => router.go(`/runs/${r().id}`)}>
-                    <td><a class="cut" href={href(`/runs/${r().id}`)} onclick={(e) => e.stopPropagation()} use:tooltip={r().name}>{r().name}</a></td>
+                    <td>
+                      <a class="cut" href={href(`/runs/${r().id}`)} onclick={(e) => e.stopPropagation()} use:tooltip={r().name}>{r().name}</a>
+                      <span class="compact-state" use:tooltip={failureCause(r())}><StatusBadge run={r()} plain /></span>
+                    </td>
                     <td class="hide-sm c-arch">
                       <span class="cut faint">
                         <Ident value={r().config.arch} />
@@ -90,7 +93,7 @@ export default function RecentRuns(props: RecentRunsProps) {
                         ) : null}
                       </span>
                     </td>
-                    <td use:tooltip={failureCause(r())}><StatusBadge run={r()} plain /></td>
+                    <td class="c-state" use:tooltip={failureCause(r())}><StatusBadge run={r()} plain /></td>
                     <td class="hide-sm">
                       <div class="prog">
                         <Progress value={runProgress(r())} size="xs" tone={r().status === 'running' ? 'accent' : 'neutral'} label={`${r().name} progress`} />
@@ -112,9 +115,19 @@ export default function RecentRuns(props: RecentRunsProps) {
 
 css`
   .scroll { overflow-x: auto; container-type: inline-size; }
-  @container (min-width: 760px) { th.c-arch { width: clamp(156px, 23%, 216px); } }
-  @container (max-width: 719.98px) { .c-arch { display: none; } }
-  @container (max-width: 559.98px) { .c-created { display: none; } }
+  th.c-state { width: 112px; }
+  th.c-score { width: 128px; }
+  th.c-arch { width: clamp(156px, 20.5cqw, 216px); }
+  .compact-state { display: none; }
+  @container (max-width: 749.98px) { .c-arch { display: none; } }
+  @container (max-width: 639.98px) { .c-created { display: none; } }
+  @container (max-width: 419.98px) {
+    .c-state { display: none; }
+    .compact-state { display: flex; }
+    .table td:first-child { padding-block: var(--space-2); padding-right: var(--space-1); }
+    th.c-score { width: 116px; padding-left: var(--space-1); }
+    .table .r { padding-right: var(--space-4); }
+  }
   .scroll :global(table) { table-layout: fixed; }
   .scroll :global(th) { overflow: hidden; text-overflow: ellipsis; }
   .cut { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -230,7 +230,10 @@ export default function LiveRunCard(props: LiveRunCardProps) {
   const quiet = () => live.lost !== null || silent();
   const heldLabel = (word: string) => silent() ? 'Worker not answering' : live.lost !== null ? lastKnown(word, live.lost, now.current) : undefined;
 
-  const model = new RunModel({ get run() { return run.get(); }, steps: live.stepsLog, epochs: live.epochsLog, get version() { return live.version; } });
+  const model = new RunModel({
+    get run() { return run.get(); }, steps: live.stepsLog, epochs: live.epochsLog,
+    get version() { return live.version; }, get lost() { return live.lost; },
+  });
   // Fit the dashboard chart to the points available. The run detail still opens on the full schedule.
   model.horizon.set('observed');
   const phoneQuery = new MediaQuery(media.phone, false);
