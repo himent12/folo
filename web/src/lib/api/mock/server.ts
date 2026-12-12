@@ -10,8 +10,10 @@ import type {
 } from '../types';
 import { FOLO2_FEATURE } from '../../arch';
 import { BENCH_FEATURE, BENCH_GENERATED_FEATURE } from '../../bench/rules';
+import { f1 } from '../../bench/score';
 import { CLOUD_SPOT_RESUME_FEATURE, COLAB_SWARM_FEATURE } from '../../cloud';
 import { LABEL_FEATURE } from '../../label';
+import { closeMosaicEpochs, isActiveRunStatus } from '../progress';
 import { FEATURE_WORLD_MODELS } from '../worldTypes';
 import { compute, REF_CPU, REF_STARTUP_S, referenceRates, referenceSpread, referenceVram } from '$lib/reference';
 import { MockBench } from './bench';
@@ -20,7 +22,7 @@ import { image, imageIndex, indices, issues, specs, stats, synthEvaluation, toDa
 import { mockAgents, MockLabeling } from './label';
 import { renderImage } from './render';
 import { hash, smoothNoise } from './rng';
-import { clamp, DAY, HOUR, iso, mean, MIN, normPath, pageSlice, r1, r2, r3, r4, round, shortId, sleep, UrlCache } from './util';
+import { badBody, badConfig, clamp, conflict, DAY, HOUR, iso, mean, MIN, mustFind, netErr, normPath, pageSlice, r1, r2, r3, r4, round, shortId, sleep, UrlCache } from './util';
 import { archInfo, bestOf, epochAt, GPU_NAME, profiles, progressAt, toRun, trainEnd, type RunProfile } from './runs';
 import { MockWorld } from './world';
 
@@ -55,7 +57,7 @@ export function capabilities(scenario: Scenario): Capabilities {
 
 // ---------- throughput & run estimation ----------
 
-export const CPU_NAME = 'AMD Ryzen 9 7950X 16-Core Processor';
+const CPU_NAME = 'AMD Ryzen 9 7950X 16-Core Processor';
 const ARCHES: Arch[] = ['folo-n', 'folo-s', 'folo-m', 'folo-l', 'folo-x'];
 const REF_NOTES = {
   trainGpu: 'docs/BENCHMARKS.md: FOLO trainer, COCO train2017 (50 epochs, batch 16) on an RTX 4080 SUPER, scaled by compute to other sizes',
@@ -69,13 +71,13 @@ const REF_E2E_640: Record<Arch, number> = {
 };
 
 const refTrainRate = (arch: Arch, imgsz: number, amp: boolean, cpu: boolean) => referenceRates(arch, imgsz, amp, cpu).mosaic;
-const refLatency = (arch: Arch, imgsz: number, f16: boolean, cpu: boolean): number => {
-  if (cpu) return 26.9 * (compute(arch, imgsz) / compute('folo-n', 640)) ** 0.9;
-  const r = REF_E2E_640[arch] * ((imgsz / 640) ** 2) ** 0.35;
-  return f16 ? r * 0.8 : r;
-};
+const refLatency = (arch: Arch, imgsz: number, f16: boolean, cpu: boolean): number =>
+  cpu ? 26.9 * (compute(arch, imgsz) / compute('folo-n', 640)) ** 0.9 : REF_E2E_640[arch] * ((imgsz / 640) ** 2) ** 0.35 * (f16 ? 0.8 : 1);
 const rate = (imgs: number, lo: number, hi: number, samples: number): Rate => ({ imgs_per_s: r1(imgs), low: r1(imgs * lo), high: r1(imgs * hi), samples });
-const isoSec = (t: number) => new Date(t).toISOString().replace(/\.\d{3}Z$/, 'Z');
+const isoSec = (t: number) => iso(t).replace(/\.\d{3}Z$/, 'Z');
+const checkImgsz = (imgsz: number, err: (m: string) => ApiError) => {
+  if (imgsz % 32 !== 0 || imgsz < 64 || imgsz > 1280) throw err('`imgsz` must be a multiple of 32 in 64..=1280.');
+};
 
 function refTrainRow(device: string, arch: Arch, imgsz: number, amp: boolean): TrainThroughput {
   const cpu = device === 'cpu';
@@ -98,12 +100,12 @@ function refInferRow(device: string, arch: Arch, imgsz: number, f16: boolean): I
   };
 }
 
-const sameTrain = (a: TrainThroughput, b: Pick<TrainThroughput, 'device' | 'measured_on' | 'arch' | 'imgsz' | 'batch' | 'amp'>) =>
-  a.device === b.device && a.measured_on === b.measured_on && a.arch === b.arch && a.imgsz === b.imgsz && a.batch === b.batch && a.amp === b.amp;
-const sameInfer = (a: InferThroughput, b: Pick<InferThroughput, 'device' | 'measured_on' | 'arch' | 'imgsz' | 'precision'>) =>
-  a.device === b.device && a.measured_on === b.measured_on && a.arch === b.arch && a.imgsz === b.imgsz && a.precision === b.precision;
+const sameBase = (a: { device: string; measured_on: string; arch: Arch; imgsz: number }, b: { device: string; measured_on: string; arch: Arch; imgsz: number }) =>
+  a.device === b.device && a.measured_on === b.measured_on && a.arch === b.arch && a.imgsz === b.imgsz;
+const sameTrain = (a: TrainThroughput, b: Pick<TrainThroughput, 'device' | 'measured_on' | 'arch' | 'imgsz' | 'batch' | 'amp'>) => sameBase(a, b) && a.batch === b.batch && a.amp === b.amp;
+const sameInfer = (a: InferThroughput, b: Pick<InferThroughput, 'device' | 'measured_on' | 'arch' | 'imgsz' | 'precision'>) => sameBase(a, b) && a.precision === b.precision;
 
-export class MockThroughput {
+class MockThroughput {
   #training: TrainThroughput[];
   #inference: InferThroughput[];
 
@@ -142,9 +144,9 @@ export class MockThroughput {
   }
 
   estimate(c: TrainConfig, trainImages: number, valImages: number, cloudGpu?: string): RunEstimate {
-    if (!Number.isInteger(c.epochs) || c.epochs < 1) throw new ApiError(400, 'invalid_config', '`epochs` must be at least 1.');
-    if (c.imgsz % 32 !== 0 || c.imgsz < 64 || c.imgsz > 1280) throw new ApiError(400, 'invalid_config', '`imgsz` must be a multiple of 32 in 64..=1280.');
-    if (c.batch < 1) throw new ApiError(400, 'invalid_config', '`batch` must be at least 1.');
+    if (!Number.isInteger(c.epochs) || c.epochs < 1) throw badConfig('`epochs` must be at least 1.');
+    checkImgsz(c.imgsz, badConfig);
+    if (c.batch < 1) throw badConfig('`batch` must be at least 1.');
     const device = cloudGpu ? 'cloud' : c.device === 'auto' ? 'gpu:0' : c.device;
     const cpu = device === 'cpu';
     const here = cloudGpu ?? (cpu ? CPU_NAME : GPU_NAME);
@@ -187,7 +189,7 @@ export class MockThroughput {
     const closeRate = row.close_mosaic ? row.close_mosaic.imgs_per_s * factor : ref.close;
     const valRate = row.val ? row.val.imgs_per_s * factor : ref.val;
     const startup = row.startup_s ?? REF_STARTUP_S;
-    const cappedClose = Math.max(0, Math.min(c.augment.close_mosaic, Math.floor(c.epochs / 2)));
+    const cappedClose = closeMosaicEpochs(c.augment.close_mosaic, c.epochs);
     const closeN = c.augment.mosaic <= 0 ? c.epochs : cappedClose;
     const val = valImages > 0 ? valImages : trainImages;
     const phase = (p: EstimatePhase['phase'], epochs: number, r: number): EstimatePhase => {
@@ -221,9 +223,9 @@ export class MockThroughput {
 
   probe(req: BenchmarkRequest, now: number, elapsedS: number) {
     const arch = req.arch ?? 'folo-n', imgsz = req.imgsz ?? 320, batch = req.batch ?? 16, amp = req.amp ?? false, budget = req.budget_s ?? 4;
-    if (imgsz % 32 !== 0 || imgsz < 64 || imgsz > 1280) throw new ApiError(400, 'invalid_body', '`imgsz` must be a multiple of 32 in 64..=1280.');
-    if (batch < 1 || batch > 64) throw new ApiError(400, 'invalid_body', '`batch` must be in 1..=64.');
-    if (budget < 1 || budget > 10) throw new ApiError(400, 'invalid_body', '`budget_s` must be in 1..=10.');
+    checkImgsz(imgsz, badBody);
+    if (batch < 1 || batch > 64) throw badBody('`batch` must be in 1..=64.');
+    if (budget < 1 || budget > 10) throw badBody('`budget_s` must be in 1..=10.');
     const key = { device: 'gpu:0', measured_on: GPU_NAME, arch, imgsz, batch, amp };
     let t = this.#training.find((r) => sameTrain(r, key));
     const jitter = 1 + 0.03 * Math.sin(((t?.samples ?? 0) + 1) * 2.1);
@@ -261,46 +263,36 @@ const COCO80: readonly string[] = (
   'scissors,teddy bear,hair drier,toothbrush'
 ).split(',');
 
-export class MockState {
-  t0!: number;
-  runs!: RunProfile[];
-  datasets!: MockDatasetSpec[];
-  nextId = 1;
-  queue!: string[];
-  throughput!: MockThroughput;
-  created = new Set<string>();
-  label!: MockLabeling;
-  bench!: MockBench;
-  world!: MockWorld;
-  connections!: CloudConnection[];
-  cloudOn!: boolean;
-  unplugged = false;
-  ampRefused = false;
+const OFFERS_BY_PROVIDER: Record<string, CloudOffer[]> = { runpod: RUNPOD_OFFERS, colab: COLAB_OFFERS, gcp: GCP_OFFERS, remote: [REMOTE_OFFER] };
+const isLiveInstance = (i: CloudInstance) => i.status !== 'terminated' && i.status !== 'lost';
+
+interface MockState {
+  t0: number; runs: RunProfile[]; datasets: MockDatasetSpec[]; nextId: number; queue: string[];
+  throughput: MockThroughput; created: Set<string>; label: MockLabeling; bench: MockBench; world: MockWorld;
+  connections: CloudConnection[]; cloudOn: boolean; unplugged: boolean; ampRefused: boolean;
 }
 
 export class MockServer {
   readonly mock = true;
-  protected readonly state = new MockState();
-  #extraModels: Model[] = [];
+  protected readonly state: MockState;
   #images = new UrlCache(900);
   #probing = false;
 
   constructor(readonly scenario: Scenario = 'normal', readonly latency = 140) {
     const t0 = Date.now();
-    this.state.t0 = t0;
-    this.state.runs = scenario === 'empty' ? [] : profiles(t0, scenario);
-    this.state.datasets = scenario === 'empty' ? [] : [...specs];
-    this.state.throughput = new MockThroughput(t0);
-    this.state.label = new MockLabeling(t0, scenario !== 'empty', scenario === 'all-agents');
-    this.state.bench = new MockBench(t0, {
-      models: () => this.allModels(), datasets: () => this.state.datasets,
-      labeling: this.state.label, agents: () => mockAgents(this.scenario === 'all-agents'),
-    });
-    this.state.bench.designFails = scenario === 'bench-agent-fails';
-    this.state.world = new MockWorld(t0, scenario === 'empty');
-    this.state.cloudOn = !['cloud-off', 'no-throughput'].includes(scenario);
-    this.state.connections = this.state.cloudOn && !['empty', 'cloud-none'].includes(scenario) ? [seedConnection(t0, scenario === 'cloud-trouble')] : [];
-    this.state.queue = this.state.runs.filter((p) => p.startedAt === null && !p.terminal).sort((a, b) => a.createdAt - b.createdAt).map((p) => p.id);
+    const runs = scenario === 'empty' ? [] : profiles(t0, scenario);
+    const label = new MockLabeling(t0, scenario !== 'empty', scenario === 'all-agents');
+    const bench = new MockBench(t0, { models: () => this.allModels(), datasets: () => this.state.datasets, labeling: label, agents: () => mockAgents(this.scenario === 'all-agents') });
+    bench.designFails = scenario === 'bench-agent-fails';
+    const cloudOn = !['cloud-off', 'no-throughput'].includes(scenario);
+    this.state = {
+      t0, runs, datasets: scenario === 'empty' ? [] : [...specs], nextId: 1,
+      queue: runs.filter((p) => p.startedAt === null && !p.terminal).sort((a, b) => a.createdAt - b.createdAt).map((p) => p.id),
+      throughput: new MockThroughput(t0), created: new Set(), label, bench,
+      world: new MockWorld(t0, scenario === 'empty'), cloudOn,
+      connections: cloudOn && !['empty', 'cloud-none'].includes(scenario) ? [seedConnection(t0, scenario === 'cloud-trouble')] : [],
+      unplugged: false, ampRefused: false,
+    };
   }
 
   protected schedule(now: number) {
@@ -318,23 +310,13 @@ export class MockServer {
     if (this.scenario === 'loading') return new Promise<T>(() => {});
     const ms = latency ?? this.latency;
     if (this.latency > 0 && ms > 0) await sleep(ms * (0.7 + 0.6 * Math.random()));
-    if (this.scenario === 'error' || ((this.scenario === 'stale' || this.scenario === 'stale-lists') && Date.now() - this.state.t0 > STALE_AFTER))
-      throw new ApiError(0, 'network', 'Cannot reach the FOLO server.', 'Is folo serve running? Check the server URL in Settings.');
+    if (this.scenario === 'error' || ((this.scenario === 'stale' || this.scenario === 'stale-lists') && Date.now() - this.state.t0 > STALE_AFTER)) throw netErr();
     this.schedule(Date.now());
     return fn();
   }
 
-  protected spec(id: string): MockDatasetSpec {
-    const s = this.state.datasets.find((d) => d.id === id);
-    if (!s) throw new ApiError(404, 'dataset_not_found', `No dataset with id ${id}.`, 'List datasets with GET /api/datasets.');
-    return s;
-  }
-
-  protected findModel(id: string): Model {
-    const m = this.allModels().find((x) => x.id === id);
-    if (!m) throw new ApiError(404, 'model_not_found', `No model with id ${id}.`);
-    return m;
-  }
+  protected spec = (id: string): MockDatasetSpec => mustFind(this.state.datasets, (d) => d.id === id, 'dataset_not_found', `No dataset with id ${id}.`, 'List datasets with GET /api/datasets.');
+  protected findModel = (id: string): Model => mustFind(this.allModels(), (x) => x.id === id, 'model_not_found', `No model with id ${id}.`);
 
   protected noRoute = (path: string) => new ApiError(404, 'not_found', `No route for ${path}.`);
   protected capabilities = (): Capabilities => capabilities(this.state.ampRefused ? 'tensor-cores-off' : this.scenario);
@@ -403,23 +385,19 @@ export class MockServer {
   async benchmark(body: BenchmarkRequest = {}): Promise<BenchmarkReport> {
     if (this.scenario === 'no-throughput') return this.call(() => Promise.reject(this.noRoute('POST /api/system/benchmark')));
     const now = Date.now();
-    const active = this.state.runs.find((p) => this.state.created.has(p.id) && !p.cloud && ['queued', 'running', 'stopping'].includes(progressAt(p, now).status));
+    const active = this.state.runs.find((p) => this.state.created.has(p.id) && !p.cloud && isActiveRunStatus(progressAt(p, now).status));
     const err = this.#probing
-      ? new ApiError(409, 'run_active', 'A benchmark probe is already running.', 'Wait for it to finish.')
-      : active
-        ? new ApiError(409, 'run_active', `Run ${active.name} is ${progressAt(active, now).status}.`, 'Measure when it has finished, or stop it first.')
-        : null;
+      ? conflict('run_active', 'A benchmark probe is already running.', 'Wait for it to finish.')
+      : active ? conflict('run_active', `Run ${active.name} is ${progressAt(active, now).status}.`, 'Measure when it has finished, or stop it first.') : null;
     if (err) return this.call(() => Promise.reject(err), 60);
     this.#probing = true;
     const t = Date.now();
     try {
       if (this.scenario === 'loading') return await new Promise<BenchmarkReport>(() => {});
       if (this.latency > 0) await sleep(1500);
-      if (this.scenario === 'error') throw new ApiError(0, 'network', 'Cannot reach the FOLO server.', 'Is folo serve running? Check the server URL in Settings.');
+      if (this.scenario === 'error') throw netErr();
       return this.state.throughput.probe(body, Date.now(), (Date.now() - t) / 1000);
-    } finally {
-      this.#probing = false;
-    }
+    } finally { this.#probing = false; }
   }
 
   // ---------- datasets ----------
@@ -431,7 +409,7 @@ export class MockServer {
     return this.call(() => {
       const path = body.path.trim().replace(/^(["'])(.*)\1$/s, '$2').trim();
       if (!/^([A-Za-z]:[\\/]|[\\/])/.test(path))
-        throw new ApiError(400, 'invalid_body', `'${path}' is not a full path`, "use the folder's full path on the machine running folo serve, such as D:/data/my-dataset");
+        throw badBody(`'${path}' is not a full path`, "use the folder's full path on the machine running folo serve, such as D:/data/my-dataset");
       const known = this.state.datasets.find((d) => normPath(d.path) === normPath(path));
       if (known) return toDataset(known, this.state.t0, true);
       throw new ApiError(400, 'dataset_not_found_on_disk', `No YOLO or COCO dataset found at ${path}.`, 'The mock server cannot read your disk; connect to folo serve to register folders.');
@@ -442,7 +420,7 @@ export class MockServer {
     return this.call(() => {
       const n = body.images;
       if (!Number.isInteger(n) || n < 0) throw new ApiError(422, 'invalid_body', 'images: invalid type: expected u64');
-      if (n < 1 || n > 100_000) throw new ApiError(400, 'invalid_body', 'images must be in 1..=100000');
+      if (n < 1 || n > 100_000) throw badBody('images must be in 1..=100000');
       const train = Math.round(n * 0.8);
       const classes = (body.classes.length ? body.classes : ['circle', 'square', 'triangle']).slice(0, 6);
       const spec: MockDatasetSpec = {
@@ -503,7 +481,7 @@ export class MockServer {
 
   protected allModels(): Model[] {
     const now = Date.now();
-    const out: Model[] = [...this.#extraModels];
+    const out: Model[] = [];
     const staticModel = (
       id: string, name: string, arch: Arch, classes: readonly string[], daysAgo: number,
       metrics: Model['metrics'], extra: Partial<Model> = {},
@@ -590,20 +568,19 @@ export class MockServer {
         .map((c) => ({ ...c, truths: Math.round((evaluation.confusion[c.class] ?? []).reduce((a, b) => a + b, 0)) }))
         .filter((c) => c.truths > 0)
         .sort((a, b) => a.class - b.class);
-      const f1Of = (p: number, r: number) => (p + r > 0 ? (2 * p * r) / (p + r) : 0);
       const perClassCal = evaluated.map((c) => {
         const h = hash(`${m.id}:${ds.id}:${split}:${c.class}`);
         const offset = ((h % 31) - 15) * 0.01;
         const precision = r4(clamp(c.precision + (offset > 0 ? 0.015 : -0.005)));
         const recall = r4(clamp(c.recall + (offset < 0 ? 0.015 : -0.005)));
         return {
-          class: c.class, best_conf: r3(clamp(globalConf + offset, 0.05, 0.95)), best_f1: r4(f1Of(precision, recall)),
+          class: c.class, best_conf: r3(clamp(globalConf + offset, 0.05, 0.95)), best_f1: r4(f1(precision, recall)),
           precision, recall, truths: c.truths, preds: Math.max(c.truths, Math.round(c.truths * (1.1 + (h % 7) * 0.08))),
         };
       });
       const gP = r4(mean(evaluated.map((c) => c.precision)));
       const gR = r4(mean(evaluated.map((c) => c.recall)));
-      const gF1 = r4(mean(evaluated.map((c) => f1Of(c.precision, c.recall))));
+      const gF1 = r4(mean(evaluated.map((c) => f1(c.precision, c.recall))));
       return {
         model_id: m.id, dataset_id: ds.id, dataset_name: ds.name, split, imgsz: body.imgsz ?? m.imgsz, images,
         val: { map50: r4(mean(evaluated.map((c) => c.map50))), map50_95: r4(mean(evaluated.map((c) => c.map50_95))), precision: gP, recall: gR, best_f1_conf: globalConf, per_class: evaluation.per_class },
@@ -628,9 +605,9 @@ export class MockServer {
       const m = this.findModel(id);
       const on = { decode: !!switches?.decode, dynamic: !!switches?.dynamic, dynamic_batch: switches?.dynamic_batch, dynamic_hw: switches?.dynamic_hw, half: !!switches?.half };
       if (format !== 'onnx' && (on.decode || on.dynamic || on.half || on.dynamic_batch !== undefined || on.dynamic_hw !== undefined))
-        throw new ApiError(400, 'invalid_body', 'decode, dynamic, dynamic_batch, dynamic_hw and half apply to ONNX exports only.');
+        throw badBody('decode, dynamic, dynamic_batch, dynamic_hw and half apply to ONNX exports only.');
       if (on.dynamic && (on.dynamic_batch === false || on.dynamic_hw === false))
-        throw new ApiError(400, 'invalid_body', '`dynamic: true` cannot be combined with `dynamic_batch: false` or `dynamic_hw: false`');
+        throw badBody('`dynamic: true` cannot be combined with `dynamic_batch: false` or `dynamic_hw: false`');
       const file = format === 'onnx' ? `${m.name}${on.decode ? '-decoded' : ''}${on.half ? '-f16' : ''}.onnx` : `${m.name}-f16.folo`;
       return { path: `D:/folo/exports/${file}`, bytes: Math.round(m.params * (format === 'onnx' ? (on.half ? 2.05 : 4.1) : 2.03)) };
     }, 1200);
@@ -639,19 +616,12 @@ export class MockServer {
   // ---------- cloud ----------
 
   #cloudCall = <T>(path: string, fn: () => T, latency?: number): Promise<T> =>
-    this.call(() => {
-      if (!this.state.cloudOn) throw this.noRoute(path);
-      return fn();
-    }, latency);
+    this.call(() => { if (!this.state.cloudOn) throw this.noRoute(path); return fn(); }, latency);
 
-  protected cloudConnection(id: string): CloudConnection {
-    const c = this.state.connections.find((x) => x.id === id);
-    if (!c) throw new ApiError(404, 'connection_not_found', `no cloud connection '${id}'`, 'GET /api/cloud/connections lists them.');
-    return c;
-  }
+  protected cloudConnection = (id: string): CloudConnection =>
+    mustFind(this.state.connections, (x) => x.id === id, 'connection_not_found', `no cloud connection '${id}'`, 'GET /api/cloud/connections lists them.');
 
-  protected cloudOffersOf = (c: CloudConnection): CloudOffer[] =>
-    c.provider === 'runpod' ? RUNPOD_OFFERS : c.provider === 'colab' ? COLAB_OFFERS : c.provider === 'gcp' ? GCP_OFFERS : [REMOTE_OFFER];
+  protected cloudOffersOf = (c: CloudConnection): CloudOffer[] => OFFERS_BY_PROVIDER[c.provider] ?? [REMOTE_OFFER];
 
   #instances(now: number): { instance: CloudInstance; run: RunProfile }[] {
     const out: { instance: CloudInstance; run: RunProfile }[] = [];
@@ -659,8 +629,7 @@ export class MockServer {
       const instance = p.cloud ? instanceAt(p.cloud, p.id, trainEnd(p), now) : null;
       if (instance) out.push({ instance, run: p });
     }
-    const alive = (i: CloudInstance) => i.status !== 'terminated' && i.status !== 'lost';
-    return out.sort((a, b) => Number(alive(b.instance)) - Number(alive(a.instance)) || b.instance.created.localeCompare(a.instance.created));
+    return out.sort((a, b) => Number(isLiveInstance(b.instance)) - Number(isLiveInstance(a.instance)) || b.instance.created.localeCompare(a.instance.created));
   }
 
   cloudProviders(): Promise<CloudProvider[]> { return this.#cloudCall('GET /api/cloud/providers', () => structuredClone(PROVIDERS), 60); }
@@ -668,10 +637,9 @@ export class MockServer {
 
   connectCloud(body: ConnectCloud): Promise<CloudConnection> {
     return this.#cloudCall('POST /api/cloud/connections', () => {
-      const provider = PROVIDERS.find((x) => x.id === body.provider);
-      if (!provider) throw new ApiError(404, 'provider_not_found', `no cloud provider '${body.provider}'`, 'GET /api/cloud/providers lists them.');
+      const provider = mustFind(PROVIDERS, (x) => x.id === body.provider, 'provider_not_found', `no cloud provider '${body.provider}'`, 'GET /api/cloud/providers lists them.');
       const value = (key: string) => (body.values[key] ?? '').trim();
-      for (const f of provider.fields) if (f.required && !value(f.key)) throw new ApiError(400, 'invalid_body', `\`${f.key}\` is required to connect ${provider.name}`);
+      for (const f of provider.fields) if (f.required && !value(f.key)) throw badBody(`\`${f.key}\` is required to connect ${provider.name}`);
       const remote = provider.id === 'remote' ? parseRemoteUrl(value('url')) : null;
       const host = remote?.host ?? '';
       if (provider.fields.some((f) => f.secret && value(f.key).includes('bad')))
@@ -714,10 +682,10 @@ export class MockServer {
     return this.#cloudCall(`DELETE /api/cloud/connections/${id}`, () => {
       const c = this.cloudConnection(id);
       const now = Date.now();
-      const live = this.#instances(now).find(({ instance }) => instance.connection_id === id && instance.status !== 'terminated' && instance.status !== 'lost');
-      const active = this.state.runs.find((p) => p.cloud?.connectionId === id && ['queued', 'running', 'stopping'].includes(progressAt(p, now).status));
+      const live = this.#instances(now).find(({ instance }) => instance.connection_id === id && isLiveInstance(instance));
+      const active = this.state.runs.find((p) => p.cloud?.connectionId === id && isActiveRunStatus(progressAt(p, now).status));
       if (live || active)
-        throw new ApiError(409, 'connection_in_use', live ? `${c.name} has a live instance, ${live.instance.name}` : `${c.name} has an active run, ${active!.name}`, 'Terminate its instances, or wait for its runs to end, then disconnect it.');
+        throw conflict('connection_in_use', live ? `${c.name} has a live instance, ${live.instance.name}` : `${c.name} has an active run, ${active!.name}`, 'Terminate its instances, or wait for its runs to end, then disconnect it.');
       this.state.connections = this.state.connections.filter((x) => x.id !== id);
     }, 300);
   }
@@ -737,17 +705,12 @@ export class MockServer {
   terminateCloudInstance(id: string): Promise<CloudInstance> {
     return this.#cloudCall(`DELETE /api/cloud/instances/${id}`, () => {
       const now = Date.now();
-      const hit = this.#instances(now).find((x) => x.instance.id === id);
-      if (!hit) throw new ApiError(404, 'instance_not_found', `no cloud instance '${id}'`, 'GET /api/cloud/instances lists them.');
-      const { instance, run: p } = hit;
-      if (instance.status === 'terminated' || instance.status === 'lost' || instance.error || !p.cloud) return instance;
+      const { instance, run: p } = mustFind(this.#instances(now), (x) => x.instance.id === id, 'instance_not_found', `no cloud instance '${id}'`, 'GET /api/cloud/instances lists them.');
+      if (!isLiveInstance(instance) || instance.error || !p.cloud) return instance;
       const { done, status } = progressAt(p, now);
-      if (['queued', 'running', 'stopping'].includes(status)) {
+      if (isActiveRunStatus(status)) {
         p.terminal = { status: 'failed', atEpoch: done, error: `the instance ${instance.name} was terminated before the run ended; the checkpoints copied so far are kept`, errorCode: 'cloud_instance_lost', at: now };
-        if (status === 'queued') {
-          p.startedAt = null;
-          p.neverStarted = true;
-        }
+        if (status === 'queued') { p.startedAt = null; p.neverStarted = true; }
       }
       p.cloud.endAt = Math.min(now, p.cloud.endAt ?? now);
       p.cloud.lost = true;

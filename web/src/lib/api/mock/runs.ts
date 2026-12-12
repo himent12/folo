@@ -54,7 +54,7 @@ export function loopStart(p: RunProfile, now: number): number {
 const seedOf = (p: RunProfile) => hash(p.id);
 const closeEpochs = (p: RunProfile) => closeMosaicEpochs(p.config.augment.close_mosaic, p.config.epochs);
 
-export function lrAt(p: RunProfile, epochF: number): number {
+function lrAt(p: RunProfile, epochF: number): number {
   const r = p.resolved;
   const warm = r ? r.warmup_iters / Math.max(1, r.optimizer_steps_per_epoch) : 3;
   const [lr0, lrf] = [r?.lr0 ?? p.config.lr0, r?.lrf ?? 0.01];
@@ -63,7 +63,7 @@ export function lrAt(p: RunProfile, epochF: number): number {
   return lr0 * (lrf + (1 - lrf) * (r?.cos_lr ? 0.5 * (1 + Math.cos(Math.PI * t)) : 1 - t));
 }
 
-export function lossAt(p: RunProfile, epochF: number, noisy: boolean): Loss {
+function lossAt(p: RunProfile, epochF: number, noisy: boolean): Loss {
   const s = seedOf(p);
   const closing = Math.max(0, epochF - (p.config.epochs - closeEpochs(p)));
   const close = closing > 0 ? 1 - 0.12 * Math.min(1, closing / 2) : 1;

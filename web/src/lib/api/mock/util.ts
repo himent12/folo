@@ -25,6 +25,25 @@ export const shortId = (prefix: string, seed: string) => `${prefix}_${hex(hash(s
 export const plural = (k: number, word: string) => (k === 1 ? word : word === 'box' ? 'boxes' : `${word}s`);
 export const normPath = (p: string) => p.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+export const badBody = (msg: string, hint?: string) => new ApiError(400, 'invalid_body', msg, hint);
+export const badConfig = (msg: string) => new ApiError(400, 'invalid_config', msg);
+export const conflict = (code: string, msg: string, hint?: string) => new ApiError(409, code, msg, hint);
+export const netErr = () => new ApiError(0, 'network', 'Cannot reach the FOLO server.', 'Is folo serve running? Check the server URL in Settings.');
+export function mustFind<T>(items: readonly T[], pred: (x: T) => boolean, code: string, msg: string, hint?: string): T {
+  const hit = items.find(pred);
+  if (!hit) throw new ApiError(404, code, msg, hint);
+  return hit;
+}
+export function memoWeak<K extends object, V>(make: (k: K) => V): (k: K) => V {
+  const cache = new WeakMap<K, V>();
+  return (k) => {
+    const hit = cache.get(k);
+    if (hit !== undefined) return hit;
+    const v = make(k);
+    cache.set(k, v);
+    return v;
+  };
+}
 export const pageSlice = <T>(items: readonly T[], offset?: number, limit?: number, maxLimit = 1000): T[] => {
   const off = Math.max(0, offset ?? 0);
   return items.slice(off, off + Math.max(0, Math.min(maxLimit, limit ?? 100)));
@@ -41,7 +60,7 @@ export function seededOrder(length: number, seed: number): number[] {
   return order;
 }
 
-export const CLAUDE_PRICE: Record<string, [number, number]> = { sonnet: [3, 15], haiku: [1, 5], opus: [15, 75] };
+const CLAUDE_PRICE: Record<string, [number, number]> = { sonnet: [3, 15], haiku: [1, 5], opus: [15, 75] };
 export function claudeCost(agent: LabelAgentId, model: string | null, input: number, cached: number, output: number): number | null {
   const p = agent === 'claude' ? CLAUDE_PRICE[model ?? 'haiku'] : undefined;
   return p ? round(((input - cached) * p[0] + cached * p[0] * 0.1 + output * p[1]) / 1e6, 6) : null;
@@ -143,7 +162,7 @@ export function inventBoxes(W: number, H: number, seed: number, classes: number)
 }
 
 // ---------- Canvas, blob URL cache & event hub ----------
-export type Canvas2D = HTMLCanvasElement | OffscreenCanvas;
+type Canvas2D = HTMLCanvasElement | OffscreenCanvas;
 export type Ctx2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 
 export function makeCanvas(w: number, h: number): { canvas: Canvas2D; ctx: Ctx2D } {

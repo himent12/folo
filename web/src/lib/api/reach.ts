@@ -18,42 +18,48 @@ export const PROBE_TIMEOUT = 2500;
 /** Returns the probe backoff delay (ms) for 0-based `attempt`. */
 export const probeDelay = (attempt: number) => PROBE_DELAYS[Math.min(attempt, PROBE_DELAYS.length - 1)]!;
 
-/** Shared abort + backoff timer controller for `Reach` and `Access`. */
+/** Shared abort + backoff timer + recovery counter for `Reach` and `Access`. */
 class ProbeLoop {
+  #back = signal(0);
   protected attempt = 0;
   protected timer: ReturnType<typeof setTimeout> | undefined;
   protected ctrl: AbortController | null = null;
   protected onBack: (() => void) | null = null;
+
+  get back(): number { return this.#back.get(); }
   protected cancelProbe(clearTimer = true): void {
     const ctrl = this.ctrl;
     this.ctrl = null;
     ctrl?.abort();
     if (clearTimer) { clearTimeout(this.timer); this.timer = undefined; }
   }
+  protected resetLoop(onBack?: () => void): void { this.onBack = onBack ?? null; this.attempt = 0; this.cancelProbe(); }
   protected scheduleRetry(fn: () => void): void {
     this.timer = setTimeout(() => { this.timer = undefined; fn(); }, probeDelay(this.attempt++));
   }
+  protected notifyBack(): void { this.#back.set(this.#back.peek() + 1); this.onBack?.(); }
+  protected startProbe(): [AbortController, AbortSignal] {
+    const ctrl = (this.ctrl = new AbortController());
+    return [ctrl, AbortSignal.any([ctrl.signal, AbortSignal.timeout(PROBE_TIMEOUT)])];
+  }
+  protected endProbe(ctrl: AbortController): void { if (this.ctrl === ctrl) this.ctrl = null; }
 }
 
 /** Tracks server reachability via request/stream feedback and health-probe confirmation. */
 export class Reach extends ProbeLoop implements Reachability {
   #offline = signal(false);
-  #back = signal(0);
   #probe: Probe | null = null;
   #gen = 0;
   #probing = false;
   #waiters: ((up: boolean) => void)[] = [];
 
   get offline(): boolean { return this.#offline.get(); }
-  get back(): number { return this.#back.get(); }
 
   reset(probe: Probe | null, onBack?: () => void): void {
     this.#gen++;
     this.#probe = probe;
-    this.onBack = onBack ?? null;
     this.#probing = false;
-    this.attempt = 0;
-    this.cancelProbe();
+    this.resetLoop(onBack);
     this.#offline.set(false);
     this.#settle(false);
   }
@@ -68,8 +74,7 @@ export class Reach extends ProbeLoop implements Reachability {
     clearTimeout(this.timer);
     this.timer = undefined;
     this.#offline.set(false);
-    this.#back.set(this.#back.peek() + 1);
-    this.onBack?.();
+    this.notifyBack();
   }
 
   failed(): void {
@@ -81,21 +86,16 @@ export class Reach extends ProbeLoop implements Reachability {
     const probe = this.#probe;
     if (!probe) return;
     const gen = this.#gen;
-    const ctrl = (this.ctrl = new AbortController());
+    const [ctrl, sig] = this.startProbe();
     this.#probing = true;
-    const answered = () => {
-      if (gen !== this.#gen) return;
-      if (this.ctrl === ctrl) this.ctrl = null;
-      this.ok();
-    };
     try {
-      await probe(AbortSignal.any([ctrl.signal, AbortSignal.timeout(PROBE_TIMEOUT)]), answered);
-      if (this.ctrl === ctrl) this.ctrl = null;
+      await probe(sig, () => { if (gen !== this.#gen) return; this.endProbe(ctrl); this.ok(); });
+      this.endProbe(ctrl);
       if (gen !== this.#gen) return;
       this.#probing = false;
       this.ok();
     } catch {
-      if (this.ctrl === ctrl) this.ctrl = null;
+      this.endProbe(ctrl);
       if (gen !== this.#gen) return;
       this.#probing = false;
       this.#offline.set(true);
@@ -122,23 +122,19 @@ export class Reach extends ProbeLoop implements Reachability {
 /** Serializes token checks on 401/403 refusals and retries with backoff while refused until Studio is let in. */
 export class Access extends ProbeLoop implements AccessWatch {
   #refusal = signal<401 | 403 | null>(null);
-  #back = signal(0);
   #check: Check | null = null;
   #checks = 0;
   #out = false;
   #again = false;
 
   get refusal(): 401 | 403 | null { return this.#refusal.get(); }
-  get back(): number { return this.#back.get(); }
   get checks(): number { return this.#checks; }
 
   reset(check: Check | null, onBack?: () => void): void {
     this.#checks++;
     this.#check = check;
-    this.onBack = onBack ?? null;
     this.#out = this.#again = false;
-    this.attempt = 0;
-    this.cancelProbe();
+    this.resetLoop(onBack);
     this.#refusal.set(null);
   }
 
@@ -159,21 +155,17 @@ export class Access extends ProbeLoop implements AccessWatch {
     const check = this.#check;
     if (!check) return;
     const mine = ++this.#checks;
-    const ctrl = (this.ctrl = new AbortController());
+    const [ctrl, sig] = this.startProbe();
     this.#out = true;
     this.#again = false;
-    const answer = await check(AbortSignal.any([ctrl.signal, AbortSignal.timeout(PROBE_TIMEOUT)])).catch(() => null);
-    if (this.ctrl === ctrl) this.ctrl = null;
+    const answer = await check(sig).catch(() => null);
+    this.endProbe(ctrl);
     if (mine !== this.#checks) return;
     this.#out = false;
     if (answer === 'in') {
       if (this.#again) return void this.#run();
       this.attempt = 0;
-      if (this.#refusal.peek() !== null) {
-        this.#refusal.set(null);
-        this.#back.set(this.#back.peek() + 1);
-        this.onBack?.();
-      }
+      if (this.#refusal.peek() !== null) { this.#refusal.set(null); this.notifyBack(); }
       return;
     }
     if (answer !== null) this.#refusal.set(answer);

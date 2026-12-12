@@ -12,7 +12,6 @@ export const featuresOf = (h: Health): readonly string[] | null => (Array.isArra
 export const NOT_FOLO = 'This address answered, but not as a FOLO server.';
 export const TOKEN_WALL = "This server needs a token (folo serve --token), which Studio can't send.";
 export const SIGN_IN = 'This server asks for sign-in (401).';
-export const NO_WALL = 200;
 export const REFUSES_ACCESS = 'This server refuses access (403).';
 export type AccessAnswer = 'in' | 401 | 403 | null;
 
@@ -40,7 +39,7 @@ export function earlyTokenWall(base: string, signal: AbortSignal): { answer: Pro
   const mine = new AbortController();
   let out = true;
   const answer = fetch(`${base}/api/runs`, { method: 'HEAD', cache: 'no-store', signal: AbortSignal.any([signal, mine.signal]) }).then(
-    (r) => ((out = false), r.status === 401 ? true : r.status === NO_WALL ? false : null),
+    (r) => ((out = false), r.status === 401 ? true : r.status === 200 ? false : null),
     () => ((out = false), null),
   );
   return { answer, cancel: () => { if (out) mine.abort(); } };

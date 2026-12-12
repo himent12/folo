@@ -33,13 +33,13 @@ const AXIS_DESCRIPTION: Record<(typeof AXES)[number], string> = {
   localization: 'The mean IoU of its correct detections, rescaled from 0.5–1 to 0–1.',
 };
 
-export const AXIS_INFO: BenchAxisInfo[] = AXES.map((axis) => ({ axis, name: AXIS_NAME[axis], weight: AXIS_WEIGHT[axis], description: AXIS_DESCRIPTION[axis] }));
+const AXIS_INFO: BenchAxisInfo[] = AXES.map((axis) => ({ axis, name: AXIS_NAME[axis], weight: AXIS_WEIGHT[axis], description: AXIS_DESCRIPTION[axis] }));
 export const catalog = (): BenchCatalog => ({
   conditions: CONDITIONS.map((x) => ({ ...x })), severities: MAX_SEVERITY,
   default_plan: { conditions: CONDITIONS.map((x) => ({ condition: x.id, severities: [1, 3, 5], weight: 1, why: null })), rationale: null, designed_by: null },
   axes: AXIS_INFO.map((a) => ({ ...a })),
 });
-export const conditionName = (id: string) => CONDITIONS.find((x) => x.id === id)?.name ?? id;
+const conditionName = (id: string) => CONDITIONS.find((x) => x.id === id)?.name ?? id;
 
 type RuleCond = [id: string, weight: number, severities: number[], why: string];
 type Rule = [words: RegExp, scene: string, conditions: RuleCond[]];

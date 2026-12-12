@@ -10,7 +10,7 @@ import { image, specs, total, type MockDatasetSpec } from './datasets';
 import { renderImage } from './render';
 import { hash, hashBytes } from './rng';
 import {
-  agentCallUsage, clamp, EventHub, HOUR, imageSize, inventBoxes, iso, MIN, normPath,
+  agentCallUsage, badBody, clamp, conflict, EventHub, HOUR, imageSize, inventBoxes, iso, MIN, mustFind, normPath,
   pageSlice, plural, predictBoxes, round, shortId, sliceLogs, UrlCache,
 } from './util';
 
@@ -26,36 +26,32 @@ const QUALITY: Record<string, number> = {
 };
 const inRange = (v: number | null | undefined, max: number) => v == null || (Number.isInteger(v) && v >= 1 && v <= max);
 
-export function checkAgentId(agent: string): asserts agent is LabelAgentId {
-  if (agent !== 'claude' && agent !== 'codex' && agent !== 'antigravity')
-    throw new ApiError(422, 'invalid_body', `field \`agent\`: unknown variant \`${String(agent)}\`, expected \`claude\`, \`codex\` or \`antigravity\``);
-}
-
-export function checkMockModel(rawModel: string | null | undefined): string | null {
+/** Validates agent id, model syntax, availability, and effort resolution across labeling and benchmarks. */
+export function resolveAvailableAgent(
+  agents: readonly LabelAgent[], agentId: string, rawModel: string | null | undefined, explicitEffort: LabelEffort | null | undefined,
+  beforeAvail?: (model: string | null) => void,
+): { agent: LabelAgentId; model: string | null; effort: LabelEffort } {
+  if (agentId !== 'claude' && agentId !== 'codex' && agentId !== 'antigravity')
+    throw new ApiError(422, 'invalid_body', `field \`agent\`: unknown variant \`${String(agentId)}\`, expected \`claude\`, \`codex\` or \`antigravity\``);
   const model = rawModel?.trim() || null;
   if (model && !/^[A-Za-z0-9._:/[\]-]{1,100}$/.test(model))
-    throw new ApiError(400, 'invalid_body', 'model must be at most 100 characters of A-Z a-z 0-9 . _ : / - [ ]');
-  return model;
-}
-
-export function resolveAgentRequest(
-  agent: LabelAgentId, rawModel: string | null | undefined, explicitEffort: LabelEffort | null | undefined,
-  defaultModel: string | null, defaultEffort: LabelEffort,
-): { model: string | null; effort: LabelEffort } {
-  const model = checkMockModel(rawModel);
-  if (agent === 'antigravity' && model) {
+    throw badBody('model must be at most 100 characters of A-Z a-z 0-9 . _ : / - [ ]');
+  beforeAvail?.(model);
+  const agent = agents.find((a) => a.id === agentId);
+  if (!agent?.available) throw new ApiError(501, 'not_supported', `${AGENT_NAME[agentId]} is not installed on the server's machine.`, agent?.hint);
+  if (agentId === 'antigravity' && model) {
     const lower = model.toLowerCase();
     for (const suffix of EFFORT_SUFFIXES) {
       const tail = `-${suffix}`;
       if (lower.endsWith(tail) && model.length > tail.length) {
         const mapped: LabelEffort = suffix === 'minimal' || suffix === 'low' ? 'low' : suffix === 'medium' ? 'medium' : 'high';
         if (explicitEffort && explicitEffort !== mapped)
-          throw new ApiError(400, 'invalid_body', `model '${model}' already specifies effort '${suffix}', which conflicts with effort '${explicitEffort}': omit effort or pass the base model '${model.slice(0, -tail.length)}'`);
-        return { model, effort: mapped };
+          throw badBody(`model '${model}' already specifies effort '${suffix}', which conflicts with effort '${explicitEffort}': omit effort or pass the base model '${model.slice(0, -tail.length)}'`);
+        return { agent: agentId, model, effort: mapped };
       }
     }
   }
-  return { model: model ?? defaultModel, effort: explicitEffort ?? defaultEffort };
+  return { agent: agentId, model: model ?? agent.default_model, effort: explicitEffort ?? agent.default_effort };
 }
 
 export function mockAgents(codex: boolean): LabelAgent[] {
@@ -191,18 +187,13 @@ export class MockLabeling {
   #img = (job: Job, file: string, width: number, height: number, from: ImgSource): Img =>
     ({ id: String(job.nextImage++), file, width, height, status: 'pending', boxes: [], source: null, error: null, reviewed: false, from, before: null, failures: 0 });
   #job(id: string, now?: number): Job {
-    const j = this.#jobs.find((x) => x.id === id);
-    if (!j) throw new ApiError(404, 'label_job_not_found', `No labeling job with id ${id}.`, 'List them with GET /api/label/jobs.');
+    const j = mustFind(this.#jobs, (x) => x.id === id, 'label_job_not_found', `No labeling job with id ${id}.`, 'List them with GET /api/label/jobs.');
     if (now !== undefined) this.advance(j, now);
     return j;
   }
-  #image(job: Job, imageId: string): Img {
-    const im = job.images.find((i) => i.id === imageId);
-    if (!im) throw new ApiError(404, 'label_image_not_found', `Job ${job.name} has no image ${imageId}.`);
-    return im;
-  }
+  #image = (job: Job, imageId: string): Img => mustFind(job.images, (i) => i.id === imageId, 'label_image_not_found', `Job ${job.name} has no image ${imageId}.`);
   #active = (j: Job) => !!j.run && !j.run.outcome;
-  #busy = (j: Job) => new ApiError(409, 'label_job_active', `An agent is labeling images of ${j.name}.`, 'Wait for the run to finish, or stop it first.');
+  #busy = (j: Job) => conflict('label_job_active', `An agent is labeling images of ${j.name}.`, 'Wait for the run to finish, or stop it first.');
 
   jobs(now: number): LabelJob[] { for (const j of this.#jobs) this.advance(j, now); return [...this.#jobs].sort((a, b) => b.createdAt - a.createdAt).map(serializeJob); }
   job = (id: string, now: number): LabelJob => serializeJob(this.#job(id, now));
@@ -228,10 +219,10 @@ export class MockLabeling {
   }
 
   #checkJobFields(b: UpdateLabelJob) {
-    if (b.name !== undefined && (!b.name.trim() || b.name.trim().length > JOB_NAME_MAX)) throw new ApiError(400, 'invalid_body', `field \`name\`: must not be blank, at most ${JOB_NAME_MAX} characters`);
+    if (b.name !== undefined && (!b.name.trim() || b.name.trim().length > JOB_NAME_MAX)) throw badBody(`field \`name\`: must not be blank, at most ${JOB_NAME_MAX} characters`);
     const ce = b.classes ? classesError(b.classes) : null;
-    if (ce) throw new ApiError(400, 'invalid_body', `field \`classes\`: ${ce}`);
-    if (b.instructions !== undefined && b.instructions.length > INSTRUCTIONS_MAX) throw new ApiError(400, 'invalid_body', `field \`instructions\`: at most ${INSTRUCTIONS_MAX} characters`);
+    if (ce) throw badBody(`field \`classes\`: ${ce}`);
+    if (b.instructions !== undefined && b.instructions.length > INSTRUCTIONS_MAX) throw badBody(`field \`instructions\`: at most ${INSTRUCTIONS_MAX} characters`);
   }
 
   create(body: CreateLabelJob, now: number): LabelJob {
@@ -248,7 +239,7 @@ export class MockLabeling {
     this.#checkJobFields(body);
     if (body.classes) {
       const ce = classChangeError(j.classes, body.classes, j.images.some((i) => i.boxes.length > 0));
-      if (ce) throw new ApiError(400, 'invalid_body', `field \`classes\`: ${ce}`);
+      if (ce) throw badBody(`field \`classes\`: ${ce}`);
       j.classes = body.classes.map((c) => c.trim());
     }
     if (body.name !== undefined) j.name = body.name.trim();
@@ -264,10 +255,8 @@ export class MockLabeling {
 
   #folder(raw: string): MockDatasetSpec {
     const path = folderPath(raw);
-    if (folderPathError(path)) throw new ApiError(400, 'invalid_body', `path must be a full path: ${path} is relative`);
-    const s = specs.find((d) => normPath(d.path) === normPath(path));
-    if (!s) throw new ApiError(404, 'path_not_found', `No folder at ${path}.`, 'The demo server cannot read your disk: try one of its own folders, such as D:/data/shapes.');
-    return s;
+    if (folderPathError(path)) throw badBody(`path must be a full path: ${path} is relative`);
+    return mustFind(specs, (d) => normPath(d.path) === normPath(path), 'path_not_found', `No folder at ${path}.`, 'The demo server cannot read your disk: try one of its own folders, such as D:/data/shapes.');
   }
 
   #pushImage(job: Job, file: string, width: number, height: number, from: ImgSource, added: Img[], skipped: SkippedImage[], skipFile = file) {
@@ -313,37 +302,39 @@ export class MockLabeling {
 
   #added(job: Job, added: Img[], skipped: SkippedImage[]): LabelImagesAdded {
     if (added.length > 100) this.#hub.emit(job.id, (h) => h.reload?.({}));
-    else for (const im of added) this.#hub.emit(job.id, (h) => h.image?.(serializeImage(im)));
+    else for (const im of added) this.#emitImage(job, im);
     return { added: added.map(serializeImage), skipped, job: this.#emitJob(job) };
   }
 
+  #notLabeling(im: Img) {
+    if (im.status === 'labeling') throw conflict('label_job_active', `${im.file} is with the agent right now.`, 'Change it once that call is done, or stop the run.');
+  }
   #claim(j: Job, im: Img) {
-    if (im.status === 'labeling') throw new ApiError(409, 'label_job_active', `${im.file} is with the agent right now.`, 'Change it once that call is done, or stop the run.');
+    this.#notLabeling(im);
     const r = j.run;
     if (r && !r.outcome && r.ids.slice(r.applied * r.batch).includes(im.id)) r.left.add(im.id);
   }
 
   #expect(im: Img, expect: string | undefined) {
     const rev = boxRevision(im.boxes);
-    if (expect !== undefined && expect !== rev) throw new ApiError(409, 'label_boxes_changed', `image '${im.id}' has other boxes than revision ${expect} (now ${rev})`);
+    if (expect !== undefined && expect !== rev) throw conflict('label_boxes_changed', `image '${im.id}' has other boxes than revision ${expect} (now ${rev})`);
   }
 
   updateImage(id: string, imageId: string, boxes: Box[], now: number, expect?: string): LabelImage {
     const j = this.#job(id, now);
     const im = this.#image(j, imageId);
     this.#expect(im, expect);
-    if (boxes.length > 1000) throw new ApiError(400, 'invalid_body', 'field `boxes`: at most 1000');
+    if (boxes.length > 1000) throw badBody('field `boxes`: at most 1000');
     const clipped: Box[] = boxes.map((b) => {
-      if (!Number.isInteger(b.class) || b.class < 0 || b.class >= j.classes.length) throw new ApiError(400, 'invalid_body', `field \`boxes\`: class ${b.class} is not one of the job's ${j.classes.length} classes`);
-      if (![b.x1, b.y1, b.x2, b.y2].every(Number.isFinite)) throw new ApiError(400, 'invalid_body', 'field `boxes`: a coordinate is not a number');
+      if (!Number.isInteger(b.class) || b.class < 0 || b.class >= j.classes.length) throw badBody(`field \`boxes\`: class ${b.class} is not one of the job's ${j.classes.length} classes`);
+      if (![b.x1, b.y1, b.x2, b.y2].every(Number.isFinite)) throw badBody('field `boxes`: a coordinate is not a number');
       const c = { class: b.class, x1: clamp(Math.min(b.x1, b.x2), 0, im.width), y1: clamp(Math.min(b.y1, b.y2), 0, im.height), x2: clamp(Math.max(b.x1, b.x2), 0, im.width), y2: clamp(Math.max(b.y1, b.y2), 0, im.height) };
-      if (c.x2 - c.x1 < 1 || c.y2 - c.y1 < 1) throw new ApiError(400, 'invalid_body', 'field `boxes`: a box has less than a pixel left inside the image');
+      if (c.x2 - c.x1 < 1 || c.y2 - c.y1 < 1) throw badBody('field `boxes`: a box has less than a pixel left inside the image');
       return c;
     });
     this.#claim(j, im);
     Object.assign(im, { boxes: clipped, status: 'labeled', source: 'manual', error: null, reviewed: true });
-    const out = serializeImage(im);
-    this.#hub.emit(j.id, (h) => h.image?.(out));
+    const out = this.#emitImage(j, im);
     this.#emitJob(j);
     return out;
   }
@@ -352,13 +343,11 @@ export class MockLabeling {
     const j = this.#job(id, now);
     const im = this.#image(j, imageId);
     this.#expect(im, expect);
-    if (im.status === 'labeling') throw new ApiError(409, 'label_job_active', `${im.file} is with the agent right now.`, 'Change it once that call is done, or stop the run.');
-    if (im.status !== 'labeled') throw new ApiError(400, 'invalid_body', `image '${imageId}' has no labels to mark reviewed: save its boxes instead`);
+    this.#notLabeling(im);
+    if (im.status !== 'labeled') throw badBody(`image '${imageId}' has no labels to mark reviewed: save its boxes instead`);
     this.#claim(j, im);
     im.reviewed = reviewed;
-    const out = serializeImage(im);
-    this.#hub.emit(j.id, (h) => h.image?.(out));
-    return out;
+    return this.#emitImage(j, im);
   }
 
   deleteImage(id: string, imageId: string, now: number) {
@@ -372,24 +361,21 @@ export class MockLabeling {
 
   start(id: string, body: StartLabeling, now: number): LabelJob {
     const j = this.#job(id, now);
-    checkAgentId(body.agent);
-    if ([...(body.note ?? '')].length > NOTE_MAX) throw new ApiError(400, 'invalid_body', `note must be at most ${NOTE_MAX} characters`);
-    const model = checkMockModel(body.model);
-    if (!inRange(body.batch, 16)) throw new ApiError(400, 'invalid_body', 'batch must be in 1..=16');
-    if (!inRange(body.parallel, 8)) throw new ApiError(400, 'invalid_body', 'parallel must be in 1..=8');
-    if (body.fast) {
-      const offers = mockAgents(true).find((a) => a.id === body.agent);
-      const why = !offers?.fast ? `${AGENT_NAME[body.agent]} has no faster service tier` : model && !offers.models.find((m) => m.id === model)?.fast ? `Codex's model catalog lists no faster service tier for ${model}` : null;
-      if (why) throw new ApiError(400, 'invalid_body', `${why}: send "fast": false`);
-    }
-    const agent = mockAgents(this.codex).find((a) => a.id === body.agent);
-    if (!agent?.available) throw new ApiError(501, 'not_supported', `${AGENT_NAME[body.agent]} is not installed on the server's machine.`, agent?.hint);
-    const resolved = resolveAgentRequest(body.agent, model, body.effort, agent.default_model, agent.default_effort);
-    if (this.#active(j)) throw new ApiError(409, 'label_job_active', `An agent is already labeling ${j.name}.`, 'Wait for the run to finish, or stop it first.');
+    const resolved = resolveAvailableAgent(mockAgents(this.codex), body.agent, body.model, body.effort, (model) => {
+      if ([...(body.note ?? '')].length > NOTE_MAX) throw badBody(`note must be at most ${NOTE_MAX} characters`);
+      if (!inRange(body.batch, 16)) throw badBody('batch must be in 1..=16');
+      if (!inRange(body.parallel, 8)) throw badBody('parallel must be in 1..=8');
+      if (body.fast) {
+        const offers = mockAgents(true).find((a) => a.id === body.agent);
+        const why = !offers?.fast ? `${AGENT_NAME[body.agent]} has no faster service tier` : model && !offers.models.find((m) => m.id === model)?.fast ? `Codex's model catalog lists no faster service tier for ${model}` : null;
+        if (why) throw badBody(`${why}: send "fast": false`);
+      }
+    });
+    if (this.#active(j)) throw conflict('label_job_active', `An agent is already labeling ${j.name}.`, 'Wait for the run to finish, or stop it first.');
     const unknown = body.image_ids?.find((x) => !j.images.some((i) => i.id === x));
-    if (unknown) throw new ApiError(400, 'invalid_body', `image_ids: the job has no image '${unknown}'`);
+    if (unknown) throw badBody(`image_ids: the job has no image '${unknown}'`);
     this.#run(j, { ...body, model: resolved.model, effort: resolved.effort, image_ids: body.image_ids ? [...new Set(body.image_ids)] : body.image_ids }, now);
-    if (!j.run?.ids.length) { j.run = null; throw new ApiError(400, 'invalid_body', 'nothing to label: every image of the job is labeled', 'Start with `scope: all` to label them again.'); }
+    if (!j.run?.ids.length) { j.run = null; throw badBody('nothing to label: every image of the job is labeled', 'Start with `scope: all` to label them again.'); }
     this.advance(j, now);
     return serializeJob(j);
   }
@@ -414,7 +400,7 @@ export class MockLabeling {
   stop(id: string, now: number): LabelJob {
     const j = this.#job(id, now);
     const r = j.run;
-    if (!r || r.outcome) throw new ApiError(409, 'label_job_not_active', `No agent is labeling ${j.name}.`);
+    if (!r || r.outcome) throw conflict('label_job_not_active', `No agent is labeling ${j.name}.`);
     if (r.stopAt === null) { r.stopAt = now + 1000; this.#log(j, now, 'info', 'stop requested'); }
     return this.#emitJob(j);
   }
@@ -429,7 +415,7 @@ export class MockLabeling {
         if (!im || im.status === 'labeling' || r.left.has(id)) continue;
         im.before = { status: im.status, error: im.error };
         im.status = 'labeling';
-        this.#hub.emit(j.id, (h) => h.image?.(serializeImage(im)));
+        this.#emitImage(j, im);
       }
   }
   #giveBack(im: Img) { if (im.status === 'labeling') Object.assign(im, { status: im.before?.status ?? 'pending', error: im.before?.error ?? null, before: null }); }
@@ -439,7 +425,7 @@ export class MockLabeling {
     if (!r || r.outcome) return;
     if (r.stopAt !== null) {
       if (now < r.stopAt) return;
-      for (const im of j.images) if (im.status === 'labeling') { this.#giveBack(im); this.#hub.emit(j.id, (h) => h.image?.(serializeImage(im))); }
+      for (const im of j.images) if (im.status === 'labeling') { this.#giveBack(im); this.#emitImage(j, im); }
       return this.#end(j, 'stopped', r.stopAt);
     }
     const calls = Math.ceil(r.ids.length / r.batch);
@@ -467,7 +453,7 @@ export class MockLabeling {
         Object.assign(im, { status: 'labeled', boxes: draftBoxes(j, im, r), source: 'agent', error: null, reviewed: false });
         boxes += im.boxes.length; labeled++; r.done++;
       }
-      this.#hub.emit(j.id, (h) => h.image?.(serializeImage(im)));
+      this.#emitImage(j, im);
     }
     const usage = agentCallUsage(r.agent, r.model, r.effort, 1, ids.length, boxes, j.instructions.length, `${j.id}:${k}`, 60, k === 0 ? 0 : 1);
     addUsage(r.usage, usage);
@@ -488,7 +474,7 @@ export class MockLabeling {
     const j = this.#job(id, now);
     if (this.#active(j)) throw this.#busy(j);
     const frac = body.val_fraction ?? 0.2;
-    if (!(frac >= 0 && frac <= 0.5)) throw new ApiError(400, 'invalid_body', 'field `val_fraction`: between 0 and 0.5');
+    if (!(frac >= 0 && frac <= 0.5)) throw badBody('field `val_fraction`: between 0 and 0.5');
     const labeled = j.images.filter((i) => i.status === 'labeled');
     if (!labeled.length) throw new ApiError(400, 'invalid_dataset', `No image of ${j.name} is labeled yet.`, 'Label some images first.');
     const base = (body.name?.trim() || j.name).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'labeled';
@@ -513,6 +499,7 @@ export class MockLabeling {
   subscribe(id: string, h: LabelEventHandlers) { return this.#hub.subscribe(id, h); }
   tick(id: string, now: number) { const j = this.#jobs.find((x) => x.id === id); if (j) this.advance(j, now); }
   #emitJob(j: Job): LabelJob { const out = serializeJob(j); this.#hub.emit(j.id, (h) => h.job?.(out)); return out; }
+  #emitImage(j: Job, im: Img): LabelImage { const out = serializeImage(im); this.#hub.emit(j.id, (h) => h.image?.(out)); return out; }
   #log(j: Job, at: number, level: LogLine['level'], message: string) {
     const line: LogLine = { t: iso(at), level, message };
     j.logs.push(line);

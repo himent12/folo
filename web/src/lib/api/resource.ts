@@ -2,23 +2,11 @@
 // `startFrom` lending, hub epoch reset, and automatic outage recovery.
 import { batch, effect, onCleanup, signal, untrack } from 'fw';
 import { hub } from './index';
-import { abortError, copy, pollTogether, reuse, together } from './share';
+import { copy, pollTogether, raceAbort, reuse, together } from './share';
 
 let nextSeq = 0;
 export const currentResourceSeq = (): number => nextSeq;
 export const START_FRESH = 2000;
-
-function untilAborted<T>(read: Promise<T>, signal: AbortSignal): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    let slot: { ok: (v: T) => void; no: (e: unknown) => void } | null = {
-      ok: (v) => (signal.removeEventListener('abort', left), resolve(v)),
-      no: (e) => (signal.removeEventListener('abort', left), reject(e)),
-    };
-    const left = () => { slot = null; reject(abortError()); };
-    signal.addEventListener('abort', left, { once: true });
-    read.then((v) => slot?.ok(v), (e) => slot?.no(e));
-  });
-}
 
 export interface ResourceOptions<T = unknown> {
   poll?: number;
@@ -94,7 +82,7 @@ export class Resource<T> {
       effect(() => pollTogether(every, () => {
         const waiting = () => this.#following !== null && this.#following === this.#ctrl;
         if (hub.mode === 'connecting' || untrack(() => (this.loading && !waiting()) || this.refreshing)) return;
-        if (document.visibilityState === 'visible') void this.#poll();
+        if (document.visibilityState === 'visible') void this.#runQuiet(true);
       }));
     }
     let back = untrack(() => hub.back);
@@ -108,16 +96,19 @@ export class Resource<T> {
   }
 
   #ask(signal: AbortSignal): Promise<T> { try { return together(() => this.#fetcher(signal)).value; } catch (e) { return Promise.reject(e); } }
+  #runQuiet(poll: boolean): Promise<void> {
+    if (this.#disposed) return Promise.resolve();
+    const ctrl = new AbortController();
+    return untrack(() => this.#settle(this.#ask(ctrl.signal), ctrl, true, poll));
+  }
 
   refresh(): Promise<void> {
     if (this.#disposed) return Promise.resolve();
     if (hub.mode === 'connecting') return this.#data.peek() === undefined && hub.connectError !== null ? hub.connect() : Promise.resolve();
-    const ctrl = new AbortController();
-    return untrack(() => this.#settle(this.#ask(ctrl.signal), ctrl, true));
+    return this.#runQuiet(false);
   }
 
   invalidate(): Promise<void> { this.#invalidated = true; return this.refresh(); }
-  #poll(): Promise<void> { if (this.#disposed) return Promise.resolve(); const ctrl = new AbortController(); return untrack(() => this.#settle(this.#ask(ctrl.signal), ctrl, true, true)); }
   set(v: T) { this.data = v; }
 
   #lend(): { read: Promise<T> } | { data: T; updated: number } | null {
@@ -129,7 +120,7 @@ export class Resource<T> {
 
   async #follow(read: Promise<T>, ctrl: AbortController, ask: () => Promise<T>): Promise<T> {
     this.#following = ctrl;
-    try { return copy(await untilAborted(read, ctrl.signal)); }
+    try { return copy(await raceAbort(read, ctrl.signal)); }
     catch (e) { if (ctrl.signal.aborted) throw e; }
     finally { if (this.#following === ctrl) this.#following = null; }
     return ask();
