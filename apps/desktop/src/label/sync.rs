@@ -451,9 +451,9 @@ impl FoloApp {
         self.refresh_label_jobs(cx);
     }
 
-    fn buffer_image_event(&mut self, id: &str, ev: PendingImageEvent) {
+    fn buffer_image_event(&mut self, id: &str, ev: impl FnOnce() -> PendingImageEvent) {
         if self.label.images_reqs.contains_key(id) {
-            self.label.pending_image_events.entry(id.to_string()).or_default().push(ev);
+            self.label.pending_image_events.entry(id.to_string()).or_default().push(ev());
         }
     }
 
@@ -536,13 +536,13 @@ impl FoloApp {
                 }
                 LabelEvent::Image(img) => {
                     *self.label.image_event_seq.entry((id.clone(), img.id.clone())).or_insert(0) += 1;
-                    self.buffer_image_event(&id, PendingImageEvent::Updated(img.clone()));
+                    self.buffer_image_event(&id, || PendingImageEvent::Updated(img.clone()));
                     self.invalidate_stale_box_selection(&id, &img);
                     self.upsert_label_image(&id, img);
                     self.reconcile_selected_label_image(&id);
                 }
                 LabelEvent::Removed(r) => {
-                    self.buffer_image_event(&id, PendingImageEvent::Removed(r.id.clone()));
+                    self.buffer_image_event(&id, || PendingImageEvent::Removed(r.id.clone()));
                     self.on_label_image_removed(&id, &r.id, None, true);
                 }
                 LabelEvent::Reload => reload = true,

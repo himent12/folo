@@ -800,7 +800,14 @@ mod tests {
         assert!(ed.undo() && ed.draft[1].class == 2);
         assert!(ed.undo() && ed.draft.len() == 1 && !ed.is_dirty() && !ed.can_undo() && ed.can_redo());
         assert!(ed.redo() && ed.draft.len() == 2 && ed.is_dirty() && ed.redo() && ed.draft[1].class == 1);
-        assert!(ed.discard() && !ed.is_dirty() && ed.draft.len() == 1 && ed.undo() && ed.is_dirty());
+        assert!(
+            ed.discard()
+                && !ed.is_dirty()
+                && ed.draft.len() == 1
+                && ed.undo()
+                && ed.is_dirty()
+                && ed.draft.len() == 2
+        );
         let saved = ed.draft.clone();
         ed.commit_saved(saved);
         assert!(!ed.is_dirty() && ed.can_undo());

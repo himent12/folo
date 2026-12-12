@@ -27,10 +27,10 @@ pub fn nice_step(range: f32, n: usize) -> f32 {
     [1.0, 2.0, 2.5, 5.0].into_iter().find(|&c| raw / mag <= c).unwrap_or(10.0) * mag
 }
 
-fn step_range(start: f32, limit: f32, step: f32, cap: usize, clamp_zero: bool) -> Vec<f32> {
+fn step_range(start: f32, limit: f32, step: f32, cap: usize, inclusive: bool) -> Vec<f32> {
     let (mut v, mut out) = (start, Vec::new());
-    while v <= limit && out.len() < cap {
-        out.push(if clamp_zero && v.abs() < step * 1e-6 { 0.0 } else { v });
+    while (if inclusive { v <= limit } else { v < limit }) && out.len() < cap {
+        out.push(if inclusive && v.abs() < step * 1e-6 { 0.0 } else { v });
         let next = v + step;
         if next <= v {
             break;

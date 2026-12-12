@@ -17,7 +17,17 @@ const DUP_TOLERANCE_PX: f32 = 0.15;
 
 /// Computes a smart edge-aware offset duplicate of `orig` clamped inside `[0, img_w] × [0, img_h]`.
 pub fn duplicate_box_coords(orig: BBox, img_w: f32, img_h: f32) -> Option<BBox> {
-    let (x1, y1, x2, y2) = clamp_box_coords((orig.x1, orig.y1), (orig.x2, orig.y2), img_w, img_h)?;
+    if ![orig.x1, orig.y1, orig.x2, orig.y2, img_w, img_h].iter().all(|v| v.is_finite())
+        || img_w < MIN_BOX_PX
+        || img_h < MIN_BOX_PX
+    {
+        return None;
+    }
+    let (x1, x2) = (orig.x1.min(orig.x2).clamp(0.0, img_w), orig.x1.max(orig.x2).clamp(0.0, img_w));
+    let (y1, y2) = (orig.y1.min(orig.y2).clamp(0.0, img_h), orig.y1.max(orig.y2).clamp(0.0, img_h));
+    if (x2 - x1) < MIN_BOX_PX || (y2 - y1) < MIN_BOX_PX {
+        return None;
+    }
     let delta = (img_w.min(img_h) * 0.025).clamp(8.0, 24.0);
     let shift = |lo: f32, hi: f32, lim: f32| {
         if hi + delta <= lim {

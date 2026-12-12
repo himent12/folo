@@ -427,6 +427,7 @@ mod tests {
             assert!(c.begin(&idx(i)));
         }
         c.finish(idx(ImageCache::BUDGET), None);
+        assert!(c.get(&idx(0)).is_none() && c.slots.len() == ImageCache::BUDGET);
         c.finish(idx(0), None);
         assert!(c.get(&idx(0)).is_none() && c.slots.len() == ImageCache::BUDGET);
         put(&mut c, idx(ImageCache::BUDGET + 1), None);
@@ -580,11 +581,11 @@ mod tests {
             seg.extend_from_slice(&1u32.to_le_bytes());
             seg.extend_from_slice(&o.to_le_bytes());
             seg.extend_from_slice(&[0; 6]);
-            let mut bytes = [
-                jpeg[..2].as_ref(),
-                &[0xFF, 0xE1],
-                &((seg.len() + 2) as u16).to_be_bytes(),
-                &seg,
+            let bytes = [
+                &jpeg[..2],
+                &[0xFF, 0xE1][..],
+                &((seg.len() + 2) as u16).to_be_bytes()[..],
+                &seg[..],
                 &jpeg[2..],
             ]
             .concat();
@@ -592,7 +593,7 @@ mod tests {
             assert_eq!(shown.dimensions(), (engine.width, engine.height), "orientation {o}");
             let rgb: Vec<u8> = shown.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
             assert!(rgb == engine.data, "orientation {o}");
-            let s = to_render_image(ImageData::Encoded(std::mem::take(&mut bytes))).unwrap().size(0);
+            let s = to_render_image(ImageData::Encoded(bytes)).unwrap().size(0);
             assert_eq!((s.width.0 as u32, s.height.0 as u32), (engine.width, engine.height));
         }
     }
