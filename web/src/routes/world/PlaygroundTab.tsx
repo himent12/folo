@@ -6,7 +6,7 @@ import Play from '$icons/play';
 import RotateCcw from '$icons/rotate-ccw';
 import Sparkles from '$icons/sparkles';
 import SlidersHorizontal from '$icons/sliders-horizontal';
-import { computed, css, effect, For, Index, signal } from 'fw';
+import { computed, css, effect, For, Index, onCleanup, signal } from 'fw';
 import type { WorldCheckpointKind, WorldDataset, WorldEnvInfo, WorldModel, WorldOdeSolver, WorldRun } from '$lib/api/types';
 import Sparkline from '$lib/charts/Sparkline';
 import { ms, num } from '$lib/format';
@@ -84,16 +84,46 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
     initialRunTarget: () => props.initialRunTarget,
   });
 
-  let predCanvas: HTMLCanvasElement | undefined;
-  let realCanvas: HTMLCanvasElement | undefined;
-
-  // Draw frame updates onto crisp pixelated canvases
+  const predCanvas = signal<HTMLCanvasElement | null>(null);
+  const realCanvas = signal<HTMLCanvasElement | null>(null);
+  const displayed = signal<number | null>(null);
+  const frameStatus = signal<'loading' | 'ready' | 'failed'>('loading');
+  const retryDraw = signal(0);
+  // Session telemetry advances before an image has decoded. Tie the description
+  // to the pixels actually painted, and cancel obsolete loads on step or restart.
   effect(() => {
+    retryDraw.get();
+    const canvas = predCanvas.get();
+    if (!canvas) return;
     const f = st.frame.get();
-    if (f.rgba) drawRgbaToCanvas(predCanvas, f.rgba, f.width, f.height);
-    else if (f.url) void drawUrlToCanvas(predCanvas, f.url, f.width, f.height);
-    if (f.realRgba) drawRgbaToCanvas(realCanvas, f.realRgba, f.width, f.height);
+    const step = st.stepCount.get();
+    const real = f.realRgba ? realCanvas.get() : null;
+    if (step === 0 || (!f.url && !f.rgba)) {
+      displayed.set(null);
+      canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
+    }
+    const finish = (ok: boolean) => {
+      if (ok) displayed.set(step);
+      frameStatus.set(ok ? 'ready' : 'failed');
+    };
+    if (f.rgba) {
+      const predOk = drawRgbaToCanvas(canvas, f.rgba, f.width, f.height);
+      const realOk = !f.realRgba || (real && drawRgbaToCanvas(real, f.realRgba, f.width, f.height));
+      finish(predOk && !!realOk);
+    } else if (f.url) {
+      frameStatus.set('loading');
+      const request = new AbortController();
+      onCleanup(() => request.abort());
+      void drawUrlToCanvas(canvas, f.url, f.width, f.height, request.signal).then((ok) => {
+        if (!request.signal.aborted) finish(ok);
+      });
+    } else {
+      frameStatus.set(st.busy.get() ? 'loading' : 'failed');
+    }
   });
+  const frameTitle = computed(() => frameStatus.get() === 'ready' ? 'Live frame'
+    : displayed.get() != null ? 'Previous frame' : frameStatus.get() === 'loading' ? 'Loading frame' : 'Frame unavailable');
+  const frameLabel = computed(() => displayed.get() === null ? frameTitle.get() : `World frame at step ${displayed.get()}`);
 
   const keys = computed(() => {
     const space = st.actionSpace.get();
@@ -110,6 +140,11 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
   // Keep action keys local to the focusable frame. Page scrolling, shortcuts and
   // the native controls in the settings rail retain their normal key behaviour.
   let frame: HTMLDivElement | undefined;
+  function retryFrame() {
+    // The retry control disappears while loading. Leave focus on the image the user asked to see.
+    frame?.focus({ preventScroll: true });
+    retryDraw.set((n) => n + 1);
+  }
   const frameFocused = signal(false);
   const keyboardEnabled = computed(() => st.keyboardActive.get() && st.actionSpace.get()?.kind === 'discrete');
   function frameKey(e: KeyboardEvent) {
@@ -207,7 +242,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
         <>
           <div class="pg-grid">
             <Panel
-              title="Live frame"
+              title={frameTitle.get()}
               meta={stageMeta.get()}
               pad="none"
               actions={() => <Button size="sm" icon={RotateCcw} disabled={!canReset.get()} onclick={() => void st.reset()}>Reset</Button>}
@@ -215,6 +250,14 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
               <div class="stage-content">
                 {st.error.get() ? <ErrorState compact error={st.error.get()} title="World session failed" retry={() => void st.startSession()} /> : null}
                 {phaseNote.get() ? <p class="phase-note">{phaseNote.get()}</p> : null}
+                {frameStatus.get() === 'failed' && !st.error.get() ? (
+                  <div class="frame-warning">
+                    <span role="status">Could not display step {st.stepCount.get()}.{displayed.get() != null ? ` Showing step ${displayed.get()}.` : ''}</span>
+                    {st.frame.get().url || st.frame.get().rgba ? (
+                      <Button size="sm" icon={RotateCcw} disabled={locked.get()} onclick={retryFrame}>Retry frame</Button>
+                    ) : <span>Reset the session to load a new frame.</span>}
+                  </div>
+                ) : null}
 
                 <button type="button" class="settings-jump" aria-controls="world-session" onclick={showSettings}>
                   <span class="current-model">{targetName.get()}</span>
@@ -225,26 +268,23 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                   <div
                     class="canvas-well" class:split={hasRealSplit.get()} role="group"
                     aria-label="Simulation frame" aria-describedby={keyboardEnabled.get() ? 'world-key-hint' : undefined}
-                    tabindex={keyboardEnabled.get() ? 0 : undefined} ref={(el) => (frame = el)}
+                    tabindex={keyboardEnabled.get() ? 0 : -1} ref={(el) => (frame = el)}
                     onfocus={() => frameFocused.set(true)} onblur={() => frameFocused.set(false)} onkeydown={frameKey}
                   >
                     {hasRealSplit.get() ? (
                       <>
                         <figure class="frame-box">
-                          <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={(el) => (realCanvas = el)} width={st.frame.get().width} height={st.frame.get().height} aria-label="Real environment frame" />
+                          <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={(el) => realCanvas.set(el)} role="img" aria-label={`Real environment · ${frameLabel.get()}`} />
                           <figcaption>Real environment</figcaption>
                         </figure>
                         <figure class="frame-box">
-                          <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={(el) => (predCanvas = el)} width={st.frame.get().width} height={st.frame.get().height} aria-label="Predicted world model frame" />
+                          <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={(el) => predCanvas.set(el)} role="img" aria-label={`Prediction · ${frameLabel.get()}`} />
                           <figcaption>World model</figcaption>
                         </figure>
                       </>
                     ) : (
                       <figure class="frame-box">
-                        <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={(el) => (predCanvas = el)} width={st.frame.get().width} height={st.frame.get().height} aria-label="Predicted world model frame" />
-                        {st.frame.get().url ? (
-                          <img class="sr-frame" src={st.frame.get().url!} alt={`World frame at step ${st.stepCount.get()}`} />
-                        ) : null}
+                        <canvas class="pixel-canvas" style:aspect-ratio={frameAspect.get()} ref={(el) => predCanvas.set(el)} role="img" aria-label={frameLabel.get()} />
                       </figure>
                     )}
                   </div>
@@ -554,13 +594,13 @@ css`
   .stage-content { flex: 1; display: flex; flex-direction: column; container-type: inline-size; }
   .stage { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) clamp(232px, 36%, 300px); }
   .canvas-well { display: grid; place-items: center; padding: var(--space-4); background: var(--bg-inset); }
-  .canvas-well[tabindex] { cursor: pointer; }
+  .canvas-well[tabindex='0'] { cursor: pointer; }
   .canvas-well:focus { outline: 2px solid var(--accent-line); outline-offset: -2px; }
   .canvas-well.split { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
   .frame-box { display: grid; justify-items: center; gap: var(--space-2); width: 100%; min-width: 0; }
   .pixel-canvas { width: 100%; max-height: 420px; object-fit: contain; image-rendering: pixelated; }
   .phase-note { padding: var(--space-3) var(--space-4); font-size: var(--type-sm-size); color: var(--text-secondary); }
-  .sr-frame { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+  .frame-warning { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-2) var(--space-4); background: var(--bg-inset); color: var(--text-primary); font-size: var(--type-sm-size); }
   figcaption, .muted-note, .cf-hint, .branch-stats { font-size: var(--type-sm-size); color: var(--text-secondary); }
   .controller { display: flex; flex-direction: column; justify-content: center; padding: var(--space-4); gap: var(--space-4); border-left: 1px solid var(--line-subtle); }
   .control-title, .model-facts, .run-ckpt-head { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); font-size: var(--type-sm-size); color: var(--text-secondary); }

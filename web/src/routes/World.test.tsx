@@ -34,15 +34,61 @@ describe('World Models route (#/world)', () => {
   it('lays out nine Arena directions with the original numeric shortcuts and preserves custom actions', () => {
     const names = ['noop', 'up', 'down', 'left', 'right', 'up_left', 'up_right', 'down_left', 'down_right'];
     const pad = actionKeys(names);
-    expect(pad.map((k) => k.row)).toEqual([2, 1, 3, 2, 2, 1, 1, 3, 3]);
-    expect(pad[0]!.name).toBe('No-op');
-    for (const k of pad.slice(5)) {
+    expect(pad.map((k) => k.row)).toEqual([1, 1, 1, 2, 2, 2, 3, 3, 3]);
+    expect(pad.map((k) => k.index)).toEqual([5, 1, 6, 3, 0, 4, 7, 2, 8]);
+    expect(pad[4]!.name).toBe('No-op');
+    for (const k of pad.filter((k) => k.index >= 5)) {
       expect(k.slot).toBe(names[k.index]);
       expect(keyToDiscreteAction(k.hint, names)).toBe(k.index);
     }
     const custom = actionKeys([...names, 'up_left', 'jump_high']);
     expect(custom[9]!.slot).toBeUndefined();
     expect(custom[10]!.name).toBe('jump_high');
+  });
+
+  it('reports the step actually drawn, retries without stepping, and discards pixels across reset', async () => {
+    const images: HTMLImageElement[] = [];
+    vi.stubGlobal('Image', class extends Image {
+      constructor() { super(); images.push(this); }
+      override set src(_src: string) { /* Complete each decode explicitly. */ }
+    });
+    const drawImage = vi.fn(), clearRect = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+      return this.classList.contains('pixel-canvas') ? { drawImage, clearRect } as unknown as CanvasRenderingContext2D : null;
+    });
+    const api = new MockApi('normal', 0);
+    const steps = vi.spyOn(api, 'stepWorldSession');
+    const { target } = openRoute('/world', () => <World />, { api });
+    const frame = () => q('canvas.pixel-canvas', target)?.getAttribute('aria-label');
+    const complete = async (n: number, result: 'load' | 'error') => {
+      await until(() => images[n]?.onload, 'requested frame ' + n);
+      images[n]!.dispatchEvent(new Event(result));
+      await Promise.resolve();
+    };
+    await complete(0, 'load');
+    await until(() => frame() === 'World frame at step 0', 'initial pixels');
+    expect(qa<HTMLElement>('.action-grid button', target).map((el) => el.dataset.slot)).toEqual(['up', 'left', 'center', 'right', 'down']);
+    const move = () => click(q<HTMLButtonElement>('.act-btn[data-slot=right]', target)!);
+    move();
+    await complete(1, 'error');
+    await until(() => textOf(target).includes('Could not display step 1. Showing step 0.'), 'previous-frame warning');
+    expect(frame()).toBe('World frame at step 0');
+    expect(textOf(target)).toContain('Previous frame');
+    click(btn(target, 'Retry frame'));
+    await complete(2, 'load');
+    await until(() => frame() === 'World frame at step 1', 'retried pixels');
+    expect(steps).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(q('.canvas-well', target));
+    expect(textOf(target)).not.toContain('Retry frame');
+    move();
+    await until(() => images[3]?.onload, 'slow frame');
+    click(btn(target, 'Reset'));
+    await complete(4, 'error');
+    await until(() => frame() === 'Frame unavailable', 'reset has no previous frame');
+    images[3]!.dispatchEvent(new Event('load'));
+    expect(frame()).toBe('Frame unavailable');
+    expect(drawImage).toHaveBeenCalledTimes(2);
+    expect(clearRect.mock.invocationCallOrder.at(-1)).toBeGreaterThan(drawImage.mock.invocationCallOrder.at(-1)!);
   });
 
   it('renders clean feature-gated empty state when server lacks world_models', async () => {
@@ -126,7 +172,8 @@ describe('World Models route (#/world)', () => {
     click(kbdSwitch);
     expect(kbdSwitch.checked).toBe(false);
     expect(q('[aria-label="Discrete actions"] kbd', target)).toBeNull();
-    expect(frame.hasAttribute('tabindex')).toBe(false);
+    expect(frame.tabIndex).toBe(-1);
+    frame.focus();
     expect(fireKey(frame, 'ArrowRight').defaultPrevented).toBe(false);
     expect(stepVal()).toBe('2');
 

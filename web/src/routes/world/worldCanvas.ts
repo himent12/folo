@@ -1,47 +1,46 @@
 // Canvas frame drawing, RGBA-to-dataURL conversion, action labels, and keyboard mappings for World Playground.
 import type { WorldAction, WorldActionSpace } from '$lib/api/types';
 
-const canvasDrawSeq = new WeakMap<HTMLCanvasElement, number>();
-
-function nextCanvasDrawSeq(canvas: HTMLCanvasElement): number {
-  const seq = (canvasDrawSeq.get(canvas) ?? 0) + 1;
-  canvasDrawSeq.set(canvas, seq);
-  return seq;
-}
-
 /** Renders tight RGBA bytes onto a 2D canvas without smoothing so low-res world frames stay crisp. */
-export function drawRgbaToCanvas(canvas: HTMLCanvasElement | undefined, rgba: Uint8Array, width: number, height: number): void {
-  if (!canvas || width <= 0 || height <= 0) return;
-  nextCanvasDrawSeq(canvas);
+export function drawRgbaToCanvas(canvas: HTMLCanvasElement, rgba: Uint8Array, width: number, height: number): boolean {
+  if (width <= 0 || height <= 0 || rgba.length !== width * height * 4 || typeof ImageData === 'undefined') return false;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return false;
   if (canvas.width !== width) canvas.width = width;
   if (canvas.height !== height) canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
   ctx.imageSmoothingEnabled = false;
-  const clamped = new Uint8ClampedArray(rgba);
-  if (typeof ImageData !== 'undefined') {
-    ctx.putImageData(new ImageData(clamped, width, height), 0, 0);
-  }
+  ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0);
+  return true;
 }
 
-/** Draws an image URL or base64 PNG onto a 2D canvas without smoothing; newer draws cancel stale pending loads. */
-export function drawUrlToCanvas(canvas: HTMLCanvasElement | undefined, src: string, width: number, height: number): Promise<void> {
-  if (!canvas || !src) return Promise.resolve();
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return Promise.resolve();
-  const seq = nextCanvasDrawSeq(canvas);
+/** Only replace the previous pixels if the requested frame decodes and is still current. */
+export function drawUrlToCanvas(canvas: HTMLCanvasElement, src: string, width: number, height: number, signal: AbortSignal): Promise<boolean> {
   return new Promise((resolve) => {
     const img = new Image();
-    img.onload = () => {
-      if (canvasDrawSeq.get(canvas) !== seq) { resolve(); return; }
-      if (canvas.width !== width) canvas.width = width;
-      if (canvas.height !== height) canvas.height = height;
-      ctx.imageSmoothingEnabled = false;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      resolve();
+    const cancel = () => {
+      img.onload = img.onerror = null;
+      img.removeAttribute('src');
+      resolve(false);
     };
-    img.onerror = () => resolve();
+    if (signal.aborted) { resolve(false); return; }
+    signal.addEventListener('abort', cancel, { once: true });
+    img.onload = () => {
+      signal.removeEventListener('abort', cancel);
+      const ctx = canvas.getContext('2d');
+      if (!ctx || signal.aborted) { resolve(false); return; }
+      try {
+        if (canvas.width !== width) canvas.width = width;
+        if (canvas.height !== height) canvas.height = height;
+        ctx.imageSmoothingEnabled = false;
+        ctx.globalCompositeOperation = 'copy';
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(true);
+      } catch { resolve(false); }
+    };
+    img.onerror = () => {
+      signal.removeEventListener('abort', cancel);
+      resolve(false);
+    };
     img.src = src;
   });
 }
@@ -115,7 +114,7 @@ export function actionKeys(names: readonly string[]) {
   ];
   const keys = bindings.map((binding) => ({ ...binding, index: keyToDiscreteAction(binding.key, names) }));
   const vertical = keys.some((k) => k.index !== null && (k.slot === 'up' || k.slot === 'down'));
-  return names.map((name, index) => {
+  const pad = names.map((name, index) => {
     const match = keys.find((k) => k.index === index && k.slot !== 'center') ?? keys.find((k) => k.index === index);
     // The nine-action Arena adds diagonals on the number keys. Duplicated names in
     // custom action sets need separate buttons, so only the first can claim a slot.
@@ -126,6 +125,10 @@ export function actionKeys(names: readonly string[]) {
       row: !vertical || slot?.startsWith('up') ? 1 : slot?.startsWith('down') ? 3 : 2,
     };
   });
+  // The named slots use a spatial grid. Match its reading order in the DOM so
+  // Tab traverses each row. Custom action sets keep their supplied order.
+  const col = (slot?: string) => slot?.endsWith('left') ? 1 : slot?.endsWith('right') ? 3 : 2;
+  return pad.every((k) => k.slot) ? pad.sort((a, b) => a.row - b.row || col(a.slot) - col(b.slot)) : pad;
 }
 
 /** Candidate actions for counterfactual branch comparisons (all discrete actions ordered non-noop first, or 3 continuous presets). */

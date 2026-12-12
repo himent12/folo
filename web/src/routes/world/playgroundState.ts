@@ -121,6 +121,16 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
   const busy = signal<boolean>(false);
   const error = signal<unknown>(null);
 
+  function clearRollout() {
+    frame.set({ url: null, rgba: null, realRgba: null, width: 64, height: 64 });
+    stepCount.set(0);
+    lastReward.set(null);
+    lastDone.set(null);
+    lastLatencyMs.set(null);
+    latencyHistory.set([]);
+    rewardHistory.set([]);
+  }
+
   // Counterfactual branching
   const cfSelected = signal<string[]>([]);
   const cfHorizon = signal<number>(4);
@@ -436,6 +446,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
     if (!init) return;
     const seq = ++sessionSeq;
     const api = hub.api;
+    clearRollout();
     busy.set(true);
     error.set(null);
     cfRunning.set(false);
@@ -488,11 +499,6 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
         browserInfo.set(null);
         frame.set({ url, rgba: null, realRgba: null, width: created.frame.width, height: created.frame.height });
         stepCount.set(created.step);
-        lastReward.set(null);
-        lastDone.set(null);
-        lastLatencyMs.set(null);
-        latencyHistory.set([]);
-        rewardHistory.set([]);
       } else {
         await closeServerSession();
         if (!alive || seq !== sessionSeq) return;
@@ -518,12 +524,6 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
           width: browser.width ?? fallbackW,
           height: browser.height ?? fallbackH,
         });
-        stepCount.set(0);
-        lastReward.set(null);
-        lastDone.set(null);
-        lastLatencyMs.set(null);
-        latencyHistory.set([]);
-        rewardHistory.set([]);
       }
     } catch (e) {
       if (alive && seq === sessionSeq) error.set(e);
@@ -546,7 +546,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
         cfRunning.set(false);
         browser.dispose();
         browserInfo.set(null);
-        frame.set({ url: null, rgba: null, realRgba: null, width: 64, height: 64 });
+        clearRollout();
         void closeServerSession();
       });
       return;
@@ -577,16 +577,12 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
       try {
         const next = await api.resetWorldSession(s.id, { init, seed: seed.peek(), format: 'url' });
         if (!alive || seq !== sessionSeq) return;
+        clearRollout();
+        session.set(next);
+        stepCount.set(next.step);
         const url = next.frame.url ? await api.worldFrameUrl(next.frame.url) : null;
         if (!alive || seq !== sessionSeq) return;
-        session.set(next);
         frame.set({ url, rgba: null, realRgba: null, width: next.frame.width, height: next.frame.height });
-        stepCount.set(next.step);
-        lastReward.set(null);
-        lastDone.set(null);
-        lastLatencyMs.set(null);
-        latencyHistory.set([]);
-        rewardHistory.set([]);
       } catch (e) {
         if (alive && seq === sessionSeq) error.set(e);
       } finally {
