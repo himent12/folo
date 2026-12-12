@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use super::common::write_synth_yolo;
 use super::harness::{
-    ALL_TOOLS, Client, assert_match, s, save_tiny_model, spawn_old, spawn_weights_old, tmp_dir, varr, vs,
-    vstr, write_files,
+    ALL_TOOLS, Client, assert_match, s, save_tiny_model, spawn_cpu, spawn_old, spawn_weights_old, tmp_dir,
+    varr, vs, vstr, write_files,
 };
 
 fn wait_run(c: &mut Client, run_id: &str, secs: u64, done: impl Fn(&Value) -> bool) -> Value {
@@ -24,24 +24,27 @@ fn wait_run(c: &mut Client, run_id: &str, secs: u64, done: impl Fn(&Value) -> bo
     }
 }
 
-fn synth_ds(c: &mut Client, name: &str, images: u64, classes: &[&str], seed: u64) -> Value {
-    c.chk(
-        "create_synthetic_dataset",
-        json!({"name": name, "images": images, "imgsz": 64, "classes": classes, "seed": seed}),
-    )
+fn wait_finished(c: &mut Client, run_id: &str) -> Value {
+    wait_run(c, run_id, 120, |s| !matches!(s["status"].as_str(), Some("queued" | "running")))
+}
+
+fn spawn_with_published_model(home: &Path, weights: &Path, seed: u64) -> Client {
+    save_tiny_model(&weights.join("folo-n-coco.folo"), &["circle", "square"], None, seed);
+    let mut c = spawn_weights_old(&["--data-dir", s(home), "--device", "cpu"], weights);
+    c.check_tools(&ALL_TOOLS);
+    c
 }
 
 #[test]
 fn real_store_end_to_end() {
     let dir = tmp_dir("real");
-    let data_dir = s(&dir);
-    let mut c = spawn_old(&["--data-dir", data_dir, "--device", "cpu"]);
+    let mut c = spawn_cpu(&dir);
     c.check_tools(&ALL_TOOLS);
-    assert_eq!(c.chk("folo_info", json!({}))["mode"], "embedded");
-    assert_eq!(c.ok("list_runs", json!({}))["total"], 0);
+    assert_eq!(c.chk0("folo_info")["mode"], "embedded");
+    assert_eq!(c.ok0("list_runs")["total"], 0);
     c.tool_error("val", json!({"model_id": "m_1", "dataset_id": "ds_1"}), "model_not_found");
 
-    let ds = synth_ds(&mut c, "tiny", 12, &["circle", "square"], 5);
+    let ds = c.synth_ds("tiny", 12, &["circle", "square"], 5);
     let ds_id = vstr(&ds["id"]);
     assert_match(&ds["splits"], json!({"train": 10, "val": 2}));
     let tiny = |epochs: u32, name: &str| json!({"dataset_id": ds_id, "name": name, "epochs": epochs, "batch": 4, "imgsz": 64, "device": "cpu", "augment": {"close_mosaic": 1}});
@@ -53,20 +56,18 @@ fn real_store_end_to_end() {
 
     let mut amp = tiny(1, "amp");
     amp["amp"] = json!(true);
-    let e = c.tool_error("train", amp, "not_supported");
-    let hint = vs(&e["hint"]);
+    let hint = vstr(&c.tool_error("train", amp, "not_supported")["hint"]);
     assert!(hint.contains("`amp: false`") && hint.contains("`folo mcp`") && hint.contains("--tensor-cores"));
-    assert_eq!(c.ok("list_runs", json!({}))["total"], 0);
+    assert_eq!(c.ok0("list_runs")["total"], 0);
 
     let run_id = vstr(&c.chk("train", tiny(1, "tiny-n"))["run_id"]);
     let run_uri = format!("folo://runs/{run_id}");
-    let done =
-        wait_run(&mut c, &run_id, 120, |s| !matches!(s["status"].as_str(), Some("queued" | "running")));
+    let done = wait_finished(&mut c, &run_id);
     assert!(done["status"] == "completed" && done["last_epoch"]["epoch"] == 1);
     assert!(!varr(&done["log"]).is_empty());
     let mid = vstr(&done["model_id"]);
 
-    let models = c.chk("list_models", json!({}));
+    let models = c.chk0("list_models");
     let ids: Vec<&str> = varr(&models["items"]).iter().map(|m| vs(&m["id"])).collect();
     assert!(ids.contains(&mid.as_str()) && ids.contains(&format!("{mid}-last").as_str()));
 
@@ -105,15 +106,12 @@ fn real_store_end_to_end() {
         ox_p.ends_with(".onnx")
             && std::fs::metadata(ox_p).unwrap().len() == x_onnx["bytes"].as_u64().unwrap()
     );
-    let h = c.chk(
-        "export",
-        json!({"model_id": mid, "format": "onnx", "half": true, "decode": true, "dynamic": true}),
-    );
+    let a = json!({"model_id": mid, "format": "onnx", "half": true, "decode": true, "dynamic": true});
+    let h = c.chk("export", a);
     assert!(vs(&h["path"]).ends_with("-decoded-f16.onnx"));
     assert!(h["bytes"].as_u64().unwrap() < x_onnx["bytes"].as_u64().unwrap() * 3 / 4);
     c.tool_error("export", json!({"model_id": mid, "format": "folo-f16", "half": true}), "invalid_arguments");
 
-    // Stop, resume, and graceful shutdown on disconnect.
     let long_id = vstr(&c.chk("train", tiny(200, "tiny-long"))["run_id"]);
     let long_uri = format!("folo://runs/{long_id}");
     c.result("resources/subscribe", json!({"uri": long_uri}));
@@ -125,8 +123,10 @@ fn real_store_end_to_end() {
     c.chk("stop_run", json!({"run_id": long_id}));
     let epoch = ep(&wait_run(&mut c, &long_id, 60, |s| s["status"] == "stopped"));
     assert!(epoch >= 1);
-    c.tool_error("train", json!({"resume_run_id": long_id, "epochs": 3}), "invalid_config");
-    c.tool_error("train", json!({"resume_run_id": run_id}), "run_not_resumable");
+    c.tool_errors(&[
+        ("train", json!({"resume_run_id": long_id, "epochs": 3}), "invalid_config"),
+        ("train", json!({"resume_run_id": run_id}), "run_not_resumable"),
+    ]);
     let res = c.chk("train", json!({"resume_run_id": long_id}));
     assert_eq!(res, json!({"run_id": long_id, "status": "queued"}));
     wait_run(&mut c, &long_id, 60, |s| s["status"] == "running" && ep(s) > epoch);
@@ -135,12 +135,12 @@ fn real_store_end_to_end() {
     assert_eq!(c.chk("list_runs", json!({"status": "running"}))["total"], 1);
     c.finish();
 
-    let mut c = spawn_old(&["--data-dir", data_dir, "--device", "cpu"]);
+    let mut c = spawn_cpu(&dir);
     let after = c.ok("run_status", json!({"run_id": long_id, "log_lines": 200}));
     assert!(after["status"] == "stopped" && ep(&after) > epoch);
     assert!(varr(&after["log"]).iter().all(|l| !vs(&l["message"]).contains("the server stopped")));
-    assert_eq!(c.ok("list_runs", json!({}))["total"], 2);
-    assert!(c.ok("list_models", json!({}))["total"].as_u64().unwrap() >= 2);
+    assert_eq!(c.ok0("list_runs")["total"], 2);
+    assert!(c.ok0("list_models")["total"].as_u64().unwrap() >= 2);
     c.finish();
 }
 
@@ -157,7 +157,7 @@ fn published_weights_are_models() {
     assert!(vs(&e["hint"]).contains("folo weights pull folo-n-coco"));
 
     save_tiny_model(&weights.join("folo-n-coco.folo"), &["circle", "square"], None, 9);
-    let models = c.ok("list_models", json!({}));
+    let models = c.ok0("list_models");
     let p = varr(&models["items"]).iter().find(|m| m["id"] == "folo-n-coco").expect("not listed");
     assert!(p["source"] == "published" && p["arch"] == "folo-n" && vs(&p["about"]).contains("COCO"));
     let t = c.ok("train", cfg);
@@ -179,11 +179,8 @@ fn predict_sahi_tta_and_voc_leakage() {
     let mut val_txt = std::fs::read_to_string(voc_dir.join("ImageSets/Main/val.txt")).unwrap();
     val_txt.push_str(&format!("{first_stem}\n"));
     std::fs::write(voc_dir.join("ImageSets/Main/val.txt"), val_txt).unwrap();
-    save_tiny_model(&weights.join("folo-n-coco.folo"), &["circle", "square"], None, 11);
 
-    let mut c = spawn_weights_old(&["--data-dir", s(&home), "--device", "cpu"], &weights);
-    c.check_tools(&ALL_TOOLS);
-
+    let mut c = spawn_with_published_model(&home, &weights, 11);
     let ds = c.chk("register_dataset", json!({"name": "voc-leaked", "path": s(&voc_dir), "format": "auto"}));
     let ds_id = vstr(&ds["id"]);
     assert!(ds["splits"]["train"].as_u64().unwrap() > 0 && ds["splits"]["val"].as_u64().unwrap() > 0);
@@ -214,13 +211,10 @@ fn predict_sahi_tta_and_voc_leakage() {
 fn s12_val_diagnostics_dynamic_export_and_dataset_curate() {
     let dir = tmp_dir("s12-mcp");
     let (weights, home) = (dir.join("weights"), dir.join("home"));
-    save_tiny_model(&weights.join("folo-n-coco.folo"), &["circle", "square"], None, 19);
+    let mut c = spawn_with_published_model(&home, &weights, 19);
 
-    let mut c = spawn_weights_old(&["--data-dir", s(&home), "--device", "cpu"], &weights);
-    c.check_tools(&ALL_TOOLS);
-
-    let ds_a = vstr(&synth_ds(&mut c, "s12_a", 6, &["circle", "square"], 11)["id"]);
-    let ds_b = vstr(&synth_ds(&mut c, "s12_b", 6, &["Circle", "star"], 12)["id"]);
+    let ds_a = vstr(&c.synth_ds("s12_a", 6, &["circle", "square"], 11)["id"]);
+    let ds_b = vstr(&c.synth_ds("s12_b", 6, &["Circle", "star"], 12)["id"]);
 
     let val = c.chk("val", json!({"model_id": "folo-n-coco", "dataset_id": ds_a, "split": "val", "imgsz": 64, "diagnostics": true, "worst": 2, "diag_conf": 0.05}));
     let sum = &val["diagnostics"]["summary"];
@@ -251,12 +245,10 @@ fn s12_val_diagnostics_dynamic_export_and_dataset_curate() {
     let t =
         c.chk("filter_dataset", json!({"dataset_id": mid, "name": "s12_typo", "exclude_classes": ["quda"]}));
     assert_eq!(t["unmatched_classes"], json!(["quda"]));
-    let e = c.tool_error(
-        "filter_dataset",
-        json!({"dataset_id": mid, "name": "s12_empty", "min_width": 9999}),
-        "invalid_dataset",
+    let a = json!({"dataset_id": mid, "name": "s12_empty", "min_width": 9999});
+    assert!(
+        vs(&c.tool_error("filter_dataset", a, "invalid_dataset")["message"]).contains("matched the filter")
     );
-    assert!(vs(&e["message"]).contains("matched the filter"));
 
     let leak_dir = home.join("leak_ds");
     let img = image::RgbImage::from_fn(64, 64, |x, y| {
@@ -277,8 +269,8 @@ fn s12_val_diagnostics_dynamic_export_and_dataset_curate() {
     img.save(leak_dir.join("images/train/a.png")).unwrap();
 
     let leak_id = vstr(&c.chk("register_dataset", json!({"name": "leak_ds", "path": s(&leak_dir)}))["id"]);
-    let audit =
-        c.chk("audit_dataset", json!({"dataset_id": leak_id, "perceptual": true, "dhash_threshold": 6}));
+    let a = json!({"dataset_id": leak_id, "perceptual": true, "dhash_threshold": 6});
+    let audit = c.chk("audit_dataset", a);
     assert!(audit["exact_leakage_groups"] == 0 && audit["has_split_leakage"] == true);
     assert!(audit["near_leakage_groups"].as_u64().unwrap() >= 1);
 
@@ -286,11 +278,8 @@ fn s12_val_diagnostics_dynamic_export_and_dataset_curate() {
     let mut mock_c = spawn_old(&["--data-dir", s(&mock_home), "--mock"]);
     let mock_id =
         vstr(&mock_c.ok("register_dataset", json!({"name": "mock_disk", "path": s(&leak_dir)}))["id"]);
-    mock_c.tool_error(
-        "filter_dataset",
-        json!({"dataset_id": mock_id, "name": "should_not_write"}),
-        "not_supported",
-    );
+    let a = json!({"dataset_id": mock_id, "name": "should_not_write"});
+    mock_c.tool_error("filter_dataset", a, "not_supported");
     assert!(!mock_home.join("datasets").exists());
     mock_c.finish();
     c.finish();
@@ -299,14 +288,13 @@ fn s12_val_diagnostics_dynamic_export_and_dataset_curate() {
 #[test]
 fn folo2_end_to_end_embedded() {
     let dir = tmp_dir("real-folo2");
-    let mut c = spawn_old(&["--data-dir", s(&dir), "--device", "cpu"]);
+    let mut c = spawn_cpu(&dir);
     c.check_tools(&ALL_TOOLS);
 
-    let ds_id = vstr(&synth_ds(&mut c, "v2tiny", 8, &["circle", "square"], 14)["id"]);
+    let ds_id = vstr(&c.synth_ds("v2tiny", 8, &["circle", "square"], 14)["id"]);
     let tr = json!({"dataset_id": ds_id, "name": "mcp-v2", "arch": "folo2-n", "epochs": 1, "batch": 4, "imgsz": 64, "device": "cpu", "augment": {"close_mosaic": 1}});
     let run_id = vstr(&c.chk("train", tr)["run_id"]);
-    let done =
-        wait_run(&mut c, &run_id, 120, |s| !matches!(s["status"].as_str(), Some("queued" | "running")));
+    let done = wait_finished(&mut c, &run_id);
     assert_eq!(done["status"], "completed");
     let mid = vstr(&done["model_id"]);
 
@@ -317,11 +305,12 @@ fn folo2_end_to_end_embedded() {
 
     let imgs = c.chk("list_dataset_images", json!({"dataset_id": ds_id, "split": "val", "limit": 1}));
     let img_id = vstr(&imgs["items"][0]["image_id"]);
-    let p1 =
-        c.chk("predict", json!({"model_id": mid, "dataset_id": ds_id, "image_id": img_id, "conf": 0.01}));
-    assert_eq!(p1["image"]["width"], 64);
-    let p2 = c.chk("predict", json!({"model_id": mid, "dataset_id": ds_id, "image_id": img_id, "conf": 0.01, "tile": 32, "tile_overlap": 0.2}));
-    assert_eq!(p2["image"]["width"], 64);
+    for args in [
+        json!({"model_id": mid, "dataset_id": ds_id, "image_id": img_id, "conf": 0.01}),
+        json!({"model_id": mid, "dataset_id": ds_id, "image_id": img_id, "conf": 0.01, "tile": 32, "tile_overlap": 0.2}),
+    ] {
+        assert_eq!(c.chk("predict", args)["image"]["width"], 64);
+    }
 
     let f16 = c.chk("export", json!({"model_id": mid, "format": "folo-f16"}));
     assert!(Path::new(vs(&f16["path"])).is_file());
@@ -334,10 +323,10 @@ fn folo2_end_to_end_embedded() {
 fn dataset_export_coco_modes_and_guards() {
     let dir = tmp_dir("mcp-dataset-export");
     let home = dir.join("home");
-    let mut c = spawn_old(&["--data-dir", s(&home), "--device", "cpu"]);
+    let mut c = spawn_cpu(&home);
     c.check_tools(&ALL_TOOLS);
 
-    let ds = synth_ds(&mut c, "export_src", 8, &["circle", "square"], 21);
+    let ds = c.synth_ds("export_src", 8, &["circle", "square"], 21);
     let ds_id = vstr(&ds["id"]);
 
     let a = json!({"dataset_id": ds_id, "format": "coco", "pretty": true, "description": "mcp export"});
@@ -374,7 +363,7 @@ fn dataset_export_coco_modes_and_guards() {
 
     let rooted = dir.join("rooted_home");
     write_synth_yolo(&rooted, 4, 64, &["circle"], 22, 0.25);
-    let mut rc = spawn_old(&["--data-dir", s(&rooted), "--device", "cpu"]);
+    let mut rc = spawn_cpu(&rooted);
     let rid =
         vstr(&rc.ok("register_dataset", json!({"name": "rooted_at_data_dir", "path": s(&rooted)}))["id"]);
     rc.tool_error("dataset_export", json!({"dataset_id": rid}), "invalid_arguments");
@@ -386,11 +375,8 @@ fn dataset_export_coco_modes_and_guards() {
     let mut conf = spawn_old(&["--data-dir", s(&home), "--confine", "--device", "cpu"]);
     conf.schemas = schemas;
     let outside = dir.join("escaped_export");
-    let e = conf.tool_error(
-        "dataset_export",
-        json!({"dataset_id": ds_id, "out": s(&outside)}),
-        "path_outside_data_dir",
-    );
+    let a = json!({"dataset_id": ds_id, "out": s(&outside)});
+    let e = conf.tool_error("dataset_export", a, "path_outside_data_dir");
     let hint = e["hint"].as_str().unwrap_or("");
     assert!(hint.contains("output directory inside --data-dir") && !hint.contains("only reads"));
     assert!(!outside.exists());
@@ -404,7 +390,7 @@ fn dataset_export_coco_modes_and_guards() {
 
     let mock_home = dir.join("mock_home");
     let mut mock_c = spawn_old(&["--data-dir", s(&mock_home), "--mock", "--confine"]);
-    let mock_id = vstr(&mock_c.ok("list_datasets", json!({}))["items"][0]["id"]);
+    let mock_id = vstr(&mock_c.ok0("list_datasets")["items"][0]["id"]);
     mock_c.tool_error("dataset_export", json!({"dataset_id": mock_id, "out": "sub"}), "not_supported");
     assert!(!mock_home.join("exports").exists() && !mock_home.join("sub").exists());
     mock_c.finish();

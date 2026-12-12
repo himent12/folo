@@ -13,8 +13,8 @@ use folo_test_support::{ChildGuard, TestDir};
 use serde_json::{Value, json};
 
 pub(super) use super::common::{
-    DirLink, assert_match, folo_cmd, s, save_tiny_model, spawn_serve, varr, vs, vstr, wait_exit_within,
-    write_files, write_rgb,
+    DEFAULT_TIMEOUT, DirLink, Served, assert_match, folo_cmd, s, save_tiny_model, spawn_serve, varr, vs,
+    vstr, wait_exit_within, write_files, write_rgb,
 };
 
 pub(super) const NEW: &str = "2026-07-28";
@@ -24,6 +24,8 @@ const EXIT_DEADLINE: Duration = Duration::from_secs(300);
 const TOTAL_BYTES: usize = 132 * 1024;
 const BENCH_BYTES: usize = 13 * 1024;
 const WORLD_BYTES: usize = 19 * 1024;
+
+pub(super) type RpcErrCase<'a> = (&'a str, Value, i64, Option<&'a str>, Option<&'a str>);
 
 pub(super) struct Client {
     child: ChildGuard,
@@ -47,6 +49,18 @@ pub(super) fn spawn_old(args: &[&str]) -> Client {
     c
 }
 
+pub(super) fn spawn_data(dir: &Path) -> Client {
+    spawn_old(&["--data-dir", s(dir)])
+}
+
+pub(super) fn spawn_cpu(dir: &Path) -> Client {
+    spawn_old(&["--data-dir", s(dir), "--device", "cpu"])
+}
+
+pub(super) fn spawn_confined(dir: &Path) -> Client {
+    spawn_old(&["--confine", "--data-dir", s(dir)])
+}
+
 pub(super) fn spawn_weights_old(args: &[&str], weights: &Path) -> Client {
     let mut c = spawn_with_weights(args, None, weights);
     c.init_old();
@@ -55,9 +69,13 @@ pub(super) fn spawn_weights_old(args: &[&str], weights: &Path) -> Client {
 
 pub(super) fn spawn_with_weights(args: &[&str], inline: Option<&'static str>, weights: &Path) -> Client {
     let mut cmd = folo_cmd();
-    cmd.arg("mcp").args(args).env("RUST_LOG", "warn").env("FOLO_WEIGHTS_DIR", weights);
-    cmd.env("FOLO_GPU_BACKEND", "webgpu").env("FOLO_DATASET_RECHECK_MS", "0");
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.arg("mcp")
+        .args(args)
+        .envs([("RUST_LOG", "warn"), ("FOLO_GPU_BACKEND", "webgpu"), ("FOLO_DATASET_RECHECK_MS", "0")])
+        .env("FOLO_WEIGHTS_DIR", weights)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     let mut child: ChildGuard = cmd.spawn().unwrap().into();
     let (stdout, stdin) = (child.stdout.take().unwrap(), child.stdin.take().unwrap());
     let (lines, (tx, rx)) = (Arc::new(Mutex::new(Vec::new())), channel());
@@ -73,6 +91,15 @@ pub(super) fn spawn_with_weights(args: &[&str], inline: Option<&'static str>, we
         }
     });
     Client { child, stdin, rx, lines, reader, notes: vec![], schemas: HashMap::new(), next_id: 1, inline }
+}
+
+pub(super) fn spawn_serve_with(args: &[&str], envs: &[(&str, &str)], capture_stderr: bool) -> Served {
+    let mut srv = folo_cmd();
+    srv.arg("serve").args(args).env("RUST_LOG", "warn");
+    for &(k, v) in envs {
+        srv.env(k, v);
+    }
+    spawn_serve(srv, DEFAULT_TIMEOUT, capture_stderr)
 }
 
 impl Client {
@@ -140,6 +167,10 @@ impl Client {
         r["result"].clone()
     }
 
+    pub(super) fn res0(&mut self, method: &str) -> Value {
+        self.result(method, json!({}))
+    }
+
     pub(super) fn read(&mut self, uri: &str) -> Value {
         self.result("resources/read", json!({"uri": uri}))["contents"][0].clone()
     }
@@ -175,10 +206,18 @@ impl Client {
         r["structuredContent"].clone()
     }
 
+    pub(super) fn ok0(&mut self, name: &str) -> Value {
+        self.ok(name, json!({}))
+    }
+
     pub(super) fn chk(&mut self, name: &str, args: Value) -> Value {
         let v = self.ok(name, args);
         validate(&self.schemas[name], &v, name);
         v
+    }
+
+    pub(super) fn chk0(&mut self, name: &str) -> Value {
+        self.chk(name, json!({}))
     }
 
     pub(super) fn tool_error(&mut self, name: &str, args: Value, code: &str) -> Value {
@@ -189,6 +228,54 @@ impl Client {
         let e: Value = serde_json::from_str(vs(&content[0]["text"])).unwrap();
         assert!(e["code"] == code && e["message"].is_string() && e.get("hint").is_some(), "{e}");
         e
+    }
+
+    pub(super) fn tool_errors(&mut self, cases: &[(&str, Value, &str)]) {
+        for (tool, args, code) in cases {
+            self.tool_error(tool, args.clone(), code);
+        }
+    }
+
+    pub(super) fn rpc_errors(&mut self, cases: &[RpcErrCase<'_>]) {
+        for (method, params, code, must_have, must_not) in cases {
+            let r = self.request(method, params.clone());
+            let msg = vs(&r["error"]["message"]);
+            assert_eq!(r["error"]["code"], *code, "{r}");
+            assert!(
+                must_have.is_none_or(|m| msg.contains(m)) && must_not.is_none_or(|m| !msg.contains(m)),
+                "{r}"
+            );
+        }
+    }
+
+    pub(super) fn register_id(&mut self, path: impl serde::Serialize) -> String {
+        vstr(&self.ok("register_dataset", json!({"path": path}))["id"])
+    }
+
+    pub(super) fn synth_ds(&mut self, name: &str, images: u64, classes: &[&str], seed: u64) -> Value {
+        self.chk(
+            "create_synthetic_dataset",
+            json!({"name": name, "images": images, "imgsz": 64, "classes": classes, "seed": seed}),
+        )
+    }
+
+    pub(super) fn call_with_progress(&mut self, name: &str, args: Value, token: Value) -> (Value, Vec<f64>) {
+        let id = self.start(
+            "tools/call",
+            json!({"name": name, "arguments": args}),
+            json!({"progressToken": token}),
+        );
+        let r = self.response(id)["result"].clone();
+        assert_ne!(r["isError"], json!(true), "{name} failed: {r}");
+        let vals = self
+            .notes
+            .iter()
+            .filter(|n| n["method"] == "notifications/progress" && n["params"]["progressToken"] == token)
+            .map(|n| n["params"]["progress"].as_f64().unwrap())
+            .collect();
+        self.notes.retain(|n| n["method"] != "notifications/progress");
+        validate(&self.schemas[name], &r["structuredContent"], name);
+        (r, vals)
     }
 
     pub(super) fn notification(&mut self, timeout: Duration, pred: impl Fn(&Value) -> bool) -> Value {
@@ -248,9 +335,10 @@ impl Client {
     }
 
     pub(super) fn init_old(&mut self) {
-        let p =
-            json!({"protocolVersion": OLD, "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}});
-        self.result("initialize", p);
+        self.result(
+            "initialize",
+            json!({"protocolVersion": OLD, "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}),
+        );
     }
 
     pub(super) fn finish(mut self) {
@@ -276,64 +364,31 @@ pub(super) fn tmp_dir(name: &str) -> TestDir {
     TestDir::new(&format!("mcp-test-{name}"))
 }
 
+#[rustfmt::skip]
 pub(super) const ALL_TOOLS: [&str; 54] = [
-    "folo_info",
-    "list_datasets",
-    "get_dataset",
-    "list_dataset_issues",
-    "list_dataset_images",
-    "register_dataset",
-    "create_synthetic_dataset",
-    "audit_dataset",
-    "merge_datasets",
-    "filter_dataset",
-    "dataset_export",
-    "list_models",
-    "train",
-    "run_status",
-    "list_runs",
-    "stop_run",
-    "reorder_run",
-    "val",
-    "predict",
-    "predict_batch",
-    "export",
-    "compare_runs",
-    "cloud_connections",
-    "cloud_offers",
-    "cloud_instances",
-    "cloud_terminate",
-    "list_label_jobs",
-    "create_label_job",
-    "start_labeling",
-    "stop_labeling",
-    "label_status",
-    "list_label_images",
-    "view_label_image",
-    "set_label_boxes",
-    "review_label_images",
-    "export_label_dataset",
-    "bench_catalog",
-    "list_benchmarks",
-    "get_benchmark",
-    "create_benchmark",
-    "delete_benchmark",
-    "start_bench_entry",
-    "bench_entry",
-    "stop_bench_entry",
-    "compare_bench_entries",
-    "world_synth",
-    "world_datasets",
-    "world_train",
-    "world_runs",
-    "world_eval",
-    "world_models",
-    "world_session_open",
-    "world_step",
-    "world_rollout",
+    "folo_info", "list_datasets", "get_dataset", "list_dataset_issues", "list_dataset_images",
+    "register_dataset", "create_synthetic_dataset", "audit_dataset", "merge_datasets", "filter_dataset",
+    "dataset_export", "list_models", "train", "run_status", "list_runs", "stop_run", "reorder_run", "val",
+    "predict", "predict_batch", "export", "compare_runs", "cloud_connections", "cloud_offers",
+    "cloud_instances", "cloud_terminate", "list_label_jobs", "create_label_job", "start_labeling",
+    "stop_labeling", "label_status", "list_label_images", "view_label_image", "set_label_boxes",
+    "review_label_images", "export_label_dataset", "bench_catalog", "list_benchmarks", "get_benchmark",
+    "create_benchmark", "delete_benchmark", "start_bench_entry", "bench_entry", "stop_bench_entry",
+    "compare_bench_entries", "world_synth", "world_datasets", "world_train", "world_runs", "world_eval",
+    "world_models", "world_session_open", "world_step", "world_rollout",
 ];
 
 pub(super) fn yolo_files(dir: &Path) {
     write_rgb(&dir.join("images/train/a.jpg"), 32, 24, [200, 40, 40]);
     write_files(dir, &[("labels/train/a.txt", b"0 0.5 0.5 0.25 0.25\n")]);
+}
+
+pub(super) fn tiny_coco_json(category: &str, w: u32, h: u32, bbox: [u32; 4]) -> Vec<u8> {
+    json!({
+        "images": [{"id": 1, "file_name": "a.jpg", "width": w, "height": h}],
+        "annotations": [{"id": 1, "image_id": 1, "category_id": 1, "bbox": bbox, "area": bbox[2] * bbox[3], "iscrowd": 0}],
+        "categories": [{"id": 1, "name": category}]
+    })
+    .to_string()
+    .into_bytes()
 }

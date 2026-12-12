@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::bench::{io_err, not_found_err, rt_err, usage_err};
 use crate::output::{CliError, ExitCode};
 
-use super::{class_name, write_atomic};
+use super::{class_name, ensure_parent, write_atomic};
 
 const MAX_THRESHOLDS_BYTES: u64 = 4 * 1024 * 1024;
 const SAVE_HINT: &str = "pass a JSON file path, e.g. --save-thresholds thresholds.json";
@@ -24,6 +24,12 @@ fn path_identity(path: &Path) -> String {
 
 fn bad_cfg(msg: impl Into<String>, hint: &str) -> CliError {
     CliError::new(ExitCode::Usage, "invalid_config", msg).hint(hint)
+}
+
+pub(super) fn create_parent(path: &Path) -> Result<(), CliError> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    ensure_parent(path)
+        .map_err(|e| io_err(format!("cannot create {}: {e}", json::path(parent.unwrap_or(path)))))
 }
 
 /// Checks `--save-thresholds <FILE>` upfront, rejecting collisions with `--model` or `--save-json`.
@@ -61,23 +67,6 @@ pub(super) fn check_save_thresholds_path(
     Ok(())
 }
 
-fn ensure_parent(path: &Path) -> Result<(), CliError> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| io_err(format!("cannot create {}: {e}", json::path(parent))))?;
-    }
-    Ok(())
-}
-
-pub(super) fn prepare_save_thresholds(
-    path: &Path,
-    model: &Path,
-    save_json: Option<&Path>,
-) -> Result<(), CliError> {
-    check_save_thresholds_path(Some(path), model, save_json)?;
-    ensure_parent(path)
-}
-
 pub(super) fn thresholds_json(cal: &ThresholdCalibration, classes: &[String]) -> Value {
     json!({
         "global": {
@@ -97,7 +86,7 @@ pub(super) fn save_thresholds(
     cal: &ThresholdCalibration,
     classes: &[String],
 ) -> Result<(), CliError> {
-    ensure_parent(path)?;
+    create_parent(path)?;
     let mut bytes = serde_json::to_vec_pretty(&thresholds_json(cal, classes))
         .map_err(|e| rt_err("internal", format!("serializing thresholds JSON: {e}")))?;
     bytes.push(b'\n');
@@ -206,28 +195,18 @@ mod tests {
     use super::*;
 
     fn sample_calibration() -> ThresholdCalibration {
+        let ct = |class, best_conf, best_f1, precision, recall, truths, preds| ClassThreshold {
+            class,
+            best_conf,
+            best_f1,
+            precision,
+            recall,
+            truths,
+            preds,
+        };
         ThresholdCalibration {
             global: OperatingPoint { best_conf: 0.35, best_f1: 0.85, precision: 0.88, recall: 0.82 },
-            per_class: vec![
-                ClassThreshold {
-                    class: 0,
-                    best_conf: 0.25,
-                    best_f1: 0.90,
-                    precision: 0.91,
-                    recall: 0.89,
-                    truths: 12,
-                    preds: 11,
-                },
-                ClassThreshold {
-                    class: 1,
-                    best_conf: 0.55,
-                    best_f1: 0.80,
-                    precision: 0.85,
-                    recall: 0.76,
-                    truths: 8,
-                    preds: 7,
-                },
-            ],
+            per_class: vec![ct(0, 0.25, 0.90, 0.91, 0.89, 12, 11), ct(1, 0.55, 0.80, 0.85, 0.76, 8, 7)],
             macro_f1: 0.85,
         }
     }

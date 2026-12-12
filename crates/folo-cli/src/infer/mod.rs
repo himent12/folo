@@ -29,9 +29,12 @@ use folo_vision::{Detector, NmsConfig, Precision};
 use serde_json::json;
 
 use crate::bench::{rt_err, usage_err};
-use crate::cli::{PrecisionArg, SplitArg, ValArgs, bounds};
+use crate::cli::{InferRuntimeArgs, PrecisionArg, ValArgs, bounds};
 use crate::engine::{engine_error, open_dataset_splits};
 use crate::output::{CliError, ExitCode, Out, record_path};
+
+const TC_F16_NOTE: &str =
+    "note: --tensor-cores only affects f16 inference (--half on a GPU); running without them";
 
 pub(super) fn nn_error(command: &str, e: folo_nn::Error) -> CliError {
     engine_error(command, e.into())
@@ -98,6 +101,13 @@ pub(crate) fn print_metrics_table(
     }
 }
 
+pub(super) fn ensure_parent(path: &Path) -> std::io::Result<()> {
+    match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => std::fs::create_dir_all(parent),
+        None => Ok(()),
+    }
+}
+
 /// Atomically writes `bytes` to `dst` through a unique short-named sibling temp file (`sync_all` + `rename_over`).
 pub(super) fn write_atomic(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -108,8 +118,12 @@ pub(super) fn write_atomic_with(dst: &Path, bytes: &[u8], next: &AtomicU64) -> s
     let dir = dst.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let dst_name = dst.file_name().map(|n| n.to_string_lossy().to_lowercase());
     let (tmp, mut f) = loop {
-        let n = next.fetch_add(1, Ordering::Relaxed);
-        let name = format!("{}{}-{n}.tmp", folo_nn::io::TEMP_PREFIX, std::process::id());
+        let name = format!(
+            "{}{}-{}.tmp",
+            folo_nn::io::TEMP_PREFIX,
+            std::process::id(),
+            next.fetch_add(1, Ordering::Relaxed)
+        );
         if Some(name.to_lowercase()) == dst_name {
             continue;
         }
@@ -132,36 +146,32 @@ pub(super) fn write_atomic_with(dst: &Path, bytes: &[u8], next: &AtomicU64) -> s
     res
 }
 
-/// Opens weights for inference (EMA when present, fused) on `device` in the requested precision.
+/// Opens weights for inference (EMA when present, fused) on `rt.device` in the requested precision.
 pub(super) fn open_model(
     command: &str,
     path: &Path,
-    device: &str,
-    precision: (bool, Option<PrecisionArg>),
-    tensor_cores: bool,
+    rt: &InferRuntimeArgs,
     shape: &str,
 ) -> Result<Detector, CliError> {
     let path = &crate::weights::resolve(path)?;
-    let half = match precision {
-        (_, Some(PrecisionArg::Int8)) => return open_int8(command, path, device, tensor_cores),
-        (half, p) => half || p == Some(PrecisionArg::F16),
-    };
-    if tensor_cores {
+    if rt.precision == Some(PrecisionArg::Int8) {
+        return open_int8(command, path, &rt.device, rt.tensor_cores);
+    }
+    let half = rt.half || rt.precision == Some(PrecisionArg::F16);
+    if rt.tensor_cores {
         folo_gpu::context::request_tensor_cores();
     }
-    crate::engine::init_device(device);
-    let device = resolve_device(device).map_err(|e| engine_error(command, e))?;
+    crate::engine::init_device(&rt.device);
+    let device = resolve_device(&rt.device).map_err(|e| engine_error(command, e))?;
     can_place(device).map_err(|e| engine_error(command, e))?;
-    let fallback = if half { f16_unavailable(device) } else { None };
+    let fallback = half.then(|| f16_unavailable(device)).flatten();
     if let Some(why) = &fallback {
         eprintln!("note: --half: {why}");
     }
     let precision = if half && fallback.is_none() { Precision::F16 } else { Precision::F32 };
-    if tensor_cores {
+    if rt.tensor_cores {
         if precision != Precision::F16 {
-            eprintln!(
-                "note: --tensor-cores only affects f16 inference (--half on a GPU); running without them"
-            );
+            eprintln!("{TC_F16_NOTE}");
         } else if let Some(ctx) = folo_gpu::context_for(device)
             && !ctx.tensor_cores()
         {
@@ -184,7 +194,7 @@ fn open_int8(command: &str, path: &Path, device: &str, tensor_cores: bool) -> Re
         eprintln!("{note}");
     }
     if tensor_cores {
-        eprintln!("note: --tensor-cores only affects f16 inference (--half on a GPU); running without them");
+        eprintln!("{TC_F16_NOTE}");
     }
     let file = ModelFile::open(path).map_err(|e| weights_error(command, path, e))?;
     let cal_err = |why: String| {
@@ -212,36 +222,28 @@ fn int8_kernel_note(
         return None;
     }
     let active = overrides.active_names();
-    let has_x86 = simd.avx2 || simd.avx_vnni || simd.avx512_vnni;
-    let has_vnni = simd.avx_vnni || simd.avx512_vnni;
-    let extra = |show: bool| {
-        if show { format!("; overrides set: {}", active.join(", ")) } else { String::new() }
-    };
-    Some(if simd.int8_kernel == "portable" {
+    let (has_x86, has_vnni) =
+        (simd.avx2 || simd.avx_vnni || simd.avx512_vnni, simd.avx_vnni || simd.avx512_vnni);
+    let extra =
+        |show: bool| if show { format!("; overrides set: {}", active.join(", ")) } else { String::new() };
+    let (why, tail) = if simd.int8_kernel == "portable" {
         if overrides.scalar && has_x86 {
-            format!(
-                "note: --precision int8: using portable kernel (fast SIMD disabled by FOLO_Q8_SCALAR{}); \
-                 expect slower than f32",
-                extra(active.len() > 1)
+            (
+                format!("fast SIMD disabled by FOLO_Q8_SCALAR{}", extra(active.len() > 1)),
+                "expect slower than f32",
             )
         } else {
-            "note: --precision int8: using portable kernel (this CPU lacks AVX-512 VNNI, AVX-VNNI, and AVX2); \
-             expect several times slower than f32"
-                .into()
+            ("this CPU lacks AVX-512 VNNI, AVX-VNNI, and AVX2".into(), "expect several times slower than f32")
         }
     } else if overrides.no_vnni && has_vnni {
-        format!(
-            "note: --precision int8: using {} kernel (VNNI disabled by FOLO_Q8_NO_VNNI{}); slower than VNNI",
-            simd.int8_kernel,
-            extra(active.len() > 1)
-        )
+        (format!("VNNI disabled by FOLO_Q8_NO_VNNI{}", extra(active.len() > 1)), "slower than VNNI")
     } else {
-        format!(
-            "note: --precision int8: using {} kernel (this CPU lacks AVX-512 VNNI / AVX-VNNI{}); slower than VNNI",
-            simd.int8_kernel,
-            extra(!active.is_empty() && has_x86)
+        (
+            format!("this CPU lacks AVX-512 VNNI / AVX-VNNI{}", extra(!active.is_empty() && has_x86)),
+            "slower than VNNI",
         )
-    })
+    };
+    Some(format!("note: --precision int8: using {} kernel ({why}); {tail}", simd.int8_kernel))
 }
 
 pub(super) fn precision_of(model: &Detector) -> &'static str {
@@ -293,7 +295,7 @@ pub(super) fn check_infer_args(
 
 pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     let eng = |e| engine_error("val", e);
-    check_fusion_iou(args.fusion_iou)?;
+    check_fusion_iou(args.fusion.fusion_iou)?;
     check_infer_args(
         "val",
         args.conf,
@@ -307,21 +309,12 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     let (save_th, save_js) = (args.save_thresholds.as_deref(), args.save_json.as_deref());
     thresholds::check_save_thresholds_path(save_th, &args.model, save_js)?;
     let resolved_model = crate::weights::resolve(&args.model)?;
-    thresholds::check_save_thresholds_path(save_th, &resolved_model, save_js)?;
+    if resolved_model != args.model {
+        thresholds::check_save_thresholds_path(save_th, &resolved_model, save_js)?;
+    }
     let shape = format!("imgsz {:?} batch {} head {:?}", args.imgsz, args.batch, args.head);
-    let model = open_model(
-        "val",
-        &resolved_model,
-        &args.device,
-        (args.half, args.precision),
-        args.tensor_cores,
-        &shape,
-    )?;
-    let split = match args.split {
-        SplitArg::Train => Split::Train,
-        SplitArg::Val => Split::Val,
-        SplitArg::Test => Split::Test,
-    };
+    let model = open_model("val", &resolved_model, &args.runtime, &shape)?;
+    let split: Split = args.split.into();
     let (ds, _) = open_dataset_splits(&args.data, folo_data::Format::Auto, &[split])?;
     let part = ds.split(split);
     if part.is_empty() {
@@ -343,8 +336,8 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
             conf: args.conf,
             iou: args.iou,
             max_det: args.max_det as usize,
-            fusion: args.fusion.into(),
-            fusion_iou: args.fusion_iou,
+            fusion: args.fusion.fusion.into(),
+            fusion_iou: args.fusion.fusion_iou,
             score: args.score.into(),
             ..NmsConfig::val()
         },
@@ -381,7 +374,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         crate::coco::prepare_results(path)?;
     }
     if let Some(path) = save_th {
-        thresholds::prepare_save_thresholds(path, &resolved_model, save_js)?;
+        thresholds::create_parent(path)?;
     }
     let r = validate_detector(&model, Arc::new(part.clone()), &cfg).map_err(eng)?;
     let (m, cal, names) = (val_metrics(&r.report), r.thresholds(), model.classes());
@@ -485,8 +478,10 @@ mod tests {
         ] {
             let e = check_infer_args("predict", conf, iou, max_det, imgsz, imgsz_bounds, batch).unwrap_err();
             assert_eq!((e.exit, e.code.as_str()), (ExitCode::Usage, "invalid_config"), "{flag}: {e:?}");
-            assert!(e.message.contains(flag), "expected {flag} in {}", e.message);
-            assert!(e.hint.as_deref().is_some_and(|h| h.contains("folo describe predict --json")));
+            assert!(
+                e.message.contains(flag)
+                    && e.hint.as_deref().is_some_and(|h| h.contains("folo describe predict --json"))
+            );
         }
     }
 

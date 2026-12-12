@@ -6,6 +6,7 @@ mod model;
 
 use clap::{Args, Subcommand, ValueEnum};
 
+use super::bounds::impl_enum_map;
 pub use data::*;
 pub use model::*;
 
@@ -81,11 +82,12 @@ pub enum WorldPolicyArg {
 impl WorldPolicyArg {
     /// Convert to `folo_data::world::PolicyKind`.
     pub fn to_policy_kind(self) -> folo_data::world::PolicyKind {
+        use folo_data::world::PolicyKind;
         match self {
-            Self::Mixed => folo_data::world::PolicyKind::default(),
-            Self::Expert => folo_data::world::PolicyKind::Expert,
-            Self::Random => folo_data::world::PolicyKind::Random { sticky_prob: 0.0 },
-            Self::Explore => folo_data::world::PolicyKind::Random { sticky_prob: 0.65 },
+            Self::Mixed => PolicyKind::default(),
+            Self::Expert => PolicyKind::Expert,
+            Self::Random => PolicyKind::Random { sticky_prob: 0.0 },
+            Self::Explore => PolicyKind::Random { sticky_prob: 0.65 },
         }
     }
 }
@@ -107,18 +109,10 @@ pub enum WorldScaleArg {
     #[value(name = "folo-world-m", alias = "m")]
     FoloWorldM,
 }
-
-impl WorldScaleArg {
-    /// Convert to `folo_world::WorldScale`.
-    pub const fn to_world_scale(self) -> folo_world::WorldScale {
-        match self {
-            Self::Tiny => folo_world::WorldScale::TinyTest,
-            Self::FoloWorldN => folo_world::WorldScale::Nano,
-            Self::FoloWorldS => folo_world::WorldScale::Small,
-            Self::FoloWorldM => folo_world::WorldScale::Medium,
-        }
-    }
-}
+impl_enum_map!(WorldScaleArg, "Convert to `folo_world::WorldScale`.", to_world_scale -> folo_world::WorldScale {
+    Tiny => folo_world::WorldScale::TinyTest, FoloWorldN => folo_world::WorldScale::Nano,
+    FoloWorldS => folo_world::WorldScale::Small, FoloWorldM => folo_world::WorldScale::Medium,
+});
 
 /// Optimizer of `folo world train`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -129,16 +123,9 @@ pub enum WorldOptimizerArg {
     /// Hybrid Muon + SGD (`MuSgd`).
     Musgd,
 }
-
-impl WorldOptimizerArg {
-    /// Convert to `folo_world::WorldOptimizerChoice`.
-    pub const fn to_optimizer(self) -> folo_world::WorldOptimizerChoice {
-        match self {
-            Self::Adamw => folo_world::WorldOptimizerChoice::AdamW,
-            Self::Musgd => folo_world::WorldOptimizerChoice::MuSgd,
-        }
-    }
-}
+impl_enum_map!(WorldOptimizerArg, "Convert to `folo_world::WorldOptimizerChoice`.", to_optimizer -> folo_world::WorldOptimizerChoice {
+    Adamw => folo_world::WorldOptimizerChoice::AdamW, Musgd => folo_world::WorldOptimizerChoice::MuSgd,
+});
 
 /// Explicit ODE integrator for Rectified Flow sampling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -151,26 +138,12 @@ pub enum WorldSolverArg {
     /// Second-order Heun predictor-corrector (2 NFE per step).
     Heun,
 }
-
-impl WorldSolverArg {
-    /// Convert to `folo_world::OdeSolver`.
-    pub const fn to_solver(self) -> folo_world::OdeSolver {
-        match self {
-            Self::Euler => folo_world::OdeSolver::Euler,
-            Self::Midpoint => folo_world::OdeSolver::Midpoint,
-            Self::Heun => folo_world::OdeSolver::Heun,
-        }
-    }
-
-    /// Canonical lowercase name.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Euler => "euler",
-            Self::Midpoint => "midpoint",
-            Self::Heun => "heun",
-        }
-    }
-}
+impl_enum_map!(WorldSolverArg, "Convert to `folo_world::OdeSolver`.", to_solver -> folo_world::OdeSolver {
+    Euler => folo_world::OdeSolver::Euler, Midpoint => folo_world::OdeSolver::Midpoint, Heun => folo_world::OdeSolver::Heun,
+});
+impl_enum_map!(WorldSolverArg, "Canonical lowercase name.", as_str -> &'static str {
+    Euler => "euler", Midpoint => "midpoint", Heun => "heun",
+});
 
 /// Target precision of `folo world export` and `folo world vae export`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -205,17 +178,9 @@ pub enum WorldCodecArg {
     #[value(name = "jpeg", alias = "jpg")]
     Jpeg,
 }
-
-impl WorldCodecArg {
-    /// Convert to `folo_data::world::FrameCodec`.
-    pub const fn to_frame_codec(self) -> folo_data::world::FrameCodec {
-        match self {
-            Self::Raw => folo_data::world::FrameCodec::RawRgb24,
-            Self::Png => folo_data::world::FrameCodec::Png,
-            Self::Jpeg => folo_data::world::FrameCodec::Jpeg,
-        }
-    }
-}
+impl_enum_map!(WorldCodecArg, "Convert to `folo_data::world::FrameCodec`.", to_frame_codec -> folo_data::world::FrameCodec {
+    Raw => folo_data::world::FrameCodec::RawRgb24, Png => folo_data::world::FrameCodec::Png, Jpeg => folo_data::world::FrameCodec::Jpeg,
+});
 
 /// Input layout detection mode for `folo world import`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -244,25 +209,10 @@ pub enum WorldPlannerArg {
     /// Exact exhaustive tree search over all `A^H` discrete action sequences (bounded by `--branches`).
     Exhaustive,
 }
-
-impl WorldPlannerArg {
-    /// Convert to `folo_world::PlannerKind`.
-    pub const fn to_planner_kind(self) -> folo_world::PlannerKind {
-        match self {
-            Self::Beam => folo_world::PlannerKind::BeamSearch,
-            Self::Cem => folo_world::PlannerKind::Cem,
-            Self::Mppi => folo_world::PlannerKind::Mppi,
-            Self::Exhaustive => folo_world::PlannerKind::Exhaustive,
-        }
-    }
-
-    /// Canonical lowercase CLI name.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Beam => "beam",
-            Self::Cem => "cem",
-            Self::Mppi => "mppi",
-            Self::Exhaustive => "exhaustive",
-        }
-    }
-}
+impl_enum_map!(WorldPlannerArg, "Convert to `folo_world::PlannerKind`.", to_planner_kind -> folo_world::PlannerKind {
+    Beam => folo_world::PlannerKind::BeamSearch, Cem => folo_world::PlannerKind::Cem,
+    Mppi => folo_world::PlannerKind::Mppi, Exhaustive => folo_world::PlannerKind::Exhaustive,
+});
+impl_enum_map!(WorldPlannerArg, "Canonical lowercase CLI name.", as_str -> &'static str {
+    Beam => "beam", Cem => "cem", Mppi => "mppi", Exhaustive => "exhaustive",
+});

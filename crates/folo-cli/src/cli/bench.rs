@@ -3,10 +3,10 @@
 
 use std::path::PathBuf;
 
-use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Subcommand, ValueEnum};
 
 use super::SplitArg;
+use super::bounds::{define_server_args, impl_enum_map};
 
 /// `folo bench`.
 #[derive(Debug, Subcommand)]
@@ -33,24 +33,11 @@ pub enum BenchCommand {
     Compare(BenchCompareArgs),
 }
 
-/// Where a `folo bench` command finds the benchmarks.
-#[derive(Debug, Args)]
-pub struct BenchServerArgs {
-    /// The data dir whose benchmarks to use [default: $FOLO_HOME or ~/.folo]. When a `folo serve` owns it, the
-    /// command goes through that server.
-    #[arg(long, env = "FOLO_DATA_DIR")]
-    pub data_dir: Option<PathBuf>,
-    /// Use the `folo serve` at this URL (e.g. http://127.0.0.1:7878) instead of the data dir.
-    #[arg(long, env = "FOLO_SERVER", value_name = "URL", value_parser = NonEmptyStringValueParser::new())]
-    pub server: Option<String>,
-    /// The token that `folo serve` was started with (`--token`).
-    #[arg(long, env = "FOLO_TOKEN", hide_env_values = true, value_parser = NonEmptyStringValueParser::new())]
-    pub token: Option<String>,
-    /// PEM CA certificate file to trust when connecting to an https:// `folo serve` (for self-signed or private-CA
-    /// certificates).
-    #[arg(long = "tls-ca", env = "FOLO_TLS_CA", value_name = "PATH")]
-    pub tls_ca: Option<PathBuf>,
-}
+define_server_args!(
+    "Where a `folo bench` command finds the benchmarks.",
+    BenchServerArgs,
+    "The data dir whose benchmarks to use [default: $FOLO_HOME or ~/.folo]. When a `folo serve` owns it, the\ncommand goes through that server."
+);
 
 /// `folo bench show` and `delete`.
 #[derive(Debug, Args)]
@@ -187,17 +174,9 @@ pub enum BenchCompareFormat {
     /// CSV rows (overall, accuracy, axes, calibration/localization, speed, and conditions).
     Csv,
 }
-
-impl BenchCompareFormat {
-    /// Canonical lowercase name of the format.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Table => "table",
-            Self::Markdown => "markdown",
-            Self::Csv => "csv",
-        }
-    }
-}
+impl_enum_map!(BenchCompareFormat, "Canonical lowercase name of the format.", as_str -> &'static str {
+    Table => "table", Markdown => "markdown", Csv => "csv",
+});
 
 /// `folo bench compare`.
 #[derive(Debug, Args)]
