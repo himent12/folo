@@ -20,7 +20,7 @@ use crate::ui::*;
 /// Default automatic preemption retry budget in `folo-server` (`MAX_PREEMPTION_RETRIES = 3`, `docs/CLOUD.md`).
 pub const DEFAULT_MAX_PREEMPTION_RETRIES: u32 = 3;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum SpotRecoveryState {
     Recovering,
     Recovered,
@@ -31,10 +31,11 @@ pub enum SpotRecoveryState {
     Armed,
     WaitingForCheckpoint,
     NotUsed,
+    #[default]
     Unsupported,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpotRecoveryStatus {
     pub state: SpotRecoveryState,
     pub retries: u32,
@@ -278,16 +279,7 @@ pub fn spot_recovery_status(
     instances: Option<&[CloudInstance]>,
 ) -> SpotRecoveryStatus {
     if !provider_provisions {
-        return SpotRecoveryStatus {
-            state: SpotRecoveryState::Unsupported,
-            retries: 0,
-            max_retries: 0,
-            replaced_instances: 0,
-            resume_epoch: None,
-            backoff_s: None,
-            reason: None,
-            server_restarted_during_recovery: false,
-        };
+        return SpotRecoveryStatus::default();
     }
     let parsed = logs.map(parse_preempt_logs).unwrap_or_default();
     let floor = parsed.manual_resume_t.as_deref();
@@ -555,6 +547,7 @@ fn notice_line(t: &Theme, mark: &'static str, words: String, icon_color: Hsla, w
 
 #[cfg(test)]
 mod tests {
+    use super::SpotRecoveryState as S;
     use super::*;
     use crate::api::{Backend, CloudInstanceStatus, mock::MockBackend};
 
@@ -563,12 +556,24 @@ mod tests {
         let c = r.cloud.clone().unwrap();
         (r, c)
     }
-
-    fn log_at(t: &str, level: LogLevel, message: &str) -> LogLine {
-        LogLine { t: t.into(), level, message: message.into() }
+    fn lg(hhmm: &str, level: LogLevel, message: &str) -> LogLine {
+        LogLine { t: format!("2026-11-08T{hhmm}:00Z"), level, message: message.into() }
     }
-
-    fn old_inst(r: &Run, c: &RunCloud, id: &str, created: &str) -> CloudInstance {
+    fn plog(hhmm: &str, why: &str, tail: &str) -> LogLine {
+        let msg = format!(
+            "worker preempted or lost ({why}); auto-resuming from synced checkpoint weights/last.folo ({tail})"
+        );
+        lg(hhmm, LogLevel::Warn, &msg)
+    }
+    fn ev(
+        r: &Run,
+        c: &RunCloud,
+        logs: Option<&[LogLine]>,
+        inst: Option<&[CloudInstance]>,
+    ) -> SpotRecoveryStatus {
+        spot_recovery_status(r, c, true, logs, inst)
+    }
+    fn old_inst(r: &Run, c: &RunCloud, id: &str, hhmm: &str) -> CloudInstance {
         CloudInstance {
             id: id.into(),
             connection_id: c.connection_id.clone(),
@@ -578,7 +583,7 @@ mod tests {
             run_id: Some(r.id.clone()),
             offer: c.offer.clone(),
             status: CloudInstanceStatus::Terminated,
-            created: created.into(),
+            created: format!("2026-11-08T{hhmm}:00Z"),
             ended: Some("2026-11-08T06:00:00Z".into()),
             deadline: None,
             cost_usd: Some(0.50),
@@ -590,98 +595,52 @@ mod tests {
     fn armed_waiting_unsupported_and_preemption_log_parsing() {
         let (mut r, mut c) = fixture();
         let remote = spot_recovery_status(&r, &c, false, None, None);
-        assert_eq!(
-            (remote.state, remote.fact_value()),
-            (SpotRecoveryState::Unsupported, "Not applicable".into())
-        );
+        assert_eq!((remote.state, remote.fact_value()), (S::Unsupported, "Not applicable".into()));
         assert!(remote.banner().is_none() && remote.header_badge().is_none());
 
         c.synced = Some("2026-11-08T07:20:00Z".into());
-        let armed = spot_recovery_status(&r, &c, true, Some(&[]), Some(&[]));
-        assert_eq!((armed.state, armed.fact_value()), (SpotRecoveryState::Armed, "Armed · 0/3 used".into()));
+        let armed = ev(&r, &c, Some(&[]), Some(&[]));
+        assert_eq!((armed.state, armed.fact_value()), (S::Armed, "Armed · 0/3 used".into()));
         assert!(armed.banner().is_none());
 
         c.synced = None;
-        let waiting = spot_recovery_status(&r, &c, true, Some(&[]), Some(&[]));
-        assert!(
-            waiting.state == SpotRecoveryState::WaitingForCheckpoint && waiting.fact_value().contains("0/3")
-        );
+        let waiting = ev(&r, &c, Some(&[]), Some(&[]));
+        assert!(waiting.state == S::WaitingForCheckpoint && waiting.fact_value().contains("0/3"));
 
         (r.status, c.phase) = (RunStatus::Completed, CloudPhase::Released);
-        let done = spot_recovery_status(&r, &c, true, Some(&[]), Some(&[]));
-        assert_eq!((done.state, done.fact_value()), (SpotRecoveryState::NotUsed, "0/3 used".into()));
+        let done = ev(&r, &c, Some(&[]), Some(&[]));
+        assert_eq!((done.state, done.fact_value()), (S::NotUsed, "0/3 used".into()));
 
-        let logs = [log_at(
-            "2026-11-08T07:20:00Z",
-            LogLevel::Warn,
-            "worker preempted or lost (attempt 9/9 after 99s epoch 999); auto-resuming from synced checkpoint weights/last.folo (epoch 14, attempt 2/3 after 10.0s backoff)",
-        )];
+        let why = "attempt 9/9 after 99s epoch 999";
+        let logs = [plog("07:20", why, "epoch 14, attempt 2/3 after 10.0s backoff")];
         (r.status, c.phase) = (RunStatus::Queued, CloudPhase::Syncing);
-        let st = spot_recovery_status(&r, &c, true, Some(&logs), None);
-        assert_eq!(
-            (st.state, st.retries, st.max_retries, st.resume_epoch, st.backoff_s, st.reason.as_deref()),
-            (
-                SpotRecoveryState::Recovering,
-                2,
-                3,
-                Some(14),
-                Some(10.0),
-                Some("attempt 9/9 after 99s epoch 999")
-            )
-        );
+        let st = ev(&r, &c, Some(&logs), None);
+        let got = (st.state, st.retries, st.max_retries, st.resume_epoch, st.backoff_s, st.reason.as_deref());
+        assert_eq!(got, (S::Recovering, 2, 3, Some(14), Some(10.0), Some(why)));
         assert!(st.header_badge().is_some_and(|(_, l, t)| l == "Auto-resuming 2/3" && t == Tone::Warning));
 
         (r.status, c.phase) = (RunStatus::Running, CloudPhase::Training);
-        let rec = spot_recovery_status(&r, &c, true, Some(&logs), None);
-        assert_eq!(
-            (rec.state, rec.fact_value()),
-            (SpotRecoveryState::Recovered, "Recovered · 2/3 used".into())
-        );
+        let rec = ev(&r, &c, Some(&logs), None);
+        assert_eq!((rec.state, rec.fact_value()), (S::Recovered, "Recovered · 2/3 used".into()));
         assert!(rec.header_badge().is_some_and(|(_, l, t)| l == "Spot recovered" && t == Tone::Info));
-        assert!(
-            rec.banner().is_some_and(
-                |(_, l, t)| l == "Resumed from epoch 14 · 2 of 3 retries used" && t == Tone::Info
-            )
-        );
+        let want_b = "Resumed from epoch 14 · 2 of 3 retries used";
+        assert!(rec.banner().is_some_and(|(_, l, t)| l == want_b && t == Tone::Info));
         assert!(rec.fact_tooltip().contains("weights/last.folo after a 10.0 s wait"));
 
-        for (t, msg, want) in [
-            (
-                "2026-11-08T07:21:00Z",
-                "worker preempted or lost (spot reclaimed); auto-resuming from synced checkpoint weights/last.folo (epoch 15, attempt 3/3 after .s backoff)",
-                Some(10.0),
-            ),
-            (
-                "2026-11-08T07:22:00Z",
-                "worker preempted or lost (spot reclaimed); auto-resuming from synced checkpoint weights/last.folo (epoch 15, attempt 3/3)",
-                None,
-            ),
+        for (t, tail, want) in [
+            ("07:21", "epoch 15, attempt 3/3 after .s backoff", Some(10.0)),
+            ("07:22", "epoch 15, attempt 3/3", None),
         ] {
-            assert_eq!(
-                spot_recovery_status(
-                    &r,
-                    &c,
-                    true,
-                    Some(&[logs[0].clone(), log_at(t, LogLevel::Warn, msg)]),
-                    None
-                )
-                .backoff_s,
-                want
-            );
+            let pair = [logs[0].clone(), plog(t, "spot reclaimed", tail)];
+            assert_eq!(ev(&r, &c, Some(&pair), None).backoff_s, want);
         }
     }
 
     #[test]
     fn failure_deadline_manual_resume_exhausted_and_ledger_rules() {
         let (mut r, mut c) = fixture();
-        let eval =
-            |r: &Run, c: &RunCloud, logs: &[LogLine]| spot_recovery_status(r, c, true, Some(logs), None);
-        let preempt = log_at(
-            "2026-11-08T06:00:00Z",
-            LogLevel::Warn,
-            "worker preempted or lost (spot reclaimed); auto-resuming from synced checkpoint weights/last.folo (epoch 12, attempt 1/3 after 10.0s backoff)",
-        );
-        let p1 = std::slice::from_ref(&preempt);
+        let preempt = plog("06:00", "spot reclaimed", "epoch 12, attempt 1/3 after 10.0s backoff");
+        let p1 = Some(std::slice::from_ref(&preempt));
 
         (r.status, r.error_code, r.error, c.phase, c.ended_in) = (
             RunStatus::Failed,
@@ -690,91 +649,53 @@ mod tests {
             CloudPhase::Released,
             Some(CloudPhase::Provisioning),
         );
-        let failed_rec = eval(&r, &c, p1);
-        assert_eq!(failed_rec.state, SpotRecoveryState::RecoveryFailed);
-        assert!(
-            failed_rec.header_badge().is_some_and(|(_, _, t)| t == Tone::Danger)
-                && failed_rec.failure_hint().is_some()
-        );
+        let f = ev(&r, &c, p1, None);
+        assert!(f.state == S::RecoveryFailed && f.header_badge().is_some_and(|(_, _, t)| t == Tone::Danger));
+        assert!(f.failure_hint().is_some());
 
         (r.status, c.phase) = (RunStatus::Running, CloudPhase::Releasing);
-        assert_eq!(eval(&r, &c, p1).state, SpotRecoveryState::RecoveryFailed);
+        assert_eq!(ev(&r, &c, p1, None).state, S::RecoveryFailed);
 
-        let dl = |lvl, msg| [preempt.clone(), log_at("2026-11-08T06:01:00Z", lvl, msg)];
-        assert_eq!(
-            eval(&r, &c, &dl(LogLevel::Warn, "the time limit of 4 h ended the run before it trained")).state,
-            SpotRecoveryState::StoppedDuringRecovery
-        );
+        let dl = |lvl, msg| [preempt.clone(), lg("06:01", lvl, msg)];
+        let early = "the time limit of 4 h ended the run before it trained";
+        assert_eq!(ev(&r, &c, Some(&dl(LogLevel::Warn, early)), None).state, S::StoppedDuringRecovery);
 
-        let (mut r_i, mut c_i) = fixture();
-        (r_i.status, c_i.phase, c_i.ended_in) =
+        let (mut ri, mut ci) = fixture();
+        (ri.status, ci.phase, ci.ended_in) =
             (RunStatus::Stopped, CloudPhase::Released, Some(CloudPhase::Provisioning));
-        let init_st = eval(
-            &r_i,
-            &c_i,
-            &[log_at(
-                "2026-11-08T06:01:00Z",
-                LogLevel::Info,
-                "the time limit of 4 h ended the run before it trained",
-            )],
-        );
-        assert_eq!((init_st.state, init_st.retries), (SpotRecoveryState::NotUsed, 0));
+        let init_st = ev(&ri, &ci, Some(&[lg("06:01", LogLevel::Info, early)]), None);
+        assert_eq!((init_st.state, init_st.retries), (S::NotUsed, 0));
 
         (r.status, r.error) = (RunStatus::Stopped, None);
-        assert_eq!(
-            eval(
-                &r,
-                &c,
-                &dl(LogLevel::Warn, "the time limit of 4 h ended the run during preemption recovery")
-            )
-            .state,
-            SpotRecoveryState::StoppedDuringRecovery
-        );
-        (r.status, r.error) = (
-            RunStatus::Failed,
-            Some("server restarted during preemption recovery, but no incomplete weights/last.folo is available to resume from".into()),
-        );
-        assert_eq!(eval(&r, &c, p1).state, SpotRecoveryState::NoCheckpoint);
+        let rec_msg = "the time limit of 4 h ended the run during preemption recovery";
+        assert_eq!(ev(&r, &c, Some(&dl(LogLevel::Warn, rec_msg)), None).state, S::StoppedDuringRecovery);
+        let no_ckpt_restart = "server restarted during preemption recovery, but no incomplete weights/last.folo is available to resume from";
+        (r.status, r.error) = (RunStatus::Failed, Some(no_ckpt_restart.into()));
+        assert_eq!(ev(&r, &c, p1, None).state, S::NoCheckpoint);
 
         let (mut r3, mut c3) = fixture();
         (r3.status, c3.phase, c3.synced) =
             (RunStatus::Queued, CloudPhase::Provisioning, Some("2026-11-08T06:00:00Z".into()));
-        let resumed =
-            [preempt, log_at("2026-11-08T07:00:00Z", LogLevel::Info, "resuming from weights/last.folo")];
-        let fresh = spot_recovery_status(
-            &r3,
-            &c3,
-            true,
-            Some(&resumed),
-            Some(&[old_inst(&r3, &c3, "ci_old_attempt", "2026-11-08T05:30:00Z")]),
-        );
-        assert_eq!((fresh.state, fresh.retries, fresh.replaced_instances), (SpotRecoveryState::Armed, 0, 0));
+        let resumed = [preempt, lg("07:00", LogLevel::Info, "resuming from weights/last.folo")];
+        let old3 = [old_inst(&r3, &c3, "ci_old_attempt", "05:30")];
+        let fresh = ev(&r3, &c3, Some(&resumed), Some(&old3));
+        assert_eq!((fresh.state, fresh.retries, fresh.replaced_instances), (S::Armed, 0, 0));
 
         (r.status, r.error_code, c.phase) =
             (RunStatus::Failed, Some("cloud_instance_lost".into()), CloudPhase::Released);
         r.error = Some("worker terminated by provider; automatic checkpoint resume exhausted all 4 attempt(s) — the weights copied so far stay".into());
-        let ex = spot_recovery_status(&r, &c, true, None, None);
-        assert_eq!((ex.state, ex.retries, ex.max_retries), (SpotRecoveryState::Exhausted, 4, 4));
+        let ex = ev(&r, &c, None, None);
+        assert_eq!((ex.state, ex.retries, ex.max_retries), (S::Exhausted, 4, 4));
         r.error = Some("spot reclaimed; the synced weights/last.folo has no incomplete training state to auto-resume from".into());
-        assert_eq!(spot_recovery_status(&r, &c, true, None, None).state, SpotRecoveryState::NoCheckpoint);
+        assert_eq!(ev(&r, &c, None, None).state, S::NoCheckpoint);
 
         let (r2, mut c2) = fixture();
         c2.synced = Some("2026-11-08T06:05:00Z".into());
-        let replaced = old_inst(&r2, &c2, "ci_old_spot", "2026-11-08T05:00:00Z");
-        let no_logs = spot_recovery_status(&r2, &c2, true, None, Some(std::slice::from_ref(&replaced)));
-        assert_eq!(
-            (no_logs.state, no_logs.replaced_instances, no_logs.retries),
-            (SpotRecoveryState::Armed, 0, 0)
-        );
-        let p_log = [log_at(
-            "2026-11-08T06:01:00Z",
-            LogLevel::Warn,
-            "worker preempted or lost (reclaimed); auto-resuming from synced checkpoint weights/last.folo (epoch 4, attempt 1/3 after 10.0s backoff)",
-        )];
-        let with_logs = spot_recovery_status(&r2, &c2, true, Some(&p_log), Some(&[replaced]));
-        assert_eq!(
-            (with_logs.state, with_logs.replaced_instances, with_logs.retries),
-            (SpotRecoveryState::Recovered, 1, 1)
-        );
+        let replaced = [old_inst(&r2, &c2, "ci_old_spot", "05:00")];
+        let no_logs = ev(&r2, &c2, None, Some(&replaced));
+        assert_eq!((no_logs.state, no_logs.replaced_instances, no_logs.retries), (S::Armed, 0, 0));
+        let p_log = [plog("06:01", "reclaimed", "epoch 4, attempt 1/3 after 10.0s backoff")];
+        let with_logs = ev(&r2, &c2, Some(&p_log), Some(&replaced));
+        assert_eq!((with_logs.state, with_logs.replaced_instances, with_logs.retries), (S::Recovered, 1, 1));
     }
 }

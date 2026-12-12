@@ -61,28 +61,22 @@ pub(crate) fn detections_json(
     class_filter: Option<u32>,
     boxes: &[&ScoredBox],
 ) -> anyhow::Result<String> {
-    #[derive(serde::Serialize)]
-    struct Export<'a> {
-        model: &'a str,
-        image: &'a str,
-        conf: f32,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        per_class_conf: Option<&'a std::collections::BTreeMap<u32, f32>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        iou: Option<f32>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        class_filter: Option<u32>,
-        detections: &'a [&'a ScoredBox],
+    let mut obj = serde_json::Map::from_iter([
+        ("model".into(), serde_json::json!(model)),
+        ("image".into(), serde_json::json!(image)),
+        ("conf".into(), serde_json::json!(conf)),
+    ]);
+    if let Some(m) = per_class_conf.filter(|m| !m.is_empty()) {
+        obj.insert("per_class_conf".into(), serde_json::to_value(m)?);
     }
-    Ok(serde_json::to_string_pretty(&Export {
-        model,
-        image,
-        conf,
-        per_class_conf: per_class_conf.filter(|m| !m.is_empty()),
-        iou,
-        class_filter,
-        detections: boxes,
-    })?)
+    if let Some(v) = iou {
+        obj.insert("iou".into(), serde_json::json!(v));
+    }
+    if let Some(v) = class_filter {
+        obj.insert("class_filter".into(), serde_json::json!(v));
+    }
+    obj.insert("detections".into(), serde_json::to_value(boxes)?);
+    Ok(serde_json::to_string_pretty(&serde_json::Value::Object(obj))?)
 }
 
 fn to_draw_boxes(boxes: Vec<&ScoredBox>, active: Option<usize>) -> Vec<DrawBox> {

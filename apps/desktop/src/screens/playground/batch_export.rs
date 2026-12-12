@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use super::batch::{BatchItemResult, BatchItemStatus, batch_tile_label};
 use super::{box_class_name, safe_score, slugify};
-use crate::api::{PredictResponse, ScoredBox, Timing};
+use crate::api::{PredictResponse, ScoredBox};
 use crate::app::FoloApp;
 use crate::ui::{counted, plural, push_csv_safe_text};
 
@@ -47,60 +47,38 @@ pub fn batch_detections_json(
     total_images: usize,
     entries: &[BatchImageExport<'_>],
 ) -> anyhow::Result<String> {
-    #[derive(serde::Serialize)]
-    struct ImageEntry<'a> {
-        filename: &'a str,
-        width: u32,
-        height: u32,
-        device: &'a str,
-        cold: bool,
-        timing: &'a Timing,
-        detection_count: usize,
-        detections: &'a [&'a ScoredBox],
-    }
-    #[derive(serde::Serialize)]
-    struct BatchExport<'a> {
-        mode: &'static str,
-        model: &'a str,
-        model_id: &'a str,
-        conf: f32,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        per_class_conf: Option<&'a BTreeMap<u32, f32>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        iou: Option<f32>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        class_filter: Option<u32>,
-        total_images: usize,
-        exported_images: usize,
-        total_detections: usize,
-        images: Vec<ImageEntry<'a>>,
-    }
-    let images = entries
+    let images: Vec<_> = entries
         .iter()
-        .map(|e| ImageEntry {
-            filename: e.filename,
-            width: e.width,
-            height: e.height,
-            device: &e.pred.device,
-            cold: e.pred.cold,
-            timing: &e.pred.timing,
-            detection_count: e.boxes.len(),
-            detections: e.boxes,
+        .map(|e| {
+            serde_json::json!({
+                "filename": e.filename, "width": e.width, "height": e.height,
+                "device": e.pred.device, "cold": e.pred.cold, "timing": e.pred.timing,
+                "detection_count": e.boxes.len(), "detections": e.boxes,
+            })
         })
         .collect();
-    Ok(serde_json::to_string_pretty(&BatchExport {
-        mode: "batch",
-        model,
-        model_id,
-        conf,
-        per_class_conf: per_class_conf.filter(|m| !m.is_empty()),
-        iou,
-        class_filter,
-        total_images,
-        exported_images: entries.len(),
-        total_detections: entries.iter().map(|e| e.boxes.len()).sum(),
-        images,
-    })?)
+    let mut obj = serde_json::Map::from_iter([
+        ("mode".into(), serde_json::json!("batch")),
+        ("model".into(), serde_json::json!(model)),
+        ("model_id".into(), serde_json::json!(model_id)),
+        ("conf".into(), serde_json::json!(conf)),
+    ]);
+    if let Some(m) = per_class_conf.filter(|m| !m.is_empty()) {
+        obj.insert("per_class_conf".into(), serde_json::to_value(m)?);
+    }
+    if let Some(v) = iou {
+        obj.insert("iou".into(), serde_json::json!(v));
+    }
+    if let Some(v) = class_filter {
+        obj.insert("class_filter".into(), serde_json::json!(v));
+    }
+    obj.extend([
+        ("total_images".into(), serde_json::json!(total_images)),
+        ("exported_images".into(), serde_json::json!(entries.len())),
+        ("total_detections".into(), serde_json::json!(entries.iter().map(|e| e.boxes.len()).sum::<usize>())),
+        ("images".into(), serde_json::Value::Array(images)),
+    ]);
+    Ok(serde_json::to_string_pretty(&serde_json::Value::Object(obj))?)
 }
 
 /// Formats completed Playground batch detections as RFC 4180 CSV with LF (`\n`) record endings.
@@ -125,7 +103,7 @@ pub fn batch_detections_csv(entries: &[BatchImageExport<'_>]) -> String {
 }
 
 /// One per-image row in the Playground Batch Summary CSV export.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BatchSummaryRow {
     pub filename: String,
     pub status: &'static str,
@@ -140,17 +118,7 @@ pub struct BatchSummaryRow {
 
 impl BatchSummaryRow {
     fn empty(filename: String, status: &'static str) -> Self {
-        Self {
-            filename,
-            status,
-            detection_count: None,
-            classes: String::new(),
-            top_confidence: None,
-            total_ms: None,
-            width: None,
-            height: None,
-            error: String::new(),
-        }
+        Self { filename, status, ..Default::default() }
     }
 }
 
@@ -168,10 +136,9 @@ pub fn batch_summary_csv(rows: &[BatchSummaryRow]) -> String {
         let top = r
             .top_confidence
             .filter(|v| v.is_finite())
-            .map_or(String::new(), |c| format!("{:.4}", c.clamp(0.0, 1.0)));
+            .map_or(String::new(), |c| format!("{:.4}", c.clamp(0., 1.)));
         let ms = r.total_ms.filter(|v| v.is_finite()).map_or(String::new(), |v| format!("{v:.2}"));
-        let w = r.width.map_or(String::new(), |v| v.to_string());
-        let h = r.height.map_or(String::new(), |v| v.to_string());
+        let [w, h] = [r.width, r.height].map(|v| v.map_or(String::new(), |n| n.to_string()));
         let _ = write!(out, ",{top},{ms},{w},{h},");
         push_csv_safe_text(&mut out, &r.error);
         out.push_str("\r\n");
@@ -332,6 +299,16 @@ mod tests {
     use super::super::test_util::{fake_pred, sbox_rect};
     use super::*;
 
+    fn exp<'a>(
+        filename: &'a str,
+        width: u32,
+        height: u32,
+        pred: &'a PredictResponse,
+        boxes: &'a [&'a ScoredBox],
+    ) -> BatchImageExport<'a> {
+        BatchImageExport { filename, width, height, pred, boxes }
+    }
+
     #[test]
     fn batch_csv_json_and_summary_csv_exports() {
         let (b1, b2, b3) = (
@@ -347,14 +324,8 @@ mod tests {
         let (r1, r2, r3): (Vec<_>, Vec<&ScoredBox>, Vec<_>) = (vec![&b1, &b2], vec![], vec![&b3]);
         assert_eq!(
             batch_detections_csv(&[
-                BatchImageExport {
-                    filename: "dir/img, 01.jpg",
-                    width: 640,
-                    height: 480,
-                    pred: &p1,
-                    boxes: &r1
-                },
-                BatchImageExport { filename: "empty.png", width: 320, height: 240, pred: &p2, boxes: &r2 },
+                exp("dir/img, 01.jpg", 640, 480, &p1, &r1),
+                exp("empty.png", 320, 240, &p2, &r2)
             ])
             .lines()
             .collect::<Vec<_>>(),
@@ -373,10 +344,7 @@ mod tests {
                 Some(0.7),
                 None,
                 3,
-                &[
-                    BatchImageExport { filename: "a.jpg", width: 640, height: 480, pred: &p3, boxes: &r3 },
-                    BatchImageExport { filename: "b.jpg", width: 640, height: 480, pred: &p2, boxes: &r2 },
-                ],
+                &[exp("a.jpg", 640, 480, &p3, &r3), exp("b.jpg", 640, 480, &p2, &r2)],
             )
             .unwrap(),
         )
@@ -400,15 +368,13 @@ mod tests {
 
         let rows = [
             BatchSummaryRow {
-                filename: "=cmd.png".into(),
-                status: "done",
                 detection_count: Some(2),
                 classes: "circle; square".into(),
                 top_confidence: Some(0.94218),
                 total_ms: Some(12.345),
                 width: Some(640),
                 height: Some(480),
-                error: String::new(),
+                ..BatchSummaryRow::empty("=cmd.png".into(), "done")
             },
             BatchSummaryRow {
                 error: "+decode failed".into(),

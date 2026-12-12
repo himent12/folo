@@ -58,12 +58,13 @@ pub fn round_conf(v: f32) -> f32 {
 /// Formats a confidence threshold for badges and readouts (2–4 decimals).
 pub fn fmt_threshold(v: f32) -> String {
     let r = round_conf(v) as f64;
-    let two = (r * 100.0).round() / 100.0;
-    if (r - two).abs() <= 1e-6 {
-        return format!("{two:.2}");
+    for (s, d) in [(100., 2), (1000., 3)] {
+        let q = (r * s).round() / s;
+        if (r - q).abs() <= 1e-6 {
+            return format!("{q:.d$}");
+        }
     }
-    let three = (r * 1000.0).round() / 1000.0;
-    if (r - three).abs() <= 1e-6 { format!("{three:.3}") } else { format!("{r:.4}") }
+    format!("{r:.4}")
 }
 
 /// Effective confidence threshold for `class_id`: its override if set, else `global_conf`.
@@ -135,40 +136,43 @@ pub fn map_per_class_to_classes(
         .collect()
 }
 
-#[derive(Default, serde::Serialize)]
-struct ClassExport<'a> {
+fn class_row_json(
     class: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    name: Option<&'a str>,
+    classes: &[String],
     best_conf: f32,
     best_f1: f32,
     precision: f32,
     recall: f32,
     truths: u64,
     preds: u64,
-}
-
-#[derive(serde::Serialize)]
-struct ThresholdsPayload<'a> {
-    schema: &'static str,
-    default_conf: f32,
-    global: OperatingPoint,
-    macro_f1: f32,
-    per_class: Vec<ClassExport<'a>>,
+) -> Value {
+    let mut m = serde_json::Map::from_iter([("class".into(), class.into())]);
+    if let Some(name) = classes.get(class as usize) {
+        m.insert("name".into(), name.clone().into());
+    }
+    m.extend([
+        ("best_conf".into(), serde_json::json!(best_conf)),
+        ("best_f1".into(), serde_json::json!(best_f1)),
+        ("precision".into(), serde_json::json!(precision)),
+        ("recall".into(), serde_json::json!(recall)),
+        ("truths".into(), truths.into()),
+        ("preds".into(), preds.into()),
+    ]);
+    Value::Object(m)
 }
 
 fn serialize_thresholds(
     global: OperatingPoint,
     macro_f1: f32,
-    per_class: Vec<ClassExport<'_>>,
+    per_class: Vec<Value>,
 ) -> anyhow::Result<String> {
-    Ok(serde_json::to_string_pretty(&ThresholdsPayload {
-        schema: "folo.thresholds.v1",
-        default_conf: global.best_conf,
-        global,
-        macro_f1,
-        per_class,
-    })?)
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "schema": "folo.thresholds.v1",
+        "default_conf": global.best_conf,
+        "global": global,
+        "macro_f1": macro_f1,
+        "per_class": per_class,
+    }))?)
 }
 
 /// Exports the active global and per-class thresholds as pretty-printed JSON compatible with
@@ -179,12 +183,7 @@ pub fn export_thresholds_json(
     classes: &[String],
 ) -> anyhow::Result<String> {
     let g = round_conf(global_conf);
-    let mk = |class: u32, val: f32| ClassExport {
-        class,
-        name: classes.get(class as usize).map(String::as_str),
-        best_conf: round_conf(val),
-        ..Default::default()
-    };
+    let mk = |c: u32, v: f32| class_row_json(c, classes, round_conf(v), 0., 0., 0., 0, 0);
     let entries = if !per_class.is_empty() {
         per_class.iter().filter(|(_, v)| valid_unit(**v)).map(|(&c, &v)| mk(c, v)).collect()
     } else if !classes.is_empty() {
@@ -209,15 +208,8 @@ pub(crate) fn calibrated_classes(
 /// Exports measured global and per-class thresholds with human-readable class names.
 pub fn export_calibration_json(cal: &ThresholdCalibration, classes: &[String]) -> anyhow::Result<String> {
     let entries = calibrated_classes(cal)
-        .map(|c| ClassExport {
-            class: c.class,
-            name: classes.get(c.class as usize).map(String::as_str),
-            best_conf: c.best_conf,
-            best_f1: c.best_f1,
-            precision: c.precision,
-            recall: c.recall,
-            truths: c.truths,
-            preds: c.preds,
+        .map(|c| {
+            class_row_json(c.class, classes, c.best_conf, c.best_f1, c.precision, c.recall, c.truths, c.preds)
         })
         .collect();
     serialize_thresholds(cal.global, cal.macro_f1, entries)
@@ -304,30 +296,31 @@ pub fn parse_thresholds_json(raw: &str, classes: &[String]) -> Result<ParsedThre
         root = inner;
     }
 
+    const NO_USEFUL: &str = "Validation found no useful confidence threshold. Existing settings were kept.";
     let mut warnings = Vec::new();
-    let is_val_metrics_only = root.get("best_f1_conf").is_some_and(Value::is_number)
-        && !root.contains_key("global")
-        && !root.contains_key("default_conf")
+    let v1 = root.get("schema").and_then(Value::as_str) == Some("folo.thresholds.v1");
+    let (has_global, has_def) = (root.contains_key("global"), root.contains_key("default_conf"));
+    if let Some(bf) = root.get("best_f1_conf").filter(|v| v.is_number())
+        && !has_global
+        && !has_def
         && root.get("per_class").and_then(Value::as_array).is_some_and(|arr| {
             arr.iter().all(|e| {
                 e.as_object().is_some_and(|o| !o.contains_key("best_conf") && !o.contains_key("conf"))
             })
-        });
-    if is_val_metrics_only {
-        let g = req_unit(root.get("best_f1_conf").unwrap(), "best_f1_conf")?;
+        })
+    {
+        let g = req_unit(bf, "best_f1_conf")?;
         if root.get("precision").and_then(Value::as_f64) == Some(0.)
             && root.get("recall").and_then(Value::as_f64) == Some(0.)
         {
-            return Err(
-                "Validation found no useful confidence threshold. Existing settings were kept.".into()
-            );
+            return Err(NO_USEFUL.into());
         }
         warnings.push("No per-class best_conf entries found; applied global best_f1_conf only.".into());
         return Ok(ParsedThresholds { global_conf: Some(g), per_class: BTreeMap::new(), warnings });
     }
 
     if !root.contains_key("per_class")
-        && !root.contains_key("default_conf")
+        && !has_def
         && !root.get("global").is_some_and(|v| v.is_object() || v.is_number())
     {
         let mut per_class = BTreeMap::new();
@@ -335,8 +328,8 @@ pub fn parse_thresholds_json(raw: &str, classes: &[String]) -> Result<ParsedThre
         return Ok(ParsedThresholds { global_conf: None, per_class, warnings });
     }
 
-    if !root.contains_key("default_conf")
-        && root.get("schema").and_then(Value::as_str) != Some("folo.thresholds.v1")
+    if !has_def
+        && !v1
         && root.get("global").is_some_and(Value::is_object)
         && root.get("per_class").is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
         && serde_json::from_value::<ThresholdCalibration>(Value::Object(root.clone()))
@@ -365,12 +358,12 @@ pub fn parse_thresholds_json(raw: &str, classes: &[String]) -> Result<ParsedThre
     // Desktop v1 manual exports use zero-valued measurement fields for CLI compatibility.
     let no_point = root.get("global").and_then(|g| g.get("best_f1")).and_then(Value::as_f64) == Some(0.);
     let manual = no_point
-        && root.get("schema").and_then(Value::as_str) == Some("folo.thresholds.v1")
+        && v1
         && root.get("per_class").and_then(Value::as_array).is_some_and(|rows| {
             rows.iter().all(|r| r["truths"].as_u64() == Some(0) && r["preds"].as_u64() == Some(0))
         });
     if no_point && !manual {
-        return Err("Validation found no useful confidence threshold. Existing settings were kept.".into());
+        return Err(NO_USEFUL.into());
     }
     let mut per_class = BTreeMap::new();
     match root.get("per_class").filter(|v| !v.is_null()) {
@@ -384,7 +377,7 @@ pub fn parse_thresholds_json(raw: &str, classes: &[String]) -> Result<ParsedThre
         None => {}
     }
     if let Some(g) = global_conf
-        && root.get("schema").and_then(Value::as_str) == Some("folo.thresholds.v1")
+        && v1
         && !classes.is_empty()
         && per_class.len() == classes.len()
         && per_class.values().all(|&v| (v - g).abs() <= 1e-6)
@@ -825,33 +818,25 @@ mod tests {
                 ClassThreshold { class: 1, best_conf: 1., best_f1: 0., truths: 10, ..Default::default() },
             ],
         };
-        let (global, overrides) = calibration_to_overrides(&cal, &classes);
-        assert_eq!(overrides, BTreeMap::from([(0, 0.28)]));
-        assert_eq!(effective_conf(global.unwrap(), &overrides, 1), 0.38);
-        let raw = serde_json::to_string(&cal).unwrap();
-        let measured = parse_thresholds_json(&raw, &classes).unwrap();
-        assert_eq!(measured.global_conf, global);
-        assert_eq!(measured.per_class, overrides);
+        let (global, ov) = calibration_to_overrides(&cal, &classes);
+        assert_eq!((&ov, effective_conf(global.unwrap(), &ov, 1)), (&BTreeMap::from([(0, 0.28)]), 0.38));
+        let measured = parse_thresholds_json(&serde_json::to_string(&cal).unwrap(), &classes).unwrap();
+        assert_eq!((measured.global_conf, &measured.per_class), (global, &ov));
         assert!(measured.warnings[0].contains("global threshold"));
         let explicit = BTreeMap::from([(1, 1.)]);
         let manual = export_thresholds_json(0.38, &explicit, &classes).unwrap();
         assert_eq!(parse_thresholds_json(&manual, &classes).unwrap().per_class, explicit);
-        let json = export_calibration_json(&cal, &classes).unwrap();
-        let restored = parse_thresholds_json(&json, &classes).unwrap();
-        assert_eq!((restored.global_conf, restored.per_class), (global, overrides));
+        let restored =
+            parse_thresholds_json(&export_calibration_json(&cal, &classes).unwrap(), &classes).unwrap();
+        assert_eq!((restored.global_conf, restored.per_class), (global, ov));
     }
 
     #[test]
     fn overrides_remapping_round_trip_parsing_and_formatting() {
         let ov = BTreeMap::from([(0, 0.70), (1, 0.02)]);
-        assert_eq!(
-            (effective_conf(0.25, &ov, 0), effective_conf(0.25, &ov, 1), effective_conf(0.25, &ov, 2)),
-            (0.70, 0.02, 0.25)
-        );
-        assert!(
-            thresholds_match(&BTreeMap::new(), 0.05, 0.25, &BTreeMap::new())
-                && !thresholds_match(&BTreeMap::new(), 0.05, 0.25, &ov)
-        );
+        assert_eq!([0, 1, 2].map(|c| effective_conf(0.25, &ov, c)), [0.70, 0.02, 0.25]);
+        let empty = BTreeMap::new();
+        assert!(thresholds_match(&empty, 0.05, 0.25, &empty) && !thresholds_match(&empty, 0.05, 0.25, &ov));
         assert!(thresholds_match(&ov, 0.25, 0.25, &ov) && !thresholds_match(&ov, 0.25, 0.30, &ov));
         let boxes = [
             sbox(0, "circle", 0.50),
@@ -859,25 +844,20 @@ mod tests {
             sbox(1, "square", 0.03),
             sbox(2, "triangle", 0.30),
         ];
-        assert_eq!(
-            filter_detections_with_per_class(&boxes, 0.25, &ov, None)
-                .iter()
-                .map(|b| (b.class, b.score))
-                .collect::<Vec<_>>(),
-            [(0, 0.75), (1, 0.03), (2, 0.30)]
-        );
+        let got: Vec<_> = filter_detections_with_per_class(&boxes, 0.25, &ov, None)
+            .iter()
+            .map(|b| (b.class, b.score))
+            .collect();
+        assert_eq!(got, [(0, 0.75), (1, 0.03), (2, 0.30)]);
 
-        let (from, to) = (
-            vec!["circle".into(), "square".into(), "triangle".into()],
-            vec!["triangle".into(), "circle".into(), "star".into()],
-        );
+        let from = vec!["circle".into(), "square".into(), "triangle".into()];
+        let to = vec!["triangle".into(), "circle".into(), "star".into()];
         let remap = BTreeMap::from([(0, 0.40), (1, 0.60), (2, 0.15)]);
         assert_eq!(map_per_class_to_classes(&remap, &from, &to), BTreeMap::from([(0, 0.15), (1, 0.40)]));
         assert!(map_per_class_to_classes(&remap, &from, &["person".into(), "car".into()]).is_empty());
 
-        let (classes2, ov2) =
-            (vec!["circle".into(), "square".into()], BTreeMap::from([(0, 0.375), (1, 0.62)]));
-        let json = export_thresholds_json(0.30, &ov2, &classes2).unwrap();
+        let ov2 = BTreeMap::from([(0, 0.375), (1, 0.62)]);
+        let json = export_thresholds_json(0.30, &ov2, &from[..2]).unwrap();
         let cal: ThresholdCalibration = serde_json::from_str(&json).expect("valid ThresholdCalibration");
         cal.validate().expect("passes folo_vision validation");
         assert!(
@@ -886,10 +866,9 @@ mod tests {
                 && cal.per_class[0].class == 0
                 && (cal.per_class[0].best_conf - 0.375).abs() < 1e-5
         );
-        let p = parse_thresholds_json(&json, &classes2).expect("round-trip parse");
+        let p = parse_thresholds_json(&json, &from[..2]).expect("round-trip parse");
         assert_eq!((p.global_conf, p.per_class, p.warnings.is_empty()), (Some(0.30), ov2, true));
 
-        let classes = vec!["circle".into(), "square".into(), "triangle".into()];
         for (raw, g, pc, w) in [
             (
                 r#"{"thresholds":{"global":{"best_conf":0.42},"per_class":[{"class":9,"name":"square","best_conf":0.55},{"class":2,"name":"ghost","best_conf":0.3}]}}"#,
@@ -912,23 +891,23 @@ mod tests {
             ),
             (r#"{"default_conf": 0}"#, Some(0.0), BTreeMap::new(), 0),
         ] {
-            let r = parse_thresholds_json(raw, &classes).unwrap();
+            let r = parse_thresholds_json(raw, &from).unwrap();
             assert_eq!((r.global_conf, r.per_class, r.warnings.len()), (g, pc, w));
         }
-        let empty = serde_json::to_string(&ThresholdCalibration::default()).unwrap();
-        let wrapped = format!(r#"{{"thresholds":{empty}}}"#);
+        let empty_cal = serde_json::to_string(&ThresholdCalibration::default()).unwrap();
+        let wrapped = format!(r#"{{"thresholds":{empty_cal}}}"#);
         for bad in [
             "",
             "{bad",
             r#"{"global":{"best_conf":0,"best_f1":0,"precision":0,"recall":0},"macro_f1":0,"per_class":[]}"#,
-            &empty,
+            &empty_cal,
             &wrapped,
             r#"{"0": 1.5}"#,
             r#"{"-1": 0.5}"#,
             r#"{"unknown_cls": 0.5}"#,
             r#"{"per_class":[{"class":0,"best_conf":0.2},{"class":0,"best_conf":0.4}]}"#,
         ] {
-            assert!(parse_thresholds_json(bad, &classes).is_err(), "expected error for {bad}");
+            assert!(parse_thresholds_json(bad, &from).is_err(), "expected error for {bad}");
         }
         for (v, want) in [(0.25, "0.25"), (0.4, "0.40"), (0.375, "0.375"), (0.0025, "0.0025")] {
             assert_eq!(fmt_threshold(v), want);

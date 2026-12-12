@@ -61,13 +61,12 @@ impl FoloApp {
             if !measured {
                 return "Reference · not measured here".to_string();
             }
-            let n = |k: u64, one: &str, many: &str| format!("{} {}", int(k), if k == 1 { one } else { many });
             let what = if probes > 0 && probes == samples {
-                n(probes, "probe", "probes")
+                counted(probes, "probe", "probes")
             } else if probes > 0 {
-                format!("{} · {}", n(samples, "sample", "samples"), n(probes, "probe", "probes"))
+                format!("{} · {}", counted(samples, "sample", "samples"), counted(probes, "probe", "probes"))
             } else {
-                n(samples, "sample", "samples")
+                counted(samples, "sample", "samples")
             };
             if here(device, on) {
                 format!("Measured · {what}")
@@ -228,7 +227,7 @@ impl FoloApp {
                             t.text_tertiary,
                             format!(
                                 "{} measured here (runs, predictions and probes); the rest are FOLO's reference figures, scaled. Estimates use measured rows first.",
-                                match measured_n { 0 => "No rows".into(), 1 => "1 row".into(), n => format!("{n} rows") }
+                                if measured_n == 0 { "No rows".into() } else { plural(measured_n, "row") }
                             ),
                         )
                         .grow(),

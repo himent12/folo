@@ -46,25 +46,22 @@ impl FoloApp {
             ),
             FoloApp::add_label_box,
         );
-        let remove_img_btn = if disabled {
-            ui.dis("label-rm-img", "Remove image", Btn::Secondary, None, "Busy")
-        } else {
-            let (j, i) = (jid.clone(), img_id.clone());
-            ui.btn(
-                "label-rm-img",
-                if confirming_img { "Confirm remove" } else { "Remove image" },
-                if confirming_img { Btn::Danger } else { Btn::Secondary },
-                Some("icons/trash-2.svg"),
-                move |this, _, cx| {
-                    if confirming_img {
-                        this.delete_label_image(&j, &i, cx);
-                    } else {
-                        this.label.confirm_delete_image = Some((j.clone(), i.clone()));
-                        cx.notify();
-                    }
-                },
-            )
-        };
+        let (j_rm, i_rm) = (jid.clone(), img_id.clone());
+        let remove_img_btn = ui.opt(
+            "label-rm-img",
+            if !disabled && confirming_img { "Confirm remove" } else { "Remove image" },
+            if !disabled && confirming_img { Btn::Danger } else { Btn::Secondary },
+            (!disabled).then_some("icons/trash-2.svg"),
+            disabled.then_some("Busy"),
+            move |this, _, cx| {
+                if confirming_img {
+                    this.delete_label_image(&j_rm, &i_rm, cx);
+                } else {
+                    this.label.confirm_delete_image = Some((j_rm.clone(), i_rm.clone()));
+                    cx.notify();
+                }
+            },
+        );
         let rows: Vec<AnyElement> = draft_boxes
             .iter()
             .enumerate()

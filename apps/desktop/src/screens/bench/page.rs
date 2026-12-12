@@ -152,13 +152,14 @@ mod tests {
 
     #[test]
     fn routes_round_trip() {
-        assert_eq!(Route::parse("benchmarks"), Some(Route::Benches));
-        assert_eq!(Route::parse("bench:bn_1"), Some(Route::Bench("bn_1".into())));
-        assert_eq!(
-            Route::parse("bench-entry:bn_1/be_2"),
-            Some(Route::BenchEntry("bn_1".into(), "be_2".into()))
-        );
-        assert_eq!(Route::parse("bench-entry:bn_1"), None);
+        for (raw, want) in [
+            ("benchmarks", Some(Route::Benches)),
+            ("bench:bn_1", Some(Route::Bench("bn_1".into()))),
+            ("bench-entry:bn_1/be_2", Some(Route::BenchEntry("bn_1".into(), "be_2".into()))),
+            ("bench-entry:bn_1", None),
+        ] {
+            assert_eq!(Route::parse(raw), want);
+        }
         assert_eq!(Route::BenchEntry("b".into(), "e".into()).section(), crate::app::Section::Benchmarks);
     }
 
@@ -298,34 +299,24 @@ mod tests {
                 t.bench.entry_images.get(&(bid.into(), eid.clone())).and_then(|x| x.page.ready()).unwrap();
             (p.images[0].image.id.clone(), p.images[1].image.id.clone())
         });
+        let sel = |h: &mut AppHarness| h.read(|t| t.bench.selected_entry_image.clone());
         h.activate_enter(&format!("eimg-open-{first_img}"));
         h.frame();
-        assert_eq!(
-            h.read(|t| t.bench.selected_entry_image.clone()),
-            Some((bid.into(), eid.clone(), first_img))
-        );
+        assert_eq!(sel(&mut h), Some((bid.into(), eid.clone(), first_img)));
         assert!(h.is_focused("eimg-prev"));
         h.activate_enter("eimg-toggle-truth");
         assert!(h.read(|t| t.bench.entry_inspect_hide_truth));
         h.activate_enter("eimg-next");
-        assert_eq!(
-            h.read(|t| t.bench.selected_entry_image.clone()),
-            Some((bid.into(), eid.clone(), second_img.clone()))
-        );
+        assert_eq!(sel(&mut h), Some((bid.into(), eid.clone(), second_img.clone())));
         h.activate_enter("eimg-close");
         h.frame();
-        assert_eq!(h.read(|t| t.bench.selected_entry_image.clone()), None);
+        assert_eq!(sel(&mut h), None);
         assert!(h.is_focused(&format!("eimg-open-{second_img}")));
     }
 
     #[test]
     fn benchmark_error_panels_render_and_trigger_retry() {
-        let err = || ApiError {
-            status: Some(500),
-            code: "internal".into(),
-            message: "Temporary failure".into(),
-            hint: None,
-        };
+        let err = || ApiError { status: Some(500), ..ApiError::new("internal", "Temporary failure") };
         let mut h = AppHarness::open();
         let bid = "bn_3c90";
 
@@ -369,17 +360,16 @@ mod tests {
         assert!(h.read(|t| t.bench.loops.get(bid).and_then(|l| l.ready()).is_some()));
 
         h.nav(Route::BenchEntry(bid.into(), eid.clone()));
+        let key = (bid.to_string(), eid);
         h.notify_frame(|t, _| {
-            t.bench.results.insert((bid.into(), eid.clone()), Load::Failed(err()));
+            t.bench.results.insert(key.clone(), Load::Failed(err()));
         });
         h.activate_enter("bench-result-retry");
-        assert!(
-            h.read(|t| t.bench.results.get(&(bid.into(), eid.clone())).and_then(|l| l.ready()).is_some())
-        );
+        assert!(h.read(|t| t.bench.results.get(&key).and_then(|l| l.ready()).is_some()));
 
         h.notify_frame(|t, _| {
             t.bench.entry_images.insert(
-                (bid.into(), eid.clone()),
+                key.clone(),
                 EntryImages {
                     sort: ImageSort::Worst,
                     page: Load::Failed(err()),
@@ -390,8 +380,6 @@ mod tests {
             );
         });
         h.activate_enter("bench-entry-images-retry");
-        assert!(h.read(|t| {
-            t.bench.entry_images.get(&(bid.into(), eid.clone())).and_then(|x| x.page.ready()).is_some()
-        }));
+        assert!(h.read(|t| t.bench.entry_images.get(&key).and_then(|x| x.page.ready()).is_some()));
     }
 }

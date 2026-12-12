@@ -227,22 +227,24 @@ impl FoloApp {
 
         let dirty_outside = (self.label.editor.is_dirty()
             && self.label.editor.job_id.as_deref() == Some(jid.as_ref()))
-        .then(|| {
-            let dirty_id = self.label.editor.image_id.as_deref()?;
-            (!shown.iter().any(|im| im.id == dirty_id))
-                .then(|| all_images.iter().find(|im| im.id == dirty_id).cloned())
-                .flatten()
-        })
-        .flatten();
+        .then_some(self.label.editor.image_id.as_deref())
+        .flatten()
+        .filter(|id| !shown.iter().any(|im| im.id == *id))
+        .and_then(|id| all_images.iter().find(|im| im.id == id).cloned());
+
+        let defocus =
+            |this: &Self, key: &'static str, to: &'static str, w: &mut Window, cx: &mut Context<Self>| {
+                if this.fh(key, cx).is_focused(w) || this.fh(format!("{key}-disabled"), cx).is_focused(w) {
+                    w.focus(&this.fh(to, cx));
+                }
+            };
 
         if shown.is_empty() && dirty_outside.is_none() {
             let busy = self.label.mutating;
             if pending_n + failed_n > 0 {
                 sync_disabled_focus(self, "label-next-unlabeled", busy, window, cx);
-            } else if self.fh("label-next-unlabeled", cx).is_focused(window)
-                || self.fh("label-next-unlabeled-disabled", cx).is_focused(window)
-            {
-                window.focus(&self.fh("label-imgs-reset", cx));
+            } else {
+                defocus(self, "label-next-unlabeled", "label-imgs-reset", window, cx);
             }
             let mut ui = self.kit(window, cx);
             let jr = jid.clone();
@@ -326,10 +328,8 @@ impl FoloApp {
             if self.fh("label-skip", cx).is_focused(window) {
                 window.focus(&self.fh("label-stage", cx));
             }
-        } else if self.fh("label-unreview", cx).is_focused(window)
-            || self.fh("label-unreview-disabled", cx).is_focused(window)
-        {
-            window.focus(&self.fh("label-stage", cx));
+        } else {
+            defocus(self, "label-unreview", "label-stage", window, cx);
         }
         let prev_labeled = previous_labeled_frame(&all_images, &active.id);
         let (undo_dis, redo_dis, dup_dis, copy_prev_dis, discard_dis, save_dis) = (
@@ -382,41 +382,75 @@ impl FoloApp {
                 let (j, i) = (jid.clone(), iid.clone());
                 ui.opt_tip(k, l, kind, ic, off, hint, move |this, _, cx| f(this, &j, &i, cx))
             };
-            let undo_off = undo_dis.then(|| locked_why("Nothing to undo (Ctrl+Z)"));
-            let redo_off = redo_dis.then(|| locked_why("Nothing to redo (Ctrl+Shift+Z)"));
+            let mut img_sec =
+                |k: &str,
+                 l: &'static str,
+                 ic: super::Opt,
+                 off: super::Opt,
+                 hint: (SharedString, super::Opt),
+                 f: ImgFn| { img_opt(k, l, Btn::Secondary, ic, off, hint, f) };
+            let [undo_btn, redo_btn] = [
+                (
+                    "label-undo",
+                    "Undo",
+                    undo_dis.then(|| locked_why("Nothing to undo (Ctrl+Z)")),
+                    undo_depth,
+                    "Ctrl Z",
+                    FoloApp::undo_label_edit as ImgFn,
+                ),
+                (
+                    "label-redo",
+                    "Redo",
+                    redo_dis.then(|| locked_why("Nothing to redo (Ctrl+Shift+Z)")),
+                    redo_depth,
+                    "Ctrl Shift Z",
+                    FoloApp::redo_label_edit as ImgFn,
+                ),
+            ]
+            .map(|(k, l, off, n, kbd, f)| {
+                img_sec(k, l, None, off, (format!("{l} ({n} available)").into(), Some(kbd)), f)
+            });
+            let ic = |p: &'static str| (!compact).then_some(p);
             let disc_off = discard_dis.then_some(if busy { "Saving…" } else { "No unsaved edits" });
             let save_off =
                 save_dis.then(|| if !dirty { "No unsaved edits (Ctrl+S)" } else { locked_why("Saving…") });
             let dup_off = dup_dis.then(|| locked_busy_why("Select a box to duplicate (Ctrl+D)"));
             let prev_off =
                 copy_prev_dis.then(|| locked_busy_why("No earlier labeled image with boxes to copy (P)"));
-            let undo_btn = img_opt(
-                "label-undo",
-                "Undo",
-                Btn::Secondary,
-                None,
-                undo_off,
-                (format!("Undo ({undo_depth} available)").into(), Some("Ctrl Z")),
-                FoloApp::undo_label_edit,
-            );
-            let redo_btn = img_opt(
-                "label-redo",
-                "Redo",
-                Btn::Secondary,
-                None,
-                redo_off,
-                (format!("Redo ({redo_depth} available)").into(), Some("Ctrl Shift Z")),
-                FoloApp::redo_label_edit,
-            );
-            let discard_btn = img_opt(
+            let discard_btn = img_sec(
                 "label-discard",
                 "Discard",
-                Btn::Secondary,
-                (!compact).then_some("icons/x.svg"),
+                ic("icons/x.svg"),
                 disc_off,
                 ("Revert unsaved edits (undoable with Ctrl+Z)".into(), None),
                 FoloApp::discard_label_edits,
             );
+            let dup_box_btn = img_sec(
+                "label-dup-box",
+                "Duplicate",
+                ic("icons/copy.svg"),
+                dup_off,
+                ("Duplicate selected box with edge-aware offset".into(), Some("Ctrl D")),
+                FoloApp::duplicate_selected_label_box,
+            );
+            let copy_prev_btn = img_sec(
+                "label-copy-prev",
+                "Copy prev",
+                ic("icons/layers.svg"),
+                prev_off,
+                (format!("Copy boxes from {prev_file} (scales if dimensions differ)").into(), Some("P")),
+                FoloApp::copy_prev_frame_label_boxes,
+            );
+            let unreview_btn = reviewed.then(|| {
+                img_sec(
+                    "label-unreview",
+                    "Mark not reviewed",
+                    None,
+                    unreview_off,
+                    ("Return this image to the review queue without changing boxes".into(), None),
+                    FoloApp::mark_label_not_reviewed,
+                )
+            });
             let save_btn = img_opt(
                 "label-save",
                 if save_dis && busy { "Saving…" } else { "Save" },
@@ -426,24 +460,6 @@ impl FoloApp {
                 ("Save box edits and stay on this image".into(), Some("Ctrl S")),
                 |this, j, i, cx| this.save_label_edits(j, i, false, cx),
             );
-            let dup_box_btn = img_opt(
-                "label-dup-box",
-                "Duplicate",
-                Btn::Secondary,
-                (!compact).then_some("icons/copy.svg"),
-                dup_off,
-                ("Duplicate selected box with edge-aware offset".into(), Some("Ctrl D")),
-                FoloApp::duplicate_selected_label_box,
-            );
-            let copy_prev_btn = img_opt(
-                "label-copy-prev",
-                "Copy prev",
-                Btn::Secondary,
-                (!compact).then_some("icons/layers.svg"),
-                prev_off,
-                (format!("Copy boxes from {prev_file} (scales if dimensions differ)").into(), Some("P")),
-                FoloApp::copy_prev_frame_label_boxes,
-            );
             let approve_tip = if dirty {
                 "Save edits, mark reviewed, and open next image"
             } else if reviewed {
@@ -451,17 +467,6 @@ impl FoloApp {
             } else {
                 "Mark reviewed and open next image"
             };
-            let unreview_btn = reviewed.then(|| {
-                img_opt(
-                    "label-unreview",
-                    "Mark not reviewed",
-                    Btn::Secondary,
-                    None,
-                    unreview_off,
-                    ("Return this image to the review queue without changing boxes".into(), None),
-                    FoloApp::mark_label_not_reviewed,
-                )
-            });
             let approve_btn = img_opt(
                 "label-approve",
                 approve_label,
@@ -523,25 +528,16 @@ impl FoloApp {
                     cx.notify();
                 })
             });
-            let del_box_btn = match (sel_box, locked || busy) {
-                (Some(_), false) => {
-                    let (j, i) = (jid.clone(), iid.clone());
-                    ui.btn(
-                        "label-del-box",
-                        "Delete box",
-                        Btn::Danger,
-                        (!compact).then_some("icons/trash-2.svg"),
-                        move |this, _, cx| this.delete_selected_label_box(&j, &i, cx),
-                    )
-                }
-                _ => ui.dis(
-                    "label-del-box",
-                    "Delete box",
-                    Btn::Secondary,
-                    (!compact).then_some("icons/trash-2.svg"),
-                    locked_busy_why("Select a box on the image or list to delete it"),
-                ),
-            };
+            let del_off = dup_dis.then(|| locked_busy_why("Select a box on the image or list to delete it"));
+            let (j_del, i_del) = (jid.clone(), iid.clone());
+            let del_box_btn = ui.opt(
+                "label-del-box",
+                "Delete box",
+                if del_off.is_some() { Btn::Secondary } else { Btn::Danger },
+                (!compact).then_some("icons/trash-2.svg"),
+                del_off,
+                move |this, _, cx| this.delete_selected_label_box(&j_del, &i_del, cx),
+            );
             let (st_label, st_tone) = super::filmstrip::review_status(&active);
             vstack(8.)
                 .pad_xy(12., 8.)

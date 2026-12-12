@@ -117,21 +117,19 @@ impl FoloApp {
                 format!("Label {}", counted(to_label, "image", "images")).into()
             };
             let mut ui = self.kit(window, cx);
-            let start_btn = match why_disabled {
-                Some(why) => {
-                    ui.dis("label-start", start_label, Btn::Primary, Some("icons/sparkles.svg"), why)
-                }
-                None => {
-                    let jid = job.id.clone();
-                    ui.btn(
-                        "label-start",
-                        start_label,
-                        if scope == LabelScope::All { Btn::Secondary } else { Btn::Primary },
-                        Some("icons/sparkles.svg"),
-                        move |this, _, cx| this.start_label_run(&jid, scope, cx),
-                    )
-                }
-            };
+            let jid = job.id.clone();
+            let start_btn = ui.opt(
+                "label-start",
+                start_label,
+                if why_disabled.is_none() && scope == LabelScope::All {
+                    Btn::Secondary
+                } else {
+                    Btn::Primary
+                },
+                Some("icons/sparkles.svg"),
+                why_disabled,
+                move |this, _, cx| this.start_label_run(&jid, scope, cx),
+            );
             let mut run_col = vstack(10.).p(px(14.));
             if let Some(run) = &job.run
                 && run.outcome == Some(LabelOutcome::Failed)
@@ -290,11 +288,10 @@ impl FoloApp {
     }
 
     fn label_logs_card(&self, t: &Theme, job_id: &str) -> AnyElement {
+        let empty = |msg| div().p(px(12.)).child(xs(t.text_tertiary, msg)).into_any_element();
         let body: AnyElement = match self.label.logs.get(job_id).and_then(|l| l.ready()) {
-            None => div().p(px(12.)).child(xs(t.text_tertiary, "Loading logs…")).into_any_element(),
-            Some(list) if list.is_empty() => {
-                div().p(px(12.)).child(xs(t.text_tertiary, "No log entries yet.")).into_any_element()
-            }
+            None => empty("Loading logs…"),
+            Some(list) if list.is_empty() => empty("No log entries yet."),
             Some(list) => vstack(4.)
                 .id("label-logs-scroll")
                 .max_h(px(160.))

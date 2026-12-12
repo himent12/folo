@@ -74,7 +74,7 @@ impl FoloApp {
         let t = theme(cx);
         self.ensure_dataset_card(d, cx);
         let metas = self.card_images(&d.id, 4);
-        let tiles: Vec<AnyElement> = (0..4)
+        let mut row1: Vec<AnyElement> = (0..4)
             .map(|i| match metas.get(i) {
                 Some(m) => {
                     let tile = self.tile(&d.id, m, true, false, crate::viz::Fit::Cover, false, cx);
@@ -83,9 +83,7 @@ impl FoloApp {
                 None => div().flex_1().h_full().bg(t.bg_raised).into_any_element(),
             })
             .collect();
-        let mut it = tiles.into_iter();
-        let row1: Vec<AnyElement> = it.by_ref().take(2).collect();
-        let row2: Vec<AnyElement> = it.collect();
+        let row2 = row1.split_off(2);
         let id = d.id.clone();
         let key = format!("ds-card-{}", d.id);
         let view = self.effective_dataset(d).clone();

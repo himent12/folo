@@ -144,9 +144,8 @@ fn fmt_signed(delta: f32, d: usize) -> String {
     if !delta.is_finite() {
         return String::new();
     }
-    let eps = if d == 2 { 0.005 } else { 0.0005 };
-    if delta.abs() < eps {
-        if d == 2 { "0.00".into() } else { "0.000".into() }
+    if delta.abs() < if d == 2 { 0.005 } else { 0.0005 } {
+        format!("{:.d$}", 0.0)
     } else if delta > 0.0 {
         format!("+{delta:.d$}")
     } else {
@@ -202,23 +201,17 @@ fn compare_header(lead: &[&str], models: &[&Model], delta_sfx: &str) -> Vec<Stri
 }
 
 fn slug_part(raw: &str, max_chars: usize) -> String {
-    let (mut slug, mut prev_dash) = (String::new(), false);
-    for ch in raw.chars().map(|c| c.to_ascii_lowercase()) {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch);
-            prev_dash = false;
-        } else if !prev_dash && !slug.is_empty() {
-            slug.push('-');
-            prev_dash = true;
-        }
-        if slug.len() >= max_chars {
-            break;
-        }
-    }
-    while slug.ends_with('-') {
-        slug.pop();
-    }
-    if slug.is_empty() { "model".into() } else { slug }
+    let s: String = raw
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+        .chars()
+        .take(max_chars)
+        .collect();
+    let s = s.trim_end_matches('-');
+    if s.is_empty() { "model".into() } else { s.into() }
 }
 
 /// Suggested filename for a model comparison export (`<m0>-vs-<m1>-compare.<ext>`).

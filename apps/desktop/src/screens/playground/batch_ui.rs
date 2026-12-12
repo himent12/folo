@@ -74,34 +74,22 @@ impl FoloApp {
         let has_summary = self.play_batch.is_active() && filtered_n > 0;
         let compare_on = self.play_compare_on();
         let (_, json_lbl, csv_lbl) = batch_action_labels(compare_on, false);
-        let (summary_lbl, json_tip, csv_tip, dis_tip, tag) = if compare_on {
-            (
-                "Summary CSV (A)",
-                "Save completed Model A batch detections as JSON",
-                "Save completed Model A batch detections as CSV",
-                "Run Model A on at least one batch image first",
-                "Model A ",
-            )
+        let (summary_lbl, tag, dis_tip) = if compare_on {
+            ("Summary CSV (A)", "Model A ", "Run Model A on at least one batch image first")
         } else {
-            (
-                "Summary CSV",
-                "Save completed batch detections as JSON",
-                "Save completed batch detections as CSV",
-                "Run at least one batch image first",
-                "",
-            )
+            ("Summary CSV", "", "Run at least one batch image first")
         };
-        let summary_tip = if self.play_batch.qa_filter == BatchQaFilter::All {
-            format!(
-                "Save per-image {tag}batch summary CSV ({})",
-                counted(filtered_n as u64, "image", "images")
-            )
-        } else {
-            format!(
-                "Save filtered per-image {tag}batch summary CSV ({} matching QA filter)",
-                counted(filtered_n as u64, "image", "images")
-            )
-        };
+        let (json_tip, csv_tip) = (
+            format!("Save completed {tag}batch detections as JSON"),
+            format!("Save completed {tag}batch detections as CSV"),
+        );
+        let filtered_qa = self.play_batch.qa_filter != BatchQaFilter::All;
+        let summary_tip = format!(
+            "Save {}per-image {tag}batch summary CSV ({}{})",
+            if filtered_qa { "filtered " } else { "" },
+            counted(filtered_n as u64, "image", "images"),
+            if filtered_qa { " matching QA filter" } else { "" },
+        );
         for (key, enabled) in [
             ("play-export-batch-json", has_batch),
             ("play-export-batch-csv", has_batch),

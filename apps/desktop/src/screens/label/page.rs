@@ -114,33 +114,29 @@ impl FoloApp {
             export_why,
             move |this, w, cx| this.open_export_label_dataset(&job_for_export, w, cx),
         );
-        let del_btn = if job.status.is_active() {
-            ui.dis(
-                "label-del-job",
+        let (del_lbl, del_kind, del_ic, del_off) = if job.status.is_active() {
+            (
                 "Delete",
                 Btn::Secondary,
                 Some("icons/trash-2.svg"),
-                "Stop the active agent run before deleting this job",
+                Some("Stop the active agent run before deleting this job"),
             )
         } else if busy_del {
-            ui.dis("label-del-job", "Deleting…", Btn::Danger, None, "Deleting job")
+            ("Deleting…", Btn::Danger, None, Some("Deleting job"))
+        } else if confirming_del {
+            ("Confirm delete", Btn::Danger, Some("icons/trash-2.svg"), None)
         } else {
-            let jid = job.id.clone();
-            ui.btn(
-                "label-del-job",
-                if confirming_del { "Confirm delete" } else { "Delete" },
-                if confirming_del { Btn::Danger } else { Btn::Secondary },
-                Some("icons/trash-2.svg"),
-                move |this, _, cx| {
-                    if confirming_del {
-                        this.delete_label_job(&jid, cx);
-                    } else {
-                        this.label.confirm_delete_job = Some(jid.clone());
-                        cx.notify();
-                    }
-                },
-            )
+            ("Delete", Btn::Secondary, Some("icons/trash-2.svg"), None)
         };
+        let jid_del = job.id.clone();
+        let del_btn = ui.opt("label-del-job", del_lbl, del_kind, del_ic, del_off, move |this, _, cx| {
+            if confirming_del {
+                this.delete_label_job(&jid_del, cx);
+            } else {
+                this.label.confirm_delete_job = Some(jid_del.clone());
+                cx.notify();
+            }
+        });
         let subtitle = hwrap(8.).child(sm(t.text_secondary, facts.join(" · "))).children(made_link);
         let mut actions = Vec::new();
         if stacked {
