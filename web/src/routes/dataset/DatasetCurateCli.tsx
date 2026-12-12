@@ -223,7 +223,10 @@ export function RemoveDialog(props: { open?: boolean; dataset: Pick<Dataset, 'id
     } catch (e) {
       if (hub.epoch !== epoch || connecting.peek()) return;
       if (mounted && open.peek()) status.error(e, 'Could not remove the dataset');
-      else toast.error(e, 'Could not remove the dataset');
+      else {
+        // page-level: the dialog is closed or unmounted, so only the page toaster is visible.
+        toast.error(e, 'Could not remove the dataset');
+      }
     } finally { deleting.set(false); }
   }
 

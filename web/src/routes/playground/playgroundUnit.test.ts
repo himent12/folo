@@ -366,11 +366,11 @@ describe('media helpers, container probing, and batch QA/export helpers', () => 
     const doneInput = { ...idleInput, items: [doneItem('b1', 'frame-01.png', [makeBox(0, 'circle', 0.88, 1, 2, 30, 40)])] };
     vi.useFakeTimers();
     try {
-      expect([exportBatchJson(doneInput), toast.items[0]?.title]).toEqual([true, 'Batch JSON exported']);
-      expect([exportBatchCsv(doneInput), toast.items.length, toast.items[0]?.title]).toEqual([true, 1, 'Batch CSV exported']);
+      expect([exportBatchJson(doneInput), toast.items.length, toast.items[0]?.key, toast.items[0]?.title]).toEqual([true, 1, 'playground-export', 'Batch JSON exported']);
+      expect([exportBatchCsv(doneInput), toast.items.length, toast.items[0]?.key, toast.items[0]?.title]).toEqual([true, 1, 'playground-export', 'Batch CSV exported']);
       dl.createUrl.mockImplementationOnce(() => { throw new Error('Blocked'); });
-      expect([exportBatchCsv(doneInput), toast.items[0]?.tone, toast.items[0]?.title]).toEqual([false, 'error', 'Download failed']);
-      expect([exportBatchCsv(doneInput), toast.items[0]?.tone, toast.items[0]?.title]).toEqual([true, 'success', 'Batch CSV exported']);
+      expect([exportBatchCsv(doneInput), toast.items.length, toast.items[0]?.key, toast.items[0]?.tone, toast.items[0]?.title]).toEqual([false, 1, 'playground-export', 'error', 'Download failed']);
+      expect([exportBatchCsv(doneInput), toast.items.length, toast.items[0]?.key, toast.items[0]?.tone, toast.items[0]?.title]).toEqual([true, 1, 'playground-export', 'success', 'Batch CSV exported']);
       vi.advanceTimersByTime(1000);
       expect([dl.createUrl.mock.calls.length, dl.clickSpy.mock.calls.length, dl.revokeUrl.mock.calls.length]).toEqual([4, 3, 3]);
     } finally { vi.useRealTimers(); }

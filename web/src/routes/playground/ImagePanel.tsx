@@ -60,7 +60,7 @@ function DropZone(props: {
         <Viewfinder
           dragging={p.dragging}
           title={touch() ? 'Choose an image to detect objects' : p.dragging ? 'Release to detect' : 'Drop an image to detect objects'}
-          description={() => touch() ? <>{FORMATS} (other images are converted), from your photos, camera or files.</> : <>{FORMATS} (other images are converted). You can also paste from the clipboard with <span class="nowrap"><Kbd keys="Mod+V" />.</span></>}
+          description={() => <>{touch() ? <>{FORMATS} (other images are converted), from your photos, camera or files.</> : <>{FORMATS} (other images are converted). You can also paste from the clipboard with <span class="nowrap"><Kbd keys="Mod+V" />.</span></>}</>}
           actions={() => (
             <div class="sources">
               <Button size="lg" variant="primary" icon={Upload} onclick={p.onbrowse}>{touch() ? 'Choose an image' : 'Browse files'}</Button>
@@ -279,12 +279,16 @@ export default function ImagePanel(props: ImagePanelProps) {
                 <ErrorState
                   error={props.error} title="Prediction failed" retry={() => retryTick.set((t) => t + 1)} compact
                   hint={!props.oom ? undefined : props.browserOff ? (props.smaller ? 'Use a smaller model.' : undefined) : props.smaller ? 'Run it in this browser, or use a smaller model.' : 'Run it in this browser instead.'}
-                  actions={() => props.oom && !props.browserOff ? (
+                  actions={() => (
                     <>
-                      <Button size="sm" variant="primary" onclick={() => runOn.set(props.localBackend)}>Run in this browser</Button>
-                      {props.smaller ? <Button size="sm" title={`${props.smaller?.name} is ${props.smaller?.arch}: a smaller model of the same classes`} onclick={() => props.smaller && props.chooseModel(props.smaller.id)}>Use {props.smaller?.name}</Button> : null}
+                      {props.oom && !props.browserOff ? (
+                        <>
+                          <Button size="sm" variant="primary" onclick={() => runOn.set(props.localBackend)}>Run in this browser</Button>
+                          {props.smaller ? <Button size="sm" title={`${props.smaller?.name} is ${props.smaller?.arch}: a smaller model of the same classes`} onclick={() => props.smaller && props.chooseModel(props.smaller.id)}>Use {props.smaller?.name}</Button> : null}
+                        </>
+                      ) : null}
                     </>
-                  ) : null}
+                  )}
                 />
               )}
             </div>
