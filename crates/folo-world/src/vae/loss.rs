@@ -4,7 +4,8 @@
 use folo_core::{DType, Device, Tensor, with_autocast};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, WorldError};
+use crate::error::{Result, WorldError, check_finite_nonneg_f32, check_finite_pos_f32};
+use crate::model::match_dtype;
 
 /// Maximum PSNR reported in dB when MSE approaches zero.
 const MAX_VAE_PSNR_DB: f32 = 100.0;
@@ -69,33 +70,19 @@ impl VaeLossConfig {
 
     /// Validate every loss weight and smoothing epsilon.
     pub fn validate(&self) -> Result<()> {
-        for (name, w) in [
-            ("l1_weight", self.l1_weight),
-            ("mse_weight", self.mse_weight),
-            ("grad_weight", self.grad_weight),
-            ("ssim_weight", self.ssim_weight),
-            ("laplacian_weight", self.laplacian_weight),
-            ("kl_weight", self.kl_weight),
-        ] {
-            if !w.is_finite() || w < 0.0 {
-                return Err(WorldError::Invalid(format!(
-                    "VaeLossConfig::{name} must be finite and >= 0.0, got {w}"
-                )));
-            }
+        let weights = [
+            ("VaeLossConfig::l1_weight", self.l1_weight),
+            ("VaeLossConfig::mse_weight", self.mse_weight),
+            ("VaeLossConfig::grad_weight", self.grad_weight),
+            ("VaeLossConfig::ssim_weight", self.ssim_weight),
+            ("VaeLossConfig::laplacian_weight", self.laplacian_weight),
+            ("VaeLossConfig::kl_weight", self.kl_weight),
+        ];
+        for (name, w) in weights {
+            check_finite_nonneg_f32(w, name)?;
         }
-        if !self.charbonnier_eps.is_finite() || self.charbonnier_eps <= 0.0 {
-            return Err(WorldError::Invalid(format!(
-                "VaeLossConfig::charbonnier_eps must be finite and > 0.0, got {}",
-                self.charbonnier_eps
-            )));
-        }
-        if self.l1_weight == 0.0
-            && self.mse_weight == 0.0
-            && self.grad_weight == 0.0
-            && self.ssim_weight == 0.0
-            && self.laplacian_weight == 0.0
-            && self.kl_weight == 0.0
-        {
+        check_finite_pos_f32(self.charbonnier_eps, "VaeLossConfig::charbonnier_eps")?;
+        if weights.iter().all(|&(_, w)| w == 0.0) {
             return Err(WorldError::Invalid("VaeLossConfig: at least one loss weight must be > 0.0".into()));
         }
         Ok(())
@@ -157,38 +144,23 @@ impl VaeLoss {
         }
 
         with_autocast(false, || -> Result<Self> {
-            let recon_f32 = to_f32(recon)?;
-            let target_f32 = to_f32(target)?;
-            let mu_f32 = to_f32(mu)?;
-            let logvar_f32 = to_f32(logvar)?;
+            let recon_f32 = match_dtype(recon, DType::F32)?;
+            let target_f32 = match_dtype(target, DType::F32)?;
+            let mu_f32 = match_dtype(mu, DType::F32)?;
+            let logvar_f32 = match_dtype(logvar, DType::F32)?;
             let eps = cfg.charbonnier_eps;
             let eps_sq = eps * eps;
 
             let diff = recon_f32.sub(&target_f32)?;
             let sq = diff.square()?;
             let mse_t = sq.mean_all()?;
-            let l1_t = sq.add_scalar(eps_sq)?.sqrt()?.sub_scalar(eps)?.mean_all()?;
+            let l1_t = charbonnier_mean_from_sq(&sq, eps, eps_sq)?;
 
             let grad_t = if cfg.grad_weight > 0.0 && h >= 2 && w >= 2 {
-                let pred_dx = recon_f32.narrow(3, 1, w - 1)?.sub(&recon_f32.narrow(3, 0, w - 1)?)?;
-                let tgt_dx = target_f32.narrow(3, 1, w - 1)?.sub(&target_f32.narrow(3, 0, w - 1)?)?;
-                let pred_dy = recon_f32.narrow(2, 1, h - 1)?.sub(&recon_f32.narrow(2, 0, h - 1)?)?;
-                let tgt_dy = target_f32.narrow(2, 1, h - 1)?.sub(&target_f32.narrow(2, 0, h - 1)?)?;
-
-                let dx_l = pred_dx
-                    .sub(&tgt_dx)?
-                    .square()?
-                    .add_scalar(eps_sq)?
-                    .sqrt()?
-                    .sub_scalar(eps)?
-                    .mean_all()?;
-                let dy_l = pred_dy
-                    .sub(&tgt_dy)?
-                    .square()?
-                    .add_scalar(eps_sq)?
-                    .sqrt()?
-                    .sub_scalar(eps)?
-                    .mean_all()?;
+                let dx_d = diff.narrow(3, 1, w - 1)?.sub(&diff.narrow(3, 0, w - 1)?)?;
+                let dy_d = diff.narrow(2, 1, h - 1)?.sub(&diff.narrow(2, 0, h - 1)?)?;
+                let dx_l = charbonnier_mean(&dx_d, eps, eps_sq)?;
+                let dy_l = charbonnier_mean(&dy_d, eps, eps_sq)?;
                 Some(dx_l.add(&dy_l)?.mul_scalar(0.5)?)
             } else {
                 None
@@ -209,9 +181,8 @@ impl VaeLoss {
                     .narrow(2, 2, h - 2)?
                     .sub(&diff.narrow(2, 1, h - 2)?.mul_scalar(2.0)?)?
                     .add(&diff.narrow(2, 0, h - 2)?)?;
-
-                let d2x_l = d2x.square()?.add_scalar(eps_sq)?.sqrt()?.sub_scalar(eps)?.mean_all()?;
-                let d2y_l = d2y.square()?.add_scalar(eps_sq)?.sqrt()?.sub_scalar(eps)?.mean_all()?;
+                let d2x_l = charbonnier_mean(&d2x, eps, eps_sq)?;
+                let d2y_l = charbonnier_mean(&d2y, eps, eps_sq)?;
                 Some(d2x_l.add(&d2y_l)?.mul_scalar(0.5)?)
             } else {
                 None
@@ -241,14 +212,12 @@ impl VaeLoss {
             };
             add_term(&l1_t, cfg.l1_weight)?;
             add_term(&mse_t, cfg.mse_weight)?;
-            if let Some(ref gt) = grad_t {
-                add_term(gt, cfg.grad_weight)?;
-            }
-            if let Some(ref st) = ssim_t {
-                add_term(st, cfg.ssim_weight)?;
-            }
-            if let Some(ref lt) = laplacian_t {
-                add_term(lt, cfg.laplacian_weight)?;
+            for (opt_t, w) in
+                [(&grad_t, cfg.grad_weight), (&ssim_t, cfg.ssim_weight), (&laplacian_t, cfg.laplacian_weight)]
+            {
+                if let Some(t) = opt_t {
+                    add_term(t, w)?;
+                }
             }
             add_term(&kl_t, cfg.kl_weight)?;
 
@@ -257,31 +226,22 @@ impl VaeLoss {
 
             // Single packed GPU->CPU readback for all scalar breakdown values (avoids extra syncs).
             let mut packed = Vec::with_capacity(7);
-            packed.push(l1_t.detach().reshape([1])?);
-            packed.push(mse_t.detach().reshape([1])?);
-            packed.push(kl_t.detach().reshape([1])?);
-            packed.push(total.detach().reshape([1])?);
-            let grad_idx = if let Some(ref gt) = grad_t {
-                let idx = packed.len();
-                packed.push(gt.detach().reshape([1])?);
-                Some(idx)
-            } else {
-                None
+            for t in [&l1_t, &mse_t, &kl_t, &total] {
+                packed.push(t.detach().reshape([1])?);
+            }
+            let mut push_opt = |opt_t: &Option<Tensor>| -> Result<Option<usize>> {
+                match opt_t {
+                    Some(t) => {
+                        let idx = packed.len();
+                        packed.push(t.detach().reshape([1])?);
+                        Ok(Some(idx))
+                    }
+                    None => Ok(None),
+                }
             };
-            let ssim_idx = if let Some(ref st) = ssim_t {
-                let idx = packed.len();
-                packed.push(st.detach().reshape([1])?);
-                Some(idx)
-            } else {
-                None
-            };
-            let lap_idx = if let Some(ref lt) = laplacian_t {
-                let idx = packed.len();
-                packed.push(lt.detach().reshape([1])?);
-                Some(idx)
-            } else {
-                None
-            };
+            let grad_idx = push_opt(&grad_t)?;
+            let ssim_idx = push_opt(&ssim_t)?;
+            let lap_idx = push_opt(&laplacian_t)?;
             let vals = Tensor::cat(&packed, 0)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
             let (l1, mse, kl, total_value) = (vals[0], vals[1], vals[2], vals[3]);
             let grad = grad_idx.map_or(0.0, |i| vals[i]);
@@ -291,6 +251,14 @@ impl VaeLoss {
             Ok(Self { total, l1, mse, grad, ssim_loss, laplacian, kl, total_value, psnr })
         })
     }
+}
+
+fn charbonnier_mean_from_sq(sq: &Tensor, eps: f32, eps_sq: f32) -> Result<Tensor> {
+    Ok(sq.add_scalar(eps_sq)?.sqrt()?.sub_scalar(eps)?.mean_all()?)
+}
+
+fn charbonnier_mean(diff: &Tensor, eps: f32, eps_sq: f32) -> Result<Tensor> {
+    charbonnier_mean_from_sq(&diff.square()?, eps, eps_sq)
 }
 
 /// Clamp finite negative rounding noise to `0.0` while preserving `NaN` (since `maximum_scalar`
@@ -362,8 +330,4 @@ pub(crate) fn mse_to_psnr(mse: f32) -> f32 {
         return f32::NAN;
     }
     if mse <= 1e-10 { MAX_VAE_PSNR_DB } else { (-10.0 * mse.log10()).min(MAX_VAE_PSNR_DB) }
-}
-
-fn to_f32(t: &Tensor) -> Result<Tensor> {
-    if t.dtype() == DType::F32 { Ok(t.clone()) } else { Ok(t.to_dtype(DType::F32)?) }
 }

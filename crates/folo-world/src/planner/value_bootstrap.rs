@@ -3,54 +3,43 @@
 
 use folo_core::{Device, Tensor, no_grad};
 
-use crate::error::{Result, WorldError};
+use crate::codec::tensor_to_cpu_f32;
+use crate::error::{Result, WorldError, check_finite_nonneg_f32, check_half_open_f32, check_pos_usize};
 use crate::model::WorldValueHead;
 
 use super::PlannerConfig;
-use super::scoring::{BranchScoreContext, BranchScorer, StepScore, checked_f64_to_f32};
+use super::scoring::{
+    BranchScoreContext, BranchScorer, StepScore, checked_f64_to_f32, narrow_batch, slice_f32_to_f64,
+};
 
 enum InnerScorer<'a> {
     Owned(Box<dyn BranchScorer + 'a>),
     Borrowed(&'a mut (dyn BranchScorer + 'a)),
 }
 
-impl InnerScorer<'_> {
-    fn validate_for_rollout(
-        &self,
-        latent_channels: usize,
-        context_len: usize,
-        device: Device,
-        config: &PlannerConfig,
-    ) -> Result<()> {
+impl<'a> InnerScorer<'a> {
+    fn as_ref(&self) -> &(dyn BranchScorer + 'a) {
         match self {
-            Self::Owned(s) => s.validate_for_rollout(latent_channels, context_len, device, config),
-            Self::Borrowed(s) => s.validate_for_rollout(latent_channels, context_len, device, config),
+            Self::Owned(s) => s.as_ref(),
+            Self::Borrowed(s) => *s,
         }
     }
 
-    fn score_step(&mut self, ctx: &BranchScoreContext<'_>) -> Result<(Vec<f32>, Vec<f32>)> {
+    fn as_mut(&mut self) -> &mut (dyn BranchScorer + 'a) {
         match self {
-            Self::Owned(s) => s.score_step(ctx),
-            Self::Borrowed(s) => s.score_step(ctx),
+            Self::Owned(s) => s.as_mut(),
+            Self::Borrowed(s) => *s,
         }
     }
+}
 
-    fn score_step_f64(
-        &mut self,
-        ctx: &BranchScoreContext<'_>,
-        model_done_probs_f64: &[f64],
-        model_alive_probs_f64: &[f64],
-        post_context: Option<&Tensor>,
-    ) -> Result<StepScore> {
-        match self {
-            Self::Owned(s) => {
-                s.score_step_f64(ctx, model_done_probs_f64, model_alive_probs_f64, post_context)
-            }
-            Self::Borrowed(s) => {
-                s.score_step_f64(ctx, model_done_probs_f64, model_alive_probs_f64, post_context)
-            }
-        }
-    }
+fn checked_terminal_steps(config: &PlannerConfig) -> Result<usize> {
+    config.horizon.checked_mul(config.action_repeat).ok_or_else(|| {
+        WorldError::Invalid(format!(
+            "ValueBootstrappedScorer: horizon ({}) * action_repeat ({}) overflows usize",
+            config.horizon, config.action_repeat
+        ))
+    })
 }
 
 /// `wasm32`-clean [`BranchScorer`] that bootstraps imagined rollout returns at the terminal
@@ -87,16 +76,8 @@ impl<'a> ValueBootstrappedScorer<'a> {
     /// and `value_head` for terminal bootstrapping at `terminal_horizon_steps` (`config.horizon *
     /// config.action_repeat`), with default `value_weight = 1.0` and `survival_weighting = true`.
     pub fn new(value_head: &'a WorldValueHead, terminal_horizon_steps: usize, discount: f32) -> Result<Self> {
-        if terminal_horizon_steps == 0 {
-            return Err(WorldError::Invalid(
-                "ValueBootstrappedScorer: terminal_horizon_steps must be >= 1".into(),
-            ));
-        }
-        if !discount.is_finite() || discount <= 0.0 || discount > 1.0 {
-            return Err(WorldError::Invalid(format!(
-                "ValueBootstrappedScorer: discount must be finite and in (0.0, 1.0], got {discount}"
-            )));
-        }
+        check_pos_usize(terminal_horizon_steps, "ValueBootstrappedScorer: terminal_horizon_steps")?;
+        check_half_open_f32(discount, 1.0, "ValueBootstrappedScorer: discount")?;
         Ok(Self {
             value_head,
             inner: None,
@@ -110,13 +91,7 @@ impl<'a> ValueBootstrappedScorer<'a> {
     /// Construct a [`ValueBootstrappedScorer`] matching `config.horizon * config.action_repeat`,
     /// `config.discount`, and `config.survival_weighting`.
     pub fn from_planner_config(value_head: &'a WorldValueHead, config: &PlannerConfig) -> Result<Self> {
-        let terminal_steps = config.horizon.checked_mul(config.action_repeat).ok_or_else(|| {
-            WorldError::Invalid(format!(
-                "ValueBootstrappedScorer: horizon ({}) * action_repeat ({}) overflows usize",
-                config.horizon, config.action_repeat
-            ))
-        })?;
-        Ok(Self::new(value_head, terminal_steps, config.discount)?
+        Ok(Self::new(value_head, checked_terminal_steps(config)?, config.discount)?
             .with_survival_weighting(config.survival_weighting))
     }
 
@@ -135,11 +110,7 @@ impl<'a> ValueBootstrappedScorer<'a> {
     /// Set the scalar multiplier applied to the terminal value estimate `V(s_H)` (default `1.0`,
     /// must be finite and `>= 0.0`).
     pub fn with_value_weight(mut self, value_weight: f32) -> Result<Self> {
-        if !value_weight.is_finite() || value_weight < 0.0 {
-            return Err(WorldError::Invalid(format!(
-                "ValueBootstrappedScorer: value_weight must be finite and >= 0.0, got {value_weight}"
-            )));
-        }
+        check_finite_nonneg_f32(value_weight, "ValueBootstrappedScorer: value_weight")?;
         self.value_weight = value_weight;
         Ok(self)
     }
@@ -177,6 +148,12 @@ impl<'a> ValueBootstrappedScorer<'a> {
         self.survival_weighting
     }
 
+    fn should_bootstrap(&self, ctx: &BranchScoreContext<'_>) -> bool {
+        ctx.active_branches > 0
+            && ctx.rollout_step.saturating_add(1) == self.terminal_horizon_steps
+            && self.value_weight != 0.0
+    }
+
     fn select_value_input(
         &self,
         ctx: &BranchScoreContext<'_>,
@@ -194,8 +171,7 @@ impl<'a> ValueBootstrappedScorer<'a> {
             let (_, frame_c, _, _) = ctx.step.raw_latents.dims4()?;
             let (ctx_b, ctx_c, _, _) = post_ctx.dims4()?;
             if ctx_b >= active && frame_c > 0 && need_c.is_multiple_of(frame_c) && need_c <= ctx_c {
-                let active_ctx =
-                    if active == ctx_b { post_ctx.clone() } else { post_ctx.narrow(0, 0, active)? };
+                let active_ctx = narrow_batch(post_ctx, ctx_b, active)?;
                 return Ok(if need_c == ctx_c {
                     active_ctx
                 } else {
@@ -203,11 +179,7 @@ impl<'a> ValueBootstrappedScorer<'a> {
                 });
             }
         }
-        if active == batch {
-            Ok(ctx.step.raw_latents.clone())
-        } else {
-            Ok(ctx.step.raw_latents.narrow(0, 0, active)?)
-        }
+        narrow_batch(&ctx.step.raw_latents, batch, active)
     }
 
     fn evaluate_terminal_values(
@@ -219,9 +191,7 @@ impl<'a> ValueBootstrappedScorer<'a> {
         let input = self.select_value_input(ctx, post_context)?;
         let vals = {
             let _ng = no_grad();
-            let v = self.value_head.predict_value(&input)?;
-            let v_cpu = if v.device().is_cpu() { v } else { v.to_device(Device::Cpu)? };
-            v_cpu.to_vec::<f32>()?
+            tensor_to_cpu_f32(&self.value_head.predict_value(&input)?)?
         };
         if vals.len() != active {
             return Err(WorldError::Invalid(format!(
@@ -249,14 +219,9 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
         config: &PlannerConfig,
     ) -> Result<()> {
         if let Some(ref inner) = self.inner {
-            inner.validate_for_rollout(latent_channels, context_len, device, config)?;
+            inner.as_ref().validate_for_rollout(latent_channels, context_len, device, config)?;
         }
-        let expected_steps = config.horizon.checked_mul(config.action_repeat).ok_or_else(|| {
-            WorldError::Invalid(format!(
-                "ValueBootstrappedScorer: planner horizon ({}) * action_repeat ({}) overflows usize",
-                config.horizon, config.action_repeat
-            ))
-        })?;
+        let expected_steps = checked_terminal_steps(config)?;
         if self.terminal_horizon_steps != expected_steps {
             return Err(WorldError::Invalid(format!(
                 "ValueBootstrappedScorer: terminal_horizon_steps ({}) != active planner horizon * action_repeat ({expected_steps})",
@@ -289,7 +254,7 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
         let active = ctx.active_branches;
         let (mut rewards, done_probs) = match self.inner.as_mut() {
             Some(inner) => {
-                let (r, d) = inner.score_step(ctx)?;
+                let (r, d) = inner.as_mut().score_step(ctx)?;
                 if r.len() != active || d.len() != active {
                     return Err(WorldError::Invalid(format!(
                         "ValueBootstrappedScorer: inner scorer returned ({}, {}) entries, expected ({active}, {active})",
@@ -311,10 +276,7 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
             }
         };
 
-        if active == 0
-            || ctx.rollout_step.saturating_add(1) != self.terminal_horizon_steps
-            || self.value_weight == 0.0
-        {
+        if !self.should_bootstrap(ctx) {
             return Ok((rewards, done_probs));
         }
 
@@ -322,8 +284,7 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
         let gamma = f64::from(self.discount);
         let weight = f64::from(self.value_weight);
         for b in 0..active {
-            let r = rewards[b];
-            let d = done_probs[b];
+            let (r, d) = (rewards[b], done_probs[b]);
             if !r.is_finite() || !d.is_finite() {
                 return Err(WorldError::Invalid(format!(
                     "ValueBootstrappedScorer: branch {b} has non-finite reward ({r}) or done_prob ({d})"
@@ -354,8 +315,12 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
         let active = ctx.active_branches;
         let mut base = match self.inner.as_mut() {
             Some(inner) => {
-                let s =
-                    inner.score_step_f64(ctx, model_done_probs_f64, model_alive_probs_f64, post_context)?;
+                let s = inner.as_mut().score_step_f64(
+                    ctx,
+                    model_done_probs_f64,
+                    model_alive_probs_f64,
+                    post_context,
+                )?;
                 if s.rewards.len() != active || s.done_probs.len() != active || s.alive_probs.len() != active
                 {
                     return Err(WorldError::Invalid(format!(
@@ -380,7 +345,7 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
                     )));
                 }
                 StepScore {
-                    rewards: ctx.model_rewards.iter().map(|&r| f64::from(r)).collect(),
+                    rewards: slice_f32_to_f64(ctx.model_rewards),
                     done_probs: model_done_probs_f64.to_vec(),
                     alive_probs: model_alive_probs_f64.to_vec(),
                     terminal_bonus_survival_weighted: None,
@@ -389,10 +354,7 @@ impl BranchScorer for ValueBootstrappedScorer<'_> {
             }
         };
 
-        if active == 0
-            || ctx.rollout_step.saturating_add(1) != self.terminal_horizon_steps
-            || self.value_weight == 0.0
-        {
+        if !self.should_bootstrap(ctx) {
             return Ok(base);
         }
 

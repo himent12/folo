@@ -7,7 +7,9 @@ use folo_api::{WorldActionSpace, WorldArch};
 use folo_data::world::ActionSpace;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, WorldError};
+use crate::error::{
+    Result, WorldError, check_divisible_hw, check_pos_usize, check_range_usize, check_unit_f32,
+};
 
 /// Architecture hyperparameters for one [`WorldScale`] preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,19 +317,7 @@ impl WorldModelConfig {
         action: WorldActionConfig,
     ) -> Self {
         let min_grid = ((image_size[0].max(image_size[1]) as usize) / 8).max(8);
-        Self {
-            scale,
-            context_len,
-            image_size,
-            action,
-            predict_reward_done: false,
-            max_context_noise: 0.7,
-            max_grid_hw: min_grid.max(32),
-            grad_checkpoint: false,
-            latent_channels: default_latent_channels(),
-            latent_space: false,
-            memory_channels: 0,
-        }
+        Self { scale, context_len, image_size, action, max_grid_hw: min_grid.max(32), ..Self::default() }
     }
 
     /// Enable or disable the auxiliary symlog reward & done head.
@@ -393,15 +383,8 @@ impl WorldModelConfig {
     /// Validate all configuration invariants.
     pub fn validate(&self) -> Result<()> {
         const MAX_LATENT_CHANNELS: usize = 512;
-        if self.context_len == 0 {
-            return Err(WorldError::Invalid("context_len must be >= 1".into()));
-        }
-        if self.latent_channels == 0 || self.latent_channels > MAX_LATENT_CHANNELS {
-            return Err(WorldError::Invalid(format!(
-                "latent_channels must be in 1..={MAX_LATENT_CHANNELS}, got {}",
-                self.latent_channels
-            )));
-        }
+        check_pos_usize(self.context_len, "context_len")?;
+        check_range_usize(self.latent_channels, 1, MAX_LATENT_CHANNELS, "latent_channels")?;
         if self.context_len.checked_add(1).and_then(|n| n.checked_mul(self.latent_channels)).is_none() {
             return Err(WorldError::Invalid("WorldModelConfig: in_channels overflows usize".into()));
         }
@@ -411,19 +394,10 @@ impl WorldModelConfig {
                 self.latent_channels
             )));
         }
-        let [w, h] = self.image_size;
-        if w < 8 || h < 8 || !w.is_multiple_of(8) || !h.is_multiple_of(8) {
-            return Err(WorldError::Invalid(format!(
-                "image_size must be >= 8 and divisible by 8 in both dimensions, got {w}x{h}"
-            )));
-        }
+        check_divisible_hw(self.image_size, 8, "image_size")?;
         self.action.validate()?;
-        if !self.max_context_noise.is_finite() || !(0.0..=1.0).contains(&self.max_context_noise) {
-            return Err(WorldError::Invalid(format!(
-                "max_context_noise must be finite and in [0.0, 1.0], got {}",
-                self.max_context_noise
-            )));
-        }
+        check_unit_f32(self.max_context_noise, "max_context_noise")?;
+        let [w, h] = self.image_size;
         let need_grid = (w.max(h) as usize) / 8;
         if self.max_grid_hw < need_grid {
             return Err(WorldError::Invalid(format!(
@@ -449,18 +423,12 @@ impl WorldModelConfig {
                 || !self.memory_channels.is_multiple_of(4)
                 || !self.memory_channels.is_multiple_of(group_align)
             {
-                let msg = if spec.groups <= 4 {
-                    format!(
-                        "memory_channels must be 0 or a multiple of 4 in 4..={MAX_MEMORY_CHANNELS} for scale {:?}, got {}",
-                        self.scale, self.memory_channels
-                    )
-                } else {
-                    format!(
-                        "memory_channels must be 0, 4, or a multiple of {} in 4..={MAX_MEMORY_CHANNELS} for scale {:?}, got {}",
-                        spec.groups, self.scale, self.memory_channels
-                    )
-                };
-                return Err(WorldError::Invalid(msg));
+                return Err(WorldError::Invalid(format!(
+                    "memory_channels must be 0 or aligned to {} in 4..={MAX_MEMORY_CHANNELS} for scale {:?}, got {}",
+                    spec.groups.max(4),
+                    self.scale,
+                    self.memory_channels
+                )));
             }
         }
         Ok(())

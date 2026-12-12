@@ -24,6 +24,7 @@ use super::latent::{
 use super::source::{
     TrainBatchSource, build_latent_loader, build_sequence_loader, prepare_frozen_vae, validate_val_dataset,
 };
+use crate::codec::copy_module_weights;
 use crate::error::{Result, WorldError};
 use crate::flow::FlowObjective;
 use crate::io::{WORLD_FORMAT_SPEC, WorldWeightsMeta};
@@ -145,6 +146,25 @@ impl WorldTrainer {
         )
     }
 
+    fn validate_latent_inputs(
+        cfg: &WorldTrainConfig,
+        vae: &WorldVae,
+        action_space: &ActionSpace,
+        val_ds: Option<&dyn WorldDataset>,
+    ) -> Result<()> {
+        cfg.validate()?;
+        validate_latent_vae_compat(&cfg.model, vae)?;
+        if cfg.augment.hsv.iter().any(|&g| g > 0.0) {
+            return Err(WorldError::Invalid(
+                "latent pre-encoded training does not support pixel-space HSV augmentation (set augment.hsv = [0.0, 0.0, 0.0])"
+                    .into(),
+            ));
+        }
+        validate_dataset_action_compat(&cfg.model.action, action_space)?;
+        cfg.augment.validate(action_space)?;
+        validate_val_dataset(cfg, action_space, val_ds)
+    }
+
     fn new_latent_with_spec(
         cfg: WorldTrainConfig,
         format_spec: u32,
@@ -152,27 +172,15 @@ impl WorldTrainer {
         train_ds: Arc<dyn WorldDataset>,
         val_ds: Option<Arc<dyn WorldDataset>>,
     ) -> Result<Self> {
-        cfg.validate()?;
-        validate_latent_vae_compat(&cfg.model, &vae)?;
-        if cfg.augment.hsv.iter().any(|&g| g > 0.0) {
-            return Err(WorldError::Invalid(
-                "latent pre-encoded training does not support pixel-space HSV augmentation (set augment.hsv = [0.0, 0.0, 0.0])"
-                    .into(),
-            ));
-        }
-        validate_dataset_action_compat(&cfg.model.action, train_ds.action_space())?;
-        cfg.augment.validate(train_ds.action_space())?;
-        validate_val_dataset(&cfg, train_ds.action_space(), val_ds.as_deref())?;
-
+        Self::validate_latent_inputs(&cfg, &vae, train_ds.action_space(), val_ds.as_deref())?;
         let vae = prepare_frozen_vae(vae, cfg.device)?;
-        let include_flipped = cfg.augment.flip_lr > 0.0;
         let encode_batch = auto_latent_encode_batch(&vae, cfg.model.image_size);
         let cache = Arc::new(LatentEpisodeCache::build_with_flip(
             train_ds.as_ref(),
             &vae,
             cfg.model.image_size,
             encode_batch,
-            include_flipped,
+            cfg.augment.flip_lr > 0.0,
         )?);
         Self::new_latent_from_cache_with_spec(cfg, format_spec, vae, cache, val_ds)
     }
@@ -184,19 +192,8 @@ impl WorldTrainer {
         cache: Arc<LatentEpisodeCache>,
         val_ds: Option<Arc<dyn WorldDataset>>,
     ) -> Result<Self> {
-        cfg.validate()?;
-        validate_latent_vae_compat(&cfg.model, &vae)?;
-        if cfg.augment.hsv.iter().any(|&g| g > 0.0) {
-            return Err(WorldError::Invalid(
-                "latent pre-encoded training does not support pixel-space HSV augmentation (set augment.hsv = [0.0, 0.0, 0.0])"
-                    .into(),
-            ));
-        }
-        validate_dataset_action_compat(&cfg.model.action, cache.action_space())?;
-        cfg.augment.validate(cache.action_space())?;
-        validate_val_dataset(&cfg, cache.action_space(), val_ds.as_deref())?;
+        Self::validate_latent_inputs(&cfg, &vae, cache.action_space(), val_ds.as_deref())?;
         validate_latent_cache_compat(&cfg.model, &vae, &cache, cfg.augment.flip_lr > 0.0)?;
-
         let vae = prepare_frozen_vae(vae, cfg.device)?;
         let train_has_rewards = cache.has_rewards();
         let train_has_dones = cache.has_dones();
@@ -339,21 +336,10 @@ impl WorldTrainer {
 
     /// Consume the trainer and return the EMA model if enabled, otherwise the live model.
     pub fn into_best_model(self) -> FlowWorldModel {
-        match self.ema {
-            Some(ema) => {
-                let shadow = self.model.clone_structure(self.cfg.seed).expect("matching structure");
-                let _g = folo_core::no_grad();
-                for (dst, src) in shadow.named_tensors().iter().zip(ema.module().named_tensors()) {
-                    dst.tensor.copy_from(&src.tensor).expect("copy ema tensor");
-                }
-                shadow.eval();
-                shadow
-            }
-            None => {
-                self.model.eval();
-                self.model
-            }
-        }
+        let model =
+            if self.ema.is_some() { self.clone_eval_model().expect("copy ema tensor") } else { self.model };
+        model.eval();
+        model
     }
 
     /// Consume a latent-space trainer and pair its best (EMA or live) [`FlowWorldModel`] with its
@@ -369,10 +355,7 @@ impl WorldTrainer {
     fn clone_eval_model(&self) -> Result<FlowWorldModel> {
         let src = self.ema_model().unwrap_or(&self.model);
         let dst = src.clone_structure(self.cfg.seed)?;
-        let _g = folo_core::no_grad();
-        for (d, s) in dst.named_tensors().iter().zip(src.named_tensors()) {
-            d.tensor.copy_from(&s.tensor)?;
-        }
+        copy_module_weights(&dst, src)?;
         dst.eval();
         Ok(dst)
     }

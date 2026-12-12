@@ -11,10 +11,24 @@ use super::encode::encode_dataset_episodes;
 use super::{
     ValueEpisode, ValueHeadLrSchedule, ValueHeadTrainConfig, ValueHeadTrainReport, compute_lambda_returns,
 };
-use crate::codec::{PIXEL_IDENTITY_CODEC, SpatialCodec};
-use crate::error::{Result, WorldError};
+use crate::codec::{PIXEL_IDENTITY_CODEC, SpatialCodec, tensor_to_cpu_f32, to_device_if_needed};
+use crate::error::{Result, WorldError, check_divisible_hw};
 use crate::model::WorldValueHead;
 use crate::train::latent::LatentEpisodeCache;
+use crate::train::{backward_and_step, shuffle_slice};
+
+fn check_in_channels(cfg: &ValueHeadTrainConfig, frame_ch: usize, label: &str) -> Result<()> {
+    let expected = frame_ch.checked_mul(cfg.context_len).ok_or_else(|| {
+        WorldError::Invalid(format!("ValueHeadTrainer: {label} ({frame_ch}) * context_len overflow"))
+    })?;
+    if cfg.model.in_channels != expected {
+        return Err(WorldError::Invalid(format!(
+            "ValueHeadTrainer: model.in_channels ({}) != {label} ({frame_ch}) * context_len ({})",
+            cfg.model.in_channels, cfg.context_len
+        )));
+    }
+    Ok(())
+}
 
 /// Native TD(λ) + slow EMA target network trainer for [`WorldValueHead`].
 pub struct ValueHeadTrainer {
@@ -46,27 +60,8 @@ impl ValueHeadTrainer {
             return Err(WorldError::Invalid("ValueHeadTrainer: dataset has zero episodes".into()));
         }
         let codec_ref: &dyn SpatialCodec = codec.unwrap_or(&PIXEL_IDENTITY_CODEC);
-        let c_z = codec_ref.latent_channels();
-        let down = codec_ref.spatial_downsample();
-        let expected_in_ch = c_z.checked_mul(cfg.context_len).ok_or_else(|| {
-            WorldError::Invalid("ValueHeadTrainer: latent_channels * context_len overflow".into())
-        })?;
-        if cfg.model.in_channels != expected_in_ch {
-            return Err(WorldError::Invalid(format!(
-                "ValueHeadTrainer: model.in_channels ({}) != codec.latent_channels ({c_z}) * context_len ({})",
-                cfg.model.in_channels, cfg.context_len
-            )));
-        }
-        let [w, h] = cfg.image_size;
-        if (w as usize) < down
-            || (h as usize) < down
-            || !(w as usize).is_multiple_of(down)
-            || !(h as usize).is_multiple_of(down)
-        {
-            return Err(WorldError::Invalid(format!(
-                "ValueHeadTrainer: image_size [{w}, {h}] must be >= {down} and divisible by codec spatial_downsample {down}"
-            )));
-        }
+        check_in_channels(&cfg, codec_ref.latent_channels(), "codec.latent_channels")?;
+        check_divisible_hw(cfg.image_size, codec_ref.spatial_downsample(), "ValueHeadTrainer: image_size")?;
 
         let episodes = encode_dataset_episodes(ds, codec_ref, &cfg)?;
         Self::from_episodes(cfg, episodes)
@@ -81,15 +76,7 @@ impl ValueHeadTrainer {
         }
         let c_z = cache.latent_channels();
         let [hz, wz] = cache.latent_hw();
-        let expected_in_ch = c_z.checked_mul(cfg.context_len).ok_or_else(|| {
-            WorldError::Invalid("ValueHeadTrainer: latent_channels * context_len overflow".into())
-        })?;
-        if cfg.model.in_channels != expected_in_ch {
-            return Err(WorldError::Invalid(format!(
-                "ValueHeadTrainer: model.in_channels ({}) != cache.latent_channels ({c_z}) * context_len ({})",
-                cfg.model.in_channels, cfg.context_len
-            )));
-        }
+        check_in_channels(&cfg, c_z, "cache.latent_channels")?;
 
         let mut episodes = Vec::with_capacity(cache.len());
         for i in 0..cache.len() {
@@ -122,15 +109,7 @@ impl ValueHeadTrainer {
             return Err(WorldError::Invalid("ValueHeadTrainer: episodes cannot be empty".into()));
         }
         let frame_shape = episodes[0].frame_shape;
-        let expected_in_ch = frame_shape[0].checked_mul(cfg.context_len).ok_or_else(|| {
-            WorldError::Invalid("ValueHeadTrainer: frame channels * context_len overflow".into())
-        })?;
-        if cfg.model.in_channels != expected_in_ch {
-            return Err(WorldError::Invalid(format!(
-                "ValueHeadTrainer: model.in_channels ({}) != frame channels ({}) * context_len ({})",
-                cfg.model.in_channels, frame_shape[0], cfg.context_len
-            )));
-        }
+        check_in_channels(&cfg, frame_shape[0], "frame channels")?;
         let mut total_transitions = 0usize;
         for (i, ep) in episodes.iter().enumerate() {
             ep.validate()?;
@@ -203,18 +182,22 @@ impl ValueHeadTrainer {
         self.target_model
     }
 
-    /// Run `cfg.epochs` epochs of episode-aware TD(λ) distributional value training and return
-    /// [`ValueHeadTrainReport`].
-    pub fn train(&mut self) -> Result<ValueHeadTrainReport> {
-        let total_transitions: usize = self.episodes.iter().map(|e| e.num_frames - 1).sum();
-        let mut epoch_losses = Vec::with_capacity(self.cfg.epochs);
-
-        let mut coords: Vec<(usize, usize)> = Vec::with_capacity(total_transitions);
+    fn transition_coords(&self) -> Vec<(usize, usize)> {
+        let total: usize = self.episodes.iter().map(|e| e.num_frames - 1).sum();
+        let mut coords = Vec::with_capacity(total);
         for (ep_idx, ep) in self.episodes.iter().enumerate() {
             for t in 0..(ep.num_frames - 1) {
                 coords.push((ep_idx, t));
             }
         }
+        coords
+    }
+
+    /// Run `cfg.epochs` epochs of episode-aware TD(λ) distributional value training and return
+    /// [`ValueHeadTrainReport`].
+    pub fn train(&mut self) -> Result<ValueHeadTrainReport> {
+        let mut epoch_losses = Vec::with_capacity(self.cfg.epochs);
+        let mut coords = self.transition_coords();
 
         for _epoch in 0..self.cfg.epochs {
             // Recompute exact episode-aware TD(λ) targets using the slow EMA target network.
@@ -230,10 +213,8 @@ impl ValueHeadTrainer {
             for chunk in coords.chunks(self.cfg.batch_size) {
                 let batch_x = self.pack_state_batch(chunk)?;
                 let target_vals: Vec<f32> = chunk.iter().map(|&(ep_idx, t)| ep_targets[ep_idx][t]).collect();
-                let mut batch_y = Tensor::from_vec(target_vals, [chunk.len()])?;
-                if !self.cfg.device.is_cpu() {
-                    batch_y = batch_y.to_device(self.cfg.device)?;
-                }
+                let batch_y =
+                    to_device_if_needed(Tensor::from_vec(target_vals, [chunk.len()])?, self.cfg.device)?;
 
                 let loss_val = self.step_batch(&batch_x, &batch_y)?;
                 if loss_val.is_finite() {
@@ -274,9 +255,7 @@ impl ValueHeadTrainer {
                 let frame_coords: Vec<(usize, usize)> = (0..ep.num_frames).map(|t| (ep_idx, t)).collect();
                 for chunk in frame_coords.chunks(eval_bs) {
                     let x = self.pack_state_batch(chunk)?;
-                    let v = self.target_model.predict_value(&x)?;
-                    let v_cpu = if v.device().is_cpu() { v } else { v.to_device(Device::Cpu)? };
-                    boot_vals.extend(v_cpu.to_vec::<f32>()?);
+                    boot_vals.extend(tensor_to_cpu_f32(&self.target_model.predict_value(&x)?)?);
                 }
                 let returns = compute_lambda_returns(
                     &ep.rewards,
@@ -296,37 +275,23 @@ impl ValueHeadTrainer {
         let _ng = no_grad();
         self.model.eval();
         let eval_bs = self.cfg.batch_size.max(self.cfg.encode_batch_size);
-        let mut coords = Vec::new();
-        for (ep_idx, ep) in self.episodes.iter().enumerate() {
-            for t in 0..(ep.num_frames - 1) {
-                coords.push((ep_idx, t));
-            }
-        }
+        let coords = self.transition_coords();
 
-        let mut sum_ce = 0.0f64;
-        let mut sum_mse = 0.0f64;
-        let mut sum_mae = 0.0f64;
-        let mut sum_pred = 0.0f64;
-        let mut sum_tgt = 0.0f64;
+        let (mut sum_ce, mut sum_mse, mut sum_mae, mut sum_pred, mut sum_tgt) = (0.0f64, 0.0, 0.0, 0.0, 0.0);
         let mut count = 0usize;
 
         with_autocast(false, || -> Result<()> {
             for chunk in coords.chunks(eval_bs) {
                 let x = self.pack_state_batch(chunk)?;
                 let tgt_vec: Vec<f32> = chunk.iter().map(|&(ep_idx, t)| ep_targets[ep_idx][t]).collect();
-                let mut y = Tensor::from_vec(tgt_vec.clone(), [chunk.len()])?;
-                if !self.cfg.device.is_cpu() {
-                    y = y.to_device(self.cfg.device)?;
-                }
+                let y =
+                    to_device_if_needed(Tensor::from_vec(tgt_vec.clone(), [chunk.len()])?, self.cfg.device)?;
                 // Single forward pass per minibatch, reusing logits for both two-hot CE and expectation
                 // decoding, packed into one host transfer.
                 let logits = self.model.forward_logits(&x)?;
                 let ce = self.model.loss_from_logits(&logits, &y)?;
                 let pred = self.model.decode_logits(&logits)?;
-                let packed = Tensor::cat(&[ce.reshape([1])?, pred], 0)?;
-                let packed_cpu =
-                    if packed.device().is_cpu() { packed } else { packed.to_device(Device::Cpu)? };
-                let packed_vals = packed_cpu.to_vec::<f32>()?;
+                let packed_vals = tensor_to_cpu_f32(&Tensor::cat(&[ce.reshape([1])?, pred], 0)?)?;
                 let ce_val = packed_vals[0];
                 let pred_vec = &packed_vals[1..];
 
@@ -389,11 +354,7 @@ impl ValueHeadTrainer {
                 }
             }
         }
-        let mut x = Tensor::from_vec(buf, [b, c_z * l, hz, wz])?;
-        if !self.cfg.device.is_cpu() {
-            x = x.to_device(self.cfg.device)?;
-        }
-        Ok(x)
+        to_device_if_needed(Tensor::from_vec(buf, [b, c_z * l, hz, wz])?, self.cfg.device)
     }
 
     fn step_batch(&mut self, batch_x: &Tensor, batch_y: &Tensor) -> Result<f32> {
@@ -401,57 +362,35 @@ impl ValueHeadTrainer {
             let logits = self.model.forward_logits(batch_x)?;
             self.model.loss_from_logits(&logits, batch_y)
         })?;
-        let loss_cpu = if loss_tensor.device().is_cpu() {
-            loss_tensor.clone()
-        } else {
-            loss_tensor.to_device(Device::Cpu)?
-        };
-        let loss_val = loss_cpu.item::<f32>()?;
-        let finite_loss = loss_val.is_finite();
-
-        let step_res = (|| -> Result<()> {
-            if finite_loss {
-                let scaled = match self.scaler.as_ref() {
-                    Some(sc) => loss_tensor.mul_scalar(sc.scale() as f32)?,
-                    None => loss_tensor.clone(),
-                };
-                let grads = scaled.backward()?;
-                self.acc.add(&grads)?;
-            }
-
-            let clip = f64::from(self.cfg.grad_clip);
-            let finite = if let Some(ref mut sc) = self.scaler {
-                let ok = finite_loss && self.acc.unscale_clip(sc.inv_scale(), clip)?;
-                sc.update(!ok);
-                ok
-            } else {
-                finite_loss && self.acc.unscale_clip(1.0, clip)?
-            };
-
-            if finite {
-                self.schedule.apply(&mut self.optimizer);
-                self.optimizer.step(&self.acc)?;
-                ema_update_target(&self.target_model, &self.model, self.cfg.target_ema_decay)?;
-                self.schedule.advance();
-            }
-            Ok(())
-        })();
-        self.acc.zero();
-        step_res?;
+        let loss_val = to_device_if_needed(loss_tensor.clone(), Device::Cpu)?.item::<f32>()?;
+        let model = &self.model;
+        let target_model = &self.target_model;
+        let decay = self.cfg.target_ema_decay;
+        backward_and_step(
+            &loss_tensor,
+            loss_val.is_finite(),
+            &mut self.acc,
+            self.scaler.as_mut(),
+            &mut self.optimizer,
+            &mut self.schedule,
+            f64::from(self.cfg.grad_clip),
+            |_| ema_update_target(target_model, model, decay),
+        )?;
         Ok(loss_val)
     }
 }
 
 /// Update `target` parameters in place: `theta_target <- decay * theta_target + (1 - decay) * theta_live`.
 fn ema_update_target(target: &WorldValueHead, live: &WorldValueHead, decay: f32) -> Result<()> {
+    if decay == 1.0 {
+        return Ok(());
+    }
     let _ng = no_grad();
     with_autocast(false, || -> Result<()> {
         let one_minus_decay = 1.0 - decay;
         for (dst, src) in target.named_tensors().iter().zip(live.named_tensors()) {
             let blended = if decay == 0.0 {
                 src.tensor.clone()
-            } else if decay == 1.0 {
-                continue;
             } else {
                 dst.tensor.mul_scalar(decay)?.add(&src.tensor.mul_scalar(one_minus_decay)?)?
             };
@@ -461,42 +400,28 @@ fn ema_update_target(target: &WorldValueHead, live: &WorldValueHead, decay: f32)
     })
 }
 
-fn shuffle_slice<T>(slice: &mut [T], rng: &mut Rng) {
-    for i in (1..slice.len()).rev() {
-        let j = (rng.next_u64() as usize) % (i + 1);
-        slice.swap(i, j);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::WorldValueHeadConfig;
 
+    fn make_const_frame_trainer(vals: [f32; 3], dones: Vec<DoneFlag>, ctx_len: usize) -> ValueHeadTrainer {
+        let frames = vals.into_iter().flat_map(|v| std::iter::repeat_n(v, 3 * 16)).collect();
+        let ep =
+            ValueEpisode { num_frames: 3, frame_shape: [3, 4, 4], frames, rewards: vec![0.0, 1.0], dones };
+        let cfg = ValueHeadTrainConfig::new(
+            WorldValueHeadConfig::new(3 * ctx_len).with_channels(vec![4]).with_hidden_dim(8).with_groups(4),
+            [4, 4],
+        )
+        .with_context_len(ctx_len);
+        ValueHeadTrainer::from_episodes(cfg, vec![ep]).unwrap()
+    }
+
     #[test]
     fn pack_state_batch_clamps_context_at_terminated_and_truncated_resets() {
         for boundary in [DoneFlag::Terminated, DoneFlag::Truncated] {
-            let make_trainer = |f0_val: f32| {
-                let mut frames = Vec::with_capacity(3 * 3 * 4 * 4);
-                frames.extend(vec![f0_val; 3 * 4 * 4]);
-                frames.extend(vec![0.25f32; 3 * 4 * 4]);
-                frames.extend(vec![0.75f32; 3 * 4 * 4]);
-                let ep = ValueEpisode {
-                    num_frames: 3,
-                    frame_shape: [3, 4, 4],
-                    frames,
-                    rewards: vec![0.0, 1.0],
-                    dones: vec![boundary, DoneFlag::Running],
-                };
-                let cfg = ValueHeadTrainConfig::new(
-                    WorldValueHeadConfig::new(6).with_channels(vec![4]).with_hidden_dim(8).with_groups(4),
-                    [4, 4],
-                )
-                .with_context_len(2);
-                ValueHeadTrainer::from_episodes(cfg, vec![ep]).unwrap()
-            };
-            let t_a = make_trainer(-9.0);
-            let t_b = make_trainer(9.0);
+            let t_a = make_const_frame_trainer([-9.0, 0.25, 0.75], vec![boundary, DoneFlag::Running], 2);
+            let t_b = make_const_frame_trainer([9.0, 0.25, 0.75], vec![boundary, DoneFlag::Running], 2);
             // State 1 immediately follows the reset boundary on transition 0: changing `f0` must not
             // alter the packed `[f1, f1]` input!
             let s1_a = t_a.pack_state_batch(&[(0, 1)]).unwrap().to_vec::<f32>().unwrap();
@@ -514,42 +439,16 @@ mod tests {
 
         // Final time-limit observation (`dones = [Running, Truncated]`, `t = 2 = num_frames - 1`)
         // must retain its real ending-episode history `[f1, f2]` (never `[f2, f2]`) for V(s_T).
-        let mut frames = Vec::with_capacity(3 * 3 * 4 * 4);
-        frames.extend(vec![0.1f32; 3 * 4 * 4]); // f0
-        frames.extend(vec![0.25f32; 3 * 4 * 4]); // f1
-        frames.extend(vec![0.75f32; 3 * 4 * 4]); // f2 (final truncated obs)
-        let trunc_ep = ValueEpisode {
-            num_frames: 3,
-            frame_shape: [3, 4, 4],
-            frames: frames.clone(),
-            rewards: vec![1.0, 2.0],
-            dones: vec![DoneFlag::Running, DoneFlag::Truncated],
-        };
-        let cfg2 = ValueHeadTrainConfig::new(
-            WorldValueHeadConfig::new(6).with_channels(vec![4]).with_hidden_dim(8).with_groups(4),
-            [4, 4],
-        )
-        .with_context_len(2);
-        let t_trunc = ValueHeadTrainer::from_episodes(cfg2, vec![trunc_ep]).unwrap();
+        let t_trunc =
+            make_const_frame_trainer([0.1, 0.25, 0.75], vec![DoneFlag::Running, DoneFlag::Truncated], 2);
         let s_final = t_trunc.pack_state_batch(&[(0, 2)]).unwrap().to_vec::<f32>().unwrap();
         assert!(s_final[..3 * 16].iter().all(|&v| v == 0.25), "final truncated frame must retain f1 history");
         assert!(s_final[3 * 16..].iter().all(|&v| v == 0.75), "final truncated frame must end with f2");
 
         // Final truncated frame preceded by an earlier interior reset (`[Terminated, Truncated]`, L=3)
         // clamps at `ep_start = 1`, packing `[f1, f1, f2]` without leaking `f0`.
-        let reset_trunc_ep = ValueEpisode {
-            num_frames: 3,
-            frame_shape: [3, 4, 4],
-            frames,
-            rewards: vec![1.0, 2.0],
-            dones: vec![DoneFlag::Terminated, DoneFlag::Truncated],
-        };
-        let cfg3 = ValueHeadTrainConfig::new(
-            WorldValueHeadConfig::new(9).with_channels(vec![4]).with_hidden_dim(8).with_groups(4),
-            [4, 4],
-        )
-        .with_context_len(3);
-        let t_reset_trunc = ValueHeadTrainer::from_episodes(cfg3, vec![reset_trunc_ep]).unwrap();
+        let t_reset_trunc =
+            make_const_frame_trainer([0.1, 0.25, 0.75], vec![DoneFlag::Terminated, DoneFlag::Truncated], 3);
         let s_rt = t_reset_trunc.pack_state_batch(&[(0, 2)]).unwrap().to_vec::<f32>().unwrap();
         assert!(s_rt[..3 * 16].iter().all(|&v| v == 0.25), "slot 0 must clamp to f1");
         assert!(s_rt[3 * 16..6 * 16].iter().all(|&v| v == 0.25), "slot 1 must be f1");

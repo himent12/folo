@@ -5,11 +5,14 @@ use std::path::PathBuf;
 use folo_core::Device;
 use folo_data::world::{ActionSpace, FlipActionMap, SequenceAugmentConfig};
 use folo_nn::optim::{AdamW, MuSgd, Optimizer, StandardGroups};
-use folo_nn::{DecayKind, EmaPowerConfig, LrSchedule, WsdTail};
+use folo_nn::{EmaPowerConfig, LrSchedule, WsdTail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{WorldActionConfig, WorldModelConfig};
-use crate::error::{Result, WorldError};
+use crate::error::{
+    Result, WorldError, check_finite_nonneg_f32, check_finite_nonneg_f64, check_finite_pos_f64,
+    check_half_open_01_f64, check_pos_usize, check_range_usize, check_unit_f32,
+};
 use crate::flow::FlowObjectiveConfig;
 use crate::model::FlowWorldModel;
 use crate::sampler::SampleConfig;
@@ -60,7 +63,7 @@ pub struct WorldTrainConfig {
     /// Number of consecutive rollout steps unrolled per training batch for truncated BPTT through
     /// recurrent spatial memory (`>= 1`, default `1`). When `bptt_steps > 1`, [`folo_data::world::SequenceLoader`]
     /// loads `rollout_len = bptt_steps` consecutive targets and averages the flow loss across all steps.
-    #[serde(default = "default_bptt_steps")]
+    #[serde(default = "default_one_usize")]
     pub bptt_steps: usize,
     /// Maintain a `PC-PEMA` shadow copy of the model for evaluation and best-weights export.
     pub use_ema: bool,
@@ -94,7 +97,7 @@ pub struct WorldTrainConfig {
     pub augment: SequenceAugmentConfig,
     /// Repeat factor (`1..=64`, default `4`, legacy serde default `1`) applied to terminal (`done == 1`)
     /// training transitions when `model.predict_reward_done && train_ds.has_dones()`.
-    #[serde(default = "default_legacy_terminal_oversample")]
+    #[serde(default = "default_one_usize")]
     pub terminal_oversample: usize,
     /// Probability in `[0.0, 1.0]` (default `0.2`, legacy serde default `0.0`) of replacing the
     /// final context frame slot(s) (`[L - self_forcing_steps .. L]` for `bptt_steps == 1`, or slot
@@ -108,7 +111,7 @@ pub struct WorldTrainConfig {
     /// - When `bptt_steps > 1`, samples per eligible non-boundary, unpadded batch lane on each unroll step
     ///   `k = 1..bptt_steps`, generating `x1_hat` from step `k - 1`'s context, action, and detached incoming
     ///   recurrent state while preserving differentiable BPTT memory threading `h_0 -> ... -> h_{K-1}`.
-    #[serde(default = "default_legacy_self_forcing_prob")]
+    #[serde(default)]
     pub self_forcing_prob: f32,
     /// Linear ramp duration in epochs (default `0`) over which effective Self-Forcing probability
     /// ramps from `0.0` at `warmup_iters` to `self_forcing_prob` across `self_forcing_ramp_epochs *
@@ -123,7 +126,7 @@ pub struct WorldTrainConfig {
     /// preceding transitions (`T = L + self_forcing_steps + 1`, keeping `rollout_len = 1` so
     /// episode-final terminal transitions remain included) and substitutes the final
     /// `self_forcing_steps` context slots `[L - K .. L]` on eligible non-boundary lanes.
-    #[serde(default = "default_self_forcing_steps")]
+    #[serde(default = "default_one_usize")]
     pub self_forcing_steps: usize,
     /// Diffusion Forcing independent per-context-frame zero-mean Gaussian noise standard deviation
     /// (`>= 0.0`, default `0.0` disabled). When `> 0.0`, each conditioned context frame `k` in
@@ -136,19 +139,7 @@ pub struct WorldTrainConfig {
     pub save_dir: Option<PathBuf>,
 }
 
-fn default_bptt_steps() -> usize {
-    1
-}
-
-fn default_legacy_terminal_oversample() -> usize {
-    1
-}
-
-fn default_legacy_self_forcing_prob() -> f32 {
-    0.0
-}
-
-fn default_self_forcing_steps() -> usize {
+const fn default_one_usize() -> usize {
     1
 }
 impl Default for WorldTrainConfig {
@@ -213,45 +204,15 @@ impl WorldTrainConfig {
         self.model.validate()?;
         self.flow.validate()?;
         self.sample.validate()?;
-        if self.epochs == 0 {
-            return Err(WorldError::Invalid("epochs must be >= 1".into()));
-        }
-        if self.batch_size == 0 {
-            return Err(WorldError::Invalid("batch_size must be >= 1".into()));
-        }
-        if !self.lr0.is_finite() || self.lr0 <= 0.0 {
-            return Err(WorldError::Invalid(format!("lr0 must be finite and > 0, got {}", self.lr0)));
-        }
-        if !self.lrf.is_finite() || self.lrf <= 0.0 || self.lrf > 1.0 {
-            return Err(WorldError::Invalid(format!("lrf must be finite and in (0, 1], got {}", self.lrf)));
-        }
-        if !self.weight_decay.is_finite() || self.weight_decay < 0.0 {
-            return Err(WorldError::Invalid(format!(
-                "weight_decay must be finite and >= 0, got {}",
-                self.weight_decay
-            )));
-        }
-        if !self.wsd_decay_fraction.is_finite()
-            || self.wsd_decay_fraction <= 0.0
-            || self.wsd_decay_fraction > 1.0
-        {
-            return Err(WorldError::Invalid(format!(
-                "wsd_decay_fraction must be in (0, 1], got {}",
-                self.wsd_decay_fraction
-            )));
-        }
-        if !self.grad_clip.is_finite() || self.grad_clip < 0.0 {
-            return Err(WorldError::Invalid(format!(
-                "grad_clip must be finite and >= 0, got {}",
-                self.grad_clip
-            )));
-        }
-        if self.grad_accum_steps == 0 {
-            return Err(WorldError::Invalid("grad_accum_steps must be >= 1".into()));
-        }
-        if self.bptt_steps == 0 {
-            return Err(WorldError::Invalid("bptt_steps must be >= 1".into()));
-        }
+        check_pos_usize(self.epochs as usize, "epochs")?;
+        check_pos_usize(self.batch_size, "batch_size")?;
+        check_finite_pos_f64(self.lr0, "lr0")?;
+        check_half_open_01_f64(self.lrf, "lrf")?;
+        check_finite_nonneg_f64(self.weight_decay, "weight_decay")?;
+        check_half_open_01_f64(self.wsd_decay_fraction, "wsd_decay_fraction")?;
+        check_finite_nonneg_f32(self.grad_clip, "grad_clip")?;
+        check_pos_usize(self.grad_accum_steps, "grad_accum_steps")?;
+        check_pos_usize(self.bptt_steps, "bptt_steps")?;
         if self.use_ema {
             self.ema_power.validate()?;
         }
@@ -260,50 +221,23 @@ impl WorldTrainConfig {
                 "eval_episodes and eval_horizon must be >= 1 when eval_every > 0".into(),
             ));
         }
-        const MAX_TERMINAL_OVERSAMPLE: usize = 64;
-        if self.terminal_oversample == 0 || self.terminal_oversample > MAX_TERMINAL_OVERSAMPLE {
-            return Err(WorldError::Invalid(format!(
-                "terminal_oversample must be in 1..={MAX_TERMINAL_OVERSAMPLE}, got {}",
-                self.terminal_oversample
-            )));
-        }
-        if !self.self_forcing_prob.is_finite() || !(0.0..=1.0).contains(&self.self_forcing_prob) {
-            return Err(WorldError::Invalid(format!(
-                "self_forcing_prob must be finite and in [0.0, 1.0], got {}",
-                self.self_forcing_prob
-            )));
-        }
-        if self.self_forcing_steps == 0 || self.self_forcing_steps > self.model.context_len {
-            return Err(WorldError::Invalid(format!(
-                "self_forcing_steps must be in 1..={} (model.context_len), got {}",
-                self.model.context_len, self.self_forcing_steps
-            )));
-        }
-        if !self.context_noise_std.is_finite() || self.context_noise_std < 0.0 {
-            return Err(WorldError::Invalid(format!(
-                "context_noise_std must be finite and >= 0.0, got {}",
-                self.context_noise_std
-            )));
-        }
-        validate_augment_for_action(&self.augment, &self.model.action)?;
-        Ok(())
+        check_range_usize(self.terminal_oversample, 1, 64, "terminal_oversample")?;
+        check_unit_f32(self.self_forcing_prob, "self_forcing_prob")?;
+        check_range_usize(self.self_forcing_steps, 1, self.model.context_len, "self_forcing_steps")?;
+        check_finite_nonneg_f32(self.context_noise_std, "context_noise_std")?;
+        validate_augment_for_action(&self.augment, &self.model.action)
     }
 
     /// Build the WSD [`LrSchedule`] with `warmup_bias_lr = 0.0` for `steps_per_epoch` optimizer steps/epoch.
     pub fn build_schedule(&self, steps_per_epoch: u64) -> Result<LrSchedule> {
-        let total = (self.epochs as u64).saturating_mul(steps_per_epoch.max(1));
-        let warmup = self.warmup_iters.min(total);
-        let sched = LrSchedule::with_warmup_iters(
-            DecayKind::Wsd,
-            self.epochs as u64,
-            steps_per_epoch.max(1),
+        super::build_wsd_schedule(
+            self.epochs,
+            steps_per_epoch,
             self.lrf,
-            warmup,
-            0.0,
-            0.9,
-        )?
-        .with_wsd(self.wsd_decay_fraction, self.wsd_tail)?;
-        Ok(sched)
+            self.warmup_iters,
+            self.wsd_decay_fraction,
+            self.wsd_tail,
+        )
     }
 
     /// Build the configured optimizer over [`StandardGroups::from_module`].
@@ -323,17 +257,12 @@ pub(super) fn is_augment_active(aug: &SequenceAugmentConfig) -> bool {
 }
 
 fn validate_augment_for_action(aug: &SequenceAugmentConfig, action: &WorldActionConfig) -> Result<()> {
-    for (name, g) in [("hsv[0]", aug.hsv[0]), ("hsv[1]", aug.hsv[1]), ("hsv[2]", aug.hsv[2])] {
-        if !g.is_finite() || g < 0.0 {
-            return Err(WorldError::Invalid(format!("augment {name} must be finite and >= 0, got {g}")));
-        }
+    for (name, g) in
+        [("augment hsv[0]", aug.hsv[0]), ("augment hsv[1]", aug.hsv[1]), ("augment hsv[2]", aug.hsv[2])]
+    {
+        check_finite_nonneg_f32(g, name)?;
     }
-    if !aug.flip_lr.is_finite() || !(0.0..=1.0).contains(&aug.flip_lr) {
-        return Err(WorldError::Invalid(format!(
-            "augment flip_lr must be finite and in [0.0, 1.0], got {}",
-            aug.flip_lr
-        )));
-    }
+    check_unit_f32(aug.flip_lr, "augment flip_lr")?;
     if aug.flip_lr > 0.0 && aug.flip_action_map.is_none() {
         return Err(WorldError::Invalid("augment flip_lr > 0 requires an explicit flip_action_map".into()));
     }
@@ -388,89 +317,61 @@ pub(super) fn validate_dataset_action_compat(
 }
 
 pub(super) fn validate_resume_config_compat(saved: &WorldTrainConfig, cur: &WorldTrainConfig) -> Result<()> {
-    if !saved.model.same_architecture(&cur.model) {
-        return Err(WorldError::Invalid(format!(
-            "cannot resume: model config {:?} does not match saved checkpoint {:?}",
-            cur.model, saved.model
-        )));
-    }
-    if saved.seed != cur.seed {
-        return Err(WorldError::Invalid(format!(
-            "cannot resume: seed {} does not match saved checkpoint seed {}",
-            cur.seed, saved.seed
-        )));
-    }
-    if saved.batch_size != cur.batch_size
-        || saved.grad_accum_steps != cur.grad_accum_steps
-        || saved.bptt_steps != cur.bptt_steps
-    {
-        return Err(WorldError::Invalid(format!(
-            "cannot resume: batch_size/grad_accum_steps/bptt_steps ({}/{}/{}) does not match saved checkpoint ({}/{}/{})",
-            cur.batch_size,
-            cur.grad_accum_steps,
-            cur.bptt_steps,
-            saved.batch_size,
-            saved.grad_accum_steps,
-            saved.bptt_steps
-        )));
-    }
-    if saved.amp != cur.amp {
-        return Err(WorldError::Invalid(format!(
-            "cannot resume: amp={} does not match saved checkpoint amp={}",
-            cur.amp, saved.amp
-        )));
-    }
-    if saved.optimizer != cur.optimizer
-        || saved.lr0 != cur.lr0
-        || saved.lrf != cur.lrf
-        || saved.weight_decay != cur.weight_decay
-        || saved.warmup_iters != cur.warmup_iters
-        || saved.wsd_decay_fraction != cur.wsd_decay_fraction
-        || saved.wsd_tail != cur.wsd_tail
-        || saved.grad_clip != cur.grad_clip
-    {
-        return Err(WorldError::Invalid(
-            "cannot resume: optimizer, LR schedule, or grad_clip does not match saved checkpoint".into(),
-        ));
-    }
-    if saved.use_ema != cur.use_ema || (saved.use_ema && saved.ema_power != cur.ema_power) {
-        return Err(WorldError::Invalid(
-            "cannot resume: EMA configuration does not match saved checkpoint".into(),
-        ));
-    }
-    if saved.flow != cur.flow {
-        return Err(WorldError::Invalid(
-            "cannot resume: FlowObjectiveConfig does not match saved checkpoint".into(),
-        ));
-    }
-    if saved.augment != cur.augment {
-        return Err(WorldError::Invalid(format!(
-            "cannot resume: augment config {:?} does not match saved checkpoint {:?}",
-            cur.augment, saved.augment
-        )));
-    }
-    if saved.terminal_oversample != cur.terminal_oversample
-        || saved.self_forcing_prob.to_bits() != cur.self_forcing_prob.to_bits()
-        || saved.self_forcing_ramp_epochs != cur.self_forcing_ramp_epochs
-        || saved.self_forcing_steps != cur.self_forcing_steps
-    {
-        return Err(WorldError::Invalid(format!(
-            "cannot resume: terminal_oversample/self_forcing (prob/ramp/steps) ({}/{}/{}/{}) does not match saved checkpoint ({}/{}/{}/{})",
+    let check = |ok: bool, msg: &str| -> Result<()> {
+        if ok { Ok(()) } else { Err(WorldError::Invalid(format!("cannot resume: {msg}"))) }
+    };
+    check(saved.model.same_architecture(&cur.model), "model config does not match saved checkpoint")?;
+    check(saved.seed == cur.seed, "seed does not match saved checkpoint")?;
+    check(
+        (saved.batch_size, saved.grad_accum_steps, saved.bptt_steps)
+            == (cur.batch_size, cur.grad_accum_steps, cur.bptt_steps),
+        "batch_size/grad_accum_steps/bptt_steps does not match saved checkpoint",
+    )?;
+    check(saved.amp == cur.amp, "amp does not match saved checkpoint")?;
+    check(
+        (
+            saved.optimizer,
+            saved.lr0,
+            saved.lrf,
+            saved.weight_decay,
+            saved.warmup_iters,
+            saved.wsd_decay_fraction,
+            saved.wsd_tail,
+            saved.grad_clip,
+        ) == (
+            cur.optimizer,
+            cur.lr0,
+            cur.lrf,
+            cur.weight_decay,
+            cur.warmup_iters,
+            cur.wsd_decay_fraction,
+            cur.wsd_tail,
+            cur.grad_clip,
+        ),
+        "optimizer, LR schedule, or grad_clip does not match saved checkpoint",
+    )?;
+    check(
+        saved.use_ema == cur.use_ema && (!saved.use_ema || saved.ema_power == cur.ema_power),
+        "EMA configuration does not match saved checkpoint",
+    )?;
+    check(saved.flow == cur.flow, "FlowObjectiveConfig does not match saved checkpoint")?;
+    check(saved.augment == cur.augment, "augment config does not match saved checkpoint")?;
+    check(
+        (
+            saved.terminal_oversample,
+            saved.self_forcing_prob.to_bits(),
+            saved.self_forcing_ramp_epochs,
+            saved.self_forcing_steps,
+        ) == (
             cur.terminal_oversample,
-            cur.self_forcing_prob,
+            cur.self_forcing_prob.to_bits(),
             cur.self_forcing_ramp_epochs,
             cur.self_forcing_steps,
-            saved.terminal_oversample,
-            saved.self_forcing_prob,
-            saved.self_forcing_ramp_epochs,
-            saved.self_forcing_steps
-        )));
-    }
-    if saved.context_noise_std != cur.context_noise_std {
-        return Err(WorldError::Invalid(format!(
-            "cannot resume: context_noise_std {} does not match saved checkpoint {}",
-            cur.context_noise_std, saved.context_noise_std
-        )));
-    }
-    Ok(())
+        ),
+        "terminal_oversample/self_forcing (prob/ramp/steps) does not match saved checkpoint",
+    )?;
+    check(
+        saved.context_noise_std == cur.context_noise_std,
+        "context_noise_std does not match saved checkpoint",
+    )
 }

@@ -3,6 +3,7 @@
 use folo_core::{Device, Tensor};
 use folo_data::world::SequenceBatch;
 
+use crate::codec::to_device_if_needed;
 use crate::config::{WorldActionConfig, WorldModelConfig};
 use crate::error::{Result, WorldError};
 
@@ -72,18 +73,20 @@ pub(super) fn unpack_batch_step(
         x1_buf.extend_from_slice(&batch.frames[x1_off..x1_off + frame_elems]);
     }
 
-    let mut ctx = Tensor::from_vec(ctx_buf, [b, c_z * l, h, w])?;
-    let mut x1 = Tensor::from_vec(x1_buf, [b, c_z, h, w])?;
-    let mut act = match cfg.action {
+    let is_valid = |bi: usize, slot: usize, ep_start: usize| -> (usize, bool) {
+        let t_step = step_offset + slot;
+        let idx = bi * steps + t_step;
+        let ok =
+            slot >= ep_start && (t_step == act_step || batch.step_mask.get(idx).copied().unwrap_or(1) != 0);
+        (idx, ok)
+    };
+    let act = match cfg.action {
         WorldActionConfig::Discrete { num_actions } => {
             let null_idx = num_actions as u32;
             let mut a = Vec::with_capacity(b * l);
             for (bi, &ep_start) in ep_start_slots.iter().enumerate() {
                 for slot in 0..l {
-                    let t_step = step_offset + slot;
-                    let idx = bi * steps + t_step;
-                    let valid = slot >= ep_start
-                        && (t_step == act_step || batch.step_mask.get(idx).copied().unwrap_or(1) != 0);
+                    let (idx, valid) = is_valid(bi, slot, ep_start);
                     a.push(if valid { batch.actions_discrete[idx] } else { null_idx });
                 }
             }
@@ -93,10 +96,7 @@ pub(super) fn unpack_batch_step(
             let mut a = Vec::with_capacity(b * l * (dim + 1));
             for (bi, &ep_start) in ep_start_slots.iter().enumerate() {
                 for slot in 0..l {
-                    let t_step = step_offset + slot;
-                    let idx = bi * steps + t_step;
-                    let valid = slot >= ep_start
-                        && (t_step == act_step || batch.step_mask.get(idx).copied().unwrap_or(1) != 0);
+                    let (idx, valid) = is_valid(bi, slot, ep_start);
                     if valid {
                         let off = idx * dim;
                         a.extend_from_slice(&batch.actions_continuous[off..off + dim]);
@@ -110,33 +110,26 @@ pub(super) fn unpack_batch_step(
         }
     };
 
-    let mut rew = if cfg.predict_reward_done && has_rewards {
-        let mut r = Vec::with_capacity(b);
-        for bi in 0..b {
-            r.push(batch.rewards[bi * steps + act_step]);
-        }
-        Some(Tensor::from_vec(r, [b])?)
-    } else {
-        None
-    };
-    let mut done = if cfg.predict_reward_done && has_dones {
-        let mut d = Vec::with_capacity(b);
-        for bi in 0..b {
-            d.push(u8::from(batch.dones[bi * steps + act_step] == 1));
-        }
-        Some(Tensor::from_vec(d, [b])?)
-    } else {
-        None
-    };
+    let rew = (cfg.predict_reward_done && has_rewards)
+        .then(|| {
+            let r: Vec<f32> = (0..b).map(|bi| batch.rewards[bi * steps + act_step]).collect();
+            to_device_if_needed(Tensor::from_vec(r, [b])?, device)
+        })
+        .transpose()?;
+    let done = (cfg.predict_reward_done && has_dones)
+        .then(|| {
+            let d: Vec<u8> = (0..b).map(|bi| u8::from(batch.dones[bi * steps + act_step] == 1)).collect();
+            to_device_if_needed(Tensor::from_vec(d, [b])?, device)
+        })
+        .transpose()?;
 
-    if !device.is_cpu() {
-        ctx = ctx.to_device(device)?;
-        x1 = x1.to_device(device)?;
-        act = act.to_device(device)?;
-        rew = rew.map(|t| t.to_device(device)).transpose()?;
-        done = done.map(|t| t.to_device(device)).transpose()?;
-    }
-    Ok((x1, ctx, act, rew, done))
+    Ok((
+        to_device_if_needed(Tensor::from_vec(x1_buf, [b, c_z, h, w])?, device)?,
+        to_device_if_needed(Tensor::from_vec(ctx_buf, [b, c_z * l, h, w])?, device)?,
+        to_device_if_needed(act, device)?,
+        rew,
+        done,
+    ))
 }
 
 #[cfg(test)]
@@ -146,10 +139,8 @@ mod tests {
 
     #[test]
     fn unpack_batch_masks_padded_step_mask_slots_to_null_tokens() {
-        let frames = vec![0.0f32; 4 * 3 * 8 * 8];
-        let step_mask = vec![0u8, 1, 1];
         let batch_disc = SequenceBatch {
-            frames: frames.clone(),
+            frames: vec![0.0f32; 4 * 3 * 8 * 8],
             frames_u8: Vec::new(),
             shape: [1, 4, 3, 8, 8],
             actions_discrete: vec![2, 1, 3],
@@ -158,7 +149,7 @@ mod tests {
             rewards: vec![0.0; 3],
             dones: vec![0u8; 3],
             frame_mask: vec![0, 1, 1, 1],
-            step_mask: step_mask.clone(),
+            step_mask: vec![0u8, 1, 1],
             meta: Vec::new(),
             frame_boxes: None,
         };
@@ -174,18 +165,10 @@ mod tests {
         assert_eq!(act_d.to_vec::<u32>().unwrap(), vec![5, 1, 3]);
 
         let batch_cont = SequenceBatch {
-            frames,
-            frames_u8: Vec::new(),
-            shape: [1, 4, 3, 8, 8],
             actions_discrete: Vec::new(),
             actions_continuous: vec![0.9, -0.8, 0.25, -0.5, 0.1, 0.2],
             action_dim: 2,
-            rewards: vec![0.0; 3],
-            dones: vec![0u8; 3],
-            frame_mask: vec![0, 1, 1, 1],
-            step_mask,
-            meta: Vec::new(),
-            frame_boxes: None,
+            ..batch_disc
         };
         let cfg_c =
             WorldModelConfig::new(WorldScale::TinyTest, [8, 8], 3, WorldActionConfig::Continuous { dim: 2 });

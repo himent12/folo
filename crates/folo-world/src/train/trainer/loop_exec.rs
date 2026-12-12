@@ -17,6 +17,41 @@ use crate::model::LatentFlowWorldModel;
 use crate::rollout::RolloutEngine;
 use crate::train::batch::{apply_self_forcing, unpack_batch};
 use crate::train::memory::{BpttOptions, compute_bptt_microbatch};
+use crate::train::{is_better_fitness, unscale_and_step};
+
+#[derive(Default)]
+struct LossAccum {
+    flow: f64,
+    reward: f64,
+    done: f64,
+    total: f64,
+    samples: u64,
+}
+
+impl LossAccum {
+    fn add(&mut self, loss: WorldLoss, n: usize) {
+        let w = n as f64;
+        self.flow += loss.flow as f64 * w;
+        self.reward += loss.reward as f64 * w;
+        self.done += loss.done as f64 * w;
+        self.total += loss.total as f64 * w;
+        self.samples += n as u64;
+    }
+
+    fn mean(&self) -> WorldLoss {
+        let d = self.samples.max(1) as f64;
+        WorldLoss {
+            flow: (self.flow / d) as f32,
+            reward: (self.reward / d) as f32,
+            done: (self.done / d) as f32,
+            total: (self.total / d) as f32,
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
 
 /// Compute the effective Self-Forcing probability for the current optimizer `step`.
 ///
@@ -97,18 +132,9 @@ impl WorldTrainer {
             let epoch_start = Instant::now();
             self.model.train();
 
-            let mut sum_flow = 0.0f64;
-            let mut sum_rew = 0.0f64;
-            let mut sum_done = 0.0f64;
-            let mut sum_total = 0.0f64;
-            let mut epoch_samples = 0u64;
-
+            let mut epoch_acc = LossAccum::default();
+            let mut win_acc = LossAccum::default();
             let mut accum_in_window = 0usize;
-            let mut window_samples = 0usize;
-            let mut window_flow = 0.0f64;
-            let mut window_rew = 0.0f64;
-            let mut window_done = 0.0f64;
-            let mut window_total = 0.0f64;
             let mut window_finite = true;
             let mut window_t0 = Instant::now();
 
@@ -133,46 +159,27 @@ impl WorldTrainer {
                     self.loader_prefix_offset,
                     steps_per_epoch,
                 )?;
-                let w = b_n as f64;
-                sum_flow += bl.flow as f64 * w;
-                sum_rew += bl.reward as f64 * w;
-                sum_done += bl.done as f64 * w;
-                sum_total += bl.total as f64 * w;
-                epoch_samples += b_n as u64;
-
-                window_flow += bl.flow as f64 * w;
-                window_rew += bl.reward as f64 * w;
-                window_done += bl.done as f64 * w;
-                window_total += bl.total as f64 * w;
-                window_samples += b_n;
+                epoch_acc.add(bl, b_n);
+                win_acc.add(bl, b_n);
                 window_finite &= mb_finite;
                 accum_in_window += 1;
 
                 let is_last_batch = batch_idx + 1 == batches_per_epoch;
                 if accum_in_window >= self.cfg.grad_accum_steps || is_last_batch {
-                    let stepped = self.apply_optimizer_step(window_samples, window_finite)?;
-                    let win_n = window_samples.max(1) as f64;
-                    let win_loss = WorldLoss {
-                        flow: (window_flow / win_n) as f32,
-                        reward: (window_rew / win_n) as f32,
-                        done: (window_done / win_n) as f32,
-                        total: (window_total / win_n) as f32,
-                    };
+                    let win_samples = win_acc.samples as usize;
+                    let stepped = self.apply_optimizer_step(win_samples, window_finite)?;
+                    let win_loss = win_acc.mean();
+                    let win_n = win_samples.max(1) as f64;
                     let elapsed_s = window_t0.elapsed().as_secs_f64().max(1e-6);
 
                     accum_in_window = 0;
-                    window_samples = 0;
-                    window_flow = 0.0;
-                    window_rew = 0.0;
-                    window_done = 0.0;
-                    window_total = 0.0;
+                    win_acc.reset();
                     window_finite = true;
 
                     if stepped {
                         let step = self.optimizer.step_count();
                         let samples_per_s = (win_n / elapsed_s) as f32;
-                        let rem_steps = total_steps.saturating_sub(step);
-                        let eta_s = rem_steps as f64 * elapsed_s;
+                        let eta_s = total_steps.saturating_sub(step) as f64 * elapsed_s;
                         let lr = self.optimizer.groups().first().map_or(self.cfg.lr0, |g| g.lr) as f32;
 
                         self.emit(WorldEvent::Step(WorldStep {
@@ -194,13 +201,7 @@ impl WorldTrainer {
                 break;
             }
 
-            let denom = epoch_samples.max(1) as f64;
-            final_loss = WorldLoss {
-                flow: (sum_flow / denom) as f32,
-                reward: (sum_rew / denom) as f32,
-                done: (sum_done / denom) as f32,
-                total: (sum_total / denom) as f32,
-            };
+            final_loss = epoch_acc.mean();
             epochs_done = epoch + 1;
 
             // Optional validation pass (always on raw un-augmented RGB `val_ds`).
@@ -209,8 +210,7 @@ impl WorldTrainer {
                 && (epochs_done.is_multiple_of(self.cfg.eval_every) || epochs_done == total_epochs);
 
             let (val_psnr, val_ssim, copy_last_delta, acs_acc, acs_div, rollout_metrics) = if should_eval {
-                let eval_res = self.run_validation()?;
-                let r = eval_res.report;
+                let r = self.run_validation()?.report;
                 (r.psnr_1step, r.ssim_1step, r.copy_last_delta_psnr, r.acs_acc, r.acs_div, r.rollout)
             } else {
                 (None, 0.0, None, 0.0, 0.0, Vec::new())
@@ -222,14 +222,7 @@ impl WorldTrainer {
                 Some(p) if p.is_finite() => (p as f64, true),
                 _ => (-(final_loss.total as f64), false),
             };
-            let is_best = fitness.is_finite()
-                && if from_val && !self.best_from_val {
-                    true
-                } else if !from_val && self.best_from_val {
-                    false
-                } else {
-                    self.best.fitness.is_none_or(|prev| !prev.is_finite() || fitness > prev)
-                };
+            let is_best = is_better_fitness(self.best_from_val, from_val, self.best.fitness, fitness);
             if is_best {
                 self.best = BestState { epoch: epochs_done as i64, fitness: Some(fitness) };
                 self.best_from_val = from_val;
@@ -378,28 +371,24 @@ impl WorldTrainer {
     }
 
     fn apply_optimizer_step(&mut self, window_samples: usize, window_finite: bool) -> Result<bool> {
-        let clip = self.cfg.grad_clip as f64;
         let inv_samples = 1.0f32 / (window_samples.max(1) as f32);
-        let finite = if let Some(ref mut sc) = self.scaler {
-            let ok = window_finite && self.acc.unscale_clip(sc.inv_scale() * inv_samples, clip)?;
-            sc.update(!ok);
-            ok
-        } else {
-            // Gate F32 updates on the exact same gradient finiteness check as AMP (with scale = 1.0).
-            window_finite && self.acc.unscale_clip(inv_samples, clip)?
-        };
-
-        if finite {
-            self.schedule.apply(self.optimizer.as_mut());
-            self.optimizer.step(&self.acc)?;
-            let lf = self.schedule.effective_lf(self.schedule.step());
-            if let Some(ref mut ema) = self.ema {
-                ema.update_with_lf(&self.model, lf)?;
-            }
-            self.schedule.advance();
-        }
-        self.acc.zero();
-        Ok(finite)
+        let model = &self.model;
+        let ema = &mut self.ema;
+        unscale_and_step(
+            &mut self.acc,
+            self.scaler.as_mut(),
+            self.optimizer.as_mut(),
+            &mut self.schedule,
+            window_finite,
+            inv_samples,
+            self.cfg.grad_clip as f64,
+            |lf| {
+                if let Some(ema) = ema {
+                    ema.update_with_lf(model, lf)?;
+                }
+                Ok(())
+            },
+        )
     }
 
     fn run_validation(&self) -> Result<crate::eval::WorldEvalResult> {

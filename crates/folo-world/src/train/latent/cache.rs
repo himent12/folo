@@ -1,11 +1,13 @@
 //! Pre-encoded host-memory latent episode cache ([`LatentEpisodeCache`], [`CachedLatentEpisode`]).
 
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
-use folo_data::world::{ActionSpace, EpisodeTransitions, ResizeMode, WorldDataset, resize_frame};
+use folo_data::world::{ActionSpace, EpisodeTransitions, WorldDataset};
 
 use super::vae_fingerprint;
-use crate::codec::SpatialCodec;
-use crate::error::{Result, WorldError};
+use crate::codec::{
+    SpatialCodec, tensor_to_cpu_f32, to_device_if_needed, unpack_rgb24_to_chw_01, with_dataset_rgb24,
+};
+use crate::error::{Result, WorldError, check_divisible_hw, check_pos_usize};
 use crate::vae::WorldVae;
 
 /// One training episode pre-encoded into contiguous host `f32` latents plus transitions.
@@ -29,24 +31,23 @@ impl CachedLatentEpisode {
     /// Borrow the contiguous `[C_z, H_z, W_z]` latent slice for frame `frame_idx`.
     #[inline]
     pub fn frame_slice(&self, frame_idx: usize, frame_elems: usize) -> Option<&[f32]> {
-        if frame_idx >= self.num_frames {
-            return None;
-        }
-        let off = frame_idx.checked_mul(frame_elems)?;
-        let end = off.checked_add(frame_elems)?;
-        self.latents.get(off..end)
+        slice_frame(&self.latents, frame_idx, self.num_frames, frame_elems)
     }
 
     /// Borrow the contiguous horizontally flipped `[C_z, H_z, W_z]` latent slice for frame `frame_idx`.
     #[inline]
     pub fn flipped_frame_slice(&self, frame_idx: usize, frame_elems: usize) -> Option<&[f32]> {
-        if frame_idx >= self.num_frames {
-            return None;
-        }
-        let off = frame_idx.checked_mul(frame_elems)?;
-        let end = off.checked_add(frame_elems)?;
-        self.latents_flipped.as_ref()?.get(off..end)
+        slice_frame(self.latents_flipped.as_deref()?, frame_idx, self.num_frames, frame_elems)
     }
+}
+
+#[inline]
+fn slice_frame(buf: &[f32], frame_idx: usize, num_frames: usize, frame_elems: usize) -> Option<&[f32]> {
+    if frame_idx >= num_frames {
+        return None;
+    }
+    let off = frame_idx.checked_mul(frame_elems)?;
+    buf.get(off..off.checked_add(frame_elems)?)
 }
 
 /// Pre-encoded latent episode cache storing every training episode encoded once through a frozen
@@ -91,32 +92,20 @@ impl LatentEpisodeCache {
         if ds.is_empty() {
             return Err(WorldError::Invalid("LatentEpisodeCache: dataset has zero episodes".into()));
         }
-        if encode_batch_size == 0 {
-            return Err(WorldError::Invalid("LatentEpisodeCache: encode_batch_size must be >= 1".into()));
-        }
+        check_pos_usize(encode_batch_size, "LatentEpisodeCache: encode_batch_size")?;
         let down = vae.spatial_downsample();
         let c_z = vae.latent_channels();
         let [w, h] = image_size;
-        if (w as usize) < down
-            || (h as usize) < down
-            || !(w as usize).is_multiple_of(down)
-            || !(h as usize).is_multiple_of(down)
-        {
-            return Err(WorldError::Invalid(format!(
-                "LatentEpisodeCache: image_size [{w}, {h}] must be >= {down} and divisible by VAE downsample {down}"
-            )));
-        }
+        check_divisible_hw(image_size, down, "LatentEpisodeCache: image_size")?;
         let hz = (h as usize) / down;
         let wz = (w as usize) / down;
         let frame_elems = c_z
             .checked_mul(hz)
             .and_then(|v| v.checked_mul(wz))
             .ok_or_else(|| WorldError::Invalid("LatentEpisodeCache: latent frame size overflow".into()))?;
-        let rgb_hw = (w as usize)
+        let rgb_frame_bytes = (w as usize)
             .checked_mul(h as usize)
-            .ok_or_else(|| WorldError::Invalid("LatentEpisodeCache: image_size overflow".into()))?;
-        let rgb_frame_bytes = rgb_hw
-            .checked_mul(3)
+            .and_then(|hw| hw.checked_mul(3))
             .ok_or_else(|| WorldError::Invalid("LatentEpisodeCache: RGB frame size overflow".into()))?;
 
         let device = vae.device();
@@ -133,8 +122,7 @@ impl LatentEpisodeCache {
             let mut latents = Vec::with_capacity(total_latents);
             let mut latents_flipped = include_flipped.then(|| Vec::with_capacity(total_latents));
 
-            let mut start = 0usize;
-            while start < n {
+            for start in (0..n).step_by(encode_batch_size) {
                 let end = (start + encode_batch_size).min(n);
                 let chunk_len = end - start;
                 let mut rgb_buf = vec![0.0f32; chunk_len * rgb_frame_bytes];
@@ -142,34 +130,18 @@ impl LatentEpisodeCache {
                     if include_flipped { vec![0.0f32; chunk_len * rgb_frame_bytes] } else { Vec::new() };
 
                 for (bi, fi) in (start..end).enumerate() {
-                    let owned_resized;
-                    let rgb: &[u8] = if orig_size == image_size
-                        && let Some(raw) = ds.get_raw_rgb24(ep, fi)
-                        && raw.len() == rgb_frame_bytes
-                    {
-                        raw
-                    } else {
-                        let img = ds.get_frame(ep, fi)?;
-                        owned_resized = resize_frame(&img, image_size, ResizeMode::default());
-                        if owned_resized.data.len() != rgb_frame_bytes {
-                            return Err(WorldError::Invalid(format!(
-                                "LatentEpisodeCache: frame ({ep}, {fi}) RGB length {} != expected {rgb_frame_bytes}",
-                                owned_resized.data.len()
-                            )));
-                        }
-                        &owned_resized.data
-                    };
-
                     let dst = &mut rgb_buf[bi * rgb_frame_bytes..(bi + 1) * rgb_frame_bytes];
-                    pack_rgb_01(rgb, w as usize, h as usize, false, dst);
-                    if include_flipped {
-                        let dst_f = &mut rgb_flip_buf[bi * rgb_frame_bytes..(bi + 1) * rgb_frame_bytes];
-                        pack_rgb_01(rgb, w as usize, h as usize, true, dst_f);
-                    }
+                    with_dataset_rgb24(ds, ep, fi, image_size, "LatentEpisodeCache", |rgb| {
+                        unpack_rgb24_to_chw_01(rgb, w as usize, h as usize, false, dst);
+                        if include_flipped {
+                            let dst_f = &mut rgb_flip_buf[bi * rgb_frame_bytes..(bi + 1) * rgb_frame_bytes];
+                            unpack_rgb24_to_chw_01(rgb, w as usize, h as usize, true, dst_f);
+                        }
+                    })?;
                 }
 
                 let expected_elems = chunk_len * frame_elems;
-                let z_vals = encode_rgb_chunk(
+                latents.extend_from_slice(&encode_rgb_chunk(
                     vae,
                     rgb_buf,
                     chunk_len,
@@ -177,11 +149,9 @@ impl LatentEpisodeCache {
                     w as usize,
                     device,
                     expected_elems,
-                )?;
-                latents.extend_from_slice(&z_vals);
-
+                )?);
                 if let Some(ref mut flipped_out) = latents_flipped {
-                    let zf_vals = encode_rgb_chunk(
+                    flipped_out.extend_from_slice(&encode_rgb_chunk(
                         vae,
                         rgb_flip_buf,
                         chunk_len,
@@ -189,11 +159,8 @@ impl LatentEpisodeCache {
                         w as usize,
                         device,
                         expected_elems,
-                    )?;
-                    flipped_out.extend_from_slice(&zf_vals);
+                    )?);
                 }
-
-                start = end;
             }
 
             episodes.push(CachedLatentEpisode {
@@ -321,38 +288,15 @@ impl LatentEpisodeCache {
             ))
         })?;
         let [hz, wz] = self.latent_hw;
-        let t = Tensor::from_slice(slice, [1, self.latent_channels, hz, wz])?;
-        Ok(if device.is_cpu() { t } else { t.to_device(device)? })
+        to_device_if_needed(Tensor::from_slice(slice, [1, self.latent_channels, hz, wz])?, device)
     }
 
     /// Total host memory (bytes) occupied by the stored `f32` latent buffers.
     pub fn memory_bytes(&self) -> usize {
         self.episodes
             .iter()
-            .map(|e| {
-                let base = e.latents.len() * size_of::<f32>();
-                let flip = e.latents_flipped.as_ref().map_or(0, |v| v.len() * size_of::<f32>());
-                base + flip
-            })
+            .map(|e| (e.latents.len() + e.latents_flipped.as_ref().map_or(0, Vec::len)) * size_of::<f32>())
             .sum()
-    }
-}
-
-fn pack_rgb_01(rgb: &[u8], w: usize, h: usize, flip_lr: bool, dst: &mut [f32]) {
-    let plane = w * h;
-    let (r, rest) = dst.split_at_mut(plane);
-    let (g, b) = rest.split_at_mut(plane);
-    let inv255 = 1.0f32 / 255.0;
-    for y in 0..h {
-        let row_src = &rgb[y * w * 3..(y + 1) * w * 3];
-        let row_off = y * w;
-        for x in 0..w {
-            let dx = if flip_lr { w - 1 - x } else { x };
-            let px = &row_src[x * 3..x * 3 + 3];
-            r[row_off + dx] = px[0] as f32 * inv255;
-            g[row_off + dx] = px[1] as f32 * inv255;
-            b[row_off + dx] = px[2] as f32 * inv255;
-        }
     }
 }
 
@@ -366,14 +310,8 @@ fn encode_rgb_chunk(
     expected_elems: usize,
 ) -> Result<Vec<f32>> {
     with_autocast(false, || -> Result<Vec<f32>> {
-        let mut t = Tensor::from_vec(rgb_buf, [batch, 3, h, w])?;
-        if !device.is_cpu() {
-            t = t.to_device(device)?;
-        }
-        let z = vae.encode(&t)?;
-        let z_f32 = if z.dtype() == DType::F32 { z } else { z.to_dtype(DType::F32)? };
-        let z_cpu = if z_f32.device().is_cpu() { z_f32 } else { z_f32.to_device(Device::Cpu)? };
-        let vals = z_cpu.to_vec::<f32>()?;
+        let t = to_device_if_needed(Tensor::from_vec(rgb_buf, [batch, 3, h, w])?, device)?;
+        let vals = tensor_to_cpu_f32(&vae.encode(&t)?)?;
         if vals.len() != expected_elems {
             return Err(WorldError::Invalid(format!(
                 "LatentEpisodeCache: WorldVae::encode returned {} elems, expected {expected_elems}",

@@ -30,6 +30,10 @@ struct FlowWorldBenchEntry {
     seed: u64,
 }
 
+fn bench_err(e: impl std::fmt::Display) -> WorldBenchError {
+    WorldBenchError::Entry(e.to_string())
+}
+
 impl WorldEntry for FlowWorldBenchEntry {
     fn name(&self) -> &str {
         &self.name
@@ -42,15 +46,16 @@ impl WorldEntry for FlowWorldBenchEntry {
                 &ctx.context_actions,
                 Some(self.seed ^ ctx.episode_seed),
             )
-            .map_err(|e| WorldBenchError::Entry(e.to_string()))
+            .map_err(bench_err)
     }
 
     fn step(&mut self, action: &Action) -> folo_bench::world::Result<WorldStepPrediction> {
-        let out = self.engine.step(action).map_err(|e| WorldBenchError::Entry(e.to_string()))?;
-        let frame = out.frame_image().map_err(|e| WorldBenchError::Entry(e.to_string()))?;
-        let reward = out.reward().map_err(|e| WorldBenchError::Entry(e.to_string()))?;
-        let done = out.done().map_err(|e| WorldBenchError::Entry(e.to_string()))?;
-        Ok(WorldStepPrediction { frame, reward, done })
+        let out = self.engine.step(action).map_err(bench_err)?;
+        Ok(WorldStepPrediction {
+            frame: out.frame_image().map_err(bench_err)?,
+            reward: out.reward().map_err(bench_err)?,
+            done: out.done().map_err(bench_err)?,
+        })
     }
 }
 

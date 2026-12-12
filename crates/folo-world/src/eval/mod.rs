@@ -10,7 +10,7 @@ use folo_api::WorldEvalReport;
 use folo_data::world::{EnvConfig, WorldDataset};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, WorldError};
+use crate::error::{Result, check_pos_usize};
 use crate::model::WorldModel;
 use crate::rollout::RolloutEngine;
 use crate::sampler::SampleConfig;
@@ -77,20 +77,12 @@ impl WorldEvalConfig {
     /// Validate evaluation settings.
     pub fn validate(&self) -> Result<()> {
         self.sample.validate()?;
-        if self.horizon == 0 {
-            return Err(WorldError::Invalid("WorldEvalConfig::horizon must be >= 1".into()));
+        check_pos_usize(self.horizon, "WorldEvalConfig::horizon")?;
+        check_pos_usize(self.max_episodes, "WorldEvalConfig::max_episodes")?;
+        if self.counterfactual_pairs > 0 {
+            check_pos_usize(self.counterfactual_horizon, "WorldEvalConfig::counterfactual_horizon")?;
         }
-        if self.max_episodes == 0 {
-            return Err(WorldError::Invalid("WorldEvalConfig::max_episodes must be >= 1".into()));
-        }
-        if self.counterfactual_pairs > 0 && self.counterfactual_horizon == 0 {
-            return Err(WorldError::Invalid(
-                "WorldEvalConfig::counterfactual_horizon must be >= 1 when counterfactual_pairs > 0".into(),
-            ));
-        }
-        if self.eval_batch_size == 0 {
-            return Err(WorldError::Invalid("WorldEvalConfig::eval_batch_size must be >= 1".into()));
-        }
+        check_pos_usize(self.eval_batch_size, "WorldEvalConfig::eval_batch_size")?;
         Ok(())
     }
 }
