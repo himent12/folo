@@ -29,6 +29,7 @@ pub use catalog::markdown_table;
 pub use encoding::{decode, encode_jpeg, variant_seed};
 pub use render::{Rendered, render};
 pub use transform::{apply, moved_boxes};
+pub(crate) use transform::{low_light, sensor_noise};
 
 /// The JPEG quality of the canonical encoding of a variant ([`encode_jpeg`]).
 pub const CANONICAL_QUALITY: u8 = 95;
@@ -41,10 +42,10 @@ pub const REFERENCE_SIDE: f32 = 640.0;
 // ---------------------------------------------------------------------------------------------------------------
 
 /// `low_light`: exposure gain in linear light.
-const LOW_LIGHT_GAIN: [f32; 5] = [0.6, 0.4, 0.25, 0.15, 0.08];
+pub(crate) const LOW_LIGHT_GAIN: [f32; 5] = [0.6, 0.4, 0.25, 0.15, 0.08];
 /// `low_light`: noise level `n`; the noise is Gaussian in linear light with `σ = n · √(signal + 0.004)` (shot
 /// noise plus a read-noise floor).
-const LOW_LIGHT_NOISE: [f32; 5] = [0.02, 0.03, 0.04, 0.05, 0.06];
+pub(crate) const LOW_LIGHT_NOISE: [f32; 5] = [0.02, 0.03, 0.04, 0.05, 0.06];
 /// `overexposure`: exposure gain in linear light, clipped at white.
 const OVEREXPOSURE_GAIN: [f32; 5] = [1.3, 1.6, 2.0, 2.5, 3.2];
 /// `low_contrast`: the share of each value's deviation from the image's mean grey that is kept.
@@ -54,7 +55,7 @@ const DEFOCUS_SIGMA: [f32; 5] = [1.0, 2.0, 3.0, 4.5, 6.0];
 /// `motion_blur`: length of the linear blur in px at 640.
 const MOTION_LENGTH: [f32; 5] = [4.0, 8.0, 13.0, 19.0, 26.0];
 /// `sensor_noise`: Gaussian σ per pixel and channel, in 8-bit levels.
-const SENSOR_NOISE_SIGMA: [f32; 5] = [5.0, 12.0, 22.0, 34.0, 50.0];
+pub(crate) const SENSOR_NOISE_SIGMA: [f32; 5] = [5.0, 12.0, 22.0, 34.0, 50.0];
 /// `haze`: transmission, the share of the scene's own light that reaches the camera.
 const HAZE_TRANSMISSION: [f32; 5] = [0.82, 0.66, 0.52, 0.4, 0.3];
 /// `haze`: Gaussian σ of the scattering blur in px at 640.

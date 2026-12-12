@@ -78,15 +78,7 @@ pub fn apply(
             let taps = motion_kernel(MOTION_LENGTH[i] * px, seed);
             convolve_taps_u8(raw, w, h, &taps)
         }
-        Condition::SensorNoise => {
-            let sigma = SENSOR_NOISE_SIGMA[i];
-            map_rows(raw, w, |y, src, dst| {
-                let mut rng = row_rng(seed, y);
-                for (o, &v) in dst.iter_mut().zip(src) {
-                    *o = (v as f32 + sigma * gauss(&mut rng) + 0.5).clamp(0.0, 255.0) as u8;
-                }
-            })
-        }
+        Condition::SensorNoise => sensor_noise(raw, w, SENSOR_NOISE_SIGMA[i], seed),
         Condition::Haze => {
             let k = gaussian_kernel(HAZE_SIGMA[i] * px);
             let t = HAZE_TRANSMISSION[i];
@@ -222,8 +214,18 @@ fn map_values(raw: &[u8], w: usize, f: impl Fn(usize, u8) -> u8) -> Vec<u8> {
     })
 }
 
+/// Additive row-seeded Gaussian noise (per pixel and channel, in 8-bit levels).
+pub(crate) fn sensor_noise(raw: &[u8], w: usize, sigma: f32, seed: u64) -> Vec<u8> {
+    map_rows(raw, w, |y, src, dst| {
+        let mut rng = row_rng(seed, y);
+        for (o, &v) in dst.iter_mut().zip(src) {
+            *o = (v as f32 + sigma * gauss(&mut rng) + 0.5).clamp(0.0, 255.0) as u8;
+        }
+    })
+}
+
 /// Gain in linear light, then shot and read noise in linear light (per pixel and channel).
-fn low_light(raw: &[u8], w: usize, gain: f32, n: f32, seed: u64) -> Vec<u8> {
+pub(crate) fn low_light(raw: &[u8], w: usize, gain: f32, n: f32, seed: u64) -> Vec<u8> {
     let t = srgb();
     let s_lut: [f32; 256] = std::array::from_fn(|v| t.lin(v as u8) * gain);
     let sigma_lut: [f32; 256] = std::array::from_fn(|v| n * (s_lut[v] + 0.004).sqrt());

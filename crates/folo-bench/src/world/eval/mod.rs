@@ -9,9 +9,16 @@ mod counterfactual;
 mod horizon;
 mod tracking;
 
+use folo_data::Image;
+use folo_data::world::psnr;
+
+pub(crate) use counterfactual::{CfPrefix, CfPrefixSpec, build_cf_prefix, score_pixel_cf_frames};
+pub(crate) use horizon::RewardDoneAccum;
+pub(crate) use tracking::{EntityStepCounts, finalize_entity_tracking, score_step_entities_impl};
+
 use super::config::WorldBenchConfig;
-use super::report::{WorldBenchReport, WorldEnvReport};
-use super::{Result, WorldBenchError, WorldEntry, WorldStepPrediction};
+use super::report::{WorldBenchReport, WorldEnvReport, clean_f64};
+use super::{MAX_PSNR_DB, Result, WorldBenchError, WorldEntry, WorldStepPrediction};
 
 /// Evaluates `entry` across every configured environment in `cfg` and returns an aggregate [`WorldBenchReport`].
 pub fn evaluate_world_suite<E: WorldEntry + ?Sized>(
@@ -94,30 +101,42 @@ fn evaluate_world_entry_inner<E: WorldEntry + ?Sized>(
     ))
 }
 
-pub(super) fn validate_prediction(pred: &WorldStepPrediction, resolution: [u32; 2]) -> Result<()> {
-    let [w, h] = resolution;
-    if pred.frame.width != w || pred.frame.height != h {
-        return Err(WorldBenchError::Entry(format!(
-            "predicted frame size {}x{} does not match environment resolution {w}x{h}",
-            pred.frame.width, pred.frame.height
-        )));
+pub(crate) fn validate_frame_and_reward(
+    frame: Option<&Image>,
+    reward: Option<f32>,
+    resolution: [u32; 2],
+) -> std::result::Result<(), String> {
+    if let Some(frame) = frame {
+        let [w, h] = resolution;
+        if frame.width != w || frame.height != h {
+            return Err(format!(
+                "predicted frame size {}x{} does not match environment resolution {w}x{h}",
+                frame.width, frame.height
+            ));
+        }
+        let need = w as usize * h as usize * 3;
+        if frame.data.len() != need {
+            return Err(format!("predicted frame buffer has {} bytes, expected {need}", frame.data.len()));
+        }
     }
-    let need = w as usize * h as usize * 3;
-    if pred.frame.data.len() != need {
-        return Err(WorldBenchError::Entry(format!(
-            "predicted frame buffer has {} bytes, expected {need}",
-            pred.frame.data.len()
-        )));
-    }
-    if let Some(r) = pred.reward
+    if let Some(r) = reward
         && !r.is_finite()
     {
-        return Err(WorldBenchError::Entry(format!("predicted reward must be finite, got {r}")));
+        return Err(format!("predicted reward must be finite, got {r}"));
     }
     Ok(())
 }
 
-fn env_domain_tag(env_name: &str) -> u64 {
+pub(super) fn validate_prediction(pred: &WorldStepPrediction, resolution: [u32; 2]) -> Result<()> {
+    validate_frame_and_reward(Some(&pred.frame), pred.reward, resolution).map_err(WorldBenchError::Entry)
+}
+
+pub(crate) fn finite_psnr(a: &Image, b: &Image) -> std::result::Result<f64, folo_data::DataError> {
+    let raw = psnr(a, b)?;
+    Ok(if raw.is_finite() { clean_f64(raw.clamp(0.0, MAX_PSNR_DB)) } else { MAX_PSNR_DB })
+}
+
+pub(crate) fn env_domain_tag(env_name: &str) -> u64 {
     match env_name {
         "arena" => 0xA8E4_A000,
         "breakout" => 0xB8EA_0000,

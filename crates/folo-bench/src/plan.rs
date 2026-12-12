@@ -173,7 +173,7 @@ mod tests {
                 (Condition::LowLight, 1),
                 (Condition::LowLight, 3),
                 (Condition::LowLight, 5),
-                (Condition::Overexposure, 1)
+                (Condition::Overexposure, 1),
             ]
         );
         assert!(check_plan(&plan(vec![])).is_ok());
@@ -181,53 +181,44 @@ mod tests {
     }
 
     #[test]
-    fn unknown_conditions_fail() {
-        let e = check_plan(&plan(vec![pc("haze", &[1], 1.0), pc("fog", &[1], 1.0)])).unwrap_err();
-        assert!(e.contains("plan condition 2 is `fog`") && e.contains("haze"), "{e}");
-        assert!(check_plan(&plan(vec![pc("Haze", &[1], 1.0)])).is_err());
-        assert!(check_plan(&plan(vec![pc("haze", &[1], 1.0)])).is_ok());
-    }
-
-    #[test]
-    fn duplicates_fail() {
-        let e = check_plan(&plan(vec![pc("jpeg", &[1], 1.0), pc("jpeg", &[3], 1.0)])).unwrap_err();
-        assert!(e.contains("`jpeg` twice"), "{e}");
-        assert!(check_plan(&plan(vec![pc("jpeg", &[1], 1.0), pc("haze", &[3], 1.0)])).is_ok());
-    }
-
-    #[test]
-    fn severities_must_be_distinct_ascending_and_in_range() {
-        for bad in [&[][..], &[0], &[6], &[3, 1], &[1, 1], &[1, 2, 3, 4, 5, 5], &[2, 9]] {
-            let e = check_plan(&plan(vec![pc("defocus", bad, 1.0)])).unwrap_err();
-            assert!(e.contains("severities of `defocus`"), "{bad:?}: {e}");
+    fn check_plan_validation_and_normalization() {
+        let bad_cases = [
+            (vec![pc("haze", &[1], 1.0), pc("fog", &[1], 1.0)], "plan condition 2 is `fog`"),
+            (vec![pc("Haze", &[1], 1.0)], "plan condition 1 is `Haze`"),
+            (vec![pc("jpeg", &[1], 1.0), pc("jpeg", &[3], 1.0)], "`jpeg` twice"),
+            (vec![pc("defocus", &[], 1.0)], "severities of `defocus`"),
+            (vec![pc("defocus", &[0], 1.0)], "severities of `defocus`"),
+            (vec![pc("defocus", &[6], 1.0)], "severities of `defocus`"),
+            (vec![pc("defocus", &[3, 1], 1.0)], "severities of `defocus`"),
+            (vec![pc("defocus", &[1, 1], 1.0)], "severities of `defocus`"),
+            (vec![pc("defocus", &[1, 2, 3, 4, 5, 5], 1.0)], "severities of `defocus`"),
+            (vec![pc("haze", &[1], 0.0)], "weight of `haze`"),
+            (vec![pc("haze", &[1], -1.0)], "weight of `haze`"),
+            (vec![pc("haze", &[1], 10.001)], "weight of `haze`"),
+            (vec![pc("haze", &[1], f32::NAN)], "weight of `haze`"),
+            (vec![pc("haze", &[1], f32::INFINITY)], "weight of `haze`"),
+        ];
+        for (conds, needle) in bad_cases {
+            let err = check_plan(&plan(conds)).unwrap_err();
+            assert!(err.contains(needle), "expected {needle:?} in {err:?}");
         }
-        for good in [&[1][..], &[5], &[2, 4], &[1, 2, 3, 4, 5]] {
-            assert!(check_plan(&plan(vec![pc("defocus", good, 1.0)])).is_ok(), "{good:?}");
+        for good in [
+            vec![pc("haze", &[1], 0.001)],
+            vec![pc("jpeg", &[1, 2, 3, 4, 5], 10.0), pc("haze", &[2, 4], 1.0)],
+        ] {
+            assert!(check_plan(&plan(good)).is_ok());
         }
-    }
 
-    #[test]
-    fn weights_must_be_in_range() {
-        for bad in [0.0, -1.0, 10.001, f32::NAN, f32::INFINITY] {
-            let e = check_plan(&plan(vec![pc("haze", &[1], bad)])).unwrap_err();
-            assert!(e.contains("weight of `haze`"), "{bad}: {e}");
-        }
-        for good in [0.001, 1.0, 10.0] {
-            assert!(check_plan(&plan(vec![pc("haze", &[1], good)])).is_ok(), "{good}");
-        }
-    }
-
-    #[test]
-    fn text_is_trimmed_and_blank_is_none() {
         let mut p = plan(vec![pc("haze", &[1, 3], 2.0), pc("jpeg", &[5], 1.0)]);
         p.conditions[0].why = Some("  murky pond  ".into());
         p.conditions[1].why = Some("   ".into());
         p.rationale = Some("\n".into());
         p.designed_by = Some(BenchDesigner { agent: LabelAgentId::Codex, model: None });
         let n = check_plan(&p).unwrap();
-        assert_eq!(n.conditions[0].why.as_deref(), Some("murky pond"));
-        assert_eq!(n.conditions[1].why, None);
-        assert_eq!(n.rationale, None);
+        assert_eq!(
+            (n.conditions[0].why.as_deref(), &n.conditions[1].why, &n.rationale),
+            (Some("murky pond"), &None, &None)
+        );
         assert_eq!(n.designed_by, p.designed_by);
         assert_eq!(variants(&n), vec![(Condition::Haze, 1), (Condition::Haze, 3), (Condition::Jpeg, 5)]);
     }

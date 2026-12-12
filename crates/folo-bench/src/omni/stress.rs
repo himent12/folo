@@ -16,17 +16,12 @@ use folo_data::Image;
 use folo_data::world::FrameBox;
 
 use super::{OmniBenchError, Result};
-use crate::pixels::{convolve_separable_u8, for_rows, gauss, mix, row_rng, srgb};
+use crate::conditions::{LOW_LIGHT_GAIN, LOW_LIGHT_NOISE, SENSOR_NOISE_SIGMA, low_light, sensor_noise};
+use crate::pixels::{convolve_separable_u8, mix};
 
 /// Canonical stress condition names accepted by [`OmniBenchConfig::stress_conditions`].
 pub const SUPPORTED_STRESS_CONDITIONS: [&str; 4] = ["occlusion", "noise", "low_light", "motion_blur"];
 
-/// Additive noise standard deviation per severity `1..=5` (in 8-bit RGB levels, matching `folo-bench`).
-const NOISE_SIGMA: [f32; 5] = [5.0, 12.0, 22.0, 34.0, 50.0];
-/// Low-light linear gain attenuation per severity `1..=5` (matching `folo-bench`).
-const LOW_LIGHT_GAIN: [f32; 5] = [0.6, 0.4, 0.25, 0.15, 0.08];
-/// Low-light linear shot/read noise level per severity `1..=5` (matching `folo-bench`).
-const LOW_LIGHT_NOISE: [f32; 5] = [0.02, 0.03, 0.04, 0.05, 0.06];
 /// Relative width fraction for horizontal motion blur half-width per severity `1..=5`.
 const MOTION_BLUR_FRAC: [f32; 5] = [0.02, 0.04, 0.06, 0.09, 0.12];
 /// Relative frame side fraction for background blackout rectangles per severity `1..=5`.
@@ -133,9 +128,9 @@ pub fn apply_stress(
         OmniStressCondition::Occlusion => {
             apply_occlusion(&frame.data, w, h, boxes, severity, frame_idx, seed)
         }
-        OmniStressCondition::Noise => apply_noise(&frame.data, w, NOISE_SIGMA[idx], seed),
+        OmniStressCondition::Noise => sensor_noise(&frame.data, w, SENSOR_NOISE_SIGMA[idx], seed),
         OmniStressCondition::LowLight => {
-            apply_low_light(&frame.data, w, LOW_LIGHT_GAIN[idx], LOW_LIGHT_NOISE[idx], seed)
+            low_light(&frame.data, w, LOW_LIGHT_GAIN[idx], LOW_LIGHT_NOISE[idx], seed)
         }
         OmniStressCondition::MotionBlur => apply_motion_blur(&frame.data, w, h, severity, idx),
     };
@@ -212,36 +207,6 @@ fn fill_black_rect(data: &mut [u8], w: usize, h: usize, x0: usize, y0: usize, x1
     for y in y0..y1 {
         data[(y * w + x0) * 3..(y * w + x1) * 3].fill(0);
     }
-}
-
-fn apply_noise(raw: &[u8], w: usize, sigma: f32, seed: u64) -> Vec<u8> {
-    let stride = w * 3;
-    let mut out = vec![0u8; raw.len()];
-    for_rows(&mut out, stride, |y, dst| {
-        let src = &raw[y * stride..(y + 1) * stride];
-        let mut rng = row_rng(seed, y);
-        for (o, &v) in dst.iter_mut().zip(src) {
-            *o = (v as f32 + sigma * gauss(&mut rng) + 0.5).clamp(0.0, 255.0) as u8;
-        }
-    });
-    out
-}
-
-fn apply_low_light(raw: &[u8], w: usize, gain: f32, noise: f32, seed: u64) -> Vec<u8> {
-    let t = srgb();
-    let s_lut: [f32; 256] = std::array::from_fn(|v| t.lin(v as u8) * gain);
-    let sigma_lut: [f32; 256] = std::array::from_fn(|v| noise * (s_lut[v] + 0.004).sqrt());
-    let stride = w * 3;
-    let mut out = vec![0u8; raw.len()];
-    for_rows(&mut out, stride, |y, dst| {
-        let src = &raw[y * stride..(y + 1) * stride];
-        let mut rng = row_rng(seed, y);
-        for (o, &v) in dst.iter_mut().zip(src) {
-            let idx = v as usize;
-            *o = t.enc(s_lut[idx] + sigma_lut[idx] * gauss(&mut rng));
-        }
-    });
-    out
 }
 
 fn apply_motion_blur(raw: &[u8], w: usize, h: usize, severity: u8, idx: usize) -> Vec<u8> {
