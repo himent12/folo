@@ -4,22 +4,23 @@ use std::time::Instant;
 
 use folo_api::json;
 use folo_nn::Module;
-use folo_nn::io::{FileKind, FileMetadata, FloatDType, FoloFile, Namespace, TaskKind, write_export_any};
+use folo_nn::io::{FileKind, FileMetadata, FloatDType, FoloFile, TaskKind, write_export_any};
 use folo_world::{inspect_world_meta, load_world_weights};
 use serde_json::json;
 
-use crate::bench::{not_found_err, rt_err, usage_err};
+use crate::bench::{not_found_err, rt_err};
 use crate::cli::{WorldExportArgs, WorldExportDtypeArg, WorldInspectArgs};
 use crate::output::{CliError, Out};
 use crate::output_file::OutputFile;
 
-use super::{describe_action_space, format_bytes, solver_name, world_error, world_weights_error};
+use super::{
+    check_non_empty_path, count_model_params, describe_action_space, format_bytes, solver_name, world_error,
+    world_weights_error,
+};
 
 pub(super) fn export(args: WorldExportArgs, out: Out) -> Result<(), CliError> {
-    if let Some(ref output) = args.output
-        && output.as_os_str().is_empty()
-    {
-        return Err(usage_err("--output path must not be empty"));
+    if let Some(ref output) = args.output {
+        check_non_empty_path("--output", output)?;
     }
     if !args.model.exists() {
         return Err(not_found_err(
@@ -97,12 +98,7 @@ pub(super) fn inspect(args: WorldInspectArgs, out: Out) -> Result<(), CliError> 
         .as_custom_metadata()
         .ok_or_else(|| rt_err("invalid_weights", "world `.folo` file is missing custom metadata"))?;
     let bytes = std::fs::metadata(&args.model).map(|m| m.len()).unwrap_or(0);
-    let params: u64 = file
-        .tensor_infos()
-        .iter()
-        .filter(|t| Namespace::of(&t.name) == Namespace::Model)
-        .map(|t| t.shape.iter().fold(1u64, |acc, &d| acc.saturating_mul(d as u64)))
-        .sum();
+    let params = count_model_params(&file, |_| false);
     let kind = match cm.kind {
         FileKind::Weights => "weights",
         FileKind::Checkpoint => "checkpoint",

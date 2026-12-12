@@ -22,13 +22,16 @@ use folo_omni::{
 use folo_world::{SpatialCodec, WorldActionConfig, WorldVae};
 use serde_json::json;
 
-use crate::bench::{not_found_err, rt_err};
+use crate::bench::{not_found_err, record_event, rt_err};
 use crate::cli::OmniTrainArgs;
 use crate::output::{CliError, Out};
-use crate::train::{RUN_LOCK, RUN_MARKER, watch_interrupt, watch_stop_file};
+use crate::train::{RUN_LOCK, RUN_MARKER};
 use crate::world::train::{check_out_dir_safety, claim_run_dir};
 use crate::world::vae::load_world_vae_model;
-use crate::world::{device_label, invalid_config, open_world_dataset, parse_size, resolve_world_device};
+use crate::world::{
+    device_label, invalid_config, open_world_dataset, parse_size, require_non_empty_train,
+    resolve_world_device, run_weights_json, watch_run_stop,
+};
 
 use super::omni_error;
 use config::{
@@ -129,14 +132,10 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
     if args.resume.is_some() && args.output.is_some() {
         trainer.materialize_best_weights().map_err(|e| omni_error("omni train", e))?;
     }
-    let stop = Arc::new(AtomicBool::new(false));
-    watch_interrupt(
-        stop.clone(),
+    let stop = watch_run_stop(
+        args.output.as_deref(),
         "stopping omni training after the current batch (interrupt again to abort)…",
     );
-    if let Some(ref dir) = args.output {
-        watch_stop_file(dir, stop.clone());
-    }
 
     if let Some(ref tr) = transfer_report {
         out.record(&json!({
@@ -201,16 +200,10 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
     let secs = t0.elapsed().as_secs_f64();
 
     let status = if run_out.stopped { "stopped" } else { "completed" };
-    let weights_json = args.output.as_ref().map(|dir| {
-        let last = dir.join("weights").join("last.folo");
-        let best = dir.join("weights").join("best.folo");
-        let best_verified =
-            (trainer.materialized_best_path().is_some() || run_out.best_valid) && best.is_file();
-        json!({
-            "last_path": last.is_file().then(|| json::path(&last)),
-            "best_path": best_verified.then(|| json::path(&best)),
-        })
-    });
+    let weights_json = args
+        .output
+        .as_deref()
+        .map(|dir| run_weights_json(dir, trainer.materialized_best_path().is_some() || run_out.best_valid));
 
     let transfer_json = transfer_report.as_ref().map(|tr| {
         json!({
@@ -222,7 +215,7 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
         })
     });
 
-    let mut done_rec = json!({
+    out.record(&json!({
         "event": "done",
         "status": status,
         "mode": mode.as_str(),
@@ -264,9 +257,7 @@ pub(super) fn train(args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
         "output_dir": args.output.as_deref().map(json::path),
         "weights": weights_json,
         "seconds": secs,
-    });
-    folo_api::json::clean_floats(&mut done_rec);
-    out.record(&done_rec);
+    }));
     let map_summary = run_out.best_val_map50.map_or_else(String::new, |m| format!(", best_val_map50={m:.4}"));
     out.human(format!(
         "omni training {status}: {} epoch(s), {} step(s), final loss {:.4} (flow={:.4} det={:.4}){map_summary} in {secs:.2}s",
@@ -299,13 +290,11 @@ fn build_world_trainer(
     device: Device,
 ) -> Result<(OmniTrainer, Option<TransferReport>), CliError> {
     let loaded = open_world_dataset(&args.dataset)?;
-    if loaded.train.is_empty() {
-        return Err(rt_err(
-            "invalid_dataset",
-            format!("{} has no training episodes", json::path(&args.dataset)),
-        )
-        .hint("generate a box-annotated dataset with `folo omni synth`"));
-    }
+    require_non_empty_train(
+        &loaded,
+        &args.dataset,
+        "generate a box-annotated dataset with `folo omni synth`",
+    )?;
     let aux_train_ds: Option<Arc<dyn Dataset>> = match &args.aux_vision {
         Some(aux_path) => {
             let aux_str = aux_path.to_string_lossy();
@@ -573,12 +562,7 @@ fn run_epochs(
     out: Out,
 ) -> Result<TrainRunOutcome, CliError> {
     let mut on_epoch = |ep: &OmniEpochReport| {
-        let mut val = serde_json::to_value(ep).unwrap_or_else(|_| json!({}));
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert("event".into(), json!("epoch"));
-        }
-        folo_api::json::clean_floats(&mut val);
-        out.record(&val);
+        record_event(ep, "epoch", out);
         let mut val_parts = Vec::new();
         if let Some(p) = ep.val_psnr_1step {
             val_parts.push(format!("val_psnr={p:.2}dB"));
@@ -685,16 +669,14 @@ fn emit_step(
     loss: &OmniLossValues,
     out: Out,
 ) {
-    let mut rec = json!({
+    out.record(&json!({
         "event": "step",
         "step": step_in_run,
         "target_steps": target_steps,
         "total_step": total_step,
         "skipped": skipped,
         "loss": loss,
-    });
-    folo_api::json::clean_floats(&mut rec);
-    out.record(&rec);
+    }));
     let skip_tag = if skipped { " [skipped]" } else { "" };
     out.human(format!(
         "  step {:>4}/{target_steps}  loss={:.4} (flow={:.4} det={:.4} fdet={:.4}){skip_tag}",

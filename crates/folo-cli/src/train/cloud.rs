@@ -22,6 +22,7 @@ use crate::cli::bounds::{
     TRAIN_LR0, TRAIN_SCALE, UNIT_INTERVAL,
 };
 use crate::cli::{FormatArg, HeadArg, JsonEvents, OptimizerArg, TrainArgs};
+use crate::cloud::api_error;
 use crate::output::{CliError, ExitCode, Out};
 use crate::serve_lock::ServeLock;
 
@@ -448,14 +449,6 @@ fn emit_done(run: &Run, preemption: Option<&CloudPreemptionStatus>, out: Out) {
         msg.push_str(&format!("; {note} (limit {})", p.max_retries));
     }
     out.human(msg);
-}
-
-fn api_error(e: folo_server::error::Error) -> CliError {
-    let err = CliError::new(ExitCode::of(&e.body.code), &e.body.code, e.body.message);
-    match e.body.hint {
-        Some(h) => err.hint(h),
-        None => err,
-    }
 }
 
 #[cfg(test)]

@@ -16,13 +16,15 @@ use folo_omni::{
 use folo_world::{SampleConfig, WorldVae};
 use serde_json::json;
 
-use crate::bench::{io_err, rt_err, usage_err};
+use crate::bench::usage_err;
 use crate::cli::{OmniRlTrainArgs, bounds};
+use crate::dataset::canonical_target;
 use crate::output::{CliError, Out};
 use crate::world::vae::load_world_vae_model;
 use crate::world::{
-    describe_action_space, device_label, invalid_config, open_world_dataset, resolve_world_device,
-    solver_name,
+    check_bound_f64, check_bound_u64, check_non_empty_path, check_non_neg_f32, check_pos, check_unit_f32,
+    describe_action_space, device_label, ensure_parent_dir, invalid_config, open_world_dataset,
+    require_non_empty_train, resolve_world_device, solver_name,
 };
 
 use super::plan::parse_objectives;
@@ -65,75 +67,75 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
     }
 
     let loaded = open_world_dataset(&args.dataset)?;
-    if loaded.train.is_empty() {
-        return Err(rt_err(
-            "invalid_dataset",
-            format!("{} has no training episodes", json::path(&args.dataset)),
-        )
-        .hint("generate a box-annotated dataset with `folo omni synth`"));
-    }
+    require_non_empty_train(
+        &loaded,
+        &args.dataset,
+        "generate a box-annotated dataset with `folo omni synth`",
+    )?;
     let train_ds = loaded.train;
     check_omni_action_space_compat(&meta, train_ds.action_space(), "dataset")?;
 
     let resume_policy = match &args.resume {
         Some(path) => {
             let (ac, ac_meta) = load_omni_policy(path, device)?;
+            let p = json::path(path);
             if ac_meta.action_space != *train_ds.action_space() {
                 return Err(invalid_config(format!(
-                    "resumed policy {} action space ({}) does not match dataset action space ({})",
-                    json::path(path),
+                    "resumed policy {p} action space ({}) does not match dataset action space ({})",
                     describe_action_space(&ac_meta.action_space),
                     describe_action_space(train_ds.action_space()),
                 )));
             }
+            let c = &ac_meta.config;
+            let mismatch = |flag: &str, got: &str, field: &str, saved: &str| {
+                invalid_config(format!(
+                    "cannot change `{flag}` ({got}) when resuming policy {p} ({field}={saved})"
+                ))
+            };
             if let Some(hd) = args.hidden_dim
-                && hd != ac_meta.config.hidden_dim
+                && hd != c.hidden_dim
             {
-                return Err(invalid_config(format!(
-                    "cannot change `--hidden-dim` ({hd}) when resuming policy {} (hidden_dim={})",
-                    json::path(path),
-                    ac_meta.config.hidden_dim,
-                )));
+                return Err(mismatch(
+                    "--hidden-dim",
+                    &hd.to_string(),
+                    "hidden_dim",
+                    &c.hidden_dim.to_string(),
+                ));
             }
             if let Some(k) = args.critics
-                && k != ac_meta.config.num_critics
+                && k != c.num_critics
             {
-                return Err(invalid_config(format!(
-                    "cannot change `--critics` ({k}) when resuming policy {} (num_critics={})",
-                    json::path(path),
-                    ac_meta.config.num_critics,
-                )));
+                return Err(mismatch("--critics", &k.to_string(), "num_critics", &c.num_critics.to_string()));
             }
             if let Some(fm) = args.feature_mode
-                && fm.to_feature_mode() != ac_meta.config.feature_mode
+                && fm.to_feature_mode() != c.feature_mode
             {
-                return Err(invalid_config(format!(
-                    "cannot change `--feature-mode` ({}) when resuming policy {} (feature_mode={:?})",
+                return Err(mismatch(
+                    "--feature-mode",
                     fm.as_str(),
-                    json::path(path),
-                    ac_meta.config.feature_mode,
+                    "feature_mode",
+                    &format!("{:?}", c.feature_mode),
+                ));
+            }
+            if args.q_critic && !c.use_q_critic {
+                return Err(invalid_config(format!(
+                    "cannot enable `--q-critic` when resuming V-critic policy {p}"
                 )));
             }
-            if args.q_critic && !ac_meta.config.use_q_critic {
+            if args.no_q_critic && c.use_q_critic {
                 return Err(invalid_config(format!(
-                    "cannot enable `--q-critic` when resuming V-critic policy {}",
-                    json::path(path),
-                )));
-            }
-            if args.no_q_critic && ac_meta.config.use_q_critic {
-                return Err(invalid_config(format!(
-                    "cannot pass `--no-q-critic` when resuming Q-critic policy {}",
-                    json::path(path),
+                    "cannot pass `--no-q-critic` when resuming Q-critic policy {p}"
                 )));
             }
             if let Some(g) = args.simnorm_groups
-                && g != ac_meta.config.simnorm_groups
+                && g != c.simnorm_groups
             {
-                return Err(invalid_config(format!(
-                    "cannot change `--simnorm-groups` ({g}) when resuming policy {} (simnorm_groups={})",
-                    json::path(path),
-                    ac_meta.config.simnorm_groups,
-                )));
+                return Err(mismatch(
+                    "--simnorm-groups",
+                    &g.to_string(),
+                    "simnorm_groups",
+                    &c.simnorm_groups.to_string(),
+                ));
             }
             Some(ac)
         }
@@ -247,12 +249,12 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         "final_imagined_return": report.final_imagined_return,
         "return_scale": report.return_scale,
     });
-    ensure_output_parent(&args.output)?;
+    ensure_parent_dir(&args.output)?;
     check_output_not_overwriting_inputs(&args)?;
     save_omni_actor_critic(&args.output, &trained_ac, &action_space, Some(metrics_json))
         .map_err(|e| omni_error("omni rl-train", e))?;
 
-    let mut rec = json!({
+    out.record(&json!({
         "event": "done",
         "weights": json::path(&args.weights),
         "vae": args.vae.as_deref().map(json::path),
@@ -282,9 +284,7 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         "critics": ac_cfg.num_critics,
         "report": report,
         "elapsed_s": elapsed_s,
-    });
-    folo_api::json::clean_floats(&mut rec);
-    out.record(&rec);
+    }));
     out.human(format!(
         "omni rl-train complete: {} iter(s), actor_steps={}, critic_steps={}, critic_loss={:.4}, actor_loss={:.4}, imagined_ret={:+.3} -> {} in {elapsed_s:.2}s",
         report.iterations_completed,
@@ -319,24 +319,14 @@ fn run_rl_trainer<M: OmniModel>(
 }
 
 fn validate_rl_train_args(args: &OmniRlTrainArgs) -> Result<(), CliError> {
-    if args.weights.as_os_str().is_empty() {
-        return Err(usage_err("--weights path must not be empty"));
+    check_non_empty_path("--weights", &args.weights)?;
+    check_non_empty_path("--dataset", &args.dataset)?;
+    check_non_empty_path("--output", &args.output)?;
+    if let Some(ref vae) = args.vae {
+        check_non_empty_path("--vae", vae)?;
     }
-    if args.dataset.as_os_str().is_empty() {
-        return Err(usage_err("--dataset path must not be empty"));
-    }
-    if args.output.as_os_str().is_empty() {
-        return Err(usage_err("--output path must not be empty"));
-    }
-    if let Some(ref vae) = args.vae
-        && vae.as_os_str().is_empty()
-    {
-        return Err(usage_err("--vae path must not be empty"));
-    }
-    if let Some(ref resume) = args.resume
-        && resume.as_os_str().is_empty()
-    {
-        return Err(usage_err("--resume path must not be empty"));
+    if let Some(ref resume) = args.resume {
+        check_non_empty_path("--resume", resume)?;
     }
     if args.output.is_dir() {
         return Err(invalid_config(format!(
@@ -345,58 +335,31 @@ fn validate_rl_train_args(args: &OmniRlTrainArgs) -> Result<(), CliError> {
         )));
     }
     check_output_not_overwriting_inputs(args)?;
-    let check_pos = |name: &str, v: usize| -> Result<(), CliError> {
-        if !bounds::POSITIVE_INT.contains_u64(v as u64) {
-            return Err(invalid_config(format!("{name} must be at least 1, got {v}")));
-        }
-        Ok(())
-    };
-    check_pos("--iterations", args.iterations)?;
-    check_pos("--batch-size", args.batch_size)?;
-    check_pos("--horizon", args.horizon)?;
-    check_pos("--steps", args.steps)?;
+    for (flag, v) in [
+        ("--iterations", args.iterations),
+        ("--batch-size", args.batch_size),
+        ("--horizon", args.horizon),
+        ("--steps", args.steps),
+    ] {
+        check_pos(flag, v as u64)?;
+    }
     if let Some(hd) = args.hidden_dim {
-        check_pos("--hidden-dim", hd)?;
+        check_pos("--hidden-dim", hd as u64)?;
     }
-    if let Some(k) = args.critics
-        && !bounds::OMNI_RL_CRITICS.contains_u64(k as u64)
-    {
-        return Err(invalid_config(format!(
-            "--critics must be in 1..={}, got {k}",
-            folo_omni::rl::MAX_RL_CRITICS
-        )));
+    if let Some(k) = args.critics {
+        check_bound_u64(
+            "--critics",
+            k as u64,
+            bounds::OMNI_RL_CRITICS,
+            &format!("in 1..={}", folo_omni::rl::MAX_RL_CRITICS),
+        )?;
     }
-    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.gamma)) {
-        return Err(invalid_config(format!("--gamma must be finite in 0..=1, got {}", args.gamma)));
-    }
-    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.lambda)) {
-        return Err(invalid_config(format!("--lambda must be finite in 0..=1, got {}", args.lambda)));
-    }
-    if !bounds::TRAIN_LR0.contains_f64(args.actor_lr) {
-        return Err(invalid_config(format!("--actor-lr must be finite in (0, 10), got {}", args.actor_lr)));
-    }
-    if !bounds::TRAIN_LR0.contains_f64(args.critic_lr) {
-        return Err(invalid_config(format!("--critic-lr must be finite in (0, 10), got {}", args.critic_lr)));
-    }
-    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(args.offline_critic_weight)) {
-        return Err(invalid_config(format!(
-            "--offline-critic-weight must be finite and >= 0, got {}",
-            args.offline_critic_weight
-        )));
-    }
-    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(args.bc_weight)) {
-        return Err(invalid_config(format!("--bc-weight must be finite and >= 0, got {}", args.bc_weight)));
-    }
-    Ok(())
-}
-
-fn ensure_output_parent(path: &Path) -> Result<(), CliError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| io_err(format!("cannot create {}: {e}", json::path(parent))))?;
-    }
+    check_unit_f32("--gamma", args.gamma)?;
+    check_unit_f32("--lambda", args.lambda)?;
+    check_bound_f64("--actor-lr", args.actor_lr, bounds::TRAIN_LR0, "in (0, 10)")?;
+    check_bound_f64("--critic-lr", args.critic_lr, bounds::TRAIN_LR0, "in (0, 10)")?;
+    check_non_neg_f32("--offline-critic-weight", args.offline_critic_weight)?;
+    check_non_neg_f32("--bc-weight", args.bc_weight)?;
     Ok(())
 }
 
@@ -441,48 +404,7 @@ fn validate_latent_vae_against_weights(weights_path: &Path, vae: &WorldVae) -> R
 }
 
 fn resolve_target_path(path: &Path) -> PathBuf {
-    use std::path::Component;
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
-    }
-    let abs = if path.is_relative() {
-        std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf())
-    } else {
-        path.to_path_buf()
-    };
-    // Walk left-to-right, canonicalizing each existing prefix BEFORE collapsing `..` so symlinks
-    // followed by `..` resolve relative to the symlink target rather than lexically.
-    let mut cur = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if let Ok(canon) = std::fs::canonicalize(&cur) {
-                    cur = canon;
-                }
-                if matches!(cur.components().next_back(), Some(Component::Normal(_))) {
-                    cur.pop();
-                } else if !cur.has_root() {
-                    cur.push(comp);
-                }
-            }
-            Component::Normal(part) => {
-                cur.push(part);
-                if let Ok(canon) = std::fs::canonicalize(&cur) {
-                    cur = canon;
-                }
-            }
-            other => {
-                cur.push(other.as_os_str());
-                if cur.has_root()
-                    && let Ok(canon) = std::fs::canonicalize(&cur)
-                {
-                    cur = canon;
-                }
-            }
-        }
-    }
-    std::fs::canonicalize(&cur).unwrap_or(cur)
+    canonical_target(path).unwrap_or_else(|| path.to_path_buf())
 }
 
 fn check_output_not_overwriting_inputs(args: &OmniRlTrainArgs) -> Result<(), CliError> {

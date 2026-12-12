@@ -181,7 +181,7 @@ pub(super) fn check_convert_output_outside(
     Ok(())
 }
 
-pub(super) fn ensure_empty_output(dir: &Path) -> Result<(), CliError> {
+pub(crate) fn ensure_empty_output(dir: &Path) -> Result<(), CliError> {
     let busy = if dir.is_dir() {
         std::fs::read_dir(dir).map(|mut rd| rd.next().is_some()).unwrap_or(true)
     } else {
@@ -193,7 +193,7 @@ pub(super) fn ensure_empty_output(dir: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-pub(super) fn output_exists(dir: &Path, unfinished: bool) -> CliError {
+pub(crate) fn output_exists(dir: &Path, unfinished: bool) -> CliError {
     rt_err("output_exists", format!("{} exists and is not an empty folder", json::path(dir))).hint(
         if unfinished { folo_data::unfinished::HINT } else { "pick a new folder, or delete this one first" },
     )

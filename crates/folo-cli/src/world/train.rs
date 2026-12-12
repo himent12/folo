@@ -3,7 +3,6 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use folo_api::{WorldEvent, json};
@@ -15,15 +14,17 @@ use folo_world::{
 };
 use serde_json::json;
 
-use crate::bench::{io_err, not_found_err, rt_err, usage_err};
+use crate::bench::{io_err, not_found_err, record_event, rt_err, usage_err};
 use crate::cli::{WorldCacheArg, WorldTrainArgs, bounds};
 use crate::output::{CliError, Out};
-use crate::train::{RunClaim, watch_interrupt, watch_stop_file};
+use crate::train::RunClaim;
 
 use super::vae::load_world_vae_model;
 use super::{
+    check_bound_f64, check_bound_u64, check_non_empty_path, check_non_neg_f32, check_pos, check_unit_f32,
     describe_action_space, device_label, format_schedule, invalid_config, normalize_zero, open_world_dataset,
-    parse_schedule, parse_size, resolve_world_device, solver_name, world_error, world_weights_error,
+    parse_schedule, parse_size, require_non_empty_train, resolve_world_device, run_weights_json, solver_name,
+    watch_run_stop, world_error, world_weights_error,
 };
 
 pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
@@ -63,13 +64,11 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
     };
 
     let train_loaded = open_world_dataset(&args.data)?;
-    if train_loaded.train.is_empty() {
-        return Err(rt_err(
-            "invalid_dataset",
-            format!("{} has no training episodes", json::path(&args.data)),
-        )
-        .hint("generate a world dataset with `folo world synth` or add episodes to the `train` split"));
-    }
+    require_non_empty_train(
+        &train_loaded,
+        &args.data,
+        "generate a world dataset with `folo world synth` or add episodes to the `train` split",
+    )?;
     let val_ds: Option<Arc<dyn WorldDataset>> = if args.no_val {
         None
     } else if let Some(ref val_path) = args.val {
@@ -121,14 +120,10 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
         }
         None => None,
     };
-    let stop = Arc::new(AtomicBool::new(false));
-    watch_interrupt(
-        stop.clone(),
+    let stop = watch_run_stop(
+        args.out.as_deref(),
         "stopping world training after the current batch (interrupt again to abort)…",
     );
-    if let Some(ref dir) = args.out {
-        watch_stop_file(dir, stop.clone());
-    }
 
     let mut trainer = match (&args.resume, vae) {
         (Some(ckpt), Some(vae)) => WorldTrainer::resume_latent(ckpt, cfg.clone(), vae, train_ds, val_ds)
@@ -151,25 +146,14 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
                 s.step <= 1 || (s.steps_per_epoch > 0 && s.step.is_multiple_of(s.steps_per_epoch));
             if is_boundary || now.duration_since(last_step_emit) >= Duration::from_millis(100) {
                 last_step_emit = now;
-                let mut val = serde_json::to_value(s).unwrap_or_else(|_| json!({}));
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("event".into(), json!("step"));
-                }
-                out.record(&val);
+                record_event(&s, "step", out);
             }
         }
         WorldEvent::Epoch(ep) => {
-            let mut val = serde_json::to_value(&ep).unwrap_or_else(|_| json!({}));
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert("event".into(), json!("epoch"));
-            }
-            out.record(&val);
-            let val_str = match ep.val_psnr_1step {
-                Some(p) => {
-                    format!("  val_psnr={p:.2}dB  ssim={:.3}  acs={:.2}", ep.val_ssim_1step, ep.acs_acc)
-                }
-                None => String::new(),
-            };
+            record_event(&ep, "epoch", out);
+            let val_str = ep.val_psnr_1step.map_or_else(String::new, |p| {
+                format!("  val_psnr={p:.2}dB  ssim={:.3}  acs={:.2}", ep.val_ssim_1step, ep.acs_acc)
+            });
             out.human(format!(
                 "epoch {:>4}/{total_epochs}  loss={:.4} (flow={:.4} rew={:.4} done={:.4}){val_str}  {:.2}s",
                 ep.epoch,
@@ -193,13 +177,7 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
         WorldEvent::Status(st) => {
             out.record(&json!({ "event": "status", "status": st.status }));
         }
-        WorldEvent::Sample(sample) => {
-            let mut val = serde_json::to_value(&sample).unwrap_or_else(|_| json!({}));
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert("event".into(), json!("sample"));
-            }
-            out.record(&val);
-        }
+        WorldEvent::Sample(sample) => record_event(&sample, "sample", out),
         WorldEvent::Cloud(_) => {}
     });
 
@@ -237,14 +215,7 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
     let secs = t0.elapsed().as_secs_f64();
 
     let status = if summary.stopped { "stopped" } else { "completed" };
-    let weights_json = args.out.as_ref().map(|dir| {
-        let last = dir.join("weights").join("last.folo");
-        let best = dir.join("weights").join("best.folo");
-        json!({
-            "last_path": last.is_file().then(|| json::path(&last)),
-            "best_path": best.is_file().then(|| json::path(&best)),
-        })
-    });
+    let weights_json = args.out.as_deref().map(|d| run_weights_json(d, true));
     out.record(&json!({
         "event": "done",
         "status": status,
@@ -292,97 +263,48 @@ pub(super) fn train(args: WorldTrainArgs, out: Out) -> Result<(), CliError> {
 }
 
 fn validate_train_args(args: &WorldTrainArgs) -> Result<(), CliError> {
-    if !bounds::TRAIN_EPOCHS.contains_u64(u64::from(args.epochs)) {
-        return Err(invalid_config(format!("--epochs must be in 1..=10000, got {}", args.epochs)));
+    check_bound_u64("--epochs", u64::from(args.epochs), bounds::TRAIN_EPOCHS, "in 1..=10000")?;
+    for (flag, v) in [
+        ("--batch", args.batch),
+        ("--grad-accum", args.grad_accum),
+        ("--context", args.context),
+        ("--eval-episodes", args.eval_episodes),
+        ("--eval-horizon", args.eval_horizon),
+        ("--denoise-steps", args.denoise_steps),
+        ("--bptt-steps", args.bptt_steps),
+        ("--self-forcing-steps", args.self_forcing_steps),
+    ] {
+        check_pos(flag, v as u64)?;
     }
-    if !bounds::POSITIVE_INT.contains_u64(args.batch as u64) {
-        return Err(invalid_config("--batch must be at least 1"));
+    check_bound_f64("--lr", args.lr, bounds::TRAIN_LR0, "in (0, 10)")?;
+    check_bound_u64(
+        "--memory-channels",
+        args.memory_channels as u64,
+        bounds::WORLD_MEMORY_CHANNELS,
+        "0, 4, or a multiple of scale groups (8; 4 for tiny) in 4..=512",
+    )?;
+    if let Some(p) = args.self_forcing {
+        check_unit_f32("--self-forcing", p)?;
     }
-    if !bounds::POSITIVE_INT.contains_u64(args.grad_accum as u64) {
-        return Err(invalid_config("--grad-accum must be at least 1"));
-    }
-    if !bounds::POSITIVE_INT.contains_u64(args.context as u64) {
-        return Err(invalid_config("--context must be at least 1"));
-    }
-    if !bounds::TRAIN_LR0.contains_f64(args.lr) {
-        return Err(invalid_config(format!("--lr must be finite in (0, 10), got {}", args.lr)));
-    }
-    if !bounds::POSITIVE_INT.contains_u64(args.eval_episodes as u64) {
-        return Err(invalid_config("--eval-episodes must be at least 1"));
-    }
-    if !bounds::POSITIVE_INT.contains_u64(args.eval_horizon as u64) {
-        return Err(invalid_config("--eval-horizon must be at least 1"));
-    }
-    if !bounds::POSITIVE_INT.contains_u64(args.denoise_steps as u64) {
-        return Err(invalid_config("--denoise-steps must be at least 1"));
-    }
-    if !bounds::WORLD_MEMORY_CHANNELS.contains_u64(args.memory_channels as u64) {
-        return Err(invalid_config(format!(
-            "--memory-channels must be 0, 4, or a multiple of scale groups (8; 4 for tiny) in 4..=512, got {}",
-            args.memory_channels
-        )));
-    }
-    if !bounds::POSITIVE_INT.contains_u64(args.bptt_steps as u64) {
-        return Err(invalid_config("--bptt-steps must be at least 1"));
-    }
-    if let Some(p) = args.self_forcing
-        && !bounds::UNIT_INTERVAL.contains_f64(f64::from(p))
-    {
-        return Err(invalid_config(format!("--self-forcing must be finite in 0..=1, got {p}")));
-    }
-    if !bounds::POSITIVE_INT.contains_u64(args.self_forcing_steps as u64) {
-        return Err(invalid_config("--self-forcing-steps must be at least 1"));
-    }
-    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(args.shortcut_weight)) {
-        return Err(invalid_config(format!(
-            "--shortcut-weight must be finite and >= 0, got {}",
-            args.shortcut_weight
-        )));
-    }
-    if !bounds::WORLD_SHORTCUT_DT.contains_f64(f64::from(args.shortcut_dt)) {
-        return Err(invalid_config(format!(
-            "--shortcut-dt must be finite in (0, 0.5], got {}",
-            args.shortcut_dt
-        )));
-    }
-    if !bounds::WORLD_SHORTCUT_FRACTION.contains_f64(f64::from(args.shortcut_fraction)) {
-        return Err(invalid_config(format!(
-            "--shortcut-fraction must be finite in (0, 1], got {}",
-            args.shortcut_fraction
-        )));
-    }
-    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(args.context_noise)) {
-        return Err(invalid_config(format!(
-            "--context-noise must be finite and >= 0, got {}",
-            args.context_noise
-        )));
-    }
-    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.context_noise_prob)) {
-        return Err(invalid_config(format!(
-            "--context-noise-prob must be finite in 0..=1, got {}",
-            args.context_noise_prob
-        )));
-    }
-    if let Some(n) = args.terminal_oversample
-        && !bounds::WORLD_TERMINAL_OVERSAMPLE.contains_u64(n as u64)
-    {
-        return Err(invalid_config(format!("--terminal-oversample must be in 1..=64, got {n}")));
+    check_non_neg_f32("--shortcut-weight", args.shortcut_weight)?;
+    check_bound_f64("--shortcut-dt", f64::from(args.shortcut_dt), bounds::WORLD_SHORTCUT_DT, "in (0, 0.5]")?;
+    check_bound_f64(
+        "--shortcut-fraction",
+        f64::from(args.shortcut_fraction),
+        bounds::WORLD_SHORTCUT_FRACTION,
+        "in (0, 1]",
+    )?;
+    check_non_neg_f32("--context-noise", args.context_noise)?;
+    check_unit_f32("--context-noise-prob", args.context_noise_prob)?;
+    if let Some(n) = args.terminal_oversample {
+        check_bound_u64("--terminal-oversample", n as u64, bounds::WORLD_TERMINAL_OVERSAMPLE, "in 1..=64")?;
     }
     let _ = parse_schedule(&args.schedule)?;
-    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(args.cfg)) {
-        return Err(invalid_config(format!("--cfg must be finite and >= 0, got {}", args.cfg)));
-    }
-    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.cfg_rescale)) {
-        return Err(invalid_config(format!(
-            "--cfg-rescale must be finite in 0..=1, got {}",
-            args.cfg_rescale
-        )));
-    }
+    check_non_neg_f32("--cfg", args.cfg)?;
+    check_unit_f32("--cfg-rescale", args.cfg_rescale)?;
     let _ = parse_size(&args.size, 8, 1024, 8)?;
-    if let Some(ref dir) = args.out
-        && dir.as_os_str().is_empty()
-    {
-        return Err(usage_err("--out directory path must not be empty"));
+    if let Some(ref dir) = args.out {
+        check_non_empty_path("--out directory", dir)?;
     }
     Ok(())
 }
@@ -448,111 +370,62 @@ fn build_train_config(
     let is_explicit = |id: &str| args.explicit.iter().any(|k| k == id);
     if let Some(mut saved) = resume_cfg {
         // Apply explicit overrides so runtime flags take effect and conflicting trajectory flags fail cleanly.
-        if is_explicit("scale") {
-            saved.model.scale = args.scale.to_world_scale();
+        macro_rules! set_if {
+            ($id:literal, $dst:expr, $val:expr) => {
+                if is_explicit($id) {
+                    $dst = $val;
+                }
+            };
         }
-        if is_explicit("size") {
-            saved.model.image_size = parse_size(&args.size, 8, 1024, 8)?;
-        }
-        if is_explicit("context") {
-            saved.model.context_len = args.context;
-        }
-        if is_explicit("batch") {
-            saved.batch_size = args.batch;
-        }
-        if is_explicit("grad_accum") {
-            saved.grad_accum_steps = args.grad_accum;
-        }
-        if is_explicit("lr") {
-            saved.lr0 = args.lr;
-        }
-        if is_explicit("optimizer") {
-            saved.optimizer = args.optimizer.to_optimizer();
-        }
-        if is_explicit("amp") {
-            saved.amp = args.amp;
-        }
-        if is_explicit("no_ema") {
-            saved.use_ema = !args.no_ema;
-        }
-        if is_explicit("seed") {
-            saved.seed = args.seed;
-        }
-        if is_explicit("epochs") {
-            saved.epochs = args.epochs;
-        }
-        if is_explicit("grad_checkpoint") {
-            saved.model.grad_checkpoint = args.grad_checkpoint;
-        }
-        if is_explicit("memory_channels") {
-            saved.model.memory_channels = args.memory_channels;
-        }
-        if is_explicit("bptt_steps") {
-            saved.bptt_steps = args.bptt_steps;
-        }
+        set_if!("scale", saved.model.scale, args.scale.to_world_scale());
+        set_if!("size", saved.model.image_size, parse_size(&args.size, 8, 1024, 8)?);
+        set_if!("context", saved.model.context_len, args.context);
+        set_if!("batch", saved.batch_size, args.batch);
+        set_if!("grad_accum", saved.grad_accum_steps, args.grad_accum);
+        set_if!("lr", saved.lr0, args.lr);
+        set_if!("optimizer", saved.optimizer, args.optimizer.to_optimizer());
+        set_if!("amp", saved.amp, args.amp);
+        set_if!("no_ema", saved.use_ema, !args.no_ema);
+        set_if!("seed", saved.seed, args.seed);
+        set_if!("epochs", saved.epochs, args.epochs);
+        set_if!("grad_checkpoint", saved.model.grad_checkpoint, args.grad_checkpoint);
+        set_if!("memory_channels", saved.model.memory_channels, args.memory_channels);
+        set_if!("bptt_steps", saved.bptt_steps, args.bptt_steps);
         if is_explicit("self_forcing")
             && let Some(p) = args.self_forcing
         {
             apply_resume_self_forcing(&mut saved.self_forcing_prob, p);
         }
-        if is_explicit("self_forcing_steps") {
-            saved.self_forcing_steps = args.self_forcing_steps;
-        }
-        if is_explicit("self_forcing_ramp_epochs") {
-            saved.self_forcing_ramp_epochs = args.self_forcing_ramp_epochs;
-        }
-        if is_explicit("shortcut_weight") {
-            saved.flow.shortcut_consistency_weight = normalize_zero(args.shortcut_weight);
-        }
-        if is_explicit("shortcut_dt") {
-            saved.flow.shortcut_dt = args.shortcut_dt;
-        }
-        if is_explicit("shortcut_fraction") {
-            saved.flow.shortcut_batch_fraction = args.shortcut_fraction;
-        }
-        if is_explicit("context_noise") {
-            saved.context_noise_std = normalize_zero(args.context_noise);
-        }
-        if is_explicit("context_noise_prob") {
-            saved.flow.context_noise_prob = normalize_zero(args.context_noise_prob);
-        }
+        set_if!("self_forcing_steps", saved.self_forcing_steps, args.self_forcing_steps);
+        set_if!("self_forcing_ramp_epochs", saved.self_forcing_ramp_epochs, args.self_forcing_ramp_epochs);
+        set_if!(
+            "shortcut_weight",
+            saved.flow.shortcut_consistency_weight,
+            normalize_zero(args.shortcut_weight)
+        );
+        set_if!("shortcut_dt", saved.flow.shortcut_dt, args.shortcut_dt);
+        set_if!("shortcut_fraction", saved.flow.shortcut_batch_fraction, args.shortcut_fraction);
+        set_if!("context_noise", saved.context_noise_std, normalize_zero(args.context_noise));
+        set_if!("context_noise_prob", saved.flow.context_noise_prob, normalize_zero(args.context_noise_prob));
         if is_explicit("terminal_oversample")
             && let Some(n) = args.terminal_oversample
         {
             saved.terminal_oversample = n;
         }
-        if is_explicit("cache") {
-            saved.cache_ram = matches!(args.cache, WorldCacheArg::Ram);
-        }
+        set_if!("cache", saved.cache_ram, matches!(args.cache, WorldCacheArg::Ram));
         if is_explicit("flip_augment") {
             let flip = build_flip_augment(train_ds)?;
             saved.augment.flip_lr = flip.flip_lr;
             saved.augment.flip_action_map = flip.flip_action_map;
         }
-        if is_explicit("eval_every") {
-            saved.eval_every = args.eval_every;
-        }
-        if is_explicit("eval_episodes") {
-            saved.eval_episodes = args.eval_episodes;
-        }
-        if is_explicit("eval_horizon") {
-            saved.eval_horizon = args.eval_horizon;
-        }
-        if is_explicit("solver") {
-            saved.sample.solver = args.solver.to_solver();
-        }
-        if is_explicit("denoise_steps") {
-            saved.sample.num_steps = args.denoise_steps;
-        }
-        if is_explicit("schedule") {
-            saved.sample.schedule = parse_schedule(&args.schedule)?;
-        }
-        if is_explicit("cfg") {
-            saved.sample.cfg_scale = normalize_zero(args.cfg);
-        }
-        if is_explicit("cfg_rescale") {
-            saved.sample.cfg_rescale = normalize_zero(args.cfg_rescale);
-        }
+        set_if!("eval_every", saved.eval_every, args.eval_every);
+        set_if!("eval_episodes", saved.eval_episodes, args.eval_episodes);
+        set_if!("eval_horizon", saved.eval_horizon, args.eval_horizon);
+        set_if!("solver", saved.sample.solver, args.solver.to_solver());
+        set_if!("denoise_steps", saved.sample.num_steps, args.denoise_steps);
+        set_if!("schedule", saved.sample.schedule, parse_schedule(&args.schedule)?);
+        set_if!("cfg", saved.sample.cfg_scale, normalize_zero(args.cfg));
+        set_if!("cfg_rescale", saved.sample.cfg_rescale, normalize_zero(args.cfg_rescale));
         if is_explicit("reward") || is_explicit("done") {
             if args.reward != args.done {
                 return Err(invalid_config(

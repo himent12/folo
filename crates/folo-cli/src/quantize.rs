@@ -13,6 +13,7 @@ use folo_vision::train::resolve_device;
 use folo_vision::{Detector, Precision};
 use serde_json::json;
 
+use crate::bench::usage_err as usage;
 use crate::cli::{F32PolicyArg, QuantMethodArg, QuantizeArgs, bounds};
 use crate::engine::{engine_error, open_dataset_splits};
 use crate::output::{CliError, ExitCode, Out};
@@ -20,10 +21,6 @@ use crate::output_file::OutputFile;
 
 fn nn_error(e: folo_nn::Error) -> CliError {
     engine_error("quantize", e.into())
-}
-
-fn usage(message: impl Into<String>) -> CliError {
-    CliError::new(ExitCode::Usage, "usage", message)
 }
 
 fn check_imgsz(imgsz: u32, from: &str) -> Result<(), CliError> {

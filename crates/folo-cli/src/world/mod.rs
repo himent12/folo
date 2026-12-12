@@ -4,29 +4,37 @@
 
 mod eval;
 mod export;
-mod plan;
+pub(crate) mod plan;
 mod prep;
 pub(crate) mod rollout;
 pub(crate) mod synth;
 pub(crate) mod train;
 pub(crate) mod vae;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use folo_api::{WorldActionSpace, WorldEnvInfo, WorldEnvList, json};
 use folo_core::Device;
-use folo_data::DataError;
 use folo_data::check::Severity;
 use folo_data::world::{
-    ALL_ENV_NAMES, ActionSpace, ActionStats, ENV_NAMES, EnvConfig, LoadedWorldDataset, WorldCheckOptions,
-    WorldDataset, WorldSplitStats, WorldStorage, check_world, compute_world_stats, create_env, open_world,
+    ALL_ENV_NAMES, Action, ActionSpace, ActionStats, ENV_NAMES, EnvConfig, EpisodeTransitions,
+    LoadedWorldDataset, WorldCheckOptions, WorldDataset, WorldSplitStats, WorldStorage, check_world,
+    compute_world_stats, create_env, open_world,
 };
+use folo_data::{DataError, Image, Split};
 use folo_nn::Module;
-use folo_world::{FlowWorldModel, OdeSolver, TimeSchedule, WorldError, WorldWeightsMeta, load_world_weights};
+use folo_nn::io::{FoloFile, Namespace};
+use folo_world::{
+    FlowWorldModel, OdeSolver, TimeSchedule, WorldActionConfig, WorldError, WorldVae, WorldWeightsMeta,
+    load_world_weights,
+};
 use serde_json::{Value, json};
 
 use crate::bench::{io_err, not_found_err, rt_err, usage_err};
+use crate::cli::bounds::{self, NumericBounds};
 use crate::cli::{WorldCheckArgs, WorldCommand, WorldStatsArgs};
 use crate::output::{CliError, ExitCode, Out};
 
@@ -456,12 +464,78 @@ pub(crate) fn world_data_error(e: DataError, path: &Path) -> CliError {
     }
 }
 
-pub(super) fn check_action_space_compat(
-    meta: &WorldWeightsMeta,
+pub(crate) fn check_non_empty_path(flag: &str, path: &Path) -> Result<(), CliError> {
+    if path.as_os_str().is_empty() {
+        return Err(usage_err(format!("{flag} path must not be empty")));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_pos(flag: &str, v: u64) -> Result<(), CliError> {
+    if !bounds::POSITIVE_INT.contains_u64(v) {
+        return Err(invalid_config(format!("{flag} must be at least 1, got {v}")));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_bound_u64(flag: &str, v: u64, b: NumericBounds, desc: &str) -> Result<(), CliError> {
+    if !b.contains_u64(v) {
+        return Err(invalid_config(format!("{flag} must be {desc}, got {v}")));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_bound_f64(flag: &str, v: f64, b: NumericBounds, desc: &str) -> Result<(), CliError> {
+    if !b.contains_f64(v) {
+        return Err(invalid_config(format!("{flag} must be finite {desc}, got {v}")));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_unit_f32(flag: &str, v: f32) -> Result<(), CliError> {
+    check_bound_f64(flag, f64::from(v), bounds::UNIT_INTERVAL, "in 0..=1")
+}
+
+pub(crate) fn check_non_neg_f32(flag: &str, v: f32) -> Result<(), CliError> {
+    check_bound_f64(flag, f64::from(v), bounds::NON_NEGATIVE_FLOAT, "and >= 0")
+}
+
+pub(crate) fn probe_env_action_space(
+    env_id: &str,
+    resolution: [u32; 2],
+    continuous: bool,
+) -> Result<ActionSpace, CliError> {
+    let cfg = EnvConfig { resolution, fps: 15.0, max_steps: 32, continuous: Some(continuous) };
+    Ok(create_env(env_id, cfg).map_err(|e| invalid_config(e.to_string()))?.action_space())
+}
+
+pub(crate) fn resolve_default_action_space(
+    saved: Option<&ActionSpace>,
+    action: &WorldActionConfig,
+) -> ActionSpace {
+    if let Some(space) = saved {
+        return space.clone();
+    }
+    match *action {
+        WorldActionConfig::Discrete { num_actions } => {
+            ActionSpace::Discrete { names: (0..num_actions).map(|i| format!("action_{i}")).collect() }
+        }
+        WorldActionConfig::Continuous { dim } => ActionSpace::Continuous {
+            dim,
+            names: (0..dim).map(|i| format!("dim_{i}")).collect(),
+            low: vec![-1.0; dim],
+            high: vec![1.0; dim],
+        },
+    }
+}
+
+pub(crate) fn check_action_space_compat_raw(
+    expected: Option<&ActionSpace>,
+    model_action: &WorldActionConfig,
     candidate: &ActionSpace,
     source_label: &str,
 ) -> Result<(), CliError> {
-    if let Some(ref expected) = meta.action_space {
+    if let Some(expected) = expected {
         if expected != candidate {
             return Err(invalid_config(format!(
                 "{source_label} action space ({}) does not match model action space ({})",
@@ -471,15 +545,211 @@ pub(super) fn check_action_space_compat(
         }
         return Ok(());
     }
-    let cand_cfg =
-        folo_world::WorldActionConfig::from_action_space(candidate).map_err(|e| world_error("world", e))?;
-    if cand_cfg != meta.model.action {
+    let cand_cfg = WorldActionConfig::from_action_space(candidate).map_err(|e| world_error("world", e))?;
+    if cand_cfg != *model_action {
         return Err(invalid_config(format!(
-            "{source_label} action space {cand_cfg:?} does not match model {:?}",
-            meta.model.action
+            "{source_label} action space {cand_cfg:?} does not match model {model_action:?}"
         )));
     }
     Ok(())
+}
+
+pub(super) fn check_action_space_compat(
+    meta: &WorldWeightsMeta,
+    candidate: &ActionSpace,
+    source_label: &str,
+) -> Result<(), CliError> {
+    check_action_space_compat_raw(meta.action_space.as_ref(), &meta.model.action, candidate, source_label)
+}
+
+pub(super) fn load_vae_for_world_model(
+    meta: &WorldWeightsMeta,
+    model_path: &Path,
+    vae_path: Option<&Path>,
+    device: Device,
+    verb: &str,
+) -> Result<Option<WorldVae>, CliError> {
+    match (meta.model.latent_space, vae_path) {
+        (true, None) => Err(invalid_config(format!(
+            "{} is a latent-space world model (latent_channels={}) and requires `--vae <PATH>`",
+            json::path(model_path),
+            meta.model.latent_channels,
+        ))
+        .hint("pass `--vae <PATH>` pointing to the matching `.folo` WorldVae weights")),
+        (false, Some(_)) => Err(invalid_config(format!(
+            "{} is a pixel-space world model and cannot be paired with `--vae`",
+            json::path(model_path),
+        ))
+        .hint(format!("omit `--vae` when {verb} a pixel-space world model"))),
+        (true, Some(p)) => Ok(Some(vae::load_world_vae_model(p, device)?.0)),
+        (false, None) => Ok(None),
+    }
+}
+
+pub(crate) fn load_rgb_image(path: &Path) -> Result<Image, CliError> {
+    if !path.exists() {
+        return Err(not_found_err("image_not_found", format!("{} does not exist", json::path(path)))
+            .hint("pass a readable `.png`, `.jpg`, `.jpeg`, `.bmp`, or `.webp` image path"));
+    }
+    let rgb = image::open(path)
+        .map_err(|e| rt_err("image_decode_failed", format!("cannot decode image {}: {e}", json::path(path))))?
+        .to_rgb8();
+    Image::from_raw(rgb.width(), rgb.height(), rgb.into_raw())
+        .map_err(|e| rt_err("image_decode_failed", format!("invalid RGB image {}: {e}", json::path(path))))
+}
+
+pub(crate) fn list_frame_files(dir: &Path, empty_hint: &str) -> Result<Vec<PathBuf>, CliError> {
+    if !dir.exists() {
+        return Err(not_found_err("path_not_found", format!("{} does not exist", json::path(dir)))
+            .hint("pass a directory containing `.png` / `.jpg` frames for `--frames`"));
+    }
+    if !dir.is_dir() {
+        return Err(invalid_config(format!("--frames {} is not a directory", json::path(dir)))
+            .hint("pass a directory of image frames"));
+    }
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)
+        .map_err(|e| io_err(format!("cannot read --frames {}: {e}", json::path(dir))))?
+    {
+        let p = entry.map_err(|e| io_err(format!("cannot list --frames {}: {e}", json::path(dir))))?.path();
+        if p.is_file()
+            && p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp")
+            })
+        {
+            files.push(p);
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        return Err(rt_err(
+            "invalid_dataset",
+            format!(
+                "--frames {} contains no supported image files (.png/.jpg/.jpeg/.bmp/.webp)",
+                json::path(dir)
+            ),
+        )
+        .hint(empty_hint));
+    }
+    Ok(files)
+}
+
+pub(crate) fn extract_transition_action(
+    space: &ActionSpace,
+    trans: &EpisodeTransitions,
+    idx: usize,
+) -> Option<Action> {
+    match space {
+        ActionSpace::Discrete { .. } => trans.actions_discrete.get(idx).copied().map(Action::Discrete),
+        ActionSpace::Continuous { dim, .. } => {
+            let start = idx.checked_mul(*dim)?;
+            let end = start.checked_add(*dim)?;
+            trans.actions_continuous.get(start..end).map(|s| Action::Continuous(s.to_vec()))
+        }
+    }
+}
+
+pub(crate) fn open_world_episode<'a>(
+    loaded: &'a LoadedWorldDataset,
+    data_path: &Path,
+    split: Split,
+    episode: Option<usize>,
+) -> Result<(&'a dyn WorldDataset, usize), CliError> {
+    let split_ds = loaded.split(split);
+    if split_ds.is_empty() {
+        return Err(rt_err(
+            "invalid_dataset",
+            format!("split `{split}` in {} has no episodes", json::path(data_path)),
+        )
+        .hint("pass `--split train` or generate a dataset with a non-empty validation split"));
+    }
+    let ep_idx = episode.unwrap_or(0);
+    if ep_idx >= split_ds.len() {
+        return Err(not_found_err(
+            "world_episode_not_found",
+            format!(
+                "episode index {ep_idx} is out of range for split `{split}` (has {} episode(s))",
+                split_ds.len()
+            ),
+        )
+        .hint(format!("pass `--episode` in 0..{}", split_ds.len())));
+    }
+    Ok((split_ds, ep_idx))
+}
+
+pub(crate) fn require_non_empty_train(
+    loaded: &LoadedWorldDataset,
+    data_path: &Path,
+    hint: &str,
+) -> Result<(), CliError> {
+    if loaded.train.is_empty() {
+        return Err(rt_err("invalid_dataset", format!("{} has no training episodes", json::path(data_path)))
+            .hint(hint));
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), CliError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| io_err(format!("cannot create {}: {e}", json::path(parent))))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn watch_run_stop(dir: Option<&Path>, interrupt_msg: &'static str) -> Arc<AtomicBool> {
+    let stop = Arc::new(AtomicBool::new(false));
+    crate::train::watch_interrupt(stop.clone(), interrupt_msg);
+    if let Some(d) = dir {
+        crate::train::watch_stop_file(d, stop.clone());
+    }
+    stop
+}
+
+pub(crate) fn run_weights_json(dir: &Path, best_ok: bool) -> Value {
+    let (last, best) = (dir.join("weights/last.folo"), dir.join("weights/best.folo"));
+    json!({
+        "last_path": last.is_file().then(|| json::path(&last)),
+        "best_path": (best_ok && best.is_file()).then(|| json::path(&best)),
+    })
+}
+
+pub(crate) fn count_model_params(file: &FoloFile, exclude: impl Fn(&str) -> bool) -> u64 {
+    file.tensor_infos()
+        .iter()
+        .filter(|t| Namespace::of(&t.name) == Namespace::Model && !exclude(&t.name))
+        .map(|t| t.shape.iter().fold(1u64, |acc, &d| acc.saturating_mul(d as u64)))
+        .sum()
+}
+
+pub(super) fn world_file_error(path: &Path, e: WorldError, kind: &str, hint: &str) -> CliError {
+    match e {
+        WorldError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+            not_found_err("world_model_not_found", format!("{} does not exist", json::path(path)))
+        }
+        WorldError::Nn(folo_nn::Error::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            not_found_err("world_model_not_found", format!("{} does not exist", json::path(path)))
+        }
+        WorldError::Invalid(msg) => rt_err(
+            "invalid_weights",
+            folo_api::codes::cap(
+                &format!("{} is not a valid {kind} `.folo` file ({msg})", json::path(path)),
+                folo_api::codes::MAX_MESSAGE_CHARS,
+            ),
+        )
+        .hint(hint),
+        WorldError::Nn(nn_err) => rt_err(
+            "invalid_weights",
+            folo_api::codes::cap(
+                &format!("{} is not a readable `.folo` weights file ({nn_err})", json::path(path)),
+                folo_api::codes::MAX_MESSAGE_CHARS,
+            ),
+        )
+        .hint(hint),
+        other => world_error("world", other),
+    }
 }
 
 pub(super) fn load_world_model(
@@ -502,35 +772,15 @@ pub(super) fn load_world_model(
 }
 
 pub(super) fn world_weights_error(path: &Path, e: WorldError) -> CliError {
-    match e {
-        WorldError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => not_found_err(
-            "world_model_not_found",
-            format!("{} does not exist", json::path(path)),
-        ),
-        WorldError::Nn(folo_nn::Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-            not_found_err("world_model_not_found", format!("{} does not exist", json::path(path)))
-        }
-        WorldError::Invalid(msg) => rt_err(
-            "invalid_weights",
-            folo_api::codes::cap(
-                &format!("{} is not a valid world `.folo` file ({msg})", json::path(path)),
-                folo_api::codes::MAX_MESSAGE_CHARS,
-            ),
-        )
-        .hint("pass a `.folo` file with `folo.task = \"world\"` produced by `folo world train` or `folo world export`"),
-        WorldError::Nn(nn_err) => rt_err(
-            "invalid_weights",
-            folo_api::codes::cap(
-                &format!("{} is not a readable `.folo` weights file ({nn_err})", json::path(path)),
-                folo_api::codes::MAX_MESSAGE_CHARS,
-            ),
-        )
-        .hint("pass a `.folo` file with `folo.task = \"world\"` produced by `folo world train` or `folo world export`"),
-        other => world_error("world", other),
-    }
+    world_file_error(
+        path,
+        e,
+        "world",
+        "pass a `.folo` file with `folo.task = \"world\"` produced by `folo world train` or `folo world export`",
+    )
 }
 
-pub(super) fn world_error(command: &str, e: WorldError) -> CliError {
+pub(crate) fn world_error(command: &str, e: WorldError) -> CliError {
     let msg = folo_api::codes::cap(&e.to_string(), folo_api::codes::MAX_MESSAGE_CHARS);
     match e {
         WorldError::Invalid(_) => {

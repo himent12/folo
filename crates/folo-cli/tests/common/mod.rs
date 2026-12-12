@@ -397,3 +397,145 @@ pub fn read_folo_meta(path: &Path) -> BTreeMap<String, String> {
         .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
         .collect()
 }
+
+pub fn assert_describe_has(path: &[&str], field: &str, wants: &[&str]) -> Value {
+    let mut args = vec!["describe"];
+    args.extend_from_slice(path);
+    let desc = cmd_ok(&args, "");
+    let got: Vec<&str> = varr(&desc[field]).iter().map(|c| vs(&c["name"])).collect();
+    for want in wants {
+        assert!(
+            got.contains(want),
+            "missing `{want}` in `folo describe {}` {field}: {got:?}",
+            path.join(" ")
+        );
+    }
+    desc
+}
+
+pub fn assert_near(v: &Value, want: f64, tol: f64) {
+    let got = v.as_f64().unwrap_or_else(|| panic!("expected number, got {v}"));
+    assert!((got - want).abs() < tol, "expected {want} +/- {tol}, got {got}");
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn save_tiny_omni(
+    path: &Path,
+    env_name: &str,
+    context_len: usize,
+    continuous: bool,
+    save_action_space: bool,
+    object_prior: bool,
+    class_override: Option<Vec<String>>,
+    seed: u64,
+) -> (folo_omni::OmniModelConfig, folo_data::world::ActionSpace) {
+    let env = folo_data::world::create_env(
+        env_name,
+        folo_data::world::EnvConfig {
+            resolution: [32, 32],
+            max_steps: 16,
+            continuous: Some(continuous),
+            ..Default::default()
+        },
+    )
+    .expect("built-in env");
+    let space = env.action_space();
+    let act_cfg = folo_world::WorldActionConfig::from_action_space(&space).expect("action config");
+    let classes: Vec<String> = class_override.unwrap_or_else(|| {
+        folo_data::world::env_entity_classes(env_name)
+            .expect("env classes")
+            .iter()
+            .map(|c| (*c).to_string())
+            .collect()
+    });
+    let mut cfg = folo_omni::OmniModelConfig::new(
+        folo_omni::OmniScale::TinyTest,
+        [32, 32],
+        classes.len(),
+        context_len,
+        act_cfg,
+    )
+    .with_class_names(classes)
+    .with_reward_done(true);
+    if object_prior {
+        cfg = cfg.with_object_prior(true);
+    }
+    let model = folo_omni::FoloOmniModel::new(cfg.clone(), &mut folo_core::rng::Rng::seed(seed))
+        .expect("construct tiny omni");
+    let meta = folo_omni::OmniWeightsMeta::new(
+        cfg.clone(),
+        folo_world::OdeSolver::Euler,
+        1,
+        save_action_space.then(|| space.clone()),
+    )
+    .expect("omni meta");
+    folo_omni::save_omni_weights(path, &model, &meta, None).expect("save tiny omni");
+    (cfg, space)
+}
+
+pub fn save_tiny_policy(
+    path: &Path,
+    mcfg: &folo_omni::OmniModelConfig,
+    space: &folo_data::world::ActionSpace,
+    seed: u64,
+) {
+    let ac_cfg = folo_omni::OmniActorCriticConfig::for_model(mcfg).with_hidden_dim(16).with_num_critics(1);
+    let ac = folo_omni::OmniActorCritic::new(ac_cfg, &mut folo_core::rng::Rng::seed(seed))
+        .expect("construct tiny policy");
+    folo_omni::save_omni_actor_critic(path, &ac, space, None).expect("save tiny policy");
+}
+
+pub fn save_tiny_vae(path: &Path, seed: u64, latent_scale: f32) -> folo_world::WorldVaeConfig {
+    let cfg = folo_world::WorldVaeConfig::new(4, 4)
+        .with_base_channels(8)
+        .with_groups(4)
+        .with_latent_scale(latent_scale);
+    let vae =
+        folo_world::WorldVae::new(cfg.clone(), &mut folo_core::rng::Rng::seed(seed)).expect("tiny WorldVae");
+    folo_world::save_world_vae(path, &vae, &folo_world::WorldVaeMeta::new(cfg.clone()).unwrap(), None)
+        .expect("save tiny WorldVae");
+    cfg
+}
+
+pub fn save_tiny_world(
+    path: &Path,
+    env_name: &str,
+    continuous: bool,
+    latent_channels: Option<usize>,
+    reward_done: bool,
+    seed: u64,
+) {
+    use folo_nn::Module;
+    let space = folo_data::world::create_env(
+        env_name,
+        folo_data::world::EnvConfig {
+            resolution: [32, 32],
+            continuous: Some(continuous),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .action_space();
+    let act = if continuous {
+        folo_world::WorldActionConfig::Continuous { dim: space.size() }
+    } else {
+        folo_world::WorldActionConfig::Discrete { num_actions: space.size() }
+    };
+    let mut cfg = folo_world::WorldModelConfig::new(folo_world::WorldScale::TinyTest, [32, 32], 2, act)
+        .with_reward_done(reward_done);
+    if let Some(ch) = latent_channels {
+        cfg = cfg.with_latent_channels(ch);
+    }
+    let model = folo_world::FlowWorldModel::new(cfg.clone(), &mut folo_core::rng::Rng::seed(seed)).unwrap();
+    let mut rng = folo_core::rng::Rng::seed(seed.wrapping_add(73));
+    {
+        let _g = folo_core::no_grad();
+        for (name, p) in model.named_parameters() {
+            if name.starts_with("out_conv.") || name.contains("reward_done_head.") {
+                p.copy_from(&folo_core::Tensor::randn(p.dims(), 0.0, 0.12, &mut rng)).unwrap();
+            }
+        }
+    }
+    let meta = folo_world::WorldWeightsMeta::new(cfg, folo_world::OdeSolver::Euler, 1, Some(space)).unwrap();
+    folo_world::save_world_weights(path, &model, &meta, None).unwrap();
+}

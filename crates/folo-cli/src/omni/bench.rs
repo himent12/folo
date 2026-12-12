@@ -14,37 +14,28 @@ use folo_omni::OmniWeightsMeta;
 use folo_vision::nms::NmsConfig;
 use folo_world::SampleConfig;
 
-use crate::bench::{io_err, rt_err, usage_err};
-use crate::cli::{OmniBenchArgs, bounds};
+use crate::bench::rt_err;
+use crate::cli::OmniBenchArgs;
 use crate::output::{CliError, Out};
 use crate::output_file::OutputFile;
-use crate::world::{device_label, invalid_config, resolve_world_device, solver_name, validate_env_name};
+use crate::world::{
+    check_non_empty_path, check_pos, check_unit_f32, device_label, ensure_parent_dir, invalid_config,
+    resolve_world_device, solver_name, validate_env_name,
+};
 
 use super::bench_entry::FoloOmniBenchEntry;
 use super::{check_omni_action_space_compat, load_omni_model, model_size_u32, omni_error};
 
 pub(super) fn bench(args: OmniBenchArgs, out: Out) -> Result<(), CliError> {
-    if !bounds::POSITIVE_INT.contains_u64(args.episodes as u64) {
-        return Err(invalid_config("--episodes must be at least 1"));
+    check_pos("--episodes", args.episodes as u64)?;
+    check_pos("--horizon", args.horizon as u64)?;
+    if let Some(steps) = args.denoise_steps {
+        check_pos("--denoise-steps", steps as u64)?;
     }
-    if !bounds::POSITIVE_INT.contains_u64(args.horizon as u64) {
-        return Err(invalid_config("--horizon must be at least 1"));
-    }
-    if let Some(steps) = args.denoise_steps
-        && !bounds::POSITIVE_INT.contains_u64(steps as u64)
-    {
-        return Err(invalid_config("--denoise-steps must be at least 1"));
-    }
-    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.conf)) {
-        return Err(invalid_config(format!("--conf must be finite in 0..=1, got {}", args.conf)));
-    }
-    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(args.iou)) {
-        return Err(invalid_config(format!("--iou must be finite in 0..=1, got {}", args.iou)));
-    }
+    check_unit_f32("--conf", args.conf)?;
+    check_unit_f32("--iou", args.iou)?;
     if let Some(ref out_path) = args.out {
-        if out_path.as_os_str().is_empty() {
-            return Err(usage_err("--out path must not be empty"));
-        }
+        check_non_empty_path("--out", out_path)?;
         if std::fs::symlink_metadata(out_path).is_ok() {
             return Err(rt_err("output_exists", format!("{} already exists", json::path(out_path)))
                 .hint("pick a new --out JSON path, or delete the existing file first"));
@@ -309,10 +300,7 @@ pub(super) fn parse_stress_specs(specs: &[String]) -> Result<Vec<(String, u8)>, 
 }
 
 fn write_report_json(path: &Path, report: &folo_api::OmniEvalReport) -> Result<(), CliError> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| io_err(format!("cannot create {}: {e}", json::path(parent))))?;
-    }
+    ensure_parent_dir(path)?;
     let bytes = serde_json::to_vec_pretty(report)
         .map_err(|e| rt_err("internal", format!("failed to serialize OmniEvalReport: {e}")))?;
     let mut output = OutputFile::new_explicit("omni bench", path.to_path_buf())?;
