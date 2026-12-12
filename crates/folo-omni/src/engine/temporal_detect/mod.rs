@@ -450,7 +450,12 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         // Fast GPU unified ForwardPlans path (single command list + single download_many readback).
         if !device.is_cpu()
             && self.plans_enabled.load(Ordering::Relaxed)
-            && crate::model::fast_infer::can_use_gpu_candidate_decode(device, &self.nms, self.iou_alpha)
+            && crate::model::fast_infer::can_use_gpu_candidate_decode(
+                device,
+                &self.nms,
+                self.iou_alpha,
+                &self.rollout.omni_model().detect_head,
+            )
             && let Some(out) = self.detect_next_gpu_planned(frame, prev_action_tensor.as_ref())?
         {
             return Ok(out);

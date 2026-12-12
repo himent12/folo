@@ -542,7 +542,7 @@ impl FoloOmniModel {
         iou_alpha: f32,
     ) -> Result<Option<Vec<Detection>>> {
         let dev = u8_img.device();
-        if !can_use_gpu_candidate_decode(dev, nms, iou_alpha) {
+        if !can_use_gpu_candidate_decode(dev, nms, iou_alpha, &self.detect_head) {
             return Ok(None);
         }
         let [px_h, px_w] = pixel_hw;
@@ -645,7 +645,7 @@ impl FoloOmniModel {
         let (s01, s2) = pack_strides_key(strides);
         let inputs = [&future.f3, &future.f4, &future.f5];
 
-        if can_use_gpu_candidate_decode(dev, nms, iou_alpha) {
+        if can_use_gpu_candidate_decode(dev, nms, iou_alpha, &self.detect_head) {
             let use_iou = has_iou_head && iou_alpha > 0.0;
             let eff_iou_alpha = if use_iou { iou_alpha } else { 0.0 };
             let anchors_t = cached_omni_anchors_tensor(dev, input_hw, strides)?;

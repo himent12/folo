@@ -214,7 +214,7 @@ impl OmniReflexRunner {
 
         if !device.is_cpu()
             && self.plans_enabled.load(Ordering::Relaxed)
-            && can_use_gpu_candidate_decode(device, &self.nms, self.iou_alpha)
+            && can_use_gpu_candidate_decode(device, &self.nms, self.iou_alpha, &omni.detect_head)
             && let Some(out) = self.step_gpu_planned(model, ac, frame)?
         {
             return Ok(out);

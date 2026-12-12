@@ -14,33 +14,39 @@ use crate::error::{OmniError, Result};
 pub(crate) const OMNI_CANDIDATE_READBACK: usize = 1024;
 
 /// Whether the fast in-plan GPU `Tensor::detect_candidates_with_iou` sparse decode path applies for
-/// `(device, nms, iou_alpha)` without changing semantics.
+/// the active detection head, suppression settings and fusion exponent.
 #[inline]
-pub(crate) fn can_use_gpu_candidate_decode(device: Device, nms: &NmsConfig, iou_alpha: f32) -> bool {
-    // The shader extracts a superset with one strict threshold. With no score
-    // adjustment the extraction floor is identical for O2m and O2o. Keep
-    // degenerate/subnormal cutoffs on the reference path (GPU flush-to-zero).
-    let floor = nms.candidate_conf();
-    // The host can preserve a subnormal sigmoid that the GPU flushes to
-    // zero. A small fusion exponent can then turn it into a large score.
-    // Both factors are at most one, so the smaller exponent bounds either
-    // contribution. At alpha = 1/2 this also covers a flushed product
-    // before sqrt. At the endpoints the unused factor drops out entirely.
-    if iou_alpha > 0.0 && iou_alpha < 1.0 {
-        let exponent = iou_alpha.min(1.0 - iou_alpha);
-        if floor <= f32::MIN_POSITIVE.powf(exponent) {
-            return false;
-        }
-    }
+pub(crate) fn can_use_gpu_candidate_decode(
+    device: Device,
+    nms: &NmsConfig,
+    iou_alpha: f32,
+    head: &crate::model::OmniDetectHead,
+) -> bool {
     !device.is_cpu()
-        && !nms.multi_label
+        && supports_candidate_config(nms, iou_alpha, head.has_iou_head.then_some(head.head_mode()))
+}
+
+fn supports_candidate_config(nms: &NmsConfig, iou_alpha: f32, quality_head: Option<HeadMode>) -> bool {
+    // A plan must use the same score arithmetic as eager inference. For
+    // instance, a fused sigmoid can move an inclusive validation score by
+    // more than one ULP. Always validate alpha, even if there is no IoU head.
+    if !(0.0..=1.0).contains(&iou_alpha) {
+        return false;
+    }
+    if let Some(mode) = quality_head
+        && iou_alpha > 0.0
+        && !folo_vision::model::v2::HeadOutputV2::gpu_iou_candidates_apply(mode, nms, iou_alpha)
+    {
+        return false;
+    }
+    // Without any score adjustment, a single strict extraction floor
+    // supplies both heads. The host applies per-class thresholds.
+    !nms.multi_label
         && nms.fusion == BoxFusion::None
         && nms.score == ScoreRule::None
-        && (f32::MIN_POSITIVE..1.0).contains(&floor)
+        && (f32::MIN_POSITIVE..1.0).contains(&nms.candidate_conf())
         && (0.0..=1.0).contains(&nms.conf)
         && nms.per_class_conf.as_ref().is_none_or(|m| m.values().all(|v| (0.0..=1.0).contains(v)))
-        && iou_alpha.is_finite()
-        && (0.0..=1.0).contains(&iou_alpha)
 }
 
 /// Run the single-kernel GPU `Tensor::detect_candidates_with_iou` decode inside a `ForwardPlans`
@@ -269,7 +275,7 @@ mod tests {
             conf_inclusive: true,
             ..NmsConfig::default()
         };
-        assert!(super::can_use_gpu_candidate_decode(folo_core::Device::Gpu(0), &nms, 0.0));
+        assert!(super::supports_candidate_config(&nms, 0.0, None));
         let o2m = super::decode_one_image_records(&records, HeadMode::O2m, &nms);
         assert_eq!(o2m.len(), 1);
         assert_eq!((o2m[0].class, o2m[0].score), (1, 0.125));
@@ -292,22 +298,35 @@ mod tests {
     fn unsupported_class_cutoffs_stay_on_the_reference_path() {
         for threshold in [0., f32::from_bits(2), -0.1, 1.1, f32::INFINITY, f32::NAN] {
             let nms = NmsConfig::default().with_per_class_conf([(1, threshold)].into());
-            assert!(!super::can_use_gpu_candidate_decode(folo_core::Device::Gpu(0), &nms, 0.5));
+            assert!(!super::supports_candidate_config(&nms, 0.5, None));
         }
     }
 
     #[test]
-    fn a_flushed_probability_must_not_exceed_the_extraction_floor_after_fusion() {
-        let dev = folo_core::Device::Gpu(0);
-        let nms = NmsConfig { conf: 0.7, per_class_conf: Some([(0, 0.15)].into()), ..Default::default() };
-        for alpha in [0.01, 0.99] {
-            assert!(!super::can_use_gpu_candidate_decode(dev, &nms, alpha));
+    fn quality_replay_uses_only_eager_compatible_score_math() {
+        use super::supports_candidate_config as eligible;
+        use folo_vision::nms::NmsKind;
+        let head = Some(HeadMode::O2m);
+        let mut nms = NmsConfig { conf: 0.7, per_class_conf: Some([(0, 0.15)].into()), ..Default::default() };
+        for alpha in [0.01, 0.99, 1.0] {
+            assert!(!eligible(&nms, alpha, head));
+            assert!(eligible(&nms, alpha, None));
         }
-        for alpha in [0.0, 0.5, 1.0] {
-            assert!(super::can_use_gpu_candidate_decode(dev, &nms, alpha));
+        for alpha in [-1.0, f32::NAN, f32::INFINITY, 1.1] {
+            assert!(!eligible(&nms, alpha, None));
         }
-        let small = NmsConfig { conf: f32::MIN_POSITIVE.sqrt(), ..Default::default() };
-        assert!(!super::can_use_gpu_candidate_decode(dev, &small, 0.5));
+        assert!(eligible(&NmsConfig::default(), 0.01, None));
+        assert!(eligible(&nms, 0.5, head));
+        assert!(!eligible(&NmsConfig { conf: f32::MIN_POSITIVE.sqrt(), ..Default::default() }, 0.5, head));
+        nms.conf_inclusive = true;
+        assert!(!eligible(&nms, 0.5, head));
+        assert!(eligible(&nms, 0.0, head));
+        nms.conf_inclusive = false;
+        for kind in [NmsKind::SoftLinear, NmsKind::MatrixLinear] {
+            nms.nms_kind = kind;
+            assert!(!eligible(&nms, 0.5, head));
+            assert!(eligible(&nms, 0.5, Some(HeadMode::O2o)));
+        }
     }
 
     #[test]

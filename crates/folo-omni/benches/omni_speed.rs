@@ -564,12 +564,8 @@ fn bench_planners(dtypes: &[(&str, DType)], dev: Device) {
 /// Compare per-class cutoffs on the reference and cached paths with identical images and weights.
 fn bench_reflex_thresholds(dtypes: &[(&str, DType)], dev: Device) {
     let frames = make_arena_frames(256, 8);
-    let nms = NmsConfig {
-        conf: 0.25,
-        per_class_conf: Some([(1, 0.14), (2, 0.45)].into()),
-        conf_inclusive: true,
-        ..NmsConfig::default()
-    };
+    let nms =
+        NmsConfig { conf: 0.25, per_class_conf: Some([(1, 0.14), (2, 0.45)].into()), ..NmsConfig::default() };
     for &(label, dtype) in dtypes {
         let model = make_omni_nano(256, 9, dtype, dev);
         for planned in [false, true] {
