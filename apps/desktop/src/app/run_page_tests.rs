@@ -96,6 +96,22 @@ fn run_history_on_completion_supersedes_held_and_failed_reads_and_draws_retry() 
 }
 
 #[test]
+fn cloud_instance_link_opens_the_matching_settings_row() {
+    let api = Arc::new(MockBackend::with_cloud_runs(4200, true).cloud_trouble());
+    let mut h = AppHarness::open_api_keys(api, 960., 620., Mode::Dark);
+    h.nav(Route::Run("run_c2e1".into()));
+    let id = h.read(|t| cloud_run(t).instance_id.unwrap());
+    h.activate_settle("cloud-instance");
+    h.check_eq(|t| t.route.clone(), Route::Settings);
+    assert!(h.is_focused(&format!("cloud-run-{id}")));
+    assert!(h.read(|t| t.page_scroll.offset().y < px(0.)));
+    h.nav(Route::Overview);
+    h.drive_settle(|t, w, cx| t.open_cloud_settings(Some("no-longer-listed".into()), w, cx));
+    assert!(h.is_focused("set-jump-Cloud"));
+    assert!(h.read(|t| t.cloud.reveal_instance.is_none() && t.page_scroll.offset().y < px(0.)));
+}
+
+#[test]
 fn cloud_phases_billing_warnings_silent_worker_ledger_and_spot_preemption() {
     use CloudPhase as CP;
     use PhaseState::*;

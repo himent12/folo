@@ -11,7 +11,7 @@ use super::{RunDivExt, hstack, tnum_sm, vstack};
 use crate::api::{
     CloudInstance, CloudPhase, Label, LogLevel, LogLine, Run, RunCloud, RunExt, RunStatus, time,
 };
-use crate::app::{FoloApp, Route, act};
+use crate::app::{FoloApp, act};
 use crate::cloud::PhaseState;
 use crate::controls::tip;
 use crate::theme::{Theme, radius, theme, ty};
@@ -443,8 +443,10 @@ impl FoloApp {
         let line = offer_line(&c.offer);
         let settings_link =
             |key: &'static str, el: folo_ui::Stateful<folo_ui::Div>, cx: &mut Context<Self>| {
+                let instance_id = c.instance_id.clone();
                 self.bind(
-                    el.px(px(4.))
+                    el.accessible("Cloud settings", folo_ui::AccessibleRole::Button)
+                        .px(px(4.))
                         .mx(px(-4.))
                         .rounded(px(radius::SM))
                         .cursor_pointer()
@@ -453,7 +455,7 @@ impl FoloApp {
                     radius::SM,
                     window,
                     cx,
-                    act(|this, w, cx| this.navigate(Route::Settings, w, cx)),
+                    act(move |this, w, cx| this.open_cloud_settings(instance_id.clone(), w, cx)),
                 )
             };
         let warn =
@@ -490,11 +492,11 @@ impl FoloApp {
         };
 
         let cost = crate::cloud::panel_cost(c, ledger, unverified);
-        let limit = match c.deadline.as_deref().and_then(time::parse).filter(|_| !released) {
+        let (limit_label, limit) = match c.deadline.as_deref().and_then(time::parse).filter(|_| !released) {
             Some(d) => {
-                format!("{} · stop request at {}", fmt_hours(c.max_hours), time::local_deadline(d, now))
+                (format!("Stop request · {} limit", fmt_hours(c.max_hours)), time::local_deadline(d, now))
             }
-            None => fmt_hours(c.max_hours),
+            None => ("Time limit".into(), fmt_hours(c.max_hours)),
         };
         let synced =
             c.synced.as_deref().and_then(time::parse).map_or("none yet".into(), |s| time::ago(s, now));
@@ -534,7 +536,7 @@ impl FoloApp {
                     .rule_t(&t)
                     .child(fact("Instance", None, instance))
                     .child(fact("Cost", Some(120.), value(cost)))
-                    .child(fact("Limit", Some(220.), value(limit)))
+                    .child(fact(&limit_label, Some(184.), tnum_sm(t.text_primary, limit).into_any_element()))
                     .child(fact("Last checkpoint copy", Some(140.), value(synced)))
                     .child(fact("Spot auto-resume", Some(170.), spot_fact)),
             )

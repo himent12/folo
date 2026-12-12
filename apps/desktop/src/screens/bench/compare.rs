@@ -223,7 +223,7 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = *t;
-        let (lead_w, col_gap) = if self.content_width(w) < 880. { (116., 8.) } else { (164., 12.) };
+        let (lead_w, col_gap) = if self.content_width(w) < 880. { (144., 8.) } else { (164., 12.) };
         let n_cols = shown.len().max(1) as f32;
         let name_budget =
             ((((self.content_width(w) - 32. - lead_w - col_gap * n_cols).max(0.)) / n_cols).max(110.) - 18.)
@@ -344,6 +344,15 @@ impl FoloApp {
                 "",
             ))
             .children(BenchAxis::ALL.into_iter().map(|a| {
+                if a == BenchAxis::Accuracy {
+                    return make_row(
+                        "Accuracy · mAP50-95",
+                        finite_vals(shown, |e| axis_val(e, a).or(e.map50_95)),
+                        (3, true, false),
+                        f3,
+                        "",
+                    );
+                }
                 make_row(
                     axis_name(a),
                     shown.iter().map(|e| axis_val(e, a)).collect(),
@@ -351,8 +360,7 @@ impl FoloApp {
                     |v| format!("{v:.2}"),
                     "",
                 )
-            }))
-            .child(make_row("mAP50-95", finite_vals(shown, |e| e.map50_95), (3, true, false), f3, ""));
+            }));
         if speeds.iter().any(Option::is_some) {
             rows = rows.child(make_row("Speed", speeds, (1, false, false), |v| format!("{v:.1}"), " ms"));
         }

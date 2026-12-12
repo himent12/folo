@@ -282,8 +282,11 @@ from"). It can still be run with a confidence set by hand; the entry's label cha
    validates external prediction files off the UI thread in a Web Worker, transferring bounded upload parts on demand
    so large files stay responsive, falling back to UI-thread parsing when a worker is unavailable or its transport
    fails). The **leaderboard** ranks entries by total score out of 100. Both apps show each of the five axes on
-   a scale of 0 to 1. The interval belongs to mAP50–95. On phones, Studio shows mAP50–95 and its 95% interval below each scored entry when available.
-   Desktop puts them together in a column. Focus the information button by **Leaderboard** to read the axis names. An overlap warns you to take small accuracy differences with care.
+   a scale of 0 to 1. The interval belongs to mAP50–95. On phones, Studio shows mAP50–95 and its 95% interval
+   below each scored entry when available. Desktop puts them together in a column. Focus the information
+   button by **Leaderboard** to read the axis names. An overlap warns you to take small accuracy differences
+   with care. Desktop's comparison shows accuracy (mAP50–95) and its difference from the baseline to three
+   decimal places. Changing the baseline keeps each entry's colour.
    The Benchmarks list, leaderboard, and Compare views each export to
    CSV and JSON (with RFC-4180 quoting and spreadsheet formula neutralization).
 4. **Open an entry** for the whole result: where the score comes from, accuracy per class and object size, the

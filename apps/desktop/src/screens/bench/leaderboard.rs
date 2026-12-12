@@ -583,11 +583,11 @@ impl FoloApp {
                 let v = axis_val(e, *a);
                 let main = sm_tnum(
                     if faded || v.is_none() { t.text_tertiary } else { t.text_secondary },
-                    axis_text(v),
+                    if *a == BenchAxis::Accuracy { v.map_or_else(|| "–".into(), f3) } else { axis_text(v) },
                 );
                 let delta = v.and_then(|val| {
                     let bv = compare_base.and_then(|base| axis_val(base, *a))?;
-                    Some(delta_el(&t, val, bv, 2, true))
+                    Some(delta_el(&t, val, bv, if *a == BenchAxis::Accuracy { 3 } else { 2 }, true))
                 });
                 num_cell(cw, stack_delta(main, delta))
             }))

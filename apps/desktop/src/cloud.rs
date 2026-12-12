@@ -28,6 +28,8 @@ pub struct CloudState {
     pub instances_seq: u64,
     pub instances_shown: u64,
     pub instances_failed: bool,
+    /// Instance requested by a Run link, while Settings refreshes its ledger.
+    pub reveal_instance: Option<String>,
 }
 
 pub struct ConnectForm {

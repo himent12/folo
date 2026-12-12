@@ -53,8 +53,36 @@ pub(crate) fn studio_url(
 }
 
 impl FoloApp {
+    /// Land on the Cloud section immediately. The matching instance may still be loading.
+    pub(crate) fn open_cloud_settings(&mut self, id: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(crate::app::Route::Settings, w, cx);
+        if self.route == crate::app::Route::Settings && self.cloud_on() {
+            // Connection is always the first section, Cloud the second when enabled.
+            self.page_scroll.scroll_to_top_of_item(1);
+            self.focus_key("set-jump-Cloud", w, cx);
+            self.cloud.reveal_instance = id;
+            cx.notify();
+        }
+    }
+
     pub fn settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
+        // The run link is the non-destructive control in the matching row. Never
+        // steal focus back if the user moved on while the ledger was loading.
+        if self.cloud.reveal_instance.is_some() {
+            if !self.cloud_on()
+                || !self.fh("set-jump-Cloud", cx).is_focused(window)
+                || self.cloud.instances.error().is_some()
+            {
+                self.cloud.reveal_instance = None;
+            } else if let Some(rows) = self.cloud.instances.ready()
+                && !self.cloud.connections.is_loading()
+                && let Some(id) = self.cloud.reveal_instance.take()
+                && rows.iter().any(|i| i.id == id && i.run_id.is_some())
+            {
+                self.focus_key_and_reveal(&format!("cloud-run-{id}"), window, cx);
+            }
+        }
         let row = |title: &str, help: &str, control: AnyElement| {
             settings_row(&t, title, help_rich(&t, help), control)
         };
@@ -235,6 +263,7 @@ impl FoloApp {
             let key = format!("set-jump-{name}");
             let link = hstack(4.)
                 .id(SharedString::from(key.clone()))
+                .accessible(name, folo_ui::AccessibleRole::Button)
                 .h(px(28.))
                 .px(px(8.))
                 .rounded(px(radius::SM))
