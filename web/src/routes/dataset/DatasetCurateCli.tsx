@@ -18,20 +18,20 @@ import { toast } from '$lib/ui/toast';
 import { datasetsChanged } from '../datasets/changes';
 
 export type CurateCliMode = 'check' | 'split' | 'filter' | 'merge' | 'convert' | 'export';
-export type ConvertTargetFormat = 'yolo' | 'coco' | 'voc';
-export type CocoImageMode = 'copy' | 'link' | 'reference';
-export interface CurateCliCommand {
+type ConvertTargetFormat = 'yolo' | 'coco' | 'voc';
+type CocoImageMode = 'copy' | 'link' | 'reference';
+interface CurateCliCommand {
   mode: CurateCliMode; label: string; command: string; description: string; warning: string | null; placeholders: readonly string[];
 }
 
-export const CURATE_CLI_MODES: readonly { value: CurateCliMode; label: string }[] = [
+const CURATE_CLI_MODES: readonly { value: CurateCliMode; label: string }[] = [
   { value: 'check', label: 'Audit & dedup' }, { value: 'split', label: 'Split' }, { value: 'filter', label: 'Filter' },
   { value: 'merge', label: 'Merge' }, { value: 'convert', label: 'Convert' }, { value: 'export', label: 'Export COCO' },
 ];
-export const CONVERT_TARGET_FORMATS: readonly { value: ConvertTargetFormat; label: string }[] = [
+const CONVERT_TARGET_FORMATS: readonly { value: ConvertTargetFormat; label: string }[] = [
   { value: 'yolo', label: 'YOLO' }, { value: 'coco', label: 'COCO' }, { value: 'voc', label: 'VOC' },
 ];
-export const COCO_IMAGE_MODES: readonly { value: CocoImageMode; label: string }[] = [
+const COCO_IMAGE_MODES: readonly { value: CocoImageMode; label: string }[] = [
   { value: 'copy', label: 'Copy' }, { value: 'link', label: 'Hard-link' }, { value: 'reference', label: 'Reference' },
 ];
 
@@ -47,16 +47,11 @@ const COCO_IMAGE_DESCS: Record<CocoImageMode, string> = {
   reference: 'references source images in place via relative paths without duplicating files',
 };
 
-export const defaultConvertTarget = (format: string): ConvertTargetFormat => (format.toLowerCase() === 'coco' ? 'yolo' : 'coco');
-
-/** Normalizes a dataset path so PowerShell 5.1 / Windows CRT passes it verbatim to native executables. */
-export function normalizeCliPath(raw: string): string {
-  if (raw === '--%') return './--%';
-  if (/^[A-Za-z]:\\+$/.test(raw)) return `${raw.slice(0, 2)}/`;
-  if (raw.length > 1 && raw.endsWith('\\')) return raw.replace(/\\+$/, '') || raw;
-  return raw;
-}
-
+const defaultConvertTarget = (format: string): ConvertTargetFormat => (format.toLowerCase() === 'coco' ? 'yolo' : 'coco');
+const normalizeCliPath = (raw: string): string =>
+  raw === '--%' ? './--%'
+    : /^[A-Za-z]:\\+$/.test(raw) ? `${raw.slice(0, 2)}/`
+    : raw.length > 1 && raw.endsWith('\\') ? (raw.replace(/\\+$/, '') || raw) : raw;
 const flagValue = (flag: string, value: string) => (value.startsWith('-') ? quote(`${flag}=${value}`) : `${flag} ${quote(value)}`);
 const suggestedOut = (dataset: Dataset, suffix: string) =>
   `<out_dir>/${dataset.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'dataset'}-${suffix}`;
@@ -74,24 +69,23 @@ export function buildDatasetCurateCli(
   const dashLead = hasRealPath && norm.startsWith('-');
   const pathWarning = pathUnsafe ? `Dataset "${dataset.name}" has a path with a quote or newline that Windows PowerShell cannot pass verbatim; replace <dataset_path> with your shell-quoted path.` : null;
   const pathPh = hasRealPath ? [] : ['<dataset_path>'];
-  const buildArgs = (flags: string[], extraPos: string[] = []) => (dashLead ? [...flags, '--', pathArg, ...extraPos] : [pathArg, ...extraPos, ...flags]);
+  const mk = (label: string, flags: string[], description: string, extraPh: string[] = ['<out_dir>'], extraPos: string[] = [], extraWarn: string | null = null): CurateCliCommand => ({
+    mode, label,
+    command: `folo dataset ${mode} ${(dashLead ? [...flags, '--', pathArg, ...extraPos] : [pathArg, ...extraPos, ...flags]).join(' ')}`,
+    description, warning: [pathWarning, extraWarn].filter(Boolean).join(' ') || null, placeholders: [...pathPh, ...extraPh],
+  });
 
   if (mode === 'check') {
-    return {
-      mode, label: 'Audit & dedup', command: `folo dataset check ${buildArgs(['--perceptual', '--fix-dry-run']).join(' ')}`,
-      description: 'Checks broken labels, corrupt images, exact byte duplicates, and 64-bit dHash perceptual near-duplicate / cross-split leakage (dry-run fix notes; modifies nothing).',
-      warning: pathWarning, placeholders: pathPh,
-    };
+    return mk('Audit & dedup', ['--perceptual', '--fix-dry-run'],
+      'Checks broken labels, corrupt images, exact byte duplicates, and 64-bit dHash perceptual near-duplicate / cross-split leakage (dry-run fix notes; modifies nothing).', []);
   }
   if (mode === 'split') {
-    return {
-      mode, label: 'Split', command: `folo dataset split ${buildArgs([`--out ${suggestedOut(dataset, 'split')}`, '--val 0.2', '--seed 0']).join(' ')}`,
-      description: dataset.splits.val === 0
+    return mk('Split', [`--out ${suggestedOut(dataset, 'split')}`, '--val 0.2', '--seed 0'],
+      dataset.splits.val === 0
         ? 'This dataset has no validation split yet. Builds a deterministic multi-label stratified 80/20 train/val split in a new folder.'
-        : 'Re-splits into a deterministic multi-label stratified 80/20 train/val split in a new folder (adjust --val / --test ratios as needed).',
-      warning: pathWarning, placeholders: [...pathPh, '<out_dir>'],
-    };
+        : 'Re-splits into a deterministic multi-label stratified 80/20 train/val split in a new folder (adjust --val / --test ratios as needed).');
   }
+  const splitFilter = opts.activeSplit && opts.activeSplit !== 'all' ? opts.activeSplit : null;
   if (mode === 'filter') {
     const flags = [`--out ${suggestedOut(dataset, 'filtered')}`];
     const activeName = opts.activeClass !== undefined ? dataset.classes[opts.activeClass] : undefined;
@@ -101,54 +95,38 @@ export function buildDatasetCurateCli(
       else if (UNSAFE_PS_NATIVE_ARG.test(activeName)) classWarning = `Class "${activeName}" contains a double quote or newline that Windows PowerShell 5.1 alters when passing native arguments, so --include-class was omitted.`;
       else { flags.push(flagValue('--include-class', activeName)); includedClass = true; }
     }
-    const splitFilter = opts.activeSplit && opts.activeSplit !== 'all' ? opts.activeSplit : null;
     if (splitFilter) flags.push(`--split ${splitFilter}`);
     if ((opts.stats?.empty_images ?? 0) > 0 || (!includedClass && !splitFilter)) flags.push('--drop-empty-images');
-    const scopeParts = [includedClass ? `boxes of class "${activeName}"` : '', splitFilter ? `the ${splitFilter} split` : ''].filter(Boolean);
-    return {
-      mode, label: 'Filter', command: `folo dataset filter ${buildArgs(flags).join(' ')}`,
-      description: scopeParts.length
-        ? `Exports only ${scopeParts.join(' from ')}${opts.stats?.empty_images ? ' and drops empty images' : ''} into a new dataset folder.`
-        : 'Filters classes, splits, box dimensions, or empty background images into a new dataset folder (add --include-class or --exclude-class to narrow classes).',
-      warning: [pathWarning, classWarning].filter(Boolean).join(' ') || null, placeholders: [...pathPh, '<out_dir>'],
-    };
+    const scope = [includedClass ? `boxes of class "${activeName}"` : '', splitFilter ? `the ${splitFilter} split` : ''].filter(Boolean);
+    return mk('Filter', flags, scope.length
+      ? `Exports only ${scope.join(' from ')}${opts.stats?.empty_images ? ' and drops empty images' : ''} into a new dataset folder.`
+      : 'Filters classes, splits, box dimensions, or empty background images into a new dataset folder (add --include-class or --exclude-class to narrow classes).',
+      ['<out_dir>'], [], classWarning);
   }
   if (mode === 'convert') {
     const to = opts.targetFormat ?? defaultConvertTarget(dataset.format);
-    return {
-      mode, label: 'Convert', command: `folo dataset convert ${buildArgs([`--to ${to}`], [suggestedOut(dataset, to)]).join(' ')}`,
-      description: `Converts this ${dataset.format.toUpperCase()} dataset into ${CONVERT_DESCS[to]} in a new folder (images are copied unchanged).`,
-      warning: pathWarning, placeholders: [...pathPh, '<out_dir>'],
-    };
+    return mk('Convert', [`--to ${to}`], `Converts this ${dataset.format.toUpperCase()} dataset into ${CONVERT_DESCS[to]} in a new folder (images are copied unchanged).`, ['<out_dir>'], [suggestedOut(dataset, to)]);
   }
   if (mode === 'export') {
     const imageMode = opts.cocoImageMode ?? 'copy';
-    const splitFilter = opts.activeSplit && opts.activeSplit !== 'all' ? opts.activeSplit : null;
     const flags = ['--out <out_dir>', '--format coco', ...(splitFilter ? [`--split ${splitFilter}`] : []), `--images ${imageMode}`, ...(opts.cocoPretty ? ['--pretty'] : [])];
-    return {
-      mode, label: 'Export COCO', command: `folo dataset export ${buildArgs(flags).join(' ')}`,
-      description: `Exports ${splitFilter ? `the ${splitFilter} split` : 'all non-empty splits'} to spec-compliant COCO Detection JSON (annotations/instances_<split>.json) and ${COCO_IMAGE_DESCS[imageMode]}${opts.cocoPretty ? ', pretty-printed' : ''}.`,
-      warning: pathWarning, placeholders: [...pathPh, '<out_dir>'],
-    };
+    return mk('Export COCO', flags,
+      `Exports ${splitFilter ? `the ${splitFilter} split` : 'all non-empty splits'} to spec-compliant COCO Detection JSON (annotations/instances_<split>.json) and ${COCO_IMAGE_DESCS[imageMode]}${opts.cocoPretty ? ', pretty-printed' : ''}.`);
   }
-  return {
-    mode, label: 'Merge', command: `folo dataset merge ${buildArgs([`--out ${suggestedOut(dataset, 'merged')}`, '--splits stratified', '--val 0.2'], ['<other_dataset>']).join(' ')}`,
-    description: 'Merges this dataset with another YOLO, COCO, or Pascal VOC folder using collision-safe filenames and stratified train/val splits.',
-    warning: pathWarning, placeholders: [...pathPh, '<other_dataset>', '<out_dir>'],
-  };
+  return mk('Merge', [`--out ${suggestedOut(dataset, 'merged')}`, '--splits stratified', '--val 0.2'],
+    'Merges this dataset with another YOLO, COCO, or Pascal VOC folder using collision-safe filenames and stratified train/val splits.',
+    ['<other_dataset>', '<out_dir>'], ['<other_dataset>']);
 }
 
 /** Formats copy-toast guidance reminding users to replace any placeholders before running. */
-export function curateCliCopiedMessage(snippet: Pick<CurateCliCommand, 'label' | 'placeholders'>): string {
-  const { placeholders } = snippet, name = snippet.label.toLowerCase();
-  if (placeholders.length === 0) return `Run this ${name} command from your terminal.`;
+export function curateCliCopiedMessage({ label, placeholders }: Pick<CurateCliCommand, 'label' | 'placeholders'>): string {
+  const name = label.toLowerCase();
+  if (!placeholders.length) return `Run this ${name} command from your terminal.`;
   const list = placeholders.length === 1 ? placeholders[0]! : `${placeholders.slice(0, -1).join(', ')} and ${placeholders.at(-1)!}`;
   return `Replace ${list} before running this ${name} command.`;
 }
 
-export interface DatasetCurateCliProps { dataset: Dataset; stats: DatasetStats; activeClass?: number; activeSplit?: 'all' | Split; }
-
-export default function DatasetCurateCli(props: DatasetCurateCliProps) {
+export default function DatasetCurateCli(props: { dataset: Dataset; stats: DatasetStats; activeClass?: number; activeSplit?: 'all' | Split }) {
   const mode = signal<CurateCliMode>(props.dataset.splits.val === 0 ? 'split' : 'check');
   const targetFormat = signal<ConvertTargetFormat>(defaultConvertTarget(props.dataset.format));
   const cocoImageMode = signal<CocoImageMode>('copy');
@@ -156,12 +134,9 @@ export default function DatasetCurateCli(props: DatasetCurateCliProps) {
   let prevDatasetId = props.dataset.id;
   effect(() => {
     const id = props.dataset.id;
-    if (id !== prevDatasetId) {
-      prevDatasetId = id;
-      targetFormat.set(defaultConvertTarget(props.dataset.format));
-      cocoImageMode.set('copy');
-      cocoPretty.set(false);
-    }
+    if (id === prevDatasetId) return;
+    prevDatasetId = id;
+    targetFormat.set(defaultConvertTarget(props.dataset.format)); cocoImageMode.set('copy'); cocoPretty.set(false);
   });
   const snippet = computed(() =>
     buildDatasetCurateCli(props.dataset, mode.get(), {
@@ -188,10 +163,7 @@ export default function DatasetCurateCli(props: DatasetCurateCliProps) {
       </div>
       <CommandLine command={snippet.get().command} label={`Dataset ${snippet.get().label} CLI command`} copied={curateCliCopiedMessage(snippet.get())} />
       {snippet.get().warning ? (
-        <p class="curate-warn" data-curate-warning>
-          <TriangleAlert size={14} strokeWidth={1.75} aria-hidden="true" />
-          <span>{snippet.get().warning}</span>
-        </p>
+        <p class="curate-warn" data-curate-warning><TriangleAlert size={14} strokeWidth={1.75} aria-hidden="true" /><span>{snippet.get().warning}</span></p>
       ) : null}
       <p class="curate-desc">{snippet.get().description}</p>
     </div>
@@ -199,10 +171,6 @@ export default function DatasetCurateCli(props: DatasetCurateCliProps) {
 }
 
 // ---------- RemoveDialog ----------
-export interface RemoveDialogProps {
-  open?: boolean;
-  dataset: Pick<Dataset, 'id' | 'name' | 'path'> & Partial<Pick<Dataset, 'splits'>>;
-}
 const ACTIVE: ReadonlySet<Run['status']> = new Set(['queued', 'running', 'stopping']);
 const normDir = (p: string) => { const s = p.replace(/\\/g, '/').replace(/\/+$/, ''); return /^[A-Za-z]:/.test(s) ? s.toLowerCase() : s; };
 
@@ -222,15 +190,13 @@ export function runsImpact(used: readonly Pick<Run, 'name' | 'status'>[]): { los
   };
 }
 
-export function RemoveDialog(props: RemoveDialogProps) {
+export function RemoveDialog(props: { open?: boolean; dataset: Pick<Dataset, 'id' | 'name' | 'path'> & Partial<Pick<Dataset, 'splits'>> }) {
   const open = bindable(props, 'open', false);
   const deleting = signal(false), withFiles = signal(false);
   let mounted = true;
   onCleanup(() => (mounted = false));
   const status = new DialogStatus();
-  const isConnecting = () => hub.mode === 'connecting';
-  const connecting = computed(isConnecting);
-
+  const connecting = computed(() => hub.mode === 'connecting');
   const runs = new Resource(async (s) => (open.get() && !connecting.get() ? hub.api.runs(s) : null));
   const system = new Resource(async (s) => (open.get() && !connecting.get() ? hub.api.system(s) : null));
   const impact = computed(() => { const used = runs.data?.filter((r) => r.config.dataset_id === props.dataset.id); return used ? runsImpact(used) : null; });
@@ -242,26 +208,23 @@ export function RemoveDialog(props: RemoveDialogProps) {
   const images = () => props.dataset.splits ? count(props.dataset.splits.train + props.dataset.splits.val + props.dataset.splits.test, 'generated image') : 'generated images';
 
   async function remove() {
-    if (deleting.peek() || isConnecting()) return;
+    if (deleting.peek() || connecting.peek()) return;
     const d = props.dataset, epoch = hub.epoch, startPath = router.location.path;
     deleting.set(true);
     try {
       const gone = files();
       await hub.api.deleteDataset(d.id, { files: gone });
-      if (hub.epoch !== epoch || isConnecting()) return;
+      if (hub.epoch !== epoch || connecting.peek()) return;
       datasetsChanged();
       if (mounted) open.set(false);
       // page-level: the dialog is closed above (or unmounted) before showing the toast.
       toast.success('Dataset removed', gone ? `${d.name} and its ${images()} were deleted.` : `${d.name} is no longer registered. Files on disk were not touched.`);
       if (mounted && router.location.path === startPath) router.go('/datasets', { replace: true });
     } catch (e) {
-      if (hub.epoch !== epoch || isConnecting()) return;
+      if (hub.epoch !== epoch || connecting.peek()) return;
       if (mounted && open.peek()) status.error(e, 'Could not remove the dataset');
-      // page-level: the dialog is closed or unmounted.
       else toast.error(e, 'Could not remove the dataset');
-    } finally {
-      deleting.set(false);
-    }
+    } finally { deleting.set(false); }
   }
 
   return (
@@ -304,13 +267,14 @@ css`
   .curate-export-opts { gap: var(--space-3); }
   .curate-label { font-size: var(--type-sm-size); font-weight: var(--weight-medium); color: var(--text-secondary); }
   .curate-warn, .curate-desc { font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
-  .curate-warn { display: flex; align-items: flex-start; gap: var(--space-2); color: var(--warning-text); }
-  .curate-warn :global(svg) { flex-shrink: 0; margin-top: 2px; }
+  .curate-warn, .rm-active { display: flex; align-items: flex-start; gap: var(--space-2); }
+  .curate-warn { color: var(--warning-text); }
+  .curate-warn :global(svg), .rm-active :global(svg) { flex-shrink: 0; margin-top: 2px; }
   .curate-desc { color: var(--text-tertiary); }
   .confirm { display: grid; gap: var(--space-2); color: var(--text-secondary); }
   .confirm b { color: var(--text-primary); font-weight: var(--weight-medium); }
   .confirm .mono { color: var(--text-primary); overflow-wrap: anywhere; }
   .files { padding-top: var(--space-1); }
-  .rm-active { display: flex; align-items: flex-start; gap: var(--space-2); color: var(--text-primary); }
-  .rm-active :global(svg) { flex-shrink: 0; margin-top: 2px; color: var(--warning-text); }
+  .rm-active { color: var(--text-primary); }
+  .rm-active :global(svg) { color: var(--warning-text); }
 `;

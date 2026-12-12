@@ -1,7 +1,4 @@
-/**
- * Collapsible per-class confidence threshold controls for Playground: inline per-class overrides, Reset all, and
- * JSON import/export supporting `folo-vision` `ThresholdCalibration` and simple `{ "0": 0.4 }` / `{ "person": 0.4 }` maps.
- */
+// Collapsible per-class confidence threshold controls for Playground (inline overrides, Reset all, JSON import/export).
 import ArrowDownToLine from '$icons/arrow-down-to-line';
 import ChevronRight from '$icons/chevron-right';
 import RotateCcw from '$icons/rotate-ccw';
@@ -18,13 +15,11 @@ import {
 } from './perClassConf';
 import { Swatch } from './Rail';
 
-export interface PerClassThresholdsProps {
+export default function PerClassThresholds(props: {
   classes: string[]; globalConf: number; perClassConf: PerClassConfMap; modelId?: string | null; modelName?: string | null;
   inline?: boolean; onSetClassConf: (classId: number, value: number) => void; onClearClassConf: (classId: number) => void;
   onResetAll: () => void; onImport: (res: { globalConf: number | null; perClassConf: PerClassConfMap }) => void;
-}
-
-export default function PerClassThresholds(props: PerClassThresholdsProps) {
+}) {
   const open = signal(false), importOpen = signal(false), importText = signal('');
   const importError = signal<string | null>(null), importNote = signal<string | null>(null), filterQuery = signal('');
   const jsonInputId = `pc-json-${createUniqueId()}`;
@@ -86,8 +81,7 @@ export default function PerClassThresholds(props: PerClassThresholdsProps) {
     const trimmed = raw.trim();
     if (!trimmed) { clearImportFeedback(); props.onClearClassConf(classId); return; }
     const v = Number(trimmed);
-    if (!Number.isFinite(v)) return;
-    clearImportFeedback(); props.onSetClassConf(classId, roundConf(v));
+    if (Number.isFinite(v)) { clearImportFeedback(); props.onSetClassConf(classId, roundConf(v)); }
   }
 
   return (
@@ -159,13 +153,13 @@ css`
   .pc-toggle:hover .pc-title { color: var(--text-primary); }
   .pc-badge { margin-left: auto; font-size: var(--type-sm-size); color: var(--text-tertiary); white-space: nowrap; }
   .pc-badge.active { padding: 0 var(--space-2); border-radius: var(--radius-sm); background: var(--accent-muted); color: var(--accent-text); font-weight: var(--weight-medium); }
-  .pc-body { display: grid; gap: var(--space-2); min-width: 0; }
-  .pc-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-left: calc(-1 * var(--space-2)); }
-  .pc-import { display: grid; gap: var(--space-2); padding: var(--space-2); border: 1px solid var(--line-subtle); border-radius: var(--radius-md); background: var(--bg-inset); }
+  .pc-body, .pc-import { display: grid; gap: var(--space-2); min-width: 0; }
+  .pc-actions, .pc-import-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
+  .pc-actions { margin-left: calc(-1 * var(--space-2)); }
+  .pc-import { padding: var(--space-2); border: 1px solid var(--line-subtle); border-radius: var(--radius-md); background: var(--bg-inset); }
   .pc-textarea { width: 100%; min-height: 76px; padding: var(--space-2); border: 1px solid var(--line-default); border-radius: var(--radius-sm); background: var(--bg-panel); color: var(--text-primary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); resize: vertical; }
-  .pc-import-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
-  .pc-err { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--danger-text); }
-  .pc-note { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
+  .pc-err, .pc-note { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
+  .pc-err { color: var(--danger-text); }
   .pc-search { width: 100%; height: var(--control-sm); padding: 0 var(--space-2); border: 1px solid var(--line-default); border-radius: var(--radius-sm); background: var(--bg-inset); color: var(--text-primary); font-size: var(--type-sm-size); }
   .pc-empty { font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .pc-list { display: grid; gap: var(--space-1); max-height: 220px; overflow-y: auto; overscroll-behavior: contain; min-width: 0; }

@@ -24,7 +24,7 @@ export interface UseTrackingInput {
 const NO_TRACKER_TIP = 'This folo-wasm build does not include FoloTracker. Rebuild folo-wasm to enable Track IDs.';
 const NO_WASM_TIP = 'Track IDs requires the folo-wasm browser runtime.';
 const TOAST_KEY = 'playground-tracking';
-const safeFree = (t: Tracker | null | undefined) => { if (t) { try { t.free(); } catch { /* already freed */ } } };
+const safeFree = (t: Tracker | null | undefined) => { if (t) { try { t.free(); } catch {} } };
 
 export function useTracking(input: UseTrackingInput) {
   const enabled = signal(false), loading = signal(false), loadError = signal<string | null>(null);
@@ -47,12 +47,11 @@ export function useTracking(input: UseTrackingInput) {
     lastProcessedPred = ignorePred; lastProcessedFrameKey = null;
   }
 
-  function freeTracker() { trackerSeq++; const prev = tracker; tracker = null; trackerConf = null; loading.set(false); safeFree(prev); }
-
-  function reset(ignorePred: Prediction | null = untrack(() => input.pred())) {
+  const freeTracker = () => { trackerSeq++; const prev = tracker; tracker = null; trackerConf = null; loading.set(false); safeFree(prev); };
+  const reset = (ignorePred: Prediction | null = untrack(() => input.pred())) => {
     clearOutputs(ignorePred);
     if (tracker) { try { tracker.reset(); } catch { freeTracker(); } }
-  }
+  };
 
   async function ensureTracker(wantConf: number) {
     if (!alive || (tracker && trackerConf !== null && Math.abs(trackerConf - wantConf) <= 1e-4)) return;

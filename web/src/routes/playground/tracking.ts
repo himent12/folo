@@ -4,14 +4,15 @@ import type { FoloTrackedBox, FoloTrackOptions } from '$lib/inference/browser';
 import type { CsvCell } from '$lib/tableExport';
 import { score } from './predict';
 
-export interface TrackTrailPoint { x: number; y: number }
+interface TrackTrailPoint { x: number; y: number }
 export interface TrackTrail { track_id: number; class: number; points: TrackTrailPoint[] }
 export interface TrackObservation { frame: number; timestamp_ms: number; track_id: number; class_id: number; class_name: string; confidence: number; x1: number; y1: number; x2: number; y2: number }
-export interface TrackClassCount { class_id: number; class_name: string; unique_tracks: number; observations: number }
+interface TrackClassCount { class_id: number; class_name: string; unique_tracks: number; observations: number }
 export interface TrackSessionSummary { active_tracks: number; unique_tracks: number; frames_recorded: number; observations_recorded: number; observations_dropped: number; truncated: boolean; by_class: TrackClassCount[] }
 export interface TrackExportPayload { source: string; mode: 'video' | 'webcam'; model_id: string | null; model_name: string | null; summary: TrackSessionSummary; observations: TrackObservation[] }
 
-export const MAX_TRAIL_POINTS = 20, MAX_TRACK_OBSERVATIONS = 10_000, MAX_TRACK_SUMMARIES = 5_000;
+const MAX_TRAIL_POINTS = 20;
+export const MAX_TRACK_OBSERVATIONS = 10_000, MAX_TRACK_SUMMARIES = 5_000;
 export const TRACK_CSV_HEADERS = ['frame', 'timestamp_ms', 'track_id', 'class_id', 'class_name', 'confidence', 'x1', 'y1', 'x2', 'y2'] as const;
 export const EMPTY_TRACK_SUMMARY: TrackSessionSummary = { active_tracks: 0, unique_tracks: 0, frames_recorded: 0, observations_recorded: 0, observations_dropped: 0, truncated: false, by_class: [] };
 
@@ -23,8 +24,7 @@ export function trackerOptionsForConf(conf: number): FoloTrackOptions {
 }
 
 export function formatBoxChipText(box: Pick<ViewBox, 'class' | 'score' | 'track_id'>, classes: readonly string[], showScore: boolean): string {
-  const clsName = classes[box.class] ?? `class ${box.class}`;
-  const head = box.track_id !== undefined ? `#${box.track_id} ${clsName}` : clsName;
+  const head = `${box.track_id !== undefined ? `#${box.track_id} ` : ''}${classes[box.class] ?? `class ${box.class}`}`;
   return showScore && box.score !== undefined ? `${head} ${score(box.score)}` : head;
 }
 
@@ -52,17 +52,13 @@ export class TrackTrailHistory {
 export class TrackHistoryRecorder {
   #observations: TrackObservation[] = [];
   #seenTracks = new Map<number, { class_id: number; class_name: string; observations: number }>();
-  #framesRecorded = 0;
-  #activeTracks = 0;
-  #droppedObservations = 0;
-  #trackSummaryCapped = false;
+  #framesRecorded = 0; #activeTracks = 0; #droppedObservations = 0; #trackSummaryCapped = false;
   constructor(readonly maxObservations = MAX_TRACK_OBSERVATIONS, readonly maxTrackSummaries = MAX_TRACK_SUMMARIES) {}
 
   record(frame: number, timestampMs: number, boxes: readonly Pick<FoloTrackedBox, 'track_id' | 'class' | 'name' | 'score' | 'x1' | 'y1' | 'x2' | 'y2'>[], classes: readonly string[]): TrackSessionSummary {
     const safeFrame = Number.isFinite(frame) ? Math.max(0, Math.round(frame)) : this.#framesRecorded + 1;
     const safeTs = Number.isFinite(timestampMs) ? Math.max(0, Math.round(timestampMs)) : 0;
-    this.#framesRecorded++;
-    this.#activeTracks = boxes.length;
+    this.#framesRecorded++; this.#activeTracks = boxes.length;
     for (const b of boxes) {
       const className = classes[b.class] ?? b.name ?? `class ${b.class}`;
       this.#observations.push({
@@ -76,8 +72,7 @@ export class TrackHistoryRecorder {
     }
     if (this.#observations.length > this.maxObservations) {
       const excess = this.#observations.length - this.maxObservations;
-      this.#observations.splice(0, excess);
-      this.#droppedObservations += excess;
+      this.#observations.splice(0, excess); this.#droppedObservations += excess;
     }
     return this.summary();
   }
@@ -99,10 +94,7 @@ export class TrackHistoryRecorder {
     };
   }
 
-  clear(): void {
-    this.#observations = []; this.#seenTracks.clear();
-    this.#framesRecorded = this.#activeTracks = this.#droppedObservations = 0; this.#trackSummaryCapped = false;
-  }
+  clear(): void { this.#observations = []; this.#seenTracks.clear(); this.#framesRecorded = this.#activeTracks = this.#droppedObservations = 0; this.#trackSummaryCapped = false; }
 }
 
 export const buildTrackExportJson = (opts: {

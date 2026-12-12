@@ -8,15 +8,14 @@ import Kbd from '$lib/ui/Kbd';
 
 // ---------- Geometry, editing, history, and navigation helpers ----------
 export const MIN_SIDE = 2;
-export const HANDLE_REACH = 8;
-export const HANDLE_REACH_TOUCH = 16;
 export const CLICK_SLOP = 4;
 export const HISTORY_MAX = 200;
+const HANDLE_REACH = 8, HANDLE_REACH_TOUCH = 16;
 
 export const isClick = (a: readonly [number, number], b: readonly [number, number]) =>
   Math.max(Math.abs(b[0] - a[0]), Math.abs(b[1] - a[1])) < CLICK_SLOP;
 
-export interface Placement { s: number; ox: number; oy: number; }
+export interface Placement { s: number; ox: number; oy: number }
 export function fit(width: number, height: number, cw: number, ch: number): Placement {
   if (![width, height, cw, ch].every((v) => Number.isFinite(v) && v > 0)) return { s: 0, ox: 0, oy: 0 };
   const s = Math.min(cw / width, ch / height);
@@ -26,20 +25,17 @@ export const toImage = (p: Placement, x: number, y: number): [number, number] =>
   !Number.isFinite(p.s) || p.s <= 0 ? [0, 0] : [(x - p.ox) / p.s, (y - p.oy) / p.s];
 export const toScreen = (p: Placement, x: number, y: number): [number, number] => [p.ox + x * p.s, p.oy + y * p.s];
 
-export type Handle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
-export const HANDLES: readonly Handle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
+type Handle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
+const HANDLES: readonly Handle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
 export const handleAt = (b: Box, h: Handle): [number, number] => [
   h.includes('w') ? b.x1 : h.includes('e') ? b.x2 : (b.x1 + b.x2) / 2,
   h.includes('n') ? b.y1 : h.includes('s') ? b.y2 : (b.y1 + b.y2) / 2,
 ];
 
-export type Grip = { kind: 'resize'; index: number; handle: Handle } | { kind: 'move'; index: number } | { kind: 'draw' };
+type Grip = { kind: 'resize'; index: number; handle: Handle } | { kind: 'move'; index: number } | { kind: 'draw' };
 export function grab(boxes: readonly Box[], selected: number | null, x: number, y: number, reach: number): Grip {
   const sel = selected === null ? undefined : boxes[selected];
-  // Keep the middle half draggable at any zoom. Only shrink the inward
-  // reach of the handles, preserving the full target on the outside.
-  const interior = sel && Math.abs(x - (sel.x1 + sel.x2) / 2) < (sel.x2 - sel.x1) / 4
-    && Math.abs(y - (sel.y1 + sel.y2) / 2) < (sel.y2 - sel.y1) / 4;
+  const interior = sel && Math.abs(x - (sel.x1 + sel.x2) / 2) < (sel.x2 - sel.x1) / 4 && Math.abs(y - (sel.y1 + sel.y2) / 2) < (sel.y2 - sel.y1) / 4;
   if (sel && selected !== null && !interior) {
     let best: { handle: Handle; d: number } | null = null;
     for (const handle of HANDLES) {
@@ -63,24 +59,20 @@ export const clampBox = (b: Box, width: number, height: number): Box => ({
 });
 export const tooSmall = (b: Box) => b.x2 - b.x1 < MIN_SIDE || b.y2 - b.y1 < MIN_SIDE;
 
-export interface Drag { grip: Grip; from: [number, number]; start: Box | null; cls: number; }
+export interface Drag { grip: Grip; from: [number, number]; start: Box | null; cls: number }
 export function dragTo(d: Drag, x: number, y: number, width: number, height: number): Box {
   const [fx, fy] = d.from;
   if (d.grip.kind === 'draw' || !d.start) return clampBox({ class: d.cls, x1: fx, y1: fy, x2: x, y2: y }, width, height);
   const b = d.start;
   if (d.grip.kind === 'move') return nudge(b, x - fx, y - fy, width, height);
   const h = d.grip.handle, dx = x - fx, dy = y - fy;
-  return clampBox({
-    class: b.class, x1: h.includes('w') ? b.x1 + dx : b.x1, x2: h.includes('e') ? b.x2 + dx : b.x2,
-    y1: h.includes('n') ? b.y1 + dy : b.y1, y2: h.includes('s') ? b.y2 + dy : b.y2,
-  }, width, height);
+  return clampBox({ class: b.class, x1: h.includes('w') ? b.x1 + dx : b.x1, x2: h.includes('e') ? b.x2 + dx : b.x2, y1: h.includes('n') ? b.y1 + dy : b.y1, y2: h.includes('s') ? b.y2 + dy : b.y2 }, width, height);
 }
 
 export function settle(boxes: readonly Box[], d: Drag, shown: Box, click = false): { boxes: Box[]; selected: number | null } {
   if (d.grip.kind === 'draw') return click || tooSmall(shown) ? { boxes: [...boxes], selected: null } : { boxes: [...boxes, shown], selected: boxes.length };
   const i = d.grip.index;
-  if (click || tooSmall(shown)) return { boxes: [...boxes], selected: i };
-  return { boxes: boxes.map((b, k) => (k === i ? shown : b)), selected: i };
+  return click || tooSmall(shown) ? { boxes: [...boxes], selected: i } : { boxes: boxes.map((b, k) => (k === i ? shown : b)), selected: i };
 }
 
 export function newBox(width: number, height: number, cls: number): Box {
@@ -105,9 +97,7 @@ export function duplicateBox(b: Box, width: number, height: number): Box {
   const dy = c.y2 + step <= height ? step : c.y1 - step >= 0 ? -step : Math.max(0, height - c.y2);
   return tidy(nudge(c, dx, dy, width, height));
 }
-export function adaptBoxesToImage(
-  boxes: readonly Box[], fromWidth: number, fromHeight: number, toWidth: number, toHeight: number, classCount: number,
-): Box[] {
+export function adaptBoxesToImage(boxes: readonly Box[], fromWidth: number, fromHeight: number, toWidth: number, toHeight: number, classCount: number): Box[] {
   if (toWidth <= 0 || toHeight <= 0 || classCount <= 0) return [];
   const sx = fromWidth > 0 && fromWidth !== toWidth ? toWidth / fromWidth : 1;
   const sy = fromHeight > 0 && fromHeight !== toHeight ? toHeight / fromHeight : 1;
@@ -133,41 +123,29 @@ export class History<T> {
     if (kind === null || kind !== this.#last) { this.past.push(before); if (this.past.length > HISTORY_MAX) this.past.shift(); }
     this.future = []; this.#last = kind;
   }
-  undo(current: T): T | undefined {
-    const prev = this.past.pop();
-    if (prev === undefined) return undefined;
-    this.future.push(current); this.#last = null; return prev;
-  }
-  redo(current: T): T | undefined {
-    const next = this.future.pop();
-    if (next === undefined) return undefined;
-    this.past.push(current); this.#last = null; return next;
-  }
+  undo(current: T): T | undefined { const p = this.past.pop(); if (p === undefined) return undefined; this.future.push(current); this.#last = null; return p; }
+  redo(current: T): T | undefined { const n = this.future.pop(); if (n === undefined) return undefined; this.past.push(current); this.#last = null; return n; }
   seal() { this.#last = null; }
   clear() { this.past = []; this.future = []; this.#last = null; }
 }
 
 function nextMatching(images: readonly LabelImage[], fromId: string, pred: (x: LabelImage) => boolean): string | null {
   const i = images.findIndex((x) => x.id === fromId);
-  const ring = i < 0 ? images : [...images.slice(i + 1), ...images.slice(0, i)];
-  return ring.find((x) => x.id !== fromId && pred(x))?.id ?? null;
+  return (i < 0 ? images : [...images.slice(i + 1), ...images.slice(0, i)]).find((x) => x.id !== fromId && pred(x))?.id ?? null;
 }
 export const nextToReview = (images: readonly LabelImage[], fromId: string) => nextMatching(images, fromId, (x) => x.status === 'labeled' && !x.reviewed);
 export const nextUnlabeled = (images: readonly LabelImage[], fromId: string) => nextMatching(images, fromId, (x) => x.status === 'pending' || x.status === 'failed');
 export function previousLabeledImage(all: readonly LabelImage[], visible: readonly LabelImage[], currentId: string): LabelImage | null {
   const before = (list: readonly LabelImage[]) => {
-    const idx = list.findIndex((x) => x.id === currentId);
-    for (let i = idx - 1; i >= 0; i--) if (list[i]!.boxes.length > 0) return list[i]!;
+    for (let i = list.findIndex((x) => x.id === currentId) - 1; i >= 0; i--) if (list[i]!.boxes.length > 0) return list[i]!;
     return null;
   };
   return before(visible) ?? before(all);
 }
-export function copyPrevTooltip(prev: LabelImage | null, locked: boolean): { text: string; keys?: string } {
-  if (locked) return { text: 'Copy previous unavailable while the agent is labeling' };
-  if (!prev) return { text: 'No previous image has boxes to copy', keys: 'P' };
-  const n = prev.boxes.length;
-  return { text: `Copy ${n} ${n === 1 ? 'box' : 'boxes'} from ${prev.file}`, keys: 'P' };
-}
+export const copyPrevTooltip = (prev: LabelImage | null, locked: boolean): { text: string; keys?: string } =>
+  locked ? { text: 'Copy previous unavailable while the agent is labeling' }
+    : !prev ? { text: 'No previous image has boxes to copy', keys: 'P' }
+    : { text: `Copy ${prev.boxes.length} ${prev.boxes.length === 1 ? 'box' : 'boxes'} from ${prev.file}`, keys: 'P' };
 export const boxDimensions = (b: Box): string => `${Math.round(b.x2 - b.x1)}×${Math.round(b.y2 - b.y1)}`;
 export function historyTooltip(kind: 'undo' | 'redo', count: number, locked: boolean): { text: string; keys?: string } {
   const label = kind === 'undo' ? 'Undo' : 'Redo';
@@ -177,39 +155,29 @@ export function historyTooltip(kind: 'undo' | 'redo', count: number, locked: boo
 }
 
 // ---------- EditCanvas ----------
-export interface EditCanvasProps {
+export default function EditCanvas(props: {
   jobId: string; img: LabelImage; classes: readonly string[]; boxes: Box[];
   selected?: number | null; hovered: number | null; cls: number; disabled: boolean;
-  /** Touch can scroll and tap to select until the user explicitly enables drawing. */
-  touchEdit?: boolean;
-  onready?: (id: string, ready: boolean) => void;
-  onretryfocus?: () => void;
-  onchange: (boxes: Box[]) => void;
-}
-
-export default function EditCanvas(props: EditCanvasProps) {
+  touchEdit?: boolean; onready?: (id: string, ready: boolean) => void; onretryfocus?: () => void; onchange: (boxes: Box[]) => void;
+}) {
   const selected = bindable(props, 'selected');
-  // Live labels can be replaced on every event. Keep the decoded pixels until their IDs change.
   const jobId = computed(() => props.jobId), imageId = computed(() => props.img.id);
-  const precisePointer = signal(false);
-  const cw = signal(0), ch = signal(0);
-  let el: HTMLDivElement | undefined;
+  const precisePointer = signal(false), cw = signal(0), ch = signal(0);
   const drag = signal<Drag | null>(null), shown = signal<Box | null>(null);
-  let press: [number, number] = [0, 0], dragged = false, pressedOn: Box[] = [], pressedImgId: string | null = null, activePointerId: number | null = null;
+  let el: HTMLDivElement | undefined, press: [number, number] = [0, 0], dragged = false, selecting = false;
+  let pressedOn: Box[] = [], pressedImgId: string | null = null, activePointerId: number | null = null;
 
-  let selecting = false;
   function cancelDrag() {
     selecting = false;
     if (activePointerId !== null) {
       const id = activePointerId; activePointerId = null;
-      try { el?.releasePointerCapture?.(id); } catch { /* already released */ }
+      try { el?.releasePointerCapture?.(id); } catch {}
     }
     drag.set(null); shown.set(null);
   }
   effect(() => {
-    const boxes = props.boxes, imgId = props.img.id, off = props.disabled;
-    const edit = props.touchEdit;
-    if (activePointerId !== null && (off || boxes !== pressedOn || imgId !== pressedImgId || (selecting && edit))) cancelDrag();
+    const dis = props.disabled, boxes = props.boxes, id = props.img.id, te = props.touchEdit;
+    if (activePointerId !== null && (dis || boxes !== pressedOn || id !== pressedImgId || (selecting && te))) cancelDrag();
   });
   onCleanup(cancelDrag);
   onWindow('blur', cancelDrag);
@@ -221,8 +189,9 @@ export default function EditCanvas(props: EditCanvasProps) {
   const view = computed(() => {
     const d = drag.get(), s = shown.get();
     if (!d || !s) return props.boxes;
-    const g = d.grip;
-    return g.kind === 'draw' ? [...props.boxes, s] : props.boxes.map((b, k) => (k === g.index ? s : b));
+    if (d.grip.kind === 'draw') return [...props.boxes, s];
+    const idx = d.grip.index;
+    return props.boxes.map((b, k) => (k === idx ? s : b));
   });
   const active = computed(() => (drag.get()?.grip.kind === 'draw' && shown.get() ? props.boxes.length : (selected.get() ?? null)));
   const handles = computed(() => {
@@ -230,28 +199,23 @@ export default function EditCanvas(props: EditCanvasProps) {
     return !b || !p || props.disabled || (props.touchEdit === false && !precisePointer.get()) ? [] : HANDLES.map((h) => toScreen(p, ...handleAt(b, h)));
   });
 
-  function point(e: PointerEvent): [number, number] | null {
+  const point = (e: PointerEvent): [number, number] | null => {
     const p = place.peek();
     if (!p || !el) return null;
     const r = el.getBoundingClientRect();
     return toImage(p, e.clientX - r.left, e.clientY - r.top);
-  }
+  };
   function onpointerdown(e: PointerEvent) {
-    const p = place.peek();
-    if (props.disabled || !p || e.button !== 0 || activePointerId !== null) return;
-    const pt = point(e);
-    if (!pt) return;
-    press = [e.clientX, e.clientY]; dragged = false; pressedOn = props.boxes; pressedImgId = props.img.id;
-    activePointerId = e.pointerId;
-    // In browse mode let the browser take the gesture for scrolling or pinching.
-    // Commit only a stationary tap on pointerup, never a drag or a canceled swipe.
+    const p = place.peek(), pt = !props.disabled && p && e.button === 0 && activePointerId === null ? point(e) : null;
+    if (!p || !pt) return;
+    press = [e.clientX, e.clientY]; dragged = false; pressedOn = props.boxes; pressedImgId = props.img.id; activePointerId = e.pointerId;
     precisePointer.set(e.pointerType === 'mouse' || e.pointerType === 'pen');
     selecting = e.pointerType === 'touch' && props.touchEdit === false;
     if (selecting) return;
     e.preventDefault();
     const dialog = el!.closest('dialog');
     if (dialog && document.activeElement !== dialog && dialog.contains(document.activeElement)) dialog.focus();
-    try { el!.setPointerCapture?.(e.pointerId); } catch { /* synthetic test pointer */ }
+    try { el!.setPointerCapture?.(e.pointerId); } catch {}
     const [x, y] = pt, reach = (e.pointerType === 'touch' ? HANDLE_REACH_TOUCH : HANDLE_REACH) / p.s, boxes = props.boxes;
     const grip = grab(boxes, selected.peek() ?? null, x, y, reach);
     if (grip.kind !== 'draw') selected.set(grip.index);
@@ -259,17 +223,14 @@ export default function EditCanvas(props: EditCanvasProps) {
     drag.set(d); shown.set(dragTo(d, x, y, props.img.width, props.img.height));
   }
   function onpointermove(e: PointerEvent) {
-    if (activePointerId === null && props.touchEdit === false) {
-      precisePointer.set(e.pointerType === 'mouse' || e.pointerType === 'pen');
-    }
+    if (activePointerId === null && props.touchEdit === false) precisePointer.set(e.pointerType === 'mouse' || e.pointerType === 'pen');
     if (activePointerId !== e.pointerId) return;
     dragged ||= !isClick(press, [e.clientX, e.clientY]);
     const d = drag.peek();
     if (!d) return;
     if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) return void cancelDrag();
     const pt = point(e);
-    if (!pt) return;
-    shown.set(dragTo(d, pt[0], pt[1], props.img.width, props.img.height));
+    if (pt) shown.set(dragTo(d, pt[0], pt[1], props.img.width, props.img.height));
   }
   function onpointerup(e: PointerEvent) {
     if (selecting && activePointerId === e.pointerId) {
@@ -286,48 +247,38 @@ export default function EditCanvas(props: EditCanvasProps) {
     if (boxes !== pressedOn || props.img.id !== pressedImgId) return void cancelDrag();
     const r = settle(boxes, d, s, !dragged);
     const moved = r.boxes.length !== boxes.length || r.boxes.some((b, i) => b !== boxes[i]);
-    selected.set(r.selected);
-    cancelDrag();
+    selected.set(r.selected); cancelDrag();
     if (moved) props.onchange(r.boxes);
   }
   const onpointerabort = (e: PointerEvent) => { if (activePointerId === e.pointerId) cancelDrag(); };
 
   return (
     <div
-      class="canvas" class:off={props.disabled} class:browse={props.touchEdit === false || props.disabled} class:editing={!!props.touchEdit && !props.disabled} bind:clientWidth={cw} bind:clientHeight={ch} ref={(e) => (el = e)}
-      onpointerdown={onpointerdown} onpointermove={onpointermove} onpointerup={onpointerup}
-      onpointercancel={onpointerabort} onlostpointercapture={onpointerabort}
+      class="canvas" class:off={props.disabled} class:browse={props.touchEdit === false || props.disabled} class:editing={!!props.touchEdit && !props.disabled}
+      bind:clientWidth={cw} bind:clientHeight={ch} ref={(e) => (el = e)}
+      onpointerdown={onpointerdown} onpointermove={onpointermove} onpointerup={onpointerup} onpointercancel={onpointerabort} onlostpointercapture={onpointerabort}
     >
-      <DatasetImage
-        onready={props.onready} onretryfocus={props.onretryfocus} jobId={jobId.get()} imageId={imageId.get()} width={props.img.width} height={props.img.height}
-        boxes={view.get()} classes={props.classes} scores={false}
-        active={props.hovered} selected={active.get()} alt={props.img.file}
-      />
+      <DatasetImage onready={props.onready} onretryfocus={props.onretryfocus} jobId={jobId.get()} imageId={imageId.get()} width={props.img.width} height={props.img.height} boxes={view.get()} classes={props.classes} scores={false} active={props.hovered} selected={active.get()} alt={props.img.file} />
       <div class="hit"><Index each={handles.get()}>{(h) => <span class="grip" style:left={`${h()[0]}px`} style:top={`${h()[1]}px`}></span>}</Index></div>
     </div>
   );
 }
 
 // ---------- EditorHints ----------
-export interface EditorHintsProps {
-  classes: readonly string[]; activeClass: number; hasSelection: boolean; disabled: boolean; touch: boolean; onselectclass: (cls: number) => void;
-}
 const SHORTCUTS: readonly { keys: readonly string[]; label: string }[] = [
   { keys: ['Mod+Z'], label: 'Undo' }, { keys: ['J', 'K'], label: 'Next / Prev' }, { keys: ['U'], label: 'Next unlabeled' },
   { keys: ['D'], label: 'Duplicate' }, { keys: ['P'], label: 'Copy prev' }, { keys: ['Del'], label: 'Delete' }, { keys: ['Enter'], label: 'Review / Save' },
 ];
 
-export function EditorHints(props: EditorHintsProps) {
+export function EditorHints(props: { classes: readonly string[]; activeClass: number; hasSelection: boolean; disabled: boolean; touch: boolean; onselectclass: (cls: number) => void }) {
   const quick = () => props.classes.slice(0, 9).map((name, cls) => ({ cls, name }));
   const keySpan = () => { const n = Math.min(props.classes.length, 9); return n <= 1 ? '1' : `1–${n}`; };
   const stripEl = signal<HTMLDivElement | null>(null);
   const keepStrip = (el: HTMLDivElement) => { stripEl.set(el); return { destroy: () => { if (stripEl.peek() === el) stripEl.set(null); } }; };
 
   effect(() => {
-    const strip = stripEl.get(), cls = props.activeClass;
-    if (!strip || props.classes.length === 0) return;
-    const btn = strip.querySelector<HTMLButtonElement>(`button[data-cls="${cls}"]`);
-    if (!btn) return;
+    const strip = stripEl.get(), btn = strip && props.classes.length ? strip.querySelector<HTMLButtonElement>(`button[data-cls="${props.activeClass}"]`) : null;
+    if (!strip || !btn) return;
     const maxScroll = Math.max(0, strip.scrollWidth - strip.clientWidth);
     if (maxScroll <= 0) return;
     const sr = strip.getBoundingClientRect(), br = btn.getBoundingClientRect();
@@ -390,9 +341,6 @@ css`
   .key-strip { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .kh { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
   @media (hover: hover) { .ck:hover:not(:disabled, .active) { border-color: var(--line-strong); background: var(--bg-hover); color: var(--text-primary); } }
-  @media (pointer: coarse) {
-    .grip { width: 12px; height: 12px; margin: -6px 0 0 -6px; }
-    .ck { min-width: 44px; min-height: 44px; justify-content: center; }
-  }
+  @media (pointer: coarse) { .grip { width: 12px; height: 12px; margin: -6px 0 0 -6px; } .ck { min-width: 44px; min-height: 44px; justify-content: center; } }
   @media (max-width: 767px) { .key-strip, .ck :global(.kbd) { display: none; } }
 `;

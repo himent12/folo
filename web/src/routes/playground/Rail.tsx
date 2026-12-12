@@ -1,8 +1,4 @@
-/**
- * Playground side-column & mobile controls: `Rail` (desktop 320px rail), `SidePanels` (narrow/tablet panels),
- * `PhoneDetails` (phone disclosures), `ModelPickers` (single & A/B model/backend pickers), threshold sliders
- * (`RailThresholds`, `SecondarySliders`, `MoreBody`), `DisplayToggles`, and `Swatch`.
- */
+// Playground side-column & mobile controls: Rail, SidePanels, PhoneDetails, ModelPickers, sliders, DisplayToggles, Swatch.
 import ArrowLeftRight from '$icons/arrow-left-right';
 import ArrowUp from '$icons/arrow-up';
 import ArrowUpRight from '$icons/arrow-up-right';
@@ -24,20 +20,14 @@ import { DEFAULTS, type RunOn, type Source } from './predict';
 import type { CompareViewMode } from './useCompare';
 
 const NMS_TIP = 'Non-max suppression: a lower-scoring box of the same class is dropped when it overlaps a kept one by more than this.';
-export const CONF_HINT = 'Hide boxes scored below this.';
-const IOU_HINT = 'Suppress same-class overlaps above this.', MAX_HINT = 'Keep at most this many boxes.';
+const CONF_HINT = 'Hide boxes scored below this.', IOU_HINT = 'Suppress same-class overlaps above this.', MAX_HINT = 'Keep at most this many boxes.';
 const round = (v: number) => String(Math.round(v));
 const VIEW_MODES: { value: CompareViewMode; label: string }[] = [{ value: 'side-by-side', label: 'Side by side' }, { value: 'split', label: 'Split' }];
+const STACKED_MODES = VIEW_MODES.map((m) => (m.value === 'side-by-side' ? { ...m, label: 'Stacked' } : m));
 
-const STACKED_MODES = VIEW_MODES.map((m) => m.value === 'side-by-side' ? { ...m, label: 'Stacked' } : m);
+export function Swatch(props: { color: string }) { return <span class="sw" style:background={props.color} aria-hidden="true"></span>; }
 
-export function Swatch(props: { color: string }) {
-  return <span class="sw" style:background={props.color} aria-hidden="true"></span>;
-}
-
-const noNms = (inline?: boolean) => (
-  <p class="no-nms" class:inline={!!inline}><span>Overlap (IoU)</span><span class="faint">Not used · end-to-end model</span></p>
-);
+const noNms = (inline?: boolean) => <p class="no-nms" class:inline={!!inline}><span>Overlap (IoU)</span><span class="faint">Not used · end-to-end model</span></p>;
 
 interface SliderValues { conf?: number; iou?: number; maxDet?: number }
 
@@ -60,7 +50,7 @@ export function RailThresholds(props: SliderValues & { o2o: boolean; perClassThr
         {props.o2o ? noNms(false) : <span use:tooltip={`${IOU_HINT} ${NMS_TIP}`}><Slider label="Overlap (IoU)" bind:value={iou} min={0.05} max={0.95} step={0.05} /></span>}
         <span use:tooltip={MAX_HINT}><Slider label="Max detections" bind:value={maxDet} min={1} max={300} step={1} format={round} /></span>
       </div>
-      {props.perClassThresholds ? props.perClassThresholds() : null}
+      {props.perClassThresholds?.()}
     </>
   );
 }
@@ -76,8 +66,8 @@ export function MoreBody(props: SliderValues & { tablet: boolean; o2o?: boolean;
           <><Slider inline label="Confidence" bind:value={conf} min={0} max={1} step={0.01} format={formatConfThreshold} /><SecondarySliders inline o2o={props.o2o} bind:iou={iou} bind:maxDet={maxDet} /></>
         )}
       </div>
-      {props.perClassThresholds ? props.perClassThresholds() : null}
-      {props.inferenceOptions ? props.inferenceOptions() : null}
+      {props.perClassThresholds?.()}
+      {props.inferenceOptions?.()}
       <div class="more-toggles">{props.toggles()}</div>
     </div>
   );
@@ -85,19 +75,13 @@ export function MoreBody(props: SliderValues & { tablet: boolean; o2o?: boolean;
 
 export function DisplayToggles(props: { labels?: boolean; scores?: boolean; truth?: boolean; dataset: boolean }) {
   const labels = bindable(props, 'labels', true), scores = bindable(props, 'scores', true), truth = bindable(props, 'truth', false);
-  const toggle = (label: string, on: () => boolean, set: (v: boolean) => void) => (
-    <button type="button" class="tog" class:on={on()} aria-pressed={on()} onclick={() => set(!on())}>
-      <span class="tog-box" aria-hidden="true">{on() ? <Check size={10} strokeWidth={3} /> : null}</span>
+  const toggle = (label: string, sig: Signal<boolean>) => (
+    <button type="button" class="tog" class:on={sig.get()} aria-pressed={sig.get()} onclick={() => sig.set(!sig.peek())}>
+      <span class="tog-box" aria-hidden="true">{sig.get() ? <Check size={10} strokeWidth={3} /> : null}</span>
       {label}
     </button>
   );
-  return (
-    <>
-      {toggle('Labels', () => labels.get(), (v) => labels.set(v))}
-      {toggle('Scores', () => scores.get(), (v) => scores.set(v))}
-      {props.dataset ? toggle('Ground truth', () => truth.get(), (v) => truth.set(v)) : null}
-    </>
-  );
+  return <>{toggle('Labels', labels)}{toggle('Scores', scores)}{props.dataset ? toggle('Ground truth', truth) : null}</>;
 }
 
 // Separate component so reactive model/meta props update the existing <Select> in place without dropping focus.
@@ -134,8 +118,7 @@ export function ModelPickers(props: {
   swapModels: () => void; runOnA: Signal<RunOn>; runOnB: Signal<RunOn>; compareView: Signal<CompareViewMode>;
   webgpu: boolean; browserOff: string | null; runOnNote: string | null;
 }) {
-  const expanded = signal(false);
-  const compact = computed(() => !!props.compact && !!props.modelA && !!props.modelB);
+  const expanded = signal(false), compact = computed(() => !!props.compact && !!props.modelA && !!props.modelB);
   const layout = () => <Segmented label="Compare layout" size="sm" bind:value={props.compareView} options={props.phone ? STACKED_MODES : VIEW_MODES} />;
   const options = computed(() => props.choices.map((c) => ({ value: c.model.id, label: c.label, group: c.group, short: c.short })));
   const backendOptions = computed(() => [
@@ -158,12 +141,7 @@ export function ModelPickers(props: {
             <CompareSide badge="A" label="Model A" id={props.modelAId} model={props.modelA} meta={props.metaA} options={options.get()} backendOptions={backendOptions.get()} choose={props.chooseModelA} runOn={props.runOnA} browserOff={props.browserOff} swapDisabled={props.modelAId === props.modelBId && props.runOnA.get() === props.runOnB.get()} swapModels={props.swapModels} />
             <CompareSide badge="B" label="Model B" id={props.modelBId} model={props.modelB} meta={props.metaB} options={options.get()} backendOptions={backendOptions.get()} choose={props.chooseModelB} runOn={props.runOnB} browserOff={props.browserOff} />
           </div>
-          {compact.get() ? null : (
-            <div class="ab-view">
-              <span class="ab-label">Layout</span>
-              {layout()}
-            </div>
-          )}
+          {compact.get() ? null : <div class="ab-view"><span class="ab-label">Layout</span>{layout()}</div>}
         </div>
       ) : (
         <div class={props.inRail ? 'pg-rail' : 'pg-tools'}>
@@ -207,17 +185,11 @@ export default function Rail(props: {
         {props.thresholds}
       </section>
       {props.toggles ? <section class="sec show" role="group" aria-label="Show on the image">{props.toggles}</section> : null}
-      {props.compareSummary ? (
-        <section class="sec" aria-labelledby="pg-compare-summary">
-          <div class="sec-head"><h2 id="pg-compare-summary">A/B Summary</h2></div>
-          {props.compareSummary}
-        </section>
-      ) : null}
+      {props.compareSummary ? <section class="sec" aria-labelledby="pg-compare-summary"><div class="sec-head"><h2 id="pg-compare-summary">A/B Summary</h2></div>{props.compareSummary}</section> : null}
       {props.inspecting ? (
         <button class="inspect-bar num" type="button" title="Back to model settings"
           onclick={(e) => {
-            const rail = e.currentTarget.closest('aside')!;
-            rail.scrollTop = 0;
+            const rail = e.currentTarget.closest('aside')!; rail.scrollTop = 0;
             const fields = rail.querySelectorAll<HTMLSelectElement>('section:first-child select');
             (fields[props.inspecting?.side === 'B' ? 1 : 0] ?? fields[0])?.focus({ preventScroll: true });
           }}>
@@ -249,12 +221,9 @@ export function SidePanels(props: {
     <div class="aside" class:tucked={!!props.source}>
       <div class="thresholds">
         <Panel title="Thresholds" divided actions={props.resetButton}>
-          <div class="sliders">
-            <Slider label="Confidence" bind:value={conf} min={0} max={1} step={0.01} format={formatConfThreshold} hint={CONF_HINT} />
-            {props.secondarySliders(false)}
-          </div>
-          {props.perClassThresholds ? props.perClassThresholds() : null}
-          {props.inferenceOptions ? props.inferenceOptions() : null}
+          <div class="sliders"><Slider label="Confidence" bind:value={conf} min={0} max={1} step={0.01} format={formatConfThreshold} hint={CONF_HINT} />{props.secondarySliders(false)}</div>
+          {props.perClassThresholds?.()}
+          {props.inferenceOptions?.()}
           {props.source ? <div class="show" role="group" aria-label="Show on the image">{props.displayToggles}</div> : null}
         </Panel>
       </div>
@@ -292,7 +261,7 @@ export function PhoneDetails(props: {
 css`
   .sw { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
   :global([data-theme='light']) .sw { box-shadow: inset 0 0 0 1px #0a0e1433; }
-  .r-sliders { display: grid; gap: var(--space-4); }
+  .r-sliders, .pg-rail, .ab-rail { display: grid; gap: var(--space-4); }
   .r-sliders > span { display: block; }
   .r-sliders :global(output.val), .sliders :global(output.val) { font-family: var(--font-sans); font-variant-numeric: tabular-nums; }
   .no-nms { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-2); font-size: var(--type-sm-size); color: var(--text-secondary); }
@@ -300,11 +269,7 @@ css`
   .sheet-body { overflow-y: auto; overscroll-behavior: contain; padding: 0 var(--space-4) var(--space-3); }
   .more-sliders :global(.slider.inline) { grid-template-columns: 112px minmax(0, 1fr) 48px; min-height: 44px; }
   .more-toggles { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; min-height: 44px; margin-left: calc(-1 * var(--space-2)); }
-  .tog {
-    display: inline-flex; align-items: center; gap: 6px; height: var(--control-sm); padding: 0 var(--space-2);
-    border-radius: var(--radius-sm); font-size: var(--type-sm-size); color: var(--text-tertiary); white-space: nowrap;
-    transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
-  }
+  .tog { display: inline-flex; align-items: center; gap: 6px; height: var(--control-sm); padding: 0 var(--space-2); border-radius: var(--radius-sm); font-size: var(--type-sm-size); color: var(--text-tertiary); white-space: nowrap; transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
   .tog:hover { background: var(--bg-hover); color: var(--text-primary); }
   .tog.on { color: var(--text-primary); }
   .tog-box { display: grid; place-items: center; width: 12px; height: 12px; border-radius: 3px; box-shadow: inset 0 0 0 1px var(--line-control); }
@@ -318,7 +283,6 @@ css`
   .pg-tools .runon { flex-wrap: wrap; row-gap: var(--space-1); }
   .pg-tools .runon-seg { display: contents; }
   .model-pick :global(.select), .ab-row :global(.select) { min-width: 0; }
-  .pg-rail, .ab-rail { display: grid; gap: var(--space-4); }
   .pg-rail .model-pick { grid-template-columns: minmax(0, 1fr) auto; width: auto; }
   .pg-rail .model-pick .pick-label, .pg-rail .model-pick .pick-meta { grid-column: 1 / -1; }
   .pg-rail .runon { flex-direction: column; align-items: stretch; gap: var(--space-1); }
@@ -332,10 +296,7 @@ css`
   .ab-sides[hidden] { display: none; }
   .ab-side { display: grid; gap: var(--space-1); min-width: 0; }
   .ab-head { display: flex; align-items: center; gap: var(--space-2); min-height: 24px; }
-  .ab-tag {
-    display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: var(--radius-xs);
-    background: var(--accent-muted); color: var(--accent-text); font-size: var(--type-sm-size); font-weight: var(--weight-semibold); flex-shrink: 0;
-  }
+  .ab-tag { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: var(--radius-xs); background: var(--accent-muted); color: var(--accent-text); font-size: var(--type-sm-size); font-weight: var(--weight-semibold); flex-shrink: 0; }
   .ab-tag.b { background: var(--info-muted); color: var(--info-text); }
   .ab-label { color: var(--text-secondary); font-size: var(--type-sm-size); font-weight: var(--weight-medium); }
   .ab-swap { margin-left: auto; display: inline-flex; }
@@ -344,17 +305,13 @@ css`
   .ab-view { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); }
   .ab-tools { display: grid; gap: var(--space-3); padding: var(--space-3) var(--space-4); border: 1px solid var(--line-panel); border-radius: var(--radius-lg); background: var(--bg-panel); }
   .ab-tools .ab-sides { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }
-  .rail {
-    display: flex; flex-direction: column; max-height: var(--fit-h); overflow-y: auto; overscroll-behavior: contain;
-    scroll-padding-block: var(--space-4); --control-md: var(--control-lg);
-    background: var(--bg-panel); border: 1px solid var(--line-panel); border-radius: var(--radius-lg);
-  }
+  .rail { display: flex; flex-direction: column; max-height: var(--fit-h); overflow-y: auto; overscroll-behavior: contain; scroll-padding-block: var(--space-4); --control-md: var(--control-lg); background: var(--bg-panel); border: 1px solid var(--line-panel); border-radius: var(--radius-lg); }
   .rail.inspecting { scroll-padding-top: 48px; }
   .inspect-bar { position: sticky; top: 0; z-index: 3; flex: none; display: flex; align-items: center; gap: var(--space-2); width: 100%; min-height: 36px; padding: var(--space-1) var(--space-4); background: var(--bg-raised); border-block: 1px solid var(--line-subtle); color: var(--text-primary); font-size: var(--type-sm-size); font-weight: var(--weight-medium); }
-  .inspect-bar:focus-visible { outline-offset: -2px; }
+  .inspect-bar:focus-visible, .disc summary:focus-visible { outline-offset: -2px; }
   .inspect-bar .conf { margin-left: auto; color: var(--text-secondary); white-space: nowrap; font-weight: var(--weight-regular); }
   .inspect-bar:hover .conf { color: var(--text-primary); }
-  @media (pointer: coarse) { .inspect-bar { min-height: 44px; } }
+  @media (pointer: coarse) { .inspect-bar, .ab-swap :global(.btn), :global(.more-toggles) .tog { min-height: 44px; } }
   .sec { padding: var(--space-4); }
   .sec + .sec { border-top: 1px solid var(--line-subtle); }
   .sec.det { padding: 0 0 var(--space-4); }
@@ -372,18 +329,11 @@ css`
   .disc summary::-webkit-details-marker { display: none; }
   .disc summary :global(svg) { flex-shrink: 0; color: var(--text-tertiary); transition: transform var(--dur-fast) var(--ease-standard); }
   .disc[open] summary :global(svg) { transform: rotate(90deg); }
-  .disc summary:focus-visible { outline-offset: -2px; }
   .disc-title { font-weight: var(--weight-medium); }
   .disc-meta { margin-left: auto; font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .disc-body { padding: 0 var(--space-4) var(--space-4); }
   .disc-act { display: flex; justify-content: flex-end; margin-bottom: var(--space-1); }
-  @media (max-width: 1023px) {
-    .pg-tools { margin-top: calc(-1 * var(--space-1)); }
-    .aside { display: contents; }
-    .thresholds { order: 2; }
-    .classes { order: 4; }
-    .timing { order: 5; }
-  }
+  @media (max-width: 1023px) { .pg-tools { margin-top: calc(-1 * var(--space-1)); } .aside { display: contents; } .thresholds { order: 2; } .classes { order: 4; } .timing { order: 5; } }
   @media (min-width: 768px) and (max-width: 1023px) {
     .aside { order: 2; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: auto 1fr; gap: var(--space-4); }
     .thresholds { grid-row: span 2; display: grid; }
@@ -404,8 +354,5 @@ css`
     .ab-view :global(.btn[aria-expanded='true'] svg) { transform: rotate(90deg); }
     .ab-tools .ab-sides { grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
     .aside.tucked { display: none; }
-  }
-  @media (pointer: coarse) {
-    .ab-swap :global(.btn), :global(.more-toggles) .tog { min-height: 44px; }
   }
 `;

@@ -11,32 +11,28 @@ import { buildTrackExportCsvRows, formatBoxChipText, TRACK_CSV_HEADERS, type Tra
 import type { CompareViewMode } from './useCompare';
 import { splitGeometry, type ZoomState } from './ZoomStage';
 
-export interface AnnotatedLayer { boxes: readonly ViewBox[]; truth?: readonly ViewBox[]; trails?: readonly TrackTrail[]; classes: readonly string[]; labels: boolean; scores: boolean; caption?: string }
-export interface ExportSinglePngOptions { source: Source; src: string | null; width: number; height: number; layer: AnnotatedLayer; filenameBase: string }
-export interface ExportComparePngOptions { source: Source; src: string | null; width: number; height: number; view: CompareViewMode; splitPct: number; layerA: AnnotatedLayer; layerB: AnnotatedLayer; filenameBase: string }
+interface AnnotatedLayer { boxes: readonly ViewBox[]; truth?: readonly ViewBox[]; trails?: readonly TrackTrail[]; classes: readonly string[]; labels: boolean; scores: boolean; caption?: string }
+interface ExportBase { source: Source; src: string | null; width: number; height: number; filenameBase: string }
+interface ExportComparePngOptions extends ExportBase { view: CompareViewMode; splitPct: number; layerA: AnnotatedLayer; layerB: AnnotatedLayer }
 
 const EXPORT_KEY = 'playground-export';
 const canvasFont = (weight: number, sizePx: number) => `${weight} ${Math.max(12, Math.round(sizePx))}px ui-sans-serif, system-ui, -apple-system, sans-serif`;
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
-export function exportFilename(base: string, ext: 'png' | 'json'): string {
+export const exportFilename = (base: string, ext: 'png' | 'json'): string => {
   const jsonName = safeFilename(base, 'json');
   return ext === 'json' ? jsonName : `${jsonName.slice(0, -5)}.png`;
-}
-
-export const downloadBlob = (blob: Blob, filename: string): boolean => downloadBlobShared(blob, filename, EXPORT_KEY, 'Export failed');
+};
 
 export function exportDetectionsJson(filenameBase: string, payload: unknown): boolean {
   if (!payload) return false;
-  let content: string;
-  try { content = toJson(payload); } catch (err) { toast.error(err instanceof Error ? err : new Error('Could not serialize export JSON.'), 'Export failed', { key: EXPORT_KEY }); return false; }
-  return downloadText(content, exportFilename(filenameBase, 'json'), 'application/json;charset=utf-8', EXPORT_KEY);
+  try { return downloadText(toJson(payload), exportFilename(filenameBase, 'json'), 'application/json;charset=utf-8', EXPORT_KEY); }
+  catch (err) { toast.error(err instanceof Error ? err : new Error('Could not serialize export JSON.'), 'Export failed', { key: EXPORT_KEY }); return false; }
 }
 
-function finishTrackExport(ok: boolean, title: string, observations: readonly TrackObservation[], unit: string): boolean {
-  if (ok) toast.success(title, `${plural(new Set(observations.map((o) => o.track_id)).size, 'unique track')} · ${plural(observations.length, unit)}.`, undefined, { key: EXPORT_KEY });
-  return ok;
-}
+const finishTrackExport = (ok: boolean, title: string, obs: readonly TrackObservation[], unit: string): boolean => (
+  ok && toast.success(title, `${plural(new Set(obs.map((o) => o.track_id)).size, 'unique track')} · ${plural(obs.length, unit)}.`, undefined, { key: EXPORT_KEY }), ok
+);
 
 export const exportTracksJson = (filenameBase: string, payload: TrackExportPayload): boolean =>
   payload.observations.length > 0 && finishTrackExport(exportTableJson(filenameBase, payload, EXPORT_KEY), 'Tracks JSON exported', payload.observations, 'observation');
@@ -44,8 +40,8 @@ export const exportTracksJson = (filenameBase: string, payload: TrackExportPaylo
 export const exportTracksCsv = (filenameBase: string, observations: readonly TrackObservation[]): boolean =>
   observations.length > 0 && finishTrackExport(exportTableCsv(filenameBase, TRACK_CSV_HEADERS, buildTrackExportCsvRows(observations), EXPORT_KEY), 'Tracks CSV exported', observations, 'row');
 
-export function drawAnnotations(ctx: CanvasRenderingContext2D, layer: AnnotatedLayer, bounds: { ox: number; oy: number; width: number; height: number }): void {
-  const { ox, oy, width, height } = bounds, scale = Math.max(1, Math.min(width, height) / 640);
+export function drawAnnotations(ctx: CanvasRenderingContext2D, layer: AnnotatedLayer, { ox, oy, width, height }: { ox: number; oy: number; width: number; height: number }): void {
+  const scale = Math.max(1, Math.min(width, height) / 640);
   const strokeW = Math.max(2, Math.round(2 * scale)), haloW = strokeW + Math.max(2, Math.round(2 * scale));
   const fontPx = Math.max(12, Math.round(12 * scale)), padX = Math.max(5, Math.round(5 * scale)), chipH = Math.round(fontPx * 1.45);
 
@@ -67,7 +63,7 @@ export function drawAnnotations(ctx: CanvasRenderingContext2D, layer: AnnotatedL
         ctx.lineWidth = haloW; ctx.strokeStyle = classHalo; ctx.stroke();
         ctx.lineWidth = Math.max(1.5, strokeW * 0.9); ctx.strokeStyle = color; ctx.stroke();
       }
-      const head = pts[pts.length - 1]!;
+      const head = pts.at(-1)!;
       ctx.globalAlpha = 0.95; ctx.beginPath(); ctx.arc(ox + head.x, oy + head.y, Math.max(2.5, strokeW * 1.25), 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill();
     }
     ctx.restore();
@@ -124,33 +120,25 @@ async function loadDrawable(source: Source, src: string | null): Promise<{ img: 
   return { img, width: img.naturalWidth || img.width, height: img.naturalHeight || img.height, close: () => {} };
 }
 
-async function renderAndDownloadPng(source: Source, src: string | null, width: number, height: number, filenameBase: string, render: (ctx: CanvasRenderingContext2D, canvas: HTMLCanvasElement, img: CanvasImageSource, w: number, h: number) => void): Promise<boolean> {
-  const loaded = await loadDrawable(source, src);
+async function renderAndDownloadPng(o: ExportBase, render: (ctx: CanvasRenderingContext2D, canvas: HTMLCanvasElement, img: CanvasImageSource, w: number, h: number) => void): Promise<boolean> {
+  const loaded = await loadDrawable(o.source, o.src);
   try {
     const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('2D canvas is unavailable in this browser.');
-    render(ctx, canvas, loaded.img, width || loaded.width, height || loaded.height);
+    render(ctx, canvas, loaded.img, o.width || loaded.width, o.height || loaded.height);
     const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG encoding failed.'))), 'image/png'));
-    return downloadBlob(blob, exportFilename(filenameBase, 'png'));
+    return downloadBlobShared(blob, exportFilename(o.filenameBase, 'png'), EXPORT_KEY, 'Export failed');
   } finally { loaded.close(); }
 }
 
-export function compareBadgeText(side: 'A' | 'B', modelName: string, count: number | null, totalMs: number | null): string {
-  if (count === null) return `${side} · ${modelName} · unavailable`;
-  const det = `${count} ${count === 1 ? 'det' : 'dets'}`;
-  return totalMs !== null ? `${side} · ${modelName} · ${det} · ${ms(totalMs)}` : `${side} · ${modelName} · ${det}`;
-}
+export const compareBadgeText = (side: 'A' | 'B', modelName: string, count: number | null, totalMs: number | null): string =>
+  count === null ? `${side} · ${modelName} · unavailable` : `${side} · ${modelName} · ${plural(count, 'det')}${totalMs !== null ? ` · ${ms(totalMs)}` : ''}`;
 
 export const visibleTruthBoxes = (truthBoxes: readonly Img['boxes'][number][], truthOnly: ReadonlySet<number> | null): Img['boxes'][number][] =>
   truthOnly ? truthBoxes.filter((b) => truthOnly.has(b.class)) : [...truthBoxes];
 
-export const exportSinglePng = (opts: ExportSinglePngOptions): Promise<boolean> =>
-  renderAndDownloadPng(opts.source, opts.src, opts.width, opts.height, opts.filenameBase, (ctx, canvas, img, w, h) => {
-    canvas.width = w; canvas.height = h; ctx.drawImage(img, 0, 0, w, h); drawAnnotations(ctx, opts.layer, { ox: 0, oy: 0, width: w, height: h });
-  });
-
 export const exportComparePng = (opts: ExportComparePngOptions): Promise<boolean> =>
-  renderAndDownloadPng(opts.source, opts.src, opts.width, opts.height, opts.filenameBase, (ctx, canvas, img, w, h) => {
+  renderAndDownloadPng(opts, (ctx, canvas, img, w, h) => {
     const scale = Math.max(1, Math.min(w, h) / 640);
     if (opts.view === 'side-by-side') {
       const gap = Math.max(4, Math.round(4 * scale)), headH = Math.max(28, Math.round(32 * scale)), pad = Math.max(10, Math.round(12 * scale));
@@ -179,11 +167,9 @@ export const exportComparePng = (opts: ExportComparePngOptions): Promise<boolean
     }
   });
 
-// --- Frame-consistent PNG & JSON export controller ---
-
-const buildExportBase = (shortName: string, compare: boolean, modelAName?: string, modelBName?: string) => {
+const buildExportBase = (shortName: string, compare: boolean, a?: string, b?: string) => {
   const stem = shortName.replace(/\.[^.]+$/, '') || 'playground';
-  return compare ? `${stem}-${modelAName ?? 'a'}-vs-${modelBName ?? 'b'}` : `${stem}-${modelAName ?? 'detections'}`;
+  return compare ? `${stem}-${a ?? 'a'}-vs-${b ?? 'b'}` : `${stem}-${a ?? 'detections'}`;
 };
 
 export function usePlaygroundExport(o: {
@@ -219,20 +205,20 @@ export function usePlaygroundExport(o: {
     const compare = o.compare.peek(), view = compareViewOverride ?? o.compareView.peek();
     const boxesA = predA ? o.rowsA().map((r) => r.b) : [], boxesB = predB ? o.rowsB().map((r) => r.b) : [];
     const truth = visibleTruthBoxes(o.truthBoxes(), o.truthOnly()), labels = o.labels.peek(), scores = o.scores.peek();
-    const filenameBase = buildExportBase(o.shortName(), compare, o.modelA()?.name, o.modelB()?.name);
+    const shared: ExportBase = { source: s, src: o.src.peek(), width: d.width, height: d.height, filenameBase: buildExportBase(o.shortName(), compare, o.modelA()?.name, o.modelB()?.name) };
     const splitPct = compare && view === 'split'
       ? splitGeometry({ splitPct: o.splitPct.peek(), viewportW: o.zoom.viewportW.peek(), viewportH: o.zoom.viewportH.peek(), imgW: d.width, imgH: d.height, z: o.zoom.z.peek(), nx: o.zoom.nx.peek() }).imagePct
       : o.splitPct.peek();
+    const layerA: AnnotatedLayer = { boxes: boxesA, trails: predA ? o.trailsA?.() : undefined, truth, classes: o.classesA(), labels, scores };
     exportingPng.set(true);
     try {
-      const shared = { source: s, src: o.src.peek(), width: d.width, height: d.height, filenameBase };
       const ok = compare
         ? await exportComparePng({
             ...shared, view, splitPct,
-            layerA: { boxes: boxesA, trails: predA ? o.trailsA?.() : undefined, truth, classes: o.classesA(), labels, scores, caption: compareBadgeText('A', o.modelA()?.name ?? 'Model A', predA ? boxesA.length : null, predA?.timing.total_ms ?? null) },
+            layerA: { ...layerA, caption: compareBadgeText('A', o.modelA()?.name ?? 'Model A', predA ? boxesA.length : null, predA?.timing.total_ms ?? null) },
             layerB: { boxes: boxesB, truth, classes: o.classesB(), labels, scores, caption: compareBadgeText('B', o.modelB()?.name ?? 'Model B', predB ? boxesB.length : null, predB?.timing.total_ms ?? null) },
           })
-        : await exportSinglePng({ ...shared, layer: { boxes: boxesA, trails: predA ? o.trailsA?.() : undefined, truth, classes: o.classesA(), labels, scores } });
+        : await renderAndDownloadPng(shared, (ctx, canvas, img, w, h) => { canvas.width = w; canvas.height = h; ctx.drawImage(img, 0, 0, w, h); drawAnnotations(ctx, layerA, { ox: 0, oy: 0, width: w, height: h }); });
       if (ok) toast.success('Annotated PNG exported', compare ? 'Saved Model A/B comparison image.' : 'Saved annotated detections image.', undefined, { key: EXPORT_KEY });
     } catch (err) { toast.error(err instanceof Error ? err : new Error('Could not export annotated PNG.'), 'Export failed', { key: EXPORT_KEY }); }
     finally { exportingPng.set(false); }

@@ -18,7 +18,8 @@ export type Source =
   | { kind: 'file'; file: Blob; name: string; url: string; width: number; height: number; sharedUrl?: boolean }
   | { kind: 'dataset'; ds: Dataset; img: Img; at?: number };
 export type RunOn = 'server' | Backend;
-export type PredictErrorKind = 'drop-local' | 'weights-missing' | 'error';
+type PredictErrorKind = 'drop-local' | 'weights-missing' | 'error';
+type PCC = Readonly<Record<number, number>> | null | undefined;
 
 export const FETCH = { conf: 0.01, iou: 1, max_det: 1000 };
 export const ALL = { ...FETCH, max_det: 30_000 };
@@ -46,55 +47,37 @@ export async function imageBlob(s: Source, sig: AbortSignal): Promise<Blob> {
   return res.blob();
 }
 
-async function readSafetensorsHeaderLen(file: Blob, maxLen: bigint): Promise<{ n: bigint; firstByte: number } | null> {
-  if (file.size < 10) return null;
-  try {
-    const head = new DataView(await file.slice(0, 9).arrayBuffer());
-    const n = head.getBigUint64(0, true);
-    return n >= 2n && n <= maxLen && 8n + n <= BigInt(file.size) ? { n, firstByte: head.getUint8(8) } : null;
-  } catch { return null; }
-}
-
 /** Whether `file` starts like a .folo (safetensors) file. Reads its first 9 bytes only. */
 export async function looksLikeFolo(file: Blob): Promise<boolean> {
-  const h = await readSafetensorsHeaderLen(file, 100_000_000n);
-  return h !== null && h.firstByte === 0x7b;
-}
-
-/** Inspects a local `.folo` file's safetensors JSON header for embedded `folo.quant` INT8 metadata. */
-export async function hasFoloQuantMetadata(file: Blob): Promise<boolean> {
-  const h = await readSafetensorsHeaderLen(file, 2_000_000n);
-  if (!h) return false;
+  if (file.size < 10) return false;
   try {
-    const parsed = JSON.parse(new TextDecoder().decode(await file.slice(8, 8 + Number(h.n)).arrayBuffer())) as { __metadata__?: Record<string, unknown> };
-    return typeof parsed.__metadata__?.['folo.quant'] === 'string' && parsed.__metadata__['folo.quant'].length > 0;
+    const head = new DataView(await file.slice(0, 9).arrayBuffer()), n = head.getBigUint64(0, true);
+    return n >= 2n && n <= 100_000_000n && 8n + n <= BigInt(file.size) && head.getUint8(8) === 0x7b;
   } catch { return false; }
 }
 
-export function buildWasmDetectOptions(opts: { conf: number; iou: number; maxDet: number; perClassConf?: Readonly<Record<number, number>> | null; confInclusive?: boolean }): WasmDetectOptions {
-  const perClassConf = sanitizeWasmPerClassConf(opts.perClassConf);
+export function buildWasmDetectOptions(o: { conf: number; iou: number; maxDet: number; perClassConf?: PCC; confInclusive?: boolean }): WasmDetectOptions {
+  const perClassConf = sanitizeWasmPerClassConf(o.perClassConf);
   return {
-    conf: opts.conf, iou: opts.iou, maxDet: opts.maxDet,
+    conf: o.conf, iou: o.iou, maxDet: o.maxDet,
     ...(perClassConf ? { perClassConf } : {}),
-    ...(perClassConf || opts.confInclusive !== undefined ? { confInclusive: opts.confInclusive ?? true } : {}),
+    ...(perClassConf || o.confInclusive !== undefined ? { confInclusive: o.confInclusive ?? true } : {}),
   };
 }
 
-export function simulate(p: Prediction, backend: Backend): Prediction {
+const simulate = (p: Prediction, backend: Backend): Prediction => {
   const t = backend === 'webgpu' ? { preprocess_ms: 2.5, inference_ms: 11.1, postprocess_ms: 0.2 } : { preprocess_ms: 6, inference_ms: 477, postprocess_ms: 8 };
   return { ...p, backend, device: backend === 'webgpu' ? 'gpu:0' : 'cpu', timing: { ...t, total_ms: t.preprocess_ms + t.inference_ms + t.postprocess_ms } };
-}
-
-export const candidateFloor = (p: Prediction, cap = FETCH.max_det): number | null =>
+};
+const candidateFloor = (p: Prediction, cap = FETCH.max_det): number | null =>
   p.boxes.length < cap ? null : p.boxes.reduce((m, b) => Math.min(m, b.score), Infinity);
 
 export const noServerWeights = (e: unknown): boolean =>
   e instanceof ApiError && (e.status === 404 || e.status === 405 || e.status === 501) && e.code !== 'model_not_found';
 
-export function serverFetchConf(minWantedConf: number): number {
-  if (!Number.isFinite(minWantedConf) || minWantedConf >= FETCH.conf) return FETCH.conf;
-  return minWantedConf <= 1e-4 ? 0 : Math.max(0, Math.floor((minWantedConf - 1e-4) * 1_000_000) / 1_000_000);
-}
+export const serverFetchConf = (minWantedConf: number): number =>
+  !Number.isFinite(minWantedConf) || minWantedConf >= FETCH.conf ? FETCH.conf
+    : minWantedConf <= 1e-4 ? 0 : Math.max(0, Math.floor((minWantedConf - 1e-4) * 1_000_000) / 1_000_000);
 
 export const browserWeightsFormat = (backend: Backend, precision?: BrowserPrecision): WeightsFormat => {
   const p = normalizeBrowserPrecision(precision);
@@ -104,57 +87,43 @@ export const browserWeightsFormat = (backend: Backend, precision?: BrowserPrecis
 export const activeLocalWeightsFile = (runOn: () => RunOn, modelId: () => string | null, localWeights: Signal<Map<string, File>>) =>
   computed(() => { const on = runOn(), id = modelId(); return on === 'server' || !id ? null : (localWeights.get().get(id) ?? null); });
 
-export function classifyPredictErrorSync(e: unknown, on: RunOn, file: File | null, precision: BrowserPrecision): PredictErrorKind | 'check-folo' {
-  if (file && on !== 'server' && isDetectorLoadError(e)) return precision === 'int8' ? 'check-folo' : 'drop-local';
-  return on !== 'server' && !file && noServerWeights(e) ? 'weights-missing' : 'error';
-}
+const classifyPredictErrorSync = (e: unknown, on: RunOn, file: File | null, precision: BrowserPrecision): PredictErrorKind | 'check-folo' =>
+  file && on !== 'server' && isDetectorLoadError(e) ? (precision === 'int8' ? 'check-folo' : 'drop-local')
+    : on !== 'server' && !file && noServerWeights(e) ? 'weights-missing' : 'error';
 
 export async function classifyPredictError(e: unknown, on: RunOn, file: File | null, precision: BrowserPrecision): Promise<PredictErrorKind> {
   const sync = classifyPredictErrorSync(e, on, file, precision);
   return sync === 'check-folo' ? ((await looksLikeFolo(file!)) ? 'error' : 'drop-local') : sync;
 }
 
-export interface PredictTarget {
-  engine: BrowserEngine;
-  model: string;
-  source: Source;
-  on: RunOn;
-  file: File | null;
-  precision?: BrowserPrecision;
-  inference?: InferenceConfig;
-  signal: AbortSignal;
+interface PredictTarget {
+  engine: BrowserEngine; model: string; source: Source; on: RunOn; file: File | null;
+  precision?: BrowserPrecision; inference?: InferenceConfig; signal: AbortSignal;
 }
 
 /** One prediction of the Playground's image with `options`, on server or in browser WASM. */
-export function ask(r: PredictTarget & { api: Api; options: typeof FETCH; perClassConf?: Readonly<Record<number, number>> | null; confInclusive?: boolean }): Promise<Prediction> {
+export function ask(r: PredictTarget & { api: Api; options: typeof FETCH; perClassConf?: PCC; confInclusive?: boolean }): Promise<Prediction> {
   const { api, model, source: s, on, options, inference, signal: sig } = r;
   const input: PredictInput = s.kind === 'file' ? { kind: 'file', file: s.file } : { kind: 'dataset', dataset_id: s.ds.id, image_id: s.img.id };
-  const effectiveMaxDet = inference?.mode === 'sahi' || inference?.mode === 'tta' ? Math.max(options.max_det, ALL.max_det) : options.max_det;
+  const maxDet = inference?.mode === 'sahi' || inference?.mode === 'tta' ? Math.max(options.max_det, ALL.max_det) : options.max_det;
   if (on === 'server') {
-    const opts: PredictOptions = { model_id: model, ...options, max_det: effectiveMaxDet };
-    if (inference?.mode === 'sahi') opts.tile = toServerTilePayload(inference.tile, effectiveMaxDet);
-    else if (inference?.mode === 'tta') opts.tta = toServerTtaPayload(inference.tta, effectiveMaxDet, options.iou);
+    const opts: PredictOptions = { model_id: model, ...options, max_det: maxDet };
+    if (inference?.mode === 'sahi') opts.tile = toServerTilePayload(inference.tile, maxDet);
+    else if (inference?.mode === 'tta') opts.tta = toServerTtaPayload(inference.tta, maxDet, options.iou);
     const meta = inferenceMetaOf(inference);
     return api.predict(input, opts, sig).then((p) => (meta ? { ...p, inference: meta } : p));
   }
   if (api.mock) return (api as unknown as MockApi).predictInPage(input, { model_id: model, ...options }).then((p) => simulate(p, on));
-  const effPrec = normalizeBrowserPrecision(r.precision ?? inference?.precision);
-  const weightsFormat = browserWeightsFormat(on, effPrec);
-  const wasmOpts = buildWasmDetectOptions({ conf: options.conf, iou: options.iou, maxDet: effectiveMaxDet, perClassConf: r.perClassConf, confInclusive: r.confInclusive });
-  const tagPromise = r.file ? Promise.resolve(null) : weightsFormat === 'stored' ? api.modelWeightsTag(model, sig, 'stored') : api.modelWeightsTag(model, sig);
+  const effPrec = normalizeBrowserPrecision(r.precision ?? inference?.precision), weightsFormat = browserWeightsFormat(on, effPrec);
+  const wasmOpts = buildWasmDetectOptions({ conf: options.conf, iou: options.iou, maxDet, perClassConf: r.perClassConf, confInclusive: r.confInclusive });
+  const stored = weightsFormat === 'stored' ? 'stored' : undefined;
+  const tagPromise = r.file ? Promise.resolve(null) : stored ? api.modelWeightsTag(model, sig, stored) : api.modelWeightsTag(model, sig);
   return tagPromise.then((tag) => {
     if (sig.aborted) throw new DOMException('Superseded', 'AbortError');
     return r.engine.predict({
-      modelId: model, file: r.file,
-      download: () => (weightsFormat === 'stored' ? api.modelWeights(model, undefined, 'stored') : api.modelWeights(model)),
-      tag, weightsFormat, backend: on, precision: effPrec,
-      image: () => imageBlob(s, sig), imageKey: sourceImageKey(s),
-      options: {
-        conf: wasmOpts.conf ?? options.conf, iou: wasmOpts.iou ?? options.iou, maxDet: wasmOpts.maxDet ?? effectiveMaxDet,
-        ...(wasmOpts.perClassConf ? { perClassConf: wasmOpts.perClassConf } : {}),
-        ...(wasmOpts.confInclusive !== undefined ? { confInclusive: wasmOpts.confInclusive } : {}),
-      },
-      inference, signal: sig,
+      modelId: model, file: r.file, download: () => (stored ? api.modelWeights(model, undefined, stored) : api.modelWeights(model)),
+      tag, weightsFormat, backend: on, precision: effPrec, image: () => imageBlob(s, sig), imageKey: sourceImageKey(s),
+      options: { conf: options.conf, iou: options.iou, maxDet, ...wasmOpts }, inference, signal: sig,
     });
   });
 }
@@ -162,33 +131,27 @@ export function ask(r: PredictTarget & { api: Api; options: typeof FETCH; perCla
 // --- Candidate-floor tracking, loose/full fetches, shared dispatch, and auto-completion ---
 
 const ALL_KEY = 'all-candidates';
-const complete = new WeakSet<Prediction>();
-const completionFailed = new WeakSet<Prediction>();
+const complete = new WeakSet<Prediction>(), completionFailed = new WeakSet<Prediction>();
 const fetchedFloors = new WeakMap<Prediction, { base: number; inclusive: boolean; perClass: PerClassConfMap }>();
 
-export interface RefreshPlan { useAll: boolean; lowMap: PerClassConfMap | undefined; fetchConf: number; key: string }
+interface RefreshPlan { useAll: boolean; lowMap: PerClassConfMap | undefined; fetchConf: number; key: string }
 
-function collectIntMap(src: Readonly<Record<number, number>> | null | undefined, pred?: (v: number) => boolean): PerClassConfMap {
+function collectIntMap(src: PCC, pred?: (v: number) => boolean): PerClassConfMap {
   const out: PerClassConfMap = {};
-  if (!src) return out;
-  for (const [k, v] of Object.entries(src)) {
-    const id = Number(k);
-    if (Number.isInteger(id) && id >= 0 && Number.isFinite(v) && (!pred || pred(v))) out[id] = v;
-  }
+  if (src) for (const [k, v] of Object.entries(src)) { const id = Number(k); if (Number.isInteger(id) && id >= 0 && Number.isFinite(v) && (!pred || pred(v))) out[id] = v; }
   return out;
 }
 
 /** Extracts only per-class overrides strictly below `FETCH.conf` (`0.01`). */
-export function loosePerClassFloor(perClassConf?: Readonly<Record<number, number>> | null): PerClassConfMap | undefined {
+export function loosePerClassFloor(perClassConf?: PCC): PerClassConfMap | undefined {
   const out = collectIntMap(perClassConf, (v) => v >= 0 && v < FETCH.conf);
   return Object.keys(out).length ? out : undefined;
 }
 
-export function recordFetchedFloors(p: Prediction, base: number, perClass?: Readonly<Record<number, number>> | null, inclusive = false): void {
-  fetchedFloors.set(p, { base, inclusive, perClass: collectIntMap(perClass) });
-}
+export const recordFetchedFloors = (p: Prediction, base: number, perClass?: PCC, inclusive = false): void =>
+  void fetchedFloors.set(p, { base, inclusive, perClass: collectIntMap(perClass) });
 
-export function needsPerClassFloorRefresh(p: Prediction | null, conf: number, perClassConf?: Readonly<Record<number, number>> | null): boolean {
+export function needsPerClassFloorRefresh(p: Prediction | null, conf: number, perClassConf?: PCC): boolean {
   if (!p) return false;
   const { base = FETCH.conf, inclusive = false, perClass: prevMap = {} } = fetchedFloors.get(p) ?? {};
   const missing = (wanted: number, fetched: number) =>
@@ -199,23 +162,21 @@ export function needsPerClassFloorRefresh(p: Prediction | null, conf: number, pe
   return false;
 }
 
-export const markPredictionComplete = (p: Prediction): void => { completionFailed.delete(p); complete.add(p); };
 export const markCompletionFailed = (p: Prediction): void => void completionFailed.add(p);
 export const hasCompletionFailed = (p: Prediction): boolean => completionFailed.has(p);
 
-export function isPredictionCutAt(p: Prediction | null, conf: number, perClassConf?: Readonly<Record<number, number>> | null): boolean {
-  if (!p) return false;
-  const f = candidateFloor(p, p.inference || complete.has(p) ? ALL.max_det : FETCH.max_det);
+export function isPredictionCutAt(p: Prediction | null, conf: number, perClassConf?: PCC): boolean {
+  const f = p ? candidateFloor(p, p.inference || complete.has(p) ? ALL.max_det : FETCH.max_det) : null;
   return f !== null && effectiveMinConf(conf, perClassConf) <= f;
 }
 
-export function needsCompletionAt(p: Prediction | null, conf: number, perClassConf?: Readonly<Record<number, number>> | null): boolean {
+export function needsCompletionAt(p: Prediction | null, conf: number, perClassConf?: PCC): boolean {
   if (!p || p.inference || complete.has(p)) return false;
   const f = candidateFloor(p, FETCH.max_det);
   return f !== null && effectiveMinConf(conf, perClassConf) <= f;
 }
 
-export function needsCandidateRefresh(p: Prediction | null, conf: number, perClassConf?: Readonly<Record<number, number>> | null, on?: RunOn): RefreshPlan | null {
+export function needsCandidateRefresh(p: Prediction | null, conf: number, perClassConf?: PCC, on?: RunOn): RefreshPlan | null {
   if (!p) return null;
   const capNeeded = needsCompletionAt(p, conf, perClassConf), floorNeeded = needsPerClassFloorRefresh(p, conf, perClassConf);
   if (!capNeeded && !floorNeeded) return null;
@@ -225,31 +186,26 @@ export function needsCandidateRefresh(p: Prediction | null, conf: number, perCla
   return { useAll, lowMap, fetchConf, key: `${useAll ? 'all' : 'fetch'}|${fetchConf}|${perClassConfKey(lowMap)}` };
 }
 
-export async function askWithFloors(r: PredictTarget & { conf: number; perClassConf?: Readonly<Record<number, number>> | null; plan?: RefreshPlan }): Promise<Prediction> {
+export async function askWithFloors(r: PredictTarget & { conf: number; perClassConf?: PCC; plan?: RefreshPlan }): Promise<Prediction> {
   const browser = r.on !== 'server';
-  const lowMap = r.plan ? (browser ? r.plan.lowMap : undefined) : browser ? loosePerClassFloor(r.perClassConf) : undefined;
+  const lowMap = browser ? (r.plan ? r.plan.lowMap : loosePerClassFloor(r.perClassConf)) : undefined;
   const base = r.plan?.useAll ? ALL : FETCH;
   const reqConf = r.plan ? r.plan.fetchConf : browser ? Math.min(FETCH.conf, r.conf) : serverFetchConf(effectiveMinConf(r.conf, r.perClassConf));
-  const reqOpts = reqConf === base.conf ? base : { ...base, conf: reqConf };
+  const options = reqConf === base.conf ? base : { ...base, conf: reqConf };
   const p = await ask({
-    api: hub.api, engine: r.engine, model: r.model, source: r.source, on: r.on, file: r.file, options: reqOpts,
-    ...(lowMap ? { perClassConf: lowMap, confInclusive: true } : {}),
-    ...(browser && reqConf < FETCH.conf ? { confInclusive: true } : {}),
-    precision: r.precision, inference: r.inference, signal: r.signal,
+    ...r, api: hub.api, options, perClassConf: lowMap,
+    ...(lowMap || (browser && reqConf < FETCH.conf) ? { confInclusive: true } : {}),
   });
-  if (!r.signal.aborted) recordFetchedFloors(p, reqOpts.conf, lowMap, browser && (!!lowMap || reqConf < FETCH.conf));
+  if (!r.signal.aborted) recordFetchedFloors(p, options.conf, lowMap, browser && (!!lowMap || reqConf < FETCH.conf));
   return p;
 }
 
 export async function refreshCandidates(r: PredictTarget & { pred: Prediction; plan: RefreshPlan }): Promise<Prediction> {
-  const all = await askWithFloors({
-    engine: r.engine, model: r.model, source: r.source, on: r.on, file: r.file,
-    conf: r.plan.fetchConf, precision: r.precision, inference: r.inference, signal: r.signal, plan: r.plan,
-  });
+  const all = await askWithFloors({ ...r, conf: r.plan.fetchConf, plan: r.plan });
   if (r.signal.aborted) return r.pred;
   const next = { ...all, timing: r.pred.timing, cold: r.pred.cold, ...(r.pred.inference ? { inference: r.pred.inference } : {}) };
   r.engine.copyPredictionInfo(all, next);
-  if (r.plan.useAll) markPredictionComplete(next);
+  if (r.plan.useAll) { completionFailed.delete(next); complete.add(next); }
   const info = fetchedFloors.get(all);
   if (info) fetchedFloors.set(next, info);
   return next;
@@ -257,8 +213,7 @@ export async function refreshCandidates(r: PredictTarget & { pred: Prediction; p
 
 /** Shared single/compare prediction dispatch: clears stale boxes, runs `askWithFloors`, and settles success or classified errors atomically. */
 export function dispatchPrediction(r: Omit<PredictTarget, 'signal'> & {
-  conf: number; perClassConf?: Readonly<Record<number, number>> | null; precision: BrowserPrecision; inference: InferenceConfig;
-  infKey: string; precChanged: boolean; ctrl: AbortController;
+  conf: number; perClassConf?: PCC; precision: BrowserPrecision; inference: InferenceConfig; infKey: string; precChanged: boolean; ctrl: AbortController;
   pred: Signal<Prediction | null>; predSourceKey: Signal<string | null>; predicting: Signal<boolean>;
   error: Signal<unknown>; weightsMissing: Signal<boolean>; hover: Signal<Det | null>; picked: Signal<Det | null>;
   onStart?: (staleModelChanged: boolean) => void; onSuccess?: (p: Prediction) => void; onSettled?: () => void;
@@ -276,10 +231,7 @@ export function dispatchPrediction(r: Omit<PredictTarget, 'signal'> & {
     if (r.ctrl.signal.aborted) return;
     r.onSettled?.(); r.pred.set(null); r.predSourceKey.set(null); r.onFailure(kind, e); r.predicting.set(false);
   };
-  askWithFloors({
-    engine: r.engine, model: r.model, source: r.source, on: r.on, file: r.file,
-    conf: r.conf, perClassConf: r.perClassConf, precision: r.precision, inference: r.inference, signal: r.ctrl.signal,
-  }).then(
+  askWithFloors({ ...r, signal: r.ctrl.signal }).then(
     (p) => {
       if (r.ctrl.signal.aborted) return;
       r.onSettled?.(); r.pred.set(p); r.predSourceKey.set(frameKey); r.hover.set(null); r.picked.set(null); r.predicting.set(false); r.onSuccess?.(p);
@@ -302,7 +254,7 @@ export function askAllWhenCut(o: {
 }): () => boolean {
   const floor = computed(() => { const p = o.pred.get(); return p ? candidateFloor(p, p.inference || complete.has(p) ? ALL.max_det : FETCH.max_det) : null; });
   const short = computed(
-    () => { const p = o.pred.get(); if (!p) return null; const plan = needsCandidateRefresh(p, o.conf(), o.perClassConf?.(), o.runOn()); return plan ? { pred: p, plan } : null; },
+    () => { const p = o.pred.get(), plan = p ? needsCandidateRefresh(p, o.conf(), o.perClassConf?.(), o.runOn()) : null; return plan ? { pred: p!, plan } : null; },
     { equals: (a, b) => a === b || (a !== null && b !== null && a.pred === b.pred && a.plan.key === b.plan.key) },
   );
   const retry = signal(0);
@@ -325,9 +277,8 @@ export function askAllWhenCut(o: {
       (e: unknown) => {
         if (ctrl.signal.aborted || o.pred.peek() !== p) return;
         if (on !== 'server' && !file && noServerWeights(e)) return o.weightsMissing();
-        completionFailed.add(p);
+        completionFailed.add(p); failed = p;
         const below = floor.peek()?.toFixed(2);
-        failed = p;
         toast.show({
           tone: 'error', title: 'Could not load every candidate',
           detail: below ? `Some boxes scored below ${below} may be missing. ${errorDetail(e)}` : errorDetail(e),

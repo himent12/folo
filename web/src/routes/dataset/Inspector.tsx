@@ -25,20 +25,9 @@ import { tooltip } from '$lib/ui/tooltip';
 import { stem, swatchStyle } from './health';
 import type { ImagePager } from './ImageGrid';
 
-export interface InspectorProps {
-  pager: ImagePager;
-  classes: readonly string[];
-  imageId: string | null;
-  only: ReadonlySet<number> | null;
-  onnavigate: (id: string) => void;
-  onclose: () => void;
-  onmissing: (id: string) => void;
-}
-
 const PAN: Record<string, [number, number]> = { ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
 const NO_BOXES: Box[] = [];
-const CLICK_SLOP = 4;
-const LEGEND_ALL = 12;
+const CLICK_SLOP = 4, LEGEND_ALL = 12;
 const clampAxis = (t: number, d: number, v: number) => (d <= v ? (v - d) / 2 : Math.min(0, Math.max(v - d, t)));
 
 function shortDir(f: string, pathW: number, chW: number): { text: string; cut: boolean } {
@@ -52,30 +41,27 @@ function InspectorRail(props: {
   img: ImageInfo | undefined; classes: readonly string[]; only: ReadonlySet<number> | null;
   hovered?: number | null; selected: number | null; pick: (i: number) => void; status: DialogStatus;
 }) {
-  const hovered = bindable(props, 'hovered');
-  const counts = computed(() => {
+  const hovered = bindable(props, 'hovered'), pathW = signal(0), ch10 = signal(0);
+  const all = computed(() => {
     const c = new Map<number, number>();
     for (const b of props.img?.boxes ?? []) c.set(b.class, (c.get(b.class) ?? 0) + 1);
-    return c;
+    return props.classes.map((name, i) => ({ i, name, n: c.get(i) ?? 0 }));
   });
-  const all = computed(() => props.classes.map((name, i) => ({ i, name, n: counts.get().get(i) ?? 0 })));
   const legend = computed(() => (props.classes.length > LEGEND_ALL ? all.get().filter((l) => l.n > 0) : all.get()));
   const others = computed(() => props.classes.length - legend.get().length);
   const name = (c: number) => props.classes[c] ?? `class ${c}`;
-
-  const pathW = signal(0), ch10 = signal(0);
   const sd = computed(() => (props.img ? shortDir(props.img.file, pathW.get(), ch10.get() / 10) : { text: '', cut: false }));
-  async function copyFile(f: string) {
+  const copyFile = async (f: string) => {
     try { await navigator.clipboard.writeText(f); props.status.success('Path copied', f); }
     catch { props.status.error(new Error('The browser blocked clipboard access; select the path and copy it by hand.'), 'Could not copy the path'); }
-  }
+  };
   const img = () => props.img!;
 
   return (
     <aside>
       <section class="labels-sec">
         <h3>Labels <span class="meta num">{props.img?.boxes.length ?? 0}</span></h3>
-        {props.img && props.img.boxes.length ? (
+        {props.img?.boxes.length ? (
           <div class="labels-scroll scroll-shade">
             <ul class="labels" onpointerleave={() => hovered.set(null)}>
               <Index each={img().boxes}>
@@ -83,12 +69,9 @@ function InspectorRail(props: {
                   <li>
                     <button
                       type="button" class:hot={hovered.get() === i} class:on={props.selected === i}
-                      class:dim={props.only !== null && !props.only.has(b().class)}
-                      aria-current={props.selected === i ? 'true' : undefined}
-                      onpointerenter={(e) => e.pointerType !== 'touch' && hovered.set(i)}
-                      onpointerleave={() => hovered.get() === i && hovered.set(null)}
-                      onfocus={(e) => e.currentTarget.matches(':focus-visible') && hovered.set(i)}
-                      onblur={() => hovered.set(null)} onclick={() => props.pick(i)}
+                      class:dim={props.only !== null && !props.only.has(b().class)} aria-current={props.selected === i ? 'true' : undefined}
+                      onpointerenter={(e) => e.pointerType !== 'touch' && hovered.set(i)} onpointerleave={() => hovered.get() === i && hovered.set(null)}
+                      onfocus={(e) => e.currentTarget.matches(':focus-visible') && hovered.set(i)} onblur={() => hovered.set(null)} onclick={() => props.pick(i)}
                       aria-label={`${name(b().class)}, ${Math.round(b().x2 - b().x1)} by ${Math.round(b().y2 - b().y1)} pixels. ${props.selected === i ? 'Selected; show the whole image' : 'Zoom to box'}`}
                     >
                       <span class="sw" style:background={classColor(b().class)}></span>
@@ -109,8 +92,7 @@ function InspectorRail(props: {
           <For each={legend.get()} key={(l) => l.i}>
             {(l) => (
               <li class:absent={l().n === 0}>
-                <span class="sw" style={swatchStyle(l().i, l().n === 0)}></span>
-                <span class="truncate">{l().name}</span>
+                <span class="sw" style={swatchStyle(l().i, l().n === 0)}></span><span class="truncate">{l().name}</span>
                 {l().n ? <span class="num faint">{l().n}</span> : null}
               </li>
             )}
@@ -147,54 +129,50 @@ function InspectorRail(props: {
   );
 }
 
-export default function Inspector(props: InspectorProps) {
-  const id = computed(() => props.imageId);
-  let dialog!: HTMLDialogElement;
-  const viewport = signal<HTMLDivElement>(), vw = signal(0), vh = signal(0);
+export default function Inspector(props: {
+  pager: ImagePager; classes: readonly string[]; imageId: string | null; only: ReadonlySet<number> | null;
+  onnavigate: (id: string) => void; onclose: () => void; onmissing: (id: string) => void;
+}) {
+  const id = computed(() => props.imageId), viewport = signal<HTMLDivElement>(), vw = signal(0), vh = signal(0);
   const hovered = signal<number | null>(null), selected = signal<number | null>(null);
-  const showBoxes = signal(true), statusNote = signal('');
-  let noteSeq = 0, unmounted = false;
+  const showBoxes = signal(true), statusNote = signal(''), stepDir = signal(0);
+  const status = new DialogStatus();
+  let dialog!: HTMLDialogElement, noteSeq = 0, unmounted = false, restore: (() => void) | null = null;
+  let lastAnnouncedId: string | null = null, pendingIdx: number | null = null, stepToken = 0;
 
-  function announce(message: string) {
+  const announce = (message: string) => {
     const seq = ++noteSeq;
-    if (statusNote.peek() === message) {
-      statusNote.set('');
-      queueMicrotask(() => !unmounted && seq === noteSeq && id.peek() && statusNote.set(message));
-    } else statusNote.set(message);
-  }
-  function toggleBoxes() {
+    if (statusNote.peek() === message) { statusNote.set(''); queueMicrotask(() => !unmounted && seq === noteSeq && id.peek() && statusNote.set(message)); }
+    else statusNote.set(message);
+  };
+  const toggleBoxes = () => {
     const next = !showBoxes.peek();
     showBoxes.set(next);
     if (!next) hovered.set(null);
     announce(next ? 'Boxes shown.' : 'Boxes hidden.');
-  }
+  };
 
   const idx = computed(() => { const i = id.get(); return i ? props.pager.indexOf(i) : -1; });
   const img = computed(() => (idx.get() >= 0 ? props.pager.get(idx.get()) : undefined));
   const total = computed(() => props.pager.total ?? 0);
+  const clearPendingStep = () => { pendingIdx = null; stepToken++; };
 
-  let restore: (() => void) | null = null, lastAnnouncedId: string | null = null;
   effect(() => {
     if (id.get() && !dialog.open) { restore = rememberFocus(); dialog.showModal(); dialog.focus(); }
     else if (!id.get() && dialog.open) dialog.close();
   });
-
   effect(() => {
     const curId = id.get();
     if (!curId) { lastAnnouncedId = null; noteSeq++; untrack(() => statusNote.set('')); return; }
     const cur = img.get(), pos = idx.get();
     if (!cur || pos < 0) return;
     if (lastAnnouncedId !== null && lastAnnouncedId !== cur.id) {
-      const boxes = count(cur.boxes.length, 'labelled box', 'labelled boxes');
       const hidden = untrack(() => !showBoxes.get());
-      untrack(() => announce(`${stem(cur.file)}, image ${num(pos + 1)} of ${num(total.peek())}, ${boxes}${hidden ? ', boxes hidden' : ''}.`));
+      untrack(() => announce(`${stem(cur.file)}, image ${num(pos + 1)} of ${num(total.peek())}, ${count(cur.boxes.length, 'labelled box', 'labelled boxes')}${hidden ? ', boxes hidden' : ''}.`));
     }
     lastAnnouncedId = cur.id;
   });
-
-  const status = new DialogStatus();
   effect(() => { void id.get(); status.clear(); });
-
   effect(() => {
     const want = id.get(), changed = props.pager.revision > 0 && props.pager.refreshed >= 0;
     if (!want || (!changed && untrack(() => props.pager.indexOf(want)) >= 0)) return;
@@ -202,45 +180,25 @@ export default function Inspector(props: InspectorProps) {
     void props.pager.find(want).then((i) => live && i < 0 && props.onmissing(want), () => {});
     return () => { live = false; };
   });
-
   effect(() => {
     const at = idx.get();
     if (at < 0) return;
     props.pager.ensure(at - 1, at + 2);
-    const ds = props.pager.datasetId;
+    const ds = props.pager.datasetId, pre: HTMLImageElement[] = [];
     let live = true;
-    const pre: HTMLImageElement[] = [];
     for (const j of [at + 1, at - 1]) {
       const n = untrack(() => props.pager.get(j));
-      if (n) {
-        void hub.api.imageUrl(ds, n.id).then((u) => {
-          if (!live) return;
-          const im = new Image(); im.src = u; pre.push(im);
-        }, () => {});
-      }
+      if (n) void hub.api.imageUrl(ds, n.id).then((u) => { if (!live) return; const im = new Image(); im.src = u; pre.push(im); }, () => {});
     }
     return () => { live = false; for (const im of pre) if (!im.complete) im.removeAttribute('src'); };
   });
-
-  const stepDir = signal(0);
-  let pendingIdx: number | null = null, stepToken = 0;
-  const clearPendingStep = () => { pendingIdx = null; stepToken++; };
-
-  onCleanup(() => {
-    unmounted = true; clearPendingStep();
-    const r = restore; restore = null;
-    if (dialog?.open) dialog.close();
-    r?.();
-  });
+  onCleanup(() => { unmounted = true; clearPendingStep(); const r = restore; restore = null; if (dialog?.open) dialog.close(); r?.(); });
   effect(() => { void id.get(); void props.pager; void props.pager.revision; clearPendingStep(); });
 
   async function step(d: number) {
-    const pager = props.pager, openId = id.peek(), base = pendingIdx !== null ? pendingIdx : idx.peek();
-    if (!openId || !dialog?.open || base < 0) return;
-    const j = base + d;
-    if (j < 0 || j >= total.peek()) return;
-    pendingIdx = j;
-    stepDir.set(Math.sign(j - idx.peek()) || d);
+    const pager = props.pager, openId = id.peek(), base = pendingIdx !== null ? pendingIdx : idx.peek(), j = base + d;
+    if (!openId || !dialog?.open || base < 0 || j < 0 || j >= total.peek()) return;
+    pendingIdx = j; stepDir.set(Math.sign(j - idx.peek()) || d);
     const token = ++stepToken, rev = pager.revision;
     if (j === idx.peek()) { pendingIdx = null; return; }
     try {
@@ -257,140 +215,109 @@ export default function Inspector(props: InspectorProps) {
   const maxZ = computed(() => (img.get() ? Math.max(2, (8 / s0.get()) | 0) : 8));
   const dw = computed(() => (img.get() ? img.get()!.width * s0.get() * z.get() : 0));
   const dh = computed(() => (img.get() ? img.get()!.height * s0.get() * z.get() : 0));
-  const x = computed(() => clampAxis(tx.get(), dw.get(), vw.get()));
-  const y = computed(() => clampAxis(ty.get(), dh.get(), vh.get()));
+  const x = computed(() => clampAxis(tx.get(), dw.get(), vw.get())), y = computed(() => clampAxis(ty.get(), dh.get(), vh.get()));
   const zoomPct = computed(() => Math.round(s0.get() * z.get() * 100));
   const zoomLabel = computed(() => (z.get() <= 1.001 ? 'Fit' : `${zoomPct.get()}%`));
 
   const pointers = new Map<number, { x: number; y: number }>();
   let pinch: { d: number; mx: number; my: number } | null = null;
   let downOrigin: { id: number; x: number; y: number; moved: boolean; multi: boolean } | null = null;
-  let justClickZoomed = false, suppressDblclick = false;
+  let justClickZoomed = false, suppressDblclick = false, animating = false;
   const resetClickZoom = () => { justClickZoomed = false; suppressDblclick = false; };
+  const rectCache = createRectCache();
 
   effect(() => {
     void id.get();
-    untrack(() => {
-      z.set(1); hovered.set(null); selected.set(null); pointers.clear();
-      pinch = null; downOrigin = null; resetClickZoom(); dragging.set(false);
-    });
+    untrack(() => { z.set(1); hovered.set(null); selected.set(null); pointers.clear(); pinch = null; downOrigin = null; resetClickZoom(); dragging.set(false); });
   });
+  effect(() => { void vw.get(); void vh.get(); rectCache.clear(); });
 
-  function zoomAt(f: number, px = vw.peek() / 2, py = vh.peek() / 2, eased = true) {
+  const zoomAt = (f: number, px = vw.peek() / 2, py = vh.peek() / 2, eased = true) => {
     resetClickZoom(); glide.set(eased);
     const zz = z.peek(), s = s0.peek(), nz = Math.min(maxZ.peek(), Math.max(1, zz * f));
     const ux = (px - x.peek()) / (s * zz), uy = (py - y.peek()) / (s * zz);
     z.set(nz); tx.set(px - ux * s * nz); ty.set(py - uy * s * nz);
-  }
+  };
   const fit = () => { resetClickZoom(); glide.set(true); z.set(1); };
-  function zoomToBox(b: Box) {
-    if (!img.peek()) return;
-    const w = vw.peek(), h = vh.peek(), s = s0.peek();
-    const nz = Math.min(maxZ.peek(), Math.max(1, Math.min((w * 0.45) / (Math.max(8, b.x2 - b.x1) * s), (h * 0.45) / (Math.max(8, b.y2 - b.y1) * s))));
-    glide.set(true); z.set(nz);
-    tx.set(w / 2 - ((b.x1 + b.x2) / 2) * s * nz); ty.set(h / 2 - ((b.y1 + b.y2) / 2) * s * nz);
-  }
-  function pick(i: number) {
+  const pick = (i: number) => {
     const b = img.peek()?.boxes[i];
     if (!b) return;
     if (selected.peek() === i && showBoxes.peek()) { selected.set(null); fit(); return; }
     selected.set(i);
     if (!showBoxes.peek()) showBoxes.set(true);
-    zoomToBox(b);
-  }
-
-  let animating = false;
-  const rectCache = createRectCache();
-  effect(() => { void vw.get(); void vh.get(); rectCache.clear(); });
-  function local(e: { clientX: number; clientY: number }) {
+    const w = vw.peek(), h = vh.peek(), s = s0.peek();
+    const nz = Math.min(maxZ.peek(), Math.max(1, Math.min((w * 0.45) / (Math.max(8, b.x2 - b.x1) * s), (h * 0.45) / (Math.max(8, b.y2 - b.y1) * s))));
+    glide.set(true); z.set(nz); tx.set(w / 2 - ((b.x1 + b.x2) / 2) * s * nz); ty.set(h / 2 - ((b.y1 + b.y2) / 2) * s * nz);
+  };
+  const local = (e: { clientX: number; clientY: number }) => {
     const v = viewport.peek()!;
     const r = animating || !!dialog?.getAnimations?.().some((a) => a.playState === 'running') ? v.getBoundingClientRect() : rectCache.get(v);
     return [e.clientX - r.left, e.clientY - r.top] as const;
-  }
+  };
 
   effect(() => {
     const v = viewport.get();
     if (!v) return;
     const onwheel = (e: WheelEvent) => {
       e.preventDefault(); touched.set(true);
-      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? vh.peek() : 1;
-      const [px, py] = local(e);
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? vh.peek() : 1, [px, py] = local(e);
       zoomAt(Math.exp(-e.deltaY * unit * (e.ctrlKey ? 0.01 : 0.002)), px, py, false);
     };
-    const onStart = () => { animating = true; rectCache.clear(); };
-    const onDone = () => { animating = false; rectCache.clear(); };
+    const onStart = () => { animating = true; rectCache.clear(); }, onDone = () => { animating = false; rectCache.clear(); };
     v.addEventListener('wheel', onwheel, { passive: false });
-    dialog?.addEventListener('animationstart', onStart);
-    dialog?.addEventListener('animationend', onDone);
-    dialog?.addEventListener('animationcancel', onDone);
+    for (const [ev, fn] of [['animationstart', onStart], ['animationend', onDone], ['animationcancel', onDone]] as const) dialog?.addEventListener(ev, fn);
     return () => {
       v.removeEventListener('wheel', onwheel);
-      dialog?.removeEventListener('animationstart', onStart);
-      dialog?.removeEventListener('animationend', onDone);
-      dialog?.removeEventListener('animationcancel', onDone);
+      for (const [ev, fn] of [['animationstart', onStart], ['animationend', onDone], ['animationcancel', onDone]] as const) dialog?.removeEventListener(ev, fn);
     };
   });
 
-  function pinchState() {
-    const [a, b] = [...pointers.values()];
-    return a && b ? { d: Math.hypot(a.x - b.x, a.y - b.y), mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 } : null;
-  }
-  function onpointerdown(e: PointerEvent) {
+  const pinchState = () => { const [a, b] = [...pointers.values()]; return a && b ? { d: Math.hypot(a.x - b.x, a.y - b.y), mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 } : null; };
+  const releasePointer = (pid: number, clearAll = false) => {
+    pointers.delete(pid); pinch = pointers.size === 2 ? pinchState() : null;
+    if (!pointers.size || clearAll) { if (!pointers.size) dragging.set(false); downOrigin = null; }
+  };
+  const onpointerdown = (e: PointerEvent) => {
     if (e.button !== 0 || (e.target instanceof Element && e.target.closest('button, a'))) return;
-    if (pointers.size === 0) rectCache.clear();
-    touched.set(true);
-    viewport.peek()?.setPointerCapture?.(e.pointerId);
+    if (!pointers.size) rectCache.clear();
+    touched.set(true); viewport.peek()?.setPointerCapture?.(e.pointerId);
     const [px, py] = local(e);
     pointers.set(e.pointerId, { x: px, y: py });
     if (pointers.size === 1) downOrigin = { id: e.pointerId, x: px, y: py, moved: false, multi: false };
     else if (downOrigin) { downOrigin.multi = true; resetClickZoom(); }
-    pinch = pointers.size === 2 ? pinchState() : null;
-    dragging.set(true); glide.set(false);
-  }
-  function onpointermove(e: PointerEvent) {
+    pinch = pointers.size === 2 ? pinchState() : null; dragging.set(true); glide.set(false);
+  };
+  const onpointermove = (e: PointerEvent) => {
     const prev = pointers.get(e.pointerId);
     if (!prev) return;
     const [px, py] = local(e);
     pointers.set(e.pointerId, { x: px, y: py });
-    if (downOrigin && downOrigin.id === e.pointerId && !downOrigin.moved && Math.hypot(px - downOrigin.x, py - downOrigin.y) > CLICK_SLOP) {
-      downOrigin.moved = true; resetClickZoom();
-    }
+    if (downOrigin?.id === e.pointerId && !downOrigin.moved && Math.hypot(px - downOrigin.x, py - downOrigin.y) > CLICK_SLOP) { downOrigin.moved = true; resetClickZoom(); }
     if (pointers.size >= 2) {
       const now = pinchState();
-      if (now && pinch && pinch.d > 0) {
-        tx.set(x.peek() + (now.mx - pinch.mx)); ty.set(y.peek() + (now.my - pinch.my));
-        zoomAt(now.d / pinch.d, now.mx, now.my, false);
-      }
+      if (now && pinch && pinch.d > 0) { tx.set(x.peek() + (now.mx - pinch.mx)); ty.set(y.peek() + (now.my - pinch.my)); zoomAt(now.d / pinch.d, now.mx, now.my, false); }
       pinch = now;
     } else { tx.set(x.peek() + (px - prev.x)); ty.set(y.peek() + (py - prev.y)); }
-  }
-  function releasePointer(pid: number, clearAll = false) {
-    pointers.delete(pid);
-    pinch = pointers.size === 2 ? pinchState() : null;
-    if (pointers.size === 0 || clearAll) { if (pointers.size === 0) dragging.set(false); downOrigin = null; }
-  }
-  function onpointerup(e: PointerEvent) {
+  };
+  const onpointerup = (e: PointerEvent) => {
     const [px, py] = local(e);
-    const cleanClick = e.pointerType !== 'touch' && downOrigin !== null && downOrigin.id === e.pointerId &&
-      !downOrigin.moved && !downOrigin.multi && pointers.size === 1 && Math.hypot(px - downOrigin.x, py - downOrigin.y) <= CLICK_SLOP;
+    const cleanClick = e.pointerType !== 'touch' && downOrigin?.id === e.pointerId && !downOrigin.moved && !downOrigin.multi && pointers.size === 1 && Math.hypot(px - downOrigin.x, py - downOrigin.y) <= CLICK_SLOP;
     releasePointer(e.pointerId);
     if (cleanClick && z.peek() <= 1.001 && img.peek()) { zoomAt(2.5, px, py); justClickZoomed = true; suppressDblclick = true; }
-  }
-  function onpointercancel(e: PointerEvent) { releasePointer(e.pointerId, true); resetClickZoom(); }
-  function ondblclick(e: MouseEvent) {
+  };
+  const ondblclick = (e: MouseEvent) => {
     if (e.target instanceof Element && e.target.closest('button, a')) return;
     if (suppressDblclick) return resetClickZoom();
     const [px, py] = local(e);
     if (z.peek() >= maxZ.peek() * 0.99) fit(); else zoomAt(2.5, px, py);
-  }
-  function onviewportkey(e: KeyboardEvent) {
+  };
+  const onviewportkey = (e: KeyboardEvent) => {
     const d = PAN[e.key];
     if (!d || !e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
     e.preventDefault(); e.stopPropagation(); glide.set(true);
-    tx.set(x.peek() + d[0] * Math.max(24, vw.peek() / 10));
-    ty.set(y.peek() + d[1] * Math.max(24, vh.peek() / 10));
-  }
-  function onkeydown(e: KeyboardEvent) {
+    tx.set(x.peek() + d[0] * Math.max(24, vw.peek() / 10)); ty.set(y.peek() + d[1] * Math.max(24, vh.peek() / 10));
+  };
+  const onkeydown = (e: KeyboardEvent) => {
     if (e.metaKey || e.ctrlKey || e.altKey || (e.shiftKey && e.key in PAN)) return;
     const k = e.key;
     if (k === 'j' || k === 'J' || k === 'ArrowRight') void step(1);
@@ -401,23 +328,24 @@ export default function Inspector(props: InspectorProps) {
     else if (k === 'b' || k === 'B') toggleBoxes();
     else return;
     e.preventDefault(); touched.set(true);
-  }
+  };
 
   const toolBtn = (text: string, keys: string, icon: Parameters<typeof Button>[0]['icon'], label: string, onclick: () => void, disabled?: () => boolean) => (
     <span use:tooltip={{ text, keys }}><Button variant="ghost" size="sm" icon={icon} aria-label={label} disabled={disabled?.()} onclick={onclick} /></span>
   );
-  const boxesTool = () => (
-    <span use:tooltip={{ text: showBoxes.get() ? 'Hide boxes' : 'Show boxes', keys: 'B' }}>
-      <Button variant="ghost" size="sm" icon={Scan} class={showBoxes.get() ? 'boxes-on' : 'boxes-off'} aria-pressed={showBoxes.get()} aria-label="Show boxes" aria-keyshortcuts="B" onclick={toggleBoxes} />
-    </span>
-  );
-  const zoomTools = () => (
-    <div class="group" role="group" aria-label="Zoom">
-      {toolBtn('Zoom out', '-', Minus, 'Zoom out', () => zoomAt(1 / 1.5), () => z.get() <= 1)}
-      <button type="button" class="zoom num" onclick={fit} use:tooltip={{ text: 'Fit to view', keys: '0' }} aria-label={`Zoom ${zoomPct.get()}%. Fit to view`}>{zoomLabel.get()}</button>
-      {toolBtn('Zoom in', '+', Plus, 'Zoom in', () => zoomAt(1.5), () => z.get() >= maxZ.get())}
-      {toolBtn('Fit', '0', Maximize, 'Fit to view', fit)}
-    </div>
+  const zoomAndBoxes = () => (
+    <>
+      <span use:tooltip={{ text: showBoxes.get() ? 'Hide boxes' : 'Show boxes', keys: 'B' }}>
+        <Button variant="ghost" size="sm" icon={Scan} class={showBoxes.get() ? 'boxes-on' : 'boxes-off'} aria-pressed={showBoxes.get()} aria-label="Show boxes" aria-keyshortcuts="B" onclick={toggleBoxes} />
+      </span>
+      <span class="sep" aria-hidden="true"></span>
+      <div class="group" role="group" aria-label="Zoom">
+        {toolBtn('Zoom out', '-', Minus, 'Zoom out', () => zoomAt(1 / 1.5), () => z.get() <= 1)}
+        <button type="button" class="zoom num" onclick={fit} use:tooltip={{ text: 'Fit to view', keys: '0' }} aria-label={`Zoom ${zoomPct.get()}%. Fit to view`}>{zoomLabel.get()}</button>
+        {toolBtn('Zoom in', '+', Plus, 'Zoom in', () => zoomAt(1.5), () => z.get() >= maxZ.get())}
+        {toolBtn('Fit', '0', Maximize, 'Fit to view', fit)}
+      </div>
+    </>
   );
 
   let last: ImageInfo | undefined;
@@ -425,33 +353,20 @@ export default function Inspector(props: InspectorProps) {
 
   return (
     <dialog
-      ref={(e) => (dialog = e)} tabindex={-1} class="insp"
-      style={{ '--ar': img.get() ? im().width / im().height : undefined }}
+      ref={(e) => (dialog = e)} tabindex={-1} class="insp" style={{ '--ar': img.get() ? im().width / im().height : undefined }}
       aria-label={img.get() ? `Image ${stem(im().file)}` : 'Image'}
-      onclose={() => {
-        if (unmounted) return;
-        clearPendingStep();
-        if (id.peek()) props.onclose();
-        const r = restore; restore = null; r?.();
-      }}
+      onclose={() => { if (unmounted) return; clearPendingStep(); if (id.peek()) props.onclose(); const r = restore; restore = null; r?.(); }}
       onkeydown={onkeydown}
     >
       <header>
         <div class="title">
           {img.get() ? (
-            <>
-              <span class="file mono truncate" title={im().file}>{stem(im().file)}</span>
-              <span class="split" title="Split">{im().split}<span class="split-word"> split</span></span>
-            </>
+            <><span class="file mono truncate" title={im().file}>{stem(im().file)}</span><span class="split" title="Split">{im().split}<span class="split-word"> split</span></span></>
           ) : <span class="file faint">Loading…</span>}
-          {idx.get() >= 0 ? (
-            <span class="pos num" aria-label={`Image ${num(idx.get() + 1)} of ${num(total.get())}`}>
-              {num(idx.get() + 1)} <i>of</i> {num(total.get())}
-            </span>
-          ) : null}
+          {idx.get() >= 0 ? <span class="pos num" aria-label={`Image ${num(idx.get() + 1)} of ${num(total.get())}`}>{num(idx.get() + 1)} <i>of</i> {num(total.get())}</span> : null}
         </div>
         <div class="tools">
-          <div class="head-zoom">{boxesTool()}<span class="sep" aria-hidden="true"></span>{zoomTools()}</div>
+          <div class="head-zoom">{zoomAndBoxes()}</div>
           <span class="sep head-zoom" aria-hidden="true"></span>
           <div class="group" role="group" aria-label="Navigate">
             {toolBtn('Previous', 'K', ChevronLeft, 'Previous image', () => void step(-1), () => idx.get() <= 0)}
@@ -464,29 +379,17 @@ export default function Inspector(props: InspectorProps) {
 
       <div class="body">
         <div
-          class="viewport" class:zoomed={z.get() > 1} class:dragging={dragging.get()}
-          ref={viewport} bind:clientWidth={vw} bind:clientHeight={vh}
+          class="viewport" class:zoomed={z.get() > 1} class:dragging={dragging.get()} ref={viewport} bind:clientWidth={vw} bind:clientHeight={vh}
           role="group" aria-roledescription="image viewer" tabindex={0} aria-describedby="insp-keys"
           aria-label={img.get() ? `${stem(im().file)} with ${count(im().boxes.length, 'labelled box', 'labelled boxes')}${showBoxes.get() ? '' : ' (boxes hidden)'}` : 'Loading image'}
-          onkeydown={onviewportkey} onpointerenter={() => rectCache.clear()} onpointerleave={() => pointers.size === 0 && rectCache.clear()}
-          onpointerdown={onpointerdown} onpointermove={onpointermove} onpointerup={onpointerup} onpointercancel={onpointercancel}
-          onclick={(e) => { if (e.detail === 1) { if (justClickZoomed) justClickZoomed = false; else suppressDblclick = false; } }}
-          ondblclick={ondblclick}
+          onkeydown={onviewportkey} onpointerenter={() => rectCache.clear()} onpointerleave={() => !pointers.size && rectCache.clear()}
+          onpointerdown={onpointerdown} onpointermove={onpointermove} onpointerup={onpointerup} onpointercancel={(e) => { releasePointer(e.pointerId, true); resetClickZoom(); }}
+          onclick={(e) => { if (e.detail === 1) { if (justClickZoomed) justClickZoomed = false; else suppressDblclick = false; } }} ondblclick={ondblclick}
         >
           {img.get() ? (
             <Key when={im().id}>
-              <div
-                class="stage" class:glide={glide.get()}
-                style:width={`${dw.get()}px`} style:height={`${dh.get()}px`}
-                style:transform={`translate3d(${x.get()}px, ${y.get()}px, 0)`}
-                in:fly={{ x: 16 * stepDir.get(), duration: motion(120), easing: cubicOut }}
-              >
-                <DatasetImage
-                  datasetId={props.pager.datasetId} imageId={im().id} rev={props.pager.revisionOf(idx.get())}
-                  width={im().width} height={im().height} boxes={showBoxes.get() ? im().boxes : NO_BOXES}
-                  classes={props.classes} only={props.only} active={hovered.get()} selected={selected.get()}
-                  onhover={(i) => hovered.set(i)} alt={stem(im().file)}
-                />
+              <div class="stage" class:glide={glide.get()} style:width={`${dw.get()}px`} style:height={`${dh.get()}px`} style:transform={`translate3d(${x.get()}px, ${y.get()}px, 0)`} in:fly={{ x: 16 * stepDir.get(), duration: motion(120), easing: cubicOut }}>
+                <DatasetImage datasetId={props.pager.datasetId} imageId={im().id} rev={props.pager.revisionOf(idx.get())} width={im().width} height={im().height} boxes={showBoxes.get() ? im().boxes : NO_BOXES} classes={props.classes} only={props.only} active={hovered.get()} selected={selected.get()} onhover={(i) => hovered.set(i)} alt={stem(im().file)} />
               </div>
             </Key>
           ) : <div class="loading"><Spinner /></div>}
@@ -497,11 +400,9 @@ export default function Inspector(props: InspectorProps) {
             <span class="touch">Pinch to zoom · drag to pan</span>
           </div>
         </div>
-        <p id="insp-keys" class="sr-only">
-          Left and right arrows, or J and K: previous and next image. Shift and arrows: pan. Click, double-click, or plus and minus: zoom. 0: fit the whole image. B: show or hide boxes.
-        </p>
+        <p id="insp-keys" class="sr-only">Left and right arrows, or J and K: previous and next image. Shift and arrows: pan. Click, double-click, or plus and minus: zoom. 0: fit the whole image. B: show or hide boxes.</p>
         <div class="zoom-bar">
-          <div class="bar-controls">{boxesTool()}<span class="sep" aria-hidden="true"></span>{zoomTools()}</div>
+          <div class="bar-controls">{zoomAndBoxes()}</div>
           <p class="touch-hint">Pinch to zoom · drag to pan · double-tap to zoom in</p>
         </div>
         <InspectorRail img={img.get()} classes={props.classes} only={props.only} bind:hovered={hovered} selected={selected.get()} pick={pick} status={status} />
@@ -526,12 +427,12 @@ css`
   .group { display: flex; align-items: center; gap: 2px; }
   .tools span, .zoom-bar span { display: inline-flex; }
   .tools :global(.boxes-on), .zoom-bar :global(.boxes-on) { background: var(--bg-active); color: var(--text-primary); }
-  .tools :global(.boxes-off), .zoom-bar :global(.boxes-off) { color: var(--text-tertiary); }
+  .tools :global(.boxes-off), .zoom-bar :global(.boxes-off), .loading, .sz, .none, .legend li.absent, aside dt, .copy { color: var(--text-tertiary); }
   .head-zoom { display: contents; }
   .zoom-bar, .hint .touch { display: none; }
   .sep { width: 1px; height: 16px; margin: 0 var(--space-1); background: var(--line-default); }
   .zoom { min-width: 48px; height: var(--control-sm); padding: 0 6px; border-radius: var(--radius-sm); font-size: var(--type-sm-size); color: var(--text-secondary); }
-  .zoom:hover { background: var(--bg-hover); color: var(--text-primary); }
+  .zoom:hover, .copy:hover { background: var(--bg-hover); color: var(--text-primary); }
   .body { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) var(--rail); }
   .viewport { position: relative; overflow: hidden; background: var(--bg-inset); touch-action: none; cursor: zoom-in; }
   :global([data-theme='light']) .viewport { background: color-mix(in srgb, var(--text-primary) 96%, var(--bg-inset)); }
@@ -540,7 +441,7 @@ css`
   .viewport.dragging.zoomed { cursor: grabbing; }
   .stage { position: absolute; left: 0; top: 0; will-change: transform; }
   .stage.glide { transition: transform var(--dur-fast) var(--ease-out), width var(--dur-fast) var(--ease-out), height var(--dur-fast) var(--ease-out); }
-  .loading { position: absolute; inset: 0; display: grid; place-items: center; color: var(--text-tertiary); }
+  .loading { position: absolute; inset: 0; display: grid; place-items: center; }
   .hint { position: absolute; left: var(--space-3); bottom: var(--space-3); display: flex; gap: var(--space-3); padding: 4px 8px; border-radius: var(--radius-md); background: color-mix(in srgb, var(--bg-overlay) 82%, transparent); backdrop-filter: blur(6px); font-size: var(--type-sm-size); color: var(--text-tertiary); pointer-events: none; transition: opacity var(--dur-slow) var(--ease-in); }
   .hint span { display: inline-flex; align-items: center; gap: 4px; }
   .hint.touched { opacity: 0; }
@@ -558,10 +459,9 @@ css`
   .labels button.dim { opacity: 0.5; }
   .labels button:focus-visible { outline-offset: -2px; }
   .sw { width: 10px; height: 10px; border-radius: 2px; flex-shrink: 0; }
-  .sz, .none { font-size: var(--type-sm-size); color: var(--text-tertiary); }
+  .sz, .none { font-size: var(--type-sm-size); }
   .legend { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: var(--space-3); }
   .legend li { display: flex; align-items: center; gap: var(--space-2); height: 28px; min-width: 0; font-size: var(--type-sm-size); }
-  .legend li.absent, aside dt { color: var(--text-tertiary); }
   .others { margin-top: var(--space-1); }
   aside dl { display: grid; grid-template-columns: 48px minmax(0, 1fr); grid-auto-rows: minmax(28px, auto); align-items: center; column-gap: var(--space-3); font-size: var(--type-sm-size); }
   aside dd { overflow-wrap: anywhere; }
@@ -572,8 +472,7 @@ css`
   .ell { font-family: var(--font-sans); }
   .ch { position: absolute; visibility: hidden; pointer-events: none; }
   .base { flex-shrink: 0; }
-  .copy { display: grid; place-items: center; flex-shrink: 0; width: 24px; height: 24px; border-radius: var(--radius-sm); color: var(--text-tertiary); }
-  .copy:hover { background: var(--bg-hover); color: var(--text-primary); }
+  .copy { display: grid; place-items: center; flex-shrink: 0; width: 24px; height: 24px; border-radius: var(--radius-sm); }
   @media (pointer: coarse) {
     .hint .fine { display: none; }
     .hint .touch { display: inline-flex; }

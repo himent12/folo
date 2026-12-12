@@ -1,19 +1,13 @@
 // Pure helpers for Playground local video scrubbing, live webcam capture, and container frame-step probing (WebM/MP4).
 export const VIDEO_ACCEPT = 'video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov';
 export const PLAYGROUND_ACCEPT = `image/*,${VIDEO_ACCEPT}`;
-export const DEFAULT_FRAME_STEP_SEC = 1 / 30;
-export const SCRUB_THROTTLE_MS = 120;
-export const LIVE_LOOP_FLOOR_MS = 30;
-export const MIN_FRAME_STEP_SEC = 1 / 240;
-export const MAX_FRAME_STEP_SEC = 2.0;
+export const DEFAULT_FRAME_STEP_SEC = 1 / 30, SCRUB_THROTTLE_MS = 120, LIVE_LOOP_FLOOR_MS = 30;
+const MIN_FRAME_STEP_SEC = 1 / 240, MAX_FRAME_STEP_SEC = 2.0;
 
-export interface FrameThrottleOptions {
+interface FrameThrottleOptions {
   minIntervalMs: number; onTrigger: () => void; now?: () => number;
   setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>; clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
 }
-export interface FrameThrottle { schedule: (immediate?: boolean) => void; beginFlight: () => void; endFlight: () => void; inFlight: () => boolean; cancel: () => void }
-export interface FpsSnapshot { fps: number; latencyMs: number }
-export interface FpsTracker { record: (latencyMs: number, atMs?: number) => FpsSnapshot; reset: () => void; snapshot: () => FpsSnapshot }
 
 const safeStep = (step: number) => (Number.isFinite(step) && step > 0 ? step : DEFAULT_FRAME_STEP_SEC);
 const boundaryTol = (step: number) => Math.min(0.00075, step * 0.15);
@@ -34,8 +28,7 @@ export function stepFrameTime(current: number, deltaFrames: number, duration: nu
   const curIdx = Math.min(maxIdx, Math.max(0, Math.floor((cur + boundaryTol(step)) / step)));
   const targetIdx = Math.min(maxIdx, Math.max(0, curIdx + deltaFrames));
   if (targetIdx === 0) return 0;
-  if (targetIdx === curIdx && deltaFrames > 0) return round4(cur);
-  return round4(clampMediaTime(targetIdx * step + Math.min(0.002, step * 0.1), duration));
+  return targetIdx === curIdx && deltaFrames > 0 ? round4(cur) : round4(clampMediaTime(targetIdx * step + Math.min(0.002, step * 0.1), duration));
 }
 
 export function formatMediaTime(sec: number): string {
@@ -54,8 +47,7 @@ export const videoFrameName = (videoName: string, sec: number): string =>
   `${videoName.replace(/\.[^.]+$/, '') || 'video'}@${Number.isFinite(sec) && sec >= 0 ? sec.toFixed(2) : '0.00'}s.jpg`;
 
 export function stopMediaStream(stream: MediaStream | null | undefined): void {
-  if (!stream) return;
-  for (const track of stream.getTracks()) { try { track.stop(); } catch { /* already stopped */ } }
+  for (const track of stream?.getTracks() ?? []) { try { track.stop(); } catch {} }
 }
 
 const ERR_DENIED = 'Camera permission was denied. Allow camera access in your browser settings and try again.';
@@ -75,11 +67,9 @@ export function describeCameraError(err: unknown): string {
   return CAMERA_ERRORS[name] ?? (err instanceof Error && err.message ? err.message : 'Could not start the camera.');
 }
 
-export function createFrameThrottle(opts: FrameThrottleOptions): FrameThrottle {
-  const now = opts.now ?? (() => performance.now());
-  const setTimer = opts.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
-  const clearTimer = opts.clearTimer ?? ((id) => clearTimeout(id));
-  const minInterval = Math.max(0, opts.minIntervalMs);
+export function createFrameThrottle(opts: FrameThrottleOptions) {
+  const now = opts.now ?? (() => performance.now()), setTimer = opts.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = opts.clearTimer ?? ((id) => clearTimeout(id)), minInterval = Math.max(0, opts.minIntervalMs);
   let timer: ReturnType<typeof setTimeout> | null = null, lastTriggerAt = -Infinity, flight = false, pending = false, pendingImmediate = false;
 
   const clearPendingTimer = () => { if (timer !== null) { clearTimer(timer); timer = null; } };
@@ -101,23 +91,22 @@ export function createFrameThrottle(opts: FrameThrottleOptions): FrameThrottle {
   };
 }
 
-export function createFpsTracker(windowSize = 10): FpsTracker {
+export function createFpsTracker(windowSize = 10) {
   const cap = Math.max(2, windowSize), stamps: number[] = [], latencies: number[] = [];
-  const compute = (): FpsSnapshot => {
+  const snapshot = () => {
     if (!latencies.length) return { fps: 0, latencyMs: 0 };
     const avgLatency = latencies.reduce((a, b) => a + b, 0) / latencies.length;
-    const span = stamps.length >= 2 ? stamps[stamps.length - 1]! - stamps[0]! : 0;
+    const span = stamps.length >= 2 ? stamps.at(-1)! - stamps[0]! : 0;
     return { fps: Math.round((span > 0 ? ((stamps.length - 1) * 1000) / span : 0) * 10) / 10, latencyMs: Math.round(avgLatency * 10) / 10 };
   };
   return {
     record(latencyMs: number, atMs = performance.now()) {
       stamps.push(atMs); latencies.push(Number.isFinite(latencyMs) && latencyMs >= 0 ? latencyMs : 0);
-      if (stamps.length > cap) stamps.shift();
-      if (latencies.length > cap) latencies.shift();
-      return compute();
+      if (stamps.length > cap) { stamps.shift(); latencies.shift(); }
+      return snapshot();
     },
     reset: () => { stamps.length = latencies.length = 0; },
-    snapshot: compute,
+    snapshot,
   };
 }
 
@@ -146,6 +135,7 @@ const ID_TRACK_ENTRY = 0xae, ID_TRACK_NUMBER = 0xd7, ID_TRACK_TYPE = 0x83, ID_DE
 const ID_CLUSTER = 0x1f43b675, ID_CLUSTER_TIMESTAMP = 0xe7, ID_SIMPLE_BLOCK = 0xa3, ID_BLOCK_GROUP = 0xa0, ID_BLOCK = 0xa1;
 const EBML_TERMINATORS = new Set([0x1a45dfa3, ID_SEGMENT, ID_INFO, ID_TRACKS, ID_CLUSTER, 0x114d9b74, 0x1c53bb6b, 0x1043a770, 0x1254c367, 0x1941a469]);
 const ISO_BMFF_BOXES = new Set(['ftyp', 'moov', 'mdat', 'free', 'wide', 'skip']);
+const isEbmlMagic = (b: Uint8Array) => b.length >= 4 && b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3;
 
 export function summarizeFrameDeltas(deltas: number[]): number | null {
   const valid = deltas.filter((d) => Number.isFinite(d) && d > 0).sort((a, b) => a - b);
@@ -198,17 +188,15 @@ function walkEbml(buf: Uint8Array, start: number, end: number, opts: { unknownPa
 }
 
 export function parseWebmFrameStep(buf: Uint8Array): number | null {
-  if (buf.length < 4 || buf[0] !== 0x1a || buf[1] !== 0x45 || buf[2] !== 0xdf || buf[3] !== 0xa3) return null;
+  if (!isEbmlMagic(buf)) return null;
   let timestampScale = 1_000_000, videoTrack: number | null = null, defaultDurationNs: number | null = null;
   const timestamps: number[] = [];
 
   walkEbml(buf, 0, buf.length, {}, (id, segStart, segEnd) => {
     if (id !== ID_SEGMENT) return;
     for (let sp = segStart; sp < segEnd;) {
-      const sId = readEbmlId(buf, sp, segEnd);
-      if (!sId) break;
-      const sSz = readEbmlSize(buf, sId.next, segEnd);
-      if (!sSz) break;
+      const sId = readEbmlId(buf, sp, segEnd), sSz = sId ? readEbmlSize(buf, sId.next, segEnd) : null;
+      if (!sId || !sSz) break;
       const cStart = sSz.next, cEnd = sSz.size === null ? segEnd : Math.min(segEnd, cStart + sSz.size), unknownParent = sSz.size === null;
       let nextSp = cEnd;
       if (sId.id === ID_INFO) {
@@ -334,7 +322,7 @@ export async function probeVideoFrameStep(file: Blob): Promise<number | null> {
   try {
     if (!file || file.size < 8) return null;
     const head = new Uint8Array(await file.slice(0, Math.min(file.size, HEAD_PROBE_BYTES)).arrayBuffer());
-    if (head.length >= 4 && head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) return parseWebmFrameStep(head);
+    if (isEbmlMagic(head)) return parseWebmFrameStep(head);
     if (head.length < 8 || !ISO_BMFF_BOXES.has(readFourCC(head, 4))) return null;
     const fromHead = parseMp4FrameStep(head);
     if (fromHead !== null || file.size <= head.length) return fromHead;

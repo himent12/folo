@@ -1,6 +1,4 @@
-/**
- * Detections table & JSON viewer (`ResultsPanel`) and per-class visibility toggle list (`ClassList`).
- */
+// Detections table & JSON viewer (`ResultsPanel`) and per-class visibility toggle list (`ClassList`).
 import Check from '$icons/check';
 import Copy from '$icons/copy';
 import Eye from '$icons/eye';
@@ -18,16 +16,6 @@ import { formatConfThreshold } from './perClassConf';
 import { confidenceSummary } from './playgroundState';
 import { FETCH, px, score, type Det } from './predict';
 import { Swatch } from './Rail';
-
-export interface ResultsPanelProps {
-  result: { boxes: Det[]; ms: number } | null; tab?: 'detections' | 'classes' | 'json'; rail?: boolean;
-  classCount?: number; classList?: () => JSX.Element; showAllButton?: () => JSX.Element; onShowAll?: () => void;
-  rows: { b: Det; i: number }[]; predicting: boolean; unsyncedPreview?: 'ready' | 'loading' | 'error' | null;
-  notice: 'file' | 'error' | null; json: unknown; pred: Prediction | null; conf?: number; maxDet?: number;
-  hasPerClassOverrides?: boolean; onResetPerClass?: () => void; hidden: Set<number>; tbody?: HTMLTableSectionElement | undefined;
-  tabRow: number | null; activeIdx: number | null; selectedIdx: number | null; hover?: Det | null; picked?: Det | null;
-  onHover?: (b: Det | null) => void; onPick?: (b: Det | null) => void; onrowkey: (e: KeyboardEvent, k: number) => void;
-}
 
 function Bare(props: { pad?: string; children?: JSX.Element }) { return <>{props.children}</>; }
 
@@ -67,7 +55,15 @@ export function ClassList(props: {
   );
 }
 
-export default function ResultsPanel(props: ResultsPanelProps) {
+export default function ResultsPanel(props: {
+  result: { boxes: Det[]; ms: number } | null; tab?: 'detections' | 'classes' | 'json'; rail?: boolean;
+  classCount?: number; classList?: () => JSX.Element; showAllButton?: () => JSX.Element; onShowAll?: () => void;
+  rows: { b: Det; i: number }[]; predicting: boolean; unsyncedPreview?: 'ready' | 'loading' | 'error' | null;
+  notice: 'file' | 'error' | null; json: unknown; pred: Prediction | null; conf?: number; maxDet?: number;
+  hasPerClassOverrides?: boolean; onResetPerClass?: () => void; hidden: Set<number>; tbody?: HTMLTableSectionElement | undefined;
+  tabRow: number | null; activeIdx: number | null; selectedIdx: number | null; hover?: Det | null; picked?: Det | null;
+  onHover?: (b: Det | null) => void; onPick?: (b: Det | null) => void; onrowkey: (e: KeyboardEvent, k: number) => void;
+}) {
   const tab = bindable(props, 'tab', 'detections'), conf = bindable(props, 'conf', 0);
   const tbody = bindable(props, 'tbody') as Signal<HTMLTableSectionElement | undefined>;
   const hover = bindable(props, 'hover'), picked = bindable(props, 'picked');
@@ -132,11 +128,9 @@ export default function ResultsPanel(props: ResultsPanelProps) {
           ]} />
           {props.json ? (
             <span class="copy-json" use:tooltip={copied.get() ? 'Copied detections JSON' : 'Copy detections JSON'}>
-              {props.rail ? (
-                <Button size="sm" variant="ghost" icon={copied.get() ? Check : Copy} aria-label={copied.get() ? 'Copied detections JSON' : 'Copy detections JSON'} onclick={copyDetectionsJson} />
-              ) : (
-                <Button size="sm" variant="ghost" icon={copied.get() ? Check : Copy} onclick={copyDetectionsJson}>{copied.get() ? 'Copied' : 'Copy JSON'}</Button>
-              )}
+              {props.rail
+                ? <Button size="sm" variant="ghost" icon={copied.get() ? Check : Copy} aria-label={copied.get() ? 'Copied detections JSON' : 'Copy detections JSON'} onclick={copyDetectionsJson} />
+                : <Button size="sm" variant="ghost" icon={copied.get() ? Check : Copy} onclick={copyDetectionsJson}>{copied.get() ? 'Copied' : 'Copy JSON'}</Button>}
             </span>
           ) : null}
         </div>
@@ -251,14 +245,13 @@ css`
   .conf-summary { display: grid; gap: 6px; padding: var(--space-2) var(--space-4); border-bottom: 1px solid var(--line-subtle); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .conf-meta { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-2); flex-wrap: wrap; }
   .conf-summary b { color: var(--text-primary); font-weight: var(--weight-medium); }
-  .conf-range { display: inline-flex; align-items: center; gap: var(--space-1); }
+  .conf-range, .bucket { display: inline-flex; align-items: center; gap: var(--space-1); }
   .conf-range .sep { color: var(--text-tertiary); }
   .conf-bar { display: flex; gap: 2px; height: 4px; border-radius: var(--radius-full); overflow: hidden; background: var(--bg-active); }
   .seg-high, .dot.high { background: var(--success-solid); }
   .seg-mid, .dot.mid { background: var(--warning-solid); }
   .seg-low, .dot.low { background: var(--danger-solid); }
   .conf-buckets { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-3); color: var(--text-tertiary); }
-  .bucket { display: inline-flex; align-items: center; gap: var(--space-1); }
   .dot { width: 6px; height: 6px; border-radius: var(--radius-full); flex-shrink: 0; }
   .placeholder { padding: var(--space-4); color: var(--text-tertiary); }
   .inline { color: var(--text-primary); font-weight: var(--weight-medium); }
@@ -270,14 +263,15 @@ css`
   .table .coord + .coord { padding-left: var(--space-2); }
   .table .coord { font-variant-numeric: tabular-nums; }
   tbody tr { transition: background-color var(--dur-fast) var(--ease-standard); cursor: pointer; }
-  @media (hover: hover) {
-    tbody tr:hover:not(.on), tbody tr.hot:not(.on) { background: var(--bg-hover); }
-  }
+  @media (hover: hover) { tbody tr:hover:not(.on), tbody tr.hot:not(.on) { background: var(--bg-hover); } }
   .cls { display: flex; align-items: center; gap: var(--space-2); max-width: 180px; }
   .track-id { flex-shrink: 0; font-size: var(--type-sm-size); font-variant-numeric: tabular-nums; color: var(--text-secondary); }
   .score { display: inline-flex; align-items: center; gap: var(--space-2); }
-  .s-track { position: relative; width: 72px; height: 4px; border-radius: var(--radius-full); background: var(--bg-active); overflow: hidden; }
-  .s-track span { position: absolute; inset: 0; transform-origin: left; border-radius: inherit; background: var(--text-tertiary); transition: background-color var(--dur-fast) var(--ease-standard); }
+  .s-track, .c-bar { position: relative; height: 4px; border-radius: var(--radius-full); background: var(--bg-active); overflow: hidden; }
+  .s-track { width: 72px; }
+  .c-bar { width: 64px; }
+  .s-track span, .c-bar span { position: absolute; inset: 0; transform-origin: left; border-radius: inherit; }
+  .s-track span { background: var(--text-tertiary); transition: background-color var(--dur-fast) var(--ease-standard); }
   tbody tr:hover .s-track span, tbody tr.hot .s-track span, tbody tr.on .s-track span { background: var(--text-primary); }
   .rail .scroll { max-height: none; overflow: visible; }
   .rail .scroll thead th { position: static; }
@@ -288,14 +282,9 @@ css`
   .show-all { display: flex; justify-content: flex-end; }
   .show-all:empty { display: none; }
   :global([data-theme='light']) .c-bar span { box-shadow: inset 0 0 0 1px #0a0e1433; }
-  .c-bar { position: relative; width: 64px; height: 4px; border-radius: var(--radius-full); background: var(--bg-active); overflow: hidden; }
-  .c-bar span { position: absolute; inset: 0; transform-origin: left; border-radius: inherit; }
   .hint { color: var(--text-tertiary); font-size: var(--type-sm-size); }
   .counts { display: grid; margin: 0 calc(-1 * var(--space-2)); }
-  .counts button {
-    display: flex; align-items: center; gap: var(--space-2); width: 100%; height: 28px; padding: 0 var(--space-2);
-    border-radius: var(--radius-sm); transition: background-color var(--dur-fast) var(--ease-standard), opacity var(--dur-fast) var(--ease-standard);
-  }
+  .counts button { display: flex; align-items: center; gap: var(--space-2); width: 100%; height: 28px; padding: 0 var(--space-2); border-radius: var(--radius-sm); transition: background-color var(--dur-fast) var(--ease-standard), opacity var(--dur-fast) var(--ease-standard); }
   .counts button:hover { background: var(--bg-hover); }
   .counts button.off { opacity: 0.4; }
   .vis { display: flex; flex: none; color: var(--text-secondary); }
@@ -305,10 +294,6 @@ css`
   .c-name { flex: 1; min-width: 0; text-align: left; }
   .c-conf { flex: none; padding: 0 var(--space-1); border-radius: var(--radius-sm); background: var(--accent-muted); color: var(--accent-text); font-size: var(--type-sm-size); font-variant-numeric: tabular-nums; }
   .c-n { min-width: 24px; text-align: right; font-size: var(--type-sm-size); }
-  @media (pointer: coarse) {
-    .table.dense td, .counts button { height: 44px; }
-  }
-  @media (max-width: 1023px) {
-    .results { order: 3; }
-  }
+  @media (pointer: coarse) { .table.dense td, .counts button { height: 44px; } }
+  @media (max-width: 1023px) { .results { order: 3; } }
 `;

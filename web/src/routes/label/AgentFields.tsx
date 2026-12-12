@@ -26,19 +26,13 @@ import Callout from '../run/Callout';
 import type { AgentChoice } from './agentChoice';
 import { images, modelLabel, OUTCOME, runAgent, toLabel, usageFacts } from './words';
 
-export interface AgentFieldsProps {
-  agents: readonly LabelAgent[] | undefined;
-  agentsError: unknown;
-  retryAgents: () => void;
-  choice: AgentChoice;
-  effortHint?: (agent: LabelAgent) => string;
-}
-
 const EFFORTS = [{ value: 'low', label: 'Low' }, { value: 'medium', label: 'Medium' }, { value: 'high', label: 'High' }] as const;
 
-export default function AgentFields(props: AgentFieldsProps) {
-  const uid = createUniqueId();
-  const agent = computed(() => props.choice.agent);
+export default function AgentFields(props: {
+  agents: readonly LabelAgent[] | undefined; agentsError: unknown; retryAgents: () => void;
+  choice: AgentChoice; effortHint?: (agent: LabelAgent) => string;
+}) {
+  const uid = createUniqueId(), agent = computed(() => props.choice.agent);
   const notReady = computed(() => (props.agents ?? []).filter((a) => !a.available && a.hint));
   const modelOptions = computed(() => {
     const a = agent.get();
@@ -81,13 +75,6 @@ export default function AgentFields(props: AgentFieldsProps) {
   );
 }
 
-export interface AgentPanelProps {
-  job: LabelJob; agents: readonly LabelAgent[] | undefined; agentsError: unknown; retryAgents: () => void;
-  choice: AgentChoice; instructions?: string; instructionsError: string | null; instructionsSaved?: boolean;
-  starting: boolean; startError: unknown; lost: boolean;
-  onsaveinstructions: () => void; onstart: () => void; onagain: () => void; onstop: () => void; onedit: () => void;
-}
-
 const ModelId = (props: { id: string }) => <span class="model"><span>{props.id}</span></span>;
 
 function LastRun(props: { job: LabelJob; run: LabelRun; agents: readonly LabelAgent[] | undefined }) {
@@ -102,8 +89,7 @@ function LastRun(props: { job: LabelJob; run: LabelRun; agents: readonly LabelAg
           <span>{props.run.outcome ? OUTCOME[props.run.outcome] : 'Running'}</span>
           <span>{num(props.run.done)} labeled</span>
           {props.run.failed ? <span>{num(props.run.failed)} failed</span> : null}
-          <span>{who.get()[0]}</span>
-          <ModelId id={who.get()[1]} />
+          <span>{who.get()[0]}</span><ModelId id={who.get()[1]} />
           {props.run.finished ? <span>{ago(props.run.finished)}</span> : null}
         </Meta>
       </p>
@@ -114,15 +100,17 @@ function LastRun(props: { job: LabelJob; run: LabelRun; agents: readonly LabelAg
   );
 }
 
-export function AgentPanel(props: AgentPanelProps) {
-  const instructions = bindable(props, 'instructions', '');
-  const uid = createUniqueId();
-  const running = computed(() => props.job.status !== 'idle');
-  const run = computed(() => props.job.run);
+export function AgentPanel(props: {
+  job: LabelJob; agents: readonly LabelAgent[] | undefined; agentsError: unknown; retryAgents: () => void;
+  choice: AgentChoice; instructions?: string; instructionsError: string | null; instructionsSaved?: boolean;
+  starting: boolean; startError: unknown; lost: boolean;
+  onsaveinstructions: () => void; onstart: () => void; onagain: () => void; onstop: () => void; onedit: () => void;
+}) {
+  const instructions = bindable(props, 'instructions', ''), uid = createUniqueId();
+  const running = computed(() => props.job.status !== 'idle'), run = computed(() => props.job.run);
   const who = computed((): [string, string] => (run.get() ? runAgent(run.get()!, props.agents) : ['', '']));
   const failed = computed(() => !running.get() && run.get()?.outcome === 'failed');
-  const n = computed(() => toLabel(props.job));
-  const agent = computed(() => props.choice.agent);
+  const n = computed(() => toLabel(props.job)), agent = computed(() => props.choice.agent);
   const why = computed(() =>
     props.job.counts.images === 0 ? 'Add images to label first'
       : !agent.get() ? (props.agents ? 'Install Claude Code, Codex or Antigravity on the server’s machine' : 'Checking which agents are installed')
@@ -134,8 +122,7 @@ export function AgentPanel(props: AgentPanelProps) {
   effect(() => {
     const r = run.get();
     if (!waiting.get() || !r) return;
-    const from = Date.parse(r.started);
-    const tick = () => elapsed.set(Math.max(0, (Date.now() - from) / 1000));
+    const from = Date.parse(r.started), tick = () => elapsed.set(Math.max(0, (Date.now() - from) / 1000));
     tick();
     const t = setInterval(tick, 1000);
     return () => clearInterval(t);
@@ -147,15 +134,10 @@ export function AgentPanel(props: AgentPanelProps) {
         {running.get() && run.get() ? (
           <>
             <div class="progress">
-              <p class="p-head num">
-                <b>{num(run.get()!.done)} of {images(run.get()!.total)} labeled</b>
-                {run.get()!.failed ? <span class="faint">{num(run.get()!.failed)} failed</span> : null}
-              </p>
+              <p class="p-head num"><b>{num(run.get()!.done)} of {images(run.get()!.total)} labeled</b>{run.get()!.failed ? <span class="faint">{num(run.get()!.failed)} failed</span> : null}</p>
               <Progress value={run.get()!.total ? done.get() / run.get()!.total : 0} size="md" tone={props.lost ? 'neutral' : 'accent'} label={`${done.get()} of ${count(run.get()!.total, 'image')} done`} />
               {waiting.get() ? <p class="p-wait num">{AGENT_NAME[run.get()!.agent]} is working on the first images · {duration(elapsed.get())}</p> : null}
-              <p class="p-meta">
-                <Meta><span>{who.get()[0]}</span><ModelId id={who.get()[1]} /><span>{run.get()!.effort} effort</span>{run.get()!.fast ? <span>fast</span> : null}</Meta>
-              </p>
+              <p class="p-meta"><Meta><span>{who.get()[0]}</span><ModelId id={who.get()[1]} /><span>{run.get()!.effort} effort</span>{run.get()!.fast ? <span>fast</span> : null}</Meta></p>
             </div>
             {props.job.status === 'stopping' ? <p class="note">Stopping: ending the calls in flight.</p> : <Button variant="danger" icon={Square} block onclick={props.onstop}>Stop</Button>}
           </>
@@ -203,23 +185,15 @@ export function AgentPanel(props: AgentPanelProps) {
       ) : null}
 
       <div class="sec">
-        <Field
-          label="Instructions" for={`${uid}-instructions`} error={props.instructionsError}
-          hint={running.get() ? 'You can edit these after the run.' : props.instructionsSaved ? 'Saved. Sent with every image.' : 'Describe what to include or ignore. Sent with every image.'}
-        >
+        <Field label="Instructions" for={`${uid}-instructions`} error={props.instructionsError} hint={running.get() ? 'You can edit these after the run.' : props.instructionsSaved ? 'Saved. Sent with every image.' : 'Describe what to include or ignore. Sent with every image.'}>
           <TextArea id={`${uid}-instructions`} bind:value={instructions} rows={running.get() ? 3 : 5} readonly={running.get() || props.starting} placeholder="None: the agent goes by the class names alone." onblur={props.onsaveinstructions} />
         </Field>
-        <Field
-          label="Classes"
-          aside={() => (
-            <Gate reason={running.get() ? 'Classes can be changed once the agent is done' : null}>
-              {(reason) => <Button variant="ghost" size="sm" icon={Pencil} disabled={!!reason()} aria-describedby={reason()} onclick={props.onedit}>Edit</Button>}
-            </Gate>
-          )}
-        >
-          <ul class="chips" aria-label="Classes">
-            <Index each={props.job.classes}>{(c, i) => <li class="chip"><span class="sw" style:background={classColor(i)}></span>{c()}</li>}</Index>
-          </ul>
+        <Field label="Classes" aside={() => (
+          <Gate reason={running.get() ? 'Classes can be changed once the agent is done' : null}>
+            {(reason) => <Button variant="ghost" size="sm" icon={Pencil} disabled={!!reason()} aria-describedby={reason()} onclick={props.onedit}>Edit</Button>}
+          </Gate>
+        )}>
+          <ul class="chips" aria-label="Classes"><Index each={props.job.classes}>{(c, i) => <li class="chip"><span class="sw" style:background={classColor(i)}></span>{c()}</li>}</Index></ul>
         </Field>
       </div>
     </Panel>
@@ -238,9 +212,8 @@ css`
   .progress { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
   .p-head { display: flex; justify-content: space-between; gap: var(--space-3); }
   .p-head b { font-weight: var(--weight-medium); }
-  .p-meta, .p-wait, .note { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); max-inline-size: none; }
+  .p-meta, .p-wait, .note, .line { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); max-inline-size: none; }
   .last { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-1); padding-top: var(--space-3); border-top: 1px solid var(--line-subtle); }
-  .line { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .last-note { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   :global(.ui-meta) > .model { display: flex; white-space: normal; }
   .model > span { min-width: 0; overflow-wrap: anywhere; }
