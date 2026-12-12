@@ -116,6 +116,7 @@ pub fn modes(
     );
 
     window.borrow().minimize();
+    // SAFETY: plain query.
     let iconic = || unsafe { IsIconic(hwnd) }.as_bool();
     let minimized = pump_until(Duration::from_secs(30), iconic);
     let n = log.borrow().frames.len();

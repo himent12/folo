@@ -121,7 +121,18 @@ fn fallback_system_collection_emoji_and_bidi() {
     let ts = system();
     let regular = ts.font_id(&geist(400.)).unwrap();
 
-    // System collection loads lazily on CJK, Segoe UI, unknown family, and emoji.
+    // System collection loads lazily on CJK on a fresh backend before any system family lookup.
+    let cjk_ts = system();
+    let cjk_reg = cjk_ts.font_id(&geist(400.)).unwrap();
+    assert_eq!(cjk_ts.system_collection_loads(), 0);
+    let cjk = "漢字のラベル · 数据集";
+    let line = layout_id(&cjk_ts, cjk_reg, cjk, 13.);
+    assert_eq!(cjk_ts.system_collection_loads(), 1);
+    assert_covers(cjk, &line);
+    let fb: Vec<_> = line.runs.iter().filter(|r| r.font_id != cjk_reg).collect();
+    assert!(!fb.is_empty() && fb.iter().flat_map(|r| &r.glyphs).all(|g| g.id.0 != 0));
+
+    // System collection loads lazily on Segoe UI, unknown family, and emoji.
     let segoe = ts.font_id(&font("Segoe UI")).unwrap();
     assert!(ts.system_collection_loads() == 1 && layout_id(&ts, segoe, "Segoe", 13.).width > px(0.));
     assert!(ts.all_font_names().iter().any(|n| n == "Geist") && ts.system_collection_loads() == 1);
@@ -130,12 +141,6 @@ fn fallback_system_collection_emoji_and_bidi() {
     let ui = ts.font_id(&font(".SystemUIFont")).unwrap();
     let w = layout_id(&ts, unknown, "fallback", 13.).width;
     assert!(w > px(0.) && w == layout_id(&ts, ui, "fallback", 13.).width);
-
-    let cjk = "漢字のラベル · 数据集";
-    let line = layout_id(&ts, regular, cjk, 13.);
-    assert_covers(cjk, &line);
-    let fb: Vec<_> = line.runs.iter().filter(|r| r.font_id != regular).collect();
-    assert!(!fb.is_empty() && fb.iter().flat_map(|r| &r.glyphs).all(|g| g.id.0 != 0));
 
     let (efont, pixels) = assert_emoji_color_mask(&ts, regular, 16., 1.5);
     assert!(

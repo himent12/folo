@@ -675,8 +675,7 @@ pub(crate) mod trace {
     }
 
     pub(crate) fn mark_start() -> Instant {
-        static START: OnceLock<Instant> = OnceLock::new();
-        *START.get_or_init(Instant::now)
+        crate::platform::services::mark_process_start()
     }
 
     fn since_process_start_ms() -> f64 {

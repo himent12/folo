@@ -38,7 +38,7 @@ fn add_geist(app: &mut HeadlessApp) {
     app.update(|cx| cx.text_system().add_fonts(vec![Cow::Borrowed(GEIST_REGULAR)]).unwrap());
 }
 
-fn check_late_font(text: TextBackend, ts: &dyn PlatformTextSystem, fresh_ts: &dyn PlatformTextSystem) {
+fn check_late_font_frame(text: TextBackend) {
     let (mut app, win) = open(text);
     let (before, gen0) = (app.frame(win).clone(), app.read(|cx| cx.text_system().font_generation()));
     add_geist(&mut app);
@@ -50,7 +50,9 @@ fn check_late_font(text: TextBackend, ts: &dyn PlatformTextSystem, fresh_ts: &dy
     add_geist(&mut fresh);
     let want = fresh.frame(fwin).clone();
     assert!(before.pixels != want.pixels && after.pixels == want.pixels, "{text:?}");
+}
 
+fn check_late_font_backend(ts: &dyn PlatformTextSystem, fresh_ts: &dyn PlatformTextSystem) {
     let metrics = |s: &dyn PlatformTextSystem, id: FontId| {
         let m = s.font_metrics(id);
         (m.units_per_em, m.ascent, m.descent, m.cap_height, m.x_height)
@@ -70,11 +72,12 @@ fn check_late_font(text: TextBackend, ts: &dyn PlatformTextSystem, fresh_ts: &dy
 #[test]
 fn late_font_portable() {
     use folo_ui::text::portable::CosmicTextSystem;
+    check_late_font_backend(&CosmicTextSystem::new(), &CosmicTextSystem::new());
     let system = CosmicTextSystem::new();
     let fallbacks =
         ["Helvetica", "Segoe UI", "Ubuntu", "Adwaita Sans", "Cantarell", "Noto Sans", "DejaVu Sans", "Arial"];
     if fallbacks.iter().any(|f| system.font_id(&font(*f)).is_ok()) {
-        check_late_font(TextBackend::Portable, &CosmicTextSystem::new(), &CosmicTextSystem::new());
+        check_late_font_frame(TextBackend::Portable);
     }
 }
 
@@ -82,9 +85,6 @@ fn late_font_portable() {
 #[test]
 fn late_font_direct_write() {
     use folo_ui::text::dwrite::DirectWriteTextSystem;
-    check_late_font(
-        TextBackend::Native,
-        &DirectWriteTextSystem::new().unwrap(),
-        &DirectWriteTextSystem::new().unwrap(),
-    );
+    check_late_font_backend(&DirectWriteTextSystem::new().unwrap(), &DirectWriteTextSystem::new().unwrap());
+    check_late_font_frame(TextBackend::Native);
 }

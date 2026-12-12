@@ -220,13 +220,10 @@ pub(crate) fn clamp_cancelled_position(
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
 static PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-#[cfg(any(not(windows), feature = "winit"))]
-pub(crate) fn mark_process_start() {
-    #[cfg(not(any(windows, target_os = "linux")))]
-    let _ = PROCESS_START.get_or_init(Instant::now);
+pub(crate) fn mark_process_start() -> Instant {
+    *PROCESS_START.get_or_init(Instant::now)
 }
 
 #[cfg(windows)]

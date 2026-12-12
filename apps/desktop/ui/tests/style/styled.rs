@@ -3,7 +3,7 @@
 use folo_ui::prelude::*;
 use folo_ui::{
     AlignItems, AvailableSpace, BoxShadow, CursorStyle, Display, Fill, FontFeatures, FontWeight, Length,
-    Overflow, Position, Size, Style, StyleRefinement, TextAlign, TextOverflow, TextStyle,
+    Overflow, Position, SharedString, Size, Style, StyleRefinement, TextAlign, TextOverflow, TextStyle,
     TextStyleRefinement, Visibility, WhiteSpace, auto, blue, font, green, hsla, linear_color_stop,
     linear_gradient, point, px, red, relative, rems, rgb, size,
 };
@@ -29,15 +29,61 @@ fn styled_builders_and_tailwind_scales() {
     let sh =
         vec![BoxShadow { color, offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.) }];
     let mut e = El::default();
-    e = e.flex().flex_col().flex_1().flex_wrap().grid().grid_cols(4).items_baseline().justify_between();
-    e = e.gap(px(8.)).w(px(100.)).h_full().size_full().min_w_0().max_w_full().p(px(4.)).mx_auto();
-    e = e.absolute().inset_0().border_1().border_b_2().border_color(color).border_dashed();
-    e = e.rounded(px(6.)).rounded_full().bg(rgb(0x112233));
+    e = e.flex().flex_col().flex_1().flex_none().flex_grow().flex_shrink().flex_basis(px(12.)).flex_wrap();
+    e = e.grid().grid_cols(4).items_center().items_start().items_end().items_baseline();
+    e = e.justify_center().justify_end().justify_between().gap(px(8.)).gap_x(px(4.)).gap_y(px(4.));
+    e = e.w(relative(0.5)).w(px(100.)).h_full().size_full().min_w(px(10.)).min_w_0().min_h(px(10.)).min_h_0();
+    e = e
+        .max_w(px(200.))
+        .max_w_full()
+        .max_h(px(200.))
+        .p(px(4.))
+        .px(px(2.))
+        .py(px(2.))
+        .pt(px(1.))
+        .pb(px(1.))
+        .pl(px(1.))
+        .pr(px(1.));
+    e = e.m(px(1.)).mx(px(1.)).my(px(1.)).mt(px(1.)).mb(px(1.)).ml(px(1.)).mr(px(1.)).mx_auto();
+    e = e.absolute().top(px(0.)).left(px(0.)).right(px(0.)).bottom(px(0.)).inset_0();
+    e = e
+        .border_1()
+        .border_2()
+        .border_t_1()
+        .border_b_0()
+        .border_b_1()
+        .border_b_2()
+        .border_l_1()
+        .border_r_1()
+        .border_color(color)
+        .border_dashed();
+    e = e
+        .rounded(px(6.))
+        .rounded_t(px(4.))
+        .rounded_b(px(4.))
+        .rounded_l(px(4.))
+        .rounded_full()
+        .bg(rgb(0x112233));
     e = e.bg(linear_gradient(180., linear_color_stop(color, 0.), linear_color_stop(color, 1.)));
-    e = e.shadow(sh).shadow_lg().opacity(0.8).overflow_hidden().invisible().cursor_not_allowed();
+    e = e.shadow(sh).shadow_sm().shadow_md().shadow_lg().opacity(0.8).overflow_hidden().visible().invisible();
+    e = e.cursor(CursorStyle::PointingHand).cursor_default().cursor_pointer().cursor_not_allowed();
     e = e.text_color(color).text_size(px(13.)).line_height(px(17.)).font_weight(FontWeight::MEDIUM);
-    e = e.font(font("Geist")).text_right().truncate().whitespace_nowrap().line_clamp(1);
-    e = e.when(true, |e| e.p(px(1.))).when_some(Some(2.), |e, v| e.gap(px(v))).map(|e| e.opacity(0.5));
+    e = e.font_family("Geist").font_family(SharedString::from("Geist")).font(font("Geist"));
+    e = e
+        .text_left()
+        .text_center()
+        .text_right()
+        .text_ellipsis()
+        .truncate()
+        .whitespace_normal()
+        .whitespace_nowrap()
+        .line_clamp(1);
+    e = e
+        .when(true, |e| e.p(px(1.)))
+        .when_some(Some(2.), |e, v| e.gap(px(v)))
+        .when_none(&None::<()>, |e| e)
+        .when_else(true, |e| e, |e| e)
+        .map(|e| e.opacity(0.5));
     e.text_style().get_or_insert_with(Default::default).font_features =
         Some(FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
     let El(s) = e;

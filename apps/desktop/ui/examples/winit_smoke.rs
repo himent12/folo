@@ -274,7 +274,7 @@ mod smoke {
         w.on_resize(Box::new(move |sz, sc| s1.resizes.borrow_mut().push((sz, sc))));
         w.on_input(Box::new(move |input| {
             s2.inputs.borrow_mut().push(input);
-            DispatchEventResult::default()
+            DispatchEventResult { propagate: true, default_prevented: false }
         }));
         w.on_should_close(Box::new(move || {
             s3.should_close.set(s3.should_close.get() + 1);
