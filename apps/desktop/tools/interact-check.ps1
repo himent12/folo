@@ -92,16 +92,12 @@ function Cap { [FoloDrive]::Capture($script:h) }
 # window. A launch or a resize starts over.
 $script:mask = $null
 function Learn {
-    $a = Cap; Settle 450; $b = Cap
-    $m = [FoloDrive]::LiveMask($a, $b, 2)
-    # The first two samples can have identical opacity on opposite sides of a pulse peak.
-    # Sample a different interval before concluding that nothing in this window animates.
-    if ([FoloDrive]::Count($m) -eq 0) {
-        Settle 270; $c = Cap
-        $m = [FoloDrive]::LiveMask($b, $c, 2)
-        $c.Dispose()
-    }
-    $a.Dispose(); $b.Dispose()
+    # Dots can start on different frames. One can keep the same opacity on
+    # either side of a peak even while another changes. Learn both intervals
+    # in the still window, before sending any input.
+    $a = Cap; Settle 240; $b = Cap; Settle 270; $c = Cap
+    $m = [FoloDrive]::Or([FoloDrive]::LiveMask($a, $b, 2), [FoloDrive]::LiveMask($b, $c, 2))
+    $a.Dispose(); $b.Dispose(); $c.Dispose()
     $script:mask = if ($script:mask -and $script:mask.Length -eq $m.Length) { [FoloDrive]::Or($script:mask, $m) } else { $m }
 }
 function Snap { Cap }
