@@ -56,15 +56,37 @@ pub enum TransformKind {
     Resize(ResizeHandle),
 }
 
-/// Active click-drag box creation on the review canvas.
+/// Shared pointer drag coordinates for box creation and box transforms.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BoxDraft {
+pub struct DragCoords {
     pub start_img: (f32, f32),
     pub cur_img: (f32, f32),
     pub start_px: (f32, f32),
     pub cur_px: (f32, f32),
-    pub class: u32,
     pub moved: bool,
+}
+
+impl DragCoords {
+    fn new(start_img: (f32, f32), start_px: (f32, f32)) -> Self {
+        Self { start_img, cur_img: start_img, start_px, cur_px: start_px, moved: false }
+    }
+
+    fn update(&mut self, cur_img: (f32, f32), cur_px: (f32, f32)) {
+        (self.cur_img, self.cur_px) = (cur_img, cur_px);
+        let (dx, dy) = (cur_px.0 - self.start_px.0, cur_px.1 - self.start_px.1);
+        self.moved |= dx * dx + dy * dy >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX;
+    }
+
+    fn delta_img(self) -> (f32, f32) {
+        (self.cur_img.0 - self.start_img.0, self.cur_img.1 - self.start_img.1)
+    }
+}
+
+/// Active click-drag box creation on the review canvas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoxDraft {
+    pub drag: DragCoords,
+    pub class: u32,
 }
 
 /// In-progress click-drag move or resize gesture on `draft[index]`.
@@ -72,18 +94,16 @@ pub struct BoxDraft {
 pub struct BoxTransform {
     pub index: usize,
     pub orig: BBox,
-    pub start_img: (f32, f32),
-    pub cur_img: (f32, f32),
-    pub start_px: (f32, f32),
-    pub cur_px: (f32, f32),
+    pub drag: DragCoords,
     pub kind: TransformKind,
     pub start_draft_gen: u64,
-    pub moved: bool,
 }
 
-fn drag_exceeds_threshold(start: (f32, f32), cur: (f32, f32)) -> bool {
-    let (dx, dy) = (cur.0 - start.0, cur.1 - start.1);
-    dx * dx + dy * dy >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX
+fn apply_transform(orig: BBox, kind: TransformKind, delta: (f32, f32), img_w: f32, img_h: f32) -> BBox {
+    match kind {
+        TransformKind::Move => apply_box_move(orig, delta.0, delta.1, img_w, img_h),
+        TransformKind::Resize(handle) => apply_box_resize(orig, handle, delta, img_w, img_h),
+    }
 }
 
 impl BoxTransform {
@@ -96,32 +116,17 @@ impl BoxTransform {
         kind: TransformKind,
         start_draft_gen: u64,
     ) -> Self {
-        Self {
-            index,
-            orig,
-            start_img,
-            cur_img: start_img,
-            start_px,
-            cur_px: start_px,
-            kind,
-            start_draft_gen,
-            moved: false,
-        }
+        Self { index, orig, drag: DragCoords::new(start_img, start_px), kind, start_draft_gen }
     }
 
     /// Updates pointer coordinates; marks `moved` once travel passes `DRAG_THRESHOLD_PX`.
     pub fn update(&mut self, cur_img: (f32, f32), cur_px: (f32, f32)) {
-        (self.cur_img, self.cur_px) = (cur_img, cur_px);
-        self.moved |= drag_exceeds_threshold(self.start_px, cur_px);
+        self.drag.update(cur_img, cur_px);
     }
 
     /// Computes the clamped preview/final bounding box using pointer delta from mouse-down.
     pub fn apply(&self, img_w: f32, img_h: f32) -> BBox {
-        let (dx, dy) = (self.cur_img.0 - self.start_img.0, self.cur_img.1 - self.start_img.1);
-        match self.kind {
-            TransformKind::Move => apply_box_move(self.orig, dx, dy, img_w, img_h),
-            TransformKind::Resize(handle) => apply_box_resize(self.orig, handle, (dx, dy), img_w, img_h),
-        }
+        apply_transform(self.orig, self.kind, self.drag.delta_img(), img_w, img_h)
     }
 }
 
@@ -224,6 +229,7 @@ pub fn apply_box_move(orig: BBox, dx: f32, dy: f32, img_w: f32, img_h: f32) -> B
 
 /// Resizes `orig` by applying pointer `delta = (dx, dy)` to the edge(s) owned by `handle`.
 pub fn apply_box_resize(orig: BBox, handle: ResizeHandle, delta: (f32, f32), img_w: f32, img_h: f32) -> BBox {
+    use ResizeHandle::*;
     if ![delta.0, delta.1, img_w, img_h].iter().all(|v| v.is_finite())
         || img_w < MIN_BOX_PX
         || img_h < MIN_BOX_PX
@@ -233,24 +239,10 @@ pub fn apply_box_resize(orig: BBox, handle: ResizeHandle, delta: (f32, f32), img
     let (max_w, max_h) = (to_tenths(img_w), to_tenths(img_h));
     let (mut x1, mut x2) = (to_tenths(orig.x1).clamp(0, max_w), to_tenths(orig.x2).clamp(0, max_w));
     let (mut y1, mut y2) = (to_tenths(orig.y1).clamp(0, max_h), to_tenths(orig.y2).clamp(0, max_h));
-    resize_axis(
-        &mut x1,
-        &mut x2,
-        to_tenths(delta.0),
-        MIN_BOX_TENTHS.min(max_w),
-        max_w,
-        matches!(handle, ResizeHandle::Nw | ResizeHandle::W | ResizeHandle::Sw),
-        matches!(handle, ResizeHandle::Ne | ResizeHandle::E | ResizeHandle::Se),
-    );
-    resize_axis(
-        &mut y1,
-        &mut y2,
-        to_tenths(delta.1),
-        MIN_BOX_TENTHS.min(max_h),
-        max_h,
-        matches!(handle, ResizeHandle::Nw | ResizeHandle::N | ResizeHandle::Ne),
-        matches!(handle, ResizeHandle::Sw | ResizeHandle::S | ResizeHandle::Se),
-    );
+    let (w, e) = (matches!(handle, Nw | W | Sw), matches!(handle, Ne | E | Se));
+    let (n, s) = (matches!(handle, Nw | N | Ne), matches!(handle, Sw | S | Se));
+    resize_axis(&mut x1, &mut x2, to_tenths(delta.0), MIN_BOX_TENTHS.min(max_w), max_w, w, e);
+    resize_axis(&mut y1, &mut y2, to_tenths(delta.1), MIN_BOX_TENTHS.min(max_h), max_h, n, s);
     if x2 <= x1 || y2 <= y1 {
         return orig;
     }
@@ -445,16 +437,21 @@ impl LabelEditor {
         }
     }
 
+    fn push_history(stack: &mut Vec<Vec<BBox>>, snap: Vec<BBox>) {
+        stack.push(snap);
+        if stack.len() > MAX_HISTORY {
+            stack.remove(0);
+        }
+    }
+
     fn push_edit(&mut self, next: Vec<BBox>) -> bool {
         if same_boxes(&self.draft, &next) {
             return false;
         }
         self.clear_drag();
-        self.undo.push(std::mem::replace(&mut self.draft, next));
+        let prev = std::mem::replace(&mut self.draft, next);
+        Self::push_history(&mut self.undo, prev);
         self.draft_gen += 1;
-        if self.undo.len() > MAX_HISTORY {
-            self.undo.remove(0);
-        }
         self.redo.clear();
         self.pending_switch = None;
         self.reconcile_clean(false);
@@ -524,12 +521,7 @@ impl LabelEditor {
         if !held {
             self.end_nudge();
         }
-        let (w, h) = dims;
-        let (x, y) = (f32::from(dx), f32::from(dy));
-        let next = match kind {
-            TransformKind::Move => apply_box_move(orig, x, y, w, h),
-            TransformKind::Resize(edge) => apply_box_resize(orig, edge, (x, y), w, h),
-        };
+        let next = apply_transform(orig, kind, (f32::from(dx), f32::from(dy)), dims.0, dims.1);
         if next == orig {
             return false;
         }
@@ -554,11 +546,8 @@ impl LabelEditor {
         let (from, to) =
             if undo { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
         let Some(target) = from.pop() else { return false };
-        to.push(std::mem::replace(&mut self.draft, target));
+        Self::push_history(to, std::mem::replace(&mut self.draft, target));
         self.draft_gen += 1;
-        if to.len() > MAX_HISTORY {
-            to.remove(0);
-        }
         self.reconcile_clean(true);
         true
     }
@@ -622,19 +611,19 @@ impl LabelEditor {
         true
     }
 
+    fn active_transform(&self, t: &BoxTransform) -> bool {
+        t.drag.moved && t.start_draft_gen == self.draft_gen && t.index < self.draft.len()
+    }
+
     /// Live preview `(index, transformed_box)` while moving or resizing past threshold.
     pub fn preview_transform(&self, img_w: f32, img_h: f32) -> Option<(usize, BBox)> {
-        let t = self.transforming.as_ref()?;
-        (t.moved && t.start_draft_gen == self.draft_gen && t.index < self.draft.len())
-            .then(|| (t.index, t.apply(img_w, img_h)))
+        let t = self.transforming.as_ref().filter(|t| self.active_transform(t))?;
+        Some((t.index, t.apply(img_w, img_h)))
     }
 
     /// Commits an active Move or Resize drag as a single undoable edit.
     pub fn finish_transform(&mut self, img_w: f32, img_h: f32) -> Option<usize> {
-        let t = self.transforming.take()?;
-        if !t.moved || t.start_draft_gen != self.draft_gen || t.index >= self.draft.len() {
-            return None;
-        }
+        let t = self.transforming.take().filter(|t| self.active_transform(t))?;
         self.update_box(t.index, t.apply(img_w, img_h)).then_some(t.index)
     }
 
@@ -646,31 +635,29 @@ impl LabelEditor {
 
     /// Begins a click-drag box gesture on the canvas.
     pub fn begin_draw(&mut self, start_img: (f32, f32), start_px: (f32, f32), class: u32) {
-        self.drawing =
-            Some(BoxDraft { start_img, cur_img: start_img, start_px, cur_px: start_px, class, moved: false });
+        self.drawing = Some(BoxDraft { drag: DragCoords::new(start_img, start_px), class });
     }
 
     /// Updates an active click-drag box gesture; returns `true` if state changed.
     pub fn update_draw(&mut self, cur_img: (f32, f32), cur_px: (f32, f32)) -> bool {
         let Some(d) = self.drawing.as_mut() else { return false };
-        (d.cur_img, d.cur_px) = (cur_img, cur_px);
-        d.moved |= drag_exceeds_threshold(d.start_px, cur_px);
+        d.drag.update(cur_img, cur_px);
         true
     }
 
     fn draft_bbox(d: &BoxDraft, img_w: f32, img_h: f32) -> Option<BBox> {
-        let (x1, y1, x2, y2) = clamp_box_coords(d.start_img, d.cur_img, img_w, img_h)?;
+        let (x1, y1, x2, y2) = clamp_box_coords(d.drag.start_img, d.drag.cur_img, img_w, img_h)?;
         Some(BBox { class: d.class, x1, y1, x2, y2 })
     }
 
     /// Returns the live preview `BBox` while dragging, if moved past threshold and >= `MIN_BOX_PX`.
     pub fn preview_box(&self, img_w: f32, img_h: f32) -> Option<BBox> {
-        Self::draft_bbox(self.drawing.as_ref().filter(|d| d.moved)?, img_w, img_h)
+        Self::draft_bbox(self.drawing.as_ref().filter(|d| d.drag.moved)?, img_w, img_h)
     }
 
     /// Finishes an active drag gesture, committing the box if it meets minimum size.
     pub fn finish_draw(&mut self, img_w: f32, img_h: f32) -> Option<usize> {
-        let d = self.drawing.take().filter(|d| d.moved)?;
+        let d = self.drawing.take().filter(|d| d.drag.moved)?;
         Some(self.add_box(Self::draft_bbox(&d, img_w, img_h)?))
     }
 
@@ -705,149 +692,123 @@ mod tests {
     }
 
     #[test]
-    fn nudges_at_edges_do_not_create_history_or_join_an_unrelated_edit() {
+    fn nudges_clamp_move_resize_and_handle_hit_geometry() {
         let mut ed = LabelEditor::default();
-        let b = bb(1, 0., 0., 6., 7.);
-        ed.sync_image("job", &sample_image("img", vec![b]), 2, false);
+        ed.sync_image("job", &sample_image("img", vec![bb(1, 0., 0., 6., 7.)]), 2, false);
         let dims = (12., 12.);
-        assert!(!ed.nudge(0, (-10, 0), false, false, dims));
-        assert!(!ed.nudge(0, (10, 0), false, true, dims));
-        assert!(!ed.can_undo());
-        assert!(ed.nudge(0, (10, 0), false, false, dims));
-        assert_eq!(ed.draft[0], bb(1, 6., 0., 12., 7.));
-        assert!(!ed.nudge(0, (10, 0), false, true, dims));
-        assert!(ed.nudge(0, (0, 10), true, false, dims));
-        assert!(ed.nudge(0, (-10, 0), true, false, dims));
-        assert_eq!(ed.draft[0], bb(1, 6., 0., 10., 12.));
-        assert_eq!(ed.undo.len(), 3);
-        assert!(ed.undo());
-        assert!(!ed.nudge(0, (-10, 0), true, true, dims));
-        assert!(ed.redo());
-    }
-
-    #[test]
-    fn clamp_move_resize_and_handle_hit_geometry() {
-        assert_eq!(
-            clamp_box_coords((700.0, 500.0), (-20.0, 10.24), 640.0, 480.0),
-            Some((0.0, 10.2, 640.0, 480.0))
+        assert!(
+            !ed.nudge(0, (-10, 0), false, false, dims)
+                && !ed.nudge(0, (10, 0), false, true, dims)
+                && !ed.can_undo()
         );
+        assert!(ed.nudge(0, (10, 0), false, false, dims) && ed.draft[0] == bb(1, 6., 0., 12., 7.));
+        assert!(!ed.nudge(0, (10, 0), false, true, dims));
+        assert!(ed.nudge(0, (0, 10), true, false, dims) && ed.nudge(0, (-10, 0), true, false, dims));
+        assert_eq!((ed.draft[0], ed.undo.len()), (bb(1, 6., 0., 10., 12.), 3));
+        assert!(ed.undo() && !ed.nudge(0, (-10, 0), true, true, dims) && ed.redo());
+
+        assert_eq!(clamp_box_coords((700., 500.), (-20., 10.24), 640., 480.), Some((0., 10.2, 640., 480.)));
+        assert!(clamp_box_coords((10., 10.), (14., 14.), 640., 480.).is_some());
         for (p0, p1, w) in [
-            ((10.0, 10.0), (13.0, 50.0), 640.0),
-            ((10.0, 10.0), (50.0, 13.5), 640.0),
-            ((10.04, 10.0), (13.96, 20.0), 640.0),
-            ((10.0, 10.04), (20.0, 13.96), 640.0),
-            ((f32::NAN, 10.0), (50.0, 50.0), 640.0),
-            ((10.0, 10.0), (50.0, f32::INFINITY), 640.0),
-            ((10.0, 10.0), (50.0, 50.0), 2.0),
+            ((10., 10.), (13., 50.), 640.),
+            ((10., 10.), (50., 13.5), 640.),
+            ((10.04, 10.), (13.96, 20.), 640.),
+            ((10., 10.04), (20., 13.96), 640.),
+            ((f32::NAN, 10.), (50., 50.), 640.),
+            ((10., 10.), (50., f32::INFINITY), 640.),
+            ((10., 10.), (50., 50.), 2.),
         ] {
-            assert_eq!(clamp_box_coords(p0, p1, w, 480.0), None);
+            assert_eq!(clamp_box_coords(p0, p1, w, 480.), None);
         }
-        assert!(clamp_box_coords((10.0, 10.0), (14.0, 14.0), 640.0, 480.0).is_some());
 
-        let b = bb(1, 50.0, 60.0, 150.0, 140.0);
+        let b = bb(1, 50., 60., 150., 140.);
         for (dx, dy, want) in [
-            (25.0, -10.0, bb(1, 75.0, 50.0, 175.0, 130.0)),
-            (-200.0, -300.0, bb(1, 0.0, 0.0, 100.0, 80.0)),
-            (900.0, 900.0, bb(1, 540.0, 400.0, 640.0, 480.0)),
-            (1e30, -1e30, bb(1, 540.0, 0.0, 640.0, 80.0)),
-            (f32::NAN, 10.0, b),
+            (25., -10., bb(1, 75., 50., 175., 130.)),
+            (-200., -300., bb(1, 0., 0., 100., 80.)),
+            (900., 900., bb(1, 540., 400., 640., 480.)),
+            (1e30, -1e30, bb(1, 540., 0., 640., 80.)),
+            (f32::NAN, 10., b),
         ] {
-            assert_eq!(apply_box_move(b, dx, dy, 640.0, 480.0), want);
+            assert_eq!(apply_box_move(b, dx, dy, 640., 480.), want);
         }
         assert_eq!(
-            apply_box_move(bb(0, 10.0, 12.0, 12.0, 14.5), 5.0, 3.0, 640.0, 480.0),
-            bb(0, 15.0, 15.0, 17.0, 17.5)
+            apply_box_move(bb(0, 10., 12., 12., 14.5), 5., 3., 640., 480.),
+            bb(0, 15., 15., 17., 17.5)
         );
-        let moved_one = apply_box_move(bb(0, 0.0, 0.0, 1.0, 1.0), 1.1, 1.1, 640.0, 480.0);
-        assert!(moved_one.x2 - moved_one.x1 >= 1.0 && moved_one.y2 - moved_one.y1 >= 1.0);
+        let m1 = apply_box_move(bb(0, 0., 0., 1., 1.), 1.1, 1.1, 640., 480.);
+        assert!(m1.x2 - m1.x1 >= 1.0 && m1.y2 - m1.y1 >= 1.0);
 
-        let r = bb(2, 100.0, 100.0, 200.0, 200.0);
+        let r = bb(2, 100., 100., 200., 200.);
         for (h, d, want) in [
-            (ResizeHandle::Se, (60.0, 40.0), bb(2, 100.0, 100.0, 260.0, 240.0)),
-            (ResizeHandle::Nw, (200.0, 200.0), bb(2, 200.0 - MIN_BOX_PX, 200.0 - MIN_BOX_PX, 200.0, 200.0)),
-            (ResizeHandle::E, (999.0, 50.0), bb(2, 100.0, 100.0, 640.0, 200.0)),
-            (ResizeHandle::N, (50.0, -150.0), bb(2, 100.0, 0.0, 200.0, 200.0)),
+            (ResizeHandle::Se, (60., 40.), bb(2, 100., 100., 260., 240.)),
+            (ResizeHandle::Nw, (200., 200.), bb(2, 200. - MIN_BOX_PX, 200. - MIN_BOX_PX, 200., 200.)),
+            (ResizeHandle::E, (999., 50.), bb(2, 100., 100., 640., 200.)),
+            (ResizeHandle::N, (50., -150.), bb(2, 100., 0., 200., 200.)),
         ] {
-            assert_eq!(apply_box_resize(r, h, d, 640.0, 480.0), want);
+            assert_eq!(apply_box_resize(r, h, d, 640., 480.), want);
         }
-        let mut tr = BoxTransform::new(
-            0,
-            r,
-            (150.0, 104.0),
-            (150.0, 104.0),
-            TransformKind::Resize(ResizeHandle::N),
-            1,
-        );
-        tr.update((180.0, 104.0), (180.0, 104.0));
-        assert_eq!(tr.apply(640.0, 480.0), r);
+        let mut tr =
+            BoxTransform::new(0, r, (150., 104.), (150., 104.), TransformKind::Resize(ResizeHandle::N), 1);
+        tr.update((180., 104.), (180., 104.));
+        assert_eq!(tr.apply(640., 480.), r);
         for x1 in [0.2_f32, 0.7, 1.2, 4.4, 4.9] {
-            let clamped = apply_box_resize(
-                bb(0, x1, 10.0, x1 + 50.0, 60.0),
-                ResizeHandle::E,
-                (-100.0, 0.0),
-                640.0,
-                480.0,
-            );
-            assert!((clamped.x2 - (x1 + MIN_BOX_PX)).abs() < 1e-3);
+            let c = apply_box_resize(bb(0, x1, 10., x1 + 50., 60.), ResizeHandle::E, (-100., 0.), 640., 480.);
+            assert!((c.x2 - (x1 + MIN_BOX_PX)).abs() < 1e-3);
         }
         assert_eq!(
-            apply_box_resize(bb(0, 10.0, 20.0, 50.0, 22.0), ResizeHandle::E, (20.0, 0.0), 640.0, 480.0),
-            bb(0, 10.0, 20.0, 70.0, 22.0)
+            apply_box_resize(bb(0, 10., 20., 50., 22.), ResizeHandle::E, (20., 0.), 640., 480.),
+            bb(0, 10., 20., 70., 22.)
         );
 
         let rect = Bounds::new(point(px(0.), px(0.)), size(px(640.), px(480.)));
-        let small = bb(0, 50., 50., 62., 62.);
-        let at = |x, y| hit_resize_handle(small, rect, (640., 480.), point(px(x), px(y)), 8.);
-        assert_eq!(at(56., 56.), None);
-        assert_eq!(at(54., 58.), None);
-        assert_eq!(at(63., 56.), Some(ResizeHandle::E));
-        let hb = bb(0, 100.0, 100.0, 300.0, 200.0);
-        for (p, want) in [
-            ((101., 99.), Some(ResizeHandle::Nw)),
-            ((200., 201.), Some(ResizeHandle::S)),
-            ((302., 150.), Some(ResizeHandle::E)),
-            ((200., 150.), None),
+        let (small, hb) = (bb(0, 50., 50., 62., 62.), bb(0, 100., 100., 300., 200.));
+        for (bx, p, want) in [
+            (small, (56., 56.), None),
+            (small, (54., 58.), None),
+            (small, (63., 56.), Some(ResizeHandle::E)),
+            (hb, (101., 99.), Some(ResizeHandle::Nw)),
+            (hb, (200., 201.), Some(ResizeHandle::S)),
+            (hb, (302., 150.), Some(ResizeHandle::E)),
+            (hb, (200., 150.), None),
         ] {
-            assert_eq!(hit_resize_handle(hb, rect, (640., 480.), point(px(p.0), px(p.1)), 8.0), want);
+            assert_eq!(hit_resize_handle(bx, rect, (640., 480.), point(px(p.0), px(p.1)), 8.0), want);
         }
     }
 
     #[test]
     fn editor_draw_transform_undo_redo_conflict_and_history_cap() {
-        let mut ed = LabelEditor::default();
-        let b0 = bb(0, 10.0, 20.0, 110.0, 120.0);
+        let (mut ed, b0) = (LabelEditor::default(), bb(0, 10., 20., 110., 120.));
         ed.sync_image("lb_1", &sample_image("li_1", vec![b0]), 3, false);
         assert!(!ed.is_dirty() && !ed.can_undo() && !ed.can_redo());
 
-        ed.begin_draw((50.0, 50.0), (100.0, 100.0), 1);
-        ed.update_draw((51.0, 51.0), (101.0, 101.0));
-        assert!(ed.preview_box(640.0, 480.0).is_none() && ed.finish_draw(640.0, 480.0).is_none());
-        assert!(!ed.is_dirty());
+        ed.begin_draw((50., 50.), (100., 100.), 1);
+        ed.update_draw((51., 51.), (101., 101.));
+        assert!(
+            ed.preview_box(640., 480.).is_none() && ed.finish_draw(640., 480.).is_none() && !ed.is_dirty()
+        );
 
-        ed.begin_draw((200.0, 100.0), (200.0, 100.0), 2);
-        ed.update_draw((320.0, 240.0), (260.0, 170.0));
-        assert_eq!(ed.preview_box(640.0, 480.0), Some(bb(2, 200.0, 100.0, 320.0, 240.0)));
-        assert_eq!(ed.finish_draw(640.0, 480.0), Some(1));
+        ed.begin_draw((200., 100.), (200., 100.), 2);
+        ed.update_draw((320., 240.), (260., 170.));
+        assert_eq!(
+            (ed.preview_box(640., 480.), ed.finish_draw(640., 480.)),
+            (Some(bb(2, 200., 100., 320., 240.)), Some(1))
+        );
         assert!(ed.is_dirty() && ed.draft.len() == 2);
-
         assert!(ed.reclassify_box(1, 1) && ed.draft[1].class == 1 && !ed.reclassify_box(1, 1));
         assert!(ed.delete_box(0) && ed.draft.len() == 1 && ed.draft[0].class == 1);
         assert!(ed.undo() && ed.draft.len() == 2 && ed.draft[1].class == 1);
         assert!(ed.undo() && ed.draft[1].class == 2);
         assert!(ed.undo() && ed.draft.len() == 1 && !ed.is_dirty() && !ed.can_undo() && ed.can_redo());
         assert!(ed.redo() && ed.draft.len() == 2 && ed.is_dirty() && ed.redo() && ed.draft[1].class == 1);
-        assert!(ed.discard() && !ed.is_dirty() && ed.draft.len() == 1);
-        assert!(ed.undo() && ed.is_dirty() && ed.draft.len() == 2);
+        assert!(ed.discard() && !ed.is_dirty() && ed.draft.len() == 1 && ed.undo() && ed.is_dirty());
         let saved = ed.draft.clone();
         ed.commit_saved(saved);
         assert!(!ed.is_dirty() && ed.can_undo());
 
-        let b_remote = bb(2, 30.0, 30.0, 150.0, 150.0);
+        let b_remote = bb(2, 30., 30., 150., 150.);
         ed.sync_image("lb_1", &sample_image("li_1", vec![b_remote]), 3, false);
-        assert_eq!(ed.draft, vec![b_remote]);
-        assert!(!ed.changed_elsewhere);
-        ed.add_box(bb(1, 200.0, 200.0, 300.0, 300.0));
-        assert!(ed.is_dirty());
+        assert!(ed.draft == vec![b_remote] && !ed.changed_elsewhere);
+        ed.add_box(bb(1, 200., 200., 300., 300.));
         let remote_v2 = vec![b0, b_remote];
         ed.sync_image("lb_1", &sample_image("li_1", remote_v2.clone()), 3, false);
         assert!(
@@ -855,37 +816,38 @@ mod tests {
         );
         assert_eq!(ed.base_revision(), label_box_revision(&remote_v2));
 
-        let m0 = bb(0, 40.0, 50.0, 140.0, 130.0);
+        let (m0, prev) = (bb(0, 40., 50., 140., 130.), bb(0, 70., 70., 170., 150.));
         ed.sync_image("lb_1", &sample_image("li_move", vec![m0]), 4, false);
-        assert!(ed.begin_transform(0, (80.0, 80.0), (80.0, 80.0), TransformKind::Move));
-        ed.update_transform((110.0, 100.0), (110.0, 100.0));
-        let prev = bb(0, 70.0, 70.0, 170.0, 150.0);
+        assert!(ed.begin_transform(0, (80., 80.), (80., 80.), TransformKind::Move));
+        ed.update_transform((110., 100.), (110., 100.));
         assert_eq!(
-            (ed.preview_transform(640.0, 480.0), ed.finish_transform(640.0, 480.0)),
+            (ed.preview_transform(640., 480.), ed.finish_transform(640., 480.)),
             (Some((0, prev)), Some(0))
         );
         assert!(ed.draft[0] == prev && ed.is_dirty() && ed.undo.len() == 1);
 
-        assert!(ed.begin_transform(
-            0,
-            (170.0, 150.0),
-            (170.0, 150.0),
-            TransformKind::Resize(ResizeHandle::Se)
-        ));
-        ed.update_transform((220.0, 210.0), (220.0, 210.0));
+        assert!(ed.begin_transform(0, (170., 150.), (170., 150.), TransformKind::Resize(ResizeHandle::Se)));
+        ed.update_transform((220., 210.), (220., 210.));
         assert_eq!(
-            (ed.finish_transform(640.0, 480.0), ed.draft[0], ed.undo.len()),
-            (Some(0), bb(0, 70.0, 70.0, 220.0, 210.0), 2)
+            (ed.finish_transform(640., 480.), ed.draft[0], ed.undo.len()),
+            (Some(0), bb(0, 70., 70., 220., 210.), 2)
         );
-        assert!(ed.begin_transform(0, (70.0, 70.0), (70.0, 70.0), TransformKind::Resize(ResizeHandle::Nw)));
-        ed.update_transform((10.0, 10.0), (10.0, 10.0));
-        assert!(ed.cancel_transform() && ed.draft[0].x1 == 70.0 && ed.undo.len() == 2);
-        assert!(ed.undo() && ed.draft[0] == prev && ed.undo() && ed.draft[0] == m0 && !ed.is_dirty());
-        assert!(ed.redo() && ed.draft[0] == prev);
+        assert!(ed.begin_transform(0, (70., 70.), (70., 70.), TransformKind::Resize(ResizeHandle::Nw)));
+        ed.update_transform((10., 10.), (10., 10.));
+        assert!(ed.cancel_transform() && ed.draft[0].x1 == 70. && ed.undo.len() == 2);
+        assert!(
+            ed.undo()
+                && ed.draft[0] == prev
+                && ed.undo()
+                && ed.draft[0] == m0
+                && !ed.is_dirty()
+                && ed.redo()
+                && ed.draft[0] == prev
+        );
 
         for step in 1..=(MAX_HISTORY + 25) {
             let x1 = (step % 200) as f32;
-            assert!(ed.update_box(0, bb(0, x1, 50.0, x1 + 80.0, 130.0)));
+            assert!(ed.update_box(0, bb(0, x1, 50., x1 + 80., 130.)));
         }
         assert_eq!(ed.undo.len(), MAX_HISTORY);
         ed.sync_image("lb_1", &sample_image("li_2", vec![m0]), 4, false);

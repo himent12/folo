@@ -27,14 +27,10 @@ pub fn nice_step(range: f32, n: usize) -> f32 {
     [1.0, 2.0, 2.5, 5.0].into_iter().find(|&c| raw / mag <= c).unwrap_or(10.0) * mag
 }
 
-pub fn ticks(lo: f32, hi: f32, n: usize) -> Vec<f32> {
-    if !lo.is_finite() || !hi.is_finite() || hi < lo {
-        return Vec::new();
-    }
-    let step = nice_step(hi - lo, n);
-    let (mut v, mut out) = ((lo / step).ceil() * step, Vec::new());
-    while v <= hi + step * 1e-3 && out.len() < 20 {
-        out.push(if v.abs() < step * 1e-6 { 0.0 } else { v });
+fn step_range(start: f32, limit: f32, step: f32, cap: usize, clamp_zero: bool) -> Vec<f32> {
+    let (mut v, mut out) = (start, Vec::new());
+    while v <= limit && out.len() < cap {
+        out.push(if clamp_zero && v.abs() < step * 1e-6 { 0.0 } else { v });
         let next = v + step;
         if next <= v {
             break;
@@ -42,6 +38,14 @@ pub fn ticks(lo: f32, hi: f32, n: usize) -> Vec<f32> {
         v = next;
     }
     out
+}
+
+pub fn ticks(lo: f32, hi: f32, n: usize) -> Vec<f32> {
+    if !lo.is_finite() || !hi.is_finite() || hi < lo {
+        return Vec::new();
+    }
+    let step = nice_step(hi - lo, n);
+    step_range((lo / step).ceil() * step, hi + step * 1e-3, step, 20, true)
 }
 
 pub fn even_ticks(lo: f32, hi: f32, max_n: usize) -> Vec<f32> {
@@ -103,15 +107,8 @@ pub fn int_ticks(lo: f32, hi: f32, max_n: usize) -> Vec<f32> {
         return vec![lo, hi];
     }
     let step = find_step(2, &[1., 2., 5.], &|s| range / s <= max_n as f32).unwrap_or(step);
-    let (mut out, cap, mut v) = (Vec::new(), max_n.saturating_add(4).max(20), (lo / step).ceil() * step);
-    while v < hi - 1e-3 && out.len() < cap {
-        out.push(v);
-        let next = v + step;
-        if next <= v {
-            break;
-        }
-        v = next;
-    }
+    let mut out =
+        step_range((lo / step).ceil() * step, hi - 1e-3, step, max_n.saturating_add(4).max(20), false);
     if out.last().is_some_and(|&last| hi - last < step * 0.6) && out.len() > 1 {
         out.pop();
     }
@@ -279,51 +276,50 @@ mod tests {
 
     #[test]
     fn ticks_powers_and_non_finite_edges() {
-        assert_eq!((nice_step(1.0, 4), nice_step(100.0, 5), nice_step(7.0, 4)), (0.25, 20.0, 2.0));
-        assert_eq!(ticks(0.0, 1.0, 4), [0.0, 0.25, 0.5, 0.75, 1.0]);
-        for (v, s, want) in [(0.5, 0.25, "0.50"), (2.0, 1.0, "2"), (0.004, 0.002, "0.004"), (1.5, 0.5, "1.5")]
-        {
+        assert_eq!((nice_step(1., 4), nice_step(100., 5), nice_step(7., 4)), (0.25, 20., 2.));
+        assert_eq!(ticks(0., 1., 4), [0., 0.25, 0.5, 0.75, 1.]);
+        for (v, s, want) in [(0.5, 0.25, "0.50"), (2., 1., "2"), (0.004, 0.002, "0.004"), (1.5, 0.5, "1.5")] {
             assert_eq!(format_step(v, s), want);
         }
-        assert_eq!(even_ticks(0.0, 120.0, 8), [0.0, 20.0, 40.0, 60.0, 80.0, 100.0, 120.0]);
-        assert_eq!(even_ticks(0.0, 100.0, 5), [0.0, 20.0, 40.0, 60.0, 80.0, 100.0]);
-        assert_eq!(even_ticks(0.0, 5.0, 8), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
-        assert_eq!(even_ticks(0.0, 1.0, 5), [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]);
+        assert_eq!(even_ticks(0., 120., 8), [0., 20., 40., 60., 80., 100., 120.]);
+        assert_eq!(even_ticks(0., 100., 5), [0., 20., 40., 60., 80., 100.]);
+        assert_eq!(even_ticks(0., 5., 8), [0., 1., 2., 3., 4., 5.]);
+        assert_eq!(even_ticks(0., 1., 5), [0., 0.2, 0.4, 0.6, 0.8, 1.]);
         for (hi, n, want) in [
-            (3.0, 3, vec![0.0, 1.0, 2.0, 3.0]),
-            (120.0, 8, vec![0.0, 20.0, 40.0, 60.0, 80.0, 100.0, 120.0]),
-            (7.0, 3, vec![0.0, 7.0]),
-            (120.0, 3, vec![0.0, 40.0, 80.0, 120.0]),
-            (100.0, 3, vec![0.0, 50.0, 100.0]),
-            (103.0, 6, vec![0.0, 20.0, 40.0, 60.0, 80.0, 103.0]),
+            (3., 3, &[0., 1., 2., 3.][..]),
+            (120., 8, &[0., 20., 40., 60., 80., 100., 120.]),
+            (7., 3, &[0., 7.]),
+            (120., 3, &[0., 40., 80., 120.]),
+            (100., 3, &[0., 50., 100.]),
+            (103., 6, &[0., 20., 40., 60., 80., 103.]),
         ] {
-            assert_eq!(int_ticks(0.0, hi, n), want);
+            assert_eq!(int_ticks(0., hi, n), want);
         }
-        assert!(int_ticks(0.0, 5.0, 2).iter().all(|v| v.fract() == 0.0));
+        assert!(int_ticks(0., 5., 2).iter().all(|v| v.fract() == 0.));
         assert_eq!(pow2_ticks(0.4, 9., 8), [0.5, 1., 2., 4., 8.]);
         assert_eq!(pow2_ticks(1., 1.5, 8), [1.]);
         assert_eq!(pow2_ticks(0.001, 10., 4), [2f32.powi(-9), 2f32.powi(-5), 0.5, 8.]);
         assert_eq!((pow2_stride(0.25, 8., 3), pow2_ticks(0.25, 8., 3)), (2, vec![0.5, 2., 8.]));
         assert_eq!(pow2_ticks(0.001, 2., 4), [2f32.powi(-8), 2f32.powi(-5), 0.25, 2.]);
 
-        assert!(ticks(f32::NAN, 1.0, 4).is_empty() && ticks(0.0, f32::INFINITY, 4).is_empty());
-        assert!(even_ticks(0.0, 10.0, 0).iter().all(|v| v.is_finite()));
-        assert!(int_ticks(f32::NAN, 10.0, 4).is_empty() && int_ticks(0.0, f32::INFINITY, 4).is_empty());
-        let (big, huge) = (int_ticks(0.0, 1e12, 5), int_ticks(0.0, 1e25, 5));
+        assert!(ticks(f32::NAN, 1., 4).is_empty() && ticks(0., f32::INFINITY, 4).is_empty());
+        assert!(even_ticks(0., 10., 0).iter().all(|v| v.is_finite()));
+        assert!(int_ticks(f32::NAN, 10., 4).is_empty() && int_ticks(0., f32::INFINITY, 4).is_empty());
+        let (big, huge, max_log) =
+            (int_ticks(0., 1e12, 5), int_ticks(0., 1e25, 5), pow2_ticks(0.1, f32::MAX, 4));
         assert!(!big.is_empty() && big.len() <= 10 && big.last() == Some(&1e12));
         assert!(!huge.is_empty() && huge.len() <= 25 && huge.iter().all(|v| v.is_finite()));
-        assert!(pow2_ticks(f32::NAN, 10.0, 4).is_empty() && pow2_ticks(0.1, f32::INFINITY, 4).is_empty());
-        let max_log = pow2_ticks(0.1, f32::MAX, 4);
+        assert!(pow2_ticks(f32::NAN, 10., 4).is_empty() && pow2_ticks(0.1, f32::INFINITY, 4).is_empty());
         assert!(!max_log.is_empty() && max_log.len() <= 6 && max_log.iter().all(|v| v.is_finite()));
-        assert_eq!((format_step(f32::NAN, 1.0), format_step(1.5, f32::NAN)), ("–".into(), "1.5".into()));
+        assert_eq!((format_step(f32::NAN, 1.), format_step(1.5, f32::NAN)), ("–".into(), "1.5".into()));
         assert_eq!((format_tick(f32::INFINITY), in_pow(f64::NAN, -3)), ("–".into(), "–".into()));
 
+        let f = unit_domain(3.9e-5, 200.);
         assert_eq!(superscript(-3), "⁻³");
         assert_eq!(
             (axis_pow(0., 0.012, 3), axis_pow(0., 0.0015, 3), axis_pow(0., 1., 4)),
             (Some(-2), Some(-3), None)
         );
-        let f = unit_domain(3.9e-5, 200.);
         assert_eq!(axis_pow(f.domain.0, f.domain.1, 4), Some(-5));
         assert_eq!(label_pow(true, false, false, f.domain.0, f.domain.1, 4), None);
         assert_eq!(label_pow(false, false, false, 0., 0.0015, 3), Some(-3));
@@ -338,42 +334,37 @@ mod tests {
 
     #[test]
     fn unit_domain_fits_thins_zooms_and_stays_stable() {
-        for (m, h, want) in
-            [(0.494, 290., 0.52), (0.606, 360., 0.64), (0.803, 122., 0.86), (0.081, 170., 0.086)]
-        {
-            assert!(close(unit_domain(m, h).domain.1, want));
+        for (m, h, top, ticks) in [
+            (0.494, 290., 0.52, &[0., 0.25, 0.5][..]),
+            (0.606, 360., 0.64, &[0., 0.2, 0.4, 0.6]),
+            (0.803, 290., 0.86, &[0., 0.2, 0.4, 0.6, 0.8]),
+            (0.081, 170., 0.086, &[0., 0.02, 0.04, 0.06, 0.08]),
+            (0.803, 122., 0.86, &[0., 0.4, 0.8]),
+        ] {
+            let f = unit_domain(m, h);
+            assert!(close(f.domain.1, top) && f.ticks == ticks, "{m} @ {h}");
         }
-        for max in [0.004, 0.0099, 0.01, 0.037, 0.081, 0.1, 0.12, 0.27, 0.45, 0.5, 0.63, 0.71, 0.88, 0.97] {
-            assert!(max / unit_domain(max, 290.).domain.1 > 0.8, "{max}");
+        assert_eq!((unit_domain(0.803, 290.).decimals, unit_top(0.99)), (1, 1.));
+        for (m, want) in [(3.7e-7, 4e-7), (3.3e-6, 3.6e-6), (6.8e-5, 7.2e-5)] {
+            assert!(((unit_top(m) - want) / want).abs() < 1e-5, "{m}");
         }
-        assert_eq!(unit_top(0.99), 1.);
-        let near = |a: f32, b: f32| ((a - b) / b).abs() < 1e-5;
-        for (m, want) in [(0.000_000_37, 0.000_000_4), (0.000_003_3, 0.000_003_6), (0.000_068, 0.000_072)] {
-            assert!(near(unit_top(m), want), "{m} -> {}", unit_top(m));
-        }
-        assert!(close(unit_top(0.494), 0.52) && unit_domain(0.000_000_009_4, 290.).decimals == 8);
-        assert_eq!(unit_domain(0.494, 290.).ticks, vec![0., 0.25, 0.5]);
-        assert_eq!(unit_domain(0.606, 360.).ticks, vec![0., 0.2, 0.4, 0.6]);
-        let f = unit_domain(0.803, 290.);
-        assert_eq!((f.ticks, f.decimals), (vec![0., 0.2, 0.4, 0.6, 0.8], 1));
-        assert_eq!(unit_domain(0.081, 170.).ticks, vec![0., 0.02, 0.04, 0.06, 0.08]);
-        assert_eq!(unit_domain(0.803, 122.).ticks, vec![0., 0.4, 0.8]);
+        assert!(close(unit_top(0.494), 0.52) && unit_domain(9.4e-9, 290.).decimals == 8);
         for max in
-            [0.004, 0.0099, 0.01, 0.037, 0.081, 0.12, 0.27, 0.45, 0.5, 0.63, 0.71, 0.803, 0.88, 0.97, 1.]
+            [0.004, 0.0099, 0.01, 0.037, 0.081, 0.1, 0.12, 0.27, 0.45, 0.5, 0.63, 0.71, 0.803, 0.88, 0.97, 1.]
         {
             let wide = unit_domain(max, 360.);
-            assert!((MIN_TICKS..=MAX_TICKS).contains(&wide.ticks.len()), "{max}: {:?}", wide.ticks);
             let top = *wide.ticks.last().unwrap();
-            assert!(top / wide.domain.1 >= 0.7 && top <= wide.domain.1 + 1e-6, "{max}");
+            assert!(max / wide.domain.1 > 0.8 && (MIN_TICKS..=MAX_TICKS).contains(&wide.ticks.len()));
+            assert!(top / wide.domain.1 >= 0.7 && top <= wide.domain.1 + 1e-6);
             let step = wide.ticks[1];
             for h in [60., 96., 110., 122., 138., 170., 210., 290.] {
                 let f = unit_domain(max, h);
-                assert_eq!((f.domain, f.decimals), (wide.domain, wide.decimals), "{max} @ {h}");
-                assert!(f.ticks.iter().all(|t| wide.ticks.contains(t)) && f.ticks.len() >= 2, "{max} @ {h}");
+                assert_eq!((f.domain, f.decimals), (wide.domain, wide.decimals));
+                assert!(f.ticks.iter().all(|t| wide.ticks.contains(t)) && f.ticks.len() >= 2);
                 let gap = f.ticks[1] - f.ticks[0];
-                assert!(((gap / step).round() * step - gap).abs() < 1e-5, "{max} @ {h}");
+                assert!(((gap / step).round() * step - gap).abs() < 1e-5);
                 if h * 2. * step / wide.domain.1 >= 32. {
-                    assert!(h * gap / wide.domain.1 >= 32. - 1e-3, "{max} @ {h} gap");
+                    assert!(h * gap / wide.domain.1 >= 32. - 1e-3);
                 }
             }
         }
@@ -391,9 +382,7 @@ mod tests {
                 unit_domain(best, 290.).domain.1
             })
             .collect();
-        let want = [0.34, 0.46, 0.52, 0.52, 0.54, 0.58, 0.6];
-        assert_eq!(seen.len(), want.len());
-        assert!(seen.iter().zip(want).all(|(a, b)| close(*a, b)), "{seen:?}");
+        assert!(seen.iter().zip([0.34, 0.46, 0.52, 0.52, 0.54, 0.58, 0.6]).all(|(a, b)| close(*a, b)));
         for (s, d) in [(0.25, 2), (0.2, 1), (5., 0), (0.0025, 4), (2e-7, 7)] {
             assert_eq!(step_decimals(s), d);
         }

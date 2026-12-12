@@ -83,10 +83,7 @@ pub fn parse_value(v: &Value) -> Result<CustomTheme, String> {
         Some("light") => Mode::Light,
         _ => return Err("mode: must be \"dark\" or \"light\"".into()),
     };
-    let base_id = match root.get("base") {
-        None => Some(mode.default_theme()),
-        Some(v) => v.as_str(),
-    };
+    let base_id = root.get("base").map_or(Some(mode.default_theme()), Value::as_str);
     let builtin =
         base_id.and_then(|base| THEMES.iter().find(|b| b.id == base)).ok_or("base: not a built-in theme")?;
     if builtin.mode != mode {
@@ -121,22 +118,31 @@ fn within(table: &[(u32, u32)], c: char) -> bool {
 
 fn name_problem(name: &str) -> Option<&'static str> {
     use super::name_chars::{FORMAT, MARKS};
-    let hidden = |c: char| {
+    if name.chars().any(|c| {
         c.is_control()
             || matches!(c, '\u{2028}' | '\u{2029}')
             || (within(&FORMAT, c) && !matches!(c, '\u{200C}' | '\u{200D}'))
-    };
-    if name.chars().any(hidden) {
+    }) {
         return Some("name: must not hold control or invisible characters");
     }
-    let blank = |c: char| {
-        within(&MARKS, c)
-            || c.is_whitespace()
-            || within(&FORMAT, c)
-            || matches!(c, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}')
-            || matches!(c, '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}' | '\u{2800}')
-    };
-    name.chars().all(blank).then_some("name: must have a visible character")
+    name.chars()
+        .all(|c| {
+            within(&MARKS, c)
+                || c.is_whitespace()
+                || within(&FORMAT, c)
+                || matches!(
+                    c,
+                    '\u{E000}'..='\u{F8FF}'
+                        | '\u{F0000}'..='\u{FFFFD}'
+                        | '\u{100000}'..='\u{10FFFD}'
+                        | '\u{115F}'
+                        | '\u{1160}'
+                        | '\u{3164}'
+                        | '\u{FFA0}'
+                        | '\u{2800}'
+                )
+        })
+        .then_some("name: must have a visible character")
 }
 
 fn merge(group: &Map<String, Value>, prefix: &str, colors: &mut Colors) -> Result<(), String> {
@@ -150,7 +156,9 @@ fn merge(group: &Map<String, Value>, prefix: &str, colors: &mut Colors) -> Resul
             return Err(format!("{at}: not a colour token"));
         }
         match TOKENS.iter().find(|(p, _)| *p == path).map(|(_, kind)| *kind) {
-            Some(TokenKind::Color) => colors.set(&path, colour(v).ok_or_else(|| not_colour(&at))?),
+            Some(TokenKind::Color) => {
+                colors.set(&path, colour(v).ok_or_else(|| not_colour(&at))?);
+            }
             Some(TokenKind::Colors(n)) => {
                 let items = v
                     .as_array()
@@ -160,14 +168,13 @@ fn merge(group: &Map<String, Value>, prefix: &str, colors: &mut Colors) -> Resul
                     let c = colour(item).ok_or_else(|| not_colour(&format!("{at}.{i}")))?;
                     colors.set(&format!("{path}.{i}"), c);
                 }
-                true
             }
             Some(TokenKind::Number) => {
                 let n = v
                     .as_f64()
                     .filter(|n| (0.0..=1.0).contains(n))
                     .ok_or_else(|| format!("{at}: must be a number from 0 to 1"))?;
-                colors.set_number(&path, n as f32)
+                colors.set_number(&path, n as f32);
             }
             None if TOKENS
                 .iter()
@@ -176,10 +183,9 @@ fn merge(group: &Map<String, Value>, prefix: &str, colors: &mut Colors) -> Resul
                 let inner =
                     v.as_object().ok_or_else(|| format!("{at}: must be an object of colour tokens"))?;
                 merge(inner, &path, colors)?;
-                true
             }
             None => return Err(format!("{at}: not a colour token")),
-        };
+        }
     }
     Ok(())
 }
@@ -191,15 +197,11 @@ fn not_colour(at: &str) -> String {
 /// Parse `#RRGGBB` or `#RRGGBBAA` (either case).
 fn colour(v: &Value) -> Option<folo_ui::Hsla> {
     let hex = v.as_str()?.strip_prefix('#')?;
-    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let n = u32::from_str_radix(hex, 16).ok()?;
-    match hex.len() {
-        6 => Some(rgba32(n << 8 | 0xFF)),
-        8 => Some(rgba32(n)),
-        _ => None,
-    }
+    Some(rgba32(if hex.len() == 6 { n << 8 | 0xFF } else { n }))
 }
 
 #[cfg(test)]
@@ -207,14 +209,12 @@ mod tests {
     use super::*;
 
     const NIGHT: &str = r##"{
-        "$comment": "A test theme.",
-        "folo_theme": 1, "id": "night-shift", "name": "  Night shift ", "mode": "dark",
-        "base": "midnight", "description": "Optional, one line.",
+        "$comment": "A test theme.", "folo_theme": 1, "id": "night-shift", "name": "  Night shift ",
+        "mode": "dark", "base": "midnight", "description": "Optional, one line.",
         "color": {
             "$comment": "ignored",
             "bg": { "app": "#0B0D12", "panel": "#11141bcc" },
-            "text": { "secondary": "#A3AAB6" },
-            "focus": "#FFFFFF",
+            "text": { "secondary": "#A3AAB6" }, "focus": "#FFFFFF",
             "chart": {
                 "series": ["#5CC8FF", "#F2C14E", "#E879F9", "#2DD4BF", "#A78BFA", "#FB923C"],
                 "area_opacity": 0.2
@@ -233,42 +233,44 @@ mod tests {
     }
 
     #[test]
-    fn valid_files_defaults_comments_and_every_token_path() {
+    fn valid_files_tokens_name_tables_and_json_limits() {
         let t = parse(NIGHT).unwrap();
+        let base = Theme::builtin("midnight").unwrap().c;
         assert_eq!(
             (t.id.as_str(), t.name.as_str(), t.mode, t.base.as_str(), t.description.as_str()),
             ("night-shift", "Night shift", Mode::Dark, "midnight", "Optional, one line.")
         );
-        let base = Theme::builtin("midnight").unwrap().c;
         assert_eq!(
             (
                 t.colors.bg_app,
                 t.colors.bg_panel,
                 t.colors.text_secondary,
                 t.colors.focus,
-                t.colors.chart_series[5]
+                t.colors.chart_series[5],
+                t.colors.chart_area_opacity,
+                t.colors.bg_raised,
+                t.colors.chart_fill,
             ),
             (
                 rgba32(0x0B0D12FF),
                 rgba32(0x11141BCC),
                 rgba32(0xA3AAB6FF),
                 rgba32(0xFFFFFFFF),
-                rgba32(0xFB923CFF)
+                rgba32(0xFB923CFF),
+                0.2,
+                base.bg_raised,
+                base.chart_fill,
             )
         );
-        assert_eq!(
-            (t.colors.chart_area_opacity, t.colors.bg_raised, t.colors.chart_fill),
-            (0.2, base.bg_raised, base.chart_fill)
-        );
-
         let plain = parse(r#"{"folo_theme": 1, "id": "plain", "name": "Plain", "mode": "light"}"#).unwrap();
         assert_eq!((plain.base.as_str(), plain.colors), ("light", Theme::new(Mode::Light).c));
-
         let commented = parse(r##"{"$schema": 3, "folo_theme": 1, "id": "c", "name": "C", "mode": "dark", "color": {"$x": 1, "bg": {"$y": [], "app": "#010203"}}}"##).unwrap();
         assert_eq!(commented.colors.bg_app, rgba32(0x010203FF));
-
-        assert_eq!(parse("{").unwrap_err(), "(file): not valid JSON (line 1, column 1)");
-        assert_eq!(parse("[1]").unwrap_err(), "(file): must be a JSON object");
+        for (raw, err) in
+            [("{", "(file): not valid JSON (line 1, column 1)"), ("[1]", "(file): must be a JSON object")]
+        {
+            assert_eq!(parse(raw).unwrap_err(), err);
+        }
 
         let mut c = Theme::new(Mode::Dark).c;
         for (path, kind) in TOKENS {
@@ -286,6 +288,63 @@ mod tests {
         assert!(
             !c.set("bg.nope", rgba32(0)) && !c.set_number("bg.app", 0.5) && c.bg_app == rgba32(0x123456FF)
         );
+
+        use super::super::name_chars::{FORMAT, MARKS};
+        for table in [&MARKS[..], &FORMAT[..]] {
+            assert!(table.iter().all(|&(lo, hi)| lo <= hi) && table.windows(2).all(|w| w[0].1 < w[1].0));
+        }
+        let hidden = Some("name: must not hold control or invisible characters");
+        for (s, want) in [
+            ("\u{0300}\u{036F}\u{1E94A}\u{E01EF}", Some("name: must have a visible character")),
+            ("\u{00AD}", hidden),
+            ("A\u{E007F}", hidden),
+            ("\u{02FF}", None),
+            ("\u{0370}", None),
+            ("\u{00AC}", None),
+            ("\u{00AE}", None),
+            ("A\u{E0080}", None),
+            ("Night shift", None),
+        ] {
+            assert_eq!(name_problem(s), want, "{s:?}");
+        }
+
+        let head = r#"{"folo_theme": 1, "id": "x", "name": "X", "mode": "dark", "#;
+        let nested = |n: usize| format!(r#"{head}"$c": {}{}}}"#, "[".repeat(n), "]".repeat(n));
+        let deepest = (1..400).take_while(|&n| parse(&nested(n)).is_ok()).last().unwrap() + 1;
+        assert_eq!(deepest, 127);
+        assert!(parse(&nested(127)).unwrap_err().starts_with("(file): not valid JSON ("));
+        for n in ["1e400", "-1e400", "1E309", &format!("1{}", "0".repeat(400)), "1.7976931348623159e308"] {
+            assert!(
+                parse(&format!(r#"{head}"$c": {n}}}"#)).unwrap_err().starts_with("(file): not valid JSON ("),
+                "{n}"
+            );
+        }
+        for n in
+            ["1e-400", "0e999", "1.7976931348623157e308", "1.7976931348623158e308", "17976931348623158e292"]
+        {
+            assert!(parse(&format!(r#"{head}"$c": {n}}}"#)).is_ok(), "{n}");
+        }
+        for n in [
+            "0.99999999999999994",
+            "0.99999999999999997",
+            "1.00000000000000011",
+            "1.0000000000000001110223",
+            "0.1",
+            "1.7976931348623158e308",
+        ] {
+            assert_eq!(serde_json::from_str::<Value>(n).unwrap().as_f64(), Some(n.parse().unwrap()), "{n}");
+        }
+        assert!(
+            parse(r#"{"name": "\uD800", "folo_theme": 1, "id": "demo", "name": "Demo", "mode": "dark"}"#)
+                .unwrap_err()
+                .starts_with("(file): not valid JSON (")
+        );
+        assert_eq!(
+            parse(r#"{"folo_theme": 1, "id": "x", "name": "First", "name": "Second", "mode": "dark"}"#)
+                .unwrap()
+                .name,
+            "Second"
+        );
     }
 
     #[test]
@@ -294,6 +353,8 @@ mod tests {
         let cases: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let (invalid, valid) = (cases["invalid"].as_array().unwrap(), cases["valid"].as_array().unwrap());
         assert!(invalid.len() >= 40 && valid.len() >= 5, "the cases file lost its cases");
+        assert!(invalid.iter().chain(valid).filter(|c| c.get("text").is_some()).count() >= 8);
+        assert!(invalid.iter().chain(valid).filter(|c| c.get("hex").is_some()).count() >= 10);
         let dir = folo_test_support::TestDir::new("desktop-theme-cases");
         let file = dir.path().join("case.json");
         let check = |case: &Value| match case_bytes(case) {
@@ -303,8 +364,6 @@ mod tests {
             }
             None => parse_value(&case["theme"]),
         };
-        assert!(invalid.iter().chain(valid).filter(|c| c.get("text").is_some()).count() >= 8);
-        assert!(invalid.iter().chain(valid).filter(|c| c.get("hex").is_some()).count() >= 10);
         const NOT_JSON: &str = "(file): not valid JSON";
         for case in invalid {
             let (what, want) = (case["what"].as_str().unwrap(), case["error"].as_str().unwrap());
@@ -333,67 +392,5 @@ mod tests {
                 assert!(set && c == t.colors, "{what}: {token} != {want}");
             }
         }
-    }
-
-    #[test]
-    fn name_tables_and_serde_json_limits() {
-        use super::super::name_chars::{FORMAT, MARKS};
-        for table in [&MARKS[..], &FORMAT[..]] {
-            assert!(table.iter().all(|&(lo, hi)| lo <= hi) && table.windows(2).all(|w| w[0].1 < w[1].0));
-        }
-        assert_eq!(
-            name_problem("\u{0300}\u{036F}\u{1E94A}\u{E01EF}"),
-            Some("name: must have a visible character")
-        );
-        let hidden = Some("name: must not hold control or invisible characters");
-        assert_eq!((name_problem("\u{00AD}"), name_problem("A\u{E007F}")), (hidden, hidden));
-        for visible in ["\u{02FF}", "\u{0370}", "\u{00AC}", "\u{00AE}", "A\u{E0080}", "Night shift"] {
-            assert_eq!(name_problem(visible), None, "{visible:?}");
-        }
-
-        let nested = |n: usize| {
-            format!(
-                r#"{{"folo_theme": 1, "id": "x", "name": "X", "mode": "dark", "$c": {}{}}}"#,
-                "[".repeat(n),
-                "]".repeat(n)
-            )
-        };
-        let deepest = (1..400).take_while(|&n| parse(&nested(n)).is_ok()).last().unwrap() + 1;
-        assert_eq!(deepest, 127);
-        assert!(parse(&nested(127)).unwrap_err().starts_with("(file): not valid JSON ("));
-        let head = r#"{"folo_theme": 1, "id": "x", "name": "X", "mode": "dark", "#;
-        for n in ["1e400", "-1e400", "1E309", &format!("1{}", "0".repeat(400)), "1.7976931348623159e308"] {
-            assert!(
-                parse(&format!(r#"{head}"$c": {n}}}"#)).unwrap_err().starts_with("(file): not valid JSON ("),
-                "{n}"
-            );
-        }
-        for n in
-            ["1e-400", "0e999", "1.7976931348623157e308", "1.7976931348623158e308", "17976931348623158e292"]
-        {
-            assert!(parse(&format!(r#"{head}"$c": {n}}}"#)).is_ok(), "{n}");
-        }
-        for n in [
-            "0.99999999999999994",
-            "0.99999999999999997",
-            "1.00000000000000011",
-            "1.0000000000000001110223",
-            "0.1",
-            "1.7976931348623158e308",
-        ] {
-            let v: Value = serde_json::from_str(n).unwrap();
-            assert_eq!(v.as_f64(), Some(n.parse::<f64>().unwrap()), "{n}");
-        }
-        assert!(
-            parse(r#"{"name": "\uD800", "folo_theme": 1, "id": "demo", "name": "Demo", "mode": "dark"}"#)
-                .unwrap_err()
-                .starts_with("(file): not valid JSON (")
-        );
-        assert_eq!(
-            parse(r#"{"folo_theme": 1, "id": "x", "name": "First", "name": "Second", "mode": "dark"}"#)
-                .unwrap()
-                .name,
-            "Second"
-        );
     }
 }

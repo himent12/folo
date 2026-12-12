@@ -26,9 +26,6 @@ impl LogHistory {
     fn consume_overlap(&mut self, l: &LogLine) -> bool {
         let key = (l.t.clone(), l.message.clone());
         let Some(count) = self.snapshot_overlap.get_mut(&key) else { return false };
-        if *count == 0 {
-            return false;
-        }
         *count -= 1;
         if *count == 0 {
             self.snapshot_overlap.remove(&key);
@@ -40,11 +37,24 @@ impl LogHistory {
     }
 
     fn trim_to_cap(&mut self) {
-        if self.lines.len() > LOG_BUFFER_CAP {
-            let cut = self.lines.len() - LOG_BUFFER_CAP;
+        if let Some(cut) = self.lines.len().checked_sub(LOG_BUFFER_CAP).filter(|&n| n > 0) {
             self.lines.drain(..cut);
             self.dropped = self.dropped.saturating_add(cut as u64);
         }
+    }
+
+    fn push_live(&mut self, l: LogLine) -> bool {
+        if let Some(cutoff) = &self.snapshot_cutoff {
+            if l.t.as_str() > cutoff.as_str() {
+                self.snapshot_cutoff = None;
+                self.snapshot_overlap.clear();
+            } else if self.consume_overlap(&l) {
+                return false;
+            }
+        }
+        self.lines.push(l);
+        self.trim_to_cap();
+        true
     }
 }
 
@@ -258,6 +268,30 @@ impl Store {
         }
     }
 
+    fn invalidate_samples(&mut self, run_id: &str, finished: bool) {
+        if !finished {
+            self.samples_refresh_error.remove(run_id);
+        }
+        match self.samples.get_mut(run_id) {
+            Some(s @ Load::Failed(_)) => {
+                *s = Load::Idle;
+                self.samples_stale.remove(run_id);
+                self.samples_refresh_error.remove(run_id);
+            }
+            Some(Load::Loading) => {
+                self.samples_stale.insert(run_id.to_string());
+            }
+            Some(Load::Ready(_))
+                if !finished
+                    || self.samples_refresh_error.remove(run_id).is_some()
+                    || self.samples_refreshing.contains(run_id) =>
+            {
+                self.samples_stale.insert(run_id.to_string());
+            }
+            _ => {}
+        }
+    }
+
     /// Apply one live SSE event to the run list, metric history, logs, and sample freshness state.
     pub fn apply(&mut self, run_id: &str, ev: RunEvent) {
         if self.is_history_loading(run_id)
@@ -277,9 +311,7 @@ impl Store {
         match ev {
             RunEvent::Step(s) => {
                 if let Some(r) = self.run_mut(run_id) {
-                    r.step = s.step;
-                    r.epoch = s.epoch.min(r.epochs);
-                    r.eta_s = Some(s.eta_s);
+                    (r.step, r.epoch, r.eta_s) = (s.step, s.epoch.min(r.epochs), Some(s.eta_s));
                 }
                 if let Some(Load::Ready(d)) = self.run_data.get_mut(run_id) {
                     d.push_step(s);
@@ -295,17 +327,7 @@ impl Store {
                 if let Some(Load::Ready(d)) = self.run_data.get_mut(run_id) {
                     d.push_epoch(e);
                 }
-                self.samples_refresh_error.remove(run_id);
-                match self.samples.get_mut(run_id) {
-                    Some(Load::Ready(_)) | Some(Load::Loading) => {
-                        self.samples_stale.insert(run_id.to_string());
-                    }
-                    Some(s @ Load::Failed(_)) => {
-                        *s = Load::Idle;
-                        self.samples_stale.remove(run_id);
-                    }
-                    _ => {}
-                }
+                self.invalidate_samples(run_id, false);
             }
             RunEvent::Queue(q) => {
                 if let Some(r) = self.run_mut(run_id) {
@@ -318,17 +340,9 @@ impl Store {
                 }
             }
             RunEvent::Log(l) => {
-                if let Some(Load::Ready(hist)) = self.logs.get_mut(run_id) {
-                    if let Some(cutoff) = &hist.snapshot_cutoff {
-                        if l.t.as_str() > cutoff.as_str() {
-                            hist.snapshot_cutoff = None;
-                            hist.snapshot_overlap.clear();
-                        } else if hist.consume_overlap(&l) {
-                            return;
-                        }
-                    }
-                    hist.lines.push(l);
-                    hist.trim_to_cap();
+                if let Some(Load::Ready(hist)) = self.logs.get_mut(run_id)
+                    && hist.push_live(l)
+                {
                     self.log_rev += 1;
                 }
             }
@@ -345,31 +359,14 @@ impl Store {
                         r.error_code = st.error_code;
                     }
                     if st.status.is_active() {
-                        r.error = None;
-                        r.error_code = None;
+                        (r.error, r.error_code) = (None, None);
                     } else {
                         r.eta_s = None;
                     }
                 }
                 if !st.status.is_active() {
                     self.resumed.remove(run_id);
-                    match self.samples.get_mut(run_id) {
-                        Some(s @ Load::Failed(_)) => {
-                            *s = Load::Idle;
-                            self.samples_stale.remove(run_id);
-                            self.samples_refresh_error.remove(run_id);
-                        }
-                        Some(Load::Loading) => {
-                            self.samples_stale.insert(run_id.to_string());
-                        }
-                        Some(Load::Ready(_))
-                            if self.samples_refresh_error.remove(run_id).is_some()
-                                || self.samples_refreshing.contains(run_id) =>
-                        {
-                            self.samples_stale.insert(run_id.to_string());
-                        }
-                        _ => {}
-                    }
+                    self.invalidate_samples(run_id, true);
                 }
             }
         }
@@ -412,16 +409,12 @@ mod tests {
         (api.clone(), Store::new(api))
     }
 
-    fn mk_loss() -> Loss {
-        Loss { box_: 1., cls: 1., dfl: 1., total: 3. }
-    }
-
     fn mk_step(step: u64, epoch: u32, spe: u64, epochs: u32) -> Step {
         Step {
             epoch,
             step,
             lr: 0.01,
-            loss: mk_loss(),
+            loss: Loss { box_: 1., cls: 1., dfl: 1., total: 3. },
             imgs_per_s: 1.,
             eta_s: 1.,
             steps_per_epoch: spe,
@@ -432,7 +425,7 @@ mod tests {
     fn mk_epoch(epoch: u32) -> Epoch {
         Epoch {
             epoch,
-            train_loss: mk_loss(),
+            train_loss: Loss { box_: 1., cls: 1., dfl: 1., total: 3. },
             val: ValMetrics {
                 map50: 0.5,
                 map50_95: 0.3,
@@ -460,8 +453,7 @@ mod tests {
         assert_eq!(store.run_data[id].ready().unwrap().derived().loss_max[3], expect_max);
         let before = store.run_data[id].ready().unwrap().derived().loss[3].len();
         let mut next = *m.steps.last().unwrap();
-        next.step += 1;
-        next.loss.total = expect_max + 10.0;
+        (next.step, next.loss.total) = (next.step + 1, expect_max + 10.0);
         store.apply(id, RunEvent::Step(next));
         assert_eq!(
             (
@@ -471,24 +463,21 @@ mod tests {
             ),
             (before + 1, expect_max + 10.0, 4201)
         );
-        let mut stale = m.steps[10];
-        stale.step = 5;
-        store.apply(id, RunEvent::Step(stale));
+        store.apply(id, RunEvent::Step(Step { step: 5, ..m.steps[10] }));
         assert_eq!(store.run_data[id].ready().unwrap().derived().loss[3].len(), before + 1);
         store.apply(id, RunEvent::Status(StatusEvent::new(RunStatus::Completed, None)));
         assert_eq!(store.run(id).unwrap().status, RunStatus::Completed);
 
         let mut cstore = Store::new(Arc::new(MockBackend::with_cloud_runs(4200, true)));
         cstore.runs = cstore.api.runs().into();
-        let cid = "run_c1d0";
-        let mut cloud = cstore.run(cid).and_then(|r| r.cloud.clone()).expect("a cloud run");
+        let mut cloud = cstore.run("run_c1d0").and_then(|r| r.cloud.clone()).unwrap();
         assert_eq!(cloud.phase, CloudPhase::Syncing);
-        cloud.phase = CloudPhase::Training;
-        cloud.progress = None;
-        cloud.cost_usd = Some(0.31);
-        cstore.apply(cid, RunEvent::Cloud(Box::new(cloud.clone())));
-        assert_eq!(cstore.run(cid).unwrap().cloud.as_ref(), Some(&cloud));
-        assert!(cstore.run("run_a19f").unwrap().cloud.is_none());
+        (cloud.phase, cloud.progress, cloud.cost_usd) = (CloudPhase::Training, None, Some(0.31));
+        cstore.apply("run_c1d0", RunEvent::Cloud(Box::new(cloud.clone())));
+        assert_eq!(
+            (cstore.run("run_c1d0").unwrap().cloud.as_ref(), cstore.run(id).unwrap().cloud.is_none()),
+            (Some(&cloud), true)
+        );
 
         let step = |n, loss, lr, ips| Step { loss, lr, imgs_per_s: ips, eta_s: 0.0, ..mk_step(n, 1, 10, 5) };
         let steps = vec![
@@ -519,45 +508,46 @@ mod tests {
         let d = store.run_data[id].ready().unwrap();
         assert_eq!((d.metrics.steps.last().map(|s| s.step), d.metrics.steps.len()), (Some(23), 21));
         assert!(!d.metrics.steps.iter().any(|s| s.step == 24));
-        store.run_data.insert(id.into(), Load::Loading);
-        store.install_run_data(id, Ok(RunData::new(stale_m(), 10)));
-        assert_eq!(store.run_data[id].ready().unwrap().metrics.steps.len(), 20);
-        store.apply(id, RunEvent::Status(StatusEvent::new(RunStatus::Completed, None)));
-        store.run_data.insert(id.into(), Load::Loading);
-        store.install_run_data(id, Ok(RunData::new(stale_m(), 10)));
-        assert_eq!(store.run_data[id].ready().unwrap().metrics.steps.len(), 24);
+        for (finish, want_len) in [(false, 20), (true, 24)] {
+            if finish {
+                store.apply(id, RunEvent::Status(StatusEvent::new(RunStatus::Completed, None)));
+            }
+            store.run_data.insert(id.into(), Load::Loading);
+            store.install_run_data(id, Ok(RunData::new(stale_m(), 10)));
+            assert_eq!(store.run_data[id].ready().unwrap().metrics.steps.len(), want_len);
+        }
 
         let mut runs = store.api.runs().unwrap();
         let rid = runs[0].id.clone();
         store.reset_for_resume(&rid);
-        runs[0].status = RunStatus::Stopped;
-        runs[0].steps_per_epoch = 0;
+        (runs[0].status, runs[0].steps_per_epoch) = (RunStatus::Stopped, 0);
         store.runs = Load::Ready(runs);
         store.sync_resumed();
         assert!(!store.resumed.contains(&rid));
 
-        store.install_run_data(
-            &rid,
-            Ok(RunData::new(
-                RunMetrics { steps: (1..=10).map(|n| mk_step(n, 1, 0, 0)).collect(), epochs: vec![] },
-                0,
-            )),
-        );
+        let steps = (1..=10).map(|n| mk_step(n, 1, 0, 0)).collect();
+        store.install_run_data(&rid, Ok(RunData::new(RunMetrics { steps, epochs: vec![] }, 0)));
         let last_x = |s: &Store| s.run_data[&rid].ready().unwrap().derived().lr.last().map(|p| p.0);
         assert_eq!((store.run_data[&rid].ready().unwrap().spe, last_x(&store)), (1, Some(10.)));
         store.apply(&rid, RunEvent::Status(StatusEvent::new(RunStatus::Running, None)));
         assert_eq!(store.run(&rid).unwrap().steps_per_epoch, 0);
         store.apply(&rid, RunEvent::Status(StatusEvent::new(RunStatus::Running, None).with_length(7, 25)));
-        assert_eq!((store.run(&rid).unwrap().steps_per_epoch, store.run(&rid).unwrap().epochs), (25, 7));
-        assert_eq!((store.run_data[&rid].ready().unwrap().spe, last_x(&store)), (25, Some(10. / 25.)));
+        assert_eq!(
+            (
+                store.run(&rid).unwrap().steps_per_epoch,
+                store.run(&rid).unwrap().epochs,
+                store.run_data[&rid].ready().unwrap().spe,
+                last_x(&store)
+            ),
+            (25, 7, 25, Some(10. / 25.))
+        );
         store.install_run_data(&rid, Ok(RunData::new(RunMetrics { steps: vec![], epochs: vec![] }, 0)));
         assert_eq!(store.run_data[&rid].ready().unwrap().spe, 25);
 
         let (_, mut store) = mock_store(4200);
         let mut runs = store.api.runs().unwrap();
         runs[0].steps_per_epoch = 0;
-        let rid = runs[0].id.clone();
-        let stale_runs = runs.clone();
+        let (rid, stale_runs) = (runs[0].id.clone(), runs.clone());
         store.runs = Load::Ready(runs);
         store.run_data.insert(rid.clone(), Load::Loading);
         store.apply(&rid, RunEvent::Step(mk_step(5, 1, 25, 4)));
@@ -575,35 +565,43 @@ mod tests {
     fn buffered_events_merge_clear_and_dedupe_logs_with_cap() {
         let (api, mut store) = mock_store(4200);
         store.runs = api.runs().into();
-        let id = "run_a19f";
-        let history = api.metrics(id).unwrap();
-        let mut late = *history.steps.last().unwrap();
-        late.step += 1;
+        let (id, history) = ("run_a19f", api.metrics("run_a19f").unwrap());
+        let late = Step { step: history.steps.last().unwrap().step + 1, ..*history.steps.last().unwrap() };
+        let start_loading = |s: &mut Store| {
+            s.run_data.insert(id.into(), Load::Loading);
+            s.logs.insert(id.into(), Load::Loading);
+        };
+        let finish_loading = |s: &mut Store| {
+            s.install_run_data(id, Ok(RunData::new(history.clone(), 100)));
+            s.install_logs(id, Ok(RunLogs { lines: vec![], total: 0 }));
+        };
 
-        store.run_data.insert(id.into(), Load::Loading);
-        store.logs.insert(id.into(), Load::Loading);
+        start_loading(&mut store);
         store.apply(id, RunEvent::Step(late));
         store.apply(id, RunEvent::Log(mk_log(0, "a")));
         store.clear_pending();
-        store.run_data.insert(id.into(), Load::Loading);
-        store.logs.insert(id.into(), Load::Loading);
-        store.install_run_data(id, Ok(RunData::new(history.clone(), 100)));
-        store.install_logs(id, Ok(RunLogs { lines: vec![], total: 0 }));
+        start_loading(&mut store);
+        finish_loading(&mut store);
         assert_eq!(
-            store.run_data[id].ready().unwrap().last_step().unwrap().step,
-            history.steps.last().unwrap().step
+            (
+                store.run_data[id].ready().unwrap().last_step().unwrap().step,
+                store.logs[id].ready().unwrap().lines.len()
+            ),
+            (history.steps.last().unwrap().step, 0)
         );
-        assert!(store.logs[id].ready().unwrap().lines.is_empty());
 
-        store.run_data.insert(id.into(), Load::Loading);
-        store.logs.insert(id.into(), Load::Loading);
-        store.apply(id, RunEvent::Step(late));
         let line = mk_log(0, "late");
+        start_loading(&mut store);
+        store.apply(id, RunEvent::Step(late));
         store.apply(id, RunEvent::Log(line.clone()));
-        store.install_run_data(id, Ok(RunData::new(history.clone(), 100)));
-        store.install_logs(id, Ok(RunLogs { lines: vec![], total: 0 }));
-        assert_eq!(store.run_data[id].ready().unwrap().last_step().unwrap().step, late.step);
-        assert_eq!(store.logs[id].ready().unwrap().lines, vec![line]);
+        finish_loading(&mut store);
+        assert_eq!(
+            (
+                store.run_data[id].ready().unwrap().last_step().unwrap().step,
+                &store.logs[id].ready().unwrap().lines
+            ),
+            (late.step, &vec![line])
+        );
         store.run_data.insert(id.into(), Load::Loading);
         store.apply(id, RunEvent::Step(history.steps[100]));
         store.install_run_data(id, Ok(RunData::new(history.clone(), 100)));
@@ -622,28 +620,26 @@ mod tests {
         assert_eq!((hist.lines.len(), hist.dropped), (120, 0));
         assert!(hist.lines.windows(2).all(|w| w[0].t <= w[1].t));
 
-        let initial = (0..LOG_BUFFER_CAP as i64).map(|i| mk_log(i, format!("line {i}"))).collect();
-        ls.install_logs("run_cap", Ok(RunLogs { lines: initial, total: LOG_BUFFER_CAP as u64 + 250 }));
+        let cap_i = LOG_BUFFER_CAP as i64;
+        ls.install_logs(
+            "run_cap",
+            Ok(RunLogs {
+                lines: (0..cap_i).map(|i| mk_log(i, format!("line {i}"))).collect(),
+                total: LOG_BUFFER_CAP as u64 + 250,
+            }),
+        );
         assert_eq!(ls.logs["run_cap"].ready().unwrap().dropped, 250);
         for i in 0..5 {
-            ls.apply(
-                "run_cap",
-                RunEvent::Log(mk_log(
-                    LOG_BUFFER_CAP as i64 + i,
-                    format!("line {}", LOG_BUFFER_CAP as i64 + i),
-                )),
-            );
+            ls.apply("run_cap", RunEvent::Log(mk_log(cap_i + i, format!("line {}", cap_i + i))));
         }
         let cap = ls.logs["run_cap"].ready().unwrap();
         assert_eq!((cap.lines.len(), cap.dropped), (LOG_BUFFER_CAP, 255));
 
         let snap = mk_log(0, "epoch 1");
         ls.install_logs("run_ov", Ok(RunLogs { lines: vec![snap.clone()], total: 1 }));
-        ls.apply("run_ov", RunEvent::Log(snap.clone()));
-        assert_eq!(ls.logs["run_ov"].ready().unwrap().lines.len(), 1);
-        ls.apply("run_ov", RunEvent::Log(snap));
-        assert_eq!(ls.logs["run_ov"].ready().unwrap().lines.len(), 2);
-        ls.apply("run_ov", RunEvent::Log(mk_log(1, "epoch 2")));
-        assert_eq!(ls.logs["run_ov"].ready().unwrap().lines.len(), 3);
+        for (ev, want_len) in [(snap.clone(), 1), (snap, 2), (mk_log(1, "epoch 2"), 3)] {
+            ls.apply("run_ov", RunEvent::Log(ev));
+            assert_eq!(ls.logs["run_ov"].ready().unwrap().lines.len(), want_len);
+        }
     }
 }

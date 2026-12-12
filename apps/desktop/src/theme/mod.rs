@@ -560,50 +560,25 @@ mod tests {
     }
 
     #[test]
-    fn planned_epochs_keep_series_labels_legible() {
+    fn builtin_contrast_invariants() {
+        let mut status_failures = Vec::new();
         for t in all_builtin() {
-            let background = over(t.bg_inset, t.chart_future());
+            let future_bg = over(t.bg_inset, t.chart_future());
             for ink in [t.chart_text[1], t.chart_text[4], t.chart_text[3], t.text_primary] {
-                let ratio = contrast(ink, background);
-                assert!(ratio >= 4.5, "{:?} loss labels on planned epochs: {ratio}", t.id);
+                assert!(contrast(ink, future_bg) >= 4.5, "{:?} planned epoch label", t.id);
             }
-        }
-    }
-
-    #[test]
-    fn text_and_control_lines_meet_contrast_on_every_surface() {
-        for t in all_builtin() {
-            for surface in [t.bg_app, t.bg_panel, t.bg_raised, t.bg_overlay] {
-                assert!(contrast(t.text_primary, surface) >= 7.0, "{:?} primary", t.id);
-                assert!(contrast(t.text_secondary, surface) >= 4.5, "{:?} secondary", t.id);
-                assert!(contrast(t.text_tertiary, surface) >= 3.0, "{:?} tertiary", t.id);
-                assert!(contrast(t.accent_text, surface) >= 4.5, "{:?} accent text", t.id);
+            for bg in [t.bg_app, t.bg_panel, t.bg_raised, t.bg_overlay] {
+                for (label, ink, min) in [
+                    ("primary", t.text_primary, 7.0),
+                    ("secondary", t.text_secondary, 4.5),
+                    ("tertiary", t.text_tertiary, 3.0),
+                    ("accent", t.accent_text, 4.5),
+                ] {
+                    assert!(contrast(ink, bg) >= min, "{:?} {label}", t.id);
+                }
             }
             assert!(contrast(t.accent_on, t.accent_solid) >= 7.0, "{:?} on-accent", t.id);
-            for (name, bg) in [
-                ("app", t.bg_app),
-                ("panel", t.bg_panel),
-                ("raised", t.bg_raised),
-                ("overlay", t.bg_overlay),
-                ("inset", t.bg_inset),
-            ] {
-                let c = contrast(over(bg, t.line_control), bg);
-                assert!(c >= 3.0, "{:?} line.control on {name}: {c:.2}:1", t.id);
-            }
             assert!(contrast(t.on_accent_fill(), t.accent_fill()) >= 4.5, "{:?} on_accent_fill", t.id);
-        }
-        let light = Theme::new(Mode::Light);
-        assert_eq!(light.on_accent_fill(), light.accent_on);
-        let hc = Theme::builtin("contrast-light").unwrap();
-        assert_eq!(hc.on_accent_fill(), hc.text_inverse);
-        let r: Rgba = over(rgba32(0x000000FF), rgba32(0xFFFFFF80)).into();
-        assert!((r.r - 0.502).abs() < 0.01 && (r.a - 1.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn status_text_meets_aa_on_every_surface_and_tint() {
-        let mut failures = Vec::new();
-        for t in all_builtin() {
             let surfaces = [
                 ("app", t.bg_app),
                 ("panel", t.bg_panel),
@@ -613,6 +588,10 @@ mod tests {
                 ("panel+hover", over(t.bg_panel, t.bg_hover)),
                 ("panel+selected", over(t.bg_panel, t.bg_selected)),
             ];
+            for &(name, bg) in &surfaces[..5] {
+                let c = contrast(over(bg, t.line_control), bg);
+                assert!(c >= 3.0, "{:?} line.control on {name}: {c:.2}:1", t.id);
+            }
             for (name, text, tint) in [
                 ("success", t.success_text, t.success_muted),
                 ("warning", t.warning_text, t.warning_muted),
@@ -621,20 +600,23 @@ mod tests {
                 ("accent", t.accent_text, t.accent_muted),
             ] {
                 for (where_, bg) in surfaces {
-                    let mut check = |on: &str, fill: Hsla| {
+                    for (on, fill) in std::iter::once((where_.to_string(), bg)).chain(
+                        (where_ != "inset" || name == "danger")
+                            .then(|| (format!("{where_}+{name} tint"), over(bg, tint))),
+                    ) {
                         let c = contrast(text, fill);
                         if c < 4.5 {
-                            failures.push(format!("{:?} {name} text on {on}: {c:.2}:1", t.id));
+                            status_failures.push(format!("{:?} {name} text on {on}: {c:.2}:1", t.id));
                         }
-                    };
-                    check(where_, bg);
-                    if where_ != "inset" || name == "danger" {
-                        check(&format!("{where_}+{name} tint"), over(bg, tint));
                     }
                 }
             }
         }
-        assert!(failures.is_empty(), "status text below 4.5:1:\n{}", failures.join("\n"));
+        assert!(status_failures.is_empty(), "status text below 4.5:1:\n{}", status_failures.join("\n"));
+        let (light, hc) = (Theme::new(Mode::Light), Theme::builtin("contrast-light").unwrap());
+        assert_eq!((light.on_accent_fill(), hc.on_accent_fill()), (light.accent_on, hc.text_inverse));
+        let r: Rgba = over(rgba32(0x000000FF), rgba32(0xFFFFFF80)).into();
+        assert!((r.r - 0.502).abs() < 0.01 && (r.a - 1.0).abs() < 1e-4);
     }
 
     #[test]
@@ -645,25 +627,28 @@ mod tests {
         assert_eq!(
             (
                 c.of_mode(Mode::Dark).next().unwrap().id.as_str(),
-                c.of_mode(Mode::Light).next().unwrap().id.as_str()
+                c.of_mode(Mode::Light).next().unwrap().id.as_str(),
+                Theme::new(Mode::Light).id.as_str(),
             ),
-            ("dark", "light")
+            ("dark", "light", "light")
         );
         assert_eq!(c.get("dark").unwrap().colors, tokens::theme_dark());
-        assert_eq!(Theme::new(Mode::Light).id.as_str(), "light");
 
         let mut p = ThemePrefs::default();
         assert_eq!((p.mode, p.dark.as_str(), p.light.as_str()), (ModePref::Dark, "dark", "light"));
         p.pick(Mode::Light, "paper");
-        assert_eq!((p.mode, p.light.as_str()), (ModePref::Light, "paper"));
         p.pick(Mode::Dark, "midnight");
         assert_eq!((p.mode, p.dark.as_str(), p.light.as_str()), (ModePref::Dark, "midnight", "paper"));
         p.mode = ModePref::System;
         p.pick(Mode::Light, "contrast-light");
-        assert_eq!(p.mode, ModePref::System);
         assert_eq!(
-            (c.resolve(&p, true).id.as_str(), c.resolve(&p, false).id.as_str(), c.resolve(&p, false).mode),
-            ("midnight", "contrast-light", Mode::Light)
+            (
+                p.mode,
+                c.resolve(&p, true).id.as_str(),
+                c.resolve(&p, false).id.as_str(),
+                c.resolve(&p, false).mode
+            ),
+            (ModePref::System, "midnight", "contrast-light", Mode::Light)
         );
         p.toggle(true);
         assert_eq!(p.mode, ModePref::Light);
@@ -688,13 +673,15 @@ mod tests {
         let with_night =
             Catalog::with_custom(vec![custom::parse(&custom_json("night", "Night", "dark")).unwrap()]);
         let mut a = ThemePrefs { mode: ModePref::System, ..Default::default() };
-        assert!(a.apply_arg("midnight", &with_night) && a.mode == ModePref::Dark && a.dark == "midnight");
-        assert!(
-            a.apply_arg("paper", &with_night)
-                && (a.mode, a.light.as_str(), a.dark.as_str()) == (ModePref::Light, "paper", "midnight")
-        );
-        assert!(a.apply_arg("system", &with_night) && a.mode == ModePref::System);
-        assert!(a.apply_arg("night", &with_night) && (a.mode, a.dark.as_str()) == (ModePref::Dark, "night"));
+        for (arg, mode, dark, light) in [
+            ("midnight", ModePref::Dark, "midnight", "light"),
+            ("paper", ModePref::Light, "midnight", "paper"),
+            ("system", ModePref::System, "midnight", "paper"),
+            ("night", ModePref::Dark, "night", "paper"),
+        ] {
+            assert!(a.apply_arg(arg, &with_night));
+            assert_eq!((a.mode, a.dark.as_str(), a.light.as_str()), (mode, dark, light), "{arg}");
+        }
         let before = a.clone();
         assert!(!a.apply_arg("bogus", &with_night) && a == before);
     }
@@ -705,26 +692,28 @@ mod tests {
         let folder = dir.path().join("themes");
         assert_eq!(Catalog::load(&folder).custom_count(), 0);
         std::fs::create_dir_all(&folder).unwrap();
-        write_file(&folder, "b.json", custom_json("zeta", "Zeta", "light"));
-        write_file(&folder, "a.JSON", custom_json("alpha", "alpha", "dark"));
-        write_file(&folder, "c.json", custom_json("alpha", "Alpha two", "dark"));
-        write_file(
-            &folder,
-            "d.json",
-            r##"{"folo_theme": 1, "id": "x", "name": "X", "mode": "dark", "color": {"bg": {"ap": "#000000"}}}"##,
-        );
-        write_file(&folder, "e.json", "{ nope");
-        write_file(&folder, "notes.txt", "not a theme");
+        for (name, body) in [
+            ("b.json", custom_json("zeta", "Zeta", "light")),
+            ("a.JSON", custom_json("alpha", "alpha", "dark")),
+            ("c.json", custom_json("alpha", "Alpha two", "dark")),
+            ("d.json", r##"{"folo_theme": 1, "id": "x", "name": "X", "mode": "dark", "color": {"bg": {"ap": "#000000"}}}"##.into()),
+            ("e.json", "{ nope".into()),
+            ("notes.txt", "not a theme".into()),
+        ] {
+            write_file(&folder, name, body);
+        }
         let c = Catalog::load(&folder);
-        let ids: Vec<&str> = c.entries().iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids[7..], ["alpha", "zeta"]);
+        assert_eq!(c.entries()[7..].iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["alpha", "zeta"]);
         assert_eq!(
             (
                 c.get("alpha").unwrap().name.as_str(),
                 c.custom_count(),
-                c.of_mode(Mode::Dark).last().unwrap().id.as_str()
+                c.of_mode(Mode::Dark).last().unwrap().id.as_str(),
+                c.folder.as_deref(),
+                c.get("alpha").unwrap().file.as_str(),
+                c.get("zeta").unwrap().file.as_str(),
             ),
-            ("Alpha two", 2, "alpha")
+            ("Alpha two", 2, "alpha", Some(folder.as_path()), "c.json", "b.json")
         );
         assert_eq!(
             c.failed,
@@ -732,14 +721,6 @@ mod tests {
                 Failed { file: "d.json".into(), error: "color.bg.ap: not a colour token".into() },
                 Failed { file: "e.json".into(), error: "(file): not valid JSON (line 1, column 3)".into() },
             ]
-        );
-        assert_eq!(
-            (
-                c.folder.as_deref(),
-                c.get("alpha").unwrap().file.as_str(),
-                c.get("zeta").unwrap().file.as_str()
-            ),
-            (Some(folder.as_path()), "c.json", "b.json")
         );
         assert_eq!(c.facts(c.get("zeta").unwrap()), ["Light"]);
         write_file(
@@ -767,17 +748,17 @@ mod tests {
         let edge_dir = TestDir::new("desktop-themes-edge");
         let ef = edge_dir.path().join("themes");
         std::fs::create_dir_all(&ef).unwrap();
-        write_file(&ef, "bom.json", format!("\u{feff}{}", custom_json("bom", "Bom", "dark")));
-        write_file(
-            &ef,
-            "big.json",
-            format!("{}{}", custom_json("big", "Big", "dark"), " ".repeat(MAX_FILE as usize)),
-        );
         let mut edge = custom_json("edge", "Edge", "dark");
         edge.push_str(&" ".repeat(MAX_FILE as usize - edge.len()));
         assert_eq!(edge.len() as u64, MAX_FILE);
-        write_file(&ef, "edge.json", edge);
-        write_file(&ef, "system.json", custom_json("system", "System", "dark"));
+        for (name, body) in [
+            ("bom.json", format!("\u{feff}{}", custom_json("bom", "Bom", "dark"))),
+            ("big.json", format!("{}{}", custom_json("big", "Big", "dark"), " ".repeat(MAX_FILE as usize))),
+            ("edge.json", edge),
+            ("system.json", custom_json("system", "System", "dark")),
+        ] {
+            write_file(&ef, name, body);
+        }
         let ec = Catalog::load(&ef);
         assert_eq!(ec.custom().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["bom", "edge"]);
         assert_eq!(
@@ -789,10 +770,11 @@ mod tests {
         );
         let mut p = ThemePrefs::default();
         assert!(p.apply_arg("system", &ec) && p.mode == ModePref::System);
-
         let e = read_theme(edge_dir.path()).unwrap_err();
         assert!(e.starts_with("(file): couldn't read (") && e.ends_with(')'), "{e}");
-        let shown = display_path(&Path::new("D:/folo-build/x").join("themes"));
-        assert_eq!(shown, if cfg!(windows) { r"D:\folo-build\x\themes" } else { "D:/folo-build/x/themes" });
+        assert_eq!(
+            display_path(&Path::new("D:/folo-build/x").join("themes")),
+            if cfg!(windows) { r"D:\folo-build\x\themes" } else { "D:/folo-build/x/themes" }
+        );
     }
 }

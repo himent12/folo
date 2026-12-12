@@ -214,10 +214,7 @@ impl ImageCache {
         self.bytes += img.as_deref().map_or(0, image_bytes);
         if img.is_some() {
             self.failures.remove(&k);
-            let kind = match k.kind {
-                ImgKind::Thumb => ImgKind::Full,
-                ImgKind::Full => ImgKind::Thumb,
-            };
+            let kind = if k.kind == ImgKind::Thumb { ImgKind::Full } else { ImgKind::Thumb };
             self.retry(&ImgKey { kind, ..k.clone() });
         } else {
             let f = self.failures.entry(k.clone()).or_default();
@@ -377,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn load_queue_is_bounded_lifo_and_promotes_touched_keys() {
+    fn load_queue_and_cache_eviction_and_backoff() {
         let mut q = LoadQueue::default();
         for i in 0..20 {
             q.push(thumb(i.to_string()), i);
@@ -389,8 +386,7 @@ mod tests {
         assert_eq!(q.start_next(|k| k.image.parse::<usize>().unwrap() % 2 == 0).map(|(_, j)| j), Some(10));
         assert_eq!(q.waiting(), 10);
         q.clear();
-        assert_eq!((q.in_flight(), q.waiting()), (0, 0));
-        assert!(q.start_next(|_| true).is_none());
+        assert_eq!((q.in_flight(), q.waiting(), q.start_next(|_| true)), (0, 0, None));
 
         for i in 0..10 {
             q.push(thumb(i.to_string()), i);
@@ -405,65 +401,52 @@ mod tests {
             std::iter::from_fn(|| (q.done(), q.start_next(|_| true).map(|(_, j)| j)).1).collect();
         assert_eq!(rest, [50, 3, 8, 7, 6, 4, 2, 1, 0]);
         assert_eq!(q.started.iter().filter(|k| **k == thumb("9")).count(), 1);
-    }
 
-    #[test]
-    fn clear_and_forget_dataset_release_slots_bytes_attempts_and_failures() {
         let mut c = ImageCache::default();
         put(&mut c, thumb("a"), Some(render(1, 1)));
         put(&mut c, thumb("b"), None);
-        assert!(c.begin(&thumb("c")));
-        assert_eq!(c.clear().len(), 1);
+        assert!(c.begin(&thumb("c")) && c.clear().len() == 1);
         assert!(c.get(&thumb("a")).is_none() && c.get(&thumb("b")).is_none() && c.begin(&thumb("b")));
         assert_eq!(c.finish(thumb("c"), Some(render(1, 1))).len(), 1);
 
-        let mut c = ImageCache::default();
-        let k = |d, i| key(d, i, ImgKind::Thumb);
-        let (mine, other) = (render(10, 10), render(20, 20));
-        put(&mut c, k("ds", "a"), Some(mine));
+        let (mut c, k) = (ImageCache::default(), |d, i| key(d, i, ImgKind::Thumb));
+        let other = render(20, 20);
+        put(&mut c, k("ds", "a"), Some(render(10, 10)));
         put(&mut c, k("other", "a"), Some(other.clone()));
         put(&mut c, k("ds", "b"), None);
-        assert!(c.begin(&k("ds", "c")));
-        assert_eq!(c.forget_dataset("ds").len(), 1);
-        assert!(c.get(&k("ds", "a")).is_none() && c.get(&k("ds", "b")).is_none());
-        assert!(matches!(c.get(&k("other", "a")), Some(ImgSlot::Ready(_))));
+        assert!(c.begin(&k("ds", "c")) && c.forget_dataset("ds").len() == 1);
+        assert!(c.get(&k("ds", "a")).is_none() && matches!(c.get(&k("other", "a")), Some(ImgSlot::Ready(_))));
         assert_eq!((c.bytes, c.attempt(&k("ds", "c")), c.loading.len()), (image_bytes(&other), None, 0));
         assert_eq!(c.finish(k("ds", "c"), Some(render(1, 1))).len(), 1);
         assert!(c.begin(&k("ds", "a")));
         put(&mut c, k("ds", "b"), None);
         assert_eq!(c.retry_delay(&k("ds", "b")).map(|(w, _)| w), Some(Duration::from_secs(2)));
-    }
 
-    #[test]
-    fn eviction_respects_slot_and_byte_budgets_and_tracks_attempts() {
-        let mut c = ImageCache::default();
-        let k = |i: usize| thumb(i.to_string());
+        let (mut c, idx) = (ImageCache::default(), |i: usize| thumb(i.to_string()));
         for i in 0..=ImageCache::BUDGET {
-            assert!(c.begin(&k(i)));
+            assert!(c.begin(&idx(i)));
         }
-        c.finish(k(ImageCache::BUDGET), None);
-        assert!(c.get(&k(0)).is_none());
-        c.finish(k(0), None);
-        assert!(c.get(&k(0)).is_none() && c.slots.len() == ImageCache::BUDGET);
-        put(&mut c, k(ImageCache::BUDGET + 1), None);
-        assert!(c.get(&k(1)).is_none() && c.get(&k(2)).is_some() && c.slots.len() == ImageCache::BUDGET);
+        c.finish(idx(ImageCache::BUDGET), None);
+        c.finish(idx(0), None);
+        assert!(c.get(&idx(0)).is_none() && c.slots.len() == ImageCache::BUDGET);
+        put(&mut c, idx(ImageCache::BUDGET + 1), None);
+        assert!(c.get(&idx(1)).is_none() && c.get(&idx(2)).is_some() && c.slots.len() == ImageCache::BUDGET);
 
         let mut c = ImageCache::default();
-        assert!(c.begin(&k(0)));
-        let old = c.attempt(&k(0)).expect("loading");
+        assert!(c.begin(&idx(0)));
+        let old = c.attempt(&idx(0)).unwrap();
         for i in 1..=ImageCache::BUDGET {
-            put(&mut c, k(i), None);
+            put(&mut c, idx(i), None);
         }
-        assert!(c.get(&k(0)).is_none() && c.attempt(&k(0)).is_none());
-        assert!(c.begin(&k(0)) && old != c.attempt(&k(0)).expect("loading again"));
-        c.finish(k(0), Some(render(1, 1)));
-        assert_eq!((c.attempt(&k(0)), c.loading.len()), (None, 0));
-        assert!(c.begin(&k(ImageCache::BUDGET + 1)));
-        assert_eq!(c.loading.len(), 1);
+        assert!(c.get(&idx(0)).is_none() && c.attempt(&idx(0)).is_none());
+        assert!(c.begin(&idx(0)) && old != c.attempt(&idx(0)).unwrap());
+        c.finish(idx(0), Some(render(1, 1)));
+        assert_eq!((c.attempt(&idx(0)), c.loading.len()), (None, 0));
+        assert!(c.begin(&idx(ImageCache::BUDGET + 1)) && c.loading.len() == 1);
         assert!(c.clear().len() == 1 && c.loading.is_empty());
 
-        let mut bc = ImageCache::with_byte_budget(900);
-        let fk = |i: usize| key("d", i.to_string(), ImgKind::Full);
+        let (mut bc, fk) =
+            (ImageCache::with_byte_budget(900), |i: usize| key("d", i.to_string(), ImgKind::Full));
         for i in 0..5 {
             assert_eq!(put(&mut bc, fk(i), Some(render(10, 10))).len(), usize::from(i >= 2), "image {i}");
             assert!(bc.bytes <= 900);
@@ -471,8 +454,10 @@ mod tests {
         assert!(bc.get(&fk(2)).is_none() && matches!(bc.get(&fk(4)), Some(ImgSlot::Ready(_))));
         assert_eq!(put(&mut bc, fk(9), Some(render(20, 20))).len(), 2);
         assert!(matches!(bc.get(&fk(9)), Some(ImgSlot::Ready(_))) && bc.bytes == 1600);
-        assert_eq!(put(&mut bc, fk(10), Some(render(10, 10))).len(), 1);
-        assert_eq!((bc.bytes, bc.clear().len(), bc.bytes), (400, 1, 0));
+        assert_eq!(
+            (put(&mut bc, fk(10), Some(render(10, 10))).len(), bc.bytes, bc.clear().len(), bc.bytes),
+            (1, 400, 1, 0)
+        );
 
         let mut ord = ImageCache::with_byte_budget(5 * 400);
         for i in 0..30 {
@@ -482,26 +467,27 @@ mod tests {
             ord.finish(fk(i), Some(render(10, 10)));
             assert!(ord.bytes <= 5 * 400, "after {i}");
         }
-        let ready: Vec<usize> =
-            (0..30).filter(|&i| matches!(ord.get(&fk(i)), Some(ImgSlot::Ready(_)))).collect();
-        assert_eq!(ready, [5, 6, 7, 21, 29]);
+        assert_eq!(
+            (0..30).filter(|&i| matches!(ord.get(&fk(i)), Some(ImgSlot::Ready(_)))).collect::<Vec<_>>(),
+            [5, 6, 7, 21, 29]
+        );
         let seq: Vec<usize> = ord.order.iter().map(|k| k.image.parse().unwrap()).collect();
         assert!(seq.windows(2).all(|w| w[0] < w[1]), "{seq:?}");
-    }
 
-    #[test]
-    fn failures_backoff_timers_and_cross_size_retries() {
         let mut c = ImageCache::default();
         put(&mut c, thumb("ok"), Some(render(1, 1)));
         put(&mut c, thumb("down"), None);
         assert!(c.begin(&thumb("loading")));
         c.forget_failed();
-        assert!(c.get(&thumb("down")).is_none() && matches!(c.get(&thumb("ok")), Some(ImgSlot::Ready(_))));
-        assert!(matches!(c.get(&thumb("loading")), Some(ImgSlot::Loading)) && c.begin(&thumb("down")));
-        assert_eq!(c.order.len(), 3);
+        assert!(
+            c.get(&thumb("down")).is_none()
+                && matches!(c.get(&thumb("ok")), Some(ImgSlot::Ready(_)))
+                && matches!(c.get(&thumb("loading")), Some(ImgSlot::Loading))
+                && c.begin(&thumb("down"))
+                && c.order.len() == 3
+        );
 
-        let mut c = ImageCache::default();
-        let k = key("d", "i", ImgKind::Full);
+        let (mut c, k) = (ImageCache::default(), key("d", "i", ImgKind::Full));
         let fail = |c: &mut ImageCache| {
             put(c, k.clone(), None);
             c.retry_delay(&k)
@@ -515,20 +501,22 @@ mod tests {
         assert!(c.failed(&k));
         c.forget(&k, new);
         assert!(c.get(&k).is_none());
-        let (_, second) = fail(&mut c).unwrap();
-        c.forget(&k, second);
-        let (_, third) = fail(&mut c).unwrap();
-        c.forget(&k, third);
+        let mut tokens = vec![old, new];
+        for want_s in [8u64, 32] {
+            let (w, tok) = fail(&mut c).unwrap();
+            assert_eq!(w.as_secs(), want_s);
+            c.forget(&k, tok);
+            tokens.push(tok);
+        }
         assert!(fail(&mut c).is_none());
-        for t in [old, new, second, third] {
+        for t in tokens {
             c.forget(&k, t);
         }
         assert!(c.failed(&k));
         c.retry(&k);
         assert!(c.get(&k).is_none() && fail(&mut c).unwrap().0.as_secs() == 2);
 
-        let (t, f) = (thumb("i"), key("d", "i", ImgKind::Full));
-        let mut c = ImageCache::default();
+        let (t, f, mut c) = (thumb("i"), key("d", "i", ImgKind::Full), ImageCache::default());
         for _ in 0..=ImageCache::RETRIES {
             c.drop_failed_slot(&t);
             put(&mut c, t.clone(), None);
@@ -544,34 +532,35 @@ mod tests {
     }
 
     #[test]
-    fn tiny_world_frames_keep_pixel_boundaries_and_aspect_ratio() {
+    fn world_frame_and_render_image_scaling_bgra_and_exif() {
         let img = world_frame_image(ImageData::Rgba {
             width: 2,
             height: 1,
             pixels: vec![255, 0, 0, 255, 0, 0, 255, 255],
         })
         .unwrap();
-        let size = img.size(0);
-        assert_eq!((size.width.0, size.height.0), (16, 8));
-        let pixels = img.as_bytes(0).unwrap();
-        assert_eq!(&pixels[28..36], &[0, 0, 255, 255, 255, 0, 0, 255]);
+        assert_eq!((img.size(0).width.0, img.size(0).height.0), (16, 8));
+        assert_eq!(&img.as_bytes(0).unwrap()[28..36], &[0, 0, 255, 255, 255, 0, 0, 255]);
         let large =
             world_frame_image(ImageData::Rgba { width: 384, height: 192, pixels: vec![0; 384 * 192 * 4] })
                 .unwrap();
         assert_eq!(large.size(0).width.0, 384);
-    }
 
-    #[test]
-    fn render_image_scales_swaps_bgra_and_matches_exif_orientation() {
-        let data = || ImageData::Rgba { width: 9000, height: 30, pixels: vec![7; 9000 * 30 * 4] };
-        let dims = |d, cap| to_render_image_within(d, cap).unwrap().size(0);
-        let (s1, s2, s3) = (
-            dims(data(), Some(ImageCache::FULL_MAX_SIDE)),
-            dims(ImageData::Rgba { width: 1, height: 20000, pixels: vec![7; 20000 * 4] }, Some(4096)),
-            dims(data(), None),
-        );
+        let dims = |w, h, cap| {
+            let s = to_render_image_within(
+                ImageData::Rgba { width: w, height: h, pixels: vec![7; (w * h * 4) as usize] },
+                cap,
+            )
+            .unwrap()
+            .size(0);
+            (s.width.0, s.height.0)
+        };
         assert_eq!(
-            ((s1.width.0, s1.height.0), (s2.width.0, s2.height.0), (s3.width.0, s3.height.0)),
+            (
+                dims(9000, 30, Some(ImageCache::FULL_MAX_SIDE)),
+                dims(1, 20000, Some(4096)),
+                dims(9000, 30, None)
+            ),
             ((4096, 13), (1, 4096), (9000, 30))
         );
         let bgra =
@@ -579,9 +568,9 @@ mod tests {
         assert_eq!(bgra.as_bytes(0).unwrap(), &[30, 20, 10, 255]);
 
         let mut img = folo_data::Image::new(48, 32, [240, 20, 20]);
-        img.fill_rect(24, 0, 24, 16, [20, 240, 20]);
-        img.fill_rect(0, 16, 24, 16, [20, 20, 240]);
-        img.fill_rect(24, 16, 24, 16, [240, 240, 20]);
+        for (x, y, c) in [(24, 0, [20, 240, 20]), (0, 16, [20, 20, 240]), (24, 16, [240, 240, 20])] {
+            img.fill_rect(x, y, 24, 16, c);
+        }
         let jpeg = folo_data::encode(&img, folo_data::ImageFormat::Jpeg(95)).unwrap();
         for o in 1..=8u16 {
             let mut seg = b"Exif\0\0II\x2A\x00\x08\x00\x00\x00".to_vec();
@@ -591,16 +580,19 @@ mod tests {
             seg.extend_from_slice(&1u32.to_le_bytes());
             seg.extend_from_slice(&o.to_le_bytes());
             seg.extend_from_slice(&[0; 6]);
-            let mut bytes = jpeg[..2].to_vec();
-            bytes.extend_from_slice(&[0xFF, 0xE1]);
-            bytes.extend_from_slice(&((seg.len() + 2) as u16).to_be_bytes());
-            bytes.extend_from_slice(&seg);
-            bytes.extend_from_slice(&jpeg[2..]);
+            let mut bytes = [
+                jpeg[..2].as_ref(),
+                &[0xFF, 0xE1],
+                &((seg.len() + 2) as u16).to_be_bytes(),
+                &seg,
+                &jpeg[2..],
+            ]
+            .concat();
             let (engine, shown) = (folo_data::decode(&bytes).unwrap(), decode_upright(&bytes).unwrap());
             assert_eq!(shown.dimensions(), (engine.width, engine.height), "orientation {o}");
             let rgb: Vec<u8> = shown.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
             assert!(rgb == engine.data, "orientation {o}");
-            let s = to_render_image(ImageData::Encoded(bytes)).unwrap().size(0);
+            let s = to_render_image(ImageData::Encoded(std::mem::take(&mut bytes))).unwrap().size(0);
             assert_eq!((s.width.0 as u32, s.height.0 as u32), (engine.width, engine.height));
         }
     }

@@ -99,7 +99,7 @@ impl FoloApp {
             reviewed: Some(false),
             expect: Some(self.label.editor.expect_rev.clone()),
         };
-        self.send_label_image_update(job_id, image_id, req, None, None, false, cx);
+        self.send_label_image_update(job_id, image_id, req, None, None, cx);
     }
 
     /// Save edits or approve an unreviewed image, then advance. Reviewed frames need no write.
@@ -115,13 +115,12 @@ impl FoloApp {
             return self.request_step_label_image(job_id, 1, cx);
         }
         let next_after = self.next_image_after(job_id, image_id);
-        let expect = Some(label_box_revision(&im.boxes));
-        let req = if im.status == LabelImageStatus::Labeled {
-            UpdateLabelImage { boxes: None, reviewed: Some(true), expect }
-        } else {
-            UpdateLabelImage { boxes: Some(im.boxes.clone()), reviewed: Some(true), expect }
+        let req = UpdateLabelImage {
+            boxes: (im.status != LabelImageStatus::Labeled).then(|| im.boxes.clone()),
+            reviewed: Some(true),
+            expect: Some(label_box_revision(&im.boxes)),
         };
-        self.send_label_image_update(job_id, image_id, req, next_after, None, false, cx);
+        self.send_label_image_update(job_id, image_id, req, next_after, None, cx);
     }
 
     pub(super) fn next_image_after(&self, job_id: &str, current_id: &str) -> Option<String> {
@@ -153,7 +152,10 @@ impl FoloApp {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    pub(super) fn selected_box_is(&self, image_id: &str) -> bool {
+        self.label.selected_box.as_ref().is_some_and(|s| s.image_id == image_id)
+    }
+
     pub(super) fn send_label_image_update(
         &mut self,
         job_id: &str,
@@ -161,84 +163,74 @@ impl FoloApp {
         req: UpdateLabelImage,
         advance_to: Option<String>,
         then_switch: Option<PendingImageSwitch>,
-        clear_box: bool,
         cx: &mut Context<Self>,
     ) {
         let mseq = self.begin_label_mutation();
         let key = (job_id.to_string(), image_id.to_string());
         let seen_img_seq = self.label.image_event_seq.get(&key).copied().unwrap_or(0);
         self.label.pending_advance = advance_to.as_ref().map(|n| (key.0.clone(), key.1.clone(), n.clone()));
-        let ((jid, iid), (jid2, iid2)) = (key.clone(), key);
+        let (jid, iid) = key.clone();
         cx.notify();
         self.fetch_label(
             cx,
             move |api| api.update_label_image(&jid, &iid, &req),
             move |this, r, cx| {
                 this.end_label_mutation(mseq);
-                let on_job = route_label(&this.route) == Some(jid2.as_str());
+                let (jid, iid) = (&key.0, &key.1);
+                let on_job = route_label(&this.route) == Some(jid.as_str());
                 let still_adv = advance_to.as_ref().is_some_and(|n| {
-                    this.label.pending_advance.as_ref() == Some(&(jid2.clone(), iid2.clone(), n.clone()))
+                    this.label.pending_advance.as_ref() == Some(&(jid.clone(), iid.clone(), n.clone()))
                 });
                 if still_adv {
                     this.label.pending_advance = None;
                 }
                 match r {
                     Ok(updated) => {
-                        let fresh = this
-                            .label
-                            .image_event_seq
-                            .get(&(jid2.clone(), iid2.clone()))
-                            .copied()
-                            .unwrap_or(0)
-                            == seen_img_seq;
+                        let fresh =
+                            this.label.image_event_seq.get(&key).copied().unwrap_or(0) == seen_img_seq;
                         let (new_rev, new_len, saved_boxes) =
                             (label_box_revision(&updated.boxes), updated.boxes.len(), updated.boxes.clone());
                         if fresh {
-                            this.upsert_label_image(&jid2, updated);
+                            this.upsert_label_image(jid, updated);
                         }
                         this.refresh_label_jobs(cx);
                         if on_job {
-                            if this.label.editor.is_for(&jid2, &iid2) {
+                            if this.label.editor.is_for(jid, iid) {
                                 this.label.editor.commit_saved(saved_boxes);
                                 if !fresh {
-                                    let _ = this.ensure_label_editor_synced(&jid2, &iid2);
+                                    let _ = this.ensure_label_editor_synced(jid, iid);
                                 }
                             }
-                            if fresh {
-                                if clear_box {
-                                    if this.label.selected_box.as_ref().is_some_and(|s| s.image_id == iid2) {
-                                        this.clear_box_selection();
-                                    }
-                                } else if let Some(sel) = this.label.selected_box.as_mut()
-                                    && sel.image_id == iid2
-                                {
-                                    if sel.index < new_len {
-                                        sel.revision = new_rev;
-                                    } else {
-                                        this.label.selected_box = None;
-                                    }
+                            if fresh
+                                && let Some(sel) = this.label.selected_box.as_mut()
+                                && sel.image_id == *iid
+                            {
+                                if sel.index < new_len {
+                                    sel.revision = new_rev;
+                                } else {
+                                    this.label.selected_box = None;
                                 }
                             }
                             if let Some(sw) = then_switch {
-                                this.execute_pending_label_switch(&jid2, sw, cx);
+                                this.execute_pending_label_switch(jid, sw, cx);
                             } else if let Some(next_id) = advance_to
-                                && (still_adv || this.label.selected_image.as_deref() == Some(iid2.as_str()))
+                                && (still_adv || this.label.selected_image.as_deref() == Some(iid.as_str()))
                             {
                                 this.select_label_image(next_id, cx);
                             }
-                            this.reconcile_selected_label_image(&jid2);
+                            this.reconcile_selected_label_image(jid);
                         }
                     }
                     Err(e) => {
                         this.label.editor.pending_switch = None;
                         if e.code == "label_boxes_changed" {
                             if on_job
-                                && !this.label.editor.is_dirty_for(&jid2, &iid2)
-                                && this.label.selected_box.as_ref().is_some_and(|s| s.image_id == iid2)
+                                && !this.label.editor.is_dirty_for(jid, iid)
+                                && this.selected_box_is(iid)
                             {
                                 this.clear_box_selection();
                             }
-                            this.reload_label_images(&jid2, cx);
+                            this.reload_label_images(jid, cx);
                         }
                         if on_job {
                             this.label.review_error = Some(e);
@@ -266,7 +258,7 @@ impl FoloApp {
             if self.label.selected_image.as_deref() == Some(image_id) {
                 self.label.selected_image = next;
                 self.clear_box_selection();
-            } else if self.label.selected_box.as_ref().is_some_and(|s| s.image_id == image_id) {
+            } else if self.selected_box_is(image_id) {
                 self.clear_box_selection();
             }
             self.reconcile_selected_label_image(job_id);
@@ -280,8 +272,8 @@ impl FoloApp {
         }
         self.label.confirm_delete_image = None;
         let (mseq, next) = (self.begin_label_mutation(), self.next_image_after(job_id, image_id));
-        let ((jid, iid), (jid2, iid2)) =
-            ((job_id.to_string(), image_id.to_string()), (job_id.to_string(), image_id.to_string()));
+        let (jid, iid) = (job_id.to_string(), image_id.to_string());
+        let (jid2, iid2) = (jid.clone(), iid.clone());
         cx.notify();
         self.fetch_label(
             cx,
@@ -304,12 +296,12 @@ impl FoloApp {
 
     /// Selects or toggles box `index` on `image_id` bound to its current box-array revision.
     pub fn toggle_label_box(&mut self, image_id: String, index: usize, revision: String) {
-        let already = self
+        let same = self
             .label
             .selected_box
             .as_ref()
             .is_some_and(|s| s.image_id == image_id && s.index == index && s.revision == revision);
-        self.label.selected_box = (!already).then_some(SelectedBox { image_id, index, revision });
+        self.label.selected_box = (!same).then_some(SelectedBox { image_id, index, revision });
     }
 
     /// Starts an agent labeling run on `job_id` for `scope`.
@@ -321,8 +313,8 @@ impl FoloApp {
             self.label.start_error = Some(ApiError::new("not_supported", "Pick an installed agent first."));
             return cx.notify();
         };
-        let agent = self.label.agents.ready().and_then(|l| l.iter().find(|a| a.id == agent_id)).cloned();
-        let (model, fast_ok) = agent.as_ref().map_or((None, false), |a| {
+        let agent = self.label.agents.ready().and_then(|l| l.iter().find(|a| a.id == agent_id));
+        let (model, fast_ok) = agent.map_or((None, false), |a| {
             if self.label.model_idx == 0 {
                 (a.default_model.clone(), a.fast)
             } else {
@@ -340,9 +332,8 @@ impl FoloApp {
             batch: None,
             parallel: None,
         };
-        self.label.starting = true;
-        self.label.starting_seq += 1;
-        self.label.start_error = None;
+        (self.label.starting, self.label.starting_seq, self.label.start_error) =
+            (true, self.label.starting_seq + 1, None);
         let (sseq, seen_job_seq, jid, jid2) =
             (self.label.starting_seq, self.job_event_seq(job_id), job_id.to_string(), job_id.to_string());
         cx.notify();
@@ -355,14 +346,13 @@ impl FoloApp {
                 }
                 match r {
                     Ok(job) => {
-                        let (name, active) = (job.name.clone(), job.status.is_active());
+                        let (tone, msg) = if job.status.is_active() {
+                            (Tone::Accent, format!("Started labeling {}", job.name))
+                        } else {
+                            (Tone::Success, format!("Labeled {}", job.name))
+                        };
                         this.upsert_label_job_if_fresh(job, seen_job_seq);
                         this.reload_label_images(&jid2, cx);
-                        let (tone, msg) = if active {
-                            (Tone::Accent, format!("Started labeling {name}"))
-                        } else {
-                            (Tone::Success, format!("Labeled {name}"))
-                        };
                         this.toast(tone, msg, None, cx);
                     }
                     Err(e) if route_label(&this.route) == Some(jid2.as_str()) => {
@@ -374,28 +364,39 @@ impl FoloApp {
         );
     }
 
-    /// Stops an active agent labeling run on `job_id`.
-    pub fn stop_label_run(&mut self, job_id: &str, cx: &mut Context<Self>) {
+    fn run_busy_job_op<T: Send + 'static>(
+        &mut self,
+        job_id: &str,
+        cx: &mut Context<Self>,
+        req: impl FnOnce(&dyn Backend, &str) -> ApiResult<T> + Send + 'static,
+        done: impl FnOnce(&mut Self, &str, ApiResult<T>, &mut Context<Self>) + 'static,
+    ) {
         if !self.label.busy.insert(job_id.to_string()) {
             return;
         }
-        let (seen_job_seq, jid, jid2) = (self.job_event_seq(job_id), job_id.to_string(), job_id.to_string());
+        let (jid, jid2) = (job_id.to_string(), job_id.to_string());
         cx.notify();
         self.fetch_label(
             cx,
-            move |api| api.stop_labeling(&jid),
+            move |api| req(api, &jid),
             move |this, r, cx| {
                 this.label.busy.remove(&jid2);
-                match r {
-                    Ok(job) => {
-                        this.upsert_label_job_if_fresh(job, seen_job_seq);
-                        this.toast(Tone::Neutral, "Stopping labeling run", None, cx);
-                    }
-                    Err(e) if e.code == "label_job_not_active" => this.refresh_label_jobs(cx),
-                    Err(e) => this.toast(Tone::Danger, "Couldn't stop labeling", Some(e.message.into()), cx),
-                }
+                done(this, &jid2, r, cx);
             },
         );
+    }
+
+    /// Stops an active agent labeling run on `job_id`.
+    pub fn stop_label_run(&mut self, job_id: &str, cx: &mut Context<Self>) {
+        let seen = self.job_event_seq(job_id);
+        self.run_busy_job_op(job_id, cx, Backend::stop_labeling, move |this, _, r, cx| match r {
+            Ok(job) => {
+                this.upsert_label_job_if_fresh(job, seen);
+                this.toast(Tone::Neutral, "Stopping labeling run", None, cx);
+            }
+            Err(e) if e.code == "label_job_not_active" => this.refresh_label_jobs(cx),
+            Err(e) => this.toast(Tone::Danger, "Couldn't stop labeling", Some(e.message.into()), cx),
+        });
     }
 
     pub(super) fn drop_label_job_cache(&mut self, job_id: &str) {
@@ -409,35 +410,22 @@ impl FoloApp {
 
     /// Deletes a labeling job (two-click confirmed).
     pub fn delete_label_job(&mut self, job_id: &str, cx: &mut Context<Self>) {
-        if !self.label.busy.insert(job_id.to_string()) {
+        if self.label.busy.contains(job_id) {
             return;
         }
         self.label.confirm_delete_job = None;
-        let (name, jid, jid2) = (self.label_job_name(job_id), job_id.to_string(), job_id.to_string());
-        cx.notify();
-        self.fetch_label(
-            cx,
-            move |api| api.delete_label_job(&jid),
-            move |this, r, cx| {
-                this.label.busy.remove(&jid2);
-                match r {
-                    Ok(()) => {
-                        this.label.removed.insert(jid2.clone());
-                        this.drop_label_job_cache(&jid2);
-                        if matches!(&this.route, Route::LabelJob(open) if open == &jid2) {
-                            this.route_pending = Some(Route::LabelJobs);
-                        }
-                        this.toast(Tone::Info, format!("Deleted {name}"), None, cx);
-                    }
-                    Err(e) => this.toast(
-                        Tone::Danger,
-                        format!("Couldn't delete {name}"),
-                        Some(e.message.into()),
-                        cx,
-                    ),
+        let name = self.label_job_name(job_id);
+        self.run_busy_job_op(job_id, cx, Backend::delete_label_job, move |this, jid, r, cx| match r {
+            Ok(()) => {
+                this.label.removed.insert(jid.to_string());
+                this.drop_label_job_cache(jid);
+                if route_label(&this.route) == Some(jid) {
+                    this.route_pending = Some(Route::LabelJobs);
                 }
-            },
-        );
+                this.toast(Tone::Info, format!("Deleted {name}"), None, cx);
+            }
+            Err(e) => this.toast(Tone::Danger, format!("Couldn't delete {name}"), Some(e.message.into()), cx),
+        });
     }
 
     fn capture_label_return_focus(
@@ -460,6 +448,7 @@ impl FoloApp {
         let fh = target.unwrap_or_else(|| self.fh(fallback_key, cx));
         window.focus(&fh);
         self.verify_focus = Some(fh);
+        cx.notify();
     }
 
     fn browse_label_folder(
@@ -524,17 +513,36 @@ impl FoloApp {
         }
     }
 
+    fn begin_label_form(
+        &mut self,
+        openers: &[&'static str],
+        placeholder: &'static str,
+        initial: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (u64, Entity<TextInput>, Option<FocusHandle>) {
+        let ret = self.capture_label_return_focus(openers, window, cx);
+        self.label.form_seq += 1;
+        let input = cx.new(|cx| {
+            let mut i = TextInput::new(placeholder, cx);
+            if let Some(text) = initial {
+                i.set_text(text, cx);
+            }
+            i
+        });
+        window.focus(&input.read(cx).focus_handle(cx));
+        (self.label.form_seq, input, ret)
+    }
+
     /// Opens the inline New labeling job form.
     pub fn open_new_label_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.label_on() {
             return;
         }
-        let return_focus = self.capture_label_return_focus(&["label-new", "label-empty-new"], window, cx);
-        self.label.form_seq += 1;
-        let name = cx.new(|cx| TextInput::new("e.g. street-scenes", cx));
-        window.focus(&name.read(cx).focus_handle(cx));
+        let (seq, name, return_focus) =
+            self.begin_label_form(&["label-new", "label-empty-new"], "e.g. street-scenes", None, window, cx);
         self.label.new_job = Some(NewLabelJobForm {
-            seq: self.label.form_seq,
+            seq,
             name,
             classes: cx.new(|cx| TextInput::new("car, person, bicycle", cx)),
             path: cx.new(|cx| TextInput::new("Optional folder path on the server", cx)),
@@ -553,21 +561,18 @@ impl FoloApp {
     pub fn close_new_label_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ret = self.label.new_job.take().and_then(|f| f.return_focus);
         self.restore_label_focus(ret, "label-new", window, cx);
-        cx.notify();
     }
 
     /// Closes the Add folder form and restores focus.
     pub fn close_add_label_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ret = self.label.add_folder.take().and_then(|f| f.return_focus);
         self.restore_label_focus(ret, "label-add-folder", window, cx);
-        cx.notify();
     }
 
     /// Closes the Export dataset form and restores focus.
     pub fn close_export_label_dataset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ret = self.label.export_ds.take().and_then(|f| f.return_focus);
         self.restore_label_focus(ret, "label-export-open", window, cx);
-        cx.notify();
     }
 
     /// Opens the native folder picker for the New labeling job form.
@@ -631,15 +636,17 @@ impl FoloApp {
 
     /// Opens the inline Add folder form for `job_id`.
     pub fn open_add_label_folder(&mut self, job_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let return_focus =
-            self.capture_label_return_focus(&["label-add-folder", "label-imgs-empty-add"], window, cx);
         self.label.export_ds = None;
-        self.label.form_seq += 1;
-        let path = cx.new(|cx| TextInput::new("Folder or image path on the server", cx));
-        window.focus(&path.read(cx).focus_handle(cx));
+        let (seq, path, return_focus) = self.begin_label_form(
+            &["label-add-folder", "label-imgs-empty-add"],
+            "Folder or image path on the server",
+            None,
+            window,
+            cx,
+        );
         self.label.add_folder = Some(AddFolderForm {
             job: job_id.to_string(),
-            seq: self.label.form_seq,
+            seq,
             path,
             return_focus,
             submitting: false,
@@ -692,19 +699,12 @@ impl FoloApp {
 
     /// Opens the inline Export dataset form for `job`.
     pub fn open_export_label_dataset(&mut self, job: &LabelJob, window: &mut Window, cx: &mut Context<Self>) {
-        let return_focus = self.capture_label_return_focus(&["label-export-open"], window, cx);
         self.label.add_folder = None;
-        self.label.form_seq += 1;
-        let default_name = job.name.clone();
-        let name = cx.new(|cx| {
-            let mut i = TextInput::new("Dataset name", cx);
-            i.set_text(default_name, cx);
-            i
-        });
-        window.focus(&name.read(cx).focus_handle(cx));
+        let (seq, name, return_focus) =
+            self.begin_label_form(&["label-export-open"], "Dataset name", Some(job.name.clone()), window, cx);
         self.label.export_ds = Some(ExportDatasetForm {
             job: job.id.clone(),
-            seq: self.label.form_seq,
+            seq,
             name,
             val_idx: 1,
             return_focus,
@@ -778,19 +778,14 @@ impl FoloApp {
             self.close_export_label_dataset(window, cx);
         } else if self.label.confirm_delete_job.take().is_some() {
             self.restore_label_focus(None, "label-del-job", window, cx);
-            cx.notify();
         } else if self.label.confirm_delete_image.take().is_some() {
             self.restore_label_focus(None, "label-rm-img", window, cx);
-            cx.notify();
         } else if self.label.editor.cancel_transform()
             || self.label.editor.cancel_draw()
             || self.label.editor.pending_switch.take().is_some()
             || self.label.selected_box.take().is_some()
+            || std::mem::replace(&mut self.label.editor.tool, EditTool::Select) == EditTool::Draw
         {
-            (self.label.editor.hover_handle, self.label.editor.hover_move) = (None, false);
-            cx.notify();
-        } else if self.label.editor.tool == EditTool::Draw {
-            self.label.editor.tool = EditTool::Select;
             (self.label.editor.hover_handle, self.label.editor.hover_move) = (None, false);
             cx.notify();
         } else {

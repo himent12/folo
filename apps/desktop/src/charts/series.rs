@@ -37,19 +37,6 @@ impl ComparisonSlots {
     }
 }
 
-#[test]
-fn changing_baselines_and_replacing_one_series_preserve_the_others() {
-    let mut slots = ComparisonSlots::default();
-    slots.sync(&["a", "b", "c", "d"].map(String::from));
-    slots.sync(&["c", "a", "d", "b"].map(String::from));
-    assert_eq!(["c", "a", "d", "b"].map(|id| slots.slot(id)), [2, 0, 3, 1]);
-    slots.sync(&["d", "a", "c", "e"].map(String::from));
-    assert_eq!(["d", "a", "c", "e"].map(|id| slots.slot(id)), [3, 0, 2, 1]);
-    slots.sync(&[]);
-    slots.sync(&["b", "e"].map(String::from));
-    assert_eq!([slots.slot("b"), slots.slot("e")], [0, 1]);
-}
-
 /// Shared series point slice.
 pub type Points = Arc<Vec<(f32, f32)>>;
 
@@ -183,17 +170,21 @@ pub fn value_at(points: &[(f32, f32)], hover: Option<f32>, x0: f32, x1: f32) -> 
     }
 }
 
-/// X value the cursor snaps to at `hx` within `[x0, x1]` (first series point within 6% of span).
-pub(super) fn cursor_x(series: &[Series], hx: f32, x0: f32, x1: f32) -> Option<f32> {
+/// Snap `s` to its nearest finite point in `[x0, x1]` within 6% of span (or its lone point).
+pub(super) fn snap_series(s: &Series, hx: f32, x0: f32, x1: f32) -> Option<(f32, f32)> {
     let span = x1 - x0;
     if !hx.is_finite() || !x0.is_finite() || !x1.is_finite() || !span.is_finite() || span < 0.0 {
         return None;
     }
-    series.iter().find_map(|s| {
-        let data = series_data(s);
-        let (x, y) = data[nearest_in_range(&data, hx, x0, x1)?];
-        (finite_pt(&(x, y)) && ((x - hx).abs() <= span * 0.06 || s.points.len() <= 1)).then_some(x)
-    })
+    let data = series_data(s);
+    let (x, y) = data[nearest_in_range(&data, hx, x0, x1)?];
+    (finite_pt(&(x, y)) && (x0..=x1).contains(&x) && ((x - hx).abs() <= span * 0.06 || s.points.len() <= 1))
+        .then_some((x, y))
+}
+
+/// X value the cursor snaps to at `hx` within `[x0, x1]` (first series point within 6% of span).
+pub(super) fn cursor_x(series: &[Series], hx: f32, x0: f32, x1: f32) -> Option<f32> {
+    series.iter().find_map(|s| snap_series(s, hx, x0, x1).map(|(x, _)| x))
 }
 
 fn nearest_linear(points: &[(f32, f32)], x: f32, range: Option<(f32, f32)>) -> Option<usize> {
@@ -288,6 +279,12 @@ fn ease_out(p: f32) -> f32 {
     1. - (1. - p.clamp(0., 1.)).powi(3)
 }
 
+impl Ease {
+    fn idle(key: (u64, Vec<SharedString>), to: &[Points]) -> Self {
+        Self { key, from: vec![None; to.len()], to: to.to_vec(), start: None }
+    }
+}
+
 fn ease_frame(
     id: &SharedString,
     key: (u64, Vec<SharedString>),
@@ -300,14 +297,9 @@ fn ease_frame(
     };
     EASES.with(|m| {
         let mut m = m.borrow_mut();
-        let e = m.entry(id.clone()).or_insert_with(|| Ease {
-            key: key.clone(),
-            from: vec![None; to.len()],
-            to: to.to_vec(),
-            start: None,
-        });
+        let e = m.entry(id.clone()).or_insert_with(|| Ease::idle(key.clone(), to));
         if reduce {
-            *e = Ease { key, from: vec![None; to.len()], to: to.to_vec(), start: None };
+            *e = Ease::idle(key, to);
             return None;
         }
         let unchanged =
@@ -381,71 +373,77 @@ mod tests {
     }
 
     #[test]
-    fn ema_envelope_and_memo() {
-        let flat: Vec<(f32, f32)> = (0..10).map(|i| (i as f32, 5.0)).collect();
-        assert!(ema(&flat, 0.9).iter().all(|p| (p.1 - 5.0).abs() < 1e-4));
-        let mut spike: Vec<(f32, f32)> = (0..1000).map(|i| (i as f32, 1.0)).collect();
-        spike[500].1 = 9.0;
-        let e = envelope(&spike, 0.0, 999.0, 50);
-        assert!(e.len() <= 100 && e.iter().any(|p| p.1 == 9.0));
-        let tail: Vec<(f32, f32)> =
-            (0..1000).map(|i| (i as f32, if i < 990 { i as f32 } else { 2.0 })).collect();
-        let te = envelope(&tail, 0.0, 999.0, 50);
-        assert!(te.last() == Some(&(999.0, 2.0)) && te.windows(2).all(|w| w[0].0 <= w[1].0));
-
-        let a = Arc::new(vec![(0.0, 1.0), (1.0, 3.0)]);
-        let s1 = smoothed(&a, 0.5);
-        assert!(Arc::ptr_eq(&s1, &smoothed(&a, 0.5)));
-        let b = Arc::new(vec![(0.0, 1.0), (1.0, 3.0)]);
-        assert!(!Arc::ptr_eq(&s1, &smoothed(&b, 0.5)) && !Arc::ptr_eq(&s1, &smoothed(&a, 0.9)));
-
-        let s = ema(&[(0.0, 2.0), (1.0, f32::NAN), (2.0, f32::INFINITY), (3.0, 6.0)], 0.5);
-        assert!(s.len() == 2 && s.iter().all(finite_pt) && (s[0].1 - 2.0).abs() < 1e-4);
-        assert!(ema(&[(0.0, 3.0), (1.0, 5.0)], 1.0).iter().all(|p| p.1.is_finite()));
-        assert!(ema(&[(0.0, 3.0), (1.0, 5.0)], f32::NAN).iter().all(|p| p.1.is_finite()));
-        let mut dense: Vec<(f32, f32)> = (0..400).map(|i| (i as f32, 1.0)).collect();
-        for p in &mut dense[100..200] {
-            p.1 = f32::NAN;
+    fn slots_ema_envelope_and_memo() {
+        let mut slots = ComparisonSlots::default();
+        for (ids, want) in [
+            (&["a", "b", "c", "d"][..], &[0, 1, 2, 3][..]),
+            (&["c", "a", "d", "b"], &[2, 0, 3, 1]),
+            (&["d", "a", "c", "e"], &[3, 0, 2, 1]),
+            (&[], &[]),
+            (&["b", "e"], &[0, 1]),
+        ] {
+            slots.sync(&ids.iter().map(|&s| s.into()).collect::<Vec<_>>());
+            assert_eq!(ids.iter().map(|&id| slots.slot(id)).collect::<Vec<_>>(), want);
         }
+        let flat: Vec<_> = (0..10).map(|i| (i as f32, 5.)).collect();
+        assert!(ema(&flat, 0.9).iter().all(|p| (p.1 - 5.).abs() < 1e-4));
+        let mut spike: Vec<_> = (0..1000).map(|i| (i as f32, 1.)).collect();
+        spike[500].1 = 9.;
+        let e = envelope(&spike, 0., 999., 50);
+        assert!(e.len() <= 100 && e.iter().any(|p| p.1 == 9.));
+        let tail: Vec<_> = (0..1000).map(|i| (i as f32, if i < 990 { i as f32 } else { 2. })).collect();
+        let te = envelope(&tail, 0., 999., 50);
+        assert!(te.last() == Some(&(999., 2.)) && te.windows(2).all(|w| w[0].0 <= w[1].0));
+        let (a, b) = (Arc::new(vec![(0., 1.), (1., 3.)]), Arc::new(vec![(0., 1.), (1., 3.)]));
+        let s1 = smoothed(&a, 0.5);
+        assert!(Arc::ptr_eq(&s1, &smoothed(&a, 0.5)) && !Arc::ptr_eq(&s1, &smoothed(&b, 0.5)));
+        assert!(!Arc::ptr_eq(&s1, &smoothed(&a, 0.9)));
+        let s = ema(&[(0., 2.), (1., f32::NAN), (2., f32::INFINITY), (3., 6.)], 0.5);
+        assert!(s.len() == 2 && s.iter().all(finite_pt) && (s[0].1 - 2.).abs() < 1e-4);
+        assert!(ema(&[(0., 3.), (1., 5.)], 1.).iter().all(|p| p.1.is_finite()));
+        assert!(ema(&[(0., 3.), (1., 5.)], f32::NAN).iter().all(|p| p.1.is_finite()));
+        let mut dense: Vec<_> = (0..400).map(|i| (i as f32, 1.)).collect();
+        dense[100..200].iter_mut().for_each(|p| p.1 = f32::NAN);
         dense[399].1 = f32::INFINITY;
-        let env = envelope(&dense, 0.0, 399.0, 20);
-        assert!(!env.is_empty() && env.iter().all(finite_pt) && env.last() == Some(&(398.0, 1.0)));
-        assert!(envelope(&dense, 0.0, 399.0, 0).iter().all(|p| p.1.is_finite()));
+        let env = envelope(&dense, 0., 399., 20);
+        assert!(!env.is_empty() && env.iter().all(finite_pt) && env.last() == Some(&(398., 1.)));
+        assert!(envelope(&dense, 0., 399., 0).iter().all(|p| p.1.is_finite()));
     }
 
     #[test]
-    fn cursor_snapping_and_nearest_point() {
+    fn cursor_snapping_nearest_and_easing() {
         let s = series("a", (0..=40).map(|i| (i as f32, 0.5)).collect());
         assert_eq!((cursor_x(&s, 100., 0., 120.), cursor_x(&s, 39.6, 0., 120.)), (None, Some(40.)));
-        let vis = vec![(9.9, 1.0), (10.2, 2.0), (20.1, 3.0)];
+        let vis = vec![(9.9, 1.), (10.2, 2.), (20.1, 3.)];
         assert_eq!(
-            (nearest_in_range(&vis, 10.0, 10.0, 20.0), nearest_in_range(&vis, 20.0, 10.0, 20.0)),
+            (nearest_in_range(&vis, 10., 10., 20.), nearest_in_range(&vis, 20., 10., 20.)),
             (Some(1), Some(1))
         );
-        assert_eq!(cursor_x(&series("a", vis), 10.0, 10.0, 20.0), Some(10.2));
-        assert_eq!(cursor_x(&series("b", vec![(5.0, 1.0)]), 10.0, 10.0, 20.0), None);
-        let curve = [(0.0, 1.0), (0.2, 0.9), (0.4, 0.5)];
+        assert_eq!(cursor_x(&series("a", vis), 10., 10., 20.), Some(10.2));
+        assert_eq!(cursor_x(&series("b", vec![(5., 1.)]), 10., 10., 20.), None);
+        let curve = [(0., 1.), (0.2, 0.9), (0.4, 0.5)];
+        let p = vec![(0., 0.), (1., 0.), (2., 0.)];
+        let nan = vec![(0., 1.), (1., f32::NAN), (2., 3.)];
         assert_eq!((value_near(&curve, 0.41, 1.), value_near(&curve, 0.9, 1.)), (Some(0.5), None));
-        let p = vec![(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)];
-        assert_eq!((nearest(&p, 1.4), nearest(&p, 1.6), nearest(&p, -3.0)), (Some(1), Some(2), Some(0)));
-        assert_eq!((nearest(&[], 1.0), nearest(&p, f32::NAN)), (None, None));
-        assert_eq!((value_near(&p, f32::NAN, 2.0), value_at(&p, Some(f32::NAN), 0.0, 2.0)), (None, None));
-        let with_nan = vec![(0.0, 1.0), (1.0, f32::NAN), (2.0, 3.0)];
-        assert_eq!((value_near(&with_nan, 1.0, 2.0), value_at(&with_nan, None, 0.0, 2.0)), (None, Some(3.0)));
-        assert_eq!(cursor_x(&series("a", p), f32::NAN, 0.0, 2.0), None);
-    }
+        assert_eq!((nearest(&p, 1.4), nearest(&p, 1.6), nearest(&p, -3.)), (Some(1), Some(2), Some(0)));
+        assert_eq!(
+            (nearest(&[], 1.), nearest(&p, f32::NAN), value_near(&p, f32::NAN, 2.)),
+            (None, None, None)
+        );
+        assert_eq!(
+            (value_at(&p, Some(f32::NAN), 0., 2.), cursor_x(&series("a", p), f32::NAN, 0., 2.)),
+            (None, None)
+        );
+        assert_eq!((value_near(&nan, 1., 2.), value_at(&nan, None, 0., 2.)), (None, Some(3.)));
 
-    #[test]
-    fn tween_and_ease_frame_behaviour() {
-        let from = [(0.0, 0.0), (1.0, 1.0)];
-        let to = [(0.0, 0.0), (1.0, 3.0), (2.0, 5.0)];
-        assert_eq!(tween(&from, &to, 0.0), vec![(0.0, 0.0), (1.0, 1.0), (1.0, 1.0)]);
-        assert_eq!(tween(&from, &to, 0.5), vec![(0.0, 0.0), (1.0, 2.0), (1.5, 3.0)]);
-        assert_eq!(tween(&from, &to, 1.0), to.to_vec());
+        let (from, to) = ([(0., 0.), (1., 1.)], [(0., 0.), (1., 3.), (2., 5.)]);
+        assert_eq!(tween(&from, &to, 0.), [(0., 0.), (1., 1.), (1., 1.)]);
+        assert_eq!(tween(&from, &to, 0.5), [(0., 0.), (1., 2.), (1.5, 3.)]);
+        assert_eq!(tween(&from, &to, 1.), to);
         assert!(
             is_append(&from, &to)
-                && !is_append(&from, &[(5.0, 0.0), (6.0, 1.0)])
-                && !is_append(&from, &[(0.0, 0.0)])
+                && !is_append(&from, &[(5., 0.), (6., 1.)])
+                && !is_append(&from, &[(0., 0.)])
         );
 
         let (id, t0) = (SharedString::from("test-rebuilt"), Instant::now());
@@ -453,23 +451,27 @@ mod tests {
         for _ in 0..4 {
             assert!(ease_frame(&id, key(), &[pts(10)], t0, false).is_none());
         }
-        assert!(ease_frame(&id, key(), &[pts(11)], t0, false).is_some());
         let later = t0 + Duration::from_millis(300);
+        assert!(ease_frame(&id, key(), &[pts(11)], t0, false).is_some());
         assert!(ease_frame(&id, key(), &[pts(11)], later, false).is_none());
         assert!(ease_frame(&id, (2, vec!["a".into()]), &[pts(12)], later, false).is_none());
         let long = SharedString::from("test-long");
         assert!(ease_frame(&long, key(), &[pts(600)], t0, false).is_none());
         assert!(ease_frame(&long, key(), &[pts(601)], t0, false).is_none());
 
-        let hide = SharedString::from("test-hide");
+        let (hide, mid) = (SharedString::from("test-hide"), t0 + Duration::from_millis(100));
         let names =
             |n: usize| (7u64, (0..n).map(|i| SharedString::from(format!("s{i}"))).collect::<Vec<_>>());
-        assert!(ease_frame(&hide, names(2), &[pts(10), pts(10)], t0, false).is_none());
-        assert!(ease_frame(&hide, names(1), &[pts(10)], t0, false).is_none());
-        assert!(ease_frame(&hide, names(2), &[pts(10), pts(10)], t0, false).is_none());
-        assert!(ease_frame(&hide, names(2), &[pts(11), pts(11)], t0, false).is_some());
-        let mid = t0 + Duration::from_millis(100);
-        assert!(ease_frame(&hide, names(2), &[pts(11), pts(11)], mid, true).is_none());
-        assert!(ease_frame(&hide, names(2), &[pts(11), pts(11)], mid, false).is_none());
+        for (n, len, at, reduce, want) in [
+            (2, 10, t0, false, false),
+            (1, 10, t0, false, false),
+            (2, 10, t0, false, false),
+            (2, 11, t0, false, true),
+            (2, 11, mid, true, false),
+            (2, 11, mid, false, false),
+        ] {
+            let v: Vec<_> = (0..n).map(|_| pts(len)).collect();
+            assert_eq!(ease_frame(&hide, names(n), &v, at, reduce).is_some(), want);
+        }
     }
 }

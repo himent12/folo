@@ -1,8 +1,9 @@
 //! Line end marks, best-epoch rings, and direct end labels (matches Studio's `endMarks.ts` / `endLabels.ts`).
 
-use folo_ui::{App, Bounds, Hsla, PathBuilder, Pixels, Point, Window, fill, point, px, size};
+use folo_ui::{App, Bounds, Hsla, Pixels, Point, Window, fill, point, px, size};
 
-use super::{LineChart, Series, paint_text, text_width};
+use super::line::stroke_path;
+use super::{LineChart, Series, paint_rounded, paint_text, text_width};
 use crate::theme::{Theme, ty};
 
 pub const END_R: f32 = 3.;
@@ -67,7 +68,7 @@ pub fn is_ink(t: &Theme, c: Hsla) -> bool {
 }
 
 pub(super) fn disc(window: &mut Window, c: Point<Pixels>, r: f32, color: Hsla) {
-    window.paint_quad(fill(Bounds::centered_at(c, size(px(2. * r), px(2. * r))), color).corner_radii(px(r)));
+    paint_rounded(window, Bounds::centered_at(c, size(px(2. * r), px(2. * r))), r, color);
 }
 
 /// Paint a series end mark at `c` with a well-coloured halo.
@@ -80,19 +81,20 @@ pub fn paint_end(window: &mut Window, t: &Theme, c: Point<Pixels>, end: End, col
             disc(window, c, r, color);
         }
         End::Stopped => {
-            window
-                .paint_quad(fill(Bounds::centered_at(c, size(px(2. * r + 3.), px(2. * r + 3.))), t.bg_inset));
-            window.paint_quad(fill(Bounds::centered_at(c, size(px(2. * r), px(2. * r))), color));
+            for (s, ink) in [(2. * r + 3., t.bg_inset), (2. * r, color)] {
+                window.paint_quad(fill(Bounds::centered_at(c, size(px(s), px(s))), ink));
+            }
         }
         End::Failed => {
             for (w, ink) in [(4.5, t.bg_inset), (2., color)] {
                 for (a, b) in [((-r, -r), (r, r)), ((r, -r), (-r, r))] {
-                    let mut p = PathBuilder::stroke(px(w));
-                    p.move_to(point(c.x + px(a.0), c.y + px(a.1)));
-                    p.line_to(point(c.x + px(b.0), c.y + px(b.1)));
-                    if let Ok(path) = p.build() {
-                        window.paint_path(path, ink);
-                    }
+                    stroke_path(
+                        window,
+                        &[point(c.x + px(a.0), c.y + px(a.1)), point(c.x + px(b.0), c.y + px(b.1))],
+                        w,
+                        ink,
+                        &[],
+                    );
                 }
             }
         }
@@ -148,20 +150,12 @@ pub(super) fn paint_end_names(
     let (at, more) = stack(&ys, f32::from(plot.top()), f32::from(plot.bottom()));
     for ((_, s), y) in named.iter().zip(at) {
         if let (Some(y), Some(ink)) = (y, s.end_label) {
-            paint_text(window, cx, &s.name, point(x, px(y - SLOT / 2.)), ink, ty::SM.size, false);
+            paint_text(window, cx, &s.name, point(x, px(y - SLOT / 2.)), ink, ty::SM.size);
         }
     }
     if more > 0 && plot.size.height >= px(SLOT) {
         let y = f32::from(plot.bottom()) - SLOT;
-        paint_text(
-            window,
-            cx,
-            &format!("+{more} more"),
-            point(x, px(y)),
-            t.text_tertiary,
-            ty::SM.size,
-            false,
-        );
+        paint_text(window, cx, &format!("+{more} more"), point(x, px(y)), t.text_tertiary, ty::SM.size);
     }
 }
 
@@ -198,37 +192,38 @@ mod tests {
 
     #[test]
     fn end_marks_best_merge_and_label_stacking() {
-        let ends = [(100., 50., 4.), (300., 50., 3.)];
-        let edge = BEST_R + 4. + MERGE_PX;
-        assert_eq!(merged_end((82., 50.), &ends), None);
-        assert_eq!(merged_end((100., 50.), &ends), Some(0));
-        assert_eq!(merged_end((97., 50.), &ends), Some(0));
-        assert_eq!(merged_end((100. - edge + 0.1, 50.), &ends), Some(0));
-        assert_eq!(merged_end((100. - edge, 50.), &ends), None);
-        assert_eq!(merged_end((299., 50.), &ends), Some(1));
-        assert_eq!(merged_end((10., 10.), &ends), None);
-
+        let (ends, edge) = ([(100., 50., 4.), (300., 50., 3.)], BEST_R + 4. + MERGE_PX);
+        for (x, y, want) in [
+            (82., 50., None),
+            (100., 50., Some(0)),
+            (97., 50., Some(0)),
+            (100. - edge + 0.1, 50., Some(0)),
+            (100. - edge, 50., None),
+            (299., 50., Some(1)),
+            (10., 10., None),
+        ] {
+            assert_eq!(merged_end((x, y), &ends), want);
+        }
         for t in [Theme::new(Mode::Dark), Theme::new(Mode::Light)] {
             let hue = t.chart_series[3];
             assert_eq!(end_ink(&t, End::Live, hue, false), t.accent_fill());
             assert_eq!(end_ink(&t, End::Live, t.text_primary, true), t.accent_fill());
             assert_eq!(end_ink(&t, End::Failed, t.text_primary, true), t.danger_text);
-            assert_eq!(end_ink(&t, End::Failed, hue, false), hue);
-            assert_eq!(end_ink(&t, End::Stopped, hue, false), hue);
-            assert_eq!(end_ink(&t, End::Done, hue, false), hue);
+            for e in [End::Failed, End::Stopped, End::Done] {
+                assert_eq!(end_ink(&t, e, hue, false), hue);
+            }
             assert!(is_ink(&t, t.text_primary) && is_ink(&t, t.text_tertiary) && !is_ink(&t, hue));
         }
         assert_eq!((end_radius(End::Live), end_radius(End::Stopped)), (END_R + LIVE_GROW, END_R));
-
         {
             use End::*;
             assert_eq!(Live.trailing(), Done);
             assert!([None, Done, Stopped, Failed].into_iter().all(|e| e.trailing() == e));
-            assert_eq!(one_live([Live, Live, Live]), vec![Live, Done, Done]);
-            assert_eq!(one_live([None, Done, Live, Live]), vec![None, Done, Live, Done]);
+            assert_eq!(one_live([Live, Live, Live]), [Live, Done, Done]);
+            assert_eq!(one_live([None, Done, Live, Live]), [None, Done, Live, Done]);
             assert_eq!(
                 (one_live([Stopped, Stopped]), one_live([Failed, Failed])),
-                (vec![Stopped, Stopped], vec![Failed, Failed])
+                (vec![Stopped; 2], vec![Failed; 2])
             );
         }
 
@@ -236,9 +231,10 @@ mod tests {
         let (at, _) = stack(&[100., 101., 30.], 0., 200.);
         let (a, b) = (at[0].unwrap(), at[1].unwrap());
         assert!((b - a).abs() >= SLOT - 1e-4 && a <= 101. && b >= 100. && at[2] == Some(30.));
-        let (clamped, _) = stack(&[195., 196., 197.], 0., 200.);
-        assert!(clamped.iter().flatten().all(|&y| (SLOT / 2. ..=200. - SLOT / 2.).contains(&y)));
-        assert_eq!(stack(&[-20.], 0., 200.).0, vec![Some(SLOT / 2.)]);
+        assert!(
+            stack(&[195., 196., 197.], 0., 200.).0.into_iter().flatten().all(|y| (8. ..=192.).contains(&y))
+        );
+        assert_eq!(stack(&[-20.], 0., 200.).0, [Some(SLOT / 2.)]);
         let (folded, more) = stack(&[10., 20., 30., 40.], 0., 48.);
         assert_eq!((more, folded.iter().flatten().count(), folded[2], folded[3]), (2, 2, None, None));
         assert_eq!(stack(&[10.], 0., 8.), (vec![None], 1));
