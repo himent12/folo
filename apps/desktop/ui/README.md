@@ -178,11 +178,14 @@ secrets or free-form text. Desktop's shared controls opt in as follows.
 - Focus Training charts on a Run to read the epoch and values. Left and Right step through epochs,
   Up and Down switch metrics, Home and End jump, and Escape clears the cursor. Loss reports raw values
   for visible series, including when the plotted curve is smoothed.
+- On a model, focus the confusion matrix. The arrow keys change the cell. Its read-only value reports
+  class numbers, count and row share. The last row covers false positives and the last column covers
+  misses. Use `--scenario model+matrix-focus` to try it.
 
 Run `ui\examples\uia-smoke.ps1 -Exe "$env:CARGO_TARGET_DIR\debug\folo-desktop.exe"` from
 `apps/desktop` after building Desktop. It runs the demo and a .NET UI Automation client on a private
 desktop via `tools/sandbox-run.ps1`. The client verifies navigation, focus, bounds, opening and closing
-a dialog, numeric edits, sliders, dropdowns, segmented choices, the Run readout, annotation selection and
+a dialog, numeric edits, sliders, dropdowns, segmented choices, Run and matrix readouts, annotation selection and
 reclassification, rejection of stale and disabled actions and the state change of a switch. UI Automation clients
 can activate a window even when it is off screen. Use this sandbox for real client checks.
 

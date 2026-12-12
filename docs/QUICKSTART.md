@@ -240,12 +240,15 @@ folo serve                      # http://127.0.0.1:7878
   on a phone to save an annotated PNG or the detections as JSON. In **Compare A/B**, open **Models** to
   change either model or its compute location. After zooming in, focus the image and use the arrow keys to
   pan. Hold **Shift** for larger steps or press **Home** to centre the view. The two images move together.
-  Focus the split handle to adjust how much of the image each model covers.
+  On phones, choose **Stacked** to see both images or **Split** to slide between them. Focus the split
+  handle to adjust how much of the image each model covers. A and B count detections at the current
+  settings. An extra detection might be a false positive, so check the boxes before choosing a model.
 - **World Models.** With an empty workspace, open **World Models** in Studio and choose **Generate dataset**.
   Once a dataset is available, choose **New world run**. With a model ready, click or tab to the live frame in
   **Playground** to use the action keys. Press **Escape** to return focus to **Keyboard controls**.
   If **Previous frame** appears, the image is from the step shown in the warning. **Retry frame** tries
-  to display the current step again without advancing the simulation.
+  to display the current step again without advancing the simulation. On a phone, **Back to frame**
+  returns from **Session settings** to the simulation.
   **Compare branches** previews several choices from the same step without changing the live session.
   For repeatable starts, enter a nonnegative whole number as the seed in **Session settings**.
 - **Models.** Models are the finished runs' weights, plus every `.folo` file under `<data dir>/models/`. To bring in

@@ -189,7 +189,8 @@ for a remote FOLO server and `--scenario cloud-connect+colab` for Colab.
 On Windows, [UI Automation](ui/README.md#windows-ui-automation) exposes the sidebar, named buttons and
 switches, numeric New run fields, and selected sliders, dropdowns and segmented controls. Focus Training
 charts to read the epoch and values. Arrow keys move through measurements and switch metrics. Loss readings
-use raw values. Training datasets announce split and class counts. Model choices announce architecture,
+use raw values. On a model, focus the confusion matrix and use the arrows to hear the actual and predicted
+class numbers, count and row percentage. Training datasets announce split and class counts. Model choices announce architecture,
 input size and available scores. Annotation rows report class number, dimensions and selection. File paths
 and user-supplied names stay private. Custom canvases and controls without a public name still need the
 app’s keyboard shortcuts.
@@ -202,8 +203,9 @@ and its review status. Small windows let you jump between the image and **Agent*
 In **World Models → Playground**, the live frame sits beside a directional pad for the built-in Arena actions.
 Click a direction or **No-op** to advance one step. Custom action sets keep their own controls. **Compare branches**
 previews different actions from that step without advancing the session. If a new image fails to load,
-**Previous frame** identifies the step on screen. Reset clears the previous simulation’s image. Use
-`--scenario world` for this layout.
+**Previous frame** identifies the step on screen. **Retry frame** fetches the current image again without
+stepping the simulation. Reset clears the previous simulation’s image. Use `--scenario world+frame-error`
+to check recovery. In short windows, the frame header also shows reward, latency and completion.
 
 ## Window
 

@@ -36,7 +36,9 @@ images you may not share with them.
    place, not copied). A job holds up to 10000 images; JPEG, PNG, BMP and WebP.
 3. **Pick the agent and press Label.** Images turn from pending to labeled as the calls come back; the panel
    shows progress, the tokens the agent reported, and the log. Stop ends the run at once and keeps what is done.
-4. **Review.** On a touch screen, tap a box to select it or swipe to scroll. Choose **Draw** to draw, move
+4. **Review.** If the picture fails to load, use **Retry** on the image. Studio keeps your draft and
+   pauses editing, saving and approval until you can see the image. You can still move to another image.
+   On a touch screen, tap a box to select it or swipe to scroll. Choose **Draw** to draw, move
    or resize by dragging, then **Done** to scroll again. **Add box** starts a box in the centre of the image.
    Drag from the centre of a small box to move it, or from a handle to resize it. The header counts unsaved
    boxes as you work. Use **Next unlabeled** to jump to an image that still needs boxes.

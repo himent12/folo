@@ -201,7 +201,9 @@ Detections (class, size, a confidence bar and its value; Studio's Classes filter
 section; selecting a row selects its box); Timing. Studio docks zoom below the image on phones and below both
 images in comparison mode. Keep A/B captions outside the image and the split handle inside the stage, even
 at 0% and 100%. Measure the split across the visible image, excluding the gutters. Keep both panes aligned
-when panning by keyboard or pointer. *Arrangement from Desktop →
+when panning by keyboard or pointer. Show signed detection counts in neutral ink. More boxes can mean
+more false positives. Keep the inspected model’s name and confidence setting beside its results.
+*Arrangement from Desktop →
 Studio (its model picker sat in the page header, and the detections table under the image made the page two screens
 long).* Studio's phone layout keeps the bottom sheet, a labeled Replace action by the image and one Export
 menu for PNG and JSON. Selected boxes have handles and a halo so adjacent labels can stay legible.
@@ -225,7 +227,7 @@ align branch previews to the same step. On touch screens, Studio lets a swipe sc
 **Draw**. In Desktop, **Add box** focuses the canvas for arrow-key edits. Shortcuts keeps help nearby and
 compact windows have jumps between review and agent controls. In Studio, the World Playground shows when
 the live frame has keyboard focus. Escape moves focus to Keyboard controls. Both apps label the last good
-image with its own step if the next frame fails to load. Reset clears the image. Studio can retry the same
+image with its own step if the next frame fails to load. Reset clears the image. Both apps can retry the same
 frame without sending another action.
 
 ## 5. What does not change
