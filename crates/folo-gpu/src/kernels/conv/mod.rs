@@ -141,7 +141,7 @@ impl Conv2dDesc {
         let (oh, ow) = self.output()?;
         let (kh, kw) = self.win.kernel;
         check_strided_input(
-            "conv2d",
+            ("conv2d", "conv2d input"),
             x,
             self.n,
             prod(&[self.c_in, self.h, self.w])?,
@@ -202,7 +202,7 @@ impl Conv2dDesc {
 }
 
 pub(super) fn check_strided_input(
-    op: &str,
+    (op, input_label): (&str, &str),
     x: &wgpu::Buffer,
     n: usize,
     image: usize,
@@ -220,7 +220,7 @@ pub(super) fn check_strided_input(
             .ok_or_else(|| shape_err(format!("{op}: input extent overflows")))?,
         _ => 0,
     };
-    check_buf(x, last, dtype, &format!("{op} input"))
+    check_buf(x, last, dtype, input_label)
 }
 
 fn check_grad_desc(ctx: &GpuContext, d: &Conv2dDesc) -> Result<(usize, usize)> {

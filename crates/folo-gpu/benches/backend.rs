@@ -275,51 +275,54 @@ fn main() {
         net.params().iter().map(|p| p.numel()).sum::<usize>() as f64 / 1e6,
         net.gflops()
     );
-    let x = Tensor::zeros([1, 3, 640, 640]).to_device(dev).unwrap();
-    let (inf, tr) = (net.to(dev, false), net.to(dev, true));
-    for (name, is_inf) in [("infer", true), ("train fwd+bwd", false)] {
-        let run = || {
-            if is_inf {
-                drop(inf.forward(&x, false).unwrap());
-            } else {
-                sum_loss(&tr.forward(&x, true).unwrap(), false).backward().unwrap();
-            }
-        };
-        let _g = is_inf.then(no_grad);
-        run();
-        sync(dev);
-        let before = ctx.work_stats();
-        run();
-        sync(dev);
-        let after = ctx.work_stats();
-        println!(
-            "{name}: {} dispatches, {} submissions per pass",
-            after.dispatches - before.dispatches,
-            after.submissions - before.submissions
-        );
-    }
-    if common::env_flag("FOLO_BENCH_PROFILE") {
-        let _g = no_grad();
-        for _ in 0..5 {
-            drop(inf.forward(&x, false).unwrap());
+    {
+        let x = Tensor::zeros([1, 3, 640, 640]).to_device(dev).unwrap();
+        let (inf, tr) = (net.to(dev, false), net.to(dev, true));
+        for (name, is_inf) in [("infer", true), ("train fwd+bwd", false)] {
+            let run = || {
+                if is_inf {
+                    drop(inf.forward(&x, false).unwrap());
+                } else {
+                    sum_loss(&tr.forward(&x, true).unwrap(), false).backward().unwrap();
+                }
+            };
+            let _g = is_inf.then(no_grad);
+            run();
             sync(dev);
-        }
-        for _ in 0..5 {
-            let t0 = Instant::now();
-            let out = inf.forward(&x, false).unwrap();
-            let t1 = t0.elapsed().as_secs_f64() * 1e3;
-            ctx.flush();
-            let t2 = t0.elapsed().as_secs_f64() * 1e3;
+            let before = ctx.work_stats();
+            run();
             sync(dev);
-            let t3 = t0.elapsed().as_secs_f64() * 1e3;
-            drop(out);
-            let t4 = Instant::now();
-            sync(dev);
+            let after = ctx.work_stats();
             println!(
-                "encode {t1:.2} ms, flush {t2:.2}, sync {t3:.2}; empty sync {:.3} ms; pool {:?}",
-                t4.elapsed().as_secs_f64() * 1e3,
-                ctx.pool_stats()
+                "{name}: {} dispatches, {} submissions per pass",
+                after.dispatches - before.dispatches,
+                after.submissions - before.submissions
             );
+        }
+        drop(tr);
+        if common::env_flag("FOLO_BENCH_PROFILE") {
+            let _g = no_grad();
+            for _ in 0..5 {
+                drop(inf.forward(&x, false).unwrap());
+                sync(dev);
+            }
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let out = inf.forward(&x, false).unwrap();
+                let t1 = t0.elapsed().as_secs_f64() * 1e3;
+                ctx.flush();
+                let t2 = t0.elapsed().as_secs_f64() * 1e3;
+                sync(dev);
+                let t3 = t0.elapsed().as_secs_f64() * 1e3;
+                drop(out);
+                let t4 = Instant::now();
+                sync(dev);
+                println!(
+                    "encode {t1:.2} ms, flush {t2:.2}, sync {t3:.2}; empty sync {:.3} ms; pool {:?}",
+                    t4.elapsed().as_secs_f64() * 1e3,
+                    ctx.pool_stats()
+                );
+            }
         }
     }
     println!(

@@ -303,7 +303,8 @@ impl GpuContext {
     }
 
     pub(super) fn sweep_binds(&self, b: &mut Batch) {
-        match self.pool().take_retired() {
+        let retired = self.pool().take_retired();
+        match retired {
             Retired::None => {}
             Retired::Some(ids) => b.binds.retire(&ids),
             Retired::All => b.binds.clear(),

@@ -39,23 +39,23 @@ fn main() {
             shapes.iter().map(|&s| Tensor::randn(s, 0.0, 1.0, &mut rng).to_device(dev).unwrap()).collect();
         let refs: Vec<&Tensor> = tensors.iter().collect();
         ctx.sync().unwrap();
-        let (mut seq_subs, mut bat_subs) = (0u64, 0u64);
-        let (seq_ms, bat_ms) = compare_rounds(
-            5,
-            30,
-            || {
-                let s0 = ctx.work_stats().submissions;
+        let (mut seq_r, mut bat_r, mut seq_subs, mut bat_subs) =
+            (Vec::with_capacity(ROUNDS), Vec::with_capacity(ROUNDS), 0u64, 0u64);
+        for _ in 0..ROUNDS {
+            let s0 = ctx.work_stats().submissions;
+            seq_r.push(common::time_ms(5, 30, || {
                 for t in &refs {
                     black_box(pollster::block_on(folo_gpu::download_async(&ctx, t)).unwrap());
                 }
-                seq_subs = ctx.work_stats().submissions - s0;
-            },
-            || {
-                let s0 = ctx.work_stats().submissions;
+            }));
+            seq_subs = (ctx.work_stats().submissions - s0) / 35;
+            let s1 = ctx.work_stats().submissions;
+            bat_r.push(common::time_ms(5, 30, || {
                 black_box(folo_gpu::download_many(&ctx, &refs).unwrap());
-                bat_subs = ctx.work_stats().submissions - s0;
-            },
-        );
+            }));
+            bat_subs = (ctx.work_stats().submissions - s1) / 35;
+        }
+        let (seq_ms, bat_ms) = (common::median(seq_r), common::median(bat_r));
         println!(
             "{name:<34} {seq_ms:>10.3} {bat_ms:>10.3} {:>7.2}x {seq_subs:>5} -> {bat_subs:<4}",
             seq_ms / bat_ms

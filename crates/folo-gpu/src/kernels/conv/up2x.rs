@@ -142,7 +142,15 @@ pub fn conv2d_up2x(
     let (oh2, ow2) = u.scaled_hw("conv2d_up2x")?;
     let out_elems = prod(&[u.n, u.c_out, oh2, ow2])?;
     let image = prod(&[u.c_in, u.h, u.w])?;
-    check_strided_input("conv2d_up2x", x, u.n, image, at.offset, at.n_stride, u.dtype)?;
+    check_strided_input(
+        ("conv2d_up2x", "conv2d_up2x input"),
+        x,
+        u.n,
+        image,
+        at.offset,
+        at.n_stride,
+        u.dtype,
+    )?;
     check_buf(weight, prod(&[u.c_out, u.c_in, 9])?, u.dtype, "conv2d_up2x weight")?;
     if let Some(b) = bias {
         check_buf(b, u.c_out, u.dtype, "conv2d_up2x bias")?;
