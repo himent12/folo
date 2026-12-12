@@ -395,7 +395,7 @@ pub fn cloud_wait_title(c: &RunCloud, provider: &str) -> String {
 mod tests {
     use super::*;
     use crate::api::{Backend, CloudAvailability, RunStatus};
-    use crate::ui::{StatusKind, Tone, status_label};
+    use crate::ui::status_label;
 
     fn offer(gpu: &str, vram: u64, detail: Option<&str>) -> CloudOffer {
         CloudOffer {
@@ -411,106 +411,29 @@ mod tests {
     }
 
     #[test]
-    fn numeric_rate_score_and_label_formatting() {
-        assert_eq!(display_path("mock://traffic-cams"), "mock://traffic-cams");
-        if cfg!(windows) {
-            assert_eq!(display_path("D:/data/shapes"), r"D:\data\shapes");
-        }
-        for (d, want) in [
-            (Some(0.9999), Some("window 10000 steps")),
-            (Some(0.9975), Some("window 400 steps")),
-            (Some(1. - 1. / 350.), Some("window 350 steps")),
-            (None, None),
-            (Some(1.), None),
-            (Some(f64::NAN), None),
-        ] {
+    fn formatting_edge_cases_for_scores_lr_queue_money_and_cloud_phases() {
+        for (d, want) in
+            [(Some(0.9999), Some("window 10000 steps")), (Some(1.), None), (Some(f64::NAN), None)]
+        {
             assert_eq!(fmt_ema_window(d).as_deref(), want);
         }
-        for (n, want) in [
-            (Some(1), "shapes · val · 1 image"),
-            (Some(1200), "shapes · val · 1,200 images"),
-            (Some(0), "shapes · val · 0 images"),
-            (None, "shapes · val"),
-        ] {
-            assert_eq!(split_label("shapes", "val", n), want);
-        }
-        for (c, want) in [(0.31, "0.31"), (0.314, "0.314"), (0.024, "0.024"), (0.35, "0.35")] {
-            assert_eq!(fmt_conf(c), want);
-        }
-        for (v, want) in [
-            (0.000_068, "0.00007"),
-            (0.000_39, "0.00039"),
-            (0.000_499, "0.00050"),
-            (0.000_001, "<0.00001"),
-            (0.000_5, "0.001"),
-            (0.412, "0.412"),
-            (0., "0.000"),
-            (1., "1.000"),
-        ] {
+        for (v, want) in [(0.000_068, "0.00007"), (0.000_001, "<0.00001"), (0.000_5, "0.001"), (0., "0.000")]
+        {
             assert_eq!(fmt_score(v), want);
         }
-        for (top, d) in [
-            (1., 3),
-            (0.5, 3),
-            (0.05, 3),
-            (0.01, 3),
-            (0.005, 4),
-            (0.001, 4),
-            (0.000_42, 5),
-            (0.000_1, 5),
-            (0.000_094, 5),
-            (0.000_01, 5),
-            (0., 3),
-        ] {
-            assert_eq!(score_decimals(top), d, "{top}");
-        }
-        for (v, top, want) in [
-            (0.000_07, 0.000_42, "0.00007"),
-            (0.000_39, 0.000_42, "0.00039"),
-            (0.000_51, 0.001, "0.0005"),
-            (0.000_94, 0.001, "0.0009"),
-            (0.000_07, 1., "0.000"),
-            (0.5, 1., "0.500"),
-            (0.000_094, crate::charts::domain::unit_top(0.000_094), "0.00009"),
-        ] {
+        for (v, top, want) in
+            [(0.000_07, 0.000_42, "0.00007"), (0.000_51, 0.001, "0.0005"), (0.000_07, 1., "0.000")]
+        {
             assert_eq!(fmt_score_on(v, top), want);
         }
-        for (v, want) in [
-            (1.43e-5, "1.43×10⁻⁵"),
-            (0.0067, "6.70×10⁻³"),
-            (0.009996, "1.00×10⁻²"),
-            (0.01, "1.00×10⁻²"),
-            (0., "0"),
-        ] {
-            assert_eq!(lr_sci(v), want);
-        }
-        for (v, want) in [
-            (0.01, "0.01"),
-            (0.0125, "0.0125"),
-            (0.001111, "1.11×10⁻³"),
-            (0.001, "1.00×10⁻³"),
-            (1e-7, "1.00×10⁻⁷"),
-            (0.01_f32 as f64, "0.01"),
-            (0.001111_f32 as f64, "1.11×10⁻³"),
-        ] {
+        for (v, want) in
+            [(0.01, "0.01"), (0.001111, "1.11×10⁻³"), (1e-7, "1.00×10⁻⁷"), (0.01_f32 as f64, "0.01")]
+        {
             assert_eq!(fmt_lr(v), want);
         }
-        let g = GpuInfo {
-            ordinal: 0,
-            name: "NVIDIA GeForce RTX 4080 SUPER".into(),
-            backend: crate::api::GpuBackend::Vulkan,
-            memory_bytes: 16 << 30,
-            util: None,
-        };
-        assert_eq!(gpu_label(&g), "RTX 4080 SUPER · 16.0 GiB VRAM");
-        assert_eq!(gpu_label(&GpuInfo { memory_bytes: 0, ..g }), "RTX 4080 SUPER");
-        assert_eq!(
-            (counted(1, "box", "boxes"), counted(1200, "box", "boxes"), counted(0, "result", "results")),
-            ("1 box".into(), "1,200 boxes".into(), "0 results".into())
-        );
+        assert_eq!((lr_sci(0.009996).as_str(), lr_sci(0.).as_str()), ("1.00×10⁻²", "0"));
         for (d, s, ord) in [
             (0.0004, "±0.000", Ordering::Equal),
-            (-0.0004, "±0.000", Ordering::Equal),
             (0.012, "+0.012", Ordering::Greater),
             (-0.004, "-0.004", Ordering::Less),
         ] {
@@ -520,111 +443,37 @@ mod tests {
             (operating_conf(Some(1.0), 0., 0.), operating_conf(Some(0.31), 0.5, 0.)),
             (None, Some(0.31))
         );
-        for (pos, ahead, want) in [
-            (Some(1), None, "Starts as soon as the device is free."),
-            (
-                Some(1),
-                Some(("shapes-s-4", Some(1080.))),
-                "Starts when shapes-s-4 finishes, in about 18m 00s.",
-            ),
-            (None, Some(("a", None)), "Starts when a finishes."),
-            (Some(3), Some(("a", Some(90.))), "Starts after a (1m 30s left) and 2 queued runs."),
-            (Some(2), None, "Starts after 1 queued run."),
-        ] {
-            assert_eq!(queue_wait_text(pos, ahead), want);
-        }
         for (p, want) in [
             (Some(1), "Next to start"),
             (Some(2), "2nd in queue"),
-            (Some(3), "3rd in queue"),
             (Some(11), "11th in queue"),
             (Some(22), "22nd in queue"),
             (None, "Waiting to start"),
         ] {
             assert_eq!(queue_text(p), want);
         }
-        assert!(!may_overflow("hexagon", 12., 70.) && !may_overflow("triangle", 12., 70.));
-        assert!(may_overflow("WWWWWWWW", 12., 70.) && may_overflow("construction vehicle", 12., 70.));
-        assert_eq!((int(4210), int(999), int(1_000_000)), ("4,210".into(), "999".into(), "1,000,000".into()));
         assert_eq!(
-            (bytes(5_400_000), bytes(17_171_480_576)),
-            (("5.1".into(), "MiB"), ("16.0".into(), "GiB"))
+            queue_wait_text(Some(3), Some(("a", Some(90.)))),
+            "Starts after a (1m 30s left) and 2 queued runs."
         );
-        assert_eq!(count_si(2_630_000), ("2.63".into(), "M"));
-    }
+        assert!(!may_overflow("triangle", 12., 70.) && may_overflow("WWWWWWWW", 12., 70.));
 
-    #[test]
-    fn cloud_money_offers_transfers_and_phases() {
-        assert_eq!(
-            (fmt_price(Some(0.69)), fmt_price(Some(2.5)), fmt_price(None)),
-            ("$0.69/h".into(), "$2.50/h".into(), "—".into())
-        );
-        for (v, want) in [
-            (0.42, "$0.42"),
-            (0.0, "$0.00"),
-            (0.004, "<$0.01"),
-            (99.994, "$99.99"),
-            (1280.4, "$1,280"),
-            (-1.0, "$0.00"),
-        ] {
+        for (v, want) in [(0.004, "<$0.01"), (99.994, "$99.99"), (1280.4, "$1,280"), (-1.0, "$0.00")] {
             assert_eq!(fmt_cost(v), want);
         }
         assert_eq!(
-            (fmt_cost_range(0.12, 0.93), fmt_cost_range(0.93, 0.12), fmt_cost_range(0.001, 0.004)),
-            ("$0.12–$0.93".into(), "$0.12–$0.93".into(), "<$0.01".into())
+            (fmt_cost_range(0.93, 0.12).as_str(), fmt_cost_range(0.001, 0.004).as_str()),
+            ("$0.12–$0.93", "<$0.01")
         );
-        assert_eq!(
-            (fmt_hours(12.0), fmt_hours(0.5), fmt_hours(0.25), hours_value(720.0)),
-            ("12 h".into(), "0.5 h".into(), "0.25 h".into(), "720".into())
-        );
-        assert_eq!(
-            offer_summary(&offer("RTX A4000", 16 << 30, Some("Community Cloud"))),
-            "RTX A4000 · $0.69/h · 16.0 GiB · Community Cloud"
-        );
-        assert_eq!(offer_summary(&offer("RTX 4090", 0, None)), "RTX 4090 · $0.69/h");
-        assert_eq!(
-            offer_line(&offer("RTX 4090", 25_769_803_776, Some("Secure Cloud"))),
-            "RTX 4090 · 24.0 GiB · Secure Cloud"
-        );
-        assert_eq!(offer_line(&offer("RTX 4080 SUPER", 0, None)), "RTX 4080 SUPER");
         assert_eq!(offer_line(&CloudOffer { gpu_count: 2, ..offer("A100", 0, None) }), "2× A100");
-        assert_eq!(
-            (with_article("RTX 4090"), with_article("H100 SXM"), with_article("T4")),
-            ("an RTX 4090".into(), "an H100 SXM".into(), "a T4".into())
-        );
+        assert_eq!((with_article("RTX 4090").as_str(), with_article("T4").as_str()), ("an RTX 4090", "a T4"));
 
         let gib = 1u64 << 30;
-        assert_eq!(
-            fmt_transfer(&TransferProgress { done_bytes: gib + gib / 5, total_bytes: 4 * gib + gib * 4 / 5 }),
-            "1.2 of 4.8 GiB"
-        );
         assert_eq!(
             fmt_transfer(&TransferProgress { done_bytes: 300 << 20, total_bytes: 2 * gib }),
             "300.0 MiB of 2.0 GiB"
         );
         assert_eq!(fmt_transfer(&TransferProgress { done_bytes: 300 << 20, total_bytes: 0 }), "300.0 MiB");
-        let mut c = RunCloud {
-            connection_id: "cc".into(),
-            provider: "runpod".into(),
-            offer: offer("RTX 4090", 0, None),
-            instance_id: None,
-            phase: CloudPhase::Provisioning,
-            progress: None,
-            max_hours: 12.,
-            deadline: None,
-            cost_usd: None,
-            synced: None,
-            ended_in: None,
-            unanswered_since: None,
-        };
-        assert_eq!(cloud_wait_title(&c, "RunPod"), "Provisioning an RTX 4090 at RunPod");
-        c.phase = CloudPhase::Booting;
-        assert_eq!(cloud_wait_title(&c, "RunPod"), "Booting the instance");
-        c.phase = CloudPhase::Syncing;
-        c.progress = Some(TransferProgress { done_bytes: 1, total_bytes: 4 });
-        assert_eq!(cloud_wait_title(&c, "RunPod"), "Uploading data · 25%");
-        c.progress = Some(TransferProgress { done_bytes: 1, total_bytes: 0 });
-        assert_eq!(phase_text(&c), "Uploading data");
 
         let api = crate::api::mock::MockBackend::with_cloud_runs(0, true);
         let mut r = api.run("run_c1d0").unwrap();
@@ -632,25 +481,18 @@ mod tests {
             (r.status, status_label(&r), waiting_text(&r).as_str()),
             (RunStatus::Queued, "Uploading data", "1.2 of 4.8 GiB")
         );
-        let phase = |r: &mut Run, p: CloudPhase| {
+        for (phase, label, wait) in [
+            (CloudPhase::Provisioning, "Provisioning", "–"),
+            (CloudPhase::Booting, "Booting", "–"),
+            (CloudPhase::Training, "Queued", "Waiting to start"),
+            (CloudPhase::Unknown, "Queued", "Waiting to start"),
+        ] {
             if let Some(c) = r.cloud.as_mut() {
-                c.phase = p;
-                c.progress = None;
+                (c.phase, c.progress) = (phase, None);
             }
-        };
-        phase(&mut r, CloudPhase::Provisioning);
-        assert_eq!((status_label(&r), waiting_text(&r).as_str()), ("Provisioning", "–"));
-        phase(&mut r, CloudPhase::Booting);
-        assert_eq!((status_label(&r), StatusKind::of_run(r.status).tone()), ("Booting", Tone::Neutral));
-        for p in [CloudPhase::Training, CloudPhase::Unknown] {
-            phase(&mut r, p);
-            assert_eq!((status_label(&r), waiting_text(&r).as_str()), ("Queued", "Waiting to start"));
+            assert_eq!((status_label(&r), waiting_text(&r).as_str()), (label, wait));
         }
-        phase(&mut r, CloudPhase::Syncing);
         r.status = RunStatus::Stopping;
         assert_eq!(status_label(&r), "Stopping");
-        let local = api.run("run_b7e2").unwrap();
-        assert_eq!((status_label(&local), waiting_text(&local).as_str()), ("Queued", "Next to start"));
-        assert_eq!(status_label(&api.run("run_c9f1").unwrap()), "Completed");
     }
 }

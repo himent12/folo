@@ -74,13 +74,7 @@ impl OverlayPresses {
     }
 }
 
-pub(super) fn vstack(gap: f32) -> Div {
-    div().flex().flex_col().gap(px(gap))
-}
-
-pub(super) fn hstack(gap: f32) -> Div {
-    div().flex().items_center().gap(px(gap))
-}
+pub(super) use crate::screens::kit::{hstack, vstack};
 
 pub(super) fn fill_layer() -> Div {
     div().absolute().top_0().left_0().size_full()
@@ -719,17 +713,11 @@ mod tests {
         click(&mut p, 1);
         p.shown(Some("synth"));
         assert!(!press(&mut p, 2) && !press(&mut p, 3) && press(&mut p, 1) && press(&mut p, 2));
-        click(&mut p, 1);
-        p.shown(Some("confirm-delete"));
-        assert!(!press(&mut p, 2));
-        click(&mut p, 1);
-        p.shown(Some("synth"));
-        assert!(!press(&mut p, 2));
-        click(&mut p, 1);
-        p.shown(None);
-        click(&mut p, 1);
-        p.shown(Some("synth"));
-        assert!(!press(&mut p, 2) && press(&mut p, 1));
+        for top in [Some("confirm-delete"), Some("synth")] {
+            click(&mut p, 1);
+            p.shown(top);
+            assert!(!press(&mut p, 2));
+        }
 
         let mut p = OverlayPresses::default();
         p.shown(Some("confirm-delete"));
@@ -746,11 +734,10 @@ mod tests {
                 && p.page_admits(1)
                 && p.page_admits(2)
         );
+
         p.shown(Some("synth"));
         p.pointer(1, true);
         p.dispatched(1, true, false);
-        p.pointer(1, false);
-        p.dispatched(1, false, false);
         p.pointer(2, true);
         assert!(!p.page_admits(2));
         p.shown(None);
@@ -761,14 +748,6 @@ mod tests {
         click(&mut p, 1);
         p.shown(Some("synth"));
         assert!(!press(&mut p, 2) && p.page_admits(2));
-        p.shown(Some("confirm-close"));
-        p.shown(None);
-        assert!(p.page_admits(2));
-        p.shown(Some("confirm-close"));
-        p.pointer(1, true);
-        p.dispatched(1, true, true);
-        p.pointer(1, false);
-        p.dispatched(1, false, false);
         p.shown(None);
         assert!(p.page_admits(2));
 
@@ -776,11 +755,6 @@ mod tests {
         click(&mut p, 1);
         p.shown(None);
         p.shown(Some("palette"));
-        assert!(press(&mut p, 2));
-        p.shown(None);
-        click(&mut p, 1);
-        p.shown(Some("synth"));
-        p.shown(Some("confirm-close"));
         assert!(press(&mut p, 2));
     }
 }

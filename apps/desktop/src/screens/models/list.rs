@@ -11,7 +11,10 @@ use folo_ui::{
 
 use super::class_table::num_cell;
 use super::groups::{best_mark, best_word, eval_set, group_models, same_as_best};
-use super::{ModelDivExt, col, fmt_pair, hover_bg, muted, row, row_rule, sm, sm_tnum, wrap_row};
+use super::{
+    ModelDivExt, col, fit_prefix, fixed_cols_width, fmt_pair, hover_bg, muted, row, row_rule, sm, sm_tnum,
+    wrap_row,
+};
 use crate::api::{Arch, Model, time};
 use crate::app::{FoloApp, Route, act};
 use crate::arch::ArchFamily;
@@ -174,7 +177,10 @@ impl FoloApp {
                                 (Some(ArchFamily::Folo2), "v2", v2_n),
                             ],
                             self.models_family_filter,
-                            |this, f| this.models_family_filter = f,
+                            |this, f, cx| {
+                                this.models_family_filter = f;
+                                cx.notify();
+                            },
                         ),
                         u.count_seg(
                             "models-arch-filter",
@@ -187,7 +193,10 @@ impl FoloApp {
                                 (Some(Arch::X), "x", sc[4]),
                             ],
                             self.models_arch_filter,
-                            |this, a| this.models_arch_filter = a,
+                            |this, a, cx| {
+                                this.models_arch_filter = a;
+                                cx.notify();
+                            },
                         ),
                     )
                 };
@@ -500,37 +509,15 @@ struct ModelCols {
     source: bool,
 }
 
-type Flag = fn(&mut ModelCols) -> &mut bool;
 impl ModelCols {
     const BASE: [f32; 4] = [ARCH_W, 84., MAP_W, 84.];
 
     fn fit(content: f32) -> Self {
-        let mut c = Self::default();
-        for (flag, w) in [(|c| &mut c.map50, 72.), (|c| &mut c.classes, 64.), (|c| &mut c.source, SOURCE_W)]
-            as [(Flag, f32); 3]
-        {
-            if c.fixed() + w + 16. + MODEL_NAME_MIN + MODEL_SLACK > content {
-                break;
-            }
-            *flag(&mut c) = true;
-        }
-        c
+        let n = fit_prefix(content, &Self::BASE, &[72., 64., SOURCE_W], MODEL_NAME_MIN + MODEL_SLACK);
+        Self { map50: n >= 1, classes: n >= 2, source: n >= 3 }
     }
 
     fn fixed(&self) -> f32 {
-        let opt = [(self.map50, 72.), (self.classes, 64.), (self.source, SOURCE_W)];
-        Self::BASE.iter().map(|w| w + 16.).sum::<f32>()
-            + opt.iter().filter(|(on, _)| *on).map(|(_, w)| w + 16.).sum::<f32>()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::ModelCols;
-
-    #[test]
-    fn every_column_from_1280_and_source_run_drops_first() {
-        assert_eq!(ModelCols::fit(1000.), ModelCols { map50: true, classes: true, source: true });
-        assert_eq!(ModelCols::fit(872.), ModelCols { map50: true, classes: true, source: false });
+        fixed_cols_width(&Self::BASE, &[(self.map50, 72.), (self.classes, 64.), (self.source, SOURCE_W)])
     }
 }

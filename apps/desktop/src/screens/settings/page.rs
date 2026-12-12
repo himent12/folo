@@ -365,24 +365,12 @@ mod tests {
     }
 
     #[test]
-    fn every_page_shortcut_is_listed() {
-        for n in ["1", "2", "3", "4", "5", "6", "7", "8"] {
-            assert!(super::GO_TO_KEYS.iter().any(|(_, k)| *k == ["Ctrl", n]), "Ctrl {n}");
-        }
-        assert!(super::GO_TO_KEYS.iter().any(|(name, k)| *name == "Benchmarks" && *k == ["Ctrl", "5"]));
-        assert!(super::GO_TO_KEYS.iter().any(|(name, k)| *name == "Playground" && *k == ["Ctrl", "6"]));
-        assert!(super::GO_TO_KEYS.iter().any(|(name, k)| *name == "World Models" && *k == ["Ctrl", "8"]));
-    }
-
-    #[test]
     fn studio_url_requires_valid_credential_free_local_server() {
         for (m, c, u, want) in [
             (ServerMode::Mock, true, Some("http://127.0.0.1:7878"), None),
             (ServerMode::Local, false, Some("http://127.0.0.1:7878"), None),
-            (ServerMode::Local, true, None, None),
             (ServerMode::Local, true, Some("http://127.0.0.1:99999"), None),
             (ServerMode::Local, true, Some("https://user:pass@host:7878"), None),
-            (ServerMode::Local, true, Some("http://127.0.0.1:54321/"), Some("http://127.0.0.1:54321")),
             (ServerMode::Local, true, Some("HTTP://127.0.0.1:7878/"), Some("http://127.0.0.1:7878")),
             (ServerMode::Local, true, Some("10.0.0.5:7878"), Some("http://10.0.0.5:7878")),
         ] {

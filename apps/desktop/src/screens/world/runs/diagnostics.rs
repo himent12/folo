@@ -10,14 +10,15 @@ use crate::api::*;
 use crate::app::FoloApp;
 use crate::charts::{LineChart, Series, line_chart};
 use crate::controls::Btn;
-use crate::screens::overview::kit::*;
-use crate::screens::{loading_rows, th};
+use crate::screens::kit::*;
+use crate::screens::loading_rows;
 use crate::store::Load;
-use crate::theme::{Theme, size as tsize, space, ty};
+use crate::theme::{Theme, space, ty};
 use crate::ui::*;
 
 use super::super::{
-    fmt_opt_f32, fmt_pct, fmt_world_size, world_arch_meta_badges, world_cloud_badge, world_table_head,
+    fmt_opt_f32, fmt_pct, fmt_world_size, world_arch_meta_badges, world_cloud_badge, world_horizon_rows,
+    world_kpi_row,
 };
 
 fn horizon_tick(v: f32) -> String {
@@ -150,51 +151,30 @@ impl FoloApp {
                     .into_any_element(),
                 Some(ep) => {
                     let eval_ep = latest_eval_world_epoch(m);
-                    let kpis = hstack(space::S_6)
-                        .child(div().grow().child(stat_at(
-                            t,
-                            "Flow Loss",
-                            format!("{:.4}", ep.train_loss.flow),
-                            "",
-                            None,
-                            KPI_VALUE,
-                        )))
-                        .child(div().grow().child(stat_at(
-                            t,
-                            "1-Step PSNR",
-                            fmt_opt_f32(eval_ep.and_then(|e| e.val_psnr_1step), 2),
-                            "dB",
-                            None,
-                            KPI_VALUE,
-                        )))
-                        .child(div().grow().child(stat_at(
-                            t,
-                            "1-Step SSIM",
-                            eval_ep.map_or_else(|| "–".into(), |e| format!("{:.3}", e.val_ssim_1step)),
-                            "",
-                            None,
-                            KPI_VALUE,
-                        )))
-                        .child(div().grow().child(stat_at(
-                            t,
-                            "ACS Accuracy",
-                            eval_ep.map_or_else(|| "–".into(), |e| fmt_pct(e.acs_acc)),
-                            "",
-                            None,
-                            KPI_VALUE,
-                        )))
-                        .child(div().grow().child(stat_at(
-                            t,
-                            "Δ Copy-Last",
-                            fmt_opt_f32(eval_ep.and_then(|e| e.copy_last_delta_psnr), 2),
-                            "dB",
-                            None,
-                            KPI_VALUE,
-                        )));
+                    let kpis = world_kpi_row(
+                        t,
+                        &[
+                            ("Flow Loss", format!("{:.4}", ep.train_loss.flow), ""),
+                            ("1-Step PSNR", fmt_opt_f32(eval_ep.and_then(|e| e.val_psnr_1step), 2), "dB"),
+                            (
+                                "1-Step SSIM",
+                                eval_ep.map_or_else(|| "–".into(), |e| format!("{:.3}", e.val_ssim_1step)),
+                                "",
+                            ),
+                            ("ACS Accuracy", eval_ep.map_or_else(|| "–".into(), |e| fmt_pct(e.acs_acc)), ""),
+                            (
+                                "Δ Copy-Last",
+                                fmt_opt_f32(eval_ep.and_then(|e| e.copy_last_delta_psnr), 2),
+                                "dB",
+                            ),
+                        ],
+                    );
 
                     let charts_row = self.world_run_diagnostic_charts(t, &run.id, m, eval_ep);
-                    let rollout_table =
-                        eval_ep.filter(|e| !e.rollout.is_empty()).map(|e| world_rollout_table(t, &e.rollout));
+                    let rollout_table = eval_ep.filter(|e| !e.rollout.is_empty()).map(|e| {
+                        let (head, rows) = world_horizon_rows(t, &e.rollout);
+                        panel_col(t).child(head).children(rows).into_any_element()
+                    });
 
                     vstack(space::S_4)
                         .pad_xy(space::S_4, space::S_3)
@@ -229,105 +209,106 @@ impl FoloApp {
             rollout.iter().filter(|h| h.ssim.is_finite()).map(|h| (h.horizon as f32, h.ssim)).collect();
         let max_h = rollout.iter().map(|h| h.horizon).max().unwrap_or(1).max(2) as f32;
 
-        let psnr_card = {
-            let latest_txt = rollout
-                .last()
-                .and_then(|h| h.psnr)
-                .map_or_else(|| "–".into(), |p| format!("{p:.1} dB @ +{}", rollout.last().unwrap().horizon));
-            let chart: AnyElement = if psnr_pts.len() >= 2 {
-                let mut spec = LineChart::new(
-                    format!("world-rollout-psnr-{run_id}"),
-                    vec![Series::new("PSNR (dB)", t.chart_series[0], Arc::new(psnr_pts)).area().width(1.75)],
-                );
-                spec.x_range = Some((1.0, max_h));
-                spec.x_int = true;
-                spec.x_fmt = horizon_tick;
-                spec.x_name = "horizon";
-                spec.height = 148.;
-                spec.y_ticks = 4;
-                spec.readout = false;
-                line_chart(t, spec)
-            } else {
-                div()
-                    .h(px(148.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(sm(t.text_tertiary, "Need ≥ 2 rollout horizons"))
-                    .into_any_element()
-            };
-            world_chart_box(t, "Rollout PSNR", &latest_txt, chart)
-        };
-
-        // 2. Per-horizon rollout SSIM decay (0..1)
-        let ssim_card = {
-            let latest_txt =
-                rollout.last().map_or_else(|| "–".into(), |h| format!("{:.3} @ +{}", h.ssim, h.horizon));
-            let chart: AnyElement = if ssim_pts.len() >= 2 {
-                let min_ssim = ssim_pts.iter().map(|&(_, y)| y).fold(0.0f32, f32::min).max(-1.0);
-                let mut spec = LineChart::new(
-                    format!("world-rollout-ssim-{run_id}"),
-                    vec![Series::new("SSIM", t.chart_series[1], Arc::new(ssim_pts)).area().width(1.75)],
-                );
-                spec.x_range = Some((1.0, max_h));
-                spec.y_range = Some((min_ssim, 1.0));
-                spec.x_int = true;
-                spec.x_fmt = horizon_tick;
-                spec.x_name = "horizon";
-                spec.height = 148.;
-                spec.y_ticks = 4;
-                spec.readout = false;
-                line_chart(t, spec)
-            } else {
-                div()
-                    .h(px(148.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(sm(t.text_tertiary, "Need ≥ 2 rollout horizons"))
-                    .into_any_element()
-            };
-            world_chart_box(t, "Rollout SSIM", &latest_txt, chart)
-        };
-
-        // 3. Counterfactual ACS accuracy over evaluated epochs (%)
+        let psnr_txt = rollout
+            .last()
+            .and_then(|h| h.psnr)
+            .map_or_else(|| "–".into(), |p| format!("{p:.1} dB @ +{}", rollout.last().unwrap().horizon));
+        let ssim_txt =
+            rollout.last().map_or_else(|| "–".into(), |h| format!("{:.3} @ +{}", h.ssim, h.horizon));
+        let min_ssim = ssim_pts.iter().map(|&(_, y)| y).fold(0.0f32, f32::min).max(-1.0);
         let acs_pts = world_acs_eval_points(metrics);
         let max_ep = metrics.epochs.last().map_or(1, |e| e.epoch).max(2) as f32;
-        let acs_card = {
-            let acs_txt =
-                eval_ep.map_or_else(|| "–".into(), |e| format!("{} (ep {})", fmt_pct(e.acs_acc), e.epoch));
-            let chart: AnyElement = if acs_pts.len() >= 2 {
-                let mut spec = LineChart::new(
-                    format!("world-acs-epochs-{run_id}"),
-                    vec![Series::new("ACS Acc (%)", t.chart_series[2], Arc::new(acs_pts)).area().width(1.75)],
-                );
-                spec.x_range = Some((1.0, max_ep));
-                spec.y_range = Some((0.0, 100.0));
-                spec.x_int = true;
-                spec.x_fmt = epoch_tick;
-                spec.y_fmt = Some(pct_tick);
-                spec.x_name = "epoch";
-                spec.height = 148.;
-                spec.y_ticks = 4;
-                spec.readout = false;
-                line_chart(t, spec)
-            } else {
-                div()
-                    .h(px(148.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(sm(t.text_tertiary, "Need ≥ 2 eval epochs"))
-                    .into_any_element()
-            };
-            world_chart_box(t, "ACS Accuracy", &acs_txt, chart)
-        };
+        let acs_txt =
+            eval_ep.map_or_else(|| "–".into(), |e| format!("{} (ep {})", fmt_pct(e.acs_acc), e.epoch));
 
-        row(space::S_3).child(psnr_card).child(ssim_card).child(acs_card).into_any_element()
+        row(space::S_3)
+            .child(world_diag_chart(
+                t,
+                "Rollout PSNR",
+                &psnr_txt,
+                format!("world-rollout-psnr-{run_id}"),
+                "PSNR (dB)",
+                t.chart_series[0],
+                psnr_pts,
+                (1.0, max_h),
+                None,
+                horizon_tick,
+                None,
+                "horizon",
+                "Need ≥ 2 rollout horizons",
+            ))
+            .child(world_diag_chart(
+                t,
+                "Rollout SSIM",
+                &ssim_txt,
+                format!("world-rollout-ssim-{run_id}"),
+                "SSIM",
+                t.chart_series[1],
+                ssim_pts,
+                (1.0, max_h),
+                Some((min_ssim, 1.0)),
+                horizon_tick,
+                None,
+                "horizon",
+                "Need ≥ 2 rollout horizons",
+            ))
+            .child(world_diag_chart(
+                t,
+                "ACS Accuracy",
+                &acs_txt,
+                format!("world-acs-epochs-{run_id}"),
+                "ACS Acc (%)",
+                t.chart_series[2],
+                acs_pts,
+                (1.0, max_ep),
+                Some((0.0, 100.0)),
+                epoch_tick,
+                Some(pct_tick),
+                "epoch",
+                "Need ≥ 2 eval epochs",
+            ))
+            .into_any_element()
     }
 }
 
-fn world_chart_box(t: &Theme, title: &str, value: &str, chart: AnyElement) -> AnyElement {
+#[allow(clippy::too_many_arguments)]
+fn world_diag_chart(
+    t: &Theme,
+    title: &str,
+    value: &str,
+    id: String,
+    series_name: &'static str,
+    color: folo_ui::Hsla,
+    pts: Vec<(f32, f32)>,
+    x_range: (f32, f32),
+    y_range: Option<(f32, f32)>,
+    x_fmt: fn(f32) -> String,
+    y_fmt: Option<fn(f32) -> String>,
+    x_name: &'static str,
+    empty_msg: &'static str,
+) -> AnyElement {
+    let chart: AnyElement = if pts.len() >= 2 {
+        let mut spec =
+            LineChart::new(id, vec![Series::new(series_name, color, Arc::new(pts)).area().width(1.75)]);
+        spec.x_range = Some(x_range);
+        spec.y_range = y_range;
+        spec.x_int = true;
+        spec.x_fmt = x_fmt;
+        spec.y_fmt = y_fmt;
+        spec.x_name = x_name;
+        spec.height = 148.;
+        spec.y_ticks = 4;
+        spec.readout = false;
+        line_chart(t, spec)
+    } else {
+        div()
+            .h(px(148.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(sm(t.text_tertiary, empty_msg))
+            .into_any_element()
+    };
     panel(t)
         .grow()
         .min_w_0()
@@ -344,26 +325,4 @@ fn world_chart_box(t: &Theme, title: &str, value: &str, chart: AnyElement) -> An
                 .child(chart),
         )
         .into_any_element()
-}
-
-fn world_rollout_table(t: &Theme, rollout: &[WorldHorizonMetric]) -> AnyElement {
-    let head = world_table_head(t)
-        .child(w_fix(space::S_16 * 1.5).child(th(t, "Horizon")))
-        .child(r_cell(space::S_16 * 1.5, th(t, "PSNR (dB)")))
-        .child(r_cell(space::S_16 * 1.5, th(t, "SSIM")))
-        .child(r_cell(space::S_16 * 1.5, th(t, "MSE")))
-        .child(r_cell(space::S_16 * 1.5, th(t, "Δ L1")));
-    let rows = rollout.iter().map(|h| {
-        hstack(space::S_3)
-            .h(px(tsize::ROW_DENSE))
-            .mx(px(space::S_1))
-            .px(px(space::S_3))
-            .rule_b(t)
-            .child(w_fix(space::S_16 * 1.5).child(sm_tnum(t.text_primary, format!("Step +{}", h.horizon))))
-            .child(r_cell(space::S_16 * 1.5, sm_tnum(t.text_primary, fmt_opt_f32(h.psnr, 2))))
-            .child(r_cell(space::S_16 * 1.5, sm_tnum(t.text_secondary, format!("{:.3}", h.ssim))))
-            .child(r_cell(space::S_16 * 1.5, sm_tnum(t.text_secondary, format!("{:.4}", h.mse))))
-            .child(r_cell(space::S_16 * 1.5, sm_tnum(t.text_secondary, format!("{:.4}", h.delta_l1))))
-    });
-    panel_col(t).child(head).children(rows).into_any_element()
 }

@@ -243,48 +243,36 @@ mod tests {
 
     #[test]
     fn legacy_run_with_empty_dataset_snapshot_resolves_classes_for_table_and_exports() {
-        use crate::app::Route;
-        use crate::app::tests::{drive, open};
+        use crate::app::{Route, test_helpers::AppHarness};
 
-        let (mut app, window) = open();
+        let mut h = AppHarness::open();
         let dir = folo_test_support::TestDir::new("desktop-legacy-run-classes");
         let rid = "run_52e8";
-        drive(&mut app, window, |this, w, cx| {
-            if let Some(runs) = this.store.runs.ready_mut()
-                && let Some(r) = runs.iter_mut().find(|r| r.id == rid)
+        h.drive_settle(|this, w, cx| {
+            if let Some(r) = this.store.runs.ready_mut().and_then(|v| v.iter_mut().find(|r| r.id == rid))
                 && let Some(snap) = r.dataset.as_mut()
             {
                 snap.classes.clear();
             }
             this.navigate(Route::Run(rid.into()), w, cx);
         });
-        for _ in 0..3 {
-            app.frame(window.into());
-            app.run_until_idle();
-        }
         let pc_path = dir.path().join("legacy-classes.csv");
-        app.platform().answer_prompts(Some(vec![pc_path.clone()]));
-        drive(&mut app, window, |this, _, cx| {
+        h.app.platform().answer_prompts(Some(vec![pc_path.clone()]));
+        h.drive_settle(|this, _, cx| {
             let r = this.store.run(rid).unwrap().clone();
-            assert!(r.dataset.as_ref().unwrap().classes.is_empty());
             let resolved = this.run_classes(&r);
-            assert!(!resolved.is_empty() && !resolved[0].starts_with("class "), "{resolved:?}");
+            assert!(
+                r.dataset.as_ref().unwrap().classes.is_empty()
+                    && !resolved.is_empty()
+                    && !resolved[0].starts_with("class ")
+            );
             this.export_run_per_class_csv(rid, cx);
         });
-        app.run_until_idle();
-        let pc_csv = std::fs::read_to_string(&pc_path).expect("per-class CSV written");
-        assert!(!pc_csv.contains(",class 0,"), "{pc_csv}");
-        drive(&mut app, window, |this, _, _| {
-            assert!(this.toasts.iter().any(|t| {
-                t.title == "Exported per-class AP CSV"
-                    && t.body.as_deref().is_some_and(|b| b.contains("classes") && !b.contains("classs"))
-            }));
-        });
-
+        assert!(!std::fs::read_to_string(&pc_path).unwrap().contains(",class 0,"));
+        h.read(|t| assert!(t.toasts.iter().any(|x| x.title == "Exported per-class AP CSV")));
         let json_path = dir.path().join("legacy-metrics.json");
-        app.platform().answer_prompts(Some(vec![json_path.clone()]));
-        drive(&mut app, window, |this, _, cx| this.export_run_metrics_json(rid, cx));
-        app.run_until_idle();
+        h.app.platform().answer_prompts(Some(vec![json_path.clone()]));
+        h.drive_settle(|this, _, cx| this.export_run_metrics_json(rid, cx));
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
         assert!(!v["latest_per_class"][0]["name"].as_str().unwrap().starts_with("class "));

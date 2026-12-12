@@ -149,30 +149,29 @@ impl FoloApp {
         let name_box =
             text_box(t, self, name_input, false, tsize::CONTROL_LG, window, cx).w(px(tsize::SIDEBAR));
         let mut ui = self.kit(window, cx);
-        let env_seg = ui.seg("world-synth-env", &["Arena", "Breakout", "Drive"], env_idx, |this, i, cx| {
-            if let Some(f) = this.world.synth_form.as_mut() {
-                f.env_idx = i % WORLD_ENV_OPTIONS.len();
-            }
-            cx.notify();
+        let mut sseg = |k, opts, sel, len, slot: fn(&mut crate::world::WorldSynthForm) -> &mut usize| {
+            ui.seg(k, opts, sel, move |this, i, cx| {
+                if let Some(f) = this.world.synth_form.as_mut() {
+                    *slot(f) = i % len;
+                }
+                cx.notify();
+            })
+        };
+        let env_seg =
+            sseg("world-synth-env", &["Arena", "Breakout", "Drive"], env_idx, WORLD_ENV_OPTIONS.len(), |f| {
+                &mut f.env_idx
+            });
+        let ep_seg = sseg("world-synth-ep", &["8", "16", "32"], ep_idx, WORLD_EPISODES_OPTIONS.len(), |f| {
+            &mut f.episodes_idx
         });
-        let ep_seg = ui.seg("world-synth-ep", &["8", "16", "32"], ep_idx, |this, i, cx| {
-            if let Some(f) = this.world.synth_form.as_mut() {
-                f.episodes_idx = i % WORLD_EPISODES_OPTIONS.len();
-            }
-            cx.notify();
-        });
-        let steps_seg = ui.seg("world-synth-steps", &["16", "32", "64"], steps_idx, |this, i, cx| {
-            if let Some(f) = this.world.synth_form.as_mut() {
-                f.steps_idx = i % WORLD_STEPS_OPTIONS.len();
-            }
-            cx.notify();
-        });
-        let res_seg = ui.seg("world-synth-res", &["64×64", "128×128"], res_idx, |this, i, cx| {
-            if let Some(f) = this.world.synth_form.as_mut() {
-                f.res_idx = i % WORLD_RES_OPTIONS.len();
-            }
-            cx.notify();
-        });
+        let steps_seg =
+            sseg("world-synth-steps", &["16", "32", "64"], steps_idx, WORLD_STEPS_OPTIONS.len(), |f| {
+                &mut f.steps_idx
+            });
+        let res_seg =
+            sseg("world-synth-res", &["64×64", "128×128"], res_idx, WORLD_RES_OPTIONS.len(), |f| {
+                &mut f.res_idx
+            });
         let cancel = ui.sec("world-synth-cancel", "Cancel", None, |this, _, cx| {
             this.world_close_synth_form(cx);
         });

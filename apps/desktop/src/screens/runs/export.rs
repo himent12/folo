@@ -2,7 +2,7 @@
 //! checkpoint CLI quick-copy (`folo val` / `folo predict`, matching `docs/CLI.md`).
 
 use folo_ui::prelude::FluentBuilder;
-use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
+use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div};
 
 use super::{RunDivExt, hwrap, mono_sm, vstack};
 use crate::api::{
@@ -594,8 +594,7 @@ impl FoloApp {
                         .child(
                             div()
                                 .pad_xy(10., 8.)
-                                .rounded(px(radius::MD))
-                                .surface(t.bg_inset, t.line_subtle)
+                                .surface_box(t.bg_inset, t.line_subtle, radius::MD)
                                 .child(mono_sm(t.text_primary, cmd).whitespace_normal()),
                         )
                         .when_some(hint, |d, h| {
@@ -615,83 +614,44 @@ impl FoloApp {
 mod tests {
     use super::*;
     use crate::api::{Backend, mock::MockBackend};
+    use crate::app::{Route, test_helpers::AppHarness};
 
     #[test]
-    fn run_metrics_csv_per_class_csv_and_json_export_real_loaded_epochs() {
+    fn run_exports_and_checkpoint_cli_end_to_end() {
         let api = MockBackend::new(4200, true);
-        let run = api.runs().unwrap().into_iter().find(|r| r.id == "run_52e8").unwrap();
+        let mut run = api.runs().unwrap().into_iter().find(|r| r.id == "run_52e8").unwrap();
         let metrics = api.metrics(&run.id).unwrap();
-        let ds = api.datasets().unwrap().into_iter().find(|d| d.id == run.config.dataset_id).unwrap();
-
-        let csv = build_run_metrics_csv(&metrics.epochs);
-        let lines: Vec<&str> = csv.lines().collect();
-        assert_eq!(
-            lines[0],
-            "epoch,duration_s,train_box_loss,train_cls_loss,train_dfl_loss,train_total_loss,val_map50,val_map50_95,val_precision,val_recall,val_best_f1_conf"
-        );
-        assert_eq!(lines.len(), metrics.epochs.len() + 1);
-
-        let pc_csv = build_run_per_class_csv(&metrics.epochs, &ds.classes);
-        let pc_lines: Vec<&str> = pc_csv.lines().collect();
-        assert_eq!(pc_lines[0], "class_id,class_name,ap50_95,ap50,precision,recall,delta_prev");
-        assert!(pc_lines.len() >= 2);
-
-        let v: serde_json::Value = serde_json::from_str(
-            &build_run_metrics_json(&run, &metrics.epochs, &ds.classes, Some(&ds.name)).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            (&v["run"]["id"], &v["run"]["dataset_name"], &v["config"]["epochs"]),
-            (&serde_json::json!(run.id), &serde_json::json!(ds.name), &serde_json::json!(run.config.epochs))
-        );
-        assert_eq!(v["epochs"].as_array().unwrap().len(), metrics.epochs.len());
-        assert!(!v["latest_per_class"].as_array().unwrap().is_empty());
-
-        let formula =
-            ["=HYPERLINK(\"http://example.com\")", "+1+2", " -3", "@SUM(A1:A2)"].map(str::to_string);
-        let safe_csv = build_run_per_class_csv(&metrics.epochs, &formula);
-        for needle in ["\"'=HYPERLINK(\"\"http://example.com\"\")\"", ",'+1+2,", ",' -3,"] {
-            assert!(safe_csv.contains(needle), "{safe_csv}");
-        }
-        let raw_json: serde_json::Value = serde_json::from_str(
-            &build_run_metrics_json(&run, &metrics.epochs, &formula, Some(&ds.name)).unwrap(),
-        )
-        .unwrap();
-        let names: Vec<&str> = raw_json["latest_per_class"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|r| r["name"].as_str())
-            .collect();
-        assert!(names.contains(&"=HYPERLINK(\"http://example.com\")"), "{names:?}");
-
-        let mut ep = metrics.epochs[0].clone();
-        ep.val.map50 = 0.1_f32;
-        ep.val.best_f1_conf = None;
-        if let Some(c) = ep.val.per_class.first_mut() {
-            c.map50 = 0.1_f32;
-        }
-        let compact = build_run_metrics_json(&run, &[ep], &ds.classes, Some(&ds.name)).unwrap();
-        assert!(compact.contains("\"map50\": 0.1,") && !compact.contains("0.10000000149011612"), "{compact}");
-        assert!(!compact.contains("\"best_f1_conf\""), "{compact}");
-    }
-
-    #[test]
-    fn checkpoint_cli_quotes_paths_and_handles_train_split_and_unsafe_chars() {
-        let api = MockBackend::new(4200, true);
-        let mut run = api.runs().unwrap().into_iter().find(|r| r.model_id.is_some()).unwrap();
+        let mut ds = api.datasets().unwrap().into_iter().find(|d| d.id == run.config.dataset_id).unwrap();
         let mut model =
             api.models().unwrap().into_iter().find(|m| Some(&m.id) == run.model_id.as_ref()).unwrap();
-        let mut ds = api.datasets().unwrap().into_iter().find(|d| d.id == run.config.dataset_id).unwrap();
-        model.path = Some("D:/my models/best.folo".into());
-        ds.path = "D:/my data/shapes".into();
 
-        let b = build_checkpoint_cli(&run, Some(&model), Some(&ds), "val").unwrap();
-        assert_eq!(b.val, "folo val --model \"D:/my models/best.folo\" --data \"D:/my data/shapes\"");
-        assert_eq!(b.predict, "folo predict --model \"D:/my models/best.folo\" <images>");
+        let csv = build_run_metrics_csv(&metrics.epochs);
+        assert_eq!(csv.lines().count(), metrics.epochs.len() + 1);
+        assert!(csv.starts_with("epoch,duration_s,train_box_loss,train_cls_loss,train_dfl_loss,train_total_loss,val_map50,val_map50_95,val_precision,val_recall,val_best_f1_conf"));
+        assert!(build_run_per_class_csv(&metrics.epochs, &ds.classes).lines().count() >= 2);
+        let formula = ["=HYPERLINK(\"http://example.com\")", "+1+2", " -3"].map(str::to_string);
+        let safe_csv = build_run_per_class_csv(&metrics.epochs, &formula);
+        for needle in ["\"'=HYPERLINK(\"\"http://example.com\"\")\"", ",'+1+2,", ",' -3,"] {
+            assert!(safe_csv.contains(needle));
+        }
+        let mut ep = metrics.epochs[0].clone();
+        (ep.val.map50, ep.val.best_f1_conf) = (0.1_f32, None);
+        let compact = build_run_metrics_json(&run, &[ep], &formula, Some(&ds.name)).unwrap();
         assert!(
-            b.quote_note(CheckpointCliMode::Val).is_none()
-                && b.quote_note(CheckpointCliMode::Predict).is_none()
+            compact.contains("\"map50\": 0.1,")
+                && !compact.contains("0.10000000149011612")
+                && !compact.contains("\"best_f1_conf\"")
+        );
+        assert!(compact.contains("=HYPERLINK(\\\"http://example.com\\\")"));
+
+        (model.path, ds.path) = (Some("D:/my models/best.folo".into()), "D:/my data/shapes".into());
+        let b = build_checkpoint_cli(&run, Some(&model), Some(&ds), "val").unwrap();
+        assert_eq!(
+            (b.val.as_str(), b.predict.as_str()),
+            (
+                "folo val --model \"D:/my models/best.folo\" --data \"D:/my data/shapes\"",
+                "folo predict --model \"D:/my models/best.folo\" <images>"
+            )
         );
         assert!(
             build_checkpoint_cli(&run, Some(&model), Some(&ds), "train")
@@ -699,91 +659,58 @@ mod tests {
                 .val
                 .ends_with(" --split train")
         );
-
         ds.path = "D:/bad$ds/shapes".into();
         let ds_u = build_checkpoint_cli(&run, Some(&model), Some(&ds), "val").unwrap();
-        assert!(ds_u.val.contains("--data <dataset>"));
-        assert!(ds_u.quote_note(CheckpointCliMode::Val).as_deref().is_some_and(|n| n.contains("bad$ds")));
-        assert!(ds_u.quote_note(CheckpointCliMode::Predict).is_none());
-
+        assert!(
+            ds_u.val.contains("--data <dataset>")
+                && ds_u.quote_note(CheckpointCliMode::Val).as_deref().is_some_and(|n| n.contains("bad$ds"))
+                && ds_u.quote_note(CheckpointCliMode::Predict).is_none()
+        );
         model.path = Some("D:/bad$dir/best.folo".into());
         let mod_u = build_checkpoint_cli(&run, Some(&model), Some(&ds), "val").unwrap();
-        assert!(mod_u.val.contains("--model <model>") && mod_u.predict.contains("--model <model>"));
-        for m in [CheckpointCliMode::Val, CheckpointCliMode::Predict] {
-            assert!(mod_u.quote_note(m).as_deref().is_some_and(|n| n.contains("bad$dir")));
-        }
-
-        (model.path, model.source, model.name, ds.path) =
-            (None, None, "run $(whoami); `id`".into(), String::new());
-        if let Some(snap) = run.dataset.as_mut() {
-            snap.name = "ds $(rm -rf /)".into();
-        }
+        assert!(
+            mod_u.val.contains("--model <model>")
+                && mod_u
+                    .quote_note(CheckpointCliMode::Predict)
+                    .as_deref()
+                    .is_some_and(|n| n.contains("bad$dir"))
+        );
+        (model.path, model.source, model.name, ds.path) = (None, None, "run $(whoami)".into(), String::new());
         let miss = build_checkpoint_cli(&run, Some(&model), Some(&ds), "val").unwrap();
         assert_eq!(
             (miss.val.as_str(), miss.predict.as_str()),
             ("folo val --model <model> --data <dataset>", "folo predict --model <model> <images>")
         );
-        assert!(miss.model_placeholder.as_deref().is_some_and(|s| s.contains("whoami")));
-        assert!(miss.data_placeholder.as_deref().is_some_and(|s| s.contains("rm -rf")));
-
         run.model_id = None;
         assert!(build_checkpoint_cli(&run, Some(&model), Some(&ds), "val").is_none());
-    }
 
-    #[test]
-    fn run_detail_exports_csv_json_and_copies_checkpoint_cli_end_to_end() {
-        use crate::app::Route;
-        use crate::app::tests::{drive, open};
-
-        let (mut app, window) = open();
+        let mut h = AppHarness::open();
         let dir = folo_test_support::TestDir::new("desktop-run-export-ui");
         let rid = "run_52e8";
-        drive(&mut app, window, |this, w, cx| this.navigate(Route::Run(rid.into()), w, cx));
-        for _ in 0..3 {
-            app.frame(window.into());
-            app.run_until_idle();
+        h.nav(Route::Run(rid.into()));
+        h.assert_keys(&[
+            "run-export-csv",
+            "run-export-per-class-csv",
+            "run-export-json",
+            "run-ckpt-cli-mode",
+            "run-ckpt-cli-copy",
+        ]);
+        h.notify_frame(|this, _| this.run_chart_opts.ckpt_cli_mode = CheckpointCliMode::Predict);
+        for (file, f, prefix) in [
+            (
+                "metrics.csv",
+                FoloApp::export_run_metrics_csv as fn(&mut FoloApp, &str, &mut Context<FoloApp>),
+                "epoch,duration_s,train_box_loss,",
+            ),
+            ("per-class.csv", FoloApp::export_run_per_class_csv, "class_id,class_name,ap50_95,"),
+            ("metrics.json", FoloApp::export_run_metrics_json, "{"),
+        ] {
+            let path = dir.path().join(file);
+            h.app.platform().answer_prompts(Some(vec![path.clone()]));
+            h.drive_settle(|this, _, cx| f(this, rid, cx));
+            assert!(std::fs::read_to_string(&path).unwrap().starts_with(prefix), "{file}");
         }
-        drive(&mut app, window, |this, _, _| {
-            let keys: Vec<String> = this.focus.borrow().keys().map(|k| k.to_string()).collect();
-            for k in [
-                "run-export-csv",
-                "run-export-per-class-csv",
-                "run-export-json",
-                "run-ckpt-cli-mode",
-                "run-ckpt-cli-copy",
-            ] {
-                assert!(keys.iter().any(|x| x == k), "missing {k} in {keys:?}");
-            }
-        });
-        drive(&mut app, window, |this, _, cx| {
-            this.run_chart_opts.ckpt_cli_mode = CheckpointCliMode::Predict;
-            cx.notify();
-        });
-        app.frame(window.into());
-
-        let export =
-            |app: &mut folo_ui::HeadlessApp, file: &str, f: fn(&mut FoloApp, &str, &mut Context<FoloApp>)| {
-                let path = dir.path().join(file);
-                app.platform().answer_prompts(Some(vec![path.clone()]));
-                drive(app, window, |this, _, cx| f(this, rid, cx));
-                app.run_until_idle();
-                std::fs::read_to_string(&path).unwrap()
-            };
-        assert!(
-            export(&mut app, "metrics.csv", FoloApp::export_run_metrics_csv)
-                .starts_with("epoch,duration_s,train_box_loss,")
-        );
-        assert!(
-            export(&mut app, "per-class.csv", FoloApp::export_run_per_class_csv)
-                .starts_with("class_id,class_name,ap50_95,")
-        );
-        let v: serde_json::Value =
-            serde_json::from_str(&export(&mut app, "metrics.json", FoloApp::export_run_metrics_json))
-                .expect("valid JSON");
-        assert_eq!(v["run"]["id"], rid);
-        assert!(!v["epochs"].as_array().unwrap().is_empty());
-
-        drive(&mut app, window, |this, _, cx| {
+        h.drive(|this, _, cx| {
             for (mode, title) in [
                 (CheckpointCliMode::Val, "Copied val CLI command"),
                 (CheckpointCliMode::Predict, "Copied predict CLI command"),

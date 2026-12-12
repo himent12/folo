@@ -25,21 +25,26 @@ pub(crate) use samples as sample_errors;
 pub(crate) use samples::{SAMPLE_CONF, SampleErrorFilter, SampleSort};
 
 use std::cmp::Ordering;
-use std::fmt::Display;
 use std::rc::Rc;
 
 use folo_ui::{
-    AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, Context, Div, Hsla, ParentElement, Pixels, ScrollHandle, SharedString, Stateful, Styled,
+    Window, div, px,
 };
 
 use crate::api::{Head, Label, Optimizer, ResolvedOptimizer, Run, RunStatus, time};
-use crate::app::{FoloApp, act};
+use crate::app::FoloApp;
 use crate::charts::{End, HoverFn, LineChart};
-use crate::controls::{Btn, tip};
+use crate::screens::kit;
 use crate::store::RunData;
-use crate::theme::{Theme, ty};
-use crate::ui::{Ellipsis, StyledExt, fmt_aug, panel, text};
+use crate::theme::Theme;
+use crate::ui::{fmt_aug, panel};
+
+pub(super) use kit::{
+    ClickBgExt, ScreenDivExt, ScreenDivExt as RunDivExt, ScreenUi as RunCtx, dot_px, ell_sm, fit_prefix,
+    fixed_cols_width, hstack, hwrap, mono_sm, nbsp_count, passing_anchor, sm_tnum as tnum_sm,
+    sm_wrap as wrap_sm, vstack,
+};
 
 /// EMA smoothing factor shared by Run Detail and Multi-Run Compare loss curves (Studio's default).
 pub(super) const LOSS_EMA: f32 = 0.98;
@@ -52,86 +57,20 @@ pub(crate) fn duration_of(r: &Run, now: i64) -> Option<f64> {
     Some(((end - start) as f64 - r.paused_s.unwrap_or(0.)).max(0.))
 }
 
-/// Concise layout/border shorthands over `folo_ui::Styled` (zero extra wrapper divs).
-pub(super) trait RunDivExt: Styled {
-    fn col(self) -> Self {
-        self.flex().flex_col()
-    }
-    fn pad(self, p: f32) -> Self {
-        self.p(px(p))
-    }
-    fn pad_xy(self, x: f32, y: f32) -> Self {
-        self.px(px(x)).py(px(y))
-    }
-    fn rule_b(self, t: &Theme) -> Self {
-        self.border_b_1().border_color(t.line_subtle)
-    }
-    fn rule_t(self, t: &Theme) -> Self {
-        self.border_t_1().border_color(t.line_subtle)
-    }
-    fn w_fix(self, w: f32) -> Self {
-        self.w(px(w)).flex_none()
-    }
-    fn grow_min0(self) -> Self {
-        self.flex_1().min_w_0()
-    }
-    fn row_end(self) -> Self {
-        self.flex().items_center().justify_end()
-    }
-    fn row_between(self, gap: f32) -> Self {
-        self.flex().items_center().justify_between().gap(px(gap))
-    }
-    fn wrap_between(self, gap: f32) -> Self {
-        self.flex().flex_wrap().items_center().justify_between().gap(px(gap))
-    }
-    fn med(self) -> Self {
-        self.font_weight(FontWeight::MEDIUM)
-    }
-    fn surface(self, bg: Hsla, border: Hsla) -> Self {
-        self.bg(bg).border_1().border_color(border)
-    }
-}
-impl<T: Styled> RunDivExt for T {}
-
-pub(super) fn hstack(gap: f32) -> Div {
-    div().flex().items_center().gap(px(gap))
-}
-pub(super) fn vstack(gap: f32) -> Div {
-    div().col().gap(px(gap))
-}
-pub(super) fn hwrap(gap: f32) -> Div {
-    div().flex().flex_wrap().items_center().gap(px(gap))
-}
 pub(super) fn hbetween(gap: f32) -> Div {
     div().wrap_between(gap)
 }
 pub(super) fn flex_panel(t: &Theme) -> Div {
     panel(t).grow_min0().col()
 }
-pub(super) fn tnum_sm(c: Hsla, s: impl Into<SharedString>) -> Div {
-    text(ty::SM, c).tnum().child(s.into())
-}
 pub(super) fn right_tnum(c: Hsla, w: f32, s: impl Into<SharedString>) -> Div {
     tnum_sm(c, s).w_fix(w).text_right()
-}
-pub(super) fn ell_sm(c: Hsla, s: impl Into<SharedString>) -> Div {
-    text(ty::SM, c).min_w_0().ellipsis().child(s.into())
-}
-pub(super) fn wrap_sm(c: Hsla, s: impl Into<SharedString>) -> Div {
-    text(ty::SM, c).whitespace_normal().child(s.into())
-}
-pub(super) fn mono_sm(c: Hsla, s: impl Into<SharedString>) -> Div {
-    text(ty::SM, c).font_family(crate::theme::MONO).child(s.into())
-}
-pub(super) fn dot_px(sz: f32, bg: Hsla) -> Div {
-    div().size(px(sz)).flex_none().rounded_full().bg(bg)
 }
 pub(super) fn pad_row(t: &Theme, gap: f32, x: f32, y: f32) -> Div {
     hstack(gap).pad_xy(x, y).rule_b(t)
 }
 pub(super) fn hover_bg(t: &Theme, d: Stateful<Div>) -> Stateful<Div> {
-    let (h, a) = (t.bg_hover, t.bg_active);
-    d.cursor_pointer().hover(move |s| s.bg(h)).active(move |s| s.bg(a))
+    d.click_bg(t)
 }
 pub(super) fn two_col(a: AnyElement, b: AnyElement, fa: f32, fb: f32, stack: bool, wrap_stack: bool) -> Div {
     if stack {
@@ -143,11 +82,6 @@ pub(super) fn two_col(a: AnyElement, b: AnyElement, fa: f32, fb: f32, stack: boo
     let cell =
         |e: AnyElement, f: f32| div().flex().min_w_0().flex_grow().flex_basis(folo_ui::relative(f)).child(e);
     div().flex().gap(px(16.)).child(cell(a, fa)).child(cell(b, fb))
-}
-
-/// Segmented-control label with a no-break space before its count for the quieter count style.
-pub(super) fn nbsp_count(label: &str, count: impl Display) -> String {
-    format!("{label}\u{a0}{count}")
 }
 
 /// A log axis over positive values `lo..=hi` (5 % headroom, at least one doubling tall).
@@ -302,136 +236,13 @@ pub(super) fn scroll_key_offset(s: &ScrollHandle, step: f32, key: &str) -> Optio
     Some((to, max))
 }
 
-/// Short-lived control builder binding `(app, window, cx)` so repeated buttons/segments stay concise.
-pub(super) struct RunCtx<'a, 'w, 'c, 'cx> {
-    pub app: &'a FoloApp,
-    pub w: &'w Window,
-    pub cx: &'c mut Context<'cx, FoloApp>,
-}
-
-impl RunCtx<'_, '_, '_, '_> {
-    pub fn btn(
-        &mut self,
-        k: &str,
-        lbl: impl Into<SharedString>,
-        kind: Btn,
-        ic: Option<&'static str>,
-        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
-    ) -> Stateful<Div> {
-        self.app.button(k, lbl, kind, ic, self.w, self.cx, act(f))
-    }
-
-    pub fn sec(
-        &mut self,
-        k: &str,
-        lbl: impl Into<SharedString>,
-        ic: Option<&'static str>,
-        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
-    ) -> Stateful<Div> {
-        self.btn(k, lbl, Btn::Secondary, ic, f)
-    }
-
-    pub fn sec_tip(
-        &mut self,
-        k: &str,
-        lbl: impl Into<SharedString>,
-        ic: Option<&'static str>,
-        tip_text: impl Into<SharedString>,
-        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
-    ) -> Stateful<Div> {
-        self.sec(k, lbl, ic, f).tooltip(tip(tip_text, None))
-    }
-
-    pub fn retry(
-        &mut self,
-        k: &str,
-        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
-    ) -> Stateful<Div> {
-        self.sec(k, "Retry", Some("icons/refresh-cw.svg"), f)
-    }
-
-    pub fn dis(
-        &mut self,
-        k: &str,
-        lbl: impl Into<SharedString>,
-        kind: Btn,
-        ic: Option<&'static str>,
-        why: &'static str,
-    ) -> Stateful<Div> {
-        self.app.button_disabled(k, lbl, kind, ic, why, self.w, self.cx)
-    }
-
-    pub fn ico(
-        &mut self,
-        k: &str,
-        ic: &'static str,
-        tip_text: &'static str,
-        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
-    ) -> Stateful<Div> {
-        self.app.icon_button(k, ic, tip_text, self.w, self.cx, act(f))
-    }
-
-    pub fn seg(
-        &mut self,
-        k: &str,
-        opts: &[&str],
-        sel: usize,
-        f: impl Fn(&mut FoloApp, usize, &mut Window, &mut Context<FoloApp>) + 'static,
-    ) -> Stateful<Div> {
-        self.app.segmented(k, opts, sel, self.w, self.cx, Rc::new(f))
-    }
-
-    pub fn seg_bool(
-        &mut self,
-        k: &str,
-        opts: [&str; 2],
-        first: bool,
-        f: impl Fn(&mut FoloApp, bool) + 'static,
-    ) -> Stateful<Div> {
-        self.seg(k, &opts, usize::from(!first), move |this, i, _, cx| {
-            f(this, i == 0);
-            cx.notify();
-        })
-    }
-
-    pub fn count_seg<T: Copy + PartialEq + 'static>(
-        &mut self,
-        k: &str,
-        items: &[(T, &str, usize)],
-        cur: T,
-        f: impl Fn(&mut FoloApp, T, &mut Context<FoloApp>) + 'static,
-    ) -> Stateful<Div> {
-        let labels: Vec<String> = items.iter().map(|(_, name, n)| nbsp_count(name, n)).collect();
-        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let vals: Vec<T> = items.iter().map(|(v, _, _)| *v).collect();
-        let sel = vals.iter().position(|v| *v == cur).unwrap_or(0);
-        self.seg(k, &refs, sel, move |this, i, _, cx| f(this, vals[i], cx))
-    }
-
-    pub fn retry_row(
-        &mut self,
-        t: &Theme,
-        k: &str,
-        msg: String,
-        f: impl Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static,
-    ) -> AnyElement {
-        let retry = self.retry(k, f);
-        div()
-            .row_between(12.)
-            .pad(16.)
-            .child(text(ty::SM, t.danger_text).grow_min0().whitespace_normal().child(msg))
-            .child(retry)
-            .into_any_element()
-    }
-}
-
 impl FoloApp {
     pub(super) fn ui_ctx<'a, 'w, 'c, 'cx>(
         &'a self,
         w: &'w Window,
         cx: &'c mut Context<'cx, Self>,
     ) -> RunCtx<'a, 'w, 'c, 'cx> {
-        RunCtx { app: self, w, cx }
+        self.kit(w, cx)
     }
 
     pub(super) fn ready_run_data(&self, id: &str) -> Option<&RunData> {
@@ -447,10 +258,7 @@ impl FoloApp {
     }
 
     pub(super) fn passing_anchor(&self, key: &str, active: bool, cx: &mut Context<Self>) -> Option<Div> {
-        match self.passing_stop(key, active, cx) {
-            Some(fh) if !active => Some(div().track_focus(&fh)),
-            _ => None,
-        }
+        passing_anchor(self, key, active, cx)
     }
 }
 

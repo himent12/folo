@@ -15,7 +15,8 @@ use crate::ui::*;
 use crate::world::is_world_vae;
 
 use super::{
-    action_space_summary, fmt_opt_f32, fmt_pct, fmt_world_size, world_arch_meta_badges, world_table_head,
+    action_space_summary, fmt_opt_f32, fmt_pct, fmt_world_size, world_arch_meta_badges, world_horizon_rows,
+    world_kpi_row,
 };
 
 /// Responsive column visibility and widths for the Trained World Models table so all model
@@ -280,69 +281,17 @@ impl FoloApp {
         };
 
         let (size_val, size_unit) = bytes(model.bytes);
-        let kpis = hstack(space::S_6)
-            .child(div().grow().child(stat_at(
-                t,
-                "1-Step PSNR",
-                fmt_opt_f32(report.psnr_1step, 2),
-                "dB",
-                None,
-                KPI_VALUE,
-            )))
-            .child(div().grow().child(stat_at(
-                t,
-                "1-Step SSIM",
-                format!("{:.3}", report.ssim_1step),
-                "",
-                None,
-                KPI_VALUE,
-            )))
-            .child(div().grow().child(stat_at(
-                t,
-                "ACS Accuracy",
-                fmt_pct(report.acs_acc),
-                "",
-                None,
-                KPI_VALUE,
-            )))
-            .child(div().grow().child(stat_at(
-                t,
-                "Interactive Speed",
-                format!("{:.1}", report.fps),
-                "fps",
-                None,
-                KPI_VALUE,
-            )))
-            .child(div().grow().child(stat_at(
-                t,
-                "Step Latency",
-                format!("{:.1}", report.step_ms),
-                "ms",
-                None,
-                KPI_VALUE,
-            )));
-
-        let horizon_head = world_table_head(t)
-            .child(w_fix(space::S_16 * 1.5).child(th(t, "Horizon")))
-            .child(r_cell(space::S_16 * 1.5, th(t, "PSNR (dB)")))
-            .child(r_cell(space::S_16 * 1.5, th(t, "SSIM")))
-            .child(r_cell(space::S_16 * 1.5, th(t, "MSE")))
-            .child(r_cell(space::S_16 * 1.5, th(t, "Δ L1")));
-
-        let horizon_rows = report.rollout.iter().map(|h| {
-            hstack(space::S_3)
-                .h(px(tsize::ROW_DENSE))
-                .mx(px(space::S_1))
-                .px(px(space::S_3))
-                .rule_b(t)
-                .child(
-                    w_fix(space::S_16 * 1.5).child(sm_tnum(t.text_primary, format!("Step +{}", h.horizon))),
-                )
-                .child(r_cell(space::S_16 * 1.5, sm_tnum(t.text_primary, fmt_opt_f32(h.psnr, 2))))
-                .child(r_cell(space::S_16 * 1.5, sm_tnum(t.text_secondary, format!("{:.3}", h.ssim))))
-                .child(r_cell(space::S_16 * 1.5, sm_tnum(t.text_secondary, format!("{:.4}", h.mse))))
-                .child(r_cell(space::S_16 * 1.5, sm_tnum(t.text_secondary, format!("{:.4}", h.delta_l1))))
-        });
+        let kpis = world_kpi_row(
+            t,
+            &[
+                ("1-Step PSNR", fmt_opt_f32(report.psnr_1step, 2), "dB"),
+                ("1-Step SSIM", format!("{:.3}", report.ssim_1step), ""),
+                ("ACS Accuracy", fmt_pct(report.acs_acc), ""),
+                ("Interactive Speed", format!("{:.1}", report.fps), "fps"),
+                ("Step Latency", format!("{:.1}", report.step_ms), "ms"),
+            ],
+        );
+        let (horizon_head, horizon_rows) = world_horizon_rows(t, &report.rollout);
 
         let size_str = fmt_world_size(model.width, model.height, model.imgsz);
         let eval_meta_badges = world_arch_meta_badges(t, model.memory_channels, model.latent_space);

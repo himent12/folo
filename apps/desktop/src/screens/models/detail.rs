@@ -369,7 +369,7 @@ impl FoloApp {
                             }
                         }))
                         .p(px(4.))
-                        .surface(t.bg_overlay, t.line_default, radius::LG)
+                        .surface_box(t.bg_overlay, t.line_default, radius::LG)
                         .shadow(t.shadow_lg())
                         .children(options.into_iter().enumerate().map(|(i, (fmt, label, detail))| {
                             let (id, busy) = (mid.clone(), is_busy(fmt));

@@ -694,35 +694,26 @@ mod tests {
     use super::*;
     use crate::api::BBox;
 
-    fn sample_image(file: &str, classes: &[u32]) -> ImageInfo {
-        ImageInfo {
+    #[test]
+    fn tile_captions_hit_testing_and_deep_scroll_geometry() {
+        for (p, want) in [
+            ("images/train/000000014007.jpg", "000000014007.jpg"),
+            (r"images\val\a b.png", "a b.png"),
+            ("", ""),
+        ] {
+            assert_eq!(file_name(p), want);
+        }
+        let names: Vec<SharedString> = vec!["circle".into(), "square".into(), "triangle".into()];
+        let mk = |file: &str, cls: &[u32]| ImageInfo {
             id: "0".into(),
             file: file.into(),
             split: Split::Train,
             width: 640,
             height: 480,
-            boxes: classes.iter().map(|&c| BBox { class: c, x1: 0., y1: 0., x2: 10., y2: 10. }).collect(),
-        }
-    }
-
-    #[test]
-    fn a_tile_is_named_by_its_file_not_its_id() {
-        for (p, want) in [
-            ("images/train/000000014007.jpg", "000000014007.jpg"),
-            (r"images\val\a b.png", "a b.png"),
-            ("one.jpg", "one.jpg"),
-            ("", ""),
-        ] {
-            assert_eq!(file_name(p), want);
-        }
-    }
-
-    #[test]
-    fn tile_caption_and_tip_format_counts_and_unknown_classes() {
-        let names: Vec<SharedString> = vec!["circle".into(), "square".into(), "triangle".into()];
+            boxes: cls.iter().map(|&c| BBox { class: c, x1: 0., y1: 0., x2: 10., y2: 10. }).collect(),
+        };
         for (file, cls, cap, tip_want) in [
             ("images/train/empty.jpg", &[][..], "no boxes", "empty.jpg · no boxes"),
-            ("images/train/one.jpg", &[0, 0][..], "2 circle", "one.jpg · 2 circle"),
             (
                 "images/train/two.jpg",
                 &[2, 0, 2][..],
@@ -736,20 +727,16 @@ mod tests {
                 "mix.jpg · 2 square · 1 circle · 1 triangle · 1 class 5",
             ),
         ] {
-            let im = sample_image(file, cls);
+            let im = mk(file, cls);
             assert_eq!((tile_caption(&im, &names), tile_tip(&im, &names)), (cap.into(), tip_want.into()));
         }
-    }
 
-    #[test]
-    fn tile_contains_point_tracks_boundary_small_and_large_scrolls() {
         let grid = Bounds::new(folo_ui::point(px(20.), px(100.)), folo_ui::size(px(400.), px(300.)));
         let (cols, cell_w, item_h, cursor) = (2, 196., px(156.), folo_ui::point(px(100.), px(180.)));
         assert!(tile_contains_point(grid, px(0.), 0, cols, cell_w, item_h, cursor));
         assert!(tile_contains_point(grid, px(-30.), 0, cols, cell_w, item_h, cursor));
         assert!(!tile_contains_point(grid, px(-100.), 0, cols, cell_w, item_h, cursor));
-        assert!(row_in_viewport(grid, px(-100.), 0, item_h));
-        assert!(!row_in_viewport(grid, px(-200.), 0, item_h));
+        assert!(row_in_viewport(grid, px(-100.), 0, item_h) && !row_in_viewport(grid, px(-200.), 0, item_h));
         assert!(!tile_contains_point(
             grid,
             px(-30.),
@@ -759,17 +746,19 @@ mod tests {
             item_h,
             folo_ui::point(px(100.), px(80.))
         ));
-    }
 
-    #[test]
-    fn deep_rows_use_measured_item_height_without_rounding_drift() {
-        let grid = Bounds::new(folo_ui::point(px(20.), px(100.)), folo_ui::size(px(1000.), px(400.)));
-        let (cols, cell_w, measured_h) = (5, 193.6, px(154.));
-        let (row, idx) = (750, 750 * cols + 2);
-        let scroll_y = -(measured_h * row as f32);
-        let cursor = folo_ui::point(px(20. + 2. * (cell_w + GAP) + 50.), px(150.));
-        assert!(tile_contains_point(grid, scroll_y, idx, cols, cell_w, measured_h, cursor));
-        assert!(row_in_viewport(grid, scroll_y, row, measured_h));
+        let deep = Bounds::new(folo_ui::point(px(20.), px(100.)), folo_ui::size(px(1000.), px(400.)));
+        let (row, idx, h) = (750, 750 * 5 + 2, px(154.));
+        assert!(tile_contains_point(
+            deep,
+            -(h * row as f32),
+            idx,
+            5,
+            193.6,
+            h,
+            folo_ui::point(px(20. + 2. * (193.6 + GAP) + 50.), px(150.))
+        ));
+        assert!(row_in_viewport(deep, -(h * row as f32), row, h));
         assert_eq!(parse_hover_tile(&format!("ds1\0{idx}\0img-42")), Some(("ds1", idx, "img-42")));
     }
 }

@@ -18,14 +18,13 @@ pub(crate) use filmstrip::filmstrip_max_tiles;
 use folo_ui::{AnyElement, Context, Div, IntoElement, ParentElement, Styled, Window, div, px};
 
 use crate::api::*;
-use crate::app::{FoloApp, Route};
+use crate::app::FoloApp;
 pub(super) use crate::screens::overview::kit::*;
-use crate::screens::page_header;
 use crate::theme::{Theme, radius};
 use crate::ui::*;
 
 pub(super) fn cls_name(classes: &[String], cls: u32) -> String {
-    classes.get(cls as usize).cloned().unwrap_or_else(|| format!("class {cls}"))
+    class_name(classes, cls as usize)
 }
 pub(super) fn class_pill(t: &Theme, idx: usize, name: &str) -> Div {
     hstack(5.)
@@ -100,21 +99,14 @@ impl FoloApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let header = page_header(t, "Labeling", "Not available on this server", vec![]);
-        let settings = self
-            .kit(window, cx)
-            .sec("label-settings", "Connection settings", Some("icons/settings.svg"), |this, w, cx| {
-                this.navigate(Route::Settings, w, cx)
-            })
-            .into_any_element();
-        let body = empty_panel(
+        self.unsupported_frame(
             t,
-            "icons/lock.svg",
+            "Labeling",
+            "label-settings",
             "This server has no agent labeling",
             "Agent labeling needs a real folo serve (not folo serve --mock), or the built-in demo. Start folo serve without --mock or switch data source in Settings.",
-            Tone::Neutral,
-            Some(settings),
-        );
-        self.page_frame(t, header, body, cx)
+            window,
+            cx,
+        )
     }
 }

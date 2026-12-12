@@ -16,7 +16,7 @@ use folo_ui::{
 };
 
 use crate::api::*;
-use crate::app::{FoloApp, Route};
+use crate::app::FoloApp;
 use crate::controls::Tab;
 use crate::screens::overview::kit::*;
 use crate::screens::page_header;
@@ -86,6 +86,38 @@ pub(super) fn world_table_row(t: &Theme, key: String, selected: bool) -> folo_ui
 
 pub(super) fn world_field(t: &Theme, label: &'static str, control: impl IntoElement) -> Div {
     vstack(space::S_1).child(text(ty::SM, t.text_secondary).med().child(label)).child(control)
+}
+
+pub(super) fn world_kpi_row(t: &Theme, items: &[(&str, String, &str)]) -> Div {
+    hstack(space::S_6).children(
+        items.iter().map(|(l, v, u)| div().grow().child(stat_at(t, l, v.clone(), u, None, KPI_VALUE))),
+    )
+}
+
+pub(super) fn world_horizon_rows(t: &Theme, rollout: &[WorldHorizonMetric]) -> (Div, Vec<Div>) {
+    let w = space::S_16 * 1.5;
+    let head = world_table_head(t)
+        .child(w_fix(w).child(crate::screens::th(t, "Horizon")))
+        .child(r_cell(w, crate::screens::th(t, "PSNR (dB)")))
+        .child(r_cell(w, crate::screens::th(t, "SSIM")))
+        .child(r_cell(w, crate::screens::th(t, "MSE")))
+        .child(r_cell(w, crate::screens::th(t, "Δ L1")));
+    let rows = rollout
+        .iter()
+        .map(|h| {
+            hstack(space::S_3)
+                .h(px(tsize::ROW_DENSE))
+                .mx(px(space::S_1))
+                .px(px(space::S_3))
+                .rule_b(t)
+                .child(w_fix(w).child(sm_tnum(t.text_primary, format!("Step +{}", h.horizon))))
+                .child(r_cell(w, sm_tnum(t.text_primary, fmt_opt_f32(h.psnr, 2))))
+                .child(r_cell(w, sm_tnum(t.text_secondary, format!("{:.3}", h.ssim))))
+                .child(r_cell(w, sm_tnum(t.text_secondary, format!("{:.4}", h.mse))))
+                .child(r_cell(w, sm_tnum(t.text_secondary, format!("{:.4}", h.delta_l1))))
+        })
+        .collect();
+    (head, rows)
 }
 
 impl FoloApp {
@@ -185,21 +217,14 @@ impl FoloApp {
     }
 
     fn world_unsupported_frame(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let header = page_header(t, "World Models", "Not available on this server", vec![]);
-        let settings = self
-            .kit(window, cx)
-            .sec("world-settings", "Connection settings", Some("icons/settings.svg"), |this, w, cx| {
-                this.navigate(Route::Settings, w, cx)
-            })
-            .into_any_element();
-        let body = empty_panel(
+        self.unsupported_frame(
             t,
-            "icons/lock.svg",
+            "World Models",
+            "world-settings",
             "This server does not support world models",
             "World Models require a `folo serve` advertising the `world_models` feature, or the built-in demo. Upgrade `folo serve` or switch data source in Settings.",
-            Tone::Neutral,
-            Some(settings),
-        );
-        self.page_frame(t, header, body, cx)
+            window,
+            cx,
+        )
     }
 }

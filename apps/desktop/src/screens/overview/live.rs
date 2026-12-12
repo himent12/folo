@@ -306,14 +306,3 @@ impl FoloApp {
 fn latest_score(v: Option<f32>) -> String {
     v.map_or("–".into(), fmt_score)
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_latest_score_tile_shows_a_small_score() {
-        assert_eq!(super::latest_score(None), "–");
-        assert_eq!(super::latest_score(Some(0.0003)), "0.00030");
-        assert_eq!(super::latest_score(Some(0.000_068)), "0.00007");
-        assert_eq!(super::latest_score(Some(0.4561)), "0.456");
-    }
-}

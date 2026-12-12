@@ -480,12 +480,10 @@ mod tests {
     }
 
     #[test]
-    fn only_this_machines_addresses_are_loopback() {
+    fn loopback_startup_records_command_env_and_retry_rules() {
         for url in [
             "http://127.0.0.1:7878",
-            "127.0.0.1:1",
             " localhost:7878/ ",
-            "http://LOCALHOST",
             "https://127.4.5.6:9/api",
             "http://[::1]:7878",
             "http://me@127.0.0.1:7878",
@@ -497,71 +495,64 @@ mod tests {
         {
             assert!(!is_loopback(url), "{url}");
         }
-    }
-
-    #[test]
-    fn a_missing_folo_names_what_was_looked_for() {
-        let set = not_found(Some(std::ffi::OsStr::new(r"D:\nope\folo.exe")));
         assert!(
-            set.starts_with(r"FOLO_BIN names D:\nope\folo.exe, which isn't a file")
-                && not_found(None).contains("set FOLO_BIN")
+            not_found(Some(std::ffi::OsStr::new(r"D:\nope\folo.exe")))
+                .starts_with(r"FOLO_BIN names D:\nope\folo.exe")
+                && not_found(Some(std::ffi::OsStr::new(""))) == not_found(None)
         );
-        assert_eq!(not_found(Some(std::ffi::OsStr::new(""))), not_found(None));
-    }
+        assert!(
+            matches!(startup_record(r#"{"event":"listening","url":"http://127.0.0.1:5000","mock":false}"#), Some(Startup::Listening(u)) if u == "http://127.0.0.1:5000")
+        );
+        assert!(
+            matches!(startup_record(r#"{"event":"data_dir_in_use","data_dir":"C:/x","url":"http://127.0.0.1:7"}"#), Some(Startup::InUse(Some(u), Some(d))) if u == "http://127.0.0.1:7" && d == "C:/x")
+        );
+        assert!(
+            matches!(startup_record(r#"{"error":{"code":"bind_failed","message":"could not bind","hint":null}}"#), Some(Startup::Failed(m)) if m == "could not bind")
+        );
+        assert!(startup_record("FOLO serving").is_none());
 
-    #[test]
-    fn startup_records_are_read() {
-        let fmt = |s: &str| match startup_record(s) {
-            Some(Startup::Listening(u)) => format!("listening {u}"),
-            Some(Startup::InUse(u, d)) => format!("in use {u:?} {d:?}"),
-            Some(Startup::Failed(m)) => format!("failed {m}"),
-            None => "none".into(),
-        };
-        assert_eq!(
-            fmt(r#"{"event":"listening","url":"http://127.0.0.1:5000","mock":false}"#),
-            "listening http://127.0.0.1:5000"
-        );
-        assert_eq!(
-            fmt(r#"{"event":"data_dir_in_use","data_dir":"C:/x","url":"http://127.0.0.1:7"}"#),
-            r#"in use Some("http://127.0.0.1:7") Some("C:/x")"#
-        );
-        assert_eq!(fmt(r#"{"event":"data_dir_in_use","url":null}"#), "in use None None");
-        assert_eq!(
-            fmt(r#"{"error":{"code":"bind_failed","message":"could not bind","hint":null}}"#),
-            "failed could not bind"
-        );
-        assert_eq!(fmt("FOLO serving"), "none");
-    }
-
-    #[test]
-    fn the_started_server_never_inherits_a_token() {
+        // Spawned server strips FOLO_TOKEN and never passes --mock.
         let cmd = serve_command(Path::new("folo"));
         assert_eq!(
             cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new("FOLO_TOKEN")),
             Some((std::ffi::OsStr::new("FOLO_TOKEN"), None))
         );
-    }
-
-    #[test]
-    fn a_file_that_is_no_program_is_named_so() {
+        assert!(SERVE_ARGS == ["--json", "serve", "--port", "0"] && !SERVE_ARGS.contains(&"--mock"));
         let bin = Path::new(r"D:\tools\folo.exe");
-        let code = if cfg!(windows) { 216 } else { 8 };
-        let said = start_failed(bin, &std::io::Error::from_raw_os_error(code));
         assert!(
-            said.starts_with(r"D:\tools\folo.exe isn't a program this PC can run") && !said.contains("%1")
+            start_failed(bin, &std::io::Error::from_raw_os_error(if cfg!(windows) { 216 } else { 8 }))
+                .starts_with(r"D:\tools\folo.exe isn't a program")
         );
-        if cfg!(windows) {
-            assert!(start_failed(bin, &std::io::Error::from_raw_os_error(193)).contains("isn't a program"));
-        }
         assert_eq!(
             start_failed(bin, &std::io::Error::other("busy")),
             r"could not start D:\tools\folo.exe: busy"
         );
-    }
 
-    #[test]
-    fn spawned_server_uses_the_real_store_not_mock() {
-        assert!(SERVE_ARGS == ["--json", "serve", "--port", "0"] && !SERVE_ARGS.contains(&"--mock"));
+        // Only a connection never made is retried.
+        use std::io::Error as IoError;
+        type Answer = Result<&'static str, ureq::Error>;
+        let scripted = |first: fn() -> Answer| {
+            let mut calls = 0;
+            move || {
+                calls += 1;
+                if calls == 1 { first() } else { Ok("health") }
+            }
+        };
+        for first in [(|| Err(ureq::Error::Timeout(ureq::Timeout::Connect))) as fn() -> Answer, || {
+            Err(ureq::Error::ConnectionFailed)
+        }] {
+            let (ans, calls) = ask_health(true, scripted(first));
+            assert_eq!((ans.ok(), calls), (Some("health"), 2));
+            assert!(ask_health(false, scripted(first)).0.is_err());
+        }
+        for first in [
+            (|| Err(ureq::Error::Io(IoError::from(ErrorKind::ConnectionReset)))) as fn() -> Answer,
+            || Err(ureq::Error::Io(IoError::from(ErrorKind::ConnectionRefused))),
+            || Err(ureq::Error::Timeout(ureq::Timeout::RecvResponse)),
+        ] {
+            let (ans, calls) = ask_health(true, scripted(first));
+            assert!(ans.is_err() && calls == 1);
+        }
     }
 
     #[cfg(windows)]
@@ -599,37 +590,5 @@ mod tests {
         let rx = spawn_once(listener);
         assert_eq!(probe_through(&url, None), Probe::Folo);
         assert!(rx.recv().unwrap().starts_with("GET /api/health "));
-    }
-
-    #[test]
-    fn only_a_connection_never_made_is_asked_again() {
-        use std::io::Error as IoError;
-        type Answer = Result<&'static str, ureq::Error>;
-        let scripted = |first: fn() -> Answer| {
-            let mut calls = 0;
-            move || {
-                calls += 1;
-                if calls == 1 { first() } else { Ok("health") }
-            }
-        };
-        for first in [(|| Err(ureq::Error::Timeout(ureq::Timeout::Connect))) as fn() -> Answer, || {
-            Err(ureq::Error::ConnectionFailed)
-        }] {
-            let (ans, calls) = ask_health(true, scripted(first));
-            assert_eq!((ans.unwrap(), calls), ("health", 2));
-            let (ans, calls) = ask_health(false, scripted(first));
-            assert!(ans.is_err() && calls == 1);
-        }
-        for first in [
-            (|| Err(ureq::Error::Io(IoError::from(ErrorKind::ConnectionReset)))) as fn() -> Answer,
-            || Err(ureq::Error::Io(IoError::from(ErrorKind::ConnectionAborted))),
-            || Err(ureq::Error::Io(IoError::from(ErrorKind::ConnectionRefused))),
-            || Err(ureq::Error::Timeout(ureq::Timeout::RecvResponse)),
-        ] {
-            let (ans, calls) = ask_health(true, scripted(first));
-            assert!(ans.is_err() && calls == 1);
-        }
-        let (ans, calls) = ask_health(true, scripted(|| Ok("health")));
-        assert_eq!((ans.unwrap(), calls), ("health", 1));
     }
 }

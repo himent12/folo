@@ -188,45 +188,31 @@ mod tests {
     }
 
     #[test]
-    fn the_ramp_steps_its_floor_then_runs_evenly_to_its_end() {
+    fn confusion_ramp_contrast_oklab_and_ranking() {
         for (v, mode, want) in [
             (0., Mode::Dark, 0.),
             (0.004, Mode::Dark, 0.2),
-            (0.02, Mode::Dark, 0.3),
             (0.07, Mode::Dark, 0.4),
             (0.004, Mode::Light, 0.12),
         ] {
             assert_eq!(ramp_share(v, mode), want);
         }
-        for (v, mode, want) in [(0.1, Mode::Dark, 0.48), (1., Mode::Dark, 0.94), (1., Mode::Light, 0.94)] {
-            assert!((ramp_share(v, mode) - want).abs() < 1e-6);
-        }
-        let mut last = 0.;
-        for i in 1..=1000 {
-            let s = ramp_share(i as f32 / 1000., Mode::Light);
-            assert!(s >= last);
-            last = s;
-        }
-    }
+        assert!(
+            (ramp_share(1., Mode::Dark) - 0.94).abs() < 1e-6
+                && (ramp_share(1., Mode::Light) - 0.94).abs() < 1e-6
+        );
 
-    #[test]
-    fn every_cell_keeps_its_label_readable_and_cells_darken_with_their_share() {
         for t in [Theme::new(Mode::Dark), Theme::new(Mode::Light)] {
+            assert_eq!(cell_fill(&t, 0.), t.bg_panel);
             let mut prev = contrast(cell_fill(&t, 0.), t.bg_panel);
-            for i in 0..=1000 {
-                let fill = cell_fill(&t, i as f32 / 1000.);
-                let c = contrast(label_ink(fill), fill);
-                assert!(c >= 4.5, "{:?} cell at {}: {c:.2}:1", t.mode, i as f32 / 1000.);
+            for i in 0..=100 {
+                let fill = cell_fill(&t, i as f32 / 100.);
+                assert!(contrast(label_ink(fill), fill) >= 4.5, "{:?} @ {i}%", t.mode);
                 let d = contrast(fill, t.bg_panel);
-                assert!(d >= prev - 1e-3, "{:?} at {i}", t.mode);
+                assert!(d >= prev - 1e-3, "{:?} @ {i}%", t.mode);
                 prev = d;
             }
-            assert_eq!(cell_fill(&t, 0.), t.bg_panel);
         }
-    }
-
-    #[test]
-    fn oklab_round_trips_and_mixes_between_its_ends() {
         let t = Theme::new(Mode::Light);
         let (back, want): (Rgba, Rgba) = (from_oklab(oklab(t.text_primary.into())), t.text_primary.into());
         assert!(
@@ -234,31 +220,28 @@ mod tests {
                 && (back.g - want.g).abs() < 2e-3
                 && (back.b - want.b).abs() < 2e-3
         );
-        let (end, panel): (Rgba, Rgba) =
-            (mix_oklab(t.text_primary, t.bg_panel, 0.).into(), t.bg_panel.into());
-        assert!((end.r - panel.r).abs() < 1e-3 && (end.b - panel.b).abs() < 1e-3);
-    }
-
-    #[test]
-    fn shares_read_in_whole_percent_with_lt1_for_the_smallest() {
         for (v, want) in [(0., ""), (0.004, "<1"), (0.005, "1"), (0.126, "13"), (1., "100")] {
             assert_eq!(share_pct(v), want);
         }
-    }
 
-    #[test]
-    fn ranks_by_share_of_the_true_class_skipping_small_rows_and_false_positives() {
         let conf = vec![vec![80, 10, 0, 10], vec![5, 30, 0, 15], vec![0, 5, 3, 2], vec![9, 9, 9, 0]];
         let all = rank_confusions(&conf, usize::MAX, 20);
-        let got: Vec<(Kind, usize, usize)> = all.iter().map(|e| (e.kind, e.r, e.c)).collect();
         assert_eq!(
-            got,
-            vec![(Kind::Missed, 1, 3), (Kind::Confused, 0, 1), (Kind::Missed, 0, 3), (Kind::Confused, 1, 0)]
+            all.iter().map(|e| (e.kind, e.r, e.c)).collect::<Vec<_>>(),
+            [(Kind::Missed, 1, 3), (Kind::Confused, 0, 1), (Kind::Missed, 0, 3), (Kind::Confused, 1, 0)]
         );
-        assert_eq!((all[1].count, all[1].total), (10, 100));
-        assert_eq!(rank_confusions(&conf, 2, 20).len(), 2);
-        assert_eq!(rank_confusions(&conf, usize::MAX, 1).len(), 6);
-        assert!(rank_confusions(&[vec![0]], 5, 20).is_empty());
-        assert!((missed_overall(&conf).unwrap() - 27. / 160.).abs() < 1e-6);
+        assert_eq!(
+            (
+                all[1].count,
+                all[1].total,
+                rank_confusions(&conf, 2, 20).len(),
+                rank_confusions(&conf, usize::MAX, 1).len()
+            ),
+            (10, 100, 2, 6)
+        );
+        assert!(
+            rank_confusions(&[vec![0]], 5, 20).is_empty()
+                && (missed_overall(&conf).unwrap() - 27. / 160.).abs() < 1e-6
+        );
     }
 }

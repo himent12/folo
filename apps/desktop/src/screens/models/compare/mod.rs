@@ -286,7 +286,7 @@ impl FoloApp {
         let caveat = (!same_set).then(|| {
             row(8.)
                 .pad_xy(14., 10.)
-                .surface(t.warning_muted, t.warning_muted, radius::MD)
+                .surface_box(t.warning_muted, t.warning_muted, radius::MD)
                 .child(icon("icons/triangle-alert.svg", 14., t.warning_solid))
                 .child(sm(
                     t.warning_text,
@@ -355,7 +355,7 @@ impl FoloApp {
             bar = bar.child(
                 row(8.)
                     .pad_xy(10., 6.)
-                    .surface(t.bg_raised, if is_base { t.accent_line } else { t.line_subtle }, radius::MD)
+                    .surface_box(t.bg_raised, if is_base { t.accent_line } else { t.line_subtle }, radius::MD)
                     .child(sm(t.text_primary, m.name.clone()).med().max_w(px(180.)).ellipsis())
                     .child(arch_badge(t, arch))
                     .when(is_base, |d| d.child(badge(t, "baseline", Tone::Accent)))

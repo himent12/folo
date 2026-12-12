@@ -215,7 +215,7 @@ impl FoloApp {
             "samples-view",
             &["Both", "Predicted", "Truth"],
             views.iter().position(|v| *v == self.sample_view).unwrap_or(0),
-            move |this, i, _, _| this.sample_view = views[i],
+            move |this, i, _| this.sample_view = views[i],
         );
 
         let latest = self.evaluated_epoch(r);
@@ -341,7 +341,7 @@ impl FoloApp {
                     "smp-sort",
                     &sort_labels,
                     SampleSort::ALL.iter().position(|&s| s == active_sort).unwrap_or(0),
-                    |this, i, _, cx| {
+                    |this, i, cx| {
                         this.sample_sort = SampleSort::ALL[i.min(SampleSort::ALL.len() - 1)];
                         cx.notify();
                     },
@@ -516,7 +516,7 @@ impl FoloApp {
             Some(Load::Failed(e)) => {
                 let (msg, rid) = (e.message.clone(), r.id.clone());
                 self.ui_ctx(window, cx)
-                    .retry_row(&t, "run-samples-retry", msg, move |this, _, cx| this.retry_samples(&rid, cx))
+                    .failed_row(&t, msg, "run-samples-retry", move |this, _, cx| this.retry_samples(&rid, cx))
             }
             _ => vstack(8.)
                 .pad(16.)

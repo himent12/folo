@@ -504,180 +504,100 @@ impl FoloApp {
 #[cfg(test)]
 mod tests {
     use crate::api::RunStatus;
-    use crate::app::select_driving::press;
-    use crate::app::tests::{drive, open};
+    use crate::app::test_helpers::AppHarness;
     use crate::app::{FoloApp, Route};
-
-    fn open_bound() -> (folo_ui::HeadlessApp, folo_ui::WindowHandle<FoloApp>) {
-        let (mut app, window) = open();
-        app.update(|cx| {
-            crate::app::bind_keys(cx);
-            crate::input::bind_keys(cx);
-        });
-        (app, window)
-    }
+    use crate::theme::Mode;
 
     fn complete_running(this: &mut FoloApp) {
-        for r in this.store.runs.ready_mut().unwrap() {
-            if r.status == RunStatus::Running {
-                r.status = RunStatus::Completed;
-            }
-        }
+        this.store
+            .runs
+            .ready_mut()
+            .unwrap()
+            .iter_mut()
+            .filter(|r| r.status == RunStatus::Running)
+            .for_each(|r| r.status = RunStatus::Completed);
     }
 
     #[test]
-    fn every_toast_expires_and_action_toasts_last_longer() {
-        let (plain, action) = (super::toast_ttl(false), super::toast_ttl(true));
-        assert!(action > plain && action.as_secs() >= 10 && action.as_secs() <= 15, "{action:?}");
-    }
-
-    #[test]
-    fn overlay_handoff_preserves_page_focus_and_falls_back_when_control_vanishes_or_shifts() {
-        let (mut app, window) = open_bound();
-        drive(&mut app, window, |this, w, cx| {
-            this.navigate(Route::Runs, w, cx);
-            this.focus_key("runs-new", w, cx);
+    fn overlay_and_inspector_focus_handoff_fallbacks_and_auto_close() {
+        let mut h = AppHarness::open_keys(1280., 800., Mode::Dark);
+        h.nav(Route::Runs);
+        h.focus("runs-new");
+        h.drive_frame(|t, w, cx| {
+            t.open_palette(w, cx);
+            t.ask_delete(crate::app::DeleteTarget::Run("run_52e8".into()), w, cx);
         });
-        app.frame(window.into());
+        h.drive_frame(|t, w, cx| t.dismiss(w, cx));
+        assert!(h.is_focused("runs-new"));
 
-        drive(&mut app, window, |this, w, cx| {
-            this.open_palette(w, cx);
-            this.ask_delete(crate::app::DeleteTarget::Run("run_52e8".into()), w, cx);
-        });
-        app.frame(window.into());
-        drive(&mut app, window, |this, w, cx| this.dismiss(w, cx));
-        app.frame(window.into());
-        assert!(drive(&mut app, window, |this, w, cx| this.fh("runs-new", cx).is_focused(w)));
-
-        drive(&mut app, window, |this, w, cx| this.focus_key("live-mini", w, cx));
-        app.frame(window.into());
-        drive(&mut app, window, |this, w, cx| {
-            this.open_palette(w, cx);
-            complete_running(this);
+        // Vanishing opener falls back to root_focus.
+        h.focus("live-mini");
+        h.drive_frame(|t, w, cx| {
+            t.open_palette(w, cx);
+            complete_running(t);
             cx.notify();
         });
-        app.frame(window.into());
-        drive(&mut app, window, |this, w, cx| this.close_palette(w, cx));
-        app.frame(window.into());
-        assert!(drive(&mut app, window, |this, w, _| this.root_focus.is_focused(w)));
+        h.drive_frame(|t, w, cx| t.close_palette(w, cx));
+        assert!(h.drive(|t, w, _| t.root_focus.is_focused(w)));
 
-        drive(&mut app, window, |this, w, cx| this.navigate(Route::Settings, w, cx));
-        app.frame(window.into());
-        app.run_until_idle();
-        app.frame(window.into());
-        let conn_id = drive(&mut app, window, |this, w, cx| {
-            let id = this.cloud.connections.ready().unwrap()[0].id.clone();
-            this.focus_key(&format!("cloud-disc-{id}"), w, cx);
+        h.nav(Route::Settings);
+        let conn_id = h.drive_frame(|t, w, cx| {
+            let id = t.cloud.connections.ready().unwrap()[0].id.clone();
+            t.focus_key(&format!("cloud-disc-{id}"), w, cx);
             id
         });
-        app.frame(window.into());
-        drive(&mut app, window, |this, w, cx| this.ask_disconnect(conn_id.clone(), w, cx));
-        app.frame(window.into());
-        drive(&mut app, window, |this, _, cx| {
-            this.cloud.disconnect = None;
-            this.cloud.connections.ready_mut().unwrap().retain(|c| c.id != conn_id);
-            this.restore_pending = true;
+        h.drive_frame(|t, w, cx| t.ask_disconnect(conn_id.clone(), w, cx));
+        h.notify_frame(|t, _| {
+            t.cloud.disconnect = None;
+            t.cloud.connections.ready_mut().unwrap().retain(|c| c.id != conn_id);
+            t.restore_pending = true;
+        });
+        assert!(h.drive(|t, w, _| t.root_focus.is_focused(w)));
+
+        // Shifting detection list invalidates saved det-0 opener.
+        h.stage_play("m_44c0", "ds_3b91", "img_03417");
+        h.drive_frame(|t, w, cx| {
+            t.play_pred_seq += 1;
+            let (seq, key) = (t.play_pred_seq, t.play_pred_for.clone().unwrap());
+            let mut rep = t.play_pred.ready().unwrap().clone();
+            rep.boxes[0].class += 1;
+            rep.boxes[0].name = "replacement".into();
+            w.focus(&t.fh("det-0", cx));
+            t.open_palette(w, cx);
+            t.play_pred_answered(seq, key, Ok(rep));
             cx.notify();
         });
-        app.frame(window.into());
-        assert!(drive(&mut app, window, |this, w, _| this.root_focus.is_focused(w)));
+        h.drive_frame(|t, w, cx| t.close_palette(w, cx));
+        assert!(h.drive(|t, w, _| t.root_focus.is_focused(w)));
 
-        drive(&mut app, window, |this, w, cx| {
-            this.play_model = Some("m_44c0".into());
-            this.play_dataset_image("ds_3b91", "img_03417", cx);
-            this.navigate(Route::Playground, w, cx);
-        });
-        app.frame(window.into());
-        drive(&mut app, window, |this, w, cx| {
-            this.play_pred_seq += 1;
-            let seq = this.play_pred_seq;
-            let key = this.play_pred_for.clone().expect("playground prediction loaded");
-            let mut replacement = this.play_pred.ready().expect("playground boxes").clone();
-            replacement.boxes[0].class += 1;
-            replacement.boxes[0].name = "replacement".into();
-            w.focus(&this.fh("det-0", cx));
-            this.open_palette(w, cx);
-            this.play_pred_answered(seq, key, Ok(replacement));
+        // Tile preserves Alt+Left back nav, inspector close falls back when opener unmounts, empty dataset auto-closes without blocking clicks.
+        let mut h = AppHarness::open_keys(1280., 800., Mode::Dark);
+        h.nav(Route::Dataset("ds_8f2c".into()));
+        let tile_id = h.read(|t| t.filtered_image("ds_8f2c", 2).unwrap().id.clone());
+        h.focus(&format!("tile-{tile_id}"));
+        h.press("alt-left");
+        h.check_eq(|t| t.route.clone(), Route::Overview);
+
+        h.focus("live-mini");
+        h.drive_frame(|t, w, cx| {
+            t.open_sample("ds_8f2c".into(), "img_00001".into(), "run_7b1a".into(), w, cx);
+            complete_running(t);
             cx.notify();
         });
-        app.frame(window.into());
-        drive(&mut app, window, |this, w, cx| this.close_palette(w, cx));
-        app.frame(window.into());
-        assert!(drive(&mut app, window, |this, w, _| this.root_focus.is_focused(w)));
-    }
+        h.close_inspector();
+        assert!(h.drive(|t, w, _| t.root_focus.is_focused(w)));
 
-    #[test]
-    fn inspector_close_falls_back_when_opener_unmounted_and_tile_preserves_alt_left() {
-        let (mut app, window) = open_bound();
-        drive(&mut app, window, |this, w, cx| this.navigate(Route::Dataset("ds_8f2c".into()), w, cx));
-        for _ in 0..3 {
-            app.frame(window.into());
-            app.run_until_idle();
-        }
-        let tile_id = drive(&mut app, window, |this, w, cx| {
-            let id = this.filtered_image("ds_8f2c", 2).expect("tile 2").id.clone();
-            this.focus_key(&format!("tile-{id}"), w, cx);
-            id
+        h.drive_frame(|t, w, cx| {
+            t.server_mode = crate::app::ServerMode::Local;
+            t.navigate(Route::Datasets, w, cx);
         });
-        app.frame(window.into());
-        assert!(drive(&mut app, window, |this, w, cx| this.fh(format!("tile-{tile_id}"), cx).is_focused(w)));
-        press(&mut app, window, "alt-left");
-        assert_eq!(drive(&mut app, window, |this, _, _| this.route.clone()), Route::Overview);
-
-        drive(&mut app, window, |this, w, cx| this.focus_key("live-mini", w, cx));
-        app.frame(window.into());
-        drive(&mut app, window, |this, w, cx| {
-            this.open_sample("ds_8f2c".into(), "img_00001".into(), "run_7b1a".into(), w, cx);
-            complete_running(this);
-            cx.notify();
+        h.hover(1050., 73.);
+        h.drive_frame(|t, w, cx| {
+            t.store.images.insert("ds_empty_auto".into(), crate::store::Load::Ready(Vec::new()));
+            t.open_inspector("ds_empty_auto".into(), 0, w, cx);
         });
-        app.frame(window.into());
-        drive(&mut app, window, |this, w, cx| this.close_inspector(w, cx));
-        app.frame(window.into());
-        assert!(drive(&mut app, window, |this, w, _| this.root_focus.is_focused(w)));
-
-        drive(&mut app, window, |this, w, cx| {
-            this.server_mode = crate::app::ServerMode::Local;
-            this.navigate(Route::Datasets, w, cx);
-        });
-        app.frame(window.into());
-        let btn_pos = folo_ui::point(folo_ui::px(1050.), folo_ui::px(73.));
-        app.simulate_input(
-            window.into(),
-            folo_ui::PlatformInput::MouseMove(folo_ui::MouseMoveEvent {
-                position: btn_pos,
-                pressed_button: None,
-                modifiers: Default::default(),
-            }),
-        );
-        drive(&mut app, window, |this, w, cx| {
-            this.store.images.insert("ds_empty_auto".into(), crate::store::Load::Ready(Vec::new()));
-            this.open_inspector("ds_empty_auto".into(), 0, w, cx);
-        });
-        app.frame(window.into());
-        drive(&mut app, window, |this, w, _| {
-            assert!(this.inspector.is_none() && !this.any_overlay() && this.root_focus.is_focused(w))
-        });
-        app.simulate_input(
-            window.into(),
-            folo_ui::PlatformInput::MouseDown(folo_ui::MouseDownEvent {
-                button: folo_ui::MouseButton::Left,
-                position: btn_pos,
-                modifiers: Default::default(),
-                click_count: 1,
-                first_mouse: false,
-            }),
-        );
-        app.simulate_input(
-            window.into(),
-            folo_ui::PlatformInput::MouseUp(folo_ui::MouseUpEvent {
-                button: folo_ui::MouseButton::Left,
-                position: btn_pos,
-                modifiers: Default::default(),
-                click_count: 1,
-            }),
-        );
-        app.frame(window.into());
-        assert!(drive(&mut app, window, |this, _, _| this.synth.is_some()));
+        assert!(h.drive(|t, w, _| t.inspector.is_none() && !t.any_overlay() && t.root_focus.is_focused(w)));
+        h.tap(1050., 73.);
+        h.check(|t| t.synth.is_some());
     }
 }

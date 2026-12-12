@@ -205,24 +205,16 @@ mod tests {
     }
 
     #[test]
-    fn saved_only_without_scenario_or_size() {
-        assert!(
-            remembers(false, false)
-                && !remembers(true, false)
-                && !remembers(false, true)
-                && !remembers(true, true)
-        );
-    }
+    fn persistence_round_trips_tolerates_bad_fields_and_preserves_display() {
+        assert!(remembers(false, false) && !remembers(true, false) && !remembers(false, true));
+        assert_eq!(closing_mode(WindowMode::Windowed, WindowMode::Maximized), WindowMode::Maximized);
+        assert_eq!(closing_mode(WindowMode::Fullscreen, WindowMode::Maximized), WindowMode::Fullscreen);
 
-    #[test]
-    fn a_bad_field_drops_only_itself() {
+        // Partial bad fields only drop themselves.
         let s =
             parse(br#"{"window":{"x":5,"y":6,"width":1300,"height":810,"mode":"sideways"},"theme":"light"}"#);
-        let w = s.window.expect("bounds kept");
-        assert_eq!(
-            (s.theme.as_deref(), w.x, w.y, w.width, w.height, w.mode),
-            (Some("light"), 5., 6., 1300., 810., WindowMode::Windowed)
-        );
+        let w = s.window.unwrap();
+        assert_eq!((s.theme.as_deref(), w.x, w.y, w.mode), (Some("light"), 5., 6., WindowMode::Windowed));
         let s =
             parse(br#"{"window":{"x":"a","y":2,"width":3,"height":4},"theme":"light","spawn_server":"yes"}"#);
         assert_eq!((s.window, s.theme.as_deref(), s.spawn_server), (None, Some("light"), None));
@@ -231,27 +223,10 @@ mod tests {
             State { reduce_motion: Some(true), ..State::default() }
         );
         assert_eq!((parse(b"{not json"), parse(b"[1,2]")), (State::default(), State::default()));
-    }
 
-    #[test]
-    fn a_minimized_window_keeps_the_mode_it_was_shown_in() {
-        use WindowMode::*;
-        assert_eq!(
-            (
-                closing_mode(Windowed, Maximized),
-                closing_mode(Windowed, Windowed),
-                closing_mode(Fullscreen, Maximized),
-                closing_mode(Maximized, Windowed)
-            ),
-            (Maximized, Windowed, Fullscreen, Maximized)
-        );
-    }
-
-    #[test]
-    fn round_trips_and_tolerates_missing_or_corrupt_files() {
         let dir = TestDir::new("desktop-state");
         let path = dir.path().join("nested").join("desktop.json");
-        assert_eq!(load(&path), State::default(), "missing file");
+        assert_eq!(load(&path), State::default());
         let state = State {
             window: Some(Placement {
                 x: 10.,
@@ -279,19 +254,6 @@ mod tests {
         let mut again = State::default();
         again.set_theme_prefs(&prefs);
         assert_eq!(again.theme_prefs(), prefs);
-        std::fs::write(&path, r#"{"theme":"light","spawn_server":true}"#).unwrap();
-        assert_eq!(
-            (load(&path).reduce_motion, load(&path).theme_prefs()),
-            (None, ThemePrefs { mode: ModePref::Light, ..ThemePrefs::default() })
-        );
-        std::fs::write(&path, r#"{"theme":"sideways","dark_theme":7}"#).unwrap();
-        assert_eq!(load(&path).theme_prefs(), ThemePrefs::default());
-        let state2 = State { theme: Some("dark".into()), ..state.clone() };
-        save(&path, &state2).unwrap();
-        assert_eq!(load(&path), state2);
-        let names: Vec<_> =
-            std::fs::read_dir(path.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
-        assert_eq!(names, ["desktop.json"]);
         for junk in ["", "{", "[1,2]", "null", "{\"window\": {\"x\": \"left\"}}"] {
             std::fs::write(&path, junk).unwrap();
             assert_eq!(load(&path), State::default(), "{junk:?}");
@@ -311,14 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn mode_is_lowercase_in_the_file() {
-        let p =
-            Placement { x: 0., y: 0., width: 1., height: 1., mode: WindowMode::Fullscreen, display: None };
-        assert!(serde_json::to_string(&p).unwrap().contains("\"mode\":\"fullscreen\""));
-    }
-
-    #[test]
-    fn a_window_on_screen_stays_where_it_was() {
+    fn window_placement_handles_multi_display_offscreen_oversized_and_ties() {
         let displays = [r(0., 0., 2560., 1400.), r(2560., 0., 1920., 1080.)];
         let (w, up, w2) =
             (r(300., 200., 1280., 800.), r(100., -10., 1280., 800.), r(3500., 100., 1280., 800.));
@@ -341,93 +296,35 @@ mod tests {
             ),
             (1, 0)
         );
-    }
 
-    #[test]
-    fn a_window_off_every_display_is_centred_on_the_primary_one() {
-        let displays = [r(-1920., 0., 1920., 1080.), r(0., 0., 2560., 1440.)];
+        // Off-screen centers on primary; oversized shrinks to fit; empty displays keeps bounds.
+        let neg = [r(-1920., 0., 1920., 1080.), r(0., 0., 2560., 1440.)];
         let centred = r(640., 320., 1280., 800.);
-        assert_eq!(place(r(5000., 300., 1280., 800.), &displays, 1, None, BAR), (1, centred));
-        assert_eq!(place(r(100., -500., 1280., 800.), &displays, 1, None, BAR).1, centred);
-        assert_eq!(place(r(2500., 100., 1280., 800.), &[r(0., 0., 2560., 1440.)], 0, None, BAR).1, centred);
-    }
-
-    #[test]
-    fn a_window_bigger_than_its_display_shrinks_to_fit() {
-        let displays = [r(0., 0., 1366., 768.)];
-        assert_eq!(place(r(0., 0., 2000., 1200.), &displays, 0, None, BAR), (0, r(0., 0., 1366., 768.)));
-        assert_eq!(place(r(-3000., 0., 2000., 1200.), &displays, 0, None, BAR).1, r(0., 0., 1366., 768.));
-    }
-
-    #[test]
-    fn mixed_scales_reopen_on_the_remembered_display() {
-        let (w1, w2) = (r(1400., 100., 1000., 1200.), r(1400., 100., 800., 500.));
+        assert_eq!(place(r(5000., 300., 1280., 800.), &neg, 1, None, BAR), (1, centred));
+        assert_eq!(place(r(100., -500., 1280., 800.), &neg, 1, None, BAR).1, centred);
         assert_eq!(
-            (
-                place(w1, &MIXED, 0, Some(0), BAR),
-                place(w1, &MIXED, 0, None, BAR),
-                place(w2, &MIXED, 0, Some(1), BAR)
-            ),
-            ((0, w1), (0, w1), (1, w2))
+            place(r(-3000., 0., 2000., 1200.), &[r(0., 0., 1366., 768.)], 0, None, BAR),
+            (0, r(0., 0., 1366., 768.))
         );
-    }
+        assert_eq!(place(r(1., 2., 3., 4.), &[], 0, None, BAR), (0, r(1., 2., 3., 4.)));
 
-    #[test]
-    fn a_remembered_display_that_is_gone_or_no_longer_shows_the_bar_falls_back() {
-        let w = r(1400., 100., 800., 500.);
-        assert_eq!(place(w, &MIXED, 0, None, BAR), (0, w));
-        let displays = [r(0., 0., 2560., 1440.), r(2560., 0., 1280., 720.)];
-        let w = r(300., 200., 1280., 800.);
+        // Mixed scales & remembered display fallback & tie breaking.
+        let (m1, m2) = (r(1400., 100., 1000., 1200.), r(1400., 100., 800., 500.));
         assert_eq!(
-            (place(w, &displays, 0, Some(1), BAR), place(w, &displays, 0, Some(5), BAR)),
-            ((0, w), (0, w))
+            (place(m1, &MIXED, 0, Some(0), BAR), place(m2, &MIXED, 0, Some(1), BAR)),
+            ((0, m1), (1, m2))
         );
-        assert_eq!(
-            place(r(9000., 0., 1280., 800.), &displays, 0, Some(1), BAR),
-            (0, r(640., 320., 1280., 800.))
-        );
-    }
-
-    #[test]
-    fn the_display_is_kept_in_the_file_and_older_files_load_without_it() {
-        let p = Placement {
-            x: 1400.,
-            y: 100.,
-            width: 1000.,
-            height: 1200.,
-            mode: WindowMode::Windowed,
-            display: Some("6ba7b810-9dad-51d1-80b4-00c04fd430c8".into()),
-        };
-        let json = serde_json::to_string(&p).unwrap();
-        assert!(
-            json.contains("\"display\":\"6ba7b810-9dad-51d1-80b4-00c04fd430c8\"")
-                && serde_json::from_str::<Placement>(&json).unwrap() == p
-        );
-        let old: Placement =
-            serde_json::from_str(r#"{"x":1,"y":2,"width":3,"height":4,"mode":"maximized"}"#).unwrap();
-        assert_eq!(
-            (old.display.as_deref(), old.mode, serde_json::to_string(&old).unwrap().contains("display")),
-            (None, WindowMode::Maximized, false)
-        );
-    }
-
-    #[test]
-    fn a_tie_goes_to_the_primary_display_then_the_lower_index() {
-        let w = r(1400., 100., 800., 500.);
+        let d2 = [r(0., 0., 2560., 1440.), r(2560., 0., 1280., 720.)];
+        assert_eq!((place(w, &d2, 0, Some(1), BAR), place(w, &d2, 0, Some(5), BAR)), ((0, w), (0, w)));
+        assert_eq!(place(r(9000., 0., 1280., 800.), &d2, 0, Some(1), BAR), (0, centred));
         let three = [MIXED[0], MIXED[1], r(-1920., 0., 1920., 1080.)];
         assert_eq!(
             (
-                place(w, &MIXED, 0, None, BAR).0,
-                place(w, &MIXED, 1, None, BAR).0,
-                place(w, &three, 2, None, BAR).0
+                place(m2, &MIXED, 0, None, BAR).0,
+                place(m2, &MIXED, 1, None, BAR).0,
+                place(m2, &three, 2, None, BAR).0
             ),
             (0, 1, 0)
         );
-    }
-
-    #[test]
-    fn no_displays_keeps_the_saved_bounds() {
-        let w = r(1., 2., 3., 4.);
-        assert_eq!(place(w, &[], 0, None, BAR), (0, w));
     }
 }

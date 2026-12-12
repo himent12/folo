@@ -516,12 +516,9 @@ impl FoloApp {
 #[cfg(test)]
 mod tests {
     use super::focus_box_transform;
-    use crate::app::tests::{drive, open};
+    use crate::app::test_helpers::AppHarness;
     use crate::viz::{Fit, image_rect, to_image};
-    use folo_ui::{
-        Bounds, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput,
-        Point, point, px, size,
-    };
+    use folo_ui::{Bounds, point, px, size};
 
     #[test]
     fn focus_box_transform_centers_and_clamps_zoom() {
@@ -541,131 +538,79 @@ mod tests {
 
     #[test]
     fn clicking_stage_box_zooms_and_toggles_fit_while_drag_pans() {
-        let (mut app, window) = open();
-        let ds_id = drive(&mut app, window, |this, w, cx| {
-            let ds = this.store.datasets.ready().unwrap()[0].clone();
-            this.navigate(crate::app::Route::Dataset(ds.id.clone()), w, cx);
-            this.open_inspector(ds.id.clone(), 0, w, cx);
-            ds.id
-        });
-        for _ in 0..4 {
-            app.frame(window.into());
-            app.run_until_idle();
-        }
-        let box0_screen = |app: &mut folo_ui::HeadlessApp, zoom_override: Option<(f32, (f32, f32))>| {
-            drive(app, window, |this, _, _| {
-                let insp = this.inspector.as_ref().unwrap();
+        let mut h = AppHarness::open();
+        let ds_id = h.first_ds();
+        h.nav(crate::app::Route::Dataset(ds_id.clone()));
+        h.open_inspector(&ds_id, 0);
+        let box0_xy = |h: &mut AppHarness, zoom_override: Option<(f32, (f32, f32))>| {
+            h.read(|t| {
+                let insp = t.inspector.as_ref().unwrap();
                 let (z, p) = zoom_override.unwrap_or((insp.zoom, insp.pan));
-                let img = this.filtered_image(&ds_id, 0).unwrap();
-                let (b, view) = (&img.boxes[0], this.insp_view.get().unwrap());
-                let rect = image_rect(view, img.width as f32, img.height as f32, Fit::Contain, z, p);
+                let img = t.filtered_image(&ds_id, 0).unwrap();
+                let (b, view) = (&img.boxes[0], t.insp_view.get().unwrap());
+                let r = image_rect(view, img.width as f32, img.height as f32, Fit::Contain, z, p);
                 let (sx, sy) = (
-                    f32::from(rect.size.width) / img.width as f32,
-                    f32::from(rect.size.height) / img.height as f32,
+                    f32::from(r.size.width) / img.width as f32,
+                    f32::from(r.size.height) / img.height as f32,
                 );
                 (
-                    point(
-                        rect.left() + px((b.x1 + b.x2) * 0.5 * sx),
-                        rect.top() + px((b.y1 + b.y2) * 0.5 * sy),
+                    (
+                        f32::from(r.left()) + (b.x1 + b.x2) * 0.5 * sx,
+                        f32::from(r.top()) + (b.y1 + b.y2) * 0.5 * sy,
                     ),
                     view,
                 )
             })
         };
-        let mv = |position, pressed_button| {
-            PlatformInput::MouseMove(MouseMoveEvent {
-                position,
-                pressed_button,
-                modifiers: Modifiers::none(),
-            })
-        };
-        let dn = |position| {
-            PlatformInput::MouseDown(MouseDownEvent {
-                button: MouseButton::Left,
-                position,
-                modifiers: Modifiers::none(),
-                click_count: 1,
-                first_mouse: false,
-            })
-        };
-        let up = |position| {
-            PlatformInput::MouseUp(MouseUpEvent {
-                button: MouseButton::Left,
-                position,
-                modifiers: Modifiers::none(),
-                click_count: 1,
-            })
-        };
-        let click = |app: &mut folo_ui::HeadlessApp, p: Point<Pixels>| {
-            for ev in [mv(p, None), dn(p), up(p)] {
-                app.simulate_input(window.into(), ev);
-                app.run_until_idle();
-                app.frame(window.into());
-            }
+        let click = |h: &mut AppHarness, (x, y): (f32, f32)| {
+            h.hover(x, y);
+            h.tap(x, y);
         };
 
-        let (click_pt, stage_bounds) = box0_screen(&mut app, Some((1.0, (0., 0.))));
-        click(&mut app, click_pt);
-        let (zoom1, pan1) = drive(&mut app, window, |this, _, _| {
-            let i = this.inspector.as_ref().unwrap();
+        let (pt, view) = box0_xy(&mut h, Some((1.0, (0., 0.))));
+        click(&mut h, pt);
+        let (zoom1, pan1) = h.read(|t| {
+            let i = t.inspector.as_ref().unwrap();
             assert!(i.zoom > 1.0 && i.focused_box == Some(0));
             (i.zoom, i.pan)
         });
 
-        let center = point(
-            stage_bounds.left() + stage_bounds.size.width * 0.5,
-            stage_bounds.top() + stage_bounds.size.height * 0.5,
-        );
-        let dragged = point(center.x + px(30.), center.y + px(20.));
-        app.simulate_input(window.into(), dn(center));
-        app.simulate_input(window.into(), mv(dragged, Some(MouseButton::Left)));
-        app.frame(window.into());
-        app.simulate_input(window.into(), up(dragged));
-        app.frame(window.into());
-        drive(&mut app, window, |this, _, _| {
-            let i = this.inspector.as_ref().unwrap();
-            assert!(i.zoom == zoom1 && i.pan != pan1 && i.focused_box.is_none());
+        let center =
+            (f32::from(view.left() + view.size.width * 0.5), f32::from(view.top() + view.size.height * 0.5));
+        h.drag(center, (center.0 + 30., center.1 + 20.));
+        h.mouse_up(center.0 + 30., center.1 + 20., 1);
+        h.frame();
+        h.check(|t| {
+            let i = t.inspector.as_ref().unwrap();
+            i.zoom == zoom1 && i.pan != pan1 && i.focused_box.is_none()
         });
 
-        let (box0_pt, _) = box0_screen(&mut app, None);
-        app.simulate_input(window.into(), mv(box0_pt, None));
-        app.frame(window.into());
-        for ev in [
-            dn(box0_pt),
-            mv(point(box0_pt.x + px(24.), box0_pt.y), Some(MouseButton::Left)),
-            mv(box0_pt, Some(MouseButton::Left)),
-            up(box0_pt),
-        ] {
-            app.simulate_input(window.into(), ev);
-        }
-        app.frame(window.into());
-        drive(&mut app, window, |this, _, _| assert_eq!(this.inspector.as_ref().unwrap().focused_box, None));
+        // Out-and-back drag cancels focus toggle.
+        let (bpt, _) = box0_xy(&mut h, None);
+        h.hover(bpt.0, bpt.1);
+        h.drag(bpt, (bpt.0 + 24., bpt.1));
+        h.mouse_move(bpt.0, bpt.1, true);
+        h.mouse_up(bpt.0, bpt.1, 1);
+        h.frame();
+        h.check_eq(|t| t.inspector.as_ref().unwrap().focused_box, None);
 
-        click(&mut app, box0_pt);
-        drive(&mut app, window, |this, _, _| {
-            let i = this.inspector.as_ref().unwrap();
-            assert!(i.focused_box == Some(0) && i.hover_from_stage == i.hover_box.is_some());
+        click(&mut h, bpt);
+        h.check(|t| {
+            let i = t.inspector.as_ref().unwrap();
+            i.focused_box == Some(0) && i.hover_from_stage == i.hover_box.is_some()
         });
-        click(&mut app, center);
-        drive(&mut app, window, |this, _, _| {
-            let i = this.inspector.as_ref().unwrap();
-            assert!(i.zoom == 1.0 && i.focused_box.is_none() && i.hover_from_stage == i.hover_box.is_some());
+        click(&mut h, center);
+        h.check(|t| {
+            let i = t.inspector.as_ref().unwrap();
+            i.zoom == 1.0 && i.focused_box.is_none() && i.hover_from_stage == i.hover_box.is_some()
         });
 
-        app.simulate_input(window.into(), dn(box0_pt));
-        for _ in 0..2 {
-            app.simulate_input(
-                window.into(),
-                PlatformInput::ScrollWheel(folo_ui::ScrollWheelEvent {
-                    position: box0_pt,
-                    delta: folo_ui::ScrollDelta::Pixels(point(px(0.), px(60.))),
-                    modifiers: Modifiers::none(),
-                    touch_phase: folo_ui::TouchPhase::Moved,
-                }),
-            );
-        }
-        app.simulate_input(window.into(), up(box0_pt));
-        app.frame(window.into());
-        drive(&mut app, window, |this, _, _| assert_eq!(this.inspector.as_ref().unwrap().focused_box, None));
+        // Wheel zoom while pressing does not trigger box focus on release.
+        h.mouse_down(bpt.0, bpt.1, 1);
+        h.wheel(bpt.0, bpt.1, 60.);
+        h.wheel(bpt.0, bpt.1, 60.);
+        h.mouse_up(bpt.0, bpt.1, 1);
+        h.frame();
+        h.check_eq(|t| t.inspector.as_ref().unwrap().focused_box, None);
     }
 }

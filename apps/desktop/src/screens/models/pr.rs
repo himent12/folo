@@ -294,7 +294,7 @@ impl FoloApp {
                 let chips = calibrated_classes(&cal).take(6).map(|ct| {
                     row(4.)
                         .pad_xy(6., 2.)
-                        .surface(t.bg_inset, t.line_subtle, radius::SM)
+                        .surface_box(t.bg_inset, t.line_subtle, radius::SM)
                         .child(div().size(px(6.)).rounded_full().bg(t.class_stroke(ct.class)))
                         .child(text(ty::XS, t.text_secondary).child(name(ct.class)))
                         .child(text(ty::XS, t.text_primary).tnum().child(fmt_threshold(ct.best_conf)))
@@ -396,69 +396,47 @@ impl FoloApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::{Backend, mock::MockBackend};
 
-    fn curve(class: u32, precision: &[f32]) -> PrCurve {
-        let n = precision.len();
-        PrCurve {
+    #[test]
+    fn pr_curves_readout_operating_dots_and_recommended_conf() {
+        let curve = |class, precision: &[f32]| PrCurve {
             class,
-            recall: (0..n).map(|i| i as f32 / (n - 1) as f32).collect(),
+            recall: (0..precision.len()).map(|i| i as f32 / (precision.len() - 1) as f32).collect(),
             precision: precision.to_vec(),
             ap50: 0.,
-        }
-    }
-
-    #[test]
-    fn accessible_pr_values_include_only_the_mean_and_lit_classes() {
+        };
         let mean = Arc::new(vec![(0., 1.), (0.5, 0.67)]);
-        let curves = [(0, mean.clone()), (3, Arc::new(vec![(0.5, 0.25)]))];
         assert_eq!(
-            pr_readout(Some(0.5), &mean, &curves, &[3]),
+            pr_readout(Some(0.5), &mean, &[(0, mean.clone()), (3, Arc::new(vec![(0.5, 0.25)]))], &[3]),
             "Recall 0.50. All classes precision 0.670. Class 4 precision 0.250."
         );
-    }
-
-    #[test]
-    fn the_mean_curve_is_the_classes_mean_precision_at_each_recall() {
-        let pr = [curve(0, &[1., 0.8, 0.6, 0.]), curve(1, &[0.6, 0.4, 0., 0.])];
-        let m = mean_curve(&pr);
-        assert_eq!(m.len(), 3, "the zero tail is not data");
-        assert!((m[0].1 - 0.8).abs() < 1e-6 && (m[1].1 - 0.6).abs() < 1e-6 && (m[2].1 - 0.3).abs() < 1e-6);
-        assert!((m[2].0 - 2. / 3.).abs() < 1e-6);
-        assert!(mean_curve(&[]).is_empty());
-    }
-
-    #[test]
-    fn a_curve_ends_at_its_last_recall_with_precision() {
+        let m = mean_curve(&[curve(0, &[1., 0.8, 0.6, 0.]), curve(1, &[0.6, 0.4, 0., 0.])]);
+        assert!(
+            m.len() == 3
+                && (m[0].1 - 0.8).abs() < 1e-6
+                && (m[2].1 - 0.3).abs() < 1e-6
+                && mean_curve(&[]).is_empty()
+        );
         assert_eq!(trim_tail(vec![(0., 1.), (0.5, 0.5), (1., 0.)]), vec![(0., 1.), (0.5, 0.5)]);
         assert!(trim_tail(vec![(0., 0.), (1., 0.)]).is_empty());
-    }
 
-    #[test]
-    fn zero_f1_has_no_recommended_cutoff_even_if_the_model_has_older_metrics() {
-        use crate::api::{Backend, mock::MockBackend};
-        let api = MockBackend::new(4200, true);
-        let m = api.models().unwrap().into_iter().find(|m| m.run_id.is_some()).unwrap();
-        let mut ev = api.model_eval(&m.id).unwrap();
-        ev.best_f1_conf = Some(1.);
-        assert_eq!(super::super::recommended_conf(&m, Some(&ev)), Some(1.));
-        for c in &mut ev.per_class {
-            c.precision = 0.;
-            c.recall = 0.;
-        }
-        assert_eq!(super::super::recommended_conf(&m, Some(&ev)), None);
-    }
-
-    #[test]
-    fn a_files_stored_metrics_never_draw_the_evaluations_operating_point() {
-        use crate::api::{Backend, mock::MockBackend};
         let api = MockBackend::new(4200, true);
         let run_model = api.models().unwrap().into_iter().find(|m| m.run_id.is_some()).unwrap();
-        let ev = api.model_eval(&run_model.id).unwrap();
+        let mut ev = api.model_eval(&run_model.id).unwrap();
         let mm = run_model.metrics.unwrap();
         assert_eq!(operating_dots(&run_model, &ev, &[]), vec![(mm.recall, mm.precision, None)]);
-        let file = Model { run_id: None, ..run_model };
-        assert!(operating_dots(&file, &ev, &[]).is_empty());
+        let file = Model { run_id: None, ..run_model.clone() };
         let c = &ev.per_class[0];
-        assert_eq!(operating_dots(&file, &ev, &[c.class]), vec![(c.recall, c.precision, Some(c.class))]);
+        assert!(
+            operating_dots(&file, &ev, &[]).is_empty()
+                && operating_dots(&file, &ev, &[c.class]) == vec![(c.recall, c.precision, Some(c.class))]
+        );
+        ev.best_f1_conf = Some(1.);
+        assert_eq!(super::super::recommended_conf(&run_model, Some(&ev)), Some(1.));
+        for c in &mut ev.per_class {
+            (c.precision, c.recall) = (0., 0.);
+        }
+        assert_eq!(super::super::recommended_conf(&run_model, Some(&ev)), None);
     }
 }

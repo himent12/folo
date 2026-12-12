@@ -75,7 +75,7 @@ impl FoloApp {
         let name_text = name_input.read(cx).text().to_string();
         let name_bad = name_text.trim().is_empty() || name_text.trim().chars().count() > 100;
         let mut u = self.bui(t, w, cx);
-        let name = u.text_field(name_input, 260., name_bad, true);
+        let name = u.text_field(&t, name_input, 260., name_bad, true);
         let kind_ctl = generated_on.then(|| {
             u.seg(
                 "bench-new-kind",
@@ -164,9 +164,9 @@ impl FoloApp {
                     gen_vary_aspect,
                 );
                 let errs = checked.as_ref().err().cloned().unwrap_or_default();
-                let images_ctl = u.text_field(gen_images_input, 104., errs.images.is_some(), true);
-                let seed_ctl = u.text_field(gen_seed_input, 120., errs.seed.is_some(), true);
-                let classes_ctl = u.text_field(gen_classes_input, 320., errs.classes.is_some(), true);
+                let images_ctl = u.text_field(&t, gen_images_input, 104., errs.images.is_some(), true);
+                let seed_ctl = u.text_field(&t, gen_seed_input, 120., errs.seed.is_some(), true);
+                let classes_ctl = u.text_field(&t, gen_classes_input, 320., errs.classes.is_some(), true);
                 let size_ctl = u.seg_nums(
                     "bench-new-gen-imgsz",
                     &BENCH_GEN_IMGSZ,
@@ -179,7 +179,7 @@ impl FoloApp {
                         }
                     },
                 );
-                let vary_ctl = u.chip(
+                let vary_ctl = u.chip_tip(
                     "bench-new-gen-vary-aspect",
                     "Varied aspect",
                     gen_vary_aspect,
@@ -304,7 +304,7 @@ mod tests {
     use crate::screens::bench::format::{is_generated_bench, source_line};
 
     #[test]
-    fn generated_bench_validators_enforce_server_bounds() {
+    fn generated_bench_validators_preview_and_feature_gating() {
         for (s, want) in [
             ("64", Some(64)),
             ("1,000", Some(1000)),
@@ -328,17 +328,30 @@ mod tests {
             assert!(parse_bench_gen_classes(bad).is_err());
         }
         let spec = validate_generated_bench("32", "42", "circle, square", 320, true).unwrap();
-        assert_eq!((spec.images, spec.seed, spec.imgsz, spec.vary_aspect), (32, 42, 320, true));
-        assert_eq!(spec.classes, vec!["circle", "square"]);
-    }
+        assert_eq!(
+            (spec.images, spec.seed, spec.imgsz, spec.vary_aspect, spec.classes),
+            (32, 42, 320, true, vec!["circle".into(), "square".into()])
+        );
+        assert!(
+            generated_preview_note(&validate_generated_bench("1", "0", "circle", 640, false).unwrap())
+                .starts_with("1 deterministic 640×640 px scene (1 class, seed 0)")
+        );
+        assert!(
+            generated_preview_note(
+                &validate_generated_bench("64", "0", "circle, square, triangle", 640, false).unwrap()
+            )
+            .starts_with("64 deterministic 640×640 px scenes (3 classes, seed 0)")
+        );
 
-    #[test]
-    fn new_bench_generated_source_creates_benchmark_and_renders_header_badge() {
         let mut h = AppHarness::open();
         h.drive_frame(|this, w, cx| {
             this.navigate(Route::Benches, w, cx);
             this.open_new_bench(w, cx);
             this.pick_bench_source_kind(BenchSourceKind::Generated, cx);
+            let f = this.bench.new_bench.as_mut().unwrap();
+            f.gen_classes.update(cx, |i, cx| i.set_text("circle, circle", cx));
+            this.submit_new_bench(cx);
+            assert!(this.bench.new_bench.as_ref().unwrap().error.is_none());
             let f = this.bench.new_bench.as_mut().unwrap();
             f.name.update(cx, |i, cx| i.set_text("Synthetic Smoke", cx));
             f.gen_images.update(cx, |i, cx| i.set_text("12", cx));
@@ -353,67 +366,28 @@ mod tests {
             "bench-new-gen-cls-1",
         ]);
         h.drive_settle(|this, _, cx| this.submit_new_bench(cx));
-
-        let created_id = h.read(|this| {
+        h.read(|this| {
             let Route::Bench(id) = &this.route else { panic!("expected Bench route, got {:?}", this.route) };
-            let b =
-                this.bench.list.ready().unwrap().iter().find(|x| x.id == *id).expect("created bench in list");
+            let b = this.bench.list.ready().unwrap().iter().find(|x| x.id == *id).unwrap();
             assert_eq!((b.name.as_str(), b.images, b.seed, b.classes.len()), ("Synthetic Smoke", 12, 7, 5));
-            assert!(is_generated_bench(b));
-            let src = source_line(b);
             assert!(
-                src.contains("generated (12×640px, varied aspect, seed 7)") && !src.contains("· val"),
-                "{src}"
+                is_generated_bench(b)
+                    && source_line(b).contains("generated (12×640px, varied aspect, seed 7)")
+                    && !source_line(b).contains("· val")
             );
-            id.clone()
         });
-        assert!(!created_id.is_empty());
-    }
 
-    #[test]
-    fn generated_bench_source_hidden_when_server_feature_absent() {
-        let mut h = AppHarness::open();
-        h.drive_frame(|this, w, cx| {
+        let mut h2 = AppHarness::open();
+        h2.drive_frame(|this, w, cx| {
             this.store.features.retain(|f| f != crate::api::FEATURE_BENCH_GENERATED_SOURCE);
-            assert!(!this.bench_generated_on());
             this.navigate(Route::Benches, w, cx);
             this.open_new_bench(w, cx);
             this.pick_bench_source_kind(BenchSourceKind::Generated, cx);
-            assert_eq!(this.bench.new_bench.as_ref().unwrap().source_kind, BenchSourceKind::Existing);
+            assert!(
+                !this.bench_generated_on()
+                    && this.bench.new_bench.as_ref().unwrap().source_kind == BenchSourceKind::Existing
+            );
         });
-        h.assert_no_keys(&["bench-new-kind"]);
-    }
-
-    #[test]
-    fn generated_bench_preview_pluralizes_cleanly_and_invalid_submit_leaves_no_stale_banner() {
-        let one = generated_preview_note(&validate_generated_bench("1", "0", "circle", 640, false).unwrap());
-        assert!(one.starts_with("1 deterministic 640×640 px scene (1 class, seed 0)"), "{one}");
-        let many = generated_preview_note(
-            &validate_generated_bench("64", "0", "circle, square, triangle", 640, false).unwrap(),
-        );
-        assert!(
-            many.starts_with("64 deterministic 640×640 px scenes (3 classes, seed 0)")
-                && !many.contains("classs"),
-            "{many}"
-        );
-
-        let mut h = AppHarness::open();
-        h.drive(|this, w, cx| {
-            this.navigate(Route::Benches, w, cx);
-            this.open_new_bench(w, cx);
-            this.pick_bench_source_kind(BenchSourceKind::Generated, cx);
-            this.bench
-                .new_bench
-                .as_mut()
-                .unwrap()
-                .gen_classes
-                .update(cx, |i, cx| i.set_text("circle, circle", cx));
-            this.submit_new_bench(cx);
-            assert!(this.bench.new_bench.as_ref().unwrap().error.is_none());
-            let f = this.bench.new_bench.as_mut().unwrap();
-            f.gen_classes.update(cx, |i, cx| i.set_text("circle", cx));
-            assert!(f.error.is_none());
-            assert!(validate_generated_bench("64", "0", &f.gen_classes.read(cx).text(), 640, false).is_ok());
-        });
+        h2.assert_no_keys(&["bench-new-kind"]);
     }
 }

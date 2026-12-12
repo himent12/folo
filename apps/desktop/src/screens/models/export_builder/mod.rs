@@ -37,7 +37,12 @@ fn cli_chips(
 ) -> Vec<Stateful<Div>> {
     specs
         .into_iter()
-        .map(|(k, lbl, on, tip_txt, f)| u.chip_tip(k, lbl, on, tip_txt, move |t| f(&mut t.model_cli)))
+        .map(|(k, lbl, on, tip_txt, f)| {
+            u.chip_tip(k, lbl, on, tip_txt, move |t, _, cx| {
+                f(&mut t.model_cli);
+                cx.notify();
+            })
+        })
         .collect()
 }
 
@@ -164,7 +169,7 @@ impl FoloApp {
                     .child(
                         div()
                             .pad_xy(12., 10.)
-                            .surface(t.bg_inset, t.line_subtle, radius::MD)
+                            .surface_box(t.bg_inset, t.line_subtle, radius::MD)
                             .child(sm_wrap(t.text_primary, built.command).font_family(crate::theme::MONO)),
                     )
                     .child(
@@ -358,7 +363,10 @@ impl FoloApp {
             "Save thresholds (--save-thresholds)",
             self.model_cli.val_save_thresholds,
             "Write calibrated per-class optimal F1 thresholds JSON for `folo predict --thresholds` and Playground",
-            |this| this.model_cli.val_save_thresholds = !this.model_cli.val_save_thresholds,
+            |this, _, cx| {
+                this.model_cli.val_save_thresholds = !this.model_cli.val_save_thresholds;
+                cx.notify();
+            },
         );
         wrap_between(10.)
             .child(wrap_row(10.).child(labeled(t, "Split", split_seg)).child(save_thresholds))

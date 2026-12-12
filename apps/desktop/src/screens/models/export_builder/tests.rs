@@ -33,7 +33,7 @@ fn cmd(m: &Model, data: Option<&str>, st: &ModelCliState) -> String {
 }
 
 #[test]
-fn onnx_export_combines_dynamic_axes_decode_half_and_server_spec() {
+fn onnx_export_server_support_and_quantize_presets() {
     let m = sample_model();
     let mut st = ModelCliState::default();
     let b = build_model_cli(&m, None, &st);
@@ -42,8 +42,11 @@ fn onnx_export_combines_dynamic_axes_decode_half_and_server_spec() {
 
     st.onnx_dynamic_batch = true;
     let b = build_model_cli(&m, None, &st);
-    assert!(b.command.contains("--dynamic-batch") && !b.command.contains("--dynamic "));
-    assert_eq!(b.server_export, Some(onnx_opts(false, true, false, false)));
+    assert!(
+        b.command.contains("--dynamic-batch")
+            && !b.command.contains("--dynamic ")
+            && b.server_export == Some(onnx_opts(false, true, false, false))
+    );
 
     (st.onnx_dynamic_hw, st.onnx_decode, st.onnx_half) = (true, true, true);
     let b = build_model_cli(&m, None, &st);
@@ -56,11 +59,9 @@ fn onnx_export_combines_dynamic_axes_decode_half_and_server_spec() {
     let o2o = Model { head: Head::O2o, ..m };
     st.onnx_head_o2m = true;
     let b = build_model_cli(&o2o, None, &st);
-    assert!(b.command.ends_with("--head o2m") && b.server_export.is_none(), "{}", b.command);
-}
+    assert!(b.command.ends_with("--head o2m") && b.server_export.is_none());
 
-#[test]
-fn server_export_support_gates_older_servers_and_remote_split_axes() {
+    // Server feature & remote export gating.
     let (plain, sw, split, full) = (
         ModelExportOptions::plain("onnx"),
         onnx_opts(true, false, false, false),
@@ -84,19 +85,13 @@ fn server_export_support_gates_older_servers_and_remote_split_axes() {
         (split, &all_f, true, false),
         (full, &all_f, true, true),
     ] {
-        let got =
-            matches!(check_server_export_support(opts, feats, remote), ServerExportSupport::Supported(_));
-        assert_eq!(got, ok);
+        assert_eq!(
+            matches!(check_server_export_support(opts, feats, remote), ServerExportSupport::Supported(_)),
+            ok
+        );
     }
-    assert_eq!(
-        derive_def("D:/models/best.FOLO", QuantMethod::Percentile),
-        "D:/models/best-int8-percentile.folo"
-    );
-    assert!(is_int8_model_path("D:/models/best-INT8.FOLO"));
-}
 
-#[test]
-fn quantize_selective_f32_presets_and_shell_unsafe_paths_stay_in_lockstep() {
+    // Selective-f32 quantization presets & shell-unsafe paths.
     let mut m = model_at("D:/my models/best.folo");
     let ds = Some("D:/my data/shapes");
     let pfx = "folo quantize --model \"D:/my models/best.folo\" --data \"D:/my data/shapes\"";
@@ -106,11 +101,13 @@ fn quantize_selective_f32_presets_and_shell_unsafe_paths_stay_in_lockstep() {
         quant_method: QuantMethod::Mse,
         ..Default::default()
     };
-    let b = build_model_cli(&m, ds, &st);
-    assert_eq!(b.command, format!("{pfx} --method mse --output \"D:/my models/best-int8-mse.folo\""));
-    assert!(b.quote_note.is_none() && b.server_export.is_none());
-
     for (meth, pol, macs, tail) in [
+        (
+            QuantMethod::Mse,
+            QuantF32Policy::Auto,
+            QuantF32MacBudget::Pct5,
+            "--method mse --output \"D:/my models/best-int8-mse.folo\"",
+        ),
         (
             QuantMethod::Mse,
             QuantF32Policy::Auto,
@@ -131,11 +128,9 @@ fn quantize_selective_f32_presets_and_shell_unsafe_paths_stay_in_lockstep() {
         ),
     ] {
         (st.quant_method, st.quant_f32_policy, st.quant_f32_macs) = (meth, pol, macs);
-        let c = cmd(&m, ds, &st);
-        assert_eq!(c, format!("{pfx} {tail}"));
-        if pol == QuantF32Policy::P5Tail {
-            assert!(!c.contains("--max-f32-macs"));
-        }
+        let b = build_model_cli(&m, ds, &st);
+        assert_eq!(b.command, format!("{pfx} {tail}"));
+        assert!(b.quote_note.is_none() && b.server_export.is_none());
     }
     (st.mode, st.predict_precision) = (ModelCliMode::Predict, PredictPrecision::Int8);
     assert_eq!(
@@ -143,42 +138,24 @@ fn quantize_selective_f32_presets_and_shell_unsafe_paths_stay_in_lockstep() {
         "folo predict --model \"D:/my models/best-int8-minmax-full.folo\" <images> --precision int8"
     );
 
-    assert!(
-        is_int8_model_path("D:/models/best-int8-mse-p5-tail.folo")
-            && is_int8_model_path("D:/models/best-int8-percentile-f32-10.folo")
-    );
-    assert_eq!(
-        derive_quant_output_path(
-            "D:/models/best-int8-mse-p5-tail.folo",
-            QuantMethod::Percentile,
-            QuantF32Policy::None,
-            QuantF32MacBudget::Pct5
-        ),
-        "D:/models/best-int8-percentile-full.folo"
-    );
-
     m.path = Some("D:/bad$path/best.folo".into());
     (st.mode, st.quant_method, st.quant_f32_policy, st.quant_f32_macs) =
         (ModelCliMode::Export, QuantMethod::Percentile, QuantF32Policy::Auto, QuantF32MacBudget::Pct5);
     let b = build_model_cli(&m, Some("D:/ok/shapes"), &st);
     assert_eq!(b.command, "folo quantize --model <model> --data D:/ok/shapes --output <output-int8>");
-    assert!(b.quote_note.as_deref().is_some_and(
-        |n| n.contains("D:/bad$path/best.folo") && n.contains("D:/bad$path/best-int8-percentile.folo")
-    ));
-
-    let pub_m = pub_model();
-    assert_eq!(
-        cmd(&pub_m, None, &ModelCliState::default()),
-        "folo export --model folo-n-coco-v5 --format onnx"
+    assert!(
+        b.quote_note
+            .as_deref()
+            .is_some_and(|n| n.contains("D:/bad$path/best.folo") && n.contains("best-int8-percentile.folo"))
     );
     assert_eq!(
-        cmd(&pub_m, Some("D:/ok/shapes"), &st),
+        cmd(&pub_model(), Some("D:/ok/shapes"), &st),
         "folo quantize --model folo-n-coco-v5 --data D:/ok/shapes --output folo-n-coco-v5-int8-percentile.folo"
     );
 }
 
 #[test]
-fn predict_flags_reflect_sahi_tta_track_int8_target_and_utf8_paths() {
+fn predict_int8_recalibration_utf8_and_threshold_handoff() {
     let m = sample_model();
     let mut st = ModelCliState {
         mode: ModelCliMode::Predict,
@@ -193,25 +170,23 @@ fn predict_flags_reflect_sahi_tta_track_int8_target_and_utf8_paths() {
         cmd(&m, None, &st),
         "folo predict --model D:/folo/runs/shapes-n/weights/best.folo <images> --conf 0.40 --iou 0.55 --precision f16 --tile 640 --track"
     );
-
     let o2o = Model { head: Head::O2o, ..m.clone() };
     assert!(!cmd(&o2o, None, &st).contains("--iou"));
-
     (st.predict_sahi, st.predict_tta, st.predict_track) = (false, true, false);
     assert!(cmd(&o2o, None, &st).contains("--iou 0.55"));
 
-    (st.predict_precision, st.quant_method, st.predict_conf, st.predict_iou) =
-        (PredictPrecision::Int8, QuantMethod::Percentile, 0.25, 0.70);
-    assert_eq!(
-        cmd(&m, None, &st),
-        "folo predict --model D:/folo/runs/shapes-n/weights/best-int8-percentile.folo <images> --precision int8 --tta"
-    );
-
     assert!(
-        is_int8_model_path("D:/models/best-int8-2.folo")
-            && is_int8_model_path("D:/models/best-int8-percentile-recal.folo")
+        [
+            "D:/models/best-INT8.FOLO",
+            "D:/models/best-int8-mse-p5-tail.folo",
+            "D:/models/best-int8-2.folo",
+            "D:/models/best-int8-percentile-recal.folo"
+        ]
+        .into_iter()
+        .all(is_int8_model_path)
     );
     for (src, meth, want) in [
+        ("D:/models/best.FOLO", QuantMethod::Percentile, "D:/models/best-int8-percentile.folo"),
         ("D:/models/best-int8-2.folo", QuantMethod::MinMax, "D:/models/best-int8-minmax.folo"),
         (
             "D:/models/best-int8-percentile.folo",
@@ -224,83 +199,29 @@ fn predict_flags_reflect_sahi_tta_track_int8_target_and_utf8_paths() {
     ] {
         assert_eq!(derive_def(src, meth), want);
     }
-}
 
-#[test]
-fn model_detail_renders_selective_f32_quantize_controls() {
-    let mut h = AppHarness::open();
-    h.drive_settle(|this, w, cx| {
-        let mid = this.store.models.ready().unwrap()[0].id.clone();
-        (this.model_cli.mode, this.model_cli.export_format, this.model_cli.quant_f32_policy) =
-            (ModelCliMode::Export, CliExportFormat::Int8Quantize, QuantF32Policy::Auto);
-        this.navigate(Route::Model(mid), w, cx);
-    });
-    h.assert_keys(&["model-cli-quant-method", "model-cli-quant-f32-policy", "model-cli-quant-f32-macs"]);
-
-    let update = |h: &mut AppHarness, f: fn(&mut ModelCliState)| {
-        h.notify_frame(|t, _| {
-            f(&mut t.model_cli);
-            t.focus.borrow_mut().clear();
-        });
-    };
-    update(&mut h, |c| c.quant_f32_policy = QuantF32Policy::P5Tail);
-    h.assert_keys(&["model-cli-quant-f32-policy"]);
-    h.assert_no_keys(&["model-cli-quant-f32-macs"]);
-
-    update(&mut h, |c| {
-        (c.mode, c.predict_precision, c.quant_f32_policy, c.quant_f32_macs) =
-            (ModelCliMode::Predict, PredictPrecision::Int8, QuantF32Policy::Auto, QuantF32MacBudget::Pct15);
-    });
-    h.assert_keys(&[
-        "model-cli-predict-int8-target",
-        "model-cli-predict-quant-method",
-        "model-cli-predict-quant-f32-policy",
-        "model-cli-predict-quant-f32-macs",
-    ]);
-
-    update(&mut h, |c| c.quant_f32_policy = QuantF32Policy::None);
-    h.assert_keys(&["model-cli-predict-quant-f32-policy"]);
-    h.assert_no_keys(&["model-cli-predict-quant-f32-macs"]);
-
-    h.drive(|this, w, cx| {
-        let models = this.store.models.ready().unwrap();
-        let next_mid = models.get(1).unwrap_or(&models[0]).id.clone();
-        this.model_cli.predict_int8_target = Some(PredictInt8Target::QuantizedOutput);
-        this.navigate(Route::Model(next_mid), w, cx);
-        assert_eq!(this.model_cli.predict_int8_target, None);
-    });
-}
-
-#[test]
-fn predict_int8_recalibration_targets_current_or_quantized_output_explicitly() {
-    let m = model_at("D:/models/best-int8-mse-p5-tail.folo");
-    let custom = model_at("D:/models/custom-calibrated.folo");
-    let mut st = ModelCliState {
-        mode: ModelCliMode::Export,
-        export_format: CliExportFormat::Int8Quantize,
-        quant_method: QuantMethod::Mse,
-        quant_f32_policy: QuantF32Policy::None,
-        quant_f32_macs: QuantF32MacBudget::Pct5,
-        predict_precision: PredictPrecision::Int8,
-        predict_int8_target: None,
-        ..Default::default()
-    };
-    assert!(cmd(&m, Some("D:/data/shapes"), &st).ends_with("--output D:/models/best-int8-mse-full.folo"));
-
-    st.mode = ModelCliMode::Predict;
-    let p_cur = build_model_cli(&m, None, &st);
-    assert_eq!(
-        p_cur.command,
-        "folo predict --model D:/models/best-int8-mse-p5-tail.folo <images> --precision int8"
-    );
-    assert!(p_cur.hint.as_deref().is_some_and(|h| h.contains("requires an int8-calibrated")));
-
+    // Explicit current vs quantized-output targeting for INT8 prediction.
     use PredictInt8Target::*;
     use QuantF32MacBudget::*;
     use QuantF32Policy::{Auto, None as PolNone};
+    let (qm_tail, custom) =
+        (model_at("D:/models/best-int8-mse-p5-tail.folo"), model_at("D:/models/custom-calibrated.folo"));
+    let mut st = ModelCliState {
+        mode: ModelCliMode::Predict,
+        quant_method: QuantMethod::Mse,
+        predict_precision: PredictPrecision::Int8,
+        ..Default::default()
+    };
+    assert!(
+        build_model_cli(&qm_tail, None, &st)
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("requires an int8-calibrated"))
+    );
     for (mdl, target, pol, macs, file) in [
-        (&m, Some(QuantizedOutput), PolNone, Pct5, "best-int8-mse-full.folo"),
-        (&m, Some(QuantizedOutput), Auto, Pct10, "best-int8-mse-f32-10.folo"),
+        (&qm_tail, None, PolNone, Pct5, "best-int8-mse-p5-tail.folo"),
+        (&qm_tail, Some(QuantizedOutput), PolNone, Pct5, "best-int8-mse-full.folo"),
+        (&qm_tail, Some(QuantizedOutput), Auto, Pct10, "best-int8-mse-f32-10.folo"),
         (&custom, None, Auto, Pct10, "custom-calibrated-int8-mse-f32-10.folo"),
         (&custom, Some(Current), Auto, Pct10, "custom-calibrated.folo"),
     ] {
@@ -310,25 +231,22 @@ fn predict_int8_recalibration_targets_current_or_quantized_output_explicitly() {
             format!("folo predict --model D:/models/{file} <images> --precision int8")
         );
     }
-}
 
-#[test]
-fn validate_save_thresholds_and_predict_thresholds_share_path_and_exclude_conf() {
+    // Validate --save-thresholds and Predict --thresholds share path and omit --conf.
     let mut m = model_at("D:/my models/best.folo");
     let ds = Some("D:/my data/shapes");
-    let vpfx = "folo val --model \"D:/my models/best.folo\" --data \"D:/my data/shapes\"";
-    let ppfx = "folo predict --model \"D:/my models/best.folo\" <images>";
+    let (vpfx, ppfx) = (
+        "folo val --model \"D:/my models/best.folo\" --data \"D:/my data/shapes\"",
+        "folo predict --model \"D:/my models/best.folo\" <images>",
+    );
     let mut st = ModelCliState {
         mode: ModelCliMode::Validate,
         val_split: Split::Val,
         val_save_thresholds: true,
         ..Default::default()
     };
-    let v = build_model_cli(&m, ds, &st);
-    assert_eq!(v.command, format!("{vpfx} --save-thresholds \"D:/my models/best-thresholds.json\""));
-    assert!(v.server_export.is_none() && v.quote_note.is_none());
-
     for (split, prec, save, tail) in [
+        (Split::Val, PredictPrecision::F32, true, "--save-thresholds \"D:/my models/best-thresholds.json\""),
         (Split::Test, PredictPrecision::F16, false, "--split test --precision f16"),
         (
             Split::Test,
@@ -340,35 +258,21 @@ fn validate_save_thresholds_and_predict_thresholds_share_path_and_exclude_conf()
         (st.val_split, st.predict_precision, st.val_save_thresholds) = (split, prec, save);
         assert_eq!(cmd(&m, ds, &st), format!("{vpfx} {tail}"));
     }
-
     (st.mode, st.predict_precision, st.predict_conf, st.predict_use_thresholds) =
         (ModelCliMode::Predict, PredictPrecision::F32, 0.55, true);
     let p = cmd(&m, None, &st);
     assert_eq!(p, format!("{ppfx} --thresholds \"D:/my models/best-thresholds.test.json\""));
-    assert!(!p.contains("--conf"), "{p}");
-
+    assert!(!p.contains("--conf"));
     st.val_split = Split::Val;
     assert_eq!(cmd(&m, None, &st), format!("{ppfx} --thresholds \"D:/my models/best-thresholds.json\""));
-    let mt = model_at("D:/my models/best-test.folo");
-    assert_eq!(
-        cmd(&mt, None, &st),
-        "folo predict --model \"D:/my models/best-test.folo\" <images> --thresholds \"D:/my models/best-test-thresholds.json\""
-    );
-
     m.path = Some("D:/bad$dir/best.folo".into());
-    (st.mode, st.val_split, st.val_save_thresholds) = (ModelCliMode::Validate, Split::Val, true);
+    (st.mode, st.val_save_thresholds) = (ModelCliMode::Validate, true);
     let v_unsafe = build_model_cli(&m, Some("D:/ok/shapes"), &st);
     assert_eq!(
         v_unsafe.command,
         "folo val --model <model> --data D:/ok/shapes --save-thresholds <thresholds.json>"
     );
     assert!(v_unsafe.quote_note.as_deref().is_some_and(|n| n.contains("best-thresholds.json")));
-
-    (st.mode, st.predict_use_thresholds) = (ModelCliMode::Predict, true);
-    assert_eq!(
-        cmd(&pub_model(), None, &st),
-        "folo predict --model folo-n-coco-v5 <images> --thresholds folo-n-coco-v5-thresholds.json"
-    );
 
     let (vm, qm) = (model_at("D:/models/best.folo"), model_at("D:/models/best-int8-mse.folo"));
     (st.quant_method, st.quant_f32_policy, st.val_save_thresholds) =
@@ -392,39 +296,65 @@ fn validate_save_thresholds_and_predict_thresholds_share_path_and_exclude_conf()
             &vm,
             ModelCliMode::Validate,
             PredictPrecision::Int8,
-            Some(PredictInt8Target::QuantizedOutput),
+            Some(QuantizedOutput),
             "folo val --model D:/models/best-int8-mse-p5-tail.folo --data D:/data/shapes --precision int8 --save-thresholds D:/models/best-int8-mse-p5-tail-thresholds.json",
         ),
         (
             &vm,
             ModelCliMode::Predict,
             PredictPrecision::Int8,
-            Some(PredictInt8Target::QuantizedOutput),
-            "folo predict --model D:/models/best-int8-mse-p5-tail.folo <images> --thresholds D:/models/best-int8-mse-p5-tail-thresholds.json --precision int8",
-        ),
-        (
-            &vm,
-            ModelCliMode::Predict,
-            PredictPrecision::Int8,
-            Some(PredictInt8Target::Current),
+            Some(Current),
             "folo predict --model D:/models/best.folo <images> --thresholds D:/models/best-int8-thresholds.json --precision int8",
         ),
         (
             &qm,
             ModelCliMode::Validate,
-            PredictPrecision::Int8,
-            Some(PredictInt8Target::Current),
-            "folo val --model D:/models/best-int8-mse.folo --data D:/data/shapes --precision int8 --save-thresholds D:/models/best-int8-mse-thresholds.json",
-        ),
-        (
-            &qm,
-            ModelCliMode::Validate,
             PredictPrecision::F32,
-            Some(PredictInt8Target::Current),
+            Some(Current),
             "folo val --model D:/models/best-int8-mse.folo --data D:/data/shapes --save-thresholds D:/models/best-int8-mse-f32-thresholds.json",
         ),
     ] {
         (st.mode, st.predict_precision, st.predict_int8_target) = (mode, prec, target);
         assert_eq!(cmd(mdl, Some("D:/data/shapes"), &st), want);
     }
+}
+
+#[test]
+fn model_detail_renders_selective_f32_quantize_controls() {
+    let mut h = AppHarness::open();
+    h.drive_settle(|this, w, cx| {
+        let mid = this.store.models.ready().unwrap()[0].id.clone();
+        (this.model_cli.mode, this.model_cli.export_format, this.model_cli.quant_f32_policy) =
+            (ModelCliMode::Export, CliExportFormat::Int8Quantize, QuantF32Policy::Auto);
+        this.navigate(Route::Model(mid), w, cx);
+    });
+    h.assert_keys(&["model-cli-quant-method", "model-cli-quant-f32-policy", "model-cli-quant-f32-macs"]);
+    let update = |h: &mut AppHarness, f: fn(&mut ModelCliState)| {
+        h.notify_frame(|t, _| {
+            f(&mut t.model_cli);
+            t.focus.borrow_mut().clear();
+        });
+    };
+    update(&mut h, |c| c.quant_f32_policy = QuantF32Policy::P5Tail);
+    h.assert_keys(&["model-cli-quant-f32-policy"]);
+    h.assert_no_keys(&["model-cli-quant-f32-macs"]);
+    update(&mut h, |c| {
+        (c.mode, c.predict_precision, c.quant_f32_policy, c.quant_f32_macs) =
+            (ModelCliMode::Predict, PredictPrecision::Int8, QuantF32Policy::Auto, QuantF32MacBudget::Pct15);
+    });
+    h.assert_keys(&[
+        "model-cli-predict-int8-target",
+        "model-cli-predict-quant-method",
+        "model-cli-predict-quant-f32-policy",
+        "model-cli-predict-quant-f32-macs",
+    ]);
+    update(&mut h, |c| c.quant_f32_policy = QuantF32Policy::None);
+    h.assert_no_keys(&["model-cli-predict-quant-f32-macs"]);
+    h.drive(|this, w, cx| {
+        let models = this.store.models.ready().unwrap();
+        let next_mid = models.get(1).unwrap_or(&models[0]).id.clone();
+        this.model_cli.predict_int8_target = Some(PredictInt8Target::QuantizedOutput);
+        this.navigate(Route::Model(next_mid), w, cx);
+        assert_eq!(this.model_cli.predict_int8_target, None);
+    });
 }

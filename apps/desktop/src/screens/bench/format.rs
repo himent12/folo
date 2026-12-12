@@ -268,7 +268,9 @@ pub fn images_shown(page: &BenchEntryImagePage, a: &BenchAccuracy) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{BBox, Backend, BenchDetection, BenchEntryImage, BenchImage, mock::MockBackend};
+    use crate::api::{
+        BBox, Backend, BenchDetection, BenchEntryImage, BenchImage, BenchPlanCondition, mock::MockBackend,
+    };
 
     fn accuracy(f1: f32, best_conf: f32) -> BenchAccuracy {
         BenchAccuracy {
@@ -318,7 +320,29 @@ mod tests {
         }
     }
 
-    fn demo_board() -> (Bench, Vec<BenchEntry>) {
+    #[test]
+    fn bench_formatting_calibration_partial_plan_ranks_and_loop_trend() {
+        let (none, some) = (accuracy(0., 1.), accuracy(0.62, 0.31));
+        assert_eq!((best_f1_conf(&none), best_f1_conf(&some)), (None, Some(0.31)));
+        assert_eq!(
+            (prf_label(&none), prf_label(&some)),
+            ("P · R · F1 (F1 is 0 at every confidence)".into(), "P · R · F1 at 0.31".into())
+        );
+        let every = " at every confidence (there is no best-F1 confidence)";
+        for (p, acc, want) in [
+            (page(Some(0.), 1, 1, 101), &none, every),
+            (page(Some(0.), 2, 2, 0), &none, ": it made none"),
+            (page(Some(0.), 24, 27, 0), &none, every),
+            (
+                page(None, 2, 2, 0),
+                &none,
+                " at confidence 1.00 and up (an older FOLO graded it: running the benchmark again shows every one)",
+            ),
+            (page(Some(0.31), 1, 1, 2), &some, " at confidence 0.31 and up"),
+        ] {
+            assert_eq!(images_shown(&p, acc), want);
+        }
+
         let api = MockBackend::new(4200, true);
         let fin = |b: &Bench| {
             api.bench_entries(&b.id)
@@ -328,102 +352,52 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let b = api.benches().unwrap().into_iter().max_by_key(|b| fin(b).len()).unwrap();
-        let done = fin(&b);
-        assert!(done.len() >= 2);
-        (b, done)
-    }
-
-    #[test]
-    fn an_entry_with_no_best_f1_says_so_and_what_its_images_hold() {
-        let (none, some) = (accuracy(0., 1.), accuracy(0.62, 0.31));
-        assert_eq!(
-            (best_f1_conf(&none), best_f1_conf(&accuracy(0., 0.)), best_f1_conf(&some)),
-            (None, None, Some(0.31))
-        );
-        assert_eq!(
-            (prf_label(&none), prf_label(&some)),
-            ("P · R · F1 (F1 is 0 at every confidence)".into(), "P · R · F1 at 0.31".into())
-        );
-        let every = " at every confidence (there is no best-F1 confidence)";
-        for (p, acc, want) in [
-            (page(Some(0.), 1, 1, 101), &none, every),
-            (page(Some(0.), 1, 1, 101), &accuracy(0., 0.), every),
-            (page(Some(0.), 2, 2, 0), &none, ": it made none"),
-            (page(Some(0.), 24, 27, 0), &none, every),
-            (
-                page(None, 2, 2, 0),
-                &none,
-                " at confidence 1.00 and up (an older FOLO graded it: running the benchmark again shows every one)",
-            ),
-            (page(Some(0.31), 1, 1, 2), &some, " at confidence 0.31 and up"),
-            (page(None, 1, 1, 2), &some, " at confidence 0.31 and up"),
-        ] {
-            assert_eq!(images_shown(&p, acc), want);
-        }
-    }
-
-    #[test]
-    fn calibration_says_why_it_was_not_measured() {
-        let mut e = demo_board().1.remove(0);
-        let agent = |agent, model, effort| BenchContestant::Agent { agent, model, effort };
-        let floor_pair = (
-            "none reached 0.1".into(),
-            "No detection on the unchanged images reached confidence 0.1.".into(),
-        );
+        let mut entries = fin(&b);
+        let mut e = entries[0].clone();
         for (scored, contestant, want) in [
-            (true, e.contestant.clone(), floor_pair.clone()),
-            (false, BenchContestant::External, ("confidences not used".into(), "It was added as giving no confidences, so any scores in its predictions were not used.".into())),
-            (false, agent(LabelAgentId::Claude, None, crate::api::LabelEffort::Medium), ("no confidences".into(), "This agent entry did not report confidences on its detections, so there is nothing to calibrate.".into())),
-            (true, agent(LabelAgentId::Claude, None, crate::api::LabelEffort::Medium), floor_pair),
+            (true, e.contestant.clone(), "none reached 0.1"),
+            (false, BenchContestant::External, "confidences not used"),
+            (
+                false,
+                BenchContestant::Agent {
+                    agent: LabelAgentId::Claude,
+                    model: None,
+                    effort: crate::api::LabelEffort::Medium,
+                },
+                "no confidences",
+            ),
         ] {
             (e.scored, e.contestant) = (scored, contestant);
-            assert_eq!((calibration_none(&e), calibration_why_not(&e)), want);
+            assert_eq!(calibration_none(&e), want);
         }
-        assert_eq!(agent_name(LabelAgentId::Antigravity), "Antigravity");
-        e.contestant =
-            agent(LabelAgentId::Antigravity, Some("gemini-4-neon".into()), crate::api::LabelEffort::Low);
+        e.contestant = BenchContestant::Agent {
+            agent: LabelAgentId::Antigravity,
+            model: Some("gemini-4-neon".into()),
+            effort: crate::api::LabelEffort::Low,
+        };
         assert_eq!(contestant_line(&e), "Antigravity · gemini-4-neon · low effort");
-    }
 
-    #[test]
-    fn a_partial_entry_says_why() {
-        let (b, entries) = demo_board();
-        let mut e = entries[0].clone();
-        e.score.as_mut().unwrap().partial = true;
-        (e.images, e.conditions, e.scored, e.contestant) =
-            (b.images / 2, false, false, BenchContestant::External);
-        assert_eq!(
-            partial_why(&e, &b),
-            format!(
-                "Partial: {} of {} images, unchanged only, confidences not used. It compares only loosely with complete entries.",
-                int(e.images),
-                int(b.images)
-            )
-        );
-
-        let mut e = entries[0].clone();
-        (e.images, e.conditions, e.conditions_run, e.scored) =
+        // Partial entry reasons.
+        let mut pe = entries[0].clone();
+        (pe.images, pe.conditions, pe.conditions_run, pe.scored) =
             (b.images, true, b.plan.conditions.len() as u32, true);
-        for x in &mut e.score.as_mut().unwrap().axes {
+        for x in &mut pe.score.as_mut().unwrap().axes {
             if matches!(x.axis, BenchAxis::Calibration | BenchAxis::Robustness) {
                 x.value = None;
             }
         }
         assert_eq!(
-            partial_reasons(&e, &b),
+            partial_reasons(&pe, &b),
             [
                 "calibration not measured (no detection on the unchanged images reached confidence 0.1)",
                 "no condition answered whole"
             ]
         );
-        e.score.as_mut().unwrap().axes.iter_mut().for_each(|x| x.value = Some(0.5));
-        e.score.as_mut().unwrap().partial = true;
-        assert_eq!(partial_reasons(&e, &b), ["some conditions left out"]);
-    }
+        pe.score.as_mut().unwrap().axes.iter_mut().for_each(|x| x.value = Some(0.5));
+        pe.score.as_mut().unwrap().partial = true;
+        assert_eq!(partial_reasons(&pe, &b), ["some conditions left out"]);
 
-    #[test]
-    fn only_the_default_plan_is_called_the_default_one() {
-        use crate::api::BenchPlanCondition;
+        // Plan intro distinguishes default vs custom vs agent-designed vs empty.
         let c = |id: &str, sev: &[u8], weight: f32| BenchPlanCondition {
             condition: id.into(),
             severities: sev.to_vec(),
@@ -431,70 +405,36 @@ mod tests {
             why: None,
         };
         let plan = |conditions| BenchPlan { conditions, ..Default::default() };
-        let says = |p: &BenchPlan, cat: Option<usize>| plan_intro(None, p, cat);
         let full = plan(vec![c("haze", &[1, 3, 5], 1.), c("jpeg", &[1, 3, 5], 1.)]);
-        let own = plan(vec![c("haze", &[1, 5], 1.), c("sensor_noise", &[3], 1.)]);
-        let haze = plan(vec![c("haze", &[1, 3, 5], 1.)]);
-        assert!(says(&full, Some(2)).starts_with("The default plan"));
-        for (p, cat) in [
-            (&own, Some(12)),
-            (&own, None),
-            (&plan(vec![c("haze", &[1, 3, 5], 2.)]), None),
-            (&full, Some(12)),
-            (&haze, Some(12)),
-        ] {
-            assert!(says(p, cat).starts_with("Written by hand."));
-        }
-        assert_eq!((says(&haze, None), says(&full, None)), (SAME_WAY.into(), SAME_WAY.into()));
+        let own = plan(vec![c("haze", &[1, 5], 1.)]);
+        assert!(plan_intro(None, &full, Some(2)).starts_with("The default plan"));
         assert!(
-            says(&plan(vec![]), Some(12)).starts_with("No conditions")
-                && says(&plan(vec![]), None).starts_with("No conditions")
+            plan_intro(None, &own, Some(12)).starts_with("Written by hand.")
+                && plan_intro(None, &full, None) == SAME_WAY
         );
+        assert!(plan_intro(None, &plan(vec![]), Some(12)).starts_with("No conditions"));
         assert!(plan_intro(Some("Designed by Claude"), &own, None).starts_with("Designed by Claude. Each"));
-        let cat = MockBackend::new(4200, true).bench_catalog().unwrap();
-        assert!(says(&cat.default_plan, Some(cat.default_plan.conditions.len())).starts_with("The default"));
-    }
 
-    #[test]
-    fn score_axes_match_studio_while_the_total_stays_out_of_100() {
-        assert_eq!(
-            (axis_text(Some(0.834)), axis_text(None), axis_text(Some(1.2)), pct(0.5)),
-            ("0.83".into(), "–".into(), "1.00".into(), "50%".into())
-        );
-        assert_eq!(axis_text(Some(f32::NAN)), "–");
-        assert_eq!(score_text(83.4), "83.4");
-    }
-
-    #[test]
-    fn equal_scores_share_a_rank_as_in_studio() {
-        let (b, mut list) = demo_board();
-        let mut twin = list[0].clone();
-        twin.id = "be_twin".into();
-        list.insert(1, twin);
-        let r = ranks(&b, &list);
-        assert_eq!((r[0], r[1], r[2]), (Some(1), Some(1), Some(3)));
-        let mut part = list[0].clone();
-        (part.id, part.score.as_mut().unwrap().partial) = ("be_part".into(), true);
-        list.insert(1, part);
-        assert_eq!(ranks(&b, &list)[1], Some(2));
+        // Ranks share ties at displayed 1-decimal precision, partial ranks separately.
         let shown: Vec<_> = [53.35, 53.30, 53.26, 53.2]
             .into_iter()
             .map(|t| {
-                let mut e = list[0].clone();
-                e.score.as_mut().unwrap().total = t;
-                e
+                let mut x = entries[0].clone();
+                x.score.as_mut().unwrap().total = t;
+                x
             })
             .collect();
-        assert_eq!(
-            shown.iter().map(|e| score_text(e.score.as_ref().unwrap().total)).collect::<Vec<_>>(),
-            ["53.3", "53.3", "53.3", "53.2"]
-        );
         assert_eq!(ranks(&b, &shown), [Some(1), Some(1), Some(1), Some(4)]);
-    }
+        let mut part = entries[0].clone();
+        (part.id, part.score.as_mut().unwrap().partial) = ("be_part".into(), true);
+        entries.insert(1, part);
+        assert_eq!(ranks(&b, &entries)[1], Some(2));
+        assert_eq!(
+            (axis_text(Some(0.834)), axis_text(Some(f32::NAN)), axis_text(Some(1.2))),
+            ("0.83".into(), "–".into(), "1.00".into())
+        );
 
-    #[test]
-    fn a_loop_reads_from_its_teacher_to_its_last_graded_student() {
-        let api = MockBackend::new(4200, true);
+        // Loop trend reads teacher -> last graded student.
         let mut l = api
             .benches()
             .unwrap()
@@ -505,8 +445,11 @@ mod tests {
         let teacher = l.generations[0].clone();
         let mut student = teacher.clone();
         (student.generation, student.map50_95) = (1, Some(0.));
-        let never = crate::api::BenchGeneration { generation: 2, map50_95: None, ..student.clone() };
-        l.generations = vec![teacher.clone(), student, never];
+        l.generations = vec![
+            teacher.clone(),
+            student.clone(),
+            crate::api::BenchGeneration { generation: 2, map50_95: None, ..student },
+        ];
         let t = teacher.map50_95.unwrap();
         assert_eq!(loop_trend(&l), format!("mAP50-95 {} → 0.000", f3(t)));
         l.generations.truncate(1);

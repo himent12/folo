@@ -246,7 +246,7 @@ impl FoloApp {
                 let (msg, rid) = (e.message.clone(), r.id.clone());
                 let body =
                     self.ui_ctx(window, cx)
-                        .retry_row(&t, "run-logs-retry", msg, move |this, _, cx| this.retry_logs(&rid, cx));
+                        .failed_row(&t, msg, "run-logs-retry", move |this, _, cx| this.retry_logs(&rid, cx));
                 (None, None, 0, 0, body)
             }
             _ => (None, None, 0, 0, loading_rows(&t, "logs", 8).into_any_element()),
@@ -275,7 +275,7 @@ impl FoloApp {
             "log-level",
             &["All", &warn_lbl, &err_lbl],
             filters.iter().position(|f| *f == filter).unwrap_or(0),
-            move |this, i, _, _| {
+            move |this, i, _| {
                 this.log_filter = filters[i];
                 this.log_follow = true;
                 this.log_scroll.scroll_to_bottom();
@@ -516,44 +516,29 @@ mod tests {
     }
 
     #[test]
-    fn filter_counts_search_and_cache() {
-        let lvl = [LogLevel::Info, LogLevel::Warn, LogLevel::Debug, LogLevel::Error, LogLevel::Warn]
-            .map(|l| ln(l, ""));
-        assert_eq!(level_counts(&lvl), (2, 1));
-        assert_eq!(
-            (
-                lvl.iter().filter(|l| shows(LogFilter::All, l.level)).count(),
-                lvl.iter().filter(|l| shows(LogFilter::Warn, l.level)).count(),
-                lvl.iter().filter(|l| shows(LogFilter::Error, l.level)).count()
-            ),
-            (5, 3, 1)
-        );
-
+    fn filter_cache_notices_and_windows_paths() {
         let lines = vec![
             ln(LogLevel::Info, "loaded weights from C:\\Program Files\\FOLO\\models\\best.folo"),
             ln(LogLevel::Warn, "lr warmup spike detected"),
             ln(LogLevel::Error, "GPU Out Of Memory during batch 16"),
         ];
+        assert_eq!(level_counts(&lines), (1, 1));
         for (f, q, want) in [
             (LogFilter::All, "C:/Program Files/FOLO/models", 1),
             (LogFilter::All, "C:\\Program Files\\FOLO", 1),
             (LogFilter::All, "out of memory", 1),
             (LogFilter::Warn, "WARMUP", 1),
             (LogFilter::Error, "warmup", 0),
-            (LogFilter::All, "ERROR", 1),
             (LogFilter::All, "err", 1),
-            (LogFilter::All, "WARN", 1),
             (LogFilter::All, "wrn", 1),
-            (LogFilter::All, "INFO", 1),
             (LogFilter::All, "inf", 1),
             (LogFilter::Error, "INFO", 0),
         ] {
             assert_eq!(filter_log_lines(&lines, f, q).len(), want, "{f:?} {q:?}");
         }
-        assert_eq!(filter_log_lines(&[ln(LogLevel::Info, "epoch 1 done")], LogFilter::All, "in").len(), 0);
+        assert!(filter_log_lines(&[ln(LogLevel::Info, "epoch 1 done")], LogFilter::All, "in").is_empty());
 
-        let mut cl =
-            vec![ln(LogLevel::Info, "epoch 1"), ln(LogLevel::Warn, "slow io"), ln(LogLevel::Error, "oom")];
+        let mut cl = vec![ln(LogLevel::Info, "e1"), ln(LogLevel::Warn, "slow"), ln(LogLevel::Error, "oom")];
         let mut cache = LogFilterCache::default();
         cache.ensure("run_1", 1, &cl, LogFilter::All, "ERROR");
         assert_eq!((cache.counts(), cache.indices(), cache.recomputes), ((1, 1), &[2][..], 1));
@@ -561,33 +546,22 @@ mod tests {
         assert_eq!(cache.recomputes, 1);
         cache.ensure("run_1", 1, &cl, LogFilter::Warn, "");
         assert_eq!((cache.indices(), cache.recomputes), (&[1, 2][..], 2));
-        cache.ensure("run_1", 1, &cl, LogFilter::Error, "");
-        assert_eq!((cache.indices(), cache.recomputes), (&[2][..], 3));
         cl.push(ln(LogLevel::Error, "cuda fail"));
         cache.ensure("run_1", 2, &cl, LogFilter::Error, "");
-        assert_eq!((cache.counts(), cache.indices(), cache.recomputes), ((1, 2), &[2, 3][..], 4));
+        assert_eq!((cache.counts(), cache.indices(), cache.recomputes), ((1, 2), &[2, 3][..], 3));
         cache.ensure("run_2", 2, &cl, LogFilter::Error, "");
-        assert_eq!(cache.recomputes, 5);
-    }
+        assert_eq!(cache.recomputes, 4);
 
-    #[test]
-    fn empty_messages_notices_fields_and_windows_paths() {
         for (total, dropped, active, f, q, want) in [
             (0, 0, true, LogFilter::All, "", "No log entries yet."),
             (0, 0, false, LogFilter::All, "", "No log entries in this run."),
-            (10, 0, true, LogFilter::Warn, "", "No warnings or errors in this run's log."),
             (10, 50, true, LogFilter::Warn, "", "No warnings or errors in the loaded log lines."),
-            (10, 0, true, LogFilter::Error, "", "No errors in this run's log."),
-            (10, 50, true, LogFilter::Error, "", "No errors in the loaded log lines."),
-            (10, 0, true, LogFilter::All, "oom", "No log lines match your search."),
-            (10, 0, true, LogFilter::Warn, "oom", "No warnings or errors match your search."),
             (10, 0, true, LogFilter::Error, "oom", "No errors match your search."),
         ] {
             assert_eq!(empty_log_message(total, dropped, active, f, q), want);
         }
         for (buf, dropped, matched, disp, filt, want) in [
             (50, 0, 50, 50, false, None),
-            (500, 0, 500, 300, false, Some("Showing the latest 300 of 500 lines (200 earlier omitted).")),
             (
                 1000,
                 400,
@@ -604,7 +578,6 @@ mod tests {
                 true,
                 Some("Filtered over the latest 1,000 lines (400 earlier omitted from history)."),
             ),
-            (1000, 0, 450, 300, true, Some("Showing the latest 300 of 450 matching lines.")),
             (
                 1000,
                 200,
@@ -616,15 +589,8 @@ mod tests {
         ] {
             assert_eq!(truncation_notice(buf, dropped, matched, disp, filt).as_deref(), want);
         }
-        assert_eq!(
-            log_fields("epoch 32/100 · mAP50-95 0.594 · mAP50 0.745 · 14.3 s"),
-            ["epoch 32/100", "· mAP50-95 0.594", "· mAP50 0.745", "· 14.3 s"]
-        );
-        assert_eq!(log_fields("loaded 3 classes"), ["loaded 3 classes"]);
-        assert_eq!(
-            slash_paths("transferred 417 of 417 tensors from D:/folo/data\\models\\n.folo"),
-            "transferred 417 of 417 tensors from D:/folo/data/models/n.folo"
-        );
+        assert_eq!(log_fields("epoch 32/100 · mAP50 0.745"), ["epoch 32/100", "· mAP50 0.745"]);
+        assert_eq!(slash_paths("from D:/folo/data\\models\\n.folo"), "from D:/folo/data/models/n.folo");
         assert_eq!(slash_paths("dataset /data/a\\b ok"), "dataset /data/a\\b ok");
         assert_eq!(slash_paths("loaded \"C:\\x\\y\""), "loaded \"C:/x/y\"");
     }

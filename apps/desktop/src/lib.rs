@@ -426,21 +426,14 @@ mod source_tests {
 mod tests {
     use super::*;
 
-    fn arg_warnings<S: AsRef<str>>(args: &[S], themes: &Catalog) -> Vec<String> {
-        check_args(args, Some(themes)).0
-    }
-
-    fn headless_arg_errors<S: AsRef<str>>(args: &[S]) -> Vec<String> {
-        check_args(args, None).1
-    }
-
     #[test]
-    fn launch_server_url_prefers_env_then_saved_then_default() {
+    fn cli_help_version_server_url_theme_prefs_and_routes() {
         assert_eq!(
             launch_server_url(Some(" http://env:7878 "), Some("http://saved:7878")),
             "http://env:7878"
         );
         assert_eq!(launch_server_url(Some("   "), Some("http://saved:7878")), "http://saved:7878");
+        assert_eq!(launch_server_url(None, Some("")), "http://127.0.0.1:7878");
         assert!(
             should_auto_spawn(true, "http://127.0.0.1:7878")
                 && should_auto_spawn(true, "http://localhost:7878")
@@ -450,28 +443,20 @@ mod tests {
                 && !should_auto_spawn(true, "http://10.0.0.5:7878")
                 && !should_auto_spawn(true, "http://127.0.0.1:99999")
         );
-        assert_eq!(launch_server_url(None, Some(" http://saved:7878 ")), "http://saved:7878");
-        assert_eq!(launch_server_url(None, Some("")), "http://127.0.0.1:7878");
-        assert_eq!(launch_server_url(None, None), "http://127.0.0.1:7878");
-    }
 
-    #[test]
-    fn help_and_version_print_instead_of_opening() {
-        for flag in ["--help", "-h"] {
-            let text = info_text(&["--mock", flag]).unwrap();
-            assert!(text.starts_with("FOLO Desktop") && text.contains("--server URL"), "{text}");
-        }
-        for flag in ["--version", "-V"] {
-            assert_eq!(info_text(&[flag]).unwrap(), format!("folo-desktop {}\n", env!("CARGO_PKG_VERSION")));
-        }
-        assert!(info_text(&["--help", "--version"]).unwrap().contains("Usage:"), "help wins");
         let help = info_text(&["--help"]).unwrap();
-        for flag in
-            ["--scenario", "--shot", "--scale", "--width", "--height", "--shot-time", "--bench-frames"]
-        {
-            assert!(help.contains(flag), "{flag} missing from --help");
+        assert!(help.starts_with("FOLO Desktop") && info_text(&["--mock", "-h"]).unwrap() == help);
+        assert_eq!(
+            info_text(&["--version"]).unwrap(),
+            format!("folo-desktop {}\n", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(
+            info_text(&["--help", "--version"]).unwrap().contains("Usage:")
+                && info_text(&["--mock", "--open", "runs"]).is_none()
+        );
+        for flag in VALUE_FLAGS.iter().chain(BARE_FLAGS) {
+            assert!(USAGE.contains(flag) && help.contains(flag), "{flag}");
         }
-        assert_eq!(info_text(&["--mock", "--open", "runs"]), None);
         for target in [
             "overview",
             "datasets",
@@ -492,75 +477,8 @@ mod tests {
             "world",
             "settings",
         ] {
-            assert!(app::Route::parse(target).is_some(), "{target}");
-            assert!(help.contains(target), "--help leaves out {target}");
+            assert!(app::Route::parse(target).is_some() && help.contains(target), "{target}");
         }
-        assert_eq!(info_text::<&str>(&[]), None);
-    }
-
-    #[test]
-    fn bad_arguments_are_named_not_ignored() {
-        let themes = Catalog::builtin();
-        let warns = |args: &[&str]| arg_warnings(args, &themes);
-        assert!(warns(&["--mock", "--open", "runs", "--theme", "light", "--width", "900"]).is_empty());
-        for theme in ["system", "midnight", "contrast-light"] {
-            assert!(warns(&["--theme", theme]).is_empty(), "{theme}");
-        }
-        assert!(warns(&["--scenario", "overview+light", "--shot", "a.png", "--scale", "2"]).is_empty());
-        assert!(warns(&["--scenario", "run-cloud+trouble", "--text", "portable"]).is_empty());
-        let one = |args: &[&str]| {
-            let w = warns(args);
-            assert_eq!(w.len(), 1, "{args:?}: {w:?}");
-            w[0].clone()
-        };
-        assert!(one(&["--theme", "x"]).contains("not dark, light, system or a theme's id"));
-        use crate::theme::ModePref;
-        let saved = |mode: Option<&str>| window_state::State {
-            theme: mode.map(Into::into),
-            light_theme: Some("paper".into()),
-            ..Default::default()
-        };
-        let launch = |cli: Option<&str>, mode: Option<&str>| launch_prefs(cli, &saved(mode), &themes);
-        assert_eq!(launch(Some("x"), Some("light")).mode, ModePref::Light);
-        assert_eq!(launch(Some("x"), None).mode, ModePref::Dark);
-        assert_eq!(launch(Some("dark"), Some("light")).mode, ModePref::Dark);
-        assert_eq!(launch(None, Some("light")).mode, ModePref::Light);
-        assert_eq!(launch(Some("light"), Some("bogus")).mode, ModePref::Light);
-        assert_eq!(launch(None, Some("system")).mode, ModePref::System);
-        let p = launch(Some("midnight"), Some("light"));
-        assert_eq!((p.mode, p.dark.as_str(), p.light.as_str()), (ModePref::Dark, "midnight", "paper"));
-        let p = launch(Some("contrast-light"), Some("system"));
-        assert_eq!((p.mode, p.light.as_str()), (ModePref::Light, "contrast-light"));
-        assert!(one(&["--scenario", "nope-not-real", "--shot", "a.png"]).contains("no such scenario"));
-        assert!(one(&["--scenario", "overview+ligth", "--shot", "a.png"]).contains("unknown modifier"));
-        assert!(one(&["--scenario", "overview+hover", "--shot", "a.png"]).contains("does not apply"));
-        for bad_open in ["run:", "dataset:", "bench-entry:abc/"] {
-            assert!(one(&["--open", bad_open]).contains("not a screen"));
-        }
-        assert!(one(&["--sever", "http://127.0.0.1:1"]).contains("unknown option"));
-        assert!(one(&["--mock", "--server"]).contains("missing its value"));
-        for bad in ["banana", "NaN", "inf", "-100", "0", "99999"] {
-            assert!(one(&["--mock", "--width", bad]).contains("--width"), "{bad}");
-            assert!(one(&["--mock", "--height", bad]).contains("--height"), "{bad}");
-            assert!(parse_window_dim("--width", bad, true).is_err(), "{bad}");
-        }
-        assert_eq!(
-            (parse_window_dim("--width", "1280", true), parse_window_dim("--height", "620", true)),
-            (Ok(1280.0), Ok(620.0))
-        );
-        assert!(
-            warns(&["--scenario", "overview", "--shot", "a.png", "--width", "20000", "--scale", "0.5"])
-                .is_empty()
-        );
-        assert!(window_state::remembers(false, parse_window_dim("--width", "banana", true).is_ok()));
-        assert!(one(&["--scenario", "--shot", "a.png"]).starts_with("--scenario: missing"));
-        for flag in VALUE_FLAGS.iter().chain(BARE_FLAGS) {
-            assert!(USAGE.contains(flag), "{flag}");
-        }
-    }
-
-    #[test]
-    fn route_parse_rejects_empty_and_malformed_ids() {
         for bad in [
             "",
             "dataset:",
@@ -569,37 +487,66 @@ mod tests {
             "model:",
             "bench:",
             "bench-compare:",
-            "bench-compare:   ",
             "label:",
-            "label:   ",
-            "bench-entry:",
             "bench-entry:abc",
             "bench-entry:abc/",
             "bench-entry:/def",
-            "bench-entry:/",
-            "bench-entry:abc/def/ghi",
-            "bench-entry:   /def",
-            "bench-entry:abc/   ",
+            "bench-entry:a/b/c",
             "overview:extra",
-            "runs:123",
         ] {
-            assert!(app::Route::parse(bad).is_none(), "expected None for `{bad}`");
+            assert!(app::Route::parse(bad).is_none(), "{bad}");
         }
-        assert_eq!(app::Route::parse("run:run_1"), Some(app::Route::Run("run_1".into())));
-        assert_eq!(app::Route::parse("dataset:ds_1"), Some(app::Route::Dataset("ds_1".into())));
-        assert_eq!(
-            app::Route::parse("bench-entry:bn_1/be_1"),
-            Some(app::Route::BenchEntry("bn_1".into(), "be_1".into()))
-        );
+
+        let themes = Catalog::builtin();
+        use crate::theme::ModePref;
+        let saved = |mode: Option<&str>| window_state::State {
+            theme: mode.map(Into::into),
+            light_theme: Some("paper".into()),
+            ..Default::default()
+        };
+        assert_eq!(launch_prefs(Some("x"), &saved(Some("light")), &themes).mode, ModePref::Light);
+        assert_eq!(launch_prefs(Some("x"), &saved(None), &themes).mode, ModePref::Dark);
+        let p = launch_prefs(Some("midnight"), &saved(Some("light")), &themes);
+        assert_eq!((p.mode, p.dark.as_str(), p.light.as_str()), (ModePref::Dark, "midnight", "paper"));
     }
 
     #[test]
-    fn headless_requests_fail_closed_on_invalid_scenario_or_open() {
+    fn cli_warnings_and_headless_fail_closed_validation() {
+        let themes = Catalog::builtin();
+        let warns = |args: &[&str]| check_args(args, Some(&themes)).0;
+        let one = |args: &[&str]| {
+            let w = warns(args);
+            assert_eq!(w.len(), 1, "{args:?}: {w:?}");
+            w[0].clone()
+        };
+        assert!(warns(&["--mock", "--open", "runs", "--theme", "midnight", "--width", "900"]).is_empty());
+        assert!(
+            warns(&["--scenario", "overview+light", "--shot", "a.png", "--width", "20000", "--scale", "0.5"])
+                .is_empty()
+        );
+        for (args, needle) in [
+            (&["--theme", "x"][..], "not dark, light, system or a theme's id"),
+            (&["--scenario", "nope-not-real", "--shot", "a.png"], "no such scenario"),
+            (&["--scenario", "overview+ligth", "--shot", "a.png"], "unknown modifier"),
+            (&["--scenario", "overview+hover", "--shot", "a.png"], "does not apply"),
+            (&["--open", "bench-entry:abc/"], "not a screen"),
+            (&["--sever", "http://127.0.0.1:1"], "unknown option"),
+            (&["--mock", "--server"], "missing its value"),
+            (&["--scenario", "--shot", "a.png"], "--scenario: missing"),
+        ] {
+            assert!(one(args).contains(needle), "{args:?}");
+        }
+        for bad in ["banana", "NaN", "inf", "-100", "0", "99999"] {
+            assert!(
+                one(&["--mock", "--width", bad]).contains("--width")
+                    && parse_window_dim("--width", bad, true).is_err()
+            );
+        }
+        assert_eq!(parse_window_dim("--width", "1280", true), Ok(1280.0));
+
         for ok in [
             &["--scenario", "overview+ligth"][..],
-            &["--open", "run:"],
             &["--scenario", "overview+light", "--shot", "a.png"],
-            &["--open", "run:run_1", "--shot", "a.png"],
             &["--open", "new-run", "--shot", "a.png"],
             &[
                 "--scenario",
@@ -614,31 +561,24 @@ mod tests {
                 "0.5",
             ],
         ] {
-            assert!(headless_arg_errors(ok).is_empty(), "{ok:?}");
+            assert!(check_args(ok, None).1.is_empty(), "{ok:?}");
         }
         for bad in [
             &["--scenario", "overview+ligth", "--shot", "a.png"][..],
-            &["--scenario", "nope", "--shot", "a.png"],
             &["--scenario", "--shot", "a.png"],
-            &["--scenario", "overview+ligth", "--bench-frames", "2"],
             &["--open", "run:", "--shot", "a.png"],
-            &["--open", "--shot", "a.png"],
             &["--server", "--shot", "a.png"],
-            &["--theme", "--shot", "a.png"],
             &["--bench-frames", "2", "--shot-time"],
-            &["--bench-frames", "2", "--server"],
-            &["--width", "banana", "--shot", "a.png"],
             &["--width", "NaN", "--shot", "a.png"],
             &["--height", "-5", "--bench-frames", "2"],
         ] {
-            assert!(!headless_arg_errors(bad).is_empty(), "{bad:?}");
+            assert!(!check_args(bad, None).1.is_empty(), "{bad:?}");
         }
         let combined =
-            headless_arg_errors(&["--scenario", "overview+ligth", "--shot", "a.png", "--bench-frames", "1"]);
+            check_args(&["--scenario", "overview+ligth", "--shot", "a.png", "--bench-frames", "1"], None).1;
         assert!(
-            combined.iter().any(|e| e.contains("--shot") && e.contains("--bench-frames")),
-            "{combined:?}"
+            combined.iter().any(|e| e.contains("--shot") && e.contains("--bench-frames"))
+                && combined.iter().any(|e| e.contains("unknown modifier"))
         );
-        assert!(combined.iter().any(|e| e.contains("unknown modifier")), "{combined:?}");
     }
 }

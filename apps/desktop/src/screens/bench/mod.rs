@@ -18,19 +18,17 @@ mod new_loop;
 mod page;
 mod plan;
 
-use std::cmp::Ordering;
-use std::rc::Rc;
-
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, AnyView, Context, Div, Entity, Focusable, Hsla, InteractiveElement, IntoElement,
-    ParentElement, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, Context, Div, Entity, Focusable, InteractiveElement, IntoElement, ParentElement,
+    ScrollHandle, Styled, Window, div, px,
 };
 
 use crate::api::{ApiError, Bench, BenchAxis, BenchEntry, BenchEntryImage, BenchReadiness};
-use crate::app::{FoloApp, Route, act};
+use crate::app::{FoloApp, Route};
 use crate::controls::Btn;
 use crate::input::TextInput;
+use crate::screens::kit::{self, AppFn, S, ScreenUi as BenchUi, Str};
 use crate::screens::{loading_rows, page_header};
 use crate::theme::{Theme, radius, ty};
 use crate::ui::*;
@@ -39,43 +37,18 @@ use error_analysis::ImageErrorStats;
 
 pub use error_analysis::{EntryImageFilter, EntryImageOrder, entry_image_matches_filter};
 pub(crate) use error_analysis::{MATCH_IOU_THRESHOLD, box_iou};
+pub(super) use kit::{cmp_opt, cmp_opt_f32, col, hstack, hwrap, sm, sm_tnum, tip0, vstack, w_fix};
 
-// ---------- shared zero-wrapper layout & data helpers ----------
-
-pub(super) trait Str: Into<SharedString> {}
-impl<T: Into<SharedString>> Str for T {}
-pub(super) trait BenchFn: Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static {}
-impl<F: Fn(&mut FoloApp, &mut Window, &mut Context<FoloApp>) + 'static> BenchFn for F {}
-pub(super) trait IdxFn: Fn(&mut FoloApp, usize, &mut Context<FoloApp>) + 'static {}
-impl<F: Fn(&mut FoloApp, usize, &mut Context<FoloApp>) + 'static> IdxFn for F {}
-
-type S = Stateful<Div>;
 type BenchAct = fn(&mut crate::bench::BenchState) -> &mut bool;
-type SelOpts = Vec<(SharedString, Option<SharedString>)>;
 
-pub(super) fn col() -> Div {
-    div().flex().flex_col()
-}
 pub(super) fn grow() -> Div {
     div().flex_1().min_w_0()
-}
-pub(super) fn w_fix(w: f32) -> Div {
-    div().w(px(w)).flex_none()
 }
 pub(super) fn pad(x: f32, y: f32) -> Div {
     div().px(px(x)).py(px(y))
 }
 pub(super) fn id_div(k: impl Str) -> S {
     div().id(k.into())
-}
-pub(super) fn vstack(g: f32) -> Div {
-    col().gap(px(g))
-}
-pub(super) fn hstack(g: f32) -> Div {
-    div().flex().items_center().gap(px(g))
-}
-pub(super) fn hwrap(g: f32) -> Div {
-    div().flex().flex_wrap().items_center().gap(px(g))
 }
 pub(super) fn wrap_gap(g: f32) -> Div {
     div().flex().flex_wrap().gap(px(g))
@@ -88,15 +61,6 @@ pub(super) fn form_body() -> Div {
 }
 pub(super) fn form_row() -> Div {
     wrap_gap(16.).items_start()
-}
-pub(super) fn sm(c: Hsla, s: impl Str) -> Div {
-    text(ty::SM, c).child(s.into())
-}
-pub(super) fn sm_tnum(c: Hsla, s: impl Str) -> Div {
-    text(ty::SM, c).tnum().child(s.into())
-}
-pub(super) fn tip0(s: impl Str) -> impl Fn(&mut Window, &mut folo_ui::App) -> AnyView + 'static {
-    crate::controls::tip(s, None)
 }
 pub(super) fn field(t: &Theme, l: &str, ctl: impl IntoElement) -> Div {
     vstack(6.).child(caption(t, l)).child(ctl)
@@ -138,25 +102,6 @@ pub(super) fn when_reveal(d: Div, should: bool, scroll: ScrollHandle) -> Div {
     })
 }
 
-/// Compares optional values so `None` always sorts last in both ascending and descending order.
-pub(super) fn cmp_opt<T>(
-    a: Option<T>,
-    b: Option<T>,
-    desc: bool,
-    cmp: impl FnOnce(&T, &T) -> Ordering,
-) -> Ordering {
-    match (a, b) {
-        (Some(av), Some(bv)) if desc => cmp(&bv, &av),
-        (Some(av), Some(bv)) => cmp(&av, &bv),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    }
-}
-/// Compares optional finite `f32` values so missing/non-finite entries always sort last.
-pub(super) fn cmp_opt_f32(a: Option<f32>, b: Option<f32>, desc: bool) -> Ordering {
-    cmp_opt(a.filter(|v| v.is_finite()), b.filter(|v| v.is_finite()), desc, f32::total_cmp)
-}
 pub(super) fn axis_val(e: &BenchEntry, a: BenchAxis) -> Option<f32> {
     e.score
         .as_ref()
@@ -203,88 +148,17 @@ pub(super) fn entry_draw_boxes(
     boxes
 }
 
-/// Zero-cost borrowed builder context binding `(app, theme, window, cx)` for bench screens.
-pub(super) struct BenchUi<'a, 'w, 'c, 'b> {
-    pub app: &'a FoloApp,
-    pub t: Theme,
-    pub w: &'w Window,
-    pub cx: &'c mut Context<'b, FoloApp>,
-}
-
 impl BenchUi<'_, '_, '_, '_> {
-    pub(super) fn opt(
-        &mut self,
-        k: &str,
-        l: impl Str,
-        kind: Btn,
-        ic: Option<&'static str>,
-        off: Option<&'static str>,
-        f: impl BenchFn,
-    ) -> S {
-        match off {
-            Some(why) => self.app.button_disabled(k, l, kind, ic, why, self.w, self.cx),
-            None => self.app.button(k, l, kind, ic, self.w, self.cx, act(f)),
-        }
-    }
-    pub(super) fn btn(&mut self, k: &str, l: impl Str, ic: Option<&'static str>, f: impl BenchFn) -> S {
-        self.app.button(k, l, Btn::Secondary, ic, self.w, self.cx, act(f))
-    }
-    pub(super) fn plain(&mut self, k: &str, l: impl Str, f: impl BenchFn) -> S {
-        self.btn(k, l, None, f)
-    }
-    pub(super) fn ico(&mut self, k: &str, ic: &'static str, tip: &'static str, f: impl BenchFn) -> S {
-        self.app.icon_button(k, ic, tip, self.w, self.cx, act(f))
-    }
-    pub(super) fn chip(&mut self, k: &str, l: impl Str, on: bool, tip: &'static str, f: impl BenchFn) -> S {
-        self.app.chip(k, l, on, None, None, self.w, self.cx, act(f)).tooltip(tip0(tip))
-    }
     pub(super) fn flag_chip(&mut self, k: &str, l: impl Str, on: bool, tip: &'static str, f: BenchAct) -> S {
-        self.chip(k, l, on, tip, move |this, _, cx| {
+        self.chip_tip(k, l, on, tip, move |this, _, cx| {
             let v = f(&mut this.bench);
             *v = !*v;
             cx.notify();
         })
     }
-    pub(super) fn seg(&mut self, k: &'static str, items: &[&str], sel: usize, f: impl IdxFn) -> S {
-        self.app.segmented(k, items, sel, self.w, self.cx, Rc::new(move |this, i, _, cx| f(this, i, cx)))
-    }
-    pub(super) fn seg_nums(&mut self, k: &'static str, v: &[u32], suf: &str, i: usize, f: impl IdxFn) -> S {
-        let labels: Vec<String> = v.iter().map(|n| format!("{n}{suf}")).collect();
-        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        self.seg(k, &refs, i, f)
-    }
-    pub(super) fn sel_with(
-        &mut self,
-        k: &'static str,
-        l: SharedString,
-        opts: SelOpts,
-        cur: usize,
-        off: &[Option<SharedString>],
-        f: impl IdxFn,
-    ) -> AnyElement {
-        self.app.select_with(
-            k,
-            l,
-            opts,
-            cur,
-            off,
-            self.w,
-            self.cx,
-            Rc::new(move |this, i, _, cx| f(this, i, cx)),
-        )
-    }
-    pub(super) fn bind(&mut self, el: S, k: &str, rad: f32, f: impl BenchFn) -> S {
-        self.app.bind(el, k, rad, self.w, self.cx, act(f))
-    }
-    pub(super) fn copy_btn(&mut self, k: &str, l: &'static str, txt: String, toast: &'static str) -> S {
-        self.btn(k, l, Some("icons/copy.svg"), move |this, _, cx| {
-            cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(txt.clone()));
-            this.toast(Tone::Neutral, toast, None, cx);
-        })
-    }
-    pub(super) fn retry_empty(&mut self, k: &str, title: &str, msg: &str, f: impl BenchFn) -> Div {
-        let retry = self.btn(k, "Retry", Some("icons/refresh-cw.svg"), f);
-        empty_state(&self.t, "icons/circle-alert.svg", title, msg, Tone::Danger).child(retry)
+    pub(super) fn retry_empty(&mut self, t: &Theme, k: &str, title: &str, msg: &str, f: impl AppFn) -> Div {
+        let retry = self.retry(k, f);
+        empty_state(t, "icons/circle-alert.svg", title, msg, Tone::Danger).child(retry)
     }
     pub(super) fn del_confirm(&mut self, k: &str) -> AnyElement {
         let del_key = format!("{k}-del");
@@ -307,18 +181,25 @@ impl BenchUi<'_, '_, '_, '_> {
         })
     }
     pub(super) fn board_btn(&mut self, k: &str, l: &'static str, bid: String) -> S {
-        self.btn(k, l, Some("icons/arrow-left.svg"), move |this, w, cx| {
+        self.sec(k, l, Some("icons/arrow-left.svg"), move |this, w, cx| {
             this.navigate(Route::Bench(bid.clone()), w, cx)
         })
     }
-    pub(super) fn text_field(&mut self, input: Entity<TextInput>, w_px: f32, bad: bool, submit: bool) -> Div {
+    pub(super) fn text_field(
+        &mut self,
+        t: &Theme,
+        input: Entity<TextInput>,
+        w_px: f32,
+        bad: bool,
+        submit: bool,
+    ) -> Div {
         let fh = input.read(self.cx).focus_handle(self.cx);
         let border = if bad {
-            self.t.danger_solid
+            t.danger_solid
         } else if fh.is_focused(self.w) {
-            self.t.accent_line
+            t.accent_line
         } else {
-            self.t.line_control
+            t.line_control
         };
         div()
             .relative()
@@ -328,7 +209,7 @@ impl BenchUi<'_, '_, '_, '_> {
             .flex()
             .items_center()
             .rounded(px(radius::MD))
-            .bg(self.t.bg_raised)
+            .bg(t.bg_raised)
             .border_1()
             .border_color(border)
             .text_size(px(ty::SM.size))
@@ -340,7 +221,7 @@ impl BenchUi<'_, '_, '_, '_> {
                     }
                 }))
             })
-            .when(self.app.ring(&fh, self.w), |d| d.child(crate::app::focus_ring(&self.t, radius::MD)))
+            .when(self.app.ring(&fh, self.w), |d| d.child(crate::app::focus_ring(t, radius::MD)))
             .child(input)
     }
 }
@@ -348,11 +229,11 @@ impl BenchUi<'_, '_, '_, '_> {
 impl FoloApp {
     pub(super) fn bui<'a, 'w, 'c, 'b>(
         &'a self,
-        t: Theme,
+        _t: Theme,
         w: &'w Window,
         cx: &'c mut Context<'b, Self>,
     ) -> BenchUi<'a, 'w, 'c, 'b> {
-        BenchUi { app: self, t, w, cx }
+        self.kit(w, cx)
     }
     pub(super) fn bench_ready(&self, id: &str) -> Option<&Bench> {
         self.bench.list.ready().and_then(|l| l.iter().find(|b| b.id == id))
@@ -361,7 +242,7 @@ impl FoloApp {
         self.bench.confirm_delete.as_ref().is_some_and(|(x, i)| x == bid && i.as_deref() == item)
     }
     pub(super) fn retry_anchor(&self, k: &str, err_shown: bool, cx: &mut Context<Self>) -> Option<Div> {
-        self.passing_stop(k, err_shown, cx).filter(|_| !err_shown).map(|fh| div().track_focus(&fh))
+        kit::passing_anchor(self, k, err_shown, cx)
     }
     pub(super) fn bench_unsupported_page(
         &self,

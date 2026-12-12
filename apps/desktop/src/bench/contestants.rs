@@ -440,30 +440,25 @@ impl FoloApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::tests::{drive, open};
+    use crate::app::test_helpers::AppHarness;
     use crate::bench::BenchTab;
 
     #[test]
-    fn classes_match_as_the_server_matches_them() {
+    fn class_matching_and_loop_default_pools() {
         let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let bench = names(&["Person", "car", "dog"]);
-        assert!(model_fits(&names(&["cat", " person "]), &bench));
-        assert!(!model_fits(&names(&["circle", "square"]), &bench));
-        assert!(model_teaches(&names(&["person", "Car", "dog"]), &bench));
-        assert!(!model_teaches(&names(&["car", "person", "dog"]), &bench));
-        assert!(!model_teaches(&names(&["person", "car"]), &bench));
-    }
+        assert!(model_fits(&names(&["cat", " person "]), &bench) && !model_fits(&names(&["circle"]), &bench));
+        assert!(
+            model_teaches(&names(&["person", "Car", "dog"]), &bench)
+                && !model_teaches(&names(&["car", "person", "dog"]), &bench)
+                && !model_teaches(&names(&["person", "car"]), &bench)
+        );
 
-    #[test]
-    fn loop_default_pools_avoid_frozen_sources_and_keep_usable_pools() {
-        let (mut app, window) = open();
-        drive(&mut app, window, |this, _, cx| {
+        let mut h = AppHarness::open();
+        h.drive_settle(|this, _, cx| {
             this.ensure_benches(cx);
             this.ensure_agents(cx);
         });
-        app.run_until_idle();
-        app.frame(window.into());
-
         let open_loop = |this: &mut FoloApp,
                          id: &str,
                          source,
@@ -479,29 +474,22 @@ mod tests {
             this.open_new_loop(cx);
             this.bench.new_loop.as_ref().unwrap().pool.clone()
         };
-
-        let benches = drive(&mut app, window, |this, _, _| this.bench.list.ready().unwrap().clone());
-        for b in benches {
-            let BenchSource::Dataset { dataset_id, .. } = &b.source else { continue };
-            drive(&mut app, window, |this, _, cx| {
-                this.route = Route::Bench(b.id.clone());
-                this.open_new_loop(cx);
-                assert_eq!(
-                    this.bench.new_loop.as_ref().unwrap().pool,
-                    Some(SourceId::Dataset(dataset_id.clone())),
-                    "{}",
-                    b.name
-                );
-            });
-        }
-
-        let ds0_id = drive(&mut app, window, |this, _, cx| {
+        let ds0_id = h.drive(|this, _, cx| {
+            for b in this.bench.list.ready().unwrap().clone() {
+                if let BenchSource::Dataset { dataset_id, .. } = &b.source {
+                    this.route = Route::Bench(b.id.clone());
+                    this.open_new_loop(cx);
+                    assert_eq!(
+                        this.bench.new_loop.as_ref().unwrap().pool,
+                        Some(SourceId::Dataset(dataset_id.clone()))
+                    );
+                }
+            }
             let sources = this.bench_sources();
             let job = sources.iter().map(SourcePick::id).find(|id| matches!(id, SourceId::Job(_)));
-            let Some(SourceId::Job(job_id)) = job.clone() else { panic!("a demo job with labeled images") };
+            let Some(SourceId::Job(job_id)) = job.clone() else { panic!("demo job") };
             let pool = open_loop(this, "bn_job", BenchSource::LabelJob { job_id }, None, cx);
-            assert_ne!(pool, job);
-            assert_eq!(pool, sources.first().map(SourcePick::id));
+            assert!(pool != job && pool == sources.first().map(SourcePick::id));
 
             let ds0 = this.store.datasets.ready().unwrap()[0].clone();
             let pool = open_loop(
@@ -515,13 +503,11 @@ mod tests {
             this.bench.new_loop.as_mut().unwrap().pool = Some(SourceId::Dataset(ds0.id.clone()));
             ds0.id
         });
-        drive(&mut app, window, |this, _, cx| {
+        h.notify_frame(|this, _| {
             this.bench.tab = BenchTab::Loops;
             this.focus.borrow_mut().clear();
-            cx.notify();
         });
-        app.frame(window.into());
-        drive(&mut app, window, |this, _, _| {
+        h.read(|this| {
             assert!(this.focus.borrow().contains_key("bench-loop-start"));
             let b = this.bench_by_id("bn_train_full").unwrap();
             let mut pick = this
@@ -534,17 +520,13 @@ mod tests {
                 splits.train += 10;
             }
             assert!(!loop_pool_likely_empty(b, &pick));
-
             let mut jb = b.clone();
             (jb.source, jb.images) = (BenchSource::LabelJob { job_id: "lb_partial".into() }, 10);
-            let job_pick = |name: &str, images| SourcePick::Job {
-                id: "lb_partial".into(),
-                name: name.into(),
-                labeled: 10,
-                images,
-            };
-            assert!(!loop_pool_likely_empty(&jb, &job_pick("partial", 15)));
-            assert!(loop_pool_likely_empty(&jb, &job_pick("full", 10)));
+            let job_pick =
+                |images| SourcePick::Job { id: "lb_partial".into(), name: "j".into(), labeled: 10, images };
+            assert!(
+                !loop_pool_likely_empty(&jb, &job_pick(15)) && loop_pool_likely_empty(&jb, &job_pick(10))
+            );
         });
     }
 }

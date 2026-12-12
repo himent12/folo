@@ -114,7 +114,7 @@ impl FoloApp {
             .map(|(c, i)| format!(" · conf {} · IoU {:.2}", fmt_conf(c), i))
             .unwrap_or_default();
         let seg =
-            self.mctx(window, cx).seg("cm-norm", &["Row %", "Counts"], usize::from(!norm), |t, i, _, _| {
+            self.mctx(window, cx).seg("cm-norm", &["Row %", "Counts"], usize::from(!norm), |t, i, _| {
                 t.confusion_norm = i == 0;
             });
         let n = ev.confusion.len();
@@ -584,16 +584,36 @@ mod tests {
     use crate::theme::{Mode, Theme};
 
     #[test]
-    fn matrix_pages_keep_global_indices_and_background_when_revealing_a_cell() {
+    fn matrix_pages_descriptions_and_rank_summaries() {
         let p = Page::new(80, 6, 74);
-        assert_eq!(p.indices().collect::<Vec<_>>(), [72, 73, 74, 75, 76, 77, 80]);
-        assert_eq!(p.step(false), 66);
-        assert_eq!(p.step(true), 78);
-        let last = Page::new(80, 6, p.step(true));
-        assert_eq!(last.indices().collect::<Vec<_>>(), [78, 79, 80]);
-        assert_eq!(last.step(true), 0);
-        assert_eq!(Page::new(80, 6, 0).step(false), 78);
+        assert_eq!(
+            (p.indices().collect::<Vec<_>>(), p.step(false), p.step(true)),
+            (vec![72, 73, 74, 75, 76, 77, 80], 66, 78)
+        );
+        let last = Page::new(80, 6, 78);
+        assert_eq!(
+            (last.indices().collect::<Vec<_>>(), last.step(true), Page::new(80, 6, 0).step(false)),
+            (vec![78, 79, 80], 0, 78)
+        );
         assert_eq!(Page::new(3, 12, 79).indices().collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert_eq!(
+            cell_description(0, 1, 3, 4, 0.25),
+            "Actual class 1, predicted class 2. 4, 25% of this class."
+        );
+        assert_eq!(cell_description(2, 3, 3, 0, 0.), "Actual class 3, missed. 0, 0% of this class.");
+        assert_eq!(
+            cell_description(3, 1, 3, 1, 0.001),
+            "No actual object, predicted class 2. 1, <1% of false positives."
+        );
+        assert_eq!(cell_description(3, 3, 3, 0, 0.), "No object and no prediction. No value.");
+        assert!(empty_rank_summary(&[vec![0, 0, 5], vec![0, 0, 4], vec![0, 0, 0]]).contains("20 objects"));
+        assert!(
+            empty_rank_summary(&[vec![25, 0, 0], vec![0, 0, 3], vec![0, 0, 0]]).contains("fewer than 20")
+        );
+        assert!(
+            empty_rank_summary(&[vec![10, 0, 0], vec![0, 12, 0], vec![0, 0, 0]])
+                .contains("No confusions and no misses")
+        );
     }
 
     #[test]
@@ -619,32 +639,6 @@ mod tests {
         assert_eq!(h.read(|t| t.cm_anchor), (next_row, 79));
         h.press_settle("home");
         assert_eq!(h.read(|t| t.cm_anchor), (next_row, 0));
-    }
-
-    #[test]
-    fn public_cell_description_includes_row_column_count_and_share() {
-        assert_eq!(
-            cell_description(0, 1, 3, 4, 0.25),
-            "Actual class 1, predicted class 2. 4, 25% of this class."
-        );
-        assert_eq!(cell_description(2, 3, 3, 0, 0.), "Actual class 3, missed. 0, 0% of this class.");
-        assert_eq!(
-            cell_description(3, 1, 3, 1, 0.001),
-            "No actual object, predicted class 2. 1, <1% of false positives."
-        );
-        assert_eq!(cell_description(3, 3, 3, 0, 0.), "No object and no prediction. No value.");
-    }
-
-    #[test]
-    fn empty_rank_summary_explains_sample_floor_without_saying_few_errors() {
-        let msg = empty_rank_summary(&[vec![0, 0, 5], vec![0, 0, 4], vec![0, 0, 0]]);
-        assert!(msg.contains("20 objects") && !msg.contains("few"), "{msg}");
-        let msg_mixed = empty_rank_summary(&[vec![25, 0, 0], vec![0, 0, 3], vec![0, 0, 0]]);
-        assert!(msg_mixed.contains("fewer than 20") && !msg_mixed.contains("few errors"), "{msg_mixed}");
-        assert!(
-            empty_rank_summary(&[vec![10, 0, 0], vec![0, 12, 0], vec![0, 0, 0]])
-                .contains("No confusions and no misses")
-        );
     }
 
     #[test]

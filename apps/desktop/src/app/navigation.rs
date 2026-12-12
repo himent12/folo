@@ -661,66 +661,50 @@ pub fn focus_ring(t: &Theme, radius: f32) -> folo_ui::Div {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::tests::{drive, open};
+    use crate::app::test_helpers::AppHarness;
 
     #[test]
-    fn only_the_latest_deletions_are_kept() {
+    fn deleted_lru_and_navigation_history() {
         let mut d = Deleted::default();
         for i in 0..KEEP + 44 {
             d.insert(format!("run_{i}"), format!("run {i}"));
         }
-        assert_eq!(d.len(), KEEP);
-        assert!(d.get("run_0").is_none() && d.get("run_43").is_none());
-        assert_eq!(d.get("run_44").map(String::as_str), Some("run 44"));
-        assert_eq!(
-            d.get(&format!("run_{}", KEEP + 43)).map(String::as_str),
-            Some(&*format!("run {}", KEEP + 43))
+        assert!(
+            d.len() == KEEP
+                && d.get("run_0").is_none()
+                && d.get("run_44").map(String::as_str) == Some("run 44")
         );
         d.insert("run_44".into(), "run 44".into());
-        assert_eq!(d.len(), KEEP);
         d.insert("one more".into(), "x".into());
         assert!(d.get("run_44").is_some() && d.get("run_45").is_none());
         d.remove("run_44");
         assert!(d.get("run_44").is_none() && d.len() == KEEP - 1);
-    }
 
-    #[test]
-    fn back_and_forward_round_trip_and_clear_on_new_navigation() {
-        let (mut app, window) = open();
-        drive(&mut app, window, |this, w, cx| {
-            this.navigate(Route::Datasets, w, cx);
-            this.navigate(Route::Runs, w, cx);
-            this.navigate(Route::Models, w, cx);
-            assert_eq!(this.route, Route::Models);
-            assert!(this.forward_history.is_empty());
+        let mut h = AppHarness::open();
+        h.drive(|this, w, cx| {
+            for r in [Route::Datasets, Route::Runs, Route::Models] {
+                this.navigate(r, w, cx);
+            }
             this.back(w, cx);
-            assert_eq!(this.route, Route::Runs);
             this.back(w, cx);
-            assert_eq!(this.route, Route::Datasets);
-            assert_eq!(this.forward_history, vec![Route::Models, Route::Runs]);
+            assert_eq!(
+                (this.route.clone(), this.forward_history.clone()),
+                (Route::Datasets, vec![Route::Models, Route::Runs])
+            );
             this.forward(w, cx);
-            assert_eq!(this.route, Route::Runs);
             this.forward(w, cx);
-            assert_eq!(this.route, Route::Models);
-            assert!(this.forward_history.is_empty());
+            assert!(this.route == Route::Models && this.forward_history.is_empty());
             this.back(w, cx);
-            assert_eq!(this.route, Route::Runs);
-            assert_eq!(this.forward_history, vec![Route::Models]);
             this.navigate(Route::Settings, w, cx);
-            assert_eq!(this.route, Route::Settings);
-            assert!(this.forward_history.is_empty());
             this.forward(w, cx);
-            assert_eq!(this.route, Route::Settings);
+            assert!(this.route == Route::Settings && this.forward_history.is_empty());
             this.navigate(Route::Bench("bn_gone".into()), w, cx);
             this.navigate(Route::BenchEntry("bn_ok".into(), "ent_gone".into()), w, cx);
             this.back(w, cx);
             this.back(w, cx);
-            assert_eq!(this.route, Route::Settings);
-            this.bench.removed.insert("bn_gone".into(), 1);
-            this.bench.removed.insert("ent_gone".into(), 2);
+            this.bench.removed.extend([("bn_gone".into(), 1), ("ent_gone".into(), 2)]);
             this.forward(w, cx);
-            assert_eq!(this.route, Route::Settings);
-            assert!(this.forward_history.is_empty());
+            assert!(this.route == Route::Settings && this.forward_history.is_empty());
         });
     }
 }

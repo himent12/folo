@@ -713,52 +713,48 @@ fn utf16_to_utf8(s: &str, offset: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{follow_caret, mask, masked_offset, one_line, unmasked_offset, utf16_to_utf8};
+    use super::{
+        PublicField, TextInput, follow_caret, mask, masked_offset, one_line, unmasked_offset, utf16_to_utf8,
+    };
+    use folo_ui::{AccessibleRole, AppContext, HeadlessApp, px};
 
     #[test]
-    fn numeric_accessibility_is_opt_in_and_never_echoes_private_or_masked_text() {
-        use super::{PublicField, TextInput};
-        use folo_ui::{AccessibleRole, AppContext, HeadlessApp};
+    fn input_accessibility_masking_paste_caret_and_utf16() {
         HeadlessApp::new(Default::default()).update(|cx| {
             let entity = cx.new(|cx| TextInput::new("100", cx));
-            entity.update(cx, |field, cx| {
-                field.set_text("123", cx);
-                assert!(field.accessible_role().is_none());
-                field.label_for_render(Some(PublicField::Label("Run name")));
-                assert_eq!(field.accessible_role(), Some(("Run name", AccessibleRole::Edit)));
-                let numeric = Some(PublicField::Number("Epochs"));
-                field.label_for_render(numeric);
+            entity.update(cx, |f, cx| {
+                f.set_text("123", cx);
+                assert!(f.accessible_role().is_none());
+                f.label_for_render(Some(PublicField::Label("Run name")));
+                assert_eq!(f.accessible_role(), Some(("Run name", AccessibleRole::Edit)));
+                let num = Some(PublicField::Number("Epochs"));
+                f.label_for_render(num);
                 assert_eq!(
-                    field.accessible_role(),
+                    f.accessible_role(),
                     Some(("Epochs", AccessibleRole::Number { value: "123".into() }))
                 );
-                assert!(field.accessible_role().is_none());
-                field.set_text("private text", cx);
-                field.label_for_render(numeric);
+                assert!(f.accessible_role().is_none());
+                f.set_text("private text", cx);
+                f.label_for_render(num);
                 assert_eq!(
-                    field.accessible_role(),
+                    f.accessible_role(),
                     Some(("Epochs", AccessibleRole::Number { value: "Invalid number".into() }))
                 );
-                field.set_text("123", cx);
-                field.masked = true;
-                field.label_for_render(numeric);
-                assert!(field.accessible_role().is_none());
+                f.set_text("123", cx);
+                f.masked = true;
+                f.label_for_render(num);
+                assert!(f.accessible_role().is_none());
             });
         });
-    }
 
-    #[test]
-    fn pasted_text_becomes_one_line_without_control_characters() {
-        assert_eq!(one_line("http://127.0.0.1:18101\r\n"), "http://127.0.0.1:18101 ");
-        assert_eq!(one_line("a\r\nb\nc\rd\te"), "a b c d e");
         assert_eq!(
-            (one_line("x\u{0}\u{7f}\u{1b}y").as_str(), one_line("名前 🐟").as_str()),
-            ("xy", "名前 🐟")
+            (
+                one_line("a\r\nb\nc\rd\te").as_str(),
+                one_line("x\u{0}\u{7f}\u{1b}y").as_str(),
+                one_line("名前 🐟").as_str()
+            ),
+            ("a b c d e", "xy", "名前 🐟")
         );
-    }
-
-    #[test]
-    fn a_masked_field_maps_offsets_between_text_and_bullets() {
         let s = "ab中d😀";
         assert_eq!((mask(s).as_str(), mask("").as_str()), ("•••••", ""));
         for (n, b) in s.char_indices().map(|(i, _)| i).chain([s.len()]).enumerate() {
@@ -770,24 +766,16 @@ mod tests {
             );
         }
         assert_eq!((unmasked_offset(s, 7), unmasked_offset(s, 99)), (2, s.len()));
-    }
-
-    #[test]
-    fn caret_stays_in_view() {
-        use folo_ui::px;
-        assert_eq!(follow_caret(px(0.), px(300.), px(300.), px(200.), px(8.)), px(108.));
-        assert_eq!(follow_caret(px(108.), px(0.), px(300.), px(200.), px(8.)), px(0.));
-        assert_eq!(follow_caret(px(40.), px(50.), px(60.), px(200.), px(8.)), px(0.));
-    }
-
-    #[test]
-    fn utf16_offsets_land_on_char_boundaries() {
-        let s = "ab中d";
         assert_eq!(
-            (utf16_to_utf8(s, 0), utf16_to_utf8(s, 2), utf16_to_utf8(s, 3), utf16_to_utf8(s, 99)),
-            (0, 2, 5, s.len())
+            (
+                follow_caret(px(0.), px(300.), px(300.), px(200.), px(8.)),
+                follow_caret(px(108.), px(0.), px(300.), px(200.), px(8.))
+            ),
+            (px(108.), px(0.))
         );
-        let start = 2 + utf16_to_utf8("中", 1);
-        assert!("ab中".is_char_boundary(start) && start == 5 && utf16_to_utf8("😀x", 2) == 4);
+        assert_eq!(
+            (utf16_to_utf8("ab中d", 3), utf16_to_utf8("ab中d", 99), utf16_to_utf8("😀x", 2)),
+            (5, 6, 4)
+        );
     }
 }

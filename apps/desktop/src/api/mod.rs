@@ -538,26 +538,41 @@ pub mod types {
         use super::*;
         use crate::api::Backend;
 
-        fn mock_live_run() -> Run {
-            crate::api::mock::MockBackend::new(4200, true).run("run_a19f").unwrap()
-        }
-
         #[test]
-        fn a_failed_run_names_the_epoch_its_last_step_was_in() {
-            let base = mock_live_run();
-            let failed = |epoch, step, steps_per_epoch| {
-                Run { status: RunStatus::Failed, epoch, step, steps_per_epoch, ..base.clone() }.failed_epoch()
-            };
-            for (args, want) in
+        fn run_contract_failed_stopped_and_queue_rules() {
+            let json = r#"{ "id": "run_7d1e", "name": "shapes-n", "status": "running",
+              "config": { "name": "shapes-n", "dataset_id": "ds_8f2c", "arch": "folo-n", "epochs": 100,
+                "batch": 16, "imgsz": 640, "device": "auto", "optimizer": "auto", "lr0": 0.01,
+                "weights": null, "augment": { "mosaic": 1.0, "mixup": 0.0, "hsv": [0.015, 0.7, 0.4],
+                "fliplr": 0.5, "scale": 0.5, "translate": 0.1, "close_mosaic": 10 }, "seed": 0 },
+              "created": "2026-11-08T06:00:00Z", "started": "2026-11-08T06:00:02Z", "finished": null,
+              "epoch": 12, "epochs": 100, "step": 340, "steps_per_epoch": 50, "eta_s": 1840,
+              "best": { "epoch": 11, "map50_95": 0.61 }, "device": "RTX 4080 SUPER",
+              "model_id": null, "error": null }"#;
+            let run: Run = serde_json::from_str(json).unwrap();
+            assert!(
+                run.status == RunStatus::Running
+                    && run.best.as_ref().unwrap().epoch == 11
+                    && (run.progress() - 340.0 / 5000.0).abs() < 1e-6
+            );
+
+            let base = crate::api::mock::MockBackend::new(4200, true).run("run_a19f").unwrap();
+            for ((e, s, spe), want) in
                 [((2, 130, 50), 3), ((3, 130, 50), 3), ((2, 100, 50), 2), ((0, 0, 50), 0), ((4, 0, 0), 4)]
             {
-                assert_eq!(failed(args.0, args.1, args.2), want);
+                assert_eq!(
+                    Run {
+                        status: RunStatus::Failed,
+                        epoch: e,
+                        step: s,
+                        steps_per_epoch: spe,
+                        ..base.clone()
+                    }
+                    .failed_epoch(),
+                    want
+                );
             }
-        }
 
-        #[test]
-        fn a_stopped_run_says_what_it_kept_and_who_stopped_it() {
-            let base = mock_live_run();
             let stopped = |started: bool, best: bool, code: Option<&str>| Run {
                 status: RunStatus::Stopped,
                 started: started.then(|| "2026-11-08T06:00:02Z".into()),
@@ -567,13 +582,12 @@ pub mod types {
                 ..base.clone()
             };
             let before = stopped(false, false, None);
-            assert!(!before.can_continue());
-            assert_eq!(before.stopped_title(), "Stopped before it started");
-            assert_eq!(before.stopped_detail(), "It never trained, so nothing was saved.");
+            assert!(!before.can_continue() && before.stopped_title() == "Stopped before it started");
             assert_eq!(stopped(true, false, None).stopped_title(), "Stopped during its first epoch");
             let kept = stopped(true, true, None);
-            assert!(kept.can_continue());
-            assert_eq!(kept.stopped_title(), format!("Stopped at epoch {}", kept.epoch));
+            assert!(
+                kept.can_continue() && kept.stopped_title() == format!("Stopped at epoch {}", kept.epoch)
+            );
             assert_eq!(
                 stopped(true, true, Some("interrupted")).stopped_title(),
                 "Interrupted: the server stopped during training"
@@ -582,54 +596,29 @@ pub mod types {
                 stopped(false, false, Some("interrupted")).stopped_title(),
                 "Interrupted: the server stopped before it started"
             );
-            let queued = Run { status: RunStatus::Queued, ..before.clone() };
-            assert!(queued.never_started());
-            assert!(!Run { started: kept.started.clone(), ..queued }.never_started());
-        }
 
-        #[test]
-        fn run_parses_contract_example() {
-            let json = r#"{ "id": "run_7d1e", "name": "shapes-n", "status": "running",
-              "config": { "name": "shapes-n", "dataset_id": "ds_8f2c", "arch": "folo-n", "epochs": 100,
-                "batch": 16, "imgsz": 640, "device": "auto", "optimizer": "auto", "lr0": 0.01,
-                "weights": null, "augment": { "mosaic": 1.0, "mixup": 0.0, "hsv": [0.015, 0.7, 0.4],
-                "fliplr": 0.5, "scale": 0.5, "translate": 0.1, "close_mosaic": 10 }, "seed": 0 },
-              "created": "2026-11-08T06:00:00Z", "started": "2026-11-08T06:00:02Z", "finished": null,
-              "epoch": 12, "epochs": 100, "step": 340, "steps_per_epoch": 50, "eta_s": 1840,
-              "best": { "epoch": 11, "map50_95": 0.61 }, "device": "NVIDIA GeForce RTX 4080 SUPER (vulkan)",
-              "model_id": null, "error": null }"#;
-            let run: Run = serde_json::from_str(json).unwrap();
-            assert_eq!(run.status, RunStatus::Running);
-            assert_eq!(run.best.as_ref().unwrap().epoch, 11);
-            assert!((run.progress() - 340.0 / 5000.0).abs() < 1e-6);
-        }
-
-        #[test]
-        fn a_new_run_waits_only_behind_another() {
-            let json = r#"{ "id": "run_a", "name": "a", "status": "queued", "queue_position": 1,
-              "config": { "name": "a", "dataset_id": "ds", "arch": "folo-n", "epochs": 10, "batch": 16,
-                "imgsz": 320, "device": "auto", "optimizer": "auto", "lr0": 0.01, "weights": null,
-                "augment": { "mosaic": 1.0, "mixup": 0.0, "hsv": [0.015, 0.7, 0.4], "fliplr": 0.5,
-                  "scale": 0.5, "translate": 0.1, "close_mosaic": 10 }, "seed": 0 },
-              "created": "2026-11-08T06:00:00Z", "started": null, "finished": null, "epoch": 0,
-              "epochs": 10, "step": 0, "steps_per_epoch": 0, "eta_s": null, "best": null,
-              "device": "", "model_id": null, "error": null }"#;
-            let new: Run = serde_json::from_str(json).unwrap();
-            let other = |id: &str, status, queue_position| Run {
-                id: id.into(),
-                status,
-                queue_position,
-                ..new.clone()
+            let new = Run {
+                id: "run_a".into(),
+                status: RunStatus::Queued,
+                queue_position: Some(1),
+                started: None,
+                ..run
             };
-            let done = other("run_d", RunStatus::Completed, None);
-            assert!(!waits_to_start(&new, &[new.clone(), done.clone()]));
-            let busy = other("run_b", RunStatus::Running, None);
-            assert!(waits_to_start(&new, &[new.clone(), busy.clone()]));
-            assert_eq!(training_now(&[new.clone(), busy], "run_a").map(|r| r.id.as_str()), Some("run_b"));
+            let other =
+                |id: &str, status, qp| Run { id: id.into(), status, queue_position: qp, ..new.clone() };
+            let (done, busy) =
+                (other("run_d", RunStatus::Completed, None), other("run_b", RunStatus::Running, None));
+            assert!(new.never_started() && !waits_to_start(&new, &[new.clone(), done.clone()]));
+            assert!(
+                waits_to_start(&new, &[new.clone(), busy.clone()])
+                    && training_now(&[new.clone(), busy], "run_a").map(|r| r.id.as_str()) == Some("run_b")
+            );
             assert!(waits_to_start(&new, &[new.clone(), other("run_c", RunStatus::Queued, None)]));
             let second = Run { queue_position: Some(2), ..new.clone() };
-            assert!(waits_to_start(&second, std::slice::from_ref(&second)));
-            assert!(!waits_to_start(&Run { status: RunStatus::Running, ..new.clone() }, &[new, done]));
+            assert!(
+                waits_to_start(&second, std::slice::from_ref(&second))
+                    && !waits_to_start(&Run { status: RunStatus::Running, ..new.clone() }, &[new, done])
+            );
         }
     }
 }

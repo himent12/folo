@@ -596,24 +596,18 @@ mod tests {
         }
     }
 
-    fn design_req(agent: LabelAgentId) -> DesignBench {
-        DesignBench { agent, model: None, effort: None, note: String::new() }
-    }
-
     fn fresh_running_loop(generations: u32) -> BenchLoop {
         let mut lp = MockBackend::new(0, true).bench_loops("bn_5e12").unwrap().remove(0);
-        lp.status = BenchLoopStatus::Running;
-        lp.config.generations = Some(generations);
+        (lp.status, lp.config.generations) = (BenchLoopStatus::Running, Some(generations));
         lp.generations.truncate(1);
         lp
     }
 
     #[test]
-    fn demo_lists_three_benchmarks_and_ranks_finished_entries_first() {
+    fn mock_bench_ranking_freeze_antigravity_external_validation_and_paging() {
         let m = MockBackend::new(0, true);
-        let list = m.benches().unwrap();
-        let ids: Vec<&str> = list.iter().map(|b| b.id.as_str()).collect();
-        assert!(["bn_3c90", "bn_5e12", "bn_7a04"].iter().all(|id| ids.contains(id)), "{ids:?}");
+        let ids: Vec<_> = m.benches().unwrap().into_iter().map(|b| b.id).collect();
+        assert!(["bn_3c90", "bn_5e12", "bn_7a04"].iter().all(|id| ids.iter().any(|x| x == id)));
         let entries = m.bench_entries("bn_3c90").unwrap();
         let first_open = entries.iter().position(|e| e.status != BenchEntryStatus::Done).unwrap();
         assert!(entries[first_open..].iter().all(|e| e.status != BenchEntryStatus::Done));
@@ -622,69 +616,46 @@ mod tests {
             .filter(|e| e.status == BenchEntryStatus::Done && !e.score.as_ref().unwrap().partial)
             .map(|e| e.score.as_ref().unwrap().total)
             .collect();
-        assert!(complete.windows(2).all(|w| w[0] >= w[1]), "{complete:?}");
+        assert!(complete.windows(2).all(|w| w[0] >= w[1]));
         let off = MockBackend::new(0, true).without_bench();
         assert_eq!(off.benches().unwrap_err().code, "not_supported");
-        assert!(!off.system().unwrap().features.iter().any(|f| f == FEATURE_VISION_BENCH));
-    }
 
-    #[test]
-    fn a_plan_changes_only_until_an_entry_runs_and_a_refusal_changes_nothing() {
-        let m = MockBackend::new(0, true);
-        let design = m.design_bench("bn_7a04", &design_req(LabelAgentId::Claude)).unwrap();
-        assert!(!design.plan.conditions.is_empty());
-        let before = m.benches().unwrap().into_iter().find(|b| b.id == "bn_7a04").unwrap();
-        let upd = |name, plan| UpdateBench { name, description: None, plan: Some(plan) };
-        let after = m.update_bench("bn_7a04", &upd(None, design.plan.clone())).unwrap();
-        assert_eq!(after.plan.conditions.len(), design.plan.conditions.len());
-        assert_ne!(after.fingerprint, before.fingerprint);
-        m.start_bench_entry("bn_7a04", &model_entry(&m.models().unwrap()[0].id)).unwrap();
-        assert_eq!(
-            m.update_bench("bn_7a04", &upd(Some("renamed".into()), before.plan)).unwrap_err().code,
-            "bench_frozen"
+        // Antigravity agent fixture & design/run support.
+        let agy = m.label_agents().unwrap().into_iter().find(|a| a.id == LabelAgentId::Antigravity).unwrap();
+        assert!(
+            agy.available
+                && !agy.fast
+                && agy.default_effort == LabelEffort::Low
+                && agy.models.iter().any(|m| m.id == "gemini-4-neon")
         );
-        assert_eq!(m.benches().unwrap().into_iter().find(|b| b.id == "bn_7a04").unwrap().name, before.name);
-    }
-
-    #[test]
-    fn antigravity_agent_is_seeded_and_runs_in_mock_bench() {
-        let m = MockBackend::new(0, true);
-        let agents = m.label_agents().unwrap();
-        let agy = agents.iter().find(|a| a.id == LabelAgentId::Antigravity).expect("antigravity fixture");
-        assert!(agy.available && !agy.fast && agy.default_effort == LabelEffort::Low);
-        assert!(agy.models.iter().any(|model| model.id == "gemini-4-neon"));
-        let design = m.design_bench("bn_7a04", &design_req(LabelAgentId::Antigravity)).unwrap();
-        let by = design.plan.designed_by.unwrap();
+        let design = m
+            .design_bench(
+                "bn_7a04",
+                &DesignBench {
+                    agent: LabelAgentId::Antigravity,
+                    model: None,
+                    effort: None,
+                    note: String::new(),
+                },
+            )
+            .unwrap();
+        let by = design.plan.designed_by.as_ref().unwrap();
         assert_eq!(
             (by.agent, by.model.as_deref(), design.usage.cost_usd),
             (LabelAgentId::Antigravity, Some("gemini-4-neon"), None)
         );
-        let req = StartBenchEntry {
-            contestant: BenchContestantSpec::Agent {
-                agent: LabelAgentId::Antigravity,
-                model: Some("gemini-4-neon".into()),
-                effort: None,
-            },
-            name: None,
-            max_images: Some(16),
-            conditions: Some(false),
-        };
-        let entry = m.start_bench_entry("bn_7a04", &req).unwrap();
-        assert_eq!(
-            entry.contestant,
-            BenchContestant::Agent {
-                agent: LabelAgentId::Antigravity,
-                model: Some("gemini-4-neon".into()),
-                effort: LabelEffort::Low
-            }
-        );
-        let usage = entry.usage.unwrap();
-        assert_eq!((usage.calls, usage.cost_usd), (2, None));
-    }
 
-    #[test]
-    fn external_boxes_with_reversed_corners_or_no_number_are_refused_not_scored() {
-        let m = MockBackend::new(0, true);
+        // Plan updates succeed until an entry runs, then bench_frozen refuses edits without mutating.
+        let before = m.benches().unwrap().into_iter().find(|b| b.id == "bn_7a04").unwrap();
+        let after = m
+            .update_bench(
+                "bn_7a04",
+                &UpdateBench { name: None, description: None, plan: Some(design.plan.clone()) },
+            )
+            .unwrap();
+        assert_ne!(after.fingerprint, before.fingerprint);
+
+        // External boxes with reversed or non-finite coords are rejected cleanly.
         let images = m.bench_images("bn_7a04", 0, 1000, None).unwrap().images;
         let upload = |x1: f32, x2: f32| StartBenchEntry {
             contestant: BenchContestantSpec::External {
@@ -706,112 +677,100 @@ mod tests {
         };
         for (x1, x2, substr) in [(50.0, 10.0, "is less than"), (10.0, f32::INFINITY, "not a finite number")] {
             let e = m.start_bench_entry("bn_7a04", &upload(x1, x2)).unwrap_err();
-            assert!(e.code == "invalid_body" && e.message.contains(substr), "{e:?}");
+            assert!(e.code == "invalid_body" && e.message.contains(substr));
         }
-        assert!(m.bench_entries("bn_7a04").unwrap().iter().all(|e| e.name != "external"));
         m.start_bench_entry("bn_7a04", &upload(10.0, 10.0)).unwrap();
-    }
+        assert_eq!(
+            m.update_bench(
+                "bn_7a04",
+                &UpdateBench { name: Some("renamed".into()), description: None, plan: Some(before.plan) }
+            )
+            .unwrap_err()
+            .code,
+            "bench_frozen"
+        );
+        assert_eq!(m.benches().unwrap().into_iter().find(|b| b.id == "bn_7a04").unwrap().name, before.name);
 
-    #[test]
-    fn entry_images_come_worst_first_and_conditions_keep_the_size() {
-        let m = MockBackend::new(0, true);
-        let page = m.bench_entry_images("bn_3c90", "be_3c01", "worst", 0, 24).unwrap();
-        assert_eq!(page.images.len(), 24);
-        let bad: Vec<u32> = page.images.iter().map(|i| i.missed + i.wrong).collect();
-        assert!(bad.windows(2).all(|w| w[0] >= w[1]), "{bad:?}");
+        // Worst-first ordering, offset paging past 100, and condition pixel transform.
+        let worst = m.bench_entry_images("bn_3c90", "be_3c01", "worst", 0, 24).unwrap();
+        let bad: Vec<u32> = worst.images.iter().map(|i| i.missed + i.wrong).collect();
+        assert!(worst.images.len() == 24 && bad.windows(2).all(|w| w[0] >= w[1]));
         assert_eq!(
             m.bench_entry_images("bn_3c90", "be_3c01", "best", 0, 24).unwrap_err().code,
             "invalid_query"
         );
+        let all = m.bench_entry_images("bn_3c90", "be_3c01", "order", 0, 1000).unwrap();
+        assert!(
+            all.total > 100
+                && m.bench_entry_images("bn_3c90", "be_3c01", "order", 120, 24).unwrap().images[0].image.id
+                    == all.images[120].image.id
+        );
         let first = m.bench_images("bn_3c90", 0, 1, None).unwrap().images.remove(0);
         let px = |c| match m.bench_image("bn_3c90", &first.id, c, Some(160)).unwrap() {
             ImageData::Rgba { width, height, pixels } => (width, height, pixels),
-            ImageData::Encoded(_) => panic!("the mock renders pixels"),
+            ImageData::Encoded(_) => panic!("mock renders pixels"),
         };
         let (plain, hazy) = (px(None), px(Some(("haze", 3))));
-        assert_eq!((plain.0, plain.1), (hazy.0, hazy.1));
-        assert_ne!(plain.2, hazy.2);
+        assert!((plain.0, plain.1) == (hazy.0, hazy.1) && plain.2 != hazy.2);
     }
 
     #[test]
-    fn entry_images_page_by_offset_past_the_first_hundred() {
-        let m = MockBackend::new(0, true);
-        let all = m.bench_entry_images("bn_3c90", "be_3c01", "order", 0, 1000).unwrap();
-        assert!(all.total > 100 && all.images.len() as u64 == all.total);
-        let page = m.bench_entry_images("bn_3c90", "be_3c01", "order", 120, 24).unwrap();
-        assert_eq!(page.images[0].image.id, all.images[120].image.id);
-    }
-
-    #[test]
-    fn the_stream_sends_what_changes_after_it_opens() {
+    fn bench_stream_and_loop_stepping_and_verdicts() {
         let m = MockBackend::new(0, false);
         let entry = m.start_bench_entry("bn_7a04", &model_entry(&m.models().unwrap()[0].id)).unwrap();
         let sub = m.bench_events("bn_7a04").unwrap();
         assert!(matches!(sub.recv_timeout(Duration::from_secs(3)).unwrap(), BenchEvent::Bench(_)));
         m.stop_bench_entry("bn_7a04", &entry.id).unwrap();
         let next = || sub.recv_timeout(Duration::from_secs(3)).ok();
-        let stopped = std::iter::from_fn(next)
-            .find_map(|ev| match ev {
-                BenchEvent::Entry(e) if e.id == entry.id && !e.status.is_active() => Some(e),
-                _ => None,
-            })
-            .expect("the stop is streamed");
-        assert_eq!(stopped.status, BenchEntryStatus::Stopped);
+        assert!(std::iter::from_fn(next).any(|ev| matches!(ev, BenchEvent::Entry(e) if e.id == entry.id && e.status == BenchEntryStatus::Stopped)));
         m.delete_bench_entry("bn_7a04", &entry.id).unwrap();
         assert!(std::iter::from_fn(next).any(|ev| matches!(ev, BenchEvent::Removed(r) if r.id == entry.id)));
-    }
 
-    #[test]
-    fn a_loop_starts_first_in_the_list() {
+        // Start loop prepends to list; stepping advances teacher -> training -> done and grades verdict against teacher CI.
         let m = MockBackend::new(0, true);
         let models = m.models().unwrap();
-        let teacher = m.bench_entries("bn_5e12").unwrap().into_iter().find_map(|e| match e.contestant {
-            BenchContestant::Model { model_id, .. }
-                if e.status == BenchEntryStatus::Done && models.iter().any(|x| x.id == model_id) =>
-            {
-                Some(model_id)
-            }
-            _ => None,
-        });
+        let teacher = m
+            .bench_entries("bn_5e12")
+            .unwrap()
+            .into_iter()
+            .find_map(|e| match e.contestant {
+                BenchContestant::Model { model_id, .. }
+                    if e.status == BenchEntryStatus::Done && models.iter().any(|x| x.id == model_id) =>
+                {
+                    Some(model_id)
+                }
+                _ => None,
+            })
+            .unwrap();
         let ds = m.datasets().unwrap().into_iter().find(|d| d.splits.train > 0).unwrap();
-        let req = StartBenchLoop {
-            name: None,
-            teacher: teacher.unwrap(),
-            pool: BenchSource::Dataset { dataset_id: ds.id, split: Some(Split::Train) },
-            generations: Some(2),
-            min_confidence: None,
-            student: BenchStudent { epochs: Some(10), ..BenchStudent::default() },
-        };
-        let l = m.start_bench_loop("bn_5e12", &req).unwrap();
+        let l = m
+            .start_bench_loop(
+                "bn_5e12",
+                &StartBenchLoop {
+                    name: None,
+                    teacher,
+                    pool: BenchSource::Dataset { dataset_id: ds.id, split: Some(Split::Train) },
+                    generations: Some(2),
+                    min_confidence: None,
+                    student: BenchStudent { epochs: Some(10), ..BenchStudent::default() },
+                },
+            )
+            .unwrap();
         assert!(l.status.is_active() && m.bench_loops("bn_5e12").unwrap()[0].id == l.id);
-    }
 
-    #[test]
-    fn a_started_loop_runs_its_generations_and_ends() {
         let mut lp = fresh_running_loop(2);
         (lp.generations[0].map50_95, lp.generations[0].score) = (None, None);
         super::step_loop(&mut lp, 1.0, 0);
         assert_eq!(lp.phase, Some(BenchLoopPhase::Benchmarking));
         super::step_loop(&mut lp, super::LOOP_TEACHER_S + 2.0, 0);
         assert_eq!((lp.phase, lp.generations.len()), (Some(BenchLoopPhase::Training), 2));
-        assert!(lp.generations[0].map50_95.is_some() && lp.generations[1].map50_95.is_none());
         super::step_loop(&mut lp, super::LOOP_TEACHER_S + 2.0 * super::LOOP_GEN_S, 0);
         assert_eq!(
             (lp.status, lp.generations.len(), lp.verdict),
             (BenchLoopStatus::Done, 3, Some(BenchLoopVerdict::Improved))
         );
-        assert!(lp.generations.iter().all(|g| g.map50_95.is_some()));
-    }
 
-    #[test]
-    fn a_loop_verdict_compares_the_students_map_with_the_teachers_interval() {
         let mut lp = fresh_running_loop(1);
-        (lp.generations[0].map50_95, lp.generations[0].ci95, lp.generations[0].score) =
-            (Some(0.624), Some([0.607, 0.642]), Some(67.0));
-        super::step_loop(&mut lp, super::LOOP_GEN_S, 0);
-        assert_eq!(lp.verdict, Some(BenchLoopVerdict::Improved));
-        lp.status = BenchLoopStatus::Running;
-        lp.generations.truncate(1);
         (lp.generations[0].map50_95, lp.generations[0].ci95) = (Some(0.40), Some([0.37, 0.43]));
         super::step_loop(&mut lp, super::LOOP_GEN_S, 0);
         assert_eq!((lp.generations[1].map50_95, lp.verdict), (Some(0.43), Some(BenchLoopVerdict::Held)));

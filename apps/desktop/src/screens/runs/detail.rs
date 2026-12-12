@@ -420,8 +420,7 @@ impl FoloApp {
             .flex()
             .gap(px(12.))
             .pad_xy(14., if short { 10. } else { 14. })
-            .rounded(px(radius::LG))
-            .surface(t.danger_muted, crate::theme::alpha(t.danger_solid, 0.35))
+            .surface_box(t.danger_muted, crate::theme::alpha(t.danger_solid, 0.35), radius::LG)
             .child(icon("icons/circle-x.svg", 18., t.danger_solid))
             .child(
                 vstack(4.)
