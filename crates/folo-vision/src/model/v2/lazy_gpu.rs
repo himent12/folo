@@ -159,11 +159,12 @@ impl FoloV2Model {
         if self.head.has_iou_head
             && !HeadOutputV2::gpu_iou_candidates_apply(self.head_mode, nms, DEFAULT_IOU_FUSION_ALPHA)
         {
-            return self.dense_candidates_gpu(x, None, nms, h, w);
+            // Keep the dense forward replayable for reference-only configurations.
+            return dense_candidates_from_v2_iou(&self.forward(x)?, nms, DEFAULT_IOU_FUSION_ALPHA);
         }
         // Only the final floor needs to be in the plan key. The class prefilter is derived from it
         // at a fixed alpha and plan_signature() already distinguishes heads with quality logits.
-        run_gpu_candidates_plan(
+        let mut images = run_gpu_candidates_plan(
             self,
             &self.plans,
             x,
@@ -185,7 +186,11 @@ impl FoloV2Model {
                 }
             },
             |feats| self.dense_candidates_gpu(x, feats, nms, h, w),
-        )
+        )?;
+        if self.head.has_iou_head && self.head_mode == HeadMode::O2m {
+            filter_quality_classes(&mut images, nms);
+        }
+        Ok(images)
     }
 
     fn sites_on_device_iou(
@@ -325,6 +330,43 @@ impl FoloV2Model {
                 rep_conv_sites(&bx.conv1, &h0, sites, false)
             },
         )
+    }
+}
+
+/// The device uses one extraction floor for all classes. Preserve the public O2m
+/// candidate list and its parallel evidence columns before returning to callers.
+/// O2o deliberately applies class filters after top-k, without backfilling.
+fn filter_quality_classes(images: &mut [ImageCandidates], nms: &NmsConfig) {
+    if nms.classes.is_none() && nms.per_class_conf.is_none() {
+        return;
+    }
+    for image in images {
+        let mut kept = 0;
+        for i in 0..image.cands.len() {
+            let c = image.cands[i];
+            if !class_allowed(nms, c.class)
+                || !nms.score_passes(c.score, nms.candidate_conf_for_class(c.class))
+            {
+                continue;
+            }
+            if kept != i {
+                image.cands[kept] = c;
+                for v in image.precisions.iter_mut().chain(&mut image.bin_precisions) {
+                    v[kept] = v[i];
+                }
+                for v in image.entropies.iter_mut().chain(&mut image.strides) {
+                    v[kept] = v[i];
+                }
+            }
+            kept += 1;
+        }
+        image.cands.truncate(kept);
+        for v in image.precisions.iter_mut().chain(&mut image.bin_precisions) {
+            v.truncate(kept);
+        }
+        for v in image.entropies.iter_mut().chain(&mut image.strides) {
+            v.truncate(kept);
+        }
     }
 }
 

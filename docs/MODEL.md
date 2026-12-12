@@ -1563,9 +1563,12 @@ logits change order after rounding. Dense GPU prediction
 and the WebGPU detector share the same score and box arithmetic. Without DFL statistics
 the result uses seven 32-bit words per slot and two header words per image. A level that
 overflows its slots or a device without the six storage bindings uses the dense path.
-Quality heads use the reference score calculation for non-default exponents, multi-label
-output, soft or matrix suppression on one-to-many heads, and cutoffs at or below
-the square root of the smallest positive normal float.
+Quality heads use the reference score calculation for inclusive cutoffs (which may
+equal exact validation scores), non-default exponents, multi-label output, soft or
+matrix suppression on one-to-many heads, and cutoffs at or below the square root of
+the smallest positive normal float. One-to-many output filters the compact records
+by class and per-class threshold before returning candidates, including their parallel
+DFL evidence. One-to-one heads apply those filters after top-k selection.
 
 Run `cargo bench -p folo-vision --bench candidates -- --iou-replay` to time a 256×256
 four-class predictor with seeded weights on a GPU.

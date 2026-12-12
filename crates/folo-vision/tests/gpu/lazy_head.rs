@@ -529,6 +529,75 @@ fn quality_decode_keeps_finite_soft_winners_and_tiny_fused_probabilities() {
     let dets = out.detections(&nms, alpha).unwrap();
     assert_eq!(dets[0].len(), 1);
     assert!(dets[0][0].score > 1e-20);
+
+    // An inclusive calibration cutoff can equal the exact validation score.
+    // For this logit the compact shader rounds two ULPs lower on some devices.
+    out.iou_raw = Some(on_dev(&Tensor::from_vec(vec![-0.1875f32; a], [1, 1, a]).unwrap(), dev));
+    let score = out.decode_images(alpha).unwrap()[0].1[0];
+    let inclusive = NmsConfig {
+        conf: 0.7,
+        per_class_conf: Some([(0, score)].into()),
+        conf_inclusive: true,
+        ..Default::default()
+    };
+    assert!(!HeadOutputV2::gpu_iou_candidates_apply(out.mode, &inclusive, alpha));
+    let dets = out.detections(&inclusive, alpha).unwrap();
+    assert_eq!(dets[0].len(), 1);
+    assert_eq!((dets[0][0].class, dets[0][0].score), (0, score));
+}
+
+#[test]
+fn quality_candidates_apply_class_filters_before_returning_parallel_statistics() {
+    let Some((dev, _, _guard)) = gpu_with_tc(false) else { return };
+    let _g = no_grad();
+    let m = v2_model(4, HeadMode::O2m, true, dev, DType::F32, 0.0);
+    m.set_forward_plans(true);
+    // The larger P3 level has 1,296 sites for 1,024 slots, forcing dense recovery.
+    for side in [128, 288] {
+        let x = rand_input([1, 3, side, side], 32, dev, DType::F32);
+        let nms = NmsConfig {
+            conf: 0.01,
+            fusion: BoxFusion::Sebf,
+            score: ScoreRule::DflRepulse,
+            ..Default::default()
+        };
+        let all = m.predict_candidates(&x, &nms).unwrap().pop().unwrap();
+        assert_eq!(all.cands.len(), 21 * (side / 32).pow(2));
+        let first = all.cands[0].class;
+        let other = all.cands.iter().find(|c| c.class != first).unwrap().class;
+        for filtered in [
+            NmsConfig { classes: Some(vec![other]), ..nms.clone() },
+            // Calibrated scoring intentionally caps pre-NMS thresholds at 0.10.
+            NmsConfig { per_class_conf: Some([(first, 1.0)].into()), score: ScoreRule::None, ..nms.clone() },
+        ] {
+            let out = m.predict_candidates(&x, &filtered).unwrap().pop().unwrap();
+            let indices: Vec<_> = all
+                .cands
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| {
+                    let allowed = filtered.classes.as_ref().is_none_or(|ids| ids.contains(&c.class));
+                    (allowed && c.score > filtered.candidate_conf_for_class(c.class)).then_some(i)
+                })
+                .collect();
+            assert!(!indices.is_empty() && indices.len() < all.cands.len());
+            assert_eq!(out.cands, indices.iter().map(|&i| all.cands[i]).collect::<Vec<_>>());
+            macro_rules! aligned {
+                ($field:ident) => {{
+                    let before = all.$field.as_ref().unwrap();
+                    assert_eq!(
+                        out.$field.as_ref().unwrap(),
+                        &indices.iter().map(|&i| before[i]).collect::<Vec<_>>()
+                    );
+                }};
+            }
+            aligned!(precisions);
+            if filtered.score == ScoreRule::DflRepulse {
+                aligned!(entropies);
+                aligned!(strides);
+            }
+        }
+    }
 }
 
 #[test]
@@ -548,8 +617,8 @@ fn small_iou_heads_replay_dense_scores_at_class_cutoffs() {
         for inclusive in [false, true, false] {
             nms.conf_inclusive = inclusive;
             let want = dense.detections(&nms, alpha).unwrap();
-            // A strict floor and an inclusive one use different shader parameters. Exercise
-            // eager, record and replay for each key, including the return to the strict one.
+            // Exercise both compact and validation-compatible dense replay, including
+            // the return to the original strict floor.
             let before = m.plan_replays();
             for _ in 0..3 {
                 assert_batch_det_bits_eq(&finish_v2(&m, &x, &nms), &want, "small IoU head");

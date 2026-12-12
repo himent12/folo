@@ -130,10 +130,12 @@ impl HeadOutputV2 {
     ///
     /// Soft and Matrix NMS skip non-finite classes before selecting an O2m winner. A
     /// GPU can also flush a tiny sigmoid/product before the square root lifts it
-    /// above a very small cutoff. Both cases require reference score selection.
+    /// above a very small cutoff. Inclusive thresholds can be the exact scores
+    /// returned by validation. Preserve reference arithmetic in all three cases.
     pub fn gpu_iou_candidates_apply(mode: HeadMode, nms: &NmsConfig, alpha: f32) -> bool {
         alpha == DEFAULT_IOU_FUSION_ALPHA
             && !nms.multi_label
+            && !nms.conf_inclusive
             && !(mode == HeadMode::O2m && nms.nms_kind.is_soft())
             && nms.candidate_conf_for(mode) > f32::MIN_POSITIVE.sqrt()
     }

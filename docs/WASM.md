@@ -491,7 +491,8 @@ and reuse it per image: loading parses and fuses the model and, on WebGPU, compi
   device anchors tensor per canvas shape) and awaits a compact
   async readback (`download_candidate_records_batch`: `~28 KiB` per image for the count plus up to
   `CANDIDATE_READBACK` = 1,024 7-word records, issuing a second readback only on overflow and falling back to dense `decoded_on_device()` when candidate
-  extraction is unavailable). Shader compile errors are
+  extraction is unavailable). Quality heads use the same [reference score cases](MODEL.md#95-candidate-first-evaluation)
+  as native prediction, including thresholds calibrated with inclusive validation scores. Shader compile errors are
   reported through the device's error sink at the next readback (natively they still come from an error scope at
   pipeline creation). The kernels are the native WGSL unchanged; Chrome's compiler (Tint) is stricter than Naga in
   places (it rejects `-3.4028235e38` as out of `f32` range, so `softmax` spells `-f32::MAX` by its bits).
