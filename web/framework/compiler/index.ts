@@ -6,7 +6,7 @@ import type { Plugin } from 'vite';
 import { scopeCss } from './css.ts';
 import { transformJsx } from './jsx.ts';
 
-export { scopeCss } from './css.ts';
+export { scopeCss, specificity } from './css.ts';
 export { transformJsx } from './jsx.ts';
 
 /** Prefix of every scope class (`fw-1x2y3z`). */

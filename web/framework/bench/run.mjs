@@ -20,7 +20,7 @@ const server = createServer((req, res) => {
 });
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const origin = `http://127.0.0.1:${server.address().port}`;
-const browser = await launchBrowser({ args: ['--js-flags=--expose-gc'] });
+const browser = await launchBrowser({ args: ['--js-flags=--expose-gc'], respectEnv: false });
 
 async function withPage(setup, fn) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });

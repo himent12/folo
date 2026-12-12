@@ -112,7 +112,9 @@ export function parseThemeFile(text: string): ThemeCheckResult {
 
 function parseThemeBytes(bytes: Uint8Array): ThemeCheckResult {
   const body = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? bytes.subarray(3) : bytes;
-  try { return parseThemeFile(utf8.decode(body)); } catch { return { ok: false, error: '(file): not UTF-8 text' }; }
+  let text: string;
+  try { text = utf8.decode(body); } catch { return { ok: false, error: '(file): not UTF-8 text' }; }
+  return parseThemeFile(text);
 }
 
 export async function readThemeFile(f: File): Promise<ParsedFile> {

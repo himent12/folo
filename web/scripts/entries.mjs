@@ -44,9 +44,9 @@ export function onlyFilter(/** @type {string[]} */ args) {
   return { only, picked: (/** @type {string} */ name) => !parts.length || parts.some((p) => name.includes(p)) };
 }
 
-/** Launches installed Chrome (channel "chrome"), falling back to Playwright's Chromium unless `FOLO_SHOOT_BROWSER=chrome`. @param {{ args?: string[], fallback?: boolean, logFallback?: boolean }} [opts] */
-export async function launchBrowser({ args = [], fallback = true, logFallback = false } = {}) {
-  const { chromium } = await import('playwright-core'), want = process.env.FOLO_SHOOT_BROWSER;
+/** Launches installed Chrome (channel "chrome"), falling back to Playwright's Chromium unless `FOLO_SHOOT_BROWSER=chrome`. @param {{ args?: string[], fallback?: boolean, logFallback?: boolean, respectEnv?: boolean }} [opts] */
+export async function launchBrowser({ args = [], fallback = true, logFallback = false, respectEnv = true } = {}) {
+  const { chromium } = await import('playwright-core'), want = respectEnv ? process.env.FOLO_SHOOT_BROWSER : undefined;
   if (!fallback) return chromium.launch({ channel: 'chrome', headless: true, args });
   if (want !== 'chromium') {
     try { return await chromium.launch({ channel: 'chrome', headless: true, args }); }

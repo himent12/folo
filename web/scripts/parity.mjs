@@ -37,8 +37,14 @@ export function decodePng(buf) {
     const filter = raw[y * (stride + 1)], src = y * (stride + 1) + 1, dst = y * stride, up = dst - stride;
     for (let x = 0; x < stride; x++) {
       const v = raw[src + x], a = x >= ch ? px[dst + x - ch] : 0, b = y > 0 ? px[up + x] : 0, c = x >= ch && y > 0 ? px[up + x - ch] : 0;
-      const pred = filter === 0 ? 0 : filter === 1 ? a : filter === 2 ? b : filter === 3 ? (a + b) >> 1 : filter === 4 ? (() => { const pp = a + b - c, pa = Math.abs(pp - a), pb = Math.abs(pp - b), pc = Math.abs(pp - c); return pa <= pb && pa <= pc ? a : pb <= pc ? b : c; })() : -1;
-      if (pred < 0) throw new Error(`PNG row filter ${filter}`);
+      let pred = 0;
+      if (filter === 1) pred = a;
+      else if (filter === 2) pred = b;
+      else if (filter === 3) pred = (a + b) >> 1;
+      else if (filter === 4) {
+        const pp = a + b - c, pa = Math.abs(pp - a), pb = Math.abs(pp - b), pc = Math.abs(pp - c);
+        pred = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      } else if (filter !== 0) throw new Error(`PNG row filter ${filter}`);
       px[dst + x] = (v + pred) & 0xff;
     }
   }
@@ -46,9 +52,9 @@ export function decodePng(buf) {
   if (type === 3 && !palette) throw new Error('PNG palette missing');
   const data = new Uint8Array(width * height * 4);
   for (let i = 0, j = 0; i < px.length; i += ch, j += 4) {
-    if (type === 2) data.set([px[i], px[i + 1], px[i + 2], 255], j);
-    else if (type === 0 || type === 4) data.set([px[i], px[i], px[i], type === 4 ? px[i + 1] : 255], j);
-    else { const k = px[i], p = /** @type {Buffer} */ (palette); data.set([p[k * 3], p[k * 3 + 1], p[k * 3 + 2], trns && k < trns.length ? trns[k] : 255], j); }
+    if (type === 2) { data[j] = px[i]; data[j + 1] = px[i + 1]; data[j + 2] = px[i + 2]; data[j + 3] = 255; }
+    else if (type === 0 || type === 4) { const g = px[i]; data[j] = g; data[j + 1] = g; data[j + 2] = g; data[j + 3] = type === 4 ? px[i + 1] : 255; }
+    else { const k = px[i], p = /** @type {Buffer} */ (palette); data[j] = p[k * 3]; data[j + 1] = p[k * 3 + 1]; data[j + 2] = p[k * 3 + 2]; data[j + 3] = trns && k < trns.length ? trns[k] : 255; }
   }
   return { width, height, data };
 }

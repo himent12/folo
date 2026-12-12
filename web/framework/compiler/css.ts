@@ -5,11 +5,14 @@ import selectorParser from 'postcss-selector-parser';
 type SNode = selectorParser.Node;
 type Selector = selectorParser.Selector;
 type Pseudo = selectorParser.Pseudo;
+type Spec = [number, number, number];
 interface Rel { comb: selectorParser.Combinator | null; nodes: SNode[]; global: boolean; globalLike: boolean; scoped: boolean }
 interface RuleInfo { parent: RuleInfo | null; complexes: { sel: Selector; rels: Rel[] }[]; globalBlock: boolean; hasLocal: boolean; root: selectorParser.Root }
 
 const VIEW_TRANSITION = new Set(['view-transition', 'view-transition-group', 'view-transition-old', 'view-transition-new', 'view-transition-image-pair']);
 const SCOPED_PSEUDOS = new Set(['is', 'where', 'has', 'not']);
+const SPEC_PSEUDOS = new Set(['is', 'not', 'has', 'matches', 'any', 'nth-child', 'nth-last-child']);
+const LEGACY_ELEMENTS = new Set(['before', 'after', 'first-line', 'first-letter']);
 const PREFIX = /^-(?:webkit|moz|o|ms)-/;
 
 const isPseudo = (n: SNode): n is Pseudo => n.type === 'pseudo';
@@ -222,4 +225,32 @@ export function scopeCss(css: string, hash: string): string {
   const root = postcss.parse(css);
   new Scoper(hash).run(root);
   return root.toString();
+}
+
+/** Specificity [a, b, c] of one complex selector, per Selectors 4. */
+export function specificity(selector: string): Spec {
+  const of = (sel: Selector): Spec => {
+    let a = 0, b = 0, c = 0;
+    for (const n of sel.nodes) {
+      if (n.type === 'id') a++;
+      else if (n.type === 'class' || n.type === 'attribute') b++;
+      else if (n.type === 'tag') c++;
+      else if (n.type === 'pseudo') {
+        const name = pname(n);
+        if (isElement(n) || LEGACY_ELEMENTS.has(name)) c++;
+        else if (name === 'where') continue;
+        else if (SPEC_PSEUDOS.has(name) && hasArgs(n)) {
+          let best: Spec = [0, 0, 0];
+          if (name.startsWith('nth')) b++;
+          else for (const s of n.nodes as Selector[]) {
+            const sp = of(s);
+            if ((sp[0] - best[0] || sp[1] - best[1] || sp[2] - best[2]) > 0) best = sp;
+          }
+          a += best[0]; b += best[1]; c += best[2];
+        } else b++;
+      }
+    }
+    return [a, b, c];
+  };
+  return of(parseSelector(selector).nodes[0]!);
 }

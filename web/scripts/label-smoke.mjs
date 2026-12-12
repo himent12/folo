@@ -6,7 +6,7 @@ import { launchBrowser, opt, positionalArgs, rootFrom, serveVite, watchPage } fr
 
 const root = rootFrom(import.meta.url), api = process.env.FOLO_API ?? 'http://127.0.0.1:7878', args = process.argv.slice(2);
 const out = resolve(root, positionalArgs(args, ['--agent', '--classes', '--images', '--count'])[0] ?? 'shots/label-live');
-const agent = opt(args, '--agent') ?? 'claude', agentName = ({ claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' })[agent];
+const agent = opt(args, '--agent') ?? 'claude', agentName = new Map([['claude', 'Claude Code'], ['codex', 'Codex'], ['antigravity', 'Antigravity']]).get(agent);
 const classes = (opt(args, '--classes') ?? 'person,car').split(','), folder = opt(args, '--images'), count = Number(opt(args, '--count') ?? 6);
 if (!folder || !agentName) throw new Error('usage: npm run label-smoke -- <out dir> --images <folder> [--agent claude|codex|antigravity] [--classes a,b] [--count 6]');
 const files = readdirSync(folder).filter((f) => /\.(jpe?g|png|bmp|webp)$/i.test(f)).slice(0, count).map((f) => join(folder, f));

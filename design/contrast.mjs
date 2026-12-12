@@ -168,7 +168,9 @@ export function parseThemeText(text) {
 }
 export function parseThemeBytes(bytes) {
   const body = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? bytes.subarray(3) : bytes;
-  try { return parseThemeText(utf8.decode(body)); } catch { return { error: '(file): not UTF-8 text' }; }
+  let text;
+  try { text = utf8.decode(body); } catch { return { error: '(file): not UTF-8 text' }; }
+  return parseThemeText(text);
 }
 export function readAtMost(fd, max) {
   const buf = Buffer.alloc(max);

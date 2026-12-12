@@ -85,8 +85,9 @@ describe('lint-spacing', () => {
   it('checks spacing grid, media tier boundaries, and 12 px text floor', () => {
     for (const ok of ['a { padding: 8px 12px; }', 'a {\n  /* padding: 3px;\n     margin: 5px; */\n  gap: 8px;\n}', 'a { top: calc(var(--x) - 3px); }', 'a { margin: 7px; /* grid-ok */ }', 'a { font-size: var(--type-sm-size); }', 'a { font-size: 0.7em; }', 'a { font-size: 9px; /* grid-ok */ }', 'a { font: inherit; }'])
       expect(lintCss(ok), ok).toEqual([]);
-    expect([lintCss('a { padding: 3px; }').length, lintCss('a {\n  padding:\n    3px;\n}')[0], lintCss('a { font-size: 15px; }')[0], lintCss('a { font: 10px Geist; }')[0]]).toEqual([
-      1, expect.stringContaining('line 2'), expect.stringContaining('--type-*-size'), expect.stringContaining('--type-*-size'),
+    const multi = lintCss('a {\n  padding:\n    3px;\n}');
+    expect([lintCss('a { padding: 3px; }').length, multi.length, multi[0], lintCss('a { font-size: 15px; }')[0], lintCss('a { font: 10px Geist; }')[0]]).toEqual([
+      1, 1, expect.stringContaining('line 2'), expect.stringContaining('--type-*-size'), expect.stringContaining('--type-*-size'),
     ]);
 
     for (const q of ['(max-width: 767px)', '(min-width: 768px)', '(max-width: 1023px)', '(min-width: 1024px)', '(max-width: 1279px)', '(min-width: 1280px)', '(min-width: 768px) and (max-width: 1023px)'])
