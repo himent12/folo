@@ -20,13 +20,12 @@ use super::{FoloApp, PLAY_CONF_FLOOR, act};
 
 impl FoloApp {
     fn pred_is_fresh(&self, is_b: bool) -> bool {
-        let (pending, ready, model_id, meta, e2e) = if is_b {
+        let (pending, ready, model_id, meta) = if is_b {
             (
                 self.play_compare.pred_b_pending,
                 self.play_compare.pred_b.ready().is_some(),
                 self.play_compare.model_b.as_deref(),
                 self.play_compare.pred_b_meta.as_ref(),
-                self.play_b_e2e(),
             )
         } else {
             (
@@ -34,7 +33,6 @@ impl FoloApp {
                 self.play_pred.ready().is_some(),
                 self.play_model.as_deref(),
                 self.play_compare.pred_a_meta.as_ref(),
-                self.play_a_e2e(),
             )
         };
         let Some(id) = model_id.filter(|_| !pending && ready) else { return false };
@@ -49,6 +47,7 @@ impl FoloApp {
         } else {
             &self.play_thresholds.per_class
         };
+        let e2e = if is_b { self.play_b_e2e() } else { self.play_a_e2e() };
         meta.matches_current(
             self.play_image_gen,
             id,

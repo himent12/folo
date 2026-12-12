@@ -86,7 +86,13 @@ impl FoloApp {
             cx,
             |this, paths, req, window, cx| {
                 if let Some(dir) = paths.into_iter().next() {
-                    this.open_play_paths(vec![dir], req, window, cx);
+                    this.scan_and_apply_batch(
+                        req,
+                        "No supported images in that folder",
+                        move || scan_image_folder(&dir),
+                        window,
+                        cx,
+                    );
                 }
             },
         );
@@ -100,6 +106,9 @@ impl FoloApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if req.ticket != self.play_open_seq {
+            return;
+        }
         self.play_batch.load_gen += 1;
         let load_gen = self.play_batch.load_gen;
         self.spawn_bg_window(window, cx, scan, move |this, scanned, window, cx| {
