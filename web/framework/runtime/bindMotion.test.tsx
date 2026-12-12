@@ -65,21 +65,41 @@ describe('bind:, ref, use:, props & window listeners', () => {
     flush(); p.set('b'); flush(); showAct.set(false); flush();
     expect(log).toEqual(['init a true', 'update b', 'destroy']);
 
-    const updates: unknown[] = [], count = signal(0);
+    const updates: unknown[] = [], count = signal(0), listLog: string[] = [];
     env.root(() => use(document.createElement('div'), (_n, init: string | null) => (expect(init).toBeNull(), { update: (v: string | null) => void updates.push(v) }), () => (count.get() >= 2 ? 'capped' : null)));
     flush(); count.set(1); flush(); count.set(2); flush(); expect(updates).toEqual(['capped']);
+    const actA: Action<HTMLElement, string> = (_n, v) => (listLog.push(`A:${v}`), { destroy: () => listLog.push('A:end') });
+    const actB: Action<HTMLElement, undefined> = () => (listLog.push('B'), { destroy: () => listLog.push('B:end') });
+    const u1 = env.mount(() => <div use={[actA, 'x']} />), u2 = env.mount(() => <div use={[[actA, 'y'], actB]} />);
+    flush(); u1.unmount(); u2.unmount();
+    expect(listLog).toEqual(['A:x', 'A:y', 'B', 'A:end', 'A:end', 'B:end']);
 
     const winFn = vi.fn(), w = env.mount(() => (onWindow('keydown', winFn), null));
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' })); w.unmount();
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' })); expect(winFn).toHaveBeenCalledOnce();
 
     let notify: ResizeObserverCallback | undefined;
-    vi.stubGlobal('ResizeObserver', class { constructor(cb: ResizeObserverCallback) { notify ??= cb; } observe() {} unobserve() {} disconnect() {} });
+    const observed = new Set<Element>();
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(cb: ResizeObserverCallback) { notify ??= cb; }
+      observe(el: Element) { observed.add(el); }
+      unobserve(el: Element) { observed.delete(el); }
+      disconnect() { observed.clear(); }
+    });
     env.defer(() => vi.unstubAllGlobals());
     const width = signal(0), ro = env.mount(() => <div class="sz" bind:clientWidth={width} />); flush();
-    const el = ro.container.querySelector('.sz')!; Object.defineProperty(el, 'clientWidth', { value: 321 });
+    const el = ro.container.querySelector('.sz')!; Object.defineProperty(el, 'clientWidth', { configurable: true, value: 321 });
+    notify!([{ target: el } as ResizeObserverEntry], {} as ResizeObserver);
+    expect([width.get(), observed.has(el)]).toEqual([321, true]);
+    ro.unmount();
+    expect(observed.has(el)).toBe(false);
+    Object.defineProperty(el, 'clientWidth', { configurable: true, value: 999 });
     notify!([{ target: el } as ResizeObserverEntry], {} as ResizeObserver);
     expect(width.get()).toBe(321);
+    const width2 = signal(0), ro2 = env.mount(() => <div class="sz2" bind:clientWidth={width2} />); flush();
+    const el2 = ro2.container.querySelector('.sz2')!; Object.defineProperty(el2, 'clientWidth', { value: 222 });
+    notify!([{ target: el2 } as ResizeObserverEntry], {} as ResizeObserver);
+    expect(width2.get()).toBe(222);
   });
 });
 
@@ -124,7 +144,15 @@ describe('transitions', () => {
     const sR = mountShow(elReuse, 2, { duration: 120, css: (x) => `opacity: ${x}` }, true);
     sR.show.set(false); flush(); await Promise.resolve(); animsR[0]!.onfinish!();
     expect(elReuse.inert).toBe(true);
-    sR.unmount(); expect([animsR[1]!.cancel.mock.calls.length, elReuse.inert]).toEqual([1, false]);
+    const otherRoot = document.createElement('div');
+    sR.unmount(); otherRoot.appendChild(elReuse); animsR[1]!.onfinish!();
+    expect([animsR[1]!.cancel.mock.calls.length, elReuse.inert, elReuse.parentNode === otherRoot]).toEqual([1, false, true]);
+
+    const elPre = document.createElement('div'), animsPre = env.stubAnimate(elPre), preEnd = vi.fn();
+    elPre.addEventListener('introend', preEnd);
+    const sPre = mountShow(elPre, 1, { duration: 40, css: (x) => `opacity: ${x}` });
+    sPre.show.set(true); flush(); sPre.unmount(); await Promise.resolve();
+    expect([animsPre.length, preEnd.mock.calls.length]).toEqual([0, 0]);
 
     const elH = document.createElement('div'), animsH = env.stubAnimate(elH);
     const sH = mountShow(elH, 3, { duration: 100, css: (x) => `opacity: ${x}` });

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { BrowserWorldEngine, WorldBrowserEngine, type FoloWorldHandle, type WorldInfo, type WorldWasmModule } from './worldBrowser';
+import { BrowserWorldEngine, hasBrowserWorld, WorldBrowserEngine, type FoloWorldHandle, type WorldInfo, type WorldWasmModule } from './worldBrowser';
 
 const deferred = <T>() => { let resolve!: (v: T) => void, reject!: (e: unknown) => void; return { promise: new Promise<T>((res, rej) => { resolve = res; reject = rej; }), resolve, reject }; };
 const makeInfo = (arch = 'folo-world-n', overrides: Partial<WorldInfo> = {}): WorldInfo => ({
@@ -52,6 +52,21 @@ describe('BrowserWorldEngine lifecycle, rollout safety, and latent VAE loading',
 
   it('defers handle.free() during active rollout and restores/drops snapshots on rollout errors', async () => {
     const calls: string[] = [], gate = deferred<void>();
+    expect([
+      await hasBrowserWorld(async () => ({ default: vi.fn(async () => {}), FoloWorld: { load: vi.fn() } })),
+      await hasBrowserWorld(async () => ({ default: vi.fn(async () => {}) } as unknown as WorldWasmModule)),
+    ]).toEqual([true, false]);
+
+    const okCalls: string[] = [], hOk = makeHandle('OK', okCalls);
+    const eOk = new BrowserWorldEngine(async () => ({ default: vi.fn(async () => {}), FoloWorld: { load: vi.fn(async () => hOk) } }));
+    await eOk.load({ modelId: 'wm_ok', download: async () => new ArrayBuffer(8), backend: 'cpu' });
+    expect(eOk.resetEnv('arena', 7)).toHaveLength(64);
+    await eOk.step(1); await eOk.step(2);
+    const res = await eOk.rollout([[1, 1], [2, 2]]);
+    expect([res.branches.length, res.branches.map((b) => b.frames.length)]).toEqual([2, [2, 2]]);
+    expect((await eOk.step(0)).step).toBe(3);
+    expect([okCalls.includes('OK:resetEnv:arena:7'), okCalls.includes('OK:restore:1@2'), okCalls.includes('OK:drop:1')]).toEqual([true, true, true]);
+
     const hR = makeHandle('R', calls, async (_a, s) => (await gate.promise, { step: s, width: 4, height: 4, rgba: new Uint8Array(64), reward: 0.25, done: false, latencyMs: 4, realRgba: null, realReward: null, realDone: null }));
     const e1 = new BrowserWorldEngine(async () => ({ default: vi.fn(async () => {}), FoloWorld: { load: vi.fn(async () => hR) } }));
     await e1.load({ modelId: 'wm_r', download: async () => new ArrayBuffer(8), backend: 'cpu' });
@@ -59,7 +74,8 @@ describe('BrowserWorldEngine lifecycle, rollout safety, and latent VAE loading',
     await expect(e1.step(2)).rejects.toThrow(/already in progress/i);
     e1.dispose(); expect([e1.active, calls.includes('R:free')]).toEqual([null, false]);
     gate.resolve(); await expect(rp).rejects.toMatchObject({ name: 'AbortError' });
-    expect(calls.indexOf('R:drop:1')).toBeLessThan(calls.indexOf('R:free'));
+    const dropIdx = calls.indexOf('R:drop:1'), freeIdx = calls.indexOf('R:free');
+    expect([dropIdx >= 0, freeIdx >= 0, dropIdx < freeIdx]).toEqual([true, true, true]);
 
     const c2: string[] = []; let count = 0;
     const hE = makeHandle('E', c2, async (_a, s) => { if (++count === 2) throw new Error('step failed'); return { step: s, width: 4, height: 4, rgba: new Uint8Array(64), reward: 0.1, done: false, latencyMs: 3, realRgba: null, realReward: null, realDone: null }; });

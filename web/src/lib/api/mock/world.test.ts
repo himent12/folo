@@ -42,6 +42,11 @@ describe('MockApi world models', () => {
     });
     expect(sota.config).toMatchObject({ width: 128, height: 72, memory_channels: 32, bptt_steps: 4, vae_id: 'vae_arena_f8' });
     expect(sota.cloud?.offer.id).toBe(offer.id);
+    const blankDev = await api.createWorldRun({
+      dataset_id: 'wds_arena', name: 'blank-dev', arch: 'folo-world-n', epochs: 1, device: '',
+      compute: { connection_id: conn!.id, offer_id: offer.id, max_hours: 2 },
+    });
+    expect(blankDev.cloud?.offer.id).toBe(offer.id);
 
     const models = await api.worldModels();
     const report = await api.evalWorldModel(models[0]!.id, { solver: 'heun', denoise_steps: 4, rollout_horizon: 16 });

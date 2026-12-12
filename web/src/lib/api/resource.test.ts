@@ -143,6 +143,16 @@ describe('shareApi, pollTogether, and reuse', () => {
     one.abort(); await expect(p1).rejects.toThrow('aborted');
     await tick(10); await expect(p2).resolves.toBeTruthy();
 
+    // #309: when the final caller aborts, a new reader in the same turn starts a fresh request.
+    const prevCalls = calls.length, solo = new AbortController();
+    const pSolo = together(() => s.runs(solo.signal)).value;
+    solo.abort();
+    const pFresh = together(() => s.runs()).value;
+    await expect(pSolo).rejects.toThrow('aborted');
+    await tick(10);
+    await expect(pFresh).resolves.toBeTruthy();
+    expect(calls.length).toBe(prevCalls + 2);
+
     const c2 = counting(); hub.api = c2.api;
     let raRes!: Resource<Run[]>, rbRes!: Resource<Run[]>;
     const stop = root(() => { raRes = new Resource((sig) => hub.api.runs(sig), { poll: 100 }); rbRes = new Resource((sig) => hub.api.runs(sig), { poll: 100 }); });

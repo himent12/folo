@@ -582,7 +582,7 @@ export class MockApi extends MockServer implements Api {
       const now = Date.now();
       let cloud: RunCloud | null = null;
       if (body.compute && this.state.cloudOn) {
-        const { conn, offer, hours } = this.#cloudTarget(body.compute, body.device ?? 'auto', true, 'world run');
+        const { conn, offer, hours } = this.#cloudTarget(body.compute, body.device?.trim() || 'auto', true, 'world run');
         const provisions = PROVIDERS.find((x) => x.id === conn.provider)?.provisions ?? false;
         cloud = {
           connection_id: conn.id, provider: conn.provider, offer: structuredClone(offer),

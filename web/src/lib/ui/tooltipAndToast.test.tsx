@@ -116,7 +116,17 @@ describe('toast & Toaster', () => {
     anims.at(-1)!.onfinish!(); anims.at(-1)!.onfinish!();
     await vi.waitFor(() => expect(row.isConnected).toBe(false));
     const sec = document.querySelector<HTMLElement>('.toaster')!;
-    firePointer(sec, 'pointerenter', { bubbles: false }); firePointer(sec, 'pointerleave', { bubbles: false });
+    vi.useFakeTimers();
+    const hoverInfo = toast.info('Hover');
+    vi.advanceTimersByTime(TOAST_MS.note - 500);
+    firePointer(sec, 'pointerenter', { bubbles: false });
+    vi.advanceTimersByTime(TOAST_MS.error + 5000);
+    expect(toast.items.some((t) => t.id === hoverInfo)).toBe(true);
+    firePointer(sec, 'pointerleave', { bubbles: false });
+    vi.advanceTimersByTime(2000);
+    expect(toast.items.some((t) => t.id === hoverInfo)).toBe(true);
+    vi.advanceTimersByTime(600);
+    expect(toast.items.some((t) => t.id === hoverInfo)).toBe(false);
     unmount(); expect(toastH()).toBe('');
   });
 });

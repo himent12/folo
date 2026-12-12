@@ -58,9 +58,16 @@ describe('HttpApi endpoints, validation, ArchHydrator & upload chunking', () => 
     await api.cloudProviders(); await api.cloudOffers('cc 1', undefined, true); await api.connectCloud({ provider: 'runpod', values: { api_key: 'k' } }); await api.disconnectCloud('cc_1');
     expect(calls.map((c) => `${c.init.method ?? 'GET'} ${c.url}`)).toEqual(['GET /api/cloud/providers', 'GET /api/cloud/connections/cc%201/offers?refresh=true', 'POST /api/cloud/connections', 'DELETE /api/cloud/connections/cc_1']);
 
-    // ArchHydrator falls back to /cli on 503 and retries /models/{id} on next read.
-    let attempt = 0;
+    // ArchHydrator falls back to /cli on 503 (hydrating folo2-n) and retries /models/{id} on next read when /cli stays folo-n.
     const baseModel = { id: 'm_1', name: 'demo', arch: 'folo-n', run_id: 'r_1' };
+    stubFetchCalls((url) => {
+      if (url === '/api/models') return jsonRes({ models: [baseModel] });
+      if (url === '/api/models/m_1') return jsonRes({ error: { code: 'http_503', message: 'busy' } }, 503);
+      if (url === '/api/runs/r_1/cli') return jsonRes({ argv: ['folo', 'train', '--model', 'folo2-n'] });
+      throw new Error(url);
+    });
+    expect((await new HttpApi('').models())[0]!.arch).toBe('folo2-n');
+    let attempt = 0;
     stubFetchCalls((url) => {
       if (url === '/api/models') return jsonRes({ models: [baseModel] });
       if (url === '/api/models/m_1') return ++attempt === 1 ? jsonRes({ error: { code: 'http_503', message: 'busy' } }, 503) : Response.json(baseModel, { headers: { 'x-folo-arch': 'folo2-n' } });
@@ -83,14 +90,19 @@ describe('HttpApi endpoints, validation, ArchHydrator & upload chunking', () => 
       .toEqual({ added: [{ id: '1' }, { id: '2' }], skipped: [{ file: 'x.txt', reason: 'bad' }], job: job(2) });
 
     const files = Array.from({ length: 60 }, (_, i) => new File(['x'], `${i}.jpg`, { type: 'image/jpeg' }));
-    let n = 0;
+    let n = 0; const prog: string[] = [];
     vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
       if (++n === 2) return jsonRes({ error: { code: 'payload_too_large', message: 'too large' } }, 413);
       return jsonRes({ added: (init.body as FormData).getAll('image').map((f, i) => ({ id: `${i}`, file: (f as File).name })), skipped: [], job: { id: 'lb_1', counts: { images: 50 } } }, 201);
     });
-    const err = await new HttpApi('').addLabelImages('lb_1', files).catch((x: unknown) => x);
+    const err = await new HttpApi('').addLabelImages('lb_1', files, (p) => prog.push(`${p.sent}/${p.total}`)).catch((x: unknown) => x);
     expect(err).toBeInstanceOf(UploadIncomplete);
-    expect([(err as UploadIncomplete).added.added.length, (err as UploadIncomplete).unsent]).toEqual([50, 10]);
+    expect([(err as UploadIncomplete).added.added.length, (err as UploadIncomplete).unsent, prog]).toEqual([50, 10, ['50/60']]);
+
+    vi.stubGlobal('fetch', async () => jsonRes({ error: { code: 'payload_too_large', message: 'first' } }, 413));
+    const firstErr = await new HttpApi('').addLabelImages('lb_1', files.slice(0, 2)).catch((x: unknown) => x);
+    expect(firstErr).toBeInstanceOf(ApiError);
+    expect(firstErr).not.toBeInstanceOf(UploadIncomplete);
   });
 });
 
@@ -146,10 +158,24 @@ describe('SSE parser & openEventStream', () => {
     Conn.all[base + 1]!.fail(); await settle(); await tick(200);
     Conn.all[base + 2]!.open(); await settle();
     expect([states, reconnect.mock.calls.length]).toEqual([['reconnecting', 'reconnecting', 'open'], 1]);
-    await tick(STREAM_SILENCE_MS); await settle(); expect(Conn.all[base + 2]!.aborted).toBe(true);
+    // Keep-alive comments keep a quiet stream alive; full silence drops it; unanswered headers time out too.
+    await tick(STREAM_SILENCE_MS - 1_000); Conn.all[base + 2]!.bytes(': keep-alive\n\n'); await settle();
+    await tick(STREAM_SILENCE_MS - 1_000); expect(Conn.all[base + 2]!.aborted).toBe(false);
+    await tick(1_000); await settle(); expect(Conn.all[base + 2]!.aborted).toBe(true);
     closeR();
 
-    // Wakes immediately on watch.onRecover and reports reachability.
+    const bh = Conn.all.length;
+    const closeH = openStream<RunEventMap>('/hung', RUN_EVENTS, {}, { delay: () => 15_000 });
+    await tick(STREAM_SILENCE_MS); await settle(); expect(Conn.all[bh]!.aborted).toBe(true);
+    closeH();
+
+    // Wakes immediately on watch.onRecover, browser online/visibilitychange, and removes listeners on close().
+    const listeners = new Map<string, Set<() => void>>();
+    const addL = (k: string, fn: () => void) => { if (!listeners.has(k)) listeners.set(k, new Set()); listeners.get(k)!.add(fn); };
+    const delL = (k: string, fn: () => void) => listeners.get(k)?.delete(fn);
+    let visibility: DocumentVisibilityState = 'hidden';
+    vi.stubGlobal('window', { addEventListener: (ev: string, fn: () => void) => addL(`w:${ev}`, fn), removeEventListener: (ev: string, fn: () => void) => delL(`w:${ev}`, fn) });
+    vi.stubGlobal('document', { get visibilityState() { return visibility; }, addEventListener: (ev: string, fn: () => void) => addL(`d:${ev}`, fn), removeEventListener: (ev: string, fn: () => void) => delL(`d:${ev}`, fn) });
     const subs = new Set<() => void>(), ok = vi.fn(), failed = vi.fn(), rec2 = vi.fn();
     const b2 = Conn.all.length;
     const closeW = openStream<RunEventMap>('/r', RUN_EVENTS, { reconnect: rec2 }, { delay: () => 15_000 }, STREAM_SILENCE_MS, { reach: { ok, failed }, onRecover: (fn) => (subs.add(fn), () => void subs.delete(fn)) });
@@ -157,7 +183,15 @@ describe('SSE parser & openEventStream', () => {
     for (const fn of subs) fn(); await settle();
     Conn.all[b2 + 1]!.open(); await settle();
     expect([rec2.mock.calls.length, ok.mock.calls.length]).toEqual([1, 1]);
-    closeW(); expect(subs.size).toBe(0);
+    Conn.all[b2 + 1]!.end(); await settle();
+    for (const fn of listeners.get('w:online') ?? []) fn(); await settle();
+    expect(Conn.all.length).toBe(b2 + 3);
+    Conn.all[b2 + 2]!.open(); await settle();
+    vi.setSystemTime(Date.now() + STREAM_SILENCE_MS + 1_000);
+    visibility = 'visible';
+    for (const fn of listeners.get('d:visibilitychange') ?? []) fn(); await settle();
+    expect(Conn.all[b2 + 2]!.aborted).toBe(true);
+    closeW(); expect([subs.size, listeners.get('w:online')?.size ?? 0, listeners.get('d:visibilitychange')?.size ?? 0]).toEqual([0, 0, 0]);
   });
 });
 

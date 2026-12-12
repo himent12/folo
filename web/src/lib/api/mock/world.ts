@@ -131,8 +131,8 @@ export class MockWorld {
     const liveCfg = mkCfg({ name: 'arena-world-n-live', dataset_id: 'wds_arena', arch: 'folo-world-n', memory_channels: 16, bptt_steps: 2 });
     const driveCfg = mkCfg({ name: 'drive-world-n', dataset_id: 'wds_drive', arch: 'folo-world-n', imgsz: 128, width: 128, height: 72, rollout_horizon: 8, solver: 'heun', seed: 19 });
     const mkRun = (id: string, config: WorldTrainConfig, datasetName: string, env: string, createdAt: number, epochMs: number, stepsPerEpoch: number, modelId: string, ep: number, doneAt?: number): MockWorldRun => ({
-      id, name: config.name, config, datasetName, env, createdAt, startedAt: doneAt ? createdAt : createdAt + MIN, epochMs, stepsPerEpoch, modelId, device: GPU_DEV,
-      ...(doneAt ? { terminal: { status: 'completed', atEpoch: ep, at: doneAt }, modelPublished: true } : {}),
+      id, name: config.name, config, datasetName, env, createdAt, startedAt: doneAt !== undefined ? createdAt : createdAt + MIN, epochMs, stepsPerEpoch, modelId, device: GPU_DEV,
+      ...(doneAt !== undefined ? { terminal: { status: 'completed', atEpoch: ep, at: doneAt }, modelPublished: true } : {}),
       liveSeedEpoch: ep, lastEmittedStep: ep * stepsPerEpoch, lastEmittedEpoch: ep,
     });
     this.#runs = [

@@ -107,6 +107,28 @@ describe('hub.offline, first connect, and hub.refused with a live server', () =>
     up = true; await tick(PROBE_DELAYS[0]!); flush(); await tick();
     expect([hub.offline, r.error, r.data, lists, said()]).toEqual([false, undefined, [], 1, ['Connected', '']]);
 
+    // Never self-aborts a healthy probe before its body is read, and stays online on HTTP 500/HTML replies.
+    let probeAborted = false;
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/api/health')) {
+        const res = new Response(JSON.stringify({ ok: true, version: '0.1.0' }), { status: 200, headers: { 'content-type': 'application/json' } });
+        vi.spyOn(res, 'text').mockImplementation(async () => { await Promise.resolve(); probeAborted = Boolean(init?.signal?.aborted); return JSON.stringify({ ok: true, version: '0.1.0' }); });
+        return res;
+      }
+      return new Response('<html>500</html>', { status: 500, headers: { 'content-type': 'text/html' } });
+    });
+    await expect(hub.api.datasets()).rejects.toMatchObject({ status: 500 });
+    await tick(); expect([hub.offline, probeAborted]).toEqual([false, false]);
+
+    // Weights body reset drops offline, and HEAD recovers.
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (!up) throw new TypeError('Failed to fetch');
+      if (url.endsWith('/api/health')) return healthy();
+      if (url.includes('/weights') && init?.method === 'HEAD') return new Response(null, { status: 200, headers: { etag: '"v1"' } });
+      const res = new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+      if (breakBody) { up = false; vi.spyOn(res, 'arrayBuffer').mockRejectedValue(new TypeError('network reset')); }
+      return res;
+    });
     breakBody = true;
     await expect(hub.api.modelWeights('m1')).rejects.toMatchObject({ status: 0, code: 'network' });
     await tick(); expect(hub.offline).toBe(true);
@@ -126,6 +148,14 @@ describe('hub.offline, first connect, and hub.refused with a live server', () =>
     expect([hub.mode, hub.offline, label()]).toEqual(['connecting', true, 'Server offline']);
     await tick(4000); expect([hub.mode, hub.offline, label()]).toEqual(['live', false, 'Connected']);
     unmount();
+
+    health = 0;
+    vi.stubGlobal('fetch', (url: string, init?: RequestInit) =>
+      init?.method === 'HEAD' ? Promise.resolve(new Response(null, { status: 200 })) : ++health === 1 ? Promise.resolve(new Response('', { status: 500 })) : Promise.resolve(healthy()),
+    );
+    await hub.connect();
+    await tick(PROBE_DELAYS[0]!);
+    expect([hub.mode, hub.offline, health]).toEqual(['live', false, 2]);
 
     health = 0;
     vi.stubGlobal('fetch', (url: string, init?: RequestInit) =>

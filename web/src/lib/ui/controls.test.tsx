@@ -87,10 +87,15 @@ describe('Segmented, Tabs, rememberFocus, motion, and balancedGrid', () => {
   });
 
   it('restores lost focus with fallback, respects prefers-reduced-motion, and computes balanced grid columns', () => {
-    const opener = hostEl('button'), inside = hostEl('button'), fallback = hostEl('button');
+    const opener = hostEl('button'), inside = hostEl('button'), fallback = hostEl('button'), elsewhere = hostEl('button');
     opener.focus(); const r1 = rememberFocus(); inside.focus(); inside.remove(); r1();
     expect(document.activeElement).toBe(opener);
-    opener.disabled = true; const op2 = hostEl('button'), inn2 = hostEl('button');
+    opener.focus(); const rKeep = rememberFocus(); elsewhere.focus(); rKeep();
+    expect(document.activeElement).toBe(elsewhere);
+    const innDis = hostEl('button');
+    opener.focus(); const rDis = rememberFocus(() => fallback); innDis.focus(); opener.disabled = true; innDis.remove(); rDis();
+    expect(document.activeElement).toBe(fallback);
+    const op2 = hostEl('button'), inn2 = hostEl('button');
     op2.focus(); const r2 = rememberFocus(() => fallback); inn2.focus(); op2.remove(); inn2.remove(); r2();
     expect(document.activeElement).toBe(fallback);
 
