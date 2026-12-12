@@ -141,7 +141,7 @@ pub fn tiny_cfg(size: u32, ctx_len: usize, num_actions: usize) -> WorldModelConf
 }
 
 pub fn tiny_vae(downsample: usize, latent_ch: usize, seed: u64) -> WorldVae {
-    let cfg = WorldVaeConfig::new(downsample, latent_ch).with_base_channels(8).with_groups(4);
+    let cfg = WorldVaeConfig::new(latent_ch, downsample).with_base_channels(8).with_groups(4);
     WorldVae::new(cfg, &mut Rng::seed(seed)).unwrap()
 }
 

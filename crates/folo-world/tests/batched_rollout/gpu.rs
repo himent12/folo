@@ -211,13 +211,16 @@ fn gpu_batched_latent_autocast_shared_slot_and_schema_flip() {
         let r2 = planned.plan_replays();
         for i in 0..3u32 {
             let a = [Action::Discrete(i % 4)];
-            assert_close(
-                planned.step_batch(&a).unwrap().frames.as_ref().unwrap(),
-                eager.step_batch(&a).unwrap().frames.as_ref().unwrap(),
-                tol,
-                tol,
-                "b1 ind",
-            );
+            let (sp, se) = (planned.step_batch(&a).unwrap(), eager.step_batch(&a).unwrap());
+            assert_close(sp.frames.as_ref().unwrap(), se.frames.as_ref().unwrap(), tol, tol, "b1 ind");
+            for (r1, r2) in sp.rewards().unwrap().unwrap().into_iter().zip(se.rewards().unwrap().unwrap()) {
+                assert!((r1 - r2).abs() <= tol, "b1 ind reward: {r1} vs {r2}");
+            }
+            for (d1, d2) in
+                sp.done_probs().unwrap().unwrap().into_iter().zip(se.done_probs().unwrap().unwrap())
+            {
+                assert!((d1 - d2).abs() <= tol, "b1 ind done: {d1} vs {d2}");
+            }
         }
         assert!(planned.plan_replays() > r2 && planned.plan_refusal().is_none());
     }

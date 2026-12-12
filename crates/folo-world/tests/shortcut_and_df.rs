@@ -635,6 +635,7 @@ fn models_trainers_resume_and_gpu_f16_amp_with_shortcut_and_df() {
         let mut full = mk(cfg.clone());
         let sf = full.train().unwrap();
         let fl = state_bits(full.model());
+        let fe = full.ema_model().map(|m| state_bits(m));
         let rdir = dir.join(tag);
         train_ep1(mk(WorldTrainConfig { save_dir: Some(rdir.clone()), ..cfg.clone() }));
         let ckpt = rdir.join("weights/last.folo");
@@ -644,8 +645,12 @@ fn models_trainers_resume_and_gpu_f16_amp_with_shortcut_and_df() {
             WorldTrainer::resume(&ckpt, cfg, ds, None).unwrap()
         };
         assert_eq!(
-            (res.train().unwrap().final_train_loss.total.to_bits(), state_bits(res.model())),
-            (sf.final_train_loss.total.to_bits(), fl),
+            (
+                res.train().unwrap().final_train_loss.total.to_bits(),
+                state_bits(res.model()),
+                res.ema_model().map(|m| state_bits(m)),
+            ),
+            (sf.final_train_loss.total.to_bits(), fl, fe),
             "{tag}"
         );
     }

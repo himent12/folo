@@ -324,6 +324,7 @@ mod tests {
             let (y_got, h_got) = cell_cpu.forward(&feat, &h0).unwrap();
             let (y_ref, h_ref) = ref_memory_forward(&cell_cpu, &feat, &h0);
             for (g, w) in [(&y_grad, &y_got), (&h_grad, &h_got), (&y_got, &y_ref), (&h_got, &h_ref)] {
+                assert_eq!(g.dims(), w.dims(), "B={batch} shape");
                 let gb: Vec<u32> = to_cpu_f32(g).into_iter().map(f32::to_bits).collect();
                 let wb: Vec<u32> = to_cpu_f32(w).into_iter().map(f32::to_bits).collect();
                 assert_eq!(gb, wb, "B={batch} not bit-identical");

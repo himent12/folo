@@ -717,36 +717,38 @@ pub(super) fn evaluate_dataset_batched<W: WorldModel>(
                 }
             }
             if !eligible_acs.is_empty() {
-                let alt_frames: Vec<(bool, Image)> = if is_gpu || eligible_acs.len() == padded_b {
-                    let core = pool.get_or_create(model, padded_b, seeds[0])?;
-                    core.restore_state(model, init_state)?;
-                    let mut alt_actions = vec![dummy_action.clone(); padded_b];
-                    for (slot_idx, _, _, alt) in &eligible_acs {
-                        alt_actions[*slot_idx] = alt.clone();
-                    }
-                    let all_frames = core
-                        .step_batch_inner(model, &alt_actions, Some(z0_first), &cfg.sample, true)?
-                        .frame_images_checked()?;
-                    eligible_acs.iter().map(|(slot_idx, _, _, _)| all_frames[*slot_idx].clone()).collect()
-                } else {
-                    let sub_slots: Vec<usize> = eligible_acs.iter().map(|(idx, _, _, _)| *idx).collect();
-                    let sub_state = gather_state_subset(&init_state, &sub_slots)?;
-                    let sub_z0 = {
-                        let _ng = no_grad();
-                        let ids: Vec<u32> = sub_slots.iter().map(|&s| s as u32).collect();
-                        let idx = Tensor::from_vec(ids, [sub_slots.len()])?;
-                        z0_first.index_select(0, &idx)?
+                let (alt_frames, indexed_by_slot): (Vec<(bool, Image)>, bool) =
+                    if is_gpu || eligible_acs.len() == padded_b {
+                        let core = pool.get_or_create(model, padded_b, seeds[0])?;
+                        core.restore_state(model, init_state)?;
+                        let mut alt_actions = vec![dummy_action.clone(); padded_b];
+                        for (slot_idx, _, _, alt) in &eligible_acs {
+                            alt_actions[*slot_idx] = alt.clone();
+                        }
+                        let all_frames = core
+                            .step_batch_inner(model, &alt_actions, Some(z0_first), &cfg.sample, true)?
+                            .frame_images_checked()?;
+                        (all_frames, true)
+                    } else {
+                        let sub_slots: Vec<usize> = eligible_acs.iter().map(|(idx, _, _, _)| *idx).collect();
+                        let sub_state = gather_state_subset(&init_state, &sub_slots)?;
+                        let sub_z0 = {
+                            let _ng = no_grad();
+                            let ids: Vec<u32> = sub_slots.iter().map(|&s| s as u32).collect();
+                            let idx = Tensor::from_vec(ids, [sub_slots.len()])?;
+                            z0_first.index_select(0, &idx)?
+                        };
+                        let alt_actions: Vec<Action> =
+                            eligible_acs.iter().map(|(_, _, _, alt)| alt.clone()).collect();
+                        let sub_core = pool.get_or_create(model, sub_slots.len(), seeds[sub_slots[0]])?;
+                        sub_core.restore_state(model, sub_state)?;
+                        let sub_frames = sub_core
+                            .step_batch_inner(model, &alt_actions, Some(sub_z0), &cfg.sample, true)?
+                            .frame_images_checked()?;
+                        (sub_frames, false)
                     };
-                    let alt_actions: Vec<Action> =
-                        eligible_acs.iter().map(|(_, _, _, alt)| alt.clone()).collect();
-                    let sub_core = pool.get_or_create(model, sub_slots.len(), seeds[sub_slots[0]])?;
-                    sub_core.restore_state(model, sub_state)?;
-                    sub_core
-                        .step_batch_inner(model, &alt_actions, Some(sub_z0), &cfg.sample, true)?
-                        .frame_images_checked()?
-                };
-                for ((_, gt1, pred1, _), (is_finite, pred_alt)) in eligible_acs.iter().zip(alt_frames.iter())
-                {
+                for (i, (slot_idx, gt1, pred1, _)) in eligible_acs.iter().enumerate() {
+                    let (is_finite, pred_alt) = &alt_frames[if indexed_by_slot { *slot_idx } else { i }];
                     if *is_finite {
                         acs_div_sum += l1(pred1, pred_alt)?;
                         if l1(pred1, gt1)? < l1(pred_alt, gt1)? {
