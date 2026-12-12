@@ -552,6 +552,7 @@ mod tests {
             provider: 0,
             fields: Vec::new(),
             name: cx.new(|cx| TextInput::new("", cx)),
+            show_command: false,
             submitting,
             error,
         }

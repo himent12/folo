@@ -294,7 +294,8 @@ when the run ends.
     --client-id-file=client_secret.json \
     --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory
   ```
-  In Desktop's Colab connection dialog, **Copy command** copies just the login command above on one line.
+  In Desktop’s Colab connection dialog, **Show command** expands the login example. **Copy command**
+  copies the public example on one line even when the preview is closed.
   Enable the API separately, then run the command where you saved `client_secret.json`. Paste the contents
   of the resulting `application_default_credentials.json` into the credentials field.
 

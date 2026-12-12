@@ -37,6 +37,8 @@ pub struct ConnectForm {
     pub provider: usize,
     pub fields: Vec<Entity<TextInput>>,
     pub name: Entity<TextInput>,
+    /// The public Colab login example is expanded.
+    pub show_command: bool,
     pub submitting: bool,
     pub error: Option<ConnectError>,
 }
@@ -423,6 +425,7 @@ impl FoloApp {
             provider: 0,
             fields: Vec::new(),
             name,
+            show_command: false,
             submitting: false,
             error: None,
         });
@@ -450,6 +453,7 @@ impl FoloApp {
             .collect();
         let name = cx.new(|cx| TextInput::new(p.name.clone(), cx));
         if let Some(form) = self.cloud.connect.as_mut() {
+            form.show_command = false;
             (form.provider, form.fields, form.name, form.error) = (i, fields, name, None);
         }
         cx.notify();

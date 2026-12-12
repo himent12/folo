@@ -287,6 +287,21 @@ impl FoloApp {
 
     fn colab_setup(&self, command: &str, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
+        let expanded = self.cloud.connect.as_ref().is_some_and(|form| form.show_command);
+        let toggle = self.button(
+            "cc-show-command",
+            if expanded { "Hide command" } else { "Show command" },
+            Btn::Secondary,
+            Some(if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" }),
+            window,
+            cx,
+            act(|this, _, cx| {
+                if let Some(form) = this.cloud.connect.as_mut() {
+                    form.show_command = !form.show_command;
+                    cx.notify();
+                }
+            }),
+        );
         let line = command.to_owned();
         let copy = self.button(
             "cc-copy-command",
@@ -300,19 +315,26 @@ impl FoloApp {
                 this.toast(Tone::Neutral, "Setup command copied", None, cx);
             }),
         );
-        // Break between scopes for display only. The clipboard gets the original single line.
-        let display = command.replace(" --scopes=", "\n--scopes=").replace(",https:", ",\n  https:");
         vstack(8.)
-            .p(px(12.))
+            .p(px(8.))
             .bg(t.bg_inset)
             .rounded(px(radius::MD))
-            .child(hstack(8.).justify_between().child(field_label(&t, "Colab setup")).child(copy))
             .child(
-                text(ty::SM, t.text_primary)
-                    .font_family(crate::theme::MONO)
-                    .whitespace_normal()
-                    .child(display),
+                hstack(8.)
+                    .justify_between()
+                    .child(field_label(&t, "Colab setup"))
+                    .child(hstack(8.).child(toggle).child(copy)),
             )
+            .when(expanded, |d| {
+                // Wrap the preview at scope boundaries. Copy the original single line.
+                let display = command.replace(" --scopes=", "\n--scopes=").replace(",https:", ",\n  https:");
+                d.child(
+                    text(ty::SM, t.text_primary)
+                        .font_family(crate::theme::MONO)
+                        .whitespace_normal()
+                        .child(display),
+                )
+            })
             .into_any_element()
     }
 
@@ -698,6 +720,13 @@ mod tests {
             command
         });
         h.focus("cc-docs");
+        h.press_settle("tab");
+        assert!(h.is_focused("cc-show-command"));
+        for expanded in [true, false] {
+            h.press_settle("enter");
+            assert!(h.is_focused("cc-show-command"));
+            assert_eq!(h.read(|t| t.cloud.connect.as_ref().unwrap().show_command), expanded);
+        }
         h.press_settle("tab");
         assert!(h.is_focused("cc-copy-command"));
         h.press_settle("enter");
