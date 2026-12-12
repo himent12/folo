@@ -177,15 +177,18 @@ impl IRawElementProviderSimple_Impl for Child_Impl {
 
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
         match (self.node()?.role, pattern) {
-            (Button | Link { .. }, UIA_InvokePatternId) => Ok(self.to_interface::<IInvokeProvider>().into()),
+            (Button | IndexedButton { .. } | Link { .. }, UIA_InvokePatternId) => {
+                Ok(self.to_interface::<IInvokeProvider>().into())
+            }
             (Toggle { .. }, UIA_TogglePatternId) => Ok(self.to_interface::<IToggleProvider>().into()),
             (Slider { .. }, UIA_RangeValuePatternId) => Ok(self.to_interface::<IRangeValueProvider>().into()),
             (ComboBox { .. }, UIA_ExpandCollapsePatternId) => {
                 Ok(self.to_interface::<IExpandCollapseProvider>().into())
             }
-            (Number { .. } | Choice { .. } | ComboBox { .. } | Chart { .. }, UIA_ValuePatternId) => {
-                Ok(self.to_interface::<IValueProvider>().into())
-            }
+            (
+                IndexedButton { .. } | Number { .. } | Choice { .. } | ComboBox { .. } | Chart { .. },
+                UIA_ValuePatternId,
+            ) => Ok(self.to_interface::<IValueProvider>().into()),
             _ => absent(),
         }
     }
@@ -196,9 +199,12 @@ impl IRawElementProviderSimple_Impl for Child_Impl {
         let focused = tree.focus() == Some(self.1);
         drop(tree);
         Ok(match property {
-            UIA_NamePropertyId => node.name.into(),
+            UIA_NamePropertyId => match node.role {
+                IndexedButton { number, .. } => format!("{} {number}", node.name).as_str().into(),
+                _ => node.name.into(),
+            },
             UIA_ControlTypePropertyId => match node.role {
-                Button => UIA_ButtonControlTypeId,
+                Button | IndexedButton { .. } => UIA_ButtonControlTypeId,
                 Link { .. } => UIA_HyperlinkControlTypeId,
                 Toggle { .. } => UIA_CheckBoxControlTypeId,
                 Number { .. } | Edit => UIA_EditControlTypeId,
@@ -232,6 +238,9 @@ impl IRawElementProviderSimple_Impl for Child_Impl {
             // SAFETY: read-only query for a previously validated node's host.
             UIA_IsOffscreenPropertyId => unsafe { IsIconic(self.0.hwnd()) }.as_bool().into(),
             UIA_ItemStatusPropertyId if node.role == (Link { current: true }) => "Current page".into(),
+            UIA_ItemStatusPropertyId if matches!(node.role, IndexedButton { .. }) => {
+                public_text(&node.role).map(VARIANT::from).unwrap_or_default()
+            }
             UIA_ToggleToggleStatePropertyId if matches!(node.role, Toggle { .. }) => {
                 self.ToggleState()?.0.into()
             }
@@ -304,7 +313,7 @@ impl IRawElementProviderFragment_Impl for Child_Impl {
 
 impl IInvokeProvider_Impl for Child_Impl {
     fn Invoke(&self) -> Result<()> {
-        if !matches!(self.node()?.role, Button | Link { .. }) {
+        if !matches!(self.node()?.role, Button | IndexedButton { .. } | Link { .. }) {
             return Err(unavailable());
         }
         self.0.request(self.1, Request::Activate(self.1))
@@ -328,7 +337,11 @@ impl IToggleProvider_Impl for Child_Impl {
 
 fn public_text(role: &AccessibleRole) -> Option<&str> {
     match role {
-        Number { value } | Choice { value, .. } | ComboBox { value, .. } | Chart { value } => Some(value),
+        IndexedButton { value, .. }
+        | Number { value }
+        | Choice { value, .. }
+        | ComboBox { value, .. }
+        | Chart { value } => Some(value),
         _ => None,
     }
 }
@@ -459,6 +472,9 @@ pub(super) fn raise_changes(child: &IRawElementProviderSimple, old: &AccessibleR
         && a != b
     {
         raise(UIA_ValueValuePropertyId, a.into(), b.into());
+        if matches!(new, IndexedButton { .. }) {
+            raise(UIA_ItemStatusPropertyId, a.into(), b.into());
+        }
     }
     match (old, new) {
         (Toggle { on: a }, Toggle { on: b }) => {

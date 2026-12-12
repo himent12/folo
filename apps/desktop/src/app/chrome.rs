@@ -46,7 +46,7 @@ impl FoloApp {
     // A focus key such as "stop-confirm" or "model-export" can refer to a different
     // record after navigation. Keep this context private, including the connection epoch.
     #[cfg(windows)]
-    fn control_scope(&self) -> u64 {
+    pub(super) fn control_scope(&self) -> u64 {
         use super::DeleteTarget;
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut scope = DefaultHasher::new();
@@ -57,8 +57,15 @@ impl FoloApp {
             | Route::Run(id)
             | Route::Model(id)
             | Route::Bench(id)
-            | Route::BenchCompare(id)
-            | Route::LabelJob(id) => id.hash(&mut scope),
+            | Route::BenchCompare(id) => id.hash(&mut scope),
+            Route::LabelJob(id) => {
+                // The same box index can refer to a different annotation after an edit or frame change.
+                id.hash(&mut scope);
+                self.label.selected_image.hash(&mut scope);
+                self.label.editor.image_id.hash(&mut scope);
+                self.label.editor.expect_rev.hash(&mut scope);
+                self.label.editor.draft_gen.hash(&mut scope);
+            }
             Route::BenchEntry(b, e) => (b, e).hash(&mut scope),
             _ => {}
         }
@@ -72,8 +79,6 @@ impl FoloApp {
     }
 
     pub(super) fn sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(windows)]
-        window.set_accessibility_scope(self.control_scope());
         let t = theme(cx);
         let forced_compact = window.viewport_size().width < px(1120.);
         let compact = self.sidebar_compact(window);

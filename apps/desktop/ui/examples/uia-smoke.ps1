@@ -98,7 +98,7 @@ $check = {
         $menu = $dataset.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
         $menu.Expand()
         Wait-DemoState { $menu.Current.ExpandCollapseState -eq "Expanded" } "Menu did not open"
-        if ((Get-DemoValue $dataset).Current.Value -notmatch "^\d+ of \d+, selected$") { throw "Missing anonymous dataset position" }
+        if ((Get-DemoValue $dataset).Current.Value -notmatch "^\d+ of \d+, selected, \d+ images, \d+ training, \d+ validation, \d+ classes$") { throw "Missing dataset description" }
         $menu.Collapse()
         Wait-DemoState { $menu.Current.ExpandCollapseState -eq "Collapsed" } "Menu did not close"
 
@@ -121,6 +121,8 @@ $check = {
         if ($replacement.Current.Value -eq "25") { throw "Stale edit reached replacement" }
         (Get-DemoInvoke (Find-DemoControl "Close (Esc)")).Invoke()
         (Get-DemoInvoke (Find-DemoControl "Playground")).Invoke()
+        $modelValue = (Get-DemoValue (Find-DemoControl "Model")).Current.Value
+        if ($modelValue -notmatch "^\d+ of \d+, selected, folo2?-[nsmlx], \d+ pixels, (NMS|end-to-end)(, mAP \d+\.\d+)?$") { throw "Missing model description" }
         $conf = Find-DemoControl "Confidence"
         $conf.SetFocus()
         $range = $conf.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
@@ -137,9 +139,35 @@ $check = {
         $before = $pattern.Current.ToggleState
         $pattern.Toggle()
         Wait-DemoState { $pattern.Current.ToggleState -ne $before } "Toggle failed"
-        "PASS Windows UI Automation navigation, focus, bounds, private edits, dropdown, choices, range, chart, stale and disabled actions, toggle"
+        Stop-Folo $process
+
+        $info.Arguments = "--scenario label-job+review --width 1280 --height 900"
+        $process = [System.Diagnostics.Process]::Start($info)
+        $hwnd = Wait-FoloWindow $process
+        if ($hwnd -eq [IntPtr]::Zero) { throw "No labeling window" }
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+        if ($root.Current.ProcessId -ne $process.Id) { throw "Unexpected labeling window" }
+        # The first frame can still be attaching the image and its review controls.
+        Wait-DemoState {
+            try {
+                $row = Find-DemoControl "Annotation 1"
+                $box = Get-DemoValue $row
+                if ($box.Current.Value -notmatch "^Class \d+, \d+\u00d7\d+ pixels, not selected$" -or
+                    -not $box.Current.IsReadOnly) { throw "Incorrect annotation readout" }
+                (Get-DemoInvoke $row).Invoke()
+                $true
+            } catch [System.Windows.Automation.ElementNotAvailableException] { $false }
+        } "Could not select annotation"
+        Wait-DemoState { (Find-DemoControl "Annotation 1").Current.ItemStatus -match ", selected$" } "Selection failed"
+        $selected = Get-DemoInvoke (Find-DemoControl "Annotation 1")
+        $nextClass = if ((Find-DemoControl "Annotation 1").Current.ItemStatus -match "^Class 2,") { 1 } else { 2 }
+        (Get-DemoInvoke (Find-DemoControl "Class $nextClass")).Invoke()
+        Wait-DemoState { (Find-DemoControl "Annotation 1").Current.ItemStatus -match "^Class $nextClass," } "Reclassification failed"
+        try { $selected.Invoke(); throw "Stale annotation action accepted" }
+        catch [System.Windows.Automation.ElementNotAvailableException] {}
+        "PASS Windows UI Automation navigation, focus, bounds, private edits, dropdowns, choices, range, chart, annotation editing, stale and disabled actions, toggle"
     } catch {
-        "FAIL $_ at $($_.InvocationInfo.ScriptLineNumber)"
+        "FAIL $_ at $($_.InvocationInfo.ScriptLineNumber) ($($_.Exception.GetBaseException().GetType().Name))"
         throw
     } finally {
         Stop-Folo $process
@@ -152,7 +180,8 @@ $check = {
 $tmp = if ($env:FOLO_TEST_TMP) { $env:FOLO_TEST_TMP } else { [IO.Path]::GetTempPath() }
 $log = Join-Path $tmp ("folo-uia-" + [guid]::NewGuid() + ".log")
 try {
-    & .\tools\sandbox-run.ps1 -Command $check.ToString() -TimeoutS 45 -Log $log -Env @{ FOLO_UIA_BINARY = $binary }
+    # Isolated desktops can spend two seconds per UIA action waiting for input idle.
+    & .\tools\sandbox-run.ps1 -Command $check.ToString() -TimeoutS 90 -Log $log -Env @{ FOLO_UIA_BINARY = $binary }
 } finally {
     if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log }
 }

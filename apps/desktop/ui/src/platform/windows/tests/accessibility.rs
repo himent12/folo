@@ -7,12 +7,14 @@ use std::{cell::Cell, rc::Rc};
 #[derive(Default)]
 struct State {
     checked: Cell<bool>,
+    selected: Cell<bool>,
     scope: Cell<u64>,
     covered: Cell<bool>,
 }
 
 struct Controls {
     toggle: FocusHandle,
+    row: FocusHandle,
     disabled: FocusHandle,
     state: Rc<State>,
 }
@@ -36,9 +38,32 @@ impl Render for Controls {
             .track_focus(&self.disabled)
             .accessible("Save", AccessibleRole::Button)
             .size(px(30.));
-        div().size_full().flex().child(toggle).child(disabled).child("Unpublished contents").children(
-            self.state.covered.get().then(|| div().absolute().left_0().top_0().size_full().occlude()),
-        )
+        let state = self.state.clone();
+        let row = div()
+            .id("unpublished-filename")
+            .track_focus(&self.row)
+            .accessible(
+                "Annotation",
+                AccessibleRole::IndexedButton {
+                    number: 3,
+                    value: if state.selected.get() { "selected" } else { "not selected" }.into(),
+                },
+            )
+            .size(px(30.))
+            .on_click(move |_, w, _| {
+                state.selected.set(true);
+                w.refresh();
+            });
+        div()
+            .size_full()
+            .flex()
+            .child(toggle)
+            .child(disabled)
+            .child(row)
+            .child("Unpublished contents")
+            .children(
+                self.state.covered.get().then(|| div().absolute().left_0().top_0().size_full().occlude()),
+            )
     }
 }
 
@@ -49,6 +74,7 @@ fn uia_uses_current_visible_controls_and_rejects_stale_actions() {
     let (app, handle, hwnd) = open_app(&platform, |_, cx| {
         cx.new(|cx| Controls {
             toggle: cx.focus_handle().tab_stop(true),
+            row: cx.focus_handle().tab_stop(true),
             disabled: cx.focus_handle().tab_stop(true).tab_index(-1),
             state: state.clone(),
         })
@@ -77,7 +103,20 @@ fn uia_uses_current_visible_controls_and_rejects_stale_actions() {
         assert_eq!(invoke.Invoke().unwrap_err().code().0 as u32, UIA_E_ELEMENTNOTENABLED);
 
         let toggle = disabled.Navigate(NavigateDirection_NextSibling).unwrap();
-        assert!(toggle.Navigate(NavigateDirection_NextSibling).is_err());
+        let row = toggle.Navigate(NavigateDirection_NextSibling).unwrap();
+        assert!(row.Navigate(NavigateDirection_NextSibling).is_err());
+        let numbered: IRawElementProviderSimple = row.cast().unwrap();
+        assert_eq!(numbered.GetPropertyValue(UIA_NamePropertyId).unwrap().to_string(), "Annotation 3");
+        let status: IValueProvider = numbered.GetPatternProvider(UIA_ValuePatternId).unwrap().cast().unwrap();
+        assert!(status.IsReadOnly().unwrap().as_bool());
+        assert_eq!(status.Value().unwrap().to_string(), "not selected");
+        let select: IInvokeProvider =
+            numbered.GetPatternProvider(UIA_InvokePatternId).unwrap().cast().unwrap();
+        select.Invoke().unwrap();
+        pump();
+        update(Window::draw);
+        assert!(state.selected.get());
+        assert_eq!(numbered.GetPropertyValue(UIA_ItemStatusPropertyId).unwrap().to_string(), "selected");
         let control: IRawElementProviderSimple = toggle.cast().unwrap();
         let pattern: IToggleProvider =
             control.GetPatternProvider(UIA_TogglePatternId).unwrap().cast().unwrap();
@@ -108,6 +147,7 @@ fn uia_uses_current_visible_controls_and_rejects_stale_actions() {
         pump();
         assert!(state.checked.get());
         assert_eq!(pattern.Toggle().unwrap_err().code().0 as u32, UIA_E_ELEMENTNOTAVAILABLE);
+        assert!(select.Invoke().is_err());
         let replacement = fragment.Navigate(NavigateDirection_LastChild).unwrap();
         state.covered.set(true);
         update(Window::draw);

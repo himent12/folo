@@ -196,7 +196,8 @@ pub fn ordered_filtered_samples(
     filter_and_sort_samples(analyzed, filter, sort).into_iter().map(|(_, s, _)| s.clone()).collect()
 }
 
-pub(super) fn sample_epochs(latest: u32) -> Vec<u32> {
+/// Saved sample epochs in dropdown order, excluding the live "Latest" slot.
+pub(crate) fn sample_epochs(latest: u32) -> Vec<u32> {
     (1..latest).rev().filter(|&e| e == 1 || e % 5 == 0).collect()
 }
 

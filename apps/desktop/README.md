@@ -189,13 +189,14 @@ for a remote FOLO server and `--scenario cloud-connect+colab` for Colab.
 On Windows, [UI Automation](ui/README.md#windows-ui-automation) exposes the sidebar, named buttons and
 switches, numeric New run fields, and selected sliders, dropdowns and segmented controls. Focus Training
 charts to read the epoch and values. Arrow keys move through measurements and switch metrics. Loss readings
-use raw values. Dropdowns announce positions so file paths and account names stay private. Custom canvases
-and controls without a public name still need the app’s keyboard shortcuts.
+use raw values. Training datasets announce split and class counts. Model choices announce architecture,
+input size and available scores. Annotation rows report class number, dimensions and selection. File paths
+and user-supplied names stay private. Custom canvases and controls without a public name still need the
+app’s keyboard shortcuts.
 
 In **Labeling**, filter by review status or class. **Add box** focuses the canvas for keyboard editing.
 Open **Shortcuts** for movement, resizing and selection keys. Hover or focus a thumbnail to read the filename
-and its review status. Small windows
-let you jump between the image and **Agent** with **Back to review**. See the
+and its review status. Small windows let you jump between the image and **Agent** with **Back to review**. See the
 [labeling guide](../../docs/LABELING.md#review-in-folo-desktop) for the class picker and review workflow.
 
 In **World Models → Playground**, the live frame sits beside a directional pad for the built-in Arena actions.

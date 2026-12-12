@@ -326,20 +326,24 @@ fn accessible_descriptions_only_name_public_controls() {
     use folo_ui::AccessibleRole;
     assert!(choice("private", Some("content"), true).is_none());
     assert!(slider_name("private").is_none());
-    assert!(dropdown("private", 0, 0, false, &[false]).is_none());
+    assert!(dropdown("private", 0, 0, false, &[false], None).is_none());
     assert_eq!(
         choice("nr-device", Some("private device name"), true),
         Some(("Device", AccessibleRole::Choice { value: "Custom device".into(), enabled: true }))
     );
     assert_eq!(
-        dropdown("nr-dataset", 0, 1, true, &[false, false]),
+        dropdown("nr-dataset", 0, 1, true, &[false, false], Some("45 images".into())),
         Some((
             "Training dataset",
-            AccessibleRole::ComboBox { value: "2 of 2, highlighted".into(), expanded: true, enabled: true }
+            AccessibleRole::ComboBox {
+                value: "2 of 2, highlighted, 45 images".into(),
+                expanded: true,
+                enabled: true
+            }
         ))
     );
     assert_eq!(
-        dropdown("play-model", 0, 0, false, &[]),
+        dropdown("play-model", 0, 0, false, &[], None),
         Some((
             "Model",
             AccessibleRole::ComboBox { value: "No options".into(), expanded: false, enabled: false }

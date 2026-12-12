@@ -62,8 +62,10 @@ images you may not share with them.
 ## Review in FOLO Desktop
 
 Open **Labeling**, choose a job and filter the images by review status or class. Use the numbered colour
-buttons to choose a drawing class or reclassify the selected box. For more than three classes, open the
-swatch menu. **Shortcuts** lists the keys for moving between images, editing boxes, saving and approving.
+buttons to choose a drawing class or reclassify the selected box. Short windows and jobs with more than
+three classes use a swatch menu to leave room for the box list. On Windows, assistive tools can select
+numbered boxes and read each box's class number, dimensions and selection state.
+**Shortcuts** lists the keys for moving between images, editing boxes, saving and approving.
 In compact windows, **Agent** takes you to the labeling controls and **Back to review** returns to the image.
 Hover or focus a thumbnail for its filename and status. A check marks a reviewed image, a ring means it needs
 review, a clock means the agent is labeling it, a dot means pending, and a cross marks a failure.

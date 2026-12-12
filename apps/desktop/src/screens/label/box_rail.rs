@@ -2,8 +2,8 @@
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AccessibleRole, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use super::{ScreenDivExt, cls_name, col, hstack, sm, sync_disabled_focus, vstack, xs, xs_tnum};
@@ -31,6 +31,8 @@ impl FoloApp {
         let confirming_img = self.label.confirm_delete_image.as_ref() == Some(&(jid.clone(), img_id.clone()));
         let add_off = self.label_add_box_blocked(&jid, active);
         sync_disabled_focus(self, "label-add-box", add_off.is_some(), window, cx);
+        let accessible = window.accessibility_requested();
+        let short = window.viewport_size().height < px(700.);
         let mut ui = self.kit(window, cx);
         let add_box = ui.opt_tip(
             "label-add-box",
@@ -71,8 +73,17 @@ impl FoloApp {
                 let coords = format!("{:.0}×{:.0}", (b.x2 - b.x1).max(0.0), (b.y2 - b.y1).max(0.0));
                 let row = hstack(8.)
                     .id(("label-box", i))
+                    .when(accessible, |d| {
+                        let state = if is_sel { "selected" } else { "not selected" };
+                        let value = format!("Class {}, {coords} pixels, {state}", u64::from(b.class) + 1);
+                        d.accessible(
+                            "Annotation",
+                            AccessibleRole::IndexedButton { number: i + 1, value: value.into() },
+                        )
+                    })
                     .px(px(8.))
                     .h(px(30.))
+                    .flex_none()
                     .rounded(px(radius::SM))
                     .cursor_pointer()
                     .when(is_sel, |d| d.bg(t.bg_active))
@@ -107,15 +118,21 @@ impl FoloApp {
                 .unwrap_or_else(|| self.label.editor.clamped_draw_class(job.classes.len()))
                 as usize;
             let heading = if sel_box.is_some() { "Reclassify" } else { "Draw class" };
-            // A few classes can keep their one-click controls. Larger jobs use a bounded
-            // menu so the box list stays usable even in the shortest window.
-            if job.classes.len() <= 3 {
+            // Keep room for four full annotation rows at the minimum window height.
+            if job.classes.len() <= 3 && !short {
                 let rows = job.classes.iter().enumerate().map(|(ci, name)| {
                     let (j, i) = (jid.clone(), img_id.clone());
                     let key = format!("label-recls-{ci}");
                     let on = ci == active_cls;
                     let row = hstack(8.)
                         .id(SharedString::from(key.clone()))
+                        .when(accessible, |d| {
+                            let value = if on { "selected" } else { "not selected" };
+                            d.accessible(
+                                "Class",
+                                AccessibleRole::IndexedButton { number: ci + 1, value: value.into() },
+                            )
+                        })
                         .h(px(28.))
                         .px(px(8.))
                         .rounded(px(radius::SM))
@@ -158,6 +175,14 @@ impl FoloApp {
                 ui.cx,
                 std::rc::Rc::new(move |this, idx, _, cx| this.set_label_draw_class(&j, &i, idx as u32, cx)),
             );
+            if short {
+                return hstack(8.)
+                    .flex_none()
+                    .p(px(8.))
+                    .rule_t(t)
+                    .child(overline(t, heading).flex_none())
+                    .child(div().flex_1().min_w_0().child(picker_body));
+            }
             vstack(6.)
                 .flex_none()
                 .p(px(8.))

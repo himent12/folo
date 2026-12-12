@@ -1,5 +1,6 @@
 //! Public descriptions for shared controls. Never use element IDs or arbitrary option text as labels.
 
+use crate::api::SplitsExt;
 use crate::app::{FoloApp, Route};
 use crate::charts::nearest;
 use folo_ui::{AccessibleRole, SharedString};
@@ -26,6 +27,7 @@ pub(super) fn dropdown(
     highlight: usize,
     open: bool,
     disabled: &[bool],
+    detail: Option<String>,
 ) -> Option<(&'static str, AccessibleRole)> {
     let name = match key {
         "nr-dataset" => "Training dataset",
@@ -35,9 +37,10 @@ pub(super) fn dropdown(
         "play-model" => "Model",
         "play-model-b" => "Model B",
         "samples-epoch" => "Sample epoch",
+        "label-class-picker" => "Annotation class",
         _ => return None,
     };
-    // Lists can contain paths, IDs or account names. Announce the position and state only.
+    // The detail is derived from public numeric fields and fixed presets, never the label.
     let n = disabled.len();
     let value = if n == 0 {
         "No options".into()
@@ -51,8 +54,12 @@ pub(super) fn dropdown(
         } else {
             "highlighted"
         };
-        let option = if key == "nr-run-on" && highlight == 0 { "This machine, " } else { "" };
-        format!("{option}{} of {n}, {state}", highlight + 1).into()
+        let mut position = format!("{} of {n}, {state}", highlight + 1);
+        if let Some(detail) = detail {
+            position.push_str(", ");
+            position.push_str(&detail);
+        }
+        position.into()
     };
     Some((name, AccessibleRole::ComboBox { value, expanded: open, enabled: disabled.contains(&false) }))
 }
@@ -87,6 +94,72 @@ pub(super) fn choice(
 }
 
 impl FoloApp {
+    /// Describe the option under the keyboard cursor without disclosing a user-supplied name.
+    pub(super) fn public_option(&self, key: &str, i: usize) -> Option<String> {
+        fn describe_model(app: &FoloApp, m: &crate::api::Model) -> String {
+            let arch = app.store.model_arch(m).as_str();
+            let head = if app.model_e2e(m) { "end-to-end" } else { "NMS" };
+            let map = m.metrics.as_ref().map_or(String::new(), |v| format!(", mAP {:.3}", v.map50_95));
+            format!("{arch}, {} pixels, {head}{map}", m.imgsz)
+        }
+        Some(match key {
+            "nr-dataset" => {
+                let dataset = self.store.datasets.ready()?.get(i)?;
+                format!(
+                    "{} images, {} training, {} validation, {} classes",
+                    dataset.splits.total(),
+                    dataset.splits.train,
+                    dataset.splits.val,
+                    dataset.classes.len()
+                )
+            }
+            "play-model" | "play-model-b" => describe_model(self, self.store.models.ready()?.get(i)?),
+            "nr-weights" if i == 0 => "From scratch".into(),
+            "nr-weights" => {
+                let choices = self.nr_start_choices();
+                let id = choices.get(i)?.id.as_ref()?;
+                self.store
+                    .models
+                    .ready()?
+                    .iter()
+                    .find(|m| &m.id == id)
+                    .map_or_else(|| "Saved checkpoint".into(), |m| describe_model(self, m))
+            }
+            "nr-run-on" if i == 0 => "This machine".into(),
+            "nr-run-on" => match self.cloud.connections.ready()?.get(i - 1)?.provider.as_str() {
+                "runpod" => "RunPod",
+                "colab" => "Google Colab",
+                "remote" => "Remote server",
+                _ => "Cloud connection",
+            }
+            .into(),
+            "nr-gpu" => {
+                let id = self.new_run.as_ref()?.run_on.as_ref()?;
+                let list = self.cloud.offers.get(id)?.ready()?;
+                let offer = *crate::cloud::menu_order(&list.offers).get(i)?;
+                let memory = if offer.vram_bytes > 0 {
+                    let (amount, unit) = crate::ui::bytes(offer.vram_bytes);
+                    format!(", {amount} {unit} VRAM")
+                } else {
+                    String::new()
+                };
+                format!("{} GPU{memory}, {}", offer.gpu_count, crate::ui::fmt_price(offer.price_per_hour))
+            }
+            "label-class-picker" => format!("Class {}", i + 1),
+            "samples-epoch" => {
+                let Route::Run(id) = &self.route else { return None };
+                let latest = self.evaluated_epoch(self.store.run(id)?);
+                if i == 0 {
+                    format!("Latest, epoch {latest}")
+                } else {
+                    let past = crate::screens::runs::samples::sample_epochs(latest);
+                    format!("Epoch {}", past.get(i - 1)?)
+                }
+            }
+            _ => return None,
+        })
+    }
+
     /// Read the same epoch cursor as the Run charts. Only use numbers and fixed metric names.
     pub(super) fn run_chart_readout(&self, step: f32) -> SharedString {
         let Route::Run(id) = &self.route else { return "No run".into() };

@@ -187,6 +187,8 @@ impl Accessibility {
                     && n.enabled == control.enabled()
                     && n.writable == control.setter.is_some()
                     && std::mem::discriminant(&n.role) == std::mem::discriminant(&control.role)
+                    && !matches!((&n.role, &control.role),
+                        (AccessibleRole::IndexedButton { number: a, .. }, AccessibleRole::IndexedButton { number: b, .. }) if a != b)
             });
             control.id = if let Some(node) = previous {
                 if node.role != control.role {

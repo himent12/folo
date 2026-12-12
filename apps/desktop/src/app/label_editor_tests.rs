@@ -213,7 +213,9 @@ fn compact_review_keeps_the_stage_visible_and_filter_and_shortcuts_operable() {
     h.press_settle("escape");
     assert!(h.is_focused("label-shortcuts"));
     h.check_eq(|t| t.menu_open, None);
-    h.activate_settle("label-recls-1");
+    assert!(h.read(|t| t.label.boxes_scroll.bounds().size.height >= px(4. * 30. + 3. * 2. + 12.)));
+    h.activate_settle("label-class-picker");
+    h.press_all(&["home", "down", "enter"]);
     h.check_eq(|t| t.label.editor.draw_class, 1);
     h.activate_settle("label-filter-class");
     h.press_all(&["down", "enter"]);

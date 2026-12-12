@@ -168,8 +168,13 @@ secrets or free-form text. Desktop's shared controls opt in as follows.
 - New run exposes the name field for focus only. Epochs, final epochs without mosaic, learning rate and
   maximum hours expose their numeric text when shown. Invalid nonnumeric input stays private.
 - Selected New run, Playground and Run controls expose slider ranges and the current segmented choice.
-  Focus a segmented control and use the arrows. Dropdowns support ExpandCollapse and announce option
-  positions, including the highlighted position while open. Use arrows to browse and Enter to select.
+  Focus a segmented control and use the arrows. Dropdowns support ExpandCollapse and announce the highlighted
+  option, its position and whether it is selected. A dataset includes image, split and class counts. A model
+  includes its architecture, input size, detection head and mAP when available. Use arrows to browse and Enter
+  to select. Private names stay out of the descriptions.
+- In Labeling, `IndexedButton` adds a number to a fixed name. Each visible annotation reports its class
+  number, pixel size and selection state. Invoke it to toggle selection. The numbered class buttons change
+  the drawing class or reclassify the selection. Changing images or editing the draft invalidates old controls.
 - Focus Training charts on a Run to read the epoch and values. Left and Right step through epochs,
   Up and Down switch metrics, Home and End jump, and Escape clears the cursor. Loss reports raw values
   for visible series, including when the plotted curve is smoothed.
@@ -177,8 +182,8 @@ secrets or free-form text. Desktop's shared controls opt in as follows.
 Run `ui\examples\uia-smoke.ps1 -Exe "$env:CARGO_TARGET_DIR\debug\folo-desktop.exe"` from
 `apps/desktop` after building Desktop. It runs the demo and a .NET UI Automation client on a private
 desktop via `tools/sandbox-run.ps1`. The client verifies navigation, focus, bounds, opening and closing
-a dialog, numeric edits, sliders, dropdowns, segmented choices, the Run readout, rejection of stale and
-disabled actions and the state change of a switch. UI Automation clients
+a dialog, numeric edits, sliders, dropdowns, segmented choices, the Run readout, annotation selection and
+reclassification, rejection of stale and disabled actions and the state change of a switch. UI Automation clients
 can activate a window even when it is off screen. Use this sandbox for real client checks.
 
 ## System appearance
