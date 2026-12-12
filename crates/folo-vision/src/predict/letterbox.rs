@@ -40,10 +40,7 @@ fn cached_device_taps(keys: Vec<[u32; 4]>, device: Device) -> Result<(Vec<[usize
         return Ok((c.prefilters, c.offsets, c.tensor));
     };
     let mut cache_key = Vec::with_capacity(1 + keys.len() * 2);
-    cache_key.push(match device {
-        Device::Cpu => 0,
-        Device::Gpu(id) => (id as u64) + 1,
-    });
+    cache_key.push(crate::model::lazy_gpu::device_cache_key(device));
     for &[sw, sh, rw, rh] in &keys {
         cache_key.push(((sw as u64) << 32) | (sh as u64));
         cache_key.push(((rw as u64) << 32) | (rh as u64));

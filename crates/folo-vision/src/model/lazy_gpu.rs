@@ -63,7 +63,7 @@ fn conv_sites(c: &ConvBnAct, x: &Tensor, sites: &Tensor, to_map: bool) -> Result
     Ok(x.conv2d_act_sites(&c.conv.weight, c.conv.bias.as_ref(), &p, c.act.unary_op(), sites, to_map)?)
 }
 
-fn device_cache_key(dev: Device) -> u64 {
+pub(crate) fn device_cache_key(dev: Device) -> u64 {
     match dev {
         Device::Cpu => 0,
         Device::Gpu(id) => (id as u64) + 1,
@@ -432,13 +432,7 @@ pub(crate) fn read_sites_for_strides(
         let list = candidates_of_records(&rec[2..2 + 7 * n]);
         let strides = (want_strides && fit)
             .then(|| list.iter().map(|c| stride_of(&layout, c.anchor as usize)).collect());
-        cands.push(ImageCandidates {
-            cands: list,
-            precisions: None,
-            bin_precisions: None,
-            entropies: None,
-            strides,
-        });
+        cands.push(ImageCandidates { cands: list, strides, ..ImageCandidates::default() });
         fits.push(fit);
     }
     if has_stats && wants.any_stats() {
@@ -485,10 +479,7 @@ fn unpack_site_stats(
     }
     let cols: usize = layout.iter().map(|l| l.0).sum();
     let ch = dfl_stats_channels(wants.moments(), wants.ent);
-    let m = match stats_host {
-        Some(raw) => raw,
-        None => stats.to_vec::<f32>()?,
-    };
+    let m = stats_host.map_or_else(|| stats.to_vec::<f32>(), Ok)?;
     for (i, (c, &fit)) in cands.iter_mut().zip(fits).enumerate() {
         if !fit {
             continue;

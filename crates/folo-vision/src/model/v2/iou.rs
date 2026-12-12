@@ -20,6 +20,10 @@ fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidArgument { op: OP, msg: msg.into() }
 }
 
+fn as_f32(t: &Tensor) -> Result<Tensor> {
+    if t.dtype() == DType::F32 { Ok(t.clone()) } else { t.to_dtype(DType::F32) }
+}
+
 /// Differentiable BCE-with-logits loss for `LazyAlignHead`'s opt-in `iou_out` branch (`[B, 1, A]`).
 ///
 /// On every foreground anchor `k` in `asg`, decodes the predicted box from `box_raw` under `no_grad()`,
@@ -73,10 +77,7 @@ pub fn iou_quality_loss(
     );
     check!(iou_raw.device() == box_raw.device(), "iou_raw and box_raw must be on the same device");
 
-    let dev = iou_raw.device();
-    let iou_f32 =
-        if iou_raw.dtype() == DType::F32 { iou_raw.clone() } else { iou_raw.to_dtype(DType::F32)? };
-    let n_fg = asg.num_fg();
+    let (dev, iou_f32, n_fg) = (iou_raw.device(), as_f32(iou_raw)?, asg.num_fg());
     check!(
         asg.image.len() == n_fg && asg.target.len() == n_fg && asg.score.len() == n_fg,
         "assignment foreground arrays have inconsistent lengths"
@@ -112,14 +113,8 @@ pub fn iou_quality_loss(
         let [px, py] = anchors.points[an];
         let gt = asg.target[k];
         let (gx1, gy1, gx2, gy2) = (gt.x1 / s, gt.y1 / s, gt.x2 / s, gt.y2 / s);
-        packed[k] = px;
-        packed[n_fg + k] = py;
-        packed[2 * n_fg + k] = gx1;
-        packed[3 * n_fg + k] = gy1;
-        packed[4 * n_fg + k] = gx2;
-        packed[5 * n_fg + k] = gy2;
-        packed[6 * n_fg + k] = (gx2 - gx1).max(0.0) * (gy2 - gy1).max(0.0);
-        packed[7 * n_fg + k] = asg.score[k];
+        let vals = [px, py, gx1, gy1, gx2, gy2, (gx2 - gx1).max(0.0) * (gy2 - gy1).max(0.0), asg.score[k]];
+        vals.into_iter().enumerate().for_each(|(row, v)| packed[row * n_fg + k] = v);
     }
     for r in 0..reg_max {
         packed[8 * n_fg + r] = r as f32;
@@ -155,13 +150,10 @@ pub fn iou_quality_loss(
                 .reshape([b * c_box * a])?
                 .index_select(0, &box_idx)?
                 .reshape([4, n_fg, reg_max])?;
-            let fg_box =
-                if gathered.dtype() == DType::F32 { gathered } else { gathered.to_dtype(DType::F32)? };
+            let fg_box = as_f32(&gathered)?;
             fg_box.softmax(-1)?.mul(&bins)?.sum(2, false)? // [4, n_fg]
         } else {
-            let box_f32 =
-                if box_raw.dtype() == DType::F32 { box_raw.clone() } else { box_raw.to_dtype(DType::F32)? };
-            let fg_box = box_f32
+            let fg_box = as_f32(box_raw)?
                 .transpose(1, 2)?
                 .contiguous()?
                 .reshape([b * a, c_box])?
@@ -200,6 +192,11 @@ fn sigmoid_f32(x: f32) -> f32 {
     }
 }
 
+#[inline(always)]
+fn clamp01(s: f32) -> f32 {
+    if s.is_nan() { f32::NAN } else { s.clamp(0.0, 1.0) }
+}
+
 /// Fuse a single class probability `p_cls` with a raw localization-quality logit `iou_logit` using
 /// the exact formula of [`fuse_cls_iou_scores`], returning `(fused_score, p_iou)`.
 #[inline]
@@ -208,7 +205,7 @@ pub(super) fn fuse_one_cls_iou(p_cls: f32, iou_logit: f32, alpha: f32) -> (f32, 
     if alpha == 0.0 {
         return (p_cls, p_iou);
     }
-    let s = if p_cls.is_nan() { f32::NAN } else { p_cls.clamp(0.0, 1.0) };
+    let s = clamp01(p_cls);
     let fused = if alpha == 1.0 {
         p_iou
     } else if alpha == 0.5 {
@@ -268,7 +265,6 @@ pub fn fuse_cls_iou_scores(cls_scores: &mut [f32], iou_logits: &[f32], num_class
         return;
     }
     let cls_exp = 1.0 - alpha;
-    let clamp01 = |s: f32| if s.is_nan() { f32::NAN } else { s.clamp(0.0, 1.0) };
     for (row, &z) in cls_scores.chunks_exact_mut(num_classes).zip(iou_logits) {
         let p_iou = sigmoid_f32(z);
         if alpha == 1.0 {

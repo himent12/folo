@@ -12,26 +12,11 @@ use super::{
 };
 use crate::loss::invalid;
 
-fn check_cross_gain(gain: f32) -> Result<()> {
-    if !(0.0..=MAX_GAIN).contains(&gain) {
-        return Err(invalid(format!("cross_kd_loss: cross_kd_gain must be in 0..={MAX_GAIN}, got {gain}")));
-    }
-    Ok(())
-}
-
 fn as_f32_student(t: &Tensor) -> Result<Tensor> {
     match t.dtype() {
         DType::F32 => Ok(t.clone()),
         DType::F16 => t.to_dtype(DType::F32),
         other => Err(Error::DTypeMismatch { op: "cross_kd_loss", expected: DType::F32, got: other }),
-    }
-}
-
-fn scaled_cfg(cfg: &DistillConfig) -> DistillConfig {
-    DistillConfig {
-        cls_gain: cfg.cls_gain * cfg.cross_kd_gain,
-        dfl_gain: cfg.dfl_gain * cfg.cross_kd_gain,
-        ..cfg.clone()
     }
 }
 
@@ -49,6 +34,42 @@ fn zero_cross_loss(box_f32: &Tensor, cls_f32: &Tensor) -> Result<DistillLoss> {
         ])
     })?;
     Ok(DistillLoss { total, cls: 0.0, dfl: 0.0 })
+}
+
+fn run_cross_kd(
+    op: &str,
+    (student_box, student_cls): (&Tensor, &Tensor),
+    (ref_box, ref_cls): (&Tensor, &Tensor),
+    cfg: &DistillConfig,
+    check_zero: impl FnOnce(usize, usize, usize, usize) -> bool,
+    run: impl FnOnce(&Tensor, &Tensor, &DistillConfig) -> Result<DistillLoss>,
+) -> Result<DistillLoss> {
+    if !(0.0..=MAX_GAIN).contains(&cfg.cross_kd_gain) {
+        return Err(invalid(format!(
+            "cross_kd_loss: cross_kd_gain must be in 0..={MAX_GAIN}, got {}",
+            cfg.cross_kd_gain
+        )));
+    }
+    let (bx, cx) = (as_f32_student(student_box)?, as_f32_student(student_cls)?);
+    if cfg.cross_kd_gain == 0.0 {
+        let ((b, nc, a), (b2, ch, a2)) = (cx.dims3()?, bx.dims3()?);
+        if (b2, a2) != (b, a) || ch == 0 || !ch.is_multiple_of(4) || !check_zero(b, nc, ch, a) {
+            return Err(invalid(format!(
+                "{op}: student box {} / cls {} do not match teacher/targets {} / {}",
+                bx.shape(),
+                cx.shape(),
+                ref_box.shape(),
+                ref_cls.shape()
+            )));
+        }
+        return zero_cross_loss(&bx, &cx);
+    }
+    let eff = DistillConfig {
+        cls_gain: cfg.cls_gain * cfg.cross_kd_gain,
+        dfl_gain: cfg.dfl_gain * cfg.cross_kd_gain,
+        ..cfg.clone()
+    };
+    run(&bx, &cx, &eff)
 }
 
 /// Zero-adapter CrossKD distillation loss for student cross-head raw outputs
@@ -83,29 +104,16 @@ pub fn cross_kd_loss_with_context(
     gt_asg: Option<&crate::loss::BatchAssignment>,
     anchor_ver_w: Option<&Tensor>,
 ) -> Result<DistillLoss> {
-    check_cross_gain(cfg.cross_kd_gain)?;
-    let (bx, cx) = (as_f32_student(student_cross_box)?, as_f32_student(student_cross_cls)?);
-    if cfg.cross_kd_gain == 0.0 {
-        let ((b, nc, a), (b2, ch, a2)) = (cx.dims3()?, bx.dims3()?);
-        let r = ch / 4;
-        if (b2, a2) != (b, a)
-            || ch != 4 * r
-            || r == 0
-            || targets.cls_prob.dims() != [b, nc, a]
-            || targets.box_weight.dims() != [b, 4, r, a]
-        {
-            return Err(invalid(format!(
-                "cross_kd_loss: student box {} / cls {} do not match targets {} / {}",
-                bx.shape(),
-                cx.shape(),
-                targets.box_weight.shape(),
-                targets.cls_prob.shape()
-            )));
-        }
-        return zero_cross_loss(&bx, &cx);
-    }
-    let eff = scaled_cfg(cfg);
-    distill_loss_with_context(&bx, &cx, targets, target_score_sum, &eff, gt_asg, anchor_ver_w)
+    run_cross_kd(
+        "cross_kd_loss",
+        (student_cross_box, student_cross_cls),
+        (&targets.box_weight, &targets.cls_prob),
+        cfg,
+        |b, nc, ch, a| {
+            targets.cls_prob.dims() == [b, nc, a] && targets.box_weight.dims() == [b, 4, ch / 4, a]
+        },
+        |bx, cx, eff| distill_loss_with_context(bx, cx, targets, target_score_sum, eff, gt_asg, anchor_ver_w),
+    )
 }
 
 /// Fused GPU CrossKD distillation loss reusing [`super::distill_loss_fused`], scaled by
@@ -140,26 +148,14 @@ pub fn cross_kd_loss_fused_with_context(
     cfg: &DistillConfig,
     gt_asg: Option<&folo_gpu::detect::Assignment>,
 ) -> Result<DistillLoss> {
-    check_cross_gain(cfg.cross_kd_gain)?;
-    let (bx, cx) = (as_f32_student(student_cross_box)?, as_f32_student(student_cross_cls)?);
-    if cfg.cross_kd_gain == 0.0 {
-        let ((b, nc, a), (b2, ch, a2)) = (cx.dims3()?, bx.dims3()?);
-        if (b2, a2) != (b, a)
-            || !ch.is_multiple_of(4)
-            || ch == 0
-            || teacher_box.dims() != [b, ch, a]
-            || teacher_cls.dims() != [b, nc, a]
-        {
-            return Err(invalid(format!(
-                "cross_kd_loss_fused: student box {} / cls {} do not match teacher {} / {}",
-                bx.shape(),
-                cx.shape(),
-                teacher_box.shape(),
-                teacher_cls.shape()
-            )));
-        }
-        return zero_cross_loss(&bx, &cx);
-    }
-    let eff = scaled_cfg(cfg);
-    distill_loss_fused_with_context(&bx, &cx, teacher_box, teacher_cls, target_score_sum, &eff, gt_asg)
+    run_cross_kd(
+        "cross_kd_loss_fused",
+        (student_cross_box, student_cross_cls),
+        (teacher_box, teacher_cls),
+        cfg,
+        |b, nc, ch, a| teacher_box.dims() == [b, ch, a] && teacher_cls.dims() == [b, nc, a],
+        |bx, cx, eff| {
+            distill_loss_fused_with_context(bx, cx, teacher_box, teacher_cls, target_score_sum, eff, gt_asg)
+        },
+    )
 }

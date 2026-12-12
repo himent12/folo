@@ -43,21 +43,23 @@ pub fn fake_quantize(t: &Tensor, q: QParam) -> Result<Tensor> {
     Ok(Tensor::from_vec(v, t.dims().to_vec())?)
 }
 
-/// Round every channel `ch` of `t` (`[N, C, H, W]`) onto `grids[ch]`.
-pub fn fake_quantize_per_channel(t: &Tensor, grids: &[QParam]) -> Result<Tensor> {
+fn map_per_channel(t: &Tensor, grids: &[QParam], f: impl Fn(f32, QParam) -> f32) -> Result<Tensor> {
     let (n, c, h, w) = t.dims4()?;
-    assert_eq!(grids.len(), c, "fake_quantize_per_channel: grids length");
+    assert_eq!(grids.len(), c, "map_per_channel: grids length");
     let hw = h * w;
     let mut v = t.to_vec::<f32>()?;
     for img in 0..n {
-        for (ch, g) in grids.iter().enumerate() {
+        for (ch, &g) in grids.iter().enumerate() {
             let base = (img * c + ch) * hw;
-            for x in &mut v[base..base + hw] {
-                *x = g.dequantize(g.quantize(*x));
-            }
+            v[base..base + hw].iter_mut().for_each(|x| *x = f(*x, g));
         }
     }
     Ok(Tensor::from_vec(v, [n, c, h, w])?)
+}
+
+/// Round every channel `ch` of `t` (`[N, C, H, W]`) onto `grids[ch]`.
+pub fn fake_quantize_per_channel(t: &Tensor, grids: &[QParam]) -> Result<Tensor> {
+    map_per_channel(t, grids, |x, g| g.dequantize(g.quantize(x)))
 }
 
 /// `w` (`[O, C, kh, kw]`) on the s8 grid of the int8 plan, given the scale of each input channel:
@@ -127,20 +129,33 @@ impl<'a> FakeQuant<'a> {
         self.wrap(t, src.q, grids, is_f32)
     }
 
-    /// Quantise `u8` stem input `xq` (`[N, in_c, H, W]` with integer pixel values `0..=255`) and run the exact
-    /// integer-code stem conv + scale/bias/`silu_q8` epilogue matching `q8::stem_u8` / `SPD(2×2)` stem.
-    fn run_u8_stem(
+    fn wrap_conv_out(&mut self, y: Tensor, q: QParam, grids: Vec<QParam>, keep_f32: bool) -> Result<Fq> {
+        if keep_f32 {
+            Ok(self.wrap(y, q, grids, true))
+        } else {
+            let t = fake_quantize_per_channel(&y, &grids)?;
+            Ok(self.wrap(t, q, grids, false))
+        }
+    }
+
+    fn stem_inner(
         &mut self,
+        name: &str,
         conv: &ConvBnAct,
-        xq: &Tensor,
         in_c: usize,
-        q: QParam,
-        grids: Vec<QParam>,
+        able: bool,
+        quant_in: impl FnOnce() -> Result<Tensor>,
+        f32_out: impl FnOnce() -> Result<Tensor>,
     ) -> Result<Fq> {
-        let pixel_grids = vec![QParam { scale: PIXEL_SCALE, zero: 0 }; in_c];
-        let y = run_quant_conv_parts(ConvView::from_cba(conv), &[xq], &[pixel_grids.as_slice()], false)?;
-        let t = fake_quantize_per_channel(&y, &grids)?;
-        Ok(self.wrap(t, q, grids, false))
+        let q = self.cal.param(name)?;
+        let grids = self.cal.channel_params(name, conv.conv.config().out_channels)?;
+        if self.cal.u8_stem && !self.cal.is_f32(name) && able {
+            let pixel_grids = vec![QParam { scale: PIXEL_SCALE, zero: 0 }; in_c];
+            let y = run_quant_conv_parts(ConvView::from_cba(conv), &[&quant_in()?], &[&pixel_grids], false)?;
+            self.wrap_conv_out(y, q, grids, false)
+        } else {
+            Ok(self.wrap(f32_out()?, q, grids, true))
+        }
     }
 
     fn conv_inner(
@@ -162,12 +177,7 @@ impl<'a> FakeQuant<'a> {
             }
             None => y,
         };
-        if ran_f32 || force_f32_out {
-            Ok(self.wrap(y, q, grids, true))
-        } else {
-            let t = fake_quantize_per_channel(&y, &grids)?;
-            Ok(self.wrap(t, q, grids, false))
-        }
+        self.wrap_conv_out(y, q, grids, ran_f32 || force_f32_out)
     }
 
     /// Quantise `a` onto its boundary grid if it is still deferred `f32`, else return it as-is.
@@ -305,19 +315,7 @@ fn run_quant_conv_parts(
 
 /// Recover integer `(q - z)` values from dequantised `t` without `1 / scale` weight blowup.
 fn divide_by_scales(t: &Tensor, grids: &[QParam]) -> Result<Tensor> {
-    let (n, c, h, w) = t.dims4()?;
-    let hw = h * w;
-    let mut v = t.to_vec::<f32>()?;
-    for img in 0..n {
-        for (ch, g) in grids.iter().enumerate().take(c) {
-            let inv = g.inv();
-            let base = (img * c + ch) * hw;
-            for x in &mut v[base..base + hw] {
-                *x = (*x * inv).round_ties_even();
-            }
-        }
-    }
-    Ok(Tensor::from_vec(v, [n, c, h, w])?)
+    map_per_channel(t, grids, |x, g| (x * g.inv()).round_ties_even())
 }
 
 /// Quantise `w[:, ch0..ch0 + pg.len()] * pg[ic].scale` per output channel and return `(q as f32, scale [o])`
@@ -357,43 +355,34 @@ impl Exec for FakeQuant<'_> {
         if !stem.spd {
             return self.stem(name, &stem.conv, x);
         }
-        let conv = &stem.conv;
-        let q = self.cal.param(name)?;
-        let grids = self.cal.channel_params(name, conv.conv.config().out_channels)?;
-        if self.cal.u8_stem && !self.cal.is_f32(name) && spd_stem_int8_able(conv, dims4(x)).is_some() {
-            let xq = space_to_depth_2x2(&quantize_pixels_tensor(x)?)?;
-            self.run_u8_stem(conv, &xq, 12, q, grids)
-        } else {
-            let y = stem.forward(x)?;
-            Ok(self.wrap(y, q, grids, true))
-        }
+        self.stem_inner(
+            name,
+            &stem.conv,
+            12,
+            spd_stem_int8_able(&stem.conv, dims4(x)).is_some(),
+            || space_to_depth_2x2(&quantize_pixels_tensor(x)?),
+            || stem.forward(x),
+        )
     }
 
     fn rep_conv(&mut self, name: &str, rep: &WsQARepConv3x3, x: &Fq, out_f32: bool) -> Result<Fq> {
-        let q = self.cal.param(name)?;
-        let grids = self.cal.channel_params(name, rep.out_channels)?;
+        let (q, grids) = (self.cal.param(name)?, self.cal.channel_params(name, rep.out_channels)?);
         let Some(view) = ConvView::from_rep(rep) else {
             return Ok(self.wrap(rep.forward(&x.t)?, q, grids, true));
         };
         let (y, ran_f32) = self.run_view(name, view, &[x], None)?;
-        if ran_f32 || out_f32 {
-            Ok(self.wrap(y, q, grids, true))
-        } else {
-            let t = fake_quantize_per_channel(&y, &grids)?;
-            Ok(self.wrap(t, q, grids, false))
-        }
+        self.wrap_conv_out(y, q, grids, ran_f32 || out_f32)
     }
 
     fn stem(&mut self, name: &str, conv: &ConvBnAct, x: &Tensor) -> Result<Fq> {
-        let q = self.cal.param(name)?;
-        let grids = self.cal.channel_params(name, conv.conv.config().out_channels)?;
-        if self.cal.u8_stem && !self.cal.is_f32(name) && stem_int8_able(conv, dims4(x)).is_some() {
-            let xq = quantize_pixels_tensor(x)?;
-            self.run_u8_stem(conv, &xq, 3, q, grids)
-        } else {
-            let y = conv.forward(x)?;
-            Ok(self.wrap(y, q, grids, true))
-        }
+        self.stem_inner(
+            name,
+            conv,
+            3,
+            stem_int8_able(conv, dims4(x)).is_some(),
+            || quantize_pixels_tensor(x),
+            || conv.forward(x),
+        )
     }
 
     fn conv(&mut self, name: &str, conv: &ConvBnAct, parts: &[&Fq], res: Option<&Fq>) -> Result<Fq> {

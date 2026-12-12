@@ -49,31 +49,15 @@ fn fuse_boxes_lone_precision_cluster_rules_and_infinities() {
             < 1e-4
     );
 
+    let fb0 = |bs: &[Xyxy], sc: &[f32], cl: &[u32]| fuse_boxes(&[0], bs, sc, cl, false, 0.75, None)[0];
     let cb = [b(0., 0., 10., 10.), b(0., 0., 10., 7.5), b(0., 0., 10., 7.0)];
-    assert_eq!(fuse_boxes(&[0], &cb, &[0.5; 3], &[0; 3], false, 0.75, None)[0].y2, 8.75);
-    assert_eq!(fuse_boxes(&[0], &cb, &[0.0; 3], &[0; 3], false, 0.75, None)[0], cb[0]);
+    assert_eq!(fb0(&cb, &[0.5; 3], &[0; 3]).y2, 8.75);
+    assert_eq!(fb0(&cb, &[0.0; 3], &[0; 3]), cb[0]);
     assert_eq!(
-        fuse_boxes(
-            &[0],
-            &[cb[0], b(0., 0., 10., 9.), cb[1], cb[2]],
-            &[0.5, 0.9, 0.5, 0.5],
-            &[0, 1, 0, 0],
-            false,
-            0.75,
-            None
-        )[0]
-        .y2,
+        fb0(&[cb[0], b(0., 0., 10., 9.), cb[1], cb[2]], &[0.5, 0.9, 0.5, 0.5], &[0, 1, 0, 0]).y2,
         8.75
     );
-    let got_nan = fuse_boxes(
-        &[0],
-        &[b(0., 0., 10., 10.), b(f32::NAN, 0., 5., 10.)],
-        &[0.9, 0.8],
-        &[0, 0],
-        false,
-        0.75,
-        None,
-    )[0];
+    let got_nan = fb0(&[b(0., 0., 10., 10.), b(f32::NAN, 0., 5., 10.)], &[0.9, 0.8], &[0, 0]);
     assert!(got_nan.x1 == 0.0 && got_nan.is_finite());
 
     let ib = [b(10., 10., 50., 50.), b(14., 14., 54., 54.)];
@@ -88,40 +72,20 @@ fn fuse_boxes_lone_precision_cluster_rules_and_infinities() {
 
 #[test]
 fn sebf_ownership_outliers_fallback_determinism_and_agnostic_parity() {
+    let sebf0 = |kept, bs, sc, cl, ag, iou, own, nms_iou| {
+        fuse_boxes_sebf(kept, bs, sc, cl, ag, iou, own, nms_iou, None)
+    };
     let boxes = [b(0., 0., 100., 100.), b(24., 0., 124., 100.), b(12., 0., 112., 100.)];
-    let sebf = fuse_boxes_sebf(
-        &[0, 1],
-        &boxes,
-        &[0.9, 0.85, 0.8],
-        &[0; 3],
-        false,
-        0.75,
-        Some(&[0, 1, 0]),
-        0.78,
-        None,
-    );
+    let sebf = sebf0(&[0, 1], &boxes, &[0.9, 0.85, 0.8], &[0; 3], false, 0.75, Some(&[0, 1, 0]), 0.78);
     assert!(sebf[1] == boxes[1] && sebf[0].x1 > 0.0 && sebf[0].x1 < 12.0);
 
     let out_b = [b(0., 0., 100., 100.), b(0., 0., 100., 100.), b(0., 0., 100., 100.), b(0., 0., 120., 100.)];
     let dfl = fuse_boxes(&[0], &out_b, &[0.9, 0.85, 0.8, 0.8], &[0; 4], false, 0.75, None)[0];
-    let sebf_o = fuse_boxes_sebf(
-        &[0],
-        &out_b,
-        &[0.9, 0.85, 0.8, 0.8],
-        &[0; 4],
-        false,
-        0.75,
-        Some(&[0; 4]),
-        0.78,
-        None,
-    )[0];
+    let sebf_o = sebf0(&[0], &out_b, &[0.9, 0.85, 0.8, 0.8], &[0; 4], false, 0.75, Some(&[0; 4]), 0.78)[0];
     assert!(sebf_o.x2 < dfl.x2);
 
     let nan_b = [b(0., 0., 10., 10.), b(f32::NAN, 0., 5., 10.)];
-    assert_eq!(
-        fuse_boxes_sebf(&[0], &nan_b, &[0.9, 0.8], &[0, 0], false, 0.75, Some(&[0, 0]), 0.78, None)[0],
-        nan_b[0]
-    );
+    assert_eq!(sebf0(&[0], &nan_b, &[0.9, 0.8], &[0, 0], false, 0.75, Some(&[0, 0]), 0.78)[0], nan_b[0]);
 
     let inv_b = [b(0., 0., 10., 10.), b(-6., 0., 4., 10.), b(6., 0., 16., 10.)];
     let inv_p = |j: usize| match j {
@@ -146,10 +110,7 @@ fn sebf_ownership_outliers_fallback_determinism_and_agnostic_parity() {
     let dets =
         nms_detections(&[det(owned_b[0], 0.9, 0), det(owned_b[1], 0.8, 1), det(owned_b[2], 0.7, 2)], &cfg);
     assert!(dets.len() == 2 && dets[1].bbox == owned_b[1]);
-    assert_eq!(
-        fuse_boxes_sebf(&[0, 1], &owned_b, &[0.9, 0.8, 0.7], &[0, 1, 2], true, 0.78, None, 0.78, None)[1],
-        owned_b[1]
-    );
+    assert_eq!(sebf0(&[0, 1], &owned_b, &[0.9, 0.8, 0.7], &[0, 1, 2], true, 0.78, None, 0.78)[1], owned_b[1]);
 
     let nan_ag = [b(f32::NAN, 0., 5.5, 10.), b(1.2, 0., 11.2, 10.), b(0., 0., 10., 10.)];
     let nan_in: Vec<Detection> =
@@ -157,7 +118,7 @@ fn sebf_ownership_outliers_fallback_determinism_and_agnostic_parity() {
     let nan_dets = nms_detections(&nan_in, &cfg);
     assert!(nan_dets.len() == 2 && nan_dets[1].bbox != nan_ag[1]);
     assert_eq!(
-        fuse_boxes_sebf(&[0, 1], &nan_ag, &[0.9, 0.8, 0.7], &[0, 1, 2], true, 0.78, None, 0.78, None)[1],
+        sebf0(&[0, 1], &nan_ag, &[0.9, 0.8, 0.7], &[0, 1, 2], true, 0.78, None, 0.78)[1],
         nan_dets[1].bbox
     );
 
@@ -171,18 +132,8 @@ fn sebf_ownership_outliers_fallback_determinism_and_agnostic_parity() {
     assert!(elc_dets.iter().find(|d| d.bbox == nan_ag[1]).unwrap().score > solo);
 
     let cross = [b(0., 0., 10., 10.), b(2., 0., 12., 10.), b(1., 0., 11., 10.)];
-    let w_own = fuse_boxes_sebf(
-        &[0, 1],
-        &cross,
-        &[0.9, 0.8, 0.7],
-        &[0, 1, 1],
-        true,
-        0.75,
-        Some(&[0, 1, 0]),
-        0.75,
-        None,
-    );
-    let wo_own = fuse_boxes_sebf(&[0, 1], &cross, &[0.9, 0.8, 0.7], &[0, 1, 1], true, 0.75, None, 0.75, None);
+    let w_own = sebf0(&[0, 1], &cross, &[0.9, 0.8, 0.7], &[0, 1, 1], true, 0.75, Some(&[0, 1, 0]), 0.75);
+    let wo_own = sebf0(&[0, 1], &cross, &[0.9, 0.8, 0.7], &[0, 1, 1], true, 0.75, None, 0.75);
     assert!(wo_own == w_own && wo_own[1] == cross[1]);
 
     let det_b: Vec<Xyxy> =
@@ -304,20 +255,18 @@ fn dfl_cgr_diou_matches_concentric_duplicates_and_relaxes_offset_crowd_repulsion
     assert_eq!(encoded, "\"dfl-cgr-diou\"");
     assert_eq!(serde_json::from_str::<ScoreRule>(&encoded).unwrap(), ScoreRule::DflCgrDiou);
 
+    let pair_scores = |bs: &[Xyxy], sc: &[f32]| {
+        (
+            dfl_cgr_scores(&[0, 1], bs, bs, sc, &[0, 0], Some(&[0, 1]), 0.78, None, None),
+            dfl_cgr_diou_scores(&[0, 1], bs, bs, sc, &[0, 0], Some(&[0, 1]), 0.78, None, None),
+        )
+    };
     // Concentric duplicate (same center, rho = 0): DIoU == IoU, so scores match `dfl_cgr_scores` identically.
-    let conc = [b(0., 0., 100., 100.), b(8., 8., 92., 92.)];
-    let cgr_conc =
-        dfl_cgr_scores(&[0, 1], &conc, &conc, &[0.9, 0.5], &[0, 0], Some(&[0, 1]), 0.78, None, None);
-    let diou_conc =
-        dfl_cgr_diou_scores(&[0, 1], &conc, &conc, &[0.9, 0.5], &[0, 0], Some(&[0, 1]), 0.78, None, None);
+    let (cgr_conc, diou_conc) = pair_scores(&[b(0., 0., 100., 100.), b(8., 8., 92., 92.)], &[0.9, 0.5]);
     assert_eq!(diou_conc, cgr_conc);
 
     // Adjacent overlapping same-class objects (e.g. crowded RBCs/pills): offset centers reduce false repulsion.
-    let crowd = [b(0., 0., 100., 100.), b(35., 0., 135., 100.)];
-    let cgr_crowd =
-        dfl_cgr_scores(&[0, 1], &crowd, &crowd, &[0.9, 0.6], &[0, 0], Some(&[0, 1]), 0.78, None, None);
-    let diou_crowd =
-        dfl_cgr_diou_scores(&[0, 1], &crowd, &crowd, &[0.9, 0.6], &[0, 0], Some(&[0, 1]), 0.78, None, None);
+    let (cgr_crowd, diou_crowd) = pair_scores(&[b(0., 0., 100., 100.), b(35., 0., 135., 100.)], &[0.9, 0.6]);
     assert_eq!(diou_crowd[0], cgr_crowd[0], "highest-scoring box receives no repulsion");
     assert!(
         diou_crowd[1] > cgr_crowd[1],

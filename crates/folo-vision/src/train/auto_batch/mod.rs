@@ -337,10 +337,7 @@ pub fn probe_batch_size(device: Device, req: &AutoBatchRequest) -> Result<Option
 }
 
 fn opt_min(a: Option<usize>, b: Option<usize>) -> Option<usize> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (a, b) => a.or(b),
-    }
+    a.into_iter().chain(b).min()
 }
 
 /// Deterministic auto-batch planner over any [`MemoryBudget`] (live GPU or mock limits/usage in tests).

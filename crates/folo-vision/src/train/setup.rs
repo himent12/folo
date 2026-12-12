@@ -92,9 +92,6 @@ impl Trainer {
                 (mc.head, mc.iou_head, mc.spd_stem, mc.plus, mc.fullpad) =
                     (cfg.head.as_str().into(), src.iou_head, src.spd_stem, src.plus, src.fullpad);
                 apply_v2_overrides(&cfg, &mut mc);
-                if cfg.loss.uses_focal_bias_prior() {
-                    mc.mal_bias_prior = Some(true);
-                }
                 Some(mc)
             })?
         });
@@ -294,9 +291,6 @@ impl Trainer {
                 mc.head = cfg.head.as_str().into();
                 if cfg.is_v2() {
                     apply_v2_overrides(&cfg, &mut mc);
-                    if cfg.loss.uses_focal_bias_prior() {
-                        mc.mal_bias_prior = Some(true);
-                    }
                 }
                 mc
             }
@@ -429,17 +423,12 @@ impl Trainer {
 }
 
 fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
-    if let Some(v) = cfg.v2_plus {
-        mc.plus = Some(v);
-    }
-    if let Some(v) = cfg.v2_iou_head {
-        mc.iou_head = Some(v);
-    }
-    if let Some(v) = cfg.v2_spd_stem {
-        mc.spd_stem = Some(v);
-    }
-    if let Some(v) = cfg.v2_fullpad {
-        mc.fullpad = Some(v);
+    mc.plus = cfg.v2_plus.or(mc.plus);
+    mc.iou_head = cfg.v2_iou_head.or(mc.iou_head);
+    mc.spd_stem = cfg.v2_spd_stem.or(mc.spd_stem);
+    mc.fullpad = cfg.v2_fullpad.or(mc.fullpad);
+    if cfg.loss.uses_focal_bias_prior() {
+        mc.mal_bias_prior = Some(true);
     }
 }
 

@@ -441,18 +441,10 @@ impl TrainConfig {
             },
             ..base
         };
-        if let Some(cos_lr) = c.cos_lr {
-            cfg.cos_lr = cos_lr;
-        }
-        if let Some(patience) = c.patience {
-            cfg.patience = patience;
-        }
-        if let Some(lrf) = c.lrf {
-            cfg.lrf = f32_decimal(lrf);
-        }
-        if let Some(warmup_epochs) = c.warmup_epochs {
-            cfg.warmup_epochs = f32_decimal(warmup_epochs);
-        }
+        cfg.cos_lr = c.cos_lr.unwrap_or(cfg.cos_lr);
+        cfg.patience = c.patience.unwrap_or(cfg.patience);
+        cfg.lrf = c.lrf.map_or(cfg.lrf, f32_decimal);
+        cfg.warmup_epochs = c.warmup_epochs.map_or(cfg.warmup_epochs, f32_decimal);
         Ok(cfg)
     }
     /// Whether `arch` selects a FOLO v2-Iso model (`folo2-n` … `folo2-x`).
@@ -475,77 +467,57 @@ impl TrainConfig {
 
     /// Check every field against docs/API.md's limits and MODEL.md §8.1.
     pub fn validate(&self) -> Result<()> {
-        let bad = |m: String| Err(Error::Config(m));
-        let nonneg = |k: &str, v: f64| {
-            if v.is_finite() && v >= 0.0 {
-                Ok(())
-            } else {
-                Err(Error::Config(format!("{k} must be a finite number >= 0, got {v}")))
-            }
-        };
+        macro_rules! check {
+            ($cond:expr, $($arg:tt)+) => {
+                if !$cond {
+                    return Err(Error::Config(format!($($arg)+)));
+                }
+            };
+        }
         self.scale()?;
         let (m, l) = (&self.musgd, &self.loss);
         let (lo, hi) = (super::MIN_AUTO_BATCH_UTILIZATION, super::MAX_AUTO_BATCH_UTILIZATION);
-        if !(1..=10_000).contains(&self.epochs) {
-            return bad(format!("epochs must be in 1..=10000, got {}", self.epochs));
-        }
-        if !(1..=1024).contains(&self.batch) {
-            return bad(format!("batch must be in 1..=1024, got {}", self.batch));
-        }
-        if !self.imgsz.is_multiple_of(32) || !(64..=4096).contains(&self.imgsz) {
-            return bad(format!(
-                "imgsz must be a multiple of 32 in 64..=4096 for training, got {}",
-                self.imgsz
-            ));
-        }
-        if !(self.lr0 > 0.0 && self.lr0 < 10.0) {
-            return bad(format!("lr0 must be in (0, 10), got {}", self.lr0));
-        }
-        if !(self.lrf > 0.0 && self.lrf <= 1.0) {
-            return bad(format!("lrf must be in (0, 1], got {}", self.lrf));
-        }
+        check!((1..=10_000).contains(&self.epochs), "epochs must be in 1..=10000, got {}", self.epochs);
+        check!((1..=1024).contains(&self.batch), "batch must be in 1..=1024, got {}", self.batch);
+        check!(
+            self.imgsz.is_multiple_of(32) && (64..=4096).contains(&self.imgsz),
+            "imgsz must be a multiple of 32 in 64..=4096 for training, got {}",
+            self.imgsz
+        );
+        check!(self.lr0 > 0.0 && self.lr0 < 10.0, "lr0 must be in (0, 10), got {}", self.lr0);
+        check!(self.lrf > 0.0 && self.lrf <= 1.0, "lrf must be in (0, 1], got {}", self.lrf);
         for (name, v) in [("momentum", self.momentum), ("warmup_momentum", self.warmup_momentum)] {
-            if !(0.0..1.0).contains(&v) {
-                return bad(format!("{name} must be in [0, 1), got {v}"));
-            }
+            check!((0.0..1.0).contains(&v), "{name} must be in [0, 1), got {v}");
         }
-        if self.nbs == 0 {
-            return bad("nbs must be at least 1".into());
-        }
-        if self.val_batch > 4096 {
-            return bad(format!("val_batch must be at most 4096, got {}", self.val_batch));
-        }
-        if !(1..=AUTO_RULE).contains(&self.auto_rule) {
-            return bad(format!("auto_rule must be in 1..={AUTO_RULE}, got {}", self.auto_rule));
-        }
-        if l.tal.topk == 0 || l.tal.topk2 == Some(0) {
-            return bad("loss.tal.topk and loss.tal.topk2 must be at least 1".into());
-        }
-        if !(self.auto_batch_target.is_finite() && (lo..=hi).contains(&self.auto_batch_target)) {
-            return bad(format!(
-                "auto_batch_target must be a finite number in {lo}..={hi}, got {}",
-                self.auto_batch_target
-            ));
-        }
-        if !(self.wsd_decay_fraction.is_finite() && (0.01..=0.95).contains(&self.wsd_decay_fraction)) {
-            return bad(format!(
-                "wsd_decay_fraction must be a finite number in 0.01..=0.95, got {}",
-                self.wsd_decay_fraction
-            ));
-        }
-        if self.restarts_cycles == 0 {
-            return bad("restarts_cycles must be at least 1".into());
-        }
-        if !self.is_v2()
-            && (self.v2_plus.is_some()
-                || self.v2_iou_head.is_some()
-                || self.v2_spd_stem.is_some()
-                || self.v2_fullpad.is_some())
-        {
-            return bad(
-                "v2_plus / v2_iou_head / v2_spd_stem / v2_fullpad apply only to folo2-* models".into()
-            );
-        }
+        check!(self.nbs > 0, "nbs must be at least 1");
+        check!(self.val_batch <= 4096, "val_batch must be at most 4096, got {}", self.val_batch);
+        check!(
+            (1..=AUTO_RULE).contains(&self.auto_rule),
+            "auto_rule must be in 1..={AUTO_RULE}, got {}",
+            self.auto_rule
+        );
+        check!(
+            l.tal.topk > 0 && l.tal.topk2 != Some(0),
+            "loss.tal.topk and loss.tal.topk2 must be at least 1"
+        );
+        check!(
+            self.auto_batch_target.is_finite() && (lo..=hi).contains(&self.auto_batch_target),
+            "auto_batch_target must be a finite number in {lo}..={hi}, got {}",
+            self.auto_batch_target
+        );
+        check!(
+            self.wsd_decay_fraction.is_finite() && (0.01..=0.95).contains(&self.wsd_decay_fraction),
+            "wsd_decay_fraction must be a finite number in 0.01..=0.95, got {}",
+            self.wsd_decay_fraction
+        );
+        check!(self.restarts_cycles > 0, "restarts_cycles must be at least 1");
+        check!(
+            self.is_v2()
+                || [self.v2_plus, self.v2_iou_head, self.v2_spd_stem, self.v2_fullpad]
+                    .iter()
+                    .all(Option::is_none),
+            "v2_plus / v2_iou_head / v2_spd_stem / v2_fullpad apply only to folo2-* models"
+        );
         for (k, v) in [
             ("weight_decay", self.weight_decay),
             ("warmup_epochs", self.warmup_epochs),
@@ -563,26 +535,27 @@ impl TrainConfig {
             ("loss.tal.min_box_size", l.tal.min_box_size as f64),
             ("iou_loss_gain", self.iou_loss_gain as f64),
         ] {
-            nonneg(k, v)?;
+            check!(v.is_finite() && v >= 0.0, "{k} must be a finite number >= 0, got {v}");
+        }
+        for (k, v) in
+            [("wd_eff", self.wd_eff), ("transfer_bias_lr_cap", self.transfer_bias_lr_cap.map(f64::from))]
+        {
+            if let Some(v) = v {
+                check!(v.is_finite() && v >= 0.0, "{k} must be a finite number >= 0, got {v}");
+            }
         }
         for (k, v) in [
             ("loss.tal.eps", l.tal.eps as f64),
             ("cls_lr_close_scale", self.cls_lr_close_scale),
             ("backbone_lr_scale", self.backbone_lr_scale),
         ] {
-            if !(v.is_finite() && v > 0.0) {
-                return bad(format!("{k} must be a finite number > 0, got {v}"));
-            }
+            check!(v.is_finite() && v > 0.0, "{k} must be a finite number > 0, got {v}");
         }
-        if let Some(w) = self.wd_eff {
-            nonneg("wd_eff", w)?;
-        }
-        if let Some(cap) = self.transfer_bias_lr_cap {
-            nonneg("transfer_bias_lr_cap", cap as f64)?;
-        }
-        if !(self.multi_scale.is_finite() && (0.0..=0.5).contains(&self.multi_scale)) {
-            return bad(format!("multi_scale must be in 0..=0.5, got {}", self.multi_scale));
-        }
+        check!(
+            self.multi_scale.is_finite() && (0.0..=0.5).contains(&self.multi_scale),
+            "multi_scale must be in 0..=0.5, got {}",
+            self.multi_scale
+        );
         self.augment.validate().map_err(|e| Error::Config(format!("augment: {e}")))?;
         l.validate_params().map_err(Error::Config)?;
         if let Some(d) = &self.distill {

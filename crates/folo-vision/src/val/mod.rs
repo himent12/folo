@@ -253,46 +253,18 @@ fn validate_counted_inner(
     let (ev, samples, kept, from_pairs) = std::thread::scope(|scope| -> Result<_> {
         let tx = tx;
         let post = scope.spawn(|| -> Result<Post> {
-            let mut post =
-                Post { ev, samples: Vec::new(), kept: Vec::new(), index: 0, most: &most, from_pairs: 0 };
+            let mut post = Post::new(ev, &most);
             for d in rx {
                 post.add(d, &*ds, cfg)?;
             }
             Ok(post)
         });
-        let feed_rx = gpu_ctx.clone().map(|ctx| {
-            let iter = loader.epoch(0);
-            let recycler = iter.recycler();
-            let (feed_tx, feed_rx) = std::sync::mpsc::sync_channel::<Result<(Batch, folo_gpu::Staged)>>(1);
-            scope.spawn(move || {
-                for b in iter {
-                    let item = b.map_err(Error::from).and_then(|mut b| {
-                        let staged = ctx.stage(&b.images_u8).map_err(|e| Error::Core(e.into()))?;
-                        recycler.recycle_batch(&mut b);
-                        Ok((b, staged))
-                    });
-                    let failed = item.is_err();
-                    if feed_tx.send(item).is_err() || failed {
-                        return;
-                    }
-                }
-            });
-            feed_rx
-        });
-        let (mut sync_iter, dtype) = (feed_rx.is_none().then(|| loader.epoch(0)), model.dtype());
-        while let Some(item) = match (&feed_rx, &mut sync_iter) {
-            (Some(rx), _) => rx.recv().ok().map(|r| r.map(|(b, st)| (b, Some(st)))),
-            (None, Some(it)) => it.next().map(|r| r.map(|b| (b, None)).map_err(Error::from)),
-            (None, None) => None,
-        } {
+        let (mut source, dtype) = (crate::train::feed::batch_source(loader.epoch(0), device)?, model.dtype());
+        for item in source.by_ref() {
             let (mut batch, staged) = item?;
             let truths = batch_truths(&batch);
-            let x = match (&gpu_ctx, staged) {
-                (Some(ctx), Some(st)) => {
-                    crate::train::feed::staged_tensor_as(ctx, device, &st, batch.shape, dtype)?
-                }
-                _ => batch_tensor(&mut batch, device, dtype)?,
-            };
+            let x =
+                crate::train::feed::load_batch_tensor(gpu_ctx.as_ref(), device, &mut batch, staged, dtype)?;
             let det_out = {
                 let _g = folo_core::no_grad();
                 model.forward_head(&x, head)?
@@ -342,7 +314,7 @@ fn validate_counted_inner(
                 break;
             }
         }
-        drop((feed_rx, sync_iter, tx));
+        drop((source, tx));
         let post = post.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?;
         Ok((post.ev, post.samples, post.kept, post.from_pairs))
     })?;
@@ -383,22 +355,7 @@ fn check_config_inner(model: &ValModel<'_>, classes: usize, cfg: &ValConfig) -> 
     if let Some(map) = &n.per_class_conf {
         validate_per_class_conf(map)?;
     }
-    if let Some(sigma) = n.nms_kind.gaussian_sigma()
-        && (!sigma.is_finite() || sigma <= 0.0)
-    {
-        return Err(Error::Config(format!(
-            "validation Gaussian NMS sigma must be finite and > 0; got {sigma}"
-        )));
-    }
-    if n.nms_kind.is_soft()
-        && (n.score != crate::fusion::ScoreRule::None || n.fusion == crate::fusion::BoxFusion::Sebf)
-    {
-        return Err(Error::Config(
-            "validation cannot combine Soft-NMS or Matrix-NMS with ScoreRule rescoring or BoxFusion::Sebf \
-             (score-decaying NMS has no hard suppression clusters)"
-                .into(),
-        ));
-    }
+    crate::predict::validate_nms_rules(n.nms_kind, n.score, n.fusion)?;
     if cfg.head.unwrap_or(model.head_mode()) == HeadMode::O2o && !model.has_o2o() {
         return Err(Error::Config(format!(
             "validation with head o2o needs a model with the one-to-one head; {} has head `{}`",
@@ -490,7 +447,11 @@ struct Post<'a> {
     from_pairs: usize,
 }
 
-impl Post<'_> {
+impl<'a> Post<'a> {
+    fn new(ev: Evaluator, most: &'a AtomicUsize) -> Self {
+        Post { ev, samples: Vec::new(), kept: Vec::new(), index: 0, most, from_pairs: 0 }
+    }
+
     fn add(&mut self, d: Decoded, ds: &dyn Dataset, cfg: &ValConfig) -> Result<()> {
         let Decoded { images, aux, nc, mode, truths, meta } = d;
         let run_images = |imgs: Vec<(Vec<Xyxy>, Vec<f32>)>, aux: &DflAux| -> Vec<Vec<Detection>> {
@@ -555,6 +516,12 @@ impl Post<'_> {
             } else {
                 self.ev.add_image(&clipped, &truths[i]);
             }
+            let unmap_dets = |min_score: Option<f32>| -> Vec<Detection> {
+                dets.iter()
+                    .filter(|d| min_score.is_none_or(|c| d.score >= c))
+                    .map(|d| Detection { bbox: unmap_box(meta, &d.bbox), ..*d })
+                    .collect()
+            };
             if self.index < cfg.samples {
                 self.samples.push(ValSample {
                     index: meta.index,
@@ -565,18 +532,11 @@ impl Post<'_> {
                         .iter()
                         .map(|t| Truth { bbox: unmap_box(meta, &t.bbox), class: t.class })
                         .collect(),
-                    pred: dets
-                        .iter()
-                        .filter(|d| d.score >= cfg.sample_conf)
-                        .map(|d| Detection { bbox: unmap_box(meta, &d.bbox), ..*d })
-                        .collect(),
+                    pred: unmap_dets(Some(cfg.sample_conf)),
                 });
             }
             if cfg.keep_detections {
-                self.kept.push((
-                    meta.index,
-                    dets.iter().map(|d| Detection { bbox: unmap_box(meta, &d.bbox), ..*d }).collect(),
-                ));
+                self.kept.push((meta.index, unmap_dets(None)));
             }
             self.index += 1;
         }

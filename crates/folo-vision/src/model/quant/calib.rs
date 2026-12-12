@@ -207,13 +207,10 @@ pub fn default_sensitivity_f32_convs(model: &FoloModel) -> Vec<String> {
 
 /// Sensitivity + cost-model default `f32_convs` for [`FoloV2Model`]: the P5 neck tail (`neck.out5.*`).
 pub fn default_sensitivity_f32_convs_v2(model: &FoloV2Model) -> Vec<String> {
-    let mut out = Vec::with_capacity(2 + model.neck.out5.reps.len());
-    out.push("neck.out5.cv1".into());
-    for j in 0..model.neck.out5.reps.len() {
-        out.push(format!("neck.out5.rep{j}"));
-    }
-    out.push("neck.out5.cv2".into());
-    out
+    std::iter::once("neck.out5.cv1".into())
+        .chain((0..model.neck.out5.reps.len()).map(|j| format!("neck.out5.rep{j}")))
+        .chain(std::iter::once("neck.out5.cv2".into()))
+        .collect()
 }
 
 fn collect_c3k2_names(prefix: &str, b: &C3k2, out: &mut Vec<String>) {
@@ -491,13 +488,11 @@ impl Exec for Observe<'_> {
     type A = Tensor;
 
     fn stem(&mut self, name: &str, conv: &ConvBnAct, x: &Tensor) -> Result<Tensor> {
-        let y = conv.forward(x)?;
-        self.record_ret(name, y)
+        self.record_ret(name, conv.forward(x)?)
     }
 
     fn stem_v2(&mut self, name: &str, stem: &StemV2, x: &Tensor) -> Result<Tensor> {
-        let y = stem.forward(x)?;
-        self.record_ret(name, y)
+        self.record_ret(name, stem.forward(x)?)
     }
 
     fn conv(
@@ -507,13 +502,11 @@ impl Exec for Observe<'_> {
         parts: &[&Tensor],
         res: Option<&Tensor>,
     ) -> Result<Tensor> {
-        let y = conv_f32(conv, parts, res)?;
-        self.record_ret(name, y)
+        self.record_ret(name, conv_f32(conv, parts, res)?)
     }
 
     fn rep_conv(&mut self, name: &str, rep: &WsQARepConv3x3, x: &Tensor, _out_f32: bool) -> Result<Tensor> {
-        let y = rep.forward(x)?;
-        self.record_ret(name, y)
+        self.record_ret(name, rep.forward(x)?)
     }
 
     fn conv_f32(&mut self, _name: &str, conv: &ConvBnAct, x: &Tensor) -> Result<Tensor> {
@@ -521,8 +514,7 @@ impl Exec for Observe<'_> {
     }
 
     fn quantize(&mut self, name: &str, x: &Tensor) -> Result<Tensor> {
-        self.cal.record(name, x)?;
-        Ok(x.clone())
+        self.record_ret(name, x.clone())
     }
 
     fn dequantize(&mut self, x: &Tensor) -> Result<Tensor> {
@@ -542,8 +534,7 @@ impl Exec for Observe<'_> {
     }
 
     fn space_to_depth2_parts(&mut self, x: &Tensor, _consumer_is_f32: bool) -> Result<[Tensor; 4]> {
-        let c = x.dims4()?.1;
-        let spd = space_to_depth_2x2(x)?;
+        let (c, spd) = (x.dims4()?.1, space_to_depth_2x2(x)?);
         Ok([spd.narrow(1, 0, c)?, spd.narrow(1, c, c)?, spd.narrow(1, 2 * c, c)?, spd.narrow(1, 3 * c, c)?])
     }
 
@@ -613,10 +604,6 @@ where
     calibrate_with(batches, method, |c, x| c.observe(model, x), || super::fingerprint(model))
 }
 
-/// [`calibrate`] on `images` images of `part` drawn at random by `seed` (all of them when it has fewer), letterboxed
-/// to `imgsz` as validation does, in batches of `batch` read by `workers` threads (`folo quantize`). Applies the
-/// sensitivity-aware selective-`f32` policy ([`Calibration::with_sensitivity_f32`] with
-/// [`super::SensitivityPolicy::default`]). Returns the calibration and the number of images.
 pub fn calibrate_sample(
     model: &FoloModel,
     part: &folo_data::FileDataset,
@@ -763,12 +750,9 @@ mod tests {
         assert!(cal.finish(Method::Percentile { p: 0.49 }).is_ok());
 
         let mut bad_cal = Calibrator::new();
-        let nan_t = Tensor::from_vec(vec![1.0f32, f32::NAN, 2.0, 3.0], [1, 1, 2, 2]).unwrap();
-        let err = bad_cal.record("stem", &nan_t).unwrap_err();
-        assert!(err.to_string().contains("non-finite"), "{err}");
-
-        let inf_t = Tensor::from_vec(vec![1.0f32, f32::INFINITY, 2.0, 3.0], [1, 1, 2, 2]).unwrap();
-        let err = bad_cal.record("stem", &inf_t).unwrap_err();
-        assert!(err.to_string().contains("non-finite"), "{err}");
+        for bad in [f32::NAN, f32::INFINITY] {
+            let t = Tensor::from_vec(vec![1.0f32, bad, 2.0, 3.0], [1, 1, 2, 2]).unwrap();
+            assert!(bad_cal.record("stem", &t).unwrap_err().to_string().contains("non-finite"));
+        }
     }
 }

@@ -115,27 +115,25 @@ impl DflAuxOutputs {
         if a == 0 {
             return Ok(DflAux::empty(t.dims()[0], wants, keep_strides.then_some(strides)));
         }
-        let raw = match raw {
-            Some(v) => v,
-            None => t.to_vec::<f32>()?,
-        };
+        let raw = raw.map_or_else(|| t.to_vec::<f32>(), Ok)?;
         let ch = dfl_stats_channels(wants.moments(), wants.ent);
-        let precision = wants.side.then(|| {
-            raw.chunks_exact(ch * a)
-                .map(|img| (0..a).map(|j| precision_from_moments(img, a, j, strides[j])).collect())
-                .collect()
-        });
-        let bin_precision = wants.bin.then(|| {
-            raw.chunks_exact(ch * a)
-                .map(|img| (0..a).map(|j| bin_precision_from_moments(img, a, j)).collect())
-                .collect()
-        });
-        let entropy = wants.ent.then(|| {
-            raw.chunks_exact(ch * a)
-                .map(|img| (0..a).map(|j| entropy_from_stats(img, a, j, wants.moments())).collect())
-                .collect()
-        });
-        Ok(DflAux { precision, bin_precision, entropy, strides: keep_strides.then_some(strides) })
+        fn unpack<T>(
+            want: bool,
+            raw: &[f32],
+            ch: usize,
+            a: usize,
+            f: impl Fn(&[f32], usize) -> T,
+        ) -> Option<Vec<Vec<T>>> {
+            want.then(|| raw.chunks_exact(ch * a).map(|img| (0..a).map(|j| f(img, j)).collect()).collect())
+        }
+        Ok(DflAux {
+            precision: unpack(wants.side, &raw, ch, a, |img, j| {
+                precision_from_moments(img, a, j, strides[j])
+            }),
+            bin_precision: unpack(wants.bin, &raw, ch, a, |img, j| bin_precision_from_moments(img, a, j)),
+            entropy: unpack(wants.ent, &raw, ch, a, |img, j| entropy_from_stats(img, a, j, wants.moments())),
+            strides: keep_strides.then_some(strides),
+        })
     }
 }
 

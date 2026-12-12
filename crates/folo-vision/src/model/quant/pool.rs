@@ -39,6 +39,7 @@ pub struct ScratchStats {
     pub allocs: u64,
 }
 
+#[derive(PartialEq, Eq)]
 struct ConvIdentity {
     weight_id: TensorId,
     bias_id: Option<TensorId>,
@@ -47,6 +48,7 @@ struct ConvIdentity {
 }
 
 impl ConvIdentity {
+    #[inline]
     fn from_view(conv: ConvView<'_>) -> Self {
         let cfg = conv.conv.config();
         ConvIdentity {
@@ -59,11 +61,7 @@ impl ConvIdentity {
 
     #[inline]
     fn matches(&self, conv: ConvView<'_>) -> bool {
-        let cfg = conv.conv.config();
-        self.weight_id == conv.conv.weight.id()
-            && self.bias_id == conv.conv.bias.as_ref().map(folo_core::Tensor::id)
-            && self.geometry == [cfg.in_channels, cfg.out_channels, cfg.kernel, cfg.stride, cfg.padding]
-            && self.silu == (conv.act == Activation::Silu)
+        *self == Self::from_view(conv)
     }
 }
 

@@ -201,6 +201,14 @@ impl<'a> QAct<'a> {
         }
     }
 
+    #[inline]
+    pub(super) fn cached_u8(&self) -> Option<&QActU8<'a>> {
+        match &self.repr {
+            QActRepr::U8(u) => Some(u),
+            QActRepr::F32(f) => f.u8_cache.get(),
+        }
+    }
+
     pub(super) fn as_u8(&self, pool: &Rc<RefCell<ScratchPool>>) -> Result<&QActU8<'a>> {
         match &self.repr {
             QActRepr::U8(u) => Ok(u),
