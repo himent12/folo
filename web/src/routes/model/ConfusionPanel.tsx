@@ -40,7 +40,7 @@ export default function ConfusionPanel(props: ConfusionPanelProps) {
   const cm = computed(() => {
     const { m, ev } = props;
     if (!m || !ev) return null;
-    const full = { classes: m.classes, ids: undefined as number[] | undefined, matrix: ev.confusion, partial: false };
+    const full = { classes: m.classes, ids: undefined as number[] | undefined, matrix: ev.confusion, partial: false, groupedCorrect: undefined };
     if (m.classes.length <= CM_MAX) return full;
     const common = [...ev.perClass].sort((a, b) => b.instances - a.instances).slice(0, CM_MAX).map((c) => c.class).sort((a, b) => a - b);
     // Reveal the exact ranked pair, even for rare classes. Put the pair
@@ -49,7 +49,11 @@ export default function ConfusionPanel(props: ConfusionPanelProps) {
     const pair = e ? (e.kind === 'missed' ? [e.r] : [e.r, e.c]) : [];
     const keep = [...new Set(phone() ? [...pair, ...common] : [...common, ...pair])];
     if (keep.length === m.classes.length) return full;
-    return { classes: [...keep.map((i) => m.classes[i] ?? `class ${i}`), 'Other'], ids: [...keep, -1] as number[] | undefined, matrix: reduceConfusion(ev.confusion, keep), partial: true };
+    // The collapsed diagonal also counts confusions between two omitted
+    // classes. Only the original diagonal represents correct classifications.
+    const groupedCorrect = m.classes.reduce((sum, _, i) =>
+      sum + (keep.includes(i) ? 0 : ev.confusion[i]?.[i] ?? 0), 0);
+    return { classes: [...keep.map((i) => m.classes[i] ?? `class ${i}`), 'Other'], ids: [...keep, -1], matrix: reduceConfusion(ev.confusion, keep), partial: true, groupedCorrect };
   });
 
   const missed = computed(() => {
@@ -170,7 +174,7 @@ export default function ConfusionPanel(props: ConfusionPanelProps) {
       ) : cm.get() ? (
         <div class="cm-layout" class:few={c().classes.length < 5}>
           <div class="cm-main">
-            <ConfusionMatrix expose={(api) => (matrixView = api)} classes={c().classes} classIds={c().ids} matrix={c().matrix} label={`Confusion matrix of ${props.m.name}`} minCell={32} maxCell={48} values={phone() ? 'share' : values.get()} scale />
+            <ConfusionMatrix expose={(api) => (matrixView = api)} classes={c().classes} classIds={c().ids} groupedCorrect={c().groupedCorrect} matrix={c().matrix} label={`Confusion matrix of ${props.m.name}`} minCell={32} maxCell={48} values={phone() ? 'share' : values.get()} scale />
           </div>
           <div class="cm-rail">
             <div class="rail-in">
@@ -207,13 +211,13 @@ export default function ConfusionPanel(props: ConfusionPanelProps) {
               ) : null}
               <div class="cm-notes">
                 {missed.get() && !phone() ? <p><span class="num strong">{sharePct(missed.get()!.v) || '0'}%</span> of all objects missed overall.</p> : null}
-                <p>{matrixLine.get()} Each row is one true class, split by what the model predicted for its objects. The diagonal is right; the background column is objects it missed.</p>
+                <p>{matrixLine.get()} Each row shows how the model classified those objects. The background column counts misses. The background row counts false detections.</p>
+                <p>For named classes, the diagonal counts correct predictions.{c().partial ? ' Other → Other also counts mistakes between classes grouped under Other.' : ''}</p>
                 <details class="how">
                   <summary><ChevronDown size={14} aria-hidden="true" />How the shares are computed</summary>
                   <div class="how-body">
                     <p>{matrixHow.get()}</p>
                     <p>Each row sums to 100% of that class's ground-truth boxes, in whole percentages ("{'<'}1" under half a percent). A cell too small for its number shows a dot instead; hover, tap or focus any cell for its count. An empty cell had no objects at all.</p>
-                    <p>The background row splits the false detections (boxes on no object) by the class they were given.</p>
                     {c().partial ? <p>The matrix names the {CM_MAX} most common classes{fromRank.get() ? ' and the classes in your selection' : ''}. Other combines the remaining {props.m.classes.length - c().classes.length + 1} classes.</p> : null}
                   </div>
                 </details>

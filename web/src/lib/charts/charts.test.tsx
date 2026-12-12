@@ -80,9 +80,9 @@ describe('ConfusionMatrix', () => {
     expect([b.cell(2, 1).textContent!.trim(), b.cell(2, 3).textContent!.trim(), b.cell(2, 2).textContent!.trim()]).toEqual(['8', '5', '83']);
     expect(b.cell(2, 0).getAttribute('aria-label')).toBe('bearing predicted as bolt: 2 of 60, 3%');
     expect(b.cell(0, 1).getAttribute('aria-label')).toBe('bolt predicted as nut: 0 of 40, 0%');
-    expect(b.cell(3, 0).getAttribute('aria-label')).toBe('False detection of bolt: 1 of 1, 100%');
+    expect(b.cell(3, 0).getAttribute('aria-label')).toBe('False detection of bolt: 1 of 1 false detection, 100%');
     expect(b.cell(3, 3).getAttribute('aria-label')).toContain('not applicable');
-    for (const el of b.target.querySelectorAll('.cell:not([data-r="3"][data-c="3"])')) expect(el.getAttribute('aria-label')).toMatch(/: \d+ of \d+, (<1|\d+)%$/);
+    for (const el of b.target.querySelectorAll('.cell:not([data-r="3"][data-c="3"])')) expect(el.getAttribute('aria-label')).toMatch(/: \d+ of \d+(?: false detections?)?, (<1|\d+)%$/);
     env.teardown();
 
     vi.useFakeTimers(); env.defer(() => vi.useRealTimers());
@@ -104,6 +104,16 @@ describe('ConfusionMatrix', () => {
     for (let i = 0; i < 3; i++) grid.dispatchEvent(new Event('scroll'));
     expect(rafSpy).toHaveBeenCalledTimes(1);
     vi.advanceTimersByTime(20);
+  });
+
+  it('distinguishes correct predictions from errors inside the collapsed diagonal', () => {
+    const cm = mountCM({ classes: ['Other', 'Other'], classIds: [3, -1], groupedCorrect: 6,
+      matrix: [[1, 2, 0], [1, 9, 0], [0, 1, 0]], minCell: 32 });
+    cm.reveal(1, 1); flushSync();
+    const detail = '6 correct · 3 confused with another grouped class';
+    expect(cm.cell(1, 1).getAttribute('aria-label')).toContain(detail);
+    expect(cm.target.querySelector('.readout')!.textContent).toContain(detail);
+    expect(cm.cell(0, 0).getAttribute('aria-label')).not.toContain('grouped');
   });
 
   it('keeps the keyboard reading when a scroll puts another cell under the mouse', () => {

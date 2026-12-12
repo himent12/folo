@@ -57,6 +57,8 @@ describe('Model: evaluation provenance, live dataset links, and trained duration
     setViewportWidth(1440, 900);
     const { target } = await open('m_coco_s');
     const first = textOf(q('#cm .colhead', target));
+    const other = q('#cm [data-r="12"][data-c="12"]', target)!;
+    expect(other.getAttribute('aria-label')).toMatch(/Other predicted as Other: .* correct · [1-9][\d,]* confused with another grouped class/);
     const rows = qa<HTMLButtonElement>('#cm .rl-row', target);
     expect(rows.every((el) => !el.disabled)).toBe(true);
     click(rows.find((el) => textOf(el).includes('mouse'))!);
