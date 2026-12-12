@@ -69,12 +69,20 @@ pub fn schedule_warnings(
     out
 }
 
+fn validate_setup(cfg: &TrainConfig, data: &TrainData, opts: &TrainOptions) -> Result<()> {
+    // TrainConfig::validate can already initialize a GPU and test model placement.
+    if let Some(swarm) = &opts.swarm {
+        swarm.validate(cfg, data.train.len())?;
+    }
+    cfg.validate()
+}
+
 impl Trainer {
     /// A new run of `cfg` on `data`.
     pub fn new(cfg: TrainConfig, data: TrainData, opts: TrainOptions) -> Result<Self> {
         let weights = opts.weights.clone();
         let cfg = TrainConfig { transfer: weights.is_some(), ..cfg };
-        cfg.validate()?;
+        validate_setup(&cfg, &data, &opts)?;
         let opened =
             weights.as_ref().map(|w| Ok::<_, Error>((w.clone(), ModelFile::open(w)?))).transpose()?;
         let v2_mc = opened.as_ref().and_then(|(_, file)| {
@@ -165,6 +173,7 @@ impl Trainer {
                 data.classes
             )));
         }
+        validate_setup(&cfg, &data, &opts)?;
         let mut t = Self::build(cfg, data, opts, true, Some(&file.metadata().config))?;
         let ema = t.ema.as_mut().map(|e| e as &mut dyn EmaState);
         let r = file.resume(&t.model, t.opt.as_mut(), ema, Some(t.data.classes.clone()))?;
@@ -241,7 +250,6 @@ impl Trainer {
         is_resume: bool,
         resume_mconf: Option<&ModelConfig>,
     ) -> Result<Self> {
-        cfg.validate()?;
         let (n_train, nc) = (data.train.len(), data.classes.len());
         if nc == 0 || n_train == 0 || data.train.class_names().len() > nc {
             return Err(Error::Dataset(if nc == 0 {
@@ -300,7 +308,6 @@ impl Trainer {
 
         let (local, largest) = match &opts.swarm {
             Some(s) => {
-                s.validate(&cfg, n_train)?;
                 let local = s.images(n_train);
                 pending_logs.push((LogLevel::Info, format!(
                     "swarm worker {} of {}: {local} of {n_train} training images per epoch, batch {} per GPU",

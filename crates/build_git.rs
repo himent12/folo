@@ -5,13 +5,14 @@ use std::process::Command;
 
 /// Full commit when available. Release builders can pass the identity without a .git directory.
 pub fn revision() -> Option<String> {
+    println!("cargo:rerun-if-changed=../build_git.rs");
     println!("cargo:rerun-if-env-changed=FOLO_GIT_SHA");
     watch_git_head();
     std::env::var("FOLO_GIT_SHA").ok().filter(|s| !s.is_empty()).or_else(|| git(&["rev-parse", "HEAD"]))
 }
 
 /// Runs git in the crate directory; `None` when git is missing, this is not a checkout, or the output is empty.
-fn git(args: &[&str]) -> Option<String> {
+pub(crate) fn git(args: &[&str]) -> Option<String> {
     let out = Command::new("git").args(args).output().ok()?;
     let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
     (out.status.success() && !s.is_empty()).then_some(s)

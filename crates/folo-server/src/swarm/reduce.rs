@@ -8,6 +8,9 @@ use folo_client::Client;
 use folo_vision::train::swarm::{Block, Boundary};
 use folo_vision::{Error, Result};
 
+const POLL: Duration = Duration::from_millis(40);
+const TRANSIENT_GRACE: Duration = Duration::from_secs(30);
+
 pub(super) fn encode(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
@@ -25,7 +28,8 @@ fn parallel<T: Send>(
     let start = Instant::now();
     std::thread::scope(|scope| {
         let run = |(i, client): (usize, &Client)| {
-            let mut failures = 0;
+            let mut transient = None;
+            let mut delay = POLL;
             loop {
                 if stop.load(Ordering::Relaxed) || cancelled.load(Ordering::Relaxed) {
                     return Ok(None);
@@ -33,11 +37,15 @@ fn parallel<T: Send>(
                 let failure = match call(client) {
                     Ok(Some(result)) => return Ok(Some(result)),
                     Ok(None) => {
-                        failures = 0;
+                        transient = None;
+                        delay = POLL;
                         None
                     }
-                    Err(e) if e.is_transient() && failures < 4 => {
-                        failures += 1;
+                    Err(e)
+                        if e.is_transient()
+                            && transient.get_or_insert_with(Instant::now).elapsed() < TRANSIENT_GRACE =>
+                    {
+                        delay = (delay * 2).min(Duration::from_secs(2));
                         None
                     }
                     // Never repeat a server-supplied error body or a credential in run logs.
@@ -48,8 +56,13 @@ fn parallel<T: Send>(
                     let reason = failure.unwrap_or_else(|| "timed out".into());
                     return Err(Error::Failed(format!("swarm worker {} {reason}", i + 2)));
                 }
-                let delay = Duration::from_millis(40 << failures);
-                std::thread::sleep(delay);
+                let until = Instant::now() + delay;
+                while Instant::now() < until {
+                    if stop.load(Ordering::Relaxed) || cancelled.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(POLL.min(until.saturating_duration_since(Instant::now())));
+                }
             }
         };
         let handles: Vec<_> = peers.iter().enumerate().map(|p| scope.spawn(move || run(p))).collect();
@@ -108,6 +121,27 @@ fn reduce(block: Block, values: &mut [f32], inputs: Vec<Vec<u8>>) -> Result<()> 
         }
     }
     Ok(())
+}
+
+pub(super) fn peer_scalers(
+    peers: &[Client],
+    epoch: u32,
+    stop: &AtomicBool,
+) -> Result<Vec<folo_nn::GradScaler>> {
+    let path = format!("/swarm/boundary/{epoch}");
+    let inputs = parallel(peers, stop, |c| {
+        let (_, bytes) = c.get_bytes_limited(&path, 4096)?;
+        Ok((!bytes.is_empty()).then_some(bytes))
+    })?;
+    inputs
+        .into_iter()
+        .map(|bytes| {
+            std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|s| folo_nn::GradScaler::from_json(s).ok())
+                .ok_or_else(|| Error::Failed("invalid swarm loss scaler".into()))
+        })
+        .collect()
 }
 
 pub(super) fn finish(peers: &[Client], boundary: &Boundary, stop: &AtomicBool) -> Result<()> {

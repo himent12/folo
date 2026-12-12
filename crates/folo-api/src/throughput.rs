@@ -134,7 +134,7 @@ api_structs! {
         #[serde(default)] pub close_mosaic: u32 =>
             "Close-mosaic epochs the run would train with (`augment.close_mosaic` capped at half the run; the `close_mosaic` phase's epochs). Additive: 0 from older servers.",
         #[serde(default, skip_serializing_if = "Option::is_none")] pub cli: Option<String> =>
-            "The `folo train` command that trains this config on the server's machine (dataset and weights as paths there, published weights by name; docs/API.md, CLI command). Left out by older servers.",
+            "The `folo train` command for the server's machine. Colab swarms use registered IDs and cloud options. Omitted on older servers and for settings the cloud CLI cannot repeat.",
         #[serde(default, skip_serializing_if = "Option::is_none")] pub cost: Option<crate::CostEstimate> =>
             "What the run would cost on its `compute` offer; absent for a run on this machine and for an offer without a price.",
     }

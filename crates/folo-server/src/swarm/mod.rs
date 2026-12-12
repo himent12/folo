@@ -7,7 +7,7 @@ mod reduce;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{StatusCode, header};
@@ -21,7 +21,7 @@ use crate::error::{ApiBytes, ApiPath, Error, Result};
 use crate::{AppState, Store};
 use mailbox::{Key, Mailbox};
 
-pub(crate) const PROTOCOL: &str = "colab_swarm_worker_v1";
+pub(crate) const PROTOCOL: &str = "colab_swarm_worker_v2";
 const TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const BLOCK_BYTES: usize = BLOCK_ELEMENTS * 4;
 
@@ -40,11 +40,13 @@ pub(crate) struct Assignment {
     pub rank: usize,
     pub size: usize,
     pub images: usize,
+    pub budget_s: u64,
     pub peers: Vec<Peer>,
 }
 
 struct Group {
     assignment: Assignment,
+    deadline: Instant,
     peers: Vec<Client>,
 }
 
@@ -71,6 +73,7 @@ impl Worker {
         if !(2..=folo_api::MAX_SWARM_SIZE as usize).contains(&a.size)
             || a.rank >= a.size
             || a.images < a.size
+            || !(1..=folo_api::MAX_MAX_HOURS as u64 * 3600).contains(&a.budget_s)
             || a.name.is_empty()
             || a.peers.len() != expected
         {
@@ -94,7 +97,8 @@ impl Worker {
                     .token(&p.token),
             );
         }
-        if let Err(replay) = self.group.set(Group { assignment, peers })
+        let deadline = Instant::now() + Duration::from_secs(a.budget_s);
+        if let Err(replay) = self.group.set(Group { assignment, deadline, peers })
             && self.group.get().expect("already assigned").assignment != replay.assignment
         {
             return Err(Error::conflict("run_active", "this worker already belongs to another swarm"));
@@ -127,7 +131,7 @@ impl Exchange for Worker {
             reduce::average(&g.peers, block, values, stop)
         } else {
             let key = Key::Data(block);
-            if let Some(reply) = self.mailbox.exchange(key, reduce::encode(values), stop)? {
+            if let Some(reply) = self.mailbox.exchange(key, reduce::encode(values), stop, g.deadline)? {
                 for (dst, value) in values.iter_mut().zip(reduce::decode(&reply)) {
                     *dst = value;
                 }
@@ -136,12 +140,17 @@ impl Exchange for Worker {
         }
     }
 
+    fn peer_scalers(&self, epoch: u32, stop: &AtomicBool) -> folo_vision::Result<Vec<folo_nn::GradScaler>> {
+        reduce::peer_scalers(&self.group.get().expect("joined").peers, epoch, stop)
+    }
+
     fn finish(&self, boundary: &mut Boundary, stop: &AtomicBool) -> folo_vision::Result<()> {
         let g = self.group.get().expect("joined");
         if g.assignment.rank == 0 {
             reduce::finish(&g.peers, boundary, stop)
         } else {
-            if let Some(reply) = self.mailbox.exchange(Key::End(boundary.epoch), Vec::new(), stop)? {
+            let scale = boundary.scaler.as_deref().unwrap_or("null").as_bytes().to_vec();
+            if let Some(reply) = self.mailbox.exchange(Key::End(boundary.epoch), scale, stop, g.deadline)? {
                 *boundary = serde_json::from_slice(&reply)
                     .map_err(|_| folo_vision::Error::Failed("invalid swarm boundary".into()))?;
             }
@@ -163,7 +172,7 @@ pub(crate) fn routes() -> Router<AppState> {
         )
         .route(
             "/swarm/boundary/{epoch}",
-            axum::routing::put(boundary).layer(DefaultBodyLimit::max(256 << 10)),
+            get(read_scaler).put(boundary).layer(DefaultBodyLimit::max(256 << 10)),
         )
 }
 
@@ -180,7 +189,18 @@ async fn read(
     State(st): State<AppState>,
     ApiPath(block): ApiPath<Block>,
 ) -> Result<impl axum::response::IntoResponse> {
-    let bytes = crate::routes::blocking(&st, move |s| worker(s)?.mailbox.read(Key::Data(block))).await?;
+    read_pending(st, Key::Data(block)).await
+}
+
+async fn read_scaler(
+    State(st): State<AppState>,
+    ApiPath(epoch): ApiPath<u32>,
+) -> Result<impl axum::response::IntoResponse> {
+    read_pending(st, Key::End(epoch)).await
+}
+
+async fn read_pending(st: AppState, key: Key) -> Result<impl axum::response::IntoResponse> {
+    let bytes = crate::routes::blocking(&st, move |s| worker(s)?.mailbox.read(key)).await?;
     let status = if bytes.is_empty() { StatusCode::NO_CONTENT } else { StatusCode::OK };
     Ok((status, [(header::CACHE_CONTROL, "private, no-store")], bytes))
 }
@@ -218,7 +238,9 @@ mod tests {
             if authorized {
                 builder = builder.header(header::AUTHORIZATION, "Bearer disposable");
             }
-            builder.body(Body::from(r#"{"name":"train","rank":1,"size":2,"images":3,"peers":[]}"#)).unwrap()
+            builder
+                .body(Body::from(r#"{"name":"train","rank":1,"size":2,"images":3,"budget_s":60,"peers":[]}"#))
+                .unwrap()
         };
         for (dedicated, protected) in [(false, true), (true, false), (true, true)] {
             let store =
@@ -243,6 +265,7 @@ mod tests {
             rank: 0,
             size: 2,
             images: 5,
+            budget_s: 60,
             peers: vec![Peer { url: url.into(), token: "a".repeat(64) }],
         };
         for invalid in ["http://127.0.0.1:7878", "https://example.org", "https://a.trycloudflare.com/path"] {

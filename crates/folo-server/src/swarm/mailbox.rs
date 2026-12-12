@@ -47,8 +47,25 @@ impl Mailbox {
         key: Key,
         data: Vec<u8>,
         stop: &AtomicBool,
+        deadline: Instant,
     ) -> folo_vision::Result<Option<Bytes>> {
-        let start = Instant::now();
+        self.wait_for_reply(key, data, stop, deadline, super::TIMEOUT)
+    }
+
+    fn wait_for_reply(
+        &self,
+        key: Key,
+        data: Vec<u8>,
+        stop: &AtomicBool,
+        deadline: Instant,
+        transfer_timeout: Duration,
+    ) -> folo_vision::Result<Option<Bytes>> {
+        // Validation is leader-only and can legitimately take longer than a block transfer.
+        // Use the remaining run budget, fixed at assignment, for that barrier.
+        let until = match key {
+            Key::End(_) => deadline,
+            Key::Data(_) => deadline.min(Instant::now() + transfer_timeout),
+        };
         let mut state = self.state.lock().unwrap();
         state.pending = Some((key, Bytes::from(data)));
         self.changed.notify_all();
@@ -60,7 +77,7 @@ impl Mailbox {
             if let Some(reply) = state.reply.take() {
                 return Ok(Some(reply));
             }
-            if state.closed || start.elapsed() >= super::TIMEOUT {
+            if state.closed || Instant::now() >= until {
                 state.pending = None;
                 return Err(folo_vision::Error::Failed(
                     "swarm leader did not return the next update in time".into(),
@@ -116,10 +133,11 @@ mod tests {
         let key = Key::Data(Block { epoch: 1, batch: 0, part: 0, layout: 8, images: 3 });
         let next = Key::End(1);
         let stop = AtomicBool::new(false);
+        let deadline = Instant::now() + super::super::TIMEOUT;
         std::thread::scope(|s| {
             let trainer = s.spawn(|| {
-                let first = b.exchange(key, vec![0; 4], &stop).unwrap().unwrap();
-                let last = b.exchange(next, Vec::new(), &stop).unwrap().unwrap();
+                let first = b.exchange(key, vec![0; 4], &stop, deadline).unwrap().unwrap();
+                let last = b.exchange(next, Vec::new(), &stop, deadline).unwrap().unwrap();
                 (first, last)
             });
             assert_eq!(b.read(key).unwrap().len(), 4);
@@ -141,6 +159,21 @@ mod tests {
     #[test]
     fn cancellation_interrupts_a_pending_exchange() {
         let b = Mailbox::default();
-        assert!(b.exchange(Key::End(1), vec![], &AtomicBool::new(true)).unwrap().is_none());
+        assert!(b.exchange(Key::End(1), vec![], &AtomicBool::new(true), Instant::now()).unwrap().is_none());
+    }
+
+    #[test]
+    fn held_validation_can_outlast_a_transfer_but_never_the_run_budget() {
+        let b = Mailbox::default();
+        let stop = AtomicBool::new(false);
+        let key = Key::End(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| b.wait_for_reply(key, vec![1], &stop, deadline, Duration::ZERO));
+            assert_eq!(&b.read(key).unwrap()[..], &[1]);
+            assert!(b.submit(key, Bytes::from_static(b"validated")).unwrap());
+            assert_eq!(&waiting.join().unwrap().unwrap().unwrap()[..], b"validated");
+        });
+        assert!(b.exchange(Key::End(2), vec![], &stop, Instant::now()).is_err());
     }
 }

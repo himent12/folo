@@ -1,10 +1,12 @@
 //! Colab local SGD with the real trainer, worker HTTP API and controller over loopback.
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use folo_cloud::ErrorKind;
 use folo_server::Store;
 use folo_server::api::{CloudPhase, RunStatus, SyntheticDataset, TrainConfig};
+use folo_server::store::RunOptions;
 
 use super::harness::{Call, Env, Fault, cloud_run, epochs, log_of, phase, until};
 
@@ -57,6 +59,27 @@ fn partial_swarm_launch_and_worker_mismatch_release_every_runtime() {
 }
 
 #[test]
+fn stopping_releases_the_ready_gpu_while_another_allocation_is_still_in_flight() {
+    let e = Env::new("cloud-swarm-stop-launch");
+    e.cloud.swarm.store(true, Ordering::SeqCst);
+    e.cloud.hold_after(Call::Launch, 1);
+    let run = e.store.create_run(config(&e, 2)).unwrap();
+    until("first GPU ready and another launch held", || {
+        (e.cloud.calls(Call::Launch) == 2 && e.instances().iter().any(|i| i.provider_ref.is_some()))
+            .then_some(())
+    });
+    e.store.stop_run(&run.id).unwrap();
+    until("known runtime terminated without waiting for the other allocation", || {
+        (e.cloud.calls(Call::Terminate) >= 1 && e.cloud.live() == 0).then_some(())
+    });
+    e.cloud.release(Call::Launch);
+    let done = e.finish(&run.id);
+    assert_eq!((done.status, e.cloud.live()), (RunStatus::Stopped, 0));
+    assert_eq!(e.instances().len(), 2);
+    assert!(e.instances().iter().all(|i| !i.status.is_alive()));
+}
+
+#[test]
 fn exhausted_balance_after_provisioning_releases_the_group_before_training() {
     let e = Env::new("cloud-swarm-balance");
     e.cloud.swarm.store(true, Ordering::SeqCst);
@@ -76,7 +99,10 @@ fn exhausted_balance_after_provisioning_releases_the_group_before_training() {
 fn three_swarm_workers_share_one_epoch_and_one_checkpoint() {
     let e = Env::new("cloud-swarm");
     e.cloud.swarm.store(true, Ordering::SeqCst);
-    let run = e.store.create_run(config(&e, 3)).unwrap();
+    let config = config(&e, 3);
+    let options = RunOptions { max_preempt_retries: Some(0), ..Default::default() };
+    let estimate = e.store.estimate_run_with_options(config.clone(), options.clone()).unwrap();
+    let run = e.store.create_run_with_options(config, options).unwrap();
     let done = e.finish(&run.id);
     assert_eq!(done.status, RunStatus::Completed, "{:?}", log_of(&e.store, &run.id));
     assert_eq!(phase(&done), CloudPhase::Released);
@@ -92,6 +118,10 @@ fn three_swarm_workers_share_one_epoch_and_one_checkpoint() {
     assert_eq!(checkpoint.epoch, 1);
     assert_eq!(checkpoint.train["swarm_size"], 3);
     assert!(e.weights(&run.id).join("best.folo").is_file());
+    for cmd in [estimate.cli.unwrap(), e.store.run_cli(&run.id).unwrap().cli] {
+        assert!(cmd.contains("--swarm-size 3") && cmd.contains("--max-preempt-retries 0"), "{cmd}");
+        assert!(cmd.contains(&format!("--cloud {}", e.conn.id)) && cmd.contains(&e.ds.id), "{cmd}");
+    }
 }
 
 #[test]
@@ -111,6 +141,8 @@ fn swarm_loopback_overhead() {
             })
             .unwrap();
         let mut cfg = cloud_run(&ds, &e.conn.id, 2);
+        let amp = std::env::var("FOLO_TEST_CLOUD_AMP").as_deref() == Ok("1");
+        cfg.amp = amp;
         cfg.batch = 8;
         cfg.compute.as_mut().unwrap().swarm_size = size;
         let start = std::time::Instant::now();
@@ -120,6 +152,12 @@ fn swarm_loopback_overhead() {
         let elapsed = start.elapsed();
         let metrics = e.metrics(&run.id);
         assert_eq!(epochs(&metrics), [1, 2]);
+        if amp {
+            let file = folo_nn::io::ModelFile::open(e.weights(&run.id).join("last.folo")).unwrap();
+            let state = &file.metadata().extra[folo_vision::train::AMP_KEY];
+            let scaler = folo_nn::GradScaler::from_json(state).unwrap();
+            eprintln!("AMP loss scale {}, {} skipped steps", scaler.scale(), scaler.skipped_steps());
+        }
         eprintln!(
             "{size} worker(s) on {}, wall {elapsed:.2?}, epochs {:.2?} s",
             done.device,
@@ -149,6 +187,47 @@ fn held_pair(e: &Env) -> String {
 }
 
 #[test]
+#[ignore = "manual multi-runtime balance and checkpoint acceptance (docs/CLOUD.md)"]
+fn swarm_retries_a_balance_blip_and_drains_checkpoints_if_balance_runs_out() {
+    for transient in [true, false] {
+        let e =
+            Env::tuning("cloud-swarm-running-balance", |t| t.swarm_check_every = Duration::from_millis(50));
+        let id = held_pair(&e);
+        if transient {
+            e.cloud.fail(Call::Balance, Fault::Fail(ErrorKind::Unavailable), 1);
+            until("balance retry", || e.logged(&id, "temporarily unavailable").then_some(()));
+            let probes = e.cloud.calls(Call::Balance);
+            until("balance verified again", || (e.cloud.calls(Call::Balance) > probes).then_some(()));
+            e.cloud.hold_epochs(false);
+        } else {
+            e.cloud.fail(Call::Balance, Fault::Fail(ErrorKind::Refused), 1);
+        }
+        let done = e.finish(&id);
+        let expected = if transient { RunStatus::Completed } else { RunStatus::Failed };
+        assert_eq!(done.status, expected, "{:?}", log_of(&e.store, &id));
+        assert_eq!(e.cloud.live(), 0);
+        assert!(e.weights(&id).join("best.folo").is_file() && e.weights(&id).join("last.folo").is_file());
+    }
+}
+
+#[test]
+#[ignore = "manual multi-runtime lifecycle acceptance (docs/CLOUD.md)"]
+fn swarm_detects_disappearance_even_while_the_leader_is_between_epochs() {
+    let e = Env::tuning("cloud-swarm-liveness", |t| {
+        t.swarm_check_every = Duration::from_millis(50);
+        t.max_preemption_retries = 0;
+    });
+    let id = held_pair(&e);
+    let lead = e.run(&id).cloud.unwrap().instance_id.unwrap();
+    let follower = e.instances().into_iter().find(|i| i.id != lead).unwrap();
+    let n = follower.provider_ref.unwrap().strip_prefix("pod-").unwrap().parse::<usize>().unwrap();
+    e.cloud.kill(n - 1);
+    e.assert_lost(&id, 2, "a Colab swarm worker disappeared");
+    assert!(e.weights(&id).join("best.folo").is_file());
+    assert_eq!(e.cloud.live(), 0);
+}
+
+#[test]
 #[ignore = "manual multi-runtime lifecycle acceptance (docs/CLOUD.md)"]
 fn swarm_stop_and_resume_preserves_width_and_releases_both_attempts() {
     let e = Env::new("cloud-swarm-resume");
@@ -174,6 +253,7 @@ fn swarm_replaces_a_lost_follower_from_the_last_averaged_checkpoint() {
     let follower = e.instances().into_iter().find(|i| i.id != lead).unwrap();
     let n = follower.provider_ref.unwrap().strip_prefix("pod-").unwrap().parse::<usize>().unwrap();
     e.cloud.kill(n - 1);
+    e.cloud.fail(Call::State, Fault::Hidden, 1); // first probe still reports the old Running state
     e.cloud.hold_epochs(false);
     let done = e.finish(&id);
     assert_eq!(done.status, RunStatus::Completed, "{:?}", log_of(&e.store, &id));

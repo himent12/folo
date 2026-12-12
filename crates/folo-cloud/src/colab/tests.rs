@@ -52,6 +52,15 @@ fn swarm_requires_verified_positive_paid_compute_units() {
 }
 
 #[test]
+fn untagged_controller_never_chooses_a_stale_release_over_its_own_revision() {
+    let official = concat!("https://github.com/himent12/folo/releases/download/v", env!("CARGO_PKG_VERSION"));
+    assert!(provider::needs_source(official, false, false));
+    assert!(provider::needs_source(official, true, true));
+    assert!(!provider::needs_source(official, true, false));
+    assert!(!provider::needs_source("https://mirror.example", false, false));
+}
+
+#[test]
 fn swarm_bootstrap_pins_source_and_exports_the_token_only_to_serve() {
     let sha = "a".repeat(40);
     let script = |swarm, source| bootstrap_script("https://example.com", 7878, 3600, swarm, source);
@@ -257,6 +266,34 @@ fn offers_lists_only_eligible_gpus_sorted_by_tier() {
     assert_eq!(ids, ["T4@SHAPE_STANDARD", "L4", "A100@SHAPE_HIGHMEM"]);
     assert!(offers.iter().all(|o| o.price_per_hour.is_none()));
     assert_eq!(offers[2].detail.as_deref(), Some("Colab Compute Units · High-RAM"));
+}
+
+#[test]
+fn cancelled_operation_deletes_the_requested_runtime_and_leaves_the_reaper_armed() {
+    let f = Fixture::serve(vec![
+        oauth_ok(),
+        Answer::json(200, r#"{"name":"operations/op-1","done":false}"#),
+        Answer::json(200, "{}"),
+    ]);
+    let colab = Colab::with_urls(f.base(), f.url("/token"));
+    let spec = LaunchSpec {
+        name: "folo-run_1-ab".into(),
+        offer_id: "L4".into(),
+        disk_gb: 40,
+        token: WORKER_TOKEN.into(),
+        lifetime_s: 3600,
+        worker_base_url: "https://example.com/folo".into(),
+    };
+    let err = colab
+        .launch_swarm_worker(&adc_values(), &spec, &|| {
+            f.requests().iter().any(|r| r.path.starts_with("/v1beta/runtimes?"))
+        })
+        .unwrap_err();
+    assert_error(&err, ErrorKind::Unavailable, "cancelled", &[WORKER_TOKEN, REFRESH, CLIENT_SECRET]);
+    let requests = f.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].method, "DELETE");
+    assert_eq!(requests[2].path, "/v1beta/runtimes/folo-run-1-ab");
 }
 
 #[test]

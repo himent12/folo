@@ -95,11 +95,12 @@ impl Provider for Colab {
             other => reply.scrub(other),
         };
         let mut notes = Vec::new();
-        if let Some(problem) = self.download_problem(&base_url) {
-            notes.push(sentence(&problem));
-            if source_candidate(&base_url).is_some() {
-                notes.push("A GPU swarm can build from this Git revision if it is public. Setup time consumes compute units.".into());
-            }
+        let problem = self.download_problem(&base_url);
+        if let Some(problem) = &problem {
+            notes.push(sentence(problem));
+        }
+        if needs_source(&base_url, TAGGED, problem.is_some()) {
+            notes.push("A GPU swarm needs a public FOLO revision or a matching worker mirror. Building from source uses compute units.".into());
         }
         Ok(Account {
             label: Some(label),
@@ -161,12 +162,17 @@ impl Provider for Colab {
         Ok(())
     }
 
-    fn launch_swarm_worker(&self, values: &Values, spec: &LaunchSpec) -> Result<String> {
-        self.launch_worker(values, spec, true)
+    fn launch_swarm_worker(
+        &self,
+        values: &Values,
+        spec: &LaunchSpec,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<String> {
+        self.launch_worker(values, spec, Some(cancelled))
     }
 
     fn launch(&self, values: &Values, spec: &LaunchSpec) -> Result<String> {
-        self.launch_worker(values, spec, false)
+        self.launch_worker(values, spec, None)
     }
 
     fn state(&self, values: &Values, provider_ref: &str) -> Result<InstanceState> {
@@ -228,32 +234,53 @@ impl Provider for Colab {
     }
 }
 
-fn source_candidate(base: &str) -> Option<&'static str> {
-    let sha = env!("FOLO_SOURCE_REVISION");
+const TAGGED: bool = matches!(env!("FOLO_RELEASE_TAGGED").as_bytes(), b"true");
+
+pub(super) fn needs_source(base: &str, tagged: bool, missing: bool) -> bool {
     let official = concat!("https://github.com/himent12/folo/releases/download/v", env!("CARGO_PKG_VERSION"));
-    (!sha.is_empty() && base.trim_end_matches('/') == official).then_some(sha)
+    base.trim_end_matches('/') == official && (!tagged || missing)
+}
+
+fn check_pending(cancelled: &dyn Fn() -> bool) -> Result<()> {
+    if cancelled() {
+        return Err(Error::new(ErrorKind::Unavailable, "Colab swarm launch cancelled during allocation"));
+    }
+    Ok(())
 }
 
 impl Colab {
-    // A checkout may have no corresponding release. Only fall back for the official release URL, and
-    // only if the exact revision is public, before paying for a runtime. Never follow a moving branch.
-    fn source_if_missing(&self, base: &str, swarm: bool) -> Result<Option<&'static str>> {
-        let Some(problem) = self.download_problem(base) else { return Ok(None) };
-        if swarm
-            && let Some(sha) = source_candidate(base)
-            && matches!(
-                crate::http::status_of(&format!(
-                    "https://raw.githubusercontent.com/himent12/folo/{sha}/crates/folo-server/src/swarm/mod.rs"
-                )),
-                Ok(200)
-            )
-        {
-            return Ok(Some(sha));
+    // Only a tagged build can assume the versioned installer has this worker protocol.
+    // For a checkout use the exact public source. Explicit mirrors remain authoritative.
+    fn worker_source(&self, base: &str, swarm: bool) -> Result<Option<&'static str>> {
+        let problem = self.download_problem(base);
+        if swarm && needs_source(base, TAGGED, problem.is_some()) {
+            let sha = env!("FOLO_SOURCE_REVISION");
+            if !sha.is_empty()
+                && matches!(
+                    crate::http::status_of(&format!(
+                        "https://raw.githubusercontent.com/himent12/folo/{sha}/crates/folo-server/src/swarm/mod.rs"
+                    )),
+                    Ok(200)
+                )
+            {
+                return Ok(Some(sha));
+            }
+            return Err(Error::new(
+                ErrorKind::NoWorker,
+                "this FOLO revision is not available for Colab swarm workers. Use a public build or set worker_base_url to a matching Linux release",
+            ));
         }
-        Err(Error::new(ErrorKind::NoWorker, problem))
+        problem.map_or(Ok(None), |message| Err(Error::new(ErrorKind::NoWorker, message)))
     }
 
-    fn launch_worker(&self, values: &Values, spec: &LaunchSpec, swarm: bool) -> Result<String> {
+    fn launch_worker(
+        &self,
+        values: &Values,
+        spec: &LaunchSpec,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<String> {
+        let swarm = cancel.is_some();
+        let cancelled = cancel.unwrap_or(&|| false);
         let (creds, quota_project) = self.parse_connection(values)?;
         let (accelerator, shape) = parse_offer(&spec.offer_id).ok_or_else(|| {
             Error::new(ErrorKind::NoOffer, format!("Google Colab has no offer `{}`", spec.offer_id))
@@ -261,7 +288,7 @@ impl Colab {
         if spec.token.is_empty() {
             return Err(Error::new(ErrorKind::Invalid, "a worker needs a token"));
         }
-        let source = self.source_if_missing(&spec.worker_base_url, swarm)?;
+        let source = self.worker_source(&spec.worker_base_url, swarm)?;
         let script = bootstrap_script(&spec.worker_base_url, WORKER_PORT, spec.lifetime_s, swarm, source)?;
         let token = self.token(&creds)?;
         let runtime_id = runtime_id_of(&spec.name);
@@ -283,12 +310,15 @@ impl Colab {
         });
         let mut extra = creds.secrets();
         extra.push(&spec.token);
+        if cancelled() {
+            return Err(Error::new(ErrorKind::Refused, "Colab swarm launch cancelled before allocation"));
+        }
         let reply = self.api.post_with_headers(&create_url, &token, &headers, &body, &extra)?;
         if !reply.is_success() {
             return Err(self.failure(&reply, &creds));
         }
         let op: Operation = reply.json()?;
-        let runtime = match self.wait_operation(&token, &creds, quota_project.as_deref(), op) {
+        let runtime = match self.wait_operation(&token, &creds, quota_project.as_deref(), op, cancelled) {
             Ok(rt) => rt,
             Err(err) => {
                 // If the operation outcome is unknown (poll error / timeout), best-effort delete the runtime
@@ -335,7 +365,7 @@ impl Colab {
                 }
             },
         };
-        if let Err(err) = self.bootstrap_runtime(&conn, &spec.token, &script) {
+        if let Err(err) = self.bootstrap_runtime(&conn, &spec.token, &script, cancelled) {
             return Err(self.cleanup_after_bootstrap_failure(
                 &creds,
                 quota_project.as_deref(),
@@ -408,10 +438,12 @@ impl Colab {
         creds: &Credentials,
         quota_project: Option<&str>,
         mut op: Operation,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Runtime> {
         let headers = quota_headers(quota_project);
         let mut last_token = initial_token.to_string();
         for _ in 0..MAX_OP_POLLS {
+            check_pending(cancelled)?;
             if op.done {
                 let mut all_secrets = creds.secrets();
                 all_secrets.push(last_token.as_str());
@@ -453,7 +485,13 @@ impl Colab {
                     "Google Colab returned an unfinished operation without a name",
                 ));
             }
-            std::thread::sleep(self.op_poll_interval);
+            let mut remaining = self.op_poll_interval;
+            while !remaining.is_zero() {
+                let step = remaining.min(std::time::Duration::from_millis(100));
+                std::thread::sleep(step);
+                check_pending(cancelled)?;
+                remaining -= step;
+            }
             // Refresh OAuth token inside the poll loop and always return `Unavailable` on poll failures
             // so the control plane keeps its ledger entry armed when CreateRuntime's outcome is unknown.
             last_token = self.token(creds).map_err(|e| Error::new(ErrorKind::Unavailable, e.message))?;
@@ -515,7 +553,14 @@ impl Colab {
         }
     }
 
-    fn bootstrap_runtime(&self, conn: &ConnectionInfo, worker_token: &str, script: &str) -> Result<()> {
+    fn bootstrap_runtime(
+        &self,
+        conn: &ConnectionInfo,
+        worker_token: &str,
+        script: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        check_pending(cancelled)?;
         validate_proxy_url(&conn.url, self.allow_insecure_loopback)?;
         let base = conn.url.trim_end_matches('/');
         let hdrs = [(PROXY_TOKEN_HEADER, conn.token.as_str())];
@@ -536,6 +581,7 @@ impl Colab {
             ));
         }
         // 2. Write the bootstrap script to /content/folo-worker.sh.
+        check_pending(cancelled)?;
         let script_body = json!({ "type": "file", "format": "text", "content": script });
         let r2 = self.api.put_with_headers(
             &format!("{base}/api/contents/{CONTENT_PREFIX}/{WORKER_SCRIPT_FILE}"),
@@ -551,6 +597,7 @@ impl Colab {
             ));
         }
         // 3. Create a Jupyter terminal and launch the script in the background over WebSocket.
+        check_pending(cancelled)?;
         let r3 =
             self.api.post_with_headers(&format!("{base}/api/terminals"), "", &hdrs, &json!({}), &secrets)?;
         if !r3.is_success() {
@@ -567,6 +614,7 @@ impl Colab {
         ws::send_terminal_command(base, &term.name, &conn.token, &cmd, self.allow_insecure_loopback)?;
         // 4. Confirm the bootstrap script actually started executing before returning success.
         for _ in 0..MAX_START_CONFIRM_POLLS {
+            check_pending(cancelled)?;
             if self.read_content(conn, WORKER_FAILED_FILE)?.is_some() {
                 return Err(Error::new(
                     ErrorKind::Unavailable,

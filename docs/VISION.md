@@ -213,8 +213,11 @@ BatchNorm buffers after every 128 accumulation windows shared by all ranks. An e
 weighted by shard size that also covers optimizer slots, EMA, WIoU statistics and loss. Workers exchange finite
 f32 blocks of up to 8 MiB. Rank zero sums in rank order in f64 and broadcasts the f32 result.
 
-Rank zero validates and publishes the checkpoint. Its early-stop decision, optimizer and schedule counters,
-per-parameter AdamW step overrides and loss scaler govern the next epoch, including after uneven tails.
+Rank zero validates and publishes the checkpoint. Its early-stop decision, optimizer and schedule counters
+and per-parameter AdamW step overrides govern the next epoch, including after uneven tails. For mixed
+precision, rank zero collects the loss scalers before validation. All ranks and the checkpoint adopt the
+smallest scale, the shortest growth progress and the largest skip counters. A follower's overflow therefore
+persists across the epoch boundary. Followers can wait for validation until the run's remaining budget expires.
 Resuming requires the saved group size. Using the model as starting weights permits a different size.
 
 ### Training loop

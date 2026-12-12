@@ -134,10 +134,14 @@ impl Exec {
             worker_base_url: folo_cloud::worker_base_url(&values, env!("CARGO_PKG_VERSION")),
         };
         let launch = if compute.swarm_size > 1 {
-            self.c.provider.launch_swarm_worker(&values, &spec)
+            self.c.provider.launch_swarm_worker(&values, &spec, &|| self.interrupted().is_err())
         } else {
             self.c.provider.launch(&values, &spec)
         };
+        // Keep the ledger armed for allocations that might still appear after cancellation.
+        if compute.swarm_size > 1 && matches!(&launch, Err(e) if e.kind == ErrorKind::Unavailable) {
+            self.interrupted()?;
+        }
         let provider_ref = match launch {
             Ok(r) => r,
             Err(e) if e.kind == ErrorKind::Unavailable => match self.c.provider.find(&values, &spec.name) {
@@ -157,6 +161,9 @@ impl Exec {
                 if let Some(owner) = release {
                     owner.disarm();
                     self.entry.update_cloud(|c| c.instance_id = None);
+                }
+                if compute.swarm_size > 1 {
+                    self.interrupted()?;
                 }
                 return Err(failed(e.code(), e.message));
             }

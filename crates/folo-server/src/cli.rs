@@ -12,7 +12,8 @@ use folo_api::{CliCommand, DatasetFormat, Head, Optimizer, TrainConfig};
 /// Settings equal to the CLI's defaults are left out (they are the API's defaults too). With `weights` the
 /// architecture is the weights' (the CLI refuses `--model` with `--weights`), and the head is always given: the CLI
 /// defaults to the weights file's head, the API to `o2m`. A value that starts with `-` (a run named `--amp`) is
-/// attached as `--flag=value`, so it is never read as a flag.
+/// attached as `--flag=value`, so it is never read as a flag. A Colab swarm uses registered
+/// dataset and weight IDs and the original compute options, since a local run cannot repeat it.
 pub fn train_command(
     config: &TrainConfig,
     data: &str,
@@ -29,6 +30,19 @@ pub fn train_command(
             argv.push(format!("--{flag}"));
             argv.push(value);
         }
+    };
+    let swarm = config.compute.as_ref().filter(|c| c.swarm_size > 1);
+    let (data, format, weights) = if let Some(c) = swarm {
+        arg("cloud", c.connection_id.clone());
+        arg("offer", c.offer_id.clone());
+        arg("swarm-size", c.swarm_size.to_string());
+        arg("max-hours", c.max_hours.to_string());
+        if let Some(gb) = c.disk_gb {
+            arg("disk-gb", gb.to_string());
+        }
+        (config.dataset_id.as_str(), DatasetFormat::Auto, config.weights.as_deref())
+    } else {
+        (data, format, weights)
     };
     arg("data", data.to_string());
     match format {
@@ -53,7 +67,7 @@ pub fn train_command(
     if config.imgsz != d.imgsz {
         arg("imgsz", config.imgsz.to_string());
     }
-    if config.device != d.device {
+    if swarm.is_none() && config.device != d.device {
         arg("device", config.device.clone());
     }
     if config.optimizer != d.optimizer {
@@ -119,6 +133,41 @@ pub fn train_command(
         argv.push("--cos-lr".into());
     }
     CliCommand { cli: shell_join(&argv), argv }
+}
+
+/// Finalize the swarm command only after recorded settings have been applied. Never
+/// substitute a local run or silently drop a setting the cloud CLI cannot express.
+pub(crate) fn with_swarm_options(
+    mut cmd: CliCommand,
+    config: &TrainConfig,
+    arch: Option<&str>,
+    retries: Option<u32>,
+) -> crate::error::Result<CliCommand> {
+    if config.compute.as_ref().is_none_or(|c| c.swarm_size == 1) {
+        return Ok(cmd);
+    }
+    if arch.is_some_and(|a| a.starts_with("folo2-")) {
+        return Err(crate::error::Error::new(
+            axum::http::StatusCode::BAD_REQUEST,
+            "invalid_config",
+            "folo train --cloud cannot repeat FOLO v2-Iso runs. Use the run API instead.",
+        ));
+    }
+    if let Some(flag) = cmd.argv.iter().find(|a| {
+        matches!(a.as_str(), "--lrf" | "--warmup-epochs" | "--patience" | "--cos-lr" | "--teacher" | "--set")
+    }) {
+        return Err(crate::error::Error::new(
+            axum::http::StatusCode::BAD_REQUEST,
+            "invalid_config",
+            format!("folo train --cloud cannot repeat this swarm's {flag} setting. Use the run API instead."),
+        ));
+    }
+    if let Some(n) = retries {
+        crate::store::check_max_preempt_retries(Some(n), true)?;
+        cmd.argv.extend(["--max-preempt-retries".into(), n.to_string()]);
+        cmd.cli = shell_join(&cmd.argv);
+    }
+    Ok(cmd)
 }
 
 /// Refuses (`invalid_config`) the command of a config whose optimizer this build does not know
@@ -530,6 +579,22 @@ fn quote(a: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swarm_cli_refuses_settings_that_only_the_api_can_repeat() {
+        let c: TrainConfig = serde_json::from_value(serde_json::json!({
+            "dataset_id":"ds_1", "compute":{"connection_id":"cc_1", "offer_id":"L4", "swarm_size":2}
+        }))
+        .unwrap();
+        let cli = |c: &TrainConfig, arch| {
+            let cmd = train_command(c, "/data", DatasetFormat::Auto, None);
+            with_swarm_options(cmd, c, arch, None)
+        };
+        assert!(cli(&c, None).is_ok());
+        assert!(cli(&c, Some("folo2-n")).unwrap_err().body.message.contains("v2"));
+        let with_override = TrainConfig { patience: Some(5), ..c };
+        assert!(cli(&with_override, None).unwrap_err().body.message.contains("--patience"));
+    }
 
     #[test]
     fn defaults_are_left_out_and_arguments_quoted() {

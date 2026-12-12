@@ -295,6 +295,9 @@ impl Trainer {
                 window_finite = false;
                 if self.swarm.is_some() && self.intermediate_sync_due(k + 1) {
                     self.average_swarm(e, k + 1, None)?;
+                    // A non-finite batch can have restored the previous local snapshot.
+                    // Recapture the synchronized running statistics before another rollback.
+                    snapshot_dirty = !snapshot.is_empty();
                     if self.stopping() {
                         return Ok(None);
                     }

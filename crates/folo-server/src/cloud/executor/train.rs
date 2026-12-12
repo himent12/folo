@@ -19,7 +19,8 @@ impl Exec {
             (None, false, false, false);
         let (mut wait, mut unreachable, mut gone) = (t.poll, None::<Instant>, None::<Instant>);
         let (mut answered, mut cost_at) = (false, Instant::now());
-        let mut balance_at = Instant::now();
+        let mut watch = super::swarm::Supervision::new(t.swarm_check_every);
+        let mut swarm_halt = None;
         let end = loop {
             self.reap_copy();
             if self.core.halt.is_on() {
@@ -29,16 +30,11 @@ impl Exec {
                 return Err(self.lost_by_hand());
             }
             let stopping = self.is_stopping();
-            if !self.private.swarm_instances.is_empty()
-                && !stopping
-                && !self.past_deadline()
-                && balance_at.elapsed() >= COST_EVERY
-            {
-                self.check_balance()?;
-                balance_at = Instant::now();
+            if stop_requested_at.is_none() && !stopping && !self.past_deadline() {
+                swarm_halt = self.supervise_swarm(&mut watch);
             }
-            if stop_requested_at.is_none() && (stopping || self.past_deadline()) {
-                time_up = !stopping;
+            if stop_requested_at.is_none() && (stopping || self.past_deadline() || swarm_halt.is_some()) {
+                time_up = !stopping && swarm_halt.is_none();
                 if time_up {
                     self.warn(format!("the time limit of {} is up; stopping the worker's run", self.hours()));
                 }
@@ -136,7 +132,12 @@ impl Exec {
             self.wait(wait)?;
         };
         let outcome = self.collect(client, &run_id, end, time_up)?;
-        if outcome.status == folo_api::RunStatus::Failed && self.follower_lost() {
+        if outcome.status != folo_api::RunStatus::Completed
+            && let Some(halt) = swarm_halt
+        {
+            return Err(halt);
+        }
+        if outcome.status == folo_api::RunStatus::Failed && self.follower_lost()? {
             let msg = "a Colab swarm worker disappeared";
             return Err(self.preempt_or_lost(stop_requested_at.is_none(), msg.into(), msg.into()));
         }

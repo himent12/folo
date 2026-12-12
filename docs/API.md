@@ -809,7 +809,9 @@ i7-14700KF, scaled by compute to other sizes; `note` says which and how).
     bytes per parameter plus the activations per image, docs/BENCHMARKS.md). `vram_source` says which.
   - `close_mosaic`: the close-mosaic epochs after the cap (the `close_mosaic` phase's epochs; `Run.resolved` has the
     same number once the run is built).
-  - `cli`: the `folo train` command that trains this config on the server's machine (see `GET /api/runs/{id}/cli`).
+  - `cli`: the `folo train` command to run on the server's machine (see `GET /api/runs/{id}/cli`). For a
+    Colab swarm it includes the paid cloud options. When the cloud CLI cannot express a setting, the estimate
+    omits the command and explains why in `basis.note`.
     `POST /api/runs/estimate` accepts the same auto-batch fields (`batch: "auto"`, `auto_batch`, `auto_batch_target`)
     and strict unknown-field checks (`422 invalid_body`) as `POST /api/runs`, and reflects them in `cli`.
   - `cost` (a config with `compute`, feature `cloud`): `{ "price_per_hour": 0.69, "est_usd": 0.31, "est_usd_low":
@@ -822,6 +824,10 @@ i7-14700KF, scaled by compute to other sizes; `note` says which and how).
 - `GET /api/runs/{id}/cli` → `{ "cli": "folo train --data /data/fasteners --weights folo-n-coco --head o2m --epochs 15
   --amp", "argv": ["folo", "train", ...] }`: the CLI command of a run's config, built from the same `TrainConfig`
   mapping the server trains with (a test parses it with the real `folo` arguments and compares the configs).
+  For a Colab swarm this command starts another **paid swarm** on the same connection using its registered
+  dataset and model IDs, GPU offer, swarm size, wall-time limit and any explicit disk and retry settings.
+  When a setting such as custom patience requires a local-only CLI flag, the endpoint returns
+  `400 invalid_config`. Use the run API in that case. For other runs, the command repeats the local recipe.
   `--data` is the dataset's folder on the server's machine, with `--format yolo|coco` when it was registered with
   one (so a folder holding both reads the same); `--weights` is the published name for published weights,
   else the `.folo` file the run started from (so no `--model`: the CLI takes the architecture from the weights,

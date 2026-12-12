@@ -382,8 +382,14 @@ pub trait Provider: Send + Sync {
     fn check_swarm_balance(&self, _values: &Values) -> Result<()> {
         Err(Error::new(ErrorKind::Invalid, "swarm training requires Google Colab"))
     }
-    /// Launches a dedicated Colab worker with the single-job model exchange enabled.
-    fn launch_swarm_worker(&self, _values: &Values, _spec: &LaunchSpec) -> Result<String> {
+    /// Launches a dedicated Colab worker. Check cancellation while polling an allocation.
+    /// An unresolved allocation must return `Unavailable` so the ledger keeps looking for it.
+    fn launch_swarm_worker(
+        &self,
+        _values: &Values,
+        _spec: &LaunchSpec,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> Result<String> {
         Err(Error::new(ErrorKind::Invalid, "swarm training requires Google Colab"))
     }
     /// Where the instance `provider_ref` is.

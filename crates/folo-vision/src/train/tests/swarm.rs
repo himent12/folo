@@ -21,6 +21,10 @@ impl Exchange for KnownPeer {
         Ok(())
     }
 
+    fn peer_scalers(&self, _: u32, _: &AtomicBool) -> crate::Result<Vec<folo_nn::GradScaler>> {
+        Ok(vec![folo_nn::GradScaler::new()])
+    }
+
     fn finish(&self, b: &mut Boundary, _: &AtomicBool) -> crate::Result<()> {
         b.early_stop = true;
         b.step = 2;
@@ -79,6 +83,15 @@ fn check_reduction(device: &str) {
     let resumed = Trainer::resume(&path, data(), options(1), ResumeOverrides::default()).unwrap();
     assert_eq!((resumed.nb, resumed.sched.step(), resumed.epoch), (1, 2, 1));
     assert!(samples(&resumed) == after, "resume lost reduced state");
+}
+
+#[test]
+fn swarm_refuses_auto_batch_before_device_selection_and_probing() {
+    let cfg =
+        TrainConfig { auto_batch: true, device: "invalid-device".into(), ..small_cfg(OptimizerChoice::Sgd) };
+    assert!(
+        matches!(Trainer::new(cfg, data(), options(0)), Err(Error::Config(s)) if s.contains("fixed batch"))
+    );
 }
 
 #[test]

@@ -69,6 +69,8 @@ pub struct Boundary {
 pub trait Exchange: Send + Sync {
     /// Replace this block with its finite, rank-ordered weighted mean on every worker.
     fn average(&self, block: Block, values: &mut [f32], stop: &AtomicBool) -> Result<()>;
+    /// On the leader, read the loss scalers of all mixed-precision peers before checkpointing.
+    fn peer_scalers(&self, epoch: u32, stop: &AtomicBool) -> Result<Vec<GradScaler>>;
     /// Broadcast the leader's boundary to the other workers.
     fn finish(&self, boundary: &mut Boundary, stop: &AtomicBool) -> Result<()>;
 }
@@ -209,10 +211,13 @@ impl Trainer {
             }
             total += n;
             let result = Tensor::from_vec(values, [n])?;
+            // Upload once, then copy views on the device. The small loss/statistics
+            // tensor at the tail lives on the CPU even during GPU training.
+            let uploaded = result.to_device(self.device)?;
             let mut offset = 0;
             for (_, t) in group {
-                let src = result.narrow(0, offset, t.numel())?.reshape(t.shape().clone())?;
-                t.copy_from(&src.to_device(t.device())?)?;
+                let src = if t.device().is_cpu() { &result } else { &uploaded };
+                t.copy_from(&src.narrow(0, offset, t.numel())?.reshape(t.shape().clone())?)?;
                 offset += t.numel();
             }
         }
@@ -232,6 +237,21 @@ impl Trainer {
                 ),
             );
         }
+        Ok(())
+    }
+
+    /// A gradient overflow can affect just one shard. Keep its backoff in the checkpoint
+    /// and broadcast it to all ranks so the next epoch does not repeat the same overflow.
+    pub(super) fn reconcile_swarm_scalers(&mut self, epoch: u32) -> Result<()> {
+        let (Some(s), Some(scaler)) = (&self.swarm, &self.scaler) else { return Ok(()) };
+        let peers = s.exchange.peer_scalers(epoch, &self.stop)?;
+        if self.stopping() {
+            return Ok(());
+        }
+        if peers.len() != s.size - 1 {
+            return Err(Error::Failed("missing a swarm loss scaler".into()));
+        }
+        self.scaler = Some(combine_scalers(scaler, &peers)?);
         Ok(())
     }
 
@@ -278,12 +298,36 @@ impl Trainer {
     }
 }
 
+fn combine_scalers(leader: &GradScaler, peers: &[GradScaler]) -> Result<GradScaler> {
+    let mut c = leader.contract();
+    for peer in peers {
+        let p = peer.contract();
+        if (p.growth_factor, p.backoff_factor, p.growth_interval)
+            != (c.growth_factor, c.backoff_factor, c.growth_interval)
+        {
+            return Err(Error::Failed("incompatible swarm loss scalers".into()));
+        }
+        c.scale = c.scale.min(p.scale);
+        c.growth_tracker = c.growth_tracker.min(p.growth_tracker);
+        c.skipped_steps = c.skipped_steps.max(p.skipped_steps);
+        c.skip_streak = c.skip_streak.max(p.skip_streak);
+    }
+    Ok(GradScaler::from_contract(&c)?)
+}
+
 fn layout_hash(tensors: &[(String, Tensor)]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::hash::DefaultHasher::new();
+    use std::hash::Hasher;
+    // Wire format: FNV-1a over length-prefixed names, dtype and dimensions.
+    // Rust's default hasher and native-width integers are not wire stable.
+    let mut h = crate::model::quant::cache::FnvHasher::new();
     for (name, t) in tensors {
-        name.hash(&mut h);
-        t.dims().hash(&mut h);
+        h.write(&(name.len() as u64).to_le_bytes());
+        h.write(name.as_bytes());
+        h.write(t.dtype().as_str().as_bytes());
+        h.write(&(t.dims().len() as u64).to_le_bytes());
+        for &dim in t.dims() {
+            h.write(&(dim as u64).to_le_bytes());
+        }
         debug_assert_eq!(t.dtype(), DType::F32);
     }
     h.finish()
@@ -299,6 +343,34 @@ fn intermediate_due(images: usize, size: usize, batch: usize, accumulate: usize,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_fingerprint_uses_the_same_bytes_on_all_workers() {
+        let t = Tensor::from_vec(vec![0.0_f32; 6], [2, 3]).unwrap();
+        assert_eq!(layout_hash(&[("weight".into(), t)]), 0x581e_02f5_2d40_e7fd);
+    }
+
+    #[test]
+    fn follower_overflow_survives_the_boundary_and_allows_the_next_update() {
+        let mut lead = GradScaler::new();
+        let mut peer = lead.clone();
+        let initial = lead.scale();
+        let mut peer_updates = 0;
+        for _ in 0..2 {
+            lead.update(false);
+            // One local window per epoch. Only the follower overflows at the original scale.
+            let overflow = peer.scale() >= initial;
+            peer.update(overflow);
+            peer_updates += usize::from(!overflow);
+            lead = combine_scalers(&lead, &[peer]).unwrap();
+            peer = GradScaler::from_json(&lead.to_json()).unwrap();
+            assert_eq!(peer.scale(), initial / 2.0);
+        }
+        assert_eq!(
+            (peer_updates, peer.skipped_steps(), peer.skip_streak(), peer.growth_tracker()),
+            (1, 1, 0, 1)
+        );
+    }
 
     #[test]
     fn intermediate_rounds_require_a_full_window_and_a_batch_left_on_all_workers() {

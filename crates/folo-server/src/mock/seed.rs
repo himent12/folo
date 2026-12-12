@@ -292,7 +292,18 @@ impl MockStore {
             train_images: splits.train,
             val_images: if splits.val == 0 { splits.train } else { splits.val },
         });
-        estimate.cli = Some(train_cli(&config, meta, options.arch.as_deref(), options.auto_batch).cli);
+        let cmd = train_cli(&config, meta, options.arch.as_deref(), options.auto_batch);
+        estimate.cli = crate::cli::with_swarm_options(
+            cmd,
+            &config,
+            options.arch.as_deref(),
+            options.max_preempt_retries,
+        )
+        .ok()
+        .map(|c| c.cli);
+        if let Some(c) = config.compute.as_ref().filter(|c| c.swarm_size > 1) {
+            return Ok(crate::cloud::swarm_estimate(estimate, c.swarm_size));
+        }
         Ok(match (offer, &config.compute) {
             (Some(offer), Some(c)) => crate::cloud::cloud_estimate(estimate, &offer, c.max_hours),
             _ => estimate,

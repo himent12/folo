@@ -170,15 +170,17 @@ impl Trainer {
                     break;
                 }
             }
+            let follower = self.swarm.as_ref().is_some_and(|s| s.rank() != 0);
             if self.cfg.ema_bn_recalibrate_batches > 0
                 && self.ema.is_some()
+                && (!follower || e + 1 < epochs)
                 && (e + 1 == epochs || mosaic_just_closed)
             {
                 self.recalibrate_ema_bn(e)?;
             }
             // Only the leader validates and publishes a checkpoint. Followers wait for its
             // early-stop decision and counters before entering the next shuffled epoch.
-            if self.swarm.as_ref().is_some_and(|s| s.rank() != 0) {
+            if follower {
                 self.epoch = e + 1;
                 early_stopped = self.finish_swarm_epoch(false)?;
                 stopped = self.stopping();
@@ -186,6 +188,13 @@ impl Trainer {
                     break;
                 }
                 continue;
+            }
+            if self.swarm.is_some() {
+                self.reconcile_swarm_scalers(e + 1)?;
+                if self.stopping() {
+                    stopped = true;
+                    break;
+                }
             }
             let val = self.validate_epoch()?;
             let metrics = val_metrics(&val.report);

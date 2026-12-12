@@ -134,16 +134,15 @@ impl Store for RealStore {
             train_images: train,
             val_images: if val == 0 { train } else { val },
         });
-        estimate.cli = Some(cli.cli);
+        let command = crate::cli::with_swarm_options(
+            cli,
+            &config,
+            options.arch.as_deref(),
+            options.max_preempt_retries,
+        );
+        estimate.cli = command.ok().map(|cmd| cmd.cli);
         if let Some(c) = config.compute.filter(|c| c.swarm_size > 1) {
-            estimate.device = "cloud".into();
-            estimate.device_name = format!("{} Colab GPUs (single GPU reference)", c.swarm_size);
-            estimate.basis.note = format!(
-                "Single GPU reference only. Each of {} Colab runtimes uses compute units. Startup, data transfer, averaging and the slowest worker determine the swarm's actual time. {}",
-                c.swarm_size, estimate.basis.note
-            );
-            estimate.cost = None;
-            return Ok(estimate);
+            return Ok(cloud::swarm_estimate(estimate, c.swarm_size));
         }
         Ok(match cloud {
             Some((offer, max_hours)) => cloud::cloud_estimate(estimate, &offer, max_hours),
@@ -190,7 +189,8 @@ impl Store for RealStore {
         let cmd = crate::cli::with_warmup_floor(cmd, crate::cli::recorded_warmup_floor(dir));
         let cmd = crate::cli::with_ema_run_fraction(cmd, crate::cli::recorded_ema_run_fraction(dir));
         let cmd = crate::cli::with_distill(cmd, crate::cli::recorded_distill(dir));
-        Ok(crate::cli::with_auto_batch(cmd, &cli_config, auto_batch))
+        let cmd = crate::cli::with_auto_batch(cmd, &cli_config, auto_batch);
+        crate::cli::with_swarm_options(cmd, &cli_config, arch.as_deref(), e.max_preempt_retries())
     }
 
     fn benchmark(&self, req: BenchmarkRequest) -> Result<BenchmarkReport> {

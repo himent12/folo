@@ -1,6 +1,6 @@
 //! The cloud test harness: in-process `TestCloud` provider, HTTP proxy gates, `Env` fixture, and polling helpers.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -28,7 +28,9 @@ fn gpu_acceptance() -> bool {
     static GPU: OnceLock<bool> = OnceLock::new();
     *GPU.get_or_init(|| {
         let enabled = std::env::var("FOLO_TEST_CLOUD_GPU").as_deref() == Ok("1");
-        if !enabled {
+        if enabled {
+            folo_gpu::context::request_tensor_cores();
+        } else {
             // SAFETY: called before spawning threads. Other cloud tests synchronize via this OnceLock.
             unsafe { std::env::set_var("FOLO_GPU_ADAPTER", "folo-cloud-tests-no-such-adapter") };
         }
@@ -127,7 +129,7 @@ struct Instance {
 struct Script {
     calls: Vec<(Call, String)>,
     faults: Vec<(Call, Fault, usize)>,
-    held: HashSet<Call>,
+    held: HashMap<Call, usize>,
     instances: BTreeMap<String, Instance>,
     launched: u32,
     stopped: Vec<Live>,
@@ -181,7 +183,10 @@ impl TestCloud {
         self.script.lock().unwrap().faults.retain(|f| f.0 != call);
     }
     pub(super) fn hold(&self, call: Call) {
-        self.script.lock().unwrap().held.insert(call);
+        self.hold_after(call, 0);
+    }
+    pub(super) fn hold_after(&self, call: Call, count: usize) {
+        self.script.lock().unwrap().held.insert(call, count);
     }
     pub(super) fn release(&self, call: Call) {
         self.script.lock().unwrap().held.remove(&call);
@@ -234,7 +239,7 @@ impl TestCloud {
     fn call(&self, call: Call, arg: &str) -> folo_cloud::Result<bool> {
         let mut s = self.script.lock().unwrap();
         s.calls.push((call, arg.into()));
-        while s.held.contains(&call) {
+        while s.held.get(&call).is_some_and(|n| s.calls.iter().filter(|(c, _)| *c == call).count() > *n) {
             s = self.released.wait(s).unwrap();
         }
         let Some(i) = s.faults.iter().position(|f| f.0 == call) else { return Ok(false) };
@@ -314,7 +319,12 @@ impl Provider for TestCloud {
     fn check_swarm_balance(&self, _: &Values) -> folo_cloud::Result<()> {
         self.call(Call::Balance, "").map(drop)
     }
-    fn launch_swarm_worker(&self, values: &Values, spec: &LaunchSpec) -> folo_cloud::Result<String> {
+    fn launch_swarm_worker(
+        &self,
+        values: &Values,
+        spec: &LaunchSpec,
+        _: &dyn Fn() -> bool,
+    ) -> folo_cloud::Result<String> {
         self.launch(values, spec)
     }
     fn launch(&self, _: &Values, spec: &LaunchSpec) -> folo_cloud::Result<String> {
@@ -355,14 +365,14 @@ impl Provider for TestCloud {
         Ok(r)
     }
     fn state(&self, _: &Values, r: &str) -> folo_cloud::Result<InstanceState> {
-        self.call(Call::State, r)?;
+        let hide_loss = self.call(Call::State, r)?;
         let mut s = self.script.lock().unwrap();
         Ok(match s.instances.get_mut(r) {
             Some(i) if i.live.is_some() && i.starting > 0 => {
                 i.starting -= 1;
                 InstanceState::Starting
             }
-            Some(i) if i.live.is_some() => InstanceState::running(i.url.clone()),
+            Some(i) if i.live.is_some() || hide_loss => InstanceState::running(i.url.clone()),
             _ => InstanceState::Gone,
         })
     }

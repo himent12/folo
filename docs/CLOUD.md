@@ -357,14 +357,18 @@ single workers. Swarms use the **Google Colab** connection, with one account and
 Two runtimes for two hours can consume four runtime-hours, with the rate in units set by Colab. Deletion can take
 additional time. An absent USD price does not mean free compute. FOLO checks the balance using the same
 [usage endpoint as Google's CLI](https://github.com/googlecolab/google-colab-cli/blob/main/src/colab_cli/client.py)
-before allocating, again before training and about once a minute while following training. An unknown or empty
-balance fails the run. Keep the controller online to enforce the limit and confirm deletion. If the controller
+before allocating, again before training and about once a minute while following training. A missing or
+empty balance blocks startup. During training FOLO retries temporary errors up to three times while still
+following the run. If the balance stays unknown or is empty, FOLO asks the leader to stop and collects
+the available `last.folo` and `best.folo` before releasing the group. Keep the controller online to enforce
+the limit and confirm deletion. If the controller
 goes offline, the workers can keep training. Restart it on the same data directory to resume supervision.
 Check Colab's runtime manager if the controller cannot reconnect.
 
-The fastest startup uses a matching Linux release or a trusted `worker_base_url` mirror of that release.
-For a source build with no published release, FOLO checks that its exact Git revision is public in
-`himent12/folo`. Each swarm runtime can build that revision with Rust stable and the locked dependencies.
+The fastest startup uses a tagged Linux release or a trusted `worker_base_url` mirror of a matching release.
+For a development checkout or missing release, FOLO checks that its exact Git revision is public in
+`himent12/folo`, even when an older release has the same package version. Each swarm runtime can build
+that revision with Rust stable and the locked dependencies.
 Cold builds can take many minutes and count toward the time limit. Unpublished local changes are excluded.
 If neither build is available, supply a worker download URL. Every worker must report a usable GPU and the
 matching exchange protocol. If Colab grants only part of the request, FOLO releases the group and reports
@@ -389,16 +393,20 @@ the best candidates. Small datasets, slow peers, large models or a slow upload c
 The time estimate is a single-GPU reference. Local SGD changes the number of optimizer steps and the
 learning trajectory. Check validation accuracy and adjust the number of epochs if needed.
 
-**Recovery.** With retries enabled, an unexpected runtime loss can replace the group from the last synchronized
+**Recovery.** Exchanges retry temporary tunnel errors for up to 30 seconds. The controller checks follower
+health with the periodic balance check and confirms a suspected disappearance before interrupting the leader.
+With retries enabled, an unexpected runtime loss can replace the group from the last synchronized
 `last.folo` within the original deadline. Set `--max-preempt-retries 0` to avoid automatic replacement, as in
 the example. Manual termination of a member ends the run. A continuation must keep the same swarm size. To
 change the count, start a fresh run using the saved weights. For local acceptance without an account or charges,
 `cargo test -p folo-server --test cloud swarm -- --include-ignored --test-threads=1` exercises real HTTP workers,
-quota and balance refusal, manual termination, controller restart, stop, resume and replacement over loopback. Add `--nocapture` to see the
+quota and balance refusal, checkpoint collection during balance exhaustion, manual termination, controller
+restart, stop, resume and replacement over loopback. Add `--nocapture` to see the
 `swarm_loopback_overhead` measurements for one and two CPU workers sharing the same host. These isolate
 communication overhead on a small model. To exercise GPU transfers as well, run
 `FOLO_TEST_CLOUD_GPU=1 cargo test -p folo-server --test cloud swarm::swarm_loopback_overhead -- --exact --ignored --nocapture`.
-Both workers use the same physical GPU in this test. Measure speedup on separate Colab GPUs.
+Add `FOLO_TEST_CLOUD_AMP=1` to exercise mixed-precision training and inspect the saved loss scaler on a
+supported GPU. Both workers use the same physical GPU in this test. Measure speedup on separate Colab GPUs.
 
 ### `gcp`
 Launches an on-demand (`@standard`) or Spot (`@spot`) GPU VM per run on **Google Compute Engine**
