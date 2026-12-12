@@ -145,6 +145,31 @@ fn destroy_device_waits_for_mapped_callbacks() {
 }
 
 #[test]
+fn destroy_device_discards_work_during_a_mapped_read() {
+    let ctx = private_gpu!();
+    let buf = ctx.upload(&[7u8; 64]).unwrap();
+    let read = ctx.read_deferred(buf.raw(), 0, 64).unwrap();
+    ctx.sync().unwrap();
+    let before = ctx.work_stats().submissions;
+    let (done, check) = std::sync::mpsc::channel();
+    let result = read.finish(|bytes| {
+        let probe = ctx.clone();
+        ctx.queue().on_submitted_work_done(move || {
+            // Check for re-entry without risking a hang on the batch mutex.
+            let _ = done.send(probe.profile_idle());
+        });
+        ctx.destroy_device();
+        ctx.clear(buf.raw(), 64);
+        ctx.flush();
+        assert_eq!(ctx.work_stats().submissions, before);
+        assert!(check.try_recv().is_err());
+        assert_eq!(bytes, [7u8; 64]);
+    });
+    assert!(matches!(result, Err(GpuError::DeviceLost(_))));
+    assert_eq!(check.try_recv(), Ok(true));
+}
+
+#[test]
 fn destroy_device_defers_until_the_outermost_read() {
     let ctx = private_gpu!();
     let buf = ctx.upload(&[7u8; 64]).unwrap();

@@ -548,7 +548,9 @@ impl GpuContext {
             }
             b.dispatches += 1;
             if b.dispatches >= b.limit.min(plan_every) {
-                self.submit(b);
+                if self.submit(b).is_none() {
+                    break;
+                }
                 b.limit = plan_every;
             }
         }

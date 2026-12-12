@@ -93,7 +93,15 @@ impl GpuContext {
                 let (buf, offset, _) = reads[*idx];
                 enc.copy_buffer_to_buffer(buf, offset, staging.raw(), 0, *len4);
             }
-            (self.submit(&mut b), self.take_error_locked())
+            let submission = self.submit(&mut b);
+            let status = if submission.is_none() {
+                // The encoder above always has work. Loss discarded that work
+                // before submission, so never map the unfilled staging buffers.
+                Err(GpuError::DeviceLost(self.lost_reason().expect("discarded on loss")))
+            } else {
+                self.take_error_locked()
+            };
+            (submission, status)
         };
         if let Err(e) = submit_err {
             for (_, mut staging, _, _) in prepared.into_iter().flatten() {

@@ -156,15 +156,29 @@ impl GpuContext {
         }
         let mut enc = b.encoder.take()?;
         // Both queue submission and the profiling wait can run user callbacks.
-        // Protect a real submission once, even for a plan spanning many batches.
-        if guard.device_use.is_none() {
+        // A plan can submit repeatedly while it holds one batch lock. Its first
+        // guard keeps mapped bytes alive but cannot authorize work after loss.
+        let available = if guard.device_use.is_some() {
+            !self.is_lost()
+        } else {
             guard.device_use = self.device_use().ok();
-        }
+            guard.device_use.is_some()
+        };
         let mut prof = self.profiler();
+        b.dispatches = 0;
+        let chunk = std::mem::take(&mut b.chunk);
+        let cursor = std::mem::take(&mut b.cursor);
+        if !available {
+            b.pending_staging_remap.clear();
+            if let Some(p) = prof.as_mut() {
+                p.discard_pending();
+            }
+            return None;
+        }
         let timed = prof.as_ref().and_then(|p| p.resolve(&mut enc));
-        let used = if b.cursor == 0 { b.chunk } else { b.chunk + 1 };
+        let used = if cursor == 0 { chunk } else { chunk + 1 };
         for (i, c) in b.chunks.iter().enumerate().take(used) {
-            let len = if i == b.chunk { b.cursor } else { UNIFORM_CHUNK } as usize;
+            let len = if i == chunk { cursor } else { UNIFORM_CHUNK } as usize;
             if len > 0 {
                 self.inner.queue.write_buffer(&c.buf, 0, &c.cpu[..len]);
             }
@@ -175,15 +189,12 @@ impl GpuContext {
             self.recycle_staging(buf, generation);
         }
         if let (Some(p), Some(bytes)) = (prof.as_mut(), timed) {
-            if guard.device_use.is_some() && !self.is_lost() {
+            if !self.is_lost() {
                 p.collect(bytes, || self.poll_checked(wgpu::PollType::wait_indefinitely()).is_ok());
             } else {
                 p.discard_pending();
             }
         }
-        b.dispatches = 0;
-        b.chunk = 0;
-        b.cursor = 0;
         Some(idx)
     }
 
