@@ -25,16 +25,9 @@ function Guide(props: { children: JSX.Element }) {
           <figure aria-busy={!loaded.get()}>
             <div class="photo">
               {!loaded.get() ? <span class="placeholder">Loading example…</span> : null}
-              <DetectionView
-                src={fasteners} width={example.width} height={example.height} alt="A bolt, nut and washer on a work surface"
-                boxes={loaded.get() && show.get() ? example.boxes : []} classes={example.classes} scores={false}
-                onload={(ok) => { loaded.set(ok); failed.set(!ok); }}
-              />
+              <DetectionView src={fasteners} width={example.width} height={example.height} alt="A bolt, nut and washer on a work surface" boxes={loaded.get() && show.get() ? example.boxes : []} classes={example.classes} scores={false} onload={(ok) => { loaded.set(ok); failed.set(!ok); }} />
             </div>
-            <figcaption class:pending={!loaded.get()}>
-              <span>Example annotations</span>
-              <Switch label="Show boxes" disabled={!loaded.get()} bind:checked={show} />
-            </figcaption>
+            <figcaption class:pending={!loaded.get()}><span>Example annotations</span><Switch label="Show boxes" disabled={!loaded.get()} bind:checked={show} /></figcaption>
           </figure>
         ) : null}
       </div>
@@ -42,7 +35,7 @@ function Guide(props: { children: JSX.Element }) {
   );
 }
 
-/** Start with a real dataset or a generated one, keeping later steps visible in context. */
+/** First-run onboarding guide shown when no datasets or runs exist yet. */
 export function Onboard(props: { system: SystemInfo | undefined; systemError: unknown; published: boolean }) {
   return (
     <Guide>
@@ -56,24 +49,18 @@ export function Onboard(props: { system: SystemInfo | undefined; systemError: un
               <Button size="lg" variant="primary" icon={Plus} href={href('/datasets?add=folder')}>Add dataset</Button>{' '}
               <Button size="lg" href={href('/datasets?add=synthetic')}>Generate sample set</Button>
             </div>
-            {hasFeature(props.system, LABEL_FEATURE) ? (
-              <p class="ob-alt">Have images without labels? <a href={href('/datasets/label')}>Label them with an agent</a></p>
-            ) : !props.system && !props.systemError ? (
-              <p class="ob-alt held" aria-hidden="true">Have images without labels? Label them with an agent</p>
-            ) : null}
+            {hasFeature(props.system, LABEL_FEATURE) ? <p class="ob-alt">Have images without labels? <a href={href('/datasets/label')}>Label them with an agent</a></p>
+              : !props.system && !props.systemError ? <p class="ob-alt held" aria-hidden="true">Have images without labels? Label them with an agent</p> : null}
           </li>
           <li><h3>Train a model</h3><p>Pick a model size and watch validation scores update as it learns.</p></li>
-          <li>
-            <h3>Inspect predictions</h3>
-            <p>Try a new image in the {props.published ? <a href={href('/playground')}>Playground</a> : 'Playground'} and adjust the confidence threshold.</p>
-          </li>
+          <li><h3>Inspect predictions</h3><p>Try a new image in the {props.published ? <a href={href('/playground')}>Playground</a> : 'Playground'} and adjust the confidence threshold.</p></li>
         </ol>
       </section>
     </Guide>
   );
 }
 
-/** Only offer the demo as an explicit, reversible choice when the server is unavailable. */
+/** Offline reconnection guide offering explicit demo data mode when disconnected. */
 export function Reconnect(props: { error: unknown; retry: () => void }) {
   const demo = new URL(location.href);
   demo.searchParams.set('mock', '1');
@@ -89,9 +76,7 @@ export function Reconnect(props: { error: unknown; retry: () => void }) {
             <Button href={demo.href} size="lg" icon={FlaskConical}>Use demo data</Button>
           </section>
         </Guide>
-      ) : (
-        <Panel title="Training"><ErrorState error={props.error} retry={props.retry} title="Could not load the overview" compact /></Panel>
-      )}
+      ) : <Panel title="Training"><ErrorState error={props.error} retry={props.retry} title="Could not load the overview" compact /></Panel>}
     </>
   );
 }
@@ -114,20 +99,13 @@ css`
   p { margin-top: var(--space-1); max-width: 54ch; color: var(--text-secondary); }
   .ob-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-4); }
   .ob-alt { margin-top: var(--space-2); font-size: var(--type-sm-size); }
-  .ob-alt.held { visibility: hidden; }
+  .ob-alt.held, figcaption.pending { visibility: hidden; }
   p a { color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
   p a:hover { text-decoration-color: var(--accent-line); }
   figure { margin: 0; }
   .placeholder { position: absolute; inset: 0; display: grid; place-items: center; color: var(--text-secondary); }
-  figcaption.pending { visibility: hidden; }
   .photo { position: relative; aspect-ratio: 3 / 2; overflow: hidden; border-radius: var(--radius-lg); background: var(--bg-inset); }
   figcaption { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); flex-wrap: wrap; margin-top: var(--space-3); color: var(--text-secondary); font-size: var(--type-sm-size); }
-  @container (min-width: 800px) {
-    .layout:not(.alone) { grid-template-columns: minmax(364px, 1fr) minmax(0, 1.1fr); gap: var(--space-8); padding: var(--space-8); }
-  }
-  @container (max-width: 480px) {
-    .layout { padding: var(--space-4); }
-    h2 { font-size: var(--type-xl-size); line-height: var(--type-xl-line); }
-    .ob-actions :global(.btn) { flex: 1; --h: 44px; }
-  }
+  @container (min-width: 800px) { .layout:not(.alone) { grid-template-columns: minmax(364px, 1fr) minmax(0, 1.1fr); gap: var(--space-8); padding: var(--space-8); } }
+  @container (max-width: 480px) { .layout { padding: var(--space-4); } h2 { font-size: var(--type-xl-size); line-height: var(--type-xl-line); } .ob-actions :global(.btn) { flex: 1; --h: 44px; } }
 `;

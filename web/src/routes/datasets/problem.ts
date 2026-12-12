@@ -4,9 +4,9 @@ import type { Dataset } from '$lib/api/types';
 
 /** `missing`: folder gone; `unreadable`: folder exists but is not a valid dataset. */
 export type DatasetProblem = 'missing' | 'unreadable';
-/** A Datasets list row with optional stats, problem status, and in-flight pending flag. */
+/** Datasets list row with optional stats, problem status, and in-flight pending flag. */
 export type ListedDataset = Dataset & { problem?: DatasetProblem; pending?: boolean };
-
+/** Display badges for unreadable or missing dataset folders. */
 export const PROBLEM_LABEL: Record<DatasetProblem, string> = { missing: 'Folder missing', unreadable: "Can't read" };
 
 /** Classifies a dataset read error; returns undefined for connection/unrelated failures. */
@@ -18,19 +18,14 @@ export const isUnlabeled = (e: unknown): boolean =>
   e instanceof ApiError && e.code === 'unknown_format' && /but no labels$/.test(e.message);
 
 const missing = new WeakMap<object, Map<string, unknown>>();
+const noteRead = (api: object, id: string, error?: unknown) => {
+  let m = missing.get(api);
+  if (error === undefined) m?.delete(id);
+  else if (datasetProblem(error) === 'missing') (m ?? (missing.set(api, (m = new Map())), m)).set(id, error);
+};
 
 /** Cached missing-folder error for dataset `id` on `api`, if any. */
 export const missingError = (api: object, id: string): unknown => missing.get(api)?.get(id);
-
-/** Records a dataset read outcome on `api` (`error` undefined clears any cached missing error). */
-export function noteRead(api: object, id: string, error?: unknown): void {
-  let m = missing.get(api);
-  if (error === undefined) m?.delete(id);
-  else if (datasetProblem(error) === 'missing') {
-    if (!m) missing.set(api, (m = new Map()));
-    m.set(id, error);
-  }
-}
 
 /** Reads dataset `id` on `api`, or rejects immediately with the cached missing-folder error unless `again`. */
 export function readDataset<T>(api: object, id: string, read: () => Promise<T>, again: boolean): Promise<T> {

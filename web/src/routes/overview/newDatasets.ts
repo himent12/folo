@@ -3,7 +3,7 @@ import { computed, effect, signal, untrack } from 'fw';
 import { hub } from '$lib/api/index';
 import { Resource } from '$lib/api/resource';
 import type { Dataset, Gpu, Run } from '$lib/api/types';
-import { count, deviceName, pct } from '$lib/format';
+import { count } from '$lib/format';
 import type { ScoreContext } from '$lib/scoreSummary';
 import type { OwnStatus } from '$lib/ui/StatusBadge';
 
@@ -12,13 +12,11 @@ export function followNewDatasets(
   datasets: { readonly data: readonly { id: string }[] | undefined; refresh(): Promise<void> },
   runs: () => readonly Pick<Run, 'config'>[] | undefined,
 ): (id: string) => boolean {
-  const asked = new Set<string>();
-  const checking = signal<ReadonlySet<string>>(new Set());
+  const asked = new Set<string>(), checking = signal<ReadonlySet<string>>(new Set());
   effect(() => {
     const [list, rs] = [datasets.data, runs()];
     if (!list || !rs) return;
-    const have = new Set(list.map((d) => d.id));
-    const server = hub.server;
+    const have = new Set(list.map((d) => d.id)), server = hub.server;
     const fresh = [...new Set(rs.map((r) => r.config.dataset_id))].filter((id) => !have.has(id) && !asked.has(`${server} ${id}`));
     if (!fresh.length) return;
     for (const id of fresh) asked.add(`${server} ${id}`);
@@ -32,16 +30,7 @@ export function followNewDatasets(
 
 /** Registration state of a dataset referenced by id. */
 export type DatasetPresence = 'registered' | 'removed' | 'unknown';
-
-/** Minimal Resource shape consumed by `datasetPresence`. */
-export interface DatasetList {
-  readonly data: readonly { id: string }[] | null | undefined;
-  readonly error: unknown;
-  readonly stale: unknown;
-  readonly loading: boolean;
-  readonly refreshing: boolean;
-  refresh(): Promise<void>;
-}
+interface DatasetList { readonly data: readonly { id: string }[] | null | undefined; readonly error: unknown; readonly stale: unknown; readonly loading: boolean; readonly refreshing: boolean; refresh(): Promise<void>; }
 
 /** Polls `/api/datasets` every 5 s while `ids` names any dataset (or is undefined); skips requests when empty. */
 export function datasetsFor(ids: () => readonly (string | null | undefined)[] | undefined): Resource<Dataset[] | null> {
@@ -51,11 +40,8 @@ export function datasetsFor(ids: () => readonly (string | null | undefined)[] | 
 
 /** Tracks whether dataset ids are registered, removed (only after a read requested post-discovery), or unknown. */
 export function datasetPresence(datasets: DatasetList, ids: () => readonly (string | null | undefined)[] | undefined): (id: string | null | undefined) => DatasetPresence {
-  const key = (id: string) => `${hub.server} ${id}`;
-  const asked = new Set<string>();
-  let sent: ReadonlySet<string> = new Set();
-  let reading = false;
-  const known = signal<ReadonlyMap<string, DatasetPresence>>(new Map());
+  const key = (id: string) => `${hub.server} ${id}`, asked = new Set<string>(), known = signal<ReadonlyMap<string, DatasetPresence>>(new Map());
+  let sent: ReadonlySet<string> = new Set(), reading = false;
   effect(() => {
     if (datasets.loading || datasets.refreshing) {
       if (!reading) sent = new Set((ids() ?? []).filter((id): id is string => !!id).map(key));
@@ -63,13 +49,9 @@ export function datasetPresence(datasets: DatasetList, ids: () => readonly (stri
       return;
     }
     reading = false;
-    const failed = datasets.error !== undefined || datasets.stale !== undefined;
-    const list = failed ? null : datasets.data;
+    const failed = datasets.error !== undefined || datasets.stale !== undefined, list = failed ? null : datasets.data;
     if (!list && !failed) return;
-    const have = new Set((list ?? []).map((d) => d.id));
-    const was = known.peek();
-    const next = new Map(was);
-    const fresh: string[] = [];
+    const have = new Set((list ?? []).map((d) => d.id)), was = known.peek(), next = new Map(was), fresh: string[] = [];
     for (const id of ids() ?? []) {
       if (!id) continue;
       const k = key(id);
@@ -85,8 +67,6 @@ export function datasetPresence(datasets: DatasetList, ids: () => readonly (stri
   return (id) => (id ? (known.get().get(key(id)) ?? 'unknown') : 'unknown');
 }
 
-// --- Overview slot, ranking footnote, and live GPU helpers ---
-
 const training = (r: Run) => r.status === 'running' || r.status === 'stopping';
 const waiting = (r: Run) => r.status === 'queued' && !r.cloud;
 
@@ -100,7 +80,7 @@ export const starting = (r: Pick<Run, 'status'>) => r.status === 'queued';
 /** Status badge for a starting local run. */
 export const STARTING: OwnStatus = { status: 'queued', label: 'Starting' };
 
-export interface BestNote { more: number; elsewhere: number; unknown: number; why: string; }
+interface BestNote { more: number; elsewhere: number; unknown: number; why: string; }
 
 /** Counts the models a ranking left out by why (`scoreSummary.scoreContext`). */
 export function unrankedKinds(contexts: readonly ScoreContext[]): Pick<BestNote, 'elsewhere' | 'unknown'> {
@@ -127,12 +107,3 @@ export function runGpu(run: Pick<Run, 'device' | 'config'>, gpus: Gpu[]): Gpu | 
   const hits = gpus.filter((g) => label.includes(g.name.toLowerCase()));
   return hits.length === 1 ? hits[0]! : null;
 }
-
-/** The run's device name and, when its GPU reports utilisation, its busy percentage. */
-export function deviceParts(run: Pick<Run, 'device' | 'config'>, gpus: Gpu[]): string[] {
-  const g = runGpu(run, gpus);
-  return g && g.util !== null ? [deviceName(run.device), `GPU ${pct(g.util, 0)} busy`] : [deviceName(run.device)];
-}
-
-/** The device parts joined with a middle dot (`"RTX 4080 SUPER · GPU 93% busy"`). */
-export const deviceLine = (run: Pick<Run, 'device' | 'config'>, gpus: Gpu[]): string => deviceParts(run, gpus).join(' · ');

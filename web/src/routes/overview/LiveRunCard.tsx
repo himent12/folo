@@ -32,19 +32,11 @@ import Progress from '$lib/ui/Progress';
 import Skeleton from '$lib/ui/Skeleton';
 import Stat from '$lib/ui/Stat';
 import StatusBadge, { statusWord, type OwnStatus } from '$lib/ui/StatusBadge';
+import type { IconType } from '$lib/ui/types';
 import { loopStatus, progressFacts } from '../bench/words';
 import ChartRange from '../run/ChartRange';
 import { RunModel } from '../run/runModel';
 import { runGpu, starting, STARTING } from './newDatasets';
-
-export interface LiveRunCardProps {
-  run: Run;
-  dataset?: Dataset | null;
-  datasetName?: string | null;
-  lost?: number | null;
-  system?: Resource<SystemInfo>;
-  onended?: (run: Run) => void;
-}
 
 const SIDE_CHART_H = 194;
 const atWork = (label: string): OwnStatus => ({ status: 'running', label });
@@ -56,12 +48,7 @@ function Meter(props: { label: string; value?: number | null; text?: string; ari
   return (
     <span class="meter">
       <span class="m-label">{props.label}</span>
-      {props.value != null ? (
-        <>
-          <span class="m-bar"><Progress value={props.value} size="sm" tone={props.tone ?? 'neutral'} label={props.aria} /></span>
-          <span class="m-val num">{props.text}</span>
-        </>
-      ) : null}
+      {props.value != null ? <><span class="m-bar"><Progress value={props.value} size="sm" tone={props.tone ?? 'neutral'} label={props.aria} /></span><span class="m-val num">{props.text}</span></> : null}
     </span>
   );
 }
@@ -74,20 +61,11 @@ function LocalMachineFoot(props: { run: Run; system?: Resource<SystemInfo> }) {
     const m = info.get()?.memory;
     return m && m.total_bytes > 0 ? { frac: m.used_bytes / m.total_bytes, text: `${bytes(m.used_bytes, prefs.units)} / ${bytes(m.total_bytes, prefs.units)}` } : null;
   });
-
   return (
     <>
       {info.get() ? (
         <footer class="foot" aria-label="Machine">
-          {gpu.get() ? (
-            <Meter
-              label={`GPU · ${bytes(gpu.get()!.memory_bytes, prefs.units)}`}
-              value={gpu.get()!.util}
-              text={gpu.get()!.util !== null ? `${pct(gpu.get()!.util, 0)} load` : undefined}
-              aria="GPU load"
-              tone={(gpu.get()!.util ?? 0) > 0.95 ? 'warning' : 'neutral'}
-            />
-          ) : null}
+          {gpu.get() ? <Meter label={`GPU · ${bytes(gpu.get()!.memory_bytes, prefs.units)}`} value={gpu.get()!.util} text={gpu.get()!.util !== null ? `${pct(gpu.get()!.util, 0)} load` : undefined} aria="GPU load" tone={(gpu.get()!.util ?? 0) > 0.95 ? 'warning' : 'neutral'} /> : null}
           <Meter label={`CPU · ${info.get()!.cpu.threads} threads`} value={info.get()!.cpu.util} text={pct(info.get()!.cpu.util, 0)} aria="CPU load" />
           {mem.get() ? <Meter label="Memory" value={mem.get()!.frac} text={mem.get()!.text} aria="Memory in use" /> : null}
         </footer>
@@ -103,7 +81,6 @@ export function MachineFoot(props: { run: Run; system?: Resource<SystemInfo> }) 
 
 interface ActivityItem { id: string; kind: string; state?: OwnStatus; name: string; detail: string; refreshNote?: string; path: string; }
 interface BenchWork { entries: BenchEntry[]; loops: BenchLoop[]; entriesFailed: boolean; loopsFailed: boolean; }
-
 const settleList = <T,>(res: PromiseSettledResult<T[]>, prior: T[] | undefined): [T[], boolean] =>
   res.status === 'fulfilled' ? [res.value, false] : isMissing(res.reason) ? [[], false] : [prior ?? [], true];
 
@@ -114,30 +91,24 @@ export function AlsoRunning(props: { system: SystemInfo | undefined }) {
   const instances = new Resource((s) => (hasCloud(props.system) ? hub.api.cloudInstances(s) : Promise.resolve([] as CloudInstance[])), { poll: 5000 });
 
   const activeIds = computed(() => (benches.data ?? []).filter((b) => b.active).map((b) => b.id).join(' '));
-  const work: Resource<Map<string, BenchWork>> = new Resource<Map<string, BenchWork>>(
-    async (s) => {
-      const ids = activeIds.get().split(' ').filter(Boolean);
-      if (!ids.length) return new Map();
-      const prev = untrack(() => work.data);
-      const lists = await Promise.all(ids.map((id) => Promise.allSettled([hub.api.benchEntries(id, s), hub.api.benchLoops(id, s)])));
-      if (s.aborted) throw abortError();
-      return new Map(ids.map((id, idx) => {
-        const prior = prev?.get(id);
-        const [entries, entriesFailed] = settleList(lists[idx]![0], prior?.entries);
-        const [loops, loopsFailed] = settleList(lists[idx]![1], prior?.loops);
-        return [id, { entries, loops, entriesFailed, loopsFailed }];
-      }));
-    },
-    { poll: 5000 },
-  );
+  const work: Resource<Map<string, BenchWork>> = new Resource<Map<string, BenchWork>>(async (s) => {
+    const ids = activeIds.get().split(' ').filter(Boolean);
+    if (!ids.length) return new Map();
+    const prev = untrack(() => work.data);
+    const lists = await Promise.all(ids.map((id) => Promise.allSettled([hub.api.benchEntries(id, s), hub.api.benchLoops(id, s)])));
+    if (s.aborted) throw abortError();
+    return new Map(ids.map((id, idx) => {
+      const prior = prev?.get(id);
+      const [entries, entriesFailed] = settleList(lists[idx]![0], prior?.entries);
+      const [loops, loopsFailed] = settleList(lists[idx]![1], prior?.loops);
+      return [id, { entries, loops, entriesFailed, loopsFailed }];
+    }));
+  }, { poll: 5000 });
 
   const benchDetail = (w: BenchWork | undefined, e: BenchEntry | undefined, loops: BenchLoop[], listFailed: boolean) => {
     if (e) {
       const p = progressFacts(e);
-      return {
-        detail: `${e.name} · ${e.status === 'running' && p.pct ? p.pct : p.where}`,
-        refreshNote: w?.entriesFailed || listFailed ? 'Refresh failed' : w?.loopsFailed && !loops.length ? 'Could not refresh loops' : undefined,
-      };
+      return { detail: `${e.name} · ${e.status === 'running' && p.pct ? p.pct : p.where}`, refreshNote: w?.entriesFailed || listFailed ? 'Refresh failed' : w?.loopsFailed && !loops.length ? 'Could not refresh loops' : undefined };
     }
     if (w?.entriesFailed && w?.loopsFailed && !loops.length) return { detail: '', refreshNote: 'Could not refresh benchmark activity' };
     if (w?.entriesFailed) return { detail: '', refreshNote: 'Could not refresh benchmark entries' };
@@ -158,11 +129,9 @@ export function AlsoRunning(props: { system: SystemInfo | undefined }) {
         refreshNote: jobsFail ? 'Refresh failed' : undefined, path: `/datasets/label/${j.id}`,
       })),
       ...(benches.data ?? []).filter((b) => b.active).flatMap((b) => {
-        const w = work.data?.get(b.id);
-        const entries = w?.entries ?? [];
+        const w = work.data?.get(b.id), entries = w?.entries ?? [];
         const entry = entries.find((x) => x.status === 'running' || x.status === 'stopping') ?? entries.find((x) => x.status === 'queued');
-        const loops = (w?.loops ?? []).filter((l) => l.status === 'running' || l.status === 'stopping');
-        const loopFail = !!w?.loopsFailed || benchFail;
+        const loops = (w?.loops ?? []).filter((l) => l.status === 'running' || l.status === 'stopping'), loopFail = !!w?.loopsFailed || benchFail;
         return [
           ...(entry || !loops.length || w?.entriesFailed ? [{ id: b.id, kind: 'Benchmark', name: b.name, ...benchDetail(w, entry, loops, benchFail), path: `/benchmarks/${b.id}` }] : []),
           ...loops.map((l) => ({ id: l.id, kind: 'Loop', name: l.name, detail: `${loopStatus(l).label} · ${b.name}`, refreshNote: loopFail ? 'Refresh failed' : undefined, path: `/benchmarks/${b.id}/loops/${l.id}` })),
@@ -212,41 +181,28 @@ export function AlsoRunning(props: { system: SystemInfo | undefined }) {
 }
 
 /** Live training panel for Overview's hero slot. */
-export default function LiveRunCard(props: LiveRunCardProps) {
-  const lost = bindable(props, 'lost', null);
-  const scores = computed(() => (props.dataset === undefined ? null : scoresTitle(runEvalSource(props.dataset))));
-
+export default function LiveRunCard(props: { run: Run; dataset?: Dataset | null; datasetName?: string | null; lost?: number | null; system?: Resource<SystemInfo>; onended?: (run: Run) => void }) {
+  const lost = bindable(props, 'lost', null), scores = computed(() => (props.dataset === undefined ? null : scoresTitle(runEvalSource(props.dataset))));
   let lastProp = props.run;
-  const propRun = computed(() => (props.run ? (lastProp = props.run) : lastProp));
-  const runId = computed(() => propRun.get().id);
+  const propRun = computed(() => (props.run ? (lastProp = props.run) : lastProp)), runId = computed(() => propRun.get().id);
   const live = new LiveRun(() => runId.get(), {
     logs: false,
     onEnded: (r, terminal) => props.onended?.(r ?? { ...propRun.get(), status: terminal.status, error: terminal.error, queue_position: null }),
   });
-  const run = computed(() => live.run ?? propRun.get());
+  const run = computed(() => live.run ?? propRun.get()), r = () => run.get();
   effect(() => lost.set(live.lost));
-  const now = new Now(() => live.lost !== null);
-  const silent = () => workerSilent(run.get());
-  const quiet = () => live.lost !== null || silent();
-  const heldLabel = (word: string) => silent() ? 'Worker not answering' : live.lost !== null ? lastKnown(word, live.lost, now.current) : undefined;
+  const now = new Now(() => live.lost !== null), silent = () => workerSilent(r()), quiet = () => live.lost !== null || silent();
+  const heldLabel = (word: string) => (silent() ? 'Worker not answering' : live.lost !== null ? lastKnown(word, live.lost, now.current) : undefined);
 
-  const model = new RunModel({
-    get run() { return run.get(); }, steps: live.stepsLog, epochs: live.epochsLog,
-    get version() { return live.version; }, get lost() { return live.lost; },
-  });
-  // Fit the dashboard chart to the points available. The run detail still opens on the full schedule.
+  const model = new RunModel({ get run() { return r(); }, steps: live.stepsLog, epochs: live.epochsLog, get version() { return live.version; }, get lost() { return live.lost; } });
   model.horizon.set('observed');
-  const phoneQuery = new MediaQuery(media.phone, false);
-  const sideQuery = new MediaQuery(media.desktop, false);
-  const kpiSize = computed(() => sideQuery.current ? 'lg' : 'md');
-  const chartH = computed(() => (phoneQuery.current ? 186 : sideQuery.current ? SIDE_CHART_H : 246));
-  const fit = model.unitFit(() => model.mapSeries.get(), () => chartH.get());
-  const zoomed = computed(() => unitZoomed(fit.get()));
+  const phoneQuery = new MediaQuery(media.phone, false), sideQuery = new MediaQuery(media.desktop, false);
+  const kpiSize = computed(() => (sideQuery.current ? 'lg' : 'md')), chartH = computed(() => (phoneQuery.current ? 186 : sideQuery.current ? SIDE_CHART_H : 246));
+  const fit = model.unitFit(() => model.mapSeries.get(), () => chartH.get()), zoomed = computed(() => unitZoomed(fit.get()));
   const series = computed(() => (quiet() ? model.mapSeries.get().map((s) => ({ ...s, end: undefined })) : model.mapSeries.get()));
-  const progress = computed(() => runProgress(run.get()));
-  const latest = computed(() => model.lastEpoch.get()?.epoch);
+  const progress = computed(() => runProgress(r())), latest = computed(() => model.lastEpoch.get()?.epoch);
+  const statIcon = (I: IconType) => (phoneQuery.current ? undefined : I);
 
-  const r = () => run.get();
   const timeLeft = computed(() => (!etaSettled(r()) || r().eta_s === null ? '—' : quiet() ? `~${eta(r().eta_s!)}` : eta(r().eta_s!)));
   const timeCap = computed(() => {
     if (silent()) return 'Awaiting worker';
@@ -260,11 +216,7 @@ export default function LiveRunCard(props: LiveRunCardProps) {
     <section class="card" aria-labelledby="live-title">
       <header>
         <h2 id="live-title" class="truncate"><a href={href(`/runs/${r().id}`)}>{r().name}</a></h2>
-        {starting(r()) ? (
-          <StatusBadge state={STARTING} lastKnown={heldLabel(STARTING.label)} />
-        ) : (
-          <StatusBadge run={r()} lastKnown={heldLabel(statusWord(r()))} />
-        )}
+        {starting(r()) ? <StatusBadge state={STARTING} lastKnown={heldLabel(STARTING.label)} /> : <StatusBadge run={r()} lastKnown={heldLabel(statusWord(r()))} />}
         <span class="meta">
           <Meta line>
             {props.datasetName === undefined ? <span>&#8203;<Skeleton inline w="72px" h="10px" /></span> : props.datasetName ? <span>{props.datasetName}</span> : null}
@@ -282,25 +234,10 @@ export default function LiveRunCard(props: LiveRunCardProps) {
       <div class="body">
         <div class="kpis">
           <KpiStrip flush label="Training summary">
-            <div class="tile"><Stat label="Epoch" size={kpiSize.get()} icon={phoneQuery.current ? undefined : Repeat} value={num(r().epoch)} unit={`/ ${r().epochs}`} sub={`${progressText(r())} complete`} /></div>
-            <div class="tile">
-              <Stat
-                label="mAP50-95 · latest" size={kpiSize.get()} icon={phoneQuery.current ? undefined : Target}
-                value={metric(model.lastEpoch.get()?.val.map50_95)}
-                sub={r().best ? (r().best!.map50_95 === 0 ? 'no detections yet' : `best ${metric(r().best!.map50_95)} @ ${r().best!.epoch}`) : 'after the first epoch'}
-                loading={live.loading}
-              />
-            </div>
-            <div class="tile">
-              <Stat
-                label={quiet() ? 'Last throughput' : 'Throughput'} size={kpiSize.get()} icon={phoneQuery.current ? undefined : Gauge}
-                value={num(model.lastStep.get()?.imgs_per_s, 0)}
-                unit="img/s"
-                sub={model.ips.get().avg !== null ? `avg ${num(model.ips.get().avg, 0)}` : 'after the first step'}
-                loading={live.loading}
-              />
-            </div>
-            <div class="tile"><Stat label="Time left" size={kpiSize.get()} icon={phoneQuery.current ? undefined : Clock} value={timeLeft.get()} sub={timeCap.get()} /></div>
+            <div class="tile"><Stat label="Epoch" size={kpiSize.get()} icon={statIcon(Repeat)} value={num(r().epoch)} unit={`/ ${r().epochs}`} sub={`${progressText(r())} complete`} /></div>
+            <div class="tile"><Stat label="mAP50-95 · latest" size={kpiSize.get()} icon={statIcon(Target)} value={metric(model.lastEpoch.get()?.val.map50_95)} sub={r().best ? (r().best!.map50_95 === 0 ? 'no detections yet' : `best ${metric(r().best!.map50_95)} @ ${r().best!.epoch}`) : 'after the first epoch'} loading={live.loading} /></div>
+            <div class="tile"><Stat label={quiet() ? 'Last throughput' : 'Throughput'} size={kpiSize.get()} icon={statIcon(Gauge)} value={num(model.lastStep.get()?.imgs_per_s, 0)} unit="img/s" sub={model.ips.get().avg !== null ? `avg ${num(model.ips.get().avg, 0)}` : 'after the first step'} loading={live.loading} /></div>
+            <div class="tile"><Stat label="Time left" size={kpiSize.get()} icon={statIcon(Clock)} value={timeLeft.get()} sub={timeCap.get()} /></div>
           </KpiStrip>
         </div>
         <div class="chart">
@@ -309,29 +246,15 @@ export default function LiveRunCard(props: LiveRunCardProps) {
             {model.live.get() ? <ChartRange model={model} /> : null}
           </div>
           <div class="chart-body">
-            {live.loading ? (
-              <ChartSkeleton height={chartH.get()} />
-            ) : (
+            {live.loading ? <ChartSkeleton height={chartH.get()} /> : (
               <LineChart
-                series={series.get()}
-                height={chartH.get()}
-                xDomain={model.xDomain.get()}
-                xInteger
-                band
-                future={model.future.get()}
-                yDomain={fit.get()?.domain ?? [0, 1]}
-                yTickValues={fit.get()?.ticks}
-                yDecimals={fit.get()?.decimals}
-                yLabel={zoomed.get() ? UNIT_ZOOM_NOTE : undefined}
-                valueFormat={(v) => axisMetric(v, fit.get()?.domain[1])}
-                xTitle={(x) => `Epoch ${Math.round(x)}`}
-                curve="monotone"
-                markers={model.best.get()}
-                legendBest={phoneQuery.current ? undefined : model.bestLegend(fit.get()?.domain[1])}
-                endDots
+                series={series.get()} height={chartH.get()} xDomain={model.xDomain.get()} xInteger band future={model.future.get()}
+                yDomain={fit.get()?.domain ?? [0, 1]} yTickValues={fit.get()?.ticks} yDecimals={fit.get()?.decimals}
+                yLabel={zoomed.get() ? UNIT_ZOOM_NOTE : undefined} valueFormat={(v) => axisMetric(v, fit.get()?.domain[1])}
+                xTitle={(x) => `Epoch ${Math.round(x)}`} curve="monotone" markers={model.best.get()}
+                legendBest={phoneQuery.current ? undefined : model.bestLegend(fit.get()?.domain[1])} endDots
                 legendNote={phoneQuery.current ? undefined : latest.get() ? `Latest · ep ${latest.get()}` : 'Latest'}
-                label={`${scores.get() ?? 'Evaluation'} mAP by epoch`}
-                empty="Waiting for the first validation…"
+                label={`${scores.get() ?? 'Evaluation'} mAP by epoch`} empty="Waiting for the first validation…"
               />
             )}
           </div>
@@ -343,7 +266,6 @@ export default function LiveRunCard(props: LiveRunCardProps) {
 }
 
 css`
-  /* LiveRunCard */
   .card { position: relative; background: var(--bg-panel); border: 1px solid var(--line-panel); border-radius: var(--radius-lg); overflow: hidden; }
   header { position: relative; display: flex; align-items: center; gap: var(--space-3); height: 56px; padding: 0 var(--space-4) 0 var(--space-5); }
   h2 { flex: 0 1 auto; min-width: 80px; font-size: var(--type-lg-size); line-height: var(--type-lg-line); letter-spacing: var(--type-lg-tracking); }
@@ -356,22 +278,17 @@ css`
   .body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
   .kpis { --kpi-columns: repeat(2, minmax(0, 1fr)); display: grid; min-width: 0; border-right: 1px solid var(--line-subtle); }
   .tile { display: grid; align-items: center; min-width: 0; }
-  @media (min-width: 1280px) {
-    .tile { padding: var(--space-5); }
-    .tile :global(.stat) { gap: var(--space-2); }
-  }
+  @media (min-width: 1280px) { .tile { padding: var(--space-5); } .tile :global(.stat) { gap: var(--space-2); } }
   .chart { min-width: 0; display: flex; flex-direction: column; }
   .chart-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2); min-height: 48px; padding: var(--space-2) var(--space-4); border-bottom: 1px solid var(--line-subtle); }
   .chart-title { font-size: var(--type-md-size); line-height: var(--type-md-line); letter-spacing: var(--type-md-tracking); }
   .chart-title .faint { margin-left: var(--space-1); font-size: var(--type-sm-size); letter-spacing: 0; font-weight: var(--weight-regular); color: var(--text-tertiary); }
   .chart-body { flex: 1; padding: var(--space-4); }
-  /* MachineFoot */
   .foot { display: flex; align-items: center; gap: var(--space-8); min-height: 44px; padding: var(--space-2) var(--space-5); border-top: 1px solid var(--line-subtle); font-size: var(--type-sm-size); overflow: hidden; white-space: nowrap; }
   .meter { flex: 1 1 auto; display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; }
   .m-label { color: var(--text-tertiary); min-width: 0; }
   .m-bar { flex: 1; min-width: 48px; }
   .m-val { color: var(--text-primary); }
-  /* AlsoRunning */
   .activity { container-type: inline-size; background: var(--bg-panel); border: 1px solid var(--line-panel); border-radius: var(--radius-lg); padding: var(--space-1); }
   .activity a { display: grid; grid-template-columns: 112px fit-content(45%) minmax(0, 1fr) auto; align-items: center; gap: var(--space-3); min-height: var(--size-row); padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); color: var(--text-tertiary); transition: background-color var(--dur-fast) var(--ease-standard); }
   .activity li { min-width: 0; }
@@ -408,8 +325,7 @@ css`
     .foot { gap: var(--space-1) var(--space-4); padding: var(--space-2) var(--space-3); }
     .meter { flex: 0 1 auto; }
     .chart-head { padding: var(--space-2) var(--space-3); }
-    .chart-title .faint { display: none; }
-    .m-bar { display: none; }
+    .chart-title .faint, .m-bar { display: none; }
     .activity a { grid-template-columns: 104px minmax(0, 1fr) auto; row-gap: 0; }
     .detail-cell { grid-column: 2; grid-row: 2; }
   }

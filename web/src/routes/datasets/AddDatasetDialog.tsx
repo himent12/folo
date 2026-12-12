@@ -1,4 +1,4 @@
-/** "Add dataset" dialog (register a YOLO/COCO folder or generate synthetic shapes) plus dataset name/path helpers. */
+// "Add dataset" dialog (register a YOLO/COCO folder or generate synthetic shapes) plus dataset name/path helpers.
 import FolderOpen from '$icons/folder-open';
 import Sparkles from '$icons/sparkles';
 import Tags from '$icons/tags';
@@ -23,6 +23,7 @@ import { noTraining } from '../dataset/health';
 import { datasetsChanged, generationEnded, generationStarted, pageLeaving, whenStaying } from './changes';
 import { isUnlabeled } from './problem';
 
+/** Allowed dataset identifier pattern (1–64 ASCII alphanumeric, `.`, `_`, `-`). */
 export const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 /** Nearest valid dataset name to `raw`, or null when nothing usable remains. */
@@ -33,8 +34,7 @@ export function suggestName(raw: string): string | null {
 
 /** Trims surrounding whitespace and one matching pair of quotes (Windows "Copy as path"). */
 export function cleanPath(raw: string): string {
-  const t = raw.trim();
-  const m = /^(["'])(.*)\1$/s.exec(t);
+  const t = raw.trim(), m = /^(["'])(.*)\1$/s.exec(t);
   return (m ? m[2]! : t).trim();
 }
 
@@ -64,9 +64,8 @@ export function uniqueName(base: string, taken: ReadonlySet<string>): string {
 }
 
 type Mode = 'folder' | 'synthetic';
-const MAX_SHAPES = 8;
-const MAX_IMAGES = 100_000;
-const SYNTH_NAME = 'shapes-synth';
+type SynthImgsz = '320' | '480' | '640' | '1024';
+const MAX_SHAPES = 8, MAX_IMAGES = 100_000, SYNTH_NAME = 'shapes-synth';
 const FIX: Record<string, string> = {
   name: 'Fix the name first', path: 'Fix the folder path first',
   images: 'Fix the image count first', classes: 'Add at least one class', seed: 'Fix the seed first',
@@ -74,32 +73,14 @@ const FIX: Record<string, string> = {
 const FORMAT_OPTS: { value: CreateDataset['format']; label: string }[] = [
   { value: 'auto', label: 'Auto-detect' }, { value: 'yolo', label: 'YOLO' }, { value: 'coco', label: 'COCO' },
 ];
-const IMGSZ_OPTS: { value: '320' | '480' | '640' | '1024'; label: string }[] = [
-  { value: '320', label: '320' }, { value: '480', label: '480' }, { value: '640', label: '640' }, { value: '1024', label: '1024' },
-];
+const IMGSZ_OPTS: { value: SynthImgsz; label: string }[] = (['320', '480', '640', '1024'] as const).map((value) => ({ value, label: value }));
+const nameError = (v: string) => (!v.trim() ? 'Required.' : NAME_RE.test(v.trim()) ? null : 'Letters, digits, ".", "_" and "-" only (max 64).');
+const nameFix = (v: string, set: (n: string) => void) => { const n = suggestName(v); return n && n !== v.trim() ? { label: `Try ${n}`, apply: () => set(n) } : null; };
 
-export interface AddDatasetDialogProps {
-  open?: boolean;
-  mode?: Mode;
-  /** Already-listed datasets, used for duplicate-name hints and existing-registration detection. */
-  known?: readonly { id: string; name: string }[];
-}
-
-const nameError = (v: string) =>
-  !v.trim() ? 'Required.' : NAME_RE.test(v.trim()) ? null : 'Letters, digits, ".", "_" and "-" only (max 64).';
-const nameFix = (v: string, set: (n: string) => void) => {
-  const n = suggestName(v);
-  return n && n !== v.trim() ? { label: `Try ${n}`, apply: () => set(n) } : null;
-};
-
-export default function AddDatasetDialog(props: AddDatasetDialogProps) {
-  const open = bindable(props, 'open', false);
-  const mode = bindable(props, 'mode', 'folder' as Mode);
-  const uid = createUniqueId();
-
-  const work = signal<{ what: string; since: number } | null>(null);
-  const busy = computed(() => !!work.get());
-  const elapsed = signal(0);
+/** Modal dialog for registering a server folder or generating a synthetic shapes dataset. */
+export default function AddDatasetDialog(props: { open?: boolean; mode?: Mode; known?: readonly { id: string; name: string }[] }) {
+  const open = bindable(props, 'open', false), mode = bindable(props, 'mode', 'folder' as Mode), uid = createUniqueId();
+  const work = signal<{ what: string; since: number } | null>(null), busy = computed(() => !!work.get()), elapsed = signal(0);
   effect(() => {
     const w = work.get();
     if (!w) return;
@@ -108,26 +89,20 @@ export default function AddDatasetDialog(props: AddDatasetDialogProps) {
     return () => clearInterval(t);
   });
 
-  let attached: { yes: boolean } | null = null;
+  let attached: { yes: boolean } | null = null, gone = false;
   const detach = () => { if (attached) attached.yes = false; attached = null; };
-  let gone = false;
   onCleanup(() => { gone = true; detach(); });
-  const showing = () => !gone && open.peek();
-  const status = new DialogStatus();
-  const error = signal<unknown>(undefined);
-  const touched = signal(false);
-
+  const showing = () => !gone && open.peek(), status = new DialogStatus();
+  const error = signal<unknown>(undefined), touched = signal(false);
   const name = signal(''), path = signal(''), format = signal<CreateDataset['format']>('auto');
-  const sName = signal(''), sImages = signal<number | null>(1000), classes = signal<string[]>(['circle', 'square', 'triangle']);
-  const classDraft = signal(''), imgsz = signal<'320' | '480' | '640' | '1024'>('640'), seed = signal('0');
+  const sName = signal(''), sImages = signal<number | null>(1000), classes = signal(['circle', 'square', 'triangle']);
+  const classDraft = signal(''), imgsz = signal<SynthImgsz>('640'), seed = signal('0');
 
-  const cleaned = computed(() => cleanPath(path.get()));
-  const fetched = signal<readonly { id: string; name: string }[] | null>(null);
-  const isConnecting = () => hub.mode === 'connecting';
-  const connecting = computed(isConnecting);
+  const cleaned = computed(() => cleanPath(path.get())), fetched = signal<readonly { id: string; name: string }[] | null>(null);
+  const connecting = () => hub.mode === 'connecting';
   effect(() => {
     const ep = hub.epoch;
-    if (!open.get() || props.known || connecting.get()) return void fetched.set(null);
+    if (!open.get() || props.known || connecting()) return void fetched.set(null);
     let live = true;
     const ctrl = new AbortController();
     void hub.api.datasets(ctrl.signal).then((l) => live && hub.epoch === ep && fetched.set(l), () => {});
@@ -135,10 +110,7 @@ export default function AddDatasetDialog(props: AddDatasetDialogProps) {
   });
 
   const taken = computed(() => new Set((props.known ?? fetched.get() ?? []).map((d) => d.name.toLowerCase())));
-  const takenHint = (raw: string) => {
-    const n = raw.trim();
-    return n && taken.get().has(n.toLowerCase()) ? `A dataset is already called ${n}. Another name tells them apart.` : undefined;
-  };
+  const takenHint = (raw: string) => { const n = raw.trim(); return n && taken.get().has(n.toLowerCase()) ? `A dataset is already called ${n}. Another name tells them apart.` : undefined; };
   const derivedName = computed(() => uniqueName(nameFromPath(cleaned.get()), taken.get()));
   const folderName = computed(() => name.get().trim() || derivedName.get());
   const synthDefault = computed(() => uniqueName(SYNTH_NAME, taken.get()));
@@ -146,11 +118,8 @@ export default function AddDatasetDialog(props: AddDatasetDialogProps) {
 
   const errs = computed<Partial<Record<string, string | null>>>(() => {
     if (mode.get() === 'folder') {
-      const n = folderName.get();
-      return {
-        name: n ? nameError(n) : null,
-        path: !cleaned.get() ? 'Required: an absolute folder path on the server.' : isFullPath(cleaned.get()) ? null : 'Use the full path, such as D:/data/my-dataset.',
-      };
+      const n = folderName.get(), c = cleaned.get();
+      return { name: n ? nameError(n) : null, path: !c ? 'Required: an absolute folder path on the server.' : isFullPath(c) ? null : 'Use the full path, such as D:/data/my-dataset.' };
     }
     const images = sImages.get();
     return {
@@ -161,101 +130,70 @@ export default function AddDatasetDialog(props: AddDatasetDialogProps) {
     };
   });
   const valid = computed(() => Object.values(errs.get()).every((e) => !e));
-  const missing = computed(() =>
-    mode.get() === 'folder'
-      ? cleaned.get() ? null : 'Enter a folder path'
-      : classes.get().length || classDraft.get().trim() ? null : 'Add at least one class',
-  );
+  const missing = computed(() => mode.get() === 'folder' ? (cleaned.get() ? null : 'Enter a folder path') : (classes.get().length || classDraft.get().trim() ? null : 'Add at least one class'));
   const show = (e: string | null | undefined) => (touched.get() ? (e ?? null) : null);
   const shownError = computed(() => (touched.get() ? Object.entries(errs.get()).find(([, e]) => e)?.[0] : undefined));
-  const reason = computed(() => (connecting.get() ? 'Connecting to server' : (missing.get() ?? (shownError.get() ? (FIX[shownError.get()!] ?? null) : null))));
+  const reason = computed(() => (connecting() ? 'Connecting to server' : (missing.get() ?? (shownError.get() ? (FIX[shownError.get()!] ?? null) : null))));
 
   const reset = () => { error.set(undefined); touched.set(false); };
-  const onclose = () => {
-    // page-level: the dialog has just closed; the request continues in the background.
-    const w = work.peek();
-    if (w) toast.info(`Still ${w.what[0]!.toLowerCase()}${w.what.slice(1)}`, 'It goes on in the background. A note here will say when it is done.');
-  };
+  const onclose = () => { const w = work.peek(); if (w) toast.info(`Still ${w.what[0]!.toLowerCase()}${w.what.slice(1)}`, 'It goes on in the background. A note here will say when it is done.'); };
+  effect(() => { if (!open.get()) { reset(); detach(); } });
 
   function focusFirstInvalid() {
     const e = errs.peek();
-    const order = mode.peek() === 'folder'
-      ? ([['path', `${uid}-path`], ['name', `${uid}-name`]] as const)
-      : ([['name', `${uid}-sname`], ['classes', `${uid}-classes`], ['images', `${uid}-images`], ['seed', `${uid}-seed`]] as const);
-    const bad = order.find(([k]) => !!e[k]);
-    const el = bad ? document.getElementById(bad[1]) : null;
-    if (el instanceof HTMLElement && el.isConnected && !el.hasAttribute('disabled')) {
-      el.focus();
-      el.scrollIntoView?.({ block: 'nearest' });
-    }
+    const order = mode.peek() === 'folder' ? [['path', 'path'], ['name', 'name']] : [['name', 'sname'], ['classes', 'classes'], ['images', 'images'], ['seed', 'seed']];
+    const bad = order.find(([k]) => !!e[k!]), el = bad ? document.getElementById(`${uid}-${bad[1]}`) : null;
+    if (el instanceof HTMLElement && el.isConnected && !el.hasAttribute('disabled')) { el.focus(); el.scrollIntoView?.({ block: 'nearest' }); }
   }
 
   async function submit(e: SubmitEvent) {
     e.preventDefault();
-    if (mode.get() === 'synthetic' && classDraft.get().trim()) {
-      classes.set(addClasses(classes.get(), classDraft.get(), MAX_SHAPES));
-      classDraft.set('');
-    }
-    touched.set(true);
-    error.set(undefined);
-    if (busy.get() || isConnecting()) return;
-    if (!valid.get()) { flush(); focusFirstInvalid(); return; }
+    if (mode.get() === 'synthetic' && classDraft.get().trim()) { classes.set(addClasses(classes.get(), classDraft.get(), MAX_SHAPES)); classDraft.set(''); }
+    touched.set(true); error.set(undefined);
+    if (busy.get() || connecting()) return;
+    if (!valid.get()) { flush(); return focusFirstInvalid(); }
     const m = mode.get(), epoch = hub.epoch, images = sImages.get() ?? 0, since = Date.now();
     const what = m === 'folder' ? `Reading ${folderName.get()}` : `Generating ${count(images, 'image')}`;
     work.set({ what, since });
-    const mine = { yes: true };
-    attached = mine;
-    const here = () => mine.yes && showing();
+    const mine = (attached = { yes: true }), here = () => mine.yes && showing();
     const ids = (props.known ?? fetched.peek() ?? []).map((d) => d.id);
-    const gen = m === 'folder'
-      ? { server: hub.server, name: folderName.get(), since, ids, path: cleaned.get(), what }
-      : { server: hub.server, name: synthName.get(), since, ids, what };
+    const gen = m === 'folder' ? { server: hub.server, name: folderName.get(), since, ids, path: cleaned.get(), what } : { server: hub.server, name: synthName.get(), since, ids, what };
     generationStarted(gen);
     const failTitle = m === 'folder' ? 'Could not register the folder' : 'Could not generate the dataset';
+    const finish = () => { work.set(null); generationEnded(gen); };
     try {
       const before = m === 'folder' ? (props.known ?? fetched.peek() ?? (await hub.api.datasets().catch(() => []))) : [];
-      if (hub.epoch !== epoch || isConnecting()) { work.set(null); generationEnded(gen); return; }
+      if (hub.epoch !== epoch || connecting()) return finish();
       const ds = m === 'folder'
         ? await hub.api.createDataset({ name: folderName.get(), path: cleaned.get(), format: format.get() })
         : await hub.api.createSyntheticDataset({ name: synthName.get(), images, classes: classes.get(), imgsz: Number(imgsz.get()), seed: parseSeed(seed.get())! });
-      work.set(null);
-      generationEnded(gen);
-      if (hub.epoch !== epoch || isConnecting()) return;
+      finish();
+      if (hub.epoch !== epoch || connecting()) return;
       const known = before.some((d) => d.id === ds.id);
       const title = known ? `Already registered as ${ds.name}` : m === 'folder' ? 'Dataset registered' : 'Synthetic dataset ready';
-      const nt = noTraining(ds);
-      const detail = nt ? `${ds.name} · ${nt.where}, none to train on` : `${ds.name} · ${count(ds.splits.train + ds.splits.val + ds.splits.test, 'image')}`;
+      const nt = noTraining(ds), detail = nt ? `${ds.name} · ${nt.where}, none to train on` : `${ds.name} · ${count(ds.splits.train + ds.splits.val + ds.splits.test, 'image')}`;
       if (!known) datasetsChanged();
+      const notify = (sink: typeof toast | DialogStatus, d: string, go?: { label: string; run: () => void }) =>
+        (known ? sink.info(title, d, go) : sink.success(title, d, go));
       if (!here()) {
-        if (showing()) (known ? status.info(title, 'That folder is in the list.') : status.success(title, detail));
-        else {
-          // page-level: no opening of the dialog is on screen.
-          const go = { label: 'Open', run: () => router.go(`/datasets/${ds.id}`) };
-          if (known) toast.info(title, 'That folder is in the list.', go);
-          else toast.success(title, detail, go);
-        }
+        if (showing()) notify(status, known ? 'That folder is in the list.' : detail);
+        else notify(toast, known ? 'That folder is in the list.' : detail, { label: 'Open', run: () => router.go(`/datasets/${ds.id}`) });
         return;
       }
       open.set(false);
-      if (known) toast.info(title, 'That folder is in the list; opening it.');
-      else toast.success(title, detail);
+      notify(toast, known ? 'That folder is in the list; opening it.' : detail);
       router.go(`/datasets/${ds.id}`);
     } catch (err) {
       const failed = () => {
-        work.set(null);
-        generationEnded(gen);
-        if (hub.epoch !== epoch || isConnecting()) return;
+        finish();
+        if (hub.epoch !== epoch || connecting()) return;
         if (here()) error.set(err);
         else if (showing()) status.error(err, failTitle);
-        // page-level: no opening of the dialog is on screen.
         else toast.error(err, failTitle);
       };
-      if (pageLeaving()) whenStaying(failed);
-      else failed();
+      if (pageLeaving()) whenStaying(failed); else failed();
     }
   }
-
-  effect(() => { if (!open.get()) { reset(); detach(); } });
 
   const nameField = (id: string, sig: Signal<string>, effective: () => string, placeholder: () => string) => (
     <Field label="Name" for={id} error={show(errs.get().name)} fix={show(errs.get().name) ? nameFix(effective(), (n) => sig.set(n)) : null} hint={takenHint(sig.get())}>
@@ -264,28 +202,16 @@ export default function AddDatasetDialog(props: AddDatasetDialogProps) {
   );
 
   return (
-    <Dialog
-      bind:open={open} onclose={onclose} status={status} title="Add dataset"
-      description="Register a folder the server can read, or generate a sample set of shapes to try FOLO."
-      footer={() => (
-        <>
-          {work.get() ? (
-            <p class="why" role="status">
-              {work.get()!.what}… <span class="num" aria-hidden="true">{duration(elapsed.get())}</span>
-              <span class="then"> Closing this does not stop it.</span>
-            </p>
-          ) : missing.get() ? <p class="why" data-gate-why>{missing.get()}</p> : null}{' '}
-          <Button variant="ghost" onclick={() => open.set(false)}>{busy.get() ? 'Close' : 'Cancel'}</Button>{' '}
-          <Gate reason={reason.get()}>
-            {(why) => (
-              <Button variant="primary" type="submit" form={`${uid}-form`} loading={busy.get()} disabled={!!why()} aria-describedby={why()} icon={mode.get() === 'synthetic' ? Sparkles : FolderOpen}>
-                {mode.get() === 'folder' ? 'Register' : 'Generate'}
-              </Button>
-            )}
-          </Gate>
-        </>
-      )}
-    >
+    <Dialog bind:open={open} onclose={onclose} status={status} title="Add dataset" description="Register a folder the server can read, or generate a sample set of shapes to try FOLO." footer={() => (
+      <>
+        {work.get() ? <p class="why" role="status">{work.get()!.what}… <span class="num" aria-hidden="true">{duration(elapsed.get())}</span><span class="then"> Closing this does not stop it.</span></p>
+          : missing.get() ? <p class="why" data-gate-why>{missing.get()}</p> : null}{' '}
+        <Button variant="ghost" onclick={() => open.set(false)}>{busy.get() ? 'Close' : 'Cancel'}</Button>{' '}
+        <Gate reason={reason.get()}>
+          {(why) => <Button variant="primary" type="submit" form={`${uid}-form`} loading={busy.get()} disabled={!!why()} aria-describedby={why()} icon={mode.get() === 'synthetic' ? Sparkles : FolderOpen}>{mode.get() === 'folder' ? 'Register' : 'Generate'}</Button>}
+        </Gate>
+      </>
+    )}>
       <div class="tabs" inert={busy.get()}>
         <Tabs label="How to add" idPrefix={`${uid}-mode`} tabs={[{ value: 'folder', label: 'Register folder' }, { value: 'synthetic', label: 'Generate sample set' }]} bind:value={mode} onchange={reset} />
       </div>{' '}
@@ -309,16 +235,10 @@ export default function AddDatasetDialog(props: AddDatasetDialogProps) {
                   <ClassChips id={`${uid}-classes`} bind:classes={classes} bind:draft={classDraft} max={MAX_SHAPES} placeholder="circle, square, …" />
                 </Field>{' '}
                 <div class="row">
-                  <Field label="Images" for={`${uid}-images`} error={show(errs.get().images)}>
-                    <Input id={`${uid}-images`} type="number" min={1} max={MAX_IMAGES} step={1} bind:value={sImages} invalid={!!show(errs.get().images)} />
-                  </Field>{' '}
-                  <Field label="Seed" for={`${uid}-seed`} error={show(errs.get().seed)}>
-                    <Input id={`${uid}-seed`} inputmode="numeric" bind:value={seed} onkeydown={seedArrows(seed)} invalid={!!show(errs.get().seed)} />
-                  </Field>
+                  <Field label="Images" for={`${uid}-images`} error={show(errs.get().images)}><Input id={`${uid}-images`} type="number" min={1} max={MAX_IMAGES} step={1} bind:value={sImages} invalid={!!show(errs.get().images)} /></Field>{' '}
+                  <Field label="Seed" for={`${uid}-seed`} error={show(errs.get().seed)}><Input id={`${uid}-seed`} inputmode="numeric" bind:value={seed} onkeydown={seedArrows(seed)} invalid={!!show(errs.get().seed)} /></Field>
                 </div>{' '}
-                <Field label="Image size" hint={`Square images, ${imgsz.get()} × ${imgsz.get()} px. 80% train, 20% val.`}>
-                  <Segmented label="Image size" options={IMGSZ_OPTS} bind:value={imgsz} />
-                </Field>
+                <Field label="Image size" hint={`Square images, ${imgsz.get()} × ${imgsz.get()} px. 80% train, 20% val.`}><Segmented label="Image size" options={IMGSZ_OPTS} bind:value={imgsz} /></Field>
               </>
             )}{' '}
             {error.get() ? (

@@ -31,8 +31,29 @@ import { nameHint, runName, type FormErrors, type Jump } from './draft';
 import { aheadLine, roughBytes, type ReviewRow } from './estimate';
 import { START_KEYS, type RunNewState } from './state';
 
-export interface WhyLineProps { id: string; cls?: string; why: { text: string; key: Jump; more?: number } | null; jump: (key: Jump) => void; }
-export type EstimateFiguresState = Pick<RunNewState, 'noFigures' | 'estReady' | 'sched' | 'batchN' | 'est' | 'stepsOpen' | 'shown' | 'estStale' | 'estimating' | 'memShown' | 'vram' | 'onCloud' | 'cloudPick' | 'cloudCost' | 'gpuMem' | 'scale' | 'onCpu' | 'vramLevel' | 'vramPct' | 'noFit' | 'fix' | 'fixLoading' | 'short' | 'shortWhy' | 'epochs'>;
+interface WhyLineProps { id: string; cls?: string; why: { text: string; key: Jump; more?: number } | null; jump: (key: Jump) => void; }
+type EstimateFiguresState = Pick<RunNewState, 'noFigures' | 'estReady' | 'sched' | 'batchN' | 'est' | 'stepsOpen' | 'shown' | 'estStale' | 'estimating' | 'memShown' | 'vram' | 'onCloud' | 'cloudPick' | 'cloudCost' | 'gpuMem' | 'scale' | 'onCpu' | 'vramLevel' | 'vramPct' | 'noFit' | 'fix' | 'fixLoading' | 'short' | 'shortWhy' | 'epochs'>;
+
+const hasFix = (s: RunNewState) => s.noFit.get() && !!(s.fix.get() || s.fixLoading.get());
+const joinIds = (...xs: (string | false)[]) => xs.filter(Boolean).join(' ') || undefined;
+
+function FixBtn(p: { s: RunNewState; size?: 'lg'; block?: boolean; withVram?: boolean; loadingText: string }) {
+  const f = () => p.s.fix.get();
+  return (
+    <Button variant="primary" size={p.size} block={p.block} loading={p.s.fixLoading.get()} onclick={() => f() && p.s.applyFix(f()!)}>
+      {f() ? `${useLabel(f()!)}${p.withVram && f()!.vram !== undefined ? ` · ${roughBytes(f()!.vram!)}` : ''}` : p.loadingText}
+    </Button>
+  );
+}
+
+function StartBtn(p: { s: RunNewState; variant?: 'primary' | 'secondary'; size?: 'lg'; block?: boolean; tip?: boolean; describedby?: string }) {
+  const btn = () => (
+    <Button type="submit" variant={p.variant} size={p.size} icon={Play} block={p.block} loading={p.s.submitting.get()} disabled={!p.s.valid.get()} aria-describedby={p.describedby}>
+      {p.s.startLabel.get()}
+    </Button>
+  );
+  return p.tip ? <span class="start-tip" use:tooltip={{ text: p.s.startLabel.get(), keys: START_KEYS }}>{btn()}</span> : btn();
+}
 
 /** First validation error beside a disabled Start button; clicking jumps straight to its field. */
 export function WhyLine(p: WhyLineProps) {
@@ -175,16 +196,8 @@ export function SummaryRail(props: { s: RunNewState }) {
             <EstimateFigures s={s} where="rail" />
             {s.ahead.get() ? <p class="ahead">{aheadLine(s.ahead.get()!)}</p> : null}
             <div class="start" ref={s.startEl}>
-              {s.noFit.get() && (s.fix.get() || s.fixLoading.get()) ? (
-                <Button variant="primary" size="lg" block loading={s.fixLoading.get()} onclick={() => s.fix.get() && s.applyFix(s.fix.get()!)}>
-                  {s.fix.get() ? `${useLabel(s.fix.get()!)}${s.fix.get()!.vram !== undefined ? ` · ${roughBytes(s.fix.get()!.vram!)}` : ''}` : 'Finding settings that fit'}
-                </Button>
-              ) : null}
-              <span class="start-tip" use:tooltip={{ text: s.startLabel.get(), keys: START_KEYS }}>
-                <Button type="submit" variant={s.noFit.get() ? 'secondary' : 'primary'} size="lg" icon={Play} block loading={s.submitting.get()} disabled={!s.valid.get()} aria-describedby={[s.showWhy.get() ? 'start-why' : '', s.noFit.get() ? 'rail-nofit' : ''].filter(Boolean).join(' ') || undefined}>
-                  {s.startLabel.get()}
-                </Button>
-              </span>
+              {hasFix(s) ? <FixBtn s={s} size="lg" block withVram loadingText="Finding settings that fit" /> : null}
+              <StartBtn s={s} variant={s.noFit.get() ? 'secondary' : 'primary'} size="lg" block tip describedby={joinIds(s.showWhy.get() && 'start-why', s.noFit.get() && 'rail-nofit')} />
               <WhyLine id="start-why" why={s.showWhy.get() ? s.why.get() : null} jump={s.jump} />
             </div>
             <CliCommand cliParts={s.cli.parts.get()} cli={s.cli.line.get()} cliPlaceholder={s.cli.placeholder.get()} onCpu={s.onCpu.get()} onCloud={s.onCloud.get()} pending={!s.prefilled.get() ? 'Loading run settings…' : s.pendingWeights.get() ? 'Waiting for linked weights to load…' : null} seedMissing={!!s.errors.get().seed} cloudBlocked={s.cliBlocked.get()} cloudServer={s.cloudServerUrl.get()} />
@@ -197,13 +210,13 @@ export function SummaryRail(props: { s: RunNewState }) {
 
 /** Narrow-screen Summary dialog inside `<form>` so its Start button submits the form cleanly. */
 export function SummarySheet(props: { s: RunNewState }) {
-  const s = props.s, hasFix = () => s.noFit.get() && (s.fix.get() || s.fixLoading.get());
+  const s = props.s;
   return (
     <Dialog bind:open={s.sumOpen} title="Summary" size="sm" footer={() => (
       <>
         <Button variant="ghost" onclick={() => s.sumOpen.set(false)}>Keep editing</Button>
-        <Button type="submit" variant={hasFix() ? undefined : 'primary'} icon={Play} loading={s.submitting.get()} disabled={!s.valid.get()} aria-describedby={[s.showWhy.get() ? 'sheet-why' : '', hasFix() ? 'sheet-nofit' : ''].filter(Boolean).join(' ') || undefined}>{s.startLabel.get()}</Button>
-        {hasFix() ? <Button variant="primary" loading={s.fixLoading.get()} onclick={() => s.fix.get() && s.applyFix(s.fix.get()!)}>{s.fix.get() ? useLabel(s.fix.get()!) : 'Finding a fit'}</Button> : null}
+        <StartBtn s={s} variant={hasFix(s) ? undefined : 'primary'} describedby={joinIds(s.showWhy.get() && 'sheet-why', hasFix(s) && 'sheet-nofit')} />
+        {hasFix(s) ? <FixBtn s={s} loadingText="Finding a fit" /> : null}
       </>
     )}>
       <div class="sum">
@@ -224,7 +237,6 @@ export function StartDock(props: { s: RunNewState }) {
     const el = s.startEl.get(), height = dockHeight.get();
     visible.set(false);
     if (!el || typeof IntersectionObserver === 'undefined') return;
-    // The full group (including a memory fix or validation hint) must clear both pieces of fixed chrome.
     const style = getComputedStyle(document.documentElement);
     const top = Math.ceil(parseFloat(style.scrollPaddingTop) || 0);
     const bottom = Math.max(height, Math.ceil(parseFloat(style.scrollPaddingBottom) || 0));
@@ -256,13 +268,7 @@ export function StartDock(props: { s: RunNewState }) {
           <span class="dock-more"><ChevronUp size={14} strokeWidth={1.75} aria-hidden="true" /></span>
         </button>
       )}
-      {s.noFit.get() && (s.fix.get() || s.fixLoading.get()) ? (
-        <Button variant="primary" size="lg" loading={s.fixLoading.get()} onclick={() => s.fix.get() && s.applyFix(s.fix.get()!)}>{s.fix.get() ? useLabel(s.fix.get()!) : 'Finding a fit'}</Button>
-      ) : (
-        <span class="start-tip" use:tooltip={{ text: s.startLabel.get(), keys: START_KEYS }}>
-          <Button type="submit" variant="primary" size="lg" icon={Play} loading={s.submitting.get()} disabled={!s.valid.get()} aria-describedby={s.showWhy.get() ? 'dock-why' : undefined}>{s.startLabel.get()}</Button>
-        </span>
-      )}
+      {hasFix(s) ? <FixBtn s={s} size="lg" loadingText="Finding a fit" /> : <StartBtn s={s} variant="primary" size="lg" tip describedby={joinIds(s.showWhy.get() && 'dock-why')} />}
     </div>
   );
 }

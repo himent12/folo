@@ -7,45 +7,29 @@ export const datasetChanges = signal(0);
 export const datasetsChanged = () => datasetChanges.set(datasetChanges.peek() + 1);
 
 /** An in-flight dataset generation or folder registration persisted in sessionStorage across reloads. */
-export interface Generation {
-  server: string;
-  name: string;
-  since: number;
-  ids: string[];
-  path?: string;
-  what?: string;
-}
+export interface Generation { server: string; name: string; since: number; ids: string[]; path?: string; what?: string; }
 
-const KEY = 'folo.datasets.generating';
-const GIVE_UP_MS = 30 * 60_000;
+const KEY = 'folo.datasets.generating', GIVE_UP_MS = 30 * 60_000;
+let leaving = false, listening = false, held: (() => void)[] = [];
+const stayed = () => { leaving = false; const run = held; held = []; for (const f of run) f(); };
 
-let leaving = false;
-let held: (() => void)[] = [];
-let listening = false;
-const stayed = () => {
-  leaving = false;
-  const run = held;
-  held = [];
-  for (const f of run) f();
-};
-
-function listenForLeave(): void {
+function listenForLeave() {
   if (listening || typeof window === 'undefined') return;
   listening = true;
   let stay: ReturnType<typeof setTimeout> | undefined;
-  window.addEventListener('beforeunload', () => {
-    leaving = true;
-    clearTimeout(stay);
-    stay = setTimeout(stayed, 3000);
-  });
+  window.addEventListener('beforeunload', () => { leaving = true; clearTimeout(stay); stay = setTimeout(stayed, 3000); });
   window.addEventListener('pagehide', () => { clearTimeout(stay); leaving = true; });
   window.addEventListener('pageshow', stayed);
 }
 
+const readStored = (): Partial<Generation> | null => { try { return JSON.parse(sessionStorage.getItem(KEY) ?? 'null'); } catch { return null; } };
+
+/** True while a page unload (`beforeunload`/`pagehide`) is in progress. */
 export const pageLeaving = () => leaving;
 /** Runs `f` if a page that looked like unloading stays after all. */
 export const whenStaying = (f: () => void): void => void held.push(f);
 
+/** Persists an active generation marker in sessionStorage. */
 export function generationStarted(g: Generation): void {
   listenForLeave();
   try { sessionStorage.setItem(KEY, JSON.stringify(g)); } catch {}
@@ -54,26 +38,21 @@ export function generationStarted(g: Generation): void {
 /** Clears `g` from sessionStorage unless superseded by a newer generation. */
 export function generationEnded(g: Generation): void {
   try {
-    const kept = JSON.parse(sessionStorage.getItem(KEY) ?? 'null') as Partial<Generation> | null;
-    if (kept && (kept.server !== g.server || kept.name !== g.name || kept.since !== g.since)) return;
-    sessionStorage.removeItem(KEY);
+    const kept = readStored();
+    if (!kept || (kept.server === g.server && kept.name === g.name && kept.since === g.since)) sessionStorage.removeItem(KEY);
   } catch {}
 }
 
 /** Returns the active non-overdue generation for `server`, if any. */
 export function pendingGeneration(server: string, now = Date.now()): Generation | null {
-  try {
-    const g = JSON.parse(sessionStorage.getItem(KEY) ?? 'null') as Generation | null;
-    const valid = g && g.server === server && typeof g.name === 'string' && typeof g.since === 'number' && Array.isArray(g.ids)
-      && (g.path === undefined || typeof g.path === 'string') && (g.what === undefined || typeof g.what === 'string');
-    if (valid && now - g.since < GIVE_UP_MS) return g;
-  } catch {}
-  return null;
+  const g = readStored() as Generation | null;
+  const ok = g && g.server === server && typeof g.name === 'string' && typeof g.since === 'number' && Array.isArray(g.ids)
+    && (g.path === undefined || typeof g.path === 'string') && (g.what === undefined || typeof g.what === 'string');
+  return ok && now - g.since < GIVE_UP_MS ? g : null;
 }
 
 function normPath(p: string): string {
-  const s = p.replace(/\\/g, '/').replace(/^\/\/\?\/UNC\//i, '//').replace(/^\/\/\?\//, '');
-  const parts: string[] = [];
+  const s = p.replace(/\\/g, '/').replace(/^\/\/\?\/UNC\//i, '//').replace(/^\/\/\?\//, ''), parts: string[] = [];
   for (const x of s.split('/')) {
     if (x === '..' && parts.length > 1) parts.pop();
     else if (x !== '.' && (x !== '' || parts.length === 0)) parts.push(x);

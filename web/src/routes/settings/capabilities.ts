@@ -5,10 +5,13 @@ import type { Capabilities, CpuSimd, Gpu, SystemInfo } from '$lib/api/types';
 import { sentence } from '$lib/format';
 import type { ThemePref, Units } from '$lib/prefs';
 
+/** Display badge state of a hardware capability row. */
 export type CapState = 'on' | 'off' | 'none';
+/** Copyable CLI remediation shown under a disabled or unsupported capability. */
 export interface Fix { say: string; shell?: string; command: string; }
-export interface CapRow { id: 'f16' | 'tensor_cores' | 'amp' | 'cpu_simd'; label: string; state: CapState; word: string; note: string; fix: Fix | null; raw: string | null; }
-export type GridDensity = 's' | 'm' | 'l';
+interface CapRow { id: 'f16' | 'tensor_cores' | 'amp' | 'cpu_simd'; label: string; state: CapState; word: string; note: string; fix: Fix | null; raw: string | null; }
+type GridDensity = 's' | 'm' | 'l';
+/** Input data for formatting a plain-text Diagnostics bug report. */
 export interface DiagnosticsSnapshot {
   studioVersion: string; serverVersion: string | null; mode: Mode; offline: boolean; serverMock: boolean | null;
   serverUrl: string; origin: string; deviceId: string; deviceSummary: string;
@@ -18,6 +21,7 @@ export interface DiagnosticsSnapshot {
 }
 
 const BACKENDS: Record<string, string> = { vulkan: 'Vulkan', dx12: 'DirectX 12', metal: 'Metal' };
+/** PowerShell command to start `folo serve` on the Vulkan backend. */
 export const VULKAN = "$env:FOLO_GPU_BACKEND='vulkan'; folo serve";
 const VULKAN_TC: Fix = { say: 'Restart the server on Vulkan to use them.', shell: 'PowerShell', command: `${VULKAN} --tensor-cores` };
 const SERVE_TC: Fix = { say: 'Restart the server with them on:', command: 'folo serve --tensor-cores' };
@@ -26,11 +30,8 @@ const VALID_FEATURE = /^[a-z0-9][a-z0-9._-]{0,63}$/i, VALID_DEVICE_ID = /^(?:cpu
 const DENSITY_LABELS: Record<GridDensity, string> = { s: 'Compact (S)', m: 'Medium (M)', l: 'Large (L)' };
 const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const isOptStr = (v: unknown) => v === null || typeof v === 'string';
-
-function gpuOf(c: Pick<Capabilities, 'device'>, gpus: Gpu[]): Gpu | undefined {
-  const m = /^gpu:(\d+)$/.exec(c.device);
-  return m ? gpus.find((x) => x.ordinal === Number(m[1])) : undefined;
-}
+const gpuOf = (c: Pick<Capabilities, 'device'>, gpus: Gpu[]) => { const m = /^gpu:(\d+)$/.exec(c.device); return m ? gpus.find((x) => x.ordinal === Number(m[1])) : undefined; };
+const simdExtensions = (s: CpuSimd) => [s.avx512_vnni && 'AVX-512 VNNI', s.avx_vnni && 'AVX-VNNI', s.avx2 && 'AVX2', s.neon && 'NEON'].filter((x): x is string => !!x);
 
 /** Human-readable summary of the server's default device (`"RTX 4080 SUPER · Vulkan"`, CPU name, or device id). */
 export function deviceSummary(c: Pick<Capabilities, 'device'>, gpus: Gpu[], cpuName: string): string {
@@ -60,12 +61,7 @@ function ampRow(c: Capabilities, tensorFix: Fix | null): Pick<CapRow, 'note' | '
   return { note: c.amp.reason ? sentence(c.amp.reason) : 'Not available on this server.', fix: null };
 }
 
-/** Detected CPU SIMD instruction sets, highest tier first. */
-export const simdExtensions = (s: CpuSimd): string[] =>
-  [s.avx512_vnni && 'AVX-512 VNNI', s.avx_vnni && 'AVX-VNNI', s.avx2 && 'AVX2', s.neon && 'NEON'].filter((x): x is string => !!x);
-
-/** Formats `/api/system`'s `cpu_simd` as a Settings › System capability row. */
-export function cpuSimdRow(s: CpuSimd): CapRow {
+function cpuSimdRow(s: CpuSimd): CapRow {
   const exts = simdExtensions(s), extSuffix = exts.length ? ` (${exts.join(', ')})` : '', kernel = s.int8_kernel.trim() || 'portable', isPortable = kernel.toLowerCase() === 'portable';
   const note = s.int8_fast ? `Hardware VNNI accelerates quantized int8 CPU inference${extSuffix}.`
     : !isPortable ? `SIMD accelerates quantized int8 CPU inference without hardware VNNI${extSuffix}.`
@@ -105,9 +101,9 @@ export function isSystemInfo(raw: unknown): raw is SystemInfo {
   if (!raw.gpus.every((g) => isRecord(g) && typeof g.ordinal === 'number' && typeof g.name === 'string' && typeof g.backend === 'string')) return false;
   if (raw.capabilities !== undefined) {
     const c = raw.capabilities;
-    if (!isRecord(c) || typeof c.device !== 'string' || typeof c.shader_f16 !== 'boolean') return false;
-    if (!isRecord(c.tensor_cores) || typeof c.tensor_cores.available !== 'boolean' || typeof c.tensor_cores.enabled !== 'boolean' || !isOptStr(c.tensor_cores.reason)) return false;
-    if (!isRecord(c.amp) || typeof c.amp.available !== 'boolean' || !isOptStr(c.amp.reason)) return false;
+    if (!isRecord(c) || typeof c.device !== 'string' || typeof c.shader_f16 !== 'boolean'
+      || !isRecord(c.tensor_cores) || typeof c.tensor_cores.available !== 'boolean' || typeof c.tensor_cores.enabled !== 'boolean' || !isOptStr(c.tensor_cores.reason)
+      || !isRecord(c.amp) || typeof c.amp.available !== 'boolean' || !isOptStr(c.amp.reason)) return false;
   }
   if (raw.features !== undefined && (!Array.isArray(raw.features) || !raw.features.every((f) => typeof f === 'string'))) return false;
   if (raw.cpu_simd !== undefined) {
@@ -192,18 +188,20 @@ export function serverSummary(mode: Mode, version: string | null, serverMock: bo
 export function formatDiagnosticsReport(snap: DiagnosticsSnapshot): string {
   const safeId = VALID_DEVICE_ID.test(snap.deviceId) ? snap.deviceId : '—', safeDev = scrubInline(snap.deviceSummary, 80);
   const feats = mergeFeatures(snap.features), themeTag = snap.themeMode === 'system' ? `system → ${snap.resolvedTheme}` : snap.themeMode;
-  const lines = [
+  const simdLine = snap.cpuSimd ? (() => {
+    const k = scrubInline(snap.cpuSimd.kernel, 48), exts = snap.cpuSimd.extensions.map((e) => scrubInline(e, 24)).filter(Boolean);
+    return `- CPU int8 SIMD: ${exts.length ? `${k} (${exts.join(', ')})` : k}`;
+  })() : null;
+  return [
     'FOLO Studio Diagnostics', `- Studio: ${scrubInline(snap.studioVersion, 40)}`,
     `- Server: ${serverSummary(snap.mode, snap.serverVersion, snap.serverMock, snap.offline)}`,
     `- Endpoint: ${sanitizeServerUrl(snap.serverUrl, snap.origin)}`,
     `- Ping (/api/system): ${formatPing(snap.pingMs, snap.pingErrorSafe)}`,
     `- Device: ${safeId === '—' ? safeDev : `${safeDev} (${safeId})`}`,
-  ];
-  if (snap.cpuSimd) {
-    const k = scrubInline(snap.cpuSimd.kernel, 48), exts = snap.cpuSimd.extensions.map((e) => scrubInline(e, 24)).filter(Boolean);
-    lines.push(`- CPU int8 SIMD: ${exts.length ? `${k} (${exts.join(', ')})` : k}`);
-  }
-  lines.push(`- Features: ${feats.length ? feats.join(', ') : 'none reported'}`, `- Theme: ${scrubInline(snap.themeName, 64)} (${scrubInline(snap.themeId, 64)}, ${themeTag})`, `- Units: ${snap.units}`, `- Grid: ${densityLabel(snap.gridDensity)}, boxes ${snap.gridBoxes ? 'on' : 'off'}`);
-  if (snap.viewport) lines.push(`- Viewport: ${scrubInline(snap.viewport, 32)}`);
-  return lines.join('\n');
+    ...(simdLine ? [simdLine] : []),
+    `- Features: ${feats.length ? feats.join(', ') : 'none reported'}`,
+    `- Theme: ${scrubInline(snap.themeName, 64)} (${scrubInline(snap.themeId, 64)}, ${themeTag})`,
+    `- Units: ${snap.units}`, `- Grid: ${densityLabel(snap.gridDensity)}, boxes ${snap.gridBoxes ? 'on' : 'off'}`,
+    ...(snap.viewport ? [`- Viewport: ${scrubInline(snap.viewport, 32)}`] : []),
+  ].join('\n');
 }

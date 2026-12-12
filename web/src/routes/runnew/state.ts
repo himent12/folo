@@ -2,6 +2,7 @@
 import { computed, deep, effect, onCleanup, onDocument, signal, tick, untrack } from 'fw';
 import { followedDatasets, listedName } from '$lib/api/datasetReads';
 import { ApiError, hub } from '$lib/api/index';
+import { closeMosaicEpochs } from '$lib/api/progress';
 import { Resource } from '$lib/api/resource';
 import { runsChanged } from '$lib/api/runs';
 import type { Arch, Augment, CloudConnection, CloudProvider, Compute, DatasetImage, Device, Model, Optimizer, SystemInfo, TrainConfig } from '$lib/api/types';
@@ -17,17 +18,16 @@ import { modelChoices, scoreMeta } from '$lib/scoreSummary';
 import { parseSeed } from '$lib/seed';
 import { watched } from '$lib/shell/runList';
 import { hasFeature } from '$lib/throughput';
-import { cliServerUrl, serverCommand } from '$lib/trainCli';
+import { cliServerUrl, serverCommand, splitCliFlags, trainCommand } from '$lib/trainCli';
 import { errorDetail, toast } from '$lib/ui/toast';
 import { queueToastKey } from '../run/queueActions';
-import { cliOf } from './CliCommand';
 import {
   ampBlockOf, canonicalDevice, clipName, copiedSeed, DEFAULT_AUGMENT, deviceLabelOf, deviceMessage, errorCount,
   firstError, formErrors, initialDraftState, isInt, landOn, MAX_RUN_NAME, missingDevice, parseInitialQuery,
   parseQueryInt, runName, uniqueName, useDraftPersistence, type CloudDraft, type DeviceError, type Jump,
 } from './draft';
 import {
-  aheadOf, arches, autoCloseMosaic, closeMosaicEpochs, closeMosaicShown, cloudCostOf, defaultImgsz, estimate,
+  aheadOf, arches, autoCloseMosaic, closeMosaicShown, cloudCostOf, defaultImgsz, estimate,
   estimateKey, isPublished, otherSizeChoices, reviewRows, scoreContextOf, serverEstimate, shortRun, shownEstimate,
   startedToast, startHintOf, warmup, withServerCliName,
 } from './estimate';
@@ -456,14 +456,17 @@ export function runNewState() {
     if (cloudPick.offers.loading) return 'Loading cloud GPU offers…';
     return cloudPick.compute.get() ? null : 'Finish cloud compute settings first: the command needs a valid cloud target.';
   });
-  const cli = cliOf(
-    () => config.get(),
-    () => (onCloud.get() ? datasetId.get() : (dataset.get()?.path ?? datasetId.get())),
-    () => models.data?.find((m) => m.id === weights.get()),
-    () => { if (onCloud.get()) return null; const s = served.get(), cmd = s && s.key === estKey.get() ? serverCommand(s.est) : null; return cmd ? withServerCliName(cmd, s!.name, config.get().name) : null; },
-    () => activePreemptRetries.get(),
-    () => cloudServerUrl.get(),
-  );
+  const servedCli = computed(() => {
+    if (onCloud.get()) return null;
+    const s = served.get(), cmd = s && s.key === estKey.get() ? serverCommand(s.est) : null;
+    return cmd ? withServerCliName(cmd, s!.name, config.get().name) : null;
+  });
+  const ownCli = computed(() => trainCommand(config.get(), onCloud.get() ? datasetId.get() : (dataset.get()?.path ?? datasetId.get()), models.data?.find((m) => m.id === weights.get()), { maxPreemptRetries: activePreemptRetries.get(), serverUrl: cloudServerUrl.get() }));
+  const cli = {
+    parts: computed(() => (servedCli.get() ? splitCliFlags(servedCli.get()!) : ownCli.get().parts)),
+    line: computed(() => servedCli.get() ?? ownCli.get().line),
+    placeholder: computed(() => (servedCli.get() ? null : ownCli.get().placeholder)),
+  };
 
   async function jump(key: Jump) {
     sumOpen.set(false);

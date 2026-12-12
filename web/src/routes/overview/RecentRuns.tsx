@@ -1,4 +1,4 @@
-/** Recent runs share a column with their status when the panel is narrow. */
+// Recent runs panel: folds status into the run column when narrow.
 import Activity from '$icons/activity';
 import ArrowRight from '$icons/arrow-right';
 import { css, For } from 'fw';
@@ -19,35 +19,19 @@ import StatusBadge from '$lib/ui/StatusBadge';
 import TableState from '$lib/ui/TableState';
 import { tooltip } from '$lib/ui/tooltip';
 
-export interface RecentRunsProps {
-  all: Run[] | undefined;
-  recent: Run[];
-  failed: boolean;
-  error: unknown;
-  retry: () => void;
-  dsLabel: (r: Run) => string | null | undefined;
-}
-
-export default function RecentRuns(props: RecentRunsProps) {
+/** Overview Recent runs table panel. */
+export default function RecentRuns(props: {
+  all: Run[] | undefined; recent: Run[]; failed: boolean; error: unknown; retry: () => void; dsLabel: (r: Run) => string | null | undefined;
+}) {
   return (
-    <Panel
-      title="Recent runs"
-      meta={props.all ? `${props.recent.length} of ${props.all.length}` : undefined}
-      pad="none"
-      id="recent-runs"
-      actions={() => <Button size="sm" variant="ghost" iconRight={ArrowRight} href={href('/runs')}>All runs</Button>}
-    >
+    <Panel title="Recent runs" meta={props.all ? `${props.recent.length} of ${props.all.length}` : undefined} pad="none" id="recent-runs" actions={() => <Button size="sm" variant="ghost" iconRight={ArrowRight} href={href('/runs')}>All runs</Button>}>
       <div class="scroll">
         <table class="table" aria-busy={!props.all && !props.failed} aria-label="Recent runs">
           {(props.all ? props.recent.length > 0 : !props.failed) ? (
             <thead>
               <tr>
-                <th>Run</th>
-                <th class="hide-sm c-arch">Arch · dataset</th>
-                <th class="c-state">Status</th>
-                <th class="hide-sm" style:width="120px">Progress</th>
-                <th class="r c-score">Best mAP50-95</th>
-                <th class="r hide-sm c-created" style:width="104px">Created</th>
+                <th>Run</th><th class="hide-sm c-arch">Arch · dataset</th><th class="c-state">Status</th>
+                <th class="hide-sm" style:width="120px">Progress</th><th class="r c-score">Best mAP50-95</th><th class="r hide-sm c-created" style:width="104px">Created</th>
               </tr>
             </thead>
           ) : null}
@@ -69,11 +53,7 @@ export default function RecentRuns(props: RecentRunsProps) {
               </For>
             ) : props.recent.length === 0 ? (
               <TableState cols={6}>
-                <EmptyState
-                  icon={Activity}
-                  title={props.all.length > 0 ? 'No other runs' : 'No runs yet'}
-                  description={props.all.length > 0 ? 'The run in Training above is your only one. Runs you start next appear here with their progress and best mAP.' : 'Runs you start appear here with their progress and best mAP.'}
-                />
+                <EmptyState icon={Activity} title={props.all.length > 0 ? 'No other runs' : 'No runs yet'} description={props.all.length > 0 ? 'The run in Training above is your only one. Runs you start next appear here with their progress and best mAP.' : 'Runs you start appear here with their progress and best mAP.'} />
               </TableState>
             ) : (
               <For each={props.recent} key={(r) => r.id}>
@@ -86,11 +66,8 @@ export default function RecentRuns(props: RecentRunsProps) {
                     <td class="hide-sm c-arch">
                       <span class="cut faint">
                         <Ident value={r().config.arch} />
-                        {props.dsLabel(r()) === undefined ? (
-                          <span class="ds">{' · '}<Skeleton inline w="72px" h="10px" /></span>
-                        ) : props.dsLabel(r()) ? (
-                          <span class="ds" use:tooltip={props.dsLabel(r())}>{' · '}{props.dsLabel(r())}</span>
-                        ) : null}
+                        {props.dsLabel(r()) === undefined ? <span class="ds">{' · '}<Skeleton inline w="72px" h="10px" /></span>
+                          : props.dsLabel(r()) ? <span class="ds" use:tooltip={props.dsLabel(r())}>{' · '}{props.dsLabel(r())}</span> : null}
                       </span>
                     </td>
                     <td class="c-state" use:tooltip={failureCause(r())}><StatusBadge run={r()} plain /></td>

@@ -1,5 +1,5 @@
 // Constants, metric definitions, reactive state, polling, metrics recovery, and chart derivation for Compare runs (`../RunCompare.tsx`).
-import { computed, effect, MediaQuery, onCleanup, signal, untrack } from 'fw';
+import { computed, effect, MediaQuery, onCleanup, signal, untrack, type Signal } from 'fw';
 import { ApiError, hub } from '$lib/api/index';
 import { Resource } from '$lib/api/resource';
 import { pollTogether, reuse } from '$lib/api/share';
@@ -14,28 +14,37 @@ import { router } from '$lib/router';
 import { watched } from '$lib/shell/runList';
 import { epochsDone } from '../run/readings';
 
+/** Polling cadence (ms) while any compared run is active or catching up. */
 export const COMPARE_POLL_MS = 3000;
+/** Maximum runs compared simultaneously. */
 export const MAX = 4;
+/** Tooltip explaining percentage-of-plan progress alignment. */
 export const PROGRESS_HOW = 'Each run is drawn over its own planned epochs, so a short plan and a long one compare by the shape of their curves.';
-export const RUN_SLOTS = [1, 2, 3, 4];
+/** Line dash pattern assigned per comparison slot. */
 export const SLOT_PATTERN = [undefined, undefined, 'dash', 'dot'] as const;
+/** Caveat banner text when compared runs trained on different datasets. */
 export const DATA_CAVEAT = 'Different datasets: compare the shape of the curves, not their values.';
 
+/** Horizontal alignment mode for Compare runs curves. */
 export type Axis = 'epoch' | 'progress';
-export type MetricId = 'm95' | 'm50' | 'loss' | 'prec' | 'rec';
-export type YAxis = 'fit' | 'zero';
-export interface CompareMetricDef { id: MetricId; label: string; f: (e: Epoch) => number; unit?: boolean; }
+type MetricId = 'm95' | 'm50' | 'loss' | 'prec' | 'rec';
+type YAxis = 'fit' | 'zero';
 
-export const METRICS: CompareMetricDef[] = [
+const RUN_SLOTS = [1, 2, 3, 4];
+const METRICS: { id: MetricId; label: string; f: (e: Epoch) => number; unit?: boolean }[] = [
   { id: 'm95', label: 'mAP50-95', f: (e) => e.val.map50_95, unit: true },
   { id: 'm50', label: 'mAP50', f: (e) => e.val.map50, unit: true },
   { id: 'loss', label: 'Train loss', f: (e) => e.train_loss.total },
   { id: 'prec', label: 'Precision', f: (e) => e.val.precision, unit: true },
   { id: 'rec', label: 'Recall', f: (e) => e.val.recall, unit: true },
 ];
+/** Segmented metric selector options. */
 export const METRIC_OPTIONS = METRICS.map((m) => ({ value: m.id, label: m.label }));
+/** Desktop X-axis alignment options. */
 export const X_OPTIONS: { value: Axis; label: string }[] = [{ value: 'epoch', label: 'By epoch' }, { value: 'progress', label: 'By progress' }];
+/** Compact phone X-axis alignment options. */
 export const X_PHONE: { value: Axis; label: string }[] = [{ value: 'epoch', label: 'Epoch' }, { value: 'progress', label: 'Progress' }];
+/** Y-axis scaling options. */
 export const Y_OPTIONS: { value: YAxis; label: string }[] = [{ value: 'fit', label: 'Axis: Fit' }, { value: 'zero', label: 'Axis: From 0' }];
 
 /** Display name of the weights a run started from, or null when trained from scratch. */
@@ -56,6 +65,16 @@ function pruneRecord<T>(rec: Record<string, T>, keep: ReadonlySet<string>): Reco
   return next;
 }
 
+function dropKey<T>(sig: Signal<Record<string, T>>, key: string): Record<string, T> {
+  const cur = sig.peek();
+  if (!(key in cur)) return cur;
+  const next = { ...cur };
+  delete next[key];
+  sig.set(next);
+  return next;
+}
+
+/** Reactive state controller for the Compare runs page. */
 export function compareState() {
   const ids = computed(() => [...new Set((router.route.query.get('ids') ?? '').split(',').filter(Boolean))].slice(0, MAX), {
     equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]),
@@ -65,17 +84,13 @@ export function compareState() {
   let borrowed = false, confirming = false, confirmSeq = 0, seriesRev = 0, metricsGen = 0, alive = true;
   const confirmed = signal(0);
   const runs = new Resource((s) => hub.api.runs(s), { startFrom: () => { const src = watched.source; if (src) borrowed = true; return src; } });
-  const datasets = new Resource((s) => hub.api.datasets(s));
-  const models = new Resource((s) => hub.api.models(s));
+  const datasets = new Resource((s) => hub.api.datasets(s)), models = new Resource((s) => hub.api.models(s));
   const runById = computed(() => new Map<string, Run>((runs.data ?? []).map((r) => [r.id, r])));
   const chosen = computed(() => ids.get().map((id) => runById.get().get(id)).filter((r): r is Run => !!r));
   const moved = computed(() => chosen.get().map((r) => `${r.id}:${runStamp(r)}`).join(','));
 
-  const dropped = signal<string[]>([]);
-  const metricErrors = signal<Record<string, unknown>>({});
-  const retryingMetric = signal<Record<string, boolean>>({});
-  const needRunsRefresh = signal(false);
-  const retryCtrls = new Map<string, AbortController>();
+  const dropped = signal<string[]>([]), metricErrors = signal<Record<string, unknown>>({}), retryingMetric = signal<Record<string, boolean>>({});
+  const needRunsRefresh = signal(false), retryCtrls = new Map<string, AbortController>();
   const seriesCache = new Map<string, { epochs: readonly Epoch[]; axis: Axis; metric: MetricId; denom: number; points: Pt[]; rev: number }>();
   const abortRetries = () => { for (const c of retryCtrls.values()) c.abort(); retryCtrls.clear(); };
   onCleanup(() => { alive = false; abortRetries(); });
@@ -92,8 +107,7 @@ export function compareState() {
     const list = runs.data; void confirmed.get();
     const cur = ids.get();
     if (!list || !cur.length) return;
-    const known = new Set(list.map((r) => r.id));
-    const missing = cur.filter((id) => !known.has(id));
+    const known = new Set(list.map((r) => r.id)), missing = cur.filter((id) => !known.has(id));
     if (!missing.length) return;
     if (borrowed) {
       if (runs.refreshing || runs.error || runs.stale || confirming) return;
@@ -145,21 +159,16 @@ export function compareState() {
     const read = new Map<string, RunMetrics>(), byRun = new Map<string, string | null>(), errs: Record<string, unknown> = {};
     let firstErr: unknown, failedCount = 0, saw404 = false;
     for (let i = 0; i < list.length; i++) {
-      const id = list[i]!, res = settled[i]!;
+      const id = list[i]!, res = settled[i]!, cached = prev?.get(id);
       if (res.status === 'fulfilled') {
-        const cached = prev?.get(id);
         read.set(id, cached ? reuse(cached, res.value) : res.value);
-        byRun.set(id, snapByRun ? (snapByRun.get(id) ?? null) : null);
+        byRun.set(id, snapByRun?.get(id) ?? null);
+      } else if (res.reason instanceof ApiError && res.reason.code === 'run_not_found') {
+        if (snapByRun?.has(id)) (byRun.set(id, snapByRun.get(id)!), (saw404 = true));
       } else {
-        const err = res.reason;
-        if (err instanceof ApiError && err.code === 'run_not_found') {
-          if (snapByRun?.has(id)) (byRun.set(id, snapByRun.get(id)!), (saw404 = true));
-          continue;
-        }
         failedCount++;
-        if (firstErr === undefined) firstErr = err;
-        errs[id] = err;
-        const cached = prev?.get(id);
+        if (firstErr === undefined) firstErr = res.reason;
+        errs[id] = res.reason;
         if (cached) (read.set(id, cached), byRun.set(id, prevByRun?.get(id) ?? null));
       }
     }
@@ -184,12 +193,6 @@ export function compareState() {
     retryCtrls.set(id, ctrl);
     retryingMetric.set({ ...retryingMetric.peek(), [id]: true });
     const staleCall = () => !alive || ctrl.signal.aborted || hub.epoch !== epoch || gen !== metricsGen || !ids.peek().includes(id);
-    const dropErr = () => {
-      const curErrs = metricErrors.peek();
-      if (!(id in curErrs)) return curErrs;
-      const nextErrs = { ...curErrs }; delete nextErrs[id]; metricErrors.set(nextErrs);
-      return nextErrs;
-    };
     try {
       const m = await hub.api.runMetrics(id, ctrl.signal);
       if (staleCall()) return;
@@ -198,7 +201,7 @@ export function compareState() {
       const nextByRun = new Map((prev ? readAt.get(prev)?.byRun : undefined) ?? []);
       nextByRun.set(id, stamp);
       readAt.set(next, { ids: ids.peek().join(','), byRun: nextByRun });
-      const nextErrs = dropErr();
+      const nextErrs = dropKey(metricErrors, id);
       metrics.error = undefined;
       if (Object.keys(nextErrs).length === 0) metrics.stale = undefined;
       metrics.set(next);
@@ -206,28 +209,20 @@ export function compareState() {
       if (staleCall()) return;
       if (err instanceof ApiError && err.code === 'run_not_found') {
         if (stamp !== null && metrics.data) readAt.get(metrics.data)?.byRun.set(id, stamp);
-        dropErr(); refreshRunsAfter404();
-        return;
+        dropKey(metricErrors, id);
+        return refreshRunsAfter404();
       }
       metricErrors.set({ ...metricErrors.peek(), [id]: err });
     } finally {
-      if (retryCtrls.get(id) === ctrl) {
-        retryCtrls.delete(id);
-        if (alive) { const nextR = { ...retryingMetric.peek() }; delete nextR[id]; retryingMetric.set(nextR); }
-      }
+      if (retryCtrls.get(id) === ctrl) { retryCtrls.delete(id); if (alive) dropKey(retryingMetric, id); }
     }
   }
 
-  const phoneQuery = new MediaQuery(media.phone, false);
-  const narrow = () => phoneQuery.current;
-  const cursor = signal<number | null>(null);
+  const phoneQuery = new MediaQuery(media.phone, false), narrow = () => phoneQuery.current, cursor = signal<number | null>(null);
   const runCaughtUp = (r: Run, read: Map<string, RunMetrics>) =>
     (read.get(r.id)?.epochs.at(-1)?.epoch ?? 0) >= (r.status === 'failed' ? r.epoch : epochsDone(r.status, r.epoch));
-  const runSynced = (r: Run, read: Map<string, RunMetrics>, byRun: Map<string, string | null> | undefined) => {
-    if (metricErrors.get()[r.id] !== undefined || isActiveStatus(r.status)) return false;
-    const stamp = byRun?.get(r.id);
-    return stamp === runStamp(r) || (stamp === null && runCaughtUp(r, read));
-  };
+  const runSynced = (r: Run, read: Map<string, RunMetrics>, byRun: Map<string, string | null> | undefined) =>
+    metricErrors.get()[r.id] === undefined && !isActiveStatus(r.status) && ((byRun?.get(r.id) === runStamp(r)) || (byRun?.get(r.id) === null && runCaughtUp(r, read)));
 
   const needsPoll = computed(() => {
     if (!runs.data) return false;
@@ -271,8 +266,7 @@ export function compareState() {
     untrack(() => { if (!Object.keys(errs).length && behind.length === cur.length) void metrics.refresh(); else for (const id of behind) void fetchRunMetrics(id); });
   });
 
-  const xChoice = signal<Axis | null>(null);
-  const reason = computed(() => axisReason(chosen.get()));
+  const xChoice = signal<Axis | null>(null), reason = computed(() => axisReason(chosen.get()));
   const x = computed<Axis>(() => xChoice.get() ?? (reason.get() ? 'progress' : 'epoch'));
   const xAuto = computed(() => xChoice.get() === null && x.get() === 'progress');
   const progressWhy = computed(() => `Each run over % of its plan${xAuto.get() && reason.get() ? `; chosen because ${AXIS_REASON[reason.get()!]}` : ''}.`);
@@ -290,10 +284,7 @@ export function compareState() {
   const color = (id: string) => `var(--chart-${RUN_SLOTS[slotOf(id)] ?? 1})`;
   const fill = (id: string) => `var(--chart-fill-${RUN_SLOTS[slotOf(id)] ?? 1})`;
 
-  const metricId = signal<MetricId>('m95');
-  const metricDef = computed(() => METRICS.find((m) => m.id === metricId.get())!);
-  const emptyEpochs: readonly Epoch[] = [];
-
+  const metricId = signal<MetricId>('m95'), metricDef = computed(() => METRICS.find((m) => m.id === metricId.get())!), emptyEpochs: readonly Epoch[] = [];
   const series = computed(() => {
     const def = metricDef.get(), axis = x.get(), data = metrics.data, activeIds = new Set<string>();
     const out = chosen.get().map((r): Series => {
@@ -323,16 +314,15 @@ export function compareState() {
   );
   const zoomed = computed(() => !!metricDef.get().unit && !!extent.get() && unitTop(extent.get()![1]) < UNIT_ZOOM_BELOW);
   const plotPx = computed(() => (narrow() ? 210 : 360));
-  const yChoice = signal<YAxis | null>(null);
-  const yAxis = computed<YAxis>(() => yChoice.get() ?? (narrow() && x.get() === 'progress' ? 'zero' : 'fit'));
+  const yChoice = signal<YAxis | null>(null), yAxis = computed<YAxis>(() => yChoice.get() ?? (narrow() && x.get() === 'progress' ? 'zero' : 'fit'));
   const setY = (v: YAxis) => yChoice.set(v);
-  const ys = computed(() => series.get().flatMap((s) => s.points.map((p) => p.y)));
-  const lastYs = computed(() => series.get().map((s) => s.points.at(-1)?.y ?? NaN));
   const fit = computed(() => {
     const e = extent.get();
     if (!e) return undefined;
     if (!metricDef.get().unit) return niceDomain(yAxis.get() === 'zero' ? Math.min(0, e[0]) : e[0], e[1]);
-    return yAxis.get() === 'fit' ? unitFitDomain(ys.get(), lastYs.get(), e[1], plotPx.get(), !narrow()) : unitDomain(narrow() ? e[1] : withLabelRow(e[1], plotPx.get()), plotPx.get());
+    if (yAxis.get() !== 'fit') return unitDomain(narrow() ? e[1] : withLabelRow(e[1], plotPx.get()), plotPx.get());
+    const all = series.get();
+    return unitFitDomain(all.flatMap((s) => s.points.map((p) => p.y)), all.map((s) => s.points.at(-1)?.y ?? NaN), e[1], plotPx.get(), !narrow());
   });
   const floorNote = computed(() => fitFloorNote(fit.get(), metricDef.get().unit ? 2 : 0));
   const yCaption = computed(() => [zoomed.get() ? UNIT_ZOOM_NOTE : '', narrow() && floorNote.get() ? floorNote.get() : ''].filter(Boolean).join(' · ') || undefined);
@@ -350,16 +340,15 @@ export function compareState() {
   const hovered = signal<string | null>(null), pinned = signal<string | null>(null);
   const highlight = computed(() => [hovered.get(), pinned.get()].find((v) => v !== null && ids.get().includes(v)) ?? null);
   const lastEps = computed(() => new Set(chosen.get().map((r) => metrics.data?.get(r.id)?.epochs.at(-1)?.epoch ?? null)));
-  const latestNote = computed(() => { const [only] = lastEps.get(); return lastEps.get().size === 1 && only != null ? `Latest · ep ${only}` : "Latest · each run's last epoch"; });
   const readoutAt = computed(() => {
-    const c = cursor.get(), m = metricId.get();
-    return (c === null ? latestNote.get() : x.get() === 'epoch' ? `Epoch ${Math.round(c)}` : `${Math.round(c)}% through`) + (m === 'prec' || m === 'rec' ? ' · at best-F1 conf' : '');
+    const c = cursor.get(), m = metricId.get(), [only] = lastEps.get();
+    const latest = lastEps.get().size === 1 && only != null ? `Latest · ep ${only}` : "Latest · each run's last epoch";
+    return (c === null ? latest : x.get() === 'epoch' ? `Epoch ${Math.round(c)}` : `${Math.round(c)}% through`) + (m === 'prec' || m === 'rec' ? ' · at best-F1 conf' : '');
   });
   const xDomain = computed<[number, number]>(() => (x.get() === 'epoch' ? [0, Math.max(1, ...chosen.get().map((r) => r.epochs))] : [0, 100]), { equals: (a, b) => a[0] === b[0] && a[1] === b[1] });
   const sameData = computed(() => new Set(chosen.get().map((r) => r.config.dataset_id)).size <= 1);
   const startOf = (r: Run) => startFrom(r.config.weights, models.data);
-  const setX = (v: Axis) => xChoice.set(v);
-  const xBind = { get: () => x.get(), set: setX };
+  const setX = (v: Axis) => xChoice.set(v), xBind = { get: () => x.get(), set: setX };
   let prevAxis = untrack(() => x.get());
   effect(() => { if (x.get() !== prevAxis) ((prevAxis = x.get()), untrack(() => cursor.set(null))); });
 

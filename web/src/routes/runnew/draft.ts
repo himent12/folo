@@ -24,11 +24,11 @@ export interface Draft {
   seed: string; seedOver: boolean; weights: string; name: string; nameEdited: boolean; augment: Augment;
   closeEdited: boolean; advancedOpen: boolean; augOpen: boolean; cloud: CloudDraft;
 }
-export interface DraftPersistenceOptions { build: () => Draft; ready: () => boolean; delayMs?: number; store?: () => Storage; }
 export interface DeviceError { device: string; gone: boolean; detail: string; }
 export type AmpBlock = { why: string; shell?: string; command?: string; raw?: string };
 export type Jump = 'name' | 'data' | 'model' | 'epochs' | 'batch' | 'imgsz' | 'device' | 'amp' | 'weights' | 'opt' | 'lr0' | 'seed' | 'head' | 'close' | 'runon' | 'offer' | 'hours' | 'preempt' | 'swarm';
 export type FormErrors = Record<'name' | 'epochs' | 'lr0' | 'seed' | 'close' | 'dataset' | 'weights' | 'device' | 'amp' | 'runon' | 'offer' | 'hours' | 'preempt' | 'swarm', string | null>;
+type Fields = Record<string, unknown>;
 export interface FormErrorInput {
   name: string; epochs: number; lr0: number; seed: string; augment: Augment; dataset: ListedDataset | undefined;
   gone: string | null; weights: string; picked: Model | undefined; arch: Arch; deviceErr: DeviceError | null;
@@ -36,29 +36,31 @@ export interface FormErrorInput {
   cloudOn: boolean; cloudErrors: Record<CloudField, string | null>; swarmSize?: number; spotResumeOn?: boolean;
 }
 
-type Fields = Record<string, unknown>;
-const isObject = (v: unknown): v is Fields => typeof v === 'object' && v !== null && !Array.isArray(v);
+const isObj = (v: unknown): v is Fields => typeof v === 'object' && v !== null && !Array.isArray(v);
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
-const typed = (v: unknown) => v === null || finite(v);
+const optNum = (v: unknown) => v === null || finite(v);
 const hasType = (d: Fields, keys: string[], t: 'string' | 'boolean') => keys.every((k) => typeof d[k] === t);
 const tryStore = <T,>(store: () => Storage, fn: (s: Storage) => T, fallback: T): T => { try { return fn(store()); } catch { return fallback; } };
+const clearDraft = (store: () => Storage = () => sessionStorage) => tryStore(store, (s) => s.removeItem(DRAFT_KEY), undefined);
+const clearOwnDraft = (raw: string, store: () => Storage = () => sessionStorage) =>
+  tryStore(store, (s) => { if (s.getItem(DRAFT_KEY) === raw) s.removeItem(DRAFT_KEY); }, undefined);
 
-function isAugment(a: unknown): a is Augment {
-  if (!isObject(a)) return false;
-  const prob = (v: unknown) => finite(v) && v >= 0 && v <= 1;
-  const gain = (v: unknown) => finite(v) && v >= 0;
-  return [a.mosaic, a.mixup, a.fliplr].every(prob) && gain(a.translate) && finite(a.scale) && a.scale >= 0 && a.scale < 1 && Array.isArray(a.hsv) && a.hsv.length === 3 && a.hsv.every(gain) && typed(a.close_mosaic);
-}
+const isAugment = (a: unknown): a is Augment =>
+  isObj(a) && [a.mosaic, a.mixup, a.fliplr].every((v) => finite(v) && v >= 0 && v <= 1) &&
+  finite(a.translate) && a.translate >= 0 && finite(a.scale) && a.scale >= 0 && a.scale < 1 &&
+  Array.isArray(a.hsv) && a.hsv.length === 3 && a.hsv.every((v) => finite(v) && v >= 0) && optNum(a.close_mosaic);
 
 const isCloud = (c: unknown): c is CloudDraft =>
-  isObject(c) && typeof c.target === 'string' && (c.offerId === null || typeof c.offerId === 'string') && typed(c.hours) && hasType(c, ['offerChosen', 'hoursEdited'], 'boolean') && (c.swarmSize === undefined || typed(c.swarmSize)) && (c.preemptRetries === undefined || typed(c.preemptRetries));
+  isObj(c) && typeof c.target === 'string' && (c.offerId === null || typeof c.offerId === 'string') &&
+  optNum(c.hours) && hasType(c, ['offerChosen', 'hoursEdited'], 'boolean') &&
+  (c.swarmSize === undefined || optNum(c.swarmSize)) && (c.preemptRetries === undefined || optNum(c.preemptRetries));
 
 /** Validates every field of a stored draft so malformed or stale drafts are dropped whole. */
 export const isDraft = (d: unknown): d is Draft =>
-  isObject(d) &&
+  isObj(d) &&
   hasType(d, ['server', 'query', 'datasetId', 'seed', 'batch', 'imgsz', 'device', 'weights', 'name'], 'string') &&
   hasType(d, ['imgszChosen', 'seedOver', 'amp', 'e2e', 'nameEdited', 'closeEdited', 'advancedOpen', 'augOpen'], 'boolean') &&
-  ARCHS.includes(d.arch as string) && OPTIMIZERS.includes(d.optimizer as string) && typed(d.epochs) && typed(d.lr0) && isAugment(d.augment) && isCloud(d.cloud);
+  ARCHS.includes(d.arch as string) && OPTIMIZERS.includes(d.optimizer as string) && optNum(d.epochs) && optNum(d.lr0) && isAugment(d.augment) && isCloud(d.cloud);
 
 /** Reads the tab's draft for `server`, dropping and clearing any invalid or other-server draft. */
 export function readDraft(server: string, store: () => Storage = () => sessionStorage): Draft | null {
@@ -67,24 +69,17 @@ export function readDraft(server: string, store: () => Storage = () => sessionSt
   try {
     const d: unknown = JSON.parse(raw);
     if (isDraft(d) && d.server === server) return d;
-  } catch { /* invalid JSON dropped below */ }
+  } catch { /* drop invalid JSON */ }
   clearDraft(store);
   return null;
 }
 
-/** Saves `d` to tab storage and returns the serialized JSON so `clearOwnDraft` can guard ownership. */
+/** Saves `d` to tab storage and returns the serialized JSON for ownership checks. */
 export function saveDraft(d: Draft, store: () => Storage = () => sessionStorage): string {
   const raw = JSON.stringify(d);
   tryStore(store, (s) => s.setItem(DRAFT_KEY, raw), undefined);
   return raw;
 }
-
-/** Clears storage only while it still holds `raw`, preventing stale Start callbacks from erasing a newer form. */
-export const clearOwnDraft = (raw: string, store: () => Storage = () => sessionStorage) =>
-  tryStore(store, (s) => { if (s.getItem(DRAFT_KEY) === raw) s.removeItem(DRAFT_KEY); }, undefined);
-
-/** Removes any stored New run draft. */
-export const clearDraft = (store: () => Storage = () => sessionStorage) => tryStore(store, (s) => s.removeItem(DRAFT_KEY), undefined);
 
 /** Resolves the stored draft for the current server and URL query. */
 export function initialDraftState(query: string, server: string, fromId: string | null) {
@@ -113,17 +108,14 @@ export function parseInitialQuery(q: URLSearchParams, own: Draft | null, draft: 
 let activeOwner: symbol | null = null;
 
 /** Persists the New run draft reactively: writes the first ready snapshot immediately, then debounces edits. */
-export function useDraftPersistence(opts: DraftPersistenceOptions) {
+export function useDraftPersistence(opts: { build: () => Draft; ready: () => boolean; delayMs?: number; store?: () => Storage }) {
   const delayMs = opts.delayMs ?? DRAFT_DEBOUNCE_MS, store = opts.store ?? (() => sessionStorage), owner = Symbol('runNewDraft');
   activeOwner = owner;
   let started = false, initialized = false, mine: string | null = null, pending: Draft | null = null, timer: ReturnType<typeof setTimeout> | null = null;
   const clearTimer = () => { if (timer !== null) { clearTimeout(timer); timer = null; } };
   const writeIfOwned = (d: Draft) => {
     if (activeOwner !== owner) return;
-    if (mine !== null) {
-      const cur = tryStore(store, (s) => s.getItem(DRAFT_KEY), null);
-      if (cur !== null && cur !== mine) return;
-    }
+    if (mine !== null) { const cur = tryStore(store, (s) => s.getItem(DRAFT_KEY), null); if (cur !== null && cur !== mine) return; }
     mine = saveDraft(d, store);
   };
   const flush = () => { clearTimer(); if (started || !pending) return; const d = pending; pending = null; writeIfOwned(d); };
@@ -138,8 +130,6 @@ export function useDraftPersistence(opts: DraftPersistenceOptions) {
   onCleanup(flush);
   return { flush, markStarted };
 }
-
-// ---------- run name, device, AMP, dataset, and form validation ----------
 
 /** Sanitizes a typed run name while preserving Unicode letters/marks/digits, `.`, `_`, and `-`. */
 export const runName = (raw: string) => raw.trim().replace(/[^\p{L}\p{M}\p{N}_.-]+/gu, '-').replace(/^-+|-+$/g, '');
@@ -180,8 +170,7 @@ export function missingDevice(device: string, system: SystemInfo | undefined): D
   return !system || !d.startsWith('gpu:') || system.gpus.some((g) => `gpu:${g.ordinal}` === d) ? null : { device, gone: true, detail: '' };
 }
 
-/** Human-readable device mention for errors ("Auto", "GPU 1 (gpu:1)", "CPU"). */
-export const devWord = (d: string) => (d === 'auto' ? 'Auto' : d === 'cpu' ? 'CPU' : `${d.replace(/^gpu:/, 'GPU ')} (${d})`);
+const devWord = (d: string) => (d === 'auto' ? 'Auto' : d === 'cpu' ? 'CPU' : `${d.replace(/^gpu:/, 'GPU ')} (${d})`);
 
 /** Message shown under Device when unavailable or gone. */
 export function deviceMessage(deviceErr: DeviceError | null, system: Resource<SystemInfo>): string | null {
@@ -225,29 +214,19 @@ export function ampBlockOf(caps: Capabilities | undefined, device: string, onClo
 export const noValNote = (d: Pick<Dataset, 'splits'> | undefined): string | null =>
   !d || !(d.splits.train > 0) || d.splits.val > 0 ? null : 'No validation images: each epoch is scored on the training images, so its mAP shows fit to them, not accuracy on new images. Add a val split for a held-out score.';
 
-/** Error message when a dataset has no training images. */
-export function noTrainImages(dataset: Dataset): string | null {
+function datasetError(dataset: ListedDataset | undefined, gone: string | null): string | null {
+  if (!dataset) return gone ?? 'Pick a dataset.';
+  if (dataset.problem === 'missing') return 'Folder missing: put it back, or pick another dataset.';
+  if (dataset.problem === 'unreadable') return "Can't read its folder as a dataset now: pick another dataset.";
   const s = dataset.splits;
   if (s.train > 0) return null;
   const rest = [s.val ? `${num(s.val)} in val` : '', s.test ? `${num(s.test)} in test` : ''].filter(Boolean).join(', ');
   return rest ? `No training images (${rest}).` : 'No images to train on.';
 }
 
-/** Dataset picker validation error. */
-export function datasetError(dataset: ListedDataset | undefined, gone: string | null): string | null {
-  if (!dataset) return gone ?? 'Pick a dataset.';
-  if (dataset.problem === 'missing') return 'Folder missing: put it back, or pick another dataset.';
-  if (dataset.problem === 'unreadable') return "Can't read its folder as a dataset now: pick another dataset.";
-  return noTrainImages(dataset);
-}
-
 export const FIELD: Record<keyof FormErrors, string> = {
   name: 'Run name', epochs: 'Epochs', lr0: 'Learning rate', seed: 'Seed', close: 'Close mosaic', dataset: 'Dataset',
   weights: 'Start from', device: 'Device', amp: 'Mixed precision', runon: 'Run on', offer: 'GPU', swarm: 'GPU swarm', hours: 'Stop after', preempt: 'Spot auto-resume',
-};
-export const JUMP: Record<keyof FormErrors, Jump> = {
-  name: 'name', epochs: 'epochs', lr0: 'lr0', seed: 'seed', close: 'close', dataset: 'data',
-  weights: 'weights', device: 'device', amp: 'amp', runon: 'runon', offer: 'offer', swarm: 'swarm', hours: 'hours', preempt: 'preempt',
 };
 
 /** Accepts only finite integers within `[lo, hi]`. */
@@ -291,7 +270,9 @@ export const errorCount = (errors: FormErrors) => Object.values(errors).filter(B
 /** First error named by its field plus how many additional fields need attention. */
 export function firstError(errors: FormErrors): { text: string; key: Jump; more: number } | null {
   const bad = Object.entries(errors).filter(([, v]) => !!v) as [keyof FormErrors, string][];
-  return bad.length ? { text: `${FIELD[bad[0]![0]]}: ${bad[0]![1]}`, key: JUMP[bad[0]![0]], more: bad.length - 1 } : null;
+  if (!bad.length) return null;
+  const [k, msg] = bad[0]!;
+  return { text: `${FIELD[k]}: ${msg}`, key: (k === 'dataset' ? 'data' : k) as Jump, more: bad.length - 1 };
 }
 
 /** Resolves the active DOM control for a review row or error jump. */

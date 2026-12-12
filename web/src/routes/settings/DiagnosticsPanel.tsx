@@ -1,4 +1,4 @@
-/** Settings › Diagnostics: live server latency, capabilities, Studio environment, and sanitized clipboard export. */
+// Settings › Diagnostics: live server latency, capabilities, Studio environment, and sanitized clipboard export.
 import Check from '$icons/check';
 import Copy from '$icons/copy';
 import RefreshCw from '$icons/refresh-cw';
@@ -18,11 +18,11 @@ import {
 import { Row } from './ConnectionPanel';
 import { isHubConnecting, watchHubReset } from './hubReset';
 
-export interface DiagnosticsPanelProps { system?: SystemInfo; systemError?: unknown; initialPingMs: number | null; initialPingSeq: number; studioVersion: string; }
 interface ManualPing { seq: number; epoch: number; ms: number | null; error: string | null; errorSafe: string | null; system?: SystemInfo; }
 const errorMessage = (e: unknown): string => (e instanceof Error && e.message.trim() ? e.message.trim() : 'Request failed');
 
-export default function DiagnosticsPanel(props: DiagnosticsPanelProps) {
+/** Settings › Diagnostics panel showing live latency, hardware, features, and sanitized copy-report. */
+export default function DiagnosticsPanel(props: { system?: SystemInfo; systemError?: unknown; initialPingMs: number | null; initialPingSeq: number; studioVersion: string }) {
   const pinging = signal(false), copied = signal(false), announcement = signal('');
   const manual = signal<ManualPing | null>(null), lastKnown = signal<{ epoch: number; system: SystemInfo } | null>(null);
   let unmounted = false, pingToken = 0, pingCtrl: AbortController | null = null, copyTimer: ReturnType<typeof setTimeout> | undefined;
@@ -41,26 +41,18 @@ export default function DiagnosticsPanel(props: DiagnosticsPanelProps) {
     return props.systemError !== undefined && cached?.epoch === hub.epoch ? cached.system : (valid ?? (cached?.epoch === hub.epoch ? cached.system : undefined));
   });
   const pingMs = computed(() => (isHubConnecting() ? null : (activeManual.get() ? activeManual.get()!.ms : props.initialPingMs)));
-  const pingError = computed(() => {
+  const pingErr = computed<{ raw: string; safe: string } | null>(() => {
     if (isHubConnecting()) return null;
     const m = activeManual.get();
-    if (m) return m.error;
-    if (props.systemError !== undefined) return errorMessage(props.systemError);
-    return props.system !== undefined && !isSystemInfo(props.system) ? 'Invalid /api/system response' : null;
-  });
-  const pingErrorSafe = computed(() => {
-    if (isHubConnecting()) return null;
-    const m = activeManual.get();
-    if (m) return m.errorSafe;
-    if (props.systemError !== undefined) return safePingError(props.systemError);
-    return props.system !== undefined && !isSystemInfo(props.system) ? 'Invalid response' : null;
+    if (m) return m.error !== null || m.errorSafe !== null ? { raw: m.error ?? '', safe: m.errorSafe ?? '' } : null;
+    if (props.systemError !== undefined) return { raw: errorMessage(props.systemError), safe: safePingError(props.systemError) };
+    return props.system !== undefined && !isSystemInfo(props.system) ? { raw: 'Invalid /api/system response', safe: 'Invalid response' } : null;
   });
 
   const device = computed(() => resolveDeviceLabel(activeSystem.get())), cpuSimd = computed(() => resolveCpuSimd(activeSystem.get()?.cpu_simd));
   const features = computed(() => mergeFeatures(activeSystem.get()?.features, hub.features));
   const origin = typeof location === 'undefined' ? '' : location.origin;
   const endpoint = computed(() => sanitizeServerUrl(prefs.serverUrl, origin)), serverLine = computed(() => serverSummary(hub.mode, hub.version, hub.serverMock, hub.offline));
-  const pingText = computed(() => formatPing(pingMs.get(), pingError.get()));
   const envDesc = computed(() => {
     const t = prefs.activeTheme, theme = prefs.theme === 'system' ? `${t.name} (System → ${prefs.resolvedTheme})` : `${t.name} (${prefs.theme})`;
     return `Theme: ${theme} · Units: ${prefs.units === 'binary' ? 'Binary' : 'Metric'} · Grid: ${densityLabel(gridView.density)}`;
@@ -71,7 +63,7 @@ export default function DiagnosticsPanel(props: DiagnosticsPanelProps) {
     return {
       studioVersion: props.studioVersion, serverVersion: hub.version, mode: hub.mode, offline: hub.offline, serverMock: hub.serverMock,
       serverUrl: prefs.serverUrl, origin, deviceId: d.id, deviceSummary: d.summary, cpuSimd: simd ? { kernel: simd.kernel, extensions: simd.extensions } : null,
-      features: features.peek(), pingMs: pingMs.peek(), pingErrorSafe: pingErrorSafe.peek(), themeMode: prefs.theme, resolvedTheme: prefs.resolvedTheme,
+      features: features.peek(), pingMs: pingMs.peek(), pingErrorSafe: pingErr.peek()?.safe ?? null, themeMode: prefs.theme, resolvedTheme: prefs.resolvedTheme,
       themeName: prefs.activeTheme.name, themeId: prefs.activeTheme.id, units: prefs.units, gridDensity: gridView.density, gridBoxes: gridView.boxes,
       viewport: typeof window !== 'undefined' && window.innerWidth > 0 && window.innerHeight > 0 ? `${window.innerWidth}×${window.innerHeight}` : null,
     };
@@ -116,11 +108,9 @@ export default function DiagnosticsPanel(props: DiagnosticsPanelProps) {
 
   return (
     <Panel title="Diagnostics" id="diagnostics" divided pad="none">
-      <Row
-        name="Server & latency"
-        desc={<span class="diag-sub"><Meta><span class="diag-meta-item"><span class="diag-wrap">{serverLine.get()}</span></span><span class="diag-meta-item"><span class="mono endpoint diag-wrap">{endpoint.get()}</span></span></Meta></span>}
-        control={<div class="ping-ctl"><span class="diag-val num" class:diag-err={!!pingError.get()}>{pingText.get()}</span><Button size="sm" variant="ghost" icon={RefreshCw} loading={pinging.get()} disabled={hub.mode === 'connecting'} onclick={measurePing}>Ping</Button></div>}
-      />
+      <Row name="Server & latency" desc={<span class="diag-sub"><Meta><span class="diag-meta-item"><span class="diag-wrap">{serverLine.get()}</span></span><span class="diag-meta-item"><span class="mono endpoint diag-wrap">{endpoint.get()}</span></span></Meta></span>} control={
+        <div class="ping-ctl"><span class="diag-val num" class:diag-err={!!pingErr.get()?.raw}>{formatPing(pingMs.get(), pingErr.get()?.raw ?? null)}</span><Button size="sm" variant="ghost" icon={RefreshCw} loading={pinging.get()} disabled={hub.mode === 'connecting'} onclick={measurePing}>Ping</Button></div>
+      } />
       <Row fact name="Compute device" desc={<span class="diag-wrap">{device.get().summary}</span>} control={<span class="mono diag-val">{device.get().id}</span>} />
       {cpuSimd.get() ? <Row fact name="CPU int8 SIMD" desc={<span class="diag-wrap">{cpuSimd.get()!.detail}</span>} control={<span class="mono diag-val">{cpuSimd.get()!.kernel}</span>} /> : null}
       <Row fact name="Server features" desc={features.get().length > 0 ? <span class="feat-list"><For each={features.get()} key={(f) => f}>{(f) => <code class="feat">{f()}</code>}</For></span> : 'None reported by this server.'} control={<span class="num diag-val">{features.get().length}</span>} />

@@ -1,4 +1,4 @@
-/** Settings › Connection panel and shared Settings `Row` layout primitive. */
+// Settings › Connection panel and shared Settings `Row` layout primitive.
 import Check from '$icons/check';
 import CircleAlert from '$icons/circle-alert';
 import CircleCheck from '$icons/circle-check';
@@ -16,10 +16,8 @@ import Input from '$lib/ui/Input';
 import Panel from '$lib/ui/Panel';
 import { toast } from '$lib/ui/toast';
 
-export interface RowProps { name: JSX.Element; desc?: JSX.Element; control?: JSX.Element; fact?: boolean; below?: JSX.Element; for?: string; descId?: string; class?: string; }
-
 /** One Settings row: name + description on the left, control or fact on the right, optional full-width `below`. */
-export function Row(props: RowProps) {
+export function Row(props: { name: JSX.Element; desc?: JSX.Element; control?: JSX.Element; fact?: boolean; below?: JSX.Element; for?: string; descId?: string; class?: string }) {
   return (
     <div class={`s-row ${props.class ?? ''}`} class:fact={!!props.fact}>
       <div class="s-text">
@@ -54,6 +52,14 @@ export function addressProblem(address: string): string | null {
   try { const p = new URL(address); return !p.hostname || p.port === '0' || p.username || p.password ? BAD_ADDRESS : null; } catch { return BAD_ADDRESS; }
 }
 
+const renderTest = (t: Test) => (
+  <div class="test" class:ok={t.ok === true} class:unsure={t.ok === null} role="status">
+    {t.ok === null ? <><CircleAlert size={14} strokeWidth={1.75} aria-hidden="true" /><span>Reachable: <span class="mono">folo serve {t.version}</span>, but access could not be confirmed.</span></>
+      : t.ok ? <><Check size={14} strokeWidth={2.25} aria-hidden="true" /><span>Reachable: <span class="mono">folo serve {t.version}</span>{t.mock ? ' (mock mode)' : ''}</span><span class="num faint">{Math.round(t.ms)} ms</span></>
+        : <><span class="x" aria-hidden="true">×</span><span>{t.message}</span></>}
+  </div>
+);
+
 /** Settings › Connection: live/demo mode status, server URL validation/test/save, and technical details. */
 export default function ConnectionPanel() {
   const origin = typeof location === 'undefined' ? '' : location.origin;
@@ -63,8 +69,9 @@ export default function ConnectionPanel() {
   const invalid = computed(() => problem.get() !== null), dirty = computed(() => normalized.get() !== prefs.serverUrl);
 
   let alive = true, tested = 0, saveSeq = 0, testCtrl: AbortController | null = null;
-  onCleanup(() => { alive = false; tested++; saveSeq++; testCtrl?.abort(); testCtrl = null; });
-  effect(() => { void normalized.get(); tested++; testCtrl?.abort(); testCtrl = null; test.set(null); testing.set(false); });
+  const cancelTest = () => { tested++; testCtrl?.abort(); testCtrl = null; };
+  onCleanup(() => { alive = false; saveSeq++; cancelTest(); });
+  effect(() => { void normalized.get(); cancelTest(); test.set(null); testing.set(false); });
 
   async function runTest() {
     if (invalid.peek()) return;
@@ -78,8 +85,7 @@ export default function ConnectionPanel() {
       if (!isHealth(h)) return test.set({ ok: false, message: NOT_FOLO });
       const access = await accessCheck(base, within);
       if (!alive || mine !== tested) return;
-      if (access === null) return test.set({ ok: null, version: h.version });
-      test.set(access === 'in' ? { ok: true, version: h.version, mock: h.mock, ms: performance.now() - t0 } : { ok: false, message: refusedWords(access) });
+      test.set(access === null ? { ok: null, version: h.version } : access === 'in' ? { ok: true, version: h.version, mock: h.mock, ms: performance.now() - t0 } : { ok: false, message: refusedWords(access) });
     } catch (e) {
       if (!alive || mine !== tested || ctrl.signal.aborted) return;
       const timeout = e instanceof DOMException && (e.name === 'TimeoutError' || e.name === 'AbortError');
@@ -99,8 +105,7 @@ export default function ConnectionPanel() {
       if (!alive || seq !== saveSeq) return;
       if (hub.mode === 'live') toast.success('Connected', `folo serve ${hub.version} at ${hub.serverUrl}`);
       else if (forced) toast.info('Saved', 'Demo data stays on while the address has ?mock=1.');
-      else if (hub.refused) toast.error(new Error(`${hub.serverUrl}: ${hub.refused} Studio keeps trying.`), 'Saved, but not connected');
-      else toast.error(new Error(`No answer from ${hub.serverUrl} yet. Studio keeps trying.`), 'Saved, but not connected');
+      else toast.error(new Error(hub.refused ? `${hub.serverUrl}: ${hub.refused} Studio keeps trying.` : `No answer from ${hub.serverUrl} yet. Studio keeps trying.`), 'Saved, but not connected');
     } finally { if (alive && seq === saveSeq) saving.set(false); }
   }
 
@@ -108,45 +113,30 @@ export default function ConnectionPanel() {
 
   return (
     <Panel title="Connection" id="connection" divided pad="none">
-      <Row
-        fact
-        class="status-row"
-        name={
-          <span class="s-title" data-mode={hub.offline ? 'offline' : hub.mode}>
-            {hub.offline ? <WifiOff class="led-glyph off" size={16} strokeWidth={1.75} aria-hidden="true" />
-              : hub.mode === 'mock' ? <FlaskConical class="led-glyph" size={16} strokeWidth={1.75} aria-hidden="true" />
-                : hub.mode === 'live' ? <CircleCheck class="led-glyph ok" size={16} strokeWidth={1.75} aria-hidden="true" />
-                  : <span class="led" aria-hidden="true"></span>}
-            {hub.offline ? (hub.refused ? 'Not connected' : 'Server offline') : hub.mode === 'live' ? <>Connected <span class="mono faint">folo serve {hub.version}</span></> : hub.mode === 'mock' ? 'Using demo data' : 'Connecting…'}
-          </span>
-        }
-        desc={
-          <span class="s-line">
-            {hub.offline ? (hub.refused ? <><span class="mono">{hub.serverUrl}</span>: {hub.refused} Retrying…</> : <>No answer from <span class="mono">{hub.serverUrl}</span>. Retrying…</>)
-              : hub.mode === 'live' ? <span class="mono">{hub.serverUrl}</span> : hub.mode === 'mock' ? 'Sample runs, datasets and models.' : <>Looking for <span class="mono">{hub.serverUrl}</span>.</>}
-          </span>
-        }
-      />
+      <Row fact class="status-row" name={
+        <span class="s-title" data-mode={hub.offline ? 'offline' : hub.mode}>
+          {hub.offline ? <WifiOff class="led-glyph off" size={16} strokeWidth={1.75} aria-hidden="true" />
+            : hub.mode === 'mock' ? <FlaskConical class="led-glyph" size={16} strokeWidth={1.75} aria-hidden="true" />
+              : hub.mode === 'live' ? <CircleCheck class="led-glyph ok" size={16} strokeWidth={1.75} aria-hidden="true" />
+                : <span class="led" aria-hidden="true"></span>}
+          {hub.offline ? (hub.refused ? 'Not connected' : 'Server offline') : hub.mode === 'live' ? <>Connected <span class="mono faint">folo serve {hub.version}</span></> : hub.mode === 'mock' ? 'Using demo data' : 'Connecting…'}
+        </span>
+      } desc={
+        <span class="s-line">
+          {hub.offline ? (hub.refused ? <><span class="mono">{hub.serverUrl}</span>: {hub.refused} Retrying…</> : <>No answer from <span class="mono">{hub.serverUrl}</span>. Retrying…</>)
+            : hub.mode === 'live' ? <span class="mono">{hub.serverUrl}</span> : hub.mode === 'mock' ? 'Sample runs, datasets and models.' : <>Looking for <span class="mono">{hub.serverUrl}</span>.</>}
+        </span>
+      } />
 
-      <Row
-        name="Server URL" for="server-url" desc="Leave blank to use this server." descId="server-url-hint"
-        control={
-          <div class="url-row">
-            <Input id="server-url" bind:value={url} placeholder="Same as this page" spellcheck={false} autocomplete="off" invalid={invalid.get()} aria-describedby={problem.get() ? 'server-url-error' : 'server-url-hint'} class="mono-input" onkeydown={(e: KeyboardEvent) => { if (e.key === 'Enter') void runTest(); }} />
-            <Button icon={PlugZap} loading={testing.get()} disabled={invalid.get()} onclick={runTest}>Test</Button>
-          </div>
-        }
-        below={
-          problem.get() ? <p class="msg error" id="server-url-error" role="alert"><CircleAlert size={14} strokeWidth={1.75} aria-hidden="true" /><span>{problem.get()}</span></p>
-            : test.get() ? (
-              <div class="test" class:ok={test.get()!.ok === true} class:unsure={test.get()!.ok === null} role="status">
-                {test.get()!.ok === null ? <><CircleAlert size={14} strokeWidth={1.75} aria-hidden="true" /><span>Reachable: <span class="mono">folo serve {(test.get() as Extract<Test, { ok: null }>).version}</span>, but access could not be confirmed.</span></>
-                  : test.get()!.ok === true ? <><Check size={14} strokeWidth={2.25} aria-hidden="true" /><span>Reachable: <span class="mono">folo serve {(test.get() as Extract<Test, { ok: true }>).version}</span>{(test.get() as Extract<Test, { ok: true }>).mock ? ' (mock mode)' : ''}</span><span class="num faint">{Math.round((test.get() as Extract<Test, { ok: true }>).ms)} ms</span></>
-                    : <><span class="x" aria-hidden="true">×</span><span>{(test.get() as Extract<Test, { ok: false }>).message}</span></>}
-              </div>
-            ) : undefined
-        }
-      />
+      <Row name="Server URL" for="server-url" desc="Leave blank to use this server." descId="server-url-hint" control={
+        <div class="url-row">
+          <Input id="server-url" bind:value={url} placeholder="Same as this page" spellcheck={false} autocomplete="off" invalid={invalid.get()} aria-describedby={problem.get() ? 'server-url-error' : 'server-url-hint'} class="mono-input" onkeydown={(e: KeyboardEvent) => { if (e.key === 'Enter') void runTest(); }} />
+          <Button icon={PlugZap} loading={testing.get()} disabled={invalid.get()} onclick={runTest}>Test</Button>
+        </div>
+      } below={
+        problem.get() ? <p class="msg error" id="server-url-error" role="alert"><CircleAlert size={14} strokeWidth={1.75} aria-hidden="true" /><span>{problem.get()}</span></p>
+          : test.get() ? renderTest(test.get()!) : undefined
+      } />
 
       <div class="s-row foot">
         <details class="tech">
@@ -188,8 +178,9 @@ css`
   .url-row :global(.input input) { width: 0; }
   .url-row :global(.mono-input input) { font-family: var(--font-mono); font-size: var(--type-sm-size); }
   .url-row :global(.mono-input input::placeholder) { font-family: var(--font-sans); font-size: var(--type-base-size); }
-  .msg.error { display: flex; align-items: center; gap: var(--space-1-5); padding-bottom: var(--space-2); font-size: var(--type-sm-size); color: var(--danger-text); }
-  .test { display: flex; padding-bottom: var(--space-2); align-items: center; gap: var(--space-2); font-size: var(--type-sm-size); color: var(--danger-text); }
+  .msg.error, .test { display: flex; align-items: center; padding-bottom: var(--space-2); font-size: var(--type-sm-size); color: var(--danger-text); }
+  .msg.error { gap: var(--space-1-5); }
+  .test { gap: var(--space-2); }
   .test.ok { color: var(--success-text); }
   .test.unsure { color: var(--text-secondary); }
   .test.ok > span:not(.faint) { color: var(--text-primary); }
