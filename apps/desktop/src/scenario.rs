@@ -308,13 +308,14 @@ pub const ALL: &[&str] = &[
     "run-live+charts-focus", "run-live+log-focus", "run-done", "run-done+bottom", "run-done+sample-focus",
     "run-failed", "run-done+no-history", "new-run", "new-run+amp", "new-run+light", "stop-confirm",
     "stop-confirm+light", "delete-confirm", "delete-confirm+dataset", "models", "model", "model+light",
-    "model+table-focus", "model+matrix-focus", "model+bottom", "playground", "playground+compare", "playground+nms",
+    "model+table-focus", "model+pr-focus", "model+matrix-focus", "model+matrix-focus+many-classes",
+    "model+bottom", "playground", "playground+compare", "playground+nms",
     "playground+empty", "playground+light", "playground+canvas-focus", "settings", "settings+reference",
     "settings+bottom", "settings+bottom+light", "benchmarks", "benchmarks+light", "benchmarks+empty",
     "bench-new", "bench", "bench+light", "bench+score-key", "bench-plan", "bench-design", "bench-design+proposal",
     "bench-loops", "bench-loop-new", "bench-entry", "bench-entry+light", "bench-entry+bottom",
     "bench-compare", "bench-compare+light", "bench-external", "labeling", "labeling+light", "label-job",
-    "label-job+light", "label-job+review", "world", "world+light", "world+empty", "world+frame-error", "overview+cloud", "runs+cloud", "settings+cloud", "settings+cloud+light",
+    "label-job+light", "label-job+review", "label-job+image-error", "world", "world+light", "world+empty", "world+frame-error", "overview+cloud", "runs+cloud", "settings+cloud", "settings+cloud+light",
     "settings+cloud+empty", "settings+cloud+trouble", "settings+cloud+trouble+light", "cloud-connect",
     "cloud-connect+light", "cloud-connect+rejected", "cloud-connect+remote", "cloud-connect+remote+light",
     "cloud-connect+colab", "cloud-connect+colab+light",
@@ -336,13 +337,13 @@ const SCREEN_MODIFIERS: &[(&str, &[&str])] = &[
     ("run-failed", &["no-history"]),
     ("delete-confirm", &["dataset"]),
     ("new-run", &["deleted", "amp"]),
-    ("model", &["bottom", "table-focus", "matrix-focus"]),
+    ("model", &["bottom", "table-focus", "matrix-focus", "many-classes", "pr-focus"]),
     ("playground", &["nms", "canvas-focus", "compare"]),
     ("settings", &["reference", "bottom"]),
     ("bench-design", &["proposal"]),
     ("bench-entry", &["bottom"]),
     ("bench", &["score-key"]),
-    ("label-job", &["review"]),
+    ("label-job", &["review", "image-error"]),
     ("world", &["frame-error"]),
     ("cloud-connect", &["remote", "colab", "rejected"]),
     ("run-cloud", &["syncing", "training", "released", "no-history"]),
@@ -557,7 +558,7 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
             preload_bench(app, &app.route.clone());
         } else if screen == "labeling" || screen == "label-job" {
             preload_label(app, &app.route.clone());
-            if s.has("review")
+            if (s.has("review") || s.has("image-error"))
                 && let Route::LabelJob(id) = &app.route
             {
                 app.label.selected_image = app
@@ -571,7 +572,19 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
                             .find(|im| !im.reviewed && im.status == crate::api::LabelImageStatus::Labeled)
                     })
                     .map(|im| im.id.clone());
+                if s.has("image-error")
+                    && let Some(image) = &app.label.selected_image
+                {
+                    use crate::store::ImgKind;
+                    for kind in [ImgKind::Full, ImgKind::Thumb] {
+                        let key = crate::label::label_img_key(id, image, kind);
+                        app.store.images_px.begin(&key);
+                        app.store.images_px.finish(key, None);
+                    }
+                }
             }
+        } else if screen == "model" && s.has("many-classes") {
+            preload_many_classes(app);
         } else if screen == "world" {
             preload_world(app, s.has("frame-error"));
         }
@@ -694,6 +707,7 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
         ("sample-focus", "smp-2"),
         ("log-focus", "log-scroll"),
         ("table-focus", "pc-row-1"),
+        ("pr-focus", "pr-chart"),
         ("matrix-focus", "cm-grid"),
         ("canvas-focus", "stage-canvas"),
         ("score-key", "bench-score-key"),
@@ -714,6 +728,30 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
         let down = server_down();
         (app.store.health, app.store.system) = (Load::Failed(down.clone()), Load::Failed(down));
     }
+}
+
+// A large vocabulary with an off-diagonal error, a miss and false positives on every page.
+fn preload_many_classes(app: &mut FoloApp) {
+    let Route::Model(id) = &app.route else { return };
+    let (Ok(mut models), Ok(mut ev)) = (app.store.api.models(), app.store.api.model_eval(id)) else { return };
+    let Some(m) = models.iter_mut().find(|m| m.id == *id) else { return };
+    const N: usize = 80;
+    m.classes = (1..=N).map(|i| format!("Part {i:02}")).collect();
+    ev.per_class = ev.per_class.iter().cycle().take(N).cloned().collect();
+    ev.pr = ev.pr.iter().cycle().take(N).cloned().collect();
+    ev.confusion = vec![vec![0; N + 1]; N + 1];
+    for i in 0..N {
+        ev.per_class[i].class = i as u32;
+        ev.pr[i].class = i as u32;
+        ev.confusion[i][i] = 60 + (i % 15) as u32;
+        ev.confusion[i][(i + 2) % N] = 2 + (i % 7) as u32;
+        ev.confusion[i][N] = 5 + (i % 11) as u32;
+        ev.confusion[N][i] = 1 + (i % 5) as u32;
+    }
+    app.store.models = Load::Ready(models);
+    app.store.evals.insert(id.clone(), Load::Ready(ev));
+    app.cm_anchor = (72, 74);
+    app.cm_cell = Some(app.cm_anchor);
 }
 
 fn preload_system(app: &mut FoloApp) {
@@ -852,7 +890,7 @@ fn preload_world(app: &mut FoloApp, fail_last_frame: bool) {
             }
             let (displayed, url) = if let Some(last) = previous {
                 app.world.session_error =
-                    Some(ApiError::new("bad_response", "Could not decode world session frame image"));
+                    Some(ApiError::new("bad_response", "Couldn’t display the current frame."));
                 last
             } else {
                 (sess.step, sess.frame.url.clone())

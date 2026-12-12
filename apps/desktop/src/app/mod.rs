@@ -285,6 +285,8 @@ pub struct FoloApp {
     pub runs_sort: Option<(&'static str, bool)>,
     pub confusion_norm: bool,
     pub cm_cell: Option<(usize, usize)>,
+    /// Actual and predicted class to keep in view when paging or resizing the confusion matrix.
+    pub cm_anchor: (usize, usize),
 
     // Playground
     pub play_model: Option<String>,
@@ -567,6 +569,7 @@ impl FoloApp {
             runs_sort: Some(("created", true)),
             confusion_norm: true,
             cm_cell: None,
+            cm_anchor: (0, 0),
             play_model: None,
             play_model_run: None,
             play_model_gone: None,

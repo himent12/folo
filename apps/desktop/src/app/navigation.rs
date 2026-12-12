@@ -208,6 +208,7 @@ impl FoloApp {
         };
         if matches!(route, Route::Model(_)) {
             self.cm_cell = None;
+            self.cm_anchor = (0, 0);
         }
         if route == self.route {
             return;

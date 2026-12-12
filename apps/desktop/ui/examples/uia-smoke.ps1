@@ -141,6 +141,26 @@ $check = {
         Wait-DemoState { $pattern.Current.ToggleState -ne $before } "Toggle failed"
         Stop-Folo $process
 
+        $info.Arguments = "--scenario model+pr-focus --width 1280 --height 900"
+        $process = [System.Diagnostics.Process]::Start($info)
+        $hwnd = Wait-FoloWindow $process
+        if ($hwnd -eq [IntPtr]::Zero) { throw "No chart window" }
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+        if ($root.Current.ProcessId -ne $process.Id) { throw "Unexpected chart window" }
+        $pr = Find-DemoControl "Precision and recall"
+        $pr.SetFocus()
+        $cursor = Get-DemoValue $pr
+        Wait-DemoState { $pr.Current.HasKeyboardFocus } "No keyboard focus on the precision and recall chart"
+        [FoloDrive]::Key($hwnd, 0x24, 0)
+        Wait-DemoState { $cursor.Current.Value -match '^Recall 0\.00\. All classes precision \d\.\d{3}\.' } "Missing precision reading"
+        [FoloDrive]::Key($hwnd, 0x27, 0)
+        Wait-DemoState { $cursor.Current.Value -match '^Recall 0\.01\.' } "Precision reading did not follow navigation"
+        $curve = Find-DemoControl "Class curve 1"
+        if ((Get-DemoValue $curve).Current.Value -notmatch '^AP50 .+, AP50 to 95 .+, precision .+, recall .+\. Not pinned\.$') { throw "Missing class metrics" }
+        (Get-DemoInvoke $curve).Invoke()
+        Wait-DemoState { (Find-DemoControl "Class curve 1").Current.ItemStatus -match '\. Pinned\.$' } "Class curve did not pin"
+        Stop-Folo $process
+
         $info.Arguments = "--scenario model+matrix-focus --width 1280 --height 900"
         $process = [System.Diagnostics.Process]::Start($info)
         $hwnd = Wait-FoloWindow $process
@@ -159,12 +179,19 @@ $check = {
         Wait-DemoState { $cell.Current.Value -match '^Actual class 1, predicted class 2\.' } "Matrix readout did not follow navigation"
         Stop-Folo $process
 
-        $info.Arguments = "--scenario label-job+review --width 1280 --height 900"
+        $info.Arguments = "--scenario label-job+image-error --width 1280 --height 900"
         $process = [System.Diagnostics.Process]::Start($info)
         $hwnd = Wait-FoloWindow $process
         if ($hwnd -eq [IntPtr]::Zero) { throw "No labeling window" }
         $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
         if ($root.Current.ProcessId -ne $process.Id) { throw "Unexpected labeling window" }
+        $retry = Find-DemoControl "Retry image"
+        if ((Find-DemoControl "Add box").Current.IsEnabled -or (Find-DemoControl "Approve & next").Current.IsEnabled) {
+            throw "Unavailable image allowed editing or approval"
+        }
+        [FoloDrive]::Key($hwnd, 0x41, 0)
+        (Get-DemoInvoke $retry).Invoke()
+        Wait-DemoState { (Find-DemoControl "Add box").Current.IsEnabled -and (Find-DemoControl "Approve & next").Current.IsEnabled } "Retry did not restore image controls"
         # The first frame can still be attaching the image and its review controls.
         Wait-DemoState {
             try {
@@ -183,7 +210,7 @@ $check = {
         Wait-DemoState { (Find-DemoControl "Annotation 1").Current.ItemStatus -match "^Class $nextClass," } "Reclassification failed"
         try { $selected.Invoke(); throw "Stale annotation action accepted" }
         catch [System.Windows.Automation.ElementNotAvailableException] {}
-        "PASS Windows UI Automation navigation, focus, bounds, private edits, dropdowns, choices, range, chart, matrix navigation, annotation editing, stale and disabled actions, toggle"
+        "PASS Windows UI Automation navigation, focus, bounds, private edits, dropdowns, choices, range, chart, class curves, matrix navigation, image retry, annotation editing, stale and disabled actions, toggle"
     } catch {
         "FAIL $_ at $($_.InvocationInfo.ScriptLineNumber) ($($_.Exception.GetBaseException().GetType().Name))"
         throw
@@ -195,11 +222,22 @@ $check = {
         }
     }
 }
+
+# Dot-sourcing loads the client for the isolated process without starting another sandbox.
+if ($MyInvocation.InvocationName -eq ".") { return }
 $tmp = if ($env:FOLO_TEST_TMP) { $env:FOLO_TEST_TMP } else { [IO.Path]::GetTempPath() }
 $log = Join-Path $tmp ("folo-uia-" + [guid]::NewGuid() + ".log")
 try {
+    # Pass only the entry point. Encoding the whole client exceeds the Windows command-line limit.
+    $run = {
+        . $env:FOLO_UIA_CLIENT -Exe $env:FOLO_UIA_BINARY
+        & $check
+    }
     # Isolated desktops can spend two seconds per UIA action waiting for input idle.
-    & .\tools\sandbox-run.ps1 -Command $check.ToString() -TimeoutS 110 -Log $log -Env @{ FOLO_UIA_BINARY = $binary }
+    & .\tools\sandbox-run.ps1 -Command $run.ToString() -TimeoutS 150 -Log $log -Env @{
+        FOLO_UIA_BINARY = $binary
+        FOLO_UIA_CLIENT = $PSCommandPath
+    }
 } finally {
     if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log }
 }

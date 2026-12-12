@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, Div, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Window, div, px,
+    AccessibleRole, AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use super::{
@@ -57,6 +58,26 @@ pub(super) fn operating_dots(m: &Model, ev: &ModelEval, lit: &[u32]) -> Vec<(f32
         .filter(|c| lit.contains(&c.class))
         .map(|c| (c.recall, c.precision, Some(c.class)));
     whole.into_iter().chain(classes).collect()
+}
+
+// Describe the same values as the plotted legend without publishing private class names.
+fn pr_readout(
+    recall: Option<f32>,
+    mean: &crate::charts::Points,
+    curves: &[(u32, crate::charts::Points)],
+    lit: &[u32],
+) -> String {
+    let Some(r) = recall else { return "Use the arrow keys to inspect precision at a recall value.".into() };
+    let value = |p: &crate::charts::Points| {
+        crate::charts::value_near(p, r, 1.).map_or("unavailable".to_string(), |x| format!("{x:.3}"))
+    };
+    let mut out = format!("Recall {r:.2}. All classes precision {}.", value(mean));
+    for &id in lit {
+        if let Some((_, points)) = curves.iter().find(|(c, _)| *c == id) {
+            out.push_str(&format!(" Class {} precision {}.", u64::from(id) + 1, value(points)));
+        }
+    }
+    out
 }
 
 impl FoloApp {
@@ -171,7 +192,14 @@ impl FoloApp {
             0.01,
             1.0,
             crate::controls::Cursor::Pr,
-            div().pl(px(12.)).py(px(8.)).child(line_chart(&t, chart)),
+            div().pl(px(12.)).pr(px(8.)).py(px(8.)).child(line_chart(&t, chart))
+                .when(window.accessibility_requested(), |d| d.accessible(
+                    "Precision and recall",
+                    AccessibleRole::Chart {
+                        value: pr_readout(hover, &mean, &curves, &lit).into(),
+                        help: "Left and Right change recall. Hold Shift for larger steps. Escape clears the reading.",
+                    },
+                )),
             window,
             cx,
         ));
@@ -364,6 +392,16 @@ mod tests {
             precision: precision.to_vec(),
             ap50: 0.,
         }
+    }
+
+    #[test]
+    fn accessible_pr_values_include_only_the_mean_and_lit_classes() {
+        let mean = Arc::new(vec![(0., 1.), (0.5, 0.67)]);
+        let curves = [(0, mean.clone()), (3, Arc::new(vec![(0.5, 0.25)]))];
+        assert_eq!(
+            pr_readout(Some(0.5), &mean, &curves, &[3]),
+            "Recall 0.50. All classes precision 0.670. Class 4 precision 0.250."
+        );
     }
 
     #[test]

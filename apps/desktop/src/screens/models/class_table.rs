@@ -112,6 +112,20 @@ impl FoloApp {
                 let el = row_rule(&t, 8.)
                     .px(px(12.))
                     .id(SharedString::from(key.clone()))
+                    .when(window.accessibility_requested(), |d| {
+                        let state = if pinned { "Pinned" } else { "Not pinned" };
+                        let value = format!(
+                            "AP50 {:.3}, AP50 to 95 {:.3}, precision {:.3}, recall {:.3}. {state}.",
+                            c.map50, c.map50_95, c.precision, c.recall,
+                        );
+                        d.accessible(
+                            "Class curve",
+                            folo_ui::AccessibleRole::IndexedButton {
+                                number: class as usize + 1,
+                                value: value.into(),
+                            },
+                        )
+                    })
                     .h(px(ROW))
                     .flex_none()
                     .cursor_pointer()
