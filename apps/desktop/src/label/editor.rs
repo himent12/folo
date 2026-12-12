@@ -344,7 +344,8 @@ pub struct LabelEditor {
 }
 
 impl LabelEditor {
-    pub(super) fn clear_drag(&mut self) {
+    /// Cancel transient gestures while keeping the draft and its undo history.
+    pub(crate) fn clear_drag(&mut self) {
         self.end_nudge();
         (self.drawing, self.transforming, self.hover_handle, self.hover_move) = (None, None, None, false);
     }

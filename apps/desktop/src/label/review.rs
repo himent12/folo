@@ -112,7 +112,7 @@ impl FoloApp {
         image_id: &str,
         cx: &mut Context<Self>,
     ) -> Option<LabelImage> {
-        if self.label.mutating {
+        if self.label.mutating || !self.label_pixels_ready(job_id, image_id) {
             return None;
         }
         let im = self.ensure_label_editor_synced(job_id, image_id)?;
@@ -159,8 +159,8 @@ impl FoloApp {
         let ed = &self.label.editor;
         if !ed.is_for(job_id, &im.id) || self.label.selected_image.as_deref() != Some(&im.id) {
             Some("Select an image first")
-        } else if im.status == LabelImageStatus::Labeling {
-            Some("Agent is labeling this image")
+        } else if let Some(reason) = self.label_frame_lock(job_id, im) {
+            Some(reason)
         } else if self.label.mutating {
             Some("Saving…")
         } else if ed.changed_elsewhere {
@@ -176,6 +176,17 @@ impl FoloApp {
             || self.label.new_job.is_some()
         {
             Some("Finish or cancel the open form first")
+        } else {
+            None
+        }
+    }
+
+    /// A box edit or an approval requires a visible frame that the agent is not modifying.
+    pub(crate) fn label_frame_lock(&self, job_id: &str, im: &LabelImage) -> Option<&'static str> {
+        if im.status == LabelImageStatus::Labeling {
+            Some("Agent is labeling this image")
+        } else if !self.label_pixels_ready(job_id, &im.id) {
+            Some("Load the image to edit or review it")
         } else {
             None
         }
@@ -684,7 +695,7 @@ impl FoloApp {
         } else {
             self.label.editor.transforming.as_ref().is_some_and(|t| t.moved)
         };
-        if self.label.mutating || locked {
+        if self.label.mutating || locked || !self.label_pixels_ready(&job_id, &image_id) {
             cancel(&mut self.label.editor);
             if locked && was_moved {
                 self.label.review_error =

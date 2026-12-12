@@ -134,6 +134,7 @@ export default function Editor(props: EditorProps) {
   });
 
   const readyImage = signal<string | null>(null);
+  function focusCanvas() { body.peek()?.querySelector<HTMLElement>('.canvas-box')?.focus({ preventScroll: true }); }
   function imageReady(id: string, ready: boolean) {
     if (props.imageId !== id) return;
     readyImage.set(ready ? id : null);
@@ -217,7 +218,7 @@ export default function Editor(props: EditorProps) {
     if (touchInput.current) drawing.set(true);
     selected.set(draft.peek().length - 1);
     // Return Enter to the editor after insertion, including keyboard activation of Add box.
-    body.peek()?.querySelector<HTMLElement>('.canvas-box')?.focus({ preventScroll: true });
+    focusCanvas();
   }
   function duplicateSelectedBox() {
     const b = picked.peek(), cur = img.peek();
@@ -363,7 +364,7 @@ export default function Editor(props: EditorProps) {
     const inEditor = dropped || (!!dialog?.open && e.target instanceof Node && dialog.contains(e.target));
     const lower = e.key.toLowerCase();
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && lower === 's' && inEditor && !e.defaultPrevented) {
-      e.preventDefault(); if (savable.peek() && !locked.peek()) void save(); return;
+      e.preventDefault(); if (!e.repeat && savable.peek() && !locked.peek()) void save(); return;
     }
     if ((e.ctrlKey || e.metaKey) && !e.altKey && (lower === 'z' || (lower === 'y' && !e.shiftKey)) && inEditor && !isTyping(e) && !e.defaultPrevented) {
       e.preventDefault(); undo(lower === 'y' || e.shiftKey); return;
@@ -390,6 +391,16 @@ export default function Editor(props: EditorProps) {
     else return;
     e.preventDefault();
   }
+  // Enter also activates a focused button. Stop repeats before the browser can click
+  // a newly enabled approval button, even if Retry or navigation moved focus.
+  onWindow('keydown', (e) => {
+    if (!e.repeat || e.key !== 'Enter' || !open.peek() || isTyping(e)) return;
+    const dialog = body.peek()?.closest('dialog');
+    if (dialog?.open && (e.target === document.body || (e.target instanceof Node && dialog.contains(e.target)))) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, { capture: true });
   onWindow('keydown', onkeydown);
   onWindow('keyup', (e) => e.key in ARROWS && history.seal());
 
@@ -486,7 +497,7 @@ export default function Editor(props: EditorProps) {
                   : touch.current ? null : <p class="tip">Drag to draw, move or resize a box. Arrows move the selected box, Alt+arrows resize it.</p>}
               </div>
               <div class="canvas-box" role="group" aria-label="Edit boxes" tabindex={-1} style={{ '--image-ratio': `${img.get()!.width} / ${img.get()!.height}` }}>
-                <EditCanvas onready={imageReady} touchEdit={touchInput.current ? drawing.get() : undefined} jobId={props.job.id} img={img.get()!} classes={props.job.classes} boxes={draft.get()} bind:selected={selected} hovered={hovered.get()} cls={drawClass.get()} disabled={isLocked()} onchange={edit} />
+                <EditCanvas onready={imageReady} onretryfocus={focusCanvas} touchEdit={touchInput.current ? drawing.get() : undefined} jobId={props.job.id} img={img.get()!} classes={props.job.classes} boxes={draft.get()} bind:selected={selected} hovered={hovered.get()} cls={drawClass.get()} disabled={isLocked()} onchange={edit} />
               </div>
               {touchInput.current && !isLocked() ? (
                 <div class="touch-edit">
@@ -572,7 +583,7 @@ export default function Editor(props: EditorProps) {
                 <Gate reason={askWhy.get()}>
                   {(why) => <Button icon={Sparkles} loading={asking.get()} disabled={!!why()} aria-describedby={why()} onclick={ask}>Ask {props.choice.agent?.name ?? 'the agent'}</Button>}
                 </Gate>
-                {askWhy.get() ? <p class="why" data-gate-why>{askWhy.get()}</p> : null}
+                {askWhy.get() && askWhy.get() !== locked.get() ? <p class="why" data-gate-why>{askWhy.get()}</p> : null}
               </section>
 
               <section class="foot">
@@ -614,6 +625,8 @@ css`
   .ed { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: var(--space-4); }
   .stage { display: grid; grid-template-columns: minmax(0, 1fr); align-self: start; align-content: start; gap: var(--space-2); min-width: 0; }
   .canvas-box { height: min(576px, calc(100dvh - 324px)); min-height: 240px; }
+  .canvas-box:focus-visible { outline: var(--size-focus-ring) solid var(--focus); outline-offset: var(--size-focus-offset); border-radius: var(--radius-md); }
+  @media (min-width: 768px) { .stage { padding-bottom: var(--space-2); } }
   .touch-edit { display: flex; align-items: center; gap: var(--space-3); }
   .touch-edit :global(.btn) { min-width: 64px; min-height: 44px; }
   .draw-tip { font-size: var(--type-sm-size); color: var(--text-secondary); }

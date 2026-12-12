@@ -22,6 +22,7 @@ pub use editor::{
     EditTool, LabelEditor, PendingImageSwitch, PendingRouteNav, TransformKind, handle_points,
     hit_resize_handle,
 };
+pub(crate) use sync::label_img_key;
 #[cfg(test)]
 pub(crate) use sync::merge_log_lines;
 #[cfg(test)]

@@ -315,7 +315,8 @@ impl FoloApp {
             Some(pos) => format!("{} of {}", int(pos as u64 + 1), int(shown.len() as u64)).into(),
             None => "Outside filter".into(),
         };
-        let (locked, busy) = (active.status == LabelImageStatus::Labeling, self.label.mutating);
+        let lock = self.label_frame_lock(&jid, &active);
+        let (locked, busy) = (lock.is_some(), self.label.mutating);
         let reviewed = active.reviewed && active.status == LabelImageStatus::Labeled;
         let advance_off = self.label_edit_blocked(&jid, &active);
         let unreview_off =
@@ -364,16 +365,8 @@ impl FoloApp {
         } else {
             "Approve & next"
         };
-        let locked_why = |other: &'static str| if locked { "Agent is labeling this image" } else { other };
-        let locked_busy_why = |other: &'static str| {
-            if locked {
-                "Agent is labeling this image"
-            } else if busy {
-                "Saving…"
-            } else {
-                other
-            }
-        };
+        let locked_why = |other: &'static str| lock.unwrap_or(other);
+        let locked_busy_why = |other: &'static str| lock.unwrap_or(if busy { "Saving…" } else { other });
         let iid: SharedString = active.id.clone().into();
         let review_header = {
             let compact = review_w < 1024.;
@@ -546,7 +539,7 @@ impl FoloApp {
                     "Delete box",
                     Btn::Secondary,
                     (!compact).then_some("icons/trash-2.svg"),
-                    "Select a box on the image or list to delete it",
+                    locked_busy_why("Select a box on the image or list to delete it"),
                 ),
             };
             let (st_label, st_tone) = super::filmstrip::review_status(&active);
@@ -606,12 +599,12 @@ impl FoloApp {
             &active,
             changed_elsewhere,
             has_pending_switch,
-            locked,
+            lock,
             busy,
             window,
             cx,
         );
-        let stage = self.label_stage(t, job, &active, &draft_boxes, &draft_rev, sel_box, cx);
+        let stage = self.label_stage(t, job, &active, &draft_boxes, &draft_rev, sel_box, window, cx);
         let box_rail = self.label_box_list(
             t,
             job,

@@ -500,6 +500,10 @@ impl FoloApp {
             && self.label.add_folder.is_none()
             && self.label.export_ds.is_none()
         {
+            if ev.is_held && matches!(key, "a" | "A") && !(m.control || m.alt || m.platform) {
+                cx.stop_propagation();
+                return;
+            }
             let handled = if m.control && !m.alt && !m.platform {
                 self.handle_label_review_shortcut(&job_id, key, m.shift, cx)
             } else if !(m.control || m.alt || m.platform) {

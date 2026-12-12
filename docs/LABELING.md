@@ -38,6 +38,8 @@ images you may not share with them.
    shows progress, the tokens the agent reported, and the log. Stop ends the run at once and keeps what is done.
 4. **Review.** If the picture fails to load, use **Retry** on the image. Studio keeps your draft and
    pauses editing, saving and approval until you can see the image. You can still move to another image.
+   Use `Enter` on **Retry** to return to the editor. Release the key and press it again to save or
+   approve the visible image. Holding it down never approves a sequence of images.
    On a touch screen, tap a box to select it or swipe to scroll. Choose **Draw** to draw, move
    or resize by dragging, then **Done** to scroll again. **Add box** starts a box in the centre of the image.
    Drag from the centre of a small box to move it, or from a handle to resize it. The header counts unsaved
@@ -75,6 +77,10 @@ review, a clock means the agent is labeling it, a dot means pending, and a cross
 Choose **Add box** to place a box in the centre and focus the canvas. While the canvas has focus, press
 `N` to add another box, `[` or `]` to select a box, the arrow keys to move it and `Ctrl` + arrows to resize it.
 Hold `Shift` to work in ten-pixel steps. Holding down an arrow key counts as one edit for undo.
+
+While the image and its preview are unavailable, Desktop keeps your draft and pauses edits and approval.
+Choose **Retry image** to reload the same frame or **Skip** to move on. Each approval needs a new key press
+or click.
 
 **Approve & next** marks an image reviewed. On an already reviewed image, **Next** advances without saving
 again. To undo approval without changing the boxes or their source, choose **Mark not reviewed**. Save or

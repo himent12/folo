@@ -58,19 +58,49 @@ describe('Editor external-change conflicts (#318/#334), keyboard saves, and stal
     expect(review).not.toHaveBeenCalled();
     expect(save).not.toHaveBeenCalled();
     expect(boxCount()).toBe(count);
-    click(inEditor('Retry'));
+    const retry = inEditor('Retry')!;
+    retry.focus();
+    click(retry);
     expect(inEditor('Add box')?.disabled).toBe(true);
     await loadEditorImage();
+    expect(document.activeElement).toBe(q('.canvas-box', editor()!));
+    expect(pressKey('Enter', { repeat: true }, document.activeElement!).defaultPrevented).toBe(true);
+    expect(review).not.toHaveBeenCalled();
     addBox();
     expect(boxCount()).toBe(count + 1);
     fail();
     expect(inEditor('Save')?.disabled).toBe(true);
     pressKey('Delete'); pressKey('z', { ctrlKey: true }); pressKey('Enter');
     expect(save).not.toHaveBeenCalled();
-    click(inEditor('Retry')); await loadEditorImage();
+    inEditor('Retry')!.focus();
+    click(inEditor('Retry'));
+    byAria('Next image').focus();
+    await loadEditorImage();
+    expect(document.activeElement).toBe(byAria('Next image'));
+    expect(pressKey('Enter', { repeat: true }, document.body).defaultPrevented).toBe(true);
+    expect(save).not.toHaveBeenCalled();
     expect(boxCount()).toBe(count + 1);
     expect(inEditor('Save')?.disabled).toBe(false);
     expect(footer()).toMatch(/Unsaved changes/);
+  });
+
+  it('requires a fresh Enter after approval even when the next image is already decoded', async () => {
+    const review = vi.spyOn(hub.api, 'reviewLabelImage'), save = vi.spyOn(hub.api, 'updateLabelImage');
+    await openEditor(env, '23', 'lb_51d0');
+    const canvas = () => q('.canvas-box', editor()!);
+    expect(pressKey('Enter', {}, canvas()).defaultPrevented).toBe(true);
+    await vi.waitFor(() => expect(router.route.query.get('image')).toBe('24'));
+    await loadEditorImage();
+    expect(pressKey('Enter', { repeat: true }, canvas()).defaultPrevented).toBe(true);
+    expect(pressKey('Enter', { repeat: true }, inEditor('Looks right')!).defaultPrevented).toBe(true);
+    addBox();
+    expect(pressKey('Enter', { repeat: true }, canvas()).defaultPrevented).toBe(true);
+    expect(review).toHaveBeenCalledTimes(1);
+    expect(save).not.toHaveBeenCalled();
+    expect(router.route.query.get('image')).toBe('24');
+    expect(pressKey('Enter', {}, canvas()).defaultPrevented).toBe(true);
+    await vi.waitFor(() => expect(router.route.query.get('image')).toBe('25'));
+    expect(save).toHaveBeenCalledTimes(1);
   });
 
   async function clearedUntold() {

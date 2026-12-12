@@ -183,6 +183,7 @@ export interface EditCanvasProps {
   /** Touch can scroll and tap to select until the user explicitly enables drawing. */
   touchEdit?: boolean;
   onready?: (id: string, ready: boolean) => void;
+  onretryfocus?: () => void;
   onchange: (boxes: Box[]) => void;
 }
 
@@ -298,7 +299,7 @@ export default function EditCanvas(props: EditCanvasProps) {
       onpointercancel={onpointerabort} onlostpointercapture={onpointerabort}
     >
       <DatasetImage
-        onready={props.onready} jobId={jobId.get()} imageId={imageId.get()} width={props.img.width} height={props.img.height}
+        onready={props.onready} onretryfocus={props.onretryfocus} jobId={jobId.get()} imageId={imageId.get()} width={props.img.width} height={props.img.height}
         boxes={view.get()} classes={props.classes} scores={false}
         active={props.hovered} selected={active.get()} alt={props.img.file}
       />

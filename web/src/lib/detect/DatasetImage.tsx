@@ -8,13 +8,15 @@ import DetectionView, { type DetectionViewProps, type ViewBox } from './Detectio
 export interface DatasetImageProps extends Omit<DetectionViewProps, 'src' | 'trails' | 'truthOnly' | 'keepPrevious' | 'onload'> {
   /** Changes after decode and whenever this image is replaced, retried or fails. */
   onready?: (id: string, ready: boolean) => void;
+  /** Move keyboard focus before the standalone retry button is removed. */
+  onretryfocus?: () => void;
   datasetId?: string; jobId?: string; imageId: string; rev?: number; thumb?: number;
 }
 
 const NO_BOXES: ViewBox[] = [];
 
 export default function DatasetImage(props: DatasetImageProps) {
-  const [, rest] = splitProps(props, ['datasetId', 'jobId', 'imageId', 'rev', 'thumb', 'boxes', 'truth', 'onready']);
+  const [, rest] = splitProps(props, ['datasetId', 'jobId', 'imageId', 'rev', 'thumb', 'boxes', 'truth', 'onready', 'onretryfocus']);
   const src = signal<string | null>(null), phase = signal<'loading' | 'ready' | 'error'>('loading'), attempt = signal(0), el = signal<HTMLElement>();
   const host = computed(() => el.get()?.parentElement?.closest<HTMLElement>('button, a[href]') ?? null);
   const nested = computed(() => !!host.get());
@@ -63,7 +65,12 @@ export default function DatasetImage(props: DatasetImageProps) {
     failed();
   }
 
-  function retry(e: Event) { e.stopPropagation(); e.preventDefault(); rechecked = false; attempt.set((a) => a + 1); }
+  function retry(e: Event) {
+    e.stopPropagation(); e.preventDefault();
+    if (!nested.peek() && e.currentTarget === document.activeElement) props.onretryfocus?.();
+    rechecked = false;
+    attempt.set((a) => a + 1);
+  }
 
   return (
     <div class="dsimg" ref={el} aria-busy={phase.get() === 'loading'}>

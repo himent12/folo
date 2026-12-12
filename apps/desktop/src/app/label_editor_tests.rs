@@ -121,6 +121,45 @@ fn canvas_box_keys_are_scoped_and_group_auto_repeat() {
 }
 
 #[test]
+fn unavailable_pixels_block_approval_and_edits_until_retry_for_this_frame() {
+    use crate::store::ImgKind;
+    let (_, mut h) = open_job(960., 620., Mode::Dark);
+    let im = pick_labeled(&mut h);
+    h.activate_settle("label-unreview");
+    let block = |h: &mut AppHarness| {
+        h.notify_settle(|t, _| {
+            t.store.images_px.clear();
+            for kind in [ImgKind::Full, ImgKind::Thumb] {
+                let key = crate::label::label_img_key(JOB, &im.id, kind);
+                t.store.images_px.begin(&key);
+                t.store.images_px.finish(key, None);
+            }
+        });
+        assert!(h.is_mounted("label-retry-image"));
+        assert!(h.is_mounted("label-approve-disabled"));
+        assert!(h.is_mounted("label-add-box-disabled"));
+    };
+    let seq = h.read(|t| t.label.mutating_seq);
+    block(&mut h);
+    h.press_settle("a");
+    h.drive_settle(|t, _, cx| t.approve_label_image(JOB, &im.id, cx));
+    h.check(|t| t.label.mutating_seq == seq && !t.label_img(JOB, &im.id).reviewed);
+    h.activate_settle("label-retry-image");
+    h.check(|t| t.label_pixels_ready(JOB, &im.id));
+    h.activate_settle("label-add-box");
+    let draft = h.read(|t| t.label.editor.draft.clone());
+    assert_eq!(draft.len(), im.boxes.len() + 1);
+    block(&mut h);
+    h.press_all(&["n", "ctrl-z", "delete", "ctrl-d", "ctrl-s", "a"]);
+    h.drive_settle(|t, _, cx| t.save_label_edits(JOB, &im.id, true, cx));
+    h.check(|t| t.label.mutating_seq == seq && t.label.editor.draft == draft);
+    h.activate_settle("label-retry-image");
+    h.check(|t| t.label.editor.is_dirty() && t.label.editor.draft == draft);
+    h.press_settle("a");
+    h.check(|t| t.label_img(JOB, &im.id).reviewed && t.label_img(JOB, &im.id).boxes == draft);
+}
+
+#[test]
 fn keyboard_edit_guards_and_review_status_preserve_the_original_boxes() {
     let (_, mut h) = open_job(1200., 800., Mode::Light);
     let im = pick_labeled(&mut h);
