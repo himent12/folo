@@ -104,40 +104,38 @@ impl Error {
 mod tests {
     use super::*;
 
-    fn wgpu_err(msg: String) -> Error {
-        Error::Core(folo_core::Error::Backend { backend: "wgpu", msg })
+    fn wgpu_err(msg: &str) -> Error {
+        Error::Core(folo_core::Error::Backend { backend: "wgpu", msg: msg.into() })
     }
 
     #[test]
     fn gpu_out_of_memory_and_device_limit_codes() {
-        let report =
+        let rep =
             format!("Out of Memory\nValidation Error\n\nCaused by:\n{}", "  In a buffer\n".repeat(3000));
-        let e = wgpu_err(report);
-        assert!(e.is_gpu_out_of_memory());
-        assert_eq!(e.code(), "gpu_out_of_memory");
-        let s = e.summary();
-        assert!(s.starts_with("the GPU ran out of memory (wgpu backend: Out of Memory)"), "{s}");
-        assert!(s.chars().count() <= folo_api::codes::MAX_MESSAGE_CHARS + 1);
+        let oom = wgpu_err(&rep);
+        let s = oom.summary();
+        let cap = folo_api::codes::MAX_MESSAGE_CHARS + 1;
+        assert!(oom.is_gpu_out_of_memory() && oom.code() == "gpu_out_of_memory");
+        assert!(
+            s.starts_with("the GPU ran out of memory (wgpu backend: Out of Memory)")
+                && s.chars().count() <= cap
+        );
 
         let long = Error::Failed("x".repeat(40_000));
-        assert_eq!(long.code(), "training_failed");
-        assert_eq!(long.summary().chars().count(), folo_api::codes::MAX_MESSAGE_CHARS + 1);
+        assert_eq!((long.code(), long.summary().chars().count()), ("training_failed", cap));
         assert!(!Error::Config("out of memory? no".into()).is_gpu_out_of_memory());
 
-        let msg =
+        let buf =
             "device limit exceeded: buffer of 10066329600 bytes exceeds the device limit (2147483644 bytes)";
-        let e = wgpu_err(msg.into());
-        assert_eq!(e.code(), "gpu_out_of_memory");
-        assert_eq!(e.summary(), format!("the GPU ran out of memory (wgpu backend: {msg})"));
-
-        let dispatch = "device limit exceeded: dispatch [70000, 1, 1] exceeds 65535 workgroups per dimension";
-        assert_eq!(wgpu_err(dispatch.into()).code(), "internal");
+        let disp = "device limit exceeded: dispatch [70000, 1, 1] exceeds 65535 workgroups per dimension";
+        let e = wgpu_err(buf);
+        assert_eq!(e.summary(), format!("the GPU ran out of memory (wgpu backend: {buf})"));
         let wrapped =
-            Error::Nn(folo_nn::Error::Core(folo_core::Error::Backend { backend: "wgpu", msg: msg.into() }));
-        assert_eq!(wrapped.code(), "gpu_out_of_memory");
+            Error::Nn(folo_nn::Error::Core(folo_core::Error::Backend { backend: "wgpu", msg: buf.into() }));
+        let fmt_err = Error::Nn(folo_nn::Error::Format(format!("tensor 'x': unknown dtype '{buf}'")));
         assert_eq!(
-            Error::Nn(folo_nn::Error::Format(format!("tensor 'x': unknown dtype '{msg}'"))).code(),
-            "invalid_weights"
+            [e.code(), wgpu_err(disp).code(), wrapped.code(), fmt_err.code()],
+            ["gpu_out_of_memory", "internal", "gpu_out_of_memory", "invalid_weights"]
         );
     }
 }

@@ -1,7 +1,9 @@
 //! Full pycocotools `COCOeval` (bbox): crowd regions, small/medium/large area buckets, and `maxDets = 1/10/100`.
 
 use crate::boxes::Xyxy;
-use crate::metrics::{NUM_IOU_THRESHOLDS, accumulate_ap, desc_f32_key, iou_thresholds, recall_points};
+use crate::metrics::{
+    NUM_IOU_THRESHOLDS, accumulate_ap, iou_thresholds, recall_points, sort_dets_by_class_score,
+};
 use crate::nms::Detection;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -222,13 +224,7 @@ impl CocoEval {
                 }
             }
         }
-        self.s.d_order.clear();
-        for (i, d) in dets.iter().enumerate() {
-            if !d.score.is_nan() {
-                self.s.d_order.push((((d.class as u64) << 32) | desc_f32_key(d.score) as u64, i as u32));
-            }
-        }
-        self.s.d_order.sort_unstable();
+        sort_dets_by_class_score(dets, &mut self.s.d_order);
         self.s.g_order.clear();
         self.s.g_order.extend(truths.iter().enumerate().map(|(i, t)| (t.class, i as u32)));
         self.s.g_order.sort_unstable();
@@ -468,8 +464,8 @@ mod tests {
             Xyxy::new(100., 100., 150., 150.),
             Xyxy::new(300., 300., 500., 500.),
         ];
-        let truths: Vec<CocoTruth> = boxes.iter().map(|&b| CocoTruth::from_box(b, 0)).collect();
-        let dets: Vec<Detection> = boxes
+        let truths: Vec<_> = boxes.iter().map(|&b| CocoTruth::from_box(b, 0)).collect();
+        let dets: Vec<_> = boxes
             .iter()
             .enumerate()
             .map(|(i, b)| det(b.x1, b.y1, b.x2, b.y2, 0.9 - i as f32 * 0.1, 0))
@@ -500,30 +496,28 @@ mod tests {
         ev2.add_image(1, &c_dets, &c_truths[1..]);
         assert!(ev2.compute().ap < 0.6);
 
-        let mut ev_f64 = CocoEval::new(1);
+        let (mut ev_f64, mut ev_ok) = (CocoEval::new(1), CocoEval::new(1));
         ev_f64.add_image(
             1,
             &[det(0., 0., 10., 20., 0.9, 0)],
             &[CocoTruth { xywh: [0., 0., 20.0000001, 20.], class: 0, area: 400.000002, iscrowd: false }],
         );
-        assert_eq!(ev_f64.compute().ap50, 0.0);
-        let mut ev_ok = CocoEval::new(1);
         ev_ok.add_image(
             1,
             &[det(0., 0., 10., 20., 0.9, 0)],
             &[CocoTruth::from_box(Xyxy::new(0., 0., 20., 20.), 0)],
         );
-        assert!(ev_ok.compute().ap50 > 0.999);
+        assert!(ev_f64.compute().ap50 == 0.0 && ev_ok.compute().ap50 > 0.999);
 
         let mut empty = CocoEval::new(2);
         empty.add_image(1, &[det(0., 0., 10., 10., 0.5, 1)], &[]);
         let es = empty.compute();
         assert!(es.as_array().iter().all(|&v| v == -1.0) && es.per_class.is_empty());
 
-        let t = |x: f32, c| CocoTruth::from_box(Xyxy::new(x, x, x + 40.0, x + 30.0), c);
-        let images: Vec<(Vec<Detection>, Vec<CocoTruth>)> = (0..6)
+        let t = |x: f32, c| CocoTruth::from_box(Xyxy::new(x, x, x + 40., x + 30.), c);
+        let images: Vec<_> = (0..6)
             .map(|i| {
-                let x = i as f32 * 7.0;
+                let x = i as f32 * 7.;
                 (
                     vec![
                         det(x + 1., x, x + 41., x + 30., 0.3 + 0.1 * i as f32, i % 2),
@@ -538,11 +532,7 @@ mod tests {
             seq.add_image(i as u64, d, g);
         }
         for (i, (d, g)) in images.iter().enumerate().rev() {
-            if i % 2 == 0 {
-                a.add_image(i as u64, d, g);
-            } else {
-                b.add_image(i as u64, d, g);
-            }
+            (if i % 2 == 0 { &mut a } else { &mut b }).add_image(i as u64, d, g);
         }
         a.merge(b);
         assert_eq!(seq.compute(), a.compute());

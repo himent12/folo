@@ -50,13 +50,7 @@ impl NmsKind {
     /// True for score-decaying NMS variants (`Soft*` / `Matrix*`), which have no hard suppression clusters.
     #[inline]
     pub fn is_soft(&self) -> bool {
-        matches!(
-            self,
-            NmsKind::SoftLinear
-                | NmsKind::SoftGaussian { .. }
-                | NmsKind::MatrixLinear
-                | NmsKind::MatrixGaussian { .. }
-        )
+        !matches!(self, Self::Standard | Self::Diou)
     }
 
     /// True for Matrix-NMS variants (`MatrixLinear` / `MatrixGaussian`).
@@ -203,9 +197,13 @@ impl NmsConfig {
     }
 
     #[inline]
+    fn has_score_rule(&self) -> bool {
+        !self.nms_kind.is_soft() && self.score != ScoreRule::None
+    }
+
+    #[inline]
     fn raw_candidate_conf_for_value(&self, c: f32) -> f32 {
-        let cap = (self.calibrated_post_filter_enabled()
-            || (self.conf_inclusive && !self.nms_kind.is_soft() && self.score != ScoreRule::None))
+        let cap = (self.calibrated_post_filter_enabled() || (self.conf_inclusive && self.has_score_rule()))
             && c > CALIBRATED_PRE_CONF;
         if cap { CALIBRATED_PRE_CONF } else { c }
     }
@@ -219,11 +217,7 @@ impl NmsConfig {
     /// Scalar pre-NMS strict extraction floor across all classes.
     #[inline]
     pub fn candidate_conf(&self) -> f32 {
-        let base = self.raw_candidate_conf_for_value(self.conf);
-        let min_raw = self.per_class_conf.as_ref().map_or(base, |m| {
-            m.values().copied().fold(base, |acc, v| acc.min(self.raw_candidate_conf_for_value(v)))
-        });
-        self.strict_floor(min_raw)
+        self.strict_floor(self.raw_candidate_conf_for_value(self.min_conf()))
     }
 
     /// Like [`NmsConfig::candidate_conf`], or `strict_floor(min_conf())` for [`HeadMode::O2o`].
@@ -239,8 +233,7 @@ impl NmsConfig {
 
     #[inline]
     pub(crate) fn post_filter_score_for_class(&self, class: u32) -> bool {
-        !self.nms_kind.is_soft()
-            && self.score != ScoreRule::None
+        self.has_score_rule()
             && (self.conf_inclusive
                 || (self.calibrated_post_filter_enabled()
                     && self.conf_for_class(class) > CALIBRATED_PRE_CONF))
@@ -248,15 +241,13 @@ impl NmsConfig {
 
     #[inline]
     pub(crate) fn post_filter_score(&self) -> bool {
-        if self.nms_kind.is_soft() || self.score == ScoreRule::None {
-            return false;
-        }
-        self.conf_inclusive
-            || (self.calibrated_post_filter_enabled()
-                && (self.conf > CALIBRATED_PRE_CONF
-                    || self
-                        .per_class_conf
-                        .as_ref()
-                        .is_some_and(|m| m.values().any(|&v| v > CALIBRATED_PRE_CONF))))
+        self.has_score_rule()
+            && (self.conf_inclusive
+                || (self.calibrated_post_filter_enabled()
+                    && (self.conf > CALIBRATED_PRE_CONF
+                        || self
+                            .per_class_conf
+                            .as_ref()
+                            .is_some_and(|m| m.values().any(|&v| v > CALIBRATED_PRE_CONF)))))
     }
 }

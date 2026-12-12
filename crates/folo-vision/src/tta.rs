@@ -20,7 +20,7 @@ use crate::nms::Detection;
 use crate::predict::{
     NmsOverride, Prediction, Predictor, Timing, add_preds_timing, ms, one_canvas, upload_images_on_device,
 };
-use crate::tile::{MergeOptions, TileConfig, TileMergeMetric, check_image, merge_detections};
+use crate::tile::{MergeOptions, TileConfig, TileMergeMetric, check_image, check_unit, merge_detections};
 
 /// Default multi-scale factors for Test-Time Augmentation (`[0.83, 1.0, 1.17]`).
 pub const DEFAULT_TTA_SCALES: &[f32] = &[0.83, 1.0, 1.17];
@@ -79,10 +79,8 @@ impl TtaConfig {
                 return Err(Error::Config(format!("tta scales must be finite and positive, got {s}")));
             }
         }
-        if let Some(iou) = self.merge_iou
-            && (!iou.is_finite() || !(0.0..=1.0).contains(&iou))
-        {
-            return Err(Error::Config(format!("tta merge_iou must be finite and in [0, 1], got {iou}")));
+        if let Some(iou) = self.merge_iou {
+            check_unit("tta merge_iou", iou, true)?;
         }
         if self.max_det == Some(0) {
             return Err(Error::Config("tta max_det must be at least 1".into()));
@@ -422,30 +420,29 @@ mod tests {
         let orig = Xyxy::new(100.25, 42.5, 260.75, 198.0);
         let fl = unflip_xyxy_h(orig, 640);
         assert_eq!((fl, unflip_xyxy_h(fl, 640)), (Xyxy::new(379.25, 42.5, 539.75, 198.0), orig));
-        let left = Xyxy::new(0.0, 10.0, 50.0, 40.0);
+        let left = Xyxy::new(0., 10., 50., 40.);
         assert_eq!(unflip_xyxy_h(unflip_xyxy_h(left, 200), 200), left);
-        assert_eq!(unflip_xyxy_h(Xyxy::new(-5.0, 10.0, 210.0, 40.0), 200), Xyxy::new(0.0, 10.0, 200.0, 40.0));
-        assert!(unflip_xyxy_h(Xyxy::new(f32::NAN, 10.0, 50.0, 40.0), 200).x2.is_nan());
+        assert_eq!(unflip_xyxy_h(Xyxy::new(-5., 10., 210., 40.), 200), Xyxy::new(0., 10., 200., 40.));
+        assert!(unflip_xyxy_h(Xyxy::new(f32::NAN, 10., 50., 40.), 200).x2.is_nan());
 
         let def = TtaConfig::default();
-        assert_eq!(def.resolve_imgszs(640).unwrap(), [544, 640, 736]);
-        assert_eq!(def.resolve_imgszs(320).unwrap(), [256, 320, 384]);
-        assert_eq!(def.resolve_imgszs(64).unwrap(), [64]);
-        assert_eq!(
-            TtaConfig::multi_scale(vec![1.5, 1.0, 0.5, 1.0]).resolve_imgszs(64).unwrap(),
-            [96, 64, 32]
-        );
-        for bad in
-            [vec![], vec![0.0], vec![-1.0], vec![f32::NAN], vec![f32::INFINITY], vec![0.01], vec![20.0]]
-        {
+        for (cfg, base, want) in [
+            (&def, 640, &[544, 640, 736][..]),
+            (&def, 320, &[256, 320, 384]),
+            (&def, 64, &[64]),
+            (&TtaConfig::multi_scale(vec![1.5, 1.0, 0.5, 1.0]), 64, &[96, 64, 32]),
+        ] {
+            assert_eq!(cfg.resolve_imgszs(base).unwrap(), want);
+        }
+        for bad in [vec![], vec![0.], vec![-1.], vec![f32::NAN], vec![f32::INFINITY], vec![0.01], vec![20.]] {
             assert!(TtaConfig { scales: bad, ..Default::default() }.resolve_imgszs(640).is_err());
         }
-        for bad_sz in [0, 50, 8224] {
-            assert!(def.resolve_imgszs(bad_sz).is_err());
-        }
-        for bad_iou in [-0.1, 1.1, f32::NAN] {
-            assert!(TtaConfig { merge_iou: Some(bad_iou), ..Default::default() }.validate().is_err());
-        }
+        assert!([0, 50, 8224].into_iter().all(|sz| def.resolve_imgszs(sz).is_err()));
+        assert!(
+            [-0.1, 1.1, f32::NAN]
+                .into_iter()
+                .all(|v| TtaConfig { merge_iou: Some(v), ..Default::default() }.validate().is_err())
+        );
         assert!(TtaConfig { max_det: Some(0), ..Default::default() }.validate().is_err());
 
         assert!(
@@ -453,10 +450,13 @@ mod tests {
                 .validate(640)
                 .is_err()
         );
-        assert!(PredictOptions::with_tta(def.clone()).validate(640).is_ok());
-        assert!(PredictOptions::with_tile(TileConfig::default()).validate(640).is_ok());
-        assert!(PredictOptions::default().validate(640).is_ok());
-
+        for ok in [
+            PredictOptions::with_tta(def.clone()),
+            PredictOptions::with_tile(TileConfig::default()),
+            PredictOptions::default(),
+        ] {
+            assert!(ok.validate(640).is_ok());
+        }
         assert_eq!(serde_json::from_str::<TtaConfig>("{}").unwrap(), def);
         assert_eq!(serde_json::from_str::<TtaConfig>(&serde_json::to_string(&def).unwrap()).unwrap(), def);
         assert_eq!(serde_json::from_str::<PredictOptions>("{}").unwrap(), PredictOptions::default());
@@ -474,35 +474,24 @@ mod tests {
         let other = det(42., 21., 102., 81., 0.80, 1);
         for fusion in [BoxFusion::Vote, BoxFusion::Sebf, BoxFusion::None] {
             let cfg = TtaConfig { merge_iou: Some(0.5), merge_fusion: fusion, ..Default::default() };
-            let a = merge_tta_detections(vec![orig, flipped, other], 200, 120, &cfg, 0.7, 300).unwrap();
-            let b = merge_tta_detections(vec![other, flipped, orig], 200, 120, &cfg, 0.7, 300).unwrap();
+            let (a, b) = (
+                merge_tta_detections(vec![orig, flipped, other], 200, 120, &cfg, 0.7, 300).unwrap(),
+                merge_tta_detections(vec![other, flipped, orig], 200, 120, &cfg, 0.7, 300).unwrap(),
+            );
             assert!(a == b && a.len() == 2);
             if fusion == BoxFusion::None {
                 assert_eq!(a[0].bbox, orig.bbox);
             } else {
-                assert!(a[0].bbox.x1 > 40. && a[0].bbox.x1 < 44. && a[0].bbox.y1 > 20. && a[0].bbox.y1 < 22.);
+                assert!((40.0..44.0).contains(&a[0].bbox.x1) && (20.0..22.0).contains(&a[0].bbox.y1));
             }
         }
-        let m1 = merge_tta_detections(
-            vec![orig, other],
-            200,
-            120,
-            &TtaConfig { max_det: Some(1), ..Default::default() },
-            0.5,
-            300,
-        )
-        .unwrap();
-        assert!(m1.len() == 1 && m1[0].class == 0);
-        let ag = merge_tta_detections(
-            vec![orig, other],
-            200,
-            120,
-            &TtaConfig { class_agnostic: true, merge_iou: Some(0.5), ..Default::default() },
-            0.7,
-            300,
-        )
-        .unwrap();
-        assert!(ag.len() == 1 && ag[0].class == 0);
+        for cfg in [
+            TtaConfig { max_det: Some(1), ..Default::default() },
+            TtaConfig { class_agnostic: true, merge_iou: Some(0.5), ..Default::default() },
+        ] {
+            let out = merge_tta_detections(vec![orig, other], 200, 120, &cfg, 0.5, 300).unwrap();
+            assert!(out.len() == 1 && out[0].class == 0);
+        }
 
         let def = TtaConfig::default();
         assert!(
@@ -510,9 +499,11 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        for (w, iou, md) in [(0, 0.7, 300), (200, f32::NAN, 300), (200, 1.5, 300), (200, 0.7, 0)] {
-            assert!(merge_tta_detections(vec![orig], w, 120, &def, iou, md).is_err());
-        }
+        assert!(
+            [(0, 0.7, 300), (200, f32::NAN, 300), (200, 1.5, 300), (200, 0.7, 0)]
+                .into_iter()
+                .all(|(w, iou, md)| merge_tta_detections(vec![orig], w, 120, &def, iou, md).is_err())
+        );
 
         let mut dets = vec![det(10., 10., 50., 50., 0.95, 0), det(100., 10., 140., 50., 0.90, 0)];
         dets.extend(
@@ -529,16 +520,13 @@ mod tests {
                 ..Default::default()
             };
             let capped = TtaConfig { max_det: Some(2), ..uncapped.clone() };
-            let full = merge_tta_detections(dets.clone(), 1000, 200, &uncapped, 0.5, 100).unwrap();
-            let got = merge_tta_detections(dets.clone(), 1000, 200, &capped, 0.5, 100).unwrap();
+            let (full, got) = (
+                merge_tta_detections(dets.clone(), 1000, 200, &uncapped, 0.5, 100).unwrap(),
+                merge_tta_detections(dets.clone(), 1000, 200, &capped, 0.5, 100).unwrap(),
+            );
             assert_eq!(got, full[..2]);
             if fusion != BoxFusion::None {
-                assert!(
-                    got[0].bbox.x1 > 10.
-                        && got[0].bbox.x1 < 14.
-                        && got[1].bbox.x1 > 100.
-                        && got[1].bbox.x1 < 104.
-                );
+                assert!((10.0..14.0).contains(&got[0].bbox.x1) && (100.0..104.0).contains(&got[1].bbox.x1));
             }
         }
     }
@@ -548,17 +536,15 @@ mod tests {
         use std::sync::Arc;
         let imgs: Vec<Image> = (0..6).map(|i| Image::new(8 + i, 8, [i as u8; 3])).collect();
         let refs: Vec<&Image> = imgs.iter().collect();
-        let oom = || Error::Core(folo_core::Error::Backend { backend: "wgpu", msg: "Out of Memory".into() });
+        let oom = |msg: &str| Error::Core(folo_core::Error::Backend { backend: "wgpu", msg: msg.into() });
 
         let mut seen = Vec::new();
         let out = run_views_with_oom_fallback(&refs, &mut |c| {
             seen.push(c.len());
             if c.len() > 2 {
-                return Err(Error::Core(folo_core::Error::Backend {
-                    backend: "wgpu",
-                    msg: "device limit exceeded: buffer of 200 bytes exceeds the device limit (128 bytes)"
-                        .into(),
-                }));
+                return Err(oom(
+                    "device limit exceeded: buffer of 200 bytes exceeds the device limit (128 bytes)",
+                ));
             }
             Ok(c.iter().map(|im| im.width).collect())
         })
@@ -574,12 +560,12 @@ mod tests {
             .is_err()
         );
         assert_eq!(calls, 1);
-        assert!(run_views_with_oom_fallback::<u32>(&refs[..1], &mut |_| Err(oom())).is_err());
+        assert!(run_views_with_oom_fallback::<u32>(&refs[..1], &mut |_| Err(oom("Out of Memory"))).is_err());
 
         let devs: Vec<Tensor> = (0..6).map(|i| Tensor::full([1], i as f32)).collect();
         let out_up = run_range_with_oom_fallback(0..6, &mut |r| {
             if r.len() > 2 {
-                return Err(oom());
+                return Err(oom("Out of Memory"));
             }
             Ok(devs[r.clone()]
                 .iter()
@@ -595,7 +581,7 @@ mod tests {
         let (mut uploaded, mut released, mut host_calls) = (Some(sentinel), 0usize, 0usize);
         let res = run_scale_with_resident_fallback(
             &mut uploaded,
-            |_| Err(oom()),
+            |_| Err(oom("Out of Memory")),
             || {
                 assert_eq!(weak.strong_count(), 0);
                 released += 1;

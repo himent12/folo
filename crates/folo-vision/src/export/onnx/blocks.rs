@@ -2,7 +2,7 @@
 
 use folo_nn::ConvBnAct;
 
-use super::graph::{Graph, attrs, ints};
+use super::graph::{Graph, attrs};
 use super::proto::AttrValue;
 use crate::Result;
 use crate::model::blocks::{Attention, Bottleneck, C2Psa, C3k, C3k2, C3k2Block, PsaBlock, Sppf};
@@ -37,21 +37,18 @@ impl Graph {
                 C3k2Block::C3k(b) => self.c3k(&q, b, &prev)?,
             });
         }
-        let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
-        let cat = self.concat(&format!("{p}.cat"), &refs, 1);
+        let cat = self.concat_owned(&format!("{p}.cat"), &parts, 1);
         self.conv(&format!("{p}.cv2"), &c.cv2, &cat)
     }
 
     pub(super) fn sppf(&mut self, p: &str, s: &Sppf, x: &str) -> Result<String> {
-        let y0 = self.conv(&format!("{p}.cv1"), &s.cv1, x)?;
+        let mut ys = vec![self.conv(&format!("{p}.cv1"), &s.cv1, x)?];
         let (k, pad) = (s.k as i64, (s.k / 2) as i64);
-        let a = || {
-            attrs([("kernel_shape", ints(&[k, k])), ("strides", ints(&[1, 1])), ("pads", ints(&[pad; 4]))])
-        };
-        let y1 = self.node("MaxPool", &format!("{p}.pool1"), &[&y0], a());
-        let y2 = self.node("MaxPool", &format!("{p}.pool2"), &[&y1], a());
-        let y3 = self.node("MaxPool", &format!("{p}.pool3"), &[&y2], a());
-        let cat = self.concat(&format!("{p}.cat"), &[&y0, &y1, &y2, &y3], 1);
+        for i in 1..=3 {
+            let prev = ys[i - 1].clone();
+            ys.push(self.maxpool(&format!("{p}.pool{i}"), &prev, k, pad));
+        }
+        let cat = self.concat_owned(&format!("{p}.cat"), &ys, 1);
         self.conv(&format!("{p}.cv2"), &s.cv2, &cat)
     }
 
@@ -59,19 +56,17 @@ impl Graph {
         let (heads, kd, hd) = (at.heads as i64, at.key_dim as i64, at.head_dim as i64);
         let qkv = self.conv(&format!("{p}.qkv"), &at.qkv, x)?;
         let qkv = self.reshape(&format!("{p}.qkv_heads"), &qkv, &[0, heads, 2 * kd + hd, -1]);
-        let [q, k, v]: [String; 3] =
-            self.split(&format!("{p}.qkv_split"), &qkv, &[kd, kd, hd], 2).try_into().expect("three parts");
+        let [q, k, v] = self.split_n(&format!("{p}.qkv_split"), &qkv, &[kd, kd, hd], 2);
         let qt = self.transpose(&format!("{p}.q_t"), &q, &[0, 1, 3, 2]);
-        let logits = self.node("MatMul", &format!("{p}.qk"), &[&qt, &k], vec![]);
+        let logits = self.op("MatMul", &format!("{p}.qk"), &[&qt, &k]);
         let scale = self.float_init(&format!("{p}.scale"), &[], &[(kd as f64).powf(-0.5) as f32]);
         let logits = self.mul(&format!("{p}.qk_scaled"), &logits, &scale);
-        let attn =
-            self.node("Softmax", &format!("{p}.softmax"), &[&logits], attrs([("axis", AttrValue::Int(-1))]));
+        let attn = self.softmax(&format!("{p}.softmax"), &logits, -1);
         let at_t = self.transpose(&format!("{p}.attn_t"), &attn, &[0, 1, 3, 2]);
-        let o = self.node("MatMul", &format!("{p}.av"), &[&v, &at_t], vec![]);
-        let shape = self.node("Shape", &format!("{p}.shape"), &[x], vec![]);
-        let o = self.node("Reshape", &format!("{p}.o"), &[&o, &shape], vec![]);
-        let v = self.node("Reshape", &format!("{p}.v"), &[&v, &shape], vec![]);
+        let o = self.op("MatMul", &format!("{p}.av"), &[&v, &at_t]);
+        let shape = self.op("Shape", &format!("{p}.shape"), &[x]);
+        let o = self.op("Reshape", &format!("{p}.o"), &[&o, &shape]);
+        let v = self.op("Reshape", &format!("{p}.v"), &[&v, &shape]);
         let pe = self.conv(&format!("{p}.pe"), &at.pe, &v)?;
         let sum = self.add(&format!("{p}.o_pe"), &o, &pe);
         self.conv(&format!("{p}.proj"), &at.proj, &sum)
@@ -88,8 +83,7 @@ impl Graph {
     fn c2psa(&mut self, p: &str, c: &C2Psa, x: &str) -> Result<String> {
         let y = self.conv(&format!("{p}.cv1"), &c.cv1, x)?;
         let half = (out_channels(&c.cv1) / 2) as i64;
-        let [a, mut b]: [String; 2] =
-            self.split(&format!("{p}.split"), &y, &[half, half], 1).try_into().expect("two halves");
+        let [a, mut b] = self.split_n(&format!("{p}.split"), &y, &[half, half], 1);
         for (i, blk) in c.blocks.iter().enumerate() {
             b = self.psa_block(&format!("{p}.block{i}"), blk, &b)?;
         }
@@ -166,9 +160,7 @@ impl Graph {
             classes.push(self.reshape(&format!("{p}.flat"), &y, &[0, nc, -1]));
         }
         let names = if are_outputs { ["box_raw", "cls_raw"] } else { ["head.box_raw", "head.cls_raw"] };
-        let (br, cr): (Vec<&str>, Vec<&str>) =
-            (boxes.iter().map(String::as_str).collect(), classes.iter().map(String::as_str).collect());
-        Ok((self.concat(names[0], &br, 2), self.concat(names[1], &cr, 2)))
+        Ok((self.concat_owned(names[0], &boxes, 2), self.concat_owned(names[1], &classes, 2)))
     }
 }
 

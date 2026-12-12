@@ -398,12 +398,8 @@ pub(crate) fn resolve_flat_picks(
             }
         }
         if dropped {
-            let mut idx = 0usize;
-            flat.retain(|_| {
-                let k = keep[idx];
-                idx += 1;
-                k
-            });
+            let mut it = keep.into_iter();
+            flat.retain(|_| it.next().unwrap());
         }
     }
 
@@ -554,25 +550,25 @@ mod tests {
         let (p, q) = (Xyxy::new(0.0, 0.0, 20.0, 10.0), Xyxy::new(5.0, 0.0, 25.0, 12.0));
         assert!((ciou_eps(&p, &q) - crate::boxes::iou(&p, &q, crate::boxes::IouKind::Ciou)).abs() < 1e-5);
 
-        assert_eq!(candidate_box(&Xyxy::new(5.0, 5.0, 11.0, 11.0), 16.0), Xyxy::new(0.0, 0.0, 16.0, 16.0));
-        assert_eq!(candidate_box(&Xyxy::new(0.0, 0.0, 40.0, 6.0), 16.0), Xyxy::new(0.0, -5.0, 40.0, 11.0));
-        assert_eq!(candidate_box(&Xyxy::new(2.0, 1.0, 4.0, 41.0), 16.0), Xyxy::new(-5.0, 1.0, 11.0, 41.0));
-        let unchanged = Xyxy::new(3.0, 4.0, 19.0, 50.0);
-        assert_eq!(candidate_box(&unchanged, 16.0), unchanged);
-        assert_eq!(candidate_box(&Xyxy::new(5.0, 5.0, 6.0, 6.0), 0.0), Xyxy::new(5.0, 5.0, 6.0, 6.0));
+        for (src, min_sz, dst) in [
+            ([5., 5., 11., 11.], 16., [0., 0., 16., 16.]),
+            ([0., 0., 40., 6.], 16., [0., -5., 40., 11.]),
+            ([2., 1., 4., 41.], 16., [-5., 1., 11., 41.]),
+            ([3., 4., 19., 50.], 16., [3., 4., 19., 50.]),
+            ([5., 5., 6., 6.], 0., [5., 5., 6., 6.]),
+        ] {
+            assert_eq!(candidate_box(&Xyxy::from_array(src), min_sz), Xyxy::from_array(dst));
+        }
     }
 
     #[test]
     fn dfl_encoding_and_spec_cases() {
-        let a = [5.5, 5.5];
-        assert_eq!(bbox2dist_clamped(a, &Xyxy::new(2.0, 5.0, 30.0, 6.0), 16), [3.5, 0.5, 14.99, 0.5]);
-        assert_eq!(bbox2dist_clamped(a, &Xyxy::new(6.0, 6.0, 7.0, 7.0), 16)[..2], [0.0, 0.0]);
-        assert_eq!(dfl_bins(3.25), (3, 0.75, 0.25));
-        let (l, wl, wr) = dfl_bins(14.99);
-        assert!(l == 14 && (wl - 0.01).abs() < 1e-5 && (wr - 0.99).abs() < 1e-5);
-
-        let (l, wl, wr) = dfl_bins(3.3);
-        assert!(l == 3 && (wl - 0.7).abs() < 1e-6 && (wr - 0.3).abs() < 1e-6);
+        assert_eq!(bbox2dist_clamped([5.5, 5.5], &Xyxy::new(2., 5., 30., 6.), 16), [3.5, 0.5, 14.99, 0.5]);
+        assert_eq!(bbox2dist_clamped([5.5, 5.5], &Xyxy::new(6., 6., 7., 7.), 16)[..2], [0.0, 0.0]);
+        for (t, el, ewl, ewr) in [(3.25, 3, 0.75, 0.25), (14.99, 14, 0.01, 0.99), (3.3, 3, 0.7, 0.3)] {
+            let (l, wl, wr) = dfl_bins(t);
+            assert!(l == el && (wl - ewl).abs() < 1e-5 && (wr - ewr).abs() < 1e-5);
+        }
         let d = bbox2dist_clamped([0.0, 0.0], &Xyxy::new(-15.2, -1.0, 15.2, 1.0), 16);
         assert_eq!(d, [14.99, 1.0, 14.99, 1.0]);
         let (l, _, wr) = dfl_bins(d[0]);

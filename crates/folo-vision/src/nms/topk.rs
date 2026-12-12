@@ -19,6 +19,10 @@ fn top_sorted<K: Ord + Copy>(v: &mut Vec<(f32, K)>, k: usize) {
     v.sort_unstable_by(by_score);
 }
 
+fn keep_det(d: &Detection, cfg: &NmsConfig) -> bool {
+    cfg.score_passes(d.score, cfg.conf_for_class(d.class)) && class_allowed(cfg, d.class)
+}
+
 /// Post-process of the one-to-one (NMS-free) head for one image (docs/MODEL.md §6.6).
 ///
 /// # Panics
@@ -39,12 +43,11 @@ pub fn topk_detections(
         .chunks_exact(num_classes)
         .enumerate()
         .filter_map(|(a, row)| {
-            let (mut bc, mut bs) = (0usize, row[0]);
-            for (c, &s) in row.iter().enumerate().skip(1) {
-                if s > bs {
-                    (bc, bs) = (c, s);
-                }
-            }
+            let (bc, bs) = row
+                .iter()
+                .enumerate()
+                .skip(1)
+                .fold((0, row[0]), |(bc, bs), (c, &s)| if s > bs { (c, s) } else { (bc, bs) });
             cfg.score_passes(bs, min_conf).then_some((bs, (a as u32, bc as u32)))
         })
         .collect();
@@ -73,9 +76,7 @@ pub fn topk_detections(
     } else {
         anchors.iter().map(|&(s, (a, c))| Detection { bbox: boxes[a as usize], score: s, class: c }).collect()
     };
-    dets.into_iter()
-        .filter(|d| cfg.score_passes(d.score, cfg.conf_for_class(d.class)) && class_allowed(cfg, d.class))
-        .collect()
+    dets.into_iter().filter(|d| keep_det(d, cfg)).collect()
 }
 
 /// [`topk_detections`] single-label from pre-extracted [`Candidate`]s.
@@ -93,6 +94,6 @@ pub fn topk_candidates(cands: &[Candidate], cfg: &NmsConfig) -> Vec<Detection> {
         .into_iter()
         .map(|(_, (_, i))| cands[i as usize])
         .map(|c| Detection { bbox: c.bbox, score: c.score, class: c.class })
-        .filter(|d| cfg.score_passes(d.score, cfg.conf_for_class(d.class)) && class_allowed(cfg, d.class))
+        .filter(|d| keep_det(d, cfg))
         .collect()
 }

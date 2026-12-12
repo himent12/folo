@@ -88,6 +88,16 @@ impl Default for TileConfig {
     }
 }
 
+pub(crate) fn check_unit(what: &str, v: f32, inclusive_hi: bool) -> Result<()> {
+    let ok = v.is_finite() && v >= 0.0 && if inclusive_hi { v <= 1.0 } else { v < 1.0 };
+    if ok {
+        Ok(())
+    } else {
+        let hi = if inclusive_hi { "[0, 1]" } else { "[0, 1)" };
+        Err(Error::Config(format!("{what} must be finite and in {hi}, got {v}")))
+    }
+}
+
 impl TileConfig {
     /// Square `tile_size × tile_size` tiled config with default overlap (`0.2`), full-image pass, and IoS merge.
     pub fn new(tile_size: u32) -> Self {
@@ -102,20 +112,12 @@ impl TileConfig {
                 self.tile_width, self.tile_height
             )));
         }
-        for (name, v) in [("overlap_x", self.overlap_x), ("overlap_y", self.overlap_y)] {
-            if !v.is_finite() || !(0.0..1.0).contains(&v) {
-                return Err(Error::Config(format!("tile {name} must be finite and in [0, 1), got {v}")));
-            }
-        }
+        check_unit("tile overlap_x", self.overlap_x, false)?;
+        check_unit("tile overlap_y", self.overlap_y, false)?;
         if self.tile_batch == 0 {
             return Err(Error::Config("tile_batch must be at least 1".into()));
         }
-        if !self.merge_threshold.is_finite() || !(0.0..=1.0).contains(&self.merge_threshold) {
-            return Err(Error::Config(format!(
-                "merge_threshold must be finite and in [0, 1], got {}",
-                self.merge_threshold
-            )));
-        }
+        check_unit("merge_threshold", self.merge_threshold, true)?;
         if self.max_det == 0 {
             return Err(Error::Config("tile max_det must be at least 1".into()));
         }
@@ -290,12 +292,7 @@ pub(crate) fn merge_detections(
     if img_w == 0 || img_h == 0 {
         return Err(Error::Config(format!("cannot merge detections for empty image ({img_w}x{img_h})")));
     }
-    if !opts.threshold.is_finite() || !(0.0..=1.0).contains(&opts.threshold) {
-        return Err(Error::Config(format!(
-            "merge threshold must be finite and in [0, 1], got {}",
-            opts.threshold
-        )));
-    }
+    check_unit("merge threshold", opts.threshold, true)?;
     if opts.max_det == 0 {
         return Err(Error::Config("merge max_det must be at least 1".into()));
     }
@@ -619,17 +616,20 @@ mod tests {
         let crop = crop_tile(&img, rect).unwrap();
         assert_eq!((crop.width, crop.height), (5, 4));
         assert!((0..4).all(|y| (0..5).all(|x| crop.pixel(x, y) == img.pixel(rect.x + x, rect.y + y))));
-        assert!(crop_tile(&img, TileRect { x: 8, y: 0, width: 3, height: 4 }).is_err());
-        assert!(crop_tile(&img, TileRect { x: 0, y: 0, width: 0, height: 4 }).is_err());
+        for bad in
+            [TileRect { x: 8, y: 0, width: 3, height: 4 }, TileRect { x: 0, y: 0, width: 0, height: 4 }]
+        {
+            assert!(crop_tile(&img, bad).is_err());
+        }
 
         let mut scratch = Image { width: 0, height: 0, data: Vec::new() };
         crop_tile_into(&img, rect, &mut scratch).unwrap();
         let ptr_before = scratch.data.as_ptr();
-        let rect2 = TileRect { x: 1, y: 3, width: 5, height: 4 };
+        let (rect2, small) =
+            (TileRect { x: 1, y: 3, width: 5, height: 4 }, TileRect { x: 0, y: 0, width: 2, height: 2 });
         assert_eq!(scratch, crop);
         crop_tile_into(&img, rect2, &mut scratch).unwrap();
         assert!(scratch.data.as_ptr() == ptr_before && scratch == crop_tile(&img, rect2).unwrap());
-        let small = TileRect { x: 0, y: 0, width: 2, height: 2 };
         crop_tile_into(&img, small, &mut scratch).unwrap();
         assert_eq!(scratch, crop_tile(&img, small).unwrap());
         assert!(crop_tile_into(&img, TileRect { x: 8, y: 0, width: 3, height: 4 }, &mut scratch).is_err());
@@ -679,9 +679,11 @@ mod tests {
         );
         for fusion in [BoxFusion::Vote, BoxFusion::Sebf] {
             let c = TileConfig { merge_fusion: fusion, merge_threshold: 0.5, ..Default::default() };
-            let a = merge_tiled_detections(vec![d0, d1, other], 200, 200, &c).unwrap();
-            let b = merge_tiled_detections(vec![other, d1, d0], 200, 200, &c).unwrap();
-            assert!(a == b && a.len() == 2 && a[0].bbox.x1 > 50.0 && a[0].bbox.x1 < 54.0);
+            let (a, b) = (
+                merge_tiled_detections(vec![d0, d1, other], 200, 200, &c).unwrap(),
+                merge_tiled_detections(vec![other, d1, d0], 200, 200, &c).unwrap(),
+            );
+            assert!(a == b && a.len() == 2 && a[0].bbox.x1 > 50. && a[0].bbox.x1 < 54.);
         }
         let ag = merge_tiled_detections(
             vec![d0, other],
@@ -712,14 +714,12 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(sebf.len() == 3 && sebf[0].bbox.x1 > 10. && sebf[0].bbox.x1 < 14.);
         assert!(
-            sebf[1].bbox.x1 > 100.
-                && sebf[1].bbox.x1 < 104.
-                && sebf[2].bbox.x1 > 100.
-                && sebf[2].bbox.x1 < 104.
-                && sebf[2].bbox.y1 > 12.
-                && sebf[2].bbox.y1 < 14.
+            sebf.len() == 3
+                && (10.0..14.0).contains(&sebf[0].bbox.x1)
+                && (100.0..104.0).contains(&sebf[1].bbox.x1)
+                && (100.0..104.0).contains(&sebf[2].bbox.x1)
+                && (12.0..14.0).contains(&sebf[2].bbox.y1)
         );
     }
 }

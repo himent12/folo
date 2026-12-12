@@ -4,7 +4,7 @@ use folo_nn::Module;
 
 use super::graph::{Graph, attrs, ints};
 use super::proto::{AttrValue, DataType};
-use super::{DynamicAxes, INPUT, OnnxExport, OnnxOptions, build_export};
+use super::{DynamicAxes, ExportSpec, INPUT, OnnxExport, OnnxOptions, build_export};
 use crate::model::HeadMode;
 use crate::model::head::LEVELS;
 use crate::model::v2::{
@@ -37,24 +37,25 @@ pub fn export_v2_with_axes(model: &FoloV2Model, opts: &OnnxOptions, axes: Dynami
             "ONNX export needs a fused model (WS-QARepConv3x3 and Conv+BN folded): call FoloV2Model::fuse first".into(),
         ));
     }
-    let cfg = model.config();
-    let e2e = model.head_mode() == HeadMode::O2o;
+    let (cfg, e2e) = (model.config(), model.head_mode() == HeadMode::O2o);
     if e2e && !model.has_o2o() {
         return Err(Error::Config(format!("ONNX export: {} has no one-to-one head branch", model.arch())));
     }
-    let strides = model.strides();
+    let spec = ExportSpec {
+        in_channels: cfg.in_channels,
+        strides: model.strides(),
+        reg_max: model.head.reg_max,
+        nc: model.num_classes(),
+        head_mode: model.head_mode(),
+        model_meta: model.metadata()?,
+        classes: model.classes(),
+        named_tensors: model.named_tensors(),
+    };
     build_export(
         opts,
         axes,
-        cfg.in_channels,
-        strides,
-        model.head.reg_max,
-        model.num_classes(),
-        model.head_mode(),
+        spec,
         || model.anchors(opts.height as usize, opts.width as usize).len(),
-        model.metadata()?,
-        model.classes(),
-        &model.named_tensors(),
         |n| if e2e { n.starts_with("head.cls.") } else { n.starts_with("head.o2o.") },
         |g| {
             let feats = g.body_v2(model, INPUT)?;
@@ -62,11 +63,15 @@ pub fn export_v2_with_axes(model: &FoloV2Model, opts: &OnnxOptions, axes: Dynami
             Ok((feats, box_raw, cls_raw, iou_raw))
         },
         |m| {
-            m.insert("folo.head".into(), model.head_mode().as_str().into());
-            m.insert("folo.v2.plus".into(), cfg.plus.to_string());
-            m.insert("folo.v2.spd_stem".into(), cfg.spd_stem.to_string());
-            m.insert("folo.v2.fullpad".into(), cfg.fullpad.to_string());
-            m.insert("folo.v2.iou_head".into(), model.head.has_iou_head.to_string());
+            for (k, v) in [
+                ("folo.head", model.head_mode().as_str().into()),
+                ("folo.v2.plus", cfg.plus.to_string()),
+                ("folo.v2.spd_stem", cfg.spd_stem.to_string()),
+                ("folo.v2.fullpad", cfg.fullpad.to_string()),
+                ("folo.v2.iou_head", model.head.has_iou_head.to_string()),
+            ] {
+                m.insert(k.into(), v);
+            }
             if model.head.has_iou_head {
                 m.insert("folo.onnx.iou_head".into(), "true".into());
                 if opts.decode {
@@ -129,32 +134,35 @@ impl Graph {
         x: &str,
         need_scene: bool,
     ) -> Result<(String, Option<String>)> {
-        let half = self.elem == DataType::Float16;
         let (m, cg) = (hc.m_edges as i64, hc.c_g as i64);
         let av = self.conv(&format!("{p}.av_proj"), &hc.av_proj, x)?;
-        let [a_sp, v_sp]: [String; 2] =
-            self.split(&format!("{p}.av_split"), &av, &[m, cg], 1).try_into().expect("two parts");
+        let [a_sp, v_sp] = self.split_n(&format!("{p}.av_split"), &av, &[m, cg], 1);
         let a_flat = self.reshape(&format!("{p}.a_flat"), &a_sp, &[0, m, -1]);
         let v_flat = self.reshape(&format!("{p}.v_flat"), &v_sp, &[0, cg, -1]);
-        let a_f32 = self.cast_if(half, &format!("{p}.a_f32"), &a_flat, DataType::Float);
-        let v_f32 = self.cast_if(half, &format!("{p}.v_f32"), &v_flat, DataType::Float);
+        let a_f32 = self.cast_if_half(&format!("{p}.a_f32"), &a_flat, DataType::Float);
+        let v_f32 = self.cast_if_half(&format!("{p}.v_f32"), &v_flat, DataType::Float);
 
-        let a_gather =
-            self.node("Softmax", &format!("{p}.a_gather"), &[&a_f32], attrs([("axis", AttrValue::Int(-1))]));
-        let a_bcast =
-            self.node("Softmax", &format!("{p}.a_bcast"), &[&a_f32], attrs([("axis", AttrValue::Int(1))]));
+        let a_gather = self.softmax(&format!("{p}.a_gather"), &a_f32, -1);
+        let a_bcast = self.softmax(&format!("{p}.a_bcast"), &a_f32, 1);
         let a_gather_t = self.transpose(&format!("{p}.a_gather_t"), &a_gather, &[0, 2, 1]);
-        let e = self.node("MatMul", &format!("{p}.gather"), &[&v_f32, &a_gather_t], vec![]);
+        let e = self.op("MatMul", &format!("{p}.gather"), &[&v_f32, &a_gather_t]);
         let e_t = self.transpose(&format!("{p}.e_t"), &e, &[0, 2, 1]);
 
-        let ffn1_in = self.cast_if(half, &format!("{p}.ffn1_in"), &e_t, DataType::Float16);
-        let h1 = self.linear(&format!("{p}.ffn1"), &hc.ffn1, &ffn1_in)?;
-        let h1 = self.cast_if(half, &format!("{p}.h1_f32"), &h1, DataType::Float);
+        let h1 = self.linear_f32(
+            &format!("{p}.ffn1"),
+            &hc.ffn1,
+            &e_t,
+            &format!("{p}.ffn1_in"),
+            &format!("{p}.h1_f32"),
+        )?;
         let h1 = self.act(&format!("{p}.ffn_act"), folo_nn::Activation::Silu, &h1)?;
-
-        let ffn2_in = self.cast_if(half, &format!("{p}.ffn2_in"), &h1, DataType::Float16);
-        let e_ffn = self.linear(&format!("{p}.ffn2"), &hc.ffn2, &ffn2_in)?;
-        let e_ffn = self.cast_if(half, &format!("{p}.e_ffn_f32"), &e_ffn, DataType::Float);
+        let e_ffn = self.linear_f32(
+            &format!("{p}.ffn2"),
+            &hc.ffn2,
+            &h1,
+            &format!("{p}.ffn2_in"),
+            &format!("{p}.e_ffn_f32"),
+        )?;
 
         let e_prime_t = self.add(&format!("{p}.e_res"), &e_t, &e_ffn);
         let g_scene = need_scene.then(|| {
@@ -166,26 +174,30 @@ impl Graph {
             )
         });
         let e_prime = self.transpose(&format!("{p}.e_prime"), &e_prime_t, &[0, 2, 1]);
-        let y_flat = self.node("MatMul", &format!("{p}.bcast"), &[&e_prime, &a_bcast], vec![]);
-        let v_shape = self.node("Shape", &format!("{p}.v_shape"), &[&v_sp], vec![]);
-        let y_ctx = self.node("Reshape", &format!("{p}.y_ctx"), &[&y_flat, &v_shape], vec![]);
-        let y_ctx = self.cast_if(half, &format!("{p}.y_ctx_f16"), &y_ctx, DataType::Float16);
+        let y_flat = self.op("MatMul", &format!("{p}.bcast"), &[&e_prime, &a_bcast]);
+        let v_shape = self.op("Shape", &format!("{p}.v_shape"), &[&v_sp]);
+        let y_ctx = self.op("Reshape", &format!("{p}.y_ctx"), &[&y_flat, &v_shape]);
+        let y_ctx = self.cast_if_half(&format!("{p}.y_ctx_f16"), &y_ctx, DataType::Float16);
         let proj = self.conv(&format!("{p}.out_proj"), &hc.out_proj, &y_ctx)?;
         Ok((self.add(&format!("{p}.out_add"), x, &proj), g_scene))
     }
 
     fn fullpad_gate(&mut self, p: &str, gate: &FullPadGate, feat: &str, g_scene: &str) -> Result<String> {
-        let half = self.elem == DataType::Float16;
-        let g_in = self.cast_if(half, &format!("{p}.g_in"), g_scene, DataType::Float16);
-        let raw = self.linear(&format!("{p}.proj"), &gate.proj, &g_in)?;
-        let raw_f32 = self.cast_if(half, &format!("{p}.raw_f32"), &raw, DataType::Float);
-        let th = self.node("Tanh", &format!("{p}.tanh"), &[&raw_f32], vec![]);
+        let raw_f32 = self.linear_f32(
+            &format!("{p}.proj"),
+            &gate.proj,
+            g_scene,
+            &format!("{p}.g_in"),
+            &format!("{p}.raw_f32"),
+        )?;
+        let th = self.op("Tanh", &format!("{p}.tanh"), &[&raw_f32]);
         let one = self.f32_init(&format!("{p}.one"), &[], &[1.0]);
         let g = self.add(&format!("{p}.scale"), &th, &one);
         let g_4d = self.reshape(&format!("{p}.scale_4d"), &g, &[0, gate.c_tgt as i64, 1, 1]);
-        let feat_in = self.cast_if(half, &format!("{p}.feat_f32"), feat, DataType::Float);
-        let mul = self.mul(&format!("{p}.{}", if half { "mul_f32" } else { "mul" }), &feat_in, &g_4d);
-        Ok(self.cast_if(half, &format!("{p}.out"), &mul, DataType::Float16))
+        let feat_in = self.cast_if_half(&format!("{p}.feat_f32"), feat, DataType::Float);
+        let mul =
+            self.mul(&format!("{p}.{}", if self.is_half() { "mul_f32" } else { "mul" }), &feat_in, &g_4d);
+        Ok(self.cast_if_half(&format!("{p}.out"), &mul, DataType::Float16))
     }
 
     fn body_v2(&mut self, m: &FoloV2Model, x: &str) -> Result<[String; 3]> {
@@ -224,20 +236,14 @@ impl Graph {
         let nd4 = self.conv("neck.down4", &n.down4, &out4_raw)?;
         let out5 = self.folo_block("neck.out5", &n.out5, &[&nd4, &p5])?;
 
-        let (p3_head, p4_head) = (
-            match &n.pad_p3 {
-                Some(g) => {
-                    self.fullpad_gate("neck.pad_p3", g, &out3_raw, g_scene.as_deref().expect("g_scene"))?
-                }
-                None => out3_raw,
-            },
-            match &n.pad_p4 {
-                Some(g) => {
-                    self.fullpad_gate("neck.pad_p4", g, &out4_raw, g_scene.as_deref().expect("g_scene"))?
-                }
-                None => out4_raw,
-            },
-        );
+        let opt_pad = |g: &mut Self, p: &str, gate: &Option<FullPadGate>, feat: String| -> Result<String> {
+            match gate {
+                Some(gate) => g.fullpad_gate(p, gate, &feat, g_scene.as_deref().expect("g_scene")),
+                None => Ok(feat),
+            }
+        };
+        let p3_head = opt_pad(self, "neck.pad_p3", &n.pad_p3, out3_raw)?;
+        let p4_head = opt_pad(self, "neck.pad_p4", &n.pad_p4, out4_raw)?;
         Ok([p3_head, p4_head, out5])
     }
 
@@ -251,20 +257,14 @@ impl Graph {
     }
 
     fn peak_suppress(&mut self, p: &str, sup: &PeakSuppress, logits: &str, feat: &str) -> Result<String> {
-        let half = self.elem == DataType::Float16;
         let g = self.conv2d(&format!("{p}.gate"), &sup.gate, feat)?;
-        let g = self.node("Sigmoid", &format!("{p}.gate_sig"), &[&g], vec![]);
+        let g = self.op("Sigmoid", &format!("{p}.gate_sig"), &[&g]);
         let alpha_raw = self.weight(&format!("{p}.alpha_raw"), &sup.alpha_raw)?;
-        let a_in = self.cast_if(half, &format!("{p}.alpha_f32"), &alpha_raw, DataType::Float);
-        let sp = self.node("Softplus", &format!("{p}.alpha_sp"), &[&a_in], vec![]);
-        let alpha = self.cast_if(half, &format!("{p}.alpha_f16"), &sp, DataType::Float16);
+        let a_in = self.cast_if_half(&format!("{p}.alpha_f32"), &alpha_raw, DataType::Float);
+        let sp = self.op("Softplus", &format!("{p}.alpha_sp"), &[&a_in]);
+        let alpha = self.cast_if_half(&format!("{p}.alpha_f16"), &sp, DataType::Float16);
         let alpha = self.reshape(&format!("{p}.alpha_4d"), &alpha, &[1, sup.num_classes as i64, 1, 1]);
-        let z_max = self.node(
-            "MaxPool",
-            &format!("{p}.maxpool"),
-            &[logits],
-            attrs([("kernel_shape", ints(&[3, 3])), ("strides", ints(&[1, 1])), ("pads", ints(&[1; 4]))]),
-        );
+        let z_max = self.maxpool(&format!("{p}.maxpool"), logits, 3, 1);
         let diff = self.sub(&format!("{p}.diff"), &z_max, logits);
         let pen = self.mul(&format!("{p}.pen_g"), &diff, &g);
         let pen = self.mul(&format!("{p}.pen"), &pen, &alpha);
@@ -282,8 +282,7 @@ impl Graph {
             (((4 * h.reg_max) as i64, h.num_classes as i64), m.head_mode() == HeadMode::O2o);
         let (mut boxes, mut classes, mut ious) = (vec![], vec![], vec![]);
         for (i, ((l, name), x)) in h.levels.iter().zip(LEVELS).zip(feats).enumerate() {
-            let bp = format!("head.box.{name}");
-            let bb = &l.box_branch;
+            let (bp, bb) = (format!("head.box.{name}"), &l.box_branch);
             let y = self.ws_qarep(&format!("{bp}.conv0"), &bb.conv0, x)?;
             let feat = self.ws_qarep(&format!("{bp}.conv1"), &bb.conv1, &y)?;
             let bx = self.conv2d(&format!("{bp}.out"), &bb.out, &feat)?;
@@ -292,32 +291,24 @@ impl Graph {
                 let iou = self.conv2d(&format!("{bp}.iou_out"), iou_out, &feat)?;
                 ious.push(self.reshape(&format!("{bp}.iou_flat"), &iou, &[0, 1, -1]));
             }
-            if e2e {
-                let ol = &h.o2o_cls.as_ref().expect("o2o branch")[i];
-                let op = format!("head.o2o.{name}");
+            let (cp, out) = if e2e {
+                let (ol, op) = (&h.o2o_cls.as_ref().expect("o2o branch")[i], format!("head.o2o.{name}"));
                 let (logits, cls_feat) = self.cls_branch_v2(&format!("{op}.cls"), &ol.cls_branch, x)?;
-                let z_o2o =
-                    self.peak_suppress(&format!("{op}.suppress"), &ol.suppress, &logits, &cls_feat)?;
-                classes.push(self.reshape(&format!("{op}.flat"), &z_o2o, &[0, nc, -1]));
+                let z = self.peak_suppress(&format!("{op}.suppress"), &ol.suppress, &logits, &cls_feat)?;
+                (op, z)
             } else {
                 let cp = format!("head.cls.{name}");
                 let (logits, _) = self.cls_branch_v2(&cp, &l.cls_branch, x)?;
-                classes.push(self.reshape(&format!("{cp}.flat"), &logits, &[0, nc, -1]));
-            }
+                (cp, logits)
+            };
+            classes.push(self.reshape(&format!("{cp}.flat"), &out, &[0, nc, -1]));
         }
         let names = if are_outputs {
             ["box_raw", "cls_raw", "iou_raw"]
         } else {
             ["head.box_raw", "head.cls_raw", "head.iou_raw"]
         };
-        let (br, cr): (Vec<&str>, Vec<&str>) =
-            (boxes.iter().map(String::as_str).collect(), classes.iter().map(String::as_str).collect());
-        let box_raw = self.concat(names[0], &br, 2);
-        let cls_raw = self.concat(names[1], &cr, 2);
-        let iou_raw = h.has_iou_head.then(|| {
-            let ir: Vec<&str> = ious.iter().map(String::as_str).collect();
-            self.concat(names[2], &ir, 2)
-        });
-        Ok((box_raw, cls_raw, iou_raw))
+        let iou_raw = h.has_iou_head.then(|| self.concat_owned(names[2], &ious, 2));
+        Ok((self.concat_owned(names[0], &boxes, 2), self.concat_owned(names[1], &classes, 2), iou_raw))
     }
 }
