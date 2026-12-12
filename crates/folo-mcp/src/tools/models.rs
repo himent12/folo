@@ -686,6 +686,3 @@ pub(super) fn decode_image_base64(b64: &str, max: u64) -> Result<Vec<u8>, Error>
 #[cfg(test)]
 #[path = "models_tests.rs"]
 mod tests;
-#[cfg(test)]
-#[path = "models_thresholds_tests.rs"]
-mod thresholds_tests;

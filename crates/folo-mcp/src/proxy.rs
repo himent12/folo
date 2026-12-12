@@ -31,9 +31,46 @@ use crate::errors::{Error, not_implemented};
 
 #[path = "proxy_wire.rs"]
 pub(super) mod wire;
+use wire::{multipart, static_content_type};
+
+macro_rules! forward_store {
+    () => {};
+    (get_field $fn:ident() -> $ret:ty => $wrap:ident ($path:literal).$field:ident; $($rest:tt)*) => {
+        fn $fn(&self) -> Result<$ret, Error> { Ok(self.get::<$wrap>($path)?.$field) }
+        forward_store! { $($rest)* }
+    };
+    (get $fn:ident() -> $ret:ty => $path:literal; $($rest:tt)*) => {
+        fn $fn(&self) -> Result<$ret, Error> { self.get($path) }
+        forward_store! { $($rest)* }
+    };
+    (post $fn:ident($arg:ty) -> $ret:ty => $path:literal; $($rest:tt)*) => {
+        fn $fn(&self, req: $arg) -> Result<$ret, Error> { self.post($path, &req) }
+        forward_store! { $($rest)* }
+    };
+    (get_seg $fn:ident($kind:literal, $pre:literal, $suf:literal) -> $ret:ty; $($rest:tt)*) => {
+        fn $fn(&self, id: &str) -> Result<$ret, Error> { self.get(&seg($kind, $pre, id, $suf)?) }
+        forward_store! { $($rest)* }
+    };
+    (post_seg $fn:ident($kind:literal, $pre:literal, $suf:literal, $arg:ty) -> $ret:ty; $($rest:tt)*) => {
+        fn $fn(&self, id: &str, req: $arg) -> Result<$ret, Error> { self.post(&seg($kind, $pre, id, $suf)?, &req) }
+        forward_store! { $($rest)* }
+    };
+    (post_empty_seg $fn:ident($kind:literal, $pre:literal, $suf:literal) -> $ret:ty; $($rest:tt)*) => {
+        fn $fn(&self, id: &str) -> Result<$ret, Error> { self.post_empty(&seg($kind, $pre, id, $suf)?) }
+        forward_store! { $($rest)* }
+    };
+    (delete_seg $fn:ident($kind:literal, $pre:literal, $suf:literal); $($rest:tt)*) => {
+        fn $fn(&self, id: &str) -> Result<(), Error> { self.delete_req(&seg($kind, $pre, id, $suf)?) }
+        forward_store! { $($rest)* }
+    };
+    (delete_json_seg $fn:ident($kind:literal, $pre:literal, $suf:literal) -> $ret:ty; $($rest:tt)*) => {
+        fn $fn(&self, id: &str) -> Result<$ret, Error> { self.client.delete_json(&seg($kind, $pre, id, $suf)?).map_err(store_error) }
+        forward_store! { $($rest)* }
+    };
+}
+
 #[path = "proxy_world.rs"]
 mod world;
-use wire::{multipart, static_content_type};
 pub(crate) use world::MAX_WORLD_FRAME_RESOURCE_BYTES;
 
 const UNREACHABLE_HINT: &str = "is `folo serve` running there? start it, or run `folo mcp` without --server";
@@ -125,6 +162,20 @@ pub(crate) fn check_segment(kind: &str, id: &str) -> Result<(), Error> {
 pub(super) fn seg(kind: &str, prefix: &str, id: &str, suffix: &str) -> Result<String, Error> {
     check_segment(kind, id)?;
     Ok(format!("{prefix}/{}{suffix}", encode(id)))
+}
+
+pub(super) fn seg2(
+    k1: &str,
+    pre: &str,
+    id1: &str,
+    mid: &str,
+    k2: &str,
+    id2: &str,
+    suf: &str,
+) -> Result<String, Error> {
+    check_segment(k1, id1)?;
+    check_segment(k2, id2)?;
+    Ok(format!("{pre}/{}{mid}/{}{suf}", encode(id1), encode(id2)))
 }
 
 pub(super) fn push_opt(path: &mut String, key: &str, val: Option<impl Display>) {
@@ -371,38 +422,6 @@ impl HttpStore {
     }
 }
 
-macro_rules! forward_store {
-    () => {};
-    (get_field $fn:ident() -> $ret:ty => $wrap:ident ($path:literal).$field:ident; $($rest:tt)*) => {
-        fn $fn(&self) -> Result<$ret, Error> { Ok(self.get::<$wrap>($path)?.$field) }
-        forward_store! { $($rest)* }
-    };
-    (get $fn:ident() -> $ret:ty => $path:literal; $($rest:tt)*) => {
-        fn $fn(&self) -> Result<$ret, Error> { self.get($path) }
-        forward_store! { $($rest)* }
-    };
-    (post $fn:ident($arg:ty) -> $ret:ty => $path:literal; $($rest:tt)*) => {
-        fn $fn(&self, req: $arg) -> Result<$ret, Error> { self.post($path, &req) }
-        forward_store! { $($rest)* }
-    };
-    (get_seg $fn:ident($kind:literal, $pre:literal, $suf:literal) -> $ret:ty; $($rest:tt)*) => {
-        fn $fn(&self, id: &str) -> Result<$ret, Error> { self.get(&seg($kind, $pre, id, $suf)?) }
-        forward_store! { $($rest)* }
-    };
-    (post_empty_seg $fn:ident($kind:literal, $pre:literal, $suf:literal) -> $ret:ty; $($rest:tt)*) => {
-        fn $fn(&self, id: &str) -> Result<$ret, Error> { self.post_empty(&seg($kind, $pre, id, $suf)?) }
-        forward_store! { $($rest)* }
-    };
-    (delete_seg $fn:ident($kind:literal, $pre:literal, $suf:literal); $($rest:tt)*) => {
-        fn $fn(&self, id: &str) -> Result<(), Error> { self.delete_req(&seg($kind, $pre, id, $suf)?) }
-        forward_store! { $($rest)* }
-    };
-    (delete_json_seg $fn:ident($kind:literal, $pre:literal, $suf:literal) -> $ret:ty; $($rest:tt)*) => {
-        fn $fn(&self, id: &str) -> Result<$ret, Error> { self.client.delete_json(&seg($kind, $pre, id, $suf)?).map_err(store_error) }
-        forward_store! { $($rest)* }
-    };
-}
-
 impl Store for HttpStore {
     forward_store! {
         get_field list_datasets() -> Vec<Dataset> => DatasetList("/datasets").datasets;
@@ -468,13 +487,9 @@ impl Store for HttpStore {
     }
 
     fn image(&self, id: &str, image_id: &str, thumb: Option<u32>) -> Result<ImageData, Error> {
-        check_segment("dataset", id)?;
-        check_segment("image", image_id)?;
         let q = thumb.map_or(String::new(), |t| format!("?thumb={t}"));
-        let (headers, bytes) = self
-            .client
-            .get_bytes(&format!("/datasets/{}/images/{}{q}", encode(id), encode(image_id)))
-            .map_err(store_error)?;
+        let path = seg2("dataset", "/datasets", id, "/images", "image", image_id, &q)?;
+        let (headers, bytes) = self.client.get_bytes(&path).map_err(store_error)?;
         Ok(ImageData {
             content_type: static_content_type(header_str(&headers, http::header::CONTENT_TYPE).unwrap_or("")),
             bytes,

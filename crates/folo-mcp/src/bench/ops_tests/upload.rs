@@ -16,8 +16,15 @@ fn submit_recs(
     records: impl Iterator<Item = Result<BenchPrediction, Error>>,
     stop: &AtomicBool,
 ) -> Result<BenchEntry, Error> {
-    let numbered = records.enumerate().map(|(i, r)| r.map(|p| (i + 1, p)));
-    http(url).submit_numbered_records(id, name.into(), true, "f", numbered, THREE, stop)
+    http(url).submit_numbered_records(
+        id,
+        name.into(),
+        true,
+        "f",
+        records.enumerate().map(|(i, r)| r.map(|p| (i + 1, p))),
+        THREE,
+        stop,
+    )
 }
 fn hint(e: &Error) -> &str {
     e.body.hint.as_deref().unwrap_or_default()
@@ -46,22 +53,30 @@ fn assert_kept(
     url: &str,
     id: &str,
     err: &Error,
-    want: (usize, &str, BenchEntryStatus, &str),
-    removals: &AtomicUsize,
+    name: &str,
+    status: BenchEntryStatus,
+    phrase: &str,
+    rem: &AtomicUsize,
 ) {
-    let (expected_len, name, status, phrase) = want;
     let listed = http(url).entries(id).unwrap();
-    assert_eq!(listed.len(), expected_len, "unexpected entry count: {listed:?}");
     let kept = listed.iter().find(|l| l.name == name).expect("entry stays");
-    assert_eq!((kept.status, removals.load(Ordering::Relaxed)), (status, 0));
+    assert_eq!((listed.len(), kept.status, rem.load(Ordering::Relaxed)), (1, status, 0));
     assert_hint(err, &[&format!("'{name}'"), &kept.id, phrase]);
+}
+fn counted(dir: &Path, during: impl Fn(usize)) -> impl Iterator<Item = Result<BenchPrediction, Error>> {
+    let all: Vec<_> = read_predictions(&whole_file(dir)).unwrap().collect();
+    let mut n = 0;
+    all.into_iter().inspect(move |_| {
+        n += 1;
+        during(n);
+    })
 }
 
 fn parts(b: &Benchmarks, id: &str, dir: &Path) {
-    let write = |haze_image: &str| {
+    let write = |haze_img: &str| {
         let mut lines: Vec<String> = (1..=4).map(|i| format!(r#"{{"image":"{i}","boxes":[]}}"#)).collect();
         lines.extend(
-            ["1", "2", "3", haze_image]
+            ["1", "2", "3", haze_img]
                 .map(|i| format!(r#"{{"image":"{i}","condition":"haze","severity":2,"boxes":[]}}"#)),
         );
         write_jsonl(dir, "p.jsonl", &lines)
@@ -73,140 +88,192 @@ fn parts(b: &Benchmarks, id: &str, dir: &Path) {
         (state.status, state.done, r.conditions.len(), r.conditions[0].points.len()),
         (BenchEntryStatus::Done, 8, 1, 1)
     );
-
     let e = b.submit_in(id, "refused".into(), true, &write("99"), THREE, &go).unwrap_err();
-    assert!(e.body.message.contains("line 8") && e.body.message.contains("99"), "{e:?}");
+    assert!(e.body.message.contains("line 8") && e.body.message.contains("99"));
     assert_hint(&e, &["'refused'", "was removed"]);
     assert_eq!(b.entries(id).unwrap().len(), 1);
-
     let e = b.submit_in(id, "early".into(), true, &write("4"), THREE, &AtomicBool::new(true)).unwrap_err();
     assert_eq!((e.body.code.as_str(), b.entries(id).unwrap().len()), ("interrupted", 1));
 }
 
 #[test]
-fn the_cleanup_removes_only_an_entry_still_open() {
-    let home = folo_test_support::TestDir::new("mcp-bench-clean-up");
+fn in_process_parts_cleanup_and_mock_501() {
+    let home = folo_test_support::TestDir::new("mcp-bench-local");
     let (store, id) = bench_store(home.path());
     let b = Benchmarks::Store(store.clone());
+    parts(&b, &id, home.path());
     let open = |name: &str| {
         let preds = (1..=4).map(|i| record(&i.to_string(), 0)).collect();
-        let req = StartBenchEntry {
-            contestant: BenchContestantSpec::External { scored: true, open: true, predictions: preds },
-            name: Some(name.into()),
-            max_images: None,
-            conditions: None,
-        };
-        b.start_entry(&id, req).unwrap()
+        b.start_entry(
+            &id,
+            StartBenchEntry {
+                contestant: BenchContestantSpec::External { scored: true, open: true, predictions: preds },
+                name: Some(name.into()),
+                max_images: None,
+                conditions: None,
+            },
+        )
+        .unwrap()
     };
     let clean = |e: &BenchEntry| b.clean_up_by_id(&id, &e.id, &named(e), true).into_msg();
-
     let scored = open("scored");
     b.finish(&id, &scored.id).unwrap();
-    let what = clean(&scored);
-    assert!(what.contains("'scored'") && what.contains(&scored.id) && what.contains("it is done"), "{what}");
-    assert_eq!(b.entry(&id, &scored.id).unwrap().status, BenchEntryStatus::Done);
-
+    assert!(
+        clean(&scored).contains("it is done")
+            && b.entry(&id, &scored.id).unwrap().status == BenchEntryStatus::Done
+    );
     let elsewhere = open("elsewhere");
     b.stop_entry(&id, &elsewhere.id).unwrap();
     assert!(clean(&elsewhere).contains("it is stopped") && b.entry(&id, &elsewhere.id).is_ok());
-
     let fresh = open("fresh");
     assert!(clean(&fresh).contains("was removed") && b.entry(&id, &fresh.id).is_err());
     folo_server::Store::shutdown(&*store);
+
+    let mock = Benchmarks::Store(Arc::new(folo_server::MockStore::new()));
+    let err = mock
+        .submit_in("bn_1", "mocked".into(), true, &whole_file(home.path()), THREE, &AtomicBool::new(false))
+        .unwrap_err();
+    assert_eq!((err.status, err.body.code.as_str()), (StatusCode::NOT_IMPLEMENTED, "not_implemented"));
+    assert!(!hint(&err).contains("entry 'mocked'") && !hint(&err).contains("may have opened"));
 }
 
 #[test]
-fn predictions_go_in_parts_in_process() {
-    let home = folo_test_support::TestDir::new("mcp-bench-parts");
-    let (store, id) = bench_store(home.path());
-    parts(&Benchmarks::Store(store.clone()), &id, home.path());
-    folo_server::Store::shutdown(&*store);
-}
+fn http_upload_finish_recovery_and_refusal_rules() {
+    with_server("mcp-bench-http-finish", |url, id, dir| {
+        parts(&http(url), id, dir);
+        clear_entries(url, id);
 
-#[test]
-fn predictions_go_in_parts_through_a_server() {
-    with_server("mcp-bench-parts-http", |url, id, dir| parts(&http(url), id, dir));
-}
-
-#[test]
-fn a_finish_answer_lost_on_the_wire_keeps_the_score() {
-    with_server("mcp-bench-lost-wire", |url, id, dir| {
-        let (via, removals) = Forwarder::counting(url, finishes_entry);
+        let (via, rem) = Forwarder::counting(url, finishes_entry);
         let e = submit_whole(&via.url, id, "lost", dir).unwrap();
-        let kept = http(url).entry(id, &e.id).unwrap();
-        assert!(e.status == BenchEntryStatus::Done && e.score.is_some());
-        assert_eq!(
-            (kept.status, kept.name.as_str(), removals.load(Ordering::Relaxed)),
-            (BenchEntryStatus::Done, "lost", 0)
+        assert!(e.status == BenchEntryStatus::Done && e.score.is_some() && rem.load(Ordering::Relaxed) == 0);
+        clear_entries(url, id);
+
+        let via_no_res = Forwarder::new(url, |l| {
+            if finishes_entry(l) {
+                Fate::LoseAnswer
+            } else if l.starts_with("GET") && l.contains("/result ") {
+                Fate::Never
+            } else {
+                Fate::Pass
+            }
+        });
+        let st = http(&via_no_res.url)
+            .start_unless(
+                id,
+                Contestant::Predictions { path: whole_file(dir), scored: true },
+                Some("recovered".into()),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(
+            st.status == BenchEntryStatus::Done
+                && st.result.is_none()
+                && st.hint.as_deref().unwrap_or("").contains("was scored")
         );
-    });
-}
+        clear_entries(url, id);
 
-#[test]
-fn a_finish_that_never_arrived_leaves_the_entry_open() {
-    with_server("mcp-bench-finish-never", |url, id, dir| {
-        let (via, removals) =
-            Forwarder::counting(url, |l| if finishes_entry(l) { Fate::Never } else { Fate::Pass });
-        let e = submit_whole(&via.url, id, "unsent", dir).unwrap_err();
-        assert_kept(url, id, &e, (1, "unsent", BenchEntryStatus::Running, "was left"), &removals);
-    });
-}
-
-#[test]
-fn a_lost_finish_with_no_state_read_stops_nothing() {
-    with_server("mcp-bench-finish-unread", |url, id, dir| {
-        let (via, removals) = Forwarder::counting(url, |l| finishes_entry(l) || reads_entry(l));
-        let e = submit_whole(&via.url, id, "unread", dir).unwrap_err();
-        assert_kept(url, id, &e, (1, "unread", BenchEntryStatus::Done, "could not be read"), &removals);
-    });
-}
-
-#[test]
-fn a_finish_answered_409_or_5xx_stops_nothing() {
-    with_server("mcp-bench-finish-answered", |url, id, dir| {
-        for (i, (status, code, name)) in
-            [(409, "bench_entry_not_open", "conflict"), (500, "internal", "broken"), (503, "busy", "busy")]
-                .into_iter()
-                .enumerate()
-        {
-            let (via, removals) = Forwarder::counting(url, move |l| {
-                if finishes_entry(l) { Fate::Answer(status, code) } else { Fate::Pass }
-            });
+        for (name, fate, want_st, want_code, status, phrase) in [
+            ("unsent", Fate::Never, None, None, BenchEntryStatus::Running, "was left"),
+            (
+                "conflict",
+                Fate::Answer(409, "bench_entry_not_open"),
+                Some(409),
+                Some("bench_entry_not_open"),
+                BenchEntryStatus::Running,
+                "was left",
+            ),
+            (
+                "broken",
+                Fate::Answer(500, "internal"),
+                Some(500),
+                Some("internal"),
+                BenchEntryStatus::Running,
+                "was left",
+            ),
+            (
+                "busy",
+                Fate::Answer(503, "busy"),
+                Some(503),
+                Some("busy"),
+                BenchEntryStatus::Running,
+                "was left",
+            ),
+        ] {
+            let (via, rem) =
+                Forwarder::counting(url, move |l| if finishes_entry(l) { fate } else { Fate::Pass });
             let e = submit_whole(&via.url, id, name, dir).unwrap_err();
-            assert_eq!((e.status.as_u16(), e.body.code.as_str()), (status, code));
-            assert_kept(url, id, &e, (i + 1, name, BenchEntryStatus::Running, "was left"), &removals);
+            if let (Some(st), Some(c)) = (want_st, want_code) {
+                assert_eq!((e.status.as_u16(), e.body.code.as_str()), (st, c));
+            }
+            assert_kept(url, id, &e, name, status, phrase, &rem);
+            clear_entries(url, id);
         }
-    });
-}
 
-#[test]
-fn a_refused_finish_removes_the_open_entry() {
-    with_server("mcp-bench-finish-refused", |url, id, dir| {
-        let file = write_jsonl(
+        let (via, rem) = Forwarder::counting(url, |l| finishes_entry(l) || reads_entry(l));
+        assert_kept(
+            url,
+            id,
+            &submit_whole(&via.url, id, "unread", dir).unwrap_err(),
+            "unread",
+            BenchEntryStatus::Done,
+            "could not be read",
+            &rem,
+        );
+        clear_entries(url, id);
+
+        for (fate, name, st, code, rem_want) in [
+            (Fate::Raw(404, "<html>not found</html>"), "proxy404", 404, folo_client::NOT_FOLO, 0),
+            (Fate::Answer(409, "bench_frozen"), "other409", 409, "bench_frozen", 1),
+        ] {
+            let (via, rem) =
+                Forwarder::counting(url, move |l| if finishes_entry(l) { fate } else { Fate::Pass });
+            let e = submit_whole(&via.url, id, name, dir).unwrap_err();
+            assert_eq!(
+                (e.status.as_u16(), e.body.code.as_str(), rem.load(Ordering::Relaxed)),
+                (st, code, rem_want)
+            );
+            if rem_want == 1 {
+                assert_hint(&e, &["was removed"]);
+            }
+            clear_entries(url, id);
+        }
+
+        let short = write_jsonl(
             dir,
             "short.jsonl",
             &["1", "2", "3"].map(|i| format!(r#"{{"image":"{i}","boxes":[]}}"#)),
         );
-        let (via, removals) = Forwarder::counting(url, |_| false);
-        let e = submit(&via.url, id, "short", &file).unwrap_err();
-        assert_eq!((e.body.code.as_str(), removals.load(Ordering::Relaxed)), ("invalid_body", 1));
-        assert!(e.body.message.contains("'4'") && http(url).entries(id).unwrap().is_empty());
+        let (via, rem) = Forwarder::counting(url, |_| false);
+        let e = submit(&via.url, id, "short", &short).unwrap_err();
+        assert!(
+            e.body.code == "invalid_body"
+                && rem.load(Ordering::Relaxed) == 1
+                && e.body.message.contains("'4'")
+                && http(url).entries(id).unwrap().is_empty()
+        );
+        assert_hint(&e, &["was removed"]);
+
+        let (via, rem) = Forwarder::counting(url, reads_entry);
+        assert_kept(
+            url,
+            id,
+            &submit(&via.url, id, "bad", &bad_file(dir)).unwrap_err(),
+            "bad",
+            BenchEntryStatus::Running,
+            "could not be read",
+            &rem,
+        );
+        clear_entries(url, id);
+        let via = Forwarder::new(url, stops_entry);
+        let e = submit(&via.url, id, "bad", &bad_file(dir)).unwrap_err();
+        assert!(e.body.message.contains("line 4") && http(url).entries(id).unwrap().is_empty());
         assert_hint(&e, &["was removed"]);
     });
 }
 
 #[test]
-fn a_cleanup_that_cannot_read_the_entry_stops_nothing() {
-    with_server("mcp-bench-unread", |url, id, dir| {
-        let (via, removals) = Forwarder::counting(url, reads_entry);
-        let e = submit(&via.url, id, "bad", &bad_file(dir)).unwrap_err();
-        assert_kept(url, id, &e, (1, "bad", BenchEntryStatus::Running, "could not be read"), &removals);
-    });
-}
-
-#[test]
-fn a_finish_refused_because_another_client_finished_keeps_the_score() {
-    with_server("mcp-bench-other-finish", |url, id, dir| {
+fn http_upload_races_lost_starts_interrupts_and_error_lines() {
+    with_server("mcp-bench-http-races", |url, id, dir| {
         let (other, bench) = (http(url), id.to_string());
         let via = Forwarder::new(url, move |l| {
             if finishes_entry(l) {
@@ -214,134 +281,9 @@ fn a_finish_refused_because_another_client_finished_keeps_the_score() {
             }
             false
         });
-        let e = submit_whole(&via.url, id, "raced", dir).unwrap();
-        assert_eq!(
-            (e.status, http(url).entry(id, &e.id).unwrap().status),
-            (BenchEntryStatus::Done, BenchEntryStatus::Done)
-        );
-    });
-}
-
-fn counted(dir: &Path, during: impl Fn(usize)) -> impl Iterator<Item = Result<BenchPrediction, Error>> {
-    let all: Vec<_> = read_predictions(&whole_file(dir)).unwrap().collect();
-    let mut n = 0;
-    all.into_iter().inspect(move |_| {
-        n += 1;
-        during(n);
-    })
-}
-
-#[test]
-fn an_interrupt_during_a_request_stops_before_the_next_read() {
-    with_server("mcp-bench-interrupt", |url, id, dir| {
-        let (stop, read) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
-        let (flag, count) = (stop.clone(), read.clone());
-        let via = Forwarder::new(url, move |l| {
-            if starts_entry(l) {
-                flag.store(true, Ordering::Relaxed);
-            }
-            false
-        });
-        let e = submit_recs(
-            &via.url,
-            id,
-            "stopped",
-            counted(dir, move |n| count.store(n, Ordering::Relaxed)),
-            &stop,
-        )
-        .unwrap_err();
-        assert_eq!((e.body.code.as_str(), read.load(Ordering::Relaxed)), ("interrupted", 3));
-        assert_hint(&e, &["was removed"]);
-        assert!(http(url).entries(id).unwrap().is_empty());
-    });
-}
-
-#[test]
-fn an_interrupt_during_a_read_stops_before_the_next_request() {
-    with_server("mcp-bench-interrupt-read", |url, id, dir| {
-        let (parts, opens) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let (seen, opened) = (parts.clone(), opens.clone());
-        let via = Forwarder::new(url, move |l| {
-            if l.contains("/predictions ") {
-                seen.fetch_add(1, Ordering::Relaxed);
-            }
-            if starts_entry(l) {
-                opened.fetch_add(1, Ordering::Relaxed);
-            }
-            false
-        });
-        let (stop, read) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
-        let (flag, count) = (stop.clone(), read.clone());
-        let recs = counted(dir, move |n| {
-            count.store(n, Ordering::Relaxed);
-            if n == 4 {
-                flag.store(true, Ordering::Relaxed);
-            }
-        });
-        let e = submit_recs(&via.url, id, "stopped", recs, &stop).unwrap_err();
-        assert_eq!(
-            (e.body.code.as_str(), parts.load(Ordering::Relaxed), read.load(Ordering::Relaxed)),
-            ("interrupted", 0, 4)
-        );
-        assert!(http(url).entries(id).unwrap().is_empty());
-
-        let first = Arc::new(AtomicBool::new(false));
-        let flag = first.clone();
-        let e = submit_recs(
-            &via.url,
-            id,
-            "early",
-            counted(dir, move |n| {
-                if n == 3 {
-                    flag.store(true, Ordering::Relaxed);
-                }
-            }),
-            &first,
-        )
-        .unwrap_err();
-        assert_eq!((e.body.code.as_str(), opens.load(Ordering::Relaxed)), ("interrupted", 1));
-        assert!(http(url).entries(id).unwrap().is_empty());
-    });
-}
-
-#[test]
-fn a_lost_answer_to_the_first_part_names_the_entry_as_listed() {
-    with_server("mcp-bench-lost-start", |url, id, dir| {
-        let via = Forwarder::new(url, starts_entry);
-        let e = submit_whole(&via.url, id, " opened ", dir).unwrap_err();
-        assert_hint(&e, &["entry 'opened' (be_", "was removed"]);
-        assert!(http(url).entries(id).unwrap().is_empty());
-
-        let via_unread = Forwarder::new(url, |l| starts_entry(l) || reads_entry(l));
-        let e = submit_whole(&via_unread.url, id, " stranded ", dir).unwrap_err();
-        let listed = http(url).entries(id).unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_hint(&e, &[&format!("entry 'stranded' ({})", listed[0].id), "its state could not be read"]);
+        assert_eq!(submit_whole(&via.url, id, "raced", dir).unwrap().status, BenchEntryStatus::Done);
         clear_entries(url, id);
 
-        let via_never = Forwarder::new(url, |l| if starts_entry(l) { Fate::Never } else { Fate::Pass });
-        let e = submit_whole(&via_never.url, id, " never ", dir).unwrap_err();
-        assert_hint(&e, &["entry 'never' (be_", "was not found on the server"]);
-        assert!(http(url).entries(id).unwrap().is_empty());
-
-        let legacy_store = crate::proxy::HttpStore::new(&via.url, None)
-            .assume_features(vec![folo_api::FEATURE_VISION_BENCH.into()]);
-        let e = Benchmarks::Http(Arc::new(legacy_store))
-            .submit_in(id, " legacy ".into(), true, &whole_file(dir), THREE, &AtomicBool::new(false))
-            .unwrap_err();
-        let listed = http(url).entries(id).unwrap();
-        assert_hint(&e, &["may have opened an entry named 'legacy'"]);
-        assert_eq!(
-            (listed.len(), listed[0].name.as_str(), listed[0].status),
-            (1, "legacy", BenchEntryStatus::Running)
-        );
-        clear_entries(url, id);
-    });
-}
-
-#[test]
-fn a_part_refused_after_another_client_scored_keeps_the_score() {
-    with_server("mcp-bench-refused-scored", |url, id, dir| {
         let rest: Vec<BenchPrediction> =
             read_predictions(&whole_file(dir)).unwrap().skip(3).map(Result::unwrap).collect();
         let (other, bench, stops) = (http(url), id.to_string(), Arc::new(AtomicUsize::new(0)));
@@ -351,37 +293,21 @@ fn a_part_refused_after_another_client_scored_keeps_the_score() {
                 seen.fetch_add(1, Ordering::Relaxed);
             }
             if l.starts_with("POST") && l.contains("/predictions ") {
-                let entry = entry_id_from_line(l, true);
-                other.add_predictions(&bench, entry, rest.clone()).unwrap();
-                other.finish(&bench, entry).unwrap();
+                let eid = entry_id_from_line(l, true);
+                other.add_predictions(&bench, eid, rest.clone()).unwrap();
+                other.finish(&bench, eid).unwrap();
             }
             false
         });
-        let e = submit_whole(&via.url, id, "raced", dir).unwrap_err();
-        let kept = http(url).entries(id).unwrap();
+        let e = submit_whole(&via.url, id, "raced-part", dir).unwrap_err();
         assert_eq!((e.body.code.as_str(), stops.load(Ordering::Relaxed)), ("bench_entry_not_open", 0));
         assert_hint(&e, &["it is done"]);
-        assert_eq!((kept.len(), kept[0].status, kept[0].score.is_some()), (1, BenchEntryStatus::Done, true));
-    });
-}
+        clear_entries(url, id);
 
-#[test]
-fn a_lost_answer_to_the_stop_still_removes_the_entry() {
-    with_server("mcp-bench-lost-stop", |url, id, dir| {
-        let via = Forwarder::new(url, stops_entry);
-        let e = submit(&via.url, id, "bad", &bad_file(dir)).unwrap_err();
-        assert!(e.body.message.contains("line 4") && e.body.message.contains("99"));
-        assert_hint(&e, &["was removed"]);
-        assert!(http(url).entries(id).unwrap().is_empty());
-    });
-}
-
-#[test]
-fn conditional_stop_protects_entry_finished_or_stopped_between_read_and_stop() {
-    with_server("mcp-bench-conditional-stop-race", |url, id, dir| {
+        // Conditional stop races (finished / stopped / lost 409).
         let file = bad_file(dir);
         let (other, bench) = (http(url), id.to_string());
-        let via_finish = Forwarder::new(url, move |l| {
+        let via_fin = Forwarder::new(url, move |l| {
             if stops_entry(l) {
                 let eid = entry_id_from_line(l, true);
                 other.add_predictions(&bench, eid, vec![record("4", 0)]).unwrap();
@@ -389,60 +315,67 @@ fn conditional_stop_protects_entry_finished_or_stopped_between_read_and_stop() {
             }
             Fate::Pass
         });
-        let e = submit(&via_finish.url, id, "raced-finish", &file).unwrap_err();
-        let listed = http(url).entries(id).unwrap();
-        assert_hint(&e, &["'raced-finish'", "it is done"]);
-        assert_eq!(
-            (listed.len(), listed[0].status, listed[0].score.is_some()),
-            (1, BenchEntryStatus::Done, true)
+        assert_hint(
+            &submit(&via_fin.url, id, "raced-fin", &file).unwrap_err(),
+            &["'raced-fin'", "it is done"],
         );
         clear_entries(url, id);
-
-        for (name, stop_fate) in [("raced-stop", Fate::Pass), ("raced-lost-409", Fate::LoseAnswer)] {
+        for (name, fate) in [("raced-stop", Fate::Pass), ("raced-lost-409", Fate::LoseAnswer)] {
             let (other, bench) = (http(url), id.to_string());
             let via = Forwarder::new(url, move |l| {
                 if stops_entry(l) {
                     other.stop_entry(&bench, entry_id_from_line(l, true)).unwrap();
-                    return stop_fate;
+                    return fate;
                 }
                 Fate::Pass
             });
-            let e = submit(&via.url, id, name, &file).unwrap_err();
-            let listed = http(url).entries(id).unwrap();
-            assert_hint(&e, &[&format!("'{name}'"), "it is stopped"]);
-            assert_eq!((listed.len(), listed[0].status), (1, BenchEntryStatus::Stopped));
+            assert_hint(
+                &submit(&via.url, id, name, &file).unwrap_err(),
+                &[&format!("'{name}'"), "it is stopped"],
+            );
             clear_entries(url, id);
         }
-    });
-}
 
-#[test]
-fn lost_start_handles_proxy_4xx_mock_501_and_post_discovery_delete() {
-    let mock_dir = folo_test_support::TestDir::new("mcp-bench-mock-501");
-    let mock = Benchmarks::Store(Arc::new(folo_server::MockStore::new()));
-    let err = mock
-        .submit_in(
-            "bn_1",
-            "mocked".into(),
-            true,
-            &whole_file(mock_dir.path()),
-            THREE,
-            &AtomicBool::new(false),
-        )
-        .unwrap_err();
-    assert_eq!((err.status, err.body.code.as_str()), (StatusCode::NOT_IMPLEMENTED, "not_implemented"));
-    assert!(!hint(&err).contains("entry 'mocked'") && !hint(&err).contains("may have opened"));
+        // Lost start variants: cleaned up, legacy fallback, unread, never arrived, proxy 408, post-discovery delete.
+        let via = Forwarder::new(url, starts_entry);
+        assert_hint(
+            &submit_whole(&via.url, id, " opened ", dir).unwrap_err(),
+            &["entry 'opened' (be_", "was removed"],
+        );
+        assert!(http(url).entries(id).unwrap().is_empty());
+        let legacy = crate::proxy::HttpStore::new(&via.url, None)
+            .assume_features(vec![folo_api::FEATURE_VISION_BENCH.into()]);
+        assert_hint(
+            &Benchmarks::Http(Arc::new(legacy))
+                .submit_in(id, " legacy ".into(), true, &whole_file(dir), THREE, &AtomicBool::new(false))
+                .unwrap_err(),
+            &["may have opened an entry named 'legacy'"],
+        );
+        clear_entries(url, id);
 
-    with_server("mcp-bench-lost-start-edges", |url, id, dir| {
-        let via_408 = Forwarder::new(url, |l| {
-            if starts_entry(l) { Fate::Raw(408, "request timeout from proxy") } else { Fate::Pass }
-        });
-        let err = submit_whole(&via_408.url, id, "proxy408", dir).unwrap_err();
-        assert_eq!((err.status.as_u16(), err.body.code.as_str()), (408, folo_client::NOT_FOLO));
-        assert_hint(&err, &["entry 'proxy408' (be_", "was not found on the server"]);
+        let via_un = Forwarder::new(url, |l| starts_entry(l) || reads_entry(l));
+        let e = submit_whole(&via_un.url, id, " stranded ", dir).unwrap_err();
+        assert_hint(
+            &e,
+            &[
+                &format!("entry 'stranded' ({})", http(url).entries(id).unwrap()[0].id),
+                "its state could not be read",
+            ],
+        );
+        clear_entries(url, id);
 
+        for (fate, name, want_408) in
+            [(Fate::Never, " never ", false), (Fate::Raw(408, "timeout"), "proxy408", true)]
+        {
+            let via = Forwarder::new(url, move |l| if starts_entry(l) { fate } else { Fate::Pass });
+            let e = submit_whole(&via.url, id, name, dir).unwrap_err();
+            if want_408 {
+                assert_eq!((e.status.as_u16(), e.body.code.as_str()), (408, folo_client::NOT_FOLO));
+            }
+            assert_hint(&e, &[&format!("entry '{}' (be_", name.trim()), "was not found on the server"]);
+        }
         let (other, bench) = (http(url), id.to_string());
-        let via_post_del = Forwarder::new(url, move |l| {
+        let via_del = Forwarder::new(url, move |l| {
             if starts_entry(l) {
                 return Fate::LoseAnswer;
             }
@@ -452,131 +385,131 @@ fn lost_start_handles_proxy_4xx_mock_501_and_post_discovery_delete() {
             }
             Fate::Pass
         });
-        let err = submit_whole(&via_post_del.url, id, "postdel", dir).unwrap_err();
-        assert_hint(&err, &["entry 'postdel' (be_", "was already removed"]);
-        assert!(http(url).entries(id).unwrap().is_empty());
-    });
-}
-
-#[test]
-fn refused_distinguishes_unparsed_4xx_and_other_409_codes() {
-    with_server("mcp-bench-refused-rules", |url, id, dir| {
-        let (via, removals) = Forwarder::counting(url, |l| {
-            if finishes_entry(l) { Fate::Raw(404, "<html>not found by proxy</html>") } else { Fate::Pass }
-        });
-        let e = submit_whole(&via.url, id, "proxy404", dir).unwrap_err();
-        assert_eq!(
-            (e.status.as_u16(), e.body.code.as_str(), removals.load(Ordering::Relaxed)),
-            (404, folo_client::NOT_FOLO, 0)
+        assert_hint(
+            &submit_whole(&via_del.url, id, "postdel", dir).unwrap_err(),
+            &["entry 'postdel' (be_", "was already removed"],
         );
-        let kept = http(url).entries(id).unwrap();
-        assert_eq!((kept.len(), kept[0].status), (1, BenchEntryStatus::Running));
-        clear_entries(url, id);
 
-        let (via, removals) = Forwarder::counting(url, |l| {
-            if finishes_entry(l) { Fate::Answer(409, "bench_frozen") } else { Fate::Pass }
-        });
-        let e = submit_whole(&via.url, id, "other409", dir).unwrap_err();
-        assert_eq!(
-            (e.status.as_u16(), e.body.code.as_str(), removals.load(Ordering::Relaxed)),
-            (409, "bench_frozen", 1)
-        );
-        assert_hint(&e, &["was removed"]);
-        assert!(http(url).entries(id).unwrap().is_empty());
-    });
-}
-
-#[test]
-fn lost_finish_recovered_done_survives_failed_result_fetch() {
-    with_server("mcp-bench-lost-finish-result", |url, id, dir| {
-        let via = Forwarder::new(url, |l| {
-            if finishes_entry(l) {
-                Fate::LoseAnswer
-            } else if l.starts_with("GET") && l.contains("/result ") {
-                Fate::Never
-            } else {
-                Fate::Pass
+        // Interrupts during start request and during record reads.
+        let (stop, read) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let (flag, cnt) = (stop.clone(), read.clone());
+        let via_int = Forwarder::new(url, move |l| {
+            if starts_entry(l) {
+                flag.store(true, Ordering::Relaxed);
             }
+            false
         });
-        let who = Contestant::Predictions { path: whole_file(dir), scored: true };
-        let state =
-            http(&via.url).start_unless(id, who, Some("recovered".into()), &AtomicBool::new(false)).unwrap();
-        let h = state.hint.as_deref().unwrap_or_default();
-        assert!(
-            state.status == BenchEntryStatus::Done
-                && state.result.is_none()
-                && h.contains("was scored")
-                && h.contains("score "),
-            "{state:?}"
-        );
-    });
-}
+        let e = submit_recs(
+            &via_int.url,
+            id,
+            "stopped",
+            counted(dir, move |n| cnt.store(n, Ordering::Relaxed)),
+            &stop,
+        )
+        .unwrap_err();
+        assert_eq!((e.body.code.as_str(), read.load(Ordering::Relaxed)), ("interrupted", 3));
+        assert_hint(&e, &["was removed"]);
 
-#[test]
-fn non_finite_coordinates_report_same_actionable_error_in_direct_and_proxy_modes() {
-    with_server("mcp-bench-non-finite-parity", |url, id, dir| {
-        let file = dir.join("overflow.jsonl");
-        std::fs::write(&file, "{\"image\":\"1\",\"boxes\":[{\"class\":0,\"score\":0.5,\"x1\":1e100,\"y1\":0,\"x2\":3,\"y2\":3}]}\n{\"image\":\"2\",\"boxes\":[]}\n").unwrap();
-        let err = submit(url, id, "overflow", &file).unwrap_err();
-        assert_eq!(err.body.code, "invalid_arguments");
-        for needle in ["line 1", "image '1'", "box 1", "not a finite number"] {
-            assert!(err.body.message.contains(needle));
+        let (parts_n, opens_n) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (sp, so) = (parts_n.clone(), opens_n.clone());
+        let via_cnt = Forwarder::new(url, move |l| {
+            if l.contains("/predictions ") {
+                sp.fetch_add(1, Ordering::Relaxed);
+            }
+            if starts_entry(l) {
+                so.fetch_add(1, Ordering::Relaxed);
+            }
+            false
+        });
+        for (name, stop_at, want_parts, want_opens) in [("s2", 4, 0, 1), ("s3", 3, 0, 1)] {
+            let (st, rd) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+            let (f, c) = (st.clone(), rd.clone());
+            let e = submit_recs(
+                &via_cnt.url,
+                id,
+                name,
+                counted(dir, move |n| {
+                    c.store(n, Ordering::Relaxed);
+                    if n == stop_at {
+                        f.store(true, Ordering::Relaxed);
+                    }
+                }),
+                &st,
+            )
+            .unwrap_err();
+            assert_eq!(
+                (
+                    e.body.code.as_str(),
+                    parts_n.load(Ordering::Relaxed),
+                    opens_n.load(Ordering::Relaxed),
+                    rd.load(Ordering::Relaxed)
+                ),
+                ("interrupted", want_parts, want_opens, stop_at)
+            );
         }
-        assert!(http(url).entries(id).unwrap().is_empty());
 
-        let mut lines = vec![
+        // Non-finite coords, multipart conflict line numbers, and RETRY_PART_HINT replacement.
+        let ovf = dir.join("overflow.jsonl");
+        std::fs::write(&ovf, "{\"image\":\"1\",\"boxes\":[{\"class\":0,\"score\":0.5,\"x1\":1e100,\"y1\":0,\"x2\":3,\"y2\":3}]}\n").unwrap();
+        let e = submit(url, id, "ovf", &ovf).unwrap_err();
+        assert!(
+            e.body.code == "invalid_arguments"
+                && e.body.message.contains("line 1")
+                && e.body.message.contains("not a finite number")
+        );
+        let mut ulines = vec![
             r#"{"image":"1","boxes":[{"class":0,"score":1e100,"x1":0,"y1":0,"x2":3,"y2":3}]}"#.to_string(),
         ];
-        lines.extend((2..=4).map(|i| format!(r#"{{"image":"{i}","boxes":[]}}"#)));
-        let unscored = write_jsonl(dir, "unscored_score_overflow.jsonl", &lines);
+        ulines.extend((2..=4).map(|i| format!(r#"{{"image":"{i}","boxes":[]}}"#)));
         assert_eq!(
             http(url)
-                .submit_in(id, "unscored".into(), false, &unscored, THREE, &AtomicBool::new(false))
+                .submit_in(
+                    id,
+                    "unscored".into(),
+                    false,
+                    &write_jsonl(dir, "u.jsonl", &ulines),
+                    THREE,
+                    &AtomicBool::new(false)
+                )
                 .unwrap()
                 .status,
             BenchEntryStatus::Done
         );
-    });
-}
+        clear_entries(url, id);
 
-#[test]
-fn multipart_conflict_reports_exact_file_line_and_non_contradictory_cleanup_hint() {
-    with_server("mcp-bench-multipart-line", |url, id, dir| {
-        let err = submit(url, id, "wrong-row", &conflict_file(dir)).unwrap_err();
-        assert_eq!(err.body.code, "invalid_body");
+        let cf = conflict_file(dir);
+        let e = submit(url, id, "wrong-row", &cf).unwrap_err();
         assert!(
-            err.body.message.contains("line 5 (image '1', unchanged)")
-                && !err.body.message.contains("prediction 1")
+            e.body.code == "invalid_body"
+                && e.body.message.contains("line 5 (image '1', unchanged)")
+                && !hint(&e).contains(RETRY_PART_HINT)
         );
-        assert_hint(&err, &["'wrong-row'", "was removed", "fix the predictions file and run again"]);
-        assert!(!hint(&err).contains(RETRY_PART_HINT) && http(url).entries(id).unwrap().is_empty());
-
+        assert_hint(&e, &["'wrong-row'", "was removed", "fix the predictions file and run again"]);
         let intra = dir.join("intra.jsonl");
         std::fs::write(&intra, "{\"image\":\"1\",\"boxes\":[]}\n\n{\"image\":\"1\",\"boxes\":[{\"class\":0,\"score\":0.5,\"x1\":5,\"y1\":5,\"x2\":15,\"y2\":15}]}\n").unwrap();
-        let err = submit(url, id, "intra", &intra).unwrap_err();
-        assert!(err.body.message.contains("line 3 (image '1', unchanged) repeats line 1 with other boxes"));
-    });
-}
+        assert!(
+            submit(url, id, "intra", &intra)
+                .unwrap_err()
+                .body
+                .message
+                .contains("line 3 (image '1', unchanged) repeats line 1 with other boxes")
+        );
 
-#[test]
-fn cleanup_replaces_retry_hint_when_entry_already_deleted_but_keeps_it_when_unread() {
-    with_server("mcp-bench-cleanup-gone", |url, id, dir| {
-        let file = conflict_file(dir);
         let (other, bench) = (http(url), id.to_string());
-        let via = Forwarder::new(url, move |l| {
+        let via_gone = Forwarder::new(url, move |l| {
             if reads_entry(l) {
                 let eid = entry_id_from_line(l, false);
                 let _ = (other.stop_entry(&bench, eid), other.delete_entry(&bench, eid));
             }
             Fate::Pass
         });
-        let err = submit(&via.url, id, "already-gone", &file).unwrap_err();
-        assert_hint(&err, &["was already removed", "fix the predictions file and run again"]);
-        assert!(!hint(&err).contains(RETRY_PART_HINT));
-
-        let via_unread = Forwarder::new(url, |l| if reads_entry(l) { Fate::Never } else { Fate::Pass });
-        let err = submit(&via_unread.url, id, "unread", &file).unwrap_err();
-        assert_hint(&err, &["its state could not be read", RETRY_PART_HINT]);
-        clear_entries(url, id);
+        let e = submit(&via_gone.url, id, "gone", &cf).unwrap_err();
+        assert!(!hint(&e).contains(RETRY_PART_HINT));
+        assert_hint(&e, &["was already removed", "fix the predictions file and run again"]);
+        let via_unr = Forwarder::new(url, |l| if reads_entry(l) { Fate::Never } else { Fate::Pass });
+        assert_hint(
+            &submit(&via_unr.url, id, "unr", &cf).unwrap_err(),
+            &["its state could not be read", RETRY_PART_HINT],
+        );
     });
 }

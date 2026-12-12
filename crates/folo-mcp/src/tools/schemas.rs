@@ -46,6 +46,28 @@ fn simplify_optional_prop(p: &mut JsonObject) {
     }
 }
 
+fn strip_docs(v: &mut Value, drop_required: bool, fold_enums: bool) {
+    match v {
+        Value::Object(o) => {
+            o.remove("description");
+            o.remove("title");
+            if drop_required {
+                o.remove("required");
+            }
+            if fold_enums {
+                const_enum(o);
+            }
+            for (k, child) in o.iter_mut() {
+                if !matches!(k.as_str(), "enum" | "const" | "examples") {
+                    strip_docs(child, drop_required, fold_enums);
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|c| strip_docs(c, drop_required, fold_enums)),
+        _ => {}
+    }
+}
+
 /// [`input`] of a labeling tool, shrunk further: a `oneOf` of string constants becomes an `enum`, the `$defs`
 /// lose their descriptions (the field's own description says what the values mean), as output schemas do, empty
 /// defaults (`null`, `false`, `""`, `[]`, `{}`) and `null` in the types of optional fields go (a field that is
@@ -55,30 +77,12 @@ pub(super) fn terse_input<T: JsonSchema + 'static>() -> JsonObject {
     s.remove("description");
     s.remove("title");
     if let Some(Value::Object(defs)) = s.get_mut("$defs") {
-        fn strip_def_docs(v: &mut Value) {
-            match v {
-                Value::Object(o) => {
-                    o.remove("description");
-                    o.remove("title");
-                    const_enum(o);
-                    for (k, child) in o.iter_mut() {
-                        if !matches!(k.as_str(), "enum" | "const" | "examples") {
-                            strip_def_docs(child);
-                        }
-                    }
-                }
-                Value::Array(a) => a.iter_mut().for_each(strip_def_docs),
-                _ => {}
-            }
-        }
         for d in defs.values_mut() {
-            strip_def_docs(d);
-            if let Some(o) = d.as_object_mut()
-                && let Some(Value::Object(props)) = o.get_mut("properties")
+            strip_docs(d, false, true);
+            if let Some(props) =
+                d.as_object_mut().and_then(|o| o.get_mut("properties")).and_then(Value::as_object_mut)
             {
-                for p in props.values_mut().filter_map(Value::as_object_mut) {
-                    simplify_optional_prop(p);
-                }
+                props.values_mut().filter_map(Value::as_object_mut).for_each(simplify_optional_prop);
             }
         }
     }
@@ -97,24 +101,8 @@ pub(super) fn terse_input<T: JsonSchema + 'static>() -> JsonObject {
 /// [`output`] of a labeling tool, without descriptions or `required` lists: docs/MCP.md documents the fields,
 /// whose names say what they are, and a result always has them all (`null` when absent).
 pub(super) fn terse_output<T: JsonSchema + 'static>() -> JsonObject {
-    fn strip(v: &mut Value) {
-        match v {
-            Value::Object(o) => {
-                o.remove("description");
-                o.remove("title");
-                o.remove("required");
-                for (k, child) in o.iter_mut() {
-                    if !matches!(k.as_str(), "enum" | "const" | "examples") {
-                        strip(child);
-                    }
-                }
-            }
-            Value::Array(a) => a.iter_mut().for_each(strip),
-            _ => {}
-        }
-    }
     let mut v = Value::Object(output::<T>());
-    strip(&mut v);
+    strip_docs(&mut v, true, false);
     let Value::Object(s) = v else { unreachable!("an object stays an object") };
     s
 }
@@ -198,20 +186,16 @@ pub(super) fn train_input() -> JsonObject {
 /// `generated`), forbids `split` outside `dataset_id`, and bounds `generated.classes` to 1..=8 unique strings.
 pub(super) fn create_benchmark_input() -> JsonObject {
     let mut s = terse_input::<CreateBenchmarkArgs>();
-    if let Some(props) = s
+    if let Some(classes) = s
         .get_mut("$defs")
         .and_then(|d| d.get_mut("GeneratedBenchSourceArgs"))
         .and_then(|g| g.get_mut("properties"))
+        .and_then(|p| p.get_mut("classes"))
         .and_then(Value::as_object_mut)
     {
-        for p in props.values_mut().filter_map(Value::as_object_mut) {
-            simplify_optional_prop(p);
-        }
-        if let Some(classes) = props.get_mut("classes").and_then(Value::as_object_mut) {
-            classes.insert("minItems".into(), json!(1));
-            classes.insert("maxItems".into(), json!(8));
-            classes.insert("uniqueItems".into(), json!(true));
-        }
+        classes.insert("minItems".into(), json!(1));
+        classes.insert("maxItems".into(), json!(8));
+        classes.insert("uniqueItems".into(), json!(true));
     }
     s.insert(
         "oneOf".into(),
@@ -280,43 +264,19 @@ pub(super) fn world_session_open_input() -> JsonObject {
     {
         ckpt.insert("enum".into(), json!(["best", "last"]));
     }
+    let branch = |req: &[&str], forbid: &[&str]| {
+        let not: Vec<Value> = forbid.iter().map(|k| json!({ "required": [k] })).collect();
+        json!({ "required": req, "not": { "anyOf": not } })
+    };
     s.insert(
         "oneOf".into(),
         json!([
-            {
-                "required": ["model_id", "init"],
-                "not": {
-                    "anyOf": [
-                        { "required": ["run_id"] },
-                        { "required": ["checkpoint"] },
-                        { "required": ["reset_session_id"] },
-                        { "required": ["close_session_id"] }
-                    ]
-                }
-            },
-            {
-                "required": ["run_id", "init"],
-                "not": {
-                    "anyOf": [
-                        { "required": ["model_id"] },
-                        { "required": ["reset_session_id"] },
-                        { "required": ["close_session_id"] }
-                    ]
-                }
-            },
-            {
-                "required": ["reset_session_id"],
-                "not": {
-                    "anyOf": [
-                        { "required": ["model_id"] },
-                        { "required": ["run_id"] },
-                        { "required": ["checkpoint"] },
-                        { "required": ["close_session_id"] },
-                        { "required": ["denoise_steps"] },
-                        { "required": ["solver"] }
-                    ]
-                }
-            },
+            branch(&["model_id", "init"], &["run_id", "checkpoint", "reset_session_id", "close_session_id"]),
+            branch(&["run_id", "init"], &["model_id", "reset_session_id", "close_session_id"]),
+            branch(
+                &["reset_session_id"],
+                &["model_id", "run_id", "checkpoint", "close_session_id", "denoise_steps", "solver"]
+            ),
             { "required": ["close_session_id"], "maxProperties": 1 }
         ]),
     );

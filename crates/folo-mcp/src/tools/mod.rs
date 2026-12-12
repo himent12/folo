@@ -296,14 +296,10 @@ pub fn describe() -> Value {
 }
 
 #[cfg(test)]
-mod bench_compare_tests;
-#[cfg(test)]
 mod bench_tests;
 #[cfg(test)]
 mod label_tests;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod world_security_tests;
 #[cfg(test)]
 mod world_tests;

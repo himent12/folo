@@ -44,7 +44,7 @@ One `ToolDef` per tool in `TOOLS` (`src/tools/mod.rs`), dispatched by name in `s
 | `datasets.rs` | `list_datasets`, `get_dataset` (error-bucket-first issue collection), `list_dataset_issues`, `list_dataset_images`, `register_dataset`, `create_synthetic_dataset`; all three paged list handlers validate paging upfront before store access |
 | `curate.rs` | `audit_dataset` (exact + perceptual dHash leakage), `merge_datasets`, `filter_dataset` |
 | `dataset_export.rs` | `dataset_export` (COCO Detection JSON export with split selection, `copy`/`link`/`reference` image modes, `--confine`, and `--mock`/remote guards) |
-| `models.rs`, `models_tests.rs`, `models_thresholds_tests.rs` | `list_models`, `val`, `predict`, `predict_batch`, `export`, plus upfront validation, option-forwarding, and calibrated threshold tests |
+| `models.rs`, `models_tests.rs` | `list_models`, `val`, `predict`, `predict_batch`, `export`, plus upfront validation, option-forwarding, and calibrated threshold tests |
 | `runs.rs` | `train` (and resume), `run_status`, `list_runs`, `stop_run`, `reorder_run`, `compare_runs` |
 | `cloud.rs` | `cloud_connections`, `cloud_offers`, `cloud_instances`, `cloud_terminate` |
 | `label.rs` | The ten labeling tools on `crate::label::Labels`: path handling, `--confine` of a job's images (and the refusals through a server), MCP hints, the `view_label_image` image content |
@@ -53,7 +53,7 @@ One `ToolDef` per tool in `TOOLS` (`src/tools/mod.rs`), dispatched by name in `s
 | `tests.rs` | Unit tests, including the tool count the docs state |
 | `label_tests.rs` | The labeling tools with a scripted agent: in process, through a loopback `folo serve` (also an older one without the image filters and revisions), revisions against a gated run, `--confine` |
 | `bench_tests.rs` | The benchmark tools in process and through a loopback `folo serve` (a benchmark, a file of predictions scored, the refusals), and the mock without benchmarks |
-| `world_tests.rs`, `world_security_tests.rs` | The nine world-model tools and `folo://world/*` resources against `MockStore`, `RealStore` (tiny 32×32 CPU MPC workflow), and loopback `folo serve` via `HttpStore`, plus `--read-only` side-effect invariance, embedded & local-proxy `--confine`, shutdown coordination, optional image fetch resilience, stalled `wait_seconds` deadline bounds, payload byte budgets, `oneOf` input schema validation, and non-finite reward handling |
+| `world_tests.rs` | The nine world-model tools and `folo://world/*` resources against `MockStore`, `RealStore` (tiny 32×32 CPU MPC workflow), and loopback `folo serve` via `HttpStore`, plus `--read-only` side-effect invariance, embedded & local-proxy `--confine`, shutdown coordination, optional image fetch resilience, stalled `wait_seconds` deadline bounds, payload byte budgets, `oneOf` input schema validation, and non-finite reward handling |
 
 ### How the flags are applied
 

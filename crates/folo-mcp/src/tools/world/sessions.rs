@@ -37,30 +37,27 @@ fn shutting_down_err() -> Error {
     )
 }
 
+fn frame_too_large_err() -> Error {
+    Error::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+        format!("frame_base64 exceeds maximum decoded size of {MAX_FRAME_BASE64_BYTES} bytes"),
+    )
+}
+
 /// Validates `WorldSessionInit::FrameBase64` byte size upfront before uploading over HTTP or decoding.
 fn validate_init_frame_base64(init: Option<&WorldSessionInit>) -> Result<(), Error> {
-    let Some(WorldSessionInit::FrameBase64 { png_base64 }) = init else {
-        return Ok(());
-    };
+    let Some(WorldSessionInit::FrameBase64 { png_base64 }) = init else { return Ok(()) };
     let trimmed = png_base64.trim();
     if trimmed.is_empty() {
         return Err(invalid_arguments("png_base64 must not be empty"));
     }
-    let max_b64 = MAX_FRAME_BASE64_BYTES.div_ceil(3) * 4;
-    if trimmed.len() > max_b64 {
-        return Err(Error::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "payload_too_large",
-            format!("frame_base64 exceeds maximum decoded size of {MAX_FRAME_BASE64_BYTES} bytes"),
-        ));
+    if trimmed.len() > MAX_FRAME_BASE64_BYTES.div_ceil(3) * 4 {
+        return Err(frame_too_large_err());
     }
     let raw = BASE64.decode(trimmed).map_err(|e| invalid_arguments(format!("invalid frame_base64: {e}")))?;
     if raw.len() > MAX_FRAME_BASE64_BYTES {
-        return Err(Error::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "payload_too_large",
-            format!("frame_base64 exceeds maximum decoded size of {MAX_FRAME_BASE64_BYTES} bytes"),
-        ));
+        return Err(frame_too_large_err());
     }
     Ok(())
 }
@@ -80,20 +77,12 @@ fn fetch_optional_session_frame(
     url: Option<&str>,
     include_image: bool,
 ) -> FrameAttach {
-    if !include_image {
-        return FrameAttach::None;
-    }
-    let Some(key) = frame_key_from_url(url) else {
+    let Some(key) = include_image.then(|| frame_key_from_url(url)).flatten() else {
         return FrameAttach::None;
     };
     match w.session_frame(session_id, key) {
-        Ok(img) => {
-            if img.bytes.len() > MAX_INLINE_WORLD_IMAGE_BYTES {
-                FrameAttach::TooLarge(img.bytes.len())
-            } else {
-                FrameAttach::Attached(BASE64.encode(&img.bytes))
-            }
-        }
+        Ok(img) if img.bytes.len() > MAX_INLINE_WORLD_IMAGE_BYTES => FrameAttach::TooLarge(img.bytes.len()),
+        Ok(img) => FrameAttach::Attached(BASE64.encode(&img.bytes)),
         Err(e) => {
             tracing::warn!(session = %session_id, key = %key, code = %e.body.code, "optional inline world frame fetch failed: {}", e.body.message);
             FrameAttach::Failed(e.body.code)
@@ -104,16 +93,12 @@ fn fetch_optional_session_frame(
 fn apply_frame_attach(o: &mut Output, attach: FrameAttach) {
     match attach {
         FrameAttach::None => {}
-        FrameAttach::Attached(b64) => {
-            o.links.push(ContentBlock::image(b64, "image/png"));
-        }
-        FrameAttach::TooLarge(bytes) => {
-            o.summary.push_str(&format!(
-                "; inline image omitted ({bytes} B > {MAX_INLINE_WORLD_IMAGE_BYTES} B limit, use frame_uri)"
-            ));
-        }
+        FrameAttach::Attached(b64) => o.links.push(ContentBlock::image(b64, "image/png")),
+        FrameAttach::TooLarge(bytes) => o.summary.push_str(&format!(
+            "; inline image omitted ({bytes} B > {MAX_INLINE_WORLD_IMAGE_BYTES} B limit, use frame_uri)"
+        )),
         FrameAttach::Failed(code) => {
-            o.summary.push_str(&format!("; inline image unavailable ({code}, use frame_uri)"));
+            o.summary.push_str(&format!("; inline image unavailable ({code}, use frame_uri)"))
         }
     }
 }
@@ -131,10 +116,15 @@ pub(crate) fn sum_finite_rewards(rewards: Option<&[f32]>) -> Option<f32> {
 
 impl Inner {
     pub(crate) async fn world_session_open(&self, a: WorldSessionOpenArgs) -> Result<Output, Error> {
-        let mode_count = usize::from(a.model_id.is_some())
-            + usize::from(a.run_id.is_some())
-            + usize::from(a.reset_session_id.is_some())
-            + usize::from(a.close_session_id.is_some());
+        let mode_count = [
+            a.model_id.is_some(),
+            a.run_id.is_some(),
+            a.reset_session_id.is_some(),
+            a.close_session_id.is_some(),
+        ]
+        .into_iter()
+        .filter(|&b| b)
+        .count();
         if mode_count != 1 {
             return Err(invalid_arguments(
                 "give exactly one of `model_id` (open), `run_id` (open from checkpoint), `reset_session_id` (reset), or `close_session_id` (close)",
@@ -163,12 +153,7 @@ impl Inner {
             self.untrack_world_session(&sid);
             let summary = format!("closed world session {sid}");
             return out(
-                &WorldSessionOpenResult {
-                    session_id: sid,
-                    closed: Some(true),
-                    session: None,
-                    frame_uri: None,
-                },
+                &WorldSessionOpenResult { session_id: sid, closed: Some(true), ..Default::default() },
                 summary,
             );
         }
@@ -195,7 +180,6 @@ impl Inner {
                 .await?;
             (sess, attach, "reset")
         } else {
-            let model_id = a.model_id.unwrap_or_default();
             let Some(init) = a.init else {
                 return Err(invalid_arguments("`init` is required when opening a new world session"));
             };
@@ -203,7 +187,7 @@ impl Inner {
                 return Err(shutting_down_err());
             }
             let req = CreateWorldSession {
-                model_id,
+                model_id: a.model_id.unwrap_or_default(),
                 run_id: a.run_id,
                 checkpoint: a.checkpoint,
                 init,
@@ -247,13 +231,15 @@ impl Inner {
             "{verb} session {} on {} ({}px, step {})",
             sess.id, sess.model_id, sess.resolution, sess.step
         );
-        let res = WorldSessionOpenResult {
-            session_id: sess.id.clone(),
-            closed: None,
-            frame_uri,
-            session: Some(sess),
-        };
-        let mut o = out(&res, summary)?;
+        let mut o = out(
+            &WorldSessionOpenResult {
+                session_id: sess.id.clone(),
+                frame_uri,
+                session: Some(sess),
+                ..Default::default()
+            },
+            summary,
+        )?;
         apply_frame_attach(&mut o, attach);
         Ok(o)
     }
@@ -290,30 +276,30 @@ impl Inner {
         if let Some(d) = resp.done {
             summary.push_str(&format!(", done {d}"));
         }
-        let res = WorldStepToolResult {
-            session_id: resp.session_id,
-            step: resp.step,
-            frame: resp.frame,
-            frame_uri,
-            reward: resp.reward,
-            done: resp.done,
-            latency_ms: resp.latency_ms,
-        };
-        let mut o = out(&res, summary)?;
+        let mut o = out(
+            &WorldStepToolResult {
+                session_id: resp.session_id,
+                step: resp.step,
+                frame: resp.frame,
+                frame_uri,
+                reward: resp.reward,
+                done: resp.done,
+                latency_ms: resp.latency_ms,
+            },
+            summary,
+        )?;
         apply_frame_attach(&mut o, attach);
         Ok(o)
     }
 
     pub(crate) async fn world_rollout(&self, a: WorldRolloutArgs) -> Result<Output, Error> {
-        let sid = a.session_id;
-        let read_only = self.opts.read_only;
-        let include_images = a.include_images;
+        let (sid, read_only, include_images) = (a.session_id, self.opts.read_only, a.include_images);
         // In --read-only mode, never use WorldStepFormat::Url so the server leaves the shared
         // session frame cache and frame_seq completely untouched.
-        let format = if read_only {
-            if include_images { WorldStepFormat::Base64 } else { WorldStepFormat::None }
-        } else {
-            WorldStepFormat::Url
+        let format = match (read_only, include_images) {
+            (true, true) => WorldStepFormat::Base64,
+            (true, false) => WorldStepFormat::None,
+            (false, _) => WorldStepFormat::Url,
         };
         let req = WorldRolloutRequest {
             branches: a.branches,
@@ -326,49 +312,31 @@ impl Inner {
             .blocking(move |s| {
                 let w = s.worlds()?;
                 let resp = w.rollout_session(&sid, req)?;
-                let mut inline_b64s = Vec::new();
-                let mut total_bytes = 0usize;
-                let mut omitted_budget = 0usize;
-                let mut failed_fetch = 0usize;
+                let (mut inline_b64s, mut total_bytes, mut omitted_budget, mut failed_fetch) =
+                    (Vec::new(), 0usize, 0usize, 0usize);
+                let mut try_push = |raw_len: usize, make_b64: &mut dyn FnMut() -> String| {
+                    if raw_len <= MAX_INLINE_WORLD_IMAGE_BYTES
+                        && total_bytes.saturating_add(raw_len) <= MAX_INLINE_WORLD_IMAGES_TOTAL_BYTES
+                    {
+                        total_bytes += raw_len;
+                        inline_b64s.push(make_b64());
+                    } else {
+                        omitted_budget += 1;
+                    }
+                };
                 if include_images {
                     for b in &resp.branches {
                         let Some(last) = b.frames.last() else { continue };
                         if read_only {
                             if let Some(b64) = last.png_base64.as_deref() {
-                                let trimmed = b64.trim();
-                                let raw_len = decoded_base64_len(trimmed);
-                                if raw_len <= MAX_INLINE_WORLD_IMAGE_BYTES
-                                    && total_bytes.saturating_add(raw_len)
-                                        <= MAX_INLINE_WORLD_IMAGES_TOTAL_BYTES
-                                {
-                                    total_bytes += raw_len;
-                                    inline_b64s.push(trimmed.to_string());
-                                } else {
-                                    omitted_budget += 1;
-                                }
+                                let t = b64.trim();
+                                try_push(decoded_base64_len(t), &mut || t.to_string());
                             }
                         } else if let Some(key) = frame_key_from_url(last.url.as_deref()) {
                             match w.session_frame(&resp.session_id, key) {
-                                Ok(img) => {
-                                    let len = img.bytes.len();
-                                    if len <= MAX_INLINE_WORLD_IMAGE_BYTES
-                                        && total_bytes.saturating_add(len)
-                                            <= MAX_INLINE_WORLD_IMAGES_TOTAL_BYTES
-                                    {
-                                        total_bytes += len;
-                                        inline_b64s.push(BASE64.encode(&img.bytes));
-                                    } else {
-                                        omitted_budget += 1;
-                                    }
-                                }
+                                Ok(img) => try_push(img.bytes.len(), &mut || BASE64.encode(&img.bytes)),
                                 Err(e) => {
-                                    tracing::warn!(
-                                        session = %resp.session_id,
-                                        key = %key,
-                                        code = %e.body.code,
-                                        "rollout inline image fetch failed: {}",
-                                        e.body.message
-                                    );
+                                    tracing::warn!(session = %resp.session_id, key = %key, code = %e.body.code, "rollout inline image fetch failed: {}", e.body.message);
                                     failed_fetch += 1;
                                 }
                             }
@@ -383,22 +351,20 @@ impl Inner {
             .branches
             .into_iter()
             .map(|b| {
-                let steps = b.frames.len();
                 let frame_uris: Vec<String> = b
                     .frames
                     .iter()
                     .filter_map(|f| frame_uri_from_url(&resp.session_id, f.url.as_deref()))
                     .collect();
                 let final_frame_uri = frame_uris.last().cloned();
-                let total_reward = sum_finite_rewards(b.rewards.as_deref());
                 let terminal_step = b
                     .dones
                     .as_ref()
                     .and_then(|ds| ds.iter().position(|&d| d).map(|i| resp.start_step + i as u64 + 1));
                 WorldRolloutBranchSummary {
                     index: b.index,
-                    steps,
-                    total_reward,
+                    steps: b.frames.len(),
+                    total_reward: sum_finite_rewards(b.rewards.as_deref()),
                     terminal_step,
                     rewards: b.rewards,
                     dones: b.dones,
@@ -422,9 +388,7 @@ impl Inner {
             latency_ms: resp.latency_ms,
         };
         if json_len(&res) > MAX_RESULT_BYTES {
-            for b in &mut res.branches {
-                b.frame_uris.clear();
-            }
+            res.branches.iter_mut().for_each(|b| b.frame_uris.clear());
         }
         let mut summary = format!(
             "{} rollout from step {}: {} branch(es) ({:.1} ms)",
@@ -434,27 +398,19 @@ impl Inner {
             res.latency_ms
         );
         if let Some(idx) = res.best_branch
-            && let Some(b) = res.branches.iter().find(|b| b.index == idx)
-            && let Some(r) = b.total_reward
+            && let Some(r) = res.branches.iter().find(|b| b.index == idx).and_then(|b| b.total_reward)
         {
             summary.push_str(&format!("; best_branch={idx} (total_reward {r:+.3})"));
         }
         if omitted_budget > 0 {
-            if read_only {
-                summary.push_str(&format!("; {omitted_budget} inline image(s) omitted (payload budget)"));
-            } else {
-                summary.push_str(&format!(
-                    "; {omitted_budget} inline image(s) omitted (payload budget, use final_frame_uri)"
-                ));
-            }
+            let tail = if read_only { "" } else { ", use final_frame_uri" };
+            summary.push_str(&format!("; {omitted_budget} inline image(s) omitted (payload budget{tail})"));
         }
         if failed_fetch > 0 {
             summary.push_str(&format!("; {failed_fetch} inline image(s) unavailable (use final_frame_uri)"));
         }
         let mut o = out(&res, summary)?;
-        for b64 in inline_b64s {
-            o.links.push(ContentBlock::image(b64, "image/png"));
-        }
+        o.links.extend(inline_b64s.into_iter().map(|b64| ContentBlock::image(b64, "image/png")));
         Ok(o)
     }
 }

@@ -1,7 +1,5 @@
 //! `WorldStore` implementation for [`HttpStore`], forwarding `/api/world/*` over [`folo_client::Client`].
 
-use std::fmt::Write as _;
-
 use folo_api::{
     CreateWorldSession, RegisterWorldDataset, SyntheticWorldDataset, WorldDataset, WorldDatasetList,
     WorldEnvInfo, WorldEnvList, WorldEpisodeDetail, WorldEpisodePage, WorldEvalReport, WorldEvalRequest,
@@ -9,12 +7,11 @@ use folo_api::{
     WorldRolloutResponse, WorldRun, WorldRunList, WorldRunMetrics, WorldRunSamples, WorldSession,
     WorldStepRequest, WorldStepResponse, WorldTrainConfig,
 };
-use folo_client::encode;
 use folo_server::store::{ImageData, Weights};
 use folo_server::world::{RegisterWorldModel, WorldEpisodeQuery, WorldRunSseSubscription, WorldStore};
 
 use crate::errors::{Error, not_implemented};
-use crate::proxy::{HttpStore, check_segment, header_str, push_opt, seg, store_error, wire};
+use crate::proxy::{HttpStore, header_str, push_opt, seg, seg2, store_error, wire};
 
 /// Maximum byte size of a world image/frame read through the MCP proxy or served as a `folo://world/*` blob.
 pub(crate) const MAX_WORLD_FRAME_RESOURCE_BYTES: usize = 4 * 1024 * 1024;
@@ -36,28 +33,31 @@ impl HttpStore {
 }
 
 impl WorldStore for HttpStore {
-    fn list_envs(&self) -> Result<Vec<WorldEnvInfo>, Error> {
-        Ok(self.get::<WorldEnvList>("/world/envs")?.envs)
-    }
-
-    fn list_datasets(&self) -> Result<Vec<WorldDataset>, Error> {
-        Ok(self.get::<WorldDatasetList>("/world/datasets")?.datasets)
-    }
-
-    fn register_dataset(&self, req: RegisterWorldDataset) -> Result<WorldDataset, Error> {
-        self.post("/world/datasets", &req)
-    }
-
-    fn create_synthetic_dataset(&self, req: SyntheticWorldDataset) -> Result<WorldDataset, Error> {
-        self.post("/world/datasets/synthetic", &req)
-    }
-
-    fn get_dataset(&self, id: &str) -> Result<WorldDataset, Error> {
-        self.get(&seg("world_dataset", "/world/datasets", id, "")?)
-    }
-
-    fn delete_dataset(&self, id: &str) -> Result<(), Error> {
-        self.delete_req(&seg("world_dataset", "/world/datasets", id, "")?)
+    forward_store! {
+        get_field list_envs() -> Vec<WorldEnvInfo> => WorldEnvList("/world/envs").envs;
+        get_field list_datasets() -> Vec<WorldDataset> => WorldDatasetList("/world/datasets").datasets;
+        post register_dataset(RegisterWorldDataset) -> WorldDataset => "/world/datasets";
+        post create_synthetic_dataset(SyntheticWorldDataset) -> WorldDataset => "/world/datasets/synthetic";
+        get_seg get_dataset("world_dataset", "/world/datasets", "") -> WorldDataset;
+        delete_seg delete_dataset("world_dataset", "/world/datasets", "");
+        get_field list_runs() -> Vec<WorldRun> => WorldRunList("/world/runs").runs;
+        post create_run(WorldTrainConfig) -> WorldRun => "/world/runs";
+        get_seg get_run("world_run", "/world/runs", "") -> WorldRun;
+        post_empty_seg stop_run("world_run", "/world/runs", "/stop") -> WorldRun;
+        delete_seg delete_run("world_run", "/world/runs", "");
+        get_seg run_metrics("world_run", "/world/runs", "/metrics") -> WorldRunMetrics;
+        get_field list_models() -> Vec<WorldModel> => WorldModelList("/world/models").models;
+        post register_model(RegisterWorldModel) -> WorldModel => "/world/models";
+        get_seg get_model("world_model", "/world/models", "") -> WorldModel;
+        post_seg eval_model("world_model", "/world/models", "/eval", WorldEvalRequest) -> WorldEvalReport;
+        post_seg export_model("world_model", "/world/models", "/export", WorldExportSpec) -> WorldExportResult;
+        delete_seg delete_model("world_model", "/world/models", "");
+        post create_session(CreateWorldSession) -> WorldSession => "/world/sessions";
+        get_seg get_session("world_session", "/world/sessions", "") -> WorldSession;
+        post_seg step_session("world_session", "/world/sessions", "/step", WorldStepRequest) -> WorldStepResponse;
+        post_seg reset_session("world_session", "/world/sessions", "/reset", WorldResetRequest) -> WorldSession;
+        post_seg rollout_session("world_session", "/world/sessions", "/rollout", WorldRolloutRequest) -> WorldRolloutResponse;
+        delete_seg delete_session("world_session", "/world/sessions", "");
     }
 
     fn list_episodes(&self, id: &str, q: &WorldEpisodeQuery) -> Result<WorldEpisodePage, Error> {
@@ -71,58 +71,37 @@ impl WorldStore for HttpStore {
         self.get(&path)
     }
 
-    fn get_episode(&self, id: &str, episode_id: &str) -> Result<WorldEpisodeDetail, Error> {
-        check_segment("world_dataset", id)?;
-        check_segment("world_episode", episode_id)?;
-        self.get(&format!("/world/datasets/{}/episodes/{}", encode(id), encode(episode_id)))
+    fn get_episode(&self, id: &str, ep: &str) -> Result<WorldEpisodeDetail, Error> {
+        self.get(&seg2("world_dataset", "/world/datasets", id, "/episodes", "world_episode", ep, "")?)
     }
 
-    fn episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> Result<ImageData, Error> {
-        check_segment("world_dataset", id)?;
-        check_segment("world_episode", episode_id)?;
-        self.get_world_image(&format!(
-            "/world/datasets/{}/episodes/{}/frames/{frame}",
-            encode(id),
-            encode(episode_id)
-        ))
-    }
-
-    fn list_runs(&self) -> Result<Vec<WorldRun>, Error> {
-        Ok(self.get::<WorldRunList>("/world/runs")?.runs)
-    }
-
-    fn create_run(&self, config: WorldTrainConfig) -> Result<WorldRun, Error> {
-        self.post("/world/runs", &config)
-    }
-
-    fn get_run(&self, id: &str) -> Result<WorldRun, Error> {
-        self.get(&seg("world_run", "/world/runs", id, "")?)
-    }
-
-    fn stop_run(&self, id: &str) -> Result<WorldRun, Error> {
-        self.post_empty(&seg("world_run", "/world/runs", id, "/stop")?)
-    }
-
-    fn delete_run(&self, id: &str) -> Result<(), Error> {
-        self.delete_req(&seg("world_run", "/world/runs", id, "")?)
-    }
-
-    fn run_metrics(&self, id: &str) -> Result<WorldRunMetrics, Error> {
-        self.get(&seg("world_run", "/world/runs", id, "/metrics")?)
+    fn episode_frame(&self, id: &str, ep: &str, frame: u32) -> Result<ImageData, Error> {
+        self.get_world_image(&seg2(
+            "world_dataset",
+            "/world/datasets",
+            id,
+            "/episodes",
+            "world_episode",
+            ep,
+            &format!("/frames/{frame}"),
+        )?)
     }
 
     fn run_samples(&self, id: &str, epoch: Option<u32>) -> Result<WorldRunSamples, Error> {
-        let mut path = seg("world_run", "/world/runs", id, "/samples")?;
-        if let Some(ep) = epoch {
-            let _ = write!(path, "?epoch={ep}");
-        }
-        self.get(&path)
+        let q = epoch.map_or(String::new(), |ep| format!("?epoch={ep}"));
+        self.get(&seg("world_run", "/world/runs", id, &format!("/samples{q}"))?)
     }
 
     fn run_sample_png(&self, id: &str, sample_id: &str) -> Result<ImageData, Error> {
-        check_segment("world_run", id)?;
-        check_segment("world_run", sample_id)?;
-        self.get_world_image(&format!("/world/runs/{}/samples/{}.png", encode(id), encode(sample_id)))
+        self.get_world_image(&seg2(
+            "world_run",
+            "/world/runs",
+            id,
+            "/samples",
+            "world_run",
+            sample_id,
+            ".png",
+        )?)
     }
 
     fn subscribe_run_sse(&self, _id: &str) -> Result<WorldRunSseSubscription, Error> {
@@ -130,26 +109,6 @@ impl WorldStore for HttpStore {
             "world run event streams through the MCP proxy",
             "poll `world_runs` or read `folo://world/runs/{id}` instead",
         ))
-    }
-
-    fn list_models(&self) -> Result<Vec<WorldModel>, Error> {
-        Ok(self.get::<WorldModelList>("/world/models")?.models)
-    }
-
-    fn register_model(&self, req: RegisterWorldModel) -> Result<WorldModel, Error> {
-        self.post("/world/models", &req)
-    }
-
-    fn get_model(&self, id: &str) -> Result<WorldModel, Error> {
-        self.get(&seg("world_model", "/world/models", id, "")?)
-    }
-
-    fn eval_model(&self, id: &str, req: WorldEvalRequest) -> Result<WorldEvalReport, Error> {
-        self.post(&seg("world_model", "/world/models", id, "/eval")?, &req)
-    }
-
-    fn export_model(&self, id: &str, spec: WorldExportSpec) -> Result<WorldExportResult, Error> {
-        self.post(&seg("world_model", "/world/models", id, "/export")?, &spec)
     }
 
     fn model_weights(&self, id: &str) -> Result<Weights, Error> {
@@ -160,37 +119,7 @@ impl WorldStore for HttpStore {
         ))
     }
 
-    fn delete_model(&self, id: &str) -> Result<(), Error> {
-        self.delete_req(&seg("world_model", "/world/models", id, "")?)
-    }
-
-    fn create_session(&self, req: CreateWorldSession) -> Result<WorldSession, Error> {
-        self.post("/world/sessions", &req)
-    }
-
-    fn get_session(&self, id: &str) -> Result<WorldSession, Error> {
-        self.get(&seg("world_session", "/world/sessions", id, "")?)
-    }
-
-    fn step_session(&self, id: &str, req: WorldStepRequest) -> Result<WorldStepResponse, Error> {
-        self.post(&seg("world_session", "/world/sessions", id, "/step")?, &req)
-    }
-
-    fn reset_session(&self, id: &str, req: WorldResetRequest) -> Result<WorldSession, Error> {
-        self.post(&seg("world_session", "/world/sessions", id, "/reset")?, &req)
-    }
-
-    fn rollout_session(&self, id: &str, req: WorldRolloutRequest) -> Result<WorldRolloutResponse, Error> {
-        self.post(&seg("world_session", "/world/sessions", id, "/rollout")?, &req)
-    }
-
     fn session_frame(&self, id: &str, key: &str) -> Result<ImageData, Error> {
-        check_segment("world_session", id)?;
-        check_segment("image", key)?;
-        self.get_world_image(&format!("/world/sessions/{}/frames/{}", encode(id), encode(key)))
-    }
-
-    fn delete_session(&self, id: &str) -> Result<(), Error> {
-        self.delete_req(&seg("world_session", "/world/sessions", id, "")?)
+        self.get_world_image(&seg2("world_session", "/world/sessions", id, "/frames", "image", key, "")?)
     }
 }

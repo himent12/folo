@@ -1,9 +1,9 @@
 //! World dataset MCP tools: `world_synth` (generate synthetic or register folder) and `world_datasets`.
 
-use folo_api::{RegisterWorldDataset, SyntheticWorldDataset, WorldDataset};
+use folo_api::{RegisterWorldDataset, SyntheticWorldDataset};
 use folo_server::world::WorldEpisodeQuery;
 
-use super::{check_limit, trim_vec_budget};
+use super::{check_limit, slice_page, trim_vec_budget};
 use crate::errors::{Error, invalid_arguments};
 use crate::server::Inner;
 use crate::tools::arguments::check_name;
@@ -28,7 +28,13 @@ impl Inner {
                     return Err(invalid_arguments("`name` is required when generating with `env`"));
                 };
                 check_name("name", &name)?;
-                self.ensure_world_synth_proxy_confined().await?;
+                self.check_confined_proxy_subdir(
+                    "world_synth",
+                    &["world", "datasets"],
+                    "synthetic world datasets",
+                    false,
+                )
+                .await?;
                 let req = SyntheticWorldDataset {
                     name,
                     env,
@@ -118,13 +124,7 @@ impl Inner {
             let total = envs.len() as u64;
             let summary = format!("{total} built-in world env(s): {}", names.join(", "));
             return out(
-                &WorldDatasetsResult {
-                    envs: Some(envs),
-                    datasets: None,
-                    dataset: None,
-                    episodes: None,
-                    total: Some(total),
-                },
+                &WorldDatasetsResult { envs: Some(envs), total: Some(total), ..Default::default() },
                 summary,
             );
         }
@@ -136,24 +136,21 @@ impl Inner {
         }
         if let Some(id) = a.dataset_id {
             self.ensure_world_dataset(&id).await?;
+            let did = id.clone();
             if a.episodes {
                 let q = WorldEpisodeQuery { split: a.split, offset, limit };
-                let did = id.clone();
                 let mut page = self.blocking(move |s| s.worlds()?.list_episodes(&did, &q)).await?;
                 trim_vec_budget(&mut page.episodes);
                 let summary = format!("{} of {} episodes of {id}", page.episodes.len(), page.total);
                 return out(
                     &WorldDatasetsResult {
-                        envs: None,
-                        datasets: None,
-                        dataset: None,
                         episodes: Some(page.episodes),
                         total: Some(page.total),
+                        ..Default::default()
                     },
                     summary,
                 );
             }
-            let did = id.clone();
             let ds = self.blocking(move |s| s.worlds()?.get_dataset(&did)).await?;
             let summary = format!(
                 "{} ({}): {} ep ({} train / {} val / {} test), {} frames, {}px",
@@ -166,33 +163,12 @@ impl Inner {
                 ds.frames,
                 ds.resolution
             );
-            return out(
-                &WorldDatasetsResult {
-                    envs: None,
-                    datasets: None,
-                    dataset: Some(ds),
-                    episodes: None,
-                    total: None,
-                },
-                summary,
-            );
+            return out(&WorldDatasetsResult { dataset: Some(ds), ..Default::default() }, summary);
         }
         let c = self.confinement.clone();
         let filtered = self.blocking(move |s| c.filter_world_datasets(s.worlds()?.list_datasets()?)).await?;
-        let total = filtered.len() as u64;
-        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
-        let mut items: Vec<WorldDataset> = filtered.into_iter().skip(skip).take(limit as usize).collect();
-        trim_vec_budget(&mut items);
+        let (items, total) = slice_page(filtered, offset, limit);
         let summary = format!("{} of {total} world dataset(s)", items.len());
-        out(
-            &WorldDatasetsResult {
-                envs: None,
-                datasets: Some(items),
-                dataset: None,
-                episodes: None,
-                total: Some(total),
-            },
-            summary,
-        )
+        out(&WorldDatasetsResult { datasets: Some(items), total: Some(total), ..Default::default() }, summary)
     }
 }

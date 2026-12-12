@@ -7,12 +7,8 @@ mod datasets;
 mod runs;
 mod sessions;
 
-use std::path::Path;
 use std::time::Duration;
 
-use folo_server::Store as _;
-
-use super::curate::not_supported;
 use super::results::{MAX_RESULT_BYTES, trim_to_budget};
 use crate::errors::{Error, invalid_arguments};
 use crate::resources::FoloUri;
@@ -49,14 +45,15 @@ pub(super) fn frame_uri_from_url(session_id: &str, url: Option<&str>) -> Option<
 }
 
 pub(super) fn trim_vec_budget<T: serde::Serialize>(items: &mut Vec<T>) {
-    trim_to_budget(items, MAX_RESULT_BYTES - 1024, |v| {
-        if v.len() > 1 {
-            v.pop();
-            true
-        } else {
-            false
-        }
-    });
+    trim_to_budget(items, MAX_RESULT_BYTES - 1024, |v| (v.len() > 1).then(|| v.pop()).is_some());
+}
+
+pub(super) fn slice_page<T: serde::Serialize>(all: Vec<T>, offset: u64, limit: u64) -> (Vec<T>, u64) {
+    let total = all.len() as u64;
+    let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+    let mut items: Vec<T> = all.into_iter().skip(skip).take(limit as usize).collect();
+    trim_vec_budget(&mut items);
+    (items, total)
 }
 
 impl Inner {
@@ -70,8 +67,7 @@ impl Inner {
     }
 
     pub(super) fn untrack_world_session(&self, id: &str) {
-        let mut tracker = self.world_sessions.lock().unwrap_or_else(|e| e.into_inner());
-        tracker.sessions.retain(|s| s != id);
+        self.world_sessions.lock().unwrap_or_else(|e| e.into_inner()).sessions.retain(|s| s != id);
     }
 
     /// Under `--confine`, verifies world dataset `id` stays inside `--data-dir` (embedded and local proxy),
@@ -82,40 +78,5 @@ impl Inner {
         }
         let (c, id) = (self.confinement.clone(), id.to_string());
         self.blocking(move |s| c.world_dataset(s, &id)).await
-    }
-
-    pub(super) async fn ensure_world_synth_proxy_confined(&self) -> Result<(), Error> {
-        if !self.confinement.active() {
-            return Ok(());
-        }
-        let Some(proxy) = self.proxy.clone() else { return Ok(()) };
-        let paths = self.paths.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), Error> {
-            if proxy.is_mock() {
-                return Ok(());
-            }
-            if !crate::confine::is_local_url(proxy.base()) {
-                return Err(not_supported(
-                    format!("world_synth with --confine is not available through remote server {}", proxy.base()),
-                    "run `folo mcp --confine` against a local `folo serve` sharing --data-dir, without --server, or without --confine",
-                ));
-            }
-            let sys = proxy.system()?;
-            let Some(remote_dir) = sys.data_dir else {
-                return Err(Error::new(
-                    http::StatusCode::FORBIDDEN,
-                    "path_outside_data_dir",
-                    format!(
-                        "the proxied folo serve at {} did not report its data_dir, so --confine cannot verify where synthetic world datasets are written",
-                        proxy.base()
-                    ),
-                )
-                .hint("update folo serve, run `folo mcp --confine` without --server, or restart without --confine"));
-            };
-            let target = Path::new(&remote_dir).join("world").join("datasets");
-            paths.check_dir_inside(&target)
-        })
-        .await
-        .map_err(super::join)?
     }
 }

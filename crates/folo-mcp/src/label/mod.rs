@@ -241,32 +241,30 @@ fn image_path(id: &str, image_id: &str) -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn absolute_paths_of_either_os_are_recognised() {
+    fn paths_and_fast_tier_checks() {
+        use folo_api::{LabelAgent, LabelAgentId, StartLabeling};
+        use std::path::Path;
         for p in ["/data/x", r"\\nas\x", "C:/x", r"d:\photos"] {
             assert!(super::looks_absolute(p), "{p}");
         }
         for p in ["photos", "./x", "C:x", r"\photos", ""] {
             assert!(!super::looks_absolute(p), "{p}");
         }
-    }
-
-    #[test]
-    fn wire_paths_stay_absolute() {
-        use std::path::Path;
         #[cfg(windows)]
         {
-            let volume = r"\\?\Volume{0f1e2d3c-0000-0000-0000-000000000000}\photos";
-            assert_eq!(super::wire_path(Path::new(volume)), volume);
-            assert_eq!(super::wire_path(Path::new(r"\\?\C:\photos\a")), "C:/photos/a");
-            assert_eq!(super::wire_path(Path::new(r"\\?\UNC\nas\x")), "//nas/x");
+            let vol = r"\\?\Volume{0f1e2d3c-0000-0000-0000-000000000000}\photos";
+            assert_eq!(
+                (
+                    super::wire_path(Path::new(vol)).as_str(),
+                    super::wire_path(Path::new(r"\\?\C:\photos\a")).as_str(),
+                    super::wire_path(Path::new(r"\\?\UNC\nas\x")).as_str()
+                ),
+                (vol, "C:/photos/a", "//nas/x")
+            );
         }
         #[cfg(not(windows))]
         assert_eq!(super::wire_path(Path::new("/data/photos")), "/data/photos");
-    }
 
-    #[test]
-    fn fast_needs_a_server_that_lists_it() {
-        use folo_api::{LabelAgent, LabelAgentId, StartLabeling};
         let start = |model: Option<&str>| StartLabeling {
             agent: LabelAgentId::Codex,
             model: model.map(str::to_string),
@@ -279,7 +277,7 @@ mod tests {
         }))
         .unwrap();
         let e = super::fast_offered(std::slice::from_ref(&old), &start(None)).unwrap_err();
-        assert!(e.body.code == "invalid_arguments" && e.body.message.contains("no Fast tier"), "{e:?}");
+        assert!(e.body.code == "invalid_arguments" && e.body.message.contains("no Fast tier"));
         assert!(super::fast_offered(std::slice::from_ref(&old), &start(Some("m"))).is_err());
         let mut new = old;
         (new.fast, new.models[0].fast) = (true, true);

@@ -218,9 +218,8 @@ fn forward(mut client: std::net::TcpStream, upstream: &str, hook: &dyn Fn(&str) 
     };
     let _ = (server.set_read_timeout(t), server.set_write_timeout(t));
     if server.write_all(&head).is_ok() && server.write_all(&body).is_ok() {
-        let mut answer = Vec::new();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let mut chunk = [0u8; 4096];
+        let (mut answer, deadline, mut chunk) =
+            (Vec::new(), std::time::Instant::now() + Duration::from_secs(10), [0u8; 4096]);
         let ok = loop {
             let Some(rem) =
                 deadline.checked_duration_since(std::time::Instant::now()).filter(|d| !d.is_zero())

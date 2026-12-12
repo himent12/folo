@@ -21,7 +21,6 @@ struct Reply {
     headers: Vec<String>,
     body: Vec<u8>,
 }
-
 impl Reply {
     fn json(status: &'static str, body: impl Into<String>) -> Self {
         Self {
@@ -43,16 +42,14 @@ struct MockApi {
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
-
 impl MockApi {
-    fn start(h: impl Fn(&str, usize) -> (&'static str, String) + Send + 'static) -> MockApi {
+    fn start(h: impl Fn(&str, usize) -> (&'static str, String) + Send + 'static) -> Self {
         Self::raw(move |req, _, idx| {
             let (st, body) = h(req, idx);
             Reply::json(st, body)
         })
     }
-
-    fn raw(h: impl Fn(&str, &str, usize) -> Reply + Send + 'static) -> MockApi {
+    fn raw(h: impl Fn(&str, &str, usize) -> Reply + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (log, stop) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
@@ -75,14 +72,12 @@ impl MockApi {
                 let _ = (s.write_all(head.as_bytes()), s.write_all(&reply.body), s.flush());
             }
         });
-        MockApi { addr, base: format!("http://{addr}"), log, stop, handle: Some(handle) }
+        Self { addr, base: format!("http://{addr}"), log, stop, handle: Some(handle) }
     }
-
     fn requests(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
     }
 }
-
 impl Drop for MockApi {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -169,17 +164,16 @@ fn onnx(o: OnnxSwitches) -> ExportSpec {
 }
 
 #[test]
-fn unreachable_server_is_a_tool_error() {
+fn probe_caching_fallback_concurrency_and_unreachable_errors() {
+    // Unreachable server hides auth token.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || listener.incoming().for_each(drop));
     let e = HttpStore::new(&url, Some("s3cret")).list_datasets().unwrap_err();
     assert_err(e.clone(), StatusCode::BAD_GATEWAY, "server_unreachable");
     assert!(e.body.hint.unwrap().contains("folo serve") && !e.body.message.contains("s3cret"));
-}
 
-#[test]
-fn feature_and_mock_probes_share_cache_across_until_and_export() {
+    // Feature & mock probes share cache across `until` and export, reset on `clear_probe_cache`.
     let srv = MockApi::start(|req, _| match req {
         "GET /api/health" => {
             ("200 OK", health_json(true, &[FEATURE_EXPORT_ONNX_SWITCHES, FEATURE_VISION_BENCH]))
@@ -202,47 +196,22 @@ fn feature_and_mock_probes_share_cache_across_until_and_export() {
     s.clear_probe_cache();
     assert!(s.until(dl).has_feature(FEATURE_VISION_BENCH).unwrap() && s.is_mock());
     assert_eq!(srv.requests(), ["GET /api/health", "POST /api/models/m1/export", "GET /api/health"]);
-}
 
-#[test]
-fn legacy_server_falls_back_to_system_once_and_caches_missing_export_feature() {
-    let srv = MockApi::start(|req, _| match req {
+    // Legacy fallback to `/api/system` once, caching missing export feature.
+    let legacy = MockApi::start(|req, _| match req {
         "GET /api/health" => ("200 OK", health_json(false, &[])),
         "GET /api/system" => ("200 OK", system_json(&[FEATURE_VISION_BENCH])),
         other => panic!("unexpected: {other}"),
     });
-    let s = HttpStore::new(&srv.base, None);
-    assert!(s.has_feature(FEATURE_VISION_BENCH).unwrap() && !s.is_mock());
+    let ls = HttpStore::new(&legacy.base, None);
+    assert!(ls.has_feature(FEATURE_VISION_BENCH).unwrap() && !ls.is_mock());
     assert_not_impl(
-        s.export_model("m1", onnx(OnnxSwitches { decode: true, ..Default::default() })).unwrap_err(),
+        ls.export_model("m1", onnx(OnnxSwitches { decode: true, ..Default::default() })).unwrap_err(),
     );
-    assert_eq!(srv.requests(), ["GET /api/health", "GET /api/system"]);
-}
+    assert_eq!(legacy.requests(), ["GET /api/health", "GET /api/system"]);
 
-#[test]
-fn older_server_rejects_val_diagnostics_and_split_dynamic_axes() {
-    let s = old_proxy();
-    let vr = ValRequest {
-        model_id: "m1".into(),
-        dataset_id: "ds1".into(),
-        split: Split::Val,
-        imgsz: None,
-        conf: 0.001,
-        iou: 0.7,
-    };
-    assert_not_impl(s.val_with_diagnostics(vr, Some(ValDiagConfig::default())).unwrap_err());
-    assert_not_impl(
-        s.export_model_with_axes("m1", onnx(Default::default()), DynamicAxes::BATCH).unwrap_err(),
-    );
-    assert_eq!(
-        (FEATURE_VAL_DIAGNOSTICS, FEATURE_EXPORT_DYNAMIC_AXES),
-        ("val_diagnostics", "export_dynamic_axes")
-    );
-}
-
-#[test]
-fn transient_health_error_is_not_cached() {
-    let srv = MockApi::start(|req, idx| match (req, idx) {
+    // Transient health error is not cached.
+    let flaky = MockApi::start(|req, idx| match (req, idx) {
         ("GET /api/health", 0) => (
             "503 Service Unavailable",
             json!({ "error": { "code": "internal", "message": "starting" } }).to_string(),
@@ -250,16 +219,14 @@ fn transient_health_error_is_not_cached() {
         ("GET /api/health", _) => ("200 OK", health_json(true, &[FEATURE_VISION_BENCH])),
         other => panic!("unexpected: {other:?}"),
     });
-    let s = HttpStore::new(&srv.base, None);
-    assert!(!s.is_mock() && s.is_mock() && s.has_feature(FEATURE_VISION_BENCH).unwrap());
-    assert_eq!(srv.requests(), ["GET /api/health", "GET /api/health"]);
-}
+    let fs = HttpStore::new(&flaky.base, None);
+    assert!(!fs.is_mock() && fs.is_mock() && fs.has_feature(FEATURE_VISION_BENCH).unwrap());
+    assert_eq!(flaky.requests(), ["GET /api/health", "GET /api/health"]);
 
-#[test]
-fn concurrent_legacy_feature_checks_probe_system_only_once() {
+    // Concurrent legacy checks probe `/api/system` only once.
     let ((etx, erx), (rtx, rrx)) = (mpsc::channel(), mpsc::channel());
     let rrx = Mutex::new(rrx);
-    let srv = MockApi::start(move |req, _| match req {
+    let conc = MockApi::start(move |req, _| match req {
         "GET /api/health" => ("200 OK", health_json(false, &[])),
         "GET /api/system" => {
             let _ = (etx.send(()), rrx.lock().unwrap().recv());
@@ -267,24 +234,22 @@ fn concurrent_legacy_feature_checks_probe_system_only_once() {
         }
         other => panic!("unexpected: {other}"),
     });
-    let s = Arc::new(HttpStore::new(&srv.base, None));
-    let (p, c) = (Arc::clone(&s), s.until(Instant::now() + Duration::from_secs(5)));
+    let cs = Arc::new(HttpStore::new(&conc.base, None));
+    let (p, c) = (Arc::clone(&cs), cs.until(Instant::now() + Duration::from_secs(5)));
     let t1 = std::thread::spawn(move || p.has_feature(FEATURE_VISION_BENCH).unwrap());
     erx.recv().unwrap();
     let t2 = std::thread::spawn(move || c.has_feature(FEATURE_VISION_BENCH).unwrap());
-    while s.probe.lock().waiters == 0 {
+    while cs.probe.lock().waiters == 0 {
         std::thread::yield_now();
     }
     rtx.send(()).unwrap();
     assert!(t1.join().unwrap() && t2.join().unwrap());
-    assert_eq!(srv.requests(), ["GET /api/health", "GET /api/system"]);
-}
+    assert_eq!(conc.requests(), ["GET /api/health", "GET /api/system"]);
 
-#[test]
-fn in_flight_probe_does_not_repopulate_after_clear_probe_cache() {
+    // In-flight probe does not repopulate after `clear_probe_cache`.
     let ((etx, erx), (rtx, rrx)) = (mpsc::channel(), mpsc::channel());
     let rrx = Mutex::new(rrx);
-    let srv = MockApi::start(move |req, idx| match (req, idx) {
+    let race = MockApi::start(move |req, idx| match (req, idx) {
         ("GET /api/health", 0) => {
             let _ = (etx.send(()), rrx.lock().unwrap().recv());
             ("200 OK", health_json(false, &["stale_feature"]))
@@ -292,18 +257,19 @@ fn in_flight_probe_does_not_repopulate_after_clear_probe_cache() {
         ("GET /api/health", _) => ("200 OK", health_json(true, &[FEATURE_VISION_BENCH])),
         other => panic!("unexpected: {other:?}"),
     });
-    let s = Arc::new(HttpStore::new(&srv.base, None));
-    let p = Arc::clone(&s);
-    let t = std::thread::spawn(move || p.has_feature("stale_feature").unwrap());
+    let gs = Arc::new(HttpStore::new(&race.base, None));
+    let gp = Arc::clone(&gs);
+    let t = std::thread::spawn(move || gp.has_feature("stale_feature").unwrap());
     erx.recv().unwrap();
-    s.clear_probe_cache();
+    gs.clear_probe_cache();
     rtx.send(()).unwrap();
-    assert!(t.join().unwrap() && s.has_feature(FEATURE_VISION_BENCH).unwrap() && s.is_mock());
-    assert_eq!(srv.requests(), ["GET /api/health", "GET /api/health"]);
+    assert!(t.join().unwrap() && gs.has_feature(FEATURE_VISION_BENCH).unwrap() && gs.is_mock());
+    assert_eq!(race.requests(), ["GET /api/health", "GET /api/health"]);
 }
 
 #[test]
-fn multipart_rejects_header_injection_and_avoids_boundary_collision() {
+fn capability_gating_folo2_arch_spot_resume_simd_and_multipart() {
+    // Multipart header injection & boundary collision avoidance.
     for bad in ["m_1\r\n--fake", "m_1\0x"] {
         assert_eq!(
             multipart(&[("model_id", bad.into())], b"img").unwrap_err().body.code,
@@ -313,11 +279,26 @@ fn multipart_rejects_header_injection_and_avoids_boundary_collision() {
     let (ct, body) = multipart(&[("model_id", "m_1".into())], b"hello--folo-mcp-world").unwrap();
     let b = ct.strip_prefix("multipart/form-data; boundary=").unwrap().as_bytes();
     assert_eq!(body.windows(b.len()).filter(|w| *w == b).count(), 3);
-}
 
-#[test]
-fn older_server_rejects_folo2_arch_and_proxy_reads_arch_header() {
+    // Older-server gates: val diagnostics, split dynamic axes, folo2 arch, spot resume.
     let older = old_proxy();
+    let vr = ValRequest {
+        model_id: "m1".into(),
+        dataset_id: "ds1".into(),
+        split: Split::Val,
+        imgsz: None,
+        conf: 0.001,
+        iou: 0.7,
+    };
+    assert_not_impl(older.val_with_diagnostics(vr, Some(ValDiagConfig::default())).unwrap_err());
+    assert_not_impl(
+        older.export_model_with_axes("m1", onnx(Default::default()), DynamicAxes::BATCH).unwrap_err(),
+    );
+    assert_eq!(
+        (FEATURE_VAL_DIAGNOSTICS, FEATURE_EXPORT_DYNAMIC_AXES, FEATURE_FOLO2_ARCH),
+        ("val_diagnostics", "export_dynamic_axes", "folo2_arch")
+    );
+
     let cfg: TrainConfig = serde_json::from_str(r#"{"dataset_id":"ds_1"}"#).unwrap();
     let v2 = RunOptions { arch: Some("folo2-n".into()), ..Default::default() };
     assert_not_impl(older.create_run_with_options(cfg.clone(), v2.clone()).unwrap_err());
@@ -328,33 +309,35 @@ fn older_server_rejects_folo2_arch_and_proxy_reads_arch_header() {
         StatusCode::BAD_REQUEST,
         "invalid_config",
     );
-    assert_eq!(FEATURE_FOLO2_ARCH, "folo2_arch");
 
-    let v1_srv = MockApi::start(|req, _| match req {
-        "POST /api/runs" => (
-            "201 Created",
-            run_json("run_v1", "queued", json!({ "dataset_id": "ds_1", "arch": "folo-s" }), None),
-        ),
-        other => panic!("unexpected: {other}"),
-    });
-    assert_eq!(
-        HttpStore::new(&v1_srv.base, None)
-            .assume_features(vec![])
-            .create_run_with_options(cfg, RunOptions { arch: Some("folo-s".into()), ..Default::default() })
-            .unwrap()
-            .config
-            .arch,
-        folo_api::Arch::S
+    let cloud_j = json!({ "dataset_id": "ds_1", "compute": { "connection_id": "cc_1", "offer_id": "o1" } });
+    let cloud_cfg: TrainConfig = serde_json::from_value(cloud_j.clone()).unwrap();
+    let spot = RunOptions { max_preempt_retries: Some(5), ..Default::default() };
+    assert_not_impl(older.create_run_with_options(cloud_cfg, spot.clone()).unwrap_err());
+    assert_err(
+        older.create_run_with_options(cfg.clone(), spot).unwrap_err(),
+        StatusCode::BAD_REQUEST,
+        "invalid_config",
     );
+    assert_not_impl(older.resume_run("run_1", &obj(json!({ "max_preempt_retries": 4 }))).unwrap_err());
 
-    let hdr_srv = MockApi::raw(|req, _, _| {
+    // v1 create_run_with_options passes through, and x-folo-arch / arch_name headers are parsed.
+    let v1_srv = MockApi::raw(|req, _, _| {
         match req {
+        "POST /api/runs" => Reply::json("201 Created", run_json("run_v1", "queued", json!({ "dataset_id": "ds_1", "arch": "folo-s" }), None)),
         "GET /api/models/m_v2" => Reply::json("200 OK", model_json("m_v2", "folo-n", None, 1024).to_string()).header("x-folo-arch: folo2-n"),
         "GET /api/models" => Reply::json("200 OK", json!({ "models": [model_json("m_v2", "folo-n", Some("folo2-n"), 1024), model_json("m_legacy", "folo-s", None, 1024)] }).to_string()),
         other => panic!("unexpected: {other}"),
     }
     });
-    let hp = HttpStore::new(&hdr_srv.base, None);
+    let hp = HttpStore::new(&v1_srv.base, None).assume_features(vec![]);
+    assert_eq!(
+        hp.create_run_with_options(cfg, RunOptions { arch: Some("folo-s".into()), ..Default::default() })
+            .unwrap()
+            .config
+            .arch,
+        folo_api::Arch::S
+    );
     assert_eq!(hp.model_arch("m_v2").unwrap(), "folo2-n");
     assert_eq!(
         hp.list_models_with_arch()
@@ -365,6 +348,7 @@ fn older_server_rejects_folo2_arch_and_proxy_reads_arch_header() {
         [("m_v2", "folo2-n"), ("m_legacy", "folo-s")]
     );
 
+    // Safetensors header fallback detects folo2-n on older server and gates train.
     let mut st = json!({ "__metadata__": { "folo.arch": "folo-n", "folo.config": json!({ "family": "folo2", "scale": "n" }).to_string() } }).to_string().into_bytes();
     st.resize(st.len().div_ceil(8) * 8, b' ');
     let mut wb = (st.len() as u64).to_le_bytes().to_vec();
@@ -401,42 +385,7 @@ fn older_server_rejects_folo2_arch_and_proxy_reads_arch_header() {
         .err()
         .unwrap(),
     );
-}
-
-#[test]
-fn swarm_targets_require_an_explicit_server_capability() {
-    let older = old_proxy();
-    let body = json!({ "dataset_id": "ds_1", "compute": { "connection_id": "cc_1", "offer_id": "o1", "max_hours": 12.0, "swarm_size": 2 } });
-    let cfg: TrainConfig = serde_json::from_value(body.clone()).unwrap();
-    assert_not_impl(older.create_run(cfg.clone()).unwrap_err());
-    assert_not_impl(older.estimate_run(cfg.clone()).unwrap_err());
-    assert_not_impl(older.resume_run("run_1", &obj(body.clone())).unwrap_err());
-    let srv = MockApi::raw(move |req, bytes, _| {
-        assert_eq!(req, "POST /api/runs");
-        assert_eq!(serde_json::from_str::<Value>(bytes).unwrap()["compute"], body["compute"]);
-        Reply::json("200 OK", run_json("run_c1", "queued", body.clone(), None))
-    });
-    let p = HttpStore::new(&srv.base, None).assume_features(vec![folo_api::FEATURE_COLAB_SWARM.into()]);
-    assert_eq!(p.create_run(cfg).unwrap().config.compute.unwrap().swarm_size, 2);
-}
-
-#[test]
-fn spot_resume_capability_gating_preemption_and_system_simd() {
-    let older = old_proxy();
-    let cloud_j = json!({ "dataset_id": "ds_1", "compute": { "connection_id": "cc_1", "offer_id": "o1" } });
-    let (cloud_cfg, local_cfg): (TrainConfig, TrainConfig) = (
-        serde_json::from_value(cloud_j.clone()).unwrap(),
-        serde_json::from_str(r#"{"dataset_id":"ds_1"}"#).unwrap(),
-    );
-    let opts = RunOptions { max_preempt_retries: Some(5), ..Default::default() };
-    assert_not_impl(older.create_run_with_options(cloud_cfg, opts.clone()).unwrap_err());
-    assert_err(
-        older.create_run_with_options(local_cfg, opts).unwrap_err(),
-        StatusCode::BAD_REQUEST,
-        "invalid_config",
-    );
-    assert_not_impl(older.resume_run("run_1", &obj(json!({ "max_preempt_retries": 4 }))).unwrap_err());
-
+    // Spot resume null-stripping, preemption status, and CPU SIMD parsing.
     let null_fields = obj(json!({ "max_preempt_retries": null }));
     for (feats, expect_null) in [(&[][..], false), (&[FEATURE_CLOUD_SPOT_RESUME][..], true)] {
         let saw = Arc::new(AtomicBool::new(false));
@@ -471,6 +420,23 @@ fn spot_resume_capability_gating_preemption_and_system_simd() {
             );
         }
     }
+}
+
+#[test]
+fn swarm_targets_require_an_explicit_server_capability() {
+    let older = old_proxy();
+    let body = json!({ "dataset_id": "ds_1", "compute": { "connection_id": "cc_1", "offer_id": "o1", "max_hours": 12.0, "swarm_size": 2 } });
+    let cfg: TrainConfig = serde_json::from_value(body.clone()).unwrap();
+    assert_not_impl(older.create_run(cfg.clone()).unwrap_err());
+    assert_not_impl(older.estimate_run(cfg.clone()).unwrap_err());
+    assert_not_impl(older.resume_run("run_1", &obj(body.clone())).unwrap_err());
+    let srv = MockApi::raw(move |req, bytes, _| {
+        assert_eq!(req, "POST /api/runs");
+        assert_eq!(serde_json::from_str::<Value>(bytes).unwrap()["compute"], body["compute"]);
+        Reply::json("200 OK", run_json("run_c1", "queued", body.clone(), None))
+    });
+    let p = HttpStore::new(&srv.base, None).assume_features(vec![folo_api::FEATURE_COLAB_SWARM.into()]);
+    assert_eq!(p.create_run(cfg).unwrap().config.compute.unwrap().swarm_size, 2);
 }
 
 #[test]
