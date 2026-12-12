@@ -12,11 +12,10 @@ use super::{
     TerminalReply, WORKER_FAILED_FILE, WORKER_SCRIPT_FILE, WORKER_STARTED_FILE, WORKER_TOKEN_FILE,
     WORKER_URL_FILE, bootstrap_script, quota_headers, random_uuid_v4, runtime_id_of,
 };
-use crate::bootstrap;
 use crate::google_auth::{CREDENTIALS_FIELD, Credentials};
 use crate::{
-    Account, Error, ErrorKind, InstanceState, LaunchSpec, Provider, Result, Values, WORKER_BASE_URL_FIELD,
-    WORKER_PORT, cloud_field,
+    Account, Error, ErrorKind, InstanceState, LaunchSpec, Provider, Result, Values, WORKER_PORT,
+    checked_worker_base_url, cloud_field, download_problem, sentence, worker_base_url_field,
 };
 
 impl Provider for Colab {
@@ -53,15 +52,7 @@ impl Provider for Colab {
                      `x-goog-user-project` header (auto-detected from application_default_credentials.json when \
                      omitted).",
                 ),
-                cloud_field(
-                    WORKER_BASE_URL_FIELD,
-                    "Worker download URL",
-                    false,
-                    false,
-                    Some("https://example.com/folo"),
-                    "Where runtimes download FOLO from (install.sh and the release archive) when not the public \
-                     release of this version: a mirror, or your own build.",
-                ),
+                worker_base_url_field("runtimes"),
             ],
             provisions: true,
             self_terminates: false,
@@ -70,11 +61,7 @@ impl Provider for Colab {
 
     fn check(&self, values: &Values) -> Result<Account> {
         let (creds, quota_project) = self.parse_connection(values)?;
-        if let Some(url) = values.get(WORKER_BASE_URL_FIELD) {
-            bootstrap::check_base_url(url)?;
-        }
-        let base_url = crate::worker_base_url(values, env!("CARGO_PKG_VERSION"));
-        bootstrap::check_base_url(&base_url)?;
+        let base_url = checked_worker_base_url(values)?;
         let token = self.token(&creds)?;
         let headers = quota_headers(quota_project.as_deref());
         let reply = self.api.get_with_headers(
@@ -95,7 +82,7 @@ impl Provider for Colab {
             other => reply.scrub(other),
         };
         let mut notes = Vec::new();
-        let problem = self.download_problem(&base_url);
+        let problem = download_problem(self.check_download, &base_url);
         if let Some(problem) = &problem {
             notes.push(sentence(problem));
         }
@@ -185,7 +172,7 @@ impl Provider for Colab {
         let Some(conn) = runtime.connection_info.filter(|c| !c.url.is_empty() && !c.token.is_empty()) else {
             return Ok(InstanceState::Starting);
         };
-        validate_proxy_url(&conn.url, self.allow_insecure_loopback)?;
+        ws::check_proxy_url(&conn.url, self.allow_insecure_loopback)?;
         // Check failure first so a crashed worker with a stale URL file is immediately reported as Stopped.
         if self.read_content(&conn, WORKER_FAILED_FILE)?.is_some() {
             return Ok(InstanceState::Stopped);
@@ -252,8 +239,11 @@ impl Colab {
     // Only a tagged build can assume the versioned installer has this worker protocol.
     // For a checkout use the exact public source. Explicit mirrors remain authoritative.
     fn worker_source(&self, base: &str, swarm: bool) -> Result<Option<&'static str>> {
-        let problem =
-            if swarm && needs_source(base, TAGGED, false) { None } else { self.download_problem(base) };
+        let problem = if swarm && needs_source(base, TAGGED, false) {
+            None
+        } else {
+            download_problem(self.check_download, base)
+        };
         if swarm && needs_source(base, TAGGED, problem.is_some()) {
             let sha = env!("FOLO_SOURCE_REVISION");
             if !sha.is_empty()
@@ -554,6 +544,32 @@ impl Colab {
         }
     }
 
+    fn upload_content(
+        &self,
+        base: &str,
+        hdrs: &[(&str, &str)],
+        secrets: &[&str],
+        file: &str,
+        content: &str,
+        what: &str,
+    ) -> Result<()> {
+        let body = json!({ "type": "file", "format": "text", "content": content });
+        let r = self.api.put_with_headers(
+            &format!("{base}/api/contents/{CONTENT_PREFIX}/{file}"),
+            "",
+            hdrs,
+            &body,
+            secrets,
+        )?;
+        if !r.is_success() {
+            return Err(Error::new(
+                ErrorKind::Unavailable,
+                format!("uploading {what} to Colab runtime failed (HTTP {})", r.status),
+            ));
+        }
+        Ok(())
+    }
+
     fn bootstrap_runtime(
         &self,
         conn: &ConnectionInfo,
@@ -562,42 +578,13 @@ impl Colab {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<()> {
         check_pending(cancelled)?;
-        validate_proxy_url(&conn.url, self.allow_insecure_loopback)?;
+        ws::check_proxy_url(&conn.url, self.allow_insecure_loopback)?;
         let base = conn.url.trim_end_matches('/');
         let hdrs = [(PROXY_TOKEN_HEADER, conn.token.as_str())];
         let secrets = [conn.token.as_str(), worker_token];
-        // 1. Write the worker bearer token to /content/folo-token (deleted immediately by the script).
-        let tok_body = json!({ "type": "file", "format": "text", "content": worker_token });
-        let r1 = self.api.put_with_headers(
-            &format!("{base}/api/contents/{CONTENT_PREFIX}/{WORKER_TOKEN_FILE}"),
-            "",
-            &hdrs,
-            &tok_body,
-            &secrets,
-        )?;
-        if !r1.is_success() {
-            return Err(Error::new(
-                ErrorKind::Unavailable,
-                format!("uploading worker token to Colab runtime failed (HTTP {})", r1.status),
-            ));
-        }
-        // 2. Write the bootstrap script to /content/folo-worker.sh.
+        self.upload_content(base, &hdrs, &secrets, WORKER_TOKEN_FILE, worker_token, "worker token")?;
         check_pending(cancelled)?;
-        let script_body = json!({ "type": "file", "format": "text", "content": script });
-        let r2 = self.api.put_with_headers(
-            &format!("{base}/api/contents/{CONTENT_PREFIX}/{WORKER_SCRIPT_FILE}"),
-            "",
-            &hdrs,
-            &script_body,
-            &secrets,
-        )?;
-        if !r2.is_success() {
-            return Err(Error::new(
-                ErrorKind::Unavailable,
-                format!("uploading bootstrap script to Colab runtime failed (HTTP {})", r2.status),
-            ));
-        }
-        // 3. Create a Jupyter terminal and launch the script in the background over WebSocket.
+        self.upload_content(base, &hdrs, &secrets, WORKER_SCRIPT_FILE, script, "bootstrap script")?;
         check_pending(cancelled)?;
         let r3 =
             self.api.post_with_headers(&format!("{base}/api/terminals"), "", &hdrs, &json!({}), &secrets)?;
@@ -613,7 +600,6 @@ impl Colab {
              /{CONTENT_PREFIX}/{WORKER_SCRIPT_FILE} > /{CONTENT_PREFIX}/folo-worker.log 2>&1 &\n"
         );
         ws::send_terminal_command(base, &term.name, &conn.token, &cmd, self.allow_insecure_loopback)?;
-        // 4. Confirm the bootstrap script actually started executing before returning success.
         for _ in 0..MAX_START_CONFIRM_POLLS {
             check_pending(cancelled)?;
             if self.read_content(conn, WORKER_FAILED_FILE)?.is_some() {
@@ -643,28 +629,8 @@ impl Colab {
         if reply.status == 404 || !reply.is_success() {
             return Ok(None);
         }
-        let body: ContentsReply = reply.json()?;
-        Ok(body.content)
+        Ok(reply.json::<ContentsReply>()?.content)
     }
-}
-
-/// Validates `connectionInfo.url` before sending proxy credentials or worker tokens.
-fn validate_proxy_url(url: &str, allow_insecure_loopback: bool) -> Result<()> {
-    if folo_client::check_base_url(url).is_err() {
-        return Err(Error::new(ErrorKind::Unavailable, "Colab returned an invalid runtime proxy URL"));
-    }
-    let uri: http::Uri = url
-        .parse()
-        .map_err(|_| Error::new(ErrorKind::Unavailable, "Colab returned an invalid runtime proxy URL"))?;
-    let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
-    let allowed = match uri.scheme_str() {
-        Some(s) if s.eq_ignore_ascii_case("https") => true,
-        Some(s) if s.eq_ignore_ascii_case("http") && allow_insecure_loopback && ws::is_loopback(host) => true,
-        _ => false,
-    };
-    allowed
-        .then_some(())
-        .ok_or_else(|| Error::new(ErrorKind::Unavailable, "Colab runtime proxy URL must use https://"))
 }
 
 /// Constrains worker URLs read from Colab's readiness file to `https://<slug>.trycloudflare.com`.
@@ -688,10 +654,4 @@ fn check_runtime_id(id: &str) -> Result<()> {
     valid
         .then_some(())
         .ok_or_else(|| Error::new(ErrorKind::Invalid, format!("`{id}` is not a Colab runtime id")))
-}
-
-fn sentence(message: &str) -> String {
-    let mut chars = message.chars();
-    let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
-    format!("{first}{}.", chars.as_str().trim_end_matches('.'))
 }

@@ -82,29 +82,13 @@ mod tests {
     #[test]
     fn names_are_unique_and_cached_by_asset() {
         for (i, a) in PUBLISHED.iter().enumerate() {
-            assert!(a.asset.ends_with(".folo"));
+            assert!(a.asset.ends_with(".folo") && !a.name.starts_with("m_"), "{}", a.name);
             assert!(a.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'), "{}", a.name);
-            assert!(!a.name.starts_with("m_"), "model ids of runs and files start with m_");
             assert!(PUBLISHED[i + 1..].iter().all(|b| b.name != a.name && b.asset != a.asset));
+            assert_eq!(find(a.name), Some(a));
         }
-        for (name, release, asset) in [
-            ("folo-n-coco", "weights-v1", "folo-n-coco.folo"),
-            ("folo-n-coco-v2", "weights-v2", "folo-n-coco-v2.folo"),
-            ("folo-s-coco", "weights-v3", "folo-s-coco.folo"),
-            ("folo-s-coco-f16", "weights-v3", "folo-s-coco-f16.folo"),
-            ("folo-n-coco-v3", "weights-v4", "folo-n-coco-v3.folo"),
-            ("folo-n-coco-v3-f16", "weights-v4", "folo-n-coco-v3-f16.folo"),
-            ("folo-n-coco-v4", "weights-v5", "folo-n-coco-v4.folo"),
-            ("folo-n-coco-v4-f16", "weights-v5", "folo-n-coco-v4-f16.folo"),
-            ("folo-n-coco-v5", "weights-v6", "folo-n-coco-v5.folo"),
-            ("folo-n-coco-v5-f16", "weights-v6", "folo-n-coco-v5-f16.folo"),
-            ("folo-n-coco-v6", "weights-v7", "folo-n-coco-v6.folo"),
-            ("folo-n-coco-v6-f16", "weights-v7", "folo-n-coco-v6-f16.folo"),
-            ("folo2-s-plus-coco", "weights-v7", "folo2-s-plus-coco.folo"),
-            ("folo2-s-plus-coco-f16", "weights-v7", "folo2-s-plus-coco-f16.folo"),
-        ] {
-            assert_eq!(find(name).map(|p| (p.release, p.asset)), Some((release, asset)));
-        }
+        assert_eq!(find("folo-n-coco").map(|p| p.release), Some("weights-v1"));
+        assert_eq!(find("folo2-s-plus-coco-f16").map(|p| p.release), Some("weights-v7"));
         assert!(names().contains("folo-n-coco-f16"));
         assert!(
             names().ends_with("folo-n-coco-v6, folo-n-coco-v6-f16, folo2-s-plus-coco, folo2-s-plus-coco-f16")

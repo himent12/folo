@@ -437,24 +437,21 @@ fn pause(ctl: &Control<'_>, wait: &mut Duration) -> Result<(), TransferError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
     use crate::tests::{http_resp, serve_raw, serve_raw_recording};
 
     #[test]
-    fn the_rest_is_one_request_when_it_arrives_in_time_and_fits_in_memory() {
+    fn rest_fits_and_pause_cancellation() {
         let (mib, secs) = (1024 * 1024, Duration::from_secs_f64);
-        assert!(rest_fits(34 * mib, PART_BYTES, secs(1.0)));
-        assert!(rest_fits(REST_MAX_BYTES, PART_BYTES, secs(1.0)));
-        assert!(!rest_fits(REST_MAX_BYTES + 1, PART_BYTES, secs(0.01)), "more than is held in memory");
-        assert!(rest_fits(15 * mib, PART_BYTES, secs(16.0)));
-        assert!(!rest_fits(16 * mib, PART_BYTES, secs(16.0)));
+        assert!(
+            rest_fits(34 * mib, PART_BYTES, secs(1.0)) && rest_fits(REST_MAX_BYTES, PART_BYTES, secs(1.0))
+        );
+        assert!(!rest_fits(REST_MAX_BYTES + 1, PART_BYTES, secs(0.01)));
+        assert!(rest_fits(15 * mib, PART_BYTES, secs(16.0)) && !rest_fits(16 * mib, PART_BYTES, secs(16.0)));
         assert!(rest_fits(mib, PART_BYTES, Duration::ZERO));
-    }
-
-    #[test]
-    fn pause_stops_promptly_when_cancelled_mid_backoff() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
 
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
@@ -464,21 +461,19 @@ mod tests {
         });
         let stop_fn = || stop.load(Ordering::SeqCst);
         let ctl = Control { progress: &mut |_| {}, stop: &stop_fn, backoff: Duration::from_secs(10) };
-        let mut wait = ctl.backoff;
-        let started = Instant::now();
+        let (mut wait, started) = (ctl.backoff, Instant::now());
         let result = pause(&ctl, &mut wait);
         stopper.join().unwrap();
-        assert!(matches!(result, Err(TransferError::Stopped)));
-        assert!(started.elapsed() < Duration::from_secs(2), "pause waited despite stop signal");
+        assert!(matches!(result, Err(TransferError::Stopped)) && started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
-    fn download_restarts_when_etag_changes_mid_transfer_and_omits_empty_if_match() {
+    fn download_restarts_on_etag_change_and_rejects_truncated_200() {
         let part = |range: &str, etag: Option<&str>, body: &[u8]| {
-            let hdrs = match etag {
-                Some(e) => format!("Content-Range: bytes {range}\r\nETag: {e}"),
-                None => format!("Content-Range: bytes {range}"),
-            };
+            let hdrs = etag.map_or_else(
+                || format!("Content-Range: bytes {range}"),
+                |e| format!("Content-Range: bytes {range}\r\nETag: {e}"),
+            );
             http_resp("206 Partial Content", &hdrs, body)
         };
         let (base, reqs, srv) = serve_raw_recording(vec![
@@ -488,41 +483,26 @@ mod tests {
             part("0-3/8", None, b"1111"),
             part("4-7/8", Some("\"v2\""), b"2222"),
             part("0-7/8", Some("\"v2\""), b"33334444"),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nABCD".to_vec(),
         ]);
-
         let dir = folo_test_support::TestDir::new("client-download-version-check");
-        let client = Client::new(&base);
-        let stop = || false;
-
+        let (client, stop) = (Client::new(&base), || false);
         for (file, bytes, content) in [("m1.folo", 10, &b"CCCCCCCCCC"[..]), ("m2.folo", 8, &b"33334444"[..])]
         {
             let dest = dir.join(file);
             let mut ctl = Control { progress: &mut |_| {}, stop: &stop, backoff: Duration::from_millis(1) };
-            let got = download(&client, "/m/weights", &dest, &mut ctl).unwrap();
-            assert_eq!(got, Downloaded { bytes, etag: "\"v2\"".into() });
+            assert_eq!(
+                download(&client, "/m/weights", &dest, &mut ctl).unwrap(),
+                Downloaded { bytes, etag: "\"v2\"".into() }
+            );
             assert_eq!(std::fs::read(&dest).unwrap(), content);
         }
-
+        let err = client.get_range_to("/m/weights", 0..10, None, &mut Vec::new(), || false).unwrap_err();
         srv.join().unwrap();
-        let reqs = reqs.lock().unwrap();
-        assert!(
-            !reqs[4].to_ascii_lowercase().contains("if-match:"),
-            "must not send empty If-Match header: {}",
-            reqs[4]
-        );
-    }
-
-    #[test]
-    fn get_range_to_rejects_truncated_200_content_length() {
-        let (base, srv) = serve_raw(vec![
-            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nABCD".to_vec(),
-        ]);
-        let mut out = Vec::new();
-        let err = Client::new(&base).get_range_to("/m/weights", 0..10, None, &mut out, || false).unwrap_err();
-        srv.join().unwrap();
+        assert!(!reqs.lock().unwrap()[4].to_ascii_lowercase().contains("if-match:"));
         assert!(
             matches!(err, StreamError::Http(ref e) if e.status == Some(StatusCode::BAD_GATEWAY) || e.code() == crate::UNREACHABLE),
-            "unexpected error: {err:?}"
+            "{err:?}"
         );
     }
 
@@ -537,16 +517,18 @@ mod tests {
             max_part_bytes: 4,
             expires: "2099-01-01T00:00:00Z".into(),
         };
-        let wrong = serde_json::to_vec(&make_upload(1, 1)).unwrap();
         let (base, srv) = serve_raw(vec![
             http_resp(
                 "503 Service Unavailable",
                 "Content-Type: application/json",
                 br#"{"error":{"code":"internal","message":"busy"}}"#,
             ),
-            http_resp("200 OK", "Content-Type: application/json", &wrong),
+            http_resp(
+                "200 OK",
+                "Content-Type: application/json",
+                &serde_json::to_vec(&make_upload(1, 1)).unwrap(),
+            ),
         ]);
-
         let stop = || false;
         let mut ctl = Control { progress: &mut |_| {}, stop: &stop, backoff: Duration::from_millis(1) };
         let req = CreateUpload {
@@ -561,7 +543,7 @@ mod tests {
         srv.join().unwrap();
         assert!(
             matches!(err, TransferError::Failed(ref e) if e.code() == "upload_conflict" && e.error.message.contains("bytes")),
-            "expected upload_conflict on received_bytes mismatch, got {err:?}"
+            "{err:?}"
         );
     }
 }

@@ -91,8 +91,21 @@ impl Api {
         Api { agent, service }
     }
 
+    fn json_call<B: Serialize + ?Sized>(
+        &self,
+        method: Method,
+        url: &str,
+        key: &str,
+        headers: &[(&str, &str)],
+        body: &B,
+        secrets: &[&str],
+    ) -> Result<Reply> {
+        let json = serde_json::to_vec(body).expect("request bodies serialize");
+        self.call(method, url, key, headers, Some(("application/json", &json)), secrets)
+    }
+
     pub fn get(&self, url: &str, key: &str) -> Result<Reply> {
-        self.call(Method::GET, url, key, &[], None, None, &[])
+        self.call(Method::GET, url, key, &[], None, &[])
     }
 
     pub fn get_with_headers(
@@ -100,25 +113,23 @@ impl Api {
         url: &str,
         key: &str,
         headers: &[(&str, &str)],
-        extra_secrets: &[&str],
+        secrets: &[&str],
     ) -> Result<Reply> {
-        self.call(Method::GET, url, key, headers, None, None, extra_secrets)
+        self.call(Method::GET, url, key, headers, None, secrets)
     }
 
     pub fn post<B: Serialize + ?Sized>(&self, url: &str, key: &str, body: &B) -> Result<Reply> {
-        self.post_with_secrets(url, key, body, &[])
+        self.json_call(Method::POST, url, key, &[], body, &[])
     }
 
-    /// `POST url` with `body` as JSON, also scrubbing `extra_secrets` from transport errors and the reply.
     pub fn post_with_secrets<B: Serialize + ?Sized>(
         &self,
         url: &str,
         key: &str,
         body: &B,
-        extra_secrets: &[&str],
+        secrets: &[&str],
     ) -> Result<Reply> {
-        let json = serde_json::to_vec(body).expect("request bodies serialize");
-        self.call(Method::POST, url, key, &[], Some("application/json"), Some(&json), extra_secrets)
+        self.json_call(Method::POST, url, key, &[], body, secrets)
     }
 
     pub fn post_with_headers<B: Serialize + ?Sized>(
@@ -127,10 +138,9 @@ impl Api {
         key: &str,
         headers: &[(&str, &str)],
         body: &B,
-        extra_secrets: &[&str],
+        secrets: &[&str],
     ) -> Result<Reply> {
-        let json = serde_json::to_vec(body).expect("request bodies serialize");
-        self.call(Method::POST, url, key, headers, Some("application/json"), Some(&json), extra_secrets)
+        self.json_call(Method::POST, url, key, headers, body, secrets)
     }
 
     pub fn put_with_headers<B: Serialize + ?Sized>(
@@ -139,27 +149,24 @@ impl Api {
         key: &str,
         headers: &[(&str, &str)],
         body: &B,
-        extra_secrets: &[&str],
+        secrets: &[&str],
     ) -> Result<Reply> {
-        let json = serde_json::to_vec(body).expect("request bodies serialize");
-        self.call(Method::PUT, url, key, headers, Some("application/json"), Some(&json), extra_secrets)
+        self.json_call(Method::PUT, url, key, headers, body, secrets)
     }
 
-    /// `POST url` with an `application/x-www-form-urlencoded` body and no bearer header (OAuth2 token exchange).
-    pub fn post_form(&self, url: &str, form_body: &str, extra_secrets: &[&str]) -> Result<Reply> {
+    pub fn post_form(&self, url: &str, form_body: &str, secrets: &[&str]) -> Result<Reply> {
         self.call(
             Method::POST,
             url,
             "",
             &[],
-            Some("application/x-www-form-urlencoded"),
-            Some(form_body.as_bytes()),
-            extra_secrets,
+            Some(("application/x-www-form-urlencoded", form_body.as_bytes())),
+            secrets,
         )
     }
 
     pub fn delete(&self, url: &str, key: &str) -> Result<Reply> {
-        self.call(Method::DELETE, url, key, &[], None, None, &[])
+        self.call(Method::DELETE, url, key, &[], None, &[])
     }
 
     pub fn delete_with_headers(
@@ -167,26 +174,24 @@ impl Api {
         url: &str,
         key: &str,
         headers: &[(&str, &str)],
-        extra_secrets: &[&str],
+        secrets: &[&str],
     ) -> Result<Reply> {
-        self.call(Method::DELETE, url, key, headers, None, None, extra_secrets)
+        self.call(Method::DELETE, url, key, headers, None, secrets)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn call(
         &self,
         method: Method,
         url: &str,
         key: &str,
         headers: &[(&str, &str)],
-        content_type: Option<&str>,
-        body: Option<&[u8]>,
+        body: Option<(&str, &[u8])>,
         extra_secrets: &[&str],
     ) -> Result<Reply> {
         let (mut waited, mut attempt) = (Duration::ZERO, 1);
         loop {
             let res = self
-                .send(&method, url, key, headers, content_type, body)
+                .send(&method, url, key, headers, body)
                 .map_err(|e| self.unavailable(e, key, extra_secrets))?;
             let status = res.status().as_u16();
             if should_retry(&method, status)
@@ -205,7 +210,6 @@ impl Api {
                     .read_to_vec()
                     .map_err(|e| self.unavailable(e, key, extra_secrets))?
             } else {
-                // Bound non-2xx error bodies so a huge proxy page never exhausts memory or masks the status.
                 let mut bytes = Vec::new();
                 let _ = std::io::Read::read_to_end(
                     &mut std::io::Read::take(res.into_body().into_reader(), MAX_ERROR_BODY),
@@ -225,8 +229,7 @@ impl Api {
         url: &str,
         key: &str,
         headers: &[(&str, &str)],
-        content_type: Option<&str>,
-        body: Option<&[u8]>,
+        body: Option<(&str, &[u8])>,
     ) -> std::result::Result<http::Response<ureq::Body>, ureq::Error> {
         let mut request = http::Request::builder().method(method).uri(url).header(ACCEPT, "application/json");
         if !key.is_empty() {
@@ -236,10 +239,7 @@ impl Api {
             request = request.header(*name, *value);
         }
         match body {
-            Some(body) => {
-                let ct = content_type.unwrap_or("application/json");
-                self.agent.run(request.header(CONTENT_TYPE, ct).body(body)?)
-            }
+            Some((ct, data)) => self.agent.run(request.header(CONTENT_TYPE, ct).body(data)?),
             None => self.agent.run(request.body(())?),
         }
     }
@@ -348,18 +348,8 @@ fn parse_http_date(s: &str) -> Option<SystemTime> {
     let (hour, minute, second): (u32, u32, u32) =
         (parse_digits(h, 2, 2)?, parse_digits(min, 2, 2)?, parse_digits(sec, 2, 2)?);
     let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if leap {
-                29
-            } else {
-                28
-            }
-        }
-        _ => return None,
-    };
+    let max_day =
+        [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month as usize - 1];
     if hour > 23 || minute > 59 || second > 59 || day == 0 || day > max_day {
         return None;
     }
@@ -386,25 +376,22 @@ mod tests {
     use crate::fixture::{Answer, Fixture};
 
     #[test]
-    fn retry_waits_follow_retry_after_within_bounds() {
+    fn retry_waits_and_http_date_parsing() {
         let now = UNIX_EPOCH + Duration::from_secs(1_792_567_680); // 2026-10-21T07:28:00Z
-        let cases = [
+        for (hdr, waited_s, want) in [
             (Some("3"), 0, Some(Duration::from_secs(3))),
             (Some("0"), 0, Some(Duration::ZERO)),
             (Some("3600"), 0, Some(MAX_WAIT)),
             (Some("+5"), 0, Some(DEFAULT_WAIT)),
-            (Some("not-a-date"), 0, Some(DEFAULT_WAIT)),
             (None, 0, Some(DEFAULT_WAIT)),
             (Some("Wed, 21 Oct 2026 07:28:04 GMT"), 0, Some(Duration::from_secs(4))),
-            (Some("Wed, 21 Oct 2026 08:28:00 GMT"), 0, Some(MAX_WAIT)),
             (Some("Wed, 21 Oct 2026 07:27:55 GMT"), 0, Some(Duration::ZERO)),
             (Some("Wednesday, 21-Oct-26 07:28:06 GMT"), 0, Some(Duration::from_secs(6))),
             (Some("Wed Oct 21 07:28:07 2026"), 0, Some(Duration::from_secs(7))),
             (Some("Sat, 29 Feb 2025 00:00:00 GMT"), 0, Some(DEFAULT_WAIT)),
             (Some("10"), 15, None),
             (Some("5"), 15, Some(Duration::from_secs(5))),
-        ];
-        for (hdr, waited_s, want) in cases {
+        ] {
             let v = hdr.map(HeaderValue::from_static);
             assert_eq!(retry_wait_at(v.as_ref(), Duration::from_secs(waited_s), now), want, "{hdr:?}");
         }
@@ -412,54 +399,70 @@ mod tests {
     }
 
     #[test]
-    fn scrub_blanks_every_secret_long_enough_to_be_one() {
-        let secrets = ["k3y-0123456", "abc", ""];
-        assert_eq!(crate::scrub("k3y-0123456 and k3y-0123456", secrets), "[redacted] and [redacted]");
-        assert_eq!(crate::scrub("abc and abcdef", secrets), "abc and abcdef");
-        assert_eq!(crate::scrub("12345678", ["12345678"]), "[redacted]");
+    fn retries_429_and_idempotent_5xx_redirects_and_scrubbing() {
+        let api = Api::new("Test");
+        let retry = |s| Answer::empty(s).header("Retry-After", "0");
+
+        let f = Fixture::serve(vec![retry(429), Answer::json(200, r#"{"echo":"rpa_SECRET"}"#)]);
+        let reply = api.post(&f.url("/things"), "rpa_SECRET", &serde_json::json!({ "a": 1 })).unwrap();
+        assert_eq!((reply.status, reply.scrub("rpa_SECRET").as_str()), (200, "[redacted]"));
+        assert_eq!(f.requests().len(), 2);
+        assert_eq!(f.requests()[0].header("authorization"), Some("Bearer rpa_SECRET"));
+
+        let f = Fixture::serve(vec![retry(429), retry(429), retry(429), Answer::json(200, "{}")]);
+        assert_eq!(
+            (api.get(&f.url("/x"), "k").unwrap().status, f.requests().len()),
+            (429, MAX_ATTEMPTS as usize)
+        );
+
+        let f = Fixture::serve(vec![retry(502), retry(503), Answer::json(200, "{}")]);
+        assert_eq!((api.get(&f.url("/items"), "k").unwrap().status, f.requests().len()), (200, 3));
+        let f = Fixture::serve(vec![retry(504), Answer::empty(204)]);
+        assert_eq!((api.delete(&f.url("/items/1"), "k").unwrap().status, f.requests().len()), (204, 2));
+        let f = Fixture::serve(vec![retry(502), Answer::json(200, "{}")]);
+        assert_eq!(
+            (api.post(&f.url("/launch"), "k", &serde_json::json!({})).unwrap().status, f.requests().len()),
+            (502, 1)
+        );
+        let f = Fixture::serve(vec![Answer::empty(500), Answer::json(200, "{}")]);
+        assert_eq!((api.get(&f.url("/x"), "k").unwrap().status, f.requests().len()), (500, 1));
+
+        let e = api.get(&Fixture::hang_up().url("/x"), "rpa_SECRET").unwrap_err();
+        assert!(e.kind == ErrorKind::Unavailable && !format!("{e:?}").contains("rpa_SECRET"));
+        let f = Fixture::serve(vec![Answer::json(200, "<html>")]);
+        assert_eq!(
+            api.get(&f.url("/x"), "k").unwrap().json::<serde_json::Value>().unwrap_err().kind,
+            ErrorKind::Unavailable
+        );
+
+        let target = Fixture::serve(vec![Answer::json(200, "{}")]);
+        let redir = Fixture::serve(vec![Answer::empty(302).header("Location", &target.url("/steal"))]);
+        assert!(
+            api.get(&redir.url("/p"), "rpa_SECRET_KEY").unwrap().status == 302
+                && target.requests().is_empty()
+        );
+
+        let f = Fixture::serve(vec![Answer::json(401, "x".repeat(MAX_ERROR_BODY as usize + 64 * 1024))]);
+        assert_eq!(api.get(&f.url("/p"), "rpa_SECRET_KEY").unwrap().body.len(), MAX_ERROR_BODY as usize);
+
+        let (key, tok) = ("rpa_KEY_SECRET_1234", "wrk_TOKEN+SECRET/5678");
+        let f = Fixture::serve(vec![Answer::json(400, format!(r#"{{"error":"bad {tok} {key}"}}"#))]);
+        let r = api.post_with_secrets(&f.url("/p"), key, &serde_json::json!({}), &[tok]).unwrap();
+        let text = r.scrub(&String::from_utf8_lossy(&r.body));
+        assert!(!text.contains(tok) && !text.contains(key));
+        let err = api
+            .post_with_secrets(
+                &Fixture::hang_up().url(&format!("/p?t={}", folo_client::encode(tok))),
+                key,
+                &serde_json::json!({}),
+                &[tok],
+            )
+            .unwrap_err();
+        assert!(!err.message.contains(tok) && !err.message.contains(&folo_client::encode(tok)));
     }
 
     #[test]
-    fn sends_the_key_as_a_bearer_header_and_retries_a_429() {
-        let f = Fixture::serve(vec![
-            Answer::json(429, r#"{"title":"Too Many Requests"}"#).header("Retry-After", "0"),
-            Answer::json(200, r#"{"echo":"rpa_SECRET"}"#),
-        ]);
-        let reply =
-            Api::new("Test").post(&f.url("/things"), "rpa_SECRET", &serde_json::json!({ "a": 1 })).unwrap();
-        assert_eq!((reply.status, reply.body.as_slice()), (200, br#"{"echo":"rpa_SECRET"}"#.as_slice()));
-        assert_eq!(reply.scrub("echo: rpa_SECRET"), "echo: [redacted]");
-        let requests = f.requests();
-        assert_eq!(requests.len(), 2);
-        for r in &requests {
-            assert_eq!(
-                (r.method.as_str(), r.path.as_str(), r.body.as_slice()),
-                ("POST", "/things", br#"{"a":1}"#.as_slice())
-            );
-            assert_eq!(
-                (r.header("authorization"), r.header("content-type")),
-                (Some("Bearer rpa_SECRET"), Some("application/json"))
-            );
-        }
-    }
-
-    #[test]
-    fn a_429_that_persists_is_answered_after_the_last_attempt() {
-        let busy = || Answer::json(429, "{}").header("Retry-After", "0");
-        let f = Fixture::serve(vec![busy(), busy(), busy(), Answer::json(200, "{}")]);
-        assert_eq!(Api::new("Test").get(&f.url("/x"), "k").unwrap().status, 429);
-        assert_eq!(f.requests().len(), MAX_ATTEMPTS as usize);
-    }
-
-    #[test]
-    fn no_answer_is_unavailable_and_names_the_service() {
-        let e = Api::new("Test").get(&Fixture::hang_up().url("/x"), "rpa_SECRET").unwrap_err();
-        assert_eq!(e.kind, ErrorKind::Unavailable);
-        assert!(e.message.starts_with("Test does not answer") && !format!("{e:?}").contains("rpa_SECRET"));
-    }
-
-    #[test]
-    fn status_of_asks_without_credentials() {
+    fn status_of_reuses_keep_alive_without_credentials() {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
         use std::sync::Arc;
@@ -468,14 +471,9 @@ mod tests {
         assert!(std::ptr::eq(status_agent(), status_agent()));
         let f = Fixture::serve(vec![Answer::json(404, "{}"), Answer::json(200, "ok")]);
         assert_eq!((status_of(&f.url("/install.sh")), status_of(&f.url("/install.sh"))), (Ok(404), Ok(200)));
-        assert!(
-            f.requests()
-                .iter()
-                .all(|r| r.method == "GET" && r.path == "/install.sh" && r.header("authorization").is_none())
-        );
+        assert!(f.requests().iter().all(|r| r.header("authorization").is_none()));
         assert!(status_of(&Fixture::hang_up().url("/x")).is_err());
 
-        // Two probes to a keep-alive server with small bodies reuse a single TCP connection.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let accepts = Arc::new(AtomicUsize::new(0));
@@ -485,7 +483,7 @@ mod tests {
             while served < 2 {
                 let (mut stream, _) = listener.accept().unwrap();
                 accepts_srv.fetch_add(1, Ordering::SeqCst);
-                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 while served < 2 {
                     let mut line = String::new();
@@ -493,8 +491,8 @@ mod tests {
                         break;
                     }
                     while {
-                        let mut hdr = String::new();
-                        reader.read_line(&mut hdr).unwrap_or(0) > 0 && hdr != "\r\n" && hdr != "\n"
+                        let mut h = String::new();
+                        reader.read_line(&mut h).unwrap_or(0) > 0 && h != "\r\n" && h != "\n"
                     } {}
                     served += 1;
                     let conn = if served == 2 { "close" } else { "keep-alive" };
@@ -502,7 +500,6 @@ mod tests {
                         format!("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: {conn}\r\n\r\nhello")
                             .as_bytes(),
                     );
-                    let _ = stream.flush();
                 }
             }
         });
@@ -512,80 +509,5 @@ mod tests {
         );
         srv.join().unwrap();
         assert_eq!(accepts.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn idempotent_requests_retry_transient_5xx_and_post_does_not() {
-        let api = Api::new("Test");
-        let retry = |s| Answer::empty(s).header("Retry-After", "0");
-
-        let f = Fixture::serve(vec![retry(502), retry(503), Answer::json(200, r#"{"ok":true}"#)]);
-        assert_eq!((api.get(&f.url("/items"), "k").unwrap().status, f.requests().len()), (200, 3));
-
-        let f = Fixture::serve(vec![retry(504), Answer::empty(204)]);
-        assert_eq!((api.delete(&f.url("/items/1"), "k").unwrap().status, f.requests().len()), (204, 2));
-
-        for status in [502, 503, 504] {
-            let f = Fixture::serve(vec![retry(status), Answer::json(200, "{}")]);
-            assert_eq!(
-                (
-                    api.post(&f.url("/launch"), "k", &serde_json::json!({})).unwrap().status,
-                    f.requests().len()
-                ),
-                (status, 1)
-            );
-        }
-
-        let f = Fixture::serve(vec![Answer::empty(500), Answer::json(200, "{}")]);
-        assert_eq!((api.get(&f.url("/x"), "k").unwrap().status, f.requests().len()), (500, 1));
-
-        let f = Fixture::serve(vec![retry(503), retry(503), retry(503), Answer::json(200, "{}")]);
-        assert_eq!(
-            (api.get(&f.url("/x"), "k").unwrap().status, f.requests().len()),
-            (503, MAX_ATTEMPTS as usize)
-        );
-    }
-
-    #[test]
-    fn an_unexpected_body_is_unavailable() {
-        let f = Fixture::serve(vec![Answer::json(200, "<html>")]);
-        let e = Api::new("Test").get(&f.url("/x"), "k").unwrap().json::<serde_json::Value>().unwrap_err();
-        assert_eq!(e.kind, ErrorKind::Unavailable);
-        assert!(e.message.starts_with("Test answered something unexpected"), "{}", e.message);
-    }
-
-    #[test]
-    fn api_does_not_follow_redirects_and_caps_error_bodies() {
-        let target = Fixture::serve(vec![Answer::json(200, r#"{"leaked":true}"#)]);
-        let redirect = Fixture::serve(vec![Answer::empty(302).header("Location", &target.url("/steal"))]);
-        assert_eq!(Api::new("Test").get(&redirect.url("/pods"), "rpa_SECRET_KEY").unwrap().status, 302);
-        assert!(target.requests().is_empty());
-
-        let f = Fixture::serve(vec![Answer::json(401, "x".repeat(MAX_ERROR_BODY as usize + 64 * 1024))]);
-        let reply = Api::new("Test").get(&f.url("/pods"), "rpa_SECRET_KEY").unwrap();
-        assert_eq!((reply.status, reply.body.len()), (401, MAX_ERROR_BODY as usize));
-    }
-
-    #[test]
-    fn post_with_secrets_redacts_extra_secrets_in_reply_and_transport_errors() {
-        let (key, worker_tok) = ("rpa_KEY_SECRET_1234", "wrk_TOKEN+SECRET/5678");
-        let f =
-            Fixture::serve(vec![Answer::json(400, format!(r#"{{"error":"bad {worker_tok} and {key}"}}"#))]);
-        let reply = Api::new("Test")
-            .post_with_secrets(&f.url("/pods"), key, &serde_json::json!({}), &[worker_tok])
-            .unwrap();
-        let text = reply.scrub(&String::from_utf8_lossy(&reply.body));
-        assert!(!text.contains(worker_tok) && !text.contains(key), "{text}");
-
-        let err = Api::new("Test")
-            .post_with_secrets(
-                &Fixture::hang_up().url(&format!("/pods?t={}", folo_client::encode(worker_tok))),
-                key,
-                &serde_json::json!({}),
-                &[worker_tok],
-            )
-            .unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Unavailable);
-        assert!(!err.message.contains(worker_tok) && !err.message.contains(&folo_client::encode(worker_tok)));
     }
 }

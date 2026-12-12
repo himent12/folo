@@ -171,40 +171,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn codes_are_unique_snake_case() {
+    fn codes_invariants_lookup_and_cap() {
         let mut seen = std::collections::HashSet::new();
         for c in CODES {
             assert!(!c.code.is_empty() && seen.insert(c.code), "{}", c.code);
             assert!(c.code.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_'), "{}", c.code);
             assert!((1..=4).contains(&c.exit) && (400..600).contains(&c.status), "{}", c.code);
             assert_eq!(c.exit == 3, c.status == 404, "{}", c.code);
-        }
-        assert_eq!(
-            (exit_code("device_not_found"), exit_code("not_implemented"), exit_code("something_else")),
-            (3, 4, 1)
-        );
-        assert_eq!((cap("héllo\n", 2), cap("hi\n", 5)), ("hé…".into(), "hi".into()));
-    }
-
-    #[test]
-    fn code_meanings_are_clean_single_spaced_text() {
-        for c in CODES {
-            assert!(!c.meaning.is_empty() && c.meaning.trim() == c.meaning, "{}", c.code);
+            assert!(
+                !c.meaning.is_empty() && c.meaning.trim() == c.meaning && !c.meaning.contains("  "),
+                "{}",
+                c.code
+            );
             assert!(
                 !c.meaning.chars().any(|ch| ch.is_whitespace() && ch != ' '),
                 "{}: {:?}",
                 c.code,
                 c.meaning
             );
-            assert!(!c.meaning.contains("  "), "{}: {:?}", c.code, c.meaning);
-        }
-    }
-
-    #[test]
-    fn code_find_looks_up_every_registered_code() {
-        for c in CODES {
             assert_eq!((Code::find(c.code), find(c.code)), (Some(c), Some(c)));
         }
         assert_eq!((Code::find(""), Code::find("not_a_real_code")), (None, None));
+        assert_eq!(
+            (exit_code("device_not_found"), exit_code("not_implemented"), exit_code("something_else")),
+            (3, 4, 1)
+        );
+        assert_eq!((cap("héllo\n", 2), cap("hi\n", 5)), ("hé…".into(), "hi".into()));
     }
 }

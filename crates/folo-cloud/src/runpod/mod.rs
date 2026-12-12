@@ -82,10 +82,6 @@ impl RunPod {
         }
     }
 
-    fn download_problem(&self, base_url: &str) -> Option<String> {
-        self.probe.then(|| crate::worker_download(base_url).problem()).flatten()
-    }
-
     fn get_json<T: DeserializeOwned>(&self, url: &str, key: &str) -> Result<(T, Reply)> {
         let reply = self.api.get(url, key)?;
         if !reply.is_success() {

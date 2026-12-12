@@ -430,6 +430,48 @@ pub(crate) fn cloud_field(
     }
 }
 
+/// Shared optional `worker_base_url` connection field for provisioning providers.
+pub(crate) fn worker_base_url_field(noun: &str) -> CloudField {
+    cloud_field(
+        WORKER_BASE_URL_FIELD,
+        "Worker download URL",
+        false,
+        false,
+        Some("https://example.com/folo"),
+        &format!(
+            "Where {noun} download FOLO from (install.sh and the release archive) when not the public \
+             release of this version: a mirror, or your own build."
+        ),
+    )
+}
+
+/// Validates any explicit `worker_base_url` in `values`, resolves the effective base URL, and validates it.
+pub(crate) fn checked_worker_base_url(values: &Values) -> Result<String> {
+    if let Some(url) = values.get(WORKER_BASE_URL_FIELD) {
+        bootstrap::check_base_url(url)?;
+    }
+    let base_url = worker_base_url(values, env!("CARGO_PKG_VERSION"));
+    bootstrap::check_base_url(&base_url)?;
+    Ok(base_url)
+}
+
+pub(crate) fn download_problem(enabled: bool, base_url: &str) -> Option<String> {
+    enabled.then(|| worker_download(base_url).problem()).flatten()
+}
+
+pub(crate) fn sentence(message: &str) -> String {
+    let mut chars = message.chars();
+    let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+    format!("{first}{}.", chars.as_str().trim_end_matches('.'))
+}
+
+pub(crate) fn sort_offers(offers: &mut [CloudOffer]) {
+    offers.sort_by(|a, b| {
+        let price = |o: &CloudOffer| o.price_per_hour.unwrap_or(0.0);
+        price(a).total_cmp(&price(b)).then_with(|| a.gpu.cmp(&b.gpu)).then_with(|| a.id.cmp(&b.id))
+    });
+}
+
 /// Every provider FOLO ships, in display order.
 pub fn providers() -> Vec<Arc<dyn Provider>> {
     vec![
@@ -446,7 +488,7 @@ mod tests {
     use crate::fixture::{Answer, Fixture, values};
 
     #[test]
-    fn values_trim_drop_empties_and_hide_themselves() {
+    fn values_worker_urls_providers_and_secret_redaction() {
         let v = values(&[("api_key", "  rpa_SECRET \n"), ("worker_base_url", "  ")]);
         assert_eq!((v.get("api_key"), v.get("worker_base_url")), (Some("rpa_SECRET"), None));
         let e = v.require("worker_base_url").unwrap_err();
@@ -454,10 +496,7 @@ mod tests {
         assert!(e.message.contains("worker_base_url"));
         let shown = format!("{v:?}");
         assert!(shown.contains("api_key") && !shown.contains("SECRET"), "{shown}");
-    }
 
-    #[test]
-    fn worker_base_url_prefers_the_connection() {
         let own = values(&[(WORKER_BASE_URL_FIELD, "https://mirror.example/folo/")]);
         assert_eq!(worker_base_url(&own, "0.1.0"), "https://mirror.example/folo");
         if std::env::var(WORKER_BASE_URL_ENV).is_err() {
@@ -465,6 +504,62 @@ mod tests {
                 worker_base_url(&Values::default(), "0.1.0"),
                 "https://github.com/himent12/folo/releases/download/v0.1.0"
             );
+        }
+
+        let all = providers();
+        assert_eq!(all.iter().map(|p| p.info().id).collect::<Vec<_>>(), ["runpod", "colab", "gcp", "remote"]);
+        for p in &all {
+            let info = p.info();
+            assert!(!info.fields.is_empty(), "{}", info.id);
+            for f in &info.fields {
+                assert_eq!(
+                    f.secret,
+                    f.key.contains("key") || f.key.contains("token"),
+                    "{}.{}",
+                    info.id,
+                    f.key
+                );
+            }
+        }
+
+        let ep = Endpoint { url: "https://w".into(), token: "s3cret".into() };
+        let spec = LaunchSpec {
+            name: "folo-run_1-ab".into(),
+            offer_id: "o".into(),
+            disk_gb: 40,
+            token: "s3cret".into(),
+            lifetime_s: 3600,
+            worker_base_url: "https://x".into(),
+        };
+        assert!(!format!("{ep:?}").contains("s3cret") && !format!("{spec:?}").contains("s3cret"));
+
+        let token = "tok_Ab+C/d=1234";
+        let encoded = folo_client::encode(token);
+        let (lower, mixed, wrong) =
+            ("tok_Ab%2bC%2fd%3d1234", "tok_Ab%2BC%2fd%3D1234", "tok_ab%2bC%2fd%3d1234");
+        let msg =
+            format!("raw={token} upper={encoded} lower={lower} mixed={mixed} other={wrong} short=1234567");
+        assert_eq!(
+            scrub(&msg, [token, "1234567"]),
+            format!(
+                "raw=[redacted] upper=[redacted] lower=[redacted] mixed=[redacted] other={wrong} short=1234567"
+            )
+        );
+
+        assert!(!InstanceState::Starting.is_lost() && !InstanceState::running("https://w").is_lost());
+        assert!(InstanceState::Stopped.is_lost() && InstanceState::Gone.is_lost());
+
+        assert!(
+            tls_ca_from_os(None).unwrap().is_none()
+                && tls_ca_from_os(Some(std::ffi::OsStr::new(""))).unwrap().is_none()
+        );
+        let dir = folo_test_support::TestDir::new("cloud-tls-ca-var");
+        let bad = dir.join("bad.pem");
+        std::fs::write(&bad, "not pem").unwrap();
+        for p in [dir.join("missing.pem"), bad] {
+            let err = tls_ca_from_os(Some(p.as_os_str())).unwrap_err();
+            assert_eq!((err.kind, err.code()), (ErrorKind::Invalid, "invalid_body"));
+            assert!(err.message.contains(TLS_CA_ENV), "{}", err.message);
         }
     }
 
@@ -476,8 +571,10 @@ mod tests {
             (worker_download(&f.url("/v0.1.0/")), WorkerDownload::Found.problem()),
             (WorkerDownload::Found, None)
         );
-        let paths: Vec<String> = f.requests().into_iter().map(|r| r.path).collect();
-        assert_eq!(paths, ["/v0.1.0/install.sh", "/v0.1.0/folo-x86_64-unknown-linux-gnu.tar.gz.sha256"]);
+        assert_eq!(
+            f.requests().into_iter().map(|r| r.path).collect::<Vec<_>>(),
+            ["/v0.1.0/install.sh", "/v0.1.0/folo-x86_64-unknown-linux-gnu.tar.gz.sha256"]
+        );
 
         let f = Fixture::serve(vec![ok(), Answer::json(404, "{}")]);
         let missing = worker_download(&f.url("/v0.1.0"));
@@ -487,8 +584,7 @@ mod tests {
         assert!(
             problem.contains(&format!("{url} answers 404"))
                 && problem.contains("worker download URL")
-                && problem.contains(WORKER_BASE_URL_ENV),
-            "{problem}"
+                && problem.contains(WORKER_BASE_URL_ENV)
         );
 
         for status in [503, 408, 425, 429] {
@@ -509,78 +605,5 @@ mod tests {
                 && unknown.problem().is_none()
         );
         assert_eq!(Error::new(ErrorKind::NoWorker, "x").code(), "cloud_boot_failed");
-    }
-
-    #[test]
-    fn providers_have_unique_ids_and_secret_fields_are_marked() {
-        let all = providers();
-        assert_eq!(all.iter().map(|p| p.info().id).collect::<Vec<_>>(), ["runpod", "colab", "gcp", "remote"]);
-        for p in &all {
-            let info = p.info();
-            assert!(!info.fields.is_empty(), "{}", info.id);
-            for f in &info.fields {
-                assert_eq!(
-                    f.secret,
-                    f.key.contains("key") || f.key.contains("token"),
-                    "{}.{}",
-                    info.id,
-                    f.key
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn debug_of_secrets_is_redacted() {
-        let e = Endpoint { url: "https://w".into(), token: "s3cret".into() };
-        let spec = LaunchSpec {
-            name: "folo-run_1-ab".into(),
-            offer_id: "o".into(),
-            disk_gb: 40,
-            token: "s3cret".into(),
-            lifetime_s: 3600,
-            worker_base_url: "https://x".into(),
-        };
-        assert!(!format!("{e:?}").contains("s3cret") && !format!("{spec:?}").contains("s3cret"));
-    }
-
-    #[test]
-    fn scrub_redacts_raw_and_percent_encoded_secrets() {
-        let token = "tok_Ab+C/d=1234";
-        let encoded = folo_client::encode(token);
-        assert_ne!(encoded, token);
-        let (lower, mixed, wrong) =
-            ("tok_Ab%2bC%2fd%3d1234", "tok_Ab%2BC%2fd%3D1234", "tok_ab%2bC%2fd%3d1234");
-        let msg =
-            format!("raw={token} upper={encoded} lower={lower} mixed={mixed} other={wrong} short=1234567");
-        assert_eq!(
-            scrub(&msg, [token, "1234567"]),
-            format!(
-                "raw=[redacted] upper=[redacted] lower=[redacted] mixed=[redacted] other={wrong} short=1234567"
-            )
-        );
-    }
-
-    #[test]
-    fn tls_ca_var_handles_unset_empty_missing_and_malformed_paths() {
-        use std::ffi::OsStr;
-        assert!(
-            tls_ca_from_os(None).unwrap().is_none()
-                && tls_ca_from_os(Some(OsStr::new(""))).unwrap().is_none()
-        );
-        let dir = folo_test_support::TestDir::new("cloud-tls-ca-var");
-        let bad = dir.join("bad.pem");
-        std::fs::write(&bad, "not pem").unwrap();
-        for p in [dir.join("missing.pem"), bad] {
-            let err = tls_ca_from_os(Some(p.as_os_str())).unwrap_err();
-            assert_eq!((err.kind, err.code()), (ErrorKind::Invalid, "invalid_body"));
-            assert!(err.message.contains(TLS_CA_ENV), "{}", err.message);
-        }
-    }
-
-    #[test]
-    fn instance_state_is_lost_flags_stopped_and_gone() {
-        assert!(!InstanceState::Starting.is_lost() && !InstanceState::running("https://w").is_lost());
-        assert!(InstanceState::Stopped.is_lost() && InstanceState::Gone.is_lost());
     }
 }

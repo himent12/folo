@@ -11,8 +11,8 @@ use super::{
 };
 use crate::bootstrap;
 use crate::{
-    Account, Error, ErrorKind, InstanceState, LaunchSpec, Provider, Result, Values, WORKER_BASE_URL_FIELD,
-    WORKER_PORT, cloud_field,
+    Account, Error, ErrorKind, InstanceState, LaunchSpec, Provider, Result, Values, WORKER_PORT,
+    checked_worker_base_url, cloud_field, download_problem, sentence, sort_offers, worker_base_url_field,
 };
 
 impl Provider for RunPod {
@@ -32,15 +32,7 @@ impl Provider for RunPod {
                     Some("rpa_…"),
                     "RunPod console → Settings → API Keys; the key needs read and write access to pods.",
                 ),
-                cloud_field(
-                    WORKER_BASE_URL_FIELD,
-                    "Worker download URL",
-                    false,
-                    false,
-                    Some("https://example.com/folo"),
-                    "Where instances download FOLO from (install.sh and the release archive) when not the public \
-                     release of this version: a mirror, or your own build.",
-                ),
+                worker_base_url_field("instances"),
             ],
             provisions: true,
             self_terminates: true,
@@ -49,17 +41,13 @@ impl Provider for RunPod {
 
     fn check(&self, values: &Values) -> Result<Account> {
         let key = api_key(values)?;
-        if let Some(url) = values.get(WORKER_BASE_URL_FIELD) {
-            bootstrap::check_base_url(url)?;
-        }
-        let base_url = crate::worker_base_url(values, env!("CARGO_PKG_VERSION"));
-        bootstrap::check_base_url(&base_url)?;
+        let base_url = checked_worker_base_url(values)?;
         let reply = self.api.get(&format!("{}/pods?limit=1", self.rest), key)?;
         if !reply.is_success() {
             return Err(self.failure(&reply));
         }
         let mut account = self.account(key).unwrap_or_default();
-        account.note = self.download_problem(&base_url).map(|p| sentence(&p));
+        account.note = download_problem(self.probe, &base_url).map(|p| sentence(&p));
         Ok(account)
     }
 
@@ -79,10 +67,7 @@ impl Provider for RunPod {
         });
         let mut offers = secure?;
         offers.extend(community?);
-        offers.sort_by(|a, b| {
-            let price = |o: &CloudOffer| o.price_per_hour.unwrap_or(0.0);
-            price(a).total_cmp(&price(b)).then_with(|| a.gpu.cmp(&b.gpu)).then_with(|| a.id.cmp(&b.id))
-        });
+        sort_offers(&mut offers);
         Ok(offers)
     }
 
@@ -109,7 +94,7 @@ impl Provider for RunPod {
             lifetime_s: spec.lifetime_s,
             terminate: SELF_TERMINATE,
         })?;
-        if let Some(problem) = self.download_problem(&spec.worker_base_url) {
+        if let Some(problem) = download_problem(self.probe, &spec.worker_base_url) {
             return Err(Error::new(ErrorKind::NoWorker, problem));
         }
         let image = std::env::var(IMAGE_ENV).ok().filter(|i| !i.trim().is_empty());
@@ -213,12 +198,6 @@ impl Provider for RunPod {
             _ => Err(self.failure(&reply)),
         }
     }
-}
-
-fn sentence(message: &str) -> String {
-    let mut chars = message.chars();
-    let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
-    format!("{first}{}.", chars.as_str().trim_end_matches('.'))
 }
 
 fn api_key(values: &Values) -> Result<&str> {
