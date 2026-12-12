@@ -39,8 +39,7 @@ struct UpStage {
 
 impl UpStage {
     fn new(in_ch: usize, out_ch: usize, rng: &mut Rng) -> Result<Self> {
-        let conv = Conv2d::try_new(Conv2dConfig::new(in_ch, out_ch, 3).padding(1), rng)?;
-        Ok(Self { conv })
+        Ok(Self { conv: Conv2d::try_new(Conv2dConfig::new(in_ch, out_ch, 3).padding(1), rng)? })
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
@@ -73,9 +72,6 @@ impl Module for UpLevel {
 /// Multi-scale symlog reward and 2-class termination (`done`) head tapping `mid.res1`,
 /// full-resolution decoder output `out_feat`, `cond`, and optional object-grounded
 /// `[GAP(s3), GMP(s3), GAP(|delta_n3|)]` features.
-///
-/// Separate contiguous `reward_out` and `done_out` linear heads preserve `ForwardPlans::run_many`
-/// compatibility.
 pub struct OmniRewardDoneHead {
     /// Hidden fusion projection -> `cond_dim`.
     pub fc1: Linear,
@@ -86,8 +82,6 @@ pub struct OmniRewardDoneHead {
     object_grounded: bool,
 }
 
-/// Object-grounding input accepted by [`OmniRewardDoneHead::forward_with_grounding`]: either raw
-/// spatial `(s3, delta_n3)` maps or pre-pooled `cat[GAP(s3), GMP(s3), GAP(|delta_n3|)]`.
 #[derive(Clone, Copy)]
 pub(crate) enum ObjGrounding<'a> {
     Raw(&'a Tensor, &'a Tensor),
@@ -95,8 +89,7 @@ pub(crate) enum ObjGrounding<'a> {
 }
 
 impl OmniRewardDoneHead {
-    /// Construct an [`OmniRewardDoneHead`]. When `object_grounded` is true, expects
-    /// `(s3 [B, nc, H/8, W/8], delta_n3 [B, neck_c3, H/8, W/8])` alongside `(mid_feat, out_feat, cond)`.
+    /// Construct an [`OmniRewardDoneHead`].
     pub fn new(
         mid_dim: usize,
         out_dim: usize,
@@ -113,10 +106,12 @@ impl OmniRewardDoneHead {
         }
         let extra_obj = if object_grounded { 2 * num_classes + neck_c3 } else { 0 };
         let in_dim = 2 * mid_dim + 2 * out_dim + cond_dim + extra_obj;
-        let fc1 = Linear::new(in_dim, cond_dim, true, rng);
-        let reward_out = Linear::new(cond_dim, 1, true, rng);
-        let done_out = Linear::new(cond_dim, 2, true, rng);
-        Ok(Self { fc1, reward_out, done_out, object_grounded })
+        Ok(Self {
+            fc1: Linear::new(in_dim, cond_dim, true, rng),
+            reward_out: Linear::new(cond_dim, 1, true, rng),
+            done_out: Linear::new(cond_dim, 2, true, rng),
+            object_grounded,
+        })
     }
 
     /// Predict `(reward_symlog [B, 1], done_logits [B, 2])`.
@@ -144,39 +139,29 @@ impl OmniRewardDoneHead {
     ) -> Result<(Tensor, Tensor)> {
         let mid_mean = mid_feat.mean([2, 3], false)?;
         let dt = mid_mean.dtype();
-        let mid_max = spatial_max_safe(mid_feat, dt)?;
-        let out_mean = match_dtype(&out_feat.mean([2, 3], false)?, dt)?;
-        let out_max = spatial_max_safe(out_feat, dt)?;
-        let cond_c = match_dtype(cond, dt)?;
-
-        let joined = if self.object_grounded {
+        let mut parts = vec![
+            mid_mean,
+            spatial_max_safe(mid_feat, dt)?,
+            match_dtype(&out_feat.mean([2, 3], false)?, dt)?,
+            spatial_max_safe(out_feat, dt)?,
+            match_dtype(cond, dt)?,
+        ];
+        if self.object_grounded {
             match obj_grounding.ok_or_else(|| {
                 OmniError::Invalid(
                     "OmniRewardDoneHead: object-grounded head requires (s3, delta_n3) context".into(),
                 )
             })? {
-                ObjGrounding::Raw(s3, delta_n3) => {
-                    let s3_mean = match_dtype(&s3.mean([2, 3], false)?, dt)?;
-                    let s3_max = spatial_max_safe(s3, dt)?;
-                    let dn3_abs_mean = match_dtype(&delta_n3.abs()?.mean([2, 3], false)?, dt)?;
-                    Tensor::cat(
-                        &[mid_mean, mid_max, out_mean, out_max, cond_c, s3_mean, s3_max, dn3_abs_mean],
-                        1,
-                    )?
-                }
-                ObjGrounding::Pooled(pooled) => {
-                    let g = match_dtype(pooled, dt)?;
-                    Tensor::cat(&[mid_mean, mid_max, out_mean, out_max, cond_c, g], 1)?
-                }
+                ObjGrounding::Raw(s3, delta_n3) => parts.extend([
+                    match_dtype(&s3.mean([2, 3], false)?, dt)?,
+                    spatial_max_safe(s3, dt)?,
+                    match_dtype(&delta_n3.abs()?.mean([2, 3], false)?, dt)?,
+                ]),
+                ObjGrounding::Pooled(pooled) => parts.push(match_dtype(pooled, dt)?),
             }
-        } else {
-            Tensor::cat(&[mid_mean, mid_max, out_mean, out_max, cond_c], 1)?
-        };
-
-        let h = self.fc1.forward(&joined)?.gelu()?;
-        let reward = self.reward_out.forward(&h)?;
-        let done_logits = self.done_out.forward(&h)?;
-        Ok((reward, done_logits))
+        }
+        let h = self.fc1.forward(&Tensor::cat(&parts, 1)?)?.gelu()?;
+        Ok((self.reward_out.forward(&h)?, self.done_out.forward(&h)?))
     }
 }
 
@@ -188,9 +173,6 @@ impl Module for OmniRewardDoneHead {
     }
 }
 
-/// Internal encoder + bottleneck output shared by full [`OmniDynamicsCore::forward`],
-/// decoder-skipping [`OmniDynamicsCore::forward_bottleneck`], and subset-decoded temporal prior
-/// passes.
 pub(crate) struct EncoderMidOutput {
     pub(crate) d3: Tensor,
     pub(crate) cond_eff: Tensor,
@@ -199,8 +181,6 @@ pub(crate) struct EncoderMidOutput {
     pub(crate) skips: Vec<Tensor>,
 }
 
-/// Internal output returned by [`OmniDynamicsCore::forward`], including post-`mid_res2` feature `d3`
-/// and effective conditioning `cond_eff` for [`super::bridge::FuturePyramidAdapter`].
 pub(crate) struct DynamicsOutput {
     pub velocity: Tensor,
     pub reward: Option<Tensor>,
@@ -210,13 +190,41 @@ pub(crate) struct DynamicsOutput {
     pub cond_eff: Tensor,
 }
 
-/// 4-level AdaGN Rectified Flow dynamics UNet (`H, H/2, H/4, H/8`) with:
-/// - [`folo_world::CondEmbed`] (`t`, `tau`, `context_len`-step action history, zero GPU uploads),
-/// - optional [`folo_world::SpatialMemoryCell`] recurrent ConvGRU at `H/8`,
-/// - zero-init Vision → World [`super::bridge::ObjectPriorInjector`] injection at `H/8` and `cond`,
-/// - [`folo_world::BottleneckAttnBlock`] with QK-RMSNorm + `RoPE2d`,
-/// - zero-init residual `out_conv` (`x1_hat = (1 - tau) * c_last + delta`),
-/// - optional object-grounded [`OmniRewardDoneHead`].
+pub(crate) struct CfgDynamicsOutput {
+    pub velocity_2b: Tensor,
+    pub reward: Option<Tensor>,
+    pub done_logits: Option<Tensor>,
+    pub memory_out: Option<Tensor>,
+    pub d3_cond: Option<Tensor>,
+    pub cond_eff_cond: Option<Tensor>,
+}
+
+pub(crate) struct PriorAndRewardOutput {
+    pub d3: Tensor,
+    pub cond_eff: Tensor,
+    pub memory_out: Option<Tensor>,
+    pub reward: Option<Tensor>,
+    pub done_logits: Option<Tensor>,
+}
+
+/// Rectified-Flow `x1`-residual velocity conversion:
+/// `x1_hat = (1 - tau) * c_last + delta`, `v = (x1_hat - x_t) / max(1 - t, 0.05)`.
+fn residual_velocity(
+    delta: &Tensor,
+    x_t: &Tensor,
+    c_last: &Tensor,
+    t: &Tensor,
+    tau: &Tensor,
+    b: usize,
+) -> Result<Tensor> {
+    let out_dt = delta.dtype();
+    let keep_ctx = match_dtype(&tau.reshape([b, 1, 1, 1])?.rsub_scalar(1.0)?, out_dt)?;
+    let x1_hat = match_dtype(c_last, out_dt)?.mul(&keep_ctx)?.add(delta)?;
+    let denom = match_dtype(&t.reshape([b, 1, 1, 1])?.rsub_scalar(1.0)?.maximum_scalar(0.05)?, out_dt)?;
+    Ok(x1_hat.sub(&match_dtype(x_t, out_dt)?)?.div(&denom)?)
+}
+
+/// 4-level AdaGN Rectified Flow dynamics UNet (`H, H/2, H/4, H/8`).
 pub struct OmniDynamicsCore {
     latent_channels: usize,
     context_len: usize,
@@ -241,79 +249,73 @@ impl OmniDynamicsCore {
     /// Construct an [`OmniDynamicsCore`] matching `config`.
     pub fn new(config: &OmniModelConfig, rng: &mut Rng) -> Result<Self> {
         let spec = config.scale.spec();
-        let ch = spec.dynamics;
-        let groups = spec.groups;
-        let cond_dim = spec.cond_dim;
-
+        let (ch, groups, cond_dim) = (spec.dynamics, spec.groups, spec.cond_dim);
         let in_conv =
             Conv2d::try_new(Conv2dConfig::new(config.dynamics_in_channels(), ch[0], 3).padding(1), rng)?;
         let cond_embed = CondEmbed::new(spec.time_dim, cond_dim, config.context_len, &config.action, rng)?;
 
-        let mut down_levels = Vec::with_capacity(4);
-        for level in 0..4 {
-            let c = ch[level];
-            let mut blocks = Vec::with_capacity(spec.blocks_per_level);
-            for _ in 0..spec.blocks_per_level {
-                blocks.push(Arc::new(AdaGnResBlock::new(c, c, cond_dim, groups, rng)?));
-            }
-            let downsample = if level < 3 {
-                Some(Conv2d::try_new(Conv2dConfig::new(c, ch[level + 1], 3).stride(2).padding(1), rng)?)
-            } else {
-                None
-            };
-            down_levels.push(DownLevel { blocks, downsample });
-        }
+        let down_levels = (0..4)
+            .map(|level| {
+                let c = ch[level];
+                let blocks = (0..spec.blocks_per_level)
+                    .map(|_| Ok(Arc::new(AdaGnResBlock::new(c, c, cond_dim, groups, rng)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                let downsample = (level < 3)
+                    .then(|| {
+                        Conv2d::try_new(Conv2dConfig::new(c, ch[level + 1], 3).stride(2).padding(1), rng)
+                    })
+                    .transpose()?;
+                Ok(DownLevel { blocks, downsample })
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         let mid_c = ch[3];
         let mid_res1 = Arc::new(AdaGnResBlock::new(mid_c, mid_c, cond_dim, groups, rng)?);
-        let spatial_memory = if config.memory_channels > 0 {
-            Some(SpatialMemoryCell::new(mid_c, config.memory_channels, rng)?)
-        } else {
-            None
-        };
-        let head_dim = mid_c / spec.attn_heads;
-        let rope2d = Arc::new(RoPE2d::new(head_dim, config.max_grid_hw, config.max_grid_hw)?);
-        let mut mid_attn = Vec::with_capacity(spec.attn_layers);
-        for _ in 0..spec.attn_layers {
-            mid_attn.push(Arc::new(BottleneckAttnBlock::new(mid_c, spec.attn_heads, groups, rng)?));
-        }
+        let spatial_memory = (config.memory_channels > 0)
+            .then(|| SpatialMemoryCell::new(mid_c, config.memory_channels, rng))
+            .transpose()?;
+        let rope2d = Arc::new(RoPE2d::new(mid_c / spec.attn_heads, config.max_grid_hw, config.max_grid_hw)?);
+        let mid_attn = (0..spec.attn_layers)
+            .map(|_| Ok(Arc::new(BottleneckAttnBlock::new(mid_c, spec.attn_heads, groups, rng)?)))
+            .collect::<Result<Vec<_>>>()?;
         let mid_res2 = Arc::new(AdaGnResBlock::new(mid_c, mid_c, cond_dim, groups, rng)?);
 
-        let mut up_levels = Vec::with_capacity(4);
-        for level in (0..4).rev() {
-            let c = ch[level];
-            let mut blocks = Vec::with_capacity(spec.blocks_per_level);
-            blocks.push(Arc::new(AdaGnResBlock::new(2 * c, c, cond_dim, groups, rng)?));
-            for _ in 1..spec.blocks_per_level {
-                blocks.push(Arc::new(AdaGnResBlock::new(c, c, cond_dim, groups, rng)?));
-            }
-            let upsample = if level > 0 { Some(UpStage::new(c, ch[level - 1], rng)?) } else { None };
-            up_levels.push(UpLevel { blocks, upsample });
-        }
+        let up_levels = (0..4)
+            .rev()
+            .map(|level| {
+                let c = ch[level];
+                let mut blocks = Vec::with_capacity(spec.blocks_per_level);
+                blocks.push(Arc::new(AdaGnResBlock::new(2 * c, c, cond_dim, groups, rng)?));
+                for _ in 1..spec.blocks_per_level {
+                    blocks.push(Arc::new(AdaGnResBlock::new(c, c, cond_dim, groups, rng)?));
+                }
+                let upsample = (level > 0).then(|| UpStage::new(c, ch[level - 1], rng)).transpose()?;
+                Ok(UpLevel { blocks, upsample })
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         let c_z = config.latent_channels;
         let out_norm = GroupNorm::new(safe_groups(groups, ch[0]), ch[0])?;
         let out_film = FiLM::new(cond_dim, ch[0])?;
-        // Zero-initialise output projection so initial residual `delta = 0` (`x1_hat = (1 - tau) * c_last`).
         let out_conv = Conv2d::from_tensors(
             Conv2dConfig::new(ch[0], c_z, 3).padding(1),
             Tensor::zeros([c_z, ch[0], 3, 3]).requires_grad_(),
             Some(Tensor::zeros([c_z]).requires_grad_()),
         )?;
-
-        let reward_done_head = if config.predict_reward_done {
-            Some(OmniRewardDoneHead::new(
-                mid_c,
-                ch[0],
-                cond_dim,
-                config.num_classes,
-                spec.neck[0],
-                config.object_prior,
-                rng,
-            )?)
-        } else {
-            None
-        };
+        let reward_done_head = config
+            .predict_reward_done
+            .then(|| {
+                OmniRewardDoneHead::new(
+                    mid_c,
+                    ch[0],
+                    cond_dim,
+                    config.num_classes,
+                    spec.neck[0],
+                    config.object_prior,
+                    rng,
+                )
+            })
+            .transpose()?;
 
         Ok(Self {
             latent_channels: c_z,
@@ -341,15 +343,11 @@ impl OmniDynamicsCore {
         self.grad_checkpoint = on;
     }
 
-    /// Whether [`OmniRewardDoneHead`] is active on this dynamics core.
     #[inline]
     pub(crate) fn has_reward_done(&self) -> bool {
         self.reward_done_head.is_some()
     }
 
-    /// Run only the dynamics encoder + bottleneck (`in_conv`, `down_levels`, `mid_res1`, optional
-    /// `spatial_memory`, `mid_attn`, `mid_res2`), returning `(d3, cond_eff)` without allocating
-    /// skip-connection stacks or running the UNet upsampling decoder, output conv, or reward/done head.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_bottleneck(
         &self,
@@ -362,7 +360,7 @@ impl OmniDynamicsCore {
         prior_spatial: Option<&Tensor>,
         prior_cond: Option<&Tensor>,
     ) -> Result<(Tensor, Tensor)> {
-        let enc = self.forward_encoder_mid(
+        let (d3, cond_eff, _) = self.forward_bottleneck_with_memory(
             x_t,
             context,
             t,
@@ -371,14 +369,10 @@ impl OmniDynamicsCore {
             memory,
             prior_spatial,
             prior_cond,
-            false,
-            true,
         )?;
-        Ok((enc.d3, enc.cond_eff))
+        Ok((d3, cond_eff))
     }
 
-    /// Decoder-skipping encoder + bottleneck pass returning `(d3, cond_eff, memory_out)` without
-    /// allocating skip stacks or running the UNet decoder, `out_conv`, or reward/done head.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_bottleneck_with_memory(
         &self,
@@ -406,8 +400,6 @@ impl OmniDynamicsCore {
         Ok((enc.d3, enc.cond_eff, enc.memory_out))
     }
 
-    /// Memory-only encoder + `SpatialMemoryCell` pass returning `memory_out` without running
-    /// `prior_spatial`, bottleneck self-attention (`mid_attn`), `mid_res2`, or the UNet decoder.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_memory_only(
         &self,
@@ -419,9 +411,9 @@ impl OmniDynamicsCore {
         memory: Option<&Tensor>,
         prior_cond: Option<&Tensor>,
     ) -> Result<Option<Tensor>> {
-        let enc =
-            self.forward_encoder_mid(x_t, context, t, tau, action, memory, None, prior_cond, false, false)?;
-        Ok(enc.memory_out)
+        Ok(self
+            .forward_encoder_mid(x_t, context, t, tau, action, memory, None, prior_cond, false, false)?
+            .memory_out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -488,10 +480,8 @@ impl OmniDynamicsCore {
             None => base_cond,
         };
 
-        let ctx_cast = match_dtype(context, x_t.dtype())?;
-        let inp = Tensor::cat(&[x_t.clone(), ctx_cast], 1)?;
+        let inp = Tensor::cat(&[x_t.clone(), match_dtype(context, x_t.dtype())?], 1)?;
         let feat = self.in_conv.forward(&inp)?;
-
         self.forward_trunk(
             feat,
             cond_eff,
@@ -569,11 +559,8 @@ impl OmniDynamicsCore {
 
         let mut mid = match prior_spatial {
             Some(ps) => {
-                let expected_ps = if broadcast_prior_spatial {
-                    [b / 2, mid1.dims()[1], mid1.dims()[2], mid1.dims()[3]]
-                } else {
-                    [mid1.dims()[0], mid1.dims()[1], mid1.dims()[2], mid1.dims()[3]]
-                };
+                let d = mid1.dims();
+                let expected_ps = [if broadcast_prior_spatial { b / 2 } else { d[0] }, d[1], d[2], d[3]];
                 if ps.dims() != expected_ps {
                     return Err(OmniError::Invalid(format!(
                         "OmniDynamicsCore: prior_spatial shape {:?} does not match expected {expected_ps:?}",
@@ -589,7 +576,6 @@ impl OmniDynamicsCore {
             mid = run_attn_block(attn, &self.rope2d, &mid, ckpt)?;
         }
         let d3 = run_adagn_res_block(&self.mid_res2, &mid, &cond_eff, ckpt)?;
-
         Ok(EncoderMidOutput { d3, cond_eff, mid1, memory_out, skips })
     }
 
@@ -597,9 +583,8 @@ impl OmniDynamicsCore {
         let ckpt = self.grad_checkpoint;
         let mut feat = d3.clone();
         for lvl in &self.up_levels {
-            let skip = skips.pop().expect("balanced encoder/decoder skip stack");
-            let skip_cast = match_dtype(&skip, feat.dtype())?;
-            feat = Tensor::cat(&[feat, skip_cast], 1)?;
+            let skip = match_dtype(&skips.pop().expect("balanced encoder/decoder skip stack"), feat.dtype())?;
+            feat = Tensor::cat(&[feat, skip], 1)?;
             for blk in &lvl.blocks {
                 feat = run_adagn_res_block(blk, &feat, cond_eff, ckpt)?;
             }
@@ -611,9 +596,6 @@ impl OmniDynamicsCore {
         Ok(self.out_norm.forward_film_act(&feat, Some(&scale), Some(&shift), NormAct::Gelu)?)
     }
 
-    /// Run the UNet upsampling decoder, output FiLM/norm/conv, optional [`OmniRewardDoneHead`],
-    /// and `x1`-residual velocity conversion on precomputed encoder/bottleneck outputs `(d3,
-    /// cond_eff, skips)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode_velocity(
         &self,
@@ -630,40 +612,24 @@ impl OmniDynamicsCore {
     ) -> Result<(Tensor, Option<Tensor>, Option<Tensor>)> {
         let b = x_t.dims4()?.0;
         let out_feat = self.decode_up_out_feat(d3, cond_eff, skips)?;
-        let (reward, done_logits) = if compute_reward_done {
-            match &self.reward_done_head {
-                Some(head) => {
-                    let mid = mid1.ok_or_else(|| {
-                        OmniError::Invalid(
-                            "OmniDynamicsCore::decode_velocity: missing mid1 for reward head".into(),
-                        )
-                    })?;
-                    let (r, d) = head.forward_with_grounding(mid, &out_feat, cond_eff, obj_grounding)?;
-                    (Some(r), Some(d))
-                }
-                None => (None, None),
+        let (reward, done_logits) = match self.reward_done_head.as_ref().filter(|_| compute_reward_done) {
+            Some(head) => {
+                let mid = mid1.ok_or_else(|| {
+                    OmniError::Invalid(
+                        "OmniDynamicsCore::decode_velocity: missing mid1 for reward head".into(),
+                    )
+                })?;
+                let (r, d) = head.forward_with_grounding(mid, &out_feat, cond_eff, obj_grounding)?;
+                (Some(r), Some(d))
             }
-        } else {
-            (None, None)
+            None => (None, None),
         };
         let delta = self.out_conv.forward(&out_feat)?;
         drop(out_feat);
-
-        // Rectified-Flow x1-residual parameterization:
-        //   x1_hat = (1 - tau) * c_last + delta,   v = (x1_hat - x_t) / max(1 - t, 0.05)
-        let out_dt = delta.dtype();
-        let c_last_c = match_dtype(c_last, out_dt)?;
-        let x_t_c = match_dtype(x_t, out_dt)?;
-        let keep_ctx = match_dtype(&tau.reshape([b, 1, 1, 1])?.rsub_scalar(1.0)?, out_dt)?;
-        let x1_hat = c_last_c.mul(&keep_ctx)?.add(&delta)?;
-        let denom = match_dtype(&t.reshape([b, 1, 1, 1])?.rsub_scalar(1.0)?.maximum_scalar(0.05)?, out_dt)?;
-        let velocity = x1_hat.sub(&x_t_c)?.div(&denom)?;
-
+        let velocity = residual_velocity(&delta, x_t, c_last, t, tau, b)?;
         Ok((velocity, reward, done_logits))
     }
 
-    /// Run one Rectified Flow velocity evaluation with optional memory, Vision → World priors,
-    /// and a toggle for skipping [`OmniRewardDoneHead`] when callers discard reward/done outputs.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_opts(
         &self,
@@ -692,9 +658,6 @@ impl OmniDynamicsCore {
         )
     }
 
-    /// Internal velocity evaluation allowing multi-step ODE loops to skip [`OmniRewardDoneHead`]
-    /// on intermediate/CFG-unconditional evaluations (`compute_reward_done = false`) and accept
-    /// pre-pooled object grounding (`ObjGrounding::Pooled`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_inner(
         &self,
@@ -745,32 +708,7 @@ impl OmniDynamicsCore {
             cond_eff: enc.cond_eff,
         })
     }
-}
 
-/// Internal output returned by [`OmniDynamicsCore::forward_cfg_batched`].
-pub(crate) struct CfgDynamicsOutput {
-    pub velocity_2b: Tensor,
-    pub reward: Option<Tensor>,
-    pub done_logits: Option<Tensor>,
-    pub memory_out: Option<Tensor>,
-    pub d3_cond: Option<Tensor>,
-    pub cond_eff_cond: Option<Tensor>,
-}
-
-/// Velocity-skipping bottleneck + optional reward/done output from
-/// [`OmniDynamicsCore::forward_prior_and_reward`].
-pub(crate) struct PriorAndRewardOutput {
-    pub d3: Tensor,
-    pub cond_eff: Tensor,
-    pub memory_out: Option<Tensor>,
-    pub reward: Option<Tensor>,
-    pub done_logits: Option<Tensor>,
-}
-
-impl OmniDynamicsCore {
-    /// Run a single `2 * B` batched CFG dynamics pass (`[cond; uncond]`), evaluating
-    /// [`OmniRewardDoneHead`] ONLY on the leading `B` conditioned slice and returning tight dense
-    /// leading-`B` `memory_out` and bottleneck `(d3_cond, cond_eff_cond)` only when requested.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_cfg_batched(
         &self,
@@ -807,43 +745,28 @@ impl OmniDynamicsCore {
             true,
         )?;
         let out_feat_2b = self.decode_up_out_feat(&enc.d3, &enc.cond_eff, enc.skips)?;
-        let (reward, done_logits) = if compute_reward_done {
-            match &self.reward_done_head {
-                Some(head) => {
-                    let mid_cond = enc.mid1.narrow(0, 0, cond_batch)?;
-                    let out_cond = out_feat_2b.narrow(0, 0, cond_batch)?;
-                    let cond_cond = enc.cond_eff.narrow(0, 0, cond_batch)?;
-                    let (r, d) =
-                        head.forward_with_grounding(&mid_cond, &out_cond, &cond_cond, obj_grounding_cond)?;
-                    (Some(r), Some(d))
-                }
-                None => (None, None),
+        let (reward, done_logits) = match self.reward_done_head.as_ref().filter(|_| compute_reward_done) {
+            Some(head) => {
+                let (r, d) = head.forward_with_grounding(
+                    &enc.mid1.narrow(0, 0, cond_batch)?,
+                    &out_feat_2b.narrow(0, 0, cond_batch)?,
+                    &enc.cond_eff.narrow(0, 0, cond_batch)?,
+                    obj_grounding_cond,
+                )?;
+                (Some(r), Some(d))
             }
-        } else {
-            (None, None)
+            None => (None, None),
         };
         let delta_2b = self.out_conv.forward(&out_feat_2b)?;
         drop(out_feat_2b);
 
         let c_z = self.latent_channels;
         let c_last_2b = context_2b.narrow(1, c_z * (self.context_len - 1), c_z)?;
-        let out_dt = delta_2b.dtype();
-        let c_last_c = match_dtype(&c_last_2b, out_dt)?;
-        let x_t_c = match_dtype(x_2b, out_dt)?;
-        let keep_ctx = match_dtype(&tau_2b.reshape([b2, 1, 1, 1])?.rsub_scalar(1.0)?, out_dt)?;
-        let x1_hat = c_last_c.mul(&keep_ctx)?.add(&delta_2b)?;
-        let denom =
-            match_dtype(&t_2b.reshape([b2, 1, 1, 1])?.rsub_scalar(1.0)?.maximum_scalar(0.05)?, out_dt)?;
-        let velocity_2b = x1_hat.sub(&x_t_c)?.div(&denom)?;
-
-        let memory_out = if return_memory {
-            match enc.memory_out {
-                Some(m) => Some(tight_leading_batch(&m, cond_batch)?),
-                None => None,
-            }
-        } else {
-            None
-        };
+        let velocity_2b = residual_velocity(&delta_2b, x_2b, &c_last_2b, t_2b, tau_2b, b2)?;
+        let memory_out = return_memory
+            .then(|| enc.memory_out.as_ref().map(|m| tight_leading_batch(m, cond_batch)).transpose())
+            .transpose()?
+            .flatten();
         let (d3_cond, cond_eff_cond) = if return_bottleneck {
             (Some(enc.d3.narrow(0, 0, cond_batch)?), Some(enc.cond_eff.narrow(0, 0, cond_batch)?))
         } else {
@@ -852,12 +775,6 @@ impl OmniDynamicsCore {
         Ok(CfgDynamicsOutput { velocity_2b, reward, done_logits, memory_out, d3_cond, cond_eff_cond })
     }
 
-    /// Velocity-skipping evaluation returning [`PriorAndRewardOutput`].
-    ///
-    /// Used by 1-step non-CFG `TemporalDetectEngine::compute_next_prior` where pixel-space velocity
-    /// (`out_conv`, `x1_hat`, `velocity`) is discarded: skips the entire UNet decoder when
-    /// `compute_reward_done == false` or `reward_done_head` is absent, and skips `out_conv` +
-    /// residual velocity math when reward/done is requested.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_prior_and_reward(
         &self,

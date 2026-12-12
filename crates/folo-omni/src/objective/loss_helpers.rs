@@ -16,6 +16,13 @@ pub(super) fn match_dtype(t: &Tensor, target: DType) -> Result<Tensor> {
     if t.dtype() == target { Ok(t.clone()) } else { Ok(t.to_dtype(target)?) }
 }
 
+/// Detach `t` and promote to `DType::F32` if needed.
+#[inline]
+pub(super) fn detach_f32(t: &Tensor) -> Result<Tensor> {
+    let d = t.detach();
+    if d.dtype() == DType::F32 { Ok(d) } else { Ok(d.to_dtype(DType::F32)?) }
+}
+
 /// Upload an `f32` host slice to `device` as a tensor of shape `shape`.
 pub(super) fn to_device_f32(
     vals: &[f32],
@@ -74,19 +81,12 @@ pub(super) fn apply_cfg_dropout(
     device: Device,
     rng: &mut Rng,
 ) -> Result<Tensor> {
-    if drop_prob <= 0.0 {
-        return Ok(if action.device() == device { action.clone() } else { action.to_device(device)? });
-    }
-    let mut dropped = vec![false; batch];
-    let mut any = false;
-    for flag in &mut dropped {
-        if rng.next_f32() < drop_prob {
-            *flag = true;
-            any = true;
-        }
-    }
     let action_dev = if action.device() == device { action.clone() } else { action.to_device(device)? };
-    if !any {
+    if drop_prob <= 0.0 {
+        return Ok(action_dev);
+    }
+    let dropped: Vec<bool> = (0..batch).map(|_| rng.next_f32() < drop_prob).collect();
+    if !dropped.iter().any(|&d| d) {
         return Ok(action_dev);
     }
     match *cfg {
@@ -98,15 +98,12 @@ pub(super) fn apply_cfg_dropout(
                 )));
             }
             let drop_u32: Vec<u32> = dropped.iter().map(|&d| u32::from(d)).collect();
+            let to_dev =
+                |t: Tensor| -> Result<Tensor> { Ok(if device.is_cpu() { t } else { t.to_device(device)? }) };
             let drop_idx = match action_dev.dims() {
-                [b] if *b == batch => {
-                    let t = Tensor::from_vec(drop_u32, [1, batch])?;
-                    if device.is_cpu() { t } else { t.to_device(device)? }
-                }
+                [b] if *b == batch => to_dev(Tensor::from_vec(drop_u32, [1, batch])?)?,
                 [b, l] if *b == batch && (*l == context_len || *l == 1) => {
-                    let t = Tensor::from_vec(drop_u32, [1, batch, 1])?;
-                    let t = if device.is_cpu() { t } else { t.to_device(device)? };
-                    t.broadcast_to([1, batch, *l])?
+                    to_dev(Tensor::from_vec(drop_u32, [1, batch, 1])?)?.broadcast_to([1, batch, *l])?
                 }
                 dims => {
                     return Err(OmniError::Invalid(format!(
@@ -116,35 +113,28 @@ pub(super) fn apply_cfg_dropout(
             };
             let null_act =
                 Tensor::full_with(action_dev.dims(), num_actions as f64, action_dev.dtype(), device)?;
-            let stacked = Tensor::stack(&[action_dev, null_act], 0)?;
-            Ok(stacked.gather(0, &drop_idx)?.squeeze(0)?)
+            Ok(Tensor::stack(&[action_dev, null_act], 0)?.gather(0, &drop_idx)?.squeeze(0)?)
         }
         WorldActionConfig::Continuous { dim } => {
             let keep: Vec<f32> = dropped.iter().map(|&d| if d { 0.0 } else { 1.0 }).collect();
-            match action_dev.dims() {
-                [b, d] if *b == batch && *d == dim => {
-                    let flag = match_dtype(&to_device_f32(&keep, [batch, 1], device)?, action_dev.dtype())?;
-                    let masked = action_dev.mul(&flag)?;
-                    Ok(Tensor::cat(&[masked, flag], 1)?)
+            let dt = action_dev.dtype();
+            match *action_dev.dims() {
+                [b, d] if b == batch && (d == dim || d == dim + 1) => {
+                    let mask = match_dtype(&to_device_f32(&keep, [batch, 1], device)?, dt)?;
+                    let masked = action_dev.mul(&mask)?;
+                    Ok(if d == dim { Tensor::cat(&[masked, mask], 1)? } else { masked })
                 }
-                [b, d] if *b == batch && *d == dim + 1 => {
-                    let mask = match_dtype(&to_device_f32(&keep, [batch, 1], device)?, action_dev.dtype())?;
-                    Ok(action_dev.mul(&mask)?)
+                [b, l, d] if b == batch && l == context_len && (d == dim || d == dim + 1) => {
+                    let base = to_device_f32(&keep, [batch, 1, 1], device)?;
+                    let mask = if d == dim {
+                        match_dtype(&base.broadcast_to([batch, l, 1])?.contiguous()?, dt)?
+                    } else {
+                        match_dtype(&base, dt)?
+                    };
+                    let masked = action_dev.mul(&mask)?;
+                    Ok(if d == dim { Tensor::cat(&[masked, mask], 2)? } else { masked })
                 }
-                [b, l, d] if *b == batch && *l == context_len && *d == dim => {
-                    let flag = to_device_f32(&keep, [batch, 1, 1], device)?
-                        .broadcast_to([batch, *l, 1])?
-                        .contiguous()?;
-                    let flag = match_dtype(&flag, action_dev.dtype())?;
-                    let masked = action_dev.mul(&flag)?;
-                    Ok(Tensor::cat(&[masked, flag], 2)?)
-                }
-                [b, l, d] if *b == batch && *l == context_len && *d == dim + 1 => {
-                    let mask =
-                        match_dtype(&to_device_f32(&keep, [batch, 1, 1], device)?, action_dev.dtype())?;
-                    Ok(action_dev.mul(&mask)?)
-                }
-                dims => Err(OmniError::Invalid(format!(
+                ref dims => Err(OmniError::Invalid(format!(
                     "continuous action shape {dims:?} != [{batch}, {dim}|{}] or [{batch}, {context_len}, {dim}|{}]",
                     dim + 1,
                     dim + 1
@@ -176,8 +166,7 @@ pub(super) fn build_binary_one_hot_weighted(
     let on_dev =
         if done_target.device() == device { done_target.clone() } else { done_target.to_device(device)? };
     let flat = on_dev.contiguous()?.reshape([batch, 1])?.to_dtype(DType::F32)?;
-    let zero = Tensor::zeros_with([1, 1], DType::F32, device)?;
-    let is_done = flat.ne(&zero)?;
+    let is_done = flat.ne(&Tensor::zeros_with([1, 1], DType::F32, device)?)?;
     let col0 = is_done.rsub_scalar(1.0)?;
     let col1 = if pos_weight == 1.0 { is_done } else { is_done.mul_scalar(pos_weight)? };
     Ok(Tensor::cat(&[col0, col1], 1)?)

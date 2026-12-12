@@ -1,11 +1,4 @@
-//! Interleaved multi-dataset Vision + World co-training ([`AuxVisionState`]) for
-//! [`super::OmniTrainer`].
-//!
-//! Pairs a standard static-image [`folo_data::Dataset`] (YOLO / COCO / VOC / synthetic) with full
-//! YOLO augmentation (`mosaic`, `affine`, `HSV`, `flip`, `mixup`, `copy-paste`) alongside a `Joint`
-//! or `WorldSelfSupervised` world dataset so shared `encoder + neck + detect_head` representations
-//! generalize cleanly to rare classes (e.g. urban dashcam pedestrians) without interrupting the
-//! world training schedule.
+//! Interleaved multi-dataset Vision + World co-training ([`AuxVisionState`]) for [`super::OmniTrainer`].
 
 use std::sync::Arc;
 
@@ -18,32 +11,22 @@ use super::trainer::validate_dataset_classes;
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result};
 
-/// Serializable checkpoint state for interleaved auxiliary vision co-training
-/// (`folo.omni.aux_vision_state`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AuxVisionResumeState {
-    /// True when the checkpoint was saved with an attached auxiliary vision dataset.
     pub used_aux_vision: bool,
-    /// Auxiliary epoch index of the last committed batch (or next epoch to open when
-    /// `batches_drawn_in_epoch == 0`).
     pub epoch_cursor: u32,
-    /// Number of non-empty batches already committed from `epoch_cursor`.
     pub batches_drawn_in_epoch: usize,
-    /// Committed world optimizer steps elapsed since the last committed auxiliary vision step.
     pub world_steps_since_aux: usize,
-    /// Optional YOLO augmentation config attached to the auxiliary vision loader (`None` when disabled).
     #[serde(default)]
     pub augment: Option<AugmentConfig>,
 }
 
-/// Peeked auxiliary vision batch held across forward/backward until `apply_optimizer_step` commits.
 pub(super) struct PendingAuxBatch {
     pub(super) batch: Batch,
     epoch_cursor: u32,
     batches_drawn_in_epoch: usize,
 }
 
-/// Deterministic cycling static-image vision batch provider interleaved into world training steps.
 pub(super) struct AuxVisionState {
     loader: DataLoader,
     augment: Option<AugmentConfig>,
@@ -57,8 +40,6 @@ pub(super) struct AuxVisionState {
 }
 
 impl AuxVisionState {
-    /// Validate `ds` against `mcfg` (and Joint world sidecar classes when present) and build a
-    /// deterministic cycling [`DataLoader`] with optional YOLO `augment` config.
     pub(super) fn new(
         ds: Arc<dyn Dataset>,
         augment: Option<AugmentConfig>,
@@ -73,7 +54,6 @@ impl AuxVisionState {
             ));
         }
         let size = [mcfg.image_size[0] as u32, mcfg.image_size[1] as u32];
-        let imgsz = size[0].max(size[1]);
         validate_dataset_classes("auxiliary vision dataset", ds.class_names(), mcfg)?;
         if tcfg.mode == OmniTrainMode::Joint
             && let Some(world_classes) = world_box_classes
@@ -84,22 +64,19 @@ impl AuxVisionState {
                 ds.class_names()
             )));
         }
-        let cache = if tcfg.cache_ram { CacheMode::Ram } else { CacheMode::None };
         let loader = DataLoader::new_rect(
             ds,
             LoaderConfig {
                 batch_size: tcfg.batch_size,
-                imgsz,
+                imgsz: size[0].max(size[1]),
                 workers: tcfg.loader_workers,
                 shuffle: true,
                 drop_last: false,
                 seed: tcfg.seed ^ 0xC07A_1901,
                 augment,
-                // Keep `epochs: 0` (unknown/open-ended) so cycling auxiliary epochs never
-                // prematurely trigger `close_mosaic` based on the world epoch count.
                 epochs: 0,
                 u8_images: false,
-                cache,
+                cache: if tcfg.cache_ram { CacheMode::Ram } else { CacheMode::None },
                 ..LoaderConfig::default()
             },
             size,
@@ -122,25 +99,19 @@ impl AuxVisionState {
         })
     }
 
-    /// Return `true` when the current world optimizer window should co-accumulate an auxiliary
-    /// vision batch (read-only; cadence is committed only after `apply_optimizer_step` succeeds).
     pub(super) fn is_due(&self, aux_vision_every: usize) -> bool {
         aux_vision_every > 0 && self.world_steps_since_aux.saturating_add(1) >= aux_vision_every
     }
 
-    /// Borrow/take the pending non-empty static-image [`PendingAuxBatch`] without advancing the
-    /// committed cursor. Call [`Self::put_back_pending`] immediately after forward/backward so an
-    /// aborted/skipped optimizer step retains the exact same batch for the next valid step.
     pub(super) fn take_pending_batch(&mut self) -> Result<PendingAuxBatch> {
         if let Some(pending) = self.pending.take() {
             return Ok(pending);
         }
         for _ in 0..3 {
-            if self.iter.is_none() {
-                self.iter = Some(self.loader.epoch(self.iter_epoch));
+            let iter = self.iter.get_or_insert_with(|| {
                 self.iter_batches_drawn = 0;
-            }
-            let iter = self.iter.as_mut().expect("initialized");
+                self.loader.epoch(self.iter_epoch)
+            });
             for batch_res in iter.by_ref() {
                 let batch = batch_res?;
                 if !batch.is_empty() {
@@ -159,13 +130,10 @@ impl AuxVisionState {
         Err(OmniError::Invalid("OmniTrainer auxiliary vision loader yielded zero non-empty batches".into()))
     }
 
-    /// Retain `pending` until [`Self::commit_step`] is invoked after a finite optimizer update.
     pub(super) fn put_back_pending(&mut self, pending: PendingAuxBatch) {
         self.pending = Some(pending);
     }
 
-    /// Commit one applied optimizer step (`applied == true`), advancing the auxiliary batch cursor
-    /// (if `ran_aux`) or the world-step cadence counter (otherwise).
     pub(super) fn commit_step(&mut self, aux_vision_every: usize, ran_aux: bool) {
         if ran_aux {
             if let Some(p) = self.pending.take() {
@@ -178,7 +146,6 @@ impl AuxVisionState {
         }
     }
 
-    /// Snapshot committed co-training cursor and cadence state for checkpoint persistence.
     pub(super) fn resume_state(&self) -> AuxVisionResumeState {
         AuxVisionResumeState {
             used_aux_vision: true,
@@ -189,9 +156,6 @@ impl AuxVisionState {
         }
     }
 
-    /// Restore committed cursor and cadence state from a checkpoint, validating that the attached
-    /// augmentation config matches and fast-forwarding the deterministic [`DataLoader`] iterator to
-    /// the exact saved batch offset.
     pub(super) fn restore(&mut self, state: AuxVisionResumeState) -> Result<()> {
         if self.augment != state.augment {
             return Err(OmniError::Invalid(format!(
@@ -211,8 +175,7 @@ impl AuxVisionState {
             let mut iter = self.loader.epoch(state.epoch_cursor);
             let mut skipped = 0usize;
             for batch_res in iter.by_ref() {
-                let batch = batch_res?;
-                if !batch.is_empty() {
+                if !batch_res?.is_empty() {
                     skipped += 1;
                     if skipped == state.batches_drawn_in_epoch {
                         break;
@@ -252,8 +215,12 @@ mod tests {
         batch_size: usize,
         aux_every: usize,
     ) -> (Arc<dyn folo_data::Dataset>, OmniModelConfig, OmniTrainConfig, AuxVisionState) {
-        let synth_cfg = SyntheticConfig { images, imgsz: 32, seed: 5101, ..Default::default() };
-        write_yolo(&synth_cfg, dir.path(), ImageFormat::Png).unwrap();
+        write_yolo(
+            &SyntheticConfig { images, imgsz: 32, seed: 5101, ..Default::default() },
+            dir.path(),
+            ImageFormat::Png,
+        )
+        .unwrap();
         let loaded = open(dir.path()).unwrap();
         let ds: Arc<dyn folo_data::Dataset> = Arc::new(loaded.split(Split::Train).clone());
         let mcfg = OmniModelConfig::new(
@@ -276,103 +243,61 @@ mod tests {
         (ds, mcfg, tcfg, state)
     }
 
+    fn want_state(
+        epoch_cursor: u32,
+        batches_drawn_in_epoch: usize,
+        world_steps_since_aux: usize,
+    ) -> AuxVisionResumeState {
+        AuxVisionResumeState {
+            used_aux_vision: true,
+            epoch_cursor,
+            batches_drawn_in_epoch,
+            world_steps_since_aux,
+            augment: None,
+        }
+    }
+
     #[test]
     fn skipped_steps_retain_pending_batch_and_cadence_and_restore_matches_exact_cursor() {
         let dir = TestDir::new("omni-aux-pending-commit");
-        // 4 images / batch_size 2 => 2 batches per aux epoch.
         let (ds, mcfg, tcfg, mut aux) = make_aux_state(&dir, 4, 2, 2);
-        assert_eq!(
-            aux.loader.config().epochs,
-            0,
-            "AuxVisionState LoaderConfig must use epochs = 0 so cycling aux epochs never close mosaic"
-        );
-
-        // World step 1 skipped (not due, not committed): cadence must stay at 0.
+        assert_eq!(aux.loader.config().epochs, 0);
         assert!(!aux.is_due(2));
         assert_eq!(aux.resume_state().world_steps_since_aux, 0);
 
-        // World step 1 committed (not due): cadence becomes 1.
         aux.commit_step(2, false);
         assert_eq!(aux.resume_state().world_steps_since_aux, 1);
-
-        // World step 2 IS due: peek batch 0, simulate AMP overflow (do NOT commit!).
         assert!(aux.is_due(2));
+
         let p0_first = aux.take_pending_batch().unwrap();
         let b0_imgs = p0_first.batch.images.clone();
         aux.put_back_pending(p0_first);
-        // Uncommitted step must NOT advance resume_state or reset cadence.
-        assert_eq!(
-            aux.resume_state(),
-            AuxVisionResumeState {
-                used_aux_vision: true,
-                epoch_cursor: 0,
-                batches_drawn_in_epoch: 0,
-                world_steps_since_aux: 1,
-                augment: None,
-            }
-        );
-        assert!(aux.is_due(2), "skipped step must keep aux due on next valid update");
+        assert_eq!(aux.resume_state(), want_state(0, 0, 1));
+        assert!(aux.is_due(2));
 
-        // Next valid step reuses the EXACT same pending batch 0, then commits.
         let p0_retry = aux.take_pending_batch().unwrap();
-        assert_eq!(p0_retry.batch.images, b0_imgs, "retried step must receive identical pending batch");
+        assert_eq!(p0_retry.batch.images, b0_imgs);
         aux.put_back_pending(p0_retry);
         aux.commit_step(2, true);
-        assert_eq!(
-            aux.resume_state(),
-            AuxVisionResumeState {
-                used_aux_vision: true,
-                epoch_cursor: 0,
-                batches_drawn_in_epoch: 1,
-                world_steps_since_aux: 0,
-                augment: None,
-            }
-        );
+        assert_eq!(aux.resume_state(), want_state(0, 1, 0));
 
-        // Advance one non-aux step, then consume & commit batch 1 (end of aux epoch 0).
         aux.commit_step(2, false);
         let p1 = aux.take_pending_batch().unwrap();
-        let b1_imgs = p1.batch.images.clone();
-        assert_ne!(b1_imgs, b0_imgs);
+        assert_ne!(p1.batch.images, b0_imgs);
         aux.put_back_pending(p1);
         aux.commit_step(2, true);
-        assert_eq!(
-            aux.resume_state(),
-            AuxVisionResumeState {
-                used_aux_vision: true,
-                epoch_cursor: 0,
-                batches_drawn_in_epoch: 2,
-                world_steps_since_aux: 0,
-                augment: None,
-            }
-        );
+        assert_eq!(aux.resume_state(), want_state(0, 2, 0));
 
-        // Now peek first batch of aux epoch 1, skip it (overflow!), and verify resume_state STILL
-        // points to (epoch=0, drawn=2) and restoring into a fresh AuxVisionState yields the exact
-        // same aux epoch-1 batch!
         aux.commit_step(2, false);
         let p2_skip = aux.take_pending_batch().unwrap();
         let b2_imgs = p2_skip.batch.images.clone();
         aux.put_back_pending(p2_skip);
         let saved = aux.resume_state();
-        assert_eq!(
-            saved,
-            AuxVisionResumeState {
-                used_aux_vision: true,
-                epoch_cursor: 0,
-                batches_drawn_in_epoch: 2,
-                world_steps_since_aux: 1,
-                augment: None,
-            }
-        );
+        assert_eq!(saved, want_state(0, 2, 1));
 
         let mut restored = AuxVisionState::new(ds, None, &mcfg, &tcfg, None).unwrap();
         restored.restore(saved).unwrap();
         assert!(restored.is_due(2));
-        let p2_restored = restored.take_pending_batch().unwrap();
-        assert_eq!(
-            p2_restored.batch.images, b2_imgs,
-            "restored aux state must yield bit-identical batch across epoch wrap-around"
-        );
+        assert_eq!(restored.take_pending_batch().unwrap().batch.images, b2_imgs);
     }
 }

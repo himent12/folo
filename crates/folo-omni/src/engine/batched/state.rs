@@ -5,10 +5,9 @@ use folo_core::{DType, Device, Tensor, TensorId, no_grad};
 use folo_data::Image;
 use folo_data::world::DoneFlag;
 use folo_world::codec::{neg_one_tensor_to_image_checked, tensor_all_finite};
-use folo_world::{neg_one_tensor_to_image, symexp_f32};
+use folo_world::neg_one_tensor_to_image;
 
 use crate::error::{OmniError, Result};
-use crate::model::fast_infer::host_tensor_to_f32_vec;
 use crate::model::{FoloOmniModel, FuturePyramid};
 
 use super::super::helpers::{
@@ -16,6 +15,7 @@ use super::super::helpers::{
     future_pyramid_weights_sig, neg_one_to_u8,
 };
 use super::super::rollout::OmniRolloutState;
+use super::super::{decode_symlog_rewards, download_pair_f32, map_future_pyramid};
 
 /// Vision → World perception prior strategy for multi-step imagination inside
 /// [`super::BatchedOmniRolloutEngine`].
@@ -50,8 +50,7 @@ pub(crate) struct FuturePyramidTag {
 }
 
 impl FuturePyramidTag {
-    /// Mint a [`FuturePyramidTag`] binding `future` to `(engine_id, context)` with a precomputed
-    /// `weights_sig` (e.g. from [`super::BatchedOmniRolloutEngine::cached_future_weights_sig`]).
+    /// Mint a [`FuturePyramidTag`] binding `future` to `(engine_id, context)` with `weights_sig`.
     #[inline]
     pub(crate) fn new_with_sig(
         engine_id: u64,
@@ -101,8 +100,7 @@ pub(crate) struct PrevFutureF3Tag {
 }
 
 impl PrevFutureF3Tag {
-    /// Mint a [`PrevFutureF3Tag`] binding `prev_future_f3` to `(engine_id, context)` with a
-    /// precomputed `weights_sig`.
+    /// Mint a [`PrevFutureF3Tag`] binding `prev_future_f3` to `(engine_id, context)` with `weights_sig`.
     #[inline]
     pub(crate) fn new_with_sig(
         engine_id: u64,
@@ -184,6 +182,52 @@ pub struct BatchedOmniState {
 }
 
 impl BatchedOmniState {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_reset(
+        context: Tensor,
+        action_history: Tensor,
+        memory: Option<Tensor>,
+        prev_n3: Option<Tensor>,
+        prev_n3_tag: Option<PrevN3Tag>,
+        broadcast_root_tag: Option<(u64, TensorId, u64)>,
+        batch_size: usize,
+        seed: u64,
+    ) -> Self {
+        Self {
+            context,
+            action_history,
+            memory,
+            last_future: None,
+            last_future_tag: None,
+            prev_n3,
+            prev_n3_tag,
+            prev_future_f3: None,
+            prev_future_f3_tag: None,
+            broadcast_root: broadcast_root_tag.is_some(),
+            broadcast_root_tag,
+            batch_size,
+            step: 0,
+            seed,
+            philox_counter: 0,
+        }
+    }
+
+    pub(super) fn has_valid_last_future(&self, engine_id: u64, future_weights_sig: Option<u64>) -> bool {
+        matches!(
+            (&self.last_future, self.last_future_tag, future_weights_sig),
+            (Some(fp), Some(tag), Some(sig))
+                if tag == FuturePyramidTag::new_with_sig(engine_id, &self.context, fp, sig)
+        )
+    }
+
+    pub(super) fn has_valid_prev_future_f3(&self, engine_id: u64, future_weights_sig: Option<u64>) -> bool {
+        matches!(
+            (&self.prev_future_f3, self.prev_future_f3_tag, future_weights_sig),
+            (Some(pf3), Some(tag), Some(sig))
+                if tag == PrevFutureF3Tag::new_with_sig(engine_id, &self.context, pf3, sig)
+        )
+    }
+
     /// Extract a single trajectory `branch` (`0..self.batch_size`) as a tight, zero-offset
     /// [`OmniRolloutState`].
     pub fn branch_state(&self, branch: usize) -> Result<OmniRolloutState> {
@@ -202,30 +246,13 @@ impl BatchedOmniState {
             )));
         }
         let _ng = no_grad();
-        let context = ensure_tight_dense(&self.context.narrow(0, branch, 1)?)?;
-        let action_history = ensure_tight_dense(&self.action_history.narrow(0, branch, 1)?)?;
-        let memory = match &self.memory {
-            Some(m) => Some(ensure_tight_dense(&m.narrow(0, branch, 1)?)?),
-            None => None,
-        };
-        let last_future = match &self.last_future {
-            Some(fp) => Some(FuturePyramid {
-                f3: ensure_tight_dense(&fp.f3.narrow(0, branch, 1)?)?,
-                f4: ensure_tight_dense(&fp.f4.narrow(0, branch, 1)?)?,
-                f5: ensure_tight_dense(&fp.f5.narrow(0, branch, 1)?)?,
-            }),
-            None => None,
-        };
-        let prev_n3 = match &self.prev_n3 {
-            Some(p) => Some(ensure_tight_dense(&p.narrow(0, branch, 1)?)?),
-            None => None,
-        };
+        let slice = |t: &Tensor| ensure_tight_dense(&t.narrow(0, branch, 1)?);
         Ok(OmniRolloutState {
-            context,
-            action_history,
-            memory,
-            last_future,
-            prev_n3,
+            context: slice(&self.context)?,
+            action_history: slice(&self.action_history)?,
+            memory: self.memory.as_ref().map(slice).transpose()?,
+            last_future: self.last_future.as_ref().map(|fp| map_future_pyramid(fp, slice)).transpose()?,
+            prev_n3: self.prev_n3.as_ref().map(slice).transpose()?,
             prev_n3_tag: None,
             step: self.step,
             seed: self.seed,
@@ -281,22 +308,7 @@ impl BatchedOmniStep {
             )));
         }
         let vals = t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
-        let mut out = Vec::with_capacity(vals.len());
-        for (branch, raw) in vals.into_iter().enumerate() {
-            if !raw.is_finite() {
-                return Err(OmniError::Invalid(format!(
-                    "BatchedOmniStep::rewards: branch {branch} contains non-finite symlog reward ({raw})"
-                )));
-            }
-            let decoded = symexp_f32(raw);
-            if !decoded.is_finite() {
-                return Err(OmniError::Invalid(format!(
-                    "BatchedOmniStep::rewards: branch {branch} symexp({raw}) overflowed"
-                )));
-            }
-            out.push(decoded);
-        }
-        Ok(Some(out))
+        Ok(Some(decode_symlog_rewards(&vals, "BatchedOmniStep::rewards")?))
     }
 
     /// Download 2-class done logits for all `B` branches in a single CPU transfer and compute
@@ -305,12 +317,12 @@ impl BatchedOmniStep {
         let Some(vals) = self.download_done_logits("done_probs")? else {
             return Ok(None);
         };
-        let mut probs = Vec::with_capacity(vals.len() / 2);
-        for &[l0, l1] in vals.as_chunks::<2>().0 {
-            let (p_done, _) = done_and_alive_probs_f64(l0, l1, "BatchedOmniStep::done_probs")?;
-            probs.push(p_done as f32);
-        }
-        Ok(Some(probs))
+        vals.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[l0, l1]| Ok(done_and_alive_probs_f64(l0, l1, "BatchedOmniStep::done_probs")?.0 as f32))
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
     }
 
     /// Download 2-class done logits for all `B` branches and decode each into [`DoneFlag`].
@@ -318,36 +330,37 @@ impl BatchedOmniStep {
         let Some(vals) = self.download_done_logits("dones")? else {
             return Ok(None);
         };
-        let mut flags = Vec::with_capacity(vals.len() / 2);
-        for (branch, &[l0, l1]) in vals.as_chunks::<2>().0.iter().enumerate() {
-            if !l0.is_finite() || !l1.is_finite() {
-                return Err(OmniError::Invalid(format!(
-                    "BatchedOmniStep::dones: branch {branch} contains non-finite logits ({l0}, {l1})"
-                )));
-            }
-            flags.push(if l1 > l0 { DoneFlag::Terminated } else { DoneFlag::Running });
-        }
-        Ok(Some(flags))
+        vals.as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(branch, &[l0, l1])| {
+                if !l0.is_finite() || !l1.is_finite() {
+                    return Err(OmniError::Invalid(format!(
+                        "BatchedOmniStep::dones: branch {branch} contains non-finite logits ({l0}, {l1})"
+                    )));
+                }
+                Ok(if l1 > l0 { DoneFlag::Terminated } else { DoneFlag::Running })
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
     }
 
     /// Download and convert the decoded RGB frame for trajectory `branch` (`0..B`) into an [`Image`].
     pub fn frame_image(&self, branch: usize) -> Result<Image> {
         let frames = self.require_frames("frame_image", branch)?;
         check_wasm_gpu_readback(frames.device(), "BatchedOmniStep::frame_image")?;
-        let single = frames.narrow(0, branch, 1)?;
-        Ok(neg_one_tensor_to_image(&single)?)
+        Ok(neg_one_tensor_to_image(&frames.narrow(0, branch, 1)?)?)
     }
 
     /// Download and convert the decoded RGB frame for `branch`, returning `Ok(None)` on non-finites.
     pub fn frame_image_checked(&self, branch: usize) -> Result<Option<Image>> {
         let frames = self.require_frames("frame_image_checked", branch)?;
         check_wasm_gpu_readback(frames.device(), "BatchedOmniStep::frame_image_checked")?;
-        let raw_single = self.raw_latents.narrow(0, branch, 1)?;
-        if !tensor_all_finite(&raw_single)? {
+        if !tensor_all_finite(&self.raw_latents.narrow(0, branch, 1)?)? {
             return Ok(None);
         }
-        let single = frames.narrow(0, branch, 1)?;
-        Ok(neg_one_tensor_to_image_checked(&single)?)
+        Ok(neg_one_tensor_to_image_checked(&frames.narrow(0, branch, 1)?)?)
     }
 
     /// Download and convert all `B` decoded RGB frames in a single CPU transfer.
@@ -373,18 +386,20 @@ impl BatchedOmniStep {
         let vals = frames.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
         let plane = h * w;
         let stride = 3 * plane;
-        let mut images = Vec::with_capacity(b);
-        for chunk in vals.chunks_exact(stride) {
-            let (r, rest) = chunk.split_at(plane);
-            let (g, bl) = rest.split_at(plane);
-            let mut rgb = vec![0u8; stride];
-            for i in 0..plane {
-                rgb[i * 3] = neg_one_to_u8(r[i]);
-                rgb[i * 3 + 1] = neg_one_to_u8(g[i]);
-                rgb[i * 3 + 2] = neg_one_to_u8(bl[i]);
-            }
-            images.push(Image { width: w as u32, height: h as u32, data: rgb });
-        }
+        let images = vals
+            .chunks_exact(stride)
+            .map(|chunk| {
+                let (r, rest) = chunk.split_at(plane);
+                let (g, bl) = rest.split_at(plane);
+                let mut rgb = vec![0u8; stride];
+                for i in 0..plane {
+                    rgb[i * 3] = neg_one_to_u8(r[i]);
+                    rgb[i * 3 + 1] = neg_one_to_u8(g[i]);
+                    rgb[i * 3 + 2] = neg_one_to_u8(bl[i]);
+                }
+                Image { width: w as u32, height: h as u32, data: rgb }
+            })
+            .collect();
         Ok(images)
     }
 
@@ -409,88 +424,45 @@ impl BatchedOmniStep {
                 alive_probs_f64: Vec::new(),
             });
         }
-        // Validate shapes upfront before any device readback.
+        let slice_active = |t: &Tensor| -> Result<Tensor> {
+            check_wasm_gpu_readback(t.device(), "BatchedOmniStep::extract_active_scores")?;
+            Ok(if active_branches == b { t.clone() } else { t.narrow(0, 0, active_branches)? })
+        };
         let active_rew = if decode_rewards {
-            match &self.reward_tensor {
-                Some(t) => {
-                    check_wasm_gpu_readback(t.device(), "BatchedOmniStep::extract_active_scores")?;
+            self.reward_tensor
+                .as_ref()
+                .map(|t| {
                     if t.dims() != [b, 1] && t.dims() != [b] {
                         return Err(OmniError::Invalid(format!(
                             "BatchedOmniStep: reward_tensor shape {:?} != [{b}, 1] or [{b}]",
                             t.dims()
                         )));
                     }
-                    Some(if active_branches == b { t.clone() } else { t.narrow(0, 0, active_branches)? })
-                }
-                None => None,
-            }
+                    slice_active(t)
+                })
+                .transpose()?
         } else {
             None
         };
-        let active_done = match &self.done_logits {
-            Some(t) => {
-                check_wasm_gpu_readback(t.device(), "BatchedOmniStep::extract_active_scores")?;
+        let active_done = self
+            .done_logits
+            .as_ref()
+            .map(|t| {
                 if t.dims() != [b, 2] {
                     return Err(OmniError::Invalid(format!(
                         "BatchedOmniStep: done_logits shape {:?} != [{b}, 2]",
                         t.dims()
                     )));
                 }
-                Some(if active_branches == b { t.clone() } else { t.narrow(0, 0, active_branches)? })
-            }
-            None => None,
-        };
+                slice_active(t)
+            })
+            .transpose()?;
 
-        // Pack both reward and done_logits into ONE GPU->CPU download submission when both reside
-        // on the same GPU device (eliminating a full sync round-trip per MPC horizon step).
-        let (rew_host, done_host): (Option<Vec<f32>>, Option<Vec<f32>>) = match (&active_rew, &active_done) {
-            (Some(rt), Some(dt)) if !rt.device().is_cpu() && rt.device() == dt.device() => {
-                if let Some(ctx) = folo_gpu::context_for(rt.device()) {
-                    let mut host = folo_gpu::download_many(&ctx, &[rt, dt])?;
-                    let dv = host_tensor_to_f32_vec(&host.pop().expect("done"))?;
-                    let rv = host_tensor_to_f32_vec(&host.pop().expect("reward"))?;
-                    (Some(rv), Some(dv))
-                } else {
-                    (
-                        Some(host_tensor_to_f32_vec(&rt.to_device(Device::Cpu)?)?),
-                        Some(host_tensor_to_f32_vec(&dt.to_device(Device::Cpu)?)?),
-                    )
-                }
-            }
-            (r_opt, d_opt) => (
-                match r_opt {
-                    Some(rt) => Some(host_tensor_to_f32_vec(&rt.to_device(Device::Cpu)?)?),
-                    None => None,
-                },
-                match d_opt {
-                    Some(dt) => Some(host_tensor_to_f32_vec(&dt.to_device(Device::Cpu)?)?),
-                    None => None,
-                },
-            ),
-        };
-
+        let (rew_host, done_host) = download_pair_f32(active_rew.as_ref(), active_done.as_ref())?;
         let rewards = match rew_host {
-            Some(vals) => {
-                let mut out = Vec::with_capacity(active_branches);
-                for (branch, raw) in vals.into_iter().enumerate() {
-                    if !raw.is_finite() {
-                        return Err(OmniError::Invalid(format!(
-                            "BatchedOmniStep: branch {branch} non-finite symlog reward ({raw})"
-                        )));
-                    }
-                    let decoded = symexp_f32(raw);
-                    if !decoded.is_finite() {
-                        return Err(OmniError::Invalid(format!(
-                            "BatchedOmniStep: branch {branch} symexp({raw}) overflowed"
-                        )));
-                    }
-                    out.push(decoded);
-                }
-                out
-            }
+            Some(vals) => decode_symlog_rewards(&vals, "BatchedOmniStep")?,
             None => vec![0.0f32; active_branches],
         };
-
         let (done_probs_f64, alive_probs_f64) = match done_host {
             Some(vals) => {
                 let mut dones = Vec::with_capacity(active_branches);
@@ -505,7 +477,6 @@ impl BatchedOmniStep {
             }
             None => (vec![0.0; active_branches], vec![1.0; active_branches]),
         };
-
         Ok(ActiveBatchScores { rewards, done_probs_f64, alive_probs_f64 })
     }
 
