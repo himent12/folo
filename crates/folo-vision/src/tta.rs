@@ -482,7 +482,9 @@ mod tests {
             if fusion == BoxFusion::None {
                 assert_eq!(a[0].bbox, orig.bbox);
             } else {
-                assert!((40.0..44.0).contains(&a[0].bbox.x1) && (20.0..22.0).contains(&a[0].bbox.y1));
+                assert!(
+                    a[0].bbox.x1 > 40.0 && a[0].bbox.x1 < 44.0 && a[0].bbox.y1 > 20.0 && a[0].bbox.y1 < 22.0
+                );
             }
         }
         for cfg in [
@@ -526,7 +528,12 @@ mod tests {
             );
             assert_eq!(got, full[..2]);
             if fusion != BoxFusion::None {
-                assert!((10.0..14.0).contains(&got[0].bbox.x1) && (100.0..104.0).contains(&got[1].bbox.x1));
+                assert!(
+                    got[0].bbox.x1 > 10.0
+                        && got[0].bbox.x1 < 14.0
+                        && got[1].bbox.x1 > 100.0
+                        && got[1].bbox.x1 < 104.0
+                );
             }
         }
     }

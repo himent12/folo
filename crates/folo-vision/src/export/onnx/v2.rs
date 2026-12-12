@@ -308,7 +308,9 @@ impl Graph {
         } else {
             ["head.box_raw", "head.cls_raw", "head.iou_raw"]
         };
+        let box_raw = self.concat_owned(names[0], &boxes, 2);
+        let cls_raw = self.concat_owned(names[1], &classes, 2);
         let iou_raw = h.has_iou_head.then(|| self.concat_owned(names[2], &ious, 2));
-        Ok((self.concat_owned(names[0], &boxes, 2), self.concat_owned(names[1], &classes, 2), iou_raw))
+        Ok((box_raw, cls_raw, iou_raw))
     }
 }

@@ -565,9 +565,10 @@ mod tests {
     fn dfl_encoding_and_spec_cases() {
         assert_eq!(bbox2dist_clamped([5.5, 5.5], &Xyxy::new(2., 5., 30., 6.), 16), [3.5, 0.5, 14.99, 0.5]);
         assert_eq!(bbox2dist_clamped([5.5, 5.5], &Xyxy::new(6., 6., 7., 7.), 16)[..2], [0.0, 0.0]);
-        for (t, el, ewl, ewr) in [(3.25, 3, 0.75, 0.25), (14.99, 14, 0.01, 0.99), (3.3, 3, 0.7, 0.3)] {
+        assert_eq!(dfl_bins(3.25), (3, 0.75, 0.25));
+        for (t, el, ewl, ewr, tol) in [(14.99, 14, 0.01, 0.99, 1e-5), (3.3, 3, 0.7, 0.3, 1e-6)] {
             let (l, wl, wr) = dfl_bins(t);
-            assert!(l == el && (wl - ewl).abs() < 1e-5 && (wr - ewr).abs() < 1e-5);
+            assert!(l == el && (wl - ewl).abs() < tol && (wr - ewr).abs() < tol);
         }
         let d = bbox2dist_clamped([0.0, 0.0], &Xyxy::new(-15.2, -1.0, 15.2, 1.0), 16);
         assert_eq!(d, [14.99, 1.0, 14.99, 1.0]);

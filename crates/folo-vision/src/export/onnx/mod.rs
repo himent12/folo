@@ -167,7 +167,7 @@ impl OnnxExport {
         let path = path.as_ref();
         let mut name = path.file_name().unwrap_or_default().to_os_string();
         name.push(format!(".{}", std::process::id()));
-        let (tmp, mut f) = (0u32..)
+        let (tmp, f) = (0u32..)
             .find_map(|n| {
                 let mut nm = name.clone();
                 nm.push(format!(".{n}.tmp"));
@@ -179,10 +179,12 @@ impl OnnxExport {
                 }
             })
             .expect("some temporary name is free")?;
-        let res = f.write_all(&self.bytes).and_then(|()| f.sync_all()).and_then(|()| {
-            drop(f);
-            folo_nn::io::rename_over(&tmp, path)
-        });
+        let res = (|| {
+            let mut f = f;
+            f.write_all(&self.bytes)?;
+            f.sync_all()
+        })()
+        .and_then(|()| folo_nn::io::rename_over(&tmp, path));
         if let Err(e) = res {
             let _ = std::fs::remove_file(&tmp);
             return Err(Error::io(path, e));

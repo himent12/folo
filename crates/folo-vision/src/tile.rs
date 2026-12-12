@@ -714,12 +714,13 @@ mod tests {
             },
         )
         .unwrap();
+        let strict = |v: f32, lo: f32, hi: f32| v > lo && v < hi;
         assert!(
             sebf.len() == 3
-                && (10.0..14.0).contains(&sebf[0].bbox.x1)
-                && (100.0..104.0).contains(&sebf[1].bbox.x1)
-                && (100.0..104.0).contains(&sebf[2].bbox.x1)
-                && (12.0..14.0).contains(&sebf[2].bbox.y1)
+                && strict(sebf[0].bbox.x1, 10.0, 14.0)
+                && strict(sebf[1].bbox.x1, 100.0, 104.0)
+                && strict(sebf[2].bbox.x1, 100.0, 104.0)
+                && strict(sebf[2].bbox.y1, 12.0, 14.0)
         );
     }
 }
