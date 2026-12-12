@@ -238,26 +238,13 @@ async fn queue_moves_and_resolved_config() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn no_runs_start_after_shutdown() {
-    let t = TestDir::new("runs-shutdown");
-    let (app, s) = Http::real_cpu(&t.join("home"));
-    let ds = app.synth_ds("tiny", 4).await;
-    s.hold_runs_after_epochs(true);
-    let stopped: Run = app.post("/api/runs", tiny(&ds.id, 2)).await;
-    app.run_stop(&stopped.id).await;
-    let s2 = s.clone();
-    tokio::task::spawn_blocking(move || s2.shutdown()).await.unwrap();
-    assert!(app.err_post("/api/runs", tiny(&ds.id, 1), 503, "shutting_down").await.hint.is_some());
-    app.err_post("/api/runs", json!({ "resume_run_id": stopped.id }), 503, "shutting_down").await;
-    assert_eq!(s.list_runs().unwrap().len(), 1);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_stop_after_the_last_batch_completes_the_run() {
-    let t = TestDir::new("runs-stop-last");
+async fn stop_after_last_batch_completes_and_no_runs_start_after_shutdown() {
+    let t = TestDir::new("runs-stop-last-shutdown");
     let (app, s) = Http::real_cpu(&t.join("home"));
     let ds = app.synth_ds("last", 4).await;
     s.hold_runs_after_epochs(true);
+
+    // Stop after the last batch still completes the run and logs STOP_REQUESTED once.
     let run: Run = app.post("/api/runs", tiny(&ds.id, 1)).await;
     app.wait_run(&run.id, TIMEOUT, |r| r.epoch == 1).await;
     assert_eq!(app.run_stop(&run.id).await.status, RunStatus::Stopping);
@@ -267,7 +254,16 @@ async fn a_stop_after_the_last_batch_completes_the_run() {
     let msgs: Vec<&str> = logs.lines.iter().map(|l| l.message.as_str()).collect();
     assert_eq!(msgs.iter().filter(|m| **m == folo_server::STOP_REQUESTED).count(), 1);
     assert!(!msgs.iter().any(|m| m.starts_with("stopped")));
+
+    // After shutdown, neither new runs nor resumes are accepted.
+    let stopped: Run = app.post("/api/runs", tiny(&ds.id, 2)).await;
+    app.run_stop(&stopped.id).await;
     s.hold_runs_after_epochs(false);
+    let s2 = s.clone();
+    tokio::task::spawn_blocking(move || s2.shutdown()).await.unwrap();
+    assert!(app.err_post("/api/runs", tiny(&ds.id, 1), 503, "shutting_down").await.hint.is_some());
+    app.err_post("/api/runs", json!({ "resume_run_id": stopped.id }), 503, "shutting_down").await;
+    assert_eq!(s.list_runs().unwrap().len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

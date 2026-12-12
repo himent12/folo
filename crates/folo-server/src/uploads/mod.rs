@@ -301,8 +301,7 @@ impl Uploads {
                 };
                 if let Err(e) = written {
                     tracing::warn!(upload = %id, "upload dropped at part {part}: {e}");
-                    s.close(st);
-                    self.forget(s);
+                    self.drop_session(s, st);
                     return Err(e);
                 }
                 (st.part, st.received, st.last_len) = (next_part, next_received, Some(len));
@@ -340,8 +339,7 @@ impl Uploads {
                 }
                 Finish::Incomplete(e) => Err(e),
                 Finish::Failed(e) => {
-                    s.close(st);
-                    self.forget(s);
+                    self.drop_session(s, st);
                     Err(e)
                 }
             }
@@ -381,8 +379,7 @@ impl Uploads {
             let Ok(mut st) = s.state.try_lock() else { continue };
             if st.sink.is_some() && st.touched.elapsed() >= idle {
                 tracing::info!(upload = %s.id, "upload expired");
-                s.close(&mut st);
-                self.forget(&s);
+                self.drop_session(&s, &mut st);
             }
         }
     }
@@ -394,11 +391,15 @@ impl Uploads {
             return Err(not_found(id));
         }
         if st.touched.elapsed() >= self.idle() {
-            session.close(&mut st);
-            self.forget(&session);
+            self.drop_session(&session, &mut st);
             return Err(not_found(id));
         }
         f(&session, &mut st)
+    }
+
+    fn drop_session(&self, session: &Arc<Session>, st: &mut Progress) {
+        session.close(st);
+        self.forget(session);
     }
 
     fn forget(&self, session: &Arc<Session>) -> Option<Arc<Session>> {

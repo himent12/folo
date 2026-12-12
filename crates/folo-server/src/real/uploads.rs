@@ -20,17 +20,15 @@ use super::datasets::Naming;
 impl RealStore {
     pub(super) fn uploaded(&self, kind: UploadKind, fingerprint: &str) -> Option<Uploaded> {
         let known = self.uploads.known(kind, fingerprint)?;
+        let matches = |actual: Option<String>| {
+            known.content.as_deref().is_none_or(|exp| actual.as_deref() == Some(exp))
+        };
         match kind {
             UploadKind::Dataset => {
                 let e = self.entry(&known.id).ok()?;
                 let idx = self.fresh_index(&e).ok()?;
                 let live = crate::index::Fingerprint::of(&idx.watched, &idx.excluded);
-                if live != idx.fingerprint
-                    || known.content.as_deref().is_some_and(|exp| dataset_content_tag(&live) != exp)
-                {
-                    return None;
-                }
-                Some(Uploaded {
+                (live == idx.fingerprint && matches(Some(dataset_content_tag(&live)))).then(|| Uploaded {
                     dataset: Some(Self::meta(&e.reg(), Some(&idx))),
                     model: None,
                     world_dataset: None,
@@ -38,25 +36,19 @@ impl RealStore {
             }
             UploadKind::Model => {
                 let m = self.model(&known.id).ok()?;
-                if known
-                    .content
-                    .as_deref()
-                    .is_some_and(|exp| model_content_tag(&m.path).as_deref() != Some(exp))
-                {
-                    return None;
-                }
-                Some(Uploaded { dataset: None, model: Some(m.model), world_dataset: None })
+                matches(model_content_tag(&m.path)).then_some(Uploaded {
+                    dataset: None,
+                    model: Some(m.model),
+                    world_dataset: None,
+                })
             }
             UploadKind::WorldDataset => {
                 let wd = self.worlds.get_dataset(&known.id).ok()?;
-                if known
-                    .content
-                    .as_deref()
-                    .is_some_and(|exp| world_dataset_content_tag(Path::new(&wd.path)).as_deref() != Some(exp))
-                {
-                    return None;
-                }
-                Some(Uploaded { dataset: None, model: None, world_dataset: Some(wd) })
+                matches(world_dataset_content_tag(Path::new(&wd.path))).then_some(Uploaded {
+                    dataset: None,
+                    model: None,
+                    world_dataset: Some(wd),
+                })
             }
         }
     }

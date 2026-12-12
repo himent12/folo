@@ -16,7 +16,7 @@ use crate::util::{fnv1a, unique_id, unix_now};
 
 use super::entry::{Ended, INTERRUPTED, status_event};
 use super::train::execute;
-use super::{DatasetRef, Queue, QueuedRun, RunEntry, RunFile, Runs, STOP_REQUESTED, now};
+use super::{DatasetRef, Queue, QueuedRun, RunEntry, RunFile, Runs, STOP_REQUESTED};
 
 /// Validated checkpoint snapshot staged for a new continued run.
 pub struct CheckpointSnapshot<'a> {
@@ -176,44 +176,21 @@ impl Runs {
                 )));
             }
         }
-        let run = Run {
-            id: id.clone(),
-            name: config.name.clone(),
-            status: RunStatus::Queued,
-            epochs: checkpoint.as_ref().and_then(|c| c.epochs).unwrap_or(config.epochs),
+        let epochs = checkpoint.as_ref().and_then(|c| c.epochs).unwrap_or(config.epochs);
+        let best = checkpoint.as_ref().and_then(|c| c.best);
+        let file = RunFile::queued(
+            id.clone(),
             config,
-            created: now(),
-            started: None,
-            finished: None,
-            paused_s: None,
-            epoch: 0,
-            step: 0,
-            steps_per_epoch: 0,
-            eta_s: None,
-            best: checkpoint.as_ref().and_then(|c| c.best),
-            device,
-            model_id: None,
-            error: None,
-            error_code: None,
-            resolved: None,
-            queue_position: None,
-            cloud,
-            dataset: None,
-        };
-        let file = RunFile {
-            run,
             dataset,
             weights,
-            from_checkpoint: checkpoint.is_some(),
+            checkpoint.is_some(),
+            epochs,
+            best,
             val_offset,
-            epochs_done: 0,
-            last_metrics: None,
-            resumed_at: None,
-            alive_at: None,
-            auto_batch: options.auto_batch,
-            arch_override: options.arch,
-            max_preempt_retries: options.max_preempt_retries,
-        };
+            device,
+            cloud,
+            options,
+        );
         let entry = Arc::new(RunEntry::new(id, dir, file));
         {
             let mut st = entry.state.lock().unwrap();

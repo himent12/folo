@@ -48,7 +48,7 @@ fn wait_for_waiter(models: &Models, id: &str, key: &str) -> bool {
 }
 
 #[test]
-fn trained_with_reads_folo_train_leniently() {
+fn header_meta_parsers_and_bounded_cache() {
     let t = |s: &str| trained_with(Some(&s.to_string()));
     assert_eq!(
         t(r#"{"name":"a","epochs":80,"imgsz":512,"amp":true,"head":"o2o","augment":{"mosaic":1.0}}"#),
@@ -66,10 +66,6 @@ fn trained_with_reads_folo_train_leniently() {
     ] {
         assert_eq!(t(bad), None, "{bad}");
     }
-}
-
-#[test]
-fn precision_and_fused_read_their_keys_leniently() {
     assert_eq!(
         (precision(Some("F32")), precision(Some("F16"))),
         (Some(ModelPrecision::F32), Some(ModelPrecision::F16))
@@ -82,6 +78,18 @@ fn precision_and_fused_read_their_keys_leniently() {
         (Some(false), Some(false), Some(true))
     );
     assert_eq!((fused(Some("yes")), fused(Some("TRUE"))), (None, None));
+
+    let mut cache = BoundedCache::new(2);
+    cache.insert("a", 1);
+    cache.insert("b", 2);
+    assert_eq!(cache.get("a"), Some(&1));
+    cache.insert("c", 3);
+    assert!(
+        cache.len() == 2 && cache.contains_key("a") && cache.contains_key("c") && !cache.contains_key("b")
+    );
+    assert_eq!(cache.insert("a", 10), Some(1));
+    cache.insert("d", 4);
+    assert!(cache.contains_key("a") && cache.contains_key("d") && !cache.contains_key("c"));
 }
 
 #[test]
@@ -276,21 +284,6 @@ fn stale_weight_detection_and_pruning_scope_to_model_and_version() {
 
     models.forget_weights("m_1");
     assert!(!cur_f16.exists() && !cur_onnx.exists() && other.exists());
-}
-
-#[test]
-fn bounded_cache_evicts_least_recently_used() {
-    let mut cache = BoundedCache::new(2);
-    cache.insert("a", 1);
-    cache.insert("b", 2);
-    assert_eq!(cache.get("a"), Some(&1));
-    cache.insert("c", 3);
-    assert!(
-        cache.len() == 2 && cache.contains_key("a") && cache.contains_key("c") && !cache.contains_key("b")
-    );
-    assert_eq!(cache.insert("a", 10), Some(1));
-    cache.insert("d", 4);
-    assert!(cache.contains_key("a") && cache.contains_key("d") && !cache.contains_key("c"));
 }
 
 #[test]

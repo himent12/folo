@@ -178,72 +178,51 @@ async fn real_store_disk_dataset_and_engine_checks() {
     assert!(sys.gpus.iter().enumerate().all(|(i, g)| g.ordinal == i as u32 && !g.name.is_empty()));
     c.del(&format!("/api/datasets/{}", ds.id)).await;
     assert!(c.ds_list().await.is_empty() && ds_dir.join("images/train/x.png").exists());
+
+    // Malformed registry is never overwritten.
+    let bad = root.join("bad-home");
+    empty_yolo(&root.join("bad-ds"));
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(bad.join("datasets.json"), "{ not json").unwrap();
+    let (bc, _) = Http::real(bad.clone());
+    bc.err_post("/api/datasets", json!({ "path": root.join("bad-ds").to_str().unwrap() }), 500, "internal")
+        .await;
+    assert_eq!(std::fs::read_to_string(bad.join("datasets.json")).unwrap(), "{ not json");
 }
 
 #[tokio::test]
-async fn datasets_without_classes_cannot_train() {
-    let dir = TestDir::new("empty-ds");
-    empty_yolo(&dir);
-    let c = Http::mock_app();
-    let ds = c.reg_ds(&dir).await;
-    assert!(ds.classes.is_empty());
-    assert!(
-        c.err_post("/api/runs", json!({ "dataset_id": ds.id }), 400, "invalid_config")
-            .await
-            .message
-            .contains("no classes")
-    );
-}
-
-#[tokio::test]
-async fn malformed_registry_is_never_overwritten() {
-    let root = TestDir::new("bad-registry");
-    empty_yolo(&root.join("ds"));
-    std::fs::write(root.join("datasets.json"), "{ not json").unwrap();
-    let (c, _) = Http::real(root.to_path_buf());
-    c.err_post("/api/datasets", json!({ "path": root.join("ds").to_str().unwrap() }), 500, "internal").await;
-    assert_eq!(std::fs::read_to_string(root.join("datasets.json")).unwrap(), "{ not json");
-}
-
-#[tokio::test]
-async fn mock_mode_deletes_a_generated_set_with_files_but_never_a_folder() {
-    let dir = TestDir::new("mock-delete-files");
-    empty_yolo(&dir);
-    let c = Http::mock_app();
-    let syn = |n: &str| {
-        c.post::<Dataset>("/api/datasets/synthetic", json!({ "name": n, "images": 10, "imgsz": 64 }))
-    };
-    let (made, disk) = (syn("tiny").await, c.reg_ds(&dir).await);
-    c.err_del(&format!("/api/datasets/{}?files=true", disk.id), 400, "invalid_query").await;
-    assert!(dir.join("images").is_dir());
-    c.del(&format!("/api/datasets/{}?files=true", made.id)).await;
-    let (other, trained) = (syn("b").await, syn("c").await);
-    let _: Run = c.post("/api/runs", json!({ "dataset_id": trained.id, "epochs": 2 })).await;
-    c.err_del(&format!("/api/datasets/{}?files=true", other.id), 409, "run_active").await;
-}
-
-#[tokio::test]
-async fn mock_mode_numbers_a_sample_set_whose_name_is_taken() {
-    let c = Http::mock_app();
-    let body = json!({ "name": "Tiny", "images": 10, "imgsz": 64 });
-    let (a, b): (Dataset, Dataset) = (
-        c.post("/api/datasets/synthetic", body.clone()).await,
-        c.post("/api/datasets/synthetic", body).await,
-    );
-    assert_eq!((&*a.name, &*b.name), ("Tiny", "Tiny-2"));
-}
-
-#[tokio::test]
-async fn mock_mode_gives_a_folder_its_id_back_and_never_to_another() {
-    let dir = TestDir::new("mock-ids");
+async fn mock_dataset_registration_naming_tombstones_and_deletion_rules() {
+    let dir = TestDir::new("mock-ds-rules");
     for d in ["a", "b"] {
         empty_yolo(&dir.join(d));
     }
     let c = Http::mock_app();
+    let syn = |n: &str| {
+        c.post::<Dataset>("/api/datasets/synthetic", json!({ "name": n, "images": 10, "imgsz": 64 }))
+    };
+
+    // Empty classes cannot train; files=true refused for external folders; id reclaimed only by same path.
     let a = c.reg_ds(&dir.join("a")).await;
+    assert!(a.classes.is_empty());
+    assert!(
+        c.err_post("/api/runs", json!({ "dataset_id": a.id }), 400, "invalid_config")
+            .await
+            .message
+            .contains("no classes")
+    );
+    c.err_del(&format!("/api/datasets/{}?files=true", a.id), 400, "invalid_query").await;
+    assert!(dir.join("a/images").is_dir());
     c.del(&format!("/api/datasets/{}", a.id)).await;
     assert_ne!(c.reg_ds(&dir.join("b")).await.id, a.id);
     assert_eq!(c.reg_ds(&dir.join("a")).await.id, a.id);
+
+    // Duplicate synthetic names are numbered; generated sets delete with files=true unless a run is active.
+    let (t1, t2) = (syn("Tiny").await, syn("Tiny").await);
+    assert_eq!((&*t1.name, &*t2.name), ("Tiny", "Tiny-2"));
+    c.del(&format!("/api/datasets/{}?files=true", t1.id)).await;
+    let _: Run = c.post("/api/runs", json!({ "dataset_id": t2.id, "epochs": 2 })).await;
+    let other = syn("b").await;
+    c.err_del(&format!("/api/datasets/{}?files=true", other.id), 409, "run_active").await;
 }
 
 // --- Models, prediction, eval, val ---
@@ -346,17 +325,14 @@ async fn predict_json_and_multipart() {
     ] {
         c.err(r, s, code).await;
     }
-}
 
-#[tokio::test]
-async fn predictions_stay_within_the_model_classes() {
-    let c = Http::mock_app();
-    let model: Model = c.get("/api/models/m_31aa").await;
-    assert_eq!(model.classes.len(), 3);
+    // Predictions stay within the model's classes across mismatched datasets.
+    let m3: Model = c.get("/api/models/m_31aa").await;
+    assert_eq!(m3.classes.len(), 3);
     for i in 0..20 {
         let req = json!({ "model_id": "m_31aa", "dataset_id": "ds_7c2f", "image_id": format!("{i:06}"), "conf": 0.0 });
         for b in c.post::<PredictResponse>("/api/predict", req).await.boxes {
-            assert!((b.class as usize) < model.classes.len() && b.name == model.classes[b.class as usize]);
+            assert!((b.class as usize) < m3.classes.len() && b.name == m3.classes[b.class as usize]);
         }
     }
     let req = json!({ "model_id": "m_53d1", "dataset_id": "ds_3b9d", "image_id": "000700", "conf": 0.0 });
@@ -555,16 +531,22 @@ async fn real_store_val_thresholds_and_predict_non_leakage() {
 // --- Metrics, throughput, run estimates, and benchmark probe ---
 
 #[tokio::test]
-async fn mock_metrics_carry_the_operating_point() {
+async fn mock_model_and_run_metrics_consistency() {
     let c = Http::mock_app();
     let conf_ok = |x: Option<f32>| {
         x.is_some_and(|v| (0.001..1.0).contains(&v) && (v * 1000.0 - (v * 1000.0).round()).abs() < 1e-3)
     };
+    let (mut bad, mut checked) = (Vec::new(), 0);
     for m in c.get::<ModelList>("/api/models").await.models {
         let metrics = m.metrics.unwrap();
         assert!(conf_ok(metrics.best_f1_conf), "{}: {metrics:?}", m.id);
-        let ev: ModelEval = c.get(&format!("/api/models/{}/eval", m.id)).await;
-        let ds = c.ds_get(&c.run_get(m.run_id.as_deref().unwrap()).await.config.dataset_id).await;
+        let rid = m.run_id.as_deref().unwrap();
+        let (run, hist, ev) = (
+            c.run_get(rid).await,
+            c.run_metrics(rid).await,
+            c.get::<ModelEval>(&format!("/api/models/{}/eval", m.id)).await,
+        );
+        let ds = c.ds_get(&run.config.dataset_id).await;
         assert_eq!(
             (
                 ev.best_f1_conf,
@@ -585,7 +567,43 @@ async fn mock_metrics_carry_the_operating_point() {
                 Some(0.45)
             )
         );
+        let best = run.best.unwrap().epoch;
+        let v = &hist.epochs.iter().find(|e| e.epoch == best).unwrap().val;
+        let from_run = ModelMetrics {
+            map50: v.map50,
+            map50_95: v.map50_95,
+            precision: v.precision,
+            recall: v.recall,
+            best_f1_conf: v.best_f1_conf,
+        };
+        if m.metrics != Some(from_run) {
+            bad.push(format!("{}: stored {:?} vs {rid} epoch {best}", m.id, m.metrics));
+        }
+        let n = v.per_class.len() as f32;
+        for (name, sum, overall) in [
+            ("precision", v.per_class.iter().map(|x| x.precision).sum::<f32>(), v.precision),
+            ("recall", v.per_class.iter().map(|x| x.recall).sum::<f32>(), v.recall),
+            ("map50", v.per_class.iter().map(|x| x.map50).sum::<f32>(), v.map50),
+            ("map50_95", v.per_class.iter().map(|x| x.map50_95).sum::<f32>(), v.map50_95),
+        ] {
+            let mean = sum / n;
+            if (mean - overall).abs() > 1e-3 {
+                bad.push(format!("{rid} epoch {best}: {name} {overall} vs {mean}"));
+            }
+        }
+        assert_eq!(ev.per_class.len(), v.per_class.len());
+        for (e, r) in ev.per_class.iter().zip(&v.per_class) {
+            if (e.precision - r.precision).abs() > 0.01
+                || (e.recall - r.recall).abs() > 0.01
+                || (e.map50 - r.map50).abs() > 0.01
+            {
+                bad.push(format!("{} class {}", m.id, e.class));
+            }
+        }
+        checked += 1;
     }
+    assert!(bad.is_empty() && checked >= 5, "{}", bad.join("\n"));
+
     for r in c.get::<RunList>("/api/runs").await.runs {
         let hist = c.run_metrics(&r.id).await;
         assert!(
@@ -600,56 +618,6 @@ async fn mock_metrics_carry_the_operating_point() {
     let r: ValReport =
         c.post("/api/val", json!({ "model_id": "m_31aa", "dataset_id": "ds_5a1e", "conf": 0.6 })).await;
     assert!(r.val.best_f1_conf.unwrap() >= 0.6 && r.dataset_name.as_deref() == Some("shapes-1k"));
-}
-
-#[tokio::test]
-async fn mock_model_metrics_match_their_run_epoch() {
-    let c = Http::mock_app();
-    let (mut bad, mut checked) = (Vec::new(), 0);
-    for m in c.get::<ModelList>("/api/models").await.models.iter().filter(|m| m.run_id.is_some()) {
-        let rid = m.run_id.as_deref().unwrap();
-        let (run, hist) = (c.run_get(rid).await, c.run_metrics(rid).await);
-        let best = run.best.unwrap().epoch;
-        let v = &hist.epochs.iter().find(|e| e.epoch == best).unwrap().val;
-        let from_run = ModelMetrics {
-            map50: v.map50,
-            map50_95: v.map50_95,
-            precision: v.precision,
-            recall: v.recall,
-            best_f1_conf: v.best_f1_conf,
-        };
-        if m.metrics != Some(from_run) {
-            bad.push(format!("{}: stored {:?} vs {rid} epoch {best}", m.id, m.metrics));
-        }
-        type MetricField = (&'static str, fn(&ClassMetrics) -> f32, f32);
-        let fields: [MetricField; 4] = [
-            ("precision", |x| x.precision, v.precision),
-            ("recall", |x| x.recall, v.recall),
-            ("map50", |x| x.map50, v.map50),
-            ("map50_95", |x| x.map50_95, v.map50_95),
-        ];
-        for (name, f, overall) in fields {
-            let mean = v.per_class.iter().map(f).sum::<f32>() / v.per_class.len() as f32;
-            if (mean - overall).abs() > 1e-3 {
-                bad.push(format!("{rid} epoch {best}: {name} {overall} vs {mean}"));
-            }
-        }
-        let ev: ModelEval = c.get(&format!("/api/models/{}/eval", m.id)).await;
-        if ev.best_f1_conf != from_run.best_f1_conf {
-            bad.push(format!("{}: /eval conf {:?}", m.id, ev.best_f1_conf));
-        }
-        assert_eq!(ev.per_class.len(), v.per_class.len());
-        for (e, r) in ev.per_class.iter().zip(&v.per_class) {
-            if (e.precision - r.precision).abs() > 0.01
-                || (e.recall - r.recall).abs() > 0.01
-                || (e.map50 - r.map50).abs() > 0.01
-            {
-                bad.push(format!("{} class {}", m.id, e.class));
-            }
-        }
-        checked += 1;
-    }
-    assert!(bad.is_empty() && checked >= 5, "{}", bad.join("\n"));
 }
 
 #[tokio::test]

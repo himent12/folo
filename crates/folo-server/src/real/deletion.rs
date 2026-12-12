@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use crate::error::{Error, Result};
 use crate::index::reads;
 
-use super::{RealStore, write_rw};
+use super::{RealStore, read_rw, write_rw};
 
 impl RealStore {
     pub(super) fn delete_own_dataset(&self, id: &str) -> Result<()> {
@@ -52,9 +52,10 @@ impl RealStore {
                 .hint(format!("fix {name} first, or unregister this dataset without files=true"))),
             }
         };
-        let others: Vec<_> = self.entries.read().unwrap().iter().filter(|e| e.id() != id).cloned().collect();
+        let others: Vec<_> =
+            read_rw(&self.entries).list.iter().filter(|e| e.id != id).map(|e| e.reg()).collect();
         let mut readers = Vec::new();
-        for r in others.iter().map(|e| e.reg()) {
+        for r in others {
             if reads_folder(&r.name, &r.path, r.format)? {
                 readers.push(r.name);
             }

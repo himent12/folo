@@ -108,19 +108,57 @@ async fn runs_lifecycle() {
         c.send(Request::post("/api/runs").body(Body::from(r#"{"dataset_id":"x"}"#)).unwrap()).await.0,
         StatusCode::UNSUPPORTED_MEDIA_TYPE
     );
+
+    // Distillation is refused on create and resume without adding a run.
+    let before = c.get::<RunList>("/api/runs").await.runs.len();
+    for extra in [json!({}), json!({ "resume_run_id": "run_x" })] {
+        let e = c
+            .err_post(
+                "/api/runs",
+                merge(json!({ "dataset_id": ds, "distill": { "teacher": "folo-s-coco" } }), extra),
+                400,
+                "invalid_config",
+            )
+            .await;
+        assert!(e.message.contains("distill") && e.hint.as_deref().unwrap_or("").contains("--teacher"));
+    }
+    assert_eq!(c.get::<RunList>("/api/runs").await.runs.len(), before);
 }
 
 #[tokio::test]
-async fn sse_live_run_streams_and_cleans_up() {
+async fn sse_live_finished_queued_and_errors() {
     let (c, server, store) = Http::mock();
-    let live = c
-        .get::<RunList>("/api/runs")
-        .await
-        .runs
-        .into_iter()
-        .find(|r| r.status == RunStatus::Running)
-        .unwrap()
-        .id;
+    let runs = c.get::<RunList>("/api/runs").await.runs;
+    let live = runs.iter().find(|r| r.status == RunStatus::Running).unwrap().id.clone();
+    let failed = runs.iter().find(|r| r.status == RunStatus::Failed).unwrap().id.clone();
+
+    // Finished run emits one terminal status without starting a ticker; missing run returns 404.
+    let mut sf = c.run_sse(&failed).await;
+    let fst: StatusEvent = serde_json::from_str(&sf.read_n(1, Duration::from_secs(2)).await[0].1).unwrap();
+    assert!(fst.status == RunStatus::Failed && fst.error.is_some() && store.hub_state(&failed) == (1, false));
+    drop(sf);
+    c.err_get("/api/runs/run_none/events", 404, "run_not_found").await;
+
+    // First subscriber to a new queued run observes queued -> running -> step.
+    let ds = c.ds_list().await[0].id.clone();
+    let queued: Run = c.post("/api/runs", json!({ "dataset_id": ds, "epochs": 3 })).await;
+    assert_eq!(queued.status, RunStatus::Queued);
+    let mut sq = c.run_sse(&queued.id).await;
+    store.pass_time(Duration::from_secs(2));
+    let mut statuses = Vec::new();
+    sq.until(Duration::from_secs(5), |n, d| match n {
+        "status" => {
+            statuses.push(serde_json::from_str::<StatusEvent>(d).unwrap().status);
+            false
+        }
+        "step" => true,
+        _ => false,
+    })
+    .await;
+    assert_eq!(statuses, [RunStatus::Queued, RunStatus::Running]);
+    drop(sq);
+
+    // Live run multiplexes subscribers, cleans up ticker when last leaves, and closes on server shutdown.
     let (mut s_a, mut s_b) = (c.run_sse(&live).await, c.run_sse(&live).await);
     assert_eq!(store.hub_state(&live), (2, true));
     let (a, b) = (s_a.read_n(4, Duration::from_secs(5)).await, s_b.read_n(2, Duration::from_secs(5)).await);
@@ -142,7 +180,6 @@ async fn sse_live_run_streams_and_cleans_up() {
         }
     }
     assert!(a.iter().any(|(n, _)| n == "step"));
-
     drop(s_a);
     assert_eq!((s_b.read_n(2, Duration::from_secs(5)).await.len(), store.hub_state(&live).0), (2, 1));
     drop(s_b);
@@ -159,40 +196,6 @@ async fn sse_live_run_streams_and_cleans_up() {
             .await
             .is_ok()
     );
-}
-
-#[tokio::test]
-async fn sse_finished_run_and_errors() {
-    let (c, _server, store) = Http::mock();
-    let failed =
-        c.get::<RunList>("/api/runs").await.runs.into_iter().find(|r| r.status == RunStatus::Failed).unwrap();
-    let mut s = c.run_sse(&failed.id).await;
-    let st: StatusEvent = serde_json::from_str(&s.read_n(1, Duration::from_secs(2)).await[0].1).unwrap();
-    assert!(
-        st.status == RunStatus::Failed && st.error.is_some() && store.hub_state(&failed.id) == (1, false)
-    );
-    c.err_get("/api/runs/run_none/events", 404, "run_not_found").await;
-}
-
-#[tokio::test]
-async fn sse_first_subscriber_sees_queued_to_running() {
-    let (c, _server, store) = Http::mock();
-    let ds = c.ds_list().await[0].id.clone();
-    let run: Run = c.post("/api/runs", json!({ "dataset_id": ds, "epochs": 3 })).await;
-    assert_eq!(run.status, RunStatus::Queued);
-    let mut s = c.run_sse(&run.id).await;
-    store.pass_time(Duration::from_secs(2));
-    let mut statuses = Vec::new();
-    s.until(Duration::from_secs(5), |n, d| match n {
-        "status" => {
-            statuses.push(serde_json::from_str::<StatusEvent>(d).unwrap().status);
-            false
-        }
-        "step" => true,
-        _ => false,
-    })
-    .await;
-    assert_eq!(statuses, [RunStatus::Queued, RunStatus::Running]);
 }
 
 #[tokio::test]
@@ -376,24 +379,6 @@ async fn mock_queue_control() {
     for id in [&a, &b] {
         c.run_stop(id).await;
     }
-}
-
-#[tokio::test]
-async fn distillation_is_refused() {
-    let c = Http::mock_app();
-    let (before, id) = (c.get::<RunList>("/api/runs").await.runs.len(), c.ds_list().await[0].id.clone());
-    for extra in [json!({}), json!({ "resume_run_id": "run_x" })] {
-        let e = c
-            .err_post(
-                "/api/runs",
-                merge(json!({ "dataset_id": id, "distill": { "teacher": "folo-s-coco" } }), extra),
-                400,
-                "invalid_config",
-            )
-            .await;
-        assert!(e.message.contains("distill") && e.hint.as_deref().unwrap_or("").contains("--teacher"));
-    }
-    assert_eq!(c.get::<RunList>("/api/runs").await.runs.len(), before);
 }
 
 // --- `folo2` end-to-end HTTP API ---
@@ -746,6 +731,22 @@ async fn the_mock_cloud_has_a_connection_offers_and_a_finished_cloud_run() {
 
     let est: Value = app.post_ok("/api/runs/estimate", json!({ "dataset_id": "ds_5a1e", "compute": { "connection_id": "cc_4d2a", "offer_id": "NVIDIA GeForce RTX 4090@secure" } })).await;
     assert_eq!((est["device"].as_str(), &est["cost"]["max_usd"]), (Some("cloud"), &json!(8.28)));
+
+    // MockCloud::NoConnection and MockCloud::Off modes.
+    assert_eq!(
+        (MockCloud::parse("NONE"), MockCloud::parse("off"), MockCloud::parse("")),
+        (MockCloud::NoConnection, MockCloud::Off, MockCloud::On)
+    );
+    let (store, app_nc) = mock_cloud(MockCloud::NoConnection);
+    assert!(
+        store.cloud_connections().unwrap().is_empty()
+            && app_nc.get::<Value>("/api/runs/run_3c01").await["cloud"]["phase"] == "released"
+    );
+    let (store, app_off) = mock_cloud(MockCloud::Off);
+    assert!(!store.features().contains(&"cloud"));
+    app_off.err_get("/api/cloud/providers", 501, "not_implemented").await;
+    let r_off: Value = app_off.get("/api/runs/run_3c01").await;
+    assert!(r_off.get("cloud").is_none() && r_off["config"].get("compute").is_none(), "{r_off}");
 }
 
 #[tokio::test]
@@ -815,22 +816,4 @@ async fn a_mock_cloud_run_hands_over_and_fails_when_its_instance_is_terminated()
         "invalid_config",
     )
     .await;
-}
-
-#[tokio::test]
-async fn folo_mock_cloud_none_and_off() {
-    assert_eq!(
-        (MockCloud::parse("NONE"), MockCloud::parse("off"), MockCloud::parse("")),
-        (MockCloud::NoConnection, MockCloud::Off, MockCloud::On)
-    );
-    let (store, app) = mock_cloud(MockCloud::NoConnection);
-    assert!(
-        store.cloud_connections().unwrap().is_empty()
-            && app.get::<Value>("/api/runs/run_3c01").await["cloud"]["phase"] == "released"
-    );
-    let (store, app) = mock_cloud(MockCloud::Off);
-    assert!(!store.features().contains(&"cloud"));
-    app.err_get("/api/cloud/providers", 501, "not_implemented").await;
-    let run: Value = app.get("/api/runs/run_3c01").await;
-    assert!(run.get("cloud").is_none() && run["config"].get("compute").is_none(), "{run}");
 }

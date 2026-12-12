@@ -39,6 +39,10 @@ pub(super) fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+pub(super) fn file_mtime_nanos(fk: &FileKey) -> u128 {
+    fk.modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())
+}
+
 pub(crate) struct BoundedCache<K, V> {
     cap: usize,
     clock: u64,
