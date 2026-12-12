@@ -5,6 +5,8 @@ and the `folo` binary on top. FOLO Desktop is not here: it is its own workspace 
 [apps/desktop/](../apps/desktop/README.md). [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) shows how the crates work
 together; each crate's README says what is in it and which file holds what.
 
+The CLI and Colab provider build scripts share `build_git.rs` for the controller and worker Git revision.
+
 ## In dependency order
 
 Bottom of the stack first. "Uses" lists the other FOLO crates in the crate's `[dependencies]` (dev-dependencies are

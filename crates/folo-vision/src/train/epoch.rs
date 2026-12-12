@@ -293,6 +293,12 @@ impl Trainer {
                 }
                 self.acc.zero();
                 window_finite = false;
+                if self.swarm.is_some() && self.intermediate_sync_due(k + 1) {
+                    self.average_swarm(e, k + 1, None)?;
+                    if self.stopping() {
+                        return Ok(None);
+                    }
+                }
             }
             epoch_images += n;
             clock.batches[phase] += 1;
@@ -601,7 +607,10 @@ impl Trainer {
     }
 
     fn start_epoch(&self, e: u32) -> Result<BatchSource> {
-        let iter = self.loader.epoch(e);
+        let iter = match &self.swarm {
+            Some(s) => self.loader.epoch_shard(e, s.rank(), s.size())?,
+            None => self.loader.epoch(e),
+        };
         Ok(match folo_gpu::context_for(self.device) {
             Some(c) => Box::new(feed::Feeder::new(iter, c)?.map(|r| r.map(|(b, s)| (b, Some(s))))),
             None => Box::new(iter.map(|r| r.map(|b| (b, None)).map_err(Error::from))),

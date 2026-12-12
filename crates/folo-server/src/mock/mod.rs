@@ -394,7 +394,12 @@ impl Store for MockStore {
         if self.cloud == MockCloud::Off {
             &[folo_api::FEATURE_RUN_CURSORS, folo_api::FEATURE_WORLD_MODELS]
         } else {
-            &[folo_api::FEATURE_RUN_CURSORS, folo_api::FEATURE_CLOUD, folo_api::FEATURE_WORLD_MODELS]
+            &[
+                folo_api::FEATURE_RUN_CURSORS,
+                folo_api::FEATURE_CLOUD,
+                folo_api::FEATURE_COLAB_SWARM,
+                folo_api::FEATURE_WORLD_MODELS,
+            ]
         }
     }
     fn gpus(&self) -> Vec<GpuInfo> {

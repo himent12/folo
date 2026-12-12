@@ -97,6 +97,9 @@ impl Provider for Colab {
         let mut notes = Vec::new();
         if let Some(problem) = self.download_problem(&base_url) {
             notes.push(sentence(&problem));
+            if source_candidate(&base_url).is_some() {
+                notes.push("A GPU swarm can build from this Git revision if it is public. Setup time consumes compute units.".into());
+            }
         }
         Ok(Account {
             label: Some(label),
@@ -111,7 +114,146 @@ impl Provider for Colab {
         self.catalog(&token, &creds, quota_project.as_deref())
     }
 
+    fn supports_swarm(&self) -> bool {
+        true
+    }
+
+    fn check_swarm_balance(&self, values: &Values) -> Result<()> {
+        let (creds, _) = self.parse_connection(values)?;
+        let token = self.token(&creds)?;
+        // Same usage endpoint as Google's Colab CLI. The subscription endpoint alone cannot tell
+        // whether paid compute units remain. Do not include a usage response in errors or logs.
+        let host =
+            if self.allow_insecure_loopback { &self.api_base } else { "https://colab.research.google.com" };
+        let headers = [
+            ("Accept", "application/json"),
+            ("X-Colab-Client-Agent", concat!("folo/", env!("CARGO_PKG_VERSION"))),
+        ];
+        let reply = self.api.get_with_headers(
+            &format!("{host}/tun/m/ccu-info?authuser=0"),
+            &token,
+            &headers,
+            &creds.secrets(),
+        )?;
+        let unknown = || {
+            Error::new(
+                ErrorKind::Unavailable,
+                "cannot verify a positive Google Colab compute-unit balance for distributed training",
+            )
+        };
+        if !reply.is_success() {
+            return Err(unknown());
+        }
+        let body = reply.body.strip_prefix(b")]}'").unwrap_or(&reply.body);
+        let usage: serde_json::Value = serde_json::from_slice(body).map_err(|_| unknown())?;
+        let balance = &usage["currentBalance"];
+        let units = balance
+            .as_f64()
+            .or_else(|| balance.as_str()?.parse::<f64>().ok())
+            .filter(|n| n.is_finite())
+            .ok_or_else(unknown)?;
+        if units <= 0.0 {
+            return Err(Error::new(
+                ErrorKind::Refused,
+                "distributed training requires a positive paid Google Colab compute-unit balance",
+            ));
+        }
+        Ok(())
+    }
+
+    fn launch_swarm_worker(&self, values: &Values, spec: &LaunchSpec) -> Result<String> {
+        self.launch_worker(values, spec, true)
+    }
+
     fn launch(&self, values: &Values, spec: &LaunchSpec) -> Result<String> {
+        self.launch_worker(values, spec, false)
+    }
+
+    fn state(&self, values: &Values, provider_ref: &str) -> Result<InstanceState> {
+        let (creds, quota_project) = self.parse_connection(values)?;
+        check_runtime_id(provider_ref)?;
+        let token = self.token(&creds)?;
+        let Some(runtime) = self.get_runtime(&token, &creds, quota_project.as_deref(), provider_ref)? else {
+            return Ok(InstanceState::Gone);
+        };
+        let Some(conn) = runtime.connection_info.filter(|c| !c.url.is_empty() && !c.token.is_empty()) else {
+            return Ok(InstanceState::Starting);
+        };
+        validate_proxy_url(&conn.url, self.allow_insecure_loopback)?;
+        // Check failure first so a crashed worker with a stale URL file is immediately reported as Stopped.
+        if self.read_content(&conn, WORKER_FAILED_FILE)?.is_some() {
+            return Ok(InstanceState::Stopped);
+        }
+        if let Some(raw_url) = self.read_content(&conn, WORKER_URL_FILE)? {
+            let url = raw_url.trim().trim_end_matches('/');
+            if is_valid_tunnel_url(url) {
+                return Ok(InstanceState::running(url));
+            }
+        }
+        Ok(InstanceState::Starting)
+    }
+
+    fn find(&self, values: &Values, name: &str) -> Result<Vec<String>> {
+        let (creds, quota_project) = self.parse_connection(values)?;
+        let token = self.token(&creds)?;
+        let headers = quota_headers(quota_project.as_deref());
+        let reply = self.api.get_with_headers(
+            &format!("{}/v1beta/runtimes", self.api_base),
+            &token,
+            &headers,
+            &creds.secrets(),
+        )?;
+        if !reply.is_success() {
+            return Err(self.failure(&reply, &creds));
+        }
+        let list: ListRuntimesResponse = reply.json()?;
+        let want_id = runtime_id_of(name);
+        let want_name = format!("runtimes/{want_id}");
+        let mut out = Vec::new();
+        for rt in list.runtimes {
+            if rt.name == want_name || rt.name == want_id {
+                let id = rt.name.strip_prefix("runtimes/").unwrap_or(&rt.name).to_string();
+                check_runtime_id(&id)?;
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    fn terminate(&self, values: &Values, provider_ref: &str) -> Result<()> {
+        let (creds, quota_project) = self.parse_connection(values)?;
+        check_runtime_id(provider_ref)?;
+        let token = self.token(&creds)?;
+        self.delete_runtime(&token, &creds, quota_project.as_deref(), provider_ref)
+    }
+}
+
+fn source_candidate(base: &str) -> Option<&'static str> {
+    let sha = env!("FOLO_SOURCE_REVISION");
+    let official = concat!("https://github.com/himent12/folo/releases/download/v", env!("CARGO_PKG_VERSION"));
+    (!sha.is_empty() && base.trim_end_matches('/') == official).then_some(sha)
+}
+
+impl Colab {
+    // A checkout may have no corresponding release. Only fall back for the official release URL, and
+    // only if the exact revision is public, before paying for a runtime. Never follow a moving branch.
+    fn source_if_missing(&self, base: &str, swarm: bool) -> Result<Option<&'static str>> {
+        let Some(problem) = self.download_problem(base) else { return Ok(None) };
+        if swarm
+            && let Some(sha) = source_candidate(base)
+            && matches!(
+                crate::http::status_of(&format!(
+                    "https://raw.githubusercontent.com/himent12/folo/{sha}/crates/folo-server/src/swarm/mod.rs"
+                )),
+                Ok(200)
+            )
+        {
+            return Ok(Some(sha));
+        }
+        Err(Error::new(ErrorKind::NoWorker, problem))
+    }
+
+    fn launch_worker(&self, values: &Values, spec: &LaunchSpec, swarm: bool) -> Result<String> {
         let (creds, quota_project) = self.parse_connection(values)?;
         let (accelerator, shape) = parse_offer(&spec.offer_id).ok_or_else(|| {
             Error::new(ErrorKind::NoOffer, format!("Google Colab has no offer `{}`", spec.offer_id))
@@ -119,10 +261,8 @@ impl Provider for Colab {
         if spec.token.is_empty() {
             return Err(Error::new(ErrorKind::Invalid, "a worker needs a token"));
         }
-        let script = bootstrap_script(&spec.worker_base_url, WORKER_PORT, spec.lifetime_s)?;
-        if let Some(problem) = self.download_problem(&spec.worker_base_url) {
-            return Err(Error::new(ErrorKind::NoWorker, problem));
-        }
+        let source = self.source_if_missing(&spec.worker_base_url, swarm)?;
+        let script = bootstrap_script(&spec.worker_base_url, WORKER_PORT, spec.lifetime_s, swarm, source)?;
         let token = self.token(&creds)?;
         let runtime_id = runtime_id_of(&spec.name);
         let request_id = random_uuid_v4()?;
@@ -206,66 +346,6 @@ impl Provider for Colab {
         Ok(created_id)
     }
 
-    fn state(&self, values: &Values, provider_ref: &str) -> Result<InstanceState> {
-        let (creds, quota_project) = self.parse_connection(values)?;
-        check_runtime_id(provider_ref)?;
-        let token = self.token(&creds)?;
-        let Some(runtime) = self.get_runtime(&token, &creds, quota_project.as_deref(), provider_ref)? else {
-            return Ok(InstanceState::Gone);
-        };
-        let Some(conn) = runtime.connection_info.filter(|c| !c.url.is_empty() && !c.token.is_empty()) else {
-            return Ok(InstanceState::Starting);
-        };
-        validate_proxy_url(&conn.url, self.allow_insecure_loopback)?;
-        // Check failure first so a crashed worker with a stale URL file is immediately reported as Stopped.
-        if self.read_content(&conn, WORKER_FAILED_FILE)?.is_some() {
-            return Ok(InstanceState::Stopped);
-        }
-        if let Some(raw_url) = self.read_content(&conn, WORKER_URL_FILE)? {
-            let url = raw_url.trim().trim_end_matches('/');
-            if is_valid_tunnel_url(url) {
-                return Ok(InstanceState::running(url));
-            }
-        }
-        Ok(InstanceState::Starting)
-    }
-
-    fn find(&self, values: &Values, name: &str) -> Result<Vec<String>> {
-        let (creds, quota_project) = self.parse_connection(values)?;
-        let token = self.token(&creds)?;
-        let headers = quota_headers(quota_project.as_deref());
-        let reply = self.api.get_with_headers(
-            &format!("{}/v1beta/runtimes", self.api_base),
-            &token,
-            &headers,
-            &creds.secrets(),
-        )?;
-        if !reply.is_success() {
-            return Err(self.failure(&reply, &creds));
-        }
-        let list: ListRuntimesResponse = reply.json()?;
-        let want_id = runtime_id_of(name);
-        let want_name = format!("runtimes/{want_id}");
-        let mut out = Vec::new();
-        for rt in list.runtimes {
-            if rt.name == want_name || rt.name == want_id {
-                let id = rt.name.strip_prefix("runtimes/").unwrap_or(&rt.name).to_string();
-                check_runtime_id(&id)?;
-                out.push(id);
-            }
-        }
-        Ok(out)
-    }
-
-    fn terminate(&self, values: &Values, provider_ref: &str) -> Result<()> {
-        let (creds, quota_project) = self.parse_connection(values)?;
-        check_runtime_id(provider_ref)?;
-        let token = self.token(&creds)?;
-        self.delete_runtime(&token, &creds, quota_project.as_deref(), provider_ref)
-    }
-}
-
-impl Colab {
     fn parse_connection(&self, values: &Values) -> Result<(Credentials, Option<String>)> {
         let creds = Credentials::from_values(values, self.default_token_uri())?;
         if creds.is_service_account() || creds.is_static_token() {
@@ -539,7 +619,7 @@ fn validate_proxy_url(url: &str, allow_insecure_loopback: bool) -> Result<()> {
 }
 
 /// Constrains worker URLs read from Colab's readiness file to `https://<slug>.trycloudflare.com`.
-fn is_valid_tunnel_url(url: &str) -> bool {
+pub fn is_valid_tunnel_url(url: &str) -> bool {
     if !url.starts_with("https://") || folo_client::check_base_url(url).is_err() {
         return false;
     }

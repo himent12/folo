@@ -32,6 +32,8 @@ impl Outcome {
 #[serde(default)]
 pub(crate) struct Private {
     pub instance_id: Option<String>,
+    /// Followers of this attempt. Only the leader needs their tokens, held in RAM on the worker.
+    pub swarm_instances: Vec<String>,
     pub worker_url: Option<String>,
     pub tls_ca_pem: Option<String>,
     pub token: Option<String>,

@@ -1,10 +1,11 @@
 //! Cloud run executor thread: drives a cloud run through its phases with a panic-safe [`Release`] guard and
 //! automatic spot-preemption checkpoint recovery.
 //!
-//! Modules: `launch`, `sync`, `train`, `mirror`.
+//! Modules: `launch`, `sync`, `swarm`, `train`, `mirror`.
 
 mod launch;
 mod mirror;
+mod swarm;
 mod sync;
 mod train;
 
@@ -83,6 +84,7 @@ pub(crate) fn abandon(core: &Core, entry: &Arc<RunEntry>, why: &str) -> Result<(
     Ok(())
 }
 
+#[derive(Clone)]
 enum Halt {
     Stopped(String),
     Failed(Outcome),
@@ -194,6 +196,7 @@ impl Release {
     }
 
     fn release_for_retry(&mut self) -> Option<String> {
+        self.release_followers();
         let id = self.instance.take()?;
         self.terminate_instance(
             &id,
@@ -216,6 +219,7 @@ impl Release {
             c.ended_in = ended_in(c.ended_in, c.phase);
             (c.unanswered_since, c.phase, c.progress) = (None, CloudPhase::Releasing, None);
         });
+        self.release_followers();
         match self.instance.take() {
             Some(id)
                 if self.terminate_instance(&id, "terminating the instance", "terminated", "the instance") =>
@@ -295,7 +299,10 @@ struct Exec {
     queued_at: Option<u32>,
     copy_failed: Option<Instant>,
     copying: Option<Copying>,
-    _lock: RunLock,
+    // One coordinator owns the run lock and publishes progress. Scoped helpers share the
+    // first failure, so a refused allocation interrupts every other boot or upload.
+    coordinator_lock: Option<RunLock>,
+    launch_error: Option<Arc<std::sync::OnceLock<Halt>>>,
 }
 
 impl Exec {
@@ -311,7 +318,8 @@ impl Exec {
             queued_at: None,
             copy_failed: None,
             copying: None,
-            _lock: lock,
+            coordinator_lock: Some(lock),
+            launch_error: None,
         }
     }
 
@@ -323,7 +331,9 @@ impl Exec {
     }
 
     pub(super) fn emit_progress(&self, shown: &mut Option<Instant>, p: TransferProgress, total: u64) {
-        if shown.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) || p.done_bytes >= total {
+        if self.coordinator_lock.is_some()
+            && (shown.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) || p.done_bytes >= total)
+        {
             self.entry.update_cloud(|c| c.progress = Some(p));
             *shown = Some(Instant::now());
         }
@@ -394,13 +404,18 @@ impl Exec {
     }
 
     fn save(&self) {
-        self.private.save(&self.dir);
+        if self.coordinator_lock.is_some() {
+            self.private.save(&self.dir);
+        }
     }
     fn phase_now(&self) -> CloudPhase {
         self.entry.run().cloud.map_or(CloudPhase::Provisioning, |c| c.phase)
     }
 
     fn phase(&self, phase: CloudPhase, message: impl Into<String>) {
+        if self.coordinator_lock.is_none() {
+            return;
+        }
         let cost = self.cost();
         self.entry.update_cloud(|c| (c.phase, c.progress, c.cost_usd) = (phase, None, cost.or(c.cost_usd)));
         self.info(message);
@@ -481,6 +496,9 @@ impl Exec {
         }
     }
     pub(super) fn guard(&self, stop_msg: &str, deadline_suffix: &str) -> std::result::Result<(), Halt> {
+        if let Some(halt) = self.launch_error.as_deref().and_then(std::sync::OnceLock::get) {
+            return Err(halt.clone());
+        }
         if self.core.halt.is_on() {
             return Err(Halt::LetGo);
         }
@@ -544,6 +562,7 @@ impl Exec {
             self.private.prior_instance_ids.push(old_id);
         }
         self.private.preemptions += 1;
+        self.private.swarm_instances.clear();
         let attempt = self.private.preemptions;
         (
             self.private.instance_id,

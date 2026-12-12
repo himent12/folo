@@ -159,15 +159,33 @@ impl Trainer {
             }
             let (t0, batches_before) = (Instant::now(), clock.wall[0] + clock.wall[1]);
             self.at_boundary = false;
-            let Some(train_loss) = self.train_epoch(e, &mut clock)? else {
+            let Some(mut train_loss) = self.train_epoch(e, &mut clock)? else {
                 stopped = true;
                 break;
             };
+            if self.swarm.is_some() {
+                self.average_swarm(e, 0, Some(&mut train_loss))?;
+                if self.stopping() {
+                    stopped = true;
+                    break;
+                }
+            }
             if self.cfg.ema_bn_recalibrate_batches > 0
                 && self.ema.is_some()
                 && (e + 1 == epochs || mosaic_just_closed)
             {
                 self.recalibrate_ema_bn(e)?;
+            }
+            // Only the leader validates and publishes a checkpoint. Followers wait for its
+            // early-stop decision and counters before entering the next shuffled epoch.
+            if self.swarm.as_ref().is_some_and(|s| s.rank() != 0) {
+                self.epoch = e + 1;
+                early_stopped = self.finish_swarm_epoch(false)?;
+                stopped = self.stopping();
+                if stopped {
+                    break;
+                }
+                continue;
             }
             let val = self.validate_epoch()?;
             let metrics = val_metrics(&val.report);
@@ -179,6 +197,12 @@ impl Trainer {
             (self.epoch, self.at_boundary) = (e + 1, true);
             let files = self.epoch_files(e, improved, &val.samples)?;
             let duration_s = t0.elapsed().as_secs_f64();
+            if let Some(s) = &self.swarm {
+                self.emitter.log(LogLevel::Info, format!(
+                    "swarm epoch {} on {} GPUs processed {} images at {:.1} images/s including averaging and validation. Step rates are for the leader alone.",
+                    e + 1, s.size(), self.data.train.len(), self.data.train.len() as f64 / duration_s.max(1e-9)
+                ));
+            }
             clock.ended_epoch(
                 val.seconds,
                 (duration_s - (clock.wall[0] + clock.wall[1] - batches_before) - val.seconds).max(0.0),
@@ -186,6 +210,9 @@ impl Trainer {
             let ep = folo_api::Epoch { epoch: e + 1, train_loss, val: metrics, duration_s };
             epoch_logs.push(ep.clone());
             self.write_epoch_files(files, RunEvent::Epoch(ep))?;
+            if self.swarm.is_some() {
+                self.finish_swarm_epoch(stop)?;
+            }
             if let Some(mut hook) = self.after_epoch.take() {
                 let res = if hook.pauses(self.epoch) {
                     self.settle_write().map(|()| hook.pause(self.epoch, &self.stop))

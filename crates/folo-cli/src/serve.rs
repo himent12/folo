@@ -103,6 +103,10 @@ pub(crate) fn serve(args: ServeArgs, out: Out) -> Result<(), CliError> {
         } else {
             Arc::new(
                 RealStore::open(data_dir.clone())
+                    .colab_swarm_worker(
+                        args.token.as_ref().is_some_and(|s| !s.trim().is_empty())
+                            && std::env::var("FOLO_COLAB_SWARM_WORKER").as_deref() == Ok("1"),
+                    )
                     .device(args.device.clone())
                     .precision(precision)
                     .published_weights(folo_api::weights::cache_dir()),

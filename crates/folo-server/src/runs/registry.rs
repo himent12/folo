@@ -87,6 +87,7 @@ impl Runs {
             }
         }
         Arc::new(Runs {
+            swarm: Default::default(),
             dir,
             list: RwLock::new(list),
             queue: Mutex::new(Queue { runs: VecDeque::new(), shutdown: false }),

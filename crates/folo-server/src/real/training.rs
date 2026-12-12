@@ -20,7 +20,7 @@ use crate::runs::{CheckpointSnapshot, Ended, RunEntry};
 
 use super::{RealStore, read_rw};
 
-pub(super) fn check_trainable(idx: &Index) -> Result<()> {
+pub(super) fn check_trainable(idx: &Index, config: &TrainConfig) -> Result<()> {
     if idx.classes.is_empty() {
         return Err(Error::new(StatusCode::BAD_REQUEST, "invalid_config", "the dataset has no classes"));
     }
@@ -30,6 +30,16 @@ pub(super) fn check_trainable(idx: &Index) -> Result<()> {
             "invalid_config",
             "the dataset has no training images",
         ));
+    }
+    if let Some(c) = &config.compute {
+        cloud::check_limits(c)?;
+        if idx.splits.train < u64::from(c.swarm_size) {
+            return Err(Error::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_config",
+                format!("a swarm of {} GPUs needs at least {} training images", c.swarm_size, c.swarm_size),
+            ));
+        }
     }
     Ok(())
 }
@@ -67,7 +77,7 @@ impl RealStore {
         crate::store::check_run_name(&config.name)?;
         let e = self.entry(&config.dataset_id)?;
         let idx = self.fresh_index(&e)?;
-        check_trainable(&idx)?;
+        check_trainable(&idx, &config)?;
         let (weights, target) = self.run_settings(&mut config, &mut options.arch)?;
         let weights = weights.map(|m| m.path);
         let ds = self.dataset_ref(&e);

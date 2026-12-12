@@ -54,7 +54,9 @@ export function WhyLine(p: WhyLineProps) {
 /** Summary figures (rail and phone sheet): schedule, estimated time/basis, cloud cost/limit, GPU memory meter, and warnings. */
 export function EstimateFigures(props: { s: EstimateFiguresState; where: string }) {
   const s = props.s;
+  const swarm = () => s.onCloud.get() && s.cloudPick.width > 1;
   const stepsWhy = computed(() => {
+    if (swarm()) return `Each GPU trains on a different share of the epoch. Steps use the largest share and a batch of ${s.batchN.get()} per GPU.`;
     const batches = `${num(s.est.get().stepsPerEpoch)} ${s.est.get().stepsPerEpoch === 1 ? 'batch' : 'batches'} of ${s.batchN.get()}`;
     return s.sched.get().accumulate > 1 ? `${batches} an epoch, ${s.sched.get().accumulate} to each optimizer step.` : `${batches} an epoch, one optimizer step each.`;
   });
@@ -75,7 +77,11 @@ export function EstimateFigures(props: { s: EstimateFiguresState; where: string 
             </dd>
             {s.sched.get().accumulate > 1 ? <dd class="sched-acc num">{accumulationText(s.sched.get().accumulate, s.batchN.get())}</dd> : null}
             {s.stepsOpen.get() ? <dd class="steps-why" id={`${props.where}-steps-why`}>{stepsWhy.get()}</dd> : null}
-            <dt>Est. time</dt>
+            {swarm() ? <>
+              <dt>GPU swarm</dt><dd class="num">{s.cloudPick.width} paid runtimes</dd>
+              <dd class="cost-note">All GPUs use Colab compute units. Actual time depends on setup, synchronization and the slowest GPU.</dd>
+            </> : null}
+            <dt>{swarm() ? '1 GPU reference' : 'Est. time'}</dt>
             <dd class="num" class:rough={s.shown.get().rough} class:stale={s.estStale.get()} aria-busy={s.estimating.get() || undefined}>{timeRange(s.shown.get().lo, s.shown.get().hi)}</dd>
             <dd class="basis">
               <details class="est-how" class:stale={s.estStale.get()}>
@@ -239,7 +245,7 @@ export function StartDock(props: { s: RunNewState }) {
           <Meta>
             <span class:rough={s.shown.get().rough || !s.estReady.get()} class:stale={s.estStale.get()}>
               {s.estReady.get() && s.estStale.get() ? <span class="dock-spin"><Spinner size={12} /></span> : null}
-              {s.estReady.get() ? timeRange(s.shown.get().lo, s.shown.get().hi) : 'Estimating…'}
+              {s.onCloud.get() && s.cloudPick.width > 1 ? `${s.cloudPick.width} paid Colab GPUs` : s.estReady.get() ? timeRange(s.shown.get().lo, s.shown.get().hi) : 'Estimating…'}
             </span>
             {s.estReady.get() && s.cloudCost.get() ? <span class:stale={s.estStale.get()}>{usdRange(s.cloudCost.get()!.lo, s.cloudCost.get()!.hi)}</span> : null}
             {s.estReady.get() && s.memShown.get() ? <span class:stale={s.estStale.get()}>{s.noFit.get() && s.gpuMem.get() ? `${roughBytes(s.vram.get())} / ${bytes(s.gpuMem.get(), prefs.units)}` : `${roughBytes(s.vram.get())} GPU memory`}</span> : null}

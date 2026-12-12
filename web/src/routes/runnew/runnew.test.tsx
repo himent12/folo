@@ -18,7 +18,7 @@ import {
 import CliCommand from './CliCommand';
 import { FIELD, type FormErrors, type Jump } from './draft';
 import ModelSection, { DatasetSection, type ModelSectionState } from './ModelSection';
-import { runNewState, type CloudPick } from './state';
+import { runNewState, CloudPick } from './state';
 import { EstimateFigures, WhyLine, type EstimateFiguresState } from './SummaryRail';
 
 beforeEach(saveRouteState);
@@ -150,6 +150,54 @@ describe('New run components: DatasetSection, ModelSection, WhyLine, EstimateFig
     expect(create).toHaveBeenCalledTimes(1);
     const payload = create.mock.calls[0]![0];
     expect([payload.batch, 'auto_batch' in payload]).toEqual([16, false]);
+  });
+
+  it('keeps a copied swarm from starting on one GPU if the server lacks support', async () => {
+    const api = new MockApi('normal', 0);
+    const colab = await api.connectCloud({ provider: 'colab', values: { credentials_key: 'fixture' } });
+    const system = await api.system();
+    const older = { ...system, features: system.features?.filter((f) => f !== 'colab_swarm') };
+    hub.api = api;
+    hub.mode = 'mock';
+    let cp!: CloudPick;
+    mountView(() => { cp = new CloudPick(() => older); return <div />; });
+    const offer = (await api.cloudOffers(colab.id)).offers[0]!;
+    cp.prefill({ connection_id: colab.id, offer_id: offer.id, swarm_size: 2 }, offer.gpu);
+    await until(() => cp.offer.get(), 'restored offer');
+    expect(cp.errors.get().runon).toContain('Colab swarm support');
+    cp.choose('local');
+    cp.choose(colab.id);
+    expect(cp.errors.get().runon).toBeNull();
+  });
+
+  it('offers paid Colab swarms, validates the count, resets on connection changes and previews the exact request', async () => {
+    const api = new MockApi('normal', 0);
+    const colab = await api.connectCloud({ provider: 'colab', values: { credentials_key: 'fixture' } });
+    const { target } = await openRunNew({ api, stubRouterGo: true, waitFor: 'dataset', clearSession: true });
+    const pick = (id: string) => chooseOpt(q<HTMLSelectElement>('select#runon', target)!, id);
+    await until(() => q(`select#runon option[value="${colab.id}"]`, target), 'Colab connection');
+    pick(colab.id);
+    const swarm = await until(() => q<HTMLInputElement>('#swarm', target), 'GPU count');
+    await until(() => q('.cli code', target)?.textContent?.includes('--cloud'), 'Colab command');
+    expect(swarm.value).toBe('1');
+    expect(q('.cli code', target)?.textContent).not.toContain('--swarm-size');
+    for (const wrong of ['0', '1.5', '9']) {
+      typeIn(swarm, wrong);
+      expect(swarm.getAttribute('aria-invalid')).toBe('true');
+      expect(q('.cli code', target)).toBeNull();
+    }
+    typeIn(swarm, '3');
+    expect(q('.cli code', target)?.textContent).toContain('--swarm-size 3');
+    expect(target.textContent).toContain('Start on 3 GPUs');
+    expect(target.textContent).toContain('1 GPU reference');
+    expect(target.textContent).not.toContain('Not billed');
+    pick('cc_4d2a');
+    expect(q('#swarm', target)).toBeNull();
+    pick(colab.id);
+    expect(q<HTMLInputElement>('#swarm', target)!.value).toBe('1');
+    typeIn(q<HTMLInputElement>('#swarm', target)!, '2');
+    await until(() => q('.cli code', target)?.textContent?.includes('--swarm-size 2'), 'swarm command');
+    expect((await start(api, target)).compute).toMatchObject({ connection_id: colab.id, swarm_size: 2 });
   });
 
   it('syncs cloud --cloud/--offer/--max-preempt-retries CLI preview and sends max_preempt_retries only to createRun', async () => {

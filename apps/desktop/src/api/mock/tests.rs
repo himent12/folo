@@ -25,6 +25,7 @@ fn cloud_cfg(offer: &str, max_hours: f32) -> TrainConfig {
         offer_id: offer.into(),
         max_hours,
         disk_gb: None,
+        swarm_size: 1,
     });
     c
 }

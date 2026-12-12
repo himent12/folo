@@ -291,7 +291,10 @@ pub fn spot_recovery_status(
     }
     let parsed = logs.map(parse_preempt_logs).unwrap_or_default();
     let floor = parsed.manual_resume_t.as_deref();
-    let ledger_replaced = instances.map_or(0, |list| {
+    // One swarm attempt has multiple ledger records. Use the controller's actual
+    // retry count from the log instead of counting siblings as replacements.
+    let single = r.config.compute.as_ref().is_none_or(|v| v.swarm_size == 1);
+    let ledger_replaced = instances.filter(|_| single).map_or(0, |list| {
         list.iter()
             .filter(|i| {
                 i.run_id.as_deref() == Some(r.id.as_str())
@@ -390,7 +393,12 @@ impl FoloApp {
         let t = theme(cx);
         let provider = self.provider_name(&c.provider);
         let (released, live) = (c.phase == CloudPhase::Released, r.status.is_active());
-        let ledger = self.released_instance(c);
+        let width = r.config.compute.as_ref().map_or(1, |v| v.swarm_size);
+        let swarm = width > 1;
+        let pending_peer = self.cloud.instances.ready().filter(|_| released && swarm).and_then(|list| {
+            list.iter().find(|i| i.run_id.as_deref() == Some(r.id.as_str()) && i.status.is_alive())
+        });
+        let ledger = pending_peer.or_else(|| self.released_instance(c));
         let unconfirmed = ledger.is_some_and(|i| i.status.is_alive());
         let (unverified, unknown) = (self.released_instance_unverified(c), self.released_instance_unknown(c));
         let phases = crate::cloud::phase_states(c, r, unconfirmed || unverified);
@@ -440,10 +448,10 @@ impl FoloApp {
                 .child(val)
         };
         let value = |s: String| tnum_sm(t.text_primary, s).ellipsis().into_any_element();
-        let line = offer_line(&c.offer);
+        let line = if swarm { format!("{width} × {}", offer_line(&c.offer)) } else { offer_line(&c.offer) };
         let settings_link =
             |key: &'static str, el: folo_ui::Stateful<folo_ui::Div>, cx: &mut Context<Self>| {
-                let instance_id = c.instance_id.clone();
+                let instance_id = pending_peer.map(|i| i.id.clone()).or_else(|| c.instance_id.clone());
                 self.bind(
                     el.accessible("Cloud settings", folo_ui::AccessibleRole::Button)
                         .px(px(4.))
@@ -471,7 +479,7 @@ impl FoloApp {
                 row.child(settings_link("cloud-warn-settings", link, cx))
             });
 
-        let instance = if c.instance_id.is_some() {
+        let instance = if swarm || c.instance_id.is_some() {
             let el = div()
                 .id("cloud-instance")
                 .max_w_full()
@@ -516,7 +524,11 @@ impl FoloApp {
             .tooltip(tip(spot.fact_tooltip(), None))
             .child(value(spot.fact_value()))
             .into_any_element();
-        let title = r.cloud_pending().map_or_else(|| "Cloud".into(), |p| cloud_wait_title(p, &provider));
+        let title = if swarm {
+            format!("Colab · {width} GPUs")
+        } else {
+            r.cloud_pending().map_or_else(|| "Cloud".into(), |p| cloud_wait_title(p, &provider))
+        };
         let strip = |d: folo_ui::Div| d.pad_xy(16., 8.).rule_t(&t);
 
         panel(&t)
@@ -534,11 +546,15 @@ impl FoloApp {
                     .gap_y(px(12.))
                     .pad_xy(16., 12.)
                     .rule_t(&t)
-                    .child(fact("Instance", None, instance))
+                    .child(fact(if swarm { "GPU swarm" } else { "Instance" }, None, instance))
                     .child(fact("Cost", Some(120.), value(cost)))
                     .child(fact(&limit_label, Some(184.), tnum_sm(t.text_primary, limit).into_any_element()))
                     .child(fact("Last checkpoint copy", Some(140.), value(synced)))
-                    .child(fact("Spot auto-resume", Some(170.), spot_fact)),
+                    .child(fact(
+                        if swarm { "Swarm retries" } else { "Spot auto-resume" },
+                        Some(170.),
+                        spot_fact,
+                    )),
             )
             .into_any_element()
     }

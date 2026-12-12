@@ -162,12 +162,15 @@ impl Exec {
             return;
         }
         let local = self.entry.run();
+        let size = local.config.compute.as_ref().map_or(1, |c| c.swarm_size);
+        let device =
+            if size > 1 { format!("{size} Colab GPUs (leader: {})", w.device) } else { w.device.clone() };
         let spe = if w.steps_per_epoch > 0 { w.steps_per_epoch } else { local.steps_per_epoch };
-        if (local.device != w.device || local.steps_per_epoch != spe || local.resolved != w.resolved)
+        if (local.device != device || local.steps_per_epoch != spe || local.resolved != w.resolved)
             && w.resolved.is_some()
         {
             self.entry.update(|r| {
-                (r.device, r.steps_per_epoch, r.resolved) = (w.device.clone(), spe, w.resolved.clone());
+                (r.device, r.steps_per_epoch, r.resolved) = (device, spe, w.resolved.clone());
             });
         }
         if local.status == RunStatus::Queued {

@@ -167,7 +167,7 @@ impl Exec {
         Ok(list.runs.into_iter().filter(|r| r.name == name).collect())
     }
 
-    fn retry_worker<T>(
+    pub(super) fn retry_worker<T>(
         &self,
         what: &str,
         check_interrupted: bool,

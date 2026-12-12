@@ -224,6 +224,12 @@ nested objects included, has `additionalProperties: false`: **an argument the to
 `train`'s `compute` (TrainConfig, docs/API.md *Cloud runs*) trains the run on a cloud connection; `run_status` then
 has the run's `cloud` (phase, instance, cost).
 
+For a [Colab GPU swarm](CLOUD.md#train-one-detector-on-a-colab-gpu-swarm), pass
+`"compute": {"connection_id": "cc_example", "offer_id": "L4", "swarm_size": 2, "max_hours": 2}` to `train`
+with a registered dataset and a fixed per-GPU batch. Confirm the requested count and paid runtime budget with
+the user before launching. The proxy checks the `colab_swarm` feature. Omission means one worker. The run ID
+controls the entire group, including stop and resume.
+
 ### Labeling
 Ten tools take unlabeled images to a dataset with a Claude Code, Codex or Antigravity agent (docs/LABELING.md), and let the
 calling agent check and correct the boxes itself; the `label_folder` prompt walks through them. A box is

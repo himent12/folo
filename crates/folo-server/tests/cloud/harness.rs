@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
@@ -23,15 +23,27 @@ pub(super) use super::common::{Live, patch_json, wait_sync};
 const TIMEOUT: Duration = Duration::from_secs(600);
 pub(super) const SECRET: &str = "test-secret-key-0123456789";
 
+/// Explicit local acceptance only. Both HTTP workers share the host GPU (docs/CLOUD.md).
+fn gpu_acceptance() -> bool {
+    static GPU: OnceLock<bool> = OnceLock::new();
+    *GPU.get_or_init(|| {
+        let enabled = std::env::var("FOLO_TEST_CLOUD_GPU").as_deref() == Ok("1");
+        if !enabled {
+            // SAFETY: called before spawning threads. Other cloud tests synchronize via this OnceLock.
+            unsafe { std::env::set_var("FOLO_GPU_ADAPTER", "folo-cloud-tests-no-such-adapter") };
+        }
+        enabled
+    })
+}
+
 pub(super) fn no_gpu() {
-    static ONCE: Once = Once::new();
-    // SAFETY: called before spawning threads; all other tests synchronize via `Once`.
-    ONCE.call_once(|| unsafe { std::env::set_var("FOLO_GPU_ADAPTER", "folo-cloud-tests-no-such-adapter") });
+    gpu_acceptance();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Call {
     Check,
+    Balance,
     Offers,
     Launch,
     State,
@@ -131,6 +143,8 @@ pub(super) struct TestCloud {
     pub(super) gates: Arc<Gates>,
     hold_epochs: AtomicBool,
     pub(super) starting: AtomicU32,
+    pub(super) swarm: AtomicBool,
+    pub(super) quota: AtomicU32,
 }
 
 pub(super) fn offer(id: &str, availability: CloudAvailability) -> CloudOffer {
@@ -155,6 +169,8 @@ impl TestCloud {
             gates: Arc::default(),
             hold_epochs: AtomicBool::new(false),
             starting: AtomicU32::new(1),
+            swarm: AtomicBool::new(false),
+            quota: AtomicU32::new(u32::MAX),
         })
     }
 
@@ -292,15 +308,29 @@ impl Provider for TestCloud {
         self.call(Call::Offers, "")?;
         Ok(vec![offer("cpu@test", CloudAvailability::High), offer("none@test", CloudAvailability::None)])
     }
+    fn supports_swarm(&self) -> bool {
+        self.swarm.load(Ordering::SeqCst)
+    }
+    fn check_swarm_balance(&self, _: &Values) -> folo_cloud::Result<()> {
+        self.call(Call::Balance, "").map(drop)
+    }
+    fn launch_swarm_worker(&self, values: &Values, spec: &LaunchSpec) -> folo_cloud::Result<String> {
+        self.launch(values, spec)
+    }
     fn launch(&self, _: &Values, spec: &LaunchSpec) -> folo_cloud::Result<String> {
         let lost = self.call(Call::Launch, &spec.name)?;
         if spec.offer_id != "cpu@test" {
             return Err(folo_cloud::Error::new(ErrorKind::Refused, "no capacity for this offer"));
         }
         let mut s = self.script.lock().unwrap();
+        if s.launched >= self.quota.load(Ordering::SeqCst) {
+            return Err(folo_cloud::Error::new(ErrorKind::Refused, "runtime quota exhausted"));
+        }
         s.launched += 1;
         let r = format!("pod-{}", s.launched);
-        let store = Arc::new(RealStore::open(self.root.join(&r)).recheck_every(Duration::ZERO).device("cpu"));
+        let device = if gpu_acceptance() { "gpu:0" } else { "cpu" };
+        let store = RealStore::open(self.root.join(&r)).recheck_every(Duration::ZERO).device(device);
+        let store = Arc::new(if self.supports_swarm() { store.loopback_swarm_worker() } else { store });
         store.hold_runs_after_epochs(self.hold_epochs.load(Ordering::SeqCst));
         let gone_flag = Arc::new(AtomicBool::new(false));
         let router = Server::new(
@@ -369,7 +399,7 @@ pub(super) fn fast() -> Tuning {
         reaper_every: Duration::from_millis(100),
         lost_grace: Duration::from_millis(400),
         release_wait: Duration::from_millis(500),
-        require_gpu: false,
+        require_gpu: gpu_acceptance(),
         max_run: None,
         max_preemption_retries: 3,
         preemption_backoff: Duration::from_millis(50),

@@ -572,6 +572,39 @@ fn model_export_cli_builder_quantize_and_calibrated_thresholds_handoff() {
 }
 
 #[test]
+fn new_run_colab_swarm_is_an_explicit_choice_and_resets_on_target_change() {
+    let api = Arc::new(MockBackend::with_cloud_runs(4180, true));
+    let colab = api
+        .connect_cloud(&crate::api::ConnectCloud {
+            provider: "colab".into(),
+            name: "Training".into(),
+            values: [("credentials_key".into(), "fixture".into())].into(),
+        })
+        .unwrap();
+    let mut h = AppHarness::open_with(api.clone());
+    h.open_new_run(Some("ds_8f2c"));
+    h.settle();
+    h.drive_settle(|t, _, cx| {
+        t.cloud.providers = api.cloud_providers().into();
+        t.cloud.connections = api.cloud_connections().into();
+        t.new_run.as_mut().unwrap().run_on = Some(colab.id.clone());
+        t.sync_compute(cx);
+    });
+    h.assert_keys(&["nr-run-on", "nr-gpu", "nr-swarm"]);
+    h.check(|t| t.colab_swarm_size() == 1);
+    h.click_option("nr-swarm", 1);
+    h.drive(|t, _, cx| {
+        let c = t.form_config(cx).unwrap().compute.unwrap();
+        assert_eq!((c.connection_id.as_str(), c.swarm_size), (colab.id.as_str(), 2));
+        t.store.features.retain(|s| s != folo_api::FEATURE_COLAB_SWARM);
+        assert!(t.compute_blocked().is_some());
+        t.store.features.push(folo_api::FEATURE_COLAB_SWARM.into());
+    });
+    h.click_option("nr-run-on", 0);
+    h.check(|t| t.new_run.as_ref().is_some_and(|f| f.run_on.is_none() && f.swarm_size == 1));
+}
+
+#[test]
 fn folo2_new_run_list_filters_int8_cli_arch_caches_and_models_compare() {
     let mut h = AppHarness::open();
     h.check(|t| t.store.supports_folo2());

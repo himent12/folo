@@ -61,9 +61,14 @@ impl Store for RealStore {
             folo_api::FEATURE_RUN_CURSORS,
             folo_api::FEATURE_RUN_CHECKPOINT,
             folo_api::FEATURE_CLOUD,
+            folo_api::FEATURE_COLAB_SWARM,
             folo_api::FEATURE_WORLD_MODELS,
             crate::store::FEATURE_CLOUD_SPOT_RESUME,
         ]
+    }
+
+    fn swarm_worker(&self) -> Option<&crate::SwarmWorker> {
+        self.runs.swarm.get().map(|w| w.as_ref())
     }
 
     fn throughput(&self) -> Result<ThroughputTable> {
@@ -95,7 +100,7 @@ impl Store for RealStore {
         check_run_options(&options, config.compute.is_some(), false)?;
         let e = self.entry(&config.dataset_id)?;
         let idx = self.fresh_index(&e)?;
-        check_trainable(&idx)?;
+        check_trainable(&idx, &config)?;
         let (weights, target) = self.run_settings(&mut config, &mut options.arch)?;
         let check =
             crate::engine::train_config_from_api(&config, options.arch.as_deref()).map_err(engine_error)?;
@@ -130,6 +135,16 @@ impl Store for RealStore {
             val_images: if val == 0 { train } else { val },
         });
         estimate.cli = Some(cli.cli);
+        if let Some(c) = config.compute.filter(|c| c.swarm_size > 1) {
+            estimate.device = "cloud".into();
+            estimate.device_name = format!("{} Colab GPUs (single GPU reference)", c.swarm_size);
+            estimate.basis.note = format!(
+                "Single GPU reference only. Each of {} Colab runtimes uses compute units. Startup, data transfer, averaging and the slowest worker determine the swarm's actual time. {}",
+                c.swarm_size, estimate.basis.note
+            );
+            estimate.cost = None;
+            return Ok(estimate);
+        }
         Ok(match cloud {
             Some((offer, max_hours)) => cloud::cloud_estimate(estimate, &offer, max_hours),
             None => estimate,
@@ -418,6 +433,12 @@ impl Store for RealStore {
         let staged = stage_checkpoint(&self.data_dir, &m.path)?;
         let file = engine::read_model_file(staged.path())?;
         let ckpt = crate::runs::validate_checkpoint(&file, checkpoint, &m.model.name, None)?;
+        let size = self
+            .swarm_worker()
+            .and_then(crate::SwarmWorker::size)
+            .unwrap_or_else(|| config.compute.as_ref().map_or(1, |c| c.swarm_size as usize));
+        folo_vision::train::swarm::check_resume(&file.checkpoint().expect("validated").train, size)
+            .map_err(engine_error)?;
         let snapshot = CheckpointSnapshot {
             staged: staged.path(),
             origin: &m.path,

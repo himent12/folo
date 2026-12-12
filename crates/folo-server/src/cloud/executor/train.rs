@@ -19,6 +19,7 @@ impl Exec {
             (None, false, false, false);
         let (mut wait, mut unreachable, mut gone) = (t.poll, None::<Instant>, None::<Instant>);
         let (mut answered, mut cost_at) = (false, Instant::now());
+        let mut balance_at = Instant::now();
         let end = loop {
             self.reap_copy();
             if self.core.halt.is_on() {
@@ -28,6 +29,14 @@ impl Exec {
                 return Err(self.lost_by_hand());
             }
             let stopping = self.is_stopping();
+            if !self.private.swarm_instances.is_empty()
+                && !stopping
+                && !self.past_deadline()
+                && balance_at.elapsed() >= COST_EVERY
+            {
+                self.check_balance()?;
+                balance_at = Instant::now();
+            }
             if stop_requested_at.is_none() && (stopping || self.past_deadline()) {
                 time_up = !stopping;
                 if time_up {
@@ -126,7 +135,12 @@ impl Exec {
             }
             self.wait(wait)?;
         };
-        self.collect(client, &run_id, end, time_up)
+        let outcome = self.collect(client, &run_id, end, time_up)?;
+        if outcome.status == folo_api::RunStatus::Failed && self.follower_lost() {
+            let msg = "a Colab swarm worker disappeared";
+            return Err(self.preempt_or_lost(stop_requested_at.is_none(), msg.into(), msg.into()));
+        }
+        Ok(outcome)
     }
 
     pub(super) fn instance_state(&self) -> Option<InstanceState> {
@@ -135,14 +149,15 @@ impl Exec {
     }
 
     pub(super) fn instance_ended(&self) -> bool {
-        let Some(id) = &self.private.instance_id else { return false };
-        self.core.ledger.get(id).is_ok_and(|i| {
-            matches!(
-                i.status,
-                CloudInstanceStatus::Terminating
-                    | CloudInstanceStatus::Terminated
-                    | CloudInstanceStatus::Lost
-            )
+        self.private.instance_id.iter().chain(&self.private.swarm_instances).any(|id| {
+            self.core.ledger.get(id).is_ok_and(|i| {
+                matches!(
+                    i.status,
+                    CloudInstanceStatus::Terminating
+                        | CloudInstanceStatus::Terminated
+                        | CloudInstanceStatus::Lost
+                )
+            })
         })
     }
 

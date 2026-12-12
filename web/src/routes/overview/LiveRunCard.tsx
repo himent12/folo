@@ -271,7 +271,7 @@ export default function LiveRunCard(props: LiveRunCardProps) {
             <Ident value={r().config.arch} />
             <span class="num">{r().config.imgsz} px</span>
             <span class="num">batch {r().config.batch}</span>
-            {r().cloud ? <span>{cloudGpu({ device: r().device, cloud: r().cloud! })}</span> : r().device ? <span>{deviceName(r().device)}</span> : null}
+            {r().cloud ? <span>{cloudGpu({ device: r().device, config: r().config, cloud: r().cloud! })}</span> : r().device ? <span>{deviceName(r().device)}</span> : null}
           </Meta>
         </span>
         <span class="cta"><Button size="md" iconRight={ArrowRight} href={href(`/runs/${r().id}`)}>Open run</Button></span>

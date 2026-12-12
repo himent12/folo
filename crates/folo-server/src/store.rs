@@ -833,6 +833,12 @@ pub trait Store: Send + Sync + 'static {
         Err(not_uploads())
     }
 
+    /// An ephemeral, token-protected Colab runtime. Ordinary servers have no worker exchange.
+    #[doc(hidden)]
+    fn swarm_worker(&self) -> Option<&crate::SwarmWorker> {
+        None
+    }
+
     /// The cloud providers this server knows (`GET /api/cloud/providers`). Stores without cloud compute answer `501
     /// not_implemented` (the default, also for the other cloud methods).
     fn cloud_providers(&self) -> Result<Vec<CloudProvider>> {

@@ -167,6 +167,10 @@ impl Runs {
         }
         let wanted: TrainConfig =
             serde_json::from_value(merged).map_err(|err| invalid_body(err.to_string()))?;
+        let width = |c: &TrainConfig| c.compute.as_ref().map_or(1, |c| c.swarm_size);
+        if width(&stored) != width(&wanted) {
+            extra_differ.push("compute.swarm_size");
+        }
         let (a, b) = (serde_json::to_value(&stored).unwrap(), serde_json::to_value(&wanted).unwrap());
         let mut differ: Vec<&str> = a
             .as_object()

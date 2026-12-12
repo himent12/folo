@@ -78,6 +78,9 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
   resume (bounded re-provision and checkpoint recovery on unexpected worker preemption).
   Next: providers that expose a raw port (Vast.ai, Lambda)
 
+- [x] [Colab GPU swarms](CLOUD.md#train-one-detector-on-a-colab-gpu-swarm) train a detector across paid
+  runtimes using sharded local SGD, a shared checkpoint and group recovery in the CLI, MCP, Studio and Desktop.
+
 - [x] world models: action-conditioned pixel-space Rectified Flow world models (`FlowWorldModel`, `folo-world-n/s/m` +
   `tiny`) built from scratch across the entire FOLO stack (#933–#945): `folo-core`/`folo-gpu` primitives (`GELU`,
   `group_norm`, `pixel_shuffle/unshuffle`, `checkpoint`, `with_autocast`, Philox PRNG, `ForwardPlans::run_many`; #936),

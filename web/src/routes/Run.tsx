@@ -293,7 +293,7 @@ export default function Run() {
   const cloudPanel = () => <CloudPanel cloud={cloud.get()!} provider={provider.get()} run={R()} provisions={provisions.get()} recovery={spotRecovery.get()} preemption={R().cloud_preemption} />;
   const waiting = () => (
     <>
-      {handover.get() ? phaseWhat(handover.get()!, provider.get()) : starting.get() ? 'Preparing data and building the model…' : place.get() !== null && place.get()! > 1 ? (
+      {handover.get() ? phaseWhat(handover.get()!, provider.get(), R().config.compute?.swarm_size) : starting.get() ? 'Preparing data and building the model…' : place.get() !== null && place.get()! > 1 ? (
         <>
           {wait.get()?.known ? <>Starts in {timeRange(wait.get()!.lo, wait.get()!.hi)}, after{' '}</> : wait.get() && wait.get()!.lo >= 60 ? <>Starts in more than {eta(wait.get()!.lo)}, after{' '}</> : 'Starts after '}
           {ahead.get() ? <><a class="link" href={href(`/runs/${ahead.get()!.id}`)}>{ahead.get()!.name}</a>{' '}({settledEta(ahead.get()!) !== null ? `${eta(settledEta(ahead.get()!)!)} left` : 'time left not known yet'}) and{' '}</> : null}
@@ -345,7 +345,7 @@ export default function Run() {
                   {config.get()!.amp ? <span class="cfg">Mixed precision</span> : null}
                   {config.get()!.head === 'o2o' ? <span class="cfg">{HEAD_LABEL.o2o}</span> : null}
                   {cloud.get() ? (
-                    <span class="truncate dev cloud" title={`${provider.get()} · ${cloudGpu({ device: R().device, cloud: cloud.get()! })}`}>{provider.get()} · {cloudGpu({ device: R().device, cloud: cloud.get()! })}</span>
+                    <span class="truncate dev cloud" title={`${provider.get()} · ${cloudGpu({ device: R().device, config: R().config, cloud: cloud.get()! })}`}>{provider.get()} · {cloudGpu({ device: R().device, config: R().config, cloud: cloud.get()! })}</span>
                   ) : <span class="truncate dev" title={R().device}>{deviceName(R().device)}</span>}
                   <span class="faint when">{when()}</span>
                 </Meta>
@@ -371,7 +371,7 @@ export default function Run() {
               <Outcome
                 run={R()} elapsed={elapsed.get()} resuming={resuming.get()} onresume={resume}
                 waiting={queuedOnly.get() ? waiting : undefined}
-                waitingTitle={handover.get() ? phaseTitle(handover.get()!, provider.get()) : starting.get() ? 'Starting' : place.get() !== null ? queuePlace(place.get()!) : undefined}
+                waitingTitle={handover.get() ? phaseTitle(handover.get()!, provider.get(), R().config.compute?.swarm_size) : starting.get() ? 'Starting' : place.get() !== null ? queuePlace(place.get()!) : undefined}
                 waitingIcon={handover.get() && beforeTraining(handover.get()!.phase) ? CloudUpload : undefined}
                 waitingActions={canStart.get() ? startNext : undefined}
                 warnings={warnings.get()} datasetName={datasetName.get()} datasetRemoved={presence(config.get()?.dataset_id) === 'removed'}

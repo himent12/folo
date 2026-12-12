@@ -10,6 +10,14 @@ use crate::{Dataset, DatasetFormat, Model, WorldDataset};
 
 /// [`SystemResponse::features`](crate::SystemResponse::features): `/api/cloud` exists, `TrainConfig.compute` is honoured, runs carry `cloud` and streams send `cloud` events.
 pub const FEATURE_CLOUD: &str = "cloud";
+/// A controller can run one detector on several paid Colab runtimes.
+pub const FEATURE_COLAB_SWARM: &str = "colab_swarm";
+/// Maximum simultaneous runtimes in one Colab training run. Google may allow fewer.
+pub const MAX_SWARM_SIZE: u32 = 8;
+
+fn single_worker(n: &u32) -> bool {
+    *n == 1
+}
 /// [`SystemResponse::features`](crate::SystemResponse::features): `/api/uploads` exists.
 pub const FEATURE_UPLOADS: &str = "uploads";
 /// [`SystemResponse::features`](crate::SystemResponse::features): `/metrics` takes `after_step` / `after_epoch`, `/logs` takes `after` and answers `total`, and `/weights` answers `Range` requests.
@@ -165,7 +173,7 @@ api_structs! {
         pub gpu: String => "GPU name, e.g. `RTX 4090`.",
         #[serde(default = "crate::default_one_u32")] pub gpu_count: u32 => "GPUs of the instance (a run trains on one).",
         #[serde(default)] pub vram_bytes: u64 => "Memory of one GPU in bytes (0 when unknown).",
-        #[serde(default)] pub price_per_hour: Option<f64> => "US dollars per hour; `null` for compute that is not billed (your own machine).",
+        #[serde(default)] pub price_per_hour: Option<f64> => "US dollars per hour. Absent for Colab compute units and for your own machine.",
         #[serde(default)] pub region: Option<String> => "Region or data centre, when the provider names one.",
         #[serde(default)] pub detail: Option<String> => "A qualifier of the offer, e.g. `Secure Cloud` or `Community Cloud`.",
         #[serde(default)] pub availability: CloudAvailability => "How likely it is to start now.",
@@ -194,6 +202,9 @@ api_structs! {
         #[serde(default = "default_max_hours")] pub max_hours: f32 => "The run is stopped and its instance terminated after this many hours at the latest (0.25 to 720).",
         #[serde(default, skip_serializing_if = "Option::is_none")] pub disk_gb: Option<u32> =>
             "Disk of the instance in GB; `null` sizes it for the dataset (twice its size plus 20 GB).",
+        #[serde(default = "crate::default_one_u32", skip_serializing_if = "single_worker")]
+        #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 8)))]
+        pub swarm_size: u32 => "Colab GPU runtimes training one detector (1 to 8, default 1). More than one requires a paid account with a positive compute-unit balance. Each runtime consumes units.",
     }
     /// Bytes moved of a transfer ([`RunCloud::progress`]).
     [Copy, Default, Eq]
@@ -280,6 +291,12 @@ mod tests {
     fn compute_defaults_and_phase_spellings() {
         let c: Compute = serde_json::from_str(r#"{"connection_id":"cc_1","offer_id":"o"}"#).unwrap();
         assert_eq!((c.max_hours, c.disk_gb), (DEFAULT_MAX_HOURS, None));
+        assert_eq!(c.swarm_size, 1);
+        assert!(!serde_json::to_string(&c).unwrap().contains("swarm_size"));
+        let multi = Compute { swarm_size: 3, ..c.clone() };
+        let value = serde_json::to_value(&multi).unwrap();
+        assert_eq!(value["swarm_size"], 3);
+        assert_eq!(serde_json::from_value::<Compute>(value).unwrap(), multi);
         assert!(!serde_json::to_string(&c).unwrap().contains("disk_gb"));
         for p in CloudPhase::ALL {
             assert_eq!(serde_json::to_value(p).unwrap(), p.as_str());

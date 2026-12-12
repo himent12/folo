@@ -189,6 +189,7 @@ impl Backend for MockBackend {
             FEATURE_THRESHOLD_CALIBRATION,
             crate::arch::FEATURE_FOLO2_ARCH,
             folo_api::FEATURE_CLOUD,
+            folo_api::FEATURE_COLAB_SWARM,
             folo_api::FEATURE_WORLD_MODELS,
         ]
         .into_iter()

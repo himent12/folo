@@ -17,7 +17,7 @@ export const DEFAULT_AUGMENT: Augment = { mosaic: 1, mixup: 0, hsv: [0.015, 0.7,
 const ARCHS: readonly string[] = ALL_ARCHES;
 const OPTIMIZERS: readonly string[] = ['auto', 'sgd', 'adamw', 'musgd'] satisfies Optimizer[];
 
-export interface CloudDraft { target: string; offerId: string | null; offerChosen: boolean; hours: number | null; hoursEdited: boolean; preemptRetries?: number | null; }
+export interface CloudDraft { target: string; offerId: string | null; offerChosen: boolean; hours: number | null; hoursEdited: boolean; preemptRetries?: number | null; swarmSize?: number | null; }
 export interface Draft {
   server: string; query: string; datasetId: string; arch: Arch; epochs: number | null; batch: string; imgsz: string;
   imgszChosen: boolean; device: string; optimizer: Optimizer; amp: boolean; e2e: boolean; lr0: number | null;
@@ -27,13 +27,13 @@ export interface Draft {
 export interface DraftPersistenceOptions { build: () => Draft; ready: () => boolean; delayMs?: number; store?: () => Storage; }
 export interface DeviceError { device: string; gone: boolean; detail: string; }
 export type AmpBlock = { why: string; shell?: string; command?: string; raw?: string };
-export type Jump = 'name' | 'data' | 'model' | 'epochs' | 'batch' | 'imgsz' | 'device' | 'amp' | 'weights' | 'opt' | 'lr0' | 'seed' | 'head' | 'close' | 'runon' | 'offer' | 'hours' | 'preempt';
-export type FormErrors = Record<'name' | 'epochs' | 'lr0' | 'seed' | 'close' | 'dataset' | 'weights' | 'device' | 'amp' | 'runon' | 'offer' | 'hours' | 'preempt', string | null>;
+export type Jump = 'name' | 'data' | 'model' | 'epochs' | 'batch' | 'imgsz' | 'device' | 'amp' | 'weights' | 'opt' | 'lr0' | 'seed' | 'head' | 'close' | 'runon' | 'offer' | 'hours' | 'preempt' | 'swarm';
+export type FormErrors = Record<'name' | 'epochs' | 'lr0' | 'seed' | 'close' | 'dataset' | 'weights' | 'device' | 'amp' | 'runon' | 'offer' | 'hours' | 'preempt' | 'swarm', string | null>;
 export interface FormErrorInput {
   name: string; epochs: number; lr0: number; seed: string; augment: Augment; dataset: ListedDataset | undefined;
   gone: string | null; weights: string; picked: Model | undefined; arch: Arch; deviceErr: DeviceError | null;
   onCloud: boolean; device: string; ampErr: { device: string; message: string } | null; ampOn: boolean;
-  cloudOn: boolean; cloudErrors: Record<CloudField, string | null>; spotResumeOn?: boolean;
+  cloudOn: boolean; cloudErrors: Record<CloudField, string | null>; swarmSize?: number; spotResumeOn?: boolean;
 }
 
 type Fields = Record<string, unknown>;
@@ -51,7 +51,7 @@ function isAugment(a: unknown): a is Augment {
 }
 
 const isCloud = (c: unknown): c is CloudDraft =>
-  isObject(c) && typeof c.target === 'string' && (c.offerId === null || typeof c.offerId === 'string') && typed(c.hours) && hasType(c, ['offerChosen', 'hoursEdited'], 'boolean') && (c.preemptRetries === undefined || typed(c.preemptRetries));
+  isObject(c) && typeof c.target === 'string' && (c.offerId === null || typeof c.offerId === 'string') && typed(c.hours) && hasType(c, ['offerChosen', 'hoursEdited'], 'boolean') && (c.swarmSize === undefined || typed(c.swarmSize)) && (c.preemptRetries === undefined || typed(c.preemptRetries));
 
 /** Validates every field of a stored draft so malformed or stale drafts are dropped whole. */
 export const isDraft = (d: unknown): d is Draft =>
@@ -243,11 +243,11 @@ export function datasetError(dataset: ListedDataset | undefined, gone: string | 
 
 export const FIELD: Record<keyof FormErrors, string> = {
   name: 'Run name', epochs: 'Epochs', lr0: 'Learning rate', seed: 'Seed', close: 'Close mosaic', dataset: 'Dataset',
-  weights: 'Start from', device: 'Device', amp: 'Mixed precision', runon: 'Run on', offer: 'GPU', hours: 'Stop after', preempt: 'Spot auto-resume',
+  weights: 'Start from', device: 'Device', amp: 'Mixed precision', runon: 'Run on', offer: 'GPU', swarm: 'GPU swarm', hours: 'Stop after', preempt: 'Spot auto-resume',
 };
 export const JUMP: Record<keyof FormErrors, Jump> = {
   name: 'name', epochs: 'epochs', lr0: 'lr0', seed: 'seed', close: 'close', dataset: 'data',
-  weights: 'weights', device: 'device', amp: 'amp', runon: 'runon', offer: 'offer', hours: 'hours', preempt: 'preempt',
+  weights: 'weights', device: 'device', amp: 'amp', runon: 'runon', offer: 'offer', swarm: 'swarm', hours: 'hours', preempt: 'preempt',
 };
 
 /** Accepts only finite integers within `[lo, hi]`. */
@@ -268,6 +268,7 @@ export function formErrors(i: FormErrorInput): FormErrors {
     amp: i.ampErr && i.ampOn && !i.onCloud ? 'Not available on this server now.' : null,
     runon: i.onCloud && isFolo2Arch(i.arch) ? 'FOLO v2 trains locally only: pick This machine or switch to FOLO v1.' : i.cloudOn ? i.cloudErrors.runon : null,
     offer: i.onCloud ? i.cloudErrors.offer : null,
+    swarm: i.onCloud ? i.cloudErrors.swarm ?? ((i.swarmSize ?? 1) > 1 && i.dataset && i.dataset.splits.train < i.swarmSize! ? 'Choose at most one GPU per training image.' : null) : null,
     hours: i.onCloud ? i.cloudErrors.hours : null,
     preempt: i.onCloud && i.spotResumeOn ? i.cloudErrors.preempt : null,
   };

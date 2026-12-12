@@ -217,7 +217,7 @@ export default function Cloud() {
 
   const status = (i: () => CloudInstance) => <span class="st" data-status={i().status}><span class="dot" aria-hidden="true"></span>{INSTANCE_LABEL[i().status]}</span>;
   const gpu = (i: () => CloudInstance) => <span class="gpu"><Meta><For each={offerParts(i().offer, prefs.units)} key={(p) => p}>{(p) => <span>{p()}</span>}</For></Meta></span>;
-  const cost = (i: CloudInstance) => (i.cost_usd === null ? 'not billed' : usd(i.cost_usd));
+  const cost = (i: CloudInstance) => (i.provider === 'colab' ? 'Compute units' : i.cost_usd === null ? 'not billed' : usd(i.cost_usd));
   const stopsBy = (i: CloudInstance) => isAlive(i.status) && i.status !== 'terminating' && !!i.deadline;
   const terminateBtn = (i: () => CloudInstance) => <Button size="sm" variant="danger" icon={Power} disabled={reconnecting.get()} onclick={() => askTerminate(i())}>Terminate</Button>;
   const stateErr = (error: unknown, title: string, retry: () => void) => <div class="state"><ErrorState error={error} title={title} retry={retry} compact /></div>;

@@ -633,6 +633,11 @@ pub fn validate_world_train_config(c: &WorldTrainConfig) -> Result<()> {
     }
     if let Some(ref compute) = c.compute {
         crate::cloud::check_limits(compute)?;
+        if compute.swarm_size > 1 {
+            return Err(err_invalid_config(
+                "compute.swarm_size above 1 is only supported for detector training",
+            ));
+        }
         if !matches!(c.device.trim().to_ascii_lowercase().as_str(), "" | "auto") {
             return Err(err_invalid_config(format!(
                 "device is `{}`, but a cloud world run trains on the device its worker picks",

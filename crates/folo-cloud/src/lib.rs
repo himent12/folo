@@ -374,6 +374,18 @@ pub trait Provider: Send + Sync {
     fn launch(&self, _values: &Values, _spec: &LaunchSpec) -> Result<String> {
         Err(self.does_not_provision())
     }
+    /// Whether this connection can provision a group of dedicated Colab workers.
+    fn supports_swarm(&self) -> bool {
+        false
+    }
+    /// Checks the account's paid compute units before starting or continuing a Colab swarm.
+    fn check_swarm_balance(&self, _values: &Values) -> Result<()> {
+        Err(Error::new(ErrorKind::Invalid, "swarm training requires Google Colab"))
+    }
+    /// Launches a dedicated Colab worker with the single-job model exchange enabled.
+    fn launch_swarm_worker(&self, _values: &Values, _spec: &LaunchSpec) -> Result<String> {
+        Err(Error::new(ErrorKind::Invalid, "swarm training requires Google Colab"))
+    }
     /// Where the instance `provider_ref` is.
     fn state(&self, _values: &Values, _provider_ref: &str) -> Result<InstanceState> {
         Err(self.does_not_provision())

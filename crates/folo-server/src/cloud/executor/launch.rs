@@ -18,7 +18,10 @@ use super::{Endpoint, Exec, GONE_POLLS, GoneSince, Halt, Release, STATE_POLLS, d
 impl Exec {
     pub(super) fn start(&mut self, release: &mut Release) -> std::result::Result<Outcome, Halt> {
         let ds = self.open_dataset()?;
-        let endpoint = self.provision(&ds, release)?;
+        if self.swarm_size() > 1 {
+            return self.start_swarm(release, ds);
+        }
+        let endpoint = self.provision(&ds, Some(release))?;
         let client = self.boot(endpoint)?;
         let synced = self.sync(&client, &ds)?;
         drop(ds);
@@ -80,10 +83,10 @@ impl Exec {
         Ok(ds)
     }
 
-    fn provision(
+    pub(super) fn provision(
         &mut self,
         ds: &LoadedDataset,
-        release: &mut Release,
+        mut release: Option<&mut Release>,
     ) -> std::result::Result<Endpoint, Halt> {
         let values = self.c.connection.values();
         if let Some(e) = self.c.provider.fixed_endpoint(&values) {
@@ -115,11 +118,13 @@ impl Exec {
             self.core.ledger.remove(&record.id);
             return Err(api_err(e));
         }
-        release.arm(&record.id);
+        if let Some(owner) = release.as_mut() {
+            owner.arm(&record.id);
+            self.entry.update_cloud(|c| c.instance_id = Some(record.id.clone()));
+        }
         self.private.recovering_preemption = false;
         (self.private.instance_id, self.private.token) = (Some(record.id.clone()), Some(token.clone()));
         self.save();
-        self.entry.update_cloud(|c| c.instance_id = Some(record.id.clone()));
         let spec = LaunchSpec {
             name: record.name.clone(),
             offer_id: offer.id.clone(),
@@ -128,7 +133,12 @@ impl Exec {
             lifetime_s: remaining.as_secs().max(1),
             worker_base_url: folo_cloud::worker_base_url(&values, env!("CARGO_PKG_VERSION")),
         };
-        let provider_ref = match self.c.provider.launch(&values, &spec) {
+        let launch = if compute.swarm_size > 1 {
+            self.c.provider.launch_swarm_worker(&values, &spec)
+        } else {
+            self.c.provider.launch(&values, &spec)
+        };
+        let provider_ref = match launch {
             Ok(r) => r,
             Err(e) if e.kind == ErrorKind::Unavailable => match self.c.provider.find(&values, &spec.name) {
                 Ok(refs) if !refs.is_empty() => {
@@ -144,8 +154,10 @@ impl Exec {
             },
             Err(e) => {
                 self.core.ledger.remove(&record.id);
-                release.disarm();
-                self.entry.update_cloud(|c| c.instance_id = None);
+                if let Some(owner) = release {
+                    owner.disarm();
+                    self.entry.update_cloud(|c| c.instance_id = None);
+                }
                 return Err(failed(e.code(), e.message));
             }
         };
@@ -192,10 +204,16 @@ impl Exec {
         }
     }
 
-    fn boot(&mut self, endpoint: Endpoint) -> std::result::Result<Client, Halt> {
+    pub(super) fn boot(&mut self, endpoint: Endpoint) -> std::result::Result<Client, Halt> {
         let provisioned = matches!(endpoint, Endpoint::Instance(_));
-        let timeout =
-            if provisioned { self.core.tuning.boot_timeout } else { self.core.tuning.remote_boot_timeout };
+        let timeout = if !provisioned {
+            self.core.tuning.remote_boot_timeout
+        } else if self.swarm_size() > 1 {
+            // A checkout with no published worker may need a cold source build.
+            self.core.tuning.boot_timeout * 4
+        } else {
+            self.core.tuning.boot_timeout
+        };
         let boot_failed = |m: String| failed("cloud_boot_failed", m);
         let minutes = |d: Duration| {
             if d.as_secs() >= 120 {
@@ -265,6 +283,11 @@ impl Exec {
             }
             self.wait(self.core.tuning.poll)?;
         };
+        if self.swarm_size() > 1 && !system.features.iter().any(|f| f == crate::swarm::PROTOCOL) {
+            return Err(boot_failed(
+                "the Colab worker lacks the required swarm protocol. Install a matching FOLO build".into(),
+            ));
+        }
         let cfg = &self.entry.run().config;
         let has_sched_overrides = cfg.cos_lr.is_some()
             || cfg.patience.is_some()

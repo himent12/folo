@@ -116,7 +116,7 @@ const ESTIMATE_EXTRA_FIELDS: &[&str] = &["auto_batch", "auto_batch_target"];
 const RUN_CONTROL_FIELDS: &[&str] =
     &["checkpoint", "resume_run_id", "auto_batch", "auto_batch_target", "max_preempt_retries"];
 const AUGMENT_FIELDS: &[&str] = &["mosaic", "mixup", "hsv", "fliplr", "scale", "translate", "close_mosaic"];
-const COMPUTE_FIELDS: &[&str] = &["connection_id", "offer_id", "max_hours", "disk_gb"];
+const COMPUTE_FIELDS: &[&str] = &["connection_id", "offer_id", "max_hours", "disk_gb", "swarm_size"];
 
 fn check_known_keys(prefix: &str, obj: &Map<String, Value>, allowed: &[&str], extra: &[&str]) -> Result<()> {
     for key in obj.keys() {
@@ -415,6 +415,7 @@ mod tests {
             offer_id: "off_1".into(),
             max_hours: 1.0,
             disk_gb: Some(50),
+            swarm_size: 2, // One is omitted from the wire format for older servers.
         });
         cfg.cos_lr = Some(true);
         cfg.patience = Some(50);

@@ -96,7 +96,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   (`path` on `GET /api/label/jobs/{id}/images`; older servers ignore it), `uploads` (`/api/uploads`),
   `run_cursors` (`after_step` / `after_epoch` on `/metrics`, `after` and `total` on `/logs`, `Range` on `/weights`),
   `run_checkpoint` (`checkpoint` on `POST /api/runs`; these three are what a cloud worker needs, docs/CLOUD.md),
-  `cloud` (`/api/cloud`, `TrainConfig.compute`, `Run.cloud` and `cloud` events), `vision_bench` (the `/api/bench` endpoints, Vision benchmarks below), `bench_upload_safe` (client-chosen `?entry_id=` on `POST /api/bench/benchmarks/{id}/entries` and atomic conditional `?only_if_open=true[&delete=true]` on `POST .../stop`), `bench_generated_source` (`source: { "kind": "generated", ... }` on `POST /api/bench/benchmarks`), `train_auto_batch` (`batch: "auto"`, `auto_batch`, and `auto_batch_target` on `POST /api/runs`), `predict_options` (optional `tile` / `tta` fields on `POST /api/predict`), `val_diagnostics` (optional `diagnostics` / `worst` / `diag_*` fields on `POST /api/val`), `export_dynamic_axes` (optional independent `dynamic_batch` / `dynamic_hw` fields on `POST /api/models/{id}/export`), `folo2_arch` (`folo2-n..folo2-x` architectures on `POST /api/runs` and `POST /api/runs/estimate`), `threshold_calibration` (calibrated `thresholds` on `POST /api/val` and optional `per_class_conf` / `conf_inclusive` fields on `POST /api/predict`), `train_schedule_overrides` (optional `cos_lr`, `patience`, `lrf`, and `warmup_epochs` fields on `POST /api/runs`), `world_models` (the `/api/world` endpoints, World models below), and `world_wasm` (Studio includes the in-browser world model runtime). `folo mcp --server` refuses the
+  `cloud` (`/api/cloud`, `TrainConfig.compute`, `Run.cloud` and `cloud` events), `colab_swarm` (paid Colab detector groups via `compute.swarm_size`), `vision_bench` (the `/api/bench` endpoints, Vision benchmarks below), `bench_upload_safe` (client-chosen `?entry_id=` on `POST /api/bench/benchmarks/{id}/entries` and atomic conditional `?only_if_open=true[&delete=true]` on `POST .../stop`), `bench_generated_source` (`source: { "kind": "generated", ... }` on `POST /api/bench/benchmarks`), `train_auto_batch` (`batch: "auto"`, `auto_batch`, and `auto_batch_target` on `POST /api/runs`), `predict_options` (optional `tile` / `tta` fields on `POST /api/predict`), `val_diagnostics` (optional `diagnostics` / `worst` / `diag_*` fields on `POST /api/val`), `export_dynamic_axes` (optional independent `dynamic_batch` / `dynamic_hw` fields on `POST /api/models/{id}/export`), `folo2_arch` (`folo2-n..folo2-x` architectures on `POST /api/runs` and `POST /api/runs/estimate`), `threshold_calibration` (calibrated `thresholds` on `POST /api/val` and optional `per_class_conf` / `conf_inclusive` fields on `POST /api/predict`), `train_schedule_overrides` (optional `cos_lr`, `patience`, `lrf`, and `warmup_epochs` fields on `POST /api/runs`), `world_models` (the `/api/world` endpoints, World models below), and `world_wasm` (Studio includes the in-browser world model runtime). `folo mcp --server` refuses the
   export switches without `export_onnx_switches` (and split dynamic axes without `export_dynamic_axes`, validation diagnostics without `val_diagnostics`, `tile`/`tta` without `predict_options`, calibrated thresholds without `threshold_calibration`, auto-batch training without `train_auto_batch`, `folo2-*` architectures without `folo2_arch`, and generated benchmarks without `bench_generated_source`).) In real mode `gpus` comes from folo-gpu
   (wgpu): every physical adapter once, through its preferred backend (software adapters are left out), best first,
   so ordinal 0 is the adapter `gpu:0` and `device: auto` use. `memory_bytes` is the adapter's largest device-local
@@ -481,7 +481,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   `400 invalid_body` (together with `resume_run_id` or `weights`). This is how a cloud control plane resumes a run on
   a fresh worker: it uploads the checkpoint (`/api/uploads`) and names it here.
   **Cloud runs** (feature `cloud`, docs/CLOUD.md): with `"compute": { "connection_id", "offer_id", "max_hours"? ,
-  "disk_gb"? }` the run trains on that cloud connection instead of this machine. It is checked like any run plus:
+  "disk_gb"?, "swarm_size"? }` the run trains on that cloud connection instead of this machine. It is checked like any run plus:
   `connection_not_found`, `offer_not_found`, `400 invalid_config` (`max_hours` outside `0.25..=720`, `disk_gb`
   outside `10..=4096`), `422 cloud_auth_failed` / `502 cloud_unavailable` (the offer could not be read). `device`
   must be `auto` (the worker picks its GPU; anything else is `400 invalid_config`), and `amp` is checked on the
@@ -492,6 +492,15 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   training queue, without `cloud`; what its instances cost stays in its log). A cloud run another FOLO process on the data dir follows (it
   holds the run's `cloud.lock`) is shown as that process last persisted it, and stopping it here is `409
   run_active`.
+  With feature `colab_swarm`, `compute.swarm_size` accepts integers 1 through 8 and defaults to 1.
+  Values above 1 require a Google Colab detector run, a fixed per-GPU batch, at least one training image per GPU,
+  paid units and sufficient account capacity. For example, submit
+  `{"dataset_id":"ds_example","batch":16,"compute":{"connection_id":"cc_example","offer_id":"L4","swarm_size":2,"max_hours":2}}`.
+  All instances share the run ID and deadline. `Run.cloud.instance_id` names the leader. Filter
+  `GET /api/cloud/instances` by `run_id` on the client to find the others. Run creation and estimation reject
+  invalid targets with `400 invalid_config`. Provider refusals after creation surface on the run. A continuation
+  keeps the saved width, so `compute: null` is only possible at width 1. Estimates use a single GPU as a reference.
+  See [Colab GPU swarms](CLOUD.md#train-one-detector-on-a-colab-gpu-swarm).
 - `GET /api/runs/{id}` → `Run`
 - `POST /api/runs/{id}/stop` → `Run` (status `stopping` → `stopped`; the last finished epoch's checkpoint is kept,
   none before the first epoch ends). `409 run_not_active` when the run already finished. A queued run stops at once
@@ -1630,7 +1639,7 @@ mostly shown) for the others.
 // CloudOffer
 { "id": "NVIDIA GeForce RTX 4090@secure",   // opaque, unique within the connection
   "gpu": "RTX 4090", "gpu_count": 1, "vram_bytes": 25769803776,
-  "price_per_hour": 0.69 | null,            // US dollars; null for compute that is not billed (your own machine)
+  "price_per_hour": 0.69 | null,            // USD per hour, null for Colab compute units or your own machine
   "region": null | "EU-RO-1", "detail": null | "Secure Cloud",
   "availability": "high|medium|low|none|unknown" }   // none: launching would be refused right now
 // CloudInstance

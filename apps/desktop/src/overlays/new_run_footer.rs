@@ -96,6 +96,7 @@ impl FoloApp {
         use crate::cloud::ComputeField;
         let t = theme(cx);
         let Some(f) = self.new_run.as_ref() else { return div().into_any_element() };
+        let width = self.colab_swarm_size();
         let (offer_id, hours, hours_input, hours_bad, compute_error) =
             (f.offer.clone(), f.max_hours, f.hours_input.clone(), f.hours_invalid, f.compute_error.clone());
         let error_on =
@@ -136,6 +137,7 @@ impl FoloApp {
             Rc::new(move |this, i, _, cx| {
                 if let Some(f) = this.new_run.as_mut() {
                     f.run_on = i.checked_sub(1).and_then(|i| ids.get(i).cloned());
+                    f.swarm_size = 1;
                     (f.offer, f.want_offer, f.compute_error) = (None, None, None);
                 }
                 this.sync_compute(cx);
@@ -144,6 +146,7 @@ impl FoloApp {
         let provisions = cloud.is_some_and(|c| self.cloud_provisions(c));
         let run_on_help: SharedString = match cloud {
             None => "Trains here on the device selected below".into(),
+            Some(c) if c.provider == "colab" => "Each runtime uses Colab compute units".into(),
             Some(c) if provisions => {
                 format!("A GPU rented from {} for this run, by the hour", self.provider_name(&c.provider))
                     .into()
@@ -198,7 +201,11 @@ impl FoloApp {
                 let opts = shown
                     .iter()
                     .map(|o| {
-                        let price = fmt_price(o.price_per_hour);
+                        let price = if conn.provider == "colab" {
+                            "Colab compute units".into()
+                        } else {
+                            fmt_price(o.price_per_hour)
+                        };
                         let detail = match o.availability {
                             crate::api::CloudAvailability::None => format!("none available now · {price}"),
                             crate::api::CloudAvailability::Low => format!("low stock · {price}"),
@@ -264,6 +271,9 @@ impl FoloApp {
         };
         let gpu_help = match (error_on(ComputeField::Gpu), &offer) {
             (Some(e), _) => danger_wrap(&t, e),
+            (None, Some(_)) if conn.provider == "colab" => {
+                help_wrap(&t, "Subject to Colab capacity and account limits")
+            }
             (None, Some(o)) if o.price_per_hour.is_none() => help_wrap(&t, "Not billed: a machine of yours"),
             (None, Some(o)) if o.availability == crate::api::CloudAvailability::Low => {
                 help_wrap(&t, "Low stock: the provider may refuse to start it")
@@ -287,6 +297,7 @@ impl FoloApp {
             .flex_none();
         let price = offer.as_ref().and_then(|o| o.price_per_hour);
         let limit: SharedString = match (provisions, price) {
+            _ if width > 1 => format!("One wall-clock limit for all {width} runtimes, including setup.").into(),
             (true, Some(p)) => format!(
                 "At this limit, FOLO requests shutdown and release (estimated cost {}). Billing can continue until release is confirmed.",
                 fmt_cost(p * hours as f64)
@@ -304,8 +315,35 @@ impl FoloApp {
                 None if hours_bad => danger_wrap(&t, "Enter hours from 0.25 to 720").flex_1().min_w_0(),
                 None => help_wrap(&t, limit).flex_1().min_w_0(),
             });
+        let swarm = self.colab_swarm_available().then(|| {
+            let label = |n| if n == 1 { "1 GPU".to_owned() } else { format!("{n} GPUs") };
+            let choices = (1..=folo_api::MAX_SWARM_SIZE).map(|n| (label(n).into(), None)).collect();
+            let pick = self.select(
+                "nr-swarm",
+                label(width).into(),
+                choices,
+                width.saturating_sub(1) as usize,
+                window,
+                cx,
+                Rc::new(|this, i, _, _| {
+                    if let Some(f) = this.new_run.as_mut() {
+                        f.swarm_size = i as u32 + 1;
+                    }
+                }),
+            );
+            let help = if width == 1 {
+                "Multiple GPUs train one model and require a positive paid compute-unit balance."
+            } else {
+                "Each GPU trains a different shard at the batch size above. Each runtime uses paid units."
+            };
+            hstack(12.)
+                .child(field_label(&t, "GPU swarm").flex_none())
+                .child(div().w(px(120.)).flex_none().child(pick))
+                .child(help_wrap(&t, help).flex_1().min_w_0())
+        });
         vstack(if window.viewport_size().height < px(760.) { 8. } else { 12. })
             .child(two_col(left, right))
+            .children(swarm)
             .child(stop_after)
             .into_any_element()
     }
@@ -365,6 +403,8 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let f = self.new_run.as_ref().unwrap();
+        let width = self.colab_swarm_size();
+        let colab = cloud.as_ref().is_some_and(|c| c.provider == "colab");
         let (model_arch, epochs, batch, imgsz, device, amp, submitting) = (
             f.model_arch(),
             f.epochs,
@@ -478,6 +518,11 @@ impl FoloApp {
                     None,
                 )
             }
+            _ if width > 1 => (
+                format!("{width} paid Colab GPUs").into(),
+                "Time depends on setup, averaging and the slowest GPU".into(),
+                None,
+            ),
             Est::Server(e, updating) => {
                 let (point, range) = estimate_text(e.est_total_s, e.est_total_s_low, e.est_total_s_high);
                 let headline = match vram {
@@ -578,7 +623,13 @@ impl FoloApp {
         };
         let start = self.action_button(
             "nr-start",
-            if submitting { going } else { go },
+            if submitting {
+                going.to_owned()
+            } else if width > 1 {
+                format!("Start on {width} GPUs")
+            } else {
+                go.to_owned()
+            },
             Btn::Primary,
             Some(go_icon),
             start_blocked,
@@ -588,12 +639,15 @@ impl FoloApp {
         );
         let runs_on = cloud.as_ref().map(|c| {
             let provider = self.provider_name(&c.provider);
-            cloud_offer.as_ref().map_or(provider.clone(), |o| format!("{provider} · {}", o.gpu))
+            cloud_offer.as_ref().map_or(provider.clone(), |o| {
+                if width > 1 { format!("{width} × {}", o.gpu) } else { format!("{provider} · {}", o.gpu) }
+            })
         });
         let cost_facts = runs_on.clone().map(|on| {
             let price = cloud_offer.as_ref().and_then(|o| o.price_per_hour);
             let (hours, hours_bad) = self.new_run.as_ref().map_or((folo_api::DEFAULT_MAX_HOURS, false), |f| (f.max_hours, f.hours_invalid));
             let est_cost: SharedString = match (&est, price) {
+                _ if colab => "Compute units".into(),
                 (_, None) => "not billed".into(),
                 (Est::Server(e, _), Some(_)) => e.cost.as_ref().map_or("—".into(), |c| fmt_cost_range(c.est_usd_low, c.est_usd_high).into()),
                 _ => "…".into(),
@@ -610,10 +664,11 @@ impl FoloApp {
                 .border_b_1()
                 .border_color(t.line_subtle)
                 .child(fact("Runs on", on.into()))
-                .child(fact("Est. cost", est_cost).child(
+                .child(fact(if colab { "Billing" } else { "Est. cost" }, est_cost).child(
                     div().size(px(20.)).flex_none().flex().items_center().justify_center().child(self.help_icon(
                         "nr-help-cost",
-                        "Training only, from the time estimate: booting the instance and uploading the data come on top.",
+                        if colab { "Each runtime uses compute units throughout setup and training." }
+                        else { "Training only, from the time estimate: booting the instance and uploading the data come on top." },
                         window,
                         cx,
                     )),

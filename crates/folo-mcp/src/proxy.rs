@@ -41,6 +41,7 @@ const UNREACHABLE_HINT: &str = "is `folo serve` running there? start it, or run 
 type Feat = (&'static str, &'static str, &'static str);
 macro_rules! feats { ($($name:ident = ($feat:expr, $what:expr, $hint:expr);)*) => { $(const $name: Feat = ($feat, $what, $hint);)* }; }
 feats! {
+    F_SWARM = (folo_api::FEATURE_COLAB_SWARM, "distributed Colab training (`compute.swarm_size`)", "update folo serve to a version with Colab swarm support");
     F_ONNX = (FEATURE_EXPORT_ONNX_SWITCHES, "the ONNX switches (decode, dynamic, half)", "update folo serve, or export without the switches and use `folo export --format onnx`");
     F_AXES = (FEATURE_EXPORT_DYNAMIC_AXES, "independent ONNX dynamic axes (`dynamic_batch` / `dynamic_hw`)", "update folo serve, or export with `dynamic: true` / `folo export --format onnx`");
     F_AUTO_BATCH = (FEATURE_TRAIN_AUTO_BATCH, "GPU VRAM auto-batch (`batch: \"auto\"` / `auto_batch`)", "update folo serve, or pass an explicit integer `batch`");
@@ -329,6 +330,9 @@ impl HttpStore {
         with_spot: bool,
     ) -> Result<T, Error> {
         check_auto_batch_options(&options.auto_batch)?;
+        if config.compute.as_ref().is_some_and(|c| c.swarm_size > 1) {
+            self.need(F_SWARM)?;
+        }
         if with_spot {
             check_max_preempt_retries(options.max_preempt_retries, config.compute.is_some())?;
         }
@@ -410,9 +414,7 @@ impl Store for HttpStore {
         get throughput() -> ThroughputTable => "/system/throughput";
         post register_dataset(RegisterDataset) -> Dataset => "/datasets";
         post create_synthetic(SyntheticDataset) -> Dataset => "/datasets/synthetic";
-        post create_run(TrainConfig) -> Run => "/runs";
         post val(ValRequest) -> ValReport => "/val";
-        post estimate_run(TrainConfig) -> RunEstimate => "/runs/estimate";
         post connect_cloud(ConnectCloud) -> CloudConnection => "/cloud/connections";
         get_seg get_dataset("dataset", "/datasets", "") -> Dataset;
         get_seg get_model("model", "/models", "") -> Model;
@@ -556,11 +558,22 @@ impl Store for HttpStore {
         self.create_run_with_options(config, RunOptions { auto_batch, arch: None, max_preempt_retries: None })
     }
 
+    fn create_run(&self, config: TrainConfig) -> Result<Run, Error> {
+        self.create_run_with_options(config, RunOptions::default())
+    }
+
+    fn estimate_run(&self, config: TrainConfig) -> Result<RunEstimate, Error> {
+        self.estimate_run_with_options(config, RunOptions::default())
+    }
+
     fn create_run_with_options(&self, config: TrainConfig, options: RunOptions) -> Result<Run, Error> {
         self.post_run_with_options("/runs", config, options, true)
     }
 
     fn resume_run(&self, id: &str, fields: &serde_json::Map<String, Value>) -> Result<Run, Error> {
+        if fields.get("compute").and_then(|c| c.get("swarm_size")).is_some_and(|v| v.as_u64() != Some(1)) {
+            self.need(F_SWARM)?;
+        }
         let wants_ab =
             fields.get("batch").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("auto"))
                 || ["auto_batch", "auto_batch_target"]

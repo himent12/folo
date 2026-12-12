@@ -467,6 +467,7 @@ mod tests {
                 offer_id: "o_4090".into(),
                 max_hours: 6.0,
                 disk_gb: None,
+                swarm_size: 1,
             }),
         };
         let run = api.world_create_run(&cfg).unwrap();

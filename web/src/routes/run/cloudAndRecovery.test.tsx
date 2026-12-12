@@ -3,6 +3,7 @@
 import { flush as flushSync, signal } from 'fw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AppendLog } from '$lib/api/appendLog';
+import { cloudGpu } from '$lib/cloud';
 import type { RunEventHandlers } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { MockApi } from '$lib/api/mock';
@@ -57,6 +58,20 @@ describe('CloudPanel phases, ledger polling, and warnings', () => {
     ({ target } = mountRunView(() => <CloudPanel cloud={makeCloud({ provider: 'remote', instance_id: null, phase: 'training', progress: null, cost_usd: null })} provider="Remote FOLO server" provisions={false} />));
     expect(phases(target)).toEqual(['done Connecting', 'done Uploading data', 'now Training', 'next Collecting weights', 'next Done']);
     expect([fact(target, 'GPU'), fact(target, 'Instance')]).toEqual(['RTX 4090 · 24.0 GiB · Secure Cloud', '']);
+  });
+
+  it('checks followers after the leader is gone and labels paid Colab units', async () => {
+    const api = setupHub('normal');
+    const cloud = makeCloud({ provider: 'colab', phase: 'released', instance_id: 'leader', cost_usd: null, progress: null });
+    const worker = (id: string, status: CloudInstance['status']) => ({ id, run_id: 'group', status, provider: 'colab', cost_usd: null }) as CloudInstance;
+    vi.spyOn(api, 'cloudInstances').mockResolvedValue([worker('leader', 'terminated'), worker('peer', 'terminating')]);
+    const config = { compute: { connection_id: 'cc', offer_id: 'L4', swarm_size: 2 } };
+    const { target } = mountRunView(() => <CloudPanel cloud={cloud} provider="Google Colab" run={{ id: 'group', status: 'completed', config }} />);
+    await until(() => target.querySelector('#cloud .warn-line'), 'follower awaiting termination');
+    expect(fact(target, 'Cost')).toBe('Colab compute units');
+    expect(fact(target, 'GPU swarm')).toMatch(/^2 × /);
+    expect(cloudGpu({ config, cloud, device: '2 Colab GPUs (leader: RTX 4090)' })).toBe('2 × RTX 4090');
+    expect(phases(target).slice(-2)).toEqual(['now Releasing', 'next Released']);
   });
 
   it('reads released cost from own ledger entry, shows worker-silent warning, and retries/gates unconfirmed polls', async () => {

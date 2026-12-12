@@ -141,6 +141,7 @@ pub(crate) struct Core {
     pub halt: Halt,
 }
 
+#[derive(Clone)]
 pub(crate) struct Connected {
     pub connection: Stored,
     pub provider: Arc<dyn Provider>,
@@ -337,6 +338,13 @@ impl Cloud {
     pub(crate) fn target(&self, compute: &Compute) -> Result<(Connected, CloudOffer)> {
         check_limits(compute)?;
         let c = self.core.connected(&compute.connection_id)?;
+        if compute.swarm_size > 1 && !c.provider.supports_swarm() {
+            return Err(Error::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_config",
+                "compute.swarm_size above 1 requires Google Colab",
+            ));
+        }
         let offer = find_offer(self.core.offers(&c, false)?.offers, compute)?;
         Ok((c, offer))
     }
@@ -432,6 +440,9 @@ pub(crate) fn cloud_estimate(
 
 pub(crate) fn check_limits(compute: &Compute) -> Result<()> {
     let bad = |m: String| Error::new(StatusCode::BAD_REQUEST, "invalid_config", m);
+    if !(1..=folo_api::MAX_SWARM_SIZE).contains(&compute.swarm_size) {
+        return Err(bad(format!("compute.swarm_size must be in 1..={}", folo_api::MAX_SWARM_SIZE)));
+    }
     if !(MIN_MAX_HOURS..=MAX_MAX_HOURS).contains(&compute.max_hours) {
         let msg = format!(
             "compute.max_hours must be in {MIN_MAX_HOURS}..={MAX_MAX_HOURS}, got {}",

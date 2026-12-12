@@ -621,6 +621,7 @@ async fn world_input_schemas_enforce_one_of_and_match_dispatch() {
     for bad in [
         json!({}),
         json!({ "dataset_id": "wds_arena", "stop_run_id": "wrun_a101" }),
+        json!({ "dataset_id": "wds_arena", "compute": { "connection_id": "cc_1", "offer_id": "gpu", "swarm_size": 2 } }),
         json!({ "stop_run_id": "wrun_a101", "epochs": 2 }),
         json!({ "stop_run_id": "wrun_a101", "wait": true }),
         json!({ "stop_run_id": "wrun_a101", "flip_augment": true }),

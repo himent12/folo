@@ -177,7 +177,7 @@ export function instanceAt(c: CloudTimeline, runId: string, trainEnd: number, no
 
 export function cloudLog(c: CloudTimeline, trainEnd: number, now: number, dataset: string): LogLine[] {
   const [booted, start, end, released] = [c.launchedAt + c.provisionMs, trainAt(c), stopAt(c, trainEnd), releasedAt(c, trainEnd)];
-  const price = c.offer.price_per_hour === null ? 'not billed' : `$${c.offer.price_per_hour.toFixed(2)}/h`;
+  const price = c.provider === 'colab' ? 'Colab compute units' : c.offer.price_per_hour === null ? 'not billed' : `$${c.offer.price_per_hour.toFixed(2)}/h`;
   const lines: [number, LogLevel, string][] = [];
   if (c.instanceId) {
     lines.push([c.launchedAt, 'info', `launching ${c.instanceName}: ${c.offer.gpu}, ${c.offer.detail ?? c.offer.id}, ${price}; stop requested after ${c.maxHours} h`]);

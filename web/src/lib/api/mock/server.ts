@@ -10,7 +10,7 @@ import type {
 } from '../types';
 import { FOLO2_FEATURE } from '../../arch';
 import { BENCH_FEATURE, BENCH_GENERATED_FEATURE } from '../../bench/rules';
-import { CLOUD_SPOT_RESUME_FEATURE } from '../../cloud';
+import { CLOUD_SPOT_RESUME_FEATURE, COLAB_SWARM_FEATURE } from '../../cloud';
 import { LABEL_FEATURE } from '../../label';
 import { FEATURE_WORLD_MODELS } from '../worldTypes';
 import { compute, REF_CPU, REF_STARTUP_S, referenceRates, referenceSpread, referenceVram } from '$lib/reference';
@@ -382,7 +382,7 @@ export class MockServer {
           ...(this.labeling() ? [LABEL_FEATURE] : []),
           ...(this.benching() ? [BENCH_FEATURE, BENCH_GENERATED_FEATURE] : []),
           ...(this.worldOn() ? [FEATURE_WORLD_MODELS] : []),
-          ...(this.state.cloudOn ? ['cloud', CLOUD_SPOT_RESUME_FEATURE] : []),
+          ...(this.state.cloudOn ? ['cloud', CLOUD_SPOT_RESUME_FEATURE, COLAB_SWARM_FEATURE] : []),
         ],
         capabilities: this.capabilities(),
         ...(pool ? { gpu_pool: pool } : {}),

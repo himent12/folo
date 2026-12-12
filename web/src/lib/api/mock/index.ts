@@ -17,7 +17,7 @@ import type {
 import { applyQueueMove } from '../queue';
 import { uploadInChunks, type UploadProgress } from '../upload';
 import { archScaleRank, isFolo2Arch } from '../../arch';
-import { DEFAULT_MAX_PREEMPT_RETRIES, MAX_PREEMPT_RETRIES } from '../../cloud';
+import { DEFAULT_MAX_PREEMPT_RETRIES, MAX_PREEMPT_RETRIES, validSwarmSize } from '../../cloud';
 import { trainCommand } from '../../trainCli';
 import { MockBench } from './bench';
 import { seedBenches } from './benchData';
@@ -118,6 +118,9 @@ export class MockApi extends MockServer implements Api {
     if (isFolo2Arch(c.arch))
       throw new ApiError(400, 'invalid_config', 'folo2 architectures are not supported for cloud runs yet (train locally, or use folo-n..folo-x for cloud compute)');
     const conn = this.cloudConnection(want.connection_id);
+    const width = want.swarm_size ?? 1;
+    if (!validSwarmSize(width) || (width > 1 && conn.provider !== 'colab'))
+      throw new ApiError(400, 'invalid_config', 'Choose between 1 and 8 GPUs on Google Colab, or one on other providers.');
     if (conn.status === 'error') throw new ApiError(422, 'cloud_auth_failed', conn.error ?? `${conn.name} rejected the credentials`, 'Check the connection in Settings › Cloud.');
     const offer = this.cloudOffersOf(conn).find((o) => o.id === want.offer_id);
     if (!offer) throw new ApiError(404, 'offer_not_found', `${conn.name} has no offer '${want.offer_id}' (any more)`, 'List its offers again: GET /api/cloud/connections/{id}/offers.');

@@ -42,6 +42,7 @@ fn features(st: &AppState) -> Vec<String> {
     ];
     let (labeling, benches) = (st.store.labeler().is_ok(), st.store.benches().is_ok());
     let optional = [
+        (st.swarm_worker, crate::swarm::PROTOCOL),
         (st.web_wasm, folo_api::FEATURE_WEB_WASM),
         (labeling, folo_api::FEATURE_AGENT_LABELING),
         (labeling, folo_api::FEATURE_LABEL_IMAGE_FILTERS),
@@ -168,6 +169,7 @@ mod tests {
             system_ready: Arc::default(),
             shutdown: Arc::new(watch::channel(false).0),
             web_wasm: false,
+            swarm_worker: false,
         }
     }
 

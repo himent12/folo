@@ -171,6 +171,7 @@ impl MockStore {
                 offer_id: SEEDED_OFFER.into(),
                 max_hours: folo_api::DEFAULT_MAX_HOURS,
                 disk_gb: None,
+                swarm_size: 1,
             });
             let config = TrainConfig {
                 name: name.into(),

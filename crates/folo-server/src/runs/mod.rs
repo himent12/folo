@@ -221,6 +221,7 @@ pub const STOP_REQUESTED: &str = concat!(
 
 /// Run registry, FIFO queue, and single worker thread.
 pub struct Runs {
+    pub(crate) swarm: std::sync::OnceLock<Arc<crate::SwarmWorker>>,
     dir: PathBuf,
     list: RwLock<Vec<Arc<RunEntry>>>,
     queue: Mutex<Queue>,

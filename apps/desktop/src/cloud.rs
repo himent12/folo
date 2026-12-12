@@ -113,6 +113,7 @@ pub fn form_compute(
         offer_id: offer_id.into(),
         max_hours,
         disk_gb: None,
+        swarm_size: 1,
     })
 }
 
@@ -167,6 +168,21 @@ fn reset_if_failed<T>(load: &mut Load<T>) {
 impl FoloApp {
     pub fn cloud_on(&self) -> bool {
         self.store.features.iter().any(|f| f == folo_api::FEATURE_CLOUD)
+    }
+
+    pub fn colab_swarm_available(&self) -> bool {
+        self.cloud_on()
+            && self.store.features.iter().any(|f| f == folo_api::FEATURE_COLAB_SWARM)
+            && self
+                .new_run
+                .as_ref()
+                .and_then(|f| f.run_on.as_deref())
+                .and_then(|id| self.connection(id))
+                .is_some_and(|c| c.provider == "colab")
+    }
+
+    pub fn colab_swarm_size(&self) -> u32 {
+        self.new_run.as_ref().filter(|_| self.colab_swarm_available()).map_or(1, |f| f.swarm_size)
     }
 
     pub fn ensure_cloud(&mut self, cx: &mut Context<Self>) {
@@ -357,6 +373,7 @@ impl FoloApp {
     fn compute_falls_back(&mut self, why: &str) {
         if let Some(f) = self.new_run.as_mut() {
             (f.run_on, f.offer, f.want_offer) = (None, None, None);
+            f.swarm_size = 1;
             f.note = Some(format!("{why}: this run trains on this machine. Run on picks another."));
         }
     }
@@ -374,12 +391,15 @@ impl FoloApp {
     }
 
     pub fn cloud_device(&self, r: &Run, c: &RunCloud) -> String {
-        let dev = if r.device.is_empty() || r.device.starts_with(&format!("{} at ", c.offer.gpu)) {
+        let width = r.config.compute.as_ref().map_or(1, |v| v.swarm_size);
+        let dev = if width > 1 || r.device.is_empty() || r.device.starts_with(&format!("{} at ", c.offer.gpu))
+        {
             &c.offer.gpu
         } else {
             &r.device
         };
-        format!("{} · {}", self.provider_name(&c.provider), crate::ui::device_label(dev))
+        let count = if width > 1 { format!("{width} × ") } else { String::new() };
+        format!("{} · {count}{}", self.provider_name(&c.provider), crate::ui::device_label(dev))
     }
 
     pub fn check_connection(&mut self, id: String, cx: &mut Context<Self>) {
@@ -713,6 +733,9 @@ pub fn panel_warning(
 }
 
 pub fn panel_cost(c: &RunCloud, instance: Option<&CloudInstance>, unknown: bool) -> String {
+    if c.provider == "colab" {
+        return "Compute units".into();
+    }
     let released = c.phase == CloudPhase::Released && !unknown;
     match instance {
         Some(i) => match i.cost_usd {
