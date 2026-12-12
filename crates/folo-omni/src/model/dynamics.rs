@@ -139,28 +139,37 @@ impl OmniRewardDoneHead {
     ) -> Result<(Tensor, Tensor)> {
         let mid_mean = mid_feat.mean([2, 3], false)?;
         let dt = mid_mean.dtype();
-        let mut parts = vec![
-            mid_mean,
-            spatial_max_safe(mid_feat, dt)?,
-            match_dtype(&out_feat.mean([2, 3], false)?, dt)?,
-            spatial_max_safe(out_feat, dt)?,
-            match_dtype(cond, dt)?,
-        ];
-        if self.object_grounded {
+        let mid_max = spatial_max_safe(mid_feat, dt)?;
+        let out_mean = match_dtype(&out_feat.mean([2, 3], false)?, dt)?;
+        let out_max = spatial_max_safe(out_feat, dt)?;
+        let cond_t = match_dtype(cond, dt)?;
+        let cat = if self.object_grounded {
             match obj_grounding.ok_or_else(|| {
                 OmniError::Invalid(
                     "OmniRewardDoneHead: object-grounded head requires (s3, delta_n3) context".into(),
                 )
             })? {
-                ObjGrounding::Raw(s3, delta_n3) => parts.extend([
-                    match_dtype(&s3.mean([2, 3], false)?, dt)?,
-                    spatial_max_safe(s3, dt)?,
-                    match_dtype(&delta_n3.abs()?.mean([2, 3], false)?, dt)?,
-                ]),
-                ObjGrounding::Pooled(pooled) => parts.push(match_dtype(pooled, dt)?),
+                ObjGrounding::Raw(s3, delta_n3) => Tensor::cat(
+                    &[
+                        mid_mean,
+                        mid_max,
+                        out_mean,
+                        out_max,
+                        cond_t,
+                        match_dtype(&s3.mean([2, 3], false)?, dt)?,
+                        spatial_max_safe(s3, dt)?,
+                        match_dtype(&delta_n3.abs()?.mean([2, 3], false)?, dt)?,
+                    ],
+                    1,
+                )?,
+                ObjGrounding::Pooled(pooled) => {
+                    Tensor::cat(&[mid_mean, mid_max, out_mean, out_max, cond_t, match_dtype(pooled, dt)?], 1)?
+                }
             }
-        }
-        let h = self.fc1.forward(&Tensor::cat(&parts, 1)?)?.gelu()?;
+        } else {
+            Tensor::cat(&[mid_mean, mid_max, out_mean, out_max, cond_t], 1)?
+        };
+        let h = self.fc1.forward(&cat)?.gelu()?;
         Ok((self.reward_out.forward(&h)?, self.done_out.forward(&h)?))
     }
 }

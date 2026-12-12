@@ -167,11 +167,12 @@ pub fn build_object_weight_map(
     let use_par = b >= 2 && total >= 65_536;
     #[cfg(not(target_arch = "wasm32"))]
     let sum: f64 = if use_par {
-        weights
+        let sample_sums: Vec<f64> = weights
             .par_chunks_mut(plane)
             .zip(boxes_per_sample.par_iter())
             .map(|(slice, sb)| rasterize_sample_weights_roi(slice, sb, h, w, feather, obj_flow_weight))
-            .sum()
+            .collect();
+        sample_sums.into_iter().sum()
     } else {
         weights
             .chunks_mut(plane)

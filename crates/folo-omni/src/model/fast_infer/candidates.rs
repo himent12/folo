@@ -181,12 +181,13 @@ pub(crate) fn finish_gpu_candidate_tensors(
     } else {
         cands_u32.narrow(1, 0, row_words)?
     };
-    let ctx_opt = folo_gpu::context_for(cands_u32.device());
-    let cands_host = download_u32_batch(ctx_opt.as_ref(), &[&cands_slice])?.pop().expect("cands");
+    let cands_host = cands_slice.to_vec::<u32>()?;
 
     if let Some(dets) = decode_candidate_records_host(&cands_host, b, row_words, num_anchors, mode, nms)? {
         return Ok(dets);
     }
+
+    let ctx_opt = folo_gpu::context_for(cands_u32.device());
 
     let mut overflow_tensors = Vec::new();
     for (i, row) in cands_host.chunks_exact(row_words).enumerate() {
@@ -339,7 +340,9 @@ mod tests {
             per_class_conf: Some([(0, 0.5)].into()),
             ..nms.clone()
         };
-        for (cfg, floor) in [(&nms, nms.conf), (&calibrated, calibrated.candidate_conf_for(HeadMode::O2m))] {
+        for (cfg, floor, exact) in
+            [(&nms, nms.conf, false), (&calibrated, calibrated.candidate_conf_for(HeadMode::O2m), true)]
+        {
             let dense = dense_head.detections(cfg, alpha).unwrap().pop().unwrap();
             let cands = super::gpu_detect_candidates_in_plan(
                 &box_raw,
@@ -361,7 +364,11 @@ mod tests {
             assert_eq!(sparse.len(), dense.len());
             assert_eq!(sparse[0].class, 0);
             assert_eq!(sparse[0].class, dense[0].class);
-            assert!((sparse[0].score - dense[0].score).abs() < 1e-6);
+            if exact {
+                assert_eq!(sparse[0].score, dense[0].score);
+            } else {
+                assert!((sparse[0].score - dense[0].score).abs() < 1e-6);
+            }
         }
     }
 }

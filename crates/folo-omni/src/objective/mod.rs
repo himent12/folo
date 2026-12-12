@@ -251,6 +251,8 @@ impl OmniObjective {
         memory: Option<&Tensor>,
         rng: &mut Rng,
     ) -> Result<(OmniLoss, Option<Tensor>)> {
+        #[cfg(target_arch = "wasm32")]
+        guard_wasm32_gpu_readback(x1.device(), "compute_world_self_supervised_step")?;
         self.compute_joint_step(
             model,
             teacher,

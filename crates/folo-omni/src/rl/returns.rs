@@ -80,7 +80,12 @@ pub fn compute_imagination_lambda_returns(
                     rewards[h][b]
                 )));
             }
-            check_unit_f32(alive_probs[h][b], &format!("alive_probs[{h}][{b}]"), CALLER)?;
+            let a = alive_probs[h][b];
+            if !a.is_finite() || !(0.0..=1.0).contains(&a) {
+                return Err(OmniError::Invalid(format!(
+                    "{CALLER}: alive_probs[{h}][{b}] must be finite and in [0.0, 1.0], got {a}"
+                )));
+            }
         }
     }
     for (h, row) in bootstrap_values.iter().enumerate() {
@@ -146,7 +151,11 @@ pub fn compute_survival_weights(alive_probs: &[Vec<f32>], gamma: f32) -> Result<
         }
         for b in 0..batch {
             let a = alive_probs[h][b];
-            check_unit_f32(a, &format!("alive_probs[{h}][{b}]"), CALLER)?;
+            if !a.is_finite() || !(0.0..=1.0).contains(&a) {
+                return Err(OmniError::Invalid(format!(
+                    "{CALLER}: alive_probs[{h}][{b}] must be finite and in [0.0, 1.0], got {a}"
+                )));
+            }
             weights[h][b] = cur[b] as f32;
             cur[b] = (cur[b] * g * f64::from(a)).clamp(0.0, 1.0);
         }

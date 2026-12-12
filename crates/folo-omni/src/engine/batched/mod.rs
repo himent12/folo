@@ -89,6 +89,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         )?;
         let externals: Vec<Tensor> = model.named_tensors().into_iter().map(|nt| nt.tensor).collect();
         let future_weight_tensors = collect_future_pyramid_weight_tensors(model.omni_model());
+        let init_epoch = folo_core::backend::storage_write_epoch();
         let init_sig = hash_tensor_slice(&future_weight_tensors);
 
         Ok(Self {
@@ -114,7 +115,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             slot_masks: HashMap::new(),
             externals,
             future_weight_tensors,
-            future_weights_sig_cache: (folo_core::backend::storage_write_epoch(), init_sig),
+            future_weights_sig_cache: (init_epoch, init_sig),
             device,
             dtype,
         })

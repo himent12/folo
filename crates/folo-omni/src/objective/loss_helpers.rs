@@ -81,11 +81,11 @@ pub(super) fn apply_cfg_dropout(
     device: Device,
     rng: &mut Rng,
 ) -> Result<Tensor> {
-    let action_dev = if action.device() == device { action.clone() } else { action.to_device(device)? };
     if drop_prob <= 0.0 {
-        return Ok(action_dev);
+        return Ok(if action.device() == device { action.clone() } else { action.to_device(device)? });
     }
     let dropped: Vec<bool> = (0..batch).map(|_| rng.next_f32() < drop_prob).collect();
+    let action_dev = if action.device() == device { action.clone() } else { action.to_device(device)? };
     if !dropped.iter().any(|&d| d) {
         return Ok(action_dev);
     }

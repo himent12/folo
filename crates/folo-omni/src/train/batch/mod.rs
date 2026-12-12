@@ -142,7 +142,7 @@ pub(super) fn effective_self_forcing_prob(
     if post_warmup >= ramp_steps {
         target_prob
     } else {
-        ((target_prob as f64) * (post_warmup as f64) / (ramp_steps as f64)) as f32
+        ((post_warmup as f64 / ramp_steps as f64) * target_prob as f64) as f32
     }
 }
 
@@ -323,11 +323,11 @@ pub(super) fn unpack_omni_batch(
         )
     };
 
+    let (cur_boxes, next_boxes) = extract_step_boxes(batch, b, l, offset, use_boxes)?;
     let act = move_to(
         pack_action_window(batch, &cfg.action, b, l, steps, offset, &target_ep_starts, true)?,
         device,
     )?;
-    let (cur_boxes, next_boxes) = extract_step_boxes(batch, b, l, offset, use_boxes)?;
     let rew = (cfg.predict_reward_done && has_rewards)
         .then(|| {
             let r: Vec<f32> = (0..b).map(|bi| batch.rewards[bi * steps + act_step]).collect();

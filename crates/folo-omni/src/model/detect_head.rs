@@ -49,11 +49,12 @@ impl OmniBoxBranch {
 
     fn forward(&self, x: &Tensor, with_iou: bool) -> Result<(Tensor, Option<Tensor>)> {
         let feat = self.conv1.forward(&self.conv0.forward(x)?)?;
+        let box_out = self.out.forward(&feat)?;
         let iou = with_iou
             .then(|| self.iou_out.as_ref().map(|m| m.forward(&feat)).transpose())
             .transpose()?
             .flatten();
-        Ok((self.out.forward(&feat)?, iou))
+        Ok((box_out, iou))
     }
 }
 
