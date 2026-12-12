@@ -10,7 +10,10 @@
 //!   subgroup-capable adapters; packs `(mean, rstd_s, scale)` into `PART` so FiLM stays within 8
 //!   storage buffers).
 
-use super::{FilmBuf, GN_CACHE_MAX, GroupNormAct, push_film_params, spec_with_opt_f16, split_shader};
+use super::{
+    FilmBuf, GN_CACHE_MAX, GroupNormAct, append_bwd_dx_tail, push_film_params, spec_with_opt_f16,
+    split_shader,
+};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
@@ -155,22 +158,27 @@ pub(super) fn dispatch_fwd_split(
     ctx.dispatch(&k1, &[x, part.raw()], &p1, grid)?;
 
     // Pass 2: merge partials, write STATS on s==0, normalize + affine/FiLM/act.
-    let mut spec2 = spec_with_opt_f16(
-        Spec::new()
-            .bool("HAS_W", weight.is_some())
-            .bool("VEC4", vec4)
-            .bool("HW_VEC4", hw_vec4)
-            .f16(half)
-            .subgroups(sg),
-        weight,
-        bias,
-        film_scale,
-        film_shift,
-        true,
-        has_film,
-    );
+    let mut spec2 = Spec::new()
+        .bool("HAS_W", weight.is_some())
+        .bool("HAS_B", bias.is_some())
+        .bool("VEC4", vec4)
+        .bool("HW_VEC4", hw_vec4)
+        .f16(half)
+        .subgroups(sg);
     if has_film || act != GroupNormAct::None {
         spec2 = spec2.u32("ACT", act.code());
+    }
+    spec2 = spec_with_opt_f16(spec2, weight, bias, None, None, true, false);
+    if has_film {
+        spec2 = spec_with_opt_f16(
+            spec2.bool("HAS_FS", film_scale.is_some()).bool("HAS_FB", film_shift.is_some()),
+            None,
+            None,
+            film_scale,
+            film_shift,
+            false,
+            true,
+        );
     }
     let (step_c, step_s) = (256 / hw_or_hwu, 256 % hw_or_hwu);
     let mut p2 = Params::new()
@@ -239,8 +247,7 @@ pub(super) fn dispatch_bwd_dx_split(
     let grid = [splits as u32, ng as u32, 1];
 
     let (step_c, step_s) = (256 / hw_or_hwu, 256 % hw_or_hwu);
-    let need_b = has_film || act != GroupNormAct::None;
-    let mut spec = spec_with_opt_f16(
+    let spec = append_bwd_dx_tail(
         Spec::new()
             .bool("HAS_W", weight.is_some())
             .bool("VEC4", vec4)
@@ -251,12 +258,9 @@ pub(super) fn dispatch_bwd_dx_split(
         bias,
         film_scale,
         film_shift,
-        need_b,
+        act,
         has_film,
     );
-    if need_b {
-        spec = spec.u32("ACT", act.code());
-    }
     let mut p1 = Params::new()
         .uz(units)?
         .uz(splits)?

@@ -107,16 +107,16 @@ fn gen_col_reduce_32x8(spec: &Spec, two_out: bool, adaln: bool) -> String {
         &[("X", "E"), ("G", "E"), ("MEAN", "f32"), ("RSTD", "f32")]
     };
     let rws: &[(&str, &str)] = if two_out { &[("OUT_A", "PF"), ("OUT_B", "PF")] } else { &[("OUT_A", "PF")] };
-    let xh_expr = if adaln {
-        "norm_xh(V4(X[idx]), STATS[row * 2u], STATS[row * 2u + 1u])"
+    let (mean_stmt, xh_expr) = if adaln {
+        ("", "norm_xh(V4(X[idx]), STATS[row * 2u], STATS[row * 2u + 1u])")
     } else {
-        "norm_xh(V4(X[idx]), select(MEAN[row], 0.0, RMS), RSTD[row])"
+        ("var mean = 0.0; if (!RMS) { mean = MEAN[row]; } ", "norm_xh(V4(X[idx]), mean, RSTD[row])")
     };
     let (sh_decls, acc_decls, loop_body, sh_store, reduce_store) = if two_out {
         (
             "var<workgroup> sh_a: array<vec4<f32>, 256>;\nvar<workgroup> sh_b: array<vec4<f32>, 256>;",
             "var aa = vec4<f32>(0.0); var ab = vec4<f32>(0.0);",
-            format!("aa += gv * {xh_expr}; ab += gv;"),
+            format!("{mean_stmt}aa += gv * {xh_expr}; ab += gv;"),
             "sh_a[slot] = aa; sh_b[slot] = ab;",
             format!("OUT_A[out_i] = PFOUT({}); OUT_B[out_i] = PFOUT({});", sum8("sh_a"), sum8("sh_b")),
         )
@@ -124,7 +124,7 @@ fn gen_col_reduce_32x8(spec: &Spec, two_out: bool, adaln: bool) -> String {
         (
             "var<workgroup> sh_a: array<vec4<f32>, 256>;",
             "var aa = vec4<f32>(0.0);",
-            format!("if (MODE == 0u) {{ aa += gv * {xh_expr}; }} else {{ aa += gv; }}"),
+            format!("if (MODE == 0u) {{ {mean_stmt}aa += gv * {xh_expr}; }} else {{ aa += gv; }}"),
             "sh_a[slot] = aa;",
             format!("OUT_A[out_i] = PFOUT({});", sum8("sh_a")),
         )
@@ -265,7 +265,7 @@ pub(super) fn gen_row_norm_bwd_dx(s: &Spec, adaln: bool) -> String {
     } else {
         format!(
             "{}fn row_sc_base(row: u32) -> u32 {{ return 0u; }}\n\
-             fn load_stats(row: u32) -> vec2<f32> {{ return vec2<f32>(select(MEAN[row], 0.0, RMS), RSTD[row]); }}\n\
+             fn load_stats(row: u32) -> vec2<f32> {{ var m = 0.0; if (!RMS) {{ m = MEAN[row]; }} return vec2<f32>(m, RSTD[row]); }}\n\
              fn apply_gw(g: vec4<f32>, idx: u32, sc_base: u32) -> vec4<f32> {{\n\
                var v = g; if (HAS_W) {{ v *= PW4(W[idx]); }} return v;\n}}\n",
             emit_binds(

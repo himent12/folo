@@ -245,20 +245,42 @@ pub(super) fn spec_with_opt_f16(
     if weight.is_some_and(|(_, dt)| dt == DType::F16) {
         spec = spec.bool("W_F16", true);
     }
-    if include_b {
-        spec = spec.bool("HAS_B", bias.is_some());
-        if bias.is_some_and(|(_, dt)| dt == DType::F16) {
-            spec = spec.bool("B_F16", true);
-        }
+    if include_b && bias.is_some_and(|(_, dt)| dt == DType::F16) {
+        spec = spec.bool("B_F16", true);
     }
     if include_film {
-        spec = spec.bool("HAS_FS", film_scale.is_some()).bool("HAS_FB", film_shift.is_some());
         if film_scale.is_some_and(|f| f.dtype == DType::F16) {
             spec = spec.bool("FS_F16", true);
         }
         if film_shift.is_some_and(|f| f.dtype == DType::F16) {
             spec = spec.bool("FB_F16", true);
         }
+    }
+    spec
+}
+
+pub(super) fn append_bwd_dx_tail(
+    mut spec: Spec,
+    weight: Option<(&wgpu::Buffer, DType)>,
+    bias: Option<(&wgpu::Buffer, DType)>,
+    film_scale: Option<FilmBuf<'_>>,
+    film_shift: Option<FilmBuf<'_>>,
+    act: GroupNormAct,
+    has_film: bool,
+) -> Spec {
+    if weight.is_some_and(|(_, dt)| dt == DType::F16) {
+        spec = spec.bool("W_F16", true);
+    }
+    if has_film {
+        spec = spec
+            .u32("ACT", act.code())
+            .bool("HAS_B", bias.is_some())
+            .bool("HAS_FS", film_scale.is_some())
+            .bool("HAS_FB", film_shift.is_some());
+        spec = spec_with_opt_f16(spec, None, bias, film_scale, film_shift, true, true);
+    } else if act != GroupNormAct::None {
+        spec = spec.u32("ACT", act.code()).bool("HAS_B", bias.is_some());
+        spec = spec_with_opt_f16(spec, None, bias, None, None, true, false);
     }
     spec
 }
@@ -361,23 +383,28 @@ pub fn group_norm_film_act_forward(
             vec4, hw_vec4, eps, act, dtype, splits, chunk,
         );
     }
-    let mut spec = spec_with_opt_f16(
-        Spec::new()
-            .bool("HAS_W", weight.is_some())
-            .bool("VEC4", vec4)
-            .bool("HW_VEC4", hw_vec4)
-            .bool("CACHE", units <= GN_CACHE_MAX)
-            .f16(dtype == DType::F16)
-            .subgroups(use_subgroups(ctx)),
-        weight,
-        bias,
-        film_scale,
-        film_shift,
-        true,
-        has_film,
-    );
+    let mut spec = Spec::new()
+        .bool("HAS_W", weight.is_some())
+        .bool("HAS_B", bias.is_some())
+        .bool("VEC4", vec4)
+        .bool("HW_VEC4", hw_vec4)
+        .bool("CACHE", units <= GN_CACHE_MAX)
+        .f16(dtype == DType::F16)
+        .subgroups(use_subgroups(ctx));
     if has_film || act != GroupNormAct::None {
         spec = spec.u32("ACT", act.code());
+    }
+    spec = spec_with_opt_f16(spec, weight, bias, None, None, true, false);
+    if has_film {
+        spec = spec_with_opt_f16(
+            spec.bool("HAS_FS", film_scale.is_some()).bool("HAS_FB", film_shift.is_some()),
+            None,
+            None,
+            film_scale,
+            film_shift,
+            false,
+            true,
+        );
     }
     let mut p = Params::new()
         .uz(ng)?
@@ -535,8 +562,7 @@ pub fn group_norm_film_act_backward(
                 hw_or_hwu, num_groups, vec4, hw_vec4, act, dtype, splits, chunk,
             )?;
         } else {
-            let need_b = has_film || act != GroupNormAct::None;
-            let mut dx_spec = spec_with_opt_f16(
+            let dx_spec = append_bwd_dx_tail(
                 Spec::new()
                     .bool("HAS_W", weight.is_some())
                     .bool("VEC4", vec4)
@@ -548,12 +574,9 @@ pub fn group_norm_film_act_backward(
                 bias,
                 film_scale,
                 film_shift,
-                need_b,
+                act,
                 has_film,
             );
-            if need_b {
-                dx_spec = dx_spec.u32("ACT", act.code());
-            }
             let mut p_dx = Params::new()
                 .uz(ng)?
                 .uz(units)?
@@ -603,6 +626,9 @@ pub fn group_norm_film_act_backward(
                 .u32("ACT", act.code())
                 .u32("MASK", mask)
                 .bool("HAS_W", weight.is_some())
+                .bool("HAS_B", bias.is_some())
+                .bool("HAS_FS", film_scale.is_some())
+                .bool("HAS_FB", film_shift.is_some())
                 .bool("VEC4", dwb_vec4)
                 .f16(half)
                 .subgroups(sg),
@@ -691,7 +717,7 @@ pub fn group_norm_film_act_backward(
     let mut base_spec = Spec::new().bool("VEC4", dwb_vec4).f16(half).subgroups(sg);
     if with_act {
         base_spec = spec_with_opt_f16(
-            base_spec.u32("ACT", act.code()).bool("HAS_W", weight.is_some()),
+            base_spec.u32("ACT", act.code()).bool("HAS_W", weight.is_some()).bool("HAS_B", bias.is_some()),
             weight,
             bias,
             None,

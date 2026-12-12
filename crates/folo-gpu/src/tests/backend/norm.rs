@@ -66,7 +66,7 @@ fn layer_norm_and_rms_norm_match_cpu() {
                 &[randn(&[rows, 16], 410 + rows as u64), randn(&[16], 411), randn(&[16], 412)],
                 &need,
                 &randn(&[rows, 16], 413),
-                1e-3,
+                5e-4,
                 2e-4,
                 &format!("ln sel rows={rows} {need:?}"),
                 |v| v[0].layer_norm(Some(&v[1]), Some(&v[2]), 1e-5),

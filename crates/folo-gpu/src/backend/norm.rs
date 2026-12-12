@@ -401,7 +401,7 @@ impl GpuBackend {
             check_film_param(self, fp, dtype, n, c, op)?;
         }
         let has_film = film_scale.is_some() || film_shift.is_some();
-        if has_film || act != NormAct::None {
+        if op == "group_norm_film_act" || has_film || act != NormAct::None {
             let need_slots = if has_film { 7 } else { 5 };
             if self.ctx.caps().max_storage_buffers < need_slots {
                 return Err(Error::NotSupported { op, backend: super::BACKEND_NAME });
@@ -468,8 +468,14 @@ impl GpuBackend {
         check_f32_stats(self, &stats, stats_len, op, "stats length mismatch")?;
         let [need_x, need_w, need_b, need_fs, need_fb] = need;
         let has_film = film_scale.is_some() || film_shift.is_some() || need_fs || need_fb;
-        if has_film || act != NormAct::None {
-            let need_slots = if has_film { 8 } else { 7 };
+        if op == "group_norm_film_act_backward" || has_film || act != NormAct::None {
+            let need_slots = if has_film {
+                8
+            } else if act != NormAct::None {
+                7
+            } else {
+                5
+            };
             if self.ctx.caps().max_storage_buffers < need_slots {
                 return Err(Error::NotSupported { op, backend: super::BACKEND_NAME });
             }

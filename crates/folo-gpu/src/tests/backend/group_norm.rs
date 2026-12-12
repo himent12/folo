@@ -47,7 +47,13 @@ fn group_norm_matches_cpu_all_paths() {
 
     let (x, w, b) =
         (randn(&[2, 8, 3, 5], 1101), randn(&[8], 1102).add_scalar(1.0).unwrap(), randn(&[8], 1103));
-    check_one(dev, &x, 2e-4, 2e-4, "gn none", |t| t.group_norm(4, None, None, 1e-5));
+    for (shape, g, seed) in
+        [(&[2usize, 8, 3, 5][..], 4, 1101), (&[2, 8, 4, 4], 4, 1105), (&[1, 12, 4, 6], 3, 1106)]
+    {
+        check_one(dev, &randn(shape, seed), 2e-4, 2e-4, &format!("gn none {shape:?}"), |t| {
+            t.group_norm(g, None, None, 1e-5)
+        });
+    }
     check(dev, &[x.clone(), w.clone()], 2e-4, 2e-4, "gn w-only", |v| {
         v[0].group_norm(4, Some(&v[1]), None, 1e-5)
     });

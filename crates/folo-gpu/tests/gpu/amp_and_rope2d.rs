@@ -9,8 +9,8 @@ use folo_nn::{
 };
 
 use super::{
-    TEST_LOCK, assert_close, assert_plan_replays, assert_registered, copy_module_tensors, f32s, gpu_dev,
-    leaf, private_dev, private_no_f16_dev, quant_f16, to_dev, trace_ops,
+    TEST_LOCK, assert_close, assert_plan_replays, assert_registered, copy_module_tensors, f32s, leaf,
+    private_dev, private_no_f16_dev, quant_f16, shared_gpu_locked, to_dev, trace_ops,
 };
 
 #[test]
@@ -310,7 +310,7 @@ fn conv2d_and_linear_amp_parity_no_full_tensor_bias_casts_and_no_f16_overflow() 
 #[test]
 fn matmul_scaled_as_and_reduce_sum_as_tc_and_non_tc_parity() {
     let _lk = TEST_LOCK.read().unwrap();
-    let Some((dev_shared, ctx_shared)) = gpu_dev() else { return };
+    let Some((_shared_lk, ctx_shared, dev_shared)) = shared_gpu_locked() else { return };
     if !ctx_shared.caps().shader_f16 {
         return;
     }

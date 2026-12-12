@@ -58,7 +58,7 @@ pub(crate) fn is_usable_adapter(ctx: &GpuContext) -> bool {
     true
 }
 
-pub(crate) fn gpu_dev() -> Option<(Device, GpuContext)> {
+fn gpu_dev() -> Option<(Device, GpuContext)> {
     let ctx = GpuContext::shared().map_err(|e| eprintln!("note: skipping GPU test, no adapter: {e}")).ok()?;
     if !is_usable_adapter(&ctx) {
         return None;
