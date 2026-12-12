@@ -69,6 +69,7 @@ fn swarm_bootstrap_pins_source_and_exports_the_token_only_to_serve() {
     for source in [None, Some(sha.as_str())] {
         let code = script(true, source).unwrap();
         assert!(code.contains("export FOLO_TOKEN\nexport FOLO_COLAB_SWARM_WORKER=1\nfolo serve"));
+        assert!(code.contains("wait -n \"$FOLO_PID\" \"$TUNNEL_PID\""));
         assert_eq!(code.contains(&format!("/tar.gz/{sha}")), source.is_some());
         assert_eq!(code.contains("cargo +stable build --locked"), source.is_some());
         assert_eq!(code.contains("$BASE/install.sh"), source.is_none());

@@ -1,5 +1,6 @@
 //! Training loop: polling/mirroring the worker run, handling stop/deadline/preemption, and updating instance cost.
 
+use std::sync::{OnceLock, mpsc};
 use std::time::Instant;
 
 use folo_api::{CloudInstanceStatus, Run};
@@ -13,14 +14,63 @@ use super::{ATTEMPTS, COST_EVERY, Exec, Halt, failed};
 
 impl Exec {
     pub(super) fn train(&mut self, client: &Client) -> std::result::Result<Outcome, Halt> {
+        let reason = OnceLock::new();
+        if self.private.swarm_instances.is_empty() {
+            return self.follow_training(client, &reason);
+        }
+        let monitor = self.training_monitor();
+        let run_id = self.private.run_id.clone().expect("a training cloud run has a worker run");
+        let result = std::thread::scope(|scope| {
+            let (completion, done) = mpsc::channel();
+            let reason = &reason;
+            scope.spawn(move || monitor.watch_training(client, &run_id, done, reason));
+            let result = self.follow_training(client, reason);
+            drop(completion);
+            result
+        });
+        // The leader may already have stopped (or vanished) by the time a stalled
+        // mirror returns. Preserve the initiating failure and any collection errors.
+        if matches!(result, Err(Halt::LetGo))
+            || result.as_ref().is_ok_and(|o| o.status == folo_api::RunStatus::Completed)
+        {
+            return result;
+        }
+        match reason.into_inner() {
+            Some(Halt::Failed(mut primary)) => {
+                if let Err(Halt::Failed(other)) = result
+                    && let Some(message) = other.error
+                {
+                    let original = primary.error.get_or_insert_with(|| "Colab supervision failed".into());
+                    original.push_str(&format!("; {message}"));
+                }
+                Err(Halt::Failed(primary))
+            }
+            Some(halt @ Halt::Preempted(_)) if !self.is_stopping() && !self.past_deadline() => {
+                if self.instance_ended() {
+                    return Err(self.lost_by_hand());
+                }
+                if let Err(Halt::Failed(other)) = result
+                    && let Some(message) = other.error
+                {
+                    self.warn(message);
+                }
+                Err(halt)
+            }
+            _ => result,
+        }
+    }
+
+    fn follow_training(
+        &mut self,
+        client: &Client,
+        reason: &OnceLock<Halt>,
+    ) -> std::result::Result<Outcome, Halt> {
         let run_id = self.private.run_id.clone().expect("a training cloud run has a worker run");
         let t = self.core.tuning.clone();
         let (mut stop_requested_at, mut stop_acked, mut stop_warned, mut time_up) =
             (None, false, false, false);
         let (mut wait, mut unreachable, mut gone) = (t.poll, None::<Instant>, None::<Instant>);
         let (mut answered, mut cost_at) = (false, Instant::now());
-        let mut watch = super::swarm::Supervision::new(t.swarm_check_every);
-        let mut swarm_halt = None;
         let end = loop {
             self.reap_copy();
             if self.core.halt.is_on() {
@@ -30,9 +80,7 @@ impl Exec {
                 return Err(self.lost_by_hand());
             }
             let stopping = self.is_stopping();
-            if stop_requested_at.is_none() && !stopping && !self.past_deadline() {
-                swarm_halt = self.supervise_swarm(&mut watch);
-            }
+            let swarm_halt = reason.get();
             if stop_requested_at.is_none() && (stopping || self.past_deadline() || swarm_halt.is_some()) {
                 time_up = !stopping && swarm_halt.is_none();
                 if time_up {
@@ -132,12 +180,7 @@ impl Exec {
             self.wait(wait)?;
         };
         let outcome = self.collect(client, &run_id, end, time_up)?;
-        if outcome.status != folo_api::RunStatus::Completed
-            && let Some(halt) = swarm_halt
-        {
-            return Err(halt);
-        }
-        if outcome.status == folo_api::RunStatus::Failed && self.follower_lost()? {
+        if outcome.status == folo_api::RunStatus::Failed && reason.get().is_none() && self.follower_lost()? {
             let msg = "a Colab swarm worker disappeared";
             return Err(self.preempt_or_lost(stop_requested_at.is_none(), msg.into(), msg.into()));
         }

@@ -187,6 +187,9 @@ cargo build --release --locked -p folo-cli --features embed-web
 Without the first step the binary still builds (cargo prints a warning) but its Playground can only run models on
 the server. `FOLO_WEB_DIST=/path/to/dist` embeds another build of the Studio; `FOLO_GIT_SHA` and
 `SOURCE_DATE_EPOCH` override the commit and build date that `folo --version` reports.
+The release workflow also passes `FOLO_RELEASE_TAG=v<version>` for tagged and draft releases so Colab
+swarms can use the matching Linux binary even when the build container lacks Git or the tag has yet to be
+published. Leave this unset for development builds. They select a matching Git tag or the exact public source.
 
 ## Checking a build
 On a release binary (from a dry run's artifact, a draft's assets or a local build):

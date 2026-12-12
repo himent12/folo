@@ -196,14 +196,17 @@ impl Release {
     }
 
     fn release_for_retry(&mut self) -> Option<String> {
-        self.release_followers();
+        self.release_together(|| {
+            if let Some(id) = &self.instance {
+                self.terminate_instance(
+                    id,
+                    "releasing the preempted instance before resuming on a new worker",
+                    "released",
+                    "the preempted instance",
+                );
+            }
+        });
         let id = self.instance.take()?;
-        self.terminate_instance(
-            &id,
-            "releasing the preempted instance before resuming on a new worker",
-            "released",
-            "the preempted instance",
-        );
         if !self.prior_instances.contains(&id) {
             self.prior_instances.push(id.clone());
         }
@@ -219,16 +222,16 @@ impl Release {
             c.ended_in = ended_in(c.ended_in, c.phase);
             (c.unanswered_since, c.phase, c.progress) = (None, CloudPhase::Releasing, None);
         });
-        self.release_followers();
-        match self.instance.take() {
+        self.release_together(|| match self.instance.as_deref() {
             Some(id)
-                if self.terminate_instance(&id, "terminating the instance", "terminated", "the instance") =>
+                if self.terminate_instance(id, "terminating the instance", "terminated", "the instance") =>
             {
-                self.sync_cost(Some(&id), true);
+                self.sync_cost(Some(id), true);
             }
             Some(_) => {}
             None => self.sync_cost(None, false),
-        }
+        });
+        self.instance = None;
         self.entry.update_cloud(|c| c.phase = CloudPhase::Released);
     }
 

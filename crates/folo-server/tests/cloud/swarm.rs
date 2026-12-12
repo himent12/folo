@@ -127,7 +127,10 @@ fn three_swarm_workers_share_one_epoch_and_one_checkpoint() {
 #[test]
 #[ignore = "manual loopback communication benchmark (docs/CLOUD.md)"]
 fn swarm_loopback_overhead() {
-    for size in [1, 2] {
+    let width = std::env::var("FOLO_TEST_CLOUD_WORKERS")
+        .map_or(2, |s| s.parse().expect("FOLO_TEST_CLOUD_WORKERS must be a worker count"));
+    assert!((2..=folo_server::api::MAX_SWARM_SIZE).contains(&width));
+    for size in [1, width] {
         let e = Env::new("cloud-swarm-overhead");
         e.cloud.swarm.store(size > 1, Ordering::SeqCst);
         let ds = e
@@ -152,8 +155,12 @@ fn swarm_loopback_overhead() {
         let elapsed = start.elapsed();
         let metrics = e.metrics(&run.id);
         assert_eq!(epochs(&metrics), [1, 2]);
+        assert_eq!(e.instances().len(), size as usize);
+        let file = folo_nn::io::ModelFile::open(e.weights(&run.id).join("last.folo")).unwrap();
+        let state = file.checkpoint().unwrap();
+        assert_eq!(state.epoch, 2);
+        assert_eq!(state.train["swarm_size"].as_u64().unwrap_or(1), u64::from(size));
         if amp {
-            let file = folo_nn::io::ModelFile::open(e.weights(&run.id).join("last.folo")).unwrap();
             let state = &file.metadata().extra[folo_vision::train::AMP_KEY];
             let scaler = folo_nn::GradScaler::from_json(state).unwrap();
             eprintln!("AMP loss scale {}, {} skipped steps", scaler.scale(), scaler.skipped_steps());
@@ -211,6 +218,86 @@ fn swarm_retries_a_balance_blip_and_drains_checkpoints_if_balance_runs_out() {
 }
 
 #[test]
+#[ignore = "manual multi-runtime balance and checkpoint acceptance (docs/CLOUD.md)"]
+fn swarm_stops_during_a_stalled_mirror_and_recovers_best_when_last_cannot_publish() {
+    let e = Env::tuning("cloud-swarm-stalled-mirror", |t| t.swarm_check_every = Duration::from_millis(50));
+    let id = held_pair(&e);
+    let gates = &e.cloud.gates;
+    gates.metrics.store(true, Ordering::SeqCst);
+    until("metrics request held", || (gates.metrics_held.load(Ordering::SeqCst) > 0).then_some(()));
+    let weights = e.weights(&id);
+    assert!(!weights.join("best.folo").exists());
+    std::fs::create_dir(weights.join(".last.folo.final.download")).unwrap();
+    e.cloud.fail(Call::Balance, Fault::Fail(ErrorKind::Refused), 1);
+    until("independent stop request", || (gates.stop_requests.load(Ordering::SeqCst) > 0).then_some(()));
+    gates.metrics.store(false, Ordering::SeqCst);
+    let done = e.finish(&id);
+    assert_eq!((done.status, done.error_code.as_deref()), (RunStatus::Failed, Some("cloud_refused")));
+    let error = done.error.unwrap();
+    assert!(error.contains("Balance") && error.contains("last.folo"), "{error}");
+    for file in ["last.folo", "best.folo"] {
+        folo_nn::io::ModelFile::open(weights.join(file)).unwrap();
+    }
+    assert_eq!(e.cloud.live(), 0);
+}
+
+#[test]
+#[ignore = "manual multi-runtime lifecycle acceptance (docs/CLOUD.md)"]
+fn swarm_manual_stop_does_not_wait_for_a_pending_balance_probe() {
+    let e = Env::tuning("cloud-swarm-pending-probe", |t| t.swarm_check_every = Duration::from_millis(50));
+    let id = held_pair(&e);
+    e.cloud.hold(Call::Balance);
+    let before = e.cloud.calls(Call::Balance);
+    until("pending balance probe", || (e.cloud.calls(Call::Balance) > before).then_some(()));
+    e.store.stop_run(&id).unwrap();
+    let done = e.finish(&id);
+    assert_eq!((done.status, e.cloud.live()), (RunStatus::Stopped, 0));
+    e.cloud.release(Call::Balance);
+}
+
+#[test]
+#[ignore = "manual multi-runtime lifecycle acceptance (docs/CLOUD.md)"]
+fn swarm_continuation_never_advertises_a_fresh_paid_command_even_after_restart() {
+    let e = Env::new("cloud-swarm-continue-cli");
+    let id = held_pair(&e);
+    e.store.stop_run(&id).unwrap();
+    let stopped = e.finish(&id);
+    let checkpoint = format!("m_{}-last", id.trim_start_matches("run_"));
+    e.cloud.fail(Call::Balance, Fault::Fail(ErrorKind::Refused), 1);
+    let continued = e.store.continue_run(&checkpoint, stopped.config).unwrap();
+    assert_eq!(e.finish(&continued.id).status, RunStatus::Failed);
+    assert_eq!(e.store.run_cli(&continued.id).unwrap_err().body.code, "invalid_config");
+    e.store.shutdown();
+    drop(e.store);
+    let reopened = super::harness::plane(&e.home, &e.cloud, super::harness::fast());
+    let error = reopened.run_cli(&continued.id).unwrap_err();
+    assert_eq!(error.body.code, "invalid_config");
+    assert!(error.body.message.contains("checkpoint"));
+    assert_eq!((e.cloud.calls(Call::Launch), e.cloud.live()), (2, 0));
+}
+
+#[test]
+#[ignore = "manual multi-runtime lifecycle acceptance (docs/CLOUD.md)"]
+fn swarm_recovers_when_the_leader_also_disappears_while_draining() {
+    let e = Env::tuning("cloud-swarm-group-loss", |t| t.swarm_check_every = Duration::from_millis(50));
+    let id = held_pair(&e);
+    let leader = e.run(&id).cloud.unwrap().instance_id.unwrap();
+    let rank = e.instances().into_iter().find(|i| i.id == leader).unwrap();
+    let n = rank.provider_ref.unwrap().strip_prefix("pod-").unwrap().parse::<usize>().unwrap() - 1;
+    e.cloud.gates.weights.store(true, Ordering::SeqCst);
+    e.cloud.kill(1 - n);
+    until("collection after losing follower", || {
+        (e.cloud.gates.weights_held.load(Ordering::SeqCst) > 0).then_some(())
+    });
+    e.cloud.kill(n);
+    e.cloud.gates.weights.store(false, Ordering::SeqCst);
+    e.cloud.hold_epochs(false);
+    let done = e.finish(&id);
+    assert_eq!(done.status, RunStatus::Completed, "{:?}", log_of(&e.store, &id));
+    assert_eq!((epochs(&e.metrics(&id)), e.cloud.live(), e.instances().len()), (vec![1, 2], 0, 4));
+}
+
+#[test]
 #[ignore = "manual multi-runtime lifecycle acceptance (docs/CLOUD.md)"]
 fn swarm_detects_disappearance_even_while_the_leader_is_between_epochs() {
     let e = Env::tuning("cloud-swarm-liveness", |t| {
@@ -232,7 +319,16 @@ fn swarm_detects_disappearance_even_while_the_leader_is_between_epochs() {
 fn swarm_stop_and_resume_preserves_width_and_releases_both_attempts() {
     let e = Env::new("cloud-swarm-resume");
     let id = held_pair(&e);
+    let instances = e.instances();
+    e.cloud.hold(Call::Terminate);
     e.store.stop_run(&id).unwrap();
+    until("both deletions started before either returned", || {
+        instances
+            .iter()
+            .all(|i| e.cloud.calls_with(Call::Terminate, i.provider_ref.as_ref().unwrap()) > 0)
+            .then_some(())
+    });
+    e.cloud.release(Call::Terminate);
     let stopped = e.finish(&id);
     assert_eq!((stopped.status, stopped.epoch, e.cloud.live()), (RunStatus::Stopped, 1, 0));
     let err = e.store.resume_run(&id, serde_json::json!({"compute":null}).as_object().unwrap()).unwrap_err();

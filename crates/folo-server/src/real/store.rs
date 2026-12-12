@@ -153,6 +153,13 @@ impl Store for RealStore {
     fn run_cli(&self, id: &str) -> Result<CliCommand> {
         let e = self.runs.get(id)?;
         let config = e.run().config;
+        if config.compute.as_ref().is_some_and(|c| c.swarm_size > 1) && e.started_from_checkpoint() {
+            return Err(Error::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_config",
+                "folo train --cloud cannot continue a checkpoint. Use the run API with checkpoint instead.",
+            ));
+        }
         let mut cli_config = config.clone();
         let dir = e.dir();
         if let Some(optimizer) = crate::cli::recorded_optimizer(dir) {

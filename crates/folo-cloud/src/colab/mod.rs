@@ -303,10 +303,13 @@ trap cleanup EXIT
 trap 'exit 143' TERM INT
 
 # Arm local deadline watchdog early so setup stalls or disconnects interrupt foreground commands and run cleanup.
-# Ignore TERM inside the watchdog and skip $BASHPID so it never terminates itself before signaling $$.
+# Disarm the timer on normal cleanup. Once it has fired, finish enforcing the deadline.
 (
+  sleep {watchdog_s} &
+  TIMER_PID=$!
+  trap 'kill "$TIMER_PID" 2>/dev/null || true; exit 0' TERM
+  wait "$TIMER_PID"
   trap '' TERM
-  sleep {watchdog_s}
   log "deadline reached"
   kill -TERM $$ 2>/dev/null || true
   for p in $(pgrep -P $$ 2>/dev/null || true); do
@@ -420,10 +423,13 @@ if [ "$HEALTH_OK" -ne 1 ]; then
   log "error: timed out waiting for folo serve /api/health"
   exit 1
 fi
+kill -0 "$FOLO_PID" "$TUNNEL_PID"
 printf '%s\n' "$TUNNEL_URL" > "$URL_FILE.tmp"
 mv "$URL_FILE.tmp" "$URL_FILE"
 log "worker published to $URL_FILE"
-wait "$FOLO_PID"
+# Losing either process invalidates this endpoint. EXIT removes the URL, records the
+# failure for the controller and stops the other process even on a clean child exit.
+wait -n "$FOLO_PID" "$TUNNEL_PID"
 "#
     ))
 }

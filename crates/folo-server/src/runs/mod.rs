@@ -51,6 +51,8 @@ struct RunFile {
     dataset: DatasetRef,
     #[serde(default)]
     weights: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    from_checkpoint: bool,
     #[serde(default)]
     val_offset: u64,
     #[serde(default)]

@@ -183,6 +183,8 @@ impl Exec {
                 .core
                 .ledger
                 .update(&record.id, |i| (i.status, i.ended) = (CloudInstanceStatus::Terminating, None));
+            // The cancellation sweep may have run before the provider returned this ID.
+            let _ = self.core.terminate_once(&record.id);
             return Err(self.lost_by_hand());
         }
         self.interrupted()?;

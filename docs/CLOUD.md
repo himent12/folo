@@ -359,8 +359,9 @@ additional time. An absent USD price does not mean free compute. FOLO checks the
 [usage endpoint as Google's CLI](https://github.com/googlecolab/google-colab-cli/blob/main/src/colab_cli/client.py)
 before allocating, again before training and about once a minute while following training. A missing or
 empty balance blocks startup. During training FOLO retries temporary errors up to three times while still
-following the run. If the balance stays unknown or is empty, FOLO asks the leader to stop and collects
-the available `last.folo` and `best.folo` before releasing the group. Keep the controller online to enforce
+following the run. These checks continue even if a metrics download stalls. If the balance stays unknown
+or is empty, FOLO asks the leader to stop and tries to save both `last.folo` and `best.folo` independently
+before releasing the group. Keep the controller online to enforce
 the limit and confirm deletion. If the controller
 goes offline, the workers can keep training. Restart it on the same data directory to resume supervision.
 Check Colab's runtime manager if the controller cannot reconnect.
@@ -402,11 +403,12 @@ change the count, start a fresh run using the saved weights. For local acceptanc
 `cargo test -p folo-server --test cloud swarm -- --include-ignored --test-threads=1` exercises real HTTP workers,
 quota and balance refusal, checkpoint collection during balance exhaustion, manual termination, controller
 restart, stop, resume and replacement over loopback. Add `--nocapture` to see the
-`swarm_loopback_overhead` measurements for one and two CPU workers sharing the same host. These isolate
-communication overhead on a small model. To exercise GPU transfers as well, run
+`swarm_loopback_overhead` measurements for one and two CPU workers sharing the same host. Set
+`FOLO_TEST_CLOUD_WORKERS=8` to test the largest group. These measurements isolate communication overhead
+on a small model. To exercise GPU transfers as well, run
 `FOLO_TEST_CLOUD_GPU=1 cargo test -p folo-server --test cloud swarm::swarm_loopback_overhead -- --exact --ignored --nocapture`.
 Add `FOLO_TEST_CLOUD_AMP=1` to exercise mixed-precision training and inspect the saved loss scaler on a
-supported GPU. Both workers use the same physical GPU in this test. Measure speedup on separate Colab GPUs.
+supported GPU. All workers use the same physical GPU in this test. Measure speedup on separate Colab GPUs.
 
 ### `gcp`
 Launches an on-demand (`@standard`) or Spot (`@spot`) GPU VM per run on **Google Compute Engine**

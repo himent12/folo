@@ -128,7 +128,7 @@ impl Exchange for Worker {
     fn average(&self, block: Block, values: &mut [f32], stop: &AtomicBool) -> folo_vision::Result<()> {
         let g = self.group.get().expect("joined");
         if g.assignment.rank == 0 {
-            reduce::average(&g.peers, block, values, stop)
+            reduce::average(g, block, values, stop)
         } else {
             let key = Key::Data(block);
             if let Some(reply) = self.mailbox.exchange(key, reduce::encode(values), stop, g.deadline)? {
@@ -141,13 +141,13 @@ impl Exchange for Worker {
     }
 
     fn peer_scalers(&self, epoch: u32, stop: &AtomicBool) -> folo_vision::Result<Vec<folo_nn::GradScaler>> {
-        reduce::peer_scalers(&self.group.get().expect("joined").peers, epoch, stop)
+        reduce::peer_scalers(self.group.get().expect("joined"), epoch, stop)
     }
 
     fn finish(&self, boundary: &mut Boundary, stop: &AtomicBool) -> folo_vision::Result<()> {
         let g = self.group.get().expect("joined");
         if g.assignment.rank == 0 {
-            reduce::finish(&g.peers, boundary, stop)
+            reduce::finish(g, boundary, stop)
         } else {
             let scale = boundary.scaler.as_deref().unwrap_or("null").as_bytes().to_vec();
             if let Some(reply) = self.mailbox.exchange(Key::End(boundary.epoch), scale, stop, g.deadline)? {

@@ -8,6 +8,8 @@ use folo_client::Client;
 use folo_vision::train::swarm::{Block, Boundary};
 use folo_vision::{Error, Result};
 
+use super::Group;
+
 const POLL: Duration = Duration::from_millis(40);
 const TRANSIENT_GRACE: Duration = Duration::from_secs(30);
 
@@ -20,43 +22,47 @@ pub(super) fn decode(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
 }
 
 fn parallel<T: Send>(
-    peers: &[Client],
+    group: &Group,
     stop: &AtomicBool,
     call: impl Fn(&Client) -> folo_client::Result<Option<T>> + Sync,
 ) -> Result<Vec<T>> {
     let cancelled = AtomicBool::new(false);
-    let start = Instant::now();
+    let peers = &group.peers;
+    let collective_deadline = group.deadline.min(Instant::now() + super::TIMEOUT);
     std::thread::scope(|scope| {
         let run = |(i, client): (usize, &Client)| {
-            let mut transient = None;
+            // A healthy "not ready" reply starts a new grace window. Time spent inside
+            // the first stalled request counts against the same budget as its retries.
+            let mut deadline = collective_deadline.min(Instant::now() + TRANSIENT_GRACE);
             let mut delay = POLL;
             loop {
                 if stop.load(Ordering::Relaxed) || cancelled.load(Ordering::Relaxed) {
                     return Ok(None);
                 }
-                let failure = match call(client) {
+                if Instant::now() >= deadline {
+                    cancelled.store(true, Ordering::Relaxed);
+                    return Err(Error::Failed(format!("swarm worker {} timed out", i + 2)));
+                }
+                match call(&client.until(deadline)) {
                     Ok(Some(result)) => return Ok(Some(result)),
                     Ok(None) => {
-                        transient = None;
+                        deadline = collective_deadline.min(Instant::now() + TRANSIENT_GRACE);
                         delay = POLL;
-                        None
                     }
-                    Err(e)
-                        if e.is_transient()
-                            && transient.get_or_insert_with(Instant::now).elapsed() < TRANSIENT_GRACE =>
-                    {
+                    Err(e) if e.is_transient() => {
                         delay = (delay * 2).min(Duration::from_secs(2));
-                        None
                     }
                     // Never repeat a server-supplied error body or a credential in run logs.
-                    Err(e) => Some(format!("request failed ({})", e.status.map_or(0, |s| s.as_u16()))),
-                };
-                if failure.is_some() || start.elapsed() >= super::TIMEOUT {
-                    cancelled.store(true, Ordering::Relaxed);
-                    let reason = failure.unwrap_or_else(|| "timed out".into());
-                    return Err(Error::Failed(format!("swarm worker {} {reason}", i + 2)));
+                    Err(e) => {
+                        cancelled.store(true, Ordering::Relaxed);
+                        let status = e.status.map_or(0, |s| s.as_u16());
+                        return Err(Error::Failed(format!(
+                            "swarm worker {} request failed ({status})",
+                            i + 2
+                        )));
+                    }
                 }
-                let until = Instant::now() + delay;
+                let until = (Instant::now() + delay).min(deadline);
                 while Instant::now() < until {
                     if stop.load(Ordering::Relaxed) || cancelled.load(Ordering::Relaxed) {
                         return Ok(None);
@@ -76,29 +82,29 @@ fn parallel<T: Send>(
     })
 }
 
-fn broadcast(peers: &[Client], path: &str, bytes: &[u8], stop: &AtomicBool) -> Result<()> {
-    parallel(peers, stop, |c| Ok(c.put::<bool>(path, bytes)?.then_some(())))?;
+fn broadcast(group: &Group, path: &str, bytes: &[u8], stop: &AtomicBool) -> Result<()> {
+    parallel(group, stop, |c| Ok(c.put::<bool>(path, bytes)?.then_some(())))?;
     Ok(())
 }
 
-pub(super) fn average(peers: &[Client], block: Block, values: &mut [f32], stop: &AtomicBool) -> Result<()> {
+pub(super) fn average(group: &Group, block: Block, values: &mut [f32], stop: &AtomicBool) -> Result<()> {
     let path = format!(
         "/swarm/blocks/{}/{}/{}/{}/{}",
         block.epoch, block.batch, block.part, block.layout, block.images
     );
     let len = values.len() * 4;
-    let inputs = parallel(peers, stop, |c| {
+    let inputs = parallel(group, stop, |c| {
         let (_, bytes) = c.get_bytes_limited(&path, len as u64)?;
         Ok((!bytes.is_empty()).then_some(bytes))
     })?;
     if stop.load(Ordering::Relaxed) {
         return Ok(());
     }
-    if inputs.len() != peers.len() {
+    if inputs.len() != group.peers.len() {
         return Err(Error::Failed("incomplete swarm reduction".into()));
     }
     reduce(block, values, inputs)?;
-    broadcast(peers, &path, &encode(values), stop)
+    broadcast(group, &path, &encode(values), stop)
 }
 
 fn reduce(block: Block, values: &mut [f32], inputs: Vec<Vec<u8>>) -> Result<()> {
@@ -123,13 +129,9 @@ fn reduce(block: Block, values: &mut [f32], inputs: Vec<Vec<u8>>) -> Result<()> 
     Ok(())
 }
 
-pub(super) fn peer_scalers(
-    peers: &[Client],
-    epoch: u32,
-    stop: &AtomicBool,
-) -> Result<Vec<folo_nn::GradScaler>> {
+pub(super) fn peer_scalers(group: &Group, epoch: u32, stop: &AtomicBool) -> Result<Vec<folo_nn::GradScaler>> {
     let path = format!("/swarm/boundary/{epoch}");
-    let inputs = parallel(peers, stop, |c| {
+    let inputs = parallel(group, stop, |c| {
         let (_, bytes) = c.get_bytes_limited(&path, 4096)?;
         Ok((!bytes.is_empty()).then_some(bytes))
     })?;
@@ -144,14 +146,41 @@ pub(super) fn peer_scalers(
         .collect()
 }
 
-pub(super) fn finish(peers: &[Client], boundary: &Boundary, stop: &AtomicBool) -> Result<()> {
+pub(super) fn finish(group: &Group, boundary: &Boundary, stop: &AtomicBool) -> Result<()> {
     let path = format!("/swarm/boundary/{}", boundary.epoch);
-    broadcast(peers, &path, &serde_json::to_vec(boundary).expect("boundary serializes"), stop)
+    broadcast(group, &path, &serde_json::to_vec(boundary).expect("boundary serializes"), stop)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stalled_first_request_is_bounded_by_the_remaining_run_budget() {
+        // Keep the TCP listener open without answering. The worker request would
+        // otherwise wait for the client's full timeout, well past the group deadline.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = Client::with_timeouts(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        );
+        let group = Group {
+            assignment: super::super::Assignment {
+                name: "test".into(),
+                rank: 0,
+                size: 2,
+                images: 2,
+                budget_s: 1,
+                peers: vec![],
+            },
+            deadline: Instant::now() + Duration::from_millis(100),
+            peers: vec![client],
+        };
+        let error = peer_scalers(&group, 1, &AtomicBool::new(false)).unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(Instant::now() < group.deadline + Duration::from_secs(3));
+    }
 
     #[test]
     fn three_ranks_weight_the_uneven_tail_and_reject_missing_or_invalid_floats() {

@@ -233,24 +233,30 @@ impl Exec {
         self.reap_copy();
         self.copying = None;
         self.phase(CloudPhase::Collecting, "the run ended on the worker; copying its weights");
+        // This is our last chance to recover each checkpoint before releasing the
+        // runtime. A failed transfer or local rename must not skip the other file.
+        let mut errors = Vec::new();
         for last in [true, false] {
             match self.copy(client, run_id, last) {
                 Ok(_) => {}
                 Err(TransferError::Stopped) => return Err(Halt::LetGo),
                 Err(e) => {
                     let file = if last { "last.folo" } else { "best.folo" };
-                    if self.instance_state().is_some_and(|s| s.is_lost()) {
-                        let allow =
-                            !time_up && end.as_ref().is_some_and(|r| r.status == RunStatus::Completed);
-                        return Err(self.preempt_or_lost(
-                            allow,
-                            format!("copying weights/{file}: {e}; its instance disappeared before final weights were collected"),
-                            format!("copying weights/{file}: {e}; its instance is gone, so the weights copied so far stay (resume the run to continue from them)"),
-                        ));
-                    }
-                    return Err(failed("cloud_sync_failed", format!("copying weights/{file}: {e}")));
+                    errors.push(format!("copying weights/{file}: {e}"));
                 }
             }
+        }
+        if !errors.is_empty() {
+            let message = errors.join("; ");
+            if self.instance_state().is_some_and(|s| s.is_lost()) {
+                let allow = !time_up && end.as_ref().is_some_and(|r| r.status == RunStatus::Completed);
+                return Err(self.preempt_or_lost(
+                    allow,
+                    format!("{message}; its instance disappeared before final weights were collected"),
+                    format!("{message}; its instance is gone, so the weights copied so far stay (resume the run to continue from them)"),
+                ));
+            }
+            return Err(failed("cloud_sync_failed", message));
         }
         let outcome = match end {
             Some(r) => Outcome { status: r.status, error: r.error, error_code: r.error_code },

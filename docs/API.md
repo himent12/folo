@@ -826,7 +826,7 @@ i7-14700KF, scaled by compute to other sizes; `note` says which and how).
   mapping the server trains with (a test parses it with the real `folo` arguments and compares the configs).
   For a Colab swarm this command starts another **paid swarm** on the same connection using its registered
   dataset and model IDs, GPU offer, swarm size, wall-time limit and any explicit disk and retry settings.
-  When a setting such as custom patience requires a local-only CLI flag, the endpoint returns
+  When the swarm was created with `checkpoint` or a setting such as custom patience requires a local-only CLI flag, the endpoint returns
   `400 invalid_config`. Use the run API in that case. For other runs, the command repeats the local recipe.
   `--data` is the dataset's folder on the server's machine, with `--format yolo|coco` when it was registered with
   one (so a folder holding both reads the same); `--weights` is the published name for published weights,

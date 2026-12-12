@@ -252,7 +252,8 @@ impl Colab {
     // Only a tagged build can assume the versioned installer has this worker protocol.
     // For a checkout use the exact public source. Explicit mirrors remain authoritative.
     fn worker_source(&self, base: &str, swarm: bool) -> Result<Option<&'static str>> {
-        let problem = self.download_problem(base);
+        let problem =
+            if swarm && needs_source(base, TAGGED, false) { None } else { self.download_problem(base) };
         if swarm && needs_source(base, TAGGED, problem.is_some()) {
             let sha = env!("FOLO_SOURCE_REVISION");
             if !sha.is_empty()

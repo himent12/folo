@@ -13,25 +13,24 @@ use folo_data::{Dataset as _, LoadedDataset};
 use super::{Exec, Halt, Outcome, Private, Release, Synced, failed, worker_run_name};
 use crate::swarm::{Assignment, Peer};
 
+type Probe = mpsc::Receiver<folo_cloud::Result<Option<String>>>;
+
 /// Periodic supervision is independent of the foreground worker and checkpoint polls.
-pub(super) struct Supervision {
+struct Supervision {
     next: Instant,
+    pending: Option<Probe>,
     missed: u32,
     suspect: Option<String>,
-}
-
-impl Supervision {
-    pub(super) fn new(interval: Duration) -> Self {
-        Self { next: Instant::now() + interval, missed: 0, suspect: None }
-    }
 }
 
 impl Release {
     /// A failed launch or panic can happen before the coordinator has learned all the
     /// instance IDs. Include every live record for the run, also after a process restart.
-    pub(super) fn release_followers(&self) {
+    /// Start the leader's release alongside the followers so no slow deletion keeps
+    /// other paid runtimes alive.
+    pub(super) fn release_together<T>(&self, leader: impl FnOnce() -> T) -> T {
         if !self.entry.run().config.compute.is_some_and(|c| c.swarm_size > 1) {
-            return;
+            return leader();
         }
         let members = self.core.ledger.list_without_pruning();
         thread::scope(|scope| {
@@ -50,7 +49,8 @@ impl Release {
                     });
                 }
             }
-        });
+            leader()
+        })
     }
 }
 
@@ -66,34 +66,96 @@ impl Exec {
             .map_err(|e| failed(e.code(), e.message))
     }
 
-    /// Check all followers together so a slow provider doesn't delay shutdown once per GPU.
-    fn missing_follower(&self) -> Option<String> {
-        let values = self.c.connection.values();
-        thread::scope(|scope| {
-            let probes: Vec<_> = self
-                .private
-                .swarm_instances
-                .iter()
-                .map(|id| {
-                    scope.spawn(|| {
-                        let r = self.core.ledger.get(id).ok()?.provider_ref?;
-                        let state = self.c.provider.state(&values, &r).ok()?;
-                        state.is_lost().then(|| id.clone())
-                    })
-                })
-                .collect();
-            probes.into_iter().find_map(|p| p.join().expect("Colab state probe"))
-        })
+    // At most one read-only probe per watcher. It owns only a provider connection and
+    // runtime references. Releasing the paid group never waits for a provider read,
+    // and late replies cannot mutate this run or the next attempt.
+    fn probe(&self, balance: bool) -> Probe {
+        let c = self.c.clone();
+        let refs: Vec<_> = self
+            .private
+            .swarm_instances
+            .iter()
+            .filter_map(|id| self.core.ledger.get(id).ok()?.provider_ref)
+            .collect();
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let values = c.connection.values();
+            if balance && let Err(e) = c.provider.check_swarm_balance(&values) {
+                let _ = tx.send(Err(e));
+                return;
+            }
+            let missing = thread::scope(|scope| {
+                let probes: Vec<_> = refs
+                    .iter()
+                    .map(|r| scope.spawn(|| c.provider.state(&values, r).ok()?.is_lost().then(|| r.clone())))
+                    .collect();
+                probes.into_iter().find_map(|p| p.join().expect("Colab state probe"))
+            });
+            let _ = tx.send(Ok(missing));
+        });
+        rx
+    }
+
+    pub(super) fn training_monitor(&self) -> Self {
+        let mut monitor = self.follower();
+        monitor.private.instance_id.clone_from(&self.private.instance_id);
+        monitor.private.swarm_instances.clone_from(&self.private.swarm_instances);
+        monitor
+    }
+
+    pub(super) fn watch_training(
+        &self,
+        client: &Client,
+        run_id: &str,
+        done: mpsc::Receiver<()>,
+        reason: &OnceLock<Halt>,
+    ) {
+        let t = &self.core.tuning;
+        let mut watch = Supervision {
+            next: Instant::now() + t.swarm_check_every,
+            pending: None,
+            missed: 0,
+            suspect: None,
+        };
+        let tick = t.poll.min(Duration::from_millis(250));
+        while let Err(RecvTimeoutError::Timeout) = done.recv_timeout(tick) {
+            if self.core.halt.is_on()
+                || self.entry.run().cloud.is_some_and(|c| c.phase == folo_api::CloudPhase::Collecting)
+            {
+                return;
+            }
+            if !self.is_stopping() && !self.past_deadline() {
+                let Some(halt) = self.supervise_swarm(&mut watch) else { continue };
+                let _ = reason.set(halt);
+            }
+            // The coordinator may be inside a slow metrics request. Signal the leader
+            // independently. The coordinator still retries and drains the final files.
+            let stop = format!("/runs/{}/stop", folo_client::encode(run_id));
+            let _ = client.until(Instant::now() + Duration::from_secs(5)).post_empty::<folo_api::Run>(&stop);
+            return;
+        }
     }
 
     /// Return a reason to stop *after* draining the leader's metrics and final checkpoints.
-    pub(super) fn supervise_swarm(&self, watch: &mut Supervision) -> Option<Halt> {
-        if self.private.swarm_instances.is_empty() || Instant::now() < watch.next {
+    fn supervise_swarm(&self, watch: &mut Supervision) -> Option<Halt> {
+        if Instant::now() < watch.next {
             return None;
         }
         let t = &self.core.tuning;
-        match self.c.provider.check_swarm_balance(&self.c.connection.values()) {
-            Ok(()) => watch.missed = 0,
+        let pending = watch.pending.get_or_insert_with(|| self.probe(true));
+        let reply = match pending.try_recv() {
+            Ok(reply) => reply,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Some(failed("cloud_sync_failed", "Colab supervision failed"));
+            }
+        };
+        watch.pending = None;
+        let missing = match reply {
+            Ok(missing) => {
+                watch.missed = 0;
+                missing
+            }
             Err(e) if e.kind == folo_cloud::ErrorKind::Unavailable && watch.missed < 3 => {
                 watch.missed += 1;
                 if watch.missed == 1 {
@@ -106,8 +168,7 @@ impl Exec {
                 self.warn("Colab paid balance exhausted or unverifiable. Stopping and collecting weights.");
                 return Some(failed(e.code(), e.message));
             }
-        }
-        let missing = self.missing_follower();
+        };
         if missing.is_some() && missing == watch.suspect {
             let msg = "a Colab swarm worker disappeared";
             self.warn("Colab confirmed a worker is gone. Stopping and collecting weights.");
@@ -235,7 +296,8 @@ impl Exec {
         let ((client, synced), others) = prepared?;
         self.interrupted()?;
         self.check_balance()?;
-        let budget_s = self.ensure_deadline()?.as_secs_f64().ceil() as u64;
+        let remaining = self.ensure_deadline()?.as_secs_f64().ceil() as u64;
+        let budget_s = remaining.clamp(1, folo_api::MAX_MAX_HOURS as u64 * 3600);
         let run = self.entry.run();
         let name = worker_run_name(&run.name, &run.id);
         let mut peers = Vec::with_capacity(others.len());
@@ -286,9 +348,18 @@ impl Exec {
                     (t.poll * (1 << (attempt - 1))).min(until.saturating_duration_since(Instant::now())),
                 )?;
             }
-            self.interrupted()?;
-            if self.missing_follower().is_some() {
-                return Ok(true);
+            if self.core.halt.is_on() {
+                return Err(Halt::LetGo);
+            }
+            if self.instance_ended() {
+                return Err(self.lost_by_hand());
+            }
+            if self.is_stopping() || self.past_deadline() {
+                break;
+            }
+            let probe = self.probe(false);
+            if let Ok(Ok(Some(_))) = probe.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                return Ok(!self.is_stopping() && !self.past_deadline());
             }
         }
         Ok(false)

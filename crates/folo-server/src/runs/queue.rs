@@ -204,6 +204,7 @@ impl Runs {
             run,
             dataset,
             weights,
+            from_checkpoint: checkpoint.is_some(),
             val_offset,
             epochs_done: 0,
             last_metrics: None,

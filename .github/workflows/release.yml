@@ -31,6 +31,8 @@ on:
       - scripts/install.ps1
       - scripts/build-wasm.sh
       - crates/folo-cli/build.rs
+      - crates/folo-cloud/build.rs
+      - crates/build_git.rs
       - crates/folo-server/build.rs
       - crates/folo-server/src/web.rs
   workflow_dispatch:
@@ -217,6 +219,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       FOLO_GIT_SHA: ${{ github.sha }}
+      FOLO_RELEASE_TAG: ${{ (github.event_name == 'push' || inputs.draft) && needs.plan.outputs.tag || '' }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"
       EXE: ${{ matrix.exe }}
       TARGET: ${{ matrix.target }}
@@ -259,7 +262,7 @@ jobs:
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
             -v "$CARGO_TARGET_DIR:$CARGO_TARGET_DIR" \
             -v "$(rustc --print sysroot):/opt/rust:ro" \
-            -e CARGO_TARGET_DIR -e CARGO_TERM_COLOR -e FOLO_GIT_SHA -e TARGET \
+            -e CARGO_TARGET_DIR -e CARGO_TERM_COLOR -e FOLO_GIT_SHA -e FOLO_RELEASE_TAG -e TARGET \
             -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
             "$UBUNTU_2204" bash -c '
               set -euo pipefail
@@ -333,6 +336,9 @@ jobs:
   # A separate job: a desktop failure never blocks the CLI release (the release job only requires `cli`).
   desktop:
     needs: plan
+    env:
+      FOLO_GIT_SHA: ${{ github.sha }}
+      FOLO_RELEASE_TAG: ${{ (github.event_name == 'push' || inputs.draft) && needs.plan.outputs.tag || '' }}
     runs-on: ${{ fromJSON((!github.event.pull_request.head.repo.fork && vars.RUNS_ON_WINDOWS) || '"windows-latest"') }}
     timeout-minutes: 90
     defaults:

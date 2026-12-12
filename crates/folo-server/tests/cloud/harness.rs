@@ -23,7 +23,7 @@ pub(super) use super::common::{Live, patch_json, wait_sync};
 const TIMEOUT: Duration = Duration::from_secs(600);
 pub(super) const SECRET: &str = "test-secret-key-0123456789";
 
-/// Explicit local acceptance only. Both HTTP workers share the host GPU (docs/CLOUD.md).
+/// Explicit local acceptance only. All HTTP workers share the host GPU (docs/CLOUD.md).
 fn gpu_acceptance() -> bool {
     static GPU: OnceLock<bool> = OnceLock::new();
     *GPU.get_or_init(|| {
@@ -71,6 +71,9 @@ pub(super) struct Gates {
     pub(super) cut: AtomicBool,
     pub(super) weights: AtomicBool,
     pub(super) weights_held: AtomicU32,
+    pub(super) metrics: AtomicBool,
+    pub(super) metrics_held: AtomicU32,
+    pub(super) stop_requests: AtomicU32,
 }
 
 async fn hold_while(flag: &AtomicBool, counter: &AtomicU32) {
@@ -88,6 +91,12 @@ async fn proxy_gate(
     next: Next,
 ) -> Response {
     let path = req.uri().path().to_string();
+    if path.ends_with("/metrics") {
+        hold_while(&g.metrics, &g.metrics_held).await;
+    }
+    if path.ends_with("/stop") {
+        g.stop_requests.fetch_add(1, Ordering::SeqCst);
+    }
     if path.ends_with("/weights") {
         hold_while(&g.weights, &g.weights_held).await;
     }
