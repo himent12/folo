@@ -280,6 +280,12 @@ impl FoloApp {
         let trigger = div()
             .id(key)
             .track_focus(&fh)
+            .when(window.accessibility_requested(), |d| {
+                d.when_some(
+                    super::accessibility::dropdown(key, selected, hl, open, &dead),
+                    |d, (name, role)| d.accessible(name, role),
+                )
+            })
             .relative()
             .h(px(trigger_h))
             .w_full()

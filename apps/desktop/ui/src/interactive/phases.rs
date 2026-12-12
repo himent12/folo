@@ -293,10 +293,10 @@ impl Interactivity {
                                 window.insert_window_control_hitbox(area, hitbox.clone());
                             }
                             #[cfg(windows)]
-                            if let (Some((name, role)), Some(handle)) =
-                                (self.accessible, &self.tracked_focus_handle)
+                            if let (Some(control), Some(handle)) =
+                                (self.accessible.take(), &self.tracked_focus_handle)
                             {
-                                window.record_control(hitbox, handle, name, role, &self.click_listeners);
+                                window.record_control(hitbox, handle, control, &self.click_listeners);
                             }
                             self.paint_mouse_listeners(hitbox, element_state.as_mut(), window);
                             self.paint_scroll_listener(hitbox, &style, window);

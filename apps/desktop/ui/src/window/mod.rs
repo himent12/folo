@@ -380,6 +380,18 @@ impl Window {
         }
     }
 
+    /// Whether a native assistive client requested this window's control tree.
+    pub fn accessibility_requested(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.platform_window.accessibility().is_some_and(|bridge| bridge.listening())
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     /// Keeps drawing: the window is dirty again right after this frame (animations).
     pub fn request_animation_frame(&mut self) {
         self.animation_frame_requested = true;

@@ -155,19 +155,30 @@ The winit backend's shared code (events, keys, the custom caption, presenting) a
 
 `window/accessibility.rs` records explicitly named controls during paint. The Win32 backend in
 `platform/windows/accessibility/` exposes them in Tab order, including their clipped bounds, keyboard focus,
-enabled state and Invoke or Toggle pattern. Use `.accessible("Public label", AccessibleRole::Button)` with
-`.track_focus` and a single click listener. A disabled button with a Tab stop keeps its name and has no
-click listener. Use static names only. Never pass an element key, path, user content or input value.
+enabled state and supported patterns. Use `.accessible("Public label", AccessibleRole::Button)` with
+`.track_focus` and a single click listener for Invoke. Disabled buttons keep their name and Tab stop
+without a click listener. Named switches use Toggle. For a number or slider, add `.on_accessible_value`
+to support writing through Value or RangeValue. Without a setter the value is read-only. Build dynamic
+descriptions only when `window.accessibility_requested()` is true. There is no provider on winit,
+headless or in `FOLO_UI_OFFSCREEN` mode.
 
-Desktop opts in shared buttons with static labels, icon buttons with static tips, named switches,
-sidebar navigation and collapse, the connection link, command search and static breadcrumb links.
-Dynamic labels, text fields, lists, selects, sliders, charts and custom screen controls are outside
-this initial tree. There is no provider on winit, headless or in `FOLO_UI_OFFSCREEN` mode.
+Keep names static and values explicitly public. Never pass element keys, paths, IDs, arbitrary labels,
+secrets or free-form text. Desktop's shared controls opt in as follows.
+
+- New run exposes the name field for focus only. Epochs, final epochs without mosaic, learning rate and
+  maximum hours expose their numeric text when shown. Invalid nonnumeric input stays private.
+- Selected New run, Playground and Run controls expose slider ranges and the current segmented choice.
+  Focus a segmented control and use the arrows. Dropdowns support ExpandCollapse and announce option
+  positions, including the highlighted position while open. Use arrows to browse and Enter to select.
+- Focus Training charts on a Run to read the epoch and values. Left and Right step through epochs,
+  Up and Down switch metrics, Home and End jump, and Escape clears the cursor. Loss reports raw values
+  for visible series, including when the plotted curve is smoothed.
 
 Run `ui\examples\uia-smoke.ps1 -Exe "$env:CARGO_TARGET_DIR\debug\folo-desktop.exe"` from
 `apps/desktop` after building Desktop. It runs the demo and a .NET UI Automation client on a private
 desktop via `tools/sandbox-run.ps1`. The client verifies navigation, focus, bounds, opening and closing
-a dialog, rejection of stale and disabled actions, and the state change of a switch. UI Automation clients
+a dialog, numeric edits, sliders, dropdowns, segmented choices, the Run readout, rejection of stale and
+disabled actions and the state change of a switch. UI Automation clients
 can activate a window even when it is off screen. Use this sandbox for real client checks.
 
 ## System appearance

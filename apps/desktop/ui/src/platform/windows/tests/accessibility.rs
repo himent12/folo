@@ -121,3 +121,110 @@ fn uia_uses_current_visible_controls_and_rejects_stale_actions() {
         assert!(fragment.Navigate(NavigateDirection_FirstChild).is_err());
     }
 }
+
+struct Form {
+    edit: FocusHandle,
+    range: FocusHandle,
+    result: Rc<Cell<f32>>,
+    max: f32,
+}
+
+impl Render for Form {
+    fn render(&mut self, w: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let edit = self.result.clone();
+        let range = self.result.clone();
+        div().size_full().flex().when(w.accessibility_requested(), |d| {
+            d.child(
+                div()
+                    .track_focus(&self.edit)
+                    .size(px(30.))
+                    .accessible(
+                        "Count",
+                        AccessibleRole::Number { value: self.result.get().to_string().into() },
+                    )
+                    .on_accessible_value(move |v, w, _| {
+                        let AccessibleValue::Number(text) = v else { panic!("wrong action") };
+                        edit.set(text.parse().unwrap());
+                        w.refresh();
+                    }),
+            )
+            .child(
+                div()
+                    .track_focus(&self.range)
+                    .size(px(30.))
+                    .accessible(
+                        "Range",
+                        AccessibleRole::Slider { value: self.result.get(), min: 0., max: self.max, step: 1. },
+                    )
+                    .on_accessible_value(move |v, w, _| {
+                        let AccessibleValue::Range(value) = v else { panic!("wrong action") };
+                        range.set(*value);
+                        w.refresh();
+                    }),
+            )
+        })
+    }
+}
+
+#[test]
+fn uia_edits_are_window_local_and_revalidated_before_dispatch() {
+    use ::windows::core::w;
+    let open = |platform: &Rc<super::WindowsPlatform>, result: Rc<Cell<f32>>| {
+        let (app, handle, hwnd) = open_app(platform, |_, cx| {
+            cx.new(|cx| Form {
+                edit: cx.focus_handle().tab_stop(true),
+                range: cx.focus_handle().tab_stop(true),
+                result,
+                max: 10.,
+            })
+        });
+        let root: IRawElementProviderFragment = app
+            .update(|cx| {
+                handle.update(cx, |_, w, _| {
+                    w.platform_window.accessibility().unwrap().root_provider().unwrap().cast().unwrap()
+                })
+            })
+            .unwrap();
+        app.update(|cx| cx.update_window(handle.into(), |_, w, cx| w.draw(cx))).unwrap();
+        (app, handle, hwnd, root)
+    };
+    let (a, b) = (Rc::new(Cell::new(1.)), Rc::new(Cell::new(2.)));
+    let (pa, pb) = (platform(), platform());
+    let (app, handle, hwnd, root) = open(&pa, a.clone());
+    let (_other, _, other_hwnd, _other_root) = open(&pb, b.clone());
+    // SAFETY: local COM interfaces on hidden windows. No OS input or focus changes.
+    unsafe {
+        let edit = root.Navigate(NavigateDirection_FirstChild).unwrap();
+        let value: IValueProvider = edit.cast().unwrap();
+        let range: IRangeValueProvider = root.Navigate(NavigateDirection_LastChild).unwrap().cast().unwrap();
+        assert!(edit.cast::<IInvokeProvider>().unwrap().Invoke().is_err());
+        assert!(value.SetValue(w!("private text")).is_err());
+        assert!(range.SetValue(f64::NAN).is_err());
+        assert!(range.SetValue(11.).is_err());
+        value.SetValue(w!("3")).unwrap();
+        pump();
+        app.update(|cx| cx.update_window(handle.into(), |_, w, cx| w.draw(cx))).unwrap();
+        assert_eq!((a.get(), b.get()), (3., 2.));
+        assert_eq!(value.Value().unwrap().to_string(), "3");
+        assert_eq!(range.Value().unwrap(), 3.);
+        range.SetValue(8.).unwrap();
+        value.SetValue(w!("4")).unwrap();
+        app.update(|cx| {
+            handle.update(cx, |form, w, cx| {
+                form.max = 6.;
+                form.edit = cx.focus_handle().tab_stop(true);
+                w.refresh();
+            })
+        })
+        .unwrap();
+        pump();
+        assert_eq!((a.get(), b.get()), (3., 2.));
+        assert!(value.SetValue(w!("4")).is_err());
+        range.SetValue(5.).unwrap();
+        destroy(hwnd);
+        pump();
+        assert!(range.SetValue(6.).is_err());
+        assert_eq!((a.get(), b.get()), (3., 2.));
+        destroy(other_hwnd);
+    }
+}

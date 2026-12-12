@@ -1,7 +1,8 @@
 //! The UI-thread half of accessibility. Click listeners live for one frame, never in COM.
 use crate::{
-    AccessibleRole, App, Bounds, ClickEvent, FocusHandle, FocusId, Hitbox, HitboxBehavior, HitboxId, Pixels,
-    Window, interactive::ClickListener,
+    AccessibleRole, AccessibleValue, App, Bounds, ClickEvent, FocusHandle, FocusId, Hitbox, HitboxBehavior,
+    HitboxId, Pixels, Window,
+    interactive::{AccessibleControl, ClickListener, ValueListener},
 };
 
 pub(crate) struct Control {
@@ -11,16 +12,31 @@ pub(crate) struct Control {
     pub(crate) role: AccessibleRole,
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) click: Option<ClickListener>,
+    pub(crate) setter: Option<ValueListener>,
     tab_index: isize,
     tab_slot: usize,
     hitbox: HitboxId,
 }
 
-#[derive(Clone, Copy)]
+impl Control {
+    pub(crate) fn enabled(&self) -> bool {
+        match self.role {
+            AccessibleRole::Button | AccessibleRole::Link { .. } | AccessibleRole::Toggle { .. } => {
+                self.click.is_some()
+            }
+            AccessibleRole::ComboBox { enabled, .. } | AccessibleRole::Choice { enabled, .. } => enabled,
+            _ => true,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) enum Request {
     Snapshot,
     Focus(u64),
     Activate(u64),
+    Expand(u64, bool),
+    SetValue(u64, AccessibleValue),
 }
 
 impl Window {
@@ -34,11 +50,11 @@ impl Window {
         &mut self,
         hitbox: &Hitbox,
         handle: &FocusHandle,
-        name: &'static str,
-        role: AccessibleRole,
+        control: AccessibleControl,
         clicks: &[ClickListener],
     ) {
-        if self.platform_window.accessibility().is_none()
+        let AccessibleControl { name, role, setter } = control;
+        if !self.accessibility_requested()
             || self.element_opacity <= 0.0
             || name.is_empty()
             || clicks.len() > 1
@@ -62,6 +78,7 @@ impl Window {
             focus: handle.id,
             name,
             role,
+            setter,
             bounds,
             click: clicks.first().cloned(),
             tab_index: stop.tab_index,
@@ -97,7 +114,8 @@ impl Window {
             return;
         }
         if matches!(request, Request::Snapshot) {
-            self.publish_controls();
+            // The first client opts the view into producing dynamic metadata.
+            self.draw(cx);
             return;
         }
         // As with keyboard dispatch, flush invalidations before resolving the target. Never
@@ -105,16 +123,41 @@ impl Window {
         if self.dirty.get() {
             self.draw(cx);
         }
-        let id = match request {
-            Request::Focus(id) | Request::Activate(id) => id,
+        let id = match &request {
+            Request::Focus(id)
+            | Request::Activate(id)
+            | Request::Expand(id, _)
+            | Request::SetValue(id, _) => *id,
             Request::Snapshot => return,
         };
         let Some(control) = self.rendered_frame.controls.iter().find(|c| c.id == id && id != 0) else {
             return;
         };
+        if !control.enabled() && !matches!(request, Request::Focus(_)) {
+            return;
+        }
+        if let Request::SetValue(_, value) = request {
+            // Revalidate the current range after a redraw, before calling the current listener.
+            let valid = match (&control.role, &value) {
+                (AccessibleRole::Number { .. }, AccessibleValue::Number(_)) => true,
+                (AccessibleRole::Slider { min, max, .. }, AccessibleValue::Range(x)) => {
+                    (min..=max).contains(&x)
+                }
+                _ => false,
+            };
+            if valid && let Some(set) = control.setter.clone() {
+                set(&value, self, cx);
+            }
+            return;
+        }
+        if let Request::Expand(_, target) = request
+            && !matches!(control.role, AccessibleRole::ComboBox { expanded, .. } if expanded != target)
+        {
+            return;
+        }
         let (focus, bounds, click) = (control.focus, control.bounds, control.click.clone());
         self.focus_id(focus);
-        if matches!(request, Request::Activate(_))
+        if matches!(request, Request::Activate(_) | Request::Expand(..))
             && let Some(click) = click
         {
             let propagate = std::mem::replace(&mut cx.propagate_event, true);

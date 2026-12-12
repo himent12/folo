@@ -2,9 +2,9 @@
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
-    AnyElement, Context, Div, Entity, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, canvas, div, px, relative,
+    AccessibleRole, AccessibleValue, AnyElement, Context, Div, Entity, Focusable, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Window, canvas, div, px, relative,
 };
 
 use super::select::{OnSelect, resolve_disabled};
@@ -176,6 +176,14 @@ impl FoloApp {
         content
             .id(SharedString::from(key.to_string()))
             .track_focus(&fh)
+            .when(key == "run-charts" && window.accessibility_requested(), |d| {
+                let value = if fh.is_focused(window) {
+                    self.run_chart_readout(step)
+                } else {
+                    "Focus to inspect metrics".into()
+                };
+                d.accessible("Training charts", AccessibleRole::Chart { value })
+            })
             .relative()
             .on_action(cx.listener(move |this, _: &crate::app::Dismiss, _, cx| {
                 let cur = this.cursor_mut(cursor);
@@ -247,6 +255,22 @@ impl FoloApp {
         div()
             .id(key)
             .track_focus(&fh)
+            .when(
+                window.accessibility_requested() && span.is_finite() && span > 0. && value.is_finite(),
+                |d| {
+                    d.when_some(super::accessibility::slider_name(key), |d, name| {
+                        d.accessible(
+                            name,
+                            AccessibleRole::Slider { value: value.clamp(min, max), min, max, step },
+                        )
+                        .on_accessible_value(cx.listener(move |this, v, _, cx| {
+                            if let AccessibleValue::Range(x) = v {
+                                this.adjust_slider(key, (*x - min) / span, cx);
+                            }
+                        }))
+                    })
+                },
+            )
             .relative()
             .w_full()
             .h(px(28.))
@@ -278,11 +302,7 @@ impl FoloApp {
                     "end" => 1.0,
                     _ => return,
                 };
-                let prev_iou = this.play_iou;
-                this.set_slider(key, next.clamp(0.0, 1.0), cx);
-                if key == "play-iou" && (this.play_iou - prev_iou).abs() > f32::EPSILON {
-                    this.on_play_iou_changed(cx);
-                }
+                this.adjust_slider(key, next, cx);
                 cx.stop_propagation();
             }))
             .child(
@@ -339,6 +359,14 @@ impl FoloApp {
                         .when(ring, |d| d.child(focus_ring(&t, 7.))),
                 ),
             )
+    }
+
+    fn adjust_slider(&mut self, key: &str, fraction: f32, cx: &mut Context<Self>) {
+        let prev_iou = self.play_iou;
+        self.set_slider(key, fraction.clamp(0., 1.), cx);
+        if key == "play-iou" && (self.play_iou - prev_iou).abs() > f32::EPSILON {
+            self.on_play_iou_changed(cx);
+        }
     }
 
     /// Map a slider fraction in `0..=1` to its quantized state value.
@@ -549,6 +577,12 @@ impl FoloApp {
         div()
             .id(SharedString::from(key.to_string()))
             .track_focus(&fh)
+            .when(window.accessibility_requested(), |d| {
+                d.when_some(
+                    super::accessibility::choice(key, options.get(selected).copied(), !usable.is_empty()),
+                    |d, (name, role)| d.accessible(name, role),
+                )
+            })
             .relative()
             .h(px(tsize::CONTROL_MD))
             .p(px(2.))

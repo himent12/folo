@@ -1,5 +1,6 @@
 //! Interactive controls: focus activation, tooltips, buttons, chips, switches, inputs, and selects.
 
+mod accessibility;
 mod inputs;
 #[cfg(test)]
 mod key_tests;
@@ -197,6 +198,7 @@ impl FoloApp {
         let t = theme(cx);
         let (on_click, click_fh) = (action.clone(), fh.clone());
         el.track_focus(&fh)
+            .when(key == "nr-adv", |d| d.accessible("Advanced options", AccessibleRole::Button))
             .relative()
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 if ev.is_keyboard() {

@@ -296,6 +296,9 @@ impl FoloApp {
         cx: &Context<Self>,
     ) -> Div {
         let fh = input.read(cx).focus_handle(cx);
+        if window.accessibility_requested() {
+            input.read(cx).label_for_render(self.dialog_field(&input));
+        }
         let (ring, focused) = (self.ring(&fh, window), fh.is_focused(window));
         div()
             .relative()

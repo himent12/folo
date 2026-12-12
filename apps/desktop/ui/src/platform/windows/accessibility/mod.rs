@@ -21,7 +21,7 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Node {
     id: u64,
     focus: FocusId,
@@ -29,6 +29,7 @@ struct Node {
     role: AccessibleRole,
     bounds: UiaRect,
     enabled: bool,
+    writable: bool,
 }
 
 #[derive(Default)]
@@ -44,7 +45,7 @@ struct Tree {
 
 impl Tree {
     fn node(&self, id: u64) -> Result<Node> {
-        self.nodes.iter().find(|n| n.id == id).copied().ok_or_else(unavailable)
+        self.nodes.iter().find(|n| n.id == id).cloned().ok_or_else(unavailable)
     }
 
     fn focus(&self) -> Option<u64> {
@@ -73,17 +74,17 @@ impl Shared {
         unsafe { PostMessageW(Some(self.hwnd()), WM_FOLO_ACCESSIBILITY, WPARAM(0), LPARAM(0)) }
     }
 
-    fn request(&self, id: u64, activate: bool) -> Result<()> {
+    fn request(&self, id: u64, request: Request) -> Result<()> {
         let mut tree = self.tree.lock();
         let node = tree.node(id)?;
-        if (activate && !node.enabled) || !self.enabled() {
+        if (!matches!(request, Request::Focus(_)) && !node.enabled) || !self.enabled() {
             return Err(Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTENABLED as i32)));
         }
         if tree.pending.len() >= 64 {
             return Err(Error::from_hresult(HRESULT(UIA_E_TIMEOUT as i32)));
         }
         self.post()?;
-        tree.pending.push_back(if activate { Request::Activate(id) } else { Request::Focus(id) });
+        tree.pending.push_back(request);
         Ok(())
     }
 }
@@ -99,7 +100,7 @@ pub struct Accessibility {
     listening: Cell<bool>,
     structure_changed: Cell<bool>,
     focus_changed: Cell<bool>,
-    toggle_changes: RefCell<Vec<(u64, bool)>>,
+    changes: RefCell<Vec<(u64, AccessibleRole, AccessibleRole)>>,
 }
 
 impl Accessibility {
@@ -110,7 +111,7 @@ impl Accessibility {
             listening: Cell::new(false),
             structure_changed: Cell::new(false),
             focus_changed: Cell::new(false),
-            toggle_changes: Default::default(),
+            changes: Default::default(),
         }
     }
 
@@ -148,6 +149,7 @@ impl Accessibility {
         tree.nodes.clear();
         tree.pending.clear();
         tree.focused = None;
+        self.changes.borrow_mut().clear();
     }
 
     pub(super) fn close(&self) {
@@ -178,18 +180,17 @@ impl Accessibility {
         for (index, control) in controls.iter_mut().enumerate() {
             // Never recycle a provider for a different slot, route, label, role or focus handle.
             // Toggle state, current page and geometry alone do not change identity.
-            let previous = tree.nodes.get(index).copied().filter(|n| {
+            let previous = tree.nodes.get(index).filter(|n| {
                 tree.scope == scope
                     && n.focus == control.focus
                     && n.name == control.name
-                    && n.enabled == control.click.is_some()
+                    && n.enabled == control.enabled()
+                    && n.writable == control.setter.is_some()
                     && std::mem::discriminant(&n.role) == std::mem::discriminant(&control.role)
             });
             control.id = if let Some(node) = previous {
-                if let AccessibleRole::Toggle { on } = control.role
-                    && node.role != control.role
-                {
-                    self.toggle_changes.borrow_mut().push((node.id, on));
+                if node.role != control.role {
+                    self.changes.borrow_mut().push((node.id, node.role.clone(), control.role.clone()));
                 }
                 node.id
             } else {
@@ -204,9 +205,10 @@ impl Accessibility {
             let node = Node {
                 id: control.id,
                 name: control.name,
-                role: control.role,
+                role: control.role.clone(),
                 focus: control.focus,
-                enabled: control.click.is_some(),
+                enabled: control.enabled(),
+                writable: control.setter.is_some(),
                 bounds: UiaRect {
                     left: (b.left().0 * scale).round().into(),
                     top: (b.top().0 * scale).round().into(),
@@ -226,7 +228,7 @@ impl Accessibility {
 
     // Raise events outside paint and the lock. UIA may synchronously ask for the tree again.
     fn notify(&self, structure: bool, focus: bool) {
-        if (structure || focus || !self.toggle_changes.borrow().is_empty())
+        if (structure || focus || !self.changes.borrow().is_empty())
             && !self.structure_changed.get()
             && !self.focus_changed.get()
             && self.shared.post().is_err()
@@ -247,11 +249,11 @@ impl Accessibility {
         }
         let structure = self.structure_changed.take();
         let focus = self.focus_changed.take();
-        let toggles = self.toggle_changes.take();
+        let changes = self.changes.take();
         // SAFETY: no borrowed app or tree state. Provider objects own the shared metadata.
         unsafe {
             if !self.listening()
-                || (!structure && !focus && toggles.is_empty())
+                || (!structure && !focus && changes.is_empty())
                 || !UiaClientsAreListening().as_bool()
             {
                 return;
@@ -264,14 +266,9 @@ impl Accessibility {
                     0,
                 );
             }
-            for (id, on) in toggles {
+            for (id, old, new) in changes {
                 if self.shared.tree.lock().node(id).is_ok() {
-                    let _ = UiaRaiseAutomationPropertyChangedEvent(
-                        &provider::child(&self.shared, id),
-                        UIA_ToggleToggleStatePropertyId,
-                        &i32::from(!on).into(),
-                        &i32::from(on).into(),
-                    );
+                    provider::raise_changes(&provider::child(&self.shared, id), &old, &new);
                 }
             }
             let id = self.shared.tree.lock().focus();
