@@ -17,182 +17,97 @@ import Segmented from '$lib/ui/Segmented';
 import Stat from '$lib/ui/Stat';
 import StatusBadge from '$lib/ui/StatusBadge';
 import HorizonTable from './HorizonTable';
-import { formatPsnr, formatWorldSize } from './worldCanvas';
+import { CHECKPOINT_OPTIONS, formatPsnr, formatWorldSize, ROLLOUT_METRIC_OPTIONS } from './worldCanvas';
 
-export type WorldPlaygroundTarget =
-  | { kind: 'model'; modelId: string }
-  | { kind: 'run'; runId: string; checkpoint: WorldCheckpointKind };
-
-export interface ResolvedWorldSample {
-  sample: WorldSample;
-  src: string;
+export type WorldPlaygroundTarget = { kind: 'model'; modelId: string } | { kind: 'run'; runId: string; checkpoint: WorldCheckpointKind };
+export interface ResolvedWorldSample { sample: WorldSample; src: string; }
+interface WorldRunDetailProps {
+  run: WorldRun; steps: WorldStep[]; epochs: WorldEpoch[]; samples: ResolvedWorldSample[];
+  error: unknown; onOpenPlayground: (target: WorldPlaygroundTarget) => void;
 }
-
-export interface WorldRunDetailProps {
-  run: WorldRun;
-  steps: WorldStep[];
-  epochs: WorldEpoch[];
-  samples: ResolvedWorldSample[];
-  error: unknown;
-  onOpenPlayground: (target: WorldPlaygroundTarget) => void;
-}
-
-type RolloutChartMetric = 'psnr' | 'ssim';
 
 const CANONICAL_HORIZONS = [1, 4, 8, 16] as const;
 const HORIZON_COLORS = ['var(--chart-1)', 'var(--chart-2)', 'var(--chart-3)', 'var(--chart-4)'];
-const ROLLOUT_METRIC_OPTIONS: { value: RolloutChartMetric; label: string }[] = [
-  { value: 'psnr', label: 'PSNR' },
-  { value: 'ssim', label: 'SSIM' },
-];
-const CHECKPOINT_OPTIONS: { value: WorldCheckpointKind; label: string }[] = [
-  { value: 'best', label: 'best' },
-  { value: 'last', label: 'last' },
-];
 
 export default function WorldRunDetail(props: WorldRunDetailProps) {
-  const rolloutMetric = signal<RolloutChartMetric>('psnr');
+  const rolloutMetric = signal<'psnr' | 'ssim'>('psnr');
   const checkpoint = signal<WorldCheckpointKind>('best');
   let lastRunId: string | null = null;
 
-  // Keep checkpoint default aligned with the selected run and what it actually has on disk
   effect(() => {
     const r = props.run;
     untrack(() => {
-      if (r.id !== lastRunId) {
-        lastRunId = r.id;
-        checkpoint.set(r.has_best ? 'best' : 'last');
-        return;
-      }
+      if (r.id !== lastRunId) { lastRunId = r.id; checkpoint.set(r.has_best ? 'best' : 'last'); return; }
       if (r.has_best && !r.has_checkpoint) checkpoint.set('best');
       else if (!r.has_best && r.has_checkpoint) checkpoint.set('last');
       else if (r.has_best && r.has_checkpoint && checkpoint.get() !== 'best' && checkpoint.get() !== 'last') checkpoint.set('best');
     });
   });
 
-  const evalEpochs = computed(() => {
-    const measured = props.epochs.filter((e) => e.rollout.length > 0);
-    return measured.length ? measured : props.epochs;
-  });
-  const latestEpoch = computed(() => {
-    const list = evalEpochs.get();
-    return list.length ? list[list.length - 1]! : null;
-  });
-  const sizeLabel = computed(() => formatWorldSize(props.run.config.width, props.run.config.height, props.run.config.imgsz));
-  const memChannels = computed(() => props.run.config.memory_channels ?? 0);
-  const bpttSteps = computed(() => props.run.config.bptt_steps ?? 1);
-  const isLatent = computed(() => Boolean(props.run.config.vae_id));
-  const isCloud = computed(() => Boolean(props.run.cloud || props.run.config.compute));
-  const canPlayRun = computed(() => Boolean(props.run.has_best || props.run.has_checkpoint));
-  const canPlay = computed(() => canPlayRun.get() || Boolean(props.run.model_id));
-  const hasBothCheckpoints = computed(() => Boolean(props.run.has_best && props.run.has_checkpoint));
+  const evalEpochs = computed(() => { const m = props.epochs.filter((e) => e.rollout.length > 0); return m.length ? m : props.epochs; });
+  const latestEpoch = computed(() => evalEpochs.get().at(-1) ?? null);
+  const canPlay = computed(() => Boolean(props.run.has_best || props.run.has_checkpoint || props.run.model_id));
 
   const lossSeries = computed<Series[]>(() => [
-    {
-      id: 'total', label: 'Total', color: 'var(--chart-1)', fill: true,
-      points: props.steps.map((s) => ({ x: s.step, y: s.loss.total })),
-    },
-    {
-      id: 'flow', label: 'Flow', color: 'var(--chart-2)', dashed: true,
-      points: props.steps.map((s) => ({ x: s.step, y: s.loss.flow })),
-    },
+    { id: 'total', label: 'Total', color: 'var(--chart-1)', fill: true, points: props.steps.map((s) => ({ x: s.step, y: s.loss.total })) },
+    { id: 'flow', label: 'Flow', color: 'var(--chart-2)', dashed: true, points: props.steps.map((s) => ({ x: s.step, y: s.loss.flow })) },
   ]);
-
   const rolloutHorizons = computed<number[]>(() => {
-    const seen = new Set<number>();
-    for (const ep of props.epochs) {
-      for (const h of ep.rollout) seen.add(h.horizon);
-    }
+    const seen = new Set(props.epochs.flatMap((ep) => ep.rollout.map((h) => h.horizon)));
     const canonical = CANONICAL_HORIZONS.filter((h) => seen.has(h));
-    if (canonical.length > 0) return [...canonical];
-    return [...seen].sort((a, b) => a - b).slice(0, 4);
+    return canonical.length ? [...canonical] : [...seen].sort((a, b) => a - b).slice(0, 4);
   });
-
   const rolloutSeries = computed<Series[]>(() => {
     const metric = rolloutMetric.get();
     return rolloutHorizons.get().map((horizon, idx) => ({
-      id: `h${horizon}`,
-      label: `${horizon}-step`,
-      color: HORIZON_COLORS[idx % HORIZON_COLORS.length]!,
-      fill: idx === 0,
-      dashed: idx >= 2,
+      id: `h${horizon}`, label: `${horizon}-step`, color: HORIZON_COLORS[idx % HORIZON_COLORS.length]!, fill: idx === 0, dashed: idx >= 2,
       points: props.epochs.flatMap((ep) => {
-        const entry = ep.rollout.find((h) => h.horizon === horizon);
-        if (!entry) return [];
-        const y = metric === 'psnr' ? entry.psnr : entry.ssim;
-        return y !== null && Number.isFinite(y) ? [{ x: ep.epoch, y }] : [];
+        const y = ep.rollout.find((h) => h.horizon === horizon)?.[metric];
+        return y !== undefined && y !== null && Number.isFinite(y) ? [{ x: ep.epoch, y }] : [];
       }),
     }));
   });
-
   const ssimDomain = computed<[number, number]>(() => {
-    let min = 0;
-    for (const s of rolloutSeries.get()) {
-      for (const p of s.points) {
-        if (p.y < min) min = p.y;
-      }
-    }
+    const min = Math.min(0, ...rolloutSeries.get().flatMap((s) => s.points.map((p) => p.y)));
     return min < 0 ? [Math.max(-1, Math.floor(min * 10) / 10), 1] : [0, 1];
   });
-
   const acsSeries = computed<Series[]>(() => [
-    {
-      id: 'acs_acc', label: 'ACS accuracy', color: 'var(--chart-3)', fill: true,
-      points: evalEpochs.get().map((e) => ({ x: e.epoch, y: e.acs_acc * 100 })),
-    },
+    { id: 'acs_acc', label: 'ACS accuracy', color: 'var(--chart-3)', fill: true, points: evalEpochs.get().map((e) => ({ x: e.epoch, y: e.acs_acc * 100 })) },
   ]);
 
   function openPlayground() {
     const r = props.run;
     if (r.has_best || r.has_checkpoint) {
-      const ckpt: WorldCheckpointKind = r.has_best && r.has_checkpoint
-        ? checkpoint.peek()
-        : r.has_best ? 'best' : 'last';
-      props.onOpenPlayground({ kind: 'run', runId: r.id, checkpoint: ckpt });
-    } else if (r.model_id) {
-      props.onOpenPlayground({ kind: 'model', modelId: r.model_id });
-    }
+      props.onOpenPlayground({ kind: 'run', runId: r.id, checkpoint: r.has_best && r.has_checkpoint ? checkpoint.peek() : r.has_best ? 'best' : 'last' });
+    } else if (r.model_id) props.onOpenPlayground({ kind: 'model', modelId: r.model_id });
   }
 
   return (
     <div class="run-detail" data-world-run-detail>
-      {/* Selected Run Header + Badges + One-Click Mid-Run Playground */}
       <Panel pad="none">
         <div class="detail-head">
           <div class="head-left">
             <h2 class="detail-name">{props.run.name}</h2>
             <StatusBadge run={props.run} />
             <Ident value={props.run.config.arch} />
-            <Badge>{sizeLabel.get()}</Badge>
-            {memChannels.get() > 0 ? <Badge>{`mem ${memChannels.get()}ch`}</Badge> : null}
-            {bpttSteps.get() > 1 ? <Badge>{`BPTT ${bpttSteps.get()}`}</Badge> : null}
-            {isLatent.get() ? <Badge tone="accent">Latent</Badge> : null}
+            <Badge>{formatWorldSize(props.run.config.width, props.run.config.height, props.run.config.imgsz)}</Badge>
+            {(props.run.config.memory_channels ?? 0) > 0 ? <Badge>{`mem ${props.run.config.memory_channels}ch`}</Badge> : null}
+            {(props.run.config.bptt_steps ?? 1) > 1 ? <Badge>{`BPTT ${props.run.config.bptt_steps}`}</Badge> : null}
+            {props.run.config.vae_id ? <Badge tone="accent">Latent</Badge> : null}
             <span class="sampler">{`${props.run.config.solver} · ${props.run.config.denoise_steps} steps`}</span>
-            {isCloud.get() ? (
+            {props.run.cloud || props.run.config.compute ? (
               <Badge tone="info">
                 <Cloud size={12} strokeWidth={1.75} aria-hidden="true" />
-                <span>
-                  {props.run.cloud
-                    ? `Cloud · ${props.run.cloud.offer.gpu} · ${phaseLabel(props.run.cloud.phase)}`
-                    : 'Cloud'}
-                </span>
+                <span>{props.run.cloud ? `Cloud · ${props.run.cloud.offer.gpu} · ${phaseLabel(props.run.cloud.phase)}` : 'Cloud'}</span>
               </Badge>
             ) : null}
           </div>
           {canPlay.get() ? (
             <div class="play-acts" data-world-run-playground>
-              {hasBothCheckpoints.get() ? (
-                <Segmented<WorldCheckpointKind>
-                  label="Checkpoint for Playground"
-                  size="sm"
-                  value={checkpoint.get()}
-                  onchange={(v) => checkpoint.set(v)}
-                  options={CHECKPOINT_OPTIONS}
-                />
+              {props.run.has_best && props.run.has_checkpoint ? (
+                <Segmented<WorldCheckpointKind> label="Checkpoint for Playground" size="sm" value={checkpoint.get()} onchange={(v) => checkpoint.set(v)} options={CHECKPOINT_OPTIONS} />
               ) : null}
-              <Button size="sm" icon={Play} onclick={openPlayground}>
-                Test in Playground
-              </Button>
+              <Button size="sm" icon={Play} onclick={openPlayground}>Test in Playground</Button>
             </div>
           ) : null}
         </div>
@@ -207,58 +122,31 @@ export default function WorldRunDetail(props: WorldRunDetailProps) {
       </Panel>
 
       {props.run.error ? <ErrorState compact error={props.run.error} title="Training error" /> : null}
-
       {props.error ? <ErrorState compact error={props.error} title="Could not load run metrics" /> : null}
 
       <div class="charts-grid">
         <Panel title="Training loss" meta="by step">
           <LineChart label="World training loss by step" series={lossSeries.get()} height={200} xInteger />
         </Panel>
-        <Panel
-          title="Rollout horizon decay"
-          meta="by epoch"
-          actions={() => (
-            <Segmented<RolloutChartMetric>
-              label="Rollout decay metric"
-              size="sm"
-              value={rolloutMetric.get()}
-              onchange={(v) => rolloutMetric.set(v)}
-              options={ROLLOUT_METRIC_OPTIONS}
-            />
-          )}
-        >
+        <Panel title="Rollout horizon decay" meta="by epoch" actions={() => (
+          <Segmented label="Rollout decay metric" size="sm" value={rolloutMetric.get()} onchange={(v) => rolloutMetric.set(v)} options={ROLLOUT_METRIC_OPTIONS} />
+        )}>
           <LineChart
             label={rolloutMetric.get() === 'psnr' ? 'Per-horizon rollout PSNR decay by epoch' : 'Per-horizon rollout SSIM decay by epoch'}
-            series={rolloutSeries.get()}
-            height={200}
-            xInteger
+            series={rolloutSeries.get()} height={200} xInteger
             yDomain={rolloutMetric.get() === 'ssim' ? ssimDomain.get() : undefined}
-            yFormat={rolloutMetric.get() === 'psnr' ? (v) => `${v.toFixed(1)} dB` : (v) => v.toFixed(2)}
-          />
+            yFormat={rolloutMetric.get() === 'psnr' ? (v) => `${v.toFixed(1)} dB` : (v) => v.toFixed(2)} />
         </Panel>
-
-        <Panel
-          title="Action sensitivity (ACS)"
-          meta="by epoch"
-        >
-          <LineChart
-            label="Action-conditioning sensitivity accuracy over epochs"
-            series={acsSeries.get()}
+        <Panel title="Action sensitivity (ACS)" meta="by epoch">
+          <LineChart label="Action-conditioning sensitivity accuracy over epochs" series={acsSeries.get()}
             legendNote={latestEpoch.get() ? `Divergence ${num(latestEpoch.get()!.acs_div, 3)}` : undefined}
-            valueFormat={(v) => `${num(v, 1)}%`}
-            height={180}
-            xInteger
-            yDomain={[0, 100]}
-            yFormat={(v) => `${Math.round(v)}%`}
-          />
+            valueFormat={(v) => `${num(v, 1)}%`} height={180} xInteger yDomain={[0, 100]} yFormat={(v) => `${Math.round(v)}%`} />
         </Panel>
-
         <Panel title="Rollout metrics" meta={latestEpoch.get() ? `Epoch ${latestEpoch.get()!.epoch}` : undefined} pad="none">
           <HorizonTable label="Autoregressive rollout horizon decay" rows={latestEpoch.get()?.rollout ?? []} />
         </Panel>
       </div>
 
-      {/* Epoch Rollout samples */}
       <Panel title="Rollout samples" meta={props.samples.length ? `epoch ${props.samples[0]!.sample.epoch}` : undefined}>
         {props.samples.length ? (
           <div class="sample-list">
@@ -283,9 +171,7 @@ export default function WorldRunDetail(props: WorldRunDetailProps) {
               )}
             </For>
           </div>
-        ) : (
-          <p class="muted-note">Rollout filmstrips appear after validation epochs.</p>
-        )}
+        ) : <p class="muted-note">Rollout filmstrips appear after validation epochs.</p>}
       </Panel>
     </div>
   );

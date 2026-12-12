@@ -37,10 +37,7 @@ export function emptyFilterSummary(s: Pick<BenchListState, 'filter' | 'q'>): str
   return kind && term ? `No ${kind} benchmarks match "${term}".` : kind ? `No ${kind} benchmarks right now.` : term ? `No benchmarks match "${term}".` : 'Try another source or search term.';
 }
 
-let leftFor: { entry: number; query: string } | null = null;
-export const leftForBench = (entry: number, query: string): void => { leftFor = query ? { entry, query } : null; };
-export function returnQuery(entry: number, query: URLSearchParams): string | null {
-  const l = leftFor;
-  leftFor = null;
-  return l && l.query && !query.toString() && entry === l.entry + 1 ? l.query : null;
-}
+import { createReturnMemory } from '../routeUi';
+const mem = createReturnMemory();
+export const leftForBench = mem.leave;
+export const returnQuery = mem.restore;

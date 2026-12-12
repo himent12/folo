@@ -8,7 +8,7 @@ import GitCompare from '$icons/git-compare-arrows';
 import Plus from '$icons/plus';
 import Scale from '$icons/scale';
 import X from '$icons/x';
-import { css, effect, For, Index, MediaQuery, onCleanup, onDocument, signal, untrack } from 'fw';
+import { css, effect, For, Index, MediaQuery, onDocument, untrack } from 'fw';
 import type { BenchEntry } from '$lib/api/types';
 import { TARGET_PRECISION } from '$lib/bench/rules';
 import { capTicks } from '$lib/charts/domain';
@@ -33,6 +33,7 @@ import { CLS_SHOWN, compareState } from './bench/compare/state';
 import { BenchPageShell, IntervalPlot, isBenchEscapeBlocked, unitTick, useAnnounce } from './bench/dialogForm';
 import { runCompareCopyMarkdown, runCompareDownload } from './bench/export';
 import { calibrationNone, intervalText, keptText, scoreText } from './bench/words';
+import { useTimedFlag } from './routeUi';
 import Callout from './run/Callout';
 
 const BIN_MIDS = [0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.95];
@@ -53,9 +54,8 @@ export default function BenchCompare() {
     <>{key(entry().id)}<span class="series-name">{labelOf(entry())}</span></>
   );
   const { liveNote, announce, isAlive } = useAnnounce();
-  const copiedMd = signal(false);
-  let copiedTimer: ReturnType<typeof setTimeout> | undefined, chipsEl: HTMLDivElement | undefined, lastAnnouncedDropped = '';
-  onCleanup(() => { clearTimeout(copiedTimer); copiedTimer = undefined; });
+  const { flag: copiedMd, trigger: markCopiedMd } = useTimedFlag();
+  let chipsEl: HTMLDivElement | undefined, lastAnnouncedDropped = '';
 
   effect(() => {
     const omitted = dropped.get(), keyText = omitted.join(',');
@@ -117,9 +117,7 @@ export default function BenchCompare() {
     if (!exportReady.peek()) return;
     const msg = await runCompareCopyMarkdown(exportCtx());
     if (!msg || !isAlive()) return;
-    copiedMd.set(true);
-    clearTimeout(copiedTimer);
-    copiedTimer = setTimeout(() => { copiedTimer = undefined; if (isAlive()) copiedMd.set(false); }, 1600);
+    markCopiedMd();
     announce(msg);
   }
   const exportItems: MenuItem[] = [

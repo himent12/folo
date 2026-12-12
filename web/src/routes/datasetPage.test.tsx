@@ -249,5 +249,14 @@ describe('Dataset page history, class chips, focus, and navigation guard', () =>
     await new Promise((r) => setTimeout(r, 20));
     flushSync();
     expect([router.location.path, info.mock.calls.length]).toEqual(['/runs', 0]);
+
+    // Registered dataset whose folder is gone says folder missing and offers Remove from FOLO.
+    const apiGone = new MockApi('normal', 0);
+    vi.spyOn(apiGone, 'dataset').mockRejectedValue(
+      new ApiError(404, 'path_not_found', "the folder of dataset 'shapes' is gone: 'D:/data/shapes' does not exist", undefined, 'GET /api/datasets/ds_shapes'),
+    );
+    const { target: tGone } = openRoute('/datasets/ds_shapes', () => <Dataset />, { api: apiGone });
+    await until(() => qa('a, button', tGone).some((b) => b.textContent?.trim() === 'Remove from FOLO'), 'folder-missing');
+    expect([tGone.textContent?.includes('Folder missing'), tGone.textContent?.includes('deleted or the link is wrong'), tGone.textContent?.includes('Dataset not found')]).toEqual([true, false, false]);
   });
 });

@@ -21,7 +21,6 @@ export type Seg = 'file' | 'dataset' | 'video' | 'webcam';
 export interface BadWeightsFile { name: string; why: string | null }
 export interface ConfidenceSummary { count: number; min: number; median: number; max: number; mean: number; high: number; mid: number; low: number }
 
-export const ARCH_ORDER = ['folo-n', 'folo-s', 'folo-m', 'folo-l', 'folo-x'];
 export const FORMATS = 'JPEG, PNG, BMP or WebP';
 export type Taken = { file: Blob; name: string; width: number; height: number; converted: boolean } | { error: string };
 

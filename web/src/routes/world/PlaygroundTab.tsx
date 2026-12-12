@@ -1,11 +1,11 @@
 // Interactive World Playground tab: pixelated stage (with Real vs Model split in browser), action controls, ODE sampler, counterfactual branching, and live telemetry.
-import GitBranch from '$icons/git-branch';
 import ArrowUp from '$icons/arrow-up';
 import Check from '$icons/check';
+import GitBranch from '$icons/git-branch';
 import Play from '$icons/play';
 import RotateCcw from '$icons/rotate-ccw';
-import Sparkles from '$icons/sparkles';
 import SlidersHorizontal from '$icons/sliders-horizontal';
+import Sparkles from '$icons/sparkles';
 import { computed, css, effect, For, Index, onCleanup, signal } from 'fw';
 import type { WorldCheckpointKind, WorldDataset, WorldEnvInfo, WorldModel, WorldOdeSolver, WorldRun } from '$lib/api/types';
 import Sparkline from '$lib/charts/Sparkline';
@@ -26,109 +26,50 @@ import Slider from '$lib/ui/Slider';
 import Stat from '$lib/ui/Stat';
 import Switch from '$lib/ui/Switch';
 import { createPlaygroundState, type InitSourceMode, type RunCheckpointTarget, type WorldRunOn } from './playgroundState';
-import { actionKeys, actionLabel, drawRgbaToCanvas, drawUrlToCanvas, formatActionSpace, keyToDiscreteAction } from './worldCanvas';
+import { actionKeys, actionLabel, CHECKPOINT_OPTIONS, drawRgbaToCanvas, drawUrlToCanvas, formatActionSpace, keyToDiscreteAction, SOLVER_OPTIONS } from './worldCanvas';
 
-export interface PlaygroundTabProps {
-  models: WorldModel[];
-  runs: WorldRun[];
-  envs: WorldEnvInfo[];
-  datasets: WorldDataset[];
-  runsReady?: boolean;
-  envsReady?: boolean;
-  datasetsReady?: boolean;
-  loading: boolean;
-  error: unknown;
-  initialModelId: string | null;
-  initialRunTarget: RunCheckpointTarget | null;
-  onRefresh: () => void;
-  onSelectModel?: (id: string) => void;
-  onSelectRunCheckpoint?: (checkpoint: WorldCheckpointKind) => void;
+interface PlaygroundTabProps {
+  models: WorldModel[]; runs: WorldRun[]; envs: WorldEnvInfo[]; datasets: WorldDataset[];
+  runsReady?: boolean; envsReady?: boolean; datasetsReady?: boolean;
+  loading: boolean; error: unknown; initialModelId: string | null; initialRunTarget: RunCheckpointTarget | null;
+  onRefresh: () => void; onSelectModel?: (id: string) => void; onSelectRunCheckpoint?: (checkpoint: WorldCheckpointKind) => void;
   setupAction?: JSX.Element;
 }
 
-const SOLVER_OPTIONS: { value: WorldOdeSolver; label: string }[] = [
-  { value: 'euler', label: 'Euler' },
-  { value: 'midpoint', label: 'Midpoint' },
-  { value: 'heun', label: 'Heun' },
-];
-
-const DENOISE_OPTIONS = [
-  { value: '1', label: '1' },
-  { value: '2', label: '2' },
-  { value: '3', label: '3' },
-  { value: '4', label: '4' },
-  { value: '8', label: '8' },
-];
-
-const HORIZON_OPTIONS = [
-  { value: '3', label: '3 steps' },
-  { value: '4', label: '4 steps' },
-  { value: '6', label: '6 steps' },
-];
-
-const CHECKPOINT_OPTIONS: { value: WorldCheckpointKind; label: string }[] = [
-  { value: 'best', label: 'best' },
-  { value: 'last', label: 'last' },
-];
+const DENOISE_OPTIONS = ['1', '2', '3', '4', '8'].map((v) => ({ value: v, label: v }));
+const HORIZON_OPTIONS = ['3', '4', '6'].map((v) => ({ value: v, label: `${v} steps` }));
 
 export default function PlaygroundTab(props: PlaygroundTabProps) {
   const st = createPlaygroundState({
-    models: () => props.models,
-    runs: () => props.runs,
-    envs: () => props.envs,
-    datasets: () => props.datasets,
-    runsReady: () => props.runsReady ?? true,
-    envsReady: () => props.envsReady ?? true,
-    datasetsReady: () => props.datasetsReady ?? true,
-    initialModelId: () => props.initialModelId,
-    initialRunTarget: () => props.initialRunTarget,
+    models: () => props.models, runs: () => props.runs, envs: () => props.envs, datasets: () => props.datasets,
+    runsReady: () => props.runsReady ?? true, envsReady: () => props.envsReady ?? true, datasetsReady: () => props.datasetsReady ?? true,
+    initialModelId: () => props.initialModelId, initialRunTarget: () => props.initialRunTarget,
   });
 
-  const predCanvas = signal<HTMLCanvasElement | null>(null);
-  const realCanvas = signal<HTMLCanvasElement | null>(null);
-  const displayed = signal<number | null>(null);
-  const frameStatus = signal<'loading' | 'ready' | 'failed'>('loading');
-  const retryDraw = signal(0);
-  // Session telemetry advances before an image has decoded. Tie the description
-  // to the pixels actually painted, and cancel obsolete loads on step or restart.
+  const predCanvas = signal<HTMLCanvasElement | null>(null), realCanvas = signal<HTMLCanvasElement | null>(null);
+  const displayed = signal<number | null>(null), frameStatus = signal<'loading' | 'ready' | 'failed'>('loading'), retryDraw = signal(0);
+
   effect(() => {
     retryDraw.get();
     const canvas = predCanvas.get();
     if (!canvas) return;
-    const f = st.frame.get();
-    const step = st.stepCount.get();
-    const real = f.realRgba ? realCanvas.get() : null;
-    if (step === 0 || (!f.url && !f.rgba)) {
-      displayed.set(null);
-      canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
-    }
-    const finish = (ok: boolean) => {
-      if (ok) displayed.set(step);
-      frameStatus.set(ok ? 'ready' : 'failed');
-    };
+    const f = st.frame.get(), step = st.stepCount.get(), real = f.realRgba ? realCanvas.get() : null;
+    if (step === 0 || (!f.url && !f.rgba)) { displayed.set(null); canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height); }
+    const finish = (ok: boolean) => { if (ok) displayed.set(step); frameStatus.set(ok ? 'ready' : 'failed'); };
     if (f.rgba) {
-      const predOk = drawRgbaToCanvas(canvas, f.rgba, f.width, f.height);
-      const realOk = !f.realRgba || (real && drawRgbaToCanvas(real, f.realRgba, f.width, f.height));
-      finish(predOk && !!realOk);
+      finish(drawRgbaToCanvas(canvas, f.rgba, f.width, f.height) && (!f.realRgba || !!(real && drawRgbaToCanvas(real, f.realRgba, f.width, f.height))));
     } else if (f.url) {
       frameStatus.set('loading');
       const request = new AbortController();
       onCleanup(() => request.abort());
-      void drawUrlToCanvas(canvas, f.url, f.width, f.height, request.signal).then((ok) => {
-        if (!request.signal.aborted) finish(ok);
-      });
-    } else {
-      frameStatus.set(st.busy.get() ? 'loading' : 'failed');
-    }
+      void drawUrlToCanvas(canvas, f.url, f.width, f.height, request.signal).then((ok) => { if (!request.signal.aborted) finish(ok); });
+    } else frameStatus.set(st.busy.get() ? 'loading' : 'failed');
   });
+
   const frameTitle = computed(() => frameStatus.get() === 'ready' ? 'Live frame'
     : displayed.get() != null ? 'Previous frame' : frameStatus.get() === 'loading' ? 'Loading frame' : 'Frame unavailable');
-  const frameLabel = computed(() => displayed.get() === null ? frameTitle.get() : `World frame at step ${displayed.get()}`);
-
-  const keys = computed(() => {
-    const space = st.actionSpace.get();
-    return space?.kind === 'discrete' ? actionKeys(space.names) : [];
-  });
+  const frameLabel = computed(() => (displayed.get() === null ? frameTitle.get() : `World frame at step ${displayed.get()}`));
+  const keys = computed(() => { const s = st.actionSpace.get(); return s?.kind === 'discrete' ? actionKeys(s.names) : []; });
   const directional = computed(() => keys.get().length > 1 && keys.get().every((k) => k.slot));
   const pressing = signal<number | null>(null);
   async function stepDiscrete(index: number) {
@@ -137,140 +78,78 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
     try { await st.step(index); } finally { pressing.set(null); }
   }
 
-  // Keep action keys local to the focusable frame. Page scrolling, shortcuts and
-  // the native controls in the settings rail retain their normal key behaviour.
   let frame: HTMLDivElement | undefined;
-  function retryFrame() {
-    // The retry control disappears while loading. Leave focus on the image the user asked to see.
-    frame?.focus({ preventScroll: true });
-    retryDraw.set((n) => n + 1);
-  }
   const frameFocused = signal(false);
   const keyboardEnabled = computed(() => st.keyboardActive.get() && st.actionSpace.get()?.kind === 'discrete');
+  const retryFrame = () => { frame?.focus({ preventScroll: true }); retryDraw.set((n) => n + 1); };
   function frameKey(e: KeyboardEvent) {
-    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
-    if (!keyboardEnabled.peek() || document.activeElement !== frame || e.target !== frame) return;
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      document.getElementById('world-keyboard-controls')?.focus();
-      return;
-    }
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.isComposing || !keyboardEnabled.peek() || document.activeElement !== frame || e.target !== frame) return;
+    if (e.key === 'Escape') { e.preventDefault(); document.getElementById('world-keyboard-controls')?.focus(); return; }
     const space = st.actionSpace.peek();
-    if (space?.kind !== 'discrete') return;
-    const idx = keyToDiscreteAction(e.key, space.names);
-    if (idx === null) return;
-    e.preventDefault();
-    void stepDiscrete(idx);
+    const idx = space?.kind === 'discrete' ? keyToDiscreteAction(e.key, space.names) : null;
+    if (idx !== null) { e.preventDefault(); void stepDiscrete(idx); }
   }
   function showSettings() {
     const heading = document.getElementById('world-session-title');
     if (!heading) return;
-    heading.tabIndex = -1;
-    heading.focus({ preventScroll: true });
+    heading.tabIndex = -1; heading.focus({ preventScroll: true });
     document.getElementById('world-session')?.scrollIntoView({ block: 'start' });
   }
-  const targetName = computed(() => st.runTarget.get()
-    ? (st.activeRun.get()?.name ?? st.runTarget.get()!.runId)
-    : st.model.get()?.name);
 
+  const targetName = computed(() => (st.runTarget.get() ? (st.activeRun.get()?.name ?? st.runTarget.get()!.runId) : st.model.get()?.name));
   const locked = computed(() => st.busy.get() || st.cfRunning.get());
-  // Keep the last valid value in the session. Other settings can also restart it.
   const seedDraft = signal(String(st.seed.peek()));
   const validSeed = computed(() => /^\d+$/.test(seedDraft.get()) && Number.isSafeInteger(Number(seedDraft.get())));
   const canReset = computed(() => !locked.get() && (st.initMode.get() === 'dataset' ? st.canSeedDataset.get() : validSeed.get()));
-  function editSeed(raw: string) {
-    seedDraft.set(raw);
-    if (validSeed.peek()) st.seed.set(Number(raw));
-  }
+  const editSeed = (raw: string) => { seedDraft.set(raw); if (validSeed.peek()) st.seed.set(Number(raw)); };
 
-  const modelOptions = computed(() =>
-    props.models.map((m) => ({ value: m.id, label: m.name })),
-  );
-  const envOptions = computed(() =>
-    props.envs.map((e) => ({ value: e.id, label: e.name })),
-  );
-  const datasetOptions = computed(() =>
-    props.datasets.map((d) => ({ value: d.id, label: d.name })),
-  );
-  const episodeOptions = computed(() =>
-    st.episodes.get().map((ep) => ({ value: ep.id, label: `${ep.id} (${ep.split} · ${ep.frames}f)` })),
-  );
+  const modelOptions = computed(() => props.models.map((m) => ({ value: m.id, label: m.name })));
+  const envOptions = computed(() => props.envs.map((e) => ({ value: e.id, label: e.name })));
+  const datasetOptions = computed(() => props.datasets.map((d) => ({ value: d.id, label: d.name })));
+  const episodeOptions = computed(() => st.episodes.get().map((ep) => ({ value: ep.id, label: `${ep.id} (${ep.split} · ${ep.frames}f)` })));
   const hasRealSplit = computed(() => st.frame.get().realRgba !== null);
-  const phaseNote = computed(() => {
-    const ph = st.browserPhase();
-    return st.runOn.get() !== 'server' && ph !== 'idle' && ph !== 'ready' ? PHASE_TEXT[ph] : null;
-  });
-  const stageMeta = computed(() => {
-    const sz = st.activeSize.get();
-    if (!sz) return undefined;
-    return `${sz[0]}×${sz[1]}`;
-  });
+  const phaseNote = computed(() => { const ph = st.browserPhase(); return st.runOn.get() !== 'server' && ph !== 'idle' && ph !== 'ready' ? PHASE_TEXT[ph] : null; });
+  const stageMeta = computed(() => { const sz = st.activeSize.get(); return sz ? `${sz[0]}×${sz[1]}` : undefined; });
   const frameAspect = computed(() => `${st.frame.get().width} / ${st.frame.get().height}`);
   const hasTarget = computed(() => props.models.length > 0 || st.runTarget.get() !== null);
-  const runHasBothCkpts = computed(() => {
-    const r = st.activeRun.get();
-    return Boolean(r?.has_best && r?.has_checkpoint);
-  });
-  const runOnNote = computed(() => {
-    const w = st.webgpuDisabledReason.get();
-    const c = st.cpuDisabledReason.get();
-    if (w && c && w === c) return w;
-    if (w) return w;
-    return null;
-  });
+  const runHasBothCkpts = computed(() => Boolean(st.activeRun.get()?.has_best && st.activeRun.get()?.has_checkpoint));
 
   return (
     <div class="world-pg" data-world-tab="playground">
       {props.error && !hasTarget.get() ? (
-        <Panel pad="none">
-          <ErrorState error={props.error} title="Could not load world models" retry={props.onRefresh} />
-        </Panel>
+        <Panel pad="none"><ErrorState error={props.error} title="Could not load world models" retry={props.onRefresh} /></Panel>
       ) : props.loading && !hasTarget.get() ? (
-        <Panel>
-          <p class="muted-note">Loading world models…</p>
-        </Panel>
+        <Panel><p class="muted-note">Loading world models…</p></Panel>
       ) : !hasTarget.get() ? (
         <Panel pad="none">
-          <EmptyState
-            icon={Sparkles}
-            title="No world models available"
+          <EmptyState icon={Sparkles} title="No world models available"
             description={props.datasets.length ? 'Train a world model on one of your episode datasets, then try it here.' : 'Generate a dataset of episodes, then train a world model to try here.'}
-            actions={props.setupAction}
-          />
+            actions={props.setupAction} />
         </Panel>
       ) : (
         <>
           <div class="pg-grid">
-            <Panel
-              id="world-stage" title={frameTitle.get()}
-              meta={stageMeta.get()}
-              pad="none"
-              actions={() => <Button size="sm" icon={RotateCcw} disabled={!canReset.get()} onclick={() => void st.reset()}>Reset</Button>}
-            >
+            <Panel id="world-stage" title={frameTitle.get()} meta={stageMeta.get()} pad="none"
+              actions={() => <Button size="sm" icon={RotateCcw} disabled={!canReset.get()} onclick={() => void st.reset()}>Reset</Button>}>
               <div class="stage-content">
                 {st.error.get() ? <ErrorState compact error={st.error.get()} title="World session failed" retry={() => void st.startSession()} /> : null}
                 {phaseNote.get() ? <p class="phase-note">{phaseNote.get()}</p> : null}
                 {frameStatus.get() === 'failed' && !st.error.get() ? (
                   <div class="frame-warning">
                     <span role="status">Could not display step {st.stepCount.get()}.{displayed.get() != null ? ` Showing step ${displayed.get()}.` : ''}</span>
-                    {st.frame.get().url || st.frame.get().rgba ? (
-                      <Button size="sm" icon={RotateCcw} disabled={locked.get()} onclick={retryFrame}>Retry frame</Button>
-                    ) : <span>Reset the session to load a new frame.</span>}
+                    {st.frame.get().url || st.frame.get().rgba
+                      ? <Button size="sm" icon={RotateCcw} disabled={locked.get()} onclick={retryFrame}>Retry frame</Button>
+                      : <span>Reset the session to load a new frame.</span>}
                   </div>
                 ) : null}
 
                 <button type="button" class="settings-jump" aria-controls="world-session" onclick={showSettings}>
-                  <span class="current-model">{targetName.get()}</span>
-                  <SlidersHorizontal aria-hidden="true" size={16} />
-                  Session settings
+                  <span class="current-model">{targetName.get()}</span><SlidersHorizontal aria-hidden="true" size={16} />Session settings
                 </button>
                 <div class="stage">
-                  <div
-                    class="canvas-well" class:split={hasRealSplit.get()} role="group"
-                    aria-label="Simulation frame" aria-describedby={keyboardEnabled.get() ? 'world-key-hint' : undefined}
-                    tabindex={keyboardEnabled.get() ? 0 : -1} ref={(el) => (frame = el)}
-                    onfocus={() => frameFocused.set(true)} onblur={() => frameFocused.set(false)} onkeydown={frameKey}
-                  >
+                  <div class="canvas-well" class:split={hasRealSplit.get()} role="group" aria-label="Simulation frame"
+                    aria-describedby={keyboardEnabled.get() ? 'world-key-hint' : undefined} tabindex={keyboardEnabled.get() ? 0 : -1}
+                    ref={(el) => (frame = el)} onfocus={() => frameFocused.set(true)} onblur={() => frameFocused.set(false)} onkeydown={frameKey}>
                     {hasRealSplit.get() ? (
                       <>
                         <figure class="frame-box">
@@ -299,16 +178,9 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                         <div class="action-grid" class:directional={directional.get()} role="group" aria-label="Discrete actions">
                           <For each={keys.get()} key={(k) => k.index}>
                             {(k) => (
-                              <button
-                                type="button"
-                                class="act-btn"
-                                class:pressed={pressing.get() === k().index}
-                                data-slot={k().slot}
-                                style:grid-row={directional.get() ? String(k().row) : undefined}
-                                disabled={locked.get() && pressing.get() === null}
-                                aria-disabled={locked.get()}
-                                onclick={() => void stepDiscrete(k().index)}
-                              >
+                              <button type="button" class="act-btn" class:pressed={pressing.get() === k().index} data-slot={k().slot}
+                                style:grid-row={directional.get() ? String(k().row) : undefined} disabled={locked.get() && pressing.get() === null}
+                                aria-disabled={locked.get()} onclick={() => void stepDiscrete(k().index)}>
                                 {k().slot && k().slot !== 'center' ? <ArrowUp size={18} aria-hidden="true" /> : null}
                                 <span class="act-name">{k().name}</span>
                                 {k().hint && st.keyboardActive.get() ? <kbd>{k().hint}</kbd> : null}
@@ -335,28 +207,15 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                             const sp = () => st.actionSpace.get() as { kind: 'continuous'; dim: number; names?: string[]; low: number[]; high: number[] };
                             const i = axisIdx();
                             return (
-                              <Slider
-                                label={sp().names?.[i] ?? `Axis ${i}`}
-                                min={sp().low[i] ?? -1}
-                                max={sp().high[i] ?? 1}
-                                step={0.05}
+                              <Slider label={sp().names?.[i] ?? `Axis ${i}`} min={sp().low[i] ?? -1} max={sp().high[i] ?? 1} step={0.05}
                                 value={st.continuousValues.get()[i] ?? 0}
-                                oninput={(v) => {
-                                  const next = [...st.continuousValues.peek()];
-                                  next[i] = v;
-                                  st.continuousValues.set(next);
-                                }}
-                              />
+                                oninput={(v) => { const next = [...st.continuousValues.peek()]; next[i] = v; st.continuousValues.set(next); }} />
                             );
                           }}
                         </Index>
-                        <Button variant="primary" icon={Play} disabled={locked.get()} onclick={() => void st.step([...st.continuousValues.peek()])}>
-                          Step action
-                        </Button>
+                        <Button variant="primary" icon={Play} disabled={locked.get()} onclick={() => void st.step([...st.continuousValues.peek()])}>Step action</Button>
                       </div>
-                    ) : (
-                      <p class="muted-note">Unknown action space.</p>
-                    )}
+                    ) : <p class="muted-note">Unknown action space.</p>}
                   </div>
                 </div>
               </div>
@@ -374,8 +233,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
 
             <Panel title="Session settings" id="world-session" actions={() => (
               <button type="button" class="frame-jump" aria-controls="world-stage" onclick={() => {
-                frame?.focus({ preventScroll: true });
-                document.getElementById('world-stage')?.scrollIntoView({ block: 'start' });
+                frame?.focus({ preventScroll: true }); document.getElementById('world-stage')?.scrollIntoView({ block: 'start' });
               }}><ArrowUp size={16} aria-hidden="true" />Back to frame</button>
             )}>
               <div class="rail-stack">
@@ -386,26 +244,17 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                       <span class="run-ckpt-name">{st.activeRun.get()?.name ?? st.runTarget.get()!.runId}</span>
                     </div>
                     {runHasBothCkpts.get() ? (
-                      <Segmented<WorldCheckpointKind> wrap
-                        label="Active run checkpoint"
-                        size="sm"
-                        value={st.runTarget.get()!.checkpoint}
-                        onchange={(v) => { st.selectRunCheckpoint(v); props.onSelectRunCheckpoint?.(v); }}
-                        options={CHECKPOINT_OPTIONS}
-                      />
+                      <Segmented<WorldCheckpointKind> wrap label="Active run checkpoint" size="sm" value={st.runTarget.get()!.checkpoint}
+                        onchange={(v) => { st.selectRunCheckpoint(v); props.onSelectRunCheckpoint?.(v); }} options={CHECKPOINT_OPTIONS} />
                     ) : null}
                   </div>
                 ) : null}
 
                 {props.models.length > 0 ? (
                   <Field label="World model" for="world-model-select">
-                    <Select
-                      id="world-model-select"
-                      label="World model"
-                      value={st.runTarget.get() ? '' : st.modelId.get()}
+                    <Select id="world-model-select" label="World model" value={st.runTarget.get() ? '' : st.modelId.get()}
                       options={st.runTarget.get() ? [{ value: '', label: `Run: ${st.activeRun.get()?.name ?? st.runTarget.get()!.runId} (${st.runTarget.get()!.checkpoint})` }, ...modelOptions.get()] : modelOptions.get()}
-                      onchange={(v) => { if (!v) return; st.selectModel(v); props.onSelectModel?.(v); }}
-                    />
+                      onchange={(v) => { if (!v) return; st.selectModel(v); props.onSelectModel?.(v); }} />
                   </Field>
                 ) : null}
 
@@ -415,75 +264,36 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                   {st.activeMemoryChannels.get() > 0 ? <Badge>{`mem ${st.activeMemoryChannels.get()}ch`}</Badge> : null}
                   {st.activeLatentSpace.get() ? <Badge tone="accent">Latent</Badge> : null}
                 </div>
-                <Field label="Run on" hint={runOnNote.get() ?? undefined}>
-                  <Segmented<WorldRunOn> wrap
-                    label="Where to run world model inference"
-                    value={st.runOn.get()}
-                    onchange={(v) => st.runOn.set(v)}
-                    options={[
-                      { value: 'server', label: 'Server' },
-                      { value: 'webgpu', label: 'WebGPU', disabled: !!st.webgpuDisabledReason.get(), tip: st.webgpuDisabledReason.get() ?? undefined },
-                      { value: 'cpu', label: 'CPU', disabled: !!st.cpuDisabledReason.get(), tip: st.cpuDisabledReason.get() ?? undefined },
-                    ]}
-                  />
+                <Field label="Run on" hint={st.webgpuDisabledReason.get() ?? undefined}>
+                  <Segmented<WorldRunOn> wrap label="Where to run world model inference" value={st.runOn.get()} onchange={(v) => st.runOn.set(v)} options={[
+                    { value: 'server', label: 'Server' },
+                    { value: 'webgpu', label: 'WebGPU', disabled: !!st.webgpuDisabledReason.get(), tip: st.webgpuDisabledReason.get() ?? undefined },
+                    { value: 'cpu', label: 'CPU', disabled: !!st.cpuDisabledReason.get(), tip: st.cpuDisabledReason.get() ?? undefined },
+                  ]} />
                 </Field>
 
                 <Field label="Start from">
                   <div class="init-stack">
-                    <Segmented<InitSourceMode> wrap
-                      label="Session initial state source"
-                      size="sm"
-                      value={st.initMode.get()}
-                      onchange={(v) => st.initMode.set(v)}
-                      options={[
-                        { value: 'env', label: 'Environment' },
-                        { value: 'dataset', label: 'Dataset frame', disabled: props.datasets.length === 0 || st.runOn.get() !== 'server', tip: st.runOn.get() !== 'server' ? 'Dataset frame seeding runs on the server.' : props.datasets.length === 0 ? 'No world datasets registered.' : undefined },
-                      ]}
-                    />
+                    <Segmented<InitSourceMode> wrap label="Session initial state source" size="sm" value={st.initMode.get()} onchange={(v) => st.initMode.set(v)} options={[
+                      { value: 'env', label: 'Environment' },
+                      { value: 'dataset', label: 'Dataset frame', disabled: props.datasets.length === 0 || st.runOn.get() !== 'server',
+                        tip: st.runOn.get() !== 'server' ? 'Dataset frame seeding runs on the server.' : props.datasets.length === 0 ? 'No world datasets registered.' : undefined },
+                    ]} />
                     {st.initMode.get() === 'env' ? (
                       <div class="init-row">
-                        <Select
-                          id="world-env-select"
-                          size="sm"
-                          label="Environment"
-                          value={st.envId.get()}
-                          options={envOptions.get()}
-                          onchange={(v) => st.selectEnv(v)}
-                        />
-                        <Input
-                          suffix="seed"
-                          size="sm"
-                          type="number"
-                          aria-label="Seed"
-                          min={0} max={Number.MAX_SAFE_INTEGER} step={1}
-                          value={seedDraft.get()}
-                          invalid={!validSeed.get()}
-                          aria-describedby={validSeed.get() ? undefined : 'world-seed-error'}
-                          oninput={(e) => editSeed((e.currentTarget as HTMLInputElement).value)}
-                        />
+                        <Select id="world-env-select" size="sm" label="Environment" value={st.envId.get()} options={envOptions.get()} onchange={st.selectEnv} />
+                        <Input suffix="seed" size="sm" type="number" aria-label="Seed" min={0} max={Number.MAX_SAFE_INTEGER} step={1}
+                          value={seedDraft.get()} invalid={!validSeed.get()} aria-describedby={validSeed.get() ? undefined : 'world-seed-error'}
+                          oninput={(e) => editSeed((e.currentTarget as HTMLInputElement).value)} />
                         <Button size="sm" disabled={!canReset.get()} onclick={() => void st.reset()}>Apply</Button>
                         {!validSeed.get() ? <p id="world-seed-error" class="seed-error" role="alert">Use a whole number from 0 to {num(Number.MAX_SAFE_INTEGER)}.</p> : null}
                       </div>
                     ) : (
                       <div class="init-ds">
-                        <Select
-                          id="world-init-ds"
-                          size="sm"
-                          label="World dataset"
-                          value={st.datasetId.get()}
-                          options={datasetOptions.get()}
-                          onchange={(v) => st.datasetId.set(v)}
-                        />
+                        <Select id="world-init-ds" size="sm" label="World dataset" value={st.datasetId.get()} options={datasetOptions.get()} onchange={(v) => st.datasetId.set(v)} />
                         <div class="init-row">
-                          <Select
-                            id="world-init-ep"
-                            size="sm"
-                            label="Episode"
-                            value={st.episodeId.get()}
-                            options={episodeOptions.get()}
-                            disabled={st.episodesLoading.get() || !episodeOptions.get().length}
-                            onchange={(v) => st.episodeId.set(v)}
-                          />
+                          <Select id="world-init-ep" size="sm" label="Episode" value={st.episodeId.get()} options={episodeOptions.get()}
+                            disabled={st.episodesLoading.get() || !episodeOptions.get().length} onchange={(v) => st.episodeId.set(v)} />
                           <Button size="sm" disabled={locked.get() || !st.canSeedDataset.get()} onclick={() => void st.reset()}>Seed</Button>
                         </div>
                       </div>
@@ -493,30 +303,16 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
 
                 <div class="sampler">
                   <Field label="ODE solver">
-                    <Segmented<WorldOdeSolver> wrap
-                      label="ODE integrator"
-                      size="sm"
-                      value={st.solver.get()}
-                      onchange={(v) => st.solver.set(v)}
-                      options={SOLVER_OPTIONS}
-                    />
+                    <Segmented<WorldOdeSolver> wrap label="ODE integrator" size="sm" value={st.solver.get()} onchange={(v) => st.solver.set(v)} options={SOLVER_OPTIONS} />
                   </Field>
-
                   <Field label="Denoise steps">
-                    <Segmented<string> wrap
-                      label="Denoising steps per frame"
-                      size="sm"
-                      value={String(st.denoiseSteps.get())}
-                      onchange={(v) => st.denoiseSteps.set(Number(v))}
-                      options={DENOISE_OPTIONS}
-                    />
+                    <Segmented<string> wrap label="Denoising steps per frame" size="sm" value={String(st.denoiseSteps.get())} onchange={(v) => st.denoiseSteps.set(Number(v))} options={DENOISE_OPTIONS} />
                   </Field>
                 </div>
               </div>
             </Panel>
           </div>
 
-          {/* Counterfactual Branching Panel */}
           <Panel title="Counterfactual branches" meta={st.cfBranches.get().length && st.cfLatencyMs.get() !== null ? `From step ${num(st.cfOrigin.get())} · ${ms(st.cfLatencyMs.get())}` : undefined}>
             <div class="cf-body">
               <div class="cf-tools">
@@ -526,38 +322,21 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                     {(c) => {
                       const active = () => st.cfSelected.get().includes(c().id);
                       return (
-                        <button
-                          type="button"
-                          class="cf-chip"
-                          class:on={active()}
-                          aria-pressed={active()}
-                          onclick={() => st.toggleCounterfactual(c().id)}
-                        >
-                          <Check size={14} aria-hidden="true" />
-                          <span>{actionLabel(c().label)}</span>
+                        <button type="button" class="cf-chip" class:on={active()} aria-pressed={active()} onclick={() => st.toggleCounterfactual(c().id)}>
+                          <Check size={14} aria-hidden="true" /><span>{actionLabel(c().label)}</span>
                         </button>
                       );
                     }}
                   </For>
                 </div>
-
                 <div class="cf-head-acts">
-                  <Segmented<string> wrap
-                    label="Counterfactual rollout horizon"
-                    value={String(st.cfHorizon.get())}
-                    onchange={(v) => st.cfHorizon.set(Number(v))}
-                    options={HORIZON_OPTIONS}
-                  />
+                  <Segmented<string> wrap label="Counterfactual rollout horizon" value={String(st.cfHorizon.get())} onchange={(v) => st.cfHorizon.set(Number(v))} options={HORIZON_OPTIONS} />
                   <Button variant={st.actionSpace.get()?.kind === 'continuous' ? 'secondary' : 'primary'} icon={GitBranch} loading={st.cfRunning.get()}
-                    disabled={locked.get() || !st.counterfactualChoices.get().length}
-                    onclick={() => void st.runCounterfactuals()}>
-                    Compare branches
-                  </Button>
+                    disabled={locked.get() || !st.counterfactualChoices.get().length} onclick={() => void st.runCounterfactuals()}>Compare branches</Button>
                 </div>
               </div>
               <p class="cf-hint">Pick up to three actions. Each branch repeats one action and leaves the live session unchanged.</p>
               {st.cfError.get() ? <ErrorState compact error={st.cfError.get()} title="Counterfactual rollout failed" retry={() => void st.runCounterfactuals()} /> : null}
-
               {st.cfBranches.get().length ? (
                 <div class="cf-branches" data-counterfactual-branches style={{ '--frames': Math.max(1, ...st.cfBranches.get().map((b) => b.frames.length)) }}>
                   <For each={st.cfBranches.get()} key={(b) => b.index}>
@@ -660,10 +439,7 @@ css`
   .cf-frame { display: grid; justify-items: center; gap: var(--space-1); min-width: 0; }
   .cf-frame img, .cf-blank { width: 100%; max-height: 160px; object-fit: contain; image-rendering: pixelated; border-radius: var(--radius-sm); background: var(--bg-inset); }
   @media (hover: hover) { .act-btn:hover:not(:disabled), .cf-chip:hover { border-color: var(--line-control-hover); } }
-  @media (pointer: coarse) {
-    .world-pg :global(.btn), .cf-chip, .kbd-toggle :global(.switch) { min-height: 44px; }
-    .rail-stack :global(.seg button) { padding-inline: var(--space-2); }
-  }
+  @media (pointer: coarse) { .world-pg :global(.btn), .cf-chip, .kbd-toggle :global(.switch) { min-height: 44px; } .rail-stack :global(.seg button) { padding-inline: var(--space-2); } }
   @media (max-width: 1023px) {
     .pg-grid { grid-template-columns: minmax(0, 1fr); }
     .settings-jump { display: flex; align-items: center; min-height: 44px; padding: var(--space-2) var(--space-3); gap: var(--space-2); border-bottom: 1px solid var(--line-subtle); color: var(--text-primary); font-weight: var(--weight-medium); }

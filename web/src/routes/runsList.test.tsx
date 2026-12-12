@@ -3,27 +3,18 @@
 // row checkboxes, URL sort/search/filter/selection sync, row menus, dataset removal, and UNIFIED §4 columns.
 import { flush as flushSync } from 'fw';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { ApiError, type RunEventHandlers } from '$lib/api/client';
 import { MockApi, type Scenario } from '$lib/api/mock';
+import type { Run as RunT } from '$lib/api/types';
 import { duration } from '$lib/format';
 import { parse, router } from '$lib/router';
 import { page as pageMeta } from '$lib/shell/crumbs';
+import { toast } from '$lib/ui/toast';
+import Run from './Run';
 import Runs from './Runs';
 import {
-  click,
-  expectDisabledToolbar,
-  loadBaseCss,
-  looseHeaders,
-  mountView,
-  openRoute,
-  q,
-  qa,
-  readSource,
-  setViewportWidth,
-  stubMatchMedia,
-  tableColumns,
-  teardownRoute,
-  typeIn,
-  until,
+  btn, click, deferred, expectDisabledToolbar, loadBaseCss, looseHeaders, mountView, openRoute, q, qa, readSource,
+  resetSubcase, settle, setViewportWidth, stubMatchMedia, tableColumns, teardownRoute, textOf, typeIn, until,
 } from './routeTestHarness.testing';
 
 beforeAll(loadBaseCss);
@@ -275,5 +266,92 @@ describe('Runs: deep links, URL sync, selection cap, row menus, duration, toolti
     const { target: tPhone } = open('/runs', api);
     const pRow = await until(() => qa<HTMLElement>('.rows li', tPhone).find((l) => q('.name', l)?.textContent?.trim() === done.name && q('.r-meta', l)?.textContent?.includes(done.dataset!.name)), 'phone row');
     expect([q('.name', pRow)?.getAttribute('title'), qa('.r-meta .truncate', pRow).find((e) => e.textContent?.trim() === done.dataset!.name)?.getAttribute('title')]).toEqual([done.name, done.dataset!.name]);
+  });
+
+  it('manages queue order, 409 rollback, feature gating, cloud hand-over phases, wait estimates, and SSE Start-next race', async () => {
+    const qRow = (t: HTMLElement, id: string) => q<HTMLTableRowElement>(`table.runs tr[data-id="${id}"]`, t)!;
+    const place = (t: HTMLElement, id: string) => q('.place', qRow(t, id))?.textContent?.trim();
+    const openMenu = (t: HTMLElement, id: string) => (click(q<HTMLButtonElement>('td.act button', qRow(t, id))!), qa<HTMLButtonElement>('[role="menuitem"]', qRow(t, id)));
+    const openQ = async (api = new MockApi('normal', 0), waitBtn = true) => {
+      const res = open('/runs', api);
+      await until(() => q(waitBtn ? 'tr[data-id="run_q7c5"] td.act button' : 'tr[data-id="run_q7c5"]', res.target), 'runs loaded');
+      return res;
+    };
+
+    const api = new MockApi('normal', 0);
+    const { target } = await openQ(api);
+    expect([place(target, 'run_q4n2'), place(target, 'run_q7c5'), openMenu(target, 'run_7d1e').map(textOf)]).toEqual(['1st in queue', '2nd in queue', ['Open run', 'Stop']]);
+    click(document.body);
+    expect(openMenu(target, 'run_q4n2').map(textOf)).toEqual(['Move down', 'Remove from queue']);
+    const q7Menu = openMenu(target, 'run_q7c5');
+    expect(q7Menu.map(textOf)).toEqual(['Start next', 'Move up', 'Remove from queue']);
+
+    const move = vi.spyOn(api, 'moveRun'), ok = vi.spyOn(toast, 'success');
+    click(q7Menu.find((b) => textOf(b) === 'Start next')!);
+    expect([place(target, 'run_q7c5'), place(target, 'run_q4n2')]).toEqual(['1st in queue', '2nd in queue']);
+    await until(() => ok.mock.calls.length > 0, 'success toast');
+    expect(ok).toHaveBeenCalledWith('fasteners-m starts next', 'When fasteners-s finishes.');
+    expect(move).toHaveBeenCalledWith('run_q7c5', { action: 'start' });
+    expect(Object.fromEntries((await api.runs()).filter((r) => r.queue_position).map((r) => [r.id, r.queue_position]))).toEqual({ run_q7c5: 1, run_q4n2: 2 });
+
+    // 409 rollback & no-queue-control gating
+    const api2 = new MockApi('normal', 0);
+    const { target: t2 } = await openQ(api2);
+    const gate = deferred<never>();
+    vi.spyOn(api2, 'moveRun').mockReturnValue(gate.promise);
+    const info = vi.spyOn(toast, 'info');
+    click(openMenu(t2, 'run_q7c5').find((b) => textOf(b) === 'Move up')!);
+    expect(place(t2, 'run_q7c5')).toBe('1st in queue');
+    gate.reject(new ApiError(409, 'run_not_queued', "run 'run_q7c5' is running, not waiting in the queue"));
+    await until(() => place(t2, 'run_q7c5') === '2nd in queue', 'rolled back');
+    expect(info).toHaveBeenCalledWith('It already started', 'fasteners-m left the queue before the move.');
+
+    const apiNoQ = new MockApi('normal', 0);
+    vi.spyOn(apiNoQ, 'system').mockResolvedValue({ cpu: { name: 'cpu', threads: 1, util: 0 }, memory: { used_bytes: 0, total_bytes: 1 }, gpus: [], features: [] });
+    const { target: tNoQ } = await openQ(apiNoQ, false);
+    await new Promise((r) => setTimeout(r, 20)); flushSync();
+    expect([qa('td.act button[aria-label^="Queue actions"]', tNoQ).length, openMenu(tNoQ, 'run_q7c5').map(textOf), place(tNoQ, 'run_q7c5')]).toEqual([0, ['Open run', 'Remove from queue'], undefined]);
+
+    // Cloud hand-over phase on desktop, phone, and detail page
+    const apiC = new MockApi('cloud-upload', 0), listC = apiC.runs.bind(apiC);
+    vi.spyOn(apiC, 'runs').mockImplementation(async () => (await listC()).map((r) => (r.id === 'run_c9e4' ? { ...r, queue_position: 3 } : r)));
+    const { target: tC } = await openQ(apiC);
+    const badge = q('.badge', qRow(tC, 'run_c9e4'))!;
+    expect([badge.textContent?.trim(), badge.classList.contains('queued'), place(tC, 'run_c9e4'), openMenu(tC, 'run_c9e4').map(textOf)]).toEqual(['Uploading data', true, undefined, ['Open run', 'Stop']]);
+    click(document.body);
+    stubMatchMedia(true);
+    const { target: tCP } = open('/runs', apiC);
+    expect((await until(() => q('ul.rows a[href$="/runs/run_c9e4"] .r-meta', tCP), 'phone row')).textContent).toMatch(/^Uploading data/);
+    resetSubcase();
+    const { target: tPage } = openRoute('/runs/run_c9e4', () => <Run />, { api: 'cloud-upload' });
+    expect((await until(() => q('.badge', tPage), 'page badge')).textContent?.trim()).toBe('Uploading data');
+
+    // Wait estimates & Start-next 409/SSE race
+    const openWaitLine = async (a: MockApi) => {
+      const { target: t } = openRoute('/runs/run_q7c5', () => <Run />, { api: a });
+      const text = await until(() => qa('p, div', t).map((e) => e.textContent ?? '').find((x) => /Starts (in|after)/.test(x) && /\(.*\)\./.test(x)), 'queue line');
+      return { target: t, text: text.replace(/\s+/g, ' ') };
+    };
+    const { text: noEst } = await openWaitLine(new MockApi('no-throughput', 0));
+    expect([/Starts in about/.test(noEst), /Starts in more than|Starts after/.test(noEst), /not known yet/.test(noEst)]).toEqual([false, true, true]);
+    const apiW = new MockApi('normal', 0), runsW = apiW.runs.bind(apiW);
+    vi.spyOn(apiW, 'runs').mockImplementation(async (...a) => (await runsW(...a)).map((r): RunT => (r.status === 'running' ? { ...r, epoch: 1, step: 3, steps_per_epoch: 50, eta_s: 23 } : r)));
+    const { target: tW, text: wText } = await openWaitLine(apiW);
+    expect([wText.includes('23s left'), wText.includes('time left not known yet'), /about (under|~)/.test(wText), /more than \d+s/.test(wText), q('#queue', tW)?.textContent?.includes('23s left')]).toEqual([false, true, false, false, false]);
+
+    const apiR = new MockApi('normal', 0);
+    let handlers: RunEventHandlers = {};
+    vi.spyOn(apiR, 'runEvents').mockImplementation((_id, h) => ((handlers = h), () => {}));
+    const { target: tR } = openRoute('/runs/run_q7c5', () => <Run />, { api: apiR });
+    const start = await until(() => btn(tR, /Start next/, '.callout button'), 'Start next button');
+    const queued = await apiR.run('run_q7c5'), held = deferred<typeof queued>(), real = apiR.run.bind(apiR);
+    let first = true;
+    vi.spyOn(apiR, 'run').mockImplementation((id: string) => (first ? ((first = false), held.promise) : real(id)));
+    vi.spyOn(apiR, 'moveRun').mockRejectedValue(new ApiError(409, 'run_not_queued', "run 'run_q7c5' is starting, not waiting in the queue"));
+    start.click(); await until(() => !first, 'refresh requested');
+    handlers.status?.({ status: 'running', error: null, steps_per_epoch: 50, epochs: queued.epochs }); flushSync();
+    expect(q('.badge', tR)?.textContent?.trim()).toBe('Running');
+    held.resolve({ ...queued, status: 'queued', queue_position: null }); await settle(2);
+    expect(q('.badge', tR)?.textContent?.trim()).toBe('Running');
   });
 });

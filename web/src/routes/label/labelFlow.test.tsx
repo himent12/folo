@@ -18,10 +18,12 @@ import { gridView } from '$lib/ui/gridView';
 import { toast } from '$lib/ui/toast';
 import LabelJobPage from '../LabelJob';
 import LabelJobs from '../LabelJobs';
+import { tickFake } from '../routeTestHarness.testing';
 import { AgentChoice } from './agentChoice';
 import { AgentPanel } from './AgentFields';
 import { AddImagesDialog, DatasetDialog, JobDialog, type DatasetDialogProps, type JobDialogProps } from './Dialogs';
-import ImagesArea, { LabelTile } from './ImagesArea';
+import Editor from './Editor';
+import ImagesArea, { LabelTile, type Show } from './ImagesArea';
 import UploadStatus, { Uploads } from './UploadStatus';
 import { button, click, deferred, makeLabelImage, openJobPage, pressKey, q, qa, settle, submitForm, tick, typeInput, until, useLabelDom } from './testHelpers';
 
@@ -420,5 +422,160 @@ describe('LabelJob page states and LabelJobs list/?new=1', () => {
     typeInput(inputs[0]!, 'street-scenes'); typeInput(inputs[1]!, 'car');
     expect([submitBtn().disabled, why(submitBtn())]).toEqual([true, 'Connecting to server']);
     submitForm(); expect(createSpy).not.toHaveBeenCalled();
+  });
+
+  it('announces filter/nav live regions and restores focus on Clear filters across LabelJobs, ImagesArea, and Editor', async () => {
+    router.route = parse('#/datasets/label'); env.open(LabelJobs);
+    await until(() => qa('tbody tr[data-row]', env.target).length > 0, 'job rows');
+    const status = (root = env.target) => q<HTMLElement>('[data-filter-status]', root);
+    expect([status().getAttribute('role'), status().getAttribute('aria-live'), status().textContent?.trim()]).toEqual(['status', 'polite', '']);
+
+    click(button(/^Idle/, env.target));
+    expect(status().textContent).toMatch(/^Showing \d+ of \d+ labeling jobs?\.$/);
+    const search = q<HTMLInputElement>('input[type="search"]', env.target);
+    typeInput(search, 'no-match-xyz');
+    expect(status().textContent).toMatch(/^Showing 0 of \d+ labeling jobs?\.$/);
+    click(button('Clear filters', env.target));
+    await Promise.resolve(); flushSync();
+    expect([status().textContent, document.activeElement]).toEqual([expect.stringMatching(/^Cleared labeling job filters\. Showing all \d+ labeling jobs?\.$/), search]);
+
+    const show = signal<Show>('all');
+    const images = signal<LabelImage[]>([
+      makeLabelImage({ id: 'i1', file: 'a.jpg', status: 'pending' }),
+      makeLabelImage({ id: 'i2', file: 'b.jpg', status: 'labeled', source: 'agent' }),
+      makeLabelImage({ id: 'i3', file: 'c.jpg', status: 'labeled', source: 'manual', reviewed: true }),
+    ]);
+    const uploads = { progress: null, result: null, error: null, files: async () => {}, dismiss: noop } as unknown as Uploads;
+    env.mount(() => <ImagesArea jobId="lb_1" classes={['bolt']} images={images.get()} show={show.get()} uploads={uploads} onshow={(s) => show.set(s)} onopen={noop} onbrowse={noop} onadd={noop} />);
+    expect([status().getAttribute('role'), status().getAttribute('aria-live'), status().textContent?.trim()]).toEqual(['status', 'polite', '']);
+    show.set('review'); flushSync();
+    expect(status().textContent).toBe('Showing 1 of 3 images.');
+    images.set(images.peek().map((im, i) => (i === 0 ? { ...im, status: 'labeled', source: 'agent' } : im))); flushSync();
+    expect(status().textContent).toBe('Showing 1 of 3 images.');
+    show.set('all'); flushSync();
+    expect(status().textContent).toBe('Showing all 3 images.');
+
+    const [img1, img2, img3] = ['a', 'b', 'c'].map((f, i) => makeLabelImage({ id: `i${i + 1}`, file: `${f}.jpg`, status: 'labeled', source: 'agent' }));
+    const edImages = signal<LabelImage[]>([img1!, img2!]), imageId = signal<string | null>('i1');
+    const live = { get images() { return edImages.get(); }, inFlight: [], running: true, note: noop, replaceImage: noop } as unknown as LiveLabelJob;
+    const job = (await env.api.labelJobs())[0]!;
+    env.mount(() => <Editor live={live} job={job} images={edImages.get()} imageId={imageId.get()} choice={new AgentChoice(() => [])} onnavigate={(id) => imageId.set(id)} />);
+    const pos = () => q<HTMLElement>('.pos', env.target), navStatus = () => q<HTMLElement>('[data-nav-status]', env.target);
+    expect([pos().getAttribute('aria-live'), pos().textContent?.trim(), navStatus().getAttribute('aria-live'), navStatus().textContent?.trim()]).toEqual([null, '1 of 2', 'polite', '']);
+    edImages.set([img1!, img2!, img3!]); flushSync();
+    expect([pos().textContent?.trim(), navStatus().textContent?.trim()]).toEqual(['1 of 3', '']);
+    imageId.set('i2'); flushSync();
+    expect(navStatus().textContent?.trim()).toBe('b.jpg, 2 of 3');
+  });
+});
+
+describe('LabelJob dataset-presence tracking (#319/#335)', () => {
+  const realTimeout = globalThis.setTimeout.bind(globalThis);
+  const made = () => env.target.querySelector('[data-made]');
+  const madeLink = () => made()?.querySelector('a[href^="#/datasets/"]') ?? null;
+  const loaded = () => !!env.target.querySelector('h1') && !env.target.querySelector('[aria-busy="true"][aria-label="Loading labeling job"]');
+  async function wait(holds: () => boolean, step = 10) {
+    for (let i = 0; i < 6000; i++) {
+      flushSync();
+      if (holds()) return;
+      if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(step);
+      else await new Promise((r) => realTimeout(r, step));
+    }
+    throw new Error('timed out waiting for dataset-presence condition');
+  }
+  async function open(ready: () => boolean, job = 'lb_51d0') {
+    router.route = parse(`#/datasets/label/${job}`);
+    env.open(LabelJobPage);
+    await wait(ready);
+  }
+
+  it('unlinks removed datasets, waits while loading, and holds state across 503 after poll removal', async () => {
+    const ds = await env.api.createLabelDataset('lb_51d0', {});
+    await env.api.deleteDataset(ds.id);
+    await open(() => !!made()?.textContent?.includes('removed'));
+    expect([made()?.textContent, madeLink()]).toEqual(['made a dataset, since removed from FOLO', null]);
+    expect(made()?.querySelector('[title]')?.getAttribute('title')).toMatch(/no longer registered in FOLO\. Its files stay/);
+
+    const ds2 = await env.api.createLabelDataset('lb_51d0', {});
+    const datasets = env.api.datasets.bind(env.api), held = deferred();
+    const dsSpy = vi.spyOn(env.api, 'datasets').mockImplementation(async () => (await held.promise, datasets()));
+    await open(() => !!made());
+    expect([made()?.textContent, madeLink()]).toEqual(['made a dataset', null]);
+    held.resolve();
+    await wait(() => !!madeLink());
+    expect([madeLink()?.getAttribute('href'), made()?.textContent]).toEqual([`#/datasets/${ds2.id}`, `made ${ds2.name}`]);
+    dsSpy.mockRestore();
+
+    env.unmount();
+    vi.useFakeTimers();
+    try {
+      const real = env.api.datasets.bind(env.api);
+      let good = Infinity;
+      const reads = vi.spyOn(env.api, 'datasets').mockImplementation(async () => {
+        if (reads.mock.calls.length > good) throw new ApiError(503, 'unavailable', 'The server is busy.');
+        return real();
+      });
+      await open(() => !!madeLink());
+      await env.api.deleteDataset(ds2.id);
+      good = reads.mock.calls.length + 1;
+      await tickFake(5000);
+      await wait(() => !!made()?.textContent?.includes('removed'));
+      expect(reads).toHaveBeenCalledTimes(good);
+      await tickFake(5000);
+      expect([reads.mock.calls.length > good, made()?.textContent, madeLink()]).toEqual([true, 'made a dataset, since removed from FOLO', null]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([
+    ['a job that is not found', 'lb_gone', () => text().includes('Labeling job not found')],
+    ['a job that made no dataset', 'lb_51d0', loaded],
+  ])('reads datasets list at most once and never polls for %s', async (_label, job, ready) => {
+    vi.useFakeTimers();
+    try {
+      const reads = vi.spyOn(env.api, 'datasets');
+      await open(ready, job);
+      const atLoad = reads.mock.calls.length;
+      expect(atLoad).toBeLessThanOrEqual(1);
+      await tickFake(15_000);
+      expect([made(), reads.mock.calls.length]).toEqual([null, atLoad]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('re-reads datasets for a dataset created in another tab and never calls it removed when re-read fails', async () => {
+    vi.useFakeTimers();
+    try {
+      const real = env.api.datasets.bind(env.api);
+      const reads = vi.spyOn(env.api, 'datasets'), jobReads = vi.spyOn(env.api, 'labelJob');
+      const rendered = Date.now();
+      await open(loaded);
+      await wait(() => jobReads.mock.calls.length >= 2);
+      await tickFake(100);
+      expect(made()).toBeNull();
+      const shown: string[] = [], before = reads.mock.calls.length;
+      const ds = await env.api.createLabelDataset('lb_51d0', {});
+      await wait(() => (shown.push(made()?.textContent ?? ''), !!madeLink() || Date.now() - rendered >= 4900), 1);
+      expect([Boolean(madeLink()), reads.mock.calls.length > before, made()?.textContent, shown.some((t) => t.includes('removed'))]).toEqual([
+        true, true, `made ${ds.name}`, false,
+      ]);
+
+      env.unmount();
+      let count = 0, failing = true;
+      reads.mockImplementation(async () => {
+        count++;
+        if (count === 1) return (await real()).filter((d) => d.id !== ds.id);
+        if (failing) throw new ApiError(503, 'unavailable', 'The server is busy.');
+        return real();
+      });
+      const shown2: string[] = [], look = () => (flushSync(), shown2.push(made()?.textContent ?? ''), shown2.at(-1)!);
+      await open(() => !!look() && count >= 2);
+      await tickFake();
+      expect([look(), madeLink()]).toEqual(['made a dataset', null]);
+      await tickFake(5000);
+      expect([count >= 3, look()]).toEqual([true, 'made a dataset']);
+      failing = false;
+      await tickFake(5000);
+      await wait(() => !!look() && !!madeLink());
+      expect([made()?.textContent, shown2.some((t) => t.includes('removed'))]).toEqual([`made ${ds.name}`, false]);
+    } finally { vi.useRealTimers(); }
   });
 });

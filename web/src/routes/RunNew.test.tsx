@@ -3,6 +3,8 @@ import { flush, tick } from 'fw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api/index';
 import { MockApi, type Scenario } from '$lib/api/mock';
+import { RTX_4090 } from '$lib/api/mock/cloud';
+import type { TrainConfig } from '$lib/api/types';
 import { page } from '$lib/shell/crumbs';
 import { undescribedFields } from '$lib/ui/fieldA11y';
 import {
@@ -288,5 +290,99 @@ describe('New run: short runs, schedule, chrome, phone layout, image size, and a
     await tick();
     flush();
     expect(segVal(tWin, 'imgsz')).toBe('960');
+  });
+});
+
+describe('New run: Run on cloud', () => {
+  const openCloud = (scenario: Scenario, query = '', api?: MockApi) =>
+    openRunNew({ scenario, query, api, waitFor: 'dataset', clearSession: true, stubRouterGo: true });
+  const summary = (t: HTMLElement, label: string) =>
+    textOf(qa('.summary dt', t).find((d) => textOf(d) === label)?.nextElementSibling);
+  async function onRunPod(t: HTMLElement) {
+    await until(() => q('select#runon option[value="cc_4d2a"]', t), 'the connection');
+    chooseOpt(sel(t, 'runon'), 'cc_4d2a');
+    await until(() => q('#offer-hint .price', t), 'the preselected GPU');
+    await until(() => q('.summary .cost-note', t), 'the cost');
+  }
+  async function start(api: MockApi, t: HTMLElement): Promise<TrainConfig> {
+    const create = vi.spyOn(api, 'createRun');
+    await submitForm(t);
+    await until(() => create.mock.calls.length, 'the request');
+    return create.mock.calls[0]![0];
+  }
+
+  it('hides Run on without feature, explains missing/failed connections, and sends compute with GPU + time limit', async () => {
+    const { api: aOff, target: tOff } = await openCloud('cloud-off');
+    await until(() => q('select#device', tOff), 'the device');
+    expect([q('select#runon', tOff), 'compute' in (await start(aOff, tOff))]).toEqual([null, false]);
+
+    const { api: aNone, target: tNone } = await openCloud('cloud-none');
+    expect((await until(() => q('#runon-hint a', tNone), 'the hint')).getAttribute('href')).toBe('#/settings?section=cloud');
+    expect([qa('select#runon option', tNone).map(textOf), q('select#offer', tNone)]).toEqual([['This machine'], null]);
+    const cfgNone = await start(aNone, tNone);
+    expect(['compute' in cfgNone, cfgNone.device]).toEqual([false, 'auto']);
+
+    const { target: tTr } = await openCloud('cloud-trouble');
+    const opt = await until(() => q<HTMLOptionElement>('select#runon option[value="cc_4d2a"]', tTr), 'the connection');
+    expect([opt.disabled, textOf(opt).includes('RunPod rejected this API key')]).toEqual([true, true]);
+
+    const { api, target } = await openCloud('normal');
+    expect(q('select#offer', target)).toBeNull();
+    await onRunPod(target);
+    const offer = sel(target, 'offer'), hours = inp(target, 'hours');
+    expect([offer.value, q<HTMLOptionElement>('option[value="NVIDIA A100 80GB PCIe@secure"]', offer)!.disabled, q('select#device', target), Number(hours.value) >= 1]).toEqual([
+      'NVIDIA RTX A4000@community', true, null, true,
+    ]);
+    const runsOn = qa('.summary .rv', target).find((r) => textOf(q('.rv-k', r)) === 'Runs on')!;
+    expect([textOf(q('.rv-v', runsOn)), textOf(target).includes('Billing can continue until release is confirmed.'), summary(target, 'Est. at limit')]).toEqual([
+      'RunPod · RTX A4000', true, `$${(0.17 * Number(hours.value)).toFixed(2)} at ${hours.value} h`,
+    ]);
+    expect(summary(target, 'Est. cost')).toMatch(/^\$\d+\.\d\d–\$\d+\.\d\d$/);
+    const config = await start(api, target);
+    expect([config.compute, config.device]).toEqual([{ connection_id: 'cc_4d2a', offer_id: 'NVIDIA RTX A4000@community', max_hours: Number(hours.value) }, 'auto']);
+  });
+
+  it('validates max_hours, routes cloud refusals to fields, and copies cloud runs with vanished-GPU fallback', async () => {
+    const { api, target } = await openCloud('normal');
+    await onRunPod(target);
+    const hours = inp(target, 'hours');
+    typeIn(hours, '1000');
+    expect(textOf(await until(() => q('#hours-error', target), 'the error'))).toBe('From 0.25 to 720 hours.');
+    expect(q<HTMLButtonElement>('.start button[type="submit"]', target)!.disabled).toBe(true);
+    for (const v of ['1000', '-3', '0', '']) {
+      typeIn(hours, v);
+      expect([summary(target, 'Est. at limit'), summary(target, 'Est. time') !== 'Estimating…']).toEqual(['', true]);
+      expect(summary(target, 'Est. cost')).toMatch(/^\$\d+\.\d\d–\$\d+\.\d\d$/);
+    }
+    typeIn(hours, '2');
+
+    const offers = vi.spyOn(api, 'cloudOffers');
+    vi.spyOn(api, 'createRun').mockRejectedValueOnce(new ApiError(409, 'cloud_refused', 'RunPod has no RTX A4000 available right now', 'Pick another GPU.'));
+    await submitForm(target);
+    expect(textOf(await until(() => q('#offer-error', target), 'the GPU error'))).toBe('RunPod has no RTX A4000 available right now.');
+    await until(() => offers.mock.calls.length, 'offers re-read');
+    chooseOpt(sel(target, 'offer'), RTX_4090.id);
+    await until(() => !q('#offer-error', target), 'error cleared');
+
+    vi.spyOn(api, 'createRun').mockRejectedValueOnce(new ApiError(404, 'connection_not_found', "no cloud connection 'cc_4d2a'"));
+    await submitForm(target);
+    expect(textOf(await until(() => q('#runon-error', target), 'the Run on error'))).toBe("No cloud connection 'cc_4d2a'.");
+
+    const { api: a2, target: t2 } = await openCloud('normal');
+    await onRunPod(t2);
+    vi.spyOn(a2, 'createRun').mockRejectedValueOnce(new ApiError(400, 'invalid_config', '`compute.max_hours` must be from 0.25 to 720 hours, not 3'));
+    await submitForm(t2);
+    expect(textOf(await until(() => q('#hours-error', t2), 'hours error'))).toBe('compute.max_hours must be from 0.25 to 720 hours, not 3.');
+
+    const { target: tCp } = await openCloud('normal', '?from=run_c3d5');
+    await until(() => sel(tCp, 'offer')?.value === RTX_4090.id, 'copied GPU');
+    expect([sel(tCp, 'runon').value, inp(tCp, 'hours').value]).toEqual(['cc_4d2a', '2']);
+    unmountViews();
+
+    const aGone = new MockApi('normal', 0), real = aGone.cloudOffers.bind(aGone);
+    vi.spyOn(aGone, 'cloudOffers').mockImplementation(async (...a) => ({ ...(await real(...a)), offers: (await real(...a)).offers.filter((o) => o.id !== RTX_4090.id) }));
+    const { target: tGone } = await openRunNew({ api: aGone, query: '?from=run_c3d5', waitFor: 'none', clearSession: true, stubRouterGo: true });
+    await until(() => q('#runon-hint', tGone)?.textContent?.includes('no longer offers'), 'the note');
+    expect([sel(tGone, 'runon').value, q('select#offer', tGone)]).toEqual(['local', null]);
   });
 });

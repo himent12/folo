@@ -2,7 +2,7 @@
 import Plus from '$icons/plus';
 import Search from '$icons/search';
 import Tags from '$icons/tags';
-import { computed, css, effect, For, MediaQuery, onCleanup, signal, untrack } from 'fw';
+import { computed, css, effect, For, MediaQuery, signal, untrack } from 'fw';
 import { ApiError, hub } from '$lib/api/index';
 import { Resource } from '$lib/api/resource';
 import type { LabelJob } from '$lib/api/types';
@@ -30,6 +30,7 @@ import { JobDialog } from './label/Dialogs';
 import { emptyFilterSummary, leftForLabelJob, readState, returnQuery, writeState, type LabelFilter as Filter } from './label/listState';
 import { labelUnavailable, Unsupported } from './label/support';
 import { jobStatus, runAgent } from './label/words';
+import { focusInput, useListUrlSync, useNewQuery } from './routeUi';
 
 const COLS = 7;
 const STATUS_FILTERS: readonly [Filter, string][] = [['all', 'All'], ['active', 'Labeling'], ['failed', 'Failed'], ['idle', 'Idle']];
@@ -65,41 +66,20 @@ export default function LabelJobs() {
   const unsupported = computed(() => noLabel.get() || labelUnavailable(system.data, jobs.error));
 
   const creating = signal(false);
-  const askedNew = computed(() => router.route.name === 'label-jobs' && router.route.query.get('new') === '1');
-  effect(() => {
-    if (!askedNew.get() || (hub.mode === 'connecting' && hub.connectError === null)) return;
-    untrack(() => {
-      if (!unsupported.peek() && hub.mode !== 'connecting') creating.set(true);
-      const q = new URLSearchParams(router.route.query);
-      q.delete('new');
-      const s = q.toString();
-      router.go(`/datasets/label${s ? `?${s}` : ''}`, { replace: true });
-    });
-  });
-  effect(() => { if ((unsupported.get() || hub.mode === 'connecting') && creating.peek()) creating.set(false); });
+  useNewQuery('label-jobs', '/datasets/label', unsupported, creating);
 
-  const back = untrack(() => returnQuery(router.entry, router.route.query));
-  if (back !== null) router.go(`/datasets/label?${back}`, { replace: true });
-  const startQuery = back !== null ? new URLSearchParams(back) : untrack(() => router.route.query);
-  const start = readState(startQuery);
-  const query = signal(start.q), filter = signal<Filter>(start.filter);
-  const norm = (q: URLSearchParams) => writeState(readState(q));
-  let written = norm(startQuery);
-  onCleanup(() => { if (router.location.name === 'label-job') leftForLabelJob(router.entry, written); });
-  effect(() => {
-    const next = writeState({ filter: filter.get(), q: query.get() });
-    if (next === written || untrack(() => router.route.name) !== 'label-jobs' || untrack(() => router.location.name) !== 'label-jobs') return;
-    written = next;
-    const full = writeState({ filter: filter.peek(), q: query.peek() }, untrack(() => router.route.query));
-    router.go(`/datasets/label${full ? `?${full}` : ''}`, { replace: true });
-  });
-  effect(() => {
-    const r = router.route, loc = router.location;
-    if (r.name !== 'label-jobs' || loc.name !== 'label-jobs') return;
-    const urlState = norm(loc.query);
-    if (urlState === written && urlState === writeState({ filter: filter.peek(), q: query.peek() })) return;
-    const st = readState(loc.query);
-    written = urlState; filter.set(st.filter); query.set(st.q);
+  const { query, filter } = useListUrlSync({
+    routeName: 'label-jobs', path: '/datasets/label', childRoute: 'label-job',
+    read: readState, write: writeState, leave: leftForLabelJob, restore: returnQuery,
+    init: (s) => {
+      const query = signal(s.q), filter = signal<Filter>(s.filter);
+      return {
+        query, filter,
+        readState: () => ({ filter: filter.get(), q: query.get() }),
+        peekState: () => ({ filter: filter.peek(), q: query.peek() }),
+        applyState: (st) => { filter.set(st.filter); query.set(st.q); },
+      };
+    },
   });
 
   const emptySummary = computed(() => emptyFilterSummary({ filter: filter.get(), q: query.get() }));
@@ -139,10 +119,7 @@ export default function LabelJobs() {
     }));
   });
 
-  function clearFilters() {
-    clearSeq.set(clearSeq.peek() + 1); query.set(''); filter.set('all');
-    queueMicrotask(() => { const input = searchEl.peek(); if (input?.isConnected && !input.disabled) input.focus(); });
-  }
+  function clearFilters() { clearSeq.set(clearSeq.peek() + 1); query.set(''); filter.set('all'); focusInput(searchEl); }
 
   return (
     <>

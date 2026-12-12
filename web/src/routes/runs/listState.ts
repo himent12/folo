@@ -1,6 +1,7 @@
 // URL-synced Runs list view state (filter, search, sort, Compare selection), stable sorting, and Compare hints.
 import { runProgress, trainingSeconds } from '$lib/api/progress';
 import type { Run, RunStatus } from '$lib/api/types';
+import { createReturnMemory } from '../routeUi';
 
 export const COMPARE_MIN = 2;
 export const COMPARE_MAX = 4;
@@ -89,16 +90,6 @@ export function sortRuns(runs: readonly Run[], by: SortKey, dir: Dir, now = Date
     .map((x) => x.r);
 }
 
-let leftFor: { entry: number; query: string } | null = null;
-
-/** Records the list query when leaving for a run page at history `entry`. */
-export function leftForRun(entry: number, query: string): void {
-  leftFor = { entry, query };
-}
-
-/** Returns the saved query once when opening a bare `/runs` immediately after that run page. */
-export function returnQuery(entry: number, query: URLSearchParams): string | null {
-  const l = leftFor;
-  leftFor = null;
-  return l && l.query && !query.toString() && entry === l.entry + 1 ? l.query : null;
-}
+const mem = createReturnMemory();
+export const leftForRun = mem.leave;
+export const returnQuery = mem.restore;

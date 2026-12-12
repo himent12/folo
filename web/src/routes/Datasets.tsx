@@ -33,6 +33,7 @@ import AddDatasetDialog from './datasets/AddDatasetDialog';
 import DatasetCard, { cardFacts, DatasetCardSkeleton } from './datasets/DatasetCard';
 import { datasetChanges, generationEnded, landed, pendingGeneration } from './datasets/changes';
 import { datasetProblem, missingError, PROBLEM_LABEL, readDataset, type ListedDataset } from './datasets/problem';
+import { createReturnMemory, focusInput, useAnnounce, useListUrlSync } from './routeUi';
 
 export type Format = 'all' | 'yolo' | 'coco';
 export type SortKey = 'name' | 'images' | 'boxes' | 'classes';
@@ -74,15 +75,9 @@ export function emptyFilterSummary(s: Pick<DatasetListState, 'format' | 'q'>): s
   return 'Try another format or search term.';
 }
 
-let leftFor: { entry: number; query: string } | null = null;
-/** Remembers list query when navigating into a dataset page so Escape restores it. */
-export const leftForDataset = (entry: number, query: string): void => { leftFor = query ? { entry, query } : null; };
-/** Restores remembered query once when returning to bare `/datasets` right after a dataset page. */
-export function returnQuery(entry: number, query: URLSearchParams): string | null {
-  const l = leftFor;
-  leftFor = null;
-  return l && l.query && !query.toString() && entry === l.entry + 1 ? l.query : null;
-}
+const dsMem = createReturnMemory();
+export const leftForDataset = dsMem.leave;
+export const returnQuery = dsMem.restore;
 
 const SORT_OPTIONS: { value: SortKey; label: string }[] = [
   { value: 'name', label: 'Name' }, { value: 'images', label: 'Most images' },
@@ -228,52 +223,24 @@ export default function Datasets() {
     untrack(() => router.go(`/datasets${rest.toString() ? `?${rest}` : ''}`, { replace: true }));
   });
 
-  const back = untrack(() => returnQuery(router.entry, router.route.query));
-  if (back !== null) router.go(`/datasets?${back}`, { replace: true });
-  const startQuery = back !== null ? new URLSearchParams(back) : untrack(() => router.route.query);
-  const start = readState(startQuery);
-  const query = signal(start.q), format = signal<Format>(start.format), sort = signal<SortKey>(start.sort);
-  const view = signal<'grid' | 'list'>(start.view ?? 'grid');
-  const norm = (q: URLSearchParams) => writeState(readState(q));
-  let written = norm(startQuery);
-  onCleanup(() => { if (router.location.name === 'dataset') leftForDataset(router.entry, written); });
-  effect(() => {
-    const state = { format: format.get(), sort: sort.get(), q: query.get(), view: view.get() };
-    const next = writeState(state);
-    if (next === written || untrack(() => router.route.name) !== 'datasets' || untrack(() => router.location.name) !== 'datasets') return;
-    written = next;
-    const full = writeState(state, untrack(() => router.route.query));
-    router.go(`/datasets${full ? `?${full}` : ''}`, { replace: true });
-  });
-  effect(() => {
-    const r = router.route;
-    if (r.name !== 'datasets' || norm(r.query) === written) return;
-    const st = readState(r.query);
-    written = norm(r.query);
-    format.set(st.format); sort.set(st.sort); query.set(st.q); view.set(st.view ?? 'grid');
+  const { query, format, sort, view } = useListUrlSync({
+    routeName: 'datasets', path: '/datasets', childRoute: 'dataset',
+    read: readState, write: writeState, leave: leftForDataset, restore: returnQuery,
+    init: (s) => {
+      const query = signal(s.q), format = signal<Format>(s.format), sort = signal<SortKey>(s.sort), view = signal<'grid' | 'list'>(s.view ?? 'grid');
+      return {
+        query, format, sort, view,
+        readState: () => ({ format: format.get(), sort: sort.get(), q: query.get(), view: view.get() }),
+        peekState: () => ({ format: format.peek(), sort: sort.peek(), q: query.peek(), view: view.peek() }),
+        applyState: (st) => { format.set(st.format); sort.set(st.sort); query.set(st.q); view.set(st.view ?? 'grid'); },
+      };
+    },
   });
 
-  const searchEl = signal<HTMLInputElement | undefined>(undefined);
-  const liveNote = signal('');
-  let alive = true, noteSeq = 0;
-  onCleanup(() => { alive = false; noteSeq++; });
-  function announce(message: string) {
-    const seq = ++noteSeq;
-    if (liveNote.peek() === message) {
-      liveNote.set('');
-      queueMicrotask(() => alive && seq === noteSeq && liveNote.set(message));
-    } else liveNote.set(message);
-  }
-  const hasFiltered = signal(false);
+  const searchEl = signal<HTMLInputElement | undefined>(undefined), hasFiltered = signal(false);
+  const { liveNote, announce, isAlive } = useAnnounce();
   effect(() => { if ((format.get() !== 'all' || query.get().trim().length > 0) && !hasFiltered.peek()) hasFiltered.set(true); });
-  function clearFilters() {
-    query.set(''); format.set('all');
-    announce('Cleared dataset filters.');
-    queueMicrotask(() => {
-      const input = alive ? searchEl.peek() : undefined;
-      if (input?.isConnected && !input.disabled) input.focus();
-    });
-  }
+  function clearFilters() { query.set(''); format.set('all'); announce('Cleared dataset filters.'); focusInput(searchEl, isAlive); }
 
   const formatCounts = computed(() => {
     const c = { all: 0, yolo: 0, coco: 0 };

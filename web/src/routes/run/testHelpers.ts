@@ -1,16 +1,16 @@
 // Shared fixtures, download spies, and routeTestHarness wrappers for `routes/run/`, `routes/runs/`, and `routes/compare/` tests.
 import { flush as flushSync } from 'fw';
-import { vi } from 'vitest';
 import type { Dataset, Epoch, LogLine, Model, Run, RunCloud, Step, TrainConfig } from '$lib/api/types';
-import { mountView, saveRouteState, setupHub, stubDialogEnv, stubMatchMedia, stubResizeObserver, textOf, unmountViews } from '../routeTestHarness.testing';
+import {
+  captureDownloads, mountView, saveRouteState, setupHub, stubDialogEnv, stubMatchMedia, stubResizeObserver, textOf, unmountViews, withClientWidth,
+} from '../routeTestHarness.testing';
 
-export { click, mountView, openRoute, q, qa, resetSubcase, setupHub, stubClipboard, teardownRoute, textOf, typeIn, until } from '../routeTestHarness.testing';
+export { click, mountView, openRoute, q, qa, resetSubcase, setupHub, stubClipboard, teardownRoute, textOf, typeIn, until, withClientWidth } from '../routeTestHarness.testing';
 
 export const GiB = 2 ** 30;
 export const SHORT_WARN = 'this run takes only 125 optimizer steps (5 epochs × 25: 800 training images, batch 32); a detector trained from scratch usually needs a few hundred steps to learn anything, so expect an mAP near 0. Train for at least 8 epochs, add images, or start from pretrained weights';
 export const WARMUP_WARN = "warmup takes 75 of the run's 125 optimizer steps, so the learning rate reaches lr0 only in the second half of the run; lower warmup_epochs (now 3) or train for more epochs";
 
-/** Strictly finds an interactive element by aria-label or normalized text content, or throws. */
 export function findControl<T extends HTMLElement = HTMLButtonElement>(root: ParentNode, match: string | RegExp, selector = 'button, [role="radio"], [role="menuitem"]'): T {
   const els = [...root.querySelectorAll<T>(selector)];
   const found = els.find((el) => {
@@ -21,37 +21,16 @@ export function findControl<T extends HTMLElement = HTMLButtonElement>(root: Par
   return found;
 }
 
-/** Spies on Blob object URLs and `<a download>` clicks with strict filename/href lookup (restored by teardownRoute). */
 export function mockDownloads(prefix = 'blob:test/') {
-  const created: Array<{ blob: Blob; url: string }> = [], revoked: string[] = [], clicked: Array<{ href: string; download: string; blob: Blob }> = [];
-  vi.spyOn(URL, 'createObjectURL').mockImplementation((b) => { const url = `${prefix}${created.length}`; created.push({ blob: b as Blob, url }); return url; });
-  vi.spyOn(URL, 'revokeObjectURL').mockImplementation((u) => revoked.push(u));
-  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
-    if (!this.hasAttribute('download')) return;
-    const href = this.getAttribute('href') ?? '';
-    const entry = created.find((x) => x.url === href);
-    if (!entry) throw new Error(`Missing blob for download href: ${href}`);
-    clicked.push({ href, download: this.download, blob: entry.blob });
-  });
+  const dl = captureDownloads(prefix, { strictDownload: true });
   return {
-    created, revoked, clicked,
-    async textOf(download: string): Promise<string> {
-      const c = clicked.find((x) => x.download === download);
-      if (!c) throw new Error(`Download "${download}" not found among [${clicked.map((x) => x.download).join(', ')}]`);
-      return c.blob.text();
-    },
+    get created() { return dl.createdUrls.map((url) => ({ url })); },
+    get revoked() { return dl.revokedUrls; },
+    get clicked() { return dl.raw.map((r) => ({ href: r.href, download: r.filename, blob: r.blob })); },
+    textOf: dl.textOf,
   };
 }
 
-/** Temporarily defines `HTMLElement.prototype.clientWidth` inside a throw-safe `try/finally`. */
-export async function withClientWidth<T>(width: number, fn: () => T | Promise<T>): Promise<T> {
-  const proto = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
-  Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => width });
-  try { return await fn(); }
-  finally { if (proto) Object.defineProperty(HTMLElement.prototype, 'clientWidth', proto); else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth; }
-}
-
-/** Installs dialog + ResizeObserver stubs and mounts a view (replacing any previous view in the same test). */
 export function mountRunView(code: () => JSX.Element, opts: { mock?: boolean; matchMedia?: boolean; replace?: boolean } = {}) {
   saveRouteState();
   if (opts.replace !== false) unmountViews();

@@ -1,25 +1,49 @@
-// Shared dialog form lifecycle, confirm/action guards, live bench shell/loaders, announcements, query sync, and interval plot.
+// Shared bench support, dialog form lifecycle, confirm/action guards, live bench shell/loaders, query sync, and interval plot.
 import ArrowLeft from '$icons/arrow-left';
+import Target from '$icons/target';
 import { computed, css, defaults, effect, onCleanup, signal, untrack } from 'fw';
 import { ApiError, hub } from '$lib/api/index';
 import { LiveBench } from '$lib/api/liveBench';
+import { hasFeature } from '$lib/api/queue';
 import { Resource } from '$lib/api/resource';
-import type { LabelAgent } from '$lib/api/types';
+import type { LabelAgent, SystemInfo } from '$lib/api/types';
+import { BENCH_FEATURE } from '$lib/bench/rules';
 import { metric } from '$lib/format';
 import { href, router } from '$lib/router';
 import Page from '$lib/shell/Page';
-import { gChord } from '$lib/shell/shortcuts';
 import Button, { type ButtonProps } from '$lib/ui/Button';
 import Dialog from '$lib/ui/Dialog';
+import EmptyState from '$lib/ui/EmptyState';
 import ErrorState from '$lib/ui/ErrorState';
 import { DialogStatus } from '$lib/ui/feedback';
 import Gate from '$lib/ui/Gate';
+import Panel from '$lib/ui/Panel';
 import { toast } from '$lib/ui/toast';
 import { labelUnavailable } from '../label/support';
+import { isEscapeBlocked, useAnnounce } from '../routeUi';
 import type { EntryKind } from './AddEntryDialog';
 import { along } from './charts';
-import { benchUnavailable } from './support';
-import Unsupported from './Unsupported';
+
+export { isEscapeBlocked as isBenchEscapeBlocked, useAnnounce };
+
+/** True when `system` or a 501 error indicates the server lacks vision benchmarks. */
+export const cannotBench = (system: SystemInfo | undefined, error?: unknown): boolean =>
+  (error instanceof ApiError && error.status === 501 && error.code === 'not_implemented') || (!!system && !hasFeature(system, BENCH_FEATURE));
+/** True when hub features or server system/error indicate vision benchmarks are unavailable. */
+export const benchUnavailable = (system: SystemInfo | undefined, error?: unknown): boolean => hub.lacks(BENCH_FEATURE) || cannotBench(system, error);
+
+/** Empty state shown on benchmark screens when the connected server lacks vision benchmarks. */
+export function Unsupported() {
+  return (
+    <Panel pad="none">
+      <EmptyState
+        icon={Target} title="This server has no vision benchmarks"
+        description="Benchmarks need a current `folo serve` started without `--mock`: it keeps their images, runs the entries and scores them."
+        actions={() => <Button icon={ArrowLeft} href={href('/models')}>All models</Button>}
+      />
+    </Panel>
+  );
+}
 
 /** True when `t` parses as an integer in `[lo, hi]`. */
 export const wholeInRange = (t: string, lo: number, hi: number): boolean => {
@@ -33,13 +57,6 @@ export const agentMissingWhy = (agent: LabelAgent | undefined, agents: readonly 
 
 /** Formats 0..1 chart ticks cleanly as `0`, `1`, or two decimals. */
 export const unitTick = (v: number) => (v === 0 || v === 1 ? String(v) : v.toFixed(2));
-
-/** True when an open popover, modal, menu, tooltip, or G-chord should own Escape. */
-export function isBenchEscapeBlocked(): boolean {
-  let popoverOpen = false;
-  try { popoverOpen = !!document.querySelector('[popover]:popover-open'); } catch { /* happy-dom */ }
-  return gChord.peek() || popoverOpen || !!document.querySelector('dialog[open], [aria-expanded="true"][aria-haspopup], [role="menu"], #folo-tooltip[data-show], .info-pop.open');
-}
 
 /** Managed submit/touched/error/busy state with stale-response and unmount guards. */
 export function useDialogForm() {
@@ -73,20 +90,14 @@ export function useConfirmAction<T = boolean>(initial: T, contextKey: () => stri
   let alive = true, seq = 0;
   onCleanup(() => { alive = false; seq++; });
   const reset = () => { seq++; open.set(initial); busy.set(false); status.clear(); };
-  async function run(opts: {
-    errTitle: string;
-    checkPath?: boolean;
-    isOpen: () => boolean;
-    task: (epoch: number) => Promise<void | ((same: boolean, startPath: string) => void)>;
-  }) {
+  async function run(opts: { errTitle: string; checkPath?: boolean; isOpen: () => boolean; task: (epoch: number) => Promise<void | ((same: boolean, startPath: string) => void)> }) {
     if (busy.peek() || (opts.checkPath && router.location.path !== router.route.path)) return;
     const epoch = hub.epoch, my = ++seq, startPath = router.location.path, startCtx = contextKey();
     const isSame = () => alive && contextKey() === startCtx && hub.epoch === epoch && hub.mode !== 'connecting';
     busy.set(true);
     try {
       const after = await opts.task(epoch);
-      const same = isSame();
-      if (hub.epoch === epoch && hub.mode !== 'connecting') after?.(same, startPath);
+      if (hub.epoch === epoch && hub.mode !== 'connecting') after?.(isSame(), startPath);
     } catch (err) {
       if (isSame() && opts.isOpen()) status.error(err, opts.errTitle);
       // page-level: confirm dialog is already closed, unmounted, or on another item.
@@ -117,18 +128,11 @@ export function useAddQuery(clearAdd: () => void, canClose: () => boolean = () =
   const first = untrack(() => addParam.get());
   const addOpen = signal(first !== null), addKind = signal<EntryKind>(parseKind(first));
   let openedFromUrl = first !== null;
-  function openAdd(kind: EntryKind = 'model', fromUrl = false) {
-    openedFromUrl = fromUrl;
-    addKind.set(kind);
-    addOpen.set(true);
-  }
+  function openAdd(kind: EntryKind = 'model', fromUrl = false) { openedFromUrl = fromUrl; addKind.set(kind); addOpen.set(true); }
   effect(() => {
     const p = addParam.get();
     if (p !== null) untrack(() => openAdd(parseKind(p), true));
-    else if (openedFromUrl && untrack(() => addOpen.get()) && untrack(canClose)) {
-      openedFromUrl = false;
-      untrack(() => addOpen.set(false));
-    }
+    else if (openedFromUrl && untrack(() => addOpen.get()) && untrack(canClose)) { openedFromUrl = false; untrack(() => addOpen.set(false)); }
   });
   effect(() => {
     if (addOpen.get()) return;
@@ -139,65 +143,32 @@ export function useAddQuery(clearAdd: () => void, canClose: () => boolean = () =
   return { addOpen, addKind, openAdd };
 }
 
-/** Polite live-region announcement helper that re-triggers repeated messages cleanly. */
-export function useAnnounce() {
-  const liveNote = signal('');
-  let alive = true, seq = 0;
-  onCleanup(() => { alive = false; seq++; });
-  function announce(message: string) {
-    const mySeq = ++seq;
-    if (liveNote.peek() === message) {
-      liveNote.set('');
-      queueMicrotask(() => alive && mySeq === seq && liveNote.set(message));
-    } else liveNote.set(message);
-  }
-  return { liveNote, announce, isAlive: () => alive };
-}
-
-export interface BenchPageShellProps {
-  unsupported: boolean;
-  live: LiveBench;
-  title: string;
-  errorTitle: string;
-  loadingLabel: string;
-  skeleton: () => JSX.Element;
-  children: () => JSX.Element;
-}
-
 /** Shared outer shell for Benchmark, BenchEntry, BenchLoop, and BenchCompare: unsupported, 404/error, loading skeleton, or ready view. */
-export function BenchPageShell(props: BenchPageShellProps) {
+export function BenchPageShell(props: {
+  unsupported: boolean; live: LiveBench; title: string; errorTitle: string; loadingLabel: string;
+  skeleton: () => JSX.Element; children: () => JSX.Element;
+}) {
   return (
     <>
-      {props.unsupported ? (
-        <Page title="Benchmarks"><Unsupported /></Page>
-      ) : props.live.error && !props.live.bench ? (
-        <Page title={props.title} actions={() => <Button icon={ArrowLeft} href={href('/benchmarks')}>All benchmarks</Button>}>
-          {props.live.error instanceof ApiError && props.live.error.status === 404
-            ? <ErrorState error={props.live.error} title="Benchmark not found" />
-            : <ErrorState error={props.live.error} title={props.errorTitle} retry={() => props.live.retry()} />}
-        </Page>
-      ) : !props.live.bench || props.live.loading ? (
-        <div class="sk-page" aria-busy="true" aria-label={props.loadingLabel}>{props.skeleton()}</div>
-      ) : props.children()}
+      {props.unsupported ? <Page title="Benchmarks"><Unsupported /></Page>
+        : props.live.error && !props.live.bench ? (
+          <Page title={props.title} actions={() => <Button icon={ArrowLeft} href={href('/benchmarks')}>All benchmarks</Button>}>
+            {props.live.error instanceof ApiError && props.live.error.status === 404
+              ? <ErrorState error={props.live.error} title="Benchmark not found" />
+              : <ErrorState error={props.live.error} title={props.errorTitle} retry={() => props.live.retry()} />}
+          </Page>
+        ) : !props.live.bench || props.live.loading ? (
+          <div class="sk-page" aria-busy="true" aria-label={props.loadingLabel}>{props.skeleton()}</div>
+        ) : props.children()}
     </>
   );
 }
 
-export interface DialogFooterProps {
-  why?: string | null;
-  reason: string | null;
-  busy?: boolean;
-  cancelDisabled?: boolean;
-  onCancel: () => void;
-  form?: string;
-  onSubmit?: () => void;
-  icon?: ButtonProps['icon'];
-  submitLabel: string;
-  left?: () => unknown;
-}
-
 /** Standard dialog footer with optional status/gate message, Cancel button, and gated primary submit button. */
-export function DialogFooter(props: DialogFooterProps) {
+export function DialogFooter(props: {
+  why?: string | null; reason: string | null; busy?: boolean; cancelDisabled?: boolean; onCancel: () => void;
+  form?: string; onSubmit?: () => void; icon?: ButtonProps['icon']; submitLabel: string; left?: () => unknown;
+}) {
   return (
     <>
       {props.left ? props.left() : props.why ? <p class="why" data-gate-why>{props.why}</p> : null}
@@ -213,31 +184,15 @@ export function DialogFooter(props: DialogFooterProps) {
   );
 }
 
-export interface ConfirmDialogProps {
-  open: boolean;
-  busy: boolean;
-  title: string;
-  description: string;
-  status: DialogStatus;
-  cancelLabel?: string;
-  confirmLabel: string;
-  icon?: ButtonProps['icon'];
-  reason?: string | null;
-  onClose: () => void;
-  onConfirm: () => void;
-}
-
 /** Destructive confirmation dialog with optional gate reason and busy-close guard. */
-export function ConfirmDialog(props: ConfirmDialogProps) {
+export function ConfirmDialog(props: {
+  open: boolean; busy: boolean; title: string; description: string; status: DialogStatus; cancelLabel?: string;
+  confirmLabel: string; icon?: ButtonProps['icon']; reason?: string | null; onClose: () => void; onConfirm: () => void;
+}) {
   return (
     <Dialog
-      open={props.open}
-      onclose={props.onClose}
-      onbeforeclose={() => !props.busy}
-      title={props.title}
-      description={props.description}
-      size="sm"
-      status={props.status}
+      open={props.open} onclose={props.onClose} onbeforeclose={() => !props.busy} title={props.title}
+      description={props.description} size="sm" status={props.status}
       footer={() => (
         <>
           {props.reason ? <p class="why" data-gate-why>{props.reason}</p> : null}
@@ -255,19 +210,11 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
   );
 }
 
-export interface IntervalPlotProps {
-  value: number;
-  ci: readonly [number, number];
-  domain: readonly [number, number];
-  band?: readonly [number, number] | null;
-  height?: number;
-  label?: string;
-  below?: boolean;
-  color?: string | null;
-}
-
 /** Dot-and-whisker 95% confidence interval plot on a shared domain scale, with optional leader band. */
-export function IntervalPlot(props: IntervalPlotProps) {
+export function IntervalPlot(props: {
+  value: number; ci: readonly [number, number]; domain: readonly [number, number];
+  band?: readonly [number, number] | null; height?: number; label?: string; below?: boolean; color?: string | null;
+}) {
   const p = defaults(props, { band: null, height: 20, label: 'mAP50-95', below: false, color: null });
   const pct = (v: number) => `${(along(p.domain, v) * 100).toFixed(2)}%`;
   return (
@@ -298,8 +245,5 @@ css`
   .iv-plot-svg .whisker, .iv-plot-svg .cap { stroke: var(--ink, var(--text-tertiary)); stroke-width: 1.5; stroke-linecap: round; }
   .iv-plot-svg .dot { fill: var(--ink, var(--text-primary)); stroke: var(--bg-panel); stroke-width: 1.5; }
   .iv-plot-svg .off { fill: var(--text-tertiary); }
-  @media (max-width: 767px) {
-    .why { flex-basis: 100%; }
-    .sk-page { padding: var(--space-4); }
-  }
+  @media (max-width: 767px) { .why { flex-basis: 100%; } .sk-page { padding: var(--space-4); } }
 `;

@@ -3,7 +3,7 @@ import ChevronRight from '$icons/chevron-right';
 import Copy from '$icons/copy';
 import Download from '$icons/download';
 import GitCompare from '$icons/git-compare-arrows';
-import { computed, css, fade, For, Key, onCleanup, onDocument, signal } from 'fw';
+import { computed, css, fade, For, Key, onDocument } from 'fw';
 import ChartSkeleton from '$lib/charts/ChartSkeleton';
 import { fitFloor } from '$lib/charts/domain';
 import LineChart from '$lib/charts/LineChart';
@@ -13,7 +13,6 @@ import { href } from '$lib/router';
 import { setCrumbs } from '$lib/shell/crumbs';
 import Page from '$lib/shell/Page';
 import { pageKeys } from '$lib/shell/pageCommands';
-import { gChord } from '$lib/shell/shortcuts';
 import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
 import ErrorState from '$lib/ui/ErrorState';
@@ -29,12 +28,9 @@ import Select from '$lib/ui/Select';
 import CompareTable, { copyRunCompareMarkdown, exportRunCompareCsv } from './compare/CompareTable';
 import RunChips, { AddRun, ManageSheet } from './compare/RunChips';
 import { compareState, DATA_CAVEAT, METRIC_OPTIONS, PROGRESS_HOW, X_OPTIONS, X_PHONE, Y_OPTIONS } from './compare/state';
+import { isEscapeBlocked, useAnnounce, useTimedFlag } from './routeUi';
 
 export { COMPARE_POLL_MS, startFrom } from './compare/state';
-
-const hasOpenPopover = () => {
-  try { return !!document.querySelector('[popover]:popover-open'); } catch { return false; }
-};
 
 export default function RunCompare() {
   setCrumbs({ label: 'Runs', path: '/runs' }, { label: 'Compare' });
@@ -42,32 +38,17 @@ export default function RunCompare() {
   const s = compareState();
   const axisInfo = provideInfoSlot('cmp-axis-info');
 
-  const copiedMd = signal(false);
-  const liveNote = signal('');
-  let alive = true, noteSeq = 0;
-  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
-  onCleanup(() => { alive = false; noteSeq++; clearTimeout(copiedTimer); copiedTimer = undefined; });
-  function announce(message: string) {
-    const seq = ++noteSeq;
-    if (liveNote.peek() === message) {
-      liveNote.set('');
-      queueMicrotask(() => { if (alive && seq === noteSeq) liveNote.set(message); });
-    } else liveNote.set(message);
-  }
+  const { flag: copiedMd, trigger: markCopiedMd } = useTimedFlag();
+  const { liveNote, announce, isAlive } = useAnnounce();
   const exportInput = () => ({
     chosen: s.chosen.peek(), baselineId: s.baselineId.peek(), datasets: s.datasets.data,
     metrics: s.metrics.data, sameData: s.sameData.peek(), startOf: s.startOf,
   });
-  function onDownloadCsv() {
-    const msg = exportRunCompareCsv(exportInput());
-    if (msg) announce(msg);
-  }
+  function onDownloadCsv() { const msg = exportRunCompareCsv(exportInput()); if (msg) announce(msg); }
   async function onCopyMarkdown() {
     const msg = await copyRunCompareMarkdown(exportInput());
-    if (!msg || !alive) return;
-    copiedMd.set(true);
-    clearTimeout(copiedTimer);
-    copiedTimer = setTimeout(() => { copiedTimer = undefined; if (alive) copiedMd.set(false); }, 1600);
+    if (!msg || !isAlive()) return;
+    markCopiedMd();
     announce(msg);
   }
   const canExport = computed(() => s.chosen.get().length >= 2);
@@ -89,7 +70,7 @@ export default function RunCompare() {
 
   onDocument('keydown', (e) => {
     if (e.key !== 'Escape' || e.repeat || e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || isTyping(e)) return;
-    if (!keyPrefs.singleKeys || gChord.peek() || hasOpenPopover() || document.querySelector('dialog[open], [aria-expanded="true"][aria-haspopup], [role="menu"], #folo-tooltip[data-show], .info-pop.open')) return;
+    if (!keyPrefs.singleKeys || isEscapeBlocked()) return;
     const p = s.pinned.peek();
     if (p !== null && s.chosen.peek().some((x) => x.id === p)) (e.preventDefault(), s.pinned.set(null));
   });
