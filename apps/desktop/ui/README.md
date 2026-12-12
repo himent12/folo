@@ -159,7 +159,8 @@ enabled state and supported patterns. Use `.accessible("Public label", Accessibl
 `.track_focus` and a single click listener for Invoke. Disabled buttons keep their name and Tab stop
 without a click listener. Named switches use Toggle. For a number or slider, add `.on_accessible_value`
 to support writing through Value or RangeValue. Without a setter the value is read-only. Build dynamic
-descriptions only when `window.accessibility_requested()` is true. There is no provider on winit,
+descriptions only when `window.accessibility_requested()` is true. If a client attaches during a nested
+update, the outer update publishes the initial tree for the retained root. There is no provider on winit,
 headless or in `FOLO_UI_OFFSCREEN` mode. The Win32 bridge's `accessibility/nullable.rs` initializes
 optional COM interface outputs so a missing sibling, pattern, host or focus returns a null pointer.
 

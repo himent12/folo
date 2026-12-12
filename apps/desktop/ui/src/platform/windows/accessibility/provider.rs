@@ -94,7 +94,9 @@ impl IRawElementProviderSimple_Impl for Root_Impl {
 
     fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
         self.check()?;
-        // SAFETY: this is the original HWND that answered WM_GETOBJECT.
+        // SAFETY: this is the original HWND that answered WM_GETOBJECT. UIA
+        // handles a closed window. Release the tree lock before entering COM
+        // so a reentrant WM_DESTROY can invalidate the tree without deadlock.
         unsafe { UiaHostProviderFromHwnd(self.0.hwnd()) }
     }
 }

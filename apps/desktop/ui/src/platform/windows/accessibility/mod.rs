@@ -131,8 +131,8 @@ impl Accessibility {
             return None;
         }
         let callback = self.callback.get()?;
-        // During a nested native loop the app may already be borrowed. Keep
-        // collecting controls on the next draw and retry on the next request.
+        // A nested app update queues the first snapshot until its window
+        // returns. Allow another lookup to retry until publication succeeds.
         if !self.listening.replace(true) || self.retry_snapshot.replace(false) {
             self.retry_snapshot.set(!callback(Request::Snapshot));
         }

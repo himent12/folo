@@ -121,6 +121,10 @@ fn native_application(text_system: Arc<dyn crate::PlatformTextSystem>) -> anyhow
 /// The cell that holds the app: borrowed for each platform callback and task wake-up.
 pub struct AppCell {
     app: RefCell<App>,
+    // WM_GETOBJECT can run during a native callback that already holds the app
+    // borrow. Keep only the window handles here, never an action to replay.
+    #[cfg(windows)]
+    pending_snapshots: RefCell<Vec<AnyWindowHandle>>,
 }
 
 impl AppCell {
@@ -142,6 +146,14 @@ impl AppCell {
 
     pub(crate) fn try_borrow_mut(&self) -> Option<RefMut<'_, App>> {
         self.app.try_borrow_mut().ok()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn defer_accessibility_snapshot(&self, window: AnyWindowHandle) {
+        let mut pending = self.pending_snapshots.borrow_mut();
+        if !pending.contains(&window) {
+            pending.push(window);
+        }
     }
 
     /// Runs `f` with the app, then flushes its effects.
@@ -209,6 +221,8 @@ impl App {
         let dispatcher = platform.dispatcher();
         let text_system = Arc::new(TextSystem::new(platform.text_system()));
         Rc::new_cyclic(|this| AppCell {
+            #[cfg(windows)]
+            pending_snapshots: RefCell::default(),
             app: RefCell::new(App {
                 this: this.clone(),
                 platform,

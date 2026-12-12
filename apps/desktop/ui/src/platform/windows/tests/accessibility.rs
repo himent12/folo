@@ -108,12 +108,12 @@ fn uia_uses_current_visible_controls_and_rejects_stale_actions() {
     let update = |f: fn(&mut Window, &mut App)| {
         app.update(|cx| cx.update_window(handle.into(), |_, w, cx| f(w, cx))).unwrap()
     };
+    // The first request arrives while the window and app are leased. A client
+    // retaining this root must get children without another lookup or draw.
     let root = app
         .update(|cx| {
-            cx.update_window(handle.into(), |_, w, cx| {
-                let root = w.platform_window.accessibility().unwrap().root_provider().unwrap();
-                w.draw(cx);
-                root
+            cx.update_window(handle.into(), |_, w, _| {
+                w.platform_window.accessibility().unwrap().root_provider().unwrap()
             })
         })
         .unwrap();

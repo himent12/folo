@@ -634,14 +634,16 @@ fn wire_callbacks(pw: &dyn PlatformWindow, app: Weak<AppCell>, handle: AnyWindow
         let app = app.clone();
         bridge.on_request(move |request| {
             // A nested message loop must never re-enter the app.
-            if let Some(app) = app.upgrade()
-                && let Some(mut cx) = app.try_borrow_mut()
-            {
-                return cx.update(|cx| {
-                    cx.update_window_id(handle, |_, w, cx| w.accessibility_request(request, cx)).is_ok()
-                });
-            }
-            false
+            let Some(app) = app.upgrade() else { return false };
+            let Some(mut cx) = app.try_borrow_mut() else {
+                if matches!(request, accessibility::Request::Snapshot) {
+                    app.defer_accessibility_snapshot(handle);
+                }
+                return false;
+            };
+            cx.update(|cx| {
+                cx.update_window_id(handle, |_, w, cx| w.accessibility_request(request, cx)).is_ok()
+            })
         });
     }
     pw.on_input(cb!((ev) => ret |w, cx| w.dispatch_event(ev, cx); default Default::default()));
