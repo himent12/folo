@@ -70,8 +70,9 @@ function LoopsTab(props: { bench: Bench; loops: readonly BenchLoop[]; entries: r
   const newLoopButton = (size?: 'sm') => (
     <Gate reason={props.offline ? OFFLINE_REASON : null}>{(why) => <Button size={size} icon={Plus} disabled={!!why()} aria-describedby={why()} onclick={props.onnew}>New loop</Button>}</Gate>
   );
-  const failedCause = (l: BenchLoop, cls: string) =>
-    l.status === 'failed' ? <span class={cls} data-fact><CodeText text={sentence(l.error ?? 'The loop failed.')} /></span> : null;
+  const failedCause = (l: () => BenchLoop, cls: string) => (
+    <>{l().status === 'failed' ? <span class={cls} data-fact><CodeText text={sentence(l().error ?? 'The loop failed.')} /></span> : null}</>
+  );
 
   return (
     <Panel title="Self-improvement loops" meta={props.loops.length ? String(props.loops.length) : undefined} pad="none" actions={() => <>{props.loops.length ? newLoopButton('sm') : null}</>}>
@@ -91,7 +92,7 @@ function LoopsTab(props: { bench: Bench; loops: readonly BenchLoop[]; entries: r
                         <td class="lead">
                           <a class="name" href={href(path(l()))} onclick={(e) => e.stopPropagation()}>{l().name}</a>{' '}
                           <span class="sub"><Meta>{arch.get() ? <span>teacher <Ident value={arch.get()!} /></span> : null}{l().config.student?.arch ? <span>student <Ident value={l().config.student!.arch!} /></span> : null}<span>pool {pool(l())}</span></Meta></span>{' '}
-                          {failedCause(l(), 'cause')}
+                          {failedCause(l, 'cause')}
                         </td>
                         <td><StatusBadge plain state={loopStatus(l())} /></td>
                         <td><span class="gens">{s.get().length >= 2 ? <Sparkline values={s.get()} width={56} height={20} color="var(--text-secondary)" fill={false} /> : null}<span class="num g-text">{s.get().length ? s.get().map(scoreText).join(' → ') : <NoValue label={isLoopActive(l()) ? 'no score yet' : 'no score'} />}</span></span></td>
@@ -115,7 +116,7 @@ function LoopsTab(props: { bench: Bench; loops: readonly BenchLoop[]; entries: r
                       <span class="m-main">
                         <span class="name truncate">{l().name}</span>
                         <span class="m-meta num"><Meta><span>{loopStatus(l()).label}</span>{s.get().length > 1 ? <span>{scoreText(s.get()[0]!)} → {scoreText(s.get().at(-1)!)}</span> : s.get().length ? <span>{scoreText(s.get()[0]!)}</span> : null}<span>{gens()} {gens() === 1 ? 'generation' : 'generations'}</span></Meta></span>
-                        {failedCause(l(), 'm-cause')}
+                        {failedCause(l, 'm-cause')}
                       </span>
                       <span class="m-side">{l().verdict ? <span class="verdict">{VERDICT[l().verdict!].word}</span> : <StatusBadge plain dotOnly state={loopStatus(l())} />}</span>
                     </a>

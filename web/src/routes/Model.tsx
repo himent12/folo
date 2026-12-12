@@ -63,7 +63,8 @@ export default function Model() {
   const model = new Resource((s) => hub.api.model(id.get(), s));
   refreshOnModelsChange(model);
   const gone = computed(() => (model.stale instanceof ApiError && model.stale.status === 404 ? model.stale : null));
-  effect(() => setCrumbs({ label: 'Models', path: '/models' }, { label: model.data?.name ?? id.get() }));
+  const crumbLabel = computed(() => model.data?.name ?? id.get());
+  effect(() => setCrumbs({ label: 'Models', path: '/models' }, { label: crumbLabel.get() }));
 
   const runId = computed(() => model.data?.run_id ?? null);
   const finetunePath = (mid: string) => `/runs/new?weights=${encodeURIComponent(mid)}`;

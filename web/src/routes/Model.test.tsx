@@ -53,7 +53,7 @@ describe('Model: evaluation provenance, live dataset links, and trained duration
     click(rows.find((el) => textOf(el).includes('mouse'))!);
     await until(() => q('#cm .cell.pin', target), 'exact miss');
     expect(textOf(q('#cm .readout', target))).toMatch(/mouse missed:\s*110 of 240 \(46%\)/);
-    expect([document.activeElement, textOf(q('#cm .colhead', target))]).toEqual([q('#cm .cell.pin', target), first]);
+    expect([document.activeElement === q('#cm .cell.pin', target), textOf(q('#cm .colhead', target))]).toEqual([true, first]);
   });
 
   it('opens the exact missed class on phones and restores each list entry point', async () => {

@@ -134,18 +134,18 @@ describe('Settings', () => {
     const { target: tRe } = openSettings({ path: '/settings?section=system' });
     await until(() => jumps.length === 1, 'the first jump');
     const reHead = q<HTMLElement>('#system-title', tRe)!;
-    expect([reHead !== null, jumps, document.activeElement, protoFocus.mock.contexts.at(-1)]).toEqual([true, ['system'], reHead, reHead]);
+    expect([reHead !== null, jumps, document.activeElement === reHead, protoFocus.mock.contexts.at(-1) === reHead]).toEqual([true, ['system'], true, true]);
     expect(protoFocus).toHaveBeenLastCalledWith({ preventScroll: true, focusVisible: false });
     reHead.blur();
     router.route = parse('#/settings'); flushSync(); await nextFrame();
     expect(jumps).toHaveLength(1);
     router.route = parse('#/settings?section=system');
     await until(() => jumps.length === 2, 'the second jump');
-    expect([jumps, document.activeElement]).toEqual([['system', 'system'], reHead]);
+    expect([jumps, document.activeElement === reHead]).toEqual([['system', 'system'], true]);
 
     const top = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
     const { target: tLand } = openSettings({ path: '/settings?section=units' }), uHead = q<HTMLElement>('#units-title', tLand)!;
-    expect([uHead !== null, uHead.hasAttribute('data-route-landing'), focusRoute(tLand), document.activeElement, top.mock.calls.length]).toEqual([true, true, uHead, uHead, 0]);
+    expect([uHead !== null, uHead.hasAttribute('data-route-landing'), focusRoute(tLand) === uHead, document.activeElement === uHead, top.mock.calls.length]).toEqual([true, true, true, true, 0]);
   });
 
   it('gives Back scroll restoration precedence over ?section= even when late content resizes above', async () => {

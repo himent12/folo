@@ -78,7 +78,7 @@ describe('Engine speed table (Versus)', () => {
     const how = q<HTMLDetailsElement>('details.how', target)!;
     expect(how.open).toBe(false);
     click(q<HTMLButtonElement>('.legend button', target)!); await tick();
-    expect([how.open, document.activeElement]).toEqual([true, how.querySelector('summary')]);
+    expect([how.open, document.activeElement === how.querySelector('summary')]).toEqual([true, true]);
 
     const table = await api.throughput();
     unmountViews();

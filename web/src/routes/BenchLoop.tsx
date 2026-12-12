@@ -212,9 +212,13 @@ export default function BenchLoop() {
                   <>
                     {!phone.current ? <Button icon={ArrowLeft} href={href(`/benchmarks/${bench()?.id}?tab=loops`)}>Loops</Button> : null}
                     {isLoopActive(l()) ? (
-                      <Button variant="danger" icon={Square} disabled={l().status === 'stopping'} onclick={() => stopAct.open.set(true)} aria-label={phone.current ? `Stop ${l().name}` : undefined}>
-                        {phone.current ? undefined : (l().status === 'stopping' ? 'Stopping' : 'Stop loop')}
-                      </Button>
+                      phone.current ? (
+                        <Button variant="danger" icon={Square} disabled={l().status === 'stopping'} onclick={() => stopAct.open.set(true)} aria-label={`Stop ${l().name}`} />
+                      ) : (
+                        <Button variant="danger" icon={Square} disabled={l().status === 'stopping'} onclick={() => stopAct.open.set(true)}>
+                          {l().status === 'stopping' ? 'Stopping' : 'Stop loop'}
+                        </Button>
+                      )
                     ) : null}
                     {menu.get().length ? <Menu label="More loop actions" items={menu.get()} /> : null}
                   </>

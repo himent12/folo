@@ -532,7 +532,7 @@ describe('G-chord, staggered route preloading, and lazy overlays', () => {
     const click = new MouseEvent('click', { bubbles: true, cancelable: true });
     skip.dispatchEvent(click);
     flush();
-    expect([click.defaultPrevented, location.hash, router.route.name, document.activeElement]).toEqual([true, '#/settings', 'settings', main()]);
+    expect([click.defaultPrevented, location.hash, router.route.name, document.activeElement === main()]).toEqual([true, '#/settings', 'settings', true]);
   });
 
   it('cancels superseded focus frames on rapid route transitions and cleans up on unmount', async () => {
