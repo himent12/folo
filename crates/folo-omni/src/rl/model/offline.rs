@@ -1,7 +1,7 @@
 //! Offline supervision for fully scored discrete decisions and export of normalized policies.
 
 use folo_core::{DType, Tensor, no_grad, with_autocast};
-use folo_nn::Linear;
+use folo_nn::{Forward, Linear};
 
 use crate::error::{OmniError, Result};
 use crate::model::ops::match_dtype;
@@ -58,9 +58,18 @@ impl OmniActorCritic {
         let members = self.forward_q_critic_logits(features)?;
         with_autocast(false, || {
             let targets = match_dtype(&values.detach(), DType::F32)?;
-            // Subtract the maximum before scaling. A common return offset can otherwise
-            // overflow the logits for a perfectly well-defined low-temperature policy.
-            let teacher = targets.sub(&targets.max(1, true)?)?.div_scalar(temperature)?.softmax(1)?;
+            // At low temperature, center first to avoid overflowing a large common
+            // return offset. At high temperature, divide first so opposite-sign
+            // extremes cannot overflow their difference. Scale both operands by
+            // a power of two for temperatures whose F32 reciprocal is subnormal.
+            let logits = if temperature < 1.0 {
+                targets.sub(&targets.max(1, true)?)?.div_scalar(temperature)?
+            } else if temperature > f32::MIN_POSITIVE.recip() {
+                targets.mul_scalar(0.125)?.div_scalar(temperature * 0.125)?
+            } else {
+                targets.div_scalar(temperature)?
+            };
+            let teacher = logits.softmax(1)?;
             let mut ce = teacher.mul(&policy.discrete_log_probs()?)?.sum(1, false)?.neg()?;
             let action_weights = if let Some(w) = weights {
                 let w = match_dtype(&w.detach(), DType::F32)?;
@@ -85,9 +94,10 @@ impl OmniActorCritic {
     /// Train the source on `(x - mean) / std` with fixed training-set statistics. This method
     /// folds the same transform into the first linear projection of the actor and every live and
     /// target critic, preserving their distinct weights. The result uses the ordinary checkpoint
-    /// format and adds no operations to inference. Call once on the CPU F32 model before casting
-    /// or moving it to the inference device. Use the same positive standard-deviation floor in
-    /// training and export to avoid magnifying noise on nearly constant features.
+    /// format and adds no operations to inference. Use the same positive standard-deviation
+    /// floor in training and export. Small scales with large offsets can lose precision.
+    /// Rejects excessive F32 cancellation at the training mean. Check representative inputs
+    /// on the deployment device before use, especially if converting weights to F16.
     pub fn with_folded_input_normalization(&self, mean: &[f32], std: &[f32]) -> Result<Self> {
         if !self.device().is_cpu() || self.weight_dtype() != DType::F32 {
             return Err(OmniError::Invalid("folding input normalization requires a CPU F32 model".into()));
@@ -104,20 +114,25 @@ impl OmniActorCritic {
         }
         let _ng = no_grad();
         let copy = self.clone_weights()?;
-        for projection in copy.input_projections() {
-            fold_input(projection, mean, std)?;
-        }
+        let center = Tensor::from_slice(mean, [1, width])?;
+        with_autocast(false, || {
+            for projection in copy.input_projections() {
+                fold_input(projection, mean, std, &center)?;
+            }
+            Ok::<_, OmniError>(())
+        })?;
         Ok(copy)
     }
 }
 
-fn fold_input(projection: &Linear, mean: &[f32], std: &[f32]) -> Result<()> {
+fn fold_input(projection: &Linear, mean: &[f32], std: &[f32], center: &Tensor) -> Result<()> {
     let bias = projection
         .bias
         .as_ref()
         .ok_or_else(|| OmniError::Invalid("folding requires a biased first projection".into()))?;
     let mut w = projection.weight.to_vec::<f32>()?;
-    let mut b = bias.to_vec::<f32>()?;
+    let original = bias.to_vec::<f32>()?;
+    let mut b = original.clone();
     for (row, offset) in w.chunks_exact_mut(mean.len()).zip(&mut b) {
         let mut corrected = f64::from(*offset);
         for ((value, scale), center) in row.iter_mut().zip(std).zip(mean) {
@@ -131,5 +146,13 @@ fn fold_input(projection: &Linear, mean: &[f32], std: &[f32]) -> Result<()> {
     }
     projection.weight.copy_from(&Tensor::from_vec(w, projection.weight.dims())?)?;
     bias.copy_from(&Tensor::from_vec(b, bias.dims())?)?;
+    // The standardized mean is zero, so its original output is exactly the bias.
+    // Check the real linear operation, including rounding of the corrected bias.
+    let actual = projection.forward(center)?.to_vec::<f32>()?;
+    if actual.iter().zip(original).any(|(&a, b)| !a.is_finite() || (a - b).abs() > 1e-4 * (1.0 + b.abs())) {
+        return Err(OmniError::Invalid(
+            "folding loses precision at the input mean; keep explicit normalization or raise the training scale floor".into(),
+        ));
+    }
     Ok(())
 }

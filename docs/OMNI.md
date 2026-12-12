@@ -380,7 +380,11 @@ encoders:
     training episodes**. On CPU in F32, call `with_folded_input_normalization(&mean, &std)` once
     before export. It returns an independent copy with each first projection changed to
     `W' = W / std` (columnwise) and `b' = b - W' mean`. The copy accepts raw features in the
-    existing checkpoint format. Keep the original model and statistics to continue training.
+    existing checkpoint format. Export rejects nonfinite coefficients and checks each first
+    projection at the training mean for F32 cancellation (tolerance `1e-4 * (1 + |bias|)`).
+    This is a spot check. Compare the two policies on representative inputs at deployment
+    precision, especially before using F16, where a folded weight or bias can overflow. Keep
+    the original model and statistics to continue training or to normalize inputs explicitly.
 - **Unified `.folo` persistence (`folo.task = "omni-rl"`):** `wasm32`-clean byte IO (`write_omni_actor_critic_to_bytes`
   / `load_omni_actor_critic_from_bytes`) and native atomic save/load/inspect persisting live actor, live `V`/`Q`
   critics, slow-EMA target critics, `feature_mode`, `simnorm_groups`, `twohot` bin config, `ActionSpace`, and

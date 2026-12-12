@@ -116,6 +116,32 @@ fn invalid_supervision_and_statistics_are_rejected() {
 }
 
 #[test]
+fn high_temperature_preserves_mass_for_opposite_finite_returns() {
+    let ac = learner(true);
+    let (x, _, _) = samples();
+    let scores = Tensor::from_slice(&[1.0, -1.0, 0.0, -1.0, 0.0, 1.0], [2, 3]).unwrap();
+    let (reference, _) = ac.distill_action_values(&x, &scores, 1.0, None).unwrap();
+    let extreme = scores.mul_scalar(f32::MAX).unwrap();
+    let (large, _) = ac.distill_action_values(&x, &extreme, f32::MAX, None).unwrap();
+    assert_close(&large, &reference, 1e-6, 1e-6, "scaled teacher");
+}
+
+#[test]
+fn folded_export_rejects_bias_cancellation() {
+    let ac = learner(true);
+    let _ng = no_grad();
+    for nt in ac.actor.named_tensors() {
+        if nt.tensor.dims() == [12, 4] {
+            nt.tensor.copy_from(&Tensor::full([12, 4], 1.0)).unwrap();
+        } else if nt.name.ends_with(".bias") && nt.tensor.dims() == [12] {
+            nt.tensor.copy_from(&Tensor::full([12], 0.001)).unwrap();
+        }
+    }
+    let result = ac.with_folded_input_normalization(&[1., 0., 0., 0.], &[1e-5, 1., 1., 1.]);
+    assert!(result.is_err_and(|e| e.to_string().contains("loses precision")));
+}
+
+#[test]
 fn low_temperature_and_zero_weight_rows() {
     let ac = learner(true);
     let (x, y, _) = samples();
