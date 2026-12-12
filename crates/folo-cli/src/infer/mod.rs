@@ -374,6 +374,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         crate::coco::prepare_results(path)?;
     }
     if let Some(path) = save_th {
+        thresholds::check_save_thresholds_path(Some(path), &resolved_model, save_js)?;
         thresholds::create_parent(path)?;
     }
     let r = validate_detector(&model, Arc::new(part.clone()), &cfg).map_err(eng)?;
