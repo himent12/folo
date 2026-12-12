@@ -255,8 +255,8 @@ function interpolator<T>(a: T, b: T): (t: number) => T {
   }
   if (type === 'object') {
     if (!a || !b) throw new Error('Object cannot be null');
-    if (a instanceof Date && b instanceof Date) {
-      const an = a.getTime(), delta = b.getTime() - an;
+    if (Object.prototype.toString.call(a) === '[object Date]' && Object.prototype.toString.call(b) === '[object Date]') {
+      const an = (a as unknown as Date).getTime(), delta = (b as unknown as Date).getTime() - an;
       return ((t: number) => new Date(an + t * delta)) as (t: number) => T;
     }
     const keys = Object.keys(b as object);

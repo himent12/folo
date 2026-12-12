@@ -203,20 +203,24 @@ function toStyle(value: unknown, styles?: Styles, important?: Styles): string | 
 }
 
 function updateStyles(el: HTMLElement, prev?: Styles, next?: Styles, prevImp?: Styles, nextImp?: Styles): void {
-  const s = el.style;
+  const s = el.style, hasImp = !!(prevImp || nextImp);
   const drop = (k: string) => { if (!hasStyleValue(next?.[k]) && !hasStyleValue(nextImp?.[k])) s.removeProperty(k); };
-  if (prevImp) for (const k in prevImp) if (hasStyleValue(prevImp[k])) drop(k);
+  const dropPrev = () => { if (prev) for (const k in prev) if ((hasImp || next === undefined || !(k in next)) && hasStyleValue(prev[k])) drop(k); };
+  if (hasImp) {
+    dropPrev();
+    if (prevImp) for (const k in prevImp) if (hasStyleValue(prevImp[k])) drop(k);
+  }
   if (next) for (const k in next) {
     const v = next[k];
     if (hasStyleValue(nextImp?.[k])) continue;
-    if (!hasStyleValue(v)) { if (prev?.[k] !== v) drop(k); continue; }
+    if (!hasStyleValue(v)) { if (!hasImp && prev?.[k] !== v) drop(k); continue; }
     if (hasStyleValue(prevImp?.[k]) || !hasStyleValue(prev?.[k]) || prev![k] !== v) s.setProperty(k, String(v), undefined);
   }
   if (nextImp) for (const k in nextImp) {
     const v = nextImp[k];
     if (hasStyleValue(v) && (!hasStyleValue(prevImp?.[k]) || prevImp![k] !== v)) s.setProperty(k, String(v), 'important');
   }
-  if (prev) for (const k in prev) if ((next === undefined || !(k in next)) && hasStyleValue(prev[k])) drop(k);
+  if (!hasImp) dropPrev();
 }
 
 /** Svelte's `set_style`: writes `cssText` on first apply or base change, `setProperty` for directive updates. */

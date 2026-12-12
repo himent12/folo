@@ -173,7 +173,7 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
       if ((pinned.peek() === null && hovered.peek() === null) || !canDismissChartOnEscape(e)) return;
       return (e.preventDefault(), pinned.set(null), hovered.set(null));
     }
-    const delta = !mod ? ARROWS[e.key] : undefined;
+    const delta = !mod && Object.hasOwn(ARROWS, e.key) ? ARROWS[e.key] : undefined;
     if (delta) { r = Math.min(max, Math.max(0, r + delta[0])); c = Math.min(max, Math.max(0, c + delta[1])); }
     else if (e.key === 'Home') (c = 0, mod && (r = 0));
     else if (e.key === 'End') (c = max, mod && (r = max));
