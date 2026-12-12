@@ -6,6 +6,7 @@
 //! - `assets`: `/datasets*`, `/models*`, `/val`, `/predict*`, plus shared `serve_image`;
 //! - `runs`: `/runs*` and `/runs/estimate` with live SSE;
 //! - `bench_label`: `/label/*` and `/bench/*` with live SSE;
+//! - `world`: `/world/*` (envs, datasets, runs + SSE, models, sessions);
 //! - `mod.rs`: `/uploads*`, `/cloud/*`, shared response/ETag/SSE helpers, and `404`/`405` fallbacks.
 
 macro_rules! handler {

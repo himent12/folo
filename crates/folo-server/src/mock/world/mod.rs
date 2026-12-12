@@ -721,7 +721,8 @@ impl WorldStore for MockWorlds {
         let r = self.find_run(id)?;
         let (initial, stream) = {
             let st = r.state.lock().unwrap_or_else(|p| p.into_inner());
-            (SseFrame::world(&WorldEvent::Status(MockRun::status_event(&st.run))), r.sse_tx.subscribe())
+            let rx = r.sse_tx.subscribe();
+            (SseFrame::world(&WorldEvent::Status(MockRun::status_event(&st.run))), rx)
         };
         let weak = Arc::downgrade(&r);
         let resync: WorldRunSseResync = Arc::new(move || {

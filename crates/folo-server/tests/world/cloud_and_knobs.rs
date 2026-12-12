@@ -147,6 +147,11 @@ async fn world_rich_config_validation_rectangular_memory_ram_cache_and_checkpoin
     c.del(&format!("/api/world/sessions/{}", best_sess.id)).await;
 
     c.del(&format!("/api/world/models/{model_id}")).await;
+    c.err_get(&format!("/api/world/models/{model_id}-last"), 404, "world_model_not_found").await;
+    let remaining: WorldModelList = c.get("/api/world/models").await;
+    assert!(!remaining.models.iter().any(|m| m.run_id.as_deref() == Some(run.id.as_str())));
+    let after_del: WorldRun = c.get(&format!("/api/world/runs/{}", run.id)).await;
+    assert!(!after_del.has_best && !after_del.has_checkpoint);
     c.err_post(
         "/api/world/sessions",
         json!({ "run_id": run.id, "checkpoint": "best", "init": { "kind": "env_seed", "env": "arena", "seed": 1 } }),

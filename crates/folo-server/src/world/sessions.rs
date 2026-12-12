@@ -119,7 +119,7 @@ impl<S: SessionActivity> BoundedSessionPool<S> {
 
     pub(crate) fn commit<R>(
         &self,
-        slot: &mut SlotGuard<'_, S>,
+        mut slot: SlotGuard<'_, S>,
         seed_key: &str,
         build: impl FnOnce(String) -> (S, R),
     ) -> R {
@@ -445,7 +445,7 @@ impl WorldSessions {
     /// Creates a new interactive world session backed by `FlowWorldModel` + `RolloutEngine`,
     /// loading either a registered `model_id` or a live/completed training run checkpoint (`run_id`).
     pub fn create(&self, req: CreateWorldSession, device_str: &str) -> Result<WorldSession> {
-        let mut slot = self.pool.reserve()?;
+        let slot = self.pool.reserve()?;
         let loaded = match parse_session_target(&req)? {
             SessionTarget::Run { id: run_id, checkpoint } => {
                 let entry = self.runs.get_entry(run_id)?;
@@ -562,7 +562,7 @@ impl WorldSessions {
 
         let data_action_space = action_space_to_data(&loaded.action_space)?;
         let seed_key = loaded.model_id.clone();
-        Ok(self.pool.commit(&mut slot, &seed_key, |id| {
+        Ok(self.pool.commit(slot, &seed_key, |id| {
             let session = LiveSession {
                 id,
                 model_id: loaded.model_id,

@@ -130,7 +130,7 @@ impl MockWorlds {
     }
 
     pub(super) fn create_session_impl(&self, req: CreateWorldSession) -> Result<WorldSession> {
-        let mut slot = self.sessions.reserve()?;
+        let slot = self.sessions.reserve()?;
         let entry = match parse_session_target(&req)? {
             SessionTarget::Run { id: run_id, checkpoint } => {
                 let r = self.find_run(run_id)?;
@@ -178,7 +178,7 @@ impl MockWorlds {
         let (env, initial_png) =
             self.init_mock_env(&entry.env_name, &data_action_space, size, &req.init, req.seed)?;
         let seed_key = entry.model.id.clone();
-        Ok(self.sessions.commit(&mut slot, &seed_key, |id| {
+        Ok(self.sessions.commit(slot, &seed_key, |id| {
             let sess = MockSession {
                 id,
                 model_id: entry.model.id,

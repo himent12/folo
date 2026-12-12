@@ -139,7 +139,7 @@ pub(super) fn seeded_completed_run(
     let config: WorldTrainConfig = serde_json::from_value(serde_json::json!({
         "name": name, "dataset_id": ds.meta.id, "epochs": 5, "batch": 16, "imgsz": 64,
         "context_frames": 4, "rollout_horizon": 4, "denoise_steps": 4, "lr0": 3e-4,
-        "predict_reward": true, "predict_done": true
+        "optimizer": "adamw", "predict_reward": true, "predict_done": true
     }))
     .expect("valid seeded WorldTrainConfig");
     let (mut steps, mut epochs) = (Vec::with_capacity(5), Vec::with_capacity(5));
