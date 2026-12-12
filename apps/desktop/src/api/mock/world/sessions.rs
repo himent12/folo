@@ -5,13 +5,14 @@
 
 use std::collections::VecDeque;
 
-use folo_data::world::{ActionSpace, DoneFlag, EnvConfig, Environment, create_env};
+use folo_data::world::{ActionSpace, DoneFlag, Environment};
 
+use crate::api::mock::ensure;
 use crate::api::time;
 use crate::api::*;
 use crate::synth::hash;
 
-use super::datasets::{MockWorldDataset, canonical_env};
+use super::datasets::{MockWorldDataset, canonical_env, open_env};
 use super::{MockWorldModel, MockWorlds, action_space_to_data, encode_png, err, validate_action};
 
 const MAX_SESSIONS: usize = 32;
@@ -76,25 +77,28 @@ fn resolve_sample_overrides(
 }
 
 fn validate_rollout_bounds(branches: &[Vec<WorldAction>]) -> ApiResult<()> {
-    if branches.is_empty() || branches.len() > MAX_ROLLOUT_BRANCHES {
-        return Err(err("invalid_body", format!("branches count must be in 1..={MAX_ROLLOUT_BRANCHES}")));
-    }
+    ensure!(
+        !branches.is_empty() && branches.len() <= MAX_ROLLOUT_BRANCHES,
+        err("invalid_body", format!("branches count must be in 1..={MAX_ROLLOUT_BRANCHES}"))
+    );
     let mut total = 0usize;
     for (i, b) in branches.iter().enumerate() {
-        if b.len() > MAX_ROLLOUT_STEPS_PER_BRANCH {
-            return Err(err(
+        ensure!(
+            b.len() <= MAX_ROLLOUT_STEPS_PER_BRANCH,
+            err(
                 "invalid_body",
-                format!("branch {i} has {} steps (max {MAX_ROLLOUT_STEPS_PER_BRANCH})", b.len()),
-            ));
-        }
+                format!("branch {i} has {} steps (max {MAX_ROLLOUT_STEPS_PER_BRANCH})", b.len())
+            )
+        );
         total += b.len();
     }
-    if total > MAX_ROLLOUT_TOTAL_STEPS {
-        return Err(err(
+    ensure!(
+        total <= MAX_ROLLOUT_TOTAL_STEPS,
+        err(
             "invalid_body",
-            format!("total rollout steps ({total}) exceeds limit ({MAX_ROLLOUT_TOTAL_STEPS})"),
-        ));
-    }
+            format!("total rollout steps ({total}) exceeds limit ({MAX_ROLLOUT_TOTAL_STEPS})")
+        )
+    );
     Ok(())
 }
 
@@ -136,6 +140,14 @@ impl MockWorldSession {
         self.frames.push_back((key, png));
     }
 
+    fn record_frame(&mut self, png: Vec<u8>) -> String {
+        let key = self.next_key();
+        self.cache_frame(key.clone(), png.clone());
+        self.current_key = key.clone();
+        self.current_png = png;
+        key
+    }
+
     fn frame_meta(&self, index: u64, key: &str, png: &[u8], format: WorldStepFormat) -> WorldStepFrame {
         format_session_frame(&self.id, self.size, index, key, png, format)
     }
@@ -170,22 +182,13 @@ impl MockWorlds {
         seed: u64,
     ) -> ApiResult<(Box<dyn Environment>, Vec<u8>)> {
         let make_model_env = |s: u64| -> ApiResult<Box<dyn Environment>> {
-            let mut sim = create_env(
-                model_env_name,
-                EnvConfig { resolution: size, max_steps: 4096, ..EnvConfig::default() },
-            )
-            .map_err(|e| err("internal", e.to_string()))?;
+            let mut sim = open_env(model_env_name, size, 4096)?;
             sim.reset(s);
             Ok(sim)
         };
         match init {
             WorldSessionInit::EnvSeed { env, seed: env_seed } => {
-                let env_id = canonical_env(env)?;
-                let mut sim = create_env(
-                    env_id,
-                    EnvConfig { resolution: size, max_steps: 4096, ..EnvConfig::default() },
-                )
-                .map_err(|e| err("internal", e.to_string()))?;
+                let mut sim = open_env(canonical_env(env)?, size, 4096)?;
                 let first = sim.reset(*env_seed);
                 let png = encode_png(&first.frame)?;
                 let stepper =
@@ -222,19 +225,23 @@ impl MockWorlds {
     ) -> ApiResult<WorldSession> {
         let model_id_arg = req.model_id.trim();
         let run_id_arg = req.run_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        if model_id_arg.is_empty() && run_id_arg.is_none() {
-            return Err(err("invalid_body", "specify either `model_id` or `run_id`"));
-        }
-        if !model_id_arg.is_empty() && run_id_arg.is_some() {
-            return Err(err("invalid_body", "specify either `model_id` or `run_id`, not both"));
-        }
-        if run_id_arg.is_none() && req.checkpoint.is_some() {
-            return Err(err("invalid_body", "`checkpoint` is only valid when `run_id` is specified"));
-        }
-        if let Some(ref ckpt) = req.checkpoint
-            && !matches!(ckpt.as_str(), "best" | "last")
-        {
-            return Err(err("invalid_config", format!("checkpoint must be `best` or `last`, got `{ckpt}`")));
+        ensure!(
+            !model_id_arg.is_empty() || run_id_arg.is_some(),
+            err("invalid_body", "specify either `model_id` or `run_id`")
+        );
+        ensure!(
+            model_id_arg.is_empty() || run_id_arg.is_none(),
+            err("invalid_body", "specify either `model_id` or `run_id`, not both")
+        );
+        ensure!(
+            run_id_arg.is_some() || req.checkpoint.is_none(),
+            err("invalid_body", "`checkpoint` is only valid when `run_id` is specified")
+        );
+        if let Some(ref ckpt) = req.checkpoint {
+            ensure!(
+                matches!(ckpt.as_str(), "best" | "last"),
+                err("invalid_config", format!("checkpoint must be `best` or `last`, got `{ckpt}`"))
+            );
         }
 
         let mut g = self.inner.lock().unwrap();
@@ -245,27 +252,25 @@ impl MockWorlds {
                 .find(|r| r.run.id == run_id)
                 .map(|r| r.run.clone())
                 .ok_or_else(|| err("world_run_not_found", format!("No world run '{run_id}'")))?;
-            let want_best = req.checkpoint.as_deref() == Some("best");
-            if want_best && !r.has_best {
-                return Err(err(
+            ensure!(
+                req.checkpoint.as_deref() != Some("best") || r.has_best,
+                err(
                     "world_model_not_found",
-                    format!("World run '{run_id}' has no best checkpoint saved yet"),
-                ));
-            }
-            if !r.has_checkpoint && !r.has_best {
-                return Err(err(
-                    "world_model_not_found",
-                    format!("World run '{run_id}' has no checkpoint saved yet"),
-                ));
-            }
-            let ds =
-                g.datasets.iter().find(|d| d.meta.id == r.config.dataset_id).cloned().ok_or_else(|| {
-                    err("dataset_not_found", format!("No world dataset '{}'", r.config.dataset_id))
-                })?;
-            let is_last = req.checkpoint.as_deref() == Some("last");
+                    format!("World run '{run_id}' has no best checkpoint saved yet")
+                )
+            );
+            ensure!(
+                r.has_checkpoint || r.has_best,
+                err("world_model_not_found", format!("World run '{run_id}' has no checkpoint saved yet"))
+            );
+            let ds = g.dataset(&r.config.dataset_id)?.clone();
             let [w, h] = r.config.resolved_size();
             let suffix = run_id.strip_prefix("wrun_").unwrap_or(run_id);
-            let synth_model_id = if is_last { format!("wm_{suffix}-last") } else { format!("wm_{suffix}") };
+            let synth_model_id = if req.checkpoint.as_deref() == Some("last") {
+                format!("wm_{suffix}-last")
+            } else {
+                format!("wm_{suffix}")
+            };
             MockWorldModel {
                 model: WorldModel {
                     id: synth_model_id,
@@ -294,11 +299,7 @@ impl MockWorlds {
                 env_name: ds.env_name,
             }
         } else {
-            g.models
-                .iter()
-                .find(|m| m.model.id == model_id_arg)
-                .cloned()
-                .ok_or_else(|| err("model_not_found", format!("No world model '{model_id_arg}'")))?
+            g.model(model_id_arg)?.clone()
         };
         if g.sessions.len() >= MAX_SESSIONS
             && let Some(oldest) = g.sessions.keys().next().cloned()
@@ -355,14 +356,12 @@ impl MockWorlds {
         id: &str,
         req: &WorldStepRequest,
     ) -> ApiResult<WorldStepResponse> {
-        if !(1..=MAX_STEP_REPEAT).contains(&req.steps) {
-            return Err(err("invalid_body", format!("steps must be in 1..={MAX_STEP_REPEAT}")));
-        }
+        ensure!(
+            (1..=MAX_STEP_REPEAT).contains(&req.steps),
+            err("invalid_body", format!("steps must be in 1..={MAX_STEP_REPEAT}"))
+        );
         let mut g = self.inner.lock().unwrap();
-        let sess = g
-            .sessions
-            .get_mut(id)
-            .ok_or_else(|| err("session_not_found", format!("No world session '{id}'")))?;
+        let sess = g.session_mut(id)?;
         let action = validate_action(&sess.data_action_space, &req.action)?;
         let (effective_solver, effective_denoise) =
             resolve_sample_overrides(sess.solver, sess.denoise_steps, req.solver, req.denoise_steps)?;
@@ -373,10 +372,7 @@ impl MockWorlds {
         }
         let out = last.expect("steps >= 1");
         let png = encode_png(&out.frame)?;
-        let key = sess.next_key();
-        sess.cache_frame(key.clone(), png.clone());
-        sess.current_key = key.clone();
-        sess.current_png = png.clone();
+        let key = sess.record_frame(png);
         let solver_mult = match effective_solver {
             WorldOdeSolver::Euler | WorldOdeSolver::Unknown => 1.0,
             WorldOdeSolver::Midpoint => 1.25,
@@ -384,7 +380,7 @@ impl MockWorlds {
         };
         let wobble = ((sess.step % 5) as f64 - 2.0) * 0.45;
         let latency_ms = (5.4 + effective_denoise as f64 * 1.6 * solver_mult + wobble).max(2.0);
-        let frame = sess.frame_meta(sess.step, &key, &png, req.format);
+        let frame = sess.frame_meta(sess.step, &key, &sess.current_png, req.format);
         Ok(WorldStepResponse {
             session_id: sess.id.clone(),
             step: sess.step,
@@ -402,20 +398,13 @@ impl MockWorlds {
     ) -> ApiResult<WorldSession> {
         let mut g = self.inner.lock().unwrap();
         let datasets = g.datasets.clone();
-        let sess = g
-            .sessions
-            .get_mut(id)
-            .ok_or_else(|| err("session_not_found", format!("No world session '{id}'")))?;
+        let sess = g.session_mut(id)?;
         let init = req.init.clone().unwrap_or_else(|| sess.original_init.clone());
         let seed = req.seed.unwrap_or(sess.original_seed);
         let (env, png) =
             Self::init_env(&datasets, &sess.model_env_name, &sess.data_action_space, sess.size, &init, seed)?;
-        sess.env = env;
-        sess.step = 0;
-        let key = sess.next_key();
-        sess.cache_frame(key.clone(), png.clone());
-        sess.current_key = key;
-        sess.current_png = png;
+        (sess.env, sess.step) = (env, 0);
+        sess.record_frame(png);
         Ok(sess.to_api(req.format))
     }
 
@@ -426,25 +415,18 @@ impl MockWorlds {
     ) -> ApiResult<WorldRolloutResponse> {
         validate_rollout_bounds(&req.branches)?;
         let mut g = self.inner.lock().unwrap();
-        let sess = g
-            .sessions
-            .get_mut(id)
-            .ok_or_else(|| err("session_not_found", format!("No world session '{id}'")))?;
-        let (_effective_solver, effective_denoise) =
+        let sess = g.session_mut(id)?;
+        let (_, effective_denoise) =
             resolve_sample_overrides(sess.solver, sess.denoise_steps, req.solver, req.denoise_steps)?;
-        let mut validated = Vec::with_capacity(req.branches.len());
-        for branch in &req.branches {
-            let mut acts = Vec::with_capacity(branch.len());
-            for a in branch {
-                acts.push(validate_action(&sess.data_action_space, a)?);
-            }
-            validated.push(acts);
-        }
+        let validated: Vec<Vec<_>> = req
+            .branches
+            .iter()
+            .map(|b| b.iter().map(|a| validate_action(&sess.data_action_space, a)).collect::<ApiResult<_>>())
+            .collect::<ApiResult<_>>()?;
         let (start_step, session_id, size, predict_reward, predict_done) =
             (sess.step, sess.id.clone(), sess.size, sess.predict_reward, sess.predict_done);
-        let mut staged: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut out_branches = Vec::with_capacity(validated.len());
-        let mut total_steps = 0usize;
+        let (mut staged, mut out_branches, mut total_steps) =
+            (Vec::new(), Vec::with_capacity(validated.len()), 0usize);
         for (b_idx, acts) in validated.iter().enumerate() {
             let mut fork = sess.env.clone_box();
             let mut frames = Vec::with_capacity(acts.len());
@@ -484,8 +466,7 @@ impl MockWorlds {
 
     pub(in crate::api::mock) fn session_frame(&self, id: &str, key: &str) -> ApiResult<ImageData> {
         let g = self.inner.lock().unwrap();
-        let sess =
-            g.sessions.get(id).ok_or_else(|| err("session_not_found", format!("No world session '{id}'")))?;
+        let sess = g.session(id)?;
         if key == sess.current_key {
             return Ok(ImageData::Encoded(sess.current_png.clone()));
         }

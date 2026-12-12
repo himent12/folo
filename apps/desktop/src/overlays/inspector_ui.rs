@@ -70,31 +70,28 @@ impl FoloApp {
             cx,
             act(|this, w, cx| this.close_inspector(w, cx)),
         );
-        let boxes_toggle = self
-            .chip(
-                "insp-boxes-toggle",
-                "Boxes",
-                show_boxes,
-                None,
-                None,
-                window,
-                cx,
-                act(|this, _, cx| this.toggle_inspector_boxes(cx)),
-            )
-            .tooltip(crate::controls::tip("Toggle bounding boxes", Some("B")));
-        let labels_tip = if show_boxes { "Toggle label chips" } else { "Show boxes and label chips" };
-        let labels_toggle = self
-            .chip(
-                "insp-labels-toggle",
-                "Labels",
-                show_boxes && show_labels,
-                None,
-                None,
-                window,
-                cx,
-                act(|this, _, cx| this.toggle_inspector_labels(cx)),
-            )
-            .tooltip(crate::controls::tip(labels_tip, Some("L")));
+        let toggle_chip = |id, label, on, tip_txt, key, action, cx: &mut Context<Self>| {
+            self.chip(id, label, on, None, None, window, cx, action)
+                .tooltip(crate::controls::tip(tip_txt, Some(key)))
+        };
+        let boxes_toggle = toggle_chip(
+            "insp-boxes-toggle",
+            "Boxes",
+            show_boxes,
+            "Toggle bounding boxes",
+            "B",
+            act(|this, _, cx| this.toggle_inspector_boxes(cx)),
+            cx,
+        );
+        let labels_toggle = toggle_chip(
+            "insp-labels-toggle",
+            "Labels",
+            show_boxes && show_labels,
+            if show_boxes { "Toggle label chips" } else { "Show boxes and label chips" },
+            "L",
+            act(|this, _, cx| this.toggle_inspector_labels(cx)),
+            cx,
+        );
         let pg_label =
             if window.viewport_size().width < px(1060.) { "Playground" } else { "Try in Playground" };
         let pg_blocked = self.open_image_blocked();
@@ -282,23 +279,12 @@ impl FoloApp {
             a.class.cmp(&b.class).then(area(b).total_cmp(&area(a)))
         });
         let insp_chrome = self.scroll_chrome(self.insp_list_scroll.clone(), t.bg_overlay, 0., 0., cx);
+        let mut box_row = |idx, key, class, coords, score| {
+            self.inspector_box_row(t, idx, key, class, coords, score, dims, classes, hover, window, cx)
+        };
         let mut box_rows: Vec<AnyElement> = box_order
             .into_iter()
-            .map(|(i, b)| {
-                self.inspector_box_row(
-                    t,
-                    i,
-                    format!("insp-box-{i}"),
-                    b.class,
-                    (b.x1, b.y1, b.x2, b.y2),
-                    None,
-                    dims,
-                    classes,
-                    hover,
-                    window,
-                    cx,
-                )
-            })
+            .map(|(i, b)| box_row(i, format!("insp-box-{i}"), b.class, (b.x1, b.y1, b.x2, b.y2), None))
             .collect();
         let empty_note = |msg: SharedString| {
             div().p(px(8.)).child(text(ty::SM, t.text_tertiary).child(msg)).into_any_element()
@@ -324,18 +310,12 @@ impl FoloApp {
                 box_rows.push(empty_note(format!("No predictions ≥ {conf:.2}.").into()));
             }
             for (j, p) in ps.iter().enumerate() {
-                box_rows.push(self.inspector_box_row(
-                    t,
+                box_rows.push(box_row(
                     n_labels + j,
                     format!("insp-pred-{j}"),
                     p.class,
                     (p.x1, p.y1, p.x2, p.y2),
                     Some(p.score),
-                    dims,
-                    classes,
-                    hover,
-                    window,
-                    cx,
                 ));
             }
         }

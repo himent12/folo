@@ -252,31 +252,25 @@ impl FoloApp {
         let fh = self.fh(key, cx);
         let ring = self.ring(&fh, window);
         let span = max - min;
-        let f = if span.is_finite() && span > 0.0 && value.is_finite() {
-            ((value - min) / span).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let valid = span.is_finite() && span > 0.0 && value.is_finite();
+        let f = if valid { ((value - min) / span).clamp(0.0, 1.0) } else { 0.0 };
         let (store, fill_color) = (self.slider_bounds.clone(), t.accent_fill());
         div()
             .id(key)
             .track_focus(&fh)
-            .when(
-                window.accessibility_requested() && span.is_finite() && span > 0. && value.is_finite(),
-                |d| {
-                    d.when_some(super::accessibility::slider_name(key), |d, name| {
-                        d.accessible(
-                            name,
-                            AccessibleRole::Slider { value: value.clamp(min, max), min, max, step },
-                        )
-                        .on_accessible_value(cx.listener(move |this, v, _, cx| {
-                            if let AccessibleValue::Range(x) = v {
-                                this.adjust_slider(key, (*x - min) / span, cx);
-                            }
-                        }))
-                    })
-                },
-            )
+            .when(window.accessibility_requested() && valid, |d| {
+                d.when_some(super::accessibility::slider_name(key), |d, name| {
+                    d.accessible(
+                        name,
+                        AccessibleRole::Slider { value: value.clamp(min, max), min, max, step },
+                    )
+                    .on_accessible_value(cx.listener(move |this, v, _, cx| {
+                        if let AccessibleValue::Range(x) = v {
+                            this.adjust_slider(key, (*x - min) / span, cx);
+                        }
+                    }))
+                })
+            })
             .relative()
             .w_full()
             .h(px(28.))

@@ -10,11 +10,19 @@ fn chunk(data: &[u8]) -> Vec<u8> {
     [format!("{:x}\r\n", data.len()).as_bytes(), data, b"\r\n"].concat()
 }
 
-fn keepalive_server(prelude: &'static [u8], write_failed: std::sync::mpsc::Sender<()>) -> String {
+fn tcp_once(f: impl FnOnce(std::net::TcpStream) + Send + 'static) -> (String, std::thread::JoinHandle<()>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let (mut sock, _) = listener.accept().unwrap();
+    let handle = std::thread::spawn(move || {
+        if let Ok((sock, _)) = listener.accept() {
+            f(sock);
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+fn keepalive_server(prelude: &'static [u8], write_failed: std::sync::mpsc::Sender<()>) -> String {
+    tcp_once(move |mut sock| {
         let _ = sock.read(&mut [0u8; 2048]);
         let _ = sock.write_all(SSE_HEAD);
         if !prelude.is_empty() {
@@ -27,8 +35,8 @@ fn keepalive_server(prelude: &'static [u8], write_failed: std::sync::mpsc::Sende
                 return;
             }
         }
-    });
-    format!("http://{addr}")
+    })
+    .0
 }
 
 pub(super) fn canned_server(responses: Vec<Vec<u8>>) -> (String, Receiver<String>) {
@@ -124,30 +132,18 @@ fn a_finished_run_closes_its_stream() {
 
 #[test]
 fn a_silent_server_cannot_hang_the_stream_handshake() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let _held = listener.accept();
-        std::thread::sleep(Duration::from_secs(10));
-    });
+    let (url, _srv) = tcp_once(|_sock| std::thread::sleep(Duration::from_secs(10)));
     let t0 = std::time::Instant::now();
-    let r = HttpBackend::with_stream_limits(
-        &format!("http://{addr}"),
-        Duration::from_millis(50),
-        Duration::from_secs(45),
-    )
-    .events("run_x");
+    let r = HttpBackend::with_stream_limits(&url, Duration::from_millis(50), Duration::from_secs(45))
+        .events("run_x");
     assert!(r.is_err());
     assert!(t0.elapsed() < Duration::from_secs(3), "handshake took {:?}", t0.elapsed());
 }
 
 #[test]
 fn a_stream_that_goes_silent_ends() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
     let (release, held) = std::sync::mpsc::channel::<()>();
-    let server = std::thread::spawn(move || {
-        let (mut sock, _) = listener.accept().unwrap();
+    let (url, server) = tcp_once(move |mut sock| {
         let _ = sock.read(&mut [0u8; 2048]);
         let _ = sock.write_all(SSE_HEAD);
         let _ = sock
@@ -155,13 +151,9 @@ fn a_stream_that_goes_silent_ends() {
             .and_then(|_| sock.flush());
         let _ = held.recv();
     });
-    let sub = HttpBackend::with_stream_limits(
-        &format!("http://{addr}"),
-        Duration::from_secs(5),
-        Duration::from_millis(300),
-    )
-    .events("run_x")
-    .expect("stream opens");
+    let sub = HttpBackend::with_stream_limits(&url, Duration::from_secs(5), Duration::from_millis(300))
+        .events("run_x")
+        .expect("stream opens");
     let first = sub.recv_timeout(Duration::from_secs(5)).expect("status delivered");
     assert!(matches!(first, RunEvent::Status(s) if s.status == RunStatus::Running));
     let t0 = std::time::Instant::now();

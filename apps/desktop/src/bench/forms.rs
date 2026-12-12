@@ -368,30 +368,26 @@ impl FoloApp {
         let Some(f) = self.bench.new_bench.as_mut().filter(|f| !f.submitting) else { return };
         type CreateBenchReq = Box<dyn FnOnce(&dyn Backend) -> ApiResult<Bench> + Send>;
         let build = || -> Result<CreateBenchReq, Option<(&'static str, &'static str)>> {
+            let bad = |m: &'static str| Err(Some(("invalid_body", m)));
             let name = f.name.read(cx).text().trim().to_string();
             if name.is_empty() {
-                return Err(Some(("invalid_body", "Name the benchmark")));
+                return bad("Name the benchmark");
             }
             if name.chars().count() > 100 {
-                return Err(Some(("invalid_body", "Benchmark name must be at most 100 characters")));
+                return bad("Benchmark name must be at most 100 characters");
             }
             match f.source_kind {
                 BenchSourceKind::Existing => {
                     let src = match choice {
                         SourceChoice::At(i) => &sources[i],
                         SourceChoice::Missing => {
-                            return Err(Some((
-                                "invalid_body",
-                                "Add a dataset or labeling job first: a benchmark copies its images",
-                            )));
+                            return bad("Add a dataset or labeling job first: a benchmark copies its images");
                         }
-                        SourceChoice::Deleted => {
-                            return Err(Some(("invalid_body", "That source was deleted: pick another")));
-                        }
+                        SourceChoice::Deleted => return bad("That source was deleted: pick another"),
                     };
                     let split = BENCH_SPLITS[f.split];
                     if src.images(split) == 0 {
-                        return Err(Some(("invalid_body", "That source has no images: pick another")));
+                        return bad("That source has no images: pick another");
                     }
                     let req = CreateBench {
                         name,

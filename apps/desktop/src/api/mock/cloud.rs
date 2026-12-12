@@ -238,8 +238,7 @@ impl CloudSim {
         };
         let mut ci =
             self.base_instance(id, format!("folo-{run_id}-{:04x}", hash(run_id) & 0xFFFF), run_id, status);
-        ci.provider_ref =
-            (t >= self.pre[0]).then(|| format!("{:016x}", hash(&format!("pod{run_id}")))[..14].into());
+        ci.provider_ref = (t >= self.pre[0]).then(|| pod_ref(&format!("pod{run_id}")));
         ci.ended = (status == CloudInstanceStatus::Terminated).then(|| self.at(life));
         ci.deadline = self.deadline_at(t);
         ci.cost_usd = self.cost(life);
@@ -258,7 +257,7 @@ impl CloudSim {
             run_id,
             CloudInstanceStatus::Terminated,
         );
-        ci.provider_ref = Some(format!("{:016x}", hash(&format!("pod-p1-{run_id}")))[..14].into());
+        ci.provider_ref = Some(pod_ref(&format!("pod-p1-{run_id}")));
         ci.ended = Some(self.at(ended_at));
         ci.deadline = Some(self.at(self.base.max_hours as f64 * 3600.));
         ci.cost_usd = self.cost(ended_at);
@@ -289,6 +288,31 @@ pub(super) fn launch_state(
     }
 }
 
+fn pod_ref(key: &str) -> String {
+    format!("{:016x}", hash(key))[..14].into()
+}
+
+fn make_offer(
+    id: &str,
+    gpu: &str,
+    vram_gb: u64,
+    price_per_hour: Option<f64>,
+    region: Option<&str>,
+    detail: Option<String>,
+    availability: CloudAvailability,
+) -> CloudOffer {
+    CloudOffer {
+        id: id.into(),
+        gpu: gpu.into(),
+        gpu_count: 1,
+        vram_bytes: vram_gb << 30,
+        price_per_hour,
+        region: region.map(Into::into),
+        detail,
+        availability,
+    }
+}
+
 pub(super) fn cloud_providers() -> Vec<CloudProvider> {
     let field = |k: &str, l: &str, secret, required, ph: Option<&str>, help: &str| CloudField {
         key: k.into(),
@@ -298,6 +322,19 @@ pub(super) fn cloud_providers() -> Vec<CloudProvider> {
         placeholder: ph.map(Into::into),
         help: Some(help.into()),
     };
+    let worker = |noun: &str| {
+        field(
+            "worker_base_url",
+            "Worker download URL",
+            false,
+            false,
+            Some("https://example.com/folo"),
+            &format!(
+                "Where {noun} download FOLO from (install.sh and the release archive) when not the public \
+                 release of this version: a mirror, or your own build."
+            ),
+        )
+    };
     vec![
         CloudProvider {
             id: "runpod".into(),
@@ -305,11 +342,11 @@ pub(super) fn cloud_providers() -> Vec<CloudProvider> {
             about: "Rents an on-demand GPU pod on RunPod for each run and terminates it when the run ends.".into(),
             docs_url: Some("https://www.runpod.io/console/user/settings".into()),
             fields: vec![
-                field("api_key", "API key", true, true, Some("rpa_…"),
-                    "RunPod console → Settings → API Keys; the key needs read and write access to pods."),
-                field("worker_base_url", "Worker download URL", false, false, Some("https://example.com/folo"),
-                    "Where instances download FOLO from (install.sh and the release archive) when not the \
-                     public release of this version: a mirror, or your own build."),
+                field(
+                    "api_key", "API key", true, true, Some("rpa_…"),
+                    "RunPod console → Settings → API Keys; the key needs read and write access to pods.",
+                ),
+                worker("instances"),
             ],
             provisions: true,
             self_terminates: true,
@@ -323,10 +360,7 @@ pub(super) fn cloud_providers() -> Vec<CloudProvider> {
             docs_url: Some("https://colab.research.google.com/".into()),
             fields: vec![
                 field(
-                    "credentials_key",
-                    "Google OAuth ADC JSON",
-                    true,
-                    true,
+                    "credentials_key", "Google OAuth ADC JSON", true, true,
                     Some("{\"type\":\"authorized_user\",…}"),
                     "Contents of application_default_credentials.json created with a Desktop OAuth client \
                      (`gcloud auth application-default login --client-id-file=client_secret.json \
@@ -337,24 +371,12 @@ pub(super) fn cloud_providers() -> Vec<CloudProvider> {
                      run ends).",
                 ),
                 field(
-                    "quota_project",
-                    "Quota project ID",
-                    false,
-                    false,
-                    Some("my-gcp-project"),
+                    "quota_project", "Quota project ID", false, false, Some("my-gcp-project"),
                     "Optional Google Cloud project ID with colaboratory.googleapis.com enabled for the \
                      `x-goog-user-project` header (auto-detected from application_default_credentials.json when \
                      omitted).",
                 ),
-                field(
-                    "worker_base_url",
-                    "Worker download URL",
-                    false,
-                    false,
-                    Some("https://example.com/folo"),
-                    "Where runtimes download FOLO from (install.sh and the release archive) when not the public \
-                     release of this version: a mirror, or your own build.",
-                ),
+                worker("runtimes"),
             ],
             provisions: true,
             self_terminates: false,
@@ -368,39 +390,20 @@ pub(super) fn cloud_providers() -> Vec<CloudProvider> {
             docs_url: Some("https://console.cloud.google.com/compute/instances".into()),
             fields: vec![
                 field(
-                    "project",
-                    "Project ID",
-                    false,
-                    true,
-                    Some("my-folo-project"),
+                    "project", "Project ID", false, true, Some("my-folo-project"),
                     "Google Cloud project ID with Compute Engine API enabled and GPU quota.",
                 ),
                 field(
-                    "zone",
-                    "Zone",
-                    false,
-                    false,
-                    Some("us-central1-a"),
+                    "zone", "Zone", false, false, Some("us-central1-a"),
                     "Compute Engine zone where GPU VMs launch (defaults to us-central1-a).",
                 ),
                 field(
-                    "credentials_key",
-                    "Credentials JSON or token",
-                    true,
-                    true,
+                    "credentials_key", "Credentials JSON or token", true, true,
                     Some("{\"type\":\"authorized_user\",…}"),
                     "Contents of application_default_credentials.json (`gcloud auth application-default login`), \
                      a Service Account JSON key, or an OAuth2 access token.",
                 ),
-                field(
-                    "worker_base_url",
-                    "Worker download URL",
-                    false,
-                    false,
-                    Some("https://example.com/folo"),
-                    "Where instances download FOLO from (install.sh and the release archive) when not the public \
-                     release of this version: a mirror, or your own build.",
-                ),
+                worker("instances"),
             ],
             provisions: true,
             self_terminates: true,
@@ -409,12 +412,15 @@ pub(super) fn cloud_providers() -> Vec<CloudProvider> {
             id: "remote".into(),
             name: "Remote FOLO server".into(),
             about: "A FOLO server you run yourself (`folo serve --host 0.0.0.0 --token …`), on a workstation or a \
-                    VM at any cloud.".into(),
+                    VM at any cloud."
+                .into(),
             docs_url: None,
             fields: vec![
-                field("url", "Server URL", false, true, Some("https://gpu-box.example.com:7878"),
+                field(
+                    "url", "Server URL", false, true, Some("https://gpu-box.example.com:7878"),
                     "The address of its `folo serve`; use https:// (a TLS proxy or a tunnel) across networks you \
-                     do not control."),
+                     do not control.",
+                ),
                 field("token", "Token", true, false, None, "Its `--token` (or FOLO_TOKEN); empty when it runs without one."),
             ],
             provisions: false,
@@ -436,15 +442,9 @@ pub(super) fn runpod_offers() -> Vec<CloudOffer> {
         ("NVIDIA H100 80GB HBM3@secure", "H100 SXM", 80, 2.99, A::Low),
     ]
     .into_iter()
-    .map(|(id, gpu, vram, price, availability)| CloudOffer {
-        id: id.into(),
-        gpu: gpu.into(),
-        gpu_count: 1,
-        vram_bytes: vram << 30,
-        price_per_hour: Some(price),
-        region: None,
-        detail: Some(if id.ends_with("@secure") { "Secure Cloud" } else { "Community Cloud" }.into()),
-        availability,
+    .map(|(id, gpu, vram, price, avail)| {
+        let detail = if id.ends_with("@secure") { "Secure Cloud" } else { "Community Cloud" };
+        make_offer(id, gpu, vram, Some(price), None, Some(detail.into()), avail)
     })
     .collect()
 }
@@ -457,15 +457,8 @@ pub(super) fn colab_offers() -> Vec<CloudOffer> {
         ("H100@SHAPE_HIGHMEM", "H100", 80, "Colab Compute Units · High-RAM"),
     ]
     .into_iter()
-    .map(|(id, gpu, vram, detail)| CloudOffer {
-        id: id.into(),
-        gpu: gpu.into(),
-        gpu_count: 1,
-        vram_bytes: vram << 30,
-        price_per_hour: None,
-        region: None,
-        detail: Some(detail.into()),
-        availability: CloudAvailability::High,
+    .map(|(id, gpu, vram, detail)| {
+        make_offer(id, gpu, vram, None, None, Some(detail.into()), CloudAvailability::High)
     })
     .collect()
 }
@@ -480,15 +473,16 @@ pub(super) fn gcp_offers() -> Vec<CloudOffer> {
         ("nvidia-h100-80gb@spot", "H100 80GB", 80, 3.32, "Spot (preemptible) · a3-highgpu-1g"),
     ]
     .into_iter()
-    .map(|(id, gpu, vram, price, detail)| CloudOffer {
-        id: id.into(),
-        gpu: gpu.into(),
-        gpu_count: 1,
-        vram_bytes: vram << 30,
-        price_per_hour: Some(price),
-        region: Some("us-central1-a".into()),
-        detail: Some(detail.into()),
-        availability: CloudAvailability::High,
+    .map(|(id, gpu, vram, price, detail)| {
+        make_offer(
+            id,
+            gpu,
+            vram,
+            Some(price),
+            Some("us-central1-a"),
+            Some(detail.into()),
+            CloudAvailability::High,
+        )
     })
     .collect()
 }
@@ -534,16 +528,15 @@ pub(super) fn offers_of(conn: &CloudConnection) -> ApiResult<Vec<CloudOffer>> {
         "runpod" => Ok(runpod_offers()),
         "colab" => Ok(colab_offers()),
         "gcp" => Ok(gcp_offers()),
-        _ => Ok(vec![CloudOffer {
-            id: "gpu:0".into(),
-            gpu: "RTX 4080 SUPER".into(),
-            gpu_count: 1,
-            vram_bytes: 16 << 30,
-            price_per_hour: None,
-            region: None,
-            detail: conn.account.clone(),
-            availability: CloudAvailability::Unknown,
-        }]),
+        _ => Ok(vec![make_offer(
+            "gpu:0",
+            "RTX 4080 SUPER",
+            16,
+            None,
+            None,
+            conn.account.clone(),
+            CloudAvailability::Unknown,
+        )]),
     }
 }
 
