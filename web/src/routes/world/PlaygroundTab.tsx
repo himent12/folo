@@ -117,7 +117,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
     if (!keyboardEnabled.peek() || document.activeElement !== frame || e.target !== frame) return;
     if (e.key === 'Escape') {
       e.preventDefault();
-      frame?.blur();
+      document.getElementById('world-keyboard-controls')?.focus();
       return;
     }
     const space = st.actionSpace.peek();
@@ -277,7 +277,7 @@ export default function PlaygroundTab(props: PlaygroundTabProps) {
                           </For>
                         </div>
                         <div class="kbd-toggle">
-                          <Switch label="Keyboard controls" checked={st.keyboardActive.get()} onchange={(enabled) => {
+                          <Switch id="world-keyboard-controls" label="Keyboard controls" checked={st.keyboardActive.get()} onchange={(enabled) => {
                             st.keyboardActive.set(enabled);
                             if (enabled) queueMicrotask(() => frame?.focus());
                           }} />
@@ -616,7 +616,7 @@ css`
   .cf-frame img, .cf-blank { width: 100%; max-height: 160px; object-fit: contain; image-rendering: pixelated; border-radius: var(--radius-sm); background: var(--bg-inset); }
   @media (hover: hover) { .act-btn:hover:not(:disabled), .cf-chip:hover { border-color: var(--line-control-hover); } }
   @media (pointer: coarse) {
-    .cont-controls :global(.btn), .cf-head-acts :global(.btn), .cf-chip, .kbd-toggle :global(.switch) { min-height: 44px; }
+    .world-pg :global(.btn), .cf-chip, .kbd-toggle :global(.switch) { min-height: 44px; }
     .rail-stack :global(.seg button) { padding-inline: var(--space-2); }
   }
   @media (max-width: 1023px) {

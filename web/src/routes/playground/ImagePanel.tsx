@@ -14,7 +14,7 @@ import Scan from '$icons/scan';
 import TriangleAlert from '$icons/triangle-alert';
 import Upload from '$icons/upload';
 import X from '$icons/x';
-import { bindable, computed, css, defaults, effect, For, Index, Key, MediaQuery, Show, signal, untrack, type Signal } from 'fw';
+import { bindable, computed, css, defaults, effect, For, Index, Key, MediaQuery, onCleanup, Show, signal, untrack, type Signal } from 'fw';
 import { hub } from '$lib/api/index';
 import { Resource } from '$lib/api/resource';
 import type { Dataset, DatasetImage as Img, Model, Prediction, Split } from '$lib/api/types';
@@ -190,6 +190,19 @@ export default function ImagePanel(props: ImagePanelProps) {
 
   const sel = () => (props.selectedIdx !== null ? props.kept[props.selectedIdx] : undefined);
   const hasStageContent = () => !!props.source || !!props.mediaActive;
+  let viewer: HTMLDivElement | undefined;
+  // Replacing a tall sample picker can leave the new image above the phone viewport.
+  // Follow a new still once, never a stream, a threshold update or a background prediction.
+  const still = computed(() => props.source && !props.mediaActive && props.dims ? sourceImageKey(props.source) : null);
+  let lastImage = still.peek();
+  effect(() => {
+    const next = still.get();
+    if (next === lastImage) return;
+    lastImage = next;
+    if (!next || !untrack(() => props.phone || props.tablet)) return;
+    const frame = requestAnimationFrame(() => viewer?.scrollIntoView?.({ block: 'start' }));
+    onCleanup(() => cancelAnimationFrame(frame));
+  });
   const whereOn = () => `${props.model?.name} on ${runOn.get() === 'server' ? 'the server' : `this browser · ${BACKEND_NAME[runOn.get() as Backend]}`}`;
   const waitingText = () =>
     props.predicting ? 'Running inference…' : props.unsyncedPreview === 'error' ? 'Video unavailable' : props.unsyncedPreview ? 'Preview frame — not yet detected' : props.weightsMissing ? 'Waiting for the model file' : 'Waiting for a model';
@@ -204,7 +217,7 @@ export default function ImagePanel(props: ImagePanelProps) {
   const dropHint = () => <>{props.dragging ? <div class="drop-hint"><span>Drop to replace</span></div> : null}</>;
 
   return (
-    <div class="viewer" class:loaded={hasStageContent()} ondragover={props.ondragover} ondragleave={props.ondragleave} ondrop={props.ondrop}>
+    <div class="viewer" ref={(el) => (viewer = el)} class:loaded={hasStageContent()} ondragover={props.ondragover} ondragleave={props.ondragleave} ondrop={props.ondrop}>
       <Panel pad="none">
         <div class="vbar">
           {props.phone && props.source ? (
@@ -292,7 +305,7 @@ export default function ImagePanel(props: ImagePanelProps) {
           </Key>
         ) : null}
 
-        <div class="stage" class:empty={!hasStageContent()} class:compare={!!props.compareStage} style={{ '--ar': props.dims ? `${props.dims.width} / ${props.dims.height}` : undefined }}>
+        <div class="stage" class:empty={!hasStageContent()} class:compare={!!props.compareStage} class:single-view={!!props.source && !!props.dims && !props.compareStage && !props.imageError && !props.liveStage} style={{ '--ar': props.dims ? `${props.dims.width} / ${props.dims.height}` : undefined }}>
           {!hasStageContent() ? (
             <DropZone dragging={props.dragging} samples={props.samples} onbrowse={() => props.browse()} onpick={() => pickerOpen.set(true)} onvideo={props.onOpenVideo} oncamera={props.onStartWebcam} onsample={(ds, img) => props.setSource({ kind: 'dataset', ds, img })} />
           ) : props.liveStage ? (
@@ -302,7 +315,7 @@ export default function ImagePanel(props: ImagePanelProps) {
               {props.imageError ? (
                 <div class="image-failed" role="status"><ImageOff size={18} strokeWidth={1.75} aria-hidden="true" /><span>Image unavailable</span>{props.onImageRetry ? <Button size="sm" variant="secondary" onclick={props.onImageRetry}>Retry</Button> : null}</div>
               ) : props.compareStage ? props.compareStage : (
-                <ZoomStage resetKey={props.zoomResetKey ?? sourceImageKey(props.source)}>
+                <ZoomStage resetKey={props.zoomResetKey ?? sourceImageKey(props.source)} imageWidth={props.dims.width} imageHeight={props.dims.height}>
                   <DetectionView
                     src={props.src} width={props.dims.width} height={props.dims.height} boxes={props.pred ? props.kept : []}
                     trails={props.pred ? props.trails : undefined} truth={props.truthBoxes} truthOnly={props.truthOnly}
@@ -473,6 +486,10 @@ css`
   .more-btn { display: none; flex-shrink: 0; }
   .more-btn :global(svg) { transition: transform var(--dur-fast) var(--ease-standard); }
   .more-btn :global([aria-expanded='true'] svg) { transform: rotate(180deg); }
+  @media (pointer: coarse) {
+    .vfoot { height: auto; min-height: 48px; }
+    .more-btn :global(.btn) { min-height: 44px; }
+  }
   @media (max-width: 1023px) {
     :global(.layout.fit) .stage { height: auto; aspect-ratio: var(--ar); max-height: var(--stage-h); padding: var(--space-1); }
     .stage.empty { height: auto; min-height: 0; }
@@ -523,7 +540,9 @@ css`
     .qconf.covered { visibility: hidden; }
     .qconf { display: flex; align-items: center; gap: var(--space-3); min-height: 48px; padding: 0 var(--space-3); border-top: 1px solid var(--line-subtle); }
     .stage, :global(.layout.fit) .stage { height: auto; aspect-ratio: var(--ar, 4 / 3); max-height: 70vh; }
-    .stage.compare, :global(.layout.fit) .stage.compare { aspect-ratio: auto; max-height: none; height: 440px; }
+    .stage.compare:not(.empty), :global(.layout.fit) .stage.compare:not(.empty) { aspect-ratio: auto; max-height: none; height: clamp(392px, 62dvh, 608px); }
+    .stage.single-view, :global(.layout.fit) .stage.single-view { aspect-ratio: auto; max-height: none; }
+    .stage.single-view :global(.zoom-stage) { aspect-ratio: var(--ar); height: auto; max-height: 65dvh; }
     .stage:not(.empty) { padding: var(--space-1); }
     .stage.empty { aspect-ratio: auto; max-height: none; min-height: 0; }
     .vfoot .faint { display: none; }

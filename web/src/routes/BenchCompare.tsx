@@ -225,7 +225,7 @@ export default function BenchCompare() {
           <Page
             title="Compare entries" inlineActions
             sub={() => <span>{bench()!.name} · {shown.get().length} {shown.get().length === 1 ? 'entry' : 'entries'}{old.get().some(Boolean) ? ', not all on its current fingerprint' : ' on one fingerprint'}</span>}
-            subPhone={() => <span>{bench()!.name} · {shown.get().length} {shown.get().length === 1 ? 'entry' : 'entries'}</span>}
+            subPhone={() => <span>Benchmark · {bench()!.name} · {shown.get().length} {shown.get().length === 1 ? 'entry' : 'entries'}</span>}
             actions={() => (
               <>
                 {canCompare.get() ? <Menu icon={Download} text={phone.current ? undefined : 'Export'} label="Export comparison" disabled={!exportReady.get()} items={exportItems} /> : null}

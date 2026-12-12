@@ -364,6 +364,6 @@ css`
     .aside.tucked { display: none; }
   }
   @media (pointer: coarse) {
-    :global(.more-toggles) .tog { height: 44px; }
+    .ab-swap :global(.btn), :global(.more-toggles) .tog { min-height: 44px; }
   }
 `;

@@ -132,7 +132,7 @@ css`
   }
   @media (max-width: 1023px) and (pointer: coarse) { .search, .shortcuts { width: 44px; height: 44px; justify-content: center; } }
   @media (max-width: 767px) {
-    .topbar { padding: 0 var(--space-2) 0 var(--space-4); gap: var(--space-2); }
+    .topbar { container: toolbar / inline-size; padding: 0 var(--space-2) 0 var(--space-4); gap: var(--space-2); }
     .actions { gap: 0; }
     .shortcuts { display: none; }
     .mobile-logo, .mobile-only { display: inline-flex; }
@@ -141,4 +141,6 @@ css`
     .crumbs li { display: none; }
     .crumbs li.last { display: flex; font-size: var(--type-lg-size); line-height: 20px; font-weight: var(--weight-semibold); letter-spacing: -0.005em; }
   }
+  /* On narrow phones Appearance stays available in Settings. Reserve room for the destination. */
+  @container toolbar (max-width: 332px) { .theme-wrap { display: none; } }
 `;

@@ -267,15 +267,24 @@ export default function ZoomStage(props: ZoomStageProps) {
   }
 
   return (
-    <div class="zoom-stage" class:zoomed={zoomed.get()} class:clip={zoomed.get() || clipping.get()} class:panning={panning.get()} ref={viewport} onpointerdown={onpointerdown} onpointermove={onpointermove} onpointerup={finishDrag} onpointercancel={finishDrag} onlostpointercapture={finishDrag} ondblclick={ondblclick}>
-      <div class="zoom-canvas" class:glide={glide.get()} style={canvasStyle.get()} ontransitionend={oncanvastransitionend}>{props.children}</div>
-      {props.hideHud ? null : <ZoomHud zoom={state} onZoom={(f) => zoomAt(f)} onReset={() => reset(true)} />}
-    </div>
+    <>
+      <div class="zoom-stage" class:zoomed={zoomed.get()} class:clip={zoomed.get() || clipping.get()} class:panning={panning.get()} ref={viewport} onpointerdown={onpointerdown} onpointermove={onpointermove} onpointerup={finishDrag} onpointercancel={finishDrag} onlostpointercapture={finishDrag} ondblclick={ondblclick}>
+        <div class="zoom-canvas" class:glide={glide.get()} style={canvasStyle.get()} ontransitionend={oncanvastransitionend}>{props.children}</div>
+      </div>
+      {props.hideHud ? null : (
+        <div class="zoom-tools">
+          {props.imageWidth && props.imageHeight ? <span class="pixels num">{props.imageWidth}×{props.imageHeight} px</span> : null}
+          <ZoomHud zoom={state} onZoom={(f) => zoomAt(f)} onReset={() => reset(true)} />
+        </div>
+      )}
+    </>
   );
 }
 
 css`
   .zoom-stage { position: relative; isolation: isolate; width: 100%; height: 100%; }
+  .zoom-tools { display: contents; }
+  .pixels { display: none; }
   .zoom-stage.clip { overflow: hidden; }
   .zoom-stage.zoomed { cursor: grab; touch-action: none; }
   .zoom-stage.panning { cursor: grabbing; user-select: none; }
@@ -300,6 +309,14 @@ css`
   }
   .zoom-pct:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-primary); }
   .zoom-pct:disabled { cursor: default; color: var(--text-tertiary); }
+  @media (max-width: 767px) {
+    .zoom-tools {
+      display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-1) var(--space-2);
+      background: var(--bg-panel); border-top: 1px solid var(--line-subtle);
+    }
+    .zoom-tools .zoom-hud { position: static; margin-left: auto; box-shadow: none; }
+    .pixels { display: block; color: var(--text-secondary); font-size: var(--type-sm-size); }
+  }
   @media (pointer: coarse) {
     .zoom-pct { height: 44px; }
   }

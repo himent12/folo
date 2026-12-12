@@ -123,7 +123,7 @@ export function compareState() {
   });
 
   const results = new BenchResults(() => id.get() || null, () => shown.get());
-  effect(() => setCrumbs({ label: 'Benchmarks', path: '/benchmarks' }, { label: bench()?.name ?? id.get(), path: `/benchmarks/${id.get()}` }, { label: 'Compare' }));
+  effect(() => setCrumbs({ label: 'Benchmarks', path: '/benchmarks' }, { label: bench()?.name ?? id.get(), path: `/benchmarks/${id.get()}` }, { label: 'Compare entries' }));
 
   function setIds(next: string[]) {
     if (router.location.name !== 'bench-compare' || router.location.params.id !== id.peek()) return;

@@ -258,9 +258,9 @@ describe('ZoomStage, confidence summary, quick JSON copy, and deep-link recovery
     const { container: target } = mountView(() => <ZoomStage resetKey={key.get()}><div class="inner-box" onclick={clicked}>Box</div></ZoomStage>);
     const stage = q(target, '.zoom-stage'), canvas = q(target, '.zoom-canvas'), box = q(target, '.inner-box');
     vi.spyOn(stage, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300, x: 0, y: 0, toJSON: () => ({}) });
-    const zoomIn = q<HTMLButtonElement>(stage, 'button[aria-label="Zoom in"]');
-    const resetBtn = q<HTMLButtonElement>(stage, 'button[aria-label="Reset zoom"]');
-    const pctBtn = q<HTMLButtonElement>(stage, '.zoom-pct');
+    const zoomIn = q<HTMLButtonElement>(target, 'button[aria-label="Zoom in"]');
+    const resetBtn = q<HTMLButtonElement>(target, 'button[aria-label="Reset zoom"]');
+    const pctBtn = q<HTMLButtonElement>(target, '.zoom-pct');
     expect([pctBtn.textContent?.trim(), resetBtn.disabled]).toEqual(['Fit', true]);
 
     click(zoomIn);
@@ -320,7 +320,7 @@ describe('ZoomStage, confidence summary, quick JSON copy, and deep-link recovery
     expect(summary).toContain('0.64');
     expect(summary).toContain('0.35–0.92');
 
-    expect(target.querySelector('.zoom-stage .zoom-hud')).not.toBeNull();
+    expect(target.querySelector('.zoom-stage + .zoom-tools .zoom-hud')).not.toBeNull();
     const firstRow = q<HTMLTableRowElement>(target, '#pg-panel tbody tr');
     click(firstRow);
     expect(firstRow.getAttribute('aria-selected')).toBe('true');

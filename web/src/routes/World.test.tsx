@@ -118,7 +118,7 @@ describe('World Models route (#/world)', () => {
     await until(() => stepVal() === '2', 'step 2 via keyboard');
 
     expect(fireKey(frame, 'Escape').defaultPrevented).toBe(true);
-    expect(document.activeElement).not.toBe(frame);
+    expect(document.activeElement).toBe(q('#world-keyboard-controls', target));
     expect(fireKey(frame, 'ArrowDown').defaultPrevented).toBe(false);
 
     // Disable keyboard controls altogether, including when a frame is clicked.

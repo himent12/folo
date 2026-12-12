@@ -137,7 +137,7 @@ function RunKpis(props: { model: RunModel; loading: boolean }) {
           </span>
         ) : null}
       </div>
-      <div class="tile"><Stat label={ended() ? 'Duration' : 'Time left'} value={timeValue.get()} sub={timeCap.get()} /></div>
+      <div class="tile time"><Stat label={ended() ? 'Duration' : 'Time left'} value={timeValue.get()} sub={timeCap.get()} /></div>
     </section>
   );
 }
@@ -381,7 +381,12 @@ css`
   }
   @media (max-width: 767px) {
     .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .tile, .tile.ips { grid-column: auto; padding: var(--space-3); }
+    .tile, .tile.ips { grid-column: auto; gap: var(--space-1); padding: var(--space-2); }
+    .tile.ips { grid-template-columns: minmax(0, 1fr); }
+    .tile :global(.value) { height: var(--type-xl-line); font-size: var(--type-xl-size); line-height: var(--type-xl-line); }
+    .tile :global(.label) { white-space: normal; }
+    .tile.time :global(.stat) { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); }
+    .tile.time :global(.sub) { margin-left: auto; }
     .tile:last-child, .sk-cell:last-child { grid-column: 1 / -1; }
     .spark, .sk-row2.even, .sk-ctl :global(:first-child) { display: none; }
     .loading { padding: var(--space-4); }
