@@ -225,6 +225,7 @@ fn check_conv(seed: &mut u64, s: ConvSpec<'_>, tag: &str) {
         s.res.then_some((rv, res_grids.as_slice())),
         s.u8_out.then_some(out_grids.as_slice()),
     );
+    let msg = format!("{tag} n={} {h}x{w} {:?} o={}", s.n, s.parts, s.o);
     if s.u8_out {
         let mut got = alloc(s.n, s.o, ohw);
         if s.pc_out {
@@ -249,26 +250,12 @@ fn check_conv(seed: &mut u64, s: ConvSpec<'_>, tag: &str) {
                 QOut::U8 { data: &mut got, grid: out_grid },
             );
         }
-        assert_eq!(
-            &got[..s.n * (s.o / 4) * ohw],
-            &ref_u8[..],
-            "{tag} u8 mismatch n={} {h}x{w} {:?} o={}",
-            s.n,
-            s.parts,
-            s.o
-        );
+        assert_eq!(&got[..s.n * (s.o / 4) * ohw], &ref_u8[..], "{msg} u8 mismatch");
         recycle(got);
     } else {
         let mut got = vec![0.0f32; s.n * s.o * ohw];
         conv(&xvs, s.n, h, w, &cv, s.res.then_some((rv, res_grid)), QOut::F32 { data: &mut got });
-        assert_eq!(
-            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            ref_f32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "{tag} f32 mismatch n={} {h}x{w} {:?} o={}",
-            s.n,
-            s.parts,
-            s.o
-        );
+        assert!(got.iter().zip(&ref_f32).all(|(a, b)| a.to_bits() == b.to_bits()), "{msg} f32 mismatch");
     }
     for (xb, &pc) in x_bufs.into_iter().zip(s.parts) {
         if pc > 0 {
@@ -285,27 +272,26 @@ fn microkernels_bit_exact_across_ks_and_extreme_values() {
     let mut kernels: Vec<(&'static str, QKernel)> = vec![("active", super::kernel::kernel())];
     #[cfg(target_arch = "x86_64")]
     {
-        if std::is_x86_feature_detected!("avx2") {
-            kernels.push(("kernel_avx2", super::kernel::kernel_avx2 as QKernel));
-        }
-        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avxvnni") {
-            kernels.push(("kernel_vnni", super::kernel::kernel_vnni as QKernel));
-        }
-        if std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("avx512vnni")
-            && std::is_x86_feature_detected!("avx512vl")
-        {
-            kernels.push(("kernel_avx512vnni", super::kernel::kernel_avx512vnni as QKernel));
-        }
-        if std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-            && std::is_x86_feature_detected!("avx512f")
-            && std::is_x86_feature_detected!("avx512bw")
-            && std::is_x86_feature_detected!("avx512vl")
-            && std::is_x86_feature_detected!("avx512vnni")
-        {
-            kernels.push(("kernel_avx512vnni_zmm", super::vnni512::kernel_avx512vnni_zmm as QKernel));
-        }
+        let mut push_if = |cond: bool, name: &'static str, f: QKernel| {
+            if cond {
+                kernels.push((name, f));
+            }
+        };
+        let avx2 = std::is_x86_feature_detected!("avx2");
+        let avx512vl = std::is_x86_feature_detected!("avx512vl");
+        let avx512vnni = std::is_x86_feature_detected!("avx512vnni");
+        push_if(avx2, "kernel_avx2", super::kernel::kernel_avx2);
+        push_if(avx2 && std::is_x86_feature_detected!("avxvnni"), "kernel_vnni", super::kernel::kernel_vnni);
+        push_if(avx2 && avx512vnni && avx512vl, "kernel_avx512vnni", super::kernel::kernel_avx512vnni);
+        push_if(
+            avx2 && std::is_x86_feature_detected!("fma")
+                && std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("avx512bw")
+                && avx512vl
+                && avx512vnni,
+            "kernel_avx512vnni_zmm",
+            super::vnni512::kernel_avx512vnni_zmm,
+        );
     }
     for &ks in &[0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
         for mode in 0..5 {

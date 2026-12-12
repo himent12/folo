@@ -256,44 +256,20 @@ unsafe fn emit_contig_512<
     off: usize,
     len: usize,
 ) {
-    let direct = len == ZVECS * 16;
-    let mut resw512: [u32; NR512];
     let acc_ptr = sc.acc.0.as_ptr() as *const i32;
     // SAFETY: caller guarantees `off + len` is within `ge`'s planes.
     unsafe {
-        let rp = if HAS_RES {
-            if direct {
-                ge.res_plane.add(off)
-            } else {
-                resw512 = [0u32; NR512];
-                std::ptr::copy_nonoverlapping(ge.res_plane.add(off), resw512.as_mut_ptr(), len);
-                resw512.as_ptr()
-            }
-        } else {
-            std::ptr::null()
-        };
-        let q_dst = if OUT_U8 {
-            if direct { ge.q_plane.add(off) } else { sc.qw.as_mut_ptr() }
-        } else {
-            std::ptr::null_mut()
-        };
-        let (f_dst, f_stride) = if !OUT_U8 {
-            if direct { (ge.f_base.add(off), ge.ohw) } else { (sc.fv.as_mut_ptr() as *mut f32, NR512) }
-        } else {
-            (std::ptr::null_mut(), 0)
-        };
-        apply_epi_512_raw::<SILU, HAS_RES, OUT_U8, ZVECS, FROM_F32>(
-            acc_ptr, tile_ptr, ge, rp, q_dst, f_dst, f_stride,
+        ge.emit_contig_w::<HAS_RES, OUT_U8, NR512>(
+            (&mut sc.qw, &mut sc.fv),
+            off,
+            len,
+            ZVECS * 16,
+            |rp, q_dst, f_dst, f_stride| {
+                apply_epi_512_raw::<SILU, HAS_RES, OUT_U8, ZVECS, FROM_F32>(
+                    acc_ptr, tile_ptr, ge, rp, q_dst, f_dst, f_stride,
+                );
+            },
         );
-        if !direct {
-            if OUT_U8 {
-                std::ptr::copy_nonoverlapping(sc.qw.as_ptr(), ge.q_plane.add(off), len);
-            } else {
-                for (rr, row) in sc.fv.iter().enumerate() {
-                    std::ptr::copy_nonoverlapping(row.as_ptr(), ge.f_base.add(rr * ge.ohw + off), len);
-                }
-            }
-        }
     }
 }
 
@@ -411,31 +387,22 @@ unsafe fn k_loop_bmode_8(
     }
     // SAFETY: caller guarantees `col + 8` readable words in B (when `ks > 0` / `g_cnt > 0`) and `ks * MR` weights.
     unsafe {
-        let mut slot = [(std::ptr::null(), 0); 1];
-        let (parts, hw) = match b_mode {
-            BMode::Pointwise1x1 { base, hw } => {
-                slot[0] = (base, ks);
-                (&slot[..], hw)
+        if matches!(b_mode, BMode::Rows) {
+            for p in 0..ks {
+                step8!((*rows.add(p)).add(col), a.add(p * MR));
             }
-            BMode::Pointwise1x1Parts { parts, hw } => (parts, hw),
-            BMode::Rows => {
-                for p in 0..ks {
-                    step8!((*rows.add(p)).add(col), a.add(p * MR));
-                }
-                for (r, v) in c.into_iter().enumerate() {
-                    _mm256_store_si256(acc.0[r].as_mut_ptr() as *mut __m256i, v);
-                }
-                return;
-            }
-        };
-        let mut ap = a;
-        for &(base, g_cnt) in parts {
-            if g_cnt > 0 {
-                let mut bp = base.add(col);
-                for _ in 0..g_cnt {
-                    step8!(bp, ap);
-                    bp = bp.wrapping_add(hw);
-                    ap = ap.wrapping_add(MR);
+        } else {
+            let mut slot = [(std::ptr::null(), 0); 1];
+            let (parts, hw) = super::fused_pack::bmode_parts(b_mode, ks, &mut slot);
+            let mut ap = a;
+            for &(base, g_cnt) in parts {
+                if g_cnt > 0 {
+                    let mut bp = base.add(col);
+                    for _ in 0..g_cnt {
+                        step8!(bp, ap);
+                        bp = bp.wrapping_add(hw);
+                        ap = ap.wrapping_add(MR);
+                    }
                 }
             }
         }

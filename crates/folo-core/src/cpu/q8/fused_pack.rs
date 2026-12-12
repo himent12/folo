@@ -143,7 +143,7 @@ unsafe fn pack_planes_tail<const VECS: usize>(
 }
 
 #[inline(always)]
-fn bmode_parts<'a>(
+pub(super) fn bmode_parts<'a>(
     b_mode: BMode<'a>,
     ks: usize,
     single_slot: &'a mut [(*const u32, usize); 1],
@@ -239,6 +239,39 @@ macro_rules! define_packed_1x1_isa {
                 }
             }
 
+            macro_rules! drive_packed {
+                ($tc:expr, $total_ks:expr, $hw:expr, $parts_iter:expr, $run_tile:ident) => {{
+                    let cb_pack = (PACK_WORDS / ($total_ks * NR)).clamp(1, 16);
+                    let mut packed = PackedB::uninit();
+                    let full_end = ($tc.r_n / NR).min($tc.cb_end);
+                    let mut c0 = $tc.cb_start;
+                    while c0 < full_end {
+                        let c1 = (c0 + cb_pack).min(full_end);
+                        let count = c1 - c0;
+                        pack_chunks_24($parts_iter, $total_ks, $hw, c0 * NR, count, packed.as_mut_ptr());
+                        for g in $tc.ob_start..$tc.ob_end {
+                            for i in 0..count {
+                                $run_tile!(3, g, packed.as_ptr().add(i * $total_ks * NR), (c0 + i) * NR, NR);
+                            }
+                        }
+                        c0 = c1;
+                    }
+                    for chunk in full_end.max($tc.cb_start)..$tc.cb_end {
+                        let col = chunk * NR;
+                        let cols = NR.min($tc.r_n - col);
+                        macro_rules! tail {
+                            ($v:literal) => {{
+                                pack_tail_vecs::<$v>($parts_iter, $hw, col, packed.as_mut_ptr());
+                                for g in $tc.ob_start..$tc.ob_end {
+                                    $run_tile!($v, g, packed.as_ptr(), col, cols);
+                                }
+                            }};
+                        }
+                        dispatch_vecs!(cols, tail);
+                    }
+                }};
+            }
+
             #[target_feature(enable = $feat)]
             pub(in super::super) unsafe fn run_packed_1x1_spec<
                 const SILU: bool,
@@ -250,63 +283,21 @@ macro_rules! define_packed_1x1_isa {
                 let (tc, ks) = (&t.c, t.ks);
                 let mut slot = [(std::ptr::null(), 0); 1];
                 let (parts, hw) = bmode_parts(t.b_mode, ks, &mut slot);
-                let cb_pack = (PACK_WORDS / (ks * NR)).clamp(1, 16);
-                let mut packed = PackedB::uninit();
                 let mut sc = Scratch256::new();
-                let full_end = (tc.r_n / NR).min(tc.cb_end);
-                let mut c0 = tc.cb_start;
-                // SAFETY: caller validated all buffer bounds, disjoint task ranges, and `should_pack_1x1(t)`.
-                unsafe {
-                    while c0 < full_end {
-                        let c1 = (c0 + cb_pack).min(full_end);
-                        let count = c1 - c0;
-                        pack_chunks_24(parts.iter().copied(), ks, hw, c0 * NR, count, packed.as_mut_ptr());
-                        for g in tc.ob_start..tc.ob_end {
-                            let a_panel = t.a.as_ptr().add(g * ks * MR);
-                            let ge = GroupEpi::single::<HAS_RES, OUT_U8>(t, g);
-                            for i in 0..count {
-                                k_loop_packed::<3>(
-                                    ks,
-                                    a_panel,
-                                    packed.as_ptr().add(i * ks * NR),
-                                    &mut sc.acc,
-                                );
-                                ge.emit_contig::<SILU, HAS_RES, OUT_U8, 3, false>(
-                                    std::ptr::null(),
-                                    &mut sc,
-                                    (c0 + i) * NR,
-                                    NR,
-                                );
-                            }
-                        }
-                        c0 = c1;
-                    }
-                    for chunk in full_end.max(tc.cb_start)..tc.cb_end {
-                        let col = chunk * NR;
-                        let cols = NR.min(tc.r_n - col);
-                        macro_rules! tail {
-                            ($v:literal) => {{
-                                pack_tail_vecs::<$v>(parts.iter().copied(), hw, col, packed.as_mut_ptr());
-                                for g in tc.ob_start..tc.ob_end {
-                                    let ge = GroupEpi::single::<HAS_RES, OUT_U8>(t, g);
-                                    k_loop_packed::<$v>(
-                                        ks,
-                                        t.a.as_ptr().add(g * ks * MR),
-                                        packed.as_ptr(),
-                                        &mut sc.acc,
-                                    );
-                                    ge.emit_contig::<SILU, HAS_RES, OUT_U8, $v, false>(
-                                        std::ptr::null(),
-                                        &mut sc,
-                                        col,
-                                        cols,
-                                    );
-                                }
-                            }};
-                        }
-                        dispatch_vecs!(cols, tail);
-                    }
+                macro_rules! run_single_tile {
+                    ($v:literal, $g:expr, $bptr:expr, $col:expr, $cols:expr) => {{
+                        let ge = GroupEpi::single::<HAS_RES, OUT_U8>(t, $g);
+                        k_loop_packed::<$v>(ks, t.a.as_ptr().add($g * ks * MR), $bptr, &mut sc.acc);
+                        ge.emit_contig::<SILU, HAS_RES, OUT_U8, $v, false>(
+                            std::ptr::null(),
+                            &mut sc,
+                            $col,
+                            $cols,
+                        );
+                    }};
                 }
+                // SAFETY: caller validated all buffer bounds, disjoint task ranges, and `should_pack_1x1(t)`.
+                unsafe { drive_packed!(tc, ks, hw, parts.iter().copied(), run_single_tile) };
             }
 
             #[target_feature(enable = $feat)]
@@ -319,85 +310,39 @@ macro_rules! define_packed_1x1_isa {
             ) {
                 let tc = &t.c;
                 let total_ks: usize = t.parts.iter().map(|p| p.ks).sum();
-                let cb_pack = (PACK_WORDS / (total_ks * NR)).clamp(1, 16);
-                let mut packed = PackedB::uninit();
-                let mut sc = Scratch256::new();
-                let mut tile_f32 = AlignedTileF32([[0.0; NR]; MR]);
-                let full_end = (tc.r_n / NR).min(tc.cb_end);
-                let mut c0 = tc.cb_start;
+                let (mut sc, mut tile_f32) = (Scratch256::new(), AlignedTileF32([[0.0; NR]; MR]));
+                macro_rules! run_multi_tile {
+                    ($v:literal, $g:expr, $bptr:expr, $col:expr, $cols:expr) => {{
+                        let (ge, bptr, mut p_off) =
+                            (GroupEpi::multi::<HAS_RES, OUT_U8>(tc, $g), $bptr, 0usize);
+                        for (pi, part) in t.parts.iter().enumerate() {
+                            k_loop_packed::<$v>(
+                                part.ks,
+                                part.a.as_ptr().add($g * part.ks * MR),
+                                bptr.add(p_off * NR),
+                                &mut sc.acc,
+                            );
+                            p_off += part.ks;
+                            accum_part_f32_256::<$v>(&sc.acc, part, $g, pi, &mut tile_f32);
+                        }
+                        ge.emit_contig::<SILU, HAS_RES, OUT_U8, $v, true>(
+                            tile_f32.0.as_ptr() as *const f32,
+                            &mut sc,
+                            $col,
+                            $cols,
+                        );
+                    }};
+                }
                 // SAFETY: caller validated all buffer bounds, disjoint task ranges, and `should_pack_1x1_multi(t)`.
                 unsafe {
-                    while c0 < full_end {
-                        let c1 = (c0 + cb_pack).min(full_end);
-                        let count = c1 - c0;
-                        pack_chunks_24(
-                            t.parts.iter().map(|p| (p.b_base, p.ks)),
-                            total_ks,
-                            t.pointwise_hw,
-                            c0 * NR,
-                            count,
-                            packed.as_mut_ptr(),
-                        );
-                        for g in tc.ob_start..tc.ob_end {
-                            let ge = GroupEpi::multi::<HAS_RES, OUT_U8>(tc, g);
-                            for i in 0..count {
-                                let (chunk_b, mut p_off) = (packed.as_ptr().add(i * total_ks * NR), 0usize);
-                                for (pi, part) in t.parts.iter().enumerate() {
-                                    k_loop_packed::<3>(
-                                        part.ks,
-                                        part.a.as_ptr().add(g * part.ks * MR),
-                                        chunk_b.add(p_off * NR),
-                                        &mut sc.acc,
-                                    );
-                                    p_off += part.ks;
-                                    accum_part_f32_256::<3>(&sc.acc, part, g, pi, &mut tile_f32);
-                                }
-                                ge.emit_contig::<SILU, HAS_RES, OUT_U8, 3, true>(
-                                    tile_f32.0.as_ptr() as *const f32,
-                                    &mut sc,
-                                    (c0 + i) * NR,
-                                    NR,
-                                );
-                            }
-                        }
-                        c0 = c1;
-                    }
-                    for chunk in full_end.max(tc.cb_start)..tc.cb_end {
-                        let col = chunk * NR;
-                        let cols = NR.min(tc.r_n - col);
-                        macro_rules! multi_tail {
-                            ($v:literal) => {{
-                                pack_tail_vecs::<$v>(
-                                    t.parts.iter().map(|p| (p.b_base, p.ks)),
-                                    t.pointwise_hw,
-                                    col,
-                                    packed.as_mut_ptr(),
-                                );
-                                for g in tc.ob_start..tc.ob_end {
-                                    let ge = GroupEpi::multi::<HAS_RES, OUT_U8>(tc, g);
-                                    let mut p_off = 0usize;
-                                    for (pi, part) in t.parts.iter().enumerate() {
-                                        k_loop_packed::<$v>(
-                                            part.ks,
-                                            part.a.as_ptr().add(g * part.ks * MR),
-                                            packed.as_ptr().add(p_off * NR),
-                                            &mut sc.acc,
-                                        );
-                                        p_off += part.ks;
-                                        accum_part_f32_256::<$v>(&sc.acc, part, g, pi, &mut tile_f32);
-                                    }
-                                    ge.emit_contig::<SILU, HAS_RES, OUT_U8, $v, true>(
-                                        tile_f32.0.as_ptr() as *const f32,
-                                        &mut sc,
-                                        col,
-                                        cols,
-                                    );
-                                }
-                            }};
-                        }
-                        dispatch_vecs!(cols, multi_tail);
-                    }
-                }
+                    drive_packed!(
+                        tc,
+                        total_ks,
+                        t.pointwise_hw,
+                        t.parts.iter().map(|p| (p.b_base, p.ks)),
+                        run_multi_tile
+                    )
+                };
             }
         }
     };

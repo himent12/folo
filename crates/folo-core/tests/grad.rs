@@ -4,7 +4,7 @@ use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check, grad_check_with};
 use folo_core::{
     AllDims, Conv2dParams, DType, Error, Pool2dParams, Result, Tensor, UnaryOp, autocast, autocast_dtype,
-    checkpoint, no_grad,
+    checkpoint,
 };
 
 fn randn(shape: &[usize], seed: u64) -> Tensor {
@@ -108,19 +108,17 @@ fn views_copies_and_dtype_roundtrip() -> Result<()> {
     gc(|v| Tensor::cat(&[&v[0], &v[1], &v[0]], 1), &[x.clone(), randn(&[2, 1, 4], 21)]);
     gc(|v| Tensor::stack(&[&v[0], &v[1]], 3), &[x, randn(&[2, 3, 4], 22)]);
 
-    let ps_in = randn(&[2, 12, 3, 4], 24);
-    check1(|t| t.pixel_shuffle(1), ps_in.clone());
-    check1(|t| t.pixel_shuffle(2), ps_in.clone());
-    check1(|t| t.transpose(2, 3)?.pixel_shuffle(2), ps_in.clone());
-    let pu_in = randn(&[2, 3, 6, 4], 25);
-    check1(|t| t.pixel_unshuffle(1), pu_in.clone());
-    check1(|t| t.pixel_unshuffle(2), pu_in.clone());
-    check1(|t| t.transpose(2, 3)?.pixel_unshuffle(2), pu_in.clone());
+    let (ps_in, pu_in) = (randn(&[2, 12, 3, 4], 24), randn(&[2, 3, 6, 4], 25));
+    check1_each!(ps_in; |t: &Tensor| t.pixel_shuffle(1), |t: &Tensor| t.pixel_shuffle(2), |t: &Tensor| t.transpose(2, 3)?.pixel_shuffle(2));
+    check1_each!(pu_in; |t: &Tensor| t.pixel_unshuffle(1), |t: &Tensor| t.pixel_unshuffle(2), |t: &Tensor| t.transpose(2, 3)?.pixel_unshuffle(2));
     assert_eq!(ps_in.pixel_shuffle(2)?.pixel_unshuffle(2)?.to_vec::<f32>()?, ps_in.to_vec::<f32>()?);
-    assert!(ps_in.pixel_shuffle(0).is_err() && ps_in.pixel_shuffle(3).is_err());
-    assert!(pu_in.pixel_unshuffle(0).is_err() && pu_in.pixel_unshuffle(3).is_err());
     assert!(
-        randn(&[2, 4, 4], 26).pixel_shuffle(2).is_err() && randn(&[2, 4, 4], 26).pixel_unshuffle(2).is_err()
+        ps_in.pixel_shuffle(0).is_err()
+            && ps_in.pixel_shuffle(3).is_err()
+            && pu_in.pixel_unshuffle(0).is_err()
+            && pu_in.pixel_unshuffle(3).is_err()
+            && randn(&[2, 4, 4], 26).pixel_shuffle(2).is_err()
+            && randn(&[2, 4, 4], 26).pixel_unshuffle(2).is_err()
     );
 
     // Pass-through gradient across F16 roundtrip.
@@ -163,12 +161,12 @@ fn reductions_softmax_and_norms() {
     check1_each!(gx; |t: &Tensor| t.max(2, false), |t: &Tensor| t.min([0, 1], true), Tensor::max_all);
 
     let (nx, nw, nb, eps) = (randn(&[3, 4, 9], 42), randn(&[9], 43), randn(&[9], 44), 1e-4);
+    let (x1, w1, b1) = (randn(&[11], 45), randn(&[11], 46), randn(&[11], 47));
     gc(|v| v[0].layer_norm(Some(&v[1]), Some(&v[2]), eps), &[nx.clone(), nw.clone(), nb.clone()]);
     gc(|v| v[0].layer_norm(Some(&v[1]), None, eps), &[nx.clone(), nw.clone()]);
     gc(|v| v[0].layer_norm(None, Some(&v[1]), eps), &[nx.clone(), nb.clone()]);
     check1(|t| t.layer_norm(None, None, eps), nx.clone());
     gc(|v| v[0].transpose(0, 1)?.layer_norm(Some(&v[1]), Some(&v[2]), eps), &[nx.clone(), nw.clone(), nb]);
-    let (x1, w1, b1) = (randn(&[11], 45), randn(&[11], 46), randn(&[11], 47));
     gc(|v| v[0].layer_norm(Some(&v[1]), Some(&v[2]), eps), &[x1.clone(), w1.clone(), b1]);
     gc(|v| v[0].rms_norm(Some(&v[1]), eps), &[nx.clone(), nw.clone()]);
     check1(|t| t.rms_norm(None, eps), nx.clone());
@@ -180,107 +178,80 @@ fn reductions_softmax_and_norms() {
     gc(|v| v[0].group_norm(1, Some(&v[1]), None, eps), &[gx4.clone(), gw4.clone()]);
     gc(|v| v[0].group_norm(6, None, Some(&v[1]), eps), &[gx4.clone(), gb4.clone()]);
     check1(|t| t.group_norm(2, None, None, eps), gx4.clone());
-    gc(
-        |v| v[0].transpose(2, 3)?.group_norm(3, Some(&v[1]), Some(&v[2]), eps),
-        &[gx4.clone(), gw4.clone(), gb4],
-    );
-    assert!(gx4.group_norm(0, None, None, eps).is_err() && gx4.group_norm(4, None, None, eps).is_err());
+    gc(|v| v[0].transpose(2, 3)?.group_norm(3, Some(&v[1]), Some(&v[2]), eps), &[gx4.clone(), gw4, gb4]);
     assert!(
-        gx4.group_norm(3, None, None, -1e-5).is_err() && gx4.group_norm(3, None, None, f32::NAN).is_err()
+        gx4.group_norm(0, None, None, eps).is_err()
+            && gx4.group_norm(4, None, None, eps).is_err()
+            && gx4.group_norm(3, None, None, -1e-5).is_err()
+            && gx4.group_norm(3, None, None, f32::NAN).is_err()
+            && randn(&[2, 6, 4], 51).group_norm(3, None, None, eps).is_err()
+            && gx4.group_norm(3, Some(&randn(&[4], 52)), None, eps).is_err()
     );
-    assert!(randn(&[2, 6, 4], 51).group_norm(3, None, None, eps).is_err());
-    assert!(gx4.group_norm(3, Some(&randn(&[4], 52)), None, eps).is_err());
 }
 
 #[test]
 fn checkpoint_grads_and_semantics() -> Result<()> {
     let (x, w1, b1, w2) = (randn(&[2, 4], 110), randn(&[4, 4], 111), randn(&[4], 112), randn(&[4, 3], 113));
 
-    // 1. Single checkpoint grad_check (inputs + params).
     gc(
         |v| {
             let (w1, b1) = (v[1].clone(), v[2].clone());
-            let (w1_c, b1_c) = (w1.clone(), b1.clone());
-            checkpoint(&[&v[0]], &[w1, b1], move |xs| xs[0].matmul(&w1_c)?.add(&b1_c)?.gelu())
+            checkpoint(&[&v[0]], &[w1.clone(), b1.clone()], move |xs| xs[0].matmul(&w1)?.add(&b1)?.gelu())
         },
         &[x.clone(), w1.clone(), b1.clone()],
     );
-
-    // 2. Nested checkpoints (2 levels) grad_check + shared parameter across checkpoints.
     gc(
         |v| {
             let (w1, b1, w2) = (v[1].clone(), v[2].clone(), v[3].clone());
-            let (w1_a, b1_a, w2_a) = (w1.clone(), b1.clone(), w2.clone());
+            let (w1a, b1a, w2a) = (w1.clone(), b1.clone(), w2.clone());
             let h = checkpoint(&[&v[0]], &[w1.clone(), b1.clone(), w2.clone()], move |xs| {
-                let (w1_i, b1_i) = (w1_a.clone(), b1_a.clone());
-                let (w1_ic, b1_ic) = (w1_i.clone(), b1_i.clone());
-                let mid = checkpoint(&[&xs[0]], &[w1_i, b1_i], move |ys| {
-                    ys[0].matmul(&w1_ic)?.add(&b1_ic)?.gelu()
+                let (w1i, b1i) = (w1a.clone(), b1a.clone());
+                let mid = checkpoint(&[&xs[0]], &[w1i.clone(), b1i.clone()], move |ys| {
+                    ys[0].matmul(&w1i)?.add(&b1i)?.gelu()
                 })?;
-                mid.matmul(&w2_a)
+                mid.matmul(&w2a)
             })?;
-            let skip = v[0].matmul(&w1)?.matmul(&w2)?;
-            h.add(&skip)
+            h.add(&v[0].matmul(&w1)?.matmul(&w2)?)
         },
         &[x.clone(), w1.clone(), b1.clone(), w2.clone()],
     );
 
-    // 3. Unlisted requires_grad leaf returns Error::Autograd rather than silently dropping grad.
-    let xl = x.clone().requires_grad_();
-    let secret = w1.clone().requires_grad_();
-    let secret_c = secret.clone();
-    let y = checkpoint(&[&xl], &[], move |xs| xs[0].matmul(&secret_c))?;
+    let (xl, secret) = (x.clone().requires_grad_(), w1.clone().requires_grad_());
+    let y = checkpoint(&[&xl], &[], move |xs| xs[0].matmul(&secret))?;
     assert!(matches!(y.sum_all()?.backward(), Err(Error::Autograd(_))));
-
-    // 4. Non-leaf passed in `params` returns Error::Autograd.
     let non_leaf = w1.clone().requires_grad_().mul_scalar(2.0)?;
     assert!(matches!(checkpoint(&[&xl], &[non_leaf], |xs| Ok(xs[0].clone())), Err(Error::Autograd(_))));
 
-    // 5. In-place modification of input or param is caught by version checks.
-    let xi = x.clone().requires_grad_();
-    let wi = w1.clone().requires_grad_();
-    let wi_c = wi.clone();
-    let yi = checkpoint(&[&xi], std::slice::from_ref(&wi), move |xs| xs[0].matmul(&wi_c))?;
+    // In-place mutation of either a trainable or frozen `params` tensor is caught by version checks.
+    for (param, op) in
+        [(w1.clone().requires_grad_(), true), (Tensor::from_vec(vec![2.0f32; 8], [2, 4])?, false)]
     {
-        let _g = no_grad();
-        wi.fill_assign(1.0)?;
+        let (xi, pc) = (x.clone().requires_grad_(), param.clone());
+        let y = checkpoint(&[&xi], std::slice::from_ref(&param), move |xs| {
+            if op { xs[0].matmul(&pc) } else { xs[0].mul(&pc) }
+        })?;
+        folo_core::with_no_grad(|| param.fill_assign(3.0))?;
+        assert!(matches!(y.sum_all()?.backward(), Err(Error::ModifiedInPlace { op: "checkpoint", .. })));
     }
-    assert!(matches!(yi.sum_all()?.backward(), Err(Error::ModifiedInPlace { op: "checkpoint", .. })));
 
-    // 5b. In-place mutation of a frozen (requires_grad == false) tensor passed in `params` is also caught.
-    let xf = x.clone().requires_grad_();
-    let scale = Tensor::from_vec(vec![2.0f32; 8], [2, 4])?;
-    let scale_c = scale.clone();
-    let yf = checkpoint(&[&xf], std::slice::from_ref(&scale), move |xs| xs[0].mul(&scale_c))?;
-    {
-        let _g = no_grad();
-        scale.fill_assign(3.0)?;
-    }
-    assert!(matches!(yf.sum_all()?.backward(), Err(Error::ModifiedInPlace { op: "checkpoint", .. })));
-
-    // 6. Autocast dtype is preserved during backward recomputation even after guard is dropped.
+    // Autocast dtype is preserved during backward recomputation even after guard is dropped.
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let seen_c = seen.clone();
-    let xa = x.clone().requires_grad_();
-    let wa = w1.clone().requires_grad_();
-    let wa_c = wa.clone();
+    let (seen_c, xa, wa) = (seen.clone(), x.clone().requires_grad_(), w1.clone().requires_grad_());
+    let wac = wa.clone();
     let ya = {
         let _ac = autocast();
         checkpoint(&[&xa], std::slice::from_ref(&wa), move |xs| {
             seen_c.lock().unwrap().push(autocast_dtype());
-            xs[0].matmul(&wa_c)?.gelu()
+            xs[0].matmul(&wac)?.gelu()
         })?
     };
     assert_eq!(autocast_dtype(), None);
     let _ga = ya.sum_all()?.backward()?;
     assert_eq!(*seen.lock().unwrap(), vec![Some(DType::F16), Some(DType::F16)]);
-
-    // 7. no_grad runs f directly and produces a non-tracking tensor.
-    let y_ng = {
-        let _g = no_grad();
-        let wa_c = wa.clone();
-        checkpoint(&[&xa], std::slice::from_ref(&wa), move |xs| xs[0].matmul(&wa_c))?
-    };
+    let y_ng = folo_core::with_no_grad(|| {
+        let wac = wa.clone();
+        checkpoint(&[&xa], std::slice::from_ref(&wa), move |xs| xs[0].matmul(&wac))
+    })?;
     assert!(!y_ng.requires_grad());
     Ok(())
 }

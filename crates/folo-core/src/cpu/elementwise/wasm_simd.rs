@@ -103,30 +103,47 @@ define_log_tanh!(
 // Shared 2x4-unrolled + 4-wide chunk loops (returning remaining tails)
 // ---------------------------------------------------------------------------
 
+macro_rules! wasm_step8_4 {
+    ($n:expr, $dp:expr, |$off:ident| $vexpr:expr) => {{
+        let (n, dp, mut i) = ($n, $dp, 0usize);
+        // SAFETY: caller asserted every input/output slice has length `>= n`; `off + 4 <= n`.
+        unsafe {
+            while i + 8 <= n {
+                let r0 = {
+                    let $off = i;
+                    $vexpr
+                };
+                let r1 = {
+                    let $off = i + 4;
+                    $vexpr
+                };
+                v128_store(dp.add(i) as *mut v128, r0);
+                v128_store(dp.add(i + 4) as *mut v128, r1);
+                i += 8;
+            }
+            if i + 4 <= n {
+                let r0 = {
+                    let $off = i;
+                    $vexpr
+                };
+                v128_store(dp.add(i) as *mut v128, r0);
+                i += 4;
+            }
+        }
+        i
+    }};
+}
+
 #[inline]
 fn run_1_chunks<'a, 'b>(
     x: &'a [f32],
     out: &'b mut [f32],
     op: impl Fn(v128) -> v128,
 ) -> (&'a [f32], &'b mut [f32]) {
-    debug_assert_eq!(x.len(), out.len());
-    let ((xp, xr), (op8, or)) = (x.as_chunks::<8>(), out.as_chunks_mut::<8>());
-    for (xc, oc) in xp.iter().zip(op8) {
-        // SAFETY: 8-float chunks; Wasm `v128_load`/`v128_store` allow unaligned access.
-        unsafe {
-            let (sp, dp) = (xc.as_ptr(), oc.as_mut_ptr());
-            let v0 = op(v128_load(sp as *const v128));
-            let v1 = op(v128_load(sp.add(4) as *const v128));
-            v128_store(dp as *mut v128, v0);
-            v128_store(dp.add(4) as *mut v128, v1);
-        }
-    }
-    let ((x4, xt), (o4, ot)) = (xr.as_chunks::<4>(), or.as_chunks_mut::<4>());
-    for (xc, oc) in x4.iter().zip(o4) {
-        // SAFETY: 4-float chunks.
-        unsafe { v128_store(oc.as_mut_ptr() as *mut v128, op(v128_load(xc.as_ptr() as *const v128))) };
-    }
-    (xt, ot)
+    assert_eq!(x.len(), out.len());
+    let i =
+        wasm_step8_4!(out.len(), out.as_mut_ptr(), |off| op(v128_load(x.as_ptr().add(off) as *const v128)));
+    (&x[i..], &mut out[i..])
 }
 
 #[inline]
@@ -136,63 +153,50 @@ fn run_2_chunks<'a, 'b, 'c>(
     out: &'c mut [f32],
     op: impl Fn(v128, v128) -> v128,
 ) -> (&'a [f32], &'b [f32], &'c mut [f32]) {
-    debug_assert_eq!(a.len(), b.len());
-    debug_assert_eq!(a.len(), out.len());
-    let ((ap, ar), (bp, br), (op8, or)) = (a.as_chunks::<8>(), b.as_chunks::<8>(), out.as_chunks_mut::<8>());
-    for ((ac, bc), oc) in ap.iter().zip(bp).zip(op8) {
-        // SAFETY: 8-float chunks.
-        unsafe {
-            let (ap, bp, dp) = (ac.as_ptr(), bc.as_ptr(), oc.as_mut_ptr());
-            let v0 = op(v128_load(ap as *const v128), v128_load(bp as *const v128));
-            let v1 = op(v128_load(ap.add(4) as *const v128), v128_load(bp.add(4) as *const v128));
-            v128_store(dp as *mut v128, v0);
-            v128_store(dp.add(4) as *mut v128, v1);
-        }
-    }
-    let ((a4, at), (b4, bt), (o4, ot)) = (ar.as_chunks::<4>(), br.as_chunks::<4>(), or.as_chunks_mut::<4>());
-    for ((ac, bc), oc) in a4.iter().zip(b4).zip(o4) {
-        // SAFETY: 4-float chunks.
-        unsafe {
-            v128_store(
-                oc.as_mut_ptr() as *mut v128,
-                op(v128_load(ac.as_ptr() as *const v128), v128_load(bc.as_ptr() as *const v128)),
-            );
-        }
-    }
-    (at, bt, ot)
+    assert!(a.len() == b.len() && a.len() == out.len());
+    let (ap, bp) = (a.as_ptr(), b.as_ptr());
+    let i = wasm_step8_4!(out.len(), out.as_mut_ptr(), |off| {
+        op(v128_load(ap.add(off) as *const v128), v128_load(bp.add(off) as *const v128))
+    });
+    (&a[i..], &b[i..], &mut out[i..])
 }
 
 #[inline]
 pub(super) fn run_inplace_chunks(v: &mut [f32], op: impl Fn(v128) -> v128) -> &mut [f32] {
-    let (pairs, rem) = v.as_chunks_mut::<8>();
-    for c in pairs {
-        // SAFETY: 8-float chunks.
-        unsafe {
-            let p = c.as_mut_ptr();
-            let v0 = op(v128_load(p as *const v128));
-            let v1 = op(v128_load(p.add(4) as *const v128));
-            v128_store(p as *mut v128, v0);
-            v128_store(p.add(4) as *mut v128, v1);
-        }
+    let dp = v.as_mut_ptr();
+    let i = wasm_step8_4!(v.len(), dp, |off| op(v128_load(dp.add(off) as *const v128)));
+    &mut v[i..]
+}
+
+#[inline]
+pub(super) fn run_inplace_2_chunks<'a, 'b>(
+    dst: &'a mut [f32],
+    src: &'b [f32],
+    op: impl Fn(v128, v128) -> v128,
+) -> (&'a mut [f32], &'b [f32]) {
+    assert_eq!(dst.len(), src.len());
+    let (dp, sp) = (dst.as_mut_ptr(), src.as_ptr());
+    let i = wasm_step8_4!(dst.len(), dp, |off| {
+        op(v128_load(dp.add(off) as *const v128), v128_load(sp.add(off) as *const v128))
+    });
+    (&mut dst[i..], &src[i..])
+}
+
+#[inline]
+fn pad_tail_1(src: &[f32], dst: &mut [f32], op: impl Fn(v128) -> v128) {
+    if !src.is_empty() {
+        let (mut pad, n) = ([0f32; 4], src.len());
+        pad[..n].copy_from_slice(src);
+        // SAFETY: 4-float stack pad.
+        unsafe { v128_store(pad.as_mut_ptr() as *mut v128, op(v128_load(pad.as_ptr() as *const v128))) };
+        dst.copy_from_slice(&pad[..n]);
     }
-    let (chunks, tail) = rem.as_chunks_mut::<4>();
-    for c in chunks {
-        // SAFETY: 4-float chunks.
-        unsafe { v128_store(c.as_mut_ptr() as *mut v128, op(v128_load(c.as_ptr() as *const v128))) };
-    }
-    tail
 }
 
 #[inline]
 fn run_unary_slice(x: &[f32], out: &mut [f32], op: impl Fn(v128) -> v128) {
     let (xt, ot) = run_1_chunks(x, out, &op);
-    if !xt.is_empty() {
-        let mut pad = [0f32; 4];
-        pad[..xt.len()].copy_from_slice(xt);
-        // SAFETY: 4-float stack pad.
-        unsafe { v128_store(pad.as_mut_ptr() as *mut v128, op(v128_load(pad.as_ptr() as *const v128))) };
-        ot.copy_from_slice(&pad[..xt.len()]);
-    }
+    pad_tail_1(xt, ot, op);
 }
 
 #[inline]
@@ -216,18 +220,13 @@ fn run_bwd_slice(x: &[f32], g: &[f32], out: &mut [f32], op: impl Fn(v128, v128) 
 #[inline]
 fn run_bias_inplace(v: &mut [f32], bias: f32, op: impl Fn(v128) -> v128) {
     let b = f32x4_splat(bias);
-    let tail = run_inplace_chunks(v, |x| op(f32x4_add(x, b)));
+    let f = |x| op(f32x4_add(x, b));
+    let tail = run_inplace_chunks(v, f);
     if !tail.is_empty() {
-        let mut pad = [0f32; 4];
-        pad[..tail.len()].copy_from_slice(tail);
+        let (mut pad, n) = ([0f32; 4], tail.len());
+        pad[..n].copy_from_slice(tail);
         // SAFETY: 4-float stack pad.
-        unsafe {
-            v128_store(
-                pad.as_mut_ptr() as *mut v128,
-                op(f32x4_add(v128_load(pad.as_ptr() as *const v128), b)),
-            )
-        };
-        let n = tail.len();
+        unsafe { v128_store(pad.as_mut_ptr() as *mut v128, f(v128_load(pad.as_ptr() as *const v128))) };
         tail.copy_from_slice(&pad[..n]);
     }
 }

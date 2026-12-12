@@ -24,11 +24,9 @@ pub(super) fn im2col_segment(
         return;
     }
     let row = &plane[iy as usize * g.w..(iy as usize + 1) * g.w];
-    let wi = g.w as isize;
     let ix0 = ox0 as isize * sw + dx;
-    let lo = if ix0 >= 0 { 0 } else { ((-ix0) + sw - 1) / sw } as usize;
-    let hi = if ix0 >= wi { 0 } else { (((wi - ix0) + sw - 1) / sw) as usize };
-    let (lo, hi) = (lo.min(len), hi.min(len).max(lo.min(len)));
+    let r = super::valid_cols(len, sw, ix0, g.w as isize);
+    let (lo, hi) = (r.start, r.end);
     (0..lo).for_each(|t| dst[t * stride] = 0.0);
     if stride == 1 && sw == 1 && hi > lo {
         let s = (ix0 + lo as isize) as usize;

@@ -40,39 +40,49 @@ fn epi<'a>(bias: Option<&'a [f32]>, act: Option<UnaryOp>) -> Option<BiasAct<'a>>
     Some(BiasAct { bias, act })
 }
 
-/// Independent `f64` forward conv reference: `(sum, Σ|terms|)` per output element.
-fn reference(x: &[f32], wt: &[f32], g: &ConvGeom) -> Vec<(f64, f64)> {
+/// Walk every in-bounds `(out_idx, x_idx, w_idx)` tap of a 2-D convolution.
+fn for_conv_taps(g: &ConvGeom, mut f: impl FnMut(usize, usize, usize)) {
     let (cg, og) = (g.cg(), g.og());
-    let mut out = Vec::with_capacity(g.n * g.o * g.ohw());
     for img in 0..g.n {
         for oc in 0..g.o {
             let grp = oc / og;
             for oy in 0..g.oh {
                 for ox in 0..g.ow {
-                    let (mut s, mut a) = (0f64, 0f64);
+                    let oi = ((img * g.o + oc) * g.oh + oy) * g.ow + ox;
                     for ci in 0..cg {
                         let ic = grp * cg + ci;
                         for ky in 0..g.kh {
+                            let iy = (oy * g.p.stride[0] + ky * g.p.dilation[0]) as isize
+                                - g.p.padding[0] as isize;
+                            if !(0..g.h as isize).contains(&iy) {
+                                continue;
+                            }
                             for kx in 0..g.kw {
-                                let iy = (oy * g.p.stride[0] + ky * g.p.dilation[0]) as isize
-                                    - g.p.padding[0] as isize;
                                 let ix = (ox * g.p.stride[1] + kx * g.p.dilation[1]) as isize
                                     - g.p.padding[1] as isize;
-                                if !(0..g.h as isize).contains(&iy) || !(0..g.w as isize).contains(&ix) {
-                                    continue;
+                                if (0..g.w as isize).contains(&ix) {
+                                    f(
+                                        oi,
+                                        ((img * g.c + ic) * g.h + iy as usize) * g.w + ix as usize,
+                                        ((oc * cg + ci) * g.kh + ky) * g.kw + kx,
+                                    );
                                 }
-                                let xv = x[((img * g.c + ic) * g.h + iy as usize) * g.w + ix as usize] as f64;
-                                let wv = wt[((oc * cg + ci) * g.kh + ky) * g.kw + kx] as f64;
-                                s += xv * wv;
-                                a += (xv * wv).abs();
                             }
                         }
                     }
-                    out.push((s, a));
                 }
             }
         }
     }
+}
+
+/// Independent `f64` forward conv reference: `(sum, Σ|terms|)` per output element.
+fn reference(x: &[f32], wt: &[f32], g: &ConvGeom) -> Vec<(f64, f64)> {
+    let mut out = vec![(0f64, 0f64); g.n * g.o * g.ohw()];
+    for_conv_taps(g, |oi, xi, wi| {
+        let prod = x[xi] as f64 * wt[wi] as f64;
+        out[oi] = (out[oi].0 + prod, out[oi].1 + prod.abs());
+    });
     out
 }
 
@@ -437,6 +447,32 @@ fn check_winograd_simd_parity(
     }
 }
 
+fn wino2_pair(
+    inp: ConvInput<'_>,
+    w: &[f32],
+    g: &ConvGeom,
+    ep: Option<ChannelEpilogue<'_>>,
+    got: &mut [f32],
+    want: &mut [f32],
+) {
+    let u = transform_weights(w, g.o, g.c);
+    winograd_forward(inp, &u, got, g, ep);
+    super::winograd::winograd_forward_scalar(inp, &u, want, g, ep);
+}
+
+fn wino4_pair(
+    inp: ConvInput<'_>,
+    w: &[f32],
+    g: &ConvGeom,
+    ep: Option<ChannelEpilogue<'_>>,
+    got: &mut [f32],
+    want: &mut [f32],
+) {
+    let u = transform_weights4(w, g.o, g.c);
+    winograd4_forward(inp, w, &u, got, g, ep);
+    super::winograd4::winograd4_forward_scalar(inp, w, &u, want, g, ep);
+}
+
 #[test]
 fn winograd4_avx2_matches_scalar_bit_for_bit() {
     use UnaryOp::*;
@@ -471,11 +507,7 @@ fn winograd4_avx2_matches_scalar_bit_for_bit() {
                 epi(Some(b), Some(Sigmoid)),
             ]
         },
-        |input, wt, g, ep, got, want| {
-            let u = transform_weights4(wt, g.o, g.c);
-            winograd4_forward(input, wt, &u, got, g, ep);
-            super::winograd4::winograd4_forward_scalar(input, wt, &u, want, g, ep);
-        },
+        wino4_pair,
     );
 }
 
@@ -507,11 +539,7 @@ fn winograd2_avx2_matches_scalar_bitwise_across_epilogues() {
                 epi(Some(b), Some(Sigmoid)),
             ]
         },
-        |input, wt, g, ep, got, want| {
-            let u = transform_weights(wt, g.o, g.c);
-            winograd_forward(input, &u, got, g, ep);
-            super::winograd::winograd_forward_scalar(input, &u, want, g, ep);
-        },
+        wino2_pair,
     );
 }
 
@@ -536,44 +564,12 @@ fn depthwise_backward_and_col2im_match_naive() {
         conv2d_backward_input(&gy, &wt, &mut gx, &g);
         conv2d_backward_weight(&x, &gy, &mut gw, &g);
 
-        let ((cg, og), [sh, sw], [ph, pw], [dh, dw]) = (
-            (g.cg(), g.og()),
-            p.stride.map(|v| v as isize),
-            p.padding.map(|v| v as isize),
-            p.dilation.map(|v| v as isize),
-        );
         let (mut ref_gx, mut ref_gw) = (vec![0f64; x.len()], vec![0f64; wt.len()]);
-        for img in 0..n {
-            for grp in 0..p.groups {
-                for oi in 0..og {
-                    let oc = grp * og + oi;
-                    for ci_l in 0..cg {
-                        let ic = grp * cg + ci_l;
-                        for oy in 0..g.oh {
-                            for ox in 0..g.ow {
-                                let gval = gy[((img * o + oc) * g.oh + oy) * g.ow + ox] as f64;
-                                for ky in 0..k[0] {
-                                    let iy = oy as isize * sh - ph + ky as isize * dh;
-                                    if !(0..hw[0] as isize).contains(&iy) {
-                                        continue;
-                                    }
-                                    for kx in 0..k[1] {
-                                        let ix = ox as isize * sw - pw + kx as isize * dw;
-                                        if !(0..hw[1] as isize).contains(&ix) {
-                                            continue;
-                                        }
-                                        let xi = ((img * c + ic) * hw[0] + iy as usize) * hw[1] + ix as usize;
-                                        let wi = ((oc * cg + ci_l) * k[0] + ky) * k[1] + kx;
-                                        ref_gx[xi] += gval * wt[wi] as f64;
-                                        ref_gw[wi] += gval * x[xi] as f64;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        for_conv_taps(&g, |oi, xi, wi| {
+            let gval = gy[oi] as f64;
+            ref_gx[xi] += gval * wt[wi] as f64;
+            ref_gw[wi] += gval * x[xi] as f64;
+        });
         for (label, got_v, want_v) in [("gx", &gx, &ref_gx), ("gw", &gw, &ref_gw)] {
             for (i, (&got, &want)) in got_v.iter().zip(want_v).enumerate() {
                 assert!(
@@ -677,14 +673,6 @@ fn depthwise_simd_matches_scalar_parity() {
             }
         }
     };
-    check_nan_wino([4, 10], &[UnaryOp::Relu, UnaryOp::Hardswish], |inp, w, g, ep, got, want| {
-        let u = transform_weights(w, 2, 4);
-        winograd_forward(inp, &u, got, g, ep);
-        super::winograd::winograd_forward_scalar(inp, &u, want, g, ep);
-    });
-    check_nan_wino([4, 20], &[UnaryOp::Relu], |inp, w, g, ep, got, want| {
-        let u = transform_weights4(w, 2, 4);
-        winograd4_forward(inp, w, &u, got, g, ep);
-        super::winograd4::winograd4_forward_scalar(inp, w, &u, want, g, ep);
-    });
+    check_nan_wino([4, 10], &[UnaryOp::Relu, UnaryOp::Hardswish], wino2_pair);
+    check_nan_wino([4, 20], &[UnaryOp::Relu], wino4_pair);
 }

@@ -210,35 +210,29 @@ macro_rules! dw_simd_plan_body {
                 for oy in 0..$g.oh {
                     let iys = fill_k3s1_ring(oy, wpd, $g, $xp, $pad, &mut loaded);
                     let orow = &mut $op[oy * $g.ow..(oy + 1) * $g.ow];
+                    macro_rules! k3_row {
+                        ($p:expr, $k:expr, $acc:ident, $x0:expr, $nv:expr) => {
+                            let (w0, w1, w2) = (wv[$k * 3], wv[$k * 3 + 1], wv[$k * 3 + 2]);
+                            // SAFETY: `x0 + $lanes * nv + 2 <= owp + 2 <= wpd` asserted in `prepare_dw_pad`.
+                            unsafe {
+                                for (v, a) in $acc.iter_mut().enumerate().take($nv) {
+                                    let r = $p.add($x0 + $lanes * v);
+                                    *a = ($fmadd)(w0, ($load)(r), *a);
+                                    *a = ($fmadd)(w1, ($load)(r.add(1)), *a);
+                                    *a = ($fmadd)(w2, ($load)(r.add(2)), *a);
+                                }
+                            }
+                        };
+                    }
                     if let [Some(y0), Some(y1), Some(y2)] = iys {
-                        let p0 = $pad[(y0 % 3) * wpd..(y0 % 3 + 1) * wpd].as_ptr();
-                        let p1 = $pad[(y1 % 3) * wpd..(y1 % 3 + 1) * wpd].as_ptr();
-                        let p2 = $pad[(y2 % 3) * wpd..(y2 % 3 + 1) * wpd].as_ptr();
+                        let [p0, p1, p2] = [y0, y1, y2].map(|y| $pad[(y % 3) * wpd..].as_ptr());
                         let mut x0 = 0;
                         while x0 < owp {
                             let nv = ((owp - x0) / $lanes).min(4);
                             let mut acc: [$vty; 4] = ($init_acc)(orow, x0, nv, $acc_flag);
-                            // SAFETY: `x0 + $lanes * nv + 2 <= owp + 2 <= wpd` asserted in `prepare_dw_pad`.
-                            unsafe {
-                                for (v, a) in acc.iter_mut().enumerate().take(nv) {
-                                    let r0 = p0.add(x0 + $lanes * v);
-                                    *a = ($fmadd)(wv[0], ($load)(r0), *a);
-                                    *a = ($fmadd)(wv[1], ($load)(r0.add(1)), *a);
-                                    *a = ($fmadd)(wv[2], ($load)(r0.add(2)), *a);
-                                }
-                                for (v, a) in acc.iter_mut().enumerate().take(nv) {
-                                    let r1 = p1.add(x0 + $lanes * v);
-                                    *a = ($fmadd)(wv[3], ($load)(r1), *a);
-                                    *a = ($fmadd)(wv[4], ($load)(r1.add(1)), *a);
-                                    *a = ($fmadd)(wv[5], ($load)(r1.add(2)), *a);
-                                }
-                                for (v, a) in acc.iter_mut().enumerate().take(nv) {
-                                    let r2 = p2.add(x0 + $lanes * v);
-                                    *a = ($fmadd)(wv[6], ($load)(r2), *a);
-                                    *a = ($fmadd)(wv[7], ($load)(r2.add(1)), *a);
-                                    *a = ($fmadd)(wv[8], ($load)(r2.add(2)), *a);
-                                }
-                            }
+                            k3_row!(p0, 0, acc, x0, nv);
+                            k3_row!(p1, 1, acc, x0, nv);
+                            k3_row!(p2, 2, acc, x0, nv);
                             dw_simd_plan_body!(@store $lanes, orow, x0, nv, acc, reg, act, bv, $store, $apply_epi);
                             x0 += $lanes * nv;
                         }
@@ -249,17 +243,8 @@ macro_rules! dw_simd_plan_body {
                             let mut acc: [$vty; 4] = ($init_acc)(orow, x0, nv, $acc_flag);
                             for (ky, iy) in iys.into_iter().enumerate() {
                                 let Some(iy) = iy else { continue };
-                                let p = $pad[(iy % 3) * wpd..(iy % 3 + 1) * wpd].as_ptr();
-                                let (w0, w1, w2) = (wv[ky * 3], wv[ky * 3 + 1], wv[ky * 3 + 2]);
-                                // SAFETY: `x0 + $lanes * nv + 2 <= owp + 2 <= wpd` asserted in `prepare_dw_pad`.
-                                unsafe {
-                                    for (v, a) in acc.iter_mut().enumerate().take(nv) {
-                                        let r = p.add(x0 + $lanes * v);
-                                        *a = ($fmadd)(w0, ($load)(r), *a);
-                                        *a = ($fmadd)(w1, ($load)(r.add(1)), *a);
-                                        *a = ($fmadd)(w2, ($load)(r.add(2)), *a);
-                                    }
-                                }
+                                let p = $pad[(iy % 3) * wpd..].as_ptr();
+                                k3_row!(p, ky, acc, x0, nv);
                             }
                             dw_simd_plan_body!(@store $lanes, orow, x0, nv, acc, reg, act, bv, $store, $apply_epi);
                             x0 += $lanes * nv;

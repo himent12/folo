@@ -4,7 +4,7 @@
 
 use std::arch::x86_64::*;
 
-use super::simd::has_avx2;
+use super::simd::{avx2_step16_8, has_avx2};
 use super::where_cond::where3_with;
 use super::{map2_with, mask, max_num, min_num, where3};
 use crate::Layout;
@@ -120,60 +120,6 @@ unsafe fn load_u8_mask8(p: *const u8) -> __m256 {
     _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_cvtepu8_epi32(bytes), _mm256_setzero_si256()))
 }
 
-/// Run a 16+8-wide AVX2 blend over `c` (and optional slice `s`) into `out`, returning remaining tails.
-macro_rules! avx2_where_loop {
-    ($c:ident, $out:ident, $mask8:ident, |$m:ident| $expr:expr) => {{
-        let ((cp, cr), (op, or)) = ($c.as_chunks::<16>(), $out.as_chunks_mut::<16>());
-        for (cc, oc) in cp.iter().zip(op) {
-            // SAFETY: 16-element chunks.
-            unsafe {
-                let (cp, dp) = (cc.as_ptr(), oc.as_mut_ptr());
-                let $m = $mask8(cp);
-                let r0 = $expr;
-                let $m = $mask8(cp.add(8));
-                let r1 = $expr;
-                _mm256_storeu_ps(dp, r0);
-                _mm256_storeu_ps(dp.add(8), r1);
-            }
-        }
-        let ((c8, ct), (o8, ot)) = (cr.as_chunks::<8>(), or.as_chunks_mut::<8>());
-        for (cc, oc) in c8.iter().zip(o8) {
-            // SAFETY: 8-element chunks.
-            unsafe {
-                let $m = $mask8(cc.as_ptr());
-                _mm256_storeu_ps(oc.as_mut_ptr(), $expr);
-            }
-        }
-        (ct, ot)
-    }};
-    ($c:ident, $s:ident, $out:ident, $mask8:ident, |$m:ident, $vs:ident| $expr:expr) => {{
-        let ((cp, cr), (sp, sr), (op, or)) =
-            ($c.as_chunks::<16>(), $s.as_chunks::<16>(), $out.as_chunks_mut::<16>());
-        for ((cc, sc), oc) in cp.iter().zip(sp).zip(op) {
-            // SAFETY: 16-element chunks.
-            unsafe {
-                let (cp, sp, dp) = (cc.as_ptr(), sc.as_ptr(), oc.as_mut_ptr());
-                let ($m, $vs) = ($mask8(cp), _mm256_loadu_ps(sp));
-                let r0 = $expr;
-                let ($m, $vs) = ($mask8(cp.add(8)), _mm256_loadu_ps(sp.add(8)));
-                let r1 = $expr;
-                _mm256_storeu_ps(dp, r0);
-                _mm256_storeu_ps(dp.add(8), r1);
-            }
-        }
-        let ((c8, ct), (s8, st), (o8, ot)) =
-            (cr.as_chunks::<8>(), sr.as_chunks::<8>(), or.as_chunks_mut::<8>());
-        for ((cc, sc), oc) in c8.iter().zip(s8).zip(o8) {
-            // SAFETY: 8-element chunks.
-            unsafe {
-                let ($m, $vs) = ($mask8(cc.as_ptr()), _mm256_loadu_ps(sc.as_ptr()));
-                _mm256_storeu_ps(oc.as_mut_ptr(), $expr);
-            }
-        }
-        (ct, st, ot)
-    }};
-}
-
 macro_rules! define_where_avx2 {
     ($fn_name:ident, $c_ty:ty, $mask8:ident, $truthy:expr) => {
         pub(super) fn $fn_name(
@@ -189,74 +135,60 @@ macro_rules! define_where_avx2 {
             }
             #[target_feature(enable = "avx2")]
             unsafe fn k111(c: &[$c_ty], a: &[f32], b: &[f32], out: &mut [f32]) {
-                let ((cp, cr), (ap, ar), (bp, br), (op, or)) = (
-                    c.as_chunks::<16>(),
-                    a.as_chunks::<16>(),
-                    b.as_chunks::<16>(),
-                    out.as_chunks_mut::<16>(),
-                );
-                for (((cc, ac), bc), oc) in cp.iter().zip(ap).zip(bp).zip(op) {
-                    // SAFETY: 16-element chunks.
-                    unsafe {
-                        let (cp, ap, bp, dp) = (cc.as_ptr(), ac.as_ptr(), bc.as_ptr(), oc.as_mut_ptr());
-                        _mm256_storeu_ps(
-                            dp,
-                            _mm256_blendv_ps(_mm256_loadu_ps(bp), _mm256_loadu_ps(ap), $mask8(cp)),
-                        );
-                        _mm256_storeu_ps(
-                            dp.add(8),
-                            _mm256_blendv_ps(
-                                _mm256_loadu_ps(bp.add(8)),
-                                _mm256_loadu_ps(ap.add(8)),
-                                $mask8(cp.add(8)),
-                            ),
-                        );
-                    }
-                }
-                let ((c8, ct), (a8, at), (b8, bt), (o8, ot)) =
-                    (cr.as_chunks::<8>(), ar.as_chunks::<8>(), br.as_chunks::<8>(), or.as_chunks_mut::<8>());
-                for (((cc, ac), bc), oc) in c8.iter().zip(a8).zip(b8).zip(o8) {
-                    // SAFETY: 8-element chunks.
-                    unsafe {
-                        _mm256_storeu_ps(
-                            oc.as_mut_ptr(),
-                            _mm256_blendv_ps(
-                                _mm256_loadu_ps(bc.as_ptr()),
-                                _mm256_loadu_ps(ac.as_ptr()),
-                                $mask8(cc.as_ptr()),
-                            ),
-                        );
-                    }
-                }
-                ot.iter_mut()
-                    .zip(ct)
-                    .zip(at)
-                    .zip(bt)
+                assert!(c.len() == out.len() && a.len() == out.len() && b.len() == out.len());
+                let (cp, ap, bp) = (c.as_ptr(), a.as_ptr(), b.as_ptr());
+                let i = avx2_step16_8!(out.len(), out.as_mut_ptr(), |off| _mm256_blendv_ps(
+                    _mm256_loadu_ps(bp.add(off)),
+                    _mm256_loadu_ps(ap.add(off)),
+                    $mask8(cp.add(off)),
+                ));
+                out[i..]
+                    .iter_mut()
+                    .zip(&c[i..])
+                    .zip(&a[i..])
+                    .zip(&b[i..])
                     .for_each(|(((o, &cv), &av), &bv)| *o = if ($truthy)(cv) { av } else { bv });
             }
             #[target_feature(enable = "avx2")]
             unsafe fn k110(c: &[$c_ty], a: &[f32], b: f32, out: &mut [f32]) {
-                let bv = _mm256_set1_ps(b);
-                let (ct, at, ot) = avx2_where_loop!(c, a, out, $mask8, |m, av| _mm256_blendv_ps(bv, av, m));
-                ot.iter_mut()
-                    .zip(ct)
-                    .zip(at)
+                assert!(c.len() == out.len() && a.len() == out.len());
+                let (cp, ap, bv) = (c.as_ptr(), a.as_ptr(), _mm256_set1_ps(b));
+                let i = avx2_step16_8!(out.len(), out.as_mut_ptr(), |off| _mm256_blendv_ps(
+                    bv,
+                    _mm256_loadu_ps(ap.add(off)),
+                    $mask8(cp.add(off)),
+                ));
+                out[i..]
+                    .iter_mut()
+                    .zip(&c[i..])
+                    .zip(&a[i..])
                     .for_each(|((o, &cv), &av)| *o = if ($truthy)(cv) { av } else { b });
             }
             #[target_feature(enable = "avx2")]
             unsafe fn k101(c: &[$c_ty], a: f32, b: &[f32], out: &mut [f32]) {
-                let av = _mm256_set1_ps(a);
-                let (ct, bt, ot) = avx2_where_loop!(c, b, out, $mask8, |m, bv| _mm256_blendv_ps(bv, av, m));
-                ot.iter_mut()
-                    .zip(ct)
-                    .zip(bt)
+                assert!(c.len() == out.len() && b.len() == out.len());
+                let (cp, bp, av) = (c.as_ptr(), b.as_ptr(), _mm256_set1_ps(a));
+                let i = avx2_step16_8!(out.len(), out.as_mut_ptr(), |off| _mm256_blendv_ps(
+                    _mm256_loadu_ps(bp.add(off)),
+                    av,
+                    $mask8(cp.add(off)),
+                ));
+                out[i..]
+                    .iter_mut()
+                    .zip(&c[i..])
+                    .zip(&b[i..])
                     .for_each(|((o, &cv), &bv)| *o = if ($truthy)(cv) { a } else { bv });
             }
             #[target_feature(enable = "avx2")]
             unsafe fn k100(c: &[$c_ty], a: f32, b: f32, out: &mut [f32]) {
-                let (av, bv) = (_mm256_set1_ps(a), _mm256_set1_ps(b));
-                let (ct, ot) = avx2_where_loop!(c, out, $mask8, |m| _mm256_blendv_ps(bv, av, m));
-                ot.iter_mut().zip(ct).for_each(|(o, &cv)| *o = if ($truthy)(cv) { a } else { b });
+                assert_eq!(c.len(), out.len());
+                let (cp, av, bv) = (c.as_ptr(), _mm256_set1_ps(a), _mm256_set1_ps(b));
+                let i = avx2_step16_8!(out.len(), out.as_mut_ptr(), |off| _mm256_blendv_ps(
+                    bv,
+                    av,
+                    $mask8(cp.add(off)),
+                ));
+                out[i..].iter_mut().zip(&c[i..]).for_each(|(o, &cv)| *o = if ($truthy)(cv) { a } else { b });
             }
             // SAFETY: `has_avx2()` checked above; every slice has matching length.
             where3_with(

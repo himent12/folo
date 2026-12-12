@@ -2,34 +2,10 @@
 
 use std::arch::x86_64::*;
 
-use super::super::fused_3x3::BatchRowArgs;
+use super::super::fused_3x3::{BatchRowArgs, walk_3x3_taps};
 use super::super::fused_epi::{AlignedTile, GroupEpi, Scratch256, dispatch_epi8, store_tile_4x3};
 use super::super::kernel::MR;
 use super::{AlignedTile512, NR512, Scratch512, emit_contig_512, load_and_dp_512, sweep_zmm_cols};
-
-macro_rules! walk_3x3_taps {
-    ($is_s2:expr, $groups:expr, $a:expr, $slots:expr, $gstride:expr, $ev_w:expr, $col:expr, $on_tap:ident) => {{
-        let (mut p0, mut p1, mut p2) = ($slots[0].add($col), $slots[1].add($col), $slots[2].add($col));
-        let mut ap = $a;
-        for _ in 0..$groups {
-            for base in [p0, p1, p2] {
-                let taps = if $is_s2 {
-                    let od = base.add($ev_w);
-                    [od, base, od.add(1)]
-                } else {
-                    [base, base.add(1), base.add(2)]
-                };
-                for (k, tp) in taps.into_iter().enumerate() {
-                    $on_tap!(tp, ap.add(k * MR));
-                }
-                ap = ap.wrapping_add(3 * MR);
-            }
-            p0 = p0.wrapping_add($gstride);
-            p1 = p1.wrapping_add($gstride);
-            p2 = p2.wrapping_add($gstride);
-        }
-    }};
-}
 
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
 #[inline]

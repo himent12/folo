@@ -261,25 +261,26 @@ pub fn stem_u8(x_rgb0: &[u32], n: usize, h: usize, w: usize, stem: &QStem, out: 
     let run_band = |bi: usize| {
         let (r0, r1) = (bi * band, ((bi + 1) * band).min(total_rows));
         let (mut acc, mut qw, mut fv) = ([[0; NR]; MR], [0u32; NR], [[0f32; NR]; MR]);
+        let mut run_portable = |row_ptrs: &[*const u32], img: usize, oy: usize| {
+            run_stem_row_portable(
+                kern,
+                stem,
+                row_ptrs,
+                (img, oy, ow, ohw),
+                is_u8,
+                group_out,
+                (qptr, fptr),
+                (&mut acc, &mut qw, &mut fv),
+            );
+        };
         if fast_k3s2p1 {
-            const STACK_W: usize = 512;
-            let (mut ev_stack, mut od_stack) = ([[0u32; STACK_W]; 3], [[0u32; STACK_W + 1]; 3]);
-            let (mut ev_heap, mut od_heap);
-            let (evens, odds): ([&mut [u32]; 3], [&mut [u32]; 3]) = if strip_w <= STACK_W {
-                let ([e0, e1, e2], [o0, o1, o2]) = (&mut ev_stack, &mut od_stack);
-                (
-                    [&mut e0[..strip_w], &mut e1[..strip_w], &mut e2[..strip_w]],
-                    [&mut o0[..strip_w + 1], &mut o1[..strip_w + 1], &mut o2[..strip_w + 1]],
-                )
-            } else {
-                ev_heap = [vec![0u32; strip_w], vec![0u32; strip_w], vec![0u32; strip_w]];
-                od_heap = [vec![0u32; strip_w + 1], vec![0u32; strip_w + 1], vec![0u32; strip_w + 1]];
-                let ([e0, e1, e2], [o0, o1, o2]) = (&mut ev_heap, &mut od_heap);
-                (
-                    [e0.as_mut_slice(), e1.as_mut_slice(), e2.as_mut_slice()],
-                    [o0.as_mut_slice(), o1.as_mut_slice(), o2.as_mut_slice()],
-                )
-            };
+            let mut ev_buf: smallvec::SmallVec<[u32; 3 * 512]> = smallvec::smallvec![0u32; 3 * strip_w];
+            let mut od_buf: smallvec::SmallVec<[u32; 3 * 513]> = smallvec::smallvec![0u32; 3 * (strip_w + 1)];
+            let (e0, rest) = ev_buf.split_at_mut(strip_w);
+            let (e1, e2) = rest.split_at_mut(strip_w);
+            let (o0, rest) = od_buf.split_at_mut(strip_w + 1);
+            let (o1, o2) = rest.split_at_mut(strip_w + 1);
+            let (evens, odds) = ([e0, e1, e2], [o0, o1, o2]);
             let fill_slot = |ev: &mut [u32], od: &mut [u32], img: usize, iy: isize| {
                 od[0] = 0;
                 if iy < 0 || iy >= h as isize {
@@ -337,16 +338,7 @@ pub fn stem_u8(x_rgb0: &[u32], n: usize, h: usize, w: usize, stem: &QStem, out: 
                     unsafe { super::fused::run_stem_row(isa, &args) };
                     continue;
                 }
-                run_stem_row_portable(
-                    kern,
-                    stem,
-                    &row_ptrs,
-                    (img, oy, ow, ohw),
-                    is_u8,
-                    group_out,
-                    (qptr, fptr),
-                    (&mut acc, &mut qw, &mut fv),
-                );
+                run_portable(&row_ptrs, img, oy);
             }
             return;
         }
@@ -374,16 +366,7 @@ pub fn stem_u8(x_rgb0: &[u32], n: usize, h: usize, w: usize, stem: &QStem, out: 
                 // SAFETY: `t * strip_w` is inside `strips` and every strip has `strip_w >= chunks * NR` words.
                 *ptr = unsafe { base.add(t * strip_w) };
             }
-            run_stem_row_portable(
-                kern,
-                stem,
-                &row_ptrs,
-                (img, oy, ow, ohw),
-                is_u8,
-                group_out,
-                (qptr, fptr),
-                (&mut acc, &mut qw, &mut fv),
-            );
+            run_portable(&row_ptrs, img, oy);
         }
     };
     if bands <= 1 || threads <= 1 {

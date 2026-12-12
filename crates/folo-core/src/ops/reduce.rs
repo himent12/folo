@@ -84,15 +84,22 @@ impl Tensor {
         t.reshape(Shape::from(nd))
     }
 
+    fn sum_impl(&self, op: &'static str, dims: impl Dims, keepdim: bool, out_dtype: DType) -> Result<Tensor> {
+        let dims = dims.to_indices(self.rank(), op)?;
+        let kept = self.reduce_keepdim_as(ReduceOp::Sum, &dims, out_dtype, op)?;
+        let keep_shape = kept.shape().clone();
+        Ok(Self::finish_reduce(kept, &dims, keepdim)?.maybe_track_none(op, &[self], || {
+            let (in_shape, in_dt) = (self.shape().clone(), self.dtype());
+            move |g| {
+                let g_in = if g.dtype() == in_dt { g.clone() } else { g.to_dtype(in_dt)? };
+                Ok(grads![Some(g_in.reshape(&keep_shape)?.broadcast_to(&in_shape)?)])
+            }
+        }))
+    }
+
     /// Sum over `dims` (a dim, list of dims, or [`AllDims`]).
     pub fn sum(&self, dims: impl Dims, keepdim: bool) -> Result<Tensor> {
-        let dims = dims.to_indices(self.rank(), "sum")?;
-        let kept = self.reduce_keepdim(ReduceOp::Sum, &dims, "sum")?;
-        let keep_shape = kept.shape().clone();
-        Ok(Self::finish_reduce(kept, &dims, keepdim)?.maybe_track_none("sum", &[self], || {
-            let in_shape = self.shape().clone();
-            move |g| Ok(grads![Some(g.reshape(&keep_shape)?.broadcast_to(&in_shape)?)])
-        }))
+        self.sum_impl("sum", dims, keepdim, self.dtype())
     }
 
     /// Sum over `dims`, storing the result as `out_dtype` (`F32` or `F16` on `F16` backends).
@@ -107,16 +114,7 @@ impl Tensor {
             DType::F16 if crate::backend::computes_f16(self.device()) => {}
             got => return Err(Error::DTypeMismatch { op: OP, expected: DType::F32, got }),
         }
-        let dims = dims.to_indices(self.rank(), OP)?;
-        let kept = self.reduce_keepdim_as(ReduceOp::Sum, &dims, out_dtype, OP)?;
-        let keep_shape = kept.shape().clone();
-        Ok(Self::finish_reduce(kept, &dims, keepdim)?.maybe_track_none(OP, &[self], || {
-            let (in_shape, in_dt) = (self.shape().clone(), self.dtype());
-            move |g| {
-                let g_in = if g.dtype() == in_dt { g.clone() } else { g.to_dtype(in_dt)? };
-                Ok(grads![Some(g_in.reshape(&keep_shape)?.broadcast_to(&in_shape)?)])
-            }
-        }))
+        self.sum_impl(OP, dims, keepdim, out_dtype)
     }
 
     /// Mean over `dims` (`F16` inputs are averaged in `F32` and rounded back).
@@ -352,16 +350,13 @@ mod tests {
         let mut rng = Rng::seed(402);
         let x = Tensor::randn([2, 3, 4, 3], 0.0, 1.0, &mut rng);
         for dims in [vec![0usize], vec![2], vec![0, 2, 3], vec![0, 1, 2, 3]] {
-            let d1 = dims.clone();
-            let d2 = dims.clone();
-            grad_check(
-                move |xs| xs[0].reduce_sum_as(d1.clone(), false, DType::F32),
-                std::slice::from_ref(&x),
-            )?;
-            grad_check(
-                move |xs| xs[0].reduce_sum_as(d2.clone(), true, DType::F32),
-                std::slice::from_ref(&x),
-            )?;
+            for keepdim in [false, true] {
+                let d = dims.clone();
+                grad_check(
+                    move |xs| xs[0].reduce_sum_as(d.clone(), keepdim, DType::F32),
+                    std::slice::from_ref(&x),
+                )?;
+            }
         }
         // Empty dims list preserves values and passes grad_check.
         let empty: &[usize] = &[];

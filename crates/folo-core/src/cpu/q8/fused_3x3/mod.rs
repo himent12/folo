@@ -97,6 +97,40 @@ struct GroupSrc {
     zw: u32,
 }
 
+macro_rules! walk_3x3_taps {
+    ($is_s2:expr, $groups:expr, $a:expr, $slots:expr, $gstride:expr, $ev_w:expr, $col:expr, $on_tap:ident) => {{
+        let (mut p0, mut p1, mut p2) = ($slots[0].add($col), $slots[1].add($col), $slots[2].add($col));
+        let mut ap = $a;
+        for _ in 0..$groups {
+            for base in [p0, p1, p2] {
+                let taps = if $is_s2 {
+                    let od = base.add($ev_w);
+                    [od, base, od.add(1)]
+                } else {
+                    [base, base.add(1), base.add(2)]
+                };
+                for (k, tp) in taps.into_iter().enumerate() {
+                    $on_tap!(tp, ap.add(k * $crate::cpu::q8::kernel::MR));
+                }
+                ap = ap.wrapping_add(3 * $crate::cpu::q8::kernel::MR);
+            }
+            p0 = p0.wrapping_add($gstride);
+            p1 = p1.wrapping_add($gstride);
+            p2 = p2.wrapping_add($gstride);
+        }
+    }};
+}
+pub(super) use walk_3x3_taps;
+
+#[inline]
+fn par_or_seq(n: usize, par: bool, f: impl Fn(usize) + Sync) {
+    if par && n > 1 {
+        crate::cpu::par_for(n, &f);
+    } else {
+        (0..n).for_each(f);
+    }
+}
+
 mod kernels;
 use kernels::{avx2_3x3, avx512vnni_3x3, vnni_3x3};
 
@@ -204,28 +238,18 @@ pub(super) unsafe fn try_run_3x3_strip(
         return false;
     }
 
-    const STACK_G: usize = 128;
-    let (mut gsrc_stack, mut gsrc_heap) = ([GroupSrc { part: 0, local_g: 0, zw: 0 }; STACK_G], Vec::new());
-    let gsrcs: &[GroupSrc] = {
-        let slice = if p.groups <= STACK_G {
-            &mut gsrc_stack[..p.groups]
-        } else {
-            gsrc_heap.resize(p.groups, GroupSrc { part: 0, local_g: 0, zw: 0 });
-            &mut gsrc_heap[..p.groups]
-        };
-        let mut gi = 0;
-        for (pi, x) in p.xs.iter().enumerate() {
-            for lg in 0..x.c / 4 {
-                slice[gi] = GroupSrc {
-                    part: pi,
-                    local_g: lg,
-                    zw: u32::from_le_bytes(p.zeros[4 * gi..4 * gi + 4].try_into().unwrap()),
-                };
-                gi += 1;
-            }
+    let mut gsrcs: smallvec::SmallVec<[GroupSrc; 128]> = smallvec::SmallVec::with_capacity(p.groups);
+    for (pi, x) in p.xs.iter().enumerate() {
+        for lg in 0..x.c / 4 {
+            let gi = gsrcs.len();
+            gsrcs.push(GroupSrc {
+                part: pi,
+                local_g: lg,
+                zw: u32::from_le_bytes(p.zeros[4 * gi..4 * gi + 4].try_into().unwrap()),
+            });
         }
-        slice
-    };
+    }
+    let gsrcs = gsrcs.as_slice();
 
     let (threads, is_s2) = (rayon::current_num_threads(), stride == 2);
 
@@ -257,13 +281,9 @@ pub(super) unsafe fn try_run_3x3_strip(
             };
             fill_row(p, gsrcs, img, 0, group_stride, r as isize - 1, dst);
         };
-        if total_words >= (1 << 14) && threads > 1 {
-            crate::cpu::par_for(p.n * padded_rows, &fill_one);
-        } else {
-            (0..p.n * padded_rows).for_each(fill_one);
-        }
+        par_or_seq(p.n * padded_rows, total_words >= (1 << 14) && threads > 1, fill_one);
         let shared_slice: &[u32] = &shared[..total_words];
-        let run_shared = |t: usize| {
+        par_or_seq(tasks, true, |t| {
             let (img, rest) = (t / (rbs * obs), t % (rbs * obs));
             let (ob, rb) = (rest / rbs, rest % rbs);
             let (oy0, oy1) = (rb * row_blk, ((rb + 1) * row_blk).min(p.oh));
@@ -289,12 +309,7 @@ pub(super) unsafe fn try_run_3x3_strip(
                 unsafe { dispatch_rows::<false>(isa, &args) };
                 oy += b_len;
             }
-        };
-        if tasks <= 1 {
-            (0..tasks).for_each(run_shared)
-        } else {
-            crate::cpu::par_for(tasks, &run_shared)
-        };
+        });
         recycle(shared);
         return true;
     }
@@ -368,10 +383,6 @@ pub(super) unsafe fn try_run_3x3_strip(
             }
         });
     };
-    if tasks <= 1 {
-        (0..tasks).for_each(run_task)
-    } else {
-        crate::cpu::par_for(tasks, &run_task)
-    };
+    par_or_seq(tasks, true, run_task);
     true
 }

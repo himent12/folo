@@ -29,36 +29,12 @@ macro_rules! define_3x3_strip_isa {
                 let mut c = [[z; 3]; 4];
                 // SAFETY: caller guarantees `groups * 9 * MR` weights and valid tap extents per slot.
                 unsafe {
-                    let (mut p0, mut p1, mut p2) = (slots[0].add(col), slots[1].add(col), slots[2].add(col));
-                    let mut ap = a;
                     macro_rules! tap {
-                        ($bp:expr, $aoff:expr) => {
-                            load_and_dp_256!($dp_mode, _mm256_loadu_si256, VECS, z, $bp, ap.add(($aoff) * MR), c);
+                        ($bp:expr, $wp:expr) => {
+                            load_and_dp_256!($dp_mode, _mm256_loadu_si256, VECS, z, $bp, $wp, c);
                         };
                     }
-                    macro_rules! row {
-                        ($base:expr, $aoff:expr) => {
-                            if IS_S2 {
-                                let od = ($base).add(ev_w);
-                                tap!(od, $aoff);
-                                tap!($base, $aoff + 1);
-                                tap!(od.add(1), $aoff + 2);
-                            } else {
-                                tap!($base, $aoff);
-                                tap!(($base).add(1), $aoff + 1);
-                                tap!(($base).add(2), $aoff + 2);
-                            }
-                        };
-                    }
-                    for _ in 0..groups {
-                        row!(p0, 0);
-                        row!(p1, 3);
-                        row!(p2, 6);
-                        ap = ap.wrapping_add(9 * MR);
-                        p0 = p0.wrapping_add(group_stride);
-                        p1 = p1.wrapping_add(group_stride);
-                        p2 = p2.wrapping_add(group_stride);
-                    }
+                    super::super::walk_3x3_taps!(IS_S2, groups, a, slots, group_stride, ev_w, col, tap);
                     store_tile_4x3!(_mm256_store_si256, __m256i, VECS, acc.0.as_mut_ptr(), c);
                 }
             }

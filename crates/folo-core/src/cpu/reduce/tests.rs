@@ -71,47 +71,33 @@ fn topk_bounded_k_matches_full_sort_with_nans_ties_and_signed_zeros() {
             x[r * d + (j * 29 + r * 3) % d] = s;
         }
     }
+    let check = |data: &[f32], rows: usize, d: usize, k: usize, largest: bool| {
+        let ((gv, gi), (wv, wi)) = (topk(data, rows, d, k, largest), ref_topk(data, rows, d, k, largest));
+        assert_eq!(gi, wi, "topk idx (k={k}, largest={largest})");
+        assert!(gv.iter().zip(&wv).all(|(a, b)| a.to_bits() == b.to_bits()), "topk val");
+    };
     for k in [0, 1, 2, 3, 10, 32, 100, d] {
         for largest in [true, false] {
-            let ((gv, gi), (wv, wi)) = (topk(&x, rows, d, k, largest), ref_topk(&x, rows, d, k, largest));
-            assert_eq!(gi, wi, "topk idx (k={k}, largest={largest})");
-            assert!(
-                gv.iter().zip(&wv).all(|(a, b)| a.to_bits() == b.to_bits()),
-                "topk val (k={k}, largest={largest})"
-            );
+            check(&x, rows, d, k, largest);
         }
     }
     assert_eq!(topk(&[], 0, 10, 3, true), (vec![], vec![]));
     let px: Vec<f32> = (0..64 * 600).map(|i| ((i as f32) * 0.17).sin()).collect();
-    let ((gv, gi), (wv, wi)) = (topk(&px, 64, 600, 12, true), ref_topk(&px, 64, 600, 12, true));
-    assert_eq!(gi, wi);
-    assert!(gv.iter().zip(&wv).all(|(a, b)| a.to_bits() == b.to_bits()));
+    check(&px, 64, 600, 12, true);
 }
 
 #[test]
 fn sum_and_col_sum_avx2_match_scalar_bitwise() {
-    let ref_sum16 = |x: &[f32]| -> f32 {
-        let (mut acc, (chunks, rest)) = ([0f32; 16], x.as_chunks::<16>());
-        for c in chunks {
-            for i in 0..16 {
-                acc[i] += c[i];
-            }
-        }
-        for (i, &v) in rest.iter().enumerate() {
-            acc[i] += v;
-        }
-        acc.into_iter().sum()
-    };
     for len in [0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 255, 257, 1039] {
         let xs: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.41).sin() * 17.5).collect();
-        assert_eq!(sum_slice(&xs).to_bits(), ref_sum16(&xs).to_bits(), "sum len={len}");
+        assert_eq!(sum_slice(&xs).to_bits(), sum_block_scalar::<0>(&xs, 0.0).to_bits(), "sum len={len}");
         let ys: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.19).cos() * 3.25).collect();
         let (mut got, mut want) = (xs.clone(), xs);
         col_sum_slice(&mut got, &ys);
         want.iter_mut().zip(&ys).for_each(|(a, &b)| *a += b);
         assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "col_sum len={len}");
     }
-    let special = vec![
+    let mut special = vec![
         -0.0f32,
         0.0,
         1.0,
@@ -130,10 +116,9 @@ fn sum_and_col_sum_avx2_match_scalar_bitwise() {
         10.0,
         11.0,
     ];
-    assert_eq!(sum_slice(&special).to_bits(), ref_sum16(&special).to_bits());
-    let mut with_nan = special;
-    with_nan[9] = f32::NAN;
-    assert!(sum_slice(&with_nan).is_nan());
+    assert_eq!(sum_slice(&special).to_bits(), sum_block_scalar::<0>(&special, 0.0).to_bits());
+    special[9] = f32::NAN;
+    assert!(sum_slice(&special).is_nan());
 }
 
 #[test]

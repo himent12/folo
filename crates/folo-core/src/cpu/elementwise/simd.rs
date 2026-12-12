@@ -45,32 +45,50 @@ fn has_avx2_fma() -> bool {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_arch = "x86_64")]
+macro_rules! avx2_step16_8 {
+    ($n:expr, $dp:expr, |$off:ident| $vexpr:expr) => {{
+        let (n, dp, mut i) = ($n, $dp, 0usize);
+        // SAFETY: caller asserted every input/output slice has length `>= n`; `off + 8 <= n`.
+        unsafe {
+            while i + 16 <= n {
+                let r0 = {
+                    let $off = i;
+                    $vexpr
+                };
+                let r1 = {
+                    let $off = i + 8;
+                    $vexpr
+                };
+                std::arch::x86_64::_mm256_storeu_ps(dp.add(i), r0);
+                std::arch::x86_64::_mm256_storeu_ps(dp.add(i + 8), r1);
+                i += 16;
+            }
+            if i + 8 <= n {
+                let r0 = {
+                    let $off = i;
+                    $vexpr
+                };
+                std::arch::x86_64::_mm256_storeu_ps(dp.add(i), r0);
+                i += 8;
+            }
+        }
+        i
+    }};
+}
+#[cfg(target_arch = "x86_64")]
+pub(super) use avx2_step16_8;
+
+#[cfg(target_arch = "x86_64")]
 macro_rules! avx2_loop_1 {
     ($src:expr, $dst:expr, $vx:ident => $vexpr:expr) => {{
-        use std::arch::x86_64::*;
-        debug_assert_eq!($src.len(), $dst.len());
-        let ((xp, xr), (op, or)) = ($src.as_chunks::<16>(), $dst.as_chunks_mut::<16>());
-        for (xc, oc) in xp.iter().zip(op) {
-            // SAFETY: 16-float chunks; unaligned AVX2 loads/stores.
-            unsafe {
-                let (sp, dp) = (xc.as_ptr(), oc.as_mut_ptr());
-                let $vx = _mm256_loadu_ps(sp);
-                let r0 = $vexpr;
-                let $vx = _mm256_loadu_ps(sp.add(8));
-                let r1 = $vexpr;
-                _mm256_storeu_ps(dp, r0);
-                _mm256_storeu_ps(dp.add(8), r1);
-            }
-        }
-        let ((x8, xt), (o8, ot)) = (xr.as_chunks::<8>(), or.as_chunks_mut::<8>());
-        for (xc, oc) in x8.iter().zip(o8) {
-            // SAFETY: 8-float chunks; unaligned AVX2 loads/stores.
-            unsafe {
-                let $vx = _mm256_loadu_ps(xc.as_ptr());
-                _mm256_storeu_ps(oc.as_mut_ptr(), $vexpr);
-            }
-        }
-        (xt, ot)
+        let (src, dst) = ($src, $dst);
+        assert_eq!(src.len(), dst.len());
+        let (sp, dp) = (src.as_ptr(), dst.as_mut_ptr());
+        let i = crate::cpu::elementwise::simd::avx2_step16_8!(dst.len(), dp, |off| {
+            let $vx = std::arch::x86_64::_mm256_loadu_ps(sp.add(off));
+            $vexpr
+        });
+        (&src[i..], &mut dst[i..])
     }};
 }
 #[cfg(target_arch = "x86_64")]
@@ -79,33 +97,17 @@ pub(super) use avx2_loop_1;
 #[cfg(target_arch = "x86_64")]
 macro_rules! avx2_loop_2 {
     ($a:expr, $b:expr, $dst:expr, $va:ident, $vb:ident => $vexpr:expr) => {{
-        use std::arch::x86_64::*;
-        debug_assert_eq!($a.len(), $b.len());
-        debug_assert_eq!($a.len(), $dst.len());
-        let ((ap, ar), (bp, br), (op, or)) =
-            ($a.as_chunks::<16>(), $b.as_chunks::<16>(), $dst.as_chunks_mut::<16>());
-        for ((ac, bc), oc) in ap.iter().zip(bp).zip(op) {
-            // SAFETY: 16-float chunks; unaligned AVX2 loads/stores.
-            unsafe {
-                let (ap, bp, dp) = (ac.as_ptr(), bc.as_ptr(), oc.as_mut_ptr());
-                let ($va, $vb) = (_mm256_loadu_ps(ap), _mm256_loadu_ps(bp));
-                let r0 = $vexpr;
-                let ($va, $vb) = (_mm256_loadu_ps(ap.add(8)), _mm256_loadu_ps(bp.add(8)));
-                let r1 = $vexpr;
-                _mm256_storeu_ps(dp, r0);
-                _mm256_storeu_ps(dp.add(8), r1);
-            }
-        }
-        let ((a8, at), (b8, bt), (o8, ot)) =
-            (ar.as_chunks::<8>(), br.as_chunks::<8>(), or.as_chunks_mut::<8>());
-        for ((ac, bc), oc) in a8.iter().zip(b8).zip(o8) {
-            // SAFETY: 8-float chunks; unaligned AVX2 loads/stores.
-            unsafe {
-                let ($va, $vb) = (_mm256_loadu_ps(ac.as_ptr()), _mm256_loadu_ps(bc.as_ptr()));
-                _mm256_storeu_ps(oc.as_mut_ptr(), $vexpr);
-            }
-        }
-        (at, bt, ot)
+        let (a, b, dst) = ($a, $b, $dst);
+        assert!(a.len() == b.len() && a.len() == dst.len());
+        let (ap, bp, dp) = (a.as_ptr(), b.as_ptr(), dst.as_mut_ptr());
+        let i = crate::cpu::elementwise::simd::avx2_step16_8!(dst.len(), dp, |off| {
+            let ($va, $vb) = (
+                std::arch::x86_64::_mm256_loadu_ps(ap.add(off)),
+                std::arch::x86_64::_mm256_loadu_ps(bp.add(off)),
+            );
+            $vexpr
+        });
+        (&a[i..], &b[i..], &mut dst[i..])
     }};
 }
 #[cfg(target_arch = "x86_64")]
@@ -114,29 +116,13 @@ pub(super) use avx2_loop_2;
 #[cfg(target_arch = "x86_64")]
 macro_rules! avx2_loop_inplace {
     ($dst:expr, $vd:ident => $vexpr:expr) => {{
-        use std::arch::x86_64::*;
-        let (dp, dr) = $dst.as_chunks_mut::<16>();
-        for dc in dp {
-            // SAFETY: 16-float chunks; unaligned AVX2 loads/stores.
-            unsafe {
-                let p = dc.as_mut_ptr();
-                let $vd = _mm256_loadu_ps(p);
-                let r0 = $vexpr;
-                let $vd = _mm256_loadu_ps(p.add(8));
-                let r1 = $vexpr;
-                _mm256_storeu_ps(p, r0);
-                _mm256_storeu_ps(p.add(8), r1);
-            }
-        }
-        let (d8, dt) = dr.as_chunks_mut::<8>();
-        for dc in d8 {
-            // SAFETY: 8-float chunks; unaligned AVX2 loads/stores.
-            unsafe {
-                let $vd = _mm256_loadu_ps(dc.as_ptr());
-                _mm256_storeu_ps(dc.as_mut_ptr(), $vexpr);
-            }
-        }
-        dt
+        let dst = $dst;
+        let dp = dst.as_mut_ptr();
+        let i = crate::cpu::elementwise::simd::avx2_step16_8!(dst.len(), dp, |off| {
+            let $vd = std::arch::x86_64::_mm256_loadu_ps(dp.add(off));
+            $vexpr
+        });
+        &mut dst[i..]
     }};
 }
 #[cfg(target_arch = "x86_64")]
@@ -145,29 +131,17 @@ pub(super) use avx2_loop_inplace;
 #[cfg(target_arch = "x86_64")]
 macro_rules! avx2_loop_inplace_2 {
     ($dst:expr, $src:expr, $vd:ident, $vs:ident => $vexpr:expr) => {{
-        use std::arch::x86_64::*;
-        let ((dp, dr), (sp, sr)) = ($dst.as_chunks_mut::<16>(), $src.as_chunks::<16>());
-        for (dc, sc) in dp.iter_mut().zip(sp) {
-            // SAFETY: 16-float chunks; unaligned AVX2 loads/stores.
-            unsafe {
-                let (dptr, sptr) = (dc.as_mut_ptr(), sc.as_ptr());
-                let ($vd, $vs) = (_mm256_loadu_ps(dptr), _mm256_loadu_ps(sptr));
-                let r0 = $vexpr;
-                let ($vd, $vs) = (_mm256_loadu_ps(dptr.add(8)), _mm256_loadu_ps(sptr.add(8)));
-                let r1 = $vexpr;
-                _mm256_storeu_ps(dptr, r0);
-                _mm256_storeu_ps(dptr.add(8), r1);
-            }
-        }
-        let ((d8, dt), (s8, st)) = (dr.as_chunks_mut::<8>(), sr.as_chunks::<8>());
-        for (dc, sc) in d8.iter_mut().zip(s8) {
-            // SAFETY: 8-float chunks; unaligned AVX2 loads/stores.
-            unsafe {
-                let ($vd, $vs) = (_mm256_loadu_ps(dc.as_ptr()), _mm256_loadu_ps(sc.as_ptr()));
-                _mm256_storeu_ps(dc.as_mut_ptr(), $vexpr);
-            }
-        }
-        (dt, st)
+        let (dst, src) = ($dst, $src);
+        assert_eq!(dst.len(), src.len());
+        let (dp, sp) = (dst.as_mut_ptr(), src.as_ptr());
+        let i = crate::cpu::elementwise::simd::avx2_step16_8!(dst.len(), dp, |off| {
+            let ($vd, $vs) = (
+                std::arch::x86_64::_mm256_loadu_ps(dp.add(off)),
+                std::arch::x86_64::_mm256_loadu_ps(sp.add(off)),
+            );
+            $vexpr
+        });
+        (&mut dst[i..], &src[i..])
     }};
 }
 #[cfg(target_arch = "x86_64")]
@@ -520,6 +494,25 @@ pub(crate) fn silu8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
 // Slice runner macros (built on shared `avx2_loop_*` helpers)
 // ---------------------------------------------------------------------------
 
+#[cfg(target_arch = "x86_64")]
+macro_rules! avx2_pad_tail {
+    ($src:expr, $dst:expr, $vx:ident => $vexpr:expr) => {
+        if !$src.is_empty() {
+            let mut pad = [0f32; 8];
+            let n = $src.len();
+            pad[..n].copy_from_slice($src);
+            // SAFETY: 8-float stack pad; load completes before store.
+            unsafe {
+                let $vx = std::arch::x86_64::_mm256_loadu_ps(pad.as_ptr());
+                std::arch::x86_64::_mm256_storeu_ps(pad.as_mut_ptr(), $vexpr);
+            }
+            $dst.copy_from_slice(&pad[..n]);
+        }
+    };
+}
+#[cfg(target_arch = "x86_64")]
+pub(super) use avx2_pad_tail;
+
 macro_rules! define_unary_slice {
     ($pub_fn:ident, $vec8:ident, $scalar:ident) => {
         pub(crate) fn $pub_fn(x: &[f32], out: &mut [f32]) {
@@ -528,15 +521,8 @@ macro_rules! define_unary_slice {
             if crate::cpu::elementwise::simd::has_avx2() {
                 #[target_feature(enable = "avx2")]
                 fn avx2(x: &[f32], out: &mut [f32]) {
-                    use std::arch::x86_64::*;
                     let (xt, ot) = crate::cpu::elementwise::simd::avx2_loop_1!(x, out, v => $vec8(v));
-                    if !xt.is_empty() {
-                        let mut pad = [0f32; 8];
-                        pad[..xt.len()].copy_from_slice(xt);
-                        // SAFETY: 8-float stack pad; load completes before store.
-                        unsafe { _mm256_storeu_ps(pad.as_mut_ptr(), $vec8(_mm256_loadu_ps(pad.as_ptr()))) };
-                        ot.copy_from_slice(&pad[..xt.len()]);
-                    }
+                    crate::cpu::elementwise::simd::avx2_pad_tail!(xt, ot, v => $vec8(v));
                 }
                 // SAFETY: AVX2 was detected above.
                 return unsafe { avx2(x, out) };
@@ -577,8 +563,7 @@ macro_rules! define_bwd_slice {
             if crate::cpu::elementwise::simd::has_avx2() {
                 #[target_feature(enable = "avx2")]
                 fn avx2(x: &[f32], $sg: f32, out: &mut [f32]) {
-                    use std::arch::x86_64::*;
-                    let $vg = _mm256_set1_ps($sg);
+                    let $vg = std::arch::x86_64::_mm256_set1_ps($sg);
                     let (xt, ot) = crate::cpu::elementwise::simd::avx2_loop_1!(x, out, $vx => $vexpr);
                     define_bwd_slice!(@tail_bc $tail, xt, ot, $vx, $vg, $vexpr, $sx, $sexpr);
                 }
@@ -593,14 +578,14 @@ macro_rules! define_bwd_slice {
     };
     (@tail_vv padded, $xt:ident, $gt:ident, $ot:ident, |$vx:ident, $vg:ident| $vexpr:expr, |$sx:ident, $sg:ident| $sexpr:expr) => {
         if !$xt.is_empty() {
-            use std::arch::x86_64::*;
             let (mut xp, mut gp) = ([0f32; 8], [0f32; 8]);
             xp[..$xt.len()].copy_from_slice($xt);
             gp[..$gt.len()].copy_from_slice($gt);
             // SAFETY: 8-float stack pads; load completes before store.
             unsafe {
-                let ($vx, $vg) = (_mm256_loadu_ps(xp.as_ptr()), _mm256_loadu_ps(gp.as_ptr()));
-                _mm256_storeu_ps(xp.as_mut_ptr(), $vexpr);
+                let ($vx, $vg) =
+                    (std::arch::x86_64::_mm256_loadu_ps(xp.as_ptr()), std::arch::x86_64::_mm256_loadu_ps(gp.as_ptr()));
+                std::arch::x86_64::_mm256_storeu_ps(xp.as_mut_ptr(), $vexpr);
             }
             $ot.copy_from_slice(&xp[..$xt.len()]);
         }
@@ -609,16 +594,7 @@ macro_rules! define_bwd_slice {
         $ot.iter_mut().zip($xt).zip($gt).for_each(|((o, &$sx), &$sg)| *o = $sexpr);
     };
     (@tail_bc padded, $xt:ident, $ot:ident, $vx:ident, $vg:ident, $vexpr:expr, $sx:ident, $sexpr:expr) => {
-        if !$xt.is_empty() {
-            let mut xp = [0f32; 8];
-            xp[..$xt.len()].copy_from_slice($xt);
-            // SAFETY: 8-float stack pad; load completes before store.
-            unsafe {
-                let $vx = _mm256_loadu_ps(xp.as_ptr());
-                _mm256_storeu_ps(xp.as_mut_ptr(), $vexpr);
-            }
-            $ot.copy_from_slice(&xp[..$xt.len()]);
-        }
+        crate::cpu::elementwise::simd::avx2_pad_tail!($xt, $ot, $vx => $vexpr);
     };
     (@tail_bc exact, $xt:ident, $ot:ident, $vx:ident, $vg:ident, $vexpr:expr, $sx:ident, $sexpr:expr) => {
         $ot.iter_mut().zip($xt).for_each(|(o, &$sx)| *o = $sexpr);
@@ -641,17 +617,9 @@ macro_rules! define_bias_inplace {
             if $detect() {
                 #[target_feature(enable = $feat)]
                 fn avx2(v: &mut [f32], bias: f32) {
-                    use std::arch::x86_64::*;
-                    let b = _mm256_set1_ps(bias);
-                    let tail = crate::cpu::elementwise::simd::avx2_loop_inplace!(v, x => $vec8(_mm256_add_ps(x, b)));
-                    if !tail.is_empty() {
-                        let mut pad = [0f32; 8];
-                        pad[..tail.len()].copy_from_slice(tail);
-                        // SAFETY: 8-float stack pad; load completes before store.
-                        unsafe { _mm256_storeu_ps(pad.as_mut_ptr(), $vec8(_mm256_add_ps(_mm256_loadu_ps(pad.as_ptr()), b))) };
-                        let n = tail.len();
-                        tail.copy_from_slice(&pad[..n]);
-                    }
+                    let b = std::arch::x86_64::_mm256_set1_ps(bias);
+                    let tail = crate::cpu::elementwise::simd::avx2_loop_inplace!(v, x => $vec8(std::arch::x86_64::_mm256_add_ps(x, b)));
+                    crate::cpu::elementwise::simd::avx2_pad_tail!(tail, tail, x => $vec8(std::arch::x86_64::_mm256_add_ps(x, b)));
                 }
                 // SAFETY: required CPU features were detected above.
                 return unsafe { avx2(v, bias) };

@@ -44,6 +44,17 @@ macro_rules! cast_as {
     }};
 }
 
+macro_rules! cast_1d {
+    ($in_var:ident => $out_var:ident, $src:expr) => {
+        cast_as!(
+            $out_var,
+            &CpuStorage::$in_var($src.to_vec()),
+            &Layout::contiguous(Shape::new(&[$src.len()])),
+            DType::$out_var
+        )
+    };
+}
+
 #[test]
 fn f16_f32_exhaustive_ties_subnormals_extremes_and_32wide_tails() {
     let all_f16: Vec<f16> = (0u16..=u16::MAX).map(f16::from_bits).collect();
@@ -60,12 +71,7 @@ fn f16_f32_exhaustive_ties_subnormals_extremes_and_32wide_tails() {
             assert_eq!(tail[i].to_bits(), all_f16[i].to_f32().to_bits(), "f16->f32 subnormal len={len}[{i}]");
         }
     }
-    let par_out = cast_as!(
-        F32,
-        &CpuStorage::F16(all_f16.clone()),
-        &Layout::contiguous(Shape::new(&[all_f16.len()])),
-        DType::F32
-    );
+    let par_out = cast_1d!(F16 => F32, all_f16);
     for (&a, &b) in par_out.iter().zip(&got) {
         assert_bits_eq_nan(a.is_nan(), b.is_nan(), a.to_bits(), b.to_bits(), "par f16->f32");
     }
@@ -75,8 +81,7 @@ fn f16_f32_exhaustive_ties_subnormals_extremes_and_32wide_tails() {
     while xs.len() % 8 != 5 {
         xs.push(0.125);
     }
-    let got_h =
-        cast_as!(F16, &CpuStorage::F32(xs.clone()), &Layout::contiguous(Shape::new(&[xs.len()])), DType::F16);
+    let got_h = cast_1d!(F32 => F16, xs);
     for (&x, &h) in xs.iter().zip(&got_h) {
         let w = f16::from_f32(x);
         assert_bits_eq_nan(h.is_nan(), w.is_nan(), h.to_bits() as u32, w.to_bits() as u32, "f32->f16");
@@ -108,27 +113,32 @@ fn cast_handles_empty_offset_and_non_contiguous_views() {
         }
     }
     let big: i64 = (1i64 << 53) + 1;
-    let out = cast_as!(F32, &CpuStorage::I64(vec![big]), &Layout::contiguous(Shape::new(&[1])), DType::F32);
-    assert_eq!(out[0].to_bits(), (big as f32).to_bits());
+    assert_eq!(cast_1d!(I64 => F32, [big])[0].to_bits(), (big as f32).to_bits());
+}
+
+fn check_slice_cast<S: Copy, D: Copy + Default>(
+    src: &[S],
+    lens: &[usize],
+    slice_fn: fn(&[S], &mut [D]),
+    same: impl Fn(D, S) -> bool,
+) {
+    for &len in lens {
+        let mut got = vec![D::default(); len];
+        slice_fn(&src[..len], &mut got);
+        assert!(got.iter().zip(&src[..len]).all(|(&g, &s)| same(g, s)), "len={len}");
+    }
 }
 
 #[test]
 fn u8_f32_u32_avx2_casts_match_scalar_bitwise() {
+    let f_eq = |g: f32, w: f32| g.to_bits() == w.to_bits();
     // 1. U8 -> F32
     let bytes: Vec<u8> = (0u8..=255).collect();
-    for len in [0usize, 1, 7, 8, 9, 15, 31, 32, 33, 65, 256] {
-        let mut got = vec![0f32; len];
-        u8_to_f32_slice(&bytes[..len], &mut got);
-        assert!(got.iter().zip(&bytes[..len]).all(|(&g, &b)| g.to_bits() == (b as f32).to_bits()));
-    }
+    check_slice_cast(&bytes, &[0, 1, 7, 8, 9, 15, 31, 32, 33, 65, 256], u8_to_f32_slice, |g, b| {
+        f_eq(g, b as f32)
+    });
     let big_u8: Vec<u8> = (0..PAR_MIN + 37).map(|i| (i * 31) as u8).collect();
-    let got_big = cast_as!(
-        F32,
-        &CpuStorage::U8(big_u8.clone()),
-        &Layout::contiguous(Shape::new(&[big_u8.len()])),
-        DType::F32
-    );
-    assert!(got_big.iter().zip(&big_u8).all(|(&g, &b)| g.to_bits() == (b as f32).to_bits()));
+    assert!(cast_1d!(U8 => F32, big_u8).iter().zip(&big_u8).all(|(&g, &b)| f_eq(g, b as f32)));
 
     // 2. F32 -> U8
     let mut f_vals = vec![
@@ -162,19 +172,11 @@ fn u8_f32_u32_avx2_casts_match_scalar_bitwise() {
         -f32::MIN_POSITIVE,
     ];
     f_vals.extend((0..45).map(|i| i as f32 * 6.25 - 12.3));
-    for len in [0usize, 1, 7, 8, 9, 15, 31, 32, 33, 41, f_vals.len()] {
-        let mut got = vec![0u8; len];
-        f32_to_u8_slice(&f_vals[..len], &mut got);
-        assert!(got.iter().zip(&f_vals[..len]).all(|(&g, &x)| g == x as u8));
-    }
+    check_slice_cast(&f_vals, &[0, 1, 7, 8, 9, 15, 31, 32, 33, 41, f_vals.len()], f32_to_u8_slice, |g, x| {
+        g == x as u8
+    });
     let big_f: Vec<f32> = (0..PAR_MIN + 41).map(|i| (i % 300) as f32 - 20.5).collect();
-    let got_u8 = cast_as!(
-        U8,
-        &CpuStorage::F32(big_f.clone()),
-        &Layout::contiguous(Shape::new(&[big_f.len()])),
-        DType::U8
-    );
-    assert!(got_u8.iter().zip(&big_f).all(|(&g, &x)| g == x as u8));
+    assert!(cast_1d!(F32 => U8, big_f).iter().zip(&big_f).all(|(&g, &x)| g == x as u8));
     let lt = Layout::contiguous(Shape::new(&[4, 9])).transpose(0, 1);
     let got_t = cast_as!(U8, &CpuStorage::F32(f_vals[..36].to_vec()), &lt, DType::U8);
     for c in 0..9 {
@@ -212,19 +214,11 @@ fn u8_f32_u32_avx2_casts_match_scalar_bitwise() {
     ];
     let mut rng = crate::rng::Rng::seed(12345);
     u_vals.extend((0..50).map(|_| (rng.next_u64() >> 17) as u32));
-    for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 33, u_vals.len()] {
-        let mut got = vec![0f32; len];
-        u32_to_f32_slice(&u_vals[..len], &mut got);
-        assert!(got.iter().zip(&u_vals[..len]).all(|(&g, &u)| g.to_bits() == (u as f32).to_bits()));
-    }
+    check_slice_cast(&u_vals, &[0, 1, 7, 8, 9, 15, 16, 17, 33, u_vals.len()], u32_to_f32_slice, |g, u| {
+        f_eq(g, u as f32)
+    });
     let big_u32: Vec<u32> = (0..PAR_MIN + 29).map(|i| (i as u32).wrapping_mul(2_654_435_761)).collect();
-    let got_uf = cast_as!(
-        F32,
-        &CpuStorage::U32(big_u32.clone()),
-        &Layout::contiguous(Shape::new(&[big_u32.len()])),
-        DType::F32
-    );
-    assert!(got_uf.iter().zip(&big_u32).all(|(&g, &u)| g.to_bits() == (u as f32).to_bits()));
+    assert!(cast_1d!(U32 => F32, big_u32).iter().zip(&big_u32).all(|(&g, &u)| f_eq(g, u as f32)));
 }
 
 /// Verify the exact branchless integer `f16 <-> f32` algorithm used by Wasm SIMD128 natively.
