@@ -464,13 +464,13 @@ export default function Editor(props: EditorProps) {
         footer={() => (
           <>
             {dirty.get() ? (
-              <p class="state" data-gate-why>Unsaved changes{locked.get() || touch.current ? null : <>. <Kbd keys="Enter" subtle /> on the canvas saves them and opens the next image to review.</>}</p>
+              <p class="state" class:brief={touch.current} data-gate-why>Unsaved changes{locked.get() || touch.current ? null : <>. <Kbd keys="Enter" subtle /> on the canvas saves them and opens the next image to review.</>}</p>
             ) : savable.get() && !locked.get() ? (
               <p class="state">Save keeps it as labeled by hand, {draft.get().length ? 'with these boxes' : 'with no boxes: a background image'}.</p>
             ) : reviewable.get() ? (
               <p class="state">Labels right? {touch.current ? 'Looks right' : <Kbd keys="Enter" subtle />} marks them reviewed and opens the next image to review.</p>
             ) : img.get()?.reviewed && !locked.get() ? (
-              <p class="state">Reviewed. Edit and save to change the labels.</p>
+              <p class="state" class:brief={touch.current}>{touch.current ? 'Reviewed' : 'Reviewed. Edit and save to change the labels.'}</p>
             ) : !locked.get() ? <p class="state" data-gate-why>No changes yet</p> : null}
             {dirty.get() || !touch.current ? <Button variant="ghost" disabled={!dirty.get() || isLocked() || saving.get()} onclick={discard}>Discard</Button> : null}
             {img.get()?.reviewed && !dirty.get() && !locked.get() ? <Button variant="ghost" loading={reviewing.get()} onclick={() => review(false)}>Mark not reviewed</Button> : null}
@@ -666,12 +666,14 @@ css`
     .nav :global(.btn), .tools :global(.btn) { min-width: 44px; }
   }
   @media (max-width: 767px) {
-    .ed { grid-template-columns: minmax(0, 1fr); }
-    .canvas-box { width: 100%; height: auto; aspect-ratio: var(--image-ratio); min-height: 220px; max-height: min(56dvh, 420px); }
+    .ed { grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
+    .side { gap: var(--space-2); }
+    .canvas-box { width: 100%; height: auto; aspect-ratio: var(--image-ratio); min-height: min(220px, 32dvh); max-height: min(56dvh, 420px); }
     .nav { justify-content: center; gap: var(--space-1); }
     .pos { min-width: 0; }
     .nav :global(.next-unlabeled) { margin-left: auto; }
     .sel { order: -1; grid-template-columns: minmax(0, 1fr) auto; align-items: end; padding: var(--space-2); }
+    .sel :global(.field) { grid-template-columns: auto minmax(0, 1fr); align-items: center; }
     .sel-actions { flex-wrap: nowrap; gap: var(--space-1); }
     .sel-actions :global(.btn) { width: 44px; padding-inline: 0; gap: 0; }
     .box-action { display: none; }
@@ -679,5 +681,8 @@ css`
     .lock { margin-left: 0; }
     .tip { display: none; }
     .state { flex-basis: 100%; }
+    .state.brief { flex: 0 0 auto; }
+    .tools :global(.btn) { scroll-margin-block-end: var(--space-3); }
+    :global(dialog.label-editor footer) { padding-block: var(--space-2) calc(var(--space-2) + env(safe-area-inset-bottom)); }
   }
 `;
