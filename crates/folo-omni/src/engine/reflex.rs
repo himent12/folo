@@ -353,7 +353,7 @@ impl OmniReflexRunner {
         let reg_max = omni.detect_head.reg_max;
         let num_classes = omni.detect_head.num_classes;
         let num_anchors = validated_total_anchors_for_hw(pixel_hw, strides)?;
-        let eval_o2o = omni.detect_head.head_mode() == HeadMode::O2o && omni.detect_head.o2o_cls.is_some();
+        let eval_o2o = omni.detect_head.head_mode() == HeadMode::O2o;
         let head_mode = if eval_o2o { HeadMode::O2o } else { HeadMode::O2m };
         let use_iou = omni.detect_head.has_iou_head && self.iou_alpha > 0.0;
         let eff_iou_alpha = if use_iou { self.iou_alpha } else { 0.0 };
@@ -656,7 +656,7 @@ impl OmniReflexRunner {
         let mem_in = self.resolve_memory_input(omni, ac, device, dtype, h_op, w_op)?;
         let prev_n3_in =
             if ac.is_some() { self.resolve_prev_n3_input(omni, device, dtype, h_op, w_op)? } else { None };
-        let eval_o2o = omni.detect_head.head_mode() == HeadMode::O2o && omni.detect_head.o2o_cls.is_some();
+        let eval_o2o = omni.detect_head.head_mode() == HeadMode::O2o;
 
         let _ng = no_grad();
         let (detections, next_n3, policy_scores, state_value, is_q_values) =

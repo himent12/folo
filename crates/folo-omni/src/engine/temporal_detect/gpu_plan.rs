@@ -88,8 +88,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let reg_max = omni.detect_head.reg_max;
             let num_classes = omni.detect_head.num_classes;
             let num_anchors = validated_total_anchors_for_hw(pixel_hw, strides)?;
-            let eval_o2o =
-                omni.detect_head.head_mode() == HeadMode::O2o && omni.detect_head.o2o_cls.is_some();
+            let eval_o2o = omni.detect_head.head_mode() == HeadMode::O2o;
             let head_mode = if eval_o2o { HeadMode::O2o } else { HeadMode::O2m };
             let use_iou = omni.detect_head.has_iou_head && self.iou_alpha > 0.0;
             let eff_iou_alpha = if use_iou { self.iou_alpha } else { 0.0 };

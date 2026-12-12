@@ -336,8 +336,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 Tensor::cat(&parts, 1)?
             };
 
-            let eval_o2o =
-                omni.detect_head.head_mode() == HeadMode::O2o && omni.detect_head.o2o_cls.is_some();
+            let eval_o2o = omni.detect_head.head_mode() == HeadMode::O2o;
             let prepared_prior = if omni.object_prior.is_some() {
                 let cls_maps =
                     if eval_o2o { omni.detect_head.forward_cls_maps_only(&neck_raw)? } else { cls_maps_det };
@@ -563,8 +562,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
 
             // 4. Build PreparedObjectPrior ONCE reusing `neck_raw` and `scene_vec`.
             let resolved_prev_n3 = self.resolve_prev_n3(&prev_state.context)?;
-            let eval_o2o =
-                omni.detect_head.head_mode() == HeadMode::O2o && omni.detect_head.o2o_cls.is_some();
+            let eval_o2o = omni.detect_head.head_mode() == HeadMode::O2o;
             let prepared_prior = if omni.object_prior.is_some() {
                 let cls_maps = if !used_prior && !eval_o2o {
                     cls_maps_det

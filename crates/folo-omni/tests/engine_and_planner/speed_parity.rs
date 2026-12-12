@@ -74,7 +74,14 @@ fn reflex_preserves_eager_quality_scores_at_class_boundaries() {
         (f32::from_bits(0xbff9_1396), 1.0, 0.125, NmsKind::Standard, true, 0.125),
         (0.0, 0.5, 0.4, NmsKind::SoftLinear, false, 0.5),
     ] {
-        let mut model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, false, 79);
+        // Removing the public O2o branch must also switch plan selection to
+        // the O2m finite-winner rules, even if O2o was selected at creation.
+        let mut model =
+            make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, kind.is_soft(), 79);
+        if kind.is_soft() {
+            assert!(model.detect_head.o2o_cls.take().is_some());
+            assert_eq!(model.detect_head.head_mode(), folo_vision::model::HeadMode::O2m);
+        }
         let class = u32::from(kind.is_soft());
         for level in &model.detect_head.levels {
             let cls = &level.cls_branch.out;

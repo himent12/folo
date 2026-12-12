@@ -476,7 +476,7 @@ impl FoloOmniModel {
         let [px_h, px_w] = pixel_hw;
         let strides = self.detect_head.strides;
         let _ = validated_total_anchors_for_hw(pixel_hw, strides)?;
-        let eval_o2o = self.detect_head.head_mode() == HeadMode::O2o && self.detect_head.o2o_cls.is_some();
+        let eval_o2o = self.detect_head.head_mode() == HeadMode::O2o;
         let has_iou_head = self.detect_head.has_iou_head;
         let reg_max = self.detect_head.reg_max;
         let num_classes = self.detect_head.num_classes;
@@ -548,7 +548,7 @@ impl FoloOmniModel {
         let [px_h, px_w] = pixel_hw;
         let strides = self.detect_head.strides;
         let num_anchors = validated_total_anchors_for_hw(pixel_hw, strides)?;
-        let eval_o2o = self.detect_head.head_mode() == HeadMode::O2o && self.detect_head.o2o_cls.is_some();
+        let eval_o2o = self.detect_head.head_mode() == HeadMode::O2o;
         let mode = if eval_o2o { HeadMode::O2o } else { HeadMode::O2m };
         let use_iou = self.detect_head.has_iou_head && iou_alpha > 0.0;
         let eff_iou_alpha = if use_iou { iou_alpha } else { 0.0 };
@@ -633,7 +633,7 @@ impl FoloOmniModel {
         let num_anchors = validated_total_anchors_for_hw(input_hw, strides)?;
         let plans = plans_override.unwrap_or(&self.future_head_plans);
         let [px_h, px_w] = input_hw;
-        let eval_o2o = self.detect_head.head_mode() == HeadMode::O2o && self.detect_head.o2o_cls.is_some();
+        let eval_o2o = self.detect_head.head_mode() == HeadMode::O2o;
         let mode = if eval_o2o { HeadMode::O2o } else { HeadMode::O2m };
         let has_iou_head = self.detect_head.has_iou_head;
         let reg_max = self.detect_head.reg_max;
