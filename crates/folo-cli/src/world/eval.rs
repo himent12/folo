@@ -59,8 +59,8 @@ pub(super) fn eval(args: WorldEvalArgs, out: Out) -> Result<(), CliError> {
         eval_batch_size: args.eval_batch_size,
     };
 
-    let vae = load_vae_for_world_model(&meta, &args.model, args.vae.as_deref(), device, "evaluating")?;
     let t0 = Instant::now();
+    let vae = load_vae_for_world_model(&meta, &args.model, args.vae.as_deref(), device, "evaluating")?;
     let (source_kind, split_name, res) = if let Some(vae) = vae {
         let latent_model = LatentFlowWorldModel::new(model, vae).map_err(|e| world_error("world eval", e))?;
         let mut engine =

@@ -440,6 +440,7 @@ fn world_vae_train_progress_events_calibrated_scale_and_cache_ram() {
         for k in ["train_loss", "train_psnr", "val_psnr", "duration_s"] {
             assert!(ev[k].as_f64().is_some_and(f64::is_finite), "{k}: {ev}");
         }
+        assert!(ev["duration_s"].as_f64().unwrap() >= 0.0, "{ev}");
     }
     let done = lines.last().unwrap();
     assert_match(done, json!({"event": "done", "cache_ram": true}));

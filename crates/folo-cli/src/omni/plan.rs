@@ -44,7 +44,7 @@ enum OmniPlanEnv {
         target_size: [u32; 2],
     },
     Image {
-        engine: OmniRolloutEngine<SharedOmniModel>,
+        engine: Box<OmniRolloutEngine<SharedOmniModel>>,
     },
 }
 
@@ -136,6 +136,7 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
         false
     };
 
+    let t_all = Instant::now();
     let mut plan_env = if let Some(ref env_id) = env_name {
         let env_cfg = EnvConfig {
             resolution: [target_size[0].max(32), target_size[1].max(32)],
@@ -159,10 +160,9 @@ pub(super) fn plan(args: OmniPlanArgs, out: Out) -> Result<(), CliError> {
         engine
             .reset_frames(&[seed_frame], Some(mix_seed(&[args.seed, 0x0A11_504C])))
             .map_err(|e| omni_error("omni plan", e))?;
-        OmniPlanEnv::Image { engine }
+        OmniPlanEnv::Image { engine: Box::new(engine) }
     };
 
-    let t_all = Instant::now();
     let (mut total_planning_ms, mut total_return, mut total_expected_return, mut total_survival_prob) =
         (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     let (mut total_branches, mut total_imagined_steps) = (0usize, 0usize);

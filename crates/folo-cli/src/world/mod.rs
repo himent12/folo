@@ -493,11 +493,17 @@ pub(crate) fn check_bound_f64(flag: &str, v: f64, b: NumericBounds, desc: &str) 
 }
 
 pub(crate) fn check_unit_f32(flag: &str, v: f32) -> Result<(), CliError> {
-    check_bound_f64(flag, f64::from(v), bounds::UNIT_INTERVAL, "in 0..=1")
+    if !bounds::UNIT_INTERVAL.contains_f64(f64::from(v)) {
+        return Err(invalid_config(format!("{flag} must be finite in 0..=1, got {v}")));
+    }
+    Ok(())
 }
 
 pub(crate) fn check_non_neg_f32(flag: &str, v: f32) -> Result<(), CliError> {
-    check_bound_f64(flag, f64::from(v), bounds::NON_NEGATIVE_FLOAT, "and >= 0")
+    if !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(v)) {
+        return Err(invalid_config(format!("{flag} must be finite and >= 0, got {v}")));
+    }
+    Ok(())
 }
 
 pub(crate) fn probe_env_action_space(
@@ -707,7 +713,8 @@ pub(crate) fn watch_run_stop(dir: Option<&Path>, interrupt_msg: &'static str) ->
 }
 
 pub(crate) fn run_weights_json(dir: &Path, best_ok: bool) -> Value {
-    let (last, best) = (dir.join("weights/last.folo"), dir.join("weights/best.folo"));
+    let weights = dir.join("weights");
+    let (last, best) = (weights.join("last.folo"), weights.join("best.folo"));
     json!({
         "last_path": last.is_file().then(|| json::path(&last)),
         "best_path": (best_ok && best.is_file()).then(|| json::path(&best)),

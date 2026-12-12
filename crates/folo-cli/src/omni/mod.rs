@@ -114,7 +114,7 @@ fn omni_file_error(path: &Path, e: OmniError, kind: &str, readable_kind: &str, h
         OmniError::Invalid(msg) => rt_err(
             "invalid_weights",
             folo_api::codes::cap(
-                &format!("{} is not a valid {kind} `.folo` file ({msg})", json::path(path)),
+                &format!("{} is not a valid {kind} file ({msg})", json::path(path)),
                 folo_api::codes::MAX_MESSAGE_CHARS,
             ),
         )
@@ -135,7 +135,7 @@ pub(super) fn omni_rl_weights_error(path: &Path, e: OmniError) -> CliError {
     omni_file_error(
         path,
         e,
-        "omni-rl",
+        "omni-rl `.folo` policy",
         "policy",
         "pass a `.folo` file with `folo.task = \"omni-rl\"` produced by `folo omni rl-train`",
     )
@@ -145,7 +145,7 @@ pub(super) fn omni_weights_error(path: &Path, e: OmniError) -> CliError {
     omni_file_error(
         path,
         e,
-        "omni",
+        "omni `.folo`",
         "weights",
         "pass a `.folo` file with `folo.task = \"omni\"` produced by `folo omni train` or `folo omni export`",
     )
@@ -163,7 +163,14 @@ pub(super) fn omni_error(command: &str, e: OmniError) -> CliError {
         OmniError::Vision(v) => crate::engine::engine_error(command, v),
         OmniError::Nn(nn) => crate::engine::engine_error(command, nn.into()),
         OmniError::Core(core) => crate::engine::engine_error(command, core.into()),
-        OmniError::World(w) => world_error(command, w),
+        OmniError::World(w) => match w {
+            folo_world::WorldError::Invalid(_) => {
+                invalid_config(msg).hint(format!("see `folo describe {command} --json` for accepted options"))
+            }
+            folo_world::WorldError::Io(_) => io_err(msg),
+            folo_world::WorldError::Stopped => rt_err("interrupted", msg),
+            other => world_error(command, other),
+        },
         OmniError::Stopped => rt_err("interrupted", msg),
     }
 }
