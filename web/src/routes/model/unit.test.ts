@@ -152,6 +152,8 @@ describe('CLI builders & threshold formatting', () => {
     };
     expect(buildModelOperatingPoint(ev)).toEqual({ globalConf: 0.4, macroF1: expect.any(Number), classCount: 2 });
     expect(buildModelOperatingPoint({ ...ev, bestF1Conf: null })).toBeNull();
+    expect(buildModelOperatingPoint({ ...ev, bestF1Conf: 1, perClass: ev.perClass.map((c) => ({ ...c, precision: 0, recall: 0 })) })).toBeNull();
+    expect(buildModelOperatingPoint({ ...ev, bestF1Conf: 1 })?.globalConf).toBe(1);
     expect(buildModelOperatingPoint({ ...ev, perClass: [{ class: 0, ap50: 0, ap50_95: 0, precision: 0, recall: 0, instances: 0 }] })).toBeNull();
 
     const raw: ThresholdCalibration = {
@@ -162,6 +164,7 @@ describe('CLI builders & threshold formatting', () => {
       ],
     };
     const cal = formatServerCalibration(raw, ['bolt', 'nut'])!;
+    expect(formatServerCalibration({ ...raw, global: { best_conf: 1, best_f1: 0, precision: 0, recall: 0 } }, ['bolt', 'nut'])).toBeNull();
     expect([cal.payload.global.best_conf, cal.payload.macro_f1]).toEqual([0.38, 0.87]);
     expect(cal.payload.per_class.map((c) => [c.class, c.name, c.best_conf, c.preds])).toEqual([[0, 'bolt', 0.28, 35], [1, 'nut', 0.52, 142]]);
     expect(cal.perClassConf).toEqual({ 0: 0.28, 1: 0.52 });

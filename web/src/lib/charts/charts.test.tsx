@@ -33,6 +33,27 @@ describe('ConfusionMatrix', () => {
     return { target, reveal: (r: number, c: number) => api.reveal(r, c), cell: (r: number, c: number) => target.querySelector<HTMLElement>(`[data-r="${r}"][data-c="${c}"]`)! };
   };
 
+  it('keeps focus and reverses instant column jumps before the browser delivers a scroll event', async () => {
+    const { target } = env.mount(
+      () => <ConfusionMatrix classes={['cat', 'dog']} matrix={[[8, 1, 1], [2, 6, 2], [1, 0, 0]]} minCell={32} />,
+      { width: 166, plotSelector: '.cm', protoWidth: true },
+    );
+    await tick(); flushSync();
+    const grid = target.querySelector<HTMLElement>('.cm')!, jump = target.querySelector<HTMLButtonElement>('.jump')!;
+    vi.stubGlobal('matchMedia', () => ({ matches: true }));
+    Object.defineProperty(grid, 'scrollWidth', { value: 200 });
+    grid.scrollTo = (o: ScrollToOptions | number = {}) => {
+      grid.scrollLeft = Math.min(34, typeof o === 'number' ? o : o.left ?? 0);
+    };
+    jump.focus();
+    jump.click(); flushSync();
+    expect(jump.textContent).toContain('First columns');
+    jump.click(); flushSync();
+    expect(grid.scrollLeft).toBe(0);
+    expect(jump.textContent).toContain('Background');
+    expect(document.activeElement).toBe(jump);
+  });
+
   it('reveals active cells, formats whole-percentage labels/aria, delegates pointer/focus, and throttles scroll', () => {
     const a = mountCM({ classes: ['cat', 'dog'], matrix: [[8, 1, 1], [2, 6, 2], [1, 0, 0]], minCell: 32 });
     a.reveal(1, 2); flushSync();

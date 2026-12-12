@@ -218,12 +218,15 @@ export function buildModelOperatingPoint(ev: Evaluation): ModelOperatingSummary 
     const [p, r] = [clamp01(c.precision), clamp01(c.recall)];
     return s + (p + r > 0 ? (2 * p * r) / (p + r) : 0);
   }, 0);
+  // With no correct detections every cutoff ties at zero. The evaluator can
+  // report 1.00, but applying that cutoff would hide almost all predictions.
+  if (f1Sum === 0) return null;
   return { globalConf: roundConf(roundTo(ev.bestF1Conf, 1000)), macroF1: roundTo(f1Sum / evaluated.length, 10_000), classCount: evaluated.length };
 }
 
 /** Formats a server-computed `ThresholdCalibration` from `POST /api/val` for JSON download and Playground handoff. */
 export function formatServerCalibration(cal: ThresholdCalibration | undefined | null, classes: readonly string[]): ServerModelCalibration | null {
-  if (!cal || !isUnit(cal.global?.best_conf)) return null;
+  if (!cal || !isUnit(cal.global?.best_conf) || !isUnit(cal.global.best_f1) || cal.global.best_f1 === 0) return null;
   const byClass = new Map<number, (typeof cal.per_class)[number]>();
   for (const c of cal.per_class ?? []) {
     if (Number.isInteger(c.class) && c.class >= 0 && isUnit(c.best_conf) && !byClass.has(c.class)) byClass.set(c.class, c);

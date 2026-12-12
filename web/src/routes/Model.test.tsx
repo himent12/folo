@@ -37,6 +37,37 @@ async function open(id: string, customApi?: MockApi, waitEval = true) {
 }
 
 describe('Model: evaluation provenance, live dataset links, and trained duration', () => {
+  it('keeps Try available without recommending a cutoff when no detection was correct', async () => {
+    const sample = await api.modelEval('m_fast_n');
+    api.modelEval = async () => ({
+      ...sample, best_f1_conf: 1,
+      pr: sample.pr.map((c) => ({ ...c, ap50: 0, precision: c.precision.map(() => 0) })),
+      per_class: sample.per_class.map((c) => ({ ...c, precision: 0, recall: 0, map50: 0, map50_95: 0 })),
+    });
+    const { target } = await open('m_fast_n');
+    expect(textOf(q('#pr .no-threshold', target))).toContain('no useful confidence threshold');
+    expect(q('[data-apply-playground]', target)).toBeNull();
+    expect(q('a[href="#/playground?model=m_fast_n"]', target)).not.toBeNull();
+  });
+
+  it('opens the exact missed class on phones and restores each list entry point', async () => {
+    setViewportWidth(320, 640);
+    const { target } = await open('m_coco_s', api, false);
+    click(await until(() => q<HTMLButtonElement>('#model-sec-confusion', target), 'confusion tab'));
+    const mouse = () => qa<HTMLButtonElement>('#cm .rk', target).find((el) => textOf(el).includes('mouse missed'));
+    click(await until(mouse, 'ranked miss'));
+    await until(() => q('#cm .cell.pin', target), 'exact miss');
+    expect(textOf(q('#cm .readout', target))).toMatch(/mouse predicted as background:\s*110 of 240 \(46%\)/);
+    expect(document.activeElement).toBe(q('#cm .cell.pin', target));
+    click(q<HTMLButtonElement>('#cm .to-list', target)!);
+    await until(() => mouse() === document.activeElement, 'focus returned to ranked miss');
+    click(q<HTMLButtonElement>('#cm .explore', target)!);
+    await until(() => q('#cm .to-list', target) === document.activeElement, 'matrix controls');
+    expect(q('#cm .cell.pin', target)).toBeNull();
+    click(q<HTMLButtonElement>('#cm .to-list', target)!);
+    await until(() => q('#cm .explore', target) === document.activeElement, 'focus returned to Explore');
+  });
+
   it('names dataset/split/thresholds across val, train-only, imported, older-server, and removed datasets', async () => {
     const { target } = await open('m_fast_n');
     await until(() => textOf(q('#pr-title', target)).includes('fasteners'), "run's dataset");

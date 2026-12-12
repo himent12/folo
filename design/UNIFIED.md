@@ -118,7 +118,9 @@ hue. One rule at 3 classes and at 80. *From Studio → Desktop* (it drew every c
 beside it, and a Row % / Counts switch in the header. Studio chooses light or dark label ink against the active
 palette's ramp for both the matrix and benchmark heatmaps. In Desktop, page the two axes separately,
 keep **Missed** and the false-positive row visible and show exact values above the grid. Row percentages
-always use the full row, including classes on other pages.
+always use the full row, including classes on other pages. On phones, Studio starts with the ranked
+lists. Picking a result brings its classes into the grid and selects that cell. Keep the exact reading
+in view while moving across the grid and return focus to the original list action on the way back.
 
 ## 4. Screens
 
@@ -187,6 +189,8 @@ Details, a full-width panel of facts in three columns (architecture, input size,
 weights came from, what it was evaluated on, its id, its measured and reference latency). *Strip and the
 plot-with-its-legend panel from Desktop → Studio (its separate Per class panel and sticky Details rail go); the
 wider class table, the curve colours, the matrix and the Details facts from Studio → Desktop.*
+Offer a confidence threshold only if validation found a useful operating point. When every F1 score
+is zero, explain why there is no recommendation and keep **Try in Playground** available.
 
 **Benchmarks.** The list shows the benchmark, image source, image and class counts, conditions, entries,
 leader and date. Studio keeps the source name and kind together in the Images from column and omits a redundant
@@ -205,6 +209,7 @@ images in comparison mode. Keep A/B captions outside the image and the split han
 at 0% and 100%. Measure the split across the visible image, excluding the gutters. Keep both panes aligned
 when panning by keyboard or pointer. Show signed detection counts in neutral ink. More boxes can mean
 more false positives. Keep the inspected model’s name and confidence setting beside its results.
+In Desktop, use the count in either pane to open that model’s detections and focus the first result.
 *Arrangement from Desktop →
 Studio (its model picker sat in the page header, and the detections table under the image made the page two screens
 long).* Studio's phone layout keeps the bottom sheet, a labeled Replace action by the image and one Export

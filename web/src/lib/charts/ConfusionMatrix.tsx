@@ -118,11 +118,18 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
   onCleanup(() => scrollRaf && cancelAnimationFrame(scrollRaf));
   const onscroll = () => { if (!scrollRaf) scrollRaf = requestAnimationFrame(() => ((scrollRaf = 0), measureScroll())); };
   const behavior = (): ScrollBehavior => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth');
+  function scrollColumns(left: number) {
+    const motion = behavior();
+    root.scrollTo({ left, behavior: motion });
+    // For instant jumps, keep the controls ready for a second keystroke
+    // even if the browser has not delivered a scroll event yet.
+    if (motion === 'auto') measureScroll();
+  }
   const page = (dir: 1 | -1) => {
     const f = fit.peek(), r = range.peek();
-    if (f && r) root.scrollTo({ left: Math.max(0, (r.first - 1 + dir * f.cols) * (f.cell + 2)), behavior: behavior() });
+    if (f && r) scrollColumns(Math.max(0, (r.first - 1 + dir * f.cols) * (f.cell + 2)));
   };
-  const toEdge = (dir: 1 | -1) => root.scrollTo({ left: dir > 0 ? root.scrollWidth : 0, behavior: behavior() });
+  const toEdge = (dir: 1 | -1) => scrollColumns(dir > 0 ? root.scrollWidth : 0);
   const activate = (at: At) => { focus.set(at); hovered.set(at); pinned.set(at); };
   props.expose?.({
     reveal(r: number, c: number, block: ScrollLogicalPosition = 'center') {
@@ -183,7 +190,11 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
     const at = { r, c };
     focus.set(at);
     const next = root.querySelector<HTMLElement>(`[data-r="${r}"][data-c="${c}"]`);
-    if (next) (document.activeElement === next ? activate(at) : next.focus());
+    if (next) {
+      if (document.activeElement === next) activate(at);
+      else next.focus({ preventScroll: true });
+      next.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
   }
 
   const dotColor = (i: number) => { const id = i < p.classes.length ? (p.classIds?.[i] ?? i) : -1; return id >= 0 ? classColor(id) : 'var(--text-tertiary)'; };
@@ -200,13 +211,14 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
   }
 
   const readout = () => (
-    <p class="readout" class:faint={!activeHovered.get()} class:below={!!range.get()} id={`${uid}-readout`}>
+    <p class="readout" class:faint={!activeHovered.get()} class:tracker={fixed.get()} id={`${uid}-readout`}>
       {activeHovered.get() ? (
         <>
           <b>{names.get()[activeHovered.get()!.r]}</b> predicted as <b>{names.get()[activeHovered.get()!.c]}</b>:{' '}
-          <span class="num">{(p.matrix[activeHovered.get()!.r]?.[activeHovered.get()!.c] ?? 0).toLocaleString('en-US')}</span> of{' '}
-          <span class="num">{(rowSums.get()[activeHovered.get()!.r] ?? 0).toLocaleString('en-US')}</span> (
-          <span class="num">{`${sharePct(norm(activeHovered.get()!.r, activeHovered.get()!.c)) || '0'}%`}</span>)
+          <span class="num measure">
+            {(p.matrix[activeHovered.get()!.r]?.[activeHovered.get()!.c] ?? 0).toLocaleString('en-US')} of{' '}
+            {(rowSums.get()[activeHovered.get()!.r] ?? 0).toLocaleString('en-US')} ({sharePct(norm(activeHovered.get()!.r, activeHovered.get()!.c)) || '0'}%)
+          </span>
         </>
       ) : range.get() ? 'Tap a cell for its counts.' : 'Hover, tap or arrow through the cells for counts.'}
     </p>
@@ -263,15 +275,17 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
               <span aria-live="polite">{`Columns ${range.get()!.first}–${range.get()!.last} of ${n.get()}`}</span>
               <button type="button" class="pg" aria-label={`Next columns${range.get()!.last < n.get() ? ', up to background' : ''}`} disabled={range.get()!.last >= n.get()} onclick={() => page(1)}><ChevronRight size={16} aria-hidden="true" /></button>
             </div>
-            <span class="sep" aria-hidden="true">·</span>
-            {range.get()!.last < n.get() ? (
-              <button type="button" class="jump" aria-label="Jump to the background column (misses)" onclick={() => toEdge(1)}>Background<ChevronsRight size={14} aria-hidden="true" /></button>
-            ) : (
-              <button type="button" class="jump" onclick={() => toEdge(-1)}><ChevronsLeft size={14} aria-hidden="true" />First columns</button>
-            )}
+            <button
+              type="button" class="jump"
+              aria-label={range.get()!.last < n.get() ? 'Jump to the background column (misses)' : 'First columns'}
+              onclick={() => toEdge(range.get()!.last < n.get() ? 1 : -1)}
+            >
+              {range.get()!.last < n.get() ? <>Background<ChevronsRight size={14} aria-hidden="true" /></> : <><ChevronsLeft size={14} aria-hidden="true" />First columns</>}
+            </button>
           </div>
         </div>
       ) : null}
+      {fixed.get() ? readout() : null}
       <div
         class="cm"
         data-scrolls={fit.get() ? true : undefined}
@@ -304,7 +318,6 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
           )}
         </Index>
       </div>
-      {range.get() ? readout() : null}
       {p.scale ? (
         <div class="scale" aria-hidden="true">
           <span class="scale-name">Share of the true class</span>
@@ -318,7 +331,7 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
           </span>
         </div>
       ) : null}
-      {!range.get() ? readout() : null}
+      {!fixed.get() ? readout() : null}
     </>
   );
 }
@@ -361,8 +374,15 @@ css`
   .pg:disabled { color: var(--text-disabled); }
   .readout { margin-top: var(--space-3); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .ov { display: flex; align-items: center; gap: var(--space-2); min-height: 44px; margin-bottom: var(--space-3); }
-  .readout.below { min-height: calc(2 * var(--type-sm-line)); }
-  .ov .sep { color: var(--text-tertiary); }
+  .readout.tracker {
+    position: sticky; top: var(--size-topbar); z-index: 3; margin: 0; padding-block: var(--space-2);
+    background: var(--bg-panel); border-bottom: 1px solid var(--line-subtle); overflow-wrap: anywhere;
+  }
+  .fixed .cell { scroll-margin-top: calc(var(--pick-height, 0px) + 2 * var(--type-sm-line) + var(--space-4)); }
+  @media (max-width: 767px) {
+    .readout.tracker { top: calc(var(--size-topbar) + var(--pick-height, 0px)); min-height: calc(2 * var(--type-sm-line) + var(--space-4) + 1px); }
+  }
+  .measure { display: inline-block; color: var(--text-primary); }
   .jump { position: relative; display: inline-flex; align-items: center; gap: var(--space-1); justify-self: start; min-height: 28px; margin-left: calc(var(--space-2) * -1); padding: 0 var(--space-2); border-radius: var(--radius-sm); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-primary); }
   .jump:hover { background: var(--bg-hover); }
   .jump::after { content: ''; position: absolute; inset: -8px 0; }

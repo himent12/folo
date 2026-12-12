@@ -154,7 +154,11 @@ export default function Model() {
       const res = await hub.api.valModel({ model_id: mData.id, dataset_id: e.source.datasetId, split: e.source.split }, ctrl.signal);
       if (ctrl.signal.aborted || seq !== calSeq) return null;
       const formatted = formatServerCalibration(res.thresholds, mData.classes);
-      if (!formatted) { toast.error(new Error('Validation did not return calibrated per-class thresholds.'), 'Calibration unavailable', { key: 'model-thresholds' }); return null; }
+      if (!formatted) {
+        const why = res.thresholds?.global?.best_f1 === 0 ? 'Validation found no useful confidence threshold.' : 'Validation did not return calibrated per-class thresholds.';
+        toast.error(new Error(why), 'Calibration unavailable', { key: 'model-thresholds' });
+        return null;
+      }
       serverCal.set(formatted);
       return formatted;
     } catch (err) {
@@ -305,7 +309,7 @@ export default function Model() {
             {!phone.current ? <KpiSummary m={m()} source={source.get()} ev={ev.get()} head={head()} bind:helpOpen={helpOpen} /> : null}
             {notice.get() ? <Callout tone="warning" icon={TriangleAlert} title={notice.get()!.title} role="note" label="Evaluation split">{notice.get()!.why}</Callout> : null}
             {phone.current ? <div class="phone-pick" bind:offsetHeight={pickH}><Tabs label="Model sections" idPrefix="model-sec" bind:value={section} tabs={MODEL_SECTIONS} /></div> : null}
-            <div class="parts" id="model-sec-panel" role={phone.current ? 'tabpanel' : undefined} aria-labelledby={phone.current ? `model-sec-${section.get()}` : undefined} style={{ '--pick-bottom': phone.current ? `calc(var(--size-topbar) + var(--space-2) + ${pickH.get()}px)` : undefined }}>
+            <div class="parts" id="model-sec-panel" role={phone.current ? 'tabpanel' : undefined} aria-labelledby={phone.current ? `model-sec-${section.get()}` : undefined} style={{ '--pick-height': phone.current ? `${pickH.get()}px` : undefined }}>
               {phone.current ? <KpiSummary m={m()} source={source.get()} ev={ev.get()} head={head()} grid kpiFolded={phone.current} bind:kpiOpen={kpiOpen} bind:helpOpen={helpOpen} /> : null}
               <div class="part" class:off={!showing('curves')}>
                 <Panel
@@ -315,7 +319,11 @@ export default function Model() {
                   {ev.get() ? (
                     <>
                       <PrCurves classes={m().classes} ev={ev.get()!} map50={map50()} view={phone.current ? 'curves' : 'all'} bind:allCurves={allCurves} modeInHeader bind:selected={prSelected} bind:hovered={prHovered} onback={backTo.get() !== null ? backToClasses : undefined} />
-                      {operatingPoint.get() ? <ThresholdsBar operatingPoint={operatingPoint.get()!} calibrated={serverCal.get()} canCalibrate={canCalibrate.get()} calibrating={calibrating.get()} onCalibrate={() => void calibrateThresholds()} onDownload={() => void downloadThresholds()} onApplyPlayground={applyThresholdsInPlayground} /> : null}
+                      {operatingPoint.get() ? (
+                        <ThresholdsBar operatingPoint={operatingPoint.get()!} calibrated={serverCal.get()} canCalibrate={canCalibrate.get()} calibrating={calibrating.get()} onCalibrate={() => void calibrateThresholds()} onDownload={() => void downloadThresholds()} onApplyPlayground={applyThresholdsInPlayground} />
+                      ) : ev.get()!.bestF1Conf !== null ? (
+                        <p class="no-threshold">Validation found no useful confidence threshold. Use <b>Try</b> to inspect predictions with the usual Playground settings.</p>
+                      ) : null}
                     </>
                   ) : evalFallback(() => <div class="sk"><Skeleton h="24px" w="200px" /><Skeleton h="360px" /></div>)}
                 </Panel>
@@ -359,5 +367,9 @@ css`
   .phone-pick :global([role='tab']) { flex: 1; justify-content: center; }
   .parts { display: flex; flex-direction: column; gap: inherit; min-width: 0; }
   .sk { display: grid; gap: var(--space-2); padding: 0 var(--space-4) var(--space-4); }
-  @media (max-width: 767px) { .part :global(#pr) { scroll-margin-top: calc(var(--space-16) - var(--space-3)); } }
+  .no-threshold { padding: var(--space-3) var(--space-4); border-top: 1px solid var(--line-subtle); color: var(--text-secondary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
+  @media (max-width: 767px) {
+    .parts { --pick-bottom: calc(var(--size-topbar) + var(--pick-height, 0px) + var(--space-2)); }
+    .part :global(#pr), .part :global(#cm) { scroll-margin-top: var(--pick-height, 0px); }
+  }
 `;
