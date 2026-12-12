@@ -48,9 +48,12 @@ describe('ConfusionMatrix', () => {
     jump.focus();
     jump.click(); flushSync();
     expect(jump.textContent).toContain('First columns');
+    const labels = target.querySelector<HTMLElement>('.headers')!;
+    expect(labels.scrollLeft).toBe(34);
     expect(grid.querySelector('[tabindex="0"]')?.getAttribute('data-c')).toBe('2');
     jump.click(); flushSync();
     expect(grid.scrollLeft).toBe(0);
+    expect(labels.scrollLeft).toBe(0);
     expect(jump.textContent).toContain('Background');
     expect(document.activeElement).toBe(jump);
     expect(grid.querySelector('[tabindex="0"]')?.getAttribute('data-c')).toBe('0');

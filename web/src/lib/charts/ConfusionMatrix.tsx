@@ -325,7 +325,8 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
         aria-label={p.label}
         aria-describedby={`${uid}-readout`}
       >
-        <div class="tracks headers" role="row" ref={(el) => (header = el)} bind:offsetHeight={headerH}>
+        <div class="tracks headers" role="row" data-scrolls={fit.get() ? true : undefined}
+          ref={(el) => (header = el)} bind:offsetHeight={headerH}>
           <div class="corner" role="columnheader"><span>Predicted →</span><span>True ↓</span></div>
           <Index each={names.get()}>{(name, c) => <div class="colhead" role="columnheader" title={name()}><span class="dot" style:background={dotColor(c)}></span><span class="lbl">{name()}</span></div>}</Index>
         </div>
