@@ -139,6 +139,9 @@ rows and columns from Desktop → Studio; the trend from Studio → Desktop.*
 **Run.** Header as §2. Then, top to bottom:
 1. One KPI strip of five tiles: Epoch (with the progress rail), mAP50-95 (the change against the last epoch, the
    best), Precision / Recall, Throughput (with its sparkline), Time left (Duration when the run has ended).
+   Studio phones put time and elapsed duration on one line. Desktop moves secondary actions below the title
+   in compact windows. While inspecting a Desktop chart, show the epoch for that chart and label adjacent
+   readings as the latest values.
 2. Validation mAP (three fifths) beside Training loss (two fifths), plots 220 high.
 3. Precision / Recall beside Learning rate, in the same three fifths and two fifths so the gap between the
    panels runs straight down, plots 140 high. Studio's Learning rate panel has an LR / Throughput switch, which
@@ -187,14 +190,16 @@ wider class table, the curve colours, the matrix and the Details facts from Stud
 leader and date. Studio keeps the source name and kind together in the Images from column and omits a redundant
 kind for generated scenes. In compact rows the source can wrap. The leaderboard aligns confidence intervals on
 one scale. Phones retain a numeric mAP50–95 and 95% interval. Desktop pairs them in one column.
-Comparison plots support pointer, touch and keyboard readouts.
+Both clients show the total out of 100 and individual axes from 0 to 1. Changing the baseline preserves
+series colors and line patterns. Studio comparison plots support pointer, touch and keyboard readouts.
 
 **Playground.** One screen without scrolling at 1280 × 800. Header: title, one line, Open image. Left: the image
 panel, as tall as the window allows, its 40 px header holding the file, the timing, the count shown and the zoom
 controls. Right, a 320 px rail in this order: Model and Run on; Thresholds (Confidence, and Overlap and Max
 detections where the model uses them, their explanations as tooltips); the Labels / Scores / Ground truth switches;
 Detections (class, size, a confidence bar and its value; Studio's Classes filter and JSON as further tabs of this
-section; selecting a row selects its box); Timing. In Studio the zoom controls sit over the image. *Arrangement from Desktop →
+section; selecting a row selects its box); Timing. Studio docks zoom below the image on phones and below both images in comparison mode. Keep A/B
+captions outside the image and the split handle inside its bounds, even at 0% and 100%. *Arrangement from Desktop →
 Studio (its model picker sat in the page header, and the detections table under the image made the page two screens
 long).* Studio's phone layout keeps the bottom sheet, a labeled Replace action by the image and one Export
 menu for PNG and JSON. Selected boxes have handles and a halo so adjacent labels can stay legible.
@@ -217,7 +222,8 @@ or inspecting episodes. Use the same horizon measurements in World Models run an
 align branch previews to the same step. On touch screens, Studio lets a swipe scroll until the user chooses
 **Draw**. In Desktop, **Add box** focuses the canvas for arrow-key edits. Shortcuts keeps help nearby and
 compact windows have jumps between review and agent controls. In Studio, the World Playground shows when
-the live frame has keyboard focus. Escape releases it so page scrolling works again.
+the live frame has keyboard focus. Escape moves focus to Keyboard controls. On Desktop, a frame that fails to
+load leaves the last good image labeled with its own step until the next image arrives or the session resets.
 
 ## 5. What does not change
 

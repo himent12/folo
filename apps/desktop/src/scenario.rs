@@ -311,10 +311,10 @@ pub const ALL: &[&str] = &[
     "model+table-focus", "model+bottom", "playground", "playground+compare", "playground+nms",
     "playground+empty", "playground+light", "playground+canvas-focus", "settings", "settings+reference",
     "settings+bottom", "settings+bottom+light", "benchmarks", "benchmarks+light", "benchmarks+empty",
-    "bench-new", "bench", "bench+light", "bench-plan", "bench-design", "bench-design+proposal",
+    "bench-new", "bench", "bench+light", "bench+score-key", "bench-plan", "bench-design", "bench-design+proposal",
     "bench-loops", "bench-loop-new", "bench-entry", "bench-entry+light", "bench-entry+bottom",
     "bench-compare", "bench-compare+light", "bench-external", "labeling", "labeling+light", "label-job",
-    "label-job+light", "world", "overview+cloud", "runs+cloud", "settings+cloud", "settings+cloud+light",
+    "label-job+light", "label-job+review", "world", "world+light", "world+empty", "world+frame-error", "overview+cloud", "runs+cloud", "settings+cloud", "settings+cloud+light",
     "settings+cloud+empty", "settings+cloud+trouble", "settings+cloud+trouble+light", "cloud-connect",
     "cloud-connect+light", "cloud-connect+rejected", "cloud-connect+remote", "cloud-connect+remote+light",
     "cloud-connect+colab", "cloud-connect+colab+light",
@@ -341,6 +341,9 @@ const SCREEN_MODIFIERS: &[(&str, &[&str])] = &[
     ("settings", &["reference", "bottom"]),
     ("bench-design", &["proposal"]),
     ("bench-entry", &["bottom"]),
+    ("bench", &["score-key"]),
+    ("label-job", &["review"]),
+    ("world", &["frame-error"]),
     ("cloud-connect", &["remote", "colab", "rejected"]),
     ("run-cloud", &["syncing", "training", "released", "no-history"]),
 ];
@@ -554,8 +557,23 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
             preload_bench(app, &app.route.clone());
         } else if screen == "labeling" || screen == "label-job" {
             preload_label(app, &app.route.clone());
+            if s.has("review")
+                && let Route::LabelJob(id) = &app.route
+            {
+                app.label.selected_image = app
+                    .label
+                    .images
+                    .get(id)
+                    .and_then(Load::ready)
+                    .and_then(|images| {
+                        images
+                            .iter()
+                            .find(|im| !im.reviewed && im.status == crate::api::LabelImageStatus::Labeled)
+                    })
+                    .map(|im| im.id.clone());
+            }
         } else if screen == "world" {
-            preload_world(app);
+            preload_world(app, s.has("frame-error"));
         }
     }
     match screen {
@@ -677,6 +695,7 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
         ("log-focus", "log-scroll"),
         ("table-focus", "pc-row-1"),
         ("canvas-focus", "stage-canvas"),
+        ("score-key", "bench-score-key"),
     ]
     .into_iter()
     .find(|(part, _)| s.has(part))
@@ -767,7 +786,7 @@ fn preload_label(app: &mut FoloApp, route: &Route) {
     }
 }
 
-fn preload_world(app: &mut FoloApp) {
+fn preload_world(app: &mut FoloApp, fail_last_frame: bool) {
     use crate::api::*;
     preload_system(app);
     let api = app.store.api.clone();
@@ -806,6 +825,7 @@ fn preload_world(app: &mut FoloApp) {
             format: WorldStepFormat::Url,
         };
         if let Ok(mut sess) = api.world_create_session(&req) {
+            let mut previous = None;
             for act in [WorldAction::Discrete(1), WorldAction::Discrete(2), WorldAction::Discrete(1)] {
                 let sreq = WorldStepRequest {
                     action: act,
@@ -815,6 +835,9 @@ fn preload_world(app: &mut FoloApp) {
                     format: WorldStepFormat::Url,
                 };
                 if let Ok(res) = api.world_step_session(&sess.id, &sreq) {
+                    if fail_last_frame {
+                        previous = Some((sess.step, sess.frame.url.clone()));
+                    }
                     sess.step = res.step;
                     sess.frame = res.frame;
                     app.world.last_reward = res.reward;
@@ -826,12 +849,18 @@ fn preload_world(app: &mut FoloApp) {
                     }
                 }
             }
-            if let Some(key) = sess.frame.url.as_deref().and_then(crate::world::frame_key_from_url)
+            let (displayed, url) = if let Some(last) = previous {
+                app.world.session_error =
+                    Some(ApiError::new("bad_response", "Could not decode world session frame image"));
+                last
+            } else {
+                (sess.step, sess.frame.url.clone())
+            };
+            if let Some(key) = url.as_deref().and_then(crate::world::frame_key_from_url)
                 && let Ok(img_data) = api.world_session_frame(&sess.id, &key)
+                && let Some(image) = crate::store::world_frame_image(img_data)
             {
-                if let Some(image) = crate::store::world_frame_image(img_data) {
-                    app.world.set_session_frame(sess.step, image);
-                }
+                app.world.set_session_frame(displayed, image);
             }
             app.world.session = Some(sess);
         }

@@ -3,7 +3,7 @@ param([string[]]$Scenarios)
 
 $compact = @(
     "overview", "overview+empty", "overview+lost", "run-live", "run-live+light", "run-live+charts-focus",
-    "dataset", "playground", "playground+compare", "label-job", "bench", "world", "models", "new-run",
+    "dataset", "playground", "playground+compare", "label-job", "label-job+review", "bench", "bench+score-key", "bench-external", "bench-compare", "runs-compare", "run-done", "world", "world+empty", "world+frame-error", "models", "new-run",
     "settings+cloud", "settings+cloud+trouble", "cloud-connect", "cloud-connect+remote", "cloud-connect+colab",
     "new-run+cloud", "run-cloud+syncing", "run-cloud+training", "run-cloud+silent"
 )

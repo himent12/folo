@@ -26,9 +26,9 @@ Two folders are called `ui`: `src/ui/` is a module of this app (its stateless bu
 | `src/app/` | `FoloApp`, the root view: `Route` and navigation (`navigation.rs`), title bar and sidebar (`chrome.rs`), routing a route to its page and applying themes (`render.rs`), fetching and the live event pump (`data.rs`), dataset paging and card previews (`datasets.rs`: one small page per card, those with boxes first; a dataset's whole image list is read only when it is opened), finding or starting a server (`connection.rs`), actions and key bindings (`mod.rs`, `actions.rs`), lists/overlays/forms/playground state (`lists.rs`, `overlay_state.rs`, `new_run.rs`, `forms.rs`, `playground*.rs`); most of the app's behaviour tests (`tests.rs`, `*_tests.rs`, `world_tests/`) |
 | `src/screens/` | one folder per page, each `impl FoloApp` methods that return it: `overview/`, `datasets/` (the index, a dataset's images, statistics, class-balance & annotation quality strip in `balance.rs`, Health Report CSV/JSON export in `report.rs`, and verified `folo dataset` Curate, Convert & COCO Export CLI builder in `curate_cli/`), `runs/` (the list with v1/v2 family & scale filters, the live training dashboard with cloud spot preemption auto-resume status in `cloud.rs`, metrics CSV/JSON export & checkpoint CLI quick-copy in `export.rs`, per-image validation error explorer in `samples.rs`, and side-by-side Run Compare in `compare.rs` / `compare_data.rs`), `models/` (the list with v1/v2 family & scale filters, a model's evaluation with on-demand `POST /api/val` threshold calibration & Playground handoff in `pr.rs` / `detail.rs`, export, interactive Export / Validate (`--save-thresholds`) / Predict (`--thresholds`) CLI builder with selective-`f32` INT8 quantize presets in `export_builder/`, and side-by-side Model Compare with summary metrics, per-class AP deltas, and RFC 4180 CSV / GFM Markdown export in `compare/`), `bench/` (Benchmarks: the list, New benchmark supporting dataset splits, labeling jobs, and server-side generated scenes, a benchmark's leaderboard, external predictions import, side-by-side compare, plan and loops, an entry with error-analysis image filters and TP/FP/FN detail inspection in `entry_images.rs` / `entry_image_detail.rs` / `error_analysis.rs`), `playground/` (Single and side-by-side Model A/B Visual Compare with per-class confidence threshold overrides & `ThresholdCalibration` JSON import/copy/export in `thresholds.rs`, interactive `Both` / `Only A` / `Only B` class-diff filters and A/B JSON export in `compare.rs` / `compare_ui.rs`, multi-image / folder batch filmstrip, sequential Run All, and Batch QA filters (`All` / `With detections` / `Empty` / `By class`) in `batch.rs` / `batch_ui.rs`, plus annotated PNG, formatted JSON, and Batch JSON/CSV/Summary CSV export in `export.rs` / `batch_export.rs`), `label/` (Agent Labeling: job list, creation/import/export forms, interactive bounding-box review stage with draw, move, 8-handle resize, undo/redo, `1`–`9` class hotkeys, and sequence accelerators (`U` next unlabeled, `Ctrl+D` duplicate box, `P` copy previous frame) in `stage.rs` / `box_rail.rs` / `review.rs` / `notices.rs` / `filmstrip.rs` and agent panel), `world/` (World Models: interactive World Playground with model/checkpoint/env/seed/solver/denoise controls, rectangular W×H rendered frames, discrete & continuous actions, non-mutating counterfactual branching rollouts, and live KPI/sparkline strip in `playground.rs`, plus `datasets.rs`, `runs/` with New World Run W×H/SOTA/VAE/cloud controls in `new_run.rs` and rollout PSNR/SSIM decay & ACS diagnostic charts plus mid-run checkpoint Playground launch in `diagnostics.rs`, and `models.rs`), `settings/` (connection, throughput, cloud, appearance, shortcuts); `first_step.rs` is what an empty Runs or Models page asks for |
 | `src/overlays/` | what sits above the page: the command palette (`palette.rs`), the New run dialog (`new_run.rs`, `new_run_footer.rs`), the Generate synthetic, confirmation and cloud dialogs (`dialogs.rs`), the image inspector (`inspector.rs`, `inspector_ui.rs`), and toasts (`mod.rs`) |
-| `src/controls/` | focusable controls, each an `impl FoloApp` method taking a stable key (`mod.rs`, `inputs.rs`, `select.rs`): buttons, segmented, tabs, chips and switches, slider, select, search, tooltip, scroll |
+| `src/controls/` | focusable controls, each an `impl FoloApp` method taking a stable key (`mod.rs`, `inputs.rs`, `select.rs`), with public names and values for Windows in `accessibility.rs`: buttons, segmented, tabs, chips and switches, slider, select, search, tooltip, scroll |
 | `src/ui/` | the app's stateless pieces (`mod.rs`, `elements.rs`, `format.rs`, `scroll.rs`): type, surfaces, badges and status, metrics, legends, number and text formatting, motion |
-| `src/charts/` | canvas charts (`mod.rs`, `line.rs`, `axis.rs`, `marks.rs`, `series.rs`): line (raw + smoothed, area, markers, hover cursor), sparkline, histogram |
+| `src/charts/` | canvas charts (`mod.rs`, `line.rs`, `axis.rs`, `marks.rs`, `series.rs`): line (raw + smoothed, area, markers, hover cursor), sparkline, histogram and stable comparison colors |
 | `src/viz.rs` | images with detection boxes and label chips (the box spec of design/README.md) |
 | `src/store/` | client state (`mod.rs`, `live.rs`, `images.rs`): fetched values (`Load<T>`), live run data from the SSE events, the decoded-image cache, the "best model" rule |
 | `src/api/` | the `Backend` trait and wire types (`mod.rs`, with `pub mod types` re-exported from `crates/folo-api`), timestamps (`time.rs`); `http/`, the client of `folo serve` (`mod.rs` transport/SSE/images/inference, `server.rs`, which starts a local `folo serve`, and `refused.rs`, which tells a closed port on this machine at once); `mock/` and `mock_bench/`, the built-in demo |
@@ -186,18 +186,23 @@ Throughput appear when the server supports them. In **New run**, Model scale and
 controls. The summary stays visible as you scroll. To check provider setup, use `--scenario cloud-connect+remote`
 for a remote FOLO server and `--scenario cloud-connect+colab` for Colab.
 
-On Windows, [UI Automation](ui/README.md#windows-ui-automation) exposes the sidebar, buttons with static
-labels, icon buttons and named switches to assistive tools. Text fields, selects, charts and controls with
-dynamic labels are outside the current tree.
+On Windows, [UI Automation](ui/README.md#windows-ui-automation) exposes the sidebar, named buttons and
+switches, numeric New run fields, and selected sliders, dropdowns and segmented controls. Focus Training
+charts to read the epoch and values. Arrow keys move through measurements and switch metrics. Loss readings
+use raw values. Dropdowns announce positions so file paths and account names stay private. Custom canvases
+and controls without a public name still need the app’s keyboard shortcuts.
 
 In **Labeling**, filter by review status or class. **Add box** focuses the canvas for keyboard editing.
-Open **Shortcuts** for movement, resizing and selection keys. Small windows
+Open **Shortcuts** for movement, resizing and selection keys. Hover or focus a thumbnail to read the filename
+and its review status. Small windows
 let you jump between the image and **Agent** with **Back to review**. See the
 [labeling guide](../../docs/LABELING.md#review-in-folo-desktop) for the class picker and review workflow.
 
 In **World Models → Playground**, the live frame sits beside a directional pad for the built-in Arena actions.
 Click a direction or **No-op** to advance one step. Custom action sets keep their own controls. **Compare branches**
-previews different actions from that step without advancing the session. Use `--scenario world` for this layout.
+previews different actions from that step without advancing the session. If a new image fails to load,
+**Previous frame** identifies the step on screen. Reset clears the previous simulation’s image. Use
+`--scenario world` for this layout.
 
 ## Window
 
@@ -382,7 +387,8 @@ With a server that lists the `vision_bench` feature (docs/BENCH.md), **Benchmark
 the server's benchmarks and makes new ones (from a dataset split, or the labeled images of a labeling job, with the
 default plan). A benchmark's page has three underline tabs, each with its count:
 
-- **Leaderboard**: the entries ranked by score, with the five axes on the score's 0–100 scale, running entries with
+- **Leaderboard** ranks entries by total score out of 100. The five axes each run from 0 to 1.
+  Focus the information button beside the title for a key to the column names. The board shows running entries with
   their progress (live over the benchmark's event stream), **Compare** (2 to 4 finished entries side by side with a
   selectable baseline, 95% confidence intervals, robustness, calibration, self-labeling and per-class AP50-95),
   **Import predictions** (JSON/JSONL external predictions validated against the benchmark and uploaded in bounded
@@ -468,6 +474,9 @@ As [design/THEMES.md](../../design/THEMES.md) says, with Desktop's parts:
 
 `--scenario <name>` freezes the mock clock and puts the app in a state: a screen, an overlay, a hover. Names compose
 with `+` (`dataset+light`, `overview+empty`). `folo-desktop --list-scenarios` prints the review set.
+Use `world+frame-error` to check how the last loaded frame is identified after a failed update,
+`label-job+review` to inspect an unreviewed image, and `bench+score-key` to read the scoring guide.
+The compact review set covers all three at 960 × 620.
 
 ```powershell
 tools\shoot-all.ps1 -Dir shots\round1      # every scenario + the minimum and wide window sizes (PNGs in <W>x<H> folders)

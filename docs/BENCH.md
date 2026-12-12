@@ -281,9 +281,9 @@ from"). It can still be run with a confidence set by hand; the entry's label cha
 3. **Add entry.** A model of the server, an agent, or a file of predictions from anywhere else (Studio parses and
    validates external prediction files off the UI thread in a Web Worker, transferring bounded upload parts on demand
    so large files stay responsive, falling back to UI-thread parsing when a worker is unavailable or its transport
-   fails). The **leaderboard** ranks the entries by score, with the five axes and each entry's mAP interval on one
-   scale. On phones, Studio shows mAP50–95 and its 95% interval below each scored entry when available.
-   Desktop puts them together in a column. An overlap warns you to take small accuracy differences with care.
+   fails). The **leaderboard** ranks entries by total score out of 100. Both apps show each of the five axes on
+   a scale of 0 to 1. The interval belongs to mAP50–95. On phones, Studio shows mAP50–95 and its 95% interval below each scored entry when available.
+   Desktop puts them together in a column. Focus the information button by **Leaderboard** to read the axis names. An overlap warns you to take small accuracy differences with care.
    The Benchmarks list, leaderboard, and Compare views each export to
    CSV and JSON (with RFC-4180 quoting and spreadsheet formula neutralization).
 4. **Open an entry** for the whole result: where the score comes from, accuracy per class and object size, the
@@ -332,5 +332,6 @@ and rayon thread counts in `crates/folo-bench/tests/world_bench.rs`.
   scores; agent contestants, agent-designed plans and loops are Studio's, FOLO
   Desktop's and the HTTP API's. FOLO Desktop has the searchable/filterable/sortable benchmarks list,
   the sortable leaderboard with baseline pinning and expandable error details with error copy (models and agents), the
-  plan with severity preview chips and agent design, loops, and every entry's result with an entry image inspector
-  (apps/desktop/README.md, Benchmarks); external predictions and Compare are Studio's.
+  plan with severity preview chips and agent design, loops, and every entry's result with an entry image inspector.
+  Both apps can import external predictions and compare two to four entries. Each entry keeps its color when
+  you change the baseline. See [Desktop benchmarks](../apps/desktop/README.md#benchmarks).

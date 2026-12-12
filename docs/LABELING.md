@@ -38,17 +38,18 @@ images you may not share with them.
    shows progress, the tokens the agent reported, and the log. Stop ends the run at once and keeps what is done.
 4. **Review.** On a touch screen, tap a box to select it or swipe to scroll. Choose **Draw** to draw, move
    or resize by dragging, then **Done** to scroll again. **Add box** starts a box in the centre of the image.
-   Use **Next unlabeled** to jump to an image that still needs boxes.
+   Drag from the centre of a small box to move it, or from a handle to resize it. The header counts unsaved
+   boxes as you work. Use **Next unlabeled** to jump to an image that still needs boxes.
 
    With a keyboard, press `1`–`9` (or click the quick class
    bar) to switch the active drawing class or reclassify the selected box, `D` to duplicate the selected box, `P` (or
    **Copy prev**) to copy boxes from the nearest preceding labeled image in the current filter (falling back to the
    job's full image order when filtering to unlabeled images), `Delete`/`Backspace` to remove
-   it, arrow keys to nudge or `Alt`+arrows to resize (`Shift` for 10× steps), and `Ctrl+Z`/`⌘Z` to undo or
+   it, arrow keys to nudge or `Alt`+arrows to resize by one image pixel (`Shift` for ten), and `Ctrl+Z`/`⌘Z` to undo or
    `Ctrl+Shift+Z`/`Ctrl+Y` (`⌘Shift+Z`/`⌘Y`) to redo across up to 200 states per image (held-arrow nudges or resizes
    group into one step until released; desktop viewports also show a compact keyboard hint strip). Saving marks it as labeled by hand
-   and reviewed (Enter saves and opens the next image to review, Ctrl+S or ⌘S saves and stays; its tile then says
-   Edited and Reviewed). When the agent's boxes are right, **Looks right** (Enter) marks them reviewed and opens the next
+   and reviewed. With focus on the canvas, `Enter` saves and advances. `Ctrl+S` or `⌘S` saves and stays on
+   the image. Its tile then says Edited and Reviewed. When the agent's boxes are right, **Looks right** (Enter) marks them reviewed and opens the next
    image to review; the To review and Reviewed filters and the count in the header show how far you are. A save or
    a Looks right is made on the boxes you see: if another tab, the CLI or an agent changed them first, nothing is
    saved or marked, your edits stay, and the editor shows the new boxes to look at again. To ask the agent for
@@ -64,6 +65,8 @@ Open **Labeling**, choose a job and filter the images by review status or class.
 buttons to choose a drawing class or reclassify the selected box. For more than three classes, open the
 swatch menu. **Shortcuts** lists the keys for moving between images, editing boxes, saving and approving.
 In compact windows, **Agent** takes you to the labeling controls and **Back to review** returns to the image.
+Hover or focus a thumbnail for its filename and status. A check marks a reviewed image, a ring means it needs
+review, a clock means the agent is labeling it, a dot means pending, and a cross marks a failure.
 
 Choose **Add box** to place a box in the centre and focus the canvas. While the canvas has focus, press
 `N` to add another box, `[` or `]` to select a box, the arrow keys to move it and `Ctrl` + arrows to resize it.
