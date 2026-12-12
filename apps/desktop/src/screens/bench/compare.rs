@@ -306,13 +306,15 @@ impl FoloApp {
             );
         }
 
+        let exclude_ap: Vec<_> = shown.iter().zip(stale).map(|(e, old)| *old || !e.scored).collect();
         let make_row = |label: &str,
                         values: Vec<Option<f32>>,
+                        exclude: &[bool],
                         (dec, higher, bold): (usize, bool, bool),
                         fmt: fn(f32) -> String,
                         suf: &'static str| {
             let (best, base_val) =
-                (best_in_row(&values, stale, dec, higher), (!stale[0]).then_some(values[0]).flatten());
+                (best_in_row(&values, exclude, dec, higher), (!exclude[0]).then_some(values[0]).flatten());
             let mut row = hrow(&t, col_gap, 16.).py(px(10.)).child(
                 sm(if bold { t.text_primary } else { t.text_secondary }, label.to_string())
                     .when(bold, |d| d.font_weight(FontWeight::SEMIBOLD))
@@ -336,7 +338,7 @@ impl FoloApp {
                                 .when(bold || best[i], |d| d.font_weight(FontWeight::SEMIBOLD))
                                 .child(format!("{}{suf}", fmt(*v))),
                             );
-                        let delta = (i > 0 && !stale[i])
+                        let delta = (i > 0 && !exclude[i])
                             .then(|| base_val.map(|bv| delta_el(&t, *v, bv, dec, higher)))
                             .flatten();
                         vstack(1.).items_end().child(main).children(delta).into_any_element()
@@ -352,6 +354,7 @@ impl FoloApp {
             .child(make_row(
                 "Score",
                 finite_vals(shown, |e| e.score.as_ref().map(|s| s.total)),
+                stale,
                 (1, true, true),
                 score_text,
                 "",
@@ -361,6 +364,7 @@ impl FoloApp {
                     return make_row(
                         "Accuracy · mAP50-95",
                         finite_vals(shown, |e| axis_val(e, a).or(e.map50_95)),
+                        &exclude_ap,
                         (3, true, false),
                         f3,
                         "",
@@ -369,13 +373,15 @@ impl FoloApp {
                 make_row(
                     axis_name(a),
                     shown.iter().map(|e| axis_val(e, a)).collect(),
+                    stale,
                     (2, true, false),
                     |v| format!("{v:.2}"),
                     "",
                 )
             }));
         if speeds.iter().any(Option::is_some) {
-            rows = rows.child(make_row("Speed", speeds, (1, false, false), |v| format!("{v:.1}"), " ms"));
+            rows =
+                rows.child(make_row("Speed", speeds, stale, (1, false, false), |v| format!("{v:.1}"), " ms"));
         }
         panel_sub(&t, "Side by side", "Score out of 100 · axes from 0 to 1 · changes from the first column")
             .overflow_hidden()

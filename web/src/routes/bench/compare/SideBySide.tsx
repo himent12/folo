@@ -35,7 +35,8 @@ export default function SideBySide(props: SideBySideProps) {
   const baselineOptions = computed(() => props.shown.map((e) => ({ value: e.id, label: props.labelOf(e) })));
   let tableEl: HTMLTableElement | undefined;
   const diffOf = (row: () => Row, v: () => number, i: number) =>
-    props.old[i] || props.old[0] ? null : diffAsPrinted(v(), row().values[0] ?? null, row().d);
+    props.old[i] || props.old[0] || (row().key === 'accuracy' && (!props.shown[i]?.scored || !props.shown[0]?.scored))
+      ? null : diffAsPrinted(v(), row().values[0] ?? null, row().d);
 
   function swapBaseline(eid: string) {
     props.makeBaseline(eid);
@@ -355,7 +356,7 @@ css`
   .readings .score, .readings .sample { grid-column: 2; min-height: var(--type-sm-line); }
   .readings .score { font-weight: var(--weight-semibold); font-size: var(--type-md-size); line-height: var(--type-md-line); }
   .readings .sample { color: var(--text-secondary); }
-  .dots:has(.readings) li { scroll-margin-top: calc(var(--size-topbar) + var(--legend-h) + var(--space-2)); }
+  .dots:has(.readings) li { scroll-margin-top: calc(var(--legend-h) + var(--space-2)); }
   @media (max-width: 1279px) { .cmp .dd { display: block; min-width: 0; margin-left: 0; } }
   @media (max-width: 767px) {
     .sbs-export-actions :global(.btn) { --h: 44px; padding: 0 var(--space-2); }

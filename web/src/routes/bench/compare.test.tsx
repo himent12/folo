@@ -493,6 +493,18 @@ describe('Export, Markdown/CSV, and a11y', () => {
     await page(BenchCompare, '#/benchmarks/bn_3c90/compare?entries=be_f101,be_f102', 18);
     expect((q('.verdict', env.target)?.textContent?.match(/fasteners-s-v1 · score /g) ?? []).length).toBe(2);
   });
+
+  it('shows unscored intervals without treating single-point AP as a comparable result', async () => {
+    const entries = hub.api.benchEntries.bind(hub.api);
+    vi.spyOn(hub.api, 'benchEntries').mockImplementation(async (id, s) =>
+      (await entries(id, s)).map((e) => e.id === 'be_f102' ? { ...e, scored: false, map50_95: 0.99, ci95: [0.98, 1] as [number, number] } : e));
+    await page(BenchCompare, '#/benchmarks/bn_3c90/compare?entries=be_f101,be_f102', 18);
+    expect(qa('.iv-plot', env.target)).toHaveLength(2);
+    expect(q('.verdict', env.target).textContent).toBe('');
+    const row = qa('table.cmp tbody tr', env.target).find((x) => x.textContent?.includes('Accuracy'));
+    expect(row).toBeDefined();
+    expect(qa('.best, .dd', row!)).toHaveLength(0);
+  });
 });
 
 describe('CompareCli & buildBenchCompareCli', () => {

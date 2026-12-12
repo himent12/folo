@@ -112,6 +112,9 @@ fn compare_selection_caveats_intervals_agent_calibration_and_sse_cleanup() {
         ("be_ov".into(), "close".into(), Some(0.78), Some([0.72, 0.84]));
     let dom = intervals_domain(&[a.clone(), b_lo.clone()]).unwrap();
     assert!(dom.0 < 0.55 && dom.1 > 0.85);
+    let mut unscored = a.clone();
+    unscored.scored = false;
+    assert!(intervals_verdict(&[unscored, b_lo.clone()], bench).contains("confidence scores"));
     assert!(intervals_verdict(&[a.clone(), b_lo], bench).contains("non-overlapping"));
     assert!(intervals_verdict(&[a, b_ov], bench).contains("overlapping"));
     assert_eq!(

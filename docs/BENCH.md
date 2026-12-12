@@ -150,7 +150,8 @@ right.
   whether to believe its 0.9, the label chart what a confidence threshold costs in coverage.
 - Compare entries of one benchmark (one fingerprint). A score from another benchmark is another test.
 - A contestant without confidences has an AP made of one precision / recall point. Compare it with scored
-  entries on precision, recall and the self-labeling axis rather than on AP.
+  entries on precision, recall and the self-labeling axis. Studio and Desktop show its mAP interval for
+  reference and exclude it from mAP winner badges, deltas and interval verdicts.
 - With a few dozen images the intervals are wide. That is what they are for.
 
 ## Who can run

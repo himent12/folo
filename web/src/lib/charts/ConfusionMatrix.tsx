@@ -331,7 +331,7 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
       >
         <div class="tracks headers" role="row" data-scrolls={fit.get() ? true : undefined}
           ref={(el) => (header = el)} bind:offsetHeight={headerH}>
-          <div class="corner" role="columnheader"><span>Predicted →</span><span>True ↓</span></div>
+          <div class="corner" role="columnheader"><span>Predicted →</span><span>True ↓ · row %</span></div>
           <Index each={names.get()}>{(name, c) => <div class="colhead" role="columnheader" title={name()}><span class="dot" style:background={dotColor(c)}></span><span class="lbl">{name()}</span></div>}</Index>
         </div>
         <div class="tracks cm" data-scrolls={fit.get() ? true : undefined} class:more-r={moreRight.get()}
@@ -376,7 +376,7 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
 css`
   .row { display: contents; }
   .matrix { min-width: 0; }
-  .tracks { display: grid; grid-template-columns: minmax(64px, 96px) repeat(var(--n), minmax(22px, 1fr)); gap: 2px; font-size: var(--type-sm-size); line-height: var(--type-sm-line); overflow-x: auto; }
+  .tracks { display: grid; grid-template-columns: 96px repeat(var(--n), minmax(22px, 1fr)); gap: 2px; font-size: var(--type-sm-size); line-height: var(--type-sm-line); overflow-x: auto; }
   .headers { overflow: hidden; margin-bottom: 2px; background: var(--bg-panel); }
   .fixed .headers { position: sticky; z-index: 2; top: calc(var(--size-topbar) + var(--pick-height, 0px) + var(--readout-h)); box-shadow: 0 2px 0 var(--bg-panel); }
   .fixed .tracks { grid-template-columns: 96px repeat(var(--n), minmax(var(--min-cell), var(--max-cell))); overscroll-behavior-x: contain; scroll-padding-inline: 98px 24px; }

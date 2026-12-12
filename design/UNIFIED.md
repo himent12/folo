@@ -195,7 +195,8 @@ plot-with-its-legend panel from Desktop → Studio (its separate Per class panel
 wider class table, the curve colours, the matrix and the Details facts from Studio → Desktop.*
 Offer a confidence threshold only if validation found a useful operating point. When every F1 score
 is zero, explain why there is no recommendation and keep **Try in Playground** available. When the
-global threshold is useful, classes with no correct detections inherit it. In Desktop, **Try in Playground**
+global threshold is useful, classes with no correct detections inherit it. Apply this rule to imported
+validation results too. Keep explicit manual overrides intact. In Desktop, **Try in Playground**
 keeps the current settings. The precision–recall panel offers a separate action to apply best F1 or calibrated cutoffs.
 
 **Benchmarks.** The list shows the benchmark, image source, image and class counts, conditions, entries,

@@ -315,6 +315,13 @@ pub fn parse_thresholds_json(raw: &str, classes: &[String]) -> Result<ParsedThre
         });
     if is_val_metrics_only {
         let g = req_unit(root.get("best_f1_conf").unwrap(), "best_f1_conf")?;
+        if root.get("precision").and_then(Value::as_f64) == Some(0.)
+            && root.get("recall").and_then(Value::as_f64) == Some(0.)
+        {
+            return Err(
+                "Validation found no useful confidence threshold. Existing settings were kept.".into()
+            );
+        }
         warnings.push("No per-class best_conf entries found; applied global best_f1_conf only.".into());
         return Ok(ParsedThresholds { global_conf: Some(g), per_class: BTreeMap::new(), warnings });
     }
@@ -355,9 +362,19 @@ pub fn parse_thresholds_json(raw: &str, classes: &[String]) -> Result<ParsedThre
         global_conf = Some(req_unit(dv, "default_conf")?);
     }
 
+    // Desktop v1 manual exports use zero-valued measurement fields for CLI compatibility.
+    let no_point = root.get("global").and_then(|g| g.get("best_f1")).and_then(Value::as_f64) == Some(0.);
+    let manual = no_point
+        && root.get("schema").and_then(Value::as_str) == Some("folo.thresholds.v1")
+        && root.get("per_class").and_then(Value::as_array).is_some_and(|rows| {
+            rows.iter().all(|r| r["truths"].as_u64() == Some(0) && r["preds"].as_u64() == Some(0))
+        });
+    if no_point && !manual {
+        return Err("Validation found no useful confidence threshold. Existing settings were kept.".into());
+    }
     let mut per_class = BTreeMap::new();
     match root.get("per_class").filter(|v| !v.is_null()) {
-        Some(Value::Array(arr)) => parse_class_array(arr, classes, &mut per_class, &mut warnings)?,
+        Some(Value::Array(arr)) => parse_class_array(arr, classes, &mut per_class, &mut warnings, manual)?,
         Some(Value::Object(map)) => parse_class_map(map, classes, &mut per_class, &mut warnings, false)?,
         Some(_) => {
             return Err(
@@ -382,8 +399,10 @@ fn parse_class_array(
     classes: &[String],
     out: &mut BTreeMap<u32, f32>,
     warnings: &mut Vec<String>,
+    manual: bool,
 ) -> Result<(), String> {
     let mut seen = BTreeSet::new();
+    let mut tied = 0;
     for (i, entry) in arr.iter().enumerate() {
         let rec = entry.as_object().ok_or_else(|| format!("per_class[{i}] must be an object."))?;
         let class_id = match rec.get("class") {
@@ -429,7 +448,17 @@ fn parse_class_array(
         if !seen.insert(resolved) {
             return Err(format!("Duplicate per_class entry for class {resolved}."));
         }
+        if !manual && rec.get("best_f1").and_then(Value::as_f64) == Some(0.) {
+            tied += 1;
+            continue;
+        }
         out.insert(resolved, conf);
+    }
+    if tied > 0 {
+        let label = if tied == 1 { "class uses" } else { "classes use" };
+        warnings.push(format!(
+            "{tied} {label} the global threshold because validation found no correct detections."
+        ));
     }
     Ok(())
 }
@@ -799,6 +828,14 @@ mod tests {
         let (global, overrides) = calibration_to_overrides(&cal, &classes);
         assert_eq!(overrides, BTreeMap::from([(0, 0.28)]));
         assert_eq!(effective_conf(global.unwrap(), &overrides, 1), 0.38);
+        let raw = serde_json::to_string(&cal).unwrap();
+        let measured = parse_thresholds_json(&raw, &classes).unwrap();
+        assert_eq!(measured.global_conf, global);
+        assert_eq!(measured.per_class, overrides);
+        assert!(measured.warnings[0].contains("global threshold"));
+        let explicit = BTreeMap::from([(1, 1.)]);
+        let manual = export_thresholds_json(0.38, &explicit, &classes).unwrap();
+        assert_eq!(parse_thresholds_json(&manual, &classes).unwrap().per_class, explicit);
         let json = export_calibration_json(&cal, &classes).unwrap();
         let restored = parse_thresholds_json(&json, &classes).unwrap();
         assert_eq!((restored.global_conf, restored.per_class), (global, overrides));

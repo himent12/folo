@@ -315,14 +315,14 @@ impl FoloApp {
                                     .med(),
                                 )
                                 .children(chips)
+                                .when(extra > 0, |d| {
+                                    d.child(text(ty::XS, t.text_tertiary).child(format!("+{extra} more")))
+                                })
                                 .when(count < cal.per_class.len(), |d| {
                                     d.child(sm_wrap(
                                         t.text_secondary,
                                         "Classes with zero F1 use the global cutoff.",
                                     ))
-                                })
-                                .when(extra > 0, |d| {
-                                    d.child(text(ty::XS, t.text_tertiary).child(format!("+{extra} more")))
                                 }),
                         )
                         .child(copy_btn)

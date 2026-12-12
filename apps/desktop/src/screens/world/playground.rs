@@ -244,7 +244,16 @@ impl FoloApp {
             None => "–",
         };
         let live_readout = (short && has_session).then(|| {
-            sm(t.text_secondary, format!("Reward {reward_str}  ·  {lat_str} ms  ·  Done {done_str}")).tnum()
+            let state = match self.world.last_done {
+                Some(true) => "Episode ended",
+                Some(false) => "In progress",
+                None => "Ready",
+            };
+            sm(
+                t.text_secondary,
+                format!("Step {step_str}  ·  Reward {reward_str}  ·  {lat_str} ms  ·  {state}"),
+            )
+            .tnum()
         });
         let lat_points = Arc::new(self.world.latency_history.clone());
 
@@ -348,7 +357,11 @@ impl FoloApp {
         let stage_badge = match (&session_snap, busy) {
             (Some(s), _) if previous => badge(
                 t,
-                format!("Showing step {} · current {}", displayed_step.unwrap_or_default(), s.step),
+                if short {
+                    format!("Showing step {}", displayed_step.unwrap_or_default())
+                } else {
+                    format!("Showing step {} · current {}", displayed_step.unwrap_or_default(), s.step)
+                },
                 Tone::Warning,
             ),
             (Some(s), _) if missing_frame => badge(t, format!("Step {}", s.step), Tone::Warning),

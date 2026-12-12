@@ -165,8 +165,9 @@ export function compareState() {
     ];
   });
   const best = (key: string, values: (number | null)[], d: number) => {
-    const o = old.get();
-    return bestAsPrinted(values.map((v, i) => (o[i] ? null : v)), d, key === 'accuracy' ? shown.get().map((e, i) => (o[i] ? null : e.ci95)) : null);
+    const o = old.get(), entries = shown.get(), accuracy = key === 'accuracy';
+    const eligible = values.map((v, i) => o[i] || (accuracy && !entries[i]?.scored) ? null : v);
+    return bestAsPrinted(eligible, d, accuracy ? entries.map((e) => e.ci95) : null);
   };
   const pendingIds = () => pending.peek().map((e) => e.id);
   const makeBaseline = (eid: string) => setIds([eid, ...shown.peek().map((e) => e.id).filter((x) => x !== eid), ...pendingIds()]);
@@ -179,7 +180,8 @@ export function compareState() {
   const dropShown = (eid: string) => setIds([...shown.peek().map((e) => e.id).filter((x) => x !== eid), ...pendingIds()]);
 
   const ivDomain = computed(() => intervalDomain(shown.get().flatMap((e) => (e.ci95 ? [e.ci95] : []))));
-  const verdict = computed(() => intervalsVerdict(shown.get().filter((_, i) => !old.get()[i]).map((e) => ({ name: labelOf(e), map: e.map50_95 ?? 0, ci: e.ci95 }))));
+  const verdict = computed(() => intervalsVerdict(shown.get().flatMap((e, i) =>
+    e.scored && !old.get()[i] && e.map50_95 != null ? [{ name: labelOf(e), map: e.map50_95, ci: e.ci95 }] : [])));
   const condRows = computed(() => (bench() && loaded.get() ? conditionRows(bench()!.plan.conditions.map((c) => c.condition), res.get()) : []));
   const condDomain = computed(() => dotDomain(condRows.get().flatMap((r) => r.values)));
   const noRobust = computed(() => shown.get().filter((_, i) => !res.get()[i]?.robustness));

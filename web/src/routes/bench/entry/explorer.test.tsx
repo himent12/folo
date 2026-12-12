@@ -112,7 +112,7 @@ describe('bench/entry errorExport & ImagesSection explorer', () => {
     const dlg = await waitUntil(() => env.target.querySelector('dialog[open]'), 'image inspector modal');
     const listText = dlg.querySelector('.v-list')?.textContent ?? '';
     expect(listText).toContain('Class mismatch (GT: nut)'); expect(listText).toContain('Background FP'); expect(listText).toContain('Missed · pred bolt');
-    button('Errors', dlg.querySelector('[aria-label="Canvas box layers"]')!)!.click(); flush();
+    button('Error marks', dlg.querySelector('[aria-label="Canvas box layers"]')!)!.click(); flush();
     expect([dlg.querySelectorAll('.box .x').length, dlg.querySelectorAll('.box.plain-pred').length, dlg.querySelectorAll('.box.plain-truth').length]).toEqual([0, 2, 1]);
 
     api.benchEntryImages = vi.fn(async () => ({ total: 1, conf: 0.5, images: [sample[2]!] }));

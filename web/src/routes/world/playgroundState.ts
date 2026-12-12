@@ -696,7 +696,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
         }
         if (!alive || seq !== sessionSeq) return;
         cfBranches.set(views);
-        cfOrigin.set(origin);
+        cfOrigin.set(res.start_step);
         cfLatencyMs.set(res.latency_ms);
       } else {
         const res = await browser.rollout(branches, { solver: solver.peek(), denoiseSteps: denoiseSteps.peek() });

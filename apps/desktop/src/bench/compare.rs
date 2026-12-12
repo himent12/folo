@@ -170,7 +170,7 @@ pub fn intervals_domain(shown: &[BenchEntry]) -> Option<(f32, f32)> {
 pub fn intervals_verdict(shown: &[BenchEntry], bench: &Bench) -> String {
     let mut cur: Vec<(&BenchEntry, f32, [f32; 2])> = shown
         .iter()
-        .filter(|e| e.fingerprint == bench.fingerprint)
+        .filter(|e| e.scored && e.fingerprint == bench.fingerprint)
         .filter_map(|e| {
             let m = e.map50_95.filter(|v| v.is_finite())?;
             let ci = e.ci95.filter(|c| c[0].is_finite() && c[1].is_finite())?;
@@ -178,7 +178,7 @@ pub fn intervals_verdict(shown: &[BenchEntry], bench: &Bench) -> String {
         })
         .collect();
     if cur.len() < 2 {
-        return "Need at least two current-version entries with 95% intervals to judge separation."
+        return "To compare mAP, choose two current-version entries with confidence scores and 95% intervals."
             .to_string();
     }
     cur.sort_by(|a, b| b.1.total_cmp(&a.1));

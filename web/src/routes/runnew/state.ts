@@ -166,14 +166,8 @@ async function trainSizesOf(id: string, s: AbortSignal) {
 export function runNewState() {
   const q = untrack(() => router.route.query), query = q.toString(), fromId = q.get('from');
   const { own, draft } = initialDraftState(query, hub.server, fromId), init = parseInitialQuery(q, own, draft);
-  const datasetId = signal(init.datasetId), startEl = signal<HTMLElement>(), formEl = signal<HTMLFormElement>(), startVisible = signal(false);
+  const datasetId = signal(init.datasetId), startEl = signal<HTMLElement>(), formEl = signal<HTMLFormElement>();
   bindStartKeys(() => formEl.get(), () => router.go('/runs'));
-  effect(() => {
-    const el = startEl.get();
-    if (!el || typeof IntersectionObserver === 'undefined') return;
-    const io = new IntersectionObserver(([e]) => startVisible.set(!!e?.isIntersecting));
-    io.observe(el); return () => io.disconnect();
-  });
 
   const arch = signal<Arch>(init.arch), epochs = signal<number>(draft ? (draft.epochs as number) : 100), batch = signal(draft?.batch ?? '16');
   const imgsz = signal(init.imgsz), imgszChosen = signal(init.imgszChosen), device = signal(canonicalDevice(draft?.device ?? 'auto'));
@@ -497,7 +491,7 @@ export function runNewState() {
   const review = computed(() => reviewRows({ dataset: dataset.get(), errors: errors.get(), arch: arch.get(), epochs: epochs.get(), batchN: batchN.get(), imgszN: imgszN.get(), onCloud: onCloud.get(), cloudPick, deviceLabel: deviceLabelOf(device.get(), gpu.get(), system), deviceMsg: deviceMsg.get(), caps: caps.get(), ampOn: ampOn.get(), weights: weights.get(), picked: picked.get(), optimizer: optimizer.get(), e2e: e2e.get(), spotResumeOn: spotResumeOn.get() }));
 
   return {
-    datasetId, startEl, formEl, startVisible, arch, epochs, batch, imgsz, imgszChosen, device, optimizer, amp, e2e,
+    datasetId, startEl, formEl, arch, epochs, batch, imgsz, imgszChosen, device, optimizer, amp, e2e,
     lr0, seed, weights, name, nameEdited, augment, closeEdited, submitting, shortWhy, advancedOpen, augOpen, sumOpen,
     datasets, system, folo2Supported, cloudPick, cloudOn, spotResumeOn, onCloud, ahead, startLabel, taken, tp,
     prefilled, pendingWeights, dataset, weightChoices, otherChoices, publishedOptions, scoreCtx, startHint,

@@ -688,7 +688,8 @@ css`
     .nav :global(.next-unlabeled) { margin-left: auto; }
     .sel { order: -1; grid-template-columns: minmax(0, 1fr) auto; align-items: end; padding: var(--space-2); }
     .sel :global(.field) { grid-template-columns: auto minmax(0, 1fr); align-items: center; }
-    .sel-actions { flex-wrap: nowrap; gap: var(--space-1); }
+    .sel :global(.msg) { grid-column: 1 / -1; }
+    .sel-actions { align-self: start; flex-wrap: nowrap; gap: var(--space-1); }
     .sel-actions :global(.btn) { width: 44px; padding-inline: 0; gap: 0; }
     .box-action { display: none; }
     .nav :global(.btn) { min-width: 44px; min-height: 44px; }

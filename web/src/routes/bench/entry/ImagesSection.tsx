@@ -148,7 +148,7 @@ export default function ImagesSection(props: ImagesSectionProps) {
   const phone = new MediaQuery(media.phone, false);
   const errorFilter = signal<ErrorFilter>('all'), errorSort = signal<ErrorSort>('worst');
   const showTruth = signal(true), showPred = signal(true), showErrors = signal(true);
-  const layerDefs: readonly { label: string; sig: Signal<boolean> }[] = [{ label: 'GT', sig: showTruth }, { label: 'Pred', sig: showPred }, { label: 'Errors', sig: showErrors }];
+  const layerDefs: readonly { label: string; sig: Signal<boolean> }[] = [{ label: 'GT', sig: showTruth }, { label: 'Pred', sig: showPred }, { label: 'Error marks', sig: showErrors }];
 
   const images = signal<BenchEntryImage[]>([]), total = signal<number | null>(null), takenAt = signal<number | null>(null);
   const loading = signal(false), error = signal<unknown>(undefined), urls = signal<Record<string, string>>({});
@@ -194,7 +194,7 @@ export default function ImagesSection(props: ImagesSectionProps) {
       { value: 'all' as const, label: 'All', meta: meta(s.total) },
       { value: 'fn' as const, label: c ? 'FN' : 'Missed (FN)', meta: meta(s.withFn) },
       { value: 'fp' as const, label: c ? 'FP' : 'False pos (FP)', meta: meta(s.withFp) },
-      { value: 'errors' as const, label: c ? 'Errors' : 'Any error', meta: meta(s.withErrors) },
+      { value: 'errors' as const, label: 'Any error', meta: meta(s.withErrors) },
     ];
   });
   const ratio = computed(() => (images.get().length ? dominantAspect(images.get().map((im) => im.image)) : 4 / 3));
