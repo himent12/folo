@@ -127,6 +127,17 @@ fn high_temperature_preserves_mass_for_opposite_finite_returns() {
 }
 
 #[test]
+fn teacher_retains_small_gaps_on_a_large_common_return() {
+    let ac = learner(true);
+    let (x, _, _) = samples();
+    let gaps = Tensor::from_slice(&[0.0, 8., 0., 8., 0., 0.], [2, 3]).unwrap();
+    let shifted = gaps.add_scalar(100_000_016.).unwrap();
+    let (reference, _) = ac.distill_action_values(&x, &gaps, 1.25, None).unwrap();
+    let (actual, _) = ac.distill_action_values(&x, &shifted, 1.25, None).unwrap();
+    assert_close(&actual, &reference, 1e-6, 1e-6, "teacher translation invariance");
+}
+
+#[test]
 fn folded_export_rejects_bias_cancellation() {
     let ac = learner(true);
     let _ng = no_grad();

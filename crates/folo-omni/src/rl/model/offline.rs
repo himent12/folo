@@ -58,16 +58,14 @@ impl OmniActorCritic {
         let members = self.forward_q_critic_logits(features)?;
         with_autocast(false, || {
             let targets = match_dtype(&values.detach(), DType::F32)?;
-            // At low temperature, center first to avoid overflowing a large common
-            // return offset. At high temperature, divide first so opposite-sign
-            // extremes cannot overflow their difference. Scale both operands by
-            // a power of two for temperatures whose F32 reciprocal is subnormal.
+            // Keep small gaps on top of a large common return by centering before division.
+            // At high temperatures first scale by an exact power of two. Even opposite F32
+            // extremes can then be subtracted, and the reciprocal stays normal at MAX.
+            let center = |x: &Tensor| x.sub(&x.max(1, true)?);
             let logits = if temperature < 1.0 {
-                targets.sub(&targets.max(1, true)?)?.div_scalar(temperature)?
-            } else if temperature > f32::MIN_POSITIVE.recip() {
-                targets.mul_scalar(0.125)?.div_scalar(temperature * 0.125)?
+                center(&targets)?.div_scalar(temperature)?
             } else {
-                targets.div_scalar(temperature)?
+                center(&targets.mul_scalar(0.125)?)?.div_scalar(temperature * 0.125)?
             };
             let teacher = logits.softmax(1)?;
             let mut ce = teacher.mul(&policy.discrete_log_probs()?)?.sum(1, false)?.neg()?;
