@@ -180,11 +180,11 @@ impl Run<'_> {
         let im = &self.file.images[i];
         let (path, side) = (self.job.slot.image_path(im), self.job.agent.image_side());
         match self.passes[pass] {
-            None => agent_jpeg(&path, side),
+            None => agent_jpeg(&path, side).map_err(|why| format!("image '{}': {why}", im.id)),
             variant => {
                 let (img, _) = decode_variant(&path, &im.id, &im.boxes, variant, self.file.seed)
                     .map_err(|e| e.body.message)?;
-                agent_jpeg_of(img, side)
+                agent_jpeg_of(img, side).map_err(|why| format!("image '{}': {why}", im.id))
             }
         }
     }
@@ -200,7 +200,7 @@ impl Run<'_> {
                     jpegs.push(img.jpeg);
                 }
                 Err(why) => {
-                    self.batch.fail(format!("image '{}': {why}", self.file.images[i].id), None);
+                    self.batch.fail(why, None);
                     return;
                 }
             }
@@ -230,11 +230,11 @@ impl Run<'_> {
         let mut usage = LabelUsage::default();
         let result = self.batch.ask_batch(
             &*self.job.agent,
-            &req,
-            self.job.backoff,
+            (&req, self.job.backoff),
             &mut usage,
             |t| prompt::parse_scored_reply(t, &self.file.classes, &sizes),
             |_, _| {},
+            || {},
         );
         drop(scratch);
         self.settle(&unit, result, &usage);

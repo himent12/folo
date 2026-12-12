@@ -476,7 +476,7 @@ async fn consecutive_soft_failures_limits_and_status_overrides() {
         tag: &str,
         steps: Vec<Step>,
         n: u8,
-        calls: usize,
+        (calls, usage_calls): (usize, Option<u64>),
         failed: u64,
         err: &str,
         hint: Option<&str>,
@@ -490,6 +490,9 @@ async fn consecutive_soft_failures_limits_and_status_overrides() {
             (Some(LabelOutcome::Failed), calls, counts),
             "{tag}"
         );
+        if let Some(u) = usage_calls {
+            assert_eq!(run.usage.calls, u, "{tag}");
+        }
         assert!(run.error.as_deref().is_some_and(|e| e.starts_with(err)), "{tag}: {:?}", run.error);
         match hint {
             Some(p) => {
@@ -508,19 +511,19 @@ async fn consecutive_soft_failures_limits_and_status_overrides() {
         "label-transient-run",
         ov,
         5,
-        6,
+        (6, None),
         3,
         "3 calls in a row failed; the last one: API Error: 529",
         Some(BUSY),
     )
     .await;
-    chk_fail("label-usage-limit", vec![Step::Fail(lim)], 2, 1, 0, lim, Some(lim_h)).await;
-    chk_fail("label-status-hint", vec![Step::FailStatus(s503, 400)], 2, 1, 0, s503, None).await;
+    chk_fail("label-usage-limit", vec![Step::Fail(lim)], 2, (1, None), 0, lim, Some(lim_h)).await;
+    chk_fail("label-status-hint", vec![Step::FailStatus(s503, 400)], 2, (1, None), 0, s503, None).await;
     chk_fail(
         "label-garbage",
         garb,
         6,
-        3,
+        (3, Some(3)),
         2,
         "3 calls in a row failed; the last one: the reply has no JSON object",
         None,
@@ -530,7 +533,7 @@ async fn consecutive_soft_failures_limits_and_status_overrides() {
         "label-timeouts",
         vec![Step::Timeout, Step::Timeout, Step::Timeout],
         5,
-        3,
+        (3, None),
         3,
         "3 calls in a row failed; the last one: Claude Code did not answer",
         None,

@@ -322,9 +322,15 @@ impl Labeler {
                 );
                 return Err(e);
             }
-            let imgs: Vec<_> =
-                changed.iter().map(|(id, _, _)| Ok(state.image(state.record(id)?))).collect::<Result<_>>()?;
-            job.emit_images(&imgs);
+            if changed.len() > super::BULK_IMAGES {
+                job.emit(LabelEvent::Reload);
+            } else {
+                let imgs: Vec<_> = changed
+                    .iter()
+                    .map(|(id, _, _)| Ok(state.image(state.record(id)?)))
+                    .collect::<Result<_>>()?;
+                job.emit_images(&imgs);
+            }
             job.emit_job(&state);
         }
         let to_review = state

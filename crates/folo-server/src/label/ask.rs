@@ -63,17 +63,19 @@ impl BatchState {
     pub(crate) fn ask_batch<T>(
         &self,
         agent: &dyn Agent,
-        req: &AgentRequest<'_>,
-        backoff: Duration,
+        (req, backoff): (&AgentRequest<'_>, Duration),
         usage: &mut LabelUsage,
         read: impl FnMut(&str) -> Result<T, String>,
         mut on_again: impl FnMut(&str, Option<Duration>),
+        after_ask: impl FnOnce(),
     ) -> Option<Result<T, String>> {
         let on = |ev: Event<'_>| match ev {
             Event::Unreadable(why) => self.soft_failure(why, agent.hint(why)),
             Event::Again { why, wait } => on_again(why, wait),
         };
-        let (soft, fatal) = match ask(agent, req, backoff, usage, read, on) {
+        let raw = ask(agent, req, backoff, usage, read, on);
+        after_ask();
+        let (soft, fatal) = match raw {
             Ok(v) => {
                 self.soft_failures.store(0, Ordering::Relaxed);
                 return Some(Ok(v));
@@ -315,22 +317,30 @@ mod tests {
         let f_lim = Failure { used: used(1), ..Failure::new("You've hit your session limit") };
         let f_ov = Failure { used: used(1), ..Failure::new(OV) };
         let unr = |s: &str| Err(BatchError::Unreadable(format!("unreadable: {s}")));
-        for (steps, want_res, n, ev_n) in [
-            (&[Step::Fail(OV), Step::Fail("status 503 again")][..], Err(BatchError::Transient(f503)), 2, 1),
-            (&[Step::Fail(OV), Step::Fail("Please run /login")], Err(BatchError::Failed(f_login)), 2, 1),
-            (&[Step::Fail("You've hit your session limit")], Err(BatchError::Failed(f_lim)), 1, 0),
-            (&[Step::Fail(OV), Step::Reply("garbage"), Step::Fail(OV)], unr("garbage"), 2, 2),
+        for (steps, want_res, n, ev_n, unr_n) in [
+            (
+                &[Step::Fail(OV), Step::Fail("status 503 again")][..],
+                Err(BatchError::Transient(f503)),
+                2,
+                1,
+                0,
+            ),
+            (&[Step::Fail(OV), Step::Fail("Please run /login")], Err(BatchError::Failed(f_login)), 2, 1, 0),
+            (&[Step::Fail("You've hit your session limit")], Err(BatchError::Failed(f_lim)), 1, 0, 0),
+            (&[Step::Fail(OV), Step::Reply("garbage"), Step::Fail(OV)], unr("garbage"), 2, 2, 1),
             (
                 &[Step::Reply("garbage"), Step::Fail(OV), Step::Reply("{}")],
                 Err(BatchError::Transient(f_ov)),
                 2,
                 2,
+                1,
             ),
-            (&[Step::Reply("garbage"), Step::Reply("still garbage")], unr("still garbage"), 2, 3),
-            (&[Step::Fail(OV), Step::Timeout], Err(BatchError::Timeout), 2, 1),
+            (&[Step::Reply("garbage"), Step::Reply("still garbage")], unr("still garbage"), 2, 3, 2),
+            (&[Step::Fail(OV), Step::Timeout], Err(BatchError::Timeout), 2, 1, 0),
         ] {
             let a = run(steps, false);
-            assert_eq!((a.res, a.n, a.u, a.ev.len()), (want_res, n, used(n as u64), ev_n));
+            let got_unr = a.ev.iter().filter(|e| e.starts_with("Unreadable(")).count();
+            assert_eq!((a.res, a.n, a.u, a.ev.len(), got_unr), (want_res, n, used(n as u64), ev_n, unr_n));
         }
         let a = run(&[Step::Fail("Rate limit reached. Please try again in 0.2s.")], false);
         assert!(a.res.is_ok() && a.n == 2 && a.took >= Duration::from_millis(200));

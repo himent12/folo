@@ -190,8 +190,7 @@ impl Run<'_> {
         };
         let answer = self.batch.ask_batch(
             &*self.plan.agent,
-            &request,
-            self.plan.backoff,
+            (&request, self.plan.backoff),
             usage,
             |t| prompt::parse_reply(t, &self.classes, &batch.sizes),
             |why, wait| {
@@ -201,8 +200,8 @@ impl Run<'_> {
                 );
                 self.job.log(&mut self.job.lock(), LogLevel::Warn, format!("call {n}: {why}; {again}"));
             },
+            || self.notice(),
         );
-        self.notice();
         match answer {
             Some(Ok(labels)) => batch
                 .ids
@@ -401,7 +400,11 @@ fn agent_jpeg_verified(
     folo_data::guard::check(path).map_err(|e| e.to_string())?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let (_, _, decoded) =
-        read_verified_image(path, name, expected_size, expected_sha256, false).map_err(|e| e.to_string())?;
+        read_verified_image(path, name, expected_size, expected_sha256, false).map_err(|e| match e {
+            super::dataset::WriteError::Io(err) => format!("reading {}: {err}", path.display()),
+            super::dataset::WriteError::ContentChanged { .. } => format!("{e} to the job"),
+            other => other.to_string(),
+        })?;
     agent_jpeg_of(decoded, side)
 }
 
