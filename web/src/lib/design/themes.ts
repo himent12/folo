@@ -10,12 +10,10 @@ export interface ThemeCatalog { readonly dark: readonly Theme[]; readonly light:
 export type ImportResult = { file: string; ok: true; id: string; name: string; replaced: boolean } | { file: string; ok: false; error: string };
 type ThemeCheckResult = { ok: true; theme: CustomThemeFile } | { ok: false; error: string };
 
-export const THEME_FORMAT = 1, RESERVED_ID = 'system', THEME_FILE_MAX = 1 << 20;
-export const TOO_LARGE = '(file): larger than 1 MB; not a theme', NOT_UTF8 = '(file): not UTF-8 text';
-
+export const THEME_FILE_MAX = 1 << 20;
+const TOO_LARGE = '(file): larger than 1 MB; not a theme';
 const HEX = /^#(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$/, ID = new RegExp(themeIdPattern);
 const KEYS = ['folo_theme', 'id', 'name', 'mode', 'base', 'description', 'color'];
-const NAME_MAX = 40, DESCRIPTION_MAX = 120;
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const trim = (s: string) => s.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
 const cpLen = (s: string) => [...s].length;
@@ -23,11 +21,12 @@ const HIDDEN = /[\p{Cc}\p{Zl}\p{Zp}]|(?![\u200C\u200D])\p{Cf}/u;
 const VISIBLE = /(?![ᅟᅠㅤﾠ⠀])[\p{L}\p{N}\p{P}\p{S}]/u;
 const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isMeta = (k: string) => k.startsWith('$');
-const VAR = new Map(colorVars.map(([path, name]) => [path, name]));
+const VAR = new Map(colorVars);
 const msgOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const isBuiltinId = (id: string): id is ThemeId => (themeIds as readonly string[]).includes(id);
+const builtinTheme = (id: ThemeId): Theme => { const t = builtins[id]; return { id: t.id, name: t.name, mode: t.mode, description: t.description, custom: false, base: t.id, color: t.color, vars: [] }; };
 
 export const defaultThemeId = (mode: Mode): ThemeId => mode;
-export const isBuiltinId = (id: string): id is ThemeId => (themeIds as readonly string[]).includes(id);
 
 export function compareCodePoints(a: string, b: string): number {
   const x = a[Symbol.iterator](), y = b[Symbol.iterator]();
@@ -37,11 +36,6 @@ export function compareCodePoints(a: string, b: string): number {
     const d = p.value.codePointAt(0)! - q.value.codePointAt(0)!;
     if (d) return d;
   }
-}
-
-export function builtinTheme(id: ThemeId): Theme {
-  const t = builtins[id];
-  return { id: t.id, name: t.name, mode: t.mode, description: t.description, custom: false, base: t.id, color: t.color, vars: [] };
 }
 
 function merge(base: Record<string, unknown>, over: unknown, path: string): Record<string, unknown> {
@@ -76,18 +70,17 @@ function check(raw: unknown, imported: boolean): CustomThemeFile {
   if (!isObj(raw)) throw new Error('(file): must be a JSON object');
   for (const k of Object.keys(raw)) if (!isMeta(k) && !KEYS.includes(k)) throw new Error(`${k}: unknown key`);
   const need = (k: string) => { if (raw[k] === undefined) throw new Error(`${k}: required`); return raw[k]; };
-  if (need('folo_theme') !== THEME_FORMAT) throw new Error(`folo_theme: must be ${THEME_FORMAT}`);
+  if (need('folo_theme') !== 1) throw new Error('folo_theme: must be 1');
   const id = need('id');
   if (typeof id !== 'string' || !ID.test(id)) throw new Error('id: must be 1 to 40 characters of a-z, 0-9 and -, starting with a letter or digit');
   if (isBuiltinId(id)) throw new Error(`id: "${id}" is a built-in theme`);
-  if (id === RESERVED_ID) throw new Error(`id: "${RESERVED_ID}" is reserved`);
+  if (id === 'system') throw new Error('id: "system" is reserved');
   const name = need('name'), trimmed = typeof name === 'string' ? trim(name) : '';
-  if (!trimmed || cpLen(trimmed) > NAME_MAX) throw new Error(`name: must be 1 to ${NAME_MAX} characters`);
+  if (!trimmed || cpLen(trimmed) > 40) throw new Error('name: must be 1 to 40 characters');
   if (imported && HIDDEN.test(trimmed)) throw new Error('name: must not hold control or invisible characters');
   if (imported && !VISIBLE.test(trimmed)) throw new Error('name: must have a visible character');
-  const rawDescription = raw.description, description = typeof rawDescription === 'string' ? trim(rawDescription) : undefined;
-  if (rawDescription !== undefined && (description === undefined || cpLen(description) > DESCRIPTION_MAX))
-    throw new Error(`description: must be at most ${DESCRIPTION_MAX} characters`);
+  const rawDesc = raw.description, description = typeof rawDesc === 'string' ? trim(rawDesc) : undefined;
+  if (rawDesc !== undefined && (description === undefined || cpLen(description) > 120)) throw new Error('description: must be at most 120 characters');
   const mode = need('mode');
   if (mode !== 'dark' && mode !== 'light') throw new Error('mode: must be "dark" or "light"');
   const base = raw.base;
@@ -96,7 +89,7 @@ function check(raw: unknown, imported: boolean): CustomThemeFile {
     if (builtins[base].mode !== mode) throw new Error(`base: "${base}" is a ${builtins[base].mode} theme, not ${mode}`);
   }
   const color = raw.color;
-  if (color !== undefined) merge(builtins[(base as ThemeId | undefined) ?? defaultThemeId(mode)].color as unknown as Record<string, unknown>, color, 'color');
+  if (color !== undefined) merge(builtins[(base as ThemeId | undefined) ?? mode].color as unknown as Record<string, unknown>, color, 'color');
   return {
     folo_theme: 1, id, name: trimmed, mode,
     ...(base !== undefined ? { base: base as ThemeId } : {}),
@@ -117,11 +110,9 @@ export function parseThemeFile(text: string): ThemeCheckResult {
   catch (e) { return { ok: false, error: `(file): not valid JSON (${(e as Error).message})` }; }
 }
 
-export function parseThemeBytes(bytes: Uint8Array): ThemeCheckResult {
+function parseThemeBytes(bytes: Uint8Array): ThemeCheckResult {
   const body = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? bytes.subarray(3) : bytes;
-  let text: string;
-  try { text = utf8.decode(body); } catch { return { ok: false, error: NOT_UTF8 }; }
-  return parseThemeFile(text);
+  try { return parseThemeFile(utf8.decode(body)); } catch { return { ok: false, error: '(file): not UTF-8 text' }; }
 }
 
 export async function readThemeFile(f: File): Promise<ParsedFile> {
@@ -136,17 +127,12 @@ export async function readThemeFile(f: File): Promise<ParsedFile> {
   catch (e) { return { file, ok: false, error: `(file): couldn't check (${msgOf(e)})` }; }
 }
 
-function leaves(color: Record<string, unknown>, prefix = ''): [string, unknown][] {
-  const out: [string, unknown][] = [];
-  for (const [k, v] of Object.entries(color)) {
-    if (isMeta(k)) continue;
-    const path = prefix ? `${prefix}.${k}` : k;
-    if (Array.isArray(v)) v.forEach((x, i) => out.push([`${path}.${i}`, x]));
-    else if (isObj(v)) out.push(...leaves(v, path));
-    else out.push([path, v]);
-  }
-  return out;
-}
+const leaves = (color: Record<string, unknown>, pre = ''): [string, unknown][] =>
+  Object.entries(color).flatMap(([k, v]): [string, unknown][] => {
+    if (isMeta(k)) return [];
+    const path = pre ? `${pre}.${k}` : k;
+    return Array.isArray(v) ? v.map((x, i) => [`${path}.${i}`, x]) : isObj(v) ? leaves(v, path) : [[path, v]];
+  });
 
 export const cssVarsOf = (color: Record<string, unknown>): [string, string][] =>
   leaves(color).flatMap(([path, v]): [string, string][] => {
@@ -155,27 +141,13 @@ export const cssVarsOf = (color: Record<string, unknown>): [string, string][] =>
   });
 
 export function customTheme(file: CustomThemeFile): Theme {
-  const base = file.base ?? defaultThemeId(file.mode), over = file.color ?? {};
+  const base = file.base ?? file.mode, over = file.color ?? {};
   return {
     id: file.id, name: file.name, mode: file.mode, description: file.description ?? '', custom: true, base,
     color: merge(builtins[base].color as unknown as Record<string, unknown>, over, 'color') as unknown as Palette,
     vars: cssVarsOf(over),
   };
 }
-
-export function resolveTheme(id: string, mode: Mode, customs: readonly CustomThemeFile[]): Theme {
-  if (isBuiltinId(id) && builtins[id].mode === mode) return builtinTheme(id);
-  const c = customs.find((t) => t.id === id && t.mode === mode);
-  return c ? customTheme(c) : builtinTheme(defaultThemeId(mode));
-}
-
-export function findTheme(id: string, customs: readonly CustomThemeFile[]): Theme | undefined {
-  if (isBuiltinId(id)) return builtinTheme(id);
-  const c = customs.find((t) => t.id === id);
-  return c ? customTheme(c) : undefined;
-}
-
-export const themesFor = (mode: Mode, customs: readonly CustomThemeFile[]): readonly Theme[] => themeCatalog(customs)[mode];
 
 export function themeCatalog(customs: readonly CustomThemeFile[]): ThemeCatalog {
   const byId = new Map<string, Theme>(themeIds.map((id) => [id, builtinTheme(id)]));

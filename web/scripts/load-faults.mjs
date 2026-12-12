@@ -6,10 +6,7 @@ import { join, resolve } from 'node:path';
 import { isMain, launchBrowser, opt, rootFrom, serveVite } from './entries.mjs';
 
 /** What the reference `sheets` (`/assets/<name>-<hash>.css`) of screen `title` lacks (`<title>-*.css` and `shared-*.css`). @param {string} title @param {string[]} sheets */
-export function referenceGaps(title, sheets) {
-  const has = (/** @type {string} */ name) => sheets.some((s) => new RegExp(`/assets/${name}-[^/]+\\.css$`).test(s));
-  return [`${title}-*.css`, 'shared-*.css'].filter((n) => !has(n.slice(0, -'-*.css'.length)));
-}
+export const referenceGaps = (title, sheets) => [`${title}-*.css`, 'shared-*.css'].filter((n) => !sheets.some((s) => new RegExp(`/assets/${n.slice(0, -6)}-[^/]+\\.css$`).test(s)));
 
 if (isMain(import.meta.url)) {
   const root = rootFrom(import.meta.url), args = process.argv.slice(2), shard = process.env.FOLO_QA_SHARD;
@@ -37,25 +34,20 @@ if (isMain(import.meta.url)) {
       const title = document.querySelector('.page h1')?.textContent?.trim();
       if (!title) return;
       if (!(title in said) && document.body?.innerText.includes('Could not load this screen')) said[title] = true;
-      if (!(title in atShow))
-        atShow[title] = /** @type {HTMLLinkElement[]} */ ([...document.querySelectorAll('link[rel=stylesheet]')]).filter((l) => sheets.get(l) === 'load' && applies(l)).map((l) => new URL(l.href).pathname);
+      if (!(title in atShow)) atShow[title] = /** @type {HTMLLinkElement[]} */ ([...document.querySelectorAll('link[rel=stylesheet]')]).filter((l) => sheets.get(l) === 'load' && applies(l)).map((l) => new URL(l.href).pathname);
     }).observe(document, { childList: true, subtree: true, characterData: true });
   };
 
-  const state = (/** @type {import('playwright-core').Page} */ page) =>
-    page.evaluate(() => {
-      const links = /** @type {HTMLLinkElement[]} */ ([...document.querySelectorAll('link[rel=stylesheet]')]), w = /** @type {any} */ (window);
-      const outcome = /** @type {WeakMap<Element, 'load' | 'error'>} */ (w.__sheets), applies = /** @type {(l: HTMLLinkElement) => boolean} */ (w.__applies);
-      const path = (/** @type {HTMLLinkElement} */ l) => new URL(l.href).pathname, title = document.querySelector('.page h1')?.textContent?.trim() ?? '';
-      return {
-        title, failed: document.body.innerText.includes('Could not load this screen'), said: title in w.__said,
-        conn: document.querySelector('.conn .label')?.textContent?.trim() ?? '',
-        sheets: [...new Set(links.filter((l) => outcome.get(l) === 'load' && applies(l)).map(path))],
-        dead: links.filter((l) => outcome.get(l) === 'error').map(path),
-        loading: links.filter((l) => !outcome.has(l)).map(path),
-        inert: links.filter((l) => outcome.get(l) === 'load' && !applies(l)).map(path),
-      };
-    });
+  const state = (/** @type {import('playwright-core').Page} */ page) => page.evaluate(() => {
+    const links = /** @type {HTMLLinkElement[]} */ ([...document.querySelectorAll('link[rel=stylesheet]')]), w = /** @type {any} */ (window);
+    const outcome = /** @type {WeakMap<Element, 'load' | 'error'>} */ (w.__sheets), applies = /** @type {(l: HTMLLinkElement) => boolean} */ (w.__applies);
+    const path = (/** @type {HTMLLinkElement} */ l) => new URL(l.href).pathname, title = document.querySelector('.page h1')?.textContent?.trim() ?? '';
+    return {
+      title, failed: document.body.innerText.includes('Could not load this screen'), said: title in w.__said, conn: document.querySelector('.conn .label')?.textContent?.trim() ?? '',
+      sheets: [...new Set(links.filter((l) => outcome.get(l) === 'load' && applies(l)).map(path))], dead: links.filter((l) => outcome.get(l) === 'error').map(path),
+      loading: links.filter((l) => !outcome.has(l)).map(path), inert: links.filter((l) => outcome.get(l) === 'load' && !applies(l)).map(path),
+    };
+  });
 
   /** @param {import('playwright-core').Page} page @param {(s: Awaited<ReturnType<typeof state>>) => boolean} ok @param {string} [orError] */
   async function until(page, ok, orError, ms = 15_000) {
@@ -67,10 +59,8 @@ if (isMain(import.meta.url)) {
     }
     return s;
   }
-
   const showing = (/** @type {string} */ title) => (/** @type {Awaited<ReturnType<typeof state>>} */ s) => s.title === title && !s.failed && s.conn === 'Demo data';
   const ordered = (/** @type {string[]} */ sheets) => sheets.filter((f) => /\/assets\/(index|shared|Overview|Settings)-[^/]+\.css$/.test(f));
-
   async function retryIfThere(/** @type {import('playwright-core').Page} */ page, ms = 5_000) {
     const button = page.getByRole('button', { name: 'Retry' }).first();
     for (const end = Date.now() + ms; Date.now() < end; ) {
@@ -108,18 +98,16 @@ if (isMain(import.meta.url)) {
     browser = await launchBrowser();
 
     /** @type {Record<string, string[]>} */ const clean = {}, cleanOrder = {};
-    for (const sc of SCREENS) {
-      await withWatched(browser, async (_ctx, page) => {
-        await page.goto(`${base}/?mock=1${sc.hash}`);
-        const s = await until(page, showing(sc.title));
-        if (!showing(sc.title)(s)) throw new Error(`a clean load of ${sc.hash} never showed: ${JSON.stringify(s)}`);
-        const at = await page.evaluate((t) => /** @type {any} */ (window).__atShow[t], sc.title);
-        if (!at?.length) throw new Error(`a clean load of ${sc.hash}: no stylesheet loaded when it showed`);
-        const gaps = referenceGaps(sc.title, at);
-        if (gaps.length) throw new Error(`a clean load of ${sc.hash}: ${gaps.join(' and ')} had not loaded when it showed (${at.join(', ')})`);
-        clean[sc.hash] = at;
-      });
-    }
+    for (const sc of SCREENS) await withWatched(browser, async (_ctx, page) => {
+      await page.goto(`${base}/?mock=1${sc.hash}`);
+      const s = await until(page, showing(sc.title));
+      if (!showing(sc.title)(s)) throw new Error(`a clean load of ${sc.hash} never showed: ${JSON.stringify(s)}`);
+      const at = await page.evaluate((t) => /** @type {any} */ (window).__atShow[t], sc.title);
+      if (!at?.length) throw new Error(`a clean load of ${sc.hash}: no stylesheet loaded when it showed`);
+      const gaps = referenceGaps(sc.title, at);
+      if (gaps.length) throw new Error(`a clean load of ${sc.hash}: ${gaps.join(' and ')} had not loaded when it showed (${at.join(', ')})`);
+      clean[sc.hash] = at;
+    });
     await withWatched(browser, async (_ctx, page) => {
       await page.goto(`${base}/?mock=1${SCREENS[0].hash}`);
       for (const [i, sc] of SCREENS.entries()) {
@@ -169,9 +157,8 @@ if (isMain(import.meta.url)) {
           const want = clean[sc.hash].filter((f) => !(c.gone && f === failed));
           s = await until(page, (x) => showing(sc.title)(x) && want.every((f) => x.sheets.includes(f)));
           if (!showing(sc.title)(s)) fail(`${sc.hash} did not show: title "${s.title}", load error ${s.failed}, footer "${s.conn}"`);
-          const missing = want.filter((x) => !s.sheets.includes(x));
+          const missing = want.filter((x) => !s.sheets.includes(x)), order = ordered(s.sheets), inOrder = cleanOrder[sc.hash].filter((f) => order.includes(f));
           if (missing.length) fail(`${sc.hash} without ${missing.map((x) => (s.inert.includes(x) ? `${x} (loaded, does not apply)` : x)).join(', ')}`);
-          const order = ordered(s.sheets), inOrder = cleanOrder[sc.hash].filter((f) => order.includes(f));
           if (order.filter((f) => inOrder.includes(f)).join() !== inOrder.join()) fail(`${sc.hash}: stylesheets in the order ${order.join(', ')}; a clean load: ${inOrder.join(', ')}`);
           const dead = s.dead.filter((x) => !(c.gone && x === failed));
           if (dead.length) fail(`${sc.hash} has a failed stylesheet link: ${dead.join(', ')}`);

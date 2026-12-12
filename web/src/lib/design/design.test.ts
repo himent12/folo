@@ -6,44 +6,41 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { jsonProblem } from '../../../../design/json-scan.mjs';
 import { PrefsStore, THEMES_KEY } from '../prefs';
 import { applyTheme } from './applyTheme';
-import { checkCustomTheme, compareCodePoints, cssVarsOf, customTheme, findTheme, importThemes, parseThemeFile, readStoredThemes, readThemeFile, resolveTheme, themesFor, type CustomThemeFile, type ParsedFile } from './themes';
+import { checkCustomTheme, compareCodePoints, cssVarsOf, customTheme, importThemes, parseThemeFile, readStoredThemes, readThemeFile, themeCatalog, type CustomThemeFile, type ParsedFile } from './themes';
 import { colorVars, themeIdPattern, themeIds, themes } from './tokens';
 
 const designDir = resolve(process.cwd(), '../design');
-const html = readFileSync(resolve(process.cwd(), 'index.html'), 'utf8');
-const source = /<script id="first-paint">([\s\S]*?)<\/script>/.exec(html)![1]!;
+const source = /<script id="first-paint">([\s\S]*?)<\/script>/.exec(readFileSync(resolve(process.cwd(), 'index.html'), 'utf8'))![1]!;
 type Case = { what: string; theme?: unknown; text?: string; hex?: string };
 const cases = JSON.parse(readFileSync(resolve(designDir, 'theme-cases.json'), 'utf8')) as {
   invalid: (Case & { error: string })[];
   valid: (Case & { expect: { base: string; name: string; description?: string; color: Record<string, unknown> } })[];
 };
 
-const root = document.documentElement;
-const J = JSON.stringify;
+const root = document.documentElement, J = JSON.stringify;
 const night = { folo_theme: 1, id: 'night', name: 'Night', mode: 'dark', base: 'midnight', color: { $c: 1, bg: { app: '#0B0D12' }, chart: { series: ['#000001', '#000002', '#000003', '#000004', '#000005', '#000006'], area_opacity: 0.3 } } };
 const pale = { folo_theme: 1, id: 'pale', name: 'Pale', mode: 'light', color: { text: { primary: '#111111' } } };
 const malformed = { ...night, color: { 'bg.app': '#123456', space: { '4': 999 }, 'size-sidebar': 123 } };
 const mkFile = (over: Partial<CustomThemeFile> = {}): CustomThemeFile => ({ folo_theme: 1, id: 'night', name: 'Night', mode: 'dark', ...over });
-
-const state = () => {
-  const vars = Array.from({ length: root.style.length }, (_, i) => root.style.item(i)).filter((n) => n.startsWith('--')).sort();
-  return { theme: root.dataset.theme, themeId: root.dataset.themeId, vars: vars.map((n) => [n, root.style.getPropertyValue(n)]) };
-};
+const state = () => ({
+  theme: root.dataset.theme, themeId: root.dataset.themeId,
+  vars: Array.from({ length: root.style.length }, (_, i) => root.style.item(i)).filter((n) => n.startsWith('--')).sort().map((n) => [n, root.style.getPropertyValue(n)]),
+});
 const reset = () => { root.removeAttribute('style'); delete root.dataset.theme; delete root.dataset.themeId; };
 const runScript = () => new Function(source)();
 const firstPaint = () => (reset(), runScript(), state());
 const app = () => (reset(), applyTheme(root, new PrefsStore().activeTheme), state());
 const osDark = (dark: boolean) => vi.stubGlobal('matchMedia', (q: string) => ({ matches: dark && q.includes('dark'), media: q, addEventListener() {}, removeEventListener() {} }));
-const store = (stored: Record<string, string>) => Object.entries(stored).forEach(([k, v]) => localStorage.setItem(k, v));
+const store = (s: Record<string, string>) => Object.entries(s).forEach(([k, v]) => localStorage.setItem(k, v));
 
 describe('custom theme validation, resolution, and importing (design/theme-cases.json)', () => {
   const bytesOf = (c: Case) => (c.hex !== undefined ? Uint8Array.from(c.hex.match(/../g)!.map((h) => parseInt(h, 16))) : c.text !== undefined ? new TextEncoder().encode(c.text) : undefined);
-  async function check(c: Case) {
+  const check = async (c: Case) => {
     const bytes = bytesOf(c);
     if (!bytes) return checkCustomTheme(c.theme);
     const { file: _, ...r } = await readThemeFile(new File([bytes], 'case.json', { type: 'application/json' }));
     return r;
-  }
+  };
   const sameError = (got: string, want: string) => got === want || (want === '(file): not valid JSON' && got.startsWith(`${want} (`));
   const at = (o: unknown, path: string) => path.split('.').reduce<unknown>((v, k) => (v as Record<string, unknown> | undefined)?.[k], o);
 
@@ -73,12 +70,10 @@ describe('custom theme validation, resolution, and importing (design/theme-cases
 
     const big = new File(['{}'.padEnd((1 << 20) + 1, ' ')], 'big.json');
     big.arrayBuffer = () => Promise.reject(new Error('a refused file was read'));
+    const n = (1 << 19) - 100, deep = `{"folo_theme": 1, "id": "deep", "name": "Deep", "mode": "dark", "$c": ${'['.repeat(n)}${']'.repeat(n)}}`;
+    expect(deep.length).toBeLessThanOrEqual(1 << 20);
     expect(await readThemeFile(big)).toEqual({ file: 'big.json', ok: false, error: '(file): larger than 1 MB; not a theme' });
     expect(await readThemeFile(new File([J(mkFile({ id: 'edge' })).padEnd(1 << 20, ' ')], 'edge.json'))).toMatchObject({ file: 'edge.json', ok: true, theme: { id: 'edge' } });
-
-    const n = (1 << 19) - 100;
-    const deep = `{"folo_theme": 1, "id": "deep", "name": "Deep", "mode": "dark", "$c": ${'['.repeat(n)}${']'.repeat(n)}}`;
-    expect(deep.length).toBeLessThanOrEqual(1 << 20);
     expect(await readThemeFile(new File([deep], 'deep.json'))).toEqual({ file: 'deep.json', ok: false, error: '(file): not valid JSON (nested too deep)' });
     expect(await readThemeFile({ name: 'denied.json', size: 10, arrayBuffer: () => Promise.reject(new Error('denied')) } as unknown as File)).toEqual({
       file: 'denied.json', ok: false, error: "(file): couldn't read (denied)",
@@ -87,24 +82,22 @@ describe('custom theme validation, resolution, and importing (design/theme-cases
   });
 
   it('orders catalogs by code point, resolves palettes/CSS vars matching tokens.css, and imports/replaces safely', () => {
-    const customs = [mkFile({ id: 'zz', name: 'Zebra' }), mkFile({ id: 'aa', name: 'Apple' }), mkFile({ id: 'pl', name: 'Pale', mode: 'light' })];
-    expect([themesFor('dark', customs).map((t) => t.id), themesFor('light', customs).map((t) => t.id), themeIds[0]]).toEqual([
+    const cat = themeCatalog([mkFile({ id: 'zz', name: 'Zebra' }), mkFile({ id: 'aa', name: 'Apple' }), mkFile({ id: 'pl', name: 'Pale', mode: 'light' })]);
+    expect([cat.dark.map((t) => t.id), cat.light.map((t) => t.id), themeIds[0]]).toEqual([
       [...themeIds.filter((id) => themes[id].mode === 'dark'), 'aa', 'zz'], ['light', 'paper', 'contrast-light', 'pl'], 'dark',
     ]);
     const names = ['😀 Smile', 'Ａpple', 'éclair', 'Ember', 'apple', 'Same', 'same'];
-    expect(themesFor('dark', names.map((name, i) => mkFile({ id: `t${names.length - i}`, name }))).slice(4).map((t) => t.name)).toEqual([
+    expect(themeCatalog(names.map((name, i) => mkFile({ id: `t${names.length - i}`, name }))).dark.slice(4).map((t) => t.name)).toEqual([
       'apple', 'Ember', 'same', 'Same', 'éclair', 'Ａpple', '😀 Smile',
     ]);
     expect([compareCodePoints('\uFFFF', '😀') < 0, '\uFFFF' < '😀']).toEqual([true, false]);
-    expect([
-      resolveTheme('midnight', 'dark', []).id, resolveTheme('gone', 'dark', []).id, resolveTheme('paper', 'dark', []).id,
-      resolveTheme('night', 'light', [mkFile()]).id, findTheme('night', []), findTheme('paper', [])?.mode,
-    ]).toEqual(['midnight', 'dark', 'dark', 'light', undefined, 'light']);
-    expect(resolveTheme('night', 'dark', [mkFile()])).toMatchObject({ id: 'night', custom: true, base: 'dark' });
+    expect([cat.byId.get('midnight')?.id, cat.byId.get('gone'), cat.byId.get('paper')?.mode, cat.byId.get('aa')?.custom, cat.byId.get('midnight')?.vars]).toEqual([
+      'midnight', undefined, 'light', true, [],
+    ]);
 
     const t = customTheme(mkFile({ base: 'midnight', color: { bg: { app: '#0B0D12' }, chart: { series: ['#000001', '#000002', '#000003', '#000004', '#000005', '#000006'], area_opacity: 0.2 } } }));
     expect([t.base, t.color.bg.app, t.color.bg.panel, t.color.chart.fill]).toEqual(['midnight', '#0B0D12', themes.midnight.color.bg.panel, themes.midnight.color.chart.fill]);
-    expect([t.vars, resolveTheme('midnight', 'dark', []).vars]).toEqual([[['--bg-app', '#0b0d12'], ...[1, 2, 3, 4, 5, 6].map((i) => [`--chart-${i}`, `#00000${i}`]), ['--chart-area-opacity', '0.2']], []]);
+    expect(t.vars).toEqual([['--bg-app', '#0b0d12'], ...[1, 2, 3, 4, 5, 6].map((i) => [`--chart-${i}`, `#00000${i}`]), ['--chart-area-opacity', '0.2']]);
     const cssText = readFileSync(resolve(import.meta.dirname, './tokens.css'), 'utf8');
     for (const [, name] of colorVars) expect(cssText).toContain(`  ${name}: `);
     for (const id of themeIds) expect(cssText.includes(`:root[data-theme-id="${id}"]`), id).toBe(id !== 'dark' && id !== 'light');
@@ -115,17 +108,13 @@ describe('custom theme validation, resolution, and importing (design/theme-cases
     expect([readStoredThemes([mkFile({ name: 'A​B' })]).map((x) => x.name), readStoredThemes([mkFile({ name: 'ㅤ' })]).map((x) => x.name)]).toEqual([['A​B'], ['ㅤ']]);
     const parsed = (name: string, v: unknown): ParsedFile => ({ file: name, ...parseThemeFile(J(v)) });
     const { themes: out, results } = importThemes([mkFile({ id: 'a', name: 'A' }), mkFile({ id: 'b', name: 'B' })], [
-      parsed('a2.json', mkFile({ id: 'a', name: 'A two' })),
-      parsed('c.json', mkFile({ id: 'c', name: 'C' })),
-      parsed('typo.json', { ...mkFile({ id: 'd' }), color: { bg: { ap: '#000000' } } }),
-      parsed('c-again.json', mkFile({ id: 'c', name: 'C again' })),
+      parsed('a2.json', mkFile({ id: 'a', name: 'A two' })), parsed('c.json', mkFile({ id: 'c', name: 'C' })),
+      parsed('typo.json', { ...mkFile({ id: 'd' }), color: { bg: { ap: '#000000' } } }), parsed('c-again.json', mkFile({ id: 'c', name: 'C again' })),
     ]);
     expect(out.map((x) => `${x.id}:${x.name}`)).toEqual(['a:A two', 'b:B', 'c:C again']);
     expect(results).toEqual([
-      { file: 'a2.json', ok: true, id: 'a', name: 'A two', replaced: true },
-      { file: 'c.json', ok: true, id: 'c', name: 'C', replaced: false },
-      { file: 'typo.json', ok: false, error: 'color.bg.ap: not a colour token' },
-      { file: 'c-again.json', ok: true, id: 'c', name: 'C again', replaced: true },
+      { file: 'a2.json', ok: true, id: 'a', name: 'A two', replaced: true }, { file: 'c.json', ok: true, id: 'c', name: 'C', replaced: false },
+      { file: 'typo.json', ok: false, error: 'color.bg.ap: not a colour token' }, { file: 'c-again.json', ok: true, id: 'c', name: 'C again', replaced: true },
     ]);
     expect([readStoredThemes({}), readStoredThemes([mkFile(), { ...mkFile(), mode: 'dusk' }, mkFile({ name: 'Twice' }), 7]).map((x) => x.name)]).toEqual([[], ['Night']]);
   });
@@ -137,10 +126,9 @@ describe('first-paint script parity with applyTheme + PrefsStore', () => {
 
   it('matches tokens.ts metadata, all storage states, OS system mode, theme-cases.json, and applyTheme handover', () => {
     const T = JSON.parse(/const T = (\{[^\n]*\});\n/.exec(source)![1]!) as { dark: string[]; light: string[]; id: string; color: Record<string, unknown>; number: string[] };
-    expect([T.id, source.includes('new RegExp(T.id).test(c.id)')]).toEqual([themeIdPattern, true]);
-    expect({ dark: T.dark, light: T.light }).toEqual({ dark: themeIds.filter((id) => themes[id].mode === 'dark'), light: themeIds.filter((id) => themes[id].mode === 'light') });
     const names = (v: unknown): string[] => (typeof v === 'string' ? [v] : Array.isArray(v) ? (v as string[]) : Object.values(v as object).flatMap(names));
-    expect([names(T.color), T.number]).toEqual([colorVars.map(([, name]) => name), ['--chart-area-opacity']]);
+    expect([T.id, source.includes('new RegExp(T.id).test(c.id)'), names(T.color), T.number]).toEqual([themeIdPattern, true, colorVars.map(([, n]) => n), ['--chart-area-opacity']]);
+    expect({ dark: T.dark, light: T.light }).toEqual({ dark: themeIds.filter((id) => themes[id].mode === 'dark'), light: themeIds.filter((id) => themes[id].mode === 'light') });
 
     const states: [string, Record<string, string>, 'dark' | 'light'][] = [
       ['empty', {}, 'dark'], ['light', { 'folo.theme': 'light' }, 'light'],
@@ -168,16 +156,13 @@ describe('first-paint script parity with applyTheme + PrefsStore', () => {
     for (const [what, stored, mode] of states) {
       localStorage.clear(); store(stored);
       const first = firstPaint();
-      expect(first, what).toEqual(app());
-      expect(first.theme, what).toBe(mode);
+      expect([first, first.theme], what).toEqual([app(), mode]);
     }
-
     for (const dark of [true, false]) {
       localStorage.clear(); osDark(dark);
       store({ 'folo.theme': 'system', 'folo.prefs': J({ theme: 'system', darkTheme: 'night', lightTheme: 'pale' }), [THEMES_KEY]: J([night, pale]) });
       const first = firstPaint();
-      expect(first).toEqual(app());
-      expect([first.theme, first.themeId]).toEqual(dark ? ['dark', 'midnight'] : ['light', 'light']);
+      expect([first, first.theme, first.themeId]).toEqual([app(), ...(dark ? ['dark', 'midnight'] : ['light', 'light'])]);
       expect(first.vars).toContainEqual(dark ? ['--bg-app', '#0b0d12'] : ['--text-primary', '#111111']);
     }
 
@@ -193,9 +178,8 @@ describe('first-paint script parity with applyTheme + PrefsStore', () => {
         const parsed = (c.text !== undefined ? JSON.parse(c.text.replace(/^\uFEFF/, '')) : c.theme) as Record<string, unknown>;
         return { what: c.what, valid, entry: importOnly ? { ...parsed, base: 'midnight' } : marked(valid, parsed) };
       });
-    expect(entries.length).toBeGreaterThan(50);
-    expect(entries.filter((e) => e.valid && e.entry?.base === 'midnight' && e.what.startsWith('raw: name with')).length).toBe(14);
-    expect(entries.filter((e) => !e.valid && (e.entry?.color as { bg?: { app?: string } } | undefined)?.bg?.app === '#010203').length).toBeGreaterThan(20);
+    expect([entries.length > 50, entries.filter((e) => e.valid && e.entry?.base === 'midnight' && e.what.startsWith('raw: name with')).length,
+      entries.filter((e) => !e.valid && (e.entry?.color as { bg?: { app?: string } } | undefined)?.bg?.app === '#010203').length > 20]).toEqual([true, 14, true]);
     for (const { what, valid, entry } of entries) {
       localStorage.clear();
       const mode = entry && (entry as { mode?: unknown }).mode === 'light' ? 'light' : 'dark';
@@ -207,8 +191,7 @@ describe('first-paint script parity with applyTheme + PrefsStore', () => {
       else expect([first.themeId, first.vars], what).toEqual([(themes as Record<string, { mode: string }>)[id]?.mode === mode ? id : mode, []]);
     }
 
-    localStorage.clear();
-    store({ 'folo.prefs': J({ darkTheme: 'night' }), [THEMES_KEY]: J([night]) });
+    localStorage.clear(); store({ 'folo.prefs': J({ darkTheme: 'night' }), [THEMES_KEY]: J([night]) });
     const s = firstPaint();
     expect(s.themeId).toBe('midnight');
     expect(s.vars).toEqual(expect.arrayContaining([['--bg-app', '#0b0d12'], ['--chart-6', '#000006'], ['--chart-area-opacity', '0.3']]));

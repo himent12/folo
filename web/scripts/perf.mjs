@@ -1,8 +1,5 @@
-// Performance of Studio on the production build, alone or against a baseline (`--baseline-dist` / `--ref`),
-// plus CDP Network event accounting (`wireOf`, `settleRequests`).
-//   node scripts/perf.mjs [--runs 5] [--out dir] [--api url | --folo bin [--base-folo bin]]
-//       [--only bundle,cold,warm,nav,live,large] [--net rtt,Mbps] [--served base=url,app=url]
-//       [--long-runs N] [--cycles 20] [--live-secs 15] [--baseline-dist dir | --ref gitref] [--app app|base|both]
+// Performance of Studio on the production build, alone or against a baseline (`--baseline-dist` / `--ref`), plus CDP Network accounting (`wireOf`, `settleRequests`).
+//   node scripts/perf.mjs [--runs 5] [--out dir] [--api url | --folo bin [--base-folo bin]] [--only bundle,cold,warm,nav,live,large] [--net rtt,Mbps] [--served base=url,app=url] [--long-runs N] [--cycles 20] [--live-secs 15] [--baseline-dist dir | --ref gitref] [--app app|base|both]
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { cpus, totalmem } from 'node:os';
@@ -11,25 +8,18 @@ import { brotliCompressSync, constants as zc, gzipSync } from 'node:zlib';
 import { buildApps, isMain, launchBrowser, median, opt, rootFrom, serveVite, spawnFolo } from './entries.mjs';
 
 export const isStream = (/** @type {string} */ u) => { try { return /\/events$/.test(new URL(u).pathname); } catch { return false; } };
-
-/**
- * @typedef {{ id: string, hop: number, ts: number, url: string, kind: 'sent' | 'bytes', n: number, loader: string }} WireEvent
- * @typedef {{ cached: Set<string>, events: WireEvent[], inflight: Map<string, string>, streams: Set<string>, last: number, stale: Set<string>,
- *   upTo(t: number, from?: number): { bytes: number, requests: number, urls: string[] }, reset(): void }} Wire
- */
-
+/** @typedef {{ id: string, hop: number, ts: number, url: string, kind: 'sent' | 'bytes', n: number, loader: string }} WireEvent
+ * @typedef {{ cached: Set<string>, events: WireEvent[], inflight: Map<string, string>, streams: Set<string>, last: number, stale: Set<string>, upTo(t: number, from?: number): { bytes: number, requests: number, urls: string[] }, reset(): void }} Wire */
 const fromCache = (/** @type {any} */ r) => !!(r?.fromDiskCache || r?.fromPrefetchCache || r?.fromServiceWorker);
 
 /** Follows CDP `Network.*` events and exposes `upTo(t, from)` for wire counts cut at `t`. @param {{ on(event: string, f: (e: any) => void): unknown }} cdp @param {() => number} now @returns {Wire} */
 export function wireOf(cdp, now = Date.now) {
   /** @type {Map<string, string>} */ const urlOf = new Map(), loaderOf = new Map();
   /** @type {Map<string, number>} */ const hopOf = new Map();
-  /** @type {Wire} */
-  const wire = {
+  /** @type {Wire} */ const wire = {
     cached: new Set(), events: [], inflight: new Map(), streams: new Set(), last: now(), stale: new Set(),
     upTo(t, from = -Infinity) {
-      let bytes = 0;
-      /** @type {string[]} */ const urls = [];
+      let bytes = 0; /** @type {string[]} */ const urls = [];
       for (const e of this.events) {
         if (e.ts > t || e.ts < from || this.stale.has(e.loader) || this.cached.has(`${e.id}#${e.hop}`)) continue;
         if (e.kind === 'sent') urls.push(e.url); else bytes += e.n;
@@ -85,24 +75,21 @@ export async function settleRequests(wire, sleep, quiet = 500, max = 15_000, now
 
 if (isMain(import.meta.url)) {
   const root = rootFrom(import.meta.url), args = process.argv.slice(2);
-  const baselineDist = opt(args, '--baseline-dist'), ref = opt(args, '--ref');
-  const appArg = opt(args, '--app') ?? (baselineDist || ref ? 'both' : 'app');
+  const baselineDist = opt(args, '--baseline-dist'), ref = opt(args, '--ref'), appArg = opt(args, '--app') ?? (baselineDist || ref ? 'both' : 'app');
   if (!['app', 'base', 'both'].includes(appArg)) throw new Error(`--app ${appArg}: expected app, base or both`);
   if (appArg !== 'app' && !baselineDist && !ref) throw new Error(`--app ${appArg} needs a baseline: --baseline-dist <dir> or --ref <git ref>`);
   const runs = Math.max(1, Number(opt(args, '--runs') ?? 5)), longRuns = Math.max(1, Number(opt(args, '--long-runs') ?? Math.min(runs, 2)));
   const cycles = Math.max(1, Number(opt(args, '--cycles') ?? 20)), liveSecs = Math.max(1, Number(opt(args, '--live-secs') ?? 15));
   let api = opt(args, '--api');
-  const folo = opt(args, '--folo'), baseFolo = opt(args, '--base-folo') ?? folo;
+  const folo = opt(args, '--folo'), baseFolo = opt(args, '--base-folo') ?? folo, servedArg = opt(args, '--served');
   if (api && folo) throw new Error('--api and --folo: pick one');
-  const servedArg = opt(args, '--served');
   const served = servedArg ? Object.fromEntries(servedArg.split(',').map((kv) => {
     const [k, v] = kv.split('=');
     if ((k !== 'base' && k !== 'app') || !v) throw new Error(`--served ${servedArg}: expected base=<url>,app=<url>`);
     return [k, v.replace(/\/$/, '')];
   })) : null;
   if (served && (api || folo)) throw new Error('--served with --api or --folo: pick one');
-  const phases = new Set((opt(args, '--only') ?? 'bundle,cold,nav,live,large').split(',').map((s) => s.trim()));
-  const netArg = opt(args, '--net');
+  const phases = new Set((opt(args, '--only') ?? 'bundle,cold,nav,live,large').split(',').map((s) => s.trim())), netArg = opt(args, '--net');
   const net = netArg ? (() => {
     const [rtt, mbps] = netArg.split(',').map(Number);
     if (!(rtt >= 0) || !(mbps > 0)) throw new Error(`--net ${netArg}: expected <rtt ms>,<Mbit/s>`);
@@ -112,8 +99,7 @@ if (isMain(import.meta.url)) {
   const outDir = resolve(opt(args, '--out') ?? (existsSync('D:/') ? `D:/folo-build/ui-fast-runtime/perf/${stamp}` : join(root, 'shots/perf', stamp)));
   mkdirSync(outDir, { recursive: true });
   const started = Date.now(), VIEW = { viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 };
-  /** @typedef {'base' | 'app'} App */
-  /** @typedef {{ key: string, label: string, path: string, ready: string }} Screen */
+  /** @typedef {'base' | 'app'} App */ /** @typedef {{ key: string, label: string, path: string, ready: string }} Screen */
   const apps = /** @type {App[]} */ (appArg === 'both' ? ['base', 'app'] : [appArg]);
 
   async function screens() {
@@ -140,13 +126,11 @@ if (isMain(import.meta.url)) {
   function buildRef(/** @type {string} */ gitRef) {
     const tree = resolve(outDir, '.base-tree'), into = resolve(outDir, '.base-dist');
     const git = (/** @type {string[]} */ a) => execFileSync('git', a, { cwd: root, stdio: 'inherit' });
-    rmSync(tree, { recursive: true, force: true });
-    git(['worktree', 'add', '--detach', tree, gitRef]);
+    rmSync(tree, { recursive: true, force: true }); git(['worktree', 'add', '--detach', tree, gitRef]);
     try {
       const env = { ...process.env }; delete env.NODE_ENV;
       const npm = (/** @type {string[]} */ a) => execFileSync('npm', a, { cwd: join(tree, 'web'), stdio: 'inherit', shell: process.platform === 'win32', env });
-      npm(['ci', '--include=dev', '--no-audit', '--no-fund']);
-      npm(['exec', '--', 'vite', 'build', '--outDir', into, '--emptyOutDir']);
+      npm(['ci', '--include=dev', '--no-audit', '--no-fund']); npm(['exec', '--', 'vite', 'build', '--outDir', into, '--emptyOutDir']);
     } finally { git(['worktree', 'remove', '--force', tree]); }
     return into;
   }
@@ -160,7 +144,9 @@ if (isMain(import.meta.url)) {
   /** @type {{ close(): Promise<void> }[]} */ const servers = [];
   /** @type {Record<App, string>} */ const bases = /** @type {any} */ ({});
   /** @type {Set<string>} */ const loadedUrls = new Set();
-  let serverDied = '';
+  let serverDied = '', chrome = '';
+  /** @type {import('playwright-core').Browser} */ let browser = /** @type {any} */ (null);
+  /** @type {Screen[]} */ let SCREENS = []; /** @type {Record<string, Screen>} */ let byKey = {};
 
   async function startServers() {
     if (served) {
@@ -170,12 +156,10 @@ if (isMain(import.meta.url)) {
         if ((await (await fetch(`${served[a]}/`)).text()) !== readFileSync(join(dists[a], 'index.html'), 'utf8'))
           throw new Error(`--served ${a}=${served[a]} serves another build than ${dists[a]} (its index.html differs)`);
       }
-      api = served[apps[0]];
-      return;
+      api = served[apps[0]]; return;
     }
     for (const [i, a] of apps.entries()) {
-      const s = folo
-        ? await spawnFolo(a === 'base' ? /** @type {string} */ (baseFolo) : folo, ['serve', '--json', '--mock', '--port', '0', '--web-dir', dists[a]], { onExit: (why) => (serverDied = `${a === 'base' ? baseFolo : folo} serve (${dists[a]}) exited (${why}) during the run`) })
+      const s = folo ? await spawnFolo(a === 'base' ? /** @type {string} */ (baseFolo) : folo, ['serve', '--json', '--mock', '--port', '0', '--web-dir', dists[a]], { onExit: (why) => (serverDied = `${a === 'base' ? baseFolo : folo} serve (${dists[a]}) exited (${why}) during the run`) })
         : await serveVite({ root, port: 5197 + i * 10, prod: true, outDir: dists[a], build: false, api });
       servers.push(s); bases[a] = s.base;
       if (folo) api ??= s.base;
@@ -183,11 +167,6 @@ if (isMain(import.meta.url)) {
   }
 
   const url = (/** @type {App} */ app, /** @type {string} */ path) => `${bases[app]}/${api || served ? '' : '?mock=1'}#${path}`;
-  /** @type {import('playwright-core').Browser} */ let browser = /** @type {any} */ (null);
-  let chrome = '';
-  /** @type {Screen[]} */ let SCREENS = [];
-  /** @type {Record<string, Screen>} */ let byKey = {};
-
   function instrument(/** @type {string} */ sel) {
     /** @type {any} */ const P = { sel, readyDom: null, ready: null, longtasks: /** @type {[number, number][]} */ ([]), raf: 0, onReady: /** @type {(() => void) | null} */ (null) };
     Object.defineProperty(window, '__perf', { value: P });
@@ -197,12 +176,8 @@ if (isMain(import.meta.url)) {
     P.check = () => { if (P.readyDom === null && P.sel && document.querySelector(P.sel)) ((P.readyDom = performance.now()), raf(() => ((P.ready = performance.now()), P.onReady?.()))); };
     new MutationObserver(() => P.check()).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
   }
-
-  const metrics = async (/** @type {import('playwright-core').CDPSession} */ cdp) =>
-    Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map((/** @type {{ name: string, value: number }} */ m) => [m.name, m.value]));
-  const afterGc = async (/** @type {import('playwright-core').CDPSession} */ cdp) =>
-    (await cdp.send('HeapProfiler.collectGarbage'), await cdp.send('HeapProfiler.collectGarbage'), { heapMB: (await cdp.send('Runtime.getHeapUsage')).usedSize / 2 ** 20, m: await metrics(cdp) });
-
+  const metrics = async (/** @type {import('playwright-core').CDPSession} */ cdp) => Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map((/** @type {{ name: string, value: number }} */ m) => [m.name, m.value]));
+  const afterGc = async (/** @type {import('playwright-core').CDPSession} */ cdp) => (await cdp.send('HeapProfiler.collectGarbage'), await cdp.send('HeapProfiler.collectGarbage'), { heapMB: (await cdp.send('Runtime.getHeapUsage')).usedSize / 2 ** 20, m: await metrics(cdp) });
   async function waitReady(/** @type {import('playwright-core').Page} */ page, timeout = 30_000) {
     try { await page.waitForFunction(() => /** @type {any} */ (window).__perf.ready !== null, null, { timeout, polling: 16 }); }
     catch (e) {
@@ -210,9 +185,7 @@ if (isMain(import.meta.url)) {
       throw new Error(`${e instanceof Error ? e.message.split('\n')[0] : e} (${what})`);
     }
   }
-  const openReady = async (/** @type {import('playwright-core').Page} */ page, /** @type {App} */ app, /** @type {string} */ path) =>
-    (await page.goto(url(app, path), { waitUntil: 'commit' }), waitReady(page));
-
+  const openReady = async (/** @type {import('playwright-core').Page} */ page, /** @type {App} */ app, /** @type {string} */ path) => (await page.goto(url(app, path), { waitUntil: 'commit' }), waitReady(page));
   /** @template T @param {string} sel @param {boolean} cache @param {(ctx: { page: import('playwright-core').Page, cdp: import('playwright-core').CDPSession, wire: Wire }) => Promise<T>} fn */
   async function withPage(sel, cache, fn) {
     const context = await browser.newContext(VIEW);
@@ -230,46 +203,36 @@ if (isMain(import.meta.url)) {
   /** @type {string[]} */ const failures = [];
   /** @template T @param {string} what @param {() => Promise<T>} f */
   async function sample(what, f) {
-    try {
-      if (serverDied) throw new Error(serverDied);
-      const v = await f();
-      if (serverDied) throw new Error(serverDied);
-      return v;
-    } catch (e) { const msg = `${what}: ${e instanceof Error ? e.message : e}`; failures.push(msg); console.warn(`! ${msg}`); return undefined; }
+    try { if (serverDied) throw new Error(serverDied); const v = await f(); if (serverDied) throw new Error(serverDied); return v; }
+    catch (e) { const msg = `${what}: ${e instanceof Error ? e.message : e}`; failures.push(msg); console.warn(`! ${msg}`); return undefined; }
   }
 
-  const cold = (/** @type {App} */ app, /** @type {Screen} */ screen) =>
-    withPage(screen.ready, false, async ({ page, cdp, wire }) => {
-      await openReady(page, app, screen.path);
-      const m = await metrics(cdp), at = m.NavigationStart + (await page.evaluate(() => /** @type {any} */ (window).__perf.ready)) / 1000;
-      const t = await page.evaluate(async () => {
-        const P = /** @type {any} */ (window).__perf;
-        const fcp = await new Promise((done) => {
-          new PerformanceObserver((l) => { const e = l.getEntries().find((x) => x.name === 'first-contentful-paint'); if (e) done(e.startTime); }).observe({ type: 'paint', buffered: true });
-          setTimeout(() => done(null), 2000);
-        });
-        return { fcp: /** @type {number | null} */ (fcp), ready: P.ready, longtasks: P.longtasks.filter((/** @type {[number, number]} */ l) => l[0] < P.ready), elements: document.querySelectorAll('*').length };
-      });
-      const g = await afterGc(cdp), got = wire.upTo(at), doc = wire.events.find((e) => e.kind === 'sent');
-      if (!doc || doc.ts < m.NavigationStart || doc.ts > at) throw new Error(`the page's clock and CDP's disagree (navigation ${m.NavigationStart}, document request ${doc?.ts}, mark ${at})`);
-      return {
-        fcp: t.fcp, ready: t.ready, script: m.ScriptDuration * 1000, task: m.TaskDuration * 1000, layout: m.LayoutDuration * 1000, recalc: m.RecalcStyleDuration * 1000,
-        longTasks: t.longtasks.length, longTaskMs: t.longtasks.reduce((/** @type {number} */ s, /** @type {[number, number]} */ l) => s + l[1], 0),
-        heapMB: g.heapMB, elements: t.elements, nodes: g.m.Nodes, listeners: g.m.JSEventListeners, requests: got.requests, kb: got.bytes / 1024, startup: got.urls,
-      };
+  const cold = (/** @type {App} */ app, /** @type {Screen} */ screen) => withPage(screen.ready, false, async ({ page, cdp, wire }) => {
+    await openReady(page, app, screen.path);
+    const m = await metrics(cdp), at = m.NavigationStart + (await page.evaluate(() => /** @type {any} */ (window).__perf.ready)) / 1000;
+    const t = await page.evaluate(async () => {
+      const P = /** @type {any} */ (window).__perf;
+      const fcp = await new Promise((done) => { new PerformanceObserver((l) => { const e = l.getEntries().find((x) => x.name === 'first-contentful-paint'); if (e) done(e.startTime); }).observe({ type: 'paint', buffered: true }); setTimeout(() => done(null), 2000); });
+      return { fcp: /** @type {number | null} */ (fcp), ready: P.ready, longtasks: P.longtasks.filter((/** @type {[number, number]} */ l) => l[0] < P.ready), elements: document.querySelectorAll('*').length };
     });
+    const g = await afterGc(cdp), got = wire.upTo(at), doc = wire.events.find((e) => e.kind === 'sent');
+    if (!doc || doc.ts < m.NavigationStart || doc.ts > at) throw new Error(`the page's clock and CDP's disagree (navigation ${m.NavigationStart}, document request ${doc?.ts}, mark ${at})`);
+    return {
+      fcp: t.fcp, ready: t.ready, script: m.ScriptDuration * 1000, task: m.TaskDuration * 1000, layout: m.LayoutDuration * 1000, recalc: m.RecalcStyleDuration * 1000,
+      longTasks: t.longtasks.length, longTaskMs: t.longtasks.reduce((/** @type {number} */ s, /** @type {[number, number]} */ l) => s + l[1], 0),
+      heapMB: g.heapMB, elements: t.elements, nodes: g.m.Nodes, listeners: g.m.JSEventListeners, requests: got.requests, kb: got.bytes / 1024, startup: got.urls,
+    };
+  });
 
-  const warm = (/** @type {App} */ app, /** @type {Screen} */ screen) =>
-    withPage(screen.ready, true, async ({ page, cdp, wire }) => {
-      await openReady(page, app, screen.path);
-      await settleRequests(wire, (ms) => page.waitForTimeout(ms));
-      await page.goto('about:blank'); wire.reset();
-      await openReady(page, app, screen.path);
-      const start = (await metrics(cdp)).NavigationStart, at = start + (await page.evaluate(() => /** @type {any} */ (window).__perf.ready)) / 1000;
-      await page.waitForTimeout(250);
-      const got = wire.upTo(at, start), t = await page.evaluate(() => ({ ready: /** @type {any} */ (window).__perf.ready, fcp: performance.getEntriesByName('first-contentful-paint')[0]?.startTime ?? null }));
-      return { fcp: t.fcp, ready: t.ready, requests: got.requests, kb: got.bytes / 1024 };
-    });
+  const warm = (/** @type {App} */ app, /** @type {Screen} */ screen) => withPage(screen.ready, true, async ({ page, cdp, wire }) => {
+    await openReady(page, app, screen.path); await settleRequests(wire, (ms) => page.waitForTimeout(ms));
+    await page.goto('about:blank'); wire.reset();
+    await openReady(page, app, screen.path);
+    const start = (await metrics(cdp)).NavigationStart, at = start + (await page.evaluate(() => /** @type {any} */ (window).__perf.ready)) / 1000;
+    await page.waitForTimeout(250);
+    const got = wire.upTo(at, start), t = await page.evaluate(() => ({ ready: /** @type {any} */ (window).__perf.ready, fcp: performance.getEntriesByName('first-contentful-paint')[0]?.startTime ?? null }));
+    return { fcp: t.fcp, ready: t.ready, requests: got.requests, kb: got.bytes / 1024 };
+  });
 
   const navOrder = ['runs', 'run', 'dataset', 'models', 'playground', 'benchmarks', 'settings', 'overview'];
   const nav = (/** @type {App} */ app) => {
@@ -281,8 +244,7 @@ if (isMain(import.meta.url)) {
       for (let c = 0; c < cycles; c++) {
         for (const s of order) {
           times[s.key].push(/** @type {number} */ (await page.evaluate(({ sel, path }) => new Promise((done, fail) => {
-            const P = /** @type {any} */ (window).__perf;
-            P.sel = sel; P.readyDom = P.ready = null;
+            const P = /** @type {any} */ (window).__perf; P.sel = sel; P.readyDom = P.ready = null;
             const t0 = performance.now(), timer = setTimeout(() => fail(new Error(`${path}: ${sel} never showed`)), 20_000);
             P.onReady = () => (clearTimeout(timer), (P.onReady = null), done(P.ready - t0));
             location.hash = `#${path}`; P.check();
@@ -295,42 +257,35 @@ if (isMain(import.meta.url)) {
     });
   };
 
-  const live = (/** @type {App} */ app, /** @type {Screen} */ screen) =>
-    withPage(screen.ready, false, async ({ page, cdp }) => {
-      await openReady(page, app, screen.path); await page.waitForTimeout(2000);
-      const g0 = await afterGc(cdp), readP = () => page.evaluate(() => ({ raf: /** @type {any} */ (window).__perf.raf, lt: /** @type {any} */ (window).__perf.longtasks.length }));
-      const p0 = await readP(), m0 = await metrics(cdp), t0 = Date.now();
-      await page.waitForTimeout(liveSecs * 1000);
-      const m1 = await metrics(cdp), secs = (Date.now() - t0) / 1000, p1 = await readP(), g1 = await afterGc(cdp);
-      return {
-        busyPct: ((m1.TaskDuration - m0.TaskDuration) / secs) * 100, scriptMsPerS: ((m1.ScriptDuration - m0.ScriptDuration) * 1000) / secs,
-        layoutsPerS: (m1.LayoutCount - m0.LayoutCount) / secs, recalcsPerS: (m1.RecalcStyleCount - m0.RecalcStyleCount) / secs,
-        rafPerS: (p1.raf - p0.raf) / secs, longTasks: p1.lt - p0.lt, heapGrowthMB: g1.heapMB - g0.heapMB, nodesGrowth: g1.m.Nodes - g0.m.Nodes, listenersGrowth: g1.m.JSEventListeners - g0.m.JSEventListeners,
-      };
-    });
+  const live = (/** @type {App} */ app, /** @type {Screen} */ screen) => withPage(screen.ready, false, async ({ page, cdp }) => {
+    await openReady(page, app, screen.path); await page.waitForTimeout(2000);
+    const g0 = await afterGc(cdp), readP = () => page.evaluate(() => ({ raf: /** @type {any} */ (window).__perf.raf, lt: /** @type {any} */ (window).__perf.longtasks.length }));
+    const p0 = await readP(), m0 = await metrics(cdp), t0 = Date.now();
+    await page.waitForTimeout(liveSecs * 1000);
+    const m1 = await metrics(cdp), secs = (Date.now() - t0) / 1000, p1 = await readP(), g1 = await afterGc(cdp);
+    return { busyPct: ((m1.TaskDuration - m0.TaskDuration) / secs) * 100, scriptMsPerS: ((m1.ScriptDuration - m0.ScriptDuration) * 1000) / secs, layoutsPerS: (m1.LayoutCount - m0.LayoutCount) / secs, recalcsPerS: (m1.RecalcStyleCount - m0.RecalcStyleCount) / secs, rafPerS: (p1.raf - p0.raf) / secs, longTasks: p1.lt - p0.lt, heapGrowthMB: g1.heapMB - g0.heapMB, nodesGrowth: g1.m.Nodes - g0.m.Nodes, listenersGrowth: g1.m.JSEventListeners - g0.m.JSEventListeners };
+  });
 
-  const large = (/** @type {App} */ app) =>
-    withPage(byKey.dataset.ready, false, async ({ page }) => {
-      await openReady(page, app, byKey.dataset.path);
-      const firstTiles = await page.evaluate(() => /** @type {any} */ (window).__perf.ready);
-      await page.waitForTimeout(500);
-      await page.mouse.move(VIEW.viewport.width / 2 + 100, VIEW.viewport.height / 2);
-      const lt0 = await page.evaluate(() => /** @type {any} */ (window).__perf.longtasks.length), t0 = Date.now();
-      let steps = 0, maxTiles = 0;
-      for (; steps < 600; steps++) {
-        await page.mouse.wheel(0, 800);
-        const s = await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => {
-          let el = document.querySelector('main .cell')?.parentElement ?? null;
-          while (el && !(el.scrollHeight > el.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(el).overflowY))) el = el.parentElement;
-          const sc = el ?? document.scrollingElement ?? document.documentElement;
-          done({ end: sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 2, tiles: document.querySelectorAll('main .cell').length });
-        })));
-        maxTiles = Math.max(maxTiles, /** @type {any} */ (s).tiles);
-        if (/** @type {any} */ (s).end) break;
-      }
-      const ms = Date.now() - t0, lt1 = await page.evaluate(() => /** @type {any} */ (window).__perf.longtasks.length);
-      return { firstTiles, scrollMs: ms, steps: steps + 1, msPerStep: ms / (steps + 1), longTasks: lt1 - lt0, maxTiles };
-    });
+  const large = (/** @type {App} */ app) => withPage(byKey.dataset.ready, false, async ({ page }) => {
+    await openReady(page, app, byKey.dataset.path);
+    const firstTiles = await page.evaluate(() => /** @type {any} */ (window).__perf.ready);
+    await page.waitForTimeout(500); await page.mouse.move(VIEW.viewport.width / 2 + 100, VIEW.viewport.height / 2);
+    const lt0 = await page.evaluate(() => /** @type {any} */ (window).__perf.longtasks.length), t0 = Date.now();
+    let steps = 0, maxTiles = 0;
+    for (; steps < 600; steps++) {
+      await page.mouse.wheel(0, 800);
+      const s = await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => {
+        let el = document.querySelector('main .cell')?.parentElement ?? null;
+        while (el && !(el.scrollHeight > el.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(el).overflowY))) el = el.parentElement;
+        const sc = el ?? document.scrollingElement ?? document.documentElement;
+        done({ end: sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 2, tiles: document.querySelectorAll('main .cell').length });
+      })));
+      maxTiles = Math.max(maxTiles, /** @type {any} */ (s).tiles);
+      if (/** @type {any} */ (s).end) break;
+    }
+    const ms = Date.now() - t0, lt1 = await page.evaluate(() => /** @type {any} */ (window).__perf.longtasks.length);
+    return { firstTiles, scrollMs: ms, steps: steps + 1, msPerStep: ms / (steps + 1), longTasks: lt1 - lt0, maxTiles };
+  });
 
   const sizes = (/** @type {string} */ dist, /** @type {string[]} */ paths) => {
     let raw = 0, g = 0, b = 0;
@@ -360,24 +315,20 @@ if (isMain(import.meta.url)) {
   /** @type {Record<App, any>} */ const bundles = /** @type {any} */ ({});
 
   try {
-    await startServers();
-    browser = await launchBrowser(); chrome = browser.version();
+    await startServers(); browser = await launchBrowser(); chrome = browser.version();
     SCREENS = await screens(); byKey = Object.fromEntries(SCREENS.map((s) => [s.key, s]));
-    if (phases.has('cold') || phases.has('bundle')) {
-      for (let r = 0; r < runs; r++) {
-        for (const [si, s] of SCREENS.entries()) {
-          if (!phases.has('cold') && s.key !== 'overview') continue;
-          for (const app of orderFor(r + si)) {
-            const v = await sample(`cold ${app} ${s.key}`, () => cold(app, s));
-            if (!v) continue;
-            if (s.key === 'overview' && !bundles[app]) bundles[app] = bundle(app, v.startup);
-            delete (/** @type {any} */ (v)).startup;
-            (raw[app].cold[s.key] ??= []).push(v);
-          }
+    if (phases.has('cold') || phases.has('bundle')) for (let r = 0; r < runs; r++) {
+      for (const [si, s] of SCREENS.entries()) {
+        if (!phases.has('cold') && s.key !== 'overview') continue;
+        for (const app of orderFor(r + si)) {
+          const v = await sample(`cold ${app} ${s.key}`, () => cold(app, s));
+          if (!v) continue;
+          if (s.key === 'overview' && !bundles[app]) bundles[app] = bundle(app, v.startup);
+          delete (/** @type {any} */ (v)).startup; (raw[app].cold[s.key] ??= []).push(v);
         }
-        log(`cold run ${r + 1}/${runs}`);
-        if (!phases.has('cold')) break;
       }
+      log(`cold run ${r + 1}/${runs}`);
+      if (!phases.has('cold')) break;
     }
     if (phases.has('warm')) for (let r = 0; r < runs; r++) {
       for (const [si, s] of SCREENS.entries()) for (const app of orderFor(r + si)) { const v = await sample(`warm ${app} ${s.key}`, () => warm(app, s)); if (v) (raw[app].warm[s.key] ??= []).push(v); }
@@ -413,19 +364,18 @@ if (isMain(import.meta.url)) {
       `${longRuns} nav/live/large run(s), ${cycles} nav cycles, ${liveSecs} s live · ${Math.round((Date.now() - started) / 1000)} s in all` +
       `${apps.length === 2 ? ' · alternated (base first, then app first)' : ''}. Cells: median (min–max). Times in ms.`, '',
     ...(apps.includes('base') ? [`base: ${baseLabel}; app: this checkout.`, ''] : []),
+    ...(failures.length ? [`**${failures.length} sample(s) failed** (left out of the numbers):`, '', ...failures.map((f) => `- ${f}`), ''] : []),
   );
-  if (failures.length) md.push(`**${failures.length} sample(s) failed** (left out of the numbers):`, '', ...failures.map((f) => `- ${f}`), '');
 
   if (phases.has('bundle') || phases.has('cold')) {
     const em = Object.fromEntries(apps.map((a) => [a, emitted(a)]));
     md.push('## Bundle', '', ...head);
-    /** @type {[string, (x: any) => number, number][]} */ const specs = [
+    for (const [label, pick, d] of /** @type {[string, (x: any) => number, number][]} */ ([
       ['entry JS (HTML script + modulepreload), KB raw', (x) => x.entryJs.raw / 1024, 1], ['entry JS, KB gzip', (x) => x.entryJs.gzip / 1024, 1], ['entry JS, KB brotli', (x) => x.entryJs.brotli / 1024, 1],
       ['entry CSS, KB raw', (x) => x.entryCss.raw / 1024, 1], ['entry CSS, KB gzip', (x) => x.entryCss.gzip / 1024, 1],
       ['JS requested before Overview shows, KB raw', (x) => x.startupJs.raw / 1024, 1], ['JS requested before Overview shows, KB brotli', (x) => x.startupJs.brotli / 1024, 1],
       ['JS files requested before Overview shows', (x) => x.startupJs.files, 0], ['requests sent before Overview shows (all)', (x) => x.startupRequests, 0],
-    ];
-    for (const [label, pick, d] of specs) row(label, (a) => (bundles[a] ? [pick(bundles[a])] : undefined), d);
+    ])) row(label, (a) => (bundles[a] ? [pick(bundles[a])] : undefined), d);
     md.push('', `In-browser mock in the startup JS: ${apps.map((a) => `${a} ${bundles[a] ? (bundles[a].mockInStartup ? '**yes**' : 'no') : '?'}`).join(', ')}. ` +
       `All emitted: ${apps.map((a) => `${a} JS ${fmt(em[a].js.raw / 1024, 1)} KB raw / ${fmt(em[a].js.gzip / 1024, 1)} gzip / ${fmt(em[a].js.brotli / 1024, 1)} brotli in ${em[a].js.files} files, CSS ${fmt(em[a].css.raw / 1024, 1)} KB raw / ${fmt(em[a].css.gzip / 1024, 1)} gzip in ${em[a].css.files} files`).join('; ')}.`, '');
   }

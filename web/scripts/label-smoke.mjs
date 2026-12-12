@@ -6,10 +6,8 @@ import { launchBrowser, opt, positionalArgs, rootFrom, serveVite, watchPage } fr
 
 const root = rootFrom(import.meta.url), api = process.env.FOLO_API ?? 'http://127.0.0.1:7878', args = process.argv.slice(2);
 const out = resolve(root, positionalArgs(args, ['--agent', '--classes', '--images', '--count'])[0] ?? 'shots/label-live');
-const agent = opt(args, '--agent') ?? 'claude';
-const agentName = new Map([['claude', 'Claude Code'], ['codex', 'Codex'], ['antigravity', 'Antigravity']]).get(agent);
-const classes = (opt(args, '--classes') ?? 'person,car').split(',');
-const folder = opt(args, '--images'), count = Number(opt(args, '--count') ?? 6);
+const agent = opt(args, '--agent') ?? 'claude', agentName = ({ claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' })[agent];
+const classes = (opt(args, '--classes') ?? 'person,car').split(','), folder = opt(args, '--images'), count = Number(opt(args, '--count') ?? 6);
 if (!folder || !agentName) throw new Error('usage: npm run label-smoke -- <out dir> --images <folder> [--agent claude|codex|antigravity] [--classes a,b] [--count 6]');
 const files = readdirSync(folder).filter((f) => /\.(jpe?g|png|bmp|webp)$/i.test(f)).slice(0, count).map((f) => join(folder, f));
 if (files.length < 2) throw new Error(`${folder} needs at least 2 images`);
@@ -21,10 +19,8 @@ if (!found?.available) throw new Error(`${agentName} is not available on ${api}:
 const server = await serveVite({ root, port: 5197 }), browser = await launchBrowser({ fallback: false });
 /** @type {string[]} */ const problems = [];
 let n = 0;
-const shot = (/** @type {import('playwright-core').Page} */ page, /** @type {string} */ name) =>
-  page.screenshot({ path: resolve(out, `${String(++n).padStart(2, '0')}-${name}.png`) });
+const shot = (/** @type {import('playwright-core').Page} */ page, /** @type {string} */ name) => page.screenshot({ path: resolve(out, `${String(++n).padStart(2, '0')}-${name}.png`) });
 const idIn = (/** @type {import('playwright-core').Page} */ page, /** @type {string} */ prefix) => new RegExp(`${prefix}_[0-9a-f]+`).exec(page.url())?.[0] ?? '';
-
 async function idle(/** @type {import('playwright-core').Page} */ page, /** @type {string} */ id, timeoutS = 300) {
   for (const t0 = Date.now(); Date.now() - t0 < timeoutS * 1000; await page.waitForTimeout(500)) {
     const j = await fetch(`${api}/api/label/jobs/${id}`).then((r) => r.json());
@@ -51,7 +47,6 @@ try {
   await page.locator('input[type=file][multiple]').setInputFiles(files);
   await page.waitForFunction((c) => document.querySelectorAll('[role=gridcell]').length >= c, files.length, { timeout: 60_000 });
   await shot(page, 'uploaded');
-
   await page.getByRole('radio', { name: agentName }).click();
   await page.getByRole('button', { name: new RegExp(`^Label ${files.length} images$`) }).click();
   await page.getByRole('button', { name: 'Stop' }).waitFor({ timeout: 15_000 });
@@ -59,18 +54,13 @@ try {
   const t0 = Date.now();
   let done = await idle(page, id);
   const u = done.run.usage;
-  console.log(
-    `${agentName} (${done.run.model ?? 'its default model'}, ${done.run.effort}): ${done.run.outcome} in ${Math.round((Date.now() - t0) / 1000)} s; ` +
-      `${done.counts.labeled} labeled, ${done.counts.failed} failed, ${done.counts.boxes} boxes; ` +
-      `${u.calls} calls, ${u.input_tokens} tokens in (${u.cached_input_tokens} cached), ${u.output_tokens} out${u.cost_usd === null ? '' : `, $${u.cost_usd.toFixed(4)}`}`,
-  );
+  console.log(`${agentName} (${done.run.model ?? 'its default model'}, ${done.run.effort}): ${done.run.outcome} in ${Math.round((Date.now() - t0) / 1000)} s; ${done.counts.labeled} labeled, ${done.counts.failed} failed, ${done.counts.boxes} boxes; ${u.calls} calls, ${u.input_tokens} tokens in (${u.cached_input_tokens} cached), ${u.output_tokens} out${u.cost_usd === null ? '' : `, $${u.cost_usd.toFixed(4)}`}`);
   if (done.run.outcome !== 'completed') problems.push(`the run ended ${done.run.outcome}: ${done.run.error}`);
   if (done.counts.labeled !== files.length) problems.push(`${done.counts.labeled} of ${files.length} images were labeled`);
   await page.getByRole('button', { name: 'Label all again' }).waitFor({ timeout: 15_000 });
   await shot(page, 'labeled');
 
-  const images = (await fetch(`${api}/api/label/jobs/${id}/images`).then((r) => r.json())).images;
-  const boxed = images.find((/** @type {{ boxes: unknown[] }} */ i) => i.boxes.length > 0);
+  const boxed = (await fetch(`${api}/api/label/jobs/${id}/images`).then((r) => r.json())).images.find((/** @type {{ boxes: unknown[] }} */ i) => i.boxes.length > 0);
   if (!boxed) problems.push('the agent drew no box at all');
   else {
     await page.goto(`${server.base}/#/datasets/label/${id}?image=${boxed.id}`, { waitUntil: 'networkidle' });
@@ -79,10 +69,7 @@ try {
     await shot(page, 'editor');
     await editor.getByRole('button', { name: 'Delete box' }).click();
     await editor.getByRole('button', { name: 'Save', exact: true }).click();
-    await page.waitForFunction(
-      async ({ url, want }) => (await fetch(url).then((r) => r.json())).images.some((/** @type {{ source: string, boxes: unknown[] }} */ i) => i.source === 'manual' && i.boxes.length === want),
-      { url: `/api/label/jobs/${id}/images`, want: boxed.boxes.length - 1 }, { timeout: 15_000 },
-    );
+    await page.waitForFunction(async ({ url, want }) => (await fetch(url).then((r) => r.json())).images.some((/** @type {{ source: string, boxes: unknown[] }} */ i) => i.source === 'manual' && i.boxes.length === want), { url: `/api/label/jobs/${id}/images`, want: boxed.boxes.length - 1 }, { timeout: 15_000 });
     await editor.getByLabel('Ask the agent again').fill('Keep the boxes tight around the visible part.');
     await editor.getByRole('button', { name: `Ask ${agentName}` }).click();
     await page.waitForTimeout(1500);
@@ -98,8 +85,7 @@ try {
   await page.locator('dialog[open]').getByRole('button', { name: 'Create dataset' }).click();
   await page.getByRole('button', { name: 'Open dataset' }).click({ timeout: 30_000 });
   await page.waitForURL(/#\/datasets\/ds_/, { timeout: 15_000 });
-  await page.waitForLoadState('networkidle');
-  await page.waitForTimeout(1500);
+  await page.waitForLoadState('networkidle'); await page.waitForTimeout(1500);
   await shot(page, 'dataset');
   const ds = await fetch(`${api}/api/datasets/${idIn(page, 'ds')}`).then((r) => r.json());
   console.log(`dataset: ${ds.name} at ${ds.path}: ${ds.splits.train} train, ${ds.splits.val} val, ${ds.stats.boxes} boxes`);
@@ -110,10 +96,7 @@ try {
   await phone.goto(`${server.base}/#/datasets/label/${id}`, { waitUntil: 'networkidle' });
   await phone.waitForTimeout(1500);
   await shot(phone, 'phone-job');
-} finally {
-  await browser.close();
-  await server.close();
-}
+} finally { await browser.close(); await server.close(); }
 
 console.log(`${n} shots -> ${out}`);
 if (problems.length) (console.log(`${problems.length} problems:\n  ${problems.join('\n  ')}`), process.exit(1));
