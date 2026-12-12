@@ -4,13 +4,13 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
 
 use super::backend::{assert_close_t, dev};
-use super::{assert_close, gpu};
+use super::{assert_close, assert_registered, f32_v, gpu};
 
 #[test]
 fn philox_uniform_matches_cpu_bit_exact_and_wraps_counter() {
-    let ctx = gpu!();
-    let dev = dev!();
-    let backend = folo_core::backend::backend(dev).unwrap();
+    let (ctx, dev) = (gpu!(), dev!());
+    let (cpu_be, gpu_be) =
+        (folo_core::backend::backend(Device::Cpu).unwrap(), folo_core::backend::backend(dev).unwrap());
 
     // Direct backend parity with explicit counter wrap across u32::MAX (carry into c1).
     for &(len, lo, hi, key, offset) in &[
@@ -27,51 +27,51 @@ fn philox_uniform_matches_cpu_bit_exact_and_wraps_counter() {
         let span = hi - lo;
         // Exact bit equality whenever `span` is a power of two (no FMA contraction possible in `lo + span * u`).
         let exact_bits = span == 0.0 || (span.to_bits() & 0x007f_ffff) == 0;
+        let tag = format!("uniform len={len} [{lo}, {hi}) off={offset:#x}");
         for dt in [DType::F32, DType::F16] {
-            let cpu = folo_core::backend::backend(Device::Cpu)
-                .unwrap()
-                .rand_uniform_philox(Device::Cpu, dt, len, lo, hi, key, offset)
-                .unwrap();
-            let gpu_s = backend.rand_uniform_philox(dev, dt, len, lo, hi, key, offset).unwrap();
-            let tc = Tensor::from_storage(cpu, [len]).unwrap();
-            let tg = Tensor::from_storage(gpu_s, [len]).unwrap();
+            let tc = Tensor::from_storage(
+                cpu_be.rand_uniform_philox(Device::Cpu, dt, len, lo, hi, key, offset).unwrap(),
+                [len],
+            )
+            .unwrap();
+            let tg = Tensor::from_storage(
+                gpu_be.rand_uniform_philox(dev, dt, len, lo, hi, key, offset).unwrap(),
+                [len],
+            )
+            .unwrap();
             match dt {
                 DType::F32 => {
-                    let vc = tc.to_vec::<f32>().unwrap();
-                    let vg = tg.to_vec::<f32>().unwrap();
+                    let (vc, vg) = (tc.to_vec::<f32>().unwrap(), tg.to_vec::<f32>().unwrap());
                     if exact_bits {
-                        let bc: Vec<u32> = vc.into_iter().map(f32::to_bits).collect();
-                        let bg: Vec<u32> = vg.into_iter().map(f32::to_bits).collect();
-                        assert_eq!(bg, bc, "uniform f32 len={len} [{lo}, {hi}) off={offset:#x}");
+                        assert_eq!(
+                            vg.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+                            vc.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+                            "f32 {tag}"
+                        );
                     } else {
-                        // GPU compilers may contract `lo + span * u` to FMA; bound by `max(|lo|, |hi|, span) * eps`.
-                        let tol = lo.abs().max(hi.abs()).max(span) * f32::EPSILON;
                         assert_close(
                             &vg,
                             &vc,
-                            tol,
+                            lo.abs().max(hi.abs()).max(span) * f32::EPSILON,
                             0.0,
-                            &format!("uniform f32 len={len} [{lo}, {hi}) off={offset:#x}"),
+                            &format!("f32 {tag}"),
                         );
                     }
                 }
                 DType::F16 => {
-                    let vc: Vec<u16> =
-                        tc.to_vec::<half::f16>().unwrap().into_iter().map(half::f16::to_bits).collect();
-                    let vg: Vec<u16> =
-                        tg.to_vec::<half::f16>().unwrap().into_iter().map(half::f16::to_bits).collect();
+                    let (vc, vg) = (tc.to_vec::<half::f16>().unwrap(), tg.to_vec::<half::f16>().unwrap());
                     if exact_bits {
-                        assert_eq!(vg, vc, "uniform f16 len={len} [{lo}, {hi}) off={offset:#x}");
+                        assert_eq!(
+                            vg.into_iter().map(half::f16::to_bits).collect::<Vec<_>>(),
+                            vc.into_iter().map(half::f16::to_bits).collect::<Vec<_>>(),
+                            "f16 {tag}"
+                        );
                     } else {
-                        assert_eq!(vg.len(), vc.len());
-                        for (i, (&g, &c)) in vg.iter().zip(&vc).enumerate() {
-                            let (gf, cf) =
-                                (half::f16::from_bits(g).to_f32(), half::f16::from_bits(c).to_f32());
-                            assert!(
-                                (gf - cf).abs() <= span * 2e-3 + 1e-6,
-                                "uniform f16 len={len} [{lo}, {hi}) off={offset:#x} [{i}]: {gf} vs {cf}"
-                            );
-                        }
+                        let (vf_g, vf_c): (Vec<f32>, Vec<f32>) = (
+                            vg.into_iter().map(half::f16::to_f32).collect(),
+                            vc.into_iter().map(half::f16::to_f32).collect(),
+                        );
+                        assert_close(&vf_g, &vf_c, span * 2e-3 + 1e-6, 0.0, &format!("f16 {tag}"));
                     }
                 }
                 _ => unreachable!(),
@@ -81,8 +81,7 @@ fn philox_uniform_matches_cpu_bit_exact_and_wraps_counter() {
 
     // High-level `Tensor::rand_uniform_on` with identical seeded Rng gives bit-exact CPU == GPU.
     for dt in [DType::F32, DType::F16] {
-        let mut r_cpu = Rng::seed(2026);
-        let mut r_gpu = Rng::seed(2026);
+        let (mut r_cpu, mut r_gpu) = (Rng::seed(2026), Rng::seed(2026));
         let tc = Tensor::rand_uniform_on([16, 37], -1.0, 3.0, dt, Device::Cpu, &mut r_cpu).unwrap();
         let tg = Tensor::rand_uniform_on([16, 37], -1.0, 3.0, dt, dev, &mut r_gpu).unwrap();
         assert_eq!(r_cpu.state(), r_gpu.state());
@@ -94,26 +93,25 @@ fn philox_uniform_matches_cpu_bit_exact_and_wraps_counter() {
             "uniform_on",
         );
     }
-
-    assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
+    assert_registered(&ctx);
 }
 
 #[test]
 fn philox_normal_matches_cpu_and_distribution() {
-    let ctx = gpu!();
-    let dev = dev!();
-
+    let (ctx, dev) = (gpu!(), dev!());
     for &(shape, mean, std, seed) in &[
         (&[0usize][..], 0.0f32, 1.0f32, 1u64),
         (&[1], 0.0, 1.0, 2),
         (&[7, 13], -1.5, 2.25, 3),
         (&[64, 631], 0.5, 1.75, 4),
     ] {
-        let mut r_cpu = Rng::seed(seed);
-        let mut r_gpu = Rng::seed(seed);
-        let tc = Tensor::randn_on(shape, mean, std, DType::F32, Device::Cpu, &mut r_cpu).unwrap();
-        let tg = Tensor::randn_on(shape, mean, std, DType::F32, dev, &mut r_gpu).unwrap();
-        let (vc, vg) = (tc.to_vec::<f32>().unwrap(), tg.to_vec::<f32>().unwrap());
+        let (mut rc, mut rg) = (Rng::seed(seed), Rng::seed(seed));
+        let vc = Tensor::randn_on(shape, mean, std, DType::F32, Device::Cpu, &mut rc)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        let vg =
+            Tensor::randn_on(shape, mean, std, DType::F32, dev, &mut rg).unwrap().to_vec::<f32>().unwrap();
         assert!(vg.iter().all(|v| v.is_finite()));
         assert_close(&vg, &vc, 1e-5, 1e-5, &format!("randn_on f32 {shape:?}"));
         if vc.len() >= 10_000 {
@@ -121,28 +119,13 @@ fn philox_normal_matches_cpu_and_distribution() {
             let var = vg.iter().map(|&x| (x as f64 - m).powi(2)).sum::<f64>() / vg.len() as f64;
             assert!((m - mean as f64).abs() < 0.05 && (var.sqrt() - std as f64).abs() < 0.05, "{m} {var}");
         }
-
-        let mut r_cpu16 = Rng::seed(seed + 100);
-        let mut r_gpu16 = Rng::seed(seed + 100);
-        let tc16 = Tensor::randn_on(shape, mean, std, DType::F16, Device::Cpu, &mut r_cpu16)
-            .unwrap()
-            .to_dtype(DType::F32)
-            .unwrap();
-        let tg16 = Tensor::randn_on(shape, mean, std, DType::F16, dev, &mut r_gpu16)
-            .unwrap()
-            .to_dtype(DType::F32)
-            .unwrap();
-        assert_close(
-            &tg16.to_vec::<f32>().unwrap(),
-            &tc16.to_vec::<f32>().unwrap(),
-            2e-2,
-            1e-2,
-            "randn_on f16",
-        );
+        let (mut rc16, mut rg16) = (Rng::seed(seed + 100), Rng::seed(seed + 100));
+        let tc16 = Tensor::randn_on(shape, mean, std, DType::F16, Device::Cpu, &mut rc16).unwrap();
+        let tg16 = Tensor::randn_on(shape, mean, std, DType::F16, dev, &mut rg16).unwrap();
+        assert_close(&f32_v(&tg16), &f32_v(&tc16), 2e-2, 1e-2, "randn_on f16");
     }
-
     assert!(Tensor::rand_uniform_on([4], 2.0, 1.0, DType::F32, dev, &mut Rng::seed(9)).is_err());
     assert!(Tensor::randn_on([4], 0.0, -1.0, DType::F32, dev, &mut Rng::seed(9)).is_err());
     assert!(Tensor::randn_on([4], 0.0, 1.0, DType::U32, dev, &mut Rng::seed(9)).is_err());
-    assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
+    assert_registered(&ctx);
 }

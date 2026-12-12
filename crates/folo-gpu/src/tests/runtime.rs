@@ -423,15 +423,18 @@ fn oom_error_drains_follow_on_validation_errors() {
 #[test]
 fn default_vram_soft_limit_edge_cases() {
     use crate::context::default_vram_soft_limit;
-
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
-    assert_eq!(default_vram_soft_limit(0), 0);
-    assert_eq!(default_vram_soft_limit(1), 1);
-    assert_eq!(default_vram_soft_limit(128 * MIB), 64 * MIB);
-    assert_eq!(default_vram_soft_limit(511 * MIB), 511 * MIB - (511 * MIB) / 2);
-    assert_eq!(default_vram_soft_limit(512 * MIB), 256 * MIB);
-    assert_eq!(default_vram_soft_limit(GIB), 768 * MIB);
-    assert_eq!(default_vram_soft_limit(2 * GIB), 1792 * MIB);
-    assert_eq!(default_vram_soft_limit(16 * GIB), 14 * GIB);
+    for (total, want) in [
+        (0, 0),
+        (1, 1),
+        (128 * MIB, 64 * MIB),
+        (511 * MIB, 511 * MIB - (511 * MIB) / 2),
+        (512 * MIB, 256 * MIB),
+        (GIB, 768 * MIB),
+        (2 * GIB, 1792 * MIB),
+        (16 * GIB, 14 * GIB),
+    ] {
+        assert_eq!(default_vram_soft_limit(total), want, "total={total}");
+    }
 }

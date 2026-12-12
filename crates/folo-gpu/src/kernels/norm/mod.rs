@@ -17,8 +17,6 @@
 
 mod fused;
 
-#[cfg(test)]
-pub(crate) use super::FORCE_NO_SUBGROUPS;
 use super::{WGSL_CHAN_MERGE, check_buf, prod, use_subgroups, vec_prelude_for, wg_chan_reduce};
 use crate::DType;
 use crate::context::GpuContext;

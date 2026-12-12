@@ -14,6 +14,43 @@ use crate::kernels::strided::{self, Strided};
 use crate::profile;
 
 impl GpuBackend {
+    pub(super) fn conv_input_or_dense<'a>(
+        &self,
+        x: &'a View<'a>,
+        n_stride: usize,
+    ) -> Result<(Dense<'a>, ConvInput)> {
+        Ok(match conv_input(x) {
+            Some(at) => (Dense::Borrowed(self.buf(x)?), at),
+            None => (self.dense(x)?, ConvInput { offset: 0, n_stride }),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_chunked_batch(
+        &self,
+        dtype: CoreDType,
+        n: usize,
+        piece: usize,
+        (in_per, out_per): (usize, usize),
+        src: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+        mut run: impl FnMut(usize, &wgpu::Buffer, &wgpu::Buffer) -> Result<()>,
+    ) -> Result<()> {
+        let (el, eb) = (elem(dtype), kdt(dtype).size() as u64);
+        for n0 in (0..n).step_by(piece) {
+            let pn = piece.min(n - n0);
+            let tx = self.ctx.alloc(((pn * in_per) as u64 * eb).next_multiple_of(4)).core()?;
+            let to = self.ctx.alloc(((pn * out_per) as u64 * eb).next_multiple_of(4)).core()?;
+            let (sv, ov) = (Strided::dense(&[pn * in_per]), Strided::dense(&[pn * out_per]));
+            strided::gather_strided(&self.ctx, el, src, &Strided { offset: n0 * in_per, ..sv }, tx.raw())
+                .core()?;
+            run(pn, tx.raw(), to.raw())?;
+            let out_s = Strided { offset: n0 * out_per, ..ov.clone() };
+            strided::scatter_strided(&self.ctx, el, to.raw(), &ov, dst, &out_s).core()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn run_conv2d_up2x(
         &self,
         x: View<'_>,
@@ -34,53 +71,23 @@ impl GpuBackend {
             let (wd, bd) = (self.dense(&w)?, self.dense_opt(&bias)?);
             let bias_raw = bd.as_ref().map(Dense::raw);
             let u = Up2xDesc { n, c_in, h, w: wi, c_out, dtype: kdt(dtype) };
-            if n <= 16_383
-                && let Some(at) = conv_input(&x)
-            {
-                return conv::conv2d_up2x(&self.ctx, u, (self.buf(&x)?, at), wd.raw(), bias_raw, out).core();
-            }
-            let xd = self.dense(&x)?;
             let (x_per, y_per) = (c_in * h * wi, c_out * h * wi * 4);
             if n <= 16_383 {
-                return conv::conv2d_up2x(
-                    &self.ctx,
-                    u,
-                    (xd.raw(), ConvInput { offset: 0, n_stride: x_per }),
-                    wd.raw(),
-                    bias_raw,
-                    out,
-                )
-                .core();
+                let (xd, at) = self.conv_input_or_dense(&x, x_per)?;
+                return conv::conv2d_up2x(&self.ctx, u, (xd.raw(), at), wd.raw(), bias_raw, out).core();
             }
-            let (el, eb, piece) = (elem(dtype), kdt(dtype).size() as u64, 16_382usize);
-            for n0 in (0..n).step_by(piece) {
-                let pn = piece.min(n - n0);
-                let (tx, to) = (
-                    self.ctx.alloc(((pn * x_per) as u64 * eb).next_multiple_of(4)).core()?,
-                    self.ctx.alloc(((pn * y_per) as u64 * eb).next_multiple_of(4)).core()?,
-                );
-                let (xv, ov) = (Strided::dense(&[pn * x_per]), Strided::dense(&[pn * y_per]));
-                strided::gather_strided(
-                    &self.ctx,
-                    el,
-                    xd.raw(),
-                    &Strided { offset: n0 * x_per, ..xv },
-                    tx.raw(),
-                )
-                .core()?;
+            let xd = self.dense(&x)?;
+            self.run_chunked_batch(dtype, n, 16_382, (x_per, y_per), xd.raw(), out, |pn, tx, to| {
                 conv::conv2d_up2x(
                     &self.ctx,
                     Up2xDesc { n: pn, ..u },
-                    (tx.raw(), ConvInput { offset: 0, n_stride: x_per }),
+                    (tx, ConvInput { offset: 0, n_stride: x_per }),
                     wd.raw(),
                     bias_raw,
-                    to.raw(),
+                    to,
                 )
-                .core()?;
-                let dst = Strided { offset: n0 * y_per, ..ov.clone() };
-                strided::scatter_strided(&self.ctx, el, to.raw(), &ov, out, &dst).core()?;
-            }
-            Ok(())
+                .core()
+            })
         })
     }
 
@@ -100,35 +107,10 @@ impl GpuBackend {
             if n <= 65_535 {
                 return conv::conv2d_up2x_backward_input(&self.ctx, u, gd.raw(), wd.raw(), out).core();
             }
-            let (el, eb, piece) = (elem(dtype), kdt(dtype).size() as u64, 65_534usize);
             let (g_per, x_per) = (c_out * h * wi * 4, c_in * h * wi);
-            for n0 in (0..n).step_by(piece) {
-                let pn = piece.min(n - n0);
-                let (tg, to) = (
-                    self.ctx.alloc(((pn * g_per) as u64 * eb).next_multiple_of(4)).core()?,
-                    self.ctx.alloc(((pn * x_per) as u64 * eb).next_multiple_of(4)).core()?,
-                );
-                let (gv, ov) = (Strided::dense(&[pn * g_per]), Strided::dense(&[pn * x_per]));
-                strided::gather_strided(
-                    &self.ctx,
-                    el,
-                    gd.raw(),
-                    &Strided { offset: n0 * g_per, ..gv },
-                    tg.raw(),
-                )
-                .core()?;
-                conv::conv2d_up2x_backward_input(
-                    &self.ctx,
-                    Up2xDesc { n: pn, ..u },
-                    tg.raw(),
-                    wd.raw(),
-                    to.raw(),
-                )
-                .core()?;
-                let dst = Strided { offset: n0 * x_per, ..ov.clone() };
-                strided::scatter_strided(&self.ctx, el, to.raw(), &ov, out, &dst).core()?;
-            }
-            Ok(())
+            self.run_chunked_batch(dtype, n, 65_534, (g_per, x_per), gd.raw(), out, |pn, tg, to| {
+                conv::conv2d_up2x_backward_input(&self.ctx, Up2xDesc { n: pn, ..u }, tg, wd.raw(), to).core()
+            })
         })
     }
 
@@ -159,11 +141,8 @@ impl GpuBackend {
         p: &Conv2dParams,
     ) -> Result<Storage> {
         let unsupported = Error::NotSupported { op: "conv2d_add", backend: BACKEND_NAME };
-        if self.ctx.caps().max_storage_buffers < 5 {
-            return Err(unsupported);
-        }
         let dtype = x.storage.dtype();
-        if res.storage.dtype() != dtype {
+        if self.ctx.caps().max_storage_buffers < 5 || res.storage.dtype() != dtype {
             return Err(unsupported);
         }
         let d = self.conv_desc(x.shape(), w.shape(), p, dtype);
@@ -175,25 +154,18 @@ impl GpuBackend {
         let out_len = crate::kernels::prod(&[d.n, d.c_out, oh, ow]).core()?;
         self.alloc_wrap(dtype, out_len, |out| {
             let (wd, bd, rd) = (self.dense(&w)?, self.dense_opt(&bias)?, self.dense(&res)?);
-            let bias_raw = bd.as_ref().map(Dense::raw);
-            if let Some(at) = conv_input(&x) {
-                return conv::conv2d_input_add(
-                    &self.ctx,
-                    &d,
-                    (self.buf(&x)?, at),
-                    wd.raw(),
-                    bias_raw,
-                    rd.raw(),
-                    out,
-                )
-                .map(drop)
-                .core();
-            }
-            let xd = self.dense(&x)?;
-            let at = ConvInput { offset: 0, n_stride: d.c_in * d.h * d.w };
-            conv::conv2d_input_add(&self.ctx, &d, (xd.raw(), at), wd.raw(), bias_raw, rd.raw(), out)
-                .map(drop)
-                .core()
+            let (xd, at) = self.conv_input_or_dense(&x, d.c_in * d.h * d.w)?;
+            conv::conv2d_input_add(
+                &self.ctx,
+                &d,
+                (xd.raw(), at),
+                wd.raw(),
+                bd.as_ref().map(Dense::raw),
+                rd.raw(),
+                out,
+            )
+            .map(drop)
+            .core()
         })
     }
 

@@ -11,7 +11,7 @@ use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
 use crate::kernels::layer_norm::{check_storage_buf, check_u32_span};
 use crate::kernels::{prod, reduce, strided, use_subgroups};
-use crate::pipeline::{KernelDef, Params, Spec};
+use crate::pipeline::{Kernel, KernelDef, Params, Spec};
 
 /// Shape and normalisation parameters for [`qkv_qk_norm_rope2d_fwd`] and [`qkv_qk_norm_rope2d_bwd`].
 #[derive(Clone, Copy, Debug)]
@@ -120,12 +120,38 @@ fn check_qkv_weights(
             (Some(_), None) => {
                 return Err(GpuError::Shape(format!("{op}: {name} buffer provided without dtype")));
             }
-            (None, Some(_)) => {
-                return Err(GpuError::Shape(format!("{op}: {name} dtype set without buffer")));
-            }
+            (None, Some(_)) => return Err(GpuError::Shape(format!("{op}: {name} dtype set without buffer"))),
         }
     }
     Ok(())
+}
+
+fn dispatch_with_rope(
+    ctx: &GpuContext,
+    k: &Kernel,
+    head: &[&wgpu::Buffer],
+    rope: Option<&Rope2dBufs<'_>>,
+    tail: &[&wgpu::Buffer],
+    p: &Params,
+    grid: [u32; 3],
+) -> Result<()> {
+    let mut bufs = [ctx.dummy(); 12];
+    let mut n = 0;
+    for &b in head {
+        bufs[n] = b;
+        n += 1;
+    }
+    if let Some(rp) = rope {
+        for b in [rp.cos_h, rp.sin_h, rp.cos_w, rp.sin_w] {
+            bufs[n] = b;
+            n += 1;
+        }
+    }
+    for &b in tail {
+        bufs[n] = b;
+        n += 1;
+    }
+    ctx.dispatch(k, &bufs[..n], p, grid)
 }
 
 /// Fused QKV split + optional QK-RMSNorm + optional 2-D RoPE forward in a single GPU dispatch.
@@ -194,15 +220,17 @@ pub fn qkv_qk_norm_rope2d_fwd(
         .f(cfg.eps_q)
         .f(cfg.eps_k)
         .uz(rope.map_or(1, |r| r.grid_w))?;
-    let mut bufs: Vec<&wgpu::Buffer> = vec![qkv, w_q.unwrap_or(dummy), w_k.unwrap_or(dummy)];
-    if let Some(rp) = rope {
-        bufs.extend([rp.cos_h, rp.sin_h, rp.cos_w, rp.sin_w]);
-    }
-    bufs.extend([q_out, k_out, v_out]);
-    if let Some(r) = rstd_qk.filter(|_| save_rstd) {
-        bufs.push(r);
-    }
-    ctx.dispatch(&k, &bufs, &p, ctx.grid_1d(total_items as u64, 256 / t)?)
+    let tail_4 = [q_out, k_out, v_out, rstd_qk.unwrap_or(dummy)];
+    let tail = if save_rstd { &tail_4[..] } else { &tail_4[..3] };
+    dispatch_with_rope(
+        ctx,
+        &k,
+        &[qkv, w_q.unwrap_or(dummy), w_k.unwrap_or(dummy)],
+        rope,
+        tail,
+        &p,
+        ctx.grid_1d(total_items as u64, 256 / t)?,
+    )
 }
 
 /// Fused QKV split + optional QK-RMSNorm + optional 2-D RoPE backward (`dQKV` + optional `dW_Q`/`dW_K` in `F32`).
@@ -269,43 +297,41 @@ pub fn qkv_qk_norm_rope2d_bwd(
             .subgroups(sg);
         let k = ctx.kernel(def, spec)?;
         let p = Params::new().uz(total_items)?.uz(cfg.n)?.uz(cfg.heads)?.uz(cfg.head_dim)?.uz(grid_w)?;
-        let mut bufs = vec![
-            qkv,
-            grads_in.dq.unwrap_or(dummy),
-            grads_in.dk.unwrap_or(dummy),
-            grads_in.dv.unwrap_or(dummy),
-            rstd_qk.unwrap_or(dummy),
-            w_q.unwrap_or(dummy),
-            w_k.unwrap_or(dummy),
-        ];
-        if let Some(rp) = rope {
-            bufs.extend([rp.cos_h, rp.sin_h, rp.cos_w, rp.sin_w]);
-        }
-        bufs.push(dqkv);
-        ctx.dispatch(&k, &bufs, &p, ctx.grid_1d(total_items as u64, 256 / t)?)?;
+        dispatch_with_rope(
+            ctx,
+            &k,
+            &[
+                qkv,
+                grads_in.dq.unwrap_or(dummy),
+                grads_in.dk.unwrap_or(dummy),
+                grads_in.dv.unwrap_or(dummy),
+                rstd_qk.unwrap_or(dummy),
+                w_q.unwrap_or(dummy),
+                w_k.unwrap_or(dummy),
+            ],
+            rope,
+            &[dqkv],
+            &p,
+            ctx.grid_1d(total_items as u64, 256 / t)?,
+        )?;
     }
 
     let (need_wq, need_wk) = (
         cfg.qk_norm && grads_out.dw_q.is_some() && grads_in.dq.is_some(),
         cfg.qk_norm && grads_out.dw_k.is_some() && grads_in.dk.is_some(),
     );
-    if !need_wq
-        && cfg.head_dim > 0
-        && let Some(dwq) = grads_out.dw_q
-    {
-        strided::fill_words(ctx, dwq, cfg.head_dim, 0, 0)?;
-    }
-    if !need_wk
-        && cfg.head_dim > 0
-        && let Some(dwk) = grads_out.dw_k
-    {
-        strided::fill_words(ctx, dwk, cfg.head_dim, 0, 0)?;
+    for (need, dw) in [(need_wq, grads_out.dw_q), (need_wk, grads_out.dw_k)] {
+        if !need
+            && cfg.head_dim > 0
+            && let Some(b) = dw
+        {
+            strided::fill_words(ctx, b, cfg.head_dim, 0, 0)?;
+        }
     }
     if need_wq || need_wk {
         let def = if rope.is_some() { &QKV_ROPE_BWD_DW } else { &QKV_BWD_DW };
         check_buf_limit(ctx, def, op)?;
-        let col_groups = cfg.head_dim.div_ceil(32);
-        let lim = ctx.caps().max_workgroups_per_dim as usize;
+        let (col_groups, lim) = (cfg.head_dim.div_ceil(32), ctx.caps().max_workgroups_per_dim as usize);
         if col_groups > lim {
             return Err(GpuError::Limit(format!(
                 "{op}: col_groups ({col_groups}) exceeds workgroup limit {lim}"
@@ -342,16 +368,19 @@ pub fn qkv_qk_norm_rope2d_bwd(
             .uz(cfg.head_dim)?
             .uz(chunk)?
             .uz(grid_w)?;
-        let mut bufs =
-            vec![qkv, grads_in.dq.unwrap_or(dummy), grads_in.dk.unwrap_or(dummy), rstd_qk.unwrap_or(dummy)];
-        if let Some(rp) = rope {
-            bufs.extend([rp.cos_h, rp.sin_h, rp.cos_w, rp.sin_w]);
-        }
-        bufs.extend([
-            if need_wq { part_q.as_ref().map(|b| b.raw()).or(grads_out.dw_q).unwrap_or(rw_d) } else { rw_d },
-            if need_wk { part_k.as_ref().map(|b| b.raw()).or(grads_out.dw_k).unwrap_or(rw_d) } else { rw_d },
-        ]);
-        ctx.dispatch(&k, &bufs, &p, [col_groups as u32, splits as u32, 1])?;
+        let out_q =
+            if need_wq { part_q.as_ref().map(|b| b.raw()).or(grads_out.dw_q).unwrap_or(rw_d) } else { rw_d };
+        let out_k =
+            if need_wk { part_k.as_ref().map(|b| b.raw()).or(grads_out.dw_k).unwrap_or(rw_d) } else { rw_d };
+        dispatch_with_rope(
+            ctx,
+            &k,
+            &[qkv, grads_in.dq.unwrap_or(dummy), grads_in.dk.unwrap_or(dummy), rstd_qk.unwrap_or(dummy)],
+            rope,
+            &[out_q, out_k],
+            &p,
+            [col_groups as u32, splits as u32, 1],
+        )?;
         for (part, dst) in [(part_q, grads_out.dw_q), (part_k, grads_out.dw_k)] {
             if let (Some(pb), Some(out)) = (part, dst) {
                 reduce::reduce_split_as(
@@ -372,40 +401,28 @@ pub fn qkv_qk_norm_rope2d_bwd(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{read_pod, sg_guard};
-
-    fn mk_vals(n: usize, seed: u32) -> Vec<f32> {
-        let mut x = seed;
-        (0..n)
-            .map(|_| {
-                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
-                ((x >> 9) as f32 / (1u32 << 23) as f32) * 1.4 - 0.7
-            })
-            .collect()
-    }
+    use crate::tests::{Rng, read_pod, sg_guard, upload_pod};
 
     #[test]
     fn portable_no_subgroup_qkv_matches_subgroup_path() {
         let Some(ctx) = crate::tests::ctx() else { return };
         let (b, gh, gw, heads, hd) = (2usize, 4usize, 4usize, 2usize, 48usize);
-        let n = gh * gw;
-        let part_elems = b * heads * n * hd;
-        let qkv_elems = 3 * part_elems;
-        let rstd_elems = 2 * b * heads * n;
-        let qkv_buf = ctx.upload(bytemuck::cast_slice(&mk_vals(qkv_elems, 11))).unwrap();
-        let wq_buf = ctx.upload(bytemuck::cast_slice(&mk_vals(hd, 12))).unwrap();
-        let wk_buf = ctx.upload(bytemuck::cast_slice(&mk_vals(hd, 13))).unwrap();
-        let dq_buf = ctx.upload(bytemuck::cast_slice(&mk_vals(part_elems, 14))).unwrap();
-        let dk_buf = ctx.upload(bytemuck::cast_slice(&mk_vals(part_elems, 15))).unwrap();
-        let dv_buf = ctx.upload(bytemuck::cast_slice(&mk_vals(part_elems, 16))).unwrap();
-        let tab_h: Vec<f32> = mk_vals(gh * (hd / 4), 17).into_iter().map(f32::cos).collect();
-        let tab_hs: Vec<f32> = mk_vals(gh * (hd / 4), 17).into_iter().map(f32::sin).collect();
-        let tab_w: Vec<f32> = mk_vals(gw * (hd / 4), 18).into_iter().map(f32::cos).collect();
-        let tab_ws: Vec<f32> = mk_vals(gw * (hd / 4), 18).into_iter().map(f32::sin).collect();
-        let ch = ctx.upload(bytemuck::cast_slice(&tab_h)).unwrap();
-        let sh = ctx.upload(bytemuck::cast_slice(&tab_hs)).unwrap();
-        let cw = ctx.upload(bytemuck::cast_slice(&tab_w)).unwrap();
-        let sw = ctx.upload(bytemuck::cast_slice(&tab_ws)).unwrap();
+        let (n, mut rng) = (gh * gw, Rng::new(11));
+        let (part_elems, qkv_elems, rstd_elems) =
+            (b * heads * n * hd, 3 * b * heads * n * hd, 2 * b * heads * n);
+        let up = |len, r: &mut Rng| upload_pod(&ctx, &r.vec(len, -0.7, 0.7));
+        let (qkv_b, wq_b, wk_b) = (up(qkv_elems, &mut rng), up(hd, &mut rng), up(hd, &mut rng));
+        let (dq_b, dk_b, dv_b) =
+            (up(part_elems, &mut rng), up(part_elems, &mut rng), up(part_elems, &mut rng));
+        let (th, tw) = (rng.vec(gh * (hd / 4), -0.7, 0.7), rng.vec(gw * (hd / 4), -0.7, 0.7));
+        let (ch, sh) = (
+            upload_pod(&ctx, &th.iter().copied().map(f32::cos).collect::<Vec<_>>()),
+            upload_pod(&ctx, &th.iter().copied().map(f32::sin).collect::<Vec<_>>()),
+        );
+        let (cw, sw) = (
+            upload_pod(&ctx, &tw.iter().copied().map(f32::cos).collect::<Vec<_>>()),
+            upload_pod(&ctx, &tw.iter().copied().map(f32::sin).collect::<Vec<_>>()),
+        );
         let rope_b = Rope2dBufs {
             cos_h: ch.raw(),
             sin_h: sh.raw(),
@@ -433,18 +450,15 @@ mod tests {
             }
             let rope_opt = use_rope.then_some(&rope_b);
             let run = || {
-                let q = ctx.alloc(DType::F32.bytes(part_elems)).unwrap();
-                let k = ctx.alloc(DType::F32.bytes(part_elems)).unwrap();
-                let v = ctx.alloc(DType::F32.bytes(part_elems)).unwrap();
-                let rstd = ctx.alloc(DType::F32.bytes(rstd_elems)).unwrap();
-                let dqkv = ctx.alloc(DType::F32.bytes(qkv_elems)).unwrap();
-                let dwq = ctx.alloc(DType::F32.bytes(hd)).unwrap();
-                let dwk = ctx.alloc(DType::F32.bytes(hd)).unwrap();
+                let alloc = |len| ctx.alloc(DType::F32.bytes(len)).unwrap();
+                let (q, k, v, rstd) =
+                    (alloc(part_elems), alloc(part_elems), alloc(part_elems), alloc(rstd_elems));
+                let (dqkv, dwq, dwk) = (alloc(qkv_elems), alloc(hd), alloc(hd));
                 qkv_qk_norm_rope2d_fwd(
                     &ctx,
-                    qkv_buf.raw(),
-                    Some(wq_buf.raw()),
-                    Some(wk_buf.raw()),
+                    qkv_b.raw(),
+                    Some(wq_b.raw()),
+                    Some(wk_b.raw()),
                     rope_opt,
                     q.raw(),
                     k.raw(),
@@ -455,36 +469,30 @@ mod tests {
                 .unwrap();
                 qkv_qk_norm_rope2d_bwd(
                     &ctx,
-                    qkv_buf.raw(),
-                    QkvGradIn { dq: Some(dq_buf.raw()), dk: Some(dk_buf.raw()), dv: Some(dv_buf.raw()) },
+                    qkv_b.raw(),
+                    QkvGradIn { dq: Some(dq_b.raw()), dk: Some(dk_b.raw()), dv: Some(dv_b.raw()) },
                     Some(rstd.raw()),
-                    Some(wq_buf.raw()),
-                    Some(wk_buf.raw()),
+                    Some(wq_b.raw()),
+                    Some(wk_b.raw()),
                     rope_opt,
                     QkvGradOut { dqkv: Some(dqkv.raw()), dw_q: Some(dwq.raw()), dw_k: Some(dwk.raw()) },
                     cfg,
                 )
                 .unwrap();
-                (
-                    read_pod::<f32>(&ctx, q.raw(), part_elems),
-                    read_pod::<f32>(&ctx, k.raw(), part_elems),
-                    read_pod::<f32>(&ctx, dqkv.raw(), qkv_elems),
-                    read_pod::<f32>(&ctx, dwq.raw(), hd),
-                    read_pod::<f32>(&ctx, dwk.raw(), hd),
-                )
+                [
+                    ("Q", read_pod::<f32>(&ctx, q.raw(), part_elems)),
+                    ("K", read_pod::<f32>(&ctx, k.raw(), part_elems)),
+                    ("dQKV", read_pod::<f32>(&ctx, dqkv.raw(), qkv_elems)),
+                    ("dWQ", read_pod::<f32>(&ctx, dwq.raw(), hd)),
+                    ("dWK", read_pod::<f32>(&ctx, dwk.raw(), hd)),
+                ]
             };
-            let (q_sg, k_sg, dqkv_sg, dwq_sg, dwk_sg) = run();
-            let (q_p, k_p, dqkv_p, dwq_p, dwk_p) = {
+            let sg = run();
+            let p = {
                 let _g = sg_guard(true);
                 run()
             };
-            for (tag, a, bv) in [
-                ("Q", q_sg, q_p),
-                ("K", k_sg, k_p),
-                ("dQKV", dqkv_sg, dqkv_p),
-                ("dWQ", dwq_sg, dwq_p),
-                ("dWK", dwk_sg, dwk_p),
-            ] {
+            for ((tag, a), (_, bv)) in sg.into_iter().zip(p) {
                 let diff = a.iter().zip(&bv).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
                 assert!(diff < 1e-5, "qkv {tag} (rope={use_rope}): !SG vs SG diff {diff}");
             }
@@ -494,15 +502,16 @@ mod tests {
     #[test]
     fn zero_dim_and_absent_grad_fills_poisoned_dw_buffers() {
         let Some(ctx) = crate::tests::ctx() else { return };
-        let nan = 0x7fc0_0000u32;
-        let hd = 16usize;
-        let dummy = ctx.alloc(16).unwrap();
-        let dwq = ctx.alloc(DType::F32.bytes(hd)).unwrap();
-        let dwk = ctx.alloc(DType::F32.bytes(hd)).unwrap();
-
-        // 1. part_elems == 0 (b == 0), dw_q / dw_k requested -> both zero-filled.
-        strided::fill_words(&ctx, dwq.raw(), hd, nan, nan).unwrap();
-        strided::fill_words(&ctx, dwk.raw(), hd, nan, nan).unwrap();
+        let (nan, hd, mut rng) = (0x7fc0_0000u32, 16usize, Rng::new(21));
+        let (dummy, dwq, dwk) = (
+            ctx.alloc(16).unwrap(),
+            ctx.alloc(DType::F32.bytes(hd)).unwrap(),
+            ctx.alloc(DType::F32.bytes(hd)).unwrap(),
+        );
+        let poison = || {
+            strided::fill_words(&ctx, dwq.raw(), hd, nan, nan).unwrap();
+            strided::fill_words(&ctx, dwk.raw(), hd, nan, nan).unwrap();
+        };
         let cfg0 = QkvNormRopeConfig {
             b: 0,
             n: 4,
@@ -515,90 +524,74 @@ mod tests {
             wq_dtype: None,
             wk_dtype: None,
         };
-        qkv_qk_norm_rope2d_bwd(
-            &ctx,
-            dummy.raw(),
-            QkvGradIn { dq: None, dk: None, dv: None },
-            Some(dummy.raw()),
-            None,
-            None,
-            None,
-            QkvGradOut { dqkv: None, dw_q: Some(dwq.raw()), dw_k: Some(dwk.raw()) },
-            cfg0,
-        )
-        .unwrap();
-        assert!(read_pod::<f32>(&ctx, dwq.raw(), hd).iter().all(|&v| v == 0.0));
-        assert!(read_pod::<f32>(&ctx, dwk.raw(), hd).iter().all(|&v| v == 0.0));
+        let (part_elems, cfg1) = (2 * 4 * hd, QkvNormRopeConfig { b: 1, ..cfg0 });
+        let qkv = upload_pod(&ctx, &rng.vec(3 * part_elems, -0.7, 0.7));
+        let rstd = upload_pod(&ctx, &[1.0f32; 16]);
+        let dk = upload_pod(&ctx, &rng.vec(part_elems, -0.7, 0.7));
+        let out_both = || QkvGradOut { dqkv: None, dw_q: Some(dwq.raw()), dw_k: Some(dwk.raw()) };
 
-        // 2. Non-empty QKV, grads_in.dq = None / dk = None while dw_q / dw_k = Some -> zero-filled.
-        let part_elems = 2 * 4 * hd;
-        let qkv = ctx.upload(bytemuck::cast_slice(&mk_vals(3 * part_elems, 21))).unwrap();
-        let rstd = ctx.upload(bytemuck::cast_slice(&[1.0f32; 2 * 2 * 4])).unwrap();
-        strided::fill_words(&ctx, dwq.raw(), hd, nan, nan).unwrap();
-        strided::fill_words(&ctx, dwk.raw(), hd, nan, nan).unwrap();
-        let cfg1 = QkvNormRopeConfig { b: 1, ..cfg0 };
-        qkv_qk_norm_rope2d_bwd(
-            &ctx,
-            qkv.raw(),
-            QkvGradIn { dq: None, dk: None, dv: None },
-            Some(rstd.raw()),
-            None,
-            None,
-            None,
-            QkvGradOut { dqkv: None, dw_q: Some(dwq.raw()), dw_k: Some(dwk.raw()) },
-            cfg1,
-        )
-        .unwrap();
-        assert!(read_pod::<f32>(&ctx, dwq.raw(), hd).iter().all(|&v| v == 0.0));
-        assert!(read_pod::<f32>(&ctx, dwk.raw(), hd).iter().all(|&v| v == 0.0));
-
-        // 3. One-sided grad (dq = None, dk = Some) with both dw_q and dw_k requested binds rw_d for dw_q.
-        let dk = ctx.upload(bytemuck::cast_slice(&mk_vals(part_elems, 22))).unwrap();
-        strided::fill_words(&ctx, dwq.raw(), hd, nan, nan).unwrap();
-        strided::fill_words(&ctx, dwk.raw(), hd, nan, nan).unwrap();
-        qkv_qk_norm_rope2d_bwd(
-            &ctx,
-            qkv.raw(),
-            QkvGradIn { dq: None, dk: Some(dk.raw()), dv: None },
-            Some(rstd.raw()),
-            None,
-            None,
-            None,
-            QkvGradOut { dqkv: None, dw_q: Some(dwq.raw()), dw_k: Some(dwk.raw()) },
-            cfg1,
-        )
-        .unwrap();
-        assert!(read_pod::<f32>(&ctx, dwq.raw(), hd).iter().all(|&v| v == 0.0));
-        assert!(read_pod::<f32>(&ctx, dwk.raw(), hd).iter().all(|v| v.is_finite()));
+        // 1. b == 0 -> both zero-filled; 2. dq/dk None -> both zero-filled; 3. dq None, dk Some -> dwq zero, dwk finite.
+        for (qkv_r, rstd_r, dk_r, cfg, dwk_zero) in [
+            (dummy.raw(), dummy.raw(), None, cfg0, true),
+            (qkv.raw(), rstd.raw(), None, cfg1, true),
+            (qkv.raw(), rstd.raw(), Some(dk.raw()), cfg1, false),
+        ] {
+            poison();
+            qkv_qk_norm_rope2d_bwd(
+                &ctx,
+                qkv_r,
+                QkvGradIn { dq: None, dk: dk_r, dv: None },
+                Some(rstd_r),
+                None,
+                None,
+                None,
+                out_both(),
+                cfg,
+            )
+            .unwrap();
+            assert!(read_pod::<f32>(&ctx, dwq.raw(), hd).iter().all(|&v| v == 0.0));
+            let k_vals = read_pod::<f32>(&ctx, dwk.raw(), hd);
+            assert!(if dwk_zero {
+                k_vals.iter().all(|&v| v == 0.0)
+            } else {
+                k_vals.iter().all(|v| v.is_finite())
+            });
+        }
 
         // 4. Mismatched weight buffer vs dtype returns GpuError::Shape on fwd and bwd.
-        let qo = ctx.alloc(DType::F32.bytes(part_elems)).unwrap();
-        let ko = ctx.alloc(DType::F32.bytes(part_elems)).unwrap();
-        let vo = ctx.alloc(DType::F32.bytes(part_elems)).unwrap();
-        let bad_no_dt = qkv_qk_norm_rope2d_fwd(
-            &ctx,
-            qkv.raw(),
-            Some(dummy.raw()),
-            None,
-            None,
-            qo.raw(),
-            ko.raw(),
-            vo.raw(),
-            None,
-            cfg1,
+        let (qo, ko, vo) = (
+            ctx.alloc(DType::F32.bytes(part_elems)).unwrap(),
+            ctx.alloc(DType::F32.bytes(part_elems)).unwrap(),
+            ctx.alloc(DType::F32.bytes(part_elems)).unwrap(),
         );
-        assert!(matches!(bad_no_dt, Err(GpuError::Shape(_))));
-        let bad_no_buf = qkv_qk_norm_rope2d_bwd(
-            &ctx,
-            qkv.raw(),
-            QkvGradIn { dq: None, dk: None, dv: None },
-            Some(rstd.raw()),
-            None,
-            None,
-            None,
-            QkvGradOut { dqkv: None, dw_q: None, dw_k: None },
-            QkvNormRopeConfig { wq_dtype: Some(DType::F32), ..cfg1 },
-        );
-        assert!(matches!(bad_no_buf, Err(GpuError::Shape(_))));
+        assert!(matches!(
+            qkv_qk_norm_rope2d_fwd(
+                &ctx,
+                qkv.raw(),
+                Some(dummy.raw()),
+                None,
+                None,
+                qo.raw(),
+                ko.raw(),
+                vo.raw(),
+                None,
+                cfg1
+            ),
+            Err(GpuError::Shape(_))
+        ));
+        assert!(matches!(
+            qkv_qk_norm_rope2d_bwd(
+                &ctx,
+                qkv.raw(),
+                QkvGradIn { dq: None, dk: None, dv: None },
+                Some(rstd.raw()),
+                None,
+                None,
+                None,
+                QkvGradOut { dqkv: None, dw_q: None, dw_k: None },
+                QkvNormRopeConfig { wq_dtype: Some(DType::F32), ..cfg1 }
+            ),
+            Err(GpuError::Shape(_))
+        ));
     }
 }

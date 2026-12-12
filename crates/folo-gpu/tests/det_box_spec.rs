@@ -13,19 +13,12 @@ static GPU_LOCK: Mutex<()> = Mutex::new(());
 
 fn gpu_dev() -> Option<(GpuContext, Device, MutexGuard<'static, ()>)> {
     let guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let ctx = match GpuContext::shared() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("skipping GPU test (no adapter): {e}");
-            return None;
-        }
-    };
+    let ctx = GpuContext::shared().map_err(|e| eprintln!("skipping GPU test (no adapter): {e}")).ok()?;
     if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
         eprintln!("skipping GPU test on software adapter {}", ctx.summary().name);
         return None;
     }
-    let dev = folo_gpu::init().ok()?;
-    Some((ctx, dev, guard))
+    Some((ctx, folo_gpu::init().ok()?, guard))
 }
 
 fn default_loss_settings(reg_max: usize) -> LossSettings {
@@ -58,8 +51,7 @@ fn default_loss_settings(reg_max: usize) -> LossSettings {
 }
 
 fn make_grid_anchors(size: usize, strides: &[usize]) -> (Vec<[f32; 2]>, Vec<f32>) {
-    let mut pts = Vec::new();
-    let mut strs = Vec::new();
+    let (mut pts, mut strs) = (Vec::new(), Vec::new());
     for &st in strides {
         let g = size / st;
         for y in 0..g {
@@ -81,23 +73,23 @@ fn w_min(a: f64, b: f64) -> f64 {
         0.0
     }
 }
-
 fn w_max(a: f64, b: f64) -> f64 {
-    if a > b {
-        1.0
-    } else if a == b {
-        0.5
-    } else {
-        0.0
+    w_min(b, a)
+}
+
+#[track_caller]
+fn assert_close_f32(got: &[f32], want: &[f32], atol: f32, rtol: f32, tag: &str) {
+    assert_eq!(got.len(), want.len(), "{tag}: length mismatch");
+    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+        let err = (g - w).abs();
+        assert!(err <= atol + rtol * w.abs(), "{tag}[{i}]: got {g:e} vs want {w:e} (err {err:e})");
     }
 }
 
 fn focal_iou_f64(a: [f64; 4], b: [f64; 4], beta: f64, scale_norm: bool) -> (f64, [f64; 4], f64, f64) {
     const EPS: f64 = 1e-7;
-    let w1 = (a[2] - a[0]).max(0.0);
-    let h1 = (a[3] - a[1]).max(0.0);
-    let w2 = (b[2] - b[0]).max(0.0);
-    let h2 = (b[3] - b[1]).max(0.0);
+    let (w1, h1, w2, h2) =
+        ((a[2] - a[0]).max(0.0), (a[3] - a[1]).max(0.0), (b[2] - b[0]).max(0.0), (b[3] - b[1]).max(0.0));
     let (inv_sx, inv_sy, eps_eff) = if scale_norm {
         let sx = if w1.max(w2) > 1e6 { 1.0 / w1.max(w2) } else { 1.0 };
         let sy = if h1.max(h2) > 1e6 { 1.0 / h1.max(h2) } else { 1.0 };
@@ -106,8 +98,7 @@ fn focal_iou_f64(a: [f64; 4], b: [f64; 4], beta: f64, scale_norm: bool) -> (f64,
         (1.0, 1.0, EPS)
     };
     let (w1s, w2s, h1s, h2s) = (w1 * inv_sx, w2 * inv_sx, h1 * inv_sy, h2 * inv_sy);
-    let ix = a[2].min(b[2]) - a[0].max(b[0]);
-    let iy = a[3].min(b[3]) - a[1].max(b[1]);
+    let (ix, iy) = (a[2].min(b[2]) - a[0].max(b[0]), a[3].min(b[3]) - a[1].max(b[1]));
     let (iws, ihs) = (ix.max(0.0) * inv_sx, iy.max(0.0) * inv_sy);
     let (area1, area2, inter) = (w1s * h1s, w2s * h2s, iws * ihs);
     let uni = area1 + area2 - inter + eps_eff;
@@ -118,20 +109,37 @@ fn focal_iou_f64(a: [f64; 4], b: [f64; 4], beta: f64, scale_norm: bool) -> (f64,
     let (h1a, w1a) = (if a[2] > a[0] { h1s } else { 0.0 }, if a[3] > a[1] { w1s } else { 0.0 });
     let (cx1, cx2) = if ix > 0.0 { (w_max(a[0], b[0]), w_min(a[2], b[2])) } else { (0.0, 0.0) };
     let (cy1, cy2) = if iy > 0.0 { (w_max(a[1], b[1]), w_min(a[3], b[3])) } else { (0.0, 0.0) };
-    // Derivatives w.r.t. xyxy [x1, y1, x2, y2]:
+    let term = |c, s, dim| (inter * (2.0 * c * s - dim) + deficit * (c * s)) / uni;
     let g_xyxy = [
-        -gx * ((inter * (2.0 * cx1 * ihs - h1a) + deficit * (cx1 * ihs)) / uni),
-        -gy * ((inter * (2.0 * cy1 * iws - w1a) + deficit * (cy1 * iws)) / uni),
-        gx * ((inter * (2.0 * cx2 * ihs - h1a) + deficit * (cx2 * ihs)) / uni),
-        gy * ((inter * (2.0 * cy2 * iws - w1a) + deficit * (cy2 * iws)) / uni),
+        -gx * term(cx1, ihs, h1a),
+        -gy * term(cy1, iws, w1a),
+        gx * term(cx2, ihs, h1a),
+        gy * term(cy2, iws, w1a),
     ];
     ((deficit / uni) * (1.0 + beta * iou), g_xyxy, w2, h2)
 }
 
 fn lse_range(xs: &[f64], range: std::ops::Range<usize>) -> (f64, f64) {
     let mx = range.clone().map(|i| xs[i]).fold(f64::NEG_INFINITY, f64::max);
-    let sm: f64 = range.map(|i| (xs[i] - mx).exp()).sum();
-    (mx, sm)
+    (mx, range.map(|i| (xs[i] - mx).exp()).sum())
+}
+
+fn crps_errors(p: &[f64], r: usize, ju: usize, l: f64) -> [f64; 32] {
+    let (mut e, mut f_m, mut s_m) = ([0.0f64; 32], 0.0, 0.0);
+    for (k, &pk) in p.iter().enumerate().take(ju + 1) {
+        f_m += pk;
+        if k < ju {
+            e[k] = f_m;
+        }
+    }
+    for k in (ju + 1..r).rev() {
+        s_m += p[k];
+        if k - 1 > ju {
+            e[k - 1] = -s_m;
+        }
+    }
+    e[ju] = if l > 0.5 { (1.0 - l) - s_m } else { f_m - l };
+    e
 }
 
 /// Independent f64 CPU reference for `det_box` given the GPU assigner's `picks` and `slots`.
@@ -170,12 +178,12 @@ fn cpu_det_box_ref(
         let (b, g_idx) = (gi / g_max, gi % g_max);
         let ((ax, ay), stride) = ((pts[a][0] as f64, pts[a][1] as f64), strides[a] as f64);
         let inv = 1.0 / stride;
-        let gt = gts[b].0[g_idx];
-        let tb = [gt[0] as f64 * inv, gt[1] as f64 * inv, gt[2] as f64 * inv, gt[3] as f64 * inv];
+        let tb = gts[b].0[g_idx].map(|v| v as f64 * inv);
         let (base, wt) = (b * 4 * r * a_sz + a, t * 0.25);
         let ltrb = [ax - tb[0], ay - tb[1], tb[2] - ax, tb[3] - ay];
         let (mut x_raw, mut p) = ([[0.0f64; 32]; 4], [[0.0f64; 32]; 4]);
         let (mut side_kstar, mut d, mut jl, mut l_raw) = ([0usize; 4], [0.0f64; 4], [0usize; 4], [0.0f64; 4]);
+        let (mut crps_e_all, mut ot_grad_all) = ([[0.0f64; 32]; 4], [[0.0f64; 32]; 4]);
 
         for side in 0..4 {
             let sb = side * r;
@@ -207,29 +215,30 @@ fn cpu_det_box_ref(
                 (((x_raw[side][ju] - m) - lz) * l + ((x_raw[side][ju + 1] - m) - lz) * (1.0 - l)) * wt;
 
             if s.dfl_crps_weight > 0.0 {
-                let (mut f_m, mut s_m, mut c) = (0.0, 0.0, 0.0);
-                for (k, &pk) in p[side].iter().enumerate().take(ju + 1) {
-                    f_m += pk;
-                    if k < ju {
-                        c += f_m * f_m;
-                    }
-                }
-                for k in (ju + 1..r).rev() {
-                    s_m += p[side][k];
-                    if k - 1 > ju {
-                        c += s_m * s_m;
-                    }
-                }
-                let e_j = if l > 0.5 { (1.0 - l) - s_m } else { f_m - l };
-                sum_crps += wt * (c + e_j * e_j);
+                let e = crps_errors(&p[side], r, ju, l);
+                sum_crps += wt * e[..r - 1].iter().map(|&v| v * v).sum::<f64>();
+                crps_e_all[side] = e;
             }
             if s.dfl_ot_weight > 0.0 && r > 2 {
                 let mut l_tail = 0.0f64;
-                for k in (0..r - 1).filter(|&k| k != ju) {
-                    let (pm, pa) = lse_range(&x_raw[side], 0..k + 1);
-                    let (sm, sa) = lse_range(&x_raw[side], k + 1..r);
-                    let delta = if k < ju { (pm - sm) + (pa / sa).ln() } else { (sm - pm) + (sa / pa).ln() };
-                    l_tail += if delta >= 0.0 { delta + (-delta).exp().ln_1p() } else { delta.exp().ln_1p() };
+                for cut in (0..r - 1).filter(|&c| c != ju) {
+                    let ((pm, pa), (sm, sa)) =
+                        (lse_range(&x_raw[side], 0..cut + 1), lse_range(&x_raw[side], cut + 1..r));
+                    let dc = if cut < ju { (pm - sm) + (pa / sa).ln() } else { (sm - pm) + (sa / pa).ln() };
+                    l_tail += if dc >= 0.0 { dc + (-dc).exp().ln_1p() } else { dc.exp().ln_1p() };
+                    let sig = if dc >= 0.0 {
+                        1.0 / (1.0 + (-dc).exp())
+                    } else {
+                        let e = dc.exp();
+                        e / (1.0 + e)
+                    };
+                    let sgn = if cut < ju { 1.0 } else { -1.0 };
+                    for i in 0..=cut {
+                        ot_grad_all[side][i] += sgn * sig * (x_raw[side][i] - pm).exp() / pa;
+                    }
+                    for i in cut + 1..r {
+                        ot_grad_all[side][i] -= sgn * sig * (x_raw[side][i] - sm).exp() / sa;
+                    }
                 }
                 sum_ot += wt * l_tail;
             }
@@ -237,8 +246,7 @@ fn cpu_det_box_ref(
 
         let pd = [ax - d[0], ay - d[1], ax + d[2], ay + d[3]];
         let lam = if s.nwd_weight > 0.0 {
-            let gw = ((tb[2] - tb[0]) * stride).max(0.0);
-            let gh = ((tb[3] - tb[1]) * stride).max(0.0);
+            let (gw, gh) = (((tb[2] - tb[0]) * stride).max(0.0), ((tb[3] - tb[1]) * stride).max(0.0));
             s.nwd_weight as f64 * (-(gw * gh) / (24.0 * 24.0)).exp()
         } else {
             0.0
@@ -268,10 +276,10 @@ fn cpu_det_box_ref(
                 let alpha = v / (v - iou + (1.0 + EPS)).max(EPS);
                 let loss = 1.0 - (iou - (rho2 / c2 + v * alpha));
 
-                let (gc, g_rho2, g_c2, g_v) = (-1.0, 1.0 / c2, -rho2 / (c2 * c2), alpha);
-                let g_uni = if uni_raw >= 0.0 { -gc * inter / (uni * uni) } else { 0.0 };
-                let g_inter = gc / uni - g_uni;
-                let g_r1 = -g_v * v_k * 2.0 * dd / (1.0 + r1 * r1);
+                let (g_rho2, g_c2) = (1.0 / c2, -rho2 / (c2 * c2));
+                let g_uni = if uni_raw >= 0.0 { inter / (uni * uni) } else { 0.0 };
+                let g_inter = -1.0 / uni - g_uni;
+                let g_r1 = -alpha * v_k * 2.0 * dd / (1.0 + r1 * r1);
                 let g_w1 = if w1_raw >= 0.0 { g_uni * h1 + g_r1 / h1 } else { 0.0 };
                 let g_h1 = if h1_raw >= 0.0 { g_uni * w1 - g_r1 * r1 / h1 } else { 0.0 };
                 let (g_ix, g_iy) =
@@ -295,16 +303,17 @@ fn cpu_det_box_ref(
                 let (focal, mut g_xy, w2, h2) = focal_iou_f64(pd, tb, s.rpiou_beta as f64, false);
                 let (k_p, d0) = (s.rpiou_kappa as f64, s.rpiou_delta as f64);
                 let (dx_den, dy_den) = (w2 * w2 + d0 * d0, h2 * h2 + d0 * d0);
-                let (dx1, dy1, dx2, dy2) = (pd[0] - tb[0], pd[1] - tb[1], pd[2] - tb[2], pd[3] - tb[3]);
-                let ke2 = k_p * 0.25 * ((dx1 * dx1 + dx2 * dx2) / dx_den + (dy1 * dy1 + dy2 * dy2) / dy_den);
+                let d_e = [pd[0] - tb[0], pd[1] - tb[1], pd[2] - tb[2], pd[3] - tb[3]];
+                let ke2 = k_p
+                    * 0.25
+                    * ((d_e[0] * d_e[0] + d_e[2] * d_e[2]) / dx_den
+                        + (d_e[1] * d_e[1] + d_e[3] * d_e[3]) / dy_den);
                 let edge = if ke2.is_finite() { ke2.min(1e16) / (1.0 + ke2.min(1e16)) } else { 1.0 };
                 if ke2.is_finite() && ke2 < 1e16 {
-                    let inv1 = 1.0 / (1.0 + ke2);
-                    let c = 0.5 * k_p * inv1 * inv1;
-                    g_xy[0] += c * dx1 / dx_den;
-                    g_xy[1] += c * dy1 / dy_den;
-                    g_xy[2] += c * dx2 / dx_den;
-                    g_xy[3] += c * dy2 / dy_den;
+                    let c = 0.5 * k_p / ((1.0 + ke2) * (1.0 + ke2));
+                    for (i, den) in [dx_den, dy_den, dx_den, dy_den].into_iter().enumerate() {
+                        g_xy[i] += c * d_e[i] / den;
+                    }
                 }
                 (focal + edge, g_xy)
             }
@@ -340,28 +349,24 @@ fn cpu_det_box_ref(
             *g *= t * s_box * (1.0 - lam);
         }
         if lam > 0.0 {
-            let dcx = 0.5 * (pd[0] + pd[2] - tb[0] - tb[2]);
-            let dcy = 0.5 * (pd[1] + pd[3] - tb[1] - tb[3]);
-            let dw = (pd[2] - pd[0]) - (tb[2] - tb[0]);
-            let dh = (pd[3] - pd[1]) - (tb[3] - tb[1]);
+            let (dcx, dcy) = (0.5 * (pd[0] + pd[2] - tb[0] - tb[2]), 0.5 * (pd[1] + pd[3] - tb[1] - tb[3]));
+            let (dw, dh) = ((pd[2] - pd[0]) - (tb[2] - tb[0]), (pd[3] - pd[1]) - (tb[3] - tb[1]));
             let dist = (dcx * dcx + dcy * dcy + 0.25 * (dw * dw + dh * dh) + 1e-6).sqrt();
             let nwd = (-dist / c_s).exp();
             l_box = (1.0 - lam) * l_base + lam * (1.0 - nwd);
             let gn = t * s_box * lam * nwd / (2.0 * c_s * dist);
-            g_xyxy[0] += gn * (dcx - 0.5 * dw);
-            g_xyxy[1] += gn * (dcy - 0.5 * dh);
-            g_xyxy[2] += gn * (dcx + 0.5 * dw);
-            g_xyxy[3] += gn * (dcy + 0.5 * dh);
+            for (g, d) in
+                g_xyxy.iter_mut().zip([dcx - 0.5 * dw, dcy - 0.5 * dh, dcx + 0.5 * dw, dcy + 0.5 * dh])
+            {
+                *g += gn * d;
+            }
         }
         sum_box += l_box * t;
 
         let g_d = [-g_xyxy[0], -g_xyxy[1], g_xyxy[2], g_xyxy[3]];
         for side in 0..4 {
-            let sb = side * r;
-            let ju = jl[side];
-            let l_s = l_raw[side];
+            let (sb, ju, l_s, k_star) = (side * r, jl[side], l_raw[side], side_kstar[side]);
             let (wl_s, wr_s) = (l_s * wt, (1.0 - l_s) * wt);
-            let k_star = side_kstar[side];
             let delta: f64 = (1..r)
                 .map(|m| {
                     let pr = if k_star + m < r { p[side][k_star + m] } else { 0.0 };
@@ -370,52 +375,12 @@ fn cpu_det_box_ref(
                 })
                 .sum();
 
-            let mut crps_g = vec![0.0f64; r];
-            let mut crps_gbar = 0.0f64;
+            let (mut crps_g, mut crps_gbar, mut g_acc) = ([0.0f64; 32], 0.0f64, 0.0f64);
             if s.dfl_crps_weight > 0.0 {
-                let mut crps_e = vec![0.0f64; r];
-                let mut f_mass = 0.0;
-                for k in 0..=ju {
-                    f_mass += p[side][k];
-                    if k < ju {
-                        crps_e[k] = f_mass;
-                    }
-                }
-                let mut s_mass = 0.0;
-                for k in (ju + 1..r).rev() {
-                    s_mass += p[side][k];
-                    if k - 1 > ju {
-                        crps_e[k - 1] = -s_mass;
-                    }
-                }
-                crps_e[ju] = if l_s > 0.5 { (1.0 - l_s) - s_mass } else { f_mass - l_s };
-                let mut g_acc = 0.0;
                 for cm in (0..r - 1).rev() {
-                    g_acc += 2.0 * crps_e[cm];
+                    g_acc += 2.0 * crps_e_all[side][cm];
                     crps_g[cm] = g_acc;
                     crps_gbar += p[side][cm] * g_acc;
-                }
-            }
-
-            let mut ot_grad = vec![0.0f64; r];
-            if s.dfl_ot_weight > 0.0 && r > 2 {
-                for cut in (0..r - 1).filter(|&c| c != ju) {
-                    let ((pm, pa), (sm, sa)) =
-                        (lse_range(&x_raw[side], 0..cut + 1), lse_range(&x_raw[side], cut + 1..r));
-                    let dc = if cut < ju { (pm - sm) + (pa / sa).ln() } else { (sm - pm) + (sa / pa).ln() };
-                    let sig = if dc >= 0.0 {
-                        1.0 / (1.0 + (-dc).exp())
-                    } else {
-                        let e = dc.exp();
-                        e / (1.0 + e)
-                    };
-                    let sgn = if cut < ju { 1.0 } else { -1.0 };
-                    for i in 0..=cut {
-                        ot_grad[i] += sgn * sig * (x_raw[side][i] - pm).exp() / pa;
-                    }
-                    for i in cut + 1..r {
-                        ot_grad[i] -= sgn * sig * (x_raw[side][i] - sm).exp() / sa;
-                    }
                 }
             }
 
@@ -434,7 +399,7 @@ fn cpu_det_box_ref(
                     gk += s_dfl * s.dfl_crps_weight as f64 * wt * q * (crps_g[k] - crps_gbar);
                 }
                 if s.dfl_ot_weight > 0.0 && r > 2 {
-                    gk += s_dfl * s.dfl_ot_weight as f64 * wt * ot_grad[k];
+                    gk += s_dfl * s.dfl_ot_weight as f64 * wt * ot_grad_all[side][k];
                 }
                 dbox[base + (sb + k) * a_sz] = gk as f32;
             }
@@ -480,26 +445,50 @@ fn single_slot_desc(box_kind: u32, nwd: f32, ot: f32, crps: f32, box_gain: f32, 
 }
 
 fn single_slot_meta(anchor: [f32; 2], stride: f32, gt: [f32; 4]) -> [u32; 9] {
-    [
-        anchor[0].to_bits(),
-        anchor[1].to_bits(),
-        stride.to_bits(),
-        gt[0].to_bits(),
-        gt[1].to_bits(),
-        gt[2].to_bits(),
-        gt[3].to_bits(),
-        0u32,
-        1u32,
-    ]
+    [anchor[0], anchor[1], stride, gt[0], gt[1], gt[2], gt[3]]
+        .map(f32::to_bits)
+        .into_iter()
+        .chain([0, 1])
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_box_terms(
+    ctx: &GpuContext,
+    desc: &DetectDesc,
+    bwd: bool,
+    bx: &[f32],
+    meta: &folo_gpu::GpuBuffer,
+    pick: &folo_gpu::GpuBuffer,
+    slot: &folo_gpu::GpuBuffer,
+    stats: &GpuTensor,
+    grad: &GpuTensor,
+) -> Vec<f32> {
+    let bx_b = GpuTensor::from_slice(ctx, bx, &[bx.len()]).unwrap();
+    let out_b = GpuTensor::zeros(ctx, &[if bwd { bx.len() } else { 5 }], DType::F32).unwrap();
+    det_k::box_terms(
+        ctx,
+        desc,
+        bwd,
+        bx_b.raw(),
+        meta.raw(),
+        pick.raw(),
+        slot.raw(),
+        out_b.raw(),
+        stats.raw(),
+        grad.raw(),
+    )
+    .unwrap();
+    out_b.to_vec().unwrap()
 }
 
 #[test]
 fn det_box_all_variants_parity_vs_cpu_f64() {
     let Some((_, dev, _guard)) = gpu_dev() else { return };
     let (pts, strides) = make_grid_anchors(64, &[8, 16, 32]);
-    let a = pts.len();
-    let b = 4;
-    let nc = 4;
+    let (a, b, nc) = (pts.len(), 4, 4);
 
     let gt_data: Vec<(Vec<[f32; 4]>, Vec<u32>)> = vec![
         (vec![[6.0, 8.0, 26.0, 30.0], [32.0, 24.0, 58.0, 56.0]], vec![0, 2]),
@@ -512,7 +501,7 @@ fn det_box_all_variants_parity_vs_cpu_f64() {
         gt_data.iter().map(|(bx, lb)| (bx.as_slice(), lb.as_slice())).collect();
     let anchors = AnchorTable { points: &pts, strides: &strides };
 
-    let mut configs: Vec<(&str, LossSettings)> = Vec::new();
+    let mut configs = Vec::new();
     for reg_max in [2usize, 4, 8, 16] {
         let base = default_loss_settings(reg_max);
         let rpiou = LossSettings { box_loss: BoxLossKind::Rpiou, ..base };
@@ -536,7 +525,6 @@ fn det_box_all_variants_parity_vs_cpu_f64() {
         let bx_cpu = Tensor::randn([b, 4 * cfg.reg_max, a], 0.0, 1.5, &mut rng);
         let cx_cpu = Tensor::rand_uniform([b, nc, a], -4.0, 1.5, &mut rng);
         let bx_vec = bx_cpu.to_vec::<f32>().unwrap();
-
         let bx = bx_cpu.to_device(dev).unwrap().requires_grad_();
         let cx = cx_cpu.to_device(dev).unwrap().requires_grad_();
         let (loss, asg) =
@@ -546,46 +534,29 @@ fn det_box_all_variants_parity_vs_cpu_f64() {
 
         let picks = asg.picks.to_vec::<u32>().unwrap();
         let slots = asg.slots.to_vec::<u32>().unwrap();
-        let grads = loss.total.backward().unwrap();
-        let got_dbox = grads.get(&bx).unwrap().to_vec::<f32>().unwrap();
-
+        let got_dbox = loss.total.backward().unwrap().get(&bx).unwrap().to_vec::<f32>().unwrap();
         let (want_box, want_dfl, want_dbox) =
             cpu_det_box_ref(&bx_vec, &pts, &strides, &gt_refs, &picks, &slots, cfg, 1.0);
 
-        let box_err = (stats[1] as f64 - want_box).abs();
-        let dfl_err = (stats[3] as f64 - want_dfl).abs();
-        assert!(
-            box_err <= 1e-5 + 1e-5 * want_box.abs(),
-            "{tag} R={}: box got {} vs want {want_box} (err {box_err:e})",
-            cfg.reg_max,
-            stats[1]
-        );
-        assert!(
-            dfl_err <= 1e-5 + 1e-5 * want_dfl.abs(),
-            "{tag} R={}: dfl got {} vs want {want_dfl} (err {dfl_err:e})",
-            cfg.reg_max,
-            stats[3]
-        );
-        let scale = want_dbox.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1.0);
-        for (i, (&g, &w)) in got_dbox.iter().zip(&want_dbox).enumerate() {
-            let err = (g - w).abs();
+        for (name, got, want) in [("box", stats[1] as f64, want_box), ("dfl", stats[3] as f64, want_dfl)] {
+            let err = (got - want).abs();
             assert!(
-                err <= 1e-5 * scale + 2e-5 * w.abs(),
-                "{tag} R={} dbox[{i}]: got {g} vs want {w} (err {err:e}, scale {scale:e})",
+                err <= 1e-5 + 1e-5 * want.abs(),
+                "{tag} R={} {name}: got {got} vs want {want} (err {err:e})",
                 cfg.reg_max
             );
         }
+        let scale = want_dbox.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1.0);
+        assert_close_f32(&got_dbox, &want_dbox, 1e-5 * scale, 2e-5, &format!("{tag} R={} dbox", cfg.reg_max));
     }
 }
 
 #[test]
 fn det_box_extreme_logits_and_scales_parity() {
     let Some((ctx, dev, _guard)) = gpu_dev() else { return };
-    let pts = vec![[3.5f32, 3.5]];
-    let strides = vec![8.0f32];
+    let (pts, strides) = (vec![[3.5f32, 3.5]], vec![8.0f32]);
     let anchors = AnchorTable { points: &pts, strides: &strides };
-    let gt_boxes = vec![[16.0f32, 16.0, 40.0, 40.0]];
-    let gt_labels = vec![0u32];
+    let (gt_boxes, gt_labels) = (vec![[16.0f32, 16.0, 40.0, 40.0]], vec![0u32]);
     let gts = [ImageGt { boxes: &gt_boxes, labels: &gt_labels }];
     let gt_refs = [(&gt_boxes[..], &gt_labels[..])];
 
@@ -605,40 +576,37 @@ fn det_box_extreme_logits_and_scales_parity() {
     for (tag, pat, cfg) in [
         (
             "sharp_saeiou",
-            vec![-89.0f32, 0.0, -1000.0, -1000.0],
+            &[-89.0f32, 0.0, -1000.0, -1000.0][..],
             ext_cfg(4, BoxLossKind::Saeiou, [1e38, 0.0, 0.0], 0.0, 0.0, 0.0),
         ),
         (
             "sharp_rpiou",
-            vec![-89.0, 0.0, 0.0, -1000.0],
+            &[-89.0, 0.0, 0.0, -1000.0],
             ext_cfg(4, BoxLossKind::Rpiou, [1e38, 0.0, 0.0], 0.0, 0.0, 0.0),
         ),
         (
             "extreme_ot_neg89",
-            vec![-89.0, 0.0, 0.0, -1000.0],
+            &[-89.0, 0.0, 0.0, -1000.0],
             ext_cfg(4, BoxLossKind::Ciou, [0.0, 0.0, 1.0], 0.0, 1e38, 0.0),
         ),
         (
             "extreme_ot_neg1e38",
-            vec![-1e38, -1e38, -1e38, -1e38, -1e38, 0.0],
+            &[-1e38, -1e38, -1e38, -1e38, -1e38, 0.0],
             ext_cfg(6, BoxLossKind::Ciou, [0.0, 0.0, 1.0], 0.0, 0.25, 0.0),
         ),
         (
             "safe_split_r2_saeiou_crps",
-            vec![0.35, -0.45],
+            &[0.35, -0.45],
             ext_cfg(2, BoxLossKind::Saeiou, [1e12, 0.0, 1.5], 0.5, 0.0, 0.5),
         ),
         (
             "safe_split_r2_rpiou_crps",
-            vec![0.35, -0.45],
+            &[0.35, -0.45],
             ext_cfg(2, BoxLossKind::Rpiou, [1e12, 0.0, 1.5], 0.0, 0.0, 0.5),
         ),
     ] {
         let r = pat.len();
-        let mut bx_data = Vec::with_capacity(4 * r);
-        for _ in 0..4 {
-            bx_data.extend_from_slice(&pat);
-        }
+        let bx_data: Vec<f32> = pat.iter().copied().cycle().take(4 * r).collect();
         let bx = Tensor::from_vec(bx_data.clone(), [1, 4 * r, 1])
             .unwrap()
             .to_device(dev)
@@ -650,26 +618,19 @@ fn det_box_extreme_logits_and_scales_parity() {
         let stats = loss.stats.to_vec::<f32>().unwrap();
         assert!(stats[0].is_finite() && stats[4] == 1.0, "{tag}: stats={stats:?}");
         let dbox = loss.total.backward().unwrap().get(&bx).unwrap().to_vec::<f32>().unwrap();
-        assert!(dbox.iter().all(|v| v.is_finite()), "{tag}: non-finite dbox");
-        assert!(dbox.iter().any(|v| v.abs() > 0.0), "{tag}: all-zero dbox");
+        assert!(dbox.iter().all(|v| v.is_finite()) && dbox.iter().any(|v| v.abs() > 0.0), "{tag}: bad dbox");
         for side in 0..4 {
-            let sum: f32 = (0..r).map(|k| dbox[side * r + k]).sum();
-            let scale = (0..r).map(|k| dbox[side * r + k].abs()).fold(0.0f32, f32::max).max(1.0);
+            let sl = &dbox[side * r..(side + 1) * r];
+            let sum: f32 = sl.iter().sum();
+            let scale = sl.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1.0);
             assert!(sum.abs() <= 1e-3 * scale, "{tag} side {side}: softmax sum={sum} scale={scale}");
         }
         // For non-extreme `-1e38` case (where `exp(-1e38)` underflows f64 too), compare directly with f64 ref on `-89`.
         if tag != "extreme_ot_neg1e38" {
-            let picks = asg.picks.to_vec::<u32>().unwrap();
-            let slots = asg.slots.to_vec::<u32>().unwrap();
-            let (_, _, want_dbox) =
-                cpu_det_box_ref(&bx_data, &pts, &strides, &gt_refs, &picks, &slots, &cfg, 1.0);
-            let scale = want_dbox.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1.0);
-            for (i, (&g, &w)) in dbox.iter().zip(&want_dbox).enumerate() {
-                assert!(
-                    (g - w).abs() <= 2e-3 * scale + 2e-3 * w.abs(),
-                    "{tag}[{i}]: got {g:e} vs want {w:e}"
-                );
-            }
+            let (picks, slots) = (asg.picks.to_vec::<u32>().unwrap(), asg.slots.to_vec::<u32>().unwrap());
+            let (_, _, want) = cpu_det_box_ref(&bx_data, &pts, &strides, &gt_refs, &picks, &slots, &cfg, 1.0);
+            let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1.0);
+            assert_close_f32(&dbox, &want, 2e-3 * scale, 2e-3, tag);
         }
     }
 
@@ -677,8 +638,9 @@ fn det_box_extreme_logits_and_scales_parity() {
     // (isolates `det_box` from the TAL assigner's detached target score `t`).
     let mut rng = Rng::seed(7777);
     let bx0: Vec<f32> = (0..16).map(|_| rng.uniform(-1.0, 1.0)).collect();
-    let meta_u = single_slot_meta([3.5, 3.5], 8.0, [18.0, 15.0, 42.0, 39.0]);
-    let meta_b = ctx.upload(bytemuck::cast_slice(&meta_u)).unwrap();
+    let meta_b = ctx
+        .upload(bytemuck::cast_slice(&single_slot_meta([3.5, 3.5], 8.0, [18.0, 15.0, 42.0, 39.0])))
+        .unwrap();
     let pick_b = ctx.upload(bytemuck::cast_slice(&[0u32, 0, 0])).unwrap();
     let slot_b = ctx.upload(bytemuck::cast_slice(&[0.75f32.to_bits(), 1u32])).unwrap();
     let grad_b = GpuTensor::from_slice(&ctx, &[1.0f32], &[1]).unwrap();
@@ -691,43 +653,13 @@ fn det_box_extreme_logits_and_scales_parity() {
         let mut st = [0.0f32; 12];
         (st[7], st[8], st[10], st[11]) = (1.0, desc.box_gain, desc.dfl_gain, 1.0);
         let stats_b = GpuTensor::from_slice(&ctx, &st, &[12]).unwrap();
-        let bx_b = GpuTensor::from_slice(&ctx, &bx0, &[16]).unwrap();
-        let dbox_b = GpuTensor::zeros(&ctx, &[16], DType::F32).unwrap();
-        det_k::box_terms(
-            &ctx,
-            &desc,
-            true,
-            bx_b.raw(),
-            meta_b.raw(),
-            pick_b.raw(),
-            slot_b.raw(),
-            dbox_b.raw(),
-            stats_b.raw(),
-            grad_b.raw(),
-        )
-        .unwrap();
-        let got = dbox_b.to_vec().unwrap();
+        let got = run_box_terms(&ctx, &desc, true, &bx0, &meta_b, &pick_b, &slot_b, &stats_b, &grad_b);
         let eps = 2e-3f32;
         for idx in 0..16 {
             let eval = |delta: f32| -> f32 {
                 let mut v = bx0.clone();
                 v[idx] += delta;
-                let tb = GpuTensor::from_slice(&ctx, &v, &[16]).unwrap();
-                let out_b = GpuTensor::zeros(&ctx, &[5], DType::F32).unwrap();
-                det_k::box_terms(
-                    &ctx,
-                    &desc,
-                    false,
-                    tb.raw(),
-                    meta_b.raw(),
-                    pick_b.raw(),
-                    slot_b.raw(),
-                    out_b.raw(),
-                    stats_b.raw(),
-                    grad_b.raw(),
-                )
-                .unwrap();
-                let o = out_b.to_vec().unwrap();
+                let o = run_box_terms(&ctx, &desc, false, &v, &meta_b, &pick_b, &slot_b, &stats_b, &grad_b);
                 let ot_val = if o[2] == 0.0 { 0.0 } else { o[2] * 2.0f32.powf(o[3]) };
                 desc.box_gain * o[0] + desc.dfl_gain * (-o[1] + ot * ot_val + crps * o[4])
             };
@@ -744,74 +676,48 @@ fn det_box_extreme_logits_and_scales_parity() {
 #[test]
 fn det_box_ot_fast_path_and_split_regressions() {
     let Some((ctx, _, _guard)) = gpu_dev() else { return };
-    let pts = [[3.5f32, 3.5]];
-    let strides = [8.0f32];
-    let pick_u = [0u32, 0, 0];
+    let (pts, strides, pick_u) = ([[3.5f32, 3.5]], [8.0f32], [0u32, 0, 0]);
     let pick_b = ctx.upload(bytemuck::cast_slice(&pick_u)).unwrap();
 
     // Helper: run `det_k::box_terms` backward on a single slot with explicit `(t, dfl_gain, dfl_ot_w, nb, tss, g)`.
-    let run_bwd = |gt: [f32; 4],
-                   pat: [f32; 4],
-                   t: f32,
-                   dfl_gain: f32,
-                   dfl_ot_w: f32,
-                   nb: f32,
-                   tss: f32,
-                   g: f32|
-     -> (Vec<f32>, Vec<f32>) {
-        let bx_data: Vec<f32> = (0..4).flat_map(|_| pat).collect();
-        let meta_u = single_slot_meta(pts[0], strides[0], gt);
-        let meta_b = ctx.upload(bytemuck::cast_slice(&meta_u)).unwrap();
-        let slot_u = [t.to_bits(), 1u32];
-        let slot_b = ctx.upload(bytemuck::cast_slice(&slot_u)).unwrap();
-        let desc = single_slot_desc(0, 0.0, dfl_ot_w, 0.0, 0.0, dfl_gain);
-        let mut st = [0.0f32; 12];
-        (st[7], st[8], st[10], st[11]) = (tss, 0.0, (nb / tss) * dfl_gain, nb);
-        let stats_b = GpuTensor::from_slice(&ctx, &st, &[12]).unwrap();
-        let grad_b = GpuTensor::from_slice(&ctx, &[g], &[1]).unwrap();
-        let bx_b = GpuTensor::from_slice(&ctx, &bx_data, &[16]).unwrap();
-        let dbox_b = GpuTensor::zeros(&ctx, &[16], DType::F32).unwrap();
-        det_k::box_terms(
-            &ctx,
-            &desc,
-            true,
-            bx_b.raw(),
-            meta_b.raw(),
-            pick_b.raw(),
-            slot_b.raw(),
-            dbox_b.raw(),
-            stats_b.raw(),
-            grad_b.raw(),
-        )
-        .unwrap();
-        let got = dbox_b.to_vec().unwrap();
-        let cfg = LossSettings {
-            gains: [0.0, 0.0, dfl_gain],
-            dfl_ot_weight: dfl_ot_w,
-            tal: TalSettings { topk: 1, ..default_loss_settings(4).tal },
-            ..default_loss_settings(4)
+    let run_bwd =
+        |gt: [f32; 4], pat: [f32; 4], t: f32, dfl_gain: f32, dfl_ot_w: f32, nb: f32, tss: f32, g: f32| {
+            let bx_data: Vec<f32> = (0..4).flat_map(|_| pat).collect();
+            let meta_b = ctx.upload(bytemuck::cast_slice(&single_slot_meta(pts[0], strides[0], gt))).unwrap();
+            let slot_u = [t.to_bits(), 1u32];
+            let slot_b = ctx.upload(bytemuck::cast_slice(&slot_u)).unwrap();
+            let desc = single_slot_desc(0, 0.0, dfl_ot_w, 0.0, 0.0, dfl_gain);
+            let mut st = [0.0f32; 12];
+            (st[7], st[8], st[10], st[11]) = (tss, 0.0, (nb / tss) * dfl_gain, nb);
+            let stats_b = GpuTensor::from_slice(&ctx, &st, &[12]).unwrap();
+            let grad_b = GpuTensor::from_slice(&ctx, &[g], &[1]).unwrap();
+            let got =
+                run_box_terms(&ctx, &desc, true, &bx_data, &meta_b, &pick_b, &slot_b, &stats_b, &grad_b);
+            let cfg = LossSettings {
+                gains: [0.0, 0.0, dfl_gain],
+                dfl_ot_weight: dfl_ot_w,
+                tal: TalSettings { topk: 1, ..default_loss_settings(4).tal },
+                ..default_loss_settings(4)
+            };
+            let gt_arr = [gt];
+            let gt_refs = [(&gt_arr[..], &[0u32][..])];
+            let (_, _, want) = cpu_det_box_ref(
+                &bx_data,
+                &pts,
+                &strides,
+                &gt_refs,
+                &pick_u,
+                &slot_u,
+                &cfg,
+                (nb as f64 / tss as f64) * g as f64,
+            );
+            (got, want)
         };
-        let gt_arr = [gt];
-        let gt_labels = [0u32];
-        let gt_refs = [(&gt_arr[..], &gt_labels[..])];
-        let (_, _, want) = cpu_det_box_ref(
-            &bx_data,
-            &pts,
-            &strides,
-            &gt_refs,
-            &pick_u,
-            &slot_u,
-            &cfg,
-            (nb as f64 / tss as f64) * g as f64,
-        );
-        (got, want)
-    };
 
     // (a) Tiny TAL score `t = 1e-26` + logits `[0, 0, -34, -34]` with `ju = 2` (gt `[8, 8, 48, 48]` -> ltrb = 2.5),
     // plus a `fast_ot = true` associativity case (`ot_scale_f = 1e-24`) where `(ot_scale_f * q)` would underflow
     // on FTZ GPUs unless parenthesized as `ot_scale_f * (q * (exc - a_l - a_r))`.
-    let gt_ju2 = [8.0f32, 8.0, 48.0, 48.0];
-    let sharp34 = [0.0f32, 0.0, -34.0, -34.0];
+    let (gt_ju2, sharp34) = ([8.0f32, 8.0, 48.0, 48.0], [0.0f32, 0.0, -34.0, -34.0]);
     for (tag, t, dfl_gain, dfl_ot_w, g) in [
         ("tiny_t_1e-26_split", 1e-26f32, 1.5f32, 0.25f32, 1.0f32),
         ("fast_ot_assoc_1e-24", 4e-6, 1e-6, 1e-6, 1e-6),
@@ -828,19 +734,14 @@ fn det_box_ot_fast_path_and_split_regressions() {
                 "{tag} side {side}: sum={sum:e} scale={scale:e}"
             );
         }
-        for (i, (&a, &b)) in got.iter().zip(&want).enumerate() {
-            assert!((a - b).abs() <= 2e-3 * b.abs() + 1e-35, "{tag}[{i}]: got {a:e} want {b:e}");
-        }
+        assert_close_f32(&got, &want, 1e-35, 2e-3, tag);
     }
 
     // (b) `dfl_gain = 1e-10, dfl_ot_weight = 1e-25` (`SAFE_SPLIT`): must bypass `fast_ot` and match f64 ref.
-    let pat20 = [0.0f32, 0.0, -20.0, -20.0];
     for (tag, g) in [("safe_split_tiny_ot_g1", 1.0f32), ("safe_split_tiny_ot_g1e20", 1e20f32)] {
-        let (got, want) = run_bwd(gt_ju2, pat20, 1.0, 1e-10, 1e-25, 1.0, 1.0, g);
+        let (got, want) = run_bwd(gt_ju2, [0.0, 0.0, -20.0, -20.0], 1.0, 1e-10, 1e-25, 1.0, 1.0, g);
         assert!(got.iter().all(|v| v.is_finite()) && got.iter().any(|v| v.abs() > 0.0), "{tag}: {got:?}");
-        for (i, (&a, &b)) in got.iter().zip(&want).enumerate() {
-            assert!((a - b).abs() <= 2e-3 * b.abs() + 1e-38, "{tag}[{i}]: got {a:e} want {b:e}");
-        }
+        assert_close_f32(&got, &want, 1e-38, 2e-3, tag);
     }
 
     // (c) Large `dfl_ot_w = dfl_gain = nb_d = g = 1e10, tss_d = 1e-10` must never produce `NaN`
@@ -850,9 +751,7 @@ fn det_box_ot_fast_path_and_split_regressions() {
     assert!(got_big.iter().all(|v| !v.is_nan()), "large scale produced NaN: {got_big:?}");
     let (got_fin, want_fin) = run_bwd(gt_ju2, mild, 1e-25, 1e10, 1e10, 1e10, 1e-10, 1e10);
     assert!(got_fin.iter().all(|v| v.is_finite()) && got_fin.iter().any(|v| v.abs() > 0.0));
-    for (i, (&a, &b)) in got_fin.iter().zip(&want_fin).enumerate() {
-        assert!((a - b).abs() <= 2e-3 * b.abs() + 1.0, "large_cancel[{i}]: got {a:e} want {b:e}");
-    }
+    assert_close_f32(&got_fin, &want_fin, 1.0, 2e-3, "large_cancel");
     let (got_fast_ov, _) = run_bwd(gt_ju2, mild, 1.0, 1e6, 1e6, 1e10, 1e-10, 1e10);
     assert!(got_fast_ov.iter().all(|v| !v.is_nan()), "fast_ot overflow guard produced NaN: {got_fast_ov:?}");
 
@@ -864,28 +763,16 @@ fn det_box_ot_fast_path_and_split_regressions() {
     let slot_u = [1e-30f32.to_bits(), 1u32];
     let slot_b = ctx.upload(bytemuck::cast_slice(&slot_u)).unwrap();
     let desc = single_slot_desc(0, 0.0, 1e38, 0.0, 0.0, 1.0);
-    let bx_b = GpuTensor::from_slice(&ctx, &bx_fwd, &[16]).unwrap();
-    let terms_b = GpuTensor::zeros(&ctx, &[5], DType::F32).unwrap();
-    let stats_b = GpuTensor::zeros(&ctx, &[12], DType::F32).unwrap();
-    let total_b = GpuTensor::zeros(&ctx, &[1], DType::F32).unwrap();
-    let part_b = GpuTensor::zeros(&ctx, &[1], DType::F32).unwrap();
-    let misc_b = GpuTensor::zeros(&ctx, &[1], DType::F32).unwrap();
-    let grad_b = GpuTensor::from_slice(&ctx, &[1.0f32], &[1]).unwrap();
-    det_k::box_terms(
-        &ctx,
-        &desc,
-        false,
-        bx_b.raw(),
-        meta_b.raw(),
-        pick_b.raw(),
-        slot_b.raw(),
-        terms_b.raw(),
-        stats_b.raw(),
-        grad_b.raw(),
-    )
-    .unwrap();
-    let terms = terms_b.to_vec().unwrap();
+    let (stats_b, total_b, part_b, misc_b, grad_b) = (
+        GpuTensor::zeros(&ctx, &[12], DType::F32).unwrap(),
+        GpuTensor::zeros(&ctx, &[1], DType::F32).unwrap(),
+        GpuTensor::zeros(&ctx, &[1], DType::F32).unwrap(),
+        GpuTensor::zeros(&ctx, &[1], DType::F32).unwrap(),
+        GpuTensor::from_slice(&ctx, &[1.0f32], &[1]).unwrap(),
+    );
+    let terms = run_box_terms(&ctx, &desc, false, &bx_fwd, &meta_b, &pick_b, &slot_b, &stats_b, &grad_b);
     assert!(terms[2] > 0.0, "forward OT split mantissa underflowed to zero: {terms:?}");
+    let terms_b = GpuTensor::from_slice(&ctx, &terms, &[5]).unwrap();
     det_k::combine(
         &ctx,
         &desc,
@@ -906,10 +793,16 @@ fn det_box_ot_fast_path_and_split_regressions() {
         ..default_loss_settings(4)
     };
     let gt_arr = [gt_ju0];
-    let gt_labels = [0u32];
-    let gt_refs = [(&gt_arr[..], &gt_labels[..])];
-    let (_, want_dfl, _) =
-        cpu_det_box_ref(&bx_fwd, &pts, &strides, &gt_refs, &pick_u, &slot_u, &cfg_fwd, 1.0);
+    let (_, want_dfl, _) = cpu_det_box_ref(
+        &bx_fwd,
+        &pts,
+        &strides,
+        &[(&gt_arr[..], &[0u32][..])],
+        &pick_u,
+        &slot_u,
+        &cfg_fwd,
+        1.0,
+    );
     assert!(stats[3].is_finite() && stats[3] > 1e-7, "forward OT loss underflowed: stats={stats:?}");
     assert!(
         (stats[3] as f64 - want_dfl).abs() <= 2e-3 * want_dfl.abs(),

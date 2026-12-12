@@ -3,6 +3,7 @@
 use folo_core::{DType, Tensor};
 
 use super::fixtures::{FreshCtx, assert_same, check, check_one, dev, randn};
+use crate::tests::{on_dev, read_pod, upload_pod};
 
 #[test]
 fn index_ops() {
@@ -34,14 +35,14 @@ fn index_ops() {
     let ints = Tensor::arange_i64(0, 20).reshape([4, 5]).unwrap();
     let ii = Tensor::from_slice(&[1i64, 1, 3], [3]).unwrap();
     assert_same(
-        &ints.to_device(dev).unwrap().index_select(1, &ii.to_device(dev).unwrap()).unwrap(),
+        &on_dev(ints.clone(), dev).index_select(1, &on_dev(ii.clone(), dev)).unwrap(),
         &ints.index_select(1, &ii).unwrap(),
         "index_select i64",
     );
     let bytes = ints.to_dtype(DType::U8).unwrap();
     let g3 = Tensor::from_slice(&[4i64, 0, 3, 1, 2, 2, 0, 0], [4, 2]).unwrap();
     assert_same(
-        &bytes.to_device(dev).unwrap().gather(1, &g3.to_device(dev).unwrap()).unwrap(),
+        &on_dev(bytes.clone(), dev).gather(1, &on_dev(g3.clone(), dev)).unwrap(),
         &bytes.gather(1, &g3).unwrap(),
         "gather u8",
     );
@@ -49,7 +50,7 @@ fn index_ops() {
         .unwrap();
     for (k, largest) in [(2usize, true), (3, false), (4, true)] {
         let ((cv, ci), (gv, gi)) =
-            (t.topk(k, largest).unwrap(), t.to_device(dev).unwrap().topk(k, largest).unwrap());
+            (t.topk(k, largest).unwrap(), on_dev(t.clone(), dev).topk(k, largest).unwrap());
         assert_same(&gv, &cv, &format!("topk values k={k} {largest}"));
         assert_same(&gi, &ci, &format!("topk indices k={k} {largest}"));
     }
@@ -72,33 +73,23 @@ fn gather_index_add_vec4_and_direct_backwards_match_cpu() {
         let x = randn(&[outer, d, inner], 900 + inner as u64);
         let idx_i64 = Tensor::from_slice(&[0i64, (d - 1) as i64, 2, 2, 0], [5]).unwrap();
         let idx_u32 = Tensor::from_slice(&[1u32, 1, (d - 1) as u32, 0], [4]).unwrap();
-        check(dev, &[x.clone(), idx_i64.clone()], 0.0, 1e-5, &format!("isel i64 {label}"), |v| {
-            v[0].index_select(1, &v[1])
-        });
-        check(dev, &[x.clone(), idx_u32.clone()], 0.0, 1e-5, &format!("isel u32 {label}"), |v| {
-            v[0].index_select(1, &v[1])
-        });
-        check(
-            dev,
-            &[x.clone(), idx_i64, randn(&[outer, 5, inner], 910 + inner as u64)],
-            1e-5,
-            1e-5,
-            &format!("iadd i64 {label}"),
-            |v| v[0].index_add(1, &v[1], &v[2]),
-        );
-        check(
-            dev,
-            &[x.clone(), idx_u32, randn(&[outer, 4, inner], 920 + inner as u64)],
-            1e-5,
-            1e-5,
-            &format!("iadd u32 {label}"),
-            |v| v[0].index_add(1, &v[1], &v[2]),
-        );
-        let di = 3usize;
-        let g_vals: Vec<i64> = (0..outer * di * inner).map(|k| ((k * 3 + 1) % d) as i64).collect();
-        let gi64 = Tensor::from_vec(g_vals.clone(), [outer, di, inner]).unwrap();
+        for (dt, idx, m, seed) in [("i64", idx_i64, 5, 910), ("u32", idx_u32, 4, 920)] {
+            check(dev, &[x.clone(), idx.clone()], 0.0, 1e-5, &format!("isel {dt} {label}"), |v| {
+                v[0].index_select(1, &v[1])
+            });
+            check(
+                dev,
+                &[x.clone(), idx, randn(&[outer, m, inner], seed + inner as u64)],
+                1e-5,
+                1e-5,
+                &format!("iadd {dt} {label}"),
+                |v| v[0].index_add(1, &v[1], &v[2]),
+            );
+        }
+        let g_vals: Vec<i64> = (0..outer * 3 * inner).map(|k| ((k * 3 + 1) % d) as i64).collect();
+        let gi64 = Tensor::from_vec(g_vals.clone(), [outer, 3, inner]).unwrap();
         let gu32 =
-            Tensor::from_vec(g_vals.into_iter().map(|v| v as u32).collect(), [outer, di, inner]).unwrap();
+            Tensor::from_vec(g_vals.into_iter().map(|v| v as u32).collect(), [outer, 3, inner]).unwrap();
         check(dev, &[x.clone(), gi64], 0.0, 1e-5, &format!("gather i64 {label}"), |v| v[0].gather(1, &v[1]));
         check(dev, &[x, gu32], 0.0, 1e-5, &format!("gather u32 {label}"), |v| v[0].gather(1, &v[1]));
     }
@@ -109,10 +100,9 @@ fn gather_index_add_vec4_and_direct_backwards_match_cpu() {
     let (_, lg, g_buf) = f.full(&[2, 4, 16], DType::F32, 0.5);
     let (_, l1, i_1d) = f.full(&[4], DType::U32, 2.0);
     let (_, _, i_3d) = f.full(&[2, 4, 16], DType::U32, 3.0);
-
     assert_eq!(
         f.ops(|| f.backend.gather(View::new(&x_buf, &lx), 1, View::new(&i_3d, &lg)).unwrap()).1,
-        vec!["gather_vec4"]
+        ["gather_vec4"]
     );
     assert_eq!(
         f.ops(|| f
@@ -120,49 +110,35 @@ fn gather_index_add_vec4_and_direct_backwards_match_cpu() {
             .index_select_backward(View::new(&g_buf, &lg), 1, View::new(&i_1d, &l1), &xs)
             .unwrap())
             .1,
-        vec!["clear", "index_add_vec4"]
+        ["clear", "index_add_vec4"]
     );
     assert_eq!(
         f.ops(|| f.backend.gather_backward(View::new(&g_buf, &lg), 1, View::new(&i_3d, &lg), &xs).unwrap()).1,
-        vec!["clear", "scatter_add_vec4"]
+        ["clear", "scatter_add_vec4"]
     );
 
     // Direct kernel tests for out-of-range / negative I64 and U32 indices on vec4 paths (`inner = 4`).
-    let read_f32 = |buf: &crate::GpuBuffer, n: usize| -> Vec<f32> {
-        bytemuck::pod_collect_to_vec(&f.ctx.read(buf.raw(), 0, (n * 4) as u64).unwrap())
-    };
-    let x_raw = f.ctx.upload(bytemuck::cast_slice(&(1..=32).map(|v| v as f32).collect::<Vec<_>>())).unwrap();
-    let bad_i64 = f.ctx.upload(bytemuck::cast_slice(&[0i64, -1, i64::MIN, 1i64 << 33, 4, 3, 2, -5])).unwrap();
-    let g_out = f.ctx.alloc(8 * 4).unwrap();
-    strided::gather(
-        &f.ctx,
-        Elem::F32,
-        x_raw.raw(),
-        (1, 4, 4),
-        Indices { buf: bad_i64.raw(), i64: true, len: 8 },
-        2,
-        g_out.raw(),
-    )
-    .unwrap();
-    assert_eq!(read_f32(&g_out, 8), vec![1.0, 0.0, 0.0, 0.0, 0.0, 14.0, 11.0, 0.0]);
+    let x_raw = upload_pod(&f.ctx, &(1..=32).map(|v| v as f32).collect::<Vec<_>>());
+    let bad_i64 = upload_pod(&f.ctx, &[0i64, -1, i64::MIN, 1i64 << 33, 4, 3, 2, -5]);
+    let bad_u32 = upload_pod(&f.ctx, &[1u32, 4, u32::MAX, 2]);
+    for (idx, di, want) in [
+        (
+            Indices { buf: bad_i64.raw(), i64: true, len: 8 },
+            2,
+            &[1.0f32, 0.0, 0.0, 0.0, 0.0, 14.0, 11.0, 0.0][..],
+        ),
+        (Indices { buf: bad_u32.raw(), i64: false, len: 4 }, 1, &[5.0, 0.0, 0.0, 12.0]),
+    ] {
+        let out = f.ctx.alloc((want.len() * 4) as u64).unwrap();
+        strided::gather(&f.ctx, Elem::F32, x_raw.raw(), (1, 4, 4), idx, di, out.raw()).unwrap();
+        assert_eq!(read_pod::<f32>(&f.ctx, out.raw(), want.len()), want);
+    }
 
-    let bad_u32 = f.ctx.upload(bytemuck::cast_slice(&[1u32, 4, u32::MAX, 2])).unwrap();
-    let g_out_u = f.ctx.alloc(4 * 4).unwrap();
-    strided::gather(
-        &f.ctx,
-        Elem::F32,
-        x_raw.raw(),
-        (1, 4, 4),
-        Indices { buf: bad_u32.raw(), i64: false, len: 4 },
-        1,
-        g_out_u.raw(),
-    )
-    .unwrap();
-    assert_eq!(read_f32(&g_out_u, 4), vec![5.0, 0.0, 0.0, 12.0]);
-
-    let ia_out = f.ctx.upload(bytemuck::cast_slice(&[0.0f32; 16])).unwrap();
-    let ia_src = f.ctx.upload(bytemuck::cast_slice(&[1.0f32; 16])).unwrap();
-    let ia_idx = f.ctx.upload(bytemuck::cast_slice(&[0i64, -1, 4, 1i64 << 33])).unwrap();
+    let (ia_out, ia_src, ia_idx) = (
+        upload_pod(&f.ctx, &[0.0f32; 16]),
+        upload_pod(&f.ctx, &[1.0f32; 16]),
+        upload_pod(&f.ctx, &[0i64, -1, 4, 1i64 << 33]),
+    );
     strided::index_add(
         &f.ctx,
         ia_out.raw(),
@@ -172,51 +148,39 @@ fn gather_index_add_vec4_and_direct_backwards_match_cpu() {
     )
     .unwrap();
     assert_eq!(
-        read_f32(&ia_out, 16),
-        vec![1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        read_pod::<f32>(&f.ctx, ia_out.raw(), 16),
+        [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     );
 
-    let sa_out = f.ctx.upload(bytemuck::cast_slice(&[0.0f32; 16])).unwrap();
-    let sa_src =
-        f.ctx.upload(bytemuck::cast_slice(&[1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0])).unwrap();
-    let sa_idx = f.ctx.upload(bytemuck::cast_slice(&[0i64, -1, 2, 1i64 << 33, 0, 3, 2, 4])).unwrap();
-    strided::scatter_add(
-        &f.ctx,
-        sa_out.raw(),
-        (1, 4, 4),
-        Indices { buf: sa_idx.raw(), i64: true, len: 8 },
-        2,
-        sa_src.raw(),
-    )
-    .unwrap();
-    assert_eq!(
-        read_f32(&sa_out, 16),
-        vec![11.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 33.0, 0.0, 0.0, 20.0, 0.0, 0.0]
-    );
-
-    let sa_out_u = f.ctx.upload(bytemuck::cast_slice(&[0.0f32; 16])).unwrap();
-    strided::scatter_add(
-        &f.ctx,
-        sa_out_u.raw(),
-        (1, 4, 4),
-        Indices { buf: bad_u32.raw(), i64: false, len: 4 },
-        1,
-        sa_src.raw(),
-    )
-    .unwrap();
-    assert_eq!(
-        read_f32(&sa_out_u, 16),
-        vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0]
-    );
+    let sa_src = upload_pod(&f.ctx, &[1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0]);
+    let sa_idx = upload_pod(&f.ctx, &[0i64, -1, 2, 1i64 << 33, 0, 3, 2, 4]);
+    for (idx, di, want) in [
+        (
+            Indices { buf: sa_idx.raw(), i64: true, len: 8 },
+            2,
+            [11.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 33.0, 0.0, 0.0, 20.0, 0.0, 0.0],
+        ),
+        (
+            Indices { buf: bad_u32.raw(), i64: false, len: 4 },
+            1,
+            [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0],
+        ),
+    ] {
+        let out = upload_pod(&f.ctx, &[0.0f32; 16]);
+        strided::scatter_add(&f.ctx, out.raw(), (1, 4, 4), idx, di, sa_src.raw()).unwrap();
+        assert_eq!(read_pod::<f32>(&f.ctx, out.raw(), 16), want);
+    }
 
     // Backend validation on direct backward hooks.
     let (u32_s, f32_s) = (
         f.backend.full(dev, DType::U32, 128, 1.0).unwrap(),
         f.backend.full(dev, DType::F32, 128, 1.0).unwrap(),
     );
-    let (l_bad_grad, l_empty) =
-        (Layout::contiguous(Shape::new(&[2, 3, 16])), Layout::contiguous(Shape::new(&[0, 4, 16])));
-    let empty_xs = Shape::new(&[0, 8, 16]);
+    let (l_bad_grad, l_empty, empty_xs) = (
+        Layout::contiguous(Shape::new(&[2, 3, 16])),
+        Layout::contiguous(Shape::new(&[0, 4, 16])),
+        Shape::new(&[0, 8, 16]),
+    );
     for err in [
         f.backend.index_select_backward(View::new(&u32_s, &lg), 1, View::new(&u32_s, &l1), &xs).is_err(),
         f.backend

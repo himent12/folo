@@ -62,10 +62,14 @@ fn encode_conv_split(
     ohow: (usize, usize),
     out: DType,
     bufs: (&wgpu::Buffer, &wgpu::Buffer, Option<&wgpu::Buffer>, &wgpu::Buffer, split::ConvExtra<'_>),
-    cfg: CoopConfig,
+    cfg: Option<CoopConfig>,
+    batch: usize,
     conv_mode: u32,
     want_splits: Option<usize>,
 ) -> Result<bool> {
+    let Some(cfg) = resolve(ctx, cfg, || pick_config_conv_batched(descs.0.m, descs.0.n, batch))? else {
+        return Ok(false);
+    };
     let tile = (cfg.bm, cfg.bn, cfg.bk);
     let allow_split = conv_mode == 1 || d.win.stride == (1, 1);
     split::run_conv_split(
@@ -78,11 +82,7 @@ fn encode_conv_split(
         (conv_mode, want_splits, allow_split, MAX_WG, out),
         |g, split, extra| {
             let dx_direct_w = conv_mode == 2;
-            let vc = if matches!(extra, split::ConvExtra::Up2x { .. }) && !split {
-                false
-            } else {
-                g.n.is_multiple_of(4)
-            };
+            let vc = !(matches!(extra, split::ConvExtra::Up2x { .. }) && !split) && g.n.is_multiple_of(4);
             let mut spec = matmul_spec(
                 base_spec(g, if split { DType::F32 } else { out }, cfg),
                 g,
@@ -131,9 +131,6 @@ pub(crate) fn encode_conv(
     cfg: Option<CoopConfig>,
     want_splits: Option<usize>,
 ) -> Result<bool> {
-    let Some(cfg) = resolve(ctx, cfg, || pick_config_conv_batched(g.m, g.n, d.n * d.groups))? else {
-        return Ok(false);
-    };
     let bias_opt = (g.bias != GemmBias::None).then_some(bias);
     encode_conv_split(
         ctx,
@@ -143,6 +140,7 @@ pub(crate) fn encode_conv(
         out,
         (weight, x, bias_opt, y, split::ConvExtra::None),
         cfg,
+        d.n * d.groups,
         1,
         want_splits,
     )
@@ -165,9 +163,6 @@ pub(crate) fn encode_conv_res(
     if ctx.caps().max_storage_buffers < 5 {
         return Ok(false);
     }
-    let Some(cfg) = resolve(ctx, cfg, || pick_config_conv_batched(g.m, g.n, d.n * d.groups))? else {
-        return Ok(false);
-    };
     let bias_opt = (g.bias != GemmBias::None).then_some(bias);
     encode_conv_split(
         ctx,
@@ -177,6 +172,7 @@ pub(crate) fn encode_conv_res(
         out,
         (weight, x, bias_opt, y, split::ConvExtra::Residual(res)),
         cfg,
+        d.n * d.groups,
         1,
         want_splits,
     )
@@ -193,11 +189,19 @@ pub(crate) fn encode_conv_cat(
     y: &wgpu::Buffer,
     extra: split::ConvExtra<'_>,
 ) -> Result<bool> {
-    let Some(cfg) = resolve(ctx, None, || pick_config_conv_batched(g.m, g.n, d.n))? else {
-        return Ok(false);
-    };
     let bias_opt = (g.bias != GemmBias::None).then_some(bias);
-    encode_conv_split(ctx, d, (g, g), d.output()?, DType::F16, (weight, x0, bias_opt, y, extra), cfg, 1, None)
+    encode_conv_split(
+        ctx,
+        d,
+        (g, g),
+        d.output()?,
+        DType::F16,
+        (weight, x0, bias_opt, y, extra),
+        None,
+        d.n,
+        1,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -211,9 +215,6 @@ pub(crate) fn encode_conv_up2x(
     bias: &wgpu::Buffer,
     y: &wgpu::Buffer,
 ) -> Result<bool> {
-    let Some(cfg) = resolve(ctx, None, || pick_config_conv_batched(g.m, g.n, d.n.saturating_mul(4)))? else {
-        return Ok(false);
-    };
     let bias_opt = (g.bias != GemmBias::None).then_some(bias);
     encode_conv_split(
         ctx,
@@ -222,7 +223,8 @@ pub(crate) fn encode_conv_up2x(
         (h, w),
         DType::F16,
         (wq, x, bias_opt, y, split::ConvExtra::Up2x { h, w }),
-        cfg,
+        None,
+        d.n.saturating_mul(4),
         1,
         None,
     )
@@ -237,9 +239,6 @@ pub(crate) fn encode_conv_sites(
     bias: &wgpu::Buffer,
     (sites, y): (&wgpu::Buffer, &wgpu::Buffer),
 ) -> Result<bool> {
-    let Some(cfg) = resolve(ctx, None, || pick_config_conv_batched(dense.m, dense.n, d.n * d.groups))? else {
-        return Ok(false);
-    };
     let bias_opt = (g.bias != GemmBias::None).then_some(bias);
     encode_conv_split(
         ctx,
@@ -248,7 +247,8 @@ pub(crate) fn encode_conv_sites(
         d.output()?,
         DType::F16,
         (weight, x, bias_opt, y, split::ConvExtra::Sites(sites)),
-        cfg,
+        None,
+        d.n * d.groups,
         1,
         None,
     )
@@ -262,9 +262,6 @@ pub(crate) fn encode_conv_backward_input(
     grad: &wgpu::Buffer,
     gx: &wgpu::Buffer,
 ) -> Result<bool> {
-    let Some(cfg) = resolve(ctx, None, || pick_config_conv_batched(g.m, g.n, d.n * d.groups))? else {
-        return Ok(false);
-    };
     encode_conv_split(
         ctx,
         d,
@@ -272,7 +269,8 @@ pub(crate) fn encode_conv_backward_input(
         d.output()?,
         DType::F16,
         (weight, grad, None, gx, split::ConvExtra::None),
-        cfg,
+        None,
+        d.n * d.groups,
         2,
         None,
     )
@@ -348,9 +346,8 @@ pub(crate) fn encode_conv_backward_input_subpixel(
 
 fn pick_config_weight_grad(m: usize, n: usize) -> CoopConfig {
     if m.div_ceil(64) > MAX_WG {
-        return CoopConfig::C128X128;
-    }
-    if m <= 16 && n <= 32 {
+        CoopConfig::C128X128
+    } else if m <= 16 && n <= 32 {
         CoopConfig::C16X32
     } else if m <= 16 && n.div_ceil(64) <= MAX_WG {
         CoopConfig::C16X64

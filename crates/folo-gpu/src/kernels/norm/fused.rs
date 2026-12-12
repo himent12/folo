@@ -26,8 +26,7 @@ pub(super) const FUSED_STREAM_MIN_CHANNELS_LARGE: usize = 64;
 
 /// Bounds check for precompiling `"bn_fused_fwd"` / `"bn_fused_bwd"` from a kernel list (`kernels::bounds`).
 pub(crate) fn fused_fits(spec: &Spec) -> bool {
-    let regs = spec.get_u32("REGS", 4);
-    let wg = spec.get_u32("WG", 256);
+    let (regs, wg) = (spec.get_u32("REGS", 4), spec.get_u32("WG", 256));
     matches!(wg, 256 | 512) && matches!(regs, 0 | 4 | 8) && !(wg == 512 && regs == 8)
 }
 
@@ -60,8 +59,7 @@ pub(super) fn push_main_hdr(s: &mut String, wg: u32, sg: bool) {
     };
     let _ = writeln!(
         s,
-        "@compute @workgroup_size({wg})\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32{extra}) {{"
+        "@compute @workgroup_size({wg})\nfn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32{extra}) {{"
     );
 }
 
@@ -77,8 +75,7 @@ pub(super) fn push_wg_sum2(
     on_zero: &str,
 ) {
     if sg {
-        let n_sg = wg / 32;
-        let last = n_sg - 1;
+        let (n_sg, last) = (wg / 32, wg / 32 - 1);
         let _ = write!(
             s,
             "  let r1 = subgroupAdd({e1}); let r2 = subgroupAdd({e2}); let sg = min(sgid, {last}u);\n\
@@ -114,17 +111,14 @@ pub(super) fn push_wg_sum2(
     }
 }
 
-fn push_fwd_finalize_write(s: &mut String, mean_delta_expr: &str, var_raw_expr: &str, store_wg: bool) {
+fn push_fwd_nchw_setup(s: &mut String, strided: bool, extra_decl: &str) {
+    let (x_off, x_ns) = if strided { ("pu(3u)", "pu(4u)") } else { ("0u", "channels * hw") };
     let _ = write!(
         s,
-        "let var_raw = {var_raw_expr}; let var_b = select(var_raw, 0.0, var_raw < 0.0);\n\
-         let inv_c = 1.0 / sqrt(var_b + pf(7u)); let mean_c = base + {mean_delta_expr};\n\
-         MEAN[c] = mean_c; INVSTD[c] = inv_c;\n\
-         if (RUNNING) {{ RM[c] = RM[c] * pf(8u) + pf(9u) * mean_c; RV[c] = RV[c] * pf(8u) + pf(10u) * var_b; }}\n"
+        "  let c = wid.x; let channels = pu(0u); let hw = pu(1u); let m_u = pu(2u);{extra_decl}\n\
+         \x20 let ch_off = c * hw; let x_off = {x_off}; let x_ns = {x_ns};\n\
+         \x20 let step_n = pu(5u); let step_i = pu(6u); let x_step = step_n * x_ns + step_i; let x_gap = x_ns - hw;\n"
     );
-    if store_wg {
-        let _ = writeln!(s, "wmean = {mean_delta_expr}; winv = inv_c;");
-    }
 }
 
 /// Streaming two-pass single-dispatch train-mode BatchNorm forward (`REGS = 0`, `WG = 256 | 512`).
@@ -139,16 +133,12 @@ fn gen_fused_fwd_streaming(spec: &Spec) -> String {
         vec_prelude_for(spec)
     );
     push_main_hdr(&mut s, wg, sg);
-    let (x_off, x_ns) = if strided { ("pu(3u)", "pu(4u)") } else { ("0u", "channels * hw") };
-    let _ = write!(
-        s,
-        "  let c = wid.x; let channels = pu(0u); let hw = pu(1u); let m_u = pu(2u);\n\
-         \x20 let ch_off = c * hw; let x_off = {x_off}; let x_ns = {x_ns};\n\
-         \x20 let step_n = pu(5u); let step_i = pu(6u); let x_step = step_n * x_ns + step_i; let x_gap = x_ns - hw;\n\
-         \x20 let x0 = V4(X[x_off + ch_off]).x; let base = select(0.0, x0, abs(x0) < 1e37);\n\
+    push_fwd_nchw_setup(&mut s, strided, "");
+    s.push_str(
+        "  let x0 = V4(X[x_off + ch_off]).x; let base = select(0.0, x0, abs(x0) < 1e37);\n\
          \x20 var k = 0.0; var m4 = vec4<f32>(0.0); var q4 = vec4<f32>(0.0);\n\
          \x20 var e = lid; let n0 = e / hw; var wi = e - n0 * hw; var x_idx = x_off + n0 * x_ns + ch_off + wi;\n\
-         \x20 loop {{\n    if (e >= m_u) {{ break; }}\n    let x = V4(X[x_idx]) - base; k += 1.0; let inv_k = 1.0 / k;\n"
+         \x20 loop {\n    if (e >= m_u) { break; }\n    let x = V4(X[x_idx]) - base; k += 1.0; let inv_k = 1.0 / k;\n",
     );
     if vec4 {
         let _ = write!(
@@ -170,18 +160,19 @@ fn gen_fused_fwd_streaming(spec: &Spec) -> String {
              \x20 let st_t = vec3<f32>(k, m4.x, q4.x);\n"
         );
     }
-    let mut fin = String::new();
-    push_fwd_finalize_write(&mut fin, "acc.y", "acc.z / acc.x", true);
-    s.push_str(&wg_chan_reduce(wg, sg, "st_t", &fin));
+    let fin = "let var_raw = acc.z / acc.x; let var_b = select(var_raw, 0.0, var_raw < 0.0);\n\
+        let inv_c = 1.0 / sqrt(var_b + pf(7u)); let mean_c = base + acc.y;\n\
+        MEAN[c] = mean_c; INVSTD[c] = inv_c;\n\
+        if (RUNNING) { RM[c] = RM[c] * pf(8u) + pf(9u) * mean_c; RV[c] = RV[c] * pf(8u) + pf(10u) * var_b; }\n\
+        wmean = acc.y; winv = inv_c;\n";
+    s.push_str(&wg_chan_reduce(wg, sg, "st_t", fin));
     s.push_str(
         "  workgroupBarrier();\n\
          \x20 let md_c = wmean; let inv_c = winv; let w_c = W[c]; let b_c = B[c];\n\
          \x20 e = lid; wi = e - n0 * hw; x_idx = x_off + n0 * x_ns + ch_off + wi;\n",
     );
     if strided {
-        s.push_str(
-            "  let y_ns = channels * hw; let y_step = step_n * y_ns + step_i; let y_gap = y_ns - hw; var y_idx = n0 * y_ns + ch_off + wi;\n",
-        );
+        s.push_str("  let y_ns = channels * hw; let y_step = step_n * y_ns + step_i; let y_gap = y_ns - hw; var y_idx = n0 * y_ns + ch_off + wi;\n");
     }
     let (y_tgt, y_step, y_gap) =
         if strided { ("y_idx", " y_idx += y_step;", " y_idx += y_gap;") } else { ("x_idx", "", "") };
@@ -194,12 +185,9 @@ fn gen_fused_fwd_streaming(spec: &Spec) -> String {
     };
     let _ = write!(
         s,
-        "  loop {{\n\
-         \x20   if (e >= m_u) {{ break; }}\n\
-         \x20   {store}\n\
+        "  loop {{\n    if (e >= m_u) {{ break; }}\n    {store}\n\
          \x20   e += {wg}u; wi += step_i; x_idx += x_step;{y_step}\n\
-         \x20   if (wi >= hw) {{ wi -= hw; x_idx += x_gap;{y_gap} }}\n\
-         \x20 }}\n}}\n"
+         \x20   if (wi >= hw) {{ wi -= hw; x_idx += x_gap;{y_gap} }}\n  }}\n}}\n"
     );
     s
 }
@@ -215,8 +203,7 @@ fn push_wg_sum1(
     broadcast_var: Option<(&str, &str)>,
 ) {
     if sg {
-        let n_sg = wg / 32;
-        let sg_last = n_sg - 1;
+        let (n_sg, sg_last) = (wg / 32, wg / 32 - 1);
         let _ = write!(
             s,
             "  let r_{out_var} = subgroupAdd({in_expr});\n\
@@ -230,20 +217,15 @@ fn push_wg_sum1(
     } else {
         let _ = write!(
             s,
-            "  {sh}[lid] = {in_expr};\n\
-             \x20 workgroupBarrier();\n\
+            "  {sh}[lid] = {in_expr};\n  workgroupBarrier();\n\
              \x20 for (var step = {}u; step > 0u; step >>= 1u) {{\n\
-             \x20   if (lid < step) {{ {sh}[lid] += {sh}[lid + step]; }}\n\
-             \x20   workgroupBarrier();\n\
-             \x20 }}\n",
+             \x20   if (lid < step) {{ {sh}[lid] += {sh}[lid + step]; }}\n    workgroupBarrier();\n  }}\n",
             wg / 2
         );
         if let Some((bvar, expr)) = broadcast_var {
             let _ = write!(
                 s,
-                "  if (lid == 0u) {{ let {out_var} = {sh}[0]; wmd = {expr}; }}\n\
-                 \x20 workgroupBarrier();\n\
-                 \x20 let {bvar} = wmd;\n"
+                "  if (lid == 0u) {{ let {out_var} = {sh}[0]; wmd = {expr}; }}\n  workgroupBarrier();\n  let {bvar} = wmd;\n"
             );
         } else {
             let _ = writeln!(s, "  let {out_var} = {sh}[0];");
@@ -263,6 +245,24 @@ fn push_step(s: &mut String, tag: &str, r: u32, pairs: &[(&str, &str, &str)]) {
     s.push('\n');
 }
 
+fn push_reg_reduce(
+    s: &mut String,
+    name: &str,
+    vec4: bool,
+    regs: u32,
+    wg: u32,
+    body: impl Fn(u32, &str) -> String,
+) {
+    let var = if vec4 { format!("{name}4") } else { format!("{name}_t") };
+    let _ = writeln!(s, "  var {var} = {};", if vec4 { "vec4<f32>(0.0)" } else { "0.0" });
+    for r in 0..regs {
+        let _ = writeln!(s, "  if (lid + {}u < m_u) {{ {} }}", r * wg, body(r, &var));
+    }
+    if vec4 {
+        let _ = writeln!(s, "  let {name}_t = ({var}.x + {var}.y) + ({var}.z + {var}.w);");
+    }
+}
+
 /// Single-dispatch train-mode BatchNorm forward: register-cached (`REGS = 4 | 8`) or streaming (`REGS = 0`).
 fn gen_fused_fwd(spec: &Spec) -> String {
     let raw_regs = spec.get_u32("REGS", 4);
@@ -270,27 +270,28 @@ fn gen_fused_fwd(spec: &Spec) -> String {
         return gen_fused_fwd_streaming(spec);
     }
     let wg = if spec.get_u32("WG", 256) == 512 { 512u32 } else { 256u32 };
-    let n_sg = wg / 32;
     let regs = if wg == 512 { raw_regs.clamp(1, 4) } else { raw_regs.clamp(1, 8) };
     let (sg, vec4, half, strided) =
         (spec.is_subgroups(), spec.get_bool("VEC4"), spec.is_f16(), spec.get_bool("STRIDED"));
     let mut s = format!("{}{COMMON}var<workgroup> wbase: f32;\n", vec_prelude_for(spec));
     if sg {
-        let _ = write!(s, "var<workgroup> ws: array<f32, {n_sg}>;\nvar<workgroup> wq: array<f32, {n_sg}>;\n");
+        let _ = write!(
+            s,
+            "var<workgroup> ws: array<f32, {}>;\nvar<workgroup> wq: array<f32, {}>;\n",
+            wg / 32,
+            wg / 32
+        );
     } else {
         let _ = write!(s, "var<workgroup> wmd: f32;\nvar<workgroup> ws: array<f32, {wg}>;\n");
     }
     s.push_str(FWD_BINDS);
     push_main_hdr(&mut s, wg, sg);
-    let mf_expr = if vec4 { "f32(m_u) * 4.0" } else { "f32(m_u)" };
-    let (x_off, x_ns) = if strided { ("pu(3u)", "pu(4u)") } else { ("0u", "channels * hw") };
-    let _ = write!(
-        s,
-        "  let c = wid.x; let channels = pu(0u); let hw = pu(1u); let m_u = pu(2u); let m_f = {mf_expr};\n\
-         \x20 let ch_off = c * hw; let x_off = {x_off}; let x_ns = {x_ns};\n\
-         \x20 let step_n = pu(5u); let step_i = pu(6u); let x_step = step_n * x_ns + step_i; let x_gap = x_ns - hw;\n\
-         \x20 let n0 = lid / hw; var wi = lid - n0 * hw; var x_idx = x_off + n0 * x_ns + ch_off + wi;\n"
+    push_fwd_nchw_setup(
+        &mut s,
+        strided,
+        if vec4 { " let m_f = f32(m_u) * 4.0;" } else { " let m_f = f32(m_u);" },
     );
+    s.push_str("  let n0 = lid / hw; var wi = lid - n0 * hw; var x_idx = x_off + n0 * x_ns + ch_off + wi;\n");
     for r in 0..regs {
         let _ = writeln!(s, "  var v{r}: E;");
     }
@@ -304,43 +305,20 @@ fn gen_fused_fwd(spec: &Spec) -> String {
         "  if (lid == 0u) { let x0 = V4(v0).x; wbase = select(0.0, x0, abs(x0) <= 3.4028234e38); }\n\
          \x20 workgroupBarrier();\n  let base = wbase;\n",
     );
-    let (acc_init, acc_var, lane_red) = if vec4 {
-        ("var s4 = vec4<f32>(0.0);", "s4", "let s_t = (s4.x + s4.y) + (s4.z + s4.w);")
-    } else {
-        ("var s_t = 0.0;", "s_t", "")
-    };
-    let _ = writeln!(s, "  {acc_init}");
-    for r in 0..regs {
-        let load = match (half, vec4) {
-            (true, true) => format!("{acc_var} += V4(v{r}) - base;"),
-            (true, false) => format!("{acc_var} += V4(v{r}).x - base;"),
-            (false, _) => format!("v{r} = v{r} - base; {acc_var} += v{r};"),
-        };
-        let _ = writeln!(s, "  if (lid + {}u < m_u) {{ {load} }}", r * wg);
-    }
-    if !lane_red.is_empty() {
-        let _ = writeln!(s, "  {lane_red}");
-    }
+    push_reg_reduce(&mut s, "s", vec4, regs, wg, |r, acc| match (half, vec4) {
+        (true, true) => format!("{acc} += V4(v{r}) - base;"),
+        (true, false) => format!("{acc} += V4(v{r}).x - base;"),
+        (false, _) => format!("v{r} = v{r} - base; {acc} += v{r};"),
+    });
     push_wg_sum1(&mut s, "ws", "s_t", "sum_s", wg, sg, Some(("mean_delta", "sum_s / m_f")));
-
-    let (q_init, q_var, q_red) = if vec4 {
-        ("var q4 = vec4<f32>(0.0);", "q4", "let q_t = (q4.x + q4.y) + (q4.z + q4.w);")
-    } else {
-        ("var q_t = 0.0;", "q_t", "")
-    };
-    let _ = writeln!(s, "  {q_init}");
-    for r in 0..regs {
+    push_reg_reduce(&mut s, "q", vec4, regs, wg, |r, acc| {
         let diff = match (half, vec4) {
             (true, true) => format!("(V4(v{r}) - base) - mean_delta"),
             (true, false) => format!("(V4(v{r}).x - base) - mean_delta"),
             (false, _) => format!("v{r} - mean_delta"),
         };
-        let _ =
-            writeln!(s, "  if (lid + {}u < m_u) {{ let d = {diff}; {q_var} = fma(d, d, {q_var}); }}", r * wg);
-    }
-    if !q_red.is_empty() {
-        let _ = writeln!(s, "  {q_red}");
-    }
+        format!("let d = {diff}; {acc} = fma(d, d, {acc});")
+    });
     push_wg_sum1(&mut s, if sg { "wq" } else { "ws" }, "q_t", "sum_q", wg, sg, None);
 
     s.push_str(
@@ -376,65 +354,53 @@ fn gen_fused_fwd(spec: &Spec) -> String {
 
 /// Emits streaming Pass 1 (`pass2 == false`) or Pass 2 (`pass2 == true`) for `bn_fused_bwd`.
 fn push_bwd_stream_pass(s: &mut String, wg: u32, vec4: bool, strided: bool, pass2: bool) {
-    let g_ref = if strided { "g_idx" } else { "x_idx" };
-    let dx_ref = if strided { "dx_idx" } else { "x_idx" };
-    let adv = match (strided, pass2) {
-        (true, true) => format!(
-            "e += {wg}u; wi += step_i; x_idx += x_step; g_idx += g_step; dx_idx += dx_step; \
-             if (wi >= hw) {{ wi -= hw; x_idx += x_gap; g_idx += g_gap; dx_idx += dx_gap; }}"
+    let (g_ref, dx_ref) = if strided { ("g_idx", "dx_idx") } else { ("x_idx", "x_idx") };
+    let (steps, gaps) = match (strided, pass2) {
+        (true, true) => (
+            "x_idx += x_step; g_idx += g_step; dx_idx += dx_step;",
+            "x_idx += x_gap; g_idx += g_gap; dx_idx += dx_gap;",
         ),
-        (true, false) => format!(
-            "e += {wg}u; wi += step_i; x_idx += x_step; g_idx += g_step; \
-             if (wi >= hw) {{ wi -= hw; x_idx += x_gap; g_idx += g_gap; }}"
-        ),
-        (false, _) => format!(
-            "e += {wg}u; wi += step_i; x_idx += dx_step; if (wi >= hw) {{ wi -= hw; x_idx += dx_gap; }}"
-        ),
+        (true, false) => ("x_idx += x_step; g_idx += g_step;", "x_idx += x_gap; g_idx += g_gap;"),
+        (false, _) => ("x_idx += dx_step;", "x_idx += dx_gap;"),
     };
+    let adv = format!("e += {wg}u; wi += step_i; {steps} if (wi >= hw) {{ wi -= hw; {gaps} }}");
     if vec4 {
         let (g0, g1) = if strided { ("gi0", "gi1") } else { ("xi0", "xi1") };
         let (d0, d1) = if strided { ("di0", "di1") } else { ("xi0", "xi1") };
-        let save0 = match (strided, pass2) {
-            (true, true) => " let gi0 = g_idx; let di0 = dx_idx;",
-            (true, false) => " let gi0 = g_idx;",
-            (false, _) => "",
+        let save = |k: u8| match (strided, pass2) {
+            (true, true) => format!(" let gi{k} = g_idx; let di{k} = dx_idx;"),
+            (true, false) => format!(" let gi{k} = g_idx;"),
+            (false, _) => String::new(),
         };
-        let save1 = match (strided, pass2) {
-            (true, true) => " let gi1 = g_idx; let di1 = dx_idx;",
-            (true, false) => " let gi1 = g_idx;",
-            (false, _) => "",
-        };
-        let pair_op = if pass2 {
-            format!(
-                "DX[{d0}] = OUT(scale * (dz0 - db_n - xh0 * dw_n));\n    DX[{d1}] = OUT(scale * (dz1 - db_n - xh1 * dw_n));"
+        let (pair_op, tail_op) = if pass2 {
+            (
+                format!(
+                    "DX[{d0}] = OUT(scale * (dz0 - db_n - xh0 * dw_n));\n    DX[{d1}] = OUT(scale * (dz1 - db_n - xh1 * dw_n));"
+                ),
+                format!("DX[{dx_ref}] = OUT(scale * (dz - db_n - xh * dw_n));"),
             )
         } else {
-            "a1 += dz0 + dz1;\n    a2 += dz0 * xh0 + dz1 * xh1;".into()
-        };
-        let tail_op = if pass2 {
-            format!("DX[{dx_ref}] = OUT(scale * (dz - db_n - xh * dw_n));")
-        } else {
-            "a1 += dz; a2 += dz * xh;".into()
+            ("a1 += dz0 + dz1;\n    a2 += dz0 * xh0 + dz1 * xh1;".into(), "a1 += dz; a2 += dz * xh;".into())
         };
         let _ = write!(
             s,
             "  loop {{\n\
              \x20   if (e + {wg}u >= m_u) {{ break; }}\n\
-             \x20   let xi0 = x_idx;{save0}\n    {adv}\n\
-             \x20   let xi1 = x_idx;{save1}\n    {adv}\n\
+             \x20   let xi0 = x_idx;{}\n    {adv}\n\
+             \x20   let xi1 = x_idx;{}\n    {adv}\n\
              \x20   let xv0 = V4(X[xi0]); let gv0 = V4(G[{g0}]);\n\
              \x20   let xv1 = V4(X[xi1]); let gv1 = V4(G[{g1}]);\n\
              \x20   let xh0 = (xv0 - vec4<f32>(m)) * inv; var dz0 = gv0;\n\
              \x20   if (ACT != 0u) {{ dz0 *= bn_act_grad(xh0 * wc + vec4<f32>(bc)); }}\n\
              \x20   let xh1 = (xv1 - vec4<f32>(m)) * inv; var dz1 = gv1;\n\
              \x20   if (ACT != 0u) {{ dz1 *= bn_act_grad(xh1 * wc + vec4<f32>(bc)); }}\n\
-             \x20   {pair_op}\n\
-             \x20 }}\n\
+             \x20   {pair_op}\n  }}\n\
              \x20 if (e < m_u) {{\n\
              \x20   let xh = (V4(X[x_idx]) - vec4<f32>(m)) * inv; var dz = V4(G[{g_ref}]);\n\
              \x20   if (ACT != 0u) {{ dz *= bn_act_grad(xh * wc + vec4<f32>(bc)); }}\n\
-             \x20   {tail_op}\n\
-             \x20 }}\n"
+             \x20   {tail_op}\n  }}\n",
+            save(0),
+            save(1),
         );
     } else {
         let step_op = if pass2 {
@@ -444,8 +410,7 @@ fn push_bwd_stream_pass(s: &mut String, wg: u32, vec4: bool, strided: bool, pass
         };
         let _ = write!(
             s,
-            "  loop {{\n\
-             \x20   if (e >= m_u) {{ break; }}\n\
+            "  loop {{\n    if (e >= m_u) {{ break; }}\n\
              \x20   let xh = (V4(X[x_idx]).x - m) * inv; var dz = V4(G[{g_ref}]).x;\n\
              \x20   if (ACT != 0u) {{ dz *= bn_act_grad_f32(xh * wc + bc); }}\n\
              \x20   {step_op}\n    {adv}\n  }}\n"
@@ -460,8 +425,7 @@ fn gen_fused_bwd(spec: &Spec) -> String {
     let streaming = raw_regs == 0;
     let regs = if wg == 512 { raw_regs.clamp(1, 4) } else { raw_regs.clamp(1, 8) };
     let (sg, vec4, strided) = (spec.is_subgroups(), spec.get_bool("VEC4"), spec.get_bool("STRIDED"));
-    let reg_ty = if vec4 { "vec4<f32>" } else { "f32" };
-    let smem_len = if sg { wg / 32 } else { wg };
+    let (reg_ty, smem_len) = (if vec4 { "vec4<f32>" } else { "f32" }, if sg { wg / 32 } else { wg });
     let mut s = format!(
         "{}{COMMON}var<workgroup> s1: array<f32, {smem_len}>;\nvar<workgroup> s2: array<f32, {smem_len}>;\n{BWD_BINDS}",
         vec_prelude_for(spec)
@@ -492,20 +456,19 @@ fn gen_fused_bwd(spec: &Spec) -> String {
             let _ = writeln!(s, "  var xh{r}: {reg_ty}; var dz{r}: {reg_ty};");
         }
         for r in 0..regs {
-            let off = r * wg;
-            if vec4 {
-                let _ = writeln!(
-                    s,
-                    "  if (lid + {off}u < m_u) {{ let xh = (V4(X[x_idx]) - vec4<f32>(m)) * inv; var dz = V4(G[{g_ref}]); \
-                     if (ACT != 0u) {{ dz *= bn_act_grad(xh * wc + vec4<f32>(bc)); }} xh{r} = xh; dz{r} = dz; a1 += dz; a2 += dz * xh; }}"
-                );
-            } else {
-                let _ = writeln!(
-                    s,
-                    "  if (lid + {off}u < m_u) {{ let xh = (V4(X[x_idx]).x - m) * inv; var dz = V4(G[{g_ref}]).x; \
-                     if (ACT != 0u) {{ dz *= bn_act_grad_f32(xh * wc + bc); }} xh{r} = xh; dz{r} = dz; a1.x += dz; a2.x += dz * xh; }}"
-                );
-            }
+            let (off, load) = (
+                r * wg,
+                if vec4 {
+                    format!(
+                        "let xh = (V4(X[x_idx]) - vec4<f32>(m)) * inv; var dz = V4(G[{g_ref}]); if (ACT != 0u) {{ dz *= bn_act_grad(xh * wc + vec4<f32>(bc)); }} xh{r} = xh; dz{r} = dz; a1 += dz; a2 += dz * xh;"
+                    )
+                } else {
+                    format!(
+                        "let xh = (V4(X[x_idx]).x - m) * inv; var dz = V4(G[{g_ref}]).x; if (ACT != 0u) {{ dz *= bn_act_grad_f32(xh * wc + bc); }} xh{r} = xh; dz{r} = dz; a1.x += dz; a2.x += dz * xh;"
+                    )
+                },
+            );
+            let _ = writeln!(s, "  if (lid + {off}u < m_u) {{ {load} }}");
             if r + 1 < regs {
                 if strided {
                     push_step(&mut s, "wx", r, &[("x_idx", "x_step", "x_gap"), ("g_idx", "g_step", "g_gap")]);
@@ -538,9 +501,7 @@ fn gen_fused_bwd(spec: &Spec) -> String {
     s.push_str("  let scale = wc * inv; e = lid; wi = e - n0 * hw;\n");
     if streaming {
         if strided {
-            s.push_str(
-                "  x_idx = x_off + n0 * x_ns + ch_off + wi; g_idx = g_off + n0 * g_ns + ch_off + wi; var dx_idx = n0 * dx_ns + ch_off + wi;\n",
-            );
+            s.push_str("  x_idx = x_off + n0 * x_ns + ch_off + wi; g_idx = g_off + n0 * g_ns + ch_off + wi; var dx_idx = n0 * dx_ns + ch_off + wi;\n");
         } else {
             s.push_str("  x_idx = n0 * dx_ns + ch_off + wi;\n");
         }
@@ -582,7 +543,7 @@ mod tests {
 
     #[test]
     fn bn_fused_portable_emits_no_subgroup_tokens() {
-        let cases: &[(&KernelDef, u32, bool, bool, u32, u32, bool)] = &[
+        for &(def, act, vec4, run, regs, wg, strided) in &[
             (&FUSED_FWD, 1, true, true, 4, 256, false),
             (&FUSED_FWD, 1, true, true, 4, 512, true),
             (&FUSED_FWD, 1, true, true, 0, 512, false),
@@ -591,8 +552,7 @@ mod tests {
             (&FUSED_BWD, 1, true, false, 4, 512, true),
             (&FUSED_BWD, 1, true, false, 0, 512, true),
             (&FUSED_BWD, 2, false, false, 0, 256, false),
-        ];
-        for &(def, act, vec4, run, regs, wg, strided) in cases {
+        ] {
             let mut spec = Spec::new()
                 .u32("ACT", act)
                 .bool("VEC4", vec4)

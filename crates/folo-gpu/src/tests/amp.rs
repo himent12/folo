@@ -5,21 +5,21 @@ use folo_core::backend::UnaryOp;
 use folo_core::{DType, Device as Dev, Tensor as T, autocast, no_grad};
 
 use super::backend::{assert_close_t, dev, randn};
-use super::{CellGuard, dev16, f32_v, on_dev, on16, private_gpu, q_tensor, trace_names, trace_with};
+use super::{
+    assert_registered, dev16, f32_v, on_dev, on16, private_gpu, q_tensor, sg_guard as norm_guard,
+    trace_names, trace_with,
+};
 
-type Tol = (f32, f32);
-type RunCfg = Option<(T, T, f64)>;
-type RunInit = Option<(f32, f32, f64)>;
+pub(crate) type Tol = (f32, f32);
+pub(crate) type RunCfg = Option<(T, T, f64)>;
+pub(crate) type RunInit = Option<(f32, f32, f64)>;
 /// `[mean, invstd, y, dx, dw, db]` plus optional `[running_mean, running_var]`.
-type BnOut = ([T; 6], Option<[T; 2]>);
+pub(crate) type BnOut = ([T; 6], Option<[T; 2]>);
 
-fn norm_guard(portable: bool) -> CellGuard {
-    CellGuard::set(&crate::kernels::norm::FORCE_NO_SUBGROUPS, portable)
-}
-fn tols(st: Tol, yd: Tol, gr: Tol, rn: Tol) -> [Tol; 8] {
+pub(crate) fn tols(st: Tol, yd: Tol, gr: Tol, rn: Tol) -> [Tol; 8] {
     [st, st, yd, yd, gr, gr, rn, rn]
 }
-fn run_bn(ins: &[T; 4], dt: DType, eps: f64, act: Option<UnaryOp>, run: RunCfg) -> BnOut {
+pub(crate) fn run_bn(ins: &[T; 4], dt: DType, eps: f64, act: Option<UnaryOp>, run: RunCfg) -> BnOut {
     let (x, g) = (ins[0].to_dtype(dt).unwrap(), ins[1].to_dtype(dt).unwrap());
     let r = run.as_ref().map(|(rm, rv, m)| (rm, rv, *m));
     let o = x.batch_norm_act_train(&ins[2], &ins[3], eps, act, r).unwrap().expect("kernels");
@@ -41,7 +41,13 @@ fn bn_inputs(shape: [usize; 4], s0: u64, scale: f32, shift: f32, quant: bool) ->
 }
 
 /// Independent f64 CPU reference for train-mode BatchNorm + optional activation + running stats.
-fn cpu_bn_f64(shape: [usize; 4], ins: &[T; 4], eps: f64, act: Option<UnaryOp>, run: RunInit) -> BnOut {
+pub(crate) fn cpu_bn_f64(
+    shape: [usize; 4],
+    ins: &[T; 4],
+    eps: f64,
+    act: Option<UnaryOp>,
+    run: RunInit,
+) -> BnOut {
     let ([n, c, h, w_dim], [xv, gv, wv, bv]) = (shape, ins.each_ref().map(|t| t.to_vec::<f32>().unwrap()));
     let (hw, m) = (h * w_dim, (n * h * w_dim) as f64);
     let (mut mv, mut iv, mut dwv, mut dbv) = (vec![0.0; c], vec![0.0; c], vec![0.0; c], vec![0.0; c]);
@@ -85,7 +91,14 @@ fn cpu_bn_f64(shape: [usize; 4], ins: &[T; 4], eps: f64, act: Option<UnaryOp>, r
 }
 
 #[track_caller]
-fn assert_bn_close(got: &BnOut, want: &BnOut, got_dt: DType, want_dt: DType, ts: &[Tol], tag: &str) {
+pub(crate) fn assert_bn_close(
+    got: &BnOut,
+    want: &BnOut,
+    got_dt: DType,
+    want_dt: DType,
+    ts: &[Tol],
+    tag: &str,
+) {
     for (i, (g, w)) in got.0.iter().zip(&want.0).enumerate() {
         let (eg, ew) = if i == 2 || i == 3 { (got_dt, want_dt) } else { (DType::F32, DType::F32) };
         assert_eq!((g.dtype(), w.dtype()), (eg, ew), "{tag}[{i}] dtype");
@@ -344,7 +357,7 @@ fn batch_norm_fused_single_dispatch_parity_and_trace() {
             || _ = backend.batch_norm_act_backward(vx, vg, vw, vb, vm, vi, Some(UnaryOp::Silu)).unwrap();
         assert_eq!(trace_names(&fresh, f_bwd), eb);
     }
-    assert!(fresh.kernels_without_registry().is_empty());
+    assert_registered(&fresh);
 }
 
 #[test]

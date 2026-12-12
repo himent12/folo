@@ -127,13 +127,13 @@ pub(crate) fn many_def_for(name: &str, spec: &Spec) -> Option<&'static KernelDef
 }
 
 fn many_params_wg(mut p: Params, ns: &[usize], wg: u64) -> Result<(Params, u64)> {
-    let (mut start, mut starts) = (0u64, Vec::with_capacity(ns.len()));
-    for &n in ns {
-        starts.push(u32::try_from(start).map_err(|_| GpuError::Limit("too many elements".into()))?);
+    let (mut start, mut starts) = (0u64, [0u32; MANY]);
+    for (i, &n) in ns.iter().enumerate() {
+        starts[i] = u32::try_from(start).map_err(|_| GpuError::Limit("too many elements".into()))?;
         start += (n as u64).div_ceil(wg);
     }
     p = p.at(16);
-    for s in starts {
+    for &s in &starts[..ns.len()] {
         p = p.u(s);
     }
     p = p.at(32);
@@ -332,12 +332,15 @@ fn dispatch_partitioned<'a, T: Copy>(
     let (aligned, unaligned): (Vec<T>, Vec<T>) =
         items.iter().copied().filter(|&x| len_of(x) > 0).partition(|&x| len_of(x).is_multiple_of(4));
     for (vec4, group) in [(true, aligned), (false, unaligned)] {
+        let mut bufs = Vec::new();
         for chunk in group.chunks(j_max) {
             let k = ctx.kernel(many_def(kind, chunk.len()), spec_for(chunk.len(), vec4))?;
-            let units: Vec<usize> =
-                chunk.iter().map(|&x| if vec4 { len_of(x) / 4 } else { len_of(x) }).collect();
-            let (p, groups) = many_params_wg(base.clone(), &units, 256)?;
-            let mut bufs = Vec::new();
+            let mut units = [0usize; MANY];
+            for (u, &x) in units.iter_mut().zip(chunk) {
+                *u = if vec4 { len_of(x) / 4 } else { len_of(x) };
+            }
+            let (p, groups) = many_params_wg(base.clone(), &units[..chunk.len()], 256)?;
+            bufs.clear();
             push_bufs(chunk, &mut bufs);
             ctx.dispatch(&k, &bufs, &p, ctx.grid_1d(groups * 256, 256)?)?;
         }
@@ -457,8 +460,8 @@ pub fn norm_partials_many(
         (true, None) => return Err(shape_err("norm_partials_many: squares need a scale")),
         (false, _) => None,
     };
-    let ns: Vec<usize> = xs.iter().map(|x| x.1).collect();
-    check_buf(part, norm_partials_len(&ns).max(1), DType::F32, "norm partials output")?;
+    let total_partials: usize = xs.iter().map(|x| x.1.div_ceil(256)).sum();
+    check_buf(part, total_partials.max(1), DType::F32, "norm partials output")?;
     check_f32_xs(xs, "norm partials input")?;
     let j_max =
         MANY.min((ctx.caps().max_storage_buffers as usize).saturating_sub(1 + usize::from(squares))).max(1);
@@ -474,12 +477,24 @@ pub fn norm_partials_many(
                 .bool("VEC4", vec4)
                 .subgroups(sg),
         )?;
-        let ns: Vec<usize> = chunk.iter().map(|x| x.1).collect();
-        let groups = norm_partials_len(&ns);
-        let (units, wg) = if vec4 { (ns.iter().map(|&n| n / 4).collect(), 64u32) } else { (ns, 256u32) };
-        let (p, _) = many_params_wg(Params::new().u(0).uz(first)?.uz(groups)?, &units, wg as u64)?;
-        let bufs: Vec<&wgpu::Buffer> = chunk.iter().map(|x| x.0).chain(h).chain([part]).collect();
-        ctx.dispatch(&k, &bufs, &p, ctx.grid_1d(groups as u64 * wg as u64, wg)?)?;
+        let groups: usize = chunk.iter().map(|x| x.1.div_ceil(256)).sum();
+        let wg = if vec4 { 64u32 } else { 256u32 };
+        let mut units = [0usize; MANY];
+        let mut bufs = [ctx.dummy(); MANY + 2];
+        for (i, &(b, n)) in chunk.iter().enumerate() {
+            units[i] = if vec4 { n / 4 } else { n };
+            bufs[i] = b;
+        }
+        let mut nb = chunk.len();
+        if let Some(hb) = h {
+            bufs[nb] = hb;
+            nb += 1;
+        }
+        bufs[nb] = part;
+        nb += 1;
+        let (p, _) =
+            many_params_wg(Params::new().u(0).uz(first)?.uz(groups)?, &units[..chunk.len()], wg as u64)?;
+        ctx.dispatch(&k, &bufs[..nb], &p, ctx.grid_1d(groups as u64 * wg as u64, wg)?)?;
         first += groups;
     }
     Ok(())

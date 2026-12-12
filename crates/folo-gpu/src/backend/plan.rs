@@ -145,42 +145,10 @@ impl ForwardPlans {
         };
         let total = 3 + key.len() + xs.iter().map(|x| 3 + x.dims().len()).sum::<usize>();
         let mut inline = [0u64; INLINE_SIG];
-        let mut heap = Vec::new();
-        let sig_slice: &[u64] = if total <= INLINE_SIG {
-            let mut p = 0;
-            inline[p] = key.len() as u64;
-            p += 1;
-            inline[p..p + key.len()].copy_from_slice(key);
-            p += key.len();
-            inline[p] = ctx.tensor_cores() as u64;
-            p += 1;
-            inline[p] = xs.len() as u64;
-            p += 1;
-            for (x, &logical) in xs.iter().zip(&input_bytes) {
-                inline[p] = x.dtype() as u64;
-                inline[p + 1] = logical;
-                inline[p + 2] = x.dims().len() as u64;
-                p += 3;
-                for &d in x.dims() {
-                    inline[p] = d as u64;
-                    p += 1;
-                }
-            }
-            &inline[..total]
-        } else {
-            heap.reserve(total);
-            heap.push(key.len() as u64);
-            heap.extend_from_slice(key);
-            heap.push(ctx.tensor_cores() as u64);
-            heap.push(xs.len() as u64);
-            for (x, &logical) in xs.iter().zip(&input_bytes) {
-                heap.push(x.dtype() as u64);
-                heap.push(logical);
-                heap.push(x.dims().len() as u64);
-                heap.extend(x.dims().iter().map(|&d| d as u64));
-            }
-            &heap
-        };
+        let mut heap = if total > INLINE_SIG { vec![0u64; total] } else { Vec::new() };
+        let dst: &mut [u64] = if total <= INLINE_SIG { &mut inline[..total] } else { &mut heap };
+        write_sig(dst, key, ctx.tensor_cores(), xs, &input_bytes);
+        let sig_slice: &[u64] = if total <= INLINE_SIG { &inline[..total] } else { &heap };
         let hash_key = crate::context::binds::id_of(&sig_slice);
         let cached = ctx.plans().get(self.id, hash_key);
         if let Some(plan) = cached {
@@ -279,33 +247,56 @@ fn unchanged(plan: &Plan, xs: &[&Tensor], tensors: &Tensors<'_>) -> (bool, bool)
     (ok, aliased_ext)
 }
 
+fn write_sig(dst: &mut [u64], key: &[u64], tensor_cores: bool, xs: &[&Tensor], input_bytes: &[u64]) {
+    let mut p = 0;
+    dst[p] = key.len() as u64;
+    p += 1;
+    dst[p..p + key.len()].copy_from_slice(key);
+    p += key.len();
+    dst[p] = tensor_cores as u64;
+    dst[p + 1] = xs.len() as u64;
+    p += 2;
+    for (x, &logical) in xs.iter().zip(input_bytes) {
+        dst[p] = x.dtype() as u64;
+        dst[p + 1] = logical;
+        dst[p + 2] = x.dims().len() as u64;
+        p += 3;
+        for &d in x.dims() {
+            dst[p] = d as u64;
+            p += 1;
+        }
+    }
+}
+
+fn with_buf_refs<T, R>(
+    items: &[T],
+    as_buf: impl Fn(&T) -> &wgpu::Buffer,
+    f: impl FnOnce(&[&wgpu::Buffer]) -> R,
+) -> R {
+    const INLINE: usize = 8;
+    if items.is_empty() {
+        return f(&[]);
+    }
+    if items.len() <= INLINE {
+        let mut arr = [as_buf(&items[0]); INLINE];
+        for (slot, item) in arr.iter_mut().zip(items).skip(1) {
+            *slot = as_buf(item);
+        }
+        f(&arr[..items.len()])
+    } else {
+        let vec: Vec<&wgpu::Buffer> = items.iter().map(as_buf).collect();
+        f(&vec)
+    }
+}
+
 fn replay(ctx: &GpuContext, plan: &Plan, device: Device, inputs: &[wgpu::Buffer]) -> Result<Vec<Tensor>> {
     let bufs =
         plan.output_sizes.iter().map(|&n| ctx.alloc(n)).collect::<std::result::Result<Vec<_>, _>>().core()?;
-    const INLINE: usize = 8;
-    let in_vec: Vec<&wgpu::Buffer>;
-    let mut in_arr = [&inputs[0]; INLINE];
-    let in_refs: &[&wgpu::Buffer] = if inputs.len() <= INLINE {
-        for (slot, b) in in_arr.iter_mut().zip(inputs).skip(1) {
-            *slot = b;
-        }
-        &in_arr[..inputs.len()]
-    } else {
-        in_vec = inputs.iter().collect();
-        &in_vec
-    };
-    if bufs.is_empty() {
-        ctx.replay_plan(plan, in_refs, &[]);
-    } else if bufs.len() <= INLINE {
-        let mut refs = [bufs[0].raw(); INLINE];
-        for (slot, b) in refs.iter_mut().zip(&bufs).skip(1) {
-            *slot = b.raw();
-        }
-        ctx.replay_plan(plan, in_refs, &refs[..bufs.len()]);
-    } else {
-        let refs: Vec<&wgpu::Buffer> = bufs.iter().map(|b| b.raw()).collect();
-        ctx.replay_plan(plan, in_refs, &refs);
-    }
+    with_buf_refs(
+        inputs,
+        |b| b,
+        |in_refs| with_buf_refs(&bufs, |b| b.raw(), |out_refs| ctx.replay_plan(plan, in_refs, out_refs)),
+    );
     plan.results
         .iter()
         .zip(bufs)

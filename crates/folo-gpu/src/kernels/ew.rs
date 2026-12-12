@@ -517,9 +517,12 @@ pub fn elementwise(
     if n == 0 {
         return Ok(());
     }
-    let strides: Vec<&[usize]> = inputs.iter().map(|i| i.view.strides.as_slice()).collect();
+    let mut strides = [&[][..]; 3];
+    for (dst, inp) in strides.iter_mut().zip(inputs) {
+        *dst = inp.view.strides.as_slice();
+    }
     let offsets: Vec<usize> = inputs.iter().map(|i| i.view.offset).collect();
-    let plan = plan_ew(dims, &strides, offsets);
+    let plan = plan_ew(dims, &strides[..nin], offsets);
     if !plan.linear && plan.dims.len() > MAX_RANK {
         return Err(shape_err(format!(
             "elementwise: rank {} after coalescing exceeds {MAX_RANK}",
@@ -550,9 +553,12 @@ pub fn elementwise(
         p = p.uz(plan.offsets.get(j).copied().unwrap_or(0))?;
     }
     let p = p.at(62).f(f32::NAN).f(f32::INFINITY);
-    let mut bufs: Vec<&wgpu::Buffer> = inputs.iter().map(|i| i.buf).collect();
-    bufs.push(out);
-    ctx.dispatch(&k, &bufs, &p, ctx.grid_1d(units as u64, 256)?)
+    let mut bufs = [ctx.dummy(); 4];
+    for (dst, inp) in bufs.iter_mut().zip(inputs) {
+        *dst = inp.buf;
+    }
+    bufs[nin] = out;
+    ctx.dispatch(&k, &bufs[..=nin], &p, ctx.grid_1d(units as u64, 256)?)
 }
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).

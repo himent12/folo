@@ -3,7 +3,7 @@
 //! Every test asks for the shared context and skips when no hardware adapter exists (`FOLO_GPU_TEST_SOFTWARE=1`
 //! allows software adapters). Data comes from a seeded RNG.
 
-mod amp;
+pub(crate) mod amp;
 pub(crate) mod backend;
 mod backend_net;
 mod binds;
@@ -287,4 +287,9 @@ pub(crate) fn traced_splits<R>(ctx: &GpuContext, f: impl FnOnce() -> R) -> usize
         .collect();
     assert!(splits.len() <= 1, "one conv, several split-K finish passes: {splits:?}");
     splits.first().copied().unwrap_or(1)
+}
+
+#[track_caller]
+pub(crate) fn assert_registered(ctx: &GpuContext) {
+    assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
 }
