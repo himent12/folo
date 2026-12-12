@@ -61,9 +61,10 @@ export function imageState(img: LabelImage): string {
   return img.error ? `${state}. Last ask failed: ${img.error}` : state;
 }
 
-export function leaveDescription(file: string | undefined, locked: boolean, elsewhere: boolean): string {
+export function leaveDescription(file: string | undefined, locked: boolean, elsewhere: boolean, awaitingImage = false): string {
   const base = `${file ?? 'This image'} has boxes you have not saved.`;
   if (locked) return `${base} The agent is labeling this image right now, so Save is unavailable until it finishes. Stay to save once it is done, or discard your changes.`;
+  if (awaitingImage) return `${base} Stay and load the image to save your edits, or discard them to continue.`;
   if (elsewhere) return `${base} Its labels were also saved from another tab or window while you edited: Save replaces them with yours; Discard keeps those.`;
   return base;
 }

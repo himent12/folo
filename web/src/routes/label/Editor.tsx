@@ -133,7 +133,15 @@ export default function Editor(props: EditorProps) {
     }
   });
 
-  const locked = computed(() => (img.get()?.status === 'labeling' ? 'The agent is labeling this image. You can edit it once it is done.' : null));
+  const readyImage = signal<string | null>(null);
+  function imageReady(id: string, ready: boolean) {
+    if (props.imageId !== id) return;
+    readyImage.set(ready ? id : null);
+    if (!ready) drawing.set(false);
+  }
+  const agentBusy = computed(() => img.get()?.status === 'labeling');
+  const locked = computed(() => agentBusy.get() ? 'The agent is labeling this image. You can edit it once it is done.'
+    : img.get()?.id !== readyImage.get() ? 'Load the image to edit or review it.' : null);
   const isLocked = () => !!locked.get();
   const canCopyPrev = () => !isLocked() && prevLabeled.get() !== null;
 
@@ -272,7 +280,7 @@ export default function Editor(props: EditorProps) {
 
   async function review(reviewed: boolean) {
     const cur = img.peek();
-    if (!cur || reviewing.peek() || saving.peek()) return;
+    if (!cur || locked.peek() || reviewing.peek() || saving.peek()) return;
     const jobId = props.job.id, epoch = hub.epoch, next = reviewed ? nextToReview(props.images, cur.id) : null;
     const expect = boxRevision(cur.boxes), mark = props.live.mark();
     reviewing.set(true); status.clear();
@@ -396,12 +404,13 @@ export default function Editor(props: EditorProps) {
   const askWhy = computed(() =>
     props.job.status !== 'idle' ? 'The agent is busy with a run; ask once it is done'
       : !props.choice.agent ? 'No agent is installed on the server’s machine'
+      : locked.get() ? locked.get()
       : dirty.get() ? 'Save or discard your changes first'
       : note.get().length > NOTE_MAX ? 'Shorten the note first' : null,
   );
   async function ask() {
     const req = props.choice.request(), cur = img.peek();
-    if (!cur || !req || asking.peek()) return;
+    if (!cur || !req || asking.peek() || locked.peek()) return;
     const jobId = props.job.id, epoch = hub.epoch, agentName = props.choice.agent?.name ?? 'The agent';
     asking.set(true); status.clear();
     try {
@@ -457,7 +466,7 @@ export default function Editor(props: EditorProps) {
             {reviewable.get() ? (
               <Button variant="primary" icon={Check} loading={reviewing.get()} onclick={() => review(true)}>Looks right</Button>
             ) : touch.current && img.get()?.reviewed && !dirty.get() ? null : (
-              <Gate reason={locked.get() ? 'The image is with the agent' : savable.get() ? null : 'No changes yet'}>
+              <Gate reason={locked.get() ?? (savable.get() ? null : 'No changes yet')}>
                 {(why) => <Button variant="primary" loading={saving.get()} disabled={!!why()} aria-describedby={why()} onclick={save}>Save</Button>}
               </Gate>
             )}
@@ -473,11 +482,11 @@ export default function Editor(props: EditorProps) {
                 <span class="sr-only" aria-live="polite" data-nav-status>{navStatus.get()}</span>
                 <span use:tooltip={{ text: 'Next', keys: 'J' }}><Button variant="ghost" size="sm" icon={ChevronRight} aria-label="Next image" disabled={idx.get() < 0 || idx.get() >= props.images.length - 1} onclick={() => step(1)} /></span>
                 {touchInput.current ? <Button size="sm" variant="ghost" class="next-unlabeled" onclick={jumpUnlabeled}>Next unlabeled</Button> : null}
-                {locked.get() ? <p class="lock" role="status"><span class="dot" aria-hidden="true"></span>{locked.get()}</p>
+                {locked.get() ? <p class="lock" role="status">{agentBusy.get() ? <span class="dot" aria-hidden="true"></span> : null}{locked.get()}</p>
                   : touch.current ? null : <p class="tip">Drag to draw, move or resize a box. Arrows move the selected box, Alt+arrows resize it.</p>}
               </div>
               <div class="canvas-box" role="group" aria-label="Edit boxes" tabindex={-1} style={{ '--image-ratio': `${img.get()!.width} / ${img.get()!.height}` }}>
-                <EditCanvas touchEdit={touchInput.current ? drawing.get() : undefined} jobId={props.job.id} img={img.get()!} classes={props.job.classes} boxes={draft.get()} bind:selected={selected} hovered={hovered.get()} cls={drawClass.get()} disabled={isLocked()} onchange={edit} />
+                <EditCanvas onready={imageReady} touchEdit={touchInput.current ? drawing.get() : undefined} jobId={props.job.id} img={img.get()!} classes={props.job.classes} boxes={draft.get()} bind:selected={selected} hovered={hovered.get()} cls={drawClass.get()} disabled={isLocked()} onchange={edit} />
               </div>
               {touchInput.current && !isLocked() ? (
                 <div class="touch-edit">
@@ -567,7 +576,7 @@ export default function Editor(props: EditorProps) {
               </section>
 
               <section class="foot">
-                <Button variant="danger" icon={Trash} disabled={isLocked()} onclick={openRemove}>Remove image</Button>
+                <Button variant="danger" icon={Trash} disabled={agentBusy.get()} onclick={openRemove}>Remove image</Button>
               </section>
             </aside>
           </div>
@@ -575,7 +584,7 @@ export default function Editor(props: EditorProps) {
       </Dialog>
 
       <Dialog
-        open={!!leaving.get()} title="Save your changes?" description={leaveDescription(img.get()?.file, isLocked(), elsewhere.get())}
+        open={!!leaving.get()} title="Save your changes?" description={leaveDescription(img.get()?.file, agentBusy.get(), elsewhere.get(), img.get()?.id !== readyImage.get())}
         size="sm" onclose={() => leaving.set(null)}
         footer={() => (
           <>

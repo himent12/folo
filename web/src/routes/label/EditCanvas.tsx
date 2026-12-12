@@ -182,11 +182,14 @@ export interface EditCanvasProps {
   selected?: number | null; hovered: number | null; cls: number; disabled: boolean;
   /** Touch can scroll and tap to select until the user explicitly enables drawing. */
   touchEdit?: boolean;
+  onready?: (id: string, ready: boolean) => void;
   onchange: (boxes: Box[]) => void;
 }
 
 export default function EditCanvas(props: EditCanvasProps) {
   const selected = bindable(props, 'selected');
+  // Live labels can be replaced on every event. Keep the decoded pixels until their IDs change.
+  const jobId = computed(() => props.jobId), imageId = computed(() => props.img.id);
   const precisePointer = signal(false);
   const cw = signal(0), ch = signal(0);
   let el: HTMLDivElement | undefined;
@@ -295,7 +298,7 @@ export default function EditCanvas(props: EditCanvasProps) {
       onpointercancel={onpointerabort} onlostpointercapture={onpointerabort}
     >
       <DatasetImage
-        jobId={props.jobId} imageId={props.img.id} width={props.img.width} height={props.img.height}
+        onready={props.onready} jobId={jobId.get()} imageId={imageId.get()} width={props.img.width} height={props.img.height}
         boxes={view.get()} classes={props.classes} scores={false}
         active={props.hovered} selected={active.get()} alt={props.img.file}
       />
@@ -370,6 +373,7 @@ css`
   .canvas.browse { touch-action: pan-y pinch-zoom; }
   .canvas.editing { outline: 2px solid var(--accent-line); }
   .hit { position: absolute; inset: 0; }
+  .canvas.off .hit { pointer-events: none; }
   .grip { position: absolute; width: 8px; height: 8px; margin: -4px 0 0 -4px; border-radius: 2px; background: var(--accent-solid); box-shadow: 0 0 0 1px var(--class-halo); pointer-events: none; }
   .ed-hints { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); min-width: 0; }
   .class-keys { display: flex; align-items: center; flex-wrap: nowrap; gap: 6px; overflow-x: auto; scrollbar-width: none; padding: 2px 0; min-width: 0; }

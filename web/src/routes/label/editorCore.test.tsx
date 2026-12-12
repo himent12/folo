@@ -9,14 +9,17 @@ import { tabHistory } from '$lib/tabHistory.testing';
 import EditCanvas from './EditCanvas';
 import {
   addBox, asking, boxBtn, boxCount, button, byAria, click, deferred, editor, editorStatus, firstSize, footer,
-  inEditor, makeLabelImage, noteInput, openEditor, pressKey, q, removeDialog, selectedSize, settle,
+  inEditor, loadEditorImage, makeLabelImage, noteInput, openEditor, pressKey, q, removeDialog, selectedSize, settle,
   stubClientSize, tick, until, useLabelDom,
 } from './testHelpers';
 
 const env = useLabelDom();
 const askBtn = () => until(() => { const b = inEditor('Ask Claude Code'); return b && !b.disabled ? b : null; }, 'agents loading');
 const statusLine = () => editor()!.querySelector('.dialog-status')?.textContent ?? '';
-const waitImage = (id: string) => vi.waitFor(() => expect(router.route.query.get('image')).toBe(id));
+const waitImage = async (id: string) => {
+  await vi.waitFor(() => expect(router.route.query.get('image')).toBe(id));
+  await loadEditorImage();
+};
 const firstImage = async (job = 'lb_7c21') => (await hub.api.labelImages(job, { limit: 1 })).images[0]!;
 const openModalOver = (html = '') => {
   const over = document.body.appendChild(document.createElement('dialog'));
