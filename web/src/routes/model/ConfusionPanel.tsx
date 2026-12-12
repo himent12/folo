@@ -9,13 +9,13 @@ import ConfusionMatrix, { type ConfusionMatrixApi } from '$lib/charts/ConfusionM
 import { sharePct } from '$lib/charts/confusionInk';
 import { classInk } from '$lib/design/classInk';
 import { matrixCounted, matrixVsPr, type EvalSource } from '$lib/evaluated';
-import { atBestF1, num } from '$lib/format';
+import { num } from '$lib/format';
 import Button from '$lib/ui/Button';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
 import Skeleton from '$lib/ui/Skeleton';
 import type { ModelSection } from '../Model';
-import { cmIndex, rankConfusions, type ConfusionEntry } from './helpers';
+import { cmIndex, prContext, rankConfusions, type ConfusionEntry } from './helpers';
 
 export interface ConfusionPanelProps {
   m: Model;
@@ -33,7 +33,7 @@ export default function ConfusionPanel(props: ConfusionPanelProps) {
   const section = bindable(props, 'section');
   const phone = () => props.phone.current;
   const matrixLine = computed(() => (props.ev ? matrixCounted(props.source, props.ev.images, props.ev.matrixAt) : ''));
-  const matrixHow = computed(() => (props.ev ? matrixVsPr(props.ev.matrixAt, atBestF1(props.ev.bestF1Conf)) : ''));
+  const matrixHow = computed(() => (props.ev ? matrixVsPr(props.ev.matrixAt, prContext(props.ev, false)) : ''));
   const matrixAtMeta = computed(() => (props.ev?.matrixAt ? `conf ${props.ev.matrixAt.conf.toFixed(2)} · IoU ${props.ev.matrixAt.iou.toFixed(2)}` : null));
 
   const fromRank = signal<ConfusionEntry | null>(null);
@@ -43,11 +43,11 @@ export default function ConfusionPanel(props: ConfusionPanelProps) {
     const full = { classes: m.classes, ids: undefined as number[] | undefined, matrix: ev.confusion, partial: false };
     if (m.classes.length <= CM_MAX) return full;
     const common = [...ev.perClass].sort((a, b) => b.instances - a.instances).slice(0, CM_MAX).map((c) => c.class).sort((a, b) => a - b);
-    // A rare class can rank highly by error rate. Keep the exact pair at the
-    // start of the phone grid, alongside the usual most frequent classes.
-    const e = phone() ? fromRank.get() : null;
+    // Reveal the exact ranked pair, even for rare classes. Put the pair
+    // first on phones and keep the common columns stable on wider screens.
+    const e = fromRank.get();
     const pair = e ? (e.kind === 'missed' ? [e.r] : [e.r, e.c]) : [];
-    const keep = [...new Set([...pair, ...common])];
+    const keep = [...new Set(phone() ? [...pair, ...common] : [...common, ...pair])];
     if (keep.length === m.classes.length) return full;
     return { classes: [...keep.map((i) => m.classes[i] ?? `class ${i}`), 'Other'], ids: [...keep, -1] as number[] | undefined, matrix: reduceConfusion(ev.confusion, keep), partial: true };
   });
@@ -88,12 +88,12 @@ export default function ConfusionPanel(props: ConfusionPanelProps) {
   async function openMatrix(entry: ConfusionEntry | null) {
     fromRank.set(entry);
     section.set('confusion');
-    cmExplore.set(true);
+    if (phone()) cmExplore.set(true);
     await tick();
     const panel = document.getElementById('cm');
-    panel?.scrollIntoView({ block: 'start' });
+    if (phone()) panel?.scrollIntoView({ block: 'start' });
     const at = entry && cellOf(entry);
-    if (at) matrixView?.reveal(at.r, at.c, 'nearest');
+    if (at) matrixView?.reveal(at.r, at.c, phone() ? 'nearest' : 'center');
     else panel?.querySelector<HTMLElement>('.to-list')?.focus({ preventScroll: true });
   }
   async function closeMatrix() {
@@ -121,7 +121,7 @@ export default function ConfusionPanel(props: ConfusionPanelProps) {
           ? 'largest share of a class first'
           : [
               cm.get()?.partial
-                ? (phone() ? `${c().classes.length - 1} classes + Other` : `${CM_MAX} most common classes + Other + background`)
+                ? (phone() ? `${c().classes.length - 1} classes + Other` : `${c().classes.length - 1} classes + Other + background`)
                 : phone() ? null : values.get() === 'count' ? 'objects per true class' : 'share of each true class',
               matrixAtMeta.get(),
             ].filter(Boolean).join(' · ') || undefined
@@ -181,28 +181,24 @@ export default function ConfusionPanel(props: ConfusionPanelProps) {
                       <h3 class="rl-h" id={`cm-rl-${g().kind}`}>{g().title}</h3>
                       <ol>
                         <For each={g().rows} key={(e) => `${e.r}-${e.c}`}>
-                          {(e) => {
-                            const at = () => cellOf(e());
-                            return (
-                              <li>
-                                <button
-                                  type="button"
-                                  class="rl-row"
-                                  disabled={!at()}
-                                  title={at() ? 'Show in the matrix' : undefined}
-                                  aria-label={`${e().kind === 'missed' ? name(e().r) : `${name(e().r)} → ${name(e().c)}`} ${num(e().count)} of ${num(e().total)} ${sharePct(e().v)}% ${e().kind === 'missed' ? 'missed' : 'misclassified'}${at() ? '. Show in the matrix' : ''}`}
-                                  onclick={() => { const pos = at(); if (pos) matrixView?.reveal(pos.r, pos.c); }}
-                                >
-                                  <span class="rl-what">
-                                    <span class="sw" style:background={classInk(e().r)} aria-hidden="true"></span>
-                                    {e().kind === 'missed' ? <b class="truncate">{name(e().r)}</b> : <span class="truncate"><b>{name(e().r)}</b> → <b>{name(e().c)}</b></span>}
-                                  </span>{' '}
-                                  <span class="rl-n num">{num(e().count)} of {num(e().total)}</span>{' '}
-                                  <span class="rl-pct num">{sharePct(e().v)}%</span>
-                                </button>
-                              </li>
-                            );
-                          }}
+                          {(e) => (
+                            <li>
+                              <button
+                                type="button"
+                                class="rl-row"
+                                title="Show in the matrix"
+                                aria-label={`${e().kind === 'missed' ? name(e().r) : `${name(e().r)} → ${name(e().c)}`} ${num(e().count)} of ${num(e().total)} ${sharePct(e().v)}% ${e().kind === 'missed' ? 'missed' : 'misclassified'}. Show in the matrix`}
+                                onclick={() => openMatrix(e())}
+                              >
+                                <span class="rl-what">
+                                  <span class="sw" style:background={classInk(e().r)} aria-hidden="true"></span>
+                                  {e().kind === 'missed' ? <b class="truncate">{name(e().r)}</b> : <span class="truncate"><b>{name(e().r)}</b> → <b>{name(e().c)}</b></span>}
+                                </span>{' '}
+                                <span class="rl-n num">{num(e().count)} of {num(e().total)}</span>{' '}
+                                <span class="rl-pct num">{sharePct(e().v)}%</span>
+                              </button>
+                            </li>
+                          )}
                         </For>
                       </ol>
                     </section>
@@ -218,7 +214,7 @@ export default function ConfusionPanel(props: ConfusionPanelProps) {
                     <p>{matrixHow.get()}</p>
                     <p>Each row sums to 100% of that class's ground-truth boxes, in whole percentages ("{'<'}1" under half a percent). A cell too small for its number shows a dot instead; hover, tap or focus any cell for its count. An empty cell had no objects at all.</p>
                     <p>The background row splits the false detections (boxes on no object) by the class they were given.</p>
-                    {c().partial ? <p>The matrix names the {CM_MAX} most common classes{phone() && fromRank.get() ? ' and the classes in your selection' : ''}. Other combines the remaining {props.m.classes.length - c().classes.length + 1} classes.</p> : null}
+                    {c().partial ? <p>The matrix names the {CM_MAX} most common classes{fromRank.get() ? ' and the classes in your selection' : ''}. Other combines the remaining {props.m.classes.length - c().classes.length + 1} classes.</p> : null}
                   </div>
                 </details>
               </div>
@@ -262,8 +258,7 @@ css`
   }
   .rl-h { display: flex; align-items: center; height: 28px; font-size: var(--type-sm-size); font-weight: var(--weight-medium); color: var(--text-secondary); border-bottom: 1px solid var(--line-subtle); }
   .rl-row { display: grid; grid-template-columns: minmax(0, 1fr) auto 40px; align-items: center; gap: var(--space-3); width: calc(100% + var(--space-4)); height: 32px; margin: 0 calc(var(--space-2) * -1); padding: 0 var(--space-2); border-radius: var(--radius-sm); font-size: var(--type-sm-size); text-align: left; color: var(--text-secondary); }
-  .rl-row:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-primary); }
-  .rl-row:disabled { cursor: default; }
+  .rl-row:hover { background: var(--bg-hover); color: var(--text-primary); }
   .rl-what { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
   .rl-n, .none { color: var(--text-tertiary); }
   .rl-pct { text-align: right; color: var(--text-primary); font-weight: var(--weight-medium); }

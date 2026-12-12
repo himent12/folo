@@ -38,7 +38,8 @@ async function open(id: string, customApi?: MockApi, waitEval = true) {
 
 describe('Model: evaluation provenance, live dataset links, and trained duration', () => {
   it('keeps Try available without recommending a cutoff when no detection was correct', async () => {
-    const sample = await api.modelEval('m_fast_n');
+    const sample = await api.modelEval('m_fast_n'), model = await api.model('m_fast_n');
+    api.model = async () => ({ ...model, metrics: { ...model.metrics!, precision: 0, recall: 0, best_f1_conf: 1 } });
     api.modelEval = async () => ({
       ...sample, best_f1_conf: 1,
       pr: sample.pr.map((c) => ({ ...c, ap50: 0, precision: c.precision.map(() => 0) })),
@@ -47,7 +48,22 @@ describe('Model: evaluation provenance, live dataset links, and trained duration
     const { target } = await open('m_fast_n');
     expect(textOf(q('#pr .no-threshold', target))).toContain('no useful confidence threshold');
     expect(q('[data-apply-playground]', target)).toBeNull();
+    expect(textOf(target)).not.toContain('conf 1.00');
+    expect(textOf(target)).toContain('No useful threshold');
     expect(q('a[href="#/playground?model=m_fast_n"]', target)).not.toBeNull();
+  });
+
+  it('reveals rare errors in the wide grid without changing the common columns', async () => {
+    setViewportWidth(1440, 900);
+    const { target } = await open('m_coco_s');
+    const first = textOf(q('#cm .colhead', target));
+    const rows = qa<HTMLButtonElement>('#cm .rl-row', target);
+    expect(rows.every((el) => !el.disabled)).toBe(true);
+    click(rows.find((el) => textOf(el).includes('mouse'))!);
+    await until(() => q('#cm .cell.pin', target), 'exact miss');
+    expect(textOf(q('#cm .readout', target))).toMatch(/mouse missed:\s*110 of 240 \(46%\)/);
+    expect(document.activeElement).toBe(q('#cm .cell.pin', target));
+    expect(textOf(q('#cm .colhead', target))).toBe(first);
   });
 
   it('opens the exact missed class on phones and restores each list entry point', async () => {
@@ -57,7 +73,7 @@ describe('Model: evaluation provenance, live dataset links, and trained duration
     const mouse = () => qa<HTMLButtonElement>('#cm .rk', target).find((el) => textOf(el).includes('mouse missed'));
     click(await until(mouse, 'ranked miss'));
     await until(() => q('#cm .cell.pin', target), 'exact miss');
-    expect(textOf(q('#cm .readout', target))).toMatch(/mouse predicted as background:\s*110 of 240 \(46%\)/);
+    expect(textOf(q('#cm .readout', target))).toMatch(/mouse missed:\s*110 of 240 \(46%\)/);
     expect(document.activeElement).toBe(q('#cm .cell.pin', target));
     click(q<HTMLButtonElement>('#cm .to-list', target)!);
     await until(() => mouse() === document.activeElement, 'focus returned to ranked miss');
