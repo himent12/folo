@@ -23,6 +23,9 @@ together when updating the example. Showing or hiding the boxes is local and cre
   `tokens.json` and writes the theme's tables to `$OUT_DIR/tokens.rs`, which `apps/desktop/src/theme/mod.rs` includes.
 - Docs site: `site/scripts/tokens.ts` turns `tokens.json` into CSS variables with the same names as Studio's, and
   `@font-face` rules, each time the site is generated (`npm run dev`, `build` or `check` in `site/`).
+- The [documentation charts](../tools/charts/README.md) also read the shared palette. After changing chart
+  colours, run `node tools/charts/render.mjs` from the root and commit any updated SVGs in `docs/img/charts/`.
+  Verify them with `node tools/charts/render.mjs --check`, the same check the site workflow runs.
 - Contrast: `node design/contrast.mjs` measures every colour pairing documented under Colour below (WCAG 2: text
   4.5:1, non-text marks 3:1), in every theme (`THEMES.md`: each built-in theme and each example in `themes/`), with
   tints and overlays composited (exactly, no 8-bit rounding) over each surface and over hovered and selected rows,
