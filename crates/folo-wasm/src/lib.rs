@@ -32,6 +32,7 @@ pub mod detector;
 mod js_util;
 pub mod omni;
 mod omni_js;
+mod runtime;
 mod simd;
 pub mod tracker;
 pub mod world;
@@ -39,7 +40,7 @@ mod world_js;
 
 use std::rc::Rc;
 
-use js_sys::{Promise, Uint8Array};
+use js_sys::Promise;
 use wasm_bindgen::prelude::*;
 
 pub use detector::{
@@ -47,8 +48,8 @@ pub use detector::{
     MAX_BROWSER_TILES, Precision, TileDetectOptions, TtaDetectOptions,
 };
 use js_util::{
-    byte_view, bytes_of, js_err, object_dim, parse_dim, parse_options, parse_track_boxes,
-    parse_track_options, to_js,
+    byte_view, bytes_of, extract_rgba_source, js_err, parse_options, parse_track_boxes, parse_track_options,
+    to_js,
 };
 pub use omni::{
     MAX_OMNI_SNAPSHOTS, MAX_OMNI_SNAPSHOTS_CAP, OmniDetectOutput, OmniInfo, OmniLoadOptions,
@@ -617,24 +618,7 @@ impl FoloDetector {
         options_: Option<JsValue>,
         op: &str,
     ) -> Result<(PooledBytes, u32, u32, O), JsValue> {
-        let w_arg = parse_dim(width.as_ref(), op, "width")?;
-        let h_arg = parse_dim(height.as_ref(), op, "height")?;
-        let (data, w, h) =
-            if image.is_instance_of::<Uint8Array>() || image.is_instance_of::<js_sys::Uint8ClampedArray>() {
-                (image, w_arg, h_arg)
-            } else {
-                let data = js_sys::Reflect::get(&image, &"data".into())
-                    .map_err(|_| js_err(format!("{op}: expected ImageData or RGBA bytes")))?;
-                let w = if w_arg.is_some() { w_arg } else { object_dim(&image, op, "width")? };
-                let h = if h_arg.is_some() { h_arg } else { object_dim(&image, op, "height")? };
-                (data, w, h)
-            };
-        let (w, h) = w.zip(h).ok_or_else(|| js_err(format!("{op}: width and height are required")))?;
-        let expected = (w as usize)
-            .checked_mul(h as usize)
-            .and_then(|n| n.checked_mul(4))
-            .filter(|&b| b <= isize::MAX as usize)
-            .ok_or_else(|| js_err(format!("{op}: image is too large ({w}x{h})")))?;
+        let (data, w, h, expected) = extract_rgba_source(&image, width.as_ref(), height.as_ref(), op)?;
         let (view, byte_len) = byte_view(&data, op)?;
         let len_err = |got: usize| {
             js_err(format!("{op}: expected {expected} RGBA bytes for a {w}x{h} image, got {got}"))

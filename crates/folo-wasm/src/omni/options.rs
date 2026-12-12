@@ -10,8 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::detector::{Backend, BackendChoice, validate_detect_params};
 use crate::world::{
-    WorldNoiseMode, WorldPlanOptions, WorldPlanResult, WorldPlanStrategy, WorldPrecision,
-    WorldPrecisionChoice, WorldStepOptions,
+    WorldPlanOptions, WorldPlanResult, WorldPrecision, WorldPrecisionChoice, WorldStepOptions,
 };
 
 use super::MAX_OMNI_SNAPSHOTS;
@@ -390,50 +389,10 @@ where
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct OmniPlanOptions {
-    /// Planning strategy (`"exhaustive"`, `"beam"`, `"cem"`, or `"mppi"`).
-    pub strategy: Option<WorldPlanStrategy>,
-    /// Number of planned macro-actions (`>= 1`, default `6`).
-    pub horizon: Option<usize>,
-    /// Candidate trajectory / branch budget (`>= 1`).
-    #[serde(alias = "numSamples", alias = "budget")]
-    pub branches: Option<usize>,
-    /// Surviving beams kept per step of `"beam"` (`>= 1`, default `8`).
-    pub beam_width: Option<usize>,
-    /// Optimization rounds for `"cem"` or `"mppi"`.
-    pub iterations: Option<usize>,
-    /// Top elite trajectories refitted per round of `"cem"`.
-    #[serde(alias = "numElites")]
-    pub elites: Option<usize>,
-    /// Softmax inverse-temperature (`> 0`) for `"mppi"`.
-    pub temperature: Option<f32>,
-    /// Per-step reward discount factor in `(0, 1]` (default `0.99`).
-    pub discount: Option<f32>,
-    /// Non-negative terminal penalty subtracted proportionally to `P(done)`.
-    pub terminal_penalty: Option<f32>,
-    /// Weight future rewards/penalties by cumulative survival probability.
-    pub survival_weighting: Option<bool>,
-    /// Carry and shift the optimized plan across consecutive calls.
-    pub warm_start: Option<bool>,
-    /// Consecutive transitions per planned macro-action (`>= 1`).
-    pub action_repeat: Option<usize>,
-    /// Initial Gaussian exploration std for continuous planners (`> 0`).
-    pub init_std: Option<f32>,
-    /// Minimum Gaussian exploration std for continuous planners (`(0, initStd]`).
-    pub min_std: Option<f32>,
-    /// CEM momentum retention factor in `[0, 1)`.
-    pub momentum: Option<f32>,
-    /// Batched noise sharing mode (`"shared"` CRN default, or `"independent"`).
-    pub noise_mode: Option<WorldNoiseMode>,
-    /// Deterministic RNG seed (defaults to the runtime's load-time `default_seed`).
-    pub seed: Option<u64>,
-    /// Optional ODE solver override for imagined planning rollouts.
-    pub solver: Option<OdeSolver>,
-    /// Optional ODE denoising step count override (`>= 1`) for imagined planning rollouts.
-    pub denoise_steps: Option<u32>,
-    /// Optional classifier-free guidance scale override (`>= 0`) for imagined planning rollouts.
-    pub cfg_scale: Option<f32>,
+    /// Core MPC search parameters (`strategy`, `horizon`, `branches`, `beamWidth`, etc.).
+    #[serde(flatten)]
+    pub world: WorldPlanOptions,
     /// Object-aware planning objectives (`NeuralReward`, `Approach`, `Avoid`, `AlignAxis`, `KeepVisible`).
-    /// Defaults to `[OmniPlanObjective::NeuralReward { weight: 1.0 }]` when omitted.
     #[serde(default, deserialize_with = "deserialize_objectives")]
     pub objectives: Option<Vec<OmniPlanObjective>>,
     /// Confidence threshold in `[0, 1]` for imagined `FuturePyramid` detection decoding (default `0.25`).
@@ -448,41 +407,13 @@ pub struct OmniPlanOptions {
     pub policy_prior_fraction: Option<f32>,
     /// Prior log-probability bonus weight (`w * log_pi(a|s)`) for policy-guided `beam` ranking (`>= 0`).
     pub policy_prior_weight: Option<f32>,
-    /// Reuse `FuturePyramid` directly as the next step's Vision->World prior (`h >= 1`), skipping
-    /// encoder+neck re-encoding during multi-step imagination.
+    /// Reuse `FuturePyramid` directly as the next step's Vision->World prior (`h >= 1`).
     pub fast_future_prior: Option<bool>,
-    /// Extract Actor and terminal Critic RL features directly from `FuturePyramid` (`h >= 1`) when
-    /// an `OmniActorCritic` policy is attached.
+    /// Extract Actor and terminal Critic RL features directly from `FuturePyramid` (`h >= 1`).
     pub fast_future_rl_features: Option<bool>,
 }
 
 impl OmniPlanOptions {
-    /// Convert the MPC search parameters into [`WorldPlanOptions`].
-    pub fn to_world_plan_options(&self) -> WorldPlanOptions {
-        WorldPlanOptions {
-            strategy: self.strategy,
-            horizon: self.horizon,
-            branches: self.branches,
-            beam_width: self.beam_width,
-            iterations: self.iterations,
-            elites: self.elites,
-            temperature: self.temperature,
-            discount: self.discount,
-            terminal_penalty: self.terminal_penalty,
-            survival_weighting: self.survival_weighting,
-            warm_start: self.warm_start,
-            action_repeat: self.action_repeat,
-            init_std: self.init_std,
-            min_std: self.min_std,
-            momentum: self.momentum,
-            noise_mode: self.noise_mode,
-            seed: self.seed,
-            solver: self.solver,
-            denoise_steps: self.denoise_steps,
-            cfg_scale: self.cfg_scale,
-        }
-    }
-
     /// Resolve and strictly validate into `(OmniPlannerConfig, SampleConfig)`.
     pub fn resolve(
         &self,
@@ -492,8 +423,7 @@ impl OmniPlanOptions {
         class_names: &[String],
         num_classes: usize,
     ) -> Result<(OmniPlannerConfig, SampleConfig), String> {
-        let (planner, sample_cfg) =
-            self.to_world_plan_options().resolve(action_space, base_sample, default_seed)?;
+        let (planner, sample_cfg) = self.world.resolve(action_space, base_sample, default_seed)?;
         let nms = resolve_simple_nms(self.conf, self.iou, self.max_det)?;
         let objectives =
             self.objectives.clone().unwrap_or_else(|| vec![OmniPlanObjective::NeuralReward { weight: 1.0 }]);
@@ -522,13 +452,11 @@ impl OmniPlanOptions {
     /// Extract per-step decoding overrides for the execution step of `plan_and_step`.
     pub fn to_step_options(&self) -> OmniStepOptions {
         OmniStepOptions {
-            solver: None,
-            denoise_steps: None,
-            cfg_scale: None,
             conf: self.conf,
             iou: self.iou,
             max_det: self.max_det,
             decode_anticipated: Some(true),
+            ..Default::default()
         }
     }
 }

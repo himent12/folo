@@ -366,6 +366,15 @@ pub const MAX_WORLD_PLAN_IMAGINED_STEPS: usize = 65_536;
 /// browser `plan()` call (`<= 262_144`) so combined options cannot freeze the tab or OOM WebGPU.
 pub const MAX_WORLD_PLAN_NFE_WORK: usize = 262_144;
 
+fn check_opt_bound(val: Option<usize>, max: usize, name: &str) -> Result<(), String> {
+    if let Some(v) = val
+        && (v == 0 || v > max)
+    {
+        return Err(format!("plan: {name} must be in 1..={max}, got {v}"));
+    }
+    Ok(())
+}
+
 impl WorldPlanOptions {
     /// Resolve and strictly validate [`WorldPlanOptions`] against `action_space` and `base_sample`.
     pub fn resolve(
@@ -379,94 +388,52 @@ impl WorldPlanOptions {
         let defaults = PlannerConfig::default();
 
         let horizon = self.horizon.unwrap_or(defaults.horizon);
-        if horizon == 0 || horizon > MAX_WORLD_PLAN_HORIZON {
-            return Err(format!("plan: horizon must be in 1..={MAX_WORLD_PLAN_HORIZON}, got {horizon}"));
-        }
-        let discount = self.discount.unwrap_or(defaults.discount);
-        let terminal_penalty = self.terminal_penalty.unwrap_or(defaults.terminal_penalty);
-        let survival_weighting = self.survival_weighting.unwrap_or(defaults.survival_weighting);
-        let warm_start = self.warm_start.unwrap_or(defaults.warm_start);
+        check_opt_bound(Some(horizon), MAX_WORLD_PLAN_HORIZON, "horizon")?;
         let action_repeat = self.action_repeat.unwrap_or(defaults.action_repeat);
-        if action_repeat == 0 || action_repeat > MAX_WORLD_PLAN_ACTION_REPEAT {
-            return Err(format!(
-                "plan: actionRepeat must be in 1..={MAX_WORLD_PLAN_ACTION_REPEAT}, got {action_repeat}"
-            ));
-        }
-        let noise_mode = self.noise_mode.map_or(defaults.noise_mode, WorldNoiseMode::to_batched_noise_mode);
-        let seed = self.seed.unwrap_or(default_seed);
+        check_opt_bound(Some(action_repeat), MAX_WORLD_PLAN_ACTION_REPEAT, "actionRepeat")?;
+        check_opt_bound(self.branches, MAX_WORLD_PLAN_BRANCHES, "branches")?;
+        check_opt_bound(self.beam_width, MAX_WORLD_PLAN_BRANCHES, "beamWidth")?;
+        check_opt_bound(self.iterations, MAX_WORLD_PLAN_ITERATIONS, "iterations")?;
+        check_opt_bound(self.elites, MAX_WORLD_PLAN_BRANCHES, "elites")?;
+
         let init_std = self.init_std.unwrap_or(defaults.init_std);
-        let min_std = match self.min_std {
-            Some(v) => v,
-            None => defaults.min_std.min(init_std),
+        let min_std = self.min_std.unwrap_or_else(|| defaults.min_std.min(init_std));
+        let max_branches = if kind == PlannerKind::Exhaustive {
+            self.branches.unwrap_or(defaults.max_branches)
+        } else {
+            defaults.max_branches
         };
-        let momentum = self.momentum.unwrap_or(defaults.momentum);
-        let temperature = self.temperature.unwrap_or(defaults.temperature);
-
-        if let Some(b) = self.branches
-            && (b == 0 || b > MAX_WORLD_PLAN_BRANCHES)
-        {
-            return Err(format!("plan: branches must be in 1..={MAX_WORLD_PLAN_BRANCHES}, got {b}"));
-        }
-        if let Some(w) = self.beam_width
-            && (w == 0 || w > MAX_WORLD_PLAN_BRANCHES)
-        {
-            return Err(format!("plan: beamWidth must be in 1..={MAX_WORLD_PLAN_BRANCHES}, got {w}"));
-        }
-        if let Some(i) = self.iterations
-            && (i == 0 || i > MAX_WORLD_PLAN_ITERATIONS)
-        {
-            return Err(format!("plan: iterations must be in 1..={MAX_WORLD_PLAN_ITERATIONS}, got {i}"));
-        }
-        if let Some(e) = self.elites
-            && (e == 0 || e > MAX_WORLD_PLAN_BRANCHES)
-        {
-            return Err(format!("plan: elites must be in 1..={MAX_WORLD_PLAN_BRANCHES}, got {e}"));
-        }
-
-        let max_branches = match (kind, self.branches) {
-            (PlannerKind::Exhaustive, Some(b)) => b,
-            _ => defaults.max_branches,
+        let num_samples = if matches!(kind, PlannerKind::Cem | PlannerKind::Mppi) {
+            self.branches.unwrap_or(defaults.num_samples)
+        } else {
+            defaults.num_samples
         };
-        let num_samples = match (kind, self.branches) {
-            (PlannerKind::Cem | PlannerKind::Mppi, Some(b)) => b,
-            _ => defaults.num_samples,
-        };
-        let num_elites = match self.elites {
-            Some(e) => e,
-            None => (num_samples / 4).clamp(1, 8).min(num_samples),
-        };
-        let iterations = match self.iterations {
-            Some(i) => i,
-            None => match kind {
-                PlannerKind::Mppi => 1,
-                PlannerKind::Cem => defaults.iterations,
-                PlannerKind::Exhaustive | PlannerKind::BeamSearch => 1,
-            },
-        };
+        let num_elites = self.elites.unwrap_or_else(|| (num_samples / 4).clamp(1, 8).min(num_samples));
+        let iterations = self.iterations.unwrap_or(match kind {
+            PlannerKind::Cem => defaults.iterations,
+            PlannerKind::Mppi | PlannerKind::Exhaustive | PlannerKind::BeamSearch => 1,
+        });
         let continuous_branch_factor = match (kind, self.branches) {
             (PlannerKind::BeamSearch, Some(b)) if matches!(action_space, ActionSpace::Continuous { .. }) => b,
             _ => defaults.continuous_branch_factor,
         };
-        let beam_width = match self.beam_width {
-            Some(w) => w,
-            None => match (kind, self.branches, action_space) {
-                (PlannerKind::BeamSearch, Some(b), ActionSpace::Discrete { names }) => {
-                    (b / names.len().max(1)).max(1)
-                }
-                _ => defaults.beam_width,
-            },
-        };
+        let beam_width = self.beam_width.unwrap_or_else(|| match (kind, self.branches, action_space) {
+            (PlannerKind::BeamSearch, Some(b), ActionSpace::Discrete { names }) => {
+                (b / names.len().max(1)).max(1)
+            }
+            _ => defaults.beam_width,
+        });
 
         let cfg = PlannerConfig {
             kind,
             horizon,
-            discount,
-            terminal_penalty,
-            survival_weighting,
-            warm_start,
-            seed,
+            discount: self.discount.unwrap_or(defaults.discount),
+            terminal_penalty: self.terminal_penalty.unwrap_or(defaults.terminal_penalty),
+            survival_weighting: self.survival_weighting.unwrap_or(defaults.survival_weighting),
+            warm_start: self.warm_start.unwrap_or(defaults.warm_start),
+            seed: self.seed.unwrap_or(default_seed),
             action_repeat,
-            noise_mode,
+            noise_mode: self.noise_mode.map_or(defaults.noise_mode, WorldNoiseMode::to_batched_noise_mode),
             max_branches,
             beam_width,
             continuous_branch_factor,
@@ -475,30 +442,30 @@ impl WorldPlanOptions {
             iterations,
             init_std,
             min_std,
-            momentum,
-            temperature,
+            momentum: self.momentum.unwrap_or(defaults.momentum),
+            temperature: self.temperature.unwrap_or(defaults.temperature),
         };
         cfg.validate(action_space).map_err(|e| e.to_string())?;
+        let beam_k = match action_space {
+            ActionSpace::Discrete { names } => names.len(),
+            ActionSpace::Continuous { .. } => cfg.continuous_branch_factor,
+        };
         if kind == PlannerKind::BeamSearch {
-            let k = match action_space {
-                ActionSpace::Discrete { names } => names.len(),
-                ActionSpace::Continuous { .. } => cfg.continuous_branch_factor,
-            };
-            let expanded = cfg.beam_width.saturating_mul(k);
+            let expanded = cfg.beam_width.saturating_mul(beam_k);
             if expanded > MAX_WORLD_PLAN_BRANCHES {
                 return Err(format!(
-                    "plan: beamWidth ({}) * branchFactor ({k}) = {expanded} exceeds browser cap ({MAX_WORLD_PLAN_BRANCHES})",
+                    "plan: beamWidth ({}) * branchFactor ({beam_k}) = {expanded} exceeds browser cap ({MAX_WORLD_PLAN_BRANCHES})",
                     cfg.beam_width
                 ));
             }
         }
 
-        let sample_opts = WorldStepOptions {
+        let sample_cfg = WorldStepOptions {
             solver: self.solver,
             denoise_steps: self.denoise_steps,
             cfg_scale: self.cfg_scale,
-        };
-        let sample_cfg = sample_opts.apply_to(base_sample)?;
+        }
+        .apply_to(base_sample)?;
         if sample_cfg.num_steps > MAX_WORLD_PLAN_DENOISE_STEPS as usize {
             return Err(format!(
                 "plan: denoiseSteps ({}) exceeds browser planning cap ({MAX_WORLD_PLAN_DENOISE_STEPS})",
@@ -507,21 +474,10 @@ impl WorldPlanOptions {
         }
         let rollout_substeps = cfg.horizon.saturating_mul(cfg.action_repeat);
         let branch_work = match kind {
-            PlannerKind::Exhaustive => {
-                let mut total = 1usize;
-                let a = action_space.size();
-                for _ in 0..cfg.horizon {
-                    total = total.saturating_mul(a);
-                }
-                total.saturating_mul(rollout_substeps)
-            }
-            PlannerKind::BeamSearch => {
-                let k = match action_space {
-                    ActionSpace::Discrete { names } => names.len(),
-                    ActionSpace::Continuous { .. } => cfg.continuous_branch_factor,
-                };
-                cfg.beam_width.saturating_mul(k).saturating_mul(rollout_substeps)
-            }
+            PlannerKind::Exhaustive => (0..cfg.horizon)
+                .fold(1usize, |acc, _| acc.saturating_mul(action_space.size()))
+                .saturating_mul(rollout_substeps),
+            PlannerKind::BeamSearch => cfg.beam_width.saturating_mul(beam_k).saturating_mul(rollout_substeps),
             PlannerKind::Cem | PlannerKind::Mppi => {
                 cfg.num_samples.saturating_mul(cfg.iterations).saturating_mul(rollout_substeps)
             }
@@ -531,10 +487,7 @@ impl WorldPlanOptions {
                 "plan: combined imagined transitions ({branch_work}) exceeds browser cap ({MAX_WORLD_PLAN_IMAGINED_STEPS}); reduce horizon, branches, iterations, or actionRepeat"
             ));
         }
-        let nfe_per_step = match sample_cfg.solver {
-            OdeSolver::Euler => 1usize,
-            OdeSolver::Midpoint | OdeSolver::Heun => 2usize,
-        };
+        let nfe_per_step = if sample_cfg.solver == OdeSolver::Euler { 1 } else { 2 };
         let total_nfe = branch_work.saturating_mul(sample_cfg.num_steps).saturating_mul(nfe_per_step);
         if total_nfe > MAX_WORLD_PLAN_NFE_WORK {
             return Err(format!(

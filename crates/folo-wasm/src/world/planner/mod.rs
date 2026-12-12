@@ -15,10 +15,10 @@ use folo_world::{FlowWorldModel, WorldPlanner};
 pub(super) use self::async_gpu::{AsyncTrajectoryAccumulator, decode_done_alive_probs_f64};
 use self::async_gpu::{GpuAsyncPlanner, GpuWarmSnapshot};
 use super::WorldRuntime;
-use super::engine::{CpuWorldPlanner, SharedWorldModel};
+use super::engine::CpuWorldPlanner;
 use super::options::{WorldPlanAndStepOutput, WorldPlanOptions, WorldPlanResult, WorldStepOptions};
-use super::step::StepTxnGuard;
 use crate::detector::{Instant, err, ms};
+use crate::runtime::{SharedModel, TxnGuard};
 
 pub(super) enum CachedPlanner {
     Cpu(CpuWorldPlanner),
@@ -109,7 +109,7 @@ impl WorldRuntime {
             }
             let (plan_cfg, sample_cfg) =
                 opts.resolve(&self.action_space, inner.engine.sample_config(), self.default_seed)?;
-            let want_batch = WorldPlanner::<SharedWorldModel<FlowWorldModel>>::recommended_batch_size(
+            let want_batch = WorldPlanner::<SharedModel<FlowWorldModel>>::recommended_batch_size(
                 &plan_cfg,
                 &self.action_space,
             )
@@ -164,7 +164,7 @@ impl WorldRuntime {
             inner.in_flight_gen = Some(plan_gen);
             (plan_gen, reset_epoch, state, plan_cfg, pre_snap, planner)
         };
-        let txn = StepTxnGuard { inner: &self.inner, generation: plan_gen };
+        let txn = TxnGuard::new(&self.inner, plan_gen);
 
         let plan_outcome = match &mut planner {
             CachedPlanner::Cpu(p) => p.plan_from_state(&state).map_err(err),
@@ -247,7 +247,7 @@ impl WorldRuntime {
             let inner = self.inner.borrow();
             let (plan_cfg, sample_cfg) =
                 opts.resolve(&self.action_space, inner.engine.sample_config(), self.default_seed)?;
-            let want_batch = WorldPlanner::<SharedWorldModel<FlowWorldModel>>::recommended_batch_size(
+            let want_batch = WorldPlanner::<SharedModel<FlowWorldModel>>::recommended_batch_size(
                 &plan_cfg,
                 &self.action_space,
             )

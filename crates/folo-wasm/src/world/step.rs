@@ -1,31 +1,18 @@
 //! Interactive rollout stepping, async GPU readback, RGBA frame encoding, and shadow environment sync.
 
-use std::cell::RefCell;
-
-use folo_core::{DType, Tensor, no_grad};
+use folo_core::Tensor;
 use folo_data::Image;
-use folo_data::world::{Action, Environment, ResizeMode, resize_frame};
+use folo_data::world::Action;
 use folo_gpu::GpuContext;
-use folo_world::{RolloutStep, WorldActionConfig, symexp_f32};
+use folo_world::RolloutStep;
 
+use super::WorldRuntime;
 use super::options::{WorldStepOptions, WorldStepOutput};
-use super::{WorldInner, WorldRuntime};
 use crate::detector::{Instant, err, ms};
-
-pub(super) struct StepTxnGuard<'a> {
-    pub(super) inner: &'a RefCell<WorldInner>,
-    pub(super) generation: u64,
-}
-
-impl Drop for StepTxnGuard<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut inner) = self.inner.try_borrow_mut()
-            && inner.in_flight_gen == Some(self.generation)
-        {
-            inner.in_flight_gen = None;
-        }
-    }
-}
+use crate::runtime::{
+    TensorDownloadBatch, TxnGuard, decode_done_host, decode_reward_host, ensure_f32, step_shadow_env,
+    validate_step_action,
+};
 
 impl WorldRuntime {
     /// Advance the rollout by one step with a discrete action index (`0..num_actions`).
@@ -55,7 +42,7 @@ impl WorldRuntime {
         expected_gen: Option<u64>,
     ) -> Result<WorldStepOutput, String> {
         let t0 = Instant::now();
-        let (step_gen, next_state, step_num, width, height, prepared) = {
+        let (step_gen, next_state, step_num, width, height, frame_t, reward_t, done_t) = {
             let mut inner = self.inner.borrow_mut();
             if let Some(eg) = expected_gen
                 && inner.generation != eg
@@ -72,61 +59,32 @@ impl WorldRuntime {
             let [w, h] = inner.engine.config().image_size;
             let prev_state = inner.engine.fork_state();
             let step_out = inner.engine.step_with_config(&action, &sample_cfg).map_err(err)?;
-            // Stage the next model state and immediately restore `prev_state` before any fallible prep
-            // or async GPU readback, so `fork()` always sees a synchronized `(engine, shadow_env)` pair
-            // and errors leave zero residual mutation.
             let next_state = inner.engine.fork_state();
             inner.engine.restore_state(prev_state).map_err(err)?;
-            let prepared = prepare_download_tensors(&step_out)?;
+            let (frame_t, reward_t, done_t) = prepare_step_tensors(&step_out)?;
             let step_gen = inner.generation;
             inner.in_flight_gen = Some(step_gen);
-            (step_gen, next_state, step_out.step, w, h, prepared)
+            (step_gen, next_state, step_out.step, w, h, frame_t, reward_t, done_t)
         };
-        // Guard is constructed AFTER `inner` is released so `Drop` can always acquire `self.inner`.
-        let txn = StepTxnGuard { inner: &self.inner, generation: step_gen };
+        let txn = TxnGuard::new(&self.inner, step_gen);
 
-        let downloaded =
-            if let Some(ctx) = &self.gpu { download_tensors_gpu(ctx, &prepared).await? } else { prepared };
-
-        let frame_vals = downloaded.frame.to_vec::<f32>().map_err(err)?;
-        let rgba = neg_one_planar_to_rgba(&frame_vals, width, height)?;
-        let reward = match downloaded.reward {
-            Some(ref t) => {
-                let v = t.to_vec::<f32>().map_err(err)?;
-                let raw = v.first().copied().unwrap_or(0.0);
-                Some(symexp_f32(raw))
-            }
-            None => None,
-        };
-        let done = match downloaded.done {
-            Some(ref t) => {
-                let v = t.to_vec::<f32>().map_err(err)?;
-                if v.len() < 2 {
-                    return Err(format!("done_logits expected 2 values, got {}", v.len()));
-                }
-                Some(v[1] > v[0])
-            }
-            None => None,
+        let (frame_h, reward_h, done_h) = if let Some(ctx) = &self.gpu {
+            download_step_tensors_gpu(ctx, &frame_t, reward_t.as_ref(), done_t.as_ref()).await?
+        } else {
+            (frame_t, reward_t, done_t)
         };
 
-        // Commit the staged model state and shadow environment atomically once readback & decoding succeed.
+        let rgba = neg_one_planar_to_rgba(&frame_h.to_vec::<f32>().map_err(err)?, width, height)?;
+        let reward = decode_reward_host(reward_h.as_ref())?;
+        let (_, done) = decode_done_host(done_h.as_ref())?;
+
         let real = {
             let mut inner = self.inner.borrow_mut();
             if inner.generation != step_gen {
                 return Err("step cancelled by concurrent reset or restore".into());
             }
             inner.engine.restore_state(next_state).map_err(err)?;
-            let r = if let Some(env) = inner.shadow_env.as_mut() {
-                let out = env.step(&action);
-                let fitted = if [out.frame.width, out.frame.height] == [width, height] {
-                    out.frame
-                } else {
-                    resize_frame(&out.frame, [width, height], ResizeMode::Stretch)
-                };
-                Some((rgb_image_to_rgba(&fitted), out.reward, out.done.is_done()))
-            } else {
-                None
-            };
+            let r = inner.shadow_env.as_deref_mut().map(|env| step_shadow_env(env, &action, [width, height]));
             inner.in_flight_gen = None;
             r
         };
@@ -136,7 +94,6 @@ impl WorldRuntime {
             Some((px, r, d)) => (Some(px), Some(r), Some(d)),
             None => (None, None, None),
         };
-
         Ok(WorldStepOutput {
             step: step_num,
             width,
@@ -152,88 +109,32 @@ impl WorldRuntime {
     }
 }
 
-fn validate_step_action(
-    action: &Action,
-    model_act: &WorldActionConfig,
-    shadow_env: Option<&dyn Environment>,
-) -> Result<(), String> {
-    match (model_act, action) {
-        (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) => {
-            if (*idx as usize) >= *num_actions {
-                return Err(format!("step: discrete action {idx} is out of range 0..{num_actions}"));
-            }
-        }
-        (WorldActionConfig::Continuous { dim }, Action::Continuous(vals)) => {
-            if vals.len() != *dim {
-                return Err(format!(
-                    "step: continuous action length {} does not match model dim {dim}",
-                    vals.len()
-                ));
-            }
-            if vals.iter().any(|x| !x.is_finite()) {
-                return Err("step: continuous action contains non-finite value".into());
-            }
-        }
-        _ => {
-            return Err(format!("step: action {action:?} does not match model action config {model_act:?}"));
-        }
-    }
-    if let Some(env) = shadow_env {
-        let space = env.action_space();
-        if !space.contains(action) {
-            return Err(format!(
-                "step: action {action:?} is outside active shadow environment `{}` action space {space:?}",
-                env.name()
-            ));
-        }
-    }
-    Ok(())
+fn prepare_step_tensors(step: &RolloutStep) -> Result<(Tensor, Option<Tensor>, Option<Tensor>), String> {
+    Ok((
+        ensure_f32(&step.frame)?,
+        step.reward_tensor.as_ref().map(ensure_f32).transpose()?,
+        step.done_logits.as_ref().map(ensure_f32).transpose()?,
+    ))
 }
 
-pub(super) struct StepDownloadTensors {
-    frame: Tensor,
-    reward: Option<Tensor>,
-    done: Option<Tensor>,
-}
-
-fn ensure_f32(t: &Tensor) -> Result<Tensor, String> {
-    if t.dtype() == DType::F32 {
-        Ok(t.clone())
-    } else {
-        let _g = no_grad();
-        t.to_dtype(DType::F32).map_err(err)
-    }
-}
-
-pub(super) fn prepare_download_tensors(step: &RolloutStep) -> Result<StepDownloadTensors, String> {
-    Ok(StepDownloadTensors {
-        frame: ensure_f32(&step.frame)?,
-        reward: step.reward_tensor.as_ref().map(ensure_f32).transpose()?,
-        done: step.done_logits.as_ref().map(ensure_f32).transpose()?,
-    })
-}
-
-pub(super) async fn download_tensors_gpu(
+async fn download_step_tensors_gpu(
     ctx: &GpuContext,
-    prepared: &StepDownloadTensors,
-) -> Result<StepDownloadTensors, String> {
-    if prepared.reward.is_none() && prepared.done.is_none() {
-        let frame = folo_gpu::download_async(ctx, &prepared.frame).await.map_err(err)?;
-        return Ok(StepDownloadTensors { frame, reward: None, done: None });
-    }
-    let mut refs: Vec<&Tensor> = Vec::with_capacity(3);
-    refs.push(&prepared.frame);
-    if let Some(ref r) = prepared.reward {
-        refs.push(r);
-    }
-    if let Some(ref d) = prepared.done {
-        refs.push(d);
-    }
-    let mut downloaded = folo_gpu::download_many_async(ctx, &refs).await.map_err(err)?.into_iter();
-    let frame = downloaded.next().expect("downloaded frame");
-    let reward = prepared.reward.as_ref().map(|_| downloaded.next().expect("downloaded reward"));
-    let done = prepared.done.as_ref().map(|_| downloaded.next().expect("downloaded done"));
-    Ok(StepDownloadTensors { frame, reward, done })
+    frame: &Tensor,
+    reward: Option<&Tensor>,
+    done: Option<&Tensor>,
+) -> Result<(Tensor, Option<Tensor>, Option<Tensor>), String> {
+    let mut batch = TensorDownloadBatch::with_capacity(3);
+    let fi = batch.push(frame);
+    let ri = batch.push_opt(reward);
+    let di = batch.push_opt(done);
+    let out = batch.download(ctx).await?;
+    Ok((out[fi].clone(), ri.map(|i| out[i].clone()), di.map(|i| out[i].clone())))
+}
+
+pub(super) async fn download_rollout_step_gpu(ctx: &GpuContext, step: &RolloutStep) -> Result<(), String> {
+    let (frame, reward, done) = prepare_step_tensors(step)?;
+    download_step_tensors_gpu(ctx, &frame, reward.as_ref(), done.as_ref()).await?;
+    Ok(())
 }
 
 /// Convert planar `[3, H, W]` `f32` pixels in `[-1.0, 1.0]` to tight RGBA `[R, G, B, 255]` bytes,
@@ -267,14 +168,12 @@ fn neg_one_to_u8(v: f32) -> u8 {
     if !v.is_finite() {
         return 0;
     }
-    let u = ((v.clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0 + 0.5).floor();
-    u.clamp(0.0, 255.0) as u8
+    (((v.clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0 + 0.5).floor()).clamp(0.0, 255.0) as u8
 }
 
 /// Pack an interleaved RGB [`Image`] into tight RGBA (`[R, G, B, 255]`) bytes.
 pub(crate) fn rgb_image_to_rgba(img: &Image) -> Vec<u8> {
-    let plane = img.width as usize * img.height as usize;
-    let mut rgba = vec![255u8; plane * 4];
+    let mut rgba = vec![255u8; img.width as usize * img.height as usize * 4];
     for (dst, src) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(img.data.as_chunks::<3>().0) {
         dst[0] = src[0];
         dst[1] = src[1];

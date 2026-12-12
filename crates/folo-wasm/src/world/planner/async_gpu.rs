@@ -8,7 +8,7 @@
 use std::cmp::Ordering;
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, no_grad};
+use folo_core::{Tensor, no_grad};
 use folo_data::mix_seed;
 use folo_data::world::{Action, ActionSpace};
 use folo_gpu::GpuContext;
@@ -21,6 +21,7 @@ use super::super::engine::BatchedWorldEngine;
 use super::beam_async::plan_beam_async;
 use super::sampling_async::{plan_cem_async, plan_mppi_async};
 use crate::detector::err;
+use crate::runtime::ensure_f32;
 
 #[derive(Debug, Clone)]
 pub(super) enum AsyncWarmStart {
@@ -373,7 +374,7 @@ pub(super) struct StepScoreDownloadSpec {
 fn ensure_f32_active(t: &Tensor, active: usize, batch: usize) -> Result<Tensor, String> {
     let _ng = no_grad();
     let sliced = if active == batch { t.clone() } else { t.narrow(0, 0, active).map_err(err)? };
-    if sliced.dtype() == DType::F32 { Ok(sliced) } else { sliced.to_dtype(DType::F32).map_err(err) }
+    ensure_f32(&sliced)
 }
 
 pub(super) fn prepare_step_score_tensors(
@@ -572,16 +573,18 @@ async fn plan_exhaustive_async(
     }
 
     let eval = evaluate_trajectories_async(engine, root_state, &sequences, config, 0, gpu).await?;
-    let mut best_idx = 0usize;
-    let mut best_ret = eval.returns[0];
-    for (i, &r) in eval.returns.iter().enumerate().skip(1) {
-        if r > best_ret {
-            best_ret = r;
-            best_idx = i;
-        }
-    }
-    let best_seq = sequences[best_idx].clone();
-    build_plan_result(best_seq, best_ret, eval.survivals[best_idx], total_branches, eval.imagined_steps)
+    let (best_idx, &best_ret) = eval
+        .returns
+        .iter()
+        .enumerate()
+        .fold((0, &eval.returns[0]), |(bi, br), (i, r)| if r > br { (i, r) } else { (bi, br) });
+    build_plan_result(
+        sequences[best_idx].clone(),
+        best_ret,
+        eval.survivals[best_idx],
+        total_branches,
+        eval.imagined_steps,
+    )
 }
 
 pub(super) fn build_plan_result(

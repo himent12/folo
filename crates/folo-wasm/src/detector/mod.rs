@@ -44,6 +44,7 @@ use folo_vision::{
     Predictor, Timing,
 };
 
+use crate::runtime::{available_threads, gpu_adapter_name};
 use crate::simd::{RgbaScratch, letterbox_rgba_planar_f32_with_scratch, rgba_to_rgb};
 
 pub use options::{
@@ -372,17 +373,12 @@ impl Detector {
         DetectorInfo {
             backend: self.backend,
             device: p.device().to_string(),
-            adapter: self.gpu.as_ref().map(|g| g.summary().name.clone()).filter(|n| !n.is_empty()),
+            adapter: gpu_adapter_name(self.gpu.as_ref()),
             fallback: self.fallback.clone(),
             precision,
             precision_fallback,
             simd128: folo_core::cpu::gemm::uses_simd128(),
-            // The wasm build has no threads (rayon runs on the calling thread there).
-            threads: if cfg!(target_arch = "wasm32") {
-                1
-            } else {
-                std::thread::available_parallelism().map_or(1, |n| n.get())
-            },
+            threads: available_threads(),
             family: if det.is_v2() { "folo2" } else { "folo" }.to_string(),
             arch: p.arch(),
             head_mode: det.head_mode().as_str().to_string(),
@@ -886,58 +882,53 @@ mod tests {
 
     #[test]
     fn validators_and_oom_classifier_cover_edge_cases() {
-        assert!(validate_imgsz(32).is_ok());
-        assert!(validate_imgsz(640).is_ok());
-        assert!(validate_imgsz(8192).is_ok());
-        assert!(validate_imgsz(0).is_err());
-        assert!(validate_imgsz(48).is_err());
-        assert!(validate_imgsz(8224).is_err());
-
+        for ok in [32, 640, 8192] {
+            assert!(validate_imgsz(ok).is_ok());
+        }
+        for bad in [0, 48, 8224] {
+            assert!(validate_imgsz(bad).is_err());
+        }
         assert!(validate_detect_params(0.0, 1.0, 1).is_ok());
-        assert!(validate_detect_params(f32::NAN, 0.5, 10).is_err());
-        assert!(validate_detect_params(0.5, f32::INFINITY, 10).is_err());
-        assert!(validate_detect_params(0.5, 0.5, 0).is_err());
-
+        for (c, i, m) in [(f32::NAN, 0.5, 10), (0.5, f32::INFINITY, 10), (0.5, 0.5, 0)] {
+            assert!(validate_detect_params(c, i, m).is_err());
+        }
         for msg in [
-            "storage buffer of 200 bytes (200 B) exceeds max_storage_buffer_binding_size (128 bytes / 128 B)",
-            "buffer of 200 bytes (200 B) exceeds max_buffer_size (128 bytes / 128 B)",
-            "storage buffer of 200 bytes (200 B) exceeds estimated remaining VRAM (128 bytes / 128 B)",
+            "storage buffer of 200 bytes exceeds max_storage_buffer_binding_size (128 bytes)",
+            "buffer of 200 bytes exceeds max_buffer_size (128 bytes)",
+            "storage buffer of 200 bytes exceeds estimated remaining VRAM (128 bytes)",
             "buffer of 200 bytes exceeds the device limit (128 bytes)",
             "wgpu Out of Memory",
         ] {
             let core_err = folo_core::Error::Backend { backend: "wgpu", msg: msg.into() };
-            assert!(is_core_gpu_oom(&core_err), "must classify as GPU OOM/limit: {msg}");
-            assert!(matches!(BatchError::from_core(core_err), BatchError::Oom(_)));
+            assert!(
+                is_core_gpu_oom(&core_err) && matches!(BatchError::from_core(core_err), BatchError::Oom(_))
+            );
         }
         let non_oom = folo_core::Error::Backend { backend: "wgpu", msg: "invalid tensor shape".into() };
-        assert!(!is_core_gpu_oom(&non_oom));
-        assert!(matches!(BatchError::from_core(non_oom), BatchError::Other(_)));
+        assert!(!is_core_gpu_oom(&non_oom) && matches!(BatchError::from_core(non_oom), BatchError::Other(_)));
     }
 
     #[test]
     fn oom_fallback_splits_storage_limit_batches_in_order() {
         let items = [10u32, 20, 30, 40, 50, 60];
-        let mut seen_lens = Vec::new();
+        let mut seen = Vec::new();
         let (out, timing) = pollster::block_on(run_chunks_with_oom_fallback(&items, |chunk| {
-            seen_lens.push(chunk.len());
-            let chunk_vec = chunk.to_vec();
+            seen.push(chunk.len());
+            let v = chunk.to_vec();
             async move {
-                if chunk_vec.len() > 2 {
-                    let err = folo_core::Error::Backend {
+                if v.len() > 2 {
+                    return Err(BatchError::from_core(folo_core::Error::Backend {
                         backend: "wgpu",
-                        msg: "storage buffer of 268435456 bytes exceeds max_storage_buffer_binding_size (134217728 bytes)".into(),
-                    };
-                    return Err(BatchError::from_core(err));
+                        msg: "exceeds max_storage_buffer_binding_size".into(),
+                    }));
                 }
-                Ok((chunk_vec, Timing::new(1.0, 2.0, 0.5)))
+                Ok((v, Timing::new(1.0, 2.0, 0.5)))
             }
         }))
         .unwrap();
-        assert_eq!(out, items);
-        assert_eq!(seen_lens, vec![6, 3, 1, 2, 3, 1, 2]);
+        assert_eq!((out, seen), (items.to_vec(), vec![6, 3, 1, 2, 3, 1, 2]));
         assert!(timing.total_ms > 0.0);
 
-        // Non-OOM errors must NOT split or retry.
         let mut calls = 0usize;
         let err = pollster::block_on(run_chunks_with_oom_fallback(&items, |_| {
             calls += 1;
@@ -947,7 +938,6 @@ mod tests {
         assert_eq!(calls, 1);
         assert!(err.contains("shader validation failed"));
 
-        // Single-element OOM cannot split further and fails cleanly.
         let err = pollster::block_on(run_chunks_with_oom_fallback(&items[..1], |_| async {
             Err::<(Vec<u32>, Timing), _>(BatchError::Oom("exceeds max_buffer_size".into()))
         }))
