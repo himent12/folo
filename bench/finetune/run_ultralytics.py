@@ -2,22 +2,12 @@
 
 from __future__ import annotations
 
-import argparse
-import json
-import os
+import argparse, json, os, platform, shutil, subprocess, sys, time, urllib.request
 from pathlib import Path
-import platform
-import shutil
-import subprocess
-import sys
-import time
-import urllib.request
 
 sys.path[:0] = [p for p in (str(Path(__file__).resolve().parent),) if p not in sys.path]
 
-import common  # noqa: E402
-import datasets  # noqa: E402
-import scorer  # noqa: E402
+import common, datasets, scorer  # noqa: E402
 
 ASSETS_URL = "https://github.com/ultralytics/assets/releases/download/v8.4.0"
 KNOWN_SHA256 = {"yolo26n.pt": "9b09cc8bf347f0fc8a5f7657480587f25db09b34bf33b0652110fb03a8ad4fef"}
@@ -33,17 +23,14 @@ def isolate_ultralytics(work_dir: Path, weights: Path) -> None:
     import ultralytics.utils as uu
     from ultralytics.utils import SETTINGS
 
-    overrides = {
-        "weights_dir": str(work_dir / "weights"), "runs_dir": str(work_dir / "runs"),
-        "datasets_dir": str(work_dir / "datasets"),
-        **{k: False for k in ("sync", "clearml", "comet", "dvc", "mlflow", "raytune", "tensorboard", "wandb")},
-    }
-    for k, v in overrides.items():
+    for k, v in {
+        "weights_dir": str(work_dir / "weights"), "runs_dir": str(work_dir / "runs"), "datasets_dir": str(work_dir / "datasets"),
+        **dict.fromkeys(("sync", "clearml", "comet", "dvc", "mlflow", "raytune", "tensorboard", "wandb"), False),
+    }.items():
         dict.__setitem__(SETTINGS, k, v)
     uu.WEIGHTS_DIR, uu.RUNS_DIR = work_dir / "weights", work_dir / "runs"
     try:
         from ultralytics.utils.events import events
-
         events.enabled = False
     except Exception:
         pass
@@ -54,8 +41,7 @@ def ensure_weights(path: Path, download: bool) -> str:
         if not download or not (path.name.startswith("yolo26") and path.suffix == ".pt"):
             raise SystemExit(f"{path} not found (pass --download-weights to fetch a published yolo26<size>.pt)")
         path.parent.mkdir(parents=True, exist_ok=True)
-        req = urllib.request.Request(f"{ASSETS_URL}/{path.name}", headers={"User-Agent": datasets.USER_AGENT})
-        with urllib.request.urlopen(req, timeout=120) as r, open(path, "wb") as f:
+        with urllib.request.urlopen(urllib.request.Request(f"{ASSETS_URL}/{path.name}", headers={"User-Agent": datasets.USER_AGENT}), timeout=120) as r, open(path, "wb") as f:
             shutil.copyfileobj(r, f)
     digest, want = datasets.sha256_file(path), KNOWN_SHA256.get(path.name)
     if want and digest != want:
@@ -76,10 +62,8 @@ def val_ultralytics(weights: Path, yaml: Path, split: str, imgsz: int, batch: in
 
     captured, ev = [], YOLO(str(weights))
     ev.add_callback("on_val_end", lambda v: captured.append(v))
-    m = ev.val(
-        data=str(yaml), split=split, imgsz=imgsz, batch=batch, conf=0.001, max_det=300,
-        save_json=True, plots=False, project=str(project), name=name, exist_ok=True, device=device,
-    )
+    m = ev.val(data=str(yaml), split=split, imgsz=imgsz, batch=batch, conf=0.001, max_det=300,
+               save_json=True, plots=False, project=str(project), name=name, exist_ok=True, device=device)
     v = captured[-1]
     dets = scorer.ultralytics_to_gt(v.jdict, gt, list(v.class_map))
     return m, dets, scorer.score(gt, dets)
@@ -103,22 +87,19 @@ def run_one(args) -> None:
         **({"workers": args.workers} if args.workers is not None else {}),
     )
     train_wall, run_dir = time.perf_counter() - t0, Path(model.trainer.save_dir)
-    best = run_dir / "weights" / "best.pt"
-    if not best.is_file():
+    if not (best := run_dir / "weights" / "best.pt").is_file():
         raise SystemExit(f"{best} was not written")
     if (now := datasets.verify_layout(spec, data_dir)) != layout_sha:
         raise SystemExit(f"{key.stem}: {data_dir} has layout {now} now, the run trained on {layout_sha}: no result written")
-    gt = json.loads(gt_path.read_text())
-    m, dets, metrics = val_ultralytics(best, yaml, spec.eval_split, args.imgsz, args.batch, project, key.stem + "-eval", args.device, gt)
+    m, dets, metrics = val_ultralytics(best, yaml, spec.eval_split, args.imgsz, args.batch, project, key.stem + "-eval", args.device, json.loads(gt_path.read_text()))
     det_path = run_dir / f"detections-{spec.eval_split}.json"
     det_path.write_text(json.dumps(dets))
     on_gpu = torch.cuda.is_available() and str(args.device) != "cpu"
-    gpu = torch.cuda.get_device_name(0) if on_gpu else f"cpu ({platform.processor() or platform.machine()})"
     rec = common.result_record(
         key, epochs_planned=args.epochs, epochs_run=epochs_in(run_dir / "results.csv"), imgsz=args.imgsz, batch=args.batch,
         weights={"name": weights.name, "sha256": weights_sha}, eval_split=spec.eval_split, metrics=metrics,
         tool_reported={"map50_95": float(m.box.map), "map50": float(m.box.map50), "source": "ultralytics val of best.pt"},
-        train_wall_s=train_wall, gpu=gpu,
+        train_wall_s=train_wall, gpu=torch.cuda.get_device_name(0) if on_gpu else f"cpu ({platform.processor() or platform.machine()})",
         versions={"ultralytics": ultralytics.__version__, "torch": torch.__version__, "cuda": torch.version.cuda,
                   "python": platform.python_version(), "dataset_layout_sha256": layout_sha},
         compute={"where": args.compute_label or platform.node(), "device": str(args.device), "concurrent_jobs": args.jobs,
@@ -150,10 +131,7 @@ _UL_ARGS = (
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Fine-tune Ultralytics YOLO26n on the benchmark datasets")
-    for flag, kw in _UL_ARGS:
-        ap.add_argument(flag, **kw)
-    args = ap.parse_args(argv)
+    args = common.cli(_UL_ARGS, "Fine-tune Ultralytics YOLO26n on the benchmark datasets", argv)
     scorer.require()
     if args.one:
         run_one(args)
@@ -177,28 +155,26 @@ def main(argv: list[str] | None = None) -> int:
     failed, running, logs = [], [], Path(args.work_dir) / "logs"
     logs.mkdir(parents=True, exist_ok=True)
 
-    def reap() -> None:
-        for item in list(running):
-            key, proc, log = item
-            if (rc := proc.poll()) is None:
-                continue
-            running.remove(item)
-            log.close()
-            tail = (logs / f"{key.stem}.log").read_text(errors="replace").strip().splitlines()[-1:]
-            print(f"{key.stem}: {'done' if rc == 0 else f'failed (exit {rc})'} {tail[0] if tail else ''}", flush=True)
-            if rc != 0 or not key.result_path(Path(args.results)).is_file():
-                failed.append(key.stem)
+    def wait_until(limit: int) -> None:
+        while len(running) >= limit:
+            for item in list(running):
+                key, proc, log = item
+                if (rc := proc.poll()) is None:
+                    continue
+                running.remove(item); log.close()
+                tail = (logs / f"{key.stem}.log").read_text(errors="replace").strip().splitlines()[-1:]
+                print(f"{key.stem}: {'done' if rc == 0 else f'failed (exit {rc})'} {tail[0] if tail else ''}", flush=True)
+                if rc != 0 or not key.result_path(Path(args.results)).is_file():
+                    failed.append(key.stem)
+            if len(running) >= limit:
+                time.sleep(2)
 
     for key, cmd in todo:
-        while len(running) >= max(1, args.jobs):
-            reap()
-            time.sleep(2)
+        wait_until(max(1, args.jobs))
         print(f"{key.stem}: training ({args.jobs} at a time)", flush=True)
         log = open(logs / f"{key.stem}.log", "w")
         running.append((key, subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT), log))
-    while running:
-        reap()
-        time.sleep(2)
+    wait_until(1)
     if failed:
         print(f"FAILED: {len(failed)} of {len(todo)} runs have no result: {failed} (their logs: {logs})", flush=True)
     return 1 if failed else 0

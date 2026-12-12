@@ -1,7 +1,6 @@
 """FOLO's post-process on a candidate dump (dump.py) and fusion ladder variants."""
 
 import numpy as np
-
 from dump import unmap
 
 F32 = np.float32
@@ -13,20 +12,16 @@ def _areas(b):
 
 def iou_one(b, area_b, c, area_c):
     """IoU of box b with boxes c, f32, matching nms_sorted / box_iou."""
-    w = np.maximum(np.minimum(b[2], c[:, 2]) - np.maximum(b[0], c[:, 0]), F32(0))
-    h = np.maximum(np.minimum(b[3], c[:, 3]) - np.maximum(b[1], c[:, 1]), F32(0))
-    inter = w * h
+    inter = np.maximum(np.minimum(b[2], c[:, 2]) - np.maximum(b[0], c[:, 0]), F32(0)) * np.maximum(np.minimum(b[3], c[:, 3]) - np.maximum(b[1], c[:, 1]), F32(0))
     union = area_b + area_c - inter
-    out = np.zeros(len(c), dtype=F32)
-    pos = union > 0
+    out, pos = np.zeros(len(c), dtype=F32), union > 0
     out[pos] = inter[pos] / union[pos]
     return out
 
 
 def iou_matrix(a, b):
-    w = np.maximum(np.minimum(a[:, None, 2], b[None, :, 2]) - np.maximum(a[:, None, 0], b[None, :, 0]), F32(0))
-    h = np.maximum(np.minimum(a[:, None, 3], b[None, :, 3]) - np.maximum(a[:, None, 1], b[None, :, 1]), F32(0))
-    inter = w * h
+    inter = (np.maximum(np.minimum(a[:, None, 2], b[None, :, 2]) - np.maximum(a[:, None, 0], b[None, :, 0]), F32(0))
+             * np.maximum(np.minimum(a[:, None, 3], b[None, :, 3]) - np.maximum(a[:, None, 1], b[None, :, 1]), F32(0)))
     union = _areas(a)[:, None] + _areas(b)[None, :] - inter
     with np.errstate(invalid="ignore", divide="ignore"):
         return np.where(union > 0, inter / union, F32(0)).astype(F32)
@@ -37,9 +32,17 @@ def score_order(scores):
     return np.lexsort((np.arange(len(scores)), -scores.astype(np.float64)))
 
 
+def filter_candidates(ca, cc, cs, conf=0.001, max_cand=30000):
+    ok = cs > F32(conf)
+    ca, cc, cs = ca[ok], cc[ok], cs[ok]
+    if len(cs) > max_cand:
+        top = np.sort(np.lexsort((cc, ca, -cs.astype(np.float64)))[:max_cand])
+        ca, cc, cs = ca[top], cc[top], cs[top]
+    return ca, cc, cs
+
+
 def nms_sorted(boxes, thr, limit):
-    n = len(boxes)
-    if n == 0 or limit == 0:
+    if not (n := len(boxes)) or limit == 0:
         return []
     area, sup, thr, keep = _areas(boxes), np.zeros(n, dtype=bool), F32(thr), []
     for i in range(n):
@@ -68,7 +71,6 @@ def batched_nms(boxes, scores, classes, thr, max_det):
         ids = order[oc == c]
         kept.extend(ids[nms_sorted(boxes[ids], thr, max_det)].tolist())
     kept = np.array(kept, dtype=np.int64)
-    kept = kept[score_order(scores[kept])]
     return kept[np.lexsort((kept, -scores[kept].astype(np.float64)))][:max_det]
 
 
@@ -81,11 +83,8 @@ def soft_nms(boxes, scores, classes, sigma, conf, max_det):
         while alive.any():
             cand = np.nonzero(alive)[0]
             j = cand[np.argmax(s[cand])]
-            idx_all.append(ids[j])
-            sc_all.append(s[j])
-            alive[j] = False
-            rest = np.nonzero(alive)[0]
-            if len(rest) == 0:
+            idx_all.append(ids[j]); sc_all.append(s[j]); alive[j] = False
+            if not len(rest := np.nonzero(alive)[0]):
                 break
             iou = iou_one(b[j], area[j], b[rest], area[rest]).astype(np.float64)
             s[rest] *= np.exp(-(iou * iou) / sigma)
@@ -98,15 +97,12 @@ def matrix_nms(boxes, scores, classes, sigma, kernel, conf, max_det):
     for c in np.unique(classes):
         ids = np.nonzero(classes == c)[0]
         ids = ids[score_order(scores[ids])]
-        b = boxes[ids]
-        iou = np.triu(iou_matrix(b, b).astype(np.float64), k=1)
+        iou = np.triu(iou_matrix(boxes[ids], boxes[ids]).astype(np.float64), k=1)
         comp = iou.max(axis=0)
         decay = np.exp(-sigma * (iou ** 2 - comp[:, None] ** 2)) if kernel == "gaussian" else (1 - iou) / (1 - comp[:, None])
-        decay = np.minimum(np.where(np.triu(np.ones_like(iou, dtype=bool), k=1), decay, np.inf).min(axis=0), 1.0)
-        s = scores[ids].astype(np.float64) * decay
+        s = scores[ids].astype(np.float64) * np.minimum(np.where(np.triu(np.ones_like(iou, dtype=bool), k=1), decay, np.inf).min(axis=0), 1.0)
         ok = s > conf
-        idx_all.extend(ids[ok].tolist())
-        sc_all.extend(s[ok].tolist())
+        idx_all.extend(ids[ok].tolist()); sc_all.extend(s[ok].tolist())
     return _topk_idx_scores(idx_all, sc_all, max_det)
 
 
@@ -141,9 +137,7 @@ def fuse(im, box_net, kept, cand_anchor, cand_class, cand_score, f):
         kk, mem = np.nonzero(cand_class[kept] == c)[0], np.nonzero(cand_class == c)[0]
         ka, ma = cand_anchor[kept[kk]], cand_anchor[mem]
         iou = iou_matrix(box_net[ka], box_net[ma]).astype(np.float64)
-        inside = iou >= tau
-        if f.get("levels", "all") == "same":
-            inside &= im.level[ka][:, None] == im.level[ma][None, :]
+        inside = (iou >= tau) & (im.level[ka][:, None] == im.level[ma][None, :] if f.get("levels", "all") == "same" else True)
         base = np.where(inside, cand_score[mem][None, :].astype(np.float64) ** a, 0.0)
         if sigma:
             base = base * np.exp(-((1 - iou) ** 2) / sigma)
@@ -157,8 +151,7 @@ def fuse(im, box_net, kept, cand_anchor, cand_class, cand_score, f):
             if f.get("excess"):
                 fr = mean[ma] - np.floor(mean[ma])
                 v = np.maximum(v - fr * (1 - fr), 0.0)
-            v = (im.stride[ma].astype(np.float64) ** 2)[:, None] * (v + f.get("eps", 0.01))
-            w = w / (v[None, :, :] ** f.get("b", 1.0))
+            w = w / (((im.stride[ma].astype(np.float64) ** 2)[:, None] * (v + f.get("eps", 0.01)))[None, :, :] ** f.get("b", 1.0))
         if f.get("censor_c") or f.get("censor_thr") is not None:
             pend = np.maximum(p[ma][:, :, -1], p[ma][:, :, 0])
             if f.get("censor_c"):
@@ -173,18 +166,14 @@ def fuse(im, box_net, kept, cand_anchor, cand_class, cand_score, f):
 
 def _lattice(im, p, k_anchor, ma, base):
     sel = base > 0
-    ma, w = ma[sel], base[sel]
-    w = w / w.sum()
+    ma, w = ma[sel], base[sel] / base[sel].sum()
     R, sk = p.shape[2], float(im.stride[k_anchor])
     ak, res = im.point[k_anchor].astype(np.float64) * sk, np.empty(4)
     for e in range(4):
-        axis, sign = e % 2, -1.0 if e < 2 else 1.0
-        lo, hi = 0.0, R - 1.0
+        axis, sign, lo, hi = e % 2, -1.0 if e < 2 else 1.0, 0.0, R - 1.0
         for m in ma:
-            sm = float(im.stride[m])
-            am = float(im.point[m][axis]) * sm
-            j0, j1 = sign * (am - ak[axis]) / sk, sign * (am + sign * (R - 1) * sm - ak[axis]) / sk
-            lo, hi = min(lo, j0, j1), max(hi, j0, j1)
+            sm, am = float(im.stride[m]), float(im.point[m][axis]) * float(im.stride[m])
+            lo, hi = min(lo, sign * (am - ak[axis]) / sk, sign * (am + sign * (R - 1) * sm - ak[axis]) / sk), max(hi, sign * (am - ak[axis]) / sk, sign * (am + sign * (R - 1) * sm - ak[axis]) / sk)
         pos = ak[axis] + sign * np.arange(np.floor(lo), np.ceil(hi) + 1) * sk
         logq = np.zeros(len(pos))
         for m, wm in zip(ma, w):
@@ -200,40 +189,27 @@ def _lattice(im, p, k_anchor, ma, base):
 def postprocess(im, cfg):
     conf, iou, max_det, max_cand = cfg.get("conf", 0.001), cfg.get("iou", 0.7), cfg.get("max_det", 300), cfg.get("max_cand", 30000)
     box_net, box_orig = im.box_net, im.box_orig
-    T, win = cfg.get("dfl_T", 1.0), cfg.get("dfl_window")
-    if T != 1.0 or win:
-        d = window_expectation(im.logits, win) if win else side_stats(im.logits, T)[1]
-        box_net, box_orig = boxes_from_dist(im, d), None
-
+    if (T := cfg.get("dfl_T", 1.0)) != 1.0 or (win := cfg.get("dfl_window")):
+        box_net, box_orig = boxes_from_dist(im, window_expectation(im.logits, cfg.get("dfl_window")) if cfg.get("dfl_window") else side_stats(im.logits, T)[1]), None
     ca, cc, cs = im.pair_anchor, im.pair_class, im.pair_score
     if cfg.get("single_label"):
         order = np.lexsort((cc, -cs.astype(np.float64), ca))
-        first = np.ones(len(order), dtype=bool)
-        first[1:] = ca[order][1:] != ca[order][:-1]
+        first = np.ones(len(order), dtype=bool); first[1:] = ca[order][1:] != ca[order][:-1]
         sel = np.sort(order[first])
         ca, cc, cs = ca[sel], cc[sel], cs[sel]
     if off := cfg.get("level_offset"):
         lg = np.log(cs.astype(np.float64)) - np.log1p(-cs.astype(np.float64)) + np.asarray(off, dtype=np.float64)[im.level[ca]]
         cs = (1.0 / (1.0 + np.exp(-lg))).astype(F32)
-    ok = cs > F32(conf)
-    ca, cc, cs = ca[ok], cc[ok], cs[ok]
-    if len(cs) > max_cand:
-        top = np.sort(np.lexsort((cc, ca, -cs.astype(np.float64)))[:max_cand])
-        ca, cc, cs = ca[top], cc[top], cs[top]
+    ca, cc, cs = filter_candidates(ca, cc, cs, conf, max_cand)
     boxes, kind = box_net[ca], cfg.get("nms", "hard")
     if kind == "hard":
-        kept, scores = batched_nms(boxes, cs, cc, iou, max_det), None
-        scores = cs[kept]
+        kept = batched_nms(boxes, cs, cc, iou, max_det); scores = cs[kept]
     elif kind == "soft":
         kept, scores = soft_nms(boxes, cs, cc, cfg.get("soft_sigma", 0.5), conf, max_det)
     elif kind == "matrix":
         kept, scores = matrix_nms(boxes, cs, cc, cfg.get("matrix_sigma", 2.0), cfg.get("matrix_kernel", "gaussian"), conf, max_det)
     else:
         raise ValueError(kind)
-    if f := cfg.get("fuse"):
-        orig = unmap(fuse(im, box_net, kept, ca, cc, cs, f), im.ratio, im.pad, im.orig)
-    elif box_orig is None:
-        orig = unmap(boxes[kept], im.ratio, im.pad, im.orig)
-    else:
-        orig = box_orig[ca[kept]]
+    orig = (unmap(fuse(im, box_net, kept, ca, cc, cs, f), im.ratio, im.pad, im.orig) if (f := cfg.get("fuse"))
+            else unmap(boxes[kept], im.ratio, im.pad, im.orig) if box_orig is None else box_orig[ca[kept]])
     return orig, scores.astype(F32), cc[kept]

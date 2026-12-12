@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import json
-import time
+import json, time
 
 USER_AGENT = "folo-bench-finetune/1"
 
@@ -29,7 +28,6 @@ def ambiguous(e: BaseException) -> bool:
 class Api:
     def __init__(self, base: str, token: str | None = None, timeout_s: float = 60, sleep=time.sleep):
         import requests
-
         self.base, self.timeout_s, self.sleep = base.rstrip("/"), timeout_s, sleep
         self.s = requests.Session()
         self.s.headers["User-Agent"] = USER_AGENT
@@ -44,19 +42,14 @@ class Api:
             try:
                 r = self.s.request(method, self.base + path, json=body, timeout=self.timeout_s)
             except Exception as e:
-                last = TransportError(f"{method} {path}: no answer: {e}")
-                continue
+                last = TransportError(f"{method} {path}: no answer: {e}"); continue
             if r.status_code in ok:
                 return r.json() if r.content else None
             if r.status_code >= 500:
-                last = ApiError(r.status_code, r.text)
-                continue
+                last = ApiError(r.status_code, r.text); continue
             raise ApiError(r.status_code, r.text)
         assert last is not None
         raise last
 
-    def get(self, path):
-        return self.call("GET", path)
-
-    def post(self, path, body=None):
-        return self.call("POST", path, body)
+    def get(self, path): return self.call("GET", path)
+    def post(self, path, body=None): return self.call("POST", path, body)

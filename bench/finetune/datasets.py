@@ -2,17 +2,9 @@
 
 from __future__ import annotations
 
-import argparse
+import argparse, hashlib, json, shutil, sys, tempfile, urllib.request, xml.etree.ElementTree as ET, zipfile
 from dataclasses import dataclass
-import hashlib
-import json
 from pathlib import Path
-import shutil
-import sys
-import tempfile
-import urllib.request
-import xml.etree.ElementTree as ET
-import zipfile
 
 IMAGE_EXTS, SPLITS, USER_AGENT = (".jpg", ".jpeg", ".png", ".bmp", ".webp"), ("train", "val", "test"), "folo-bench-finetune/1"
 ULTRALYTICS_ASSETS = "https://github.com/ultralytics/assets/releases/download/v0.0.0"
@@ -33,12 +25,10 @@ def _ul_spec(name: str, title: str, domain: str, sha256: str, classes: tuple[str
 
 
 SPECS: dict[str, Spec] = {s.name: s for s in (
-    Spec("bccd", "BCCD blood cells", "microscopy",
-         f"https://github.com/Shenggan/BCCD_Dataset/archive/{BCCD_COMMIT}.zip",
-         "e2ed144a0a2c6dbe351f3ddb09fb8ff2c9ad4f947bdf42b6a52dd4f38a996ba9",
-         "MIT", f"https://github.com/Shenggan/BCCD_Dataset/blob/{BCCD_COMMIT}/LICENSE",
-         "https://github.com/Shenggan/BCCD_Dataset", "bccd_voc", ("RBC", "WBC", "Platelets"), "test",
-         "67ab1b141b038099bc75408b737638e8e1cda0812611208e76acd90e364e0d1a",
+    Spec("bccd", "BCCD blood cells", "microscopy", f"https://github.com/Shenggan/BCCD_Dataset/archive/{BCCD_COMMIT}.zip",
+         "e2ed144a0a2c6dbe351f3ddb09fb8ff2c9ad4f947bdf42b6a52dd4f38a996ba9", "MIT",
+         f"https://github.com/Shenggan/BCCD_Dataset/blob/{BCCD_COMMIT}/LICENSE", "https://github.com/Shenggan/BCCD_Dataset",
+         "bccd_voc", ("RBC", "WBC", "Platelets"), "test", "67ab1b141b038099bc75408b737638e8e1cda0812611208e76acd90e364e0d1a",
          "PASCAL VOC XML converted to YOLO; the repository's own ImageSets/Main train / val / test split",
          f"BCCD_Dataset-{BCCD_COMMIT}/BCCD"),
     _ul_spec("brain-tumor", "Brain tumor (MRI)", "medical imaging",
@@ -63,19 +53,14 @@ def parse_yolo_label(text: str, nc: int) -> tuple[list[tuple[int, float, float, 
                 raise ValueError
             cx, cy, w, h = (float(p) for p in parts[1:])
         except ValueError:
-            fixes["bad_rows"] += 1
-            continue
+            fixes["bad_rows"] += 1; continue
         if (box := clip_box(cx, cy, w, h)) is None:
-            fixes["empty"] += 1
-            continue
+            fixes["empty"] += 1; continue
         if box != (round(cx, 6), round(cy, 6), round(w, 6), round(h, 6)):
             fixes["clipped"] += 1
-        row = (c, *box)
-        if row in seen:
-            fixes["duplicates"] += 1
-            continue
-        seen.add(row)
-        out.append(row)
+        if (row := (c, *box)) in seen:
+            fixes["duplicates"] += 1; continue
+        seen.add(row); out.append(row)
     return out, fixes
 
 
@@ -103,14 +88,12 @@ def format_label(rows) -> str:
 def coco_ground_truth(images: list[tuple[str, int, int, list]], classes: list[str]) -> dict:
     out = {"info": {"description": "FOLO fine-tuning benchmark ground truth, built from the YOLO labels"},
            "images": [], "annotations": [], "categories": [{"id": i + 1, "name": n} for i, n in enumerate(classes)]}
-    ann_id = 1
     for img_id, (file_name, width, height, rows) in enumerate(images, start=1):
         out["images"].append({"id": img_id, "file_name": file_name, "width": width, "height": height})
         for c, cx, cy, w, h in rows:
             bw, bh = w * width, h * height
-            out["annotations"].append({"id": ann_id, "image_id": img_id, "category_id": c + 1,
+            out["annotations"].append({"id": len(out["annotations"]) + 1, "image_id": img_id, "category_id": c + 1,
                                        "bbox": [(cx - w / 2) * width, (cy - h / 2) * height, bw, bh], "area": bw * bh, "iscrowd": 0})
-            ann_id += 1
     return out
 
 
@@ -152,7 +135,6 @@ def download(url: str, dest: Path, sha256: str) -> None:
 
 def image_size(path: Path) -> tuple[int, int]:
     from PIL import Image
-
     with Image.open(path) as im:
         if im.getexif().get(0x0112, 1) not in (1, None):
             raise SystemExit(f"{path}: has an EXIF orientation; re-encode it upright first")
@@ -172,8 +154,7 @@ def _sources_bccd(src: Path, spec: Spec, fixes: dict):
     for split in SPLITS:
         for stem in sorted((src / "ImageSets" / "Main" / f"{split}.txt").read_text().split()):
             img = src / "JPEGImages" / f"{stem}.jpg"
-            width, height = image_size(img)
-            rows = []
+            width, height, rows = *image_size(img), []
             for obj in ET.parse(src / "Annotations" / f"{stem}.xml").getroot().iter("object"):
                 if (name := obj.findtext("name", "").strip()) not in names:
                     fixes["unknown_class"] += 1
@@ -198,16 +179,12 @@ def lay_out(spec: Spec, src: Path, dest: Path) -> dict:
         shutil.copyfile(img, dest / "images" / split / img.name)
         lbl = dest / "labels" / split / (img.stem + ".txt")
         lbl.write_text(format_label(rows), newline="\n")
-        written, _ = parse_yolo_label(lbl.read_text(), len(classes))
-        per_split[split].append((img.name, *image_size(img), written))
-    splits = [s for s in SPLITS if per_split[s]]
-    if spec.eval_split not in splits:
+        per_split[split].append((img.name, *image_size(img), parse_yolo_label(lbl.read_text(), len(classes))[0]))
+    if spec.eval_split not in (splits := [s for s in SPLITS if per_split[s]]):
         raise SystemExit(f"{spec.name}: no {spec.eval_split} split")
     (dest / "data.yaml").write_text(data_yaml(classes, splits), newline="\n")
     (dest / "annotations").mkdir()
-    (dest / "annotations" / f"instances_{spec.eval_split}.json").write_text(
-        json.dumps(coco_ground_truth(per_split[spec.eval_split], classes)), newline="\n"
-    )
+    (dest / "annotations" / f"instances_{spec.eval_split}.json").write_text(json.dumps(coco_ground_truth(per_split[spec.eval_split], classes)), newline="\n")
     counts = {}
     for s in splits:
         items, per_class = per_split[s], [0] * len(classes)
@@ -239,8 +216,7 @@ def verify_layout(spec: Spec, dest: Path) -> str:
 def fetch(spec: Spec, root: Path, check_digest: bool = True) -> dict:
     dest, meta_path = root / spec.name, root / spec.name / "meta.json"
     if meta_path.is_file() and (dest / "data.yaml").is_file() and spec.layout_sha256:
-        meta = json.loads(meta_path.read_text())
-        if meta.get("layout_sha256") == spec.layout_sha256:
+        if (meta := json.loads(meta_path.read_text())).get("layout_sha256") == spec.layout_sha256:
             if layout_digest(dest) == spec.layout_sha256:
                 return meta
             print(f"{spec.name}: files in {dest} changed since they were laid out: laying it out again", file=sys.stderr)
@@ -271,12 +247,9 @@ def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     f = sub.add_parser("fetch", help="download, verify and lay out datasets")
-    f.add_argument("--root", required=True, type=Path)
-    f.add_argument("--only", help="comma-separated dataset names (default: all)")
-    f.add_argument("--no-digest-check", action="store_true")
+    f.add_argument("--root", required=True, type=Path); f.add_argument("--only", help="comma-separated dataset names (default: all)"); f.add_argument("--no-digest-check", action="store_true")
     m = sub.add_parser("meta", help="collect every dataset's meta.json into one file")
-    m.add_argument("--root", required=True, type=Path)
-    m.add_argument("--out", required=True, type=Path)
+    m.add_argument("--root", required=True, type=Path); m.add_argument("--out", required=True, type=Path)
     args = ap.parse_args(argv)
     if args.cmd == "fetch":
         args.root.mkdir(parents=True, exist_ok=True)

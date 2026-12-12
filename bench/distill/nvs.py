@@ -1,14 +1,12 @@
 """Compare folo-s and folo-n localization on the same objects (CPU only, existing dumps)."""
 
+import sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-import sys
-
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(p) for p in (ROOT, ROOT / "fusion") if str(p) not in sys.path]
-
 from _common import chunks, fmt_ap_line, load_coco_truths  # noqa: E402
 import coco  # noqa: E402
 from dump import Dump  # noqa: E402
@@ -67,15 +65,14 @@ def main():
     rows, res, files = [], {}, []
     with ProcessPoolExecutor(10, initializer=_init) as ex:
         for r, rs, f in ex.map(_work, chunks(len(Dump(DN)), 125)):
-            rows += r
-            files += f
+            rows += r; files += f
             for k, v in rs.items():
                 res.setdefault(k, []).extend(v)
     R = np.array(rows, dtype=np.float64)
     np.save("nvs_rows.npy", R)
     truth = coco.Truth(GT)
     for k, v in res.items():
-        print(fmt_ap_line(k, coco.evaluate(truth, coco.detections_array(truth, files, v)).stats, width=9), flush=True)
+        print(fmt_ap_line(k, coco.eval_results(truth, files, v).stats, width=9), flush=True)
     area, hn, hs = R[:, 0], R[:, 2] > 0, R[:, 3] > 0
     for name, m in (("S", area < 32**2), ("M", (area >= 32**2) & (area < 96**2)), ("L", area >= 96**2), ("all", area > 0)):
         b = R[m & hn & hs]

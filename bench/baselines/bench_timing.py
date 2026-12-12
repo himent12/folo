@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import statistics
-import time
+import statistics, time
 
 
 def percentile(values: list[float], q: float) -> float:
@@ -21,45 +20,41 @@ def summarize(ms: list[float], batch: int) -> dict:
     }
 
 
+def _time_loop(fn, batch: int, warmup: int, iters: int, sync=None) -> tuple[dict, float]:
+    for _ in range(warmup):
+        fn()
+    if sync:
+        sync()
+    ms, t_all = [], time.perf_counter()
+    for _ in range(iters):
+        if sync:
+            sync()
+        t0 = time.perf_counter()
+        fn()
+        if sync:
+            sync()
+        ms.append((time.perf_counter() - t0) * 1e3)
+    return summarize(ms, batch), time.perf_counter() - t_all
+
+
 def time_cuda(fn, batch: int, warmup: int, iters: int, tp_iters: int) -> dict:
     """Latency: sync on both sides of each call. Throughput: tp_iters back to back, one final sync."""
     import torch
 
-    for _ in range(warmup):
-        fn()
-    torch.cuda.synchronize()
-    ms = []
-    for _ in range(iters):
-        torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        fn()
-        torch.cuda.synchronize()
-        ms.append((time.perf_counter() - t0) * 1e3)
-    res = summarize(ms, batch)
-    torch.cuda.synchronize()
+    sync = torch.cuda.synchronize
+    res, _ = _time_loop(fn, batch, warmup, iters, sync)
+    sync()
     t0 = time.perf_counter()
     for _ in range(tp_iters):
         fn()
-    torch.cuda.synchronize()
-    res["throughput_images_per_s"] = round(batch * tp_iters / (time.perf_counter() - t0), 2)
-    res["throughput_iters"] = tp_iters
-    return res
+    sync()
+    return {**res, "throughput_images_per_s": round(batch * tp_iters / (time.perf_counter() - t0), 2), "throughput_iters": tp_iters}
 
 
 def time_host(fn, batch: int, warmup: int, iters: int) -> dict:
     """For calls that end on the host (fn must block until its result is on the CPU)."""
-    for _ in range(warmup):
-        fn()
-    ms = []
-    t_all = time.perf_counter()
-    for _ in range(iters):
-        t0 = time.perf_counter()
-        fn()
-        ms.append((time.perf_counter() - t0) * 1e3)
-    total = time.perf_counter() - t_all
-    res = summarize(ms, batch)
-    res["throughput_images_per_s"] = round(batch * iters / total, 2)
-    return res
+    res, total = _time_loop(fn, batch, warmup, iters)
+    return {**res, "throughput_images_per_s": round(batch * iters / total, 2)}
 
 
 def wait_for_quiet_cpu(max_wait_s: float, below_pct: float = 15.0) -> float:
@@ -93,35 +88,25 @@ def cpu_cores_busy(a: tuple[float, float, float], b: tuple[float, float, float])
     return {"ours": round((b[2] - a[2]) / wall, 2), "others": round(max(0.0, (b[1] - a[1]) - (b[2] - a[2])) / wall, 2)}
 
 
-def summarize_training(
-    stamps: dict[int, list[float]],
-    counts: dict[int, list[int]],
-    epoch_wall: dict[int, list[float]],
-    epoch_cpu: dict[int, list[tuple[float, float, float]]],
-) -> dict:
+def summarize_training(stamps: dict[int, list[float]], counts: dict[int, list[int]],
+                       epoch_wall: dict[int, list[float]], epoch_cpu: dict[int, list[tuple[float, float, float]]]) -> dict:
     """Per-epoch and steady-state statistics from batch-end timestamps (s) and per-batch image counts."""
-    epochs_out, all_rates, all_dts = [], [], []
-    first_epoch = min(stamps)
+    epochs_out, all_rates, all_dts, first_epoch = [], [], [], min(stamps)
     for e in sorted(stamps):
         s, n = stamps[e], counts[e]
         if len(n) != len(s) - 1:
             raise ValueError(f"epoch {e}: {len(s) - 1} batch timestamps but {len(n)} batch sizes")
         dts = [(b - a) * 1e3 for a, b in zip(s, s[1:])]
-        rates = [k * 1000 / dt for k, dt in zip(n, dts)]
-        wall = epoch_wall[e][1] - epoch_wall[e][0]
+        rates, wall = [k * 1000 / dt for k, dt in zip(n, dts)], epoch_wall[e][1] - epoch_wall[e][0]
         steady, first = slice(2, None), slice(5, None) if e == first_epoch else slice(None)
-        all_rates += rates[first]
-        all_dts += dts[first]
+        all_rates += rates[first]; all_dts += dts[first]
         epochs_out.append({
             "epoch": e, "batches": len(dts), "images": sum(n), "wall_s": round(wall, 3),
-            "images_per_s": round(sum(n) / wall, 2),
-            "median_batch_ms": round(statistics.median(dts[steady]), 3),
-            "p90_batch_ms": round(percentile(dts[steady], 0.9), 3),
-            "images_per_s_at_median_batch": round(statistics.median(rates[steady]), 2),
+            "images_per_s": round(sum(n) / wall, 2), "median_batch_ms": round(statistics.median(dts[steady]), 3),
+            "p90_batch_ms": round(percentile(dts[steady], 0.9), 3), "images_per_s_at_median_batch": round(statistics.median(rates[steady]), 2),
             "cpu_cores_busy": cpu_cores_busy(*epoch_cpu[e]),
         })
     return {
         "epochs": epochs_out, "steady_batches": len(all_dts),
-        "steady_median_batch_ms": round(statistics.median(all_dts), 3),
-        "steady_images_per_s": round(statistics.median(all_rates), 2),
+        "steady_median_batch_ms": round(statistics.median(all_dts), 3), "steady_images_per_s": round(statistics.median(all_rates), 2),
     }

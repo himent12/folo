@@ -2,30 +2,24 @@
 
 from __future__ import annotations
 
+import argparse, json, os, shutil, statistics, subprocess, tempfile, time
 from dataclasses import dataclass
-import json
-import os
 from pathlib import Path
-import platform
-import shutil
-import statistics
-import subprocess
-import tempfile
-import time
 
-TOOLS = ("folo", "ultralytics")
-VARIANTS = ("pretrained", "scratch", "holdout")
-RESULT_VERSION = 1
+TOOLS, VARIANTS, RESULT_VERSION = ("folo", "ultralytics"), ("pretrained", "scratch", "holdout"), 1
+
+
+def cli(spec, desc: str | None = None, argv: list[str] | None = None):
+    ap = argparse.ArgumentParser(description=desc)
+    for item in spec:
+        flag, kw = (item, {}) if isinstance(item, str) else item
+        ap.add_argument(flag, **kw)
+    return ap.parse_args(argv)
 
 
 @dataclass(frozen=True)
 class RunKey:
-    tool: str
-    model: str
-    dataset: str
-    variant: str
-    seed: int
-    split: str = ""
+    tool: str; model: str; dataset: str; variant: str; seed: int; split: str = ""
 
     def __post_init__(self):
         if self.tool not in TOOLS:
@@ -84,18 +78,16 @@ def write_json_atomic(path: Path, obj) -> None:
 
 def link_or_copy(src: Path, dst: Path, *, copy_meta: bool = False) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists():
-        return
-    try:
-        os.link(src, dst)
-    except OSError:
-        (shutil.copy2 if copy_meta else shutil.copyfile)(src, dst)
+    if not dst.exists():
+        try:
+            os.link(src, dst)
+        except OSError:
+            (shutil.copy2 if copy_meta else shutil.copyfile)(src, dst)
 
 
 def run_folo_val(folo: str, model: str | Path, data_dir: Path, split: str, det_path: Path, device: str, extra: tuple[str, ...] = ()) -> dict:
-    cmd = [folo, "val", "--model", str(model), "--data", str(data_dir), "--split", split, *extra,
-           "--device", device, "--save-json", str(det_path), "--json"]
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    p = subprocess.run([folo, "val", "--model", str(model), "--data", str(data_dir), "--split", split, *extra,
+                        "--device", device, "--save-json", str(det_path), "--json"], capture_output=True, text=True)
     if p.returncode != 0:
         raise RuntimeError(f"folo val failed ({p.returncode}): {p.stderr[-2000:]}")
     return json.loads(p.stdout.strip().splitlines()[-1])
@@ -105,10 +97,6 @@ def now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def host_info() -> dict:
-    return {"os": platform.platform(), "python": platform.python_version(), "machine": platform.node()}
-
-
 _RESULT_DEFAULTS = dict.fromkeys((
     "epochs_planned", "epochs_run", "imgsz", "batch", "weights", "eval_split",
     "metrics", "metrics_last", "tool_reported", "train_wall_s", "gpu", "versions", "compute",
@@ -116,15 +104,11 @@ _RESULT_DEFAULTS = dict.fromkeys((
 
 
 def result_record(key: RunKey, **fields) -> dict:
-    rec = {
-        "version": RESULT_VERSION, "tool": key.tool, "model": key.model, "dataset": key.dataset,
-        "variant": key.variant, "seed": key.seed, **_RESULT_DEFAULTS, "created": now_iso(),
-    }
-    unknown = set(fields) - set(rec)
-    if unknown:
+    rec = {"version": RESULT_VERSION, "tool": key.tool, "model": key.model, "dataset": key.dataset,
+           "variant": key.variant, "seed": key.seed, **_RESULT_DEFAULTS, "created": now_iso()}
+    if unknown := set(fields) - set(rec):
         raise ValueError(f"unknown result fields {sorted(unknown)}")
-    rec.update(fields)
-    return rec
+    return {**rec, **fields}
 
 
 def load_results(results_dir: Path) -> list[dict]:
@@ -142,10 +126,8 @@ def load_results(results_dir: Path) -> list[dict]:
 def _stat(values: list[float]) -> dict | None:
     if not values:
         return None
-    return {
-        "mean": statistics.fmean(values), "min": min(values), "max": max(values),
-        "n": len(values), "stdev": statistics.stdev(values) if len(values) > 1 else None,
-    }
+    return {"mean": statistics.fmean(values), "min": min(values), "max": max(values),
+            "n": len(values), "stdev": statistics.stdev(values) if len(values) > 1 else None}
 
 
 def shared(r: dict) -> bool:
@@ -164,13 +146,12 @@ def summarize(results: list[dict], expected_seeds: int = 3) -> dict:
     rows = []
     for (dataset, tool, model, variant, selection), rs in sorted(groups.items(), key=lambda kv: repr(kv[0])):
         rs = sorted(rs, key=lambda r: r["seed"])
-        want = 1 if variant == "scratch" else expected_seeds
         metric = lambda k: [r["metrics"][k] for r in rs if r.get("metrics") and r["metrics"].get(k) is not None]
         rows.append({
             "dataset": dataset, "tool": tool, "model": model, "variant": variant,
             **({"selection": dict(zip(("seed", "fraction", "layout_sha256"), selection))} if selection else {}),
-            "seeds": [r["seed"] for r in rs], "complete": len(rs) >= want, "eval_split": rs[0].get("eval_split"),
-            "ap": _stat(metric("ap")), "ap50": _stat(metric("ap50")), "ap75": _stat(metric("ap75")),
+            "seeds": [r["seed"] for r in rs], "complete": len(rs) >= (1 if variant == "scratch" else expected_seeds),
+            "eval_split": rs[0].get("eval_split"), "ap": _stat(metric("ap")), "ap50": _stat(metric("ap50")), "ap75": _stat(metric("ap75")),
             "ap_last": _stat([r["metrics_last"]["ap"] for r in rs if (r.get("metrics_last") or {}).get("ap") is not None]),
             "train_wall_s": _stat([r["train_wall_s"] for r in rs if r.get("train_wall_s") is not None and not shared(r)]),
             "train_wall_shared_s": _stat([r["train_wall_s"] for r in rs if r.get("train_wall_s") is not None and shared(r)]),

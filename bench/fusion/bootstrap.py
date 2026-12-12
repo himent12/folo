@@ -1,19 +1,15 @@
 """Paired bootstrap over images of AP between configurations from run.py --records pickles."""
 
-import argparse
+import os, pickle, sys
 from concurrent.futures import ProcessPoolExecutor
-import os
 from pathlib import Path
-import pickle
-import sys
-
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(p) for p in (Path(__file__).resolve().parent, Path(__file__).resolve().parents[1]) if str(p) not in sys.path]
+from _common import cli  # noqa: E402
 import coco  # noqa: E402
 
-REC_THRS = np.linspace(0.0, 1.00, 101, endpoint=True)
-_sets = None
+REC_THRS, _sets = np.linspace(0.0, 1.00, 101, endpoint=True), None
 
 
 def _load(records, names):
@@ -35,15 +31,9 @@ def _aps(weights):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("records")
-    ap.add_argument("base")
-    ap.add_argument("names", nargs="+")
-    ap.add_argument("--n", type=int, default=1000)
-    ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--workers", type=int, default=8)
-    ap.add_argument("--pair", action="append", default=[], help="A:B, also report B - A")
-    a = ap.parse_args()
+    a = cli(("records", "base", ("names", {"nargs": "+"}), ("--n", {"type": int, "default": 1000}),
+             ("--seed", {"type": int, "default": 0}), ("--workers", {"type": int, "default": 8}),
+             ("--pair", {"action": "append", "default": [], "help": "A:B, also report B - A"})))
     names = [a.base] + a.names
     sets, n_img = _load(a.records, names)
     full = [coco.ap_from_records(r, np.ones(n_img, dtype=np.int64), REC_THRS) for r in sets]

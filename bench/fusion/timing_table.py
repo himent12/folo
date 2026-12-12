@@ -1,22 +1,10 @@
 """Summarise bin/timing.sh's predict/val logs: median and min-max over rounds."""
 
-import glob
-import json
-import os
+import glob, os, statistics, sys
 from pathlib import Path
-import statistics
-import sys
 
-
-def first_done(path):
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            if not line.strip():
-                continue
-            r = json.loads(line)
-            if r.get("event") == "done":
-                return r
-    return None
+sys.path[:0] = [p for p in (str(Path(__file__).resolve().parents[1]),) if p not in sys.path]
+from _common import read_json, read_jsonl  # noqa: E402
 
 
 def fmt(v):
@@ -27,13 +15,12 @@ def main(d):
     rows = {}
     for p in glob.glob(os.path.join(d, "predict-*.jsonl")):
         dev, conf, c, _ = os.path.basename(p)[len("predict-"):-len(".jsonl")].split("-")
-        r = first_done(p)
-        if r is not None:
+        if r := next((x for x in read_jsonl(p) if x.get("event") == "done"), None):
             t = r["mean_timing"]
             rows.setdefault(("predict", dev, conf, c), []).append((t["postprocess_ms"], t["total_ms"]))
     for p in glob.glob(os.path.join(d, "val-*.json")):
         dev, c, _ = os.path.basename(p)[len("val-"):-len(".json")].split("-")
-        r = json.loads(Path(p).read_text(encoding="utf-8"))
+        r = read_json(p)
         rows.setdefault(("val", dev, "0.001", c), []).append((r["seconds"], r["map50_95"]))
     order = {"base": 0, "off": 1, "dfl": 2, "bstar": 3}
     for k in sorted(rows, key=lambda k: (k[0], k[1], k[2], order[k[3]])):

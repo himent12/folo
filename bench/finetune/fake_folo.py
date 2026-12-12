@@ -2,25 +2,16 @@
 
 from __future__ import annotations
 
+import sys, tempfile, threading, time, unittest
 from pathlib import Path
-import sys
-import tempfile
-import threading
-import time
 from types import SimpleNamespace
-import unittest
 
 sys.path[:0] = [p for p in (str(Path(__file__).resolve().parent),) if p not in sys.path]
 
-import common  # noqa: E402
-import datasets  # noqa: E402
+import common, datasets, run_folo, run_state  # noqa: E402
 from folo_api import ApiError, TransportError  # noqa: E402
-import run_folo  # noqa: E402
-import run_state  # noqa: E402
 
-KEY = common.RunKey("folo", "folo-n", "bccd", "scratch", 0)
-OTHER = common.RunKey("folo", "folo-n", "signature", "scratch", 0)
-LAYOUT = "ab" * 32
+KEY, OTHER, LAYOUT = common.RunKey("folo", "folo-n", "bccd", "scratch", 0), common.RunKey("folo", "folo-n", "signature", "scratch", 0), "ab" * 32
 
 
 def toy_spec(classes=("thing",), eval_split="val", sha256="0" * 64, layout_sha256="") -> datasets.Spec:
@@ -30,10 +21,8 @@ def toy_spec(classes=("thing",), eval_split="val", sha256="0" * 64, layout_sha25
 
 def make_toy_src(root: Path, splits=(("train", 2), ("val", 1))) -> None:
     from PIL import Image
-
     for split, n in splits:
-        (root / "images" / split).mkdir(parents=True)
-        (root / "labels" / split).mkdir(parents=True)
+        (root / "images" / split).mkdir(parents=True); (root / "labels" / split).mkdir(parents=True)
         for i in range(n):
             Image.new("RGB", (40, 20), (i * 50, 0, 0)).save(root / "images" / split / f"{i:04d}.jpg")
             if i == 0:
@@ -44,19 +33,10 @@ class FakeServer:
     """In-memory mock of run_folo.py's run and cloud endpoints with configurable failure injection."""
 
     def __init__(self):
-        self.lock = threading.Lock()
-        self.runs: list[dict] = []
-        self.instances: list[dict] = []
+        self.lock, self.runs, self.instances, self.pending = threading.Lock(), [], [], []
         self.posts = self.lose = self.late = self.fail_create_5xx = 0
-        self.late_commits_on_post = True
-        self.pending: list[dict] = []
-        self.create_gate: threading.Event | None = None
-        self.fail_stop: dict[str, int] = {}
-        self.fail_get: set[str] = set()
-        self.list_fails = False
-        self.create_delay_s = 0.0
-        self.stops: list[str] = []
-        self.deleted: list[str] = []
+        self.late_commits_on_post, self.create_gate, self.list_fails, self.create_delay_s = True, None, False, 0.0
+        self.fail_stop, self.fail_get, self.stops, self.deleted = {}, set(), [], []
 
     def add_run(self, name, status="running", cloud=True, cost=None):
         with self.lock:
@@ -74,11 +54,8 @@ class FakeServer:
             pending, self.pending = self.pending, []
         return [self.add_run(b["name"], cost=cost) for b in pending]
 
-    def run(self, rid):
-        return next(r for r in self.runs if r["id"] == rid)
-
-    def live(self, name) -> list[dict]:
-        return [r for r in self.runs if r["name"] == name and not run_folo.ended(r)]
+    def run(self, rid): return next(r for r in self.runs if r["id"] == rid)
+    def live(self, name) -> list[dict]: return [r for r in self.runs if r["name"] == name and not run_folo.ended(r)]
 
     def call(self, method, path, body=None, ok=(200, 201, 204), retries=5):
         if method == "POST" and path == "/api/runs":
@@ -90,12 +67,9 @@ class FakeServer:
             with self.lock:
                 self.posts += 1
                 if self.fail_create_5xx:
-                    self.fail_create_5xx -= 1
-                    raise ApiError(502, "bad gateway")
+                    self.fail_create_5xx -= 1; raise ApiError(502, "bad gateway")
                 if self.late:
-                    self.late -= 1
-                    self.pending.append(body)
-                    raise TransportError("POST /api/runs: no answer: read timed out")
+                    self.late -= 1; self.pending.append(body); raise TransportError("POST /api/runs: no answer: read timed out")
                 lose = self.lose > 0
                 self.lose -= lose
             run = self.add_run(body["name"])
@@ -113,8 +87,7 @@ class FakeServer:
                 run = self.run(rid)
                 if run["status"] in run_folo.TERMINAL:
                     raise ApiError(409, '{"error":{"code":"run_not_active"}}')
-                self.stops.append(rid)
-                run["status"] = "stopped"
+                self.stops.append(rid); run["status"] = "stopped"
                 if "cloud" in run:
                     run["cloud"]["phase"] = "released"
                 return dict(run)
@@ -124,8 +97,7 @@ class FakeServer:
             with self.lock:
                 return {"runs": [dict(r) for r in reversed(self.runs)]}
         if method == "GET" and path.startswith("/api/runs/"):
-            rid = path.split("/")[3]
-            if rid in self.fail_get:
+            if (rid := path.split("/")[3]) in self.fail_get:
                 raise TransportError(f"GET {path}: no answer")
             return dict(self.run(rid))
         if method == "GET" and path == "/api/cloud/instances":
@@ -133,30 +105,24 @@ class FakeServer:
         if method == "DELETE" and path.startswith("/api/cloud/instances/"):
             iid = path.rsplit("/", 1)[1]
             inst = next(i for i in self.instances if i["id"] == iid)
-            inst["status"] = "terminated"
-            self.deleted.append(iid)
+            inst["status"] = "terminated"; self.deleted.append(iid)
             return dict(inst)
         if method == "GET" and path == "/api/system":
             return {"data_dir": "D:/fake-data"}
         raise AssertionError(f"unexpected {method} {path}")
 
-    def get(self, path):
-        return self.call("GET", path)
-
-    def post(self, path, body=None):
-        return self.call("POST", path, body)
+    def get(self, path): return self.call("GET", path)
+    def post(self, path, body=None): return self.call("POST", path, body)
 
 
 def args(work: Path, **over) -> SimpleNamespace:
-    a = dict(
-        server="http://fake", token=None, results=str(work / "results"), work_dir=str(work), data_root=str(work / "data"),
-        compute="cc_1:NVIDIA A40@secure", max_hours=0.5, disk_gb=None, arch="folo-n", weights="folo-n-coco-v2",
-        device=None, epochs=100, imgsz=640, batch=16, budget_usd=None, budget_hard_usd=None, run_cost_usd=0.15,
-        refused_retries=0, refused_wait_s=0, poll_s=0, create_attempts=3, folo="folo", val_device="cpu", parallel=1,
-        reconcile_s=30, settle_s=5, stop_wait_s=1,
-    )
-    a.update(over)
-    return SimpleNamespace(**a)
+    return SimpleNamespace(**{
+        "server": "http://fake", "token": None, "results": str(work / "results"), "work_dir": str(work), "data_root": str(work / "data"),
+        "compute": "cc_1:NVIDIA A40@secure", "max_hours": 0.5, "disk_gb": None, "arch": "folo-n", "weights": "folo-n-coco-v2",
+        "device": None, "epochs": 100, "imgsz": 640, "batch": 16, "budget_usd": None, "budget_hard_usd": None, "run_cost_usd": 0.15,
+        "refused_retries": 0, "refused_wait_s": 0, "poll_s": 0, "create_attempts": 3, "folo": "folo", "val_device": "cpu", "parallel": 1,
+        "reconcile_s": 30, "settle_s": 5, "stop_wait_s": 1, **over,
+    })
 
 
 def identity(m: run_folo.Matrix, key=KEY):
@@ -174,7 +140,6 @@ class Case(unittest.TestCase):
     def matrix(self, work: Path | str = "a", server: FakeServer | None = None, **over) -> run_folo.Matrix:
         m = run_folo.Matrix(args(self.root / work, **over), api=server or self.server)
         self.addCleanup(m.release)
-        m.layouts = {"bccd": LAYOUT, "signature": LAYOUT}
-        m.pause, m.logged = lambda s: None, []
+        m.layouts, m.pause, m.logged = {"bccd": LAYOUT, "signature": LAYOUT}, lambda s: None, []
         m.log = m.logged.append
         return m

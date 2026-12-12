@@ -14,9 +14,7 @@ def ul_box_iou(a, b, eps=1e-7):
 
 
 def ul_match(iou, thresholds):
-    correct = np.zeros((iou.shape[1], len(thresholds)), bool)
-    matched = np.zeros((iou.shape[0], len(thresholds)), dtype=bool)
-    cols = range(len(thresholds))
+    correct, matched, cols = np.zeros((iou.shape[1], len(thresholds)), bool), np.zeros((iou.shape[0], len(thresholds)), bool), range(len(thresholds))
     for j in np.flatnonzero((iou >= thresholds.min()).any(0)):
         available = np.where(matched, 0, iou[:, j, None])
         k = available.argmax(0)
@@ -40,8 +38,7 @@ def ul_match_legacy(iou, thresholds):
 
 def ul_compute_ap(recall, precision, legacy=False):
     mrec = np.concatenate(([0.0], recall, [1.0]) if legacy else ([0.0], recall, [recall[-1] if len(recall) else 1.0], [1.0]))
-    mpre = np.concatenate(([1.0], precision, [0.0]) if legacy else ([1.0], precision, [0.0], [0.0]))
-    mpre = np.flip(np.maximum.accumulate(np.flip(mpre)))
+    mpre = np.flip(np.maximum.accumulate(np.flip(np.concatenate(([1.0], precision, [0.0]) if legacy else ([1.0], precision, [0.0], [0.0])))))
     x = np.linspace(0, 1, 101)
     return np.trapezoid(np.interp(x, mrec, mpre), x)
 
@@ -55,18 +52,10 @@ def ultralytics_stats(images, legacy=False):
         tcls.append(t)
         if not len(p):
             continue
-        if len(t):
-            tps.append(match(ul_box_iou([x[:4] for x in im["truths"]], [x[:4] for x in preds]) * (t[:, None] == p), thresholds))
-        else:
-            tps.append(np.zeros((len(p), 10), bool))
-        confs.append(np.array([x[4] for x in preds], np.float32))
-        pcls.append(p)
-    return (
-        np.concatenate(tps) if tps else np.zeros((0, 10), bool),
-        np.concatenate(confs) if confs else np.zeros(0, np.float32),
-        np.concatenate(pcls) if pcls else np.zeros(0, np.int64),
-        np.concatenate(tcls),
-    )
+        tps.append(match(ul_box_iou([x[:4] for x in im["truths"]], [x[:4] for x in preds]) * (t[:, None] == p), thresholds) if len(t) else np.zeros((len(p), 10), bool))
+        confs.append(np.array([x[4] for x in preds], np.float32)); pcls.append(p)
+    return (np.concatenate(tps) if tps else np.zeros((0, 10), bool), np.concatenate(confs) if confs else np.zeros(0, np.float32),
+            np.concatenate(pcls) if pcls else np.zeros(0, np.int64), np.concatenate(tcls))
 
 
 def run_ultralytics(images, legacy=False):
@@ -74,12 +63,11 @@ def run_ultralytics(images, legacy=False):
     if not len(target_cls):
         return None
     i = np.argsort(-conf)
-    tp, conf, pred_cls = tp[i], conf[i], pred_cls[i]
+    tp, pred_cls = tp[i], pred_cls[i]
     unique_classes, nt = np.unique(target_cls, return_counts=True)
     ap = np.zeros((len(unique_classes), 10))
     for ci, c in enumerate(unique_classes):
-        sel = pred_cls == c
-        if sel.sum() == 0:
+        if (sel := pred_cls == c).sum() == 0:
             continue
         fpc, tpc = (1 - tp[sel]).cumsum(0), tp[sel].cumsum(0)
         recall, precision = tpc / (nt[ci] + 1e-16), tpc / (tpc + fpc)

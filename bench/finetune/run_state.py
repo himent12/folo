@@ -2,18 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
-import os
+import hashlib, json, os, re, secrets, threading
 from pathlib import Path
-import re
-import secrets
-import threading
-
 import common
 
-VERSION = 2
-LOCK_NAME = "run_folo.lock"
+VERSION, LOCK_NAME = 2, "run_folo.lock"
 
 
 def lock_work_dir(work: Path):
@@ -22,12 +15,10 @@ def lock_work_dir(work: Path):
     try:
         if os.name == "nt":
             import msvcrt
-
             f.seek(0)
             msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
-
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         f.close()
@@ -43,7 +34,6 @@ def unlock_work_dir(f) -> None:
         return
     if os.name == "nt":
         import msvcrt
-
         f.seek(0)
         try:
             msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
@@ -86,8 +76,7 @@ class State:
 
     def entry(self, stem: str) -> dict | None:
         with self.lock:
-            e = self.data["runs"].get(stem)
-            return dict(e) if e else None
+            return dict(e) if (e := self.data["runs"].get(stem)) else None
 
     def run_id(self, stem: str) -> str | None:
         return (self.entry(stem) or {}).get("run_id")

@@ -2,16 +2,12 @@
 
 from __future__ import annotations
 
-import argparse
-import json
+import json, sys
 from pathlib import Path
-import sys
 
 sys.path[:0] = [p for p in (str(Path(__file__).resolve().parent),) if p not in sys.path]
 
-import common  # noqa: E402
-import datasets  # noqa: E402
-import run_ultralytics  # noqa: E402
+import common, datasets, run_ultralytics  # noqa: E402
 
 
 def lay_out(coco: Path, dest: Path, limit: int | None) -> tuple[dict, Path]:
@@ -30,10 +26,7 @@ def lay_out(coco: Path, dest: Path, limit: int | None) -> tuple[dict, Path]:
         common.link_or_copy(coco / "val2017" / im["file_name"], dest / "images" / "val2017" / im["file_name"])
         w, h, rows = im["width"], im["height"], []
         for a in by_img.get(im["id"], []):
-            if a.get("iscrowd"):
-                continue
-            x, y, bw, bh = a["bbox"]
-            if box := datasets.clip_box((x + bw / 2) / w, (y + bh / 2) / h, bw / w, bh / h):
+            if not a.get("iscrowd") and (box := datasets.clip_box((a["bbox"][0] + a["bbox"][2] / 2) / w, (a["bbox"][1] + a["bbox"][3] / 2) / h, a["bbox"][2] / w, a["bbox"][3] / h)):
                 rows.append((cls_of[a["category_id"]], *box))
         (dest / "labels" / "val2017" / (Path(im["file_name"]).stem + ".txt")).write_text(datasets.format_label(rows), newline="\n")
     (dest / "data.yaml").write_text("train: images/val2017\nval: images/val2017\n" + datasets.data_yaml([c["name"] for c in cats], []), newline="\n")
@@ -43,17 +36,12 @@ def lay_out(coco: Path, dest: Path, limit: int | None) -> tuple[dict, Path]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Cross-check the common scorer on COCO val2017")
-    ap.add_argument("--coco", required=True, type=Path, help="COCO root: annotations/instances_val2017.json, val2017/")
-    ap.add_argument("--work-dir", required=True, type=Path)
-    ap.add_argument("--limit", type=int, default=None, help="only the first N images by id (default: all 5,000)")
-    ap.add_argument("--weights", required=True, help="yolo26n.pt")
-    ap.add_argument("--folo", default="folo")
-    ap.add_argument("--folo-weights", default="folo-n-coco-v2")
-    ap.add_argument("--device", default="0", help="Ultralytics device")
-    ap.add_argument("--folo-device", default="auto")
-    ap.add_argument("--out", type=Path, default=None)
-    args = ap.parse_args(argv)
+    args = common.cli((
+        ("--coco", {"required": True, "type": Path, "help": "COCO root: annotations/instances_val2017.json, val2017/"}),
+        ("--work-dir", {"required": True, "type": Path}), ("--limit", {"type": int, "default": None, "help": "only the first N images by id (default: all 5,000)"}),
+        ("--weights", {"required": True, "help": "yolo26n.pt"}), ("--folo", {"default": "folo"}), ("--folo-weights", {"default": "folo-n-coco-v2"}),
+        ("--device", {"default": "0", "help": "Ultralytics device"}), ("--folo-device", {"default": "auto"}), ("--out", {"type": Path, "default": None}),
+    ), "Cross-check the common scorer on COCO val2017", argv)
     work = args.work_dir
     data = work / (f"coco-val-{args.limit}" if args.limit else "coco-val")
     gt, _ = lay_out(args.coco, data, args.limit)

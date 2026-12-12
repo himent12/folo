@@ -1,27 +1,17 @@
 """Write a fixed, seeded train-dev subset of COCO train2017 (<out>/<name>.txt and instances_<name>.json)."""
 
-import argparse
-import json
-from pathlib import Path
 import sys
-
+from pathlib import Path
 import numpy as np
 
 sys.path[:0] = [p for p in (str(Path(__file__).resolve().parents[1]),) if p not in sys.path]
-
-from _common import write_coco_subset  # noqa: E402
+from _common import cli, read_json, write_coco_subset  # noqa: E402
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("coco")
-    ap.add_argument("out")
-    ap.add_argument("--n", type=int, default=5000)
-    ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--name", default="traindev")
-    ap.add_argument("--exclude", help="a list file whose images must not be picked (for a second list)")
-    a = ap.parse_args()
-    gt = json.loads(Path(a.coco, "annotations", "instances_train2017.json").read_text(encoding="utf-8"))
+    a = cli(("coco", "out", ("--n", {"type": int, "default": 5000}), ("--seed", {"type": int, "default": 0}),
+             ("--name", {"default": "traindev"}), ("--exclude", {"help": "a list file whose images must not be picked (for a second list)"})))
+    gt = read_json(Path(a.coco, "annotations", "instances_train2017.json"))
     images = sorted(gt["images"], key=lambda im: im["id"])
     if a.exclude:
         skip = {l.strip() for l in Path(a.exclude).read_text(encoding="utf-8").splitlines() if l.strip()}

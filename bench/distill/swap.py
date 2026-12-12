@@ -1,14 +1,12 @@
 """Box/score swap between folo-s (teacher) and folo-n v3 (student) on val2017 dumps."""
 
+import sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-import sys
-
 import numpy as np
 
 sys.path[:0] = [str(p) for p in (Path(__file__).resolve().parents[1], Path(__file__).resolve().parents[1] / "fusion") if str(p) not in sys.path]
-
 from _common import chunks, fmt_ap_line  # noqa: E402
 import coco  # noqa: E402
 from dump import Dump  # noqa: E402
@@ -21,11 +19,8 @@ _s = _t = None
 
 
 def clone(im):
-    return SimpleNamespace(
-        **{k: getattr(im, k) for k in ("ratio", "pad", "orig", "level", "pair_anchor", "pair_class", "pair_score", "logits", "file")},
-        box_net=im.box_net.copy(),
-        box_orig=im.box_orig.copy(),
-    )
+    return SimpleNamespace(**{k: getattr(im, k) for k in ("ratio", "pad", "orig", "level", "pair_anchor", "pair_class", "pair_score", "logits", "file")},
+                           box_net=im.box_net.copy(), box_orig=im.box_orig.copy())
 
 
 def _init():
@@ -39,8 +34,7 @@ def _work(r):
         a, b = _s.image(i), _t.image(i)
         assert a.file == b.file
         common, ia, ib = np.intersect1d(a.anchor, b.anchor, return_indices=True)
-        out["s"].append(postprocess(a, CFG))
-        out["t"].append(postprocess(b, CFG))
+        out["s"].append(postprocess(a, CFG)); out["t"].append(postprocess(b, CFG))
         for key, src, dst_i, net_v, orig_v in (
             ("sT", a, ia, b.box_net[ib], b.box_orig[ib]),
             ("sH", a, ia, 0.5 * (a.box_net[ia] + b.box_net[ib]), 0.5 * (a.box_orig[ia] + b.box_orig[ib])),
@@ -58,19 +52,16 @@ def _work(r):
 
 def main():
     d = Dump(S)
-    files = [m["file"] for m in d.images]
-    res, cov = {k: [] for k in KEYS}, np.zeros(6)
+    files, res, cov = [m["file"] for m in d.images], {k: [] for k in KEYS}, np.zeros(6)
     with ProcessPoolExecutor(10, initializer=_init) as ex:
         for part, c in ex.map(_work, chunks(len(d), 125)):
             cov += c
             for k in KEYS:
                 res[k].extend(part[k])
-    print(f"coverage: student pair-score mass at shared anchors {cov[1] / cov[0]:.3f}, teacher {cov[3] / cov[2]:.3f}, "
-          f"student anchors shared {cov[5] / cov[4]:.3f}")
+    print(f"coverage: student pair-score mass at shared anchors {cov[1] / cov[0]:.3f}, teacher {cov[3] / cov[2]:.3f}, student anchors shared {cov[5] / cov[4]:.3f}")
     truth = coco.Truth(GT)
     for k in KEYS:
-        ev = coco.evaluate(truth, coco.detections_array(truth, files, res[k]))
-        print(fmt_ap_line(k, ev.stats, width=3), flush=True)
+        print(fmt_ap_line(k, coco.eval_results(truth, files, res[k]).stats, width=3), flush=True)
 
 
 if __name__ == "__main__":

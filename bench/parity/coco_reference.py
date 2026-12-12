@@ -1,18 +1,12 @@
 """Generate seeded pycocotools + Ultralytics reference fixtures for FOLO's COCO parity tests."""
 
-import contextlib
-import io
-import json
-import os
+import json, os, sys
 from pathlib import Path
-import sys
-
 import numpy as np
-from pycocotools.coco import COCO
 
 sys.path[:0] = [str(p) for p in (Path(__file__).resolve().parent, Path(__file__).resolve().parents[1]) if str(p) not in sys.path]
 
-from _common import run_cocoeval_quiet  # noqa: E402
+from _common import load_coco_quiet, run_cocoeval_quiet  # noqa: E402
 from ultralytics_port import ULTRALYTICS_VERSION, run_ultralytics  # noqa: E402
 
 OUT_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "crates", "folo-vision", "tests", "fixtures", "coco")
@@ -24,11 +18,9 @@ NEEDS_COCO_COMPATIBLE = {"outside_area_range"}
 class Gen:
     """Seeded RNG helpers snapping coordinates to power-of-two multiples of `q`."""
 
-    def __init__(self, seed, q=0.25):
-        self.rng, self.q = np.random.default_rng(seed), q
-
-    def snap(self, v):
-        return float(np.round(v / self.q) * self.q)
+    def __init__(self, seed, q=0.25): self.rng, self.q = np.random.default_rng(seed), q
+    def snap(self, v): return float(np.round(v / self.q) * self.q)
+    def score(self, lo=0.001, hi=1.0): return round(float(self.rng.uniform(lo, hi)), 3)
 
     def box(self, size, lo, hi):
         w, h = np.exp(self.rng.uniform(np.log(lo), np.log(hi), 2))
@@ -43,9 +35,6 @@ class Gen:
         w, h = b[2] - b[0], b[3] - b[1]
         d = self.rng.uniform(-frac, frac, 4) * np.array([w, h, w, h])
         return self.fix([b[0] + d[0], b[1] + d[1], b[2] + d[2], b[3] + d[3]])
-
-    def score(self, lo=0.001, hi=1.0):
-        return round(float(self.rng.uniform(lo, hi)), 3)
 
 
 def detector(g, truths, nc, *, size=640, p_detect=0.85, jitter=0.15, p_dup=0.1, p_wrong=0.05, n_fp=(0, 6),
@@ -67,20 +56,13 @@ def random_truths(g, nc, n, *, size=640, lo=8, hi=300, classes=None):
     return [g.box(size, lo, hi) + [int(g.rng.choice(classes))] for _ in range(n)]
 
 
-def _img(truths, preds):
-    return {"truths": truths, "preds": preds}
-
-
-def _gen(seed, n, fn, q=0.25):
-    g = Gen(seed, q)
-    return [fn(g, i) for i in range(n)]
+def _img(truths, preds): return {"truths": truths, "preds": preds}
+def _gen(seed, n, fn, q=0.25): g = Gen(seed, q); return [fn(g, i) for i in range(n)]
 
 
 def generic(seed, nc, n_images, *, gts=(0, 8), q=0.25, size=640, lo=8, hi=300, **det):
-    def one(g, _):
-        t = random_truths(g, nc, int(g.rng.integers(gts[0], gts[1] + 1)), size=size, lo=lo, hi=hi)
-        return _img(t, detector(g, t, nc, size=size, lo=lo, hi=hi, **det))
-    return _gen(seed, n_images, one, q)
+    return _gen(seed, n_images, lambda g, _: _img(t := random_truths(g, nc, int(g.rng.integers(gts[0], gts[1] + 1)), size=size, lo=lo, hi=hi),
+                                                  detector(g, t, nc, size=size, lo=lo, hi=hi, **det)), q)
 
 
 def sc_exact_duplicates(seed):
@@ -108,8 +90,7 @@ def sc_score_ties(seed, levels):
 def sc_over_max_dets(seed):
     def one(g, _):
         truths = random_truths(g, 2, 25, lo=10, hi=120)
-        preds = [g.jitter(t[:4], 0.1) + [g.score(0.05, 1.0), t[4]] for t in truths]
-        preds += [g.box(640, 5, 80) + [g.score(0.05, 1.0), 0] for _ in range(int(g.rng.integers(130, 181)))]
+        preds = [g.jitter(t[:4], 0.1) + [g.score(0.05, 1.0), t[4]] for t in truths] + [g.box(640, 5, 80) + [g.score(0.05, 1.0), 0] for _ in range(int(g.rng.integers(130, 181)))]
         g.rng.shuffle(preds)
         return _img(truths, preds)
     return _gen(seed, 4, one)
@@ -138,11 +119,8 @@ def sc_iou_boundaries(seed):
 def sc_crowded(seed):
     def one(g, _):
         cx, cy = g.rng.uniform(100, 500, 2)
-        truths = []
-        for _ in range(int(g.rng.integers(3, 9))):
-            w, h = g.rng.uniform(30, 80, 2)
-            dx, dy = g.rng.uniform(-25, 25, 2)
-            truths.append(g.fix([cx + dx - w / 2, cy + dy - h / 2, cx + dx + w / 2, cy + dy + h / 2]) + [0])
+        truths = [g.fix([cx + dx - w / 2, cy + dy - h / 2, cx + dx + w / 2, cy + dy + h / 2]) + [0]
+                  for _ in range(int(g.rng.integers(3, 9))) for w, h in (g.rng.uniform(30, 80, 2),) for dx, dy in (g.rng.uniform(-25, 25, 2),)]
         return _img(truths, detector(g, truths, 1, jitter=0.25, p_dup=0.3, n_fp=(0, 3)))
     return _gen(seed, 25, one)
 
@@ -153,10 +131,8 @@ def sc_degenerate(seed):
         if g.rng.random() < 0.4:
             b = g.box(640, 8, 100)
             truths.append([b[0], b[1], b[0], b[3], int(g.rng.integers(2))])
-        preds = detector(g, truths, 2)
-        for _ in range(int(g.rng.integers(0, 3))):
-            b = g.box(640, 8, 100)
-            preds.append([b[0], b[1], b[2], b[1], g.score(), int(g.rng.integers(2))])
+        preds = detector(g, truths, 2) + [[b[0], b[1], b[2], b[1], g.score(), int(g.rng.integers(2))]
+                                          for _ in range(int(g.rng.integers(0, 3))) for b in (g.box(640, 8, 100),)]
         return _img(truths, preds)
     return _gen(seed, 25, one)
 
@@ -172,10 +148,8 @@ def sc_outside_area_range(seed):
             preds.append(([b[2], b[1], b[0], b[3]] if g.rng.random() < 0.5 else [b[2], b[3], b[0], b[1]]) + [g.score(), int(g.rng.integers(2))])
         return _img(truths, preds)
     reg, ign, big = [0, 0, 99990, 100000], [0, 0, 100000, 100001], [0, 0, 100000, 100000]
-    return _gen(seed, 20, one, q=1.0) + [
-        _img([reg + [0], ign + [0]], [big + [0.7, 0], big + [0.6, 0]]),
-        _img([ign + [1], reg + [1]], [big + [0.95, 1], big + [0.3, 1], big + [0.2, 1]]),
-    ]
+    return _gen(seed, 20, one, q=1.0) + [_img([reg + [0], ign + [0]], [big + [0.7, 0], big + [0.6, 0]]),
+                                         _img([ign + [1], reg + [1]], [big + [0.95, 1], big + [0.3, 1], big + [0.2, 1]])]
 
 
 SCENARIOS = [
@@ -229,19 +203,18 @@ def sc_crowd_regions(seed):
             for _ in range(int(g.rng.integers(1, 6))):
                 w, h = g.rng.uniform(10, 80, 2)
                 x, y = g.rng.uniform(crowd[0], max(crowd[2] - w, crowd[0])), g.rng.uniform(crowd[1], max(crowd[3] - h, crowd[1]))
-                cls = c if g.rng.random() < 0.8 else int(g.rng.integers(3))
-                preds.append(g.fix([x, y, x + w, y + h]) + [g.score(), cls])
+                preds.append(g.fix([x, y, x + w, y + h]) + [g.score(), c if g.rng.random() < 0.8 else int(g.rng.integers(3))])
         g.rng.shuffle(truths)
         return _img(truths, preds)
     return _gen(seed, 40, one)
 
 
 def sc_bucket_edges(seed):
-    def one(g, _):
-        truths = [t + [0, 1024.0 if (r := g.rng.random()) < 0.15 else 9216.0 if r < 0.3 else seg_area(g, t, 0.3, 1.2)]
-                  for t in random_truths(g, 4, int(g.rng.integers(1, 9)), lo=4, hi=300)]
-        return _img(truths, detector(g, truths, 4, lo=4, hi=300, n_fp=(0, 8)))
-    return _gen(seed, 50, one)
+    return _gen(seed, 50, lambda g, _: _img(
+        truths := [t + [0, 1024.0 if (r := g.rng.random()) < 0.15 else 9216.0 if r < 0.3 else seg_area(g, t, 0.3, 1.2)]
+                   for t in random_truths(g, 4, int(g.rng.integers(1, 9)), lo=4, hi=300)],
+        detector(g, truths, 4, lo=4, hi=300, n_fp=(0, 8)),
+    ))
 
 
 def sc_crowd_only_class(seed):
@@ -264,52 +237,39 @@ SCENARIOS_FULL = [
 
 
 def run_cocoeval(images, nc):
-    gt = {
-        "images": [{"id": i + 1, "width": 1, "height": 1} for i in range(len(images))],
-        "categories": [{"id": k + 1, "name": str(k)} for k in range(nc)],
-        "annotations": [],
-    }
+    gt = {"images": [{"id": i + 1, "width": 1, "height": 1} for i in range(len(images))],
+          "categories": [{"id": k + 1, "name": str(k)} for k in range(nc)], "annotations": []}
     dets = []
     for i, im in enumerate(images):
         for t in im["truths"]:
             w, h = t[2] - t[0], t[3] - t[1]
             crowd, area = (t[5], t[6]) if len(t) > 5 else (0, w * h)
-            gt["annotations"].append({
-                "id": len(gt["annotations"]) + 1, "image_id": i + 1, "category_id": t[4] + 1,
-                "bbox": [t[0], t[1], w, h], "area": area, "iscrowd": crowd,
-            })
-        for p in im["preds"]:
-            dets.append({"image_id": i + 1, "category_id": p[5] + 1, "bbox": [p[0], p[1], p[2] - p[0], p[3] - p[1]], "score": p[4]})
+            gt["annotations"].append({"id": len(gt["annotations"]) + 1, "image_id": i + 1, "category_id": t[4] + 1,
+                                      "bbox": [t[0], t[1], w, h], "area": area, "iscrowd": crowd})
+        dets += [{"image_id": i + 1, "category_id": p[5] + 1, "bbox": [p[0], p[1], p[2] - p[0], p[3] - p[1]], "score": p[4]} for p in im["preds"]]
     assert dets, "loadRes needs at least one detection"
-    with contextlib.redirect_stdout(io.StringIO()):
-        coco_gt = COCO()
-        coco_gt.dataset = gt
-        coco_gt.createIndex()
-    ev = run_cocoeval_quiet(coco_gt, dets)
+    ev = run_cocoeval_quiet(load_coco_quiet(gt), dets)
     prec = ev.eval["precision"][:, :, :, 0, 2]
-    mean_valid = lambda a: float(np.mean(a[a > -1])) if (a > -1).any() else -1.0
-    per_class = [
-        {"class": k, "ap": [mean_valid(prec[t, :, k]) for t in range(prec.shape[0])],
-         "ap50_95": mean_valid(prec[:, :, k]), "ap50": mean_valid(prec[0, :, k])}
-        for k in range(nc) if (prec[:, :, k] > -1).any()
-    ]
-    return {
-        "stats": [float(s) for s in ev.stats], "map50_95": mean_valid(prec), "map50": mean_valid(prec[0]),
-        "map_per_iou": [mean_valid(prec[t]) for t in range(prec.shape[0])], "per_class": per_class,
-    }
+    mv = lambda a: float(np.mean(a[a > -1])) if (a > -1).any() else -1.0
+    per_class = [{"class": k, "ap": [mv(prec[t, :, k]) for t in range(prec.shape[0])], "ap50_95": mv(prec[:, :, k]), "ap50": mv(prec[0, :, k])}
+                 for k in range(nc) if (prec[:, :, k] > -1).any()]
+    return {"stats": [float(s) for s in ev.stats], "map50_95": mv(prec), "map50": mv(prec[0]),
+            "map_per_iou": [mv(prec[t]) for t in range(prec.shape[0])], "per_class": per_class}
 
 
-def num(v):
-    return str(int(v)) if float(v).is_integer() else repr(float(v))
+def num(v): return str(int(v)) if float(v).is_integer() else repr(float(v))
 
 
 def write_fixture(path, fx):
     images = fx.pop("images")
-    head = json.dumps(fx, indent=1)
     fmt_list = lambda seq: ",".join("[" + ",".join(num(v) for v in b) + "]" for b in seq)
     lines = ['{"truths":[' + fmt_list(im["truths"]) + '],"preds":[' + fmt_list(im["preds"]) + "]}" for im in images]
     with open(path, "w", newline="\n") as f:
-        f.write(head[:-2] + ',\n "images": [\n  ' + ",\n  ".join(lines) + "\n ]\n}\n")
+        f.write(json.dumps(fx, indent=1)[:-2] + ',\n "images": [\n  ' + ",\n  ".join(lines) + "\n ]\n}\n")
+
+
+def _num_classes(images):
+    return 1 + max([b[4] for im in images for b in im["truths"]] + [b[5] for im in images for b in im["preds"]])
 
 
 def main():
@@ -317,21 +277,18 @@ def main():
     rows, total = [], 0
     for name, desc, make in SCENARIOS:
         images = make()
-        nc = 1 + max([b[4] for im in images for b in im["truths"]] + [b[5] for im in images for b in im["preds"]])
+        nc = _num_classes(images)
         coco, ul, ul_legacy = run_cocoeval(images, nc), run_ultralytics(images), run_ultralytics(images, legacy=True)
-        fx = {
-            "name": name, "description": desc, "num_classes": nc, "coco_compatible_only": name in NEEDS_COCO_COMPATIBLE,
-            "coco": {"stat_names": STAT_NAMES, **coco},
-            "ultralytics": ul and {"version": ULTRALYTICS_VERSION, **ul}, "ultralytics_legacy": ul_legacy, "images": images,
-        }
         path = os.path.join(OUT_DIR, name + ".json")
-        write_fixture(path, fx)
-        size = os.path.getsize(path)
-        total += size
+        write_fixture(path, {
+            "name": name, "description": desc, "num_classes": nc, "coco_compatible_only": name in NEEDS_COCO_COMPATIBLE,
+            "coco": {"stat_names": STAT_NAMES, **coco}, "ultralytics": ul and {"version": ULTRALYTICS_VERSION, **ul},
+            "ultralytics_legacy": ul_legacy, "images": images,
+        })
+        size = os.path.getsize(path); total += size
         rows.append((name, len(images), nc, sum(len(im["truths"]) for im in images), sum(len(im["preds"]) for im in images),
                      coco["map50_95"], coco["map50"], *(u[k] if u else None for u in (ul, ul_legacy) for k in ("map50_95", "map50")), size))
-    print(f"{'scenario':22} {'imgs':>4} {'nc':>3} {'gts':>5} {'preds':>5} {'AP':>8} {'AP50':>8} {'UL AP':>8} "
-          f"{'UL AP50':>8} {'old AP':>8} {'old AP50':>8} {'bytes':>7}")
+    print(f"{'scenario':22} {'imgs':>4} {'nc':>3} {'gts':>5} {'preds':>5} {'AP':>8} {'AP50':>8} {'UL AP':>8} {'UL AP50':>8} {'old AP':>8} {'old AP50':>8} {'bytes':>7}")
     fmt = lambda v: f"{v:8.4f}" if v is not None else "       -"
     for r in rows:
         print(f"{r[0]:22} {r[1]:4} {r[2]:3} {r[3]:5} {r[4]:5} " + " ".join(fmt(v) for v in r[5:11]) + f" {r[11]:7}")
@@ -340,7 +297,7 @@ def main():
     os.makedirs(OUT_DIR_FULL, exist_ok=True)
     for name, desc, make in SCENARIOS_FULL:
         images = make()
-        nc = 1 + max([b[4] for im in images for b in im["truths"]] + [b[5] for im in images for b in im["preds"]])
+        nc = _num_classes(images)
         coco = run_cocoeval(images, nc)
         write_fixture(os.path.join(OUT_DIR_FULL, name + ".json"),
                       {"name": name, "description": desc, "num_classes": nc, "coco": {"stat_names": STAT_NAMES, **coco}, "images": images})

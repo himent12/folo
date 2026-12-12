@@ -1,15 +1,11 @@
 """Reader for pre-NMS candidate dumps written by `cargo run -p folo-vision --example candidate_dump`."""
 
-import json
-import os
+import os, sys
 from pathlib import Path
-import sys
-
 import numpy as np
 
 sys.path[:0] = [p for p in (str(Path(__file__).resolve().parents[1]),) if p not in sys.path]
-
-from _common import read_jsonl  # noqa: E402
+from _common import read_json, read_jsonl  # noqa: E402
 
 
 class Image:
@@ -19,20 +15,17 @@ class Image:
 
 class Dump:
     def __init__(self, path):
-        self.path = path
-        self.header = json.loads(Path(path, "dump.json").read_text(encoding="utf-8"))
+        self.path, self.header = path, read_json(Path(path, "dump.json"))
         h = self.header
         self.reg_max, self.num_classes, self.words = h["reg_max"], h["num_classes"], h["anchor_words"]
         self.images = read_jsonl(os.path.join(path, "images.jsonl"))
         self.anchors = np.memmap(os.path.join(path, "anchors.bin"), dtype="<u4", mode="r").reshape(-1, self.words)
         self.pairs = np.memmap(os.path.join(path, "pairs.bin"), dtype="<u4", mode="r").reshape(-1, 3)
         lv = h["levels"]
-        self.level_start = np.array([l["start"] for l in lv], dtype=np.int64)
-        self.level_width = np.array([l["width"] for l in lv], dtype=np.int64)
+        self.level_start, self.level_width = np.array([l["start"] for l in lv], dtype=np.int64), np.array([l["width"] for l in lv], dtype=np.int64)
         self.level_stride = np.array([l["stride"] for l in lv], dtype=np.float32)
 
-    def __len__(self):
-        return len(self.images)
+    def __len__(self): return len(self.images)
 
     def image(self, i):
         m = self.images[i]
@@ -45,8 +38,7 @@ class Dump:
         im.level = np.searchsorted(self.level_start, im.anchor, side="right") - 1
         im.stride = self.level_stride[im.level]
         local, w = im.anchor - self.level_start[im.level], self.level_width[im.level]
-        im.point = np.stack([(local % w).astype(np.float32) + np.float32(0.5),
-                             (local // w).astype(np.float32) + np.float32(0.5)], axis=1)
+        im.point = np.stack([(local % w).astype(np.float32) + np.float32(0.5), (local // w).astype(np.float32) + np.float32(0.5)], axis=1)
         im.box_net, im.box_orig = rec[:, 4:8].view(np.float32), rec[:, 8:12].view(np.float32)
         im.logits = rec[:, 12:].view(np.float32).reshape(-1, 4, self.reg_max)
         im.pair_anchor, im.pair_class, im.pair_score = pr[:, 0].astype(np.int64), pr[:, 1].astype(np.int64), pr[:, 2].view(np.float32)
@@ -58,6 +50,5 @@ def unmap(box, ratio, pad, orig):
     box = box.astype(np.float32)
     out = np.empty_like(box)
     for k in range(4):
-        ax = k % 2
-        out[:, k] = np.clip((box[:, k] - pad[ax]) / ratio[ax], np.float32(0), orig[ax])
+        out[:, k] = np.clip((box[:, k] - pad[k % 2]) / ratio[k % 2], np.float32(0), orig[k % 2])
     return out

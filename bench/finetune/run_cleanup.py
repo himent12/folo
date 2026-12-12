@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import time
 from concurrent.futures import wait
 from pathlib import Path
-import time
 
 from folo_api import ApiError
 import run_state
@@ -18,8 +18,7 @@ def ended(run: dict) -> bool:
 
 
 def cost_of(run: dict) -> float | None:
-    c = (run.get("cloud") or {}).get("cost_usd")
-    return None if c is None else float(c)
+    return None if (c := (run.get("cloud") or {}).get("cost_usd")) is None else float(c)
 
 
 class Ownership:
@@ -47,13 +46,15 @@ class Ownership:
             with self.lock:
                 self.restop.add(run["id"])
 
+    def _owned(self, runs: list[dict]) -> list[dict]:
+        return [r for r in runs if run_state.owned(r.get("name"), self.state.owner)]
+
     def reconcile(self) -> list[str]:
         try:
-            runs = self.api.get("/api/runs")["runs"]
+            owned = self._owned(self.api.get("/api/runs")["runs"])
         except Exception as e:
             self.log(f"reconcile: could not list the server's runs: {e}")
             return []
-        owned = [r for r in runs if run_state.owned(r.get("name"), self.state.owner)]
         with self.lock:
             tracked, inflight, known = dict(self.tracked), set(self.inflight), dict(self.discarded)
             for r in owned:
@@ -80,8 +81,7 @@ class Ownership:
                 keep = persisted if any(r["id"] == persisted for r in rs) else rs[-1]["id"]
             for r in rs:
                 if r["id"] != keep:
-                    self.discard(r, self.state.stem_of(name))
-                    found.append(r["id"])
+                    self.discard(r, self.state.stem_of(name)); found.append(r["id"])
         return found
 
     def charge_ended_repeats(self, owned: list[dict], tracked: dict, inflight: set) -> None:
@@ -120,7 +120,7 @@ class Ownership:
                     elif e["name"] not in unresolved:
                         problems.append(f"creation intent {e['name']} ({stem}) unconfirmed: whether the server created it is not known; look for that name in the server's runs")
             else:
-                owned = [r for r in listing if run_state.owned(r.get("name"), self.state.owner)]
+                owned = self._owned(listing)
                 with self.lock:
                     tracked = dict(self.tracked)
                 self.charge_ended_repeats(owned, tracked, set(unresolved))
@@ -145,8 +145,8 @@ class Ownership:
                 if not pending or time.time() >= deadline:
                     break
                 time.sleep(poll_s)
-            for rid in sorted(pending):
-                problems.append(f"run {rid} ({runs[rid]}): {'its stop request got no answer' if rid in unsent else f'not seen ended within {wait_s:.0f} s'}")
+            problems += [f"run {rid} ({runs[rid]}): {'its stop request got no answer' if rid in unsent else f'not seen ended within {wait_s:.0f} s'}"
+                         for rid in sorted(pending)]
         finally:
             problems += self.reap(set(runs))
         return problems
@@ -183,8 +183,7 @@ class Ownership:
             try:
                 got = self.api.call("DELETE", f"/api/cloud/instances/{inst['id']}")
             except Exception as e:
-                problems.append(f"{what}: terminate failed: {e}")
-                continue
+                problems.append(f"{what}: terminate failed: {e}"); continue
             if (got or {}).get("status") != "terminated":
                 problems.append(f"{what}: {(got or {}).get('status')}, not confirmed terminated")
         return problems

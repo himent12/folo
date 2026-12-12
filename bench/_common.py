@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-import contextlib
-import io
-import json
-import os
+import argparse, contextlib, io, json, os, shutil, statistics, sys
 from pathlib import Path
-import shutil
-import statistics
-import sys
 
 STAT_NAMES = ["AP", "AP50", "AP75", "AP_S", "AP_M", "AP_L", "AR1", "AR10", "AR100", "AR_S", "AR_M", "AR_L"]
+
+
+def cli(spec, desc: str | None = None, argv: list[str] | None = None, *, raw: bool = False):
+    kw = {"formatter_class": argparse.RawDescriptionHelpFormatter} if raw else {}
+    ap = argparse.ArgumentParser(description=desc, **kw)
+    for item in spec:
+        flags, opt = (item, {}) if isinstance(item, str) else item
+        ap.add_argument(*(flags if isinstance(flags, tuple) else (flags,)), **opt)
+    return ap.parse_args(argv)
 
 
 def isolate_ultralytics(work_dir: Path) -> None:
@@ -24,13 +27,12 @@ def isolate_ultralytics(work_dir: Path) -> None:
     for k, v in {
         "weights_dir": str(work_dir / "weights"), "runs_dir": str(work_dir / "runs"),
         "datasets_dir": str(work_dir / "datasets"),
-        **{k: False for k in ("sync", "clearml", "comet", "dvc", "mlflow", "raytune", "tensorboard", "wandb")},
+        **dict.fromkeys(("sync", "clearml", "comet", "dvc", "mlflow", "raytune", "tensorboard", "wandb"), False),
     }.items():
         dict.__setitem__(SETTINGS, k, v)
     uu.WEIGHTS_DIR, uu.RUNS_DIR = work_dir / "weights", work_dir / "runs"
     try:
         from ultralytics.utils.events import events
-
         events.enabled = False
     except Exception:
         pass
@@ -53,8 +55,12 @@ def replace_between_markers(doc_path: Path | str, begin: str, end: str, body: st
     p.write_text(s[: a + len(begin)] + "\n" + body + s[b:], encoding="utf-8", newline="\n")
 
 
+def read_json(path: str | Path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
 def load_json_arg(arg: str):
-    return json.loads(Path(arg).read_text(encoding="utf-8")) if os.path.exists(arg) else json.loads(arg)
+    return read_json(arg) if os.path.exists(arg) else json.loads(arg)
 
 
 def write_json(path: str | Path, obj, *, indent: int | None = None, separators=None, trailing_nl: bool = False) -> None:
@@ -93,7 +99,7 @@ def fmt_ap_line(label: str, s, width: int = 0, suffix: str = "") -> str:
 
 
 def load_coco_truths(gt_path: str | Path, *, include_crowd: bool = False, include_area: bool = False):
-    g = json.loads(Path(gt_path).read_text(encoding="utf-8"))
+    g = read_json(gt_path)
     cls_of = {c["id"]: i for i, c in enumerate(sorted(g["categories"], key=lambda c: c["id"]))}
     id_of = {im["file_name"]: im["id"] for im in g["images"]}
     by: dict[int, list] = {}
@@ -123,14 +129,24 @@ def write_coco_subset(gt: dict, chosen: list[dict], out_dir: str | Path, name: s
     return sub
 
 
+def load_coco_quiet(src):
+    from pycocotools.coco import COCO
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        if isinstance(src, dict):
+            coco = COCO()
+            coco.dataset = src
+            coco.createIndex()
+            return coco
+        return COCO(str(src))
+
+
 def run_cocoeval_quiet(coco_gt, dets, *, quiet: bool = True):
     from pycocotools.cocoeval import COCOeval
 
     with contextlib.redirect_stdout(io.StringIO()) if quiet else contextlib.nullcontext():
         ev = COCOeval(coco_gt, coco_gt.loadRes(dets), "bbox")
-        ev.evaluate()
-        ev.accumulate()
-        ev.summarize()
+        ev.evaluate(); ev.accumulate(); ev.summarize()
     return ev
 
 
