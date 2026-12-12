@@ -418,7 +418,7 @@ impl FoloApp {
                 ),
             }
         }
-        let cols = if self.content_width(window) < 760. { 2 } else { 3 };
+        let cols = if self.content_width(window) < 1080. { 2 } else { 3 };
         let per = f.1.len().div_ceil(cols);
         let mut columns = Vec::new();
         let mut it = f.1.into_iter().peekable();

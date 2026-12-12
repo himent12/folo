@@ -240,6 +240,16 @@ impl FoloApp {
         let grid = col(2.)
             .id("cm-grid")
             .track_focus(&fh)
+            .when(window.accessibility_requested(), |d| {
+                let value = sel.map_or_else(|| "Use the arrow keys to inspect a cell".into(), |(r,c)| {
+                    let v = ev.confusion[r][c];
+                    cell_description(r, c, n - 1, v, share(r, v)).into()
+                });
+                d.accessible("Confusion matrix", folo_ui::AccessibleRole::Chart {
+                    value,
+                    help: "Rows are actual classes, columns are predictions. Use arrows to move, Home and End within a row, Escape to clear.",
+                })
+            })
             .relative()
             .when(ring, |d| d.child(crate::app::focus_ring(&t, radius::MD)))
             .on_action(cx.listener(|this, _: &crate::app::Dismiss, _, cx| {
@@ -405,6 +415,21 @@ impl FoloApp {
     }
 }
 
+// Publish class positions without exposing user-supplied class names.
+fn cell_description(r: usize, c: usize, classes: usize, count: u32, share: f32) -> String {
+    let pct = if count == 0 { "0".into() } else { share_pct(share) };
+    match (r == classes, c == classes) {
+        (true, true) => "No object and no prediction. No value.".into(),
+        (true, false) => {
+            format!("No actual object, predicted class {}. {count}, {pct}% of false positives.", c + 1)
+        }
+        (false, true) => format!("Actual class {}, missed. {count}, {pct}% of this class.", r + 1),
+        (false, false) => {
+            format!("Actual class {}, predicted class {}. {count}, {pct}% of this class.", r + 1, c + 1)
+        }
+    }
+}
+
 fn short_name(name: &str) -> String {
     let short: String = name.chars().take(3).collect();
     if short.chars().count() < name.chars().count() { format!("{short}.") } else { short }
@@ -429,6 +454,20 @@ mod tests {
     use crate::app::test_helpers::{AppHarness, quads_in, sprites_in};
     use crate::store::Load;
     use crate::theme::{Mode, Theme};
+
+    #[test]
+    fn public_cell_description_includes_row_column_count_and_share() {
+        assert_eq!(
+            cell_description(0, 1, 3, 4, 0.25),
+            "Actual class 1, predicted class 2. 4, 25% of this class."
+        );
+        assert_eq!(cell_description(2, 3, 3, 0, 0.), "Actual class 3, missed. 0, 0% of this class.");
+        assert_eq!(
+            cell_description(3, 1, 3, 1, 0.001),
+            "No actual object, predicted class 2. 1, <1% of false positives."
+        );
+        assert_eq!(cell_description(3, 3, 3, 0, 0.), "No object and no prediction. No value.");
+    }
 
     #[test]
     fn empty_rank_summary_explains_sample_floor_without_saying_few_errors() {

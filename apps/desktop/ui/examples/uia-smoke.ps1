@@ -141,6 +141,24 @@ $check = {
         Wait-DemoState { $pattern.Current.ToggleState -ne $before } "Toggle failed"
         Stop-Folo $process
 
+        $info.Arguments = "--scenario model+matrix-focus --width 1280 --height 900"
+        $process = [System.Diagnostics.Process]::Start($info)
+        $hwnd = Wait-FoloWindow $process
+        if ($hwnd -eq [IntPtr]::Zero) { throw "No model window" }
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+        if ($root.Current.ProcessId -ne $process.Id) { throw "Unexpected model window" }
+        $grid = Find-DemoControl "Confusion matrix"
+        $grid.SetFocus()
+        $cell = Get-DemoValue $grid
+        Wait-DemoState { $grid.Current.HasKeyboardFocus } "No keyboard focus on the matrix"
+        if (-not $cell.Current.IsReadOnly -or $grid.Current.HelpText -notmatch "Rows are actual classes") { throw "Unexpected matrix pattern or help" }
+        # The harness only sends keys to the process window on this private desktop.
+        [FoloDrive]::Key($hwnd, 0x27, 0)
+        Wait-DemoState { $cell.Current.Value -match '^Actual class 1, predicted class 1\. [0-9,]+, [0-9]+%' } "Matrix count or share missing"
+        [FoloDrive]::Key($hwnd, 0x27, 0)
+        Wait-DemoState { $cell.Current.Value -match '^Actual class 1, predicted class 2\.' } "Matrix readout did not follow navigation"
+        Stop-Folo $process
+
         $info.Arguments = "--scenario label-job+review --width 1280 --height 900"
         $process = [System.Diagnostics.Process]::Start($info)
         $hwnd = Wait-FoloWindow $process
@@ -165,7 +183,7 @@ $check = {
         Wait-DemoState { (Find-DemoControl "Annotation 1").Current.ItemStatus -match "^Class $nextClass," } "Reclassification failed"
         try { $selected.Invoke(); throw "Stale annotation action accepted" }
         catch [System.Windows.Automation.ElementNotAvailableException] {}
-        "PASS Windows UI Automation navigation, focus, bounds, private edits, dropdowns, choices, range, chart, annotation editing, stale and disabled actions, toggle"
+        "PASS Windows UI Automation navigation, focus, bounds, private edits, dropdowns, choices, range, chart, matrix navigation, annotation editing, stale and disabled actions, toggle"
     } catch {
         "FAIL $_ at $($_.InvocationInfo.ScriptLineNumber) ($($_.Exception.GetBaseException().GetType().Name))"
         throw
@@ -181,7 +199,7 @@ $tmp = if ($env:FOLO_TEST_TMP) { $env:FOLO_TEST_TMP } else { [IO.Path]::GetTempP
 $log = Join-Path $tmp ("folo-uia-" + [guid]::NewGuid() + ".log")
 try {
     # Isolated desktops can spend two seconds per UIA action waiting for input idle.
-    & .\tools\sandbox-run.ps1 -Command $check.ToString() -TimeoutS 90 -Log $log -Env @{ FOLO_UIA_BINARY = $binary }
+    & .\tools\sandbox-run.ps1 -Command $check.ToString() -TimeoutS 110 -Log $log -Env @{ FOLO_UIA_BINARY = $binary }
 } finally {
     if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log }
 }

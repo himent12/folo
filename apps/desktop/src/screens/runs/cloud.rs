@@ -76,7 +76,11 @@ impl SpotRecoveryStatus {
         let (u, m) = (self.retries.max(1), self.max_retries);
         match self.state {
             S::Recovering => format!("Worker preemption detected; folo serve is automatically replacing the instance and resuming from weights/last.folo (retry budget: {u}/{m})."),
-            S::Recovered => format!("Automatically recovered from {u} spot preemption{} ({u}/{m} retry budget used).", plural_s(u)),
+            S::Recovered => {
+                let wait = self.backoff_s.filter(|s| *s > 0.).map_or(String::new(), |s| format!(" after a {s:.1} s wait"));
+                let reason = self.reason.as_deref().filter(|s| !s.is_empty()).map_or(String::new(), |s| format!(" ({s})"));
+                format!("The replacement worker resumed from weights/last.folo{wait}. {u} of {m} retries used{reason}.")
+            },
             S::RecoveryFailed => format!("Replacement instance failed before training resumed (attempt {u}/{m}). Synced checkpoint weights remain on disk — use Resume to continue manually."),
             S::Exhausted => format!("Automatic checkpoint resume used all {m} retry attempt(s). Synced weights are preserved on disk — use Resume to continue manually."),
             S::NoCheckpoint => "Worker was preempted without a resumable synced checkpoint (weights/last.folo), so automatic resume could not continue.".into(),
@@ -93,7 +97,7 @@ impl SpotRecoveryStatus {
         let (u, m) = (self.retries.max(1), self.max_retries);
         match self.state {
             S::Recovering => Some(("icons/refresh-cw.svg", format!("Auto-resuming {u}/{m}"), Tone::Warning)),
-            S::Recovered => Some(("icons/refresh-cw.svg", format!("Spot recovered ({u}/{m})"), Tone::Info)),
+            S::Recovered => Some(("icons/refresh-cw.svg", "Spot recovered".into(), Tone::Info)),
             S::RecoveryFailed => {
                 Some(("icons/triangle-alert.svg", format!("Spot recovery failed ({u}/{m})"), Tone::Danger))
             }
@@ -136,13 +140,9 @@ impl SpotRecoveryStatus {
                 ),
                 Tone::Warning,
             ),
-            S::Recovered => (
-                "icons/refresh-cw.svg",
-                format!(
-                    "Recovered from spot preemption{cause}: resumed{ep} from weights/last.folo ({u}/{m} automatic retries used{backoff}).{repl}"
-                ),
-                Tone::Info,
-            ),
+            S::Recovered => {
+                ("icons/refresh-cw.svg", format!("Resumed{ep} · {u} of {m} retries used"), Tone::Info)
+            }
             S::RecoveryFailed => (
                 "icons/triangle-alert.svg",
                 format!(
@@ -637,7 +637,13 @@ mod tests {
             (rec.state, rec.fact_value()),
             (SpotRecoveryState::Recovered, "Recovered · 2/3 used".into())
         );
-        assert!(rec.header_badge().is_some_and(|(_, l, t)| l == "Spot recovered (2/3)" && t == Tone::Info));
+        assert!(rec.header_badge().is_some_and(|(_, l, t)| l == "Spot recovered" && t == Tone::Info));
+        assert!(
+            rec.banner().is_some_and(
+                |(_, l, t)| l == "Resumed from epoch 14 · 2 of 3 retries used" && t == Tone::Info
+            )
+        );
+        assert!(rec.fact_tooltip().contains("weights/last.folo after a 10.0 s wait"));
 
         for (t, msg, want) in [
             (

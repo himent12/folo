@@ -129,7 +129,13 @@ impl FoloApp {
                 .child(metric(&t, broken.to_string(), "", step, ty::SM))
                 .when_some(
                     self.store.issues.get(&ds.id).and_then(|l| l.ready()).filter(|c| c.error + c.warning > 0),
-                    |d, c| d.child(severity_detail(&t, c)),
+                    |d, c| {
+                        d.child(
+                            vstack(2.)
+                                .child(sm(t.text_secondary, "All file checks"))
+                                .child(severity_detail(&t, c)),
+                        )
+                    },
                 )
                 .child(copy_cmd(&t, if narrow_strip { "Copy check" } else { "Copy check command" }))
         } else {
@@ -183,7 +189,10 @@ impl FoloApp {
 }
 
 fn broken_tip() -> String {
-    format!("{} Click to copy the terminal command that lists them.", super::health::BROKEN_LABELS_DETAIL)
+    format!(
+        "{} File checks count issues across all images and labels. Click to copy the check command.",
+        super::health::BROKEN_LABELS_DETAIL
+    )
 }
 
 fn check_command(path: &str) -> (String, String) {
@@ -226,7 +235,8 @@ mod tests {
     fn the_broken_labels_tip_counts_labels_as_the_health_finding_does() {
         let tip = super::broken_tip();
         assert!(tip.starts_with(super::super::health::BROKEN_LABELS_DETAIL), "{tip}");
-        assert!(tip.ends_with("Click to copy the terminal command that lists them."), "{tip}");
+        assert!(tip.contains("File checks count issues across all images and labels."), "{tip}");
+        assert!(tip.ends_with("Click to copy the check command."), "{tip}");
         assert!(!tip.contains("label files") && !tip.contains("images are skipped"), "{tip}");
     }
 

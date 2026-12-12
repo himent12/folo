@@ -281,6 +281,17 @@ fn world_frame_decode_failure_preserves_last_frame_and_surfaces_error() {
     api.fail_next_frame.store(true, Ordering::SeqCst);
     h.activate_settle("world-act-1");
     assert_eq!(h.read(displayed), (2, Some(0)));
+    let stats = |t: &crate::app::FoloApp| {
+        (t.world.last_reward, t.world.last_latency_ms, t.world.latency_history.len())
+    };
+    let before = h.read(stats);
+    api.fail_next_frame.store(true, Ordering::SeqCst);
+    h.activate_settle("world-retry-frame");
+    assert_eq!(h.read(displayed), (2, Some(0)));
+    h.activate_settle("world-retry-frame");
+    assert_eq!(h.read(displayed), (2, Some(2)));
+    assert_eq!(h.read(stats), before);
+    assert!(!h.is_mounted("world-retry-frame"));
     h.activate_settle("world-act-1");
     assert_eq!(h.read(displayed), (3, Some(3)));
     assert!(h.read(|t| t.world.session_error.is_none()));
@@ -288,6 +299,9 @@ fn world_frame_decode_failure_preserves_last_frame_and_surfaces_error() {
     h.activate_settle("world-reset-session");
     assert_eq!(h.read(displayed), (0, None));
     assert!(h.read(|t| t.world.session_error.is_some()));
+    h.activate_settle("world-retry-frame");
+    assert_eq!(h.read(displayed), (0, Some(0)));
+    assert!(h.read(|t| t.world.session_error.is_none()));
 }
 
 #[test]

@@ -163,7 +163,7 @@ impl FoloApp {
         let kpis = panel(&t)
             .flex()
             .child(tile(
-                0.28,
+                0.255,
                 "mAP50-95",
                 text(KPI_HEADLINE, t.text_primary)
                     .h(px(KPI_HEADLINE.line))
@@ -184,7 +184,7 @@ impl FoloApp {
             ))
             .child(vline(&t))
             .child(tile(
-                0.21,
+                0.235,
                 "Precision / Recall",
                 aligned(metric_pair(
                     &t,
@@ -192,7 +192,7 @@ impl FoloApp {
                     mm.as_ref().map_or("–".into(), |x| format!("{:.3}", x.precision)),
                     mm.as_ref().map_or("–".into(), |x| format!("{:.3}", x.recall)),
                 )),
-                kpi_note(&t).ellipsis().child(op_point),
+                kpi_note(&t).whitespace_normal().child(op_point),
             ))
             .child(vline(&t))
             .child(small(0.144, "Parameters", p, pu, format!("{:.1} GFLOPs", m.flops_g).into()))

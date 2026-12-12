@@ -236,6 +236,9 @@ impl FoloApp {
             Some(false) => "No",
             None => "–",
         };
+        let live_readout = (short && has_session).then(|| {
+            sm(t.text_secondary, format!("Reward {reward_str}  ·  {lat_str} ms  ·  Done {done_str}")).tnum()
+        });
         let lat_points = Arc::new(self.world.latency_history.clone());
 
         let kpi_strip = panel(t).pad_xy(space::S_4, space::S_3).child(
@@ -280,6 +283,26 @@ impl FoloApp {
         let previous =
             self.world.session.as_ref().is_some_and(|s| displayed_step.is_some_and(|n| n != s.step));
         let session_err = self.world.session_error.clone();
+        let needs_frame = missing_frame || previous;
+        let retryable = needs_frame
+            && session_snap
+                .as_ref()
+                .and_then(|s| s.frame.url.as_deref())
+                .and_then(crate::world::frame_key_from_url)
+                .is_some();
+        let retry = (retryable && session_err.is_some()).then(|| {
+            self.kit(window, cx).opt(
+                "world-retry-frame",
+                if busy { "Retrying…" } else { "Retry frame" },
+                Btn::Secondary,
+                Some("icons/refresh-cw.svg"),
+                (busy || rollout_busy).then_some("Session request in flight"),
+                |this, window, cx| {
+                    this.focus_key("world-rollout-btn", window, cx);
+                    this.world_retry_frame(cx);
+                },
+            )
+        });
         let (stage_w, stage_h) = match &session_snap {
             Some(s) => (
                 s.width.unwrap_or(s.frame.width.max(s.resolution)).max(8) as f32,
@@ -337,7 +360,11 @@ impl FoloApp {
                 t,
                 "icons/play.svg",
                 "No image for this step",
-                "Choose an action to continue or reset the session.",
+                if retryable {
+                    "Retry to see the current step without advancing."
+                } else {
+                    "Choose an action or reset the session."
+                },
                 Tone::Warning,
             )
             .into_any_element()
@@ -484,7 +511,7 @@ impl FoloApp {
             .into_any_element();
 
         let frame = div()
-            .h(px(frame_height))
+            .h(px(if short && session_err.is_some() { (frame_height - 44.).max(188.) } else { frame_height }))
             .bg(t.bg_inset)
             .p(px(if short { space::S_2 } else { space::S_3 }))
             .child(stage_canvas);
@@ -520,11 +547,28 @@ impl FoloApp {
         };
         let stage_panel = panel_col(t)
             .grow()
-            .child(panel_header(t, frame_title).child(
-                hstack(space::S_2).children(ckpt_badge).children(stage_meta_badges).child(stage_badge),
-            ))
+            .child(
+                panel_header(t, frame_title).child(
+                    hstack(space::S_2)
+                        .children(live_readout)
+                        .children(ckpt_badge)
+                        .children(stage_meta_badges)
+                        .child(stage_badge),
+                ),
+            )
             .when_some(session_err, |d, e| {
-                d.child(div().pad_xy(space::S_4, space::S_2).rule_b(t).child(sm(t.danger_text, e.message)))
+                let message = if needs_frame && !retryable {
+                    "This step has no frame URL. Choose an action or reset the session.".into()
+                } else {
+                    e.message
+                };
+                d.child(
+                    hstack(space::S_3)
+                        .pad_xy(space::S_4, space::S_2)
+                        .rule_b(t)
+                        .child(sm(t.danger_text, message).grow().wrap())
+                        .children(retry),
+                )
             })
             .child(stage);
 

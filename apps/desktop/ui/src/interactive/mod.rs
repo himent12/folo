@@ -142,7 +142,7 @@ pub enum AccessibleRole {
     /// An adjustable numeric range.
     Slider { value: f32, min: f32, max: f32, step: f32 },
     /// A keyboard-inspectable chart with a public readout.
-    Chart { value: SharedString },
+    Chart { value: SharedString, help: &'static str },
 }
 
 /// An explicit edit from an assistive client. Delivered on the UI thread to the named control.

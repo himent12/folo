@@ -385,18 +385,7 @@ impl FoloApp {
                             .overflow_hidden()
                             .bg(t.bg_inset)
                             .child(painted)
-                            .when(failed, |s| s.child(crate::screens::unavailable_mark(&t, true)))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(5.))
-                                    .bottom(px(5.))
-                                    .max_w(folo_ui::relative(0.92))
-                                    .pad_xy(4., 2.)
-                                    .rounded(px(radius::SM))
-                                    .bg(crate::theme::alpha(t.bg_app, 0.84))
-                                    .child(sample_error_badges(&t, stats)),
-                            );
+                            .when(failed, |s| s.child(crate::screens::unavailable_mark(&t, true)));
                         square.style().aspect_ratio = Some(1.0);
                         let key = format!("smp-{n}");
                         if self.ring(&self.fh(key.clone(), cx), window) {
@@ -435,6 +424,7 @@ impl FoloApp {
                                         }),
                                 ),
                             )
+                            .child(div().w_full().pt(px(6.)).child(sample_error_badges(&t, stats)))
                             .group(gkey);
                         self.bind(
                             tile,

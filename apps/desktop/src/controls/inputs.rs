@@ -182,7 +182,13 @@ impl FoloApp {
                 } else {
                     "Focus to inspect metrics".into()
                 };
-                d.accessible("Training charts", AccessibleRole::Chart { value })
+                d.accessible(
+                    "Training charts",
+                    AccessibleRole::Chart {
+                        value,
+                        help: "Left and Right inspect epochs, Up and Down change charts, Escape clears",
+                    },
+                )
             })
             .relative()
             .on_action(cx.listener(move |this, _: &crate::app::Dismiss, _, cx| {

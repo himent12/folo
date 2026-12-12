@@ -559,11 +559,6 @@ impl FoloApp {
                 if cold == Some(true) { format!("{v:.1} ms (cold)") } else { format!("{v:.1} ms") }
             })
         };
-        let delta_tone = match summary.count_delta {
-            Some(d) if d > 0 => Tone::Success,
-            Some(d) if d < 0 => Tone::Warning,
-            _ => Tone::Neutral,
-        };
         let lat_color = if summary.latency_delta_ms.is_some()
             && (summary.cold_a == Some(true) || summary.cold_b == Some(true))
         {
@@ -581,11 +576,9 @@ impl FoloApp {
         let class_rows: Vec<AnyElement> = shown
             .into_iter()
             .map(|r| {
-                let d_color = match r.delta {
-                    Some(d) if d > 0 => t.success_text,
-                    Some(d) if d < 0 => t.warning_text,
-                    _ => t.text_tertiary,
-                };
+                // More detections could be false positives. Counts alone do not indicate quality.
+                let d_color =
+                    if matches!(r.delta, Some(0) | None) { t.text_tertiary } else { t.text_primary };
                 let pill = r.status.map(|st| {
                     badge(
                         t,
@@ -709,7 +702,7 @@ impl FoloApp {
                     .child(between(0.).child(label_med(t, "Detections")).child(badge(
                         t,
                         format!("Δ {}", format_signed_delta(summary.count_delta)),
-                        delta_tone,
+                        Tone::Neutral,
                     )))
                     .child(ab_row(t.text_primary, fmt_opt(summary.count_a), fmt_opt(summary.count_b)))
                     .child(div().h(px(1.)).bg(t.line_subtle))

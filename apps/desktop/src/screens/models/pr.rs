@@ -126,8 +126,10 @@ impl FoloApp {
             .map(|(r, p, c)| (r, p, c.map_or(t.text_primary, |c| t.class_stroke(c))))
             .collect();
         chart.ease_key = crate::charts::ease_key(&m.id);
+        // Leave room for the Recall axis, even when the operating point wraps in the KPI strip.
+        let plot_h = (f32::from(window.viewport_size().height) - 396.).clamp(216., PLOT_H);
         (chart.height, chart.hover, chart.on_hover, chart.readout) =
-            (PLOT_H, self.pr_hover, Some(on_hover), false);
+            (plot_h, self.pr_hover, Some(on_hover), false);
 
         let hover = self.pr_hover;
         let reading = |label: String, swatch: Div, pts: &crate::charts::Points, rest: Option<f32>| {

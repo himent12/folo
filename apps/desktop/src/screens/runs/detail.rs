@@ -274,7 +274,7 @@ impl FoloApp {
             });
         // On compact completed runs, preserve the run name and primary action.
         // Keep secondary commands in a separate row with their normal tab order.
-        let header = if self.content_width(window) < 960. && actions.len() >= 4 {
+        let header = if self.content_width(window) < 1136. && actions.len() >= 4 {
             let primary = actions.pop().into_iter().collect();
             vstack(4.)
                 .child(detail_header(&t, title, subtitle, primary))
@@ -672,6 +672,17 @@ impl FoloApp {
                 move |this, _, cx| this.copy_run_cli(rid.clone(), cx),
             )
         });
+        let column = |items: Vec<(&str, AnyElement)>| {
+            div().col().grow_min0().children(items.into_iter().map(|(k, v)| kv(&t, k, v)))
+        };
+        // The config panel occupies a full row below the logs when the two panels stack.
+        // Keep the run inputs together on the left, with optimization and augmentation at right.
+        let columns = if window.viewport_size().width < px(1120.) && self.content_width(window) >= 760. {
+            let rest = rows.split_off(9);
+            div().flex().gap(px(32.)).child(column(rows)).child(column(rest))
+        } else {
+            div().flex().child(column(rows))
+        };
         flex_panel(&t)
             .child(
                 panel_header(&t, "Config").child(
@@ -680,7 +691,7 @@ impl FoloApp {
                         .children(copy_cli),
                 ),
             )
-            .child(div().col().pad_xy(16., 8.).children(rows.into_iter().map(|(k, v)| kv(&t, k, v))))
+            .child(columns.pad_xy(16., 8.))
             .into_any_element()
     }
 }

@@ -225,9 +225,7 @@ impl IRawElementProviderSimple_Impl for Child_Impl {
             UIA_HelpTextPropertyId => match node.role {
                 ComboBox { .. } => "Enter to open or accept, arrows to browse, Escape to close".into(),
                 Choice { .. } => "Use the arrow keys to change the selection".into(),
-                Chart { .. } => {
-                    "Left and Right inspect epochs, Up and Down change charts, Escape clears".into()
-                }
+                Chart { help, .. } => help.into(),
                 Slider { .. } => {
                     "Use arrows to adjust, Shift for larger steps, Home or End for limits".into()
                 }
@@ -341,7 +339,7 @@ fn public_text(role: &AccessibleRole) -> Option<&str> {
         | Number { value }
         | Choice { value, .. }
         | ComboBox { value, .. }
-        | Chart { value } => Some(value),
+        | Chart { value, .. } => Some(value),
         _ => None,
     }
 }

@@ -214,6 +214,7 @@ fn buttons_selects_tabs_sliders_and_modal_focus_trap() {
             index: 0,
             sample: None,
             sample_snapshot: None,
+            shortcuts_open: false,
             zoom: 1.0,
             pan: (0., 0.),
             boxes: true,

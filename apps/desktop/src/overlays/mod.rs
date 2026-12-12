@@ -457,6 +457,7 @@ impl FoloApp {
                                 .justify_between()
                                 .px(px(20.))
                                 .bg(t.bg_raised)
+                                .rounded_t(px(radius::XL - 1.))
                                 .py(px(16.))
                                 .child(
                                     vstack(4.)

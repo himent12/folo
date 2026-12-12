@@ -107,7 +107,10 @@ impl FoloApp {
                 let name = m.classes.get(class as usize).cloned().unwrap_or_default();
                 let tip_txt =
                     format!("{name} · {}", if pinned { "click to unpin" } else { "click to pin its curve" });
+                // The scrollport clips the outside focus ring. Reserve its four pixels
+                // inside the port while keeping each cell aligned with its heading.
                 let el = row_rule(&t, 8.)
+                    .px(px(12.))
                     .id(SharedString::from(key.clone()))
                     .h(px(ROW))
                     .flex_none()
@@ -166,6 +169,7 @@ impl FoloApp {
         };
         let list = div()
             .id("pc-scroll")
+            .p(px(4.))
             .flex()
             .flex_col()
             .overflow_y_scroll()
