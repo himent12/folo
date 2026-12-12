@@ -120,7 +120,8 @@ impl Entry {
     }
 
     fn write_cache(&self, write: impl FnOnce()) {
-        if !*lock_m(&self.deleted) {
+        let deleted = lock_m(&self.deleted);
+        if !*deleted {
             write();
         }
     }

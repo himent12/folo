@@ -343,7 +343,12 @@ fn registry_format_migration_and_write_ordering() {
     let b = synthetic(&store, "b");
     run_on(&store, &b.id, "on-b");
     store.delete_dataset(&b.id).unwrap();
-    assert_eq!((read_ids(&list_path), read_ids(&removed_path)), (vec!["ds_main".into()], vec![b.id.clone()]));
+    let list_regs: Vec<super::Registration> =
+        serde_json::from_str(&std::fs::read_to_string(&list_path).unwrap()).unwrap();
+    assert_eq!(
+        (list_regs.iter().map(|r| r.id.clone()).collect::<Vec<_>>(), read_ids(&removed_path)),
+        (vec!["ds_main".into()], vec![b.id.clone()])
+    );
     let removed: Value = serde_json::from_str(&std::fs::read_to_string(&removed_path).unwrap()).unwrap();
     drop(store);
 

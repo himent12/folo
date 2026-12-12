@@ -419,8 +419,11 @@ fn remote_server_reuses_and_reuploads_datasets_long_names_and_folo2() {
         (Some(true), Some(25), Some(0.05), Some(1.0));
     let opts = folo_server::store::RunOptions { arch: Some("folo2-n".into()), ..Default::default() };
     let run2 = r.store.create_run_with_options(cfg2, opts).unwrap();
+    assert_eq!(phase(&run2), CloudPhase::Booting);
     let done2 = finished(&r.store, &run2.id);
     assert_eq!(done2.status, RunStatus::Completed, "{done2:?}");
+    let c2 = done2.cloud.as_ref().unwrap();
+    assert!(c2.instance_id.is_none() && c2.cost_usd.is_none());
     assert!(logged(&r.store, &run2.id, "the worker already has this dataset"));
     let mid2 = done2.model_id.expect("cloud folo2 model_id");
     assert_eq!(r.store.model_arch(&mid2).unwrap(), "folo2-n");

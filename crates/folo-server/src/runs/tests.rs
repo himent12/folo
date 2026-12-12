@@ -148,7 +148,7 @@ fn metrics_dedup_cursors_cache_and_streaming_logs() {
 
     // Incremental cache parse + reset on rewrite + cursor gap handling.
     let e2 = sample_run(&runs, "c");
-    std::fs::write(e2.metrics_path(), format!("{}\n{}\n", step_ev(1, 1, 3.0), step_ev(1, 2, 2.5))).unwrap();
+    std::fs::write(e2.metrics_path(), format!("{}\n{}", step_ev(1, 1, 3.0), step_ev(1, 2, 2.5))).unwrap();
     assert_eq!(
         (step_ids(&runs, e2.id(), MetricsQuery::default()), e2.metrics_cache.lock().unwrap().full_parses),
         (vec![1, 2], 1)

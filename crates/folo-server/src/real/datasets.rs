@@ -145,14 +145,18 @@ impl RealStore {
         let share_existing = |table: &EntryTable| {
             let want = want.as_ref()?;
             let e = table.list.iter().find(|e| {
-                let r = lock_m(&e.reg);
-                (format == DatasetFormat::Auto || format == r.format)
-                    && std::fs::canonicalize(&r.path).ok().as_ref() == Some(want)
+                let (e_format, e_path) = {
+                    let r = lock_m(&e.reg);
+                    (r.format, r.path.clone())
+                };
+                (format == DatasetFormat::Auto || format == e_format)
+                    && std::fs::canonicalize(&e_path).ok().as_ref() == Some(want)
             })?;
             e.shared.store(true, Ordering::SeqCst);
             Some(e.id.clone())
         };
-        if let Some(id) = share_existing(&read_rw(&self.entries)) {
+        let existing = share_existing(&read_rw(&self.entries));
+        if let Some(id) = existing {
             return self.get_dataset(&id).map(|ds| (ds, None));
         }
         crate::index::preflight(&path, format)?;
