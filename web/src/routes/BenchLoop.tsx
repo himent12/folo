@@ -9,6 +9,7 @@ import TriangleAlert from '$icons/triangle-alert';
 import { computed, css, deep, effect, For, MediaQuery, signal, untrack } from 'fw';
 import { hub } from '$lib/api/index';
 import type { Resource } from '$lib/api/resource';
+import type { BenchLoop as BenchLoopT } from '$lib/api/types';
 import { isLoopActive } from '$lib/bench/rules';
 import { fitFloorNote } from '$lib/charts/domain';
 import XYChart from '$lib/charts/XYChart';
@@ -70,13 +71,9 @@ export default function BenchLoop() {
     const l = loop.get();
     if (!l) return;
     for (const g of l.generations) {
-      for (const [r, x] of [
-        [datasets as unknown as Resource<{ id: string }[]>, g.labels?.dataset_id ?? null],
-        [runs as unknown as Resource<{ id: string }[]>, g.run_id],
-        [models as unknown as Resource<{ id: string }[]>, g.model_id],
-      ] as [Resource<{ id: string }[]>, string | null][]) {
-        if (!x || !r.data || untrack(() => asked[x]) || known(r.data, x)) continue;
-        asked[x] = true; void r.refresh();
+      const pairs: [{ data?: readonly { id: string }[]; refresh(): Promise<void> }, string | null][] = [[datasets, g.labels?.dataset_id ?? null], [runs, g.run_id], [models, g.model_id]];
+      for (const [r, x] of pairs) {
+        if (x && r.data && !untrack(() => asked[x]) && !known(r.data, x)) { asked[x] = true; void r.refresh(); }
       }
     }
   });
@@ -94,38 +91,25 @@ export default function BenchLoop() {
   const ended = computed(() => (loop.get()?.status === 'failed' ? 'failed' : loop.get()?.status === 'stopped' ? 'stopped' : null));
 
   const ctx = () => `${id.peek()}:${loopId.peek()}`;
-  const stopAct = useConfirmAction(false, ctx);
-  const removeAct = useConfirmAction(false, ctx);
+  const stopAct = useConfirmAction(false, ctx), removeAct = useConfirmAction(false, ctx);
   effect(() => { void [id.get(), loopId.get(), hub.epoch]; stopAct.reset(); removeAct.reset(); });
 
-  const stopLoop = () => {
+  const runAct = (act: typeof stopAct, errTitle: string, fn: (bid: string, l: BenchLoopT) => Promise<(same: boolean, startPath: string) => void>) => {
     const l = loop.peek();
-    if (!l) return;
-    const bid = id.peek(), mark = live.mark();
-    void stopAct.run({
-      errTitle: 'Could not stop the loop', checkPath: true, isOpen: () => stopAct.open.peek(),
-      task: async () => {
-        const stopped = await hub.api.stopBenchLoop(bid, l.id);
-        return (same) => { if (same) { live.putLoop(stopped, mark); stopAct.open.set(false); } };
-      },
-    });
+    if (l) void act.run({ errTitle, checkPath: true, isOpen: () => act.open.peek(), task: () => fn(id.peek(), l) });
   };
-  const removeLoop = () => {
-    const l = loop.peek();
-    if (!l) return;
-    const bid = id.peek();
-    void removeAct.run({
-      errTitle: 'Could not delete the loop', checkPath: true, isOpen: () => removeAct.open.peek(),
-      task: async () => {
-        await hub.api.deleteBenchLoop(bid, l.id);
-        return (same, startPath) => {
-          if (same) { live.dropLoop(l.id); removeAct.open.set(false); }
-          toast.success(`Deleted ${l.name}`, 'Its datasets, runs, models and entries stay.');
-          if (same && router.location.path === startPath) router.go(`/benchmarks/${bid}?tab=loops`, { replace: true });
-        };
-      },
-    });
-  };
+  const stopLoop = () => runAct(stopAct, 'Could not stop the loop', async (bid, l) => {
+    const mark = live.mark(), stopped = await hub.api.stopBenchLoop(bid, l.id);
+    return (same) => { if (same) { live.putLoop(stopped, mark); stopAct.open.set(false); } };
+  });
+  const removeLoop = () => runAct(removeAct, 'Could not delete the loop', async (bid, l) => {
+    await hub.api.deleteBenchLoop(bid, l.id);
+    return (same, startPath) => {
+      if (same) { live.dropLoop(l.id); removeAct.open.set(false); }
+      toast.success(`Deleted ${l.name}`, 'Its datasets, runs, models and entries stay.');
+      if (same && router.location.path === startPath) router.go(`/benchmarks/${bid}?tab=loops`, { replace: true });
+    };
+  });
 
   const menu = computed<MenuItem[]>(() => (loop.get() && !isLoopActive(loop.get()!) ? [{ label: 'Delete loop', icon: Trash, danger: true, onclick: () => removeAct.open.set(true) }] : []));
   pageCommands((): PageCommand[] => {
@@ -228,8 +212,13 @@ export default function BenchLoop() {
                   <>
                     {!phone.current ? <Button icon={ArrowLeft} href={href(`/benchmarks/${bench()?.id}?tab=loops`)}>Loops</Button> : null}
                     {isLoopActive(l()) ? (
-                      phone.current ? <Button variant="danger" icon={Square} disabled={l().status === 'stopping'} onclick={() => stopAct.open.set(true)} aria-label={`Stop ${l().name}`} />
-                        : <Button variant="danger" icon={Square} disabled={l().status === 'stopping'} onclick={() => stopAct.open.set(true)}>{l().status === 'stopping' ? 'Stopping' : 'Stop loop'}</Button>
+                      phone.current ? (
+                        <Button variant="danger" icon={Square} disabled={l().status === 'stopping'} onclick={() => stopAct.open.set(true)} aria-label={`Stop ${l().name}`} />
+                      ) : (
+                        <Button variant="danger" icon={Square} disabled={l().status === 'stopping'} onclick={() => stopAct.open.set(true)}>
+                          {l().status === 'stopping' ? 'Stopping' : 'Stop loop'}
+                        </Button>
+                      )
                     ) : null}
                     {menu.get().length ? <Menu label="More loop actions" items={menu.get()} /> : null}
                   </>
@@ -353,14 +342,6 @@ css`
   .sk-head { display: grid; gap: var(--space-2); }
   .sk-grid { display: grid; grid-template-columns: minmax(0, 8fr) minmax(0, 4fr); gap: var(--space-4); }
   .ph-lbl { display: none; }
-  @media (max-width: 1023px) {
-    .top, .sk-grid { grid-template-columns: minmax(0, 1fr); }
-    .top.running .side { order: -1; }
-  }
-  @media (max-width: 767px) {
-    .ph-lbl { display: block; white-space: normal; color: var(--text-secondary); }
-    .ph-lbl.thin { color: var(--warning-text); }
-    .ci, .ci-h { display: none; }
-    .w-gen, .w-map { width: 88px; }
-  }
+  @media (max-width: 1023px) { .top, .sk-grid { grid-template-columns: minmax(0, 1fr); } .top.running .side { order: -1; } }
+  @media (max-width: 767px) { .ph-lbl { display: block; white-space: normal; color: var(--text-secondary); } .ph-lbl.thin { color: var(--warning-text); } .ci, .ci-h { display: none; } .w-gen, .w-map { width: 88px; } }
 `;

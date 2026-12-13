@@ -38,15 +38,10 @@ function DatasetsPanel(props: { datasets: Resource<ListedDataset[]> }) {
   const ds = props.datasets;
   return (
     <Panel title="Datasets" meta={ds.data ? String(ds.data.length) : undefined} pad="none" id="datasets" actions={() => <Button size="sm" variant="ghost" iconRight={ArrowRight} href={href('/datasets')}>All datasets</Button>}>
-      {ds.error && !ds.data ? (
-        <ErrorState error={ds.error} retry={() => ds.refresh()} title="Could not load datasets" compact />
-      ) : !ds.data ? (
-        <ul class="cards" aria-busy="true" aria-label="Loading datasets"><For each={[0, 1, 2, 3]} key={(i) => i}>{() => <DatasetCardSkeleton compact />}</For></ul>
-      ) : ds.data.length === 0 ? (
-        <EmptyState icon={Images} title="No datasets registered" description="Register a YOLO or COCO folder, or generate a sample set of shapes." actions={() => <Button size="sm" icon={Plus} href={href('/datasets?add=folder')}>Add dataset</Button>} />
-      ) : (
-        <ul class="cards" aria-label="Datasets"><For each={ds.data.slice(0, 4)} key={(d) => d.id}>{(d) => <DatasetCard dataset={d()} compact />}</For></ul>
-      )}
+      {ds.error && !ds.data ? <ErrorState error={ds.error} retry={() => ds.refresh()} title="Could not load datasets" compact />
+        : !ds.data ? <ul class="cards" aria-busy="true" aria-label="Loading datasets"><For each={[0, 1, 2, 3]} key={(i) => i}>{() => <DatasetCardSkeleton compact />}</For></ul>
+        : ds.data.length === 0 ? <EmptyState icon={Images} title="No datasets registered" description="Register a YOLO or COCO folder, or generate a sample set of shapes." actions={() => <Button size="sm" icon={Plus} href={href('/datasets?add=folder')}>Add dataset</Button>} />
+        : <ul class="cards" aria-label="Datasets"><For each={ds.data.slice(0, 4)} key={(d) => d.id}>{(d) => <DatasetCard dataset={d()} compact />}</For></ul>}
     </Panel>
   );
 }
@@ -55,10 +50,8 @@ export default function Overview() {
   setCrumbs({ label: 'Overview' });
 
   const runs = new Resource((s) => hub.api.runs(s), { poll: 5000, startFrom: () => watched.source });
-  const models = modelsResource();
-  const datasets = new Resource(readDatasets);
+  const models = modelsResource(), datasets = new Resource(readDatasets), system = new Resource((s) => hub.api.system(s));
   refreshOnDatasetChange(datasets);
-  const system = new Resource((s) => hub.api.system(s));
 
   const usingWatched = computed(() => !!(watched.runs && (watched.since === null || !runs.data)));
   const runList = computed(() => effectiveRuns(usingWatched.get() ? watched.runs : runs.data, usingWatched.get() ? undefined : runs));
@@ -75,31 +68,18 @@ export default function Overview() {
   const now = new Now(() => stale.get());
   const noDatasets = computed(() => datasets.data?.length === 0);
   const fresh = computed(() => noDatasets.get() && runList.get()?.length === 0 && !!models.data?.every((m) => m.source === 'published'));
-
-  function retryAll() {
-    if (hub.mode === 'connecting') return void hub.connect();
-    for (const r of all) void r.refresh();
-  }
+  const retryAll = () => { if (hub.mode === 'connecting') return void hub.connect(); for (const r of all) void r.refresh(); };
 
   const dsById = computed(() => new Map<string, Dataset>((datasets.data ?? []).map((d) => [d.id, d])));
   const lookingUp = followNewDatasets(datasets, () => runList.get());
   const dsLabel = (r: Run) => (lookingUp(r.config.dataset_id) ? (r.dataset?.name ?? undefined) : runDatasetLabel(r, datasets.data ? dsById.get() : undefined, !!datasets.error));
   const runById = computed(() => new Map<string, Run>((runList.get() ?? []).map((r) => [r.id, r])));
 
-  const ranking = computed(() => {
-    const [runMap, dsMap] = [runById.get(), dsById.get()];
-    return rankByContext(models.data ?? [], (m) => scoreContext(m, runMap, dsMap), (m) => m.metrics?.map50_95, (m) => m.created, (m) => m.name);
-  });
+  const ranking = computed(() => { const rMap = runById.get(), dMap = dsById.get(); return rankByContext(models.data ?? [], (m) => scoreContext(m, rMap, dMap), (m) => m.metrics?.map50_95, (m) => m.created, (m) => m.name); });
   const topModels = computed(() => ranking.get().groups.slice(0, 6).map((g) => ({ m: g.items[0]!, ctx: g.ctx })));
   const rankReady = computed(() => !!models.data && (!!runList.get() || !!runs.error) && (!!datasets.data || !!datasets.error));
-  const unrankedWhy = computed(() => {
-    const failed = [runsFailed.get() && 'runs', !!datasets.error && !datasets.data && 'datasets'].filter(Boolean);
-    return failed.length ? `could not load ${failed.join(' and ')}` : 'evaluation split unknown';
-  });
-  const note = computed(() => {
-    const [runMap, dsMap] = [runById.get(), dsById.get()];
-    return bestNote({ more: Math.max(0, ranking.get().groups.length - 6), ...unrankedKinds(ranking.get().unranked.map((m) => scoreContext(m, runMap, dsMap))), why: unrankedWhy.get() });
-  });
+  const unrankedWhy = computed(() => { const failed = [runsFailed.get() && 'runs', !!datasets.error && !datasets.data && 'datasets'].filter(Boolean); return failed.length ? `could not load ${failed.join(' and ')}` : 'evaluation split unknown'; });
+  const note = computed(() => { const rMap = runById.get(), dMap = dsById.get(); return bestNote({ more: Math.max(0, ranking.get().groups.length - 6), ...unrankedKinds(ranking.get().unranked.map((m) => scoreContext(m, rMap, dMap))), why: unrankedWhy.get() }); });
   const facts = computed(() => {
     if (runsFailed.get() && !datasets.data && !models.data) return 'Not connected';
     if (!datasets.data || !models.data || !runList.get()) return null;
@@ -109,26 +89,15 @@ export default function Overview() {
   const retry = () => <Button size="sm" onclick={retryAll}>Retry</Button>;
 
   // Preserve keyboard focus across live-slot swaps (run -> next run / idle / error).
-  let liveEl: HTMLElement | undefined;
-  let focusInLive: 'cta' | 'title' | 'other' | null = null;
-  let focusOutGen = 0;
-  let alive = true;
+  let liveEl: HTMLElement | undefined, focusInLive: 'cta' | 'title' | 'other' | null = null, focusOutGen = 0, alive = true, prevLiveSlot: string | undefined;
   onCleanup(() => (alive = false));
-  const onLiveFocusIn = (e: FocusEvent) => {
-    if (!(e.target instanceof Element)) return;
-    focusOutGen++;
-    focusInLive = e.target.closest('.cta') ? 'cta' : e.target.closest('h2') ? 'title' : 'other';
-  };
+  const onLiveFocusIn = (e: FocusEvent) => { if (e.target instanceof Element) { focusOutGen++; focusInLive = e.target.closest('.cta') ? 'cta' : e.target.closest('h2') ? 'title' : 'other'; } };
   const onLiveFocusOut = (e: FocusEvent) => {
-    if (e.relatedTarget instanceof Node) {
-      if (!liveEl?.contains(e.relatedTarget)) { focusOutGen++; focusInLive = null; }
-      return;
-    }
+    if (e.relatedTarget instanceof Node) { if (!liveEl?.contains(e.relatedTarget)) { focusOutGen++; focusInLive = null; } return; }
     const gen = ++focusOutGen;
     queueMicrotask(() => { if (alive && gen === focusOutGen && !liveEl?.contains(document.activeElement)) focusInLive = null; });
   };
   const liveSlotKey = computed(() => (down.get() ? 'down' : runsFailed.get() ? 'err' : !runList.get() ? 'loading' : live.get() ? `run:${live.get()!.id}` : 'idle'));
-  let prevLiveSlot: string | undefined;
   effect(() => {
     const key = liveSlotKey.get();
     if (prevLiveSlot === undefined || key === prevLiveSlot) return void (prevLiveSlot = key);
@@ -138,8 +107,7 @@ export default function Overview() {
     focusOutGen++;
     void tick().then(() => {
       if (!alive) return;
-      const host = liveEl?.isConnected ? liveEl : document.querySelector<HTMLElement>('.page .live');
-      const active = document.activeElement;
+      const host = liveEl?.isConnected ? liveEl : document.querySelector<HTMLElement>('.page .live'), active = document.activeElement;
       if (!host || (active && active !== document.body && active.isConnected && !host.contains(active))) return void (focusInLive = null);
       if (active && host.contains(active) && active !== host) return;
       const pick =
@@ -161,17 +129,13 @@ export default function Overview() {
       {fresh.get() ? (
         <><Onboard system={system.data} systemError={system.error} published={!!models.data?.length} /> <AlsoRunning system={system.data} /></>
       ) : down.get() ? (
-        <div class="live" ref={(e) => (liveEl = e)} onfocusin={onLiveFocusIn} onfocusout={onLiveFocusOut}>
-          <Reconnect error={runs.error} retry={retryAll} />
-        </div>
+        <div class="live" ref={(e) => (liveEl = e)} onfocusin={onLiveFocusIn} onfocusout={onLiveFocusOut}><Reconnect error={runs.error} retry={retryAll} /></div>
       ) : (
         <>
           {stale.get() ? (
             <div class="stale">
               <Callout tone="warning" icon={streaming.get() ? RefreshCwOff : WifiOff} title={streaming.get() ? 'Lists not refreshing' : 'Server not answering'} actions={retry}>
-                {streaming.get()
-                  ? `The lists below show what loaded ${asOf(staleSince.get(), now.current)}; the run training now is still live.`
-                  : `Showing what loaded ${asOf(staleSince.get(), now.current)}.`}
+                {streaming.get() ? `The lists below show what loaded ${asOf(staleSince.get(), now.current)}; the run training now is still live.` : `Showing what loaded ${asOf(staleSince.get(), now.current)}.`}
               </Callout>
             </div>
           ) : null}{' '}
@@ -194,16 +158,13 @@ export default function Overview() {
                   run={live.get()!}
                   dataset={datasets.data && live.get() && !lookingUp(live.get()!.config.dataset_id) ? (dsById.get().get(live.get()!.config.dataset_id) ?? null) : datasets.error ? null : undefined}
                   datasetName={live.get() ? dsLabel(live.get()!) : null}
-                  system={system}
-                  bind:lost={streamLost}
-                  onended={(r) => noteRunEnded(r, runs)}
+                  system={system} bind:lost={streamLost} onended={(r) => noteRunEnded(r, runs)}
                 />
               </Key>
             ) : (
               <Panel title="Training">
                 <EmptyState
-                  icon={Activity}
-                  title="Nothing is training"
+                  icon={Activity} title="Nothing is training"
                   description={noDatasets.get() ? 'Add a dataset to train on, then start a run to watch it here.' : runList.get()!.length ? 'Start a run to watch its loss, mAP and samples update live here.' : 'Train your first detector: pick a dataset, a model size and go.'}
                   actions={noDatasets.get() ? () => <Button icon={Plus} href={href('/datasets?add=folder')}>Add dataset</Button> : undefined}
                 />
@@ -229,11 +190,7 @@ css`
   .idle-sk { display: grid; grid-template-columns: 24px minmax(0, 1fr); column-gap: var(--space-3); align-items: center; padding: var(--space-1) 0; }
   .idle-sk > :not(:first-child) { grid-column: 2; }
   .idle-cta { margin-top: var(--space-3); }
-  @media (min-width: 1280px) {
-    .cols { grid-template-columns: minmax(0, 2fr) minmax(380px, 1fr); align-items: stretch; }
-    .col-main, .col-side { display: contents; }
-    .cols > .col-side > :global(#datasets) { grid-column: 1 / -1; }
-  }
+  @media (min-width: 1280px) { .cols { grid-template-columns: minmax(0, 2fr) minmax(380px, 1fr); align-items: stretch; } .col-main, .col-side { display: contents; } .cols > .col-side > :global(#datasets) { grid-column: 1 / -1; } }
   @media (max-width: 1279px) { .cols { grid-template-columns: minmax(0, 1fr); } }
   .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-4); padding: var(--space-4); }
   @media (max-width: 1023px) { .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

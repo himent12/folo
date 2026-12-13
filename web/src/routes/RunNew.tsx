@@ -37,10 +37,7 @@ function OomNote(props: { s: RunNewState }) {
             {changes().map((x) => x.was).join(', ')}.{' '}
             {fit() === 'no' ? <>{now().replace(/^batch/, 'Batch')} still won't fit: {roughBytes(s.vram.get())} of {bytes(s.gpuMem.get(), prefs.units)}.</>
               : fit() === 'fits' || fit() === 'unknown' ? (
-                <>
-                  Now <span class="nowrap">{now()} · {roughBytes(s.vram.get())}</span>
-                  {fit() === 'unknown' ? " · this GPU doesn't report its memory, so the fit can't be checked." : `${s.vramLevel.get() === 'warning' ? `, close to this GPU's ${bytes(s.gpuMem.get(), prefs.units)}` : ''}.`}
-                </>
+                <>Now <span class="nowrap">{now()} · {roughBytes(s.vram.get())}</span>{fit() === 'unknown' ? " · this GPU doesn't report its memory, so the fit can't be checked." : `${s.vramLevel.get() === 'warning' ? `, close to this GPU's ${bytes(s.gpuMem.get(), prefs.units)}` : ''}.`}</>
               ) : <>Now {now()}.</>}
           </>
         ) : <>batch {run().config.batch}, {run().config.imgsz} px. These are the same settings: lower the batch or image size, or pick a smaller model.</>}

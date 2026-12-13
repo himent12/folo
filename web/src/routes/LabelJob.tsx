@@ -7,7 +7,7 @@ import RotateCw from '$icons/rotate-cw';
 import Square from '$icons/square';
 import Trash from '$icons/trash-2';
 import WifiOff from '$icons/wifi-off';
-import { computed, css, effect, field, For, MediaQuery, onCleanup, onWindow, signal, untrack } from 'fw';
+import { computed, css, effect, field, For, MediaQuery, onCleanup, signal, untrack, type Signal } from 'fw';
 import { lastKnown, Now } from '$lib/api/freshness';
 import { ApiError, hub } from '$lib/api/index';
 import { isActive, LiveLabelJob } from '$lib/api/liveLabel';
@@ -18,11 +18,10 @@ import { ago, num } from '$lib/format';
 import { AGENT_NAME, INSTRUCTIONS_MAX } from '$lib/label';
 import { href, router } from '$lib/router';
 import { ownCreateAction, setCrumbs } from '$lib/shell/crumbs';
-import { entryState } from '$lib/shell/entryMemory';
 import Page from '$lib/shell/Page';
 import { pageCommands, type PageCommand } from '$lib/shell/pageCommands';
 import Badge from '$lib/ui/Badge';
-import Button from '$lib/ui/Button';
+import Button, { type ButtonProps } from '$lib/ui/Button';
 import Dialog from '$lib/ui/Dialog';
 import ErrorState from '$lib/ui/ErrorState';
 import { DialogStatus } from '$lib/ui/feedback';
@@ -32,8 +31,7 @@ import Meta from '$lib/ui/Meta';
 import Skeleton from '$lib/ui/Skeleton';
 import StatusBadge from '$lib/ui/StatusBadge';
 import { toast } from '$lib/ui/toast';
-import { datasetPresence, datasetsFor, type DatasetPresence } from './overview/newDatasets';
-import Logs from './run/Logs';
+import { useQueryPatch } from './firstStep';
 import { AgentPanel } from './label/AgentFields';
 import { AgentChoice, Instructions } from './label/agentChoice';
 import { AddImagesDialog, DatasetDialog, JobDialog } from './label/Dialogs';
@@ -42,8 +40,22 @@ import ImagesArea, { inFilter, type Show } from './label/ImagesArea';
 import { labelUnavailable, Unsupported } from './label/support';
 import { Uploads } from './label/UploadStatus';
 import { images as imagesText, jobStatus, toLabel } from './label/words';
+import { datasetPresence, datasetsFor, type DatasetPresence } from './overview/newDatasets';
+import Logs from './run/Logs';
 
 const TILES = Array.from({ length: 12 }, (_, i) => i);
+
+function JobConfirm(props: {
+  open: Signal<boolean>; busy: boolean; status: DialogStatus; title: string; description: string;
+  cancelLabel?: string; confirmLabel: string; icon: ButtonProps['icon']; onConfirm: () => void;
+}) {
+  return (
+    <Dialog
+      bind:open={props.open} onbeforeclose={() => !props.busy} size="sm" status={props.status} title={props.title} description={props.description}
+      footer={() => (<><Button disabled={props.busy} onclick={() => !props.busy && props.open.set(false)}>{props.cancelLabel ?? 'Cancel'}</Button><Button variant="destructive" icon={props.icon} loading={props.busy} onclick={props.onConfirm}>{props.confirmLabel}</Button></>)}
+    />
+  );
+}
 
 export default function LabelJob() {
   const id = computed(() => router.route.params.id ?? '');
@@ -63,44 +75,13 @@ export default function LabelJob() {
   ownCreateAction();
   effect(() => { setCrumbs({ label: 'Datasets', path: '/datasets' }, { label: 'Label images', path: '/datasets/label' }, { label: job.get()?.name ?? id.get() }); });
 
-  // Editor history: opening from grid pushes an entry so Back/Close agree; stepping replaces; direct links replace on close.
-  const from = entryState<string>('labeljob.from');
-  const view = (path: string, q: URLSearchParams | string) => `${path}?${q}`;
-  let backingEntry: number | null = null, backTimer: ReturnType<typeof setTimeout> | undefined;
-  const clearBacking = () => { backingEntry = null; clearTimeout(backTimer); backTimer = undefined; };
-  onCleanup(router.onEntry(clearBacking));
-  onCleanup(clearBacking);
-  onWindow('popstate', () => { if (backingEntry !== null && router.entry === backingEntry) clearBacking(); });
-
-  function setQuery(patch: Record<string, string | null>, push = false, replaceOnly = false) {
-    if (router.location.name !== 'label-job' || router.location.params.id !== id.peek()) return;
-    const before = router.route.query.toString(), q = new URLSearchParams(router.route.query);
-    for (const [k, v] of Object.entries(patch)) v === null ? q.delete(k) : q.set(k, v);
-    const s = q.toString();
-    if (s === before) return;
-    const at = router.route.path, path = `/datasets/label/${encodeURIComponent(id.peek())}${s ? `?${s}` : ''}`;
-    if (push) {
-      clearBacking();
-      const was = router.entry;
-      router.go(path);
-      if (router.entry !== was) from.set(view(at, before));
-    } else if (!replaceOnly && from.get() === view(at, s)) {
-      if (backingEntry === router.entry) return;
-      backingEntry = router.entry; clearTimeout(backTimer); backTimer = setTimeout(clearBacking, 200);
-      history.back();
-    } else {
-      clearBacking();
-      if (replaceOnly && patch.image === null) from.set(undefined);
-      router.go(path, { replace: true });
-    }
-  }
-
+  const { setQuery, isBacking } = useQueryPatch('label-job', () => id.peek(), (x) => `/datasets/label/${encodeURIComponent(x)}`, 'labeljob.from');
   const shown = computed(() => (show.get() === 'all' ? live.images : live.images.filter((i) => inFilter(i, show.get()))));
   const reviewed = computed(() => live.images.reduce((n, i) => n + (i.status === 'labeled' && i.reviewed ? 1 : 0), 0));
 
   effect(() => {
     const want = imageParam.get();
-    if (!want || backingEntry === router.entry || unsupported.get() || !job.get() || live.loading || live.error || live.images.some((i) => i.id === want)) return;
+    if (!want || isBacking() || unsupported.get() || !job.get() || live.loading || live.error || live.images.some((i) => i.id === want)) return;
     if (router.location.name !== 'label-job' || router.location.params.id !== id.peek()) return;
     untrack(() => {
       // page-level: the editor never opened for this missing image.
@@ -139,7 +120,7 @@ export default function LabelJob() {
   const stopOpen = signal(false), stopBusy = signal(false), stopStatus = new DialogStatus();
   const editOpen = signal(false), deleteOpen = signal(false), deleteBusy = signal(false), deleteStatus = new DialogStatus();
   async function runConfirmed(
-    dlgOpen: typeof stopOpen, busy: typeof stopBusy, status: DialogStatus, errTitle: string,
+    dlgOpen: Signal<boolean>, busy: Signal<boolean>, status: DialogStatus, errTitle: string,
     fn: (cur: NonNullable<ReturnType<typeof job.peek>>, epoch: number, startPath: string) => Promise<void>,
   ) {
     const cur = job.peek();
@@ -176,12 +157,12 @@ export default function LabelJob() {
   const presence = datasetPresence(datasets, () => [madeId.get()]);
   const madeDataset = computed(() => (madeId.get() ? datasets.data?.find((d) => d.id === madeId.get()) : undefined));
   const made = computed<'none' | DatasetPresence>(() => (madeId.get() ? presence(madeId.get()) : 'none'));
-  const removedWhere = computed(() => system.data?.data_dir ? `Its files stay in ${system.data.data_dir}/datasets unless they were deleted with it.` : 'Its files stay on disk unless they were deleted with it.');
+  const removedWhere = computed(() => (system.data?.data_dir ? `Its files stay in ${system.data.data_dir}/datasets unless they were deleted with it.` : 'Its files stay on disk unless they were deleted with it.'));
 
   let fileInput: HTMLInputElement | undefined;
   const addOpen = signal(false), addTab = signal<'upload' | 'folder'>('upload');
   const openAdd = (tab: 'upload' | 'folder') => (addTab.set(tab), addOpen.set(true));
-  function onfiles(e: Event) { const input = e.currentTarget as HTMLInputElement; void uploads.files([...(input.files ?? [])]); input.value = ''; }
+  const onfiles = (e: Event) => { const input = e.currentTarget as HTMLInputElement; void uploads.files([...(input.files ?? [])]); input.value = ''; };
 
   const phone = new MediaQuery(media.phone, false);
   const datasetWhy = computed(() => { const cur = job.get(); return !cur ? null : running.get() ? 'Wait for the agent to finish' : cur.counts.labeled === 0 ? 'Label an image first' : null; });
@@ -198,10 +179,11 @@ export default function LabelJob() {
   pageCommands((): PageCommand[] => {
     const cur = job.get();
     if (!cur) return [];
-    const out: PageCommand[] = [{ id: 'label-add', label: 'Add images', icon: ImagePlus, run: () => openAdd('upload') }];
-    if (cur.status === 'running') out.push({ id: 'label-stop', label: `Stop labeling ${cur.name}`, match: ['Stop agent'], icon: Square, run: () => stopOpen.set(true) });
-    if (!datasetWhy.get()) out.push({ id: 'label-dataset', label: 'Create dataset', icon: Database, run: () => datasetOpen.set(true) });
-    return out;
+    return [
+      { id: 'label-add', label: 'Add images', icon: ImagePlus, run: () => openAdd('upload') },
+      ...(cur.status === 'running' ? [{ id: 'label-stop', label: `Stop labeling ${cur.name}`, match: ['Stop agent'], icon: Square, run: () => stopOpen.set(true) }] : []),
+      ...(!datasetWhy.get() ? [{ id: 'label-dataset', label: 'Create dataset', icon: Database, run: () => datasetOpen.set(true) }] : []),
+    ];
   });
 
   return (
@@ -255,21 +237,12 @@ export default function LabelJob() {
               </Meta>
             )}
             subPhone={() => <span class="num">{j().counts.images ? `${num(j().counts.labeled)} of ${imagesText(j().counts.images)} labeled` : 'No images yet'}</span>}
-            actions={() => (
+            actions={() => phone.current ? (
+              <>{datasetNext.get() ? <Button variant="primary" icon={Database} onclick={() => datasetOpen.set(true)}>Create dataset</Button> : null}<Menu label="More job actions" items={phoneItems.get()} /></>
+            ) : (
               <>
-                {phone.current ? (
-                  <>
-                    {datasetNext.get() ? <Button variant="primary" icon={Database} onclick={() => datasetOpen.set(true)}>Create dataset</Button> : null}
-                    <Menu label="More job actions" items={phoneItems.get()} />
-                  </>
-                ) : (
-                  <>
-                    <Gate reason={datasetWhy.get()}>
-                      {(why) => <Button variant={datasetNext.get() ? 'primary' : 'secondary'} icon={Database} disabled={!!why()} aria-describedby={why()} onclick={() => datasetOpen.set(true)}>Create dataset</Button>}
-                    </Gate>
-                    <Menu label="More job actions" items={editItems} />
-                  </>
-                )}
+                <Gate reason={datasetWhy.get()}>{(why) => <Button variant={datasetNext.get() ? 'primary' : 'secondary'} icon={Database} disabled={!!why()} aria-describedby={why()} onclick={() => datasetOpen.set(true)}>Create dataset</Button>}</Gate>
+                <Menu label="More job actions" items={editItems} />
               </>
             )}
           >
@@ -302,21 +275,9 @@ export default function LabelJob() {
           <DatasetDialog bind:open={datasetOpen} job={j()} oncreated={created} />
           <JobDialog bind:open={editOpen} job={j()} hasBoxes={live.images.some((i) => i.boxes.length > 0)} onsave={(change) => live.act(() => hub.api.updateLabelJob(j().id, change))} />
 
-          <Dialog
-            bind:open={stopOpen} onbeforeclose={() => !stopBusy.peek()} size="sm" status={stopStatus} title={`Stop labeling ${j().name}?`}
-            description="The agent's calls in flight end, and the images they held keep the labels they had. What it has labeled so far stays."
-            footer={() => (<><Button disabled={stopBusy.get()} onclick={() => !stopBusy.peek() && stopOpen.set(false)}>Keep labeling</Button><Button variant="destructive" icon={Square} loading={stopBusy.get()} onclick={stop}>Stop</Button></>)}
-          />
-          <Dialog
-            bind:open={againOpen} onbeforeclose={() => !starting.peek()} size="sm" status={againStatus} title={`Label all ${imagesText(j().counts.images)} again?`}
-            description={`${choice.agent ? AGENT_NAME[choice.agent.id] : 'The agent'} labels every image again. The labels they have now, hand-drawn ones too, are replaced.`}
-            footer={() => (<><Button disabled={starting.get()} onclick={() => !starting.peek() && againOpen.set(false)}>Cancel</Button><Button variant="destructive" icon={RotateCw} loading={starting.get()} onclick={() => start('all')}>Label all again</Button></>)}
-          />
-          <Dialog
-            bind:open={deleteOpen} onbeforeclose={() => !deleteBusy.peek()} size="sm" status={deleteStatus} title={`Delete ${j().name}?`}
-            description="Removes the job, its uploaded images and its labels. Images added from a folder stay on disk, and datasets made from this job are not touched."
-            footer={() => (<><Button disabled={deleteBusy.get()} onclick={() => !deleteBusy.peek() && deleteOpen.set(false)}>Cancel</Button><Button variant="destructive" icon={Trash} loading={deleteBusy.get()} onclick={remove}>Delete job</Button></>)}
-          />
+          <JobConfirm open={stopOpen} busy={stopBusy.get()} status={stopStatus} title={`Stop labeling ${j().name}?`} description="The agent's calls in flight end, and the images they held keep the labels they had. What it has labeled so far stays." cancelLabel="Keep labeling" confirmLabel="Stop" icon={Square} onConfirm={stop} />
+          <JobConfirm open={againOpen} busy={starting.get()} status={againStatus} title={`Label all ${imagesText(j().counts.images)} again?`} description={`${choice.agent ? AGENT_NAME[choice.agent.id] : 'The agent'} labels every image again. The labels they have now, hand-drawn ones too, are replaced.`} confirmLabel="Label all again" icon={RotateCw} onConfirm={() => start('all')} />
+          <JobConfirm open={deleteOpen} busy={deleteBusy.get()} status={deleteStatus} title={`Delete ${j().name}?`} description="Removes the job, its uploaded images and its labels. Images added from a folder stay on disk, and datasets made from this job are not touched." confirmLabel="Delete job" icon={Trash} onConfirm={remove} />
         </>
       )}
     </>
@@ -335,16 +296,6 @@ css`
   .sk-main { gap: var(--space-3); }
   .sk-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(172px, 1fr)); gap: var(--space-2); }
   .sk-tiles :global(.sk-tile) { aspect-ratio: 4 / 3; }
-  @media (max-width: 1023px) {
-    .work { grid-template-columns: minmax(0, 1fr); }
-    .rail { display: contents; }
-    .work:not(.review-first) .agent { order: -1; }
-    .logs { order: 1; --log-h: 300px; }
-    .sk-rail { order: -1; }
-    .sk-rail :global(.sk) { height: 280px; }
-  }
-  @media (max-width: 767px) {
-    .sk-page { padding: var(--space-4); }
-    .sk-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  }
+  @media (max-width: 1023px) { .work { grid-template-columns: minmax(0, 1fr); } .rail { display: contents; } .work:not(.review-first) .agent { order: -1; } .logs { order: 1; --log-h: 300px; } .sk-rail { order: -1; } .sk-rail :global(.sk) { height: 280px; } }
+  @media (max-width: 767px) { .sk-page { padding: var(--space-4); } .sk-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 `;

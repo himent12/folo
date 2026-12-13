@@ -66,12 +66,12 @@ function LoopsTab(props: { bench: Bench; loops: readonly BenchLoop[]; entries: r
     const p = l.config.pool;
     return p.kind === 'dataset' ? `${props.datasets?.find((d) => d.id === p.dataset_id)?.name ?? p.dataset_id} · ${p.split ?? 'train'}` : (props.jobs?.find((j) => j.id === p.job_id)?.name ?? 'a labeling job');
   };
-  const teacherArch = (l: BenchLoop) => {
-    const e = props.entries.find((x) => x.id === l.generations[0]?.entry_id);
-    return e?.contestant.kind === 'model' ? e.contestant.arch : null;
-  };
+  const teacherArch = (l: BenchLoop) => { const e = props.entries.find((x) => x.id === l.generations[0]?.entry_id); return e?.contestant.kind === 'model' ? e.contestant.arch : null; };
   const newLoopButton = (size?: 'sm') => (
     <Gate reason={props.offline ? OFFLINE_REASON : null}>{(why) => <Button size={size} icon={Plus} disabled={!!why()} aria-describedby={why()} onclick={props.onnew}>New loop</Button>}</Gate>
+  );
+  const failedCause = (l: () => BenchLoop, cls: string) => (
+    <>{l().status === 'failed' ? <span class={cls} data-fact><CodeText text={sentence(l().error ?? 'The loop failed.')} /></span> : null}</>
   );
 
   return (
@@ -92,7 +92,7 @@ function LoopsTab(props: { bench: Bench; loops: readonly BenchLoop[]; entries: r
                         <td class="lead">
                           <a class="name" href={href(path(l()))} onclick={(e) => e.stopPropagation()}>{l().name}</a>{' '}
                           <span class="sub"><Meta>{arch.get() ? <span>teacher <Ident value={arch.get()!} /></span> : null}{l().config.student?.arch ? <span>student <Ident value={l().config.student!.arch!} /></span> : null}<span>pool {pool(l())}</span></Meta></span>{' '}
-                          {l().status === 'failed' ? <span class="cause" data-fact><CodeText text={sentence(l().error ?? 'The loop failed.')} /></span> : null}
+                          {failedCause(l, 'cause')}
                         </td>
                         <td><StatusBadge plain state={loopStatus(l())} /></td>
                         <td><span class="gens">{s.get().length >= 2 ? <Sparkline values={s.get()} width={56} height={20} color="var(--text-secondary)" fill={false} /> : null}<span class="num g-text">{s.get().length ? s.get().map(scoreText).join(' → ') : <NoValue label={isLoopActive(l()) ? 'no score yet' : 'no score'} />}</span></span></td>
@@ -116,7 +116,7 @@ function LoopsTab(props: { bench: Bench; loops: readonly BenchLoop[]; entries: r
                       <span class="m-main">
                         <span class="name truncate">{l().name}</span>
                         <span class="m-meta num"><Meta><span>{loopStatus(l()).label}</span>{s.get().length > 1 ? <span>{scoreText(s.get()[0]!)} → {scoreText(s.get().at(-1)!)}</span> : s.get().length ? <span>{scoreText(s.get()[0]!)}</span> : null}<span>{gens()} {gens() === 1 ? 'generation' : 'generations'}</span></Meta></span>
-                        {l().status === 'failed' ? <span class="m-cause" data-fact><CodeText text={sentence(l().error ?? 'The loop failed.')} /></span> : null}
+                        {failedCause(l, 'm-cause')}
                       </span>
                       <span class="m-side">{l().verdict ? <span class="verdict">{VERDICT[l().verdict!].word}</span> : <StatusBadge plain dotOnly state={loopStatus(l())} />}</span>
                     </a>
@@ -160,7 +160,7 @@ export default function Benchmark() {
     router.go(`/benchmarks/${encodeURIComponent(id.peek())}${q.toString() ? `?${q.toString()}` : ''}`, { replace: true });
   }
 
-  // ---------- plan editing ----------
+  // Plan editing
   const draft = signal<BenchPlan>({ conditions: [] }), typed = signal<Record<string, string>>({});
   const editable = computed(() => !!bench.get() && planEditable(live.entries));
   const dirty = computed(() => !!bench.get() && editable.get() && !samePlan(draft.get(), bench.get()!.plan));
@@ -215,13 +215,10 @@ export default function Benchmark() {
       toast.success('Plan saved', `${plan.conditions.length} conditions. It is fixed once the first entry runs.`);
       return true;
     } catch (e) {
-      if (hub.epoch !== epoch || hub.mode === 'connecting') return false;
       // page-level: Save plan error outside dialogs, or leave dialog closes on refused save in answer().
-      toast.error(e, 'Could not save the plan');
+      if (hub.epoch === epoch && hub.mode !== 'connecting') toast.error(e, 'Could not save the plan');
       return false;
-    } finally {
-      sent = null; saving.set(false);
-    }
+    } finally { sent = null; saving.set(false); }
   }
   const discard = () => { const b = bench.peek(); if (b && !saving.peek()) (draft.set(clonePlan(b.plan)), typed.set({})); };
 
@@ -237,14 +234,14 @@ export default function Benchmark() {
   }
   onWindow('beforeunload', (e: BeforeUnloadEvent) => { if (unsaved.peek()) e.preventDefault(); });
 
-  // ---------- entries, selection & actions ----------
+  // Entries, selection & actions
   const selected = signal<string[]>([]);
   effect(() => { const kept = keepSelection(selected.get(), live.entries); if (kept.length !== selected.get().length) untrack(() => selected.set(kept)); });
   const comparing = computed(() => selected.get().length >= 2);
-  function clearSelection() {
+  const clearSelection = () => {
     selected.set([]);
     (document.getElementById(`bn-tab-${tab.peek()}`) ?? document.querySelector<HTMLElement>('h1[data-route-focus]'))?.focus();
-  }
+  };
   onDocument('keydown', (e) => {
     const onCheckbox = e.target instanceof HTMLInputElement && e.target.type === 'checkbox';
     if (e.key !== 'Escape' || e.repeat || e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || (!onCheckbox && isTyping(e))) return;
@@ -272,35 +269,24 @@ export default function Benchmark() {
   const stopAct = useConfirmAction<BenchEntry | null>(null, ctx);
   const removeAct = useConfirmAction<BenchEntry | null>(null, ctx);
   const deleteAct = useConfirmAction(false, ctx);
-
-  const stopEntry = () => {
-    const b = bench.peek(), e = stopAct.open.peek();
+  const runEntryAct = (act: typeof stopAct, errTitle: string, fn: (b: Bench, e: BenchEntry) => Promise<(same: boolean) => void>) => {
+    const b = bench.peek(), e = act.open.peek();
     if (!b || !e) return;
-    const mark = live.mark();
-    void stopAct.run({
-      errTitle: 'Could not stop the entry', isOpen: () => stopAct.open.peek()?.id === e.id,
-      task: async () => {
-        const stopped = await hub.api.stopBenchEntry(b.id, e.id);
-        return (same) => { if (same) live.putEntry(stopped, mark); if (same && stopAct.open.peek()?.id === e.id) stopAct.open.set(null); };
-      },
-    });
+    void act.run({ errTitle, isOpen: () => act.open.peek()?.id === e.id, task: () => fn(b, e) });
   };
-  const removeEntry = () => {
-    const b = bench.peek(), e = removeAct.open.peek();
-    if (!b || !e) return;
-    void removeAct.run({
-      errTitle: 'Could not delete the entry', isOpen: () => removeAct.open.peek()?.id === e.id,
-      task: async () => {
-        await hub.api.deleteBenchEntry(b.id, e.id);
-        return (same) => {
-          if (same) live.dropEntry(e.id);
-          if (same && removeAct.open.peek()?.id === e.id) removeAct.open.set(null);
-          // page-level: confirm dialog closed above or moved off this benchmark.
-          toast.success(`Deleted ${e.name}`, 'Its result is gone from the leaderboard. The model and its files were not touched.');
-        };
-      },
-    });
-  };
+  const stopEntry = () => runEntryAct(stopAct, 'Could not stop the entry', async (b, e) => {
+    const mark = live.mark(), stopped = await hub.api.stopBenchEntry(b.id, e.id);
+    return (same) => { if (same) live.putEntry(stopped, mark); if (same && stopAct.open.peek()?.id === e.id) stopAct.open.set(null); };
+  });
+  const removeEntry = () => runEntryAct(removeAct, 'Could not delete the entry', async (b, e) => {
+    await hub.api.deleteBenchEntry(b.id, e.id);
+    return (same) => {
+      if (same) live.dropEntry(e.id);
+      if (same && removeAct.open.peek()?.id === e.id) removeAct.open.set(null);
+      // page-level: confirm dialog closed above or moved off this benchmark.
+      toast.success(`Deleted ${e.name}`, 'Its result is gone from the leaderboard. The model and its files were not touched.');
+    };
+  });
   const removeBench = () => {
     const b = bench.peek();
     if (!b) return;
@@ -519,17 +505,11 @@ css`
   .chev-cell { padding-right: var(--space-3); color: var(--text-tertiary); }
   .rows { display: none; }
   @media (min-width: 768px) and (max-width: 1023px) { .cmp-hint { display: none; } }
-  @media (max-width: 1023px) {
-    .about { flex-direction: column; gap: var(--space-2); }
-    .w-st { width: 160px; }
-    .w-sc { width: 200px; }
-    .w-v { width: 96px; }
-  }
+  @media (max-width: 1023px) { .about { flex-direction: column; gap: var(--space-2); } .w-st { width: 160px; } .w-sc { width: 200px; } .w-v { width: 96px; } }
   @media (max-width: 767px) {
     .sk-row { grid-template-columns: minmax(0, 1fr) 40px; height: 56px; }
-    .sk-row > :global(:nth-child(3)), .sk-plot { display: none; }
+    .sk-row > :global(:nth-child(3)), .sk-plot, .scroll { display: none; }
     .why { flex-basis: 100%; }
-    .scroll { display: none; }
     .rows { display: block; }
     .rows li + li { border-top: 1px solid var(--line-subtle); }
     .m-row { display: flex; align-items: center; gap: var(--space-3); width: 100%; min-height: 56px; padding: var(--space-2) var(--space-4); text-align: left; }
