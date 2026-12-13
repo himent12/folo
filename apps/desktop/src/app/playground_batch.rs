@@ -55,6 +55,13 @@ fn prepare_batch_input(
     }
 }
 
+fn truncate_batch(paths: &mut Vec<PathBuf>, truncated: &mut usize) {
+    if paths.len() > MAX_BATCH_FILES {
+        *truncated += paths.len() - MAX_BATCH_FILES;
+        paths.truncate(MAX_BATCH_FILES);
+    }
+}
+
 /// Collects all paths from a multi-file or folder picker; `None` when cancelled.
 pub(super) fn picked_paths(
     this: &folo_ui::WeakEntity<FoloApp>,
@@ -79,7 +86,13 @@ impl FoloApp {
             cx,
             |this, paths, req, window, cx| {
                 if let Some(dir) = paths.into_iter().next() {
-                    this.open_play_folder(dir, req, window, cx);
+                    this.scan_and_apply_batch(
+                        req,
+                        "No supported images in that folder",
+                        move || scan_image_folder(&dir),
+                        window,
+                        cx,
+                    );
                 }
             },
         );
@@ -93,52 +106,28 @@ impl FoloApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.play_batch.load_gen += 1;
-        let (load_gen, handle) = (self.play_batch.load_gen, window.window_handle());
-        cx.spawn(async move |this, cx| {
-            let scanned = cx.background_executor().spawn(async move { scan() }).await;
-            handle
-                .update(cx, |_, window, cx| {
-                    this.update(cx, |this, cx| {
-                        if this.play_batch.load_gen != load_gen || req.ticket != this.play_open_seq {
-                            return;
-                        }
-                        match scanned {
-                            Ok((paths, truncated)) if !paths.is_empty() => {
-                                this.apply_file_batch(paths, truncated, req, window, cx)
-                            }
-                            Ok(_) => this.toast(
-                                Tone::Neutral,
-                                empty_title,
-                                Some(format!("Use {} files.", super::IMAGE_FORMATS).into()),
-                                cx,
-                            ),
-                            Err(e) => this.toast_api_err(e, cx),
-                        }
-                    })
-                })
-                .ok();
-        })
-        .detach();
-    }
-
-    /// Scans `dir` off the UI thread and loads its supported images into Playground.
-    pub(super) fn open_play_folder(
-        &mut self,
-        dir: PathBuf,
-        req: OpenRequest,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if req.ticket == self.play_open_seq {
-            self.scan_and_apply_batch(
-                req,
-                "No supported images in that folder",
-                move || scan_image_folder(&dir),
-                window,
-                cx,
-            );
+        if req.ticket != self.play_open_seq {
+            return;
         }
+        self.play_batch.load_gen += 1;
+        let load_gen = self.play_batch.load_gen;
+        self.spawn_bg_window(window, cx, scan, move |this, scanned, window, cx| {
+            if this.play_batch.load_gen != load_gen || req.ticket != this.play_open_seq {
+                return;
+            }
+            match scanned {
+                Ok((paths, truncated)) if !paths.is_empty() => {
+                    this.apply_file_batch(paths, truncated, req, window, cx)
+                }
+                Ok(_) => this.toast(
+                    Tone::Neutral,
+                    empty_title,
+                    Some(format!("Use {} files.", super::IMAGE_FORMATS).into()),
+                    cx,
+                ),
+                Err(e) => this.toast_api_err(e, cx),
+            }
+        });
     }
 
     /// Opens picked/dropped files or folders in Playground (single image, folder scan, or batch).
@@ -152,19 +141,22 @@ impl FoloApp {
         if paths.is_empty() || req.ticket != self.play_open_seq {
             return;
         }
-        if paths.len() == 1 {
-            let p = paths.into_iter().next().unwrap();
-            return if p.is_dir() {
-                self.open_play_folder(p, req, window, cx)
-            } else {
-                self.open_play_file(p, req, window, cx)
-            };
+        if paths.len() == 1 && !paths[0].is_dir() {
+            return self.open_play_file(paths.into_iter().next().unwrap(), req, window, cx);
         }
         if paths.iter().any(|p| p.is_dir()) {
+            let empty_title = if paths.len() == 1 {
+                "No supported images in that folder"
+            } else {
+                "No supported images found"
+            };
             return self.scan_and_apply_batch(
                 req,
-                "No supported images found",
+                empty_title,
                 move || {
+                    if paths.len() == 1 {
+                        return scan_image_folder(&paths[0]);
+                    }
                     let (mut out, mut truncated) = (Vec::new(), 0usize);
                     for p in paths {
                         if p.is_dir() {
@@ -176,10 +168,7 @@ impl FoloApp {
                             out.push(p);
                         }
                     }
-                    if out.len() > MAX_BATCH_FILES {
-                        truncated += out.len() - MAX_BATCH_FILES;
-                        out.truncate(MAX_BATCH_FILES);
-                    }
+                    truncate_batch(&mut out, &mut truncated);
                     Ok((out, truncated))
                 },
                 window,
@@ -192,7 +181,7 @@ impl FoloApp {
     fn apply_file_batch(
         &mut self,
         paths: Vec<PathBuf>,
-        extra_truncated: usize,
+        mut truncated: usize,
         req: OpenRequest,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -205,12 +194,9 @@ impl FoloApp {
         }
         let (mut supported, mut rejected) = (paths, 0usize);
         supported.retain(|p| {
-            if is_supported_image_ext(p) {
-                true
-            } else {
-                rejected += 1;
-                false
-            }
+            let ok = is_supported_image_ext(p);
+            rejected += usize::from(!ok);
+            ok
         });
         if supported.is_empty() {
             return self.toast(
@@ -235,11 +221,7 @@ impl FoloApp {
         if single {
             return self.open_play_file(supported.into_iter().next().unwrap(), req, window, cx);
         }
-        let mut truncated = extra_truncated;
-        if supported.len() > MAX_BATCH_FILES {
-            truncated += supported.len() - MAX_BATCH_FILES;
-            supported.truncate(MAX_BATCH_FILES);
-        }
+        truncate_batch(&mut supported, &mut truncated);
         if truncated > 0 {
             self.toast(
                 Tone::Info,
@@ -398,8 +380,7 @@ impl FoloApp {
         if matches!(filter, BatchQaFilter::ByClass(_)) {
             self.play_class = None;
         }
-        self.clear_play_hover();
-        self.play_compare.clear_hover();
+        self.clear_all_play_hover();
         if !self.reconcile_play_batch_active(cx) {
             cx.notify();
         }
@@ -427,7 +408,6 @@ impl FoloApp {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finish_batch_item_load(
         &mut self,
         seq: u64,
@@ -435,7 +415,6 @@ impl FoloApp {
         idx: usize,
         thumb: Option<ImgKey>,
         r: ApiResult<PlayImage>,
-        dataset_err_title: bool,
         cx: &mut Context<Self>,
     ) {
         if seq != self.play_load_seq || batch_id != self.play_batch.batch_id {
@@ -459,7 +438,7 @@ impl FoloApp {
                 if let Some(slot) = self.play_batch.items.get_mut(idx) {
                     slot.status = BatchItemStatus::Failed(e.message.clone());
                 }
-                if dataset_err_title {
+                if thumb.is_some() {
                     self.toast(Tone::Danger, "Could not open the image", Some(e.message.into()), cx);
                 } else {
                     self.toast_api_err(e, cx);
@@ -483,25 +462,19 @@ impl FoloApp {
                     move |api| {
                         fetch_dataset_play_image(api, dataset_id, image_id, name, Some((batch_id, idx)))
                     },
-                    move |this, r, cx| {
-                        this.finish_batch_item_load(seq, batch_id, idx, Some(thumb), r, true, cx)
-                    },
+                    move |this, r, cx| this.finish_batch_item_load(seq, batch_id, idx, Some(thumb), r, cx),
                 );
             }
             PlayBatchSource::File(path) => {
                 self.play_loading = Some(None);
-                let read = cx
-                    .background_executor()
-                    .spawn(async move { read_local_play_image(&path, name, Some((batch_id, idx)), false) });
-                cx.spawn(async move |this, cx| {
-                    let r = read.await;
-                    this.update(cx, |this, cx| {
-                        this.finish_batch_item_load(seq, batch_id, idx, None, r, false, cx);
+                self.spawn_bg(
+                    cx,
+                    move || read_local_play_image(&path, name, Some((batch_id, idx)), false),
+                    move |this, r, cx| {
+                        this.finish_batch_item_load(seq, batch_id, idx, None, r, cx);
                         cx.notify();
-                    })
-                    .ok();
-                })
-                .detach();
+                    },
+                );
             }
         }
     }
@@ -651,6 +624,7 @@ impl FoloApp {
             self.play_batch.cancel();
             return;
         }
+        self.note_unreachable(&r);
         match r {
             Ok(res) => {
                 let stage_matches = self.play_image.as_ref().is_some_and(|i| {
@@ -668,12 +642,7 @@ impl FoloApp {
                 self.play_batch.items[idx].status = BatchItemStatus::Done(res);
                 self.reconcile_play_batch_active(cx);
             }
-            Err(e) => {
-                if e.code == "server_unreachable" {
-                    self.store.note_reachability(Some(&e));
-                }
-                self.play_batch.items[idx].status = BatchItemStatus::Failed(e.message);
-            }
+            Err(e) => self.play_batch.items[idx].status = BatchItemStatus::Failed(e.message),
         }
         let e2e = self.play_a_e2e();
         if let Some(next_idx) = self.next_pending_batch_index(idx + 1, model_id, e2e) {
@@ -703,15 +672,13 @@ impl FoloApp {
     fn export_batch_text(
         &mut self,
         built: Option<anyhow::Result<(String, String, String)>>,
-        empty_title: &'static str,
-        empty_body: &'static str,
-        ok_title: &'static str,
-        err_title: &'static str,
+        empty: (&'static str, &'static str),
+        titles: (&'static str, &'static str),
         cx: &mut Context<Self>,
     ) {
         match built {
-            Some(res) => self.save_text_export(res, ok_title, err_title, cx),
-            None => self.toast(Tone::Neutral, empty_title, Some(empty_body.into()), cx),
+            Some(res) => self.save_text_export(res, titles.0, titles.1, cx),
+            None => self.toast(Tone::Neutral, empty.0, Some(empty.1.into()), cx),
         }
     }
 
@@ -719,10 +686,8 @@ impl FoloApp {
         let built = self.build_play_batch_export_json();
         self.export_batch_text(
             built,
-            "Nothing to export yet",
-            "Run at least one batch image first.",
-            "Exported Batch JSON",
-            "Batch JSON export failed",
+            ("Nothing to export yet", "Run at least one batch image first."),
+            ("Exported Batch JSON", "Batch JSON export failed"),
             cx,
         );
     }
@@ -731,10 +696,8 @@ impl FoloApp {
         let built = self.build_play_batch_export_csv().map(Ok);
         self.export_batch_text(
             built,
-            "Nothing to export yet",
-            "Run at least one batch image first.",
-            "Exported Batch CSV",
-            "Batch CSV export failed",
+            ("Nothing to export yet", "Run at least one batch image first."),
+            ("Exported Batch CSV", "Batch CSV export failed"),
             cx,
         );
     }
@@ -743,10 +706,8 @@ impl FoloApp {
         let built = self.build_play_batch_summary_csv().map(Ok);
         self.export_batch_text(
             built,
-            "Nothing to export",
-            "No batch images match the active QA filter.",
-            "Exported Batch Summary CSV",
-            "Batch Summary CSV export failed",
+            ("Nothing to export", "No batch images match the active QA filter."),
+            ("Exported Batch Summary CSV", "Batch Summary CSV export failed"),
             cx,
         );
     }

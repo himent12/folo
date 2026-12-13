@@ -32,7 +32,24 @@ fn sub_nr(
     })
 }
 
+fn set_form_arch(f: &mut NewRunForm, arch: ModelArch) {
+    f.arch_family = arch.family;
+    f.arch = ARCHS.iter().position(|a| *a == arch.scale).unwrap_or(f.arch);
+}
+
 impl FoloApp {
+    fn is_cloud_run(&self, f: &NewRunForm) -> bool {
+        self.cloud_on() && f.run_on.is_some()
+    }
+
+    fn probe_new_run_sources(&mut self, run_id: Option<&str>, weights: Option<&str>, cx: &mut Context<Self>) {
+        if let Some(rid) = run_id {
+            self.probe_run_arch(rid, cx);
+        }
+        if let Some(wid) = weights {
+            self.probe_model_arch(wid, cx);
+        }
+    }
     fn toast_once_with(
         &mut self,
         tone: Tone,
@@ -110,10 +127,7 @@ impl FoloApp {
             (f.source_run_id, f.arch_touched) = (Some(run.id.clone()), false);
         }
         self.probe_missing_model_archs(cx);
-        self.probe_run_arch(&run.id, cx);
-        if let Some(w) = config.weights.as_deref() {
-            self.probe_model_arch(w, cx);
-        }
+        self.probe_new_run_sources(Some(&run.id), config.weights.as_deref(), cx);
     }
 
     /// Opens the New run dialog prefilled from a `TrainConfig` and canonical `ModelArch`.
@@ -130,8 +144,7 @@ impl FoloApp {
             again_run_name(&config.name, self.store.runs.ready().map(Vec::as_slice).unwrap_or_default());
         let cloud_on = self.cloud_on();
         if let Some(f) = self.new_run.as_mut() {
-            f.arch_family = arch.family;
-            f.arch = ARCHS.iter().position(|a| *a == arch.scale).unwrap_or(f.arch);
+            set_form_arch(f, arch);
             f.epochs = config.epochs as f32;
             (f.batch, f.custom_batch) = BATCHES
                 .iter()
@@ -228,12 +241,7 @@ impl FoloApp {
             let (draft_run, draft_weights) = (draft.source_run_id.clone(), draft.weights.clone());
             self.new_run = Some(draft);
             self.sync_new_run_arch_after_probe(cx);
-            if let Some(rid) = draft_run.as_deref() {
-                self.probe_run_arch(rid, cx);
-            }
-            if let Some(wid) = draft_weights.as_deref() {
-                self.probe_model_arch(wid, cx);
-            }
+            self.probe_new_run_sources(draft_run.as_deref(), draft_weights.as_deref(), cx);
             self.nr_recheck_dataset(cx);
             window.focus(&fh);
             return cx.notify();
@@ -397,8 +405,7 @@ impl FoloApp {
             && let Some(f) = self.new_run.as_mut()
             && f.model_arch() != arch
         {
-            f.arch_family = arch.family;
-            f.arch = ARCHS.iter().position(|a| *a == arch.scale).unwrap_or(f.arch);
+            set_form_arch(f, arch);
             self.resuggest_run_name(cx);
             self.ensure_estimate(cx);
         }
@@ -426,7 +433,7 @@ impl FoloApp {
         let f = self.new_run.as_ref().filter(|f| f.arch_family.is_v2())?;
         if self.store.system.ready().is_some() && !self.store.supports_folo2() {
             Some("This server does not support FOLO v2 (folo2_arch). Switch to FOLO v1.")
-        } else if self.cloud_on() && f.run_on.is_some() {
+        } else if self.is_cloud_run(f) {
             Some("FOLO v2 training is local-only for now — switch to Local or FOLO v1.")
         } else {
             None
@@ -577,16 +584,11 @@ impl FoloApp {
         if self.frozen {
             return self.request_estimate(key, config, arch, cx);
         }
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(250)).await;
-            this.update(cx, |this, cx| {
-                if this.nr_estimate_gen == generation {
-                    this.request_estimate(key, config, arch, cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
+        self.spawn_after(Duration::from_millis(250), cx, move |this, cx| {
+            if this.nr_estimate_gen == generation {
+                this.request_estimate(key, config, arch, cx);
+            }
+        });
     }
 
     fn request_estimate(
@@ -626,19 +628,19 @@ impl FoloApp {
                 _ => "It starts when the current run finishes.".to_string(),
             }
         });
-        if let Some(on) = cloud {
-            self.toast(
+        let (tone, title, body, action) = if let Some(on) = cloud {
+            self.refresh_instances(cx);
+            (
                 Tone::Accent,
                 format!("Launching {name}"),
-                Some(format!("On {on}: the instance starts, then the data uploads.").into()),
-                cx,
-            );
-            self.refresh_instances(cx);
+                format!("On {on}: the instance starts, then the data uploads."),
+                None,
+            )
         } else if let Some(wait) = wait {
-            self.toast_with(
+            (
                 Tone::Info,
                 format!("Queued {name}"),
-                Some(wait.into()),
+                wait,
                 Some((
                     "View queue".into(),
                     act(|this, w, cx| {
@@ -646,16 +648,11 @@ impl FoloApp {
                         this.reset_run_filters(super::RunFilter::Active, cx);
                     }),
                 )),
-                cx,
-            );
+            )
         } else {
-            self.toast(
-                Tone::Accent,
-                format!("Started {name}"),
-                Some("Live metrics stream into the dashboard.".into()),
-                cx,
-            );
-        }
+            (Tone::Accent, format!("Started {name}"), "Live metrics stream into the dashboard.".into(), None)
+        };
+        self.toast_with(tone, title, Some(body.into()), action, cx);
     }
 
     pub fn submit_new_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -745,7 +742,7 @@ impl FoloApp {
 
     fn nr_device_local_gone(&self) -> Option<String> {
         let f = self.new_run.as_ref()?;
-        if self.cloud_on() && f.run_on.is_some() {
+        if self.is_cloud_run(f) {
             return None;
         }
         let gpus = self.known_gpu_count();
@@ -769,7 +766,7 @@ impl FoloApp {
             return Some(why);
         }
         let f = self.new_run.as_ref()?;
-        if self.cloud_on() && f.run_on.is_some() {
+        if self.is_cloud_run(f) {
             return None;
         }
         let (key, _, _) = self.estimate_key(cx)?;

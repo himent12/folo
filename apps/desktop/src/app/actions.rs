@@ -14,26 +14,35 @@ impl FoloApp {
         self.store.runs.ready_mut()?.iter_mut().find(|r| r.id == id)
     }
 
+    fn require_server(&mut self, title: &'static str, body: &'static str, cx: &mut Context<Self>) -> bool {
+        if self.server_mode == ServerMode::Mock {
+            self.toast(Tone::Info, title, Some(body.into()), cx);
+            return false;
+        }
+        true
+    }
+
+    fn replace_run(&mut self, run: Run, cx: &mut Context<Self>) {
+        if let Some(slot) = self.store.runs.ready_mut().and_then(|l| l.iter_mut().find(|r| r.id == run.id)) {
+            *slot = run;
+        }
+        self.changed_here(List::Runs, cx);
+    }
+
     /// Opens the Generate synthetic dataset dialog (or explains why it needs `folo serve`).
     pub fn open_synth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.server_mode == ServerMode::Mock {
-            return self.toast(
-                Tone::Info,
-                "Synthetic datasets need folo serve",
-                Some("Run `folo dataset synth`, or connect to folo serve in Settings.".into()),
-                cx,
-            );
+        if !self.require_server(
+            "Synthetic datasets need folo serve",
+            "Run `folo dataset synth`, or connect to folo serve in Settings.",
+            cx,
+        ) {
+            return;
         }
         self.remember_focus(window, cx);
-        let taken: Vec<&str> = self
-            .store
-            .datasets
-            .ready()
-            .map(|d| d.iter().map(|d| d.name.as_str()).collect())
-            .unwrap_or_default();
+        let datasets = self.store.datasets.ready().map(Vec::as_slice).unwrap_or_default();
         let default_name = (1..)
             .map(|n| if n == 1 { "shapes".to_string() } else { format!("shapes-{n}") })
-            .find(|n| !taken.contains(&n.as_str()))
+            .find(|n| !datasets.iter().any(|d| d.name == *n))
             .unwrap_or_default();
         let (name, images) = (text_input("shapes", default_name, cx), text_input("1000", "1000", cx));
         window.focus(&name.read(cx).focus_handle(cx));
@@ -105,13 +114,12 @@ impl FoloApp {
 
     /// Prompts for a local dataset folder and registers it with `folo serve`.
     pub fn add_dataset_folder(&mut self, cx: &mut Context<Self>) {
-        if self.server_mode == ServerMode::Mock {
-            return self.toast(
-                Tone::Info,
-                "Registering folders needs folo serve",
-                Some("The built-in demo has a fixed set of datasets.".into()),
-                cx,
-            );
+        if !self.require_server(
+            "Registering folders needs folo serve",
+            "The built-in demo has a fixed set of datasets.",
+            cx,
+        ) {
+            return;
         }
         let rx = cx.prompt_for_paths(folo_ui::PathPromptOptions {
             files: false,
@@ -183,10 +191,7 @@ impl FoloApp {
             move |this, r, cx| match r {
                 Ok(run) => {
                     let (rid, name) = (run.id.clone(), run.name.clone());
-                    if let Some(slot) = this.run_mut(&rid) {
-                        *slot = run;
-                    }
-                    this.changed_here(List::Runs, cx);
+                    this.replace_run(run, cx);
                     this.reset_run_stream(&rid);
                     this.store.reset_for_resume(&rid);
                     for what in ["metrics", "logs", "samples"] {
@@ -217,10 +222,7 @@ impl FoloApp {
             move |this, r, cx| match r {
                 Ok(run) => {
                     let (name, started) = (run.name.clone(), run.status != RunStatus::Queued);
-                    if let Some(slot) = this.run_mut(&run.id.clone()) {
-                        *slot = run;
-                    }
-                    this.changed_here(List::Runs, cx);
+                    this.replace_run(run, cx);
                     let title =
                         if started { format!("Started {name}") } else { format!("{name} starts next") };
                     this.toast(Tone::Neutral, title, None, cx);
@@ -240,19 +242,16 @@ impl FoloApp {
     /// Executes the confirmed deletion of a run or dataset.
     pub fn delete_confirmed(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.confirm_delete.take() else { return };
-        let name = match &target {
-            DeleteTarget::Run(id) => self.store.run(id).map_or(id.clone(), |r| r.name.clone()),
+        let (name, files, images) = match &target {
+            DeleteTarget::Run(id) => (self.store.run(id).map_or(id.clone(), |r| r.name.clone()), false, None),
             DeleteTarget::Dataset(id) => {
-                self.store.dataset_summary(id).map_or(id.clone(), |d| d.name.clone())
+                let ds = self.store.dataset_summary(id);
+                (
+                    ds.map_or(id.clone(), |d| d.name.clone()),
+                    self.delete_files && self.dataset_files_deletable(id),
+                    ds.map(|d| counted(d.splits.total(), "generated image", "generated images")),
+                )
             }
-        };
-        let files = matches!(&target, DeleteTarget::Dataset(id) if self.delete_files && self.dataset_files_deletable(id));
-        let images = match &target {
-            DeleteTarget::Dataset(id) => self
-                .store
-                .dataset_summary(id)
-                .map(|d| counted(d.splits.total(), "generated image", "generated images")),
-            DeleteTarget::Run(_) => None,
         };
         let call = target.clone();
         self.fetch(
@@ -316,26 +315,19 @@ impl FoloApp {
                 m.id.clone()
             })
             .collect();
-        if self.play_model_made_by(id, &made) {
-            let name = self.play_model.as_ref().and_then(|m| self.deleted.get(m)).cloned();
-            self.drop_play_model(name);
-        }
-        if self.play_model_b_made_by(id, &made) {
-            let name = self.play_compare.model_b.as_ref().and_then(|m| self.deleted.get(m)).cloned();
-            self.drop_play_model_b(name);
-        }
+        self.drop_play_models_for_run(id, &made);
         if let Some(models) = self.store.models.ready_mut() {
             models.retain(|m| !made.contains(&m.id));
         }
         self.reconcile_play_model(cx);
-        self.changed_here(List::Models, cx);
-        self.close_menus();
-        self.leave_deleted();
+        self.finish_forget(List::Models, cx);
     }
 
-    fn leave_deleted(&mut self) {
-        if let Some((_, list)) = super::navigation::deleted_route(&self.deleted, &self.route) {
-            self.route_pending = Some(list);
+    fn finish_forget(&mut self, list: List, cx: &mut Context<Self>) {
+        self.changed_here(list, cx);
+        self.close_menus();
+        if let Some((_, dest)) = super::navigation::deleted_route(&self.deleted, &self.route) {
+            self.route_pending = Some(dest);
         }
     }
 
@@ -347,9 +339,7 @@ impl FoloApp {
         if let Some(list) = self.store.datasets.ready_mut() {
             list.retain(|d| d.id != id);
         }
-        self.changed_here(List::Datasets, cx);
-        self.close_menus();
-        self.leave_deleted();
+        self.finish_forget(List::Datasets, cx);
     }
 
     /// Removes a queued run that has not started yet.
@@ -445,10 +435,10 @@ impl FoloApp {
                         let (v, u) = bytes(res.bytes);
                         let shown_path = if local_file { display_path(&res.path) } else { res.path.clone() };
                         let action = if local_file {
-                            let path = res.path;
+                            let p = res.path;
                             Some((
                                 "Show in folder".into(),
-                                act(move |_, _, cx| cx.reveal_path(std::path::Path::new(&path))),
+                                act(move |_, _, cx| cx.reveal_path(std::path::Path::new(&p))),
                             ))
                         } else {
                             download_url
@@ -562,21 +552,12 @@ mod tests {
                 && body.contains("“Also delete” off")
                 && !body.contains("files=true")
         );
+        let active_msg = "run a is queued or training";
+        let active_hint = Some("wait for it to end, or stop it first");
+        let active_want = "run a is queued or training. Wait for it to end, or stop it first";
         for (code, msg, hint, files, want) in [
-            (
-                "run_active",
-                "run a is queued or training",
-                Some("wait for it to end, or stop it first"),
-                false,
-                "run a is queued or training. Wait for it to end, or stop it first",
-            ),
-            (
-                "run_active",
-                "run a is queued or training",
-                Some("wait for it to end, or stop it first"),
-                true,
-                "run a is queued or training. Wait for it to end, or stop it first",
-            ),
+            ("run_active", active_msg, active_hint, false, active_want),
+            ("run_active", active_msg, active_hint, true, active_want),
             (
                 "run_active",
                 "run 'a' is still active",
