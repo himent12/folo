@@ -23,8 +23,10 @@ fn invalid_filter(message: impl Into<String>) -> CliError {
 
 fn build_filter_config(args: &FilterArgs) -> Result<FilterConfig, CliError> {
     for (flag, val) in [("--min-box-area", args.min_box_area), ("--max-box-area", args.max_box_area)] {
-        if val.is_some_and(|v| !bounds::UNIT_INTERVAL.contains_f64(f64::from(v))) {
-            return Err(invalid_filter(format!("{flag} must be in 0..=1, got {}", val.unwrap())));
+        if let Some(v) = val
+            && !bounds::UNIT_INTERVAL.contains_f64(f64::from(v))
+        {
+            return Err(invalid_filter(format!("{flag} must be in 0..=1, got {v}")));
         }
     }
     for (flag, val) in [
@@ -33,8 +35,10 @@ fn build_filter_config(args: &FilterArgs) -> Result<FilterConfig, CliError> {
         ("--min-box-height", args.min_box_height),
         ("--max-box-height", args.max_box_height),
     ] {
-        if val.is_some_and(|v| !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(v))) {
-            return Err(invalid_filter(format!("{flag} must be finite and >= 0, got {}", val.unwrap())));
+        if let Some(v) = val
+            && !bounds::NON_NEGATIVE_FLOAT.contains_f64(f64::from(v))
+        {
+            return Err(invalid_filter(format!("{flag} must be finite and >= 0, got {v}")));
         }
     }
     for (flag, val) in [
@@ -43,8 +47,10 @@ fn build_filter_config(args: &FilterArgs) -> Result<FilterConfig, CliError> {
         ("--min-image-height", args.min_image_height),
         ("--max-image-height", args.max_image_height),
     ] {
-        if val.is_some_and(|v| !bounds::POSITIVE_INT.contains_u64(u64::from(v))) {
-            return Err(invalid_filter(format!("{flag} must be at least 1, got {}", val.unwrap())));
+        if let Some(v) = val
+            && !bounds::POSITIVE_INT.contains_u64(u64::from(v))
+        {
+            return Err(invalid_filter(format!("{flag} must be at least 1, got {v}")));
         }
     }
     let cfg = FilterConfig {

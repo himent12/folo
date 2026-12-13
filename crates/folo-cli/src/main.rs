@@ -65,20 +65,20 @@ fn parse() -> Result<Cli, clap::Error> {
     let mut cli = Cli::from_arg_matches(&matches)?;
     match (&mut cli.command, matches.subcommand()) {
         (Command::Train(t), Some(("train", m))) => t.explicit = explicit_args(m),
-        (Command::World(cli::WorldArgs { command: cli::WorldCommand::Train(t) }), Some(("world", wm)))
-            if let Some(("train", m)) = wm.subcommand() =>
-        {
-            t.explicit = explicit_args(m);
+        (Command::World(cli::WorldArgs { command: cli::WorldCommand::Train(t) }), Some(("world", wm))) => {
+            if let Some(("train", m)) = wm.subcommand() {
+                t.explicit = explicit_args(m);
+            }
         }
-        (Command::Omni(cli::OmniArgs { command: cli::OmniCommand::Train(t) }), Some(("omni", om)))
-            if let Some(("train", m)) = om.subcommand() =>
-        {
-            t.explicit = explicit_args(m);
+        (Command::Omni(cli::OmniArgs { command: cli::OmniCommand::Train(t) }), Some(("omni", om))) => {
+            if let Some(("train", m)) = om.subcommand() {
+                t.explicit = explicit_args(m);
+            }
         }
-        (Command::Omni(cli::OmniArgs { command: cli::OmniCommand::RlTrain(t) }), Some(("omni", om)))
-            if let Some(("rl-train", m)) = om.subcommand() =>
-        {
-            t.explicit = explicit_args(m);
+        (Command::Omni(cli::OmniArgs { command: cli::OmniCommand::RlTrain(t) }), Some(("omni", om))) => {
+            if let Some(("rl-train", m)) = om.subcommand() {
+                t.explicit = explicit_args(m);
+            }
         }
         _ => {}
     }
@@ -646,6 +646,22 @@ mod tests {
             (&find_arg(&predict, "model")["bounds"], &find_arg(&predict, "half")["bounds"]),
             (&Value::Null, &Value::Null)
         );
+        for (path, arg, want) in [
+            (&["predict"][..], "conf", json!({ "minimum": 0.0, "maximum": 1.0 })),
+            (&["predict"], "imgsz", json!({ "minimum": 32, "maximum": 8192, "multiple_of": 32 })),
+            (&["train"], "epochs", json!({ "minimum": 1, "maximum": 10_000 })),
+            (&["train"], "lr0", json!({ "exclusive_minimum": 0.0, "exclusive_maximum": 10.0 })),
+            (&["quantize"], "tail", json!({ "exclusive_minimum": 0.0, "exclusive_maximum": 0.5 })),
+            (&["bench", "create"], "seed", json!({ "minimum": 0, "maximum": 9_007_199_254_740_991u64 })),
+        ] {
+            assert_eq!(find_arg(&describe_path(path), arg)["bounds"], want, "{path:?} {arg}");
+        }
+        let compare = describe_path(&["bench", "compare"]);
+        let min_delta = find_arg(&compare, "min_delta");
+        assert_eq!(
+            (&min_delta["default"], &min_delta["requires"]),
+            (&json!("0.0"), &json!(["--fail-on-regression"]))
+        );
         for (path, arg_name, needle) in [
             (&["predict"][..], "conf", "[0..=1]"),
             (&["predict"], "imgsz", "[32..=8192, multiple of 32]"),
@@ -659,7 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn arg_bounds_table_matches_clap_tree_and_defaults() {
+    fn arg_bounds_and_requires_tables_match_clap_tree_and_defaults() {
         let root = Cli::command();
         let all = describe::describe(&root, &[], false).unwrap();
         let mut seen = BTreeSet::new();
