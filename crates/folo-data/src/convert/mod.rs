@@ -83,8 +83,8 @@ pub fn convert(ds: &LoadedDataset, out: &Path, to: Format) -> Result<Converted> 
         mkdir(&img_dir)?;
         mkdir(&lbl_dir)?;
         let names = unique_names(d.entries().iter().map(|e| e.image.as_path()));
+        d.entries().par_iter().zip(&names).try_for_each(|(e, name)| copy(&e.image, &img_dir.join(name)))?;
         d.entries().par_iter().zip(&names).try_for_each(|(e, name)| {
-            copy(&e.image, &img_dir.join(name))?;
             let p = lbl_dir.join(Path::new(name).with_extension("txt"));
             std::fs::write(&p, format_yolo_labels(&e.boxes)).map_err(|err| DataError::io(&p, err))
         })?;

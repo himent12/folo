@@ -245,7 +245,11 @@ mod tests {
             .unwrap();
         assert_eq!((p.boxes.len(), p.boxes[0], p.boxes[1].class), (2, BBox::new(0, 0.5, 0.5, 0.2, 0.4), 1));
         assert!(
-            (p.boxes[1].cx - 0.2).abs() < 1e-6 && (p.boxes[1].cy - 0.3).abs() < 1e-6 && p.warnings.is_empty()
+            (p.boxes[1].cx - 0.2).abs() < 1e-6
+                && (p.boxes[1].cy - 0.3).abs() < 1e-6
+                && (p.boxes[1].w - 0.2).abs() < 1e-6
+                && (p.boxes[1].h - 0.4).abs() < 1e-6
+                && p.warnings.is_empty()
         );
 
         for (line, nc) in [
@@ -261,9 +265,11 @@ mod tests {
         ] {
             assert_eq!(parse_yolo(line, nc).unwrap_err().0, 1, "{line:?}");
         }
-        assert!(parse_yolo("0 0.5 0.5 -0.1 0.2\n", None).unwrap_err().1.contains("negative box size"));
+        let neg_err = parse_yolo("0 0.5 0.5 -0.1 0.2\n", None).unwrap_err().1;
+        assert!(neg_err.contains("negative box size") && neg_err.contains("-0.1"));
         assert!(parse_yolo("0 0.1 0.1 0.2 0.2 0.3\n", None).unwrap_err().1.contains("odd count >= 7"));
-        assert!(parse_yolo("0 0.5 NaN\n", None).unwrap_err().1.contains("not a finite number"));
+        let nan_err = parse_yolo("0 0.5 NaN\n", None).unwrap_err().1;
+        assert!(nan_err.contains("not a finite number") && nan_err.contains("NaN"));
         assert_eq!(
             parse_yolo("2.0 0.5 0.5 0.2 0.2\n", Some(3)).unwrap().boxes,
             vec![BBox::new(2, 0.5, 0.5, 0.2, 0.2)]

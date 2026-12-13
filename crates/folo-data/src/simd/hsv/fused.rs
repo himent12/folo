@@ -26,11 +26,17 @@ pub(crate) fn rgb_row_to_planar_fused(
         return;
     };
     #[cfg(target_arch = "x86_64")]
-    if has_avx2() && w >= 16 {
-        let f = if has_avx2_fma() { avx2::rgb_row_hsv_to_planar_fma } else { avx2::rgb_row_hsv_to_planar };
-        // SAFETY: CPU supports AVX2 (+FMA if chosen) and row lengths are asserted to match `w`.
-        unsafe { f(src, t, flip_lr, dst) };
-        return;
+    if w >= 16 {
+        if has_avx2_fma() {
+            // SAFETY: CPU supports AVX2+FMA and row lengths are asserted to match `w`.
+            unsafe { avx2::rgb_row_hsv_to_planar_fma(src, t, flip_lr, dst) };
+            return;
+        }
+        if has_avx2() {
+            // SAFETY: CPU supports AVX2 and row lengths are asserted to match `w`.
+            unsafe { avx2::rgb_row_hsv_to_planar(src, t, flip_lr, dst) };
+            return;
+        }
     }
     rgb_row_hsv_to_planar_scalar(src, t, flip_lr, dst);
 }
@@ -83,10 +89,37 @@ pub(crate) fn warp_interior_to_planar_fused(
     }
     #[cfg(target_arch = "x86_64")]
     if crate::simd::bilinear::warp_interior_fits_avx2(v, rel_fu0, du, count, 8) {
-        let f =
-            if has_avx2_fma() { avx2::warp_interior_to_planar_fma } else { avx2::warp_interior_to_planar };
-        // SAFETY: CPU supports AVX2 (+FMA if checked); `dst` lengths match `width`, endpoints prove tap bounds.
-        unsafe { f(v, rel_fu0 as i32, du as i32, width, x_start, x_end, hsv, flip_lr, dst) };
+        if has_avx2_fma() {
+            // SAFETY: CPU supports AVX2+FMA; `dst` lengths match `width`, endpoints prove tap bounds.
+            unsafe {
+                avx2::warp_interior_to_planar_fma(
+                    v,
+                    rel_fu0 as i32,
+                    du as i32,
+                    width,
+                    x_start,
+                    x_end,
+                    hsv,
+                    flip_lr,
+                    dst,
+                )
+            };
+        } else {
+            // SAFETY: CPU supports AVX2; `dst` lengths match `width`, endpoints prove tap bounds.
+            unsafe {
+                avx2::warp_interior_to_planar(
+                    v,
+                    rel_fu0 as i32,
+                    du as i32,
+                    width,
+                    x_start,
+                    x_end,
+                    hsv,
+                    flip_lr,
+                    dst,
+                )
+            };
+        }
         return;
     }
     warp_interior_to_planar_fused_scalar(v, rel_fu0, du, width, x_start, x_end, hsv, flip_lr, dst);

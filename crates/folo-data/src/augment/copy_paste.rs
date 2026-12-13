@@ -140,6 +140,7 @@ pub fn copy_paste(dst: &mut Sample, donor: &Sample, filter: &BoxFilter, rng: &mu
         }
         &mut stack_buf[..n]
     } else {
+        heap_buf.reserve(donor.boxes.len());
         heap_buf.extend(valid_iter);
         &mut heap_buf
     };

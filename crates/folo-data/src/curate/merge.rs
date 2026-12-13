@@ -336,7 +336,9 @@ pub(super) fn write_yolo_splits<T: YoloSplitItem>(
             }
         } else {
             items.par_iter().zip(&resolved).try_for_each(|(item, (stem, ext, _))| {
-                copy_exclusive(&item.entry().image, &img_dir.join(format!("{stem}{ext}")))?;
+                copy_exclusive(&item.entry().image, &img_dir.join(format!("{stem}{ext}")))
+            })?;
+            items.par_iter().zip(&resolved).try_for_each(|(item, (stem, _, _))| {
                 write_exclusive(
                     &lbl_dir.join(format!("{stem}.txt")),
                     format_yolo_labels(&item.entry().boxes).as_bytes(),

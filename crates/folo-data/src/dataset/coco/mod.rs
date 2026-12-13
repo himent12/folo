@@ -613,6 +613,7 @@ mod tests {
         let (full, cats) =
             (Sections::parse(train_json).unwrap(), Sections::parse_categories(train_json).unwrap());
         assert_eq!((cats.images.is_some(), cats.categories), (full.images.is_some(), full.categories));
+        assert!(cats.images.as_ref().is_some_and(Vec::is_empty) && cats.annotations.is_empty());
         let (tp, vp) = (dir.join("instances_train.json"), dir.join("instances_val2.json"));
         std::fs::write(&tp, train_json).unwrap();
         std::fs::write(&vp, br#"{"images":[{"id":2,"file_name":"b.png","width":20,"height":20}],"annotations":[{"id":2,"image_id":2,"category_id":7,"bbox":[1,1,5,5]}],"categories":[{"id":7,"name":"dog"}]}"#).unwrap();
