@@ -380,6 +380,28 @@ async fn lab_requires_its_own_capability_and_refuses_unbounded_inputs() {
 }
 
 #[tokio::test]
+async fn lab_store_shutdown_drains_a_running_training_worker() {
+    let (_dir, store, c) = real_world("world-rl-shutdown");
+    let route = "/api/world/rl/experiments";
+    let config = json!({"environment":"arena", "seed":42, "iterations":32});
+    let created: WorldRlExperiment = c.created(route, config.clone()).await;
+    let uri = format!("{route}/{}", created.id);
+    // Wait for the real worker to begin fitting before taking the same shutdown
+    // path as Server::serve. No separate cancellation request is sent.
+    let phase = wait_async("RL Lab fitting", Duration::from_secs(10), || async {
+        let cur: WorldRlExperiment = c.get(&uri).await;
+        (cur.phase != WorldRlPhase::Collecting).then_some(cur.phase)
+    })
+    .await;
+    assert!(!phase.is_terminal(), "expected active training, got {phase:?}");
+    tokio::task::spawn_blocking(move || store.shutdown()).await.unwrap();
+    let stopped: WorldRlExperiment = c.get(&uri).await;
+    assert_eq!(stopped.phase, WorldRlPhase::Cancelled);
+    assert!(stopped.report.is_none());
+    c.err_post(route, config, 503, "shutting_down").await;
+}
+
+#[tokio::test]
 async fn lab_cancellation_is_pollable_and_idempotent() {
     let (_dir, _store, c) = real_world("world-rl-cancel");
     let route = "/api/world/rl/experiments";

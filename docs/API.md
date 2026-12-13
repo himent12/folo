@@ -1502,8 +1502,9 @@ returns `404 world_rl_not_found`.
   and `error`. Phases advance through `collecting`, `world_training`, `baseline`, `actor_training` and
   `evaluating`. Stop polling at `completed`, `cancelled` or `failed`. Only a failure has an `error` message.
 - `world_losses` contains the loss at each world optimizer step. Each `curve` point contains `iteration`
-  (starting at 1), `imagined_return` (mean estimated return in the learned world), `actor_loss`,
-  `critic_loss` and `entropy` in nats.
+  (starting at 1), `imagined_return`, `actor_loss`, `critic_loss` and `entropy` in nats. The imagined
+  return averages estimates from the learned world. It includes a curiosity bonus for critic
+  disagreement and bootstraps from critic values. Use the simulator returns below to judge performance.
 - Only `completed` has a `report`. It gives `world_steps`, `actor_steps`, `critic_steps`, `episodes`,
   `max_steps` and three mean undiscounted returns on identical held-out simulator starts. `random_return`
   uses seeded random actions, `baseline_return` uses the greedy actor before policy training and
