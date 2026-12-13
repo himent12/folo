@@ -1,6 +1,9 @@
 //! A shareable snapshot of the active connection. Like Studio, use the system
 //! request for latency. Never forward arbitrary server strings to the clipboard.
-use folo_ui::{AnyElement, ClipboardItem, Context, IntoElement, ParentElement, Window};
+use folo_ui::{
+    AccessibleRole, AnyElement, ClipboardItem, Context, InteractiveElement, IntoElement, ParentElement,
+    Window,
+};
 
 use super::{help_rich, hstack, panel_col, settings_row, sm_tnum};
 use crate::app::{FoloApp, ServerMode};
@@ -90,12 +93,20 @@ impl FoloApp {
         } else {
             "Checking server".into()
         };
-        let latency = match (system, store.system_latency) {
+        let latency = match (system, store.system_latency, store.system.error()) {
             _ if switching => "Connecting".into(),
-            _ if store.unreachable() || store.system.error().is_some() => "Unavailable".into(),
+            _ if store.unreachable() => "Unavailable".into(),
+            (_, _, Some(error)) => match error.code.as_str() {
+                "server_unreachable" => "Unavailable",
+                "timeout" | "request_timeout" => "Request timed out",
+                "unauthorized" | "forbidden" => "Access denied",
+                "invalid_response" | "not_folo" => "Invalid response",
+                _ => "Request failed",
+            }
+            .into(),
             _ if builtin => "No network".into(),
-            (Some(_), Some(d)) if d.as_millis() == 0 => "<1 ms".into(),
-            (Some(_), Some(d)) => format!("{} ms", d.as_millis()),
+            (Some(_), Some(d), None) if d.as_millis() == 0 => "<1 ms".into(),
+            (Some(_), Some(d), None) => format!("{} ms", d.as_millis()),
             _ => "Checking…".into(),
         };
         let pending = if switching {
@@ -141,23 +152,34 @@ impl FoloApp {
         let info = self.diagnostics(t.mode);
         let tools = info.tool_summary();
         let checking = self.store.system_check_requested;
+        let readout = if !window.accessibility_requested() {
+            String::new()
+        } else if checking {
+            "Checking server".into()
+        } else {
+            info.report().replace('\n', ". ")
+        };
+        let copy_status =
+            self.store.diagnostics_copy_status.unwrap_or("Copy a report without addresses or credentials");
         let mut ui = self.kit(window, cx);
-        let check = ui.sec(
-            "set-check-system",
-            if checking { "Checking…" } else { "Refresh" },
-            Some("icons/refresh-cw.svg"),
-            |app, _, cx| {
-                if app.connecting.is_some() || app.hold_loading {
-                    app.toast(Tone::Neutral, "Waiting for the connection", None, cx);
-                } else {
-                    app.store.system_check_requested = true;
-                    app.refresh_system(cx);
-                    cx.notify();
-                }
-            },
-        );
-        let copy =
-            ui.sec("set-copy-diagnostics", "Copy diagnostics", Some("icons/copy.svg"), |app, _, cx| {
+        let check = ui
+            .sec(
+                "set-check-system",
+                if checking { "Checking…" } else { "Refresh" },
+                Some("icons/refresh-cw.svg"),
+                |app, _, cx| {
+                    if app.connecting.is_some() || app.hold_loading {
+                        app.toast(Tone::Neutral, "Waiting for the connection", None, cx);
+                    } else {
+                        app.store.system_check_requested = true;
+                        app.refresh_system(cx);
+                        cx.notify();
+                    }
+                },
+            )
+            .accessible("Refresh diagnostics", AccessibleRole::StatusButton { value: readout.into() });
+        let copy = ui
+            .sec("set-copy-diagnostics", "Copy diagnostics", Some("icons/copy.svg"), |app, _, cx| {
                 let report = app.diagnostics(theme(cx).mode).report();
                 cx.write_to_clipboard(ClipboardItem::new_string(report.clone()));
                 if cx
@@ -165,8 +187,10 @@ impl FoloApp {
                     .and_then(|item| item.text())
                     .is_some_and(|text| text.replace("\r\n", "\n") == report)
                 {
+                    app.store.diagnostics_copy_status = Some("Diagnostics copied");
                     app.toast(Tone::Success, "Diagnostics copied", None, cx);
                 } else {
+                    app.store.diagnostics_copy_status = Some("Could not confirm the copy");
                     app.toast(
                         Tone::Neutral,
                         "Could not confirm the copy",
@@ -174,7 +198,8 @@ impl FoloApp {
                         cx,
                     );
                 }
-            });
+            })
+            .accessible("Copy diagnostics", AccessibleRole::StatusButton { value: copy_status.into() });
         let row = |title: &str, help: &str, control: AnyElement| {
             settings_row(&t, title, help_rich(&t, help), control)
         };
@@ -260,6 +285,8 @@ mod tests {
             assert!(loading.contains("Hardware: Checking…") && loading.contains("Tools: Checking…"));
         });
         h.mutate_settle(|app| {
+            app.store.system = err_load("invalid_response", "private error");
+            assert_eq!(app.diagnostics(Mode::Light).latency, "Invalid response");
             app.store.system = err_load("server_unreachable", "private error");
         });
         h.activate_settle("set-copy-diagnostics");

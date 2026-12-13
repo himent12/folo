@@ -82,6 +82,8 @@ pub struct Store {
     /// Duration of the last successful system request on this connection.
     pub system_latency: Option<std::time::Duration>,
     pub system_check_requested: bool,
+    pub diagnostics_copy_status: Option<&'static str>,
+    pub reveal_diagnostics: bool,
     pub capabilities: Option<Capabilities>,
     pub features: Vec<String>,
     pub data_dir: Option<String>,
@@ -128,6 +130,8 @@ impl Store {
             system: Load::Idle,
             system_latency: None,
             system_check_requested: false,
+            diagnostics_copy_status: None,
+            reveal_diagnostics: false,
             capabilities: None,
             data_dir: None,
             features: Vec::new(),

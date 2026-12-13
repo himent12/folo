@@ -22,6 +22,7 @@ impl Control {
     pub(crate) fn enabled(&self) -> bool {
         match self.role {
             AccessibleRole::Button
+            | AccessibleRole::StatusButton { .. }
             | AccessibleRole::IndexedButton { .. }
             | AccessibleRole::Link { .. }
             | AccessibleRole::StatusLink { .. }
