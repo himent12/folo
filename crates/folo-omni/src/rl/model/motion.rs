@@ -13,6 +13,7 @@ use crate::rl::episodes::{CachedRlEpisode, build_cached_episode, map_encoded_epi
 
 use super::{OmniActorCritic, validate_action_space_compat};
 
+mod progress;
 mod response;
 pub(super) use response::{BASIS, Reversal};
 
@@ -30,6 +31,9 @@ impl OmniActorCritic {
     /// at least two episodes with rewards and show changes in object locations.
     /// For discrete actions, the fit can also detect one pair for which a move
     /// toward the other object reliably produces the opposite displacement.
+    /// When signed rewards closely track distance changes and the replay identifies
+    /// four directions of control, the actor uses those directions and the one
+    /// strongest pair instead of estimating a preference for every pair.
     /// Control variation is measured across the replay. Randomizing one fixed action
     /// per episode is valid, but systematic differences in drift across such episodes
     /// or strongly correlated controls can confound the fit.
@@ -169,6 +173,7 @@ struct Motion {
     // Conditional means for discrete actions, centered cross-products for controls.
     cross: Vec<f64>,
     responses: response::Responses,
+    progress: Option<progress::Progress>,
 }
 
 impl Motion {
@@ -179,6 +184,7 @@ impl Motion {
             shifts: vec![[0.; 2]; 2 * k],
             cross: vec![0.; 2 * k * actions.size()],
             responses: response::Responses::new(),
+            progress: progress::Progress::new(k, actions),
         }
     }
 
@@ -228,7 +234,12 @@ impl Motion {
             }
             if let Some(a) = action {
                 let p = k * (k - 1) / 2;
-                self.responses.observe(self.n as u64, a, change, &before[before.len() - 3 * p..]);
+                let relations = &before[before.len() - 3 * p..];
+                self.responses.observe(self.n as u64, a, change, relations);
+                if let Some(progress) = &mut self.progress {
+                    let reward = ep.episode.rewards.as_ref().expect("validated rewards")[t];
+                    progress.observe(a, &change[..k], relations, reward);
+                }
             }
         }
     }
@@ -271,7 +282,10 @@ impl Motion {
                 *m *= reliability;
             }
         }
-        let slopes = EpisodeMoments::slopes(moments);
+        let mut slopes = EpisodeMoments::slopes(moments);
+        if let Some(progress) = &self.progress {
+            progress.apply(&self.actions, &mut slopes, &mut self.cross);
+        }
         let p = slopes.len() / 3;
         let mut w = vec![0.; 2 * p * dim];
         let mut pair = 0;
