@@ -437,8 +437,9 @@ priority per sampled state, averaging the absolute TD errors across its branches
 **How the comparison works.** After the first action, each branch follows the actor. The branches
 share world noise and use the same random quantile to sample their respective action distributions.
 For branch `i`, let `G_i` be its discounted sum of predicted rewards, weighted by the probability of
-reaching each step. There is no critic bootstrap in this comparison. The separate Q update keeps
-its TD(λ) targets.
+reaching each step. Only the configured objectives enter the comparison. We compute the labels
+before adding any exploration bonus, so critic disagreement cannot break a tie. The Q update
+keeps the curiosity bonus and its bootstrapped TD(λ) targets.
 
 - Compute `a_i = max(G_i - mean(G), 0)` within a group. Normalize the positive values to sum to one.
 - Let `d = max(G) - min(G)`. Weight the group by `d / (d + mean_batch(d) / 4)`. An exact tie gives
@@ -489,14 +490,14 @@ same 128-unit width, 200 updates, 48 branches, two steps, 0.1 imitation weight, 
 
 | Game | Uniform random | Matched baseline | Ranked | Scripted expert |
 | --- | ---: | ---: | ---: | ---: |
-| Arena | 0.43 | 0.28 | **4.18** | 4.61 |
+| Arena | 0.43 | 0.28 | **4.14** | 4.61 |
 | Breakout | 0.68 | 0.90 | **2.59** | 2.80 |
 | Pong | −0.89 | −1.40 | **2.00** | 2.00 |
 
 Values are mean episode returns. The scripted expert sees simulator state. Ranking and the new
 feature layout changed together, and the gains held for each of the four controller seeds. The
 test does not measure variation across world models. Median training time per 200 updates was
-17.2–18.4 s across games and methods, excluding preparation and evaluation.
+17.2–19.3 s across games and methods, excluding preparation and evaluation.
 
 ## CLI quickstart (`folo omni`)
 

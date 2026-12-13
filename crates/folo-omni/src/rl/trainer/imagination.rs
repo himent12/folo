@@ -333,6 +333,11 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             }
         }
 
+        let surv_weights = compute_survival_weights(&step_alives, self.cfg.gamma)?;
+        // Rank the configured objectives before adding any critic disagreement.
+        // Otherwise a tiny exploration bonus could turn a tie into a strong label.
+        let ranked_targets = (group > 1).then(|| ranking::targets(&step_rewards, &surv_weights, group));
+
         if let (Some((k, _)), Some(idx)) = (&curiosity_dev_opt, cur_dl_idx) {
             let flat_vals = host_tensor_to_f32_vec(&downloaded[idx])?;
             self.apply_epistemic_curiosity_bonus(*k, &flat_vals, &step_alives, &mut step_rewards, h, b);
@@ -353,7 +358,6 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             self.cfg.gamma,
             self.cfg.lambda,
         )?;
-        let surv_weights = compute_survival_weights(&step_alives, self.cfg.gamma)?;
 
         // 3b. Update per-episode & per-transition prioritized replay weights from root TD errors
         //     (`|G_0 - Q_target(s_0, a_0)|` for Q-critics, `|G_0 - V_target(s_0)|` for V-critics).
@@ -392,8 +396,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         }
 
         self.actor_critic.return_normalizer.update(&flat_returns)?;
-        let signal = if group > 1 {
-            let targets = ranking::targets(&step_rewards, &surv_weights, group);
+        let signal = if let Some(targets) = ranked_targets {
             ActorSignal::Ranked { targets: to_dev_1d(targets, dev)?, group }
         } else if use_q_critic {
             ActorSignal::ExpectedQ
