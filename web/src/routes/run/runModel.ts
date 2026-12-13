@@ -19,19 +19,22 @@ export const IPS_WINDOW = 120;
 const LOSS_FIELDS = ['total', 'box', 'cls', 'dfl'] as const;
 const HORIZON_STEPS = [1, 2, 5];
 
-export interface Extent { lo: number; hi: number; loPos: number; hiPos: number; nonPos: number; }
-export interface Track { pts: Pt[]; ext: Extent; }
+interface Extent { lo: number; hi: number; loPos: number; hiPos: number; nonPos: number; }
+interface Track { pts: Pt[]; ext: Extent; }
 export type StepField = 'total' | 'box' | 'cls' | 'dfl' | 'lr' | 'ips';
-export type EpochField = 'map50_95' | 'map50' | 'precision' | 'recall';
+type EpochField = 'map50_95' | 'map50' | 'precision' | 'recall';
 
 const noExtent = (): Extent => ({ lo: Infinity, hi: -Infinity, loPos: Infinity, hiPos: -Infinity, nonPos: 0 });
 function widen(e: Extent, y: number) {
   if (!Number.isFinite(y)) return;
   if (y < e.lo) e.lo = y;
   if (y > e.hi) e.hi = y;
-  if (y > 0) { if (y < e.loPos) e.loPos = y; if (y > e.hiPos) e.hiPos = y; }
-  else e.nonPos++;
+  if (y > 0) { if (y < e.loPos) e.loPos = y; if (y > e.hiPos) e.hiPos = y; } else e.nonPos++;
 }
+const readFresh = <T,>(log: AppendLog<T>, cursor: LogCursor | null) => {
+  const r = log.read(cursor);
+  return !r.reset && r.dropped ? log.read(null) : r;
+};
 
 export const countNonPositive = (list: readonly Extent[]): number => list.reduce((t, e) => t + e.nonPos, 0);
 
@@ -77,8 +80,7 @@ export class StepSeries {
   get spe(): number { return this.#spe; }
 
   sync(runSpe: number): void {
-    let r = this.#log.read(this.#cursor);
-    if (!r.reset && r.dropped) r = this.#log.read(null);
+    const r = readFresh(this.#log, this.#cursor);
     this.#cursor = r.cursor; this.#items = this.#log.items;
     let changed = r.added.length > 0;
     if (r.reset) { this.#scanned = this.#found = this.#lrMax = this.#lrDone = 0; this.#clear(); changed = true; }
@@ -132,8 +134,7 @@ export class EpochSeries {
   constructor(log: AppendLog<Epoch>) { this.#log = log; }
   get epochs(): readonly Epoch[] { return this.#log.items; }
   sync(): void {
-    let r = this.#log.read(this.#cursor);
-    if (!r.reset && r.dropped) r = this.#log.read(null);
+    const r = readFresh(this.#log, this.#cursor);
     this.#cursor = r.cursor;
     if (r.reset) this.#pts = { map50_95: [], map50: [], precision: [], recall: [] };
     else if (!r.added.length) return;
@@ -153,17 +154,17 @@ export function liveHorizon(observed: number, planned: number, mode: 'observed' 
   for (let p = 1; ; p *= 10) for (const s of HORIZON_STEPS) if (s * p >= 5 && s * p >= need) return [0, Math.min(planned, s * p)];
 }
 
-export interface RunSource { readonly run: Run | undefined; readonly steps: AppendLog<Step>; readonly epochs: AppendLog<Epoch>; readonly version: number; readonly server?: Run; readonly shortAnswers?: number; readonly lost?: number | null; }
-export type ChartFit = Fit & { log?: boolean };
+interface RunSource { readonly run: Run | undefined; readonly steps: AppendLog<Step>; readonly epochs: AppendLog<Epoch>; readonly version: number; readonly server?: Run; readonly shortAnswers?: number; readonly lost?: number | null; }
+type ChartFit = Fit & { log?: boolean };
 
 function held(key: () => string, next: () => ChartFit | null) {
   let h: Held<ChartFit> | null = null;
   return computed((): ChartFit | null => { const n = next(); return n ? (h = holdDomain(h, key(), n)).value : null; });
 }
 
-function extentOf(series: Series[], log = false): [number, number] | null {
+function extentOf(series: Series[]): [number, number] | null {
   let lo = Infinity, hi = -Infinity;
-  for (const s of series) for (const p of s.points) if (Number.isFinite(p.y) && (!log || p.y > 0)) { if (p.y < lo) lo = p.y; if (p.y > hi) hi = p.y; }
+  for (const s of series) for (const p of s.points) if (Number.isFinite(p.y)) { if (p.y < lo) lo = p.y; if (p.y > hi) hi = p.y; }
   return Number.isFinite(lo) ? [lo, hi] : null;
 }
 
@@ -183,7 +184,6 @@ export class RunModel {
   readonly run: () => Run;
   private readonly server: () => Run;
   private readonly shortAnswers: () => number;
-  /** Keep the run open and its measurements available while suppressing live estimates. */
   readonly held: () => boolean;
   readonly live = computed(() => ACTIVE.includes(this.run().status));
   readonly progress = computed(() => runProgress(this.run()));
@@ -225,9 +225,7 @@ export class RunModel {
     effect.pre(() => { const r = src.run; if (r) this.focus.set(focuser.see(r.status)); });
   }
 
-  readonly etaReady = computed(() => !this.held() && (
-    !!this.lastEpoch.get() || etaSettled(this.run()) || (this.run().epochs === 1 && this.observed.get() >= 0.5)
-  ));
+  readonly etaReady = computed(() => !this.held() && (!!this.lastEpoch.get() || etaSettled(this.run()) || (this.run().epochs === 1 && this.observed.get() >= 0.5)));
   readonly xDomain = computed((): [number, number] => (this.live.get() ? liveHorizon(this.observed.get(), this.run().epochs, this.horizon.get()) : runHorizon(this.observed.get(), this.run().epochs, 'observed')), { equals: (a, b) => a[0] === b[0] && a[1] === b[1] });
   readonly future = computed((): Future | undefined => {
     const r = this.run();
@@ -240,8 +238,7 @@ export class RunModel {
   readonly closeText = computed(() => {
     const r = this.run(), ended = r.status === 'stopped' || r.status === 'failed' ? r.status : null;
     const trained = Math.max(this.observed.get(), r.steps_per_epoch > 0 ? r.step / r.steps_per_epoch : 0);
-    const done = Math.max(epochsDone(r.status, r.epoch), this.lastEpoch.get()?.epoch ?? 0);
-    return mosaicOffText(this.closeN.get(), r.epochs, done, this.live.get(), stoppedEarly(r), ended, trained);
+    return mosaicOffText(this.closeN.get(), r.epochs, Math.max(epochsDone(r.status, r.epoch), this.lastEpoch.get()?.epoch ?? 0), this.live.get(), stoppedEarly(r), ended, trained);
   }, { equals: sameObj });
   readonly xMark = computed((): XMark | undefined => (this.mosaicOff.get() ? { x: this.run().epochs - this.closeN.get(), label: 'mosaic off' } : undefined), { equals: (a, b) => a === b || (!!a && !!b && a.x === b.x) });
   readonly failEvent = computed((): XMark | undefined => {
@@ -320,18 +317,15 @@ export class RunModel {
     return { hasAny, hasPositive, nonPositive, fallbackLinear: wantLog && hasAny && !hasPositive, skippedNonPositive: wantLog && hasPositive && nonPositive > 0 };
   }, { equals: sameObj });
   lossFit(height: () => number) {
-    return held(
-      () => `${this.scale.get()}|${this.lossLogStatus.get().fallbackLinear}|${this.smoothing.get()}|${height()}|${this.epochKey()}`,
-      () => {
-        const { plotted } = this.lossExtents.get();
-        if (this.scale.get() === 'log' && !this.lossLogStatus.get().fallbackLinear) {
-          const pos = joinExtents(plotted, true);
-          if (pos) return { domain: logDomain(pos[0], pos[1]), ticks: [], decimals: 0, log: true };
-        }
-        const e = joinExtents(plotted, false);
-        return e ? { ...niceDomain(e[0], e[1]), log: false } : null;
-      },
-    );
+    return held(() => `${this.scale.get()}|${this.lossLogStatus.get().fallbackLinear}|${this.smoothing.get()}|${height()}|${this.epochKey()}`, () => {
+      const { plotted } = this.lossExtents.get();
+      if (this.scale.get() === 'log' && !this.lossLogStatus.get().fallbackLinear) {
+        const pos = joinExtents(plotted, true);
+        if (pos) return { domain: logDomain(pos[0], pos[1]), ticks: [], decimals: 0, log: true };
+      }
+      const e = joinExtents(plotted, false);
+      return e ? { ...niceDomain(e[0], e[1]), log: false } : null;
+    });
   }
   private stepFit(prefix: string, height: () => number, getExt: () => Extent, fromZero = false) {
     return held(() => `${prefix}${height()}|${this.epochKey()}`, () => { this.stepsRev(); const e = joinExtents([getExt()], false); return e ? niceDomain(fromZero ? 0 : e[0], e[1]) : null; });

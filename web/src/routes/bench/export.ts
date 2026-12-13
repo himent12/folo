@@ -3,14 +3,17 @@ import type { Bench, BenchEntry, BenchResult, LabelAgent } from '$lib/api/types'
 import { AXES } from '$lib/bench/rules';
 import { exportTableCsv, exportTableJson, type CsvCell } from '$lib/tableExport';
 import { toast } from '$lib/ui/toast';
-import { diffAsPrinted, ranks, stale } from './charts';
+import { ranks, stale } from './charts';
 import type { Row } from './compare/state';
 import { contestantFacts, imagesText, keptText, sourceKind } from './words';
 
-export interface CompareConditionRow { key: string; name: string; values: (number | null)[]; }
-export interface TableExportPayload { filenameBase: string; headers: string[]; rows: CsvCell[][]; json: unknown; }
+interface CompareConditionRow { key: string; name: string; values: (number | null)[]; }
+interface TableExportPayload { filenameBase: string; headers: string[]; rows: CsvCell[][]; json: unknown; }
 
 const BENCH_HEADERS = ['id', 'name', 'source', 'source_kind', 'images', 'classes', 'conditions', 'entries', 'active', 'leader_name', 'leader_score', 'leader_partial', 'created'] as const;
+const escMd = (s: string) => s.replace(/[\r\n]+/g, ' ').replace(/[\\|`*_~[\]<>&]/g, '\\$&');
+const finite = (v: number | null): v is number => v !== null && Number.isFinite(v);
+const mdRow = (cells: string[]) => `| ${cells.join(' | ')} |`;
 
 /** Builds CSV/JSON export payload for the benchmarks list table. */
 export function benchmarksExport(list: readonly Bench[]): TableExportPayload {
@@ -43,10 +46,6 @@ export function leaderboardExport(bench: Bench, entries: readonly BenchEntry[], 
   };
 }
 
-const escMd = (s: string) => s.replace(/[\r\n]+/g, ' ').replace(/[\\|`*_~[\]<>&]/g, '\\$&');
-const finite = (v: number | null): v is number => v !== null && Number.isFinite(v);
-const mdRow = (cells: string[]) => `| ${cells.join(' | ')} |`;
-
 function compareCols(shown: readonly BenchEntry[], first: string, nameOf: (e: BenchEntry) => string, map = (s: string) => s) {
   const headers = [first], align = ['---'];
   shown.forEach((e, i) => {
@@ -60,84 +59,62 @@ function compareCols(shown: readonly BenchEntry[], first: string, nameOf: (e: Be
 
 function deltaInfo(v: number | null, base: number | null, d: number, comparable: boolean, pp = false): { delta: number | null; printed: string | null } {
   if (!comparable || !finite(v) || !finite(base)) return { delta: null, printed: null };
-  if (pp) {
-    const pts = Math.round(v * 100) - Math.round(base * 100);
-    return { delta: pts === 0 ? 0 : pts / 100, printed: pts === 0 ? '±0 pp' : `${pts > 0 ? '+' : '−'}${Math.abs(pts)} pp` };
-  }
-  const scale = 10 ** d, raw = (Math.round(v * scale) - Math.round(base * scale)) / scale;
-  return { delta: Object.is(raw, -0) ? 0 : raw, printed: diffAsPrinted(v, base, d) };
+  const scale = pp ? 100 : 10 ** d, diff = Math.round(v * scale) - Math.round(base * scale), raw = diff / scale;
+  return {
+    delta: diff === 0 ? 0 : raw,
+    printed: diff === 0 ? (pp ? '±0 pp' : '±0') : `${diff > 0 ? '+' : '−'}${pp ? `${Math.abs(diff)} pp` : Math.abs(raw).toFixed(d)}`,
+  };
 }
 
 /** Builds CSV/JSON export payload for a side-by-side entry comparison (measures + stress conditions). */
 export function compareExport(
-  bench: Bench,
-  shown: readonly BenchEntry[],
-  tableRows: readonly Row[],
-  old: readonly boolean[],
-  best: (key: string, values: (number | null)[], d: number) => Set<number>,
-  caveats: readonly { text: string }[],
-  results: readonly (BenchResult | undefined)[],
-  conditions: readonly CompareConditionRow[] = [],
-  labelOf?: (e: BenchEntry) => string,
+  bench: Bench, shown: readonly BenchEntry[], tableRows: readonly Row[], old: readonly boolean[],
+  best: (key: string, values: (number | null)[], d: number) => Set<number>, caveats: readonly { text: string }[],
+  results: readonly (BenchResult | undefined)[], conditions: readonly CompareConditionRow[] = [], labelOf?: (e: BenchEntry) => string,
 ): TableExportPayload {
   const entryName = (e: BenchEntry) => (labelOf ? labelOf(e) : e.name);
   const { headers } = compareCols(shown, 'measure', entryName);
   const rows: CsvCell[][] = [];
-
+  const collect = <T,>(label: string, vals: (number | null)[], d: number, pp: boolean, mapItem: (e: BenchEntry, i: number, v: number | null, delta: number | null, printed: string | null) => T) => {
+    const baseVal = vals[0] ?? null, csvRow: CsvCell[] = [label];
+    const items = shown.map((e, i) => {
+      const v = vals[i] ?? null, { delta, printed } = deltaInfo(v, baseVal, d, i > 0 && !old[i] && !old[0], pp);
+      csvRow.push(v);
+      if (i > 0) csvRow.push(delta);
+      return mapItem(e, i, v, delta, printed);
+    });
+    rows.push(csvRow);
+    return items;
+  };
   const measures = tableRows.map((row) => {
-    const winners = best(row.key, row.values, row.d), baseVal = row.values[0] ?? null, csvRow: CsvCell[] = [row.label];
-    const values = shown.map((e, i) => {
-      const v = row.values[i] ?? null, { delta, printed } = deltaInfo(v, baseVal, row.d, i > 0 && !old[i] && !old[0]);
-      csvRow.push(v);
-      if (i > 0) csvRow.push(delta);
-      return { id: e.id, name: entryName(e), value: v, delta, delta_printed: printed, best: winners.has(i) };
-    });
-    rows.push(csvRow);
-    return { key: row.key, label: row.label, values };
+    const winners = best(row.key, row.values, row.d);
+    return { key: row.key, label: row.label, values: collect(row.label, row.values, row.d, false, (e, i, value, delta, delta_printed) => ({ id: e.id, name: entryName(e), value, delta, delta_printed, best: winners.has(i) })) };
   });
-
-  const conditionItems = conditions.map((cond) => {
-    const baseVal = cond.values[0] ?? null, csvRow: CsvCell[] = [`Condition · ${cond.name}`];
-    const values = shown.map((e, i) => {
-      const v = cond.values[i] ?? null, { delta, printed } = deltaInfo(v, baseVal, 2, i > 0 && !old[i] && !old[0], true);
-      csvRow.push(v);
-      if (i > 0) csvRow.push(delta);
-      return { id: e.id, name: entryName(e), retention: v, delta, delta_printed: printed };
-    });
-    rows.push(csvRow);
-    return { condition: cond.key, name: cond.name, values };
-  });
-
+  const conditionItems = conditions.map((cond) => ({
+    condition: cond.key, name: cond.name,
+    values: collect(`Condition · ${cond.name}`, cond.values, 2, true, (e, _i, retention, delta, delta_printed) => ({ id: e.id, name: entryName(e), retention, delta, delta_printed })),
+  }));
   return {
-    filenameBase: `benchmark-${bench.name}-compare`,
-    headers,
-    rows,
+    filenameBase: `benchmark-${bench.name}-compare`, headers, rows,
     json: {
       benchmark: { id: bench.id, name: bench.name, fingerprint: bench.fingerprint, images: bench.images },
-      baseline_id: shown[0]?.id ?? null,
-      caveats: caveats.map((c) => c.text),
+      baseline_id: shown[0]?.id ?? null, caveats: caveats.map((c) => c.text),
       entries: shown.map((e, i) => ({
         id: e.id, name: entryName(e), baseline: i === 0, earlier_version: old[i] ?? false,
         score: e.score?.total ?? null, partial: e.score?.partial ?? null, map50_95: e.map50_95 ?? null, ci95: e.ci95 ?? null,
         ece: results[i]?.calibration?.ece ?? null,
         self_labeling: results[i]?.self_labeling ? { threshold: results[i]!.self_labeling!.threshold, recall: results[i]!.self_labeling!.recall, precision: results[i]!.self_labeling!.precision } : null,
       })),
-      measures,
-      ...(conditionItems.length ? { conditions: conditionItems } : {}),
+      measures, ...(conditionItems.length ? { conditions: conditionItems } : {}),
     },
   };
 }
 
 /** Renders a side-by-side benchmark comparison as a GitHub-flavored Markdown report. */
 export function compareMarkdown(
-  bench: Bench,
-  shown: readonly BenchEntry[],
-  tableRows: readonly Row[],
-  old: readonly boolean[],
-  best: (key: string, values: (number | null)[], d: number) => Set<number>,
-  caveats: readonly { text: string }[],
-  conditions: readonly CompareConditionRow[] = [],
-  labelOf?: (e: BenchEntry) => string,
+  bench: Bench, shown: readonly BenchEntry[], tableRows: readonly Row[], old: readonly boolean[],
+  best: (key: string, values: (number | null)[], d: number) => Set<number>, caveats: readonly { text: string }[],
+  conditions: readonly CompareConditionRow[] = [], labelOf?: (e: BenchEntry) => string,
 ): string {
   const entryName = (e: BenchEntry) => (labelOf ? labelOf(e) : e.name);
   const { headers: colHeaders, align: colAlign } = compareCols(shown, 'Measure', entryName, escMd);
@@ -149,16 +126,12 @@ export function compareMarkdown(
   const pushGrid = (label: string, values: (number | null)[], fmt: (v: number) => string, d: number, winners: Set<number> | null, pp = false) => {
     const baseVal = values[0] ?? null, cells = [escMd(label)];
     shown.forEach((_, i) => {
-      const v = values[i] ?? null, okV = finite(v);
-      cells.push(!okV ? '—' : winners?.has(i) ? `**${escMd(fmt(v))}**` : escMd(fmt(v)));
-      if (i > 0) {
-        const { printed } = deltaInfo(v, baseVal, d, !old[i] && !old[0], pp);
-        cells.push(printed ? escMd(printed) : '—');
-      }
+      const v = values[i] ?? null;
+      cells.push(!finite(v) ? '—' : winners?.has(i) ? `**${escMd(fmt(v))}**` : escMd(fmt(v)));
+      if (i > 0) { const { printed } = deltaInfo(v, baseVal, d, !old[i] && !old[0], pp); cells.push(printed ? escMd(printed) : '—'); }
     });
     lines.push(mdRow(cells));
   };
-
   for (const row of tableRows) pushGrid(row.label, row.values, row.fmt, row.d, best(row.key, row.values, row.d));
   if (conditions.length) {
     lines.push('', '## Stress conditions (accuracy kept)', '', mdRow(['Condition', ...colHeaders.slice(1)]), mdRow(colAlign));
@@ -168,16 +141,10 @@ export function compareMarkdown(
   return `${lines.join('\n')}\n`;
 }
 
-export interface CompareExportContext {
-  bench: Bench | undefined;
-  shown: readonly BenchEntry[];
-  rows: readonly Row[];
-  old: readonly boolean[];
-  best: (key: string, values: (number | null)[], d: number) => Set<number>;
-  caveats: readonly { text: string }[];
-  results: readonly (BenchResult | undefined)[];
-  conditions: readonly CompareConditionRow[];
-  labelOf: (e: BenchEntry) => string;
+interface CompareExportContext {
+  bench: Bench | undefined; shown: readonly BenchEntry[]; rows: readonly Row[]; old: readonly boolean[];
+  best: (key: string, values: (number | null)[], d: number) => Set<number>; caveats: readonly { text: string }[];
+  results: readonly (BenchResult | undefined)[]; conditions: readonly CompareConditionRow[]; labelOf: (e: BenchEntry) => string;
 }
 
 /** Downloads a benchmark comparison as CSV or JSON and returns a live-region status message. */

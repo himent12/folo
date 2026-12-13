@@ -24,20 +24,12 @@ import StatusBadge from '$lib/ui/StatusBadge';
 import { tooltip } from '$lib/ui/tooltip';
 import { along, axisColor, bandEntry, boardOrder, COMPARE_CAP_TIP, COMPARE_MAX, COMPARE_MIN, compareHint, finished, intervalScale, overlaps, ranks, scaleTicks, stale, toggleSelection } from './charts';
 import { IntervalPlot } from './dialogForm';
-import { contestantFacts, costFacts, coverageFacts, entryStatus, hintText, partialWhy, progressFacts, progressShare, scoreText, SPEED_HELP, STALE_HELP } from './words';
+import { contestantFacts, costFacts, coverageFacts, entriesText, entryStatus, hintText, partialWhy, progressFacts, progressShare, scoreText, SPEED_HELP, STALE_HELP } from './words';
 
-export interface LeaderboardProps {
-  bench: Bench;
-  entries: readonly BenchEntry[];
-  catalog?: BenchCatalog;
-  agents?: readonly LabelAgent[];
-  selected?: string[];
-  lost?: boolean;
-  addWhy?: string | null;
-  onadd: () => void;
-  onstop: (e: BenchEntry) => void;
-  ondelete: (e: BenchEntry) => void;
-  oncompare?: () => void;
+interface LeaderboardProps {
+  bench: Bench; entries: readonly BenchEntry[]; catalog?: BenchCatalog; agents?: readonly LabelAgent[];
+  selected?: string[]; lost?: boolean; addWhy?: string | null;
+  onadd: () => void; onstop: (e: BenchEntry) => void; ondelete: (e: BenchEntry) => void; oncompare?: () => void;
 }
 
 const SCORE_HELP = AXES.map((a) => `${AXIS_NAME[a]} ${pct(AXIS_WEIGHT[a], 0)}`).join(' · ');
@@ -50,13 +42,9 @@ function ScoreAxes(props: { axes: readonly BenchAxisScore[] }) {
       <For each={props.axes} key={(a) => a.axis}>
         {(a) => (
           <>
-            {a().value === null ? (
-              <span class="bar none" data-axis={a().axis} use:tooltip={`${AXIS_NAME[a().axis]}: not measured`} />
-            ) : (
-              <span class="bar" data-axis={a().axis} use:tooltip={`${AXIS_NAME[a().axis]} ${a().value!.toFixed(2)}`}>
-                <span class="fill" style:background={axisColor(a().axis)} style:height={`${Math.max(0, Math.min(1, a().value!)) * 100}%`} />
-              </span>
-            )}
+            {a().value === null
+              ? <span class="bar none" data-axis={a().axis} use:tooltip={`${AXIS_NAME[a().axis]}: not measured`} />
+              : <span class="bar" data-axis={a().axis} use:tooltip={`${AXIS_NAME[a().axis]} ${a().value!.toFixed(2)}`}><span class="fill" style:background={axisColor(a().axis)} style:height={`${Math.max(0, Math.min(1, a().value!)) * 100}%`} /></span>}
           </>
         )}
       </For>
@@ -82,9 +70,10 @@ export default function Leaderboard(props: LeaderboardProps) {
   const active = computed(() => entries.get().filter(isEntryActive).length);
   const toggle = (id: string) => selected.set(toggleSelection(selected.peek(), id, entries.peek()));
   const tied = (e: BenchEntry) => !!band.get() && e.id !== leader.get()?.id && !!ci(e) && overlaps(ci(e)!, band.get()!);
+  const entryPath = (e: BenchEntry) => `/benchmarks/${props.bench.id}/entries/${e.id}`;
 
   const items = (e: BenchEntry): MenuItem[] => [
-    ...(finished(e) ? [{ label: 'Open result', icon: Target, href: href(`/benchmarks/${props.bench.id}/entries/${e.id}`) }] : []),
+    ...(finished(e) ? [{ label: 'Open result', icon: Target, href: href(entryPath(e)) }] : []),
     ...(isEntryActive(e) && e.status !== 'stopping' ? [{ label: 'Stop entry', icon: Square, onclick: () => props.onstop(e) }] : []),
     ...(!isEntryActive(e) ? [{ label: 'Delete entry', icon: Trash, danger: true, onclick: () => props.ondelete(e) }] : []),
   ];
@@ -96,13 +85,39 @@ export default function Leaderboard(props: LeaderboardProps) {
     const f = computed(() => coverageFacts(e(), props.bench));
     return <>{!finished(e()) ? <NoValue label={isEntryActive(e()) ? 'not yet' : 'nothing was graded'} /> : f.get().length ? <Meta><For each={f.get()} key={(x) => x}>{(x) => <span>{x()}</span>}</For></Meta> : <span class="faint">Complete</span>}</>;
   };
+  const pickCheck = (e: () => BenchEntry, cls: string, on: () => boolean, capped: () => boolean) => (
+    <label class={cls} use:tooltip={capped() ? COMPARE_CAP_TIP : null}>
+      <input type="checkbox" checked={on()} disabled={capped()} aria-label={`Select ${e().name} for comparison`} onchange={() => toggle(e().id)} />
+    </label>
+  );
+  const plotCell = (e: () => BenchEntry) => {
+    const off = () => scale.get()?.below.has(e().id) ?? false;
+    return (
+      <>
+        {isStale(e()) ? (
+          <span class="plot stale-note" use:tooltip={STALE_HELP}>not on this scale</span>
+        ) : domain.get() && ci(e()) ? (
+          <span class="plot" use:tooltip={`95% interval ${metric(ci(e())![0])}–${metric(ci(e())![1])}${off() ? `: below this scale, which starts at ${domain.get()![0].toFixed(2)}` : tied(e()) ? `: overlaps ${leader.get()?.name}’s, so not clearly different from it` : ''}`}>
+            <IntervalPlot value={e().map50_95 ?? 0} ci={ci(e())!} domain={domain.get()!} band={band.get()} below={off()} />
+          </span>
+        ) : <span class="plot" />}
+      </>
+    );
+  };
+  const activeProg = (e: () => BenchEntry) => {
+    const p = computed(() => progressFacts(e(), props.catalog));
+    return (
+      <span class="prog">
+        {e().status === 'running' ? <Progress value={progressShare(e())} size="xs" tone={props.lost ? 'neutral' : 'accent'} label={`${e().name} progress`} /> : null}
+        <span class="prog-text"><Meta><span>{p.get().where}</span>{p.get().pct && e().status === 'running' ? <span class="num">{p.get().pct}</span> : null}</Meta></span>
+      </span>
+    );
+  };
 
   return (
     <>
       <Panel
-        title="Leaderboard"
-        meta={entries.get().length ? `${entries.get().length} ${entries.get().length === 1 ? 'entry' : 'entries'}` : undefined}
-        pad="none"
+        title="Leaderboard" meta={entries.get().length ? entriesText(entries.get().length) : undefined} pad="none"
         actions={() => (
           <InfoButton
             label="How the score is made" trigger={() => <>How the score is made</>}
@@ -122,9 +137,7 @@ export default function Leaderboard(props: LeaderboardProps) {
             {doneCount.get() ? (
               <div class="axis-legend">
                 <span>Score axes (0–1)</span>
-                <For each={AXES} key={(a) => a}>
-                  {(a) => <span class="legend-item"><i aria-hidden="true" style:background={axisColor(a())} />{AXIS_NAME[a()]}</span>}
-                </For>
+                <For each={AXES} key={(a) => a}>{(a) => <span class="legend-item"><i aria-hidden="true" style:background={axisColor(a())} />{AXIS_NAME[a()]}</span>}</For>
               </div>
             ) : null}
             <div class="scroll">
@@ -137,9 +150,7 @@ export default function Leaderboard(props: LeaderboardProps) {
                     <th class="r score">Score</th>
                     <th class="axes-col">
                       <span class="sr-only">{AXES_LABEL}</span>
-                      <span class="axes-key">
-                        <For each={AXES} key={(a) => a}>{(a) => <span class="ak" use:tooltip={`${AXIS_NAME[a()]} · ${pct(AXIS_WEIGHT[a()], 0)} of the score`} aria-hidden="true">{AXIS_NAME[a()][0]}</span>}</For>
-                      </span>
+                      <span class="axes-key"><For each={AXES} key={(a) => a}>{(a) => <span class="ak" use:tooltip={`${AXIS_NAME[a()]} · ${pct(AXIS_WEIGHT[a()], 0)} of the score`} aria-hidden="true">{AXIS_NAME[a()][0]}</span>}</For></span>
                     </th>
                     <th class="map"><span class="map-head"><span class="mh-label" title="mAP50-95 on the unchanged images">mAP50-95</span><span class="mh-iv">95% interval</span></span></th>
                     <th class="hide-md ran">Graded on</th>
@@ -153,52 +164,21 @@ export default function Leaderboard(props: LeaderboardProps) {
                       const on = () => selected.get().includes(e().id), capped = () => !on() && selected.get().length >= COMPARE_MAX, done = () => finished(e());
                       const cost = computed(() => costFacts(e()));
                       return (
-                        <tr class="link" class:on={on()} class:faded={!done() || isStale(e())} data-row data-id={e().id} aria-label={e().name} onclick={() => router.go(`/benchmarks/${props.bench.id}/entries/${e().id}`)}>
-                          <td class="check" onclick={(ev) => ev.stopPropagation()}>
-                            {done() ? <label class="hit" use:tooltip={capped() ? COMPARE_CAP_TIP : null}><input type="checkbox" checked={on()} disabled={capped()} aria-label={`Select ${e().name} for comparison`} onchange={() => toggle(e().id)} /></label> : null}
-                          </td>
+                        <tr class="link" class:on={on()} class:faded={!done() || isStale(e())} data-row data-id={e().id} aria-label={e().name} onclick={() => router.go(entryPath(e()))}>
+                          <td class="check" onclick={(ev) => ev.stopPropagation()}>{done() ? pickCheck(e, 'hit', on, capped) : null}</td>
                           <td class="r rank num">{rank.get().has(e().id) ? rank.get().get(e().id) : <NoValue label={isStale(e()) ? 'not ranked: graded on an earlier version of this benchmark' : 'not ranked'} />}</td>
-                          <td class="lead">
-                            <a class="name" href={href(`/benchmarks/${props.bench.id}/entries/${e().id}`)} onclick={(ev) => ev.stopPropagation()} title={e().name}>{e().name}</a>{' '}
-                            <span class="sub">{who(e)}</span>
-                          </td>
+                          <td class="lead"><a class="name" href={href(entryPath(e()))} onclick={(ev) => ev.stopPropagation()} title={e().name}>{e().name}</a>{' '}<span class="sub">{who(e)}</span></td>
                           {done() && e().score ? (
                             <>
                               <td class="r score"><span class="score-v num">{e().score!.partial ? <span class="partial" use:tooltip={partialWhy(e(), props.bench)}>partial</span> : null}{scoreText(e().score!.total)}</span></td>
                               <td class="axes-col"><ScoreAxes axes={e().score!.axes} /></td>
-                              <td class="map">
-                                <span class="map-cell">
-                                  <span class="map-v num">{metric(e().map50_95)}</span>
-                                  {isStale(e()) ? (
-                                    <span class="plot stale-note" use:tooltip={STALE_HELP}>not on this scale</span>
-                                  ) : domain.get() && ci(e()) ? (
-                                    (() => {
-                                      const off = () => scale.get()?.below.has(e().id) ?? false;
-                                      return (
-                                        <span class="plot" use:tooltip={`95% interval ${metric(ci(e())![0])}–${metric(ci(e())![1])}${off() ? `: below this scale, which starts at ${domain.get()![0].toFixed(2)}` : tied(e()) ? `: overlaps ${leader.get()?.name}’s, so not clearly different from it` : ''}`}>
-                                          <IntervalPlot value={e().map50_95 ?? 0} ci={ci(e())!} domain={domain.get()!} band={band.get()} below={off()} />
-                                        </span>
-                                      );
-                                    })()
-                                  ) : <span class="plot" />}
-                                </span>
-                              </td>
+                              <td class="map"><span class="map-cell"><span class="map-v num">{metric(e().map50_95)}</span>{plotCell(e)}</span></td>
                             </>
                           ) : (
                             <>
                               <td class="r score"><StatusBadge plain state={entryStatus(e())} /></td>
                               <td class="state-cell" colspan={2}>
-                                {isEntryActive(e()) ? (
-                                  (() => {
-                                    const p = computed(() => progressFacts(e(), props.catalog));
-                                    return (
-                                      <span class="prog">
-                                        {e().status === 'running' ? <Progress value={progressShare(e())} size="xs" tone={props.lost ? 'neutral' : 'accent'} label={`${e().name} progress`} /> : null}
-                                        <span class="prog-text"><Meta><span>{p.get().where}</span>{p.get().pct && e().status === 'running' ? <span class="num">{p.get().pct}</span> : null}</Meta></span>
-                                      </span>
-                                    );
-                                  })()
-                                ) : e().status === 'failed' ? (
+                                {isEntryActive(e()) ? activeProg(e) : e().status === 'failed' ? (
                                   <span class="fail">
                                     <span class="fail-why"><CodeText text={sentence(e().error ?? 'The entry failed.')} /></span>
                                     {hintText(e().hint) ? <span class="fail-hint"><CodeText text={hintText(e().hint)!} /></span> : null}
@@ -210,8 +190,7 @@ export default function Leaderboard(props: LeaderboardProps) {
                           <td class="hide-md ran">{coverage(e)}</td>
                           <td class="r hide-lg cost">
                             {cost.get() && done() ? <><span class="num" use:tooltip={e().speed ? SPEED_HELP : null}>{cost.get()!.value}</span><span class="sub">{cost.get()!.sub}</span></>
-                              : e().contestant.kind === 'external' && done() ? <NoValue label="not measured for an external model" />
-                              : <NoValue label={isEntryActive(e()) ? 'not yet' : 'unavailable'} />}
+                              : <NoValue label={e().contestant.kind === 'external' && done() ? 'not measured for an external model' : isEntryActive(e()) ? 'not yet' : 'unavailable'} />}
                           </td>
                           <td class="act" onclick={(ev) => ev.stopPropagation()}><Menu label={`Actions for ${e().name}`} items={items(e())} variant="ghost" fixed /></td>
                         </tr>
@@ -223,14 +202,7 @@ export default function Leaderboard(props: LeaderboardProps) {
                   <tfoot>
                     <tr class="axis-row" aria-hidden="true">
                       <td class="check" /><td class="rank" /><td class="lead" /><td class="score" /><td class="axes-col" />
-                      <td class="map">
-                        <span class="map-cell">
-                          <span />
-                          <span class="ticks" bind:clientWidth={plotWidth}>
-                            <For each={ticks.get()} key={(t) => t}>{(t) => <span class="tk num" style:left={`${(along(domain.get()!, t()) * 100).toFixed(2)}%`}>{t().toFixed(2)}</span>}</For>
-                          </span>
-                        </span>
-                      </td>
+                      <td class="map"><span class="map-cell"><span /><span class="ticks" bind:clientWidth={plotWidth}><For each={ticks.get()} key={(t) => t}>{(t) => <span class="tk num" style:left={`${(along(domain.get()!, t()) * 100).toFixed(2)}%`}>{t().toFixed(2)}</span>}</For></span></span></td>
                       <td class="hide-md ran" /><td class="hide-lg cost" /><td class="act" />
                     </tr>
                   </tfoot>
@@ -257,32 +229,26 @@ export default function Leaderboard(props: LeaderboardProps) {
               <For each={entries.get()} key={(e) => e.id}>
                 {(e) => {
                   const done = () => finished(e()), f = computed(() => coverageFacts(e(), props.bench)), on = () => selected.get().includes(e().id), capped = () => !on() && selected.get().length >= COMPARE_MAX;
+                  const prog = computed(() => progressFacts(e(), props.catalog));
                   return (
                     <li class:faded={!done() || isStale(e())} class:on={phonePicking.get() && on()}>
-                      {phonePicking.get() && done() ? <label class="m-check" use:tooltip={capped() ? COMPARE_CAP_TIP : null}><input type="checkbox" checked={on()} disabled={capped()} aria-label={`Select ${e().name} for comparison`} onchange={() => toggle(e().id)} /></label> : null}
-                      <a href={href(`/benchmarks/${props.bench.id}/entries/${e().id}`)}>
+                      {phonePicking.get() && done() ? pickCheck(e, 'm-check', on, capped) : null}
+                      <a href={href(entryPath(e()))}>
                         <span class="m-rank num">{rank.get().get(e().id) ?? ''}</span>
                         <span class="m-main">
                           <span class="name">{e().name}</span>
                           <span class="m-meta">{who(e)}</span>
-                          {isEntryActive(e()) ? <span class="m-meta"><Meta><span>{progressFacts(e(), props.catalog).where}</span>{e().status === 'running' ? <span class="num">{progressFacts(e(), props.catalog).pct}</span> : null}</Meta></span> : null}
+                          {isEntryActive(e()) ? <span class="m-meta"><Meta><span>{prog.get().where}</span>{e().status === 'running' ? <span class="num">{prog.get().pct}</span> : null}</Meta></span> : null}
                           {e().status === 'failed' ? <span class="m-cause" data-fact><CodeText text={sentence(e().error ?? 'The entry failed.')} /></span> : null}
                         </span>
                         <span class="m-side">
-                          {done() && e().score ? (
-                            <>
-                              <span class="num m-score">{e().score!.partial ? <span class="m-partial">partial</span> : null}{scoreText(e().score!.total)}</span>
-                              <ScoreAxes axes={e().score!.axes} />
-                            </>
-                          ) : <StatusBadge plain state={entryStatus(e())} />}
+                          {done() && e().score ? (<><span class="num m-score">{e().score!.partial ? <span class="m-partial">partial</span> : null}{scoreText(e().score!.total)}</span><ScoreAxes axes={e().score!.axes} /></>) : <StatusBadge plain state={entryStatus(e())} />}
                         </span>
                         {done() && f.get().length ? <span class="m-meta m-coverage">{f.get().join(' · ')}</span> : null}
                         {done() && e().map50_95 != null ? (
                           <span class="m-map num">
                             <span>mAP50-95 <b>{metric(e().map50_95)}</b></span>
-                            {ci(e()) ? (
-                              <span>95% interval <b>{metric(ci(e())![0])}–{metric(ci(e())![1])}</b></span>
-                            ) : <span>No interval reported</span>}
+                            {ci(e()) ? <span>95% interval <b>{metric(ci(e())![0])}–{metric(ci(e())![1])}</b></span> : <span>No interval reported</span>}
                             {!isStale(e()) && tied(e()) ? <span>Overlaps the leader’s interval</span> : null}
                           </span>
                         ) : null}
@@ -297,17 +263,15 @@ export default function Leaderboard(props: LeaderboardProps) {
         )}
       </Panel>
       {entries.get().length ? (
-        <>
-          <p class="list-foot num">
-            <Meta>
-              <span>{entries.get().length} {entries.get().length === 1 ? 'entry' : 'entries'}</span>{' '}
-              {active.get() ? <span>{active.get()} running or waiting</span> : null}{' '}
-              {band.get() && leader.get() ? <span class="wide-only">{leader.get()!.score?.partial ? 'the band is the leading entry’s 95% interval (partial: no entry is complete yet)' : 'the band is the leading complete entry’s 95% interval'}: an interval that overlaps it is not clearly different</span> : null}{' '}
-              {scale.get()?.below.size ? <span class="wide-only">◂ marks an interval below the scale</span> : null}{' '}
-              {doneCount.get() >= 2 ? <span class="tablet-only" data-gate-why>{compareHint(selected.get().length)}</span> : null}
-            </Meta>
-          </p>{' '}
-        </>
+        <p class="list-foot num">
+          <Meta>
+            <span>{entriesText(entries.get().length)}</span>{' '}
+            {active.get() ? <span>{active.get()} running or waiting</span> : null}{' '}
+            {band.get() && leader.get() ? <span class="wide-only">{leader.get()!.score?.partial ? 'the band is the leading entry’s 95% interval (partial: no entry is complete yet)' : 'the band is the leading complete entry’s 95% interval'}: an interval that overlaps it is not clearly different</span> : null}{' '}
+            {scale.get()?.below.size ? <span class="wide-only">◂ marks an interval below the scale</span> : null}{' '}
+            {doneCount.get() >= 2 ? <span class="tablet-only" data-gate-why>{compareHint(selected.get().length)}</span> : null}
+          </Meta>
+        </p>
       ) : null}
     </>
   );
@@ -336,7 +300,7 @@ css`
   .board .act { width: 40px; padding: 0 var(--space-2) 0 0; text-align: right; }
   .board td.lead, .state-cell { max-width: 0; }
   .name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .board tr.faded .name { color: var(--text-secondary); }
+  .board tr.faded .name, .rows li.faded .name { color: var(--text-secondary); }
   .hit { position: absolute; inset: 0; display: flex; align-items: center; padding-left: var(--space-3); cursor: pointer; }
   .hit:has(> input:disabled), .m-check:has(> input:disabled) { cursor: not-allowed; }
   .board input[type='checkbox'], .m-check input[type='checkbox'] { width: 16px; height: 16px; margin: 0; accent-color: var(--accent-solid); cursor: pointer; }
@@ -347,8 +311,8 @@ css`
     .board .check { width: 44px; }
     .board .check input { opacity: 1; width: 20px; height: 20px; }
   }
-  .score-v { font-size: var(--type-lg-size); line-height: var(--type-lg-line); font-weight: var(--weight-semibold); }
-  .partial { margin-right: var(--space-2); font-size: var(--type-sm-size); font-weight: var(--weight-regular); color: var(--text-tertiary); }
+  .score-v, .m-score { font-size: var(--type-lg-size); line-height: var(--type-lg-line); font-weight: var(--weight-semibold); }
+  .partial, .m-partial { margin-right: var(--space-2); font-size: var(--type-sm-size); font-weight: var(--weight-regular); color: var(--text-tertiary); }
   .map-head, .map-cell { display: grid; grid-template-columns: 64px minmax(0, 1fr); align-items: center; gap: var(--space-3); }
   .map-cell { height: 100%; }
   .mh-label { text-align: right; }
@@ -365,7 +329,7 @@ css`
   .plot :global(.iv-plot-svg) { position: absolute; inset: 0; height: 100%; }
   .ran, .cost, .fail-why { color: var(--text-secondary); }
   .prog { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
-  .prog-text { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
+  .prog-text, .m-meta, .m-cause { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .prog-text :global(.ui-meta) > span { white-space: normal; overflow-wrap: anywhere; }
   .fail { display: grid; white-space: normal; }
   .fail-hint { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
@@ -398,11 +362,7 @@ css`
     .m-main .m-meta :global(.ui-meta > *:first-child::before) { content: none; }
     .m-coverage { grid-column: 2 / -1; overflow-wrap: anywhere; }
     .rows .name { font-weight: var(--weight-medium); white-space: normal; overflow-wrap: anywhere; }
-    .rows li.faded .name { color: var(--text-secondary); }
-    .m-meta, .m-cause { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
     .m-side { flex-shrink: 0; display: grid; justify-items: end; gap: 4px; }
-    .m-score { font-size: var(--type-lg-size); line-height: var(--type-lg-line); font-weight: var(--weight-semibold); }
-    .m-partial { margin-right: var(--space-2); font-size: var(--type-sm-size); font-weight: var(--weight-regular); color: var(--text-tertiary); }
     .m-prog { position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; transform-origin: left; background: var(--accent-line); }
   }
 `;

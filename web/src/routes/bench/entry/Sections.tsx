@@ -8,6 +8,7 @@ import { AXIS_ASKS, AXIS_NAME, GROUP_NAME, SEVERITIES, TARGET_PRECISION } from '
 import { axisShares, localizationAxis, MIN_LABELS } from '$lib/bench/score';
 import { unitTop } from '$lib/charts/domain';
 import Histogram from '$lib/charts/Histogram.tsx';
+import { rampFlip } from '$lib/charts/rampInk';
 import XYChart from '$lib/charts/XYChart';
 import type { XYSeries } from '$lib/charts/xy';
 import { media } from '$lib/design/tokens';
@@ -18,7 +19,6 @@ import Panel from '$lib/ui/Panel';
 import Progress from '$lib/ui/Progress';
 import Skeleton from '$lib/ui/Skeleton';
 import { tooltip } from '$lib/ui/tooltip';
-import { rampFlip } from '$lib/charts/rampInk';
 import { axisColor, binAtConfidence, byWorstKept, heatShare, labelCurves, labelPointAt, RELIABILITY_X, reliabilityPoints, reliabilityStrip, severityDomain, severityPoints } from '../charts';
 import { unitTick } from '../dialogForm';
 import Preview from '../Preview';
@@ -29,19 +29,22 @@ import {
 } from '../words';
 
 const ordinal = (n: number) => `${n}${n % 10 === 1 && n % 100 !== 11 ? 'st' : n % 10 === 2 && n % 100 !== 12 ? 'nd' : n % 10 === 3 && n % 100 !== 13 ? 'rd' : 'th'}`;
-const ACC_SHOWN = 10;
-const ACC_TICKS = [0, 0.25, 0.5, 0.75, 1];
+const ACC_SHOWN = 10, ACC_TICKS = [0, 0.25, 0.5, 0.75, 1], ROB_PLOT = 200;
 const clampPct = (v: number) => `${(Math.max(0, Math.min(1, v)) * 100).toFixed(2)}%`;
 const CAL_TONE = { close: 'Well calibrated', over: 'Overconfident', under: 'Underconfident' } as const;
 const LOC_EDGES = Array.from({ length: 11 }, (_, i) => +(0.5 + i * 0.05).toFixed(2));
 const passWord = (st: string) => (st === 'done' ? 'done' : st === 'now' ? 'running now' : 'to come');
-const ROB_PLOT = 200;
 const ROB_KEYS: Record<string, [number, number]> = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
 const fmtW = (w: number) => `×${num(w, w % 1 ? 1 : 0)}`;
 
+const Kv = (props: { class: string; items: readonly (readonly [string, string])[] }) => (
+  <dl class={`kv ${props.class}`}>
+    <For each={props.items} key={(x) => x[0]}>{(x) => <div><dt>{x()[0]}</dt><dd class="num">{x()[1]}</dd></div>}</For>
+  </dl>
+);
+
 export function ScoreSection(props: { entry: BenchEntry; bench: Bench; result: BenchResult | undefined; rank: { at: number; of: number } | null }) {
-  const score = computed(() => props.entry.score!);
-  const shares = computed(() => axisShares(score.get().axes));
+  const score = computed(() => props.entry.score!), shares = computed(() => axisShares(score.get().axes));
   const points = computed(() => {
     const axes = score.get().axes, p = axisPoints(axes);
     const shown = roundToTotal(axes.map((a) => p[a.axis]), Number(scoreText(score.get().total).replace(/,/g, '')));
@@ -62,7 +65,6 @@ export function ScoreSection(props: { entry: BenchEntry; bench: Bench; result: B
           {props.rank ? <p class="rank num">{ordinal(props.rank.at)} of {props.rank.of} on this benchmark</p> : null}
           {score.get().partial ? <p class="partial"><span class="p-word">Partial</span> {partialWhy(props.entry, props.bench).replace(/^Partial: /, '')}</p> : <p class="complete">Complete: every image, every condition of the plan, every axis.</p>}
         </div>
-
         <div class="rows" role="table" aria-label="The score's axes">
           <div class="r head" role="row">
             <span role="columnheader">Axis</span><span role="columnheader" class="c-bar">Value, 0–1</span>
@@ -104,8 +106,7 @@ export function ScoreSection(props: { entry: BenchEntry; bench: Bench; result: B
 }
 
 export function AccuracySection(props: { result: BenchResult; entry: BenchEntry; bench: Bench }) {
-  const a = computed(() => props.result.accuracy);
-  const missing = computed(() => new Set(props.entry.missing_classes.map((c) => c.toLowerCase())));
+  const a = computed(() => props.result.accuracy), missing = computed(() => new Set(props.entry.missing_classes.map((c) => c.toLowerCase())));
   const classes = computed(() => {
     const names = props.bench.classes, miss = missing.get();
     return a.get().per_class
@@ -113,9 +114,8 @@ export function AccuracySection(props: { result: BenchResult; entry: BenchEntry;
       .sort((x, y) => Number(x.unknown) - Number(y.unknown) || y.map50_95 - x.map50_95 || x.name.localeCompare(y.name));
   });
   const barTop = computed(() => { const best = Math.max(0, ...a.get().per_class.map((c) => c.map50_95)); return best >= 0.5 ? 1 : unitTop(best); });
-  const all = signal(false);
-  const visible = computed(() => (all.get() ? classes.get() : classes.get().slice(0, ACC_SHOWN)));
-  const metrics = computed(() => { const x = a.get(); return [['mAP50', x.map50], ['mAP75', x.map75], ['Precision', x.precision], ['Recall', x.recall], ['F1', x.f1]] as const; });
+  const all = signal(false), visible = computed(() => (all.get() ? classes.get() : classes.get().slice(0, ACC_SHOWN)));
+  const metrics = computed(() => { const x = a.get(); return [['mAP50', metric(x.map50)], ['mAP75', metric(x.map75)], ['Precision', metric(x.precision)], ['Recall', metric(x.recall)], ['F1', metric(x.f1)]] as const; });
   const sizes = computed(() => [{ name: 'Small', range: 'under 32² px', v: a.get().map_small }, { name: 'Medium', range: '32²–96² px', v: a.get().map_medium }, { name: 'Large', range: 'over 96² px', v: a.get().map_large }]);
 
   return (
@@ -133,11 +133,11 @@ export function AccuracySection(props: { result: BenchResult; entry: BenchEntry;
             <For each={ACC_TICKS} key={(t) => t}>{(t) => <span class="tk num" style:left={clampPct(t())}>{unitTick(t())}</span>}</For>
           </div>
           <p class="reading">{intervalReading(a.get().ci95, props.entry.images)}</p>
-          <dl class="kv c5 acc-kv"><For each={metrics.get()} key={([k]) => k}>{(m) => <div><dt>{m()[0]}</dt><dd class="num">{metric(m()[1])}</dd></div>}</For></dl>
+          <Kv class="c5 acc-kv" items={metrics.get()} />
           <p class="cap">
             {!props.entry.scored ? `Precision, recall and F1 of all its boxes (it ${givesNone(props.entry)}), class means.`
               : bestF1Conf(a.get()) === null ? 'F1 is 0 at every confidence, so there is no best-F1 confidence.'
-              : `Precision, recall and F1 ${atBestF1(a.get().best_conf)}, class means.`}
+                : `Precision, recall and F1 ${atBestF1(a.get().best_conf)}, class means.`}
           </p>
           <h3 class="group-label sub-h">By object size</h3>
           <ul class="sizes" aria-label="mAP50-95 by object size">
@@ -145,9 +145,8 @@ export function AccuracySection(props: { result: BenchResult; entry: BenchEntry;
               {(s) => (
                 <li>
                   <span class="s-name">{s().name}<span class="s-range">{s().range}</span></span>
-                  {s().v === null ? <span class="s-none">{props.entry.images < props.bench.images ? `None in the ${count(props.entry.images, 'image')} it ran` : 'None in this benchmark'}</span> : (
-                    <><span class="bar" aria-hidden="true"><span class="fill" style:width={clampPct(s().v!)} /></span><span class="s-v num">{metric(s().v!)}</span></>
-                  )}
+                  {s().v === null ? <span class="s-none">{props.entry.images < props.bench.images ? `None in the ${count(props.entry.images, 'image')} it ran` : 'None in this benchmark'}</span>
+                    : <><span class="bar" aria-hidden="true"><span class="fill" style:width={clampPct(s().v!)} /></span><span class="s-v num">{metric(s().v!)}</span></>}
                 </li>
               )}
             </For>
@@ -160,9 +159,8 @@ export function AccuracySection(props: { result: BenchResult; entry: BenchEntry;
               {(c) => (
                 <li class:unknown={c().unknown}>
                   <span class="pc-name truncate" title={c().name}>{c().name}</span>
-                  {c().unknown ? <span class="c-unk">Does not know this class</span> : (
-                    <><span class="bar" aria-hidden="true"><span class="fill" style:width={`${(Math.min(1, c().map50_95 / barTop.get()) * 100).toFixed(2)}%`} /></span><span class="c-v num">{metric(c().map50_95)}</span></>
-                  )}
+                  {c().unknown ? <span class="c-unk">Does not know this class</span>
+                    : <><span class="bar" aria-hidden="true"><span class="fill" style:width={`${(Math.min(1, c().map50_95 / barTop.get()) * 100).toFixed(2)}%`} /></span><span class="c-v num">{metric(c().map50_95)}</span></>}
                   <span class="c-n num" title={`True boxes of ${c().name}`}>{num(c().truths)}</span>
                 </li>
               )}
@@ -190,11 +188,9 @@ export function CalibrationSection(props: { result: BenchResult; entry: BenchEnt
     const b = computed(() => { const v = c(); return v === null || hint() ? null : binAtConfidence(cal.get()!, v); });
     return (
       <>
-        {hint() ? <span class="hint">{hint()}</span> : c() === null ? (
-          <><span class="key"><i class="dotk" aria-hidden="true" />A bin of confidences: share right</span><span class="key gap"><i class="diag" aria-hidden="true" />said = right</span></>
-        ) : b.get() ? (
-          <><span class="t">{num(b.get()!.lo, 1)}–{num(b.get()!.hi, 1)}</span><span class="sep">·</span><span>says {num(b.get()!.confidence!, 2)}</span><span class="sep">·</span><span class="v">right {pct(b.get()!.precision!, 0)}</span><span class="sep">·</span><span>{num(b.get()!.count)} detections</span></>
-        ) : null}
+        {hint() ? <span class="hint">{hint()}</span>
+          : c() === null ? <><span class="key"><i class="dotk" aria-hidden="true" />A bin of confidences: share right</span><span class="key gap"><i class="diag" aria-hidden="true" />said = right</span></>
+            : b.get() ? <><span class="t">{num(b.get()!.lo, 1)}–{num(b.get()!.hi, 1)}</span><span class="sep">·</span><span>says {num(b.get()!.confidence!, 2)}</span><span class="sep">·</span><span class="v">right {pct(b.get()!.precision!, 0)}</span><span class="sep">·</span><span>{num(b.get()!.count)} detections</span></> : null}
       </>
     );
   };
@@ -215,11 +211,7 @@ export function CalibrationSection(props: { result: BenchResult; entry: BenchEnt
           <aside class="read">
             <h3 class="tone">{CAL_TONE[reading.get()!.tone]}</h3>
             <p class="sentence cal-sentence">{reading.get()!.sentence.replace(/^(?:[^:.]|\.\d)+: (\w)/, (_, c: string) => c.toUpperCase())}</p>
-            <dl class="kv c3 lined">
-              <div><dt>ECE</dt><dd class="num">{num(cal.get()!.ece, 3)}</dd></div>
-              <div><dt>Calibration axis</dt><dd class="num">{num(1 - cal.get()!.ece, 2)}</dd></div>
-              <div><dt>Detections</dt><dd class="num">{num(cal.get()!.detections)}</dd></div>
-            </dl>
+            <Kv class="c3 lined" items={[['ECE', num(cal.get()!.ece, 3)], ['Calibration axis', num(1 - cal.get()!.ece, 2)], ['Detections', num(cal.get()!.detections)]]} />
             <p class="how">Above the diagonal it is right more often than it says; below, less. Bigger dots stand on more detections, a hollow one on under 5% of them; the bars under the plot are the counts. ECE is the gap to the diagonal, weighted by those counts. Detections from confidence 0.1 up, on the unchanged images.</p>
           </aside>
         </div>
@@ -327,11 +319,7 @@ export function LocalizationSection(props: { result: BenchResult }) {
           ) : <p class="loc-none">Nothing it found was right (IoU 0.5 with a true box of its class), so there is no box to measure. The axis is 0.</p>}
         </div>
         <aside class="read">
-          <dl class="kv c3">
-            <div><dt>Mean IoU</dt><dd class="num">{loc.get().mean_iou !== null ? num(loc.get().mean_iou!, 2) : '—'}</dd></div>
-            <div><dt>Localization axis</dt><dd class="num">{num(localizationAxis(loc.get().mean_iou), 2)}</dd></div>
-            <div><dt>Correct boxes</dt><dd class="num">{num(loc.get().matches)}</dd></div>
-          </dl>
+          <Kv class="c3" items={[['Mean IoU', loc.get().mean_iou !== null ? num(loc.get().mean_iou!, 2) : '—'], ['Localization axis', num(localizationAxis(loc.get().mean_iou), 2)], ['Correct boxes', num(loc.get().matches)]]} />
           <p class="how">A detection counts as right from IoU 0.5; the further right the mass sits, the tighter its boxes. The axis rescales the mean from 0.5–1 to 0–1, so a mean of 0.75 is 0.5. Correct detections at or above its best-F1 confidence, on the unchanged images.</p>
         </aside>
       </div>
@@ -402,13 +390,11 @@ export function RunningPanel(props: { entry: BenchEntry; bench: Bench; catalog: 
 }
 
 export function RobustnessSection(props: { result: BenchResult; entry: BenchEntry; bench: Bench; catalog: BenchCatalog | undefined }) {
-  const rob = computed(() => props.result.robustness!), clean = computed(() => props.result.accuracy.map50_95);
-  const rows = computed(() => byWorstKept(rob.get().conditions));
+  const rob = computed(() => props.result.robustness!), clean = computed(() => props.result.accuracy.map50_95), rows = computed(() => byWorstKept(rob.get().conditions));
   const condMeta = (id: string) => props.catalog?.conditions.find((c) => c.id === id);
   const nameOf = (id: string) => condMeta(id)?.name ?? id;
   const groupOf = (id: string) => { const g = condMeta(id)?.group; return g ? GROUP_NAME[g] : ''; };
-  const theme = () => prefs.resolvedTheme;
-  const flip = computed(() => rampFlip(prefs.activeTheme));
+  const theme = () => prefs.resolvedTheme, flip = computed(() => rampFlip(prefs.activeTheme));
 
   const worst = computed(() => {
     const c = rows.get()[0], p = c?.points.reduce((a, b) => (b.retention < a.retention ? b : a), c.points[0]!);
@@ -426,8 +412,7 @@ export function RobustnessSection(props: { result: BenchResult; entry: BenchEntr
     if (pc && (pc !== s.condition || ps !== s.severity) && rob.get().conditions.find((x) => x.condition === pc)?.points.some((p) => p.severity === ps))
       chosen.set({ condition: pc, severity: ps });
   });
-  const pointed = signal<string | null>(null);
-  const focusCond = computed(() => pointed.get() ?? sel.get().condition);
+  const pointed = signal<string | null>(null), focusCond = computed(() => pointed.get() ?? sel.get().condition);
   const focused = computed(() => rob.get().conditions.find((c) => c.condition === focusCond.get()) ?? rows.get()[0]);
 
   let tableEl: HTMLTableElement | undefined, previewEl: HTMLDivElement | undefined, focusedCell: HTMLElement | null = null;
@@ -473,20 +458,14 @@ export function RobustnessSection(props: { result: BenchResult; entry: BenchEntr
 
   const fit = computed(() => severityDomain(clean.get(), rob.get().conditions, ROB_PLOT));
   const series = computed<XYSeries[]>(() => rob.get().conditions.map((c) => ({ id: c.condition, label: nameOf(c.condition), color: 'var(--text-primary)', points: severityPoints(c, clean.get()), dots: c.condition === focusCond.get() })));
-  const cursor = signal<number | null>(null);
-  const reading = computed(() => robustnessReading(rob.get().conditions, nameOf));
+  const cursor = signal<number | null>(null), reading = computed(() => robustnessReading(rob.get().conditions, nameOf));
   const readout = (c: () => number | null, hint: () => string | null) => {
     const p = computed(() => { const v = c(); return v === null || v === 0 ? undefined : focused.get()?.points.find((x) => x.severity === v); });
     return (
       <>
-        {hint() ? <span class="hint">{hint()}</span> : c() === null || c() === 0 ? (
-          <><span class="key"><i class="sw" aria-hidden="true" />{nameOf(focusCond.get())}</span><span class="sep">·</span><span>{keptText(focused.get()?.retention ?? 0)} kept on average</span></>
-        ) : (
-          <>
-            <span class="key"><i class="sw" aria-hidden="true" />{nameOf(focusCond.get())} {c()}</span><span class="sep">·</span>
-            {p.get() ? <><span class="v">mAP50-95 {metric(p.get()!.map50_95)}</span><span class="sep">·</span><span>{keptText(p.get()!.retention)} kept</span></> : <span>not run</span>}
-          </>
-        )}
+        {hint() ? <span class="hint">{hint()}</span>
+          : c() === null || c() === 0 ? <><span class="key"><i class="sw" aria-hidden="true" />{nameOf(focusCond.get())}</span><span class="sep">·</span><span>{keptText(focused.get()?.retention ?? 0)} kept on average</span></>
+            : <><span class="key"><i class="sw" aria-hidden="true" />{nameOf(focusCond.get())} {c()}</span><span class="sep">·</span>{p.get() ? <><span class="v">mAP50-95 {metric(p.get()!.map50_95)}</span><span class="sep">·</span><span>{keptText(p.get()!.retention)} kept</span></> : <span>not run</span>}</>}
       </>
     );
   };
@@ -564,23 +543,20 @@ css`
   .fill { display: block; height: 100%; background: var(--text-secondary); }
   .tone, .verdict { font-size: var(--type-md-size); line-height: var(--type-md-line); font-weight: var(--weight-medium); }
   .sentence { max-inline-size: var(--measure); }
-  .cal-sentence { color: var(--text-secondary); }
+  .cal-sentence, .hint { color: var(--text-secondary); }
   .how, .loc-none { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); max-inline-size: var(--measure); }
   .loc-none { color: var(--text-secondary); }
   .key { display: inline-flex; align-items: center; gap: 6px; }
-  .key.gap { margin-left: var(--space-3); }
-  .sl-key { margin-left: var(--space-3); color: var(--text-primary); }
+  .key.gap, .sl-key, .n { margin-left: var(--space-3); }
+  .sl-key, .v, .p-word, .nm-not, .rob .key { color: var(--text-primary); }
   .dotk { width: 8px; height: 8px; border-radius: 50%; background: var(--text-primary); }
   .diag { width: 14px; height: 0; border-top: 1px dashed var(--text-tertiary); }
   .ln { width: 14px; height: 0; border-top: 2px solid var(--text-primary); }
   .ln.dash { border-top: 1px dashed var(--text-tertiary); }
   .sep { margin: 0 var(--space-2); color: var(--text-tertiary); }
   .t, .n { color: var(--text-tertiary); }
-  .n { margin-left: var(--space-3); }
-  .v { color: var(--text-primary); }
-  .hint { color: var(--text-secondary); }
   .cal-none { display: grid; gap: var(--space-1); }
-  .n-title { font-weight: var(--weight-medium); }
+  .n-title, .p-word, .nm, .mean { font-weight: var(--weight-medium); }
   .n-why { color: var(--text-secondary); max-inline-size: var(--measure-dialog); }
   .score { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 9fr); gap: var(--space-4) var(--space-8); align-items: start; }
   .hero { display: grid; gap: var(--space-2); align-content: start; }
@@ -589,26 +565,21 @@ css`
   .of { font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .stack { display: flex; height: 12px; margin-bottom: var(--space-1); border-radius: var(--radius-sm); background: var(--bg-active); overflow: hidden; }
   .seg + .seg { box-shadow: inset 1px 0 var(--bg-panel); }
-  .rank, .run-lead, .p-name, .unit, .ci { color: var(--text-secondary); }
+  .rank, .run-lead, .p-name, .unit, .ci, .c-w, .r.none .nm, .pc li.unknown .pc-name { color: var(--text-secondary); }
   .partial, .complete, .means, .next-h, .next-why { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); max-inline-size: var(--measure); }
-  .p-word, .nm { font-weight: var(--weight-medium); }
-  .p-word { color: var(--text-primary); }
   .rows { display: grid; min-width: 0; }
   .r { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(120px, 1fr) minmax(0, 1.1fr) 88px 56px; align-items: center; column-gap: var(--space-4); min-height: 48px; padding: var(--space-2) 0; border-top: 1px solid var(--line-subtle); }
   .r.head { min-height: 32px; padding: 0; border-top: 0; font-size: var(--type-sm-size); font-weight: var(--weight-medium); color: var(--text-tertiary); }
   .r.head .c-w, .r.head .c-pts, .c-v, .c-w, .c-pts, .s-v, .c-n, .m-v { text-align: right; }
   .c-name { display: grid; min-width: 0; }
-  .asks, .base { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
-  .r.none .nm { color: var(--text-secondary); }
+  .asks, .base, .c-sumline { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .c-bar { display: grid; grid-template-columns: minmax(0, 1fr) 40px; align-items: center; gap: var(--space-3); }
   .c-raw, .c-why { color: var(--text-secondary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
   .c-why { grid-column: 2 / span 2; }
-  .nm-not { color: var(--text-primary); }
-  .c-w { color: var(--text-secondary); }
   .w-word { display: none; color: var(--text-tertiary); }
   .base { display: block; white-space: nowrap; }
   .r.sum { border-top: 1px solid var(--line-default); }
-  .c-sumline { grid-column: 2 / span 3; font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
+  .c-sumline { grid-column: 2 / span 3; }
   .r.sum .c-pts { font-size: var(--type-lg-size); font-weight: var(--weight-semibold); }
   .acc { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: var(--space-6) var(--space-8); align-items: start; }
   .left, .right { display: grid; gap: var(--space-3); min-width: 0; align-content: start; }
@@ -626,12 +597,11 @@ css`
   .sizes li, .pc li { display: grid; align-items: center; column-gap: var(--space-3); min-height: 28px; }
   .sizes li { grid-template-columns: 168px minmax(0, 1fr) 48px; }
   .s-name { display: flex; align-items: baseline; gap: var(--space-2); }
-  .s-range, .pc-meta, .c-n, .one-cap, .run-cap { font-size: var(--type-sm-size); color: var(--text-tertiary); }
-  .s-none { grid-column: 2 / span 2; font-size: var(--type-sm-size); color: var(--text-tertiary); }
+  .s-range, .pc-meta, .c-n, .one-cap, .run-cap, .w { font-size: var(--type-sm-size); color: var(--text-tertiary); }
+  .s-none, .c-unk { grid-column: 2 / span 2; font-size: var(--type-sm-size); color: var(--text-tertiary); }
+  .c-unk { color: var(--text-secondary); }
   .pc-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); }
   .pc li { grid-template-columns: minmax(96px, 200px) minmax(0, 1fr) 48px 56px; border-top: 1px solid var(--line-subtle); }
-  .c-unk { grid-column: 2 / span 2; font-size: var(--type-sm-size); color: var(--text-secondary); }
-  .pc li.unknown .pc-name { color: var(--text-secondary); }
   .more { display: inline-flex; align-items: center; gap: var(--space-1); justify-self: start; min-height: 32px; font-size: var(--type-sm-size); color: var(--text-secondary); }
   .more[aria-expanded='true'] :global(svg) { transform: rotate(180deg); }
   @media (hover: hover) { .more:hover { color: var(--text-primary); } }
@@ -661,7 +631,8 @@ css`
   .heat thead th { height: 32px; border-top: 0; font-size: var(--type-sm-size); font-weight: var(--weight-medium); color: var(--text-tertiary); }
   .heat .h-cond, .heat .cond { padding-left: var(--space-4); text-align: left; }
   .h-sev { width: 60px; text-align: center; }
-  .heat .h-mean, .heat .h-w { width: 64px; text-align: right; padding-right: var(--space-4); }
+  .heat .h-mean, .heat .h-w, .heat .mean, .heat .w { text-align: right; padding-right: var(--space-4); }
+  .heat .h-w { width: 64px; }
   .heat .h-mean { width: 72px; }
   .cond { font-weight: var(--weight-regular); }
   .rob .c-name { display: block; color: var(--text-primary); white-space: nowrap; }
@@ -671,20 +642,15 @@ css`
   .heat tbody tr.on > * { background: var(--bg-active); }
   .heat .sev { padding: 2px 1px; }
   .cell { display: grid; place-items: center; width: 100%; height: 38px; border-radius: var(--radius-sm); background: color-mix(in oklab, var(--text-primary) calc(var(--s) * 100%), var(--bg-panel)); box-shadow: inset 0 0 0 1px var(--line-subtle); font-size: var(--type-sm-size); }
-  :global([data-theme='dark']) .cell { color: #ffffff; }
+  :global([data-theme='dark']) .cell, :global([data-theme='light']) .cell.hi { color: #ffffff; }
   :global([data-theme='dark']) .cell.hi, :global([data-theme='light']) .cell { color: #000000; }
-  :global([data-theme='light']) .cell.hi { color: #ffffff; }
   .cell.on { box-shadow: inset 0 0 0 2px var(--text-primary), inset 0 0 0 3px var(--bg-panel); font-weight: var(--weight-semibold); }
   .cell:focus-visible { outline-offset: 1px; }
   .nil { display: block; width: 100%; height: 38px; }
-  .heat .mean, .heat .w { text-align: right; padding-right: var(--space-4); }
-  .mean { font-weight: var(--weight-medium); }
-  .w { color: var(--text-tertiary); font-size: var(--type-sm-size); }
   .heat tfoot th, .heat tfoot td { height: 40px; border-top: 1px solid var(--line-default); }
   .heat .foot-why { padding-left: var(--space-2); font-size: var(--type-sm-size); color: var(--text-tertiary); }
   .axis { font-weight: var(--weight-semibold); }
   .w-inline, .preview-jump { display: none; }
-  .rob .key { color: var(--text-primary); }
   .rob .sw { width: 14px; height: 2px; border-radius: 1px; background: var(--text-primary); }
   .preview-anchor { scroll-margin-top: calc(44px + var(--space-1)); min-width: 0; }
   @media (pointer: coarse) { .preview-anchor { scroll-margin-top: calc(52px + var(--space-1)); } }
@@ -695,26 +661,21 @@ css`
   }
   @media (max-width: 767px) {
     .r { grid-template-columns: minmax(0, 1fr) 96px 48px; row-gap: var(--space-2); }
-    .r.head { display: none; }
-    .r .c-name { grid-column: 1 / -1; }
+    .r.head, .s-range, .heat .h-w, .heat .w { display: none; }
+    .r .c-name, .m-k { grid-column: 1 / -1; }
     .c-raw { grid-column: 1 / -1; grid-row: 3; }
     .c-why { grid-column: 1; }
     .c-sumline { grid-column: 1 / span 2; }
-    .w-word { display: inline; }
+    .w-word, .w-inline { display: inline; }
     .acc-kv { gap: var(--space-2); }
     .acc-kv dd { font-size: var(--type-md-size); line-height: var(--type-md-line); }
     .sizes li { grid-template-columns: minmax(0, 1fr) 96px 48px; }
-    .s-range { display: none; }
     .pc li { grid-template-columns: minmax(0, 1fr) 72px 48px 40px; }
     .meter { grid-template-columns: minmax(0, 1fr) 48px; }
-    .m-k { grid-column: 1 / -1; }
     .sl-key, .n { margin-left: var(--space-2); }
     .h-sev { width: 44px; }
     .heat .h-mean { width: 48px; padding-right: var(--space-3); }
     .heat .mean { padding-right: var(--space-3); }
-    .heat .h-w, .heat .w { display: none; }
-    .w-inline { display: inline; }
-    .foot-why { font-size: var(--type-sm-size); }
     .rob .c-name { white-space: normal; }
   }
 `;

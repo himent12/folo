@@ -25,58 +25,30 @@ import { LEARNED_MAP, plain, scheduleTitle, shortCause, suggestedEpochs } from '
 
 type Tone = 'success' | 'warning' | 'danger' | 'neutral';
 
-export interface CalloutProps {
-  tone: Tone;
-  icon: IconType;
-  title: string;
-  role?: 'status' | 'alert' | 'note';
-  label?: string;
-  stack?: boolean;
-  brief?: boolean;
-  runIn?: boolean;
-  children?: JSX.Element;
-  facts?: JSX.Element;
-  actions?: JSX.Element;
-  more?: JSX.Element;
-  moreLabel?: string;
+interface CalloutProps {
+  tone: Tone; icon: IconType; title: string; role?: 'status' | 'alert' | 'note'; label?: string;
+  stack?: boolean; brief?: boolean; runIn?: boolean;
+  children?: JSX.Element; facts?: JSX.Element; actions?: JSX.Element; more?: JSX.Element; moreLabel?: string;
   also?: { icon: IconType; tone: Tone; title: string; msg?: string };
 }
 
 export default function Callout(props: CalloutProps) {
-  const uid = createUniqueId();
-  const open = signal(false);
-
+  const uid = createUniqueId(), open = signal(false);
   return (
     <div
-      class={`callout ${props.tone}`}
-      class:stack={props.stack ?? false}
-      class:brief={props.brief ?? false}
-      class:run-in={props.runIn ?? false}
-      class:two={!!props.also}
-      role={props.role ?? 'status'}
-      aria-label={props.label}
+      class={`callout ${props.tone}`} class:stack={props.stack ?? false} class:brief={props.brief ?? false}
+      class:run-in={props.runIn ?? false} class:two={!!props.also} role={props.role ?? 'status'} aria-label={props.label}
     >
       <Dynamic component={props.icon} size={16} aria-hidden="true" />
       {props.facts ? (
-        <p class="c-text facts">
-          <Meta>
-            <span class="c-title">{props.title}</span>
-            {props.facts}
-          </Meta>
-        </p>
+        <p class="c-text facts"><Meta><span class="c-title">{props.title}</span>{props.facts}</Meta></p>
       ) : (
-        <p class="c-text">
-          <span class="c-title">{props.title}</span>
-          {props.children ? <span class="c-msg">{props.children}</span> : null}
-        </p>
+        <p class="c-text"><span class="c-title">{props.title}</span>{props.children ? <span class="c-msg">{props.children}</span> : null}</p>
       )}
       {props.also ? (
         <>
           <span class={`c-also-mark ${props.also.tone}`} aria-hidden="true"><Dynamic component={props.also.icon} size={16} /></span>
-          <p class={`c-text c-also ${props.also.tone}`}>
-            <span class="c-title">{props.also.title}</span>
-            {props.also.msg ? <span class="c-msg">{props.also.msg}</span> : null}
-          </p>
+          <p class={`c-text c-also ${props.also.tone}`}><span class="c-title">{props.also.title}</span>{props.also.msg ? <span class="c-msg">{props.also.msg}</span> : null}</p>
         </>
       ) : null}
       {props.actions || props.more ? (
@@ -95,18 +67,9 @@ export default function Callout(props: CalloutProps) {
 }
 
 export interface OutcomeProps {
-  run: Run;
-  elapsed: number | null;
-  resuming?: boolean;
-  onresume: () => void;
-  waiting?: () => JSX.Element;
-  waitingTitle?: string;
-  waitingIcon?: IconType;
-  waitingActions?: () => JSX.Element;
-  warnings?: string[];
-  datasetName?: string;
-  datasetRemoved?: boolean;
-  system?: SystemInfo | null;
+  run: Run; elapsed: number | null; resuming?: boolean; onresume: () => void;
+  waiting?: () => JSX.Element; waitingTitle?: string; waitingIcon?: IconType; waitingActions?: () => JSX.Element;
+  warnings?: string[]; datasetName?: string; datasetRemoved?: boolean; system?: SystemInfo | null;
 }
 
 const NONE: string[] = [];
@@ -118,8 +81,7 @@ export const canContinue = (run: Pick<Run, 'best' | 'model_id'>) => !!run.model_
 export const canResume = () => hub.serverMock !== true && hub.mode !== 'mock';
 
 function stoppedTitle(run: Run) {
-  const who = run.cloud ? 'the worker' : 'the server';
-  if (run.error_code === 'interrupted') return run.started ? `Interrupted: ${who} stopped during training` : `Interrupted: ${who} stopped before it started`;
+  if (run.error_code === 'interrupted') return `Interrupted: ${run.cloud ? 'the worker' : 'the server'} stopped ${run.started ? 'during training' : 'before it started'}`;
   return canContinue(run) ? `Stopped at epoch ${run.epoch}` : run.started ? 'Stopped during its first epoch' : 'Stopped before it started';
 }
 
@@ -146,58 +108,46 @@ export function Outcome(props: OutcomeProps) {
   const driver = computed(() => (oom.get() ? oomDetail(props.run.error) : null));
   const suggested = computed(() => suggestedEpochs(warnings(), props.run.config.epochs));
   const learned = computed(() => (props.run.best?.map50_95 ?? 0) >= LEARNED_MAP);
-  const short = computed(() => {
-    const w = warnings();
-    return w.length ? { icon: TriangleAlert, tone: 'warning' as const, title: scheduleTitle(w, learned.get()), msg: shortCause(w) } : undefined;
-  });
+  const short = computed(() => { const w = warnings(); return w.length ? { icon: TriangleAlert, tone: 'warning' as const, title: scheduleTitle(w, learned.get()), msg: shortCause(w) } : undefined; });
   const others = computed(() => fixes.get()?.slice(1).filter((f) => f.fits !== false) ?? []);
   const summary = computed(() => (props.run.status === 'failed' ? failureSummary(props.run.error_code, props.datasetName ?? 'this run', failedEpoch(props.run) !== null) : null));
   const status = () => props.run.status;
 
-  const scheduleFix = () =>
-    suggested.get() && suggested.get()! > props.run.config.epochs ? (
-      <Button size="sm" icon={RotateCcw} href={href(`${retryPath(props.run.id)}&epochs=${suggested.get()}`)}>Train {suggested.get()} epochs</Button>
-    ) : (
-      <Button size="sm" icon={RotateCcw} href={href(retryPath(props.run.id))}>New run like this</Button>
-    );
-  const why = () => <For each={warnings()} key={(w) => w}>{(w) => <p class="why">{plain(w(), learned.get())}</p>}</For>;
-  const bestFact = () => (
-    <span>
-      {props.run.best && props.run.best.map50_95 > 0 ? <>best mAP50-95 <span class="num">{score(props.run.best.map50_95)}</span> at epoch {props.run.best.epoch}</> : 'no detections'}
-    </span>
+  const retryBtn = (label: () => string, path = () => retryPath(props.run.id), primary = false) => (
+    <Button size="sm" variant={primary ? 'primary' : undefined} icon={RotateCcw} href={href(path())}>{label()}</Button>
   );
-  const earlyFact = () =>
-    stoppedEarly(props.run) ? (
-      <span>stopped early at epoch {props.run.epoch} of {props.run.epochs}{props.run.best ? `: no better score after epoch ${props.run.best.epoch}` : ''}</span>
-    ) : null;
-  const handOff = () =>
-    props.run.model_id ? (
-      <>
-        <Button size="sm" icon={Box} href={href(`/models/${props.run.model_id}`)}>Open model</Button>
-        {props.run.best?.map50_95 !== 0 ? <Button size="sm" icon={ScanSearch} href={href(`/playground?model=${props.run.model_id}`)}>Try in Playground</Button> : null}
-      </>
-    ) : null;
-  const resumeAction = () =>
-    canResume() ? (
-      <Button size="sm" icon={canContinue(props.run) ? Play : RotateCcw} loading={props.resuming ?? false} onclick={props.onresume}>
-        {canContinue(props.run) ? 'Resume' : 'Start again'}
-      </Button>
-    ) : null;
+  const scheduleFix = () => (
+    <>{suggested.get() && suggested.get()! > props.run.config.epochs
+      ? retryBtn(() => `Train ${suggested.get()} epochs`, () => `${retryPath(props.run.id)}&epochs=${suggested.get()}`)
+      : retryBtn(() => 'New run like this')}</>
+  );
+  const why = () => <For each={warnings()} key={(w) => w}>{(w) => <p class="why">{plain(w(), learned.get())}</p>}</For>;
+  const bestFact = () => <span>{props.run.best && props.run.best.map50_95 > 0 ? <>best mAP50-95 <span class="num">{score(props.run.best.map50_95)}</span> at epoch {props.run.best.epoch}</> : 'no detections'}</span>;
+  const earlyFact = () => stoppedEarly(props.run) ? <span>stopped early at epoch {props.run.epoch} of {props.run.epochs}{props.run.best ? `: no better score after epoch ${props.run.best.epoch}` : ''}</span> : null;
+  const handOff = () => props.run.model_id ? (
+    <>
+      <Button size="sm" icon={Box} href={href(`/models/${props.run.model_id}`)}>Open model</Button>
+      {props.run.best?.map50_95 !== 0 ? <Button size="sm" icon={ScanSearch} href={href(`/playground?model=${props.run.model_id}`)}>Try in Playground</Button> : null}
+    </>
+  ) : null;
+  const resumeAction = () => canResume() ? (
+    <Button size="sm" icon={canContinue(props.run) ? Play : RotateCcw} loading={props.resuming ?? false} onclick={props.onresume}>
+      {canContinue(props.run) ? 'Resume' : 'Start again'}
+    </Button>
+  ) : null;
 
   return (
     <>
       {status() === 'failed' && oom.get() ? (
         <Callout
           tone="danger" icon={TriangleAlert} title="Ran out of GPU memory" role="alert" stack moreLabel="More fixes" also={short.get()}
-          actions={() =>
-            fixes.get() === null ? (
-              <Button size="sm" variant="primary" icon={RotateCcw} loading>Review with smaller settings</Button>
-            ) : fixes.get()![0] ? (
-              <Button size="sm" variant="primary" icon={RotateCcw} href={href(retryPath(props.run.id, fixes.get()![0]))}>{fixLabel(fixes.get()![0]!)}</Button>
-            ) : (
-              <Button size="sm" icon={RotateCcw} href={href(retryPath(props.run.id))}>New run like this</Button>
-            )
-          }
+          actions={() => (
+            <>
+              {fixes.get() === null ? <Button size="sm" variant="primary" icon={RotateCcw} loading>Review with smaller settings</Button>
+                : fixes.get()![0] ? retryBtn(() => fixLabel(fixes.get()![0]!), () => retryPath(props.run.id, fixes.get()![0]), true)
+                  : retryBtn(() => 'New run like this')}
+            </>
+          )}
           more={() => (
             <>
               {others.get().length > 0 || short.get() ? (
@@ -225,7 +175,7 @@ export function Outcome(props: OutcomeProps) {
           more={() => (
             <>
               {summary.get() && props.run.error ? <><p class="d-head first">Error message</p><code class="mono raw">{props.run.error}</code></> : null}
-              <div class="alts cta-row"><Button size="sm" icon={RotateCcw} href={href(retryPath(props.run.id))}>New run like this</Button></div>
+              <div class="alts cta-row">{retryBtn(() => 'New run like this')}</div>
               {short.get() ? <><p class="d-head">{short.get()!.title.replace(/:$/, '')}</p>{why()}<div class="alts cta-row">{scheduleFix()}</div></> : null}
             </>
           )}
@@ -274,13 +224,12 @@ css`
   @media (hover: hover) { .c-more:hover { background: var(--bg-hover); color: var(--text-primary); } }
   .c-detail { grid-column: 2 / -1; min-width: 0; padding-bottom: var(--space-2); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .c-detail[hidden] { display: none; }
-  .c-detail :global(p:not(.d-head)) { max-inline-size: var(--measure); }
+  .c-detail :global(p:not(.d-head)), .why { max-inline-size: var(--measure); }
   .alts { display: flex; flex-wrap: wrap; gap: var(--space-2); padding-top: var(--space-1); }
   .d-head { margin-top: var(--space-2); color: var(--text-tertiary); }
   .d-head.first { margin-top: 0; }
   code { display: block; overflow-wrap: anywhere; color: var(--text-secondary); }
   .raw { margin-top: var(--space-1); padding: var(--space-2) var(--space-3); background: var(--bg-inset); border: 1px solid var(--line-panel); border-radius: var(--radius-sm); }
-  .why { max-inline-size: var(--measure); }
   .why + .why { margin-top: var(--space-2); }
   @media (pointer: coarse) { .c-more { min-height: 44px; } }
   @media (max-width: 1023px) {
@@ -295,16 +244,7 @@ css`
     .run-in .c-msg { display: inline; font-size: inherit; line-height: inherit; }
     .c-acts:has(> :global(.btn)), .stack .c-detail { grid-column: 1 / -1; }
     .two .c-acts { grid-column: 2; }
-    .c-acts.cta-stack > :global(.btn.btn), .alts > :global(.btn.btn) {
-      min-width: 0;
-      height: auto;
-      min-height: 44px;
-      padding: var(--space-2) var(--space-3);
-      white-space: normal;
-      font-size: var(--type-md-size);
-      line-height: var(--type-md-line);
-      text-align: center;
-    }
+    .c-acts.cta-stack > :global(.btn.btn), .alts > :global(.btn.btn) { min-width: 0; height: auto; min-height: 44px; padding: var(--space-2) var(--space-3); white-space: normal; font-size: var(--type-md-size); line-height: var(--type-md-line); text-align: center; }
     .brief .c-msg, .brief .facts :global(.ui-meta > :not(:first-child)) { display: none; }
     .alts { flex-direction: column; align-items: stretch; }
   }

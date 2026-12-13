@@ -18,14 +18,15 @@ import Badge from '$lib/ui/Badge';
 import Panel from '$lib/ui/Panel';
 import Progress from '$lib/ui/Progress';
 
-export type SpotRecoveryKind = 'recovering' | 'resumed' | 'failed' | 'exhausted' | 'no_checkpoint' | 'stopped';
-export interface SpotRecovery { kind: SpotRecoveryKind; attempts: number; maxAttempts: number | null; resumeEpoch: number | null; backoffSeconds: number | null; badge: string; summary: string; }
+type SpotRecoveryKind = 'recovering' | 'resumed' | 'failed' | 'exhausted' | 'no_checkpoint' | 'stopped';
+interface SpotRecovery { kind: SpotRecoveryKind; attempts: number; maxAttempts: number | null; resumeEpoch: number | null; backoffSeconds: number | null; badge: string; summary: string; }
 export type SpotRecoveryRun = Pick<Run, 'status' | 'error' | 'error_code' | 'cloud_preemption'> & { id?: string };
 
-interface ScanAcc {
+interface FailureHints { exhaustedMax: number | null; noCheckpoint: boolean; stoppedDuringRecovery: boolean; }
+interface ScanAcc extends FailureHints {
   sawRecovery: boolean; pendingAttempt: boolean; releasingOld: boolean; completedRecoveries: number;
   firstAttemptSeen: number | null; attempts: number; maxAttempts: number | null; resumeEpoch: number | null;
-  backoffSeconds: number | null; exhaustedMax: number | null; noCheckpoint: boolean; stoppedDuringRecovery: boolean; sawManualReset: boolean;
+  backoffSeconds: number | null; sawManualReset: boolean;
 }
 
 const MANUAL_RESUME_RE = /^(?:resuming from weights\/last\.folo|no epoch finished before; starting over)$/i;
@@ -45,6 +46,13 @@ const emptyAcc = (): ScanAcc => ({
   sawRecovery: false, pendingAttempt: false, releasingOld: false, completedRecoveries: 0, firstAttemptSeen: null,
   attempts: 0, maxAttempts: null, resumeEpoch: null, backoffSeconds: null, exhaustedMax: null, noCheckpoint: false, stoppedDuringRecovery: false, sawManualReset: false,
 });
+
+function scanHints(target: FailureHints, text: string): void {
+  const ex = EXHAUSTED_RE.exec(text);
+  if (ex && Number.isFinite(Number(ex[1]))) target.exhaustedMax = Number(ex[1]);
+  if (NO_CHECKPOINT_RE.test(text)) target.noCheckpoint = true;
+  if (STOPPED_RECOVERY_RE.test(text)) target.stoppedDuringRecovery = true;
+}
 
 function scanMessage(acc: ScanAcc, message: string): void {
   if (MANUAL_RESUME_RE.test(message.trim())) return void Object.assign(acc, emptyAcc(), { sawManualReset: true });
@@ -67,23 +75,16 @@ function scanMessage(acc: ScanAcc, message: string): void {
     return;
   }
   if (WORKER_TOOK_RUN_RE.test(message)) { if (acc.pendingAttempt) (acc.pendingAttempt = false, acc.releasingOld = false, acc.completedRecoveries += 1); return; }
-  const ex = EXHAUSTED_RE.exec(message);
-  if (ex && Number.isFinite(Number(ex[1]))) acc.exhaustedMax = Number(ex[1]);
-  if (NO_CHECKPOINT_RE.test(message)) acc.noCheckpoint = true;
-  if (STOPPED_RECOVERY_RE.test(message)) acc.stoppedDuringRecovery = true;
+  scanHints(acc, message);
 }
 
 const sameRecovery = (a: SpotRecovery | null, b: SpotRecovery | null) =>
   a === b || (!!a && !!b && a.kind === b.kind && a.attempts === b.attempts && a.maxAttempts === b.maxAttempts && a.resumeEpoch === b.resumeEpoch && a.backoffSeconds === b.backoffSeconds && a.badge === b.badge && a.summary === b.summary);
 
 function resolveRecovery(acc: ScanAcc, cloud: Pick<RunCloud, 'phase' | 'ended_in'>, run?: SpotRecoveryRun): SpotRecovery | null {
-  let { exhaustedMax, noCheckpoint, stoppedDuringRecovery } = acc;
-  if (run?.error) {
-    const ex = EXHAUSTED_RE.exec(run.error);
-    if (ex && Number.isFinite(Number(ex[1]))) exhaustedMax = Number(ex[1]);
-    if (NO_CHECKPOINT_RE.test(run.error)) noCheckpoint = true;
-    if (STOPPED_RECOVERY_RE.test(run.error)) stoppedDuringRecovery = true;
-  }
+  const hints: FailureHints = { exhaustedMax: acc.exhaustedMax, noCheckpoint: acc.noCheckpoint, stoppedDuringRecovery: acc.stoppedDuringRecovery };
+  if (run?.error) scanHints(hints, run.error);
+  const { exhaustedMax, noCheckpoint, stoppedDuringRecovery } = hints;
   const cp = acc.sawManualReset && !acc.sawRecovery ? null : (run?.cloud_preemption ?? null);
   const structuredRetries = cp?.retries ?? 0;
   const attempts = Math.max(exhaustedMax ?? 0, acc.attempts, structuredRetries);
@@ -113,12 +114,10 @@ function resolveRecovery(acc: ScanAcc, cloud: Pick<RunCloud, 'phase' | 'ended_in
 
   if (run?.status === 'failed') {
     const isLostErr = run.error_code === 'cloud_instance_lost' || run.error_code == null;
-    if (isLostErr && exhaustedMax !== null) {
+    if (isLostErr && exhaustedMax !== null)
       return make('exhausted', Math.max(attempts, exhaustedMax), 'Auto-resume exhausted', `Spot worker preempted; automatic checkpoint resume exhausted all ${exhaustedMax} ${exhaustedMax === 1 ? 'attempt' : 'attempts'}. Permanent failure — resume manually to continue from the last synced checkpoint.`, exhaustedMax);
-    }
-    if (isLostErr && noCheckpoint) {
+    if (isLostErr && noCheckpoint)
       return make('no_checkpoint', attempts, 'Preempted · no checkpoint', 'Spot worker was preempted with no resumable synced checkpoint (weights/last.folo), so automatic recovery could not run. Permanent failure — start the run again to retry.');
-    }
     const failedBeforeTraining = !acc.sawRecovery && structuredRetries > 0 && (endedInPreTraining || isPreTrainingError);
     if (pendingLog || structuredRecovering || failedBeforeTraining) {
       const attNum = Math.max(attempts, 1), attText = maxAttempts !== null ? `${attNum} of ${maxAttempts}` : `${attNum}`;
@@ -130,8 +129,7 @@ function resolveRecovery(acc: ScanAcc, cloud: Pick<RunCloud, 'phase' | 'ended_in
   }
 
   if (run?.status === 'stopped') {
-    const stoppedBeforeTraining = !acc.sawRecovery && structuredRetries > 0 && endedInPreTraining;
-    if (stoppedDuringRecovery || pendingLog || structuredRecovering || stoppedBeforeTraining) {
+    if (stoppedDuringRecovery || pendingLog || structuredRecovering || (!acc.sawRecovery && structuredRetries > 0 && endedInPreTraining)) {
       const attText = attempts > 0 ? ` (attempt ${attempts}${maxAttempts !== null ? ` of ${maxAttempts}` : ''})` : '';
       return make('stopped', attempts, 'Stopped during spot recovery', `Stopped while auto-resuming from spot preemption${attText}. Synced checkpoint weights/last.folo was kept.`);
     }
@@ -178,13 +176,11 @@ export class SpotRecoveryTracker {
 
 export interface CloudPanelProps { cloud: RunCloud; provider: string; run?: PhaseRun & { id?: string; config?: Pick<Run['config'], 'compute'> }; provisions?: boolean; recovery?: SpotRecovery | null; preemption?: CloudPreemptionStatus | null; }
 const UNCONFIRMED_POLL_MS = 30_000;
-const isFailureRecovery = (kind: SpotRecovery['kind']) => kind === 'exhausted' || kind === 'no_checkpoint' || kind === 'failed';
+const isFailureRecovery = (kind: SpotRecoveryKind) => kind === 'exhausted' || kind === 'no_checkpoint' || kind === 'failed';
 
 export default function CloudPanel(props: CloudPanelProps) {
-  const provisions = () => props.provisions ?? true;
-  const released = computed(() => props.cloud.phase === 'released');
-  const width = () => props.run?.config?.compute?.swarm_size ?? 1;
-  const swarm = () => width() > 1;
+  const provisions = () => props.provisions ?? true, released = computed(() => props.cloud.phase === 'released');
+  const width = () => props.run?.config?.compute?.swarm_size ?? 1, swarm = () => width() > 1;
   const offer = () => (swarm() ? `${width()} × ` : '') + offerLine(props.cloud.offer, prefs.units);
   // A partial launch may never get a leader ID. Check every runtime on this run, including prior attempts.
   const ledgerKey = computed(() => released.get() && provisions() ? (swarm() ? props.run?.id : props.cloud.instance_id) : null);
@@ -210,15 +206,13 @@ export default function CloudPanel(props: CloudPanelProps) {
   const share = computed(() => transferShare(props.cloud.progress));
   const cost = computed(() => {
     if (props.cloud.provider === 'colab') return 'Colab compute units';
-    const i = own.get();
-    if (i) return i.cost_usd === null ? 'not billed' : isAlive(i.status) ? `${usd(i.cost_usd)} so far` : usd(i.cost_usd);
-    const c = props.cloud;
-    return c.cost_usd === null ? 'not billed' : released.get() ? usd(c.cost_usd) : `${usd(c.cost_usd)} so far`;
+    const i = own.get(), usdVal = i ? i.cost_usd : props.cloud.cost_usd, running = i ? isAlive(i.status) : !released.get();
+    return usdVal === null ? 'not billed' : running ? `${usd(usdVal)} so far` : usd(usdVal);
   });
   const now = signal(Date.now());
   effect(() => { if (released.get()) return; const t = setInterval(() => now.set(Date.now()), 30_000); return () => clearInterval(t); });
   const limit = computed(() => (!released.get() && props.cloud.deadline ? `${hoursText(props.cloud.max_hours)} · stop request at ${timeOfDay(props.cloud.deadline)}` : hoursText(props.cloud.max_hours)));
-  const recovery = () => props.recovery ?? null;
+  const recovery = () => props.recovery ?? null, recFail = () => !!recovery() && isFailureRecovery(recovery()!.kind);
   const recoveryTone = computed(() => {
     const rec = recovery();
     return !rec ? null : isFailureRecovery(rec.kind) ? ('danger' as const) : rec.kind === 'recovering' || rec.kind === 'stopped' ? ('warning' as const) : ('neutral' as const);
@@ -234,18 +228,14 @@ export default function CloudPanel(props: CloudPanelProps) {
     const n = props.preemption.max_retries;
     return n === 0 ? 'Disabled' : `Up to ${n} ${n === 1 ? 'retry' : 'retries'}`;
   });
+  const recIcon = (size: number, strokeWidth?: number) => (
+    <>{recFail() ? <TriangleAlert size={size} strokeWidth={strokeWidth} aria-hidden="true" /> : <RotateCcw size={size} strokeWidth={strokeWidth} aria-hidden="true" />}</>
+  );
 
   return (
     <Panel
       title="Cloud" meta={props.provider} id="cloud"
-      actions={recovery() ? (
-        <span data-spot-recovery-badge={recovery()!.kind}>
-          <Badge tone={recoveryTone.get() ?? 'neutral'}>
-            {isFailureRecovery(recovery()!.kind) ? <TriangleAlert size={12} aria-hidden="true" /> : <RotateCcw size={12} aria-hidden="true" />}
-            {recovery()!.badge}
-          </Badge>
-        </span>
-      ) : undefined}
+      actions={recovery() ? <span data-spot-recovery-badge={recovery()!.kind}><Badge tone={recoveryTone.get() ?? 'neutral'}>{recIcon(12)}{recovery()!.badge}</Badge></span> : undefined}
     >
       <div class="body">
         <div class="wrap">
@@ -268,13 +258,12 @@ export default function CloudPanel(props: CloudPanelProps) {
                 );
               }}
             </For>
-            {phaseIndex(props.cloud.phase) < 0 ? <li data-state="now" aria-current="step"><span class="mark" aria-hidden="true"></span><span class="name">{phaseLabel(props.cloud.phase)}</span></li> : null}
+            {phaseIndex(props.cloud.phase) < 0 ? <li data-state="now" aria-current="step"><span class="mark" aria-hidden="true" /><span class="name">{phaseLabel(props.cloud.phase)}</span></li> : null}
           </ol>
           <dl class="facts">
             {recovery() ? (
-              <p class="recovery-line" class:danger={isFailureRecovery(recovery()!.kind)} class:recovering={recovery()!.kind === 'recovering'} role={isFailureRecovery(recovery()!.kind) ? 'alert' : 'status'} data-spot-recovery={recovery()!.kind}>
-                {isFailureRecovery(recovery()!.kind) ? <TriangleAlert size={14} strokeWidth={2} aria-hidden="true" /> : <RotateCcw size={14} strokeWidth={2} aria-hidden="true" />}
-                <span>{recovery()!.summary}</span>
+              <p class="recovery-line" class:danger={recFail()} class:recovering={recovery()!.kind === 'recovering'} role={recFail() ? 'alert' : 'status'} data-spot-recovery={recovery()!.kind}>
+                {recIcon(14, 2)}<span>{recovery()!.summary}</span>
               </p>
             ) : null}
             {props.cloud.unanswered_since ? (

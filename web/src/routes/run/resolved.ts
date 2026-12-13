@@ -3,31 +3,22 @@ import { closeMosaicEpochs } from '$lib/api/progress';
 import type { Optimizer, ResolvedTrain, TrainConfig } from '$lib/api/types';
 import { pct } from '$lib/format';
 
-/** One config setting: value, optional monospace identifier flag, inline note, and under-label explanation. */
 export interface Setting { value: string; ident?: boolean; note?: string; about?: string; }
 
 const OPTIMIZER: Record<ResolvedTrain['optimizer'], string> = { sgd: 'SGD', adamw: 'AdamW', musgd: 'MuSGD' };
+const AUTO_OPTIMIZER_ABOUT = 'MuSGD for every run';
+const pl = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
-export const AUTO_OPTIMIZER_ABOUT = 'MuSGD for every run';
 export const HEAD_LABEL = { o2m: 'NMS (one-to-many)', o2o: 'End-to-end (no NMS)' } as const;
 export const PRECISION_LABEL = { amp: 'Mixed precision (f16)', f32: 'f32' } as const;
-
-export const optimizerLabel = (o: Optimizer | ResolvedTrain['optimizer']): string =>
-  o === 'auto' ? `Auto (${AUTO_OPTIMIZER_ABOUT})` : OPTIMIZER[o];
-
-export function optimizerSetting(config: TrainConfig, resolved: ResolvedTrain | null | undefined): Setting {
-  if (!resolved) return config.optimizer === 'auto' ? { value: 'Auto', about: AUTO_OPTIMIZER_ABOUT } : { value: optimizerLabel(config.optimizer) };
-  return { value: optimizerLabel(resolved.optimizer), note: config.optimizer === 'auto' ? '(auto)' : undefined };
-}
-
+export const optimizerLabel = (o: Optimizer | ResolvedTrain['optimizer']): string => (o === 'auto' ? `Auto (${AUTO_OPTIMIZER_ABOUT})` : OPTIMIZER[o]);
+export const optimizerSetting = (config: TrainConfig, resolved: ResolvedTrain | null | undefined): Setting =>
+  !resolved ? (config.optimizer === 'auto' ? { value: 'Auto', about: AUTO_OPTIMIZER_ABOUT } : { value: optimizerLabel(config.optimizer) })
+    : { value: optimizerLabel(resolved.optimizer), note: config.optimizer === 'auto' ? '(auto)' : undefined };
 export const lrSetting = (config: TrainConfig, resolved: ResolvedTrain | null | undefined): Setting =>
   !resolved || resolved.lr0 === config.lr0 ? { value: String(resolved?.lr0 ?? config.lr0) } : { value: String(resolved.lr0), note: `(requested ${config.lr0})` };
-
 export const batchSetting = (config: TrainConfig, resolved: ResolvedTrain | null | undefined): Setting => ({ value: String(resolved?.batch ?? config.batch) });
-
-export const accumulationText = (accumulate: number, batch: number): string =>
-  `${accumulate} ${accumulate === 1 ? 'batch' : 'batches'} per optimizer step · effective batch ${accumulate * batch}`;
-
+export const accumulationText = (accumulate: number, batch: number): string => `${pl(accumulate, 'batch', 'batches')} per optimizer step · effective batch ${accumulate * batch}`;
 export const effectiveBatchSetting = (resolved: ResolvedTrain): Setting =>
   resolved.accumulate > 1 ? { value: String(resolved.accumulate * resolved.batch), note: `(${resolved.accumulate} × ${resolved.batch})` } : { value: String(resolved.batch) };
 
@@ -36,12 +27,8 @@ export function warmupEpochs(resolved: ResolvedTrain): number {
   return Number(epochs.toFixed(epochs < 10 ? 1 : 0));
 }
 
-export function warmupSetting(resolved: ResolvedTrain): Setting {
-  if (resolved.warmup_iters <= 0) return { value: 'None' };
-  const e = warmupEpochs(resolved);
-  return { value: `${resolved.warmup_iters} ${resolved.warmup_iters === 1 ? 'optimizer step' : 'optimizer steps'}`, note: `(${e} ${e === 1 ? 'epoch' : 'epochs'})` };
-}
-
+export const warmupSetting = (resolved: ResolvedTrain): Setting =>
+  resolved.warmup_iters <= 0 ? { value: 'None' } : { value: pl(resolved.warmup_iters, 'optimizer step', 'optimizer steps'), note: `(${pl(warmupEpochs(resolved), 'epoch', 'epochs')})` };
 export const decaySetting = (resolved: ResolvedTrain): Setting => ({ value: `${resolved.cos_lr ? 'Cosine' : 'Linear'} to ${pct(resolved.lrf, resolved.lrf < 0.01 ? 1 : 0)}` });
 export const momentumSetting = (resolved: ResolvedTrain): [label: string, Setting] =>
   resolved.betas ? ['Betas', { value: resolved.betas.join(' · ') }] : ['Momentum', { value: String(resolved.momentum) }];
@@ -49,17 +36,14 @@ export const momentumSetting = (resolved: ResolvedTrain): [label: string, Settin
 export function emaSetting(resolved: ResolvedTrain): Setting | null {
   const d = resolved.ema_decay;
   if (typeof d !== 'number' || !(d < 1)) return null;
-  const w = 1 / (1 - d);
-  const n = w - Math.floor(w) === 0.5 && Math.floor(w) % 2 === 0 ? Math.floor(w) : Math.round(w);
-  return { value: `window ${n} ${n === 1 ? 'step' : 'steps'}` };
+  const w = 1 / (1 - d), n = w - Math.floor(w) === 0.5 && Math.floor(w) % 2 === 0 ? Math.floor(w) : Math.round(w);
+  return { value: `window ${pl(n, 'step', 'steps')}` };
 }
 
 export function resolvedRows(resolved: ResolvedTrain): [label: string, Setting][] {
   const ema = emaSetting(resolved), m = resolved.musgd;
   return [
-    ['LR decay', decaySetting(resolved)],
-    ['Warmup', warmupSetting(resolved)],
-    momentumSetting(resolved),
+    ['LR decay', decaySetting(resolved)], ['Warmup', warmupSetting(resolved)], momentumSetting(resolved),
     ['Weight decay', { value: String(resolved.weight_decay) }],
     ...(ema ? [['EMA', ema] as [string, Setting]] : []),
     ...(m ? [['MuSGD steps', { value: `muon ${m.muon} · sgd ${m.sgd}` }] as [string, Setting]] : []),
@@ -77,6 +61,6 @@ export function effectiveCloseMosaic(run: { config: TrainConfig; resolved?: Reso
 
 export function closeMosaicSetting(run: { config: TrainConfig; resolved?: ResolvedTrain | null }): Setting {
   const n = effectiveCloseMosaic(run), asked = run.config.augment.close_mosaic;
-  const value = n > 0 ? `last ${n} ${n === 1 ? 'epoch' : 'epochs'}` : 'never';
+  const value = n > 0 ? `last ${pl(n, 'epoch', 'epochs')}` : 'never';
   return n === asked ? { value } : { value, note: `(requested ${asked})` };
 }

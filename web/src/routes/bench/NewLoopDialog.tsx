@@ -21,21 +21,28 @@ import Switch from '$lib/ui/Switch';
 import { DialogFooter, useDialogForm, wholeInRange } from './dialogForm';
 import { bestF1Conf, forecastText, labelForecast, labelsText, loopErrorField, loopPlanText, lowerConfidence, teacherEligibility } from './words';
 
-export interface NewLoopDialogProps {
-  open?: boolean;
-  bench: Bench;
-  models: readonly Model[] | undefined;
-  datasets: readonly Dataset[] | undefined;
-  jobs: readonly LabelJob[] | undefined;
-  entries: readonly BenchEntry[];
-  teacher?: string | null;
-  onstarted: (loop: BenchLoop) => void;
+interface NewLoopDialogProps {
+  open?: boolean; bench: Bench; models: readonly Model[] | undefined; datasets: readonly Dataset[] | undefined;
+  jobs: readonly LabelJob[] | undefined; entries: readonly BenchEntry[]; teacher?: string | null; onstarted: (loop: BenchLoop) => void;
 }
 
 const SPLIT_WORD: Record<Split, string> = { train: 'Train', val: 'Validation', test: 'Test' };
 const POOL_OPTIONS = [{ value: 'dataset' as const, label: 'Dataset split' }, { value: 'label_job' as const, label: 'Labeling job' }];
 const GENERATION_OPTIONS = Array.from({ length: GENERATIONS_MAX }, (_, i) => ({ value: String(i + 1), label: String(i + 1) }));
 type ServerField = 'epochs' | 'imgsz' | 'weights' | 'arch';
+
+function ForecastBox(props: { warn: boolean; title?: string | null; text: string; action?: { label: string; onclick: () => void }; state?: string }) {
+  return (
+    <div class="fc" class:warn={props.warn} role={props.warn ? 'alert' : 'status'} data-forecast={props.state}>
+      <span class="fc-icon" aria-hidden="true">{props.warn ? <TriangleAlert size={16} strokeWidth={1.75} /> : <Info size={16} strokeWidth={1.75} />}</span>
+      <div class="fc-body">
+        {props.title ? <p class="fc-title">{props.title}</p> : null}
+        <p class="fc-text">{props.text}</p>
+        {props.action ? <div class="fc-act"><Button size="sm" onclick={props.action.onclick}>{props.action.label}</Button></div> : null}
+      </div>
+    </div>
+  );
+}
 
 export default function NewLoopDialog(props: NewLoopDialogProps) {
   const open = bindable(props, 'open', false), uid = createUniqueId(), form = useDialogForm();
@@ -46,12 +53,10 @@ export default function NewLoopDialog(props: NewLoopDialogProps) {
 
   const eligible = (m: Model) => teacherEligibility(m, props.bench).ok;
   const ranked = computed(() => [...(props.models ?? [])].sort((a, b) => Number(eligible(b)) - Number(eligible(a)) || a.name.localeCompare(b.name)));
-  const teacherOptions = computed(() =>
-    ranked.get().map((m) => {
-      const e = teacherEligibility(m, props.bench);
-      return { value: m.id, label: e.ok ? m.name : `${m.name} · ${e.why}`, short: m.name, group: e.ok ? 'The benchmark’s classes, in its order' : 'Not eligible', disabled: !e.ok };
-    }),
-  );
+  const teacherOptions = computed(() => ranked.get().map((m) => {
+    const e = teacherEligibility(m, props.bench);
+    return { value: m.id, label: e.ok ? m.name : `${m.name} · ${e.why}`, short: m.name, group: e.ok ? 'The benchmark’s classes, in its order' : 'Not eligible', disabled: !e.ok };
+  }));
   const teacherId = computed(() => teacherChoice.get() ?? props.teacher ?? ranked.get().find(eligible)?.id ?? '');
   const teacher = computed(() => props.models?.find((m) => m.id === teacherId.get()));
 
@@ -171,7 +176,7 @@ export default function NewLoopDialog(props: NewLoopDialogProps) {
     const models = props.models, t = teacher.get(), j = job.get();
     const base = !models ? 'Loading models' : !models.some(eligible) ? `No model of this server has ${props.bench.name}’s classes in its order` : !t ? 'Pick a teacher' : !eligible(t) ? 'That model cannot teach on this benchmark'
       : poolKind.get() === 'dataset' ? (!dataset.get() ? 'Pick a dataset' : !poolImages.get() ? `Its ${SPLIT_WORD[split.get()].toLowerCase()} split has no images` : null)
-      : (!j ? (props.jobs && !props.jobs.length ? 'No labeling job on this server' : 'Pick a labeling job') : !j.counts.images ? 'That job has no images' : null);
+        : (!j ? (props.jobs && !props.jobs.length ? 'No labeling job on this server' : 'Pick a labeling job') : !j.counts.images ? 'That job has no images' : null);
     return base ?? (readingThreshold.get() ? 'Reading the teacher’s entry…' : thresholdReadFailed.get() ? 'Could not read the teacher’s entry: retry or set a confidence' : needConf.get() && chosen.get() === null ? 'Choose a confidence: its entry found no threshold' : null);
   });
   const shownErr = computed(() => (form.touched.get() ? Object.values(errs.get()).find(Boolean) : (liveErr.get() ?? undefined)));
@@ -226,14 +231,13 @@ export default function NewLoopDialog(props: NewLoopDialogProps) {
           submitLabel={forecast.get()?.starved && forecast.get()!.threshold !== null ? 'Start anyway' : 'Start loop'}
           left={() => (
             <>
-              {missingWhy.get() ? (
-                <p class="why" data-gate-why>{missingWhy.get()}</p>
-              ) : forecast.get()?.starved ? (
-                <p class="why warn-text num" role="status">
-                  <TriangleAlert size={14} strokeWidth={1.75} aria-hidden="true" />
-                  {forecast.get()!.threshold === null ? 'Without a confidence the loop would stop before labeling' : forecast.get()!.stops ? 'Its labels would be too few: the loop would stop at labeling' : 'Its labels would be too few to train a student on'}
-                </p>
-              ) : <p class="why s-text num" role="status">{summary.get()}</p>}
+              {missingWhy.get() ? <p class="why" data-gate-why>{missingWhy.get()}</p>
+                : forecast.get()?.starved ? (
+                  <p class="why warn-text num" role="status">
+                    <TriangleAlert size={14} strokeWidth={1.75} aria-hidden="true" />
+                    {forecast.get()!.threshold === null ? 'Without a confidence the loop would stop before labeling' : forecast.get()!.stops ? 'Its labels would be too few: the loop would stop at labeling' : 'Its labels would be too few to train a student on'}
+                  </p>
+                ) : <p class="why s-text num" role="status">{summary.get()}</p>}
             </>
           )}
         />
@@ -275,27 +279,13 @@ export default function NewLoopDialog(props: NewLoopDialogProps) {
               <div class="narrow"><Input id={`${uid}-conf`} bind:value={minConf} inputmode="decimal" placeholder="e.g. 0.30" invalid={!!form.showNow(minConf.get(), errs.get().conf)} /></div>
             </Field>
           ) : null}
-          {thresholdReadFailed.get() ? (
-            <div class="fc warn" role="alert">
-              <span class="fc-icon" aria-hidden="true"><TriangleAlert size={16} strokeWidth={1.75} /></span>
-              <div class="fc-body">
-                <p class="fc-text">Could not read the teacher’s entry to check whether it found a threshold.</p>
-                <div class="fc-act"><Button size="sm" onclick={retryEntry}>Retry</Button></div>
-              </div>
-            </div>
-          ) : null}
+          {thresholdReadFailed.get() ? <ForecastBox warn text="Could not read the teacher’s entry to check whether it found a threshold." action={{ label: 'Retry', onclick: retryEntry }} /> : null}
           {forecast.get() && forecastWords.get() ? (
-            <div class="fc" class:warn={forecast.get()!.starved} role={forecast.get()!.starved ? 'alert' : 'status'} data-forecast={forecastState.get()}>
-              <span class="fc-icon" aria-hidden="true">{forecast.get()!.starved ? <TriangleAlert size={16} strokeWidth={1.75} /> : <Info size={16} strokeWidth={1.75} />}</span>
-              <div class="fc-body">
-                {forecastWords.get()!.title ? <p class="fc-title">{forecastWords.get()!.title}</p> : null}
-                <p class="fc-text">
-                  {forecastWords.get()!.text}{forecastWords.get()!.remedy ? ` ${forecastWords.get()!.remedy}` : ''}
-                  {!teacherEntry.get() ? ' Read from its entry on part of the benchmark; the loop runs a complete one first.' : ''}
-                </p>
-                {forecast.get()!.starved && useOwn.get() ? <div class="fc-act"><Button size="sm" onclick={lower}>Keep labels from a lower confidence</Button></div> : null}
-              </div>
-            </div>
+            <ForecastBox
+              warn={forecast.get()!.starved} state={forecastState.get()} title={forecastWords.get()!.title}
+              text={`${forecastWords.get()!.text}${forecastWords.get()!.remedy ? ` ${forecastWords.get()!.remedy}` : ''}${!teacherEntry.get() ? ' Read from its entry on part of the benchmark; the loop runs a complete one first.' : ''}`}
+              action={forecast.get()!.starved && useOwn.get() ? { label: 'Keep labels from a lower confidence', onclick: lower } : undefined}
+            />
           ) : null}
         </div>
         <Field label="Name" for={`${uid}-name`} error={form.show(errs.get().name)} hint="Its datasets and runs are named after it: “<name> gen 1”.">
@@ -315,11 +305,11 @@ css`
   .group :global(.seg) { justify-self: start; }
   .row2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3) var(--space-4); align-items: start; }
   .narrow { max-width: 160px; }
-  .note { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
+  .note, .fc { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
   .s-text { color: var(--text-primary); }
   .why.warn-text { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--text-primary); }
   .why.warn-text :global(svg) { flex-shrink: 0; color: var(--warning-solid); }
-  .fc { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: var(--space-2); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); }
+  .fc { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: var(--space-2); }
   .fc-icon { display: grid; padding-top: 1px; color: var(--text-tertiary); }
   .fc.warn { padding: var(--space-3) var(--space-3) var(--space-3) calc(var(--space-3) - 2px); border: 1px solid var(--line-panel); border-left: 2px solid var(--warning-solid); border-radius: var(--radius-md); background: var(--bg-panel); }
   .fc.warn .fc-icon { color: var(--warning-solid); }
@@ -327,8 +317,5 @@ css`
   .fc-title { font-size: var(--type-md-size); line-height: var(--type-md-line); font-weight: var(--weight-medium); color: var(--text-primary); }
   .fc-act { margin-top: var(--space-2); }
   .why { margin-right: auto; align-self: center; font-size: var(--type-sm-size); color: var(--text-secondary); }
-  @media (max-width: 767px) {
-    .row2 { grid-template-columns: minmax(0, 1fr); }
-    .why { flex-basis: 100%; }
-  }
+  @media (max-width: 767px) { .row2 { grid-template-columns: minmax(0, 1fr); } .why { flex-basis: 100%; } }
 `;

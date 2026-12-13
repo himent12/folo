@@ -2,7 +2,7 @@
 import ChevronLeft from '$icons/chevron-left';
 import ChevronRight from '$icons/chevron-right';
 import Scan from '$icons/scan';
-import { bindable, computed, createUniqueId, css, effect, signal } from 'fw';
+import { bindable, computed, createUniqueId, css, effect, signal, type Signal } from 'fw';
 import { hub } from '$lib/api/index';
 import type { Bench, BenchCatalog, BenchImage } from '$lib/api/types';
 import { GROUP_NAME, SEVERITIES } from '$lib/bench/rules';
@@ -17,19 +17,25 @@ import Skeleton from '$lib/ui/Skeleton';
 import { dominantAspect } from '$lib/ui/TileGrid';
 import ToggleButton from '$lib/ui/ToggleButton';
 
-export interface PreviewProps { bench: Bench; catalog: BenchCatalog; condition?: string; severity?: number; }
+interface PreviewProps { bench: Bench; catalog: BenchCatalog; condition?: string; severity?: number; }
 
 const PAGE = 24;
 const SEVERITY_OPTIONS = SEVERITIES.map((s) => ({ value: String(s), label: String(s) }));
+
+function watchAsync<T>(target: Signal<T | null>, run: () => Promise<T>, onErr: (e: unknown) => void) {
+  let gone = false;
+  target.set(null);
+  void run().then((v) => !gone && target.set(v), (e) => !gone && onErr(e));
+  return () => (gone = true);
+}
 
 export default function Preview(props: PreviewProps) {
   const condition = bindable(props, 'condition', ''), severity = bindable(props, 'severity', 3);
   const uid = createUniqueId(), index = signal(0), images = signal<BenchImage[]>([]), total = signal(0);
   const changedBoxes = signal<BenchImage['boxes'] | null>([]), truthError = signal<unknown>(undefined), truthTry = signal(0);
   const plainUrl = signal<string | null>(null), changedUrl = signal<string | null>(null), error = signal<unknown>(undefined), imagesTry = signal(0);
-  const boxes = signal(true), split = signal(50);
+  const boxes = signal(true), split = signal(50), benchId = computed(() => props.bench.id);
 
-  const benchId = computed(() => props.bench.id);
   effect(() => {
     const id = benchId.get();
     if (hub.mode === 'connecting') return;
@@ -37,7 +43,7 @@ export default function Preview(props: PreviewProps) {
     let gone = false;
     error.set(undefined);
     hub.api.benchImages(id, { limit: PAGE }).then(
-      (p) => { if (!gone) (images.set(p.images), total.set(p.total), index.set((i) => Math.min(i, Math.max(0, p.images.length - 1)))); },
+      (p) => !gone && (images.set(p.images), total.set(p.total), index.set((i) => Math.min(i, Math.max(0, p.images.length - 1)))),
       (e) => !gone && error.set(e),
     );
     return () => (gone = true);
@@ -46,33 +52,18 @@ export default function Preview(props: PreviewProps) {
   const image = computed(() => images.get()[index.get()]);
   effect(() => {
     const im = image.get();
-    if (!im) return;
-    let gone = false;
-    plainUrl.set(null);
-    void hub.api.benchImageUrl(benchId.get(), im.id).then((u) => !gone && plainUrl.set(u), (e) => !gone && error.set(e));
-    return () => (gone = true);
+    if (im) return watchAsync(plainUrl, () => hub.api.benchImageUrl(benchId.get(), im.id), (e) => error.set(e));
   });
   effect(() => {
     const im = image.get(), c = condition.get(), s = severity.get();
-    if (!im) return;
-    let gone = false;
-    changedUrl.set(null);
-    void hub.api.benchImageUrl(benchId.get(), im.id, { condition: c, severity: s }).then((u) => !gone && changedUrl.set(u), (e) => !gone && error.set(e));
-    return () => (gone = true);
+    if (im) return watchAsync(changedUrl, () => hub.api.benchImageUrl(benchId.get(), im.id, { condition: c, severity: s }), (e) => error.set(e));
   });
   effect(() => {
     const im = image.get(), c = condition.get(), s = severity.get();
-    void truthTry.get();
-    truthError.set(undefined);
+    void truthTry.get(); truthError.set(undefined);
     if (!im) return;
-    if (c !== 'distance') { changedBoxes.set(im.boxes); return; }
-    let gone = false;
-    changedBoxes.set(null);
-    void hub.api.benchImages(benchId.get(), { offset: index.get(), limit: 1, condition: c, severity: s }).then(
-      (p) => !gone && changedBoxes.set(p.images[0]?.boxes ?? im.boxes),
-      (e) => !gone && truthError.set(e),
-    );
-    return () => (gone = true);
+    if (c !== 'distance') return changedBoxes.set(im.boxes);
+    return watchAsync(changedBoxes, () => hub.api.benchImages(benchId.get(), { offset: index.get(), limit: 1, condition: c, severity: s }).then((p) => p.images[0]?.boxes ?? im.boxes), (e) => truthError.set(e));
   });
 
   const options = computed(() => props.catalog.conditions.map((c) => ({ value: c.id, label: c.name, group: GROUP_NAME[c.group] })));
@@ -80,6 +71,11 @@ export default function Preview(props: PreviewProps) {
   const name = computed(() => cond.get()?.name ?? condition.get());
   const ratio = computed(() => (images.get().length ? dominantAspect(images.get()) : 4 / 3));
   const severityText = { get: () => String(severity.get()), set: (v: string) => severity.set(Number(v)) };
+  const sideView = (cls: string, clip: () => string, src: () => string, truth: () => BenchImage['boxes'], alt: () => string) => (
+    <div class={`side ${cls}`} style:clip-path={clip()}>
+      <DetectionView src={src()} width={image.get()!.width} height={image.get()!.height} truth={boxes.get() ? truth() : []} classes={props.bench.classes} labels={false} alt={alt()} />
+    </div>
+  );
 
   return (
     <Panel title="Preview" meta={image.get() ? `image ${num(index.get() + 1)} of ${num(total.get())}` : undefined} pad="none" actions={() => <ToggleButton pressed={boxes.get()} label="Boxes" icon={Scan} onchange={(v) => boxes.set(v)} />}>
@@ -97,12 +93,8 @@ export default function Preview(props: PreviewProps) {
           <div class="stage" style:aspect-ratio={ratio.get()} style={{ '--ar': ratio.get() }}>
             {image.get() && plainUrl.get() && changedUrl.get() ? (
               <>
-                <div class="side plain" style:clip-path={`inset(0 ${100 - split.get()}% 0 0)`}>
-                  <DetectionView src={plainUrl.get()!} width={image.get()!.width} height={image.get()!.height} truth={boxes.get() ? image.get()!.boxes : []} classes={props.bench.classes} labels={false} alt={`${image.get()!.file}, unchanged`} />
-                </div>
-                <div class="side changed" style:clip-path={`inset(0 0 0 ${split.get()}%)`}>
-                  <DetectionView src={changedUrl.get()!} width={image.get()!.width} height={image.get()!.height} truth={boxes.get() ? (changedBoxes.get() ?? []) : []} classes={props.bench.classes} labels={false} alt={`${image.get()!.file} under ${name.get()}, severity ${severity.get()}`} />
-                </div>
+                {sideView('plain', () => `inset(0 ${100 - split.get()}% 0 0)`, () => plainUrl.get()!, () => image.get()!.boxes, () => `${image.get()!.file}, unchanged`)}
+                {sideView('changed', () => `inset(0 0 0 ${split.get()}%)`, () => changedUrl.get()!, () => changedBoxes.get() ?? [], () => `${image.get()!.file} under ${name.get()}, severity ${severity.get()}`)}
                 <span class="divider" style:left={`${split.get()}%`} aria-hidden="true"><span class="knob" /></span>
                 <span class="tag l" aria-hidden="true">Unchanged</span>
                 <span class="tag r" aria-hidden="true">{name.get()} {severity.get()}</span>

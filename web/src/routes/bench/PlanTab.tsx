@@ -28,39 +28,30 @@ import { agentMissingWhy, DialogFooter } from './dialogForm';
 import Preview from './Preview';
 import { conditionsText, FROZEN } from './words';
 
-export interface PlanTabProps {
-  bench: Bench;
-  editable: boolean;
-  catalog: BenchCatalog;
-  agents?: readonly LabelAgent[];
-  draft?: BenchPlan;
-  typed?: Record<string, string>;
-  error: string | null;
-  elsewhere: boolean;
-  dirty: boolean;
-  hasUnreadable?: boolean;
-  saving: boolean;
-  onsave: () => void;
-  ondiscard: () => void;
-  ondesign: () => void;
-  designWhy: string | null;
+interface PlanTabProps {
+  bench: Bench; editable: boolean; catalog: BenchCatalog; agents?: readonly LabelAgent[];
+  draft?: BenchPlan; typed?: Record<string, string>; error: string | null; elsewhere: boolean;
+  dirty: boolean; hasUnreadable?: boolean; saving: boolean;
+  onsave: () => void; ondiscard: () => void; ondesign: () => void; designWhy: string | null;
+}
+
+function formatDesigner(by: BenchPlan['designed_by'], agents: readonly LabelAgent[] | undefined, capFallback: boolean): string | null {
+  if (!by) return null;
+  const matched = agents?.find((x) => x.id === by.agent);
+  const label = !by.model ? null : capFallback
+    ? (matched?.models.find((m) => m.id === by.model)?.label ?? `${by.model[0]!.toUpperCase()}${by.model.slice(1)}`)
+    : modelLabel(by.model, matched);
+  return `${AGENT_NAME[by.agent]}${label ? ` (${label})` : ''}`;
 }
 
 export default function PlanTab(props: PlanTabProps) {
   const draft = bindable(props, 'draft') as Signal<BenchPlan>, typed = bindable(props, 'typed') as Signal<Record<string, string>>;
   const plan = computed(() => (props.editable ? draft.get() : props.bench.plan));
   const preview = signal(untrack(() => props.bench.plan.conditions[0]?.condition ?? props.catalog.conditions[0]?.id ?? 'haze'));
-  const severity = signal(3);
-  const error = () => (props.editable ? props.error : null);
+  const severity = signal(3), error = () => (props.editable ? props.error : null);
 
   const groups = computed(() => GROUPS.map((g) => ({ g, conditions: props.catalog.conditions.filter((c) => c.group === g) })).filter((x) => x.conditions.length));
-  const designer = computed(() => {
-    const by = plan.get().designed_by;
-    if (!by) return null;
-    const matched = props.agents?.find((x) => x.id === by.agent);
-    const label = by.model ? (matched?.models.find((m) => m.id === by.model)?.label ?? `${by.model[0]!.toUpperCase()}${by.model.slice(1)}`) : null;
-    return `${AGENT_NAME[by.agent]}${label ? ` (${label})` : ''}`;
-  });
+  const designer = computed(() => formatDesigner(plan.get().designed_by, props.agents, true));
   const isDefault = computed(() => {
     const p = plan.get();
     return !p.designed_by && p.conditions.length === props.catalog.default_plan.conditions.length && p.conditions.every((c) => c.weight === 1 && c.severities.join() === '1,3,5');
@@ -133,10 +124,8 @@ export default function PlanTab(props: PlanTabProps) {
       <div class="grid">
         <div class="plan">
           <Panel
-            title="Plan"
-            meta={`${plan.get().conditions.length} of ${props.catalog.conditions.length} conditions · ${planPasses(plan.get())} severities`}
-            class={props.editable && (props.dirty || props.saving) ? 'unsaved-plan' : ''}
-            pad="none"
+            title="Plan" meta={`${plan.get().conditions.length} of ${props.catalog.conditions.length} conditions · ${planPasses(plan.get())} severities`}
+            class={props.editable && (props.dirty || props.saving) ? 'unsaved-plan' : ''} pad="none"
             actions={() => (
               <>
                 {props.editable ? (
@@ -144,16 +133,12 @@ export default function PlanTab(props: PlanTabProps) {
                     <>
                       <span class="unsaved" data-gate-why>Unsaved changes</span>
                       <Button variant="ghost" size="sm" disabled={props.saving} onclick={props.ondiscard}>Discard</Button>
-                      <Gate reason={error() ? 'Fix the plan first' : null}>
-                        {(why) => <Button variant="primary" size="sm" loading={props.saving} disabled={!!why()} aria-describedby={why()} onclick={props.onsave}>Save plan</Button>}
-                      </Gate>
+                      <Gate reason={error() ? 'Fix the plan first' : null}>{(why) => <Button variant="primary" size="sm" loading={props.saving} disabled={!!why()} aria-describedby={why()} onclick={props.onsave}>Save plan</Button>}</Gate>
                     </>
                   ) : (
                     <>
                       {props.hasUnreadable ? <Button variant="ghost" size="sm" onclick={props.ondiscard}>Discard</Button> : null}
-                      <Gate reason={props.designWhy}>
-                        {(why) => <Button size="sm" icon={Sparkles} disabled={!!why()} aria-describedby={why()} onclick={props.ondesign}>Design with an agent</Button>}
-                      </Gate>
+                      <Gate reason={props.designWhy}>{(why) => <Button size="sm" icon={Sparkles} disabled={!!why()} aria-describedby={why()} onclick={props.ondesign}>Design with an agent</Button>}</Gate>
                     </>
                   )
                 ) : null}
@@ -170,9 +155,7 @@ export default function PlanTab(props: PlanTabProps) {
                 <p class="rationale">
                   {isDefault.get()
                     ? 'The default plan: every condition at severities 1, 3 and 5, each counting the same. Weight what your camera meets, or let an agent design it from the description.'
-                    : !plan.get().conditions.length
-                      ? 'No conditions: entries run the unchanged images only, and the score has no robustness axis.'
-                      : 'Written by hand.'}
+                    : !plan.get().conditions.length ? 'No conditions: entries run the unchanged images only, and the score has no robustness axis.' : 'Written by hand.'}
                 </p>
               )}
               {error() ? <p class="plan-err" role="alert">{error()}</p> : null}
@@ -198,15 +181,9 @@ export default function PlanTab(props: PlanTabProps) {
   );
 }
 
-export interface DesignDialogProps {
-  open?: boolean;
-  bench: Bench;
-  catalog: BenchCatalog;
-  current: BenchPlan;
-  agents: readonly LabelAgent[] | undefined;
-  agentsError: unknown;
-  retryAgents: () => void;
-  choice: AgentChoice;
+interface DesignDialogProps {
+  open?: boolean; bench: Bench; catalog: BenchCatalog; current: BenchPlan;
+  agents: readonly LabelAgent[] | undefined; agentsError: unknown; retryAgents: () => void; choice: AgentChoice;
   onuse: (plan: BenchPlan) => void;
 }
 
@@ -215,13 +192,11 @@ export function DesignDialog(props: DesignDialogProps) {
   const open = bindable(props, 'open', false), uid = createUniqueId();
   const note = signal(''), step = signal<'ask' | 'asking' | 'proposal'>('ask'), design = signal<BenchDesign | null>(null), error = signal<unknown>(undefined);
   let ctrl: AbortController | null = null;
-  effect(() => {
-    if (open.get()) return;
-    ctrl?.abort(); ctrl = null; step.set('ask'); design.set(null); error.set(undefined);
-  });
+  effect(() => { if (!open.get()) (ctrl?.abort(), ctrl = null, step.set('ask'), design.set(null), error.set(undefined)); });
   const agent = computed(() => props.choice.agent);
   const asked = computed(() => (agent.get() ? `${agent.get()!.name} (${modelLabel(props.choice.model || null, agent.get()!)})` : 'The agent'));
   const why = computed(() => agentMissingWhy(agent.get(), props.agents) ?? (note.get().length > DESIGN_NOTE_MAX ? 'Shorten the note first' : null));
+
   async function ask() {
     const a = props.choice.request();
     if (!a) return;
@@ -231,17 +206,12 @@ export function DesignDialog(props: DesignDialogProps) {
     try {
       const d = await hub.api.designBench(props.bench.id, { agent: a.agent, model: a.model, effort: a.effort, note: note.peek().trim() }, sig);
       if (!sig.aborted) (design.set(d), step.set('proposal'));
-    } catch (e) {
-      if (!sig.aborted) (error.set(e), step.set('ask'));
-    }
+    } catch (e) { if (!sig.aborted) (error.set(e), step.set('ask')); }
   }
   const diff = computed(() => (design.get() ? diffPlans(props.current, design.get()!.plan, props.catalog.conditions) : null));
   const name = (id: string) => props.catalog.conditions.find((c) => c.id === id)?.name ?? id;
   const sev = (c: BenchPlanCondition | null) => (c ? c.severities.join(', ') : '');
-  const proposedBy = computed(() => {
-    const by = design.get()?.plan.designed_by;
-    return by ? `${AGENT_NAME[by.agent]}${by.model ? ` (${modelLabel(by.model, props.agents?.find((x) => x.id === by.agent))})` : ''}` : asked.get();
-  });
+  const proposedBy = computed(() => formatDesigner(design.get()?.plan.designed_by, props.agents, false) ?? asked.get());
   const change = (c: () => PlanChange, kind: 'added' | 'removed' | 'changed') => (
     <li class="ch">
       <span class="ch-head">
@@ -249,12 +219,13 @@ export function DesignDialog(props: DesignDialogProps) {
         <span class="ch-what num">
           {kind === 'added' && c().to ? <Meta><span>severities {sev(c().to)}</span><span>weight {c().to!.weight}</span></Meta>
             : kind === 'removed' ? <span>left out</span>
-            : c().from && c().to ? <Meta>{c().parts.includes('severities') ? <span>severities {sev(c().from)} → {sev(c().to)}</span> : null}{c().parts.includes('weight') ? <span>weight {c().from!.weight} → {c().to!.weight}</span> : null}</Meta> : null}
+              : c().from && c().to ? <Meta>{c().parts.includes('severities') ? <span>severities {sev(c().from)} → {sev(c().to)}</span> : null}{c().parts.includes('weight') ? <span>weight {c().from!.weight} → {c().to!.weight}</span> : null}</Meta> : null}
         </span>
       </span>
       {c().to?.why ? <span class="ch-why">{c().to!.why}</span> : null}
     </li>
   );
+
   return (
     <Dialog
       bind:open={open} size={step.get() === 'proposal' ? 'lg' : 'md'}
@@ -324,8 +295,8 @@ css`
   .by :global(svg) { color: var(--text-tertiary); }
   .rationale { color: var(--text-secondary); max-inline-size: none; }
   .plan-err, .c-err { font-size: var(--type-sm-size); color: var(--danger-text); }
-  .plan-elsewhere { font-size: var(--type-sm-size); color: var(--text-secondary); }
-  .unsaved { font-size: var(--type-sm-size); color: var(--text-secondary); margin-right: var(--space-1); }
+  .plan-elsewhere, .unsaved { font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .unsaved { margin-right: var(--space-1); }
   .group + .group { border-top: 1px solid var(--line-subtle); }
   .group .group-label { padding: var(--space-3) var(--space-4) var(--space-1); }
   .cond { display: grid; grid-template-columns: minmax(0, 1fr) 136px 72px auto; align-items: center; column-gap: var(--space-4); padding: var(--space-3) var(--space-3) var(--space-3) var(--space-4); }

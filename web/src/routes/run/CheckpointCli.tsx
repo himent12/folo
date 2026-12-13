@@ -7,14 +7,10 @@ import CommandLine from '$lib/ui/CommandLine';
 import Segmented from '$lib/ui/Segmented';
 import type { CheckpointCliBundle, CheckpointCliMode } from './runExport';
 
-export interface CheckpointCliProps { bundle: CheckpointCliBundle; }
-
 const MODES: { value: CheckpointCliMode; label: string }[] = [{ value: 'val', label: 'Validate' }, { value: 'predict', label: 'Predict' }];
 
-export default function CheckpointCli(props: CheckpointCliProps) {
-  const open = signal(false);
-  const mode = signal<CheckpointCliMode>('val');
-  const calibrated = signal(false);
+export default function CheckpointCli(props: { bundle: CheckpointCliBundle }) {
+  const open = signal(false), mode = signal<CheckpointCliMode>('val'), calibrated = signal(false);
   const isVal = () => mode.get() === 'val';
   const command = computed(() =>
     isVal() ? (calibrated.get() ? props.bundle.valThresholds : props.bundle.val) : (calibrated.get() ? props.bundle.predictThresholds : props.bundle.predict),
@@ -44,16 +40,14 @@ export default function CheckpointCli(props: CheckpointCliProps) {
             <Segmented label="Checkpoint CLI command" size="sm" bind:value={mode} options={MODES} />
           </div>
           <label class="ckpt-check">
-            <input type="checkbox" checked={calibrated.get()} onchange={(e) => calibrated.set((e.currentTarget as HTMLInputElement).checked)} />
+            <input type="checkbox" bind:checked={calibrated} />
             <span class="cbox" aria-hidden="true"><Check size={11} strokeWidth={2.5} /></span>
             <span>{isVal() ? <>Save calibrated thresholds (<span class="mono">--save-thresholds</span>)</> : <>Use calibrated thresholds (<span class="mono">--thresholds</span>)</>}</span>
           </label>
           <CommandLine command={command.get()} label={isVal() ? 'Validate checkpoint CLI command' : 'Predict checkpoint CLI command'} copied={copied.get()} />
           {placeholders.get().length > 0 ? (
             <p class="ckpt-hint">
-              Replace{' '}
-              {placeholders.get().map((ph, i) => <>{i > 0 ? ' and ' : null}<span class="mono">{ph}</span></>)}{' '}
-              with local paths{!isVal() && !props.bundle.modelPlaceholder ? ' (an image file or folder)' : ' on the server'}.
+              Replace {placeholders.get().map((ph, i) => <>{i > 0 ? ' and ' : null}<span class="mono">{ph}</span></>)} with local paths{!isVal() && !props.bundle.modelPlaceholder ? ' (an image file or folder)' : ' on the server'}.
             </p>
           ) : null}
         </div>

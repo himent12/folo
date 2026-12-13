@@ -10,8 +10,8 @@ import { exportTableCsv, exportTableJson, type CsvCell } from '$lib/tableExport'
 import { quote, weightsRef } from '$lib/trainCli';
 import type { MenuItem } from '$lib/ui/Menu';
 
-export interface RunPerClassExportRow { class: number; name: string; map50_95: number; map50: number; precision: number; recall: number; delta_prev: number | null; }
-export interface RunMetricsExportPayload {
+interface RunPerClassExportRow { class: number; name: string; map50_95: number; map50: number; precision: number; recall: number; delta_prev: number | null; }
+interface RunMetricsExportPayload {
   exported_at: string;
   run: Pick<Run, 'id' | 'name' | 'status' | 'device' | 'model_id' | 'created' | 'started' | 'finished' | 'epoch' | 'epochs' | 'best'> & { dataset_id: string; dataset_name: string | null };
   config: Partial<Run['config']>;
@@ -20,12 +20,11 @@ export interface RunMetricsExportPayload {
   latest_per_class: RunPerClassExportRow[];
 }
 
-export const RUN_METRICS_CSV_HEADERS = [
+const METRICS_HEADERS = [
   'epoch', 'duration_s', 'train_box_loss', 'train_cls_loss', 'train_dfl_loss', 'train_total_loss',
   'val_map50', 'val_map50_95', 'val_precision', 'val_recall', 'val_best_f1_conf',
 ] as const;
-export const RUN_PER_CLASS_CSV_HEADERS = ['class_id', 'class_name', 'ap50_95', 'ap50', 'precision', 'recall', 'delta_prev'] as const;
-
+const PER_CLASS_HEADERS = ['class_id', 'class_name', 'ap50_95', 'ap50', 'precision', 'recall', 'delta_prev'] as const;
 const className = (classes: readonly string[], id: number) => classes[id] ?? `class ${id}`;
 
 /** Latest epoch's per-class AP rows sorted by AP50-95 descending, with delta vs previous epoch. */
@@ -44,9 +43,6 @@ export function buildLatestPerClass(epochs: readonly Epoch[], classes: readonly 
 export const buildRunMetricsCsvRows = (epochs: readonly Epoch[]): CsvCell[][] =>
   epochs.map((e) => [e.epoch, e.duration_s, e.train_loss.box, e.train_loss.cls, e.train_loss.dfl, e.train_loss.total, e.val.map50, e.val.map50_95, e.val.precision, e.val.recall, e.val.best_f1_conf ?? '']);
 
-export const buildPerClassCsvRows = (epochs: readonly Epoch[], classes: readonly string[]): CsvCell[][] =>
-  buildLatestPerClass(epochs, classes).map((r) => [r.class, r.name, r.map50_95, r.map50, r.precision, r.recall, r.delta_prev ?? '']);
-
 export function buildRunMetricsJson(
   run: Run, epochs: readonly Epoch[], classes: readonly string[], datasetName?: string, exportedAt = new Date().toISOString(),
 ): RunMetricsExportPayload {
@@ -58,8 +54,7 @@ export function buildRunMetricsJson(
       model_id: run.model_id, created: run.created, started: run.started, finished: run.finished,
       epoch: run.epoch, epochs: run.epochs, best: run.best,
     },
-    config: withoutInexactSeed(run.config),
-    resolved: run.resolved ?? null,
+    config: withoutInexactSeed(run.config), resolved: run.resolved ?? null,
     epochs: epochs.map((e) => ({
       epoch: e.epoch, duration_s: e.duration_s, train_loss: { ...e.train_loss },
       val: { map50: e.val.map50, map50_95: e.val.map50_95, precision: e.val.precision, recall: e.val.recall, ...(e.val.best_f1_conf !== undefined ? { best_f1_conf: e.val.best_f1_conf } : {}) },
@@ -70,9 +65,9 @@ export function buildRunMetricsJson(
 }
 
 export const downloadRunMetricsCsv = (run: Run, epochs: readonly Epoch[]): boolean =>
-  exportTableCsv(`${run.name || run.id}-metrics`, RUN_METRICS_CSV_HEADERS, buildRunMetricsCsvRows(epochs), `run-export-csv-${run.id}`);
+  exportTableCsv(`${run.name || run.id}-metrics`, METRICS_HEADERS, buildRunMetricsCsvRows(epochs), `run-export-csv-${run.id}`);
 export const downloadRunPerClassCsv = (run: Run, epochs: readonly Epoch[], classes: readonly string[]): boolean =>
-  exportTableCsv(`${run.name || run.id}-per-class`, RUN_PER_CLASS_CSV_HEADERS, buildPerClassCsvRows(epochs, classes), `run-export-per-class-${run.id}`);
+  exportTableCsv(`${run.name || run.id}-per-class`, PER_CLASS_HEADERS, buildLatestPerClass(epochs, classes).map((r) => [r.class, r.name, r.map50_95, r.map50, r.precision, r.recall, r.delta_prev ?? '']), `run-export-per-class-${run.id}`);
 export const downloadRunMetricsJson = (run: Run, epochs: readonly Epoch[], classes: readonly string[], datasetName?: string): boolean =>
   exportTableJson(`${run.name || run.id}-metrics`, buildRunMetricsJson(run, epochs, classes, datasetName), `run-export-json-${run.id}`);
 
@@ -87,18 +82,14 @@ export function buildCheckpointCli(run: Run, model: Model | undefined, dataset: 
   const fallbackName = model?.name ?? `${run.name || run.id}-best`;
   const ref = model ? weightsRef(run.model_id, model) : ({ kind: 'placeholder', value: `<path to ${fallbackName}.folo>`, file: `${fallbackName}.folo` } as const);
   const modelPart = ref.kind === 'placeholder' ? `--model ${ref.value}` : flagArg('--model', ref.value);
-  const modelPlaceholder = ref.kind === 'placeholder' ? ref.file : null;
   const dataPlaceholder = dataset?.path ? null : `${run.dataset?.name ?? run.config.dataset_id}`;
   const dataPart = dataset?.path ? flagArg('--data', dataset.path) : `--data <path to ${dataPlaceholder}>`;
   const valParts = ['folo val', modelPart, dataPart, ...(evalOn?.split && evalOn.split !== 'val' ? [`--split ${evalOn.split}`] : [])];
   const predictParts = ['folo predict', modelPart, '<images>'];
   return {
-    val: valParts.join(' '),
-    valThresholds: [...valParts, '--save-thresholds thresholds.json'].join(' '),
-    predict: predictParts.join(' '),
-    predictThresholds: [...predictParts, '--thresholds thresholds.json'].join(' '),
-    modelPlaceholder,
-    dataPlaceholder,
+    val: valParts.join(' '), valThresholds: [...valParts, '--save-thresholds thresholds.json'].join(' '),
+    predict: predictParts.join(' '), predictThresholds: [...predictParts, '--thresholds thresholds.json'].join(' '),
+    modelPlaceholder: ref.kind === 'placeholder' ? ref.file : null, dataPlaceholder,
   };
 }
 
@@ -121,11 +112,9 @@ export const runExportPageCommands = (
   getRun: () => Run | undefined, getEpochs: () => readonly Epoch[], getClasses: () => readonly string[], getDatasetName: () => string | undefined,
   ckpt: CheckpointCliBundle | null, hasEpochs: boolean, hasPerClass: boolean,
 ): PageCommand[] => [
-  ...(ckpt
-    ? [
-        { id: 'run-copy-val-cli', label: 'Copy checkpoint val CLI', match: ['folo val'], icon: Copy, run: () => void copyText(ckpt.val, 'val CLI command') },
-        { id: 'run-copy-predict-cli', label: 'Copy checkpoint predict CLI', match: ['folo predict'], icon: Copy, run: () => void copyText(ckpt.predict, 'predict CLI command') },
-      ]
-    : []),
+  ...(ckpt ? [
+    { id: 'run-copy-val-cli', label: 'Copy checkpoint val CLI', match: ['folo val'], icon: Copy, run: () => void copyText(ckpt.val, 'val CLI command') },
+    { id: 'run-copy-predict-cli', label: 'Copy checkpoint predict CLI', match: ['folo predict'], icon: Copy, run: () => void copyText(ckpt.predict, 'predict CLI command') },
+  ] : []),
   ...(hasEpochs ? exportActions(getRun, getEpochs, getClasses, getDatasetName, hasPerClass) : []),
 ];
