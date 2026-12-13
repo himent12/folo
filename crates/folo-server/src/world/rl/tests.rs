@@ -7,7 +7,7 @@ use super::*;
 impl Lab {
     // Keep the worker under test control without sleeps or a timing-sensitive start race.
     fn reserve(&self, config: WorldRlConfig) -> Result<Arc<Job>> {
-        self.submit(config, |job| Ok(job.clone()))
+        self.submit(config, None, |job| Ok(job.clone()))
     }
 }
 
@@ -63,7 +63,7 @@ fn rejected_budgets_history_eviction_and_result_expiry() {
     let mut ids = Vec::<String>::new();
     for _ in 0..=CAPACITY {
         if ids.len() == CAPACITY {
-            let failed: Result<()> = lab.submit(config(), |_| Err(Error::internal("spawn rejected")));
+            let failed: Result<()> = lab.submit(config(), None, |_| Err(Error::internal("spawn rejected")));
             assert!(failed.is_err());
             assert_eq!(lab.history().jobs.len(), CAPACITY);
             assert!(lab.snapshot(&ids[0], false).is_ok());
@@ -85,7 +85,7 @@ fn rejected_budgets_history_eviction_and_result_expiry() {
 fn shutdown_prevents_new_starts_and_waits_for_acknowledgement() {
     let lab = Lab::default();
     let job = lab
-        .submit(config(), |job| {
+        .submit(config(), None, |job| {
             assert!(lab.0.try_lock().is_err(), "start and shutdown are serialized");
             Ok(job.clone())
         })

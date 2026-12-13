@@ -287,6 +287,21 @@ folo serve                      # http://127.0.0.1:7878
   **Compare branches** previews several choices from the same step without changing the live session.
   **Est. steps/s** estimates how many steps could run in a second using the last step's latency.
   For repeatable starts, enter a nonnegative whole number as the seed in **Session settings**.
+- **RL Lab.** For a first experiment with no setup, open **World Models → RL Lab** or search for **Open RL Lab** in
+  the command palette. Press **Play** or move the slider to inspect the action, reward and running total.
+  The strip below the slider marks gains above the line and losses below it. **Next reward** jumps
+  to the next nonzero reward and wraps to the first one at the end. On a server with `world_rl`,
+  choose **Arena** or **Breakout**, set a seed and iteration count, then choose **Start experiment**.
+  Each run builds a small world model on the CPU and trains an actor and critics in it. No dataset or
+  checkpoint is required. **Stop experiment** cancels the current run.
+  For a longer project with your own base model, generated environments and saved policies,
+  open **RL** in the sidebar. The server advertises this workspace separately through `rl`.
+
+  **Simulator returns** compares the trained actor, the same actor before training and random actions on
+  the same three unseen starts. A change of zero or a decrease is possible with these short budgets.
+  **Imagined return** comes from the learned model. Use the simulator results to judge actual play.
+  **Export JSON** saves the configuration, curve, evaluation and replay. The server keeps results in
+  memory for up to 30 minutes and retains at most eight experiments.
 - **Models.** Models are the finished runs' weights, plus every `.folo` file under `<data dir>/models/`. To bring in
   a model you trained with the CLI, copy it there: `mkdir -p ~/.folo/models && cp runs/shapes-n/weights/best.folo
   ~/.folo/models/shapes-n.folo` (with `--data-dir D`, use `D/models/`).

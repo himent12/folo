@@ -380,6 +380,25 @@ async fn lab_requires_its_own_capability_and_refuses_unbounded_inputs() {
 }
 
 #[tokio::test]
+async fn lab_recovers_an_admitted_job_by_client_id_without_starting_a_second_worker() {
+    let (_dir, _store, c) = real_world("world-rl-recovery");
+    let route = "/api/world/rl/experiments";
+    let config = json!({"environment":"arena", "seed":42, "iterations":1});
+    let id = "2a5f301138e229704f09870e670d8dd2";
+    let start = format!("{route}?request_id={id}");
+    for bad in ["", "short", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"] {
+        c.err_post(&format!("{route}?request_id={bad}"), config.clone(), 400, "invalid_config").await;
+    }
+    let _: WorldRlExperiment = c.created(&start, config.clone()).await;
+    let uri = format!("{route}/{id}");
+    let found: WorldRlExperiment = c.get(&uri).await;
+    assert_eq!(found.id, id);
+    assert_eq!(found.config.seed, 42);
+    c.err_post(&start, config, 400, "invalid_config").await;
+    let _: WorldRlExperiment = c.ok(common::empty_req("DELETE", &uri)).await;
+}
+
+#[tokio::test]
 async fn lab_store_shutdown_drains_a_running_training_worker() {
     let (_dir, store, c) = real_world("world-rl-shutdown");
     let route = "/api/world/rl/experiments";

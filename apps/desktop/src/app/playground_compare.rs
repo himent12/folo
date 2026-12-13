@@ -445,7 +445,7 @@ impl FoloApp {
         .detach();
     }
 
-    pub(super) fn save_text_export(
+    pub(crate) fn save_text_export(
         &mut self,
         built: anyhow::Result<(String, String, String)>,
         ok_title: impl Into<SharedString>,

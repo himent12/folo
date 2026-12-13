@@ -182,7 +182,7 @@ describe('CommandPalette entities, capabilities, async isolation & lifecycle', (
     expect(options().indexOf('fasteners')).toBeLessThan(options().indexOf('New run on fasteners'));
     arrowTo(m1.input, 'act-train-ds_fasteners'); pressKey(m1.input, 'Enter'); expect(go).toHaveBeenCalledWith('/runs/new?dataset=ds_fasteners'); m1.unmount();
 
-    for (const [q, id, route] of [['run_q4n2', 'run-run_q4n2', '/runs/run_q4n2'], ['warehouse-bins', 'label-lb_7c21', '/datasets/label/lb_7c21']] as const) {
+    for (const [q, id, route] of [['run_q4n2', 'run-run_q4n2', '/runs/run_q4n2'], ['warehouse-bins', 'label-lb_7c21', '/datasets/label/lb_7c21'], ['reinforcement learning', 'world-rl', '/world?tab=rl']] as const) {
       const m = await openWith(q, `#pi-${id}`); document.getElementById(`pi-${id}`)!.click(); expect(go).toHaveBeenCalledWith(route); m.unmount();
     }
     const loop = (await Promise.all((await hub.api.benches()).map((b) => hub.api.benchLoops(b.id)))).flat()[0]!;

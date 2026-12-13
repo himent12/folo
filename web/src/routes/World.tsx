@@ -18,13 +18,14 @@ import Tabs, { type Tab } from '$lib/ui/Tabs';
 import DatasetsTab from './world/DatasetsTab';
 import ModelsTab from './world/ModelsTab';
 import PlaygroundTab from './world/PlaygroundTab';
+import RlLab from './world/RlLab';
 import RunsTab from './world/RunsTab';
 import type { WorldPlaygroundTarget } from './world/WorldRunDetail';
 import type { RunCheckpointTarget } from './world/playgroundState';
 
-type WorldTab = 'playground' | 'datasets' | 'runs' | 'models';
+type WorldTab = 'playground' | 'datasets' | 'runs' | 'models' | 'rl';
 
-const VALID_TABS: readonly WorldTab[] = ['playground', 'datasets', 'runs', 'models'];
+const VALID_TABS: readonly WorldTab[] = ['playground', 'datasets', 'runs', 'models', 'rl'];
 const TERMINAL_RUN_STATUS = new Set(['completed', 'failed', 'stopped']);
 const parseTab = (raw: string | null): WorldTab => (raw && VALID_TABS.includes(raw as WorldTab) ? (raw as WorldTab) : 'playground');
 const parseRunTarget = (q: URLSearchParams): RunCheckpointTarget | null => {
@@ -131,13 +132,14 @@ export default function World() {
     { value: 'datasets', label: 'Datasets', meta: datasets.data ? String(datasets.data.length) : undefined },
     { value: 'runs', label: 'Runs', meta: runs.data ? String(runs.data.length) : undefined },
     { value: 'models', label: 'Models', meta: models.data ? String(models.data.length) : undefined },
+    { value: 'rl', label: 'RL Lab' },
   ]);
 
   return (
     <Page
       title="World Models"
-      sub={facts.get() ? () => <span class="num">{facts.get()!.join(' · ')}</span> : undefined}
-      subPhone={facts.get() ? () => <span class="num">{facts.get()!.slice(0, 2).join(' · ')}</span> : undefined}
+      sub={tab.get() === 'rl' ? 'Train a policy in a learned world and compare it on held-out simulator episodes.' : facts.get() ? () => <span class="num">{facts.get()!.join(' · ')}</span> : undefined}
+      subPhone={tab.get() === 'rl' ? 'Train a policy and replay its decisions.' : facts.get() ? () => <span class="num">{facts.get()!.slice(0, 2).join(' · ')}</span> : undefined}
     >
       {unsupported.get() ? (
         <Panel pad="none">
@@ -165,6 +167,8 @@ export default function World() {
               <RunsTab bind:createOpen={trainingOpen} setupAction={setupAction} runs={runs.data ?? []} datasets={datasets.data ?? []}
                 models={models.data ?? []} system={system.data} loading={!runs.data && !runs.error} error={runs.error}
                 onRefresh={() => { runs.refresh(); models.refresh(); }} onOpenPlayground={(target) => selectTab('playground', target)} />
+            ) : tab.get() === 'rl' ? (
+              <RlLab system={system.data} />
             ) : (
               <ModelsTab setupAction={setupAction} models={models.data ?? []} loading={!models.data && !models.error} error={models.error}
                 rlEnabled={!hub.lacks(RL_FEATURE) && hasFeature(system.data, RL_FEATURE)}

@@ -11,6 +11,7 @@ pub(super) fn slider_name(key: &str) -> Option<&'static str> {
         "play-conf" => "Confidence",
         "play-iou" => "IoU threshold",
         "sample-conf" => "Sample confidence",
+        "rl-step" => "Policy replay step",
         "nr-epochs" => "Epochs slider",
         "nr-lr0" => "Learning rate slider",
         "nr-close" => "Final epochs without mosaic slider",
@@ -42,6 +43,7 @@ pub(super) fn dropdown(
         "samples-epoch" => "Sample epoch",
         "label-class-picker" => "Annotation class",
         "world-ep-select" => "Select episode",
+        "rl-metric" => "Learning curve metric",
         _ => return None,
     };
     // The detail is derived from public numeric fields and fixed presets, never the label.
@@ -87,6 +89,8 @@ pub(super) fn choice(
         "play-scales" => "Test-time augmentation scales",
         "play-target" => "Inference location",
         "reg-format" => "Dataset format",
+        "rl-env" => "Environment",
+        "rl-budget" => "Policy iterations",
         "run-loss-smooth" => "Loss smoothing",
         "run-loss-scale" => "Loss scale",
         "run-x-fit" | "ov-x-fit" => "Epoch range",
@@ -122,6 +126,7 @@ impl FoloApp {
                     dataset.classes.len()
                 )
             }
+            "rl-metric" => (*crate::world::rl::METRICS.get(i)?).to_owned(),
             "world-ep-select" => {
                 let state = &self.world.inspector;
                 let ep = state.page.ready()?.episodes.get(i)?;

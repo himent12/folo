@@ -5,6 +5,8 @@ resolver = "3"
 members = [".", "ui"]
 
 [workspace.dependencies]
+base64 = "0.23"
+getrandom = "0.4"
 unicode-segmentation = "1"
 
 [package]
@@ -39,6 +41,8 @@ winit = ["folo-ui/winit"]
 portable-text = ["folo-ui/portable-text"]
 
 [dependencies]
+base64.workspace = true
+getrandom.workspace = true
 folo-ui = { path = "ui" }
 # The API types shared with folo-server and the CLI (root workspace, by path).
 folo-api = { path = "../../crates/folo-api" }

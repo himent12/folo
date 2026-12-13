@@ -299,6 +299,9 @@ pub trait Backend: Send + Sync + 'static {
 
     unsupported_methods! { no_world();
         fn world_envs(&self) -> ApiResult<WorldEnvList>;
+        fn start_world_rl(&self, _config: WorldRlConfig, _request_id: &str) -> ApiResult<WorldRlExperiment>;
+        fn world_rl(&self, _id: &str) -> ApiResult<WorldRlExperiment>;
+        fn cancel_world_rl(&self, _id: &str) -> ApiResult<WorldRlExperiment>;
         fn world_datasets(&self) -> ApiResult<WorldDatasetList>;
         #[allow(dead_code)]
         fn world_dataset(&self, _id: &str) -> ApiResult<WorldDataset>;
@@ -417,7 +420,7 @@ pub mod types {
         CloudInstanceStatus, CloudOffer, CloudOfferList, CloudPhase, CloudProvider, Compute, Confidence,
         ConnectCloud, CostEstimate, CpuInfo, CreateBench, CreateLabelJob, CreateWorldSession, Dataset,
         DatasetFormat, DatasetStats, DesignBench, Epoch, EstimateBasis, EstimatePhase, ExportResult,
-        FEATURE_AGENT_LABELING, FEATURE_RL, FEATURE_VISION_BENCH, FEATURE_WORLD_MODELS,
+        FEATURE_AGENT_LABELING, FEATURE_RL, FEATURE_VISION_BENCH, FEATURE_WORLD_MODELS, FEATURE_WORLD_RL,
         GenerateRlEnvsRequest, GenerateRlEnvsResponse, GpuBackend, GpuInfo, Head, Health, Histogram,
         ImageInfo, ImagePage, ImageSize, ImportLabelImages, InferPrecision, InferThroughput, IssueCounts,
         IssuePage, LabelAgent, LabelAgentId, LabelAgentList, LabelCounts, LabelDatasetRequest, LabelEffort,
@@ -437,7 +440,8 @@ pub mod types {
         WorldBestEpoch, WorldDataset, WorldDatasetFormat, WorldDatasetList, WorldDatasetStats, WorldEnvInfo,
         WorldEnvList, WorldEpisodeDetail, WorldEpisodePage, WorldEpisodeSummary, WorldEpoch, WorldEvalReport,
         WorldEvalRequest, WorldExportFormat, WorldExportResult, WorldExportSpec, WorldHorizonMetric,
-        WorldLoss, WorldModel, WorldModelList, WorldOdeSolver, WorldResetRequest, WorldRolloutBranch,
+        WorldLoss, WorldModel, WorldModelList, WorldOdeSolver, WorldResetRequest, WorldRlConfig,
+        WorldRlEnvironment, WorldRlExperiment, WorldRlPhase, WorldRlReport, WorldRolloutBranch,
         WorldRolloutRequest, WorldRolloutResponse, WorldRun, WorldRunList, WorldRunMetrics, WorldSession,
         WorldSessionInit, WorldSplits, WorldStep, WorldStepFormat, WorldStepFrame, WorldStepRequest,
         WorldStepResponse, WorldTrainConfig, label_box_revision,

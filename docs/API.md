@@ -1505,6 +1505,12 @@ and a second concurrent start returns `409 world_rl_busy`. At most eight snapsho
 Finished experiments expire after 30 minutes or on server restart. An unknown, evicted or expired ID
 returns `404 world_rl_not_found`.
 
+To recover a lost start response, generate 16 random bytes and send their 32 lowercase hex digits as
+`POST /api/world/rl/experiments?request_id={id}`. The server uses that ID for the experiment. On a
+connection failure, look up the ID with GET. Never repeat the POST automatically. Malformed or retained
+IDs return `400 invalid_config`. If the parameter is omitted the server generates an opaque ID. Older
+servers can ignore the parameter, so always use the returned ID when the start response arrives.
+
 - Each snapshot includes `id`, `config`, `phase`, fractional `progress`, `world_losses`, `curve`, `report`
   and `error`. Phases advance through `collecting`, `world_training`, `baseline`, `actor_training` and
   `evaluating`. Stop polling at `completed`, `cancelled` or `failed`. Only a failure has an `error` message.
@@ -1517,7 +1523,9 @@ returns `404 world_rl_not_found`.
   uses seeded random actions, `baseline_return` uses the greedy actor before policy training and
   `trained_return` uses it afterwards. `replay` records the first trained episode, with the action name
   (`action`), immediate `reward`, `done` including truncation and the resulting RGB image in `png_base64`
-  (standard base64, no prefix). A short experiment can improve, tie or lower the measured return.
+  (standard base64, no prefix). A completed replay has at least one frame. Only the final frame has
+  `done: true`, including at the simulator step limit. A short experiment can improve, tie or lower the
+  measured return.
 
 ### Environments
 - `GET /api/world/envs` → `WorldEnvList` (`{ "envs": [WorldEnvInfo] }`): built-in simulation environments

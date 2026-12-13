@@ -38,6 +38,7 @@ pub enum WorldTab {
     Datasets,
     Runs,
     Models,
+    Rl,
 }
 
 impl WorldTab {
@@ -47,6 +48,7 @@ impl WorldTab {
             Self::Datasets => 1,
             Self::Runs => 2,
             Self::Models => 3,
+            Self::Rl => 4,
         }
     }
 
@@ -55,6 +57,7 @@ impl WorldTab {
             1 => Self::Datasets,
             2 => Self::Runs,
             3 => Self::Models,
+            4 => Self::Rl,
             _ => Self::Playground,
         }
     }
@@ -134,6 +137,7 @@ pub struct SessionFrame {
 pub struct WorldState {
     pub epoch: u64,
     pub tab: WorldTab,
+    pub(crate) rl: super::rl::Lab,
     pub envs: Load<WorldEnvList>,
     pub datasets: Load<WorldDatasetList>,
     pub runs: Load<WorldRunList>,
@@ -193,6 +197,7 @@ impl Default for WorldState {
         Self {
             epoch: 0,
             tab: WorldTab::Playground,
+            rl: Default::default(),
             envs: Load::Idle,
             datasets: Load::Idle,
             runs: Load::Idle,
@@ -247,7 +252,8 @@ impl WorldState {
     /// True if any inline World form text field currently holds focus.
     pub fn any_input_focused(&self, window: &Window, cx: &App) -> bool {
         let focused = |e: &Entity<TextInput>| e.read(cx).focus_handle(cx).is_focused(window);
-        self.synth_form.as_ref().is_some_and(|f| focused(&f.name))
+        (self.tab == WorldTab::Rl && self.rl.seed.as_ref().is_some_and(focused))
+            || self.synth_form.as_ref().is_some_and(|f| focused(&f.name))
             || self.new_run_form.as_ref().is_some_and(|f| {
                 [&f.name, &f.width_input, &f.height_input, &f.vae_id, &f.hours_input].into_iter().any(focused)
             })

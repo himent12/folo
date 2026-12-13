@@ -67,6 +67,7 @@ export function buildPaletteItems(src: PaletteItemSources): Item[] {
     ...(src.benchesOk ? [{ id: 'bench-new', group: 'Actions', label: 'New benchmark', match: ['Benchmark a model', 'Vision benchmark'], icon: Plus, run: goNew('benchmarks', '/benchmarks') }] : []),
     { id: 'world-playground', group: 'Actions', label: 'Open World Playground', match: ['World Models', 'Counterfactual', 'Rollout', 'Interactive world'], icon: Globe, run: go('/world?tab=playground') },
     { id: 'rl-studio', group: 'Actions', label: 'Open RL Studio', match: ['Reinforcement learning', 'RL environments', 'Policy', 'Codex', 'Antigravity', 'Claude Code'], icon: Sparkles, run: go('/rl') },
+    { id: 'world-rl', group: 'Actions', label: 'Open RL Lab', match: ['Reinforcement learning', 'Train a policy', 'Omni', 'Policy replay'], icon: Globe, run: go('/world?tab=rl') },
     { id: 'theme', group: 'Actions', label: `Switch theme (now ${prefs.theme})`, match: ['Toggle theme', 'Dark theme', 'Light theme'], icon: SunMoon, run: () => prefs.cycleTheme() },
     ...themeCommands(),
     ...(src.touchOnly ? [] : [

@@ -5,6 +5,7 @@ mod datasets;
 mod episodes;
 mod models;
 mod playground;
+mod rl;
 mod runs;
 
 #[cfg(test)]
@@ -191,6 +192,7 @@ impl FoloApp {
                 Tab::new("Datasets", ds_count),
                 Tab::new("Runs", run_count),
                 Tab::new("Models", model_count),
+                Tab::new("RL Lab", None),
             ],
             self.world.tab.index(),
             window,
@@ -203,6 +205,9 @@ impl FoloApp {
             WorldTab::Datasets => "Episode datasets from built-in environments or local recordings.",
             WorldTab::Runs => "Flow-matching world model training runs and rollout quality metrics.",
             WorldTab::Models => "Evaluate, export, and launch trained world models in the Playground.",
+            WorldTab::Rl => {
+                "Train a policy in a learned world and compare it on held-out simulator episodes."
+            }
         };
 
         let header = page_header(&t, "World Models", subtitle, vec![]);
@@ -211,6 +216,7 @@ impl FoloApp {
             WorldTab::Datasets => self.world_datasets_tab(&t, window, cx),
             WorldTab::Runs => self.world_runs_tab(&t, window, cx),
             WorldTab::Models => self.world_models_tab(&t, window, cx),
+            WorldTab::Rl => self.rl_tab(&t, window, cx),
         };
 
         let body = vstack(space::S_4).child(div().w_full().rule_b(&t).child(tab_bar)).child(tab_content);

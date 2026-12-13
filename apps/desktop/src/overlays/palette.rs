@@ -155,6 +155,14 @@ impl FoloApp {
                 |t, w, cx| t.open_model_compare(None, w, cx)
             );
         }
+        if self.world_on() {
+            push_act!(
+                "icons/chart-line.svg",
+                "Open RL Lab",
+                "Reinforcement learning · Policy replay",
+                Self::open_rl_lab
+            );
+        }
         if self.label_on() {
             push_act!("icons/sparkles.svg", "New labeling job", "Agent labeling", |t, w, cx| {
                 t.navigate(Route::LabelJobs, w, cx);

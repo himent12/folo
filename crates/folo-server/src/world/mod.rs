@@ -88,6 +88,11 @@ pub trait WorldStore: Send + Sync {
         Err(Error::not_implemented("RL Lab"))
     }
 
+    /// Starts an experiment with a client-generated recovery ID for a subsequent GET.
+    fn start_rl_with_id(&self, _config: WorldRlConfig, _id: &str) -> Result<WorldRlExperiment> {
+        Err(Error::not_implemented("RL Lab"))
+    }
+
     /// Retrieves the current learning curve and, after evaluation, the measured results.
     fn get_rl(&self, _id: &str) -> Result<WorldRlExperiment> {
         Err(Error::not_implemented("RL Lab"))
@@ -238,6 +243,10 @@ impl Worlds {
 impl WorldStore for Worlds {
     fn start_rl(&self, config: WorldRlConfig) -> Result<WorldRlExperiment> {
         self.lab.start(config)
+    }
+
+    fn start_rl_with_id(&self, config: WorldRlConfig, id: &str) -> Result<WorldRlExperiment> {
+        self.lab.start_with_id(config, Some(id))
     }
 
     fn get_rl(&self, id: &str) -> Result<WorldRlExperiment> {
