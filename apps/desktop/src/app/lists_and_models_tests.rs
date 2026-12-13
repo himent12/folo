@@ -4,13 +4,14 @@
 
 use std::sync::Arc;
 
-use folo_ui::px;
+use folo_ui::Entity;
 
-use super::test_helpers::{AppHarness, down_err, is_ready, mock, sec};
+use super::test_helpers::{AppHarness, down_err, err_code, err_load, mock, sec};
 use super::{DeleteTarget, DsTab, FoloApp, Route, RunFilter, ServerMode};
 use crate::api::mock::MockBackend;
-use crate::api::{ApiError, Arch, Backend, Head, RunStatus, Split, ThroughputSource};
+use crate::api::{Arch, Backend, ConnectCloud, Head, RunStatus, Split, ThroughputSource};
 use crate::arch::{ArchFamily, ModelArch};
+use crate::input::TextInput;
 use crate::screens::datasets::DatasetCliMode;
 use crate::screens::models::export_builder::{
     CliExportFormat, ModelCliMode, ModelCliState, PredictPrecision, QuantF32Policy, QuantMethod,
@@ -32,9 +33,9 @@ fn playground_on_best(h: &mut AppHarness) -> (String, String, String) {
         assert_eq!(t.play_pred.ready().map(|p| p.model_id.as_str()), Some(first.as_str()));
         let mut rest = t.model_list().to_vec();
         rest.retain(|m| m.run_id.as_deref() != Some(run.as_str()));
-        let mut store = Store::new(t.store.api.clone());
-        (store.runs, store.models) = (t.store.runs.clone(), Load::Ready(rest));
-        store.best_model(None).unwrap().id.clone()
+        let mut s = Store::new(t.store.api.clone());
+        (s.runs, s.models) = (t.store.runs.clone(), Load::Ready(rest));
+        s.best_model(None).unwrap().id.clone()
     });
     (first, run, next)
 }
@@ -44,11 +45,14 @@ fn play_state(t: &FoloApp, title: &str) -> (Option<String>, Option<String>, Opti
         t.play_shown_model().map(|m| m.id.clone()),
         t.play_pred.ready().map(|p| p.model_id.clone()),
         t.play_pred_pending || t.play_pred_dim,
-        t.toasts.iter().filter(|x| x.title == title).count(),
+        t.toast_count(title),
     )
 }
-fn next_cmp_model(t: &FoloApp) -> String {
-    t.model_list().iter().find(|m| !t.model_compare.ids.contains(&m.id)).unwrap().id.clone()
+fn assert_clear_btn(h: &mut AppHarness, prefix: &str, btn: &str, input: fn(&FoloApp) -> Entity<TextInput>) {
+    h.assert_keys(&[btn]);
+    assert!(h.keys_with(prefix).is_empty());
+    h.activate_enter(btn);
+    assert!(h.text_of(input).is_empty() && h.is_input_focused(input));
 }
 
 #[test]
@@ -60,18 +64,16 @@ fn stale_list_history_deleted_reconciliation_and_failed_list_retry() {
         t.ask_delete(DeleteTarget::Dataset(id.clone()), w, cx);
         t.delete_confirmed(cx);
     });
-    assert!(held.is_held() && h.step_held(1, |t, _, _| t.store.dataset_summary(&id).is_none()));
+    assert!(held.is_held() && h.step_read(1, |t| !t.has_ds(&id)));
     h.release(held);
     h.drive(|t, w, cx| {
-        assert!(t.store.dataset_summary(&id).is_none() && t.deleted.get(&id).is_some());
+        assert!(!t.has_ds(&id) && t.deleted.get(&id).is_some());
         t.navigate(Route::Dataset(id), w, cx);
         assert_eq!(t.route, Route::Datasets);
     });
 
     let (api, mut h) = AppHarness::open_mock();
-    let made = h.read(|t| {
-        t.model_list().iter().find(|m| m.run_id.as_deref() == Some("run_52e8")).unwrap().id.clone()
-    });
+    let made = h.read(|t| t.model_for_run("run_52e8").unwrap().id.clone());
     let held = h.hold_step(&api, "models", |t, _, cx| t.refresh_lists(cx));
     h.step_held(1, |t, w, cx| {
         t.ask_delete(DeleteTarget::Run("run_52e8".into()), w, cx);
@@ -79,25 +81,24 @@ fn stale_list_history_deleted_reconciliation_and_failed_list_retry() {
     });
     assert!(held.is_held());
     h.release(held);
-    h.check(|t| t.model_list().iter().all(|m| m.id != made) && t.store.run("run_52e8").is_none());
+    h.check(|t| !t.has_run("run_52e8") && !t.has_model(&made));
 
     let id = h.read(|t| t.ds_list()[1].id.clone());
     let held = h.hold_step(&api, "datasets", |t, _, cx| t.refresh_lists(cx));
     api.delete_dataset(&id, false).unwrap();
-    h.step_held(1, |t, _, cx| t.refresh_lists(cx));
-    assert!(held.is_held() && h.step_held(1, |t, _, _| t.store.dataset_summary(&id).is_none()));
+    h.step_cx(1, |t, cx| t.refresh_lists(cx));
+    assert!(held.is_held() && h.step_read(1, |t| !t.has_ds(&id)));
     h.release(held);
-    h.check(|t| t.store.dataset_summary(&id).is_none());
+    h.check(|t| !t.has_ds(&id));
 
     let (api, mut h) = AppHarness::open_mock();
     let held = h.hold_step(&api, "metrics run_52e8", |t, _, cx| t.ensure_run_data("run_52e8", cx));
     api.delete_run("run_52e8").unwrap();
-    h.step_held(1, |t, _, cx| t.refresh_lists(cx));
-    assert!(h.update(|t, _, _| t.store.run("run_52e8").is_none()));
+    h.step_cx(1, |t, cx| t.refresh_lists(cx));
+    assert!(h.upd(|t| !t.has_run("run_52e8")));
     h.release(held);
     h.check(|t| !t.store.run_data.contains_key("run_52e8"));
 
-    // Deleting Playground's model locally or elsewhere replaces it and drops stale answers.
     for mode in [0u8, 1, 2] {
         let (api, mut h) = AppHarness::open_mock();
         let (first, run, next) = playground_on_best(&mut h);
@@ -108,7 +109,7 @@ fn stale_list_history_deleted_reconciliation_and_failed_list_retry() {
         });
         let reload = (mode == 2).then(|| {
             let reload = api.hold("models");
-            let other = h.step_held(1, |t, _, _| {
+            let other = h.step_read(1, |t| {
                 t.run_list()
                     .iter()
                     .find(|r| r.id != run && r.status == RunStatus::Completed)
@@ -116,14 +117,14 @@ fn stale_list_history_deleted_reconciliation_and_failed_list_retry() {
                     .id
                     .clone()
             });
-            h.step_held(2, |t, _, cx| t.run_ended(&other, RunStatus::Completed, cx));
+            h.step_cx(2, |t, cx| t.run_ended(&other, RunStatus::Completed, cx));
             reload.wait_held();
             reload
         });
         let held_n = 1 + usize::from(reload.is_some());
         if mode == 1 {
             api.delete_run(&run).unwrap();
-            h.step_held(held_n, |t, _, cx| t.refresh_lists(cx));
+            h.step_cx(held_n, |t, cx| t.refresh_lists(cx));
         } else {
             h.step_held(held_n, |t, w, cx| {
                 t.ask_delete(DeleteTarget::Run(run.clone()), w, cx);
@@ -133,7 +134,7 @@ fn stale_list_history_deleted_reconciliation_and_failed_list_retry() {
         assert!(predict.is_held() && reload.as_ref().is_none_or(|r| r.is_held()));
         let want = (Some(next.clone()), Some(next.clone()), Some(next.clone()), false, 1);
         if mode != 0 {
-            assert_eq!(h.step_held(held_n, |t, _, _| play_state(t, &title)), want);
+            assert_eq!(h.step_read(held_n, |t| play_state(t, &title)), want);
         }
         if let Some(r) = reload {
             r.release();
@@ -144,54 +145,42 @@ fn stale_list_history_deleted_reconciliation_and_failed_list_retry() {
             h.refresh_lists();
         }
         h.read(|t| {
-            assert!(t.store.model(&first).is_none() && play_state(t, &title) == want);
+            assert!(!t.has_model(&first) && play_state(t, &title) == want);
             assert_eq!(t.play_pred_for.as_ref().map(|(_, m)| m), Some(&next));
             if mode == 1 {
-                let body =
-                    t.toasts.iter().find(|x| x.title == title.as_str()).and_then(|x| x.body.as_deref());
-                assert!(body.is_some_and(|b| b.starts_with("Playground now uses ")));
+                let b = t.toasts.iter().find(|x| x.title == title.as_str()).and_then(|x| x.body.as_deref());
+                assert!(b.is_some_and(|s| s.starts_with("Playground now uses ")));
             }
         });
     }
 
-    // Pages removed elsewhere return to lists and block stale New Run.
     let (api, mut h) = AppHarness::open_mock();
     let (id, name) = h.read(|t| (t.ds_list()[0].id.clone(), t.ds_list()[0].name.clone()));
     h.nav(Route::Dataset(id.clone()));
-    h.check(|t| is_ready(&t.store.dataset, &id));
+    h.check(|t| t.ds_ready(&id));
     api.delete_dataset(&id, false).unwrap();
-    h.drive_frame(|t, _, cx| t.refresh_lists(cx));
-    h.check(|t| {
-        t.route == Route::Datasets
-            && !t.store.dataset.contains_key(&id)
-            && t.has_toast(&format!("{name} was removed"))
-    });
+    h.act_frame(|t, cx| t.refresh_lists(cx));
+    h.check(|t| t.route == Route::Datasets && !t.store.dataset.contains_key(&id));
+    h.check(|t| t.has_toast(&format!("{name} was removed")));
     let runs_before = api.runs().unwrap().len();
     h.drive(|t, w, cx| {
         t.open_new_run(Some(&id), w, cx);
-        assert!(
-            t.nr_dataset_gone()
-                && t.nr_gone_name() == name
-                && t.nr_dataset().is_none()
-                && t.form_config(cx).is_none()
-        );
+        assert!(t.nr_dataset_gone() && t.nr_gone_name() == name && t.nr_dataset().is_none());
+        assert!(t.form_config(cx).is_none());
         t.submit_new_run(w, cx);
     });
     assert_eq!(api.runs().unwrap().len(), runs_before);
 
     let (model, mname) = h.read(|t| {
-        let m = t.model_list().iter().find(|m| m.run_id.as_deref() == Some("run_52e8")).unwrap();
+        let m = t.model_for_run("run_52e8").unwrap();
         (m.id.clone(), m.name.clone())
     });
     h.nav(Route::Model(model.clone()));
     api.delete_run("run_52e8").unwrap();
-    h.drive_frame(|t, _, cx| t.refresh_lists(cx));
+    h.act_frame(|t, cx| t.refresh_lists(cx));
     h.drive(|t, w, cx| {
-        assert!(
-            t.route == Route::Models
-                && !t.store.evals.contains_key(&model)
-                && t.has_toast(&format!("{mname} was deleted"))
-        );
+        assert!(t.route == Route::Models && !t.store.evals.contains_key(&model));
+        assert!(t.has_toast(&format!("{mname} was deleted")));
         t.navigate(Route::Run("run_52e8".into()), w, cx);
         assert_eq!(t.route, Route::Runs);
     });
@@ -199,18 +188,13 @@ fn stale_list_history_deleted_reconciliation_and_failed_list_retry() {
     let run = h.read(|t| t.run_list().iter().find(|r| !r.status.is_active()).unwrap().clone());
     h.nav(Route::Run(run.id.clone()));
     api.delete_run(&run.id).unwrap();
-    h.drive_frame(|t, _, cx| t.refresh_lists(cx));
-    h.check(|t| {
-        t.route == Route::Runs
-            && !t.store.run_data.contains_key(&run.id)
-            && t.has_toast(&format!("{} was deleted", run.name))
-    });
+    h.act_frame(|t, cx| t.refresh_lists(cx));
+    h.check(|t| t.route == Route::Runs && !t.store.run_data.contains_key(&run.id));
+    h.check(|t| t.has_toast(&format!("{} was deleted", run.name)));
 
-    // Failed list refresh retry, Overview error, and `/system` throttling.
-    let mut h = AppHarness::open();
     h.drive_frame(|t, w, cx| {
         t.navigate(Route::Overview, w, cx);
-        t.store.datasets = Load::Failed(ApiError::new("internal", "D:/data/datasets.json is malformed"));
+        t.store.datasets = err_load("internal", "D:/data/datasets.json is malformed");
     });
     h.assert_keys(&["ov-ds-retry"]);
     h.assert_no_keys(&["ov-empty-ds"]);
@@ -220,67 +204,57 @@ fn stale_list_history_deleted_reconciliation_and_failed_list_retry() {
         t.store.datasets = Load::Failed(down_err());
         t.refresh_lists(cx);
     });
-    h.step_held(1, |t, _, cx| t.refresh_lists(cx));
-    assert!(
-        held.is_held()
-            && h.step_held(1, |t, _, _| t
-                .store
-                .datasets
-                .error()
-                .is_some_and(|e| e.code == "server_unreachable"))
-    );
+    h.step_cx(1, |t, cx| t.refresh_lists(cx));
+    assert!(held.is_held() && h.step_read(1, |t| err_code(&t.store.datasets) == Some("server_unreachable")));
     h.release(held);
     h.check(|t| t.store.datasets.ready().is_some());
 
     let held = h.hold_step(&api, "datasets", |t, _, cx| {
-        t.store.datasets = Load::Failed(ApiError::new("internal", "datasets.json is malformed"));
+        t.store.datasets = err_load("internal", "datasets.json is malformed");
         t.refresh_lists(cx);
     });
-    h.step_held(1, |t, _, cx| {
+    h.step_cx(1, |t, cx| {
         t.store.api = Arc::new(MockBackend::new(4200, true).failing());
-        t.store.runs = Load::Failed(ApiError::new("internal", "runs.json is malformed"));
+        t.store.runs = err_load("internal", "runs.json is malformed");
         t.refresh_lists(cx);
-        assert!(t.store.runs.error().is_some_and(|e| e.code == "internal"));
+        assert_eq!(err_code(&t.store.runs), Some("internal"));
     });
     assert!(held.is_held());
-    h.step_held(1, |t, _, cx| {
-        assert_eq!(t.store.runs.error().map(|e| e.code.as_str()), Some("server_unreachable"));
+    h.step_cx(1, |t, cx| {
+        assert_eq!(err_code(&t.store.runs), Some("server_unreachable"));
         t.retry_all(cx);
         t.ensure_core(cx);
     });
     assert!(held.is_held());
     h.release(held);
-    h.check_eq(
-        |t| (t.store.datasets.error().map(|e| e.code.clone()), t.store.runs.error().map(|e| e.code.clone())),
-        (Some("server_unreachable".into()), Some("server_unreachable".into())),
-    );
+    h.check(|t| err_code(&t.store.datasets) == Some("server_unreachable"));
+    h.check(|t| err_code(&t.store.runs) == Some("server_unreachable"));
 
     for use_pump in [false, true] {
         let (api, mut h) = AppHarness::open_mock();
         if use_pump {
-            h.drive(|t, _, cx| t.start_pump(cx));
+            h.act(|t, cx| t.start_pump(cx));
         }
-        let asked = api.system_calls();
-        let held = api.hold("system");
+        let (asked, held) = (api.system_calls(), api.hold("system"));
         let tick = |h: &mut AppHarness| {
             if use_pump {
                 h.app.advance_clock_held(sec(2), 1);
             } else {
-                h.step_held(1, |t, _, cx| t.refresh_system(cx));
+                h.step_cx(1, |t, cx| t.refresh_system(cx));
             }
         };
         tick(&mut h);
         held.wait_held();
         for _ in 0..4 {
             tick(&mut h);
-            assert!(h.step_held(1, |t, _, _| t.store.system.ready().is_some()));
+            assert!(h.step_read(1, |t| t.store.system.ready().is_some()));
         }
         assert_eq!(api.system_calls(), asked + 1);
         h.release(held);
         if use_pump {
             h.advance(sec(2));
         } else {
-            h.drive(|t, _, cx| t.refresh_system(cx));
+            h.act(|t, cx| t.refresh_system(cx));
         }
         assert_eq!(api.system_calls(), asked + 2);
         h.check(|t| !t.system_out && t.store.system.ready().is_some());
@@ -289,7 +263,7 @@ fn stale_list_history_deleted_reconciliation_and_failed_list_retry() {
     let (api, mut h) = AppHarness::open_mock();
     let asked = api.system_calls();
     let held = h.hold_step(&api, "system", |t, _, cx| t.refresh_system(cx));
-    let util = h.step_held(1, |t, _, cx| {
+    let util = h.step_cx(1, |t, cx| {
         t.retry_all(cx);
         t.store.gpu_util.len()
     });
@@ -302,8 +276,7 @@ fn stale_list_history_deleted_reconciliation_and_failed_list_retry() {
 
 #[test]
 fn tables_keyboard_nav_live_filters_and_model_classes() {
-    let mut h = AppHarness::open();
-    h.resize(1280., 260.);
+    let mut h = AppHarness::open_at(1280., 260.);
     h.nav(Route::Runs);
     let run_ids: Vec<_> = h.read(|t| t.run_list().iter().map(|r| r.id.clone()).collect());
     assert!(run_ids.len() >= 2);
@@ -311,44 +284,35 @@ fn tables_keyboard_nav_live_filters_and_model_classes() {
     h.key_down("end");
     assert!(h.app.wants_frame(h.window.into()));
     h.frame();
-    assert!(h.is_focused(&format!("run-row-{}", run_ids.last().unwrap())));
-    h.check(|t| -t.page_scroll.offset().y > px(0.));
+    h.assert_focused(&format!("run-row-{}", run_ids.last().unwrap()));
+    h.check(|t| t.page_scroll_y() > 0.);
     h.key_down("home");
     h.frame();
-    assert!(h.is_focused(&format!("run-row-{}", run_ids[0])));
+    h.assert_focused(&format!("run-row-{}", run_ids[0]));
     h.resize(1280., 800.);
 
     h.assert_keys(&["runs-arch-filter"]);
     let total_runs = h.keys_with("run-row-").len();
-    assert!(total_runs >= 2);
-    let (r_id, r_arch, r_name) =
-        h.read(|t| (t.run_list()[0].id.clone(), t.run_list()[0].config.arch, t.run_list()[0].name.clone()));
+    let r0 = h.read(|t| t.run_list()[0].clone());
     h.clear_notify_settle(|t, cx| {
-        t.run_arch_filter = Some(r_arch);
-        t.set_text(&t.run_search, r_name, cx);
+        t.run_arch_filter = Some(r0.config.arch);
+        t.set_text(&t.run_search, &r0.name, cx);
     });
     let shown = h.keys_with("run-row-");
-    assert!(shown == [format!("run-row-{r_id}")] && shown.len() < total_runs);
+    assert!(total_runs >= 2 && shown == [format!("run-row-{}", r0.id)] && shown.len() < total_runs);
     h.assert_keys(&["runs-search-clear"]);
-
     h.drive(|t, w, cx| {
         t.navigate(Route::Overview, w, cx);
         t.navigate(Route::Runs, w, cx);
-        assert!(
-            t.run_filter == RunFilter::All
-                && t.run_arch_filter.is_none()
-                && t.text_of(&t.run_search, cx).is_empty()
-        );
+        assert!(t.run_filter == RunFilter::All && t.run_arch_filter.is_none());
+        assert!(t.text_of(&t.run_search, cx).is_empty());
     });
     h.clear_notify_settle(|t, cx| {
         (t.run_filter, t.run_arch_filter) = (RunFilter::Failed, Some(Arch::X));
         t.set_text(&t.run_search, "no-such-run-xyz", cx);
     });
-    h.assert_keys(&["runs-show-all"]);
-    assert!(h.keys_with("run-row-").is_empty());
-    h.activate_enter("runs-show-all");
+    assert_clear_btn(&mut h, "run-row-", "runs-show-all", |t| t.run_search.clone());
     h.check(|t| t.run_filter == RunFilter::All && t.run_arch_filter.is_none());
-    assert!(h.text_of(|t| t.run_search.clone()).is_empty() && h.is_input_focused(|t| t.run_search.clone()));
 
     h.nav(Route::Models);
     let model_ids: Vec<_> = h.read(|t| {
@@ -360,57 +324,46 @@ fn tables_keyboard_nav_live_filters_and_model_classes() {
     });
     assert!(model_ids.len() >= 2);
     h.focus(&format!("model-row-{}", model_ids[0]));
-    for (key, target) in [("end", model_ids.last().unwrap()), ("home", &model_ids[0])] {
-        h.key_down(key);
-        assert!(h.is_focused(&format!("model-row-{target}")));
+    for (k, id) in [("end", model_ids.last().unwrap()), ("home", &model_ids[0])] {
+        h.key_down(k);
+        h.assert_focused(&format!("model-row-{id}"));
     }
 
     h.assert_keys(&["models-arch-filter"]);
     let total_models = h.keys_with("model-row-").len();
-    assert!(total_models >= 2);
-    let (m_id, m_arch, m_name) =
-        h.read(|t| (t.model_list()[0].id.clone(), t.model_list()[0].arch, t.model_list()[0].name.clone()));
+    let m0 = h.read(|t| t.model_list()[0].clone());
     h.clear_notify_settle(|t, cx| {
-        t.models_arch_filter = Some(m_arch);
-        t.set_text(&t.model_search, m_name, cx);
+        t.models_arch_filter = Some(m0.arch);
+        t.set_text(&t.model_search, &m0.name, cx);
     });
     let shown = h.keys_with("model-row-");
-    assert!(shown == [format!("model-row-{m_id}")] && shown.len() < total_models);
-
+    assert!(total_models >= 2 && shown == [format!("model-row-{}", m0.id)] && shown.len() < total_models);
     h.read(|t| {
         let ds = t.store.run_dataset_name(&t.run_list()[0]);
         assert!(
             !filter_runs(t.run_list(), RunFilter::All, None, &ds, |r| t.store.run_dataset_name(r)).is_empty()
         );
-        assert_eq!(filter_models(&t.store, t.model_list(), None, &t.model_list()[0].id).len(), 1);
+        assert_eq!(filter_models(&t.store, t.model_list(), None, &m0.id).len(), 1);
     });
     h.clear_notify_settle(|t, cx| {
         t.models_arch_filter = Some(Arch::X);
         t.set_text(&t.model_search, "no-such-model-xyz", cx);
     });
-    h.assert_keys(&["models-filter-clear"]);
-    assert!(h.keys_with("model-row-").is_empty());
-    h.activate_enter("models-filter-clear");
+    assert_clear_btn(&mut h, "model-row-", "models-filter-clear", |t| t.model_search.clone());
     h.check(|t| t.models_arch_filter.is_none());
-    assert!(
-        h.text_of(|t| t.model_search.clone()).is_empty() && h.is_input_focused(|t| t.model_search.clone())
-    );
 
-    h.drive(|t, _, cx| {
+    h.act(|t, cx| {
         (t.run_arch_filter, t.models_arch_filter) = (Some(Arch::S), Some(Arch::M));
         t.set_text(&t.run_search, "abc", cx);
         t.set_text(&t.model_search, "xyz", cx);
         t.model_classes_expanded.insert("m_1".into());
         t.set_mock_backend(ServerMode::Mock, cx);
-        assert!(
-            t.run_arch_filter.is_none()
-                && t.models_arch_filter.is_none()
-                && t.model_classes_expanded.is_empty()
-        );
+        assert!(t.run_arch_filter.is_none() && t.models_arch_filter.is_none());
+        assert!(t.model_classes_expanded.is_empty());
         assert!(t.text_of(&t.run_search, cx).is_empty() && t.text_of(&t.model_search, cx).is_empty());
     });
+    h.ensure_core();
 
-    let mut h = AppHarness::open();
     let id = h.drive_settle(|t, w, cx| {
         let m = &mut t.model_list_mut()[0];
         m.classes = vec!["circle".into(), "square".into(), "triangle".into()];
@@ -423,7 +376,7 @@ fn tables_keyboard_nav_live_filters_and_model_classes() {
     h.assert_no_keys(&["model-classes-toggle"]);
     let expected: Vec<_> = (0..15).map(|i| format!("class_{i}")).collect();
     let expected_clip = expected.join(", ");
-    h.notify_settle(|t, _| t.model_list_mut()[0].classes = expected);
+    h.mutate_settle(|t| t.model_list_mut()[0].classes = expected);
     h.assert_keys(&["model-classes-toggle", "model-classes-copy"]);
     h.activate_enter("model-classes-toggle");
     h.check(|t| t.model_classes_expanded.contains(&id));
@@ -452,9 +405,9 @@ fn model_export_cli_builder_quantize_and_calibrated_thresholds_handoff() {
     for key in ["model-cli-dyn-batch", "model-cli-dyn-hw", "model-cli-decode", "model-cli-half"] {
         h.activate(key);
     }
-    h.check(|t| {
+    h.read(|t| {
         let c = &t.model_cli;
-        c.onnx_dynamic_batch && c.onnx_dynamic_hw && c.onnx_decode && c.onnx_half
+        assert!(c.onnx_dynamic_batch && c.onnx_dynamic_hw && c.onnx_decode && c.onnx_half);
     });
 
     let n = h.read(|t| t.toasts.len());
@@ -474,20 +427,22 @@ fn model_export_cli_builder_quantize_and_calibrated_thresholds_handoff() {
         assert!(toast.body.as_deref().is_some_and(|b| b.contains("-decoded-f16.onnx")));
     });
 
-    h.notify_frame(|t, _| {
-        (t.model_cli.mode, t.model_cli.predict_precision) = (ModelCliMode::Predict, PredictPrecision::F16)
+    h.mutate_frame(|t| {
+        (t.model_cli.mode, t.model_cli.predict_precision) = (ModelCliMode::Predict, PredictPrecision::F16);
     });
-    h.activate("model-cli-sahi");
-    h.check(|t| t.model_cli.predict_sahi && !t.model_cli.predict_tta);
-    h.activate("model-cli-tta");
-    h.check(|t| t.model_cli.predict_tta && !t.model_cli.predict_sahi);
-    h.activate("model-cli-track");
-    h.check(|t| t.model_cli.predict_track);
+    for (k, want) in [
+        ("model-cli-sahi", (true, false, false)),
+        ("model-cli-tta", (false, true, false)),
+        ("model-cli-track", (false, true, true)),
+    ] {
+        h.activate(k);
+        h.check_eq(|t| (t.model_cli.predict_sahi, t.model_cli.predict_tta, t.model_cli.predict_track), want);
+    }
     assert_copy(&mut h, &format!("folo predict --model {W} <images> --precision f16 --tta --track"));
 
-    h.notify_settle(|t, _| {
-        (t.model_cli.mode, t.model_cli.export_format, t.model_cli.onnx_decode) =
-            (ModelCliMode::Export, CliExportFormat::Onnx, true);
+    h.mutate_settle(|t| {
+        let c = &mut t.model_cli;
+        (c.mode, c.export_format, c.onnx_decode) = (ModelCliMode::Export, CliExportFormat::Onnx, true);
         t.store.features.retain(|f| f != folo_api::FEATURE_EXPORT_ONNX_SWITCHES);
     });
     h.drive_frame(|t, w, cx| {
@@ -499,31 +454,29 @@ fn model_export_cli_builder_quantize_and_calibrated_thresholds_handoff() {
     });
     h.activate("model-cli-copy");
     let clip = h.clipboard();
-    assert_eq!(h.last_toast().as_deref(), Some("Copied quantize command"));
+    h.assert_last_toast("Copied quantize command");
     assert!(clip.starts_with(&format!("folo quantize --model {W} --data ")));
     assert!(clip.ends_with("--method minmax --output D:/folo/runs/demo/weights/best-int8-minmax.folo"));
-    h.check_eq(|t| t.route.clone(), Route::Model(mid));
+    h.assert_route(Route::Model(mid));
 
-    h.notify_frame(|t, _| {
+    h.mutate_frame(|t| {
         let c = &mut t.model_cli;
         (c.mode, c.predict_precision) = (ModelCliMode::Predict, PredictPrecision::Int8);
         (c.predict_tta, c.predict_sahi, c.predict_track) = (false, false, false);
     });
-    assert!(h.is_mounted("model-cli-predict-quant-method"));
+    h.assert_mounted(&["model-cli-predict-quant-method"]);
     assert_copy(
         &mut h,
         "folo predict --model D:/folo/runs/demo/weights/best-int8-minmax.folo <images> --precision int8",
     );
 
-    // Sprint 18: calibrated thresholds CLI & Playground handoff.
     let mut h = AppHarness::open();
     let (mid, dsid) = h.read(|t| {
         let m = t.model_list().iter().find(|m| m.run_id.is_some()).unwrap();
-        let dsid = t.store.run(m.run_id.as_deref().unwrap()).unwrap().config.dataset_id.clone();
-        (m.id.clone(), dsid)
+        (m.id.clone(), t.run_of(m.run_id.as_deref().unwrap()).config.dataset_id.clone())
     });
     h.nav(Route::Model(mid.clone()));
-    h.notify_frame(|t, _| {
+    h.mutate_frame(|t| {
         assert!(t.store.supports_threshold_calibration());
         (t.model_cli.mode, t.model_cli.val_save_thresholds) = (ModelCliMode::Validate, true);
         let m = t.store.model(&mid).unwrap();
@@ -538,7 +491,7 @@ fn model_export_cli_builder_quantize_and_calibrated_thresholds_handoff() {
         "model-cli-save-thresholds",
     ]);
 
-    h.drive_settle(|t, _, cx| t.calibrate_model_thresholds(mid.clone(), dsid.clone(), Split::Val, cx));
+    h.act_settle(|t, cx| t.calibrate_model_thresholds(mid.clone(), dsid.clone(), Split::Val, cx));
     let expected = h.read(|t| {
         let cal = t.store.calibrations.get(&mid).and_then(|l| l.ready()).expect("calibrated");
         cal.validate().unwrap();
@@ -547,19 +500,16 @@ fn model_export_cli_builder_quantize_and_calibrated_thresholds_handoff() {
     });
     h.assert_keys(&["pr-copy-thresholds"]);
 
-    // Trying a model keeps the current confidence, even when calibration is available.
-    h.notify_frame(|t, _| t.play_conf = 0.53);
+    h.mutate_frame(|t| t.play_conf = 0.53);
     h.activate_settle("model-try");
-    h.read(|t| {
-        assert_eq!(t.route, Route::Playground);
-        assert_eq!(t.play_conf, 0.53);
-        assert!(t.play_thresholds.per_class.is_empty());
+    h.check(|t| {
+        t.route == Route::Playground && t.play_conf == 0.53 && t.play_thresholds.per_class.is_empty()
     });
     h.nav(Route::Model(mid.clone()));
     h.activate_settle("pr-open-playground");
     h.read(|t| {
         let want_conf = crate::screens::playground::round_conf(expected);
-        assert_eq!((t.route.clone(), t.play_model.as_deref()), (Route::Playground, Some(mid.as_str())));
+        assert!(t.route == Route::Playground && t.play_model_is(&mid));
         assert!((t.play_conf - want_conf).abs() < 1e-4 && !t.play_thresholds.per_class.is_empty());
     });
     h.drive(|t, w, cx| {
@@ -572,28 +522,27 @@ fn model_export_cli_builder_quantize_and_calibrated_thresholds_handoff() {
 }
 
 #[test]
-fn new_run_colab_swarm_is_an_explicit_choice_and_resets_on_target_change() {
+fn folo2_new_run_colab_swarm_list_filters_int8_cli_arch_caches_and_models_compare() {
     let api = Arc::new(MockBackend::with_cloud_runs(4180, true));
-    let colab = api
-        .connect_cloud(&crate::api::ConnectCloud {
-            provider: "colab".into(),
-            name: "Training".into(),
-            values: [("credentials_key".into(), "fixture".into())].into(),
-        })
-        .unwrap();
+    let req = ConnectCloud {
+        provider: "colab".into(),
+        name: "Training".into(),
+        values: [("credentials_key".into(), "fixture".into())].into(),
+    };
+    let colab = api.connect_cloud(&req).unwrap();
     let mut h = AppHarness::open_with(api.clone());
     h.open_new_run(Some("ds_8f2c"));
     h.settle();
-    h.drive_settle(|t, _, cx| {
+    h.act_settle(|t, cx| {
         t.cloud.providers = api.cloud_providers().into();
         t.cloud.connections = api.cloud_connections().into();
-        t.new_run.as_mut().unwrap().run_on = Some(colab.id.clone());
+        t.nr_mut().run_on = Some(colab.id.clone());
         t.sync_compute(cx);
     });
     h.assert_keys(&["nr-run-on", "nr-gpu", "nr-swarm"]);
-    h.check(|t| t.colab_swarm_size() == 1);
+    h.check_eq(|t| t.colab_swarm_size(), 1);
     h.click_option("nr-swarm", 1);
-    h.drive(|t, _, cx| {
+    h.act(|t, cx| {
         let c = t.form_config(cx).unwrap().compute.unwrap();
         assert_eq!((c.connection_id.as_str(), c.swarm_size), (colab.id.as_str(), 2));
         t.store.features.retain(|s| s != folo_api::FEATURE_COLAB_SWARM);
@@ -601,43 +550,34 @@ fn new_run_colab_swarm_is_an_explicit_choice_and_resets_on_target_change() {
         t.store.features.push(folo_api::FEATURE_COLAB_SWARM.into());
     });
     h.click_option("nr-run-on", 0);
-    h.check(|t| t.new_run.as_ref().is_some_and(|f| f.run_on.is_none() && f.swarm_size == 1));
-}
+    h.check(|t| t.nr().run_on.is_none() && t.nr().swarm_size == 1);
 
-#[test]
-fn folo2_new_run_list_filters_int8_cli_arch_caches_and_models_compare() {
     let mut h = AppHarness::open();
     h.check(|t| t.store.supports_folo2());
     h.open_new_run(Some("ds_8f2c"));
     h.settle();
     h.assert_keys(&["nr-arch-fam"]);
-    h.drive(|t, _, cx| {
+    h.act(|t, cx| {
         t.nr_set_arch_family(ArchFamily::Folo2, cx);
         t.nr_set_arch(2, cx);
-        let f = t.new_run.as_ref().unwrap();
-        assert!(
-            f.model_arch() == ModelArch::v2(Arch::M) && f.name.read(cx).text().starts_with("shapes-folo2-m-")
-        );
-        assert!(t.nr_folo2_blocked().is_none());
-        t.new_run.as_mut().unwrap().run_on = Some("conn_runpod".into());
+        assert_eq!(t.nr().model_arch(), ModelArch::v2(Arch::M));
+        assert!(t.nr().name.read(cx).text().starts_with("shapes-folo2-m-") && t.nr_folo2_blocked().is_none());
+        t.nr_mut().run_on = Some("conn_runpod".into());
         assert!(t.nr_folo2_blocked().is_some_and(|m| m.contains("local-only")));
-        t.new_run.as_mut().unwrap().run_on = None;
+        t.nr_mut().run_on = None;
     });
-    h.drive_frame(|t, w, cx| t.submit_new_run(w, cx));
+    h.submit_new_run();
     h.drive(|t, w, cx| {
         assert!(t.new_run.is_none() && t.new_run_last.map(|x| (x.0, x.1)) == Some((ArchFamily::Folo2, 2)));
         let created = t.run_list()[0].clone();
         let arch = t.store.run_arch(&created);
-        assert!(
-            arch == ModelArch::v2(Arch::M)
-                && t.store.api.run_cli(&created.id).unwrap().cli.contains("folo2-m")
-        );
+        assert_eq!(arch, ModelArch::v2(Arch::M));
+        assert!(t.store.api.run_cli(&created.id).unwrap().cli.contains("folo2-m"));
         t.open_new_run_from_arch(&created.config, arch, None, w, cx);
-        assert_eq!(t.new_run.as_ref().unwrap().model_arch(), ModelArch::v2(Arch::M));
+        assert_eq!(t.nr().model_arch(), ModelArch::v2(Arch::M));
     });
 
-    let mut h = AppHarness::open();
-    h.nav(Route::Runs);
+    let mut h = AppHarness::on(Route::Runs);
     h.assert_keys(&["runs-family-filter"]);
     h.clear_notify_settle(|t, _| t.run_family_filter = Some(ArchFamily::Folo2));
     assert_eq!(h.keys_with("run-row-"), vec!["run-row-run_d204"]);
@@ -652,14 +592,14 @@ fn folo2_new_run_list_filters_int8_cli_arch_caches_and_models_compare() {
     h.clear_notify_settle(|t, _| t.models_family_filter = Some(ArchFamily::Folo2));
     assert_eq!(h.keys_with("model-row-"), vec!["model-row-m_7c12"]);
 
-    h.drive(|t, _, cx| {
+    h.act(|t, cx| {
         (t.run_family_filter, t.models_family_filter) = (Some(ArchFamily::Folo2), Some(ArchFamily::Folo2));
         t.model_compare.ids = vec!["m_7c12".into(), "m_44c0".into()];
         t.set_mock_backend(ServerMode::Mock, cx);
     });
-    h.check(|t| {
-        t.run_family_filter.is_none() && t.models_family_filter.is_none() && t.model_compare.ids.is_empty()
-    });
+    h.check(|t| t.run_family_filter.is_none() && t.models_family_filter.is_none());
+    h.check(|t| t.model_compare.ids.is_empty());
+    h.ensure_core();
 
     let api = mock();
     let mut m = api.models().unwrap().into_iter().find(|m| m.id == "m_7c12").unwrap();
@@ -680,26 +620,22 @@ fn folo2_new_run_list_filters_int8_cli_arch_caches_and_models_compare() {
             quant_f32_policy: policy,
             ..Default::default()
         };
-        let built = build_model_cli_with_arch(&m, ModelArch::v2(Arch::N), Some("/data/shapes"), &st);
-        let cmd_ok =
-            if prefix { built.command.starts_with(cmd_has) } else { built.command.contains(cmd_has) };
-        assert!(cmd_ok && built.hint.as_deref().is_some_and(|s| s.contains(hint_has)));
+        let b = build_model_cli_with_arch(&m, ModelArch::v2(Arch::N), Some("/data/shapes"), &st);
+        let ok = if prefix { b.command.starts_with(cmd_has) } else { b.command.contains(cmd_has) };
+        assert!(ok && b.hint.as_deref().is_some_and(|s| s.contains(hint_has)));
     }
     let logs = api.logs("run_d204").unwrap();
     assert!(logs.lines.iter().any(|l| l.message.contains("folo train folo2-n")));
     assert!(logs.lines.iter().any(|l| l.message.contains("model: folo2-n · 2.58 M params")));
     let mut cfg = api.runs().unwrap()[0].config.clone();
     (cfg.arch, cfg.batch, cfg.imgsz, cfg.amp, cfg.compute) = (Arch::S, 16, 640, false, None);
-    assert_eq!(
-        api.estimate_run_with_arch(&cfg, Some("folo2-s")).unwrap().basis.source,
-        ThroughputSource::Reference
-    );
+    let est = api.estimate_run_with_arch(&cfg, Some("folo2-s")).unwrap();
+    assert_eq!(est.basis.source, ThroughputSource::Reference);
     (cfg.name, cfg.arch, cfg.weights, cfg.compute) =
         ("ft-from-v2-weights".into(), Arch::N, Some("m_7c12".into()), None);
     let created = api.create_run(cfg).unwrap();
     assert!(api.known_archs().0.iter().any(|(id, a)| id == &created.id && a == "folo2-n"));
 
-    let mut h = AppHarness::open();
     h.drive(|t, w, cx| {
         let mut fake = t.run_list()[0].clone();
         (fake.id, fake.model_id, fake.config.arch, fake.config.weights) =
@@ -707,7 +643,7 @@ fn folo2_new_run_list_filters_int8_cli_arch_caches_and_models_compare() {
         assert_eq!(t.store.run_arch(&fake), ModelArch::v2(Arch::N));
 
         t.open_new_run(Some("ds_8f2c"), w, cx);
-        let f = t.new_run.as_mut().unwrap();
+        let f = t.nr_mut();
         (f.arch_family, f.arch, f.weights) = (ArchFamily::Folo, 0, Some("m_late_v2".into()));
         t.store.probing_model_archs.insert("m_late_v2".into());
         assert!(t.nr_arch_probe_pending() && t.nr_folo2_blocked().is_none());
@@ -716,99 +652,90 @@ fn folo2_new_run_list_filters_int8_cli_arch_caches_and_models_compare() {
         t.store.probed_model_archs.insert("m_late_v2".into());
         t.store.note_model_arch("m_late_v2", ModelArch::v2(Arch::L));
         t.sync_new_run_arch_after_probe(cx);
-        assert!(
-            !t.nr_arch_probe_pending() && t.new_run.as_ref().unwrap().model_arch() == ModelArch::v2(Arch::L)
-        );
+        assert!(!t.nr_arch_probe_pending() && t.nr().model_arch() == ModelArch::v2(Arch::L));
 
-        let run_v2 = t.store.run("run_d204").unwrap().id.clone();
-        let f = t.new_run.as_mut().unwrap();
+        let run_v2 = t.run_of("run_d204").id.clone();
+        let f = t.nr_mut();
         (f.arch_family, f.arch, f.weights, f.source_run_id, f.arch_touched) =
             (ArchFamily::Folo, 0, Some("runs/prev/weights/best.folo".into()), Some(run_v2), false);
         t.close_new_run(w, cx);
         t.open_new_run(None, w, cx);
-        assert_eq!(t.new_run.as_ref().unwrap().model_arch(), ModelArch::v2(Arch::N));
+        assert_eq!(t.nr().model_arch(), ModelArch::v2(Arch::N));
         t.close_new_run(w, cx);
 
         (t.hold_loading, t.server_mode) = (true, ServerMode::Local);
         t.probe_model_arch("m_hold_test", cx);
         t.probe_run_arch("run_d204", cx);
-        assert!(
-            !t.store.probing_model_archs.contains("m_hold_test")
-                && !t.store.probing_run_archs.contains("run_d204")
-        );
+        assert!(!t.store.probing_model_archs.contains("m_hold_test"));
+        assert!(!t.store.probing_run_archs.contains("run_d204"));
         (t.hold_loading, t.server_mode) = (false, ServerMode::Mock);
 
-        let gen_before = t.store.arch_probe_gen;
+        let gen0 = t.store.arch_probe_gen;
         t.store.probed_model_archs.insert("stale_m".into());
         t.store.probed_run_archs.insert("stale_r".into());
         t.store.run_archs.insert("stale_r".into(), ModelArch::v2(Arch::X));
         t.new_run_last = Some((ArchFamily::Folo2, 3, 2, 100.0));
         t.set_mock_backend(ServerMode::Mock, cx);
-        assert!(t.store.arch_probe_gen != gen_before && t.new_run_last.is_none());
+        assert!(t.store.arch_probe_gen != gen0 && t.new_run_last.is_none());
         assert!(
-            !t.store.probed_model_archs.contains("stale_m")
-                && !t.store.probed_run_archs.contains("stale_r")
-                && !t.store.run_archs.contains_key("stale_r")
+            !t.store.probed_model_archs.contains("stale_m") && !t.store.probed_run_archs.contains("stale_r")
         );
+        assert!(!t.store.run_archs.contains_key("stale_r"));
         t.open_model_compare(Some("m_7c12".into()), w, cx);
         assert_eq!(t.model_compare.ids, vec!["m_7c12"]);
     });
 
     let mut h = AppHarness::open();
     h.drive_frame(|t, w, cx| {
-        let mut r = t.store.run("run_d204").unwrap().clone();
+        let mut r = t.run_of("run_d204").clone();
         (r.config.epochs, r.config.augment.close_mosaic, r.config.head) = (1, 10, Head::O2o);
         t.open_new_run_from_run(&r, &r.config, None, w, cx);
-        let f = t.new_run.as_ref().unwrap();
-        assert!(
-            !f.close_invalid
-                && f.close_mosaic.round() as u32 == 0
-                && f.model_arch() == ModelArch::v2(Arch::N)
-                && f.e2e
-        );
+        let f = t.nr();
+        assert!(!f.close_invalid && f.close_mosaic.round() as u32 == 0 && f.e2e);
+        assert_eq!(f.model_arch(), ModelArch::v2(Arch::N));
     });
     h.app.run_until_idle();
     h.drive_frame(|t, w, cx| {
-        assert!(!t.new_run.as_ref().unwrap().close_invalid);
+        assert!(!t.nr().close_invalid);
         t.submit_new_run(w, cx);
     });
     h.read(|t| {
-        assert!(t.new_run.is_none());
-        let created = &t.run_list()[0];
-        let logs = t.store.api.logs(&created.id).unwrap();
-        assert!(t.store.run_arch(created) == ModelArch::v2(Arch::N));
+        let c = &t.run_list()[0];
+        let logs = t.store.api.logs(&c.id).unwrap();
+        assert!(t.new_run.is_none() && t.store.run_arch(c) == ModelArch::v2(Arch::N));
         assert!(logs.lines.iter().any(|l| l.message.contains("folo train folo2-n")));
         assert!(logs.lines.iter().any(|l| l.message.contains("model: folo2-n · 2.58 M params")));
     });
 
-    let mut h = AppHarness::open();
+    let next_cmp = |t: &FoloApp| {
+        t.model_list().iter().find(|m| !t.model_compare.ids.contains(&m.id)).unwrap().id.clone()
+    };
     h.drive_settle(|t, w, cx| t.open_model_compare(Some("m_7c12".into()), w, cx));
-    h.drive_settle(|t, _, cx| {
-        let next = next_cmp_model(t);
+    h.act_settle(|t, cx| {
+        let next = next_cmp(t);
         t.model_compare_add(next, cx);
     });
-    let requested = h.drive_frame(|t, w, cx| {
-        let fourth = next_cmp_model(t);
+    let req_id = h.drive_frame(|t, w, cx| {
+        let fourth = next_cmp(t);
         assert_eq!(t.model_compare.ids.len(), 3);
         t.model_compare_add(fourth.clone(), cx);
         assert!(t.model_compare.ids.len() == 4 && t.model_compare.ids[3] == fourth);
         w.focus(&t.fh(format!("model-cmp-open-{fourth}"), cx));
         fourth
     });
-    h.check(|t| t.model_compare.ids.len() == 4 && t.model_compare.ids[3] == requested);
-    let key = format!("model-cmp-open-{requested}");
-    assert!(h.is_mounted(&key) && h.is_focused(&key) && !h.is_mounted("model-cmp-add"));
+    let key = format!("model-cmp-open-{req_id}");
+    h.check(|t| t.model_compare.ids.len() == 4 && t.model_compare.ids[3] == req_id);
+    h.assert_mounted(&[&key]);
+    h.assert_focused(&key);
+    h.assert_unmounted(&["model-cmp-add"]);
     h.drive_settle(|t, w, cx| {
-        let gen_before = t.store.arch_probe_gen;
+        let gen0 = t.store.arch_probe_gen;
         t.store.probed_model_archs.insert("stale_after_outage".into());
         t.reconnected(cx);
-        assert!(
-            t.store.arch_probe_gen != gen_before
-                && !t.store.probed_model_archs.contains("stale_after_outage")
-        );
+        assert!(t.store.arch_probe_gen != gen0 && !t.store.probed_model_archs.contains("stale_after_outage"));
         t.navigate(Route::Dataset("ds_3b91".into()), w, cx);
         (t.ds_tab, t.ds_cli.mode) = (DsTab::Statistics, DatasetCliMode::ExportCoco);
         cx.notify();
     });
-    h.check(|t| f32::from(t.page_scroll.max_offset().height) > 0.0);
+    h.check(|t| t.page_max_y() > 0.0);
 }

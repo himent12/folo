@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::channel;
 
 use super::test_helpers::{AppHarness, mock};
-use super::{FoloApp, Route, Section};
+use super::{Route, Section};
 use crate::api::mock::MockBackend;
 use crate::api::{
     Backend, FEATURE_AGENT_LABELING, ImportLabelImages, LabelEvent, LabelImageStatus, LabelJobStatus,
@@ -21,16 +21,6 @@ use crate::store::Load;
 use crate::theme::Mode;
 
 const JOB: &str = "lb_4f10";
-
-fn assert_esc_restores(
-    h: &mut AppHarness,
-    want: &str,
-    open: impl FnOnce(&mut FoloApp, &mut folo_ui::Window, &mut folo_ui::Context<FoloApp>),
-) {
-    h.drive_frame(open);
-    h.press("escape");
-    assert!(h.is_focused(want), "expected focus on {want:?}");
-}
 
 #[test]
 fn validation_routing_palette_job_crud_and_unsupported_backends() {
@@ -53,37 +43,30 @@ fn validation_routing_palette_job_crud_and_unsupported_backends() {
 
     let mut h = AppHarness::open_keys(1280., 800., Mode::Dark);
     h.press_settle("ctrl-7");
-    h.check_eq(|t| t.route.clone(), Route::LabelJobs);
+    h.assert_route(Route::LabelJobs);
     h.open_palette();
-    let shown = h.read(|t| t.palette.as_ref().unwrap().shown.clone());
-    assert!(
-        [("Go to", "Labeling"), ("Actions", "New labeling job"), ("Labeling", "line-rejects")]
-            .iter()
-            .all(|w| shown.iter().any(|(g, s)| *g == w.0 && s == w.1))
-    );
+    let shown = h.read(|t| t.pal().shown.clone());
+    for w in [("Go to", "Labeling"), ("Actions", "New labeling job"), ("Labeling", "line-rejects")] {
+        assert!(shown.iter().any(|(g, s)| *g == w.0 && s == w.1));
+    }
     h.close_palette();
     h.nav(job_route);
     h.check_eq(|t| t.parent_route(), Some(Route::LabelJobs));
     h.press("escape");
-    h.check_eq(|t| t.route.clone(), Route::LabelJobs);
+    h.assert_route(Route::LabelJobs);
 
     let jobs = h.read(|t| t.label.jobs.ready().unwrap().clone());
     assert!(!jobs.is_empty());
-    assert_eq!(
-        (
-            filter_label_jobs(&jobs, LabelJobFilter::All, "reject").len(),
-            filter_label_jobs(&jobs, LabelJobFilter::All, "circle").len(),
-            filter_label_jobs(&jobs, LabelJobFilter::Active, "").len(),
-        ),
-        (1, 1, 0)
-    );
+    assert_eq!(filter_label_jobs(&jobs, LabelJobFilter::All, "reject").len(), 1);
+    assert_eq!(filter_label_jobs(&jobs, LabelJobFilter::All, "circle").len(), 1);
+    assert_eq!(filter_label_jobs(&jobs, LabelJobFilter::Active, "").len(), 0);
 
     h.drive_settle(|t, w, cx| {
         t.open_new_label_job(w, cx);
         t.submit_new_label_job(cx);
     });
     h.check(|t| t.label.new_job.as_ref().and_then(|f| f.error.as_ref()).is_some());
-    h.drive_settle(|t, _, cx| {
+    h.act_settle(|t, cx| {
         let f = t.label.new_job.as_ref().unwrap();
         for (ti, v) in [
             (&f.name, "pcb-defects"),
@@ -107,7 +90,7 @@ fn validation_routing_palette_job_crud_and_unsupported_backends() {
         t.submit_add_label_folder(cx);
     });
     h.check(|t| t.label_imgs(&new_id).len() > imgs_before);
-    h.drive_settle(|t, _, cx| t.delete_label_job(&new_id, cx));
+    h.act_settle(|t, cx| t.delete_label_job(&new_id, cx));
     h.check(|t| t.route == Route::LabelJobs && t.label.removed.contains(&new_id));
 
     let mut unsup = AppHarness::open_api_keys(
@@ -133,30 +116,25 @@ fn review_workspace_keyboard_mutations_conflicts_agent_and_export() {
     let mut h = AppHarness::open_api_keys(api.clone(), 1280., 800., Mode::Light);
     h.nav(Route::LabelJob(JOB.into()));
 
-    h.notify_settle(|t, _| {
+    h.mutate_settle(|t| {
         t.label.img_filter = LabelImageFilter::ToReview;
         t.reconcile_selected_label_image(JOB);
     });
     let (id0, id1) = h.read(|t| {
         let s = t.current_filtered_label_images(JOB);
-        assert!(s.len() >= 2 && t.label.selected_image.as_deref() == Some(s[0].id.as_str()));
+        assert!(s.len() >= 2 && t.label_sel() == Some(s[0].id.as_str()));
         (s[0].id.clone(), s[1].id.clone())
     });
 
-    h.press("right");
-    h.check_eq(|t| t.label.selected_image.clone(), Some(id1));
-    h.press("left");
-    h.check_eq(|t| t.label.selected_image.clone(), Some(id0));
-    h.press("b");
-    h.check(|t| !t.label.show_boxes);
-    h.press_all(&["b", "l"]);
-    h.check(|t| !t.label.show_labels);
+    h.check_press(&[("right", Some(id1)), ("left", Some(id0))], |t| t.label.selected_image.clone());
+    let toggles = [("b", (false, true)), ("b", (true, true)), ("l", (true, false))];
+    h.check_press(&toggles, |t| (t.label.show_boxes, t.label.show_labels));
     h.press("+");
     h.check(|t| t.label.zoom > 1.0);
     h.press("0");
     h.check_eq(|t| t.label.zoom, 1.0);
 
-    let (target_img, orig_boxes) = h.drive_settle(|t, _, cx| {
+    let (target_img, orig_boxes) = h.act_settle(|t, cx| {
         let im = t
             .label_imgs(JOB)
             .iter()
@@ -176,8 +154,8 @@ fn review_workspace_keyboard_mutations_conflicts_agent_and_export() {
     h.press_settle("ctrl-s");
     h.read(|t| {
         let im = t.label_img(JOB, &target_img);
-        assert!(!t.label.editor.is_dirty_for(JOB, &target_img) && im.boxes[0].class == next_cls);
-        assert_eq!(im.source, Some(LabelSource::Manual));
+        assert!(!t.label.editor.is_dirty_for(JOB, &target_img));
+        assert_eq!((im.boxes[0].class, im.source), (next_cls, Some(LabelSource::Manual)));
     });
 
     h.press_settle("delete");
@@ -187,7 +165,7 @@ fn review_workspace_keyboard_mutations_conflicts_agent_and_export() {
     h.press_settle("ctrl-s");
     h.check_eq(|t| t.label_img(JOB, &target_img).boxes.len(), orig_boxes.len() - 1);
 
-    let unrev = h.drive_settle(|t, _, cx| {
+    let unrev = h.act_settle(|t, cx| {
         let id = t
             .label_imgs(JOB)
             .iter()
@@ -207,23 +185,20 @@ fn review_workspace_keyboard_mutations_conflicts_agent_and_export() {
         UpdateLabelImage { boxes: Some(Vec::new()), reviewed: Some(true), expect: Some("stale".into()) };
     let err = api.update_label_image(JOB, &target_img, &upd).unwrap_err();
     assert_eq!((err.code.as_str(), err.status), ("label_boxes_changed", Some(409)));
-    h.check(|t| {
-        filter_label_images(t.label_imgs(JOB), LabelImageFilter::All, Some(0))
-            .iter()
-            .all(|im| im.boxes.iter().any(|b| b.class == 0))
+    h.read(|t| {
+        let f = filter_label_images(t.label_imgs(JOB), LabelImageFilter::All, Some(0));
+        assert!(f.iter().all(|im| im.boxes.iter().any(|b| b.class == 0)));
     });
 
     h.check(|t| {
         let j = t.label_job_by_id(JOB).unwrap();
         j.counts.pending + j.counts.failed > 0
     });
-    h.drive_settle(|t, _, cx| t.start_label_run(JOB, LabelScope::Unlabeled, cx));
+    h.act_settle(|t, cx| t.start_label_run(JOB, LabelScope::Unlabeled, cx));
     h.read(|t| {
         let j = t.label_job_by_id(JOB).unwrap();
-        assert_eq!(
-            (j.counts.pending, j.counts.failed, j.counts.labeled, j.run.as_ref().and_then(|r| r.outcome)),
-            (0, 0, j.counts.images, Some(LabelOutcome::Completed))
-        );
+        assert_eq!((j.counts.pending, j.counts.failed, j.counts.labeled), (0, 0, j.counts.images));
+        assert_eq!(j.run.as_ref().and_then(|r| r.outcome), Some(LabelOutcome::Completed));
     });
 
     let ds_before = h.read(|t| t.store.datasets.ready().map_or(0, Vec::len));
@@ -233,10 +208,8 @@ fn review_workspace_keyboard_mutations_conflicts_agent_and_export() {
         t.set_text(&t.label.export_ds.as_ref().unwrap().name, "line-rejects-v1", cx);
         t.submit_export_label_dataset(cx);
     });
-    h.check(|t| {
-        t.store.datasets.ready().map_or(0, Vec::len) == ds_before + 1
-            && t.label_job_by_id(JOB).and_then(|j| j.dataset_id.as_ref()).is_some()
-    });
+    h.check(|t| t.store.datasets.ready().map_or(0, Vec::len) == ds_before + 1);
+    h.check(|t| t.label_job_by_id(JOB).and_then(|j| j.dataset_id.as_ref()).is_some());
 }
 
 #[test]
@@ -262,7 +235,7 @@ fn labeling_regressions_focus_restoration_locked_guard_sse_cleanup_and_viewports
 
     let mut h = AppHarness::open_api_keys(api, 1280., 800., Mode::Dark);
     h.nav(Route::LabelJob(JOB.into()));
-    let (tid, orig_len) = h.drive_settle(|t, _, cx| {
+    let (tid, orig_len) = h.act_settle(|t, cx| {
         let im = t.label_imgs(JOB).iter().find(|i| !i.boxes.is_empty()).unwrap().clone();
         t.select_label_image(im.id.clone(), cx);
         t.label.selected_box =
@@ -270,11 +243,8 @@ fn labeling_regressions_focus_restoration_locked_guard_sse_cleanup_and_viewports
         t.delete_selected_label_box(JOB, &im.id, cx);
         (im.id, im.boxes.len())
     });
-    h.check(|t| {
-        t.label_img(JOB, &tid).boxes.len() == orig_len
-            && t.label.selected_box.is_none()
-            && t.label.review_error.as_ref().map(|e| e.code.as_str()) == Some("label_boxes_changed")
-    });
+    h.check(|t| t.label_img(JOB, &tid).boxes.len() == orig_len && t.label.selected_box.is_none());
+    h.check(|t| t.label_err() == Some("label_boxes_changed"));
 
     h.drive_frame(|t, w, cx| {
         t.open_add_label_folder(JOB, w, cx);
@@ -292,40 +262,46 @@ fn labeling_regressions_focus_restoration_locked_guard_sse_cleanup_and_viewports
     merge_log_lines(&mut snap, vec![line("b"), line("c"), line("d")]);
     merge_log_lines(&mut snap, vec![line("b"), line("c")]);
     assert_eq!(snap.iter().map(|l| l.message.as_str()).collect::<Vec<_>>(), ["a", "b", "c", "d"]);
-    h.drive(|t, _, _| {
+    h.act(|t, _| {
         let g0 = t.label.epoch;
         t.clear_label();
         assert_eq!(t.label.epoch, g0 + 1);
     });
 
-    // Focus restoration across LabelJobs & LabelJob forms, delete confirms, empty CTAs, and unmounted opener fallback.
-    let mut h = AppHarness::open_keys(1280., 800., Mode::Dark);
-    h.nav(Route::LabelJobs);
+    let esc =
+        |h: &mut AppHarness,
+         want: &str,
+         open: fn(&mut super::FoloApp, &mut folo_ui::Window, &mut folo_ui::Context<super::FoloApp>)| {
+            h.drive_frame(open);
+            h.press("escape");
+            h.assert_focused(want);
+        };
+    let mut h = AppHarness::keys_on(1280., 800., Mode::Dark, Route::LabelJobs);
     h.drive_frame(|t, w, cx| {
         t.open_new_label_job(w, cx);
         t.close_new_label_job(w, cx);
     });
-    assert!(h.is_focused("label-new"));
-    assert_esc_restores(&mut h, "label-new", |t, w, cx| t.open_new_label_job(w, cx));
+    h.assert_focused("label-new");
+    esc(&mut h, "label-new", |t, w, cx| t.open_new_label_job(w, cx));
 
     h.nav(Route::LabelJob(JOB.into()));
     h.drive_frame(|t, w, cx| {
         t.open_add_label_folder(JOB, w, cx);
         t.close_add_label_folder(w, cx);
     });
-    assert!(h.is_focused("label-add-folder"));
-    assert_esc_restores(&mut h, "label-add-folder", |t, w, cx| t.open_add_label_folder(JOB, w, cx));
+    h.assert_focused("label-add-folder");
+    esc(&mut h, "label-add-folder", |t, w, cx| t.open_add_label_folder(JOB, w, cx));
     h.drive_frame(|t, w, cx| {
         let j = t.label_job_by_id(JOB).unwrap().clone();
         t.open_export_label_dataset(&j, w, cx);
         t.close_export_label_dataset(w, cx);
     });
-    assert!(h.is_focused("label-export-open"));
-    assert_esc_restores(&mut h, "label-del-job", |t, _, cx| {
+    h.assert_focused("label-export-open");
+    esc(&mut h, "label-del-job", |t, _, cx| {
         t.label.confirm_delete_job = Some(JOB.into());
         cx.notify();
     });
-    assert_esc_restores(&mut h, "label-rm-img", |t, _, cx| {
+    esc(&mut h, "label-rm-img", |t, _, cx| {
         t.label.confirm_delete_image = Some((JOB.into(), t.label.selected_image.clone().unwrap()));
         cx.notify();
     });
@@ -335,7 +311,7 @@ fn labeling_regressions_focus_restoration_locked_guard_sse_cleanup_and_viewports
         (t.label.list_stale, t.label.jobs) = (false, Load::Ready(Vec::new()));
         cx.notify();
     });
-    assert_esc_restores(&mut h, "label-empty-new", |t, w, cx| {
+    esc(&mut h, "label-empty-new", |t, w, cx| {
         t.focus_key("label-empty-new", w, cx);
         t.open_new_label_job(w, cx);
     });
@@ -346,7 +322,7 @@ fn labeling_regressions_focus_restoration_locked_guard_sse_cleanup_and_viewports
         t.label.images.insert(JOB.into(), Load::Ready(Vec::new()));
         cx.notify();
     });
-    assert_esc_restores(&mut h, "label-imgs-empty-add", |t, w, cx| {
+    esc(&mut h, "label-imgs-empty-add", |t, w, cx| {
         t.focus_key("label-imgs-empty-add", w, cx);
         t.open_add_label_folder(JOB, w, cx);
     });
@@ -355,17 +331,14 @@ fn labeling_regressions_focus_restoration_locked_guard_sse_cleanup_and_viewports
         t.focus_key("label-export-open", w, cx);
         let j = t.label_job_by_id(JOB).unwrap().clone();
         t.open_export_label_dataset(&j, w, cx);
-        t.label.jobs.ready_mut().unwrap().iter_mut().find(|x| x.id == JOB).unwrap().status =
-            LabelJobStatus::Running;
+        t.label_job_mut(JOB).status = LabelJobStatus::Running;
         cx.notify();
     });
     h.press("escape");
     assert!(h.drive(|t, w, _| t.root_focus.is_focused(w)));
 
-    // Locked Labeling image blocks Delete and 1-9; leaving LabelJob drops SSE; viewports render cleanly.
-    let (locked_id, locked_boxes) = h.drive_frame(|t, _, cx| {
-        t.label.jobs.ready_mut().unwrap().iter_mut().find(|x| x.id == JOB).unwrap().status =
-            LabelJobStatus::Idle;
+    let (locked_id, locked_boxes) = h.act_frame(|t, cx| {
+        t.label_job_mut(JOB).status = LabelJobStatus::Idle;
         t.label.images.insert(JOB.into(), t.store.api.label_images(JOB, 0, 500).map(|p| p.images).into());
         let im = t.label_imgs_mut(JOB).iter_mut().find(|i| !i.boxes.is_empty()).unwrap();
         im.status = LabelImageStatus::Labeling;
@@ -379,36 +352,29 @@ fn labeling_regressions_focus_restoration_locked_guard_sse_cleanup_and_viewports
     });
     let key = (u32::from(locked_boxes[0].class != 1) + 1).to_string();
     for k in ["delete", key.as_str()] {
-        h.drive(|t, _, _| t.label.review_error = None);
+        h.act(|t, _| t.label.review_error = None);
         h.press(k);
         h.read(|t| {
             let im = t.label_img(JOB, &locked_id);
             assert!(im.boxes.len() == locked_boxes.len() && im.boxes[0].class == locked_boxes[0].class);
-            assert!(
-                t.label.review_error.as_ref().map(|e| e.code.as_str()) == Some("label_job_active")
-                    && !t.label.mutating
-            );
+            assert!(t.label_err() == Some("label_job_active") && !t.label.mutating);
         });
     }
 
     let (_tx, rx) = channel::<LabelEvent>();
     let (sub, cancel) = LabelSubscription::new(rx);
     h.drive(|t, w, cx| {
-        (t.label.events, t.label.sub_for, t.label.pending_advance) =
-            (Some((JOB.into(), sub)), Some(JOB.into()), Some((JOB.into(), locked_id, "next".into())));
+        t.label.events = Some((JOB.into(), sub));
+        t.label.sub_for = Some(JOB.into());
+        t.label.pending_advance = Some((JOB.into(), locked_id, "next".into()));
         t.navigate(Route::Overview, w, cx);
     });
-    h.check(|t| {
-        t.label.events.is_none()
-            && t.label.sub_for.is_none()
-            && t.label.selected_image.is_none()
-            && t.label.pending_advance.is_none()
-    });
+    h.check(|t| t.label.events.is_none() && t.label.sub_for.is_none());
+    h.check(|t| t.label.selected_image.is_none() && t.label.pending_advance.is_none());
     assert!(cancel.load(Ordering::Relaxed));
 
     for (w, ht) in [(780., 700.), (1120., 760.), (1440., 900.)] {
-        let mut s = AppHarness::open_keys(w, ht, Mode::Light);
-        s.nav(Route::LabelJobs);
+        let mut s = AppHarness::keys_on(w, ht, Mode::Light, Route::LabelJobs);
         s.nav(Route::LabelJob(JOB.into()));
     }
 }
