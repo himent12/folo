@@ -51,8 +51,14 @@ impl FoloApp {
             return;
         }
         let state = &self.world.inspector;
-        if state.dataset != dataset || state.page.needs_fetch() {
+        if state.dataset != dataset {
             self.world_episode_page(0, cx);
+        } else if state.page.needs_fetch() {
+            self.world_episode_page(state.offset, cx);
+        } else if state.page.ready().is_some_and(|p| !p.episodes.is_empty()) && state.detail.needs_fetch() {
+            self.world_select_episode(state.selected, cx);
+        } else if state.detail.ready().is_some() && state.frame.needs_fetch() {
+            self.world_seek_frame(state.index, cx);
         }
     }
 

@@ -3,7 +3,7 @@
 use std::sync::{Arc, atomic::Ordering};
 
 use super::{CallGate, open_world_spy};
-use crate::api::{Backend, SyntheticWorldDataset};
+use crate::api::{ApiError, Backend, SyntheticWorldDataset};
 use crate::store::Load;
 use crate::world::WorldTab;
 
@@ -41,6 +41,28 @@ fn world_episode_paging_selects_detail_and_includes_the_last_transition() {
             && s.index as usize == detail.actions.len()
             && s.frame.ready().is_some()
     });
+    h.act_settle(|t, cx| {
+        t.world.inspector.frame = Load::Failed(ApiError::new("server_unreachable", "Disconnected"));
+        t.forget_unreachable_world(cx);
+    });
+    h.check_eq(
+        |t| {
+            let s = &t.world.inspector;
+            (s.offset, s.selected, s.index == s.last(), s.frame.ready().is_some())
+        },
+        (40, 6, true, true),
+    );
+    h.act_settle(|t, cx| {
+        t.world.inspector.detail = Load::Failed(ApiError::new("server_unreachable", "Disconnected"));
+        t.forget_unreachable_world(cx);
+    });
+    h.check_eq(
+        |t| {
+            let s = &t.world.inspector;
+            (s.offset, s.selected, s.index, s.frame.ready().is_some())
+        },
+        (40, 6, 0, true),
+    );
     h.activate_settle("world-ep-page-prev");
     h.check(|t| {
         let s = &t.world.inspector;

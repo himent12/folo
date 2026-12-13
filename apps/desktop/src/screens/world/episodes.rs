@@ -42,6 +42,7 @@ fn action_label(space: &WorldActionSpace, action: &WorldAction) -> String {
 fn fact(t: &Theme, label: &'static str, value: String) -> Div {
     vstack(4.)
         .min_w_0()
+        .flex_1()
         .child(sm(t.text_secondary, label))
         .child(text(ty::MD, t.text_primary).med().wrap().child(value))
 }
@@ -56,11 +57,16 @@ impl FoloApp {
         let id = self.world.selected_dataset_id.as_ref()?;
         let ds = self.world.datasets.ready()?.datasets.iter().find(|d| &d.id == id)?;
         let state = &self.world.inspector;
+        if &state.dataset != id {
+            return None;
+        }
         let offset = state.offset;
-        let header = panel_header(t, "Episode inspector").child(sm_tnum(
-            t.text_secondary,
-            format!("{} train · {} val · {:.0} fps", int(ds.splits.train), int(ds.splits.val), ds.fps),
-        ));
+        let header = panel_header(t, "Episode inspector")
+            .child(sm(t.text_secondary, ds.name.clone()).min_w_0().flex_1().ellipsis())
+            .child(sm_tnum(
+                t.text_secondary,
+                format!("{} train · {} val · {:.0} fps", int(ds.splits.train), int(ds.splits.val), ds.fps),
+            ));
         let panel = panel_col(t).child(header);
         let body = match &state.page {
             Load::Idle | Load::Loading => loading_rows(t, "world-ep-load", 3),
@@ -148,8 +154,10 @@ impl FoloApp {
         let (index, last) = (state.index, state.last());
         let stage = match &state.frame {
             Load::Ready(img) => {
-                let side = ep.resolution.max(1) as f32;
-                image_canvas(t, Some(img.clone()), (side, side), vec![], Fit::Contain, false, false)
+                // The episode's resolution describes the longer side only.
+                let size = img.size(0);
+                let dimensions = (size.width.0 as f32, size.height.0 as f32);
+                image_canvas(t, Some(img.clone()), dimensions, vec![], Fit::Contain, false, false)
             }
             Load::Failed(e) => vstack(8.)
                 .p(px(12.))
@@ -176,7 +184,7 @@ impl FoloApp {
         let mut ui = self.kit(w, cx);
         let prev = ui.opt(
             "world-ep-prev",
-            "Previous",
+            "Previous frame",
             Btn::Secondary,
             Some("icons/chevron-left.svg"),
             (index == 0).then_some("First frame"),
@@ -184,7 +192,7 @@ impl FoloApp {
         );
         let next = ui.opt(
             "world-ep-next",
-            "Next",
+            "Next frame",
             Btn::Secondary,
             Some("icons/chevron-right.svg"),
             (index == last).then_some("Last frame"),
@@ -206,7 +214,7 @@ impl FoloApp {
         let done = transition.and_then(|i| ep.dones.as_ref()?.get(i));
         let facts = hstack(20.)
             .items_start()
-            .child(fact(t, "Action", action).flex_1())
+            .child(fact(t, "Action", action))
             .child(fact(t, "Reward", reward.map_or_else(|| "—".into(), |x| format!("{x:.3}"))))
             .child(fact(
                 t,
@@ -221,7 +229,7 @@ impl FoloApp {
         let controls = hstack(8.).child(prev).child(div().grow().children(slider)).child(next);
         let details = vstack(12.)
             .grow()
-            .min_w(px(300.))
+            .min_w(px(368.))
             .child(meta)
             .child(sm_tnum(t.text_secondary, format!("Frame {index} / {last}")))
             .child(controls)
