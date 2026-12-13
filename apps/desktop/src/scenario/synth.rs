@@ -155,14 +155,10 @@ impl Scene {
             let pts = outline(sh);
             let (ex, ey) = extent_of(sh.kind, &pts);
             let (cx, cy, r) = (sh.cx * wf, sh.cy * hf, sh.r * s);
-            let (x0, x1) = (
-                ((cx - ex * r - 3.0).floor().max(0.0)) as u32,
-                ((cx + ex * r + 5.0).ceil().min(wf)) as u32,
-            );
-            let (y0, y1) = (
-                ((cy - ey * r - 3.0).floor().max(0.0)) as u32,
-                ((cy + ey * r + 5.0).ceil().min(hf)) as u32,
-            );
+            let (x0, x1) =
+                (((cx - ex * r - 3.0).floor().max(0.0)) as u32, ((cx + ex * r + 5.0).ceil().min(wf)) as u32);
+            let (y0, y1) =
+                (((cy - ey * r - 3.0).floor().max(0.0)) as u32, ((cy + ey * r + 5.0).ceil().min(hf)) as u32);
             let shadow = (r * 0.06).max(1.0);
             for y in y0..y1 {
                 for x in x0..x1 {
@@ -207,10 +203,7 @@ impl Scene {
 fn extent_of(kind: Kind, pts: &[(f32, f32)]) -> (f32, f32) {
     match kind {
         Kind::Circle => (1.0, 1.0),
-        _ => (
-            pts.iter().fold(0f32, |m, p| m.max(p.0.abs())),
-            pts.iter().fold(0f32, |m, p| m.max(p.1.abs())),
-        ),
+        _ => (pts.iter().fold(0f32, |m, p| m.max(p.0.abs())), pts.iter().fold(0f32, |m, p| m.max(p.1.abs()))),
     }
 }
 
