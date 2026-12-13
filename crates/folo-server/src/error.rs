@@ -205,6 +205,7 @@ fn is_octet_stream_media_type(value: &str) -> bool {
             while i < b.len() {
                 match b[i] {
                     b'\\' if i + 1 < b.len() && is_qdtext(b[i + 1]) => i += 2,
+                    b'\\' => return false,
                     b'"' => {
                         i += 1;
                         closed = true;

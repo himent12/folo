@@ -673,12 +673,9 @@ impl Index {
     }
 
     fn split_slice(&self, split: Split) -> Option<(usize, &[IndexImage])> {
-        let [train, val, test] = [self.splits.train, self.splits.val, self.splits.test]
-            .map(|n| usize::try_from(n).ok())
-            .into_iter()
-            .collect::<Option<Vec<_>>>()?
-            .try_into()
-            .ok()?;
+        let train = usize::try_from(self.splits.train).ok()?;
+        let val = usize::try_from(self.splits.val).ok()?;
+        let test = usize::try_from(self.splits.test).ok()?;
         if train.checked_add(val)?.checked_add(test)? != self.images.len() {
             return None;
         }

@@ -352,7 +352,8 @@ impl WorldDatasets {
             rec
         };
         let loaded = Arc::new(open_world_checked(Path::new(&rec.path), WorldDatasetFormat::Auto)?);
-        if self.records.read().unwrap_or_else(|p| p.into_inner()).iter().any(|r| r.id == id) {
+        let recs = self.records.read().unwrap_or_else(|p| p.into_inner());
+        if recs.iter().any(|r| r.id == id) {
             lock_m(&self.cache).insert(id.to_string(), loaded.clone());
         }
         Ok((rec, loaded))

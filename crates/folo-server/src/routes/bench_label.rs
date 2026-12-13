@@ -85,7 +85,8 @@ pub(super) fn routes() -> Router<AppState> {
         .route(
             "/bench/benchmarks/{id}/images",
             get(handler!(sync |s, id, ?p: BenchImagesParams| {
-                s.benches()?.images(id, p.offset, clamp_limit(p.limit), parse_variant(p.condition, p.severity)?)
+                let variant = parse_variant(p.condition, p.severity)?;
+                s.benches()?.images(id, p.offset, clamp_limit(p.limit), variant)
             })),
         )
         .route("/bench/benchmarks/{id}/images/{image_id}", get(bench_image))

@@ -522,16 +522,17 @@ impl WorldRuns {
             if st.deleted {
                 return Err(err_run_not_found(id));
             }
-            (
-                SseFrame::world(&WorldEvent::Status(WorldRunEntry::status_event(&st.file.run))),
-                e.sse_tx.subscribe(),
-            )
+            let stream = e.sse_tx.subscribe();
+            (SseFrame::world(&WorldEvent::Status(WorldRunEntry::status_event(&st.file.run))), stream)
         };
         let weak = Arc::downgrade(&e);
         let resync: WorldRunSseResync = Arc::new(move || {
             let entry = weak.upgrade()?;
             let st = entry.lock();
-            (!st.deleted).then(|| (WorldRunEntry::status_event(&st.file.run), entry.sse_tx.subscribe()))
+            (!st.deleted).then(|| {
+                let stream = entry.sse_tx.subscribe();
+                (WorldRunEntry::status_event(&st.file.run), stream)
+            })
         });
         Ok(WorldRunSseSubscription { initial, stream, resync: Some(resync) })
     }

@@ -203,7 +203,8 @@ pub fn hsv(h: f32, s: f32, v: f32) -> Rgb {
         4 => (x, 0.0, c),
         _ => (c, 0.0, x),
     };
-    [r, g, b].map(|u| ((u + v - c) * 255.0).round().clamp(0.0, 255.0) as u8)
+    let m = v - c;
+    [r, g, b].map(|u| ((u + m) * 255.0).round().clamp(0.0, 255.0) as u8)
 }
 
 /// Scales a colour's brightness by `f`.
