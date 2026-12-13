@@ -9,16 +9,13 @@ import { router } from '$lib/router';
 import { toast } from '$lib/ui/toast';
 import { watched } from './runList';
 
-export type RunEndKind = 'completed' | 'failed' | 'oom';
-export interface RunEnd { run: Run; kind: RunEndKind }
-
+type RunEnd = { run: Run; kind: 'completed' | 'failed' | 'oom' };
 const ACTIVE = new Set(['running', 'stopping']);
 
 /** Runs that moved from active training in `prev` to completed/failed/oom in `next`. */
 export function runEnds(prev: readonly Run[] | undefined, next: readonly Run[]): RunEnd[] {
   if (!prev) return [];
-  const was = new Map(prev.map((r) => [r.id, r.status]));
-  const out: RunEnd[] = [];
+  const was = new Map(prev.map((r) => [r.id, r.status])), out: RunEnd[] = [];
   for (const run of next) {
     const before = was.get(run.id);
     if (!before || !ACTIVE.has(before)) continue;
@@ -29,14 +26,12 @@ export function runEnds(prev: readonly Run[] | undefined, next: readonly Run[]):
 }
 
 /** Builds structured toast title/detail lines for a finished or failed run. */
-export function runEndMessage(e: RunEnd): { tone: 'success' | 'error'; title: string; detail: string[] } {
-  const { run } = e;
-  if (e.kind === 'completed') {
-    const best = run.best ? `best mAP50-95 ${score(run.best.map50_95)} at epoch ${run.best.epoch}` : `${run.epochs} epochs`;
-    return { tone: 'success', title: run.name, detail: ['Finished training', best] };
-  }
-  if (e.kind === 'oom') return { tone: 'error', title: run.name, detail: [`Ran out of GPU memory at epoch ${run.epoch}`, 'its page has smaller settings'] };
-  return { tone: 'error', title: run.name, detail: [`Failed at epoch ${run.epoch}`, 'its page has the error and the log'] };
+export function runEndMessage({ run, kind }: RunEnd): { tone: 'success' | 'error'; title: string; detail: string[] } {
+  if (kind === 'completed') return { tone: 'success', title: run.name, detail: ['Finished training', run.best ? `best mAP50-95 ${score(run.best.map50_95)} at epoch ${run.best.epoch}` : `${run.epochs} epochs`] };
+  return {
+    tone: 'error', title: run.name,
+    detail: kind === 'oom' ? [`Ran out of GPU memory at epoch ${run.epoch}`, 'its page has smaller settings'] : [`Failed at epoch ${run.epoch}`, 'its page has the error and the log'],
+  };
 }
 
 export default function RunWatch(): JSX.Element {

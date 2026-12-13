@@ -1,18 +1,17 @@
 // X-axis helpers for run comparisons: epoch vs % of planned epochs, and line end status.
-export interface RunLength { status: string; epoch: number; epochs: number; }
+interface RunLength { status: string; epoch: number; epochs: number }
 
-export const LENGTH_RATIO = 3;
-export const SPAN_RATIO = 2;
+const LENGTH_RATIO = 3, SPAN_RATIO = 2;
 export const AXIS_REASON = { plans: 'plans differ in length', span: 'one run trained far longer' } as const;
 
 /** Planned length in epochs (falling back to completed epochs, at least 1). */
 export const runLength = (r: RunLength): number => Math.max(1, r.epochs > 0 ? r.epochs : Math.floor(r.epoch));
 /** Longest over shortest planned length, or 1 for fewer than two runs. */
-export function lengthRatio(runs: readonly RunLength[]): number {
+export const lengthRatio = (runs: readonly RunLength[]): number => {
   if (runs.length < 2) return 1;
   const ls = runs.map(runLength);
   return Math.max(...ls) / Math.min(...ls);
-}
+};
 /** Why the comparison defaults to "By progress" (`plans` | `span`), or null for "By epoch". */
 export function axisReason(runs: readonly RunLength[]): 'plans' | 'span' | null {
   if (lengthRatio(runs) > LENGTH_RATIO) return 'plans';

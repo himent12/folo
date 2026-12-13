@@ -2,9 +2,7 @@
 import { css, For } from 'fw';
 import { href } from '$lib/router';
 
-export interface PhoneSectionsProps { items: { label: string; path: string; current: boolean }[]; label: string }
-
-export default function PhoneSections(props: PhoneSectionsProps) {
+export default function PhoneSections(props: { items: { label: string; path: string; current: boolean }[]; label: string }) {
   return (
     <nav class="sections" aria-label={props.label}>
       <For each={props.items} key={(it) => it.path}>

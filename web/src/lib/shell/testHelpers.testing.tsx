@@ -18,15 +18,15 @@ export function teardownShell() {
   let firstErr: unknown;
   const run = (fn: () => void) => { try { fn(); } catch (err) { firstErr ??= err; } };
   while (cleanups.length) run(cleanups.pop()!);
-  run(() => vi.restoreAllMocks());
-  run(() => vi.unstubAllGlobals());
-  run(() => vi.useRealTimers());
-  run(() => { for (const t of [...toast.items]) toast.dismiss(t.id); toast.hold(false); });
-  run(revokePendingBlobUrls);
-  run(() => {
-    watched.runs = undefined; watched.since = null; pageCommandList.items = [];
-    keyPrefs.singleKeys = true; gChord.set(false); localStorage.removeItem('folo.palette.recent');
-  });
+  for (const fn of [
+    () => vi.restoreAllMocks(), () => vi.unstubAllGlobals(), () => vi.useRealTimers(),
+    () => { for (const t of [...toast.items]) toast.dismiss(t.id); toast.hold(false); },
+    revokePendingBlobUrls,
+    () => {
+      watched.runs = undefined; watched.since = null; pageCommandList.items = [];
+      keyPrefs.singleKeys = true; gChord.set(false); localStorage.removeItem('folo.palette.recent');
+    },
+  ]) run(fn);
   if (firstErr !== undefined) throw firstErr;
 }
 
@@ -49,8 +49,7 @@ export function stubHubMock(scenario: Scenario = 'normal'): MockApi {
 }
 
 export function hostEl<K extends keyof HTMLElementTagNameMap>(tag: K, parent: Node = document.body): HTMLElementTagNameMap[K] {
-  const el = document.createElement(tag);
-  parent.appendChild(el);
+  const el = parent.appendChild(document.createElement(tag));
   onShellTeardown(() => el.remove());
   return el;
 }
@@ -59,7 +58,7 @@ export function mountShell(code: () => JSX.Element, target?: HTMLElement): { tar
   const host = target ?? hostEl('div');
   let alive = true;
   const view = render(code, host);
-  const unmount = () => { if (alive) ((alive = false), view.unmount()); };
+  const unmount = () => { if (alive) (alive = false, view.unmount()); };
   onShellTeardown(unmount);
   flush();
   return { target: host, view, unmount };

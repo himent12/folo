@@ -1,59 +1,44 @@
 // Benchmark XY plot: lines, dots, interval whiskers, bands, reference lines, labelled marks, count strip, and synced cursor readout.
 import { scaleLinear } from 'd3-scale';
 import { bindable, computed, css, defaults, effect, For, Index, signal } from 'fw';
-import { seriesText } from './lineAxes';
+import { dashOf, inkOf } from './lineAxes';
 import { sameMargin, sameNums, samePair, stepCursorKey, usePlotPointer, useReadingHint } from './pin';
 import { spokenAt, type XYMark, type XYPoint, type XYRef, type XYSeries, type XYStrip } from './xy';
 
 export interface XYChartProps {
-  label: string;
-  series: XYSeries[];
-  xDomain: [number, number];
-  yDomain: [number, number];
-  xTicks: number[];
-  yTicks: number[];
-  xFormat?: (v: number) => string;
-  yFormat?: (v: number) => string;
-  xLabel?: string;
-  yLabel?: string;
-  height?: number;
-  refs?: XYRef[];
-  band?: { lo: number; hi: number; label: string } | null;
-  marks?: XYMark[];
-  strip?: XYStrip | null;
-  stops?: number[];
-  cursor?: number | null;
-  highlight?: string | null;
+  label: string; series: XYSeries[]; xDomain: [number, number]; yDomain: [number, number];
+  xTicks: number[]; yTicks: number[]; xFormat?: (v: number) => string; yFormat?: (v: number) => string;
+  xLabel?: string; yLabel?: string; height?: number; refs?: XYRef[];
+  band?: { lo: number; hi: number; label: string } | null; marks?: XYMark[]; strip?: XYStrip | null;
+  stops?: number[]; cursor?: number | null; highlight?: string | null;
   readout: (cursor: () => number | null, hint: () => string | null) => JSX.Element;
   table: { caption: string; head: string[]; rows: string[][] };
   speak?: (x: number) => string;
 }
 
-const STRIP_H = 28;
-const DASH = { dash: '6 3', dot: '0.01 4.5' } as const;
-const fmt = (v: number) => String(v);
+const STRIP_H = 28, fmt = (v: number) => String(v);
+const finitePos = (v: number) => (Number.isFinite(v) && v > 0 ? v : 0);
+const validPt = (q: XYPoint) => Number.isFinite(q.x) && q.y !== null && Number.isFinite(q.y);
 
 /** Interactive SVG XY chart with whiskers, reference bands/lines, count strip, and touch/keyboard cursor. */
 export default function XYChart(props: XYChartProps) {
   const p = defaults(props, { xFormat: fmt, yFormat: fmt, height: 240, refs: [] as XYRef[], band: null, marks: [] as XYMark[], strip: null, highlight: null });
-  const cursor = bindable(props, 'cursor', null);
-  const width = signal(0), readoutH = signal(0);
+  const cursor = bindable(props, 'cursor', null), width = signal(0), readoutH = signal(0);
   const xDom = computed(() => p.xDomain, { equals: samePair }), yDom = computed(() => p.yDomain, { equals: samePair });
   const stops = computed(
-    () => (p.stops ? p.stops.filter(Number.isFinite) : [...new Set(p.series.flatMap((s) => s.points.filter((q) => Number.isFinite(q.x) && q.y !== null && Number.isFinite(q.y)).map((q) => q.x)))]).sort((a, b) => a - b),
+    () => (p.stops ? p.stops.filter(Number.isFinite) : [...new Set(p.series.flatMap((s) => s.points.filter(validPt).map((q) => q.x)))]).sort((a, b) => a - b),
     { equals: sameNums },
   );
   const hasStops = computed(() => stops.get().length > 0);
+  const stripPeak = computed(() => (p.strip ? Math.max(0, ...p.strip.items.map((i) => finitePos(i.v))) : 0));
   const m = computed(() => {
-    const stripPeak = p.strip ? Math.max(0, ...p.strip.items.map((i) => (Number.isFinite(i.v) && i.v > 0 ? i.v : 0))) : 0;
-    const longest = Math.max(1, ...p.yTicks.map((t) => p.yFormat(t).length), p.strip ? String(stripPeak).length : 0);
+    const longest = Math.max(1, ...p.yTicks.map((t) => p.yFormat(t).length), p.strip ? String(stripPeak.get()).length : 0);
     return { top: p.yLabel ? 24 : 10, right: 14, bottom: 22 + (p.xLabel ? 16 : 0) + (p.strip ? STRIP_H + 12 : 0), left: Math.ceil(longest * 7) + 14 };
   }, { equals: sameMargin });
-  const plotBottom = computed(() => p.height - m.get().bottom);
+  const plotRight = () => width.get() - m.get().right, plotBottom = computed(() => p.height - m.get().bottom);
   const x = computed(() => scaleLinear().domain(xDom.get()).range([m.get().left, Math.max(m.get().left + 1, width.get() - m.get().right)]));
   const y = computed(() => scaleLinear().domain(yDom.get()).range([plotBottom.get(), m.get().top]));
   const clampY = (v: number) => Math.max(yDom.get()[0], Math.min(yDom.get()[1], v));
-  const inkOf = (s: XYSeries) => (s.pattern ? seriesText(s.color) : s.color);
   const activeHighlight = computed(() => (p.highlight !== null && p.series.some((t) => t.id === p.highlight) ? p.highlight : null));
   const receded = (s: XYSeries) => activeHighlight.get() !== null && s.id !== activeHighlight.get();
 
@@ -70,8 +55,8 @@ export default function XYChart(props: XYChartProps) {
       if (cached && cached.points === s.points) { out.set(s.id, cached.d); continue; }
       let d = '', pen = false;
       for (const q of s.points) {
-        if (!Number.isFinite(q.x) || q.y === null || !Number.isFinite(q.y)) { pen = false; continue; }
-        d += `${pen ? 'L' : 'M'}${xx(q.x).toFixed(1)} ${yy(Math.max(yLo, Math.min(yHi, q.y))).toFixed(1)}`;
+        if (!validPt(q)) { pen = false; continue; }
+        d += `${pen ? 'L' : 'M'}${xx(q.x).toFixed(1)} ${yy(Math.max(yLo, Math.min(yHi, q.y!))).toFixed(1)}`;
         pen = true;
       }
       pathCache.set(s.id, { points: s.points, d });
@@ -82,7 +67,7 @@ export default function XYChart(props: XYChartProps) {
   });
 
   const ordered = computed(() => [...p.series].sort((a, b) => Number(a.id === p.highlight) - Number(b.id === p.highlight) || Number(!!a.pattern) - Number(!!b.pattern)));
-  const stripMax = computed(() => (p.strip ? Math.max(1, ...p.strip.items.map((i) => (Number.isFinite(i.v) && i.v > 0 ? i.v : 0))) : 1));
+  const stripMax = computed(() => Math.max(1, stripPeak.get()));
   const nearestStop = (px: number) => {
     const st = stops.peek(), xx = x.peek();
     return st.length ? st.reduce((best, s) => (Math.abs(xx(s) - px) < Math.abs(xx(best) - px) ? s : best)) : null;
@@ -99,8 +84,7 @@ export default function XYChart(props: XYChartProps) {
       if (!inPlot(px)) return false;
       const next = nearestStop(px);
       if (next === null) return false;
-      cursor.set(next);
-      readingHint.clearTap();
+      cursor.set(next); readingHint.clearTap();
       return true;
     },
     onMove: (px, py) => cursor.set(inPlot(px) && py >= 0 && py <= p.height ? nearestStop(px) : null),
@@ -124,14 +108,14 @@ export default function XYChart(props: XYChartProps) {
     spoken.set(spokenAt(st[res]!, { series: p.series, table: p.table, xFormat: p.xFormat, yFormat: p.yFormat, xLabel: p.xLabel, speak: p.speak }));
   }
 
-  const at = (s: XYSeries, v: number) => s.points.find((q) => q.x === v && Number.isFinite(q.x) && q.y !== null && Number.isFinite(q.y));
+  const at = (s: XYSeries, v: number) => s.points.find((q) => q.x === v && validPt(q));
   const markPos = (k: XYMark) => {
     const px = x.get()(k.x), py = y.get()(clampY(k.y)), side = k.side ?? 'right';
     const [dx, dy, anchor] = side === 'left' ? [-9, 0, 'end'] : side === 'above' ? [0, -12, 'middle'] : side === 'below' ? [0, 15, 'middle'] : [9, 0, 'start'];
     return { px, py, tx: px + dx, ty: py + dy, anchor: anchor as 'start' | 'middle' | 'end' };
   };
   const refGeo = (r: XYRef) => {
-    const mg = m.get(), right = width.get() - mg.right;
+    const mg = m.get(), right = plotRight();
     if (r.axis === 'diagonal') {
       const lo = Math.max(xDom.get()[0], yDom.get()[0]), hi = Math.min(xDom.get()[1], yDom.get()[1]);
       return { x1: x.get()(lo), y1: y.get()(lo), x2: x.get()(hi), y2: y.get()(hi), tx: x.get()(hi) - 4, ty: y.get()(hi) + 14, anchor: 'end' as const };
@@ -159,42 +143,31 @@ export default function XYChart(props: XYChartProps) {
       <div class="plot" bind:clientWidth={width} style:height={`${p.height}px`}>
         {width.get() > 0 ? (
           <svg
-            ref={ptr.svgEl}
-            width={width.get()}
-            height={p.height}
-            role="group"
-            aria-roledescription="chart"
+            ref={ptr.svgEl} width={width.get()} height={p.height} role="group" aria-roledescription="chart"
             aria-label={hasStops.get() ? `${p.label}. Focus and use the arrow keys to read it point by point.` : p.label}
-            tabindex={hasStops.get() ? 0 : -1}
-            {...ptr.handlers}
-            onkeydown={onkeydown}
-            onfocus={readingHint.onfocus}
+            tabindex={hasStops.get() ? 0 : -1} {...ptr.handlers} onkeydown={onkeydown} onfocus={readingHint.onfocus}
             onblur={() => { spoken.set(''); readingHint.clearFocus(); if (!ptr.pinned.peek()) cursor.set(null); }}
           >
-            {p.band ? <rect class="band" x={m.get().left} width={Math.max(0, width.get() - m.get().right - m.get().left)} y={y.get()(clampY(p.band.hi))} height={Math.max(1, y.get()(clampY(p.band.lo)) - y.get()(clampY(p.band.hi)))} /> : null}
-            <g class="grid"><Index each={p.yTicks}>{(t) => <line x1={m.get().left} x2={width.get() - m.get().right} y1={y.get()(t())} y2={y.get()(t())} />}</Index></g>
-            <line class="axis" x1={m.get().left} x2={width.get() - m.get().right} y1={plotBottom.get()} y2={plotBottom.get()} />
+            {p.band ? <rect class="band" x={m.get().left} width={Math.max(0, plotRight() - m.get().left)} y={y.get()(clampY(p.band.hi))} height={Math.max(1, y.get()(clampY(p.band.lo)) - y.get()(clampY(p.band.hi)))} /> : null}
+            <g class="grid"><Index each={p.yTicks}>{(t) => <line x1={m.get().left} x2={plotRight()} y1={y.get()(t())} y2={y.get()(t())} />}</Index></g>
+            <line class="axis" x1={m.get().left} x2={plotRight()} y1={plotBottom.get()} y2={plotBottom.get()} />
             <g class="ticks">
               <Index each={p.yTicks}>{(t) => <text x={m.get().left - 8} y={y.get()(t())} dy="0.32em" text-anchor="end">{p.yFormat(t())}</text>}</Index>
               <Index each={p.xTicks}>{(t) => <text x={x.get()(t())} y={p.height - (p.xLabel ? 20 : 4)} text-anchor="middle">{p.xFormat(t())}</text>}</Index>
-              {p.xLabel ? <text class="axis-name" x={(m.get().left + width.get() - m.get().right) / 2} y={p.height - 2} text-anchor="middle">{p.xLabel}</text> : null}
+              {p.xLabel ? <text class="axis-name" x={(m.get().left + plotRight()) / 2} y={p.height - 2} text-anchor="middle">{p.xLabel}</text> : null}
               {p.yLabel ? <text class="axis-name" x="0" y="8" dy="0.32em" text-anchor="start">{p.yLabel}</text> : null}
             </g>
-            {p.band ? <text class="band-label" x={width.get() - m.get().right - 6} y={y.get()(clampY(p.band.lo)) - 6} text-anchor="end">{p.band.label}</text> : null}
+            {p.band ? <text class="band-label" x={plotRight() - 6} y={y.get()(clampY(p.band.lo)) - 6} text-anchor="end">{p.band.label}</text> : null}
             <Index each={p.refs}>
-              {(r) => {
-                const g = () => refGeo(r());
-                return (<><line class="ref" x1={g().x1} y1={g().y1} x2={g().x2} y2={g().y2} />{r().label ? <text class="ref-label" x={g().tx} y={g().ty} text-anchor={g().anchor}>{r().label}</text> : null}</>);
-              }}
+              {(r) => { const g = () => refGeo(r()); return (<><line class="ref" x1={g().x1} y1={g().y1} x2={g().x2} y2={g().y2} />{r().label ? <text class="ref-label" x={g().tx} y={g().ty} text-anchor={g().anchor}>{r().label}</text> : null}</>); }}
             </Index>
             {p.strip ? (
               <>
-                <line class="strip-base" x1={m.get().left} x2={width.get() - m.get().right} y1={stripBase()} y2={stripBase()} />
+                <line class="strip-base" x1={m.get().left} x2={plotRight()} y1={stripBase()} y2={stripBase()} />
                 <text class="tick-t" x={m.get().left - 8} y={plotBottom.get() + 12} dy="0.7em" text-anchor="end">{stripMax.get()}</text>
                 <Index each={p.strip.items}>
                   {(it) => {
-                    const v = () => (Number.isFinite(it().v) && it().v > 0 ? it().v : 0);
-                    const h = () => (v() > 0 ? Math.max(1, (v() / stripMax.get()) * STRIP_H) : 0);
+                    const h = () => { const v = finitePos(it().v); return v > 0 ? Math.max(1, (v / stripMax.get()) * STRIP_H) : 0; };
                     return <rect class="strip-bar" class:on={cursor.get() !== null && cursor.get()! >= it().x0 && cursor.get()! < it().x1 + 1e-9} x={x.get()(it().x0) + 1} width={Math.max(0, x.get()(it().x1) - x.get()(it().x0) - 2)} y={stripBase() - h()} height={h()} rx="1" />;
                   }}
                 </Index>
@@ -205,25 +178,24 @@ export default function XYChart(props: XYChartProps) {
                 {(s) => (
                   <>
                     {s().line !== false ? (
-                      <path class="line" class:thin={s().thin} class:context={receded(s())} class:hl={p.highlight === s().id} class:dotted={s().pattern === 'dot'} d={paths.get().get(s().id)} style:stroke={receded(s()) ? undefined : inkOf(s())} style:stroke-dasharray={s().pattern ? DASH[s().pattern!] : undefined} />
+                      <path class="line" class:thin={s().thin} class:context={receded(s())} class:hl={p.highlight === s().id} class:dotted={s().pattern === 'dot'} d={paths.get().get(s().id)} style:stroke={receded(s()) ? undefined : inkOf(s())} style:stroke-dasharray={dashOf(s())} />
                     ) : null}
                     <Index each={s().points}>
                       {(q) => {
-                        const valid = () => Number.isFinite(q().x) && q().y !== null && Number.isFinite(q().y!);
-                        const px = () => x.get()(q().x);
+                        const ok = () => validPt(q()), px = () => x.get()(q().x);
                         const lo = () => y.get()(clampY(Number.isFinite(q().lo) ? q().lo! : q().y!));
                         const hi = () => y.get()(clampY(Number.isFinite(q().hi) ? q().hi! : q().y!));
                         const col = () => (receded(s()) ? 'var(--chart-context)' : inkOf(s()));
                         return (
                           <>
-                            {valid() && (Number.isFinite(q().lo) || Number.isFinite(q().hi)) ? (
+                            {ok() && (Number.isFinite(q().lo) || Number.isFinite(q().hi)) ? (
                               <g class="whisker" class:context={receded(s())} style:stroke={receded(s()) ? undefined : inkOf(s())}>
                                 <line x1={px()} x2={px()} y1={lo()} y2={hi()} />
                                 <line x1={px() - 4} x2={px() + 4} y1={lo()} y2={lo()} />
                                 <line x1={px() - 4} x2={px() + 4} y1={hi()} y2={hi()} />
                               </g>
                             ) : null}
-                            {valid() && (s().dots || q().lo !== undefined || q().r !== undefined || q().hollow) ? (
+                            {ok() && (s().dots || q().lo !== undefined || q().r !== undefined || q().hollow) ? (
                               <circle class="pt" class:hollow={q().hollow} cx={px()} cy={y.get()(clampY(q().y!))} r={q().r ?? 3.5} style:fill={q().hollow ? undefined : col()} style:stroke={q().hollow ? col() : undefined} />
                             ) : null}
                           </>

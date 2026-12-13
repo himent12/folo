@@ -1,15 +1,9 @@
 // Fitted y domains and tick spacing for charts: 3–5 nice ticks, stable per epoch, consistent across plot widths.
 
-export interface Fit {
-  domain: [number, number];
-  /** Tick values inside the domain (niceDomain ends on top; unitDomain's top may sit slightly above). */
-  ticks: number[];
-  /** Decimals of the domain's tick step, kept consistent even when a short plot thins ticks. */
-  decimals: number;
-}
-export interface Held<T> { key: string; value: T; }
+export interface Fit { domain: [number, number]; ticks: number[]; decimals: number }
+export interface Held<T> { key: string; value: T }
 
-const [MIN_GAP, MIN_TICKS, FIT_HEADROOM, FIT_MIN_FLOOR] = [32, 3, 0.02, 0.3];
+const [MIN_GAP, MIN_TICKS, FIT_HEADROOM, FIT_MIN_FLOOR, LABEL_ROW_PX, MAX_LOG_TICKS] = [32, 3, 0.02, 0.3, 24, 6];
 const MANTISSAS = [1, 2, 2.5, 5], THIN = [1, 2, 5];
 const UNIT_STEPS = [0.001, 0.002, 0.0025, 0.005, 0.01, 0.02, 0.025, 0.05, 0.1, 0.2, 0.25, 0.5];
 
@@ -21,12 +15,11 @@ export const UNIT_ZOOM_BELOW = 0.25;
 export const UNIT_ZOOM_NOTE = 'Zoomed in · full scale 0–1';
 /** Zoom thresholds and height for near-perfect precision-recall plots (`prDomain`). */
 export const PR_ZOOM = { below: 0.95, above: 0.9, floor: 0.8, plotPx: 200 } as const;
-/** Vertical headroom (px) reserved above the highest line end for direct labels. */
-export const LABEL_ROW_PX = 24;
 /** Share of comparison values a fitted floor may leave below it (`unitFitDomain`). */
 export const FIT_BELOW = 0.3;
-/** Maximum labels drawn on a log axis (1-2-5 values sit unevenly). */
-export const MAX_LOG_TICKS = 6;
+
+const gridTicks = (first: number, n: number, step: number, d: number) =>
+  Array.from({ length: n }, (_, k) => +((first + k) * step).toFixed(d));
 
 /** Decimals a tick step needs: 0.25 -> 2, 0.2 -> 1, 5 -> 0. */
 export function stepDecimals(step: number): number {
@@ -90,7 +83,7 @@ export function unitDomain(max: number, plotPx: number): Fit {
   }
   if (!best) return { domain: [0, top], ticks: [0, top], decimals: stepDecimals(top) };
   const d = stepDecimals(best.step);
-  return { domain: [0, top], ticks: thinTicks(Array.from({ length: best.n }, (_, k) => +(k * best.step).toFixed(d)), best.step, top, plotPx), decimals: d };
+  return { domain: [0, top], ticks: thinTicks(gridTicks(0, best.n, best.step, d), best.step, top, plotPx), decimals: d };
 }
 
 const floorGrid = (step: number) => (stepDecimals(step / 2) <= Math.max(2, stepDecimals(step)) ? step / 2 : step);
@@ -118,8 +111,8 @@ export function unitFitDomain(values: readonly number[], ends: readonly number[]
   }
   if (!best || best.lo < best.hi * FIT_MIN_FLOOR) return fromZero();
   const { step, n } = best, d = stepDecimals(step);
-  const lo = +best.lo.toFixed(stepDecimals(floorGrid(step))), hi = +best.hi.toFixed(stepDecimals(step / 2)), first = Math.ceil(lo / step - 1e-9);
-  return { domain: [lo, hi], ticks: thinTicks(Array.from({ length: n }, (_, k) => +((first + k) * step).toFixed(d)), step, hi - lo, plotPx), decimals: d };
+  const lo = +best.lo.toFixed(stepDecimals(floorGrid(step))), hi = +best.hi.toFixed(stepDecimals(step / 2));
+  return { domain: [lo, hi], ticks: thinTicks(gridTicks(Math.ceil(lo / step - 1e-9), n, step, d), step, hi - lo, plotPx), decimals: d };
 }
 
 /** Formatted fitted non-zero floor, or null when starting at 0. */
@@ -150,7 +143,7 @@ export function niceDomain(lo: number, hi: number): Fit {
   }
   const f = best ?? loose;
   if (!f) return { domain: [lo, hi], ticks: [lo, hi], decimals: stepDecimals(span) };
-  const d = stepDecimals(f.step), t = Array.from({ length: f.b - f.a + 1 }, (_, k) => +((f.a + k) * f.step).toFixed(d));
+  const d = stepDecimals(f.step), t = gridTicks(f.a, f.b - f.a + 1, f.step, d);
   return { domain: [t[0]!, t[t.length - 1]!], ticks: t, decimals: d };
 }
 

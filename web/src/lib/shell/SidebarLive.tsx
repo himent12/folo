@@ -16,8 +16,7 @@ export default function SidebarLive(props: { collapsed: boolean }) {
   const live = computed(() => { const s = streamed.get(); return s ? (training(s) ? s : undefined) : listed.get(); });
   const progress = computed(() => { const l = live.get(); return l ? runProgress(l) : 0; });
   const since = computed(() => (streamed.get() ? null : watched.since));
-  const now = new Now(() => since.get() !== null);
-  const said = signal('');
+  const now = new Now(() => since.get() !== null), said = signal('');
   let seen: string | null | undefined;
   effect(() => {
     const id = live.get()?.id ?? null, name = live.get()?.name;
@@ -26,36 +25,30 @@ export default function SidebarLive(props: { collapsed: boolean }) {
     seen = id;
   });
 
-  const run = () => live.get();
-  const silent = () => { const r = run(); return !!r && workerSilent(r); };
+  const silent = () => { const r = live.get(); return !!r && workerSilent(r); };
   const held = () => silent() || since.get() !== null;
-  const freshness = () => silent() ? 'Worker not answering' : since.get() !== null ? asOf(since.get()!, now.current) : '';
+  const freshness = () => (silent() ? 'Worker not answering' : since.get() !== null ? asOf(since.get()!, now.current) : '');
   const percent = () => `${Math.floor(progress.get() * 100 + 1e-9)}%`;
   const left = (r: Run) => (silent() ? 'Time unavailable' : etaSettled(r) ? `${held() && r.eta_s !== null ? '~' : ''}${etaText(r.eta_s, null, now.current)}` : ETA_PENDING);
-  const remaining = computed(() => { const r = run(); return !held() && r && etaSettled(r) && r.eta_s !== null ? left(r) : null; });
-  const facts = () => { const r = run(); return r ? `${r.name} · epoch ${r.epoch} of ${r.epochs} · ${left(r)}` : ''; };
+  const remaining = computed(() => { const r = live.get(); return !held() && r && etaSettled(r) && r.eta_s !== null ? left(r) : null; });
+  const facts = () => { const r = live.get(); return r ? `${r.name} · epoch ${r.epoch} of ${r.epochs} · ${left(r)}` : ''; };
   const name = () => {
-    const r = run();
+    const r = live.get();
     if (!r) return '';
-    const stage = held() ? 'Last known' : 'Training';
-    const summary = [stage, remaining.get(), r.name, percent()].filter(Boolean).join(' ');
-    const time = held() ? freshness() : !remaining.get() ? left(r) : null;
-    return [summary, `epoch ${r.epoch} of ${r.epochs}`, time].filter(Boolean).join(' · ');
+    return [
+      [held() ? 'Last known' : 'Training', remaining.get(), r.name, percent()].filter(Boolean).join(' '),
+      `epoch ${r.epoch} of ${r.epochs}`,
+      held() ? freshness() : !remaining.get() ? left(r) : null,
+    ].filter(Boolean).join(' · ');
   };
 
   return (
     <>
       <p class="sr-only" aria-live="polite">{said.get()}</p>
       {live.get() ? (
-        <a href={href(`/runs/${run()?.id ?? ''}`)} class="live-run" class:rail={props.collapsed} class:held={held()} aria-label={name()} use:tooltip={{ text: held() ? `Last known · ${freshness()} · ${facts()}` : facts(), side: props.collapsed ? 'right' : 'top' }}>
-          {!props.collapsed ? (
-            <span class="summary">
-              <Activity size={14} strokeWidth={1.75} aria-hidden="true" />
-              {held() ? 'Last known' : 'Training'}{' '}
-              {remaining.get() ? <span class="eta num">{remaining.get()}</span> : null}
-            </span>
-          ) : null}{' '}
-          {props.collapsed ? <span class="pct num">{percent()}</span> : <span class="line"><span class="name truncate">{run()?.name ?? ''}</span>{' '}<span class="pct num">{percent()}</span></span>}
+        <a href={href(`/runs/${live.get()?.id ?? ''}`)} class="live-run" class:rail={props.collapsed} class:held={held()} aria-label={name()} use:tooltip={{ text: held() ? `Last known · ${freshness()} · ${facts()}` : facts(), side: props.collapsed ? 'right' : 'top' }}>
+          {!props.collapsed ? <span class="summary"><Activity size={14} strokeWidth={1.75} aria-hidden="true" />{held() ? 'Last known' : 'Training'}{' '}{remaining.get() ? <span class="eta num">{remaining.get()}</span> : null}</span> : null}{' '}
+          {props.collapsed ? <span class="pct num">{percent()}</span> : <span class="line"><span class="name truncate">{live.get()?.name ?? ''}</span>{' '}<span class="pct num">{percent()}</span></span>}
           <Progress label="Training progress" value={progress.get()} size={props.collapsed ? 'xs' : 'sm'} tone={held() ? 'neutral' : 'accent'} />
         </a>
       ) : null}

@@ -2,11 +2,10 @@
 import { computed, effect, MediaQuery, signal, type Signal } from 'fw';
 import { media } from '$lib/design/tokens';
 import { isTyping } from '$lib/keys';
-import { gChord } from '$lib/shell/shortcuts';
+import { gChord, hasOpenPopover } from '$lib/shell/shortcuts';
 import { createRectCache, localPointer, type RectCache } from './rectCache';
 
-/** What a touch gesture asks of the chart's cursor. */
-export type PinAction = { kind: 'set'; px: number } | { kind: 'clear' } | { kind: 'none' };
+type PinAction = { kind: 'set'; px: number } | { kind: 'clear' } | { kind: 'none' };
 
 /** Value-equality comparators shared by chart computeds so unchanged polls never move scales. */
 export const samePair = (a: readonly number[], b: readonly number[]) => a[0] === b[0] && a[1] === b[1];
@@ -14,23 +13,16 @@ export const sameNums = (a: readonly number[], b: readonly number[]) => a.length
 export const sameMargin = (a: { top: number; right: number; bottom: number; left: number }, b: { top: number; right: number; bottom: number; left: number }) =>
   a.top === b.top && a.right === b.right && a.bottom === b.bottom && a.left === b.left;
 
-/** True while a higher-priority overlay (dialog, menu, tooltip, or popover) is open and owns Escape first. */
-export function hasChartEscapeBlocker(): boolean {
-  if (document.querySelector('dialog[open], [aria-expanded="true"][aria-haspopup], [role="menu"], #folo-tooltip[data-show], .info-pop.open')) return true;
-  try { return !!document.querySelector('[popover]:popover-open'); } catch { return false; }
-}
+const hasEscapeBlocker = () =>
+  !!document.querySelector('dialog[open], [aria-expanded="true"][aria-haspopup], [role="menu"], #folo-tooltip[data-show]') || hasOpenPopover();
 
 /** Whether an Escape keydown should dismiss a chart's active readout/pin instead of deferring to an overlay or input. */
 export function canDismissChartOnEscape(e: KeyboardEvent, global = false): boolean {
   if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return false;
-  if (global && isTyping(e)) return false;
-  return !gChord.peek() && !hasChartEscapeBlocker();
+  return !(global && isTyping(e)) && !gChord.peek() && !hasEscapeBlocker();
 }
 
-/** Sideways travel (px) before a touch counts as a scrub; below it the gesture is still a tap or scroll. */
-export const SCRUB_SLOP = 6;
-/** A tap this close (px) to the pinned cursor dismisses it; further away it moves the cursor there. */
-export const TAP_HIT = 24;
+export const SCRUB_SLOP = 6, TAP_HIT = 24;
 
 /** One touch gesture on the plot, from pointerdown to pointerup or pointercancel. */
 export class TouchGesture {
@@ -51,11 +43,10 @@ export class TouchGesture {
   cancel(): PinAction { return { kind: 'none' }; }
 }
 
-export interface PlotPointerOptions {
+interface PlotPointerOptions {
   size: () => { w: number; h: number };
   pinnedPx: () => number | null;
   onClear: () => void;
-  /** Attempt to pin at `px`; return true when a valid data point was pinned. */
   onPin: (px: number) => boolean;
   onMove: (px: number, py: number) => void;
   onLeave: () => void;
@@ -66,21 +57,13 @@ export interface PlotPointerOptions {
 
 /** Shared pointer/touch-pin controller for SVG charts (LineChart, XYChart, Histogram). */
 export function usePlotPointer(o: PlotPointerOptions): {
-  pinned: Signal<boolean>;
-  svgEl: Signal<SVGSVGElement | undefined>;
-  rectCache: RectCache;
+  pinned: Signal<boolean>; svgEl: Signal<SVGSVGElement | undefined>; rectCache: RectCache;
   handlers: {
-    onpointerenter: () => void;
-    onpointerdown: (e: PointerEvent) => void;
-    onpointerup: (e: PointerEvent) => void;
-    onpointercancel: () => void;
-    onpointermove: (e: PointerEvent) => void;
-    onpointerleave: (e: PointerEvent) => void;
+    onpointerenter: () => void; onpointerdown: (e: PointerEvent) => void; onpointerup: (e: PointerEvent) => void;
+    onpointercancel: () => void; onpointermove: (e: PointerEvent) => void; onpointerleave: (e: PointerEvent) => void;
   };
 } {
-  const pinned = signal(false);
-  const svgEl = signal<SVGSVGElement>();
-  const rectCache = createRectCache();
+  const pinned = signal(false), svgEl = signal<SVGSVGElement>(), rectCache = createRectCache();
   let gesture: TouchGesture | null = null;
   const touchy = (e: PointerEvent) => e.pointerType === 'touch' || e.pointerType === 'pen';
   const local = (e: PointerEvent) => { const { w, h } = o.size(); return localPointer(rectCache, e.currentTarget as SVGElement, e, w, h); };
@@ -132,26 +115,22 @@ export function usePlotPointer(o: PlotPointerOptions): {
 
 /** Shared keyboard navigation (ArrowLeft/Right, Home/End, Escape) returning the next index, 'clear', or null. */
 export function stepCursorKey(
-  e: KeyboardEvent,
-  o: { count: number; current: number | null; first?: number; shiftStep: number; active: boolean },
+  e: KeyboardEvent, o: { count: number; current: number | null; first?: number; shiftStep: number; active: boolean },
 ): number | 'clear' | null {
   if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return null;
   if (e.key === 'Escape') return !o.active || !canDismissChartOnEscape(e) ? null : (e.preventDefault(), 'clear');
   if (!o.count) return null;
   const step = e.shiftKey ? o.shiftStep : 1;
-  let i: number;
-  if (e.key === 'ArrowRight') i = o.current === null ? (o.first ?? 0) : Math.min(o.count - 1, o.current + step);
-  else if (e.key === 'ArrowLeft') i = o.current === null ? o.count - 1 : Math.max(0, o.current - step);
-  else if (e.key === 'Home') i = 0;
-  else if (e.key === 'End') i = o.count - 1;
-  else return null;
+  const i = e.key === 'ArrowRight' ? (o.current === null ? (o.first ?? 0) : Math.min(o.count - 1, o.current + step))
+    : e.key === 'ArrowLeft' ? (o.current === null ? o.count - 1 : Math.max(0, o.current - step))
+    : e.key === 'Home' ? 0 : e.key === 'End' ? o.count - 1 : -1;
+  if (i < 0) return null;
   e.preventDefault();
   return i;
 }
 
-export const KEY_HINT = '← → to inspect';
-export const TAP_HINT = 'Tap to pin a value';
-export const TAP_HINT_KEY = 'folo.chart-tap-hint';
+export const KEY_HINT = '← → to inspect', TAP_HINT = 'Tap to pin a value';
+const TAP_HINT_KEY = 'folo.chart-tap-hint';
 
 /** True the first time `key` is claimed in this session; false afterwards or when storage is unavailable. */
 export function claimOnce(key: string, store: () => Storage = () => sessionStorage): boolean {

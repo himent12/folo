@@ -12,10 +12,7 @@ import { mainNav, settingsNav, type NavItem } from './nav';
 import { activeRuns, runsBadgeText } from './runList';
 import { sidebar } from './sidebarState';
 
-export interface SidebarProps {
-  footer?: (collapsed: () => boolean) => JSX.Element;
-  live?: (collapsed: () => boolean) => JSX.Element;
-}
+interface SidebarProps { footer?: (collapsed: () => boolean) => JSX.Element; live?: (collapsed: () => boolean) => JSX.Element }
 
 export default function Sidebar(props: SidebarProps) {
   const current = computed(() => section(router.route.name)), slim = computed(() => sidebar.collapsed);
@@ -23,8 +20,7 @@ export default function Sidebar(props: SidebarProps) {
   let seen: boolean | undefined;
   effect(() => { const c = slim.get(); if (seen !== undefined && c !== seen) anim.set(reducedMotion() ? null : c ? 'close' : 'open'); seen = c; });
   const collapsed = computed(() => slim.get() && anim.get() !== 'close');
-  const isCollapsed = () => collapsed.get();
-  const snippet = (f?: (collapsed: () => boolean) => JSX.Element) => (f ? untrack(() => f(isCollapsed)) : null);
+  const snippet = (f?: (collapsed: () => boolean) => JSX.Element) => (f ? untrack(() => f(() => collapsed.get())) : null);
   const badge = computed(() => { const a = activeRuns(); return a.training + a.queued; });
 
   const item = (n: () => NavItem) => {

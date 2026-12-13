@@ -34,17 +34,9 @@ export function binAt(bars: readonly { x: number; w: number }[], px: number): nu
 }
 
 export interface HistogramProps {
-  edges: number[];
-  counts: number[];
-  height?: number;
-  color?: string;
-  hoverColor?: string;
-  binLabel?: (lo: number, hi: number, i: number) => string;
-  tickLabel?: (lo: number, hi: number, i: number) => string;
-  label: string;
-  unit?: string;
-  marker?: { x: number; label: string };
-  yLabel?: string;
+  edges: number[]; counts: number[]; height?: number; color?: string; hoverColor?: string;
+  binLabel?: (lo: number, hi: number, i: number) => string; tickLabel?: (lo: number, hi: number, i: number) => string;
+  label: string; unit?: string; marker?: { x: number; label: string }; yLabel?: string;
 }
 
 /** Interactive SVG histogram with inline readout row, touch pinning, keyboard stepping, and SR data table. */
@@ -57,7 +49,6 @@ export default function Histogram(props: HistogramProps) {
   const y = computed(() => scaleLinear().domain([0, max.get()]).nice(4).range([p.height - m.get().bottom, m.get().top]));
   const yt = computed(() => niceTicks(0, y.get().domain()[1] ?? max.get(), 3));
   const bars = computed(() => categoryBars(p.counts.length, m.get().left, width.get() - m.get().right));
-  const bw = computed(() => bars.get()[0]?.w ?? 0);
   const name = (i: number) => (p.binLabel ? p.binLabel(p.edges[i] ?? 0, p.edges[i + 1] ?? 0, i) : `${p.edges[i]}–${p.edges[i + 1]}`);
   const tickName = (i: number) => (p.tickLabel ? p.tickLabel(p.edges[i] ?? 0, p.edges[i + 1] ?? 0, i) : name(i));
   const total = computed(() => p.counts.reduce((a, b) => a + safeCount(b), 0));
@@ -65,10 +56,9 @@ export default function Histogram(props: HistogramProps) {
   const shareOf = (c: number) => (total.get() ? ((safeCount(c) / total.get()) * 100).toFixed(1) : '0');
   const activeHovered = computed(() => { const h = hovered.get(); return h !== null && h >= 0 && h < p.counts.length ? h : null; });
   const readout = computed(() => { const h = activeHovered.get(); return h === null ? '' : `${name(h)}: ${safeCount(p.counts[h] ?? 0).toLocaleString('en-US')} ${p.unit}, ${shareOf(p.counts[h] ?? 0)}%`; });
-  const labelEvery = computed(() => (bw.get() > 34 ? 1 : Math.ceil(34 / Math.max(bw.get(), 1))));
 
   const geo = computed(() => {
-    const mm = m.get(), yy = y.get(), bs = bars.get(), every = labelEvery.get();
+    const mm = m.get(), yy = y.get(), bs = bars.get(), bw = bs[0]?.w ?? 0, every = bw > 34 ? 1 : Math.ceil(34 / Math.max(bw, 1));
     return p.counts.map((raw, i) => {
       const c = safeCount(raw), h = Math.max(c > 0 ? 2 : 0, p.height - mm.bottom - yy(c)), b = bs[i] ?? { x: mm.left, w: 0 };
       const gap = Math.min(2, b.w / 6), r = Math.min(2, Math.max(0, (b.w - 2 * gap) / 2));
@@ -89,18 +79,13 @@ export default function Histogram(props: HistogramProps) {
   });
 
   effect(() => { void width.get(); void p.height; ptr.rectCache.clear(); });
-  effect(() => {
-    const n = p.counts.length;
-    const h = hovered.peek();
-    if (h !== null && h >= n) (hovered.set(null), ptr.pinned.set(false));
-  });
+  effect(() => { const n = p.counts.length, h = hovered.peek(); if (h !== null && h >= n) (hovered.set(null), ptr.pinned.set(false)); });
 
   function onkeydown(e: KeyboardEvent) {
     const cur = hovered.peek();
     const res = stepCursorKey(e, { count: p.counts.length, current: cur, first: firstBin.peek(), shiftStep: 5, active: cur !== null || ptr.pinned.peek() });
     if (res === null) return;
-    if (res === 'clear') (hovered.set(null), ptr.pinned.set(false));
-    else hovered.set(res);
+    if (res === 'clear') (hovered.set(null), ptr.pinned.set(false)); else hovered.set(res);
   }
 
   const tickFmt = (v: number) => (v !== 0 && (y.get().domain()[1] ?? 0) >= 1000 ? `${+(v / 1000).toFixed(1)}k` : String(+v.toFixed(2)));
@@ -115,22 +100,14 @@ export default function Histogram(props: HistogramProps) {
             <span class="v">{`${safeCount(p.counts[activeHovered.get()!] ?? 0).toLocaleString('en-US')} ${p.unit}`}</span>
             <span class="p">{`${shareOf(p.counts[activeHovered.get()!] ?? 0)}%`}</span>
           </>
-        ) : (
-          <span class="v">{`${total.get().toLocaleString('en-US')} ${p.unit}`}</span>
-        )}
+        ) : <span class="v">{`${total.get().toLocaleString('en-US')} ${p.unit}`}</span>}
       </p>
       <div class="hist" bind:clientWidth={width} style:height={`${p.height}px`}>
         {width.get() > 0 ? (
           <svg
-            ref={ptr.svgEl}
-            width={width.get()}
-            height={p.height}
-            role="group"
-            aria-roledescription="chart"
-            aria-label={`${p.label}. Focus and use the arrow keys to read each bin.`}
-            tabindex={p.counts.length > 0 ? 0 : -1}
-            {...ptr.handlers}
-            onkeydown={onkeydown}
+            ref={ptr.svgEl} width={width.get()} height={p.height} role="group" aria-roledescription="chart"
+            aria-label={`${p.label}. Focus and use the arrow keys to read each bin.`} tabindex={p.counts.length > 0 ? 0 : -1}
+            {...ptr.handlers} onkeydown={onkeydown}
             onfocus={() => p.counts.length > 0 && hovered.set((h) => (h !== null && h < p.counts.length ? h : firstBin.peek()))}
             onblur={() => !ptr.pinned.peek() && hovered.set(null)}
           >

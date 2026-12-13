@@ -1,48 +1,15 @@
 // Doubly linked dependency graph and zero-allocation tree-order job comparator for the reactive core.
 
-export const NOTIFIED = 1;
-export const OUTDATED = 2;
-export const RUNNING = 4;
-export const DISPOSED = 8;
-export const HAS_ERROR = 16;
-export const TRACKING = 32;
-export const USER = 64;
-export const FRESH = 128;
-export const ATTACHED = 256;
-export const OWNING = 512;
+export const NOTIFIED = 1, OUTDATED = 2, RUNNING = 4, DISPOSED = 8, HAS_ERROR = 16;
+export const TRACKING = 32, USER = 64, FRESH = 128, ATTACHED = 256, OWNING = 512;
 
-export interface Link {
-  _s: Source;
-  _ps: Link | undefined;
-  _ns: Link | undefined;
-  _t: Target;
-  _pt: Link | undefined;
-  _nt: Link | undefined;
-  _v: number;
-  _rb: Link | undefined;
-}
-
+export interface Link { _s: Source; _ps?: Link; _ns?: Link; _t: Target; _pt?: Link; _nt?: Link; _v: number; _rb?: Link }
 export interface Source {
-  _value: unknown;
-  _version: number;
-  _node: Link | undefined;
-  _targets: Link | undefined;
-  _refresh(): boolean;
-  _subscribe(link: Link): void;
-  _unsubscribe(link: Link): void;
+  _value: unknown; _version: number; _node?: Link; _targets?: Link;
+  _refresh(): boolean; _subscribe(link: Link): void; _unsubscribe(link: Link): void;
 }
-
-export interface Target {
-  _sources: Link | undefined;
-  _flags: number;
-  _notify(): void;
-}
-
-export interface TreeNode {
-  readonly _id: number;
-  readonly _parent: TreeNode | null;
-  readonly _depth: number;
-}
+export interface Target { _sources?: Link; _flags: number; _notify(): void }
+export interface TreeNode { readonly _id: number; readonly _parent: TreeNode | null; readonly _depth: number }
 
 /** Appends or reuses the link from `source` to `target` at the tail of `target._sources`. */
 export function linkDependency(source: Source, target: Target): Link | undefined {
@@ -50,8 +17,7 @@ export function linkDependency(source: Source, target: Target): Link | undefined
   if (node === undefined || node._t !== target) {
     node = { _v: 0, _s: source, _ps: target._sources, _ns: undefined, _t: target, _pt: undefined, _nt: undefined, _rb: node };
     if (target._sources !== undefined) target._sources._ns = node;
-    target._sources = node;
-    source._node = node;
+    target._sources = source._node = node;
     if (target._flags & TRACKING) source._subscribe(node);
     return node;
   }
@@ -73,31 +39,20 @@ export function linkDependency(source: Source, target: Target): Link | undefined
 /** Before an evaluation: mark every current link unread (-1) and point `_sources` at the tail. */
 export function prepareSources(target: Target): void {
   for (let node = target._sources; node !== undefined; node = node._ns) {
-    const rb = node._s._node;
-    if (rb !== undefined) node._rb = rb;
+    if (node._s._node !== undefined) node._rb = node._s._node;
     node._s._node = node;
     node._v = -1;
-    if (node._ns === undefined) {
-      target._sources = node;
-      break;
-    }
+    if (node._ns === undefined) { target._sources = node; break; }
   }
 }
 
 /** After an evaluation: drop unread links, restore outer source links, point `_sources` at the head. */
 export function cleanupSources(target: Target): void {
-  let node = target._sources;
-  let head: Link | undefined;
-  let err: unknown;
-  let hasErr = false;
+  let node = target._sources, head: Link | undefined, err: unknown, hasErr = false;
   while (node !== undefined) {
     const prev = node._ps;
     if (node._v === -1) {
-      try {
-        node._s._unsubscribe(node);
-      } catch (e) {
-        if (!hasErr) { hasErr = true; err = e; }
-      }
+      try { node._s._unsubscribe(node); } catch (e) { if (!hasErr) { hasErr = true; err = e; } }
       if (prev !== undefined) prev._ns = node._ns;
       if (node._ns !== undefined) node._ns._ps = prev;
     } else head = node;
@@ -111,21 +66,12 @@ export function cleanupSources(target: Target): void {
 
 /** Unsubscribes every link in `head` and runs optional `after`, rethrowing the first error after finishing all. */
 export function unsubscribeSources(head: Link | undefined, after?: () => void): void {
-  let err: unknown;
-  let hasErr = false;
+  let err: unknown, hasErr = false;
   for (let n = head; n !== undefined; n = n._ns) {
-    try {
-      n._s._unsubscribe(n);
-    } catch (e) {
-      if (!hasErr) { hasErr = true; err = e; }
-    }
+    try { n._s._unsubscribe(n); } catch (e) { if (!hasErr) { hasErr = true; err = e; } }
   }
   if (after !== undefined) {
-    try {
-      after();
-    } catch (e) {
-      if (!hasErr) { hasErr = true; err = e; }
-    }
+    try { after(); } catch (e) { if (!hasErr) { hasErr = true; err = e; } }
   }
   if (hasErr) throw err;
 }
@@ -148,9 +94,7 @@ export function clearUpstreamNotified(s: Source): void {
 /** Internal (text runs): drops sources up to `mark`, keeping any links also in `keep`. */
 export function dropSourcesThrough(mark: unknown, keep?: readonly unknown[]): void {
   const hasKeep = keep !== undefined && keep.length > 0;
-  for (let node = mark as Link | undefined; node !== undefined; node = node._ps) {
-    if (!hasKeep || !keep.includes(node)) node._v = -1;
-  }
+  for (let node = mark as Link | undefined; node !== undefined; node = node._ps) if (!hasKeep || !keep.includes(node)) node._v = -1;
 }
 
 /** Restores unread links before `cleanupSources` runs so a pre-read teardown throw keeps dependencies. */
@@ -179,8 +123,7 @@ export function subscribeLink(source: Source, node: Link): void {
 
 export function unsubscribeLink(source: Source, node: Link): void {
   if (source._targets === undefined) return;
-  const prev = node._pt;
-  const next = node._nt;
+  const prev = node._pt, next = node._nt;
   if (prev !== undefined) { prev._nt = next; node._pt = undefined; }
   if (next !== undefined) { next._pt = prev; node._nt = undefined; }
   if (node === source._targets) source._targets = next;
@@ -214,9 +157,6 @@ export function sortJobs<T extends TreeNode>(q: T[]): void {
   }
   for (let i = 1; i < len; i++) {
     const prev = q[i - 1]!, cur = q[i]!;
-    if ((prev._parent === cur._parent ? prev._id - cur._id : compareJobs(prev, cur)) > 0) {
-      q.sort(compareJobs);
-      return;
-    }
+    if ((prev._parent === cur._parent ? prev._id - cur._id : compareJobs(prev, cur)) > 0) { q.sort(compareJobs); return; }
   }
 }

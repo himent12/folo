@@ -21,10 +21,7 @@ export type { Future, Marker, Series, XMark };
 /** Columns for `n` legend items when at most `fit` fit on one line (fewest, most-even rows). */
 export const legendColumns = (n: number, fit: number): number => Math.ceil(n / Math.ceil(n / Math.max(1, fit)));
 
-const bracketsPath = (h: number) => {
-  const k = 3.5;
-  return `M${-h} ${-h + k}V${-h}H${-h + k}M${h - k} ${-h}H${h}V${-h + k}M${h} ${h - k}V${h}H${h - k}M${-h + k} ${h}H${-h}V${h - k}`;
-};
+const bracketsPath = (h: number) => `M${-h} ${-h + 3.5}V${-h}H${-h + 3.5}M${h - 3.5} ${-h}H${h}V${-h + 3.5}M${h} ${h - 3.5}V${h}H${h - 3.5}M${-h + 3.5} ${h}H${-h}V${h - 3.5}`;
 
 function SeriesSwatch(props: { s: Series }) {
   return (
@@ -45,44 +42,15 @@ function BestRing(props: { r: number; m: Marker; pulseBase: number; focusBase: n
 }
 
 export interface LineChartProps {
-  series: Series[];
-  height?: number;
-  xDomain?: [number, number];
-  yDomain?: [number, number];
-  yLog?: boolean;
-  yTickValues?: number[];
-  yDecimals?: number;
-  curve?: 'linear' | 'monotone';
-  xFormat?: (x: number) => string;
-  yFormat?: (y: number) => string;
-  valueFormat?: (y: number) => string;
-  xTitle?: (x: number) => string;
-  markers?: Marker[];
-  xMark?: XMark;
-  xEvent?: XMark;
-  future?: Future;
-  band?: boolean;
-  well?: boolean;
-  legendBest?: string;
-  legend?: boolean;
-  yTicks?: number;
-  xTicks?: number;
-  xInteger?: boolean;
-  cursor?: number | null;
-  label: string;
-  empty?: string | (() => JSX.Element);
-  endLabels?: boolean;
-  xLabel?: string;
-  yLabel?: string;
-  legendNote?: string;
-  tooltip?: boolean;
-  highlight?: string | null;
-  recede?: boolean;
-  endDots?: boolean;
-  hint?: string | null;
-  pick?: (s: Series) => boolean;
-  picked?: string | null;
-  onpick?: (id: string) => void;
+  series: Series[]; height?: number; xDomain?: [number, number]; yDomain?: [number, number];
+  yLog?: boolean; yTickValues?: number[]; yDecimals?: number; curve?: 'linear' | 'monotone';
+  xFormat?: (x: number) => string; yFormat?: (y: number) => string; valueFormat?: (y: number) => string;
+  xTitle?: (x: number) => string; markers?: Marker[]; xMark?: XMark; xEvent?: XMark; future?: Future;
+  band?: boolean; well?: boolean; legendBest?: string; legend?: boolean; yTicks?: number; xTicks?: number;
+  xInteger?: boolean; cursor?: number | null; label: string; empty?: string | (() => JSX.Element);
+  endLabels?: boolean; xLabel?: string; yLabel?: string; legendNote?: string; tooltip?: boolean;
+  highlight?: string | null; recede?: boolean; endDots?: boolean; hint?: string | null;
+  pick?: (s: Series) => boolean; picked?: string | null; onpick?: (id: string) => void;
 }
 
 /** Interactive SVG line chart with linear/log y scaling, easing domains, direct end labels, and synced cursor readout. */
@@ -92,14 +60,10 @@ export default function LineChart(props: LineChartProps) {
     xTicks: 6, xInteger: false, empty: 'No data yet', endLabels: false, tooltip: false,
     highlight: null, recede: false, endDots: false, well: true,
   });
-  const cursor = bindable(props, 'cursor', null);
-  const hint = bindable(props, 'hint', null);
-  const picked = bindable(props, 'picked', null);
+  const cursor = bindable(props, 'cursor', null), hint = bindable(props, 'hint', null), picked = bindable(props, 'picked', null);
   const pulseBase = untrack(() => Math.max(0, ...p.markers.map((m) => m.pulse ?? 0)));
   const focusBase = untrack(() => Math.max(0, ...p.markers.map((m) => m.focus ?? 0)));
-  const uid = createUniqueId();
-  const width = signal(0);
-  const phone = new MediaQuery(media.phone, false);
+  const uid = createUniqueId(), width = signal(0), phone = new MediaQuery(media.phone, false);
 
   const visible = computed(() => p.series.filter((s) => s.points.length > 0));
   const hasData = computed(() => visible.get().length > 0);
@@ -109,8 +73,7 @@ export default function LineChart(props: LineChartProps) {
   const yMinor = computed(() => (p.yLog && !p.yTickValues ? logMinors(yExtent.get()[0], yExtent.get()[1]) : []));
   const yFormat = computed(() => yFormatOf(p.yFormat, p.yLog, yTickValues.get(), p.yDecimals));
   const fmtValue = computed(() => p.valueFormat ?? p.yFormat ?? ((v: number) => String(+v.toFixed(3))));
-  const textWidth = textMeasurer();
-  const legendMeasure = textMeasurer('regular');
+  const textWidth = textMeasurer(), legendMeasure = textMeasurer('regular');
   const showEnds = computed(() => p.endLabels && width.get() >= END_LABELS_MIN);
   const band = computed(() => !!p.band || !!p.xMark || !!p.xEvent || !!p.future?.label);
   const capInPlot = computed(() => capInPlotOf(p.yLabel, band.get(), p.yLog, yTickValues.get(), yExtent.get(), p.height, p.xLabel));
@@ -118,6 +81,7 @@ export default function LineChart(props: LineChartProps) {
     () => marginOf(yTickValues.get(), yFormat.get(), xExtent.get(), p.series, textWidth, showEnds.get(), p.yLabel, capInPlot.get(), band.get(), p.xLabel),
     { equals: sameMargin },
   );
+  const plotLeft = () => margin.get().left, plotRight = () => width.get() - margin.get().right, plotBottom = () => p.height - margin.get().bottom;
 
   const x = computed(() => scaleLinear().domain(xExtent.get()).range([margin.get().left, Math.max(margin.get().left + 1, width.get() - margin.get().right)]));
   const yEase = new Tween<[number, number]>(untrack(() => yExtent.get()), { easing: cubicOut });
@@ -130,14 +94,12 @@ export default function LineChart(props: LineChartProps) {
   });
   const yShown = computed(() => (p.yLog ? yExtent.get() : yEase.current));
   const yScale = (d: [number, number]) => (p.yLog ? scaleLog().domain(d) : scaleLinear().domain(d)).range([p.height - margin.get().bottom, margin.get().top]);
-  const y = computed<Scale>(() => yScale(yShown.get()));
-  const yTo = computed<Scale>(() => yScale(yExtent.get()));
+  const y = computed<Scale>(() => yScale(yShown.get())), yTo = computed<Scale>(() => yScale(yExtent.get()));
   const xFormat = computed(() => p.xFormat ?? ((v: number) => (xExtent.get()[1] - xExtent.get()[0] < 5 ? String(+v.toFixed(1)) : String(Math.round(v)))));
   const xTickValues = computed(() => xTicksOf(width.get(), p.xTicks, xExtent.get(), p.xInteger, p.xDomain));
 
-  const pathsOf = memoPathsOf();
+  const pathsOf = memoPathsOf(), placeEnds = memoPlaceEndLabels();
   const paths = computed(() => pathsOf(visible.get(), p.curve, width.get(), margin.get(), p.height, x.get(), y.get(), p.yLog));
-  const placeEnds = memoPlaceEndLabels();
   const placedEnds = computed(() => placedEndsOf(showEnds.get(), visible.get(), x.get(), yTo.get(), textWidth, p.highlight, margin.get(), width.get(), p.height, placeEnds));
   const endR = (id: string) => endRadius(id, p.endDots, receding.get(), p.highlight, visible.get(), merges.get());
   const ends = computed(() => endsOf(visible.get(), placedEnds.get(), y.get(), receding.get(), p.highlight, endR));
@@ -166,47 +128,30 @@ export default function LineChart(props: LineChartProps) {
     onClear: () => { quiet(); cursor.set(null); },
     onPin(px) {
       if (!inPlot(px)) return false;
-      const m = margin.peek();
-      const next = x.peek().invert(Math.min(width.peek() - m.right, Math.max(m.left, px)));
+      const m = margin.peek(), next = x.peek().invert(Math.min(width.peek() - m.right, Math.max(m.left, px)));
       if (hoverOf(next, hasData.peek(), xExtent.peek(), finiteKeyed.peek(), p.xTitle, xFormat.peek(), x.peek()) === null) return false;
-      cursor.set(next);
-      readingHint.clearTap();
+      cursor.set(next); readingHint.clearTap();
       return true;
     },
-    onMove(px, py) {
-      cursor.set(inPlot(px) ? x.peek().invert(px) : null);
-      if (props.pick) picked.set(pickAt(px, py, 10));
-    },
+    onMove(px, py) { cursor.set(inPlot(px) ? x.peek().invert(px) : null); if (props.pick) picked.set(pickAt(px, py, 10)); },
     onLeave: () => { cursor.set(null); picked.set(null); },
-    onClick(e) {
-      const id = picked.peek();
-      if (id !== null && e.button === 0) (ptr.rectCache.clear(), p.onpick?.(id));
-    },
+    onClick(e) { const id = picked.peek(); if (id !== null && e.button === 0) (ptr.rectCache.clear(), p.onpick?.(id)); },
     onTouchUp: (px, py, isPinned) => picked.set(isPinned ? pickAt(px, py, 20) : null),
   });
 
   const readingHint = useReadingHint(ptr.svgEl, () => hasData.get(), () => hover.get() !== null);
   effect(() => hint.set(readingHint.text.get()));
   const hasHover = computed(() => hover.get() !== null);
-  effect(() => {
-    void width.get(); void p.height; void p.highlight; void picked.get(); void hasHover.get(); void readingHint.text.get();
-    ptr.rectCache.clear();
-  });
-  effect(() => {
-    if (cursor.get() === null) (quiet(), ptr.pinned.set(false), picked.set(null));
-    else if (hover.get() === null) ptr.pinned.set(false);
-  });
+  effect(() => { void width.get(); void p.height; void p.highlight; void picked.get(); void hasHover.get(); void readingHint.text.get(); ptr.rectCache.clear(); });
+  effect(() => { if (cursor.get() === null) (quiet(), ptr.pinned.set(false), picked.set(null)); else if (hover.get() === null) ptr.pinned.set(false); });
 
-  // Leave the shared epoch readout in a single-series legend when it fits beside the value.
-  // Multi-series panels and narrow touch views use the axis pill instead.
   const compact = computed(() => {
     const w = width.get();
     if (w <= 0 || w >= 480) return false;
     const entries = keyed.get();
     if (phone.current || !p.legendNote || entries.length !== 1 || p.legendBest) return true;
     const only = entries[0]!, v = latest(only);
-    const item = 26 + legendMeasure(only.label) + legendMeasure(v == null ? '—' : fmtValue.get()(v));
-    return item + Math.max(96, legendMeasure(p.legendNote)) + 12 > w;
+    return 26 + legendMeasure(only.label) + legendMeasure(v == null ? '—' : fmtValue.get()(v)) + Math.max(96, legendMeasure(p.legendNote)) + 12 > w;
   });
   const pill = computed(() => pillOf(compact.get(), hover.get(), width.get()));
   const summary = computed(() => seriesSummary(keyed.get()));
@@ -240,6 +185,7 @@ export default function LineChart(props: LineChartProps) {
   const light = computed(() => prefs.resolvedTheme === 'light');
   const receding = computed(() => p.recede && p.highlight !== null && visible.get().some((s) => s.id === p.highlight));
   const contextual = (s: Series) => !!s.context || (receding.get() && s.id !== p.highlight && !s.ghost);
+  const dotR = (s: Series) => (receding.get() && s.id === p.highlight ? 4 : 3);
   const widthOf = (s: Series) => strokeWidth(s, receding.get(), p.highlight, light.get());
   const lifted = <T,>(items: T[], id: (t: T) => string): T[] =>
     p.highlight === null ? items : [...items.filter((t) => id(t) !== p.highlight), ...items.filter((t) => id(t) === p.highlight)];
@@ -255,13 +201,9 @@ export default function LineChart(props: LineChartProps) {
     <div class="chart" class:well={p.well}>
       {p.legend && keyed.get().length > 0 ? (
         <ul class="legend" class:wrapped={legendCols.get() !== null} style={{ '--legend-cols': legendCols.get() ?? undefined }} aria-hidden="true">
-          {readingHint.text.get() ? (
-            <li class="note hint">{readingHint.text.get()}</li>
-          ) : hover.get() && !compact.get() ? (
-            <li class="note at">{hover.get()!.title}</li>
-          ) : restNote.get() && !hover.get() ? (
-            <li class="note">{restNote.get()}</li>
-          ) : null}
+          {readingHint.text.get() ? <li class="note hint">{readingHint.text.get()}</li>
+            : hover.get() && !compact.get() ? <li class="note at">{hover.get()!.title}</li>
+            : restNote.get() && !hover.get() ? <li class="note">{restNote.get()}</li> : null}
           <For each={keyed.get()} key={(s) => s.id}>
             {(s) => {
               const v = () => (hover.get() ? hover.get()!.rows.find((r) => r.s.id === s().id)?.p.y : latest(s()));
@@ -310,20 +252,12 @@ export default function LineChart(props: LineChartProps) {
         {width.get() > 0 ? (
           <>
             <svg
-              ref={ptr.svgEl}
-              class:picking={picked.get() !== null && !!p.onpick}
-              width={width.get()}
-              height={p.height}
-              role="group"
-              aria-roledescription="chart"
-              aria-label={p.label}
-              tabindex={hasData.get() ? 0 : -1}
-              {...ptr.handlers}
-              onkeydown={onkeydown}
-              onfocus={readingHint.onfocus}
+              ref={ptr.svgEl} class:picking={picked.get() !== null && !!p.onpick} width={width.get()} height={p.height}
+              role="group" aria-roledescription="chart" aria-label={p.label} tabindex={hasData.get() ? 0 : -1}
+              {...ptr.handlers} onkeydown={onkeydown} onfocus={readingHint.onfocus}
               onblur={() => { quiet(); readingHint.clearFocus(); if (!ptr.pinned.peek()) cursor.set(null); }}
             >
-              {p.well ? <rect class="well" x={margin.get().left} y={margin.get().top} width={Math.max(0, width.get() - margin.get().right - margin.get().left)} height={Math.max(0, p.height - margin.get().bottom - margin.get().top)} /> : null}
+              {p.well ? <rect class="well" x={plotLeft()} y={margin.get().top} width={Math.max(0, plotRight() - plotLeft())} height={Math.max(0, plotBottom() - margin.get().top)} /> : null}
               {future.get() ? (
                 <>
                   <rect class="future" x={future.get()!.px} y={future.get()!.top} width={future.get()!.end - future.get()!.px} height={Math.max(0, future.get()!.bottom - future.get()!.top)} />
@@ -331,33 +265,29 @@ export default function LineChart(props: LineChartProps) {
                 </>
               ) : null}
               <g class="grid">
-                <For each={yMinor.get()} key={(t) => t}>{(t) => <line class="minor" x1={margin.get().left} x2={width.get() - margin.get().right} y1={y.get()(t())} y2={y.get()(t())} />}</For>
-                <For each={yTickValues.get()} key={(t) => t}>{(t) => <line x1={margin.get().left} x2={width.get() - margin.get().right} y1={y.get()(t())} y2={y.get()(t())} />}</For>
+                <For each={yMinor.get()} key={(t) => t}>{(t) => <line class="minor" x1={plotLeft()} x2={plotRight()} y1={y.get()(t())} y2={y.get()(t())} />}</For>
+                <For each={yTickValues.get()} key={(t) => t}>{(t) => <line x1={plotLeft()} x2={plotRight()} y1={y.get()(t())} y2={y.get()(t())} />}</For>
               </g>
-              <line class="axis" x1={margin.get().left} x2={width.get() - margin.get().right} y1={p.height - margin.get().bottom} y2={p.height - margin.get().bottom} />
+              <line class="axis" x1={plotLeft()} x2={plotRight()} y1={plotBottom()} y2={plotBottom()} />
               {mark.get() ? (
                 <>
-                  <defs>
-                    <pattern id={`${uid}-hatch`} width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-                      <line class="hatch" x1="0" y1="0" x2="0" y2="4" />
-                    </pattern>
-                  </defs>
-                  <rect x={mark.get()!.px} y={p.height - margin.get().bottom - 6} width={Math.max(0, mark.get()!.end - mark.get()!.px)} height="6" fill={`url(#${uid}-hatch)`} />
-                  <line class="mark-line" x1={mark.get()!.px} x2={mark.get()!.px} y1={margin.get().top - 4} y2={p.height - margin.get().bottom} />
-                  <text class="mark-label" x={mark.get()!.tx} y={margin.get().top - 8} text-anchor={mark.get()!.anchor as 'start' | 'end'}>{mark.get()!.label}</text>
+                  <defs><pattern id={`${uid}-hatch`} width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line class="hatch" x1="0" y1="0" x2="0" y2="4" /></pattern></defs>
+                  <rect x={mark.get()!.px} y={plotBottom() - 6} width={Math.max(0, mark.get()!.end - mark.get()!.px)} height="6" fill={`url(#${uid}-hatch)`} />
+                  <line class="mark-line" x1={mark.get()!.px} x2={mark.get()!.px} y1={margin.get().top - 4} y2={plotBottom()} />
+                  <text class="mark-label" x={mark.get()!.tx} y={margin.get().top - 8} text-anchor={mark.get()!.anchor}>{mark.get()!.label}</text>
                 </>
               ) : null}
               {event.get() ? (
                 <>
-                  <line class="mark-line" x1={event.get()!.px} x2={event.get()!.px} y1={margin.get().top - 4} y2={p.height - margin.get().bottom} />
-                  <text class="mark-label" x={event.get()!.tx} y={event.get()!.ty} text-anchor={event.get()!.anchor as 'start' | 'end'}>{event.get()!.label}</text>
+                  <line class="mark-line" x1={event.get()!.px} x2={event.get()!.px} y1={margin.get().top - 4} y2={plotBottom()} />
+                  <text class="mark-label" x={event.get()!.tx} y={event.get()!.ty} text-anchor={event.get()!.anchor}>{event.get()!.label}</text>
                 </>
               ) : null}
               {future.get()?.label ? <text class="mark-label" x={future.get()!.tx} y={future.get()!.ty}>{future.get()!.label}</text> : null}
               <g class="ticks">
-                <For each={yTickValues.get()} key={(t) => t}>{(t) => <text x={margin.get().left - 8} y={y.get()(t())} dy="0.32em" text-anchor="end">{yFormat.get()(t())}</text>}</For>
-                <For each={xTickValues.get()} key={(t) => t}>{(t) => <text x={x.get()(t())} y={p.height - margin.get().bottom + 16} text-anchor="middle">{xFormat.get()(t())}</text>}</For>
-                {p.xLabel ? <text class="x-label" x={(margin.get().left + width.get() - margin.get().right) / 2} y={p.height - 4} text-anchor="middle">{p.xLabel}</text> : null}
+                <For each={yTickValues.get()} key={(t) => t}>{(t) => <text x={plotLeft() - 8} y={y.get()(t())} dy="0.32em" text-anchor="end">{yFormat.get()(t())}</text>}</For>
+                <For each={xTickValues.get()} key={(t) => t}>{(t) => <text x={x.get()(t())} y={plotBottom() + 16} text-anchor="middle">{xFormat.get()(t())}</text>}</For>
+                {p.xLabel ? <text class="x-label" x={(plotLeft() + plotRight()) / 2} y={p.height - 4} text-anchor="middle">{p.xLabel}</text> : null}
                 {p.yLabel ? <text class="x-label" x="0" y={capInPlot.get() && yTickValues.get().length > 0 ? y.get()(Math.max(...yTickValues.get())) - 14 : 10} dy="0.32em" text-anchor="start">{p.yLabel}</text> : null}
               </g>
 
@@ -365,18 +295,14 @@ export default function LineChart(props: LineChartProps) {
                 <>
                   <defs>
                     <For each={paths.get()} key={(q) => q.s.id}>
-                      {(q) => (
-                        <>
-                          {q().a ? (
-                            <linearGradient id={`${uid}-${q().s.id}`} x1="0" x2="0" y1="0" y2="1">
-                              <stop offset="0" class="area-top" style:stop-color={q().s.color} />
-                              <stop offset="1" style:stop-color={q().s.color} stop-opacity="0" />
-                            </linearGradient>
-                          ) : null}
-                        </>
-                      )}
+                      {(q) => <>{q().a ? (
+                        <linearGradient id={`${uid}-${q().s.id}`} x1="0" x2="0" y1="0" y2="1">
+                          <stop offset="0" class="area-top" style:stop-color={q().s.color} />
+                          <stop offset="1" style:stop-color={q().s.color} stop-opacity="0" />
+                        </linearGradient>
+                      ) : null}</>}
                     </For>
-                    <clipPath id={`${uid}-plot`}><rect x="0" y="0" width={width.get()} height={Math.max(0, p.height - margin.get().bottom + 1)} /></clipPath>
+                    <clipPath id={`${uid}-plot`}><rect x="0" y="0" width={width.get()} height={Math.max(0, plotBottom() + 1)} /></clipPath>
                   </defs>
                   <g clip-path={`url(#${uid}-plot)`}>
                     <For each={bands.get()} key={(q) => q.s.id}>{(q) => <path class="band" d={q().b} style:fill={q().s.color} />}</For>
@@ -392,13 +318,9 @@ export default function LineChart(props: LineChartProps) {
                             <path
                               class="line"
                               class:dashed={s().dashed || s().pattern === 'dash' || s().pattern === 'dashdot'}
-                              class:dotted={s().pattern === 'dot'}
-                              class:thin={s().thin}
-                              class:ghost={s().ghost}
-                              class:context={contextual(s())}
-                              class:emphasis={s().emphasis || (p.highlight !== null && hl())}
-                              d={q().d}
-                              style:stroke={contextual(s()) ? undefined : inkOf(s())}
+                              class:dotted={s().pattern === 'dot'} class:thin={s().thin} class:ghost={s().ghost}
+                              class:context={contextual(s())} class:emphasis={s().emphasis || (p.highlight !== null && hl())}
+                              d={q().d} style:stroke={contextual(s()) ? undefined : inkOf(s())}
                               style:stroke-width={receding.get() && !s().ghost && !s().context ? `${widthOf(s())}px` : undefined}
                               style:stroke-dasharray={dashOf(s(), hl() ? 1.4 : 1)}
                             />
@@ -410,30 +332,19 @@ export default function LineChart(props: LineChartProps) {
                   {p.endDots ? (
                     <For each={lifted(paintOrder(keyed.get(), (s) => s), (s) => s.id)} key={(s) => s.id}>
                       {(s) => {
-                        const pt = () => s().points[s().points.length - 1];
-                        const r = () => (receding.get() && s().id === p.highlight ? 4 : 3);
-                        const ink = () => (contextual(s()) ? 'var(--chart-context)' : inkOf(s()));
-                        const best = () => mergedInto(s().id);
+                        const pt = () => s().points[s().points.length - 1], r = () => dotR(s());
+                        const ink = () => (contextual(s()) ? 'var(--chart-context)' : inkOf(s())), best = () => mergedInto(s().id);
                         const px = () => x.get()(pt()!.x), py = () => y.get()(pt()!.y);
                         const ringR = () => (s().end === 'live' ? r() + LIVE_GROW : r()) + 3;
-                        return (
+                        return <>{pt() && Number.isFinite(pt()!.x) && Number.isFinite(pt()!.y) && Number.isFinite(px()) && Number.isFinite(py()) ? (
                           <>
-                            {pt() && Number.isFinite(pt()!.x) && Number.isFinite(pt()!.y) && Number.isFinite(px()) && Number.isFinite(py()) ? (
-                              <>
-                                {best() ? <g class="marker" data-merged={s().id} transform={`translate(${px()},${py()})`}><BestRing r={ringR()} m={best()!} pulseBase={pulseBase} focusBase={focusBase} /></g> : null}
-                                {s().end === 'failed' ? (
-                                  <path class="end-x" d={`M${px() - r()} ${py() - r()}l${2 * r()} ${2 * r()}m0 ${-2 * r()}l${-2 * r()} ${2 * r()}`} style:stroke={endMarkInk(s().end, ink())} />
-                                ) : s().end === 'stopped' ? (
-                                  <rect class="end-dot" x={px() - r()} y={py() - r()} width={2 * r()} height={2 * r()} style:fill={ink()} />
-                                ) : s().end === 'live' ? (
-                                  <circle class="end-dot end-live" cx={px()} cy={py()} r={r() + LIVE_GROW} style:fill={endMarkInk(s().end, ink())} />
-                                ) : (
-                                  <circle class="end-dot" cx={px()} cy={py()} r={r()} style:fill={ink()} />
-                                )}
-                              </>
-                            ) : null}
+                            {best() ? <g class="marker" data-merged={s().id} transform={`translate(${px()},${py()})`}><BestRing r={ringR()} m={best()!} pulseBase={pulseBase} focusBase={focusBase} /></g> : null}
+                            {s().end === 'failed' ? <path class="end-x" d={`M${px() - r()} ${py() - r()}l${2 * r()} ${2 * r()}m0 ${-2 * r()}l${-2 * r()} ${2 * r()}`} style:stroke={endMarkInk(s().end, ink())} />
+                              : s().end === 'stopped' ? <rect class="end-dot" x={px() - r()} y={py() - r()} width={2 * r()} height={2 * r()} style:fill={ink()} />
+                              : s().end === 'live' ? <circle class="end-dot end-live" cx={px()} cy={py()} r={r() + LIVE_GROW} style:fill={endMarkInk(s().end, ink())} />
+                              : <circle class="end-dot" cx={px()} cy={py()} r={r()} style:fill={ink()} />}
                           </>
-                        );
+                        ) : null}</>;
                       }}
                     </For>
                   ) : null}
@@ -453,33 +364,25 @@ export default function LineChart(props: LineChartProps) {
                   <For each={p.markers} key={(m) => m.label + m.x}>
                     {(m, i) => {
                       const at = () => x.get()(m().x), my = () => y.get()(m().y);
-                      const right = () => at() > width.get() - margin.get().right - 40, left = () => at() < margin.get().left + 40;
-                      return (
-                        <>
-                          {m().x >= xExtent.get()[0] && m().x <= xExtent.get()[1] && Number.isFinite(at()) && Number.isFinite(my()) && merges.get()[i()] == null ? (
-                            <g class="marker" transform={`translate(${at()},${my()})`}>
-                              <BestRing r={4.5} m={m()} pulseBase={pulseBase} focusBase={focusBase} />
-                              {!m().quiet ? <text y="-10" text-anchor={right() ? 'end' : left() ? 'start' : 'middle'} dx={right() ? 6 : left() ? -6 : 0}>{m().label}</text> : null}
-                            </g>
-                          ) : null}
-                        </>
-                      );
+                      const right = () => at() > plotRight() - 40, left = () => at() < plotLeft() + 40;
+                      return <>{m().x >= xExtent.get()[0] && m().x <= xExtent.get()[1] && Number.isFinite(at()) && Number.isFinite(my()) && merges.get()[i()] == null ? (
+                        <g class="marker" transform={`translate(${at()},${my()})`}>
+                          <BestRing r={4.5} m={m()} pulseBase={pulseBase} focusBase={focusBase} />
+                          {!m().quiet ? <text y="-10" text-anchor={right() ? 'end' : left() ? 'start' : 'middle'} dx={right() ? 6 : left() ? -6 : 0}>{m().label}</text> : null}
+                        </g>
+                      ) : null}</>;
                     }}
                   </For>
                   {hover.get() ? (
                     <>
-                      <line class="cursor" class:pinned={ptr.pinned.get()} x1={hover.get()!.px} x2={hover.get()!.px} y1={margin.get().top} y2={p.height - margin.get().bottom} />
+                      <line class="cursor" class:pinned={ptr.pinned.get()} x1={hover.get()!.px} x2={hover.get()!.px} y1={margin.get().top} y2={plotBottom()} />
                       <For each={hover.get()!.rows} key={(r) => r.s.id}>
-                        {(r) => (
-                          <>
-                            {Number.isFinite(r().p.y) && (!p.yLog || r().p.y > 0) && r().p.y >= yShown.get()[0] - 1e-9 ? (
-                              <circle class="dot" cx={x.get()(r().p.x)} cy={y.get()(r().p.y)} r="3.5" style:fill={contextual(r().s) ? 'var(--chart-context)' : r().s.color} />
-                            ) : null}
-                          </>
-                        )}
+                        {(r) => <>{Number.isFinite(r().p.y) && (!p.yLog || r().p.y > 0) && r().p.y >= yShown.get()[0] - 1e-9 ? (
+                          <circle class="dot" cx={x.get()(r().p.x)} cy={y.get()(r().p.y)} r="3.5" style:fill={contextual(r().s) ? 'var(--chart-context)' : r().s.color} />
+                        ) : null}</>}
                       </For>
                       {pill.get() ? (
-                        <g class="pill" transform={`translate(${pill.get()!.cx},${p.height - margin.get().bottom + 4})`}>
+                        <g class="pill" transform={`translate(${pill.get()!.cx},${plotBottom() + 4})`}>
                           <rect x={-pill.get()!.w / 2} y="0" width={pill.get()!.w} height="16" rx="3" />
                           <text y="8" dy="0.32em" text-anchor="middle">{pill.get()!.text}</text>
                         </g>
@@ -494,18 +397,13 @@ export default function LineChart(props: LineChartProps) {
               <div class="end-beat-layer" aria-hidden="true">
                 <For each={liveSeries.get()} key={(s) => s.id}>
                   {(s) => {
-                    const pt = () => s().points[s().points.length - 1];
-                    const d = () => 2 * ((receding.get() && s().id === p.highlight ? 4 : 3) + LIVE_GROW) + 1.5;
+                    const pt = () => s().points[s().points.length - 1], d = () => 2 * (dotR(s()) + LIVE_GROW) + 1.5;
                     const px = () => x.get()(pt()!.x), py = () => y.get()(pt()!.y);
-                    return (
-                      <>
-                        {pt() && Number.isFinite(pt()!.x) && Number.isFinite(pt()!.y) && Number.isFinite(px()) && Number.isFinite(py()) && px() >= 0 && px() <= width.get() && py() >= 0 && py() <= p.height ? (
-                          <span class="end-beat-wrap" style:transform={`translate(${px()}px, ${py()}px)`}>
-                            <span class="end-beat" style:width={`${d()}px`} style:height={`${d()}px`} style:margin-left={`${-d() / 2}px`} style:margin-top={`${-d() / 2}px`} />
-                          </span>
-                        ) : null}
-                      </>
-                    );
+                    return <>{pt() && Number.isFinite(pt()!.x) && Number.isFinite(pt()!.y) && Number.isFinite(px()) && Number.isFinite(py()) && px() >= 0 && px() <= width.get() && py() >= 0 && py() <= p.height ? (
+                      <span class="end-beat-wrap" style:transform={`translate(${px()}px, ${py()}px)`}>
+                        <span class="end-beat" style:width={`${d()}px`} style:height={`${d()}px`} style:margin-left={`${-d() / 2}px`} style:margin-top={`${-d() / 2}px`} />
+                      </span>
+                    ) : null}</>;
                   }}
                 </For>
               </div>

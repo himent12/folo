@@ -20,21 +20,15 @@ function listen(node: EventTarget, type: string): void {
   let counts = roots.get(node);
   if (counts === undefined) roots.set(node, (counts = new Map()));
   const n = counts.get(type);
-  if (n === undefined) {
-    node.addEventListener(type, propagate, { passive: PASSIVE.has(type) });
-    counts.set(type, 1);
-  } else counts.set(type, n + 1);
+  if (n === undefined) { node.addEventListener(type, propagate, { passive: PASSIVE.has(type) }); counts.set(type, 1); }
+  else counts.set(type, n + 1);
 }
 
 function unlisten(node: EventTarget, type: string): void {
-  const counts = roots.get(node);
-  const n = counts?.get(type);
+  const counts = roots.get(node), n = counts?.get(type);
   if (counts === undefined || n === undefined) return;
-  if (n <= 1) {
-    node.removeEventListener(type, propagate);
-    counts.delete(type);
-    if (counts.size === 0) roots.delete(node);
-  } else counts.set(type, n - 1);
+  if (n <= 1) { node.removeEventListener(type, propagate); counts.delete(type); if (counts.size === 0) roots.delete(node); }
+  else counts.set(type, n - 1);
 }
 
 function addRootType(root: EventTarget, types: Set<string>, type: string): void {
@@ -78,9 +72,7 @@ function hasHigherDelegatedTarget(path: EventTarget[], handlerElement: EventTarg
 }
 
 function propagate(this: EventTarget, event: Event): void {
-  const handlerElement = this;
-  const type = event.type;
-  const path = event.composedPath?.() ?? [];
+  const handlerElement = this, type = event.type, path = event.composedPath?.() ?? [];
   let pathIdx = 0;
   const handledAt = handled.get(event);
   if (handledAt !== undefined && handledAt !== handlerElement) {
@@ -108,12 +100,8 @@ function propagate(this: EventTarget, event: Event): void {
           Object.defineProperty(event, 'currentTarget', { configurable: true, get: () => current || ownerDocument });
           defined = true;
         }
-        try {
-          runWithOwner(null, () => h.call(current!, event));
-        } catch (e) {
-          if (error === undefined) error = e;
-          else queueMicrotask(() => { throw e; });
-        }
+        try { runWithOwner(null, () => h.call(current!, event)); }
+        catch (e) { if (error === undefined) error = e; else queueMicrotask(() => { throw e; }); }
       }
       if (event.cancelBubble) break;
       current = ++pathIdx < path.length ? (path[pathIdx] as Element) : null;
@@ -134,10 +122,7 @@ export function setDelegated(el: Element, type: string, handler: unknown): void 
 
 /** Adds an event listener removed with the current owner (defers pointer/touch/wheel on Elements by a microtask). */
 export function on<E extends Event = Event>(
-  target: EventTarget,
-  type: string,
-  handler: (this: EventTarget, e: E) => unknown,
-  options?: AddEventListenerOptions | boolean,
+  target: EventTarget, type: string, handler: (this: EventTarget, e: E) => unknown, options?: AddEventListenerOptions | boolean,
 ): () => void {
   let removed = false;
   const fn = function (this: EventTarget, e: Event) { return runWithOwner(null, () => handler.call(this, e as E)); };
@@ -161,7 +146,6 @@ export function onDocument<K extends keyof DocumentEventMap>(type: K, handler: (
 
 /** Internal: attaches an element `on<type>` attribute (delegated or direct). */
 export function setEvent(el: Element, type: string, handler: unknown, capture?: boolean): void {
-  if (!capture && DELEGATED.has(type)) { setDelegated(el, type, handler); return; }
-  if (handler == null) return;
-  on(el, type, handler as (e: Event) => unknown, capture ? { capture: true } : PASSIVE.has(type) ? { passive: true } : undefined);
+  if (!capture && DELEGATED.has(type)) return setDelegated(el, type, handler);
+  if (handler != null) on(el, type, handler as (e: Event) => unknown, capture ? { capture: true } : PASSIVE.has(type) ? { passive: true } : undefined);
 }
