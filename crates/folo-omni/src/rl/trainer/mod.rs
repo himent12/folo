@@ -20,7 +20,7 @@ use crate::planner::{ObjectAwareBranchScorer, OmniPlannerConfig, plan_with_borro
 
 use super::config::{OmniActorCriticConfig, OmniCollectReport, OmniRlTrainConfig, OmniRlTrainReport};
 use super::episodes::{
-    CachedRlEpisode, OmniRlEpisode, build_cached_episode, encode_single_image, encode_world_dataset_episodes,
+    CachedRlEpisode, OmniRlEpisode, build_cached_episode, encode_single_image, map_encoded_episodes,
     pack_action_history_tensors, pack_collected_actions, pack_context_tensors,
 };
 use super::model::{OmniActorCritic, validate_action_space_compat};
@@ -84,7 +84,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             world_model.to_device(train_cfg.device)?;
         }
         world_model.eval();
-        let episodes = encode_world_dataset_episodes(dataset, &world_model, world_model.device())?;
+        let episodes = map_encoded_episodes(dataset, &world_model, world_model.device(), Ok)?;
         Self::from_episodes(world_model, actor_critic, action_space, train_cfg, episodes)
     }
 

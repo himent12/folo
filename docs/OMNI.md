@@ -538,6 +538,82 @@ The mean return improved for all 12 game and controller seed combinations. As in
 comparison, this measures the combined effect of the loss and representation on a fixed world
 per game. It does not isolate the benefit of pairing alone.
 
+### Fit an actor from recorded motion and rewards
+
+When random play sometimes succeeds, even a failed attempt tells you what an action moves. For
+example, a paddle can miss the ball and still travel in the direction requested. The native
+`OmniActorCritic::fit_from_motion` method estimates which relative positions predict high returns
+and which actions move objects toward those positions. It fits a greedy policy in one pass through
+replay. It needs neither a reward head nor a hand-written object objective.
+
+```rust
+world.eval();
+let policy = OmniActorCritic::fit_from_motion(&world, &dataset.train)?;
+save_omni_actor_critic("actor.folo", &policy, dataset.train.action_space(), None)?;
+```
+
+Use the same world for inference. Choose greedy actions or call
+`OmniReflexRunner::set_actor_only(true)`. The saved file is an ordinary v2 `ObjectRelations`
+actor-critic with one hidden layer. The value head remains at its zero initialization.
+The actor's scale and continuous exploration variance are uncalibrated for stochastic control.
+
+**Requirements.** Use a frozen model with at least two detected classes, and at least two training
+episodes with logged rewards. Include each discrete action or vary every continuous control
+within trajectories. Supply the same action ordering and bounds used to train the world.
+The fit returns an error if it cannot form a nonzero score. It processes one episode at a time
+and retains only the statistics needed to combine episodes.
+
+**How the fit works.** Use the class centers and pair features from
+[the object layout](#ranking-actions-from-the-same-state), with pairs among the first 12 classes.
+For each transition, use the features *before* the action. Accumulate the observed return
+`G_t = reward_t + 0.84 G_(t+1)` backward, stopping at terminations, truncations and episode ends.
+
+1. For each absolute pair feature `x` (horizontal, vertical or radial), let `v` be its variance.
+   With global means and `N` transitions, each episode contributes
+   `c_e = sum_e((x - mean(x)) (G - mean(G))) / N`. Set `c = sum_e(c_e)`. Use the slope
+   `b = c max(c² - sum_e(c_e²), 0) / ((v + 0.001) (1.15 v + 0.0015))`.
+   Removing the terms where an episode multiplies itself favors agreement across trajectories.
+   Compute centered moments and ignore agreement at floating-point roundoff so a constant
+   return cannot turn into a preference when the scores are normalized.
+2. Measure the change in each center coordinate, clipped to ±0.16 to limit jumps. Skip
+   transitions ending in a reset. For discrete actions, subtract the overall mean change
+   from the mean change under each action. For continuous controls, regress the change
+   separately on each control scaled to `[-1, 1]`. Scale each coordinate's effects by
+   `sqrt(clamp(explained_variance / (variance + 0.00001), 0, 1))`. Call the result `M`.
+3. For each pair `i, j` and axis, multiply its signed relation by
+   `(b_axis + b_radial) (M_j - M_i)`. Sum these contributions per action or control.
+   Opposite hidden units encode the score using `SiLU(x) - SiLU(-x) = x`. Layer normalization
+   applies a common positive scale. A discrete policy picks the highest score. A continuous
+   policy applies tanh and maps to the recorded action bounds.
+
+This estimates associations across the replay. Control variation can be within or between
+trajectories. For example, one randomly assigned control per episode is valid. If a control
+is always assigned on runs with a specific drift, the fit can mistake drift for the effect
+of that control. Correlated controls and detection errors can also distort the estimate. The policy cannot infer velocity, remember a
+previous frame, plan around a wall or identify an unseen outcome. Check performance on new
+starts before using it for control.
+
+**One random-play run.** I trained a 64×64 Nano world for each game with RGB, box annotations,
+actions and rewards. Each world used 200 training episodes and 20 validation episodes of random
+play with a 0.2 chance to repeat the last action. Each episode lasted up to 32 steps. The actor fit
+used only the training split. There was no imitation or task-specific objective.
+
+I saved and reloaded each actor, then evaluated greedy pixel-only actions on 512 fresh starts
+per game (seed `37191293`), with three common unscored moves and up to 48 scored decisions.
+The table reports mean total reward in the real simulator. The scripted expert sees game state.
+The size column excludes the world.
+
+| Game | Uniform random | Fitted actor | Scripted expert | Policy file |
+| --- | ---: | ---: | ---: | ---: |
+| Arena | 0.41 | **4.38** | 4.57 | 31.0 KiB |
+| Breakout | 0.75 | **2.52** | 2.73 | 14.2 KiB |
+| Pong | −0.75 | **2.00** | 2.00 | 14.2 KiB |
+| Snake | −0.96 | **−0.08** | 6.41 | 14.3 KiB |
+
+Snake exposes a limitation. It can ignore a requested reversal and ends on a collision.
+An action's average motion gives the actor no way to anticipate that constraint. Each row
+measures one fit with one world and replay dataset. Test on the intended task and detector.
+
 ## CLI quickstart (`folo omni`)
 
 Every `folo omni` subcommand supports `--json` (NDJSON stdout, progress on stderr) and is self-described via

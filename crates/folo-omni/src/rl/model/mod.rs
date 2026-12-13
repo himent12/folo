@@ -6,6 +6,8 @@
 //! soft policy gradients, and sub-ms reflex action selection compile cleanly to
 //! `wasm32-unknown-unknown`.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod motion;
 mod nets;
 mod offline;
 

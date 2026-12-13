@@ -204,6 +204,53 @@ impl OmniPolicyHead {
         }
     }
 
+    /// Embed a linear score over the two signed components of each pair in a
+    /// fresh, single-layer actor. LayerNorm sees a zero mean and divides every
+    /// coordinate by the same positive scale. SiLU(x) - SiLU(-x) is exactly x.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_motion_scores(&self, weights: &[f64], pairs: usize) -> Result<()> {
+        let _guard = folo_core::no_grad();
+        let width = 2 * pairs;
+        let offset = self.feature_dim - 3 * pairs;
+        let outputs = self.action.size();
+        let mut projection = vec![0.; 2 * width * self.feature_dim];
+        let mut scores = vec![0.; outputs * 2 * width];
+        // Scale each direction by the norm of its action responses. This keeps
+        // unrelated pairs out of LayerNorm, even with many classes.
+        let scales: Vec<_> =
+            weights.chunks_exact(outputs).map(|row| row.iter().map(|x| x * x).sum::<f64>().sqrt()).collect();
+        let peak = scales.iter().copied().fold(0., f64::max);
+        ensure_omni!(
+            peak.is_finite() && peak > 0.0,
+            "no usable link between object motion and logged rewards"
+        );
+        let gain = 2. * (outputs as f64 / width as f64).sqrt();
+        for (j, row) in weights.chunks_exact(outputs).enumerate() {
+            if scales[j] == 0. {
+                continue;
+            }
+            let scale = (scales[j] / peak) as f32;
+            projection[j * self.feature_dim + offset + j] = scale;
+            projection[(j + width) * self.feature_dim + offset + j] = -scale;
+            for (a, weight) in row.iter().enumerate() {
+                let at = a * 2 * width + j;
+                scores[at] = (gain * weight / scales[j]) as f32;
+                scores[at + width] = -scores[at];
+            }
+        }
+        let hidden = &self.layers[0].linear;
+        hidden.weight.copy_from(&Tensor::from_vec(projection, [2 * width, self.feature_dim])?)?;
+        if let Some(bias) = &hidden.bias {
+            bias.copy_from(&Tensor::zeros([2 * width]))?;
+        }
+        let out = match &self.head {
+            PolicyOutHead::Discrete { out } => out,
+            PolicyOutHead::Continuous { mean_out, .. } => mean_out,
+        };
+        out.weight.copy_from(&Tensor::from_vec(scores, [outputs, 2 * width])?)?;
+        Ok(())
+    }
+
     /// Action specification of this policy head.
     pub fn action_config(&self) -> &WorldActionConfig {
         &self.action

@@ -70,6 +70,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
     `collect_env_episodes` (Actor or Policy-Guided `OmniPlanner` for all feature layouts).
     `OmniRlTrainConfig::ranked_for_model` compares discrete actions or mirrored continuous controls
     from a shared replay state. Pair it with `OmniActorCriticConfig::ranked_for_model` or use `rl-train --ranked`.
+    `OmniActorCritic::fit_from_motion` fits a greedy actor directly from logged rewards and object movement.
   - **Unified `.folo` persistence (`folo.task = "omni-rl"`, spec v1 & v2)**: `wasm32`-clean byte IO and native atomic
     save/load/inspect preserving live Actor, live `V`/`Q` Critics, slow-EMA target Critics, `ActionSpace`, and
     `ReturnNormalizer` state with full v1 backward compatibility.
@@ -140,6 +141,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/rl/features.rs](src/rl/features.rs) | `OmniRlFeatures` and zero-duplicate-CNN `LegacyPool`, `GeoSpatial` and `ObjectRelations` feature extraction (`ctx`, `state`, `batched_state`, `future`) |
 | [src/rl/dist.rs](src/rl/dist.rs) | `OmniPolicyDist` (DreamerV3 unimix categorical & bounded tanh-Gaussian log-prob, Jacobian, entropy, sampling) |
 | [src/rl/model/mod.rs](src/rl/model/mod.rs), [src/rl/model/nets.rs](src/rl/model/nets.rs) | `OmniPolicyHead`, `OmniCriticNet`, `OmniCriticEnsemble`, `OmniQCriticNet`, `OmniQCriticEnsemble`, `simnorm`, `expected_q_actor_loss`, `OmniActorCritic`, and sub-ms `select_action` |
+| [src/rl/model/motion.rs](src/rl/model/motion.rs) | Native replay fit from action effects on detected centers and the return associated with relative positions |
 | [src/rl/model/offline.rs](src/rl/model/offline.rs) | Distill fully scored action tables into the actor and Q critics, fold fixed input normalization into an independent checkpoint |
 | [src/rl/returns.rs](src/rl/returns.rs) | Survival-weighted `compute_imagination_lambda_returns`, `compute_survival_weights`, and DreamerV3 `ReturnNormalizer` |
 | [src/rl/io.rs](src/rl/io.rs) | `.folo` (`folo.task = "omni-rl"`, v1 & v2) `wasm32`-clean byte IO and native save/load/inspect |
