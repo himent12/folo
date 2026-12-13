@@ -63,6 +63,24 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         Self::with_actor_critic(world_model, actor_critic, action_space, train_cfg, dataset)
     }
 
+    /// Like [`Self::new`], with the fresh actor calibrated on the CPU training replay.
+    /// Standardization is folded into the first layer once, before the first optimizer
+    /// step. The model needs no extra state or preprocessing for deployment.
+    /// Uses only the training observations. Actions and rewards do not enter the
+    /// calibration. This initializer requires the CPU F32 trainer.
+    pub fn new_with_calibrated_actor(
+        world_model: M,
+        ac_cfg: OmniActorCriticConfig,
+        train_cfg: OmniRlTrainConfig,
+        dataset: &dyn WorldDataset,
+    ) -> Result<Self> {
+        ensure_omni!(train_cfg.device.is_cpu(), "actor calibration requires CPU F32");
+        let trainer = Self::new(world_model, ac_cfg, train_cfg, dataset)?;
+        let rows = trainer.episodes.iter().flat_map(|ep| ep.features.chunks_exact(ep.feature_dim));
+        trainer.actor_critic.actor.calibrate_input(rows)?;
+        Ok(trainer)
+    }
+
     /// Construct an [`OmniRlTrainer`] starting from an existing [`OmniActorCritic`].
     pub fn with_actor_critic(
         mut world_model: M,

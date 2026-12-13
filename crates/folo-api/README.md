@@ -24,6 +24,7 @@ Every module but `codes`, `json`, `omni`, `weights` and `world` is private and r
 | `src/bench/` | Benchmarks (`benchmarks.rs`), `catalog.rs`, `entries.rs`, `results.rs`, `loops.rs`, `events.rs` | Vision benchmarks |
 | `src/world/` | World models (`mod.rs`, `datasets.rs`, `runs.rs`, `events.rs`, `models.rs`, `sessions.rs`): environments, episode datasets, world training runs, `WorldEvent` SSE, evaluation/export, interactive sessions and rollouts, `FEATURE_WORLD_MODELS` / `FEATURE_WORLD_WASM` | World models |
 | `src/omni.rs` | Unified Vision-World (`FoloOmniModel`) scales, training configs, step/forecast inference reports, object-aware MPC planning objectives (`OmniPlanObjective`), and 6-axis evaluation reports (`OmniEvalReport`) | |
+| `src/world/rl.rs` | `FEATURE_WORLD_RL`, seeded Omni experiment requests, progress, learning curves, measured simulator returns and replay | World models |
 | `src/cloud.rs` | Providers, connections, offers, instances, a run's `compute` and `cloud`, upload sessions | Cloud compute, Uploads |
 | `src/errors.rs` | `ErrorBody` and `ApiError`: the JSON error body of non-2xx responses (except bodyless RFC 9110 conditional/range statuses `304`, `412`, `416`) | Errors |
 | `src/codes.rs` | `CODES` and `Code::find`: every error code with its HTTP status, CLI exit code and meaning | Errors |

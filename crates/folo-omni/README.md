@@ -68,6 +68,8 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
     zero-duplicate-perception `FuturePyramid` imagination, slow-EMA target critic regularization, optional offline
     TD(λ) critic grounding & behavior-cloning anchor, periodic MPC expert distillation, and Dyna-style
     `collect_env_episodes` (Actor or Policy-Guided `OmniPlanner` for all feature layouts).
+    For a short CPU experiment, `OmniRlTrainer::new_with_calibrated_actor` initializes the first actor
+    layer from the feature means and scales in the frozen replay. The ordinary trainer stays unchanged.
     `OmniRlTrainConfig::ranked_for_model` compares discrete actions or mirrored continuous controls
     from a shared replay state. Pair it with `OmniActorCriticConfig::ranked_for_model` or use `rl-train --ranked`.
     `OmniActorCritic::fit_from_motion` fits a greedy actor directly from logged rewards and object movement.

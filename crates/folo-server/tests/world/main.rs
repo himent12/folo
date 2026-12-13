@@ -351,6 +351,84 @@ async fn mock_world_interactive_sessions_non_mutating_rollout_and_limit() {
 }
 
 #[tokio::test]
+async fn lab_requires_its_own_capability_and_refuses_unbounded_inputs() {
+    let route = "/api/world/rl/experiments";
+    let valid = json!({"environment":"breakout", "seed":42, "iterations":8});
+    let demo = Http::mock_app();
+    let supported = |sys: SystemResponse| sys.features.iter().any(|f| f == FEATURE_WORLD_RL);
+    assert!(!supported(demo.get("/api/system").await));
+    demo.err_post(route, valid.clone(), 501, "not_implemented").await;
+
+    let (_dir, _store, c) = real_world("world-rl-api");
+    assert!(supported(c.get("/api/system").await));
+    c.err_post(route, json!(["arena", 42, 1]), 400, "invalid_body").await;
+    for extra in [
+        json!({"seed": -1}),
+        json!({"seed": 4294967296_u64}),
+        json!({"environment":"drive"}),
+        json!({"environment":{"arena": null}}),
+        json!({"dataset":"/tmp"}),
+        json!({"command":"train"}),
+        json!({"iterations":1.5}),
+    ] {
+        c.err_post(route, merge(valid.clone(), extra), 400, "invalid_body").await;
+    }
+    c.err_post(route, json!({"padding":".".repeat(1024)}), 413, "payload_too_large").await;
+    c.err_post(route, merge(valid, json!({"iterations":33})), 400, "invalid_config").await;
+    c.err_get(&format!("{route}/missing"), 404, "world_rl_not_found").await;
+    c.err_del(&format!("{route}/missing"), 404, "world_rl_not_found").await;
+}
+
+#[tokio::test]
+async fn lab_store_shutdown_drains_a_running_training_worker() {
+    let (_dir, store, c) = real_world("world-rl-shutdown");
+    let route = "/api/world/rl/experiments";
+    let config = json!({"environment":"arena", "seed":42, "iterations":32});
+    let created: WorldRlExperiment = c.created(route, config.clone()).await;
+    let uri = format!("{route}/{}", created.id);
+    // Wait for the real worker to begin fitting before taking the same shutdown
+    // path as Server::serve. No separate cancellation request is sent.
+    let phase = wait_async("RL Lab fitting", Duration::from_secs(10), || async {
+        let cur: WorldRlExperiment = c.get(&uri).await;
+        (cur.phase != WorldRlPhase::Collecting).then_some(cur.phase)
+    })
+    .await;
+    assert!(!phase.is_terminal(), "expected active training, got {phase:?}");
+    tokio::task::spawn_blocking(move || store.shutdown()).await.unwrap();
+    let stopped: WorldRlExperiment = c.get(&uri).await;
+    assert_eq!(stopped.phase, WorldRlPhase::Cancelled);
+    assert!(stopped.report.is_none());
+    c.err_post(route, config, 503, "shutting_down").await;
+}
+
+#[tokio::test]
+async fn lab_cancellation_is_pollable_and_idempotent() {
+    let (_dir, _store, c) = real_world("world-rl-cancel");
+    let route = "/api/world/rl/experiments";
+    let created: WorldRlExperiment =
+        c.created(route, json!({"environment":"breakout", "seed":u32::MAX, "iterations":32})).await;
+    assert_eq!(created.phase, WorldRlPhase::Collecting);
+    assert_eq!(created.config.seed, u32::MAX);
+    let uri = format!("{route}/{}", created.id);
+    let cancel = || common::empty_req("DELETE", &uri);
+    let request: WorldRlExperiment = c.ok(cancel()).await;
+    assert_eq!(request.id, created.id);
+    assert!(request.phase == WorldRlPhase::Cancelling || request.phase.is_terminal());
+    let final_state = wait_async("stop RL Lab", Duration::from_secs(10), || async {
+        let cur: WorldRlExperiment = c.get(&uri).await;
+        cur.phase.is_terminal().then_some(cur)
+    })
+    .await;
+    // A terminal experiment is immutable, including one that won the race with DELETE.
+    if request.phase == WorldRlPhase::Cancelling {
+        assert_eq!(final_state.phase, WorldRlPhase::Cancelled);
+    }
+    assert!(matches!(final_state.phase, WorldRlPhase::Cancelled | WorldRlPhase::Completed));
+    assert_eq!(final_state.report.is_some(), final_state.phase == WorldRlPhase::Completed);
+    assert_eq!(c.ok::<WorldRlExperiment>(cancel()).await, final_state);
+}
+
+#[tokio::test]
 async fn real_store_world_end_to_end_cpu() {
     let (_dir, store, c) = real_world("world-real-e2e");
 

@@ -166,6 +166,38 @@ impl OmniPolicyHead {
         })
     }
 
+    /// Initialize the first projection from frozen training observations only.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn calibrate_input<'a>(&self, rows: impl Iterator<Item = &'a [f32]>) -> Result<()> {
+        let _guard = folo_core::no_grad();
+        let d = self.feature_dim;
+        let mut mean = vec![0_f64; d];
+        let mut m2 = vec![0_f64; d];
+        let mut count = 0_f64;
+        for row in rows {
+            ensure_omni!(row.len() == d, "actor input width mismatch");
+            count += 1.;
+            for (j, &x) in row.iter().enumerate() {
+                ensure_omni!(x.is_finite(), "non-finite replay feature");
+                let x = f64::from(x);
+                let delta = x - mean[j];
+                mean[j] += delta / count;
+                m2[j] += delta * (x - mean[j]);
+            }
+        }
+        ensure_omni!(count > 0., "no replay features to calibrate");
+        // Keep both the inverse scale and the normalized offset bounded for
+        // near-constant features. The shared fold also checks cancellation in F32.
+        let std = m2
+            .iter()
+            .zip(&mean)
+            .map(|(&sum, &m)| (sum / count).sqrt().max(1e-3).max(m.abs() / 32.) as f32)
+            .collect::<Vec<_>>();
+        let mean = mean.into_iter().map(|v| v as f32).collect::<Vec<_>>();
+        let center = Tensor::from_slice(&mean, [1, d])?;
+        with_autocast(false, || super::offline::fold_input(&self.layers[0].linear, &mean, &std, &center))
+    }
+
     /// Floating weight dtype of this Actor head.
     pub fn weight_dtype(&self) -> DType {
         Module::dtype(self)
@@ -269,6 +301,35 @@ impl Module for OmniPolicyHead {
                 f("log_std_out", log_std_out);
             }
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calibrated_actor_matches_centered_replay_including_constant_channels() {
+        let cfg = OmniActorCriticConfig { feature_dim: 3, hidden_dim: 8, ..Default::default() };
+        let actor = OmniPolicyHead::new(&cfg, &mut Rng::seed(17)).unwrap();
+        let layer = &actor.layers[0].linear;
+        let expected = layer
+            .forward(&Tensor::from_slice(&[-1., 0., 1., 1., 0., -1.], [2, 3]).unwrap())
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        let rows = [[1_f32, 1., 5.], [5., 1., 3.]];
+        actor.calibrate_input(rows.iter().map(|row| row.as_slice())).unwrap();
+        let actual = layer
+            .forward(&Tensor::from_slice(rows.as_flattened(), [2, 3]).unwrap())
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        for (a, b) in actual.iter().zip(expected) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+        assert!(actor.calibrate_input(std::iter::empty()).is_err());
+        assert!(actor.calibrate_input(std::iter::once([0., f32::NAN, 0.].as_slice())).is_err());
     }
 }
 

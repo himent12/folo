@@ -119,7 +119,7 @@ impl OmniActorCritic {
     }
 }
 
-fn fold_input(projection: &Linear, mean: &[f32], std: &[f32], center: &Tensor) -> Result<()> {
+pub(super) fn fold_input(projection: &Linear, mean: &[f32], std: &[f32], center: &Tensor) -> Result<()> {
     let bias = projection
         .bias
         .as_ref()

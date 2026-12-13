@@ -6,19 +6,21 @@
 //! `runs` (training config, ODE solvers, runs and best-epoch summaries), `events` (losses, steps,
 //! epochs, horizon metrics, rollout filmstrip samples and `WorldEvent` SSE), `models` (trained world
 //! models, evaluation reports and exports), `sessions` (interactive stepping, reset and counterfactual
-//! branching rollouts) and `tests`.
+//! branching rollouts), `rl` (Omni reinforcement learning experiments) and `tests`.
 
 use serde::{Deserialize, Serialize};
 
 mod datasets;
 mod events;
 mod models;
+mod rl;
 mod runs;
 mod sessions;
 
 pub use datasets::*;
 pub use events::*;
 pub use models::*;
+pub use rl::*;
 pub use runs::*;
 pub use sessions::*;
 

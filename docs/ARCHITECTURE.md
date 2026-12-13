@@ -101,7 +101,7 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 | folo-bench | stress conditions, plans and scores of vision benchmarks, plus the 4-axis world-model and 6-axis unified Vision-World (`omni`) benchmark suites | api, core, data, vision | `Condition`, `plan`, `score`, `ENGINE_VERSION`, `world`, `WORLD_BENCH_ENGINE_VERSION`, `omni`, `OMNI_BENCH_ENGINE_VERSION` | [BENCH.md](BENCH.md), [README](../crates/folo-bench/README.md) |
 | folo-wasm | detectors, tracker, world models, and unified FOLO-Omni models in the browser (wasm-bindgen) | api, core, data, gpu, nn, omni, vision, world | `FoloDetector`, `FoloTracker`, `FoloWorld`, `FoloOmni` (JS), `detector::Detector`, `world::WorldRuntime`, `omni::OmniRuntime` | [WASM.md](WASM.md), [README](../crates/folo-wasm/README.md) |
 | folo-api | the serde types of API.md and the error codes, shared by every service and Desktop | none | `TrainConfig`, `Run`, `RunEvent`, `codes::CODES` | [API.md](API.md), [README](../crates/folo-api/README.md) |
-| folo-server | the HTTP + SSE server, the `Store` trait and the services behind it | api, bench, client, cloud, core, data, gpu, nn, vision, world | `Server`, `Store`, `RealStore`, `MockStore` | [SERVER.md](SERVER.md), [README](../crates/folo-server/README.md) |
+| folo-server | the HTTP + SSE server, the `Store` trait and the services behind it | api, bench, client, cloud, core, data, gpu, nn, omni, vision, world | `Server`, `Store`, `RealStore`, `MockStore` | [SERVER.md](SERVER.md), [README](../crates/folo-server/README.md) |
 | folo-client | blocking HTTP client of API.md; transfers in parts | api | `Client`, `transfer` | [SERVER.md](SERVER.md), [README](../crates/folo-client/README.md) |
 | folo-cloud | cloud compute providers behind one trait | api, client | `Provider`, `providers()`, `runpod`, `colab`, `gcp`, `remote`, `bootstrap` | [CLOUD.md](CLOUD.md), [README](../crates/folo-cloud/README.md) |
 | folo-mcp | the MCP server (rmcp, stdio) over the server's `Store`; the labeling and benchmark operations `folo label` and `folo bench` share | api, client, data, server | `build`, `serve_stdio`, `Backend`, `proxy::HttpStore`, `label::Labels`, `bench::Benchmarks` | [MCP.md](MCP.md), [README](../crates/folo-mcp/README.md) |
@@ -402,7 +402,10 @@ events) and FOLO Desktop share. `codes::CODES` lists every error code with its H
 ### folo-server
 axum + tokio, implementing [API.md](API.md): datasets, models, training runs with live SSE metrics, inference, cloud
 compute, agent labeling, vision benchmarks, and world models (`/api/world/*`: episode datasets, training runs with SSE,
-checkpoints, evaluation, and interactive rollout sessions). Handlers sit on a `Store` trait: `MockStore` for `--mock`, `RealStore`
+checkpoints, evaluation, interactive rollout sessions and bounded Omni policy experiments). The real
+store's `world/rl/` worker fits a pixel world, freezes it for actor-critic training and tests the
+policy in held-out simulations. Studio and Desktop request snapshots through the same API.
+Handlers sit on a `Store` trait: `MockStore` for `--mock`, `RealStore`
 for the engine, and folo-mcp's HTTP-backed store. The real store trains with folo-vision's `Trainer` on one background
 worker thread (a FIFO queue, one run at a time), fans the trainer's events out to SSE subscribers through a per-run
 broadcast channel and persists each run under `<data dir>/runs/<id>/`. `folo serve` runs it and serves the built

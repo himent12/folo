@@ -67,6 +67,7 @@ impl Store for RealStore {
             folo_api::FEATURE_CLOUD,
             folo_api::FEATURE_COLAB_SWARM,
             folo_api::FEATURE_WORLD_MODELS,
+            folo_api::FEATURE_WORLD_RL,
             crate::store::FEATURE_CLOUD_SPOT_RESUME,
         ]
     }

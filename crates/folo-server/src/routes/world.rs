@@ -1,4 +1,4 @@
-//! `/api/world/*` HTTP + SSE route handlers: environments, datasets, training runs + SSE, models, and sessions.
+//! `/api/world/*` HTTP + SSE route handlers: environments, datasets, training runs + SSE, models, sessions and RL Lab.
 
 use std::convert::Infallible;
 
@@ -11,8 +11,8 @@ use axum::response::sse::{Event, Sse};
 use axum::routing::{get, post};
 use folo_api::{
     CreateWorldSession, RegisterWorldDataset, Split, SyntheticWorldDataset, WorldDatasetList, WorldEnvList,
-    WorldEvalRequest, WorldEvent, WorldExportSpec, WorldModelList, WorldResetRequest, WorldRolloutRequest,
-    WorldRunList, WorldStepRequest, WorldTrainConfig,
+    WorldEvalRequest, WorldEvent, WorldExportSpec, WorldModelList, WorldResetRequest, WorldRlConfig,
+    WorldRolloutRequest, WorldRunList, WorldStepRequest, WorldTrainConfig,
 };
 use futures_util::Stream;
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
@@ -55,10 +55,46 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for WorldJson<T> {
     }
 }
 
+// A derived struct deserializer also accepts a positional JSON array. Require
+// a map at this boundary and keep the normal unknown and duplicate field checks.
+struct ExperimentBody(WorldRlConfig);
+
+impl<'de> Deserialize<'de> for ExperimentBody {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Object;
+        impl<'de> serde::de::Visitor<'de> for Object {
+            type Value = ExperimentBody;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an RL experiment configuration object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                WorldRlConfig::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(ExperimentBody)
+            }
+        }
+        d.deserialize_map(Object)
+    }
+}
+
 /// Router mounted under `/api/world`.
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/envs", get(handler!(sync | s | Ok(WorldEnvList { envs: s.worlds()?.list_envs()? }))))
+        .route(
+            "/rl/experiments",
+            post(handler!(created |s, wjson r: ExperimentBody| s.worlds()?.start_rl(r.0)))
+                .layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/rl/experiments/{id}",
+            get(handler!(json | s, id | s.worlds()?.get_rl(id)))
+                .delete(handler!(json | s, id | s.worlds()?.cancel_rl(id))),
+        )
         .route(
             "/datasets",
             get(handler!(json | s | Ok(WorldDatasetList { datasets: s.worlds()?.list_datasets()? })))

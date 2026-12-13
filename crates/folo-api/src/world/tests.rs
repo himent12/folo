@@ -9,6 +9,18 @@ use crate::{Optimizer, codes};
 #[test]
 fn features_enums_and_forward_compat() {
     assert_eq!((FEATURE_WORLD_MODELS, FEATURE_WORLD_WASM), ("world_models", "world_wasm"));
+    assert_eq!(FEATURE_WORLD_RL, "world_rl");
+    assert_eq!(serde_json::from_str::<WorldRlPhase>(r#""future_stage""#).unwrap(), WorldRlPhase::Unknown);
+    assert!(
+        serde_json::from_value::<WorldRlConfig>(json!({
+            "environment":"arena", "seed":4, "iterations":1, "weights":"unused"
+        }))
+        .is_err()
+    );
+    for game in WorldRlEnvironment::ALL {
+        assert_eq!(WorldRlEnvironment::parse(game.as_str()), Some(game));
+        assert_eq!(serde_json::to_value(game).unwrap(), json!(game.as_str()));
+    }
     for arch in WorldArch::ALL {
         assert_eq!(WorldArch::parse(arch.as_str()), Some(arch));
         assert_eq!(serde_json::to_value(arch).unwrap(), json!(arch.as_str()));
@@ -165,6 +177,8 @@ fn sse_events_non_finite_psnr_and_error_codes() {
         ("world_run_not_found", 404, 3),
         ("world_model_not_found", 404, 3),
         ("world_session_not_found", 404, 3),
+        ("world_rl_not_found", 404, 3),
+        ("world_rl_busy", 409, 1),
         ("world_run_active", 409, 1),
         ("world_run_not_active", 409, 1),
         ("world_session_limit", 409, 1),
@@ -188,6 +202,7 @@ fn world_schemas_generate_and_leave_unknown_out() {
         s!(WorldDatasetFormat),
         s!(WorldActionSpace),
         s!(WorldTrainConfig),
+        s!(WorldRlExperiment),
     ] {
         assert!(!sch.to_ascii_lowercase().contains("\"unknown\""), "leaked unknown: {sch}");
     }
