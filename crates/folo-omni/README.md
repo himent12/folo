@@ -71,6 +71,8 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
     `OmniRlTrainConfig::ranked_for_model` compares discrete actions or mirrored continuous controls
     from a shared replay state. Pair it with `OmniActorCriticConfig::ranked_for_model` or use `rl-train --ranked`.
     `OmniActorCritic::fit_from_motion` fits a greedy actor directly from logged rewards and object movement.
+    When rewards are sparse, `--relation-weight 3` lets a discrete actor learn which object pairs to
+    approach or avoid from motion and rewards in scored replay. Use `--bc-weight 0` for random logs.
   - **Unified `.folo` persistence (`folo.task = "omni-rl"`, spec v1 & v2)**: `wasm32`-clean byte IO and native atomic
     save/load/inspect preserving live Actor, live `V`/`Q` Critics, slow-EMA target Critics, `ActionSpace`, and
     `ReturnNormalizer` state with full v1 backward compatibility.
@@ -147,6 +149,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/rl/io.rs](src/rl/io.rs) | `.folo` (`folo.task = "omni-rl"`, v1 & v2) `wasm32`-clean byte IO and native save/load/inspect |
 | [src/rl/episodes.rs](src/rl/episodes.rs), [src/rl/episodes/tests.rs](src/rl/episodes/tests.rs) | Native `OmniRlEpisode` dataset encoding, reset-safe context/history packing, cached feature extraction, and unit tests |
 | [src/rl/trainer/ranking.rs](src/rl/trainer/ranking.rs) | Discrete proposals, survival-weighted targets and policy loss for discrete groups and continuous pairs |
+| [src/rl/trainer/relations.rs](src/rl/trainer/relations.rs) | Learn action effects and reward associations from cached object relations, then guide the actor at replay roots |
 | [src/rl/trainer/mod.rs](src/rl/trainer/mod.rs), [src/rl/trainer/imagination.rs](src/rl/trainer/imagination.rs), [src/rl/trainer/updates.rs](src/rl/trainer/updates.rs) | Native `OmniRlTrainer` (imagination rollouts, `FuturePyramid` features, TD(λ) V/Q critics, PPO / Expected-Q, curiosity, PER, MPC distillation, offline grounding, BC, Dyna `collect_env_episodes`) |
 | [src/io.rs](src/io.rs) | `.folo` (`folo.task = "omni"`) weights, byte IO, inspect, and F16 export |
 | [src/objective/config.rs](src/objective/config.rs) | `OmniObjectiveConfig`, `OmniObjectiveConfig::sota()`, and `OmniObjectiveConfig::sota_v2()` hyperparameters & validation |

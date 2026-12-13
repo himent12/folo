@@ -111,11 +111,11 @@ fn omni_rl_train_sota_geospatial_q_critic_fast_plan_detect_and_rollout() {
             "--output",
             s(&dir.join("ranked.folo")),
         ],
-        "--ranked --iterations 1 --batch-size 3 --no-amp --seed 5 --device cpu",
+        "--ranked --relation-weight 3 --iterations 1 --batch-size 3 --no-amp --seed 5 --device cpu",
     );
     assert_match(
         &ranked,
-        json!({"ranked": true, "feature_mode": "relations", "use_q_critic": true,
+        json!({"ranked": true, "relation_weight": 3.0, "feature_mode": "relations", "use_q_critic": true,
             "batch_size": 3, "horizon": 2, "hidden_dim": 128, "simnorm_groups": 0}),
     );
 

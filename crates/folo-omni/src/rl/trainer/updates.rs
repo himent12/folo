@@ -282,6 +282,11 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             })?
         };
 
+        let guidance = self
+            .relation_prior
+            .as_ref()
+            .map(|prior| prior.targets(imag_feats, self.cfg.batch_size))
+            .transpose()?;
         let mut last_loss_val = 0.0f32;
         let mut last_ent_val = 0.0f32;
 
@@ -341,6 +346,10 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                         .with_ranking(base, || Ok(relative.expect("rollout policy for continuous pairs")))?
                 };
 
+                if let Some(targets) = &guidance {
+                    let loss = targets.loss(&dist)?;
+                    total = total.add(&loss.mul_scalar(self.cfg.relation_weight)?)?;
+                }
                 for (batch_opt, w) in
                     [(bc_batch, self.cfg.bc_weight), (mpc_distill_batch, self.cfg.mpc_distill_weight)]
                 {

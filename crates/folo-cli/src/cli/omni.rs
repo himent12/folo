@@ -380,6 +380,10 @@ define_args! {
         /// Weight on offline behavior-cloning NLL anchor loss [>= 0] (`0` disables).
         #[arg(long, default_value_t = 0.0)]
         pub bc_weight: f32,
+        /// Guide discrete actions using object motion and returns in replay. Requires
+        /// `--ranked` or `--feature-mode relations` and at least two classes. Zero disables it.
+        #[arg(long, default_value_t = 0.0)]
+        pub relation_weight: f32,
         /// ODE denoising steps per imagined frame [>= 1].
         #[arg(long, default_value_t = 1)]
         pub steps: usize,

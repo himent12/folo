@@ -1,6 +1,7 @@
 //! Compare actor-only reward on the same real pixel observations and training budget.
 //! cargo bench -p folo-omni --bench omni_rl -- arena /path/to/arena-nano.folo
 //! Also supports breakout and pong. No dataset or expert labels are used at evaluation.
+//! Append `--sparse SEED` to isolate guidance on one random replay draw with a discrete model.
 
 use std::path::Path;
 use std::time::Instant;
@@ -124,8 +125,7 @@ fn evaluate(game: &str, model: &FoloOmniModel, ac: &OmniActorCritic, eval_seed: 
     scores
 }
 
-fn compare(game: &str, weights: &Path) {
-    let objectives = objectives(game);
+fn compare(game: &str, weights: &Path, sparse: Option<u64>) {
     folo_gpu::request_tensor_cores();
     let device = folo_gpu::init().expect("GPU with AMP support");
     let (mut model, _) = load_omni_weights(weights).unwrap();
@@ -135,6 +135,17 @@ fn compare(game: &str, weights: &Path) {
     assert!(!cfg.latent_space && cfg.memory_channels == 0, "use a pixel model without recurrent memory");
     let continuous = matches!(cfg.action, WorldActionConfig::Continuous { .. });
     let eval_seed = if continuous { CONTINUOUS_SEED } else { DISCRETE_SEED };
+    assert!(!continuous || sparse.is_none(), "--sparse requires a discrete model");
+    let mut common = OmniRlTrainConfig::ranked_for_model(cfg);
+    let mut seeds = &[42, 97, 103, 910][..];
+    let policy = if let Some(seed) = &sparse {
+        seeds = std::slice::from_ref(seed);
+        common.bc_weight = 0.0;
+        PolicyKind::Random { sticky_prob: 0.2 }
+    } else {
+        common.objectives = objectives(game);
+        PolicyKind::Mixed { expert_prob: 0.45, sticky_prob: 0.25, edge_probe_prob: 0.15 }
+    };
     model.to_device(device).unwrap();
     model.eval();
     let tmp = TestDir::new("omni-rl-bench");
@@ -146,19 +157,23 @@ fn compare(game: &str, weights: &Path) {
         fps: 15.0,
         max_steps: 32,
         continuous: Some(continuous),
-        policy: PolicyKind::Mixed { expert_prob: 0.45, sticky_prob: 0.25, edge_probe_prob: 0.15 },
+        policy,
         codec: FrameCodec::RawRgb24,
-        seed: 42 ^ 0x0A11_DA7A,
-        include_boxes: true,
+        seed: sparse.unwrap_or(42) ^ 0x0A11_DA7A,
+        include_boxes: sparse.is_none(),
         ..Default::default()
     };
     write_world_synth(&data, tmp.path()).unwrap();
     let ds = open_world(tmp.path()).unwrap();
-    // Match optimizer settings, imitation weight, rollout budget and evaluation starts.
-    // Only the representation, SimNorm and action comparisons change.
-    let common = OmniRlTrainConfig::ranked_for_model(model.config());
-    for seed in [42, 97, 103, 910] {
-        for ranked in [false, true] {
+    for &seed in seeds {
+        // The sparse comparison changes just the auxiliary weight. Alternate
+        // order across seeds to share cold-start overhead between arms.
+        let mut variants =
+            if sparse.is_some() { [(true, 0.0), (true, 3.0)] } else { [(false, 0.0), (true, 0.0)] };
+        if sparse.is_some() && seed % 2 == 1 {
+            variants.reverse();
+        }
+        for (ranked, relation_weight) in variants {
             let arch = if ranked {
                 OmniActorCriticConfig::ranked_for_model(model.config())
             } else {
@@ -167,7 +182,7 @@ fn compare(game: &str, weights: &Path) {
             let train = OmniRlTrainConfig {
                 iterations: 200,
                 rank_actions: ranked,
-                objectives: objectives.clone(),
+                relation_weight,
                 amp: true,
                 device,
                 seed: seed ^ 0x524C_0001,
@@ -176,26 +191,42 @@ fn compare(game: &str, weights: &Path) {
             let start = Instant::now();
             let mut tr = OmniRlTrainer::new(model.clone_weights().unwrap(), arch, train, &ds.train).unwrap();
             let setup = start.elapsed().as_secs_f64();
-            let start = Instant::now();
-            tr.train().unwrap();
-            let training = start.elapsed().as_secs_f64();
-            let actor = tr.actor_critic();
-            actor.eval();
-            let scores = evaluate(game, &model, actor, eval_seed);
-            let mean = scores.iter().sum::<f32>() / N as f32;
-            println!(
-                "{}",
-                serde_json::json!({"game":game,"continuous":continuous,"ranked":ranked,"seed":seed,"evaluation_seed":eval_seed,
-                "mean_return":mean,"setup_s":setup,"training_s":training,"scores":scores})
-            );
+            let mut training = 0.0;
+            let mut iterations = 0;
+            let chunks = if sparse.is_some() { &[30, 170][..] } else { &[200][..] };
+            for &steps in chunks {
+                let start = Instant::now();
+                let report = tr.train_iterations(steps).unwrap();
+                training += start.elapsed().as_secs_f64();
+                iterations += steps;
+                let actor = tr.actor_critic();
+                actor.eval();
+                let scores = evaluate(game, &model, actor, eval_seed);
+                let mean = scores.iter().sum::<f32>() / N as f32;
+                println!(
+                    "{}",
+                    serde_json::json!({"game":game,"continuous":continuous,"ranked":ranked,"seed":seed,"evaluation_seed":eval_seed,
+                    "replay_seed":data.seed,"sparse":sparse.is_some(),"iterations":iterations,
+                    "relation_weight":relation_weight,"relation_prior_active":report.relation_prior_active,
+                    "mean_return":mean,"setup_s":setup,"training_s":training,"scores":scores})
+                );
+            }
         }
     }
 }
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).filter(|s| s != "--bench").collect();
-    let [game, weights] = args.as_slice() else {
-        eprintln!("cargo bench -p folo-omni --bench omni_rl -- <arena|breakout|pong> <weights.folo>");
-        return;
+    let (game, weights, sparse) = match args.as_slice() {
+        [game, weights] => (game, weights, None),
+        [game, weights, flag, seed] if flag == "--sparse" => {
+            (game, weights, Some(seed.to_str().unwrap().parse().expect("expected a numeric seed")))
+        }
+        _ => {
+            eprintln!(
+                "cargo bench -p folo-omni --bench omni_rl -- <arena|breakout|pong> <weights.folo> [--sparse SEED]"
+            );
+            return;
+        }
     };
-    compare(game.to_str().unwrap(), Path::new(weights));
+    compare(game.to_str().unwrap(), Path::new(weights), sparse);
 }

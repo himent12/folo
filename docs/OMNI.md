@@ -614,6 +614,65 @@ Snake exposes a limitation. It can ignore a requested reversal and ends on a col
 An action's average motion gives the actor no way to anticipate that constraint. Each row
 measures one fit with one world and replay dataset. Test on the intended task and detector.
 
+### Learning which objects matter from replay
+
+With sparse rewards a short rollout often ends before any action pays off. Use
+`--relation-weight` to learn a preference for moving objects closer together or farther apart.
+This works best with a trained detector and exploratory logs where the agent tries each control
+in many different states. For random replay, turn off imitation.
+
+```sh
+folo omni rl-train --weights ./arena-nano.folo --dataset ./arena-random \
+  --output ./policy.folo --ranked --relation-weight 3 --bc-weight 0 --iterations 30 --amp
+```
+
+In Rust, use `OmniRlTrainConfig::ranked().with_bc_weight(0.0).with_relation_weight(3.0)`.
+The extra loss requires discrete actions, `ObjectRelations` and at least two classes. It also works
+without ranking. The default weight is zero. The trainer fits the following estimates once per
+replay pool and refreshes them after Dyna collection.
+
+1. Score the real transitions using the configured objectives. For `NeuralReward`, use the
+   recorded rewards. Compute a short return `G_t = r_t - mean(r) + min(gamma, 0.8) G_{t+1}`
+   over scored episodes. Both termination and truncation cut the trace after the current reward.
+2. For each class pair and axis, let `d` be the signed difference of the gated class centroids.
+   Estimate the effect of each action as its mean `d_t - d_{t+1}` minus the overall mean change.
+   Omit reset transitions and actions with fewer than two remaining observations. Let `C` be
+   the fraction of motion variance explained by action, less `(A - 1) / (M - 1)`, floored at
+   zero for `A` supported actions and `M` motion samples.
+3. Average `-corr(abs(d), G)` across the two axes with weights `C`. This lets a paddle learn
+   to line up with a ball on the axis it controls. For the resulting correlation `q`, multiply
+   each action effect by `sqrt(C) sign(q) max(q² - 1/(N - 1), 0)` over `N` scored transitions.
+   Pairs without evidence contribute zero.
+4. Scale each action vector by `3 / max(its norm, half the largest norm)`. Dot it with the
+   local pair directions at each real root. Train the actor with cross-entropy between the
+   softmax of these scores and its logits restricted to the supported actions, before unimix.
+   Weight each root by `min(1, max(score) - min(score))` so ties contribute no loss.
+
+The prior changes only actor training. The saved actor uses the same features and inference path.
+`report.relation_prior_active` is false when guidance is disabled or replay gives no usable signal.
+Logged associations can be misleading if different actions occur in very different situations, or if
+the goal depends on velocity, a particular distance, or an object outside the first 12 classes.
+
+**Random replay benchmark.** Append `--sparse SEED` to the `omni_rl` benchmark above. For example,
+`cargo bench -p folo-omni --bench omni_rl -- arena ./arena-nano.folo --sparse 241`.
+Each seed draws 200 training episodes with random actions (stickiness 0.2), without box labels.
+Both arms use the ranked actor and critic, `NeuralReward`, no imitation and the same replay,
+initialization and update budget. Only `relation_weight` changes, from 0 to 3.
+
+| Mean real return | 30 updates | 30 with guidance | 200 updates | 200 with guidance |
+| --- | ---: | ---: | ---: | ---: |
+| Arena | 0.49 | **4.18** | 0.54 | **4.47** |
+| Breakout | 0.84 | **2.54** | 0.69 | **2.54** |
+| Pong | 1.21 | **2.00** | 1.42 | **2.00** |
+
+The runs used seeds `241`, `382`, `709`, `886` and the same frozen Nano worlds and 256 evaluation
+starts per game as the discrete benchmark above. Each seed varies both policy initialization and replay. At 200 updates
+guidance improved ten of the twelve paired means and tied twice on Pong. Median training time
+across the twelve runs was 18.4 s without guidance and 18.1 s with it, excluding setup and evaluation.
+The GPU was shared and timings include first-use costs, so treat the small timing difference as noise.
+The detector had already learned the object classes during joint training. This comparison measures
+policy learning with those worlds fixed.
+
 ## CLI quickstart (`folo omni`)
 
 Every `folo omni` subcommand supports `--json` (NDJSON stdout, progress on stderr) and is self-described via
