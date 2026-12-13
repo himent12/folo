@@ -111,14 +111,16 @@ fn wgrad_per_img_desc(d: &Conv2dDesc, ncols: usize, ohow: usize, wn: usize, tran
     let (cin_g, cout_g, hw_in) = (d.c_in / d.groups, d.c_out / d.groups, d.h * d.w);
     let mut gp = GemmDesc::new(cout_g, ncols, ohow, false, trans_b, d.n);
     gp.batch = (d.n, d.groups);
-    gp.lda = ohow;
-    gp.ldb = if trans_b { ohow } else { ncols };
-    gp.ldc = ncols;
+    (gp.lda, gp.ldb, gp.ldc) = (ohow, if trans_b { ohow } else { ncols }, ncols);
     gp.a = BatchStrides { offset: 0, outer: d.c_out * ohow, inner: cout_g * ohow };
     gp.b = BatchStrides { offset: 0, outer: d.c_in * hw_in, inner: cin_g * hw_in };
     gp.c = BatchStrides { offset: 0, outer: wn, inner: cout_g * ncols };
     gp.dtype = d.dtype;
     gp
+}
+
+fn target_groups(threads: usize) -> usize {
+    (512 * 256 / threads).min(1024)
 }
 
 /// Planned weight-gradient launch (pointwise, per-image, or split-K) shared by regular and tensor-core paths.
@@ -171,18 +173,20 @@ pub(crate) fn plan_wgrad_launch(
     let (ohow, np, wn) = (oh * ow, g.k, g.m * g.n * d.groups);
     let (bmu, bnu, bku, tu) = (bm as usize, bn as usize, bk as usize, threads as usize);
     let tiles = g.m.div_ceil(bmu) * g.n.div_ceil(bnu) * d.groups;
+    let plan_img = |min_ct, trans_b| {
+        let (sp, chunk) = plan_wgrad_per_img(d, ohow, tiles, bku, tu, wn, min_ct);
+        (wgrad_per_img_desc(d, g.n, ohow, wn, trans_b), sp, chunk, d.n * sp, d.n * d.groups * sp)
+    };
     let (gp, sp, total_slabs, z_layers, per_img, p, vec_b) = if pointwise {
-        let (sp, chunk_p) = plan_wgrad_per_img(d, ohow, tiles, bku, tu, wn, 8);
-        let gp = wgrad_per_img_desc(d, g.n, ohow, wn, true);
+        let (gp, sp, chunk_p, total_slabs, z_layers) = plan_img(8, true);
         let p = if sp > 1 {
             gemm_params(&gp)?.at(28).uz(sp)?.uz(chunk_p)?.uz(d.n * wn)?
         } else {
             gemm_params(&gp)?
         };
-        (gp, sp, d.n * sp, d.n * d.groups * sp, false, p, ohow.is_multiple_of(4))
+        (gp, sp, total_slabs, z_layers, false, p, ohow.is_multiple_of(4))
     } else {
-        let want = (512 * 256 / tu)
-            .min(1024)
+        let want = target_groups(tu)
             .div_ceil(tiles)
             .min(np.div_ceil(16 * bku))
             .min(MAX_PARTIAL_ELEMS / wn.max(1))
@@ -192,8 +196,7 @@ pub(crate) fn plan_wgrad_launch(
             && d.n.saturating_mul(wn) <= MAX_PARTIAL_ELEMS
             && want >= d.n;
         let (gp, sp, chunk, total_slabs, z_layers) = if per_img {
-            let (sp, chunk_p) = plan_wgrad_per_img(d, ohow, tiles, bku, tu, wn, 16);
-            (wgrad_per_img_desc(d, g.n, ohow, wn, false), sp, chunk_p, d.n * sp, d.n * d.groups * sp)
+            plan_img(16, false)
         } else {
             let ks = np.div_ceil(want.max(1)).next_multiple_of(bku);
             let splits = np.div_ceil(ks);
@@ -265,13 +268,12 @@ fn plan_wgrad_per_img(
     wn: usize,
     min_chunk_tiles: usize,
 ) -> (usize, usize) {
-    let target = (512 * 256 / threads).min(1024);
     let max_sp = ohow
         .div_ceil(min_chunk_tiles * bk)
         .min((MAX_PARTIAL_ELEMS / d.n.saturating_mul(wn).max(1)).max(1))
         .min(65535 / d.n.saturating_mul(d.groups).max(1))
         .max(1);
-    let want = target.div_ceil(tiles.saturating_mul(d.n).max(1)).min(max_sp).max(1);
+    let want = target_groups(threads).div_ceil(tiles.saturating_mul(d.n).max(1)).min(max_sp).max(1);
     if want <= 1 {
         return (1, ohow);
     }
@@ -538,9 +540,7 @@ pub fn conv2d_backward_weight_as(
     let ncols = cin_g * khkw;
     let mut g = GemmDesc::new(cout_g, ncols, np, false, false, 1);
     g.batch = (1, d.groups);
-    g.lda = ohow;
-    g.ldb = ncols;
-    g.ldc = ncols;
+    (g.lda, g.ldb, g.ldc) = (ohow, ncols, ncols);
     g.a = BatchStrides { offset: 0, outer: 0, inner: cout_g * ohow };
     g.b = BatchStrides { offset: 0, outer: 0, inner: cin_g * d.h * d.w };
     g.c = BatchStrides { offset: 0, outer: 0, inner: cout_g * ncols };

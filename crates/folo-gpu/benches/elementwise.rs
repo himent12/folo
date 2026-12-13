@@ -9,17 +9,14 @@ fn main() {
     let Some(ctx) = common::init_ctx("elementwise") else { return };
     let n = 1 << 26; // 64 Mi f32 = 256 MiB
     let bytes = (n * 4) as f64;
-    let (a, b, c) = (
-        common::alloc_zeroed(&ctx, DType::F32.bytes(n)),
-        common::alloc_zeroed(&ctx, DType::F32.bytes(n)),
-        ctx.alloc(DType::F32.bytes(n)).unwrap(),
-    );
+    let [a, b] = [0; 2].map(|_| common::alloc_zeroed(&ctx, DType::F32.bytes(n)));
+    let c = ctx.alloc(DType::F32.bytes(n)).unwrap();
     let bias = common::alloc_zeroed(&ctx, 4 * 256);
-    println!("{:<44} {:>9} {:>9}", "case (64 Mi f32)", "ms", "GB/s");
+    println!("{:<44} {:>10} {:>10}", "case (64 Mi f32)", "ms", "GB/s");
     let run = |name: &str, traffic: f64, f: &mut dyn FnMut()| {
-        let secs = common::time_ctx(&ctx, 0.15, 3, 1, 3, 500, f);
-        println!("{name:<44} {:>9.3} {:>9.0}", secs * 1e3, traffic / secs / 1e9);
+        common::row(44, (3, 0), name, common::time_ctx(&ctx, common::EW, f), traffic);
     };
+
     run("buffer copy (reference)", 2.0 * bytes, &mut || ctx.copy(a.raw(), 0, c.raw(), 0, bytes as u64));
     for op in [UnaryOp::Relu, UnaryOp::Silu, UnaryOp::Exp] {
         run(&format!("unary {op:?}"), 2.0 * bytes, &mut || {
@@ -69,10 +66,8 @@ fn main() {
         layout::upsample_nearest2d(&ctx, a.raw(), c.raw(), 1024, 128, 128, 256, 256, DType::F32).unwrap();
     });
 
-    let on = 1usize << 24;
-    let obytes = (on * 4) as f64;
-    let d = common::alloc_zeroed(&ctx, DType::F32.bytes(on));
-    let flag = common::alloc_zeroed(&ctx, 4);
+    let (on, obytes) = (1usize << 24, ((1usize << 24) * 4) as f64);
+    let (d, flag) = (common::alloc_zeroed(&ctx, DType::F32.bytes(on)), common::alloc_zeroed(&ctx, 4));
     let f1 = ctx.upload(bytemuck::cast_slice(&[0.5f32])).unwrap();
     let f2 = ctx.upload(bytemuck::cast_slice(&[2.0f32])).unwrap();
     let adamw = common::adamw_sample();
@@ -83,20 +78,11 @@ fn main() {
         optim::unscale_check(&ctx, a.raw(), on, 0.5, flag.raw()).unwrap();
     });
 
-    let chunk_n = on / 16;
-    let mk16 = || (0..16).map(|_| common::alloc_zeroed(&ctx, DType::F32.bytes(chunk_n))).collect::<Vec<_>>();
-    let (many_p, many_g, many_s0, many_s1) = (mk16(), mk16(), mk16(), mk16());
-    let items: Vec<_> = (0..16)
-        .map(|i| optim::ManyItem {
-            p: many_p[i].raw(),
-            g: many_g[i].raw(),
-            s0: Some(many_s0[i].raw()),
-            s1: Some(many_s1[i].raw()),
-            n: chunk_n,
-        })
-        .collect();
-    let xs: Vec<_> = many_p.iter().map(|b| (b.raw(), chunk_n)).collect();
-    let part = ctx.alloc(DType::F32.bytes(optim::norm_partials_len(&[chunk_n; 16]))).unwrap();
+    let lens = [on / 16; 16];
+    let many = common::alloc_many_optim(&ctx, &lens);
+    let items = common::many_items(&many, &lens);
+    let xs: Vec<_> = many[0].iter().map(|b| (b.raw(), on / 16)).collect();
+    let part = ctx.alloc(DType::F32.bytes(optim::norm_partials_len(&lens))).unwrap();
     run("adamw step many (16 x 1 Mi f32)", 7.0 * obytes, &mut || {
         optim::optimizer_step_many(&ctx, &adamw, &items).unwrap();
     });

@@ -386,18 +386,14 @@ impl GpuContext {
             .map(|path| crate::pipeline_cache::DiskCache::open(&device, &adapter.get_info(), path));
         let dummy = super::device_buf(&device, "folo-gpu dummy", 256, wgpu::BufferUsages::STORAGE, false);
         let vram = Arc::new(VramCounters::default());
-        let soft_limit = std::env::var(super::ENV_VRAM_SOFT_LIMIT_MB)
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
+        let soft_limit = super::env_parse::<u64>(super::ENV_VRAM_SOFT_LIMIT_MB)
             .map(|mb| mb.saturating_mul(1 << 20))
             .unwrap_or_else(|| super::default_vram_soft_limit(summary.memory_bytes));
         vram.soft_limit_bytes.store(soft_limit, Ordering::Relaxed);
         let pool = BufferPool::with_vram(2 << 30, vram.clone());
         let retired = pool.retired_flag();
-        let env_flush = std::env::var(ENV_FLUSH_EVERY).ok().and_then(|v| v.parse::<u32>().ok());
-        let wait_spin_ns = std::env::var(super::ENV_WAIT_SPIN_US)
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
+        let env_flush = super::env_parse::<u32>(ENV_FLUSH_EVERY);
+        let wait_spin_ns = super::env_parse::<u64>(super::ENV_WAIT_SPIN_US)
             .map_or(super::DEFAULT_WAIT_SPIN.as_nanos() as u64, |us| us.saturating_mul(1000));
         let ctx = Self {
             inner: Arc::new(Inner {

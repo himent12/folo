@@ -9,7 +9,7 @@
 //!   `F32` via `conv2d_backward_weight_as(dY, X)` (2.25× fewer MACs) and folds `4×4 -> 3×3` into `dW`.
 
 use super::forward::ConvInput;
-use super::{Conv2dDesc, conv2d, conv2d_backward_weight_as, split};
+use super::{Conv2dDesc, check_strided_input, conv2d, conv2d_backward_weight_as, split};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
@@ -106,6 +106,29 @@ pub struct Up2xDesc {
     pub dtype: DType,
 }
 
+impl Up2xDesc {
+    fn scaled_hw(&self, op: &str) -> Result<(usize, usize)> {
+        Ok((
+            self.h.checked_mul(2).ok_or_else(|| shape_err(format!("{op}: 2*H overflows")))?,
+            self.w.checked_mul(2).ok_or_else(|| shape_err(format!("{op}: 2*W overflows")))?,
+        ))
+    }
+
+    fn desc4(&self, oh2: usize, ow2: usize) -> Conv2dDesc {
+        Conv2dDesc {
+            n: self.n,
+            c_in: self.c_out,
+            h: oh2,
+            w: ow2,
+            c_out: self.c_in,
+            groups: 1,
+            win: Window2d::square(4, 2, 1),
+            act: UnaryOp::Identity,
+            dtype: self.dtype,
+        }
+    }
+}
+
 /// Forward `Conv3x3(Upsample2x(x), weight, bias)` via 4-quadrant `2×2` implicit GEMM.
 pub fn conv2d_up2x(
     ctx: &GpuContext,
@@ -116,21 +139,18 @@ pub fn conv2d_up2x(
     y: &wgpu::Buffer,
 ) -> Result<()> {
     check_dtype(ctx, u.dtype, "conv2d_up2x")?;
-    let oh2 = u.h.checked_mul(2).ok_or_else(|| shape_err("conv2d_up2x: 2*H overflows"))?;
-    let ow2 = u.w.checked_mul(2).ok_or_else(|| shape_err("conv2d_up2x: 2*W overflows"))?;
+    let (oh2, ow2) = u.scaled_hw("conv2d_up2x")?;
     let out_elems = prod(&[u.n, u.c_out, oh2, ow2])?;
     let image = prod(&[u.c_in, u.h, u.w])?;
-    if u.n > 1 && at.n_stride < image {
-        return Err(shape_err(format!("conv2d_up2x: images {} apart overlap ({image})", at.n_stride)));
-    }
-    let last_x = match u.n.checked_sub(1) {
-        Some(last_img) if image > 0 => last_img
-            .checked_mul(at.n_stride)
-            .and_then(|v| v.checked_add(at.offset)?.checked_add(image))
-            .ok_or_else(|| shape_err("conv2d_up2x: input extent overflows"))?,
-        _ => 0,
-    };
-    check_buf(x, last_x, u.dtype, "conv2d_up2x input")?;
+    check_strided_input(
+        ("conv2d_up2x", "conv2d_up2x input"),
+        x,
+        u.n,
+        image,
+        at.offset,
+        at.n_stride,
+        u.dtype,
+    )?;
     check_buf(weight, prod(&[u.c_out, u.c_in, 9])?, u.dtype, "conv2d_up2x weight")?;
     if let Some(b) = bias {
         check_buf(b, u.c_out, u.dtype, "conv2d_up2x bias")?;
@@ -148,23 +168,16 @@ pub fn conv2d_up2x(
     }
     let pairs = prod(&[u.c_out, u.c_in])?;
     let wq = if pairs > 0 {
-        let wq_elems = prod(&[4, pairs, 4])?;
-        let buf = ctx.alloc(u.dtype.bytes(wq_elems))?;
-        let pack_k = ctx.kernel(&UP2X_PACK, Spec::new().f16(u.dtype == DType::F16))?;
-        ctx.dispatch(
-            &pack_k,
-            &[weight, buf.raw()],
-            &Params::new().uz(pairs)?,
-            ctx.grid_1d(pairs as u64, 256)?,
-        )?;
+        let buf = ctx.alloc(u.dtype.bytes(prod(&[4, pairs, 4])?))?;
+        let k = ctx.kernel(&UP2X_PACK, Spec::new().f16(u.dtype == DType::F16))?;
+        ctx.dispatch(&k, &[weight, buf.raw()], &Params::new().uz(pairs)?, ctx.grid_1d(pairs as u64, 256)?)?;
         Some(buf)
     } else {
         None
     };
     let wq_raw = wq.as_ref().map_or(ctx.dummy(), |b| b.raw());
 
-    let hw = prod(&[u.h, u.w])?;
-    let k_dim = prod(&[u.c_in, 4])?;
+    let (hw, k_dim) = (prod(&[u.h, u.w])?, prod(&[u.c_in, 4])?);
     let d = Conv2dDesc {
         n: u.n,
         c_in: u.c_in,
@@ -172,21 +185,17 @@ pub fn conv2d_up2x(
         w: u.w,
         c_out: u.c_out,
         groups: 1,
-        win: Window2d { kernel: (2, 2), stride: (1, 1), padding: (0, 0), dilation: (1, 1) },
+        win: Window2d::square(2, 1, 0),
         act: UnaryOp::Identity,
         dtype: u.dtype,
     };
     let mut g = GemmDesc::new(u.c_out, hw, k_dim, false, false, u.n);
     g.batch = (u.n, 4);
-    g.lda = k_dim;
-    g.ldb = hw;
-    g.ldc = 4 * hw;
+    (g.lda, g.ldb, g.ldc) = (k_dim, hw, 4 * hw);
     g.a = BatchStrides { offset: 0, outer: 0, inner: u.c_out * k_dim };
     g.b = BatchStrides { offset: at.offset, outer: at.n_stride, inner: 0 };
     g.c = BatchStrides { offset: 0, outer: u.c_out * 4 * hw, inner: 0 };
-    g.bias_strides = BatchStrides { offset: 0, outer: 0, inner: 0 };
     g.bias = if bias.is_some() { GemmBias::Row } else { GemmBias::None };
-    g.act = UnaryOp::Identity;
     g.dtype = u.dtype;
 
     if u.dtype == DType::F16
@@ -216,8 +225,7 @@ pub fn conv2d_up2x_backward_input(
     gx: &wgpu::Buffer,
 ) -> Result<()> {
     check_dtype(ctx, u.dtype, "conv2d_up2x_backward_input")?;
-    let oh2 = u.h.checked_mul(2).ok_or_else(|| shape_err("conv2d_up2x_backward_input: 2*H overflows"))?;
-    let ow2 = u.w.checked_mul(2).ok_or_else(|| shape_err("conv2d_up2x_backward_input: 2*W overflows"))?;
+    let (oh2, ow2) = u.scaled_hw("conv2d_up2x_backward_input")?;
     let total_x = prod(&[u.n, u.c_in, u.h, u.w])?;
     check_buf(grad, prod(&[u.n, u.c_out, oh2, ow2])?, u.dtype, "conv2d_up2x_backward_input grad")?;
     check_buf(weight, prod(&[u.c_out, u.c_in, 9])?, u.dtype, "conv2d_up2x_backward_input weight")?;
@@ -231,25 +239,10 @@ pub fn conv2d_up2x_backward_input(
     }
     let pairs = prod(&[u.c_out, u.c_in])?;
     let wdx = ctx.alloc(u.dtype.bytes(prod(&[pairs, 16])?))?;
-    let pack_k = ctx.kernel(&UP2X_DX_PACK, Spec::new().f16(u.dtype == DType::F16))?;
-    ctx.dispatch(
-        &pack_k,
-        &[weight, wdx.raw()],
-        &Params::new().uz(pairs)?.uz(u.c_in)?.uz(u.c_out)?,
-        ctx.grid_1d(pairs as u64, 256)?,
-    )?;
-    let d4 = Conv2dDesc {
-        n: u.n,
-        c_in: u.c_out,
-        h: oh2,
-        w: ow2,
-        c_out: u.c_in,
-        groups: 1,
-        win: Window2d::square(4, 2, 1),
-        act: UnaryOp::Identity,
-        dtype: u.dtype,
-    };
-    conv2d(ctx, &d4, grad, wdx.raw(), None, gx).map(drop)
+    let k = ctx.kernel(&UP2X_DX_PACK, Spec::new().f16(u.dtype == DType::F16))?;
+    let p = Params::new().uz(pairs)?.uz(u.c_in)?.uz(u.c_out)?;
+    ctx.dispatch(&k, &[weight, wdx.raw()], &p, ctx.grid_1d(pairs as u64, 256)?)?;
+    conv2d(ctx, &u.desc4(oh2, ow2), grad, wdx.raw(), None, gx).map(drop)
 }
 
 /// Weight gradient of [`conv2d_up2x`]: exact `4×4, stride=2, pad=1` weight-grad cross-correlation in F32
@@ -266,8 +259,7 @@ pub fn conv2d_up2x_backward_weight_as(
     if out != DType::F32 && out != u.dtype {
         return Err(GpuError::DType { op: "conv2d_up2x_backward_weight output", dtype: out });
     }
-    let oh2 = u.h.checked_mul(2).ok_or_else(|| shape_err("conv2d_up2x_backward_weight: 2*H overflows"))?;
-    let ow2 = u.w.checked_mul(2).ok_or_else(|| shape_err("conv2d_up2x_backward_weight: 2*W overflows"))?;
+    let (oh2, ow2) = u.scaled_hw("conv2d_up2x_backward_weight")?;
     let wn = prod(&[u.c_out, u.c_in, 9])?;
     check_buf(x, prod(&[u.n, u.c_in, u.h, u.w])?, u.dtype, "conv2d_up2x_backward_weight input")?;
     check_buf(grad, prod(&[u.n, u.c_out, oh2, ow2])?, u.dtype, "conv2d_up2x_backward_weight grad")?;
@@ -281,23 +273,8 @@ pub fn conv2d_up2x_backward_weight_as(
     }
     let pairs = prod(&[u.c_out, u.c_in])?;
     let g4 = ctx.alloc(DType::F32.bytes(prod(&[pairs, 16])?))?;
-    let d4 = Conv2dDesc {
-        n: u.n,
-        c_in: u.c_out,
-        h: oh2,
-        w: ow2,
-        c_out: u.c_in,
-        groups: 1,
-        win: Window2d::square(4, 2, 1),
-        act: UnaryOp::Identity,
-        dtype: u.dtype,
-    };
-    conv2d_backward_weight_as(ctx, &d4, grad, x, g4.raw(), DType::F32)?;
-    let fold_k = ctx.kernel(&UP2X_DW_FOLD, Spec::new().f16(out == DType::F16))?;
-    ctx.dispatch(
-        &fold_k,
-        &[g4.raw(), gw],
-        &Params::new().uz(pairs)?.uz(u.c_in)?.uz(u.c_out)?,
-        ctx.grid_1d(pairs as u64, 256)?,
-    )
+    conv2d_backward_weight_as(ctx, &u.desc4(oh2, ow2), grad, x, g4.raw(), DType::F32)?;
+    let k = ctx.kernel(&UP2X_DW_FOLD, Spec::new().f16(out == DType::F16))?;
+    let p = Params::new().uz(pairs)?.uz(u.c_in)?.uz(u.c_out)?;
+    ctx.dispatch(&k, &[g4.raw(), gw], &p, ctx.grid_1d(pairs as u64, 256)?)
 }

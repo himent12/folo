@@ -9,7 +9,7 @@ use folo_gpu::{DType, GpuContext, UnaryOp};
 
 fn bench_cfg(ctx: &GpuContext, d: &Conv2dDesc, cfg: Option<CoopConfig>) -> (f64, f64) {
     let (x, w, b, y) = common::alloc_conv_bufs(ctx, d);
-    let secs = common::time_ctx(ctx, 0.15, 3, 1, 3, 200, || match cfg {
+    let secs = common::time_ctx(ctx, common::GEMM, || match cfg {
         Some(c) => {
             coop::conv2d(ctx, d, d.dtype, x.raw(), w.raw(), Some(b.raw()), y.raw(), Some(c)).unwrap();
         }
@@ -17,12 +17,12 @@ fn bench_cfg(ctx: &GpuContext, d: &Conv2dDesc, cfg: Option<CoopConfig>) -> (f64,
             conv::conv2d(ctx, d, x.raw(), w.raw(), Some(b.raw()), y.raw()).unwrap();
         }
     });
-    (secs * 1e3, d.flops().unwrap() / secs / 1e9)
+    (secs, d.flops().unwrap())
 }
 
 fn main() {
     let Some(ctx) = common::init_ctx("conv") else { return };
-    println!("{:<44} {:>9} {:>9}", "case", "ms", "GFLOPS");
+    println!("{:<44} {:>10} {:>10}", "case", "ms", "GFLOPS");
     let base = Conv2dDesc {
         n: 8,
         c_in: 64,
@@ -41,17 +41,16 @@ fn main() {
         ("dw 3x3 s1  8x128x80x80", Conv2dDesc { c_in: 128, groups: 128, ..base.clone() }),
     ];
     for (name, d) in &cases {
-        let (ms, gf) = bench_cfg(&ctx, d, None);
-        println!("{name:<44} {ms:>9.3} {gf:>9.0}");
+        let (s, f) = bench_cfg(&ctx, d, None);
+        common::row(44, (3, 0), name, s, f);
     }
     if ctx.caps().shader_f16 {
-        let tc = ctx.tensor_cores();
-        ctx.set_tensor_cores(false);
-        for (name, d) in &cases {
-            let (ms, gf) = bench_cfg(&ctx, &Conv2dDesc { dtype: DType::F16, ..d.clone() }, None);
-            println!("{:<44} {ms:>9.3} {gf:>9.0}", format!("f16 {name}"));
-        }
-        ctx.set_tensor_cores(tc);
+        common::with_tensor_cores(&ctx, false, || {
+            for (name, d) in &cases {
+                let (s, f) = bench_cfg(&ctx, &Conv2dDesc { dtype: DType::F16, ..d.clone() }, None);
+                common::row(44, (3, 0), &format!("f16 {name}"), s, f);
+            }
+        });
     }
     if !ctx.caps().coop_f16 {
         println!("tensor cores: {}", ctx.tensor_cores_status());
@@ -79,20 +78,14 @@ fn main() {
     ]);
     for (name, d) in &tc_cases {
         ctx.set_tensor_cores(false);
-        let (ms0, _) = bench_cfg(&ctx, d, None);
+        let (s0, _) = bench_cfg(&ctx, d, None);
         ctx.set_tensor_cores(true);
-        let (ms, gf) = bench_cfg(&ctx, d, None);
-        println!("{name:<44} {ms:>9.3} {gf:>9.0}   (regular f16 {ms0:.3} ms)");
-        if std::env::var("FOLO_CONV_TUNE").is_ok() {
-            for c in [
-                CoopConfig::C128X128,
-                CoopConfig::C64X128,
-                CoopConfig::C64X64,
-                CoopConfig::C32X128,
-                CoopConfig::C16X256,
-            ] {
-                let (ms, gf) = bench_cfg(&ctx, d, Some(c));
-                println!("{:<44} {ms:>9.3} {gf:>9.0}", format!("    {}x{}x{}", c.bm, c.bn, c.bk));
+        let (s, f) = bench_cfg(&ctx, d, None);
+        println!("{name:<44} {:>10.3} {:>10.0}   (regular f16 {:.3} ms)", s * 1e3, f / s / 1e9, s0 * 1e3);
+        if common::env_flag("FOLO_CONV_TUNE") {
+            for c in common::COOP_CONFIGS {
+                let (s, f) = bench_cfg(&ctx, d, Some(c));
+                common::row(44, (3, 0), &format!("    {}x{}x{}", c.bm, c.bn, c.bk), s, f);
             }
         }
     }

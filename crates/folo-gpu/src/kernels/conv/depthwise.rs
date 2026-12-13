@@ -46,18 +46,21 @@ fn emit_store4(
     vec4: bool,
     v_idx: &str,
     (s_base, col, lim): (&str, &str, &str),
-    vals: [&str; 4],
+    val: impl Fn(usize) -> String,
 ) {
     if vec4 {
         let _ = writeln!(
             s,
             "  {arr}[{v_idx}] = vec4<T>(vec4<f32>({}, {}, {}, {}));",
-            vals[0], vals[1], vals[2], vals[3]
+            val(0),
+            val(1),
+            val(2),
+            val(3)
         );
     } else {
-        let _ = writeln!(s, "  let out = {s_base};\n  {arr}[out] = T({});", vals[0]);
-        for (k, v) in vals.iter().enumerate().skip(1) {
-            let _ = writeln!(s, "  if ({col} + {k}u < {lim}) {{ {arr}[out + {k}u] = T({v}); }}");
+        let _ = writeln!(s, "  let out = {s_base};\n  {arr}[out] = T({});", val(0));
+        for k in 1..4 {
+            let _ = writeln!(s, "  if ({col} + {k}u < {lim}) {{ {arr}[out + {k}u] = T({}); }}", val(k));
         }
     }
 }
@@ -137,32 +140,14 @@ fn gen_dw_tiled(spec: &Spec, grad: bool) -> String {
     }
     let v_idx = format!("(nc * {out_h} + out_y) * ({out_w} / 4u) + (out_x0 / 4u)");
     let s_base = format!("(nc * {out_h} + out_y) * {out_w} + out_x0");
-    if grad {
-        s.push_str("    }\n    if (m + 1u < MULT) { workgroupBarrier(); }\n  }\n  if (!valid_tile || out_y >= h || out_x0 >= w) { return; }\n");
-        emit_store4(
-            &mut s,
-            "GX",
-            vec4_out,
-            &v_idx,
-            (&s_base, "out_x0", out_w),
-            ["acc0", "acc1", "acc2", "acc3"],
-        );
+    s.push_str(if grad {
+        "    }\n    if (m + 1u < MULT) { workgroupBarrier(); }\n  }\n  if (!valid_tile || out_y >= h || out_x0 >= w) { return; }\n"
     } else {
-        s.push_str("  var b = 0.0; if (HAS_BIAS) { b = f32(BIAS[co]); } let alpha = pf(6u);\n");
-        emit_store4(
-            &mut s,
-            "Y",
-            vec4_out,
-            &v_idx,
-            (&s_base, "out_x0", out_w),
-            [
-                "unary1(ACT, acc0 + b, alpha)",
-                "unary1(ACT, acc1 + b, alpha)",
-                "unary1(ACT, acc2 + b, alpha)",
-                "unary1(ACT, acc3 + b, alpha)",
-            ],
-        );
-    }
+        "  var b = 0.0; if (HAS_BIAS) { b = f32(BIAS[co]); } let alpha = pf(6u);\n"
+    });
+    emit_store4(&mut s, if grad { "GX" } else { "Y" }, vec4_out, &v_idx, (&s_base, "out_x0", out_w), |k| {
+        if grad { format!("acc{k}") } else { format!("unary1(ACT, acc{k} + b, alpha)") }
+    });
     s.push_str("}\n");
     s
 }
@@ -200,18 +185,11 @@ fn gen_depthwise(spec: &Spec) -> String {
         }
         taps.push_str("  } }\n");
     }
-    taps.push_str("}\nfn store(acc: ptr<function, array<f32, DW_VX>>, out: u32, ox0: u32, ow: u32, b: f32) {\n  let alpha = pf(6u);\n");
-    if vec4_out {
-        taps.push_str("  Y[out / 4u] = vec4<T>(vec4<f32>(unary1(ACT, (*acc)[0] + b, alpha), unary1(ACT, (*acc)[1] + b, alpha), unary1(ACT, (*acc)[2] + b, alpha), unary1(ACT, (*acc)[3] + b, alpha)));\n}\n");
-    } else {
-        for v in 0..DW_VX {
-            let _ = writeln!(
-                taps,
-                "  if (ox0 + {v}u < ow) {{ Y[out + {v}u] = T(unary1(ACT, (*acc)[{v}] + b, alpha)); }}"
-            );
-        }
-        taps.push_str("}\n");
-    }
+    taps.push_str("}\nfn store(acc: ptr<function, array<f32, DW_VX>>, out_b: u32, ox0: u32, ow: u32, b: f32) {\n  let alpha = pf(6u);\n");
+    emit_store4(&mut taps, "Y", vec4_out, "out_b / 4u", ("out_b", "ox0", "ow"), |k| {
+        format!("unary1(ACT, (*acc)[{k}] + b, alpha)")
+    });
+    taps.push_str("}\n");
     let body = include_str!("../../shaders/depthwise.wgsl").replace(
         "var<storage, read_write> Y: array<T>;",
         &format!("var<storage, read_write> Y: array<{}>;", if vec4_out { "vec4<T>" } else { "T" }),
@@ -337,14 +315,9 @@ fn gen_depthwise_grad(spec: &Spec) -> String {
                 s.push_str("    } }\n");
             }
             s.push_str("  }\n");
-            emit_store4(
-                &mut s,
-                "GX",
-                vec4_out,
-                "i",
-                ("(nc * h + iy) * w + ix0", "ix0", "w"),
-                ["acc0", "acc1", "acc2", "acc3"],
-            );
+            emit_store4(&mut s, "GX", vec4_out, "i", ("(nc * h + iy) * w + ix0", "ix0", "w"), |k| {
+                format!("acc{k}")
+            });
             s.push_str("}\n");
             return s;
         }
@@ -467,12 +440,13 @@ fn gen_depthwise_grad(spec: &Spec) -> String {
     s
 }
 
+fn stride_dil(spec: &Spec, def_s: u32) -> [u32; 4] {
+    [spec.get_u32("SH", def_s), spec.get_u32("SW", def_s), spec.get_u32("DH", 1), spec.get_u32("DW", 1)]
+}
+
 fn tiled_k_fits(spec: &Spec) -> bool {
     let ok = |k| (DW_TILED_MIN_K..=DW_TILED_MAX_K).contains(&k);
-    ok(spec.get_u32("KH", 1))
-        && ok(spec.get_u32("KW", 1))
-        && [spec.get_u32("SH", 1), spec.get_u32("SW", 1), spec.get_u32("DH", 1), spec.get_u32("DW", 1)]
-            == [1; 4]
+    ok(spec.get_u32("KH", 1)) && ok(spec.get_u32("KW", 1)) && stride_dil(spec, 1) == [1; 4]
 }
 
 pub(super) fn forward_fits(spec: &Spec) -> bool {
@@ -493,15 +467,7 @@ pub(super) fn grad_fits(spec: &Spec, max_taps: usize) -> bool {
     let in_range = (1..=max_taps as u64).contains(&taps);
     match spec.get_u32("MODE", 0) {
         0 if spec.get_bool("TILED") => tiled_k_fits(spec),
-        0 if spec.get_bool("S2") => {
-            in_range
-                && [
-                    spec.get_u32("SH", 2),
-                    spec.get_u32("SW", 2),
-                    spec.get_u32("DH", 1),
-                    spec.get_u32("DW", 1),
-                ] == [2, 2, 1, 1]
-        }
+        0 if spec.get_bool("S2") => in_range && stride_dil(spec, 2) == [2, 2, 1, 1],
         0 => !spec.get_bool("VX4") || in_range,
         1 => in_range,
         _ => false,

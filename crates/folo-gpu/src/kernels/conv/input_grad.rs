@@ -5,12 +5,12 @@
 use std::fmt::Write as _;
 
 use super::depthwise::{DEPTHWISE_GRAD, DW_TILE_H, DW_TILE_W, DW_TILED_MAX_K, DW_TILED_MIN_K, DW_VX};
-use super::{Conv2dDesc, check_grad_desc, conv_spec, coop_grad, split};
+use super::{Conv2dDesc, check_grad_desc, conv_spec, conv_win_spec, coop_grad, split};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
 use crate::kernels::gemm::{
-    self, BatchStrides, GEMM, GemmDesc, base_spec, gemm_params, grid_mn, matmul_spec,
+    self, BatchStrides, GEMM, GemmDesc, TileConfig, base_spec, gemm_params, grid_mn, matmul_spec,
 };
 use crate::kernels::{check_buf, coop, prod};
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
@@ -110,12 +110,7 @@ pub(crate) fn subpixel_epilogue_gemm(tm: u32, tn: u32, wgx: u32, wgy: u32, vc: b
             i * wgy
         );
         for j in 0..tn / 4 {
-            let (a0, a1, b0, b1) = (
-                format!("acc_{}_{j}", i * 4),
-                format!("acc_{}_{j}", i * 4 + 1),
-                format!("acc_{}_{j}", i * 4 + 2),
-                format!("acc_{}_{j}", i * 4 + 3),
-            );
+            let [a0, a1, b0, b1] = [0, 1, 2, 3].map(|k| format!("acc_{}_{j}", i * 4 + k));
             let _ = writeln!(s, "      {{\n        let cell0 = n0 + ({}u + tx) * 4u;", j * wgx);
             if vc {
                 let _ = writeln!(
@@ -132,20 +127,15 @@ pub(crate) fn subpixel_epilogue_gemm(tm: u32, tn: u32, wgx: u32, wgy: u32, vc: b
                 &[("", "p0", "p1"), (" + 1u", "p2", "p3")],
                 |v| if c_f16 { format!("vec4<f16>({v})") } else { v.into() },
                 |out, c| {
-                    emit_subpixel_pair(
-                        out,
-                        "C",
-                        "",
-                        &cs(format!("{a0}.{}", comps[c])),
-                        &cs(format!("{a1}.{}", comps[c])),
-                    );
-                    emit_subpixel_pair(
-                        out,
-                        "C",
-                        " + 1u",
-                        &cs(format!("{b0}.{}", comps[c])),
-                        &cs(format!("{b1}.{}", comps[c])),
-                    );
+                    for (qy, lo, hi) in [("", &a0, &a1), (" + 1u", &b0, &b1)] {
+                        emit_subpixel_pair(
+                            out,
+                            "C",
+                            qy,
+                            &cs(format!("{lo}.{}", comps[c])),
+                            &cs(format!("{hi}.{}", comps[c])),
+                        );
+                    }
                 },
             );
             s.push_str("      }\n");
@@ -205,16 +195,7 @@ pub(crate) fn subpixel_spec_params(
     g: &GemmDesc,
     (oh, ow, uh, uw, bh, bw): (usize, usize, usize, usize, i32, i32),
 ) -> Result<(Spec, Params)> {
-    let spec = spec
-        .bool("SUBPIXEL", true)
-        .u32("KH", 2)
-        .u32("KW", 2)
-        .u32("SH", 1)
-        .u32("SW", 1)
-        .u32("DH", 1)
-        .u32("DW", 1)
-        .i32("PH", -bh)
-        .i32("PW", -bw);
+    let spec = conv_win_spec(spec.bool("SUBPIXEL", true), (2, 2), (1, 1), (1, 1), (-bh, -bw));
     let p = gemm_params(g)?.at(24).uz(oh)?.uz(ow)?.uz(uh)?.uz(uw)?.uz(d.h)?.uz(d.w)?;
     Ok((spec, p))
 }
@@ -277,14 +258,33 @@ fn dx_gemm_desc(
     let (cin_g, cout_g, hw_in, hw_out) = (d.c_in / d.groups, d.c_out / d.groups, d.h * d.w, oh * ow);
     let mut g = GemmDesc::new(m, n, k, trans_a, false, d.n);
     g.batch = (d.n, d.groups);
-    g.lda = if trans_a { m } else { k };
-    g.ldb = hw_out;
-    g.ldc = hw_in;
+    (g.lda, g.ldb, g.ldc) = (if trans_a { m } else { k }, hw_out, hw_in);
     g.a = BatchStrides { offset: a_off, outer: 0, inner: m * k };
     g.b = BatchStrides { offset: 0, outer: d.c_out * hw_out, inner: cout_g * hw_out };
     g.c = BatchStrides { offset: 0, outer: d.c_in * hw_in, inner: cin_g * hw_in };
     g.dtype = d.dtype;
     g
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_dx_gemm(
+    ctx: &GpuContext,
+    g: &GemmDesc,
+    cfg: TileConfig,
+    spec: Spec,
+    p: &Params,
+    packed: &wgpu::Buffer,
+    grad: &wgpu::Buffer,
+    gx: &wgpu::Buffer,
+) -> Result<()> {
+    gemm::check_config(ctx, cfg)?;
+    let kernel = ctx.kernel(&GEMM, spec)?;
+    ctx.dispatch(
+        &kernel,
+        &[packed, grad, ctx.dummy(), gx],
+        p,
+        grid_mn(g.m, g.n, cfg.bm, cfg.bn, g.batch.0 * g.batch.1, u32::MAX as usize)?,
+    )
 }
 
 fn subpixel_dims(d: &Conv2dDesc) -> Option<(usize, usize, usize, usize)> {
@@ -360,12 +360,8 @@ fn conv2d_backward_input_subpixel(
     let threads = prod(&[d.groups, m, k_dim])?;
     let packed = ctx.alloc(d.dtype.bytes(threads))?;
     let pack_k = ctx.kernel(&SUBPIXEL_PACK, Spec::new().f16(d.dtype == DType::F16))?;
-    ctx.dispatch(
-        &pack_k,
-        &[weight, packed.raw()],
-        &Params::new().uz(threads)?.uz(cin_g)?.uz(cout_g)?.u(off_h).u(off_w),
-        ctx.grid_1d(threads as u64, 256)?,
-    )?;
+    let pack_p = Params::new().uz(threads)?.uz(cin_g)?.uz(cout_g)?.u(off_h).u(off_w);
+    ctx.dispatch(&pack_k, &[weight, packed.raw()], &pack_p, ctx.grid_1d(threads as u64, 256)?)?;
     let g = dx_gemm_desc(d, (m, n_cells, k_dim), (oh, ow), 0, false);
     if coop
         && coop::encode_conv_backward_input_subpixel(
@@ -385,7 +381,6 @@ fn conv2d_backward_input_subpixel(
     if m.div_ceil(cfg.bm as usize) > max_wg || n_cells.div_ceil(cfg.bn as usize) > max_wg {
         return Ok(false);
     }
-    gemm::check_config(ctx, cfg)?;
     let (spec, p) = subpixel_spec_params(
         matmul_spec(
             base_spec(&g, cfg),
@@ -398,13 +393,7 @@ fn conv2d_backward_input_subpixel(
         &g,
         (oh, ow, uh, uw, bh, bw),
     )?;
-    let kernel = ctx.kernel(&GEMM, spec)?;
-    ctx.dispatch(
-        &kernel,
-        &[packed.raw(), grad, ctx.dummy(), gx],
-        &p,
-        grid_mn(m, n_cells, cfg.bm, cfg.bn, d.n * d.groups, u32::MAX as usize)?,
-    )?;
+    dispatch_dx_gemm(ctx, &g, cfg, spec, &p, packed.raw(), grad, gx)?;
     Ok(true)
 }
 
@@ -442,16 +431,12 @@ fn conv2d_backward_input_phased(
             continue;
         }
         let cfg = gemm::pick_config_conv(ctx, &g);
-        gemm::check_config(ctx, cfg)?;
-        let spec = matmul_spec(base_spec(&g, cfg), &g, (cfg.bm, cfg.bn, cfg.bk), (vec_a, false, false), 2);
-        let kernel = ctx.kernel(&GEMM, ph.spec(conv_spec(spec, d)))?;
+        let spec = ph.spec(conv_spec(
+            matmul_spec(base_spec(&g, cfg), &g, (cfg.bm, cfg.bn, cfg.bk), (vec_a, false, false), 2),
+            d,
+        ));
         let p = ph.params(gemm_params(&g)?.at(24).uz(d.h)?.uz(d.w)?.uz(oh)?.uz(ow)?)?;
-        ctx.dispatch(
-            &kernel,
-            &[packed.raw(), grad, ctx.dummy(), gx],
-            &p,
-            grid_mn(cin_g, n_ph, cfg.bm, cfg.bn, d.n * d.groups, u32::MAX as usize)?,
-        )?;
+        dispatch_dx_gemm(ctx, &g, cfg, spec, &p, packed.raw(), grad, gx)?;
     }
     Ok(())
 }
@@ -483,9 +468,12 @@ pub fn conv2d_backward_input(
             d.win.spec().u32("MULT", (d.c_out / d.c_in) as u32).u32("MODE", 0).f16(dt == DType::F16);
         let mk_p = |inv| Params::new().uz(inv)?.uz(d.h)?.uz(d.w)?.uz(oh)?.uz(ow)?.uz(d.c_in);
         let k_ok = |k| (DW_TILED_MIN_K as usize..=DW_TILED_MAX_K as usize).contains(&k);
-        let s1 = d.win.stride == (1, 1) && d.win.dilation == (1, 1);
-        let max_t = super::weight_grad::MAX_DEPTHWISE_TAPS;
-        let tiled = (s1 && k_ok(kh) && k_ok(kw) && d.h >= 64 && d.w >= 64 && total <= u32::MAX as usize)
+        let (s1, max_t, fits_u32) = (
+            d.win.stride == (1, 1) && d.win.dilation == (1, 1),
+            super::weight_grad::MAX_DEPTHWISE_TAPS,
+            total <= u32::MAX as usize,
+        );
+        let tiled = (s1 && k_ok(kh) && k_ok(kw) && d.h >= 64 && d.w >= 64 && fits_u32)
             .then(|| {
                 let (tx, ty) = (d.w.div_ceil(DW_TILE_W as usize), d.h.div_ceil(DW_TILE_H as usize));
                 let tt = prod(&[d.n, d.c_in, ty, tx]).ok().filter(|&v| v <= u32::MAX as usize)?;
@@ -499,11 +487,7 @@ pub fn conv2d_backward_input(
             .flatten();
         let (spec, p, grid) = if let Some((sp, p, grid)) = tiled {
             (sp, p?, grid)
-        } else if d.win.stride == (2, 2)
-            && d.win.dilation == (1, 1)
-            && khkw <= max_t
-            && total <= u32::MAX as usize
-        {
+        } else if d.win.stride == (2, 2) && d.win.dilation == (1, 1) && khkw <= max_t && fits_u32 {
             let (bh, bw) = (d.h.div_ceil(2), d.w.div_ceil(2));
             let inv = prod(&[d.n, d.c_in, bh, bw])?;
             (
@@ -511,7 +495,7 @@ pub fn conv2d_backward_input(
                 mk_p(inv)?.uz(bh)?.uz(bw)?,
                 ctx.grid_1d(inv as u64, 256)?,
             )
-        } else if s1 && khkw <= max_t && total <= u32::MAX as usize {
+        } else if s1 && khkw <= max_t && fits_u32 {
             let qw = d.w.div_ceil(DW_VX as usize);
             let inv = prod(&[d.n, d.c_in, d.h, qw])?;
             (

@@ -55,6 +55,11 @@ pub(crate) fn plan(
     (k.div_ceil(chunk), chunk)
 }
 
+const SPLIT_MAIN_HEAD: &str = "@compute @workgroup_size(256)\n\
+    fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
+    \x20       @builtin(local_invocation_index) lid: u32) {\n\
+    \x20 let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) { return; }\n";
+
 fn gen_split_finish(spec: &Spec) -> String {
     let (splits, vec, has_res) = (spec.get_u32("S", 2), spec.get_bool("VEC"), spec.get_bool("HAS_RESIDUAL"));
     let (pt, yt, wide, out) = if vec {
@@ -73,11 +78,7 @@ fn gen_split_finish(spec: &Spec) -> String {
          @group(0) @binding(1) var<storage, read> PART: array<{pt}>;\n\
          @group(0) @binding(2) var<storage, read> BIAS: array<T>;\n\
          @group(0) @binding(3) var<storage, read_write> Y: array<{yt}>;\n\
-         {res_bind}\
-         @compute @workgroup_size(256)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-         \x20       @builtin(local_invocation_index) lid: u32) {{\n\
-         \x20 let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) {{ return; }}\n\
+         {res_bind}{SPLIT_MAIN_HEAD}\
          \x20 let slab = pu(1u); var v = PART[i];\n"
     );
     for k in 1..splits {
@@ -92,14 +93,11 @@ fn gen_split_finish(spec: &Spec) -> String {
 
 fn gen_up2x_split_finish(spec: &Spec) -> String {
     let splits = spec.get_u32("S", 2);
-    let mut s = String::from(
+    let mut s = format!(
         "@group(0) @binding(1) var<storage, read> PART: array<f32>;\n\
          @group(0) @binding(2) var<storage, read> BIAS: array<T>;\n\
          @group(0) @binding(3) var<storage, read_write> Y: array<T>;\n\
-         @compute @workgroup_size(256)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-         \x20       @builtin(local_invocation_index) lid: u32) {\n\
-         \x20 let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) { return; }\n\
+         {SPLIT_MAIN_HEAD}\
          \x20 let slab = pu(0u); let h = pu(1u); let w = pu(2u); let cout = pu(3u);\n\
          \x20 let w2 = w * 2u; let h2 = h * 2u; let hw = h * w;\n\
          \x20 let ox = i % w2; var t = i / w2; let oy = t % h2; t = t / h2;\n\
@@ -137,117 +135,45 @@ pub(super) static UP2X_SPLIT_FINISH: KernelDef = KernelDef {
     source: Source::Generated(gen_up2x_split_finish),
 };
 
-/// Output parameters for [`finish`] / [`dispatch_or_finish`].
-pub(crate) struct Finish {
-    pub splits: usize,
-    pub out_elems: usize,
-    pub plane: usize,
-    pub channels: usize,
-    pub act: UnaryOp,
-    pub out: DType,
-}
-
-/// Sums `f.splits` f32 slabs of `part` into `y` with optional `bias`, optional `res`, and activation.
-pub(crate) fn finish(
-    ctx: &GpuContext,
-    f: &Finish,
-    part: &wgpu::Buffer,
-    bias: Option<&wgpu::Buffer>,
-    res: Option<&wgpu::Buffer>,
-    y: &wgpu::Buffer,
-) -> Result<()> {
-    let vec = f.plane.is_multiple_of(4);
-    let units = if vec { f.out_elems / 4 } else { f.out_elems };
-    let mut spec = Spec::new()
-        .u32("S", f.splits as u32)
-        .bool("VEC", vec)
-        .bool("HAS_BIAS", bias.is_some())
-        .u32("ACT", f.act.code())
-        .f16(f.out == DType::F16);
-    let p = Params::new().uz(units)?.uz(units)?.uz(f.plane)?.uz(f.channels)?.f(f.act.alpha());
-    let grid = ctx.grid_1d(units as u64, 256)?;
-    if let Some(res_buf) = res {
-        spec = spec.bool("HAS_RESIDUAL", true);
-        let kernel = ctx.kernel(&SPLIT_FINISH_RES, spec)?;
-        ctx.dispatch(&kernel, &[part, bias.unwrap_or(ctx.dummy()), y, res_buf], &p, grid)
-    } else {
-        let kernel = ctx.kernel(&SPLIT_FINISH, spec)?;
-        ctx.dispatch(&kernel, &[part, bias.unwrap_or(ctx.dummy()), y], &p, grid)
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
-fn finish_up2x(
+fn finish_split(
     ctx: &GpuContext,
     splits: usize,
     out_elems: usize,
-    h: usize,
-    w: usize,
+    plane: usize,
     channels: usize,
+    act: UnaryOp,
     out: DType,
     part: &wgpu::Buffer,
     bias: Option<&wgpu::Buffer>,
+    extra: ConvExtra<'_>,
     y: &wgpu::Buffer,
 ) -> Result<()> {
-    let spec = Spec::new().u32("S", splits as u32).bool("HAS_BIAS", bias.is_some()).f16(out == DType::F16);
-    let kernel = ctx.kernel(&UP2X_SPLIT_FINISH, spec)?;
-    let p = Params::new().uz(out_elems)?.uz(h)?.uz(w)?.uz(channels)?;
-    ctx.dispatch(&kernel, &[part, bias.unwrap_or(ctx.dummy()), y], &p, ctx.grid_1d(out_elems as u64, 256)?)
-}
-
-/// Dispatches `kernel` directly into `y` when `f.splits == 1`, or into an f32 partial buffer followed by
-/// [`finish`] / [`finish_up2x`] when `f.splits > 1`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn dispatch_or_finish(
-    ctx: &GpuContext,
-    kernel: &Kernel,
-    (a, b, bias, y, extra): (
-        &wgpu::Buffer,
-        &wgpu::Buffer,
-        Option<&wgpu::Buffer>,
-        &wgpu::Buffer,
-        ConvExtra<'_>,
-    ),
-    p: Params,
-    groups: [u32; 3],
-    chunk: usize,
-    f: &Finish,
-) -> Result<()> {
-    let with_cat = |mut params: Params| -> Params {
-        if let ConvExtra::Cat { table, .. } = extra {
-            params = params.at(CAT_WORD);
-            for v in table {
-                params = params.u(v);
-            }
-        }
-        params
-    };
-    let run = |bias_buf, out_buf, params: &Params, is_split: bool| match extra {
-        ConvExtra::None | ConvExtra::Up2x { .. } => {
-            ctx.dispatch(kernel, &[a, b, bias_buf, out_buf], params, groups)
-        }
-        ConvExtra::Sites(ex) => ctx.dispatch(kernel, &[a, b, bias_buf, out_buf, ex], params, groups),
-        ConvExtra::Residual(res) if !is_split => {
-            ctx.dispatch(kernel, &[a, b, bias_buf, out_buf, res], params, groups)
-        }
-        ConvExtra::Residual(_) => ctx.dispatch(kernel, &[a, b, bias_buf, out_buf], params, groups),
-        ConvExtra::Cat { rest, .. } => {
-            ctx.dispatch(kernel, &[a, b, bias_buf, out_buf, rest[0], rest[1], rest[2]], params, groups)
-        }
-    };
-    if f.splits == 1 {
-        let p = with_cat(p);
-        return run(bias.unwrap_or(ctx.dummy()), y, &p, false);
+    let bias_buf = bias.unwrap_or(ctx.dummy());
+    if let ConvExtra::Up2x { h, w } = extra {
+        let spec =
+            Spec::new().u32("S", splits as u32).bool("HAS_BIAS", bias.is_some()).f16(out == DType::F16);
+        let kernel = ctx.kernel(&UP2X_SPLIT_FINISH, spec)?;
+        let p = Params::new().uz(out_elems)?.uz(h)?.uz(w)?.uz(channels)?;
+        return ctx.dispatch(&kernel, &[part, bias_buf, y], &p, ctx.grid_1d(out_elems as u64, 256)?);
     }
-    let part = ctx.alloc(DType::F32.bytes(prod(&[f.splits, f.out_elems])?))?;
-    let p = with_cat(p.uz(f.splits)?.uz(chunk)?.uz(f.out_elems)?);
-    run(ctx.dummy(), part.raw(), &p, true)?;
-    match extra {
-        ConvExtra::Up2x { h, w } => {
-            finish_up2x(ctx, f.splits, f.out_elems, h, w, f.channels, f.out, part.raw(), bias, y)
-        }
-        ConvExtra::Residual(res) => finish(ctx, f, part.raw(), bias, Some(res), y),
-        _ => finish(ctx, f, part.raw(), bias, None, y),
+    let vec = plane.is_multiple_of(4);
+    let units = if vec { out_elems / 4 } else { out_elems };
+    let mut spec = Spec::new()
+        .u32("S", splits as u32)
+        .bool("VEC", vec)
+        .bool("HAS_BIAS", bias.is_some())
+        .u32("ACT", act.code())
+        .f16(out == DType::F16);
+    let p = Params::new().uz(units)?.uz(units)?.uz(plane)?.uz(channels)?.f(act.alpha());
+    let grid = ctx.grid_1d(units as u64, 256)?;
+    if let ConvExtra::Residual(res_buf) = extra {
+        spec = spec.bool("HAS_RESIDUAL", true);
+        let kernel = ctx.kernel(&SPLIT_FINISH_RES, spec)?;
+        ctx.dispatch(&kernel, &[part, bias_buf, y, res_buf], &p, grid)
+    } else {
+        let kernel = ctx.kernel(&SPLIT_FINISH, spec)?;
+        ctx.dispatch(&kernel, &[part, bias_buf, y], &p, grid)
     }
 }
 
@@ -300,17 +226,39 @@ pub(crate) fn run_conv_split(
         }
     }
     let Some(kernel) = build(&g, splits > 1, extra)? else { return Ok(false) };
-    let p = gemm_params(&g)?.at(24).uz(d.h)?.uz(d.w)?.uz(oh)?.uz(ow)?;
+    let mut p = gemm_params(&g)?.at(24).uz(d.h)?.uz(d.w)?.uz(oh)?.uz(ow)?;
     let groups = grid_mn(g.m, g.n, bm, bn, batch * splits, max_z)?;
-    let f = Finish {
-        splits,
-        out_elems: if is_up2x { prod(&[d.n, 4, channels, g.n])? } else { d.n * channels * g.n },
-        plane: g.n,
-        channels,
-        act: if conv_mode == 1 { d.act } else { UnaryOp::Identity },
-        out,
+    let final_elems = if is_up2x { prod(&[d.n, 4, channels, g.n])? } else { d.n * channels * g.n };
+    let part = if splits > 1 {
+        p = p.uz(splits)?.uz(chunk)?.uz(final_elems)?;
+        Some(ctx.alloc(DType::F32.bytes(prod(&[splits, final_elems])?))?)
+    } else {
+        None
     };
-    dispatch_or_finish(ctx, &kernel, (a, b, bias, y, extra), p, groups, chunk, &f)?;
+    if let ConvExtra::Cat { table, .. } = extra {
+        p = p.at(CAT_WORD);
+        for v in table {
+            p = p.u(v);
+        }
+    }
+    let (bias_buf, out_buf) = match &part {
+        Some(buf) => (ctx.dummy(), buf.raw()),
+        None => (bias.unwrap_or(ctx.dummy()), y),
+    };
+    match extra {
+        ConvExtra::Sites(ex) => ctx.dispatch(&kernel, &[a, b, bias_buf, out_buf, ex], &p, groups)?,
+        ConvExtra::Residual(res) if part.is_none() => {
+            ctx.dispatch(&kernel, &[a, b, bias_buf, out_buf, res], &p, groups)?
+        }
+        ConvExtra::Cat { rest, .. } => {
+            ctx.dispatch(&kernel, &[a, b, bias_buf, out_buf, rest[0], rest[1], rest[2]], &p, groups)?
+        }
+        _ => ctx.dispatch(&kernel, &[a, b, bias_buf, out_buf], &p, groups)?,
+    }
+    if let Some(buf) = &part {
+        let act = if conv_mode == 1 { d.act } else { UnaryOp::Identity };
+        finish_split(ctx, splits, final_elems, g.n, channels, act, out, buf.raw(), bias, extra, y)?;
+    }
     Ok(true)
 }
 

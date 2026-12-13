@@ -140,20 +140,15 @@ impl Conv2dDesc {
         self.validate()?;
         let (oh, ow) = self.output()?;
         let (kh, kw) = self.win.kernel;
-        let image = prod(&[self.c_in, self.h, self.w])?;
-        if self.n > 1 && n_stride < image {
-            return Err(shape_err(format!(
-                "conv2d: images {n_stride} elements apart overlap ({image} each)"
-            )));
-        }
-        let last = match self.n.checked_sub(1) {
-            Some(last_img) if image > 0 => last_img
-                .checked_mul(n_stride)
-                .and_then(|v| v.checked_add(offset)?.checked_add(image))
-                .ok_or_else(|| shape_err("conv2d: input extent overflows"))?,
-            _ => 0,
-        };
-        check_buf(x, last, self.dtype, "conv2d input")?;
+        check_strided_input(
+            ("conv2d", "conv2d input"),
+            x,
+            self.n,
+            prod(&[self.c_in, self.h, self.w])?,
+            offset,
+            n_stride,
+            self.dtype,
+        )?;
         check_buf(
             weight,
             prod(&[self.c_out, self.c_in / self.groups, kh, kw])?,
@@ -175,8 +170,7 @@ impl Conv2dDesc {
         y: &wgpu::Buffer,
         out: DType,
     ) -> Result<(usize, usize)> {
-        let img = prod(&[self.c_in, self.h, self.w])?;
-        let (oh, ow) = self.check_operands((x, 0, img), weight, bias, out)?;
+        let (oh, ow) = self.check_operands((x, 0, prod(&[self.c_in, self.h, self.w])?), weight, bias, out)?;
         check_buf(y, prod(&[self.n, self.c_out, oh, ow])?, out, "conv2d output")?;
         Ok((oh, ow))
     }
@@ -188,16 +182,13 @@ impl Conv2dDesc {
         let (k_dim, hw_in, hw_out) = (cin_g * kh * kw, self.h * self.w, oh * ow);
         let mut g = GemmDesc::new(cout_g, hw_out, k_dim, false, false, self.n);
         g.batch = (self.n, self.groups);
-        g.lda = k_dim;
-        g.ldb = hw_in;
-        g.ldc = hw_out;
+        (g.lda, g.ldb, g.ldc) = (k_dim, hw_in, hw_out);
         g.a = BatchStrides { offset: 0, outer: 0, inner: cout_g * k_dim };
         g.b = BatchStrides { offset: 0, outer: self.c_in * hw_in, inner: cin_g * hw_in };
         g.c = BatchStrides { offset: 0, outer: self.c_out * hw_out, inner: cout_g * hw_out };
         g.bias_strides = BatchStrides { offset: 0, outer: 0, inner: cout_g };
         g.bias = if bias { GemmBias::Row } else { GemmBias::None };
-        g.act = self.act;
-        g.dtype = self.dtype;
+        (g.act, g.dtype) = (self.act, self.dtype);
         g
     }
 
@@ -210,6 +201,28 @@ impl Conv2dDesc {
     }
 }
 
+pub(super) fn check_strided_input(
+    (op, input_label): (&str, &str),
+    x: &wgpu::Buffer,
+    n: usize,
+    image: usize,
+    offset: usize,
+    n_stride: usize,
+    dtype: DType,
+) -> Result<()> {
+    if n > 1 && n_stride < image {
+        return Err(shape_err(format!("{op}: images {n_stride} elements apart overlap ({image} each)")));
+    }
+    let last = match n.checked_sub(1) {
+        Some(last_img) if image > 0 => last_img
+            .checked_mul(n_stride)
+            .and_then(|v| v.checked_add(offset)?.checked_add(image))
+            .ok_or_else(|| shape_err(format!("{op}: input extent overflows")))?,
+        _ => 0,
+    };
+    check_buf(x, last, dtype, input_label)
+}
+
 fn check_grad_desc(ctx: &GpuContext, d: &Conv2dDesc) -> Result<(usize, usize)> {
     check_dtype(ctx, d.dtype, "conv2d backward")?;
     d.validate()?;
@@ -220,18 +233,34 @@ fn coop_grad(ctx: &GpuContext, d: &Conv2dDesc) -> bool {
     d.dtype == DType::F16 && ctx.tensor_cores() && !d.is_depthwise()
 }
 
-/// Appends the conv window constants (`KH, KW, SH, SW, DH, DW, PH, PW`) to `spec`.
-pub(crate) fn conv_spec(spec: Spec, d: &Conv2dDesc) -> Spec {
-    let mut spec = spec;
+/// Appends conv window constants (`KH, KW, SH, SW, DH, DW, PH, PW`) to `spec` in fixed order.
+pub(super) fn conv_win_spec(
+    mut spec: Spec,
+    k: (usize, usize),
+    s: (usize, usize),
+    dil: (usize, usize),
+    pad: (i32, i32),
+) -> Spec {
     for (name, v) in [
-        ("KH", d.win.kernel.0 as u32),
-        ("KW", d.win.kernel.1 as u32),
-        ("SH", d.win.stride.0 as u32),
-        ("SW", d.win.stride.1 as u32),
-        ("DH", d.win.dilation.0 as u32),
-        ("DW", d.win.dilation.1 as u32),
+        ("KH", k.0 as u32),
+        ("KW", k.1 as u32),
+        ("SH", s.0 as u32),
+        ("SW", s.1 as u32),
+        ("DH", dil.0 as u32),
+        ("DW", dil.1 as u32),
     ] {
         spec = spec.u32(name, v);
     }
-    spec.i32("PH", d.win.padding.0 as i32).i32("PW", d.win.padding.1 as i32)
+    spec.i32("PH", pad.0).i32("PW", pad.1)
+}
+
+/// Appends the conv window constants (`KH, KW, SH, SW, DH, DW, PH, PW`) to `spec`.
+pub(crate) fn conv_spec(spec: Spec, d: &Conv2dDesc) -> Spec {
+    conv_win_spec(
+        spec,
+        d.win.kernel,
+        d.win.stride,
+        d.win.dilation,
+        (d.win.padding.0 as i32, d.win.padding.1 as i32),
+    )
 }

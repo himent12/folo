@@ -3,7 +3,7 @@
 mod common;
 
 use folo_gpu::kernels::conv::{self, Conv2dDesc, ConvPlan};
-use folo_gpu::kernels::coop::{self, CoopConfig};
+use folo_gpu::kernels::coop;
 use folo_gpu::kernels::gemm::{self, TileConfig};
 use folo_gpu::kernels::pooling::Window2d;
 use folo_gpu::{DType, GpuContext, UnaryOp};
@@ -14,7 +14,7 @@ fn bench_with(
     f: impl Fn(&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer),
 ) -> f64 {
     let (x, w, b, y) = common::alloc_conv_bufs(ctx, d);
-    common::time_ctx(ctx, 0.1, 3, 1, 5, 400, || f(x.raw(), w.raw(), b.raw(), y.raw()))
+    common::time_ctx(ctx, (0.1, 3, 1, 5, 400), || f(x.raw(), w.raw(), b.raw(), y.raw()))
 }
 
 fn bench(ctx: &GpuContext, d: &Conv2dDesc, plan: ConvPlan) -> f64 {
@@ -24,25 +24,21 @@ fn bench(ctx: &GpuContext, d: &Conv2dDesc, plan: ConvPlan) -> f64 {
 }
 
 fn bench_gemm(ctx: &GpuContext, d: &Conv2dDesc) -> f64 {
-    let (oh, ow) = d.output().unwrap();
-    let (kh, kw) = d.win.kernel;
-    let (m, n, k) = (d.c_out, oh * ow, d.c_in * kh * kw);
+    let ((oh, ow), (kh, kw)) = (d.output().unwrap(), d.win.kernel);
+    let (m, n, k, es) = (d.c_out, oh * ow, d.c_in * kh * kw, d.dtype.size() as u64);
     let mut g = gemm::GemmDesc::new(m, n, k, false, false, d.n);
-    g.a.outer = 0;
-    g.dtype = d.dtype;
-    g.act = d.act;
-    let es = d.dtype.size() as u64;
+    (g.a.outer, g.dtype, g.act) = (0, d.dtype, d.act);
     let a = common::alloc_zeroed(ctx, es * (m * k) as u64);
     let b = common::alloc_zeroed(ctx, es * (d.n * k * n) as u64);
     let c = ctx.alloc(es * (d.n * m * n) as u64).unwrap();
-    common::time_ctx(ctx, 0.1, 3, 1, 50, 50, || {
+    common::time_ctx(ctx, (0.1, 3, 1, 50, 50), || {
         gemm::gemm(ctx, &g, a.raw(), b.raw(), None, c.raw()).unwrap();
     })
 }
 
 fn main() {
     let Some(ctx) = common::init_ctx("conv_model") else { return };
-    let tune = std::env::var("FOLO_CONV_TUNE").is_ok();
+    let tune = common::env_flag("FOLO_CONV_TUNE");
     let precisions = std::env::var("FOLO_BENCH_PRECISION").unwrap_or_else(|_| "f32".into());
     let mut cases = vec![
         ("n c3k 3x3 64->64 @20", 64usize, 20usize, 64usize, 1usize, 9usize),
@@ -63,7 +59,7 @@ fn main() {
         ("s down4 3x3 s2 128->256 @80", 128, 80, 256, 2, 1),
         ("s 1x1 512->512 @20", 512, 20, 512, 1, 4),
     ];
-    if std::env::var("FOLO_CONV_BIG").is_ok() {
+    if common::env_flag("FOLO_CONV_BIG") {
         cases.extend([
             ("s down2 3x3 s2 32->64 @320", 32, 320, 64, 2, 1),
             ("s down3 3x3 s2 128->128 @160", 128, 160, 128, 2, 1),
@@ -108,7 +104,7 @@ fn main() {
             let secs = bench(&ctx, &d, ConvPlan::default());
             total += secs * times as f64;
             println!("{name:<36} {times:>3} {:>9.1} {:>8.1}", secs * 1e6, flops / secs / 1e12);
-            if std::env::var("FOLO_CONV_GEMM").is_ok() && !tc {
+            if common::env_flag("FOLO_CONV_GEMM") && !tc {
                 row("    same-size plain GEMM", bench_gemm(&ctx, &d));
             }
             if tune && !tc {
@@ -124,15 +120,8 @@ fn main() {
                         row(&format!("    {}x{}x{} split {splits}", c.bm, c.bn, c.bk), s);
                     }
                 }
-            }
-            if tune && tc {
-                for c in [
-                    CoopConfig::C128X128,
-                    CoopConfig::C64X128,
-                    CoopConfig::C64X64,
-                    CoopConfig::C32X128,
-                    CoopConfig::C16X256,
-                ] {
+            } else if tune && tc {
+                for c in common::COOP_CONFIGS {
                     let s = bench_with(&ctx, &d, |x, w, b, y| {
                         coop::conv2d(&ctx, &d, d.dtype, x, w, Some(b), y, Some(c)).unwrap();
                     });

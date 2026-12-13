@@ -85,13 +85,17 @@ impl GpuContext {
         }
     }
 
+    fn record_wait(&self, spun: bool) {
+        let counter = if spun { &self.inner.stats.spin_waits } else { &self.inner.stats.blocked_waits };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn wait_idle(&self) -> Result<()> {
         let polled = self.spin().and_then(|done| {
-            let counter = if done { &self.inner.stats.spin_waits } else { &self.inner.stats.blocked_waits };
-            counter.fetch_add(1, Ordering::Relaxed);
+            self.record_wait(done);
             if done { Ok(()) } else { self.poll_checked(wgpu::PollType::wait_indefinitely()) }
         });
-        self.inner.batch.lock().expect("batch lock").limit = FIRST_DISPATCHES_PER_BATCH;
+        self.batch().limit = FIRST_DISPATCHES_PER_BATCH;
         polled
     }
 
@@ -102,11 +106,10 @@ impl GpuContext {
         is_ready: impl Fn() -> bool,
     ) -> Result<()> {
         if is_ready() {
-            return self.lost_reason().map_or(Ok(()), |why| Err(GpuError::DeviceLost(why)));
+            return self.check_lost();
         }
         let (done, queue_empty) = self.spin_until(&is_ready)?;
-        let counter = if done { &self.inner.stats.spin_waits } else { &self.inner.stats.blocked_waits };
-        counter.fetch_add(1, Ordering::Relaxed);
+        self.record_wait(done);
         let queue_empty = if done {
             queue_empty
         } else {
@@ -123,7 +126,7 @@ impl GpuContext {
             status.is_queue_empty()
         };
         if queue_empty {
-            self.inner.batch.lock().expect("batch lock").limit = FIRST_DISPATCHES_PER_BATCH;
+            self.batch().limit = FIRST_DISPATCHES_PER_BATCH;
         }
         Ok(())
     }
@@ -202,9 +205,7 @@ impl GpuContext {
     }
 
     pub(crate) fn map_outcome(&self, r: std::result::Result<(), String>) -> Result<()> {
-        if let Some(why) = self.lost_reason() {
-            return Err(GpuError::DeviceLost(why));
-        }
+        self.check_lost()?;
         match r {
             Ok(()) => Ok(()),
             Err(map_err) => {
@@ -259,7 +260,7 @@ impl GpuContext {
 
     /// Drains queued wgpu errors under `batch -> errors` lock order.
     pub(super) fn take_error(&self) -> Result<()> {
-        let _b = self.inner.batch.lock().expect("batch lock");
+        let _b = self.batch();
         self.take_error_locked()
     }
 

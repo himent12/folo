@@ -253,11 +253,12 @@ fn key(layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, buffers: &[&wgpu:
 
 const INLINE_ENTRIES: usize = 24;
 
-pub(super) fn create(
+pub(super) fn create_with<'a>(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     uniform: &wgpu::Buffer,
-    buffers: &[&wgpu::Buffer],
+    count: usize,
+    mut entry: impl FnMut(usize) -> wgpu::BindingResource<'a>,
 ) -> wgpu::BindGroup {
     let uniform_entry = || wgpu::BindGroupEntry {
         binding: 0,
@@ -267,13 +268,13 @@ pub(super) fn create(
             size: wgpu::BufferSize::new(crate::pipeline::UNIFORM_SLOT),
         }),
     };
-    let n = buffers.len() + 1;
+    let n = count + 1;
     if n <= INLINE_ENTRIES {
         let entries: [wgpu::BindGroupEntry<'_>; INLINE_ENTRIES] = std::array::from_fn(|i| {
-            if i == 0 || i > buffers.len() {
+            if i == 0 || i > count {
                 uniform_entry()
             } else {
-                wgpu::BindGroupEntry { binding: i as u32, resource: buffers[i - 1].as_entire_binding() }
+                wgpu::BindGroupEntry { binding: i as u32, resource: entry(i - 1) }
             }
         });
         return device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -284,8 +285,15 @@ pub(super) fn create(
     }
     let mut entries = Vec::with_capacity(n);
     entries.push(uniform_entry());
-    for (i, buf) in buffers.iter().enumerate() {
-        entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: buf.as_entire_binding() });
-    }
+    entries.extend((0..count).map(|i| wgpu::BindGroupEntry { binding: i as u32 + 1, resource: entry(i) }));
     device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries })
+}
+
+pub(super) fn create(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform: &wgpu::Buffer,
+    buffers: &[&wgpu::Buffer],
+) -> wgpu::BindGroup {
+    create_with(device, layout, uniform, buffers.len(), |i| buffers[i].as_entire_binding())
 }
