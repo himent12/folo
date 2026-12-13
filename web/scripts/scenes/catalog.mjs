@@ -91,7 +91,7 @@ const mFast = (/** @type {string} */ name, /** @type {Partial<Scene>} */ extra =
 
 /** @type {Scene[]} */
 export const modelScenes = [
-  { name: 'models', path: '/models', viewports: VP_ALL },
+  { name: 'models', path: '/models', viewports: VP_ALL_S },
   { name: 'model-compare', path: '/models/compare?ids=m_shapes_n,m_shapes_s', viewports: VP_ALL_S, fullPage: true, setup: waitPark('#model-ap table[aria-busy="false"]') },
   {
     name: 'model-compare-four', path: '/models/compare?ids=m_shapes_s,m_shapes_n,m_hard_s', viewports: VP_ALL_S, fullPage: true,
@@ -167,7 +167,7 @@ export const modelScenes = [
   mFast('model-export-onnx', { fullPage: false, viewports: VP_ALL, setup: async (page, { vp }) => (await openExport(page, vp, true), await page.locator('dialog[open] footer button:has-text("Export")').click(), until(page, 'dialog[open] .done')) }),
   mFast('model-metric-help', { fullPage: false, viewports: VP_ALL, setup: async (page, { vp }) => (await until(page, '#pr svg'), vp === 'mobile' && (await page.locator('button.meta-line').click(), await page.locator('.kpi-line').click()), await btnClick(page, 'What these metrics mean'), page.clock.runFor(1500)) }),
   mFast('model-classes-selected', { fullPage: true, viewports: ['desktop', 'laptop'], setup: async (page) => (await until(page, '#cm .cell'), await page.locator('#pr button.cls').nth(1).click(), await page.locator('#pr button.cls').nth(4).click(), park(page)) }),
-  { name: 'models-engine-how', path: '/models', fullPage: true, viewports: VP_ALL, setup: async (page) => (await clickWhen(page, 'details.bench > summary'), await until(page, '#engine-speed'), page.locator('#engine-speed summary', { hasText: 'How this was measured' }).click()) },
+  { name: 'models-engine-how', path: '/models', fullPage: true, viewports: VP_ALL_S, setup: async (page) => (await clickWhen(page, 'details.bench > summary'), await until(page, '#engine-speed'), page.locator('#engine-speed summary', { hasText: 'How this was measured' }).click()) },
   { name: 'models-train-split', path: '/models', search: 'scenario=train-split', viewports: VP_DM },
   { name: 'models-bench', path: '/models', viewports: VP_DM, setup: clickPark('details.bench > summary') },
   { name: 'models-published', path: '/models', viewports: VP_DLM },
