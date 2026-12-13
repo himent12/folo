@@ -130,11 +130,10 @@ pub fn parse_voc_xml(text: &str) -> std::result::Result<VocAnnotation, String> {
 
 fn parse_size(root: &xml::Element) -> std::result::Result<Option<(u32, u32)>, String> {
     let Some(size) = root.child("size") else { return Ok(None) };
-    let (w, h) = (
+    match (
         size.child_text("width").filter(|s| !s.is_empty()),
         size.child_text("height").filter(|s| !s.is_empty()),
-    );
-    match (w, h) {
+    ) {
         (None, None) => Ok(None),
         (Some(w), Some(h)) => {
             let (w, h) = (parse_dim(w, "width")?, parse_dim(h, "height")?);
@@ -223,8 +222,13 @@ fn voc_cand(
     label: Option<PathBuf>,
     sources: Vec<PathBuf>,
 ) -> Resolved {
-    let labels = LabelSource::PixelBoxes { boxes, declared, broken, label, source_kind: "XML" };
-    Resolved::Cand(Candidate { image, labels }, sources)
+    Resolved::Cand(
+        Candidate {
+            image,
+            labels: LabelSource::PixelBoxes { boxes, declared, broken, label, source_kind: "XML" },
+        },
+        sources,
+    )
 }
 
 fn open_voc_inner(
@@ -343,8 +347,14 @@ fn open_voc_inner(
                     if let Some(image) =
                         resolve_stem_image(&split_dirs, &exact_stem, stripped_stem.as_deref())
                     {
-                        let srcs = vec![crate::paths::parent_dir(&image).to_path_buf()];
-                        voc_cand(image, Vec::new(), None, None, None, srcs)
+                        voc_cand(
+                            image.clone(),
+                            Vec::new(),
+                            None,
+                            None,
+                            None,
+                            vec![crate::paths::parent_dir(&image).to_path_buf()],
+                        )
                     } else {
                         Resolved::Issue {
                             kind: IssueKind::MissingImage,
@@ -401,7 +411,6 @@ fn write_bndbox<T: Display>(out: &mut String, xmin: T, ymin: T, xmax: T, ymax: T
     );
 }
 
-/// Formats a [`LoadedDataset`] image's boxes as a Pascal VOC `<annotation>` XML document.
 pub(crate) fn format_voc_xml_with(
     filename: &str,
     folder: &str,

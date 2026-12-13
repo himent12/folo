@@ -390,47 +390,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classes_round_up_by_quarters() {
-        assert_eq!(class(1 << 20), 1 << 20);
-        assert_eq!(class((1 << 20) + 1), 5 << 18);
-        assert_eq!(class(640 * 480 * 3), 1 << 20);
-        assert_eq!(class(640 * 640 * 3), 5 << 18);
+    fn classes_pooled_scratch_and_file_buf_reuse() {
+        assert_eq!(
+            (class(1 << 20), class((1 << 20) + 1), class(640 * 480 * 3), class(640 * 640 * 3)),
+            (1 << 20, 5 << 18, 1 << 20, 5 << 18)
+        );
         for len in [MIN_LEN, 100_000, 921_600, 3_000_001] {
-            assert!(class(len) >= len && class(len) < len + len / 4 + 1, "{len}");
+            assert!(class(len) >= len && class(len) < len + len / 4 + 1);
         }
-    }
 
-    #[test]
-    fn buffers_are_reused_only_inside_pooled() {
-        let _guard = TEST_POOL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let len = 300_000;
-        // Outside: plain allocations, nothing kept.
-        let a = scratch(len);
-        recycle(a);
-        pooled(|| {
-            let mut a = zeroed(len);
-            a.fill(7);
-            let ptr = a.as_ptr();
-            recycle(a);
-            // The same buffer comes back, zeroed by `zeroed`, and with its old bytes from `scratch`.
-            let b = zeroed(len - 1000);
-            assert_eq!((b.as_ptr(), b.len()), (ptr, len - 1000));
-            assert!(b.iter().all(|&v| v == 0));
-            recycle(b);
-            let c = scratch(len);
-            assert_eq!(c.as_ptr(), ptr);
-            assert!(c[..len - 1000].iter().all(|&v| v == 0) && c.len() == len);
-            // A buffer more than twice the size asked for is not handed out.
-            recycle(c);
-            assert!(TOTAL_POOLED_BYTES.load(Ordering::Acquire) >= len);
-            let small = scratch(len / 3);
-            assert_ne!(small.as_ptr(), ptr);
-        });
-        assert_eq!(TOTAL_POOLED_BYTES.load(Ordering::Acquire), 0);
-    }
-
-    #[test]
-    fn thread_local_scratch_reuses_without_reallocation() {
         fn check_reuse<T: ScratchElem + PartialEq>(hi: usize, lo: usize, fill: T) {
             let p = {
                 let mut s = ScratchBuf::<T>::new(hi);
@@ -439,16 +407,12 @@ mod tests {
             };
             for len in [lo, hi] {
                 let s = ScratchBuf::<T>::new(len);
-                assert_eq!(s.as_ptr(), p);
-                assert!(s.iter().all(|&v| v == fill));
+                assert!(s.as_ptr() == p && s.iter().all(|&v| v == fill));
             }
         }
         check_reuse(1920, 1200, 0xABu8);
         check_reuse(4096, 2048, 0xCAFE_BABEu32);
-    }
 
-    #[test]
-    fn read_file_bytes_reuses_tls_buffer_and_clears_on_leave_pooled() {
         let dir = folo_test_support::TestDir::new("folo-data-read-file-bytes");
         let (big, small) = (dir.path().join("big.bin"), dir.path().join("small.bin"));
         let big_data: Vec<u8> = (0..12_000usize).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
@@ -457,7 +421,23 @@ mod tests {
         std::fs::write(&small, &small_data).unwrap();
 
         let _guard = TEST_POOL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let len = 300_000;
+        recycle(scratch(len));
         pooled(|| {
+            let mut a = zeroed(len);
+            a.fill(7);
+            let ptr = a.as_ptr();
+            recycle(a);
+            let b = zeroed(len - 1000);
+            assert!(b.as_ptr() == ptr && b.len() == len - 1000 && b.iter().all(|&v| v == 0));
+            recycle(b);
+            let c = scratch(len);
+            assert!(c.as_ptr() == ptr && c.len() == len && c[..len - 1000].iter().all(|&v| v == 0));
+            recycle(c);
+            assert!(TOTAL_POOLED_BYTES.load(Ordering::Acquire) >= len);
+            let third = scratch(len / 3);
+            assert_ne!(third.as_ptr(), ptr);
+
             let read_ptr = |p: &std::path::Path, want: &[u8]| {
                 read_file_bytes(p, |bytes| {
                     assert_eq!(bytes, want);
@@ -466,9 +446,14 @@ mod tests {
                 .unwrap()
             };
             let first = read_ptr(&big, &big_data);
-            assert_eq!(read_ptr(&small, &small_data), first);
-            assert_eq!(read_ptr(&big, &big_data), first);
+            assert_eq!((read_ptr(&small, &small_data), read_ptr(&big, &big_data)), (first, first));
         });
-        assert_eq!(TLS_SCRATCH.with(|ts| ts.borrow().file_buf.capacity()), 0);
+        assert_eq!(
+            (
+                TOTAL_POOLED_BYTES.load(Ordering::Acquire),
+                TLS_SCRATCH.with(|ts| ts.borrow().file_buf.capacity())
+            ),
+            (0, 0)
+        );
     }
 }

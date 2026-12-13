@@ -336,9 +336,7 @@ pub(super) fn write_yolo_splits<T: YoloSplitItem>(
             }
         } else {
             items.par_iter().zip(&resolved).try_for_each(|(item, (stem, ext, _))| {
-                copy_exclusive(&item.entry().image, &img_dir.join(format!("{stem}{ext}")))
-            })?;
-            items.par_iter().zip(&resolved).try_for_each(|(item, (stem, _, _))| {
+                copy_exclusive(&item.entry().image, &img_dir.join(format!("{stem}{ext}")))?;
                 write_exclusive(
                     &lbl_dir.join(format!("{stem}.txt")),
                     format_yolo_labels(&item.entry().boxes).as_bytes(),
@@ -380,14 +378,13 @@ pub fn write_merged(datasets: &[&LoadedDataset], out: &Path, config: &MergeConfi
         "nothing to merge: combined dataset has no readable images",
         "a YOLO dataset needs train or val images, and the merged dataset only has test images",
     )?;
-    let header = format!("# merged by FOLO from {} datasets", datasets.len());
     let (splits, boxes, renamed_collisions) = write_yolo_splits(
         out,
         merged.splits.each_ref().map(Vec::as_slice),
         &merged.classes,
         &merged.prefixes,
         config.collisions,
-        &header,
+        &format!("# merged by FOLO from {} datasets", datasets.len()),
     )?;
     Ok(MergeReport { root: out.to_path_buf(), classes: merged.classes, splits, boxes, renamed_collisions })
 }
@@ -429,7 +426,6 @@ fn clean_stem(p: &Path) -> String {
     if trimmed.is_empty() { "image".to_string() } else { trimmed.to_string() }
 }
 
-/// Generates collision-free `(stem, ".ext", was_renamed)` tuples for one split, comparing stems case-insensitively.
 pub(super) fn resolve_merge_filenames<T: YoloSplitItem>(
     items: &[T],
     prefixes: &[String],
@@ -444,27 +440,14 @@ pub(super) fn resolve_merge_filenames<T: YoloSplitItem>(
             s
         })
         .collect();
-
-    let mut taken = HashSet::with_capacity(items.len());
-    let mut names = Vec::with_capacity(items.len());
-    let mut renamed = 0usize;
-
+    let (mut taken, mut names, mut renamed) =
+        (HashSet::with_capacity(items.len()), Vec::with_capacity(items.len()), 0usize);
     for (item, stem) in items.iter().zip(raw_stems) {
         let ext = format!(".{}", image_extension(&item.entry().image));
-        let has_collision = stem_counts.get(&stem.to_lowercase()).copied().unwrap_or(0) > 1;
-        let base = match policy {
-            CollisionPolicy::AlwaysPrefix => format!("{}_{stem}", prefixes[item.source_index()]),
-            CollisionPolicy::PrefixOnCollision if has_collision => {
-                format!("{}_{stem}", prefixes[item.source_index()])
-            }
-            CollisionPolicy::PrefixOnCollision => stem.clone(),
-        };
-        let mut candidate = base.clone();
-        let mut n = 0usize;
-        while !taken.insert(candidate.to_lowercase()) {
-            n += 1;
-            candidate = format!("{base}_{n}");
-        }
+        let prefix = policy == CollisionPolicy::AlwaysPrefix
+            || stem_counts.get(&stem.to_lowercase()).copied().unwrap_or(0) > 1;
+        let base = if prefix { format!("{}_{stem}", prefixes[item.source_index()]) } else { stem.clone() };
+        let candidate = crate::convert::next_unique_stem(&base, &mut taken, &mut 0);
         let was_renamed = candidate != stem;
         renamed += usize::from(was_renamed);
         names.push((candidate, ext, was_renamed));
@@ -477,7 +460,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn merge_filename_collision_resolution_is_deterministic() {
+    fn merge_filename_collision_and_prefixes() {
         let make = |p: &str| ImageEntry { image: PathBuf::from(p), label: None, size: None, boxes: vec![] };
         let items = vec![
             (0, make("a/0001.jpg")),
@@ -487,27 +470,18 @@ mod tests {
             (0, make("a/ds1_0001.jpg")),
         ];
         let prefixes = vec!["ds0".into(), "ds1".into()];
-
-        let (pairs, renamed) = resolve_merge_filenames(&items, &prefixes, CollisionPolicy::PrefixOnCollision);
-        let names: Vec<String> = pairs.into_iter().map(|(s, e, _)| format!("{s}{e}")).collect();
+        let (p1, r1) = resolve_merge_filenames(&items, &prefixes, CollisionPolicy::PrefixOnCollision);
         assert_eq!(
-            names,
-            vec!["ds0_0001.jpg", "unique.png", "ds1_0001.png", "ds1_0001_1.JPG", "ds1_0001_2.jpg"]
+            p1.into_iter().map(|(s, e, _)| format!("{s}{e}")).collect::<Vec<_>>(),
+            ["ds0_0001.jpg", "unique.png", "ds1_0001.png", "ds1_0001_1.JPG", "ds1_0001_2.jpg"]
         );
-        assert_eq!(renamed, 4);
-
-        let (pairs_all, renamed_all) =
-            resolve_merge_filenames(&items, &prefixes, CollisionPolicy::AlwaysPrefix);
-        let prefixed: Vec<String> = pairs_all.into_iter().map(|(s, e, _)| format!("{s}{e}")).collect();
+        let (p2, r2) = resolve_merge_filenames(&items, &prefixes, CollisionPolicy::AlwaysPrefix);
         assert_eq!(
-            prefixed,
-            vec!["ds0_0001.jpg", "ds0_unique.png", "ds1_0001.png", "ds1_0001_1.JPG", "ds0_ds1_0001.jpg"]
+            p2.into_iter().map(|(s, e, _)| format!("{s}{e}")).collect::<Vec<_>>(),
+            ["ds0_0001.jpg", "ds0_unique.png", "ds1_0001.png", "ds1_0001_1.JPG", "ds0_ds1_0001.jpg"]
         );
-        assert_eq!(renamed_all, 5);
-    }
+        assert_eq!((r1, r2), (4, 5));
 
-    #[test]
-    fn resolve_prefixes_rejects_hyphen_and_punctuation_only() {
         for bad in [&["---".into(), "ok".into()][..], &["-_-".into(), "ok".into()], &["   ".into()]] {
             assert!(resolve_prefixes(bad.len(), bad).is_err());
         }

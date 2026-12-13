@@ -280,13 +280,10 @@ fn reserve_and_materialize(
     mode: VocImageMode,
     taken: &mut HashSet<String>,
 ) -> Result<(Vec<ReservedVoc>, usize, usize, usize)> {
-    let mut reserved = Vec::with_capacity(ordered.len());
-    let mut copy_jobs: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut linked = 0usize;
-
+    let (mut reserved, mut copy_jobs, mut linked) = (Vec::with_capacity(ordered.len()), Vec::new(), 0usize);
     for e in ordered {
         let (base_stem, ext) = sanitize_voc_stem_and_ext(&e.image);
-        let link_src = if mode == VocImageMode::Link { Some(resolve_link_source(&e.image)?) } else { None };
+        let link_src = (mode == VocImageMode::Link).then(|| resolve_link_source(&e.image)).transpose()?;
         let mut n = 0usize;
         loop {
             let (stem, file_name) = next_voc_candidate(&base_stem, &ext, taken, &mut n)?;
@@ -294,37 +291,29 @@ fn reserve_and_materialize(
             if !reserve_placeholder(&xml_dest)? {
                 continue;
             }
-            if mode == VocImageMode::None {
-                reserved.push(ReservedVoc { stem, file_name });
-                break;
-            }
-            let img_dest = img_dir.join(&file_name);
-            match reserve_image(link_src.as_deref(), &img_dest) {
-                Ok(LinkAttempt::Linked) => {
-                    linked += 1;
-                    reserved.push(ReservedVoc { stem, file_name });
-                    break;
-                }
-                Ok(LinkAttempt::CopyReserved) => {
-                    copy_jobs.push((link_src.unwrap_or_else(|| e.image.clone()), img_dest));
-                    reserved.push(ReservedVoc { stem, file_name });
-                    break;
-                }
-                Ok(LinkAttempt::AlreadyExists) => {
-                    let _ = std::fs::remove_file(&xml_dest);
-                }
-                Err(err) => {
-                    let _ = std::fs::remove_file(&xml_dest);
-                    return Err(err);
+            if mode != VocImageMode::None {
+                let img_dest = img_dir.join(&file_name);
+                match reserve_image(link_src.as_deref(), &img_dest) {
+                    Ok(LinkAttempt::Linked) => linked += 1,
+                    Ok(LinkAttempt::CopyReserved) => {
+                        copy_jobs.push((link_src.unwrap_or_else(|| e.image.clone()), img_dest))
+                    }
+                    Ok(LinkAttempt::AlreadyExists) => {
+                        let _ = std::fs::remove_file(&xml_dest);
+                        continue;
+                    }
+                    Err(err) => {
+                        let _ = std::fs::remove_file(&xml_dest);
+                        return Err(err);
+                    }
                 }
             }
+            reserved.push(ReservedVoc { stem, file_name });
+            break;
         }
     }
-
-    let copied = copy_jobs.len();
     copy_jobs.par_iter().try_for_each(|(src, dest)| copy(src, dest))?;
-    let skipped = if mode == VocImageMode::None { ordered.len() } else { 0 };
-    Ok((reserved, linked, copied, skipped))
+    Ok((reserved, linked, copy_jobs.len(), if mode == VocImageMode::None { ordered.len() } else { 0 }))
 }
 
 #[cfg(test)]
@@ -332,29 +321,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn voc_name_sanitizer_handles_spaces_dots_hashes_bom_long_stems_and_collisions() {
-        let long_ascii = format!("g/{}.png", "a".repeat(251));
-        let long_utf8 = format!("h/{}.png", "é".repeat(120));
-        let paths = [
-            Path::new("a/street scene.png"),
-            Path::new("b/street scene.jpg"),
-            Path::new("c/frame.jpg.png"),
-            Path::new("d/#1.png"),
-            Path::new("e/.."),
-            Path::new("f/a&b'c.png"),
-            Path::new("i/\u{feff}frame.png"),
-            Path::new(long_ascii.as_str()),
-            Path::new(long_ascii.as_str()),
-            Path::new(long_utf8.as_str()),
-        ];
+    fn voc_name_sanitizer_and_options_defaults() {
+        let (long_ascii, long_utf8) =
+            (format!("g/{}.png", "a".repeat(251)), format!("h/{}.png", "é".repeat(120)));
         let mut taken = HashSet::new();
-        let got: Vec<(String, String)> = paths
-            .into_iter()
-            .map(|p| {
-                let (stem, ext) = sanitize_voc_stem_and_ext(p);
-                next_voc_candidate(&stem, &ext, &mut taken, &mut 0).unwrap()
-            })
-            .collect();
+        let got: Vec<(String, String)> = [
+            "a/street scene.png",
+            "b/street scene.jpg",
+            "c/frame.jpg.png",
+            "d/#1.png",
+            "e/..",
+            "f/a&b'c.png",
+            "i/\u{feff}frame.png",
+            &long_ascii,
+            &long_ascii,
+            &long_utf8,
+        ]
+        .into_iter()
+        .map(|p| {
+            let (stem, ext) = sanitize_voc_stem_and_ext(Path::new(p));
+            next_voc_candidate(&stem, &ext, &mut taken, &mut 0).unwrap()
+        })
+        .collect();
         assert_eq!(
             &got[..7],
             &[
@@ -367,13 +355,9 @@ mod tests {
                 ("_frame".into(), "_frame.png".into()),
             ]
         );
-        assert_eq!(got[7].0.len(), MAX_VOC_STEM_BYTES);
-        assert_eq!(got[8].0.len(), MAX_VOC_STEM_BYTES + 2);
+        assert_eq!((got[7].0.len(), got[8].0.len()), (MAX_VOC_STEM_BYTES, MAX_VOC_STEM_BYTES + 2));
         assert!(got[8].1.len() <= 255 && got[9].0.len() <= MAX_VOC_STEM_BYTES && got[9].1.len() <= 255);
-    }
 
-    #[test]
-    fn voc_export_options_deserialize_with_defaults() {
         let opts: VocExportOptions = serde_json::from_str(r#"{"images": "link"}"#).unwrap();
         assert_eq!(
             (opts.images, opts.coord_mode, opts.write_classes_txt, opts.write_trainval),

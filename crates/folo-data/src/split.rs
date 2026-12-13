@@ -1,9 +1,4 @@
 //! Deterministic multi-label stratified dataset splitting (`train` / `val` / optional `test`).
-//!
-//! Uses iterative multi-label stratification (Sechidis, Tsoumakas & Vlahavas, 2011) with relative-deficit scoring so
-//! rare classes are distributed across active splits first, multi-label images keep balanced class proportions, and
-//! background (box-less) images are stratified proportionally too. Every tie-break is driven by [`crate::Rng`], so
-//! splits are bit-for-bit reproducible for a given [`SplitConfig::seed`].
 
 use crate::convert::{Converted, convert};
 use crate::dataset::{Dataset, FileDataset, ImageEntry, LoadReport, LoadedDataset};
@@ -105,9 +100,6 @@ pub fn split_indices<D: Dataset + ?Sized>(dataset: &D, config: &SplitConfig) -> 
 }
 
 /// Computes deterministic multi-label stratified split indices from per-sample class lists.
-///
-/// Each element of `sample_classes` lists the class IDs present in that sample (duplicates are ignored; an empty
-/// slice is treated as a background sample and stratified proportionally as its own stratum).
 pub fn stratified_indices(sample_classes: &[Vec<u32>], config: &SplitConfig) -> Result<SplitIndices> {
     config.validate()?;
     let n = sample_classes.len();
@@ -121,35 +113,31 @@ pub fn stratified_indices(sample_classes: &[Vec<u32>], config: &SplitConfig) -> 
     let active: Vec<usize> = (0..3).filter(|&s| ratios[s] > 0.0).collect();
     let mut cap = target_capacities(n, &ratios, &active);
 
-    // Build deduplicated label sets per sample; empty samples get a dedicated virtual background label.
     let mut class_to_idx: BTreeMap<Option<u32>, usize> = BTreeMap::new();
     let mut sample_labels: Vec<Vec<usize>> = Vec::with_capacity(n);
     for classes in sample_classes {
-        let mut uniq: Vec<usize> = Vec::new();
-        if classes.is_empty() {
+        let mut uniq = Vec::new();
+        let mut add = |key| {
             let next = class_to_idx.len();
-            let id = *class_to_idx.entry(None).or_insert(next);
-            uniq.push(id);
-        } else {
-            for &c in classes {
-                let next = class_to_idx.len();
-                let id = *class_to_idx.entry(Some(c)).or_insert(next);
-                if !uniq.contains(&id) {
-                    uniq.push(id);
-                }
+            let id = *class_to_idx.entry(key).or_insert(next);
+            if !uniq.contains(&id) {
+                uniq.push(id);
             }
+        };
+        if classes.is_empty() {
+            add(None);
+        } else {
+            classes.iter().for_each(|&c| add(Some(c)));
         }
         sample_labels.push(uniq);
     }
     let num_labels = class_to_idx.len();
 
-    // Seeded permutation of sample indices so every tie and iteration order is deterministic and unbiased.
     let mut rng = Rng::new(config.seed);
     let mut order: Vec<usize> = (0..n).collect();
     rng.shuffle(&mut order);
 
-    // Per-label list of remaining sample indices (in shuffled order) and desired counts per split.
-    let mut label_samples: Vec<Vec<usize>> = vec![Vec::new(); num_labels];
+    let mut label_samples = vec![Vec::new(); num_labels];
     for &idx in &order {
         for &l in &sample_labels[idx] {
             label_samples[l].push(idx);
@@ -157,28 +145,20 @@ pub fn stratified_indices(sample_classes: &[Vec<u32>], config: &SplitConfig) -> 
     }
     let mut desired: Vec<[f64; 3]> = label_samples
         .iter()
-        .map(|s| {
-            let total = s.len() as f64;
-            [total * ratios[0], total * ratios[1], total * ratios[2]]
-        })
+        .map(|s| [s.len() as f64 * ratios[0], s.len() as f64 * ratios[1], s.len() as f64 * ratios[2]])
         .collect();
     let mut remaining_per_label: Vec<usize> = label_samples.iter().map(Vec::len).collect();
-    let mut assigned = vec![false; n];
-    let mut buckets: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let mut remaining_total = n;
+    let (mut assigned, mut buckets, mut remaining_total) =
+        (vec![false; n], [Vec::new(), Vec::new(), Vec::new()], n);
 
     while remaining_total > 0 {
-        // Pick the rarest label with at least one unassigned sample (smallest count wins).
         let Some(rarest) = (0..num_labels)
             .filter(|&l| remaining_per_label[l] > 0)
             .min_by_key(|&l| (remaining_per_label[l], l))
         else {
             break;
         };
-
-        // Iterate through the unassigned samples carrying `rarest`.
-        let samples = std::mem::take(&mut label_samples[rarest]);
-        for idx in samples {
+        for idx in std::mem::take(&mut label_samples[rarest]) {
             if assigned[idx] {
                 continue;
             }
@@ -194,48 +174,32 @@ pub fn stratified_indices(sample_classes: &[Vec<u32>], config: &SplitConfig) -> 
         }
     }
 
-    for b in &mut buckets {
-        b.sort_unstable();
-    }
+    buckets.iter_mut().for_each(|b| b.sort_unstable());
     let [train, val, test] = buckets;
     Ok(SplitIndices { train, val, test })
 }
 
-/// Computes integer split capacities summing to `n` using largest remainder, guaranteeing every active split gets at
-/// least 1 sample whenever `n >= active.len()`.
 fn target_capacities(n: usize, ratios: &[f64; 3], active: &[usize]) -> [usize; 3] {
-    let mut cap = [0usize; 3];
-    let mut frac = [(0usize, 0.0f64); 3];
-    let mut used = 0usize;
+    let (mut cap, mut frac, mut used) = ([0usize; 3], [0.0f64; 3], 0usize);
     for &s in active {
         let exact = n as f64 * ratios[s];
         let floor = (exact.floor() as usize).min(n);
         cap[s] = floor;
         used += floor;
-        frac[s] = (s, exact - floor as f64);
+        frac[s] = exact - floor as f64;
     }
     let mut order: Vec<usize> = active.to_vec();
     order.sort_by(|&a, &b| {
-        frac[b].1.total_cmp(&frac[a].1).then_with(|| ratios[b].total_cmp(&ratios[a])).then_with(|| a.cmp(&b))
+        frac[b].total_cmp(&frac[a]).then_with(|| ratios[b].total_cmp(&ratios[a])).then_with(|| a.cmp(&b))
     });
     while used > n {
-        if let Some(&donor) = active.iter().filter(|&&d| cap[d] > 0).max_by_key(|&&d| cap[d]) {
-            cap[donor] -= 1;
-            used -= 1;
-        } else {
-            break;
-        }
+        let Some(&donor) = active.iter().filter(|&&d| cap[d] > 0).max_by_key(|&&d| cap[d]) else { break };
+        cap[donor] -= 1;
+        used -= 1;
     }
-    let mut rem = n.saturating_sub(used);
-    let mut cursor = 0usize;
-    while rem > 0 {
-        let s = order[cursor % order.len()];
-        cap[s] += 1;
-        rem -= 1;
-        cursor += 1;
+    for cursor in 0..n.saturating_sub(used) {
+        cap[order[cursor % order.len()]] += 1;
     }
-
-    // If there are enough samples for every active split to receive at least one, ensure none is starved to 0.
     if n >= active.len() {
         for &s in active {
             if cap[s] == 0
@@ -252,15 +216,11 @@ fn target_capacities(n: usize, ratios: &[f64; 3], active: &[usize]) -> [usize; 3
 
 fn best_by_score(candidates: &[usize], score: impl Fn(usize) -> Option<f64>) -> ([usize; 3], usize) {
     const EPS: f64 = 1e-9;
-    let mut best = f64::NEG_INFINITY;
-    let mut out = [0usize; 3];
-    let mut len = 0usize;
+    let (mut best, mut out, mut len) = (f64::NEG_INFINITY, [0usize; 3], 0usize);
     for &s in candidates {
         let Some(v) = score(s) else { continue };
         if len == 0 || v > best + EPS {
-            best = v;
-            out[0] = s;
-            len = 1;
+            (best, out[0], len) = (v, s, 1);
         } else if (v - best).abs() <= EPS {
             out[len] = s;
             len += 1;
@@ -269,13 +229,6 @@ fn best_by_score(candidates: &[usize], score: impl Fn(usize) -> Option<f64>) -> 
     (out, len)
 }
 
-/// Chooses the best split with remaining capacity for a sample carrying `label` and `sample_labels`.
-///
-/// Maximises relative deficit `desired[label][s] / ratio[s]`, which gives every active split a representative of a
-/// rare class (with >= 2 samples) before another split takes a second, while converging to exact target ratios for
-/// larger counts. Ties break by the sample's combined relative deficit across all its other labels (preserving
-/// co-occurring class balance when singletons appear), then by largest remaining split capacity, then deterministically
-/// via `rng`.
 fn pick_split(
     label: usize,
     sample_labels: &[usize],
@@ -286,21 +239,17 @@ fn pick_split(
     rng: &mut Rng,
 ) -> usize {
     let (best, best_len) = best_by_score(active, |s| (cap[s] > 0).then(|| desired[label][s] / ratios[s]));
-    debug_assert!(best_len > 0);
     if best_len == 1 {
         return best[0];
     }
-    // Tie-breaker 1: combined relative deficit across the sample's other labels (handles multi-label co-occurrence).
     let (co, co_len) = best_by_score(&best[..best_len], |s| {
         Some(sample_labels.iter().filter(|&&l| l != label).map(|&l| desired[l][s] / ratios[s]).sum())
     });
     if co_len == 1 {
         return co[0];
     }
-    // Tie-breaker 2: largest remaining capacity (sends true singletons to train rather than val/test).
     let max_cap = co[..co_len].iter().map(|&s| cap[s]).max().unwrap_or(0);
-    let mut tied = [0usize; 3];
-    let mut tied_len = 0usize;
+    let (mut tied, mut tied_len) = ([0usize; 3], 0usize);
     for &s in &co[..co_len] {
         if cap[s] == max_cap {
             tied[tied_len] = s;
@@ -314,8 +263,7 @@ fn take_split(split: Split, classes: &[String], entries: &[ImageEntry], idxs: &[
     FileDataset::new(split, classes.to_vec(), idxs.iter().map(|&i| entries[i].clone()).collect())
 }
 
-/// Re-splits a [`LoadedDataset`] (pooling all entries across its existing `train`, `val`, and `test` splits)
-/// into deterministic multi-label stratified `train`, `val`, and `test` splits.
+/// Re-splits a [`LoadedDataset`] across its existing splits into deterministic multi-label stratified splits.
 pub fn split_dataset(dataset: &LoadedDataset, config: &SplitConfig) -> Result<LoadedDataset> {
     let entries: Vec<ImageEntry> =
         Split::ALL.into_iter().flat_map(|s| dataset.split(s).entries().iter().cloned()).collect();
@@ -347,16 +295,14 @@ pub fn split_file_dataset(
     ))
 }
 
-/// Splits `dataset` via [`split_dataset`] and materialises the result on disk in format `to` (`Yolo`, `Coco`, or
-/// `Voc`) using [`convert`].
+/// Splits `dataset` via [`split_dataset`] and materialises the result on disk in format `to` via [`convert`].
 pub fn write_split(
     dataset: &LoadedDataset,
     out: &Path,
     to: Format,
     config: &SplitConfig,
 ) -> Result<Converted> {
-    let split = split_dataset(dataset, config)?;
-    convert(&split, out, to)
+    convert(&split_dataset(dataset, config)?, out, to)
 }
 
 #[cfg(test)]
@@ -367,15 +313,19 @@ mod tests {
     fn validates_ratios_and_empty_inputs() {
         assert!(SplitConfig::train_val(0.8, 0.2, 0).validate().is_ok());
         assert!(SplitConfig::train_val_test(0.7, 0.2, 0.1, 0).validate().is_ok());
-        assert!(SplitConfig::train_val(0.8, 0.3, 0).validate().is_err());
-        assert!(SplitConfig::train_val(-0.1, 1.1, 0).validate().is_err());
-        assert!(SplitConfig::train_val(f64::NAN, 1.0, 0).validate().is_err());
-        assert!(SplitConfig::train_val(f64::INFINITY, 0.0, 0).validate().is_err());
+        for bad in [
+            SplitConfig::train_val(0.8, 0.3, 0),
+            SplitConfig::train_val(-0.1, 1.1, 0),
+            SplitConfig::train_val(f64::NAN, 1.0, 0),
+            SplitConfig::train_val(f64::INFINITY, 0.0, 0),
+        ] {
+            assert!(bad.validate().is_err());
+        }
         assert!(stratified_indices(&[], &SplitConfig::default()).is_err());
     }
 
     #[test]
-    fn preserves_rare_classes_and_exact_ratios() {
+    fn preserves_rare_classes_ratios_and_edge_cases() {
         let mut labels = vec![vec![0]; 80];
         labels.extend(vec![vec![0, 1]; 8]);
         labels.extend(vec![vec![0, 2]; 2]);
@@ -390,30 +340,24 @@ mod tests {
         assert!((5..=7).contains(&cnt(&split.train, 1)) && (1..=3).contains(&cnt(&split.val, 1)));
         let bg = |idxs: &[usize]| idxs.iter().filter(|&&i| labels[i].is_empty()).count();
         assert_eq!((bg(&split.train), bg(&split.val)), (8, 2));
-    }
 
-    #[test]
-    fn three_way_split_and_small_dataset_edge_cases() {
-        // 30 samples, 3 classes of 10 each, 70/20/10 split.
-        let labels: Vec<Vec<u32>> = (0..30).map(|i| vec![(i % 3) as u32]).collect();
-        let split = stratified_indices(&labels, &SplitConfig::train_val_test(0.7, 0.2, 0.1, 7)).unwrap();
-        assert_eq!(split.counts(), [21, 6, 3]);
+        let labels3: Vec<Vec<u32>> = (0..30).map(|i| vec![(i % 3) as u32]).collect();
+        let split3 = stratified_indices(&labels3, &SplitConfig::train_val_test(0.7, 0.2, 0.1, 7)).unwrap();
+        assert_eq!(split3.counts(), [21, 6, 3]);
         for c in 0..3u32 {
-            assert_eq!(split.test.iter().filter(|&&i| labels[i] == [c]).count(), 1);
-            assert_eq!(split.val.iter().filter(|&&i| labels[i] == [c]).count(), 2);
-            assert_eq!(split.train.iter().filter(|&&i| labels[i] == [c]).count(), 7);
+            assert_eq!(split3.test.iter().filter(|&&i| labels3[i] == [c]).count(), 1);
+            assert_eq!(split3.val.iter().filter(|&&i| labels3[i] == [c]).count(), 2);
+            assert_eq!(split3.train.iter().filter(|&&i| labels3[i] == [c]).count(), 7);
         }
-        // Single sample goes to largest split (train).
-        let one = stratified_indices(&[vec![0]], &SplitConfig::train_val(0.8, 0.2, 1)).unwrap();
-        assert_eq!(one.counts(), [1, 0, 0]);
-        // Two samples with 80/20 still give val 1 image instead of starving it.
-        let two = stratified_indices(&[vec![0], vec![0]], &SplitConfig::train_val(0.8, 0.2, 1)).unwrap();
-        assert_eq!(two.counts(), [1, 1, 0]);
-    }
+        assert_eq!(
+            stratified_indices(&[vec![0]], &SplitConfig::train_val(0.8, 0.2, 1)).unwrap().counts(),
+            [1, 0, 0]
+        );
+        assert_eq!(
+            stratified_indices(&[vec![0], vec![0]], &SplitConfig::train_val(0.8, 0.2, 1)).unwrap().counts(),
+            [1, 1, 0]
+        );
 
-    #[test]
-    fn handles_tolerance_boundary_ratios_and_cooccurring_singletons() {
-        // Ratios within 1e-6 of 1.0 must normalize cleanly and never panic or underflow at large n.
         for (cfg, n) in [
             (SplitConfig::train_val(0.999_999_1, 0.0, 0), 2_500_000usize),
             (SplitConfig::train_val(0.8, 0.199_999_1, 0), 2_222_223usize),
@@ -424,17 +368,19 @@ mod tests {
             let sum: f64 = raw.iter().sum();
             let norm = [raw[0] / sum, raw[1] / sum, raw[2] / sum];
             let active: Vec<usize> = (0..3).filter(|&s| norm[s] > 0.0).collect();
-            let cap = target_capacities(n, &norm, &active);
-            assert_eq!(cap.iter().sum::<usize>(), n, "cfg={cfg:?}");
+            assert_eq!(target_capacities(n, &norm, &active).iter().sum::<usize>(), n);
         }
 
-        // Co-occurrence: 8 backgrounds + {A, B} + {A, C} at 80/20 must spread A across both train and val.
-        let mut labels = vec![vec![0, 1], vec![0, 2]];
-        labels.extend((0..8).map(|_| vec![]));
-        let split = stratified_indices(&labels, &SplitConfig::train_val(0.8, 0.2, 11)).unwrap();
-        assert_eq!(split.counts(), [8, 2, 0]);
-        let a_train = split.train.iter().filter(|&&i| labels[i].contains(&0)).count();
-        let a_val = split.val.iter().filter(|&&i| labels[i].contains(&0)).count();
-        assert_eq!((a_train, a_val), (1, 1), "class A must appear in both train and val");
+        let mut co = vec![vec![0, 1], vec![0, 2]];
+        co.extend((0..8).map(|_| vec![]));
+        let s = stratified_indices(&co, &SplitConfig::train_val(0.8, 0.2, 11)).unwrap();
+        assert_eq!(s.counts(), [8, 2, 0]);
+        assert_eq!(
+            (
+                s.train.iter().filter(|&&i| co[i].contains(&0)).count(),
+                s.val.iter().filter(|&&i| co[i].contains(&0)).count()
+            ),
+            (1, 1)
+        );
     }
 }

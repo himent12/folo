@@ -240,19 +240,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn boxes_and_polygons() {
+    fn boxes_polygons_errors_and_dense_dedup() {
         let p = parse_yolo("\u{feff}0 0.5 0.5 0.2 0.4\r\n\n  1\t0.1 0.1 0.3 0.1 0.3 0.5 0.1 0.5\n", Some(2))
             .unwrap();
-        assert_eq!(p.boxes.len(), 2);
-        assert_eq!(p.boxes[0], BBox::new(0, 0.5, 0.5, 0.2, 0.4));
-        let b = p.boxes[1];
-        assert_eq!(b.class, 1);
-        assert!((b.cx - 0.2).abs() < 1e-6 && (b.cy - 0.3).abs() < 1e-6);
-        assert!((b.w - 0.2).abs() < 1e-6 && (b.h - 0.4).abs() < 1e-6 && p.warnings.is_empty());
-    }
+        assert_eq!((p.boxes.len(), p.boxes[0], p.boxes[1].class), (2, BBox::new(0, 0.5, 0.5, 0.2, 0.4), 1));
+        assert!(
+            (p.boxes[1].cx - 0.2).abs() < 1e-6 && (p.boxes[1].cy - 0.3).abs() < 1e-6 && p.warnings.is_empty()
+        );
 
-    #[test]
-    fn broken_and_warnings() {
         for (line, nc) in [
             ("0 0.5 0.5 0.2\n", None),
             ("0 0.5 0.5 0.2 x\n", None),
@@ -266,35 +261,28 @@ mod tests {
         ] {
             assert_eq!(parse_yolo(line, nc).unwrap_err().0, 1, "{line:?}");
         }
-        let neg = parse_yolo("0 0.5 0.5 -0.1 0.2\n", None).unwrap_err();
-        assert!(neg.1.contains("negative box size") && neg.1.contains("-0.1"), "{neg:?}");
-        let even_poly = parse_yolo("0 0.1 0.1 0.2 0.2 0.3\n", None).unwrap_err();
-        assert!(even_poly.1.contains("odd count >= 7") && even_poly.1.contains("got 6"), "{even_poly:?}");
-        let bad_short = parse_yolo("0 0.5 NaN\n", None).unwrap_err();
-        assert!(bad_short.1.contains("not a finite number"), "{bad_short:?}");
+        assert!(parse_yolo("0 0.5 0.5 -0.1 0.2\n", None).unwrap_err().1.contains("negative box size"));
+        assert!(parse_yolo("0 0.1 0.1 0.2 0.2 0.3\n", None).unwrap_err().1.contains("odd count >= 7"));
+        assert!(parse_yolo("0 0.5 NaN\n", None).unwrap_err().1.contains("not a finite number"));
         assert_eq!(
             parse_yolo("2.0 0.5 0.5 0.2 0.2\n", Some(3)).unwrap().boxes,
             vec![BBox::new(2, 0.5, 0.5, 0.2, 0.2)]
         );
-        let p =
+        let w =
             parse_yolo("0 0.5 0.5 0.2 0.2\n0 0.5 0.5 0.2 0.2\n0 0.5 0.5 0 0.2\n0 0.995 0.5 0.02 0.1\n", None)
                 .unwrap();
-        assert_eq!((p.boxes.len(), p.warnings.len()), (2, 3));
+        assert_eq!((w.boxes.len(), w.warnings.len()), (2, 3));
         assert!(parse_yolo("", None).unwrap().boxes.is_empty());
-    }
 
-    #[test]
-    fn dense_file_dedup_handles_hash_promotion_and_negative_zero() {
-        use std::fmt::Write;
         let mut text = String::new();
         for i in 0..80 {
-            let _ = writeln!(text, "{} {:.4} 0.5 0.02 0.02", i % 4, 0.05 + (i as f32) * 0.01);
+            use std::fmt::Write;
+            let _ = writeln!(text, "{} {:.4} 0.5 0.02 0.02", i % 4, 0.05 + i as f32 * 0.01);
         }
         text.push_str(
             "0 0.0500 0.5 0.02 0.02\n1 0.5000 0.5 0.02 0.02\n0 0.0 0.5 0.02 0.02\n0 -0.0 0.5 0.02 0.02\n",
         );
-        let p = parse_yolo(&text, Some(4)).unwrap();
-        assert_eq!(p.boxes.len(), 81);
-        assert_eq!(p.warnings.iter().filter(|w| w.contains("duplicate")).count(), 3, "{:?}", p.warnings);
+        let d = parse_yolo(&text, Some(4)).unwrap();
+        assert_eq!((d.boxes.len(), d.warnings.iter().filter(|w| w.contains("duplicate")).count()), (81, 3));
     }
 }

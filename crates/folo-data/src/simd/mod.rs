@@ -67,6 +67,27 @@ pub(crate) enum PlanarRow<'a> {
 }
 
 impl PlanarRow<'_> {
+    #[inline]
+    pub(crate) fn assert_len(&self, w: usize) {
+        match self {
+            PlanarRow::U8 { r, g, b } => assert!(r.len() == w && g.len() == w && b.len() == w),
+            PlanarRow::F32Div255 { r, g, b } => assert!(r.len() == w && g.len() == w && b.len() == w),
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn slice_mut(&mut self, rng: std::ops::Range<usize>) -> PlanarRow<'_> {
+        match self {
+            PlanarRow::U8 { r, g, b } => {
+                PlanarRow::U8 { r: &mut r[rng.clone()], g: &mut g[rng.clone()], b: &mut b[rng] }
+            }
+            PlanarRow::F32Div255 { r, g, b } => {
+                PlanarRow::F32Div255 { r: &mut r[rng.clone()], g: &mut g[rng.clone()], b: &mut b[rng] }
+            }
+        }
+    }
+
     /// Fills columns `[lo .. hi)` with one RGB colour (`u8` or `v as f32 / 255.0`).
     #[inline]
     pub(crate) fn fill_range(&mut self, lo: usize, hi: usize, rgb: [u8; 3]) {

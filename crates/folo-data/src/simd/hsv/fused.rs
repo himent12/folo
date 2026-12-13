@@ -17,10 +17,7 @@ pub(crate) fn rgb_row_to_planar_fused(
 ) {
     let w = src.len() / 3;
     assert_eq!(src.len(), w * 3);
-    match dst {
-        PlanarRow::U8 { r, g, b } => assert!(r.len() == w && g.len() == w && b.len() == w),
-        PlanarRow::F32Div255 { r, g, b } => assert!(r.len() == w && g.len() == w && b.len() == w),
-    }
+    dst.assert_len(w);
     let Some(t) = hsv else {
         match dst {
             PlanarRow::U8 { r, g, b } => rgb_to_planar_u8(src, r, g, b, flip_lr),
@@ -29,15 +26,10 @@ pub(crate) fn rgb_row_to_planar_fused(
         return;
     };
     #[cfg(target_arch = "x86_64")]
-    if has_avx2_fma() && w >= 16 {
-        // SAFETY: CPU supports AVX2+FMA and row lengths are asserted to match `w`.
-        unsafe { avx2::rgb_row_hsv_to_planar_fma(src, t, flip_lr, dst) };
-        return;
-    }
-    #[cfg(target_arch = "x86_64")]
     if has_avx2() && w >= 16 {
-        // SAFETY: CPU supports AVX2 and row lengths are asserted to match `w`.
-        unsafe { avx2::rgb_row_hsv_to_planar(src, t, flip_lr, dst) };
+        let f = if has_avx2_fma() { avx2::rgb_row_hsv_to_planar_fma } else { avx2::rgb_row_hsv_to_planar };
+        // SAFETY: CPU supports AVX2 (+FMA if chosen) and row lengths are asserted to match `w`.
+        unsafe { f(src, t, flip_lr, dst) };
         return;
     }
     rgb_row_hsv_to_planar_scalar(src, t, flip_lr, dst);
@@ -84,56 +76,18 @@ pub(crate) fn warp_interior_to_planar_fused(
     dst: &mut PlanarRow<'_>,
 ) {
     assert!(x_start <= x_end && x_end <= width);
-    match dst {
-        PlanarRow::U8 { r, g, b } => assert!(r.len() == width && g.len() == width && b.len() == width),
-        PlanarRow::F32Div255 { r, g, b } => assert!(r.len() == width && g.len() == width && b.len() == width),
-    }
+    dst.assert_len(width);
     let count = x_end - x_start;
     if count == 0 {
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    {
-        let cols = v.len() / 4;
-        let hi_excl = (cols as i128 - 1) << 16;
-        let last_rel = rel_fu0 as i128 + (count as i128 - 1) * du as i128;
-        if has_avx2()
-            && count >= 8
-            && (2..=32000).contains(&cols)
-            && du.abs() <= 4 << 16
-            && (0..hi_excl).contains(&(rel_fu0 as i128))
-            && (0..hi_excl).contains(&last_rel)
-        {
-            // SAFETY: CPU supports AVX2 (+FMA if checked); `dst` lengths match `width`, endpoints prove tap bounds.
-            unsafe {
-                if has_avx2_fma() {
-                    avx2::warp_interior_to_planar_fma(
-                        v,
-                        rel_fu0 as i32,
-                        du as i32,
-                        width,
-                        x_start,
-                        x_end,
-                        hsv,
-                        flip_lr,
-                        dst,
-                    );
-                } else {
-                    avx2::warp_interior_to_planar(
-                        v,
-                        rel_fu0 as i32,
-                        du as i32,
-                        width,
-                        x_start,
-                        x_end,
-                        hsv,
-                        flip_lr,
-                        dst,
-                    );
-                }
-            }
-            return;
-        }
+    if crate::simd::bilinear::warp_interior_fits_avx2(v, rel_fu0, du, count, 8) {
+        let f =
+            if has_avx2_fma() { avx2::warp_interior_to_planar_fma } else { avx2::warp_interior_to_planar };
+        // SAFETY: CPU supports AVX2 (+FMA if checked); `dst` lengths match `width`, endpoints prove tap bounds.
+        unsafe { f(v, rel_fu0 as i32, du as i32, width, x_start, x_end, hsv, flip_lr, dst) };
+        return;
     }
     warp_interior_to_planar_fused_scalar(v, rel_fu0, du, width, x_start, x_end, hsv, flip_lr, dst);
 }
@@ -277,13 +231,6 @@ mod avx2 {
                             }
                             x += 16;
                         }
-                        if x < w {
-                            let rng = if flip_lr { 0..w - x } else { x..w };
-                            rgb_row_hsv_to_planar_scalar(
-                                &src[x * 3..], t, flip_lr,
-                                &mut PlanarRow::U8 { r: &mut r[rng.clone()], g: &mut g[rng.clone()], b: &mut b[rng] },
-                            );
-                        }
                     }
                     PlanarRow::F32Div255 { r, g, b } => {
                         let ptrs = [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()];
@@ -305,14 +252,11 @@ mod avx2 {
                             }
                             x += 16;
                         }
-                        if x < w {
-                            let rng = if flip_lr { 0..w - x } else { x..w };
-                            rgb_row_hsv_to_planar_scalar(
-                                &src[x * 3..], t, flip_lr,
-                                &mut PlanarRow::F32Div255 { r: &mut r[rng.clone()], g: &mut g[rng.clone()], b: &mut b[rng] },
-                            );
-                        }
                     }
+                }
+                if x < w {
+                    let rng = if flip_lr { 0..w - x } else { x..w };
+                    rgb_row_hsv_to_planar_scalar(&src[x * 3..], t, flip_lr, &mut dst.slice_mut(rng));
                 }
             }
 

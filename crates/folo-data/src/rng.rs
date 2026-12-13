@@ -125,26 +125,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deterministic_and_in_range() {
-        let mut a = Rng::new(7);
-        let mut b = Rng::new(7);
+    fn deterministic_in_range_and_mean() {
+        let (mut a, mut b) = (Rng::new(7), Rng::new(7));
         for _ in 0..1000 {
             let x = a.f32();
-            assert_eq!(x, b.f32());
-            assert!((0.0..1.0).contains(&x));
-            assert!(a.below(10) < 10);
+            assert!(x == b.f32() && (0.0..1.0).contains(&x) && a.below(10) < 10);
             b.below(10);
         }
         assert_ne!(Rng::derive(&[1, 2]).next_u64(), Rng::derive(&[2, 1]).next_u64());
-    }
-
-    #[test]
-    fn uniform_mean() {
         let mut r = Rng::new(1);
         let n = 100_000;
-        let mean: f64 = (0..n).map(|_| r.f32() as f64).sum::<f64>() / n as f64;
-        assert!((mean - 0.5).abs() < 0.01);
-        let nm: f64 = (0..n).map(|_| r.normal() as f64).sum::<f64>() / n as f64;
-        assert!(nm.abs() < 0.02);
+        assert!(((0..n).map(|_| r.f32() as f64).sum::<f64>() / n as f64 - 0.5).abs() < 0.01);
+        assert!(((0..n).map(|_| r.normal() as f64).sum::<f64>() / n as f64).abs() < 0.02);
     }
 }

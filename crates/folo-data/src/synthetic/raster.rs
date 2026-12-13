@@ -217,32 +217,26 @@ impl Canvas {
     }
 
     pub(crate) fn copy_from(&mut self, src: &Canvas) {
-        self.w = src.w;
-        self.h = src.h;
-        if self.px.len() == src.px.len() {
-            self.px.copy_from_slice(&src.px);
-        } else {
-            self.px.clear();
-            self.px.extend_from_slice(&src.px);
-        }
+        (self.w, self.h) = (src.w, src.h);
+        self.px.clone_from(&src.px);
+    }
+
+    fn alloc_rgb(&self) -> Vec<u8> {
+        buffers::scratch(
+            self.w.checked_mul(self.h).and_then(|n| n.checked_mul(3)).expect("synthetic image size overflow"),
+        )
     }
 
     pub(crate) fn to_image_clean(&self) -> Image {
-        let len =
-            self.w.checked_mul(self.h).and_then(|n| n.checked_mul(3)).expect("synthetic image size overflow");
-        let mut data = buffers::scratch(len);
+        let mut data = self.alloc_rgb();
         for (o, p) in data.as_chunks_mut::<3>().0.iter_mut().zip(&self.px) {
-            o[0] = (p[0] * 255.0).round().clamp(0.0, 255.0) as u8;
-            o[1] = (p[1] * 255.0).round().clamp(0.0, 255.0) as u8;
-            o[2] = (p[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+            *o = p.map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8);
         }
         Image { width: self.w as u32, height: self.h as u32, data }
     }
 
     pub(crate) fn to_image(&self, grain: f32, seed: u64) -> Image {
-        let len =
-            self.w.checked_mul(self.h).and_then(|n| n.checked_mul(3)).expect("synthetic image size overflow");
-        let mut data = buffers::scratch(len);
+        let mut data = self.alloc_rgb();
         let mut rng = Rng::new(seed);
         for (o, p) in data.as_chunks_mut::<3>().0.iter_mut().zip(&self.px) {
             let n = (rng.f32() + rng.f32() - 1.0) * grain;

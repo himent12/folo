@@ -529,58 +529,55 @@ fn box_downsample_wide(src: &Image, fx: u32, fy: u32) -> Image {
 mod tests {
     use super::*;
 
+    fn pattern(w: u32, h: u32, shift: u32) -> Image {
+        let mut img = Image::new(w, h, [0; 3]);
+        img.data.iter_mut().enumerate().for_each(|(i, v)| *v = (i.wrapping_mul(2654435761) >> shift) as u8);
+        img
+    }
+
     #[test]
-    fn identity_and_constant() {
+    fn resize_basics_upscale_downscale_and_parallel() {
         let mut img = Image::new(7, 5, [10, 20, 30]);
         img.set_pixel(3, 2, [200, 100, 0]);
         assert_eq!(resize(&img, 7, 5), img);
         let flat = Image::new(37, 23, [9, 99, 199]);
         for (w, h) in [(80, 40), (5, 3), (36, 23), (1, 1), (200, 7)] {
-            let r = resize(&flat, w, h);
-            assert!(r.data.chunks(3).all(|p| p == [9, 99, 199]), "{w}x{h}");
+            assert!(resize(&flat, w, h).data.chunks(3).all(|p| p == [9, 99, 199]));
         }
-    }
 
-    #[test]
-    fn upscale_2x_interpolates() {
-        // Two pixels 0 and 200 -> 4 pixels: centres at -0.25, 0.25, 0.75, 1.25 in source space.
-        let img = Image::from_raw(2, 1, vec![0, 0, 0, 200, 200, 200]).unwrap();
-        let r = resize(&img, 4, 1);
-        let v: Vec<u8> = r.data.chunks(3).map(|p| p[0]).collect();
-        assert_eq!(v, vec![0, 50, 150, 200]);
-    }
+        let two = Image::from_raw(2, 1, vec![0, 0, 0, 200, 200, 200]).unwrap();
+        assert_eq!(resize(&two, 4, 1).data.chunks(3).map(|p| p[0]).collect::<Vec<_>>(), [0, 50, 150, 200]);
 
-    #[test]
-    fn large_downscale_averages() {
-        // A fine checkerboard averages to mid grey instead of aliasing to black or white.
-        let mut img = Image::new(64, 64, [0, 0, 0]);
+        let mut chk = Image::new(64, 64, [0; 3]);
         for y in 0..64 {
             for x in 0..64 {
                 if (x + y) % 2 == 0 {
-                    img.set_pixel(x, y, [255, 255, 255]);
+                    chk.set_pixel(x, y, [255; 3]);
                 }
             }
         }
-        let r = resize(&img, 8, 8);
-        assert!(r.data.iter().all(|&v| (120..=135).contains(&v)), "{:?}", &r.data[..12]);
+        assert!(resize(&chk, 8, 8).data.iter().all(|&v| (120..=135).contains(&v)));
+
+        let huge = Image::new(4096, 4113, [255; 3]);
+        assert_eq!(resize(&huge, 1, 1).data, [255; 3]);
+        assert!(resize(&huge, 3, 2).data.iter().all(|&v| v == 255));
+
+        let pat = pattern(301, 211, 7);
+        assert_eq!(resize(&pat, 640, 480), crate::par::serial(|| resize(&pat, 640, 480)));
     }
 
     #[test]
-    fn round_div_is_exact() {
+    fn round_div_box_downsample_pool_and_exact_fast_path() {
         for n in (1..=4096).chain((4097..=1 << 16).step_by(97)).chain([1 << 16, (1 << 16) + 1, 1 << 20]) {
             let d = RoundDiv::new(n);
             for k in 0..=255u32 {
                 for x in [k * n, k * n + n / 2, k * n + n - 1] {
                     if x <= 255 * n {
-                        assert_eq!(d.div(x), (x + n / 2) / n, "{x} / {n}");
+                        assert_eq!(d.div(x), (x + n / 2) / n);
                     }
                 }
             }
         }
-    }
-
-    #[test]
-    fn box_downsample_matches_the_u64_reference() {
         for (w, h, fx, fy) in [
             (1280, 720, 2, 2),
             (1921, 1081, 3, 3),
@@ -589,62 +586,25 @@ mod tests {
             (300, 7, 7, 7),
             (5, 5, 5, 5),
         ] {
-            let mut img = Image::new(w, h, [0, 0, 0]);
-            for (i, v) in img.data.iter_mut().enumerate() {
-                *v = (i.wrapping_mul(2654435761) >> 9) as u8;
-            }
-            assert_eq!(
-                box_downsample(&img, fx, fy),
-                box_downsample_wide(&img, fx, fy),
-                "{w}x{h} / {fx}x{fy}"
-            );
+            let img = pattern(w, h, 9);
+            assert_eq!(box_downsample(&img, fx, fy), box_downsample_wide(&img, fx, fy));
         }
-        let white = Image::new(600, 500, [255, 255, 255]);
-        assert!(box_downsample(&white, 300, 250).data.iter().all(|&v| v == 255));
-    }
+        assert!(box_downsample(&Image::new(600, 500, [255; 3]), 300, 250).data.iter().all(|&v| v == 255));
 
-    #[test]
-    fn huge_reduction_does_not_overflow() {
-        let img = Image::new(4096, 4113, [255, 255, 255]);
-        assert_eq!(resize(&img, 1, 1).data, vec![255, 255, 255]);
-        assert!(resize(&img, 3, 2).data.iter().all(|&v| v == 255));
-    }
-
-    #[test]
-    fn parallel_matches_serial() {
-        let mut img = Image::new(301, 211, [0, 0, 0]);
-        for (i, v) in img.data.iter_mut().enumerate() {
-            *v = (i * 7 % 251) as u8;
+        {
+            let _guard = crate::buffers::TEST_POOL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let img = Image::new(640, 480, [42, 84, 126]);
+            crate::buffers::pooled(|| {
+                let p1 = RowResizer::new(&img, 200, 150).filtered.as_ref().unwrap().data.as_ptr();
+                let r2 = RowResizer::new(&img, 200, 150);
+                assert_eq!(p1, r2.filtered.as_ref().unwrap().data.as_ptr());
+            });
         }
-        let a = resize(&img, 640, 480);
-        let b = crate::par::serial(|| resize(&img, 640, 480));
-        assert_eq!(a, b);
-    }
 
-    #[test]
-    fn prefilter_buffer_is_recycled_in_pool() {
-        let _guard = crate::buffers::TEST_POOL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let img = Image::new(640, 480, [42, 84, 126]);
-        crate::buffers::pooled(|| {
-            let p1 = {
-                let r = RowResizer::new(&img, 200, 150);
-                r.filtered.as_ref().expect("2x+ downscale uses prefilter").data.as_ptr()
-            };
-            let r2 = RowResizer::new(&img, 200, 150);
-            let p2 = r2.filtered.as_ref().expect("2x+ downscale uses prefilter").data.as_ptr();
-            assert_eq!(p1, p2, "RowResizer drop should recycle the prefilter buffer into the pool");
-        });
-    }
-
-    #[test]
-    fn exact_integer_downscale_fast_path_matches_bilinear_reference() {
         for (sw, sh, dw, dh) in
             [(2, 2, 1, 1), (6, 4, 3, 2), (64, 36, 32, 18), (96, 60, 32, 20), (130, 62, 65, 31)]
         {
-            let mut img = Image::new(sw, sh, [0; 3]);
-            for (i, v) in img.data.iter_mut().enumerate() {
-                *v = (i.wrapping_mul(2654435761) >> 11) as u8;
-            }
+            let img = pattern(sw, sh, 11);
             let got = resize(&img, dw, dh);
             let plan = resize_plan(sw, sh, dw, dh);
             assert_eq!(got, box_downsample(&img, plan.prefilter[0], plan.prefilter[1]));

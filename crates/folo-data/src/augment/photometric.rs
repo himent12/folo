@@ -21,39 +21,27 @@ const DIV9_MUL: u32 = 7282;
 
 #[inline]
 fn hsum_row(src: &[u8], dst: &mut [u32], w: usize) {
-    debug_assert_eq!(src.len(), w * 3);
-    debug_assert_eq!(dst.len(), w * 3);
     if w == 1 {
-        dst[0] = src[0] as u32 * 3;
-        dst[1] = src[1] as u32 * 3;
-        dst[2] = src[2] as u32 * 3;
+        for c in 0..3 {
+            dst[c] = src[c] as u32 * 3;
+        }
         return;
     }
-    // Left border (x = 0): clamp x - 1 -> 0.
-    for c in 0..3 {
-        dst[c] = src[c] as u32 * 2 + src[3 + c] as u32;
-    }
-    // Interior pixels (1..w - 1): contiguous slice zip for auto-vectorisation.
-    let mid_len = (w - 2) * 3;
-    let left = &src[..mid_len];
-    let center = &src[3..3 + mid_len];
-    let right = &src[6..6 + mid_len];
-    let out = &mut dst[3..3 + mid_len];
-    for (((o, &l), &c), &r) in out.iter_mut().zip(left).zip(center).zip(right) {
-        *o = l as u32 + c as u32 + r as u32;
-    }
-    // Right border (x = w - 1): clamp x + 1 -> w - 1.
     let last = (w - 1) * 3;
     for c in 0..3 {
+        dst[c] = src[c] as u32 * 2 + src[3 + c] as u32;
         dst[last + c] = src[last - 3 + c] as u32 + src[last + c] as u32 * 2;
+    }
+    let mid = (w - 2) * 3;
+    for (((o, &l), &c), &r) in
+        dst[3..3 + mid].iter_mut().zip(&src[..mid]).zip(&src[3..3 + mid]).zip(&src[6..6 + mid])
+    {
+        *o = l as u32 + c as u32 + r as u32;
     }
 }
 
 #[inline]
 fn write_blurred_row(prev: &[u32], curr: &[u32], next: &[u32], dst: &mut [u8]) {
-    debug_assert_eq!(prev.len(), dst.len());
-    debug_assert_eq!(curr.len(), dst.len());
-    debug_assert_eq!(next.len(), dst.len());
     for (((o, &p), &c), &n) in dst.iter_mut().zip(prev).zip(curr).zip(next) {
         *o = (((p + c + n + 4) * DIV9_MUL) >> 16) as u8;
     }
@@ -158,11 +146,8 @@ pub(crate) fn plan_erasing(w: u32, h: u32, rng: &mut Rng) -> ErasePlan {
 
 #[inline]
 fn intersect_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    let x1 = a[0].max(b[0]);
-    let y1 = a[1].max(b[1]);
-    let x2 = a[2].min(b[2]).max(x1);
-    let y2 = a[3].min(b[3]).max(y1);
-    [x1, y1, x2, y2]
+    let (x1, y1) = (a[0].max(b[0]), a[1].max(b[1]));
+    [x1, y1, a[2].min(b[2]).max(x1), a[3].min(b[3]).max(y1)]
 }
 
 #[inline]
@@ -171,32 +156,25 @@ fn rect_area(r: [f32; 4]) -> f32 {
 }
 
 /// Drops any box whose remaining visible area after masking `plan`'s cutout rectangles is `< 20%` of its area.
-/// Uses exact inclusion-exclusion when two rectangles overlap the same box.
 pub(crate) fn filter_erased_boxes(boxes: &mut Vec<BBox>, w: u32, h: u32, plan: &ErasePlan) {
     let rects = plan.rects();
     if rects.is_empty() || boxes.is_empty() || w == 0 || h == 0 {
         return;
     }
-    let rf = |r: [u32; 4]| [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32];
-    let r0 = rf(rects[0]);
-    let r1 = (rects.len() == 2).then(|| rf(rects[1]));
+    let rf = |r: [u32; 4]| r.map(|v| v as f32);
+    let (r0, r1) = (rf(rects[0]), (rects.len() == 2).then(|| rf(rects[1])));
     boxes.retain(|b| {
         let bx = b.pixel_xyxy(w, h);
         let area = rect_area(bx);
         if !(area.is_finite() && area > 0.0) {
             return false;
         }
-        let b_r0 = intersect_rect(bx, r0);
+        let b0 = intersect_rect(bx, r0);
         let occluded = match r1 {
-            None => rect_area(b_r0),
-            Some(r1) => {
-                let b_r1 = intersect_rect(bx, r1);
-                let b_both = intersect_rect(b_r0, r1);
-                rect_area(b_r0) + rect_area(b_r1) - rect_area(b_both)
-            }
+            None => rect_area(b0),
+            Some(r1) => rect_area(b0) + rect_area(intersect_rect(bx, r1)) - rect_area(intersect_rect(b0, r1)),
         };
-        let remaining = (area - occluded).max(0.0);
-        remaining >= MIN_VISIBLE_AREA_RATIO * area
+        (area - occluded).max(0.0) >= MIN_VISIBLE_AREA_RATIO * area
     });
 }
 

@@ -348,35 +348,7 @@ pub fn letterbox_sample(
 mod tests {
     use super::*;
 
-    #[test]
-    fn geometry() {
-        let lb = Letterbox::compute(1280, 720, 640, 640, &LetterboxOptions::default());
-        assert_eq!(lb.resized, [640, 360]);
-        assert_eq!(lb.out, [640, 640]);
-        assert_eq!(lb.pad, [0.0, 140.0]);
-        let rect = Letterbox::compute(
-            1280,
-            720,
-            640,
-            640,
-            &LetterboxOptions { stride: Some(32), ..Default::default() },
-        );
-        assert_eq!(rect.out, [640, 384]);
-        assert_eq!(rect.pad, [0.0, 12.0]);
-        let small = Letterbox::compute(
-            100,
-            50,
-            640,
-            640,
-            &LetterboxOptions { scale_up: false, ..Default::default() },
-        );
-        assert_eq!(small.resized, [100, 50]);
-        assert_eq!(small.pad, [270.0, 295.0]);
-    }
-
-    /// `apply` then a plain planar conversion: the reference of [`Letterbox::apply_planar_f32`].
-    fn planar_reference(lb: &Letterbox, img: &Image, pad: u8, scale: f32) -> Vec<f32> {
-        let canvas = lb.apply(img, pad);
+    fn planar_reference(canvas: &Image, scale: f32) -> Vec<f32> {
         let plane = canvas.data.len() / 3;
         let mut v = vec![0f32; 3 * plane];
         for (i, p) in canvas.data.as_chunks::<3>().0.iter().enumerate() {
@@ -388,19 +360,99 @@ mod tests {
     }
 
     fn pattern_img(w: u32, h: u32) -> Image {
-        let mut img = Image::new(w, h, [0, 0, 0]);
-        for (i, v) in img.data.iter_mut().enumerate() {
-            *v = (i.wrapping_mul(2654435761) >> 7) as u8;
-        }
+        let mut img = Image::new(w, h, [0; 3]);
+        img.data.iter_mut().enumerate().for_each(|(i, v)| *v = (i.wrapping_mul(2654435761) >> 7) as u8);
         img
     }
 
     #[test]
-    fn planar_f32_is_bit_exact_with_apply() {
-        let rect = LetterboxOptions { stride: Some(32), ..Default::default() };
-        let corner = LetterboxOptions { center: false, ..Default::default() };
-        let no_up = LetterboxOptions { scale_up: false, ..Default::default() };
-        let def = LetterboxOptions::default();
+    fn geometry_boxes_and_border_fill() {
+        let lb = Letterbox::compute(1280, 720, 640, 640, &LetterboxOptions::default());
+        assert_eq!((lb.resized, lb.out, lb.pad), ([640, 360], [640, 640], [0.0, 140.0]));
+        let rect = Letterbox::compute(
+            1280,
+            720,
+            640,
+            640,
+            &LetterboxOptions { stride: Some(32), ..Default::default() },
+        );
+        assert_eq!((rect.out, rect.pad), ([640, 384], [0.0, 12.0]));
+        let small = Letterbox::compute(
+            100,
+            50,
+            640,
+            640,
+            &LetterboxOptions { scale_up: false, ..Default::default() },
+        );
+        assert_eq!((small.resized, small.pad), ([100, 50], [270.0, 295.0]));
+
+        for &(w, h) in &[(1280u32, 720u32), (333, 999), (640, 640), (17, 3)] {
+            let lb = Letterbox::compute(w, h, 640, 640, &LetterboxOptions::default());
+            let b = BBox::new(2, 0.31, 0.62, 0.2, 0.33);
+            let back = lb.unmap_box(&lb.map_box(&b));
+            assert!(
+                (back.cx - b.cx).abs() < 1e-5
+                    && (back.cy - b.cy).abs() < 1e-5
+                    && (back.w - b.w).abs() < 1e-5
+                    && (back.h - b.h).abs() < 1e-5
+            );
+        }
+
+        let mut img = Image::new(300, 200, [0; 3]);
+        img.fill_rect(60, 40, 150, 120, [255, 0, 0]);
+        let s = Sample {
+            image: img,
+            boxes: vec![BBox::from_pixel_xyxy(0, [60.0, 40.0, 150.0, 120.0], 300, 200)],
+        };
+        let (out, _) = letterbox_sample(&s, 256, 256, &LetterboxOptions::default());
+        assert_eq!(out.image.pixel(0, 0), [114; 3]);
+        let [x1, y1, x2, y2] = out.boxes[0].pixel_xyxy(256, 256);
+        let red = |p: [u8; 3]| p[0] > 128 && p[1] < 64;
+        for y in 0..256 {
+            for x in 0..256 {
+                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                if fx > x1 + 1.0 && fx < x2 - 1.0 && fy > y1 + 1.0 && fy < y2 - 1.0 {
+                    assert!(red(out.image.pixel(x, y)));
+                } else if fx < x1 - 1.0 || fx > x2 + 1.0 || fy < y1 - 1.0 || fy > y2 + 1.0 {
+                    assert!(!red(out.image.pixel(x, y)));
+                }
+            }
+        }
+
+        let opts_list = [
+            LetterboxOptions::default(),
+            LetterboxOptions { center: false, ..Default::default() },
+            LetterboxOptions { scale_up: false, ..Default::default() },
+            LetterboxOptions { stride: Some(32), pad_value: 29, ..Default::default() },
+        ];
+        for &(w, h, tw, th) in &[(128, 72, 64, 64), (72, 128, 64, 64), (64, 64, 64, 64), (37, 23, 64, 64)] {
+            let img = pattern_img(w, h);
+            for opts in &opts_list {
+                let lb = Letterbox::compute(w, h, tw, th, opts);
+                let mut ref_data = vec![opts.pad_value; lb.out[0] as usize * lb.out[1] as usize * 3];
+                let stride = lb.out[0] as usize * 3;
+                crate::resize::resize_into(
+                    &img,
+                    &mut ref_data[lb.pad[1] as usize * stride..],
+                    stride,
+                    lb.pad[0] as usize,
+                    lb.resized[0],
+                    lb.resized[1],
+                );
+                assert_eq!(lb.apply(&img, opts.pad_value).data, ref_data);
+                assert_eq!(crate::par::serial(|| lb.apply(&img, opts.pad_value)).data, ref_data);
+            }
+        }
+    }
+
+    #[test]
+    fn planar_f32_and_rgb0_u8_are_bit_exact_with_apply() {
+        let (rect, corner, no_up, def) = (
+            LetterboxOptions { stride: Some(32), ..Default::default() },
+            LetterboxOptions { center: false, ..Default::default() },
+            LetterboxOptions { scale_up: false, ..Default::default() },
+            LetterboxOptions::default(),
+        );
         for (w, h, s, opts) in [
             (640, 640, 640, &rect),
             (1280, 720, 640, &rect),
@@ -414,121 +466,28 @@ mod tests {
         ] {
             let img = pattern_img(w, h);
             let lb = Letterbox::compute(w, h, s, s, opts);
-            let want = planar_reference(&lb, &img, PAD_VALUE, 1.0 / 255.0);
-            let mut got = vec![f32::NAN; want.len()];
-            lb.apply_planar_f32(&img, PAD_VALUE, 1.0 / 255.0, &mut got);
-            assert_eq!(got.len(), want.len());
-            assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{w}x{h} -> {lb:?}");
-            let mut serial = vec![f32::NAN; want.len()];
-            crate::par::serial(|| lb.apply_planar_f32(&img, 7, 0.5, &mut serial));
-            assert_eq!(serial, planar_reference(&lb, &img, 7, 0.5), "{w}x{h} serial");
-        }
-    }
-
-    #[test]
-    fn rgb0_u8_is_bit_exact_with_apply() {
-        let rect = LetterboxOptions { stride: Some(32), ..Default::default() };
-        let corner = LetterboxOptions { center: false, ..Default::default() };
-        let no_up = LetterboxOptions { scale_up: false, ..Default::default() };
-        let def = LetterboxOptions::default();
-        for (w, h, s, opts) in [
-            (640, 640, 640, &rect),
-            (1280, 720, 640, &rect),
-            (1280, 720, 640, &def),
-            (333, 999, 640, &rect),
-            (100, 50, 640, &no_up),
-            (7, 3, 64, &corner),
-            (1, 1, 32, &rect),
-        ] {
-            let img = pattern_img(w, h);
-            let lb = Letterbox::compute(w, h, s, s, opts);
             let canvas = lb.apply(&img, PAD_VALUE);
-            let want: Vec<u32> = canvas
+            let want_f = planar_reference(&canvas, 1.0 / 255.0);
+            let mut got_f = vec![f32::NAN; want_f.len()];
+            lb.apply_planar_f32(&img, PAD_VALUE, 1.0 / 255.0, &mut got_f);
+            assert!(got_f.iter().zip(&want_f).all(|(a, b)| a.to_bits() == b.to_bits()));
+            let mut ser_f = vec![f32::NAN; want_f.len()];
+            crate::par::serial(|| lb.apply_planar_f32(&img, 7, 0.5, &mut ser_f));
+            assert_eq!(ser_f, planar_reference(&lb.apply(&img, 7), 0.5));
+
+            let want_u: Vec<u32> = canvas
                 .data
                 .as_chunks::<3>()
                 .0
                 .iter()
                 .map(|p| u32::from_le_bytes([p[0], p[1], p[2], 0]))
                 .collect();
-            let mut got = vec![u32::MAX; want.len()];
-            lb.apply_rgb0_u8(&img, PAD_VALUE, &mut got);
-            assert_eq!(got, want, "{w}x{h} parallel");
-            let mut serial = vec![u32::MAX; want.len()];
-            crate::par::serial(|| lb.apply_rgb0_u8(&img, PAD_VALUE, &mut serial));
-            assert_eq!(serial, want, "{w}x{h} serial");
-        }
-    }
-
-    #[test]
-    fn box_round_trip() {
-        for &(w, h) in &[(1280u32, 720u32), (333, 999), (640, 640), (17, 3)] {
-            let lb = Letterbox::compute(w, h, 640, 640, &LetterboxOptions::default());
-            let b = BBox::new(2, 0.31, 0.62, 0.2, 0.33);
-            let back = lb.unmap_box(&lb.map_box(&b));
-            assert!((back.cx - b.cx).abs() < 1e-5 && (back.cy - b.cy).abs() < 1e-5, "{w}x{h}");
-            assert!((back.w - b.w).abs() < 1e-5 && (back.h - b.h).abs() < 1e-5, "{w}x{h}");
-        }
-    }
-
-    #[test]
-    fn pixels_land_in_the_mapped_box() {
-        let mut img = Image::new(300, 200, [0, 0, 0]);
-        img.fill_rect(60, 40, 150, 120, [255, 0, 0]);
-        let s = Sample {
-            image: img,
-            boxes: vec![BBox::from_pixel_xyxy(0, [60.0, 40.0, 150.0, 120.0], 300, 200)],
-        };
-        let (out, lb) = letterbox_sample(&s, 256, 256, &LetterboxOptions::default());
-        assert_eq!(out.image.pixel(0, 0), [114, 114, 114]);
-        let [x1, y1, x2, y2] = out.boxes[0].pixel_xyxy(256, 256);
-        let red = |p: [u8; 3]| p[0] > 128 && p[1] < 64;
-        for y in 0..256 {
-            for x in 0..256 {
-                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-                let inside = fx > x1 + 1.0 && fx < x2 - 1.0 && fy > y1 + 1.0 && fy < y2 - 1.0;
-                let outside = fx < x1 - 1.0 || fx > x2 + 1.0 || fy < y1 - 1.0 || fy > y2 + 1.0;
-                if inside {
-                    assert!(red(out.image.pixel(x, y)), "({x},{y}) should be red");
-                }
-                if outside {
-                    assert!(!red(out.image.pixel(x, y)), "({x},{y}) should not be red");
-                }
-            }
-        }
-        let _ = lb;
-    }
-
-    #[test]
-    fn apply_border_only_fill_matches_full_fill_reference() {
-        let opts_list = [
-            LetterboxOptions::default(),
-            LetterboxOptions { center: false, ..Default::default() },
-            LetterboxOptions { scale_up: false, ..Default::default() },
-            LetterboxOptions { stride: Some(32), pad_value: 29, ..Default::default() },
-        ];
-        for &(w, h, tw, th) in &[(128, 72, 64, 64), (72, 128, 64, 64), (64, 64, 64, 64), (37, 23, 64, 64)] {
-            let mut img = Image::new(w, h, [0, 0, 0]);
-            for (i, v) in img.data.iter_mut().enumerate() {
-                *v = (i.wrapping_mul(37) % 251) as u8;
-            }
-            for opts in &opts_list {
-                let lb = Letterbox::compute(w, h, tw, th, opts);
-                let got = lb.apply(&img, opts.pad_value);
-                let mut ref_data = vec![opts.pad_value; lb.out[0] as usize * lb.out[1] as usize * 3];
-                let stride = lb.out[0] as usize * 3;
-                let (left, top) = (lb.pad[0] as usize, lb.pad[1] as usize);
-                crate::resize::resize_into(
-                    &img,
-                    &mut ref_data[top * stride..],
-                    stride,
-                    left,
-                    lb.resized[0],
-                    lb.resized[1],
-                );
-                assert_eq!(got.data, ref_data, "{w}x{h} -> {tw}x{th} {opts:?}");
-                let serial = crate::par::serial(|| lb.apply(&img, opts.pad_value));
-                assert_eq!(serial.data, ref_data, "serial {w}x{h}");
-            }
+            let mut got_u = vec![u32::MAX; want_u.len()];
+            lb.apply_rgb0_u8(&img, PAD_VALUE, &mut got_u);
+            assert_eq!(got_u, want_u);
+            let mut ser_u = vec![u32::MAX; want_u.len()];
+            crate::par::serial(|| lb.apply_rgb0_u8(&img, PAD_VALUE, &mut ser_u));
+            assert_eq!(ser_u, want_u);
         }
     }
 }

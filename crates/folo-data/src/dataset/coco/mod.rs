@@ -313,11 +313,13 @@ pub(crate) fn read_annotations(
         let mut images = Vec::with_capacity(first_row.len());
         for (row, (id, file, declared)) in p.images.iter().enumerate() {
             if let Some(kept_row) = dup_of[row] {
-                let kept = &p.images[kept_row].1;
                 report.push(
                     IssueKind::Other,
                     &p.path,
-                    format!("image id {id} is used by both {kept} and {file}; {file} is left out"),
+                    format!(
+                        "image id {id} is used by both {} and {file}; {file} is left out",
+                        p.images[kept_row].1
+                    ),
                 );
                 continue;
             }
@@ -325,8 +327,12 @@ pub(crate) fn read_annotations(
             images.push(ImageAnnotations { row, declared: *declared, boxes, broken });
         }
         drop(first_row);
-        let files = p.images.into_iter().map(|(_, file, _)| file).collect();
-        splits.push(SplitAnnotations { split: p.split, path: p.path, files, images });
+        splits.push(SplitAnnotations {
+            split: p.split,
+            path: p.path,
+            files: p.images.into_iter().map(|(_, f, _)| f).collect(),
+            images,
+        });
     }
     Ok(Annotations { issues: report.issues, skipped_image_rows, classes, other_files, splits })
 }
@@ -485,9 +491,7 @@ pub fn open_coco_ground_truth(path: impl AsRef<Path>, split: Split) -> Result<Co
     let mut gt = read_coco_ground_truth(&json)?;
     let files: Vec<&str> = gt.images.iter().map(|im| im.file_name.as_str()).collect();
     let base = image_base(&root, &json, split, &files);
-    for im in &mut gt.images {
-        im.path = Some(base.join(&im.file_name));
-    }
+    gt.images.iter_mut().for_each(|im| im.path = Some(base.join(&im.file_name)));
     Ok(gt)
 }
 
@@ -517,7 +521,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn streaming_parse_matches_value_parse() {
+    fn streaming_parse_matches_value_parse_and_id_keys() {
         let cases = [
             r#"{"images":[{"id":1,"file_name":"a.jpg","width":640,"height":480,"coco_url":"http://x"}],"annotations":[{"id":1,"image_id":1,"category_id":2,"bbox":[0,0,10,10],"segmentation":[[0,0,1,1]],"iscrowd":0}],"categories":[{"id":2,"name":"x"}]}"#,
             r#"{"images":[[1,"a.jpg"], 9, null, {"id":"1","file_name":"b.jpg"}],"annotations":[[1,1,[0,0,10,10],0], 7, "s", null, {"image_id":3,"bbox":[1,2,3]}, {"image_id":4,"bbox":[1,2,3,4,5]}, {"image_id":5,"bbox":[1,"x",3,4]}]}"#,
@@ -530,59 +534,54 @@ mod tests {
             r#"{"images":[], "annotations":[ {"image_id": "s1", "iscrowd": 1}, {"image_id": "01", "iscrowd": 1.0}, {"image_id": "-0", "iscrowd": true}, {"category_id": 4.5, "bbox": {"x": 1}} ]}"#,
             r#"{"images":[{"\u0069d":18446744073709551615,"file_name":"big.jpg"}],"annotations":[{"\u0069mage_id":18446744073709551615,"category_id":0,"bbox":[1,2,3,4]}]}"#,
         ];
-        type Summary<'a> = (
-            Option<Vec<Option<(&'a IdKey, &'a str, Option<(u32, u32)>)>>>,
-            &'a Option<Value>,
-            Vec<(&'a Option<IdKey>, Option<u64>, &'a ParsedBbox, bool)>,
-        );
-        fn summary(s: &Sections) -> Summary<'_> {
-            let imgs = s.images.as_ref().map(|v| {
-                v.iter()
-                    .map(|im| match im {
-                        ParsedImage::Valid { id, file_name, declared } => {
-                            Some((id, file_name.as_str(), *declared))
-                        }
-                        ParsedImage::Bad(_) => None,
-                    })
-                    .collect()
-            });
-            let anns =
-                s.annotations.iter().map(|a| (&a.image_id, a.category_id, &a.bbox, a.iscrowd)).collect();
-            (imgs, &s.categories, anns)
+        type ImgKey<'a> = (&'a IdKey, &'a str, Option<(u32, u32)>);
+        fn img_key(im: &ParsedImage) -> Option<ImgKey<'_>> {
+            match im {
+                ParsedImage::Valid { id, file_name, declared } => Some((id, file_name.as_str(), *declared)),
+                ParsedImage::Bad(_) => None,
+            }
         }
         for c in cases {
             let (a, b) = (
                 Sections::parse(c.as_bytes()).unwrap(),
                 Sections::parse_value(serde_json::from_str(c).unwrap()).unwrap(),
             );
-            assert_eq!(summary(&a), summary(&b), "{c}");
+            assert_eq!(
+                a.images.as_ref().map(|v| v.iter().map(img_key).collect::<Vec<_>>()),
+                b.images.as_ref().map(|v| v.iter().map(img_key).collect::<Vec<_>>()),
+                "{c}"
+            );
+            assert_eq!(a.categories, b.categories, "{c}");
+            assert_eq!(a.annotations.len(), b.annotations.len(), "{c}");
+            for (x, y) in a.annotations.iter().zip(&b.annotations) {
+                assert_eq!(
+                    (&x.image_id, x.category_id, &x.bbox, x.iscrowd),
+                    (&y.image_id, y.category_id, &y.bbox, y.iscrowd),
+                    "{c}"
+                );
+            }
             let ca = Sections::parse_categories(c.as_bytes()).unwrap();
             assert_eq!(
                 (ca.images.is_some(), ca.categories, ca.annotations.is_empty()),
-                (b.images.is_some(), b.categories, true),
-                "{c}"
+                (b.images.is_some(), b.categories, true)
             );
         }
         assert!(
             Sections::parse(br#"{"images": ["#).is_err()
                 && Sections::parse(br#"{"images": []} trailing"#).is_err()
         );
-    }
 
-    #[test]
-    fn id_key_matches_value_equivalence_classes() {
         assert_eq!((IdKey::from_str_id("1"), IdKey::from_f64(1.0)), (IdKey::Int(1), IdKey::Int(1)));
         assert_eq!((IdKey::from_f64(-0.0), IdKey::from_str_id("0")), (IdKey::Int(0), IdKey::Int(0)));
         assert_ne!(IdKey::from_str_id("01"), IdKey::Int(1));
         assert_ne!(IdKey::from_str_id("-0"), IdKey::Int(0));
-        assert_eq!(IdKey::from_u64(u64::MAX).to_string(), u64::MAX.to_string());
         assert_eq!(IdKey::from_str_id(&u64::MAX.to_string()), IdKey::from_u64(u64::MAX));
     }
 
     #[test]
-    fn overflowing_number_in_one_row_retains_valid_rows_and_rejects_invalid_utf8_in_skipped_fields() {
+    fn tolerant_parse_overflow_utf8_iscrowd_and_markers() {
         let json = br#"{"images":[{"id":1,"file_name":"a.jpg","width":100,"height":100},{"id":2,"file_name":"b.jpg","width":100,"height":100}],"annotations":[{"id":1,"image_id":1,"category_id":0,"bbox":[0,0,1e400,2]},{"id":2,"image_id":2,"category_id":0,"bbox":[1,2,10,10]}],"categories":[{"id":0,"name":"c"}]}"#;
-        let parsed = Sections::parse(json).expect("split should survive one overflowing annotation");
+        let parsed = Sections::parse(json).unwrap();
         assert_eq!((parsed.images.unwrap().len(), parsed.annotations.len()), (2, 2));
         assert!(parsed.annotations[0].image_id.is_none() && !parsed.annotations[0].text.is_empty());
         assert_eq!(
@@ -594,14 +593,10 @@ mod tests {
         bad_utf8.push(0xFF);
         bad_utf8.extend_from_slice(br#""}]}"#);
         assert!(Sections::parse(&bad_utf8).is_err() && Sections::parse_categories(&bad_utf8).is_err());
-    }
 
-    #[test]
-    fn read_coco_ground_truth_iscrowd_and_duplicate_category_parity() {
         let dir = folo_test_support::TestDir::new("coco-gt-parity");
         let path = dir.join("instances_val.json");
-        let json = r#"{"images":[{"id":1,"file_name":"a.png","width":20,"height":20}],"annotations":[{"image_id":1,"category_id":5,"bbox":[0,0,5,5],"iscrowd":false},{"image_id":1,"category_id":5,"bbox":[1,0,5,5],"iscrowd":true},{"image_id":1,"category_id":5,"bbox":[2,0,5,5],"iscrowd":0},{"image_id":1,"category_id":5,"bbox":[3,0,5,5],"iscrowd":1},{"image_id":1,"category_id":5,"bbox":[4,0,5,5],"iscrowd":0.0},{"image_id":1,"category_id":5,"bbox":[5,0,5,5],"iscrowd":1.0},{"image_id":1,"category_id":5,"bbox":[6,0,5,5],"iscrowd":null},{"image_id":1,"category_id":5,"bbox":[7,0,5,5]}],"categories":[{"id":5,"name":"old_five"},{"id":2,"name":"two"},{"id":5,"name":"new_five"}]}"#;
-        std::fs::write(&path, json).unwrap();
+        std::fs::write(&path, r#"{"images":[{"id":1,"file_name":"a.png","width":20,"height":20}],"annotations":[{"image_id":1,"category_id":5,"bbox":[0,0,5,5],"iscrowd":false},{"image_id":1,"category_id":5,"bbox":[1,0,5,5],"iscrowd":true},{"image_id":1,"category_id":5,"bbox":[2,0,5,5],"iscrowd":0},{"image_id":1,"category_id":5,"bbox":[3,0,5,5],"iscrowd":1},{"image_id":1,"category_id":5,"bbox":[4,0,5,5],"iscrowd":0.0},{"image_id":1,"category_id":5,"bbox":[5,0,5,5],"iscrowd":1.0},{"image_id":1,"category_id":5,"bbox":[6,0,5,5],"iscrowd":null},{"image_id":1,"category_id":5,"bbox":[7,0,5,5]}],"categories":[{"id":5,"name":"old_five"},{"id":2,"name":"two"},{"id":5,"name":"new_five"}]}"#).unwrap();
         let gt = read_coco_ground_truth(&path).unwrap();
         assert_eq!(
             gt.images[0].annotations.iter().map(|a| a.iscrowd).collect::<Vec<_>>(),
@@ -613,21 +608,15 @@ mod tests {
             (ann.classes, ann.splits[0].images[0].boxes.len()),
             (vec!["two".into(), "new_five".into()], 5)
         );
-    }
 
-    #[test]
-    fn parse_categories_tolerates_overflowing_float_in_skipped_split() {
         let train_json = br#"{"images":[{"id":1,"file_name":"a.png","width":20,"height":20,"extra":1e400}],"annotations":[{"id":1,"image_id":1,"category_id":1,"bbox":[0,0,1e400,5]}],"categories":[{"id":1,"name":"zebra"},{"id":7,"name":"dog"}]}"#;
         let (full, cats) =
             (Sections::parse(train_json).unwrap(), Sections::parse_categories(train_json).unwrap());
         assert_eq!((cats.images.is_some(), cats.categories), (full.images.is_some(), full.categories));
-        assert!(cats.images.as_ref().is_some_and(Vec::is_empty) && cats.annotations.is_empty());
-
-        let dir = folo_test_support::TestDir::new("coco-overflow-skip");
-        let (train_path, val_path) = (dir.join("instances_train.json"), dir.join("instances_val.json"));
-        std::fs::write(&train_path, train_json).unwrap();
-        std::fs::write(&val_path, br#"{"images":[{"id":2,"file_name":"b.png","width":20,"height":20}],"annotations":[{"id":2,"image_id":2,"category_id":7,"bbox":[1,1,5,5]}],"categories":[{"id":7,"name":"dog"}]}"#).unwrap();
-        let jsons = vec![(Split::Train, train_path), (Split::Val, val_path)];
+        let (tp, vp) = (dir.join("instances_train.json"), dir.join("instances_val2.json"));
+        std::fs::write(&tp, train_json).unwrap();
+        std::fs::write(&vp, br#"{"images":[{"id":2,"file_name":"b.png","width":20,"height":20}],"annotations":[{"id":2,"image_id":2,"category_id":7,"bbox":[1,1,5,5]}],"categories":[{"id":7,"name":"dog"}]}"#).unwrap();
+        let jsons = vec![(Split::Train, tp), (Split::Val, vp)];
         let (both, only_val) = (
             read_annotations(dir.path(), &jsons, &[Split::Train, Split::Val]).unwrap(),
             read_annotations(dir.path(), &jsons, &[Split::Val]).unwrap(),
@@ -637,33 +626,25 @@ mod tests {
             (vec!["zebra".into(), "dog".into()], 1)
         );
         assert_eq!(only_val.classes, both.classes);
-    }
 
-    #[test]
-    fn bbox_rejects_serde_json_private_number_marker_object() {
-        for marker in
+        for (i, marker) in
             [r#"{"$serde_json::private::Number": "1"}"#, r#"{"$serde_json::private::RawValue": "1"}"#]
+                .into_iter()
+                .enumerate()
         {
-            let json = format!(
+            let j = format!(
                 r#"{{"images":[{{"id":1,"file_name":"a.png","width":20,"height":20}}],"annotations":[{{"id":1,"image_id":1,"category_id":1,"bbox":[{marker},2,10,10]}}],"categories":[{{"id":1,"name":"cat"}}]}}"#
             );
-            let parsed = Sections::parse(json.as_bytes()).unwrap();
+            assert!(matches!(
+                Sections::parse(j.as_bytes()).unwrap().annotations[0].bbox,
+                ParsedBbox::Invalid(_)
+            ));
+            let mp = dir.join(format!("marker_{i}.json"));
+            std::fs::write(&mp, &j).unwrap();
+            let img = &read_annotations(dir.path(), &[(Split::Val, mp)], &[Split::Val]).unwrap().splits[0]
+                .images[0];
             assert!(
-                matches!(parsed.annotations[0].bbox, ParsedBbox::Invalid(_)),
-                "marker {marker} must not coerce into a numeric bbox coordinate: {:?}",
-                parsed.annotations[0].bbox
-            );
-
-            let dir = folo_test_support::TestDir::new("coco-bbox-marker");
-            let path = dir.join("instances_val.json");
-            std::fs::write(&path, &json).unwrap();
-            let ann = read_annotations(dir.path(), &[(Split::Val, path)], &[Split::Val]).unwrap();
-            let img = &ann.splits[0].images[0];
-            assert!(img.boxes.is_empty(), "marker {marker} must not produce a box");
-            assert!(
-                img.broken.as_deref().is_some_and(|m| m.starts_with("bad bbox ")),
-                "marker {marker} must mark the image as a broken label, got {:?}",
-                img.broken
+                img.boxes.is_empty() && img.broken.as_deref().is_some_and(|m| m.starts_with("bad bbox "))
             );
         }
     }

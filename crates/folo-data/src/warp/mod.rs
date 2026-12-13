@@ -193,7 +193,11 @@ impl<'a> Plane<'a> {
         spans[..n].sort_unstable_by_key(|s| s.0);
         if spans[..n].windows(2).any(|w| w[0].1 > w[1].0) {
             fill_rgb(out, self.fill);
-            self.overlay_tiles(y, x0, out);
+            for t in self.tiles.iter() {
+                if let Some((a, b)) = tile_span(t, y, x0, x1) {
+                    copy_tile_span(t, y, a, b, x0, out);
+                }
+            }
             return;
         }
         let mut cursor = x0;
@@ -224,16 +228,6 @@ impl<'a> Plane<'a> {
             }
         }
         None
-    }
-
-    #[inline]
-    fn overlay_tiles(&self, y: i64, x0: i64, out: &mut [u8]) {
-        let x1 = x0 + (out.len() / 3) as i64;
-        for t in self.tiles.iter() {
-            if let Some((a, b)) = tile_span(t, y, x0, x1) {
-                copy_tile_span(t, y, a, b, x0, out);
-            }
-        }
     }
 
     /// The `width x height` source image itself, written in one pass without pre-filling pixels covered by tiles.

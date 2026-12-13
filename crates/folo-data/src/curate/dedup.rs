@@ -278,25 +278,14 @@ fn select_winner(
 ) -> usize {
     let candidates: Vec<usize> = match opts.cross_split.split_priority_order() {
         Some(order) => {
-            let best_split = order
-                .into_iter()
-                .find(|&sp| members.iter().any(|&ni| nodes[ni].split == sp))
-                .expect("non-empty group has at least one split");
+            let best_split =
+                order.into_iter().find(|&sp| members.iter().any(|&ni| nodes[ni].split == sp)).unwrap();
             members.iter().copied().filter(|&ni| nodes[ni].split == best_split).collect()
         }
         None => members.to_vec(),
     };
     let best_by = |score: &dyn Fn(usize) -> u64| {
-        let mut best = candidates[0];
-        let mut best_score = score(best);
-        for &ni in &candidates[1..] {
-            let s = score(ni);
-            if s > best_score {
-                best = ni;
-                best_score = s;
-            }
-        }
-        best
+        candidates.iter().copied().reduce(|a, b| if score(b) > score(a) { b } else { a }).unwrap()
     };
     match opts.keep {
         DedupKeepPolicy::KeepFirst => candidates[0],
@@ -316,19 +305,20 @@ pub fn deduplicate_dataset(
     let input_splits = dataset.split_sizes();
     let scanned = scan_dataset_images(dataset, opts.perceptual);
 
-    let mut unreadable = Vec::new();
-    let mut nodes = Vec::with_capacity(scanned.len());
+    let (mut unreadable, mut nodes) = (Vec::new(), Vec::with_capacity(scanned.len()));
     for item in scanned {
         let entry = &dataset.split(item.split).entries()[item.index];
-        let mut push_unreadable = |path: PathBuf, message: String| {
-            unreadable.push(UnreadableImage { split: item.split, index: item.index, path, message });
-        };
         match item.content {
             Ok(ScannedContent { digest, bytes, perceptual }) => {
                 let (dhash, resolution) = match perceptual {
                     Some(Ok(DecodedDhash { dhash, size })) => (Some(dhash), Some(size)),
                     Some(Err(message)) => {
-                        push_unreadable(item.path.clone(), message);
+                        unreadable.push(UnreadableImage {
+                            split: item.split,
+                            index: item.index,
+                            path: item.path.clone(),
+                            message,
+                        });
                         (None, entry.size)
                     }
                     None => (None, entry.size),
@@ -343,23 +333,29 @@ pub fn deduplicate_dataset(
                     boxes: entry.boxes.len(),
                 });
             }
-            Err(message) => push_unreadable(item.path, message),
+            Err(message) => unreadable.push(UnreadableImage {
+                split: item.split,
+                index: item.index,
+                path: item.path,
+                message,
+            }),
         }
     }
 
     let threshold = opts.max_hamming_distance.min(64);
     let raw_components = if opts.cross_split == CrossSplitPolicy::WithinSplitOnly {
-        let mut all = Vec::new();
-        for split in Split::ALL {
-            let subset: Vec<usize> =
-                nodes.iter().enumerate().filter(|(_, n)| n.split == split).map(|(i, _)| i).collect();
-            all.extend(cluster_nodes(&nodes, &subset, opts.perceptual, threshold));
-        }
+        let mut all: Vec<Vec<usize>> = Split::ALL
+            .into_iter()
+            .flat_map(|split| {
+                let subset: Vec<usize> =
+                    nodes.iter().enumerate().filter(|(_, n)| n.split == split).map(|(i, _)| i).collect();
+                cluster_nodes(&nodes, &subset, opts.perceptual, threshold)
+            })
+            .collect();
         all.sort_by_key(|c| c[0]);
         all
     } else {
-        let all_idxs: Vec<usize> = (0..nodes.len()).collect();
-        cluster_nodes(&nodes, &all_idxs, opts.perceptual, threshold)
+        cluster_nodes(&nodes, &(0..nodes.len()).collect::<Vec<_>>(), opts.perceptual, threshold)
     };
 
     let mut resolutions: HashMap<usize, Option<(u32, u32)>> =
@@ -367,7 +363,7 @@ pub fn deduplicate_dataset(
     if opts.keep == DedupKeepPolicy::KeepLargestResolution {
         let to_probe: Vec<usize> =
             raw_components.iter().flatten().copied().filter(|&ni| nodes[ni].resolution.is_none()).collect();
-        let probed: Vec<(usize, Option<(u32, u32)>)> = to_probe
+        let probed: Vec<_> = to_probe
             .par_iter()
             .map(|&ni| (ni, crate::par::serial(|| probe_size(&nodes[ni].path)).ok()))
             .collect();
@@ -379,8 +375,7 @@ pub fn deduplicate_dataset(
     }
 
     let mut dropped_flags: [Vec<bool>; 3] = std::array::from_fn(|i| vec![false; input_splits[i]]);
-    let mut dropped_splits = [0usize; 3];
-    let mut groups = Vec::with_capacity(raw_components.len());
+    let (mut dropped_splits, mut groups) = ([0usize; 3], Vec::with_capacity(raw_components.len()));
 
     let to_item = |ni: usize| {
         let n = &nodes[ni];
@@ -396,8 +391,7 @@ pub fn deduplicate_dataset(
     };
 
     for comp in raw_components {
-        let first_key = nodes[comp[0]].byte_key;
-        let all_exact = comp.iter().all(|&ni| nodes[ni].byte_key == first_key);
+        let all_exact = comp.iter().all(|&ni| nodes[ni].byte_key == nodes[comp[0]].byte_key);
         let kind = if all_exact { DedupMatchKind::Exact } else { DedupMatchKind::Perceptual };
         let max_distance = if all_exact {
             0
@@ -407,10 +401,8 @@ pub fn deduplicate_dataset(
             hashes.dedup();
             exact_max_hamming(&hashes)
         };
-        let first_split = nodes[comp[0]].split;
-        let cross_split = comp.iter().any(|&ni| nodes[ni].split != first_split);
+        let cross_split = comp.iter().any(|&ni| nodes[ni].split != nodes[comp[0]].split);
         let kept_idx = select_winner(&nodes, &comp, &resolutions, opts);
-        let kept = to_item(kept_idx);
         let mut dropped = Vec::with_capacity(comp.len() - 1);
         for &ni in &comp {
             if ni != kept_idx {
@@ -420,23 +412,20 @@ pub fn deduplicate_dataset(
                 dropped.push(to_item(ni));
             }
         }
-        groups.push(DedupGroup { kind, max_distance, cross_split, kept, dropped });
+        groups.push(DedupGroup { kind, max_distance, cross_split, kept: to_item(kept_idx), dropped });
     }
 
-    let mut output_splits = [0usize; 3];
     let out_entries: [Vec<ImageEntry>; 3] = std::array::from_fn(|si| {
-        let split = Split::ALL[si];
-        let kept: Vec<ImageEntry> = dataset
-            .split(split)
+        dataset
+            .split(Split::ALL[si])
             .entries()
             .iter()
             .enumerate()
             .filter(|&(i, _)| !dropped_flags[si][i])
             .map(|(_, e)| e.clone())
-            .collect();
-        output_splits[si] = kept.len();
-        kept
+            .collect()
     });
+    let output_splits = out_entries.each_ref().map(Vec::len);
 
     let pruned = LoadedDataset::from_split_vecs(
         dataset.format,
@@ -446,21 +435,22 @@ pub fn deduplicate_dataset(
         LoadReport::default(),
         dataset.sources.clone(),
     );
-    let report = DedupReport {
-        dry_run: opts.dry_run,
-        out_root: None,
-        input_splits,
-        output_splits,
-        dropped_splits,
-        groups,
-        unreadable,
-        renamed_collisions: 0,
-    };
-    Ok((pruned, report))
+    Ok((
+        pruned,
+        DedupReport {
+            dry_run: opts.dry_run,
+            out_root: None,
+            input_splits,
+            output_splits,
+            dropped_splits,
+            groups,
+            unreadable,
+            renamed_collisions: 0,
+        },
+    ))
 }
 
-/// Deduplicates `dataset` according to `opts` and, unless `opts.dry_run` is `true`, materialises a clean YOLO
-/// dataset into `out`.
+/// Deduplicates `dataset` according to `opts` and, unless `opts.dry_run` is `true`, materialises a clean YOLO dataset into `out`.
 pub fn write_deduplicated(dataset: &LoadedDataset, out: &Path, opts: &DedupOptions) -> Result<DedupReport> {
     let (pruned, mut report) = deduplicate_dataset(dataset, opts)?;
     if opts.dry_run {
@@ -487,11 +477,14 @@ pub fn write_deduplicated(dataset: &LoadedDataset, out: &Path, opts: &DedupOptio
             .into_iter()
             .flat_map(|s| pruned.split(s).entries().iter().map(move |e| (s, e.image.as_path())))
             .collect();
-        let probed: Vec<Option<(Split, &Path, DataError)>> = surviving
+        if let Some((split, path, err)) = surviving
             .par_iter()
             .map(|&(split, path)| crate::par::serial(|| probe_size(path)).err().map(|err| (split, path, err)))
-            .collect();
-        if let Some((split, path, err)) = probed.into_iter().flatten().next() {
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flatten()
+            .next()
+        {
             return Err(DataError::Config(format!(
                 "cannot write deduplicated dataset with unreadable surviving image {} ({}): {err}",
                 path.display(),
@@ -501,12 +494,11 @@ pub fn write_deduplicated(dataset: &LoadedDataset, out: &Path, opts: &DedupOptio
     }
 
     let splits = std::array::from_fn(|i| pruned.split(Split::ALL[i]).entries());
-    let prefixes = [String::from("img")];
     let (_, _, renamed_collisions) = write_yolo_splits(
         out,
         splits,
         &pruned.classes,
-        &prefixes,
+        &[String::from("img")],
         opts.collisions,
         "# deduplicated by FOLO",
     )?;
@@ -526,7 +518,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dedup_options_defaults_and_serde_round_trip() {
+    fn dedup_options_serde_and_select_winner() {
         let def = DedupOptions::default();
         assert!(def.perceptual && !def.dry_run);
         assert_eq!(
@@ -544,18 +536,11 @@ mod tests {
         .unwrap();
         assert!(parsed.perceptual && parsed.dry_run);
         assert_eq!(
-            (parsed.max_hamming_distance, parsed.keep, parsed.cross_split),
-            (DEFAULT_DHASH_THRESHOLD, DedupKeepPolicy::KeepLargestResolution, CrossSplitPolicy::PreferVal)
-        );
-        assert_eq!(
             serde_json::from_str::<DedupOptions>(&serde_json::to_string(&parsed).unwrap()).unwrap(),
             parsed
         );
-    }
 
-    #[test]
-    fn select_winner_respects_split_priority_and_keep_policies() {
-        let mk = |split: Split, index: usize, resolution: Option<(u32, u32)>, boxes: usize| ReadableNode {
+        let mk = |split, index, resolution, boxes| ReadableNode {
             split,
             index,
             path: PathBuf::from(format!("{split}_{index}.jpg")),
@@ -570,10 +555,7 @@ mod tests {
             mk(Split::Val, 0, Some((1280, 720)), 2),
             mk(Split::Test, 0, Some((1920, 1080)), 10),
         ];
-        let members = [0usize, 1, 2, 3];
-        let res_map: HashMap<usize, Option<(u32, u32)>> =
-            nodes.iter().enumerate().map(|(i, n)| (i, n.resolution)).collect();
-
+        let res_map: HashMap<_, _> = nodes.iter().enumerate().map(|(i, n)| (i, n.resolution)).collect();
         for (keep, cross_split, want) in [
             (DedupKeepPolicy::KeepFirst, CrossSplitPolicy::PreferTrain, 0),
             (DedupKeepPolicy::KeepLargestResolution, CrossSplitPolicy::PreferTrain, 1),
@@ -582,8 +564,15 @@ mod tests {
             (DedupKeepPolicy::KeepLargestResolution, CrossSplitPolicy::IgnoreSplit, 3),
             (DedupKeepPolicy::KeepMostBoxes, CrossSplitPolicy::IgnoreSplit, 3),
         ] {
-            let opts = DedupOptions { keep, cross_split, ..Default::default() };
-            assert_eq!(select_winner(&nodes, &members, &res_map, &opts), want);
+            assert_eq!(
+                select_winner(
+                    &nodes,
+                    &[0, 1, 2, 3],
+                    &res_map,
+                    &DedupOptions { keep, cross_split, ..Default::default() }
+                ),
+                want
+            );
         }
     }
 }

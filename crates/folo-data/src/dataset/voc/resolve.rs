@@ -80,18 +80,17 @@ pub(crate) fn scan_voc(root: &Path, single_xml: Option<&Path>) -> VocScan {
         sources.insert(d.clone());
     }
 
-    // 1. Classic Pascal VOC `ImageSets/Main/{train,val,trainval,test}.txt`
     if let Some(main_dir) =
         first_guarded_dir(root, &["ImageSets/Main", "imagesets/main", "ImageSets/main", "imagesets/Main"])
     {
-        let (mut split_files, mut has_tv) = (Vec::new(), false);
-        for (split, name) in [(Split::Train, "train.txt"), (Split::Val, "val.txt")] {
-            let p = main_dir.join(name);
-            if guarded_is_file(&p) {
-                has_tv = true;
-                split_files.push((split, p));
-            }
-        }
+        let mut split_files: Vec<_> = [(Split::Train, "train.txt"), (Split::Val, "val.txt")]
+            .into_iter()
+            .filter_map(|(s, n)| {
+                let p = main_dir.join(n);
+                guarded_is_file(&p).then_some((s, p))
+            })
+            .collect();
+        let has_tv = !split_files.is_empty();
         for (cond, split, name) in [(!has_tv, Split::Train, "trainval.txt"), (true, Split::Test, "test.txt")]
         {
             let p = main_dir.join(name);
@@ -99,20 +98,17 @@ pub(crate) fn scan_voc(root: &Path, single_xml: Option<&Path>) -> VocScan {
                 split_files.push((split, p));
             }
         }
-
         if !split_files.is_empty() {
             sources.insert(main_dir);
             let xml_index = build_xml_stem_index(ann_dir.as_deref().unwrap_or(root));
             for (split, txt) in split_files {
                 sources.insert(txt.clone());
-                let items = read_imageset_file(&txt, &xml_index, &mut report);
-                splits.entry(split).or_default().extend(items);
+                splits.entry(split).or_default().extend(read_imageset_file(&txt, &xml_index, &mut report));
             }
             return VocScan { root: root.to_path_buf(), splits, sources, report };
         }
     }
 
-    // 2. Split subdirectories (`train/`, `val/`, `valid/`, `test/`).
     let mut found_split_dirs = false;
     for (split, name) in
         [(Split::Train, "train"), (Split::Val, "val"), (Split::Val, "valid"), (Split::Test, "test")]
@@ -137,7 +133,6 @@ pub(crate) fn scan_voc(root: &Path, single_xml: Option<&Path>) -> VocScan {
         return VocScan { root: root.to_path_buf(), splits, sources, report };
     }
 
-    // 3. Flat `Annotations/*.xml` or root `*.xml` -> `Split::Train`.
     let xmls = files_with_ext(ann_dir.as_deref().unwrap_or(root), &["xml"]);
     if !xmls.is_empty() {
         splits.insert(Split::Train, xmls.into_iter().map(VocItem::Xml).collect());
@@ -181,9 +176,8 @@ fn read_imageset_file(
             return Vec::new();
         }
     };
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let push_xml = |key: &str, seen: &mut HashSet<String>, out: &mut Vec<VocItem>| -> bool {
+    let (mut out, mut seen) = (Vec::new(), HashSet::new());
+    let push_xml = |key: &str, seen: &mut HashSet<String>, out: &mut Vec<VocItem>| {
         if let Some(xml_path) = xml_index.get(key) {
             if seen.insert(key.to_string()) {
                 out.push(VocItem::Xml(xml_path.clone()));
@@ -227,13 +221,10 @@ fn read_imageset_file(
 }
 
 fn strip_trailing_voc_flag(line: &str) -> &str {
-    if let Some((head, tail)) = line.rsplit_once(char::is_whitespace) {
-        let (head, tail) = (head.trim_end(), tail.trim());
-        if !head.is_empty() && matches!(tail, "-1" | "0" | "1") {
-            return head;
-        }
-    }
-    line
+    line.rsplit_once(char::is_whitespace)
+        .map(|(h, t)| (h.trim_end(), t.trim()))
+        .filter(|(h, t)| !h.is_empty() && matches!(*t, "-1" | "0" | "1"))
+        .map_or(line, |(h, _)| h)
 }
 
 fn strip_known_ext(token: &str) -> &str {
@@ -255,7 +246,6 @@ fn push_unique_dir(dirs: &mut Vec<PathBuf>, p: PathBuf) {
     }
 }
 
-/// Split-level image directories that exist on disk and pass the read guard, in priority order.
 pub(crate) fn existing_split_image_dirs(root: &Path, split: Split) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     for p in [
@@ -330,7 +320,6 @@ fn filename_basename(raw: &str) -> Option<&str> {
     matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None)).then_some(s)
 }
 
-/// Resolves the image file on disk corresponding to a VOC XML annotation.
 pub(crate) fn resolve_voc_image(
     root: &Path,
     split_dirs: &[PathBuf],
@@ -341,14 +330,9 @@ pub(crate) fn resolve_voc_image(
     let dirs = dirs_for_xml(root, split_dirs, xml_path, folder);
     let mut names = Vec::new();
     if let Some(raw) = filename {
-        if let Some(rel) = safe_relative_subpath(raw) {
-            names.push(rel);
-        }
-        if let Some(base) = filename_basename(raw) {
-            let bp = PathBuf::from(base);
-            if !names.contains(&bp) {
-                names.push(bp);
-            }
+        names.extend(safe_relative_subpath(raw));
+        if let Some(bp) = filename_basename(raw).map(PathBuf::from).filter(|bp| !names.contains(bp)) {
+            names.push(bp);
         }
     }
     for dir in &dirs {
@@ -361,9 +345,7 @@ pub(crate) fn resolve_voc_image(
     }
     let mut stems = Vec::new();
     let mut push_stem = |raw: &str| {
-        if let Some(safe) = safe_relative_subpath(raw)
-            && !stems.contains(&safe)
-        {
+        if let Some(safe) = safe_relative_subpath(raw).filter(|s| !stems.contains(s)) {
             stems.push(safe);
         }
     };
@@ -393,12 +375,9 @@ pub(crate) fn resolve_voc_image(
             })
         })
         .unwrap_or_else(|| PathBuf::from("image.jpg"));
-    let fallback_dir = if guarded_is_dir(&root.join("JPEGImages")) {
-        root.join("JPEGImages")
-    } else {
-        crate::paths::parent_dir(xml_path).to_path_buf()
-    };
-    fallback_dir.join(fallback_name)
+    let jpeg = root.join("JPEGImages");
+    (if guarded_is_dir(&jpeg) { jpeg } else { crate::paths::parent_dir(xml_path).to_path_buf() })
+        .join(fallback_name)
 }
 
 pub(crate) fn resolve_stem_image(
@@ -423,8 +402,7 @@ pub(crate) fn resolve_stem_image(
 fn find_image_with_stem(dir: &Path, stem: &Path) -> Option<PathBuf> {
     let base = dir.join(stem);
     for ext in IMAGE_EXTENSIONS {
-        let upper = ext.to_ascii_uppercase();
-        for suffix in [*ext, upper.as_str()] {
+        for suffix in [*ext, ext.to_ascii_uppercase().as_str()] {
             let mut p = base.as_os_str().to_os_string();
             p.push(".");
             p.push(suffix);

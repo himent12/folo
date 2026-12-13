@@ -82,22 +82,16 @@ impl FetchedSample {
         if (nw, nh) == (w, h) {
             return self;
         }
+        let (index, orig_size) = (self.index(), self.orig_size());
         let image = crate::resize::resize(&self.sample().image, nw, nh);
-        match self {
+        let boxes = match self {
             FetchedSample::Owned(f) => {
                 buffers::recycle(f.sample.image.data);
-                FetchedSample::Owned(Fetched {
-                    index: f.index,
-                    sample: Sample { image, boxes: f.sample.boxes },
-                    orig_size: f.orig_size,
-                })
+                f.sample.boxes
             }
-            FetchedSample::Shared { index, entry } => FetchedSample::Owned(Fetched {
-                index,
-                sample: Sample { image, boxes: entry.0.boxes.clone() },
-                orig_size: entry.1,
-            }),
-        }
+            FetchedSample::Shared { entry, .. } => entry.0.boxes.clone(),
+        };
+        FetchedSample::Owned(Fetched { index, sample: Sample { image, boxes }, orig_size })
     }
 
     fn recycle(self) {
@@ -279,67 +273,75 @@ fn image_to_planar_fused(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finish_image_post_flip(
-    img: &mut Image,
-    boxes: &mut Vec<BBox>,
-    hsv: Option<&HsvTables>,
-    do_ud: bool,
-    do_lr: bool,
-    do_blur: bool,
-    do_gray: bool,
-    do_erase: bool,
-    rng: &mut Rng,
-    dst: &mut PlanarDst<'_>,
-) {
-    let (w, h) = (img.width, img.height);
-    if !do_blur && !do_gray {
-        image_to_planar_fused(img, hsv, do_ud, do_lr, dst);
-        if do_erase {
+struct PostOps {
+    hsv: Option<HsvTables>,
+    ud: bool,
+    lr: bool,
+    blur: bool,
+    gray: bool,
+    erase: bool,
+}
+
+impl PostOps {
+    fn sample(cfg: &AugmentConfig, boxes: &mut [BBox], rng: &mut Rng) -> Self {
+        let hsv = random_hsv_tables(cfg.hsv, rng);
+        let (ud, lr) = (rng.chance(cfg.flipud), rng.chance(cfg.fliplr));
+        let (blur, gray, erase) =
+            (rng.chance(cfg.blur_prob), rng.chance(cfg.gray_prob), rng.chance(cfg.erasing_prob));
+        for b in boxes.iter_mut() {
+            if ud {
+                b.cy = 1.0 - b.cy;
+            }
+            if lr {
+                b.cx = 1.0 - b.cx;
+            }
+        }
+        PostOps { hsv, ud, lr, blur, gray, erase }
+    }
+
+    fn erase_planar(&self, dst: &mut PlanarDst<'_>, boxes: &mut Vec<BBox>, w: u32, h: u32, rng: &mut Rng) {
+        if self.erase {
             let plan = plan_erasing(w, h, rng);
             apply_erasing_planar(dst, w, &plan);
             filter_erased_boxes(boxes, w, h, &plan);
         }
-        return;
     }
-    if let Some(t) = hsv {
-        apply_hsv_tables(img, t);
+
+    fn finish_image(&self, img: &mut Image, boxes: &mut Vec<BBox>, rng: &mut Rng, dst: &mut PlanarDst<'_>) {
+        let (w, h) = (img.width, img.height);
+        if !self.blur && !self.gray {
+            image_to_planar_fused(img, self.hsv.as_ref(), self.ud, self.lr, dst);
+            self.erase_planar(dst, boxes, w, h, rng);
+            return;
+        }
+        if let Some(t) = &self.hsv {
+            apply_hsv_tables(img, t);
+        }
+        if self.ud {
+            flip_ud_image(img);
+        }
+        if self.lr {
+            flip_lr_image(img);
+        }
+        if self.blur {
+            box_blur_3x3(img);
+        }
+        if self.gray {
+            to_grayscale(img);
+        }
+        if self.erase {
+            let plan = plan_erasing(w, h, rng);
+            apply_erasing_image(img, &plan);
+            filter_erased_boxes(boxes, w, h, &plan);
+        }
+        image_to_planar_fused(img, None, false, false, dst);
     }
-    if do_ud {
-        flip_ud_image(img);
-    }
-    if do_lr {
-        flip_lr_image(img);
-    }
-    if do_blur {
-        box_blur_3x3(img);
-    }
-    if do_gray {
-        to_grayscale(img);
-    }
-    if do_erase {
-        let plan = plan_erasing(w, h, rng);
-        apply_erasing_image(img, &plan);
-        filter_erased_boxes(boxes, w, h, &plan);
-    }
-    image_to_planar_fused(img, None, false, false, dst);
 }
 
 enum PlaneOutcome {
     Fused,
     NeedsCopyPaste(Image),
     NeedsMixup(Image),
-}
-
-fn flip_boxes(boxes: &mut [BBox], do_ud: bool, do_lr: bool) {
-    for b in boxes.iter_mut() {
-        if do_ud {
-            b.cy = 1.0 - b.cy;
-        }
-        if do_lr {
-            b.cx = 1.0 - b.cx;
-        }
-    }
 }
 
 /// A transformed sample plus the letterbox geometry of its primary image.
@@ -484,48 +486,22 @@ impl TrainTransform {
                 &cfg.box_filter(),
             );
         }
+        let render_or_warp = || if is_id { plane.render() } else { warp_plane(plane, &m, ow, oh) };
         if self.mosaic && rng.chance(cfg.copy_paste) {
-            return PlaneOutcome::NeedsCopyPaste(if is_id {
-                plane.render()
-            } else {
-                warp_plane(plane, &m, ow, oh)
-            });
+            return PlaneOutcome::NeedsCopyPaste(render_or_warp());
         }
         if self.mosaic && rng.chance(cfg.mixup) {
-            return PlaneOutcome::NeedsMixup(if is_id {
-                plane.render()
-            } else {
-                warp_plane(plane, &m, ow, oh)
-            });
+            return PlaneOutcome::NeedsMixup(render_or_warp());
         }
-        let hsv = random_hsv_tables(cfg.hsv, rng);
-        let (do_ud, do_lr) = (rng.chance(cfg.flipud), rng.chance(cfg.fliplr));
-        let (do_blur, do_gray, do_erase) =
-            (rng.chance(cfg.blur_prob), rng.chance(cfg.gray_prob), rng.chance(cfg.erasing_prob));
-        flip_boxes(boxes, do_ud, do_lr);
-        if do_blur || do_gray {
-            let mut img = if is_id { plane.render() } else { warp_plane(plane, &m, ow, oh) };
-            finish_image_post_flip(
-                &mut img,
-                boxes,
-                hsv.as_ref(),
-                do_ud,
-                do_lr,
-                do_blur,
-                do_gray,
-                do_erase,
-                rng,
-                dst,
-            );
+        let ops = PostOps::sample(cfg, boxes, rng);
+        if ops.blur || ops.gray {
+            let mut img = render_or_warp();
+            ops.finish_image(&mut img, boxes, rng, dst);
             buffers::recycle(img.data);
             return PlaneOutcome::Fused;
         }
-        warp_plane_fused(plane, &m, ow, oh, hsv.as_ref(), do_ud, do_lr, dst);
-        if do_erase {
-            let plan = plan_erasing(ow, oh, rng);
-            apply_erasing_planar(dst, ow, &plan);
-            filter_erased_boxes(boxes, ow, oh, &plan);
-        }
+        warp_plane_fused(plane, &m, ow, oh, ops.hsv.as_ref(), ops.ud, ops.lr, dst);
+        ops.erase_planar(dst, boxes, ow, oh, rng);
         PlaneOutcome::Fused
     }
 
@@ -607,23 +583,7 @@ impl TrainTransform {
         if self.mosaic && rng.chance(cfg.mixup) {
             return self.finish_mixup_into_planar(cfg, size, meta, image, boxes, len, fetch, rng, dst);
         }
-        let hsv = random_hsv_tables(cfg.hsv, rng);
-        let (do_ud, do_lr) = (rng.chance(cfg.flipud), rng.chance(cfg.fliplr));
-        let (do_blur, do_gray, do_erase) =
-            (rng.chance(cfg.blur_prob), rng.chance(cfg.gray_prob), rng.chance(cfg.erasing_prob));
-        flip_boxes(&mut boxes, do_ud, do_lr);
-        finish_image_post_flip(
-            &mut image,
-            &mut boxes,
-            hsv.as_ref(),
-            do_ud,
-            do_lr,
-            do_blur,
-            do_gray,
-            do_erase,
-            rng,
-            dst,
-        );
+        PostOps::sample(cfg, &mut boxes, rng).finish_image(&mut image, &mut boxes, rng, dst);
         buffers::recycle(image.data);
         Ok(meta.into_produced(boxes))
     }
@@ -650,37 +610,18 @@ impl TrainTransform {
         };
         let wa = mixup_weight(rng);
         boxes.extend_from_slice(&other.sample.boxes);
-        let hsv = random_hsv_tables(cfg.hsv, rng);
-        let (do_ud, do_lr) = (rng.chance(cfg.flipud), rng.chance(cfg.fliplr));
-        let (do_blur, do_gray, do_erase) =
-            (rng.chance(cfg.blur_prob), rng.chance(cfg.gray_prob), rng.chance(cfg.erasing_prob));
-        flip_boxes(&mut boxes, do_ud, do_lr);
-        if do_blur || do_gray {
+        let ops = PostOps::sample(cfg, &mut boxes, rng);
+        if ops.blur || ops.gray {
             let n = img.data.len().min(other.sample.image.data.len());
             crate::simd::planar::mixup_blend_u8(&mut img.data[..n], &other.sample.image.data[..n], wa);
             buffers::recycle(other.sample.image.data);
-            finish_image_post_flip(
-                &mut img,
-                &mut boxes,
-                hsv.as_ref(),
-                do_ud,
-                do_lr,
-                do_blur,
-                do_gray,
-                do_erase,
-                rng,
-                dst,
-            );
+            ops.finish_image(&mut img, &mut boxes, rng, dst);
             buffers::recycle(img.data);
         } else {
-            mixup_to_planar_fused(&img, &other.sample.image, wa, hsv.as_ref(), do_ud, do_lr, dst);
+            mixup_to_planar_fused(&img, &other.sample.image, wa, ops.hsv.as_ref(), ops.ud, ops.lr, dst);
             buffers::recycle(other.sample.image.data);
             buffers::recycle(img.data);
-            if do_erase {
-                let plan = plan_erasing(size[0], size[1], rng);
-                apply_erasing_planar(dst, size[0], &plan);
-                filter_erased_boxes(&mut boxes, size[0], size[1], &plan);
-            }
+            ops.erase_planar(dst, &mut boxes, size[0], size[1], rng);
         }
         Ok(meta.into_produced(boxes))
     }
