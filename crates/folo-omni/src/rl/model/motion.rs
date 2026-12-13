@@ -13,6 +13,10 @@ use crate::rl::episodes::{CachedRlEpisode, build_cached_episode, map_encoded_epi
 
 use super::{OmniActorCritic, validate_action_space_compat};
 
+mod progress;
+mod response;
+pub(super) use response::{BASIS, Reversal};
+
 impl OmniActorCritic {
     /// Fit a greedy actor using only the logged rewards, actions and detected objects
     /// in a replay dataset. Use a world in evaluation mode. The returned policy lives
@@ -25,6 +29,11 @@ impl OmniActorCritic {
     /// Use for tasks where actions move visible objects in consistent directions and
     /// relative positions predict the return. Replay must cover the actions, include
     /// at least two episodes with rewards and show changes in object locations.
+    /// For discrete actions, the fit can also detect one pair for which a move
+    /// toward the other object reliably produces the opposite displacement.
+    /// When signed rewards closely track distance changes and the replay identifies
+    /// four directions of control, the actor uses those directions and the one
+    /// strongest pair instead of estimating a preference for every pair.
     /// Control variation is measured across the replay. Randomizing one fixed action
     /// per episode is valid, but systematic differences in drift across such episodes
     /// or strongly correlated controls can confound the fit.
@@ -58,9 +67,10 @@ impl OmniActorCritic {
             motion.observe(&cached, cfg.num_classes, actions);
             Ok(EpisodeMoments::new(&cached, 3 * p))
         })?;
-        let weights = motion.scores(&moments, k, actions)?;
+        let (weights, reversal) = motion.scores(&moments, k, actions)?;
+        let actor = if reversal.is_some() { actor.with_hidden_dim(4 * p + 2 * BASIS) } else { actor };
         let mut ac = Self::new(actor, &mut Rng::seed(0))?;
-        ac.actor.set_motion_scores(&weights, p)?;
+        ac.actor.set_motion_scores(&weights, p, reversal.as_ref())?;
         ac.to_device(device)?;
         ac.eval();
         Ok(ac)
@@ -162,6 +172,8 @@ struct Motion {
     shifts: Vec<[f64; 2]>,
     // Conditional means for discrete actions, centered cross-products for controls.
     cross: Vec<f64>,
+    responses: response::Responses,
+    progress: Option<progress::Progress>,
 }
 
 impl Motion {
@@ -171,6 +183,8 @@ impl Motion {
             actions: vec![[0.; 2]; actions.size()],
             shifts: vec![[0.; 2]; 2 * k],
             cross: vec![0.; 2 * k * actions.size()],
+            responses: response::Responses::new(),
+            progress: progress::Progress::new(k, actions),
         }
     }
 
@@ -202,6 +216,7 @@ impl Motion {
                     None
                 }
             };
+            let mut change = [[0.0f32; 2]; MAX_GEOSPATIAL_PAIRWISE_CLASSES];
             for (i, (stats, row)) in self.shifts.iter_mut().zip(self.cross.chunks_exact_mut(dim)).enumerate()
             {
                 let j = if i < k { i } else { nc + i - k };
@@ -209,6 +224,7 @@ impl Motion {
                 let v = (f64::from(after[j]) - f64::from(before[j])).clamp(-0.16, 0.16);
                 observe_sample(stats, v, inv);
                 if let Some(a) = action {
+                    change[i % k][i / k] = v as f32;
                     row[a] += (v - row[a]) / self.actions[a][0];
                 } else {
                     for (c, u) in row.iter_mut().zip(&controls) {
@@ -216,10 +232,24 @@ impl Motion {
                     }
                 }
             }
+            if let Some(a) = action {
+                let p = k * (k - 1) / 2;
+                let relations = &before[before.len() - 3 * p..];
+                self.responses.observe(self.n as u64, a, change, relations);
+                if let Some(progress) = &mut self.progress {
+                    let reward = ep.episode.rewards.as_ref().expect("validated rewards")[t];
+                    progress.observe(a, &change[..k], relations, reward);
+                }
+            }
         }
     }
 
-    fn scores(mut self, moments: &[EpisodeMoments], k: usize, space: &ActionSpace) -> Result<Vec<f64>> {
+    fn scores(
+        mut self,
+        moments: &[EpisodeMoments],
+        k: usize,
+        space: &ActionSpace,
+    ) -> Result<(Vec<f64>, Option<Reversal>)> {
         ensure_omni!(self.n > 0., "no motion within episodes");
         let dim = self.actions.len();
         // Estimate displacement per action (or per unit control). Suppress axes on
@@ -252,7 +282,10 @@ impl Motion {
                 *m *= reliability;
             }
         }
-        let slopes = EpisodeMoments::slopes(moments);
+        let mut slopes = EpisodeMoments::slopes(moments);
+        if let Some(progress) = &self.progress {
+            progress.apply(&self.actions, &mut slopes, &mut self.cross);
+        }
         let p = slopes.len() / 3;
         let mut w = vec![0.; 2 * p * dim];
         let mut pair = 0;
@@ -271,7 +304,7 @@ impl Motion {
             }
         }
         ensure_omni!(w.iter().all(|x| x.is_finite()), "non-finite motion scores");
-        Ok(w)
+        Ok((w, self.reversal(k)))
     }
 }
 
@@ -323,15 +356,73 @@ mod tests {
                 moments.push(EpisodeMoments::new(&cached, 3));
             }
         }
-        let weights = motion.scores(&moments, 2, &space).unwrap();
+        let (weights, reversal) = motion.scores(&moments, 2, &space).unwrap();
+        assert!(reversal.is_none());
         let ac = OmniActorCritic::new(config, &mut Rng::seed(1)).unwrap();
-        ac.actor.set_motion_scores(&weights, 1).unwrap();
+        ac.actor.set_motion_scores(&weights, 1, None).unwrap();
         let input = Tensor::from_vec([make(-0.4), make(0.4)].concat(), [2, 19]).unwrap();
         assert_eq!(
             ac.forward_actor(&input).unwrap().greedy_actions(&space).unwrap(),
             [Action::Discrete(0), Action::Discrete(1)]
         );
-        assert!(ac.actor.set_motion_scores(&[0.; 4], 1).is_err());
+        assert!(ac.actor.set_motion_scores(&[0.; 4], 1, None).is_err());
+    }
+
+    #[test]
+    fn reversed_motion_can_override_an_attractive_pair() {
+        let space = ActionSpace::Discrete { names: vec!["left".into(), "right".into()] };
+        let mut motion = Motion::new(2, &space);
+        // Class one normally moves left under action zero and right under action one.
+        motion.cross[2] = -0.1;
+        motion.cross[3] = 0.1;
+        let mut change = [[0.; 2]; MAX_GEOSPATIAL_PAIRWISE_CLASSES];
+        change[1][0] = 0.1;
+        // It is to the right of class zero. Asking it to move left moves it farther right.
+        for n in 1..=16 {
+            motion.responses.observe(n, 0, change, &[0.5, 0., 0.5]);
+            if n == 1 {
+                assert!(motion.reversal(2).is_none());
+            }
+        }
+        // A slower rightward command can have a negative centered response.
+        // Repeated rightward motion alone must not activate a reversal.
+        for n in 17..=32 {
+            motion.responses.observe(n, 0, change, &[-0.5, 0., 0.5]);
+        }
+        assert!(motion.reversal(2).is_none());
+        change[1][0] = 0.15;
+        for n in 33..=96 {
+            motion.responses.observe(n, 1, change, &[0.5, 0., 0.5]);
+        }
+        // Only the other action has shown movement in its usual direction.
+        assert!(motion.reversal(2).is_none());
+        change[1][0] = -0.1;
+        for n in 97..=160 {
+            motion.responses.observe(n, 0, change, &[-0.5, 0., 0.5]);
+        }
+        for n in 161..=176 {
+            motion.responses.observe(n, 1, change, &[-0.5, 0., 0.5]);
+        }
+        let reversal = motion.reversal(2).unwrap();
+        let config = OmniActorCriticConfig {
+            action: WorldActionConfig::Discrete { num_actions: 2 },
+            feature_dim: 19,
+            feature_mode: OmniRlFeatureMode::ObjectRelations,
+            hidden_dim: 14,
+            num_layers: 1,
+            ..Default::default()
+        };
+        let ac = OmniActorCritic::new(config, &mut Rng::seed(1)).unwrap();
+        // Without a penalty, positive dx favors left and negative dx favors right.
+        ac.actor.set_motion_scores(&[1., -1., 0., 0.], 1, Some(&reversal)).unwrap();
+        let mut rows = vec![0.; 38];
+        rows[16..19].copy_from_slice(&[0.5, 0., 0.5]);
+        rows[35..38].copy_from_slice(&[-0.5, 0., 0.5]);
+        let x = Tensor::from_vec(rows, [2, 19]).unwrap();
+        assert_eq!(
+            ac.forward_actor(&x).unwrap().greedy_actions(&space).unwrap(),
+            [Action::Discrete(1), Action::Discrete(0)]
+        );
     }
 
     #[test]

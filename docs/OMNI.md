@@ -588,7 +588,7 @@ The actor's scale and continuous exploration variance are uncalibrated for stoch
 episodes with logged rewards. Include each discrete action or vary every continuous control
 within trajectories. Supply the same action ordering and bounds used to train the world.
 The fit returns an error if it cannot form a nonzero score. It processes one episode at a time
-and retains only the statistics needed to combine episodes.
+and retains episode summaries and a bounded sample of discrete transitions.
 
 **How the fit works.** Use the class centers and pair features from
 [the object layout](#ranking-actions-from-the-same-state), with pairs among the first 12 classes.
@@ -620,7 +620,64 @@ of that control. Correlated controls and detection errors can also distort the e
 previous frame, plan around a wall or identify an unseen outcome. Check performance on new
 starts before using it for control.
 
-**One random-play run.** I trained a 64×64 Nano world for each game with RGB, box annotations,
+**Dense feedback on movement.** In a discrete replay, the sign of a reward can
+identify a goal more clearly than the return at a fixed position. For example,
+moving closer to an object may earn a small reward well before reaching it.
+
+For each pair, measure the change in relative position `v` from the clipped center
+shifts. Estimate the change in Manhattan distance per unit of motion as
+`u = (sign(dx) vx + sign(dy) vy) / (0.01 + ‖v‖)`. Use the non-reset transitions to
+correlate `u` with the sign of the immediate reward, adding `1e-5` to the variance of
+`u`. Consider only the strongest pair, and only for absolute correlation above 0.5.
+
+A second check asks whether one member of this pair has reliable controls. For
+each of the four directions, find the action with the highest observed probability
+of moving that way. Count movement on the dominant axis when its magnitude exceeds
+0.01. Require distinct actions with at least three observations each. Across the
+`N` observations of the four winners, require more than `N/4 + 3√(3N/16)` moves
+in the corresponding direction. This is a selection heuristic. Correlated
+observations and the choice of the winners limit its statistical interpretation.
+
+If exactly one object passes, use these four unit directions as its effects,
+give other controls zero movement and use the correlation as the pair's only
+radial preference. Negative values favor getting closer. Reversal detection then
+uses the fitted directions. All other cases retain the original fit. Directional
+control can be a poor approximation for unequal speeds or several competing goals.
+
+#### Learning when a movement reverses
+
+Some actions behave differently depending on nearby objects. Snake, for example, can
+ignore a requested turn and continue moving in the opposite direction. The fit looks for
+this pattern in discrete replay. It receives no action names, object names or game rules.
+
+Keep a uniform sample of up to 4,096 non-reset transitions. For each ordered pair, consider
+moves where the action's usual direction for the first object points toward the second.
+Use the dominant signed axis of each direction, skipping weak actions (at most 20% of
+the largest response magnitude) and pair radii at most 0.05. Let `d` be the raw
+displacement along that signed axis. First check the same command when the second object
+lies in another direction. Require `sum(d) > 3 sqrt(sum(d²))` on those moves. This prevents
+a slower rightward command from counting as a reversed leftward command just because
+its mean displacement is below average. Pool the supported commands on moves toward
+the second object and compute the margin
+`(-sum(d) - 3 sqrt(sum(d²))) / count`. Keep only the pair with the largest positive margin.
+This heuristic needs repeated evidence of motion in the opposite direction. Adjacent
+transitions can be correlated.
+
+When a pair passes this check, the fit adds ten hidden units to the saved actor. For each
+of four signed axes `v`, use the pair displacement `z` and radius `r` to form
+`v·z - r/2` and its negative. If `t` is the first projection after normalization, subtract
+`0.5 SiLU(8t)` from the action score in units of the original gain. Weight each axis by
+the positive part of its dot product with the action's usual unit direction. Only
+supported directions with negative total displacement toward the neighbor receive
+this penalty. The final two units apply a penalty of half the normalized radius to actions
+without a clear direction.
+The network runs through the same actor path at inference.
+
+This reversal check leaves continuous controls and fits without a detected reversal unchanged.
+The extra term models a single relation. It cannot prevent every collision, especially
+when the object representing a constraint is poorly detected.
+
+**Random-play results before the discrete movement corrections.** I trained a 64×64 Nano world for each game with RGB, box annotations,
 actions and rewards. Each world used 200 training episodes and 20 validation episodes of random
 play with a 0.2 chance to repeat the last action. Each episode lasted up to 32 steps. The actor fit
 used only the training split. There was no imitation or task-specific objective.
@@ -638,8 +695,36 @@ The size column excludes the world.
 | Snake | −0.96 | **−0.08** | 6.41 | 14.3 KiB |
 
 Snake exposes a limitation. It can ignore a requested reversal and ends on a collision.
-An action's average motion gives the actor no way to anticipate that constraint. Each row
+The original average motion estimate cannot anticipate that constraint. Each row
 measures one fit with one world and replay dataset. Test on the intended task and detector.
+
+With only the reversal correction, the fit identified one relation in Snake. With the same detector, replay
+and 512 evaluation starts, mean return improved from −0.08 to 4.27. The actor averaged
+4.01 apples per run, up from 0.83. Wall collisions fell from 492 to 124. Body collisions
+rose from 12 to 52 as runs grew longer. Arena, Breakout and Pong produced byte-identical
+policies with and without this check.
+
+Repeating both replay generation and world training with two more seeds raised Snake
+return from −0.94 to 1.94 and from −1.00 to 1.91. All three comparisons used the same
+evaluation starts. In those two runs, the actor averaged about two apples per game.
+The size of the gain depends on the world and the recorded trajectories.
+
+**Adding the directional fit.** After selecting the rule on the first three worlds, I
+generated three more recordings and trained a new Nano world on each. Each fit used
+200 training episodes. I evaluated the saved actors on 512 new starts shared across
+the three worlds (seed `63824519`), with the same warm-up and 48-move limit.
+
+| Replay and world seed | Original | Reversal only | With learned directions | Mean apples, before → after directions |
+| --- | ---: | ---: | ---: | ---: |
+| 112319 | −0.90 | 2.22 | 3.99 | 2.25 → 3.80 |
+| 81171 | −0.40 | 3.55 | 4.37 | 3.41 → 4.10 |
+| 5007107 | −0.16 | 3.88 | 4.38 | 3.68 → 4.13 |
+
+Mean return rose from 3.22 with reversal handling alone to 4.25. The gain was 1.03
+(95% paired bootstrap interval 0.91 to 1.15). I averaged the three paired differences
+for each start before resampling starts 5,000 times. This interval treats the three
+worlds as fixed. Runs with no apples fell from 10.7% to 3.1% and wall collisions fell
+from 19.7% to 17.0%. Body collisions rose from 18.9% to 20.1%.
 
 ### Learning which objects matter from replay
 
