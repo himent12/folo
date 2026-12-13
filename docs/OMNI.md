@@ -643,10 +643,24 @@ replay pool and refreshes them after Dyna collection.
    to line up with a ball on the axis it controls. For the resulting correlation `q`, multiply
    each action effect by `sqrt(C) sign(q) max(q² - 1/(N - 1), 0)` over `N` scored transitions.
    Pairs without evidence contribute zero.
-4. Scale each action vector by `3 / max(its norm, half the largest norm)`. Dot it with the
-   local pair directions at each real root. Train the actor with cross-entropy between the
-   softmax of these scores and its logits restricted to the supported actions, before unimix.
-   Weight each root by `min(1, max(score) - min(score))` so ties contribute no loss.
+4. Some commands depend on the current pose. In Snake, for example, the game ignores commands
+   that would reverse the snake. For the pair with the strongest weighted action effects,
+   try each local pair direction as a cue for motion. First center the motion and cue within
+   each action, then fit a common slope by least squares. Use any single varying axis.
+   When both vary, check their correlation and skip nearly collinear cues. This lets a
+   small independent axis explain shared drift. Fit separate ridge slopes for the
+   remaining motion. Subtracting the common slope before regularization keeps different cue
+   ranges from turning shared drift into a command effect. Keep the best cue only when the drop
+   in the weighted ridge objective exceeds a quarter of the action effect energy and
+   `2 (A - 1) ln(M) / M` times the residual motion energy.
+5. For a retained cue, center the fitted correction for each action on the cue mean for that
+   action and subtract the replay-weighted average correction. Scale each action by
+   `3 / max(its original norm, half the largest original norm)`. Score the resulting motion
+   against the local pair directions at each real root. The only extra inputs to the score
+   are four products of the two goal and two cue coordinates.
+6. Train the actor with cross-entropy between the softmax of these scores and its logits
+   restricted to the supported actions, before unimix. Weight each root by
+   `min(1, max(score) - min(score))` so ties contribute no loss.
 
 The prior changes only actor training. The saved actor uses the same features and inference path.
 `report.relation_prior_active` is false when guidance is disabled or replay gives no usable signal.
@@ -672,6 +686,24 @@ across the twelve runs was 18.4 s without guidance and 18.1 s with it, excluding
 The GPU was shared and timings include first-use costs, so treat the small timing difference as noise.
 The detector had already learned the object classes during joint training. This comparison measures
 policy learning with those worlds fixed.
+
+**Commands that depend on pose.** In a separate Snake run the same four random replay seeds
+and 256 starts per seed gave the following mean returns. The detector was frozen throughout
+policy training. Its Nano world had been trained separately on 200 labeled Snake episodes
+at 64 × 64, with context four, batch 16 and 800 attempted joint training steps.
+
+| Updates | No guidance | Mean action effect | With the learned cue |
+| ---: | ---: | ---: | ---: |
+| 30 | −0.963 | −0.203 | **0.641** |
+| 200 | −0.855 | −0.306 | **2.940** |
+
+The fit selected head-to-body direction as a cue for how each action moves the head relative
+to the apple. At 200 updates, 943 of 1,024 evaluations had positive return, up from 360 with
+the mean effect alone. The policy sees only the detector features at evaluation.
+Run `cargo bench -p folo-omni --bench omni_rl -- snake ./snake-nano.folo --sparse 241` for a
+paired comparison with guidance off and on. The middle column used the earlier trainer with
+only the mean effects. On a repeat of seed 241 in Arena, Breakout and Pong, all 1,536
+individual scores at 30 and 200 updates matched those of the earlier guide.
 
 ## CLI quickstart (`folo omni`)
 
