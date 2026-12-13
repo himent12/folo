@@ -2,6 +2,7 @@
 
 mod imagination;
 mod ranking;
+mod relations;
 mod updates;
 
 use folo_core::rng::Rng;
@@ -42,6 +43,8 @@ pub struct OmniRlTrainer<M: OmniModel> {
     pub(super) episodes: Vec<CachedRlEpisode>,
     pub(super) rng: Rng,
     pub(super) iter_count: usize,
+    relation_prior: Option<relations::RelationPrior>,
+    relation_episodes: usize,
 }
 
 impl<M: OmniModel> OmniRlTrainer<M> {
@@ -116,6 +119,15 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             mcfg.action
         );
         validate_action_space_compat(&mcfg.action, &action_space, "OmniRlTrainer::from_episodes")?;
+        if train_cfg.relation_weight > 0.0 {
+            ensure_omni!(
+                feature_mode == super::OmniRlFeatureMode::ObjectRelations
+                    && action_space.is_discrete()
+                    && action_space.size() >= 2
+                    && mcfg.num_classes >= 2,
+                "relation_weight requires discrete actions, ObjectRelations features and at least two actions and classes"
+            );
+        }
         if train_cfg.rank_actions {
             let group = train_cfg.action_group_size(&action_space);
             if matches!(action_space, ActionSpace::Discrete { .. })
@@ -241,6 +253,8 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             episodes: cached_episodes,
             rng,
             iter_count: 0,
+            relation_prior: None,
+            relation_episodes: 0,
         })
     }
 
@@ -310,6 +324,18 @@ impl<M: OmniModel> OmniRlTrainer<M> {
     /// Run `num_iterations` imagination Actor-Critic updates.
     pub fn train_iterations(&mut self, num_iterations: usize) -> Result<OmniRlTrainReport> {
         ensure_omni!(num_iterations > 0, "OmniRlTrainer::train_iterations: num_iterations must be >= 1");
+        // The pool is append-only. Refit once after Dyna collection, including when
+        // the previous pool had insufficient variation to form a prior.
+        if self.cfg.relation_weight > 0.0 && self.relation_episodes != self.episodes.len() {
+            self.relation_prior = relations::RelationPrior::fit(
+                &self.episodes,
+                self.engine().omni_model().config().num_classes,
+                self.action_space.size(),
+                self.cfg.gamma,
+                self.cfg.device,
+            )?;
+            self.relation_episodes = self.episodes.len();
+        }
         let (
             mut critic_losses,
             mut actor_losses,
@@ -332,6 +358,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             mean_critic_values.push(m.mean_critic_value);
         }
         Ok(OmniRlTrainReport {
+            relation_prior_active: self.relation_prior.is_some(),
             iterations_completed: num_iterations,
             actor_steps: self.actor_opt.step_count(),
             critic_steps: self.critic_opt.step_count(),

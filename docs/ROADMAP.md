@@ -138,6 +138,8 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 - [x] **Omni action ranking** compares short rollouts from the same state and uses compact object relations
   for fast greedy control. The [closed-loop benchmark](OMNI.md#ranking-actions-from-the-same-state)
   covers Arena, Breakout and Pong with matched training budgets and fresh starts.
+- [x] **Omni learning from sparse rewards** uses [logged motion and returns](OMNI.md#learning-which-objects-matter-from-replay)
+  to guide a discrete actor toward or away from objects, including on random replay without demonstrations.
 
 ## M5 — polish
 - [x] Shared Studio and Desktop navigation, SVG artwork, Labeling shortcut, training status and title bar controls

@@ -322,8 +322,8 @@ pub(crate) fn build_cached_episode(
     let pixel_hw = [model.image_size[1], model.image_size[0]];
     let n = episode.num_frames;
     let device = cfg.device;
-    let score =
-        cfg.offline_critic_weight > 0.0 && (!scorer.uses_neural_reward() || episode.rewards.is_some());
+    let score = (cfg.offline_critic_weight > 0.0 || cfg.relation_weight > 0.0)
+        && (!scorer.uses_neural_reward() || episode.rewards.is_some());
     let mut rewards = score.then(|| Vec::with_capacity(n - 1));
     let mut features = Vec::with_capacity(n * feature_dim);
     let mut carry = None;

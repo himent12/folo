@@ -28,6 +28,9 @@ pub struct OmniRlTrainConfig {
     /// Compare actions at each replay root. Use three branches for discrete policies
     /// with at least three actions, or a pair for binary and continuous policies.
     pub rank_actions: bool,
+    /// Weight of replay-derived action preferences for discrete ObjectRelations policies.
+    /// Zero disables the extra actor loss. Requires scored replay with action and reward variation.
+    pub relation_weight: f32,
     /// Imagination rollout horizon `H >= 1` (default `8`).
     pub imagination_horizon: usize,
     /// Discount factor `gamma` in `[0.0, 1.0]` (default `0.99`).
@@ -111,6 +114,7 @@ impl Default for OmniRlTrainConfig {
             iterations: 100,
             batch_size: 16,
             rank_actions: false,
+            relation_weight: 0.0,
             imagination_horizon: 8,
             gamma: 0.99,
             lambda: 0.95,
@@ -214,6 +218,8 @@ impl OmniRlTrainConfig {
         with_offline_critic_weight(offline_critic_weight: f32);
         /// Set offline behavior-cloning NLL weight (`>= 0.0`).
         with_bc_weight(bc_weight: f32);
+        /// Guide discrete actions using the motion and returns observed in replay.
+        with_relation_weight(relation_weight: f32);
         /// Enable or disable batch standard-deviation advantage whitening.
         with_normalize_advantage_std(normalize_advantage_std: bool);
         /// Set critic-ensemble epistemic curiosity bonus weight (`>= 0.0`).
@@ -294,6 +300,7 @@ impl OmniRlTrainConfig {
             ("critic_slow_reg", self.critic_slow_reg),
             ("offline_critic_weight", self.offline_critic_weight),
             ("bc_weight", self.bc_weight),
+            ("relation_weight", self.relation_weight),
             ("curiosity_beta", self.curiosity_beta),
             ("prioritized_replay_alpha", self.prioritized_replay_alpha),
             ("mpc_distill_weight", self.mpc_distill_weight),
@@ -321,6 +328,9 @@ impl OmniRlTrainConfig {
 /// Metrics summary returned by [`crate::rl::OmniRlTrainer::train`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OmniRlTrainReport {
+    /// Whether replay provided a usable motion and reward signal for the relation loss.
+    #[serde(default)]
+    pub relation_prior_active: bool,
     /// Total imagination iterations executed.
     pub iterations_completed: usize,
     /// Total finite Actor optimizer steps applied.

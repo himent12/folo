@@ -170,6 +170,7 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         train_cfg.critic_lr = args.critic_lr;
     }
     train_cfg.offline_critic_weight = args.offline_critic_weight;
+    train_cfg.relation_weight = args.relation_weight;
     if !args.ranked || is_explicit("bc_weight") {
         train_cfg.bc_weight = args.bc_weight;
     }
@@ -259,6 +260,9 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         run_rl_trainer(model, ac_cfg.clone(), resume_policy, &action_space, train_cfg, &train_ds)?
     };
     let elapsed_s = t0.elapsed().as_secs_f64();
+    if args.relation_weight > 0.0 && !report.relation_prior_active {
+        out.human("skipped relation guidance because replay lacked scored, controllable motion");
+    }
 
     let metrics_json = json!({
         "iterations_completed": report.iterations_completed,
@@ -288,6 +292,7 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         "tensor_cores": want_amp || args.tensor_cores,
         "sota": args.sota,
         "ranked": args.ranked,
+        "relation_weight": args.relation_weight,
         "feature_mode": feature_mode_label,
         "use_q_critic": ac_cfg.use_q_critic,
         "simnorm_groups": ac_cfg.simnorm_groups,
@@ -381,6 +386,7 @@ fn validate_rl_train_args(args: &OmniRlTrainArgs) -> Result<(), CliError> {
     check_bound_f64("--critic-lr", args.critic_lr, bounds::TRAIN_LR0, "in (0, 10)")?;
     check_non_neg_f32("--offline-critic-weight", args.offline_critic_weight)?;
     check_non_neg_f32("--bc-weight", args.bc_weight)?;
+    check_non_neg_f32("--relation-weight", args.relation_weight)?;
     Ok(())
 }
 
