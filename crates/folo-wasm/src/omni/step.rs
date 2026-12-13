@@ -1,14 +1,9 @@
 //! Single-frame detection (`detect_rgba`), autoregressive world stepping (`step_async`), WebGPU
-//! batched readback helpers, and shared detection/reward/done decoders for [`super::OmniRuntime`].
-//!
-//! Every WebGPU path batches all device outputs into a single [`folo_gpu::download_many_async`] call
-//! and drops all `RefCell` borrows before `.await`ing, so browser WebGPU never blocks or traps.
-
-use std::cell::RefCell;
+//! batched readback helpers, and shared detection decoders for [`super::OmniRuntime`].
 
 use folo_api::ScoredBox;
-use folo_core::{DType, Tensor, no_grad};
-use folo_data::world::{Action, Environment, ResizeMode, resize_frame};
+use folo_core::{Tensor, no_grad};
+use folo_data::world::Action;
 use folo_gpu::GpuContext;
 use folo_omni::OmniRolloutStep;
 use folo_vision::boxes::Xyxy;
@@ -16,35 +11,15 @@ use folo_vision::eval::validate_per_class_conf;
 use folo_vision::model::v2::{DEFAULT_IOU_FUSION_ALPHA, HeadOutputV2, fuse_cls_iou_scores};
 use folo_vision::model::{HeadMode, HeadOutput};
 use folo_vision::nms::{Detection, NmsConfig, postprocess};
-use folo_world::{WorldActionConfig, symexp_f32};
 
+use super::OmniRuntime;
 use super::options::{OmniDetectOutput, OmniStepOptions, OmniStepOutput};
-use super::{OmniInner, OmniRuntime};
 use crate::detector::{DetectOptions, Instant, err, ms, rgba_to_image, validate_detect_params};
-use crate::world::{WorldActionValue, neg_one_planar_to_rgba, rgb_image_to_rgba};
-
-/// RAII guard clearing `OmniInner::in_flight_gen` if an async step, temporal call, or plan exits
-/// early or is cancelled across an `.await`.
-pub(super) struct OmniTxnGuard<'a> {
-    inner: &'a RefCell<OmniInner>,
-    generation: u64,
-}
-
-impl<'a> OmniTxnGuard<'a> {
-    pub(super) fn new(inner: &'a RefCell<OmniInner>, generation: u64) -> Self {
-        Self { inner, generation }
-    }
-}
-
-impl Drop for OmniTxnGuard<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut inner) = self.inner.try_borrow_mut()
-            && inner.in_flight_gen == Some(self.generation)
-        {
-            inner.in_flight_gen = None;
-        }
-    }
-}
+use crate::runtime::{
+    TensorDownloadBatch, TxnGuard, decode_done_host, decode_reward_host, ensure_f32, fit_frame,
+    step_shadow_env, validate_step_action,
+};
+use crate::world::{WorldActionValue, neg_one_planar_to_rgba};
 
 /// Pre-decoded device-resident detection head tensors ready for a single `download_many_async`.
 pub(super) struct PreparedHead {
@@ -57,10 +32,8 @@ pub(super) struct PreparedHead {
 
 impl PreparedHead {
     pub(super) fn from_head_v2(head: HeadOutputV2) -> Result<Self, String> {
-        let mode = head.mode;
-        let num_classes = head.num_classes;
-        let num_anchors = head.num_anchors();
-        let batch = head.batch();
+        let (mode, num_classes, num_anchors, batch) =
+            (head.mode, head.num_classes, head.num_anchors(), head.batch());
         let iou = match head.iou_raw.clone() {
             Some(iou_t) => {
                 if iou_t.dims() != [batch, 1, num_anchors] {
@@ -78,6 +51,10 @@ impl PreparedHead {
             head.into_head_output().decoded_on_device().map_err(err)?
         };
         Ok(Self { dec, iou, mode, num_classes, num_anchors })
+    }
+
+    pub(super) fn push_to<'a>(&'a self, batch: &mut TensorDownloadBatch<'a>) -> (usize, Option<usize>) {
+        (batch.push(&self.dec), batch.push_opt(self.iou.as_ref()))
     }
 
     pub(super) fn decode_host(
@@ -107,9 +84,6 @@ impl PreparedHead {
 
 impl OmniRuntime {
     /// Run single-frame object detection on an RGBA image (`width * height * 4` bytes, alpha ignored).
-    ///
-    /// On WebGPU, decodes boxes on device and downloads tensors asynchronously via
-    /// [`folo_gpu::download_many_async`] without blocking the browser thread.
     pub async fn detect_rgba(
         &self,
         rgba: &[u8],
@@ -124,11 +98,7 @@ impl OmniRuntime {
         let (model_size, class_names, device_str, cpu_dets, gpu_head) = {
             let inner = self.inner.borrow();
             let model_size = inner.engine.world_config().image_size;
-            let fitted = if [width, height] == model_size {
-                rgb
-            } else {
-                resize_frame(&rgb, model_size, ResizeMode::Stretch)
-            };
+            let fitted = fit_frame(rgb, model_size);
             let class_names = inner.engine.omni_config().class_names.clone();
             let device_str = inner.engine.device().to_string();
             let _ng = no_grad();
@@ -146,14 +116,10 @@ impl OmniRuntime {
         let dets = match (cpu_dets, gpu_head, &self.gpu) {
             (Some(d), _, _) => d,
             (None, Some(prep), Some(ctx)) => {
-                let mut refs: Vec<&Tensor> = Vec::with_capacity(2);
-                refs.push(&prep.dec);
-                if let Some(ref iou) = prep.iou {
-                    refs.push(iou);
-                }
-                let downloaded = folo_gpu::download_many_async(ctx, &refs).await.map_err(err)?;
-                let iou_host = prep.iou.as_ref().map(|_| &downloaded[1]);
-                prep.decode_host(&downloaded[0], iou_host, &nms)?
+                let mut batch = TensorDownloadBatch::with_capacity(2);
+                let (di, ii) = prep.push_to(&mut batch);
+                let dl = batch.download(ctx).await?;
+                prep.decode_host(&dl[di], ii.map(|i| &dl[i]), &nms)?
             }
             _ => return Err("detect_rgba: internal backend mismatch".into()),
         };
@@ -171,9 +137,6 @@ impl OmniRuntime {
     }
 
     /// Advance the autoregressive FOLO-Omni world model by one step with `action`.
-    ///
-    /// On WebGPU, downloads the predicted frame, optional reward/done scalars, and optional
-    /// `FuturePyramid` detection head together in one [`folo_gpu::download_many_async`] roundtrip.
     pub async fn step_async(
         &self,
         action: WorldActionValue,
@@ -182,8 +145,6 @@ impl OmniRuntime {
         self.step_action_at(action.to_action(), opts, None).await
     }
 
-    /// Same as [`Self::step_async`], verifying that the runtime is still at `expected_gen` (captured
-    /// synchronously at JS call entry) before and after async GPU readback.
     pub(crate) async fn step_action_at(
         &self,
         action: Action,
@@ -234,8 +195,11 @@ impl OmniRuntime {
 
             let (cpu_dets, gpu_head) = if decode_anticipated && let Some(ref fp) = step_out.future_pyramid {
                 let _ng = no_grad();
-                let input_hw = [h as usize, w as usize];
-                let head = inner.engine.omni_model().decode_future_head_eval(fp, input_hw).map_err(err)?;
+                let head = inner
+                    .engine
+                    .omni_model()
+                    .decode_future_head_eval(fp, [h as usize, w as usize])
+                    .map_err(err)?;
                 if self.gpu.is_some() {
                     (None, Some(PreparedHead::from_head_v2(head)?))
                 } else {
@@ -266,75 +230,37 @@ impl OmniRuntime {
                 gpu_head,
             )
         };
-        let txn = OmniTxnGuard::new(&self.inner, step_gen);
+        let txn = TxnGuard::new(&self.inner, step_gen);
 
         let (frame_host, reward_host, done_host, anticipated_dets) = if let Some(ctx) = &self.gpu {
-            let mut refs: Vec<&Tensor> = Vec::with_capacity(5);
-            refs.push(&frame_t);
-            let r_idx = reward_t.as_ref().map(|t| {
-                let i = refs.len();
-                refs.push(t);
-                i
-            });
-            let d_idx = done_t.as_ref().map(|t| {
-                let i = refs.len();
-                refs.push(t);
-                i
-            });
-            let h_dec_idx = gpu_head.as_ref().map(|h| {
-                let i = refs.len();
-                refs.push(&h.dec);
-                i
-            });
-            let h_iou_idx = gpu_head.as_ref().and_then(|h| {
-                h.iou.as_ref().map(|t| {
-                    let i = refs.len();
-                    refs.push(t);
-                    i
-                })
-            });
-            let downloaded = folo_gpu::download_many_async(ctx, &refs).await.map_err(err)?;
-            let ant = match (&gpu_head, h_dec_idx) {
-                (Some(prep), Some(di)) => {
-                    let iou_h = h_iou_idx.map(|ii| &downloaded[ii]);
-                    prep.decode_host(&downloaded[di], iou_h, &nms)?
-                }
+            let mut batch = TensorDownloadBatch::with_capacity(5);
+            let fi = batch.push(&frame_t);
+            let ri = batch.push_opt(reward_t.as_ref());
+            let di = batch.push_opt(done_t.as_ref());
+            let hi = gpu_head.as_ref().map(|h| h.push_to(&mut batch));
+            let dl = batch.download(ctx).await?;
+            let ant = match (&gpu_head, hi) {
+                (Some(prep), Some((hdi, hii))) => prep.decode_host(&dl[hdi], hii.map(|i| &dl[i]), &nms)?,
                 _ => Vec::new(),
             };
-            (
-                downloaded[0].clone(),
-                r_idx.map(|i| downloaded[i].clone()),
-                d_idx.map(|i| downloaded[i].clone()),
-                ant,
-            )
+            (dl[fi].clone(), ri.map(|i| dl[i].clone()), di.map(|i| dl[i].clone()), ant)
         } else {
             (frame_t, reward_t, done_t, cpu_dets.unwrap_or_default())
         };
 
-        let frame_vals = frame_host.to_vec::<f32>().map_err(err)?;
-        let rgba = neg_one_planar_to_rgba(&frame_vals, width, height)?;
+        let rgba = neg_one_planar_to_rgba(&frame_host.to_vec::<f32>().map_err(err)?, width, height)?;
         let reward = decode_reward_host(reward_host.as_ref())?;
         let (done_prob, done) = decode_done_host(done_host.as_ref())?;
         let anticipated_detections = detections_to_scored_boxes(&anticipated_dets, &class_names);
 
-        // Atomically commit next rollout state and advance shadow environment once readback succeeds.
         let shadow = {
             let mut inner = self.inner.borrow_mut();
             if inner.generation != step_gen {
                 return Err("step cancelled by concurrent reset or restore".into());
             }
             inner.engine.restore_rollout_state(&next_state).map_err(err)?;
-            let sh = if let Some(env) = inner.shadow_env.as_mut() {
-                let out = env.step(&action);
-                let fitted = if [out.frame.width, out.frame.height] == [width, height] {
-                    out.frame
-                } else {
-                    resize_frame(&out.frame, [width, height], ResizeMode::Stretch)
-                };
-                Some((rgb_image_to_rgba(&fitted), out.reward, out.done.is_done()))
-            } else {
-                None
-            };
+            let sh =
+                inner.shadow_env.as_deref_mut().map(|env| step_shadow_env(env, &action, [width, height]));
             inner.in_flight_gen = None;
             sh
         };
@@ -344,7 +270,6 @@ impl OmniRuntime {
             Some((px, r, d)) => (Some(px), Some(r), Some(d)),
             None => (None, None, None),
         };
-
         Ok(OmniStepOutput {
             step: step_num,
             width,
@@ -362,89 +287,15 @@ impl OmniRuntime {
     }
 }
 
-// ---- GPU probe & shared decoding / validation utilities --------------------------------------------------------
-
 pub(super) async fn probe_rollout_step_gpu(ctx: &GpuContext, step: &OmniRolloutStep) -> Result<(), String> {
     let frame = ensure_f32(&step.frame)?;
     let reward = step.reward_tensor.as_ref().map(ensure_f32).transpose()?;
     let done = step.done_logits.as_ref().map(ensure_f32).transpose()?;
-    let mut refs: Vec<&Tensor> = Vec::with_capacity(3);
-    refs.push(&frame);
-    if let Some(ref r) = reward {
-        refs.push(r);
-    }
-    if let Some(ref d) = done {
-        refs.push(d);
-    }
-    let _ = folo_gpu::download_many_async(ctx, &refs).await.map_err(err)?;
-    Ok(())
-}
-
-pub(super) fn ensure_f32(t: &Tensor) -> Result<Tensor, String> {
-    if t.dtype() == DType::F32 {
-        Ok(t.clone())
-    } else {
-        let _ng = no_grad();
-        t.to_dtype(DType::F32).map_err(err)
-    }
-}
-
-pub(super) fn decode_reward_host(t: Option<&Tensor>) -> Result<Option<f32>, String> {
-    let Some(t) = t else { return Ok(None) };
-    let v = t.to_vec::<f32>().map_err(err)?;
-    let raw = v.first().copied().unwrap_or(0.0);
-    Ok(Some(symexp_f32(raw)))
-}
-
-pub(super) fn decode_done_host(t: Option<&Tensor>) -> Result<(Option<f32>, Option<bool>), String> {
-    let Some(t) = t else { return Ok((None, None)) };
-    let v = t.to_vec::<f32>().map_err(err)?;
-    if v.len() < 2 {
-        return Err(format!("done_logits expected 2 values, got {}", v.len()));
-    }
-    let (running, done_logit) = (v[0], v[1]);
-    if !running.is_finite() || !done_logit.is_finite() {
-        return Err(format!("done_logits contains non-finite values ({running}, {done_logit})"));
-    }
-    let prob = folo_omni::OmniRolloutStep::done_prob_from_logits(running, done_logit).map_err(err)?;
-    Ok((Some(prob), Some(done_logit > running)))
-}
-
-fn validate_step_action(
-    action: &Action,
-    model_act: &WorldActionConfig,
-    shadow_env: Option<&dyn Environment>,
-) -> Result<(), String> {
-    match (model_act, action) {
-        (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) => {
-            if (*idx as usize) >= *num_actions {
-                return Err(format!("step: discrete action {idx} is out of range 0..{num_actions}"));
-            }
-        }
-        (WorldActionConfig::Continuous { dim }, Action::Continuous(vals)) => {
-            if vals.len() != *dim {
-                return Err(format!(
-                    "step: continuous action length {} does not match model dim {dim}",
-                    vals.len()
-                ));
-            }
-            if vals.iter().any(|x| !x.is_finite()) {
-                return Err("step: continuous action contains non-finite value".into());
-            }
-        }
-        _ => {
-            return Err(format!("step: action {action:?} does not match model action config {model_act:?}"));
-        }
-    }
-    if let Some(env) = shadow_env {
-        let space = env.action_space();
-        if !space.contains(action) {
-            return Err(format!(
-                "step: action {action:?} is outside active shadow environment `{}` action space {space:?}",
-                env.name()
-            ));
-        }
-    }
+    let mut batch = TensorDownloadBatch::with_capacity(3);
+    batch.push(&frame);
+    batch.push_opt(reward.as_ref());
+    batch.push_opt(done.as_ref());
+    batch.download(ctx).await?;
     Ok(())
 }
 
@@ -485,20 +336,15 @@ pub(super) fn scale_boxes_if_resized(boxes: &mut [ScoredBox], from_wh: [u32; 2],
     if from_wh == to_wh || from_wh[0] == 0 || from_wh[1] == 0 {
         return;
     }
-    let sx = to_wh[0] as f32 / from_wh[0] as f32;
-    let sy = to_wh[1] as f32 / from_wh[1] as f32;
-    let max_x = to_wh[0] as f32;
-    let max_y = to_wh[1] as f32;
+    let (sx, sy) = (to_wh[0] as f32 / from_wh[0] as f32, to_wh[1] as f32 / from_wh[1] as f32);
+    let (max_x, max_y) = (to_wh[0] as f32, to_wh[1] as f32);
     for b in boxes {
-        let clamped = Xyxy::new(
+        let c = Xyxy::new(
             (b.x1 * sx).clamp(0.0, max_x),
             (b.y1 * sy).clamp(0.0, max_y),
             (b.x2 * sx).clamp(0.0, max_x),
             (b.y2 * sy).clamp(0.0, max_y),
         );
-        b.x1 = clamped.x1;
-        b.y1 = clamped.y1;
-        b.x2 = clamped.x2;
-        b.y2 = clamped.y2;
+        (b.x1, b.y1, b.x2, b.y2) = (c.x1, c.y1, c.x2, c.y2);
     }
 }

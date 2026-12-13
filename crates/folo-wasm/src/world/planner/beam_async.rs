@@ -46,12 +46,47 @@ pub(super) async fn plan_beam_async(
         ActionSpace::Discrete { names } => names.len(),
         ActionSpace::Continuous { .. } => config.continuous_branch_factor,
     };
-    let max_expanded = config.beam_width.saturating_mul(k);
-    if engine.batch_size() >= max_expanded {
+    if engine.batch_size() >= config.beam_width.saturating_mul(k) {
         plan_beam_in_place_async(engine, root_state, action_space, config, k, rng, warm_start, gpu).await
     } else {
         plan_beam_chunked_async(engine, root_state, action_space, config, k, rng, warm_start, gpu).await
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn eval_beam_repeat_async(
+    engine: &mut BatchedWorldEngine,
+    step_actions: &mut Vec<Action>,
+    active: usize,
+    h: usize,
+    init_returns: Vec<f64>,
+    init_survivals: Vec<f64>,
+    config: &PlannerConfig,
+    gpu: Option<&GpuContext>,
+    imagined_steps: &mut usize,
+) -> Result<AsyncTrajectoryAccumulator, String> {
+    let batch_size = engine.batch_size();
+    let pad = step_actions[0].clone();
+    while step_actions.len() < batch_size {
+        step_actions.push(pad.clone());
+    }
+    let repeat = config.action_repeat;
+    let mut specs = Vec::with_capacity(repeat);
+    let mut tensors = Vec::with_capacity(repeat * 2);
+    for r in 0..repeat {
+        let step = engine.step_batch_latents(step_actions).map_err(err)?;
+        *imagined_steps = imagined_steps.saturating_add(active);
+        specs.push(prepare_step_score_tensors(&step, active, h * repeat + r, &mut tensors)?);
+    }
+    let mut acc = AsyncTrajectoryAccumulator::from_initial(
+        init_returns,
+        init_survivals,
+        config.discount,
+        config.terminal_penalty,
+        config.survival_weighting,
+    )?;
+    download_and_accumulate_steps(&mut acc, &specs, tensors, gpu).await?;
+    Ok(acc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -65,16 +100,13 @@ async fn plan_beam_in_place_async(
     warm_start: Option<&[Action]>,
     gpu: Option<&GpuContext>,
 ) -> Result<(PlanResult, Vec<Action>), String> {
-    let batch_size = engine.batch_size();
-    let horizon = config.horizon;
-    let repeat = config.action_repeat;
+    let (batch_size, horizon) = (engine.batch_size(), config.horizon);
     engine.restore_state(root_state.clone()).map_err(err)?;
 
     let mut beams = vec![FastBeam { slot: 0, actions: Vec::with_capacity(horizon), ret: 0.0, surv: 1.0 }];
-    let mut branches_evaluated = 0usize;
-    let mut imagined_steps = 0usize;
-    let mut gather_indices = Vec::with_capacity(batch_size);
-    let mut step_actions = Vec::with_capacity(batch_size);
+    let (mut branches_evaluated, mut imagined_steps) = (0usize, 0usize);
+    let (mut gather_indices, mut step_actions) =
+        (Vec::with_capacity(batch_size), Vec::with_capacity(batch_size));
 
     for h in 0..horizon {
         let num_candidates = beams.len() * k;
@@ -83,75 +115,53 @@ async fn plan_beam_in_place_async(
         if h > 0 {
             gather_indices.clear();
             for beam in &beams {
-                for _ in 0..k {
-                    gather_indices.push(beam.slot);
-                }
+                gather_indices.extend(std::iter::repeat_n(beam.slot, k));
             }
-            let pad = beams[0].slot;
-            while gather_indices.len() < batch_size {
-                gather_indices.push(pad);
-            }
+            gather_indices.resize(batch_size, beams[0].slot);
             engine.select_branches(&gather_indices).map_err(err)?;
         }
 
-        let mut cand_returns = Vec::with_capacity(num_candidates);
-        let mut cand_survivals = Vec::with_capacity(num_candidates);
-        let mut cand_actions = Vec::with_capacity(num_candidates);
+        let (mut cand_returns, mut cand_survivals, mut cand_actions) = (
+            Vec::with_capacity(num_candidates),
+            Vec::with_capacity(num_candidates),
+            Vec::with_capacity(num_candidates),
+        );
         step_actions.clear();
-
         for (p_idx, beam) in beams.iter().enumerate() {
-            let nominal_hint = if p_idx == 0 { warm_start.and_then(|ws| ws.get(h)) } else { None };
-            let children =
-                expand_actions(action_space, k, config.init_std, nominal_hint, beam.actions.last(), rng);
-            for act in children {
+            let hint = (p_idx == 0).then(|| warm_start.and_then(|ws| ws.get(h))).flatten();
+            for act in expand_actions(action_space, k, config.init_std, hint, beam.actions.last(), rng) {
                 cand_returns.push(beam.ret);
                 cand_survivals.push(beam.surv);
                 cand_actions.push(act.clone());
                 step_actions.push(act);
             }
         }
-        let pad = step_actions[0].clone();
-        while step_actions.len() < batch_size {
-            step_actions.push(pad.clone());
-        }
 
-        let mut specs = Vec::with_capacity(repeat);
-        let mut tensors = Vec::with_capacity(repeat * 2);
-        for r in 0..repeat {
-            let rollout_step = h * repeat + r;
-            let step = engine.step_batch_latents(&step_actions).map_err(err)?;
-            imagined_steps = imagined_steps.saturating_add(num_candidates);
-            specs.push(prepare_step_score_tensors(&step, num_candidates, rollout_step, &mut tensors)?);
-        }
-
-        let mut acc = AsyncTrajectoryAccumulator::from_initial(
+        let acc = eval_beam_repeat_async(
+            engine,
+            &mut step_actions,
+            num_candidates,
+            h,
             cand_returns,
             cand_survivals,
-            config.discount,
-            config.terminal_penalty,
-            config.survival_weighting,
-        )?;
-        download_and_accumulate_steps(&mut acc, &specs, tensors, gpu).await?;
-
-        let rets = acc.returns_f64();
-        let survs = acc.survivals_f64();
+            config,
+            gpu,
+            &mut imagined_steps,
+        )
+        .await?;
+        let (rets, survs) = (acc.returns_f64(), acc.survivals_f64());
         let mut order: Vec<usize> = (0..num_candidates).collect();
         order.sort_by(|&a, &b| cmp_desc_f64(rets[a], rets[b]).then_with(|| a.cmp(&b)));
 
         let keep = num_candidates.min(config.beam_width);
-        let mut next_beams = Vec::with_capacity(keep);
-        for &cand_idx in &order[..keep] {
-            let parent_idx = cand_idx / k;
-            let mut seq = beams[parent_idx].actions.clone();
-            seq.push(cand_actions[cand_idx].clone());
-            next_beams.push(FastBeam {
-                slot: cand_idx,
-                actions: seq,
-                ret: rets[cand_idx],
-                surv: survs[cand_idx],
-            });
-        }
-        beams = next_beams;
+        beams = order[..keep]
+            .iter()
+            .map(|&cand_idx| {
+                let mut seq = beams[cand_idx / k].actions.clone();
+                seq.push(cand_actions[cand_idx].clone());
+                FastBeam { slot: cand_idx, actions: seq, ret: rets[cand_idx], surv: survs[cand_idx] }
+            })
+            .collect();
     }
 
     let best = &beams[0];
@@ -171,19 +181,14 @@ async fn plan_beam_chunked_async(
     warm_start: Option<&[Action]>,
     gpu: Option<&GpuContext>,
 ) -> Result<(PlanResult, Vec<Action>), String> {
-    let batch_size = engine.batch_size();
-    let horizon = config.horizon;
-    let repeat = config.action_repeat;
-    let initial_single = root_state.branch_state(0).map_err(err)?;
-
+    let (batch_size, horizon) = (engine.batch_size(), config.horizon);
     let mut beams = vec![ChunkedBeam {
-        state: initial_single,
+        state: root_state.branch_state(0).map_err(err)?,
         actions: Vec::with_capacity(horizon),
         ret: 0.0,
         surv: 1.0,
     }];
-    let mut branches_evaluated = 0usize;
-    let mut imagined_steps = 0usize;
+    let (mut branches_evaluated, mut imagined_steps) = (0usize, 0usize);
     let mut step_actions = Vec::with_capacity(batch_size);
 
     for h in 0..horizon {
@@ -192,9 +197,8 @@ async fn plan_beam_chunked_async(
         let need_child_states = h + 1 < horizon;
 
         for (p_idx, beam) in beams.iter().enumerate() {
-            let nominal_hint = if p_idx == 0 { warm_start.and_then(|ws| ws.get(h)) } else { None };
-            let children =
-                expand_actions(action_space, k, config.init_std, nominal_hint, beam.actions.last(), rng);
+            let hint = (p_idx == 0).then(|| warm_start.and_then(|ws| ws.get(h))).flatten();
+            let children = expand_actions(action_space, k, config.init_std, hint, beam.actions.last(), rng);
             branches_evaluated = branches_evaluated.saturating_add(children.len());
 
             for (chunk_idx, act_chunk) in children.chunks(batch_size).enumerate() {
@@ -210,56 +214,40 @@ async fn plan_beam_chunked_async(
 
                 step_actions.clear();
                 step_actions.extend(act_chunk.iter().cloned());
-                let pad = step_actions[0].clone();
-                while step_actions.len() < batch_size {
-                    step_actions.push(pad.clone());
-                }
-
-                let mut specs = Vec::with_capacity(repeat);
-                let mut tensors = Vec::with_capacity(repeat * 2);
-                for r in 0..repeat {
-                    let rollout_step = h * repeat + r;
-                    let step = engine.step_batch_latents(&step_actions).map_err(err)?;
-                    imagined_steps = imagined_steps.saturating_add(chunk_len);
-                    specs.push(prepare_step_score_tensors(&step, chunk_len, rollout_step, &mut tensors)?);
-                }
-
-                let mut acc = AsyncTrajectoryAccumulator::from_initial(
+                let acc = eval_beam_repeat_async(
+                    engine,
+                    &mut step_actions,
+                    chunk_len,
+                    h,
                     vec![beam.ret; chunk_len],
                     vec![beam.surv; chunk_len],
-                    config.discount,
-                    config.terminal_penalty,
-                    config.survival_weighting,
-                )?;
-                download_and_accumulate_steps(&mut acc, &specs, tensors, gpu).await?;
+                    config,
+                    gpu,
+                    &mut imagined_steps,
+                )
+                .await?;
+                let (rets, survs) = (acc.returns_f64(), acc.survivals_f64());
 
-                let rets = acc.returns_f64();
-                let survs = acc.survivals_f64();
-                for slot in 0..chunk_len {
+                for (slot, act) in act_chunk.iter().enumerate() {
                     let order_idx = cand_order_idx;
                     cand_order_idx += 1;
                     let ret = rets[slot];
-                    let enters = top_beams.len() < config.beam_width
-                        || top_beams.last().is_some_and(|(w_idx, w_beam)| {
-                            cmp_desc_f64(ret, w_beam.ret).then_with(|| order_idx.cmp(w_idx)) == Ordering::Less
-                        });
-                    if enters {
+                    let better = |(b_idx, b_beam): &(usize, ChunkedBeam)| {
+                        cmp_desc_f64(ret, b_beam.ret).then_with(|| order_idx.cmp(b_idx)) == Ordering::Less
+                    };
+                    if top_beams.len() < config.beam_width || top_beams.last().is_some_and(better) {
                         let state = if need_child_states {
                             engine.state().branch_state(slot).map_err(err)?
                         } else {
                             beam.state.clone()
                         };
                         let mut seq = beam.actions.clone();
-                        seq.push(act_chunk[slot].clone());
-                        let cand = ChunkedBeam { state, actions: seq, ret, surv: survs[slot] };
-                        let pos = top_beams
-                            .iter()
-                            .position(|(b_idx, b_beam)| {
-                                cmp_desc_f64(ret, b_beam.ret).then_with(|| order_idx.cmp(b_idx))
-                                    == Ordering::Less
-                            })
-                            .unwrap_or(top_beams.len());
-                        top_beams.insert(pos, (order_idx, cand));
+                        seq.push(act.clone());
+                        let pos = top_beams.iter().position(better).unwrap_or(top_beams.len());
+                        top_beams.insert(
+                            pos,
+                            (order_idx, ChunkedBeam { state, actions: seq, ret, surv: survs[slot] }),
+                        );
                         if top_beams.len() > config.beam_width {
                             top_beams.pop();
                         }
@@ -302,10 +290,11 @@ fn expand_actions(
                 } else {
                     &center
                 };
-                let vals = (0..anchor.len())
-                    .map(|d| (anchor[d] + init_std * rng.normal()).clamp(low[d], high[d]))
-                    .collect();
-                out.push(Action::Continuous(vals));
+                out.push(Action::Continuous(
+                    (0..anchor.len())
+                        .map(|d| (anchor[d] + init_std * rng.normal()).clamp(low[d], high[d]))
+                        .collect(),
+                ));
             }
             out
         }
