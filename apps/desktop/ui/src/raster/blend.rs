@@ -115,11 +115,7 @@ pub(crate) fn fill_span(span: &mut [u32], src: &Src) {
 
 /// Fills rectangle `r` in `t` with `src`.
 pub(crate) fn fill_rect(t: &mut Target, src: &Src, r: IRect) {
-    if src.inv == 0 {
-        for y in r.y0..r.y1 {
-            t.row(y, r.x0, r.x1).fill(src.packed);
-        }
-    } else if !src.is_noop() {
+    if !src.is_noop() {
         for y in r.y0..r.y1 {
             fill_span(t.row(y, r.x0, r.x1), src);
         }
@@ -312,16 +308,19 @@ mod tests {
 
     #[test]
     fn simd_spans_match_scalar_bit_for_bit() {
-        let mut srcs = vec![
-            Src::NOOP,
-            Src::new([0., 0., 0., 0.]),
-            Src::new([1., 1., 1., 1.]),
-            Src::new([0.2, 0.4, 0.6, 1.]),
-            Src::new([1., 0.5, 0.25, 0.5]),
-            Src::new([0., 1., 0.75, 1. / 65536.]),
-            Src::new([1., 1., 1., 65535. / 65536.]),
-            Src::new([0.99, 0.01, 0.5, 0.37]),
-        ];
+        let mut srcs: Vec<Src> = [
+            [0., 0., 0., 0.],
+            [1., 1., 1., 1.],
+            [0.2, 0.4, 0.6, 1.],
+            [1., 0.5, 0.25, 0.5],
+            [0., 1., 0.75, 1. / 65536.],
+            [1., 1., 1., 65535. / 65536.],
+            [0.99, 0.01, 0.5, 0.37],
+        ]
+        .into_iter()
+        .map(Src::new)
+        .chain([Src::NOOP])
+        .collect();
         for inv in [1u32, 2, 0x7fff, 0x8000, 0x8001, 0xffff] {
             for lo in [0x0000u16, 0x7fff, 0x8000, 0xffff] {
                 let (r, g, b) = (
@@ -334,24 +333,15 @@ mod tests {
                 }
             }
         }
-        let pat = [
-            0x0000_0000u32,
-            0x00ff_ffff,
-            0xff12_3456,
-            0xab80_7f01,
-            0x00fe_017f,
-            0x7f00_ff80,
-            0x0001_0203,
-            0xdead_beef,
-        ];
+        let pat =
+            [0u32, 0x00ff_ffff, 0xff12_3456, 0xab80_7f01, 0x00fe_017f, 0x7f00_ff80, 0x0001_0203, 0xdead_beef];
         for src in srcs {
             for len in 0..=19 {
                 let init: Vec<u32> = (0..len)
                     .map(|i| pat[(i + len) % pat.len()].wrapping_add(i as u32 * 0x0003_070b))
                     .collect();
-                let mut got = init.clone();
+                let (mut got, mut want) = (init.clone(), init);
                 fill_span(&mut got, &src);
-                let mut want = init;
                 if !src.is_noop() {
                     want.iter_mut().for_each(|p| *p = src.over(*p));
                 }

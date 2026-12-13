@@ -186,6 +186,17 @@ impl State {
         Ok(candidates[index])
     }
 
+    fn push_loaded(
+        &mut self,
+        font: Arc<cosmic_text::Font>,
+        features: CosmicFontFeatures,
+        ps: &str,
+    ) -> FontId {
+        let id = FontId(self.loaded_fonts.len());
+        self.loaded_fonts.push(LoadedFont { font, features, is_known_emoji_font: is_known_emoji_font(ps) });
+        id
+    }
+
     fn load_family(&mut self, name: &str, features: &FontFeatures) -> Result<SmallVec<[FontId; 4]>> {
         let name = font_name_with_fallbacks(name, "IBM Plex Sans");
         let faces: SmallVec<[(fontdb::ID, String, bool); 4]> = self
@@ -209,13 +220,8 @@ impl State {
                 self.font_system.db_mut().remove_face(font.id());
                 continue;
             }
-            let id = FontId(self.loaded_fonts.len());
-            ids.push(id);
-            self.loaded_fonts.push(LoadedFont {
-                font,
-                features: cosmic_features(features)?,
-                is_known_emoji_font: is_known_emoji_font(&postscript_name),
-            });
+            let feats = cosmic_features(features)?;
+            ids.push(self.push_loaded(font, feats, &postscript_name));
         }
         Ok(ids)
     }
@@ -226,13 +232,7 @@ impl State {
         }
         let font = self.font_system.get_font(id).expect("cosmic-text shaped with a face it cannot load");
         let ps = self.font_system.db().face(id).map(|f| f.post_script_name.clone()).unwrap_or_default();
-        let font_id = FontId(self.loaded_fonts.len());
-        self.loaded_fonts.push(LoadedFont {
-            font,
-            features: CosmicFontFeatures::new(),
-            is_known_emoji_font: is_known_emoji_font(&ps),
-        });
-        font_id
+        self.push_loaded(font, CosmicFontFeatures::new(), &ps)
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
@@ -488,36 +488,38 @@ fn find_best_match(candidates: &[FaceProperties], query: &FaceProperties) -> Opt
     if candidates.is_empty() {
         return None;
     }
-    let mut matching: Vec<usize> = (0..candidates.len()).collect();
-
-    let stretches = matching.iter().map(|&i| candidates[i].stretch);
-    let stretch = if stretches.clone().any(|v| v == query.stretch) {
+    let stretch = if candidates.iter().any(|c| c.stretch == query.stretch) {
         query.stretch
     } else {
-        let below = stretches.clone().filter(|&v| v < query.stretch).max_by(f32::total_cmp);
-        let above = stretches.filter(|&v| v > query.stretch).min_by(f32::total_cmp);
+        let below =
+            candidates.iter().map(|c| c.stretch).filter(|&v| v < query.stretch).max_by(f32::total_cmp);
+        let above =
+            candidates.iter().map(|c| c.stretch).filter(|&v| v > query.stretch).min_by(f32::total_cmp);
         (if query.stretch <= 100. { below.or(above) } else { above.or(below) }).unwrap_or(query.stretch)
     };
-    matching.retain(|&i| candidates[i].stretch == stretch);
-
     let order = match query.style {
         FontStyle::Italic => [FontStyle::Italic, FontStyle::Oblique, FontStyle::Normal],
         FontStyle::Oblique => [FontStyle::Oblique, FontStyle::Italic, FontStyle::Normal],
         FontStyle::Normal => [FontStyle::Normal, FontStyle::Oblique, FontStyle::Italic],
     };
-    let style = order.into_iter().find(|s| matching.iter().any(|&i| candidates[i].style == *s))?;
-    matching.retain(|&i| candidates[i].style == style);
-
+    let style =
+        order.into_iter().find(|&s| candidates.iter().any(|c| c.stretch == stretch && c.style == s))?;
+    let matching = || {
+        candidates
+            .iter()
+            .enumerate()
+            .filter(move |(_, c)| c.stretch == stretch && c.style == style)
+            .map(|(i, c)| (i, c.weight.0))
+    };
     let want = query.weight.0;
-    let w = |i: usize| candidates[i].weight.0;
-    if let Some(&exact) = matching.iter().find(|&&i| w(i) == want) {
+    if let Some((exact, _)) = matching().find(|&(_, w)| w == want) {
         return Some(exact);
     }
     let min_by = |p: &dyn Fn(f32) -> bool| {
-        matching.iter().copied().filter(|&i| p(w(i))).min_by(|&a, &b| w(a).total_cmp(&w(b)))
+        matching().filter(|&(_, w)| p(w)).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
     };
     let max_by = |p: &dyn Fn(f32) -> bool| {
-        matching.iter().copied().filter(|&i| p(w(i))).max_by(|&a, &b| w(a).total_cmp(&w(b)))
+        matching().filter(|&(_, w)| p(w)).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
     };
     if (400. ..=500.).contains(&want) {
         min_by(&|x| x > want && x <= 500.).or_else(|| max_by(&|x| x < want)).or_else(|| min_by(&|x| x > 500.))
@@ -538,30 +540,25 @@ mod tests {
 
     #[test]
     fn css_matching_gamma_and_bgra_conversion() {
-        let geist = [
-            face(400., FontStyle::Normal, 100.),
-            face(500., FontStyle::Normal, 100.),
-            face(600., FontStyle::Normal, 100.),
-        ];
-        let pick = |list: &[FaceProperties], w| {
-            find_best_match(list, &face(w, FontStyle::Normal, 100.)).map(|i| list[i].weight.0)
-        };
+        let normal = |w| face(w, FontStyle::Normal, 100.);
+        let geist = [normal(400.), normal(500.), normal(600.)];
+        let pick = |list: &[FaceProperties], w| find_best_match(list, &normal(w)).map(|i| list[i].weight.0);
         for (w, want) in
             [(400., 400.), (500., 500.), (600., 600.), (450., 500.), (700., 600.), (300., 400.), (550., 600.)]
         {
             assert_eq!(pick(&geist, w), Some(want));
         }
-        let sparse = [face(300., FontStyle::Normal, 100.), face(700., FontStyle::Normal, 100.)];
+        let sparse = [normal(300.), normal(700.)];
         assert_eq!((pick(&sparse, 400.), pick(&sparse, 500.)), (Some(300.), Some(300.)));
 
-        let styles = [face(400., FontStyle::Normal, 100.), face(400., FontStyle::Oblique, 100.)];
+        let styles = [normal(400.), face(400., FontStyle::Oblique, 100.)];
         assert_eq!(find_best_match(&styles, &face(400., FontStyle::Italic, 100.)), Some(1));
-        assert_eq!(find_best_match(&styles, &face(400., FontStyle::Normal, 100.)), Some(0));
+        assert_eq!(find_best_match(&styles, &normal(400.)), Some(0));
         assert_eq!(find_best_match(&styles[..1], &face(700., FontStyle::Italic, 100.)), Some(0));
-        assert_eq!(find_best_match(&[], &face(400., FontStyle::Normal, 100.)), None);
+        assert_eq!(find_best_match(&[], &normal(400.)), None);
 
         let (cond, exp) = (face(400., FontStyle::Normal, 75.), face(400., FontStyle::Normal, 125.));
-        assert_eq!(find_best_match(&[exp, cond], &face(400., FontStyle::Normal, 100.)), Some(1));
+        assert_eq!(find_best_match(&[exp, cond], &normal(400.)), Some(1));
         assert_eq!(find_best_match(&[cond, exp], &face(400., FontStyle::Normal, 150.)), Some(1));
 
         let blend = portable_glyph_blend();

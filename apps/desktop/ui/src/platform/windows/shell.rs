@@ -2,7 +2,7 @@
 //! Win32 shell & data exchange: `open_target`, `reveal_in_explorer`, common file dialogs
 //! (`IFileOpenDialog`/`IFileSaveDialog`), clipboard (`CF_UNICODETEXT` + metadata), and OLE file drops.
 
-use super::util::logical_point;
+use super::util::{logical_point, nul_wide_to_string};
 use super::window::WindowInner;
 use crate::{
     ClipboardEntry, ClipboardItem, ExternalPaths, FileDropEvent, PathPromptOptions, Pixels, PlatformInput,
@@ -39,14 +39,11 @@ fn is_verbatim_prefix(path: &Path) -> bool {
 
 fn is_dos_device_name(seg: &[u16]) -> bool {
     let stem = seg.split(|&u| u == b'.' as u16).next().unwrap_or(seg);
-    if !matches!(stem.len(), 3 | 4) {
+    if !matches!(stem.len(), 3 | 4) || stem.iter().any(|&u| u > 0x7F) {
         return false;
     }
     let mut buf = [0u8; 4];
     for (dst, &u) in buf.iter_mut().zip(stem) {
-        if u > 0x7F {
-            return false;
-        }
         *dst = (u as u8).to_ascii_uppercase();
     }
     match &buf[..stem.len()] {
@@ -71,14 +68,9 @@ fn normalize_shell_path(path: &Path) -> PathBuf {
     let Some(after) = wide.strip_prefix(&VERBATIM_PREFIX) else {
         return path.to_path_buf();
     };
-    let eq_ci = |u: u16, upper: u8| u == upper as u16 || u == upper.to_ascii_lowercase() as u16;
-    if after.len() > 4
-        && eq_ci(after[0], b'U')
-        && eq_ci(after[1], b'N')
-        && eq_ci(after[2], b'C')
-        && after[3] == b'\\' as u16
-        && !has_dos_unsafe_component(&after[4..])
-    {
+    let unc = after.len() > 4
+        && after[..4].iter().zip(b"UNC\\").all(|(&u, &b)| u <= 0x7F && (u as u8).eq_ignore_ascii_case(&b));
+    if unc && !has_dos_unsafe_component(&after[4..]) {
         let mut out = Vec::with_capacity(after.len() - 2);
         out.extend_from_slice(&[b'\\' as u16, b'\\' as u16]);
         out.extend_from_slice(&after[4..]);
@@ -110,15 +102,9 @@ fn validate_and_slash(target: &Path) -> Result<(PathBuf, bool)> {
         return Err(anyhow!("cannot reveal unsupported verbatim path {}", target.display()));
     }
     let slashed = to_backslashes(&normalized);
-    let (mut has_prefix, mut has_root) = (false, false);
-    for comp in slashed.components() {
-        match comp {
-            Component::Prefix(_) => has_prefix = true,
-            Component::RootDir => has_root = true,
-            _ => break,
-        }
-    }
-    if has_prefix && !has_root {
+    let mut comps = slashed.components().peekable();
+    let has_prefix = comps.next_if(|c| matches!(c, Component::Prefix(_))).is_some();
+    if has_prefix && !matches!(comps.peek(), Some(Component::RootDir)) {
         return Err(anyhow!("cannot reveal drive-relative path {}", target.display()));
     }
     Ok((slashed, has_prefix))
@@ -128,14 +114,12 @@ fn collapse_dots(path: &Path) -> PathBuf {
     let (mut out, mut depth) = (PathBuf::new(), 0usize);
     for comp in path.components() {
         match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir | Component::ParentDir if depth == 0 => {}
-            Component::ParentDir => {
+            Component::Prefix(_) | Component::RootDir => out.push(comp.as_os_str()),
+            Component::ParentDir if depth > 0 => {
                 out.pop();
                 depth -= 1;
             }
-            Component::CurDir => {}
+            Component::CurDir | Component::ParentDir => {}
             Component::Normal(part) => {
                 out.push(part);
                 depth += 1;
@@ -200,6 +184,14 @@ fn open_folder(dir: &Path) -> Result<()> {
     shell_execute(w!("explore"), dir.as_os_str())
 }
 
+struct CoMem(*mut std::ffi::c_void);
+impl Drop for CoMem {
+    fn drop(&mut self) {
+        // SAFETY: COM-allocated pointer owned by this guard.
+        unsafe { CoTaskMemFree(Some(self.0)) };
+    }
+}
+
 pub(crate) fn reveal_in_explorer(target: &Path) -> Result<()> {
     let (dir, target) = match prepare_reveal(target)? {
         RevealPlan::OpenDirectly(path) => return open_folder(&path),
@@ -208,10 +200,10 @@ pub(crate) fn reveal_in_explorer(target: &Path) -> Result<()> {
     if !dir.is_dir() {
         return Err(anyhow!("parent is not a directory: {}", dir.display()));
     }
-    // SAFETY: COM calls on the shell desktop folder; every allocated PIDL is freed below.
+    // SAFETY: COM calls on the shell desktop folder; PIDLs are owned by `CoMem` guards.
     unsafe {
         let desktop = SHGetDesktopFolder()?;
-        let parse = |path: &Path| -> Result<*mut ITEMIDLIST> {
+        let parse = |path: &Path| -> Result<(*mut ITEMIDLIST, CoMem)> {
             let mut item = std::ptr::null_mut();
             desktop.ParseDisplayName(
                 HWND::default(),
@@ -221,21 +213,14 @@ pub(crate) fn reveal_in_explorer(target: &Path) -> Result<()> {
                 &mut item,
                 std::ptr::null_mut(),
             )?;
-            Ok(item)
+            Ok((item, CoMem(item as _)))
         };
-        let dir_item = parse(&dir)?;
-        let file_item = match parse(&target) {
-            Ok(item) => item,
-            Err(_) => {
-                CoTaskMemFree(Some(dir_item as _));
-                return open_folder(&dir);
-            }
+        let (dir_item, _dir_guard) = parse(&dir)?;
+        let Ok((file_item, _file_guard)) = parse(&target) else {
+            return open_folder(&dir);
         };
         let highlight = [ILFindLastID(file_item as *const ITEMIDLIST) as *const ITEMIDLIST];
-        let result = SHOpenFolderAndSelectItems(dir_item, Some(&highlight), 0);
-        CoTaskMemFree(Some(dir_item as _));
-        CoTaskMemFree(Some(file_item as _));
-        match result {
+        match SHOpenFolderAndSelectItems(dir_item, Some(&highlight), 0) {
             Ok(()) => Ok(()),
             Err(e)
                 if e.code().0 == ERROR_FILE_NOT_FOUND.to_hresult().0
@@ -249,12 +234,11 @@ pub(crate) fn reveal_in_explorer(target: &Path) -> Result<()> {
 }
 
 unsafe fn shell_item_path(item: &IShellItem) -> Result<PathBuf> {
-    // SAFETY: caller owns a valid IShellItem; PWSTR returned by GetDisplayName is freed via CoTaskMemFree.
+    // SAFETY: caller owns a valid IShellItem; PWSTR returned by GetDisplayName is freed by `_guard`.
     unsafe {
         let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
-        let path = name.to_string();
-        CoTaskMemFree(Some(name.0 as _));
-        Ok(PathBuf::from(path?))
+        let _guard = CoMem(name.0 as _);
+        Ok(PathBuf::from(name.to_string()?))
     }
 }
 
@@ -284,11 +268,7 @@ pub(crate) fn file_open_dialog(
         if count == 0 {
             return Ok(None);
         }
-        let mut paths = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            paths.push(shell_item_path(&results.GetItemAt(i)?)?);
-        }
-        Ok(Some(paths))
+        Ok(Some((0..count).map(|i| shell_item_path(&results.GetItemAt(i)?)).collect::<Result<Vec<_>>>()?))
     }
 }
 
@@ -322,16 +302,15 @@ pub(crate) fn file_save_dialog(
 
 // --- Clipboard (CF_UNICODETEXT + GPUI private metadata format) ---
 
-fn hash_format() -> u32 {
-    static F: OnceLock<u32> = OnceLock::new();
-    // SAFETY: registering a constant wide format name.
-    *F.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("GPUI internal text hash")) })
-}
-
-fn metadata_format() -> u32 {
-    static F: OnceLock<u32> = OnceLock::new();
-    // SAFETY: registering a constant wide format name.
-    *F.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("GPUI internal metadata")) })
+fn custom_formats() -> (u32, u32) {
+    static F: OnceLock<(u32, u32)> = OnceLock::new();
+    // SAFETY: registering constant wide format names.
+    *F.get_or_init(|| unsafe {
+        (
+            RegisterClipboardFormatW(w!("GPUI internal text hash")),
+            RegisterClipboardFormatW(w!("GPUI internal metadata")),
+        )
+    })
 }
 
 fn text_hash(text: &str) -> u64 {
@@ -360,8 +339,9 @@ pub(crate) fn write_to_clipboard(owner: HWND, item: ClipboardItem) {
         let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
         set_clipboard_data(&wide(&string.text), CF_UNICODETEXT.0 as u32)?;
         if let Some(metadata) = &string.metadata {
-            set_clipboard_data(&text_hash(&string.text).to_ne_bytes(), hash_format())?;
-            set_clipboard_data(&wide(metadata), metadata_format())?;
+            let (hash_fmt, meta_fmt) = custom_formats();
+            set_clipboard_data(&text_hash(&string.text).to_ne_bytes(), hash_fmt)?;
+            set_clipboard_data(&wide(metadata), meta_fmt)?;
         }
         Ok(())
     });
@@ -370,9 +350,10 @@ pub(crate) fn write_to_clipboard(owner: HWND, item: ClipboardItem) {
 pub(crate) fn read_from_clipboard(owner: HWND) -> Option<ClipboardItem> {
     with_clipboard(owner, || {
         let text = read_clipboard_wide(CF_UNICODETEXT.0 as u32)?;
-        let metadata = read_clipboard_bytes(hash_format())
+        let (hash_fmt, meta_fmt) = custom_formats();
+        let metadata = read_clipboard_bytes(hash_fmt)
             .filter(|h| h.len() >= 8 && h[..8] == text_hash(&text).to_ne_bytes())
-            .and_then(|_| read_clipboard_wide(metadata_format()));
+            .and_then(|_| read_clipboard_wide(meta_fmt));
         Some(match metadata {
             Some(metadata) => ClipboardItem::new_string_with_metadata(text, metadata),
             None => ClipboardItem::new_string(text),
@@ -424,8 +405,7 @@ fn read_clipboard_bytes(format: u32) -> Option<Vec<u8>> {
 fn read_clipboard_wide(format: u32) -> Option<String> {
     let bytes = read_clipboard_bytes(format)?;
     let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_ne_bytes(*c)).collect();
-    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-    Some(String::from_utf16_lossy(&units[..end]))
+    Some(nul_wide_to_string(&units))
 }
 
 // --- OLE file drag and drop (CF_HDROP + IDropTargetHelper) ---
@@ -454,6 +434,10 @@ fn hdrop_format() -> FORMATETC {
 #[implement(IDropTarget)]
 struct DropTarget(Weak<WindowInner>);
 
+fn to_point(pt: &POINTL) -> POINT {
+    POINT { x: pt.x, y: pt.y }
+}
+
 impl DropTarget {
     fn send(&self, input: PlatformInput) {
         if let Some(w) = self.0.upgrade() {
@@ -462,7 +446,7 @@ impl DropTarget {
     }
     fn position(&self, pt: &POINTL) -> Point<Pixels> {
         let Some(w) = self.0.upgrade() else { return Point::default() };
-        let mut p = POINT { x: pt.x, y: pt.y };
+        let mut p = to_point(pt);
         // SAFETY: valid in/out pointer.
         let _ = unsafe { ScreenToClient(w.hwnd, &mut p) };
         logical_point(p.x as f32, p.y as f32, w.state.borrow().scale_factor)
@@ -524,7 +508,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
         }
         if let (Some(helper), Some(w)) = (self.helper(), self.0.upgrade()) {
             // SAFETY: draws the shell drag image over our live window.
-            let _ = unsafe { helper.DragEnter(w.hwnd, data, &POINT { x: pt.x, y: pt.y }, accepted) };
+            let _ = unsafe { helper.DragEnter(w.hwnd, data, &to_point(pt), accepted) };
         }
         Ok(())
     }
@@ -538,7 +522,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
         set_effect(effect, DROPEFFECT_COPY);
         if let Some(helper) = self.helper() {
             // SAFETY: updates the shell drag image position.
-            let _ = unsafe { helper.DragOver(&POINT { x: pt.x, y: pt.y }, DROPEFFECT_COPY) };
+            let _ = unsafe { helper.DragOver(&to_point(pt), DROPEFFECT_COPY) };
         }
         self.send(PlatformInput::FileDrop(FileDropEvent::Pending { position: self.position(pt) }));
         Ok(())
@@ -564,7 +548,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
         set_effect(effect, DROPEFFECT_COPY);
         if let Some(helper) = self.helper() {
             // SAFETY: completes the shell drag image drop.
-            let _ = unsafe { helper.Drop(data, &POINT { x: pt.x, y: pt.y }, DROPEFFECT_COPY) };
+            let _ = unsafe { helper.Drop(data, &to_point(pt), DROPEFFECT_COPY) };
         }
         self.send(PlatformInput::FileDrop(FileDropEvent::Submit { position: self.position(pt) }));
         Ok(())

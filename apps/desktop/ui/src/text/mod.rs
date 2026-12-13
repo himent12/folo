@@ -13,14 +13,12 @@ pub(crate) mod fx_hash {
 
     /// The Fx hasher: rotate, xor, multiply per word.
     #[derive(Default, Clone, Copy)]
-    pub(crate) struct FxHasher {
-        hash: u64,
-    }
+    pub(crate) struct FxHasher(u64);
 
     impl FxHasher {
         #[inline]
         fn add(&mut self, word: u64) {
-            self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(SEED);
+            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(SEED);
         }
     }
 
@@ -57,7 +55,7 @@ pub(crate) mod fx_hash {
         }
         #[inline]
         fn finish(&self) -> u64 {
-            self.hash
+            self.0
         }
     }
 

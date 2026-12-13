@@ -1,10 +1,9 @@
-//! Integer pixel geometry (`IRect`, GPU top-left edge/clip spans), fast non-cryptographic hashing
-//! (`mix`, `FastHasher`), and scene primitive resolution (`Item`, `resolve`).
+//! Integer pixel geometry (`IRect`, GPU top-left edge/clip spans), fast non-cryptographic mixing
+//! (`mix`, `finish`), and scene primitive resolution (`Item`, `resolve`).
 
 use super::quad::opaque_core;
 use super::tiles::TILE;
 use crate::{Background, BackgroundTag, Bounds, Corners, Hsla, Primitive, ScaledPixels};
-use std::hash::{BuildHasherDefault, Hasher};
 
 // ── Fast hash ───────────────────────────────────────────────────────────────────────────────────────
 
@@ -32,43 +31,6 @@ pub(crate) fn finish(mut h: u64) -> u64 {
     h ^= h >> 33;
     h
 }
-
-/// A `Hasher` built on `mix`, for the renderer's hash maps.
-#[derive(Default, Clone, Copy)]
-pub struct FastHasher(u64);
-
-impl Hasher for FastHasher {
-    fn finish(&self) -> u64 {
-        finish(self.0)
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        let (chunks, rest) = bytes.as_chunks::<8>();
-        for c in chunks {
-            self.0 = mix(self.0, u64::from_le_bytes(*c));
-        }
-        if !rest.is_empty() {
-            let mut w = [0u8; 8];
-            w[..rest.len()].copy_from_slice(rest);
-            self.0 = mix(self.0, u64::from_le_bytes(w) ^ (rest.len() as u64) << 56);
-        }
-    }
-
-    fn write_u8(&mut self, i: u8) {
-        self.0 = mix(self.0, i as u64);
-    }
-    fn write_u32(&mut self, i: u32) {
-        self.0 = mix(self.0, i as u64);
-    }
-    fn write_u64(&mut self, i: u64) {
-        self.0 = mix(self.0, i);
-    }
-    fn write_usize(&mut self, i: usize) {
-        self.0 = mix(self.0, i as u64);
-    }
-}
-
-pub type FastBuild = BuildHasherDefault<FastHasher>;
 
 // ── Pixel geometry & coverage spans ─────────────────────────────────────────────────────────────────
 
@@ -158,11 +120,6 @@ pub(crate) struct Item {
     pub opaque: IRect,
     pub sig: u64,
     pub tiles: [u16; 4],
-}
-
-#[inline]
-fn is_pos(v: f32) -> bool {
-    v > 0.
 }
 
 #[inline]
@@ -257,6 +214,7 @@ pub(crate) fn resolve(prims: &[Primitive], frame: IRect, out: &mut [Item]) {
             r
         }};
     }
+    let is_pos = |v: f32| v > 0.;
     for (p, out) in prims.iter().zip(out.iter_mut()) {
         *out = Item::default();
         let (rect, opaque, sig) = match p {

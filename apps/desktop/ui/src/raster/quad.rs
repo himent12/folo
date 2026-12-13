@@ -210,27 +210,25 @@ impl QuadShader {
             let upto_l = upto_bl + r_bl * q * cdv_bl;
             let upto_tl = upto_l + (size[1] - r_bl - r_tl) * dv_l;
             max_t = upto_tl + r_tl * q * cdv_tl;
-            if near {
-                let corner_t = cctp[1].atan2(cctp[0]) * r;
-                (dash_velocity, t) = match (c2p[0] >= 0., c2p[1] < 0.) {
-                    (true, true) => (cdv_tr, upto_r - corner_t * cdv_tr),
-                    (true, false) => (cdv_br, upto_br + corner_t * cdv_br),
-                    (false, false) => (cdv_bl, upto_l - corner_t * cdv_bl),
-                    (false, true) => (cdv_tl, upto_tl + corner_t * cdv_tl),
-                };
+            (dash_velocity, t) = if near {
+                let ct = cctp[1].atan2(cctp[0]) * r;
+                match (c2p[0] >= 0., c2p[1] < 0.) {
+                    (true, true) => (cdv_tr, upto_r - ct * cdv_tr),
+                    (true, false) => (cdv_br, upto_br + ct * cdv_br),
+                    (false, false) => (cdv_bl, upto_l - ct * cdv_bl),
+                    (false, true) => (cdv_tl, upto_tl + ct * cdv_tl),
+                }
             } else if cctp[0] < cctp[1] {
-                (dash_velocity, t) = if c2p[1] < 0. {
+                if c2p[1] < 0. {
                     (dv_t, (the_point[0] - r_tl) * dv_t)
                 } else {
                     (dv_b, upto_bl - (the_point[0] - r_bl) * dv_b)
-                };
+                }
+            } else if c2p[0] < 0. {
+                (dv_l, upto_tl - (the_point[1] - r_tl) * dv_l)
             } else {
-                (dash_velocity, t) = if c2p[0] < 0. {
-                    (dv_l, upto_tl - (the_point[1] - r_tl) * dv_l)
-                } else {
-                    (dv_r, upto_r + (the_point[1] - r_tr) * dv_r)
-                };
-            }
+                (dv_r, upto_r + (the_point[1] - r_tr) * dv_r)
+            };
         }
         let dash_length = dash_length_per_width / dash_period_per_width;
         if max_t >= 1.0 {
@@ -279,6 +277,16 @@ fn band_inset(r: f32, w: f32) -> f32 {
 }
 
 #[inline]
+fn quad_insets(r: [f32; 4], w: [f32; 4]) -> [f32; 4] {
+    [
+        band_inset(r[0].max(r[3]), w[3]),
+        band_inset(r[1].max(r[2]), w[1]),
+        band_inset(r[0].max(r[1]), w[0]),
+        band_inset(r[3].max(r[2]), w[2]),
+    ]
+}
+
+#[inline]
 pub(crate) fn is_plain_quad(q: &Quad) -> bool {
     let (r, w) = (&q.corner_radii, &q.border_widths);
     [r.top_left, r.top_right, r.bottom_right, r.bottom_left, w.top, w.right, w.bottom, w.left]
@@ -293,63 +301,40 @@ fn ctp(i: i32, origin: f32, size: f32) -> (f32, bool) {
     (c2p.abs() - half, c2p < 0.)
 }
 
+fn snap_edge(mut v: i32, lo: i32, hi: i32, left: impl Fn(i32) -> bool) -> i32 {
+    v = v.clamp(lo, hi);
+    while v > lo && !left(v - 1) {
+        v -= 1;
+    }
+    while v < hi && left(v) {
+        v += 1;
+    }
+    v
+}
+
 fn free_range(origin: f32, size: f32, t_low: f32, t_high: f32) -> (i32, i32, i32) {
     let (lo, hi) = raster_span(origin, origin + size);
     let free = |i: i32| {
         let (c, low) = ctp(i, origin, size);
         c < -(if low { t_low } else { t_high })
     };
-    let low_half = |i: i32| ctp(i, origin, size).1;
-    let mut split = ((origin + size / 2. - 0.5).ceil() as i32).clamp(lo, hi);
-    while split > lo && !low_half(split - 1) {
-        split -= 1;
-    }
-    while split < hi && low_half(split) {
-        split += 1;
-    }
-    let mut f0 = ((origin + t_low - 0.5).floor() as i32).saturating_add(1).clamp(lo, split);
-    while f0 > lo && free(f0 - 1) {
-        f0 -= 1;
-    }
-    while f0 < split && !free(f0) {
-        f0 += 1;
-    }
-    let mut f1 = ((origin + size - t_high - 0.5).ceil() as i32).clamp(split, hi);
-    while f1 < hi && free(f1) {
-        f1 += 1;
-    }
-    while f1 > split && !free(f1 - 1) {
-        f1 -= 1;
-    }
+    let split = snap_edge((origin + size / 2. - 0.5).ceil() as i32, lo, hi, |i| ctp(i, origin, size).1);
+    let f0 = snap_edge(((origin + t_low - 0.5).floor() as i32).saturating_add(1), lo, split, |i| !free(i));
+    let f1 = snap_edge((origin + size - t_high - 0.5).ceil() as i32, split, hi, free);
     if f0 == split && f1 == split { (split, split, split) } else { (f0, f1, split) }
 }
 
 impl QuadPrep {
     pub fn new(sh: QuadShader, grad: Option<GradientSpan>) -> Self {
-        let [r_tl, r_tr, r_br, r_bl] = sh.radii;
         let [w_t, w_r, w_b, w_l] = sh.widths;
-        let (fx0, fx1, split_x) = free_range(
-            sh.origin[0],
-            sh.size[0],
-            band_inset(r_tl.max(r_bl), w_l),
-            band_inset(r_tr.max(r_br), w_r),
-        );
-        let (fy0, fy1, split_y) = free_range(
-            sh.origin[1],
-            sh.size[1],
-            band_inset(r_tl.max(r_tr), w_t),
-            band_inset(r_bl.max(r_br), w_b),
-        );
-        let mode = if sh.dashed || !(sh.paint.is_solid() || sh.paint.is_gradient()) {
-            QuadMode::PerPixel
-        } else if let Some(g) = grad {
-            if sh.unrounded() && sh.unbordered() {
-                QuadMode::GradientFill(g)
-            } else {
-                QuadMode::GradientBands(g)
-            }
-        } else {
-            QuadMode::Bands
+        let [in_l, in_r, in_t, in_b] = quad_insets(sh.radii, sh.widths);
+        let (fx0, fx1, split_x) = free_range(sh.origin[0], sh.size[0], in_l, in_r);
+        let (fy0, fy1, split_y) = free_range(sh.origin[1], sh.size[1], in_t, in_b);
+        let mode = match grad {
+            _ if sh.dashed || !(sh.paint.is_solid() || sh.paint.is_gradient()) => QuadMode::PerPixel,
+            Some(g) if sh.unrounded() && sh.unbordered() => QuadMode::GradientFill(g),
+            Some(g) => QuadMode::GradientBands(g),
+            None => QuadMode::Bands,
         };
         let bg = Src::new(sh.paint.solid);
         let reduced = |w: f32| if w == 0. { -AA } else { w };
@@ -535,12 +520,17 @@ pub(crate) fn opaque_core(q: &Quad, rect: IRect) -> IRect {
         return IRect::EMPTY;
     }
     let (r, w, o, s) = (&q.corner_radii, &q.border_widths, q.bounds.origin, q.bounds.size);
-    let x0 = (o.x.0 + band_inset(r.top_left.0.max(r.bottom_left.0), w.left.0) + 1.).ceil();
-    let x1 = (o.x.0 + s.width.0 - band_inset(r.top_right.0.max(r.bottom_right.0), w.right.0) - 1.).floor();
-    let y0 = (o.y.0 + band_inset(r.top_left.0.max(r.top_right.0), w.top.0) + 1.).ceil();
-    let y1 =
-        (o.y.0 + s.height.0 - band_inset(r.bottom_left.0.max(r.bottom_right.0), w.bottom.0) - 1.).floor();
-    IRect::new(x0 as i32, y0 as i32, x1 as i32, y1 as i32).intersect(&rect)
+    let [in_l, in_r, in_t, in_b] = quad_insets(
+        [r.top_left.0, r.top_right.0, r.bottom_right.0, r.bottom_left.0],
+        [w.top.0, w.right.0, w.bottom.0, w.left.0],
+    );
+    IRect::new(
+        (o.x.0 + in_l + 1.).ceil() as i32,
+        (o.y.0 + in_t + 1.).ceil() as i32,
+        (o.x.0 + s.width.0 - in_r - 1.).floor() as i32,
+        (o.y.0 + s.height.0 - in_b - 1.).floor() as i32,
+    )
+    .intersect(&rect)
 }
 
 #[cfg(test)]
@@ -576,10 +566,10 @@ mod tests {
 
     fn random_quad(rng: &mut Rng, gradient: bool) -> Quad {
         let r = |rng: &mut Rng| {
-            if rng.next().is_multiple_of(3) { 0. } else { rng.pick(&[1.5, 3., 4.5, 6., 9., 12., 30.]) }
+            px(if rng.next().is_multiple_of(3) { 0. } else { rng.pick(&[1.5, 3., 4.5, 6., 9., 12., 30.]) })
         };
         let bw = |rng: &mut Rng| {
-            if rng.next().is_multiple_of(2) { 0. } else { rng.pick(&[1., 1.5, 2., 3., 0.75]) }
+            px(if rng.next().is_multiple_of(2) { 0. } else { rng.pick(&[1., 1.5, 2., 3., 0.75]) })
         };
         let col = |rng: &mut Rng| -> Hsla {
             hsla(rng.f(0., 1.), rng.f(0., 1.), rng.f(0., 1.), rng.pick(&[1., 0.5, 0.9, 0.2]))
@@ -598,17 +588,12 @@ mod tests {
             background,
             border_color: col(rng),
             corner_radii: Corners {
-                top_left: px(r(rng)),
-                top_right: px(r(rng)),
-                bottom_right: px(r(rng)),
-                bottom_left: px(r(rng)),
+                top_left: r(rng),
+                top_right: r(rng),
+                bottom_right: r(rng),
+                bottom_left: r(rng),
             },
-            border_widths: Edges {
-                top: px(bw(rng)),
-                right: px(bw(rng)),
-                bottom: px(bw(rng)),
-                left: px(bw(rng)),
-            },
+            border_widths: Edges { top: bw(rng), right: bw(rng), bottom: bw(rng), left: bw(rng) },
             border_style: BorderStyle::Solid,
         }
     }

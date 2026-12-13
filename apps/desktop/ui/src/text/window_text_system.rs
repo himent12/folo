@@ -29,22 +29,12 @@ struct CacheEntry<T> {
     last_used_frame: u64,
 }
 
+#[derive(Default)]
 struct FrameCache<T> {
     entries: FxHashMap<Arc<CacheKey>, CacheEntry<T>>,
     used_this_frame: usize,
     previous_used: Vec<Arc<CacheKey>>,
     current_used: Vec<Arc<CacheKey>>,
-}
-
-impl<T> Default for FrameCache<T> {
-    fn default() -> Self {
-        Self {
-            entries: FxHashMap::default(),
-            used_this_frame: 0,
-            previous_used: Vec::new(),
-            current_used: Vec::new(),
-        }
-    }
 }
 
 impl<T> FrameCache<T> {
@@ -378,11 +368,8 @@ impl WindowTextSystem {
             lines.push(WrappedLine { layout, decoration_runs, text: line_text });
         };
 
-        let mut split = text.split('\n');
-        if let (Some(first), Some(second)) = (split.next(), split.next()) {
-            process(first.to_string().into());
-            process(second.to_string().into());
-            for line in split {
+        if text.contains('\n') {
+            for line in text.split('\n') {
                 process(line.to_string().into());
             }
         } else {
@@ -404,15 +391,11 @@ impl WindowTextSystem {
         let consume = |ix: &mut usize, rem: &mut usize, amount: usize| {
             *rem -= amount;
             if *rem == 0 {
-                if amount > 0 {
+                *ix += usize::from(amount > 0);
+                while runs.get(*ix).is_some_and(|r| r.len == 0) {
                     *ix += 1;
                 }
-                while *ix < runs.len() && runs[*ix].len == 0 {
-                    *ix += 1;
-                }
-                if let Some(r) = runs.get(*ix) {
-                    *rem = r.len;
-                }
+                *rem = runs.get(*ix).map_or(0, |r| r.len);
             }
         };
         consume(&mut run_ix, &mut remaining, 0);
@@ -427,11 +410,7 @@ impl WindowTextSystem {
                 let dec_changed = push_decoration(&mut decoration_runs, take as u32, run);
                 let font_id = match last_resolved {
                     Some((idx, id)) if idx == run_ix => id,
-                    _ => {
-                        let id = self.resolve_font(&run.font);
-                        last_resolved = Some((run_ix, id));
-                        id
-                    }
+                    _ => last_resolved.insert((run_ix, self.resolve_font(&run.font))).1,
                 };
                 push_font_run(font_runs, take, font_id, dec_changed);
                 consume(&mut run_ix, &mut remaining, take);
@@ -502,11 +481,7 @@ impl WindowTextSystem {
             }
             let font_id = match last_font {
                 Some(id) if !dec_changed => id,
-                _ => {
-                    let id = self.resolve_font(&run.font);
-                    last_font = Some(id);
-                    id
-                }
+                _ => *last_font.insert(self.resolve_font(&run.font)),
             };
             push_font_run(&mut font_runs, run.len, font_id, dec_changed);
         }

@@ -1,13 +1,13 @@
 //! `FOLO_UI_OFFSCREEN=1` window modes and `Parker` WinEvent hook: emulates maximize/restore/minimize
 //! off screen without activating or moving onto a display, and parks stray process windows off screen.
 
-use super::util::{set_pos_noactivate, window_rect};
+use super::util::{resize_frame_px, set_pos_noactivate, window_rect};
 use super::window::{OFFSCREEN_ORIGIN, WindowInner};
 use ::windows::Win32::Foundation::{HWND, RECT};
-use ::windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect};
+use ::windows::Win32::Graphics::Gdi::*;
+use ::windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use ::windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use ::windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use ::windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use ::windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Moves a top-level window off every display without activating it; returns whether it moved.
@@ -20,10 +20,9 @@ pub(crate) fn park(hwnd: HWND) -> bool {
     }
     // SAFETY: plain queries.
     let other_thread = unsafe { GetWindowThreadProcessId(hwnd, None) != GetCurrentThreadId() };
-    let mut extra = SWP_NOSIZE | SWP_NOOWNERZORDER;
-    if other_thread {
-        extra |= SWP_ASYNCWINDOWPOS;
-    }
+    let extra = SWP_NOSIZE
+        | SWP_NOOWNERZORDER
+        | if other_thread { SWP_ASYNCWINDOWPOS } else { SET_WINDOW_POS_FLAGS(0) };
     set_pos_noactivate(hwnd, OFFSCREEN_ORIGIN, OFFSCREEN_ORIGIN, 0, 0, extra)
 }
 
@@ -33,23 +32,11 @@ pub(crate) struct Parker([HWINEVENTHOOK; 2]);
 impl Parker {
     pub(crate) fn install() -> Option<Self> {
         // SAFETY: out-of-context WinEvent hooks for our own process with a plain callback.
-        let hook = |event| unsafe {
-            SetWinEventHook(
-                event,
-                event,
-                None,
-                Some(on_event),
-                GetCurrentProcessId(),
-                0,
-                WINEVENT_OUTOFCONTEXT,
-            )
+        let hook = |ev| unsafe {
+            SetWinEventHook(ev, ev, None, Some(on_event), GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT)
         };
-        let hooks = [hook(EVENT_OBJECT_SHOW), hook(EVENT_OBJECT_LOCATIONCHANGE)];
-        if hooks.iter().any(|h| h.is_invalid()) {
-            drop(Parker(hooks));
-            return None;
-        }
-        Some(Parker(hooks))
+        let p = Parker([hook(EVENT_OBJECT_SHOW), hook(EVENT_OBJECT_LOCATIONCHANGE)]);
+        (!p.0.iter().any(|h| h.is_invalid())).then_some(p)
     }
 }
 
@@ -97,10 +84,6 @@ unsafe extern "system" fn on_event(
 
 /// Warms compositor capture off screen with a 1x1 `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)`.
 pub(crate) fn warm_capture(hwnd: HWND) {
-    use ::windows::Win32::Graphics::Gdi::{
-        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
-    };
-    use ::windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
     // SAFETY: 1x1 memory bitmap created, painted into, and freed here.
     unsafe {
         let screen = GetDC(None);
@@ -129,12 +112,9 @@ impl WindowInner {
         let monitor = self.state.borrow().display.handle;
         let mut info =
             MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        // SAFETY: sized MONITORINFO and plain DPI metric queries.
-        let frame = unsafe {
-            let _ = GetMonitorInfoW(monitor, &mut info);
-            let dpi = GetDpiForWindow(self.hwnd);
-            GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
-        };
+        // SAFETY: sized MONITORINFO.
+        let _ = unsafe { GetMonitorInfoW(monitor, &mut info) };
+        let frame = resize_frame_px(self.hwnd).1;
         {
             let mut state = self.state.borrow_mut();
             state.offscreen_restore = Some(normal);

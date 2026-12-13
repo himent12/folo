@@ -64,27 +64,22 @@ impl<'a> GraphemeCursor<'a> {
     }
 
     fn cluster_start(&mut self, byte_ix: usize) -> usize {
+        if self.starts.is_none() && self.iter.is_some() && byte_ix < self.cur_start {
+            self.starts = Some(self.text.grapheme_indices(true).map(|(i, _)| i).collect());
+        }
         if let Some(starts) = self.starts.as_deref() {
-            return starts[starts.partition_point(|&s| s <= byte_ix).saturating_sub(1)];
+            return starts
+                .get(starts.partition_point(|&s| s <= byte_ix).saturating_sub(1))
+                .copied()
+                .unwrap_or(0);
         }
         let Some(iter) = self.iter.as_mut() else {
-            let bytes = self.text.as_bytes();
-            return if byte_ix > 0
-                && bytes.get(byte_ix) == Some(&b'\n')
-                && bytes.get(byte_ix - 1) == Some(&b'\r')
-            {
-                byte_ix - 1
-            } else {
-                byte_ix
-            };
+            let b = self.text.as_bytes();
+            return byte_ix
+                - usize::from(
+                    byte_ix > 0 && b.get(byte_ix) == Some(&b'\n') && b.get(byte_ix - 1) == Some(&b'\r'),
+                );
         };
-        if byte_ix < self.cur_start {
-            let starts: Vec<usize> = self.text.grapheme_indices(true).map(|(i, _)| i).collect();
-            let found =
-                starts.get(starts.partition_point(|&s| s <= byte_ix).saturating_sub(1)).copied().unwrap_or(0);
-            self.starts = Some(starts);
-            return found;
-        }
         while let Some(next) = self.next_start
             && next <= byte_ix
         {
@@ -309,15 +304,10 @@ impl LineLayout {
             return boundaries;
         }
         let mut cursor = GraphemeCursor::new(text);
-        let mut prev_cluster_start = None;
-        let mut cluster_boundary = WrapBoundary { run_ix: 0, glyph_ix: 0 };
-        let mut cluster_x = px(0.);
-        let mut first_non_ws = None;
-        let mut last_candidate = None;
-        let mut last_candidate_x = px(0.);
-        let mut last_boundary = WrapBoundary { run_ix: 0, glyph_ix: 0 };
-        let mut last_boundary_x = px(0.);
-        let mut prev_ch = '\0';
+        let (mut prev_cluster_start, mut first_non_ws, mut prev_ch) = (None, None, '\0');
+        let mut last_candidate: Option<(WrapBoundary, Pixels)> = None;
+        let zero = (WrapBoundary { run_ix: 0, glyph_ix: 0 }, px(0.));
+        let (mut cluster, mut last_boundary) = (zero, zero);
         let mut glyphs = self
             .runs
             .iter()
@@ -337,15 +327,13 @@ impl LineLayout {
             let cluster_start = cursor.cluster_start(glyph_index);
             if prev_cluster_start != Some(cluster_start) {
                 prev_cluster_start = Some(cluster_start);
-                cluster_boundary = boundary;
-                cluster_x = x;
+                cluster = (boundary, x);
                 let ch = text.get(cluster_start..).and_then(|s| s.chars().next()).unwrap_or('\0');
                 if first_non_ws.is_some() && ch != ' ' && (!LineWrapper::is_word_char(ch) || prev_ch == ' ') {
-                    last_candidate = Some(boundary);
-                    last_candidate_x = x;
+                    last_candidate = Some((boundary, x));
                 }
-                if ch != ' ' && first_non_ws.is_none() {
-                    first_non_ws = Some(boundary);
+                if ch != ' ' {
+                    first_non_ws.get_or_insert(boundary);
                 }
                 prev_ch = ch;
             }
@@ -356,18 +344,12 @@ impl LineLayout {
                 continue;
             }
             let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
-            if next_x - last_boundary_x > wrap_width && cluster_boundary > last_boundary {
+            if next_x - last_boundary.1 > wrap_width && cluster.0 > last_boundary.0 {
                 if max_lines.is_some_and(|m| boundaries.len() >= m - 1) {
                     break;
                 }
-                if let Some(cand) = last_candidate.take() {
-                    last_boundary = cand;
-                    last_boundary_x = last_candidate_x;
-                } else {
-                    last_boundary = cluster_boundary;
-                    last_boundary_x = cluster_x;
-                }
-                boundaries.push(last_boundary);
+                last_boundary = last_candidate.take().unwrap_or(cluster);
+                boundaries.push(last_boundary.0);
             }
         }
         boundaries
@@ -400,14 +382,10 @@ macro_rules! delegate_unwrapped {
     };
 }
 
+#[allow(clippy::len_without_is_empty)]
 impl WrappedLineLayout {
     fn boundary_glyph(&self, b: WrapBoundary) -> &ShapedGlyph {
         &self.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix]
-    }
-    /// The length of the underlying text, in utf-8 bytes.
-    #[allow(clippy::len_without_is_empty)]
-    pub fn len(&self) -> usize {
-        self.unwrapped_layout.len
     }
     /// The width of this line, whether or not it was wrapped.
     pub fn width(&self) -> Pixels {
@@ -426,6 +404,8 @@ impl WrappedLineLayout {
         &self.unwrapped_layout.runs
     }
     delegate_unwrapped! {
+        /// The length of the underlying text, in utf-8 bytes.
+        len -> usize,
         /// The ascent of a line in this layout.
         ascent -> Pixels,
         /// The descent of a line in this layout.
@@ -620,13 +600,13 @@ impl WrappedLine {
         content_mask: Bounds<Pixels>,
         painter: &mut dyn GlyphPainter,
     ) -> Result<()> {
-        let align_width = bounds.map(|b| b.size.width).or(self.layout.wrap_width);
+        let w = bounds.map(|b| b.size.width).or(self.layout.wrap_width);
         paint_line(
             origin,
             &self.layout.unwrapped_layout,
             line_height,
             align,
-            align_width,
+            w,
             &self.decoration_runs,
             &self.wrap_boundaries,
             text_system,
@@ -645,13 +625,13 @@ impl WrappedLine {
         text_system: &TextSystem,
         painter: &mut dyn GlyphPainter,
     ) -> Result<()> {
-        let align_width = bounds.map(|b| b.size.width).or(self.layout.wrap_width);
+        let w = bounds.map(|b| b.size.width).or(self.layout.wrap_width);
         paint_line_background(
             origin,
             &self.layout.unwrapped_layout,
             line_height,
             align,
-            align_width,
+            w,
             &self.decoration_runs,
             &self.wrap_boundaries,
             text_system,

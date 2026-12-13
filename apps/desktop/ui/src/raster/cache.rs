@@ -1,15 +1,10 @@
 //! Byte-bounded caches that evict idle and LRU entries: `ByteCache` (renderer masks/tables) and
 //! `MaskCache` (window glyph and SVG icon masks).
 
-use super::items::FastBuild;
+use crate::text::fx_hash::FxHashMap;
 use crate::{AlphaMask, Bounds, ColorMask, DevicePixels};
 use anyhow::Result;
-use std::{
-    borrow::Borrow,
-    collections::{HashMap, hash_map::Entry as MapEntry},
-    hash::Hash,
-    sync::Arc,
-};
+use std::{borrow::Borrow, collections::hash_map::Entry as MapEntry, hash::Hash, sync::Arc};
 
 const IDLE_SWEEP_INTERVAL: u64 = 64;
 
@@ -20,7 +15,7 @@ struct Entry<V> {
 }
 
 pub(crate) struct ByteCache<K, V> {
-    map: HashMap<K, Entry<V>, FastBuild>,
+    map: FxHashMap<K, Entry<V>>,
     bytes: usize,
     budget: usize,
     max_idle: u64,
@@ -29,7 +24,7 @@ pub(crate) struct ByteCache<K, V> {
 
 impl<K: Hash + Eq + Clone, V: Clone> ByteCache<K, V> {
     pub fn new(budget: usize, max_idle: u64) -> Self {
-        Self { map: HashMap::default(), bytes: 0, budget, max_idle, frame: 0 }
+        Self { map: FxHashMap::default(), bytes: 0, budget, max_idle, frame: 0 }
     }
 
     pub fn get(&mut self, key: &K) -> Option<V> {
@@ -158,34 +153,22 @@ impl Mask {
 
     /// The alpha mask, if this is one.
     pub fn alpha(&self) -> Option<&Arc<AlphaMask>> {
-        match self {
-            Self::Alpha(m) => Some(m),
-            Self::Color(_) => None,
-        }
+        if let Self::Alpha(m) = self { Some(m) } else { None }
     }
 
     /// The colour mask, if this is one.
     pub fn color(&self) -> Option<&Arc<ColorMask>> {
-        match self {
-            Self::Color(m) => Some(m),
-            Self::Alpha(_) => None,
-        }
+        if let Self::Color(m) = self { Some(m) } else { None }
     }
 
     /// Consumes this mask and returns the alpha mask, if it is one.
     pub fn into_alpha(self) -> Option<Arc<AlphaMask>> {
-        match self {
-            Self::Alpha(m) => Some(m),
-            Self::Color(_) => None,
-        }
+        if let Self::Alpha(m) = self { Some(m) } else { None }
     }
 
     /// Consumes this mask and returns the colour mask, if it is one.
     pub fn into_color(self) -> Option<Arc<ColorMask>> {
-        match self {
-            Self::Color(m) => Some(m),
-            Self::Alpha(_) => None,
-        }
+        if let Self::Color(m) = self { Some(m) } else { None }
     }
 }
 
@@ -266,6 +249,10 @@ impl<K: Hash + Eq + Clone, V: CachedMask> MaskCache<K, V> {
         self.get_or_insert_with_by(key, || key.clone(), make)
     }
 
+    fn entry_bytes(mask: &V) -> usize {
+        mask.byte_size() + std::mem::size_of::<K>() + 64
+    }
+
     /// Like [`Self::get_or_insert_with`], looking up by a borrowed key `Q`.
     pub fn get_or_insert_with_by<Q: Hash + Eq + ?Sized>(
         &mut self,
@@ -280,8 +267,7 @@ impl<K: Hash + Eq + Clone, V: CachedMask> MaskCache<K, V> {
             return Ok(Some(m));
         }
         let Some(mask) = make()? else { return Ok(None) };
-        let bytes = mask.byte_size() + std::mem::size_of::<K>() + 64;
-        self.inner.insert(make_key(), mask.clone(), bytes);
+        self.inner.insert(make_key(), mask.clone(), Self::entry_bytes(&mask));
         Ok(Some(mask))
     }
 
@@ -291,9 +277,10 @@ impl<K: Hash + Eq + Clone, V: CachedMask> MaskCache<K, V> {
         make: impl FnOnce(&K) -> Result<Option<V>>,
     ) -> Result<Option<&V>> {
         self.inner.get_or_try_insert_ref(key, |key| {
-            let Some(mask) = make(key)? else { return Ok(None) };
-            let bytes = mask.byte_size() + std::mem::size_of::<K>() + 64;
-            Ok(Some((mask, bytes)))
+            Ok(make(key)?.map(|mask| {
+                let bytes = Self::entry_bytes(&mask);
+                (mask, bytes)
+            }))
         })
     }
 

@@ -322,14 +322,10 @@ pub(crate) fn generate_key_char(
     alt: bool,
 ) -> Option<String> {
     let mut state = [0u8; 256];
-    if control {
-        state[VK_CONTROL.0 as usize] = 0x80;
-    }
-    if shift {
-        state[VK_SHIFT.0 as usize] = 0x80;
-    }
-    if alt {
-        state[VK_MENU.0 as usize] = 0x80;
+    for (on, vk) in [(control, VK_CONTROL), (shift, VK_SHIFT), (alt, VK_MENU)] {
+        if on {
+            state[vk.0 as usize] = 0x80;
+        }
     }
     let mut buffer = [0u16; 8];
     // SAFETY: valid buffers; flag 4 leaves dead-key keyboard state untouched.
@@ -358,7 +354,7 @@ fn keyboard_uses_altgr() -> bool {
     if unsafe { GetKeyboardLayoutNameW(&mut name) }.is_err() {
         return false;
     }
-    let id = String::from_utf16_lossy(&name[..name.iter().position(|&u| u == 0).unwrap_or(name.len())]);
+    let id = nul_wide_to_string(&name);
     let lang = id.get(id.len().saturating_sub(4)..).unwrap_or("").to_ascii_uppercase();
     ALTGR_LANGS.contains(&lang.as_str())
 }

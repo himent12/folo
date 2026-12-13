@@ -7,17 +7,20 @@ use crate::{
     Bounds, CursorStyle, DevicePixels, DisplayId, Pixels, PlatformDisplay, Point, WindowAppearance, point,
     px, size,
 };
+use ::windows::Wdk::System::SystemServices::RtlGetVersion;
 use ::windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use ::windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use ::windows::Win32::Graphics::Gdi::*;
 use ::windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-use ::windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use ::windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+use ::windows::Win32::UI::HiDpi::{
+    GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI,
+};
 use ::windows::Win32::UI::WindowsAndMessaging::*;
 use ::windows::core::{BOOL, w};
 use anyhow::{Result, anyhow};
 use smallvec::SmallVec;
-use std::rc::Rc;
-use std::sync::OnceLock;
+use std::{rc::Rc, sync::OnceLock};
 use uuid::Uuid;
 
 /// The low and high 16-bit words of a message parameter.
@@ -100,6 +103,19 @@ pub(crate) fn screen_to_logical(hwnd: HWND, lparam: LPARAM, scale_factor: f32) -
     logical_point(p.x as f32, p.y as f32, scale_factor)
 }
 
+pub(super) fn resize_frame_px(hwnd: HWND) -> (u32, i32) {
+    // SAFETY: plain DPI metric queries.
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        (dpi, GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi))
+    }
+}
+
+pub(super) fn nul_wide_to_string(units: &[u16]) -> String {
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WindowsVersion {
     Win10,
@@ -110,15 +126,16 @@ impl WindowsVersion {
     pub(crate) fn current() -> Self {
         static VERSION: OnceLock<WindowsVersion> = OnceLock::new();
         *VERSION.get_or_init(|| {
-            let mut info = ::windows::Win32::System::SystemInformation::OSVERSIONINFOW {
-                dwOSVersionInfoSize: std::mem::size_of::<
-                    ::windows::Win32::System::SystemInformation::OSVERSIONINFOW,
-                >() as u32,
+            let mut info = OSVERSIONINFOW {
+                dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
                 ..Default::default()
             };
             // SAFETY: `info` is a valid, sized OSVERSIONINFOW.
-            let ok = unsafe { ::windows::Wdk::System::SystemServices::RtlGetVersion(&mut info) }.is_ok();
-            if ok && info.dwBuildNumber >= 22000 { Self::Win11 } else { Self::Win10 }
+            if unsafe { RtlGetVersion(&mut info) }.is_ok() && info.dwBuildNumber >= 22000 {
+                Self::Win11
+            } else {
+                Self::Win10
+            }
         })
     }
 }

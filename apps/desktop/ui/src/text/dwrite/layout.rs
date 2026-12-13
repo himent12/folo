@@ -226,7 +226,6 @@ impl DirectWriteState {
         params: &RenderGlyphParams,
         bounds: Bounds<DevicePixels>,
     ) -> Result<Vec<u8>> {
-        let mut data = vec![0u8; bounds.size.width.0 as usize * bounds.size.height.0 as usize];
         let analysis = self.create_glyph_run_analysis(params)?;
         let rect = RECT {
             left: bounds.origin.x.0,
@@ -234,9 +233,7 @@ impl DirectWriteState {
             right: bounds.size.width.0 + bounds.origin.x.0,
             bottom: bounds.size.height.0 + bounds.origin.y.0,
         };
-        // SAFETY: `data` holds exactly `rect`'s pixels, one byte each (aliased 1x1).
-        unsafe { analysis.CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1, &rect, &mut data)? };
-        Ok(data)
+        alpha_texture(&analysis, &rect)
     }
 
     fn rasterize_color(
@@ -290,12 +287,11 @@ impl DirectWriteState {
                         by,
                     )?
                 };
-                // SAFETY: live analysis; `alpha` matches `cb`'s pixel count.
+                // SAFETY: live analysis.
                 let cb = unsafe { analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1)? };
                 let (lw, lh) = (cb.right - cb.left, cb.bottom - cb.top);
                 if lw > 0 && lh > 0 {
-                    let mut alpha = vec![0u8; (lw * lh) as usize];
-                    unsafe { analysis.CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1, &cb, &mut alpha)? };
+                    let alpha = alpha_texture(&analysis, &cb)?;
                     let c = color_run.Base.runColor;
                     compose_layer(
                         &mut target,
@@ -315,6 +311,13 @@ impl DirectWriteState {
         }
         Ok(target)
     }
+}
+
+fn alpha_texture(analysis: &IDWriteGlyphRunAnalysis, rect: &RECT) -> Result<Vec<u8>> {
+    let mut data = vec![0u8; (rect.right - rect.left) as usize * (rect.bottom - rect.top) as usize];
+    // SAFETY: `data` holds exactly `rect`'s pixels, one byte each (aliased 1x1).
+    unsafe { analysis.CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1, rect, &mut data)? };
+    Ok(data)
 }
 
 #[implement(IDWriteTextRenderer)]
@@ -382,12 +385,14 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         else {
             return Ok(());
         };
-        let font_id = match ctx.state.font_id_by_identifier.get(&id) {
-            Some(&fid) => fid,
-            None => match ctx.state.select_font(&font_struct) {
-                Ok(fid) => fid,
-                Err(_) => return Ok(()),
-            },
+        let Some(font_id) = ctx
+            .state
+            .font_id_by_identifier
+            .get(&id)
+            .copied()
+            .or_else(|| ctx.state.select_font(&font_struct).ok())
+        else {
+            return Ok(());
         };
         // SAFETY: DirectWrite's arrays hold `glyph_count` glyphs and `stringLength` cluster entries (non-null checked above).
         let (glyph_ids, glyph_advances, glyph_offsets, cluster_map) = unsafe {
@@ -439,7 +444,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         _: *const DWRITE_UNDERLINE,
         _: Ref<IUnknown>,
     ) -> windows::core::Result<()> {
-        Err(windows::core::Error::new(E_NOTIMPL, "DrawUnderline unimplemented"))
+        Err(E_NOTIMPL.into())
     }
     fn DrawStrikethrough(
         &self,
@@ -449,7 +454,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         _: *const DWRITE_STRIKETHROUGH,
         _: Ref<IUnknown>,
     ) -> windows::core::Result<()> {
-        Err(windows::core::Error::new(E_NOTIMPL, "DrawStrikethrough unimplemented"))
+        Err(E_NOTIMPL.into())
     }
     fn DrawInlineObject(
         &self,
@@ -461,41 +466,23 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         _: BOOL,
         _: Ref<IUnknown>,
     ) -> windows::core::Result<()> {
-        Err(windows::core::Error::new(E_NOTIMPL, "DrawInlineObject unimplemented"))
-    }
-}
-
-struct ClusterAnalyzer<'t> {
-    utf16_idx: usize,
-    glyph_count: usize,
-    cluster_map: &'t [u16],
-}
-
-impl Iterator for ClusterAnalyzer<'_> {
-    type Item = (usize, usize);
-    fn next(&mut self) -> Option<(usize, usize)> {
-        if self.utf16_idx >= self.cluster_map.len() {
-            return None;
-        }
-        let start = self.utf16_idx;
-        let current = self.cluster_map[start] as usize;
-        let mut end = start + 1;
-        while end < self.cluster_map.len() && self.cluster_map[end] as usize == current {
-            end += 1;
-        }
-        let next = self.cluster_map.get(end).map_or(self.glyph_count, |&g| g as usize);
-        self.utf16_idx = end;
-        Some((end - start, next.saturating_sub(current)))
+        Err(E_NOTIMPL.into())
     }
 }
 
 fn visual_clusters(cluster_map: &[u16], glyph_count: usize, is_rtl: bool) -> Vec<(usize, usize, usize)> {
-    let (mut out, mut utf16_idx, mut glyph_idx) = (Vec::new(), 0, 0);
-    for (utf16_len, count) in (ClusterAnalyzer { utf16_idx: 0, glyph_count, cluster_map }) {
-        let end = (glyph_idx + count).min(glyph_count);
-        out.push((utf16_idx, glyph_idx, end));
-        utf16_idx += utf16_len;
-        glyph_idx = end;
+    let (mut out, mut start, mut glyph_idx) = (Vec::new(), 0, 0);
+    while start < cluster_map.len() {
+        let current = cluster_map[start] as usize;
+        let mut end = start + 1;
+        while end < cluster_map.len() && cluster_map[end] as usize == current {
+            end += 1;
+        }
+        let next = cluster_map.get(end).map_or(glyph_count, |&g| g as usize);
+        let glyph_end = (glyph_idx + next.saturating_sub(current)).min(glyph_count);
+        out.push((start, glyph_idx, glyph_end));
+        start = end;
+        glyph_idx = glyph_end;
     }
     if is_rtl {
         out.reverse();
@@ -605,13 +592,13 @@ mod tests {
 
     #[test]
     fn clusters_utf16_layers_and_unpremultiply() {
-        let analyze = |cluster_map: &[u16], glyph_count| {
-            (ClusterAnalyzer { utf16_idx: 0, glyph_count, cluster_map }).collect::<Vec<_>>()
-        };
-        assert_eq!(analyze(&[0], 1), [(1, 1)]);
-        assert_eq!(analyze(&[0, 1, 2], 3), [(1, 1), (1, 1), (1, 1)]);
-        assert_eq!(analyze(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4], 5), [(11, 4), (5, 1)]);
-        assert_eq!(analyze(&[0, 0, 0, 0, 0], 1), [(5, 1)]);
+        assert_eq!(visual_clusters(&[0], 1, false), [(0, 0, 1)]);
+        assert_eq!(visual_clusters(&[0, 1, 2], 3, false), [(0, 0, 1), (1, 1, 2), (2, 2, 3)]);
+        assert_eq!(
+            visual_clusters(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4], 5, false),
+            [(0, 0, 4), (11, 4, 5)]
+        );
+        assert_eq!(visual_clusters(&[0, 0, 0, 0, 0], 1, false), [(0, 0, 1)]);
 
         let text = "a·é😀b";
         let mut conv = StringIndexConverter::new(text);

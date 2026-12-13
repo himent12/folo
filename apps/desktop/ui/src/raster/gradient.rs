@@ -28,9 +28,10 @@ fn linear_to_srgb(c: f32) -> f32 {
 #[allow(clippy::excessive_precision)]
 fn srgb_to_oklab(c: [f32; 4]) -> [f32; 4] {
     let (r, g, b) = (srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2]));
-    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).max(0.).powf(1. / 3.);
-    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).max(0.).powf(1. / 3.);
-    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).max(0.).powf(1. / 3.);
+    let cbrt = |v: f32| v.max(0.).powf(1. / 3.);
+    let l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    let m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    let s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
     [
         0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
         1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
@@ -74,29 +75,16 @@ pub(crate) struct Paint {
 
 impl Paint {
     pub fn new(bg: &Background, origin: [f32; 2], size: [f32; 2]) -> Self {
-        let mut p = Self {
-            tag: bg.tag,
-            oklab: bg.color_space == ColorSpace::Oklab,
-            solid: rgba(bg.solid),
-            c0: [0.; 4],
-            c1: [0.; 4],
-            p0: bg.colors[0].percentage,
-            p1: bg.colors[1].percentage,
-            ax: 0.,
-            ay: 0.,
-            a0: 0.,
-            pattern_height: bg.gradient_angle_or_pattern_height,
-            origin,
-        };
+        let oklab = bg.color_space == ColorSpace::Oklab;
+        let (mut c0, mut c1, mut ax, mut ay, mut a0) = ([0.; 4], [0.; 4], 0., 0., 0.);
         if bg.tag == BackgroundTag::LinearGradient {
-            p.c0 = rgba(bg.colors[0].color);
-            p.c1 = rgba(bg.colors[1].color);
-            if p.oklab {
-                p.c0 = srgb_to_oklab(p.c0);
-                p.c1 = srgb_to_oklab(p.c1);
+            (c0, c1) = (rgba(bg.colors[0].color), rgba(bg.colors[1].color));
+            if oklab {
+                (c0, c1) = (srgb_to_oklab(c0), srgb_to_oklab(c1));
             }
-            let radians = (bg.gradient_angle_or_pattern_height % 360.0 - 90.0) * (M_PI_F / 180.0);
-            let mut dir = [radians.cos(), radians.sin()];
+            let (sin, cos) =
+                ((bg.gradient_angle_or_pattern_height % 360.0 - 90.0) * (M_PI_F / 180.0)).sin_cos();
+            let mut dir = [cos, sin];
             if size[0] > size[1] {
                 dir[1] *= size[1] / size[0];
             } else {
@@ -106,11 +94,23 @@ impl Paint {
             let half = [size[0] * 0.5, size[1] * 0.5];
             let center = [origin[0] + half[0], origin[1] + half[1]];
             let (h, s) = if dir[0].abs() > dir[1].abs() { (half[0], size[0]) } else { (half[1], size[1]) };
-            p.ax = dir[0] / len / s;
-            p.ay = dir[1] / len / s;
-            p.a0 = (-(center[0] * dir[0] + center[1] * dir[1]) / len + h) / s;
+            (ax, ay) = (dir[0] / len / s, dir[1] / len / s);
+            a0 = (-(center[0] * dir[0] + center[1] * dir[1]) / len + h) / s;
         }
-        p
+        Self {
+            tag: bg.tag,
+            oklab,
+            solid: rgba(bg.solid),
+            c0,
+            c1,
+            p0: bg.colors[0].percentage,
+            p1: bg.colors[1].percentage,
+            ax,
+            ay,
+            a0,
+            pattern_height: bg.gradient_angle_or_pattern_height,
+            origin,
+        }
     }
 
     #[inline]
@@ -227,13 +227,7 @@ impl ShadowMask {
 
 #[inline(always)]
 fn erf(v: f32) -> f32 {
-    let s = if v > 0. {
-        1.
-    } else if v < 0. {
-        -1.
-    } else {
-        0.
-    };
+    let s = ((v > 0.) as i8 - (v < 0.) as i8) as f32;
     let a = v.abs();
     let mut x = 1. + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
     x *= x;
@@ -255,19 +249,14 @@ pub(crate) struct ShadowShape {
 
 impl ShadowShape {
     pub fn key(&self) -> ShadowKey {
-        let bits = [
-            self.half[0],
-            self.half[1],
-            self.radii[0],
-            self.radii[1],
-            self.radii[2],
-            self.radii[3],
-            self.blur,
-            self.offset[0],
-            self.offset[1],
-        ]
-        .map(f32::to_bits);
-        ShadowKey { bits, w: self.w, h: self.h }
+        let [hx, hy] = self.half;
+        let [r0, r1, r2, r3] = self.radii;
+        let [ox, oy] = self.offset;
+        ShadowKey {
+            bits: [hx, hy, r0, r1, r2, r3, self.blur, ox, oy].map(f32::to_bits),
+            w: self.w,
+            h: self.h,
+        }
     }
 
     pub fn render(&self) -> ShadowMask {
@@ -291,14 +280,8 @@ impl ShadowShape {
                 row_of.push(r);
                 continue;
             }
-            let mut ys = [0f32; 4];
-            let mut wt = [0f32; 4];
-            let mut y = start + step * 0.5;
-            for i in 0..4 {
-                ys[i] = y;
-                wt[i] = gaussian(y, sigma) * step;
-                y += step;
-            }
+            let ys: [f32; 4] = std::array::from_fn(|i| start + (i as f32 + 0.5) * step);
+            let wt = ys.map(|y| gaussian(y, sigma) * step);
             let curved = |corner: f32| -> [f32; 4] {
                 std::array::from_fn(|i| {
                     let delta = (hs[1] - corner - (py - ys[i]).abs()).min(0.);
