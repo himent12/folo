@@ -10,6 +10,7 @@
 pub mod datasets;
 pub mod envs;
 pub mod models;
+mod rl;
 pub mod runs;
 pub mod sessions;
 
@@ -22,8 +23,8 @@ use folo_api::{
     CreateWorldSession, RegisterWorldDataset, Split, StatusEvent, SyntheticWorldDataset, WorldAction,
     WorldActionSpace, WorldArch, WorldDataset, WorldEnvInfo, WorldEpisodeDetail, WorldEpisodePage,
     WorldEvalReport, WorldEvalRequest, WorldExportResult, WorldExportSpec, WorldModel, WorldOdeSolver,
-    WorldResetRequest, WorldRolloutRequest, WorldRolloutResponse, WorldRun, WorldRunMetrics, WorldRunSamples,
-    WorldSession, WorldStepRequest, WorldStepResponse, WorldTrainConfig,
+    WorldResetRequest, WorldRlConfig, WorldRlExperiment, WorldRolloutRequest, WorldRolloutResponse, WorldRun,
+    WorldRunMetrics, WorldRunSamples, WorldSession, WorldStepRequest, WorldStepResponse, WorldTrainConfig,
 };
 use folo_data::Image;
 use folo_data::world::{Action, ActionSpace};
@@ -81,6 +82,21 @@ pub struct WorldRunSseSubscription {
 
 /// Backend contract for all `/api/world/*` endpoints (implemented by [`Worlds`] and `MockWorlds`).
 pub trait WorldStore: Send + Sync {
+    /// Starts a bounded in-memory Omni experiment on stores with the world_rl capability.
+    fn start_rl(&self, _config: WorldRlConfig) -> Result<WorldRlExperiment> {
+        Err(Error::not_implemented("RL Lab"))
+    }
+
+    /// Retrieves the current learning curve and, after evaluation, the measured results.
+    fn get_rl(&self, _id: &str) -> Result<WorldRlExperiment> {
+        Err(Error::not_implemented("RL Lab"))
+    }
+
+    /// Requests cancellation. A terminal snapshot stays available for inspection.
+    fn cancel_rl(&self, _id: &str) -> Result<WorldRlExperiment> {
+        Err(Error::not_implemented("RL Lab"))
+    }
+
     /// Lists built-in simulation environments (`GET /api/world/envs`).
     fn list_envs(&self) -> Result<Vec<WorldEnvInfo>>;
 
@@ -159,6 +175,7 @@ pub struct Worlds {
     runs: Arc<WorldRuns>,
     models: Arc<WorldModels>,
     sessions: Arc<WorldSessions>,
+    lab: rl::Lab,
 }
 
 impl Worlds {
@@ -175,7 +192,15 @@ impl Worlds {
         let models = Arc::new(WorldModels::open(root.join("models"), datasets.clone(), runs.clone()));
         runs.attach_models(Arc::downgrade(&models));
         let sessions = Arc::new(WorldSessions::new(datasets.clone(), models.clone(), runs.clone()));
-        Self { root, device: std::sync::RwLock::new("auto".into()), datasets, runs, models, sessions }
+        Self {
+            root,
+            device: std::sync::RwLock::new("auto".into()),
+            datasets,
+            runs,
+            models,
+            sessions,
+            lab: rl::Lab::default(),
+        }
     }
 
     /// Overrides the default inference/eval device (`auto`, `cpu`, `gpu:<n>`).
@@ -191,6 +216,7 @@ impl Worlds {
 
     /// Stops active world training runs cleanly on shutdown.
     pub fn shutdown(&self, wait: Option<Duration>) {
+        self.lab.shutdown();
         self.runs.shutdown(wait);
     }
 
@@ -205,6 +231,18 @@ impl Worlds {
 }
 
 impl WorldStore for Worlds {
+    fn start_rl(&self, config: WorldRlConfig) -> Result<WorldRlExperiment> {
+        self.lab.start(config)
+    }
+
+    fn get_rl(&self, id: &str) -> Result<WorldRlExperiment> {
+        self.lab.snapshot(id, false)
+    }
+
+    fn cancel_rl(&self, id: &str) -> Result<WorldRlExperiment> {
+        self.lab.snapshot(id, true)
+    }
+
     fn list_envs(&self) -> Result<Vec<WorldEnvInfo>> {
         Ok(envs::catalog())
     }

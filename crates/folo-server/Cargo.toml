@@ -24,6 +24,7 @@ folo-core.workspace = true
 folo-data.workspace = true
 folo-gpu.workspace = true
 folo-nn.workspace = true
+folo-omni.workspace = true
 folo-vision.workspace = true
 folo-world.workspace = true
 walkdir.workspace = true

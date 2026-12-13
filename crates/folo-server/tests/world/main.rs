@@ -351,6 +351,29 @@ async fn mock_world_interactive_sessions_non_mutating_rollout_and_limit() {
 }
 
 #[tokio::test]
+async fn lab_requires_its_own_capability_and_refuses_unbounded_inputs() {
+    let route = "/api/world/rl/experiments";
+    let valid = json!({"environment":"breakout", "seed":42, "iterations":8});
+    let demo = Http::mock_app();
+    let supported = |sys: SystemResponse| sys.features.iter().any(|f| f == FEATURE_WORLD_RL);
+    assert!(!supported(demo.get("/api/system").await));
+    demo.err_post(route, valid.clone(), 501, "not_implemented").await;
+
+    let (_dir, _store, c) = real_world("world-rl-api");
+    assert!(supported(c.get("/api/system").await));
+    for extra in [
+        json!({"seed": -1}), json!({"seed": 4294967296_u64}), json!({"environment":"drive"}),
+        json!({"dataset":"/tmp"}), json!({"command":"train"}), json!({"iterations":1.5})
+    ] {
+        c.err_post(route, merge(valid.clone(), extra), 400, "invalid_body").await;
+    }
+    c.err_post(route, json!({"padding":".".repeat(1024)}), 413, "payload_too_large").await;
+    c.err_post(route, merge(valid, json!({"iterations":33})), 400, "invalid_config").await;
+    c.err_get(&format!("{route}/missing"), 404, "world_rl_not_found").await;
+    c.err_del(&format!("{route}/missing"), 404, "world_rl_not_found").await;
+}
+
+#[tokio::test]
 async fn real_store_world_end_to_end_cpu() {
     let (_dir, store, c) = real_world("world-real-e2e");
 

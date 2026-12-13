@@ -11,8 +11,8 @@ use axum::response::sse::{Event, Sse};
 use axum::routing::{get, post};
 use folo_api::{
     CreateWorldSession, RegisterWorldDataset, Split, SyntheticWorldDataset, WorldDatasetList, WorldEnvList,
-    WorldEvalRequest, WorldEvent, WorldExportSpec, WorldModelList, WorldResetRequest, WorldRolloutRequest,
-    WorldRunList, WorldStepRequest, WorldTrainConfig,
+    WorldEvalRequest, WorldEvent, WorldExportSpec, WorldModelList, WorldResetRequest, WorldRlConfig,
+    WorldRolloutRequest, WorldRunList, WorldStepRequest, WorldTrainConfig,
 };
 use futures_util::Stream;
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
@@ -59,6 +59,16 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for WorldJson<T> {
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/envs", get(handler!(sync | s | Ok(WorldEnvList { envs: s.worlds()?.list_envs()? }))))
+        .route(
+            "/rl/experiments",
+            post(handler!(created |s, wjson r: WorldRlConfig| s.worlds()?.start_rl(r)))
+                .layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/rl/experiments/{id}",
+            get(handler!(json | s, id | s.worlds()?.get_rl(id)))
+                .delete(handler!(json | s, id | s.worlds()?.cancel_rl(id))),
+        )
         .route(
             "/datasets",
             get(handler!(json | s | Ok(WorldDatasetList { datasets: s.worlds()?.list_datasets()? })))

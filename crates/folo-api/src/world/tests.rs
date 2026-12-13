@@ -165,6 +165,8 @@ fn sse_events_non_finite_psnr_and_error_codes() {
         ("world_run_not_found", 404, 3),
         ("world_model_not_found", 404, 3),
         ("world_session_not_found", 404, 3),
+        ("world_rl_not_found", 404, 3),
+        ("world_rl_busy", 409, 1),
         ("world_run_active", 409, 1),
         ("world_run_not_active", 409, 1),
         ("world_session_limit", 409, 1),
@@ -188,6 +190,7 @@ fn world_schemas_generate_and_leave_unknown_out() {
         s!(WorldDatasetFormat),
         s!(WorldActionSpace),
         s!(WorldTrainConfig),
+        s!(WorldRlExperiment),
     ] {
         assert!(!sch.to_ascii_lowercase().contains("\"unknown\""), "leaked unknown: {sch}");
     }
