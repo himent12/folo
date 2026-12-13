@@ -48,7 +48,10 @@ impl Job {
         if state.data.phase == Phase::Cancelling || state.data.phase.is_terminal() {
             return Err("Cancelled");
         }
+        // Adjacent phases can round their common boundary to different f32s.
+        let previous = state.data.progress;
         edit(&mut state.data);
+        state.data.progress = state.data.progress.max(previous);
         Ok(())
     }
 

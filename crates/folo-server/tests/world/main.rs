@@ -381,9 +381,8 @@ async fn lab_requires_its_own_capability_and_refuses_unbounded_inputs() {
 async fn lab_cancellation_is_pollable_and_idempotent() {
     let (_dir, _store, c) = real_world("world-rl-cancel");
     let route = "/api/world/rl/experiments";
-    let created: WorldRlExperiment = c
-        .created(route, json!({"environment":"breakout", "seed":u32::MAX, "iterations":32}))
-        .await;
+    let created: WorldRlExperiment =
+        c.created(route, json!({"environment":"breakout", "seed":u32::MAX, "iterations":32})).await;
     assert_eq!(created.phase, WorldRlPhase::Collecting);
     assert_eq!(created.config.seed, u32::MAX);
     let uri = format!("{route}/{}", created.id);

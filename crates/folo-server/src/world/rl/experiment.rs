@@ -7,6 +7,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use folo_api::{
     OmniTrainMode, WorldRlConfig, WorldRlFrame, WorldRlPhase as Phase, WorldRlPoint, WorldRlReport,
 };
+use folo_core::rng::Rng as ModelRng;
 use folo_data::world::{
     Action, EnvConfig, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset, Policy, PolicyKind,
     ScriptedPolicy, create_env, env_entity_classes,
@@ -42,7 +43,7 @@ fn collect(job: &Job, config: WorldRlConfig) -> Trial<InMemoryWorldDataset> {
         job.update(|s| s.progress = 0.05 * i as f32 / TRAIN_EPISODES as f32)?;
         let mut policy = ScriptedPolicy::new(PolicyKind::default());
         let seed = mix_seed(&[config.seed as u64, 1, i as u64]);
-        let mut rng = Rng::seed(mix_seed(&[seed, 2]));
+        let mut rng = Rng::derive(&[seed, 2]);
         let mut obs = env.reset(seed);
         let mut frames = vec![obs.frame];
         let (mut actions, mut rewards, mut dones) = (vec![], vec![], vec![]);
@@ -91,7 +92,8 @@ fn fit_world(job: &Job, config: WorldRlConfig, data: Arc<InMemoryWorldDataset>) 
     let cfg = OmniModelConfig::new(OmniScale::TinyTest, [SIZE; 2], classes.len(), 2, action)
         .with_class_names(classes.iter().map(|c| c.to_string()).collect())
         .with_reward_done(true);
-    let model = FoloOmniModel::new(cfg, &mut Rng::seed(seed)).map_err(|_| "Could not initialize Omni.")?;
+    let model =
+        FoloOmniModel::new(cfg, &mut ModelRng::seed(seed)).map_err(|_| "Could not initialize Omni.")?;
     let train = OmniTrainConfig {
         mode: OmniTrainMode::WorldSelfSupervised,
         seed,
@@ -161,7 +163,7 @@ fn evaluate(
         // Separate from the collection stream. All controllers observe exactly the same starts.
         let seed = mix_seed(&[config.seed as u64, 4, i as u64]);
         let mut obs = env.reset(seed);
-        let mut rng = Rng::seed(mix_seed(&[seed, 5]));
+        let mut rng = Rng::derive(&[seed, 5]);
         for step in 0..EVAL_STEPS {
             job.update(|s| {
                 let frac = (i * EVAL_STEPS + step) as f32 / (EVAL_EPISODES * EVAL_STEPS) as f32;
