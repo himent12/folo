@@ -1,6 +1,5 @@
-// max_pool2d on NCHW planes (padding counts as -inf, floor output size; NaN wins, matching CPU and
-// pool_grad.rs). Spec: KH, KW, SH, SW, PH, PW, DH, DW.
-// Params: 0 = output elements, 1 = H, 2 = W, 3 = OH, 4 = OW, 5 = -inf.
+// max_pool2d on NCHW planes (padding = -inf, floor output size, NaN wins).
+// Spec: KH, KW, SH, SW, PH, PW, DH, DW. Params: 0 = elements, 1 = H, 2 = W, 3 = OH, 4 = OW, 5 = -inf.
 @group(0) @binding(1) var<storage, read> X: array<T>;
 @group(0) @binding(2) var<storage, read_write> Y: array<T>;
 
@@ -12,13 +11,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     let i = linear_id(wid, nwg, lid, 256u);
     if (i >= pu(0u)) { return; }
     let h = pu(1u); let w = pu(2u); let oh = pu(3u); let ow = pu(4u);
-    let ox = i % ow;
-    let t = i / ow;
-    let oy = t % oh;
-    let p = t / oh;
+    let ox = i % ow; let t = i / ow; let oy = t % oh; let p = t / oh;
     let base = p * h * w;
-    let iy0 = i32(oy * SH) - PH;
-    let ix0 = i32(ox * SW) - PW;
+    let iy0 = i32(oy * SH) - PH; let ix0 = i32(ox * SW) - PW;
     var m = pf(5u);
     var has_nan = false;
     for (var ky = 0u; ky < KH; ky++) {
@@ -30,12 +25,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             if (ix < 0 || ix >= i32(w)) { continue; }
             let v = f32(X[row + u32(ix)]);
             if (!has_nan) {
-                if (isnan1(v)) {
-                    m = v;
-                    has_nan = true;
-                } else if (v > m) {
-                    m = v;
-                }
+                if (isnan1(v)) { m = v; has_nan = true; }
+                else if (v > m) { m = v; }
             }
         }
     }
