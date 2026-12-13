@@ -8,11 +8,15 @@ mod upsample;
 mod wasm_simd;
 
 use max_avx2::{IdxDst, max_pairs, max_pairs_idx, max_strided, max_strided_idx, step_idx, step_val};
+#[cfg(target_arch = "x86_64")]
+use max_avx2::{row_ew_avx2, sum_pairs_avx2};
 use upsample::duplicate_row2;
 pub(crate) use upsample::{upsample_nearest2d, upsample_nearest2d_backward};
 
 use rayon::prelude::*;
 
+#[cfg(target_arch = "x86_64")]
+use super::has_avx2;
 use super::{PAR_MIN, alloc_uninit, alloc_zeroed, par_chunks};
 use crate::backend::Pool2dParams;
 use crate::cpu::reduce::sum_slice;
@@ -23,23 +27,22 @@ const PAD_SLACK: usize = 16;
 /// `(planes, h, w)` of an NCHW tensor.
 pub(crate) type Planes = (usize, usize, usize);
 
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-pub(super) fn has_avx2() -> bool {
-    std::is_x86_feature_detected!("avx2")
+#[inline]
+fn refill<T: Copy>(v: &mut Vec<T>, n: usize, val: T) {
+    v.clear();
+    v.resize(n, val);
 }
 
 /// Shared parallel/sequential per-plane driver with thread-local scratch `S`.
 pub(super) fn par_planes_init<S>(
     out: &mut [f32],
-    np: usize,
     plane_len: usize,
     task_elems: usize,
     par_total: usize,
     init: impl Fn() -> S + Sync + Send,
     work: impl Fn(&mut S, usize, &mut [f32]) + Sync,
 ) {
-    if par_total >= PAR_MIN && np > 1 {
+    if par_total >= PAR_MIN && out.len() > plane_len {
         let per = (POOL_TASK / task_elems.max(1)).max(1);
         out.par_chunks_mut(per * plane_len).enumerate().for_each_init(init, |sc, (t, ch)| {
             ch.chunks_exact_mut(plane_len).enumerate().for_each(|(c, o)| work(sc, t * per + c, o));
@@ -53,13 +56,12 @@ pub(super) fn par_planes_init<S>(
 fn par_planes_pair_init<S>(
     out: &mut [f32],
     idx: &mut [i64],
-    np: usize,
     plane_len: usize,
     batched: bool,
     init: impl Fn() -> S + Sync + Send,
     work: impl Fn(&mut S, usize, &mut [f32], &mut [i64]) + Sync,
 ) {
-    if out.len() >= PAR_MIN && np > 1 {
+    if out.len() >= PAR_MIN && out.len() > plane_len {
         let per = if batched { (POOL_TASK / plane_len.max(1)).max(1) } else { 1 };
         out.par_chunks_mut(per * plane_len)
             .zip(idx.par_chunks_mut(per * plane_len))
@@ -85,10 +87,10 @@ fn row_ew<const OP: u8>(dst: &mut [f32], src: &[f32], k: f32) {
     if OP <= 1 {
         assert_eq!(dst.len(), src.len());
     }
-    // SAFETY: AVX2 detected when selected.
+    // SAFETY: AVX2 detected when selected and bounds asserted above.
     let done = super::simd_done!(
         x86: dst.len() >= 8 && has_avx2() => unsafe { row_ew_avx2::<OP>(dst, src, k) },
-        wasm: dst.len() >= 4 => wasm_simd::row_ew_wasm::<OP>(dst, src, k),
+        wasm: dst.len() >= 4 => unsafe { wasm_simd::row_ew_wasm::<OP>(dst, src, k) },
     );
     match OP {
         0 => dst[done..].iter_mut().zip(&src[done..]).for_each(|(d, &s)| *d += s),
@@ -98,55 +100,15 @@ fn row_ew<const OP: u8>(dst: &mut [f32], src: &[f32], k: f32) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn row_ew_avx2<const OP: u8>(dst: &mut [f32], src: &[f32], k: f32) -> usize {
-    use std::arch::x86_64::*;
-    let (kv, (dc, _)) = (_mm256_set1_ps(k), dst.as_chunks_mut::<8>());
-    for (idx, d) in dc.iter_mut().enumerate() {
-        // SAFETY: `d` is 8 floats; when `OP <= 1`, `src.len() == dst.len()`.
-        unsafe {
-            let dv = _mm256_loadu_ps(d.as_ptr());
-            let out = match OP {
-                0 => _mm256_add_ps(dv, _mm256_loadu_ps(src.as_ptr().add(idx * 8))),
-                1 => _mm256_add_ps(dv, _mm256_mul_ps(_mm256_loadu_ps(src.as_ptr().add(idx * 8)), kv)),
-                2 => _mm256_mul_ps(dv, kv),
-                _ => _mm256_add_ps(dv, kv),
-            };
-            _mm256_storeu_ps(d.as_mut_ptr(), out);
-        }
-    }
-    dc.len() * 8
-}
-
 #[inline]
 fn sum_pairs(src: &[f32], dst: &mut [f32]) {
     assert!(src.len() >= 2 * dst.len());
     // SAFETY: AVX2 detected when selected and bounds asserted above.
     let done = super::simd_done!(
         x86: dst.len() >= 8 && has_avx2() => unsafe { sum_pairs_avx2(src, dst) },
-        wasm: dst.len() >= 4 => wasm_simd::sum_pairs_wasm(src, dst),
+        wasm: dst.len() >= 4 => unsafe { wasm_simd::sum_pairs_wasm(src, dst) },
     );
     dst[done..].iter_mut().zip(src[2 * done..].as_chunks::<2>().0).for_each(|(d, p)| *d = p[0] + p[1]);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn sum_pairs_avx2(src: &[f32], dst: &mut [f32]) -> usize {
-    use std::arch::x86_64::*;
-    let n = dst.len();
-    let ((dc, _), (sc, _)) = (dst.as_chunks_mut::<8>(), src[..2 * n].as_chunks::<16>());
-    for (d, s) in dc.iter_mut().zip(sc) {
-        // SAFETY: `s` is 16 floats and `d` is 8 floats.
-        unsafe {
-            let h = _mm256_hadd_ps(_mm256_loadu_ps(s.as_ptr()), _mm256_loadu_ps(s.as_ptr().add(8)));
-            _mm256_storeu_ps(
-                d.as_mut_ptr(),
-                _mm256_castsi256_ps(_mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(h))),
-            );
-        }
-    }
-    dc.len() * 8
 }
 
 #[derive(Clone, Copy)]
@@ -165,9 +127,9 @@ fn padded_extents(h: usize, w: usize, p: &Pool2dParams, [oh, ow]: [usize; 2]) ->
         return None;
     }
     let ext = |o: usize, s: usize, k: usize| (o - 1).checked_mul(s)?.checked_add(k);
-    let bound = |n: usize| n.saturating_mul(2).saturating_add(PAD_SLACK);
     let (hp, wp) = (ext(oh, p.stride[0], p.kernel[0])?, ext(ow, p.stride[1], p.kernel[1])?);
-    (hp <= bound(h) && wp <= bound(w)).then(|| PadExtents {
+    let ok = |e: usize, n: usize| e <= n.saturating_mul(2).saturating_add(PAD_SLACK);
+    (ok(hp, h) && ok(wp, w)).then(|| PadExtents {
         hp,
         wp,
         h_eff: h.min(hp.saturating_sub(p.padding[0])),
@@ -209,21 +171,17 @@ fn separable_padded_pool(
     horiz: impl Fn(&[f32], &mut [f32]) + Sync,
     vert: impl Fn(&[f32], usize, &mut [f32]) + Sync,
 ) -> Vec<f32> {
-    let mut out = alloc_uninit(np * oh * ow);
-    let out_len = out.len();
+    let (mut out, out_len) = (alloc_uninit(np * oh * ow), np * oh * ow);
     par_planes_init(
         &mut out,
-        np,
         oh * ow,
         oh * ow,
         out_len,
         || (Vec::new(), Vec::new()),
         |(row, rv), pl, o| {
             let xp = &x[pl * h * w..(pl + 1) * h * w];
-            row.clear();
-            row.resize(ext.wp, pad_val);
-            rv.clear();
-            rv.resize(ext.hp * ow, pad_val);
+            refill(row, ext.wp, pad_val);
+            refill(rv, ext.hp * ow, pad_val);
             for yy in 0..ext.h_eff {
                 if ext.w_eff > 0 {
                     row[ext.pw..ext.pw + ext.w_eff].copy_from_slice(&xp[yy * w..yy * w + ext.w_eff]);
@@ -262,30 +220,29 @@ pub(crate) fn max_pool2d(
         par_planes_pair_init(
             &mut out,
             &mut idx,
-            np,
             oh * ow,
             true,
             || (Vec::new(), Vec::new(), Vec::new()),
             |(row, rv, ri), pl, o, ix| {
                 let xp = &x[pl * h * w..(pl + 1) * h * w];
-                row.clear();
-                row.resize(ext.wp, f32::NEG_INFINITY);
-                rv.clear();
-                rv.resize(ext.hp * ow, f32::NEG_INFINITY);
-                ri.clear();
-                ri.resize(ext.hp * ow, -1i32);
+                refill(row, ext.wp, f32::NEG_INFINITY);
+                refill(rv, ext.hp * ow, f32::NEG_INFINITY);
+                refill(ri, ext.hp * ow, -1i32);
                 for yy in 0..ext.h_eff {
                     if ext.w_eff > 0 {
                         row[pw..pw + ext.w_eff].copy_from_slice(&xp[yy * w..yy * w + ext.w_eff]);
                     }
-                    let (base, dst_v, dst_i) = (
-                        (yy * w) as i32,
-                        &mut rv[(yy + ph) * ow..(yy + ph + 1) * ow],
-                        &mut ri[(yy + ph) * ow..(yy + ph + 1) * ow],
-                    );
+                    let (base, r0) = ((yy * w) as i32, (yy + ph) * ow);
+                    let (dst_v, dst_i) = (&mut rv[r0..r0 + ow], &mut ri[r0..r0 + ow]);
                     if sw == 1 {
-                        let dst = &mut IdxDst { v: dst_v, i32: dst_i, i64: &mut [] };
-                        max_strided_idx::<true>(row, &row_idx, kw, 1, base, dst);
+                        max_strided_idx::<true>(
+                            row,
+                            &row_idx,
+                            kw,
+                            1,
+                            base,
+                            &mut IdxDst { v: dst_v, i32: dst_i, i64: &mut [] },
+                        );
                     } else if sw == 2 && kw == 2 {
                         max_pairs_idx(row, &row_idx, base, dst_v, dst_i);
                     } else {
@@ -315,7 +272,6 @@ pub(crate) fn max_pool2d(
     par_planes_pair_init(
         &mut out,
         &mut idx,
-        np,
         oh * ow,
         false,
         || (Vec::new(), Vec::new()),
@@ -437,9 +393,8 @@ pub(crate) fn avg_pool2d(x: &[f32], (np, h, w): Planes, p: &Pool2dParams, [oh, o
         );
     }
     let (xs, ys) = clipped_ranges(h, w, p, [oh, ow]);
-    let mut out = alloc_uninit(np * oh * ow);
-    let out_len = out.len();
-    par_planes_init(&mut out, np, oh * ow, POOL_TASK, out_len, Vec::new, |rv, pl, o| {
+    let (mut out, out_len) = (alloc_uninit(np * oh * ow), np * oh * ow);
+    par_planes_init(&mut out, oh * ow, POOL_TASK, out_len, Vec::new, |rv, pl, o| {
         let xp = &x[pl * h * w..(pl + 1) * h * w];
         rv.resize(h * ow, 0.0);
         for yy in 0..h {
@@ -478,10 +433,9 @@ pub(crate) fn avg_pool2d_backward(
     };
     let ys: Vec<_> = (0..oh).map(|oy| clipped_range(oy, sh, ph, kh, h)).collect();
     let gx_len = gx.len();
-    par_planes_init(&mut gx, np, h * w, h * w, gx_len, Vec::new, |rv, pl, gp| {
+    par_planes_init(&mut gx, h * w, h * w, gx_len, Vec::new, |rv, pl, gp| {
         let gs = &g[pl * oh * ow..(pl + 1) * oh * ow];
-        rv.clear();
-        rv.resize(h * ow, 0.0);
+        refill(rv, h * ow, 0.0);
         for (oy, yr) in ys.iter().enumerate() {
             let grow = &gs[oy * ow..(oy + 1) * ow];
             yr.clone().for_each(|yy| row_ew::<1>(&mut rv[yy * ow..(yy + 1) * ow], grow, inv));
@@ -548,7 +502,6 @@ pub(crate) fn adaptive_avg_pool2d(x: &[f32], (np, h, w): Planes, [oh, ow]: [usiz
         let inv = 1.0 / (h * w) as f32;
         par_planes_init(
             &mut out,
-            np,
             1,
             h * w,
             x.len(),
@@ -562,7 +515,7 @@ pub(crate) fn adaptive_avg_pool2d(x: &[f32], (np, h, w): Planes, [oh, ow]: [usiz
         return out;
     }
     let (y_ranges, x_ranges) = adaptive_ranges(h, w, [oh, ow]);
-    par_planes_init(&mut out, np, oh * ow, h * w, x.len(), Vec::new, |row_sum, pl, o| {
+    par_planes_init(&mut out, oh * ow, h * w, x.len(), Vec::new, |row_sum, pl, o| {
         let xp = &x[pl * h * w..(pl + 1) * h * w];
         row_sum.resize(w, 0.0);
         for (oy, ys) in y_ranges.iter().enumerate() {
@@ -596,13 +549,13 @@ pub(crate) fn adaptive_avg_pool2d_backward(g: &[f32], (np, h, w): Planes, [oh, o
     if oh == 1 && ow == 1 {
         let (mut gx, inv) = (alloc_uninit(np * h * w), 1.0 / (h * w) as f32);
         let gx_len = gx.len();
-        par_planes_init(&mut gx, np, h * w, h * w, gx_len, || (), |_, pl, gp| gp.fill(g[pl] * inv));
+        par_planes_init(&mut gx, h * w, h * w, gx_len, || (), |_, pl, gp| gp.fill(g[pl] * inv));
         return gx;
     }
     let mut gx = alloc_zeroed(np * h * w);
     let (y_ranges, x_ranges) = adaptive_ranges(h, w, [oh, ow]);
     let (disjoint_x, gx_len) = (x_ranges.windows(2).all(|p| p[0].end <= p[1].start), gx.len());
-    par_planes_init(&mut gx, np, h * w, h * w, gx_len, Vec::new, |row_g, pl, gp| {
+    par_planes_init(&mut gx, h * w, h * w, gx_len, Vec::new, |row_g, pl, gp| {
         let gs = &g[pl * oh * ow..(pl + 1) * oh * ow];
         if disjoint_x {
             row_g.resize(w, 0.0);

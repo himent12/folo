@@ -1,8 +1,10 @@
 //! Nearest-neighbour 2D upsampling and backward, with specialized AVX2 2x2 fast paths.
 
 #[cfg(target_arch = "x86_64")]
-use super::has_avx2;
+use super::max_avx2::{dup_row2_avx2, upsample2x2_bwd_row_avx2};
 use super::{Planes, par_planes_init};
+#[cfg(target_arch = "x86_64")]
+use crate::cpu::has_avx2;
 use crate::cpu::{alloc_uninit, alloc_zeroed};
 
 /// Write `dst[2*i] = dst[2*i + 1] = src[i]` (and also `d1` when `TWO_ROWS = true`).
@@ -12,7 +14,7 @@ fn dup_row2<const TWO_ROWS: bool>(src: &[f32], d0: &mut [f32], d1: &mut [f32]) {
     // SAFETY: AVX2 detected when selected and lengths asserted above.
     let done = crate::cpu::simd_done!(
         x86: src.len() >= 8 && has_avx2() => unsafe { dup_row2_avx2::<TWO_ROWS>(src, d0, d1) },
-        wasm: src.len() >= 4 => super::wasm_simd::dup_row2_wasm::<TWO_ROWS>(src, d0, d1),
+        wasm: src.len() >= 4 => unsafe { super::wasm_simd::dup_row2_wasm::<TWO_ROWS>(src, d0, d1) },
     );
     for (i, &v) in src[done..].iter().enumerate() {
         let off = 2 * (done + i);
@@ -23,53 +25,10 @@ fn dup_row2<const TWO_ROWS: bool>(src: &[f32], d0: &mut [f32], d1: &mut [f32]) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn dup_row2_avx2<const TWO_ROWS: bool>(src: &[f32], d0: &mut [f32], d1: &mut [f32]) -> usize {
-    use std::arch::x86_64::*;
-    let (sc, _) = src.as_chunks::<8>();
-    for (idx, s) in sc.iter().enumerate() {
-        // SAFETY: `s` is 8 floats and `d0` (and `d1` when `TWO_ROWS`) have length `2 * src.len()`.
-        unsafe {
-            let v = _mm256_loadu_ps(s.as_ptr());
-            let (lo, hi) = (_mm256_unpacklo_ps(v, v), _mm256_unpackhi_ps(v, v));
-            let (o0, o1) = (_mm256_permute2f128_ps::<0x20>(lo, hi), _mm256_permute2f128_ps::<0x31>(lo, hi));
-            let p0 = d0.as_mut_ptr().add(idx * 16);
-            _mm256_storeu_ps(p0, o0);
-            _mm256_storeu_ps(p0.add(8), o1);
-            if TWO_ROWS {
-                let p1 = d1.as_mut_ptr().add(idx * 16);
-                _mm256_storeu_ps(p1, o0);
-                _mm256_storeu_ps(p1.add(8), o1);
-            }
-        }
-    }
-    sc.len() * 8
-}
-
 /// Write `dst[2*i] = dst[2*i + 1] = src[i]` for `i < src.len()`.
 #[inline]
 pub(super) fn duplicate_row2(src: &[f32], dst: &mut [f32]) {
     dup_row2::<false>(src, dst, &mut []);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn upsample2x2_bwd_row_avx2(r0: &[f32], r1: &[f32], dst: &mut [f32]) -> usize {
-    use std::arch::x86_64::*;
-    let ((dc, _), (r0c, _), (r1c, _)) =
-        (dst.as_chunks_mut::<8>(), r0.as_chunks::<16>(), r1.as_chunks::<16>());
-    for ((d, p0), p1) in dc.iter_mut().zip(r0c).zip(r1c) {
-        // SAFETY: `p0` and `p1` are 16 floats and `d` is 8 floats.
-        unsafe {
-            let hsum = |p: *const f32| {
-                let h = _mm256_hadd_ps(_mm256_loadu_ps(p), _mm256_loadu_ps(p.add(8)));
-                _mm256_castsi256_ps(_mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(h)))
-            };
-            _mm256_storeu_ps(d.as_mut_ptr(), _mm256_add_ps(hsum(p0.as_ptr()), hsum(p1.as_ptr())));
-        }
-    }
-    dc.len() * 8
 }
 
 pub(crate) fn upsample_nearest2d(x: &[f32], (np, h, w): Planes, [sh, sw]: [usize; 2]) -> Vec<f32> {
@@ -81,7 +40,6 @@ pub(crate) fn upsample_nearest2d(x: &[f32], (np, h, w): Planes, [sh, sw]: [usize
     let out_len = out.len();
     par_planes_init(
         &mut out,
-        np,
         oh * ow,
         oh * ow,
         out_len,
@@ -119,7 +77,6 @@ pub(crate) fn upsample_nearest2d_backward(g: &[f32], (np, h, w): Planes, [sh, sw
     let mut gx = if fast2 { alloc_uninit(np * h * w) } else { alloc_zeroed(np * h * w) };
     par_planes_init(
         &mut gx,
-        np,
         h * w,
         h * w,
         g.len(),
@@ -134,7 +91,7 @@ pub(crate) fn upsample_nearest2d_backward(g: &[f32], (np, h, w): Planes, [sh, sw
                     // SAFETY: AVX2 detected when selected.
                     let done = crate::cpu::simd_done!(
                         x86: w >= 8 && has_avx2() => unsafe { upsample2x2_bwd_row_avx2(r0, r1, dst) },
-                        wasm: w >= 4 => super::wasm_simd::upsample2x2_bwd_row_wasm(r0, r1, dst),
+                        wasm: w >= 4 => unsafe { super::wasm_simd::upsample2x2_bwd_row_wasm(r0, r1, dst) },
                     );
                     for x in done..w {
                         dst[x] = (r0[2 * x] + r0[2 * x + 1]) + (r1[2 * x] + r1[2 * x + 1]);

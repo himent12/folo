@@ -6,9 +6,11 @@ use std::cmp::Ordering;
 
 use rayon::prelude::*;
 
-#[cfg(target_arch = "x86_64")]
-use super::has_avx2;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use crate::cpu::simd_wasm;
 use crate::cpu::{PAR_MIN, alloc_uninit};
+#[cfg(target_arch = "x86_64")]
+use crate::cpu::{has_avx2, simd_avx2};
 
 #[inline(always)]
 fn cmp_item<const LARGEST: bool>(a: &(f32, usize), b: &(f32, usize)) -> Ordering {
@@ -82,65 +84,35 @@ fn scan_scalar<const TOP1: bool, const LARGEST: bool>(src: &[f32], start: usize,
     }
 }
 
-/// 16-wide AVX2 threshold pre-filter for both `k == 1` (`TOP1 = true`) and bounded-`k` heap (`TOP1 = false`).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn scan_avx2<const TOP1: bool, const LARGEST: bool>(
-    src: &[f32],
-    start: usize,
-    buf: &mut [(f32, usize)],
-) {
-    use std::arch::x86_64::*;
-    let (mut thresh, d, mut i) = (_mm256_set1_ps(buf[0].0), src.len(), start);
-    // SAFETY: `i + 16 <= d` guarantees both 8-float unaligned loads and `get_unchecked` indices stay in `src`.
-    unsafe {
-        while i + 16 <= d {
-            let p = src.as_ptr().add(i);
-            let (v0, v1) = (_mm256_loadu_ps(p), _mm256_loadu_ps(p.add(8)));
-            let (r0, r1) = if LARGEST {
-                (_mm256_cmp_ps::<_CMP_LE_OQ>(v0, thresh), _mm256_cmp_ps::<_CMP_LE_OQ>(v1, thresh))
-            } else {
-                (_mm256_cmp_ps::<_CMP_GE_OQ>(v0, thresh), _mm256_cmp_ps::<_CMP_GE_OQ>(v1, thresh))
-            };
-            if _mm256_movemask_ps(_mm256_and_ps(r0, r1)) != 0xFF {
-                let masks = [
-                    ((!_mm256_movemask_ps(r0)) as u32 & 0xFF, 0usize),
-                    ((!_mm256_movemask_ps(r1)) as u32 & 0xFF, 8usize),
-                ];
-                drain_masks::<TOP1, LARGEST>(src, i, masks, buf, |v| thresh = _mm256_set1_ps(v));
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+macro_rules! define_topk_scan {
+    ($fn_name:ident, $v:ident, $lanes:literal, $step2:literal, $full:expr, $mask_expr:expr, [$(#[$meta:meta])*]) => {
+        $(#[$meta])*
+        unsafe fn $fn_name<const TOP1: bool, const LARGEST: bool>(src: &[f32], start: usize, buf: &mut [(f32, usize)]) {
+            let (mut thresh, d, mut i) = ($v!(splat buf[0].0), src.len(), start);
+            // SAFETY: `i + $step2 <= d` guarantees loads and `get_unchecked` stay in `src`.
+            unsafe {
+                while i + $step2 <= d {
+                    let p = src.as_ptr().add(i);
+                    let (v0, v1) = ($v!(ld p), $v!(ld p.add($lanes)));
+                    let (r0, r1) = if LARGEST { ($v!(le v0, thresh), $v!(le v1, thresh)) } else { ($v!(ge v0, thresh), $v!(ge v1, thresh)) };
+                    if ($mask_expr)($v!(and r0, r1)) != $full {
+                        let masks = [((!($mask_expr)(r0)) & $full, 0usize), ((!($mask_expr)(r1)) & $full, $lanes)];
+                        drain_masks::<TOP1, LARGEST>(src, i, masks, buf, |v| thresh = $v!(splat v));
+                    }
+                    i += $step2;
+                }
             }
-            i += 16;
+            scan_scalar::<TOP1, LARGEST>(src, i, buf);
         }
-    }
-    scan_scalar::<TOP1, LARGEST>(src, i, buf);
+    };
 }
 
+#[cfg(target_arch = "x86_64")]
+define_topk_scan!(scan_avx2, simd_avx2, 8, 16, 0xFFu32, |m| std::arch::x86_64::_mm256_movemask_ps(m) as u32, [#[target_feature(enable = "avx2")]]);
+
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn scan_wasm<const TOP1: bool, const LARGEST: bool>(src: &[f32], start: usize, buf: &mut [(f32, usize)]) {
-    use std::arch::wasm32::*;
-    let (mut thresh, d, mut i) = (f32x4_splat(buf[0].0), src.len(), start);
-    // SAFETY: `i + 8 <= d` guarantees both 4-float loads and `get_unchecked` indices stay in `src`.
-    unsafe {
-        while i + 8 <= d {
-            let p = src.as_ptr().add(i);
-            let (v0, v1) = (v128_load(p as *const v128), v128_load(p.add(4) as *const v128));
-            let (r0, r1) = if LARGEST {
-                (f32x4_le(v0, thresh), f32x4_le(v1, thresh))
-            } else {
-                (f32x4_ge(v0, thresh), f32x4_ge(v1, thresh))
-            };
-            if !i32x4_all_true(v128_and(r0, r1)) {
-                let masks = [
-                    ((!i32x4_bitmask(r0)) as u32 & 0xF, 0usize),
-                    ((!i32x4_bitmask(r1)) as u32 & 0xF, 4usize),
-                ];
-                drain_masks::<TOP1, LARGEST>(src, i, masks, buf, |v| thresh = f32x4_splat(v));
-            }
-            i += 8;
-        }
-    }
-    scan_scalar::<TOP1, LARGEST>(src, i, buf);
-}
+define_topk_scan!(scan_wasm, simd_wasm, 4, 8, 0xFu32, |m| std::arch::wasm32::i32x4_bitmask(m) as u32, []);
 
 #[inline]
 fn scan_candidates<const TOP1: bool, const LARGEST: bool>(
@@ -158,7 +130,8 @@ fn scan_candidates<const TOP1: bool, const LARGEST: bool>(
     let _ = avx2;
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if src.len() - start >= 8 {
-        return scan_wasm::<TOP1, LARGEST>(src, start, buf);
+        // SAFETY: `!buf.is_empty()`.
+        return unsafe { scan_wasm::<TOP1, LARGEST>(src, start, buf) };
     }
     scan_scalar::<TOP1, LARGEST>(src, start, buf);
 }

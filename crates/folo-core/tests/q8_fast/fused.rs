@@ -29,7 +29,6 @@ fn check_case(
     let ref_parts: Vec<(&[u32], &[Grid])> =
         parts.iter().zip(part_grids).map(|((_, q, _), g)| (q.as_slice(), g.as_slice())).collect();
     let expected = check_ref.then(|| {
-        let res = has_res.then_some((rq.as_slice(), res_g.as_slice()));
         ref_conv_parts(&RefConv {
             parts: &ref_parts,
             nhw,
@@ -38,7 +37,7 @@ fn check_case(
             geom,
             silu,
             decouple,
-            res,
+            res: has_res.then_some((rq.as_slice(), res_g.as_slice())),
             out_grids: &out_g,
         })
     });
@@ -75,11 +74,10 @@ fn check_split_parity(
     (silu, has_res): (bool, bool),
 ) {
     let ((c0, c1), hw) = ((g0.len(), g1.len()), h * w);
-    let c = c0 + c1;
-    let all_g: Vec<Grid> = g0.iter().chain(&g1).copied().collect();
+    let (c, all_g): (usize, Vec<Grid>) = (c0 + c1, g0.iter().chain(&g1).copied().collect());
     let (out_g, res_g) = (range_grids(o, -0.4, 0.0, 3.0, 0.05), range_grids(o, -0.6, 0.0, 2.0, 0.07));
-    let (_, x_all, z_all) = quant_rand(rng, n, c, hw, -0.3, 1.1, &all_g);
-    let (_, r_buf, _) = quant_rand(rng, n, o, hw, -0.4, 1.2, &res_g);
+    let ((_, x_all, z_all), (_, r_buf, _)) =
+        (quant_rand(rng, n, c, hw, -0.3, 1.1, &all_g), quant_rand(rng, n, o, hw, -0.4, 1.2, &res_g));
     let (wt, bias) = (rand_vec(rng, o * c, -0.25, 0.25), rand_vec(rng, o, -0.2, 0.2));
     let cv = QConv::new_parts(&wt, &bias, (o, c, 1), 1, 0, silu, &[&g0, &g1], true);
     assert_eq!(cv.num_parts(), 2);
@@ -97,18 +95,15 @@ fn check_split_parity(
 #[test]
 fn fused_conv_noncontiguous_and_rowband_fill_match_exact_reference() {
     let mut rng = Rng::seed(7009);
-    for &(n, c, o, h, w, k, s, pad, silu, has_res, check_ref) in &[
-        (1, 8, 8, 5, 1, 3, 1, 1, true, true, true),
-        (1, 8, 8, 5, 1, 3, 1, 1, false, true, true),
-        (1, 8, 8, 1, 73, 1, 1, 0, true, true, true),
-        (2, 12, 12, 20, 20, 3, 1, 1, true, true, true),
-        (1, 12, 12, 20, 20, 3, 1, 1, false, false, true),
-        (1, 16, 16, 40, 40, 3, 2, 1, true, true, true),
-        (1, 8, 8, 96, 96, 3, 2, 1, true, false, true),
-        (1, 8, 8, 128, 128, 3, 1, 1, true, false, false),
-        (1, 16, 16, 25, 29, 1, 1, 0, true, true, true),
-        (1, 16, 16, 25, 29, 1, 1, 0, false, true, true),
-    ] {
+    #[rustfmt::skip]
+    let cases = [
+        (1, 8, 8, 5, 1, 3, 1, 1, true, true, true),    (1, 8, 8, 5, 1, 3, 1, 1, false, true, true),
+        (1, 8, 8, 1, 73, 1, 1, 0, true, true, true),   (2, 12, 12, 20, 20, 3, 1, 1, true, true, true),
+        (1, 12, 12, 20, 20, 3, 1, 1, false, false, true), (1, 16, 16, 40, 40, 3, 2, 1, true, true, true),
+        (1, 8, 8, 96, 96, 3, 2, 1, true, false, true), (1, 8, 8, 128, 128, 3, 1, 1, true, false, false),
+        (1, 16, 16, 25, 29, 1, 1, 0, true, true, true), (1, 16, 16, 25, 29, 1, 1, 0, false, true, true),
+    ];
+    for &(n, c, o, h, w, k, s, pad, silu, has_res, check_ref) in &cases {
         let g = [range_grids(c, -0.4, -0.05, 2.5, 0.0)];
         let tag = format!("single {n},{c}->{o},{h}x{w},k{k}s{s}");
         check_case(&mut rng, (n, h, w), &g, (o, k, s, pad), (silu, false, has_res, check_ref), &[1, 8], &tag);
@@ -130,19 +125,15 @@ fn fused_conv_noncontiguous_and_rowband_fill_match_exact_reference() {
 #[test]
 fn fused_3x3_strip_and_multipart_1x1_match_exact_reference() {
     let mut rng = Rng::seed(7012);
-    // 1. k=3, s=2, p=1 rotating strip across tiny/odd/exact-VECS/multi-part/residual.
-    for &(n, c0, c1, o, h, w, silu, has_res) in &[
-        (1, 4, 0, 4, 1, 1, true, false),
-        (1, 4, 0, 4, 1, 49, true, false),
-        (2, 8, 0, 8, 2, 3, false, true),
-        (1, 8, 4, 12, 3, 55, false, true),
-        (1, 8, 0, 8, 8, 16, true, true),
-        (1, 8, 0, 8, 8, 32, false, true),
-        (1, 8, 0, 8, 8, 64, true, true),
-        (1, 8, 0, 8, 8, 80, true, false),
-        (2, 8, 4, 12, 29, 35, true, true),
-        (1, 16, 0, 16, 40, 41, false, true),
-    ] {
+    #[rustfmt::skip]
+    let s2_cases = [
+        (1, 4, 0, 4, 1, 1, true, false),   (1, 4, 0, 4, 1, 49, true, false),
+        (2, 8, 0, 8, 2, 3, false, true),   (1, 8, 4, 12, 3, 55, false, true),
+        (1, 8, 0, 8, 8, 16, true, true),   (1, 8, 0, 8, 8, 32, false, true),
+        (1, 8, 0, 8, 8, 64, true, true),   (1, 8, 0, 8, 8, 80, true, false),
+        (2, 8, 4, 12, 29, 35, true, true), (1, 16, 0, 16, 40, 41, false, true),
+    ];
+    for &(n, c0, c1, o, h, w, silu, has_res) in &s2_cases {
         let mut gs = vec![range_grids(c0, -0.4, 0.0, 2.0, 0.1)];
         if c1 > 0 {
             gs.push(range_grids(c1, -0.3, 0.0, 1.5, 0.1));
@@ -157,7 +148,6 @@ fn fused_3x3_strip_and_multipart_1x1_match_exact_reference() {
             &format!("s2 {h}x{w}"),
         );
     }
-    // 2. Large-input k=3, s=1, p=1 (> 384 KiB triggers s1 row-strip path).
     for &w in &[80usize, 81, 88] {
         let g = [range_grids(64, -0.3, 0.0, 1.8, 0.02)];
         check_case(
@@ -170,7 +160,6 @@ fn fused_3x3_strip_and_multipart_1x1_match_exact_reference() {
             &format!("s1 w={w}"),
         );
     }
-    // 3. Multi-part 1x1 inline (<= 8 parts) and fallback (9 parts).
     for &pc in &[2usize, 4, 8, 9] {
         let gs: Vec<_> = (0..pc).map(|p| range_grids(4, -0.3, 0.0, 1.5 + 0.1 * p as f32, 0.1)).collect();
         check_case(
@@ -183,7 +172,6 @@ fn fused_3x3_strip_and_multipart_1x1_match_exact_reference() {
             &format!("1x1 {pc}-part"),
         );
     }
-    // 4. Decoupled 1x1 QConv ([8, 8]) with mismatched xs partition ([4, 12]) falls back cleanly.
     let gs = (lin_grids(8, 0.004, 0.0002, 20, 0), lin_grids(8, 0.04, 0.003, 90, 0));
     check_split_parity(&mut rng, (1, 7, 11), gs, 8, 1, (true, false));
 }
@@ -191,15 +179,14 @@ fn fused_3x3_strip_and_multipart_1x1_match_exact_reference() {
 #[test]
 fn packed_multipart_1x1_matches_unpacked_bit_exact() {
     let mut rng = Rng::seed(7099);
-    for &(n, h, w, c0, c1, o, thr, silu, has_res) in &[
-        (1, 32, 33, 16, 24, 20, 1, true, true),
-        (1, 17, 61, 16, 24, 20, 1, true, false),
-        (1, 32, 34, 16, 24, 20, 1, false, true),
-        (1, 19, 55, 16, 24, 20, 1, true, true),
-        (1, 40, 28, 16, 24, 20, 1, false, true),
-        (1, 29, 37, 64, 64, 64, 4, true, false),
+    #[rustfmt::skip]
+    let cases = [
+        (1, 32, 33, 16, 24, 20, 1, true, true),  (1, 17, 61, 16, 24, 20, 1, true, false),
+        (1, 32, 34, 16, 24, 20, 1, false, true), (1, 19, 55, 16, 24, 20, 1, true, true),
+        (1, 40, 28, 16, 24, 20, 1, false, true), (1, 29, 37, 64, 64, 64, 4, true, false),
         (2, 7, 59, 96, 100, 16, 1, true, true),
-    ] {
+    ];
+    for &(n, h, w, c0, c1, o, thr, silu, has_res) in &cases {
         let g0 =
             (0..c0).map(|i| Grid { scale: 0.004 + 0.0002 * i as f32, zero: 15 + (i % 7) as u8 }).collect();
         let g1 =

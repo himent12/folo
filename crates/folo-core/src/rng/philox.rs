@@ -5,7 +5,7 @@
 //! `max(|lo|, |hi|, hi - lo) * f32::EPSILON` for arbitrary `[lo, hi)` due to GPU FMA contraction) or 4
 //! Box-Muller normal values `(mean, std)`.
 
-use crate::cpu::{CHUNK, PAR_MIN, alloc_uninit, par_chunks};
+use crate::cpu::{CHUNK, PAR_MIN, alloc_uninit, run_par_chunks};
 use crate::{CpuStorage, DType, Error, Result, Storage};
 
 /// Philox-4x32 multiplier 0.
@@ -45,31 +45,16 @@ pub fn philox_block(key: u64, offset: u64, block: u64) -> [u32; 4] {
     philox4x32_10([c as u32, (c >> 32) as u32, 0, 0], [key as u32, (key >> 32) as u32])
 }
 
-fn f16_next_up(h: half::f16) -> Option<half::f16> {
+fn f16_step(h: half::f16, up: bool) -> Option<half::f16> {
     if h.to_f32() == 0.0 {
-        return Some(half::f16::from_bits(0x0001));
+        return Some(half::f16::from_bits(if up { 0x0001 } else { 0x8001 }));
     }
     let b = h.to_bits();
-    if b == 0x7bff {
+    if b == if up { 0x7bff } else { 0xfbff } {
         return None;
     }
-    if h.is_sign_positive() {
-        Some(half::f16::from_bits(b + 1))
-    } else {
-        let nb = b - 1;
-        Some(if nb == 0x8000 { half::f16::ZERO } else { half::f16::from_bits(nb) })
-    }
-}
-
-fn f16_next_down(h: half::f16) -> Option<half::f16> {
-    if h.to_f32() == 0.0 {
-        return Some(half::f16::from_bits(0x8001));
-    }
-    let b = h.to_bits();
-    if b == 0xfbff {
-        return None;
-    }
-    if h.is_sign_negative() { Some(half::f16::from_bits(b + 1)) } else { Some(half::f16::from_bits(b - 1)) }
+    let nb = if h.is_sign_positive() == up { b + 1 } else { b - 1 };
+    Some(if up && nb == 0x8000 { half::f16::ZERO } else { half::f16::from_bits(nb) })
 }
 
 fn f16_ceil(x: f32) -> Option<half::f16> {
@@ -80,7 +65,7 @@ fn f16_ceil(x: f32) -> Option<half::f16> {
         return Some(half::f16::MIN);
     }
     let h = half::f16::from_f32(x);
-    if h.to_f32() < x { f16_next_up(h) } else { Some(h) }
+    if h.to_f32() < x { f16_step(h, true) } else { Some(h) }
 }
 
 fn f16_strict_below(x: f32) -> Option<half::f16> {
@@ -91,7 +76,7 @@ fn f16_strict_below(x: f32) -> Option<half::f16> {
         return Some(half::f16::MAX);
     }
     let h = half::f16::from_f32(x);
-    if h.to_f32() >= x { f16_next_down(h) } else { Some(h) }
+    if h.to_f32() >= x { f16_step(h, false) } else { Some(h) }
 }
 
 /// Validate `[lo, hi)` for `dtype` and return `(lo_clamp, hi_clamp)` in `f32` such that clamping a
@@ -132,32 +117,18 @@ pub fn uniform_clamp_bounds(dtype: DType, lo: f32, hi: f32) -> Result<(f32, f32)
 #[inline(always)]
 fn uniform_block(w: [u32; 4], lo: f32, hi: f32, lo_clamp: f32, hi_clamp: f32) -> [f32; 4] {
     let span = hi - lo;
-    [
-        (lo + span * ((w[0] >> 8) as f32 * INV_2_24)).clamp(lo_clamp, hi_clamp),
-        (lo + span * ((w[1] >> 8) as f32 * INV_2_24)).clamp(lo_clamp, hi_clamp),
-        (lo + span * ((w[2] >> 8) as f32 * INV_2_24)).clamp(lo_clamp, hi_clamp),
-        (lo + span * ((w[3] >> 8) as f32 * INV_2_24)).clamp(lo_clamp, hi_clamp),
-    ]
+    w.map(|v| (lo + span * ((v >> 8) as f32 * INV_2_24)).clamp(lo_clamp, hi_clamp))
 }
 
 #[inline(always)]
 fn normal_block(w: [u32; 4], mean: f32, std: f32) -> [f32; 4] {
-    let u1_a = 1.0 - (w[0] >> 8) as f32 * INV_2_24;
-    let u2_a = (w[1] >> 8) as f32 * INV_2_24;
-    let r_a = (-2.0 * u1_a.ln()).sqrt();
-    let th_a = std::f32::consts::TAU * u2_a;
-
-    let u1_b = 1.0 - (w[2] >> 8) as f32 * INV_2_24;
-    let u2_b = (w[3] >> 8) as f32 * INV_2_24;
-    let r_b = (-2.0 * u1_b.ln()).sqrt();
-    let th_b = std::f32::consts::TAU * u2_b;
-
-    [
-        mean + std * (r_a * th_a.cos()),
-        mean + std * (r_a * th_a.sin()),
-        mean + std * (r_b * th_b.cos()),
-        mean + std * (r_b * th_b.sin()),
-    ]
+    let pair = |a: u32, b: u32| {
+        let r = (-2.0 * (1.0 - (a >> 8) as f32 * INV_2_24).ln()).sqrt();
+        let th = std::f32::consts::TAU * ((b >> 8) as f32 * INV_2_24);
+        (mean + std * (r * th.cos()), mean + std * (r * th.sin()))
+    };
+    let ((x0, x1), (x2, x3)) = (pair(w[0], w[1]), pair(w[2], w[3]));
+    [x0, x1, x2, x3]
 }
 
 fn fill_blocks<T: Copy + Send>(
@@ -167,7 +138,8 @@ fn fill_blocks<T: Copy + Send>(
     make: impl Fn([u32; 4]) -> [T; 4] + Sync,
 ) {
     debug_assert_eq!(CHUNK % 4, 0);
-    let fill_chunk = |chunk_idx: usize, chunk: &mut [T]| {
+    let par = out.len() >= PAR_MIN;
+    run_par_chunks(out, CHUNK, par, |chunk_idx, chunk| {
         let base_block = (chunk_idx * (CHUNK / 4)) as u64;
         let (full, tail) = chunk.as_chunks_mut::<4>();
         for (i, dst) in full.iter_mut().enumerate() {
@@ -177,12 +149,7 @@ fn fill_blocks<T: Copy + Send>(
             let vals = make(philox_block(key, offset, base_block + full.len() as u64));
             tail.copy_from_slice(&vals[..tail.len()]);
         }
-    };
-    if out.len() >= PAR_MIN {
-        par_chunks(out, CHUNK, &fill_chunk);
-    } else {
-        fill_chunk(0, out);
-    }
+    });
 }
 
 /// Fill `out` with deterministic Philox-4x32-10 uniform samples in `[lo, hi)`.
@@ -208,6 +175,29 @@ pub fn fill_normal_f16(out: &mut [half::f16], mean: f32, std: f32, key: u64, off
     fill_blocks(out, key, offset, |w| normal_block(w, mean, std).map(half::f16::from_f32));
 }
 
+fn cpu_rand_storage(
+    op: &'static str,
+    dtype: DType,
+    len: usize,
+    key: u64,
+    offset: u64,
+    make: impl Fn([u32; 4]) -> [f32; 4] + Sync,
+) -> Result<Storage> {
+    match dtype {
+        DType::F32 => {
+            let mut v = alloc_uninit(len);
+            fill_blocks(&mut v, key, offset, make);
+            Ok(Storage::Cpu(CpuStorage::F32(v)))
+        }
+        DType::F16 => {
+            let mut v = vec![half::f16::ZERO; len];
+            fill_blocks(&mut v, key, offset, |w| make(w).map(half::f16::from_f32));
+            Ok(Storage::Cpu(CpuStorage::F16(v)))
+        }
+        _ => Err(Error::UnsupportedDType { op, dtype }),
+    }
+}
+
 /// CPU [`crate::backend::Backend::rand_uniform_philox`] implementation.
 pub(crate) fn cpu_rand_uniform(
     dtype: DType,
@@ -218,21 +208,7 @@ pub(crate) fn cpu_rand_uniform(
     offset: u64,
 ) -> Result<Storage> {
     let (lo_c, hi_c) = uniform_clamp_bounds(dtype, lo, hi)?;
-    match dtype {
-        DType::F32 => {
-            let mut v = alloc_uninit(len);
-            fill_blocks(&mut v, key, offset, |w| uniform_block(w, lo, hi, lo_c, hi_c));
-            Ok(Storage::Cpu(CpuStorage::F32(v)))
-        }
-        DType::F16 => {
-            let mut v = vec![half::f16::ZERO; len];
-            fill_blocks(&mut v, key, offset, |w| {
-                uniform_block(w, lo, hi, lo_c, hi_c).map(half::f16::from_f32)
-            });
-            Ok(Storage::Cpu(CpuStorage::F16(v)))
-        }
-        _ => Err(Error::UnsupportedDType { op: "rand_uniform_philox", dtype }),
-    }
+    cpu_rand_storage("rand_uniform_philox", dtype, len, key, offset, |w| uniform_block(w, lo, hi, lo_c, hi_c))
 }
 
 /// CPU [`crate::backend::Backend::rand_normal_philox`] implementation.
@@ -244,19 +220,7 @@ pub(crate) fn cpu_rand_normal(
     key: u64,
     offset: u64,
 ) -> Result<Storage> {
-    match dtype {
-        DType::F32 => {
-            let mut v = alloc_uninit(len);
-            fill_normal_f32(&mut v, mean, std, key, offset);
-            Ok(Storage::Cpu(CpuStorage::F32(v)))
-        }
-        DType::F16 => {
-            let mut v = vec![half::f16::ZERO; len];
-            fill_normal_f16(&mut v, mean, std, key, offset);
-            Ok(Storage::Cpu(CpuStorage::F16(v)))
-        }
-        _ => Err(Error::UnsupportedDType { op: "rand_normal_philox", dtype }),
-    }
+    cpu_rand_storage("rand_normal_philox", dtype, len, key, offset, |w| normal_block(w, mean, std))
 }
 
 #[cfg(test)]

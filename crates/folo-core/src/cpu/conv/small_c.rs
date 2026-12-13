@@ -8,7 +8,9 @@ use super::{ChannelEpilogue, ConvGeom, ConvInput, valid_cols, with_tls_scratch};
 #[cfg(target_arch = "x86_64")]
 use crate::backend::UnaryOp;
 use crate::cpu::elementwise::SendPtr;
-use crate::cpu::par_for;
+#[cfg(target_arch = "x86_64")]
+use crate::cpu::has_avx2_fma;
+use crate::cpu::run_par;
 
 const MAX_RETAINED_FLOATS: usize = 1 << 20;
 const SMALL_C: usize = 4;
@@ -39,7 +41,7 @@ pub(super) fn small_c_forward(
     let owp = g.ow.div_ceil(SMALL_C_TILE) * SMALL_C_TILE;
     let planes: Vec<Vec<&[f32]>> = (0..g.n).map(|img| x.planes(img, hw)).collect();
     #[cfg(target_arch = "x86_64")]
-    let avx2 = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+    let avx2 = has_avx2_fma();
     let (rows, threads) = (g.n * g.oh, rayon::current_num_threads().max(1));
     #[cfg(target_arch = "x86_64")]
     let fast_s2k3p1_avx2 = avx2
@@ -179,12 +181,7 @@ pub(super) fn small_c_forward(
             }
         });
     };
-    let tasks = rows.div_ceil(band);
-    if 2 * g.n * g.o * ohw * k >= SMALL_C_PAR_FLOPS {
-        par_for(tasks, &task);
-    } else {
-        (0..tasks).for_each(task);
-    }
+    run_par(rows.div_ceil(band), 2 * g.n * g.o * ohw * k >= SMALL_C_PAR_FLOPS, task);
 }
 
 /// The `K x owp` taps of output row `oy`.
@@ -431,7 +428,7 @@ mod small_c_tests {
     #[test]
     fn small_c_matches_the_gemm_path_bit_for_bit() {
         let p = |stride, padding, dilation| Conv2dParams { stride, padding, dilation, groups: 1 };
-        let cases = [
+        for (i, (n, c, hw, o, k, prm)) in [
             (1, 3, [640, 640], 16, [3, 3], p([2, 2], [1, 1], [1, 1])),
             (2, 3, [320, 384], 16, [3, 3], p([2, 2], [1, 1], [1, 1])),
             (2, 3, [33, 35], 7, [3, 3], p([2, 2], [1, 1], [1, 1])),
@@ -445,8 +442,10 @@ mod small_c_tests {
             (1, 2, [1, 1], 2, [5, 5], p([1, 1], [2, 2], [1, 1])),
             (2, 1, [4, 3], 3, [5, 7], p([1, 1], [2, 3], [1, 1])),
             (1, 3, [3, 2], 2, [3, 5], p([2, 2], [1, 3], [1, 1])),
-        ];
-        for (i, (n, c, hw, o, k, prm)) in cases.into_iter().enumerate() {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let g = geom(n, c, hw, o, k, prm);
             assert!(uses_small_c(&g), "case {i}");
             let (x, wt) = (data(n * c * hw[0] * hw[1], 1 + i as u32), data(o * g.kdim(), 100 + i as u32));

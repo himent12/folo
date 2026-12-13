@@ -7,7 +7,9 @@ use super::depthwise::{depthwise_backward_input, dw_iy, precompute_kx_cols};
 use super::{ConvGeom, conv2d_forward, for_each_image};
 use crate::backend::Conv2dParams;
 use crate::cpu::gemm::{Strided, gemm_ex};
-use crate::cpu::par_chunks;
+#[cfg(target_arch = "x86_64")]
+use crate::cpu::has_avx2;
+use crate::cpu::run_par_chunks;
 
 fn transposed_dx(g: &ConvGeom) -> bool {
     !g.is_depthwise()
@@ -67,11 +69,8 @@ pub(crate) fn conv2d_backward_input(gy: &[f32], wt: &[f32], gx: &mut [f32], g: &
             }
         }
     };
-    if flipped.len() >= crate::cpu::PAR_MIN {
-        par_chunks(&mut flipped, 8 * og * khw, &|i, c| block((i, c)));
-    } else {
-        flipped.chunks_mut(8 * og * khw).enumerate().for_each(block);
-    }
+    let flen = flipped.len();
+    run_par_chunks(&mut flipped, 8 * og * khw, flen >= crate::cpu::PAR_MIN, |i, c| block((i, c)));
     let [dh, dw] = g.p.dilation;
     let tg = ConvGeom {
         n: g.n,
@@ -116,7 +115,7 @@ fn col2im(col: &[f32], gx: &mut [f32], g: &ConvGeom, parallel: bool) {
     let ([sh, sw], [ph, _], [dh, _]) = (g.p.stride, g.p.padding, g.p.dilation);
     let kx_cols = precompute_kx_cols(g);
     #[cfg(target_arch = "x86_64")]
-    let avx2 = std::is_x86_feature_detected!("avx2");
+    let avx2 = has_avx2();
     let plane = |(ci, gxp): (usize, &mut [f32])| {
         for r in 0..khw {
             let (ky, (d, cols)) = (r / g.kw, &kx_cols[r % g.kw]);
@@ -152,9 +151,5 @@ fn col2im(col: &[f32], gx: &mut [f32], g: &ConvGeom, parallel: bool) {
             }
         }
     };
-    if parallel {
-        par_chunks(gx, hw, &|i, c| plane((i, c)));
-    } else {
-        gx.chunks_mut(hw).enumerate().for_each(plane);
-    }
+    run_par_chunks(gx, hw, parallel, |i, c| plane((i, c)));
 }

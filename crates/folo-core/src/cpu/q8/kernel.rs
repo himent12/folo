@@ -40,115 +40,55 @@ pub(super) fn split_w_i8(w: i32) -> (i32, i32) {
     (ev as i32, od as i32)
 }
 
-#[derive(Clone, Copy)]
-enum ActiveKernel {
-    #[cfg(target_arch = "x86_64")]
-    Avx512VnniZmm,
-    #[cfg(target_arch = "x86_64")]
-    AvxVnni,
-    #[cfg(target_arch = "x86_64")]
-    Avx512Vnni,
-    #[cfg(target_arch = "x86_64")]
-    Avx2,
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    WasmSimd128,
-    Scalar,
-}
-
-fn active_kernel() -> ActiveKernel {
-    static K: OnceLock<ActiveKernel> = OnceLock::new();
+fn active_kernel() -> (QKernel, &'static str, bool) {
+    static K: OnceLock<(QKernel, &'static str, bool)> = OnceLock::new();
     *K.get_or_init(|| {
         #[cfg(target_arch = "x86_64")]
         {
             if uses_avx512_vnni_zmm() {
-                return ActiveKernel::Avx512VnniZmm;
-            }
-            if uses_avx_vnni() {
-                return ActiveKernel::AvxVnni;
-            }
-            if uses_avx512_vnni() {
-                return ActiveKernel::Avx512Vnni;
-            }
-            if uses_avx2_kernel() {
-                return ActiveKernel::Avx2;
+                return (kernel_avx512vnni_zmm_entry, "AVX-512 VNNI (512-bit)", true);
+            } else if uses_avx_vnni() {
+                return (kernel_vnni_entry, "AVX-VNNI", true);
+            } else if uses_avx512_vnni() {
+                return (kernel_avx512vnni_entry, "AVX-512 VNNI", true);
+            } else if uses_avx2_kernel() {
+                return (kernel_avx2_entry, "AVX2", false);
             }
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         if uses_wasm_simd() {
-            return ActiveKernel::WasmSimd128;
+            return (super::wasm_simd::kernel_wasm_simd128, "Wasm SIMD128", false);
         }
-        ActiveKernel::Scalar
+        (kernel_scalar, "portable", false)
     })
 }
 
 /// The kernel in use: 512-bit AVX-512 VNNI, AVX-VNNI, AVX-512 VNNI (256-bit VL), exact AVX2 (`vpmaddwd`),
 /// Wasm SIMD128 (`i32x4_dot_i16x8`), or portable scalar.
 pub(crate) fn kernel() -> QKernel {
-    match active_kernel() {
-        #[cfg(target_arch = "x86_64")]
-        ActiveKernel::Avx512VnniZmm => kernel_avx512vnni_zmm_entry,
-        #[cfg(target_arch = "x86_64")]
-        ActiveKernel::AvxVnni => kernel_vnni_entry,
-        #[cfg(target_arch = "x86_64")]
-        ActiveKernel::Avx512Vnni => kernel_avx512vnni_entry,
-        #[cfg(target_arch = "x86_64")]
-        ActiveKernel::Avx2 => kernel_avx2_entry,
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        ActiveKernel::WasmSimd128 => super::wasm_simd::kernel_wasm_simd128,
-        ActiveKernel::Scalar => kernel_scalar,
-    }
+    active_kernel().0
 }
 
 /// Human-readable name of the active int8 micro-kernel (`"AVX-512 VNNI (512-bit)"`, `"AVX-VNNI"`,
 /// `"AVX-512 VNNI"`, `"AVX2"`, `"Wasm SIMD128"`, or `"portable"`).
 pub fn kernel_name() -> &'static str {
-    match active_kernel() {
-        #[cfg(target_arch = "x86_64")]
-        ActiveKernel::Avx512VnniZmm => "AVX-512 VNNI (512-bit)",
-        #[cfg(target_arch = "x86_64")]
-        ActiveKernel::AvxVnni => "AVX-VNNI",
-        #[cfg(target_arch = "x86_64")]
-        ActiveKernel::Avx512Vnni => "AVX-512 VNNI",
-        #[cfg(target_arch = "x86_64")]
-        ActiveKernel::Avx2 => "AVX2",
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        ActiveKernel::WasmSimd128 => "Wasm SIMD128",
-        ActiveKernel::Scalar => "portable",
-    }
+    active_kernel().1
 }
 
 /// True when the int8 kernels run on hardware VNNI (`vpdpbusd` via AVX-512 VNNI or AVX-VNNI).
 pub fn uses_vnni() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        matches!(
-            active_kernel(),
-            ActiveKernel::Avx512VnniZmm | ActiveKernel::AvxVnni | ActiveKernel::Avx512Vnni
-        )
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    active_kernel().2
 }
 
-macro_rules! cached_flag {
-    ($(#[$meta:meta])* $vis:vis fn $name:ident() -> bool { $($body:tt)* }) => {
-        $(#[$meta])*
+macro_rules! cached_flags {
+    ($($(#[$m:meta])* $vis:vis fn $name:ident() => $body:expr;)*) => {$(
+        $(#[$m])*
         $vis fn $name() -> bool {
             static V: OnceLock<bool> = OnceLock::new();
-            *V.get_or_init(|| { $($body)* })
+            *V.get_or_init(|| $body)
         }
-    };
+    )*};
 }
-
-cached_flag!(
-    /// True when the Wasm SIMD128 int8 kernels and C4 helpers are enabled (unless `FOLO_Q8_SCALAR` is set).
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    pub(crate) fn uses_wasm_simd() -> bool {
-        std::env::var_os("FOLO_Q8_SCALAR").is_none()
-    }
-);
 
 #[cfg(target_arch = "x86_64")]
 fn allow_simd(allow_vnni: bool) -> bool {
@@ -156,51 +96,36 @@ fn allow_simd(allow_vnni: bool) -> bool {
         && (!allow_vnni || std::env::var_os("FOLO_Q8_NO_VNNI").is_none())
 }
 
-cached_flag!(
-    #[cfg(target_arch = "x86_64")]
-    pub(super) fn uses_avx512_vnni_zmm() -> bool {
-        allow_simd(true)
-            && std::env::var_os("FOLO_Q8_NO_AVX512").is_none()
-            && std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-            && std::is_x86_feature_detected!("avx512f")
-            && std::is_x86_feature_detected!("avx512bw")
-            && std::is_x86_feature_detected!("avx512vl")
-            && std::is_x86_feature_detected!("avx512vnni")
-    }
-);
+cached_flags! {
+    /// True when the Wasm SIMD128 int8 kernels and C4 helpers are enabled (unless `FOLO_Q8_SCALAR` is set).
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    pub(crate) fn uses_wasm_simd() => std::env::var_os("FOLO_Q8_SCALAR").is_none();
 
-cached_flag!(
     #[cfg(target_arch = "x86_64")]
-    pub(super) fn uses_avx_vnni() -> bool {
-        allow_simd(true) && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avxvnni")
-    }
-);
+    pub(super) fn uses_avx512_vnni_zmm() => allow_simd(true)
+        && std::env::var_os("FOLO_Q8_NO_AVX512").is_none()
+        && crate::cpu::has_avx2_fma()
+        && std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("avx512vl")
+        && std::is_x86_feature_detected!("avx512vnni");
 
-cached_flag!(
     #[cfg(target_arch = "x86_64")]
-    pub(super) fn uses_avx512_vnni() -> bool {
-        allow_simd(true)
-            && std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("avx512vnni")
-            && std::is_x86_feature_detected!("avx512vl")
-    }
-);
+    pub(super) fn uses_avx_vnni() => allow_simd(true) && crate::cpu::has_avx2() && std::is_x86_feature_detected!("avxvnni");
 
-cached_flag!(
     #[cfg(target_arch = "x86_64")]
-    fn uses_avx2_kernel() -> bool {
-        allow_simd(false) && std::is_x86_feature_detected!("avx2")
-    }
-);
+    pub(super) fn uses_avx512_vnni() => allow_simd(true)
+        && crate::cpu::has_avx2()
+        && std::is_x86_feature_detected!("avx512vnni")
+        && std::is_x86_feature_detected!("avx512vl");
 
-cached_flag!(
+    #[cfg(target_arch = "x86_64")]
+    fn uses_avx2_kernel() => allow_simd(false) && crate::cpu::has_avx2();
+
     /// True when the epilogue runs its AVX2 + FMA form (unless `FOLO_Q8_SCALAR` is set).
     #[cfg(target_arch = "x86_64")]
-    pub(crate) fn uses_avx2() -> bool {
-        allow_simd(false) && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
-    }
-);
+    pub(crate) fn uses_avx2() => allow_simd(false) && crate::cpu::has_avx2_fma();
+}
 
 /// The portable kernel.
 ///
@@ -243,7 +168,7 @@ unsafe fn kernel_avx512vnni_zmm_entry(
 
 #[cfg(target_arch = "x86_64")]
 macro_rules! define_kernel_256 {
-    ($fn_name:ident, $entry_name:ident, feature = $feat:literal, dp_mode = $dp_mode:ident, unroll4 = $unroll4:literal) => {
+    ($fn_name:ident, $entry_name:ident, $feat:literal, $dp_mode:ident, $unroll4:literal) => {
         unsafe fn $entry_name(ks: usize, a: *const i32, rows: *const *const u32, col: usize, acc: &mut Tile) {
             // SAFETY: selected only after detecting `$feat`; pointer contract is forwarded.
             unsafe { $fn_name(ks, a, rows, col, acc) }
@@ -296,23 +221,11 @@ macro_rules! define_kernel_256 {
 }
 
 #[cfg(target_arch = "x86_64")]
-define_kernel_256!(
-    kernel_vnni,
-    kernel_vnni_entry,
-    feature = "avx2,avxvnni",
-    dp_mode = avxvnni,
-    unroll4 = true
-);
+define_kernel_256!(kernel_vnni, kernel_vnni_entry, "avx2,avxvnni", avxvnni, true);
 #[cfg(target_arch = "x86_64")]
-define_kernel_256!(
-    kernel_avx512vnni,
-    kernel_avx512vnni_entry,
-    feature = "avx2,avx512vnni,avx512vl",
-    dp_mode = avx512vnni,
-    unroll4 = true
-);
+define_kernel_256!(kernel_avx512vnni, kernel_avx512vnni_entry, "avx2,avx512vnni,avx512vl", avx512vnni, true);
 #[cfg(target_arch = "x86_64")]
-define_kernel_256!(kernel_avx2, kernel_avx2_entry, feature = "avx2", dp_mode = avx2, unroll4 = false);
+define_kernel_256!(kernel_avx2, kernel_avx2_entry, "avx2", avx2, false);
 
 /// Fold one part's finished `i32` tile into `dst`: `dst[r][j] = (acc[r][j] - corr[r]) * scale[r] + dst[r][j]`.
 /// Scalar, AVX2, and Wasm SIMD128 execute the exact same operations in the same order.
@@ -455,34 +368,46 @@ impl Epi<'_> {
         self.apply_scalar::<true>(None, Some(tile), n, res, q, f);
     }
 
-    fn apply_full_impl<const FROM_F32: bool>(
+    /// Shared full-`NR` epilogue writer (`DIRECT_U8 = true` writes straight to `q_ptr` with a dummy `f`).
+    ///
+    /// # Safety
+    /// `q_ptr` is writable for `NR` words when `Out::U8`; `res_ptr` is readable for `NR` words when `res.is_some()`.
+    unsafe fn apply_raw_impl<const FROM_F32: bool, const DIRECT_U8: bool>(
         &self,
         acc: Option<&Tile>,
         tile: Option<&TileF32>,
-        res: &[u32; NR],
-        q: &mut [u32; NR],
+        res_ptr: *const u32,
+        q_ptr: *mut u32,
         f: &mut [[f32; NR]; MR],
     ) {
         #[cfg(target_arch = "x86_64")]
         if uses_avx2() {
             let ap = acc.map_or(std::ptr::null(), |a| a.as_ptr() as *const i32);
             let tp = tile.map_or(std::ptr::null(), |t| t.as_ptr() as *const f32);
-            // SAFETY: AVX2 and FMA were detected.
-            return unsafe { self.apply_avx2_ptr::<FROM_F32>(ap, tp, res.as_ptr(), q.as_mut_ptr(), f) };
+            // SAFETY: AVX2+FMA detected; pointers guaranteed by caller.
+            return unsafe { self.apply_avx2_ptr::<FROM_F32>(ap, tp, res_ptr, q_ptr, f) };
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         if uses_wasm_simd() {
-            // SAFETY: `res` and `q` have length `NR`.
+            // SAFETY: pointers guaranteed by caller.
             return unsafe {
-                super::wasm_simd::apply_epi_wasm::<FROM_F32>(self, acc, tile, res.as_ptr(), q.as_mut_ptr(), f)
+                super::wasm_simd::apply_epi_wasm::<FROM_F32>(self, acc, tile, res_ptr, q_ptr, f)
             };
         }
-        self.apply_scalar::<FROM_F32>(acc, tile, NR, res, q, f);
+        let (mut resw, mut qw) = ([0u32; NR], [0u32; NR]);
+        if !DIRECT_U8 || self.res.is_some() {
+            // SAFETY: `res_ptr` is readable for `NR` words.
+            unsafe { std::ptr::copy_nonoverlapping(res_ptr, resw.as_mut_ptr(), NR) };
+        }
+        self.apply_scalar::<FROM_F32>(acc, tile, NR, &resw, &mut qw, f);
+        // SAFETY: `q_ptr` is writable for `NR` words.
+        unsafe { std::ptr::copy_nonoverlapping(qw.as_ptr(), q_ptr, NR) };
     }
 
     /// [`Epi::apply`] for all `NR` columns, vectorised when the CPU has AVX2+FMA or Wasm SIMD128; the same bits.
     pub(crate) fn apply_full(&self, acc: &Tile, res: &[u32; NR], q: &mut [u32; NR], f: &mut [[f32; NR]; MR]) {
-        self.apply_full_impl::<false>(Some(acc), None, res, q, f);
+        // SAFETY: `res` and `q` have length `NR`.
+        unsafe { self.apply_raw_impl::<false, false>(Some(acc), None, res.as_ptr(), q.as_mut_ptr(), f) };
     }
 
     /// [`Epi::apply_f32`] for all `NR` columns, vectorised when the CPU has AVX2+FMA or Wasm SIMD128; the same bits.
@@ -493,7 +418,8 @@ impl Epi<'_> {
         q: &mut [u32; NR],
         f: &mut [[f32; NR]; MR],
     ) {
-        self.apply_full_impl::<true>(None, Some(tile), res, q, f);
+        // SAFETY: `res` and `q` have length `NR`.
+        unsafe { self.apply_raw_impl::<true, false>(None, Some(tile), res.as_ptr(), q.as_mut_ptr(), f) };
     }
 
     /// The AVX2 epilogue, 8 columns at a time (used directly by unit tests).
@@ -518,50 +444,13 @@ impl Epi<'_> {
         }
     }
 
-    /// Shared direct-to-`q_dst` full-tile writer for `acc` (`FROM_F32 = false`) or `tile` (`FROM_F32 = true`).
-    ///
-    /// # Safety
-    /// `q_dst` is writable for `NR` words; `res_ptr` is readable for `NR` words when `self.res.is_some()`.
-    unsafe fn apply_full_u8_direct_impl<const FROM_F32: bool>(
-        &self,
-        acc: Option<&Tile>,
-        tile: Option<&TileF32>,
-        res_ptr: *const u32,
-        q_dst: *mut u32,
-    ) {
-        let mut dummy = [[0f32; NR]; MR];
-        #[cfg(target_arch = "x86_64")]
-        if uses_avx2() {
-            let ap = acc.map_or(std::ptr::null(), |a| a.as_ptr() as *const i32);
-            let tp = tile.map_or(std::ptr::null(), |t| t.as_ptr() as *const f32);
-            // SAFETY: AVX2 and FMA were detected; pointers guaranteed by caller.
-            return unsafe { self.apply_avx2_ptr::<FROM_F32>(ap, tp, res_ptr, q_dst, &mut dummy) };
-        }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        if uses_wasm_simd() {
-            // SAFETY: pointers guaranteed by caller.
-            return unsafe {
-                super::wasm_simd::apply_epi_wasm::<FROM_F32>(self, acc, tile, res_ptr, q_dst, &mut dummy)
-            };
-        }
-        let mut resw = [0u32; NR];
-        if self.res.is_some() {
-            // SAFETY: `res_ptr` is readable for `NR` words.
-            unsafe { std::ptr::copy_nonoverlapping(res_ptr, resw.as_mut_ptr(), NR) };
-        }
-        let mut qw = [0u32; NR];
-        self.apply_scalar::<FROM_F32>(acc, tile, NR, &resw, &mut qw, &mut dummy);
-        // SAFETY: `q_dst` is writable for `NR` words.
-        unsafe { std::ptr::copy_nonoverlapping(qw.as_ptr(), q_dst, NR) };
-    }
-
     /// [`apply_full`] writing a full `NR`-word contiguous C4 tile directly to `q_dst` (skipping the `qw` copy).
     ///
     /// # Safety
     /// `q_dst` is writable for `NR` words; `res_ptr` is readable for `NR` words when `self.res.is_some()`.
     pub(crate) unsafe fn apply_full_u8_direct(&self, acc: &Tile, res_ptr: *const u32, q_dst: *mut u32) {
         // SAFETY: forwarded.
-        unsafe { self.apply_full_u8_direct_impl::<false>(Some(acc), None, res_ptr, q_dst) }
+        unsafe { self.apply_raw_impl::<false, true>(Some(acc), None, res_ptr, q_dst, &mut [[0f32; NR]; MR]) }
     }
 
     /// [`apply_f32_full`] writing a full `NR`-word contiguous C4 tile directly to `q_dst`.
@@ -575,7 +464,7 @@ impl Epi<'_> {
         q_dst: *mut u32,
     ) {
         // SAFETY: forwarded.
-        unsafe { self.apply_full_u8_direct_impl::<true>(None, Some(tile), res_ptr, q_dst) }
+        unsafe { self.apply_raw_impl::<true, true>(None, Some(tile), res_ptr, q_dst, &mut [[0f32; NR]; MR]) }
     }
 
     #[cfg(target_arch = "x86_64")]

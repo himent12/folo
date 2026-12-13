@@ -13,7 +13,9 @@ pub(crate) use topk::topk;
 use rayon::prelude::*;
 
 use super::elementwise::SendPtr;
-use super::{CHUNK, PAR_MIN, par_for};
+use super::{CHUNK, PAR_MIN, run_par};
+#[cfg(target_arch = "x86_64")]
+use super::{has_avx2, has_avx2_fma, simd_avx2};
 use crate::backend::ReduceOp;
 
 /// Column strip width for `inner > 1` variance reduction (1 KiB per stack accumulator, zero heap allocs).
@@ -22,27 +24,12 @@ const VAR_COL_TILE: usize = 256;
 /// Rows longer than this are reduced as fixed blocks whose partial results are combined by [`tree_combine`].
 pub(crate) const REDUCE_BLOCK: usize = 1 << 13;
 
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub(super) fn has_avx2() -> bool {
-    std::is_x86_feature_detected!("avx2")
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub(crate) fn has_avx2_fma() -> bool {
-    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
-}
-
 #[inline(always)]
 fn sum_term<const MODE: u8>(v: f32, mean: f32) -> f32 {
     match MODE {
         0 => v,
         1 => v * v,
-        _ => {
-            let d = v - mean;
-            d * d
-        }
+        _ => (v - mean) * (v - mean),
     }
 }
 
@@ -57,54 +44,136 @@ pub(super) fn finish_sum16<const MODE: u8>(mut acc: [f32; 16], rest: &[f32], mea
 /// 16-lane scalar block sum: `MODE = 0` (`sum(x)`), `1` (`sum(x^2)`), `2` (`sum((x - mean)^2)`).
 #[inline]
 fn sum_block_scalar<const MODE: u8>(x: &[f32], mean: f32) -> f32 {
-    let (mut acc, (chunks, rest)) = ([0f32; 16], x.as_chunks::<16>());
-    for c in chunks {
-        for i in 0..16 {
-            acc[i] += sum_term::<MODE>(c[i], mean);
-        }
+    let mut acc = [0f32; 16];
+    for c in x.chunks(16) {
+        acc.iter_mut().zip(c).for_each(|(a, &v)| *a += sum_term::<MODE>(v, mean));
     }
-    finish_sum16::<MODE>(acc, rest, mean)
+    acc.into_iter().sum()
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn sum_slice_avx2(x: &[f32]) -> f32 {
-    use std::arch::x86_64::*;
-    let ((chunks, rest), mut acc) = (x.as_chunks::<16>(), [0f32; 16]);
-    // SAFETY: `chunks` yields `&[f32; 16]`, `acc` is `[f32; 16]`, and AVX2 is enabled.
-    unsafe {
-        let (mut a0, mut a1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        for c in chunks {
-            a0 = _mm256_add_ps(a0, _mm256_loadu_ps(c.as_ptr()));
-            a1 = _mm256_add_ps(a1, _mm256_loadu_ps(c.as_ptr().add(8)));
-        }
-        _mm256_storeu_ps(acc.as_mut_ptr(), a0);
-        _mm256_storeu_ps(acc.as_mut_ptr().add(8), a1);
-    }
-    finish_sum16::<0>(acc, rest, 0.0)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn sum_sq_avx2_fma<const SUB_MEAN: bool>(x: &[f32], mean: f32) -> f32 {
-    use std::arch::x86_64::*;
-    let ((chunks, rest), mut acc) = (x.as_chunks::<16>(), [0f32; 16]);
-    // SAFETY: `chunks` yields `&[f32; 16]`, `acc` is `[f32; 16]`, and AVX2+FMA are enabled.
-    unsafe {
-        let (vm, mut a0, mut a1) = (_mm256_set1_ps(mean), _mm256_setzero_ps(), _mm256_setzero_ps());
-        for c in chunks {
-            let (mut d0, mut d1) = (_mm256_loadu_ps(c.as_ptr()), _mm256_loadu_ps(c.as_ptr().add(8)));
-            if SUB_MEAN {
-                (d0, d1) = (_mm256_sub_ps(d0, vm), _mm256_sub_ps(d1, vm));
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+macro_rules! define_reduce_simd {
+    (
+        $v:ident, lanes: $lanes:literal, k16: $k16:literal,
+        [$(#[$meta:meta])*], [$(#[$meta_fma:meta])*],
+        sum_blk: $sum_blk:ident, sum_sq: $sum_sq:ident, col_sum: $col_sum:ident,
+        col_sq: $col_sq:ident, minmax: $minmax:ident, col_mm: $col_mm:ident
+    ) => {
+        $(#[$meta])*
+        pub(super) unsafe fn $sum_blk(x: &[f32]) -> f32 {
+            let ((chunks, rest), mut acc) = (x.as_chunks::<16>(), [0f32; 16]);
+            // SAFETY: `chunks` yields `&[f32; 16]`, `acc` is `[f32; 16]`.
+            unsafe {
+                let mut a = [$v!(zero); $k16];
+                for c in chunks {
+                    for (k, ak) in a.iter_mut().enumerate() {
+                        *ak = $v!(add *ak, $v!(ld c.as_ptr().add(k * $lanes)));
+                    }
+                }
+                for (k, &ak) in a.iter().enumerate() {
+                    $v!(st acc.as_mut_ptr().add(k * $lanes), ak);
+                }
             }
-            a0 = _mm256_fmadd_ps(d0, d0, a0);
-            a1 = _mm256_fmadd_ps(d1, d1, a1);
+            crate::cpu::reduce::finish_sum16::<0>(acc, rest, 0.0)
         }
-        _mm256_storeu_ps(acc.as_mut_ptr(), a0);
-        _mm256_storeu_ps(acc.as_mut_ptr().add(8), a1);
-    }
-    if SUB_MEAN { finish_sum16::<2>(acc, rest, mean) } else { finish_sum16::<1>(acc, rest, 0.0) }
+
+        $(#[$meta_fma])*
+        pub(super) unsafe fn $sum_sq<const SUB_MEAN: bool>(x: &[f32], mean: f32) -> f32 {
+            let ((chunks, rest), mut acc) = (x.as_chunks::<16>(), [0f32; 16]);
+            // SAFETY: `chunks` yields `&[f32; 16]`, `acc` is `[f32; 16]`.
+            unsafe {
+                let (vm, mut a) = ($v!(splat mean), [$v!(zero); $k16]);
+                for c in chunks {
+                    for (k, ak) in a.iter_mut().enumerate() {
+                        let mut d = $v!(ld c.as_ptr().add(k * $lanes));
+                        if SUB_MEAN { d = $v!(sub d, vm); }
+                        *ak = $v!(fmadd d, d, *ak);
+                    }
+                }
+                for (k, &ak) in a.iter().enumerate() {
+                    $v!(st acc.as_mut_ptr().add(k * $lanes), ak);
+                }
+            }
+            if SUB_MEAN { crate::cpu::reduce::finish_sum16::<2>(acc, rest, mean) } else { crate::cpu::reduce::finish_sum16::<1>(acc, rest, 0.0) }
+        }
+
+        $(#[$meta])*
+        pub(super) unsafe fn $col_sum(dst: &mut [f32], row: &[f32]) -> usize {
+            let n = dst.len();
+            let (dp, rp) = (dst.as_mut_ptr(), row.as_ptr());
+            // SAFETY: caller asserted `dst.len() == row.len()` and `j + $lanes <= n`.
+            unsafe {
+                crate::cpu::simd_step_2x!(n, $lanes, |j| {
+                    $v!(st dp.add(j), $v!(add $v!(ld dp.add(j)), $v!(ld rp.add(j))));
+                })
+            }
+        }
+
+        $(#[$meta_fma])*
+        pub(super) unsafe fn $col_sq(dst: &mut [f32], row: &[f32], mean: &[f32]) -> usize {
+            let n = dst.len();
+            let (dp, rp, mp) = (dst.as_mut_ptr(), row.as_ptr(), mean.as_ptr());
+            // SAFETY: caller asserted equal slice lengths and `j + $lanes <= n`.
+            unsafe {
+                crate::cpu::simd_step_2x!(n, $lanes, |j| {
+                    let df = $v!(sub $v!(ld rp.add(j)), $v!(ld mp.add(j)));
+                    $v!(st dp.add(j), $v!(fmadd df, df, $v!(ld dp.add(j))));
+                })
+            }
+        }
+
+        $(#[$meta])*
+        pub(super) unsafe fn $minmax<const MAX: bool>(x: &[f32]) -> f32 {
+            let op = if MAX { crate::backend::ReduceOp::Max } else { crate::backend::ReduceOp::Min };
+            let (id, (chunks, rest)) = (crate::cpu::reduce::identity(op), x.as_chunks::<16>());
+            let mut acc = [id; 16];
+            // SAFETY: `chunks` yields `&[f32; 16]`, `acc` is `[f32; 16]`.
+            let found_nan = unsafe {
+                let (mut a, mut any_nan) = ([$v!(splat id); $k16], $v!(zero_mask));
+                for c in chunks {
+                    for (k, ak) in a.iter_mut().enumerate() {
+                        let vv = $v!(ld c.as_ptr().add(k * $lanes));
+                        any_nan = $v!(or_nan any_nan, vv);
+                        *ak = if MAX { $v!(max_acc *ak, vv) } else { $v!(min_acc *ak, vv) };
+                    }
+                }
+                if $v!(any_mask any_nan) {
+                    true
+                } else {
+                    for (k, &ak) in a.iter().enumerate() {
+                        $v!(st acc.as_mut_ptr().add(k * $lanes), ak);
+                    }
+                    false
+                }
+            };
+            if found_nan { crate::cpu::reduce::minmax_slice_scalar(op, x) } else { crate::cpu::reduce::finish_minmax16(op, acc, rest) }
+        }
+
+        $(#[$meta])*
+        pub(super) unsafe fn $col_mm<const MAX: bool>(dst: &mut [f32], row: &[f32]) -> usize {
+            let ((dc, _), (rc, _)) = (dst.as_chunks_mut::<$lanes>(), row.as_chunks::<$lanes>());
+            for (d, r) in dc.iter_mut().zip(rc) {
+                // SAFETY: `d` and `r` hold `$lanes` floats.
+                unsafe {
+                    let (a, vv) = ($v!(ld d.as_ptr()), $v!(ld r.as_ptr()));
+                    let m = if MAX { $v!(max_acc a, vv) } else { $v!(min_acc a, vv) };
+                    $v!(st d.as_mut_ptr(), $v!(select_nan vv, m));
+                }
+            }
+            dc.len() * $lanes
+        }
+    };
 }
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(super) use define_reduce_simd;
+
+#[cfg(target_arch = "x86_64")]
+define_reduce_simd!(
+    simd_avx2, lanes: 8, k16: 2,
+    [#[target_feature(enable = "avx2")]], [#[target_feature(enable = "avx2,fma")]],
+    sum_blk: sum_slice_avx2, sum_sq: sum_sq_avx2_fma, col_sum: col_sum_avx2,
+    col_sq: col_sq_diff_avx2_fma, minmax: minmax_slice_avx2, col_mm: col_minmax_avx2
+);
 
 #[inline]
 fn sum_block<const MODE: u8>(x: &[f32], mean: f32) -> f32 {
@@ -123,7 +192,14 @@ fn sum_block<const MODE: u8>(x: &[f32], mean: f32) -> f32 {
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if x.len() >= 16 {
-        return wasm_simd::sum_block_wasm::<MODE>(x, mean);
+        // SAFETY: `x.len() >= 16`.
+        return unsafe {
+            match MODE {
+                0 => wasm_simd::sum_slice_wasm(x),
+                1 => wasm_simd::sum_sq_wasm::<false>(x, 0.0),
+                _ => wasm_simd::sum_sq_wasm::<true>(x, mean),
+            }
+        };
     }
     sum_block_scalar::<MODE>(x, mean)
 }
@@ -146,44 +222,6 @@ pub(crate) fn sum_sq_diff_slice(x: &[f32], mean: f32) -> f32 {
     sum_block::<2>(x, mean)
 }
 
-/// 16-wide + 8-wide AVX2 column update loop over `0..n`, returning processed count `v8`.
-#[cfg(target_arch = "x86_64")]
-macro_rules! avx2_col16_8 {
-    ($n:expr, |$j:ident| $body:block) => {{
-        let (v16, v8, mut $j) = ($n / 16 * 16, $n / 8 * 8, 0usize);
-        while $j < v16 {
-            $body
-            {
-                let $j = $j + 8;
-                $body
-            }
-            $j += 16;
-        }
-        if $j < v8 {
-            $body
-        }
-        v8
-    }};
-}
-#[cfg(target_arch = "x86_64")]
-pub(super) use avx2_col16_8;
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn col_sum_avx2(dst: &mut [f32], row: &[f32]) -> usize {
-    use std::arch::x86_64::*;
-    let (dp, rp) = (dst.as_mut_ptr(), row.as_ptr());
-    // SAFETY: caller asserted `dst.len() == row.len()` and `j + 8 <= dst.len()`.
-    unsafe {
-        avx2_col16_8!(dst.len(), |j| {
-            _mm256_storeu_ps(
-                dp.add(j),
-                _mm256_add_ps(_mm256_loadu_ps(dp.add(j)), _mm256_loadu_ps(rp.add(j))),
-            );
-        })
-    }
-}
-
 /// Elementwise `dst[i] += src[i]`, AVX2-accelerated and bitwise identical to the scalar loop.
 #[inline]
 pub(crate) fn col_sum_slice(dst: &mut [f32], src: &[f32]) {
@@ -191,23 +229,9 @@ pub(crate) fn col_sum_slice(dst: &mut [f32], src: &[f32]) {
     // SAFETY: AVX2 detected when selected and lengths asserted above.
     let done = super::simd_done!(
         x86: dst.len() >= 8 && has_avx2() => unsafe { col_sum_avx2(dst, src) },
-        wasm: dst.len() >= 4 => wasm_simd::col_sum_wasm(dst, src),
+        wasm: dst.len() >= 4 => unsafe { wasm_simd::col_sum_wasm(dst, src) },
     );
     dst[done..].iter_mut().zip(&src[done..]).for_each(|(acc, &v)| *acc += v);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn col_sq_diff_avx2_fma(dst: &mut [f32], row: &[f32], mean: &[f32]) -> usize {
-    use std::arch::x86_64::*;
-    let (dp, rp, mp) = (dst.as_mut_ptr(), row.as_ptr(), mean.as_ptr());
-    // SAFETY: caller asserted equal slice lengths and `j + 8 <= dst.len()`.
-    unsafe {
-        avx2_col16_8!(dst.len(), |j| {
-            let df = _mm256_sub_ps(_mm256_loadu_ps(rp.add(j)), _mm256_loadu_ps(mp.add(j)));
-            _mm256_storeu_ps(dp.add(j), _mm256_fmadd_ps(df, df, _mm256_loadu_ps(dp.add(j))));
-        })
-    }
 }
 
 #[inline]
@@ -216,7 +240,7 @@ fn col_sq_diff_slice(dst: &mut [f32], row: &[f32], mean: &[f32]) {
     // SAFETY: AVX2+FMA detected when selected and lengths asserted above.
     let done = super::simd_done!(
         x86: dst.len() >= 8 && has_avx2_fma() => unsafe { col_sq_diff_avx2_fma(dst, row, mean) },
-        wasm: dst.len() >= 4 => wasm_simd::col_sq_diff_wasm(dst, row, mean),
+        wasm: dst.len() >= 4 => unsafe { wasm_simd::col_sq_diff_wasm(dst, row, mean) },
     );
     for ((acc, &v), &m) in dst[done..].iter_mut().zip(&row[done..]).zip(&mean[done..]) {
         let df = v - m;
@@ -230,13 +254,17 @@ pub(crate) fn split3(dims: &[usize], dim: usize) -> (usize, usize, usize) {
 }
 
 /// Combine `v` pairwise in a fixed order: `((v0 ∘ v1) ∘ (v2 ∘ v3)) ∘ ...`.
-pub(crate) fn tree_combine(mut v: Vec<f32>, comb: impl Fn(f32, f32) -> f32) -> Option<f32> {
+pub(crate) fn tree_combine<T>(mut v: Vec<T>, comb: impl Fn(T, T) -> T) -> Option<T> {
     while v.len() > 1 {
-        let half = v.len().div_ceil(2);
-        for i in 0..half {
-            v[i] = if 2 * i + 1 < v.len() { comb(v[2 * i], v[2 * i + 1]) } else { v[2 * i] };
+        let mut it = v.into_iter();
+        let mut next = Vec::with_capacity(it.len().div_ceil(2));
+        while let Some(a) = it.next() {
+            next.push(match it.next() {
+                Some(b) => comb(a, b),
+                None => a,
+            });
         }
-        v.truncate(half);
+        v = next;
     }
     v.pop()
 }
@@ -288,50 +316,6 @@ pub(super) fn minmax_slice_scalar(op: ReduceOp, x: &[f32]) -> f32 {
     finish_minmax16(op, acc, rest)
 }
 
-/// 16-way AVX2 Max/Min over a contiguous slice, bitwise identical to [`minmax_slice_scalar`].
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn minmax_slice_avx2<const MAX: bool>(x: &[f32]) -> f32 {
-    use std::arch::x86_64::*;
-    let op = if MAX { ReduceOp::Max } else { ReduceOp::Min };
-    let (id, (chunks, rest)) = (identity(op), x.as_chunks::<16>());
-    let mut acc = [id; 16];
-    // SAFETY: `chunks` yields `&[f32; 16]`, `acc` is `[f32; 16]`, and AVX2 is enabled.
-    let found_nan = unsafe {
-        let (mut a0, mut a1, mut any_nan) = (_mm256_set1_ps(id), _mm256_set1_ps(id), _mm256_setzero_ps());
-        for c in chunks {
-            let (v0, v1) = (_mm256_loadu_ps(c.as_ptr()), _mm256_loadu_ps(c.as_ptr().add(8)));
-            any_nan = _mm256_or_ps(any_nan, _mm256_cmp_ps::<_CMP_UNORD_Q>(v0, v1));
-            a0 = if MAX { _mm256_max_ps(v0, a0) } else { _mm256_min_ps(v0, a0) };
-            a1 = if MAX { _mm256_max_ps(v1, a1) } else { _mm256_min_ps(v1, a1) };
-        }
-        if _mm256_movemask_ps(any_nan) != 0 {
-            true
-        } else {
-            _mm256_storeu_ps(acc.as_mut_ptr(), a0);
-            _mm256_storeu_ps(acc.as_mut_ptr().add(8), a1);
-            false
-        }
-    };
-    if found_nan { minmax_slice_scalar(op, x) } else { finish_minmax16(op, acc, rest) }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn col_minmax_avx2<const MAX: bool>(dst: &mut [f32], row: &[f32]) -> usize {
-    use std::arch::x86_64::*;
-    let ((dc, _), (rc, _)) = (dst.as_chunks_mut::<8>(), row.as_chunks::<8>());
-    for (d, r) in dc.iter_mut().zip(rc) {
-        // SAFETY: `d` and `r` are `[f32; 8]` and AVX2 is enabled.
-        unsafe {
-            let (a, v) = (_mm256_loadu_ps(d.as_ptr()), _mm256_loadu_ps(r.as_ptr()));
-            let m = if MAX { _mm256_max_ps(v, a) } else { _mm256_min_ps(v, a) };
-            _mm256_storeu_ps(d.as_mut_ptr(), _mm256_blendv_ps(m, v, _mm256_cmp_ps::<_CMP_UNORD_Q>(v, v)));
-        }
-    }
-    dc.len() * 8
-}
-
 #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
 macro_rules! dispatch_minmax {
     ($op:expr, $($f:ident)::+, $($a:expr),+) => {
@@ -340,10 +324,11 @@ macro_rules! dispatch_minmax {
 }
 
 fn col_minmax_slice(op: ReduceOp, dst: &mut [f32], row: &[f32]) {
-    // SAFETY: AVX2 detected when selected.
+    assert_eq!(dst.len(), row.len());
+    // SAFETY: AVX2 detected when selected and lengths asserted above.
     let done = super::simd_done!(
         x86: dst.len() >= 8 && has_avx2() => unsafe { dispatch_minmax!(op, col_minmax_avx2, dst, row) },
-        wasm: dst.len() >= 4 => dispatch_minmax!(op, wasm_simd::col_minmax_wasm, dst, row),
+        wasm: dst.len() >= 4 => unsafe { dispatch_minmax!(op, wasm_simd::col_minmax_wasm, dst, row) },
     );
     dst[done..].iter_mut().zip(&row[done..]).for_each(|(acc, &v)| *acc = combine(op, *acc, v));
 }
@@ -360,7 +345,8 @@ fn reduce_block(op: ReduceOp, x: &[f32]) -> f32 {
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if x.len() >= 16 {
-        return dispatch_minmax!(op, wasm_simd::minmax_slice_wasm, x);
+        // SAFETY: `x.len() >= 16`.
+        return unsafe { dispatch_minmax!(op, wasm_simd::minmax_slice_wasm, x) };
     }
     minmax_slice_scalar(op, x)
 }
@@ -419,20 +405,14 @@ pub(super) fn run_col_tiles<T: Copy + Send>(
     f: impl Fn(usize, usize, &mut [T]) + Sync,
 ) {
     let tiles_per = inner.div_ceil(tile);
-    let total = outer * tiles_per;
     let optr = SendPtr(out.as_mut_ptr());
-    let run = |t: usize| {
+    run_par(outer * tiles_per, par, |t| {
         let (o, c0) = (t / tiles_per, (t % tiles_per) * tile);
-        let len = (inner - c0).min(tile);
         // SAFETY: each `(o, c0..c0 + len)` owns a disjoint slice of `out[0..outer * inner]`.
-        let dst = unsafe { std::slice::from_raw_parts_mut(optr.ptr().add(o * inner + c0), len) };
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(optr.ptr().add(o * inner + c0), (inner - c0).min(tile)) };
         f(o, c0, dst);
-    };
-    if par && total > 1 {
-        par_for(total, &run);
-    } else {
-        (0..total).for_each(run);
-    }
+    });
 }
 
 /// Reduce the middle dimension of `[outer, d, inner]`.

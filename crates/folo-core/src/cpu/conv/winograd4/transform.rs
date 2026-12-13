@@ -46,27 +46,25 @@ macro_rules! at_1d {
 pub(super) use at_1d;
 
 #[inline(always)]
-pub(super) fn bt_1d_scalar(d: [f32; 6]) -> [f32; 6] {
+fn s_fmadd(a: f32, b: f32, c: f32) -> f32 {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        bt_1d!(d; splat: |x: f32| x, add: |a, b| a + b, sub: |a, b| a - b, fmadd: |a, b, c| a * b + c, fmsub: |a, b, c| a * b - c, fnmadd: |a, b, c| c - a * b)
+        a * b + c
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
-        bt_1d!(d; splat: |x: f32| x, add: |a, b| a + b, sub: |a, b| a - b, fmadd: |a: f32, b, c| a.mul_add(b, c), fmsub: |a: f32, b, c: f32| a.mul_add(b, -c), fnmadd: |a: f32, b, c| (-a).mul_add(b, c))
+        a.mul_add(b, c)
     }
 }
 
 #[inline(always)]
+pub(super) fn bt_1d_scalar(d: [f32; 6]) -> [f32; 6] {
+    bt_1d!(d; splat: |x: f32| x, add: |a, b| a + b, sub: |a, b| a - b, fmadd: s_fmadd, fmsub: |a, b, c: f32| s_fmadd(a, b, -c), fnmadd: |a: f32, b, c| s_fmadd(-a, b, c))
+}
+
+#[inline(always)]
 pub(super) fn at_1d_scalar(m: [f32; 6]) -> [f32; 4] {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        at_1d!(m; splat: |x: f32| x, add: |a, b| a + b, sub: |a, b| a - b, fmadd: |a, b, c| a * b + c)
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        at_1d!(m; splat: |x: f32| x, add: |a, b| a + b, sub: |a, b| a - b, fmadd: |a: f32, b, c| a.mul_add(b, c))
-    }
+    at_1d!(m; splat: |x: f32| x, add: |a, b| a + b, sub: |a, b| a - b, fmadd: s_fmadd)
 }
 
 /// Shared F(4x4) input transform scaffolding across scalar, AVX2+SSE, and Wasm SIMD128.

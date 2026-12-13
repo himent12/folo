@@ -200,23 +200,21 @@ impl Node {
 
 impl Drop for Node {
     fn drop(&mut self) {
-        let mut stack: Vec<Arc<Node>> = Vec::new();
-        for edge in self.inputs.drain(..) {
-            if let EdgeTarget::Node(child) = edge.target {
-                stack.push(child);
+        fn drain_node(n: &mut Node, stack: &mut Vec<Arc<Node>>) {
+            for edge in n.inputs.drain(..) {
+                if let EdgeTarget::Node(child) = edge.target {
+                    stack.push(child);
+                }
             }
+            // Drop `state` after moving child `Arc<Node>`s onto `stack` so any non-detached `Tensor`
+            // captured by a backward closure decrements its child `Arc<Node>` without recursing.
+            let _ = n.state.get_mut().unwrap_or_else(|e| e.into_inner()).take();
         }
-        // Drop `state` after moving child `Arc<Node>`s onto `stack` so any non-detached `Tensor`
-        // captured by a backward closure decrements its child `Arc<Node>` without recursing.
-        let _ = self.state.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+        let mut stack = Vec::new();
+        drain_node(self, &mut stack);
         while let Some(arc) = stack.pop() {
             if let Some(mut n) = Arc::into_inner(arc) {
-                for edge in n.inputs.drain(..) {
-                    if let EdgeTarget::Node(child) = edge.target {
-                        stack.push(child);
-                    }
-                }
-                let _ = n.state.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+                drain_node(&mut n, &mut stack);
             }
         }
     }
@@ -319,23 +317,22 @@ fn check_saved_versions(op: &'static str, saved: &[(Arc<StorageCell>, u64)]) -> 
     Ok(())
 }
 
-pub(crate) fn backward(root: &Tensor, seed: Tensor) -> Result<Grads> {
+fn prepare_backward(op: &'static str, root: &Tensor, seed: &Tensor) -> Result<Graph> {
     if !root.requires_grad() {
-        return Err(Error::Autograd("backward() on a tensor that does not require grad".into()));
+        return Err(Error::Autograd(format!("{op}() on a tensor that does not require grad")));
     }
-    check_shape_eq("backward", root.shape(), seed.shape())?;
+    check_shape_eq(op, root.shape(), seed.shape())?;
+    Ok(topo_order(root))
+}
+
+pub(crate) fn backward(root: &Tensor, seed: Tensor) -> Result<Grads> {
     let _guard = no_grad();
-    let graph = topo_order(root);
-    run_backward(graph, seed, false)
+    run_backward(prepare_backward("backward", root, &seed)?, seed, false)
 }
 
 pub(crate) fn backward_consuming(root: Tensor, seed: Tensor) -> Result<Grads> {
-    if !root.requires_grad() {
-        return Err(Error::Autograd("backward_consuming() on a tensor that does not require grad".into()));
-    }
-    check_shape_eq("backward_consuming", root.shape(), seed.shape())?;
     let _guard = no_grad();
-    let graph = topo_order(&root);
+    let graph = prepare_backward("backward_consuming", &root, &seed)?;
     drop(root);
     run_backward(graph, seed, true)
 }
@@ -359,23 +356,15 @@ fn run_backward(mut graph: Graph, seed: Tensor, consuming: bool) -> Result<Grads
             continue;
         };
         let owned_node;
-        let node: &Node = if consuming {
+        let node_opt: Option<&Node> = if consuming {
             owned_node = graph.nodes[u].take_node();
-            match owned_node.as_deref() {
-                Some(n) => n,
-                None => {
-                    out.0.insert(graph.nodes[u].id, g);
-                    continue;
-                }
-            }
+            owned_node.as_deref()
         } else {
-            match graph.nodes[u].node() {
-                Some(n) => n.as_ref(),
-                None => {
-                    out.0.insert(graph.nodes[u].id, g);
-                    continue;
-                }
-            }
+            graph.nodes[u].node().map(Arc::as_ref)
+        };
+        let Some(node) = node_opt else {
+            out.0.insert(graph.nodes[u].id, g);
+            continue;
         };
         let gins = if consuming {
             let BackwardState { saved, backward } = node.take_state()?;

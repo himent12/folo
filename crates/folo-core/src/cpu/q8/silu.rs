@@ -69,23 +69,14 @@ pub fn silu_q8(x: f32) -> f32 {
     let x = maxps(-85.0, x);
     let u = maxps(x * NEG_LOG2_E, -124.0);
     let z = u + MAGIC_EXP;
-    let n = z - MAGIC_EXP;
-    let f = u - n;
+    let f = u - (z - MAGIC_EXP);
     let f2 = f * f;
-    let p01 = fmadd(C1, f, C0);
-    let p23 = fmadd(C3, f, C2);
-    let p45 = fmadd(C5, f, C4);
-    let p2345 = fmadd(p45, f2, p23);
-    let p = fmadd(p2345, f2, p01);
-    let e = p * f32::from_bits(z.to_bits() << 23);
-    let d = 1.0 + e;
+    let p = fmadd(fmadd(fmadd(C5, f, C4), f2, fmadd(C3, f, C2)), f2, fmadd(C1, f, C0));
+    let d = 1.0 + p * f32::from_bits(z.to_bits() << 23);
     let r0 = f32::from_bits(RECIP_MAGIC.wrapping_sub(d.to_bits()));
     let e0 = fmadd(-d, r0, 1.0);
-    let u2 = fmadd(r0, e0, r0);
-    let e2 = e0 * e0;
-    let t2 = fmadd(e2, e2, e2);
-    let r = fmadd(u2, t2, u2);
-    x * r
+    let (u2, e2) = (fmadd(r0, e0, r0), e0 * e0);
+    x * fmadd(u2, fmadd(e2, e2, e2), u2)
 }
 
 /// Shared 2-vector Estrin degree-5 SiLU body for x86-64 AVX2 (`__m256`) and AVX-512 (`__m512`), keeping both
@@ -100,35 +91,39 @@ macro_rules! impl_silu_x2 {
         castps_si = $castps_si:ident, castsi_ps = $castsi_ps:ident,
         slli_epi32 = $slli_epi32:ident, sub_epi32 = $sub_epi32:ident
     ) => {{
+        use $crate::cpu::q8::silu::*;
         let [v0, v1] = $x;
-        let min_x = $set1_ps(-85.0);
+        let (min_x, nlog2e, u_lo, magic, one) =
+            ($set1_ps(-85.0), $set1_ps(NEG_LOG2_E), $set1_ps(-124.0), $set1_ps(MAGIC_EXP), $set1_ps(1.0));
         let (x0, x1) = ($max_ps(min_x, v0), $max_ps(min_x, v1));
-        let (nlog2e, u_lo) = ($set1_ps($crate::cpu::q8::silu::NEG_LOG2_E), $set1_ps(-124.0));
         let (u0, u1) = ($max_ps($mul_ps(x0, nlog2e), u_lo), $max_ps($mul_ps(x1, nlog2e), u_lo));
-        let magic = $set1_ps($crate::cpu::q8::silu::MAGIC_EXP);
         let (z0, z1) = ($add_ps(u0, magic), $add_ps(u1, magic));
         let (f0, f1) = ($sub_ps(u0, $sub_ps(z0, magic)), $sub_ps(u1, $sub_ps(z1, magic)));
         let (f2_0, f2_1) = ($mul_ps(f0, f0), $mul_ps(f1, f1));
-        let (c5, c4) = ($set1_ps($crate::cpu::q8::silu::C5), $set1_ps($crate::cpu::q8::silu::C4));
+        let (c5, c4) = ($set1_ps(C5), $set1_ps(C4));
         let (p45_0, p45_1) = ($fmadd_ps(c5, f0, c4), $fmadd_ps(c5, f1, c4));
-        let (c3, c2) = ($set1_ps($crate::cpu::q8::silu::C3), $set1_ps($crate::cpu::q8::silu::C2));
+        let (c3, c2) = ($set1_ps(C3), $set1_ps(C2));
         let (p23_0, p23_1) = ($fmadd_ps(c3, f0, c2), $fmadd_ps(c3, f1, c2));
-        let (c1, c0) = ($set1_ps($crate::cpu::q8::silu::C1), $set1_ps($crate::cpu::q8::silu::C0));
+        let (c1, c0) = ($set1_ps(C1), $set1_ps(C0));
         let (p01_0, p01_1) = ($fmadd_ps(c1, f0, c0), $fmadd_ps(c1, f1, c0));
-        let (p2345_0, p2345_1) = ($fmadd_ps(p45_0, f2_0, p23_0), $fmadd_ps(p45_1, f2_1, p23_1));
-        let (p0, p1) = ($fmadd_ps(p2345_0, f2_0, p01_0), $fmadd_ps(p2345_1, f2_1, p01_1));
-        let e0 = $mul_ps(p0, $castsi_ps($slli_epi32::<23>($castps_si(z0))));
-        let e1 = $mul_ps(p1, $castsi_ps($slli_epi32::<23>($castps_si(z1))));
-        let one = $set1_ps(1.0);
-        let (d0, d1) = ($add_ps(one, e0), $add_ps(one, e1));
-        let rmagic = $set1_epi32($crate::cpu::q8::silu::RECIP_MAGIC as i32);
-        let r0_0 = $castsi_ps($sub_epi32(rmagic, $castps_si(d0)));
-        let r0_1 = $castsi_ps($sub_epi32(rmagic, $castps_si(d1)));
+        let (p0, p1) = (
+            $fmadd_ps($fmadd_ps(p45_0, f2_0, p23_0), f2_0, p01_0),
+            $fmadd_ps($fmadd_ps(p45_1, f2_1, p23_1), f2_1, p01_1),
+        );
+        let (d0, d1) = (
+            $add_ps(one, $mul_ps(p0, $castsi_ps($slli_epi32::<23>($castps_si(z0))))),
+            $add_ps(one, $mul_ps(p1, $castsi_ps($slli_epi32::<23>($castps_si(z1))))),
+        );
+        let rmagic = $set1_epi32(RECIP_MAGIC as i32);
+        let (r0_0, r0_1) =
+            ($castsi_ps($sub_epi32(rmagic, $castps_si(d0))), $castsi_ps($sub_epi32(rmagic, $castps_si(d1))));
         let (err0, err1) = ($fnmadd_ps(d0, r0_0, one), $fnmadd_ps(d1, r0_1, one));
         let (u2_0, u2_1) = ($fmadd_ps(r0_0, err0, r0_0), $fmadd_ps(r0_1, err1, r0_1));
         let (e2_0, e2_1) = ($mul_ps(err0, err0), $mul_ps(err1, err1));
-        let (t2_0, t2_1) = ($fmadd_ps(e2_0, e2_0, e2_0), $fmadd_ps(e2_1, e2_1, e2_1));
-        let (r0, r1) = ($fmadd_ps(u2_0, t2_0, u2_0), $fmadd_ps(u2_1, t2_1, u2_1));
+        let (r0, r1) = (
+            $fmadd_ps(u2_0, $fmadd_ps(e2_0, e2_0, e2_0), u2_0),
+            $fmadd_ps(u2_1, $fmadd_ps(e2_1, e2_1, e2_1), u2_1),
+        );
         [$mul_ps(x0, r0), $mul_ps(x1, r1)]
     }};
 }
