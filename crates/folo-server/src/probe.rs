@@ -1,11 +1,4 @@
-//! `POST /api/system/benchmark`: a few seconds of training and inference on synthetic data, recorded in the
-//! throughput table next to what real runs and predictions measure (docs/API.md, *Throughput and estimates*).
-//!
-//! Training: folo-vision's trainer on a procedural shapes split (rendered on demand, so the loader renders instead
-//! of decoding files), stopped once the training share of the budget has passed (or at the epoch's last batch, so it
-//! never validates); the first 30% of that window is warm-up and left out. Inference: a randomly initialised model
-//! through the predictor on one JPEG of the same generator, decoded on every call like an upload to
-//! `/api/predict`, after 3 warm-up calls.
+//! `POST /api/system/benchmark`: short synthetic training and inference throughput probe.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,20 +20,16 @@ use crate::throughput::{
     InferKey, InferSample, Throughput, TrainKey, TrainSample, WINDOW, infer_row, train_row,
 };
 
-/// Shortest and longest measuring budget, seconds.
+/// Allowed measuring budget in seconds.
 pub const BUDGET_S: std::ops::RangeInclusive<f64> = 1.0..=10.0;
-/// Share of the budget that trains (the rest predicts).
 const TRAIN_SHARE: f64 = 0.6;
-/// Share of the training window left out as warm-up.
 const WARMUP_SHARE: f64 = 0.3;
-/// Images of the synthetic training split (the probe stops at its last batch at the latest).
 const IMAGES: usize = 8192;
-/// Most predictions measured.
 const MAX_PREDICTIONS: usize = 500;
 
-/// `400 invalid_body` for settings outside the probe's limits.
+/// Validates benchmark probe settings (`400 invalid_body` on out-of-range fields).
 pub fn check(req: &BenchmarkRequest) -> Result<()> {
-    let bad = |m: &str| Err(Error::new(StatusCode::BAD_REQUEST, "invalid_body", m.to_string()));
+    let bad = |m: &str| Err(Error::new(StatusCode::BAD_REQUEST, "invalid_body", m));
     if !(64..=1280).contains(&req.imgsz) || !req.imgsz.is_multiple_of(32) {
         return bad("imgsz: must be a multiple of 32 in 64..=1280");
     }
@@ -57,7 +46,6 @@ fn classes() -> Vec<String> {
     ["circle", "square", "triangle"].map(String::from).to_vec()
 }
 
-/// Training: `(img/s, batches measured)`.
 fn train(req: &BenchmarkRequest, device: Device, budget: Duration) -> Result<(f64, u64)> {
     let data_err = |e: folo_data::DataError| Error::internal(format!("synthetic data: {e}"));
     let syn = SyntheticConfig {
@@ -65,7 +53,7 @@ fn train(req: &BenchmarkRequest, device: Device, budget: Duration) -> Result<(f6
         classes: classes(),
         imgsz: req.imgsz,
         val_fraction: 0.0,
-        ..SyntheticConfig::default()
+        ..Default::default()
     };
     let data = TrainData {
         train: Arc::new(SyntheticDataset::new(syn.clone(), Split::Train).map_err(data_err)?),
@@ -80,11 +68,10 @@ fn train(req: &BenchmarkRequest, device: Device, budget: Duration) -> Result<(f6
         imgsz: req.imgsz,
         device: device.to_string(),
         amp: req.amp,
-        ..folo_vision::TrainConfig::default()
+        ..Default::default()
     };
-    let stop = Arc::new(AtomicBool::new(false));
-    // (arrival, global step) of every step event.
-    let marks: Arc<Mutex<Vec<(Instant, u64, f32)>>> = Arc::default();
+    let (stop, marks) =
+        (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(Vec::<(Instant, u64, f32)>::new())));
     let (sink_stop, sink_marks) = (stop.clone(), marks.clone());
     let events = move |ev: &RunEvent| {
         if let RunEvent::Step(s) = ev {
@@ -100,11 +87,9 @@ fn train(req: &BenchmarkRequest, device: Device, budget: Duration) -> Result<(f6
         events: Some(Box::new(events)),
         step_interval: Duration::ZERO,
         stop,
-        ..TrainOptions::default()
+        ..Default::default()
     };
-    let mut trainer = Trainer::new(cfg, data, opts).map_err(engine_error)?;
-    trainer.run().map_err(engine_error)?;
-    drop(trainer);
+    Trainer::new(cfg, data, opts).map_err(engine_error)?.run().map_err(engine_error)?;
     let marks = marks.lock().unwrap();
     let (Some(first), Some(last)) = (marks.first(), marks.last()) else {
         return Err(Error::internal("the probe trained no batch"));
@@ -112,14 +97,12 @@ fn train(req: &BenchmarkRequest, device: Device, budget: Duration) -> Result<(f6
     let warm = first.0 + last.0.duration_since(first.0).mul_f64(WARMUP_SHARE);
     let from = marks.iter().find(|m| m.0 >= warm).filter(|m| m.1 < last.1).unwrap_or(first);
     if from.1 >= last.1 {
-        // A single batch: its own rate (warm-up included).
         return Ok((last.2 as f64, 1));
     }
-    let images = (last.1 - from.1) as f64 * req.batch as f64;
-    Ok((images / last.0.duration_since(from.0).as_secs_f64().max(1e-9), last.1 - from.1))
+    let batches = last.1 - from.1;
+    Ok(((batches as f64 * req.batch as f64) / last.0.duration_since(from.0).as_secs_f64().max(1e-9), batches))
 }
 
-/// Inference: `(total ms, forward ms)` per measured call, and the precision it ran in.
 fn infer(
     req: &BenchmarkRequest,
     device: Device,
@@ -131,10 +114,13 @@ fn infer(
         FoloModel::new(ModelConfig::new(scale, classes().len()).map_err(nn_error)?).map_err(nn_error)?;
     model.set_imgsz(req.imgsz);
     let model = place_model(model, device).map_err(engine_error)?;
-    let cfg = PredictConfig { imgsz: req.imgsz, rect: true, ..PredictConfig::default() };
-    let p = Predictor::with_precision(model, cfg, precision).map_err(engine_error)?;
-    let syn =
-        SyntheticConfig { images: 1, classes: classes(), imgsz: req.imgsz, ..SyntheticConfig::default() };
+    let p = Predictor::with_precision(
+        model,
+        PredictConfig { imgsz: req.imgsz, rect: true, ..Default::default() },
+        precision,
+    )
+    .map_err(engine_error)?;
+    let syn = SyntheticConfig { images: 1, classes: classes(), imgsz: req.imgsz, ..Default::default() };
     let img = folo_data::synthetic::generate(&syn, 0)
         .map_err(|e| Error::internal(format!("synthetic data: {e}")))?;
     let jpeg = folo_data::encode(&img.image, ImageFormat::Jpeg(90))
@@ -150,17 +136,14 @@ fn infer(
     for _ in 0..3 {
         call()?;
     }
-    let t0 = Instant::now();
-    let mut out = Vec::new();
+    let (t0, mut out) = (Instant::now(), Vec::new());
     while (t0.elapsed() < budget || out.len() < 5) && out.len() < MAX_PREDICTIONS {
         out.push(call()?);
     }
-    let precision = if p.precision() == Precision::F16 { InferPrecision::F16 } else { InferPrecision::F32 };
-    Ok((out, precision))
+    Ok((out, if p.precision() == Precision::F16 { InferPrecision::F16 } else { InferPrecision::F32 }))
 }
 
-/// Runs the probe on `device` (training, then inference at `precision`) and records it in `throughput`. The caller
-/// holds the runs' probe gate.
+/// Runs the training + inference probe on `device` and records results in `throughput`.
 pub fn run(
     req: &BenchmarkRequest,
     device: Device,
@@ -168,23 +151,26 @@ pub fn run(
     throughput: &Throughput,
 ) -> Result<BenchmarkReport> {
     check(req)?;
-    let t0 = Instant::now();
-    let budget = Duration::from_secs_f64(req.budget_s);
-    let gpu = folo_gpu::context_for(device);
+    let (t0, budget, gpu) =
+        (Instant::now(), Duration::from_secs_f64(req.budget_s), folo_gpu::context_for(device));
     if let Some(c) = &gpu {
         c.reset_peak_memory();
     }
     let (ips, batches) = train(req, device, budget.mul_f64(TRAIN_SHARE))?;
-    let peak = gpu.as_ref().map(|c| c.pool_stats().peak_live_bytes);
     let id = engine::device_id(device);
-    let amp = req.amp && !device.is_cpu();
     let trained = throughput.record_train(TrainSample {
-        key: TrainKey { device: id.clone(), arch: req.arch, imgsz: req.imgsz, batch: req.batch, amp },
+        key: TrainKey {
+            device: id.clone(),
+            arch: req.arch,
+            imgsz: req.imgsz,
+            batch: req.batch,
+            amp: req.amp && !device.is_cpu(),
+        },
         phase: PhaseKind::Mosaic,
         train_imgs_per_s: Some(ips),
         val_imgs_per_s: None,
         startup_s: None,
-        peak_vram_bytes: peak,
+        peak_vram_bytes: gpu.as_ref().map(|c| c.pool_stats().peak_live_bytes),
         probe: true,
     });
     let (calls, precision) = infer(req, device, precision, budget.mul_f64(1.0 - TRAIN_SHARE))?;
@@ -195,12 +181,17 @@ pub fn run(
         precision,
         tensor_cores: engine::tensor_cores_on(device),
     };
-    let mut inferred = None;
-    for &(total_ms, inference_ms) in calls.iter().rev().take(WINDOW).rev() {
-        inferred = Some(throughput.record_infer(InferSample { key: key.clone(), total_ms, inference_ms }));
-    }
+    let inferred = calls
+        .iter()
+        .rev()
+        .take(WINDOW)
+        .rev()
+        .map(|&(total_ms, inference_ms)| {
+            throughput.record_infer(InferSample { key: key.clone(), total_ms, inference_ms })
+        })
+        .last()
+        .expect("at least 5 predictions");
     throughput.flush();
-    let inferred = inferred.expect("at least 5 predictions");
     let mut totals: Vec<f64> = calls.iter().map(|c| c.0).collect();
     totals.sort_by(f64::total_cmp);
     Ok(BenchmarkReport {

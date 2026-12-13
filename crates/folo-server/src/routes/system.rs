@@ -1,4 +1,4 @@
-//! `/api/health` and `/api/system`: health, system info, the throughput table and benchmark probes.
+//! `/api/health` and `/api/system`.
 
 use std::sync::Arc;
 
@@ -22,9 +22,8 @@ pub(super) async fn health(State(st): St) -> Json<Health> {
     })
 }
 
-/// The features both `/api/health` and `/api/system` report. Cheap: no hardware probe.
 fn features(st: &AppState) -> Vec<String> {
-    let always = [
+    const ALWAYS: &[&str] = &[
         folo_api::FEATURE_EXPORT_ONNX_SWITCHES,
         folo_api::FEATURE_QUEUE_CONTROL,
         folo_api::FEATURE_WEIGHTS_ONNX,
@@ -52,11 +51,11 @@ fn features(st: &AppState) -> Vec<String> {
         (benches, crate::store::FEATURE_BENCH_UPLOAD_SAFE),
         (benches, crate::store::FEATURE_BENCH_GENERATED_SOURCE),
     ];
-    always
+    ALWAYS
         .iter()
         .chain(st.store.features())
         .copied()
-        .chain(optional.into_iter().filter(|(on, _)| *on).map(|(_, f)| f))
+        .chain(optional.into_iter().filter_map(|(on, f)| on.then_some(f)))
         .map(str::to_string)
         .collect()
 }
@@ -72,7 +71,6 @@ pub(super) async fn system(State(st): St) -> Result<Json<SystemWithSimd>> {
     let prepare = st.clone();
     st.system_ready.ready(move || prepare_system(prepare)).await?;
     let (probe, store) = (st.probe.clone(), st.store.clone());
-    // `gpus` comes after the device (`capabilities`), which it puts first.
     let ((cpu, memory), capabilities, gpu_pool, gpus) = tokio::task::spawn_blocking(move || {
         (probe.sample(), store.capabilities(), store.gpu_pool(), store.gpus())
     })
@@ -90,7 +88,6 @@ pub(super) async fn system(State(st): St) -> Result<Json<SystemWithSimd>> {
     }))
 }
 
-/// Runs the slow parts of the first `/api/system` side by side on the blocking pool.
 async fn prepare_system(st: AppState) -> Result<()> {
     let (s1, s2, probe) = (st.store.clone(), st.store.clone(), st.probe.clone());
     let (d, a, c) = tokio::join!(
@@ -101,8 +98,6 @@ async fn prepare_system(st: AppState) -> Result<()> {
     d.and(a).and(c).map_err(|e| Error::internal(format!("task failed: {e}")))
 }
 
-/// `/api/system`'s one-time preparation, owned by the server so client disconnects never cancel it and concurrent
-/// requests share one run. Failed runs retry on the next request; successful runs never repeat.
 #[derive(Default)]
 pub(crate) struct Preparation {
     state: std::sync::Mutex<Prepared>,
@@ -119,7 +114,6 @@ enum Prepared {
 }
 
 impl Preparation {
-    /// Waits until preparation succeeds, starting it with `start` when idle.
     pub(crate) async fn ready<F>(self: &Arc<Self>, start: impl FnOnce() -> F) -> Result<()>
     where
         F: Future<Output = Result<()>> + Send + 'static,
@@ -145,11 +139,12 @@ impl Preparation {
         };
         #[cfg(test)]
         self.waiters.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let outcome = result
+        result
             .wait_for(Option::is_some)
             .await
-            .map_err(|_| Error::internal("the system preparation stopped without a result"))?;
-        outcome.clone().unwrap_or(Ok(()))
+            .map_err(|_| Error::internal("the system preparation stopped without a result"))?
+            .clone()
+            .unwrap_or(Ok(()))
     }
 }
 
@@ -195,18 +190,20 @@ mod tests {
             let burst: Vec<_> = (0..16).map(|_| tokio::spawn(system(State(st.clone())))).collect();
             wait_until(&st.probe.warm_ups, 1, "warm-ups").await;
             wait_until(&st.system_ready.waiters, 16, "waiters").await;
-            assert!(burst.iter().all(|c| !c.is_finished()), "a call answered before preparation ended");
+            assert!(burst.iter().all(|c| !c.is_finished()));
             drop(gate);
             for call in burst {
                 let Json(r) = tokio::time::timeout(WAIT_LIMIT, call).await.unwrap().unwrap().unwrap();
-                assert!(r.base.system.cpu.threads >= 1 && r.base.capabilities.is_some());
-                assert!(!r.cpu_simd.int8_kernel.is_empty());
+                assert!(
+                    r.base.system.cpu.threads >= 1
+                        && r.base.capabilities.is_some()
+                        && !r.cpu_simd.int8_kernel.is_empty()
+                );
             }
-            assert_eq!(st.probe.warm_ups.load(Ordering::SeqCst), 1);
             for _ in 0..3 {
                 assert!(system(State(st.clone())).await.is_ok());
             }
-            assert_eq!(st.probe.warm_ups.load(Ordering::SeqCst), 1, "prepared once");
+            assert_eq!(st.probe.warm_ups.load(Ordering::SeqCst), 1);
         });
     }
 
@@ -221,18 +218,20 @@ mod tests {
         assert!(first.await.unwrap_err().is_cancelled());
         let second = tokio::spawn(system(State(st.clone())));
         wait_until(&st.system_ready.waiters, 2, "waiters").await;
-        assert_eq!(st.probe.warm_ups.load(Ordering::SeqCst), 1, "a second preparation started");
+        assert_eq!(st.probe.warm_ups.load(Ordering::SeqCst), 1);
         drop(gate);
         let Json(r) = tokio::time::timeout(WAIT_LIMIT, second).await.unwrap().unwrap().unwrap();
-        assert!(r.base.system.cpu.threads >= 1 && r.base.capabilities.is_some());
-        assert!(!r.cpu_simd.int8_kernel.is_empty());
-        assert_eq!(st.probe.warm_ups.load(Ordering::SeqCst), 1, "prepared once");
+        assert!(
+            r.base.system.cpu.threads >= 1
+                && r.base.capabilities.is_some()
+                && !r.cpu_simd.int8_kernel.is_empty()
+        );
+        assert_eq!(st.probe.warm_ups.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn a_failed_preparation_is_run_again_and_a_successful_one_is_not() {
-        let prep = Arc::new(Preparation::default());
-        let runs = Arc::new(AtomicUsize::new(0));
+        let (prep, runs) = (Arc::new(Preparation::default()), Arc::new(AtomicUsize::new(0)));
         let run = |ok: bool| {
             let runs = runs.clone();
             move || async move {
@@ -242,11 +241,8 @@ mod tests {
             }
         };
         let (a, b) = tokio::join!(prep.ready(run(false)), prep.ready(run(true)));
-        assert!(a.is_err() && b.is_err(), "both waited for the one run, which failed");
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
-        assert!(prep.ready(run(true)).await.is_ok());
-        assert_eq!(runs.load(Ordering::SeqCst), 2);
-        assert!(prep.ready(run(false)).await.is_ok(), "done: not run again");
-        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert!(a.is_err() && b.is_err() && runs.load(Ordering::SeqCst) == 1);
+        assert!(prep.ready(run(true)).await.is_ok() && runs.load(Ordering::SeqCst) == 2);
+        assert!(prep.ready(run(false)).await.is_ok() && runs.load(Ordering::SeqCst) == 2);
     }
 }

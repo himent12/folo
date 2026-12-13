@@ -196,8 +196,6 @@ impl Ledger {
         self.change(id, |r| change(&mut r.instance))
     }
 
-    /// Atomically claim the first release request. A false result means the caller
-    /// must not attribute an existing termination to its own cleanup.
     pub fn begin_release(&self, id: &str) -> Result<bool> {
         self.edit(id, |r| {
             if !r.instance.status.is_alive() || r.instance.status == CloudInstanceStatus::Terminating {
@@ -214,8 +212,8 @@ impl Ledger {
         self.change(id, |r| {
             (r.instance.status, r.instance.error) = (CloudInstanceStatus::Terminated, None);
             if r.instance.ended.is_none() {
-                let end = self.last(r).filter(|_| was_gone).map_or(now, |l| now.min(l));
-                r.instance.ended = Some(rfc3339(end));
+                r.instance.ended =
+                    Some(rfc3339(self.last(r).filter(|_| was_gone).map_or(now, |l| now.min(l))));
             }
         })
     }

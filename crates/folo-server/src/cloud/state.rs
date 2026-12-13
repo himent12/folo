@@ -7,13 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use super::files;
 
-/// Final run outcome persisted until its cloud instance is released.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Outcome {
     pub status: RunStatus,
-    #[serde(default)]
     pub error: Option<String>,
-    #[serde(default)]
     pub error_code: Option<String>,
 }
 
@@ -27,12 +24,10 @@ impl Outcome {
     }
 }
 
-/// Private state of one cloud run (`token` is redacted in `Debug`).
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Private {
     pub instance_id: Option<String>,
-    /// Followers of this attempt. Only the leader needs their tokens, held in RAM on the worker.
     pub swarm_instances: Vec<String>,
     pub worker_url: Option<String>,
     pub tls_ca_pem: Option<String>,
@@ -50,7 +45,6 @@ pub(crate) struct Private {
     pub outcome: Option<Outcome>,
 }
 
-// Not derived: `token` is a credential and must never reach logs via `{:?}`.
 impl std::fmt::Debug for Private {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Private")
@@ -63,7 +57,6 @@ impl std::fmt::Debug for Private {
 }
 
 impl Private {
-    /// Loads `runs/<id>/cloud.json`, falling back to empty defaults when missing or corrupt.
     pub fn load(run_dir: &Path) -> Private {
         std::fs::read(run_dir.join("cloud.json"))
             .ok()
@@ -71,10 +64,8 @@ impl Private {
             .unwrap_or_default()
     }
 
-    /// Writes `runs/<id>/cloud.json` owner-only.
     pub fn save(&self, run_dir: &Path) {
-        let path = run_dir.join("cloud.json");
-        if let Err(e) = files::write_json_private(&path, self) {
+        if let Err(e) = files::write_json_private(&run_dir.join("cloud.json"), self) {
             tracing::warn!("{}", e.body.message);
         }
     }

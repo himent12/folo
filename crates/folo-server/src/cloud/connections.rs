@@ -18,7 +18,6 @@ fn is_plain(provider: Option<&CloudProvider>, key: &str) -> bool {
     provider.and_then(|p| p.fields.iter().find(|f| f.key == key)).is_some_and(|f| !f.secret)
 }
 
-/// Stored cloud connection including raw field values (`Debug` prints keys only).
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Stored {
     pub id: String,
@@ -26,15 +25,10 @@ pub(crate) struct Stored {
     pub name: String,
     pub created: String,
     pub status: CloudConnectionStatus,
-    #[serde(default)]
     pub account: Option<String>,
-    #[serde(default)]
     pub balance_usd: Option<f64>,
-    #[serde(default)]
     pub error: Option<String>,
-    #[serde(default)]
     pub note: Option<String>,
-    #[serde(default)]
     pub checked: Option<String>,
     values: BTreeMap<String, String>,
 }

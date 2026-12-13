@@ -90,31 +90,29 @@ impl Default for Tuning {
 }
 
 pub(crate) fn provider_error(provisions: bool) -> impl Fn(folo_cloud::Error) -> Error {
+    use folo_cloud::ErrorKind as K;
     move |e| {
         let code = e.code();
         let status = folo_api::codes::find(code)
             .and_then(|c| StatusCode::from_u16(c.status).ok())
             .unwrap_or(StatusCode::BAD_GATEWAY);
         let hint = match (e.kind, provisions) {
-            (folo_cloud::ErrorKind::Auth, true) => {
-                Some("check the credentials in the provider's console, then connect again")
-            }
-            (folo_cloud::ErrorKind::Auth, false) => {
-                Some("check the server's `--token` (or FOLO_TOKEN), then connect again")
-            }
-            (folo_cloud::ErrorKind::Unavailable, true) => {
-                Some("the provider's API did not answer as expected; try again")
-            }
-            (folo_cloud::ErrorKind::Unavailable, false) => {
+            (K::Auth, true) => Some("check the credentials in the provider's console, then connect again"),
+            (K::Auth, false) => Some("check the server's `--token` (or FOLO_TOKEN), then connect again"),
+            (K::Unavailable, true) => Some("the provider's API did not answer as expected; try again"),
+            (K::Unavailable, false) => {
                 Some("check that the server runs and that this machine can reach its address, then try again")
             }
-            (folo_cloud::ErrorKind::NoOffer, _) => {
+            (K::NoOffer, _) => {
                 Some("GET /api/cloud/connections/{id}/offers lists what the connection can run on now")
             }
             _ => None,
         };
         let err = Error::new(status, code, e.message);
-        hint.map_or(err.clone(), |h| err.hint(h))
+        match hint {
+            Some(h) => err.hint(h),
+            None => err,
+        }
     }
 }
 

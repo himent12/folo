@@ -1,11 +1,8 @@
-//! A minimal RGB rasteriser for mock images: gradients, value noise, and anti-aliased filled shapes.
-//!
-//! Shapes are given in *scene* coordinates and drawn through a uniform scale, so a thumbnail is rendered directly at
-//! its size instead of being downsampled from the full image.
+//! Minimal RGB rasteriser for mock images (gradients, value noise, anti-aliased shapes).
 
 use crate::util::mix64;
 
-/// An RGB8 image with a scene-to-pixel scale.
+/// RGB8 image with a scene-to-pixel scale.
 pub struct Canvas {
     /// Width in pixels.
     pub w: u32,
@@ -17,17 +14,16 @@ pub struct Canvas {
     pub px: Vec<u8>,
 }
 
-/// An RGB colour.
+/// RGB colour.
 pub type Rgb = [u8; 3];
 
 impl Canvas {
-    /// A black canvas of `w x h` pixels drawing scene coordinates times `scale`.
+    /// Allocates a black canvas of `w x h` pixels.
     pub fn new(w: u32, h: u32, scale: f32) -> Canvas {
         Canvas { w, h, scale, px: vec![0; w as usize * h as usize * 3] }
     }
 
-    /// Fills with a vertical gradient from `top` to `bottom` (pixel rows `y0..y1`), plus value noise of amplitude
-    /// `noise_amp` (0..255) and feature size `noise_cell` scene units.
+    /// Fills rows `y0..y1` with a vertical gradient and optional value noise.
     #[allow(clippy::too_many_arguments)]
     pub fn gradient(
         &mut self,
@@ -40,22 +36,20 @@ impl Canvas {
         seed: u64,
     ) {
         let (w, s) = (self.w as usize, self.scale);
-        let py0 = (y0 * s).max(0.0) as usize;
-        let py1 = ((y1 * s).ceil() as usize).min(self.h as usize);
-        let cell = (noise_cell * s).max(1.0);
-        let span = (py1 - py0).max(1) as f32;
+        let (py0, py1) = ((y0 * s).max(0.0) as usize, ((y1 * s).ceil() as usize).min(self.h as usize));
+        let (cell, span) = ((noise_cell * s).max(1.0), (py1 - py0).max(1) as f32);
         for y in py0..py1 {
             let t = (y - py0) as f32 / span;
             let base = [0, 1, 2].map(|c| top[c] as f32 + (bottom[c] as f32 - top[c] as f32) * t);
             let row = &mut self.px[y * w * 3..(y + 1) * w * 3];
             for x in 0..w {
-                let n = if noise_amp > 0.0 {
+                let d = if noise_amp > 0.0 {
                     let (fx, fy) = (x as f32 / cell, y as f32 / cell);
-                    0.65 * value_noise(fx, fy, seed) + 0.35 * value_noise(fx * 3.7, fy * 3.7, seed ^ 0x9e37)
+                    (0.65 * value_noise(fx, fy, seed) + 0.35 * value_noise(fx * 3.7, fy * 3.7, seed ^ 0x9e37))
+                        * noise_amp
                 } else {
                     0.0
                 };
-                let d = n * noise_amp;
                 for c in 0..3 {
                     row[x * 3 + c] = (base[c] + d).clamp(0.0, 255.0) as u8;
                 }
@@ -63,17 +57,14 @@ impl Canvas {
         }
     }
 
-    /// Blends `color` into pixel `(x, y)` with coverage `a` in `0..=1`.
     #[inline]
     fn blend(&mut self, x: usize, y: usize, color: Rgb, a: f32) {
         let i = (y * self.w as usize + x) * 3;
         for (p, &c) in self.px[i..i + 3].iter_mut().zip(&color) {
-            let d = *p as f32;
-            *p = (d + (c as f32 - d) * a + 0.5) as u8;
+            *p = (*p as f32 + (c as f32 - *p as f32) * a + 0.5) as u8;
         }
     }
 
-    /// Pixel bounds `[x0, x1) x [y0, y1)` of a scene rectangle, clamped to the canvas.
     fn bounds(&self, x1: f32, y1: f32, x2: f32, y2: f32) -> (usize, usize, usize, usize) {
         let s = self.scale;
         let lo = |v: f32, m: u32| ((v * s).floor().max(0.0) as usize).min(m as usize);
@@ -81,20 +72,18 @@ impl Canvas {
         (lo(x1.min(x2), self.w), lo(y1.min(y2), self.h), hi(x1.max(x2), self.w), hi(y1.max(y2), self.h))
     }
 
-    /// Fills an axis-aligned rectangle (anti-aliased edges).
+    /// Fills an anti-aliased axis-aligned rectangle.
     pub fn rect(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, color: Rgb) {
         let s = self.scale;
         let (px1, py1, px2, py2) = (x1 * s, y1 * s, x2 * s, y2 * s);
         let (bx0, by0, bx1, by1) = self.bounds(x1 - 1.0, y1 - 1.0, x2 + 1.0, y2 + 1.0);
         for y in by0..by1 {
-            let fy = y as f32 + 0.5;
-            let cy = ((fy + 0.5).min(py2) - (fy - 0.5).max(py1)).clamp(0.0, 1.0);
+            let cy = ((y as f32 + 1.0).min(py2) - (y as f32).max(py1)).clamp(0.0, 1.0);
             if cy <= 0.0 {
                 continue;
             }
             for x in bx0..bx1 {
-                let fx = x as f32 + 0.5;
-                let cx = ((fx + 0.5).min(px2) - (fx - 0.5).max(px1)).clamp(0.0, 1.0);
+                let cx = ((x as f32 + 1.0).min(px2) - (x as f32).max(px1)).clamp(0.0, 1.0);
                 if cx > 0.0 {
                     self.blend(x, y, color, cx * cy);
                 }
@@ -102,7 +91,7 @@ impl Canvas {
         }
     }
 
-    /// Fills an ellipse centred at `(cx, cy)` with radii `rx`, `ry` (scene units).
+    /// Fills an anti-aliased ellipse centred at `(cx, cy)` with radii `rx`, `ry`.
     pub fn ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, color: Rgb) {
         let s = self.scale;
         let (pcx, pcy, prx, pry) = (cx * s, cy * s, (rx * s).max(0.5), (ry * s).max(0.5));
@@ -112,9 +101,7 @@ impl Canvas {
             let dy = (y as f32 + 0.5 - pcy) / pry;
             for x in bx0..bx1 {
                 let dx = (x as f32 + 0.5 - pcx) / prx;
-                // Signed distance approximation in pixels.
-                let d = ((dx * dx + dy * dy).sqrt() - 1.0) * r;
-                let a = (0.5 - d).clamp(0.0, 1.0);
+                let a = (0.5 - ((dx * dx + dy * dy).sqrt() - 1.0) * r).clamp(0.0, 1.0);
                 if a > 0.0 {
                     self.blend(x, y, color, a);
                 }
@@ -122,29 +109,25 @@ impl Canvas {
         }
     }
 
-    /// Fills a polygon (even-odd rule) with 4x vertical supersampling for smooth edges.
+    /// Fills a polygon (even-odd rule) with 4x vertical supersampling.
     pub fn polygon(&mut self, pts: &[(f32, f32)], color: Rgb) {
         if pts.len() < 3 {
             return;
         }
         let s = self.scale;
         let p: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| (x * s, y * s)).collect();
-        let (mut minx, mut miny, mut maxx, mut maxy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        for &(x, y) in pts {
-            minx = minx.min(x);
-            miny = miny.min(y);
-            maxx = maxx.max(x);
-            maxy = maxy.max(y);
-        }
+        let (minx, miny, maxx, maxy) =
+            pts.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |(x0, y0, x1, y1), &(x, y)| {
+                (x0.min(x), y0.min(y), x1.max(x), y1.max(y))
+            });
         let (bx0, by0, bx1, by1) = self.bounds(minx, miny, maxx, maxy);
         if bx1 <= bx0 {
             return;
         }
         const SUB: usize = 4;
-        let mut cover = vec![0f32; bx1 - bx0];
-        let mut xs: Vec<f32> = Vec::with_capacity(8);
+        let (mut cover, mut xs) = (vec![0f32; bx1 - bx0], Vec::with_capacity(8));
         for y in by0..by1 {
-            cover.iter_mut().for_each(|c| *c = 0.0);
+            cover.fill(0.0);
             for sub in 0..SUB {
                 let fy = y as f32 + (sub as f32 + 0.5) / SUB as f32;
                 xs.clear();
@@ -160,10 +143,8 @@ impl Canvas {
                     if r <= l {
                         continue;
                     }
-                    let (li, ri) = (l.floor() as usize, (r.ceil() as usize).min(bx1));
-                    for x in li..ri {
-                        let c = ((x + 1) as f32).min(r) - (x as f32).max(l);
-                        cover[x - bx0] += c.max(0.0) / SUB as f32;
+                    for x in l.floor() as usize..(r.ceil() as usize).min(bx1) {
+                        cover[x - bx0] += (((x + 1) as f32).min(r) - (x as f32).max(l)).max(0.0) / SUB as f32;
                     }
                 }
             }
@@ -175,7 +156,7 @@ impl Canvas {
         }
     }
 
-    /// A thick line segment.
+    /// Draws a thick line segment.
     pub fn line(&mut self, a: (f32, f32), b: (f32, f32), width: f32, color: Rgb) {
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
         let len = (dx * dx + dy * dy).sqrt().max(1e-6);
@@ -186,7 +167,7 @@ impl Canvas {
         );
     }
 
-    /// Encodes as JPEG.
+    /// Encodes the canvas as JPEG.
     pub fn to_jpeg(&self, quality: u8) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.px.len() / 8);
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
@@ -196,7 +177,6 @@ impl Canvas {
     }
 }
 
-/// Smooth value noise in `[-1, 1]` at lattice coordinates `(x, y)`.
 fn value_noise(x: f32, y: f32, seed: u64) -> f32 {
     let (xi, yi) = (x.floor(), y.floor());
     let (fx, fy) = (x - xi, y - yi);
@@ -210,7 +190,7 @@ fn value_noise(x: f32, y: f32, seed: u64) -> f32 {
     top + (bot - top) * sy
 }
 
-/// Converts HSV (`h` in degrees, `s`, `v` in 0..1) to RGB.
+/// Converts HSV (`h` in degrees, `s`, `v` in `0..=1`) to RGB.
 pub fn hsv(h: f32, s: f32, v: f32) -> Rgb {
     let h = h.rem_euclid(360.0) / 60.0;
     let c = v * s;
@@ -227,7 +207,7 @@ pub fn hsv(h: f32, s: f32, v: f32) -> Rgb {
     [r, g, b].map(|u| ((u + m) * 255.0).round().clamp(0.0, 255.0) as u8)
 }
 
-/// Multiplies a colour's brightness by `f`.
+/// Scales a colour's brightness by `f`.
 pub fn shade(c: Rgb, f: f32) -> Rgb {
     c.map(|u| (u as f32 * f).clamp(0.0, 255.0) as u8)
 }
@@ -247,12 +227,9 @@ mod tests {
         c.rect(10.0, 10.0, 30.0, 30.0, [255, 0, 0]);
         c.ellipse(70.0, 70.0, 10.0, 10.0, [0, 255, 0]);
         c.polygon(&[(50.0, 5.0), (60.0, 25.0), (40.0, 25.0)], [0, 0, 255]);
-        assert_eq!(at(&c, 20, 20), [255, 0, 0]);
-        assert_eq!(at(&c, 5, 5), [0, 0, 0]);
-        assert_eq!(at(&c, 70, 70), [0, 255, 0]);
-        assert_eq!(at(&c, 85, 85), [0, 0, 0]);
-        assert_eq!(at(&c, 50, 20), [0, 0, 255]);
-        assert_eq!(at(&c, 41, 6), [0, 0, 0]);
+        assert_eq!((at(&c, 20, 20), at(&c, 5, 5)), ([255, 0, 0], [0, 0, 0]));
+        assert_eq!((at(&c, 70, 70), at(&c, 85, 85)), ([0, 255, 0], [0, 0, 0]));
+        assert_eq!((at(&c, 50, 20), at(&c, 41, 6)), ([0, 0, 255], [0, 0, 0]));
     }
 
     #[test]

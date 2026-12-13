@@ -9,7 +9,6 @@ use serde::Serialize;
 
 use crate::error::{Error, Result};
 
-/// Atomically writes `bytes` to `path` with owner-only permissions (0600 on Unix).
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static N: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = path.parent() {
@@ -25,20 +24,19 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     opts.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let written = opts.open(&tmp).and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()));
-    let brief = folo_nn::io::RenameRetry::BRIEF;
-    written.and_then(|()| folo_nn::io::rename_over_with(&tmp, path, brief).map(drop)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    opts.open(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .and_then(|()| folo_nn::io::rename_over_with(&tmp, path, folo_nn::io::RenameRetry::BRIEF).map(drop))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
-/// Serializes `val` as pretty JSON and writes it via [`write_private`], mapping IO errors to `Error::io`.
 pub(crate) fn write_json_private<T: Serialize>(path: &Path, val: &T) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(val).expect("cloud files serialize");
     write_private(path, &bytes).map_err(|e| Error::io(format!("writing {}: {e}", path.display())))
 }
 
-/// Acquires an exclusive OS lock on `path`, creating parent dirs and the file if needed.
 pub(crate) fn lock(path: &Path) -> std::io::Result<File> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -48,22 +46,18 @@ pub(crate) fn lock(path: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
-/// [`lock`] mapping IO errors to `Error::io`.
 pub(crate) fn lock_io(path: &Path) -> Result<File> {
     lock(path).map_err(|e| Error::io(format!("locking {}: {e}", path.display())))
 }
 
-/// Exclusive handle on `runs/<id>/cloud.lock` held while a process follows a cloud run.
 pub(crate) struct RunLock {
     _file: File,
 }
 
-/// Path to `runs/<id>/cloud.lock`.
 pub(crate) fn run_lock_path(run_dir: &Path) -> PathBuf {
     run_dir.join("cloud.lock")
 }
 
-/// Non-blocking acquire of `run_dir`'s [`RunLock`] (`Ok(None)` if already held, `NotFound` if folder missing).
 pub(crate) fn try_lock_run(run_dir: &Path) -> std::io::Result<Option<RunLock>> {
     let file = OpenOptions::new().create(true).truncate(false).write(true).open(run_lock_path(run_dir))?;
     match file.try_lock() {
@@ -73,14 +67,12 @@ pub(crate) fn try_lock_run(run_dir: &Path) -> std::io::Result<Option<RunLock>> {
     }
 }
 
-/// Acquires `run_dir`'s [`RunLock`] or returns `409 run_active` / `Error::io`.
 pub(crate) fn try_lock_run_io(run_dir: &Path, run_id: &str) -> Result<RunLock> {
     try_lock_run(run_dir)
         .map_err(|e| Error::io(format!("locking {}: {e}", run_lock_path(run_dir).display())))?
         .ok_or_else(|| crate::runs::followed_elsewhere(run_id))
 }
 
-/// Generates `n` cryptographically random bytes as lowercase hex.
 pub(crate) fn random_hex(n: usize) -> std::io::Result<String> {
     let mut bytes = vec![0u8; n];
     getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(format!("no random bytes: {e}")))?;
@@ -95,7 +87,7 @@ mod tests {
     #[test]
     fn private_files_replace_whole_and_run_locks_exclude() {
         let dir = TestDir::new("cloud-files");
-        let p = dir.join("cloud").join("connections.json");
+        let p = dir.join("cloud/connections.json");
         write_private(&p, b"one").unwrap();
         write_private(&p, b"two").unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"two");

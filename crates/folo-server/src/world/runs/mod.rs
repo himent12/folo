@@ -1,10 +1,4 @@
-//! World training runs (`/api/world/runs`): persisted `<data_dir>/world/runs/<id>/`, FIFO queue,
-//! single worker thread running [`folo_world::WorldTrainer`], SSE broadcast with lag resync, and
-//! rollout filmstrip sample generation.
-//!
-//! Files: `mod.rs` ([`WorldRunEntry`], [`WorldRuns`] registry, history, samples, SSE, and deletion),
-//! `queue.rs` (FIFO queue, canonical `entry.state -> queue` locking, worker thread, stop, and shutdown),
-//! and `exec.rs` (trainer execution, event handling, and epoch sample filmstrips).
+//! World training runs (`/api/world/runs`): persisted runs, FIFO queue, worker, SSE, and samples.
 
 mod exec;
 mod queue;
@@ -12,7 +6,7 @@ mod queue;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 
 use axum::http::StatusCode;
 use folo_api::{
@@ -36,6 +30,14 @@ use queue::Queue;
 
 pub(super) const EVENT_BUFFER: usize = 1024;
 pub(super) const INTERRUPTED: &str = "interrupted";
+
+fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn err_epoch_missing(msg: impl Into<String>) -> Error {
+    Error::new(StatusCode::NOT_FOUND, "epoch_not_available", msg)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct WorldRunFile {
@@ -81,6 +83,10 @@ impl WorldRunEntry {
         }
     }
 
+    fn lock(&self) -> MutexGuard<'_, RunState> {
+        lock_m(&self.state)
+    }
+
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
@@ -94,18 +100,18 @@ impl WorldRunEntry {
     }
 
     pub(crate) fn is_deleted(&self) -> bool {
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).deleted
+        self.lock().deleted
     }
 
     pub(crate) fn run(&self) -> WorldRun {
-        let mut r = self.state.lock().unwrap_or_else(|p| p.into_inner()).file.run.clone();
+        let mut r = self.lock().file.run.clone();
         refresh_checkpoint_flags(&self.dir, &mut r);
         r
     }
 
     pub(crate) fn update_cloud(&self, f: impl FnOnce(&mut RunCloud)) {
         let cloud = {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = self.lock();
             let Some(c) = st.file.run.cloud.as_mut() else { return };
             f(c);
             let snap = c.clone();
@@ -117,25 +123,22 @@ impl WorldRunEntry {
 
     pub(crate) fn mark_running(&self, device: Option<String>, steps_per_epoch: u64) {
         let status_ev = {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(dev) = device
-                && !dev.is_empty()
-            {
-                st.file.run.device = dev;
+            let mut st = self.lock();
+            let r = &mut st.file.run;
+            if let Some(dev) = device.filter(|d| !d.is_empty()) {
+                r.device = dev;
             }
             if steps_per_epoch > 0 {
-                st.file.run.steps_per_epoch = steps_per_epoch;
+                r.steps_per_epoch = steps_per_epoch;
             }
-            if st.file.run.status == RunStatus::Queued {
-                st.file.run.status = RunStatus::Running;
-                st.file.run.started.get_or_insert_with(now);
-                st.file.run.queue_position = None;
-                self.persist(&st);
-                Some(Self::status_event(&st.file.run))
-            } else {
-                self.persist(&st);
-                None
-            }
+            let ev = (r.status == RunStatus::Queued).then(|| {
+                r.status = RunStatus::Running;
+                r.started.get_or_insert_with(now);
+                r.queue_position = None;
+                Self::status_event(r)
+            });
+            self.persist(&st);
+            ev
         };
         if let Some(ev) = status_ev {
             self.broadcast(&WorldEvent::Status(ev));
@@ -143,73 +146,63 @@ impl WorldRunEntry {
     }
 
     pub(crate) fn record_step(&self, s: WorldStep) {
-        let should_broadcast = {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let mut st = self.lock();
             if st.steps.last().is_some_and(|prev| s.step <= prev.step) {
-                false
-            } else {
-                let r = &mut st.file.run;
-                r.epoch = s.epoch;
-                r.step = s.step;
-                if s.steps_per_epoch > 0 {
-                    r.steps_per_epoch = s.steps_per_epoch;
-                }
-                r.eta_s = Some(s.eta_s);
-                st.steps.push(s);
-                if let Ok(line) = serde_json::to_string(&MetricRecord::Step(s)) {
-                    append_line(&self.dir.join("metrics.jsonl"), &line);
-                }
-                true
+                return;
             }
-        };
-        if should_broadcast {
-            self.broadcast(&WorldEvent::Step(s));
+            let r = &mut st.file.run;
+            (r.epoch, r.step, r.eta_s) = (s.epoch, s.step, Some(s.eta_s));
+            if s.steps_per_epoch > 0 {
+                r.steps_per_epoch = s.steps_per_epoch;
+            }
+            st.steps.push(s);
+            if let Ok(line) = serde_json::to_string(&MetricRecord::Step(s)) {
+                append_line(&self.dir.join("metrics.jsonl"), &line);
+            }
         }
+        self.broadcast(&WorldEvent::Step(s));
     }
 
     pub(crate) fn record_epoch(&self, e: WorldEpoch) {
-        let should_broadcast = {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let mut st = self.lock();
             if st.epochs.last().is_some_and(|prev| e.epoch <= prev.epoch) {
-                false
-            } else {
-                let r = &mut st.file.run;
-                r.epoch = e.epoch;
-                let better = match (r.best, e.val_psnr_1step) {
-                    (None, _) => true,
-                    (Some(b), Some(p)) => b.val_psnr_1step.is_none_or(|bp| p > bp),
-                    (Some(_), None) => false,
-                };
-                if better {
-                    r.best = Some(WorldBestEpoch {
-                        epoch: e.epoch,
-                        val_psnr_1step: e.val_psnr_1step,
-                        val_ssim_1step: e.val_ssim_1step,
-                        acs_acc: e.acs_acc,
-                    });
-                }
-                st.epochs.push(e.clone());
-                if let Ok(line) = serde_json::to_string(&MetricRecord::Epoch(e.clone())) {
-                    append_line(&self.dir.join("metrics.jsonl"), &line);
-                }
-                self.persist(&st);
-                true
+                return;
             }
-        };
-        if should_broadcast {
-            self.broadcast(&WorldEvent::Epoch(e));
+            let r = &mut st.file.run;
+            r.epoch = e.epoch;
+            let better = match (r.best, e.val_psnr_1step) {
+                (None, _) => true,
+                (Some(b), Some(p)) => b.val_psnr_1step.is_none_or(|bp| p > bp),
+                (Some(_), None) => false,
+            };
+            if better {
+                r.best = Some(WorldBestEpoch {
+                    epoch: e.epoch,
+                    val_psnr_1step: e.val_psnr_1step,
+                    val_ssim_1step: e.val_ssim_1step,
+                    acs_acc: e.acs_acc,
+                });
+            }
+            st.epochs.push(e.clone());
+            if let Ok(line) = serde_json::to_string(&MetricRecord::Epoch(e.clone())) {
+                append_line(&self.dir.join("metrics.jsonl"), &line);
+            }
+            self.persist(&st);
         }
+        self.broadcast(&WorldEvent::Epoch(e));
+    }
+
+    fn read_manifest(&self, epoch: u32) -> (PathBuf, Option<WorldRunSamples>) {
+        let path = self.dir.join("samples").join(format!("epoch_{epoch:03}.json"));
+        let manifest = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        (path, manifest)
     }
 
     pub(crate) fn has_sample(&self, epoch: u32, sample_id: &str) -> bool {
-        if !is_valid_sample_id(sample_id) {
-            return false;
-        }
-        let manifest_path = self.dir.join("samples").join(format!("epoch_{:03}.json", epoch));
-        std::fs::read(&manifest_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<WorldRunSamples>(&b).ok())
-            .is_some_and(|m| m.samples.iter().any(|s| s.sample_id == sample_id))
+        is_valid_sample_id(sample_id)
+            && self.read_manifest(epoch).1.is_some_and(|m| m.samples.iter().any(|s| s.sample_id == sample_id))
     }
 
     pub(crate) fn record_sample(&self, mut sample: WorldSample, png: &[u8]) -> Result<()> {
@@ -220,16 +213,13 @@ impl WorldRunEntry {
                 format!("invalid sample_id '{}'", sample.sample_id),
             ));
         }
-        let samples_dir = self.dir.join("samples");
-        let manifest_path = samples_dir.join(format!("epoch_{:03}.json", sample.epoch));
-        let mut manifest = std::fs::read(&manifest_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<WorldRunSamples>(&b).ok())
-            .unwrap_or_else(|| WorldRunSamples { epoch: sample.epoch, samples: Vec::new() });
+        let (manifest_path, existing) = self.read_manifest(sample.epoch);
+        let mut manifest =
+            existing.unwrap_or_else(|| WorldRunSamples { epoch: sample.epoch, samples: vec![] });
         if manifest.samples.iter().any(|s| s.sample_id == sample.sample_id) {
             return Ok(());
         }
-        write_atomic(&samples_dir.join(format!("{}.png", sample.sample_id)), png)
+        write_atomic(&self.dir.join("samples").join(format!("{}.png", sample.sample_id)), png)
             .map_err(|e| Error::io(format!("writing sample png: {e}")))?;
         sample.filmstrip_url = format!("/api/world/runs/{}/samples/{}.png", self.id, sample.sample_id);
         manifest.samples.push(sample.clone());
@@ -254,20 +244,20 @@ impl WorldRunEntry {
         error: Option<String>,
         error_code: Option<String>,
     ) {
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = self.lock();
         st.claimed = false;
         self.finish(&mut st, status, error, error_code);
     }
 
     pub(crate) fn clear_model_id(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = self.lock();
         if st.file.run.model_id.take().is_some() {
             self.persist(&st);
         }
     }
 
     pub(crate) fn replace_model_id_if(&self, from: &str, to: Option<String>) {
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = self.lock();
         if st.file.run.model_id.as_deref() == Some(from) {
             st.file.run.model_id = to;
             self.persist(&st);
@@ -311,14 +301,9 @@ impl WorldRunEntry {
         error_code: Option<String>,
     ) {
         let r = &mut st.file.run;
-        r.status = status;
-        r.error = error;
-        r.error_code = error_code;
-        r.eta_s = None;
-        r.queue_position = None;
-        if r.finished.is_none() {
-            r.finished = Some(now());
-        }
+        (r.status, r.error, r.error_code, r.eta_s, r.queue_position) =
+            (status, error, error_code, None, None);
+        r.finished.get_or_insert_with(now);
         if matches!(status, RunStatus::Completed | RunStatus::Stopped) {
             r.model_id = world_run_model_id_on_disk(&self.id, &self.dir).or(r.model_id.take());
         }
@@ -328,10 +313,9 @@ impl WorldRunEntry {
     }
 }
 
-/// Manages world training runs, FIFO execution queue, worker thread, and SSE subscriptions.
+/// Manages world training runs, FIFO queue, worker thread, and SSE subscriptions.
 ///
-/// Canonical lock order whenever multiple locks are held at once:
-/// `list` -> `WorldRunEntry::state` -> `queue` -> `active`.
+/// Canonical lock order: `list` -> `WorldRunEntry::state` -> `queue` -> `active`.
 pub struct WorldRuns {
     dir: PathBuf,
     datasets: Arc<WorldDatasets>,
@@ -347,13 +331,12 @@ pub struct WorldRuns {
 }
 
 impl WorldRuns {
-    /// Opens `<data_dir>/world/runs`, marking stale `queued`/`running` runs as `failed` and
-    /// `stopping` runs as `stopped`.
+    /// Opens `<data_dir>/world/runs`, recovering any stale active runs.
     pub fn open(dir: PathBuf, datasets: Arc<WorldDatasets>) -> Arc<Self> {
         Self::open_with_cloud(dir, datasets, None)
     }
 
-    /// Opens `<data_dir>/world/runs` with an optional cloud control plane for remote GPU world training.
+    /// Opens `<data_dir>/world/runs` with an optional cloud control plane.
     pub fn open_with_cloud(
         dir: PathBuf,
         datasets: Arc<WorldDatasets>,
@@ -361,36 +344,35 @@ impl WorldRuns {
     ) -> Arc<Self> {
         let mut list = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&dir) {
-            let mut files = Vec::new();
-            for entry in rd.flatten() {
-                let d = entry.path();
-                if !d.is_dir() {
-                    continue;
-                }
-                let path = d.join("run.json");
-                let Ok(bytes) = std::fs::read(&path) else { continue };
-                match serde_json::from_slice::<WorldRunFile>(&bytes) {
-                    Ok(f) => files.push((d, f.run.id.clone(), f)),
-                    Err(e) => tracing::warn!("skipping {}: {e}", path.display()),
-                }
-            }
+            let files: Vec<_> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|d| d.is_dir())
+                .filter_map(|d| {
+                    let path = d.join("run.json");
+                    let bytes = std::fs::read(&path).ok()?;
+                    match serde_json::from_slice::<WorldRunFile>(&bytes) {
+                        Ok(f) => Some((d, f.run.id.clone(), f)),
+                        Err(e) => {
+                            tracing::warn!("skipping {}: {e}", path.display());
+                            None
+                        }
+                    }
+                })
+                .collect();
             for (d, mut file) in one_per_id("world run", files) {
                 file.run.queue_position = None;
                 let entry = Arc::new(WorldRunEntry::new(file.run.id.clone(), d, file));
                 {
-                    let mut st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut st = entry.lock();
                     match st.file.run.status {
-                        RunStatus::Queued | RunStatus::Running => {
-                            entry.finish(
-                                &mut st,
-                                RunStatus::Failed,
-                                Some("the server stopped while the world run was active".into()),
-                                Some(INTERRUPTED.to_string()),
-                            );
-                        }
-                        RunStatus::Stopping => {
-                            entry.finish(&mut st, RunStatus::Stopped, None, None);
-                        }
+                        RunStatus::Queued | RunStatus::Running => entry.finish(
+                            &mut st,
+                            RunStatus::Failed,
+                            Some("the server stopped while the world run was active".into()),
+                            Some(INTERRUPTED.into()),
+                        ),
+                        RunStatus::Stopping => entry.finish(&mut st, RunStatus::Stopped, None, None),
                         _ => {}
                     }
                 }
@@ -417,12 +399,11 @@ impl WorldRuns {
     }
 
     pub(super) fn resolve_vae(&self, id: &str) -> Result<(PathBuf, folo_world::WorldVaeMeta)> {
-        let models = self
-            .models
+        self.models
             .get()
             .and_then(Weak::upgrade)
-            .ok_or_else(|| Error::internal("world model registry is not attached to world runs"))?;
-        models.resolve_vae(id)
+            .ok_or_else(|| Error::internal("world model registry is not attached to world runs"))?
+            .resolve_vae(id)
     }
 
     pub(crate) fn set_tiny_scale(&self, on: bool) {
@@ -444,15 +425,14 @@ impl WorldRuns {
     }
 
     /// Lists all world runs, newest first.
-    ///
-    /// Snapshots queue positions under `self.queue` and releases it before locking any entry's `state`,
-    /// preserving the canonical `entry.state -> queue` lock order.
     pub fn list(&self) -> Vec<WorldRun> {
         let entries = self.entries();
-        let positions: HashMap<String, u32> = {
-            let q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-            q.runs.iter().enumerate().map(|(i, item)| (item.entry.id.clone(), i as u32 + 1)).collect()
-        };
+        let positions: HashMap<String, u32> = lock_m(&self.queue)
+            .runs
+            .iter()
+            .enumerate()
+            .map(|(i, item)| (item.entry.id.clone(), i as u32 + 1))
+            .collect();
         let mut runs: Vec<WorldRun> = entries
             .into_iter()
             .map(|e| {
@@ -467,20 +447,16 @@ impl WorldRuns {
 
     /// Returns one world run by id.
     pub fn get_run(&self, id: &str) -> Result<WorldRun> {
-        let e = self.get_entry(id)?;
-        let mut r = e.run();
-        r.queue_position = self.queue.lock().unwrap_or_else(|p| p.into_inner()).position(&r.id);
+        let mut r = self.get_entry(id)?.run();
+        r.queue_position = lock_m(&self.queue).position(&r.id);
         Ok(r)
     }
 
-    /// Deletes a finished world run and its folder (`409 world_run_active` while queued/running/stopping).
-    ///
-    /// Disk removal happens before the registry entry is dropped so a failed directory removal keeps the
-    /// run visible and returns `500 io_error`.
+    /// Deletes a finished world run and its folder (`409 world_run_active` while active).
     pub fn delete(&self, id: &str) -> Result<()> {
         let e = self.get_entry(id)?;
         {
-            let mut st = e.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = e.lock();
             if st.deleted {
                 return Err(err_run_not_found(id));
             }
@@ -501,7 +477,7 @@ impl WorldRuns {
     /// Returns step and epoch metric history of a world run.
     pub fn metrics(&self, id: &str) -> Result<WorldRunMetrics> {
         let e = self.get_entry(id)?;
-        let st = e.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = e.lock();
         if st.deleted {
             return Err(err_run_not_found(id));
         }
@@ -510,25 +486,16 @@ impl WorldRuns {
 
     /// Returns rollout filmstrip samples for `epoch` (or the latest epoch with samples).
     pub fn samples(&self, id: &str, epoch: Option<u32>) -> Result<WorldRunSamples> {
-        let e = self.get_entry(id)?;
-        let samples_dir = e.dir.join("samples");
+        let samples_dir = self.get_entry(id)?.dir.join("samples");
         let target_epoch = match epoch {
             Some(ep) => ep,
             None => latest_sample_epoch(&samples_dir).ok_or_else(|| {
-                Error::new(
-                    StatusCode::NOT_FOUND,
-                    "epoch_not_available",
-                    format!("world run '{id}' has no validation samples yet"),
-                )
+                err_epoch_missing(format!("world run '{id}' has no validation samples yet"))
             })?,
         };
         let path = samples_dir.join(format!("epoch_{target_epoch:03}.json"));
         let bytes = std::fs::read(&path).map_err(|_| {
-            Error::new(
-                StatusCode::NOT_FOUND,
-                "epoch_not_available",
-                format!("world run '{id}' has no samples for epoch {target_epoch}"),
-            )
+            err_epoch_missing(format!("world run '{id}' has no samples for epoch {target_epoch}"))
         })?;
         serde_json::from_slice(&bytes)
             .map_err(|err| Error::internal(format!("reading {}: {err}", path.display())))
@@ -538,43 +505,34 @@ impl WorldRuns {
     pub fn sample_png(&self, id: &str, sample_id: &str) -> Result<ImageData> {
         let e = self.get_entry(id)?;
         if !is_valid_sample_id(sample_id) {
-            return Err(Error::new(
-                StatusCode::NOT_FOUND,
-                "epoch_not_available",
-                format!("sample '{sample_id}' does not exist"),
-            ));
+            return Err(err_epoch_missing(format!("sample '{sample_id}' does not exist")));
         }
         let path = e.dir.join("samples").join(format!("{sample_id}.png"));
         let bytes = std::fs::read(&path).map_err(|_| {
-            Error::new(
-                StatusCode::NOT_FOUND,
-                "epoch_not_available",
-                format!("sample '{sample_id}' does not exist for world run '{id}'"),
-            )
+            err_epoch_missing(format!("sample '{sample_id}' does not exist for world run '{id}'"))
         })?;
         Ok(ImageData { content_type: "image/png", bytes, immutable: true })
     }
 
-    /// Subscribes to a world run's live SSE events with an atomic initial `status` snapshot and lag resync.
+    /// Subscribes to a world run's live SSE events with an initial snapshot and lag resync.
     pub fn subscribe_sse(&self, id: &str) -> Result<WorldRunSseSubscription> {
         let e = self.get_entry(id)?;
         let (initial, stream) = {
-            let st = e.state.lock().unwrap_or_else(|p| p.into_inner());
+            let st = e.lock();
             if st.deleted {
                 return Err(err_run_not_found(id));
             }
-            let rx = e.sse_tx.subscribe();
-            let snap = SseFrame::world(&WorldEvent::Status(WorldRunEntry::status_event(&st.file.run)));
-            (snap, rx)
+            let stream = e.sse_tx.subscribe();
+            (SseFrame::world(&WorldEvent::Status(WorldRunEntry::status_event(&st.file.run))), stream)
         };
         let weak = Arc::downgrade(&e);
         let resync: WorldRunSseResync = Arc::new(move || {
             let entry = weak.upgrade()?;
-            let st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
-            if st.deleted {
-                return None;
-            }
-            Some((WorldRunEntry::status_event(&st.file.run), entry.sse_tx.subscribe()))
+            let st = entry.lock();
+            (!st.deleted).then(|| {
+                let stream = entry.sse_tx.subscribe();
+                (WorldRunEntry::status_event(&st.file.run), stream)
+            })
         });
         Ok(WorldRunSseSubscription { initial, stream, resync: Some(resync) })
     }
@@ -585,35 +543,23 @@ pub(super) fn shutting_down() -> Error {
 }
 
 fn read_metrics_jsonl(path: &Path) -> (Vec<WorldStep>, Vec<WorldEpoch>) {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return (Vec::new(), Vec::new());
-    };
-    let mut steps = Vec::new();
-    let mut epochs = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(rec) = serde_json::from_str::<MetricRecord>(trimmed) {
-            match rec {
-                MetricRecord::Step(s) => steps.push(s),
-                MetricRecord::Epoch(e) => epochs.push(e),
-            }
+    let Ok(text) = std::fs::read_to_string(path) else { return (vec![], vec![]) };
+    let (mut steps, mut epochs) = (vec![], vec![]);
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        match serde_json::from_str::<MetricRecord>(line) {
+            Ok(MetricRecord::Step(s)) => steps.push(s),
+            Ok(MetricRecord::Epoch(e)) => epochs.push(e),
+            Err(_) => {}
         }
     }
     (steps, epochs)
 }
 
 fn latest_sample_epoch(dir: &Path) -> Option<u32> {
-    let rd = std::fs::read_dir(dir).ok()?;
-    rd.flatten()
-        .filter_map(|e| {
-            let name = e.file_name();
-            let s = name.to_str()?;
-            let num = s.strip_prefix("epoch_")?.strip_suffix(".json")?;
-            num.parse::<u32>().ok()
-        })
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_prefix("epoch_")?.strip_suffix(".json")?.parse().ok())
         .max()
 }
 
@@ -643,10 +589,8 @@ pub(crate) fn world_run_model_id_on_disk(run_id: &str, dir: &Path) -> Option<Str
 
 fn refresh_checkpoint_flags(dir: &Path, run: &mut WorldRun) {
     let wdir = dir.join("weights");
-    let has_best = wdir.join("best.folo").is_file();
-    let has_last = wdir.join("last.folo").is_file();
-    run.has_best = has_best;
-    run.has_checkpoint = has_best || has_last;
+    run.has_best = wdir.join("best.folo").is_file();
+    run.has_checkpoint = run.has_best || wdir.join("last.folo").is_file();
 }
 
 pub(super) fn now() -> String {
@@ -692,6 +636,18 @@ mod tests {
         )
     }
 
+    fn sample(id: &str, psnr_per_step: Vec<Option<f32>>) -> WorldSample {
+        WorldSample {
+            epoch: 1,
+            sample_id: id.into(),
+            episode_id: "ep0".into(),
+            start_frame: 0,
+            horizon: 1,
+            psnr_per_step,
+            filmstrip_url: String::new(),
+        }
+    }
+
     #[test]
     fn record_sample_rejects_traversal_and_deduplicates_sse() {
         let dir = folo_test_support::TestDir::new("world-record-sample");
@@ -701,38 +657,21 @@ mod tests {
         let mut rx = entry.sse_tx.subscribe();
 
         assert!(is_valid_sample_id("ep1_s0-ok"));
-        assert!(!is_valid_sample_id(""));
-        assert!(!is_valid_sample_id("../evil"));
-        assert!(!is_valid_sample_id("a/b"));
-        assert!(!is_valid_sample_id(&"a".repeat(129)));
+        for bad in ["", "../evil", "a/b", &"a".repeat(129)] {
+            assert!(!is_valid_sample_id(bad));
+        }
 
-        let bad = WorldSample {
-            epoch: 1,
-            sample_id: "../evil".into(),
-            episode_id: "ep0".into(),
-            start_frame: 0,
-            horizon: 1,
-            psnr_per_step: vec![],
-            filmstrip_url: String::new(),
-        };
-        assert!(entry.record_sample(bad, b"not-written").is_err());
-        assert!(!run_dir.join("evil.png").exists());
-        assert!(!dir.join("evil.png").exists());
-        assert!(!run_dir.join("samples").exists());
+        assert!(entry.record_sample(sample("../evil", vec![]), b"not-written").is_err());
+        assert!(
+            !run_dir.join("evil.png").exists()
+                && !dir.join("evil.png").exists()
+                && !run_dir.join("samples").exists()
+        );
         assert!(rx.try_recv().is_err());
 
-        let ok = WorldSample {
-            epoch: 1,
-            sample_id: "ep1_s0".into(),
-            episode_id: "ep0".into(),
-            start_frame: 0,
-            horizon: 1,
-            psnr_per_step: vec![Some(20.0)],
-            filmstrip_url: String::new(),
-        };
+        let ok = sample("ep1_s0", vec![Some(20.0)]);
         entry.record_sample(ok.clone(), b"\x89PNG").unwrap();
         assert!(rx.try_recv().is_ok());
-        // Recording the same sample_id again skips rewriting and does not re-broadcast SSE.
         entry.record_sample(ok, b"ignored").unwrap();
         assert!(rx.try_recv().is_err());
         assert_eq!(std::fs::read(run_dir.join("samples").join("ep1_s0.png")).unwrap(), b"\x89PNG");

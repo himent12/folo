@@ -1,4 +1,4 @@
-//! The error envelope (`{ "error": { code, message, hint } }`) and extractors that use it for rejections.
+//! The API error envelope (`{ "error": { code, message, hint } }`) and axum extractors.
 
 use axum::Json;
 use axum::extract::multipart::{MultipartError, MultipartRejection};
@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use folo_api::{ApiError, ErrorBody};
 
-/// An API error: an HTTP status plus the JSON envelope.
+/// An API error: HTTP status plus JSON envelope.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Error {
     /// HTTP status.
@@ -21,12 +21,12 @@ pub struct Error {
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl Error {
-    /// A new error.
+    /// Creates an error with status, code, and message.
     pub fn new(status: StatusCode, code: &str, message: impl Into<String>) -> Error {
         Error { status, body: ApiError { code: code.into(), message: message.into(), hint: None } }
     }
 
-    /// Adds a hint.
+    /// Attaches a user-facing hint.
     pub fn hint(mut self, hint: impl Into<String>) -> Error {
         self.body.hint = Some(hint.into());
         self
@@ -37,30 +37,30 @@ impl Error {
         Error::new(StatusCode::BAD_REQUEST, "bad_request", message)
     }
 
-    /// `404 <what>_not_found`, e.g. `not_found("dataset", "ds_1")`, with a hint naming where the ones that exist
-    /// are listed.
+    /// `404 <what>_not_found` with a discovery hint.
     pub fn not_found(what: &str, id: &str) -> Error {
-        let code = format!("{what}_not_found");
         let hint = match what {
-            "image" => {
-                "list_dataset_images (MCP) or GET /api/datasets/{id}/images lists a dataset's images".into()
-            }
+            "image" => "list_dataset_images (MCP) or GET /api/datasets/{id}/images lists a dataset's images".into(),
             "label_job" => {
                 "list_label_jobs (MCP), `folo label jobs` or GET /api/label/jobs lists the labeling jobs that exist"
                     .into()
             }
             _ => format!("list_{what}s (MCP) or GET /api/{what}s lists the {what}s that exist"),
         };
-        let noun = what.replace('_', " ");
-        Error::new(StatusCode::NOT_FOUND, &code, format!("{noun} '{id}' does not exist")).hint(hint)
+        Error::new(
+            StatusCode::NOT_FOUND,
+            &format!("{what}_not_found"),
+            format!("{} '{id}' does not exist", what.replace('_', " ")),
+        )
+        .hint(hint)
     }
 
-    /// `409 conflict`-style error with a specific code.
+    /// `409` conflict with a specific code.
     pub fn conflict(code: &str, message: impl Into<String>) -> Error {
         Error::new(StatusCode::CONFLICT, code, message)
     }
 
-    /// `409 run_not_active`: stopping a run that is not queued or running.
+    /// `409 run_not_active`.
     pub fn run_not_active(id: &str, status: &str) -> Error {
         Error::conflict("run_not_active", format!("run '{id}' is already {status}"))
             .hint("nothing to stop: the run has finished; run_status (GET /api/runs/{id}) has its result")
@@ -77,9 +77,14 @@ impl Error {
         Error::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", message)
     }
 
-    /// `500 io_error`: a file could not be read or written (a full disk, permissions).
+    /// `500 io_error`.
     pub fn io(message: impl Into<String>) -> Error {
         Error::new(StatusCode::INTERNAL_SERVER_ERROR, "io_error", message)
+    }
+
+    /// Maps a multipart field failure.
+    pub fn multipart(field: &str, e: MultipartError) -> Error {
+        multipart_error(e.status(), &format!("field `{field}`"), e.body_text())
     }
 }
 
@@ -125,9 +130,8 @@ impl From<PathRejection> for Error {
 
 impl From<BytesRejection> for Error {
     fn from(r: BytesRejection) -> Error {
-        let status = r.status();
-        if status == StatusCode::PAYLOAD_TOO_LARGE {
-            Error::new(status, "payload_too_large", r.body_text())
+        if r.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            Error::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", r.body_text())
                 .hint("send the stream in smaller parts: Upload.max_part_bytes is the largest part this server takes")
         } else {
             Error::new(StatusCode::BAD_REQUEST, "invalid_body", r.body_text())
@@ -135,14 +139,16 @@ impl From<BytesRejection> for Error {
     }
 }
 
-/// Maps a multipart failure, keeping its status (`413 payload_too_large` when the body is over the limit).
 fn multipart_error(status: StatusCode, what: &str, text: String) -> Error {
     if status == StatusCode::PAYLOAD_TOO_LARGE {
         Error::new(status, "payload_too_large", format!("{what}: {text}"))
             .hint("uploads are limited to 64 MiB")
     } else {
-        let status = if status.is_client_error() { status } else { StatusCode::BAD_REQUEST };
-        Error::new(status, "invalid_body", format!("{what}: {text}"))
+        Error::new(
+            if status.is_client_error() { status } else { StatusCode::BAD_REQUEST },
+            "invalid_body",
+            format!("{what}: {text}"),
+        )
     }
 }
 
@@ -152,98 +158,60 @@ impl From<MultipartRejection> for Error {
     }
 }
 
-impl Error {
-    /// A multipart field failure.
-    pub fn multipart(field: &str, e: MultipartError) -> Error {
-        multipart_error(e.status(), &format!("field `{field}`"), e.body_text())
-    }
-}
-
 /// `Json<T>` whose rejection is our error envelope.
 #[derive(FromRequest)]
 #[from_request(via(axum::Json), rejection(Error))]
 pub struct ApiJson<T>(pub T);
 
-/// Returns `true` iff `value` is a syntactically valid RFC 9110 media type whose type/subtype is
-/// `application/octet-stream` (case-insensitive) with well-formed optional `; name=value` parameters.
 fn is_octet_stream_media_type(value: &str) -> bool {
-    let is_tchar = |b: u8| {
-        b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'!' | b'#'
-                    | b'$'
-                    | b'%'
-                    | b'&'
-                    | b'\''
-                    | b'*'
-                    | b'+'
-                    | b'-'
-                    | b'.'
-                    | b'^'
-                    | b'_'
-                    | b'`'
-                    | b'|'
-                    | b'~'
-            )
-    };
-    let is_ows = |b: u8| b == b' ' || b == b'\t';
+    let is_tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
     let is_qdtext = |b: u8| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80;
-    let bytes = value.as_bytes();
+    let skip_ows = |b: &[u8], i: &mut usize| {
+        while *i < b.len() && matches!(b[*i], b' ' | b'\t') {
+            *i += 1;
+        }
+    };
+    let b = value.as_bytes();
     let mut i = 0;
-    while i < bytes.len() && is_ows(bytes[i]) {
-        i += 1;
-    }
+    skip_ows(b, &mut i);
     let start = i;
-    while i < bytes.len() && bytes[i] != b';' && !is_ows(bytes[i]) {
+    while i < b.len() && !matches!(b[i], b';' | b' ' | b'\t') {
         i += 1;
     }
     if !value[start..i].eq_ignore_ascii_case("application/octet-stream") {
         return false;
     }
     loop {
-        while i < bytes.len() && is_ows(bytes[i]) {
-            i += 1;
-        }
-        if i == bytes.len() {
+        skip_ows(b, &mut i);
+        if i == b.len() {
             return true;
         }
-        if bytes[i] != b';' {
+        if b[i] != b';' {
             return false;
         }
         i += 1;
-        while i < bytes.len() && is_ows(bytes[i]) {
-            i += 1;
-        }
+        skip_ows(b, &mut i);
         let name_start = i;
-        while i < bytes.len() && is_tchar(bytes[i]) {
+        while i < b.len() && is_tchar(b[i]) {
             i += 1;
         }
-        if i == name_start || i >= bytes.len() || bytes[i] != b'=' {
+        if i == name_start || b.get(i) != Some(&b'=') || i + 1 >= b.len() {
             return false;
         }
         i += 1;
-        if i >= bytes.len() {
-            return false;
-        }
-        if bytes[i] == b'"' {
+        if b[i] == b'"' {
             i += 1;
             let mut closed = false;
-            while i < bytes.len() {
-                match bytes[i] {
-                    b'\\' => {
-                        i += 1;
-                        if i >= bytes.len() || !is_qdtext(bytes[i]) {
-                            return false;
-                        }
-                        i += 1;
-                    }
+            while i < b.len() {
+                match b[i] {
+                    b'\\' if i + 1 < b.len() && is_qdtext(b[i + 1]) => i += 2,
+                    b'\\' => return false,
                     b'"' => {
                         i += 1;
                         closed = true;
                         break;
                     }
-                    b if is_qdtext(b) => i += 1,
+                    c if is_qdtext(c) => i += 1,
                     _ => return false,
                 }
             }
@@ -252,7 +220,7 @@ fn is_octet_stream_media_type(value: &str) -> bool {
             }
         } else {
             let val_start = i;
-            while i < bytes.len() && is_tchar(bytes[i]) {
+            while i < b.len() && is_tchar(b[i]) {
                 i += 1;
             }
             if i == val_start {
@@ -262,10 +230,7 @@ fn is_octet_stream_media_type(value: &str) -> bool {
     }
 }
 
-/// A raw request body (an upload part) whose rejection is our error envelope.
-///
-/// Requires a single syntactically valid `Content-Type: application/octet-stream` header before reading the body,
-/// returning `415 unsupported_media_type` when missing, duplicated, malformed, or mismatched.
+/// Raw `application/octet-stream` body extractor rejecting into our error envelope.
 pub struct ApiBytes(pub axum::body::Bytes);
 
 impl<S: Send + Sync> FromRequest<S> for ApiBytes {
@@ -273,11 +238,8 @@ impl<S: Send + Sync> FromRequest<S> for ApiBytes {
 
     async fn from_request(req: axum::extract::Request, state: &S) -> Result<ApiBytes> {
         let mut headers = req.headers().get_all(axum::http::header::CONTENT_TYPE).iter();
-        let ok_type = match (headers.next(), headers.next()) {
-            (Some(v), None) => v.to_str().ok().is_some_and(is_octet_stream_media_type),
-            _ => false,
-        };
-        if !ok_type {
+        let ok = matches!((headers.next(), headers.next()), (Some(v), None) if v.to_str().ok().is_some_and(is_octet_stream_media_type));
+        if !ok {
             return Err(Error::new(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "unsupported_media_type",
