@@ -1,16 +1,4 @@
-//! Native DreamerV3 / TD-MPC2 / PPO / Expected-Q Imagination Actor-Critic trainer
-//! ([`OmniRlTrainer`]) with:
-//! - Parallel GPU imagination rollouts via [`BatchedOmniRolloutEngine`] (`ForwardPlans`) and
-//!   zero-duplicate-perception `FuturePyramid` + cached-root feature extraction,
-//! - Neural and/or zero-shot [`folo_api::OmniPlanObjective`] reward shaping + epistemic
-//!   critic-ensemble disagreement curiosity,
-//! - Survival-weighted TD(λ) returns, DreamerV3 5th/95th percentile [`ReturnNormalizer`], and
-//!   TD-error prioritized start-state sampling,
-//! - Twin/ensemble distributional [`folo_world::SymlogTwoHot`] `V(s)` or discrete `Q(s, a)` critics
-//!   with DreamerV3 slow-EMA target regularization and offline real-dataset TD(λ) grounding,
-//! - Multi-epoch PPO-clipped trust-region updates or Zero-Variance Exact Discrete Expected-Q Soft
-//!   Policy Gradients + entropy bonus + optional BC anchor + periodic MPC expert distillation,
-//! - Dyna-style [`OmniRlTrainer::collect_env_episodes`] over any [`folo_data::world::Environment`].
+//! Native DreamerV3 / TD-MPC2 / PPO / Expected-Q Imagination Actor-Critic trainer ([`OmniRlTrainer`]).
 
 mod imagination;
 mod updates;
@@ -27,9 +15,12 @@ use folo_world::BatchedNoiseMode;
 use crate::engine::helpers::{build_action_history, encode_context_frames, init_memory};
 use crate::engine::{BatchedOmniRolloutEngine, OmniModel, OmniRolloutState};
 use crate::error::{OmniError, Result};
+use crate::model::FoloOmniModel;
 use crate::planner::{ObjectAwareBranchScorer, OmniPlannerConfig, plan_with_borrowed_engine};
 
-use super::config::{OmniActorCriticConfig, OmniCollectReport, OmniRlTrainConfig, OmniRlTrainReport};
+use super::config::{
+    OmniActorCriticConfig, OmniCollectReport, OmniRlFeatureMode, OmniRlTrainConfig, OmniRlTrainReport,
+};
 use super::episodes::{
     CachedRlEpisode, OmniRlEpisode, encode_single_image, encode_world_dataset_episodes,
     extract_episode_features, pack_action_history_tensors, pack_collected_actions, pack_context_tensors,
@@ -38,12 +29,28 @@ use super::episodes::{
 use super::model::{OmniActorCritic, validate_action_space_compat};
 use super::returns::ReturnNormalizer;
 
+fn build_cached_episode(
+    omni: &FoloOmniModel,
+    ep: OmniRlEpisode,
+    feature_dim: usize,
+    feature_mode: OmniRlFeatureMode,
+    scorer: &ObjectAwareBranchScorer,
+    cfg: &OmniRlTrainConfig,
+    init_priority: f32,
+) -> Result<CachedRlEpisode> {
+    let features = extract_episode_features(omni, &ep, feature_dim, feature_mode, cfg.device)?;
+    let scored_rewards = if cfg.offline_critic_weight > 0.0 {
+        score_episode_rewards(omni, &ep, scorer, &cfg.nms, cfg.iou_alpha, cfg.device)?
+    } else {
+        None
+    };
+    Ok(CachedRlEpisode::new(ep, features, feature_dim, feature_mode, scored_rewards, init_priority))
+}
+
 /// Native DreamerV3 / TD-MPC2 / PPO / Expected-Q Imagination Actor-Critic trainer over any frozen
 /// [`OmniModel`] (`FoloOmniModel` or `LatentOmniModel`).
 pub struct OmniRlTrainer<M: OmniModel> {
     pub(super) cfg: OmniRlTrainConfig,
-    /// Owned batched rollout engine (wrapped in `Option` solely so MPC distillation can briefly
-    /// move it into `OmniPlanner::from_engine` and immediately restore it via `into_engine`).
     pub(super) rollout_engine: Option<BatchedOmniRolloutEngine<M>>,
     pub(super) actor_critic: OmniActorCritic,
     pub(super) action_space: ActionSpace,
@@ -68,14 +75,13 @@ impl<M: OmniModel> OmniRlTrainer<M> {
     ) -> Result<Self> {
         ac_cfg.validate()?;
         train_cfg.validate()?;
-        let mut init_rng = Rng::seed(mix_seed(&[train_cfg.seed, 0x524C_494E]));
-        let actor_critic = OmniActorCritic::new(ac_cfg, &mut init_rng)?;
+        let actor_critic =
+            OmniActorCritic::new(ac_cfg, &mut Rng::seed(mix_seed(&[train_cfg.seed, 0x524C_494E])))?;
         let action_space = dataset.action_space().clone();
         Self::with_actor_critic(world_model, actor_critic, action_space, train_cfg, dataset)
     }
 
-    /// Construct an [`OmniRlTrainer`] starting from an existing [`OmniActorCritic`] (e.g. warm-started
-    /// from disk) over a frozen [`OmniModel`] and [`WorldDataset`].
+    /// Construct an [`OmniRlTrainer`] starting from an existing [`OmniActorCritic`].
     pub fn with_actor_critic(
         mut world_model: M,
         actor_critic: OmniActorCritic,
@@ -154,7 +160,6 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             }
         }
 
-        // Place both frozen world model and trainable Actor-Critic on `train_cfg.device`.
         if world_model.device() != train_cfg.device {
             world_model.to_device(train_cfg.device)?;
         }
@@ -183,45 +188,30 @@ impl<M: OmniModel> OmniRlTrainer<M> {
 
         let [op_w, op_h] = mcfg.operating_size();
         let expected_frame_shape = [mcfg.latent_channels, op_h, op_w];
-        let mut cached_episodes = Vec::with_capacity(raw_episodes.len());
-        for (i, ep) in raw_episodes.into_iter().enumerate() {
-            ep.validate(&mcfg.action)?;
-            ep.validate_action_bounds(&action_space)
-                .map_err(|e| OmniError::Invalid(format!("OmniRlTrainer: episode {i}: {e}")))?;
-            if ep.frame_shape != expected_frame_shape {
-                return Err(OmniError::Invalid(format!(
-                    "OmniRlTrainer: episode {i} frame_shape {:?} != expected {expected_frame_shape:?}",
-                    ep.frame_shape
-                )));
-            }
-            let features = extract_episode_features(
-                world_model.omni_model(),
-                &ep,
-                expected_feat_dim,
-                feature_mode,
-                train_cfg.device,
-            )?;
-            let scored_rewards = if train_cfg.offline_critic_weight > 0.0 {
-                score_episode_rewards(
+        let cached_episodes: Vec<CachedRlEpisode> = raw_episodes
+            .into_iter()
+            .enumerate()
+            .map(|(i, ep)| {
+                ep.validate(&mcfg.action)?;
+                ep.validate_action_bounds(&action_space)
+                    .map_err(|e| OmniError::Invalid(format!("OmniRlTrainer: episode {i}: {e}")))?;
+                if ep.frame_shape != expected_frame_shape {
+                    return Err(OmniError::Invalid(format!(
+                        "OmniRlTrainer: episode {i} frame_shape {:?} != expected {expected_frame_shape:?}",
+                        ep.frame_shape
+                    )));
+                }
+                build_cached_episode(
                     world_model.omni_model(),
-                    &ep,
+                    ep,
+                    expected_feat_dim,
+                    feature_mode,
                     &scorer,
-                    &train_cfg.nms,
-                    train_cfg.iou_alpha,
-                    train_cfg.device,
-                )?
-            } else {
-                None
-            };
-            cached_episodes.push(CachedRlEpisode::new(
-                ep,
-                features,
-                expected_feat_dim,
-                feature_mode,
-                scored_rewards,
-                1.0,
-            ));
-        }
+                    &train_cfg,
+                    1.0,
+                )
+            })
+            .collect::<Result<_>>()?;
 
         let mut rollout_engine = BatchedOmniRolloutEngine::new(
             world_model,
@@ -231,18 +221,17 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         )?;
         rollout_engine.set_noise_mode(BatchedNoiseMode::Independent);
 
-        let actor_groups = StandardGroups::from_module(&actor_critic.actor).into_groups(
+        let actor_opt = AdamW::new(StandardGroups::from_module(&actor_critic.actor).into_groups(
             train_cfg.actor_lr,
             0.9,
             train_cfg.weight_decay,
-        );
-        let critic_groups = StandardGroups::from_module(actor_critic.active_critics_module()).into_groups(
-            train_cfg.critic_lr,
-            0.9,
-            train_cfg.weight_decay,
-        );
-        let actor_opt = AdamW::new(actor_groups)?;
-        let critic_opt = AdamW::new(critic_groups)?;
+        ))?;
+        let critic_opt =
+            AdamW::new(StandardGroups::from_module(actor_critic.active_critics_module()).into_groups(
+                train_cfg.critic_lr,
+                0.9,
+                train_cfg.weight_decay,
+            ))?;
         let actor_acc = GradAccumulator::new(&actor_critic.actor.parameters());
         let critic_acc = GradAccumulator::new(&actor_critic.critic_parameters());
         let critic_scaler = train_cfg.amp.then(GradScaler::new);
@@ -328,19 +317,26 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         self.train_iterations(self.cfg.iterations)
     }
 
-    /// Run `num_iterations` imagination Actor-Critic updates (useful inside Dyna collect-then-train loops).
+    /// Run `num_iterations` imagination Actor-Critic updates.
     pub fn train_iterations(&mut self, num_iterations: usize) -> Result<OmniRlTrainReport> {
         if num_iterations == 0 {
             return Err(OmniError::Invalid(
                 "OmniRlTrainer::train_iterations: num_iterations must be >= 1".into(),
             ));
         }
-        let mut critic_losses = Vec::with_capacity(num_iterations);
-        let mut actor_losses = Vec::with_capacity(num_iterations);
-        let mut entropies = Vec::with_capacity(num_iterations);
-        let mut mean_imagined_returns = Vec::with_capacity(num_iterations);
-        let mut mean_critic_values = Vec::with_capacity(num_iterations);
-
+        let (
+            mut critic_losses,
+            mut actor_losses,
+            mut entropies,
+            mut mean_imagined_returns,
+            mut mean_critic_values,
+        ) = (
+            Vec::with_capacity(num_iterations),
+            Vec::with_capacity(num_iterations),
+            Vec::with_capacity(num_iterations),
+            Vec::with_capacity(num_iterations),
+            Vec::with_capacity(num_iterations),
+        );
         for _ in 0..num_iterations {
             let m = self.train_one_iteration()?;
             critic_losses.push(m.critic_loss);
@@ -349,14 +345,13 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             mean_imagined_returns.push(m.mean_root_return);
             mean_critic_values.push(m.mean_critic_value);
         }
-
-        let final_critic_loss = critic_losses.last().copied().unwrap_or(f32::NAN);
-        let final_actor_loss = actor_losses.last().copied().unwrap_or(f32::NAN);
-        let final_imagined_return = mean_imagined_returns.last().copied().unwrap_or(f32::NAN);
         Ok(OmniRlTrainReport {
             iterations_completed: num_iterations,
             actor_steps: self.actor_opt.step_count(),
             critic_steps: self.critic_opt.step_count(),
+            final_critic_loss: critic_losses.last().copied().unwrap_or(f32::NAN),
+            final_actor_loss: actor_losses.last().copied().unwrap_or(f32::NAN),
+            final_imagined_return: mean_imagined_returns.last().copied().unwrap_or(f32::NAN),
             critic_losses,
             actor_losses,
             entropies,
@@ -365,22 +360,10 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             return_scale: self.actor_critic.return_normalizer.scale(),
             return_ema_lo: self.actor_critic.return_normalizer.ema_lo,
             return_ema_hi: self.actor_critic.return_normalizer.ema_hi,
-            final_critic_loss,
-            final_actor_loss,
-            final_imagined_return,
         })
     }
 
     /// Dyna-style online rollout collection over any [`Environment`].
-    ///
-    /// Runs `num_episodes` episodes (up to `max_steps` each) selecting actions via either:
-    /// - the fast sub-millisecond live Actor (`planner_cfg = None`), or
-    /// - Policy-Guided [`crate::OmniPlanner`] (`planner_cfg = Some(&OmniPlannerConfig)`), attaching
-    ///   `self.actor_critic` directly for any [`crate::OmniRlFeatureMode`] (`LegacyPool` or
-    ///   `GeoSpatial`, `V`-critic or `Q`-critic, with or without `SimNorm`),
-    ///
-    /// encodes every collected episode into model operating space, pre-extracts its RL state
-    /// features using `actor_critic.config().feature_mode`, and appends it to the replay pool.
     pub fn collect_env_episodes(
         &mut self,
         env: &mut dyn Environment,
@@ -405,10 +388,12 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         let target_size = [mcfg.image_size[0] as u32, mcfg.image_size[1] as u32];
         let [op_w, op_h] = mcfg.operating_size();
         let c_z = self.engine().model().codec().latent_channels();
-        let context_len = mcfg.context_len;
-        let feature_dim = self.actor_critic.config().feature_dim;
-        let feature_mode = self.actor_critic.config().feature_mode;
-        let normalize_frame = |frame: Image| -> Image {
+        let (context_len, feature_dim, feature_mode) = (
+            mcfg.context_len,
+            self.actor_critic.config().feature_dim,
+            self.actor_critic.config().feature_mode,
+        );
+        let normalize_frame = |frame: Image| {
             if [frame.width, frame.height] == target_size {
                 frame
             } else {
@@ -416,13 +401,10 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             }
         };
 
-        let mut total_return = 0.0f64;
-        let mut total_steps = 0usize;
-
+        let (mut total_return, mut total_steps) = (0.0f64, 0usize);
         for ep_i in 0..num_episodes {
             let ep_seed = mix_seed(&[self.cfg.seed, self.episodes.len() as u64, ep_i as u64, 0x4459_4E41]);
-            let reset_out = env.reset(ep_seed);
-            let reset_frame = normalize_frame(reset_out.frame);
+            let reset_frame = normalize_frame(env.reset(ep_seed).frame);
             let mut encoded_frames = encode_single_image(
                 &reset_frame,
                 self.engine().model().codec(),
@@ -430,20 +412,17 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                 self.cfg.device,
             )?;
             let mut raw_images = vec![reset_frame];
-            let mut actions = Vec::with_capacity(max_steps);
-            let mut rewards = Vec::with_capacity(max_steps);
-            let mut dones = Vec::with_capacity(max_steps);
+            let (mut actions, mut rewards, mut dones) =
+                (Vec::with_capacity(max_steps), Vec::with_capacity(max_steps), Vec::with_capacity(max_steps));
             let mut ep_ret = 0.0f64;
 
             for step_idx in 0..max_steps {
-                let win_start = raw_images.len().saturating_sub(context_len);
-                let frame_win = &raw_images[win_start..];
-                let act_start = actions.len().saturating_sub(frame_win.len().saturating_sub(1));
-                let act_win = &actions[act_start..];
+                let frame_win = &raw_images[raw_images.len().saturating_sub(context_len)..];
+                let act_win = &actions[actions.len().saturating_sub(frame_win.len().saturating_sub(1))..];
 
                 let action = if let Some(pcfg) = planner_cfg {
                     let engine = self.rollout_engine.as_mut().expect("rollout_engine always present");
-                    let plan = plan_with_borrowed_engine(
+                    plan_with_borrowed_engine(
                         engine,
                         frame_win,
                         act_win,
@@ -451,8 +430,8 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                         pcfg,
                         Some(&self.actor_critic),
                         ep_seed.wrapping_add(step_idx as u64),
-                    )?;
-                    plan.best_action
+                    )?
+                    .best_action
                 } else {
                     let _ng = no_grad();
                     let engine = self.rollout_engine.as_ref().expect("rollout_engine always present");
@@ -466,18 +445,17 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                         self.cfg.device,
                     )?;
                     let (_, _, h, w) = ctx.dims4()?;
-                    let mem = init_memory(
-                        engine.model(),
-                        1,
-                        [h, w],
-                        engine.dtype(),
-                        self.cfg.device,
-                        "OmniRlTrainer::collect_env_episodes",
-                    )?;
                     let state = OmniRolloutState {
                         context: ctx,
                         action_history: ah,
-                        memory: mem,
+                        memory: init_memory(
+                            engine.model(),
+                            1,
+                            [h, w],
+                            engine.dtype(),
+                            self.cfg.device,
+                            "OmniRlTrainer::collect_env_episodes",
+                        )?,
                         last_future: None,
                         prev_n3: None,
                         prev_n3_tag: None,
@@ -496,19 +474,17 @@ impl<M: OmniModel> OmniRlTrainer<M> {
 
                 let out = env.step(&action);
                 let next_frame = normalize_frame(out.frame);
-                let enc = encode_single_image(
+                encoded_frames.extend_from_slice(&encode_single_image(
                     &next_frame,
                     self.engine().model().codec(),
                     target_size,
                     self.cfg.device,
-                )?;
+                )?);
                 raw_images.push(next_frame);
-                encoded_frames.extend_from_slice(&enc);
                 actions.push(action);
                 rewards.push(out.reward);
                 dones.push(out.done);
                 ep_ret += f64::from(out.reward);
-
                 if out.done != DoneFlag::Running {
                     break;
                 }
@@ -531,38 +507,21 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                 dones,
             };
             episode.validate(&mcfg.action)?;
-            let features = extract_episode_features(
-                self.engine().omni_model(),
-                &episode,
-                feature_dim,
-                feature_mode,
-                self.cfg.device,
-            )?;
-            let scored_rewards = if self.cfg.offline_critic_weight > 0.0 {
-                score_episode_rewards(
-                    self.engine().omni_model(),
-                    &episode,
-                    &self.scorer,
-                    &self.cfg.nms,
-                    self.cfg.iou_alpha,
-                    self.cfg.device,
-                )?
-            } else {
-                None
-            };
             let init_prio = self
                 .episodes
                 .iter()
                 .flat_map(|c| c.transition_priorities.iter().copied().chain(std::iter::once(c.priority)))
                 .fold(1.0f32, f32::max);
-            self.episodes.push(CachedRlEpisode::new(
+            let cached = build_cached_episode(
+                self.engine().omni_model(),
                 episode,
-                features,
                 feature_dim,
                 feature_mode,
-                scored_rewards,
+                &self.scorer,
+                &self.cfg,
                 init_prio,
-            ));
+            )?;
+            self.episodes.push(cached);
         }
 
         let denom = num_episodes as f64;
@@ -582,11 +541,11 @@ impl<M: OmniModel> OmniRlTrainer<M> {
     ) -> Result<(Tensor, Tensor)> {
         let engine = self.engine();
         let mcfg = engine.omni_model().config();
-        let dev = self.cfg.device;
-        let dt = engine.dtype();
-        let ctx = pack_context_tensors(episodes, coords, mcfg.context_len, dev, dt)?;
-        let ah = pack_action_history_tensors(episodes, coords, &mcfg.action, mcfg.context_len, dev, dt)?;
-        Ok((ctx, ah))
+        let (dev, dt) = (self.cfg.device, engine.dtype());
+        Ok((
+            pack_context_tensors(episodes, coords, mcfg.context_len, dev, dt)?,
+            pack_action_history_tensors(episodes, coords, &mcfg.action, mcfg.context_len, dev, dt)?,
+        ))
     }
 }
 
@@ -600,9 +559,6 @@ pub(super) struct IterMetrics {
 
 pub(super) fn to_dev_1d(vals: Vec<f32>, dev: Device) -> Result<Tensor> {
     let n = vals.len();
-    let mut t = Tensor::from_vec(vals, [n])?;
-    if !dev.is_cpu() {
-        t = t.to_device(dev)?;
-    }
-    Ok(t)
+    let t = Tensor::from_vec(vals, [n])?;
+    Ok(if dev.is_cpu() { t } else { t.to_device(dev)? })
 }

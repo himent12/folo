@@ -18,18 +18,19 @@ use folo_world::codec::{neg_one_tensor_to_image_checked, tensor_all_finite};
 use folo_world::{SampleConfig, WorldActionConfig, neg_one_tensor_to_image, symexp_f32};
 
 use crate::error::{OmniError, Result};
-use crate::model::fast_infer::host_tensor_to_f32_vec;
 use crate::model::{FoloOmniModel, FuturePyramid};
 
-use super::OmniModel;
 use super::helpers::{
     PrevN3Tag, build_action_history, build_discrete_action_cache, canonical_f32_bits,
     check_wasm_gpu_readback, done_prob_from_logits, empty_action_history, encode_context_frames,
     encode_prev_n3_from_context, ensure_tight_dense, future_pyramid_pixel_hw, init_memory, make_prev_n3_tag,
-    next_engine_id, resolve_restored_prev_n3, validate_action_history, validate_future_pyramid,
-    validate_memory, validate_omni_model_codec,
+    next_engine_id, resolve_restored_prev_n3, validate_omni_model_codec,
 };
 use super::sampler::sample_next_frame_omni_cached;
+use super::{
+    OmniModel, cast_dtype, cast_dtype_device, download_reward_and_done_scalar, map_future_pyramid,
+    push_opt_input, validate_context_shape, validate_state_common,
+};
 
 /// Immutable device-resident snapshot of an [`OmniRolloutEngine`]'s context ring, action history
 /// ring, optional recurrent spatial memory, latest [`FuturePyramid`], step index, and Philox RNG
@@ -104,8 +105,7 @@ impl OmniRolloutStep {
         };
         check_wasm_gpu_readback(t.device(), "OmniRolloutStep::reward")?;
         let v = t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
-        let raw = v.first().copied().unwrap_or(0.0);
-        Ok(Some(symexp_f32(raw)))
+        Ok(Some(symexp_f32(v.first().copied().unwrap_or(0.0))))
     }
 
     /// Download and decode the 2-class done logits into a [`DoneFlag`], if predicted.
@@ -152,34 +152,20 @@ impl OmniRolloutStep {
         let input_hw = future_pyramid_pixel_hw(fp, model)?;
         let _ng = no_grad();
         with_autocast(false, || -> Result<Vec<Detection>> {
-            let mut batch = model.decode_future_detections_planned(fp, input_hw, nms, iou_alpha, None)?;
-            Ok(batch.pop().unwrap_or_default())
+            Ok(model
+                .decode_future_detections_planned(fp, input_hw, nms, iou_alpha, None)?
+                .pop()
+                .unwrap_or_default())
         })
     }
 
     /// Download both `reward` and `done_prob` in ONE single GPU→CPU transfer when both are present.
     pub(crate) fn reward_and_done_prob(&self) -> Result<(Option<f32>, Option<f32>)> {
-        match (&self.reward_tensor, &self.done_logits) {
-            (Some(r), Some(d)) if !r.device().is_cpu() && r.device() == d.device() => {
-                check_wasm_gpu_readback(r.device(), "OmniRolloutStep::reward_and_done_prob")?;
-                if let Some(ctx) = folo_gpu::context_for(r.device()) {
-                    let mut host = folo_gpu::download_many(&ctx, &[r, d])?;
-                    let dv = host_tensor_to_f32_vec(&host.pop().expect("done"))?;
-                    let rv = host_tensor_to_f32_vec(&host.pop().expect("reward"))?;
-                    if dv.len() != 2 {
-                        return Err(OmniError::Invalid(format!(
-                            "done_logits expected 2 values, got {}",
-                            dv.len()
-                        )));
-                    }
-                    let rew = symexp_f32(rv.first().copied().unwrap_or(0.0));
-                    let dp = Self::done_prob_from_logits(dv[0], dv[1])?;
-                    return Ok((Some(rew), Some(dp)));
-                }
-                Ok((self.reward()?, self.done_prob()?))
-            }
-            _ => Ok((self.reward()?, self.done_prob()?)),
-        }
+        download_reward_and_done_scalar(
+            self.reward_tensor.as_ref(),
+            self.done_logits.as_ref(),
+            "OmniRolloutStep::reward_and_done_prob",
+        )
     }
 
     fn done_logit_pair(&self) -> Result<Option<[f32; 2]>> {
@@ -197,11 +183,6 @@ impl OmniRolloutStep {
 
 /// Unified autoregressive rollout runtime over any [`OmniModel`] ([`FoloOmniModel`] or
 /// [`crate::LatentOmniModel`]).
-///
-/// Extracts [`crate::OmniPerceptionContext`] **ONCE** per environment step outside the ODE substep
-/// loop, emits [`FuturePyramid`] on the calibrated conditioned ODE evaluation (`t <= 0.5`),
-/// pre-caches discrete actions + null token on device, and compiles the entire step into a single
-/// cached [`ForwardPlans::run_many`] command list on GPU.
 pub struct OmniRolloutEngine<M: OmniModel> {
     engine_id: u64,
     model: M,
@@ -218,9 +199,6 @@ pub struct OmniRolloutEngine<M: OmniModel> {
 
 impl<M: OmniModel> OmniRolloutEngine<M> {
     /// Create an [`OmniRolloutEngine`] in eval mode with a zero-initialised context buffer.
-    ///
-    /// Call [`Self::reset_frames`], [`Self::reset_frames_with_actions`], or [`Self::reset_tensor`]
-    /// before stepping.
     pub fn new(model: M, sample_cfg: SampleConfig, seed: u64) -> Result<Self> {
         sample_cfg.validate()?;
         model.eval();
@@ -351,7 +329,8 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         let ctx = encode_context_frames(&self.model, frames, self.device, self.dtype)?;
         let action_history =
             build_action_history(&cfg.action, cfg.context_len, context_actions, self.dtype, self.device)?;
-        self.reset_tensor_with_history(ctx, action_history, seed)
+        self.state = self.build_reset_state_with_history(ctx, action_history, seed, None)?;
+        Ok(())
     }
 
     /// Reset directly from a `[1, C_z * L, H_op, W_op]` context tensor, clearing action history and
@@ -372,16 +351,6 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         self.build_reset_state_with_history(context, action_history, seed, precomputed_prev_n3)
     }
 
-    fn reset_tensor_with_history(
-        &mut self,
-        context: Tensor,
-        action_history: Tensor,
-        seed: Option<u64>,
-    ) -> Result<()> {
-        self.state = self.build_reset_state_with_history(context, action_history, seed, None)?;
-        Ok(())
-    }
-
     fn build_reset_state_with_history(
         &self,
         context: Tensor,
@@ -390,25 +359,9 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
         precomputed_prev_n3: Option<Tensor>,
     ) -> Result<OmniRolloutState> {
         let expected_c = self.model.codec().latent_channels() * self.model.config().context_len;
-        let (b, c, h, w) = context.dims4().map_err(|_| {
-            OmniError::Invalid(format!(
-                "OmniRolloutEngine::reset_tensor: expected [1, {expected_c}, H, W], got {:?}",
-                context.dims()
-            ))
-        })?;
-        if b != 1 || c != expected_c || h < 32 || w < 32 || !h.is_multiple_of(32) || !w.is_multiple_of(32) {
-            return Err(OmniError::Invalid(format!(
-                "OmniRolloutEngine::reset_tensor: shape [{b}, {c}, {h}, {w}] does not match [1, {expected_c}, H>=32 (%32), W>=32 (%32)]"
-            )));
-        }
+        let (h, w) = validate_context_shape(&context, 1, expected_c, "OmniRolloutEngine::reset_tensor")?;
         let _ng = no_grad();
-        let mut ctx = ensure_tight_dense(&context)?;
-        if ctx.dtype() != self.dtype {
-            ctx = ctx.to_dtype(self.dtype)?;
-        }
-        if ctx.device() != self.device {
-            ctx = ctx.to_device(self.device)?;
-        }
+        let ctx = cast_dtype_device(ensure_tight_dense(&context)?, self.dtype, self.device)?;
         let memory =
             init_memory(&self.model, 1, [h, w], self.dtype, self.device, "OmniRolloutEngine::reset")?;
         let omni = self.model.omni_model();
@@ -442,71 +395,23 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
     /// Restore a previously snapshotted [`OmniRolloutState`] with strict shape, dtype, and device
     /// validation across `context`, `action_history`, optional `memory`, and optional `last_future`.
     pub fn restore_state(&mut self, state: &OmniRolloutState) -> Result<()> {
-        let expected_c = self.model.codec().latent_channels() * self.model.config().context_len;
-        let (b, c, h, w) = state.context.dims4().map_err(|_| {
-            OmniError::Invalid(format!(
-                "OmniRolloutEngine::restore_state: invalid context shape {:?}",
-                state.context.dims()
-            ))
-        })?;
-        if b != 1 || c != expected_c || h < 32 || w < 32 || !h.is_multiple_of(32) || !w.is_multiple_of(32) {
-            return Err(OmniError::Invalid(format!(
-                "OmniRolloutEngine::restore_state: invalid context shape [{b}, {c}, {h}, {w}] (expected [1, {expected_c}, H>=32 (%32), W>=32 (%32)])"
-            )));
-        }
-        if state.context.device() != self.device || state.context.dtype() != self.dtype {
-            return Err(OmniError::Invalid(format!(
-                "OmniRolloutEngine::restore_state: state ({:?}, {}) does not match engine ({:?}, {})",
-                state.context.device(),
-                state.context.dtype(),
-                self.device,
-                self.dtype
-            )));
-        }
-        let cfg = self.model.config();
-        validate_action_history(
-            &state.action_history,
-            &cfg.action,
-            1,
-            cfg.context_len,
-            self.device,
-            self.dtype,
-            "OmniRolloutEngine::restore_state",
-        )?;
-        validate_memory(
+        let (h, w) = validate_state_common(
             &self.model,
+            &state.context,
+            &state.action_history,
             &state.memory,
-            1,
-            [h, w],
-            self.device,
-            self.dtype,
-            "OmniRolloutEngine::restore_state",
-        )?;
-        validate_future_pyramid(
-            self.model.omni_model(),
             &state.last_future,
             1,
-            [h, w],
             self.device,
             self.dtype,
             "OmniRolloutEngine::restore_state",
         )?;
-
         let _ng = no_grad();
         let context = ensure_tight_dense(&state.context)?;
         let action_history = ensure_tight_dense(&state.action_history)?;
-        let memory = match &state.memory {
-            Some(m) => Some(ensure_tight_dense(m)?),
-            None => None,
-        };
-        let last_future = match &state.last_future {
-            Some(fp) => Some(FuturePyramid {
-                f3: ensure_tight_dense(&fp.f3)?,
-                f4: ensure_tight_dense(&fp.f4)?,
-                f5: ensure_tight_dense(&fp.f5)?,
-            }),
-            None => None,
-        };
+        let memory = state.memory.as_ref().map(ensure_tight_dense).transpose()?;
+        let last_future =
+            state.last_future.as_ref().map(|fp| map_future_pyramid(fp, ensure_tight_dense)).transpose()?;
         let (prev_n3, prev_n3_tag) = resolve_restored_prev_n3(
             &self.model,
             self.engine_id,
@@ -565,7 +470,6 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
             let context_len = model_cfg.context_len;
             let use_history = self.model.supports_action_history() && context_len > 1;
             let action_tensor = self.prepare_action_tensor(action, use_history)?;
-            let has_rd = model_cfg.predict_reward_done;
             let expected_mem_shape = self.model.memory_shape(1, [h, w]);
             let has_memory = expected_mem_shape.is_some();
             if has_memory != self.state.memory.is_some() {
@@ -577,10 +481,8 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
 
             let engine_device = self.device;
             let engine_dtype = self.dtype;
-            let emit_future = true;
-            let prev_n3_valid = self.state.prev_n3.is_some()
+            let has_prev_n3 = self.state.prev_n3.is_some()
                 && self.state.prev_n3_tag == Some(self.make_prev_n3_tag(&self.state.context));
-            let has_prev_n3 = prev_n3_valid;
             let (sched_tag, sched_param_bits) = cfg.schedule.plan_key_parts();
             let plan_key = [
                 cfg.solver.plan_tag(),
@@ -593,20 +495,15 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                 canonical_f32_bits(cfg.cfg_rescale) as u64,
                 u64::from(cfg.deterministic_init),
                 context_len as u64,
-                u64::from(has_rd),
+                u64::from(model_cfg.predict_reward_done),
                 u64::from(use_history),
                 u64::from(has_memory),
-                u64::from(emit_future),
+                1u64, // emit_future
                 u64::from(has_prev_n3),
             ];
             let slot_key = (plan_key, h, w);
-
             let externals = &self.externals;
-            let list_ext = |f: &mut dyn FnMut(&Tensor)| {
-                for t in externals {
-                    f(t);
-                }
-            };
+            let list_ext = |f: &mut dyn FnMut(&Tensor)| externals.iter().for_each(f);
 
             const SLOT_NEXT_CTX: u16 = 1 << 0;
             const SLOT_RAW_LATENT: u16 = 1 << 1;
@@ -620,53 +517,31 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
 
             let model = &self.model;
             let mut active_inputs: Vec<&Tensor> = Vec::with_capacity(6);
-            active_inputs.push(&self.state.context);
-            active_inputs.push(&z0);
-            active_inputs.push(&action_tensor);
-            let hist_idx = if use_history {
-                let idx = active_inputs.len();
-                active_inputs.push(&self.state.action_history);
-                Some(idx)
-            } else {
-                None
-            };
-            let mem_idx = if let Some(ref mem) = self.state.memory {
-                let idx = active_inputs.len();
-                active_inputs.push(mem);
-                Some(idx)
-            } else {
-                None
-            };
-            let prev_n3_idx = if prev_n3_valid && let Some(ref pn3) = self.state.prev_n3 {
-                let idx = active_inputs.len();
-                active_inputs.push(pn3);
-                Some(idx)
-            } else {
-                None
-            };
+            active_inputs.extend([&self.state.context, &z0, &action_tensor]);
+            let hist_idx =
+                push_opt_input(&mut active_inputs, use_history.then_some(&self.state.action_history));
+            let mem_idx = push_opt_input(&mut active_inputs, self.state.memory.as_ref());
+            let prev_n3_idx = push_opt_input(
+                &mut active_inputs,
+                has_prev_n3.then_some(self.state.prev_n3.as_ref()).flatten(),
+            );
 
             let outs = self.plans.run_many::<OmniError>(&plan_key, &active_inputs, &list_ext, |ins| {
                 let full_action = if let Some(hi) = hist_idx {
-                    let tail = ins[hi].narrow(1, 1, context_len - 1)?;
-                    Tensor::cat(&[tail, ins[2].clone()], 1)?
+                    Tensor::cat(&[ins[hi].narrow(1, 1, context_len - 1)?, ins[2].clone()], 1)?
                 } else {
                     ins[2].clone()
                 };
-                let mem_in = mem_idx.map(|mi| ins[mi]);
-                let prev_n3_in = prev_n3_idx.map(|pi| ins[pi]);
-                // Extracts `OmniPerceptionContext` ONCE outside the ODE substep loop (reusing
-                // cached `prev_n3` so only `c_last` is encoded) and emits `FuturePyramid` once on
-                // the calibrated conditioned ODE evaluation (`t <= 0.5`).
                 let (sampled, next_prev_n3) = sample_next_frame_omni_cached(
                     model,
                     ins[0],
                     &full_action,
                     ins[1],
-                    mem_in,
+                    mem_idx.map(|mi| ins[mi]),
                     None,
-                    prev_n3_in,
+                    prev_n3_idx.map(|pi| ins[pi]),
                     cfg,
-                    emit_future,
+                    true,
                     false,
                 )?;
                 let mut mask = 0u16;
@@ -679,8 +554,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                 out.push(rgb_frame);
                 if context_len > 1 {
                     let tail = ins[0].narrow(1, c_z, c_z * (context_len - 1))?;
-                    let next_ctx = Tensor::cat(&[tail, sampled.frame], 1)?;
-                    out.push(next_ctx);
+                    out.push(Tensor::cat(&[tail, sampled.frame], 1)?);
                     mask |= SLOT_NEXT_CTX;
                 } else if !is_pixel_identity {
                     out.push(sampled.frame);
@@ -712,12 +586,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                                 engine_device,
                             )));
                         }
-                        let next_mem = if next_mem.dtype() == engine_dtype {
-                            next_mem
-                        } else {
-                            next_mem.to_dtype(engine_dtype)?
-                        };
-                        out.push(next_mem);
+                        out.push(cast_dtype(next_mem, engine_dtype)?);
                         mask |= SLOT_NEXT_MEMORY;
                     }
                     (Some(exp_shape), None) => {
@@ -734,9 +603,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                     (None, None) => {}
                 }
                 if let Some(fp) = sampled.future_pyramid {
-                    out.push(fp.f3);
-                    out.push(fp.f4);
-                    out.push(fp.f5);
+                    out.extend([fp.f3, fp.f4, fp.f5]);
                     mask |= SLOT_FUTURE_PYRAMID;
                 }
                 if let Some(pn3) = next_prev_n3 {
@@ -760,40 +627,33 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
             };
 
             let mut iter = outs.into_iter();
+            let take = |bit: u16, it: &mut std::vec::IntoIter<Tensor>| {
+                ((slot_mask & bit) != 0).then(|| it.next().expect("slot"))
+            };
             let frame = iter.next().expect("frame output");
-            let next_context = if (slot_mask & SLOT_NEXT_CTX) != 0 {
-                iter.next().expect("shifted context output")
-            } else {
-                frame.clone()
-            };
-            let raw_latent = if (slot_mask & SLOT_RAW_LATENT) != 0 {
-                iter.next().expect("raw latent output")
-            } else if !is_pixel_identity {
-                next_context.clone()
-            } else {
-                frame.clone()
-            };
-            let reward_tensor = if (slot_mask & SLOT_REWARD) != 0 { iter.next() } else { None };
-            let done_logits = if (slot_mask & SLOT_DONE) != 0 { iter.next() } else { None };
-            if (slot_mask & SLOT_NEXT_ACT_HIST) != 0 {
-                self.state.action_history = iter.next().expect("shifted action history output");
+            let next_context = take(SLOT_NEXT_CTX, &mut iter).unwrap_or_else(|| frame.clone());
+            let raw_latent = take(SLOT_RAW_LATENT, &mut iter)
+                .unwrap_or_else(|| if !is_pixel_identity { next_context.clone() } else { frame.clone() });
+            let reward_tensor = take(SLOT_REWARD, &mut iter);
+            let done_logits = take(SLOT_DONE, &mut iter);
+            if let Some(ah) = take(SLOT_NEXT_ACT_HIST, &mut iter) {
+                self.state.action_history = ah;
             }
-            if (slot_mask & SLOT_NEXT_MEMORY) != 0 {
-                self.state.memory = Some(iter.next().expect("next memory output"));
+            if let Some(mem) = take(SLOT_NEXT_MEMORY, &mut iter) {
+                self.state.memory = Some(mem);
             }
             let future_pyramid = if (slot_mask & SLOT_FUTURE_PYRAMID) != 0 {
-                let f3 = iter.next().expect("future f3");
-                let f4 = iter.next().expect("future f4");
-                let f5 = iter.next().expect("future f5");
-                Some(FuturePyramid { f3, f4, f5 })
+                Some(FuturePyramid {
+                    f3: iter.next().expect("future f3"),
+                    f4: iter.next().expect("future f4"),
+                    f5: iter.next().expect("future f5"),
+                })
             } else {
                 None
             };
-            self.state.prev_n3 = if (slot_mask & SLOT_NEXT_PREV_N3) != 0 {
-                let pn3 = iter.next().expect("next prev_n3");
-                Some(if has_prev_n3 { pn3 } else { ensure_tight_dense(&pn3)? })
-            } else {
-                None
+            self.state.prev_n3 = match take(SLOT_NEXT_PREV_N3, &mut iter) {
+                Some(pn3) => Some(if has_prev_n3 { pn3 } else { ensure_tight_dense(&pn3)? }),
+                None => None,
             };
 
             self.state.context = next_context;
@@ -819,11 +679,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
 
     /// Roll out a sequence of actions autoregressively, returning one [`OmniRolloutStep`] per action.
     pub fn rollout(&mut self, actions: &[Action]) -> Result<Vec<OmniRolloutStep>> {
-        let mut out = Vec::with_capacity(actions.len());
-        for a in actions {
-            out.push(self.step(a)?);
-        }
-        Ok(out)
+        actions.iter().map(|a| self.step(a)).collect()
     }
 
     pub(crate) fn prepare_action_tensor(&self, action: &Action, use_history: bool) -> Result<Tensor> {
@@ -847,7 +703,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                 if vals.iter().any(|v| !v.is_finite()) {
                     return Err(OmniError::Invalid("continuous action contains non-finite value".into()));
                 }
-                let mut t = if use_history {
+                let t = if use_history {
                     let mut with_flag = Vec::with_capacity(*dim + 1);
                     with_flag.extend_from_slice(vals);
                     with_flag.push(1.0);
@@ -855,13 +711,7 @@ impl<M: OmniModel> OmniRolloutEngine<M> {
                 } else {
                     Tensor::from_slice(vals, [1, *dim])?
                 };
-                if self.dtype != DType::F32 {
-                    t = t.to_dtype(self.dtype)?;
-                }
-                if !self.device.is_cpu() {
-                    t = t.to_device(self.device)?;
-                }
-                Ok(t)
+                cast_dtype_device(t, self.dtype, self.device)
             }
             (cfg, act) => {
                 Err(OmniError::Invalid(format!("action {act:?} does not match model action config {cfg:?}")))

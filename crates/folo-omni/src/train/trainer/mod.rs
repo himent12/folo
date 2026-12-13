@@ -1,9 +1,4 @@
-//! Unified Vision-World trainer ([`OmniTrainer`]) supporting pixel-space and latent-space
-//! `Joint`, `VisionOnly`, and `WorldSelfSupervised` modes with WSD schedule, differential LRs,
-//! `freeze_encoder_epochs`, interleaved auxiliary vision co-training, `PC-PEMA`, AMP +
-//! `GradScaler`, truncated BPTT through `SpatialMemoryCell`, Self-Forcing, Diffusion Forcing,
-//! composite `val_psnr_1step + val_map50` checkpoint selection, RAM caching, and bit-exact `.folo`
-//! checkpoint resume.
+//! Unified Vision-World trainer ([`OmniTrainer`]).
 
 mod balance;
 mod loop_exec;
@@ -33,6 +28,7 @@ use folo_world::WorldVae;
 use super::co_train::{AuxVisionResumeState, AuxVisionState};
 use super::config::{OmniTrainConfig, is_augment_active, validate_dataset_action_compat};
 use super::latent::OmniLatentSequenceLoader;
+use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result};
 use crate::io::OmniWeightsMeta;
 use crate::model::FoloOmniModel;
@@ -42,11 +38,6 @@ pub(super) use balance::TaskBalanceState;
 pub use loop_exec::OmniStepBudgetOutcome;
 pub(crate) use step::{restore_model_from_cpu_snapshot, snapshot_model_cpu, validate_dataset_classes};
 
-/// Backing storage for the best-epoch weights captured by [`OmniTrainer`].
-///
-/// Always keeps zero extra GPU VRAM during training: either references a validated weights file on
-/// disk (when `run_dir` is set) or holds detached CPU-resident tensor copies (when `run_dir` is
-/// `None`, or deferred on resume until the next checkpoint write so `resume*` stays read-only).
 pub(super) enum BestWeights {
     None,
     CpuSnapshot { tensors: Vec<(String, Tensor)>, persist_on_checkpoint: bool },
@@ -94,6 +85,16 @@ impl TrainDataSource {
     }
 }
 
+fn check_pixel_rgb_model(mcfg: &OmniModelConfig, caller: &str) -> Result<()> {
+    if mcfg.latent_space || mcfg.latent_channels != 3 {
+        return Err(OmniError::Invalid(format!(
+            "{caller} trains pixel-space RGB models only (got latent_space={}, latent_channels={})",
+            mcfg.latent_space, mcfg.latent_channels
+        )));
+    }
+    Ok(())
+}
+
 /// Deterministic multi-task trainer for [`FoloOmniModel`] supporting pixel-space and latent-space
 /// `Joint`, `VisionOnly`, and `WorldSelfSupervised` training modes.
 pub struct OmniTrainer {
@@ -125,8 +126,7 @@ pub struct OmniTrainer {
 }
 
 impl OmniTrainer {
-    /// Construct a fresh pixel-space [`OmniTrainer`] for `Joint` (with `load_boxes: true`) or
-    /// `WorldSelfSupervised` training on a [`WorldDataset`].
+    /// Construct a fresh pixel-space [`OmniTrainer`] for `Joint` or `WorldSelfSupervised` training.
     pub fn new_world(
         model: FoloOmniModel,
         train_ds: Arc<dyn WorldDataset>,
@@ -142,12 +142,7 @@ impl OmniTrainer {
         }
         let mcfg = model.config().clone();
         cfg.validate(&mcfg)?;
-        if mcfg.latent_space || mcfg.latent_channels != 3 {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainer::new_world trains pixel-space RGB models only (got latent_space={}, latent_channels={}; use OmniTrainer::new_latent with a WorldVae)",
-                mcfg.latent_space, mcfg.latent_channels
-            )));
-        }
+        check_pixel_rgb_model(&mcfg, "OmniTrainer::new_world")?;
         validate_dataset_action_compat(&mcfg.action, train_ds.action_space())?;
         cfg.augment.validate(train_ds.action_space())?;
         if let Some(ref vds) = val_ds {
@@ -161,14 +156,8 @@ impl OmniTrainer {
             }
         }
 
-        let has_rewards = train_ds.has_rewards();
-        let has_dones = train_ds.has_dones();
-        let action_space = train_ds.action_space().clone();
-
-        let effective_oversample =
-            if mcfg.predict_reward_done && has_dones { cfg.terminal_oversample } else { 1 };
-        let effective_rare_oversample =
-            if cfg.mode == OmniTrainMode::Joint { cfg.rare_class_oversample } else { 1 };
+        let (has_rewards, has_dones, action_space) =
+            (train_ds.has_rewards(), train_ds.has_dones(), train_ds.action_space().clone());
         let prefix_offset =
             if cfg.bptt_steps == 1 && cfg.self_forcing_prob > 0.0 { cfg.self_forcing_steps } else { 0 };
         let loader_context_len = mcfg.context_len.checked_add(prefix_offset).ok_or_else(|| {
@@ -177,30 +166,38 @@ impl OmniTrainer {
                 mcfg.context_len
             ))
         })?;
-        let augment = is_augment_active(&cfg.augment).then(|| cfg.augment.clone());
-        let cache = if cfg.cache_ram { CacheMode::Ram } else { CacheMode::None };
-        let lcfg = SequenceLoaderConfig {
-            batch_size: cfg.batch_size,
-            context_len: loader_context_len,
-            rollout_len: cfg.bptt_steps,
-            frame_stride: 1,
-            size: [mcfg.image_size[0] as u32, mcfg.image_size[1] as u32],
-            start_padding: StartPadding::RepeatFirst,
-            sampling: WindowSampling::AllWindows,
-            augment,
-            u8_frames: !cfg.device.is_cpu() && cfg.bptt_steps == 1,
-            normalize: FrameNormalize::NegOneToOne,
-            workers: cfg.loader_workers,
-            shuffle: true,
-            drop_last: false,
-            seed: cfg.seed,
-            terminal_oversample: effective_oversample,
-            rare_class_oversample: effective_rare_oversample,
-            load_boxes: cfg.mode == OmniTrainMode::Joint,
-            cache,
-            ..SequenceLoaderConfig::default()
-        };
-        let loader = SequenceLoader::new(train_ds, lcfg)?;
+        let loader = SequenceLoader::new(
+            train_ds,
+            SequenceLoaderConfig {
+                batch_size: cfg.batch_size,
+                context_len: loader_context_len,
+                rollout_len: cfg.bptt_steps,
+                frame_stride: 1,
+                size: [mcfg.image_size[0] as u32, mcfg.image_size[1] as u32],
+                start_padding: StartPadding::RepeatFirst,
+                sampling: WindowSampling::AllWindows,
+                augment: is_augment_active(&cfg.augment).then(|| cfg.augment.clone()),
+                u8_frames: !cfg.device.is_cpu() && cfg.bptt_steps == 1,
+                normalize: FrameNormalize::NegOneToOne,
+                workers: cfg.loader_workers,
+                shuffle: true,
+                drop_last: false,
+                seed: cfg.seed,
+                terminal_oversample: if mcfg.predict_reward_done && has_dones {
+                    cfg.terminal_oversample
+                } else {
+                    1
+                },
+                rare_class_oversample: if cfg.mode == OmniTrainMode::Joint {
+                    cfg.rare_class_oversample
+                } else {
+                    1
+                },
+                load_boxes: cfg.mode == OmniTrainMode::Joint,
+                cache: if cfg.cache_ram { CacheMode::Ram } else { CacheMode::None },
+                ..SequenceLoaderConfig::default()
+            },
+        )?;
         let mut val_boxes = None;
         if cfg.mode == OmniTrainMode::Joint {
             let Some(train_classes) = loader.box_classes() else {
@@ -247,8 +244,7 @@ impl OmniTrainer {
         Self::finish_construct(model, None, cfg, Some(action_space), source, run_dir)
     }
 
-    /// Construct a fresh [`OmniTrainer`] for `VisionOnly` training on any standard YOLO/COCO/VOC or
-    /// synthetic [`folo_data::Dataset`].
+    /// Construct a fresh [`OmniTrainer`] for `VisionOnly` training on any static-image [`Dataset`].
     pub fn new_vision(
         model: FoloOmniModel,
         train_ds: Arc<dyn Dataset>,
@@ -264,12 +260,7 @@ impl OmniTrainer {
         }
         let mcfg = model.config().clone();
         cfg.validate(&mcfg)?;
-        if mcfg.latent_space || mcfg.latent_channels != 3 {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainer::new_vision trains pixel-space RGB models only (got latent_space={}, latent_channels={})",
-                mcfg.latent_space, mcfg.latent_channels
-            )));
-        }
+        check_pixel_rgb_model(&mcfg, "OmniTrainer::new_vision")?;
         let size = [mcfg.image_size[0] as u32, mcfg.image_size[1] as u32];
         let imgsz = size[0].max(size[1]);
         let train_classes = train_ds.class_names();
@@ -283,7 +274,6 @@ impl OmniTrainer {
                 )));
             }
         }
-        let cache = if cfg.cache_ram { CacheMode::Ram } else { CacheMode::None };
         let loader = DataLoader::new_rect(
             train_ds,
             LoaderConfig {
@@ -296,7 +286,7 @@ impl OmniTrainer {
                 augment: cfg.vision_augment,
                 epochs: cfg.epochs,
                 u8_images: !cfg.device.is_cpu(),
-                cache,
+                cache: if cfg.cache_ram { CacheMode::Ram } else { CacheMode::None },
                 ..LoaderConfig::default()
             },
             size,
@@ -310,23 +300,17 @@ impl OmniTrainer {
                 DataLoader::new_rect(vds, vcfg, size)
             })
             .transpose()?;
-
-        let source = TrainDataSource::Vision { loader, val_loader };
-        Self::finish_construct(model, None, cfg, None, source, run_dir)
+        Self::finish_construct(
+            model,
+            None,
+            cfg,
+            None,
+            TrainDataSource::Vision { loader, val_loader },
+            run_dir,
+        )
     }
 
-    /// Attach an auxiliary static-image [`folo_data::Dataset`] (with full YOLO augmentation such
-    /// as mosaic, affine, HSV, flip, mixup, and copy-paste) for interleaved Vision + World
-    /// co-training in `Joint` or `WorldSelfSupervised` mode.
-    ///
-    /// Every `cfg.aux_vision_every` committed world optimizer steps (when `> 0`), pulls 1
-    /// deterministic cycling batch from `ds`, computes `compute_vision_only_step_with_o2m` scaled
-    /// by `cfg.aux_vision_weight`, and co-accumulates its gradients into shared
-    /// `encoder + neck + detect_head` parameters cleanly alongside the world step. When called on
-    /// a resumed co-training checkpoint, validates that `augment` matches the checkpoint and
-    /// restores the saved auxiliary epoch cursor, batch offset, and world-step cadence counter;
-    /// callers must reattach the same dataset (same samples and sample order) for exact trajectory
-    /// continuity.
+    /// Attach an auxiliary static-image [`Dataset`] for interleaved Vision + World co-training.
     pub fn with_aux_vision_dataset(
         mut self,
         ds: Arc<dyn Dataset>,
@@ -349,7 +333,7 @@ impl OmniTrainer {
     }
 
     pub(super) fn aux_vision_resume_state(&self) -> Option<AuxVisionResumeState> {
-        if let Some(ref aux) = self.aux_vision { Some(aux.resume_state()) } else { self.pending_aux_resume }
+        self.aux_vision.as_ref().map(AuxVisionState::resume_state).or(self.pending_aux_resume)
     }
 
     pub(super) fn finish_construct(
@@ -360,21 +344,18 @@ impl OmniTrainer {
         source: TrainDataSource,
         run_dir: Option<PathBuf>,
     ) -> Result<Self> {
-        let batches_per_epoch = source.batches_per_epoch();
-        let steps_per_epoch = batches_per_epoch.div_ceil(cfg.grad_accum_steps).max(1) as u64;
-
+        let steps_per_epoch = source.batches_per_epoch().div_ceil(cfg.grad_accum_steps).max(1) as u64;
         if model.device() != cfg.device {
             model.to_device(cfg.device)?;
         }
         model.train();
 
-        let ema = if cfg.use_ema {
-            let shadow = model.clone_weights()?;
-            Some(ModelEma::with_power(shadow, &model, cfg.ema_power)?)
-        } else {
-            None
-        };
-
+        let ema = cfg
+            .use_ema
+            .then(|| {
+                ModelEma::with_power(model.clone_weights()?, &model, cfg.ema_power).map_err(OmniError::from)
+            })
+            .transpose()?;
         let optimizer = cfg.build_optimizer(&model)?;
         let schedule = cfg.build_schedule(steps_per_epoch)?;
         let acc = GradAccumulator::new(&model.parameters());
@@ -463,8 +444,7 @@ impl OmniTrainer {
         self.source.batches_per_epoch()
     }
 
-    /// Active adaptive detection loss weight multiplier (`1.0` when `adaptive_task_balance` is
-    /// disabled; clamped to `[0.5, 2.5]` when enabled).
+    /// Active adaptive detection loss weight multiplier (`1.0` when disabled; clamped to `[0.5, 2.5]`).
     pub fn task_balance_det_scale(&self) -> f32 {
         if self.cfg.adaptive_task_balance { self.task_balance.det_scale } else { 1.0 }
     }

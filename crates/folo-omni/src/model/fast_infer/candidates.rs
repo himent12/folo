@@ -8,13 +8,12 @@ use folo_vision::fusion::{BoxFusion, ScoreRule};
 use folo_vision::model::HeadMode;
 use folo_vision::nms::{Candidate, Detection, NmsConfig, nms_candidates, topk_candidates};
 
+use super::super::ops::match_dtype;
 use crate::error::{OmniError, Result};
 
 /// Max candidate records downloaded per image in the first readback (matches `folo-vision`).
 pub(crate) const OMNI_CANDIDATE_READBACK: usize = 1024;
 
-/// Whether the fast in-plan GPU `Tensor::detect_candidates_with_iou` sparse decode path applies for
-/// the active detection head, suppression settings and fusion exponent.
 #[inline]
 pub(crate) fn can_use_gpu_candidate_decode(
     device: Device,
@@ -27,9 +26,6 @@ pub(crate) fn can_use_gpu_candidate_decode(
 }
 
 fn supports_candidate_config(nms: &NmsConfig, iou_alpha: f32, quality_head: Option<HeadMode>) -> bool {
-    // A plan must use the same score arithmetic as eager inference. For
-    // instance, a fused sigmoid can move an inclusive validation score by
-    // more than one ULP. Always validate alpha, even if there is no IoU head.
     if !(0.0..=1.0).contains(&iou_alpha) {
         return false;
     }
@@ -39,8 +35,6 @@ fn supports_candidate_config(nms: &NmsConfig, iou_alpha: f32, quality_head: Opti
     {
         return false;
     }
-    // Without any score adjustment, a single strict extraction floor
-    // supplies both heads. The host applies per-class thresholds.
     !nms.multi_label
         && nms.fusion == BoxFusion::None
         && nms.score == ScoreRule::None
@@ -49,9 +43,6 @@ fn supports_candidate_config(nms: &NmsConfig, iou_alpha: f32, quality_head: Opti
         && nms.per_class_conf.as_ref().is_none_or(|m| m.values().all(|v| (0.0..=1.0).contains(v)))
 }
 
-/// Run the single-kernel GPU `Tensor::detect_candidates_with_iou` decode inside a `ForwardPlans`
-/// closure (reading `F16` directly without casting, fusing optional `iou_raw` in `F32` with exact
-/// first-class tie-breaking and thresholding directly against `conf`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gpu_detect_candidates_in_plan(
     box_raw: &Tensor,
@@ -69,39 +60,29 @@ pub(crate) fn gpu_detect_candidates_in_plan(
         box_raw.dtype() != cls_raw.dtype() || iou_opt.is_some_and(|iou| iou.dtype() != box_raw.dtype());
     let (box_in, cls_in, iou_in);
     let (box_ref, cls_ref, iou_ref) = if dtype_mismatch {
-        box_in =
-            if box_raw.dtype() == DType::F32 { box_raw.clone() } else { box_raw.to_dtype(DType::F32)? };
-        cls_in =
-            if cls_raw.dtype() == DType::F32 { cls_raw.clone() } else { cls_raw.to_dtype(DType::F32)? };
-        iou_in = iou_opt
-            .map(|iou| if iou.dtype() == DType::F32 { Ok(iou.clone()) } else { iou.to_dtype(DType::F32) })
-            .transpose()?;
+        box_in = match_dtype(box_raw, DType::F32)?;
+        cls_in = match_dtype(cls_raw, DType::F32)?;
+        iou_in = iou_opt.map(|iou| match_dtype(iou, DType::F32)).transpose()?;
         (&box_in, &cls_in, iou_in.as_ref())
     } else {
         (box_raw, cls_raw, iou_opt)
     };
     let params = DetectDecode { reg_max, num_classes, conf };
-    let eff_alpha = if use_iou { iou_alpha } else { 0.0 };
-    Ok(Tensor::detect_candidates_with_iou(box_ref, cls_ref, iou_ref, anchors_t, &params, eff_alpha)?)
+    Ok(Tensor::detect_candidates_with_iou(
+        box_ref,
+        cls_ref,
+        iou_ref,
+        anchors_t,
+        &params,
+        if use_iou { iou_alpha } else { 0.0 },
+    )?)
 }
 
-/// Convert a small host-resident `F32` or `F16` tensor to `Vec<f32>` on CPU (avoiding GPU F16->F32
-/// cast dispatches inside `ForwardPlans` and halving PCIe download bytes for F16 tensors).
 #[inline]
 pub(crate) fn host_tensor_to_f32_vec(t: &Tensor) -> Result<Vec<f32>> {
-    if t.dtype() == DType::F32 {
-        Ok(t.to_vec::<f32>()?)
-    } else {
-        Ok(t.to_dtype(DType::F32)?.to_vec::<f32>()?)
-    }
+    Ok(match_dtype(t, DType::F32)?.to_vec::<f32>()?)
 }
 
-/// Decode already-downloaded `detect_candidates` host buffer (`[B, row_words]`) into per-image
-/// [`Detection`] lists.
-///
-/// Returns `Ok(None)` if any image exceeded `cap = (row_words - 1) / DETECT_RECORD_WORDS` so the
-/// caller can perform a tail-only readback for the overflowing image(s).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_candidate_records_host(
     cands_host: &[u32],
     batch: usize,
@@ -134,12 +115,12 @@ pub(crate) fn decode_candidate_records_host(
             return Ok(None);
         }
     }
-    let mut out = Vec::with_capacity(batch);
-    for row in cands_host.chunks_exact(row_words) {
-        let n = row[0] as usize;
-        out.push(decode_one_image_records(&row[1..1 + W * n], mode, nms));
-    }
-    Ok(Some(out))
+    Ok(Some(
+        cands_host
+            .chunks_exact(row_words)
+            .map(|row| decode_one_image_records(&row[1..1 + W * (row[0] as usize)], mode, nms))
+            .collect(),
+    ))
 }
 
 pub(crate) fn decode_one_image_records(rec: &[u32], mode: HeadMode, nms: &NmsConfig) -> Vec<Detection> {
@@ -147,25 +128,26 @@ pub(crate) fn decode_one_image_records(rec: &[u32], mode: HeadMode, nms: &NmsCon
     if rec.is_empty() {
         return Vec::new();
     }
-    // Leave class cutoffs to the shared selectors. An O2o top-k slot can be
-    // occupied by a class that is later filtered out, without backfilling it.
     let floor = nms.candidate_conf_for(mode);
-    let mut cands = Vec::with_capacity(rec.len() / W);
-    for chunk in rec.as_chunks::<W>().0 {
-        let anchor = chunk[0];
-        let class = chunk[1];
-        let score = f32::from_bits(chunk[2]);
-        if score.is_nan() || score <= floor {
-            continue;
-        }
-        let bbox = Xyxy::new(
-            f32::from_bits(chunk[3]),
-            f32::from_bits(chunk[4]),
-            f32::from_bits(chunk[5]),
-            f32::from_bits(chunk[6]),
-        );
-        cands.push(Candidate { anchor, class, score, bbox });
-    }
+    let mut cands: Vec<Candidate> = rec
+        .as_chunks::<W>()
+        .0
+        .iter()
+        .filter_map(|chunk| {
+            let score = f32::from_bits(chunk[2]);
+            (!score.is_nan() && score > floor).then(|| Candidate {
+                anchor: chunk[0],
+                class: chunk[1],
+                score,
+                bbox: Xyxy::new(
+                    f32::from_bits(chunk[3]),
+                    f32::from_bits(chunk[4]),
+                    f32::from_bits(chunk[5]),
+                    f32::from_bits(chunk[6]),
+                ),
+            })
+        })
+        .collect();
     if cands.is_empty() {
         return Vec::new();
     }
@@ -176,9 +158,14 @@ pub(crate) fn decode_one_image_records(rec: &[u32], mode: HeadMode, nms: &NmsCon
     }
 }
 
-/// Download `[B, 1 + 7 * cap]` candidate records in ONE `folo_gpu::download_many` submission and
-/// finish NMS / top-k on host, handling any overflowing images via ONE batched tail-only
-/// `download_many` (reusing already-downloaded prefix records).
+fn download_u32_batch(ctx_opt: Option<&folo_gpu::GpuContext>, tensors: &[&Tensor]) -> Result<Vec<Vec<u32>>> {
+    if let Some(ctx) = ctx_opt {
+        folo_gpu::download_many(ctx, tensors)?.into_iter().map(|t| Ok(t.to_vec::<u32>()?)).collect()
+    } else {
+        tensors.iter().map(|t| Ok(t.to_device(Device::Cpu)?.to_vec::<u32>()?)).collect()
+    }
+}
+
 pub(crate) fn finish_gpu_candidate_tensors(
     cands_u32: &Tensor,
     num_anchors: usize,
@@ -194,22 +181,15 @@ pub(crate) fn finish_gpu_candidate_tensors(
     } else {
         cands_u32.narrow(1, 0, row_words)?
     };
-
-    let ctx_opt = folo_gpu::context_for(cands_u32.device());
-    let cands_host = if let Some(ref ctx) = ctx_opt {
-        let mut host = folo_gpu::download_many(ctx, &[&cands_slice])?;
-        host.pop().expect("cands").to_vec::<u32>()?
-    } else {
-        cands_slice.to_device(Device::Cpu)?.to_vec::<u32>()?
-    };
+    let cands_host = cands_slice.to_vec::<u32>()?;
 
     if let Some(dets) = decode_candidate_records_host(&cands_host, b, row_words, num_anchors, mode, nms)? {
         return Ok(dets);
     }
 
-    // Rare overflow fallback: batch ONLY the missing tail records (`1 + W * cap .. 1 + W * n`) for
-    // overflowing images in ONE `download_many`, reusing prefix records already on host.
-    let mut overflow_imgs: Vec<(usize, usize, Tensor)> = Vec::new();
+    let ctx_opt = folo_gpu::context_for(cands_u32.device());
+
+    let mut overflow_tensors = Vec::new();
     for (i, row) in cands_host.chunks_exact(row_words).enumerate() {
         let n = row[0] as usize;
         if n > num_anchors {
@@ -218,24 +198,11 @@ pub(crate) fn finish_gpu_candidate_tensors(
             )));
         }
         if n > cap {
-            let extra = W * (n - cap);
-            let tail_t = cands_u32.narrow(0, i, 1)?.narrow(1, 1 + W * cap, extra)?;
-            overflow_imgs.push((i, n, tail_t));
+            overflow_tensors.push(cands_u32.narrow(0, i, 1)?.narrow(1, row_words, W * (n - cap))?);
         }
     }
-    let tail_vecs: Vec<Vec<u32>> = if let Some(ref ctx) = ctx_opt {
-        let refs: Vec<&Tensor> = overflow_imgs.iter().map(|(_, _, t)| t).collect();
-        folo_gpu::download_many(ctx, &refs)?
-            .into_iter()
-            .map(|t| Ok(t.to_vec::<u32>()?))
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        overflow_imgs
-            .iter()
-            .map(|(_, _, t)| Ok(t.to_device(Device::Cpu)?.to_vec::<u32>()?))
-            .collect::<Result<Vec<_>>>()?
-    };
-    let mut tail_iter = tail_vecs.into_iter();
+    let refs: Vec<&Tensor> = overflow_tensors.iter().collect();
+    let mut tail_iter = download_u32_batch(ctx_opt.as_ref(), &refs)?.into_iter();
     let mut out = Vec::with_capacity(b);
     for row in cands_host.chunks_exact(row_words) {
         let n = row[0] as usize;
@@ -244,7 +211,7 @@ pub(crate) fn finish_gpu_candidate_tensors(
         } else {
             let tail = tail_iter.next().expect("overflow tail");
             let mut full = Vec::with_capacity(W * n);
-            full.extend_from_slice(&row[1..1 + W * cap]);
+            full.extend_from_slice(&row[1..row_words]);
             full.extend_from_slice(&tail);
             out.push(decode_one_image_records(&full, mode, nms));
         }
@@ -262,8 +229,6 @@ mod tests {
 
     #[test]
     fn class_cutoffs_preserve_inclusive_scores_and_head_specific_ranking() {
-        // The strongest box fails its own cutoff. O2o selects its top-k first,
-        // while O2m should give the second anchor the vacant place.
         let record = |anchor: u32, class: u32, score: f32| {
             [anchor, class, score.to_bits(), 0, 0, 1f32.to_bits(), 1f32.to_bits()]
         };
@@ -331,45 +296,33 @@ mod tests {
 
     #[test]
     fn decode_candidate_records_host_rejects_mismatched_len() {
-        let cands_host = vec![0u32; 5];
-        let nms = NmsConfig::default();
-        let err = decode_candidate_records_host(&cands_host, 1, 8, 1, HeadMode::O2m, &nms);
+        let err = decode_candidate_records_host(&[0u32; 5], 1, 8, 1, HeadMode::O2m, &NmsConfig::default());
         assert!(err.is_err());
     }
 
     #[test]
     fn gpu_sparse_iou_fusion_preserves_first_class_tie_breaking_vs_dense() {
         let Ok(ctx) = folo_gpu::GpuContext::shared() else { return };
-        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-            return;
-        }
-        if ctx.caps().max_storage_buffers < 5 {
+        if (ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err())
+            || ctx.caps().max_storage_buffers < 5
+        {
             return;
         }
         let Ok(dev) = folo_gpu::init() else { return };
 
-        let logit0 = 0.0f32;
-        let logit1 = 2.0f32.powi(-22);
-        let reg_max = 4usize;
-        let num_classes = 2usize;
-        let strides = [8u32, 16, 32];
-        let pixel_hw = [32usize, 32];
+        let (reg_max, num_classes, strides, pixel_hw) = (4usize, 2usize, [8u32, 16, 32], [32usize, 32]);
         let anchors_cpu = folo_vision::decode::make_anchors(32, 32, &strides, 0.5);
         let num_anchors = anchors_cpu.len();
-
         let box_raw = Tensor::zeros_with([1, 4 * reg_max, num_anchors], folo_core::DType::F32, dev).unwrap();
         let mut cls_data = vec![-10.0f32; num_classes * num_anchors];
-        // Anchor 5 has exact post-IoU tie: class 0 -> 0.5, class 1 -> 0.5.next_up(), both fuse to 0.5.
-        cls_data[5] = logit0;
-        cls_data[num_anchors + 5] = logit1;
+        cls_data[5] = 0.0f32;
+        cls_data[num_anchors + 5] = 2.0f32.powi(-22);
         let cls_raw =
             Tensor::from_vec(cls_data, [1, num_classes, num_anchors]).unwrap().to_device(dev).unwrap();
         let iou_raw = Tensor::zeros_with([1, 1, num_anchors], folo_core::DType::F32, dev).unwrap();
 
         let nms = NmsConfig { conf: 0.25, iou: 0.45, ..NmsConfig::default() };
         let alpha = 0.5f32;
-
-        // Dense HeadOutputV2 reference.
         let dense_head = folo_vision::model::v2::HeadOutputV2 {
             box_raw: box_raw.clone(),
             cls_raw: cls_raw.clone(),
@@ -380,60 +333,42 @@ mod tests {
             reg_max,
             num_classes,
         };
-        let dense_dets = dense_head.detections(&nms, alpha).unwrap().pop().unwrap();
-        assert_eq!(dense_dets.len(), 1);
-        assert_eq!(dense_dets[0].class, 0);
-
-        // Fast GPU candidate decode with fused IoU score fusion + exact first-class tie-breaking.
         let anchors_t = super::super::cached_omni_anchors_tensor(dev, pixel_hw, strides).unwrap();
-        let cands = super::gpu_detect_candidates_in_plan(
-            &box_raw,
-            &cls_raw,
-            Some(&iou_raw),
-            &anchors_t,
-            reg_max,
-            num_classes,
-            nms.conf,
-            alpha,
-        )
-        .unwrap()
-        .expect("GPU detect_candidates supported");
-        let sparse_dets = super::finish_gpu_candidate_tensors(&cands, num_anchors, HeadMode::O2m, &nms)
+        let calibrated = NmsConfig {
+            conf: 0.7,
+            conf_inclusive: true,
+            per_class_conf: Some([(0, 0.5)].into()),
+            ..nms.clone()
+        };
+        for (cfg, floor, exact) in
+            [(&nms, nms.conf, false), (&calibrated, calibrated.candidate_conf_for(HeadMode::O2m), true)]
+        {
+            let dense = dense_head.detections(cfg, alpha).unwrap().pop().unwrap();
+            let cands = super::gpu_detect_candidates_in_plan(
+                &box_raw,
+                &cls_raw,
+                Some(&iou_raw),
+                &anchors_t,
+                reg_max,
+                num_classes,
+                floor,
+                alpha,
+            )
             .unwrap()
-            .pop()
-            .unwrap();
-
-        assert_eq!(sparse_dets.len(), dense_dets.len());
-        assert_eq!(
-            sparse_dets[0].class, dense_dets[0].class,
-            "GPU sparse IoU tie-breaking must match dense HeadOutputV2::detections"
-        );
-        assert!((sparse_dets[0].score - dense_dets[0].score).abs() < 1e-6);
-
-        // The winning score is exactly 0.5; the scalar fallback alone would discard it.
-        let calibrated =
-            NmsConfig { conf: 0.7, conf_inclusive: true, per_class_conf: Some([(0, 0.5)].into()), ..nms };
-        let dense = dense_head.detections(&calibrated, alpha).unwrap().pop().unwrap();
-        let candidates = super::gpu_detect_candidates_in_plan(
-            &box_raw,
-            &cls_raw,
-            Some(&iou_raw),
-            &anchors_t,
-            reg_max,
-            num_classes,
-            calibrated.candidate_conf_for(HeadMode::O2m),
-            alpha,
-        )
-        .unwrap()
-        .expect("GPU detect_candidates supported");
-        let sparse =
-            super::finish_gpu_candidate_tensors(&candidates, num_anchors, HeadMode::O2m, &calibrated)
+            .expect("GPU detect_candidates supported");
+            let sparse = super::finish_gpu_candidate_tensors(&cands, num_anchors, HeadMode::O2m, cfg)
                 .unwrap()
                 .pop()
                 .unwrap();
-        assert_eq!(dense.len(), 1);
-        assert_eq!(sparse.len(), 1);
-        assert_eq!(sparse[0].class, dense[0].class);
-        assert_eq!(sparse[0].score, dense[0].score);
+            assert_eq!(dense.len(), 1);
+            assert_eq!(sparse.len(), dense.len());
+            assert_eq!(sparse[0].class, 0);
+            assert_eq!(sparse[0].class, dense[0].class);
+            if exact {
+                assert_eq!(sparse[0].score, dense[0].score);
+            } else {
+                assert!((sparse[0].score - dense[0].score).abs() < 1e-6);
+            }
+        }
     }
 }

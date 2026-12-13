@@ -15,14 +15,12 @@ use crate::model::FoloOmniModel;
 use crate::train::trainer::{BestWeights, OmniTrainer, restore_model_from_cpu_snapshot, snapshot_model_cpu};
 
 impl OmniTrainer {
-    /// True if this trainer currently holds verified best-epoch weights (on disk or in a CPU
-    /// snapshot) matching `self.best.epoch > 0`.
+    /// True if this trainer currently holds verified best-epoch weights matching `self.best.epoch > 0`.
     pub fn has_best_weights(&self) -> bool {
         self.best.epoch > 0 && !matches!(self.best_weights, BestWeights::None)
     }
 
-    /// Path to `run_dir/weights/best.folo` if and only if verified best-epoch weights have already
-    /// been materialized there on disk (never returns a stale, unpromoted staging, or corrupt path).
+    /// Path to `run_dir/weights/best.folo` iff verified best-epoch weights are materialized there.
     pub fn materialized_best_path(&self) -> Option<&Path> {
         let dir = self.run_dir.as_ref()?;
         if self.best.epoch <= 0 {
@@ -30,19 +28,13 @@ impl OmniTrainer {
         }
         match &self.best_weights {
             BestWeights::DiskFile { path, is_staging: false } => {
-                let expected = dir.join("weights").join("best.folo");
-                same_existing_file(path, &expected).then_some(path.as_path())
+                same_existing_file(path, &dir.join("weights").join("best.folo")).then_some(path.as_path())
             }
             _ => None,
         }
     }
 
-    /// Atomically publish any deferred pre-resume best weights (crash-recovery staging promotion,
-    /// cross-directory carry-over, or standalone exact-peak CPU snapshot) into
-    /// `run_dir/weights/best.folo`.
-    ///
-    /// Called automatically before checkpoint writes in [`Self::train_epoch`] and by CLI callers
-    /// after acquiring a run-directory lock so [`Self::resume`] itself stays strictly read-only.
+    /// Atomically publish any deferred pre-resume best weights into `run_dir/weights/best.folo`.
     pub fn materialize_best_weights(&mut self) -> Result<Option<PathBuf>> {
         let Some(ref dir) = self.run_dir else {
             return Ok(None);
@@ -88,17 +80,7 @@ impl OmniTrainer {
         }
     }
 
-    /// Consume the trainer and return an eval-mode [`FoloOmniModel`] on the trainer's configured
-    /// device carrying the best-epoch weights recorded during training.
-    ///
-    /// - When at least one epoch recorded a best state (`best.epoch > 0`) and its weights were
-    ///   captured (persisted in `run_dir/weights/best.folo` when `run_dir` is set, or snapshotted
-    ///   in CPU RAM when `run_dir` is `None`), returns those best-epoch weights rather than the
-    ///   final epoch's weights, releasing training buffers before moving to GPU so VRAM does not
-    ///   spike.
-    /// - If no epoch has recorded a best state yet (for example after [`Self::run_steps`] without
-    ///   [`Self::train_epoch`]) or no pre-resume best weights artifact was recoverable, falls back
-    ///   to an eval-mode copy of the EMA model (if enabled) or the live model.
+    /// Consume the trainer and return an eval-mode [`FoloOmniModel`] carrying the best-epoch weights.
     pub fn into_best_model(self) -> Result<FoloOmniModel> {
         let Self { cfg, model, ema, optimizer, acc, best, best_hash, best_weights, .. } = self;
 
@@ -106,13 +88,10 @@ impl OmniTrainer {
             match best_weights {
                 BestWeights::DiskFile { path, .. } => {
                     let src = ema.as_ref().map_or(&model, ModelEma::module);
-                    let target_dtype = src.weight_dtype();
-                    let head_mode = src.detect_head.head_mode();
-                    let o2o_detach = src.detect_head.o2o_detach;
+                    let (target_dtype, head_mode, o2o_detach) =
+                        (src.weight_dtype(), src.detect_head.head_mode(), src.detect_head.o2o_detach);
                     let expected_cfg = model.config().clone();
 
-                    // Read bytes once, verify digest before decoding (zero TOCTOU between hash
-                    // check and weight load).
                     let bytes = std::fs::read(&path)?;
                     if let Some(ref want_hash) = best_hash {
                         let got_hash = hash_bytes_128(&bytes);
@@ -136,12 +115,7 @@ impl OmniTrainer {
                     if best_model.weight_dtype() != target_dtype {
                         best_model.to_dtype(target_dtype)?;
                     }
-                    // Drop training allocations before uploading the restored checkpoint to GPU so
-                    // peak VRAM stays bounded to a single model instance.
-                    drop(optimizer);
-                    drop(acc);
-                    drop(ema);
-                    drop(model);
+                    drop((optimizer, acc, ema, model));
                     if best_model.device() != cfg.device {
                         best_model.to_device(cfg.device)?;
                     }
@@ -149,9 +123,7 @@ impl OmniTrainer {
                     return Ok(best_model);
                 }
                 BestWeights::CpuSnapshot { tensors, .. } => {
-                    drop(optimizer);
-                    drop(acc);
-                    drop(ema);
+                    drop((optimizer, acc, ema));
                     let mut best_model = model;
                     if best_model.device() != cfg.device {
                         best_model.to_device(cfg.device)?;
@@ -164,8 +136,7 @@ impl OmniTrainer {
             }
         }
 
-        drop(optimizer);
-        drop(acc);
+        drop((optimizer, acc));
         let mut best_model = model;
         if best_model.device() != cfg.device {
             best_model.to_device(cfg.device)?;
@@ -187,27 +158,15 @@ impl OmniTrainer {
         Ok(best_model)
     }
 
-    /// Resolve and validate pre-resume best weights for `ckpt_path` strictly READ-ONLY (zero
-    /// filesystem writes or renames during trainer construction so callers can safely acquire
-    /// output-directory locks before any mutation occurs).
     pub(super) fn restore_resumed_best_weights(&mut self, ckpt_path: &Path) -> Result<()> {
         let expected_cfg = self.model.config().clone();
         let expected_hash = self.best_hash.as_deref();
 
-        // Candidate provenance rules:
-        // - `expected_hash.is_some()`: check `ckpt_dir/{best.folo, best.staging.folo}` and (when
-        //   different) `run_dir/weights/{best.folo, best.staging.folo}`; every candidate MUST match
-        //   the 128-bit digest.
-        // - `expected_hash.is_none() && best_step.is_none()` (legacy pre-PR checkpoint): check ONLY
-        //   `ckpt_dir/best.folo` (never `best.staging.folo` and never another `run_dir`).
-        // - `expected_hash.is_none() && best_step.is_some()` (new checkpoint saved without a disk
-        //   `best.folo`): never adopt an unverified sibling file; use exact-peak proof or fallback.
         let mut candidates: Vec<(PathBuf, bool)> = Vec::with_capacity(4);
         let ckpt_dir = ckpt_path.parent();
         if let Some(dir) = ckpt_dir {
             if expected_hash.is_some() {
-                candidates.push((dir.join("best.folo"), false));
-                candidates.push((dir.join(BEST_STAGING_FILENAME), true));
+                candidates.extend([(dir.join("best.folo"), false), (dir.join(BEST_STAGING_FILENAME), true)]);
             } else if self.best_step.is_none() {
                 candidates.push((dir.join("best.folo"), false));
             }
@@ -217,43 +176,33 @@ impl OmniTrainer {
         {
             let wdir = run_dir.join("weights");
             if !ckpt_dir.is_some_and(|cd| same_dir_path(cd, &wdir)) {
-                candidates.push((wdir.join("best.folo"), false));
-                candidates.push((wdir.join(BEST_STAGING_FILENAME), true));
+                candidates
+                    .extend([(wdir.join("best.folo"), false), (wdir.join(BEST_STAGING_FILENAME), true)]);
             }
         }
 
-        let mut matched: Option<(PathBuf, bool, FoloOmniModel, String)> = None;
-        for (cand, is_staging) in candidates {
-            if let Some((loaded_m, actual_hash)) =
+        if let Some((cand_path, is_staging, loaded_m, actual_hash)) =
+            candidates.into_iter().find_map(|(cand, is_staging)| {
                 validate_best_candidate(&cand, &expected_cfg, expected_hash)
-            {
-                matched = Some((cand, is_staging, loaded_m, actual_hash));
-                break;
-            }
-        }
-
-        if let Some((cand_path, is_staging, loaded_m, actual_hash)) = matched {
+                    .map(|(m, h)| (cand, is_staging, m, h))
+            })
+        {
             self.best_hash = Some(actual_hash);
             let same_output_dir = self
                 .run_dir
                 .as_ref()
                 .is_some_and(|dir| same_parent_dir(&cand_path, &dir.join("weights").join("best.folo")));
-            if same_output_dir {
-                self.best_weights = BestWeights::DiskFile { path: cand_path, is_staging };
+            self.best_weights = if same_output_dir {
+                BestWeights::DiskFile { path: cand_path, is_staging }
             } else {
-                // Either `run_dir` is `None` or resuming into a DIFFERENT output directory: retain
-                // the already-loaded verified CPU tensors directly (zero duplicate allocation and
-                // immune to concurrent mutation of the source directory before materialization).
-                let tensors = loaded_m.named_tensors().into_iter().map(|nt| (nt.name, nt.tensor)).collect();
-                self.best_weights =
-                    BestWeights::CpuSnapshot { tensors, persist_on_checkpoint: self.run_dir.is_some() };
-            }
+                BestWeights::CpuSnapshot {
+                    tensors: loaded_m.named_tensors().into_iter().map(|nt| (nt.name, nt.tensor)).collect(),
+                    persist_on_checkpoint: self.run_dir.is_some(),
+                }
+            };
             return Ok(());
         }
 
-        // No valid on-disk best artifact matched. Recover from the resumed checkpoint itself ONLY
-        // when we have explicit proof (`best.epoch == start_epoch && best_step == step_count`) that
-        // the checkpoint weights have not been mutated past the recorded peak (e.g. by `run_steps`).
         if self.best.epoch == self.start_epoch as i64 && self.best_step == Some(self.optimizer.step_count()) {
             let best_src = self.ema_model().unwrap_or(&self.model);
             self.best_weights = BestWeights::CpuSnapshot {
@@ -261,62 +210,63 @@ impl OmniTrainer {
                 persist_on_checkpoint: self.run_dir.is_some(),
             };
         } else {
-            // Identical documented fallback for both `run_dir = Some` and `run_dir = None`: do not
-            // fail resuming an otherwise valid `last.folo`, and fall back to eval-mode EMA/live on
-            // `into_best_model()` if no later epoch improves.
             self.best_weights = BestWeights::None;
         }
         Ok(())
     }
 }
 
+struct Hasher128 {
+    h1: u64,
+    h2: u64,
+    len: u64,
+}
+
+impl Hasher128 {
+    fn new() -> Self {
+        Self { h1: 0xcbf2_9ce4_8422_2325, h2: 0x8422_2325_cbf2_9ce4, len: 0 }
+    }
+
+    fn mix(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.h1 = (self.h1 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            self.h2 = (self.h2.rotate_left(7) ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        self.len = self.len.wrapping_add(bytes.len() as u64);
+        self.mix(bytes);
+    }
+
+    fn finish(mut self) -> String {
+        let len_bytes = self.len.to_le_bytes();
+        self.mix(&len_bytes);
+        format!("{:016x}{:016x}", self.h1, self.h2)
+    }
+}
+
 /// Compute a deterministic 128-bit hex content digest over `bytes`.
 pub(crate) fn hash_bytes_128(bytes: &[u8]) -> String {
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
-    for &b in bytes {
-        h1 ^= u64::from(b);
-        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
-        h2 = h2.rotate_left(7) ^ u64::from(b);
-        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    }
-    for b in (bytes.len() as u64).to_le_bytes() {
-        h1 ^= u64::from(b);
-        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
-        h2 = h2.rotate_left(7) ^ u64::from(b);
-        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    }
-    format!("{h1:016x}{h2:016x}")
+    let mut h = Hasher128::new();
+    h.update(bytes);
+    h.finish()
 }
 
 /// Compute a deterministic 128-bit hex content digest over `path` by streaming in 64 KiB chunks.
 pub(crate) fn hash_file_128(path: &Path) -> Result<String> {
     use std::io::Read;
     let mut f = std::fs::File::open(path)?;
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
-    let mut len: u64 = 0;
+    let mut h = Hasher128::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        len = len.wrapping_add(n as u64);
-        for &b in &buf[..n] {
-            h1 ^= u64::from(b);
-            h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
-            h2 = h2.rotate_left(7) ^ u64::from(b);
-            h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        }
+        h.update(&buf[..n]);
     }
-    for b in len.to_le_bytes() {
-        h1 ^= u64::from(b);
-        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
-        h2 = h2.rotate_left(7) ^ u64::from(b);
-        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    }
-    Ok(format!("{h1:016x}{h2:016x}"))
+    Ok(h.finish())
 }
 
 fn validate_best_candidate(
@@ -327,19 +277,13 @@ fn validate_best_candidate(
     if !path.is_file() {
         return None;
     }
-    // Read once so digest verification and model deserialization inspect the exact same bytes.
     let bytes = std::fs::read(path).ok()?;
     let actual_hash = hash_bytes_128(&bytes);
-    if let Some(want) = expected_hash
-        && actual_hash != want
-    {
+    if expected_hash.is_some_and(|want| actual_hash != want) {
         return None;
     }
     let (model, meta) = load_omni_weights_from_bytes(bytes).ok()?;
-    if !meta.model.same_architecture(expected_cfg) {
-        return None;
-    }
-    Some((model, actual_hash))
+    meta.model.same_architecture(expected_cfg).then_some((model, actual_hash))
 }
 
 fn same_existing_file(a: &Path, b: &Path) -> bool {
@@ -351,10 +295,7 @@ fn normalize_dir(p: &Path) -> &Path {
 }
 
 fn same_dir_path(a: &Path, b: &Path) -> bool {
-    std::fs::canonicalize(normalize_dir(a))
-        .ok()
-        .zip(std::fs::canonicalize(normalize_dir(b)).ok())
-        .is_some_and(|(ca, cb)| ca == cb)
+    same_existing_file(normalize_dir(a), normalize_dir(b))
 }
 
 fn same_parent_dir(a: &Path, b: &Path) -> bool {

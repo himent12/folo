@@ -16,9 +16,12 @@ pub mod rollout;
 pub mod sampler;
 pub mod temporal_detect;
 
-use folo_world::WorldModel;
+use folo_core::{DType, Device, Tensor};
+use folo_world::{WorldModel, symexp_f32};
 
-use crate::model::{FoloOmniModel, LatentOmniModel};
+use crate::error::{OmniError, Result};
+use crate::model::fast_infer::host_tensor_to_f32_vec;
+use crate::model::{FoloOmniModel, FuturePyramid, LatentOmniModel};
 
 pub use batched::{BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, BatchedPriorMode};
 pub use reflex::{OmniReflexRunner, ReflexOutput};
@@ -49,5 +52,194 @@ impl OmniModel for LatentOmniModel {
     #[inline]
     fn omni_model(&self) -> &FoloOmniModel {
         self.omni()
+    }
+}
+
+#[inline]
+pub(super) fn cast_dtype(t: Tensor, dtype: DType) -> Result<Tensor> {
+    if t.dtype() == dtype { Ok(t) } else { Ok(t.to_dtype(dtype)?) }
+}
+
+#[inline]
+pub(super) fn cast_dtype_device(t: Tensor, dtype: DType, device: Device) -> Result<Tensor> {
+    let t = cast_dtype(t, dtype)?;
+    if t.device() == device { Ok(t) } else { Ok(t.to_device(device)?) }
+}
+
+#[inline]
+pub(super) fn map_future_pyramid(
+    fp: &FuturePyramid,
+    mut f: impl FnMut(&Tensor) -> Result<Tensor>,
+) -> Result<FuturePyramid> {
+    Ok(FuturePyramid { f3: f(&fp.f3)?, f4: f(&fp.f4)?, f5: f(&fp.f5)? })
+}
+
+#[inline]
+pub(super) fn push_opt_input<'a>(inputs: &mut Vec<&'a Tensor>, t: Option<&'a Tensor>) -> Option<usize> {
+    let tensor = t?;
+    let idx = inputs.len();
+    inputs.push(tensor);
+    Some(idx)
+}
+
+/// Validate that `context` has 4-D NCHW shape `[expected_b, expected_c, H, W]` with `H, W >= 32`
+/// divisible by 32, returning `(H, W)`.
+pub(super) fn validate_context_shape(
+    context: &Tensor,
+    expected_b: usize,
+    expected_c: usize,
+    caller: &str,
+) -> Result<(usize, usize)> {
+    let (cb, c, h, w) = context.dims4().map_err(|_| {
+        OmniError::Invalid(format!(
+            "{caller}: expected [{expected_b}, {expected_c}, H, W], got {:?}",
+            context.dims()
+        ))
+    })?;
+    if cb != expected_b
+        || c != expected_c
+        || h < 32
+        || w < 32
+        || !h.is_multiple_of(32)
+        || !w.is_multiple_of(32)
+    {
+        return Err(OmniError::Invalid(format!(
+            "{caller}: invalid context shape [{cb}, {c}, {h}, {w}] (expected [{expected_b}, {expected_c}, H>=32 (%32), W>=32 (%32)])"
+        )));
+    }
+    Ok((h, w))
+}
+
+/// Validate `context`, `action_history`, optional `memory`, and optional `last_future` against
+/// `model`, `batch_size`, `device`, and `dtype`, returning `(H, W)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn validate_state_common<M: OmniModel>(
+    model: &M,
+    context: &Tensor,
+    action_history: &Tensor,
+    memory: &Option<Tensor>,
+    last_future: &Option<FuturePyramid>,
+    batch_size: usize,
+    device: Device,
+    dtype: DType,
+    caller: &str,
+) -> Result<(usize, usize)> {
+    let cfg = model.config();
+    let expected_c = model.codec().latent_channels() * cfg.context_len;
+    let (h, w) = validate_context_shape(context, batch_size, expected_c, caller)?;
+    if context.device() != device || context.dtype() != dtype {
+        return Err(OmniError::Invalid(format!(
+            "{caller}: state ({:?}, {}) != engine ({:?}, {})",
+            context.device(),
+            context.dtype(),
+            device,
+            dtype
+        )));
+    }
+    helpers::validate_action_history(
+        action_history,
+        &cfg.action,
+        batch_size,
+        cfg.context_len,
+        device,
+        dtype,
+        caller,
+    )?;
+    helpers::validate_memory(model, memory, batch_size, [h, w], device, dtype, caller)?;
+    helpers::validate_future_pyramid(
+        model.omni_model(),
+        last_future,
+        batch_size,
+        [h, w],
+        device,
+        dtype,
+        caller,
+    )?;
+    Ok((h, w))
+}
+
+pub(super) type OptF32Pair = (Option<Vec<f32>>, Option<Vec<f32>>);
+
+/// Download up to two optional tensors as `Vec<f32>`, batching both into ONE `folo_gpu::download_many`
+/// call when both reside on the same GPU device.
+pub(super) fn download_pair_f32(a: Option<&Tensor>, b: Option<&Tensor>) -> Result<OptF32Pair> {
+    if let (Some(ta), Some(tb)) = (a, b)
+        && !ta.device().is_cpu()
+        && ta.device() == tb.device()
+        && let Some(ctx) = folo_gpu::context_for(ta.device())
+    {
+        let mut host = folo_gpu::download_many(&ctx, &[ta, tb])?;
+        let vb = host_tensor_to_f32_vec(&host.pop().expect("second"))?;
+        let va = host_tensor_to_f32_vec(&host.pop().expect("first"))?;
+        return Ok((Some(va), Some(vb)));
+    }
+    let va = a.map(|t| host_tensor_to_f32_vec(&t.to_device(Device::Cpu)?)).transpose()?;
+    let vb = b.map(|t| host_tensor_to_f32_vec(&t.to_device(Device::Cpu)?)).transpose()?;
+    Ok((va, vb))
+}
+
+/// Download and decode scalar `(reward, done_prob)` in one GPU→CPU transfer when both are present.
+pub(super) fn download_reward_and_done_scalar(
+    reward_t: Option<&Tensor>,
+    done_t: Option<&Tensor>,
+    caller: &str,
+) -> Result<(Option<f32>, Option<f32>)> {
+    if let Some(t) = reward_t {
+        helpers::check_wasm_gpu_readback(t.device(), caller)?;
+    }
+    if let Some(t) = done_t {
+        helpers::check_wasm_gpu_readback(t.device(), caller)?;
+    }
+    let (rv, dv) = download_pair_f32(reward_t, done_t)?;
+    let reward = rv.map(|v| symexp_f32(v.first().copied().unwrap_or(0.0)));
+    let done_prob = match dv {
+        Some(v) => {
+            if v.len() != 2 {
+                return Err(OmniError::Invalid(format!(
+                    "{caller}: done_logits expected 2 values, got {}",
+                    v.len()
+                )));
+            }
+            Some(helpers::done_prob_from_logits(v[0], v[1])?)
+        }
+        None => None,
+    };
+    Ok((reward, done_prob))
+}
+
+/// Decode a batch of symlog rewards with finiteness + overflow checks.
+pub(super) fn decode_symlog_rewards(vals: &[f32], caller: &str) -> Result<Vec<f32>> {
+    let mut out = Vec::with_capacity(vals.len());
+    for (branch, &raw) in vals.iter().enumerate() {
+        if !raw.is_finite() {
+            return Err(OmniError::Invalid(format!(
+                "{caller}: branch {branch} contains non-finite symlog reward ({raw})"
+            )));
+        }
+        let decoded = symexp_f32(raw);
+        if !decoded.is_finite() {
+            return Err(OmniError::Invalid(format!("{caller}: branch {branch} symexp({raw}) overflowed")));
+        }
+        out.push(decoded);
+    }
+    Ok(out)
+}
+
+/// Check optional recurrent memory output against `has_memory`, cast to `dtype`, and optionally
+/// materialize a tight dense copy.
+pub(super) fn validate_memory_out(
+    has_memory: bool,
+    mem_out: Option<Tensor>,
+    dtype: DType,
+    tight: bool,
+    err_msg: &str,
+) -> Result<Option<Tensor>> {
+    match (has_memory, mem_out) {
+        (true, Some(m)) => {
+            let m = cast_dtype(m, dtype)?;
+            Ok(Some(if tight { helpers::ensure_tight_dense(&m)? } else { m }))
+        }
+        (true, None) => Err(OmniError::Invalid(err_msg.into())),
+        (false, _) => Ok(None),
     }
 }

@@ -18,8 +18,7 @@ pub(crate) const NUM_LOSS_SLOTS: usize = 11;
 pub struct OmniLossValues {
     /// Total weighted loss value.
     pub total: f32,
-    /// Object- and motion-weighted Rectified Flow loss (`x1`-MSE + Charbonnier L1 + edge MSE +
-    /// optional multi-scale Laplacian pyramid Charbonnier).
+    /// Object- and motion-weighted Rectified Flow loss.
     pub flow: f32,
     /// Multi-scale (`P3 + P4 + P5`) EMA teacher-encoder self-perceptual feature loss (`0.0` when disabled).
     #[serde(default)]
@@ -46,17 +45,21 @@ pub struct OmniLossValues {
 impl OmniLossValues {
     /// True if all scalar loss values are finite.
     pub fn is_finite(&self) -> bool {
-        self.total.is_finite()
-            && self.flow.is_finite()
-            && self.perceptual.is_finite()
-            && self.straightness.is_finite()
-            && self.det.is_finite()
-            && self.future_feat.is_finite()
-            && self.future_det.is_finite()
-            && self.temporal_det.is_finite()
-            && self.shortcut.is_finite()
-            && self.reward.is_finite()
-            && self.done.is_finite()
+        [
+            self.total,
+            self.flow,
+            self.perceptual,
+            self.straightness,
+            self.det,
+            self.future_feat,
+            self.future_det,
+            self.temporal_det,
+            self.shortcut,
+            self.reward,
+            self.done,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
     }
 }
 
@@ -93,6 +96,28 @@ pub struct OmniLoss {
 }
 
 impl OmniLoss {
+    pub(super) fn from_values(
+        total: Tensor,
+        v: OmniLossValues,
+        temporal_prior: Option<FuturePyramid>,
+    ) -> Self {
+        Self {
+            total,
+            total_value: v.total,
+            flow: v.flow,
+            perceptual: v.perceptual,
+            straightness: v.straightness,
+            det: v.det,
+            future_feat: v.future_feat,
+            future_det: v.future_det,
+            temporal_det: v.temporal_det,
+            shortcut: v.shortcut,
+            reward: v.reward,
+            done: v.done,
+            temporal_prior,
+        }
+    }
+
     /// Extract the pure copyable [`OmniLossValues`] scalar summary.
     pub fn values(&self) -> OmniLossValues {
         OmniLossValues {
@@ -116,13 +141,6 @@ impl OmniLoss {
     }
 }
 
-/// Perception context snapshot from a BPTT step paired with a per-lane mask indicating which
-/// batch rows had zero objective context noise (`tau == 0.0`):
-/// - `ctx` (detached, `Some` only when its saliency maps came from the O2M classification branch
-///   matching `FoloOmniModel::extract_perception_context`) lets the next step's `no_grad` BPTT
-///   Self-Forcing pass skip perception.
-/// - `live_n3` (on the live autograd tape) lets the next BPTT step reuse `n3(c_prev)` on
-///   non-boundary, zero-noise lanes, halving `encoder + top-down neck` forward & backward compute.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct StepPerceptionReuse {
     pub(crate) ctx: Option<OmniPerceptionContext>,
@@ -130,8 +148,6 @@ pub(crate) struct StepPerceptionReuse {
     pub(crate) clean_lanes: Vec<bool>,
 }
 
-/// On-device scalar loss tensors produced before host readback so multi-step BPTT unrolls and
-/// gradient accumulation windows can pay only ONE packed GPU→CPU transfer after `backward()`.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Debug, Clone)]
 pub(crate) struct OmniLossTensors {
@@ -161,16 +177,12 @@ pub(super) fn guard_wasm32_gpu_readback(device: Device, fn_name: &str) -> Result
 }
 
 impl OmniLossTensors {
-    /// Pack `[total, flow, perceptual, straightness, det, future_feat, future_det, temporal_det,
-    /// shortcut, reward, done]` into a detached `[11]` `F32` tensor on `device` without triggering
-    /// a host sync.
     pub(crate) fn pack_11(&self, device: Device) -> Result<Tensor> {
         with_autocast(false, || -> Result<Tensor> {
-            let zero = || Tensor::zeros_with([1], DType::F32, device);
             let opt = |t: &Option<Tensor>| -> Result<Tensor> {
                 match t {
                     Some(v) => Ok(v.detach().reshape([1])?),
-                    None => Ok(zero()?),
+                    None => Ok(Tensor::zeros_with([1], DType::F32, device)?),
                 }
             };
             Ok(Tensor::cat(
@@ -208,18 +220,15 @@ impl OmniLossTensors {
         }
     }
 
-    /// Pack and download all 11 scalar loss components in a single GPU→CPU transfer.
     pub(crate) fn download_values(&self, device: Device) -> Result<OmniLossValues> {
         #[cfg(target_arch = "wasm32")]
         guard_wasm32_gpu_readback(device, "download_values")?;
         let vals = with_autocast(false, || -> Result<Vec<f32>> {
-            let packed = self.pack_11(device)?;
-            Ok(packed.to_device(Device::Cpu)?.to_vec::<f32>()?)
+            Ok(self.pack_11(device)?.to_device(Device::Cpu)?.to_vec::<f32>()?)
         })?;
         Ok(Self::values_from_array(&vals.as_chunks::<NUM_LOSS_SLOTS>().0[0]))
     }
 
-    /// Download a batch of packed `[11]` loss tensors in ONE single GPU→CPU transfer.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn download_packed_many(packed: &[Tensor]) -> Result<Vec<OmniLossValues>> {
         if packed.is_empty() {
@@ -236,20 +245,6 @@ impl OmniLossTensors {
 
     pub(crate) fn into_omni_loss(self, device: Device) -> Result<OmniLoss> {
         let v = self.download_values(device)?;
-        Ok(OmniLoss {
-            total: self.total,
-            total_value: v.total,
-            flow: v.flow,
-            perceptual: v.perceptual,
-            straightness: v.straightness,
-            det: v.det,
-            future_feat: v.future_feat,
-            future_det: v.future_det,
-            temporal_det: v.temporal_det,
-            shortcut: v.shortcut,
-            reward: v.reward,
-            done: v.done,
-            temporal_prior: self.temporal_prior,
-        })
+        Ok(OmniLoss::from_values(self.total, v, self.temporal_prior))
     }
 }

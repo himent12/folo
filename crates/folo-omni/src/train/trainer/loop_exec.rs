@@ -38,6 +38,11 @@ impl Iterator for WorldEpochIter {
     }
 }
 
+enum ActiveEpochIter {
+    World { iter: WorldEpochIter, prefix_offset: usize, has_rewards: bool, has_dones: bool },
+    Vision { iter: folo_data::EpochIter },
+}
+
 /// Outcome of executing a step-capped training budget via [`OmniTrainer::run_steps`].
 #[derive(Debug, Clone)]
 pub struct OmniStepBudgetOutcome {
@@ -45,7 +50,7 @@ pub struct OmniStepBudgetOutcome {
     pub epochs_completed: u32,
     /// Attempted optimizer step windows executed during this call (`<= max_steps`).
     pub steps_taken: u64,
-    /// Number of attempted step windows skipped due to non-finite loss or gradient overflow (e.g. AMP).
+    /// Number of attempted step windows skipped due to non-finite loss or gradient overflow.
     pub steps_skipped: u64,
     /// Cumulative applied optimizer steps completed across the trainer's lifetime (`step_count()`).
     pub steps_completed: u64,
@@ -66,6 +71,30 @@ struct EpochBatchStats {
     stopped: bool,
 }
 
+struct WindowAccum {
+    sums: [f64; NUM_LOSS_SLOTS],
+    epoch_samples: u64,
+    finite_samples: u64,
+    win_sums: [f64; NUM_LOSS_SLOTS],
+    win_finite_samples: u64,
+    pending_window: Vec<(PendingMicrobatchLoss, usize)>,
+    accum_in_window: usize,
+    window_samples: usize,
+    steps_taken: u64,
+    steps_skipped: u64,
+    last_step_loss: OmniLossValues,
+}
+
+struct BestMeta {
+    best: BestState,
+    from_val: bool,
+    val_psnr: Option<f32>,
+    val_det_loss: Option<f32>,
+    val_map50: Option<f32>,
+    step: Option<u64>,
+    hash: Option<String>,
+}
+
 impl OmniTrainer {
     pub(super) fn ensure_aux_reattached(&self) -> Result<()> {
         if self.pending_aux_resume.as_ref().is_some_and(|s| s.used_aux_vision) && self.aux_vision.is_none() {
@@ -77,10 +106,6 @@ impl OmniTrainer {
         Ok(())
     }
 
-    /// Peek and co-accumulate an auxiliary vision batch when due on a finite world window without
-    /// permanently consuming the batch or advancing the cadence until `apply_optimizer_step` succeeds.
-    ///
-    /// Returns `(window_finite, aux_ran)`.
     pub(super) fn maybe_accumulate_aux_vision(
         &mut self,
         window_samples: usize,
@@ -111,7 +136,73 @@ impl OmniTrainer {
         Ok((aux_finite, true))
     }
 
-    /// Shared batch/accumulation loop powering both [`Self::train_epoch`] and [`Self::run_steps`].
+    fn commit_grad_window(
+        &mut self,
+        is_world: bool,
+        o2m_w: f32,
+        st: &mut WindowAccum,
+        on_step: &mut Option<&mut StepCallback<'_>>,
+    ) -> Result<()> {
+        let aux_due =
+            is_world && self.aux_vision.as_ref().is_some_and(|aux| aux.is_due(self.cfg.aux_vision_every));
+        let (applied, step_loss, world_loss) = if !aux_due {
+            let applied = self.flush_and_apply_window_no_aux(
+                &mut st.pending_window,
+                st.window_samples,
+                &mut st.sums,
+                &mut st.finite_samples,
+                &mut st.win_sums,
+                &mut st.win_finite_samples,
+            )?;
+            if is_world
+                && applied
+                && let Some(ref mut aux) = self.aux_vision
+            {
+                aux.commit_step(self.cfg.aux_vision_every, false);
+            }
+            let sl = average_loss_sums(&st.win_sums, st.win_finite_samples, st.window_samples as u64);
+            (applied, sl, sl)
+        } else {
+            let world_finite = flush_pending_window(
+                &mut st.pending_window,
+                &mut st.sums,
+                &mut st.finite_samples,
+                &mut st.win_sums,
+                &mut st.win_finite_samples,
+            )?;
+            let world_loss = average_loss_sums(&st.win_sums, st.win_finite_samples, st.window_samples as u64);
+            let (window_finite, aux_ran) = self.maybe_accumulate_aux_vision(
+                st.window_samples,
+                world_finite,
+                o2m_w,
+                &mut st.sums,
+                &mut st.win_sums,
+            )?;
+            let applied = self.apply_optimizer_step(st.window_samples, window_finite)?;
+            if applied && let Some(ref mut aux) = self.aux_vision {
+                aux.commit_step(self.cfg.aux_vision_every, aux_ran);
+            }
+            let sl = average_loss_sums(&st.win_sums, st.win_finite_samples, st.window_samples as u64);
+            (applied, sl, world_loss)
+        };
+        if is_world && applied {
+            self.record_committed_task_balance(&world_loss);
+        }
+        st.last_step_loss = step_loss;
+        st.steps_taken += 1;
+        if !applied {
+            st.steps_skipped += 1;
+        }
+        st.accum_in_window = 0;
+        st.window_samples = 0;
+        st.win_sums = [0.0f64; NUM_LOSS_SLOTS];
+        st.win_finite_samples = 0;
+        if let Some(cb) = on_step.as_mut() {
+            cb(st.steps_taken, self.optimizer.step_count(), applied, &step_loss);
+        }
+        Ok(())
+    }
+
     fn run_epoch_batches(
         &mut self,
         epoch: u32,
@@ -138,26 +229,22 @@ impl OmniTrainer {
         let steps_per_epoch = batches_per_epoch.div_ceil(self.cfg.grad_accum_steps).max(1) as u64;
         let o2m_w = o2m_weight(epoch, self.cfg.epochs);
 
-        let mut sums = [0.0f64; NUM_LOSS_SLOTS];
-        let mut epoch_samples = 0u64;
-        let mut finite_samples = 0u64;
-        let mut win_sums = [0.0f64; NUM_LOSS_SLOTS];
-        let mut win_finite_samples = 0u64;
-        let mut pending_window: Vec<(PendingMicrobatchLoss, usize)> =
-            Vec::with_capacity(self.cfg.grad_accum_steps.min(batches_per_epoch));
-        let mut accum_in_window = 0usize;
-        let mut window_samples = 0usize;
-        let mut steps_taken = 0u64;
-        let mut steps_skipped = 0u64;
-        let mut last_step_loss = OmniLossValues::default();
-        let mut finished_epoch = true;
-        let mut stopped = false;
+        let mut st = WindowAccum {
+            sums: [0.0f64; NUM_LOSS_SLOTS],
+            epoch_samples: 0,
+            finite_samples: 0,
+            win_sums: [0.0f64; NUM_LOSS_SLOTS],
+            win_finite_samples: 0,
+            pending_window: Vec::with_capacity(self.cfg.grad_accum_steps.min(batches_per_epoch)),
+            accum_in_window: 0,
+            window_samples: 0,
+            steps_taken: 0,
+            steps_skipped: 0,
+            last_step_loss: OmniLossValues::default(),
+        };
+        let (mut finished_epoch, mut stopped) = (true, false);
 
-        enum ActiveEpochIter {
-            World { iter: WorldEpochIter, prefix_offset: usize, has_rewards: bool, has_dones: bool },
-            Vision { iter: folo_data::EpochIter },
-        }
-        let active = match &self.source {
+        let mut active = match &self.source {
             TrainDataSource::World { loader, loader_prefix_offset, has_rewards, has_dones, .. } => {
                 ActiveEpochIter::World {
                     iter: WorldEpochIter::Pixel(loader.epoch(epoch)),
@@ -176,13 +263,15 @@ impl OmniTrainer {
             }
             TrainDataSource::Vision { loader, .. } => ActiveEpochIter::Vision { iter: loader.epoch(epoch) },
         };
-
         let is_world = matches!(active, ActiveEpochIter::World { .. });
-        match active {
-            ActiveEpochIter::World { iter, prefix_offset, has_rewards, has_dones } => {
-                for (batch_idx, batch_res) in iter.enumerate() {
+
+        let mut batch_idx = 0usize;
+        loop {
+            let next_mb = match &mut active {
+                ActiveEpochIter::World { iter, prefix_offset, has_rewards, has_dones } => {
+                    let Some(batch_res) = iter.next() else { break };
                     if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
-                        pending_window.clear();
+                        st.pending_window.clear();
                         self.acc.zero();
                         stopped = true;
                         finished_epoch = false;
@@ -191,92 +280,24 @@ impl OmniTrainer {
                     let batch = batch_res?;
                     let b_n = batch.len();
                     if b_n == 0 {
+                        batch_idx += 1;
                         continue;
                     }
-                    let pending = self.forward_backward_world_microbatch(
+                    let p = self.forward_backward_world_microbatch(
                         &batch,
                         b_n as f32,
-                        prefix_offset,
+                        *prefix_offset,
                         steps_per_epoch,
-                        has_rewards,
-                        has_dones,
+                        *has_rewards,
+                        *has_dones,
                         o2m_w,
                     )?;
-                    pending_window.push((pending, b_n));
-                    epoch_samples += b_n as u64;
-                    window_samples += b_n;
-                    accum_in_window += 1;
-
-                    let is_last = batch_idx + 1 == batches_per_epoch;
-                    if accum_in_window >= self.cfg.grad_accum_steps || is_last {
-                        let aux_due =
-                            self.aux_vision.as_ref().is_some_and(|aux| aux.is_due(self.cfg.aux_vision_every));
-                        let (applied, step_loss, world_loss) = if !aux_due {
-                            let applied = self.flush_and_apply_window_no_aux(
-                                &mut pending_window,
-                                window_samples,
-                                &mut sums,
-                                &mut finite_samples,
-                                &mut win_sums,
-                                &mut win_finite_samples,
-                            )?;
-                            if applied && let Some(ref mut aux) = self.aux_vision {
-                                aux.commit_step(self.cfg.aux_vision_every, false);
-                            }
-                            let sl = average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
-                            (applied, sl, sl)
-                        } else {
-                            let world_finite = flush_pending_window(
-                                &mut pending_window,
-                                &mut sums,
-                                &mut finite_samples,
-                                &mut win_sums,
-                                &mut win_finite_samples,
-                            )?;
-                            let world_loss =
-                                average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
-                            let (window_finite, aux_ran) = self.maybe_accumulate_aux_vision(
-                                window_samples,
-                                world_finite,
-                                o2m_w,
-                                &mut sums,
-                                &mut win_sums,
-                            )?;
-                            let applied = self.apply_optimizer_step(window_samples, window_finite)?;
-                            if applied && let Some(ref mut aux) = self.aux_vision {
-                                aux.commit_step(self.cfg.aux_vision_every, aux_ran);
-                            }
-                            let sl = average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
-                            (applied, sl, world_loss)
-                        };
-                        if applied {
-                            self.record_committed_task_balance(&world_loss);
-                        }
-                        last_step_loss = step_loss;
-                        steps_taken += 1;
-                        if !applied {
-                            steps_skipped += 1;
-                        }
-                        accum_in_window = 0;
-                        window_samples = 0;
-                        win_sums = [0.0f64; NUM_LOSS_SLOTS];
-                        win_finite_samples = 0;
-                        if let Some(ref mut cb) = on_step {
-                            cb(steps_taken, self.optimizer.step_count(), applied, &step_loss);
-                        }
-                        if step_limit.is_some_and(|limit| steps_taken >= limit) {
-                            if !is_last {
-                                finished_epoch = false;
-                            }
-                            break;
-                        }
-                    }
+                    (p, b_n)
                 }
-            }
-            ActiveEpochIter::Vision { iter } => {
-                for (batch_idx, batch_res) in iter.enumerate() {
+                ActiveEpochIter::Vision { iter } => {
+                    let Some(batch_res) = iter.next() else { break };
                     if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
-                        pending_window.clear();
+                        st.pending_window.clear();
                         self.acc.zero();
                         stopped = true;
                         finished_epoch = false;
@@ -285,118 +306,70 @@ impl OmniTrainer {
                     let batch = batch_res?;
                     let b_n = batch.len();
                     if b_n == 0 {
+                        batch_idx += 1;
                         continue;
                     }
-                    let pending = self.forward_backward_vision_microbatch(&batch, b_n as f32, o2m_w)?;
-                    pending_window.push((pending, b_n));
-                    epoch_samples += b_n as u64;
-                    window_samples += b_n;
-                    accum_in_window += 1;
+                    let p = self.forward_backward_vision_microbatch(&batch, b_n as f32, o2m_w)?;
+                    (p, b_n)
+                }
+            };
 
-                    let is_last = batch_idx + 1 == batches_per_epoch;
-                    if accum_in_window >= self.cfg.grad_accum_steps || is_last {
-                        let applied = self.flush_and_apply_window_no_aux(
-                            &mut pending_window,
-                            window_samples,
-                            &mut sums,
-                            &mut finite_samples,
-                            &mut win_sums,
-                            &mut win_finite_samples,
-                        )?;
-                        let step_loss =
-                            average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
-                        last_step_loss = step_loss;
-                        steps_taken += 1;
-                        if !applied {
-                            steps_skipped += 1;
-                        }
-                        accum_in_window = 0;
-                        window_samples = 0;
-                        win_sums = [0.0f64; NUM_LOSS_SLOTS];
-                        win_finite_samples = 0;
-                        if let Some(ref mut cb) = on_step {
-                            cb(steps_taken, self.optimizer.step_count(), applied, &step_loss);
-                        }
-                        if step_limit.is_some_and(|limit| steps_taken >= limit) {
-                            if !is_last {
-                                finished_epoch = false;
-                            }
-                            break;
-                        }
+            let (pending, b_n) = next_mb;
+            st.pending_window.push((pending, b_n));
+            st.epoch_samples += b_n as u64;
+            st.window_samples += b_n;
+            st.accum_in_window += 1;
+
+            let is_last = batch_idx + 1 == batches_per_epoch;
+            batch_idx += 1;
+            if st.accum_in_window >= self.cfg.grad_accum_steps || is_last {
+                self.commit_grad_window(is_world, o2m_w, &mut st, &mut on_step)?;
+                if step_limit.is_some_and(|limit| st.steps_taken >= limit) {
+                    if !is_last {
+                        finished_epoch = false;
                     }
+                    break;
                 }
             }
         }
 
-        if !stopped && accum_in_window > 0 {
-            let aux_due =
-                is_world && self.aux_vision.as_ref().is_some_and(|aux| aux.is_due(self.cfg.aux_vision_every));
-            let (applied, step_loss, world_loss) = if !aux_due {
-                let applied = self.flush_and_apply_window_no_aux(
-                    &mut pending_window,
-                    window_samples,
-                    &mut sums,
-                    &mut finite_samples,
-                    &mut win_sums,
-                    &mut win_finite_samples,
-                )?;
-                if is_world
-                    && applied
-                    && let Some(ref mut aux) = self.aux_vision
-                {
-                    aux.commit_step(self.cfg.aux_vision_every, false);
-                }
-                let sl = average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
-                (applied, sl, sl)
-            } else {
-                let world_finite = flush_pending_window(
-                    &mut pending_window,
-                    &mut sums,
-                    &mut finite_samples,
-                    &mut win_sums,
-                    &mut win_finite_samples,
-                )?;
-                let world_loss = average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
-                let (window_finite, aux_ran) = self.maybe_accumulate_aux_vision(
-                    window_samples,
-                    world_finite,
-                    o2m_w,
-                    &mut sums,
-                    &mut win_sums,
-                )?;
-                let applied = self.apply_optimizer_step(window_samples, window_finite)?;
-                if applied && let Some(ref mut aux) = self.aux_vision {
-                    aux.commit_step(self.cfg.aux_vision_every, aux_ran);
-                }
-                let sl = average_loss_sums(&win_sums, win_finite_samples, window_samples as u64);
-                (applied, sl, world_loss)
-            };
-            if is_world && applied {
-                self.record_committed_task_balance(&world_loss);
-            }
-            last_step_loss = step_loss;
-            steps_taken += 1;
-            if !applied {
-                steps_skipped += 1;
-            }
-            if let Some(ref mut cb) = on_step {
-                cb(steps_taken, self.optimizer.step_count(), applied, &step_loss);
-            }
+        if !stopped && st.accum_in_window > 0 {
+            self.commit_grad_window(is_world, o2m_w, &mut st, &mut on_step)?;
         }
 
         Ok(EpochBatchStats {
-            train_loss: average_loss_sums(&sums, finite_samples, epoch_samples),
-            last_step_loss,
-            steps_taken,
-            steps_skipped,
+            train_loss: average_loss_sums(&st.sums, st.finite_samples, st.epoch_samples),
+            last_step_loss: st.last_step_loss,
+            steps_taken: st.steps_taken,
+            steps_skipped: st.steps_skipped,
             finished_epoch,
             stopped,
         })
     }
 
+    fn snapshot_best_meta(&self) -> BestMeta {
+        BestMeta {
+            best: self.best,
+            from_val: self.best_from_val,
+            val_psnr: self.best_val_psnr,
+            val_det_loss: self.best_val_det_loss,
+            val_map50: self.best_val_map50,
+            step: self.best_step,
+            hash: self.best_hash.clone(),
+        }
+    }
+
+    fn apply_best_meta(&mut self, m: BestMeta) {
+        self.best = m.best;
+        self.best_from_val = m.from_val;
+        self.best_val_psnr = m.val_psnr;
+        self.best_val_det_loss = m.val_det_loss;
+        self.best_val_map50 = m.val_map50;
+        self.best_step = m.step;
+        self.best_hash = m.hash;
+    }
+
     /// Execute one full training epoch `epoch` (`0`-based), optional validation, and checkpoint writes.
-    ///
-    /// Returns `Ok(None)` if `stop_flag` was triggered before the epoch completed.
     pub fn train_epoch(
         &mut self,
         epoch: u32,
@@ -414,79 +387,51 @@ impl OmniTrainer {
 
         let should_val = self.cfg.val_every > 0
             && (epochs_done.is_multiple_of(self.cfg.val_every) || epochs_done == self.cfg.epochs);
-
         let val = if should_val { self.run_validation()? } else { ValMetrics::default() };
         let (fitness, from_val) =
             compute_epoch_fitness(self.cfg.mode, self.cfg.best_metric, &val, &train_loss);
 
         let is_best = fitness.is_finite()
-            && if from_val && !self.best_from_val {
-                true
-            } else if !from_val && self.best_from_val {
-                false
+            && if from_val != self.best_from_val {
+                from_val
             } else {
                 self.best.fitness.is_none_or(|prev| !prev.is_finite() || fitness > prev)
             };
-        let new_best_psnr = if from_val { val.val_psnr_1step.filter(|v| v.is_finite()) } else { None };
-        let new_best_det = val.val_det_loss.filter(|v| v.is_finite());
-        let new_best_map50 = val.val_map50.filter(|v| v.is_finite());
+        let make_best_meta = |hash: Option<String>, step: u64| BestMeta {
+            best: BestState { epoch: epochs_done as i64, fitness: Some(fitness) },
+            from_val,
+            val_psnr: from_val.then_some(val.val_psnr_1step.filter(|v| v.is_finite())).flatten(),
+            val_det_loss: val.val_det_loss.filter(|v| v.is_finite()),
+            val_map50: val.val_map50.filter(|v| v.is_finite()),
+            step: Some(step),
+            hash,
+        };
 
         if let Some(ref dir) = self.run_dir {
             let wdir = dir.join("weights");
             std::fs::create_dir_all(&wdir)?;
             let last_path = wdir.join("last.folo");
             if is_best {
-                // Promote any crash-recovered `best.staging.folo` BEFORE reusing that staging path
-                // so a failure/crash during the new commit never loses the previous committed peak.
                 if matches!(self.best_weights, BestWeights::DiskFile { is_staging: true, .. }) {
                     let _ = self.materialize_best_weights()?;
                 }
-                // Two-phase crash-safe commit:
-                // 1. Write new best weights atomically to `best.staging.folo` and hash its bytes
-                //    (leaving the previous `best.folo` untouched if a crash occurs before `last.folo`).
-                // 2. Commit `last.folo` recording the new `best.epoch`, `best_step`, and `best_hash`.
-                // 3. Atomically promote `best.staging.folo` -> `best.folo`.
                 let staging_path = wdir.join(BEST_STAGING_FILENAME);
                 let best_path = wdir.join("best.folo");
                 self.save_weights(&staging_path, true)?;
                 let new_hash = hash_file_128(&staging_path)?;
-
-                let prev_best = self.best;
-                let prev_from_val = self.best_from_val;
-                let prev_psnr = self.best_val_psnr;
-                let prev_det = self.best_val_det_loss;
-                let prev_map50 = self.best_val_map50;
-                let prev_step = self.best_step;
-                let prev_hash = self.best_hash.clone();
-
-                self.best = BestState { epoch: epochs_done as i64, fitness: Some(fitness) };
-                self.best_from_val = from_val;
-                self.best_val_psnr = new_best_psnr;
-                self.best_val_det_loss = new_best_det;
-                self.best_val_map50 = new_best_map50;
-                self.best_step = Some(self.optimizer.step_count());
-                self.best_hash = Some(new_hash);
-
+                let prev = self.snapshot_best_meta();
+                self.apply_best_meta(make_best_meta(Some(new_hash), self.optimizer.step_count()));
                 if let Err(err) = self.save_checkpoint(&last_path, epochs_done as u64) {
-                    self.best = prev_best;
-                    self.best_from_val = prev_from_val;
-                    self.best_val_psnr = prev_psnr;
-                    self.best_val_det_loss = prev_det;
-                    self.best_val_map50 = prev_map50;
-                    self.best_step = prev_step;
-                    self.best_hash = prev_hash;
+                    self.apply_best_meta(prev);
                     let _ = std::fs::remove_file(&staging_path);
                     return Err(err);
                 }
-
                 if let Err(err) = folo_nn::io::rename_over(&staging_path, &best_path) {
                     self.best_weights = BestWeights::DiskFile { path: staging_path, is_staging: true };
                     return Err(err.into());
                 }
                 self.best_weights = BestWeights::DiskFile { path: best_path, is_staging: false };
             } else {
-                // Materialize any deferred pre-resume best (staging promotion, cross-dir carry-over,
-                // or standalone exact-peak recovery) BEFORE writing `last.folo`.
                 let _ = self.materialize_best_weights()?;
                 self.save_checkpoint(&last_path, epochs_done as u64)?;
             }
@@ -496,13 +441,7 @@ impl OmniTrainer {
                 tensors: snapshot_model_cpu(best_src)?,
                 persist_on_checkpoint: false,
             };
-            self.best = BestState { epoch: epochs_done as i64, fitness: Some(fitness) };
-            self.best_from_val = from_val;
-            self.best_val_psnr = new_best_psnr;
-            self.best_val_det_loss = new_best_det;
-            self.best_val_map50 = new_best_map50;
-            self.best_step = Some(self.optimizer.step_count());
-            self.best_hash = None;
+            self.apply_best_meta(make_best_meta(None, self.optimizer.step_count()));
         }
 
         let lr = self
@@ -526,14 +465,7 @@ impl OmniTrainer {
         }))
     }
 
-    /// Execute up to `max_steps` attempted optimizer step windows across epochs using this trainer's
-    /// exact loader geometry (Self-Forcing prefix, terminal & rare-class oversampling),
-    /// `grad_accum_steps`, AMP scaler, and optimizer accounting.
-    ///
-    /// Invokes `on_step(step_in_run, total_optimizer_steps, applied, &step_loss)` after each
-    /// attempted optimizer step window (`applied == false` indicates an AMP/non-finite skipped
-    /// update). Does not run validation or write checkpoints (callers persist `best.folo`/`last.folo`
-    /// according to their budget policy).
+    /// Execute up to `max_steps` attempted optimizer step windows across epochs.
     pub fn run_steps(
         &mut self,
         max_steps: u64,
@@ -541,8 +473,7 @@ impl OmniTrainer {
         mut on_step: Option<&mut StepCallback<'_>>,
     ) -> Result<OmniStepBudgetOutcome> {
         self.ensure_aux_reattached()?;
-        let mut total_steps_taken = 0u64;
-        let mut total_steps_skipped = 0u64;
+        let (mut total_steps_taken, mut total_steps_skipped) = (0u64, 0u64);
         let mut final_loss = OmniLossValues::default();
         let mut stopped = false;
         let mut epoch_cursor = self.start_epoch;
@@ -586,8 +517,7 @@ impl OmniTrainer {
         })
     }
 
-    /// Run all remaining epochs (`start_epoch..cfg.epochs`), invoking optional `on_epoch` callback
-    /// after every completed epoch and honoring `stop_flag` cooperatively.
+    /// Run all remaining epochs (`start_epoch..cfg.epochs`).
     pub fn run(
         &mut self,
         stop_flag: Option<Arc<AtomicBool>>,
@@ -620,7 +550,6 @@ impl OmniTrainer {
             }
         }
 
-        let best_epoch = (self.best.epoch > 0).then_some(self.best.epoch as u32);
         Ok(OmniTrainSummary {
             mode: self.cfg.mode,
             epochs_completed: self.start_epoch,
@@ -630,7 +559,7 @@ impl OmniTrainer {
             best_val_psnr: self.best_val_psnr,
             best_val_det_loss: self.best_val_det_loss,
             best_val_map50: self.best_val_map50,
-            best_epoch,
+            best_epoch: (self.best.epoch > 0).then_some(self.best.epoch as u32),
             stopped,
             epoch_reports: reports,
         })
