@@ -25,7 +25,7 @@ use folo_vision::model::HeadMode;
 use super::loss_helpers::{match_dtype, to_device_f32};
 use super::temporal::detach_perception_ctx;
 use crate::engine::helpers::object_prior_weights_sig;
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::{FoloOmniModel, FuturePyramid, OmniNeckFeatures, OmniPerceptionContext, OmniVelocityOpts};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -254,13 +254,12 @@ pub fn laplacian_pyramid_flow_loss(x1_err: &Tensor, weight_map: &Tensor) -> Resu
             weight_map.dims()
         ))
     })?;
-    if wb != b || wh != h || ww != w {
-        return Err(OmniError::Invalid(format!(
-            "laplacian_pyramid_flow_loss: x1_err {:?} spatial/batch mismatch with weight_map {:?}",
-            x1_err.dims(),
-            weight_map.dims()
-        )));
-    }
+    ensure_omni!(
+        wb == b && wh == h && ww == w,
+        "laplacian_pyramid_flow_loss: x1_err {:?} spatial/batch mismatch with weight_map {:?}",
+        x1_err.dims(),
+        weight_map.dims()
+    );
     with_autocast(false, || -> Result<Tensor> {
         let err_f32 = match_dtype(x1_err, DType::F32)?;
         if h < 2 || w < 2 {
@@ -316,11 +315,10 @@ pub fn laplacian_pyramid_flow_loss(x1_err: &Tensor, weight_map: &Tensor) -> Resu
 /// (`x - x == 0.0`, `0.0 * alpha == 0.0`, `x + 0.0 == x`), while backward gradients with respect to
 /// `x` are scaled by exact `alpha in [0.0, 1.0]`.
 pub fn scale_grad(x: &Tensor, alpha: f32) -> Result<Tensor> {
-    if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
-        return Err(OmniError::Invalid(format!(
-            "scale_grad: alpha must be finite and in [0.0, 1.0], got {alpha}"
-        )));
-    }
+    ensure_omni!(
+        alpha.is_finite() && (0.0..=1.0).contains(&alpha),
+        "scale_grad: alpha must be finite and in [0.0, 1.0], got {alpha}"
+    );
     if alpha == 0.0 || !folo_core::is_grad_enabled() {
         return Ok(x.detach());
     }
@@ -335,11 +333,10 @@ pub fn scale_grad(x: &Tensor, alpha: f32) -> Result<Tensor> {
 /// `ObjectPriorInjector` so Vision → World forward priors remain bit-identical while flow/dynamics
 /// gradients back into `encoder + neck` are scaled by `alpha in [0.0, 1.0]`.
 pub fn scale_perception_ctx_grad(ctx: &OmniPerceptionContext, alpha: f32) -> Result<OmniPerceptionContext> {
-    if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
-        return Err(OmniError::Invalid(format!(
-            "scale_perception_ctx_grad: alpha must be finite and in [0.0, 1.0], got {alpha}"
-        )));
-    }
+    ensure_omni!(
+        alpha.is_finite() && (0.0..=1.0).contains(&alpha),
+        "scale_perception_ctx_grad: alpha must be finite and in [0.0, 1.0], got {alpha}"
+    );
     if alpha == 0.0 || !folo_core::is_grad_enabled() {
         return Ok(detach_perception_ctx(ctx));
     }
@@ -505,11 +502,10 @@ pub fn jepa_future_feat_loss(
     weight_4d: &Tensor,
     cosine_weight: f32,
 ) -> Result<Tensor> {
-    if !cosine_weight.is_finite() || cosine_weight < 0.0 {
-        return Err(OmniError::Invalid(format!(
-            "jepa_future_feat_loss: cosine_weight must be finite and >= 0.0, got {cosine_weight}"
-        )));
-    }
+    ensure_omni!(
+        cosine_weight.is_finite() && cosine_weight >= 0.0,
+        "jepa_future_feat_loss: cosine_weight must be finite and >= 0.0, got {cosine_weight}"
+    );
     with_autocast(false, || -> Result<Tensor> {
         let weight_f32 = match_dtype(weight_4d, DType::F32)?;
         let scale_loss = |p: &Tensor, t: &Tensor| -> Result<Tensor> {

@@ -12,7 +12,7 @@ use folo_vision::model::v2::{HeadOutputV2, MAL_CLS_BIAS_PRIOR, PeakSuppress};
 use super::neck::OmniNeckFeatures;
 use super::ops::{ConvGnSilu, match_dtype};
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 
 const LEVEL_NAMES: [&str; 3] = ["p3", "p4", "p5"];
 
@@ -241,11 +241,10 @@ impl OmniDetectHead {
 
     /// Select evaluation head mode (`O2o` requires `o2o_head = true`).
     pub fn set_head_mode(&mut self, mode: HeadMode) -> Result<()> {
-        if mode == HeadMode::O2o && self.o2o_cls.is_none() {
-            return Err(OmniError::Invalid(
-                "OmniDetectHead: cannot enable HeadMode::O2o when o2o_head = false".into(),
-            ));
-        }
+        ensure_omni!(
+            mode != HeadMode::O2o || self.o2o_cls.is_some(),
+            "OmniDetectHead: cannot enable HeadMode::O2o when o2o_head = false"
+        );
         self.head_mode = mode;
         Ok(())
     }
@@ -282,11 +281,10 @@ impl OmniDetectHead {
         eval_mode: bool,
     ) -> Result<(HeadOutputV2, [Tensor; 3])> {
         let [ih, iw] = input_hw;
-        if ih == 0 || iw == 0 {
-            return Err(OmniError::Invalid(format!(
-                "OmniDetectHead: input_hw must be positive in both dimensions, got {input_hw:?}"
-            )));
-        }
+        ensure_omni!(
+            ih > 0 && iw > 0,
+            "OmniDetectHead: input_hw must be positive in both dimensions, got {input_hw:?}"
+        );
         let ih_u32 = u32::try_from(ih)
             .map_err(|_| OmniError::Invalid(format!("OmniDetectHead: input height {ih} exceeds u32::MAX")))?;
         let iw_u32 = u32::try_from(iw)
@@ -306,24 +304,20 @@ impl OmniDetectHead {
                     feat.dims()
                 ))
             })?;
-            if let Some(eb) = expected_batch
-                && eb != b
-            {
-                return Err(OmniError::Invalid(format!(
+            if let Some(eb) = expected_batch {
+                ensure_omni!(
+                    eb == b,
                     "OmniDetectHead: level {i} batch {b} does not match level 0 batch {eb}"
-                )));
+                );
             }
             expected_batch = Some(b);
             let s = self.strides[i];
-            if s == 0 {
-                return Err(OmniError::Invalid(format!("OmniDetectHead: level {i} has zero stride")));
-            }
+            ensure_omni!(s != 0, "OmniDetectHead: level {i} has zero stride");
             let (want_h, want_w) = (ih_u32.div_ceil(s) as usize, iw_u32.div_ceil(s) as usize);
-            if (h, w) != (want_h, want_w) {
-                return Err(OmniError::Invalid(format!(
-                    "OmniDetectHead: level {i} feature map [{h}, {w}] does not match expected [{want_h}, {want_w}] for input_hw={input_hw:?} and stride={s}"
-                )));
-            }
+            ensure_omni!(
+                (h, w) == (want_h, want_w),
+                "OmniDetectHead: level {i} feature map [{h}, {w}] does not match expected [{want_h}, {want_w}] for input_hw={input_hw:?} and stride={s}"
+            );
             let hw = h.checked_mul(w).ok_or_else(|| {
                 OmniError::Invalid(format!(
                     "OmniDetectHead: level {i} anchor count {h} * {w} overflows usize"

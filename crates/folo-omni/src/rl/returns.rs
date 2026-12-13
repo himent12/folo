@@ -4,14 +4,13 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{OmniError, Result};
+use crate::error::{Result, ensure_omni};
 
 fn check_unit_f32(val: f32, label: &str, caller: &str) -> Result<()> {
-    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
-        return Err(OmniError::Invalid(format!(
-            "{caller}: {label} must be finite and in [0.0, 1.0], got {val}"
-        )));
-    }
+    ensure_omni!(
+        val.is_finite() && (0.0..=1.0).contains(&val),
+        "{caller}: {label} must be finite and in [0.0, 1.0], got {val}"
+    );
     Ok(())
 }
 
@@ -24,83 +23,62 @@ pub fn compute_imagination_lambda_returns(
     gamma: f32,
     lambda: f32,
 ) -> Result<Vec<Vec<f32>>> {
-    const CALLER: &str = "compute_imagination_lambda_returns";
-    check_unit_f32(gamma, "gamma", CALLER)?;
-    check_unit_f32(lambda, "lambda", CALLER)?;
-    if rewards.len() != alive_probs.len() {
-        return Err(OmniError::Invalid(format!(
-            "{CALLER}: rewards horizon ({}) != alive_probs horizon ({})",
-            rewards.len(),
-            alive_probs.len()
-        )));
-    }
+    const C: &str = "compute_imagination_lambda_returns";
+    check_unit_f32(gamma, "gamma", C)?;
+    check_unit_f32(lambda, "lambda", C)?;
+    ensure_omni!(
+        rewards.len() == alive_probs.len(),
+        "{C}: rewards horizon ({}) != alive_probs horizon ({})",
+        rewards.len(),
+        alive_probs.len()
+    );
     let horizon = rewards.len();
     if horizon == 0 {
-        if bootstrap_values.len() > 1 {
-            return Err(OmniError::Invalid(format!(
-                "{CALLER}: empty horizon expects 0 or 1 bootstrap_values rows, got {}",
-                bootstrap_values.len()
-            )));
-        }
+        ensure_omni!(
+            bootstrap_values.len() <= 1,
+            "{C}: empty horizon expects 0 or 1 bootstrap_values rows, got {}",
+            bootstrap_values.len()
+        );
         for (row_idx, row) in bootstrap_values.iter().enumerate() {
             for (b, &v) in row.iter().enumerate() {
-                if !v.is_finite() {
-                    return Err(OmniError::Invalid(format!(
-                        "{CALLER}: bootstrap_values[{row_idx}][{b}] is non-finite ({v})"
-                    )));
-                }
+                ensure_omni!(v.is_finite(), "{C}: bootstrap_values[{row_idx}][{b}] is non-finite ({v})");
             }
         }
         return Ok(Vec::new());
     }
-    if bootstrap_values.len() != horizon + 1 {
-        return Err(OmniError::Invalid(format!(
-            "{CALLER}: expected {} bootstrap_values rows (H + 1), got {}",
-            horizon + 1,
-            bootstrap_values.len()
-        )));
-    }
+    ensure_omni!(
+        bootstrap_values.len() == horizon + 1,
+        "{C}: expected {} bootstrap_values rows (H + 1), got {}",
+        horizon + 1,
+        bootstrap_values.len()
+    );
 
     let batch = rewards[0].len();
-    if batch == 0 {
-        return Err(OmniError::Invalid(format!("{CALLER}: batch size B must be >= 1")));
-    }
+    ensure_omni!(batch > 0, "{C}: batch size B must be >= 1");
     for h in 0..horizon {
-        if rewards[h].len() != batch || alive_probs[h].len() != batch {
-            return Err(OmniError::Invalid(format!(
-                "{CALLER}: step {h} batch mismatch (rewards={}, alive={}, expected {batch})",
-                rewards[h].len(),
-                alive_probs[h].len()
-            )));
-        }
+        ensure_omni!(
+            rewards[h].len() == batch && alive_probs[h].len() == batch,
+            "{C}: step {h} batch mismatch (rewards={}, alive={}, expected {batch})",
+            rewards[h].len(),
+            alive_probs[h].len()
+        );
         for b in 0..batch {
-            if !rewards[h][b].is_finite() {
-                return Err(OmniError::Invalid(format!(
-                    "{CALLER}: rewards[{h}][{b}] is non-finite ({})",
-                    rewards[h][b]
-                )));
-            }
+            ensure_omni!(
+                rewards[h][b].is_finite(),
+                "{C}: rewards[{h}][{b}] is non-finite ({})",
+                rewards[h][b]
+            );
             let a = alive_probs[h][b];
-            if !a.is_finite() || !(0.0..=1.0).contains(&a) {
-                return Err(OmniError::Invalid(format!(
-                    "{CALLER}: alive_probs[{h}][{b}] must be finite and in [0.0, 1.0], got {a}"
-                )));
-            }
+            ensure_omni!(
+                a.is_finite() && (0.0..=1.0).contains(&a),
+                "{C}: alive_probs[{h}][{b}] must be finite and in [0.0, 1.0], got {a}"
+            );
         }
     }
     for (h, row) in bootstrap_values.iter().enumerate() {
-        if row.len() != batch {
-            return Err(OmniError::Invalid(format!(
-                "{CALLER}: bootstrap_values[{h}] len ({}) != batch ({batch})",
-                row.len()
-            )));
-        }
+        ensure_omni!(row.len() == batch, "{C}: bootstrap_values[{h}] len ({}) != batch ({batch})", row.len());
         for (b, &v) in row.iter().enumerate() {
-            if !v.is_finite() {
-                return Err(OmniError::Invalid(format!(
-                    "{CALLER}: bootstrap_values[{h}][{b}] is non-finite ({v})"
-                )));
-            }
+            ensure_omni!(v.is_finite(), "{C}: bootstrap_values[{h}][{b}] is non-finite ({v})");
         }
     }
 
@@ -115,11 +93,7 @@ pub fn compute_imagination_lambda_returns(
                 + g * f64::from(alive_probs[h][b])
                     * (one_minus_lam * f64::from(bootstrap_values[h + 1][b]) + lam * next_ret[b]);
             let ret_f32 = ret_h as f32;
-            if !ret_f32.is_finite() {
-                return Err(OmniError::Invalid(format!(
-                    "{CALLER}: return at step {h}, branch {b} ({ret_h}) overflowed f32"
-                )));
-            }
+            ensure_omni!(ret_f32.is_finite(), "{C}: return at step {h}, branch {b} ({ret_h}) overflowed f32");
             returns[h][b] = ret_f32;
             next_ret[b] = ret_h;
         }
@@ -129,33 +103,29 @@ pub fn compute_imagination_lambda_returns(
 
 /// Compute DreamerV3 cumulative imagined survival/discount weights `w_h` (`[H][B]`).
 pub fn compute_survival_weights(alive_probs: &[Vec<f32>], gamma: f32) -> Result<Vec<Vec<f32>>> {
-    const CALLER: &str = "compute_survival_weights";
-    check_unit_f32(gamma, "gamma", CALLER)?;
+    const C: &str = "compute_survival_weights";
+    check_unit_f32(gamma, "gamma", C)?;
     let horizon = alive_probs.len();
     if horizon == 0 {
         return Ok(Vec::new());
     }
     let batch = alive_probs[0].len();
-    if batch == 0 {
-        return Err(OmniError::Invalid(format!("{CALLER}: batch size B must be >= 1")));
-    }
+    ensure_omni!(batch > 0, "{C}: batch size B must be >= 1");
     let g = f64::from(gamma);
     let mut weights = vec![vec![0.0f32; batch]; horizon];
     let mut cur = vec![1.0f64; batch];
     for h in 0..horizon {
-        if alive_probs[h].len() != batch {
-            return Err(OmniError::Invalid(format!(
-                "{CALLER}: alive_probs[{h}] len ({}) != batch ({batch})",
-                alive_probs[h].len()
-            )));
-        }
+        ensure_omni!(
+            alive_probs[h].len() == batch,
+            "{C}: alive_probs[{h}] len ({}) != batch ({batch})",
+            alive_probs[h].len()
+        );
         for b in 0..batch {
             let a = alive_probs[h][b];
-            if !a.is_finite() || !(0.0..=1.0).contains(&a) {
-                return Err(OmniError::Invalid(format!(
-                    "{CALLER}: alive_probs[{h}][{b}] must be finite and in [0.0, 1.0], got {a}"
-                )));
-            }
+            ensure_omni!(
+                a.is_finite() && (0.0..=1.0).contains(&a),
+                "{C}: alive_probs[{h}][{b}] must be finite and in [0.0, 1.0], got {a}"
+            );
             weights[h][b] = cur[b] as f32;
             cur[b] = (cur[b] * g * f64::from(a)).clamp(0.0, 1.0);
         }
@@ -207,36 +177,33 @@ impl ReturnNormalizer {
 
     /// Validate all normalizer parameters and state.
     pub fn validate(&self) -> Result<()> {
-        if !self.decay.is_finite() || !(0.0..1.0).contains(&self.decay) {
-            return Err(OmniError::Invalid(format!(
-                "ReturnNormalizer: decay must be finite and in [0.0, 1.0), got {}",
-                self.decay
-            )));
-        }
-        if !self.floor.is_finite() || self.floor <= 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "ReturnNormalizer: floor must be finite and > 0.0, got {}",
-                self.floor
-            )));
-        }
-        if !self.low_quantile.is_finite()
-            || !self.high_quantile.is_finite()
-            || !(0.0..=1.0).contains(&self.low_quantile)
-            || !(0.0..=1.0).contains(&self.high_quantile)
-            || self.low_quantile >= self.high_quantile
-        {
-            return Err(OmniError::Invalid(format!(
-                "ReturnNormalizer: quantiles [{}, {}] must be finite in [0, 1] with low < high",
-                self.low_quantile, self.high_quantile
-            )));
-        }
+        ensure_omni!(
+            self.decay.is_finite() && (0.0..1.0).contains(&self.decay),
+            "ReturnNormalizer: decay must be finite and in [0.0, 1.0), got {}",
+            self.decay
+        );
+        ensure_omni!(
+            self.floor.is_finite() && self.floor > 0.0,
+            "ReturnNormalizer: floor must be finite and > 0.0, got {}",
+            self.floor
+        );
+        ensure_omni!(
+            self.low_quantile.is_finite()
+                && self.high_quantile.is_finite()
+                && (0.0..=1.0).contains(&self.low_quantile)
+                && (0.0..=1.0).contains(&self.high_quantile)
+                && self.low_quantile < self.high_quantile,
+            "ReturnNormalizer: quantiles [{}, {}] must be finite in [0, 1] with low < high",
+            self.low_quantile,
+            self.high_quantile
+        );
         let span = (f64::from(self.ema_hi) - f64::from(self.ema_lo)) as f32;
-        if !self.ema_lo.is_finite() || !self.ema_hi.is_finite() || !span.is_finite() {
-            return Err(OmniError::Invalid(format!(
-                "ReturnNormalizer: non-finite EMA bounds/span ({}, {})",
-                self.ema_lo, self.ema_hi
-            )));
-        }
+        ensure_omni!(
+            self.ema_lo.is_finite() && self.ema_hi.is_finite() && span.is_finite(),
+            "ReturnNormalizer: non-finite EMA bounds/span ({}, {})",
+            self.ema_lo,
+            self.ema_hi
+        );
         Ok(())
     }
 
@@ -253,20 +220,13 @@ impl ReturnNormalizer {
     /// Update the percentile EMA statistics from `values` and return the updated [`Self::scale`].
     pub fn update(&mut self, values: &[f32]) -> Result<f32> {
         self.validate()?;
-        if values.is_empty() {
-            return Err(OmniError::Invalid("ReturnNormalizer::update: values cannot be empty".into()));
-        }
+        ensure_omni!(!values.is_empty(), "ReturnNormalizer::update: values cannot be empty");
         let mut sorted: Vec<f64> = values
             .iter()
             .enumerate()
             .map(|(i, &v)| {
-                if !v.is_finite() {
-                    Err(OmniError::Invalid(format!(
-                        "ReturnNormalizer::update: values[{i}] is non-finite ({v})"
-                    )))
-                } else {
-                    Ok(f64::from(v))
-                }
+                ensure_omni!(v.is_finite(), "ReturnNormalizer::update: values[{i}] is non-finite ({v})");
+                Ok(f64::from(v))
             })
             .collect::<Result<_>>()?;
         sorted.sort_by(f64::total_cmp);
@@ -281,44 +241,36 @@ impl ReturnNormalizer {
             (blend(self.ema_lo, q_lo), blend(self.ema_hi, q_hi))
         };
         let span = (f64::from(new_hi) - f64::from(new_lo)) as f32;
-        if !new_lo.is_finite() || !new_hi.is_finite() || !span.is_finite() {
-            return Err(OmniError::Invalid(format!(
-                "ReturnNormalizer::update: updated EMA span ({new_hi} - {new_lo}) overflowed f32"
-            )));
-        }
-        self.ema_lo = new_lo;
-        self.ema_hi = new_hi;
-        self.initialized = true;
+        ensure_omni!(
+            new_lo.is_finite() && new_hi.is_finite() && span.is_finite(),
+            "ReturnNormalizer::update: updated EMA span ({new_hi} - {new_lo}) overflowed f32"
+        );
+        (self.ema_lo, self.ema_hi, self.initialized) = (new_lo, new_hi, true);
         Ok(self.scale())
     }
 
     /// Compute scale-normalized advantages `(returns[i] - baseline[i]) / self.scale()`.
     pub fn normalize_advantages(&self, returns: &[f32], baseline: &[f32]) -> Result<Vec<f32>> {
+        const C: &str = "ReturnNormalizer::normalize_advantages";
         self.validate()?;
-        if returns.len() != baseline.len() {
-            return Err(OmniError::Invalid(format!(
-                "ReturnNormalizer::normalize_advantages: returns len ({}) != baseline len ({})",
-                returns.len(),
-                baseline.len()
-            )));
-        }
+        ensure_omni!(
+            returns.len() == baseline.len(),
+            "{C}: returns len ({}) != baseline len ({})",
+            returns.len(),
+            baseline.len()
+        );
         let inv_scale = 1.0 / f64::from(self.scale());
         returns
             .iter()
             .zip(baseline)
             .enumerate()
             .map(|(i, (&r, &v))| {
-                if !r.is_finite() || !v.is_finite() {
-                    return Err(OmniError::Invalid(format!(
-                        "ReturnNormalizer::normalize_advantages: non-finite entry at index {i} (r={r}, v={v})"
-                    )));
-                }
+                ensure_omni!(
+                    r.is_finite() && v.is_finite(),
+                    "{C}: non-finite entry at index {i} (r={r}, v={v})"
+                );
                 let adv = ((f64::from(r) - f64::from(v)) * inv_scale) as f32;
-                if !adv.is_finite() {
-                    return Err(OmniError::Invalid(format!(
-                        "ReturnNormalizer::normalize_advantages: advantage overflow at index {i}"
-                    )));
-                }
+                ensure_omni!(adv.is_finite(), "{C}: advantage overflow at index {i}");
                 Ok(adv)
             })
             .collect()

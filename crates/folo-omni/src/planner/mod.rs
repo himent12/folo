@@ -30,7 +30,7 @@ use crate::engine::helpers::check_wasm_gpu_readback;
 use crate::engine::{
     BatchedOmniRolloutEngine, BatchedOmniState, BatchedPriorMode, OmniModel, OmniRolloutState,
 };
-use crate::error::{OmniError, Result, check_nonneg_f32, check_prob_f32};
+use crate::error::{OmniError, Result, builder_setters, check_nonneg_f32, check_prob_f32};
 use crate::rl::OmniActorCritic;
 
 use self::sampling::{OmniWarmStart, plan_cem, plan_mppi};
@@ -105,47 +105,22 @@ impl OmniPlannerConfig {
         Self { planner, objectives, ..Self::default() }
     }
 
-    /// Replace the [`NmsConfig`] used for imagined detection decoding.
-    pub fn with_nms(mut self, nms: NmsConfig) -> Self {
-        self.nms = nms;
-        self
-    }
-
-    /// Set the IoU score fusion exponent in `[0.0, 1.0]`.
-    pub fn with_iou_alpha(mut self, iou_alpha: f32) -> Self {
-        self.iou_alpha = iou_alpha;
-        self
-    }
-
-    /// Set the terminal [`WorldValueHead`] / [`OmniActorCritic`] critic bootstrap weight (`>= 0.0`).
-    pub fn with_value_weight(mut self, value_weight: f32) -> Self {
-        self.value_weight = value_weight;
-        self
-    }
-
-    /// Set the fraction of `Cem` / `Mppi` trajectories proposed by [`OmniActorCritic`] in `[0.0, 1.0]`.
-    pub fn with_policy_prior_fraction(mut self, fraction: f32) -> Self {
-        self.policy_prior_fraction = fraction;
-        self
-    }
-
-    /// Set the `BeamSearch` policy prior bonus weight (`>= 0.0`).
-    pub fn with_policy_prior_weight(mut self, weight: f32) -> Self {
-        self.policy_prior_weight = weight;
-        self
-    }
-
-    /// Enable or disable [`BatchedPriorMode::FuturePyramidReuse`] during multi-step MPC imagination.
-    pub fn with_fast_future_prior(mut self, on: bool) -> Self {
-        self.fast_future_prior = on;
-        self
-    }
-
-    /// Enable or disable direct [`crate::FuturePyramid`] RL feature extraction for Policy-Guided
-    /// MPC rollouts (`h >= 1`) and terminal critic bootstrapping.
-    pub fn with_fast_future_rl_features(mut self, on: bool) -> Self {
-        self.fast_future_rl_features = on;
-        self
+    builder_setters! {
+        /// Replace the [`NmsConfig`] used for imagined detection decoding.
+        with_nms(nms: NmsConfig);
+        /// Set the IoU score fusion exponent in `[0.0, 1.0]`.
+        with_iou_alpha(iou_alpha: f32);
+        /// Set the terminal [`WorldValueHead`] / [`OmniActorCritic`] critic bootstrap weight (`>= 0.0`).
+        with_value_weight(value_weight: f32);
+        /// Set the fraction of `Cem` / `Mppi` trajectories proposed by [`OmniActorCritic`] in `[0.0, 1.0]`.
+        with_policy_prior_fraction(policy_prior_fraction: f32);
+        /// Set the `BeamSearch` policy prior bonus weight (`>= 0.0`).
+        with_policy_prior_weight(policy_prior_weight: f32);
+        /// Enable or disable [`BatchedPriorMode::FuturePyramidReuse`] during multi-step MPC imagination.
+        with_fast_future_prior(fast_future_prior: bool);
+        /// Enable or disable direct [`crate::FuturePyramid`] RL feature extraction for Policy-Guided
+        /// MPC rollouts (`h >= 1`) and terminal critic bootstrapping.
+        with_fast_future_rl_features(fast_future_rl_features: bool);
     }
 
     /// Validate planner, NMS/IoU, value/policy weights, and objectives against `(action_space, class_names, num_classes)`.

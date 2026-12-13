@@ -16,7 +16,7 @@ use folo_vision::model::HeadMode;
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::{OdeSolver, SampleConfig};
 
-use crate::error::{OmniError, Result};
+use crate::error::{Result, builder_setters, check_prob_f32, ensure_omni};
 use crate::model::{
     FoloOmniModel, FuturePyramid, OmniNeckFeatures, OmniPerceptionContext, PreparedObjectPrior,
 };
@@ -126,12 +126,7 @@ pub(super) fn eval_prior_step<M: OmniModel>(
 }
 
 fn validate_iou_alpha(iou_alpha: f32, caller: &str) -> Result<()> {
-    if !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha) {
-        return Err(OmniError::Invalid(format!(
-            "{caller}: iou_alpha must be finite and in [0.0, 1.0], got {iou_alpha}"
-        )));
-    }
-    Ok(())
+    check_prob_f32(caller, "iou_alpha", iou_alpha)
 }
 
 /// Output of one streaming frame processed by [`TemporalDetectEngine::reset`] or
@@ -307,12 +302,6 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         self.use_predictive_fusion = on;
     }
 
-    /// Builder-style toggle for `use_predictive_fusion`.
-    pub fn with_predictive_fusion(mut self, on: bool) -> Self {
-        self.use_predictive_fusion = on;
-        self
-    }
-
     /// Whether speculative null-action next-frame anticipation is computed on each frame.
     pub fn emit_anticipated(&self) -> bool {
         self.emit_anticipated
@@ -321,12 +310,6 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
     /// Toggle speculative null-action next-frame anticipation.
     pub fn set_emit_anticipated(&mut self, on: bool) {
         self.emit_anticipated = on;
-    }
-
-    /// Builder-style toggle for `emit_anticipated`.
-    pub fn with_emit_anticipated(mut self, on: bool) -> Self {
-        self.emit_anticipated = on;
-        self
     }
 
     /// Whether reward and termination probability are computed during streaming anticipation.
@@ -339,10 +322,13 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         self.emit_reward_done = on;
     }
 
-    /// Builder-style toggle for `emit_reward_done`.
-    pub fn with_emit_reward_done(mut self, on: bool) -> Self {
-        self.emit_reward_done = on;
-        self
+    builder_setters! {
+        /// Builder-style toggle for `use_predictive_fusion`.
+        with_predictive_fusion(use_predictive_fusion: bool);
+        /// Builder-style toggle for `emit_anticipated`.
+        with_emit_anticipated(emit_anticipated: bool);
+        /// Builder-style toggle for `emit_reward_done`.
+        with_emit_reward_done(emit_reward_done: bool);
     }
 
     /// Enable or disable GPU [`ForwardPlans`] caching for `detect_next` and `anticipate`.
@@ -504,21 +490,20 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         frame: &Image,
         prev_action: Option<&Action>,
     ) -> Result<TemporalDetectOutput> {
-        if !self.initialized {
-            return Err(OmniError::Invalid(
-                "TemporalDetectEngine::detect_next: call reset(initial_frame, seed) first".into(),
-            ));
-        }
+        ensure_omni!(
+            self.initialized,
+            "TemporalDetectEngine::detect_next: call reset(initial_frame, seed) first"
+        );
         let device = self.rollout.device();
         check_wasm_gpu_readback(device, "TemporalDetectEngine::detect_next")?;
 
         let [ew, eh] = self.rollout.model().config().image_size;
-        if frame.width != ew || frame.height != eh {
-            return Err(OmniError::Invalid(format!(
-                "TemporalDetectEngine::detect_next: frame resolution {}x{} does not match model image_size {ew}x{eh}",
-                frame.width, frame.height
-            )));
-        }
+        ensure_omni!(
+            frame.width == ew && frame.height == eh,
+            "TemporalDetectEngine::detect_next: frame resolution {}x{} does not match model image_size {ew}x{eh}",
+            frame.width,
+            frame.height
+        );
         let context_len = self.rollout.model().config().context_len;
         let use_history = self.rollout.model().supports_action_history() && context_len > 1;
         let prev_action_tensor =
@@ -681,11 +666,10 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
     /// [`FuturePyramid`] detections at every horizon `h = 1..=H`, and restore the live state
     /// completely untouched (even on error).
     pub fn anticipate(&mut self, actions: &[Action]) -> Result<Vec<AnticipatedStep>> {
-        if !self.initialized {
-            return Err(OmniError::Invalid(
-                "TemporalDetectEngine::anticipate: call reset(initial_frame, seed) first".into(),
-            ));
-        }
+        ensure_omni!(
+            self.initialized,
+            "TemporalDetectEngine::anticipate: call reset(initial_frame, seed) first"
+        );
         check_wasm_gpu_readback(self.rollout.device(), "TemporalDetectEngine::anticipate")?;
 
         let saved = self.rollout.fork_state();

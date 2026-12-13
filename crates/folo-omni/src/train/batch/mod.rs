@@ -9,12 +9,12 @@ use folo_data::world::{FrameBox, SequenceBatch};
 use folo_world::WorldActionConfig;
 
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::{FoloOmniModel, OmniVelocityOpts};
 
 pub(super) use bptt::{OmniBpttOptions, compute_omni_bptt_microbatch};
 
-pub(super) const U8_TO_NEG_ONE_LUT: [f32; 256] = {
+pub(in crate::train) const U8_TO_NEG_ONE_LUT: [f32; 256] = {
     let mut t = [0.0f32; 256];
     let mut i = 0usize;
     while i < 256 {
@@ -26,8 +26,13 @@ pub(super) const U8_TO_NEG_ONE_LUT: [f32; 256] = {
 };
 
 #[inline]
-fn move_to(t: Tensor, device: Device) -> Result<Tensor> {
+pub(super) fn move_to(t: Tensor, device: Device) -> Result<Tensor> {
     Ok(if t.device() == device { t } else { t.to_device(device)? })
+}
+
+#[inline]
+pub(super) fn u32_idx_on(vals: &[u32], device: Device) -> Result<Tensor> {
+    move_to(Tensor::from_slice(vals, [vals.len()])?, device)
 }
 
 fn u8_pixels_to_neg_one_tensor(pixels_u8: Vec<u8>, shape: [usize; 4], device: Device) -> Result<Tensor> {
@@ -42,7 +47,7 @@ fn u8_pixels_to_neg_one_tensor(pixels_u8: Vec<u8>, shape: [usize; 4], device: De
     })
 }
 
-fn merge_rows_at_lanes(
+pub(super) fn merge_rows_at_lanes(
     base: Tensor,
     updates: Tensor,
     lanes: &[u32],
@@ -53,8 +58,7 @@ fn merge_rows_at_lanes(
     for (pos, &lane) in lanes.iter().enumerate() {
         merge[lane as usize] = (batch + pos) as u32;
     }
-    let merge_idx = move_to(Tensor::from_slice(&merge, [batch])?, device)?;
-    Ok(Tensor::cat(&[base, updates], 0)?.index_select(0, &merge_idx)?)
+    Ok(Tensor::cat(&[base, updates], 0)?.index_select(0, &u32_idx_on(&merge, device)?)?)
 }
 
 fn step_x_self(z0: &Tensor, vel: Tensor, latent_space: bool) -> Result<Tensor> {
@@ -158,21 +162,15 @@ pub(super) fn extract_step_boxes(
     let Some(fb) = use_boxes.then_some(batch.frame_boxes.as_ref()).flatten() else {
         return Ok((None, None));
     };
-    if fb.len() != b {
-        return Err(OmniError::Invalid(format!(
-            "SequenceBatch frame_boxes batch len {} != batch size {b}",
-            fb.len()
-        )));
-    }
+    ensure_omni!(fb.len() == b, "SequenceBatch frame_boxes batch len {} != batch size {b}", fb.len());
     let (cur_slot, next_slot) = (offset + l - 1, offset + l);
     let (mut cur, mut next) = (Vec::with_capacity(b), Vec::with_capacity(b));
     for (bi, ep_slots) in fb.iter().enumerate() {
-        if next_slot >= ep_slots.len() {
-            return Err(OmniError::Invalid(format!(
-                "SequenceBatch frame_boxes[{bi}] has {} slots, need > {next_slot}",
-                ep_slots.len()
-            )));
-        }
+        ensure_omni!(
+            next_slot < ep_slots.len(),
+            "SequenceBatch frame_boxes[{bi}] has {} slots, need > {next_slot}",
+            ep_slots.len()
+        );
         cur.push(ep_slots[cur_slot].clone());
         next.push(ep_slots[next_slot].clone());
     }
@@ -222,22 +220,21 @@ pub(super) fn unpack_omni_batch(
 ) -> Result<(UnpackedOmniStep, Option<SelfForcingChain>)> {
     let [b, t, c, h, w] = batch.shape;
     let (l, c_z) = (cfg.context_len, cfg.latent_channels);
-    if c != c_z || t < prefix_offset + l + 1 {
-        return Err(OmniError::Invalid(format!(
-            "SequenceBatch shape {:?} incompatible with latent_channels={c_z}, context_len={l}, prefix_offset={prefix_offset}",
-            batch.shape
-        )));
-    }
+    ensure_omni!(
+        c == c_z && t > prefix_offset + l,
+        "SequenceBatch shape {:?} incompatible with latent_channels={c_z}, context_len={l}, prefix_offset={prefix_offset}",
+        batch.shape
+    );
     let use_u8 = batch.frames.is_empty() && !batch.frames_u8.is_empty();
-    if batch.frames.is_empty() && batch.frames_u8.is_empty() {
-        return Err(OmniError::Invalid("OmniTrainer requires non-empty float or u8 sequence frames".into()));
-    }
-    if use_u8 && (cfg.latent_space || c_z != 3) {
-        return Err(OmniError::Invalid(format!(
-            "OmniTrainer u8_frames requires pixel-space 3-channel RGB batches (got latent_space={}, latent_channels={c_z})",
-            cfg.latent_space
-        )));
-    }
+    ensure_omni!(
+        !batch.frames.is_empty() || !batch.frames_u8.is_empty(),
+        "OmniTrainer requires non-empty float or u8 sequence frames"
+    );
+    ensure_omni!(
+        !use_u8 || (!cfg.latent_space && c_z == 3),
+        "OmniTrainer u8_frames requires pixel-space 3-channel RGB batches (got latent_space={}, latent_channels={c_z})",
+        cfg.latent_space
+    );
 
     let (offset, steps) = (prefix_offset, t - 1);
     let frame_elems = c_z
@@ -252,13 +249,12 @@ pub(super) fn unpack_omni_batch(
         .and_then(|v| v.checked_mul(frame_elems))
         .ok_or_else(|| OmniError::Invalid("SequenceBatch total frame count overflow".into()))?;
     let actual_total = if use_u8 { batch.frames_u8.len() } else { batch.frames.len() };
-    if actual_total != expected_total {
-        return Err(OmniError::Invalid(format!(
-            "SequenceBatch has {actual_total} {}, expected {expected_total} for shape {:?}",
-            if use_u8 { "u8 pixels" } else { "floats" },
-            batch.shape
-        )));
-    }
+    ensure_omni!(
+        actual_total == expected_total,
+        "SequenceBatch has {actual_total} {}, expected {expected_total} for shape {:?}",
+        if use_u8 { "u8 pixels" } else { "floats" },
+        batch.shape
+    );
     let act_step = offset + l - 1;
     let sf_steps = if want_sf { offset.min(l) } else { 0 };
     let isolate_boundaries = sf_steps > 1;
@@ -542,6 +538,26 @@ pub(super) fn interior_ep_start_slots(
     ep_starts
 }
 
+fn push_context_with<T>(
+    frames: &[T],
+    base: usize,
+    ep_start: usize,
+    frame_elems: usize,
+    ctx_elems: usize,
+    mut push: impl FnMut(&[T]),
+) {
+    if ep_start == 0 {
+        push(&frames[base..base + ctx_elems]);
+    } else {
+        let first_off = base + ep_start * frame_elems;
+        let first_frame = &frames[first_off..first_off + frame_elems];
+        for _ in 0..ep_start {
+            push(first_frame);
+        }
+        push(&frames[first_off..base + ctx_elems]);
+    }
+}
+
 pub(super) fn push_context_frames<T: Copy>(
     frames: &[T],
     base: usize,
@@ -550,16 +566,7 @@ pub(super) fn push_context_frames<T: Copy>(
     ctx_elems: usize,
     dst: &mut Vec<T>,
 ) {
-    if ep_start == 0 {
-        dst.extend_from_slice(&frames[base..base + ctx_elems]);
-    } else {
-        let first_off = base + ep_start * frame_elems;
-        let first_frame = &frames[first_off..first_off + frame_elems];
-        for _ in 0..ep_start {
-            dst.extend_from_slice(first_frame);
-        }
-        dst.extend_from_slice(&frames[first_off..base + ctx_elems]);
-    }
+    push_context_with(frames, base, ep_start, frame_elems, ctx_elems, |s| dst.extend_from_slice(s));
 }
 
 fn push_context_frames_u8_to_f32(
@@ -570,18 +577,9 @@ fn push_context_frames_u8_to_f32(
     ctx_elems: usize,
     dst: &mut Vec<f32>,
 ) {
-    let push_slice =
-        |s: &[u8], out: &mut Vec<f32>| out.extend(s.iter().map(|&v| U8_TO_NEG_ONE_LUT[v as usize]));
-    if ep_start == 0 {
-        push_slice(&frames_u8[base..base + ctx_elems], dst);
-    } else {
-        let first_off = base + ep_start * frame_elems;
-        let first_frame = &frames_u8[first_off..first_off + frame_elems];
-        for _ in 0..ep_start {
-            push_slice(first_frame, dst);
-        }
-        push_slice(&frames_u8[first_off..base + ctx_elems], dst);
-    }
+    push_context_with(frames_u8, base, ep_start, frame_elems, ctx_elems, |s| {
+        dst.extend(s.iter().map(|&v| U8_TO_NEG_ONE_LUT[v as usize]));
+    });
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -5,8 +5,8 @@
 mod common;
 
 use common::{
-    assert_bits_eq, assert_close, assert_grads_close, make_future_pyramid, map_err, perturb_zero_inits,
-    sq_mean_sum, tiny_cfg, to_cpu_f32,
+    assert_bits_eq, assert_close, assert_grads_close, disc_space, make_future_pyramid, map_err,
+    perturb_zero_inits, sq_mean_sum, tiny_cfg, to_cpu_f32,
 };
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
@@ -405,22 +405,14 @@ fn grad_checkpoint_forward_and_backward_parity() {
     };
     let (o_p, g_p) = run(&m_plain);
     let (o_c, g_c) = run(&m_ckpt);
-    assert_close(&o_c.velocity, &o_p.velocity, 1e-5, 1e-5, "ckpt velocity");
-    assert_close(o_c.reward.as_ref().unwrap(), o_p.reward.as_ref().unwrap(), 1e-5, 1e-5, "ckpt reward");
-    assert_close(
-        o_c.memory_out.as_ref().unwrap(),
-        o_p.memory_out.as_ref().unwrap(),
-        1e-5,
-        1e-5,
-        "ckpt memory",
-    );
-    assert_close(
-        &o_c.future_pyramid.as_ref().unwrap().f3,
-        &o_p.future_pyramid.as_ref().unwrap().f3,
-        1e-5,
-        1e-5,
-        "ckpt f3",
-    );
+    for (c, p, lbl) in [
+        (&o_c.velocity, &o_p.velocity, "ckpt velocity"),
+        (o_c.reward.as_ref().unwrap(), o_p.reward.as_ref().unwrap(), "ckpt reward"),
+        (o_c.memory_out.as_ref().unwrap(), o_p.memory_out.as_ref().unwrap(), "ckpt memory"),
+        (&o_c.future_pyramid.as_ref().unwrap().f3, &o_p.future_pyramid.as_ref().unwrap().f3, "ckpt f3"),
+    ] {
+        assert_close(c, p, 1e-5, 1e-5, lbl);
+    }
     assert_grads_close(&m_ckpt, &g_c, &m_plain, &g_p, 1e-4, 1e-4, "ckpt");
 }
 
@@ -558,8 +550,7 @@ fn io_round_trip_bytes_disk_f16_and_validation() {
         .with_o2o_head(true);
     let model = FoloOmniModel::new(cfg.clone(), &mut Rng::seed(602)).unwrap();
     model.eval();
-    let space =
-        ActionSpace::Discrete { names: vec!["u".into(), "d".into(), "l".into(), "r".into(), "noop".into()] };
+    let space = disc_space(5);
     let meta = OmniWeightsMeta::new(cfg.clone(), OdeSolver::Midpoint, 2, Some(space.clone())).unwrap();
 
     let bytes = write_omni_weights_to_bytes(&model, &meta, Some(serde_json::json!({"map50": 0.91}))).unwrap();

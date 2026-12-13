@@ -3,14 +3,9 @@
 //!
 //! Benchmarks real `OmniTrainer` training steps (`Joint`, F32 & F16 AMP, `64x64` & `128x128`,
 //! `bptt=1` & `bptt=2`, Self-Forcing `sf_steps=2`, EMA self-perceptual loss, `sota()`, `sota_v2()`,
-//! gradient accumulation) plus in-loop Joint validation (`val_psnr_1step` + `val_det_loss`),
-//! reporting exact ms/step and samples/sec.
+//! gradient accumulation) plus in-loop Joint validation (`val_psnr_1step` + `val_det_loss`).
 //!
-//! Run on GPU in release mode:
-//! ```sh
-//! cargo bench -p folo-omni --bench omni_train_speed
-//! cargo bench -p folo-omni --bench omni_train_speed -- --tensor-cores
-//! ```
+//! Run on GPU in release mode: `cargo bench -p folo-omni --bench omni_train_speed`
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -29,10 +24,6 @@ fn sync(dev: Device) {
     if let Some(ctx) = folo_gpu::context_for(dev) {
         ctx.sync().expect("GPU sync");
     }
-}
-
-fn arena_classes() -> Vec<String> {
-    env_entity_classes("arena").expect("arena classes").iter().map(|s| (*s).to_string()).collect()
 }
 
 fn make_synth_ds(
@@ -60,7 +51,8 @@ fn make_synth_ds(
 }
 
 fn make_model(size: usize, memory_channels: usize, seed: u64) -> FoloOmniModel {
-    let classes = arena_classes();
+    let classes: Vec<String> =
+        env_entity_classes("arena").expect("arena classes").iter().map(|s| (*s).to_string()).collect();
     let cfg = OmniModelConfig::new(
         OmniScale::Nano,
         [size, size],
@@ -92,8 +84,34 @@ struct TrainCase {
     bench_steps: u64,
 }
 
+impl TrainCase {
+    fn base(
+        label: &'static str,
+        size: usize,
+        batch_size: usize,
+        amp: bool,
+        warmup_steps: u64,
+        bench_steps: u64,
+    ) -> Self {
+        Self {
+            label,
+            size,
+            batch_size,
+            grad_accum: 1,
+            bptt_steps: 1,
+            memory_channels: 0,
+            amp,
+            self_forcing_prob: 0.0,
+            self_forcing_steps: 1,
+            objective: OmniObjectiveConfig::default(),
+            adaptive_task_balance: false,
+            warmup_steps,
+            bench_steps,
+        }
+    }
+}
+
 fn run_train_case(case: &TrainCase, train_ds: Arc<dyn WorldDataset>, dev: Device) {
-    let model = make_model(case.size, case.memory_channels, 42);
     let cfg = OmniTrainConfig {
         mode: OmniTrainMode::Joint,
         epochs: 100,
@@ -121,18 +139,16 @@ fn run_train_case(case: &TrainCase, train_ds: Arc<dyn WorldDataset>, dev: Device
     };
 
     let mut trainer =
-        OmniTrainer::new_world(model, train_ds, None, cfg, None).expect("OmniTrainer::new_world");
+        OmniTrainer::new_world(make_model(case.size, case.memory_channels, 42), train_ds, None, cfg, None)
+            .expect("OmniTrainer::new_world");
     let _ = trainer.run_steps(case.warmup_steps, None, None).expect("warmup");
     sync(dev);
-
     let t0 = Instant::now();
     let out = trainer.run_steps(case.bench_steps, None, None).expect("bench");
     sync(dev);
-    let elapsed_s = t0.elapsed().as_secs_f64();
-    let ms_per_step = elapsed_s * 1000.0 / (out.steps_taken.max(1) as f64);
-    let samples_per_step = (case.batch_size * case.grad_accum * case.bptt_steps) as f64;
-    let samples_per_sec = samples_per_step * 1000.0 / ms_per_step;
-
+    let ms_per_step = t0.elapsed().as_secs_f64() * 1000.0 / (out.steps_taken.max(1) as f64);
+    let samples_per_sec =
+        ((case.batch_size * case.grad_accum * case.bptt_steps) as f64) * 1000.0 / ms_per_step;
     println!(
         "{:<46} | {:7.2} ms/step | {:7.1} samples/s | loss={:.4} (skip={})",
         case.label, ms_per_step, samples_per_sec, out.final_train_loss.total, out.steps_skipped
@@ -147,7 +163,6 @@ fn bench_validation(
     label: &str,
 ) {
     let make_trainer = |val_every: u32| {
-        let model = make_model(64, 0, 99);
         let cfg = OmniTrainConfig {
             mode: OmniTrainMode::Joint,
             epochs: 10,
@@ -169,11 +184,11 @@ fn bench_validation(
             device: dev,
             ..OmniTrainConfig::default()
         };
-        OmniTrainer::new_world(model, train_ds.clone(), Some(val_ds.clone()), cfg, None).expect("trainer")
+        OmniTrainer::new_world(make_model(64, 0, 99), train_ds.clone(), Some(val_ds.clone()), cfg, None)
+            .expect("trainer")
     };
 
-    let mut t_noval = make_trainer(0);
-    let mut t_val = make_trainer(1);
+    let (mut t_noval, mut t_val) = (make_trainer(0), make_trainer(1));
     let _ = t_noval.train_epoch(0, None).expect("warmup noval");
     let _ = t_val.train_epoch(0, None).expect("warmup val");
     sync(dev);
@@ -187,62 +202,56 @@ fn bench_validation(
     let noval_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
 
     let t1 = Instant::now();
-    let mut last_psnr = None;
-    let mut last_det = None;
+    let (mut last_psnr, mut last_det) = (None, None);
     for ep in 1..=iters {
         let rep = t_val.train_epoch(ep, None).expect("val").expect("report");
-        last_psnr = rep.val_psnr_1step;
-        last_det = rep.val_det_loss;
+        (last_psnr, last_det) = (rep.val_psnr_1step, rep.val_det_loss);
     }
     sync(dev);
     let val_epoch_ms = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
-    let pure_val_ms = (val_epoch_ms - noval_ms).max(0.0);
-
     println!(
         "{:<46} | {:7.2} ms/val  | (epoch={:6.2}ms, train={:6.2}ms) | psnr={:?} det={:?}",
-        label, pure_val_ms, val_epoch_ms, noval_ms, last_psnr, last_det
+        label,
+        (val_epoch_ms - noval_ms).max(0.0),
+        val_epoch_ms,
+        noval_ms,
+        last_psnr,
+        last_det
     );
 }
 
 fn main() {
     let force_cpu = std::env::args().any(|a| a == "--cpu");
-    let use_tensor_cores = std::env::args().any(|a| a == "--tensor-cores");
-    if use_tensor_cores {
+    if std::env::args().any(|a| a == "--tensor-cores") {
         let _ = folo_gpu::request_tensor_cores();
     }
-
     let (dev, has_f16) = if force_cpu {
         println!("=== FOLO-Omni Training Speed Microbenchmarks (CPU mode) ===");
         (Device::Cpu, false)
+    } else if let Ok(ctx) = folo_gpu::GpuContext::shared() {
+        let dev = folo_gpu::init().expect("init folo-gpu");
+        let sum = ctx.summary();
+        println!("=== FOLO-Omni Training Speed Microbenchmarks (GPU mode) ===");
+        println!(
+            "Adapter: {} ({}, shader_f16={}, tensor_cores={})",
+            sum.name,
+            sum.backend,
+            ctx.caps().shader_f16,
+            ctx.tensor_cores_status(),
+        );
+        (dev, ctx.caps().shader_f16)
     } else {
-        match folo_gpu::GpuContext::shared() {
-            Ok(ctx) => {
-                let dev = folo_gpu::init().expect("init folo-gpu");
-                let sum = ctx.summary();
-                println!("=== FOLO-Omni Training Speed Microbenchmarks (GPU mode) ===");
-                println!(
-                    "Adapter: {} ({}, shader_f16={}, tensor_cores={})",
-                    sum.name,
-                    sum.backend,
-                    ctx.caps().shader_f16,
-                    ctx.tensor_cores_status(),
-                );
-                (dev, ctx.caps().shader_f16)
-            }
-            Err(e) => {
-                eprintln!("No GPU adapter available ({e}); falling back to CPU.");
-                (Device::Cpu, false)
-            }
-        }
+        eprintln!("No GPU adapter available; falling back to CPU.");
+        (Device::Cpu, false)
     };
 
-    let dir64 = TestDir::new("omni-train-bench-64");
+    let (dir64, dir128, dir_val) = (
+        TestDir::new("omni-train-bench-64"),
+        TestDir::new("omni-train-bench-128"),
+        TestDir::new("omni-train-bench-val"),
+    );
     let (ds64, _) = make_synth_ds(&dir64, 64, 16, 0.0, 20, 123);
-
-    let dir128 = TestDir::new("omni-train-bench-128");
     let (ds128, _) = make_synth_ds(&dir128, 128, 8, 0.0, 14, 124);
-
-    let dir_val = TestDir::new("omni-train-bench-val");
     let (val_train_ds, val_ds_opt) = make_synth_ds(&dir_val, 64, 8, 0.5, 16, 125);
     let val_ds = val_ds_opt.expect("val split");
 
@@ -250,229 +259,68 @@ fn main() {
     println!("{:-<108}", "");
 
     let mut cases = vec![
+        TrainCase::base("Joint 64x64  B=8  F32  bptt=1", 64, 8, false, 4, 12),
         TrainCase {
-            label: "Joint 64x64  B=8  F32  bptt=1",
-            size: 64,
-            batch_size: 8,
-            grad_accum: 1,
-            bptt_steps: 1,
-            memory_channels: 0,
-            amp: false,
-            self_forcing_prob: 0.0,
-            self_forcing_steps: 1,
-            objective: OmniObjectiveConfig::default(),
-            adaptive_task_balance: false,
-            warmup_steps: 4,
-            bench_steps: 12,
-        },
-        TrainCase {
-            label: "Joint 64x64  B=8  F32  sota()",
-            size: 64,
-            batch_size: 8,
-            grad_accum: 1,
-            bptt_steps: 1,
-            memory_channels: 0,
-            amp: false,
-            self_forcing_prob: 0.0,
-            self_forcing_steps: 1,
             objective: OmniObjectiveConfig::sota(),
-            adaptive_task_balance: false,
-            warmup_steps: 4,
-            bench_steps: 12,
+            ..TrainCase::base("Joint 64x64  B=8  F32  sota()", 64, 8, false, 4, 12)
         },
         TrainCase {
-            label: "Joint 64x64  B=8  F32  sota_v2()",
-            size: 64,
-            batch_size: 8,
-            grad_accum: 1,
-            bptt_steps: 1,
-            memory_channels: 0,
-            amp: false,
-            self_forcing_prob: 0.0,
-            self_forcing_steps: 1,
             objective: OmniObjectiveConfig::sota_v2(),
             adaptive_task_balance: true,
-            warmup_steps: 4,
-            bench_steps: 12,
+            ..TrainCase::base("Joint 64x64  B=8  F32  sota_v2()", 64, 8, false, 4, 12)
         },
         TrainCase {
-            label: "Joint 64x64  B=4  F32  bptt=2 mem=16 SF=1",
-            size: 64,
-            batch_size: 4,
-            grad_accum: 1,
             bptt_steps: 2,
             memory_channels: 16,
-            amp: false,
             self_forcing_prob: 1.0,
-            self_forcing_steps: 1,
-            objective: OmniObjectiveConfig::default(),
-            adaptive_task_balance: false,
-            warmup_steps: 4,
-            bench_steps: 10,
+            ..TrainCase::base("Joint 64x64  B=4  F32  bptt=2 mem=16 SF=1", 64, 4, false, 4, 10)
         },
-        TrainCase {
-            label: "Joint 128x128 B=4 F32  bptt=1",
-            size: 128,
-            batch_size: 4,
-            grad_accum: 1,
-            bptt_steps: 1,
-            memory_channels: 0,
-            amp: false,
-            self_forcing_prob: 0.0,
-            self_forcing_steps: 1,
-            objective: OmniObjectiveConfig::default(),
-            adaptive_task_balance: false,
-            warmup_steps: 3,
-            bench_steps: 8,
-        },
+        TrainCase::base("Joint 128x128 B=4 F32  bptt=1", 128, 4, false, 3, 8),
     ];
-
     if has_f16 {
         cases.extend([
+            TrainCase::base("Joint 64x64  B=8  AMP  bptt=1", 64, 8, true, 6, 12),
             TrainCase {
-                label: "Joint 64x64  B=8  AMP  bptt=1",
-                size: 64,
-                batch_size: 8,
-                grad_accum: 1,
-                bptt_steps: 1,
-                memory_channels: 0,
-                amp: true,
-                self_forcing_prob: 0.0,
-                self_forcing_steps: 1,
-                objective: OmniObjectiveConfig::default(),
-                adaptive_task_balance: false,
-                warmup_steps: 6,
-                bench_steps: 12,
-            },
-            TrainCase {
-                label: "Joint 64x64  B=8  AMP  sota()",
-                size: 64,
-                batch_size: 8,
-                grad_accum: 1,
-                bptt_steps: 1,
-                memory_channels: 0,
-                amp: true,
-                self_forcing_prob: 0.0,
-                self_forcing_steps: 1,
                 objective: OmniObjectiveConfig::sota(),
-                adaptive_task_balance: false,
-                warmup_steps: 6,
-                bench_steps: 12,
+                ..TrainCase::base("Joint 64x64  B=8  AMP  sota()", 64, 8, true, 6, 12)
             },
             TrainCase {
-                label: "Joint 64x64  B=8  AMP  sota_v2()",
-                size: 64,
-                batch_size: 8,
-                grad_accum: 1,
-                bptt_steps: 1,
-                memory_channels: 0,
-                amp: true,
-                self_forcing_prob: 0.0,
-                self_forcing_steps: 1,
                 objective: OmniObjectiveConfig::sota_v2(),
                 adaptive_task_balance: true,
-                warmup_steps: 6,
-                bench_steps: 12,
+                ..TrainCase::base("Joint 64x64  B=8  AMP  sota_v2()", 64, 8, true, 6, 12)
             },
             TrainCase {
-                label: "Joint 64x64  B=8  AMP  bptt=1 SF=1 (k=2)",
-                size: 64,
-                batch_size: 8,
-                grad_accum: 1,
-                bptt_steps: 1,
-                memory_channels: 0,
-                amp: true,
                 self_forcing_prob: 1.0,
                 self_forcing_steps: 2,
-                objective: OmniObjectiveConfig::default(),
-                adaptive_task_balance: false,
-                warmup_steps: 6,
-                bench_steps: 10,
+                ..TrainCase::base("Joint 64x64  B=8  AMP  bptt=1 SF=1 (k=2)", 64, 8, true, 6, 10)
             },
             TrainCase {
-                label: "Joint 64x64  B=4  AMP  bptt=2 mem=16 SF=1",
-                size: 64,
-                batch_size: 4,
-                grad_accum: 1,
                 bptt_steps: 2,
                 memory_channels: 16,
-                amp: true,
                 self_forcing_prob: 1.0,
-                self_forcing_steps: 1,
-                objective: OmniObjectiveConfig::default(),
-                adaptive_task_balance: false,
-                warmup_steps: 6,
-                bench_steps: 10,
+                ..TrainCase::base("Joint 64x64  B=4  AMP  bptt=2 mem=16 SF=1", 64, 4, true, 6, 10)
             },
             TrainCase {
-                label: "Joint 64x64  B=8  AMP  bptt=1 perc=0.2",
-                size: 64,
-                batch_size: 8,
-                grad_accum: 1,
-                bptt_steps: 1,
-                memory_channels: 0,
-                amp: true,
-                self_forcing_prob: 0.0,
-                self_forcing_steps: 1,
                 objective: OmniObjectiveConfig {
                     perceptual_loss_weight: 0.2,
                     ..OmniObjectiveConfig::default()
                 },
-                adaptive_task_balance: false,
-                warmup_steps: 6,
-                bench_steps: 10,
+                ..TrainCase::base("Joint 64x64  B=8  AMP  bptt=1 perc=0.2", 64, 8, true, 6, 10)
             },
             TrainCase {
-                label: "Joint 64x64  B=4x2 AMP grad_accum=2",
-                size: 64,
-                batch_size: 4,
                 grad_accum: 2,
-                bptt_steps: 1,
-                memory_channels: 0,
-                amp: true,
-                self_forcing_prob: 0.0,
-                self_forcing_steps: 1,
-                objective: OmniObjectiveConfig::default(),
-                adaptive_task_balance: false,
-                warmup_steps: 6,
-                bench_steps: 10,
+                ..TrainCase::base("Joint 64x64  B=4x2 AMP grad_accum=2", 64, 4, true, 6, 10)
             },
+            TrainCase::base("Joint 128x128 B=4 AMP  bptt=1", 128, 4, true, 5, 8),
             TrainCase {
-                label: "Joint 128x128 B=4 AMP  bptt=1",
-                size: 128,
-                batch_size: 4,
-                grad_accum: 1,
-                bptt_steps: 1,
-                memory_channels: 0,
-                amp: true,
-                self_forcing_prob: 0.0,
-                self_forcing_steps: 1,
-                objective: OmniObjectiveConfig::default(),
-                adaptive_task_balance: false,
-                warmup_steps: 5,
-                bench_steps: 8,
-            },
-            TrainCase {
-                label: "Joint 128x128 B=4 AMP  sota_v2()",
-                size: 128,
-                batch_size: 4,
-                grad_accum: 1,
-                bptt_steps: 1,
-                memory_channels: 0,
-                amp: true,
-                self_forcing_prob: 0.0,
-                self_forcing_steps: 1,
                 objective: OmniObjectiveConfig::sota_v2(),
                 adaptive_task_balance: true,
-                warmup_steps: 5,
-                bench_steps: 8,
+                ..TrainCase::base("Joint 128x128 B=4 AMP  sota_v2()", 128, 4, true, 5, 8)
             },
         ]);
     }
-
     for case in &cases {
-        let ds = if case.size == 64 { ds64.clone() } else { ds128.clone() };
-        run_train_case(case, ds, dev);
+        run_train_case(case, if case.size == 64 { ds64.clone() } else { ds128.clone() }, dev);
     }
 
     println!("\n=== 2. In-Loop Joint Validation (64x64 Nano, 4 val eps, horizon=8, 4-step Euler) ===");

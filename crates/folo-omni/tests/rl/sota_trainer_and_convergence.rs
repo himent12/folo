@@ -5,10 +5,7 @@
 use folo_api::OmniPlanObjective;
 use folo_core::rng::Rng;
 use folo_core::{Device, Tensor, no_grad};
-use folo_data::world::{
-    Action, ActionSpace, DoneFlag, EnvConfig, WorldDataset, WorldSynthConfig, create_env, open_world,
-    write_world_synth,
-};
+use folo_data::world::{Action, ActionSpace, DoneFlag, EnvConfig, WorldDataset, create_env};
 use folo_nn::Module;
 use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
 use folo_test_support::TestDir;
@@ -22,8 +19,9 @@ use folo_omni::{
 };
 
 use super::{
-    gpu, make_arena_world_ds, perturb_zero_inits, sample_1_det, synthetic_ctx, tiny_arena_model_cfg,
-    wire_reward_favors_action_2,
+    disc_space, gpu, make_arena_world_ds, make_drive_ds, neural_obj, new_ac, perturb_zero_inits,
+    sample_1_det, set_critic_bias_ends, small_sota_ac_cfg, synthetic_ctx, tiny_arena_model_cfg,
+    tiny_disc_cfg, wire_reward_favors_action_2, with_named_params,
 };
 
 #[test]
@@ -41,11 +39,7 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
         let mut rng = Rng::seed(902);
         let model = FoloOmniModel::new(mcfg.clone(), &mut rng).unwrap();
         perturb_zero_inits(&model, &mut rng);
-        let ac_cfg = OmniActorCriticConfig::sota_for_model(&mcfg)
-            .with_hidden_dim(32)
-            .with_num_layers(2)
-            .with_num_critics(2)
-            .with_twohot(SymlogTwoHot::new(31, 10.0).unwrap());
+        let ac_cfg = small_sota_ac_cfg(&mcfg, 32, 2, 2, 31);
         let train_cfg = OmniRlTrainConfig::sota()
             .with_iterations(4)
             .with_batch_size(4)
@@ -113,21 +107,7 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
 
     // 2. SOTA continuous trainer (GeoSpatial + SimNorm + PPO + FuturePyramid).
     let cdir = TestDir::new("omni-rl-sota-cont");
-    write_world_synth(
-        &WorldSynthConfig {
-            environment: "drive".into(),
-            episodes: 2,
-            val_fraction: 0.0,
-            resolution: [32, 32],
-            max_steps: 6,
-            seed: 951,
-            include_boxes: false,
-            ..Default::default()
-        },
-        cdir.path(),
-    )
-    .unwrap();
-    let loaded = open_world(cdir.path()).unwrap();
+    let loaded = make_drive_ds(&cdir, 951);
     let cmcfg = OmniModelConfig::new(
         OmniScale::TinyTest,
         [32, 32],
@@ -137,11 +117,7 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
     );
     let cm = FoloOmniModel::new(cmcfg.clone(), &mut Rng::seed(952)).unwrap();
     perturb_zero_inits(&cm, &mut Rng::seed(953));
-    let cac = OmniActorCriticConfig::sota_for_model(&cmcfg)
-        .with_hidden_dim(32)
-        .with_num_layers(2)
-        .with_num_critics(2)
-        .with_twohot(SymlogTwoHot::new(21, 10.0).unwrap());
+    let cac = small_sota_ac_cfg(&cmcfg, 32, 2, 2, 21);
     assert!(
         !cac.use_q_critic && cac.feature_mode == OmniRlFeatureMode::GeoSpatial && cac.simnorm_groups == 8
     );
@@ -167,23 +143,13 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
     );
 
     // 3. Epistemic curiosity + PER focus high-surprise states.
-    let mcfg3 = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        2,
-        1,
-        WorldActionConfig::Discrete { num_actions: 3 },
-    )
-    .with_class_names(vec!["a".into(), "b".into()]);
+    let mcfg3 = tiny_disc_cfg([32, 32], 2, 1, 3).with_class_names(vec!["a".into(), "b".into()]);
     let m3 = FoloOmniModel::new(mcfg3.clone(), &mut Rng::seed(1101)).unwrap();
-    {
-        let _ng = no_grad();
-        for (n, p) in m3.named_parameters() {
-            if n.contains("reward_done_head.reward_out.") {
-                p.copy_from(&Tensor::zeros(p.dims())).unwrap();
-            }
+    with_named_params(&m3, |n, p| {
+        if n.contains("reward_done_head.reward_out.") {
+            p.copy_from(&Tensor::zeros(p.dims())).unwrap();
         }
-    }
+    });
     let ep_a = OmniRlEpisode {
         num_frames: 4,
         frame_shape: [3, 32, 32],
@@ -195,34 +161,9 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
     };
     let ep_b =
         OmniRlEpisode { frames: vec![0.8; 4 * 3 * 32 * 32], actions_discrete: vec![2, 1, 0], ..ep_a.clone() };
-    let sp3 = ActionSpace::Discrete { names: vec!["a0".into(), "a1".into(), "a2".into()] };
-    let ac3 = OmniActorCritic::new(
-        OmniActorCriticConfig::for_model_geospatial(&mcfg3)
-            .with_hidden_dim(24)
-            .with_num_layers(1)
-            .with_num_critics(2)
-            .with_simnorm_groups(4)
-            .with_q_critic(true)
-            .with_twohot(SymlogTwoHot::new(21, 10.0).unwrap()),
-        &mut Rng::seed(1102),
-    )
-    .unwrap();
-    {
-        let _ng = no_grad();
-        for nt in ac3.active_critics_module().named_tensors() {
-            if nt.name == "0.out.bias" || nt.name == "1.out.bias" {
-                let mut b = vec![0.0f32; nt.tensor.numel()];
-                for ch in b.chunks_mut(21) {
-                    if nt.name.starts_with('0') {
-                        *ch.last_mut().unwrap() = 4.0;
-                    } else {
-                        ch[0] = 4.0;
-                    }
-                }
-                nt.tensor.copy_from(&Tensor::from_vec(b, nt.tensor.dims()).unwrap()).unwrap();
-            }
-        }
-    }
+    let sp3 = disc_space(3);
+    let ac3 = new_ac(small_sota_ac_cfg(&mcfg3, 24, 1, 2, 21).with_simnorm_groups(4), 1102);
+    set_critic_bias_ends(ac3.active_critics_module(), 21, 4.0, true);
     let bcfg = OmniRlTrainConfig::default()
         .with_iterations(2)
         .with_batch_size(4)
@@ -256,14 +197,7 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
     );
 
     // 4. MPC expert distillation steers GeoSpatial Q-actor decisively to Action 2 (> 75%).
-    let mcfg4 = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        2,
-        1,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_class_names(vec!["a".into(), "b".into()]);
+    let mcfg4 = tiny_disc_cfg([32, 32], 2, 1, 4).with_class_names(vec!["a".into(), "b".into()]);
     let m4 = FoloOmniModel::new(mcfg4.clone(), &mut Rng::seed(1201)).unwrap();
     wire_reward_favors_action_2(&m4);
     let ep4 = OmniRlEpisode {
@@ -275,20 +209,9 @@ fn sota_trainer_discrete_continuous_curiosity_per_and_mpc_distillation() {
         rewards: None,
         dones: vec![DoneFlag::Running; 3],
     };
-    let sp4 = ActionSpace::Discrete { names: vec!["a0".into(), "a1".into(), "a2".into(), "a3".into()] };
-    let ac4 = OmniActorCritic::new(
-        OmniActorCriticConfig::sota_for_model(&mcfg4)
-            .with_hidden_dim(32)
-            .with_num_layers(1)
-            .with_num_critics(2)
-            .with_twohot(SymlogTwoHot::new(21, 10.0).unwrap()),
-        &mut Rng::seed(1202),
-    )
-    .unwrap();
-    let pcfg4 = OmniPlannerConfig::new(
-        PlannerConfig::exhaustive(1).with_seed(5),
-        vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
-    );
+    let sp4 = disc_space(4);
+    let ac4 = new_ac(small_sota_ac_cfg(&mcfg4, 32, 1, 2, 21), 1202);
+    let pcfg4 = OmniPlannerConfig::new(PlannerConfig::exhaustive(1).with_seed(5), neural_obj());
     let mut tr4 = OmniRlTrainer::from_episodes(
         m4,
         ac4,

@@ -10,7 +10,7 @@ use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Linear, Module};
 use super::neck::OmniNeckFeatures;
 use super::ops::{ConvGnSilu, match_dtype, safe_groups, spatial_max_safe};
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 
 /// Perception summary extracted ONCE per environment step outside the ODE substep loop.
 ///
@@ -154,42 +154,38 @@ impl ObjectPriorInjector {
         let (b, cn3, h3, w3) = ctx.n3.dims4()?;
         let (bs3, cs3, hs3, ws3) = ctx.s3.dims4()?;
         let (bd3, cd3, hd3, wd3) = ctx.delta_n3.dims4()?;
-        if cn3 != self.neck_c3
-            || cs3 != self.num_classes
-            || cd3 != self.neck_c3
-            || (bs3, hs3, ws3) != (b, h3, w3)
-            || (bd3, hd3, wd3) != (b, h3, w3)
-        {
-            return Err(OmniError::Invalid(format!(
-                "ObjectPriorInjector: spatial context mismatch (n3={:?}, s3={:?}, delta_n3={:?}; expected nc={}, neck_c3={})",
-                ctx.n3.dims(),
-                ctx.s3.dims(),
-                ctx.delta_n3.dims(),
-                self.num_classes,
-                self.neck_c3
-            )));
-        }
+        ensure_omni!(
+            cn3 == self.neck_c3
+                && cs3 == self.num_classes
+                && cd3 == self.neck_c3
+                && (bs3, hs3, ws3) == (b, h3, w3)
+                && (bd3, hd3, wd3) == (b, h3, w3),
+            "ObjectPriorInjector: spatial context mismatch (n3={:?}, s3={:?}, delta_n3={:?}; expected nc={}, neck_c3={})",
+            ctx.n3.dims(),
+            ctx.s3.dims(),
+            ctx.delta_n3.dims(),
+            self.num_classes,
+            self.neck_c3
+        );
         let (_, cn4, _, _) = ctx.n4.dims4()?;
         let (_, cs4, _, _) = ctx.s4.dims4()?;
         let (_, cn5, _, _) = ctx.n5.dims4()?;
         let (_, cs5, _, _) = ctx.s5.dims4()?;
         let (bsv, dsv) = ctx.scene_vec.dims2()?;
-        if cn4 != self.neck_c4
-            || cs4 != self.num_classes
-            || cn5 != self.neck_c5
-            || cs5 != self.num_classes
-            || bsv != b
-            || dsv != self.scene_dim
-        {
-            return Err(OmniError::Invalid(format!(
-                "ObjectPriorInjector: global context mismatch (n4={:?}, s4={:?}, n5={:?}, s5={:?}, scene_vec={:?})",
-                ctx.n4.dims(),
-                ctx.s4.dims(),
-                ctx.n5.dims(),
-                ctx.s5.dims(),
-                ctx.scene_vec.dims()
-            )));
-        }
+        ensure_omni!(
+            cn4 == self.neck_c4
+                && cs4 == self.num_classes
+                && cn5 == self.neck_c5
+                && cs5 == self.num_classes
+                && bsv == b
+                && dsv == self.scene_dim,
+            "ObjectPriorInjector: global context mismatch (n4={:?}, s4={:?}, n5={:?}, s5={:?}, scene_vec={:?})",
+            ctx.n4.dims(),
+            ctx.s4.dims(),
+            ctx.n5.dims(),
+            ctx.s5.dims(),
+            ctx.scene_vec.dims()
+        );
 
         // Align inputs to the active compute dtype: stay in `F16` under AMP autocast or `F16`
         // inference so `spatial_norm`, `spatial_proj`, `cond_fc1`, and `cond_fc2` avoid mid-graph
@@ -306,12 +302,7 @@ impl FuturePyramidAdapter {
                 d3.dims()
             ))
         })?;
-        if c != self.c_mid {
-            return Err(OmniError::Invalid(format!(
-                "FuturePyramidAdapter: d3 channels {c} != expected {}",
-                self.c_mid
-            )));
-        }
+        ensure_omni!(c == self.c_mid, "FuturePyramidAdapter: d3 channels {c} != expected {}", self.c_mid);
         let (scale, shift) = self.film.project(cond)?;
         let h = self.norm.forward_film_act(d3, Some(&scale), Some(&shift), NormAct::Silu)?;
         let f3 = self.proj3.forward(&h)?;
@@ -334,22 +325,15 @@ impl Module for FuturePyramidAdapter {
 #[cfg(test)]
 mod tests {
     use folo_core::rng::Rng;
-    use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
+    use folo_core::{DType, Tensor, no_grad, with_autocast};
     use folo_nn::Module;
-    use folo_world::WorldActionConfig;
 
     use super::{ObjectPriorInjector, OmniPerceptionContext};
-    use crate::config::{OmniModelConfig, OmniScale};
+    use crate::test_util::{gpu, tiny_disc_cfg, to_cpu_f32};
 
     #[test]
     fn object_prior_injector_amp_and_f16_dtype_alignment() {
-        let cfg = OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            3,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        );
+        let cfg = tiny_disc_cfg(3);
         let inj_cpu = ObjectPriorInjector::new(&cfg, &mut Rng::seed(1401)).unwrap();
         let mut rng = Rng::seed(1402);
         {
@@ -374,12 +358,7 @@ mod tests {
         let (sp_ac, cd_ac) = with_autocast(true, || inj_cpu.forward(&ctx_cpu).unwrap());
         assert_eq!((sp_ac.dtype(), cd_ac.dtype()), (DType::F32, DType::F32));
 
-        let Ok(ctx) = folo_gpu::GpuContext::shared() else { return };
-        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-            return;
-        }
-        let Ok(dev) = folo_gpu::init() else { return };
-
+        let Some(dev) = gpu() else { return };
         let mut inj_g = ObjectPriorInjector::new(&cfg, &mut Rng::seed(1401)).unwrap();
         {
             let _ng = no_grad();
@@ -388,56 +367,42 @@ mod tests {
             }
         }
         inj_g.to_device(dev).unwrap();
-        let mv = |t: &Tensor, dt: DType, req: bool| {
-            let x = t.detach().to_device(dev).unwrap().to_dtype(dt).unwrap();
-            if req { x.requires_grad_() } else { x }
+        let ctx_to = |dt: DType, req: bool| {
+            ctx_cpu
+                .try_map(|t| {
+                    let x = t.detach().to_device(dev)?.to_dtype(dt)?;
+                    Ok(if req { x.requires_grad_() } else { x })
+                })
+                .unwrap()
         };
-        let ctx_to = |dt: DType, req: bool| OmniPerceptionContext {
-            n3: mv(&ctx_cpu.n3, dt, req),
-            n4: mv(&ctx_cpu.n4, dt, req),
-            n5: mv(&ctx_cpu.n5, dt, req),
-            s3: mv(&ctx_cpu.s3, dt, req),
-            s4: mv(&ctx_cpu.s4, dt, req),
-            s5: mv(&ctx_cpu.s5, dt, req),
-            delta_n3: mv(&ctx_cpu.delta_n3, dt, req),
-            scene_vec: mv(&ctx_cpu.scene_vec, dt, req),
-        };
-        let close = |got: &Tensor, want: &Tensor, tol: f32, tag: &str| {
-            let g =
-                got.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
-            let w =
-                want.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
-            assert_eq!(g.len(), w.len(), "{tag} len");
-            for (i, (&a, &b)) in g.iter().zip(&w).enumerate() {
-                assert!(a.is_finite() && (a - b).abs() <= tol * (1.0 + b.abs()), "{tag}[{i}]: {a} vs {b}");
-            }
+        let sq_loss = |sp: &Tensor, cd: &Tensor, scale: f32| {
+            let l = sp
+                .to_dtype(DType::F32)
+                .unwrap()
+                .square()
+                .unwrap()
+                .mean_all()
+                .unwrap()
+                .add(&cd.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap())
+                .unwrap();
+            (if scale != 1.0 { l.mul_scalar(scale).unwrap() } else { l }).backward().unwrap()
         };
 
-        // F32 forward & backward parity against CPU (runs on all GPUs, even without shader_f16).
+        let check_close = |got: &Tensor, want: &Tensor, tol: f32, label: &str| {
+            let (g, w) = (to_cpu_f32(got), to_cpu_f32(want));
+            assert_eq!(g.len(), w.len(), "{label} len");
+            for (i, (&a, &b)) in g.iter().zip(&w).enumerate() {
+                assert!(a.is_finite() && (a - b).abs() <= tol * (1.0 + b.abs()), "{label}[{i}]: {a} vs {b}");
+            }
+        };
         let (sp_c, cd_c) = inj_cpu.forward(&ctx_cpu).unwrap();
-        let g_c = sp_c
-            .square()
-            .unwrap()
-            .mean_all()
-            .unwrap()
-            .add(&cd_c.square().unwrap().mean_all().unwrap())
-            .unwrap()
-            .backward()
-            .unwrap();
+        let g_c = sq_loss(&sp_c, &cd_c, 1.0);
         let (sp_g32, cd_g32) = inj_g.forward(&ctx_to(DType::F32, true)).unwrap();
-        close(&sp_g32, &sp_c, 1e-4, "gpu f32 sp");
-        close(&cd_g32, &cd_c, 1e-4, "gpu f32 cd");
-        let g_g32 = sp_g32
-            .square()
-            .unwrap()
-            .mean_all()
-            .unwrap()
-            .add(&cd_g32.square().unwrap().mean_all().unwrap())
-            .unwrap()
-            .backward()
-            .unwrap();
+        check_close(&sp_g32, &sp_c, 1e-4, "gpu f32 sp");
+        check_close(&cd_g32, &cd_c, 1e-4, "gpu f32 cd");
+        let g_g32 = sq_loss(&sp_g32, &cd_g32, 1.0);
         for ((name, pc), (_, pg)) in inj_cpu.named_parameters().into_iter().zip(inj_g.named_parameters()) {
-            close(g_g32.get(&pg).unwrap(), g_c.get(&pc).unwrap(), 1e-3, &format!("gpu f32 grad {name}"));
+            check_close(g_g32.get(&pg).unwrap(), g_c.get(&pc).unwrap(), 1e-3, &format!("grad {name}"));
         }
 
         if !folo_core::backend::computes_f16(dev) {
@@ -445,26 +410,14 @@ mod tests {
         }
         let (sp_amp, cd_amp) = with_autocast(true, || inj_g.forward(&ctx_to(DType::F16, true)).unwrap());
         assert_eq!((sp_amp.dtype(), cd_amp.dtype()), (DType::F16, DType::F16));
-        close(&sp_amp, &sp_c, 3e-2, "gpu amp sp");
-        close(&cd_amp, &cd_c, 3e-2, "gpu amp cd");
-        let g_amp = sp_amp
-            .to_dtype(DType::F32)
-            .unwrap()
-            .square()
-            .unwrap()
-            .mean_all()
-            .unwrap()
-            .add(&cd_amp.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap())
-            .unwrap()
-            .mul_scalar(65_536.0)
-            .unwrap()
-            .backward()
-            .unwrap();
+        check_close(&sp_amp, &sp_c, 3e-2, "gpu amp sp");
+        check_close(&cd_amp, &cd_c, 3e-2, "gpu amp cd");
+        let g_amp = sq_loss(&sp_amp, &cd_amp, 65_536.0);
         let mut any_nonzero = false;
         for (_, p) in inj_g.named_parameters() {
             let g = g_amp.get(&p).unwrap();
             assert_eq!(g.dtype(), DType::F32);
-            let vals = g.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
+            let vals = to_cpu_f32(g);
             assert!(vals.iter().all(|v| v.is_finite()));
             any_nonzero |= vals.iter().any(|v| v.abs() > 0.0);
         }
@@ -480,7 +433,7 @@ mod tests {
             inj_g.forward(&ctx_to(DType::F32, false)).unwrap()
         };
         assert_eq!((sp_f16.dtype(), cd_f16.dtype()), (DType::F16, DType::F16));
-        close(&sp_f16, &sp_c, 3e-2, "gpu f16 sp");
-        close(&cd_f16, &cd_c, 3e-2, "gpu f16 cd");
+        check_close(&sp_f16, &sp_c, 3e-2, "gpu f16 sp");
+        check_close(&cd_f16, &cd_c, 3e-2, "gpu f16 cd");
     }
 }

@@ -4,28 +4,28 @@
 use std::sync::Arc;
 
 use folo_api::OmniTrainMode;
-use folo_core::rng::Rng;
 use folo_data::world::{
-    FrameBox, FrameNormalize, SequenceLoader, SequenceLoaderConfig, StartPadding, WindowSampling,
-    WorldBoxSidecar, WorldDataset, WorldSynthConfig, open_world, write_world_synth,
+    FrameNormalize, SequenceLoader, SequenceLoaderConfig, StartPadding, WindowSampling, WorldBoxSidecar,
+    WorldDataset, WorldSynthConfig, open_world, write_world_synth,
 };
 use folo_data::{
     AugmentConfig, BBox, DataLoader, Dataset, Image, InMemoryDataset, LoaderConfig, Sample, Split,
 };
-use folo_omni::{FoloOmniModel, OmniBestMetric, OmniModelConfig, OmniScale, OmniTrainConfig, OmniTrainer};
+use folo_omni::{OmniBestMetric, OmniModelConfig, OmniScale, OmniTrainConfig, OmniTrainer};
 use folo_test_support::TestDir;
 use folo_world::{WorldActionConfig, WorldOptimizerChoice};
 
 use crate::{
-    RenamedVisionDs, WrapWorldDs, joint_cfg, make_arena_world_ds, make_tiny_vision_ds, snapshot_param_bits,
-    tiny_arena_model_cfg, vision_cfg,
+    RenamedVisionDs, joint_cfg, make_arena_world_ds, make_tiny_vision_ds, mk_box, new_model, new_vision_tr,
+    new_world_tr, resume_vis_cfg, snapshot_param_bits, tiny_arena_model_cfg, tiny_disc_cfg, vision_cfg,
+    wrap_world,
 };
 
 #[test]
 fn freeze_encoder_differential_lr_co_training_and_rectangular_vision() {
     // 1. Differential LR groups for AdamW & MuSgd + freeze_encoder_epochs across epochs, resume & standalone steps.
     let mcfg = tiny_arena_model_cfg(2, 0).with_predictive_fusion(true).with_reward_done(false);
-    let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(3401)).unwrap();
+    let model = new_model(mcfg.clone(), 3401);
     for choice in [WorldOptimizerChoice::AdamW, WorldOptimizerChoice::MuSgd] {
         let opt = OmniTrainConfig {
             optimizer: choice,
@@ -101,7 +101,7 @@ fn freeze_encoder_differential_lr_co_training_and_rectangular_vision() {
     );
 
     // Standalone step_world_batch & step_vision_batch also honor freeze_encoder_epochs.
-    let m_sw = FoloOmniModel::new(mcfg, &mut Rng::seed(6402)).unwrap();
+    let m_sw = new_model(mcfg, 6402);
     let sw_init = snapshot_param_bits(&m_sw);
     let mut sw_tr = OmniTrainer::new_world(m_sw, train_ds.clone(), None, fcfg, None).unwrap();
     let w_batch = SequenceLoader::new(
@@ -132,7 +132,7 @@ fn freeze_encoder_differential_lr_co_training_and_rectangular_vision() {
     }
     let vdir = TestDir::new("omni-step-freeze-vis");
     let (vds, _, vmcfg) = make_tiny_vision_ds(&vdir, 4, 32, 6404);
-    let m_sv = FoloOmniModel::new(vmcfg, &mut Rng::seed(6405)).unwrap();
+    let m_sv = new_model(vmcfg, 6405);
     let sv_init = snapshot_param_bits(&m_sv);
     let mut sv_tr = OmniTrainer::new_vision(
         m_sv,
@@ -160,78 +160,45 @@ fn freeze_encoder_differential_lr_co_training_and_rectangular_vision() {
 
     // 2. Co-training: class mismatch rejection (including empty model.class_names), convergence,
     //    resume reattach requirement + bit-exact resume + standalone cadence.
-    let ct_wdir = TestDir::new("omni-cotrain-w");
-    let ct_vdir = TestDir::new("omni-cotrain-v");
-    let ct_run = TestDir::new("omni-cotrain-run");
+    let (ct_wdir, ct_vdir, ct_run) =
+        (TestDir::new("omni-cotrain-w"), TestDir::new("omni-cotrain-v"), TestDir::new("omni-cotrain-run"));
     let unboxed_w = make_arena_world_ds(&ct_wdir, 2, 4, false, 6101);
     let (ct_vis, _, ct_vmcfg) = make_tiny_vision_ds(&ct_vdir, 6, 32, 6102);
 
     // Pixel Joint rejects swapped aux classes even when model.class_names is empty.
-    let ep0_id = unboxed_w.episode_id(0).to_string();
     let sidecar = WorldBoxSidecar {
         classes: vec!["a".into(), "b".into()],
         episodes: std::collections::BTreeMap::from([(
-            ep0_id,
-            vec![vec![FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.2, h: 0.2 }]; unboxed_w.episode_len(0)],
+            unboxed_w.episode_id(0).to_string(),
+            vec![vec![mk_box(0, 0.5, 0.5, 0.2, 0.2)]; unboxed_w.episode_len(0)],
         )]),
     };
     let one_ep_dir = TestDir::new("omni-1ep");
-    let one_ep_w = make_arena_world_ds(&one_ep_dir, 1, 4, false, 6201);
-    let boxed_w: Arc<dyn WorldDataset> = Arc::new(WrapWorldDs {
-        inner: one_ep_w,
-        episode_ids: None,
-        sidecar: Some(sidecar),
-        action_space_override: None,
-    });
-    let empty_mcfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        2,
-        2,
-        WorldActionConfig::Discrete { num_actions: 9 },
-    )
-    .with_reward_done(false);
+    let boxed_w = wrap_world(make_arena_world_ds(&one_ep_dir, 1, 4, false, 6201), Some(sidecar), None, None);
+    let empty_mcfg = tiny_disc_cfg([32, 32], 2, 2, 9).with_reward_done(false);
     let swapped_v: Arc<dyn Dataset> =
         Arc::new(RenamedVisionDs { inner: ct_vis.clone(), classes: vec!["b".into(), "a".into()] });
     let match_v: Arc<dyn Dataset> =
         Arc::new(RenamedVisionDs { inner: ct_vis.clone(), classes: vec!["a".into(), "b".into()] });
     let ct_jcfg = OmniTrainConfig { aux_vision_every: 1, ..joint_cfg(1, 2, 6204) };
     assert!(
-        OmniTrainer::new_world(
-            FoloOmniModel::new(empty_mcfg.clone(), &mut Rng::seed(1)).unwrap(),
-            boxed_w.clone(),
-            None,
-            ct_jcfg.clone(),
-            None
-        )
-        .unwrap()
-        .with_aux_vision_dataset(swapped_v, None)
-        .is_err()
+        new_world_tr(empty_mcfg.clone(), 1, boxed_w.clone(), None, ct_jcfg.clone(), None)
+            .unwrap()
+            .with_aux_vision_dataset(swapped_v, None)
+            .is_err()
     );
     assert!(
-        OmniTrainer::new_world(
-            FoloOmniModel::new(empty_mcfg, &mut Rng::seed(1)).unwrap(),
-            boxed_w,
-            None,
-            ct_jcfg,
-            None
-        )
-        .unwrap()
-        .with_aux_vision_dataset(match_v, None)
-        .is_ok()
+        new_world_tr(empty_mcfg, 1, boxed_w, None, ct_jcfg, None)
+            .unwrap()
+            .with_aux_vision_dataset(match_v, None)
+            .is_ok()
     );
 
     // WorldSelfSupervised + aux vision: convergence & bit-exact resume across mid-cadence boundary.
-    let ct_mcfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        ct_vmcfg.num_classes,
-        2,
-        WorldActionConfig::Discrete { num_actions: 9 },
-    )
-    .with_class_names(ct_vmcfg.class_names)
-    .with_reward_done(false);
-    let init_m = FoloOmniModel::new(ct_mcfg.clone(), &mut Rng::seed(6103)).unwrap();
+    let ct_mcfg = tiny_disc_cfg([32, 32], ct_vmcfg.num_classes, 2, 9)
+        .with_class_names(ct_vmcfg.class_names)
+        .with_reward_done(false);
+    let init_m = new_model(ct_mcfg.clone(), 6103);
     let ct_cfg = OmniTrainConfig {
         mode: OmniTrainMode::WorldSelfSupervised,
         epochs: 3,
@@ -331,24 +298,11 @@ fn freeze_encoder_differential_lr_co_training_and_rectangular_vision() {
 
     // Standalone step_world_batch honors aux_vision_every=2 cadence.
     let cad_cfg = OmniTrainConfig { aux_vision_every: 2, ..ct_cfg };
-    let mut t_aux = OmniTrainer::new_world(
-        FoloOmniModel::new(ct_mcfg.clone(), &mut Rng::seed(7206)).unwrap(),
-        unboxed_w.clone(),
-        None,
-        cad_cfg.clone(),
-        None,
-    )
-    .unwrap()
-    .with_aux_vision_dataset(ct_vis, None)
-    .unwrap();
-    let mut t_pl = OmniTrainer::new_world(
-        FoloOmniModel::new(ct_mcfg, &mut Rng::seed(7206)).unwrap(),
-        unboxed_w,
-        None,
-        cad_cfg,
-        None,
-    )
-    .unwrap();
+    let mut t_aux = new_world_tr(ct_mcfg.clone(), 7206, unboxed_w.clone(), None, cad_cfg.clone(), None)
+        .unwrap()
+        .with_aux_vision_dataset(ct_vis, None)
+        .unwrap();
+    let mut t_pl = new_world_tr(ct_mcfg, 7206, unboxed_w, None, cad_cfg, None).unwrap();
     t_aux.step_world_batch(&wb_u).unwrap();
     t_pl.step_world_batch(&wb_u).unwrap();
     assert_eq!(snapshot_param_bits(t_aux.model()), snapshot_param_bits(t_pl.model()));
@@ -376,14 +330,7 @@ fn freeze_encoder_differential_lr_co_training_and_rectangular_vision() {
     };
     let rdir = TestDir::new("omni-rect-vision");
     let (r_tr, r_va) = (mk_rect_ds(Split::Train), mk_rect_ds(Split::Val));
-    let rmcfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [128, 64],
-        2,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_class_names(vec!["enemy".into(), "loot".into()]);
+    let rmcfg = tiny_disc_cfg([128, 64], 2, 2, 4).with_class_names(vec!["enemy".into(), "loot".into()]);
     let rtcfg = OmniTrainConfig {
         mode: OmniTrainMode::VisionOnly,
         epochs: 2,
@@ -407,36 +354,17 @@ fn freeze_encoder_differential_lr_co_training_and_rectangular_vision() {
         seed: 4242,
         ..OmniTrainConfig::default()
     };
-    let ref_s = OmniTrainer::new_vision(
-        FoloOmniModel::new(rmcfg.clone(), &mut Rng::seed(11)).unwrap(),
-        r_tr.clone(),
-        Some(r_va.clone()),
-        rtcfg.clone(),
-        None,
-    )
-    .unwrap()
-    .run(None, None)
-    .unwrap();
-    let mut sp_r = OmniTrainer::new_vision(
-        FoloOmniModel::new(rmcfg, &mut Rng::seed(11)).unwrap(),
-        r_tr.clone(),
-        Some(r_va.clone()),
-        rtcfg.clone(),
-        Some(rdir.path().to_path_buf()),
-    )
-    .unwrap();
+    let ref_s = new_vision_tr(rmcfg.clone(), 11, r_tr.clone(), Some(r_va.clone()), rtcfg.clone(), None)
+        .unwrap()
+        .run(None, None)
+        .unwrap();
+    let mut sp_r =
+        new_vision_tr(rmcfg, 11, r_tr.clone(), Some(r_va.clone()), rtcfg.clone(), Some(&rdir)).unwrap();
     sp_r.train_epoch(0, None).unwrap().unwrap();
-    let ep2 = OmniTrainer::resume_vision_with_config(
-        rdir.path().join("weights/last.folo"),
-        rtcfg,
-        r_tr,
-        Some(r_va),
-        Some(rdir.path().to_path_buf()),
-    )
-    .unwrap()
-    .train_epoch(1, None)
-    .unwrap()
-    .unwrap();
+    let ep2 = resume_vis_cfg(rdir.path().join("weights/last.folo"), rtcfg, r_tr, Some(r_va), Some(&rdir))
+        .train_epoch(1, None)
+        .unwrap()
+        .unwrap();
     assert_eq!(ep2.train_loss.det.to_bits(), ref_s.epoch_reports[1].train_loss.det.to_bits());
     assert_eq!(ep2.val_det_loss.unwrap().to_bits(), ref_s.epoch_reports[1].val_det_loss.unwrap().to_bits());
 
@@ -475,8 +403,9 @@ fn freeze_encoder_differential_lr_co_training_and_rectangular_vision() {
         WorldActionConfig::from_action_space(aux_w.action_space()).unwrap(),
     )
     .with_class_names(a_cls);
-    let rep = OmniTrainer::new_world(
-        FoloOmniModel::new(amcfg, &mut Rng::seed(19)).unwrap(),
+    let rep = new_world_tr(
+        amcfg,
+        19,
         aux_w,
         None,
         OmniTrainConfig { aux_vision_every: 1, aux_vision_weight: 0.5, ..joint_cfg(1, 2, 902) },

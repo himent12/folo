@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use common::{
     assert_close, assert_grads_close, assert_named_tensors_close, gpu, make_arena_world_ds,
-    make_tiny_arena_model, private_gpu, to_cpu_f32,
+    make_tiny_arena_model, private_gpu, tiny_disc_cfg, to_cpu_f32,
 };
 use folo_api::OmniTrainMode;
 use folo_core::rng::Rng;
@@ -20,12 +20,17 @@ use folo_data::synthetic::{SyntheticConfig, write_yolo};
 use folo_data::world::{FrameNormalize, SequenceLoader, SequenceLoaderConfig, StartPadding, WindowSampling};
 use folo_data::{DataLoader, ImageFormat, LoaderConfig, Split, open};
 use folo_nn::Module;
-use folo_omni::{
-    FoloOmniModel, OmniModelConfig, OmniObjective, OmniObjectiveConfig, OmniScale, OmniTrainConfig,
-    OmniTrainer,
-};
+use folo_omni::{FoloOmniModel, OmniObjective, OmniObjectiveConfig, OmniTrainConfig, OmniTrainer};
 use folo_test_support::TestDir;
-use folo_world::WorldActionConfig;
+
+fn wsum_grad(y: &Tensor, w: Option<&Tensor>, leaf: &Tensor) -> Tensor {
+    let f = y.to_dtype(DType::F32).unwrap();
+    let s = match w {
+        Some(wt) => f.mul(&wt.to_dtype(DType::F32).unwrap()).unwrap().sum_all().unwrap(),
+        None => f.sum_all().unwrap(),
+    };
+    s.backward().unwrap().get(leaf).unwrap().clone()
+}
 
 #[test]
 fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty() {
@@ -48,8 +53,7 @@ fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty(
         let (x_ref, w_ref) =
             (q_cpu(&x_cpu), w_cpu.to_dtype(DType::F16).unwrap().to_dtype(DType::F32).unwrap());
         let y_cpu = x_ref.index_select(*dim, &Tensor::from_slice(idx_i64, [idx_i64.len()]).unwrap()).unwrap();
-        let g_cpu =
-            y_cpu.mul(&w_ref).unwrap().sum_all().unwrap().backward().unwrap().get(&x_ref).unwrap().clone();
+        let g_cpu = wsum_grad(&y_cpu, Some(&w_ref), &x_ref);
         for use_i64 in [false, true] {
             let x_g = to_gpu_f16(&x_cpu);
             let w_g = w_cpu.to_dtype(DType::F16).unwrap().to_device(dev).unwrap();
@@ -63,18 +67,7 @@ fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty(
             let y_g = x_g.index_select(*dim, &idx_g).unwrap();
             assert_eq!(y_g.dtype(), DType::F16);
             assert_close(&y_g, &y_cpu, 1e-3, 1e-3, &format!("f16 idx fwd d={dim}"));
-            let g_g = y_g
-                .to_dtype(DType::F32)
-                .unwrap()
-                .mul(&w_g.to_dtype(DType::F32).unwrap())
-                .unwrap()
-                .sum_all()
-                .unwrap()
-                .backward()
-                .unwrap()
-                .get(&x_g)
-                .unwrap()
-                .clone();
+            let g_g = wsum_grad(&y_g, Some(&w_g), &x_g);
             assert_eq!(g_g.dtype(), DType::F16);
             assert_close(&g_g, &g_cpu, 5e-3, 5e-3, &format!("f16 idx bwd d={dim} i64={use_i64}"));
         }
@@ -85,20 +78,7 @@ fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty(
     let idx_fd = Tensor::from_slice(&[3u32, 1, 3, 0, 1], [5]).unwrap().to_device(dev).unwrap();
     let w_fd = Tensor::randn([5, 3], 0.0, 0.5, &mut rng).to_device(dev).unwrap();
     let x_leaf = to_gpu_f16(&x_fd);
-    let g_fd = x_leaf
-        .index_select(0, &idx_fd)
-        .unwrap()
-        .to_dtype(DType::F32)
-        .unwrap()
-        .mul(&w_fd)
-        .unwrap()
-        .sum_all()
-        .unwrap()
-        .backward()
-        .unwrap()
-        .get(&x_leaf)
-        .unwrap()
-        .clone();
+    let g_fd = wsum_grad(&x_leaf.index_select(0, &idx_fd).unwrap(), Some(&w_fd), &x_leaf);
     let analytic: f32 = to_cpu_f32(&g_fd).iter().zip(to_cpu_f32(&dir)).map(|(a, b)| a * b).sum();
     let eps = 1e-2f32;
     let eval_f = |sign: f32| -> f32 {
@@ -133,39 +113,18 @@ fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty(
         .unwrap()
         .narrow(0, 1, 4)
         .unwrap();
-    let x_st = Tensor::randn([3, 5], 0.0, 0.5, &mut rng);
-    let w_t = Tensor::randn([5, 4], 0.0, 0.5, &mut rng);
+    let (x_st, w_t) = (Tensor::randn([3, 5], 0.0, 0.5, &mut rng), Tensor::randn([5, 4], 0.0, 0.5, &mut rng));
     let (x_st_g, x_st_r) = (to_gpu_f16(&x_st), q_cpu(&x_st));
-    let g_st_g = x_st_g
-        .index_select(0, &off_idx)
-        .unwrap()
-        .t()
-        .unwrap()
-        .to_dtype(DType::F32)
-        .unwrap()
-        .mul(&w_t.to_device(dev).unwrap())
-        .unwrap()
-        .sum_all()
-        .unwrap()
-        .backward()
-        .unwrap()
-        .get(&x_st_g)
-        .unwrap()
-        .clone();
-    let g_st_r = x_st_r
-        .index_select(0, &Tensor::from_slice(&[2u32, 0, 2, 1], [4]).unwrap())
-        .unwrap()
-        .t()
-        .unwrap()
-        .mul(&w_t)
-        .unwrap()
-        .sum_all()
-        .unwrap()
-        .backward()
-        .unwrap()
-        .get(&x_st_r)
-        .unwrap()
-        .clone();
+    let g_st_g = wsum_grad(
+        &x_st_g.index_select(0, &off_idx).unwrap().t().unwrap(),
+        Some(&w_t.to_device(dev).unwrap()),
+        &x_st_g,
+    );
+    let g_st_r = wsum_grad(
+        &x_st_r.index_select(0, &Tensor::from_slice(&[2u32, 0, 2, 1], [4]).unwrap()).unwrap().t().unwrap(),
+        Some(&w_t),
+        &x_st_r,
+    );
     assert_eq!(g_st_g.dtype(), DType::F16);
     assert_close(&g_st_g, &g_st_r, 5e-3, 5e-3, "f16 strided index_select bwd");
 
@@ -175,32 +134,12 @@ fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty(
         Tensor::randn([3, 3], 0.0, 0.5, &mut rng),
     );
     let (gx_r, gx_g) = (q_cpu(&gx_cpu), to_gpu_f16(&gx_cpu));
-    let gg_r = gx_r
-        .gather(1, &g_idx)
-        .unwrap()
-        .mul(&gw_cpu)
-        .unwrap()
-        .sum_all()
-        .unwrap()
-        .backward()
-        .unwrap()
-        .get(&gx_r)
-        .unwrap()
-        .clone();
-    let gg_g = gx_g
-        .gather(1, &g_idx.to_device(dev).unwrap())
-        .unwrap()
-        .to_dtype(DType::F32)
-        .unwrap()
-        .mul(&gw_cpu.to_device(dev).unwrap())
-        .unwrap()
-        .sum_all()
-        .unwrap()
-        .backward()
-        .unwrap()
-        .get(&gx_g)
-        .unwrap()
-        .clone();
+    let gg_r = wsum_grad(&gx_r.gather(1, &g_idx).unwrap(), Some(&gw_cpu), &gx_r);
+    let gg_g = wsum_grad(
+        &gx_g.gather(1, &g_idx.to_device(dev).unwrap()).unwrap(),
+        Some(&gw_cpu.to_device(dev).unwrap()),
+        &gx_g,
+    );
     assert_eq!(gg_g.dtype(), DType::F16);
     assert_close(&gg_g, &gg_r, 5e-3, 5e-3, "f16 gather bwd");
 
@@ -210,16 +149,7 @@ fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty(
         let x_e = to_gpu_f16(&Tensor::ones(shape));
         let y_e = x_e.index_select(0, &empty_idx).unwrap();
         assert_eq!((y_e.dims(), y_e.dtype()), ([0, shape[1]].as_slice(), DType::F16));
-        let g_e = y_e
-            .to_dtype(DType::F32)
-            .unwrap()
-            .sum_all()
-            .unwrap()
-            .backward()
-            .unwrap()
-            .get(&x_e)
-            .unwrap()
-            .clone();
+        let g_e = wsum_grad(&y_e, None, &x_e);
         assert_eq!((g_e.dims(), g_e.dtype()), (shape.as_slice(), DType::F16));
         assert!(to_cpu_f32(&g_e).iter().all(|&v| v == 0.0));
     }
@@ -348,14 +278,8 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
     );
     let mk_vis = || {
         let m = FoloOmniModel::new(
-            OmniModelConfig::new(
-                OmniScale::TinyTest,
-                [32, 32],
-                loaded_vis.classes.len(),
-                2,
-                WorldActionConfig::Discrete { num_actions: 4 },
-            )
-            .with_class_names(loaded_vis.classes.clone()),
+            tiny_disc_cfg([32, 32], loaded_vis.classes.len(), 2, 4)
+                .with_class_names(loaded_vis.classes.clone()),
             &mut Rng::seed(4412),
         )
         .unwrap();

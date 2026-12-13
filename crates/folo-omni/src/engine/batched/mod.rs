@@ -18,7 +18,7 @@ use folo_gpu::ForwardPlans;
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::{BatchedNoiseMode, SampleConfig};
 
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::{FoloOmniModel, FuturePyramid};
 
 use super::helpers::{
@@ -59,12 +59,11 @@ pub struct BatchedOmniRolloutEngine<M: OmniModel> {
 impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
     /// Create a [`BatchedOmniRolloutEngine`] in eval mode with [`BatchedNoiseMode::Shared`] (CRN).
     pub fn new(model: M, sample_cfg: SampleConfig, batch_size: usize, seed: u64) -> Result<Self> {
-        if batch_size == 0 || batch_size > u32::MAX as usize {
-            return Err(OmniError::Invalid(format!(
-                "BatchedOmniRolloutEngine::new: batch_size {batch_size} must be in 1..={}",
-                u32::MAX
-            )));
-        }
+        ensure_omni!(
+            (1..=u32::MAX as usize).contains(&batch_size),
+            "BatchedOmniRolloutEngine::new: batch_size {batch_size} must be in 1..={}",
+            u32::MAX
+        );
         sample_cfg.validate()?;
         model.eval();
         let device = model.device();
@@ -282,14 +281,13 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         context_actions: &[Action],
         seed: Option<u64>,
     ) -> Result<()> {
-        if context_actions.len() > frames.len().saturating_sub(1) {
-            return Err(OmniError::Invalid(format!(
-                "BatchedOmniRolloutEngine::reset_broadcast: got {} context_actions for {} frames (at most {} transitions)",
-                context_actions.len(),
-                frames.len(),
-                frames.len().saturating_sub(1)
-            )));
-        }
+        ensure_omni!(
+            context_actions.len() <= frames.len().saturating_sub(1),
+            "BatchedOmniRolloutEngine::reset_broadcast: got {} context_actions for {} frames (at most {} transitions)",
+            context_actions.len(),
+            frames.len(),
+            frames.len().saturating_sub(1)
+        );
         let cfg = self.model.config();
         let single_ctx = encode_context_frames(&self.model, frames, self.device, self.dtype)?;
         let single_ah =
@@ -428,21 +426,19 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
     /// (`branch_indices.len() == self.batch_size()`, every index in `0..self.batch_size()`).
     pub fn select_branches(&mut self, branch_indices: &[usize]) -> Result<()> {
         let b = self.state.batch_size;
-        if branch_indices.len() != b {
-            return Err(OmniError::Invalid(format!(
-                "BatchedOmniRolloutEngine::select_branches: expected {b} indices, got {}",
-                branch_indices.len()
-            )));
-        }
+        ensure_omni!(
+            branch_indices.len() == b,
+            "BatchedOmniRolloutEngine::select_branches: expected {b} indices, got {}",
+            branch_indices.len()
+        );
         let ids: Vec<u32> = branch_indices
             .iter()
             .enumerate()
             .map(|(slot, &idx)| {
-                if idx >= b {
-                    return Err(OmniError::Invalid(format!(
-                        "BatchedOmniRolloutEngine::select_branches: branch_indices[{slot}] = {idx} out of range 0..{b}"
-                    )));
-                }
+                ensure_omni!(
+                    idx < b,
+                    "BatchedOmniRolloutEngine::select_branches: branch_indices[{slot}] = {idx} out of range 0..{b}"
+                );
                 Ok(idx as u32)
             })
             .collect::<Result<_>>()?;

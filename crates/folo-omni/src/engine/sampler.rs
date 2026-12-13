@@ -5,7 +5,7 @@
 use folo_core::{DType, Device, Tensor, is_grad_enabled};
 use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
 
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::dynamics::PreparedOdeCond;
 use crate::model::{FuturePyramid, OmniPerceptionContext, OmniVelocityOutput, PreparedObjectPrior};
 
@@ -98,17 +98,15 @@ fn validate_sampler_inputs<M: OmniModel + ?Sized>(
     let codec = model.codec();
     let c_z = codec.latent_channels();
     let world_cfg = model.config();
-    if c_z != world_cfg.latent_channels {
-        return Err(OmniError::Invalid(format!(
-            "sample_next_frame_omni: codec latent_channels ({c_z}) != model.config().latent_channels ({})",
-            world_cfg.latent_channels
-        )));
-    }
-    if world_cfg.latent_space && codec.is_pixel_identity() {
-        return Err(OmniError::Invalid(
-            "sample_next_frame_omni: latent-space model cannot run with PixelIdentityCodec; pair it with WorldVae via LatentOmniModel".into(),
-        ));
-    }
+    ensure_omni!(
+        c_z == world_cfg.latent_channels,
+        "sample_next_frame_omni: codec latent_channels ({c_z}) != model.config().latent_channels ({})",
+        world_cfg.latent_channels
+    );
+    ensure_omni!(
+        !(world_cfg.latent_space && codec.is_pixel_identity()),
+        "sample_next_frame_omni: latent-space model cannot run with PixelIdentityCodec; pair it with WorldVae via LatentOmniModel"
+    );
     let expected_ctx_c = c_z * world_cfg.context_len;
     let (b, cz, hz, wz) = z0.dims4().map_err(|_| {
         OmniError::Invalid(format!(
@@ -116,22 +114,17 @@ fn validate_sampler_inputs<M: OmniModel + ?Sized>(
             z0.dims()
         ))
     })?;
-    if cz != c_z {
-        return Err(OmniError::Invalid(format!(
-            "sample_next_frame_omni: z0 must have {c_z} latent channels, got {cz}"
-        )));
-    }
+    ensure_omni!(cz == c_z, "sample_next_frame_omni: z0 must have {c_z} latent channels, got {cz}");
     let (bc, cc, hc, wc) = context.dims4().map_err(|_| {
         OmniError::Invalid(format!(
             "sample_next_frame_omni: context must be [B, {expected_ctx_c}, H, W], got {:?}",
             context.dims()
         ))
     })?;
-    if (bc, cc, hc, wc) != (b, expected_ctx_c, hz, wz) {
-        return Err(OmniError::Invalid(format!(
-            "sample_next_frame_omni: z0 [{b}, {c_z}, {hz}, {wz}] incompatible with context [{bc}, {cc}, {hc}, {wc}] (expected {expected_ctx_c} context channels)"
-        )));
-    }
+    ensure_omni!(
+        (bc, cc, hc, wc) == (b, expected_ctx_c, hz, wz),
+        "sample_next_frame_omni: z0 [{b}, {c_z}, {hz}, {wz}] incompatible with context [{bc}, {cc}, {hc}, {wc}] (expected {expected_ctx_c} context channels)"
+    );
     Ok(b)
 }
 
@@ -652,11 +645,10 @@ fn make_cfg_action_pair(
     match *cfg {
         WorldActionConfig::Discrete { num_actions } => {
             let act_dt = action.dtype();
-            if !matches!(act_dt, DType::U32 | DType::I64) {
-                return Err(OmniError::Invalid(format!(
-                    "sample_next_frame_omni: discrete action must have dtype U32 or I64, got {act_dt}"
-                )));
-            }
+            ensure_omni!(
+                matches!(act_dt, DType::U32 | DType::I64),
+                "sample_next_frame_omni: discrete action must have dtype U32 or I64, got {act_dt}"
+            );
             let null_act = match action.dims() {
                 [b] if *b == batch => Tensor::full_with([batch], num_actions as f64, act_dt, device)?,
                 [b, l] if *b == batch => Tensor::full_with([batch, *l], num_actions as f64, act_dt, device)?,
@@ -767,10 +759,7 @@ mod tests {
         )
         .unwrap();
         let mut devs = vec![Device::Cpu];
-        if let Ok(ctx) = folo_gpu::GpuContext::shared()
-            && (ctx.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
-            && let Ok(gdev) = folo_gpu::init()
-        {
+        if let Some(gdev) = crate::test_util::gpu() {
             devs.push(gdev);
         }
         for dev in devs {

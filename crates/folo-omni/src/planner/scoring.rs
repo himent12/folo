@@ -11,7 +11,7 @@ use crate::engine::helpers::{check_wasm_gpu_readback, done_and_alive_probs_f64, 
 use crate::engine::{
     BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, BatchedPriorMode, OmniModel,
 };
-use crate::error::{OmniError, Result, check_nonneg_f32, check_prob_f32};
+use crate::error::{OmniError, Result, check_nonneg_f32, check_prob_f32, ensure_omni};
 use crate::model::fast_infer::host_tensor_to_f32_vec;
 use crate::model::ops::match_dtype;
 use crate::rl::{OmniActorCritic, OmniActorCriticConfig};
@@ -63,9 +63,7 @@ pub(crate) fn should_emit_future<M: OmniModel>(
 #[inline]
 pub(crate) fn checked_f64_to_f32(val: f64, label: &str) -> Result<f32> {
     let f = val as f32;
-    if !f.is_finite() {
-        return Err(OmniError::Invalid(format!("{label} ({val}) is non-finite in f32")));
-    }
+    ensure_omni!(f.is_finite(), "{label} ({val}) is non-finite in f32");
     Ok(f)
 }
 
@@ -78,21 +76,19 @@ pub(crate) fn validate_value_head<M: OmniModel>(
     let mcfg = engine.model().config();
     let need_c = value_head.config().in_channels;
     let max_c = mcfg.latent_channels.saturating_mul(mcfg.context_len);
-    if mcfg.latent_channels == 0 || !need_c.is_multiple_of(mcfg.latent_channels) || need_c > max_c {
-        return Err(OmniError::Invalid(format!(
-            "OmniPlanner: value_head expects {need_c} input channels, incompatible with model latent_channels={} and context_len={} (max {max_c})",
-            mcfg.latent_channels, mcfg.context_len
-        )));
-    }
-    if value_head.device() != engine.device() {
-        return Err(OmniError::Invalid(format!(
-            "OmniPlanner: value_head device {:?} != model device {:?}",
-            value_head.device(),
-            engine.device()
-        )));
-    }
-    check_nonneg_f32("OmniPlanner", "value_weight", config.value_weight)?;
-    Ok(())
+    ensure_omni!(
+        mcfg.latent_channels > 0 && need_c.is_multiple_of(mcfg.latent_channels) && need_c <= max_c,
+        "OmniPlanner: value_head expects {need_c} input channels, incompatible with model latent_channels={} and context_len={} (max {max_c})",
+        mcfg.latent_channels,
+        mcfg.context_len
+    );
+    ensure_omni!(
+        value_head.device() == engine.device(),
+        "OmniPlanner: value_head device {:?} != model device {:?}",
+        value_head.device(),
+        engine.device()
+    );
+    check_nonneg_f32("OmniPlanner", "value_weight", config.value_weight)
 }
 
 /// Validate an [`OmniActorCritic`] against the active model and planner config before rolling out.
@@ -105,31 +101,27 @@ pub(crate) fn validate_actor_critic<M: OmniModel>(
     let mcfg = engine.omni_model().config();
     let expected_feat =
         OmniActorCriticConfig::feature_dim_for_model_mode(mcfg, actor_critic.config().feature_mode);
-    if actor_critic.config().feature_dim != expected_feat {
-        return Err(OmniError::Invalid(format!(
-            "OmniPlanner: actor_critic feature_dim ({}) != model feature_dim ({expected_feat}) for feature_mode {:?}",
-            actor_critic.config().feature_dim,
-            actor_critic.config().feature_mode
-        )));
-    }
-    if actor_critic.config().action != mcfg.action {
-        return Err(OmniError::Invalid(format!(
-            "OmniPlanner: actor_critic action ({:?}) != model action ({:?})",
-            actor_critic.config().action,
-            mcfg.action
-        )));
-    }
-    if actor_critic.device() != engine.device() {
-        return Err(OmniError::Invalid(format!(
-            "OmniPlanner: actor_critic device {:?} != model device {:?}",
-            actor_critic.device(),
-            engine.device()
-        )));
-    }
+    ensure_omni!(
+        actor_critic.config().feature_dim == expected_feat,
+        "OmniPlanner: actor_critic feature_dim ({}) != model feature_dim ({expected_feat}) for feature_mode {:?}",
+        actor_critic.config().feature_dim,
+        actor_critic.config().feature_mode
+    );
+    ensure_omni!(
+        actor_critic.config().action == mcfg.action,
+        "OmniPlanner: actor_critic action ({:?}) != model action ({:?})",
+        actor_critic.config().action,
+        mcfg.action
+    );
+    ensure_omni!(
+        actor_critic.device() == engine.device(),
+        "OmniPlanner: actor_critic device {:?} != model device {:?}",
+        actor_critic.device(),
+        engine.device()
+    );
     check_nonneg_f32("OmniPlanner", "value_weight", config.value_weight)?;
     check_prob_f32("OmniPlanner", "policy_prior_fraction", config.policy_prior_fraction)?;
-    check_nonneg_f32("OmniPlanner", "policy_prior_weight", config.policy_prior_weight)?;
-    Ok(())
+    check_nonneg_f32("OmniPlanner", "policy_prior_weight", config.policy_prior_weight)
 }
 
 /// Discounted, optionally survival-weighted `f64` trajectory accumulator with optional terminal
@@ -477,17 +469,9 @@ pub(crate) fn download_many_to_host(tensors: &[&Tensor]) -> Result<Vec<Tensor>> 
 pub(crate) fn decode_symexp_rewards(vals: &[f32], active_branches: usize) -> Result<Vec<f32>> {
     let mut out = Vec::with_capacity(active_branches);
     for (branch, &raw) in vals.iter().enumerate() {
-        if !raw.is_finite() {
-            return Err(OmniError::Invalid(format!(
-                "BatchedOmniStep: branch {branch} non-finite symlog reward ({raw})"
-            )));
-        }
+        ensure_omni!(raw.is_finite(), "BatchedOmniStep: branch {branch} non-finite symlog reward ({raw})");
         let decoded = symexp_f32(raw);
-        if !decoded.is_finite() {
-            return Err(OmniError::Invalid(format!(
-                "BatchedOmniStep: branch {branch} symexp({raw}) overflowed"
-            )));
-        }
+        ensure_omni!(decoded.is_finite(), "BatchedOmniStep: branch {branch} symexp({raw}) overflowed");
         out.push(decoded);
     }
     Ok(out)

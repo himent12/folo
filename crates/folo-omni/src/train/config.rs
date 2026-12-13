@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::OmniModelConfig;
 use crate::error::{
-    OmniError, Result, check_ge1, check_nonneg_f32, check_nonneg_f64, check_pos_f32, check_pos_f64,
-    check_prob_f32, check_range_usize, check_unit_open_lo_f64,
+    Result, bail_omni, check_ge1, check_nonneg_f32, check_nonneg_f64, check_pos_f32, check_pos_f64,
+    check_prob_f32, check_range_usize, check_unit_open_lo_f64, ensure_omni,
 };
 use crate::model::FoloOmniModel;
 use crate::objective::{OmniLossValues, OmniObjectiveConfig};
@@ -54,11 +54,10 @@ impl OmniBestMetric {
         if let Self::JointComposite { psnr_weight, map50_weight } = *self {
             check_nonneg_f32("OmniBestMetric::JointComposite", "psnr_weight", psnr_weight)?;
             check_nonneg_f32("OmniBestMetric::JointComposite", "map50_weight", map50_weight)?;
-            if psnr_weight + map50_weight <= 0.0 {
-                return Err(OmniError::Invalid(
-                    "OmniBestMetric::JointComposite: psnr_weight + map50_weight must be > 0.0".into(),
-                ));
-            }
+            ensure_omni!(
+                psnr_weight + map50_weight > 0.0,
+                "OmniBestMetric::JointComposite: psnr_weight + map50_weight must be > 0.0"
+            );
         }
         Ok(())
     }
@@ -224,9 +223,7 @@ impl OmniTrainConfig {
         self.objective.validate()?;
         self.sample.validate()?;
         self.best_metric.validate()?;
-        if matches!(self.mode, OmniTrainMode::Unknown) {
-            return Err(OmniError::Invalid(format!("{C}: unsupported OmniTrainMode::Unknown")));
-        }
+        ensure_omni!(!matches!(self.mode, OmniTrainMode::Unknown), "{C}: unsupported OmniTrainMode::Unknown");
         for (name, v) in [
             ("epochs", self.epochs as usize),
             ("batch_size", self.batch_size),
@@ -256,22 +253,20 @@ impl OmniTrainConfig {
         }
         if self.use_ema {
             self.ema_power.validate()?;
-        } else if self.mode != OmniTrainMode::VisionOnly
-            && !model_cfg.latent_space
-            && self.objective.perceptual_loss_weight > 0.0
-        {
-            return Err(OmniError::Invalid(format!(
+        } else {
+            ensure_omni!(
+                self.mode == OmniTrainMode::VisionOnly
+                    || model_cfg.latent_space
+                    || self.objective.perceptual_loss_weight <= 0.0,
                 "{C}: perceptual_loss_weight > 0 requires use_ema = true so perceptual gradients flow through the frozen EMA teacher encoder rather than differentiating model.encoder as the perceptual judge"
-            )));
+            );
         }
-        if self.val_every > 0
-            && self.mode != OmniTrainMode::VisionOnly
-            && (self.val_episodes == 0 || self.val_horizon == 0)
-        {
-            return Err(OmniError::Invalid(format!(
-                "{C}: val_episodes and val_horizon must be >= 1 when val_every > 0"
-            )));
-        }
+        ensure_omni!(
+            self.val_every == 0
+                || self.mode == OmniTrainMode::VisionOnly
+                || (self.val_episodes > 0 && self.val_horizon > 0),
+            "{C}: val_episodes and val_horizon must be >= 1 when val_every > 0"
+        );
         check_range_usize(C, "terminal_oversample", self.terminal_oversample, 1, 64)?;
         check_range_usize(C, "rare_class_oversample", self.rare_class_oversample, 1, 16)?;
         check_prob_f32(C, "self_forcing_prob", self.self_forcing_prob)?;
@@ -461,51 +456,35 @@ pub(super) fn is_augment_active(aug: &SequenceAugmentConfig) -> bool {
 
 fn validate_augment_for_action(aug: &SequenceAugmentConfig, action: &WorldActionConfig) -> Result<()> {
     for (name, g) in [("hsv[0]", aug.hsv[0]), ("hsv[1]", aug.hsv[1]), ("hsv[2]", aug.hsv[2])] {
-        if !g.is_finite() || g < 0.0 {
-            return Err(OmniError::Invalid(format!("augment {name} must be finite and >= 0, got {g}")));
-        }
+        check_nonneg_f32("augment", name, g)?;
     }
-    if !aug.flip_lr.is_finite() || !(0.0..=1.0).contains(&aug.flip_lr) {
-        return Err(OmniError::Invalid(format!(
-            "augment flip_lr must be finite and in [0.0, 1.0], got {}",
-            aug.flip_lr
-        )));
-    }
-    if aug.flip_lr > 0.0 && aug.flip_action_map.is_none() {
-        return Err(OmniError::Invalid("augment flip_lr > 0 requires an explicit flip_action_map".into()));
-    }
+    check_prob_f32("augment", "flip_lr", aug.flip_lr)?;
+    ensure_omni!(
+        aug.flip_lr == 0.0 || aug.flip_action_map.is_some(),
+        "augment flip_lr > 0 requires an explicit flip_action_map"
+    );
     if let Some(map) = &aug.flip_action_map {
         match (action, map) {
             (WorldActionConfig::Discrete { num_actions }, FlipActionMap::Discrete { perm }) => {
-                if perm.len() != *num_actions {
-                    return Err(OmniError::Invalid(format!(
-                        "flip_action_map perm length {} != {} discrete actions",
-                        perm.len(),
-                        num_actions
-                    )));
-                }
+                ensure_omni!(
+                    perm.len() == *num_actions,
+                    "flip_action_map perm length {} != {} discrete actions",
+                    perm.len(),
+                    num_actions
+                );
                 for (i, &target) in perm.iter().enumerate() {
-                    if (target as usize) >= *num_actions {
-                        return Err(OmniError::Invalid(format!(
-                            "flip_action_map perm[{i}] = {target} out of range (num_actions={num_actions})"
-                        )));
-                    }
+                    ensure_omni!(
+                        (target as usize) < *num_actions,
+                        "flip_action_map perm[{i}] = {target} out of range (num_actions={num_actions})"
+                    );
                 }
             }
             (WorldActionConfig::Continuous { dim }, FlipActionMap::ContinuousNegate { dims }) => {
                 for &d in dims {
-                    if d >= *dim {
-                        return Err(OmniError::Invalid(format!(
-                            "flip_action_map dim {d} out of range (dim={dim})"
-                        )));
-                    }
+                    ensure_omni!(d < *dim, "flip_action_map dim {d} out of range (dim={dim})");
                 }
             }
-            _ => {
-                return Err(OmniError::Invalid(
-                    "flip_action_map kind does not match model action config".into(),
-                ));
-            }
+            _ => bail_omni!("flip_action_map kind does not match model action config"),
         }
     }
     Ok(())
@@ -516,106 +495,93 @@ pub(super) fn validate_dataset_action_compat(
     ds_space: &ActionSpace,
 ) -> Result<()> {
     let ds_act = WorldActionConfig::from_action_space(ds_space)?;
-    if model_act != &ds_act {
-        return Err(OmniError::Invalid(format!(
-            "model action config {model_act:?} does not match dataset action space {ds_act:?}"
-        )));
-    }
+    ensure_omni!(
+        model_act == &ds_act,
+        "model action config {model_act:?} does not match dataset action space {ds_act:?}"
+    );
     Ok(())
 }
 
 pub(super) fn validate_resume_config_compat(saved: &OmniTrainConfig, cur: &OmniTrainConfig) -> Result<()> {
-    if saved.mode != cur.mode {
-        return Err(OmniError::Invalid(format!(
-            "cannot resume: mode {:?} does not match saved checkpoint mode {:?}",
-            cur.mode, saved.mode
-        )));
-    }
-    if saved.seed != cur.seed {
-        return Err(OmniError::Invalid(format!(
-            "cannot resume: seed {} does not match saved checkpoint seed {}",
-            cur.seed, saved.seed
-        )));
-    }
-    if saved.batch_size != cur.batch_size
-        || saved.grad_accum_steps != cur.grad_accum_steps
-        || saved.bptt_steps != cur.bptt_steps
-    {
-        return Err(OmniError::Invalid(format!(
-            "cannot resume: batch_size/grad_accum_steps/bptt_steps ({}/{}/{}) does not match saved ({}/{}/{})",
-            cur.batch_size,
-            cur.grad_accum_steps,
-            cur.bptt_steps,
-            saved.batch_size,
-            saved.grad_accum_steps,
-            saved.bptt_steps
-        )));
-    }
-    if saved.amp != cur.amp {
-        return Err(OmniError::Invalid(format!(
-            "cannot resume: amp={} does not match saved amp={}",
-            cur.amp, saved.amp
-        )));
-    }
-    if saved.optimizer != cur.optimizer
-        || saved.lr0 != cur.lr0
-        || saved.head_lr_scale != cur.head_lr_scale
-        || saved.encoder_lr_scale != cur.encoder_lr_scale
-        || saved.dynamics_lr_scale != cur.dynamics_lr_scale
-        || saved.freeze_encoder_epochs != cur.freeze_encoder_epochs
-        || saved.lr_min_ratio != cur.lr_min_ratio
-        || saved.weight_decay != cur.weight_decay
-        || saved.warmup_epochs.to_bits() != cur.warmup_epochs.to_bits()
-        || saved.wsd_decay_fraction != cur.wsd_decay_fraction
-        || saved.wsd_tail != cur.wsd_tail
-        || saved.grad_clip.to_bits() != cur.grad_clip.to_bits()
-    {
-        return Err(OmniError::Invalid(
-            "cannot resume: optimizer, LR schedule, differential LR scales, freeze_encoder_epochs, or grad_clip does not match saved checkpoint".into(),
-        ));
-    }
-    if saved.best_metric != cur.best_metric {
-        return Err(OmniError::Invalid("cannot resume: best_metric does not match saved checkpoint".into()));
-    }
-    if saved.aux_vision_every != cur.aux_vision_every
-        || saved.aux_vision_weight.to_bits() != cur.aux_vision_weight.to_bits()
-    {
-        return Err(OmniError::Invalid(
-            "cannot resume: aux_vision co-training config does not match saved checkpoint".into(),
-        ));
-    }
-    if saved.adaptive_task_balance != cur.adaptive_task_balance {
-        return Err(OmniError::Invalid(format!(
-            "cannot resume: adaptive_task_balance={} does not match saved adaptive_task_balance={}",
-            cur.adaptive_task_balance, saved.adaptive_task_balance
-        )));
-    }
-    if saved.use_ema != cur.use_ema || (saved.use_ema && saved.ema_power != cur.ema_power) {
-        return Err(OmniError::Invalid(
-            "cannot resume: EMA configuration does not match saved checkpoint".into(),
-        ));
-    }
-    if saved.objective != cur.objective {
-        return Err(OmniError::Invalid(
-            "cannot resume: OmniObjectiveConfig does not match saved checkpoint".into(),
-        ));
-    }
-    if saved.augment != cur.augment || saved.vision_augment != cur.vision_augment {
-        return Err(OmniError::Invalid(
-            "cannot resume: augmentation config does not match saved checkpoint".into(),
-        ));
-    }
-    if saved.terminal_oversample != cur.terminal_oversample
-        || saved.rare_class_oversample != cur.rare_class_oversample
-        || saved.self_forcing_prob.to_bits() != cur.self_forcing_prob.to_bits()
-        || saved.self_forcing_ramp_epochs != cur.self_forcing_ramp_epochs
-        || saved.self_forcing_steps != cur.self_forcing_steps
-        || saved.context_noise_std.to_bits() != cur.context_noise_std.to_bits()
-    {
-        return Err(OmniError::Invalid(
-            "cannot resume: terminal_oversample, rare_class_oversample, self_forcing, or context_noise_std does not match saved checkpoint"
-                .into(),
-        ));
-    }
+    ensure_omni!(
+        saved.mode == cur.mode,
+        "cannot resume: mode {:?} does not match saved checkpoint mode {:?}",
+        cur.mode,
+        saved.mode
+    );
+    ensure_omni!(
+        saved.seed == cur.seed,
+        "cannot resume: seed {} does not match saved checkpoint seed {}",
+        cur.seed,
+        saved.seed
+    );
+    ensure_omni!(
+        (saved.batch_size, saved.grad_accum_steps, saved.bptt_steps)
+            == (cur.batch_size, cur.grad_accum_steps, cur.bptt_steps),
+        "cannot resume: batch_size/grad_accum_steps/bptt_steps ({}/{}/{}) does not match saved ({}/{}/{})",
+        cur.batch_size,
+        cur.grad_accum_steps,
+        cur.bptt_steps,
+        saved.batch_size,
+        saved.grad_accum_steps,
+        saved.bptt_steps
+    );
+    ensure_omni!(
+        saved.amp == cur.amp,
+        "cannot resume: amp={} does not match saved amp={}",
+        cur.amp,
+        saved.amp
+    );
+    ensure_omni!(
+        saved.optimizer == cur.optimizer
+            && saved.lr0 == cur.lr0
+            && saved.head_lr_scale == cur.head_lr_scale
+            && saved.encoder_lr_scale == cur.encoder_lr_scale
+            && saved.dynamics_lr_scale == cur.dynamics_lr_scale
+            && saved.freeze_encoder_epochs == cur.freeze_encoder_epochs
+            && saved.lr_min_ratio == cur.lr_min_ratio
+            && saved.weight_decay == cur.weight_decay
+            && saved.warmup_epochs.to_bits() == cur.warmup_epochs.to_bits()
+            && saved.wsd_decay_fraction == cur.wsd_decay_fraction
+            && saved.wsd_tail == cur.wsd_tail
+            && saved.grad_clip.to_bits() == cur.grad_clip.to_bits(),
+        "cannot resume: optimizer, LR schedule, differential LR scales, freeze_encoder_epochs, or grad_clip does not match saved checkpoint"
+    );
+    ensure_omni!(
+        saved.best_metric == cur.best_metric,
+        "cannot resume: best_metric does not match saved checkpoint"
+    );
+    ensure_omni!(
+        saved.aux_vision_every == cur.aux_vision_every
+            && saved.aux_vision_weight.to_bits() == cur.aux_vision_weight.to_bits(),
+        "cannot resume: aux_vision co-training config does not match saved checkpoint"
+    );
+    ensure_omni!(
+        saved.adaptive_task_balance == cur.adaptive_task_balance,
+        "cannot resume: adaptive_task_balance={} does not match saved adaptive_task_balance={}",
+        cur.adaptive_task_balance,
+        saved.adaptive_task_balance
+    );
+    ensure_omni!(
+        saved.use_ema == cur.use_ema && (!saved.use_ema || saved.ema_power == cur.ema_power),
+        "cannot resume: EMA configuration does not match saved checkpoint"
+    );
+    ensure_omni!(
+        saved.objective == cur.objective,
+        "cannot resume: OmniObjectiveConfig does not match saved checkpoint"
+    );
+    ensure_omni!(
+        saved.augment == cur.augment && saved.vision_augment == cur.vision_augment,
+        "cannot resume: augmentation config does not match saved checkpoint"
+    );
+    ensure_omni!(
+        saved.terminal_oversample == cur.terminal_oversample
+            && saved.rare_class_oversample == cur.rare_class_oversample
+            && saved.self_forcing_prob.to_bits() == cur.self_forcing_prob.to_bits()
+            && saved.self_forcing_ramp_epochs == cur.self_forcing_ramp_epochs
+            && saved.self_forcing_steps == cur.self_forcing_steps
+            && saved.context_noise_std.to_bits() == cur.context_noise_std.to_bits(),
+        "cannot resume: terminal_oversample, rare_class_oversample, self_forcing, or context_noise_std does not match saved checkpoint"
+    );
     Ok(())
 }

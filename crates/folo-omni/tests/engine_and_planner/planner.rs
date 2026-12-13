@@ -14,11 +14,14 @@ use folo_world::{
 };
 
 use folo_omni::{
-    BatchedOmniRolloutEngine, FoloOmniModel, ObjectAwareBranchScorer, OmniModelConfig, OmniPlanner,
-    OmniPlannerConfig, OmniRolloutEngine, OmniScale,
+    BatchedOmniRolloutEngine, FoloOmniModel, ObjectAwareBranchScorer, OmniPlanner, OmniPlannerConfig,
+    OmniRolloutEngine,
 };
 
-use super::{clone_eval_on, gpu, gpu_plan_lock, make_test_image, make_tiny_model, perturb_zero_inits};
+use super::{
+    clone_eval_on, cont_space, disc_space, gpu, gpu_plan_lock, make_test_image, make_tiny_model, neural_obj,
+    perturb_zero_inits, sample_euler, tiny_disc_cfg, with_named_params,
+};
 
 fn det(class: u32, score: f32, cx: f32, cy: f32, half: f32) -> Detection {
     Detection { bbox: Xyxy { x1: cx - half, y1: cy - half, x2: cx + half, y2: cy + half }, score, class }
@@ -126,39 +129,29 @@ fn object_aware_branch_scorer_analytical_and_validation() {
 fn omni_planner_zero_shot_goal_switching_and_object_only_skip() {
     // 1. Switching Approach -> Avoid on the exact same model flips the optimal action.
     let mut rng = Rng::seed(701);
-    let cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        2,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_class_names(vec!["actor".into(), "target".into()])
-    .with_reward_done(true)
-    .with_object_prior(true);
+    let cfg = tiny_disc_cfg([32, 32], 2, 2, 4)
+        .with_class_names(vec!["actor".into(), "target".into()])
+        .with_reward_done(true)
+        .with_object_prior(true);
     let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
     perturb_zero_inits(&model, &mut rng);
-    {
-        let _g = no_grad();
-        for (name, p) in model.named_parameters() {
-            if name.contains("detect_head.cls.p3.out.bias") {
-                p.copy_from(&Tensor::from_slice(&[0.9f32, 0.9], [2]).unwrap()).unwrap();
-            } else if name.contains("cond_embed.") && name.ends_with(".weight") {
-                p.copy_from(&p.mul_scalar(4.0).unwrap()).unwrap();
-            } else if name.contains("future_adapter.film.proj.") {
-                p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.8, &mut rng)).unwrap();
-            }
+    with_named_params(&model, |name, p| {
+        if name.contains("detect_head.cls.p3.out.bias") {
+            p.copy_from(&Tensor::from_slice(&[0.9f32, 0.9], [2]).unwrap()).unwrap();
+        } else if name.contains("cond_embed.") && name.ends_with(".weight") {
+            p.copy_from(&p.mul_scalar(4.0).unwrap()).unwrap();
+        } else if name.contains("future_adapter.film.proj.") {
+            p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.8, &mut rng)).unwrap();
         }
-    }
+    });
     model.eval();
     let frames = [make_test_image(32, 32, 1), make_test_image(32, 32, 2)];
-    let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
-    let space4 = ActionSpace::Discrete { names: vec!["a0".into(), "a1".into(), "a2".into(), "a3".into()] };
+    let sample_cfg = sample_euler(1, true);
     let nms = NmsConfig { conf: 0.15, iou: 0.5, ..NmsConfig::default() };
     let mut planner = OmniPlanner::new(
         model,
         sample_cfg,
-        space4,
+        disc_space(4),
         OmniPlannerConfig::new(
             PlannerConfig::exhaustive(1).with_survival_weighting(false),
             vec![OmniPlanObjective::Approach {
@@ -184,16 +177,13 @@ fn omni_planner_zero_shot_goal_switching_and_object_only_skip() {
 
     // 2. Object-only objective skips extreme neural reward logit (`symexp(100) = inf`), while NeuralReward fails cleanly.
     let m2 = make_tiny_model(WorldActionConfig::Discrete { num_actions: 3 }, 2, 0, false, 840);
-    {
-        let _g = no_grad();
-        for (name, p) in m2.named_parameters() {
-            if name.ends_with("reward_done_head.reward_out.weight") {
-                p.copy_from(&Tensor::zeros_like(&p).unwrap()).unwrap();
-            } else if name.ends_with("reward_done_head.reward_out.bias") {
-                p.copy_from(&Tensor::from_slice(&[100.0f32], [1]).unwrap()).unwrap();
-            }
+    with_named_params(&m2, |name, p| {
+        if name.ends_with("reward_done_head.reward_out.weight") {
+            p.copy_from(&Tensor::zeros_like(p).unwrap()).unwrap();
+        } else if name.ends_with("reward_done_head.reward_out.bias") {
+            p.copy_from(&Tensor::from_slice(&[100.0f32], [1]).unwrap()).unwrap();
         }
-    }
+    });
     m2.eval();
     let space3 = ActionSpace::Discrete { names: vec!["left".into(), "stay".into(), "right".into()] };
     let mut pl2 = OmniPlanner::new(
@@ -213,7 +203,7 @@ fn omni_planner_zero_shot_goal_switching_and_object_only_skip() {
     .unwrap();
     let r = pl2.plan_from_context_frames(&frames).unwrap();
     assert!(r.expected_return.is_finite() && (0.0..=1.0).contains(&r.survival_prob));
-    pl2.set_objectives(vec![OmniPlanObjective::NeuralReward { weight: 1.0 }]).unwrap();
+    pl2.set_objectives(neural_obj()).unwrap();
     assert!(pl2.plan_from_context_frames(&frames).is_err());
 }
 
@@ -288,18 +278,13 @@ fn omni_planner_all_four_strategies_value_head_and_gpu_key_isolation() {
 
     // Continuous CEM & MPPI on pure NeuralReward fast path
     let cont_model = make_tiny_model(WorldActionConfig::Continuous { dim: 2 }, 2, 0, false, 805);
-    let cont_space = ActionSpace::Continuous {
-        dim: 2,
-        low: vec![-1.0, -1.0],
-        high: vec![1.0, 1.0],
-        names: vec!["vx".into(), "vy".into()],
-    };
+    let cont_space = cont_space(2, -1.0, 1.0);
     for pcfg in [PlannerConfig::cem(2, 6, 3, 2).with_seed(23), PlannerConfig::mppi(2, 6, 1.0).with_seed(23)] {
         let mut pl = OmniPlanner::new(
             cont_model.clone_weights().unwrap(),
             sample_cfg,
             cont_space.clone(),
-            OmniPlannerConfig::new(pcfg, vec![OmniPlanObjective::NeuralReward { weight: 1.0 }]),
+            OmniPlannerConfig::new(pcfg, neural_obj()),
         )
         .unwrap();
         assert!(
@@ -314,7 +299,7 @@ fn omni_planner_all_four_strategies_value_head_and_gpu_key_isolation() {
     let (gamma, vw) = (0.9f32, 0.75f32);
     let base_cfg = OmniPlannerConfig::new(
         PlannerConfig::exhaustive(1).with_discount(gamma).with_survival_weighting(true),
-        vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
+        neural_obj(),
     )
     .with_value_weight(vw);
     let mut single = OmniRolloutEngine::new(model.clone_weights().unwrap(), sample_cfg, 41).unwrap();

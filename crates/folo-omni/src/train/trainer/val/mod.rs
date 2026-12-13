@@ -16,10 +16,11 @@ use folo_vision::model::v2::{DEFAULT_IOU_FUSION_ALPHA, HeadOutputV2};
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::{RolloutEngine, SpatialCodec, WorldEvalConfig, WorldEvaluator, WorldVae};
 
+use super::super::batch::U8_TO_NEG_ONE_LUT as U8_TO_NEG_ONE_ONE;
 use super::super::latent::auto_latent_encode_batch;
 use super::step::vision_batch_to_neg_one_tensor;
 use super::{OmniTrainer, TrainDataSource};
-use crate::error::{OmniError, Result};
+use crate::error::{Result, bail_omni, ensure_omni};
 use crate::model::{FoloOmniModel, LatentOmniModel};
 use crate::objective::{OmniLossValues, frame_boxes_to_image_targets};
 use crate::train::config::OmniBestMetric;
@@ -28,18 +29,6 @@ use crate::train::config::OmniBestMetric;
 /// computing `Joint`-mode `val_det_loss` and `val_map50` so validation remains fast even on long
 /// video episodes.
 const VAL_DET_MAX_FRAMES_PER_EPISODE: usize = 8;
-
-/// Exact lookup table mapping `u8` RGB pixels `0..=255` to `[-1.0, 1.0]`.
-pub(super) const U8_TO_NEG_ONE_ONE: [f32; 256] = {
-    let mut t = [0.0f32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        t[i] = i as f32 * (2.0 / 255.0) - 1.0;
-        i += 1;
-    }
-    t[255] = 1.0;
-    t
-};
 
 /// Exact lookup table mapping `u8` RGB pixels `0..=255` to `[0.0, 1.0]` for [`WorldVae::encode`].
 const U8_TO_ZERO_ONE: [f32; 256] = {
@@ -231,14 +220,13 @@ pub(super) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
 
 pub(super) fn append_image_planar_lut(img: &Image, lut: &[f32; 256], out: &mut Vec<f32>) -> Result<()> {
     let plane = (img.width as usize) * (img.height as usize);
-    if img.data.len() != plane * 3 {
-        return Err(OmniError::Invalid(format!(
-            "validation image buffer length {} does not match {}x{}x3",
-            img.data.len(),
-            img.width,
-            img.height
-        )));
-    }
+    ensure_omni!(
+        img.data.len() == plane * 3,
+        "validation image buffer length {} does not match {}x{}x3",
+        img.data.len(),
+        img.width,
+        img.height
+    );
     let base = out.len();
     out.resize(base + 3 * plane, 0.0);
     let dst = &mut out[base..];
@@ -271,9 +259,7 @@ impl OmniTrainer {
             }
             TrainDataSource::LatentWorld { val_ds: Some(vds), val_boxes, .. } => {
                 let Some(ref vae) = self.vae else {
-                    return Err(OmniError::Invalid(
-                        "LatentWorld validation requires an owned frozen WorldVae".into(),
-                    ));
+                    bail_omni!("LatentWorld validation requires an owned frozen WorldVae");
                 };
                 let eval_model = self.ema_model().unwrap_or(&self.model).clone_weights()?;
                 eval_model.eval();
@@ -328,13 +314,12 @@ impl OmniTrainer {
                     if b_n == 0 {
                         continue;
                     }
-                    if batch.shape[2] != pixel_h as usize || batch.shape[3] != pixel_w as usize {
-                        return Err(OmniError::Invalid(format!(
-                            "vision validation batch spatial shape {:?} does not match model image_size {:?}",
-                            &batch.shape[2..],
-                            mcfg.image_size
-                        )));
-                    }
+                    ensure_omni!(
+                        batch.shape[2] == pixel_h as usize && batch.shape[3] == pixel_w as usize,
+                        "vision validation batch spatial shape {:?} does not match model image_size {:?}",
+                        &batch.shape[2..],
+                        mcfg.image_size
+                    );
                     let imgs = vision_batch_to_neg_one_tensor(&batch, self.cfg.device)?;
                     let img_targets = targets_from_normalized(&batch.targets, b_n, pixel_h, pixel_w)?;
                     let (loss, head) = self.objective.compute_vision_only_targets_with_head(
@@ -407,85 +392,53 @@ impl OmniTrainer {
         let target_h = mcfg.image_size[1] as u32;
         let num_classes = mcfg.num_classes;
 
-        let mut selected: Vec<(usize, usize, ImageTargets)> = Vec::new();
-        let mut episodes_used = 0usize;
-        let mut total_gt_boxes = 0usize;
-        let mut next_ep = 0usize;
-
-        for ep in 0..vds.len() {
-            if episodes_used >= self.cfg.val_episodes {
-                break;
-            }
-            next_ep = ep + 1;
-            let ep_id = vds.episode_id(ep);
-            let Some(ep_boxes) = sidecar.episodes.get(ep_id) else {
-                continue;
+        type ValFrames = Vec<(usize, usize, ImageTargets)>;
+        let scan_episodes =
+            |range: std::ops::Range<usize>, require_positive: bool| -> Result<(ValFrames, usize, usize)> {
+                let (mut out, mut eps_used, mut gt_total, mut next_ep) =
+                    (Vec::new(), 0usize, 0usize, range.start);
+                for ep in range {
+                    if eps_used >= self.cfg.val_episodes {
+                        break;
+                    }
+                    next_ep = ep + 1;
+                    let ep_id = vds.episode_id(ep);
+                    let Some(ep_boxes) = sidecar.episodes.get(ep_id) else {
+                        continue;
+                    };
+                    let ep_len = vds.episode_len(ep);
+                    ensure_omni!(
+                        ep_boxes.len() == ep_len,
+                        "validation world box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
+                        ep_boxes.len()
+                    );
+                    if ep_len == 0 {
+                        continue;
+                    }
+                    let sampled = sample_val_frames_with_boxes(
+                        ep_boxes,
+                        VAL_DET_MAX_FRAMES_PER_EPISODE,
+                        target_h,
+                        target_w,
+                        num_classes,
+                    )?;
+                    let ep_gt: usize = sampled.iter().map(|(_, t)| t.boxes.len()).sum();
+                    if !require_positive || ep_gt > 0 {
+                        gt_total += ep_gt;
+                        out.extend(sampled.into_iter().map(|(fi, tgt)| (ep, fi, tgt)));
+                        eps_used += 1;
+                    }
+                }
+                Ok((out, gt_total, next_ep))
             };
-            let ep_len = vds.episode_len(ep);
-            if ep_boxes.len() != ep_len {
-                return Err(OmniError::Invalid(format!(
-                    "validation world box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
-                    ep_boxes.len()
-                )));
-            }
-            if ep_len == 0 {
-                continue;
-            }
-            let sampled = sample_val_frames_with_boxes(
-                ep_boxes,
-                VAL_DET_MAX_FRAMES_PER_EPISODE,
-                target_h,
-                target_w,
-                num_classes,
-            )?;
-            for (fi, tgt) in sampled {
-                total_gt_boxes += tgt.boxes.len();
-                selected.push((ep, fi, tgt));
-            }
-            episodes_used += 1;
-        }
 
+        let (mut selected, mut total_gt_boxes, next_ep) = scan_episodes(0..vds.len(), false)?;
         // If the initial `val_episodes` were all-background, scan remaining episodes so a boxed
         // validation split still reports `val_det_loss` & `val_map50` when later episodes have boxes.
         if total_gt_boxes == 0 && next_ep < vds.len() {
-            let mut fallback_selected: Vec<(usize, usize, ImageTargets)> = Vec::new();
-            let mut fallback_eps = 0usize;
-            for ep in next_ep..vds.len() {
-                if fallback_eps >= self.cfg.val_episodes {
-                    break;
-                }
-                let ep_id = vds.episode_id(ep);
-                let Some(ep_boxes) = sidecar.episodes.get(ep_id) else {
-                    continue;
-                };
-                let ep_len = vds.episode_len(ep);
-                if ep_boxes.len() != ep_len {
-                    return Err(OmniError::Invalid(format!(
-                        "validation world box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
-                        ep_boxes.len()
-                    )));
-                }
-                if ep_len == 0 {
-                    continue;
-                }
-                let sampled = sample_val_frames_with_boxes(
-                    ep_boxes,
-                    VAL_DET_MAX_FRAMES_PER_EPISODE,
-                    target_h,
-                    target_w,
-                    num_classes,
-                )?;
-                let ep_gt: usize = sampled.iter().map(|(_, t)| t.boxes.len()).sum();
-                if ep_gt > 0 {
-                    total_gt_boxes += ep_gt;
-                    for (fi, tgt) in sampled {
-                        fallback_selected.push((ep, fi, tgt));
-                    }
-                    fallback_eps += 1;
-                }
-            }
-            if total_gt_boxes > 0 {
-                selected = fallback_selected;
+            let (fb_sel, fb_gt, _) = scan_episodes(next_ep..vds.len(), true)?;
+            if fb_gt > 0 {
+                (selected, total_gt_boxes) = (fb_sel, fb_gt);
             }
         }
 
@@ -617,15 +570,15 @@ mod tests {
     use folo_vision::boxes::Xyxy;
     use folo_vision::metrics::{Evaluator, Truth};
     use folo_vision::nms::Detection;
-    use folo_world::{WorldActionConfig, WorldVae, WorldVaeConfig};
+    use folo_world::{WorldVae, WorldVaeConfig};
 
     use super::{
         EvalModeGuard, ValMetrics, clip_detections_to_image, compute_epoch_fitness, sample_val_frame_indices,
         val_det_chunk_size,
     };
-    use crate::config::{OmniModelConfig, OmniScale};
     use crate::model::FoloOmniModel;
     use crate::objective::OmniLossValues;
+    use crate::test_util::tiny_disc_cfg;
     use crate::train::config::OmniBestMetric;
 
     #[test]
@@ -736,17 +689,7 @@ mod tests {
         let nine = sample_val_frame_indices(9, 8);
         assert!(nine.len() == 8 && nine[0] == 0 && nine[7] == 8 && nine.windows(2).all(|w| w[0] < w[1]));
 
-        let m = FoloOmniModel::new(
-            OmniModelConfig::new(
-                OmniScale::TinyTest,
-                [32, 32],
-                2,
-                2,
-                WorldActionConfig::Discrete { num_actions: 4 },
-            ),
-            &mut Rng::seed(1),
-        )
-        .unwrap();
+        let m = FoloOmniModel::new(tiny_disc_cfg(2), &mut Rng::seed(1)).unwrap();
         m.train();
         {
             let _g = EvalModeGuard::enter(&m);

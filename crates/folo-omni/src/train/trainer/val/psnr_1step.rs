@@ -16,7 +16,7 @@ use folo_world::WorldActionConfig;
 use super::super::OmniTrainer;
 use super::{U8_TO_NEG_ONE_ONE, append_image_planar_lut, fit_frame};
 use crate::engine::sampler::sample_next_frame_omni_opts;
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, bail_omni, ensure_omni};
 use crate::model::FoloOmniModel;
 
 /// Finite upper cap (dB) applied to exact-match PSNR (matching `folo_world::eval::MAX_EVAL_PSNR_DB`).
@@ -47,9 +47,7 @@ impl OmniTrainer {
         vds: &dyn WorldDataset,
     ) -> Result<Option<f32>> {
         self.cfg.sample.validate()?;
-        if vds.is_empty() {
-            return Err(OmniError::Invalid("cannot evaluate on an empty WorldDataset".into()));
-        }
+        ensure_omni!(!vds.is_empty(), "cannot evaluate on an empty WorldDataset");
         let mcfg = eval_model.config();
         let ctx_len = mcfg.context_len;
         let target_w = mcfg.image_size[0] as u32;
@@ -58,12 +56,11 @@ impl OmniTrainer {
         let h_steps = self.cfg.val_horizon.max(1);
         let space = vds.action_space();
         let ds_act = WorldActionConfig::from_action_space(space)?;
-        if ds_act != mcfg.action {
-            return Err(OmniError::Invalid(format!(
-                "val_psnr_1step: dataset action config {ds_act:?} does not match model {:?}",
-                mcfg.action
-            )));
-        }
+        ensure_omni!(
+            ds_act == mcfg.action,
+            "val_psnr_1step: dataset action config {ds_act:?} does not match model {:?}",
+            mcfg.action
+        );
 
         let mut qualifying = Vec::with_capacity(self.cfg.val_episodes.min(vds.len()));
         for ep in 0..vds.len() {
@@ -79,17 +76,14 @@ impl OmniTrainer {
             match space {
                 ActionSpace::Discrete { names } => {
                     let acts = &trans.actions_discrete;
-                    if acts.len() != expected_trans {
-                        return Err(OmniError::Invalid(format!(
-                            "val episode {ep}: discrete actions len {} != expected {expected_trans}",
-                            acts.len()
-                        )));
-                    }
+                    ensure_omni!(
+                        acts.len() == expected_trans,
+                        "val episode {ep}: discrete actions len {} != expected {expected_trans}",
+                        acts.len()
+                    );
                     let na = names.len() as u32;
                     if let Some(&bad) = acts.iter().find(|&&a| a >= na) {
-                        return Err(OmniError::Invalid(format!(
-                            "val episode {ep}: discrete action {bad} out of range (num_actions={na})"
-                        )));
+                        bail_omni!("val episode {ep}: discrete action {bad} out of range (num_actions={na})");
                     }
                 }
                 ActionSpace::Continuous { dim, .. } => {
@@ -99,56 +93,51 @@ impl OmniTrainer {
                             "val episode {ep}: continuous actions length {expected_trans} * {dim} overflows usize"
                         ))
                     })?;
-                    if acts.len() != expected_vals {
-                        return Err(OmniError::Invalid(format!(
-                            "val episode {ep}: continuous actions len {} != expected {expected_vals}",
-                            acts.len(),
-                        )));
-                    }
-                    // Validate continuous action finiteness through `0..(ctx_len + h_steps - 1)`
-                    // transitions (clamped to available transitions), matching `WorldEvaluator`'s
-                    // full configured-horizon rollout checks while executing fast 1-step inference.
+                    ensure_omni!(
+                        acts.len() == expected_vals,
+                        "val episode {ep}: continuous actions len {} != expected {expected_vals}",
+                        acts.len()
+                    );
                     let check_trans = ctx_len.saturating_add(h_steps).saturating_sub(1).min(expected_trans);
                     for slot in 0..check_trans {
                         let off = slot * *dim;
                         if let Some((dim_i, &v)) =
                             acts[off..off + *dim].iter().enumerate().find(|(_, v)| !v.is_finite())
                         {
-                            return Err(OmniError::Invalid(format!(
+                            bail_omni!(
                                 "val episode {ep} (`{}`) transition {slot}: non-finite continuous action[{dim_i}] = {v}",
                                 vds.episode_id(ep)
-                            )));
+                            );
                         }
                     }
                 }
             }
             if vds.has_rewards()
                 && let Some(ref r) = trans.rewards
-                && r.len() < expected_trans
             {
-                return Err(OmniError::Invalid(format!(
+                ensure_omni!(
+                    r.len() >= expected_trans,
                     "val episode {ep} (`{}`): rewards len {} < expected {expected_trans}",
                     vds.episode_id(ep),
                     r.len()
-                )));
+                );
             }
             if vds.has_dones()
                 && let Some(ref d) = trans.dones
-                && d.len() < expected_trans
             {
-                return Err(OmniError::Invalid(format!(
+                ensure_omni!(
+                    d.len() >= expected_trans,
                     "val episode {ep} (`{}`): dones len {} < expected {expected_trans}",
                     vds.episode_id(ep),
                     d.len()
-                )));
+                );
             }
             qualifying.push(QualifiedValEpisode { ep, trans });
         }
-        if qualifying.is_empty() {
-            return Err(OmniError::Invalid(format!(
-                "no episode in dataset had at least context_len ({ctx_len}) + horizon ({h_steps}) frames"
-            )));
-        }
+        ensure_omni!(
+            !qualifying.is_empty(),
+            "no episode in dataset had at least context_len ({ctx_len}) + horizon ({h_steps}) frames"
+        );
 
         let _ng = no_grad();
         let eval_seed = self.cfg.seed ^ 0xE7A2;
@@ -271,10 +260,10 @@ fn build_val_action_batch(
                     let off = slot * dim;
                     let slice = &acts[off..off + dim];
                     if let Some((dim_i, &v)) = slice.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-                        return Err(OmniError::Invalid(format!(
+                        bail_omni!(
                             "val episode {} transition {slot}: non-finite continuous action[{dim_i}] = {v}",
                             q.ep
-                        )));
+                        );
                     }
                     vals.extend_from_slice(slice);
                     vals.push(1.0);

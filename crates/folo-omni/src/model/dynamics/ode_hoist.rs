@@ -12,7 +12,7 @@ use folo_nn::Forward;
 
 use super::super::ops::match_dtype;
 use super::{ObjGrounding, OmniDynamicsCore};
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 
 /// Scale factor matching `folo_world::CondEmbed` (`TIME_SCALE = 1000.0`).
 const TIME_SCALE: f32 = 1000.0;
@@ -144,34 +144,28 @@ impl OmniDynamicsCore {
         prior_cond: Option<&Tensor>,
         grounding: Option<&Tensor>,
     ) -> Result<PreparedOdeCond> {
-        if cond_batch == 0 {
-            return Err(OmniError::Invalid(
-                "OmniDynamicsCore::prepare_ode_cond: cond_batch must be > 0".into(),
-            ));
-        }
+        const C: &str = "OmniDynamicsCore::prepare_ode_cond";
+        ensure_omni!(cond_batch > 0, "{C}: cond_batch must be > 0");
         let c_z = self.latent_channels;
         let expected_cc = c_z * self.context_len;
         let (bc, cc, h, w) = context.dims4().map_err(|_| {
             OmniError::Invalid(format!(
-                "OmniDynamicsCore::prepare_ode_cond: context must be [B, {expected_cc}, H, W], got {:?}",
+                "{C}: context must be [B, {expected_cc}, H, W], got {:?}",
                 context.dims()
             ))
         })?;
-        if bc != cond_batch || cc != expected_cc {
-            return Err(OmniError::Invalid(format!(
-                "OmniDynamicsCore::prepare_ode_cond: context shape [{bc}, {cc}, {h}, {w}] != [{cond_batch}, {expected_cc}, {h}, {w}]"
-            )));
-        }
-        if h < 8 || w < 8 || !h.is_multiple_of(8) || !w.is_multiple_of(8) {
-            return Err(OmniError::Invalid(format!(
-                "OmniDynamicsCore::prepare_ode_cond: spatial size {h}x{w} must be >= 8 and divisible by 8"
-            )));
-        }
-        if self.spatial_memory.is_none() && memory.is_some() {
-            return Err(OmniError::Invalid(
-                "OmniDynamicsCore: received memory tensor for stateless model (memory_channels = 0)".into(),
-            ));
-        }
+        ensure_omni!(
+            bc == cond_batch && cc == expected_cc,
+            "{C}: context shape [{bc}, {cc}, {h}, {w}] != [{cond_batch}, {expected_cc}, {h}, {w}]"
+        );
+        ensure_omni!(
+            h >= 8 && w >= 8 && h.is_multiple_of(8) && w.is_multiple_of(8),
+            "{C}: spatial size {h}x{w} must be >= 8 and divisible by 8"
+        );
+        ensure_omni!(
+            self.spatial_memory.is_some() || memory.is_none(),
+            "OmniDynamicsCore: received memory tensor for stateless model (memory_channels = 0)"
+        );
 
         // 1. Hoist `hu(tau)` on a `[1]` scalar tensor and `ha(action)` once for all ODE substeps.
         //    Keeping `hu` ([1, C]) and `ha` ([B or 2*B, C]) separate lets each substep compute
@@ -189,12 +183,11 @@ impl OmniDynamicsCore {
         let cond_dim = ha.dims()[1];
         let prior_cond = match prior_cond {
             Some(pc) => {
-                if pc.dims() != [cond_batch, cond_dim] {
-                    return Err(OmniError::Invalid(format!(
-                        "OmniDynamicsCore: prior_cond shape {:?} does not match conditioning [{cond_batch}, {cond_dim}]",
-                        pc.dims()
-                    )));
-                }
+                ensure_omni!(
+                    pc.dims() == [cond_batch, cond_dim],
+                    "OmniDynamicsCore: prior_cond shape {:?} does not match conditioning [{cond_batch}, {cond_dim}]",
+                    pc.dims()
+                );
                 let pc_c = match_dtype(pc, hu.dtype())?;
                 Some(if is_cfg { pc_c.contiguous()? } else { pc_c })
             }
@@ -289,11 +282,10 @@ impl OmniDynamicsCore {
                 x_in.dims()
             ))
         })?;
-        if (bx, cx, hx, wx) != (eff_b, c_z, h, w) {
-            return Err(OmniError::Invalid(format!(
-                "OmniDynamicsCore::forward_prepared: x_in [{bx}, {cx}, {hx}, {wx}] != expected [{eff_b}, {c_z}, {h}, {w}]"
-            )));
-        }
+        ensure_omni!(
+            (bx, cx, hx, wx) == (eff_b, c_z, h, w),
+            "OmniDynamicsCore::forward_prepared: x_in [{bx}, {cx}, {hx}, {wx}] != expected [{eff_b}, {c_z}, {h}, {w}]"
+        );
 
         // Compute `ht(t_val)` on a `[1]` scalar tensor, add `hu` on `[1, C]`, then broadcast-add `ha`.
         let t_scaled = make_scaled_time_scalar(t_val, prepared.input_dtype, prepared.device)?;
@@ -390,39 +382,15 @@ mod tests {
     use folo_core::rng::Rng;
     use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
     use folo_nn::Module;
-    use folo_world::WorldActionConfig;
 
-    use crate::config::{OmniModelConfig, OmniScale};
     use crate::model::FoloOmniModel;
     use crate::model::dynamics::ObjGrounding;
-
-    fn gpu() -> Option<Device> {
-        let ctx = folo_gpu::GpuContext::shared().ok()?;
-        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-            return None;
-        }
-        folo_gpu::init().ok()
-    }
-
-    fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
-        let gv = got.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-        let wv = want.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-        for (i, (&a, &b)) in gv.iter().zip(&wv).enumerate() {
-            assert!((a - b).abs() <= atol + rtol * b.abs(), "{label}[{i}]: {a} vs {b}");
-        }
-    }
+    use crate::test_util::{assert_close, gpu, tiny_disc_cfg};
 
     #[test]
     fn prepared_ode_hoist_validation_and_parity_cpu_gpu_f32_amp_f16() {
         let mut rng = Rng::seed(901);
-        let cfg = OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            3,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_memory_channels(8);
+        let cfg = tiny_disc_cfg(3).with_memory_channels(8);
         let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
         {
             let _ng = no_grad();
@@ -438,8 +406,7 @@ mod tests {
         }
         model.eval();
 
-        let ctx1 = Tensor::zeros([1, 6, 32, 32]);
-        let act1 = Tensor::from_slice(&[0u32, 1], [1, 2]).unwrap();
+        let (ctx1, act1) = (Tensor::zeros([1, 6, 32, 32]), Tensor::from_slice(&[0u32, 1], [1, 2]).unwrap());
         assert!(
             model
                 .dynamics
@@ -587,35 +554,15 @@ mod tests {
                                 rtol,
                                 tag,
                             );
-                            assert_close(got.reward.as_ref().unwrap(), wr.as_ref().unwrap(), tol, rtol, tag);
-                            assert_close(
-                                got.done_logits.as_ref().unwrap(),
-                                wd.as_ref().unwrap(),
-                                tol,
-                                rtol,
-                                tag,
-                            );
-                            assert_close(
-                                got.memory_out.as_ref().unwrap(),
-                                wm.as_ref().unwrap(),
-                                tol,
-                                rtol,
-                                tag,
-                            );
-                            assert_close(
-                                got.d3_cond.as_ref().unwrap(),
-                                wd3.as_ref().unwrap(),
-                                if is_f16 { 1e-2 } else { tol },
-                                rtol,
-                                tag,
-                            );
-                            assert_close(
-                                got.cond_eff_cond.as_ref().unwrap(),
-                                wc.as_ref().unwrap(),
-                                tol,
-                                rtol,
-                                tag,
-                            );
+                            for (a, b, t) in [
+                                (&got.reward, &wr, tol),
+                                (&got.done_logits, &wd, tol),
+                                (&got.memory_out, &wm, tol),
+                                (&got.d3_cond, &wd3, if is_f16 { 1e-2 } else { tol }),
+                                (&got.cond_eff_cond, &wc, tol),
+                            ] {
+                                assert_close(a.as_ref().unwrap(), b.as_ref().unwrap(), t, rtol, tag);
+                            }
                         }
                     }
                 }

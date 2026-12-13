@@ -3,7 +3,7 @@
 use folo_core::{DType, Tensor, no_grad, with_autocast};
 use folo_nn::{Forward, Linear};
 
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, bail_omni, ensure_omni};
 use crate::model::ops::match_dtype;
 
 use super::{OmniActorCritic, validate_feature_input};
@@ -30,29 +30,26 @@ impl OmniActorCritic {
         weights: Option<&Tensor>,
     ) -> Result<(Tensor, Tensor)> {
         let Some(critics) = &self.q_critics else {
-            return Err(OmniError::Invalid("distill_action_values requires discrete Q critics".into()));
+            bail_omni!("distill_action_values requires discrete Q critics");
         };
-        if !temperature.is_finite() || temperature <= 0.0 || !temperature.recip().is_finite() {
-            return Err(OmniError::Invalid(
-                "distill_action_values needs a positive finite temperature with finite reciprocal".into(),
-            ));
-        }
+        ensure_omni!(
+            temperature.is_finite() && temperature > 0.0 && temperature.recip().is_finite(),
+            "distill_action_values needs a positive finite temperature with finite reciprocal"
+        );
         validate_feature_input(features, self.config.feature_dim, self.device(), "distill_action_values")?;
         let (b, _) = features.dims2()?;
         let a = critics.num_actions();
-        if values.dims() != [b, a] || values.device() != self.device() {
-            return Err(OmniError::Invalid(format!(
-                "distill_action_values expected [{b}, {a}] action values on {:?}",
-                self.device()
-            )));
-        }
-        if let Some(w) = weights
-            && (w.dims() != [b] || w.device() != self.device())
-        {
-            return Err(OmniError::Invalid(format!(
+        ensure_omni!(
+            values.dims() == [b, a] && values.device() == self.device(),
+            "distill_action_values expected [{b}, {a}] action values on {:?}",
+            self.device()
+        );
+        if let Some(w) = weights {
+            ensure_omni!(
+                w.dims() == [b] && w.device() == self.device(),
                 "distill_action_values expected [{b}] example weights on {:?}",
                 self.device()
-            )));
+            );
         }
         let policy = self.forward_actor(features)?;
         let members = self.forward_q_critic_logits(features)?;
@@ -97,19 +94,18 @@ impl OmniActorCritic {
     /// Rejects excessive F32 cancellation at the training mean. Check representative inputs
     /// on the deployment device before use, especially if converting weights to F16.
     pub fn with_folded_input_normalization(&self, mean: &[f32], std: &[f32]) -> Result<Self> {
-        if !self.device().is_cpu() || self.weight_dtype() != DType::F32 {
-            return Err(OmniError::Invalid("folding input normalization requires a CPU F32 model".into()));
-        }
+        ensure_omni!(
+            self.device().is_cpu() && self.weight_dtype() == DType::F32,
+            "folding input normalization requires a CPU F32 model"
+        );
         let width = self.config.feature_dim;
-        if mean.len() != width
-            || std.len() != width
-            || mean.iter().any(|v| !v.is_finite())
-            || std.iter().any(|v| !v.is_finite() || *v <= 0.0)
-        {
-            return Err(OmniError::Invalid(format!(
-                "expected {width} finite means and {width} finite positive standard deviations"
-            )));
-        }
+        ensure_omni!(
+            mean.len() == width
+                && std.len() == width
+                && mean.iter().all(|v| v.is_finite())
+                && std.iter().all(|v| v.is_finite() && *v > 0.0),
+            "expected {width} finite means and {width} finite positive standard deviations"
+        );
         let _ng = no_grad();
         let copy = self.clone_weights()?;
         let center = Tensor::from_slice(mean, [1, width])?;
@@ -139,18 +135,18 @@ fn fold_input(projection: &Linear, mean: &[f32], std: &[f32], center: &Tensor) -
         }
         *offset = corrected as f32;
     }
-    if w.iter().chain(&b).any(|v| !v.is_finite()) {
-        return Err(OmniError::Invalid("non-finite projection after folding input normalization".into()));
-    }
+    ensure_omni!(
+        w.iter().chain(&b).all(|v| v.is_finite()),
+        "non-finite projection after folding input normalization"
+    );
     projection.weight.copy_from(&Tensor::from_vec(w, projection.weight.dims())?)?;
     bias.copy_from(&Tensor::from_vec(b, bias.dims())?)?;
     // The standardized mean is zero, so its original output is exactly the bias.
     // Check the real linear operation, including rounding of the corrected bias.
     let actual = projection.forward(center)?.to_vec::<f32>()?;
-    if actual.iter().zip(original).any(|(&a, b)| !a.is_finite() || (a - b).abs() > 1e-4 * (1.0 + b.abs())) {
-        return Err(OmniError::Invalid(
-            "folding loses precision at the input mean; keep explicit normalization or raise the training scale floor".into(),
-        ));
-    }
+    ensure_omni!(
+        actual.iter().zip(original).all(|(&a, b)| a.is_finite() && (a - b).abs() <= 1e-4 * (1.0 + b.abs())),
+        "folding loses precision at the input mean; keep explicit normalization or raise the training scale floor"
+    );
     Ok(())
 }

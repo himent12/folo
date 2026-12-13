@@ -9,10 +9,10 @@ use folo_data::world::Action;
 use folo_nn::Module;
 use folo_world::{WorldActionConfig, image_to_neg_one_tensor, images_to_context_tensor};
 
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, bail_omni, ensure_omni};
 use crate::model::{FoloOmniModel, FuturePyramid};
 
-use super::OmniModel;
+use super::{OmniModel, cast_dtype_device, check_tensor_spec};
 
 /// Canonical bit pattern for finite `f32` `ForwardPlans` keys (normalizes `-0.0` to `+0.0`).
 #[inline]
@@ -207,24 +207,14 @@ pub(crate) fn validate_prev_n3(
     let enabled = omni.object_prior.is_some() && omni.config().context_len >= 2;
     match (enabled, prev_n3) {
         (_, None) => Ok(()),
-        (false, Some(p)) => Err(OmniError::Invalid(format!(
+        (false, Some(p)) => bail_omni!(
             "{caller}: unexpected prev_n3 {:?} when object_prior is disabled or context_len < 2",
             p.dims()
-        ))),
+        ),
         (true, Some(p)) => {
             let [h, w] = latent_hw;
             let exp_dims = [expected_b, omni.config().scale.spec().neck[0], h / 8, w / 8];
-            if p.dims() != exp_dims || p.device() != device || p.dtype() != dtype {
-                return Err(OmniError::Invalid(format!(
-                    "{caller}: invalid prev_n3 ({:?}, {:?}, {}), expected ({exp_dims:?}, {:?}, {})",
-                    p.dims(),
-                    p.device(),
-                    p.dtype(),
-                    device,
-                    dtype,
-                )));
-            }
-            Ok(())
+            check_tensor_spec(p, &exp_dims, device, dtype, format_args!("{caller}: invalid prev_n3"))
         }
     }
 }
@@ -294,21 +284,18 @@ pub(crate) fn checked_shape_bytes(dims: &[usize], dtype: DType, label: &str) -> 
     let bytes = numel.checked_mul(dtype.size_in_bytes()).ok_or_else(|| {
         OmniError::Invalid(format!("{label}: shape {dims:?} ({dtype}) overflows byte size"))
     })?;
-    if bytes > isize::MAX as usize {
-        return Err(OmniError::Invalid(format!(
-            "{label}: shape {dims:?} ({dtype}, {bytes} bytes) exceeds allocation limit {}",
-            isize::MAX
-        )));
-    }
+    ensure_omni!(
+        bytes <= isize::MAX as usize,
+        "{label}: shape {dims:?} ({dtype}, {bytes} bytes) exceeds allocation limit {}",
+        isize::MAX
+    );
     Ok(bytes)
 }
 
 /// Broadcast a `[1, d1, ...]` tensor to a tight, contiguous `[batch_size, d1, ...]` tensor on device.
 pub(crate) fn tile_batch(single: &Tensor, batch_size: usize) -> Result<Tensor> {
     let dims = single.dims();
-    if dims.is_empty() || dims[0] != 1 {
-        return Err(OmniError::Invalid(format!("tile_batch: expected leading batch dim 1, got {dims:?}")));
-    }
+    ensure_omni!(!dims.is_empty() && dims[0] == 1, "tile_batch: expected leading batch dim 1, got {dims:?}");
     if batch_size == 1 {
         return ensure_tight_dense(single);
     }
@@ -322,11 +309,7 @@ pub(crate) fn tile_batch(single: &Tensor, batch_size: usize) -> Result<Tensor> {
 /// computed in `f64` from raw `[running, done]` logits without device readback.
 pub(crate) fn done_prob_from_logits(running: f32, done: f32) -> Result<f32> {
     let diff = f64::from(done) - f64::from(running);
-    if diff.is_nan() {
-        return Err(OmniError::Invalid(format!(
-            "done_logits produced indeterminate probability: [{running}, {done}]"
-        )));
-    }
+    ensure_omni!(!diff.is_nan(), "done_logits produced indeterminate probability: [{running}, {done}]");
     let prob = if diff >= 0.0 {
         1.0 / (1.0 + (-diff).exp())
     } else {
@@ -339,9 +322,10 @@ pub(crate) fn done_prob_from_logits(running: f32, done: f32) -> Result<f32> {
 /// Numerically stable `f64` pair `(P(terminated), P(running))` from finite `[running, done]` logits
 /// (preserving precision for tiny survival probabilities without `1.0 - (p_done as f32)` cancellation).
 pub(crate) fn done_and_alive_probs_f64(running: f32, done: f32, caller: &str) -> Result<(f64, f64)> {
-    if !running.is_finite() || !done.is_finite() {
-        return Err(OmniError::Invalid(format!("{caller}: non-finite done_logits ({running}, {done})")));
-    }
+    ensure_omni!(
+        running.is_finite() && done.is_finite(),
+        "{caller}: non-finite done_logits ({running}, {done})"
+    );
     let diff = f64::from(running) - f64::from(done);
     let (p_done, p_alive) = if diff >= 0.0 {
         let e = (-diff).exp();
@@ -371,37 +355,30 @@ pub(crate) fn validate_omni_model_codec<M: OmniModel + ?Sized>(
 ) -> Result<(usize, usize, usize, usize)> {
     let cfg = model.config();
     let codec = model.codec();
-    let c_z = codec.latent_channels();
-    let ds = codec.spatial_downsample();
-    if c_z == 0 || ds == 0 {
-        return Err(OmniError::Invalid(format!(
-            "{caller}: codec latent_channels ({c_z}) and spatial_downsample ({ds}) must be >= 1"
-        )));
-    }
-    if c_z != cfg.latent_channels {
-        return Err(OmniError::Invalid(format!(
-            "{caller}: codec latent_channels ({c_z}) != model.config().latent_channels ({}); wrap latent backbones with LatentOmniModel",
-            cfg.latent_channels
-        )));
-    }
-    if cfg.latent_space && codec.is_pixel_identity() {
-        return Err(OmniError::Invalid(format!(
-            "{caller}: latent-space model (latent_space=true) cannot run with PixelIdentityCodec; pair it with WorldVae via LatentOmniModel"
-        )));
-    }
+    let (c_z, ds) = (codec.latent_channels(), codec.spatial_downsample());
+    ensure_omni!(
+        c_z > 0 && ds > 0,
+        "{caller}: codec latent_channels ({c_z}) and spatial_downsample ({ds}) must be >= 1"
+    );
+    ensure_omni!(
+        c_z == cfg.latent_channels,
+        "{caller}: codec latent_channels ({c_z}) != model.config().latent_channels ({}); wrap latent backbones with LatentOmniModel",
+        cfg.latent_channels
+    );
+    ensure_omni!(
+        !(cfg.latent_space && codec.is_pixel_identity()),
+        "{caller}: latent-space model (latent_space=true) cannot run with PixelIdentityCodec; pair it with WorldVae via LatentOmniModel"
+    );
     let [w, h] = cfg.image_size;
-    if !(w as usize).is_multiple_of(ds) || !(h as usize).is_multiple_of(ds) {
-        return Err(OmniError::Invalid(format!(
-            "{caller}: image_size [{w}, {h}] must be divisible by codec spatial_downsample {ds}"
-        )));
-    }
-    let latent_h = (h as usize) / ds;
-    let latent_w = (w as usize) / ds;
-    if latent_h < 32 || latent_w < 32 || !latent_h.is_multiple_of(32) || !latent_w.is_multiple_of(32) {
-        return Err(OmniError::Invalid(format!(
-            "{caller}: operating latent size {latent_h}x{latent_w} must be >= 32 and divisible by 32"
-        )));
-    }
+    ensure_omni!(
+        (w as usize).is_multiple_of(ds) && (h as usize).is_multiple_of(ds),
+        "{caller}: image_size [{w}, {h}] must be divisible by codec spatial_downsample {ds}"
+    );
+    let (latent_h, latent_w) = ((h as usize) / ds, (w as usize) / ds);
+    ensure_omni!(
+        latent_h >= 32 && latent_w >= 32 && latent_h.is_multiple_of(32) && latent_w.is_multiple_of(32),
+        "{caller}: operating latent size {latent_h}x{latent_w} must be >= 32 and divisible by 32"
+    );
     Ok((c_z, ds, latent_h, latent_w))
 }
 
@@ -434,11 +411,10 @@ pub(crate) fn init_memory<M: OmniModel + ?Sized>(
     let Some(shape) = model.memory_shape(batch_size, latent_hw) else {
         return Ok(None);
     };
-    if shape.contains(&0) {
-        return Err(OmniError::Invalid(format!(
-            "{caller}: invalid memory_shape {shape:?} for batch_size {batch_size}, latent_hw {latent_hw:?}"
-        )));
-    }
+    ensure_omni!(
+        !shape.contains(&0),
+        "{caller}: invalid memory_shape {shape:?} for batch_size {batch_size}, latent_hw {latent_hw:?}"
+    );
     checked_shape_bytes(&shape, dtype, caller)?;
     Ok(Some(Tensor::zeros_with(shape, dtype, device)?))
 }
@@ -560,28 +536,23 @@ pub(crate) fn prepare_action_batch_tensor(
     device: Device,
     caller: &str,
 ) -> Result<Tensor> {
-    if actions.len() != batch_size {
-        return Err(OmniError::Invalid(format!(
-            "{caller}: got {} actions for batch_size {batch_size}",
-            actions.len()
-        )));
-    }
+    ensure_omni!(
+        actions.len() == batch_size,
+        "{caller}: got {} actions for batch_size {batch_size}",
+        actions.len()
+    );
     match action_cfg {
         WorldActionConfig::Discrete { num_actions } => {
             let mut ids = Vec::with_capacity(batch_size);
             for (branch, act) in actions.iter().enumerate() {
                 match act {
                     Action::Discrete(idx) if (*idx as usize) < *num_actions => ids.push(*idx),
-                    Action::Discrete(idx) => {
-                        return Err(OmniError::Invalid(format!(
-                            "{caller}: actions[{branch}] discrete action {idx} out of range 0..{num_actions}"
-                        )));
-                    }
-                    other => {
-                        return Err(OmniError::Invalid(format!(
-                            "{caller}: actions[{branch}] {other:?} does not match Discrete({num_actions})"
-                        )));
-                    }
+                    Action::Discrete(idx) => bail_omni!(
+                        "{caller}: actions[{branch}] discrete action {idx} out of range 0..{num_actions}"
+                    ),
+                    other => bail_omni!(
+                        "{caller}: actions[{branch}] {other:?} does not match Discrete({num_actions})"
+                    ),
                 }
             }
             let t = if use_history {
@@ -597,41 +568,31 @@ pub(crate) fn prepare_action_batch_tensor(
             for (branch, act) in actions.iter().enumerate() {
                 match act {
                     Action::Continuous(vals) => {
-                        if vals.len() != *dim {
-                            return Err(OmniError::Invalid(format!(
-                                "{caller}: actions[{branch}] continuous length {} != expected dim {dim}",
-                                vals.len()
-                            )));
-                        }
-                        if vals.iter().any(|v| !v.is_finite()) {
-                            return Err(OmniError::Invalid(format!(
-                                "{caller}: actions[{branch}] contains non-finite value"
-                            )));
-                        }
+                        ensure_omni!(
+                            vals.len() == *dim,
+                            "{caller}: actions[{branch}] continuous length {} != expected dim {dim}",
+                            vals.len()
+                        );
+                        ensure_omni!(
+                            vals.iter().all(|v| v.is_finite()),
+                            "{caller}: actions[{branch}] contains non-finite value"
+                        );
                         buf.extend_from_slice(vals);
                         if use_history {
                             buf.push(1.0);
                         }
                     }
                     other => {
-                        return Err(OmniError::Invalid(format!(
-                            "{caller}: actions[{branch}] {other:?} does not match Continuous({dim})"
-                        )));
+                        bail_omni!("{caller}: actions[{branch}] {other:?} does not match Continuous({dim})")
                     }
                 }
             }
-            let mut t = if use_history {
+            let t = if use_history {
                 Tensor::from_vec(buf, [batch_size, 1, *dim + 1])?
             } else {
                 Tensor::from_vec(buf, [batch_size, *dim])?
             };
-            if dtype != DType::F32 {
-                t = t.to_dtype(dtype)?;
-            }
-            if !device.is_cpu() {
-                t = t.to_device(device)?;
-            }
-            Ok(t)
+            cast_dtype_device(t, dtype, device)
         }
     }
 }
@@ -653,14 +614,13 @@ pub(crate) fn validate_action_history(
         WorldActionConfig::Discrete { .. } => action_history.dims() == [batch_size, context_len],
         WorldActionConfig::Continuous { dim } => action_history.dims() == [batch_size, context_len, dim + 1],
     };
-    if !valid_shape || action_history.device() != device || action_history.dtype() != expected_dt {
-        return Err(OmniError::Invalid(format!(
-            "{caller}: invalid action_history ({:?}, {:?}, {})",
-            action_history.dims(),
-            action_history.device(),
-            action_history.dtype(),
-        )));
-    }
+    ensure_omni!(
+        valid_shape && action_history.device() == device && action_history.dtype() == expected_dt,
+        "{caller}: invalid action_history ({:?}, {:?}, {})",
+        action_history.dims(),
+        action_history.device(),
+        action_history.dtype()
+    );
     Ok(())
 }
 
@@ -675,29 +635,16 @@ pub(crate) fn validate_memory<M: OmniModel + ?Sized>(
 ) -> Result<()> {
     match (model.memory_shape(batch_size, latent_hw), memory) {
         (None, None) => Ok(()),
-        (Some(expected_shape), _) if expected_shape.contains(&0) => Err(OmniError::Invalid(format!(
-            "{caller}: invalid memory_shape {expected_shape:?} for batch_size {batch_size}, latent_hw {latent_hw:?}"
-        ))),
-        (Some(expected_shape), Some(mem)) => {
-            if mem.dims() != expected_shape || mem.device() != device || mem.dtype() != dtype {
-                return Err(OmniError::Invalid(format!(
-                    "{caller}: invalid memory ({:?}, {:?}, {}), expected ({expected_shape:?}, {:?}, {})",
-                    mem.dims(),
-                    mem.device(),
-                    mem.dtype(),
-                    device,
-                    dtype,
-                )));
-            }
-            Ok(())
+        (Some(exp), _) if exp.contains(&0) => bail_omni!(
+            "{caller}: invalid memory_shape {exp:?} for batch_size {batch_size}, latent_hw {latent_hw:?}"
+        ),
+        (Some(exp), Some(mem)) => {
+            check_tensor_spec(mem, &exp, device, dtype, format_args!("{caller}: invalid memory"))
         }
-        (Some(expected_shape), None) => Err(OmniError::Invalid(format!(
-            "{caller}: missing recurrent memory tensor (expected {expected_shape:?})"
-        ))),
-        (None, Some(mem)) => Err(OmniError::Invalid(format!(
-            "{caller}: unexpected recurrent memory tensor {:?} for stateless model",
-            mem.dims()
-        ))),
+        (Some(exp), None) => bail_omni!("{caller}: missing recurrent memory tensor (expected {exp:?})"),
+        (None, Some(mem)) => {
+            bail_omni!("{caller}: unexpected recurrent memory tensor {:?} for stateless model", mem.dims())
+        }
     }
 }
 
@@ -715,24 +662,41 @@ pub(crate) fn validate_future_pyramid(
     };
     let [nc3, nc4, nc5] = omni.config().scale.spec().neck;
     let [h, w] = latent_hw;
-    let expected = [
+    for (name, t, exp) in [
         ("f3", &fp.f3, [batch_size, nc3, h / 8, w / 8]),
         ("f4", &fp.f4, [batch_size, nc4, h / 16, w / 16]),
         ("f5", &fp.f5, [batch_size, nc5, h / 32, w / 32]),
-    ];
-    for (name, t, exp_dims) in expected {
-        if t.dims() != exp_dims || t.device() != device || t.dtype() != dtype {
-            return Err(OmniError::Invalid(format!(
-                "{caller}: invalid last_future.{name} ({:?}, {:?}, {}), expected ({exp_dims:?}, {:?}, {})",
-                t.dims(),
-                t.device(),
-                t.dtype(),
-                device,
-                dtype,
-            )));
-        }
+    ] {
+        check_tensor_spec(t, &exp, device, dtype, format_args!("{caller}: invalid last_future.{name}"))?;
     }
     Ok(())
+}
+
+fn encode_neg_one_batch_via_codec<M: OmniModel + ?Sized>(
+    model: &M,
+    neg1_nchw: &Tensor,
+    n_frames: usize,
+    device: Device,
+    dtype: DType,
+    caller: &str,
+) -> Result<Tensor> {
+    let cfg = model.config();
+    let codec = model.codec();
+    let (c_z, ds) = (codec.latent_channels(), codec.spatial_downsample());
+    let [w, h] = cfg.image_size;
+    let (exp_h, exp_w) = ((h as usize) / ds, (w as usize) / ds);
+    let _ng = no_grad();
+    with_autocast(false, || -> Result<Tensor> {
+        let pixels_01 = neg1_nchw.add_scalar(1.0)?.mul_scalar(0.5)?;
+        let latents = codec.encode(&pixels_01)?;
+        let (lb, lc, lh, lw) = latents.dims4()?;
+        ensure_omni!(
+            (lb, lc, lh, lw) == (n_frames, c_z, exp_h, exp_w),
+            "{caller}: codec::encode returned {:?}, expected [{n_frames}, {c_z}, {exp_h}, {exp_w}]",
+            latents.dims()
+        );
+        cast_dtype_device(latents, dtype, device)
+    })
 }
 
 /// Encode `frames` (oldest to newest) into `[1, C_z * context_len, H_op, W_op]` via `model.codec()`.
@@ -743,40 +707,22 @@ pub(crate) fn encode_context_frames<M: OmniModel + ?Sized>(
     dtype: DType,
 ) -> Result<Tensor> {
     let cfg = model.config();
-    let codec = model.codec();
-    let c_z = codec.latent_channels();
-    let ds = codec.spatial_downsample();
     let ctx_rgb = images_to_context_tensor(frames, cfg.context_len, cfg.image_size, device, dtype)?;
-    if codec.is_pixel_identity() {
+    if model.codec().is_pixel_identity() {
         return Ok(ctx_rgb);
     }
-    let _ng = no_grad();
-    with_autocast(false, || -> Result<Tensor> {
-        let [w, h] = cfg.image_size;
-        let pixels_01 = ctx_rgb
-            .reshape([cfg.context_len, 3, h as usize, w as usize])?
-            .add_scalar(1.0)?
-            .mul_scalar(0.5)?;
-        let latents = codec.encode(&pixels_01)?;
-        let (lb, lc, lh, lw) = latents.dims4()?;
-        if lb != cfg.context_len || lc != c_z || lh != (h as usize) / ds || lw != (w as usize) / ds {
-            return Err(OmniError::Invalid(format!(
-                "codec::encode returned {:?}, expected [{}, {c_z}, {}, {}]",
-                latents.dims(),
-                cfg.context_len,
-                (h as usize) / ds,
-                (w as usize) / ds
-            )));
-        }
-        let mut out = latents.reshape([1, c_z * cfg.context_len, lh, lw])?;
-        if out.dtype() != dtype {
-            out = out.to_dtype(dtype)?;
-        }
-        if out.device() != device {
-            out = out.to_device(device)?;
-        }
-        Ok(out)
-    })
+    let [w, h] = cfg.image_size;
+    let reshaped = ctx_rgb.reshape([cfg.context_len, 3, h as usize, w as usize])?;
+    let lat = encode_neg_one_batch_via_codec(
+        model,
+        &reshaped,
+        cfg.context_len,
+        device,
+        dtype,
+        "encode_context_frames",
+    )?;
+    let (_, c_z, lh, lw) = lat.dims4()?;
+    Ok(lat.reshape([1, c_z * cfg.context_len, lh, lw])?)
 }
 
 /// Encode a single RGB [`Image`] into `[1, C_z, H_op, W_op]` in the model's operating space
@@ -788,40 +734,16 @@ pub(crate) fn encode_single_frame<M: OmniModel + ?Sized>(
     dtype: DType,
     caller: &str,
 ) -> Result<Tensor> {
-    let cfg = model.config();
-    let [ew, eh] = cfg.image_size;
-    if frame.width != ew || frame.height != eh {
-        return Err(OmniError::Invalid(format!(
-            "{caller}: frame resolution {}x{} does not match model image_size {ew}x{eh}",
-            frame.width, frame.height
-        )));
-    }
+    let [ew, eh] = model.config().image_size;
+    ensure_omni!(
+        frame.width == ew && frame.height == eh,
+        "{caller}: frame resolution {}x{} does not match model image_size {ew}x{eh}",
+        frame.width,
+        frame.height
+    );
     let neg1 = image_to_neg_one_tensor(frame, device, dtype)?;
-    let codec = model.codec();
-    if codec.is_pixel_identity() {
+    if model.codec().is_pixel_identity() {
         return Ok(neg1);
     }
-    let c_z = codec.latent_channels();
-    let ds = codec.spatial_downsample();
-    let _ng = no_grad();
-    with_autocast(false, || -> Result<Tensor> {
-        let pixels_01 = neg1.add_scalar(1.0)?.mul_scalar(0.5)?;
-        let mut lat = codec.encode(&pixels_01)?;
-        let (lb, lc, lh, lw) = lat.dims4()?;
-        if lb != 1 || lc != c_z || lh != (eh as usize) / ds || lw != (ew as usize) / ds {
-            return Err(OmniError::Invalid(format!(
-                "{caller}: codec::encode returned {:?}, expected [1, {c_z}, {}, {}]",
-                lat.dims(),
-                (eh as usize) / ds,
-                (ew as usize) / ds
-            )));
-        }
-        if lat.dtype() != dtype {
-            lat = lat.to_dtype(dtype)?;
-        }
-        if lat.device() != device {
-            lat = lat.to_device(device)?;
-        }
-        Ok(lat)
-    })
+    encode_neg_one_batch_via_codec(model, &neg1, 1, device, dtype, caller)
 }

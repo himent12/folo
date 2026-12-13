@@ -18,7 +18,7 @@ use super::super::batch::{
 use super::super::latent::auto_latent_encode_batch;
 use super::{OmniTrainer, TrainDataSource};
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::FoloOmniModel;
 use crate::objective::flow_losses::TeacherPerceptionCacheGuard;
 use crate::objective::{NUM_LOSS_SLOTS, OmniLossTensors, OmniLossValues};
@@ -216,12 +216,12 @@ impl OmniTrainer {
             let bptt_owned;
             let bptt_batch = if batch.frames.is_empty() && !batch.frames_u8.is_empty() {
                 let mcfg = self.model.config();
-                if mcfg.latent_space || mcfg.latent_channels != 3 {
-                    return Err(OmniError::Invalid(format!(
-                        "OmniTrainer u8_frames requires pixel-space 3-channel RGB batches (got latent_space={}, latent_channels={})",
-                        mcfg.latent_space, mcfg.latent_channels
-                    )));
-                }
+                ensure_omni!(
+                    !mcfg.latent_space && mcfg.latent_channels == 3,
+                    "OmniTrainer u8_frames requires pixel-space 3-channel RGB batches (got latent_space={}, latent_channels={})",
+                    mcfg.latent_space,
+                    mcfg.latent_channels
+                );
                 bptt_owned = SequenceBatch {
                     frames: batch.frames_u8.iter().map(|&v| U8_TO_NEG_ONE_LUT[v as usize]).collect(),
                     frames_u8: Vec::new(),
@@ -357,23 +357,9 @@ impl OmniTrainer {
         } else {
             let packed = with_autocast(false, || -> Result<Tensor> {
                 let d1 = det_t.detach().reshape([1])?;
-                let z = Tensor::zeros_with([1], DType::F32, self.cfg.device)?;
-                Ok(Tensor::cat(
-                    &[
-                        d1.clone(),
-                        z.clone(),
-                        z.clone(),
-                        z.clone(),
-                        d1,
-                        z.clone(),
-                        z.clone(),
-                        z.clone(),
-                        z.clone(),
-                        z.clone(),
-                        z,
-                    ],
-                    0,
-                )?)
+                let z3 = Tensor::zeros_with([3], DType::F32, self.cfg.device)?;
+                let z6 = Tensor::zeros_with([6], DType::F32, self.cfg.device)?;
+                Ok(Tensor::cat(&[d1.clone(), z3, d1, z6], 0)?)
             })?;
             let can_backward = det_known_finite && det_t.requires_grad();
             if can_backward {
@@ -415,6 +401,11 @@ impl OmniTrainer {
         Ok(())
     }
 
+    fn inv_scale(&self, window_samples: usize) -> f32 {
+        let inv_samples = 1.0f32 / (window_samples.max(1) as f32);
+        self.scaler.as_ref().map_or(inv_samples, |sc| sc.inv_scale() * inv_samples)
+    }
+
     /// Resolve `pending` microbatch losses AND run `unscale_clip` + optimizer update in ONE
     /// single GPU→CPU sync (`folo_gpu::download_many_deferred`) whenever running on GPU without
     /// a due auxiliary vision batch, overlapping gradient scaling (`plan.apply()`) with readback.
@@ -436,9 +427,7 @@ impl OmniTrainer {
             && self.acc.has_grads()
             && let Some(ctx) = folo_gpu::context_for(self.cfg.device)
         {
-            let clip = self.cfg.grad_clip as f64;
-            let inv_samples = 1.0f32 / (window_samples.max(1) as f32);
-            let inv_scale = self.scaler.as_ref().map_or(inv_samples, |sc| sc.inv_scale() * inv_samples);
+            let (clip, inv_scale) = (self.cfg.grad_clip as f64, self.inv_scale(window_samples));
 
             let joined_losses = with_autocast(false, || -> Result<Tensor> {
                 let mut tensors = Vec::with_capacity(pending.len());
@@ -456,26 +445,24 @@ impl OmniTrainer {
 
             let fused_res = if clip > 0.0 {
                 if let Some(plan) = self.acc.unscale_clip_device_prepare(inv_scale, clip)? {
-                    let mut dls =
+                    let [dl_loss, dl_fin]: [_; 2] =
                         folo_gpu::download_many_deferred(&ctx, &[&joined_losses, plan.finite_scalar()])?
-                            .into_iter();
-                    let dl_loss = dls.next().expect("loss download");
-                    let dl_fin = dls.next().expect("finite download");
+                            .try_into()
+                            .ok()
+                            .expect("2 downloads");
                     plan.apply()?;
                     ctx.flush();
-                    let lt = dl_loss.finish()?;
-                    let ft = dl_fin.finish()?;
-                    Some((lt, ft.item::<f32>()?.is_finite()))
+                    Some((dl_loss.finish()?, dl_fin.finish()?.item::<f32>()?.is_finite()))
                 } else {
                     None
                 }
             } else if let Some(flag) = self.acc.unscale_prepare_device(inv_scale)? {
-                let mut dls = folo_gpu::download_many_deferred(&ctx, &[&joined_losses, &flag])?.into_iter();
-                let dl_loss = dls.next().expect("loss download");
-                let dl_flag = dls.next().expect("flag download");
-                let lt = dl_loss.finish()?;
-                let ft = dl_flag.finish()?;
-                Some((lt, ft.to_vec::<u32>()?[0] == 0))
+                let [dl_loss, dl_flag]: [_; 2] =
+                    folo_gpu::download_many_deferred(&ctx, &[&joined_losses, &flag])?
+                        .try_into()
+                        .ok()
+                        .expect("2 downloads");
+                Some((dl_loss.finish()?, dl_flag.finish()?.to_vec::<u32>()?[0] == 0))
             } else {
                 None
             };
@@ -489,10 +476,7 @@ impl OmniTrainer {
                     let bl = val_iter.next().expect("matched pending count");
                     let mb_finite = bl.is_finite();
                     if mb_finite {
-                        accumulate_loss_sums(sums, &bl, b_n as f64);
-                        *finite_samples += b_n as u64;
-                        accumulate_loss_sums(win_sums, &bl, b_n as f64);
-                        *win_finite_samples += b_n as u64;
+                        record_finite_mb(sums, finite_samples, win_sums, win_finite_samples, &bl, b_n);
                     }
                     window_finite &= mb_finite;
                 }
@@ -520,9 +504,7 @@ impl OmniTrainer {
         window_samples: usize,
         window_finite: bool,
     ) -> Result<bool> {
-        let clip = self.cfg.grad_clip as f64;
-        let inv_samples = 1.0f32 / (window_samples.max(1) as f32);
-        let inv_scale = self.scaler.as_ref().map_or(inv_samples, |sc| sc.inv_scale() * inv_samples);
+        let (clip, inv_scale) = (self.cfg.grad_clip as f64, self.inv_scale(window_samples));
 
         let grads_finite = if !window_finite {
             false
@@ -591,10 +573,7 @@ pub(super) fn flush_pending_window(
             }
         };
         if mb_finite {
-            accumulate_loss_sums(sums, &bl, b_n as f64);
-            *finite_samples += b_n as u64;
-            accumulate_loss_sums(win_sums, &bl, b_n as f64);
-            *win_finite_samples += b_n as u64;
+            record_finite_mb(sums, finite_samples, win_sums, win_finite_samples, &bl, b_n);
         }
         window_finite &= mb_finite;
     }
@@ -627,20 +606,18 @@ pub(crate) fn restore_model_from_cpu_snapshot(
 ) -> Result<()> {
     let _ng = no_grad();
     let dst_tensors = dst_model.named_tensors();
-    if dst_tensors.len() != snapshot.len() {
-        return Err(OmniError::Invalid(format!(
-            "into_best_model: CPU snapshot has {} tensors, expected {}",
-            snapshot.len(),
-            dst_tensors.len()
-        )));
-    }
+    ensure_omni!(
+        dst_tensors.len() == snapshot.len(),
+        "into_best_model: CPU snapshot has {} tensors, expected {}",
+        snapshot.len(),
+        dst_tensors.len()
+    );
     for (dst, (name, src_cpu)) in dst_tensors.iter().zip(snapshot) {
-        if dst.name != name {
-            return Err(OmniError::Invalid(format!(
-                "into_best_model: CPU snapshot tensor `{name}` does not match model tensor `{}`",
-                dst.name
-            )));
-        }
+        ensure_omni!(
+            dst.name == name,
+            "into_best_model: CPU snapshot tensor `{name}` does not match model tensor `{}`",
+            dst.name
+        );
         let mut src = if src_cpu.dtype() == dst.tensor.dtype() {
             src_cpu
         } else {
@@ -662,25 +639,23 @@ pub(super) fn vision_batch_to_neg_one_tensor(batch: &Batch, device: Device) -> R
         .and_then(|v| v.checked_mul(w))
         .ok_or_else(|| OmniError::Invalid("OmniTrainer VisionOnly batch shape overflow".into()))?;
     if !batch.images.is_empty() {
-        if batch.images.len() != expected {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainer VisionOnly batch has {} floats, expected {expected} for shape {:?}",
-                batch.images.len(),
-                batch.shape
-            )));
-        }
+        ensure_omni!(
+            batch.images.len() == expected,
+            "OmniTrainer VisionOnly batch has {} floats, expected {expected} for shape {:?}",
+            batch.images.len(),
+            batch.shape
+        );
         let scaled: Vec<f32> = batch.images.iter().map(|&v| v * 2.0 - 1.0).collect();
         let t = Tensor::from_vec(scaled, batch.shape)?;
         return Ok(if device.is_cpu() { t } else { t.to_device(device)? });
     }
     if !batch.images_u8.is_empty() {
-        if batch.images_u8.len() != expected {
-            return Err(OmniError::Invalid(format!(
-                "OmniTrainer VisionOnly batch has {} u8 pixels, expected {expected} for shape {:?}",
-                batch.images_u8.len(),
-                batch.shape
-            )));
-        }
+        ensure_omni!(
+            batch.images_u8.len() == expected,
+            "OmniTrainer VisionOnly batch has {} u8 pixels, expected {expected} for shape {:?}",
+            batch.images_u8.len(),
+            batch.shape
+        );
         if device.is_cpu() {
             let scaled: Vec<f32> = batch.images_u8.iter().map(|&v| U8_TO_NEG_ONE_LUT[v as usize]).collect();
             return Ok(Tensor::from_vec(scaled, batch.shape)?);
@@ -707,11 +682,10 @@ pub(super) fn encode_vision_batch_chunked(
     let max_enc = max_enc.max(1);
     let [b, c, h, w] = batch.shape;
     let use_u8 = batch.images.is_empty() && !batch.images_u8.is_empty();
-    if b == 0 || (batch.images.is_empty() && batch.images_u8.is_empty()) {
-        return Err(OmniError::Invalid(
-            "OmniTrainer auxiliary vision co-training requires non-empty float or u8 images".into(),
-        ));
-    }
+    ensure_omni!(
+        b > 0 && (!batch.images.is_empty() || !batch.images_u8.is_empty()),
+        "OmniTrainer auxiliary vision co-training requires non-empty float or u8 images"
+    );
     let frame_elems = c
         .checked_mul(h)
         .and_then(|v| v.checked_mul(w))
@@ -720,13 +694,12 @@ pub(super) fn encode_vision_batch_chunked(
         .checked_mul(frame_elems)
         .ok_or_else(|| OmniError::Invalid("OmniTrainer auxiliary vision batch length overflow".into()))?;
     let actual = if use_u8 { batch.images_u8.len() } else { batch.images.len() };
-    if actual != expected {
-        return Err(OmniError::Invalid(format!(
-            "OmniTrainer auxiliary vision batch has {actual} {}, expected {expected} for shape {:?}",
-            if use_u8 { "u8 pixels" } else { "floats" },
-            batch.shape
-        )));
-    }
+    ensure_omni!(
+        actual == expected,
+        "OmniTrainer auxiliary vision batch has {actual} {}, expected {expected} for shape {:?}",
+        if use_u8 { "u8 pixels" } else { "floats" },
+        batch.shape
+    );
     let mut chunks = Vec::with_capacity(b.div_ceil(max_enc));
     let mut start = 0usize;
     while start < b {
@@ -761,34 +734,38 @@ pub(crate) fn validate_dataset_classes(
     ds_classes: &[String],
     mcfg: &OmniModelConfig,
 ) -> Result<()> {
-    if ds_classes.len() != mcfg.num_classes {
-        return Err(OmniError::Invalid(format!(
-            "{label} has {} classes ({ds_classes:?}), but model expects num_classes={}",
-            ds_classes.len(),
-            mcfg.num_classes
-        )));
-    }
-    if !mcfg.class_names.is_empty() && ds_classes != mcfg.class_names.as_slice() {
-        return Err(OmniError::Invalid(format!(
-            "{label} class order {ds_classes:?} does not match model class_names {:?}",
-            mcfg.class_names
-        )));
-    }
+    ensure_omni!(
+        ds_classes.len() == mcfg.num_classes,
+        "{label} has {} classes ({ds_classes:?}), but model expects num_classes={}",
+        ds_classes.len(),
+        mcfg.num_classes
+    );
+    ensure_omni!(
+        mcfg.class_names.is_empty() || ds_classes == mcfg.class_names.as_slice(),
+        "{label} class order {ds_classes:?} does not match model class_names {:?}",
+        mcfg.class_names
+    );
     Ok(())
 }
 
+fn record_finite_mb(
+    sums: &mut [f64; NUM_LOSS_SLOTS],
+    finite_samples: &mut u64,
+    win_sums: &mut [f64; NUM_LOSS_SLOTS],
+    win_finite_samples: &mut u64,
+    bl: &OmniLossValues,
+    b_n: usize,
+) {
+    accumulate_loss_sums(sums, bl, b_n as f64);
+    *finite_samples += b_n as u64;
+    accumulate_loss_sums(win_sums, bl, b_n as f64);
+    *win_finite_samples += b_n as u64;
+}
+
 pub(super) fn accumulate_loss_sums(sums: &mut [f64; NUM_LOSS_SLOTS], v: &OmniLossValues, weight: f64) {
-    sums[0] += v.total as f64 * weight;
-    sums[1] += v.flow as f64 * weight;
-    sums[2] += v.perceptual as f64 * weight;
-    sums[3] += v.straightness as f64 * weight;
-    sums[4] += v.det as f64 * weight;
-    sums[5] += v.future_feat as f64 * weight;
-    sums[6] += v.future_det as f64 * weight;
-    sums[7] += v.temporal_det as f64 * weight;
-    sums[8] += v.shortcut as f64 * weight;
-    sums[9] += v.reward as f64 * weight;
-    sums[10] += v.done as f64 * weight;
+    for (s, x) in sums.iter_mut().zip(v.as_array()) {
+        *s += x as f64 * weight;
+    }
 }
 
 pub(super) fn average_loss_sums(

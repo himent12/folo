@@ -9,7 +9,7 @@ use folo_nn::{ModelEma, Module};
 
 use super::BEST_STAGING_FILENAME;
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::io::{load_omni_weights_from_bytes, save_omni_weights_with_extra};
 use crate::model::FoloOmniModel;
 use crate::train::trainer::{BestWeights, OmniTrainer, restore_model_from_cpu_snapshot, snapshot_model_cpu};
@@ -95,20 +95,19 @@ impl OmniTrainer {
                     let bytes = std::fs::read(&path)?;
                     if let Some(ref want_hash) = best_hash {
                         let got_hash = hash_bytes_128(&bytes);
-                        if got_hash != *want_hash {
-                            return Err(OmniError::Invalid(format!(
-                                "into_best_model: {} digest {got_hash} does not match expected {want_hash}",
-                                path.display()
-                            )));
-                        }
+                        ensure_omni!(
+                            got_hash == *want_hash,
+                            "into_best_model: {} digest {got_hash} does not match expected {want_hash}",
+                            path.display()
+                        );
                     }
                     let (mut best_model, meta) = load_omni_weights_from_bytes(bytes)?;
-                    if !meta.model.same_architecture(&expected_cfg) {
-                        return Err(OmniError::Invalid(format!(
-                            "into_best_model: best.folo architecture {:?} does not match trainer model {:?}",
-                            meta.model, expected_cfg
-                        )));
-                    }
+                    ensure_omni!(
+                        meta.model.same_architecture(&expected_cfg),
+                        "into_best_model: best.folo architecture {:?} does not match trainer model {:?}",
+                        meta.model,
+                        expected_cfg
+                    );
                     best_model.detect_head.set_head_mode(head_mode)?;
                     best_model.detect_head.o2o_detach = o2o_detach;
                     best_model.set_grad_checkpoint(expected_cfg.grad_checkpoint);

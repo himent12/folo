@@ -34,6 +34,39 @@ pub enum OmniError {
 /// Convenience result alias for `folo-omni`.
 pub type Result<T> = std::result::Result<T, OmniError>;
 
+/// Return `Err(OmniError::Invalid(...))` with formatted message (zero allocation unless triggered).
+macro_rules! bail_omni {
+    ($($arg:tt)+) => {
+        return Err($crate::error::OmniError::Invalid(format!($($arg)+)))
+    };
+}
+
+/// Guard invariant `$cond`, returning `Err(OmniError::Invalid(...))` only when `$cond` is false.
+macro_rules! ensure_omni {
+    ($cond:expr, $($arg:tt)+) => {{
+        let ok: bool = $cond;
+        if !ok {
+            return Err($crate::error::OmniError::Invalid(format!($($arg)+)));
+        }
+    }};
+}
+
+/// Generate single-field `pub fn with_*` builder setters while preserving doc comments.
+macro_rules! builder_setters {
+    ($( $(#[$meta:meta])* $fn_name:ident($field:ident: $ty:ty); )*) => {
+        $(
+            $(#[$meta])*
+            pub fn $fn_name(mut self, $field: $ty) -> Self {
+                self.$field = $field;
+                self
+            }
+        )*
+    };
+}
+
+#[allow(unused_imports)]
+pub(crate) use {bail_omni, builder_setters, ensure_omni};
+
 /// Convert an [`OmniError`] into a [`folo_world::WorldError`] for [`folo_world::WorldModel`] impls.
 pub(crate) fn omni_to_world_err(err: OmniError) -> folo_world::WorldError {
     match err {
@@ -58,44 +91,41 @@ pub(crate) fn omni_to_nn_err(err: OmniError) -> folo_nn::Error {
 }
 
 pub(crate) fn check_ge1(ctx: &str, name: &str, v: usize) -> Result<()> {
-    if v == 0 {
-        return Err(OmniError::Invalid(format!("{ctx}: {name} must be >= 1")));
-    }
+    ensure_omni!(v >= 1, "{ctx}: {name} must be >= 1");
     Ok(())
 }
 
 pub(crate) fn check_range_usize(ctx: &str, name: &str, v: usize, min: usize, max: usize) -> Result<()> {
-    if v < min || v > max {
-        return Err(OmniError::Invalid(format!("{ctx}: {name} must be in {min}..={max}, got {v}")));
-    }
+    ensure_omni!((min..=max).contains(&v), "{ctx}: {name} must be in {min}..={max}, got {v}");
     Ok(())
 }
 
 pub(crate) fn check_nonneg_f32(ctx: &str, name: &str, v: f32) -> Result<()> {
-    if !v.is_finite() || v < 0.0 {
-        return Err(OmniError::Invalid(format!("{ctx}: {name} must be finite and >= 0.0, got {v}")));
-    }
+    ensure_omni!(v.is_finite() && v >= 0.0, "{ctx}: {name} must be finite and >= 0.0, got {v}");
     Ok(())
 }
 
 pub(crate) fn check_prob_f32(ctx: &str, name: &str, v: f32) -> Result<()> {
-    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-        return Err(OmniError::Invalid(format!("{ctx}: {name} must be finite and in [0.0, 1.0], got {v}")));
-    }
+    ensure_omni!(
+        v.is_finite() && (0.0..=1.0).contains(&v),
+        "{ctx}: {name} must be finite and in [0.0, 1.0], got {v}"
+    );
     Ok(())
 }
 
 pub(crate) fn check_unit_open_lo_f32(ctx: &str, name: &str, v: f32) -> Result<()> {
-    if !v.is_finite() || v <= 0.0 || v > 1.0 {
-        return Err(OmniError::Invalid(format!("{ctx}: {name} must be finite and in (0.0, 1.0], got {v}")));
-    }
+    ensure_omni!(
+        v.is_finite() && v > 0.0 && v <= 1.0,
+        "{ctx}: {name} must be finite and in (0.0, 1.0], got {v}"
+    );
     Ok(())
 }
 
 pub(crate) fn check_unit_open_hi_f32(ctx: &str, name: &str, v: f32) -> Result<()> {
-    if !v.is_finite() || !(0.0..1.0).contains(&v) {
-        return Err(OmniError::Invalid(format!("{ctx}: {name} must be finite and in [0.0, 1.0), got {v}")));
-    }
+    ensure_omni!(
+        v.is_finite() && (0.0..1.0).contains(&v),
+        "{ctx}: {name} must be finite and in [0.0, 1.0), got {v}"
+    );
     Ok(())
 }
 
@@ -104,32 +134,27 @@ pub(crate) fn check_mul_usize(ctx: &str, label: &str, a: usize, b: usize) -> Res
 }
 
 pub(crate) fn check_pos_f32(ctx: &str, name: &str, v: f32) -> Result<()> {
-    if !v.is_finite() || v <= 0.0 {
-        return Err(OmniError::Invalid(format!("{ctx}: {name} must be finite and > 0.0, got {v}")));
-    }
+    ensure_omni!(v.is_finite() && v > 0.0, "{ctx}: {name} must be finite and > 0.0, got {v}");
     Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn check_pos_f64(ctx: &str, name: &str, v: f64) -> Result<()> {
-    if !v.is_finite() || v <= 0.0 {
-        return Err(OmniError::Invalid(format!("{ctx}: {name} must be finite and > 0.0, got {v}")));
-    }
+    ensure_omni!(v.is_finite() && v > 0.0, "{ctx}: {name} must be finite and > 0.0, got {v}");
     Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn check_nonneg_f64(ctx: &str, name: &str, v: f64) -> Result<()> {
-    if !v.is_finite() || v < 0.0 {
-        return Err(OmniError::Invalid(format!("{ctx}: {name} must be finite and >= 0.0, got {v}")));
-    }
+    ensure_omni!(v.is_finite() && v >= 0.0, "{ctx}: {name} must be finite and >= 0.0, got {v}");
     Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn check_unit_open_lo_f64(ctx: &str, name: &str, v: f64) -> Result<()> {
-    if !v.is_finite() || v <= 0.0 || v > 1.0 {
-        return Err(OmniError::Invalid(format!("{ctx}: {name} must be finite and in (0.0, 1.0], got {v}")));
-    }
+    ensure_omni!(
+        v.is_finite() && v > 0.0 && v <= 1.0,
+        "{ctx}: {name} must be finite and in (0.0, 1.0], got {v}"
+    );
     Ok(())
 }

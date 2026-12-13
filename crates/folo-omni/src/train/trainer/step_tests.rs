@@ -7,14 +7,14 @@ use folo_data::synthetic::{SyntheticConfig, write_yolo};
 use folo_data::{Batch, ImageFormat, Split, open};
 use folo_nn::Module;
 use folo_test_support::TestDir;
-use folo_world::{WorldActionConfig, WorldVae, WorldVaeConfig};
+use folo_world::{WorldVae, WorldVaeConfig};
 
 use super::step::{
     PendingMicrobatchLoss, encode_vision_batch_chunked, flush_pending_window, snapshot_model_cpu,
 };
-use crate::config::{OmniModelConfig, OmniScale};
 use crate::model::FoloOmniModel;
 use crate::objective::NUM_LOSS_SLOTS;
+use crate::test_util::tiny_disc_cfg;
 use crate::train::{OmniTrainConfig, OmniTrainer};
 
 fn make_vision_batch(fill: f32) -> Batch {
@@ -42,14 +42,7 @@ fn make_vis_trainer(
     .unwrap();
     let loaded = open(dir.path()).unwrap();
     let train_ds: Arc<dyn folo_data::Dataset> = Arc::new(loaded.split(Split::Train).clone());
-    let mcfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        loaded.classes.len(),
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_class_names(loaded.classes.clone());
+    let mcfg = tiny_disc_cfg(loaded.classes.len()).with_class_names(loaded.classes.clone());
     let cfg = OmniTrainConfig {
         mode: OmniTrainMode::VisionOnly,
         epochs: 1,

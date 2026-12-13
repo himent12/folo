@@ -7,8 +7,7 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::Image;
 use folo_data::world::{
-    Action, ActionSpace, DoneFlag, EnvConfig, Environment, StepInfo, StepOut, WorldDataset, WorldSynthConfig,
-    create_env, open_world, write_world_synth,
+    Action, ActionSpace, DoneFlag, EnvConfig, Environment, StepInfo, StepOut, WorldDataset, create_env,
 };
 use folo_nn::Module;
 use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
@@ -26,8 +25,9 @@ use folo_omni::{
 };
 
 use super::{
-    gpu, make_arena_world_ds, make_test_image, make_tiny_model, perturb_zero_inits, sample_1_det,
-    tiny_arena_model_cfg, wire_reward_favors_action_2,
+    cont_space, disc_space, gpu, make_arena_world_ds, make_drive_ds, make_test_image, make_tiny_model,
+    neural_obj, new_ac, perturb_zero_inits, sample_1_det, set_critic_bias_ends, small_ac_cfg,
+    small_sota_ac_cfg, tiny_arena_model_cfg, tiny_disc_cfg, wire_reward_favors_action_2, with_named_params,
 };
 
 #[test]
@@ -40,11 +40,7 @@ fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
     let mut rng = Rng::seed(7);
     let model = FoloOmniModel::new(mcfg.clone(), &mut rng).unwrap();
     perturb_zero_inits(&model, &mut rng);
-    let ac_cfg = OmniActorCriticConfig::for_model(&mcfg)
-        .with_hidden_dim(32)
-        .with_num_layers(2)
-        .with_num_critics(2)
-        .with_twohot(SymlogTwoHot::new(31, 10.0).unwrap());
+    let ac_cfg = small_ac_cfg(&mcfg, 32, 2, 2, 31);
     let train_cfg = OmniRlTrainConfig::default()
         .with_iterations(12)
         .with_batch_size(4)
@@ -108,14 +104,7 @@ fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
     );
 
     // 2. Pure imagination shifts probability decisively onto rewarding Action::Discrete(2) (> 60%).
-    let rcfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        2,
-        1,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_class_names(vec!["a".into(), "b".into()]);
+    let rcfg = tiny_disc_cfg([32, 32], 2, 1, 4).with_class_names(vec!["a".into(), "b".into()]);
     let rm = FoloOmniModel::new(rcfg.clone(), &mut Rng::seed(2025)).unwrap();
     wire_reward_favors_action_2(&rm);
     let ep = OmniRlEpisode {
@@ -127,16 +116,8 @@ fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
         rewards: None,
         dones: vec![DoneFlag::Running; 3],
     };
-    let sp4 = ActionSpace::Discrete { names: vec!["a0".into(), "a1".into(), "a2".into(), "a3".into()] };
-    let ac4 = OmniActorCritic::new(
-        OmniActorCriticConfig::for_model(&rcfg)
-            .with_hidden_dim(32)
-            .with_num_layers(1)
-            .with_num_critics(2)
-            .with_twohot(SymlogTwoHot::new(31, 10.0).unwrap()),
-        &mut Rng::seed(9),
-    )
-    .unwrap();
+    let sp4 = disc_space(4);
+    let ac4 = new_ac(small_ac_cfg(&rcfg, 32, 1, 2, 31), 9);
     let mut tr4 = OmniRlTrainer::from_episodes(
         rm,
         ac4,
@@ -181,21 +162,7 @@ fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
 
     // 3. Continuous-action RL smoke (CPU + GPU AMP) + Discrete GPU AMP smoke.
     let cdir = TestDir::new("omni-rl-continuous");
-    write_world_synth(
-        &WorldSynthConfig {
-            environment: "drive".into(),
-            episodes: 2,
-            val_fraction: 0.0,
-            resolution: [32, 32],
-            max_steps: 6,
-            seed: 19,
-            include_boxes: false,
-            ..Default::default()
-        },
-        cdir.path(),
-    )
-    .unwrap();
-    let loaded = open_world(cdir.path()).unwrap();
+    let loaded = make_drive_ds(&cdir, 19);
     let cmcfg = OmniModelConfig::new(
         OmniScale::TinyTest,
         [32, 32],
@@ -210,14 +177,9 @@ fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
     for (dev, amp) in devs {
         let cm = FoloOmniModel::new(cmcfg.clone(), &mut Rng::seed(31)).unwrap();
         perturb_zero_inits(&cm, &mut Rng::seed(32));
-        let cac = OmniActorCriticConfig::for_model(&cmcfg)
-            .with_hidden_dim(24)
-            .with_num_layers(2)
-            .with_num_critics(2)
-            .with_twohot(SymlogTwoHot::new(21, 10.0).unwrap());
         let rep_c = OmniRlTrainer::new(
             cm,
-            cac,
+            small_ac_cfg(&cmcfg, 24, 2, 2, 21),
             OmniRlTrainConfig::default()
                 .with_iterations(4)
                 .with_batch_size(2)
@@ -269,7 +231,7 @@ fn imagination_rl_convergence_rewarding_action_continuous_and_gpu_amp() {
 fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     let sample_1 = sample_1_det();
     let frames = vec![make_test_image(32, 32, 3), make_test_image(32, 32, 9)];
-    let space4 = ActionSpace::Discrete { names: vec!["a0".into(), "a1".into(), "a2".into(), "a3".into()] };
+    let space4 = disc_space(4);
     let objs = vec![
         OmniPlanObjective::NeuralReward { weight: 1.0 },
         OmniPlanObjective::Approach {
@@ -292,20 +254,8 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
             .with_hidden_dim(32)
             .with_num_layers(2)
             .with_num_critics(2);
-        let mut ac = OmniActorCritic::new(ac_cfg.clone(), &mut Rng::seed(2102)).unwrap();
-        {
-            let _ng = no_grad();
-            let bins = ac.config().twohot.num_bins;
-            for nt in ac.active_critics_module().named_tensors() {
-                if nt.name.ends_with(".out.bias") {
-                    let mut b = vec![0.0f32; nt.tensor.numel()];
-                    for ch in b.chunks_mut(bins) {
-                        *ch.last_mut().unwrap() = 5.0;
-                    }
-                    nt.tensor.copy_from(&Tensor::from_vec(b, nt.tensor.dims()).unwrap()).unwrap();
-                }
-            }
-        }
+        let mut ac = new_ac(ac_cfg.clone(), 2102);
+        set_critic_bias_ends(ac.active_critics_module(), ac.config().twohot.num_bins, 5.0, false);
         ac.to_device(dev).unwrap();
         ac.eval();
 
@@ -352,47 +302,28 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
         // Exhaustive terminal Q-bootstrap lifts return + mismatched feature_dim rejected.
         let exh = OmniPlannerConfig::new(
             PlannerConfig { kind: PlannerKind::Exhaustive, horizon: 1, seed: 41, ..Default::default() },
-            vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
+            neural_obj(),
         );
-        let r0 = OmniPlanner::new(
-            model.clone_weights().unwrap(),
-            sample_1,
-            space4.clone(),
-            exh.clone().with_value_weight(0.0),
-        )
-        .unwrap()
-        .with_actor_critic(ac.clone_weights().unwrap())
-        .unwrap()
-        .plan_from_context_frames(&frames)
-        .unwrap();
-        let r1 = OmniPlanner::new(
-            model.clone_weights().unwrap(),
-            sample_1,
-            space4.clone(),
-            exh.with_value_weight(1.0).with_fast_future_rl_features(true),
-        )
-        .unwrap()
-        .with_actor_critic(ac.clone_weights().unwrap())
-        .unwrap()
-        .plan_from_context_frames(&frames)
-        .unwrap();
+        let plan_with = |pcfg: OmniPlannerConfig| {
+            OmniPlanner::new(model.clone_weights().unwrap(), sample_1, space4.clone(), pcfg)
+                .unwrap()
+                .with_actor_critic(ac.clone_weights().unwrap())
+                .unwrap()
+                .plan_from_context_frames(&frames)
+                .unwrap()
+        };
+        let r0 = plan_with(exh.clone().with_value_weight(0.0));
+        let r1 = plan_with(exh.with_value_weight(1.0).with_fast_future_rl_features(true));
         assert!(r1.expected_return > r0.expected_return + 1.0);
 
-        let mut bad_ac = OmniActorCritic::new(
-            ac_cfg.clone().with_feature_dim(ac_cfg.feature_dim + 4),
-            &mut Rng::seed(2199),
-        )
-        .unwrap();
+        let mut bad_ac = new_ac(ac_cfg.clone().with_feature_dim(ac_cfg.feature_dim + 4), 2199);
         bad_ac.to_device(dev).unwrap();
         assert!(
             OmniPlanner::new(
                 model.clone_weights().unwrap(),
                 sample_1,
                 space4.clone(),
-                OmniPlannerConfig::new(
-                    PlannerConfig::exhaustive(1),
-                    vec![OmniPlanObjective::NeuralReward { weight: 1.0 }]
-                )
+                OmniPlannerConfig::new(PlannerConfig::exhaustive(1), neural_obj())
             )
             .unwrap()
             .with_actor_critic(bad_ac)
@@ -408,22 +339,9 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     }
 
     // 2. Continuous GeoSpatial + SimNorm + V-critic across CEM/MPPI/Beam + WorldValueHead override precedence + chunked tie-breaking.
-    let cont_sp = ActionSpace::Continuous {
-        dim: 2,
-        low: vec![-1.0, -1.0],
-        high: vec![1.0, 1.0],
-        names: vec!["vx".into(), "vy".into()],
-    };
+    let cont_sp = cont_space(2, -1.0, 1.0);
     let cont_m = make_tiny_model(WorldActionConfig::Continuous { dim: 2 }, 2, 4, 2201);
-    let cont_ac = OmniActorCritic::new(
-        OmniActorCriticConfig::sota_for_model(cont_m.config())
-            .with_hidden_dim(32)
-            .with_num_layers(2)
-            .with_num_critics(2)
-            .with_twohot(SymlogTwoHot::new(21, 10.0).unwrap()),
-        &mut Rng::seed(2202),
-    )
-    .unwrap();
+    let cont_ac = new_ac(small_sota_ac_cfg(cont_m.config(), 32, 2, 2, 21), 2202);
     assert!(!cont_ac.config().use_q_critic && cont_ac.config().feature_mode == OmniRlFeatureMode::GeoSpatial);
     let mut single_c = OmniRolloutEngine::new(cont_m.clone_weights().unwrap(), sample_1, 1).unwrap();
     single_c.reset_frames(&frames, Some(1)).unwrap();
@@ -466,40 +384,26 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     }
 
     // Chunked BeamSearch policy prior tie-breaking steers to preferred Action 2.
-    let z_m = FoloOmniModel::new(
-        OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            2,
-            1,
-            WorldActionConfig::Discrete { num_actions: 3 },
-        )
-        .with_reward_done(false),
-        &mut Rng::seed(12),
-    )
-    .unwrap();
+    let z_m =
+        FoloOmniModel::new(tiny_disc_cfg([32, 32], 2, 1, 3).with_reward_done(false), &mut Rng::seed(12))
+            .unwrap();
     z_m.eval();
-    let z_ac = OmniActorCritic::new(
+    let z_ac = new_ac(
         OmniActorCriticConfig::for_model(z_m.config())
             .with_hidden_dim(16)
             .with_num_layers(1)
             .with_num_critics(2),
-        &mut Rng::seed(13),
-    )
-    .unwrap();
-    {
-        let _ng = no_grad();
-        for nt in z_ac.actor.named_tensors() {
-            if nt.name == "out.bias" {
-                nt.tensor.copy_from(&Tensor::from_vec(vec![-4.0f32, -4.0, 4.0], [3]).unwrap()).unwrap();
-            }
+        13,
+    );
+    with_named_params(&z_ac.actor, |n, p| {
+        if n == "out.bias" {
+            p.copy_from(&Tensor::from_vec(vec![-4.0f32, -4.0, 4.0], [3]).unwrap()).unwrap();
         }
-    }
+    });
     z_ac.eval();
-    let sp3 = ActionSpace::Discrete { names: vec!["a0".into(), "a1".into(), "a2".into()] };
     let mut pl_tie = OmniPlanner::from_engine(
         BatchedOmniRolloutEngine::new(z_m, sample_1, 2, 1).unwrap(),
-        sp3,
+        disc_space(3),
         OmniPlannerConfig::new(
             PlannerConfig {
                 kind: PlannerKind::BeamSearch,
@@ -508,7 +412,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
                 seed: 9,
                 ..Default::default()
             },
-            vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
+            neural_obj(),
         )
         .with_policy_prior_weight(0.5)
         .with_value_weight(0.0),
@@ -524,34 +428,27 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     // 3. Dyna collect_env_episodes preserves GeoSpatial policy guidance on OmniPlanner.
     let mcfg_a = tiny_arena_model_cfg(1, 0);
     let wm = FoloOmniModel::new(mcfg_a.clone(), &mut Rng::seed(2301)).unwrap();
-    {
-        let _ng = no_grad();
-        for (n, p) in wm.named_parameters() {
-            if n.contains("reward_done_head.reward_out.") || n.contains("reward_done_head.done_out.") {
-                p.copy_from(&Tensor::zeros(p.dims())).unwrap();
-            }
+    with_named_params(&wm, |n, p| {
+        if n.contains("reward_done_head.reward_out.") || n.contains("reward_done_head.done_out.") {
+            p.copy_from(&Tensor::zeros(p.dims())).unwrap();
         }
-    }
-    let ac_a = OmniActorCritic::new(
+    });
+    let ac_a = new_ac(
         OmniActorCriticConfig::sota_for_model(&mcfg_a)
             .with_hidden_dim(32)
             .with_num_layers(1)
             .with_num_critics(2),
-        &mut Rng::seed(2302),
-    )
-    .unwrap();
-    {
-        let _ng = no_grad();
-        for (n, p) in ac_a.actor.named_parameters() {
-            if n == "out.weight" {
-                p.copy_from(&Tensor::zeros(p.dims())).unwrap();
-            } else if n == "out.bias" {
-                let mut b = vec![-6.0f32; 9];
-                b[5] = 12.0;
-                p.copy_from(&Tensor::from_vec(b, p.dims()).unwrap()).unwrap();
-            }
+        2302,
+    );
+    with_named_params(&ac_a.actor, |n, p| {
+        if n == "out.weight" {
+            p.copy_from(&Tensor::zeros(p.dims())).unwrap();
+        } else if n == "out.bias" {
+            let mut b = vec![-6.0f32; 9];
+            b[5] = 12.0;
+            p.copy_from(&Tensor::from_vec(b, p.dims()).unwrap()).unwrap();
         }
-    }
+    });
     struct RecEnv {
         inner: Box<dyn Environment>,
         taken: Vec<Action>,
@@ -718,25 +615,8 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
 
     // 5. Explicit override precedence in both directions (VH vs AC).
     let dm = make_tiny_model(WorldActionConfig::Discrete { num_actions: 3 }, 2, 0, 901);
-    let dac = OmniActorCritic::new(
-        OmniActorCriticConfig::for_model(dm.config())
-            .with_hidden_dim(16)
-            .with_num_layers(1)
-            .with_num_critics(2)
-            .with_twohot(SymlogTwoHot::new(21, 10.0).unwrap()),
-        &mut Rng::seed(902),
-    )
-    .unwrap();
-    {
-        let _ng = no_grad();
-        for nt in dac.critics.named_tensors() {
-            if nt.name.ends_with(".out.bias") {
-                let mut b = vec![0.0f32; nt.tensor.numel()];
-                *b.last_mut().unwrap() = 4.0;
-                nt.tensor.copy_from(&Tensor::from_vec(b, nt.tensor.dims()).unwrap()).unwrap();
-            }
-        }
-    }
+    let dac = new_ac(small_ac_cfg(dm.config(), 16, 1, 2, 21), 902);
+    set_critic_bias_ends(&dac.critics, 21, 4.0, false);
     dac.eval();
     let vh = WorldValueHead::new(
         WorldValueHeadConfig::new(3).with_channels(vec![8]).with_hidden_dim(16).with_groups(4),
@@ -747,11 +627,8 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     let mut se = OmniRolloutEngine::new(dm.clone_weights().unwrap(), sample_1, 1).unwrap();
     se.reset_frames(&frames, Some(1)).unwrap();
     let st = se.fork_state();
-    let sp3b = ActionSpace::Discrete { names: vec!["a0".into(), "a1".into(), "a2".into()] };
-    let ecfg = OmniPlannerConfig::new(
-        PlannerConfig::exhaustive(1).with_seed(7),
-        vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
-    );
+    let sp3b = disc_space(3);
+    let ecfg = OmniPlannerConfig::new(PlannerConfig::exhaustive(1).with_seed(7), neural_obj());
     let mut p_vh = OmniPlanner::new(dm.clone_weights().unwrap(), sample_1, sp3b.clone(), ecfg.clone())
         .unwrap()
         .with_value_head(vh.clone_weights().unwrap())

@@ -19,7 +19,7 @@ use super::step::{
 };
 use super::val::{ValMetrics, compute_epoch_fitness};
 use super::{BestWeights, OmniTrainer, TrainDataSource};
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::objective::{NUM_LOSS_SLOTS, OmniLossValues};
 
 enum WorldEpochIter {
@@ -97,12 +97,11 @@ struct BestMeta {
 
 impl OmniTrainer {
     pub(super) fn ensure_aux_reattached(&self) -> Result<()> {
-        if self.pending_aux_resume.as_ref().is_some_and(|s| s.used_aux_vision) && self.aux_vision.is_none() {
-            return Err(OmniError::Invalid(
-                "resumed checkpoint was co-trained with an auxiliary vision dataset; reattach it via OmniTrainer::with_aux_vision_dataset before running"
-                    .into(),
-            ));
-        }
+        ensure_omni!(
+            !(self.pending_aux_resume.as_ref().is_some_and(|s| s.used_aux_vision)
+                && self.aux_vision.is_none()),
+            "resumed checkpoint was co-trained with an auxiliary vision dataset; reattach it via OmniTrainer::with_aux_vision_dataset before running"
+        );
         Ok(())
     }
 
@@ -266,55 +265,57 @@ impl OmniTrainer {
         let is_world = matches!(active, ActiveEpochIter::World { .. });
 
         let mut batch_idx = 0usize;
+        enum NextBatch {
+            World(SequenceBatch, usize, bool, bool),
+            Vision(folo_data::Batch),
+        }
         loop {
-            let next_mb = match &mut active {
+            let next_raw = match &mut active {
                 ActiveEpochIter::World { iter, prefix_offset, has_rewards, has_dones } => {
-                    let Some(batch_res) = iter.next() else { break };
-                    if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
-                        st.pending_window.clear();
-                        self.acc.zero();
-                        stopped = true;
-                        finished_epoch = false;
-                        break;
-                    }
-                    let batch = batch_res?;
-                    let b_n = batch.len();
-                    if b_n == 0 {
-                        batch_idx += 1;
-                        continue;
-                    }
-                    let p = self.forward_backward_world_microbatch(
-                        &batch,
-                        b_n as f32,
-                        *prefix_offset,
-                        steps_per_epoch,
-                        *has_rewards,
-                        *has_dones,
-                        o2m_w,
-                    )?;
-                    (p, b_n)
+                    let Some(r) = iter.next() else { break };
+                    r.map(|b| NextBatch::World(b, *prefix_offset, *has_rewards, *has_dones))
                 }
                 ActiveEpochIter::Vision { iter } => {
-                    let Some(batch_res) = iter.next() else { break };
-                    if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
-                        st.pending_window.clear();
-                        self.acc.zero();
-                        stopped = true;
-                        finished_epoch = false;
-                        break;
-                    }
-                    let batch = batch_res?;
+                    let Some(r) = iter.next() else { break };
+                    r.map(NextBatch::Vision).map_err(OmniError::from)
+                }
+            };
+            if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                st.pending_window.clear();
+                self.acc.zero();
+                stopped = true;
+                finished_epoch = false;
+                break;
+            }
+            let (pending, b_n) = match next_raw? {
+                NextBatch::World(batch, prefix_offset, has_rewards, has_dones) => {
                     let b_n = batch.len();
                     if b_n == 0 {
                         batch_idx += 1;
                         continue;
                     }
-                    let p = self.forward_backward_vision_microbatch(&batch, b_n as f32, o2m_w)?;
-                    (p, b_n)
+                    (
+                        self.forward_backward_world_microbatch(
+                            &batch,
+                            b_n as f32,
+                            prefix_offset,
+                            steps_per_epoch,
+                            has_rewards,
+                            has_dones,
+                            o2m_w,
+                        )?,
+                        b_n,
+                    )
+                }
+                NextBatch::Vision(batch) => {
+                    let b_n = batch.len();
+                    if b_n == 0 {
+                        batch_idx += 1;
+                        continue;
+                    }
+                    (self.forward_backward_vision_microbatch(&batch, b_n as f32, o2m_w)?, b_n)
                 }
             };
-
-            let (pending, b_n) = next_mb;
             st.pending_window.push((pending, b_n));
             st.epoch_samples += b_n as u64;
             st.window_samples += b_n;

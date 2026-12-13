@@ -20,7 +20,7 @@ use folo_nn::io::{FoloFile, Namespace};
 use folo_nn::{BN_EPS, Module, fuse_conv_bn};
 
 use super::checkpoint::TransferReport;
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::FoloOmniModel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -96,28 +96,24 @@ pub(super) fn transfer_from_vision_detector(
     let detect_meta = file.as_detect_metadata();
     let bn_eps = detect_meta.map_or(BN_EPS, |m| m.config.bn_eps);
     let is_fused = detect_meta.map(|m| m.fused);
-    if !bn_eps.is_finite() || bn_eps <= 0.0 {
-        return Err(OmniError::Invalid(format!(
-            "transfer_from_world_or_vision: invalid folo-vision bn_eps {bn_eps}"
-        )));
-    }
+    ensure_omni!(
+        bn_eps.is_finite() && bn_eps > 0.0,
+        "transfer_from_world_or_vision: invalid folo-vision bn_eps {bn_eps}"
+    );
 
     let by_logical = collect_source_namespace(file);
     let src_convs = discover_source_convs(file, &by_logical, is_fused)?;
 
     let all_tensors = model.named_tensors();
-    let mut tensor_by_name: HashMap<String, Tensor> = HashMap::with_capacity(all_tensors.len());
-    for nt in &all_tensors {
-        tensor_by_name.insert(nt.name.clone(), nt.tensor.clone());
-    }
+    let tensor_by_name: HashMap<String, Tensor> =
+        all_tensors.iter().map(|nt| (nt.name.clone(), nt.tensor.clone())).collect();
     let dst_convs = discover_dst_convs(&all_tensors, &tensor_by_name)?;
 
     let matches = match_convs(&dst_convs, &src_convs);
-    if matches.is_empty() {
-        return Err(OmniError::Invalid(format!(
-            "transfer_from_world_or_vision: zero compatible Conv2d tensors matched from folo-vision `.folo` file (source task `{source_task}`)"
-        )));
-    }
+    ensure_omni!(
+        !matches.is_empty(),
+        "transfer_from_world_or_vision: zero compatible Conv2d tensors matched from folo-vision `.folo` file (source task `{source_task}`)"
+    );
 
     // Stage and validate EVERY matched tensor BEFORE mutating any tensor on `model`.
     let _ng = no_grad();
@@ -126,15 +122,14 @@ pub(super) fn transfer_from_vision_detector(
         let dst = &dst_convs[dst_idx];
         let src = &src_convs[src_idx];
         let (w_f32, b_f32) = materialize_source_conv(file, &src.kind, bn_eps, &src.module_prefix)?;
-        if w_f32.dims() != dst.shape {
-            return Err(OmniError::Invalid(format!(
-                "transfer_from_world_or_vision: folded weight shape {:?} for `{}` != target `{}` shape {:?}",
-                w_f32.dims(),
-                src.module_prefix,
-                dst.weight_name,
-                dst.shape
-            )));
-        }
+        ensure_omni!(
+            w_f32.dims() == dst.shape,
+            "transfer_from_world_or_vision: folded weight shape {:?} for `{}` != target `{}` shape {:?}",
+            w_f32.dims(),
+            src.module_prefix,
+            dst.weight_name,
+            dst.shape
+        );
 
         let dst_w_tensor = &tensor_by_name[&dst.weight_name];
         let w_ready = prepare_staged_tensor(
@@ -149,17 +144,15 @@ pub(super) fn transfer_from_vision_detector(
         if let Some(ref b_t) = b_f32 {
             check_tensor_finite(b_t, &src.module_prefix, "folded bias")?;
         }
-
         if let (Some(bias_name), Some(bias_dt), Some(b_t)) = (&dst.bias_name, dst.bias_dtype, b_f32) {
-            if b_t.dims() != [dst.shape[0]] {
-                return Err(OmniError::Invalid(format!(
-                    "transfer_from_world_or_vision: folded bias shape {:?} for `{}` != target `{}` shape [{}]",
-                    b_t.dims(),
-                    src.module_prefix,
-                    bias_name,
-                    dst.shape[0]
-                )));
-            }
+            ensure_omni!(
+                b_t.dims() == [dst.shape[0]],
+                "transfer_from_world_or_vision: folded bias shape {:?} for `{}` != target `{}` shape [{}]",
+                b_t.dims(),
+                src.module_prefix,
+                bias_name,
+                dst.shape[0]
+            );
             let dst_b_tensor = &tensor_by_name[bias_name];
             let b_ready =
                 prepare_staged_tensor(b_t, bias_dt, dst_b_tensor.device(), &src.module_prefix, bias_name)?;
@@ -167,11 +160,10 @@ pub(super) fn transfer_from_vision_detector(
         }
     }
 
-    if staged.is_empty() {
-        return Err(OmniError::Invalid(format!(
-            "transfer_from_world_or_vision: zero compatible tensors staged from `.folo` file (source task `{source_task}`)"
-        )));
-    }
+    ensure_omni!(
+        !staged.is_empty(),
+        "transfer_from_world_or_vision: zero compatible tensors staged from `.folo` file (source task `{source_task}`)"
+    );
 
     let mut commit_plan = Vec::with_capacity(staged.len());
     let mut skipped_names = Vec::with_capacity(all_tensors.len().saturating_sub(staged.len()));
@@ -232,27 +224,24 @@ where
 {
     let _ng = no_grad();
     for (name, dst, src) in &plan {
-        if !dst.layout().is_non_overlapping() {
-            return Err(OmniError::Invalid(format!(
-                "transfer_from_world_or_vision: target tensor `{name}` is a broadcast/overlapping view and cannot be written"
-            )));
-        }
-        if dst.dims() != src.dims() {
-            return Err(OmniError::Invalid(format!(
-                "transfer_from_world_or_vision: staged shape {:?} != target `{name}` shape {:?}",
-                src.dims(),
-                dst.dims()
-            )));
-        }
-        if dst.dtype() != src.dtype() || dst.device() != src.device() {
-            return Err(OmniError::Invalid(format!(
-                "transfer_from_world_or_vision: staged ({}, {:?}) != target `{name}` ({}, {:?})",
-                src.dtype(),
-                src.device(),
-                dst.dtype(),
-                dst.device()
-            )));
-        }
+        ensure_omni!(
+            dst.layout().is_non_overlapping(),
+            "transfer_from_world_or_vision: target tensor `{name}` is a broadcast/overlapping view and cannot be written"
+        );
+        ensure_omni!(
+            dst.dims() == src.dims(),
+            "transfer_from_world_or_vision: staged shape {:?} != target `{name}` shape {:?}",
+            src.dims(),
+            dst.dims()
+        );
+        ensure_omni!(
+            dst.dtype() == src.dtype() && dst.device() == src.device(),
+            "transfer_from_world_or_vision: staged ({}, {:?}) != target `{name}` ({}, {:?})",
+            src.dtype(),
+            src.device(),
+            dst.dtype(),
+            dst.device()
+        );
     }
 
     let mut backups = Vec::with_capacity(plan.len());
@@ -353,50 +342,33 @@ fn verify_exact_shape(file: &FoloFile, key: &str, want: &[usize], what: &str) ->
     let info = file.info(key).ok_or_else(|| {
         OmniError::Invalid(format!("transfer_from_world_or_vision: missing {what} tensor `{key}`"))
     })?;
-    if info.shape.as_slice() != want {
-        return Err(OmniError::Invalid(format!(
-            "transfer_from_world_or_vision: {what} tensor `{key}` has shape {:?}, expected {want:?}",
-            info.shape
-        )));
-    }
+    ensure_omni!(
+        info.shape.as_slice() == want,
+        "transfer_from_world_or_vision: {what} tensor `{key}` has shape {:?}, expected {want:?}",
+        info.shape
+    );
     Ok(())
 }
 
+fn shape_fallback_role(shape: [usize; 4]) -> ConvRole {
+    match (shape[2], shape[3]) {
+        (3, 3) => ConvRole::Spatial3x3,
+        (1, 1) => ConvRole::Pointwise1x1,
+        _ => ConvRole::Other,
+    }
+}
+
 fn classify_src_role(subsystem: Subsystem, prefix: &str, shape: [usize; 4]) -> ConvRole {
-    match subsystem {
-        Subsystem::Backbone => {
-            if prefix == "backbone.stem" || prefix == "backbone.stem.conv" {
-                ConvRole::Stem
-            } else if matches!(
-                prefix,
-                "backbone.down2" | "backbone.down3" | "backbone.down4" | "backbone.down5"
-            ) {
-                ConvRole::Down
-            } else if prefix == "backbone.sppf.cv1" {
-                ConvRole::SppfCv1
-            } else if prefix == "backbone.sppf.cv2" {
-                ConvRole::SppfCv2
-            } else if shape[2] == 3 && shape[3] == 3 {
-                ConvRole::Spatial3x3
-            } else if shape[2] == 1 && shape[3] == 1 {
-                ConvRole::Pointwise1x1
-            } else {
-                ConvRole::Other
-            }
+    match (subsystem, prefix) {
+        (Subsystem::Backbone, "backbone.stem" | "backbone.stem.conv") => ConvRole::Stem,
+        (Subsystem::Backbone, "backbone.down2" | "backbone.down3" | "backbone.down4" | "backbone.down5") => {
+            ConvRole::Down
         }
-        Subsystem::Neck => {
-            if prefix == "neck.p2_proj" {
-                ConvRole::P2Proj
-            } else if matches!(prefix, "neck.down3" | "neck.down4") {
-                ConvRole::Down
-            } else if shape[2] == 3 && shape[3] == 3 {
-                ConvRole::Spatial3x3
-            } else if shape[2] == 1 && shape[3] == 1 {
-                ConvRole::Pointwise1x1
-            } else {
-                ConvRole::Other
-            }
-        }
+        (Subsystem::Backbone, "backbone.sppf.cv1") => ConvRole::SppfCv1,
+        (Subsystem::Backbone, "backbone.sppf.cv2") => ConvRole::SppfCv2,
+        (Subsystem::Neck, "neck.p2_proj") => ConvRole::P2Proj,
+        (Subsystem::Neck, "neck.down3" | "neck.down4") => ConvRole::Down,
+        _ => shape_fallback_role(shape),
     }
 }
 
@@ -599,40 +571,17 @@ fn discover_source_convs(
 }
 
 fn classify_dst_role(subsystem: Subsystem, block_prefix: &str, shape: [usize; 4]) -> ConvRole {
-    match subsystem {
-        Subsystem::Backbone => {
-            if block_prefix == "encoder.stem_conv" {
-                ConvRole::Stem
-            } else if matches!(
-                block_prefix,
-                "encoder.down1" | "encoder.down2" | "encoder.down3" | "encoder.down4" | "encoder.down5"
-            ) {
-                ConvRole::Down
-            } else if block_prefix == "encoder.sppf.cv1" {
-                ConvRole::SppfCv1
-            } else if block_prefix == "encoder.sppf.cv2" {
-                ConvRole::SppfCv2
-            } else if shape[2] == 3 && shape[3] == 3 {
-                ConvRole::Spatial3x3
-            } else if shape[2] == 1 && shape[3] == 1 {
-                ConvRole::Pointwise1x1
-            } else {
-                ConvRole::Other
-            }
-        }
-        Subsystem::Neck => {
-            if block_prefix == "neck.p2_proj" {
-                ConvRole::P2Proj
-            } else if matches!(block_prefix, "neck.down3" | "neck.down4") {
-                ConvRole::Down
-            } else if shape[2] == 3 && shape[3] == 3 {
-                ConvRole::Spatial3x3
-            } else if shape[2] == 1 && shape[3] == 1 {
-                ConvRole::Pointwise1x1
-            } else {
-                ConvRole::Other
-            }
-        }
+    match (subsystem, block_prefix) {
+        (Subsystem::Backbone, "encoder.stem_conv") => ConvRole::Stem,
+        (
+            Subsystem::Backbone,
+            "encoder.down1" | "encoder.down2" | "encoder.down3" | "encoder.down4" | "encoder.down5",
+        ) => ConvRole::Down,
+        (Subsystem::Backbone, "encoder.sppf.cv1") => ConvRole::SppfCv1,
+        (Subsystem::Backbone, "encoder.sppf.cv2") => ConvRole::SppfCv2,
+        (Subsystem::Neck, "neck.p2_proj") => ConvRole::P2Proj,
+        (Subsystem::Neck, "neck.down3" | "neck.down4") => ConvRole::Down,
+        _ => shape_fallback_role(shape),
     }
 }
 
@@ -743,13 +692,12 @@ fn match_convs(dst_convs: &[DstConv], src_convs: &[SrcConvMeta]) -> Vec<(usize, 
 
 fn load_f32(file: &FoloFile, key: &str) -> Result<Tensor> {
     let t = file.tensor(key)?;
-    if !t.dtype().is_float() {
-        return Err(OmniError::Invalid(format!(
-            "transfer_from_world_or_vision: expected floating-point tensor for `{key}`, got {}",
-            t.dtype()
-        )));
-    }
-    if t.dtype() == DType::F32 { Ok(t) } else { Ok(t.to_dtype(DType::F32)?) }
+    ensure_omni!(
+        t.dtype().is_float(),
+        "transfer_from_world_or_vision: expected floating-point tensor for `{key}`, got {}",
+        t.dtype()
+    );
+    Ok(if t.dtype() == DType::F32 { t } else { t.to_dtype(DType::F32)? })
 }
 
 fn materialize_source_conv(
@@ -801,25 +749,21 @@ fn fold_with_bn(
 }
 
 fn check_bn_var_positive(rv: &Tensor, bn_eps: f64, label: &str) -> Result<()> {
-    let vals = rv.to_vec::<f32>()?;
     let eps = bn_eps as f32;
-    for (c, &v) in vals.iter().enumerate() {
-        if !v.is_finite() || v < 0.0 || v + eps <= 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "transfer_from_world_or_vision: `{label}.bn.running_var[{c}]` = {v} yields invalid variance with eps={bn_eps}"
-            )));
-        }
+    for (c, &v) in rv.to_vec::<f32>()?.iter().enumerate() {
+        ensure_omni!(
+            v.is_finite() && v >= 0.0 && v + eps > 0.0,
+            "transfer_from_world_or_vision: `{label}.bn.running_var[{c}]` = {v} yields invalid variance with eps={bn_eps}"
+        );
     }
     Ok(())
 }
 
 fn check_tensor_finite(t_f32: &Tensor, src_label: &str, what: &str) -> Result<()> {
-    let vals_f32 = t_f32.to_vec::<f32>()?;
-    if !vals_f32.iter().all(|v| v.is_finite()) {
-        return Err(OmniError::Invalid(format!(
-            "transfer_from_world_or_vision: non-finite {what} when folding `{src_label}`"
-        )));
-    }
+    ensure_omni!(
+        t_f32.to_vec::<f32>()?.iter().all(|v| v.is_finite()),
+        "transfer_from_world_or_vision: non-finite {what} when folding `{src_label}`"
+    );
     Ok(())
 }
 
@@ -835,12 +779,10 @@ fn prepare_staged_tensor(
         t_f32
     } else {
         let c = t_f32.to_dtype(dst_dtype)?;
-        let check = c.to_dtype(DType::F32)?.to_vec::<f32>()?;
-        if !check.iter().all(|v| v.is_finite()) {
-            return Err(OmniError::Invalid(format!(
-                "transfer_from_world_or_vision: value overflowed {dst_dtype} when staging `{src_label}` into `{dst_name}`"
-            )));
-        }
+        ensure_omni!(
+            c.to_dtype(DType::F32)?.to_vec::<f32>()?.iter().all(|v| v.is_finite()),
+            "transfer_from_world_or_vision: value overflowed {dst_dtype} when staging `{src_label}` into `{dst_name}`"
+        );
         c
     };
     Ok(if cast.device() == dst_device { cast } else { cast.to_device(dst_device)? })

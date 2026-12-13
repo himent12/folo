@@ -20,10 +20,10 @@ use folo_gpu::ForwardPlans;
 use folo_vision::model::HeadMode;
 use folo_vision::nms::{Detection, NmsConfig};
 
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, check_prob_f32, ensure_omni};
 use crate::model::fast_infer::{
-    OMNI_CANDIDATE_READBACK, cached_omni_anchors_tensor, can_use_gpu_candidate_decode,
-    decode_one_image_records, gpu_detect_candidates_in_plan, host_tensor_to_f32_vec, rgb8_u8_to_neg_one_gpu,
+    cached_omni_anchors_tensor, can_use_gpu_candidate_decode, decode_cands_with_tail,
+    gpu_detect_candidates_in_plan, host_tensor_to_f32_vec, rgb8_u8_to_neg_one_gpu, slice_candidate_prefix,
     upload_rgb8_image_gpu, validated_total_anchors_for_hw,
 };
 use crate::model::ops::match_dtype;
@@ -31,8 +31,8 @@ use crate::model::{FoloOmniModel, FuturePyramid, OmniNeckFeatures, each_module_t
 use crate::rl::features::{extract_rl_features_from_parts, geospatial_static_externals};
 use crate::rl::{OmniActorCritic, OmniActorCriticConfig, OmniCriticAgg, OmniPolicyDist, OmniRlFeatureMode};
 
-use super::OmniModel;
 use super::helpers::{canonical_f32_bits, check_wasm_gpu_readback, encode_single_frame, ensure_tight_dense};
+use super::{OmniModel, map_future_pyramid, push_opt_input};
 
 type ReflexPlanKey = [u64; 16];
 
@@ -78,11 +78,7 @@ pub struct OmniReflexRunner {
 impl OmniReflexRunner {
     /// Construct a new reflex runner with validated NMS and IoU-fusion settings.
     pub fn new(nms: NmsConfig, iou_alpha: f32) -> Result<Self> {
-        if !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha) {
-            return Err(OmniError::Invalid(format!(
-                "OmniReflexRunner::new: iou_alpha must be finite and in [0.0, 1.0], got {iou_alpha}"
-            )));
-        }
+        check_prob_f32("OmniReflexRunner::new", "iou_alpha", iou_alpha)?;
         Ok(Self {
             nms,
             iou_alpha,
@@ -160,12 +156,12 @@ impl OmniReflexRunner {
         let device = omni.device();
         let dtype = omni.weight_dtype();
         let [ew, eh] = omni.config().image_size;
-        if frame.width as usize != ew || frame.height as usize != eh {
-            return Err(OmniError::Invalid(format!(
-                "OmniReflexRunner::seed_prev_n3_from_frame: frame {}x{} != {ew}x{eh}",
-                frame.width, frame.height
-            )));
-        }
+        ensure_omni!(
+            frame.width as usize == ew && frame.height as usize == eh,
+            "OmniReflexRunner::seed_prev_n3_from_frame: frame {}x{} != {ew}x{eh}",
+            frame.width,
+            frame.height
+        );
         let frame_latent =
             encode_single_frame(model, frame, device, dtype, "OmniReflexRunner::seed_prev_n3")?;
         let _ng = no_grad();
@@ -202,12 +198,12 @@ impl OmniReflexRunner {
         check_wasm_gpu_readback(device, "OmniReflexRunner::step")?;
 
         let [ew, eh] = omni.config().image_size;
-        if frame.width as usize != ew || frame.height as usize != eh {
-            return Err(OmniError::Invalid(format!(
-                "OmniReflexRunner::step: frame resolution {}x{} does not match model image_size {ew}x{eh}",
-                frame.width, frame.height
-            )));
-        }
+        ensure_omni!(
+            frame.width as usize == ew && frame.height as usize == eh,
+            "OmniReflexRunner::step: frame resolution {}x{} does not match model image_size {ew}x{eh}",
+            frame.width,
+            frame.height
+        );
         if let Some(actor_critic) = ac {
             validate_ac_compat(omni, actor_critic, device)?;
         }
@@ -240,15 +236,13 @@ impl OmniReflexRunner {
         let w_mem = (w_op / 8).max(1);
         let exp_dims = [1, mem_ch, h_mem, w_mem];
         if let Some(ref mem) = self.cached_memory {
-            if mem.device() != device || mem.dims() != exp_dims {
-                return Err(OmniError::Invalid(format!(
-                    "OmniReflexRunner: cached memory ({:?}, {:?}) incompatible with expected ({exp_dims:?}, {device:?})",
-                    mem.dims(),
-                    mem.device()
-                )));
-            }
-            let cast = match_dtype(mem, dtype)?;
-            return Ok(Some(ensure_tight_dense(&cast)?));
+            ensure_omni!(
+                mem.device() == device && mem.dims() == exp_dims,
+                "OmniReflexRunner: cached memory ({:?}, {:?}) incompatible with expected ({exp_dims:?}, {device:?})",
+                mem.dims(),
+                mem.device()
+            );
+            return Ok(Some(ensure_tight_dense(&match_dtype(mem, dtype)?)?));
         }
         let reuse_zero = self
             .zero_memory
@@ -279,25 +273,19 @@ impl OmniReflexRunner {
         let e3 = [1, spec.neck[0], h_op / 8, w_op / 8];
         let e4 = [1, spec.neck[1], h_op / 16, w_op / 16];
         let e5 = [1, spec.neck[2], h_op / 32, w_op / 32];
-        if p.f3.device() != device
-            || p.f4.device() != device
-            || p.f5.device() != device
-            || p.f3.dims() != e3
-            || p.f4.dims() != e4
-            || p.f5.dims() != e5
-        {
-            return Err(OmniError::Invalid(format!(
-                "OmniReflexRunner: cached FuturePyramid shapes ({:?}, {:?}, {:?}) or device mismatch expected ({e3:?}, {e4:?}, {e5:?}, {device:?})",
-                p.f3.dims(),
-                p.f4.dims(),
-                p.f5.dims()
-            )));
-        }
-        Ok(Some(FuturePyramid {
-            f3: ensure_tight_dense(&match_dtype(&p.f3, dtype)?)?,
-            f4: ensure_tight_dense(&match_dtype(&p.f4, dtype)?)?,
-            f5: ensure_tight_dense(&match_dtype(&p.f5, dtype)?)?,
-        }))
+        ensure_omni!(
+            p.f3.device() == device
+                && p.f4.device() == device
+                && p.f5.device() == device
+                && p.f3.dims() == e3
+                && p.f4.dims() == e4
+                && p.f5.dims() == e5,
+            "OmniReflexRunner: cached FuturePyramid shapes ({:?}, {:?}, {:?}) or device mismatch expected ({e3:?}, {e4:?}, {e5:?}, {device:?})",
+            p.f3.dims(),
+            p.f4.dims(),
+            p.f5.dims()
+        );
+        Ok(Some(map_future_pyramid(p, |t| ensure_tight_dense(&match_dtype(t, dtype)?))?))
     }
 
     fn resolve_prev_n3_input(
@@ -380,31 +368,15 @@ impl OmniReflexRunner {
 
         let mut active_inputs: Vec<&Tensor> = Vec::with_capacity(6);
         active_inputs.push(&frame_input);
-        let prior_idxs = if let Some(ref p) = prior_in {
-            let i3 = active_inputs.len();
-            active_inputs.push(&p.f3);
-            let i4 = active_inputs.len();
-            active_inputs.push(&p.f4);
-            let i5 = active_inputs.len();
-            active_inputs.push(&p.f5);
-            Some((i3, i4, i5))
-        } else {
-            None
-        };
-        let prev_n3_idx = if let Some(ref pn3) = prev_n3_in {
-            let idx = active_inputs.len();
-            active_inputs.push(pn3);
-            Some(idx)
-        } else {
-            None
-        };
-        let mem_idx = if let Some(ref m) = mem_in {
-            let idx = active_inputs.len();
-            active_inputs.push(m);
-            Some(idx)
-        } else {
-            None
-        };
+        let prior_idxs = prior_in.as_ref().map(|p| {
+            (
+                push_opt_input(&mut active_inputs, Some(&p.f3)).unwrap(),
+                push_opt_input(&mut active_inputs, Some(&p.f4)).unwrap(),
+                push_opt_input(&mut active_inputs, Some(&p.f5)).unwrap(),
+            )
+        });
+        let prev_n3_idx = push_opt_input(&mut active_inputs, prev_n3_in.as_ref());
+        let mem_idx = push_opt_input(&mut active_inputs, mem_in.as_ref());
 
         let flags: u64 = u64::from(is_pixel_identity)
             | (u64::from(used_prior) << 1)
@@ -524,26 +496,16 @@ impl OmniReflexRunner {
 
                 // 3. Optional fused OmniActorCritic policy/Q evaluation in the EXACT same command list.
                 if let Some(actor_critic) = ac {
-                    let s3 = if !used_prior && !eval_o2o {
-                        cls_maps_det[0].sigmoid()?
-                    } else {
-                        omni.detect_head.forward_p3_cls_map(&neck_raw.n3)?.sigmoid()?
-                    };
-                    let delta_n3 = if let Some(pi) = prev_n3_idx {
-                        neck_raw.n3.sub(ins[pi])?
-                    } else {
-                        Tensor::zeros_with(neck_raw.n3.dims(), neck_raw.n3.dtype(), device)?
-                    };
-                    let mem_ref = mem_idx.map(|mi| ins[mi]);
-                    let feats = extract_rl_features_from_parts(
-                        &neck_raw.n3,
-                        &s3,
-                        &delta_n3,
-                        &neck_raw.n5,
-                        mem_ref,
-                        actor_critic.config().feature_mode,
+                    let (scores_f32, val_opt_f32) = eval_reflex_ac(
+                        omni,
+                        actor_critic,
+                        &neck_raw,
+                        &cls_maps_det[0],
+                        !used_prior && !eval_o2o,
+                        prev_n3_idx.map(|pi| ins[pi]),
+                        mem_idx.map(|mi| ins[mi]),
+                        device,
                     )?;
-                    let (scores_f32, val_opt_f32) = eval_ac_in_graph(actor_critic, feats.as_tensor())?;
                     out.push(scores_f32);
                     if let Some(vf) = val_opt_f32 {
                         out.push(vf);
@@ -559,19 +521,13 @@ impl OmniReflexRunner {
 
         let mut iter = outs.into_iter();
         let det_cands = iter.next().expect("det_cands");
-        let next_prev_n3 = if track_prev_n3 { Some(iter.next().expect("next_prev_n3")) } else { None };
-        let scores_t = if has_ac { Some(iter.next().expect("policy_scores")) } else { None };
-        let val_t = if has_ac && !ac_is_q { Some(iter.next().expect("state_value")) } else { None };
+        let next_prev_n3 = track_prev_n3.then(|| iter.next().expect("next_prev_n3"));
+        let scores_t = has_ac.then(|| iter.next().expect("policy_scores"));
+        let val_t = (has_ac && !ac_is_q).then(|| iter.next().expect("state_value"));
 
         // ONE single GPU->CPU batched readback for detections + policy/Q scores + optional value!
         const W: usize = DETECT_RECORD_WORDS;
-        let cap = OMNI_CANDIDATE_READBACK.min(num_anchors);
-        let row_words = 1 + W * cap;
-        let det_cands_slice = if det_cands.dims()[1] == row_words {
-            det_cands.clone()
-        } else {
-            det_cands.narrow(1, 0, row_words)?
-        };
+        let (det_cands_slice, cap, row_words) = slice_candidate_prefix(&det_cands, num_anchors)?;
 
         let mut dl: Vec<&Tensor> = Vec::with_capacity(3);
         dl.push(&det_cands_slice);
@@ -588,34 +544,35 @@ impl OmniReflexRunner {
             .as_ref()
             .map(|_| host_tensor_to_f32_vec(&host.next().expect("scores host")))
             .transpose()?;
-        let state_value = match val_t {
-            Some(_) => {
-                let v = host_tensor_to_f32_vec(&host.next().expect("val host"))?;
-                Some(v.first().copied().unwrap_or(f32::NAN))
-            }
-            None => None,
-        };
+        let state_value = val_t
+            .as_ref()
+            .map(|_| -> Result<f32> {
+                Ok(host_tensor_to_f32_vec(&host.next().expect("val host"))?
+                    .first()
+                    .copied()
+                    .unwrap_or(f32::NAN))
+            })
+            .transpose()?;
 
         let det_n = det_cands_h[0] as usize;
-        if det_n > num_anchors {
-            return Err(OmniError::Invalid(format!(
-                "OmniReflexRunner: detect_candidates reported {det_n} candidates for {num_anchors} anchors"
-            )));
-        }
-        let detections = if det_n > cap {
-            let tail_t = det_cands.narrow(1, 1 + W * cap, W * (det_n - cap))?;
-            let tail_h = folo_gpu::download_many(&gpu_ctx, &[&tail_t])?
-                .into_iter()
-                .next()
-                .expect("det tail")
-                .to_vec::<u32>()?;
-            let mut full = Vec::with_capacity(W * det_n);
-            full.extend_from_slice(&det_cands_h[1..1 + W * cap]);
-            full.extend_from_slice(&tail_h);
-            decode_one_image_records(&full, head_mode, &self.nms)
+        ensure_omni!(
+            det_n <= num_anchors,
+            "OmniReflexRunner: detect_candidates reported {det_n} candidates for {num_anchors} anchors"
+        );
+        let tail_h = if det_n > cap {
+            let tail_t = det_cands.narrow(1, row_words, W * (det_n - cap))?;
+            Some(
+                folo_gpu::download_many(&gpu_ctx, &[&tail_t])?
+                    .into_iter()
+                    .next()
+                    .expect("det tail")
+                    .to_vec::<u32>()?,
+            )
         } else {
-            decode_one_image_records(&det_cands_h[1..1 + W * det_n], head_mode, &self.nms)
+            None
         };
+        let detections =
+            decode_cands_with_tail(&det_cands_h, tail_h.as_deref(), det_n, cap, head_mode, &self.nms);
 
         if let Some(n3) = next_prev_n3 {
             self.prev_n3 = Some(ensure_tight_dense(&n3)?);
@@ -675,32 +632,27 @@ impl OmniReflexRunner {
                 let detections = head.detections(&self.nms, self.iou_alpha)?.pop().unwrap_or_default();
 
                 let (scores_opt, val_opt, is_q) = if let Some(actor_critic) = ac {
-                    let s3 = if !used_prior && !eval_o2o {
-                        cls_maps_det[0].sigmoid()?
-                    } else {
-                        omni.detect_head.forward_p3_cls_map(&neck_raw.n3)?.sigmoid()?
-                    };
-                    let delta_n3 = match &prev_n3_in {
-                        Some(pn3) => neck_raw.n3.sub(pn3)?,
-                        None => Tensor::zeros_with(neck_raw.n3.dims(), neck_raw.n3.dtype(), device)?,
-                    };
-                    let feats = extract_rl_features_from_parts(
-                        &neck_raw.n3,
-                        &s3,
-                        &delta_n3,
-                        &neck_raw.n5,
+                    let (scores_t, val_t) = eval_reflex_ac(
+                        omni,
+                        actor_critic,
+                        &neck_raw,
+                        &cls_maps_det[0],
+                        !used_prior && !eval_o2o,
+                        prev_n3_in.as_ref(),
                         mem_in.as_ref(),
-                        actor_critic.config().feature_mode,
+                        device,
                     )?;
-                    let (scores_t, val_t) = eval_ac_in_graph(actor_critic, feats.as_tensor())?;
                     let scores_vec = scores_t.to_device(Device::Cpu)?.to_vec::<f32>()?;
-                    let val_scalar = match val_t {
-                        Some(vt) => {
-                            let vv = vt.to_device(Device::Cpu)?.to_vec::<f32>()?;
-                            Some(vv.first().copied().unwrap_or(f32::NAN))
-                        }
-                        None => None,
-                    };
+                    let val_scalar = val_t
+                        .map(|vt| -> Result<f32> {
+                            Ok(vt
+                                .to_device(Device::Cpu)?
+                                .to_vec::<f32>()?
+                                .first()
+                                .copied()
+                                .unwrap_or(f32::NAN))
+                        })
+                        .transpose()?;
                     (Some(scores_vec), val_scalar, actor_critic.config().use_q_critic)
                 } else {
                     (None, None, false)
@@ -730,71 +682,71 @@ impl OmniReflexRunner {
 }
 
 fn validate_ac_compat(omni: &FoloOmniModel, ac: &OmniActorCritic, device: Device) -> Result<()> {
-    if ac.device() != device {
-        return Err(OmniError::Invalid(format!(
-            "OmniReflexRunner: OmniActorCritic device {:?} != model device {device:?}",
-            ac.device()
-        )));
-    }
+    ensure_omni!(
+        ac.device() == device,
+        "OmniReflexRunner: OmniActorCritic device {:?} != model device {device:?}",
+        ac.device()
+    );
     let exp_dim = OmniActorCriticConfig::feature_dim_for_model_mode(omni.config(), ac.config().feature_mode);
-    if ac.config().feature_dim != exp_dim {
-        return Err(OmniError::Invalid(format!(
-            "OmniReflexRunner: OmniActorCritic feature_dim ({}) != expected model feature_dim ({exp_dim})",
-            ac.config().feature_dim
-        )));
-    }
+    ensure_omni!(
+        ac.config().feature_dim == exp_dim,
+        "OmniReflexRunner: OmniActorCritic feature_dim ({}) != expected model feature_dim ({exp_dim})",
+        ac.config().feature_dim
+    );
     Ok(())
 }
 
-fn eval_ac_in_graph(ac: &OmniActorCritic, features: &Tensor) -> Result<(Tensor, Option<Tensor>)> {
+#[allow(clippy::too_many_arguments)]
+fn eval_reflex_ac(
+    omni: &FoloOmniModel,
+    ac: &OmniActorCritic,
+    neck_raw: &OmniNeckFeatures,
+    cls3_det: &Tensor,
+    reuse_det_cls3: bool,
+    prev_n3: Option<&Tensor>,
+    mem: Option<&Tensor>,
+    device: Device,
+) -> Result<(Tensor, Option<Tensor>)> {
+    let s3 = if reuse_det_cls3 {
+        cls3_det.sigmoid()?
+    } else {
+        omni.detect_head.forward_p3_cls_map(&neck_raw.n3)?.sigmoid()?
+    };
+    let delta_n3 = match prev_n3 {
+        Some(pn3) => neck_raw.n3.sub(pn3)?,
+        None => Tensor::zeros_with(neck_raw.n3.dims(), neck_raw.n3.dtype(), device)?,
+    };
+    let feats = extract_rl_features_from_parts(
+        &neck_raw.n3,
+        &s3,
+        &delta_n3,
+        &neck_raw.n5,
+        mem,
+        ac.config().feature_mode,
+    )?;
     if ac.config().use_q_critic {
-        let q_vals = ac.predict_q_values(features)?;
-        let q_f32 = match_dtype(&q_vals, DType::F32)?;
-        return Ok((q_f32, None));
+        return Ok((match_dtype(&ac.predict_q_values(feats.as_tensor())?, DType::F32)?, None));
     }
-    let dist = ac.forward_actor(features)?;
+    let dist = ac.forward_actor(feats.as_tensor())?;
     let scores = match &dist {
         OmniPolicyDist::Discrete { .. } => dist.discrete_log_probs()?,
         OmniPolicyDist::Continuous { mean, .. } => mean.tanh()?,
     };
-    let val = ac.predict_value(features)?;
+    let val = ac.predict_value(feats.as_tensor())?;
     Ok((match_dtype(&scores, DType::F32)?, Some(match_dtype(&val, DType::F32)?)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{OmniModelConfig, OmniScale};
     use crate::rl::OmniActorCriticConfig;
+    use crate::test_util::{make_img, tiny_disc_cfg};
     use folo_core::rng::Rng;
-    use folo_world::{WorldActionConfig, image_to_neg_one_tensor};
-
-    fn synth_img(shift: usize) -> Image {
-        let mut data = vec![0u8; 32 * 32 * 3];
-        for y in 0..32 {
-            for x in 0..32 {
-                let i = (y * 32 + x) * 3;
-                data[i..i + 3].copy_from_slice(&[
-                    ((x * 5 + shift * 17) % 255) as u8,
-                    ((y * 7 + shift * 11) % 255) as u8,
-                    (((x ^ y) + shift * 23) % 255) as u8,
-                ]);
-            }
-        }
-        Image::from_raw(32, 32, data).unwrap()
-    }
+    use folo_world::image_to_neg_one_tensor;
 
     #[test]
     fn reflex_matches_direct_q_critic_state_value_prior_and_reset() {
-        let cfg = OmniModelConfig {
-            scale: OmniScale::TinyTest,
-            image_size: [32, 32],
-            num_classes: 3,
-            context_len: 2,
-            memory_channels: 4,
-            action: WorldActionConfig::Discrete { num_actions: 4 },
-            ..OmniModelConfig::default()
-        };
+        let cfg = tiny_disc_cfg(3).with_memory_channels(4);
         let model = FoloOmniModel::new(cfg.clone(), &mut Rng::seed(11)).unwrap();
         let q_ac = OmniActorCritic::new(
             OmniActorCriticConfig::sota_for_model(&cfg).with_hidden_dim(16).with_num_critics(2),
@@ -802,49 +754,40 @@ mod tests {
         )
         .unwrap();
         let nms = NmsConfig { conf: 0.05, iou: 0.5, max_det: 16, ..NmsConfig::default() };
-        let mut runner = OmniReflexRunner::new(nms.clone(), 0.25).unwrap();
-        let (img0, img1) = (synth_img(0), synth_img(3));
+        let mut runner = OmniReflexRunner::new(nms, 0.25).unwrap();
+        let (img0, img1) = (make_img(0), make_img(3));
+        let zmem = Tensor::zeros([1, 4, 4, 4]);
+        let ref_q = |img: &Image, prev_n3: Option<&Tensor>| {
+            let (_, neck, cls) = model
+                .forward_vision_inner(
+                    &image_to_neg_one_tensor(img, Device::Cpu, DType::F32).unwrap(),
+                    None,
+                    true,
+                )
+                .unwrap();
+            let dn3 = match prev_n3 {
+                Some(p) => neck.n3.sub(p).unwrap(),
+                None => Tensor::zeros(neck.n3.dims()),
+            };
+            let f = extract_rl_features_from_parts(
+                &neck.n3,
+                &cls[0].sigmoid().unwrap(),
+                &dn3,
+                &neck.n5,
+                Some(&zmem),
+                q_ac.config().feature_mode,
+            )
+            .unwrap();
+            (q_ac.predict_q_values(f.as_tensor()).unwrap().to_vec::<f32>().unwrap(), neck.n3)
+        };
 
         let out0 = runner.step(&model, Some(&q_ac), &img0).unwrap();
         assert!(out0.frame_index == 0 && out0.is_q_values && !out0.used_prior && out0.state_value.is_none());
-        let (_, neck0, cls0) = model
-            .forward_vision_inner(
-                &image_to_neg_one_tensor(&img0, Device::Cpu, DType::F32).unwrap(),
-                None,
-                true,
-            )
-            .unwrap();
-        let zmem = Tensor::zeros_with([1, 4, 4, 4], neck0.n3.dtype(), Device::Cpu).unwrap();
-        let f0 = extract_rl_features_from_parts(
-            &neck0.n3,
-            &cls0[0].sigmoid().unwrap(),
-            &Tensor::zeros_with(neck0.n3.dims(), neck0.n3.dtype(), Device::Cpu).unwrap(),
-            &neck0.n5,
-            Some(&zmem),
-            q_ac.config().feature_mode,
-        )
-        .unwrap();
-        let q0_ref = q_ac.predict_q_values(f0.as_tensor()).unwrap().to_vec::<f32>().unwrap();
+        let (q0_ref, n3_0) = ref_q(&img0, None);
         assert!(out0.policy_scores.as_ref().unwrap().iter().zip(&q0_ref).all(|(a, b)| (a - b).abs() < 1e-5));
 
         let out1 = runner.step(&model, Some(&q_ac), &img1).unwrap();
-        let (_, neck1, cls1) = model
-            .forward_vision_inner(
-                &image_to_neg_one_tensor(&img1, Device::Cpu, DType::F32).unwrap(),
-                None,
-                true,
-            )
-            .unwrap();
-        let f1 = extract_rl_features_from_parts(
-            &neck1.n3,
-            &cls1[0].sigmoid().unwrap(),
-            &neck1.n3.sub(&neck0.n3).unwrap(),
-            &neck1.n5,
-            Some(&zmem),
-            q_ac.config().feature_mode,
-        )
-        .unwrap();
-        let q1_ref = q_ac.predict_q_values(f1.as_tensor()).unwrap().to_vec::<f32>().unwrap();
+        let (q1_ref, _) = ref_q(&img1, Some(&n3_0));
         assert!(out1.policy_scores.as_ref().unwrap().iter().zip(&q1_ref).all(|(a, b)| (a - b).abs() < 1e-5));
 
         runner.reset();
@@ -863,14 +806,14 @@ mod tests {
             f5: Tensor::zeros([1, spec.neck[2], 1, 1]),
         };
         runner.set_world_prior(Some(prior), Some(Tensor::full([1, 4, 4, 4], 0.25)));
-        let ov = runner.step(&model, Some(&v_ac), &synth_img(5)).unwrap();
+        let ov = runner.step(&model, Some(&v_ac), &make_img(5)).unwrap();
         assert!(
             ov.used_prior
                 && !ov.is_q_values
                 && ov.policy_scores.as_ref().unwrap().len() == 4
                 && ov.state_value.unwrap().is_finite()
         );
-        let ono = runner.step(&model, None, &synth_img(6)).unwrap();
+        let ono = runner.step(&model, None, &make_img(6)).unwrap();
         assert!(ono.policy_scores.is_none() && ono.state_value.is_none() && ono.used_prior);
     }
 }

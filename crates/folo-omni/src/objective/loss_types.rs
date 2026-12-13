@@ -43,8 +43,7 @@ pub struct OmniLossValues {
 }
 
 impl OmniLossValues {
-    /// True if all scalar loss values are finite.
-    pub fn is_finite(&self) -> bool {
+    pub(crate) fn as_array(&self) -> [f32; NUM_LOSS_SLOTS] {
         [
             self.total,
             self.flow,
@@ -58,8 +57,11 @@ impl OmniLossValues {
             self.reward,
             self.done,
         ]
-        .iter()
-        .all(|v| v.is_finite())
+    }
+
+    /// True if all scalar loss values are finite.
+    pub fn is_finite(&self) -> bool {
+        self.as_array().iter().all(|v| v.is_finite())
     }
 }
 

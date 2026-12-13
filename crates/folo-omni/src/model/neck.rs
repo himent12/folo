@@ -10,7 +10,7 @@ use super::bridge::FuturePyramid;
 use super::encoder::{NeckInputs, PerceptionPyramid};
 use super::ops::{ConvGnSilu, GnResBlock, match_dtype, upsample_to};
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 
 /// Run `Conv1x1(cat(xs, 1), w, bias)` reading `xs` in place without materialising
 /// `Tensor::cat(xs, 1)` on GPU via [`Tensor::conv2d_act_cat`] when `xs.len() >= 2`, while using
@@ -304,32 +304,40 @@ impl OmniNeck {
         Ok(self.forward_top_down(pyr)?.0)
     }
 
-    /// Given a stacked `[c_prev (0..prev_len), c_last (prev_len..prev_len+batch)]`
-    /// [`PerceptionPyramid`], run the top-down stage once across all `prev_len + batch` rows and
-    /// the bottom-up `n4`/`n5` stage ONLY on the trailing `batch` `c_last` rows, returning
-    /// `(neck_last, n3_prev)`.
+    fn forward_pair_levels_last_with_prev_n3(
+        &self,
+        s2: &Tensor,
+        p3: &Tensor,
+        p4: &Tensor,
+        p5: &Tensor,
+        prev_len: usize,
+        batch: usize,
+    ) -> Result<(OmniNeckFeatures, Tensor)> {
+        let (n3_pair, td4_pair) = self.forward_top_down_levels(s2, p3, p4, p5)?;
+        let n3_prev = n3_pair.narrow(0, 0, prev_len)?;
+        let n3_last = n3_pair.narrow(0, prev_len, batch)?;
+        let td4_last = td4_pair.narrow(0, prev_len, batch)?;
+        let p5_last = p5.narrow(0, prev_len, batch)?;
+        let (n4_last, n5_last) = self.forward_bottom_up(&n3_last, &td4_last, &p5_last)?;
+        Ok((OmniNeckFeatures { n3: n3_last, n4: n4_last, n5: n5_last }, n3_prev))
+    }
+
     pub(crate) fn forward_pair_offset_last_with_prev_n3(
         &self,
         pyr_pair: &PerceptionPyramid,
         prev_len: usize,
         batch: usize,
     ) -> Result<(OmniNeckFeatures, Tensor)> {
-        let (n3_pair, td4_pair) = self.forward_top_down(pyr_pair)?;
-        let n3_prev = n3_pair.narrow(0, 0, prev_len)?;
-        let n3_last = n3_pair.narrow(0, prev_len, batch)?;
-        let td4_last = td4_pair.narrow(0, prev_len, batch)?;
-        let p5_last = pyr_pair.p5.narrow(0, prev_len, batch)?;
-        let (n4_last, n5_last) = self.forward_bottom_up(&n3_last, &td4_last, &p5_last)?;
-        Ok((OmniNeckFeatures { n3: n3_last, n4: n4_last, n5: n5_last }, n3_prev))
+        self.forward_pair_levels_last_with_prev_n3(
+            &pyr_pair.s2,
+            &pyr_pair.p3,
+            &pyr_pair.p4,
+            &pyr_pair.p5,
+            prev_len,
+            batch,
+        )
     }
 
-    /// Given a stacked `[c_prev (0..batch), c_last (batch..2*batch)]` [`PerceptionPyramid`], run
-    /// the top-down stage once across all `2 * batch` rows and the bottom-up `n4`/`n5` stage ONLY
-    /// on the `batch` `c_last` rows, returning `(neck_last, n3_prev)`.
-    ///
-    /// Because [`OmniNeck`] uses pure GroupNorm + SiLU (strictly per-sample independent), this is
-    /// mathematically bit-identical to running full [`Self::forward`] on all `2 * batch` rows and
-    /// discarding `c_prev`'s `n4`/`n5` while halving bottom-up neck compute and autograd memory.
     pub(crate) fn forward_pair_last_with_prev_n3(
         &self,
         pyr_pair: &PerceptionPyramid,
@@ -338,22 +346,19 @@ impl OmniNeck {
         self.forward_pair_offset_last_with_prev_n3(pyr_pair, batch, batch)
     }
 
-    /// Compact [`NeckInputs`] variant of [`Self::forward_pair_last_with_prev_n3`]: runs the
-    /// top-down stage across all `2 * batch` rows and the bottom-up `n4`/`n5` stage ONLY on the
-    /// trailing `batch` `c_last` rows.
     pub(crate) fn forward_pair_inputs_last_with_prev_n3(
         &self,
         pyr_pair: &NeckInputs,
         batch: usize,
     ) -> Result<(OmniNeckFeatures, Tensor)> {
-        let (n3_pair, td4_pair) =
-            self.forward_top_down_levels(&pyr_pair.s2, &pyr_pair.p3, &pyr_pair.p4, &pyr_pair.p5)?;
-        let n3_prev = n3_pair.narrow(0, 0, batch)?;
-        let n3_last = n3_pair.narrow(0, batch, batch)?;
-        let td4_last = td4_pair.narrow(0, batch, batch)?;
-        let p5_last = pyr_pair.p5.narrow(0, batch, batch)?;
-        let (n4_last, n5_last) = self.forward_bottom_up(&n3_last, &td4_last, &p5_last)?;
-        Ok((OmniNeckFeatures { n3: n3_last, n4: n4_last, n5: n5_last }, n3_prev))
+        self.forward_pair_levels_last_with_prev_n3(
+            &pyr_pair.s2,
+            &pyr_pair.p3,
+            &pyr_pair.p4,
+            &pyr_pair.p5,
+            batch,
+            batch,
+        )
     }
 }
 
@@ -412,14 +417,13 @@ impl PredictiveFusionLevel {
                 f.dims()
             ))
         })?;
-        if cn != self.channels || (bn, cn, hn, wn) != (bf, cf, hf, wf) {
-            return Err(OmniError::Invalid(format!(
-                "PredictiveFusionLevel: neck {:?} and future {:?} must both have {} channels and identical shapes",
-                n.dims(),
-                f.dims(),
-                self.channels
-            )));
-        }
+        ensure_omni!(
+            cn == self.channels && (bn, cn, hn, wn) == (bf, cf, hf, wf),
+            "PredictiveFusionLevel: neck {:?} and future {:?} must both have {} channels and identical shapes",
+            n.dims(),
+            f.dims(),
+            self.channels
+        );
         let f_c = match_dtype(f, n.dtype())?;
         let diff = f_c.sub(n)?;
         let abs_diff = diff.abs()?;
@@ -507,40 +511,18 @@ impl Module for PredictiveFusionGate {
 #[cfg(test)]
 mod tests {
     use folo_core::rng::Rng;
-    use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
+    use folo_core::{DType, Tensor, no_grad, with_autocast};
     use folo_nn::Module;
-    use folo_world::WorldActionConfig;
 
     use super::{OmniNeck, OmniNeckFeatures, PredictiveFusionGate};
-    use crate::config::{OmniModelConfig, OmniScale};
+    use crate::config::OmniScale;
     use crate::model::bridge::FuturePyramid;
     use crate::model::encoder::PerceptionPyramid;
-
-    fn gpu() -> Option<Device> {
-        let ctx = folo_gpu::GpuContext::shared().ok()?;
-        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-            return None;
-        }
-        folo_gpu::init().ok()
-    }
-
-    fn assert_close(got: &Tensor, want: &Tensor, tol: f32, label: &str) {
-        let g = got.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-        let w = want.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-        for (i, (&a, &b)) in g.iter().zip(&w).enumerate() {
-            assert!((a - b).abs() <= tol + tol * b.abs(), "{label}[{i}]: {a} vs {b}");
-        }
-    }
+    use crate::test_util::{assert_close, gpu, tiny_disc_cfg, to_cpu_f32};
 
     #[test]
     fn neck_pair_split_and_predictive_gate_amp_grad_scaler() {
-        let cfg = OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            3,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        );
+        let cfg = tiny_disc_cfg(3);
         let neck = OmniNeck::new(&cfg, &mut Rng::seed(1201)).unwrap();
         let spec = OmniScale::TinyTest.spec();
         let mut rng = Rng::seed(1202);
@@ -558,8 +540,8 @@ mod tests {
             let _ng = no_grad();
             (neck.forward(&pyr).unwrap(), neck.forward_pair_last_with_prev_n3(&pyr, 1).unwrap())
         };
-        assert_close(&pair.0.n4, &full.n4.narrow(0, 1, 1).unwrap(), 1e-5, "pair n4");
-        assert_close(&pair.0.n5, &full.n5.narrow(0, 1, 1).unwrap(), 1e-5, "pair n5");
+        assert_close(&pair.0.n4, &full.n4.narrow(0, 1, 1).unwrap(), 1e-5, 1e-5, "pair n4");
+        assert_close(&pair.0.n5, &full.n5.narrow(0, 1, 1).unwrap(), 1e-5, 1e-5, "pair n5");
 
         let Some(dev) = gpu() else { return };
         if !folo_core::backend::computes_f16(dev) {
@@ -596,26 +578,21 @@ mod tests {
             (fused.n3.dtype(), fused.n4.dtype(), fused.n5.dtype()),
             (DType::F16, DType::F16, DType::F16)
         );
-        let loss = fused
-            .n3
-            .to_dtype(DType::F32)
+        let sq = |t: &Tensor| t.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap();
+        let loss = sq(&fused.n3)
+            .add(&sq(&fused.n4))
             .unwrap()
-            .square()
-            .unwrap()
-            .mean_all()
-            .unwrap()
-            .add(&fused.n4.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap())
-            .unwrap()
-            .add(&fused.n5.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap())
+            .add(&sq(&fused.n5))
             .unwrap()
             .mul_scalar(65_536.0)
             .unwrap();
         let grads = loss.backward().unwrap();
         for p in [&gate.p3.gamma, &gate.p4.gamma, &gate.p5.gamma] {
             let g = grads.get(p).unwrap();
-            assert_eq!(g.dtype(), DType::F32);
-            let v = g.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-            assert!(v.iter().all(|x| x.is_finite()) && v.iter().any(|x| x.abs() > 0.0));
+            let v = to_cpu_f32(g);
+            assert!(
+                g.dtype() == DType::F32 && v.iter().all(|x| x.is_finite()) && v.iter().any(|x| x.abs() > 0.0)
+            );
         }
     }
 }

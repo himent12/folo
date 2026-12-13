@@ -18,16 +18,16 @@ use folo_omni::rl::simnorm;
 use folo_omni::{
     BatchedOmniRolloutEngine, FoloOmniModel, FuturePyramid, LatentOmniModel, OMNI_RL_FAMILY,
     OMNI_RL_FORMAT_SPEC, OmniActorCritic, OmniActorCriticConfig, OmniActorCriticMeta, OmniError,
-    OmniModelConfig, OmniPlannerConfig, OmniPolicyDist, OmniRlEpisode, OmniRlTrainConfig, OmniRlTrainer,
-    OmniRolloutEngine, OmniScale, ReturnNormalizer, extract_rl_features_from_batched_state,
-    extract_rl_features_from_ctx, extract_rl_features_from_future, extract_rl_features_from_state,
-    load_omni_actor_critic, load_omni_actor_critic_from_bytes, save_omni_actor_critic,
-    write_omni_actor_critic_to_bytes,
+    OmniPlannerConfig, OmniPolicyDist, OmniRlEpisode, OmniRlTrainConfig, OmniRlTrainer, OmniRolloutEngine,
+    ReturnNormalizer, extract_rl_features_from_batched_state, extract_rl_features_from_ctx,
+    extract_rl_features_from_future, extract_rl_features_from_state, load_omni_actor_critic,
+    load_omni_actor_critic_from_bytes, save_omni_actor_critic, write_omni_actor_critic_to_bytes,
 };
 
 use super::{
-    assert_close, gpu, make_arena_world_ds, make_synthetic_episode, make_test_image, make_tiny_model,
-    perturb_zero_inits, sample_1_det, tiny_arena_model_cfg,
+    assert_close, disc_space, gpu, make_arena_world_ds, make_synthetic_episode, make_test_image,
+    make_tiny_model, neural_obj, new_ac, perturb_zero_inits, sample_1_det, small_ac_cfg, small_sota_ac_cfg,
+    tiny_arena_model_cfg, tiny_disc_cfg, with_named_params,
 };
 
 #[test]
@@ -44,26 +44,12 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
     for dev in devs {
         let mut rng = Rng::seed(202);
         let vae = WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(8), &mut rng).unwrap();
-        let mcfg = OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [128, 128],
-            classes.len(),
-            2,
-            WorldActionConfig::Discrete { num_actions: 9 },
-        )
-        .with_class_names(classes.clone())
-        .with_latent(4, 4);
+        let mcfg = tiny_disc_cfg([128, 128], classes.len(), 2, 9)
+            .with_class_names(classes.clone())
+            .with_latent(4, 4);
         let omni = FoloOmniModel::new(mcfg.clone(), &mut rng).unwrap();
         perturb_zero_inits(&omni, &mut rng);
-        let ac = OmniActorCritic::new(
-            OmniActorCriticConfig::for_model(&mcfg)
-                .with_hidden_dim(24)
-                .with_num_layers(1)
-                .with_num_critics(2)
-                .with_twohot(SymlogTwoHot::new(21, 10.0).unwrap()),
-            &mut Rng::seed(203),
-        )
-        .unwrap();
+        let ac = new_ac(small_ac_cfg(&mcfg, 24, 1, 2, 21), 203);
         let mut tr = OmniRlTrainer::with_actor_critic(
             LatentOmniModel::new(omni, vae).unwrap(),
             ac,
@@ -92,25 +78,15 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
     }
 
     // 2. Offline critic grounding applies exact ObjectAwareBranchScorer reward scale (10x) & unrewarded object objectives.
-    let mcfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        2,
-        1,
-        WorldActionConfig::Discrete { num_actions: 2 },
-    )
-    .with_class_names(vec!["player".into(), "star".into()]);
+    let mcfg = tiny_disc_cfg([32, 32], 2, 1, 2).with_class_names(vec!["player".into(), "star".into()]);
     let m_rew = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(301)).unwrap();
-    {
-        let _ng = no_grad();
-        for (n, p) in m_rew.named_parameters() {
-            if n == "dynamics.reward_done_head.reward_out.weight" {
-                p.copy_from(&Tensor::zeros(p.dims())).unwrap();
-            } else if n == "dynamics.reward_done_head.reward_out.bias" {
-                p.copy_from(&Tensor::full(p.dims(), symlog_f32(1.0))).unwrap();
-            }
+    with_named_params(&m_rew, |n, p| {
+        if n == "dynamics.reward_done_head.reward_out.weight" {
+            p.copy_from(&Tensor::zeros(p.dims())).unwrap();
+        } else if n == "dynamics.reward_done_head.reward_out.bias" {
+            p.copy_from(&Tensor::full(p.dims(), symlog_f32(1.0))).unwrap();
         }
-    }
+    });
     let ep = OmniRlEpisode {
         num_frames: 4,
         frame_shape: [3, 32, 32],
@@ -120,12 +96,8 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
         rewards: Some(vec![1.0; 3]),
         dones: vec![DoneFlag::Terminated; 3],
     };
-    let sp2 = ActionSpace::Discrete { names: vec!["a0".into(), "a1".into()] };
-    let ac_cfg = OmniActorCriticConfig::for_model(&mcfg)
-        .with_hidden_dim(24)
-        .with_num_layers(1)
-        .with_num_critics(2)
-        .with_twohot(SymlogTwoHot::new(31, 10.0).unwrap());
+    let sp2 = disc_space(2);
+    let ac_cfg = small_ac_cfg(&mcfg, 24, 1, 2, 31);
     let mut bcfg = OmniRlTrainConfig::default()
         .with_iterations(25)
         .with_batch_size(4)
@@ -136,38 +108,27 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
         .with_sample(sample_1)
         .with_seed(303);
     bcfg.critic_slow_reg = 0.0;
-    let v_imag = *OmniRlTrainer::from_episodes(
-        m_rew.clone_weights().unwrap(),
-        OmniActorCritic::new(ac_cfg.clone(), &mut Rng::seed(302)).unwrap(),
-        sp2.clone(),
-        bcfg.clone().with_offline_critic_weight(0.0),
-        vec![ep.clone()],
-    )
-    .unwrap()
-    .train()
-    .unwrap()
-    .mean_critic_values
-    .last()
-    .unwrap();
-    let v_off = *OmniRlTrainer::from_episodes(
-        m_rew.clone_weights().unwrap(),
-        OmniActorCritic::new(ac_cfg.clone(), &mut Rng::seed(302)).unwrap(),
-        sp2.clone(),
-        bcfg.with_offline_critic_weight(10.0),
-        vec![ep.clone()],
-    )
-    .unwrap()
-    .train()
-    .unwrap()
-    .mean_critic_values
-    .last()
-    .unwrap();
-    assert!((v_imag - 10.0).abs() < 1.5 && (v_off - 10.0).abs() < 1.5);
+    let run_off = |w: f32| {
+        *OmniRlTrainer::from_episodes(
+            m_rew.clone_weights().unwrap(),
+            new_ac(ac_cfg.clone(), 302),
+            sp2.clone(),
+            bcfg.clone().with_offline_critic_weight(w),
+            vec![ep.clone()],
+        )
+        .unwrap()
+        .train()
+        .unwrap()
+        .mean_critic_values
+        .last()
+        .unwrap()
+    };
+    assert!((run_off(0.0) - 10.0).abs() < 1.5 && (run_off(10.0) - 10.0).abs() < 1.5);
     let mut unrew = ep;
     unrew.rewards = None;
     let rep_obj = OmniRlTrainer::from_episodes(
         m_rew,
-        OmniActorCritic::new(ac_cfg, &mut Rng::seed(305)).unwrap(),
+        new_ac(ac_cfg, 305),
         sp2,
         OmniRlTrainConfig::default()
             .with_iterations(2)
@@ -191,11 +152,7 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
     perturb_zero_inits(&am, &mut Rng::seed(803));
     let mut tr = OmniRlTrainer::new(
         am,
-        OmniActorCriticConfig::for_model(&amcfg)
-            .with_hidden_dim(24)
-            .with_num_layers(1)
-            .with_num_critics(2)
-            .with_twohot(SymlogTwoHot::new(21, 10.0).unwrap()),
+        small_ac_cfg(&amcfg, 24, 1, 2, 21),
         OmniRlTrainConfig::default()
             .with_iterations(2)
             .with_batch_size(2)
@@ -230,7 +187,7 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
             seed: 5,
             ..Default::default()
         },
-        vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
+        neural_obj(),
     );
     assert_eq!(
         tr.collect_env_episodes(hi_env.as_mut(), 1, 3, true, Some(&pcfg)).unwrap().total_pool_episodes,
@@ -242,15 +199,8 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
     if let Some(dev) = gpu()
         && folo_core::backend::computes_f16(dev)
     {
-        let fmcfg = OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            2,
-            2,
-            WorldActionConfig::Discrete { num_actions: 3 },
-        )
-        .with_class_names(vec!["player".into(), "star".into()]);
-        let sp3 = ActionSpace::Discrete { names: vec!["a0".into(), "a1".into(), "a2".into()] };
+        let fmcfg = tiny_disc_cfg([32, 32], 2, 2, 3).with_class_names(vec!["player".into(), "star".into()]);
+        let sp3 = disc_space(3);
         let fep = make_synthetic_episode(4, 3, 0.2);
         for (geo_q, use_fp) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut rng = Rng::seed(9101);
@@ -258,22 +208,13 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
             perturb_zero_inits(&m, &mut rng);
             m.to_dtype(DType::F16).unwrap();
             let ac_c = if geo_q {
-                OmniActorCriticConfig::sota_for_model(&fmcfg)
-                    .with_hidden_dim(24)
-                    .with_num_layers(1)
-                    .with_num_critics(2)
-                    .with_simnorm_groups(4)
-                    .with_twohot(SymlogTwoHot::new(21, 10.0).unwrap())
+                small_sota_ac_cfg(&fmcfg, 24, 1, 2, 21).with_simnorm_groups(4)
             } else {
-                OmniActorCriticConfig::for_model(&fmcfg)
-                    .with_hidden_dim(24)
-                    .with_num_layers(1)
-                    .with_num_critics(2)
-                    .with_twohot(SymlogTwoHot::new(21, 10.0).unwrap())
+                small_ac_cfg(&fmcfg, 24, 1, 2, 21)
             };
             let rep = OmniRlTrainer::from_episodes(
                 m,
-                OmniActorCritic::new(ac_c, &mut Rng::seed(9102)).unwrap(),
+                new_ac(ac_c, 9102),
                 sp3.clone(),
                 OmniRlTrainConfig::sota()
                     .with_iterations(2)
@@ -393,26 +334,19 @@ fn validation_guards_continuous_precision_and_provenance() {
     };
     let near_hi: f32 = 0.999_999_5;
     let exact_u = (0.5 * ((f64::from(near_hi) + 1.0) / (1.0 - f64::from(near_hi))).ln()) as f32;
-    let v_t = d1
-        .log_prob_continuous(&Tensor::from_slice(&[near_hi], [1, 1]).unwrap(), &s1)
-        .unwrap()
-        .to_vec::<f32>()
-        .unwrap()[0];
+    let lp1 = |d: &OmniPolicyDist, v: f32, sp: &ActionSpace| {
+        d.log_prob_continuous(&Tensor::from_slice(&[v], [1, 1]).unwrap(), sp)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()[0]
+    };
+    let v_t = lp1(&d1, near_hi, &s1);
     let v_r = d1
         .log_prob_continuous_raw(&Tensor::from_slice(&[exact_u], [1, 1]).unwrap(), &s1)
         .unwrap()
         .to_vec::<f32>()
         .unwrap()[0];
-    let v_lo = d1
-        .log_prob_continuous(&Tensor::from_slice(&[-1.0f32], [1, 1]).unwrap(), &s1)
-        .unwrap()
-        .to_vec::<f32>()
-        .unwrap()[0];
-    let v_hi = d1
-        .log_prob_continuous(&Tensor::from_slice(&[1.0f32], [1, 1]).unwrap(), &s1)
-        .unwrap()
-        .to_vec::<f32>()
-        .unwrap()[0];
+    let (v_lo, v_hi) = (lp1(&d1, -1.0, &s1), lp1(&d1, 1.0, &s1));
     assert!((v_t - v_r).abs() < 1e-3 && v_lo.is_finite() && (v_lo - v_hi).abs() < 1e-3 && v_hi < v_t);
     let unit_s = ActionSpace::Continuous { dim: 1, low: vec![0.0], high: vec![1.0], names: vec!["t".into()] };
     let d1_std = OmniPolicyDist::Continuous {
@@ -421,17 +355,7 @@ fn validation_guards_continuous_precision_and_provenance() {
         log_std_min: -5.0,
         log_std_max: 2.0,
     };
-    let v0 = d1_std
-        .log_prob_continuous(&Tensor::from_slice(&[0.0f32], [1, 1]).unwrap(), &unit_s)
-        .unwrap()
-        .to_vec::<f32>()
-        .unwrap()[0];
-    let v1 = d1_std
-        .log_prob_continuous(&Tensor::from_slice(&[1.0f32], [1, 1]).unwrap(), &unit_s)
-        .unwrap()
-        .to_vec::<f32>()
-        .unwrap()[0];
-    assert!((v0 - v1).abs() < 1e-4);
+    assert!((lp1(&d1_std, 0.0, &unit_s) - lp1(&d1_std, 1.0, &unit_s)).abs() < 1e-4);
     for oob in [1.0001f32, -1.0001, f32::NAN] {
         assert!(d1.log_prob_continuous(&Tensor::from_slice(&[oob], [1, 1]).unwrap(), &s1).is_err());
     }

@@ -8,7 +8,9 @@ use folo_api::{OmniModelSummary, OmniScale as ApiOmniScale};
 use folo_world::{WorldActionConfig, WorldModelConfig, WorldScale};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{OmniError, Result, check_mul_usize, check_prob_f32, check_range_usize};
+use crate::error::{
+    OmniError, Result, builder_setters, check_mul_usize, check_prob_f32, check_range_usize, ensure_omni,
+};
 
 /// Maximum recurrent spatial memory width (`memory_channels`), matching `folo-world`.
 const MAX_MEMORY_CHANNELS: usize = 512;
@@ -324,52 +326,29 @@ impl OmniModelConfig {
         }
     }
 
-    /// Set class names (must match `num_classes` when non-empty).
-    pub fn with_class_names(mut self, names: Vec<String>) -> Self {
-        self.class_names = names;
-        self
-    }
-
-    /// Set recurrent spatial bottleneck memory channels (`0` disables `SpatialMemoryCell`).
-    pub fn with_memory_channels(mut self, channels: usize) -> Self {
-        self.memory_channels = channels;
-        self
-    }
-
-    /// Enable or disable the auxiliary symlog reward and 2-class done head.
-    pub fn with_reward_done(mut self, on: bool) -> Self {
-        self.predict_reward_done = on;
-        self
-    }
-
-    /// Set DFL bins per side (`reg_max >= 2`).
-    pub fn with_reg_max(mut self, reg_max: usize) -> Self {
-        self.reg_max = reg_max;
-        self
-    }
-
-    /// Enable or disable the separate geometric IoU quality head branch.
-    pub fn with_iou_head(mut self, on: bool) -> Self {
-        self.iou_head = on;
-        self
-    }
-
-    /// Enable or disable the NMS-free `PeakSuppress` O2O classification branch.
-    pub fn with_o2o_head(mut self, on: bool) -> Self {
-        self.o2o_head = on;
-        self
-    }
-
-    /// Enable or disable Vision → World `ObjectPriorInjector`.
-    pub fn with_object_prior(mut self, on: bool) -> Self {
-        self.object_prior = on;
-        self
-    }
-
-    /// Enable or disable World → Vision `PredictiveFusionGate`.
-    pub fn with_predictive_fusion(mut self, on: bool) -> Self {
-        self.predictive_fusion = on;
-        self
+    builder_setters! {
+        /// Set class names (must match `num_classes` when non-empty).
+        with_class_names(class_names: Vec<String>);
+        /// Set recurrent spatial bottleneck memory channels (`0` disables `SpatialMemoryCell`).
+        with_memory_channels(memory_channels: usize);
+        /// Enable or disable the auxiliary symlog reward and 2-class done head.
+        with_reward_done(predict_reward_done: bool);
+        /// Set DFL bins per side (`reg_max >= 2`).
+        with_reg_max(reg_max: usize);
+        /// Enable or disable the separate geometric IoU quality head branch.
+        with_iou_head(iou_head: bool);
+        /// Enable or disable the NMS-free `PeakSuppress` O2O classification branch.
+        with_o2o_head(o2o_head: bool);
+        /// Enable or disable Vision → World `ObjectPriorInjector`.
+        with_object_prior(object_prior: bool);
+        /// Enable or disable World → Vision `PredictiveFusionGate`.
+        with_predictive_fusion(predictive_fusion: bool);
+        /// Set maximum training context noise `tau_max` in `[0.0, 1.0]`.
+        with_max_context_noise(max_context_noise: f32);
+        /// Enable or disable activation checkpointing.
+        with_grad_checkpoint(grad_checkpoint: bool);
+        /// Set maximum precomputed 2-D RoPE bottleneck grid side.
+        with_max_grid_hw(max_grid_hw: usize);
     }
 
     /// Configure latent-space operation paired with a [`folo_world::SpatialCodec`] of
@@ -378,24 +357,6 @@ impl OmniModelConfig {
         self.latent_space = true;
         self.latent_channels = latent_channels;
         self.latent_downsample = latent_downsample;
-        self
-    }
-
-    /// Set maximum training context noise `tau_max` in `[0.0, 1.0]`.
-    pub fn with_max_context_noise(mut self, tau_max: f32) -> Self {
-        self.max_context_noise = tau_max;
-        self
-    }
-
-    /// Enable or disable activation checkpointing.
-    pub fn with_grad_checkpoint(mut self, on: bool) -> Self {
-        self.grad_checkpoint = on;
-        self
-    }
-
-    /// Set maximum precomputed 2-D RoPE bottleneck grid side.
-    pub fn with_max_grid_hw(mut self, max_grid_hw: usize) -> Self {
-        self.max_grid_hw = max_grid_hw;
         self
     }
 
@@ -462,13 +423,12 @@ impl OmniModelConfig {
     pub fn validate(&self) -> Result<()> {
         const C: &str = "OmniModelConfig";
         check_range_usize(C, "num_classes", self.num_classes, 1, MAX_NUM_CLASSES)?;
-        if !self.class_names.is_empty() && self.class_names.len() != self.num_classes {
-            return Err(OmniError::Invalid(format!(
-                "{C}: class_names length ({}) must be empty or match num_classes ({})",
-                self.class_names.len(),
-                self.num_classes
-            )));
-        }
+        ensure_omni!(
+            self.class_names.is_empty() || self.class_names.len() == self.num_classes,
+            "{C}: class_names length ({}) must be empty or match num_classes ({})",
+            self.class_names.len(),
+            self.num_classes
+        );
         check_range_usize(C, "context_len", self.context_len, 1, MAX_CONTEXT_LEN)?;
         check_range_usize(C, "reg_max", self.reg_max, 2, MAX_REG_MAX)?;
         check_range_usize(C, "latent_channels", self.latent_channels, 1, MAX_LATENT_CHANNELS)?;
@@ -480,63 +440,59 @@ impl OmniModelConfig {
         check_mul_usize(C, "dynamics_in_channels", ctx_plus_1, self.latent_channels)?;
 
         let [w, h] = self.image_size;
-        if u32::try_from(w).is_err() || u32::try_from(h).is_err() {
-            return Err(OmniError::Invalid(format!("{C}: image_size [{w}, {h}] exceeds u32::MAX")));
-        }
+        ensure_omni!(
+            u32::try_from(w).is_ok() && u32::try_from(h).is_ok(),
+            "{C}: image_size [{w}, {h}] exceeds u32::MAX"
+        );
         if self.latent_space {
-            if self.latent_downsample == 0
-                || 32usize.checked_mul(self.latent_downsample).and_then(|v| u32::try_from(v).ok()).is_none()
-            {
-                return Err(OmniError::Invalid(format!(
-                    "{C}: latent_downsample must be in 1..={}, got {}",
-                    u32::MAX / 32,
-                    self.latent_downsample
-                )));
-            }
-            if !w.is_multiple_of(self.latent_downsample) || !h.is_multiple_of(self.latent_downsample) {
-                return Err(OmniError::Invalid(format!(
-                    "{C}: image_size [{w}, {h}] must be divisible by latent_downsample {}",
-                    self.latent_downsample
-                )));
-            }
+            ensure_omni!(
+                self.latent_downsample > 0
+                    && 32usize
+                        .checked_mul(self.latent_downsample)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .is_some(),
+                "{C}: latent_downsample must be in 1..={}, got {}",
+                u32::MAX / 32,
+                self.latent_downsample
+            );
+            ensure_omni!(
+                w.is_multiple_of(self.latent_downsample) && h.is_multiple_of(self.latent_downsample),
+                "{C}: image_size [{w}, {h}] must be divisible by latent_downsample {}",
+                self.latent_downsample
+            );
         } else {
-            if self.latent_channels != 3 {
-                return Err(OmniError::Invalid(format!(
-                    "{C}: pixel mode requires latent_channels=3, got {} (set latent_space=true for latent models)",
-                    self.latent_channels
-                )));
-            }
-            if self.latent_downsample != 1 {
-                return Err(OmniError::Invalid(format!(
-                    "{C}: pixel mode requires latent_downsample=1, got {}",
-                    self.latent_downsample
-                )));
-            }
+            ensure_omni!(
+                self.latent_channels == 3,
+                "{C}: pixel mode requires latent_channels=3, got {} (set latent_space=true for latent models)",
+                self.latent_channels
+            );
+            ensure_omni!(
+                self.latent_downsample == 1,
+                "{C}: pixel mode requires latent_downsample=1, got {}",
+                self.latent_downsample
+            );
         }
         let [op_w, op_h] = self.operating_size();
-        if op_w < 32 || op_h < 32 || !op_w.is_multiple_of(32) || !op_h.is_multiple_of(32) {
-            return Err(OmniError::Invalid(format!(
-                "{C}: operating size {op_w}x{op_h} (from {w}x{h} / {}) must be >= 32 and divisible by 32",
-                self.effective_downsample()
-            )));
-        }
+        ensure_omni!(
+            op_w >= 32 && op_h >= 32 && op_w.is_multiple_of(32) && op_h.is_multiple_of(32),
+            "{C}: operating size {op_w}x{op_h} (from {w}x{h} / {}) must be >= 32 and divisible by 32",
+            self.effective_downsample()
+        );
 
         self.action.validate()?;
-        if self.action.size() > MAX_ACTION_SIZE {
-            return Err(OmniError::Invalid(format!(
-                "{C}: action size ({}) exceeds MAX_ACTION_SIZE ({MAX_ACTION_SIZE})",
-                self.action.size()
-            )));
-        }
+        ensure_omni!(
+            self.action.size() <= MAX_ACTION_SIZE,
+            "{C}: action size ({}) exceeds MAX_ACTION_SIZE ({MAX_ACTION_SIZE})",
+            self.action.size()
+        );
         check_prob_f32(C, "max_context_noise", self.max_context_noise)?;
         check_range_usize(C, "max_grid_hw", self.max_grid_hw, 1, MAX_GRID_HW)?;
         let need_grid = op_w.max(op_h) / 8;
-        if self.max_grid_hw < need_grid {
-            return Err(OmniError::Invalid(format!(
-                "{C}: max_grid_hw ({}) must be >= max(op_W, op_H) / 8 ({need_grid})",
-                self.max_grid_hw
-            )));
-        }
+        ensure_omni!(
+            self.max_grid_hw >= need_grid,
+            "{C}: max_grid_hw ({}) must be >= max(op_W, op_H) / 8 ({need_grid})",
+            self.max_grid_hw
+        );
 
         let spec = self.scale.spec();
         // Checked arithmetic for derived bridge and reward/done head input widths.
@@ -561,11 +517,10 @@ impl OmniModelConfig {
                 }
             })
             .is_some();
-        if !bridge_spatial_ok || !bridge_global_ok || !reward_head_ok {
-            return Err(OmniError::Invalid(
-                "OmniModelConfig: derived bridge or reward/done channel count overflows usize".into(),
-            ));
-        }
+        ensure_omni!(
+            bridge_spatial_ok && bridge_global_ok && reward_head_ok,
+            "{C}: derived bridge or reward/done channel count overflows usize"
+        );
         for &c in spec
             .encoder
             .iter()
@@ -573,37 +528,31 @@ impl OmniModelConfig {
             .chain(spec.dynamics.iter())
             .chain([spec.c_box, spec.c_cls].iter())
         {
-            if c == 0 || !c.is_multiple_of(spec.groups) {
-                return Err(OmniError::Invalid(format!(
-                    "OmniModelConfig: scale {:?} width {c} is not divisible by groups {}",
-                    self.scale, spec.groups
-                )));
-            }
+            ensure_omni!(
+                c > 0 && c.is_multiple_of(spec.groups),
+                "{C}: scale {:?} width {c} is not divisible by groups {}",
+                self.scale,
+                spec.groups
+            );
         }
         for (label, c) in [("encoder.p5", spec.encoder[5]), ("dynamics.mid", spec.dynamics[3])] {
-            if spec.attn_heads == 0
-                || !c.is_multiple_of(spec.attn_heads)
-                || !(c / spec.attn_heads).is_multiple_of(4)
-            {
-                return Err(OmniError::Invalid(format!(
-                    "OmniModelConfig: scale {:?} {label} head_dim must be divisible by 4 for RoPE2d",
-                    self.scale
-                )));
-            }
+            ensure_omni!(
+                spec.attn_heads > 0
+                    && c.is_multiple_of(spec.attn_heads)
+                    && (c / spec.attn_heads).is_multiple_of(4),
+                "{C}: scale {:?} {label} head_dim must be divisible by 4 for RoPE2d",
+                self.scale
+            );
         }
-
         if self.memory_channels > 0 {
             let group_align = spec.groups.min(self.memory_channels);
-            if self.memory_channels < 4
-                || self.memory_channels > MAX_MEMORY_CHANNELS
-                || !self.memory_channels.is_multiple_of(4)
-                || !self.memory_channels.is_multiple_of(group_align)
-            {
-                return Err(OmniError::Invalid(format!(
-                    "OmniModelConfig: memory_channels must be 0 or a multiple of 4 and {group_align} in 4..={MAX_MEMORY_CHANNELS}, got {}",
-                    self.memory_channels
-                )));
-            }
+            ensure_omni!(
+                (4..=MAX_MEMORY_CHANNELS).contains(&self.memory_channels)
+                    && self.memory_channels.is_multiple_of(4)
+                    && self.memory_channels.is_multiple_of(group_align),
+                "{C}: memory_channels must be 0 or a multiple of 4 and {group_align} in 4..={MAX_MEMORY_CHANNELS}, got {}",
+                self.memory_channels
+            );
         }
         Ok(())
     }

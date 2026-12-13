@@ -9,11 +9,11 @@ use folo_vision::model::v2::{DEFAULT_IOU_FUSION_ALPHA, space_to_depth_2x2};
 use folo_vision::nms::NmsConfig;
 use folo_world::WorldActionConfig;
 
-use folo_omni::{OmniModelConfig, OmniNeck, OmniNeckFeatures, OmniScale, PerceptionPyramid};
+use folo_omni::{OmniNeck, OmniNeckFeatures, OmniScale, PerceptionPyramid};
 
 use super::{
     assert_bits_eq, assert_max_abs, clone_eval_on, gpu, gpu_plan_lock, gpu_supports_f16, make_test_image,
-    make_tiny_model, max_and_mean_abs_diff, to_cpu_f32,
+    make_tiny_model, max_and_mean_abs_diff, tiny_disc_cfg, to_cpu_f32,
 };
 
 fn ref_cast(t: &Tensor, dt: DType) -> Tensor {
@@ -130,13 +130,7 @@ fn neck_loss(out: &OmniNeckFeatures, w: &[Tensor; 3], mean: bool) -> Tensor {
 
 #[test]
 fn omni_neck_algebra_forward_autograd_amp_and_gpu_plans() {
-    let cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        3,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    );
+    let cfg = tiny_disc_cfg([32, 32], 3, 2, 4);
     let mut rng = Rng::seed(2010);
     let neck = OmniNeck::new(&cfg, &mut rng).unwrap();
     neck.eval();

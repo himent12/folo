@@ -3,29 +3,20 @@
 
 use folo_core::rng::Rng;
 use folo_core::{Tensor, no_grad};
-use folo_data::world::FrameBox;
 use folo_nn::{EmaPowerConfig, ModelEma, Module};
 use folo_omni::objective::{scale_grad, scale_perception_ctx_grad};
-use folo_omni::{FoloOmniModel, OmniModelConfig, OmniObjective, OmniObjectiveConfig, OmniScale};
-use folo_world::WorldActionConfig;
+use folo_omni::{OmniObjective, OmniObjectiveConfig};
 
-use crate::common::assert_bits_eq;
-use crate::{find_param, perturb_zero_inits, tiny_arena_model_cfg};
-
-fn mk_box(class_id: u32, cx: f32, cy: f32, w: f32, h: f32) -> FrameBox {
-    FrameBox { class_id, cx, cy, w, h }
-}
-
-fn assert_grad_nonzero(grads: &folo_core::Grads, p: &Tensor, min_abs: f32, label: &str) {
-    let g = grads.get(p).unwrap_or_else(|| panic!("missing grad on {label}")).to_vec::<f32>().unwrap();
-    assert!(g.iter().all(|v| v.is_finite()), "non-finite grad on {label}");
-    assert!(g.iter().any(|v| v.abs() > min_abs), "zero grad on {label}");
-}
+use crate::common::{assert_bits_eq, tiny_disc_cfg};
+use crate::{
+    assert_grad_nonzero, find_param, joint_step_opt, mk_box, new_model, perturb_zero_inits,
+    tiny_arena_model_cfg,
+};
 
 #[test]
 fn causal_priors_high_t_calibration_and_context_corrupt_have_zero_x1_leakage() {
-    let mcfg = tiny_arena_model_cfg(2, 8).with_reward_done(false).with_predictive_fusion(true);
-    let model = FoloOmniModel::new(mcfg, &mut Rng::seed(701)).unwrap();
+    let model =
+        new_model(tiny_arena_model_cfg(2, 8).with_reward_done(false).with_predictive_fusion(true), 701);
     perturb_zero_inits(&model, 702);
 
     let mut rng = Rng::seed(703);
@@ -40,6 +31,9 @@ fn causal_priors_high_t_calibration_and_context_corrupt_have_zero_x1_leakage() {
         vec![mk_box(2, 0.3, 0.7, 0.20, 0.20)],
         vec![mk_box(3, 0.7, 0.3, 0.22, 0.22)],
     ];
+    let step = |obj: &OmniObjective, x1: &Tensor, seed: u64| {
+        joint_step_opt(obj, &model, None, x1, &ctx, &act, Some(&boxes), Some(&mem), seed).unwrap()
+    };
 
     // 1. High-t (t > 0.5) FuturePyramid calibration: zero x1 leakage, reuse vs standalone bit-identity,
     //    and non-zero future_adapter grads.
@@ -59,36 +53,7 @@ fn causal_priors_high_t_calibration_and_context_corrupt_have_zero_x1_leakage() {
             ..OmniObjectiveConfig::default()
         })
         .unwrap();
-        let (la, _) = obj
-            .compute_joint_step(
-                &model,
-                None,
-                &x1_a,
-                &ctx,
-                &act,
-                None,
-                None,
-                Some(&boxes),
-                Some(&boxes),
-                Some(&mem),
-                &mut Rng::seed(704),
-            )
-            .unwrap();
-        let (lb, _) = obj
-            .compute_joint_step(
-                &model,
-                None,
-                &x1_b,
-                &ctx,
-                &act,
-                None,
-                None,
-                Some(&boxes),
-                Some(&boxes),
-                Some(&mem),
-                &mut Rng::seed(704),
-            )
-            .unwrap();
+        let (la, lb) = (step(&obj, &x1_a, 704), step(&obj, &x1_b, 704));
         assert!(la.is_finite() && la.future_det > 0.0 && la.future_feat > 0.0);
         assert_eq!(la.future_det.to_bits(), lb.future_det.to_bits(), "high-t FuturePyramid leaked x1");
         if let Some(prev) = prev_bits {
@@ -125,81 +90,11 @@ fn causal_priors_high_t_calibration_and_context_corrupt_have_zero_x1_leakage() {
             })
             .unwrap()
         };
-        let (l_ref, _) = mk(0.0, 0.0)
-            .compute_joint_step(
-                &model,
-                None,
-                &x1_a,
-                &ctx,
-                &act,
-                None,
-                None,
-                Some(&boxes),
-                Some(&boxes),
-                Some(&mem),
-                &mut Rng::seed(777),
-            )
-            .unwrap();
-        let (l_s, _) = mk(0.0, 0.5)
-            .compute_joint_step(
-                &model,
-                None,
-                &x1_a,
-                &ctx,
-                &act,
-                None,
-                None,
-                Some(&boxes),
-                Some(&boxes),
-                Some(&mem),
-                &mut Rng::seed(777),
-            )
-            .unwrap();
-        let (l_m_a, _) = mk(1.0, 0.5)
-            .compute_joint_step(
-                &model,
-                None,
-                &x1_a,
-                &ctx,
-                &act,
-                None,
-                None,
-                Some(&boxes),
-                Some(&boxes),
-                Some(&mem),
-                &mut Rng::seed(777),
-            )
-            .unwrap();
-        let (l_m_b, _) = mk(1.0, 0.5)
-            .compute_joint_step(
-                &model,
-                None,
-                &x1_b,
-                &ctx,
-                &act,
-                None,
-                None,
-                Some(&boxes),
-                Some(&boxes),
-                Some(&mem),
-                &mut Rng::seed(777),
-            )
-            .unwrap();
-        let (l_p, _) = mk(0.5, 0.5)
-            .compute_joint_step(
-                &model,
-                None,
-                &x1_a,
-                &ctx,
-                &act,
-                None,
-                None,
-                Some(&boxes),
-                Some(&boxes),
-                Some(&mem),
-                &mut Rng::seed(777),
-            )
-            .unwrap();
+        let l_ref = step(&mk(0.0, 0.0), &x1_a, 777);
+        let l_s = step(&mk(0.0, 0.5), &x1_a, 777);
+        let l_m_a = step(&mk(1.0, 0.5), &x1_a, 777);
+        let l_m_b = step(&mk(1.0, 0.5), &x1_b, 777);
+        let l_p = step(&mk(0.5, 0.5), &x1_a, 777);
         assert!(
             (l_p.future_feat - l_ref.future_feat).abs() < 1e-5
                 && (l_p.future_det - l_ref.future_det).abs() < 1e-5
@@ -233,7 +128,7 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
     // 1. Self-perceptual isolation: flows into dynamics, zero grad on student.encoder & ema teacher;
     //    turning perceptual 0 -> 0.5 leaves student.encoder det grads bit-identical; handles None/self/latent/unfrozen/grad_checkpoint.
     let mcfg = tiny_arena_model_cfg(2, 0).with_object_prior(false).with_reward_done(false);
-    let student = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(711)).unwrap();
+    let student = new_model(mcfg.clone(), 711);
     perturb_zero_inits(&student, 712);
     let ema =
         ModelEma::with_power(student.clone_weights().unwrap(), &student, EmaPowerConfig::new(0.0)).unwrap();
@@ -254,21 +149,8 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
         .unwrap()
     };
     let perc_only = mk_p(0.0, 0.5);
-    let (ol, _) = perc_only
-        .compute_joint_step(
-            &student,
-            Some(ema.module()),
-            &x1,
-            &ctx,
-            &act,
-            None,
-            None,
-            None,
-            None,
-            None,
-            &mut Rng::seed(714),
-        )
-        .unwrap();
+    let ol =
+        joint_step_opt(&perc_only, &student, Some(ema.module()), &x1, &ctx, &act, None, None, 714).unwrap();
     assert!(
         ol.is_finite()
             && ol.perceptual > 0.0
@@ -290,8 +172,8 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
         assert!(grads.get(&tp).is_none(), "EMA teacher `{n}` leaked grad");
     }
 
-    let (l0, _) = mk_p(0.25, 0.0)
-        .compute_joint_step(
+    let step_det = |obj: &OmniObjective| {
+        obj.compute_joint_step(
             &student,
             Some(ema.module()),
             &x1,
@@ -304,23 +186,13 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
             None,
             &mut Rng::seed(715),
         )
-        .unwrap();
-    let (l1, _) = mk_p(0.25, 0.5)
-        .compute_joint_step(
-            &student,
-            Some(ema.module()),
-            &x1,
-            &ctx,
-            &act,
-            None,
-            None,
-            Some(&boxes),
-            None,
-            None,
-            &mut Rng::seed(715),
-        )
-        .unwrap();
-    let (g0, g1) = (l0.total.backward().unwrap(), l1.total.backward().unwrap());
+        .unwrap()
+        .0
+    };
+    let (g0, g1) = (
+        step_det(&mk_p(0.25, 0.0)).total.backward().unwrap(),
+        step_det(&mk_p(0.25, 0.5)).total.backward().unwrap(),
+    );
     for (n, p) in student.named_parameters() {
         if n.starts_with("encoder.") {
             assert_bits_eq(g0.get(&p).unwrap(), g1.get(&p).unwrap(), &format!("encoder `{n}` polluted"));
@@ -335,106 +207,39 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
     );
 
     for t_opt in [None, Some(&student)] {
-        let (ls, _) = perc_only
-            .compute_joint_step(
-                &student,
-                t_opt,
-                &x1,
-                &ctx,
-                &act,
-                None,
-                None,
-                None,
-                None,
-                None,
-                &mut Rng::seed(716),
-            )
-            .unwrap();
-        assert_eq!(ls.perceptual, 0.0);
+        assert_eq!(
+            joint_step_opt(&perc_only, &student, t_opt, &x1, &ctx, &act, None, None, 716).unwrap().perceptual,
+            0.0
+        );
     }
     let raw_teacher = student.clone_weights().unwrap();
     assert!(
-        perc_only
-            .compute_joint_step(
-                &student,
-                Some(&raw_teacher),
-                &x1,
-                &ctx,
-                &act,
-                None,
-                None,
-                None,
-                None,
-                None,
-                &mut Rng::seed(721)
-            )
-            .is_err()
+        joint_step_opt(&perc_only, &student, Some(&raw_teacher), &x1, &ctx, &act, None, None, 721).is_err()
     );
-    let lat_cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [128, 128],
-        3,
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
+    let lat_cfg =
+        tiny_disc_cfg([128, 128], 3, 2, 4).with_latent(4, 4).with_object_prior(false).with_reward_done(false);
+    let (lat_m, lat_t) = (new_model(lat_cfg.clone(), 717), new_model(lat_cfg, 718));
+    assert!(joint_step_opt(&perc_only, &student, Some(&lat_t), &x1, &ctx, &act, None, None, 720).is_err());
+    let lat_l = joint_step_opt(
+        &perc_only,
+        &lat_m,
+        Some(&lat_t),
+        &Tensor::randn([1, 4, 32, 32], 0.0, 0.5, &mut rng),
+        &Tensor::randn([1, 8, 32, 32], 0.0, 0.5, &mut rng),
+        &Tensor::from_vec(vec![0u32, 1], [1, 2]).unwrap(),
+        None,
+        None,
+        719,
     )
-    .with_latent(4, 4)
-    .with_object_prior(false)
-    .with_reward_done(false);
-    let lat_m = FoloOmniModel::new(lat_cfg.clone(), &mut Rng::seed(717)).unwrap();
-    let lat_t = FoloOmniModel::new(lat_cfg, &mut Rng::seed(718)).unwrap();
-    assert!(
-        perc_only
-            .compute_joint_step(
-                &student,
-                Some(&lat_t),
-                &x1,
-                &ctx,
-                &act,
-                None,
-                None,
-                None,
-                None,
-                None,
-                &mut Rng::seed(720)
-            )
-            .is_err()
-    );
-    let (lat_l, _) = perc_only
-        .compute_joint_step(
-            &lat_m,
-            Some(&lat_t),
-            &Tensor::randn([1, 4, 32, 32], 0.0, 0.5, &mut rng),
-            &Tensor::randn([1, 8, 32, 32], 0.0, 0.5, &mut rng),
-            &Tensor::from_vec(vec![0u32, 1], [1, 2]).unwrap(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            &mut Rng::seed(719),
-        )
-        .unwrap();
+    .unwrap();
     assert_eq!(lat_l.perceptual, 0.0);
 
     // grad_checkpoint = true with EMA teacher.
-    let ckpt_s = FoloOmniModel::new(mcfg.with_grad_checkpoint(true), &mut Rng::seed(722)).unwrap();
+    let ckpt_s = new_model(mcfg.with_grad_checkpoint(true), 722);
     perturb_zero_inits(&ckpt_s, 724);
     let ckpt_ema =
         ModelEma::with_power(ckpt_s.clone_weights().unwrap(), &ckpt_s, EmaPowerConfig::new(0.0)).unwrap();
-    let (lc, _) = perc_only
-        .compute_joint_step(
-            &ckpt_s,
-            Some(ckpt_ema.module()),
-            &x1,
-            &ctx,
-            &act,
-            None,
-            None,
-            None,
-            None,
-            None,
-            &mut Rng::seed(726),
-        )
+    let lc = joint_step_opt(&perc_only, &ckpt_s, Some(ckpt_ema.module()), &x1, &ctx, &act, None, None, 726)
         .unwrap();
     assert!(lc.is_finite() && lc.perceptual > 0.0);
     let gc = lc.total.backward().unwrap();
@@ -442,8 +247,7 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
 
     // 2. scale_grad & prior_grad_scale exact forward bit-identity and backward scaling.
     let shape = [2, 2, 2, 2];
-    let x = Tensor::randn(shape, 0.0, 0.7, &mut rng);
-    let w = Tensor::randn(shape, 0.0, 0.7, &mut rng);
+    let (x, w) = (Tensor::randn(shape, 0.0, 0.7, &mut rng), Tensor::randn(shape, 0.0, 0.7, &mut rng));
     let eval_f = |t: &Tensor| t.mul(&w).unwrap().square().unwrap().sum_all().unwrap();
     let xv = x.to_vec::<f32>().unwrap();
     let num_g: Vec<f32> = {
@@ -475,16 +279,13 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
         }
     }
 
-    let op_model = FoloOmniModel::new(
-        tiny_arena_model_cfg(2, 0).with_object_prior(true).with_reward_done(false),
-        &mut Rng::seed(8303),
-    )
-    .unwrap();
+    let op_model =
+        new_model(tiny_arena_model_cfg(2, 0).with_object_prior(true).with_reward_done(false), 8303);
     perturb_zero_inits(&op_model, 8304);
     let raw_pctx = op_model.extract_perception_context(&ctx).unwrap();
     assert_bits_eq(&raw_pctx.n3, &scale_perception_ctx_grad(&raw_pctx, 0.25).unwrap().n3, "scale_pctx");
     let run_alpha = |alpha: f32| {
-        let (l, _) = OmniObjective::new(OmniObjectiveConfig {
+        let obj = OmniObjective::new(OmniObjectiveConfig {
             t_zero_prob: 1.0,
             context_noise_prob: 0.0,
             cfg_drop_prob: 0.0,
@@ -496,9 +297,8 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
             prior_grad_scale: alpha,
             ..OmniObjectiveConfig::default()
         })
-        .unwrap()
-        .compute_joint_step(&op_model, None, &x1, &ctx, &act, None, None, None, None, None, &mut Rng::seed(5))
         .unwrap();
+        let l = joint_step_opt(&obj, &op_model, None, &x1, &ctx, &act, None, None, 5).unwrap();
         let g = l.total.backward().unwrap();
         (l.flow, g)
     };

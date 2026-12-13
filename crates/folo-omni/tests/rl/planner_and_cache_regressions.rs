@@ -2,22 +2,22 @@
 //! `FuturePyramid` without `object_prior`, terminal curiosity gating, Q-critic root PER,
 //! and `GeoSpatial` negative `s3` clamping / GPU cache reclaim.
 
-use folo_api::OmniPlanObjective;
 use folo_core::rng::Rng;
 use folo_core::{Tensor, no_grad};
-use folo_data::world::{Action, ActionSpace};
+use folo_data::world::Action;
 use folo_nn::Module;
 use folo_world::{BatchedNoiseMode, PlannerConfig, PlannerKind, SymlogTwoHot, WorldActionConfig};
 
 use folo_omni::rl::{OmniRlFeatureMode, extract_rl_features_from_ctx_mode};
 use folo_omni::{
-    BatchedOmniRolloutEngine, FoloOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniModelConfig,
-    OmniPlanner, OmniPlannerConfig, OmniRlTrainConfig, OmniRlTrainer, OmniScale,
+    BatchedOmniRolloutEngine, FoloOmniModel, OmniActorCriticConfig, OmniModelConfig, OmniPlanner,
+    OmniPlannerConfig, OmniRlTrainConfig, OmniRlTrainer, OmniScale,
 };
 
 use super::{
-    assert_close, gpu, make_synthetic_episode, make_test_image, make_tiny_model, perturb_zero_inits,
-    sample_1_det, synthetic_ctx,
+    assert_close, cont_space, disc_space, gpu, make_synthetic_episode, make_test_image, make_tiny_model,
+    neural_obj, new_ac, perturb_zero_inits, sample_1_det, set_critic_bias_ends, small_ac_cfg,
+    small_sota_ac_cfg, synthetic_ctx, tiny_disc_cfg, with_named_params,
 };
 
 #[test]
@@ -25,18 +25,10 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
     let sample_1 = sample_1_det();
     let frames = vec![make_test_image(32, 32, 0), make_test_image(32, 32, 1)];
     // 1. Chunked BeamSearch with beam_width (5) > batch_size (2) matches in-place (batch_size=15).
-    let csp = ActionSpace::Continuous {
-        dim: 2,
-        low: vec![-1.0, -1.0],
-        high: vec![1.0, 1.0],
-        names: vec!["x".into(), "y".into()],
-    };
+    let csp = cont_space(2, -1.0, 1.0);
     let cm = make_tiny_model(WorldActionConfig::Continuous { dim: 2 }, 2, 4, 8101);
-    let cac = OmniActorCritic::new(
-        OmniActorCriticConfig::for_model(cm.config()).with_hidden_dim(16).with_num_layers(1),
-        &mut Rng::seed(8102),
-    )
-    .unwrap();
+    let cac =
+        new_ac(OmniActorCriticConfig::for_model(cm.config()).with_hidden_dim(16).with_num_layers(1), 8102);
     cac.eval();
     let bcfg = OmniPlannerConfig::new(
         PlannerConfig {
@@ -51,27 +43,23 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
             seed: 8103,
             ..Default::default()
         },
-        vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
+        neural_obj(),
     )
     .with_policy_prior_weight(0.2)
     .with_value_weight(1.0);
-    let rf = OmniPlanner::from_engine(
-        BatchedOmniRolloutEngine::new(cm.clone_weights().unwrap(), sample_1, 15, 8104).unwrap(),
-        csp.clone(),
-        bcfg.clone(),
-    )
-    .unwrap()
-    .with_actor_critic(cac.clone_weights().unwrap())
-    .unwrap()
-    .plan_from_context_frames(&frames)
-    .unwrap();
-    let rs =
-        OmniPlanner::from_engine(BatchedOmniRolloutEngine::new(cm, sample_1, 2, 8104).unwrap(), csp, bcfg)
-            .unwrap()
-            .with_actor_critic(cac)
-            .unwrap()
-            .plan_from_context_frames(&frames)
-            .unwrap();
+    let run_beam = |bs: usize| {
+        OmniPlanner::from_engine(
+            BatchedOmniRolloutEngine::new(cm.clone_weights().unwrap(), sample_1, bs, 8104).unwrap(),
+            csp.clone(),
+            bcfg.clone(),
+        )
+        .unwrap()
+        .with_actor_critic(cac.clone_weights().unwrap())
+        .unwrap()
+        .plan_from_context_frames(&frames)
+        .unwrap()
+    };
+    let (rf, rs) = (run_beam(15), run_beam(2));
     assert!(
         rf.action_sequence == rs.action_sequence && (rf.expected_return - rs.expected_return).abs() < 1e-4
     );
@@ -129,27 +117,21 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
             .unwrap();
     }
     dm.eval();
-    let s1 = ActionSpace::Continuous { dim: 1, low: vec![-1.0], high: vec![1.0], names: vec!["x".into()] };
-    let nac = OmniActorCritic::new(
-        OmniActorCriticConfig::for_model(&dmcfg).with_hidden_dim(16).with_num_layers(1),
-        &mut Rng::seed(1106),
-    )
-    .unwrap();
-    {
-        let _ng = no_grad();
-        for nt in nac.actor.named_tensors() {
-            if nt.name == "mean_out.weight" || nt.name == "log_std_out.weight" {
-                nt.tensor.copy_from(&Tensor::zeros(nt.tensor.dims())).unwrap();
-            } else if nt.name == "mean_out.bias" {
-                nt.tensor.copy_from(&Tensor::from_vec(vec![0.05f32], [1]).unwrap()).unwrap();
-            } else if nt.name == "log_std_out.bias" {
-                nt.tensor.copy_from(&Tensor::from_vec(vec![-2.0f32], [1]).unwrap()).unwrap();
-            }
+    let s1 = cont_space(1, -1.0, 1.0);
+    let nac = new_ac(OmniActorCriticConfig::for_model(&dmcfg).with_hidden_dim(16).with_num_layers(1), 1106);
+    with_named_params(&nac.actor, |n, p| {
+        if n == "mean_out.weight" || n == "log_std_out.weight" {
+            p.copy_from(&Tensor::zeros(p.dims())).unwrap();
+        } else if n == "mean_out.bias" {
+            p.copy_from(&Tensor::from_vec(vec![0.05f32], [1]).unwrap()).unwrap();
+        } else if n == "log_std_out.bias" {
+            p.copy_from(&Tensor::from_vec(vec![-2.0f32], [1]).unwrap()).unwrap();
         }
-    }
+    });
     nac.eval();
-    let mk_surv = |sw: bool| {
-        OmniPlannerConfig::new(
+    let img0 = [make_test_image(32, 32, 0)];
+    let run_surv = |sw: bool| {
+        let pcfg = OmniPlannerConfig::new(
             PlannerConfig {
                 kind: PlannerKind::BeamSearch,
                 horizon: 2,
@@ -162,61 +144,34 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
                 seed: 9,
                 ..Default::default()
             },
-            vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
+            neural_obj(),
         )
         .with_policy_prior_weight(1.0)
-        .with_value_weight(0.0)
-    };
-    let img0 = [make_test_image(32, 32, 0)];
-    let Action::Continuous(au) =
-        OmniPlanner::new(dm.clone_weights().unwrap(), sample_1, s1.clone(), mk_surv(false))
+        .with_value_weight(0.0);
+        let Action::Continuous(a) = OmniPlanner::new(dm.clone_weights().unwrap(), sample_1, s1.clone(), pcfg)
             .unwrap()
             .with_actor_critic(nac.clone_weights().unwrap())
             .unwrap()
             .plan_from_context_frames(&img0)
             .unwrap()
             .best_action
-    else {
-        unreachable!()
+        else {
+            unreachable!()
+        };
+        a[0]
     };
-    let Action::Continuous(as_) = OmniPlanner::new(dm, sample_1, s1, mk_surv(true))
-        .unwrap()
-        .with_actor_critic(nac)
-        .unwrap()
-        .plan_from_context_frames(&img0)
-        .unwrap()
-        .best_action
-    else {
-        unreachable!()
-    };
-    assert!(au[0] > 0.0 && as_[0] < 0.0);
+    assert!(run_surv(false) > 0.0 && run_surv(true) < 0.0);
 
     // 3. FuturePyramid h=1 without object_prior + terminal curiosity gating + Q-critic root PER.
-    let np_cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        2,
-        2,
-        WorldActionConfig::Discrete { num_actions: 3 },
-    )
-    .with_object_prior(false);
+    let np_cfg = tiny_disc_cfg([32, 32], 2, 2, 3).with_object_prior(false);
     let np_m = FoloOmniModel::new(np_cfg.clone(), &mut Rng::seed(9301)).unwrap();
     perturb_zero_inits(&np_m, &mut Rng::seed(9302));
-    let np_ac = OmniActorCritic::new(
-        OmniActorCriticConfig::sota_for_model(&np_cfg)
-            .with_hidden_dim(24)
-            .with_num_layers(1)
-            .with_num_critics(2)
-            .with_simnorm_groups(4)
-            .with_twohot(SymlogTwoHot::new(21, 10.0).unwrap()),
-        &mut Rng::seed(9303),
-    )
-    .unwrap();
+    let np_ac = new_ac(small_sota_ac_cfg(&np_cfg, 24, 1, 2, 21).with_simnorm_groups(4), 9303);
     assert!(
         OmniRlTrainer::from_episodes(
             np_m,
             np_ac,
-            ActionSpace::Discrete { names: vec!["a0".into(), "a1".into(), "a2".into()] },
+            disc_space(3),
             OmniRlTrainConfig::sota()
                 .with_iterations(2)
                 .with_batch_size(2)
@@ -233,17 +188,10 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
         .is_finite()
     );
 
-    let m2cfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        2,
-        1,
-        WorldActionConfig::Discrete { num_actions: 2 },
-    );
+    let m2cfg = tiny_disc_cfg([32, 32], 2, 1, 2);
     let mk_done_m = |bias: [f32; 2]| {
         let m = FoloOmniModel::new(m2cfg.clone(), &mut Rng::seed(9501)).unwrap();
-        let _ng = no_grad();
-        for (n, p) in m.named_parameters() {
+        with_named_params(&m, |n, p| {
             if n == "dynamics.reward_done_head.done_out.bias" {
                 p.copy_from(&Tensor::from_vec(bias.to_vec(), p.dims()).unwrap()).unwrap();
             } else if n.contains("reward_done_head.reward_out.")
@@ -251,33 +199,12 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
             {
                 p.copy_from(&Tensor::zeros(p.dims())).unwrap();
             }
-        }
+        });
         m
     };
-    let sp2 = ActionSpace::Discrete { names: vec!["a0".into(), "a1".into()] };
-    let ac_cur = OmniActorCritic::new(
-        OmniActorCriticConfig::for_model(&m2cfg)
-            .with_hidden_dim(16)
-            .with_num_layers(1)
-            .with_num_critics(2)
-            .with_twohot(SymlogTwoHot::new(21, 10.0).unwrap()),
-        &mut Rng::seed(9502),
-    )
-    .unwrap();
-    {
-        let _ng = no_grad();
-        for nt in ac_cur.critics.named_tensors() {
-            if nt.name == "0.out.bias" || nt.name == "1.out.bias" {
-                let mut b = vec![0.0f32; nt.tensor.numel()];
-                if nt.name.starts_with('0') {
-                    *b.last_mut().unwrap() = 5.0;
-                } else {
-                    b[0] = 5.0;
-                }
-                nt.tensor.copy_from(&Tensor::from_vec(b, nt.tensor.dims()).unwrap()).unwrap();
-            }
-        }
-    }
+    let sp2 = disc_space(2);
+    let ac_cur = new_ac(small_ac_cfg(&m2cfg, 16, 1, 2, 21), 9502);
+    set_critic_bias_ends(&ac_cur.critics, 21, 5.0, true);
     let ccfg = OmniRlTrainConfig::default()
         .with_iterations(1)
         .with_batch_size(2)
@@ -287,54 +214,38 @@ fn beam_chunked_survival_curiosity_gating_q_per_and_geospatial_cache() {
         .with_curiosity_beta(0.5)
         .with_sample(sample_1)
         .with_seed(9503);
-    assert!(
+    let run_done = |bias: [f32; 2]| {
         OmniRlTrainer::from_episodes(
-            mk_done_m([-20.0, 20.0]),
+            mk_done_m(bias),
             ac_cur.clone_weights().unwrap(),
             sp2.clone(),
             ccfg.clone(),
-            vec![make_synthetic_episode(3, 2, 0.1)]
+            vec![make_synthetic_episode(3, 2, 0.1)],
         )
         .unwrap()
         .train()
         .unwrap()
         .mean_imagined_returns[0]
-            .abs()
-            < 1e-3
-    );
-    assert!(
-        OmniRlTrainer::from_episodes(
-            mk_done_m([20.0, -20.0]),
-            ac_cur,
-            sp2.clone(),
-            ccfg,
-            vec![make_synthetic_episode(3, 2, 0.1)]
-        )
-        .unwrap()
-        .train()
-        .unwrap()
-        .mean_imagined_returns[0]
-            > 0.2
-    );
+    };
+    assert!(run_done([-20.0, 20.0]).abs() < 1e-3 && run_done([20.0, -20.0]) > 0.2);
 
     // Q-critic root PER uses |G_0 - Q_target(s_0, a_0)|, not V_target(s_0) == 0.
-    let ac_per = OmniActorCritic::new(
+    let ac_per = new_ac(
         OmniActorCriticConfig::for_model(&m2cfg)
             .with_hidden_dim(16)
             .with_num_layers(1)
             .with_num_critics(1)
             .with_q_critic(true)
             .with_twohot(SymlogTwoHot::new(21, 5.0).unwrap()),
-        &mut Rng::seed(9602),
-    )
-    .unwrap();
+        9602,
+    );
+    with_named_params(&ac_per.actor, |n, p| {
+        if n == "out.weight" || n == "out.bias" {
+            p.copy_from(&Tensor::zeros(p.dims())).unwrap();
+        }
+    });
     {
         let _ng = no_grad();
-        for nt in ac_per.actor.named_tensors() {
-            if nt.name == "out.weight" || nt.name == "out.bias" {
-                nt.tensor.copy_from(&Tensor::zeros(nt.tensor.dims())).unwrap();
-            }
-        }
         for nt in ac_per.active_target_critics_module().named_tensors() {
             if nt.name == "0.out.bias" {
                 let mut b = vec![0.0f32; 42];

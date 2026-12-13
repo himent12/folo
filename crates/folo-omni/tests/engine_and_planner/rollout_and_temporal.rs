@@ -12,13 +12,12 @@ use folo_vision::nms::NmsConfig;
 use folo_world::{OdeSolver, RolloutEngine, SampleConfig, TimeSchedule, WorldActionConfig};
 
 use folo_omni::{
-    BatchedOmniRolloutEngine, FoloOmniModel, FuturePyramid, OmniModelConfig, OmniRolloutEngine, OmniScale,
-    TemporalDetectEngine,
+    BatchedOmniRolloutEngine, FoloOmniModel, FuturePyramid, OmniRolloutEngine, TemporalDetectEngine,
 };
 
 use super::{
-    assert_close, assert_dets_close, clone_eval_on, gpu, gpu_plan_lock, make_test_image,
-    make_tiny_latent_model, make_tiny_model, tensor_max_abs,
+    assert_close, assert_dets_close, clone_eval_on, disc_acts, gpu, gpu_plan_lock, make_test_image,
+    make_tiny_latent_model, make_tiny_model, sample_euler, tensor_max_abs, tiny_disc_cfg, with_named_params,
 };
 
 #[test]
@@ -151,14 +150,11 @@ fn omni_rollout_parity_fork_restore_validation_and_latent() {
 fn temporal_detect_stream_fusion_causal_memory_and_rollback() {
     // 1. Streaming fusion toggle, O2O eval semantics, and non-mutating anticipate().
     let model_a = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, true, 303);
-    {
-        let _g = no_grad();
-        for (name, p) in model_a.named_parameters() {
-            if name.contains("detect_head.") && name.ends_with(".out.bias") && p.dims() == [3] {
-                p.copy_from(&Tensor::from_slice(&[0.6f32, 0.4, 0.2], [3]).unwrap()).unwrap();
-            }
+    with_named_params(&model_a, |name, p| {
+        if name.contains("detect_head.") && name.ends_with(".out.bias") && p.dims() == [3] {
+            p.copy_from(&Tensor::from_slice(&[0.6f32, 0.4, 0.2], [3]).unwrap()).unwrap();
         }
-    }
+    });
     let nms = NmsConfig { conf: 0.2, ..NmsConfig::default() };
     let mut eng_f =
         TemporalDetectEngine::new(model_a.clone_weights().unwrap(), nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
@@ -238,17 +234,14 @@ fn temporal_detect_stream_fusion_causal_memory_and_rollback() {
             false,
             350 + ctx_len as u64,
         );
-        {
-            let _g = no_grad();
-            let mut rng = Rng::seed(360 + ctx_len as u64);
-            for (name, p) in m.named_parameters() {
-                if name.contains("cond_embed.") && name.ends_with(".weight") {
-                    p.copy_from(&p.mul_scalar(3.0).unwrap()).unwrap();
-                } else if name.contains("memory.") && name.ends_with(".weight") {
-                    p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.25, &mut rng)).unwrap();
-                }
+        let mut rng = Rng::seed(360 + ctx_len as u64);
+        with_named_params(&m, |name, p| {
+            if name.contains("cond_embed.") && name.ends_with(".weight") {
+                p.copy_from(&p.mul_scalar(3.0).unwrap()).unwrap();
+            } else if name.contains("memory.") && name.ends_with(".weight") {
+                p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.25, &mut rng)).unwrap();
             }
-        }
+        });
         m.eval();
         let nms1 = NmsConfig { conf: 0.1, ..NmsConfig::default() };
         let (mut ea, mut eb, mut en) = (
@@ -338,7 +331,7 @@ fn temporal_detect_stream_fusion_causal_memory_and_rollback() {
 #[test]
 fn prev_n3_provenance_iou_head_toggle_and_gpu_rollout_replays() {
     // 1. prev_n3 perception parity + provenance guards (mutated context, cross-engine, autocast reset, object_prior=false).
-    let scfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
+    let scfg = sample_euler(1, true);
     let m_a = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, false, 710);
     let m_b = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, false, 711);
     let mut rng = Rng::seed(712);
@@ -429,34 +422,17 @@ fn prev_n3_provenance_iou_head_toggle_and_gpu_rollout_replays() {
     assert_close(&s_ac.frame, &s_no.frame, 0.0, 0.0, "autocast reset");
 
     // object_prior=false TemporalDetectEngine anticipate works cleanly.
-    let np_m = FoloOmniModel::new(
-        OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            3,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_object_prior(false),
-        &mut Rng::seed(715),
-    )
-    .unwrap();
+    let np_m =
+        FoloOmniModel::new(tiny_disc_cfg([32, 32], 3, 2, 4).with_object_prior(false), &mut Rng::seed(715))
+            .unwrap();
     let mut td_np = TemporalDetectEngine::new(np_m, NmsConfig::default(), DEFAULT_IOU_FUSION_ALPHA).unwrap();
     let _ = td_np.reset(&make_test_image(32, 32, 1), 7).unwrap();
     let _ = td_np.detect_next(&make_test_image(32, 32, 2), Some(&Action::Discrete(1))).unwrap();
-    assert_eq!(td_np.anticipate(&[Action::Discrete(0), Action::Discrete(2)]).unwrap().len(), 2);
+    assert_eq!(td_np.anticipate(&disc_acts(&[0, 2])).unwrap().len(), 2);
 
     // 2. Live detect_head.has_iou_head toggle (CPU + GPU vision_plans key isolation).
     let iou_m = FoloOmniModel::new(
-        OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            3,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_iou_head(true)
-        .with_o2o_head(false),
+        tiny_disc_cfg([32, 32], 3, 2, 4).with_iou_head(true).with_o2o_head(false),
         &mut Rng::seed(720),
     )
     .unwrap();

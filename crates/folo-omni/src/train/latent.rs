@@ -25,8 +25,8 @@ use super::checkpoint::{
 use super::config::{OmniTrainConfig, validate_dataset_action_compat};
 use super::trainer::{OmniTrainer, TrainDataSource, validate_dataset_classes};
 use crate::config::OmniModelConfig;
-use crate::error::{OmniError, Result};
-use crate::model::{FoloOmniModel, LatentOmniModel};
+use crate::error::{OmniError, Result, ensure_omni};
+use crate::model::{FoloOmniModel, LatentOmniModel, validate_latent_omni_vae_compat};
 
 const MAX_ALL_WINDOWS: usize = 16_000_000;
 const GPU_ENCODE_BINDING_BUDGET_BYTES: usize = 64 * 1024 * 1024;
@@ -56,6 +56,31 @@ pub(super) struct OmniLatentSequenceLoader {
     action_dim: usize,
 }
 
+pub(super) fn validate_sidecar_episodes<'a, I>(
+    sidecar: &'a WorldBoxSidecar,
+    episodes: I,
+    dup_label: &str,
+) -> Result<Vec<&'a Vec<Vec<FrameBox>>>>
+where
+    I: IntoIterator<Item = (&'a str, usize)>,
+{
+    let mut seen_ids = HashSet::new();
+    let mut aligned = Vec::new();
+    for (ep_id, ep_len) in episodes {
+        ensure_omni!(seen_ids.insert(ep_id), "{dup_label} contains duplicate episode id {ep_id:?}");
+        let frames = sidecar.episodes.get(ep_id).ok_or_else(|| {
+            OmniError::Invalid(format!("latent training box sidecar is missing episode {ep_id:?}"))
+        })?;
+        ensure_omni!(
+            frames.len() == ep_len,
+            "latent training box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
+            frames.len()
+        );
+        aligned.push(frames);
+    }
+    Ok(aligned)
+}
+
 impl OmniLatentSequenceLoader {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -69,11 +94,10 @@ impl OmniLatentSequenceLoader {
         augment: SequenceAugmentConfig,
         seed: u64,
     ) -> Result<Self> {
-        if batch_size == 0 || context_len == 0 || rollout_len == 0 {
-            return Err(OmniError::Invalid(
-                "OmniLatentSequenceLoader: batch_size, context_len, and rollout_len must be >= 1".into(),
-            ));
-        }
+        ensure_omni!(
+            batch_size > 0 && context_len > 0 && rollout_len > 0,
+            "OmniLatentSequenceLoader: batch_size, context_len, and rollout_len must be >= 1"
+        );
         let t_len = context_len.checked_add(rollout_len).ok_or_else(|| {
             OmniError::Invalid("OmniLatentSequenceLoader: context_len + rollout_len overflow".into())
         })?;
@@ -84,38 +108,21 @@ impl OmniLatentSequenceLoader {
             .ok_or_else(|| {
                 OmniError::Invalid("OmniLatentSequenceLoader: batch frame allocation overflow".into())
             })?;
-        if batch_bytes > isize::MAX as usize {
-            return Err(OmniError::Invalid(
-                "OmniLatentSequenceLoader: batch frame allocation exceeds isize::MAX".into(),
-            ));
-        }
+        ensure_omni!(
+            batch_bytes <= isize::MAX as usize,
+            "OmniLatentSequenceLoader: batch frame allocation exceeds isize::MAX"
+        );
 
-        // Align sidecar boxes to cache episode indices and strictly validate unique episode IDs,
-        // complete episode coverage, and exact per-episode frame counts (matching pixel SequenceLoader).
         let (episode_boxes, box_classes) = if let Some(sidecar) = box_sidecar {
-            let mut per_ep = Vec::with_capacity(cache.len());
-            let mut seen_ids = HashSet::with_capacity(cache.len());
-            for ep_idx in 0..cache.len() {
-                let ep = cache.episode(ep_idx).expect("in bounds");
-                if !seen_ids.insert(ep.id.as_str()) {
-                    return Err(OmniError::Invalid(format!(
-                        "latent training cache contains duplicate episode id {:?}",
-                        ep.id
-                    )));
-                }
-                let frames = sidecar.episodes.get(&ep.id).ok_or_else(|| {
-                    OmniError::Invalid(format!("latent training box sidecar is missing episode {:?}", ep.id))
-                })?;
-                if frames.len() != ep.num_frames {
-                    return Err(OmniError::Invalid(format!(
-                        "latent training box sidecar for episode {:?} has {} frames, expected {}",
-                        ep.id,
-                        frames.len(),
-                        ep.num_frames
-                    )));
-                }
-                per_ep.push(frames.clone());
-            }
+            let aligned = validate_sidecar_episodes(
+                sidecar,
+                (0..cache.len()).map(|i| {
+                    let ep = cache.episode(i).expect("in bounds");
+                    (ep.id.as_str(), ep.num_frames)
+                }),
+                "latent training cache",
+            )?;
+            let per_ep: Vec<_> = aligned.into_iter().cloned().collect();
             (Some(Arc::new(per_ep)), Some(sidecar.classes.clone()))
         } else {
             (None, None)
@@ -194,22 +201,19 @@ impl OmniLatentSequenceLoader {
                     1
                 };
                 let repeat = term_rep.max(rare_rep);
-                if all_windows.len().checked_add(repeat).is_none_or(|tot| tot > MAX_ALL_WINDOWS) {
-                    return Err(OmniError::Invalid(format!(
-                        "OmniLatentSequenceLoader: expanded window count exceeds maximum {MAX_ALL_WINDOWS}"
-                    )));
-                }
+                ensure_omni!(
+                    all_windows.len().checked_add(repeat).is_some_and(|tot| tot <= MAX_ALL_WINDOWS),
+                    "OmniLatentSequenceLoader: expanded window count exceeds maximum {MAX_ALL_WINDOWS}"
+                );
                 for _ in 0..repeat {
                     all_windows.push(LatentWindowSpec { ep: ep_idx, c_last });
                 }
             }
         }
-        if all_windows.is_empty() {
-            return Err(OmniError::Invalid(
-                "no episodes are long enough to produce any latent sequence window with the requested context/rollout"
-                    .into(),
-            ));
-        }
+        ensure_omni!(
+            !all_windows.is_empty(),
+            "no episodes are long enough to produce any latent sequence window with the requested context/rollout"
+        );
 
         let continuous = cache.action_space().is_continuous();
         let action_dim = if continuous { cache.action_space().size() } else { 0 };
@@ -515,98 +519,50 @@ fn prepare_frozen_vae(mut vae: WorldVae, device: Device) -> Result<WorldVae> {
     Ok(vae)
 }
 
-fn validate_latent_omni_vae_compat(mcfg: &OmniModelConfig, vae: &WorldVae) -> Result<()> {
-    if !mcfg.latent_space {
-        return Err(OmniError::Invalid(
-            "OmniTrainer::new_latent requires model.latent_space = true (use OmniModelConfig::with_latent)"
-                .into(),
-        ));
-    }
-    if mcfg.latent_channels != vae.latent_channels() {
-        return Err(OmniError::Invalid(format!(
-            "OmniTrainer::new_latent: model.latent_channels ({}) != WorldVae latent_channels ({})",
-            mcfg.latent_channels,
-            vae.latent_channels()
-        )));
-    }
-    let ds = vae.spatial_downsample();
-    if mcfg.latent_downsample != ds {
-        return Err(OmniError::Invalid(format!(
-            "OmniTrainer::new_latent: model.latent_downsample ({}) != WorldVae spatial_downsample ({ds})",
-            mcfg.latent_downsample
-        )));
-    }
-    let [w, h] = mcfg.image_size;
-    if !w.is_multiple_of(ds) || !h.is_multiple_of(ds) {
-        return Err(OmniError::Invalid(format!(
-            "OmniTrainer::new_latent: image_size [{w}, {h}] must be divisible by WorldVae downsample {ds}"
-        )));
-    }
-    let (lw, lh) = (w / ds, h / ds);
-    if lw < 32 || lh < 32 || !lw.is_multiple_of(32) || !lh.is_multiple_of(32) {
-        return Err(OmniError::Invalid(format!(
-            "OmniTrainer::new_latent: latent spatial size {lw}x{lh} (from {w}x{h} / {ds}) must be >= 32 and divisible by 32"
-        )));
-    }
-    Ok(())
-}
-
 fn validate_latent_cache_compat(
     mcfg: &OmniModelConfig,
     vae: &WorldVae,
     cache: &LatentEpisodeCache,
     need_flipped: bool,
 ) -> Result<()> {
-    if cache.is_empty() {
-        return Err(OmniError::Invalid("LatentEpisodeCache has zero episodes".into()));
-    }
+    ensure_omni!(!cache.is_empty(), "LatentEpisodeCache has zero episodes");
     let expected_size = [mcfg.image_size[0] as u32, mcfg.image_size[1] as u32];
-    if cache.image_size() != expected_size {
-        return Err(OmniError::Invalid(format!(
-            "LatentEpisodeCache image_size {:?} != model.image_size {:?}",
-            cache.image_size(),
-            expected_size
-        )));
-    }
-    if cache.latent_channels() != vae.latent_channels() {
-        return Err(OmniError::Invalid(format!(
-            "LatentEpisodeCache latent_channels {} != WorldVae latent_channels {}",
-            cache.latent_channels(),
-            vae.latent_channels()
-        )));
-    }
-    if cache.downsample() != vae.spatial_downsample() {
-        return Err(OmniError::Invalid(format!(
-            "LatentEpisodeCache downsample {} != WorldVae downsample {}",
-            cache.downsample(),
-            vae.spatial_downsample()
-        )));
-    }
-    if cache.latent_scale().to_bits() != vae.config().latent_scale.to_bits() {
-        return Err(OmniError::Invalid(format!(
-            "LatentEpisodeCache latent_scale {} != WorldVae latent_scale {}",
-            cache.latent_scale(),
-            vae.config().latent_scale
-        )));
-    }
-    if cache.vae_dtype() != DType::F32 {
-        return Err(OmniError::Invalid(format!(
-            "LatentEpisodeCache was encoded with {:?} WorldVae weights, but OmniTrainer requires an F32-encoded cache so training, validation, and resume share identical latent coordinates (convert WorldVae to DType::F32 before building LatentEpisodeCache)",
-            cache.vae_dtype()
-        )));
-    }
-    let vae_fp = vae_fingerprint(vae)?;
-    if cache.vae_fingerprint() != vae_fp {
-        return Err(OmniError::Invalid(
-            "LatentEpisodeCache was built with a different WorldVae (config or weights fingerprint mismatch)"
-                .into(),
-        ));
-    }
-    if need_flipped && !cache.has_flipped() {
-        return Err(OmniError::Invalid(
-            "LatentEpisodeCache was built without flipped latents, but augment.flip_lr > 0".into(),
-        ));
-    }
+    ensure_omni!(
+        cache.image_size() == expected_size,
+        "LatentEpisodeCache image_size {:?} != model.image_size {expected_size:?}",
+        cache.image_size()
+    );
+    ensure_omni!(
+        cache.latent_channels() == vae.latent_channels(),
+        "LatentEpisodeCache latent_channels {} != WorldVae latent_channels {}",
+        cache.latent_channels(),
+        vae.latent_channels()
+    );
+    ensure_omni!(
+        cache.downsample() == vae.spatial_downsample(),
+        "LatentEpisodeCache downsample {} != WorldVae downsample {}",
+        cache.downsample(),
+        vae.spatial_downsample()
+    );
+    ensure_omni!(
+        cache.latent_scale().to_bits() == vae.config().latent_scale.to_bits(),
+        "LatentEpisodeCache latent_scale {} != WorldVae latent_scale {}",
+        cache.latent_scale(),
+        vae.config().latent_scale
+    );
+    ensure_omni!(
+        cache.vae_dtype() == DType::F32,
+        "LatentEpisodeCache was encoded with {:?} WorldVae weights, but OmniTrainer requires an F32-encoded cache so training, validation, and resume share identical latent coordinates (convert WorldVae to DType::F32 before building LatentEpisodeCache)",
+        cache.vae_dtype()
+    );
+    ensure_omni!(
+        cache.vae_fingerprint() == vae_fingerprint(vae)?,
+        "LatentEpisodeCache was built with a different WorldVae (config or weights fingerprint mismatch)"
+    );
+    ensure_omni!(
+        !need_flipped || cache.has_flipped(),
+        "LatentEpisodeCache was built without flipped latents, but augment.flip_lr > 0"
+    );
     Ok(())
 }
 
@@ -620,24 +576,22 @@ fn validate_val_boxes(
     };
     val_sidecar.validate()?;
     validate_dataset_classes("validation world dataset", &val_sidecar.classes, mcfg)?;
-    if let Some(tc) = train_classes
-        && val_sidecar.classes.as_slice() != tc
-    {
-        return Err(OmniError::Invalid(format!(
+    if let Some(tc) = train_classes {
+        ensure_omni!(
+            val_sidecar.classes.as_slice() == tc,
             "validation world dataset classes {:?} do not match training world dataset classes {tc:?}",
             val_sidecar.classes
-        )));
+        );
     }
     for ep in 0..vds.len() {
         let ep_id = vds.episode_id(ep);
         if let Some(frames) = val_sidecar.episodes.get(ep_id) {
             let ep_len = vds.episode_len(ep);
-            if frames.len() != ep_len {
-                return Err(OmniError::Invalid(format!(
-                    "validation world box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
-                    frames.len()
-                )));
-            }
+            ensure_omni!(
+                frames.len() == ep_len,
+                "validation world box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
+                frames.len()
+            );
         }
     }
     Ok(Some(val_sidecar))
@@ -651,31 +605,26 @@ fn validate_latent_train_common(
     train_space: &folo_data::world::ActionSpace,
     val_ds: Option<&Arc<dyn WorldDataset>>,
 ) -> Result<()> {
-    if !matches!(cfg.mode, OmniTrainMode::Joint | OmniTrainMode::WorldSelfSupervised) {
-        return Err(OmniError::Invalid(format!(
-            "{caller} requires Joint or WorldSelfSupervised mode, got {:?}",
-            cfg.mode
-        )));
-    }
+    ensure_omni!(
+        matches!(cfg.mode, OmniTrainMode::Joint | OmniTrainMode::WorldSelfSupervised),
+        "{caller} requires Joint or WorldSelfSupervised mode, got {:?}",
+        cfg.mode
+    );
     cfg.validate(mcfg)?;
-    validate_latent_omni_vae_compat(mcfg, vae)?;
-    if cfg.augment.hsv.iter().any(|&g| g > 0.0) {
-        return Err(OmniError::Invalid(
-            "latent pre-encoded training does not support pixel-space HSV augmentation (set augment.hsv = [0.0, 0.0, 0.0])"
-                .into(),
-        ));
-    }
+    validate_latent_omni_vae_compat(mcfg, vae, "OmniTrainer::new_latent")?;
+    ensure_omni!(
+        !cfg.augment.hsv.iter().any(|&g| g > 0.0),
+        "latent pre-encoded training does not support pixel-space HSV augmentation (set augment.hsv = [0.0, 0.0, 0.0])"
+    );
     validate_dataset_action_compat(&mcfg.action, train_space)?;
     cfg.augment.validate(train_space)?;
     if let Some(vds) = val_ds {
         validate_dataset_action_compat(&mcfg.action, vds.action_space())?;
-        if vds.action_space() != train_space {
-            return Err(OmniError::Invalid(format!(
-                "validation action space {:?} does not match training action space {:?}",
-                vds.action_space(),
-                train_space
-            )));
-        }
+        ensure_omni!(
+            vds.action_space() == train_space,
+            "validation action space {:?} does not match training action space {train_space:?}",
+            vds.action_space()
+        );
     }
     Ok(())
 }
@@ -711,25 +660,11 @@ impl OmniTrainer {
             };
             sidecar.validate()?;
             validate_dataset_classes("training world dataset", &sidecar.classes, &mcfg)?;
-            let mut seen_ids = HashSet::with_capacity(train_ds.len());
-            for ep in 0..train_ds.len() {
-                let ep_id = train_ds.episode_id(ep);
-                if !seen_ids.insert(ep_id) {
-                    return Err(OmniError::Invalid(format!(
-                        "training world dataset contains duplicate episode id {ep_id:?}"
-                    )));
-                }
-                let frames = sidecar.episodes.get(ep_id).ok_or_else(|| {
-                    OmniError::Invalid(format!("latent training box sidecar is missing episode {ep_id:?}"))
-                })?;
-                let ep_len = train_ds.episode_len(ep);
-                if frames.len() != ep_len {
-                    return Err(OmniError::Invalid(format!(
-                        "latent training box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
-                        frames.len()
-                    )));
-                }
-            }
+            validate_sidecar_episodes(
+                &sidecar,
+                (0..train_ds.len()).map(|ep| (train_ds.episode_id(ep), train_ds.episode_len(ep))),
+                "training world dataset",
+            )?;
             Some(sidecar)
         } else {
             None
@@ -863,12 +798,10 @@ impl OmniTrainer {
     ) -> Result<Self> {
         let (ckpt_meta, _saved_cfg, saved_vae_fp, saved_vae_scale) =
             inspect_omni_checkpoint_vae_meta(&checkpoint_path)?;
-        if !ckpt_meta.model.latent_space {
-            return Err(OmniError::Invalid(
-                "checkpoint is a pixel-space omni model; use OmniTrainer::resume instead of resume_latent"
-                    .into(),
-            ));
-        }
+        ensure_omni!(
+            ckpt_meta.model.latent_space,
+            "checkpoint is a pixel-space omni model; use OmniTrainer::resume instead of resume_latent"
+        );
         validate_resume_vae_meta(&vae, saved_vae_fp, saved_vae_scale)?;
         let model = FoloOmniModel::new(ckpt_meta.model.clone(), &mut Rng::seed(0))?;
         let train_space = train_ds.action_space().clone();

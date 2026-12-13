@@ -6,10 +6,53 @@ use folo_vision::model::v2::HeadOutputV2;
 
 use super::loss_helpers::{match_dtype, to_device_f32};
 use crate::error::Result;
+use crate::model::encoder::NeckInputs;
 use crate::model::{
     FoloOmniModel, FuturePyramid, OmniNeckFeatures, OmniPerceptionContext, OmniVelocityOpts,
     PerceptionPyramid,
 };
+
+fn u32_idx_on(vals: &[u32], device: Device) -> Result<Tensor> {
+    let t = Tensor::from_slice(vals, [vals.len()])?;
+    Ok(if device.is_cpu() { t } else { t.to_device(device)? })
+}
+
+fn override_merge_idx(lanes: &[u32], batch: usize, device: Device) -> Result<Tensor> {
+    let mut merge: Vec<u32> = (0..batch as u32).collect();
+    for (pos, &lane) in lanes.iter().enumerate() {
+        merge[lane as usize] = (batch + pos) as u32;
+    }
+    u32_idx_on(&merge, device)
+}
+
+fn detach_fp(fp: FuturePyramid) -> FuturePyramid {
+    FuturePyramid { f3: fp.f3.detach(), f4: fp.f4.detach(), f5: fp.f5.detach() }
+}
+
+fn wrap_neck_view(pyr: NeckInputs, offset: usize, b: usize) -> Result<PerceptionPyramid> {
+    Ok(PerceptionPyramid {
+        s0: pyr.p5.clone(),
+        s1: pyr.p5.clone(),
+        s2: pyr.s2,
+        p3: pyr.p3,
+        p4: pyr.p4,
+        p5: pyr.p5,
+        scene_vec: pyr.scene_vec.narrow(0, offset, b)?,
+    })
+}
+
+fn merge_amp_safe(base: &Tensor, ov: &Tensor, m_idx: &Tensor, dev: Device) -> Result<Tensor> {
+    if dev.is_cpu()
+        && (base.dtype() == DType::F16 || ov.dtype() == DType::F16)
+        && (base.requires_grad() || ov.requires_grad())
+        && folo_core::is_grad_enabled()
+    {
+        Ok(Tensor::cat(&[match_dtype(base, DType::F32)?, match_dtype(ov, DType::F32)?], 0)?
+            .index_select(0, m_idx)?)
+    } else {
+        Ok(Tensor::cat(&[base.clone(), match_dtype(ov, base.dtype())?], 0)?.index_select(0, m_idx)?)
+    }
+}
 
 /// Detach every tensor in an [`OmniPerceptionContext`] for `no_grad` causal prior reuse.
 pub(super) fn detach_perception_ctx(ctx: &OmniPerceptionContext) -> OmniPerceptionContext {
@@ -58,12 +101,7 @@ fn merge_perception_ctx_no_grad(
     batch: usize,
     device: Device,
 ) -> Result<OmniPerceptionContext> {
-    let mut merge: Vec<u32> = (0..batch as u32).collect();
-    for (pos, &lane) in corrupt_lanes.iter().enumerate() {
-        merge[lane as usize] = (batch + pos) as u32;
-    }
-    let m_cpu = Tensor::from_slice(&merge, [batch])?;
-    let m_idx = if device.is_cpu() { m_cpu } else { m_cpu.to_device(device)? };
+    let m_idx = override_merge_idx(corrupt_lanes, batch, device)?;
     clean_full.try_zip_map(corrupt_sub, |clean, corr| {
         let c0 = clean.detach();
         let c1 = match_dtype(&corr.detach(), c0.dtype())?;
@@ -117,76 +155,35 @@ pub(super) fn extract_perception_and_optional_head(
             Some((prev_n3, dirty_idx)) if dirty_idx.len() < b => {
                 let dev = context.device();
                 let k_dirty = dirty_idx.len();
-                let d_cpu = Tensor::from_slice(&dirty_idx, [k_dirty])?;
-                let d_idx = if dev.is_cpu() { d_cpu } else { d_cpu.to_device(dev)? };
+                let d_idx = u32_idx_on(&dirty_idx, dev)?;
                 let c_prev = ctx_cast.narrow(1, c_z * (l - 2), c_z)?;
                 let c_prev_dirty =
                     match_dtype(&index_select_batch_amp_safe(&c_prev, &d_idx)?, c_last.dtype())?;
-                let stacked = Tensor::cat(&[c_prev_dirty, c_last], 0)?;
-                let pyr_s = model.encoder.forward_neck_inputs_opt(&stacked, need_scene_vec)?;
-                // `forward_pair_offset_last_with_prev_n3` consumes only `(s2, p3, p4, p5)`; wrap
-                // `NeckInputs` with lightweight ref-counted `p5` placeholders so `s0`/`s1` are
-                // never retained.
-                let neck_view = PerceptionPyramid {
-                    s0: pyr_s.p5.clone(),
-                    s1: pyr_s.p5.clone(),
-                    s2: pyr_s.s2,
-                    p3: pyr_s.p3,
-                    p4: pyr_s.p4,
-                    p5: pyr_s.p5,
-                    scene_vec: pyr_s.scene_vec.narrow(0, k_dirty, b)?,
-                };
+                let pyr_s = model
+                    .encoder
+                    .forward_neck_inputs_opt(&Tensor::cat(&[c_prev_dirty, c_last], 0)?, need_scene_vec)?;
+                let neck_view = wrap_neck_view(pyr_s, k_dirty, b)?;
                 let (neck_last, n3_dirty) =
                     model.neck.forward_pair_offset_last_with_prev_n3(&neck_view, k_dirty, b)?;
                 let scene_vec = neck_view.scene_vec;
                 drop((neck_view.s0, neck_view.s1, neck_view.s2, neck_view.p3, neck_view.p4, neck_view.p5));
-
-                let mut merge: Vec<u32> = (0..b as u32).collect();
-                for (pos, &lane) in dirty_idx.iter().enumerate() {
-                    merge[lane as usize] = (b + pos) as u32;
-                }
-                let m_cpu = Tensor::from_slice(&merge, [b])?;
-                let m_idx = if dev.is_cpu() { m_cpu } else { m_cpu.to_device(dev)? };
-                let merged_n3_prev = if dev.is_cpu()
-                    && (prev_n3.dtype() == DType::F16 || n3_dirty.dtype() == DType::F16)
-                    && (prev_n3.requires_grad() || n3_dirty.requires_grad())
-                    && folo_core::is_grad_enabled()
-                {
-                    let a = match_dtype(prev_n3, DType::F32)?;
-                    let c = match_dtype(&n3_dirty, DType::F32)?;
-                    let m = Tensor::cat(&[a, c], 0)?.index_select(0, &m_idx)?;
-                    match_dtype(&m, neck_last.n3.dtype())?
-                } else {
-                    let c = match_dtype(&n3_dirty, prev_n3.dtype())?;
-                    let m = Tensor::cat(&[prev_n3.clone(), c], 0)?.index_select(0, &m_idx)?;
-                    match_dtype(&m, neck_last.n3.dtype())?
-                };
+                let m_idx = override_merge_idx(&dirty_idx, b, dev)?;
+                let merged_n3_prev =
+                    match_dtype(&merge_amp_safe(prev_n3, &n3_dirty, &m_idx, dev)?, neck_last.n3.dtype())?;
                 let delta_n3 = neck_last.n3.sub(&merged_n3_prev)?;
-                let p_det = need_prev_n3_det.then(|| merged_n3_prev.detach());
-                (neck_last, delta_n3, scene_vec, p_det)
+                (neck_last, delta_n3, scene_vec, need_prev_n3_det.then(|| merged_n3_prev.detach()))
             }
             _ => {
                 let c_prev = ctx_cast.narrow(1, c_z * (l - 2), c_z)?;
-                let pair = Tensor::cat(&[c_prev, c_last], 0)?;
-                let pyr_pair = model.encoder.forward_neck_inputs_opt(&pair, need_scene_vec)?;
-                // `forward_pair_last_with_prev_n3` consumes only `(s2, p3, p4, p5)`; wrap
-                // `NeckInputs` with lightweight ref-counted `p5` placeholders so `s0`/`s1` are
-                // never retained while keeping `forward_pair_last_with_prev_n3` exercised.
-                let neck_view = PerceptionPyramid {
-                    s0: pyr_pair.p5.clone(),
-                    s1: pyr_pair.p5.clone(),
-                    s2: pyr_pair.s2,
-                    p3: pyr_pair.p3,
-                    p4: pyr_pair.p4,
-                    p5: pyr_pair.p5,
-                    scene_vec: pyr_pair.scene_vec.narrow(0, b, b)?,
-                };
+                let pyr_pair = model
+                    .encoder
+                    .forward_neck_inputs_opt(&Tensor::cat(&[c_prev, c_last], 0)?, need_scene_vec)?;
+                let neck_view = wrap_neck_view(pyr_pair, b, b)?;
                 let (neck_last, n3_prev) = model.neck.forward_pair_last_with_prev_n3(&neck_view, b)?;
                 let scene_vec = neck_view.scene_vec;
                 drop((neck_view.s0, neck_view.s1, neck_view.s2, neck_view.p3, neck_view.p4, neck_view.p5));
                 let delta_n3 = neck_last.n3.sub(&n3_prev)?;
-                let p_det = need_prev_n3_det.then(|| n3_prev.detach());
-                (neck_last, delta_n3, scene_vec, p_det)
+                (neck_last, delta_n3, scene_vec, need_prev_n3_det.then(|| n3_prev.detach()))
             }
         }
     } else {
@@ -269,8 +266,7 @@ pub(super) fn compute_temporal_prior_and_high_t_causal(
         if k_ctx == batch {
             Some(model.extract_perception_context_with_prev_n3(ctx_for_temporal, prev_n3_det)?)
         } else {
-            let idx_cpu = Tensor::from_slice(&corr_lanes, [k_ctx])?;
-            let idx_dev = if device.is_cpu() { idx_cpu } else { idx_cpu.to_device(device)? };
+            let idx_dev = u32_idx_on(&corr_lanes, device)?;
             let ctx_sub = ctx_for_temporal.index_select(0, &idx_dev)?;
             let prev_n3_sub = prev_n3_det.map(|p| p.index_select(0, &idx_dev)).transpose()?;
             let corr_pctx = model.extract_perception_context_with_prev_n3(&ctx_sub, prev_n3_sub.as_ref())?;
@@ -282,29 +278,15 @@ pub(super) fn compute_temporal_prior_and_high_t_causal(
     };
 
     // 2. Partition `high_t_idx` into clean vs context-corrupted lanes for zero-waste decoding.
-    if !emit_future || high_t_idx.is_empty() {
-        let fp = model.predict_future_pyramid_only(
-            &z0_det,
-            ctx_for_temporal,
-            &t_zero,
-            tau_dev,
-            action_in,
-            mem_det.as_ref(),
-            pctx_det.as_ref(),
-        )?;
-        return Ok((FuturePyramid { f3: fp.f3.detach(), f4: fp.f4.detach(), f5: fp.f5.detach() }, None));
-    }
-
-    let (clean_high_t, corrupt_high_t): (Vec<u32>, Vec<u32>) = if ctx_corrupted {
+    let (clean_high_t, corrupt_high_t): (Vec<u32>, Vec<u32>) = if !emit_future || high_t_idx.is_empty() {
+        (Vec::new(), Vec::new())
+    } else if ctx_corrupted {
         let sel_mask = ctx_sel.expect("ctx_corrupted implies ctx_sel");
         high_t_idx.iter().copied().partition(|&lane| !sel_mask[lane as usize])
     } else {
         (high_t_idx.to_vec(), Vec::new())
     };
-
     if clean_high_t.is_empty() {
-        // Every high-t lane was context-corrupted: skip decoding inside the temporal pass and let
-        // `compute_causal_high_t_future_pyramid` decode cleanly from `ctx_noisy`.
         let fp = model.predict_future_pyramid_only(
             &z0_det,
             ctx_for_temporal,
@@ -314,7 +296,7 @@ pub(super) fn compute_temporal_prior_and_high_t_causal(
             mem_det.as_ref(),
             pctx_det.as_ref(),
         )?;
-        return Ok((FuturePyramid { f3: fp.f3.detach(), f4: fp.f4.detach(), f5: fp.f5.detach() }, None));
+        return Ok((detach_fp(fp), None));
     }
 
     let (fp, vel_clean_hi) = model.predict_future_pyramid_and_subset_velocity(
@@ -327,18 +309,19 @@ pub(super) fn compute_temporal_prior_and_high_t_causal(
         pctx_det.as_ref(),
         &clean_high_t,
     )?;
-    let x1_hat_clean = with_autocast(false, || -> Result<Tensor> {
-        let v = match_dtype(&vel_clean_hi, DType::F32)?;
-        Ok(if mcfg.latent_space { v } else { v.clamp(-1.0, 1.0)? }.detach())
-    })?;
+    let clamp_vel = |vel: &Tensor| -> Result<Tensor> {
+        with_autocast(false, || -> Result<Tensor> {
+            let v = match_dtype(vel, DType::F32)?;
+            Ok(if mcfg.latent_space { v } else { v.clamp(-1.0, 1.0)? }.detach())
+        })
+    };
+    let x1_hat_clean = clamp_vel(&vel_clean_hi)?;
 
     let causal_x1_hat_hi = if corrupt_high_t.is_empty() {
         x1_hat_clean
     } else {
-        // Decode ONLY the tiny `corrupt_high_t` subset cleanly from `ctx_noisy` + clean `perception_ctx`.
         let k_ch = corrupt_high_t.len();
-        let ch_cpu = Tensor::from_slice(&corrupt_high_t, [k_ch])?;
-        let ch_idx = if device.is_cpu() { ch_cpu } else { ch_cpu.to_device(device)? };
+        let ch_idx = u32_idx_on(&corrupt_high_t, device)?;
         let z0_ch = Tensor::zeros_with([k_ch, channels, h, w], DType::F32, device)?;
         let t_zero_ch = Tensor::zeros_with([k_ch], DType::F32, device)?;
         let ctx_ch = ctx_noisy.index_select(0, &ch_idx)?;
@@ -362,33 +345,32 @@ pub(super) fn compute_temporal_prior_and_high_t_causal(
                 OmniVelocityOpts { emit_future: false, compute_reward_done: false },
             )?
             .velocity;
-        let x1_hat_corr = with_autocast(false, || -> Result<Tensor> {
-            let v = match_dtype(&vel_corr, DType::F32)?;
-            Ok(if mcfg.latent_space { v } else { v.clamp(-1.0, 1.0)? }.detach())
-        })?;
+        let x1_hat_corr = clamp_vel(&vel_corr)?;
 
         let sel_mask = ctx_sel.expect("ctx_corrupted implies ctx_sel");
         let n_clean = clean_high_t.len() as u32;
-        let mut order = Vec::with_capacity(high_t_idx.len());
-        let mut ci = 0u32;
-        let mut di = 0u32;
-        for &lane in high_t_idx {
-            if !sel_mask[lane as usize] {
-                order.push(ci);
-                ci += 1;
-            } else {
-                order.push(n_clean + di);
-                di += 1;
-            }
-        }
-        let ord_cpu = Tensor::from_slice(&order, [order.len()])?;
-        let ord_idx = if device.is_cpu() { ord_cpu } else { ord_cpu.to_device(device)? };
+        let (mut ci, mut di) = (0u32, 0u32);
+        let order: Vec<u32> = high_t_idx
+            .iter()
+            .map(|&lane| {
+                if !sel_mask[lane as usize] {
+                    let o = ci;
+                    ci += 1;
+                    o
+                } else {
+                    let o = n_clean + di;
+                    di += 1;
+                    o
+                }
+            })
+            .collect();
+        let ord_idx = u32_idx_on(&order, device)?;
         with_autocast(false, || -> Result<Tensor> {
             Ok(Tensor::cat(&[x1_hat_clean, x1_hat_corr], 0)?.index_select(0, &ord_idx)?.detach())
         })?
     };
 
-    Ok((FuturePyramid { f3: fp.f3.detach(), f4: fp.f4.detach(), f5: fp.f5.detach() }, Some(causal_x1_hat_hi)))
+    Ok((detach_fp(fp), Some(causal_x1_hat_hi)))
 }
 
 /// Replace `high_indices` rows of `base` with `high`, keeping native `F16`/`F32` on GPU (where
@@ -408,30 +390,11 @@ pub(super) fn merge_future_pyramids(
         return Ok(high.clone());
     }
     let dev = base.f3.device();
-    let mut merge: Vec<u32> = (0..batch as u32).collect();
-    for (pos, &lane) in high_indices.iter().enumerate() {
-        merge[lane as usize] = (batch + pos) as u32;
-    }
-    let merge_cpu = Tensor::from_slice(&merge, [batch])?;
-    let merge_idx = if dev.is_cpu() { merge_cpu } else { merge_cpu.to_device(dev)? };
-    let merge_lvl = |b_lvl: &Tensor, h_lvl: &Tensor| -> Result<Tensor> {
-        if dev.is_cpu()
-            && (b_lvl.dtype() == DType::F16 || h_lvl.dtype() == DType::F16)
-            && (b_lvl.requires_grad() || h_lvl.requires_grad())
-            && folo_core::is_grad_enabled()
-        {
-            let b_f32 = match_dtype(b_lvl, DType::F32)?;
-            let h_f32 = match_dtype(h_lvl, DType::F32)?;
-            Ok(Tensor::cat(&[b_f32, h_f32], 0)?.index_select(0, &merge_idx)?)
-        } else {
-            let h_matched = match_dtype(h_lvl, b_lvl.dtype())?;
-            Ok(Tensor::cat(&[b_lvl.clone(), h_matched], 0)?.index_select(0, &merge_idx)?)
-        }
-    };
+    let merge_idx = override_merge_idx(high_indices, batch, dev)?;
     Ok(FuturePyramid {
-        f3: merge_lvl(&base.f3, &high.f3)?,
-        f4: merge_lvl(&base.f4, &high.f4)?,
-        f5: merge_lvl(&base.f5, &high.f5)?,
+        f3: merge_amp_safe(&base.f3, &high.f3, &merge_idx, dev)?,
+        f4: merge_amp_safe(&base.f4, &high.f4, &merge_idx, dev)?,
+        f5: merge_amp_safe(&base.f5, &high.f5, &merge_idx, dev)?,
     })
 }
 
@@ -463,21 +426,12 @@ pub(super) fn build_target_neck_reusing_clean_rows(
     }
 
     let dev = x1_f32.device();
-    let k = corr_idx.len();
-    let idx_cpu = Tensor::from_slice(&corr_idx, [k])?;
-    let idx_dev = if dev.is_cpu() { idx_cpu } else { idx_cpu.to_device(dev)? };
-    let x1_sub = x1_f32.index_select(0, &idx_dev)?;
-    let x1_sub_cast = match_dtype(&x1_sub, model.weight_dtype())?;
+    let idx_dev = u32_idx_on(&corr_idx, dev)?;
+    let x1_sub_cast = match_dtype(&x1_f32.index_select(0, &idx_dev)?, model.weight_dtype())?;
     let corr_pyr = model.encoder.forward_neck_inputs_opt(&x1_sub_cast, false)?;
     let corr_neck = model.neck.forward_from_inputs(&corr_pyr)?;
 
-    let mut merge: Vec<u32> = (0..b as u32).collect();
-    for (pos, &lane) in corr_idx.iter().enumerate() {
-        merge[lane as usize] = (b + pos) as u32;
-    }
-    let merge_cpu = Tensor::from_slice(&merge, [b])?;
-    let merge_idx = if dev.is_cpu() { merge_cpu } else { merge_cpu.to_device(dev)? };
-
+    let merge_idx = override_merge_idx(&corr_idx, b, dev)?;
     let merge_lvl = |raw_lvl: &Tensor, corr_lvl: &Tensor| -> Result<Tensor> {
         let r_det = raw_lvl.detach();
         let c_det = match_dtype(&corr_lvl.detach(), r_det.dtype())?;
@@ -512,14 +466,7 @@ pub(super) fn compute_causal_high_t_future_pyramid(
 ) -> Result<FuturePyramid> {
     let k = high_t_idx.len();
     debug_assert!(k > 0 && k <= batch);
-    let all_high = k == batch;
-
-    let idx_dev = if all_high {
-        None
-    } else {
-        let idx_cpu = Tensor::from_slice(high_t_idx, [k])?;
-        Some(if device.is_cpu() { idx_cpu } else { idx_cpu.to_device(device)? })
-    };
+    let idx_dev = (k != batch).then(|| u32_idx_on(high_t_idx, device)).transpose()?;
     let pick = |t: &Tensor| -> Result<Tensor> {
         match &idx_dev {
             Some(idx) => index_select_batch_amp_safe(t, idx),

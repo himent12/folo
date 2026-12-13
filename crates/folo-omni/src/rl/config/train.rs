@@ -9,8 +9,8 @@ use folo_world::SampleConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{
-    OmniError, Result, check_ge1, check_nonneg_f32, check_nonneg_f64, check_pos_f32, check_pos_f64,
-    check_prob_f32, check_unit_open_hi_f32, check_unit_open_lo_f32,
+    Result, builder_setters, check_ge1, check_nonneg_f32, check_nonneg_f64, check_pos_f32, check_pos_f64,
+    check_prob_f32, check_unit_open_hi_f32, check_unit_open_lo_f32, ensure_omni,
 };
 use crate::planner::OmniPlannerConfig;
 
@@ -164,78 +164,58 @@ impl OmniRlTrainConfig {
         }
     }
 
-    /// Set total imagination update iterations (`>= 1`).
-    pub fn with_iterations(mut self, iterations: usize) -> Self {
-        self.iterations = iterations;
-        self
-    }
-
-    /// Set parallel imagination batch size `B >= 1`.
-    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
-        self.batch_size = batch_size;
-        self
-    }
-
-    /// Set imagination horizon `H >= 1`.
-    pub fn with_imagination_horizon(mut self, horizon: usize) -> Self {
-        self.imagination_horizon = horizon;
-        self
+    builder_setters! {
+        /// Set total imagination update iterations (`>= 1`).
+        with_iterations(iterations: usize);
+        /// Set parallel imagination batch size `B >= 1`.
+        with_batch_size(batch_size: usize);
+        /// Set imagination horizon `H >= 1`.
+        with_imagination_horizon(imagination_horizon: usize);
+        /// Set entropy bonus coefficient.
+        with_entropy_coef(entropy_coef: f32);
+        /// Set offline critic grounding weight (`>= 0.0`).
+        with_offline_critic_weight(offline_critic_weight: f32);
+        /// Set offline behavior-cloning NLL weight (`>= 0.0`).
+        with_bc_weight(bc_weight: f32);
+        /// Enable or disable batch standard-deviation advantage whitening.
+        with_normalize_advantage_std(normalize_advantage_std: bool);
+        /// Set critic-ensemble epistemic curiosity bonus weight (`>= 0.0`).
+        with_curiosity_beta(curiosity_beta: f32);
+        /// Set TD-error prioritized start-state sampling exponent `alpha >= 0.0`.
+        with_prioritized_replay_alpha(prioritized_replay_alpha: f32);
+        /// Set how many sampled root states are queried by MPC on each distillation step (`>= 1`).
+        with_mpc_distill_batch_size(mpc_distill_batch_size: usize);
+        /// Enable or disable zero-re-encode `FuturePyramid` RL features on imagination steps `h >= 1`.
+        with_use_future_pyramid_features(use_future_pyramid_features: bool);
+        /// Set imagination reward objectives (`NeuralReward`, `Approach`, `Avoid`, `AlignAxis`, `KeepVisible`).
+        with_objectives(objectives: Vec<OmniPlanObjective>);
+        /// Set imagination rollout ODE sampling configuration.
+        with_sample(sample: SampleConfig);
+        /// Set NMS config for object-aware imagination scoring.
+        with_nms(nms: NmsConfig);
+        /// Enable or disable `F16` AMP + `GradScaler`.
+        with_amp(amp: bool);
+        /// Set deterministic seed.
+        with_seed(seed: u64);
+        /// Set execution device (`Device::Cpu` or GPU).
+        with_device(device: Device);
     }
 
     /// Set `(gamma, lambda)` for survival-weighted TD(λ) returns.
     pub fn with_td_lambda(mut self, gamma: f32, lambda: f32) -> Self {
-        self.gamma = gamma;
-        self.lambda = lambda;
+        (self.gamma, self.lambda) = (gamma, lambda);
         self
     }
 
     /// Set Actor and Critic AdamW learning rates.
     pub fn with_lrs(mut self, actor_lr: f64, critic_lr: f64) -> Self {
-        self.actor_lr = actor_lr;
-        self.critic_lr = critic_lr;
-        self
-    }
-
-    /// Set entropy bonus coefficient.
-    pub fn with_entropy_coef(mut self, entropy_coef: f32) -> Self {
-        self.entropy_coef = entropy_coef;
-        self
-    }
-
-    /// Set offline critic grounding weight (`>= 0.0`).
-    pub fn with_offline_critic_weight(mut self, weight: f32) -> Self {
-        self.offline_critic_weight = weight;
-        self
-    }
-
-    /// Set offline behavior-cloning NLL weight (`>= 0.0`).
-    pub fn with_bc_weight(mut self, weight: f32) -> Self {
-        self.bc_weight = weight;
+        (self.actor_lr, self.critic_lr) = (actor_lr, critic_lr);
         self
     }
 
     /// Configure PPO multi-epoch reuse (`epochs >= 1`) and clip range (`clip_eps in [0.0, 1.0)`).
     pub fn with_ppo(mut self, epochs: usize, clip_eps: f32) -> Self {
-        self.ppo_epochs = epochs;
-        self.ppo_clip_eps = clip_eps;
-        self
-    }
-
-    /// Enable or disable batch standard-deviation advantage whitening.
-    pub fn with_normalize_advantage_std(mut self, normalize: bool) -> Self {
-        self.normalize_advantage_std = normalize;
-        self
-    }
-
-    /// Set critic-ensemble epistemic curiosity bonus weight (`>= 0.0`).
-    pub fn with_curiosity_beta(mut self, beta: f32) -> Self {
-        self.curiosity_beta = beta;
-        self
-    }
-
-    /// Set TD-error prioritized start-state sampling exponent `alpha >= 0.0`.
-    pub fn with_prioritized_replay_alpha(mut self, alpha: f32) -> Self {
-        self.prioritized_replay_alpha = alpha;
+        (self.ppo_epochs, self.ppo_clip_eps) = (epochs, clip_eps);
         self
     }
 
@@ -245,54 +225,6 @@ impl OmniRlTrainConfig {
         self.mpc_distill_weight = weight;
         self.mpc_distill_every = every;
         self.mpc_distill_planner = Some(planner);
-        self
-    }
-
-    /// Set how many sampled root states are queried by MPC on each distillation step (`>= 1`).
-    pub fn with_mpc_distill_batch_size(mut self, count: usize) -> Self {
-        self.mpc_distill_batch_size = count;
-        self
-    }
-
-    /// Enable or disable zero-re-encode `FuturePyramid` RL features on imagination steps `h >= 1`.
-    pub fn with_use_future_pyramid_features(mut self, enabled: bool) -> Self {
-        self.use_future_pyramid_features = enabled;
-        self
-    }
-
-    /// Set imagination reward objectives (`NeuralReward`, `Approach`, `Avoid`, `AlignAxis`, `KeepVisible`).
-    pub fn with_objectives(mut self, objectives: Vec<OmniPlanObjective>) -> Self {
-        self.objectives = objectives;
-        self
-    }
-
-    /// Set imagination rollout ODE sampling configuration.
-    pub fn with_sample(mut self, sample: SampleConfig) -> Self {
-        self.sample = sample;
-        self
-    }
-
-    /// Set NMS config for object-aware imagination scoring.
-    pub fn with_nms(mut self, nms: NmsConfig) -> Self {
-        self.nms = nms;
-        self
-    }
-
-    /// Enable or disable `F16` AMP + `GradScaler`.
-    pub fn with_amp(mut self, amp: bool) -> Self {
-        self.amp = amp;
-        self
-    }
-
-    /// Set deterministic seed.
-    pub fn with_seed(mut self, seed: u64) -> Self {
-        self.seed = seed;
-        self
-    }
-
-    /// Set execution device (`Device::Cpu` or GPU).
-    pub fn with_device(mut self, device: Device) -> Self {
-        self.device = device;
         self
     }
 
@@ -331,22 +263,19 @@ impl OmniRlTrainConfig {
         ] {
             check_nonneg_f32(C, name, v)?;
         }
-        if self.ppo_epochs > 1 && self.ppo_clip_eps == 0.0 {
-            return Err(OmniError::Invalid(format!(
-                "{C}: ppo_epochs ({}) > 1 requires ppo_clip_eps > 0.0 to guard multi-epoch policy reuse",
-                self.ppo_epochs
-            )));
-        }
-        if self.mpc_distill_weight > 0.0 && self.mpc_distill_planner.is_none() {
-            return Err(OmniError::Invalid(format!(
-                "{C}: mpc_distill_weight > 0.0 requires mpc_distill_planner = Some(...)"
-            )));
-        }
-        if self.objectives.is_empty() {
-            return Err(OmniError::Invalid(format!(
-                "{C}: objectives must contain at least one OmniPlanObjective"
-            )));
-        }
+        ensure_omni!(
+            self.ppo_epochs == 1 || self.ppo_clip_eps > 0.0,
+            "{C}: ppo_epochs ({}) > 1 requires ppo_clip_eps > 0.0 to guard multi-epoch policy reuse",
+            self.ppo_epochs
+        );
+        ensure_omni!(
+            self.mpc_distill_weight == 0.0 || self.mpc_distill_planner.is_some(),
+            "{C}: mpc_distill_weight > 0.0 requires mpc_distill_planner = Some(...)"
+        );
+        ensure_omni!(
+            !self.objectives.is_empty(),
+            "{C}: objectives must contain at least one OmniPlanObjective"
+        );
         self.sample.validate()?;
         Ok(())
     }

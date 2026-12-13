@@ -16,10 +16,13 @@ pub mod rollout;
 pub mod sampler;
 pub mod temporal_detect;
 
+use std::collections::HashMap;
+use std::hash::Hash;
+
 use folo_core::{DType, Device, Tensor};
 use folo_world::{WorldModel, symexp_f32};
 
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::fast_infer::host_tensor_to_f32_vec;
 use crate::model::{FoloOmniModel, FuturePyramid, LatentOmniModel};
 
@@ -67,7 +70,7 @@ pub(super) fn cast_dtype_device(t: Tensor, dtype: DType, device: Device) -> Resu
 }
 
 #[inline]
-pub(super) fn map_future_pyramid(
+pub(crate) fn map_future_pyramid(
     fp: &FuturePyramid,
     mut f: impl FnMut(&Tensor) -> Result<Tensor>,
 ) -> Result<FuturePyramid> {
@@ -80,6 +83,58 @@ pub(super) fn push_opt_input<'a>(inputs: &mut Vec<&'a Tensor>, t: Option<&'a Ten
     let idx = inputs.len();
     inputs.push(tensor);
     Some(idx)
+}
+
+pub(super) fn resolve_slot_mask<K: Eq + Hash>(
+    recorded: Option<u16>,
+    cache: &mut HashMap<K, u16>,
+    key: K,
+    caller: &str,
+) -> Result<u16> {
+    match recorded {
+        Some(m) => {
+            cache.insert(key, m);
+            Ok(m)
+        }
+        None => cache.get(&key).copied().ok_or_else(|| {
+            OmniError::Invalid(format!("{caller}: missing cached output slot mask for replayed plan"))
+        }),
+    }
+}
+
+#[inline]
+pub(super) fn take_slot(mask: u16, bit: u16, it: &mut std::vec::IntoIter<Tensor>) -> Option<Tensor> {
+    ((mask & bit) != 0).then(|| it.next().expect("slot"))
+}
+
+#[inline]
+pub(super) fn take_future_pyramid(
+    mask: u16,
+    bit: u16,
+    it: &mut std::vec::IntoIter<Tensor>,
+) -> Option<FuturePyramid> {
+    ((mask & bit) != 0).then(|| FuturePyramid {
+        f3: it.next().expect("future f3"),
+        f4: it.next().expect("future f4"),
+        f5: it.next().expect("future f5"),
+    })
+}
+
+pub(super) fn check_tensor_spec(
+    t: &Tensor,
+    exp_dims: &[usize],
+    device: Device,
+    dtype: DType,
+    label: impl std::fmt::Display,
+) -> Result<()> {
+    ensure_omni!(
+        t.dims() == exp_dims && t.device() == device && t.dtype() == dtype,
+        "{label} ({:?}, {:?}, {}), expected ({exp_dims:?}, {device:?}, {dtype})",
+        t.dims(),
+        t.device(),
+        t.dtype()
+    );
+    Ok(())
 }
 
 /// Validate that `context` has 4-D NCHW shape `[expected_b, expected_c, H, W]` with `H, W >= 32`
@@ -96,17 +151,15 @@ pub(super) fn validate_context_shape(
             context.dims()
         ))
     })?;
-    if cb != expected_b
-        || c != expected_c
-        || h < 32
-        || w < 32
-        || !h.is_multiple_of(32)
-        || !w.is_multiple_of(32)
-    {
-        return Err(OmniError::Invalid(format!(
-            "{caller}: invalid context shape [{cb}, {c}, {h}, {w}] (expected [{expected_b}, {expected_c}, H>=32 (%32), W>=32 (%32)])"
-        )));
-    }
+    ensure_omni!(
+        cb == expected_b
+            && c == expected_c
+            && h >= 32
+            && w >= 32
+            && h.is_multiple_of(32)
+            && w.is_multiple_of(32),
+        "{caller}: invalid context shape [{cb}, {c}, {h}, {w}] (expected [{expected_b}, {expected_c}, H>=32 (%32), W>=32 (%32)])"
+    );
     Ok((h, w))
 }
 
@@ -127,15 +180,12 @@ pub(super) fn validate_state_common<M: OmniModel>(
     let cfg = model.config();
     let expected_c = model.codec().latent_channels() * cfg.context_len;
     let (h, w) = validate_context_shape(context, batch_size, expected_c, caller)?;
-    if context.device() != device || context.dtype() != dtype {
-        return Err(OmniError::Invalid(format!(
-            "{caller}: state ({:?}, {}) != engine ({:?}, {})",
-            context.device(),
-            context.dtype(),
-            device,
-            dtype
-        )));
-    }
+    ensure_omni!(
+        context.device() == device && context.dtype() == dtype,
+        "{caller}: state ({:?}, {}) != engine ({device:?}, {dtype})",
+        context.device(),
+        context.dtype()
+    );
     helpers::validate_action_history(
         action_history,
         &cfg.action,
@@ -194,12 +244,7 @@ pub(super) fn download_reward_and_done_scalar(
     let reward = rv.map(|v| symexp_f32(v.first().copied().unwrap_or(0.0)));
     let done_prob = match dv {
         Some(v) => {
-            if v.len() != 2 {
-                return Err(OmniError::Invalid(format!(
-                    "{caller}: done_logits expected 2 values, got {}",
-                    v.len()
-                )));
-            }
+            ensure_omni!(v.len() == 2, "{caller}: done_logits expected 2 values, got {}", v.len());
             Some(helpers::done_prob_from_logits(v[0], v[1])?)
         }
         None => None,
@@ -208,18 +253,12 @@ pub(super) fn download_reward_and_done_scalar(
 }
 
 /// Decode a batch of symlog rewards with finiteness + overflow checks.
-pub(super) fn decode_symlog_rewards(vals: &[f32], caller: &str) -> Result<Vec<f32>> {
+pub(crate) fn decode_symlog_rewards(vals: &[f32], caller: &str) -> Result<Vec<f32>> {
     let mut out = Vec::with_capacity(vals.len());
     for (branch, &raw) in vals.iter().enumerate() {
-        if !raw.is_finite() {
-            return Err(OmniError::Invalid(format!(
-                "{caller}: branch {branch} contains non-finite symlog reward ({raw})"
-            )));
-        }
+        ensure_omni!(raw.is_finite(), "{caller}: branch {branch} contains non-finite symlog reward ({raw})");
         let decoded = symexp_f32(raw);
-        if !decoded.is_finite() {
-            return Err(OmniError::Invalid(format!("{caller}: branch {branch} symexp({raw}) overflowed")));
-        }
+        ensure_omni!(decoded.is_finite(), "{caller}: branch {branch} symexp({raw}) overflowed");
         out.push(decoded);
     }
     Ok(out)

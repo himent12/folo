@@ -6,7 +6,7 @@ use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::{Action, ActionSpace};
 
 use crate::engine::helpers::check_wasm_gpu_readback;
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, bail_omni, ensure_omni};
 use crate::model::ops::match_dtype;
 
 const HALF_LN_TWO_PI: f32 = 0.918_938_5;
@@ -73,9 +73,7 @@ impl OmniPolicyDist {
     /// Discrete action probabilities `[B, A]` with DreamerV3 unimix floor applied.
     pub fn discrete_probs(&self) -> Result<Tensor> {
         let Self::Discrete { logits, unimix } = self else {
-            return Err(OmniError::Invalid(
-                "OmniPolicyDist::discrete_probs called on Continuous distribution".into(),
-            ));
+            bail_omni!("OmniPolicyDist::discrete_probs called on Continuous distribution");
         };
         let num_actions = logits.dims()[1];
         with_autocast(false, || -> Result<Tensor> {
@@ -91,9 +89,7 @@ impl OmniPolicyDist {
     /// Discrete log-probabilities `[B, A]` matching [`Self::discrete_probs`] exactly.
     pub fn discrete_log_probs(&self) -> Result<Tensor> {
         let Self::Discrete { logits, unimix } = self else {
-            return Err(OmniError::Invalid(
-                "OmniPolicyDist::discrete_log_probs called on Continuous distribution".into(),
-            ));
+            bail_omni!("OmniPolicyDist::discrete_log_probs called on Continuous distribution");
         };
         with_autocast(false, || -> Result<Tensor> {
             if *unimix == 0.0 { Ok(logits.log_softmax(1)?) } else { Ok(self.discrete_probs()?.log()?) }
@@ -103,9 +99,7 @@ impl OmniPolicyDist {
     /// Clamped continuous `log_std [B, D]` in `F32`.
     pub fn clamped_log_std(&self) -> Result<Tensor> {
         let Self::Continuous { log_std, log_std_min, log_std_max, .. } = self else {
-            return Err(OmniError::Invalid(
-                "OmniPolicyDist::clamped_log_std called on Discrete distribution".into(),
-            ));
+            bail_omni!("OmniPolicyDist::clamped_log_std called on Discrete distribution");
         };
         with_autocast(false, || Ok(log_std.clamp(*log_std_min, *log_std_max)?))
     }
@@ -116,11 +110,7 @@ impl OmniPolicyDist {
         let idx = match action_indices.dims() {
             [n] if *n == b => action_indices.reshape([b, 1])?,
             [n, 1] if *n == b => action_indices.clone(),
-            dims => {
-                return Err(OmniError::Invalid(format!(
-                    "OmniPolicyDist::log_prob_discrete: expected [{b}] or [{b}, 1], got {dims:?}"
-                )));
-            }
+            dims => bail_omni!("OmniPolicyDist::log_prob_discrete: expected [{b}] or [{b}, 1], got {dims:?}"),
         };
         let log_probs = self.discrete_log_probs()?;
         with_autocast(false, || Ok(log_probs.gather(1, &idx)?.reshape([b])?))
@@ -128,36 +118,20 @@ impl OmniPolicyDist {
 
     /// Exact differentiable squashed tanh-Gaussian log-probability `[B]` given pre-tanh `raw_u [B, D]`.
     pub fn log_prob_continuous_raw(&self, raw_u: &Tensor, action_space: &ActionSpace) -> Result<Tensor> {
-        validate_action_space_bounds(action_space, "OmniPolicyDist::log_prob_continuous_raw")?;
+        const C: &str = "OmniPolicyDist::log_prob_continuous_raw";
+        validate_action_space_bounds(action_space, C)?;
         let Self::Continuous { mean, .. } = self else {
-            return Err(OmniError::Invalid(
-                "OmniPolicyDist::log_prob_continuous_raw called on Discrete distribution".into(),
-            ));
+            bail_omni!("{C} called on Discrete distribution");
         };
         let ActionSpace::Continuous { dim, low, high, .. } = action_space else {
-            return Err(OmniError::Invalid(
-                "OmniPolicyDist::log_prob_continuous_raw requires ActionSpace::Continuous".into(),
-            ));
+            bail_omni!("{C} requires ActionSpace::Continuous");
         };
         let (b, d) = mean.dims2()?;
-        if d != *dim {
-            return Err(OmniError::Invalid(format!(
-                "OmniPolicyDist::log_prob_continuous_raw: mean dim ({d}) != action_space dim ({dim})"
-            )));
-        }
-        if raw_u.dims() != [b, d] {
-            return Err(OmniError::Invalid(format!(
-                "OmniPolicyDist::log_prob_continuous_raw: expected raw_u [{b}, {d}], got {:?}",
-                raw_u.dims()
-            )));
-        }
+        ensure_omni!(d == *dim, "{C}: mean dim ({d}) != action_space dim ({dim})");
+        ensure_omni!(raw_u.dims() == [b, d], "{C}: expected raw_u [{b}, {d}], got {:?}", raw_u.dims());
         let log_half_span_const: f32 =
             (0..d).map(|i| (0.5 * (f64::from(high[i]) - f64::from(low[i]))).ln()).sum::<f64>() as f32;
-        if !log_half_span_const.is_finite() {
-            return Err(OmniError::Invalid(
-                "OmniPolicyDist::log_prob_continuous_raw: non-finite log half-span".into(),
-            ));
-        }
+        ensure_omni!(log_half_span_const.is_finite(), "{C}: non-finite log half-span");
 
         with_autocast(false, || -> Result<Tensor> {
             let u = match_dtype(&raw_u.detach(), DType::F32)?;
@@ -178,7 +152,7 @@ impl OmniPolicyDist {
         caller: &str,
     ) -> Result<Tensor> {
         let ActionSpace::Continuous { dim, low, high, .. } = action_space else {
-            return Err(OmniError::Invalid(format!("{caller} requires ActionSpace::Continuous")));
+            bail_omni!("{caller} requires ActionSpace::Continuous");
         };
         let raw_u_vec = invert_continuous_actions_f64(vals, *dim, low, high, caller)?;
         let raw_u = move_to(Tensor::from_vec(raw_u_vec, [b, *dim])?, self.device())?;
@@ -188,61 +162,51 @@ impl OmniPolicyDist {
     /// Exact differentiable squashed tanh-Gaussian log-probability `[B]` given bounded environment
     /// actions `actions [B, D]` in `[low, high]`.
     pub fn log_prob_continuous(&self, actions: &Tensor, action_space: &ActionSpace) -> Result<Tensor> {
-        validate_action_space_bounds(action_space, "OmniPolicyDist::log_prob_continuous")?;
-        check_wasm_gpu_readback(actions.device(), "OmniPolicyDist::log_prob_continuous")?;
+        const C: &str = "OmniPolicyDist::log_prob_continuous";
+        validate_action_space_bounds(action_space, C)?;
+        check_wasm_gpu_readback(actions.device(), C)?;
         let ActionSpace::Continuous { dim, .. } = action_space else {
-            return Err(OmniError::Invalid(
-                "OmniPolicyDist::log_prob_continuous requires ActionSpace::Continuous".into(),
-            ));
+            bail_omni!("{C} requires ActionSpace::Continuous");
         };
         let b = self.batch_size();
-        if actions.dims() != [b, *dim] {
-            return Err(OmniError::Invalid(format!(
-                "OmniPolicyDist::log_prob_continuous: expected actions [{b}, {dim}], got {:?}",
-                actions.dims()
-            )));
-        }
+        ensure_omni!(
+            actions.dims() == [b, *dim],
+            "{C}: expected actions [{b}, {dim}], got {:?}",
+            actions.dims()
+        );
         let vals = {
             let _ng = no_grad();
             to_cpu_f32_vec(&match_dtype(&actions.detach(), DType::F32)?)?
         };
-        self.log_prob_continuous_slice(&vals, b, action_space, "OmniPolicyDist::log_prob_continuous")
+        self.log_prob_continuous_slice(&vals, b, action_space, C)
     }
 
     /// Exact differentiable log-probability `[B]` for a slice of host [`Action`]s (`len == B`).
     pub fn log_prob_actions(&self, actions: &[Action], action_space: &ActionSpace) -> Result<Tensor> {
-        validate_action_space_bounds(action_space, "OmniPolicyDist::log_prob_actions")?;
+        const C: &str = "OmniPolicyDist::log_prob_actions";
+        validate_action_space_bounds(action_space, C)?;
         let b = self.batch_size();
-        if actions.len() != b {
-            return Err(OmniError::Invalid(format!(
-                "OmniPolicyDist::log_prob_actions: actions len ({}) != batch ({b})",
-                actions.len()
-            )));
-        }
+        ensure_omni!(actions.len() == b, "{C}: actions len ({}) != batch ({b})", actions.len());
         let dev = self.device();
         match (self, action_space) {
             (Self::Discrete { logits, .. }, ActionSpace::Discrete { names }) => {
                 let num_actions = logits.dims()[1];
-                if names.len() != num_actions {
-                    return Err(OmniError::Invalid(format!(
-                        "OmniPolicyDist::log_prob_actions: ActionSpace size ({}) != logits ({num_actions})",
-                        names.len()
-                    )));
-                }
+                ensure_omni!(
+                    names.len() == num_actions,
+                    "{C}: ActionSpace size ({}) != logits ({num_actions})",
+                    names.len()
+                );
                 let ids: Vec<u32> = actions
                     .iter()
                     .enumerate()
                     .map(|(i, act)| {
                         let Action::Discrete(a) = *act else {
-                            return Err(OmniError::Invalid(format!(
-                                "OmniPolicyDist::log_prob_actions: actions[{i}] is continuous for discrete policy"
-                            )));
+                            bail_omni!("{C}: actions[{i}] is continuous for discrete policy");
                         };
-                        if (a as usize) >= num_actions {
-                            return Err(OmniError::Invalid(format!(
-                                "OmniPolicyDist::log_prob_actions: actions[{i}] = {a} out of range 0..{num_actions}"
-                            )));
-                        }
+                        ensure_omni!(
+                            (a as usize) < num_actions,
+                            "{C}: actions[{i}] = {a} out of range 0..{num_actions}"
+                        );
                         Ok(a)
                     })
                     .collect::<Result<_>>()?;
@@ -251,32 +215,18 @@ impl OmniPolicyDist {
             }
             (Self::Continuous { mean, .. }, ActionSpace::Continuous { dim, .. }) => {
                 let d = mean.dims()[1];
-                if *dim != d {
-                    return Err(OmniError::Invalid(format!(
-                        "OmniPolicyDist::log_prob_actions: ActionSpace dim ({dim}) != mean dim ({d})"
-                    )));
-                }
+                ensure_omni!(*dim == d, "{C}: ActionSpace dim ({dim}) != mean dim ({d})");
                 let mut flat = Vec::with_capacity(b * d);
                 for (i, act) in actions.iter().enumerate() {
                     let Action::Continuous(vals) = act else {
-                        return Err(OmniError::Invalid(format!(
-                            "OmniPolicyDist::log_prob_actions: actions[{i}] is discrete for continuous policy"
-                        )));
+                        bail_omni!("{C}: actions[{i}] is discrete for continuous policy");
                     };
-                    if vals.len() != d {
-                        return Err(OmniError::Invalid(format!(
-                            "OmniPolicyDist::log_prob_actions: actions[{i}] dim ({}) != {d}",
-                            vals.len()
-                        )));
-                    }
+                    ensure_omni!(vals.len() == d, "{C}: actions[{i}] dim ({}) != {d}", vals.len());
                     flat.extend_from_slice(vals);
                 }
-                self.log_prob_continuous_slice(&flat, b, action_space, "OmniPolicyDist::log_prob_actions")
+                self.log_prob_continuous_slice(&flat, b, action_space, C)
             }
-            _ => Err(OmniError::Invalid(
-                "OmniPolicyDist::log_prob_actions: policy distribution kind does not match ActionSpace"
-                    .into(),
-            )),
+            _ => bail_omni!("{C}: policy distribution kind does not match ActionSpace"),
         }
     }
 
@@ -300,26 +250,21 @@ impl OmniPolicyDist {
 
     /// Deterministic greedy action for each element in the batch (`len == B`).
     pub fn greedy_actions(&self, action_space: &ActionSpace) -> Result<Vec<Action>> {
-        validate_action_space_bounds(action_space, "OmniPolicyDist::greedy_actions")?;
-        check_wasm_gpu_readback(self.device(), "OmniPolicyDist::greedy_actions")?;
+        const C: &str = "OmniPolicyDist::greedy_actions";
+        validate_action_space_bounds(action_space, C)?;
+        check_wasm_gpu_readback(self.device(), C)?;
         let _ng = no_grad();
         match (self, action_space) {
             (Self::Discrete { logits, .. }, ActionSpace::Discrete { names }) => {
                 let (_, a) = logits.dims2()?;
-                if names.len() != a {
-                    return Err(OmniError::Invalid(format!(
-                        "OmniPolicyDist::greedy_actions: ActionSpace size ({}) != logits ({a})",
-                        names.len()
-                    )));
-                }
+                ensure_omni!(names.len() == a, "{C}: ActionSpace size ({}) != logits ({a})", names.len());
                 Ok(to_cpu_f32_vec(logits)?
                     .chunks_exact(a)
                     .map(|row| {
                         let (mut best_i, mut best_v) = (0usize, f32::NEG_INFINITY);
                         for (i, &v) in row.iter().enumerate() {
                             if v > best_v {
-                                best_v = v;
-                                best_i = i;
+                                (best_v, best_i) = (v, i);
                             }
                         }
                         Action::Discrete(best_i as u32)
@@ -328,11 +273,7 @@ impl OmniPolicyDist {
             }
             (Self::Continuous { mean, .. }, ActionSpace::Continuous { dim, low, high, .. }) => {
                 let (_, d) = mean.dims2()?;
-                if *dim != d {
-                    return Err(OmniError::Invalid(format!(
-                        "OmniPolicyDist::greedy_actions: ActionSpace dim ({dim}) != mean ({d})"
-                    )));
-                }
+                ensure_omni!(*dim == d, "{C}: ActionSpace dim ({dim}) != mean ({d})");
                 Ok(to_cpu_f32_vec(mean)?
                     .chunks_exact(d)
                     .map(|row| {
@@ -342,9 +283,7 @@ impl OmniPolicyDist {
                     })
                     .collect())
             }
-            _ => Err(OmniError::Invalid(
-                "OmniPolicyDist::greedy_actions: policy kind does not match ActionSpace".into(),
-            )),
+            _ => bail_omni!("{C}: policy kind does not match ActionSpace"),
         }
     }
 
@@ -355,20 +294,15 @@ impl OmniPolicyDist {
         action_space: &ActionSpace,
         rng: &mut Rng,
     ) -> Result<(Vec<Action>, Option<Tensor>)> {
+        const C: &str = "OmniPolicyDist::sample_actions";
         validate_action_space_bounds(action_space, "OmniPolicyDist::sample_actions_with_raw")?;
-        check_wasm_gpu_readback(self.device(), "OmniPolicyDist::sample_actions")?;
+        check_wasm_gpu_readback(self.device(), C)?;
         let _ng = no_grad();
         match (self, action_space) {
             (Self::Discrete { logits, .. }, ActionSpace::Discrete { names }) => {
                 let (_, a) = logits.dims2()?;
-                if names.len() != a {
-                    return Err(OmniError::Invalid(format!(
-                        "OmniPolicyDist::sample_actions: ActionSpace size ({}) != logits ({a})",
-                        names.len()
-                    )));
-                }
-                let vals = to_cpu_f32_vec(&self.discrete_probs()?)?;
-                let out = vals
+                ensure_omni!(names.len() == a, "{C}: ActionSpace size ({}) != logits ({a})", names.len());
+                let out = to_cpu_f32_vec(&self.discrete_probs()?)?
                     .chunks_exact(a)
                     .map(|row| {
                         let u = f64::from(rng.uniform(0.0, 1.0));
@@ -386,15 +320,9 @@ impl OmniPolicyDist {
             }
             (Self::Continuous { mean, .. }, ActionSpace::Continuous { dim, low, high, .. }) => {
                 let (b, d) = mean.dims2()?;
-                if *dim != d {
-                    return Err(OmniError::Invalid(format!(
-                        "OmniPolicyDist::sample_actions: ActionSpace dim ({dim}) != mean ({d})"
-                    )));
-                }
-                let mv = to_cpu_f32_vec(mean)?;
-                let sv = to_cpu_f32_vec(&self.clamped_log_std()?.exp()?)?;
-                let mut raw_u_buf = Vec::with_capacity(b * d);
-                let mut out = Vec::with_capacity(b);
+                ensure_omni!(*dim == d, "{C}: ActionSpace dim ({dim}) != mean ({d})");
+                let (mv, sv) = (to_cpu_f32_vec(mean)?, to_cpu_f32_vec(&self.clamped_log_std()?.exp()?)?);
+                let (mut raw_u_buf, mut out) = (Vec::with_capacity(b * d), Vec::with_capacity(b));
                 for row in 0..b {
                     let act = (0..d)
                         .map(|i| {
@@ -405,12 +333,9 @@ impl OmniPolicyDist {
                         .collect();
                     out.push(Action::Continuous(act));
                 }
-                let raw_u = move_to(Tensor::from_vec(raw_u_buf, [b, d])?, mean.device())?;
-                Ok((out, Some(raw_u)))
+                Ok((out, Some(move_to(Tensor::from_vec(raw_u_buf, [b, d])?, mean.device())?)))
             }
-            _ => Err(OmniError::Invalid(
-                "OmniPolicyDist::sample_actions: policy kind does not match ActionSpace".into(),
-            )),
+            _ => bail_omni!("{C}: policy kind does not match ActionSpace"),
         }
     }
 
@@ -420,9 +345,7 @@ impl OmniPolicyDist {
     }
 
     pub(crate) fn repeat_interleave(&self, k: usize) -> Result<Self> {
-        if k == 0 {
-            return Err(OmniError::Invalid("OmniPolicyDist::repeat_interleave: k must be >= 1".into()));
-        }
+        ensure_omni!(k > 0, "OmniPolicyDist::repeat_interleave: k must be >= 1");
         if k == 1 {
             return Ok(self.clone());
         }
@@ -455,11 +378,10 @@ fn invert_continuous_actions_f64(
         .map(|(idx, &a)| {
             let d = idx % dim;
             let (lo, hi) = (low[d], high[d]);
-            if !a.is_finite() || a < lo || a > hi {
-                return Err(OmniError::Invalid(format!(
-                    "{caller}: continuous action dim {d} value {a} is out of bounds [{lo}, {hi}]"
-                )));
-            }
+            ensure_omni!(
+                a.is_finite() && a >= lo && a <= hi,
+                "{caller}: continuous action dim {d} value {a} is out of bounds [{lo}, {hi}]"
+            );
             let u_f64 = if a == lo {
                 -TANH_F32_SAT_U
             } else if a == hi {
@@ -468,11 +390,10 @@ fn invert_continuous_actions_f64(
                 0.5 * ((f64::from(a) - f64::from(lo)) / (f64::from(hi) - f64::from(a))).ln()
             };
             let u = u_f64 as f32;
-            if !u.is_finite() {
-                return Err(OmniError::Invalid(format!(
-                    "{caller}: continuous action dim {d} value {a} produced non-finite pre-tanh inverse"
-                )));
-            }
+            ensure_omni!(
+                u.is_finite(),
+                "{caller}: continuous action dim {d} value {a} produced non-finite pre-tanh inverse"
+            );
             Ok(u)
         })
         .collect()
@@ -483,12 +404,12 @@ pub(crate) fn validate_action_space_bounds(space: &ActionSpace, caller: &str) ->
     if let ActionSpace::Continuous { dim, low, high, .. } = space {
         for i in 0..*dim {
             let half_span = 0.5 * (f64::from(high[i]) - f64::from(low[i]));
-            if !half_span.is_finite() || half_span <= 0.0 || !((1.0 / half_span) as f32).is_finite() {
-                return Err(OmniError::Invalid(format!(
-                    "{caller}: continuous action dim {i} requires strictly positive finite span (low={}, high={})",
-                    low[i], high[i]
-                )));
-            }
+            ensure_omni!(
+                half_span.is_finite() && half_span > 0.0 && ((1.0 / half_span) as f32).is_finite(),
+                "{caller}: continuous action dim {i} requires strictly positive finite span (low={}, high={})",
+                low[i],
+                high[i]
+            );
         }
     }
     Ok(())

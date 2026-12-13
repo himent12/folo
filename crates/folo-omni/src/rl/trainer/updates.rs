@@ -4,7 +4,8 @@
 
 use folo_core::{Device, Tensor, no_grad, with_autocast};
 use folo_data::world::Action;
-use folo_nn::optim::Optimizer;
+use folo_nn::amp::GradScaler;
+use folo_nn::optim::{GradAccumulator, Optimizer};
 
 use crate::engine::OmniModel;
 use crate::error::{OmniError, Result};
@@ -18,13 +19,44 @@ fn scalar_to_f32(t: &Tensor) -> Result<f32> {
     Ok(cpu.item::<f32>()?)
 }
 
+fn step_accum_opt(
+    loss: &Tensor,
+    finite_loss: bool,
+    scaler: Option<&mut GradScaler>,
+    acc: &mut GradAccumulator,
+    opt: &mut impl Optimizer,
+    grad_clip: f32,
+) -> Result<bool> {
+    let res = (|| -> Result<bool> {
+        if finite_loss {
+            let scaled = match scaler.as_deref() {
+                Some(sc) => loss.mul_scalar(sc.scale() as f32)?,
+                None => loss.clone(),
+            };
+            acc.add(&scaled.backward()?)?;
+        }
+        let clip = f64::from(grad_clip);
+        let finite = if let Some(sc) = scaler {
+            let ok = finite_loss && acc.unscale_clip(sc.inv_scale(), clip)?;
+            sc.update(!ok);
+            ok
+        } else {
+            finite_loss && acc.unscale_clip(1.0, clip)?
+        };
+        if finite {
+            opt.step(acc)?;
+        }
+        Ok(finite)
+    })();
+    acc.zero();
+    res
+}
+
 fn mean_tensors(list: Vec<Tensor>) -> Result<Tensor> {
     let n = list.len() as f32;
     let mut it = list.into_iter();
-    let mut acc = it.next().expect("num_critics >= 1");
-    for t in it {
-        acc = acc.add(&t)?;
-    }
+    let first = it.next().expect("num_critics >= 1");
+    let acc = it.try_fold(first, |a, t| a.add(&t))?;
     Ok(acc.div_scalar(n)?)
 }
 
@@ -183,32 +215,14 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             })?;
 
             let loss_val = scalar_to_f32(&loss_tensor)?;
-            let finite_loss = loss_val.is_finite();
-
-            let step_res = (|| -> Result<bool> {
-                if finite_loss {
-                    let scaled = match self.critic_scaler.as_ref() {
-                        Some(sc) => loss_tensor.mul_scalar(sc.scale() as f32)?,
-                        None => loss_tensor.clone(),
-                    };
-                    let grads = scaled.backward()?;
-                    self.critic_acc.add(&grads)?;
-                }
-                let clip = f64::from(self.cfg.grad_clip);
-                let finite = if let Some(ref mut sc) = self.critic_scaler {
-                    let ok = finite_loss && self.critic_acc.unscale_clip(sc.inv_scale(), clip)?;
-                    sc.update(!ok);
-                    ok
-                } else {
-                    finite_loss && self.critic_acc.unscale_clip(1.0, clip)?
-                };
-                if finite {
-                    self.critic_opt.step(&self.critic_acc)?;
-                }
-                Ok(finite)
-            })();
-            self.critic_acc.zero();
-            let ok = step_res?;
+            let ok = step_accum_opt(
+                &loss_tensor,
+                loss_val.is_finite(),
+                self.critic_scaler.as_mut(),
+                &mut self.critic_acc,
+                &mut self.critic_opt,
+                self.cfg.grad_clip,
+            )?;
             last_loss_val = loss_val;
             last_mean_val = mean_val_out;
             any_ok |= ok;
@@ -320,19 +334,14 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             })?;
 
             let loss_val = scalar_to_f32(&loss_tensor)?;
-            let finite_loss = loss_val.is_finite();
-            let step_res = (|| -> Result<()> {
-                if finite_loss {
-                    let grads = loss_tensor.backward()?;
-                    self.actor_acc.add(&grads)?;
-                }
-                if finite_loss && self.actor_acc.unscale_clip(1.0, f64::from(self.cfg.grad_clip))? {
-                    self.actor_opt.step(&self.actor_acc)?;
-                }
-                Ok(())
-            })();
-            self.actor_acc.zero();
-            step_res?;
+            step_accum_opt(
+                &loss_tensor,
+                loss_val.is_finite(),
+                None,
+                &mut self.actor_acc,
+                &mut self.actor_opt,
+                self.cfg.grad_clip,
+            )?;
             last_loss_val = loss_val;
             last_ent_val = mean_ent_out;
         }

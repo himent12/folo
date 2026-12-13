@@ -7,12 +7,13 @@ use folo_data::synthetic::{SyntheticConfig, write_yolo};
 use folo_data::{ImageFormat, Split, open};
 use folo_nn::io::{BestState, CheckpointParts, FileKind, FileMetadata, save_checkpoint_any};
 use folo_test_support::TestDir;
-use folo_world::{OdeSolver, WorldActionConfig};
+use folo_world::OdeSolver;
 
-use crate::config::{OmniModelConfig, OmniScale};
+use crate::config::OmniModelConfig;
 use crate::io::OmniWeightsMeta;
 use crate::model::FoloOmniModel;
 use crate::objective::OmniObjectiveConfig;
+use crate::test_util::tiny_disc_cfg;
 use crate::train::{OmniTrainConfig, OmniTrainer};
 
 use super::{OMNI_OBJECTIVE_REV, resolve_resumed_best};
@@ -60,14 +61,7 @@ fn legacy_vision_only_resume_without_val_preserves_original_best_on_worse_epoch(
     let loaded = open(ds_dir.path()).unwrap();
     let train_ds: Arc<dyn folo_data::Dataset> = Arc::new(loaded.split(Split::Train).clone());
 
-    let mcfg = OmniModelConfig::new(
-        OmniScale::TinyTest,
-        [32, 32],
-        loaded.classes.len(),
-        2,
-        WorldActionConfig::Discrete { num_actions: 4 },
-    )
-    .with_class_names(loaded.classes.clone());
+    let mcfg = tiny_disc_cfg(loaded.classes.len()).with_class_names(loaded.classes.clone());
     let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(802)).unwrap();
 
     let cfg = OmniTrainConfig {

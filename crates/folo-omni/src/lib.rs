@@ -76,3 +76,83 @@ pub use train::{
     OmniTrainConfig, OmniTrainSummary, OmniTrainer, TransferReport, inspect_omni_checkpoint,
     resume_omni_checkpoint, save_omni_checkpoint, transfer_from_world_or_vision, vae_fingerprint,
 };
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    use folo_core::rng::Rng;
+    use folo_core::{DType, Device, Tensor, no_grad};
+    use folo_data::Image;
+    use folo_nn::Module;
+    use folo_world::WorldActionConfig;
+
+    use crate::{FoloOmniModel, OmniModelConfig, OmniScale};
+
+    pub fn gpu() -> Option<Device> {
+        let ctx = folo_gpu::GpuContext::shared().ok()?;
+        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+            return None;
+        }
+        folo_gpu::init().ok()
+    }
+
+    pub fn to_cpu_f32(t: &Tensor) -> Vec<f32> {
+        t.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap()
+    }
+
+    pub fn max_diff(a: &Tensor, b: &Tensor) -> f32 {
+        let (av, bv) = (to_cpu_f32(a), to_cpu_f32(b));
+        assert_eq!(av.len(), bv.len(), "max_diff len mismatch");
+        av.iter().zip(bv).fold(0.0f32, |acc, (&x, y)| {
+            let d = (x - y).abs();
+            if acc.is_nan() || !x.is_finite() || !y.is_finite() || d.is_nan() { f32::NAN } else { acc.max(d) }
+        })
+    }
+
+    pub fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
+        let (g, w) = (to_cpu_f32(got), to_cpu_f32(want));
+        assert_eq!(g.len(), w.len(), "{label} len");
+        for (i, (&a, &b)) in g.iter().zip(&w).enumerate() {
+            assert!(a.is_finite() && (a - b).abs() <= atol + rtol * b.abs(), "{label}[{i}]: {a} vs {b}");
+        }
+    }
+
+    pub fn tiny_disc_cfg(num_classes: usize) -> OmniModelConfig {
+        OmniModelConfig::new(
+            OmniScale::TinyTest,
+            [32, 32],
+            num_classes,
+            2,
+            WorldActionConfig::Discrete { num_actions: 4 },
+        )
+    }
+
+    pub fn perturb_zero_inits(m: &FoloOmniModel, std: f32, include_o2o: bool, rng: &mut Rng) {
+        let _ng = no_grad();
+        for (n, p) in m.named_parameters() {
+            if n.contains("spatial_proj.")
+                || n.contains("cond_fc2.")
+                || n.contains("out_conv.")
+                || n.contains("film.proj.")
+                || n.contains("fuse_out.")
+                || n.ends_with(".gamma")
+                || (include_o2o && n.contains("detect_head.o2o."))
+            {
+                p.copy_from(&Tensor::randn(p.dims(), 0.0, std, rng)).unwrap();
+            }
+        }
+    }
+
+    pub fn make_img(phase: u8) -> Image {
+        let mut data = Vec::with_capacity(32 * 32 * 3);
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                data.extend_from_slice(&[
+                    ((x * 7 + phase as u32 * 19) & 0xFF) as u8,
+                    ((y * 11 + phase as u32 * 31) & 0xFF) as u8,
+                    (((x + y) * 5 + phase as u32 * 13) & 0xFF) as u8,
+                ]);
+            }
+        }
+        Image { width: 32, height: 32, data }
+    }
+}

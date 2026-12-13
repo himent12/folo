@@ -11,12 +11,14 @@ use folo_core::{Tensor, no_grad, with_autocast};
 use folo_data::world::Action;
 use folo_world::{BatchedNoiseMode, SampleConfig};
 
-use crate::error::{OmniError, Result};
-use crate::model::{FuturePyramid, PreparedObjectPrior};
+use crate::error::{OmniError, Result, ensure_omni};
+use crate::model::PreparedObjectPrior;
 
-use super::super::OmniModel;
 use super::super::helpers::{canonical_f32_bits, make_prev_n3_tag, prepare_action_batch_tensor, tile_batch};
 use super::super::sampler::sample_next_frame_omni_prepared;
+use super::super::{
+    OmniModel, cast_dtype, push_opt_input, resolve_slot_mask, take_future_pyramid, take_slot,
+};
 use super::BatchedOmniRolloutEngine;
 use super::helpers::{
     make_broadcast_root_tag, run_batched_future_prior_planned, run_batched_perception_planned,
@@ -35,12 +37,11 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         let _ng = no_grad();
         with_autocast(false, || -> Result<BatchedOmniStep> {
             let (batch_size, _, h, w) = self.state.context.dims4()?;
-            if batch_size != self.state.batch_size {
-                return Err(OmniError::Invalid(format!(
-                    "BatchedOmniRolloutEngine::step_batch: context batch {batch_size} != engine batch_size {}",
-                    self.state.batch_size
-                )));
-            }
+            ensure_omni!(
+                batch_size == self.state.batch_size,
+                "BatchedOmniRolloutEngine::step_batch: context batch {batch_size} != engine batch_size {}",
+                self.state.batch_size
+            );
             let codec = self.model.codec();
             let c_z = codec.latent_channels();
             let is_pixel_identity = codec.is_pixel_identity();
@@ -86,12 +87,11 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             let has_rd = model_cfg.predict_reward_done;
             let expected_mem_shape = self.model.memory_shape(batch_size, [h, w]);
             let has_memory = expected_mem_shape.is_some();
-            if has_memory != self.state.memory.is_some() {
-                return Err(OmniError::Invalid(format!(
-                    "BatchedOmniRolloutEngine::step_batch: state memory presence ({}) disagrees with model memory_shape ({expected_mem_shape:?})",
-                    self.state.memory.is_some()
-                )));
-            }
+            ensure_omni!(
+                has_memory == self.state.memory.is_some(),
+                "BatchedOmniRolloutEngine::step_batch: state memory presence ({}) disagrees with model memory_shape ({expected_mem_shape:?})",
+                self.state.memory.is_some()
+            );
 
             let engine_device = self.device;
             let engine_dtype = self.dtype;
@@ -114,20 +114,12 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             // Skip `last_future_valid` & `prev_future_f3_valid` checks completely unless
             // `FuturePyramidReuse` is active and eligible on this model.
             let (use_future_prior, future_prev_n3) = if let Some(sig) = future_sig_once {
-                let prev_future_f3_valid = match (&self.state.prev_future_f3, self.state.prev_future_f3_tag) {
-                    (Some(pf3), Some(tag)) => {
-                        tag == PrevFutureF3Tag::new_with_sig(self.engine_id, &self.state.context, pf3, sig)
-                    }
-                    _ => false,
-                };
-                let active_prev_future_f3 =
-                    if prev_future_f3_valid { self.state.prev_future_f3.as_ref() } else { None };
-                let last_future_valid = match (&self.state.last_future, self.state.last_future_tag) {
-                    (Some(fp), Some(tag)) => {
-                        tag == FuturePyramidTag::new_with_sig(self.engine_id, &self.state.context, fp, sig)
-                    }
-                    _ => false,
-                };
+                let active_prev_future_f3 = self
+                    .state
+                    .has_valid_prev_future_f3(self.engine_id, Some(sig))
+                    .then_some(self.state.prev_future_f3.as_ref())
+                    .flatten();
+                let last_future_valid = self.state.has_valid_last_future(self.engine_id, Some(sig));
                 let fp_prev = active_exact_prev_n3.or(active_prev_future_f3);
                 (last_future_valid && (context_len < 2 || fp_prev.is_some()), fp_prev)
             } else {
@@ -203,39 +195,17 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             let recorded_mask = Cell::new(None::<u16>);
 
             let mut active_inputs: Vec<&Tensor> = Vec::with_capacity(8);
-            active_inputs.push(&self.state.context);
-            active_inputs.push(&z0_input);
-            active_inputs.push(&action_tensor);
-            let hist_idx = if use_history {
-                let idx = active_inputs.len();
-                active_inputs.push(&self.state.action_history);
-                Some(idx)
-            } else {
-                None
-            };
-            let mem_idx = if let Some(ref mem) = self.state.memory {
-                let idx = active_inputs.len();
-                active_inputs.push(mem);
-                Some(idx)
-            } else {
-                None
-            };
-            let prior_idxs = if let Some(ref pp) = prepared_prior {
-                let si = active_inputs.len();
-                active_inputs.push(&pp.spatial);
-                let ci = active_inputs.len();
-                active_inputs.push(&pp.cond);
-                let gi = if let Some(ref g) = pp.grounding {
-                    let idx = active_inputs.len();
-                    active_inputs.push(g);
-                    Some(idx)
-                } else {
-                    None
-                };
-                Some((si, ci, gi))
-            } else {
-                None
-            };
+            active_inputs.extend([&self.state.context, &z0_input, &action_tensor]);
+            let hist_idx =
+                push_opt_input(&mut active_inputs, use_history.then_some(&self.state.action_history));
+            let mem_idx = push_opt_input(&mut active_inputs, self.state.memory.as_ref());
+            let prior_idxs = prepared_prior.as_ref().map(|pp| {
+                (
+                    push_opt_input(&mut active_inputs, Some(&pp.spatial)).unwrap(),
+                    push_opt_input(&mut active_inputs, Some(&pp.cond)).unwrap(),
+                    push_opt_input(&mut active_inputs, pp.grounding.as_ref()),
+                )
+            });
 
             let model = &self.model;
             let outs = self.plans.run_many::<OmniError>(&plan_key, &active_inputs, &list_ext, |ins| {
@@ -316,12 +286,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
                                 engine_device,
                             )));
                         }
-                        let next_mem = if next_mem.dtype() == engine_dtype {
-                            next_mem
-                        } else {
-                            next_mem.to_dtype(engine_dtype)?
-                        };
-                        out.push(next_mem);
+                        out.push(cast_dtype(next_mem, engine_dtype)?);
                         mask |= SLOT_NEXT_MEMORY;
                     }
                     (Some(exp_shape), None) => {
@@ -347,52 +312,33 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
                 Ok(out)
             })?;
 
-            let slot_mask = match recorded_mask.get() {
-                Some(m) => {
-                    self.slot_masks.insert(slot_key, m);
-                    m
-                }
-                None => self.slot_masks.get(&slot_key).copied().ok_or_else(|| {
-                    OmniError::Invalid(
-                        "BatchedOmniRolloutEngine: missing cached output slot mask for replayed plan".into(),
-                    )
-                })?,
-            };
-
+            let slot_mask = resolve_slot_mask(
+                recorded_mask.get(),
+                &mut self.slot_masks,
+                slot_key,
+                "BatchedOmniRolloutEngine",
+            )?;
             let mut iter = outs.into_iter();
-            let frames = if (slot_mask & SLOT_RGB_FRAME) != 0 {
-                Some(iter.next().expect("frames output"))
-            } else {
-                None
-            };
-            let next_context = if (slot_mask & SLOT_NEXT_CTX) != 0 {
-                iter.next().expect("shifted context output")
-            } else {
+            let frames = take_slot(slot_mask, SLOT_RGB_FRAME, &mut iter);
+            let next_context = take_slot(slot_mask, SLOT_NEXT_CTX, &mut iter).unwrap_or_else(|| {
                 frames.as_ref().expect("frames output when next_context aliases frames").clone()
-            };
-            let raw_latents = if (slot_mask & SLOT_RAW_LATENT) != 0 {
-                iter.next().expect("raw latents output")
-            } else if decode_frames && is_pixel_identity {
-                frames.as_ref().expect("frames output when raw_latents aliases frames").clone()
-            } else {
-                next_context.clone()
-            };
-            let reward_tensor = if (slot_mask & SLOT_REWARD) != 0 { iter.next() } else { None };
-            let done_logits = if (slot_mask & SLOT_DONE) != 0 { iter.next() } else { None };
-            if (slot_mask & SLOT_NEXT_ACT_HIST) != 0 {
-                self.state.action_history = iter.next().expect("shifted action history output");
+            });
+            let raw_latents = take_slot(slot_mask, SLOT_RAW_LATENT, &mut iter).unwrap_or_else(|| {
+                if decode_frames && is_pixel_identity {
+                    frames.as_ref().expect("frames output when raw_latents aliases frames").clone()
+                } else {
+                    next_context.clone()
+                }
+            });
+            let reward_tensor = take_slot(slot_mask, SLOT_REWARD, &mut iter);
+            let done_logits = take_slot(slot_mask, SLOT_DONE, &mut iter);
+            if let Some(ah) = take_slot(slot_mask, SLOT_NEXT_ACT_HIST, &mut iter) {
+                self.state.action_history = ah;
             }
-            if (slot_mask & SLOT_NEXT_MEMORY) != 0 {
-                self.state.memory = Some(iter.next().expect("next memory output"));
+            if let Some(mem) = take_slot(slot_mask, SLOT_NEXT_MEMORY, &mut iter) {
+                self.state.memory = Some(mem);
             }
-            let future_pyramid = if (slot_mask & SLOT_FUTURE_PYRAMID) != 0 {
-                let f3 = iter.next().expect("future f3");
-                let f4 = iter.next().expect("future f4");
-                let f5 = iter.next().expect("future f5");
-                Some(FuturePyramid { f3, f4, f5 })
-            } else {
-                None
-            };
+            let future_pyramid = take_future_pyramid(slot_mask, SLOT_FUTURE_PYRAMID, &mut iter);
             self.state.context = next_context;
             let need_future_sig =
                 future_pyramid.is_some() || (use_future_prior && next_prev_feature.is_some());
@@ -455,56 +401,19 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
 mod tests {
     use folo_core::rng::Rng;
     use folo_core::{Tensor, no_grad};
-    use folo_data::Image;
     use folo_data::world::Action;
     use folo_nn::Module;
-    use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
+    use folo_world::{OdeSolver, SampleConfig};
 
-    use crate::config::{OmniModelConfig, OmniScale};
     use crate::engine::{BatchedOmniRolloutEngine, BatchedPriorMode};
     use crate::model::FoloOmniModel;
-
-    fn make_img(phase: u8) -> Image {
-        let mut data = Vec::with_capacity(32 * 32 * 3);
-        for y in 0..32u32 {
-            for x in 0..32u32 {
-                data.extend_from_slice(&[
-                    ((x * 7 + phase as u32 * 19) & 0xFF) as u8,
-                    ((y * 11 + phase as u32 * 31) & 0xFF) as u8,
-                    (((x + y) * 5 + phase as u32 * 13) & 0xFF) as u8,
-                ]);
-            }
-        }
-        Image { width: 32, height: 32, data }
-    }
+    use crate::test_util::{make_img, perturb_zero_inits, tiny_disc_cfg};
 
     fn make_perturbed_model(seed: u64) -> FoloOmniModel {
         let mut rng = Rng::seed(seed);
-        let cfg = OmniModelConfig::new(
-            OmniScale::TinyTest,
-            [32, 32],
-            3,
-            2,
-            WorldActionConfig::Discrete { num_actions: 4 },
-        )
-        .with_memory_channels(8)
-        .with_reward_done(true)
-        .with_object_prior(true);
+        let cfg = tiny_disc_cfg(3).with_memory_channels(8).with_reward_done(true).with_object_prior(true);
         let m = FoloOmniModel::new(cfg, &mut rng).unwrap();
-        {
-            let _ng = no_grad();
-            for (n, p) in m.named_parameters() {
-                if n.contains("spatial_proj.")
-                    || n.contains("cond_fc2.")
-                    || n.contains("out_conv.")
-                    || n.contains("film.proj.")
-                    || n.contains("fuse_out.")
-                    || n.ends_with(".gamma")
-                {
-                    p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.15, &mut rng)).unwrap();
-                }
-            }
-        }
+        perturb_zero_inits(&m, 0.15, false, &mut rng);
         m.eval();
         m
     }

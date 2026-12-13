@@ -14,7 +14,7 @@ use folo_world::BatchedNoiseMode;
 
 use crate::engine::helpers::{build_action_history, encode_context_frames, init_memory};
 use crate::engine::{BatchedOmniRolloutEngine, OmniModel, OmniRolloutState};
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::FoloOmniModel;
 use crate::planner::{ObjectAwareBranchScorer, OmniPlannerConfig, plan_with_borrowed_engine};
 
@@ -96,12 +96,11 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             &action_space,
             "OmniRlTrainer::with_actor_critic",
         )?;
-        if &action_space != dataset.action_space() {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainer::with_actor_critic: supplied action_space ({action_space:?}) does not match dataset.action_space() ({:?})",
-                dataset.action_space()
-            )));
-        }
+        ensure_omni!(
+            &action_space == dataset.action_space(),
+            "OmniRlTrainer::with_actor_critic: supplied action_space ({action_space:?}) does not match dataset.action_space() ({:?})",
+            dataset.action_space()
+        );
         if world_model.device() != train_cfg.device {
             world_model.to_device(train_cfg.device)?;
         }
@@ -121,43 +120,36 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         train_cfg.validate()?;
         actor_critic.config().validate()?;
         action_space.validate()?;
-        if raw_episodes.is_empty() {
-            return Err(OmniError::Invalid("OmniRlTrainer: episodes cannot be empty".into()));
-        }
+        ensure_omni!(!raw_episodes.is_empty(), "OmniRlTrainer: episodes cannot be empty");
 
         let mcfg = world_model.omni_model().config().clone();
         let feature_mode = actor_critic.config().feature_mode;
         let expected_feat_dim = OmniActorCriticConfig::feature_dim_for_model_mode(&mcfg, feature_mode);
-        if actor_critic.config().feature_dim != expected_feat_dim {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainer: actor_critic.feature_dim ({}) != model feature_dim ({expected_feat_dim}) for mode {feature_mode:?}",
-                actor_critic.config().feature_dim
-            )));
-        }
-        if actor_critic.config().action != mcfg.action {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainer: actor_critic.action ({:?}) != model.action ({:?})",
-                actor_critic.config().action,
-                mcfg.action
-            )));
-        }
+        ensure_omni!(
+            actor_critic.config().feature_dim == expected_feat_dim,
+            "OmniRlTrainer: actor_critic.feature_dim ({}) != model feature_dim ({expected_feat_dim}) for mode {feature_mode:?}",
+            actor_critic.config().feature_dim
+        );
+        ensure_omni!(
+            actor_critic.config().action == mcfg.action,
+            "OmniRlTrainer: actor_critic.action ({:?}) != model.action ({:?})",
+            actor_critic.config().action,
+            mcfg.action
+        );
         validate_action_space_compat(&mcfg.action, &action_space, "OmniRlTrainer::from_episodes")?;
 
         let scorer =
             ObjectAwareBranchScorer::new(train_cfg.objectives.clone(), &mcfg.class_names, mcfg.num_classes)?;
-        if scorer.uses_neural_reward() && !mcfg.predict_reward_done {
-            return Err(OmniError::Invalid(
-                "OmniRlTrainer: NeuralReward objective requires model predict_reward_done = true".into(),
-            ));
-        }
+        ensure_omni!(
+            !scorer.uses_neural_reward() || mcfg.predict_reward_done,
+            "OmniRlTrainer: NeuralReward objective requires model predict_reward_done = true"
+        );
         if let Some(ref pcfg) = train_cfg.mpc_distill_planner {
             let distill_scorer = pcfg.validate(&action_space, &mcfg.class_names, mcfg.num_classes)?;
-            if distill_scorer.uses_neural_reward() && !mcfg.predict_reward_done {
-                return Err(OmniError::Invalid(
-                    "OmniRlTrainer: mpc_distill_planner NeuralReward requires model predict_reward_done = true"
-                        .into(),
-                ));
-            }
+            ensure_omni!(
+                !distill_scorer.uses_neural_reward() || mcfg.predict_reward_done,
+                "OmniRlTrainer: mpc_distill_planner NeuralReward requires model predict_reward_done = true"
+            );
         }
 
         if world_model.device() != train_cfg.device {
@@ -195,12 +187,11 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                 ep.validate(&mcfg.action)?;
                 ep.validate_action_bounds(&action_space)
                     .map_err(|e| OmniError::Invalid(format!("OmniRlTrainer: episode {i}: {e}")))?;
-                if ep.frame_shape != expected_frame_shape {
-                    return Err(OmniError::Invalid(format!(
-                        "OmniRlTrainer: episode {i} frame_shape {:?} != expected {expected_frame_shape:?}",
-                        ep.frame_shape
-                    )));
-                }
+                ensure_omni!(
+                    ep.frame_shape == expected_frame_shape,
+                    "OmniRlTrainer: episode {i} frame_shape {:?} != expected {expected_frame_shape:?}",
+                    ep.frame_shape
+                );
                 build_cached_episode(
                     world_model.omni_model(),
                     ep,
@@ -319,11 +310,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
 
     /// Run `num_iterations` imagination Actor-Critic updates.
     pub fn train_iterations(&mut self, num_iterations: usize) -> Result<OmniRlTrainReport> {
-        if num_iterations == 0 {
-            return Err(OmniError::Invalid(
-                "OmniRlTrainer::train_iterations: num_iterations must be >= 1".into(),
-            ));
-        }
+        ensure_omni!(num_iterations > 0, "OmniRlTrainer::train_iterations: num_iterations must be >= 1");
         let (
             mut critic_losses,
             mut actor_losses,
@@ -372,18 +359,17 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         greedy: bool,
         planner_cfg: Option<&OmniPlannerConfig>,
     ) -> Result<OmniCollectReport> {
-        if num_episodes == 0 || max_steps == 0 {
-            return Err(OmniError::Invalid(
-                "OmniRlTrainer::collect_env_episodes: num_episodes and max_steps must be >= 1".into(),
-            ));
-        }
+        ensure_omni!(
+            num_episodes > 0 && max_steps > 0,
+            "OmniRlTrainer::collect_env_episodes: num_episodes and max_steps must be >= 1"
+        );
         let env_space = env.action_space();
-        if env_space != self.action_space {
-            return Err(OmniError::Invalid(format!(
-                "OmniRlTrainer::collect_env_episodes: env action_space {:?} != trainer action_space {:?}",
-                env_space, self.action_space
-            )));
-        }
+        ensure_omni!(
+            env_space == self.action_space,
+            "OmniRlTrainer::collect_env_episodes: env action_space {:?} != trainer action_space {:?}",
+            env_space,
+            self.action_space
+        );
         let mcfg = self.engine().omni_model().config().clone();
         let target_size = [mcfg.image_size[0] as u32, mcfg.image_size[1] as u32];
         let [op_w, op_h] = mcfg.operating_size();

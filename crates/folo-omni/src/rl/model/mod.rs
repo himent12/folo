@@ -21,7 +21,7 @@ use folo_world::{SymlogTwoHot, WorldActionConfig, symexp, symlog};
 
 use crate::engine::{BatchedOmniState, OmniRolloutState};
 use crate::error::{
-    OmniError, Result, check_nonneg_f32, check_pos_f32, check_prob_f32, check_unit_open_hi_f32,
+    OmniError, Result, check_nonneg_f32, check_pos_f32, check_prob_f32, check_unit_open_hi_f32, ensure_omni,
 };
 use crate::model::ops::match_dtype;
 use crate::model::{FoloOmniModel, FuturePyramid, OmniPerceptionContext};
@@ -309,11 +309,10 @@ impl OmniActorCritic {
                 q_logits.dims()
             ))
         })?;
-        if b == 0 || a == 0 || k != self.config.twohot.num_bins {
-            return Err(OmniError::Invalid(format!(
-                "OmniActorCritic::gather_action_q_logits: invalid shape [{b}, {a}, {k}]"
-            )));
-        }
+        ensure_omni!(
+            b > 0 && a > 0 && k == self.config.twohot.num_bins,
+            "OmniActorCritic::gather_action_q_logits: invalid shape [{b}, {a}, {k}]"
+        );
         let idx_3d = match action_indices.dims() {
             [n] | [n, 1] if *n == b => {
                 action_indices.reshape([b, 1, 1])?.broadcast_to([b, 1, k])?.contiguous()?
@@ -574,33 +573,30 @@ pub fn expected_q_actor_loss(
         return Err(OmniError::Invalid("expected_q_actor_loss: requires OmniPolicyDist::Discrete".into()));
     };
     let (b, a) = logits.dims2()?;
-    if q_values.dims() != [b, a] || q_values.device() != logits.device() {
-        return Err(OmniError::Invalid(format!(
-            "expected_q_actor_loss: q_values ({:?}, {:?}) incompatible with logits ([{b}, {a}], {:?})",
-            q_values.dims(),
-            q_values.device(),
-            logits.device()
-        )));
-    }
-    if let Some(po) = pi_old
-        && (po.dims() != [b, a] || po.device() != logits.device())
-    {
-        return Err(OmniError::Invalid(format!(
+    ensure_omni!(
+        q_values.dims() == [b, a] && q_values.device() == logits.device(),
+        "expected_q_actor_loss: q_values ({:?}, {:?}) incompatible with logits ([{b}, {a}], {:?})",
+        q_values.dims(),
+        q_values.device(),
+        logits.device()
+    );
+    if let Some(po) = pi_old {
+        ensure_omni!(
+            po.dims() == [b, a] && po.device() == logits.device(),
             "expected_q_actor_loss: pi_old ({:?}, {:?}) incompatible with logits ([{b}, {a}], {:?})",
             po.dims(),
             po.device(),
             logits.device()
-        )));
+        );
     }
-    if let Some(w) = weights
-        && (w.dims() != [b] || w.device() != logits.device())
-    {
-        return Err(OmniError::Invalid(format!(
+    if let Some(w) = weights {
+        ensure_omni!(
+            w.dims() == [b] && w.device() == logits.device(),
             "expected_q_actor_loss: weights ({:?}, {:?}) incompatible with batch ([{b}], {:?})",
             w.dims(),
             w.device(),
             logits.device()
-        )));
+        );
     }
 
     with_autocast(false, || -> Result<(Tensor, Tensor)> {
@@ -678,26 +674,18 @@ pub(super) fn validate_feature_input(
     let (b, d) = features.dims2().map_err(|_| {
         OmniError::Invalid(format!("{op}: expected features [B, {expected_dim}], got {:?}", features.dims()))
     })?;
-    if b == 0 {
-        return Err(OmniError::Invalid(format!("{op}: batch size must be >= 1")));
-    }
-    if d != expected_dim {
-        return Err(OmniError::Invalid(format!(
-            "{op}: feature dim ({d}) != configured feature_dim ({expected_dim})"
-        )));
-    }
-    if !features.dtype().is_float() {
-        return Err(OmniError::Invalid(format!(
-            "{op}: features must be floating-point, got {}",
-            features.dtype()
-        )));
-    }
-    if features.device() != device {
-        return Err(OmniError::Invalid(format!(
-            "{op}: features device {:?} != model device {device:?}",
-            features.device()
-        )));
-    }
+    ensure_omni!(b > 0, "{op}: batch size must be >= 1");
+    ensure_omni!(d == expected_dim, "{op}: feature dim ({d}) != configured feature_dim ({expected_dim})");
+    ensure_omni!(
+        features.dtype().is_float(),
+        "{op}: features must be floating-point, got {}",
+        features.dtype()
+    );
+    ensure_omni!(
+        features.device() == device,
+        "{op}: features device {:?} != model device {device:?}",
+        features.device()
+    );
     Ok(())
 }
 
@@ -741,12 +729,11 @@ fn decode_twohot_with_bins(twohot: SymlogTwoHot, logits: &Tensor, bins_f32: &Ten
             logits.dims()
         ))
     })?;
-    if b == 0 || k != twohot.num_bins {
-        return Err(OmniError::Invalid(format!(
-            "decode_twohot_with_bins: invalid logits shape [{b}, {k}] (expected [B>=1, {}])",
-            twohot.num_bins
-        )));
-    }
+    ensure_omni!(
+        b > 0 && k == twohot.num_bins,
+        "decode_twohot_with_bins: invalid logits shape [{b}, {k}] (expected [B>=1, {}])",
+        twohot.num_bins
+    );
     with_autocast(false, || -> Result<Tensor> {
         let logits_f32 = match_dtype(logits, DType::F32)?;
         let probs = logits_f32.softmax(1)?;
@@ -772,12 +759,11 @@ fn twohot_loss_with_indices(
             logits.dims()
         ))
     })?;
-    if b == 0 || k != twohot.num_bins {
-        return Err(OmniError::Invalid(format!(
-            "twohot_loss_with_indices: invalid logits shape [{b}, {k}] (expected [B>=1, {}])",
-            twohot.num_bins
-        )));
-    }
+    ensure_omni!(
+        b > 0 && k == twohot.num_bins,
+        "twohot_loss_with_indices: invalid logits shape [{b}, {k}] (expected [B>=1, {}])",
+        twohot.num_bins
+    );
     let target_b = match targets.dims() {
         [tb] | [tb, 1] => *tb,
         dims => {
@@ -786,14 +772,13 @@ fn twohot_loss_with_indices(
             )));
         }
     };
-    if target_b != b || targets.device() != logits.device() {
-        return Err(OmniError::Invalid(format!(
-            "twohot_loss_with_indices: targets ({:?}, {:?}) incompatible with logits ([{b}, {k}], {:?})",
-            targets.dims(),
-            targets.device(),
-            logits.device()
-        )));
-    }
+    ensure_omni!(
+        target_b == b && targets.device() == logits.device(),
+        "twohot_loss_with_indices: targets ({:?}, {:?}) incompatible with logits ([{b}, {k}], {:?})",
+        targets.dims(),
+        targets.device(),
+        logits.device()
+    );
 
     let half_k = ((k - 1) / 2) as f32;
     with_autocast(false, || -> Result<Tensor> {

@@ -9,7 +9,7 @@ use folo_vision::model::HeadMode;
 use folo_vision::nms::{Candidate, Detection, NmsConfig, nms_candidates, topk_candidates};
 
 use super::super::ops::match_dtype;
-use crate::error::{OmniError, Result};
+use crate::error::{OmniError, Result, ensure_omni};
 
 /// Max candidate records downloaded per image in the first readback (matches `folo-vision`).
 pub(crate) const OMNI_CANDIDATE_READBACK: usize = 1024;
@@ -83,6 +83,41 @@ pub(crate) fn host_tensor_to_f32_vec(t: &Tensor) -> Result<Vec<f32>> {
     Ok(match_dtype(t, DType::F32)?.to_vec::<f32>()?)
 }
 
+#[inline]
+pub(crate) fn slice_candidate_prefix(
+    cands_u32: &Tensor,
+    num_anchors: usize,
+) -> Result<(Tensor, usize, usize)> {
+    let cap = OMNI_CANDIDATE_READBACK.min(num_anchors);
+    let row_words = 1 + DETECT_RECORD_WORDS * cap;
+    let slice = if cands_u32.dims()[1] == row_words {
+        cands_u32.clone()
+    } else {
+        cands_u32.narrow(1, 0, row_words)?
+    };
+    Ok((slice, cap, row_words))
+}
+
+#[inline]
+pub(crate) fn decode_cands_with_tail(
+    head: &[u32],
+    tail: Option<&[u32]>,
+    n: usize,
+    cap: usize,
+    mode: HeadMode,
+    nms: &NmsConfig,
+) -> Vec<Detection> {
+    const W: usize = DETECT_RECORD_WORDS;
+    if let Some(tail) = tail {
+        let mut full = Vec::with_capacity(W * n);
+        full.extend_from_slice(&head[1..1 + W * cap]);
+        full.extend_from_slice(tail);
+        decode_one_image_records(&full, mode, nms)
+    } else {
+        decode_one_image_records(&head[1..1 + W * n], mode, nms)
+    }
+}
+
 pub(crate) fn decode_candidate_records_host(
     cands_host: &[u32],
     batch: usize,
@@ -97,20 +132,15 @@ pub(crate) fn decode_candidate_records_host(
             "decode_candidate_records_host: batch {batch} * row_words {row_words} overflows"
         ))
     })?;
-    if row_words < 1 || cands_host.len() != expected_cands {
-        return Err(OmniError::Invalid(format!(
-            "decode_candidate_records_host: len {} != batch {batch} * row_words {row_words}",
-            cands_host.len()
-        )));
-    }
+    ensure_omni!(
+        row_words >= 1 && cands_host.len() == expected_cands,
+        "decode_candidate_records_host: len {} != batch {batch} * row_words {row_words}",
+        cands_host.len()
+    );
     let cap = (row_words - 1) / W;
     for row in cands_host.chunks_exact(row_words) {
         let n = row[0] as usize;
-        if n > num_anchors {
-            return Err(OmniError::Invalid(format!(
-                "detect_candidates: {n} candidates for {num_anchors} anchors"
-            )));
-        }
+        ensure_omni!(n <= num_anchors, "detect_candidates: {n} candidates for {num_anchors} anchors");
         if n > cap {
             return Ok(None);
         }
@@ -174,49 +204,31 @@ pub(crate) fn finish_gpu_candidate_tensors(
 ) -> Result<Vec<Vec<Detection>>> {
     const W: usize = DETECT_RECORD_WORDS;
     let b = cands_u32.dims()[0];
-    let cap = OMNI_CANDIDATE_READBACK.min(num_anchors);
-    let row_words = 1 + W * cap;
-    let cands_slice = if cands_u32.dims()[1] == row_words {
-        cands_u32.clone()
-    } else {
-        cands_u32.narrow(1, 0, row_words)?
-    };
+    let (cands_slice, cap, row_words) = slice_candidate_prefix(cands_u32, num_anchors)?;
     let cands_host = cands_slice.to_vec::<u32>()?;
-
     if let Some(dets) = decode_candidate_records_host(&cands_host, b, row_words, num_anchors, mode, nms)? {
         return Ok(dets);
     }
 
     let ctx_opt = folo_gpu::context_for(cands_u32.device());
-
     let mut overflow_tensors = Vec::new();
     for (i, row) in cands_host.chunks_exact(row_words).enumerate() {
         let n = row[0] as usize;
-        if n > num_anchors {
-            return Err(OmniError::Invalid(format!(
-                "detect_candidates: {n} candidates for {num_anchors} anchors"
-            )));
-        }
+        ensure_omni!(n <= num_anchors, "detect_candidates: {n} candidates for {num_anchors} anchors");
         if n > cap {
             overflow_tensors.push(cands_u32.narrow(0, i, 1)?.narrow(1, row_words, W * (n - cap))?);
         }
     }
     let refs: Vec<&Tensor> = overflow_tensors.iter().collect();
     let mut tail_iter = download_u32_batch(ctx_opt.as_ref(), &refs)?.into_iter();
-    let mut out = Vec::with_capacity(b);
-    for row in cands_host.chunks_exact(row_words) {
-        let n = row[0] as usize;
-        if n <= cap {
-            out.push(decode_one_image_records(&row[1..1 + W * n], mode, nms));
-        } else {
-            let tail = tail_iter.next().expect("overflow tail");
-            let mut full = Vec::with_capacity(W * n);
-            full.extend_from_slice(&row[1..row_words]);
-            full.extend_from_slice(&tail);
-            out.push(decode_one_image_records(&full, mode, nms));
-        }
-    }
-    Ok(out)
+    Ok(cands_host
+        .chunks_exact(row_words)
+        .map(|row| {
+            let n = row[0] as usize;
+            let tail = (n > cap).then(|| tail_iter.next().expect("overflow tail"));
+            decode_cands_with_tail(row, tail.as_deref(), n, cap, mode, nms)
+        })
+        .collect())
 }
 
 #[cfg(test)]
