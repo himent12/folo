@@ -35,16 +35,11 @@ pub fn is_unlabeled_image(im: &LabelImage) -> bool {
 
 /// Finds the next unlabeled image after `current_id` in the job sequence (wrapping around).
 pub fn next_unlabeled_image_id(images: &[LabelImage], current_id: Option<&str>) -> Option<String> {
-    if images.is_empty() {
-        return None;
-    }
-    match current_id.and_then(|cid| images.iter().position(|im| im.id == cid)) {
-        Some(cur) => (1..images.len())
-            .map(|off| &images[(cur + off) % images.len()])
-            .find(|im| is_unlabeled_image(im))
-            .map(|im| im.id.clone()),
-        None => images.iter().find(|im| is_unlabeled_image(im)).map(|im| im.id.clone()),
-    }
+    let n = images.len();
+    let (start, count) = current_id
+        .and_then(|cid| images.iter().position(|im| im.id == cid))
+        .map_or((0, n), |cur| (cur + 1, n.saturating_sub(1)));
+    (0..count).map(|off| &images[(start + off) % n]).find(|im| is_unlabeled_image(im)).map(|im| im.id.clone())
 }
 
 /// Finds the nearest preceding labeled image with at least one box before `current_id`.
@@ -92,27 +87,23 @@ pub fn validate_new_job(name: &str, classes_raw: &str, instructions: &str) -> Re
     Ok(classes)
 }
 
-/// Classifies a job into the list toolbar's status filter buckets.
-pub fn job_filter_bucket(job: &LabelJob) -> LabelJobFilter {
-    if job.status.is_active() {
-        LabelJobFilter::Active
-    } else if job.run.as_ref().is_some_and(|r| r.outcome == Some(LabelOutcome::Failed)) {
-        LabelJobFilter::Failed
-    } else {
-        LabelJobFilter::Idle
-    }
-}
-
 /// Filters labeling jobs by status bucket and a case-insensitive substring query (name, id, or classes).
 pub fn filter_label_jobs<'a>(jobs: &'a [LabelJob], filter: LabelJobFilter, query: &str) -> Vec<&'a LabelJob> {
     let q = query.trim().to_lowercase();
     jobs.iter()
-        .filter(|j| filter == LabelJobFilter::All || job_filter_bucket(j) == filter)
         .filter(|j| {
-            q.is_empty()
-                || j.name.to_lowercase().contains(&q)
-                || j.id.to_lowercase().contains(&q)
-                || j.classes.iter().any(|c| c.to_lowercase().contains(&q))
+            let bucket = if j.status.is_active() {
+                LabelJobFilter::Active
+            } else if j.run.as_ref().is_some_and(|r| r.outcome == Some(LabelOutcome::Failed)) {
+                LabelJobFilter::Failed
+            } else {
+                LabelJobFilter::Idle
+            };
+            (filter == LabelJobFilter::All || bucket == filter)
+                && (q.is_empty()
+                    || j.name.to_lowercase().contains(&q)
+                    || j.id.to_lowercase().contains(&q)
+                    || j.classes.iter().any(|c| c.to_lowercase().contains(&q)))
         })
         .collect()
 }
@@ -125,16 +116,18 @@ pub fn filter_label_images(
 ) -> Vec<&LabelImage> {
     images
         .iter()
-        .filter(|im| match filter {
-            LabelImageFilter::All => true,
-            LabelImageFilter::ToReview => im.status == LabelImageStatus::Labeled && !im.reviewed,
-            LabelImageFilter::Reviewed => im.status == LabelImageStatus::Labeled && im.reviewed,
-            LabelImageFilter::Pending => {
-                matches!(im.status, LabelImageStatus::Pending | LabelImageStatus::Labeling)
-            }
-            LabelImageFilter::Failed => im.status == LabelImageStatus::Failed,
+        .filter(|im| {
+            let ok = match filter {
+                LabelImageFilter::All => true,
+                LabelImageFilter::ToReview => im.status == LabelImageStatus::Labeled && !im.reviewed,
+                LabelImageFilter::Reviewed => im.status == LabelImageStatus::Labeled && im.reviewed,
+                LabelImageFilter::Pending => {
+                    matches!(im.status, LabelImageStatus::Pending | LabelImageStatus::Labeling)
+                }
+                LabelImageFilter::Failed => im.status == LabelImageStatus::Failed,
+            };
+            ok && class_filter.is_none_or(|c| im.boxes.iter().any(|b| b.class == c))
         })
-        .filter(|im| class_filter.is_none_or(|c| im.boxes.iter().any(|b| b.class == c)))
         .collect()
 }
 

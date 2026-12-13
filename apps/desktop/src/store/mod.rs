@@ -63,7 +63,7 @@ impl<T> From<ApiResult<T>> for Load<T> {
 /// Order `a` before `b` by higher mAP50-95 (unevaluated last), `-best` before `-last`, then earlier `created`.
 pub fn better_model(a: &Model, b: &Model) -> Ordering {
     let score = |m: &Model| m.metrics.as_ref().map_or(-1., |x| x.map50_95);
-    let checkpoint = |m: &Model| {
+    let rank = |m: &Model| {
         if m.name.ends_with("-best") {
             0
         } else if m.name.ends_with("-last") {
@@ -72,10 +72,7 @@ pub fn better_model(a: &Model, b: &Model) -> Ordering {
             1
         }
     };
-    score(b)
-        .total_cmp(&score(a))
-        .then_with(|| checkpoint(a).cmp(&checkpoint(b)))
-        .then_with(|| a.created.cmp(&b.created))
+    score(b).total_cmp(&score(a)).then_with(|| rank(a).cmp(&rank(b))).then_with(|| a.created.cmp(&b.created))
 }
 
 pub struct Store {
@@ -352,8 +349,7 @@ mod tests {
     fn reachability_paths_and_removed_dataset_names() {
         let (api, mut store) = mock_store();
         store.health = api.health().into();
-        let down = ApiError::new("server_unreachable", "Could not reach folo serve at 127.0.0.1:7911");
-        store.note_reachability(Some(&down));
+        store.note_reachability(Some(&ApiError::new("server_unreachable", "down")));
         assert!(store.unreachable());
         let mut run = api.runs().unwrap().pop().unwrap();
         for status in [RunStatus::Running, RunStatus::Queued, RunStatus::Completed] {
@@ -366,22 +362,22 @@ mod tests {
         run.status = RunStatus::Running;
         assert!(!store.run_is_stale(&run));
         store.note_reachability(None);
-        store.note_reachability(Some(&ApiError::new("http_error", "folo serve answered HTTP 500")));
+        store.note_reachability(Some(&ApiError::new("http_error", "HTTP 500")));
         assert!(store.health.ready().is_some());
         store.note_reachability(Some(&crate::api::http::needs_token()));
         assert!(matches!(&store.health, Load::Failed(e) if e.code == "unauthorized") && !store.unreachable());
 
         let dir = Some("D:/folo-ux/data2-v-desktop-e2e");
-        assert!(written_by_server("D:\\folo-ux\\data2-v-desktop-e2e\\datasets\\Été 🎉 shapes", dir));
-        assert!(written_by_server("d:/FOLO-UX/data2-v-desktop-e2e/datasets/shapes/", dir));
-        for outside in [
-            ("D:/folo-data/finetune/BCCD", dir),
-            ("D:/folo-ux/data2-v-desktop-e2e/datasets", dir),
-            ("D:/folo-ux/data2-v-desktop-e2e-old/datasets/x", dir),
-            ("D:/folo-ux/data2-v-desktop-e2e/datasets/x", None),
-            ("/Srv/data/datasets/x", Some("/srv/data")),
+        for (path, root, want) in [
+            ("D:\\folo-ux\\data2-v-desktop-e2e\\datasets\\Été 🎉 shapes", dir, true),
+            ("d:/FOLO-UX/data2-v-desktop-e2e/datasets/shapes/", dir, true),
+            ("D:/folo-data/finetune/BCCD", dir, false),
+            ("D:/folo-ux/data2-v-desktop-e2e/datasets", dir, false),
+            ("D:/folo-ux/data2-v-desktop-e2e-old/datasets/x", dir, false),
+            ("D:/folo-ux/data2-v-desktop-e2e/datasets/x", None, false),
+            ("/Srv/data/datasets/x", Some("/srv/data"), false),
         ] {
-            assert!(!written_by_server(outside.0, outside.1));
+            assert_eq!(written_by_server(path, root), want, "{path}");
         }
 
         let datasets = api.datasets().unwrap();
@@ -429,10 +425,7 @@ mod tests {
             model("m_good", "shapes-n-best", "2026-11-09T01:00:00Z", Some(0.254)),
         ];
         list.sort_by(better_model);
-        assert_eq!(
-            list.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            ["m_good", "m_tie", "m_new", "m_raw"]
-        );
+        assert_eq!(list.each_ref().map(|m| m.id.as_str()), ["m_good", "m_tie", "m_new", "m_raw"]);
 
         let runs = api.runs().unwrap();
         let on_ds = &runs[0];
@@ -442,8 +435,10 @@ mod tests {
             Model { run_id: Some(other.id.clone()), ..list[0].clone() },
             Model { run_id: Some(on_ds.id.clone()), ..list[1].clone() },
         ]);
-        assert_eq!(store.best_model(Some(&on_ds.config.dataset_id)).map(|m| m.id.as_str()), Some("m_tie"));
-        assert_eq!(store.best_model(None).map(|m| m.id.as_str()), Some("m_good"));
-        assert_eq!(store.best_model(Some("ds_none")).map(|m| m.id.as_str()), Some("m_good"));
+        for (ds, want) in
+            [(Some(on_ds.config.dataset_id.as_str()), "m_tie"), (None, "m_good"), (Some("ds_none"), "m_good")]
+        {
+            assert_eq!(store.best_model(ds).map(|m| m.id.as_str()), Some(want));
+        }
     }
 }

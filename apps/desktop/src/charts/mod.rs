@@ -64,39 +64,32 @@ impl Series {
         self.dashed = true;
         self
     }
-
     pub fn dotted(mut self) -> Self {
         self.dotted = true;
         self
     }
-
     pub fn smooth(mut self, w: f32) -> Self {
         self.smooth = w;
         self
     }
-
     pub fn area(mut self) -> Self {
         self.area = true;
         self
     }
-
     pub fn live(mut self, live: bool) -> Self {
         if live {
             self.end = End::Live;
         }
         self
     }
-
     pub fn end(mut self, end: End) -> Self {
         self.end = end;
         self
     }
-
     pub fn end_label(mut self, ink: Hsla) -> Self {
         self.end_label = Some(ink);
         self
     }
-
     pub fn width(mut self, w: f32) -> Self {
         self.width = w;
         self
@@ -194,19 +187,29 @@ fn shape(window: &mut Window, text: &str, size_px: f32, font: Font, color: Hsla)
 }
 
 pub(super) fn paint_text(
-    window: &mut Window,
+    w: &mut Window,
     cx: &mut App,
     text: &str,
     origin: Point<Pixels>,
     color: Hsla,
-    size_px: f32,
+    sz: f32,
+) -> Pixels {
+    paint_text_aligned(w, cx, text, origin, color, sz, false)
+}
+
+pub(super) fn paint_text_aligned(
+    w: &mut Window,
+    cx: &mut App,
+    text: &str,
+    origin: Point<Pixels>,
+    color: Hsla,
+    sz: f32,
     align_right: bool,
 ) -> Pixels {
-    let line = shape(window, text, size_px, tnum_sans(), color);
-    let w = line.width;
-    let o = if align_right { point(origin.x - w, origin.y) } else { origin };
-    let _ = line.paint(o, px(size_px + 4.), window, cx);
-    w
+    let line = shape(w, text, sz, tnum_sans(), color);
+    let o = if align_right { point(origin.x - line.width, origin.y) } else { origin };
+    let _ = line.paint(o, px(sz + 4.), w, cx);
+    line.width
 }
 
 /// Width of `text` in Geist Mono at `size_px` (with fallbacks).
@@ -244,8 +247,16 @@ pub(super) fn elide_text(window: &mut Window, text: &str, size_px: f32, max_w: P
     (!prefix.is_empty()).then(|| format!("{prefix}…"))
 }
 
+pub(super) fn rect(x: Pixels, y: Pixels, w: Pixels, h: Pixels) -> Bounds<Pixels> {
+    Bounds::new(point(x, y), size(w, h))
+}
+
 pub(super) fn paint_rect(window: &mut Window, x: Pixels, y: Pixels, w: Pixels, h: Pixels, color: Hsla) {
-    window.paint_quad(fill(Bounds::new(point(x, y), size(w, h)), color));
+    window.paint_quad(fill(rect(x, y, w, h), color));
+}
+
+pub(super) fn paint_rounded(window: &mut Window, b: Bounds<Pixels>, r: f32, color: Hsla) {
+    window.paint_quad(fill(b, color).corner_radii(px(r)));
 }
 
 pub(super) fn hover_canvas(
@@ -386,26 +397,16 @@ pub fn histogram(
                 let hot = hovered == Some(i);
                 let col = if hovered.is_some() && !hot { alpha(color, 0.45) } else { color };
                 if h > px(0.) {
-                    window.paint_quad(
-                        fill(Bounds::new(point(x, plot.bottom() - h), size(bw, h)), col).corner_radii(
-                            folo_ui::Corners { top_left: px(2.), top_right: px(2.), ..Default::default() },
-                        ),
-                    );
+                    window.paint_quad(fill(rect(x, plot.bottom() - h, bw, h), col).corner_radii(
+                        folo_ui::Corners { top_left: px(2.), top_right: px(2.), ..Default::default() },
+                    ));
                 }
                 if let Some(l) = labels.get(i) {
                     let fs = ty::XS.size;
                     let w = text_width(window, l, fs);
                     let lx = (x + bw / 2. - w / 2.).min(b.right() - w).max(b.left());
                     if last_right.is_none_or(|prev| lx >= prev + px(4.)) {
-                        paint_text(
-                            window,
-                            cx,
-                            l,
-                            point(lx, plot.bottom() + px(5.)),
-                            t.chart_label,
-                            fs,
-                            false,
-                        );
+                        paint_text(window, cx, l, point(lx, plot.bottom() + px(5.)), t.chart_label, fs);
                         last_right = Some(lx + w);
                     }
                 }
@@ -414,7 +415,7 @@ pub fn histogram(
                     let w = text_width(window, &s, ty::SM.size);
                     let lx = (x + bw / 2. - w / 2.).clamp(b.left(), (b.right() - w).max(b.left()));
                     let ly = (plot.bottom() - h - px(15.)).max(b.top());
-                    paint_text(window, cx, &s, point(lx, ly), t.text_primary, ty::SM.size, false);
+                    paint_text(window, cx, &s, point(lx, ly), t.text_primary, ty::SM.size);
                 }
             }
         },

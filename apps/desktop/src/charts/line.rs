@@ -4,7 +4,7 @@ use std::cell::Cell;
 
 use folo_ui::{
     AnyElement, App, Bounds, Hsla, PathBuilder, Pixels, Point, Window, fill, linear_color_stop,
-    linear_gradient, point, px, size,
+    linear_gradient, point, px,
 };
 
 use super::axis::{
@@ -16,19 +16,17 @@ use super::marks::{
     paint_end_names,
 };
 use super::series::{
-    cached_envelope, chip_label, cursor_value, cursor_x, ease, finite_pt, memo, nearest_in_range,
-    series_data, smoothed,
+    cached_envelope, chip_label, cursor_value, cursor_x, ease, finite_pt, memo, smoothed, snap_series,
 };
-use super::{LineChart, Marker, Series, elide_text, hover_canvas, paint_rect, paint_text, text_width};
+use super::{
+    LineChart, Marker, Series, elide_text, hover_canvas, paint_rect, paint_rounded, paint_text,
+    paint_text_aligned, rect, text_width,
+};
 use crate::theme::{Theme, alpha, ty};
 
 const LANE: f32 = 16.;
 const DASHED: &[f32] = &[4., 3.];
 const DOTTED: &[f32] = &[1.5, 3.];
-
-fn rect(x: Pixels, y: Pixels, w: Pixels, h: Pixels) -> Bounds<Pixels> {
-    Bounds::new(point(x, y), size(w, h))
-}
 
 fn last_x(series: &[Series]) -> f32 {
     series.iter().filter_map(|s| s.points.last().map(|p| p.0)).fold(f32::NEG_INFINITY, f32::max)
@@ -282,15 +280,7 @@ impl PlotCtx<'_> {
         let hx = self.x0 + (self.x1 - self.x0) * frac;
         let (mut rows, mut point_ys, mut snap_x) = (Vec::new(), Vec::new(), None);
         for s in &self.spec.series {
-            let data = series_data(s);
-            let Some(i) = nearest_in_range(&data, hx, self.x0, self.x1) else { continue };
-            let (x, y) = data[i];
-            if !finite_pt(&(x, y))
-                || !(self.x0..=self.x1).contains(&x)
-                || ((x - hx).abs() > (self.x1 - self.x0) * 0.06 && s.points.len() > 1)
-            {
-                continue;
-            }
+            let Some((x, y)) = snap_series(s, hx, self.x0, self.x1) else { continue };
             snap_x.get_or_insert(x);
             let c = self.pt(x, y);
             point_ys.push(c.y);
@@ -307,16 +297,8 @@ impl PlotCtx<'_> {
         paint_rect(window, cx_px, plot.top(), px(1.), plot.size.height, t.chart_cursor);
         if !self.spec.readout {
             if let Some((chip, l)) = self.chip_bounds(window, snap) {
-                window.paint_quad(fill(chip, t.text_primary).corner_radii(px(3.)));
-                paint_text(
-                    window,
-                    cx,
-                    &l,
-                    point(chip.left() + px(5.), chip.top() + px(1.)),
-                    t.bg_panel,
-                    fs,
-                    false,
-                );
+                paint_rounded(window, chip, 3., t.text_primary);
+                paint_text(window, cx, &l, point(chip.left() + px(5.), chip.top() + px(1.)), t.bg_panel, fs);
             }
             return;
         }
@@ -338,19 +320,19 @@ impl PlotCtx<'_> {
         let (fits_l, fits_r) = (cx_px - px(12.) - w >= bounds.left(), cx_px + px(12.) + w <= plot.right());
         let flip = (cx_px > plot.left() + (extent_right - plot.left()) * 0.6 && fits_l) || !fits_r;
         let max_x = (bounds.right() - w).max(bounds.left());
-        let (left_x, right_x) = (
-            (cx_px - px(12.) - w).clamp(bounds.left(), max_x),
-            (cx_px + px(12.)).clamp(bounds.left(), max_x),
-        );
-        let sides = match (flip, fits_l, fits_r) {
-            (true, _, true) => vec![left_x, right_x],
-            (false, true, true) => vec![right_x, left_x],
-            (_, true, false) => vec![left_x],
-            _ => vec![if flip { left_x } else { right_x }],
+        let left_x = (cx_px - px(12.) - w).clamp(bounds.left(), max_x);
+        let right_x = (cx_px + px(12.)).clamp(bounds.left(), max_x);
+        let sides: &[Pixels] = match (flip, fits_l, fits_r) {
+            (true, _, true) => &[left_x, right_x],
+            (false, true, true) => &[right_x, left_x],
+            (_, true, false) => &[left_x],
+            _ if flip => &[left_x],
+            _ => &[right_x],
         };
         let covered = |bx: Pixels, by: Pixels| {
             let r = rect(bx - px(4.), by - px(4.), w + px(8.), h + px(8.));
-            self.spec
+            let pts: usize = self
+                .spec
                 .series
                 .iter()
                 .map(|s| {
@@ -359,14 +341,12 @@ impl PlotCtx<'_> {
                         .filter(|&&(x, y)| r.contains(&self.pt(x, y)))
                         .count()
                 })
-                .sum::<usize>()
-                + point_ys.iter().filter(|&&y| y > r.top() && y < r.bottom()).count() * 50
+                .sum();
+            pts + point_ys.iter().filter(|&&y| y > r.top() && y < r.bottom()).count() * 50
         };
         let max_y = (bounds.bottom() - h).max(bounds.top());
-        let (top_y, bot_y) = (
-            (plot.top() + px(4.)).clamp(bounds.top(), max_y),
-            (plot.bottom() - h - px(4.)).clamp(bounds.top(), max_y),
-        );
+        let top_y = (plot.top() + px(4.)).clamp(bounds.top(), max_y);
+        let bot_y = (plot.bottom() - h - px(4.)).clamp(bounds.top(), max_y);
         let (bx, by) = sides
             .iter()
             .flat_map(|&x| [(x, top_y), (x, bot_y)])
@@ -381,14 +361,12 @@ impl PlotCtx<'_> {
                 t.line_strong,
                 folo_ui::BorderStyle::Solid,
             ));
-            paint_text(window, cx, &title, point(bx + px(10.), by + px(6.)), t.text_tertiary, fs, false);
+            paint_text(window, cx, &title, point(bx + px(10.), by + px(6.)), t.text_tertiary, fs);
             for (i, (color, name, value)) in rows.iter().enumerate() {
                 let y = by + px(6.) + px(16.) * (i as f32 + 1.);
-                window.paint_quad(
-                    fill(rect(bx + px(10.), y + px(4.), px(8.), px(8.)), *color).corner_radii(px(2.)),
-                );
-                paint_text(window, cx, name, point(bx + px(24.), y), t.text_secondary, fs, false);
-                paint_text(window, cx, value, point(bx + w - px(10.), y), t.text_primary, fs, true);
+                paint_rounded(window, rect(bx + px(10.), y + px(4.), px(8.), px(8.)), 2., *color);
+                paint_text(window, cx, name, point(bx + px(24.), y), t.text_secondary, fs);
+                paint_text_aligned(window, cx, value, point(bx + w - px(10.), y), t.text_primary, fs, true);
             }
         });
     }
@@ -446,12 +424,12 @@ fn paint_line_chart(
     }
     if let Some((xt, yt)) = spec.axis_titles {
         if let Some(f) = elide_text(window, yt, annot_size, bounds.size.width) {
-            paint_text(window, cx, &f, bounds.origin, t.text_tertiary, annot_size, false);
+            paint_text(window, cx, &f, bounds.origin, t.text_tertiary, annot_size);
         }
         if let Some(f) = elide_text(window, xt, annot_size, bounds.size.width) {
             let w = text_width(window, &f, annot_size);
             let x = clamp_in(plot.left() + (plot.size.width - w) / 2., bounds.left(), bounds.right() - w);
-            paint_text(window, cx, &f, point(x, plot.bottom() + px(22.)), t.text_tertiary, annot_size, false);
+            paint_text(window, cx, &f, point(x, plot.bottom() + px(22.)), t.text_tertiary, annot_size);
         }
     }
     plot_cell.set(Some(plot));
@@ -474,20 +452,13 @@ fn paint_line_chart(
         let f = format!("× 10{}", superscript(p));
         let px_x = (plot.left() - px(8.) - text_width(window, &f, label_size)).max(bounds.left());
         let px_y = (plot.top() - px(label_size + 10.)).max(bounds.top());
-        paint_text(window, cx, &f, point(px_x, px_y), t.chart_label, label_size, false);
+        paint_text(window, cx, &f, point(px_x, px_y), t.chart_label, label_size);
     }
     for (v, l) in ya.yticks.iter().zip(&ya.ylabels) {
         let y = ctx.sy(*v);
         paint_rect(window, plot.left(), y, plot.size.width, px(1.), t.chart_grid);
-        paint_text(
-            window,
-            cx,
-            l,
-            point(plot.left() - px(8.), y - px(label_size / 2. + 2.)),
-            t.chart_label,
-            label_size,
-            true,
-        );
+        let o = point(plot.left() - px(8.), y - px(label_size / 2. + 2.));
+        paint_text_aligned(window, cx, l, o, t.chart_label, label_size, true);
     }
     paint_rect(window, plot.left(), plot.bottom(), plot.size.width, px(1.), t.chart_axis);
 
@@ -505,15 +476,8 @@ fn paint_line_chart(
                 && !marker_layout
                     .iter()
                     .any(|(ox, ow, lane, _, _)| *lane == 0 && spans_overlap(*ox, *ow, lx, w, px(6.)));
-            paint_text(
-                window,
-                cx,
-                &fitted,
-                point(lx, if in_band { plot.top() - px(band) } else { plot.top() + px(4.) }),
-                t.text_tertiary,
-                annot_size,
-                false,
-            );
+            let ly = if in_band { plot.top() - px(band) } else { plot.top() + px(4.) };
+            paint_text(window, cx, &fitted, point(lx, ly), t.text_tertiary, annot_size);
         }
     }
 
@@ -527,23 +491,16 @@ fn paint_line_chart(
         .and_then(|v| ctx.chip_bounds(window, v).map(|(b, _)| (b.left(), b.right())));
     for v in &xt {
         let x = ctx.sx(*v);
-        // Keep the time scale readable through the unobserved part of a live run.
         if spec.future.is_some() && *v > x0 && *v < x1 {
-            paint_rect(
-                window,
-                x,
-                plot.top(),
-                px(1.),
-                plot.size.height,
-                crate::theme::fade(t.chart_grid, 0.55),
-            );
+            let col = crate::theme::fade(t.chart_grid, 0.55);
+            paint_rect(window, x, plot.top(), px(1.), plot.size.height, col);
         }
         paint_rect(window, x, plot.bottom(), px(1.), px(4.), t.chart_axis);
         let l = (spec.x_fmt)(*v);
         let w = text_width(window, &l, label_size);
         let lx = clamp_in(x - w / 2., bounds.left(), bounds.right() - w);
-        if chip_span.is_none_or(|(cl, cr)| !(lx < cr + px(4.) && lx + w > cl - px(4.))) {
-            paint_text(window, cx, &l, point(lx, plot.bottom() + px(6.)), t.chart_label, label_size, false);
+        if chip_span.is_none_or(|(cl, cr)| !spans_overlap(lx, w, cl, cr - cl, px(4.))) {
+            paint_text(window, cx, &l, point(lx, plot.bottom() + px(6.)), t.chart_label, label_size);
         }
     }
 
@@ -552,7 +509,7 @@ fn paint_line_chart(
         stroke_path(
             window,
             &[point(x, plot.top()), point(x, plot.bottom())],
-            1.0,
+            1.,
             alpha(m.color, 0.5),
             DASHED,
         );
@@ -645,16 +602,8 @@ fn paint_line_chart(
     }
     for (lx, w, lane, fitted, m) in &marker_layout {
         let r = rect(*lx, plot.top() - px(band) - px(1.) + px(*lane as f32 * LANE), *w, px(15.));
-        window.paint_quad(fill(r, t.bg_panel).corner_radii(px(3.)));
-        paint_text(
-            window,
-            cx,
-            fitted,
-            point(r.left() + px(4.), r.top() + px(1.)),
-            m.color,
-            annot_size,
-            false,
-        );
+        paint_rounded(window, r, 3., t.bg_panel);
+        paint_text(window, cx, fitted, point(r.left() + px(4.), r.top() + px(1.)), m.color, annot_size);
     }
 
     ctx.paint_hover(window, cx);

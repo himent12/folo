@@ -275,8 +275,7 @@ impl FoloApp {
                                 && this.label.editor.job_id.as_deref() == Some(key.as_str())
                             {
                                 if let Some(im) = imgs.iter().find(|im| im.id == active_id) {
-                                    let n_cls = this.label_job_by_id(&key).map_or(0, |j| j.classes.len());
-                                    this.label.editor.sync_image(&key, im, n_cls, this.label.mutating);
+                                    this.sync_editor_for_image(&key, im);
                                 } else {
                                     this.label.editor.reset();
                                 }
@@ -441,15 +440,31 @@ impl FoloApp {
         }
     }
 
+    fn sync_editor_for_image(&mut self, job_id: &str, image: &LabelImage) {
+        let n_cls = self.label_job_by_id(job_id).map_or(0, |j| j.classes.len());
+        self.label.editor.sync_image(job_id, image, n_cls, self.label.mutating);
+    }
+
+    fn reload_label_job_data(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.reload_label_images(id, cx);
+        self.reload_label_logs(id, cx);
+        self.refresh_label_jobs(cx);
+    }
+
+    fn buffer_image_event(&mut self, id: &str, ev: impl FnOnce() -> PendingImageEvent) {
+        if self.label.images_reqs.contains_key(id) {
+            self.label.pending_image_events.entry(id.to_string()).or_default().push(ev());
+        }
+    }
+
     pub(super) fn invalidate_stale_box_selection(&mut self, job_id: &str, image: &LabelImage) {
         if route_label(&self.route) != Some(job_id) {
             return;
         }
         if self.label.editor.is_for(job_id, &image.id) {
-            let n_cls = self.label_job_by_id(job_id).map_or(0, |j| j.classes.len());
-            self.label.editor.sync_image(job_id, image, n_cls, self.label.mutating);
+            self.sync_editor_for_image(job_id, image);
         }
-        if self.label.selected_box.as_ref().is_some_and(|s| s.image_id == image.id) {
+        if self.selected_box_is(&image.id) {
             self.validate_selected_box(job_id, Some(image));
         }
     }
@@ -493,54 +508,41 @@ impl FoloApp {
             changed = true;
             match ev {
                 LabelEvent::Job(job) => {
-                    let was_active =
-                        self.label_job_by_id(&job.id).is_some_and(|prev| prev.status.is_active());
-                    if was_active
+                    if self.label_job_by_id(&job.id).is_some_and(|p| p.status.is_active())
                         && !job.status.is_active()
                         && let Some(run) = &job.run
                     {
-                        match run.outcome {
-                            Some(LabelOutcome::Completed) => self.toast(
+                        let notice = match run.outcome {
+                            Some(LabelOutcome::Completed) => Some((
                                 Tone::Success,
                                 format!("{} finished labeling", job.name),
                                 Some(format!("{} of {} labeled", run.done, run.total).into()),
-                                cx,
-                            ),
-                            Some(LabelOutcome::Failed) => self.toast(
+                            )),
+                            Some(LabelOutcome::Failed) => Some((
                                 Tone::Danger,
                                 format!("{} stopped on error", job.name),
                                 run.error.clone().map(Into::into),
-                                cx,
-                            ),
+                            )),
                             Some(LabelOutcome::Stopped) => {
-                                self.toast(Tone::Neutral, format!("Stopped {}", job.name), None, cx)
+                                Some((Tone::Neutral, format!("Stopped {}", job.name), None))
                             }
-                            None => {}
+                            None => None,
+                        };
+                        if let Some((tone, title, body)) = notice {
+                            self.toast(tone, title, body, cx);
                         }
                     }
                     self.upsert_label_job(*job, true);
                 }
                 LabelEvent::Image(img) => {
                     *self.label.image_event_seq.entry((id.clone(), img.id.clone())).or_insert(0) += 1;
-                    if self.label.images_reqs.contains_key(&id) {
-                        self.label
-                            .pending_image_events
-                            .entry(id.clone())
-                            .or_default()
-                            .push(PendingImageEvent::Updated(img.clone()));
-                    }
+                    self.buffer_image_event(&id, || PendingImageEvent::Updated(img.clone()));
                     self.invalidate_stale_box_selection(&id, &img);
                     self.upsert_label_image(&id, img);
                     self.reconcile_selected_label_image(&id);
                 }
                 LabelEvent::Removed(r) => {
-                    if self.label.images_reqs.contains_key(&id) {
-                        self.label
-                            .pending_image_events
-                            .entry(id.clone())
-                            .or_default()
-                            .push(PendingImageEvent::Removed(r.id.clone()));
-                    }
+                    self.buffer_image_event(&id, || PendingImageEvent::Removed(r.id.clone()));
                     self.on_label_image_removed(&id, &r.id, None, true);
                 }
                 LabelEvent::Reload => reload = true,
@@ -560,9 +562,7 @@ impl FoloApp {
             self.refresh_label_jobs(cx);
         }
         if reload {
-            self.reload_label_images(&id, cx);
-            self.reload_label_logs(&id, cx);
-            self.refresh_label_jobs(cx);
+            self.reload_label_job_data(&id, cx);
         }
         let job_exists = !self.label.removed.contains(&id)
             && self.label.jobs.ready().is_none_or(|l| l.iter().any(|j| j.id == id));
@@ -589,9 +589,7 @@ impl FoloApp {
                 match r {
                     Ok(sub) if route_label(&this.route) == Some(id.as_str()) => {
                         this.label.events = Some((id.clone(), sub));
-                        this.reload_label_images(&id, cx);
-                        this.reload_label_logs(&id, cx);
-                        this.refresh_label_jobs(cx);
+                        this.reload_label_job_data(&id, cx);
                     }
                     Err(e) if e.code == "label_job_not_found" || e.status == Some(404) => {
                         this.drop_label_job_cache(&id);
