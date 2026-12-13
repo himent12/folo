@@ -39,20 +39,37 @@ impl Fit {
         }
     }
 
-    // Invert the two by two regularized matrix. A constant cue axis then has zero slope.
+    // Solve the two-axis normal equations. When the common fit has only
+    // one identifiable direction, project on the stronger column alone.
     fn slopes(&self, ridge: XY, count: f64) -> Slopes {
         let [xx, xy, yy] = self.xx;
         let a = xx.max(0.) + ridge[0] * count;
         let b = yy.max(0.) + ridge[1] * count;
         let det = a * b - xy * xy;
-        if det <= 0.0 {
-            return [[0.; 2]; 2];
-        }
         let [u, v] = self.xy;
+        if det <= f64::EPSILON.sqrt() * a.max(b).powi(2) {
+            let mut slope = [[0.; 2]; 2];
+            if a >= b && a > 0.0 {
+                slope[0] = u.map(|x| x / a);
+            } else if b > 0.0 {
+                slope[1] = v.map(|x| x / b);
+            }
+            return slope;
+        }
         [
             std::array::from_fn(|i| (b * u[i] - xy * v[i]) / det),
             std::array::from_fn(|i| (a * v[i] - xy * u[i]) / det),
         ]
+    }
+
+    // Xᵀ(Y - X B) = XᵀY - XᵀX B. Reuse the centered statistics so both
+    // candidate selection and the final target use the same residuals.
+    fn remove_drift(&mut self, common: Slopes) {
+        let [xx, xy, yy] = self.xx;
+        for k in 0..2 {
+            self.xy[0][k] -= xx * common[0][k] + xy * common[1][k];
+            self.xy[1][k] -= xy * common[0][k] + yy * common[1][k];
+        }
     }
 }
 
@@ -115,8 +132,9 @@ impl Evidence<'_> {
         (groups, residual)
     }
 
-    // Compare the ridge objective with separate slopes against the optimum
-    // with one common slope. Both fits already have per-action intercepts.
+    // Remove the unpenalized common slope first. Independently shrinking
+    // the full slopes would give unequal effects for the same drift when
+    // actions span different ranges of a cue.
     fn select(&self, fits: &mut [Fit], moves: f64, gain: XY, mut best: f64) -> Option<(usize, XY)> {
         let pairs = self.coords.len() / 2;
         let mut winner = None;
@@ -126,14 +144,16 @@ impl Evidence<'_> {
                 row[cue].center_into(self.count(i), &mut pooled);
             }
             let ridge = [pooled.xx[0], pooled.xx[2]].map(|s| 0.1 * (s / moves).max(1e-6));
-            let common = pooled.slopes(ridge, moves);
+            let common = pooled.slopes([0.; 2], moves);
             let mut score = 0.;
-            for (i, row) in fits.chunks_exact(pairs).enumerate() {
-                let r = &row[cue];
+            for (i, row) in fits.chunks_exact_mut(pairs).enumerate() {
+                let r = &mut row[cue];
+                r.remove_drift(common);
                 let b = r.slopes(ridge, self.count(i));
-                for j in 0..2 {
+                // Penalized reduction in residual energy at the ridge optimum.
+                for (slope, cross) in b.iter().zip(r.xy) {
                     for (k, g) in gain.into_iter().enumerate() {
-                        score += (b[j][k] - common[j][k]) * r.xy[j][k] * g * g;
+                        score += slope[k] * cross[k] * g * g;
                     }
                 }
             }

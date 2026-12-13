@@ -296,13 +296,18 @@ mod tests {
         // of C can change that response, or merely predict common drift.
         for changes_effect in [false, true] {
             let mut replay = Vec::new();
-            for sample in 0..64 {
+            for sample in 0..512 {
                 let action = (sample % 2) as u32;
                 let sign = if action == 0 { 1.0 } else { -1.0 };
-                let cue = if sample / 2 % 2 == 0 { 1.0 } else { -1.0 };
+                // Shared drift, but one command sees mostly neutral poses.
+                // Independent ridge fits would shrink its slope much more.
+                let mut cue = if sample / 2 % 2 == 0 { 0.5 } else { -0.5 };
+                if !changes_effect && action == 1 && sample >= 4 {
+                    cue = 0.;
+                }
                 let gap = 0.5 + 0.25 * ((sample / 4 % 2) as f32);
-                let drift = 0.15 * cue * if changes_effect { sign } else { 1.0 };
-                let next = gap - 0.05 * sign - drift;
+                let drift = 0.4 * cue * if changes_effect { sign } else { 1.0 };
+                let next = gap - 0.02 * sign - drift;
                 let mut features = vec![0.; 3 * 33];
                 for (row, d) in features.as_chunks_mut::<33>().0.iter_mut().zip([gap, next]) {
                     row[0] = -d * 0.5;
@@ -327,7 +332,7 @@ mod tests {
             let prior = RelationPrior::fit(&replay, 3, 2, 0., Device::Cpu).unwrap().unwrap();
             assert_eq!(prior.conditional.is_some(), changes_effect);
             let mut query = vec![0.; 2 * 33];
-            for (x, y) in query.as_chunks_mut::<33>().0.iter_mut().zip([1., -1.]) {
+            for (x, y) in query.as_chunks_mut::<33>().0.iter_mut().zip([0.5, -0.5]) {
                 x[24] = 1.;
                 x[28] = y;
             }

@@ -645,11 +645,12 @@ replay pool and refreshes them after Dyna collection.
    Pairs without evidence contribute zero.
 4. Some commands depend on the current pose. In Snake, for example, the game ignores commands
    that would reverse the snake. For the pair with the strongest weighted action effects,
-   try each local pair direction as a cue for motion. Compare two ridge fits with per-action
-   intercepts. Fit one set of slopes for all actions and a second set for each action. A cue
-   that predicts the same drift under every command has little advantage in this comparison.
-   Keep the best cue only when the drop in the weighted ridge objective exceeds a quarter of the
-   action effect energy and `2 (A - 1) ln(M) / M` times the residual motion energy.
+   try each local pair direction as a cue for motion. First center the motion and cue within
+   each action, then fit a common slope by least squares. Fit separate ridge slopes for the
+   remaining motion. Subtracting the common slope before regularization keeps different cue
+   ranges from turning shared drift into a command effect. Keep the best cue only when the drop
+   in the weighted ridge objective exceeds a quarter of the action effect energy and
+   `2 (A - 1) ln(M) / M` times the residual motion energy.
 5. For a retained cue, center the fitted correction for each action on the cue mean for that
    action and subtract the replay-weighted average correction. Scale each action by
    `3 / max(its original norm, half the largest original norm)`. Score the resulting motion
