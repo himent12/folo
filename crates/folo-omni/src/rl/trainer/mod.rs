@@ -15,37 +15,15 @@ use folo_world::BatchedNoiseMode;
 use crate::engine::helpers::{build_action_history, encode_context_frames, init_memory};
 use crate::engine::{BatchedOmniRolloutEngine, OmniModel, OmniRolloutState};
 use crate::error::{OmniError, Result, ensure_omni};
-use crate::model::FoloOmniModel;
 use crate::planner::{ObjectAwareBranchScorer, OmniPlannerConfig, plan_with_borrowed_engine};
 
-use super::config::{
-    OmniActorCriticConfig, OmniCollectReport, OmniRlFeatureMode, OmniRlTrainConfig, OmniRlTrainReport,
-};
+use super::config::{OmniActorCriticConfig, OmniCollectReport, OmniRlTrainConfig, OmniRlTrainReport};
 use super::episodes::{
-    CachedRlEpisode, OmniRlEpisode, encode_single_image, encode_world_dataset_episodes,
-    extract_episode_features, pack_action_history_tensors, pack_collected_actions, pack_context_tensors,
-    score_episode_rewards,
+    CachedRlEpisode, OmniRlEpisode, build_cached_episode, encode_single_image, encode_world_dataset_episodes,
+    pack_action_history_tensors, pack_collected_actions, pack_context_tensors,
 };
 use super::model::{OmniActorCritic, validate_action_space_compat};
 use super::returns::ReturnNormalizer;
-
-fn build_cached_episode(
-    omni: &FoloOmniModel,
-    ep: OmniRlEpisode,
-    feature_dim: usize,
-    feature_mode: OmniRlFeatureMode,
-    scorer: &ObjectAwareBranchScorer,
-    cfg: &OmniRlTrainConfig,
-    init_priority: f32,
-) -> Result<CachedRlEpisode> {
-    let features = extract_episode_features(omni, &ep, feature_dim, feature_mode, cfg.device)?;
-    let scored_rewards = if cfg.offline_critic_weight > 0.0 {
-        score_episode_rewards(omni, &ep, scorer, &cfg.nms, cfg.iou_alpha, cfg.device)?
-    } else {
-        None
-    };
-    Ok(CachedRlEpisode::new(ep, features, feature_dim, feature_mode, scored_rewards, init_priority))
-}
 
 /// Native DreamerV3 / TD-MPC2 / PPO / Expected-Q Imagination Actor-Critic trainer over any frozen
 /// [`OmniModel`] (`FoloOmniModel` or `LatentOmniModel`).
