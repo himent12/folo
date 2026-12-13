@@ -3,23 +3,25 @@
 
 use std::convert::Infallible;
 
-use axum::Router;
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::response::sse::{Event, Sse};
 use axum::routing::{get, post};
+use axum::{Json, Router};
 use folo_api::{
     CreateRlEnvRequest, GenerateRlEnvsRequest, LabelAgentList, RegisterRlBaseModel, RlBaseModelList,
-    RlEnvList, RlEvent, RlPolicyList, RlRunConfig, RlRunList,
+    RlEnvDifficulty, RlEnvList, RlEnvSource, RlEvent, RlPolicyList, RlRunConfig, RlRunList,
 };
 use futures_util::Stream;
 use serde::Deserialize;
 
 use crate::AppState;
 use crate::error::{ApiQuery, Result};
-use crate::rl::RlRunSseSubscription;
-use crate::routes::{Path1, St, blocking, resync_sse_frames, serve_image, serve_weights, sse_response};
+use crate::rl::{RlEnvFilter, RlRunSseSubscription};
+use crate::routes::{
+    Path1, St, bad_query, blocking, json, resync_sse_frames, serve_image, serve_weights, sse_response,
+};
 use crate::store::SseFrame;
 
 /// Router mounted under `/api/rl`.
@@ -33,8 +35,7 @@ pub(super) fn routes() -> Router<AppState> {
         )
         .route(
             "/envs",
-            get(handler!(json | s | Ok(RlEnvList { envs: s.rl()?.list_envs()? })))
-                .post(handler!(created |s, r: CreateRlEnvRequest| s.rl()?.create_env(r))),
+            get(list_envs).post(handler!(created |s, r: CreateRlEnvRequest| s.rl()?.create_env(r))),
         )
         .route(
             "/envs/generate",
@@ -66,6 +67,46 @@ pub(super) fn routes() -> Router<AppState> {
                 .delete(handler!(no_content | s, id | s.rl()?.delete_policy(id))),
         )
         .route("/policies/{id}/weights", get(policy_weights))
+}
+
+#[derive(Deserialize)]
+struct RlEnvsQuery {
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    base_model_id: Option<String>,
+    #[serde(default)]
+    difficulty: Option<String>,
+}
+
+async fn list_envs(State(st): St, ApiQuery(q): ApiQuery<RlEnvsQuery>) -> Result<Json<RlEnvList>> {
+    let source = q
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            RlEnvSource::parse(s).ok_or_else(|| {
+                bad_query(format!("unknown source '{s}'")).hint("source is one of builtin, agent, custom")
+            })
+        })
+        .transpose()?;
+    let difficulty = q
+        .difficulty
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            RlEnvDifficulty::parse(s).ok_or_else(|| {
+                bad_query(format!("unknown difficulty '{s}'"))
+                    .hint("difficulty is one of easy, medium, hard, adversarial")
+            })
+        })
+        .transpose()?;
+    let base_model_id =
+        q.base_model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let filter = RlEnvFilter { source, base_model_id, difficulty };
+    json(&st, move |s| Ok(RlEnvList { envs: s.rl()?.list_envs(&filter)? })).await
 }
 
 #[derive(Deserialize)]

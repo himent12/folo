@@ -156,11 +156,71 @@ async fn real_rl_training_from_detect_vision_model_transfers_adapts_and_saves_po
     assert_eq!(done.status, RlRunStatus::Done, "error: {:?}", done.error);
     let transfer = done.transfer.as_ref().expect("transfer summary");
     assert_eq!(transfer.source_task, "detect");
+    assert!(transfer.loaded_tensors > 0, "expected detect tensors to transfer: {transfer:?}");
     assert!(transfer.total_tensors > 0);
     let policy_id = done.policy_id.expect("policy created from detect transfer");
 
     let (_h, bytes) = c.bytes(&format!("/api/rl/policies/{policy_id}/weights")).await;
     let (_ac, _meta) = load_omni_actor_critic_from_bytes(bytes, folo_core::Device::Cpu).unwrap();
+
+    // Deleting the finished run must NOT break continuing RL from `omni-rl:<policy_id>` because the
+    // derived Omni backbone is persisted under `<data_dir>/rl/policies/<policy_id>.omni.folo`.
+    c.del(&format!("/api/rl/runs/{}", run.id)).await;
+    let owned_omni_file = dir.join("rl").join("policies").join(format!("{policy_id}.omni.folo"));
+    assert!(owned_omni_file.is_file(), "expected owned parent omni file at {}", owned_omni_file.display());
+
+    // Continuing with ranked=true on a discrete policy trained with use_q_critic=false must fail with 400.
+    c.err_post(
+        "/api/rl/runs",
+        json!({
+            "base_model_id": format!("omni-rl:{policy_id}"),
+            "env_ids": [generated.envs[0].id],
+            "preset": "fast",
+            "iterations": 1,
+            "episodes_per_env": 1,
+            "dyna_rounds": 1,
+            "horizon": 2,
+            "batch_size": 4,
+            "adapt_epochs": 0,
+            "ranked": true,
+            "device": "cpu"
+        }),
+        400,
+        "invalid_config",
+    )
+    .await;
+
+    // Continue RL training from `omni-rl:<policy_id>` after deleting the first run.
+    let run2: RlRun = c
+        .created(
+            "/api/rl/runs",
+            json!({
+                "base_model_id": format!("omni-rl:{policy_id}"),
+                "env_ids": [generated.envs[0].id],
+                "preset": "fast",
+                "iterations": 2,
+                "episodes_per_env": 2,
+                "dyna_rounds": 1,
+                "horizon": 2,
+                "batch_size": 4,
+                "adapt_epochs": 0,
+                "device": "cpu"
+            }),
+        )
+        .await;
+    let done2 = wait_rl_run_done(&c, &run2.id).await;
+    assert_eq!(done2.status, RlRunStatus::Done, "error: {:?}", done2.error);
+    let transfer2 = done2.transfer.as_ref().expect("resumed transfer summary");
+    assert_eq!(transfer2.source_task, "omni-rl");
+    assert!(transfer2.loaded_tensors > 0 && transfer2.loaded_tensors == transfer2.total_tensors);
+    let policy2_id = done2.policy_id.expect("continued policy id");
+
+    // Deleting policy 1 keeps `<policy1>.omni.folo` while policy 2 still references it; deleting
+    // policy 2 then cleans up the orphaned `.omni.folo`.
+    c.del(&format!("/api/rl/policies/{policy_id}")).await;
+    assert!(owned_omni_file.is_file(), "shared parent omni must remain while policy 2 references it");
+    c.del(&format!("/api/rl/policies/{policy2_id}")).await;
+    assert!(!owned_omni_file.exists(), "orphaned parent omni must be removed once unreferenced");
 }
 
 #[tokio::test]
@@ -221,4 +281,212 @@ async fn real_rl_training_from_world_model_transfers_adapts_and_saves_policy() {
 
     let (_h, bytes) = c.bytes(&format!("/api/rl/policies/{policy_id}/weights")).await;
     let (_ac, _meta) = load_omni_actor_critic_from_bytes(bytes, folo_core::Device::Cpu).unwrap();
+}
+
+fn custom_discrete_env_spec(name: &str, actions: &[&str], res: u32, max_steps: u32) -> serde_json::Value {
+    json!({
+        "name": name,
+        "description": "Validation test env",
+        "resolution": [res, res],
+        "fps": 15.0,
+        "max_steps": max_steps,
+        "action_space": { "kind": "discrete", "names": actions },
+        "theme": { "background": [20, 24, 36], "accent": [60, 88, 124], "wall_color": [96, 108, 132], "style": "grid" },
+        "player": { "class_name": "player", "shape": "circle", "color": [40, 220, 245], "radius": 0.05, "speed": 0.05, "start_pos": [0.5, 0.5], "hp": 3 },
+        "walls": [],
+        "entities": [{
+            "class_name": "target",
+            "role": "target",
+            "shape": "diamond",
+            "color": [250, 210, 40],
+            "radius": 0.05,
+            "count": 2,
+            "respawn": true,
+            "motion": "static",
+            "speed": 0.0,
+            "spawn_region": "anywhere"
+        }],
+        "rules": {
+            "step_reward": 0.0,
+            "approach_class": "target",
+            "approach_weight": 0.5,
+            "contacts": [{ "with_class": "target", "reward": 1.0, "effect": "collect_respawn" }]
+        }
+    })
+}
+
+#[tokio::test]
+async fn rl_run_validation_rejects_duplicates_cap_budget_action_order_and_latent_world() {
+    let dir = TestDir::new("rl-validation");
+    let store = Arc::new(RealStore::open(dir.to_path_buf()).recheck_every(Duration::ZERO).device("cpu"));
+    let c = Http::from_store(store.clone() as Arc<dyn Store>);
+
+    let omni_path = dir.join("base_3act.folo");
+    save_tiny_omni(&omni_path, &["player", "target"], &["stay", "left", "right"], 32);
+    let base: RlBaseModel =
+        c.created("/api/rl/base-models", json!({ "name": "omni-3act", "path": omni_path })).await;
+
+    let env_lr: RlEnv = c
+        .created(
+            "/api/rl/envs",
+            json!({ "spec": custom_discrete_env_spec("LeftRight", &["stay", "left", "right"], 64, 128) }),
+        )
+        .await;
+    let env_rl: RlEnv = c
+        .created(
+            "/api/rl/envs",
+            json!({ "spec": custom_discrete_env_spec("RightLeft", &["stay", "right", "left"], 64, 128) }),
+        )
+        .await;
+
+    // 1. Reordered discrete action names (`[stay, left, right]` vs `[stay, right, left]`) rejected
+    //    both env-vs-env and base-model-vs-env.
+    c.err_post(
+        "/api/rl/runs",
+        json!({
+            "base_model_id": base.id,
+            "env_ids": [env_lr.id, env_rl.id],
+            "iterations": 1,
+            "episodes_per_env": 1,
+            "device": "cpu"
+        }),
+        400,
+        "invalid_config",
+    )
+    .await;
+    c.err_post(
+        "/api/rl/runs",
+        json!({
+            "base_model_id": base.id,
+            "env_ids": [env_rl.id],
+            "iterations": 1,
+            "episodes_per_env": 1,
+            "device": "cpu"
+        }),
+        400,
+        "invalid_config",
+    )
+    .await;
+
+    // 2. Duplicate env_ids rejected with 400 invalid_config.
+    let dup = c
+        .err_post(
+            "/api/rl/runs",
+            json!({
+                "base_model_id": base.id,
+                "env_ids": [env_lr.id, env_lr.id],
+                "iterations": 1,
+                "episodes_per_env": 1,
+                "device": "cpu"
+            }),
+            400,
+            "invalid_config",
+        )
+        .await;
+    assert!(dup.message.contains("duplicate"), "{}", dup.message);
+
+    // 3. > 12 env_ids rejected with 400 invalid_config.
+    let thirteen: Vec<String> = (0..13).map(|i| format!("rlenv_fake_{i}")).collect();
+    c.err_post(
+        "/api/rl/runs",
+        json!({
+            "base_model_id": base.id,
+            "env_ids": thirteen,
+            "iterations": 1,
+            "episodes_per_env": 1,
+            "device": "cpu"
+        }),
+        400,
+        "invalid_config",
+    )
+    .await;
+
+    // 4. Aggregate replay frame byte budget (> 256 MiB) rejected upfront with hint.
+    //    200 * (128 + 1) * 64 * 64 * 3 = 317,030,400 bytes (~302 MiB > 256 MiB).
+    let oom = c
+        .err_post(
+            "/api/rl/runs",
+            json!({
+                "base_model_id": base.id,
+                "env_ids": [env_lr.id],
+                "iterations": 1,
+                "episodes_per_env": 200,
+                "device": "cpu"
+            }),
+            400,
+            "invalid_config",
+        )
+        .await;
+    assert!(oom.message.contains("256 MiB"), "{}", oom.message);
+    assert!(oom.hint.is_some(), "expected replay-budget hint: {oom:?}");
+
+    // 5. Latent `folo.task = "world"` checkpoint rejected cleanly at registration.
+    let latent_world_path = dir.join("latent_world.folo");
+    let mut lw_cfg = WorldModelConfig::new(
+        WorldScale::TinyTest,
+        [32, 32],
+        2,
+        WorldActionConfig::Discrete { num_actions: 3 },
+    )
+    .with_latent_channels(4)
+    .with_reward_done(true);
+    lw_cfg.latent_space = true;
+    let lw_model = FlowWorldModel::new(lw_cfg.clone(), &mut Rng::seed(29)).unwrap();
+    let lw_space = ActionSpace::Discrete { names: vec!["stay".into(), "left".into(), "right".into()] };
+    let lw_meta = WorldWeightsMeta::new(lw_cfg, OdeSolver::Euler, 1, Some(lw_space)).unwrap();
+    save_world_weights(&latent_world_path, &lw_model, &lw_meta, None).unwrap();
+
+    let lw_err = c
+        .err_post(
+            "/api/rl/base-models",
+            json!({ "name": "latent-wm", "path": latent_world_path }),
+            400,
+            "invalid_config",
+        )
+        .await;
+    assert!(lw_err.message.contains("latent world models"), "{}", lw_err.message);
+}
+
+#[tokio::test]
+async fn corrupt_or_deleted_detect_base_checkpoint_fails_rl_run_cleanly() {
+    let dir = TestDir::new("rl-corrupt-detect");
+    let store = Arc::new(RealStore::open(dir.to_path_buf()).recheck_every(Duration::ZERO).device("cpu"));
+    let c = Http::from_store(store.clone() as Arc<dyn Store>);
+
+    common::save_model(dir.path(), "vanishing-det", &["player", "target"], 64, 17, false);
+    let det_path = dir.join("models").join("vanishing-det.folo");
+    let base: RlBaseModel =
+        c.created("/api/rl/base-models", json!({ "name": "vanishing-det", "path": det_path })).await;
+    let env: RlEnv = c
+        .created(
+            "/api/rl/envs",
+            json!({ "spec": custom_discrete_env_spec("Simple32", &["stay", "up", "down", "left", "right"], 32, 32) }),
+        )
+        .await;
+
+    // Corrupt the backing `.folo` file after registration and verify the run fails cleanly
+    // instead of silently training from scratch.
+    std::fs::write(&det_path, b"not-a-valid-folo-checkpoint").unwrap();
+
+    let run: RlRun = c
+        .created(
+            "/api/rl/runs",
+            json!({
+                "base_model_id": base.id,
+                "env_ids": [env.id],
+                "preset": "fast",
+                "iterations": 1,
+                "episodes_per_env": 1,
+                "dyna_rounds": 1,
+                "horizon": 2,
+                "batch_size": 4,
+                "adapt_epochs": 0,
+                "device": "cpu"
+            }),
+        )
+        .await;
+    let done = wait_rl_run_done(&c, &run.id).await;
+    assert_eq!(done.status, RlRunStatus::Failed, "expected failed run, got: {done:?}");
+    assert!(done.error.as_deref().is_some_and(|e| !e.is_empty()), "expected error message: {done:?}");
+    assert!(done.policy_id.is_none());
 }

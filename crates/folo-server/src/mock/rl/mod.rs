@@ -29,7 +29,7 @@ use crate::rl::generate::{
 };
 use crate::rl::runs::validate_rl_run_config;
 use crate::rl::{
-    RlRunSseResync, RlRunSseSubscription, RlStore, err_base_model_not_found, err_env_not_found,
+    RlEnvFilter, RlRunSseResync, RlRunSseSubscription, RlStore, err_base_model_not_found, err_env_not_found,
     err_invalid_body, err_invalid_config, err_policy_not_found, err_run_active, err_run_not_active,
     err_run_not_found, from_data_action_space, rl_status_to_run_status, to_data_action_space,
 };
@@ -274,10 +274,11 @@ impl RlStore for MockRl {
         Ok(model)
     }
 
-    fn list_envs(&self) -> Result<Vec<RlEnv>> {
+    fn list_envs(&self, filter: &RlEnvFilter) -> Result<Vec<RlEnv>> {
         let mut out = self.envs.read().unwrap().clone();
         out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
         out.extend(builtin_envs());
+        out.retain(|e| filter.matches(e));
         Ok(out)
     }
 
@@ -489,6 +490,15 @@ impl RlStore for MockRl {
             env_metas.push(meta);
         }
         let action_space = first_space.expect("validated non-empty");
+        if let Some(ref base_sp) = base.action_space {
+            let base_data_sp = to_data_action_space(base_sp)?;
+            if base_data_sp != action_space {
+                return Err(err_invalid_config(format!(
+                    "base model '{}' action space ({base_data_sp:?}) does not match selected environment action space ({action_space:?})",
+                    base.id
+                )));
+            }
+        }
 
         let run_name = config
             .name

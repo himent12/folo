@@ -404,4 +404,54 @@ mod tests {
         api.delete_rl_run(&run.id).unwrap();
         api.delete_rl_env(&env_id).unwrap();
     }
+
+    #[test]
+    fn mock_rl_rejects_mismatched_action_spaces_and_duplicate_envs() {
+        let api = MockBackend::new(4200, true);
+        let cfg = |base_model_id: &str, env_ids: &[&str]| RlRunConfig {
+            name: None,
+            base_model_id: base_model_id.into(),
+            env_ids: env_ids.iter().map(|s| (*s).into()).collect(),
+            preset: RlPreset::Fast,
+            iterations: 2,
+            episodes_per_env: 1,
+            dyna_rounds: 1,
+            horizon: 2,
+            batch_size: 4,
+            adapt_epochs: 0,
+            device: "auto".into(),
+            amp: false,
+            ranked: false,
+            seed: 42,
+            objectives: Vec::new(),
+        };
+
+        // Mixing 5-way discrete arena and 3-way discrete breakout must be rejected.
+        let mixed = api
+            .create_rl_run(&cfg("omni:om_arena_n", &["builtin_arena_chase", "builtin_breakout_rally"]))
+            .unwrap_err();
+        assert_eq!(mixed.code, "invalid_config");
+
+        // Duplicate env_ids must be rejected.
+        let dup = api
+            .create_rl_run(&cfg("omni:om_arena_n", &["builtin_arena_chase", "builtin_arena_chase"]))
+            .unwrap_err();
+        assert_eq!(dup.code, "invalid_config");
+
+        // Base model with explicit 3-way discrete action space rejects 5-way env.
+        let mismatch_base =
+            api.create_rl_run(&cfg("world:wm_breakout", &["builtin_arena_chase"])).unwrap_err();
+        assert_eq!(mismatch_base.code, "invalid_config");
+
+        // Base model with explicit continuous action space rejects discrete env.
+        let mismatch_cont = api.create_rl_run(&cfg("world:wm_drive", &["builtin_arena_chase"])).unwrap_err();
+        assert_eq!(mismatch_cont.code, "invalid_config");
+
+        // Compatible multi-env selection succeeds.
+        assert!(
+            api.create_rl_run(&cfg("omni:om_arena_n", &["builtin_arena_chase", "rlenv_evasion_01"])).is_ok()
+        );
+        // Base model with no explicit action space (detector) accepts any consistent env space.
+        assert!(api.create_rl_run(&cfg("detect:m_44c0", &["builtin_breakout_rally"])).is_ok());
+    }
 }

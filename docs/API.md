@@ -1621,10 +1621,12 @@ Servers implementing these endpoints advertise `"rl"` (`folo_api::FEATURE_RL`) i
   (`400 invalid_config` otherwise). Unreadable or unsupported `.folo` files answer `422 invalid_weights`.
 
 **Environments**
-- `GET /api/rl/envs` → `RlEnvList` (`{ "envs": [RlEnv] }`): persisted agent-generated and custom procedural
-  environments (newest first), followed by all 10 built-in simulation environments (`builtin:arena`,
-  `builtin:breakout`, `builtin:drive`, `builtin:pong`, `builtin:snake`, `builtin:shooter`, `builtin:pacman`,
-  `builtin:fps3d`, `builtin:flight3d`, `builtin:racer3d`).
+- `GET /api/rl/envs[?source=builtin|agent|custom&base_model_id=<id>&difficulty=easy|medium|hard|adversarial]` →
+  `RlEnvList` (`{ "envs": [RlEnv] }`): persisted agent-generated and custom procedural environments (newest first),
+  followed by all 10 built-in simulation environments (`builtin:arena`, `builtin:breakout`, `builtin:drive`,
+  `builtin:pong`, `builtin:snake`, `builtin:shooter`, `builtin:pacman`, `builtin:fps3d`, `builtin:flight3d`,
+  `builtin:racer3d`). Optional query parameters filter by `source` (`builtin`, `agent`, or `custom`),
+  `base_model_id` (exact base model id), and `difficulty` (`easy`, `medium`, `hard`, or `adversarial`).
   `RlEnv` fields: `id` (`rlenv_…` or `builtin:<name>`), `name`, `description`, `source` (`RlEnvSource`:
   `"builtin" | "agent" | "custom"`), `difficulty` (`RlEnvDifficulty`: `"easy" | "medium" | "hard" | "adversarial"`,
   default `"medium"`), `base_model_id?`, `base_model_kind?`, `rationale?`, `goal?`, `generated_by?` (`RlEnvGenerator`:

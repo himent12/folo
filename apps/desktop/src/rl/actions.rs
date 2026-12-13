@@ -19,6 +19,14 @@ fn upsert_run(runs: &mut Vec<RlRun>, run: RlRun) {
     }
 }
 
+/// True only when `device: auto` explicitly resolves to a non-CPU device that supports AMP.
+pub(crate) fn auto_amp_supported(capabilities: Option<&Capabilities>) -> bool {
+    capabilities.is_some_and(|c| {
+        let dev = c.device.trim();
+        !dev.is_empty() && !dev.eq_ignore_ascii_case("cpu") && c.amp.available
+    })
+}
+
 impl FoloApp {
     /// True when the connected server advertises the `rl` feature.
     pub fn rl_on(&self) -> bool {
@@ -118,6 +126,9 @@ impl FoloApp {
                         this.rl.selected_base_id = list.first().map(|m| m.id.clone());
                     }
                     this.rl.base_models = r.into();
+                    if !this.rl.env_selection_touched && this.rl.envs.ready().is_some() {
+                        this.rl.select_default_env();
+                    }
                 },
             );
         }
@@ -128,13 +139,11 @@ impl FoloApp {
                 |api| api.rl_envs(),
                 |this, r, cx| {
                     if let Ok(list) = &r {
-                        if this.rl.selected_env_ids.is_empty() {
-                            for env in list.iter().take(2) {
-                                this.rl.selected_env_ids.insert(env.id.clone());
-                            }
-                        }
                         let ids: Vec<String> = list.iter().map(|e| e.id.clone()).collect();
                         this.rl.envs = r.into();
+                        if !this.rl.env_selection_touched && this.rl.selected_env_ids.is_empty() {
+                            this.rl.select_default_env();
+                        }
                         for id in ids {
                             this.rl_ensure_env_preview(id, cx);
                         }
@@ -282,6 +291,7 @@ impl FoloApp {
                     Ok(resp) => {
                         let new_count = resp.envs.len();
                         let new_ids: Vec<String> = resp.envs.iter().map(|e| e.id.clone()).collect();
+                        let gen_space = resp.envs.first().map(|e| e.action_space.clone());
                         this.rl.last_rationale = resp.rationale;
                         this.rl.last_usage = Some(resp.usage);
                         match &mut this.rl.envs {
@@ -292,6 +302,13 @@ impl FoloApp {
                                 }
                             }
                             other => *other = Load::Ready(resp.envs),
+                        }
+                        if let Some(ref sp) = gen_space
+                            && let Some(list) = this.rl.envs.ready()
+                        {
+                            this.rl.selected_env_ids.retain(|id| {
+                                list.iter().find(|e| &e.id == id).is_some_and(|e| &e.action_space == sp)
+                            });
                         }
                         for id in new_ids {
                             this.rl.selected_env_ids.insert(id.clone());
@@ -381,7 +398,7 @@ impl FoloApp {
             batch_size: 8,
             adapt_epochs: self.rl.adapt_epochs,
             device: "auto".into(),
-            amp: self.store.capabilities.as_ref().is_some_and(|c| c.amp.available),
+            amp: auto_amp_supported(self.store.capabilities.as_ref()),
             ranked: false,
             seed: 42,
             objectives: Vec::new(),
@@ -665,6 +682,20 @@ impl FoloApp {
                         RunStatus::Failed => RlRunStatus::Failed,
                         RunStatus::Stopped => RlRunStatus::Stopped,
                     };
+                    match s.status {
+                        RunStatus::Completed => r.phase = RlRunPhase::Done,
+                        RunStatus::Failed => {
+                            r.phase = RlRunPhase::Failed;
+                            if s.error.is_some() {
+                                r.error = s.error.clone();
+                            }
+                        }
+                        RunStatus::Stopped => r.phase = RlRunPhase::Stopped,
+                        RunStatus::Queued | RunStatus::Running | RunStatus::Stopping => {}
+                    }
+                }
+                if !s.status.is_active() {
+                    *completed_id = Some(run_id.to_string());
                 }
             }
             RlEvent::Phase(p) => {
@@ -680,9 +711,11 @@ impl FoloApp {
             }
             RlEvent::Iteration(it) => {
                 if let Some(r) = run_mut {
-                    r.iteration = it.iteration;
-                    r.total_iterations = it.total_iterations;
-                    r.mean_return = Some(it.mean_return);
+                    if it.iteration >= r.iteration {
+                        r.iteration = it.iteration;
+                        r.total_iterations = it.total_iterations;
+                        r.mean_return = Some(it.mean_return);
+                    }
                     r.best_return = Some(r.best_return.map_or(it.mean_return, |b| b.max(it.mean_return)));
                 }
                 if self.rl.active_run_id.as_deref() == Some(run_id) {
@@ -691,8 +724,13 @@ impl FoloApp {
                         iterations: Vec::new(),
                         env_scores: Vec::new(),
                     });
-                    if metrics.iterations.last().is_none_or(|last| last.iteration < it.iteration) {
-                        metrics.iterations.push(it);
+                    if let Some(slot) =
+                        metrics.iterations.iter_mut().find(|prev| prev.iteration == it.iteration)
+                    {
+                        *slot = it;
+                    } else {
+                        let pos = metrics.iterations.partition_point(|prev| prev.iteration < it.iteration);
+                        metrics.iterations.insert(pos, it);
                     }
                 }
             }

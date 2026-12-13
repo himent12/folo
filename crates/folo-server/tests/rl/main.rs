@@ -329,6 +329,25 @@ async fn real_agent_env_generation_claude_codex_antigravity_retry_and_failure() 
     assert_eq!(agy_gen.envs.len(), 2);
     assert_eq!(agy_gen.envs[0].generated_by.as_ref().unwrap().agent, LabelAgentId::Antigravity);
 
+    // 4. Server-side GET /api/rl/envs query filtering (?source=, ?base_model_id=, ?difficulty=)
+    let filtered_det: RlEnvList =
+        c.get(&format!("/api/rl/envs?source=agent&base_model_id={}&difficulty=medium", det_base.id)).await;
+    assert_eq!(filtered_det.envs.len(), 1);
+    assert_eq!(filtered_det.envs[0].source, RlEnvSource::Agent);
+    assert_eq!(filtered_det.envs[0].base_model_id.as_deref(), Some(det_base.id.as_str()));
+    assert_eq!(filtered_det.envs[0].difficulty, RlEnvDifficulty::Medium);
+
+    let filtered_builtin: RlEnvList = c.get("/api/rl/envs?source=builtin&difficulty=easy").await;
+    assert!(!filtered_builtin.envs.is_empty());
+    assert!(
+        filtered_builtin
+            .envs
+            .iter()
+            .all(|e| e.source == RlEnvSource::Builtin && e.difficulty == RlEnvDifficulty::Easy)
+    );
+    c.err_get("/api/rl/envs?source=bogus", 400, "invalid_query").await;
+    c.err_get("/api/rl/envs?difficulty=impossible", 400, "invalid_query").await;
+
     agy.script(vec![Step::Fail("Please run /login first")]);
     let err = c
         .err_post(

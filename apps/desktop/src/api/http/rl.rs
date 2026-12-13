@@ -66,6 +66,7 @@ impl HttpBackend {
     pub(super) fn rl_run_events_impl(&self, id: &str) -> ApiResult<RlSubscription> {
         self.sse_stream(&format!("/rl/runs/{}/events", seg(id)), RlEvent::from_sse, |ev| {
             matches!(ev, RlEvent::Done(_) | RlEvent::Failed(_) | RlEvent::Stopped)
+                || matches!(ev, RlEvent::Status(s) if !s.status.is_active())
         })
     }
 
@@ -210,5 +211,26 @@ mod tests {
         assert_req_line(&reqs, "GET /api/rl/policies HTTP/1.1");
         api.delete_rl_policy("rlpol_1").unwrap();
         assert_req_line(&reqs, "DELETE /api/rl/policies/rlpol_1 HTTP/1.1");
+    }
+
+    #[test]
+    fn rl_run_events_closes_on_terminal_status() {
+        for (wire, expected) in [
+            ("completed", RunStatus::Completed),
+            ("failed", RunStatus::Failed),
+            ("stopped", RunStatus::Stopped),
+        ] {
+            let sse = format!(
+                "event: status\ndata: {{\"status\":\"running\"}}\n\nevent: status\ndata: {{\"status\":\"{wire}\"}}\n\nevent: phase\ndata: {{\"phase\":\"training_rl\"}}\n\n"
+            );
+            let (url, _reqs) =
+                canned_server(vec![http_resp("200 OK", "content-type: text/event-stream\r\n", &sse)]);
+            let api = HttpBackend::new(&url);
+            let sub = api.rl_run_events("rlrun_1").unwrap();
+            let evs: Vec<RlEvent> = std::iter::from_fn(|| sub.recv().ok()).collect();
+            assert_eq!(evs.len(), 2, "stream should stop after terminal status {wire}");
+            assert!(matches!(&evs[0], RlEvent::Status(s) if s.status == RunStatus::Running));
+            assert!(matches!(&evs[1], RlEvent::Status(s) if s.status == expected));
+        }
     }
 }

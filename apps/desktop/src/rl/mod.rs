@@ -5,7 +5,7 @@
 mod actions;
 mod state;
 
-pub use state::{RL_DIFFICULTY_SPREADS, RL_ENV_COUNTS, RL_PRESETS, RlState, RlTab};
+pub use state::{RL_DIFFICULTY_SPREADS, RL_ENV_COUNTS, RL_PRESETS, RlState, RlTab, action_spaces_compatible};
 
 /// Preloads deterministic RL data for `--scenario rl`.
 pub(crate) fn preload_scenario(app: &mut crate::app::FoloApp) {
@@ -20,9 +20,6 @@ pub(crate) fn preload_scenario(app: &mut crate::app::FoloApp) {
     }
     let envs = api.rl_envs();
     if let Ok(list) = &envs {
-        for env in list.iter().take(2) {
-            app.rl.selected_env_ids.insert(env.id.clone());
-        }
         for env in list {
             if let Ok(bytes) = api.rl_env_preview(&env.id, 42) {
                 if let Some(img) =
@@ -44,4 +41,5 @@ pub(crate) fn preload_scenario(app: &mut crate::app::FoloApp) {
     let policies = api.rl_policies();
     (app.rl.agents, app.rl.base_models, app.rl.envs, app.rl.runs, app.rl.policies) =
         (agents.into(), bases.into(), envs.into(), runs.into(), policies.into());
+    app.rl.select_default_env();
 }

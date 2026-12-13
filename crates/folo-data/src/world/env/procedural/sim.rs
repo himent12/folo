@@ -307,60 +307,11 @@ impl SimState {
         let prev_approach_dist =
             spec.rules.approach_class.as_deref().and_then(|cls| self.nearest_class_dist(spec, cls));
 
-        // 1. Apply action and move player.
+        // 1. Apply action and advance player with bounded substepping against boundaries & walls.
         self.apply_action(spec, bindings, action);
-        self.player_x += self.player_vx;
-        self.player_y += self.player_vy;
-
-        // 2. Clamp player to playfield boundaries.
-        let pr = spec.player.radius;
-        if self.player_x < pr {
-            self.player_x = pr;
-            self.player_vx = 0.0;
-            events |= event::WALL_BOUNCE;
-        } else if self.player_x > 1.0 - pr {
-            self.player_x = 1.0 - pr;
-            self.player_vx = 0.0;
-            events |= event::WALL_BOUNCE;
-        }
-        if self.player_y < pr {
-            self.player_y = pr;
-            self.player_vy = 0.0;
-            events |= event::WALL_BOUNCE;
-        } else if self.player_y > 1.0 - pr {
-            self.player_y = 1.0 - pr;
-            self.player_vy = 0.0;
-            events |= event::WALL_BOUNCE;
-        }
-
-        // 3. Player vs static walls (solid & deadly).
-        for w in &spec.walls {
-            if !circle_hits_wall(self.player_x, self.player_y, pr, w) {
-                continue;
-            }
-            if w.deadly {
-                self.player_hp = self.player_hp.saturating_sub(1);
-                reward -= 1.0;
-                self.score -= 1.0;
-                events |= event::COLLISION | event::MISS;
-                if self.player_hp == 0 {
-                    self.done = DoneFlag::Terminated;
-                    break;
-                }
-            }
-            if w.solid
-                && resolve_circle_wall(
-                    &mut self.player_x,
-                    &mut self.player_y,
-                    &mut self.player_vx,
-                    &mut self.player_vy,
-                    pr,
-                    w,
-                )
-            {
-                events |= event::WALL_BOUNCE;
-            }
-        }
+        let (wall_r, wall_e) = self.advance_player_with_walls(spec);
+        reward += wall_r;
+        events |= wall_e;
 
         // 4. Advance entities, evaluate shaping, step projectiles, resolve contacts.
         if !self.done.is_done() {
@@ -390,6 +341,92 @@ impl SimState {
 
         self.last_events = events;
         if reward.is_finite() { reward } else { 0.0 }
+    }
+
+    /// Advances the player along `(player_vx, player_vy)` in bounded substeps so high-speed
+    /// moves and dashes cannot tunnel across thin solid or deadly walls.
+    fn advance_player_with_walls(&mut self, spec: &ProceduralEnvSpec) -> (f32, u32) {
+        const MAX_SUBSTEPS: usize = 512;
+        let pr = spec.player.radius;
+        let disp = (self.player_vx * self.player_vx + self.player_vy * self.player_vy).sqrt();
+        let substeps = if spec.walls.is_empty() || disp <= 1e-7 {
+            1
+        } else {
+            // Even an arbitrarily thin wall overlaps a circle of radius `pr` over a span >= 2 * pr,
+            // so substeps <= 0.45 * pr always hit on the entry side without tunneling.
+            let max_step = (0.45 * pr).max(1e-4);
+            ((disp / max_step).ceil() as usize).clamp(1, MAX_SUBSTEPS)
+        };
+        let dt = 1.0 / substeps as f32;
+
+        let mut reward = 0.0f32;
+        let mut events = event::NONE;
+        // Track walls that already dealt deadly damage this step to prevent multi-substep double hits.
+        let mut deadly_hit_mask = 0u64;
+
+        for _ in 0..substeps {
+            self.player_x += self.player_vx * dt;
+            self.player_y += self.player_vy * dt;
+
+            // Clamp player to playfield boundaries.
+            if self.player_x < pr {
+                self.player_x = pr;
+                self.player_vx = 0.0;
+                events |= event::WALL_BOUNCE;
+            } else if self.player_x > 1.0 - pr {
+                self.player_x = 1.0 - pr;
+                self.player_vx = 0.0;
+                events |= event::WALL_BOUNCE;
+            }
+            if self.player_y < pr {
+                self.player_y = pr;
+                self.player_vy = 0.0;
+                events |= event::WALL_BOUNCE;
+            } else if self.player_y > 1.0 - pr {
+                self.player_y = 1.0 - pr;
+                self.player_vy = 0.0;
+                events |= event::WALL_BOUNCE;
+            }
+
+            // Player vs static walls (solid & deadly).
+            for (wi, w) in spec.walls.iter().enumerate() {
+                if !circle_hits_wall(self.player_x, self.player_y, pr, w) {
+                    continue;
+                }
+                if w.deadly {
+                    let bit = if wi < 64 { 1u64 << wi } else { 0 };
+                    if bit == 0 || (deadly_hit_mask & bit) == 0 {
+                        deadly_hit_mask |= bit;
+                        self.player_hp = self.player_hp.saturating_sub(1);
+                        reward -= 1.0;
+                        self.score -= 1.0;
+                        events |= event::COLLISION | event::MISS;
+                        if self.player_hp == 0 {
+                            self.done = DoneFlag::Terminated;
+                            break;
+                        }
+                    }
+                }
+                if w.solid
+                    && resolve_circle_wall(
+                        &mut self.player_x,
+                        &mut self.player_y,
+                        &mut self.player_vx,
+                        &mut self.player_vy,
+                        pr,
+                        w,
+                    )
+                {
+                    events |= event::WALL_BOUNCE;
+                }
+            }
+
+            if self.done.is_done() || (self.player_vx == 0.0 && self.player_vy == 0.0) {
+                break;
+            }
+        }
+
+        (reward, events)
     }
 
     fn shaping_reward(&self, spec: &ProceduralEnvSpec, prev_approach_dist: Option<f32>) -> f32 {

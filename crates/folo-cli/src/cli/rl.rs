@@ -207,10 +207,10 @@ pub struct RlTrainArgs {
     /// Outer RL training iterations [1..=10000].
     #[arg(long, default_value_t = 20)]
     pub iterations: u32,
-    /// Episodes collected per environment per iteration [1..=500].
+    /// Initial episodes collected per environment before RL updates [1..=500].
     #[arg(long = "episodes-per-env", default_value_t = 4)]
     pub episodes_per_env: u32,
-    /// Imagined Dyna actor-critic update rounds per iteration [1..=100].
+    /// Number of Dyna collection/training rounds partitioning --iterations [1..=100].
     #[arg(long = "dyna-rounds", default_value_t = 2)]
     pub dyna_rounds: u32,
     /// Imagination rollout horizon in steps [1..=64].

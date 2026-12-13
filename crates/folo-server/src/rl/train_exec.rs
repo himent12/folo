@@ -18,10 +18,11 @@ use folo_data::world::{
 };
 use folo_data::{Split, mix_seed};
 use folo_nn::Module;
+use folo_nn::io::FoloFile;
 use folo_omni::{
-    FoloOmniModel, LatentOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniModel, OmniModelConfig,
-    OmniObjectiveConfig, OmniRlTrainConfig, OmniRlTrainer, OmniScale, OmniTrainConfig, OmniTrainer,
-    OmniWeightsMeta, load_omni_actor_critic, load_omni_weights, save_omni_actor_critic, save_omni_weights,
+    FoloOmniModel, LatentOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniError, OmniModel,
+    OmniModelConfig, OmniObjectiveConfig, OmniRlTrainConfig, OmniRlTrainer, OmniScale, OmniTrainConfig,
+    OmniTrainer, OmniWeightsMeta, load_omni_actor_critic, load_omni_weights, save_omni_actor_critic,
     transfer_from_world_or_vision,
 };
 use folo_world::{
@@ -60,6 +61,14 @@ struct InstantiatedEnv {
     classes: Vec<String>,
 }
 
+struct GpuReleaseGuard(Device);
+
+impl Drop for GpuReleaseGuard {
+    fn drop(&mut self) {
+        engine::release_gpu_memory(self.0);
+    }
+}
+
 /// Executes one RL run end-to-end. Returns `Ok(Some(policy_id))` on completion, `Ok(None)` if stopped.
 pub(super) fn execute_rl_run(
     entry: &RlRunEntry,
@@ -76,6 +85,7 @@ pub(super) fn execute_rl_run(
     let t0 = Instant::now();
 
     let device = engine::resolve(&cfg.device)?;
+    let _gpu_guard = GpuReleaseGuard(device);
     let mut envs = instantiate_all(envs_store, &cfg.env_ids)?;
     let action_space = envs[0].env.action_space();
     let action_cfg = WorldActionConfig::from_action_space(&action_space)
@@ -149,7 +159,7 @@ pub(super) fn execute_rl_run(
 
     // Phase 3 (optional): Adapt world dynamics for Detect/World transfers, then run RL + Evaluation.
     let result = match prepared {
-        PreparedOmni::Pixel { model, resumed_ac, mut parent_omni_path, needs_adapt } => {
+        PreparedOmni::Pixel { model, resumed_ac, parent_omni_path, needs_adapt } => {
             let mut model = *model;
             if needs_adapt && cfg.adapt_epochs > 0 {
                 entry.set_phase(
@@ -161,16 +171,6 @@ pub(super) fn execute_rl_run(
                     return Ok(None);
                 };
                 model = adapted;
-                let adapted_path = entry.dir().join("omni_adapted.folo");
-                if let Ok(meta) = OmniWeightsMeta::new(
-                    model.config().clone(),
-                    OdeSolver::Euler,
-                    2,
-                    Some(action_space.clone()),
-                ) && save_omni_weights(&adapted_path, &model, &meta, None).is_ok()
-                {
-                    parent_omni_path = Some(adapted_path);
-                }
             }
             if entry.stop_requested() {
                 return Ok(None);
@@ -206,9 +206,6 @@ pub(super) fn execute_rl_run(
         )?,
     };
 
-    if !device.is_cpu() {
-        engine::release_gpu_memory(device);
-    }
     Ok(result)
 }
 
@@ -302,6 +299,11 @@ fn prepare_base_model(
         }
         RlBaseModelKind::World => {
             let wmeta = inspect_world_meta(&base.path).map_err(crate::world::world_error)?;
+            if wmeta.model.latent_space {
+                return Err(err_invalid_config(
+                    "latent world models require an Omni checkpoint + VAE; register a pixel world model or an Omni model + VAE",
+                ));
+            }
             let scale = omni_scale_for_world(wmeta.model.scale);
             let w_size =
                 [round_omni_dim(wmeta.model.image_size[0]), round_omni_dim(wmeta.model.image_size[1])];
@@ -327,12 +329,13 @@ fn prepare_base_model(
                         Some(format!("Transferred {}/{} world dynamics tensors", rep.loaded, total))
                     }),
                 },
-                Err(err) => RlTransferSummary {
+                Err(OmniError::Invalid(ref msg)) if msg.contains("zero compatible") => RlTransferSummary {
                     source_task: "world".into(),
                     loaded_tensors: 0,
                     total_tensors: total,
-                    note: Some(format!("Initialized fresh Omni weights (0 tensors matched: {err})")),
+                    note: Some(format!("Initialized fresh Omni weights (0 tensors matched: {msg})")),
                 },
+                Err(err) => return Err(omni_error(err)),
             };
             Ok((
                 PreparedOmni::Pixel {
@@ -345,6 +348,7 @@ fn prepare_base_model(
             ))
         }
         RlBaseModelKind::Detect => {
+            FoloFile::open(&base.path).map_err(engine::nn_error)?;
             let scale = omni_scale_for_detect(&base.model.arch);
             let mcfg = OmniModelConfig::new(scale, op_size, merged_classes.len(), 2, action_cfg.clone())
                 .with_class_names(merged_classes.to_vec())
@@ -361,12 +365,13 @@ fn prepare_base_model(
                         Some(format!("Transferred {}/{} vision perception tensors", rep.loaded, total))
                     }),
                 },
-                Err(err) => RlTransferSummary {
+                Err(OmniError::Invalid(ref msg)) if msg.contains("zero compatible") => RlTransferSummary {
                     source_task: "detect".into(),
                     loaded_tensors: 0,
                     total_tensors: total,
-                    note: Some(format!("Initialized fresh Omni weights (0 tensors matched: {err})")),
+                    note: Some(format!("Initialized fresh Omni weights (0 tensors matched: {msg})")),
                 },
+                Err(err) => return Err(omni_error(err)),
             };
             Ok((
                 PreparedOmni::Pixel {
@@ -380,54 +385,76 @@ fn prepare_base_model(
         }
         RlBaseModelKind::OmniRl => {
             let (ac, _ac_meta) = load_omni_actor_critic(&base.path, device).map_err(omni_error)?;
-            let (omni, parent_path) = if let Some(ref pp) = base.parent_omni_path
-                && let Ok((m, _)) = load_omni_weights(pp)
-            {
-                (m, Some(pp.clone()))
-            } else {
-                let mcfg = OmniModelConfig::new(
-                    OmniScale::TinyTest,
-                    op_size,
-                    merged_classes.len(),
-                    2,
-                    action_cfg.clone(),
-                )
-                .with_class_names(merged_classes.to_vec())
-                .with_reward_done(true);
-                let m = FoloOmniModel::new(mcfg, &mut Rng::seed(mix_seed(&[seed, 0x4F4D_524C])))
-                    .map_err(omni_error)?;
-                (m, None)
-            };
+            let pp = base.parent_omni_path.as_ref().ok_or_else(|| {
+                err_invalid_config(format!(
+                    "RL policy '{}' has no parent Omni world model checkpoint; cannot resume RL without its paired Omni backbone",
+                    base.model.id
+                ))
+            })?;
+            if !pp.is_file() {
+                return Err(err_invalid_config(format!(
+                    "parent Omni world model checkpoint '{}' for RL policy '{}' is missing on disk",
+                    pp.display(),
+                    base.model.id
+                )));
+            }
+            let (mut omni, omni_meta) = load_omni_weights(pp).map_err(omni_error)?;
             let expected_dim =
                 OmniActorCriticConfig::feature_dim_for_model_mode(omni.config(), ac.config().feature_mode);
+            if ac.config().feature_dim != expected_dim {
+                return Err(err_invalid_config(format!(
+                    "RL policy '{}' feature_dim ({}) does not match parent Omni model feature_dim ({expected_dim})",
+                    base.model.id,
+                    ac.config().feature_dim
+                )));
+            }
             let total = ac.named_tensors().len() as u64;
-            let (resumed_ac, note, loaded) = if ac.config().feature_dim == expected_dim {
-                (Some(ac), "Resumed OmniActorCritic policy weights".to_string(), total)
-            } else {
-                (
-                    None,
-                    format!(
-                        "Policy feature_dim ({}) != model feature_dim ({expected_dim}); initialized fresh actor-critic heads",
-                        ac.config().feature_dim
+            if omni_meta.model.latent_space {
+                let vp = base.vae_path.as_ref().ok_or_else(|| {
+                    err_invalid_config(format!(
+                        "RL policy '{}' uses a latent-space parent Omni model and requires a paired `vae_path`",
+                        base.model.id
+                    ))
+                })?;
+                let (mut vae, _) = load_world_vae(vp).map_err(crate::world::world_error)?;
+                if !device.is_cpu() {
+                    omni.to_device(device).map_err(engine::nn_error)?;
+                    vae.to_device(device).map_err(engine::nn_error)?;
+                }
+                let latent = LatentOmniModel::new(omni, vae).map_err(omni_error)?;
+                let summary = RlTransferSummary {
+                    source_task: "omni-rl".into(),
+                    loaded_tensors: total,
+                    total_tensors: total,
+                    note: Some(
+                        "Resumed OmniActorCritic policy weights (latent-space Omni + WorldVae)".into(),
                     ),
-                    0,
-                )
-            };
-            let summary = RlTransferSummary {
-                source_task: "omni-rl".into(),
-                loaded_tensors: loaded,
-                total_tensors: total,
-                note: Some(note),
-            };
-            Ok((
-                PreparedOmni::Pixel {
-                    model: Box::new(omni),
-                    resumed_ac: resumed_ac.map(Box::new),
-                    parent_omni_path: parent_path,
-                    needs_adapt: false,
-                },
-                summary,
-            ))
+                };
+                Ok((
+                    PreparedOmni::Latent {
+                        model: Box::new(latent),
+                        resumed_ac: Some(Box::new(ac)),
+                        parent_omni_path: Some(pp.clone()),
+                    },
+                    summary,
+                ))
+            } else {
+                let summary = RlTransferSummary {
+                    source_task: "omni-rl".into(),
+                    loaded_tensors: total,
+                    total_tensors: total,
+                    note: Some("Resumed OmniActorCritic policy weights".into()),
+                };
+                Ok((
+                    PreparedOmni::Pixel {
+                        model: Box::new(omni),
+                        resumed_ac: Some(Box::new(ac)),
+                        parent_omni_path: Some(pp.clone()),
+                        needs_adapt: false,
+                    },
+                    summary,
+                ))
+            }
         }
     }
 }
@@ -584,6 +611,12 @@ fn run_rl_and_eval<M: OmniModel>(
     let rank_actions = cfg.ranked && (!is_discrete || discrete_count >= 2);
 
     let ac_cfg = if let Some(ref ac) = resumed_ac {
+        if rank_actions && is_discrete && !ac.config().use_q_critic {
+            return Err(err_invalid_config(format!(
+                "RL policy '{}' was trained without a Q critic (use_q_critic=false) and cannot be resumed with ranked=true on a discrete action space",
+                base.model.id
+            )));
+        }
         ac.config().clone()
     } else {
         let mut c = match cfg.preset {
@@ -713,8 +746,9 @@ fn run_rl_and_eval<M: OmniModel>(
         Some(avg as f32)
     };
 
-    // Save `policy.folo` and register in RlPolicies
-    let trained_ac = trainer.into_actor_critic();
+    // Save `policy.folo` and register in RlPolicies (persisting derived Omni backbone into
+    // `<data_dir>/rl/policies/<policy_id>.omni.folo` whenever `parent_omni_path` is None).
+    let (trained_world, trained_ac) = trainer.into_parts();
     let policy_path = entry.dir().join("policy.folo");
     let metrics_json = serde_json::json!({
         "mean_return": mean_return,
@@ -723,6 +757,16 @@ fn run_rl_and_eval<M: OmniModel>(
     });
     save_omni_actor_critic(&policy_path, &trained_ac, action_space, Some(metrics_json))
         .map_err(omni_error)?;
+
+    let derived_omni_meta = if parent_omni_path.is_none() {
+        Some(
+            OmniWeightsMeta::new(mcfg.clone(), OdeSolver::Euler, 2, Some(action_space.clone()))
+                .map_err(omni_error)?,
+        )
+    } else {
+        None
+    };
+    let parent_omni_to_save = derived_omni_meta.as_ref().map(|meta| (trained_world.omni_model(), meta));
 
     let run_snap = entry.run();
     let policy = policies.register_trained(RegisterTrainedPolicy {
@@ -738,6 +782,8 @@ fn run_rl_and_eval<M: OmniModel>(
         classes: mcfg.class_names.clone(),
         src_weights: &policy_path,
         parent_omni_path,
+        parent_omni_to_save,
+        vae_path: base.vae_path.clone(),
     })?;
 
     Ok(Some(policy.id))

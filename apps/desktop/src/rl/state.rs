@@ -62,6 +62,7 @@ pub struct RlState {
     pub selected_base_id: Option<String>,
     pub envs: Load<Vec<RlEnv>>,
     pub selected_env_ids: BTreeSet<String>,
+    pub env_selection_touched: bool,
     pub previews: HashMap<String, Vec<u8>>,
     pub preview_images: HashMap<String, Arc<RenderImage>>,
     pub preview_loading: HashSet<String>,
@@ -111,6 +112,7 @@ impl Default for RlState {
             selected_base_id: None,
             envs: Load::Idle,
             selected_env_ids: BTreeSet::new(),
+            env_selection_touched: false,
             previews: HashMap::new(),
             preview_images: HashMap::new(),
             preview_loading: HashSet::new(),
@@ -213,27 +215,82 @@ impl RlState {
             .or_else(|| list.first())
     }
 
+    /// Auto-selects a single compatible default environment: prefers the first env matching the
+    /// selected base model's `action_space` (if any), else falls back to the first available env.
+    pub fn select_default_env(&mut self) {
+        let Some(envs) = self.envs.ready() else { return };
+        let base_space = self.selected_base().and_then(|b| b.action_space.as_ref());
+        let picked = base_space
+            .and_then(|sp| envs.iter().find(|e| action_spaces_compatible(&e.action_space, sp)))
+            .or_else(|| envs.first());
+        self.selected_env_ids.clear();
+        if let Some(env) = picked {
+            self.selected_env_ids.insert(env.id.clone());
+        }
+    }
+
     /// Toggles selection of an RL environment id.
     pub fn toggle_env(&mut self, id: &str) {
+        self.env_selection_touched = true;
         if !self.selected_env_ids.remove(id) {
             self.selected_env_ids.insert(id.to_string());
         }
     }
 
-    /// Selects every loaded environment.
+    /// Selects loaded environments sharing a compatible action space: scoped to the selected
+    /// base model's action space (if any), else the first currently selected environment, else the
+    /// first available environment.
     pub fn select_all_envs(&mut self) {
-        if let Some(envs) = self.envs.ready() {
-            self.selected_env_ids = envs.iter().map(|e| e.id.clone()).collect();
+        self.env_selection_touched = true;
+        let Some(envs) = self.envs.ready() else { return };
+        if envs.is_empty() {
+            self.selected_env_ids.clear();
+            return;
+        }
+        let target_space = self.selected_base().and_then(|b| b.action_space.clone()).or_else(|| {
+            envs.iter()
+                .find(|e| self.selected_env_ids.contains(&e.id))
+                .or_else(|| envs.first())
+                .map(|e| e.action_space.clone())
+        });
+        let Some(target) = target_space else {
+            self.selected_env_ids.clear();
+            return;
+        };
+        let canonical = envs
+            .iter()
+            .find(|e| action_spaces_compatible(&e.action_space, &target))
+            .map(|e| e.action_space.clone());
+        match canonical {
+            Some(canon) => {
+                self.selected_env_ids =
+                    envs.iter().filter(|e| e.action_space == canon).map(|e| e.id.clone()).collect();
+            }
+            None => self.selected_env_ids.clear(),
         }
     }
 
     /// Clears environment selection.
     pub fn clear_env_selection(&mut self) {
+        self.env_selection_touched = true;
         self.selected_env_ids.clear();
     }
 
     /// Collects all held decoded preview textures for clean GPU/image release.
     pub fn take_textures(&mut self) -> Vec<Arc<RenderImage>> {
         self.preview_images.drain().map(|(_, img)| img).collect()
+    }
+}
+
+/// True when two action spaces share the same kind and arity/dimension (matching server validation).
+pub fn action_spaces_compatible(a: &WorldActionSpace, b: &WorldActionSpace) -> bool {
+    match (a, b) {
+        (WorldActionSpace::Discrete { names: x }, WorldActionSpace::Discrete { names: y }) => {
+            !x.is_empty() && x.len() == y.len()
+        }
+        (WorldActionSpace::Continuous { dim: x, .. }, WorldActionSpace::Continuous { dim: y, .. }) => {
+            *x > 0 && x == y
+        }
+        _ => false,
     }
 }

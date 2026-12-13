@@ -1,12 +1,14 @@
 // @vitest-environment happy-dom
 // End-to-end route tests for `#/rl` (FOLO Studio RL: base models, AI agent env generation, live multi-env RL runs & policies).
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { RlEventHandlers } from '$lib/api/client';
 import { MockApi } from '$lib/api/mock';
-import { RL_FEATURE } from '$lib/api/types';
+import { RL_FEATURE, type RlRun, type RlRunIteration, type RlRunMetrics } from '$lib/api/types';
 import Model from '../Model';
 import Rl from '../Rl';
 import { btn, click, openRoute, q, qa, teardownRoute, textOf, typeIn, until } from '../routeTestHarness.testing';
 import World from '../World';
+import LiveRunMonitor from './LiveRunMonitor';
 
 afterEach(teardownRoute);
 
@@ -112,12 +114,17 @@ describe('FOLO Studio RL (#/rl)', () => {
     click(btn(target, 'Generate 2 environments'));
     await until(() => qa('[data-rl-env-id].selected', target).length === 2, '2 generated envs selected');
 
-    // Use Fast preset with 3 iterations so live SSE finishes rapidly
+    // Use Fast preset with 3 iterations so live SSE finishes rapidly, and verify dyna_rounds enforces 1..=100
+    const dynaInput = q<HTMLInputElement>('#rl-dyna', target)!;
+    expect(dynaInput.min).toBe('1');
+    expect(dynaInput.max).toBe('100');
+    typeIn(dynaInput, '0');
     typeIn(q<HTMLInputElement>('#rl-iters', target)!, '3');
     click(btn(target, 'Start RL training'));
 
     await until(() => createRunSpy.mock.calls.length === 1, 'createRlRun called');
     expect(createRunSpy.mock.calls[0]![0].env_ids.length).toBe(2);
+    expect(createRunSpy.mock.calls[0]![0].dyna_rounds).toBe(2);
 
     // Live monitor tracks transfer badge, iterations, per-env scores, and finishes with a saved policy
     await until(() => q('[data-rl-run-monitor]', target) !== null, 'live run monitor mounted');
@@ -131,5 +138,97 @@ describe('FOLO Studio RL (#/rl)', () => {
     const policies = await api.rlPolicies();
     expect(policies.length).toBeGreaterThanOrEqual(2);
     expect(textOf(target)).toContain(policies[0]!.name);
+  });
+
+  it('handles queued -> running -> completed SSE status events, reconnect deduplication, and closes SSE on terminal status', async () => {
+    const api = new MockApi('normal', 0);
+    const seedRun = (await api.rlRuns())[0]!;
+    const queuedRun: RlRun = {
+      ...seedRun,
+      id: 'rlrun_queued_sse',
+      name: 'queued-sse-run',
+      status: 'queued',
+      phase: 'queued',
+      phase_detail: 'Waiting in FIFO queue',
+      iteration: 0,
+      total_iterations: 3,
+      mean_return: null,
+      best_return: null,
+      env_scores: [],
+      policy_id: null,
+      error: null,
+      finished: null,
+    };
+    const mkIter = (i: number, ret: number): RlRunIteration => ({
+      iteration: i,
+      total_iterations: 3,
+      actor_loss: 0.25 / i,
+      critic_loss: 0.35 / i,
+      entropy: 0.9,
+      mean_return: ret,
+      elapsed_s: i * 1.1,
+    });
+    let currentRun: RlRun = queuedRun;
+    let currentMetrics: RlRunMetrics = { run_id: queuedRun.id, iterations: [], env_scores: [] };
+
+    const rlRunSpy = vi.spyOn(api, 'rlRun').mockImplementation(async () => structuredClone(currentRun));
+    const rlMetricsSpy = vi.spyOn(api, 'rlRunMetrics').mockImplementation(async () => structuredClone(currentMetrics));
+    let handlers: RlEventHandlers | null = null;
+    const closeSpy = vi.fn();
+    vi.spyOn(api, 'rlRunEvents').mockImplementation((_id, h) => {
+      handlers = h;
+      return closeSpy;
+    });
+
+    const onRefresh = vi.fn();
+    const { target } = openRoute('/rl', () => <LiveRunMonitor run={queuedRun} onRefresh={onRefresh} />, { api, features: [RL_FEATURE] });
+    await until(() => handlers !== null, 'subscribed to rlRunEvents');
+    expect(textOf(q('.badge', target))).toBe('Queued');
+    expect(rlMetricsSpy).toHaveBeenCalledTimes(1);
+
+    // Server emits `event: status` when mark_running() starts the run
+    handlers!.status?.({ status: 'running', error: null });
+    await until(() => textOf(q('.badge', target)) === 'Running', 'badge transitions from Queued to Running');
+
+    // Live iteration 1 arrives, then SSE reconnects with overlapping iteration 1 + new iteration 2
+    handlers!.iteration?.(mkIter(1, 5.5));
+    await until(() => textOf(target).includes('1 / 3 iterations'), 'live iteration 1 recorded');
+
+    currentRun = { ...queuedRun, status: 'running', phase: 'training_rl', iteration: 2, mean_return: 9.25, best_return: 9.25 };
+    currentMetrics = { run_id: queuedRun.id, iterations: [mkIter(1, 5.5), mkIter(2, 9.25)], env_scores: [] };
+    handlers!.reconnect?.();
+    await until(() => textOf(target).includes('2 / 3 iterations'), 'reconnect reconciles and deduplicates iterations');
+    expect(textOf(q('.badge', target))).toBe('Training RL');
+    expect(rlRunSpy).toHaveBeenCalledTimes(1);
+    expect(rlMetricsSpy).toHaveBeenCalledTimes(2);
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    // Run finishes during lag/reconnect: server emits only terminal `event: status` (`completed`)
+    currentRun = {
+      ...queuedRun,
+      status: 'done',
+      phase: 'done',
+      phase_detail: null,
+      iteration: 3,
+      mean_return: 14.8,
+      best_return: 14.8,
+      env_scores: [{ env_id: 'builtin_arena_chase', env_name: 'Arena Chase', mean_return: 14.8, episodes: 4 }],
+      policy_id: 'rlpol_finished_sse',
+    };
+    currentMetrics = {
+      run_id: queuedRun.id,
+      iterations: [mkIter(1, 5.5), mkIter(2, 9.25), mkIter(3, 14.8)],
+      env_scores: currentRun.env_scores,
+    };
+    handlers!.status?.({ status: 'completed', error: null });
+
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    await until(() => textOf(target).includes('Continue RL'), 'terminal status reconciles policy_id from rlRun');
+    expect(textOf(q('.badge', target))).toBe('Done');
+    expect(textOf(target)).toContain('3 / 3 iterations');
+    expect(textOf(target)).toContain('Arena Chase');
+    expect(rlRunSpy).toHaveBeenCalledTimes(2);
+    expect(rlMetricsSpy).toHaveBeenCalledTimes(3);
   });
 });

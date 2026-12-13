@@ -26,8 +26,8 @@ pub use spec::{
 use crate::error::{DataError, Result};
 use crate::image::Image;
 use crate::synthetic::raster::Canvas;
-use crate::world::boxes::{FrameBox, entities_to_frame_boxes};
-use crate::world::env::{Environment, entity};
+use crate::world::boxes::FrameBox;
+use crate::world::env::{Environment, entity, push_box};
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut};
 use sim::SimState;
 use std::sync::Arc;
@@ -233,8 +233,55 @@ impl Environment for ProceduralEnv {
     }
 
     fn render_boxes(&self) -> Vec<FrameBox> {
+        let res = self.spec.resolution;
+        if res[0] == 0 || res[1] == 0 || self.class_names.is_empty() {
+            return Vec::new();
+        }
         let class_refs: Vec<&str> = self.class_names.iter().map(String::as_str).collect();
-        entities_to_frame_boxes(&self.state_info().entities, self.spec.resolution, &class_refs)
+        let mut boxes = Vec::with_capacity(1 + self.state.entities.len() + self.state.projectiles.len());
+
+        let player_rect = render::shape_pixel_bounds(
+            self.spec.player.shape,
+            self.state.player_x,
+            self.state.player_y,
+            self.spec.player.radius,
+            render::PLAYER_MIN_RENDER_RADIUS,
+            self.state.player_facing,
+            true,
+            res,
+        );
+        push_box(&mut boxes, &class_refs, &self.spec.player.class_name, player_rect, res);
+
+        for e in self.state.entities.iter().filter(|e| e.active) {
+            let ent_spec = &self.spec.entities[e.spec_idx];
+            let rect = render::shape_pixel_bounds(
+                ent_spec.shape,
+                e.x,
+                e.y,
+                ent_spec.radius,
+                render::ENTITY_MIN_RENDER_RADIUS,
+                e.facing,
+                false,
+                res,
+            );
+            push_box(&mut boxes, &class_refs, &ent_spec.class_name, rect, res);
+        }
+
+        for p in &self.state.projectiles {
+            let rect = render::shape_pixel_bounds(
+                ProceduralShape::Circle,
+                p.x,
+                p.y,
+                p.r,
+                render::PROJECTILE_MIN_RENDER_RADIUS,
+                [1.0, 0.0],
+                false,
+                res,
+            );
+            push_box(&mut boxes, &class_refs, "projectile", rect, res);
+        }
+
+        boxes
     }
 
     fn clone_box(&self) -> Box<dyn Environment> {

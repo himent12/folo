@@ -1,6 +1,9 @@
 //! Unit & UI-driver tests for the Reinforcement Learning screen, state/actions, SSE live updates,
 //! and "RL this model" handoffs from Model detail and World Models.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use crate::api::*;
@@ -34,7 +37,9 @@ fn rl_studio_loads_generates_envs_and_runs_to_policy_completion() {
         assert!(agents.iter().any(|a| a.id == LabelAgentId::Antigravity));
         assert!(!app.rl.base_models.ready().unwrap().is_empty());
         assert!(!app.rl.envs.ready().unwrap().is_empty());
-        assert!(!app.rl.selected_env_ids.is_empty());
+        // Default selection picks a single compatible env, never mixing incompatible action spaces.
+        assert_eq!(app.rl.selected_env_ids.len(), 1);
+        assert!(app.rl.selected_env_ids.contains("builtin_arena_chase"));
         assert!(!app.rl.previews.is_empty(), "expected env preview PNG bytes");
     });
 
@@ -48,11 +53,12 @@ fn rl_studio_loads_generates_envs_and_runs_to_policy_completion() {
         app.rl.clear_env_selection();
         assert!(app.rl.selected_env_ids.is_empty());
         app.rl.select_all_envs();
-        let total = app.rl.envs.ready().unwrap().len();
-        assert_eq!(app.rl.selected_env_ids.len(), total);
+        // Scoped to the selected base model's 5-way action space (excludes 3-way breakout).
+        assert_eq!(app.rl.selected_env_ids.len(), 3);
+        assert!(!app.rl.selected_env_ids.contains("builtin_breakout_rally"));
         let first = app.rl.envs.ready().unwrap()[0].id.clone();
         app.rl.toggle_env(&first);
-        assert_eq!(app.rl.selected_env_ids.len(), total - 1);
+        assert_eq!(app.rl.selected_env_ids.len(), 2);
     });
 
     // Generate 2 new environments via Antigravity
@@ -146,4 +152,266 @@ fn rl_screen_handles_unsupported_server_gracefully() {
         app.navigate(Route::Rl, w, cx);
     });
     h.assert_keys(&["rl-settings"]);
+}
+
+#[test]
+fn rl_default_and_select_all_respect_action_space_compatibility() {
+    let mut h = AppHarness::open();
+    h.nav(Route::Rl);
+    h.settle();
+
+    h.drive(|app, _, _| {
+        // Explicit 3-way base model selects only the matching 3-way env.
+        app.rl.selected_base_id = Some("world:wm_breakout".into());
+        app.rl.select_default_env();
+        assert_eq!(app.rl.selected_env_ids.len(), 1);
+        assert!(app.rl.selected_env_ids.contains("builtin_breakout_rally"));
+        app.rl.select_all_envs();
+        assert_eq!(app.rl.selected_env_ids.len(), 1);
+        assert!(app.rl.selected_env_ids.contains("builtin_breakout_rally"));
+
+        // Detector base model (action_space: None): default picks single first env;
+        // select_all_envs scopes to the first currently selected env's action space.
+        app.rl.selected_base_id = Some("detect:m_44c0".into());
+        app.rl.select_default_env();
+        assert_eq!(app.rl.selected_env_ids.len(), 1);
+        assert!(app.rl.selected_env_ids.contains("builtin_arena_chase"));
+
+        app.rl.clear_env_selection();
+        app.rl.toggle_env("builtin_breakout_rally");
+        app.rl.select_all_envs();
+        assert_eq!(app.rl.selected_env_ids.len(), 1);
+        assert!(app.rl.selected_env_ids.contains("builtin_breakout_rally"));
+
+        // With no env selected and detector base model, select_all_envs scopes to first available env's space.
+        app.rl.clear_env_selection();
+        app.rl.select_all_envs();
+        assert_eq!(app.rl.selected_env_ids.len(), 3);
+        assert!(!app.rl.selected_env_ids.contains("builtin_breakout_rally"));
+    });
+}
+
+struct CountingRlBackend {
+    inner: Arc<crate::api::mock::MockBackend>,
+    runs_fetches: AtomicUsize,
+    policies_fetches: AtomicUsize,
+    base_models_fetches: AtomicUsize,
+    metrics_fetches: AtomicUsize,
+    last_amp: std::sync::Mutex<Option<bool>>,
+}
+
+impl CountingRlBackend {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(crate::api::mock::MockBackend::new(4200, true)),
+            runs_fetches: AtomicUsize::new(0),
+            policies_fetches: AtomicUsize::new(0),
+            base_models_fetches: AtomicUsize::new(0),
+            metrics_fetches: AtomicUsize::new(0),
+            last_amp: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn reset_counts(&self) {
+        self.runs_fetches.store(0, Ordering::SeqCst);
+        self.policies_fetches.store(0, Ordering::SeqCst);
+        self.base_models_fetches.store(0, Ordering::SeqCst);
+        self.metrics_fetches.store(0, Ordering::SeqCst);
+    }
+}
+
+impl Backend for CountingRlBackend {
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+    fn now(&self) -> i64 {
+        self.inner.now()
+    }
+    fn health(&self) -> ApiResult<Health> {
+        self.inner.health()
+    }
+    fn system(&self) -> ApiResult<SystemResponse> {
+        self.inner.system()
+    }
+    fn datasets(&self) -> ApiResult<Vec<Dataset>> {
+        self.inner.datasets()
+    }
+    fn dataset(&self, id: &str) -> ApiResult<Dataset> {
+        self.inner.dataset(id)
+    }
+    fn images(&self, id: &str, q: &ImageQuery) -> ApiResult<ImagePage> {
+        self.inner.images(id, q)
+    }
+    fn image(&self, d: &str, i: &str, t: Option<u32>) -> ApiResult<ImageData> {
+        self.inner.image(d, i, t)
+    }
+    fn models(&self) -> ApiResult<Vec<Model>> {
+        self.inner.models()
+    }
+    fn model_eval(&self, id: &str) -> ApiResult<ModelEval> {
+        self.inner.model_eval(id)
+    }
+    fn export_model(&self, id: &str, format: &str) -> ApiResult<ExportResult> {
+        self.inner.export_model(id, format)
+    }
+    fn runs(&self) -> ApiResult<Vec<Run>> {
+        self.inner.runs()
+    }
+    fn run(&self, id: &str) -> ApiResult<Run> {
+        self.inner.run(id)
+    }
+    fn create_run(&self, cfg: TrainConfig) -> ApiResult<Run> {
+        self.inner.create_run(cfg)
+    }
+    fn stop_run(&self, id: &str) -> ApiResult<Run> {
+        self.inner.stop_run(id)
+    }
+    fn delete_run(&self, id: &str) -> ApiResult<()> {
+        self.inner.delete_run(id)
+    }
+    fn delete_dataset(&self, id: &str, files: bool) -> ApiResult<()> {
+        self.inner.delete_dataset(id, files)
+    }
+    fn metrics(&self, id: &str) -> ApiResult<RunMetrics> {
+        self.inner.metrics(id)
+    }
+    fn samples(&self, id: &str, epoch: Option<u32>) -> ApiResult<RunSamples> {
+        self.inner.samples(id, epoch)
+    }
+    fn logs(&self, id: &str) -> ApiResult<RunLogs> {
+        self.inner.logs(id)
+    }
+    fn events(&self, id: &str) -> ApiResult<Subscription> {
+        self.inner.events(id)
+    }
+    fn predict(&self, req: &PredictRequest) -> ApiResult<PredictResponse> {
+        self.inner.predict(req)
+    }
+    fn rl_agents(&self) -> ApiResult<Vec<LabelAgent>> {
+        self.inner.rl_agents()
+    }
+    fn rl_base_models(&self) -> ApiResult<Vec<RlBaseModel>> {
+        self.base_models_fetches.fetch_add(1, Ordering::SeqCst);
+        self.inner.rl_base_models()
+    }
+    fn rl_envs(&self) -> ApiResult<Vec<RlEnv>> {
+        self.inner.rl_envs()
+    }
+    fn rl_env_preview(&self, id: &str, seed: u64) -> ApiResult<Vec<u8>> {
+        self.inner.rl_env_preview(id, seed)
+    }
+    fn rl_runs(&self) -> ApiResult<Vec<RlRun>> {
+        self.runs_fetches.fetch_add(1, Ordering::SeqCst);
+        self.inner.rl_runs()
+    }
+    fn create_rl_run(&self, cfg: &RlRunConfig) -> ApiResult<RlRun> {
+        *self.last_amp.lock().unwrap() = Some(cfg.amp);
+        self.inner.create_rl_run(cfg)
+    }
+    fn rl_run(&self, id: &str) -> ApiResult<RlRun> {
+        self.inner.rl_run(id)
+    }
+    fn stop_rl_run(&self, id: &str) -> ApiResult<RlRun> {
+        self.inner.stop_rl_run(id)
+    }
+    fn delete_rl_run(&self, id: &str) -> ApiResult<()> {
+        self.inner.delete_rl_run(id)
+    }
+    fn rl_run_metrics(&self, id: &str) -> ApiResult<RlRunMetrics> {
+        self.metrics_fetches.fetch_add(1, Ordering::SeqCst);
+        self.inner.rl_run_metrics(id)
+    }
+    fn rl_run_events(&self, id: &str) -> ApiResult<RlSubscription> {
+        self.inner.rl_run_events(id)
+    }
+    fn rl_policies(&self) -> ApiResult<Vec<RlPolicy>> {
+        self.policies_fetches.fetch_add(1, Ordering::SeqCst);
+        self.inner.rl_policies()
+    }
+}
+
+#[test]
+fn rl_terminal_status_event_closes_stream_deduplicates_iterations_and_refreshes() {
+    let api = CountingRlBackend::new();
+    let mut h = AppHarness::open_scaled(api.clone(), 1280., 800., 1.0);
+    h.nav(Route::Rl);
+    h.settle();
+
+    // Create a frozen (running) RL run and attach a synthetic SSE channel.
+    h.drive_settle(|app, _, cx| {
+        app.rl_start_run(cx);
+    });
+    let run_id = h.read(|app| app.rl.active_run_id.clone().expect("active run"));
+
+    let (tx, rx) = channel();
+    let (sub, _cancel) = EventStream::new(rx);
+    let make_iter = |it: u32, ret: f32| RlRunIteration {
+        iteration: it,
+        total_iterations: 4,
+        actor_loss: 0.2,
+        critic_loss: 0.3,
+        entropy: 0.8,
+        mean_return: ret,
+        elapsed_s: f64::from(it),
+    };
+    tx.send(RlEvent::Iteration(make_iter(1, 5.0))).unwrap();
+    tx.send(RlEvent::Iteration(make_iter(2, 8.0))).unwrap();
+    // Reconnect/resync replay of iteration 1 (duplicate, out of order) must not duplicate or regress.
+    tx.send(RlEvent::Iteration(make_iter(1, 5.5))).unwrap();
+    // Terminal Status event must transition run, close subscription, and trigger completion refreshes.
+    tx.send(RlEvent::Status(StatusEvent::new(RunStatus::Completed, None))).unwrap();
+
+    api.reset_counts();
+    h.drive(|app, _, cx| {
+        app.rl.events = Some((run_id.clone(), sub));
+        assert!(app.rl_pump(1, cx));
+        // Before the async refresh overwrites active_metrics, verify deduplication and stream closure.
+        assert!(app.rl.events.is_none(), "terminal Status must close subscription");
+        let iters = &app.rl.active_metrics.as_ref().unwrap().iterations;
+        assert_eq!(iters.len(), 2, "duplicate iteration on resync must be deduplicated");
+        assert_eq!((iters[0].iteration, iters[1].iteration), (1, 2));
+        assert!((iters[0].mean_return - 5.5).abs() < 1e-5);
+        let run = app.rl.runs.ready().unwrap().iter().find(|r| r.id == run_id).unwrap();
+        assert_eq!(run.status, RlRunStatus::Done);
+        assert_eq!(run.phase, RlRunPhase::Done);
+        assert_eq!(run.iteration, 2, "replay of earlier iteration must not regress run.iteration");
+    });
+    h.settle();
+
+    assert_eq!(api.runs_fetches.load(Ordering::SeqCst), 1, "expected rl_runs refresh");
+    assert_eq!(api.policies_fetches.load(Ordering::SeqCst), 1, "expected rl_policies refresh");
+    assert_eq!(api.base_models_fetches.load(Ordering::SeqCst), 1, "expected rl_base_models refresh");
+    assert_eq!(api.metrics_fetches.load(Ordering::SeqCst), 1, "expected rl_run_metrics refresh");
+}
+
+#[test]
+fn rl_start_run_amp_requires_non_cpu_auto_device() {
+    let api = CountingRlBackend::new();
+    let mut h = AppHarness::open_scaled(api.clone(), 1280., 800., 1.0);
+    h.nav(Route::Rl);
+    h.settle();
+
+    let cases = [
+        (None, false),
+        (Some(("cpu", true)), false),
+        (Some(("", true)), false),
+        (Some(("gpu:0", false)), false),
+        (Some(("gpu:0", true)), true),
+    ];
+    for (cap, expect_amp) in cases {
+        *api.last_amp.lock().unwrap() = None;
+        h.drive_settle(|app, _, cx| {
+            app.store.capabilities = cap.map(|(dev, avail)| Capabilities {
+                device: dev.into(),
+                amp: AmpSupport { available: avail, reason: None },
+                ..Default::default()
+            });
+            app.rl_start_run(cx);
+        });
+        assert_eq!(
+            *api.last_amp.lock().unwrap(),
+            Some(expect_amp),
+            "unexpected amp flag for capabilities={cap:?}"
+        );
+    }
 }

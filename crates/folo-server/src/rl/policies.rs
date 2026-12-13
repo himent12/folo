@@ -5,6 +5,7 @@ use std::sync::RwLock;
 
 use axum::http::StatusCode;
 use folo_api::{RlBaseModelKind, RlPolicy, WorldActionSpace};
+use folo_omni::{FoloOmniModel, OmniWeightsMeta, save_omni_weights};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -12,7 +13,7 @@ use crate::index::write_atomic;
 use crate::store::{Weights, WeightsFormat, weights_file_name};
 use crate::util::{fnv1a, rfc3339, unique_id, unix_now};
 
-use super::err_policy_not_found;
+use super::{err_policy_not_found, omni_error};
 
 /// Persisted policy metadata plus server-local paths for resumption and weight streaming.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -21,6 +22,8 @@ pub(crate) struct PolicyRecord {
     pub(crate) weights_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) parent_omni_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) vae_path: Option<String>,
     #[serde(default = "default_policy_resolution")]
     pub(crate) resolution: [u32; 2],
     #[serde(default)]
@@ -51,6 +54,8 @@ pub(crate) struct RegisterTrainedPolicy<'a> {
     pub(crate) classes: Vec<String>,
     pub(crate) src_weights: &'a Path,
     pub(crate) parent_omni_path: Option<PathBuf>,
+    pub(crate) parent_omni_to_save: Option<(&'a FoloOmniModel, &'a OmniWeightsMeta)>,
+    pub(crate) vae_path: Option<PathBuf>,
 }
 
 /// Manages saved RL policies on disk under `<data_dir>/rl/policies/` and `policies.json`.
@@ -107,7 +112,8 @@ impl RlPolicies {
             .map_err(|e| if e.status == StatusCode::NOT_FOUND { err_policy_not_found(id) } else { e })
     }
 
-    /// Deletes a saved RL policy and its `.folo` weights file.
+    /// Deletes a saved RL policy and its `.folo` weights file (plus its owned `.omni.folo` backbone
+    /// when no other saved policy still references it).
     pub fn delete(&self, id: &str) -> Result<()> {
         let mut guard = self.records.write().unwrap_or_else(|p| p.into_inner());
         let pos = guard.iter().position(|r| r.policy.id == id).ok_or_else(|| err_policy_not_found(id))?;
@@ -116,17 +122,36 @@ impl RlPolicies {
             guard.insert(pos, rec);
             return Err(e);
         }
+        let weights_dir_key = folo_api::json::path(&self.weights_dir);
+        let orphan_omni = rec.parent_omni_path.as_deref().and_then(|p| {
+            let pb = PathBuf::from(p);
+            let in_weights_dir =
+                pb.parent().map(folo_api::json::path).as_deref() == Some(weights_dir_key.as_str());
+            let is_owned_omni =
+                pb.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".omni.folo"));
+            let referenced = guard.iter().any(|other| other.parent_omni_path.as_deref() == Some(p));
+            (in_weights_dir && is_owned_omni && !referenced).then_some(pb)
+        });
+        drop(guard);
+
         let path = PathBuf::from(&rec.weights_path);
         if let Err(e) = std::fs::remove_file(&path)
             && e.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!("removing policy weights {}: {e}", path.display());
         }
+        if let Some(omni_path) = orphan_omni
+            && let Err(e) = std::fs::remove_file(&omni_path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("removing orphaned policy omni backbone {}: {e}", omni_path.display());
+        }
         Ok(())
     }
 
-    /// Copies a freshly saved `omni-rl` `.folo` file into `<data_dir>/rl/policies/<id>.folo`
-    /// and persists its metadata entry atomically.
+    /// Copies a freshly saved `omni-rl` `.folo` file into `<data_dir>/rl/policies/<id>.folo`,
+    /// optionally persists a derived `FoloOmniModel` into `<data_dir>/rl/policies/<id>.omni.folo`,
+    /// and writes the updated policy catalog atomically.
     pub(crate) fn register_trained(&self, req: RegisterTrainedPolicy<'_>) -> Result<RlPolicy> {
         std::fs::create_dir_all(&self.weights_dir)
             .map_err(|e| Error::io(format!("creating {}: {e}", self.weights_dir.display())))?;
@@ -140,9 +165,24 @@ impl RlPolicies {
         let id = unique_id("rlpol", seed, |cand| {
             guard.iter().any(|r| r.policy.id == cand)
                 || self.weights_dir.join(format!("{cand}.folo")).exists()
+                || self.weights_dir.join(format!("{cand}.omni.folo")).exists()
         });
         let dest = self.weights_dir.join(format!("{id}.folo"));
         write_atomic(&dest, &bytes).map_err(|e| Error::io(format!("writing {}: {e}", dest.display())))?;
+
+        let (parent_omni_path, saved_omni_dest) = if let Some((omni_model, omni_meta)) =
+            req.parent_omni_to_save
+        {
+            let omni_dest = self.weights_dir.join(format!("{id}.omni.folo"));
+            if let Err(e) = save_omni_weights(&omni_dest, omni_model, omni_meta, None).map_err(omni_error) {
+                let _ = std::fs::remove_file(&dest);
+                let _ = std::fs::remove_file(&omni_dest);
+                return Err(e);
+            }
+            (Some(folo_api::json::path(&omni_dest)), Some(omni_dest))
+        } else {
+            (req.parent_omni_path.map(folo_api::json::path), None)
+        };
 
         let policy = RlPolicy {
             id: id.clone(),
@@ -160,7 +200,8 @@ impl RlPolicies {
         let rec = PolicyRecord {
             policy: policy.clone(),
             weights_path: folo_api::json::path(&dest),
-            parent_omni_path: req.parent_omni_path.map(folo_api::json::path),
+            parent_omni_path,
+            vae_path: req.vae_path.map(folo_api::json::path),
             resolution: req.resolution,
             classes: req.classes,
         };
@@ -168,6 +209,9 @@ impl RlPolicies {
         if let Err(e) = self.persist_locked(&guard) {
             guard.pop();
             let _ = std::fs::remove_file(&dest);
+            if let Some(omni_dest) = saved_omni_dest {
+                let _ = std::fs::remove_file(&omni_dest);
+            }
             return Err(e);
         }
         Ok(policy)

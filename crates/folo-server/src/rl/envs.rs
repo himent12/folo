@@ -15,7 +15,7 @@ use crate::index::write_atomic;
 use crate::store::ImageData;
 use crate::util::{fnv1a, rfc3339, unique_id, unix_now};
 
-use super::{encode_png, err_env_not_found, err_invalid_body, from_data_action_space};
+use super::{RlEnvFilter, encode_png, err_env_not_found, err_invalid_body, from_data_action_space};
 
 /// Default square resolution for built-in environments listed in `/api/rl/envs`.
 pub const DEFAULT_BUILTIN_RES: u32 = 64;
@@ -52,11 +52,12 @@ impl RlEnvs {
         Self { dir, saved: RwLock::new(saved) }
     }
 
-    /// Lists all persisted (newest first) and built-in RL environments.
-    pub fn list(&self) -> Vec<RlEnv> {
+    /// Lists persisted (newest first) and built-in RL environments matching `filter`.
+    pub fn list(&self, filter: &RlEnvFilter) -> Vec<RlEnv> {
         let mut out = self.saved.read().unwrap_or_else(|p| p.into_inner()).clone();
         out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
         out.extend(builtin_envs());
+        out.retain(|e| filter.matches(e));
         out
     }
 

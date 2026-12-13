@@ -2,7 +2,7 @@
 //! Omni models (`omni:*`), and trained RL policies (`omni-rl:*`), plus local `.folo` registration.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::RwLock;
 
 use folo_api::{RegisterRlBaseModel, RlBaseModel, RlBaseModelKind};
@@ -226,6 +226,11 @@ impl RlBaseModels {
             } else if task.as_str() == "world" {
                 let meta = inspect_world_meta(&src)
                     .map_err(|e| invalid_weights_err(format!("invalid world weights: {e}")))?;
+                if meta.model.latent_space {
+                    return Err(err_invalid_config(
+                        "latent world models require an Omni checkpoint + VAE; register a pixel world model or an Omni model + VAE",
+                    ));
+                }
                 let space = match &meta.action_space {
                     Some(sp) => from_data_action_space(sp),
                     None => fallback_action_space(&meta.model.action),
@@ -280,18 +285,20 @@ impl RlBaseModels {
                 )));
             };
 
-        if kind != RlBaseModelKind::Omni && kind != RlBaseModelKind::World && vae_path.is_some() {
+        if kind != RlBaseModelKind::Omni && vae_path.is_some() {
             return Err(err_invalid_config(
-                "vae_path is only valid when registering a latent-space `omni` or `world` base model",
+                "vae_path is only valid when registering a latent-space `omni` base model",
             ));
         }
 
         let mut guard = self.registered.write().unwrap_or_else(|p| p.into_inner());
-        // If the exact same path & kind is already registered, update its metadata cleanly.
-        if let Some(existing) = guard
-            .iter_mut()
-            .find(|r| r.model.kind == kind && r.model.path.as_deref() == Some(canonical_path.as_str()))
+        // If the exact same path & kind is already registered, stage the update before persisting.
+        if let Some(pos) = guard
+            .iter()
+            .position(|r| r.model.kind == kind && r.model.path.as_deref() == Some(canonical_path.as_str()))
         {
+            let mut staged = guard.clone();
+            let existing = &mut staged[pos];
             existing.model.name = display_name;
             existing.model.arch = arch;
             existing.model.classes = classes;
@@ -302,7 +309,8 @@ impl RlBaseModels {
             existing.model.ready_for_direct_rl = ready_for_direct_rl;
             existing.vae_path = vae_path;
             let updated = existing.model.clone();
-            self.persist_locked(&guard)?;
+            self.persist_locked(&staged)?;
+            *guard = staged;
             return Ok(updated);
         }
 
@@ -380,7 +388,7 @@ impl RlBaseModels {
                     ready_for_direct_rl: true,
                 },
                 path: PathBuf::from(&rec.weights_path),
-                vae_path: None,
+                vae_path: rec.vae_path.as_deref().map(PathBuf::from),
                 parent_omni_path: rec.parent_omni_path.as_deref().map(PathBuf::from),
                 sample_dataset_id: None,
                 sample_world_dataset_id: None,
@@ -506,14 +514,4 @@ pub(crate) fn collect_sample_jpegs(
         }
     }
     jpegs
-}
-
-/// Returns the `.folo` file timestamp or current time as RFC 3339 (helper for tests/utils).
-#[allow(dead_code)]
-pub(crate) fn file_created_or_now(path: &Path) -> String {
-    std::fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or_else(|| rfc3339(unix_now()), |d| rfc3339(d.as_secs_f64()))
 }

@@ -471,3 +471,265 @@ fn serde_json_roundtrip_and_invalid_specs() {
         assert!(ProceduralEnv::new(bad).is_err());
     }
 }
+
+#[test]
+fn dash_cannot_tunnel_through_thin_solid_or_deadly_walls() {
+    use std::f32::consts::FRAC_PI_2;
+
+    let make_dash_spec = |wall: ProceduralWall, hp: u32, turn_rad: f32| {
+        let mut spec = minimal_spec();
+        spec.player.start_pos = [0.25, 0.50];
+        spec.player.radius = 0.03;
+        spec.player.speed = 0.12;
+        spec.player.hp = hp;
+        spec.action_space = ActionSpace::Discrete { names: ["turn", "dash"].map(Into::into).to_vec() };
+        spec.action_bindings = vec![
+            ProceduralActionBinding::Turn { radians: turn_rad },
+            ProceduralActionBinding::Dash { speed_mult: 6.0 },
+        ];
+        spec.walls = vec![wall];
+        spec.entities = vec![ProceduralEntitySpec {
+            class_name: "marker".into(),
+            count: 1,
+            motion: ProceduralMotion::Static,
+            spawn_region: ProceduralSpawnRegion::Bottom,
+            ..Default::default()
+        }];
+        spec.rules = ProceduralRules { approach_class: None, contacts: Vec::new(), ..Default::default() };
+        spec
+    };
+
+    // 1. Single high-speed Dash (dx = 0.72) crossing a thin solid wall (w = 0.01) is blocked on the near side.
+    let solid_wall = ProceduralWall { x: 0.45, y: 0.0, w: 0.01, h: 1.0, solid: true, deadly: false };
+    let mut solid_env = ProceduralEnv::new(make_dash_spec(solid_wall.clone(), 1, FRAC_PI_2)).unwrap();
+    solid_env.reset(1);
+    solid_env.step(&Action::Discrete(0)); // Turn right (+x).
+    let out = solid_env.step(&Action::Discrete(1)); // Single Dash with dx = 0.72.
+    let px = out.info.entities[0].x / solid_env.resolution()[0] as f32;
+    assert!(
+        px <= 0.45 - 0.03 + 1e-3,
+        "high-speed dash must be blocked before thin solid wall (x<=0.42), got {px}"
+    );
+    assert_ne!(out.info.events & event::WALL_BOUNCE, 0, "expected WALL_BOUNCE on thin solid wall");
+
+    // 2. Diagonal Dash slides cleanly along thin solid wall without tunneling across it.
+    let mut diag_env = ProceduralEnv::new(make_dash_spec(solid_wall, 1, FRAC_PI_2 * 1.5)).unwrap();
+    diag_env.reset(2);
+    diag_env.step(&Action::Discrete(0)); // Turn down-right (+x, +y).
+    let diag_out = diag_env.step(&Action::Discrete(1));
+    let diag_x = diag_out.info.entities[0].x / diag_env.resolution()[0] as f32;
+    let diag_y = diag_out.info.entities[0].y / diag_env.resolution()[1] as f32;
+    assert!(diag_x <= 0.45 - 0.03 + 1e-3, "diagonal dash tunneled past solid wall: x={diag_x}");
+    assert!(diag_y > 0.55, "diagonal dash should slide along wall in +y, got y={diag_y}");
+
+    // 3. Single Dash crossing a thin deadly non-solid wall triggers immediate damage & termination.
+    let deadly_wall = ProceduralWall { x: 0.45, y: 0.0, w: 0.01, h: 1.0, solid: false, deadly: true };
+    let mut deadly_env = ProceduralEnv::new(make_dash_spec(deadly_wall.clone(), 1, FRAC_PI_2)).unwrap();
+    deadly_env.reset(3);
+    deadly_env.step(&Action::Discrete(0));
+    let lethal = deadly_env.step(&Action::Discrete(1));
+    let lethal_x = lethal.info.entities[0].x / deadly_env.resolution()[0] as f32;
+    assert_eq!(lethal.done, DoneFlag::Terminated, "single dash across thin deadly wall must terminate");
+    assert_ne!(lethal.info.events & event::MISS, 0);
+    assert_ne!(lethal.info.events & event::COLLISION, 0);
+    assert!(lethal.reward <= -1.0, "expected deadly wall penalty, got {}", lethal.reward);
+    assert!(
+        lethal_x < 0.46,
+        "player should stop on lethal contact rather than landing on far side: {lethal_x}"
+    );
+
+    // 4. Multi-HP player crossing a thin deadly non-solid wall in one Dash takes damage exactly once.
+    let mut hp2_env = ProceduralEnv::new(make_dash_spec(deadly_wall, 2, FRAC_PI_2)).unwrap();
+    hp2_env.reset(4);
+    hp2_env.step(&Action::Discrete(0));
+    let hit = hp2_env.step(&Action::Discrete(1));
+    assert_eq!(hit.done, DoneFlag::Running, "hp=2 player should survive one crossing of deadly wall");
+    assert!((hit.info.score - (-1.0)).abs() < 1e-5, "expected single -1.0 hit, got score {}", hit.info.score);
+    assert_ne!(hit.info.events & event::COLLISION, 0);
+}
+
+#[test]
+fn render_boxes_covers_small_resolution_minimum_radius_silhouettes() {
+    let shapes = [
+        ProceduralShape::Circle,
+        ProceduralShape::Rect,
+        ProceduralShape::Triangle,
+        ProceduralShape::Diamond,
+        ProceduralShape::Ring,
+        ProceduralShape::Ship,
+        ProceduralShape::Car,
+    ];
+
+    for (idx, &shape) in shapes.iter().enumerate() {
+        let mut spec = minimal_spec();
+        spec.resolution = [32, 32];
+        spec.theme = ProceduralTheme {
+            style: ProceduralBackdrop::Plain,
+            background: [0, 0, 0],
+            accent: [0, 0, 0],
+            wall_color: [0, 0, 0],
+        };
+        spec.action_space = ActionSpace::Discrete { names: ["stay", "fire"].map(Into::into).to_vec() };
+        spec.player = ProceduralPlayerSpec {
+            class_name: "player".into(),
+            shape: ProceduralShape::Circle,
+            color: [0, 255, 0],
+            radius: 0.02, // minimum valid player radius (0.64 px raw -> rendered at 2.0 px floor)
+            speed: 0.05,
+            start_pos: [0.15, 0.15],
+            hp: 1,
+        };
+        spec.entities = vec![ProceduralEntitySpec {
+            class_name: "tiny".into(),
+            role: ProceduralRole::Target,
+            shape,
+            color: [255, 0, 0],
+            radius: 0.015, // minimum valid entity radius (0.48 px raw -> rendered at 1.5 px floor)
+            count: 1,
+            respawn: false,
+            motion: ProceduralMotion::Static,
+            speed: 0.0,
+            spawn_region: ProceduralSpawnRegion::Right,
+        }];
+        spec.rules = ProceduralRules { approach_class: None, contacts: Vec::new(), ..Default::default() };
+
+        let mut env = ProceduralEnv::new(spec).unwrap();
+        env.reset(100 + idx as u64);
+        let out = env.step(&Action::Discrete(1)); // Fire a projectile too.
+        let boxes = env.render_boxes();
+        assert_eq!(boxes.len(), 3, "expected player + tiny entity + projectile boxes for {shape:?}");
+
+        let (wf, hf) = (32.0f32, 32.0f32);
+        // Player box at 32x32 uses rendered radius floor (2.0 px -> 4.0 px wide).
+        let pb = boxes[0];
+        assert!(pb.w * wf >= 3.5 && pb.h * hf >= 3.5, "player box too small at 32x32: {pb:?}");
+
+        // Entity box at 32x32 with minimum radius 0.015 must reflect rendered silhouette (>= 2.4 px, not < 1 px).
+        let eb = boxes[1];
+        let (ew, eh) = (eb.w * wf, eb.h * hf);
+        assert!(ew >= 2.4 && eh >= 2.4, "entity {shape:?} box underlabeled at 32x32: {ew:.2}x{eh:.2} px");
+
+        // Projectile box at 32x32 uses 1.2 px floor (>= 2.0 px).
+        let proj_b = boxes[2];
+        assert!(
+            proj_b.w * wf >= 2.0 && proj_b.h * hf >= 2.0,
+            "projectile box underlabeled at 32x32: {proj_b:?}"
+        );
+
+        // Verify every strongly rendered silhouette pixel of the entity (spawned in Right region,
+        // x >= 24 px, well clear of the player & projectile at x ~= 5 px) lies inside its FrameBox.
+        let x0 = (eb.cx - eb.w * 0.5) * wf;
+        let x1 = (eb.cx + eb.w * 0.5) * wf;
+        let y0 = (eb.cy - eb.h * 0.5) * hf;
+        let y1 = (eb.cy + eb.h * 0.5) * hf;
+        let mut core_pixels = 0usize;
+        for py in 0..32usize {
+            for px in 16..32usize {
+                let off = (py * 32 + px) * 3;
+                let (r, g, b) = (out.frame.data[off], out.frame.data[off + 1], out.frame.data[off + 2]);
+                if r.max(g).max(b) >= 145 {
+                    core_pixels += 1;
+                    let (cx, cy) = (px as f32 + 0.5, py as f32 + 0.5);
+                    assert!(
+                        cx >= x0 - 1e-3 && cx <= x1 + 1e-3 && cy >= y0 - 1e-3 && cy <= y1 + 1e-3,
+                        "{shape:?} silhouette pixel ({cx}, {cy}) outside FrameBox [{x0}, {y0}, {x1}, {y1}]"
+                    );
+                }
+            }
+        }
+        assert!(core_pixels > 0, "expected visible rendered silhouette pixels for {shape:?} at 32x32");
+    }
+}
+
+#[test]
+fn render_boxes_encloses_rotated_ship_and_triangle_vertices() {
+    use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_4};
+
+    for shape in [ProceduralShape::Ship, ProceduralShape::Triangle] {
+        let mut spec = minimal_spec();
+        spec.resolution = [128, 128];
+        spec.theme = ProceduralTheme {
+            style: ProceduralBackdrop::Plain,
+            background: [0, 0, 0],
+            accent: [0, 0, 0],
+            wall_color: [0, 0, 0],
+        };
+        spec.player = ProceduralPlayerSpec {
+            class_name: "craft".into(),
+            shape,
+            color: [255, 80, 40],
+            radius: 0.10,
+            speed: 0.05,
+            start_pos: [0.50, 0.50],
+            hp: 1,
+        };
+        spec.action_space = ActionSpace::Discrete { names: ["turn_45"].map(Into::into).to_vec() };
+        spec.action_bindings = vec![ProceduralActionBinding::Turn { radians: FRAC_PI_4 }];
+        spec.entities = vec![ProceduralEntitySpec {
+            class_name: "beacon".into(),
+            color: [0, 0, 255],
+            radius: 0.02,
+            count: 1,
+            motion: ProceduralMotion::Static,
+            spawn_region: ProceduralSpawnRegion::Top,
+            ..Default::default()
+        }];
+        spec.rules = ProceduralRules { approach_class: None, contacts: Vec::new(), ..Default::default() };
+
+        let mut env = ProceduralEnv::new(spec).unwrap();
+        env.reset(7);
+        let out = env.step(&Action::Discrete(0)); // Rotate 45 deg: facing = [FRAC_1_SQRT_2, -FRAC_1_SQRT_2].
+        let pb = env.render_boxes()[0];
+
+        let (wf, hf) = (128.0f32, 128.0f32);
+        let (cx, cy, r) = (64.0f32, 64.0f32, 12.8f32);
+        let (fx, fy) = (FRAC_1_SQRT_2, -FRAC_1_SQRT_2);
+        let (px, py) = (-fy, fx);
+        let verts: Vec<[f32; 2]> = match shape {
+            ProceduralShape::Ship => vec![
+                [cx + fx * r, cy + fy * r],
+                [cx - fx * r * 0.78 + px * r * 0.90, cy - fy * r * 0.78 + py * r * 0.90],
+                [cx - fx * r * 0.35, cy - fy * r * 0.35],
+                [cx - fx * r * 0.78 - px * r * 0.90, cy - fy * r * 0.78 - py * r * 0.90],
+            ],
+            ProceduralShape::Triangle => vec![
+                [cx + fx * r, cy + fy * r],
+                [cx - fx * r * 0.82 + px * r * 0.82, cy - fy * r * 0.82 + py * r * 0.82],
+                [cx - fx * r * 0.82 - px * r * 0.82, cy - fy * r * 0.82 - py * r * 0.82],
+            ],
+            _ => unreachable!(),
+        };
+
+        // Sanity check: rotated shape genuinely extends beyond naive cx ± r / cy ± r square.
+        assert!(
+            verts.iter().any(|v| (v[0] - cx).abs() > r + 1.0 || (v[1] - cy).abs() > r + 1.0),
+            "expected rotated {shape:?} vertices to protrude beyond naive ±r box"
+        );
+
+        let x0 = (pb.cx - pb.w * 0.5) * wf;
+        let x1 = (pb.cx + pb.w * 0.5) * wf;
+        let y0 = (pb.cy - pb.h * 0.5) * hf;
+        let y1 = (pb.cy + pb.h * 0.5) * hf;
+        for v in &verts {
+            assert!(
+                v[0] >= x0 - 1e-3 && v[0] <= x1 + 1e-3 && v[1] >= y0 - 1e-3 && v[1] <= y1 + 1e-3,
+                "rotated {shape:?} vertex {v:?} outside FrameBox [{x0}, {y0}, {x1}, {y1}]"
+            );
+        }
+
+        // Also confirm every strongly rendered orange-red craft pixel lies within the exported box.
+        for py_i in 0..128usize {
+            for px_i in 0..128usize {
+                let off = (py_i * 128 + px_i) * 3;
+                let (cr, cg, cb) = (out.frame.data[off], out.frame.data[off + 1], out.frame.data[off + 2]);
+                if cr >= 145 && cb < 100 && cg < 100 {
+                    let (vx, vy) = (px_i as f32 + 0.5, py_i as f32 + 0.5);
+                    assert!(
+                        vx >= x0 - 1e-3 && vx <= x1 + 1e-3 && vy >= y0 - 1e-3 && vy <= y1 + 1e-3,
+                        "rotated {shape:?} rendered pixel ({vx}, {vy}) outside FrameBox [{x0}, {y0}, {x1}, {y1}]"
+                    );
+                }
+            }
+        }
+    }
+}

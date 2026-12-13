@@ -31,8 +31,8 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use folo_api::{
     CreateRlEnvRequest, GenerateRlEnvsRequest, GenerateRlEnvsResponse, LabelAgent, RegisterRlBaseModel,
-    RlBaseModel, RlEnv, RlPolicy, RlRun, RlRunConfig, RlRunMetrics, RlRunStatus, RunStatus, StatusEvent,
-    WorldActionSpace,
+    RlBaseModel, RlEnv, RlEnvDifficulty, RlEnvSource, RlPolicy, RlRun, RlRunConfig, RlRunMetrics,
+    RlRunStatus, RunStatus, StatusEvent, WorldActionSpace,
 };
 use folo_data::Image;
 use folo_data::world::ActionSpace;
@@ -61,6 +61,39 @@ pub struct RlRunSseSubscription {
     pub resync: Option<RlRunSseResync>,
 }
 
+/// Query filters for listing RL environments (`GET /api/rl/envs`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RlEnvFilter {
+    /// Filter by environment source (`builtin`, `agent`, or `custom`).
+    pub source: Option<RlEnvSource>,
+    /// Filter by associated base model id (e.g. `omni:om_1`).
+    pub base_model_id: Option<String>,
+    /// Filter by target difficulty tier (`easy`, `medium`, `hard`, or `adversarial`).
+    pub difficulty: Option<RlEnvDifficulty>,
+}
+
+impl RlEnvFilter {
+    /// Returns `true` when `env` satisfies every populated filter field.
+    pub fn matches(&self, env: &RlEnv) -> bool {
+        if let Some(src) = self.source
+            && env.source != src
+        {
+            return false;
+        }
+        if let Some(ref base) = self.base_model_id
+            && env.base_model_id.as_deref() != Some(base.as_str())
+        {
+            return false;
+        }
+        if let Some(diff) = self.difficulty
+            && env.difficulty != diff
+        {
+            return false;
+        }
+        true
+    }
+}
+
 /// Backend contract for all `/api/rl/*` endpoints (implemented by [`RlService`] and `MockRl`).
 pub trait RlStore: Send + Sync {
     /// Lists coding agent CLIs available for generating RL environments (`GET /api/rl/agents`).
@@ -73,7 +106,7 @@ pub trait RlStore: Send + Sync {
     fn register_base_model(&self, req: RegisterRlBaseModel) -> Result<RlBaseModel>;
 
     /// Lists built-in, agent-generated, and custom RL environments (`GET /api/rl/envs`).
-    fn list_envs(&self) -> Result<Vec<RlEnv>>;
+    fn list_envs(&self, filter: &RlEnvFilter) -> Result<Vec<RlEnv>>;
 
     /// Returns one RL environment by id (`GET /api/rl/envs/{id}`).
     fn get_env(&self, id: &str) -> Result<RlEnv>;
@@ -186,8 +219,8 @@ impl RlStore for RlService {
         self.base_models.register(req)
     }
 
-    fn list_envs(&self) -> Result<Vec<RlEnv>> {
-        Ok(self.envs.list())
+    fn list_envs(&self, filter: &RlEnvFilter) -> Result<Vec<RlEnv>> {
+        Ok(self.envs.list(filter))
     }
 
     fn get_env(&self, id: &str) -> Result<RlEnv> {

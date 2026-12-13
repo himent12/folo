@@ -1,5 +1,6 @@
 //! Simulated RL training runs, live SSE event broadcasting, stop/delete, and policy creation.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
@@ -7,10 +8,10 @@ use std::time::Duration;
 
 use crate::api::time;
 use crate::api::*;
+use crate::rl::action_spaces_compatible;
 use crate::synth::hash;
 
 use super::super::{ensure, err};
-use super::seed::default_discrete_actions;
 use super::{MockRl, MockRlRunEntry};
 
 impl MockRl {
@@ -34,12 +35,46 @@ impl MockRl {
         cfg: &RlRunConfig,
         now: i64,
     ) -> ApiResult<RlRun> {
-        ensure!(!cfg.env_ids.is_empty(), err("invalid_body", "Select at least one RL environment"));
+        ensure!(!cfg.env_ids.is_empty(), err("invalid_config", "Select at least one RL environment"));
         let mut g = self.inner.lock().unwrap();
         let base = g.base_model(&cfg.base_model_id)?.clone();
+        let mut seen_envs = HashSet::with_capacity(cfg.env_ids.len());
+        let mut shared_space: Option<WorldActionSpace> = None;
         let mut env_names = Vec::with_capacity(cfg.env_ids.len());
         for eid in &cfg.env_ids {
-            env_names.push(g.env(eid)?.name.clone());
+            ensure!(
+                seen_envs.insert(eid.as_str()),
+                err("invalid_config", format!("duplicate environment id '{eid}'"))
+            );
+            let env = g.env(eid)?;
+            if let Some(ref first) = shared_space {
+                ensure!(
+                    first == &env.action_space,
+                    err(
+                        "invalid_config",
+                        format!(
+                            "all selected environments must share the same action space ('{eid}' differs from '{}')",
+                            cfg.env_ids[0]
+                        ),
+                    )
+                );
+            } else {
+                shared_space = Some(env.action_space.clone());
+            }
+            env_names.push(env.name.clone());
+        }
+        let env_space = shared_space.expect("env_ids validated non-empty");
+        if let Some(ref base_sp) = base.action_space {
+            ensure!(
+                action_spaces_compatible(base_sp, &env_space),
+                err(
+                    "invalid_config",
+                    format!(
+                        "base model '{}' action space does not match selected environment action space",
+                        base.id
+                    ),
+                )
+            );
         }
         g.seq += 1;
         let run_id = format!("rlrun_{:04x}", (hash(&base.id) ^ g.seq) & 0xFFFF);
@@ -120,7 +155,7 @@ impl MockRl {
         if !self.frozen {
             let store = Arc::clone(self);
             let sim_envs: Vec<(String, String)> = cfg.env_ids.iter().cloned().zip(env_names).collect();
-            let action_space = base.action_space.clone().unwrap_or_else(default_discrete_actions);
+            let action_space = env_space;
             let policy_name = format!("{name}-policy");
             std::thread::spawn(move || {
                 Self::simulate_run(

@@ -199,7 +199,8 @@ impl FoloApp {
                 })
                 .children(rows)
         };
-        let settings = self.nav_item(SETTINGS_NAV, section == Section::Settings, None, compact, short, window, cx);
+        let settings =
+            self.nav_item(SETTINGS_NAV, section == Section::Settings, None, compact, short, window, cx);
         let live_card = live.map(|r| self.live_card(&r, compact, window, cx));
         let brand = self
             .drag_strip("brand", cx)
@@ -264,12 +265,7 @@ impl FoloApp {
             )
     }
 
-    fn sidebar_toggle(
-        &self,
-        compact: bool,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn sidebar_toggle(&self, compact: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         let (label, icon_path) = if compact {
             ("Expand sidebar", "icons/sidebar-open.svg")
@@ -821,11 +817,7 @@ mod tests {
             h.click_n(x, 327., 1);
             h.check_eq(|app| app.route.clone(), Route::Rl);
             h.settle();
-<<<<<<< HEAD
             h.click_n(x, 500., 1);
-=======
-            h.click_n(x, if width < 1120. { 516. } else { 456. }, 1);
->>>>>>> 441c79817 (rl: add agent-generated RL environments for any base model)
             h.check_eq(|app| app.route.clone(), Route::Run(live));
             h.settle();
             h.click_n(x, 596., 1);

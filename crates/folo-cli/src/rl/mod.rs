@@ -10,10 +10,11 @@ use std::time::Duration;
 
 use folo_api::{
     GenerateRlEnvsRequest, GenerateRlEnvsResponse, LabelAgent, LabelAgentList, RegisterRlBaseModel,
-    RlBaseModel, RlBaseModelList, RlEnv, RlEnvList, RlEnvSource, RlPolicy, RlPolicyList, RlRun, RlRunConfig,
-    RlRunList, RlRunStatus, json,
+    RlBaseModel, RlBaseModelList, RlEnv, RlEnvList, RlPolicy, RlPolicyList, RlRun, RlRunConfig, RlRunList,
+    RlRunStatus, json,
 };
 use folo_client::{Client, encode};
+use folo_server::rl::RlEnvFilter;
 use folo_server::{RealStore, Store};
 use serde_json::json;
 
@@ -53,14 +54,12 @@ pub fn run(args: RlArgs, out: Out) -> Result<(), CliError> {
             print::registered(&model, out);
         }
         RlCommand::Envs(a) => {
-            let mut envs = open(&conn, None)?.list_envs()?;
-            if let Some(base) = a.base.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                envs.retain(|e| e.base_model_id.as_deref() == Some(base));
-            }
-            if let Some(src) = a.source {
-                let want: RlEnvSource = src.into();
-                envs.retain(|e| e.source == want);
-            }
+            let filter = RlEnvFilter {
+                source: a.source.map(Into::into),
+                base_model_id: a.base.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                difficulty: None,
+            };
+            let envs = open(&conn, None)?.list_envs(&filter)?;
             out.record(&RlEnvList { envs: envs.clone() });
             print::envs(&envs, out);
         }
@@ -148,10 +147,29 @@ impl RlBackend {
         }
     }
 
-    fn list_envs(&self) -> Result<Vec<RlEnv>, CliError> {
+    fn list_envs(&self, filter: &RlEnvFilter) -> Result<Vec<RlEnv>, CliError> {
         match self {
-            Self::Http { client } => Ok(client.get::<RlEnvList>("/rl/envs").map_err(client_error)?.envs),
-            Self::Local { store, .. } => store.rl().map_err(store_error)?.list_envs().map_err(store_error),
+            Self::Http { client } => {
+                let mut params = Vec::new();
+                if let Some(src) = filter.source {
+                    params.push(format!("source={}", encode(src.as_str())));
+                }
+                if let Some(ref base) = filter.base_model_id {
+                    params.push(format!("base_model_id={}", encode(base)));
+                }
+                if let Some(diff) = filter.difficulty {
+                    params.push(format!("difficulty={}", encode(diff.as_str())));
+                }
+                let path = if params.is_empty() {
+                    "/rl/envs".to_string()
+                } else {
+                    format!("/rl/envs?{}", params.join("&"))
+                };
+                Ok(client.get::<RlEnvList>(&path).map_err(client_error)?.envs)
+            }
+            Self::Local { store, .. } => {
+                store.rl().map_err(store_error)?.list_envs(filter).map_err(store_error)
+            }
         }
     }
 

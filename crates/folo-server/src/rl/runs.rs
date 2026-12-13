@@ -1,7 +1,7 @@
 //! Persisted RL training runs (`/api/rl/runs`): FIFO queue, background worker thread, stop handling,
 //! metric persistence, and live SSE broadcast with atomic lag resync.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
@@ -12,7 +12,9 @@ use folo_api::{
     RlBaseModelKind, RlEnvEvalEvent, RlEnvScore, RlEvent, RlPhaseEvent, RlRun, RlRunConfig, RlRunDone,
     RlRunIteration, RlRunMetrics, RlRunPhase, RlRunStatus, RlTransferSummary, RunFailed, StatusEvent,
 };
-use folo_world::WorldActionConfig;
+use folo_data::world::ActionSpace;
+use folo_omni::inspect_omni_actor_critic_meta;
+use folo_world::inspect_world_meta;
 use tokio::sync::broadcast;
 
 use crate::engine;
@@ -31,6 +33,10 @@ use super::{
 };
 
 const EVENT_BUFFER: usize = 1024;
+/// Maximum number of environments allowed in a single RL training run.
+pub const MAX_RL_RUN_ENVS: usize = 12;
+/// Maximum aggregate RGB replay frame bytes preflighted across all environments in one RL run (256 MiB).
+pub const MAX_RL_REPLAY_BYTES: u64 = 256 * 1024 * 1024;
 
 fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -386,11 +392,29 @@ impl RlRuns {
             folo_vision::train::amp_available(device).map_err(engine::engine_error)?;
         }
 
-        // Validate all selected environments exist and share a compatible action space.
+        // Validate all selected environments exist, share an identical full ActionSpace, and stay within
+        // the aggregate replay frame-byte budget before queueing or allocating.
         let mut env_names = Vec::with_capacity(config.env_ids.len());
         let mut shared_space = None;
+        let mut total_replay_bytes: u64 = 0;
         for env_id in &config.env_ids {
             let env = self.envs.get(env_id)?;
+            let env_bytes = env_replay_bytes(config.episodes_per_env, env.max_steps, env.resolution)
+                .and_then(|b| total_replay_bytes.checked_add(b));
+            match env_bytes {
+                Some(acc) if acc <= MAX_RL_REPLAY_BYTES => total_replay_bytes = acc,
+                _ => {
+                    return Err(err_invalid_config(format!(
+                        "estimated replay frame buffer exceeds the {} MiB limit ({} env(s), {} episodes/env)",
+                        MAX_RL_REPLAY_BYTES / (1024 * 1024),
+                        config.env_ids.len(),
+                        config.episodes_per_env
+                    ))
+                    .hint(
+                        "reduce episodes_per_env, select fewer environments, or use lower-resolution/shorter environments",
+                    ));
+                }
+            }
             let data_space = to_data_action_space(&env.action_space)?;
             if let Some(ref first) = shared_space {
                 if first != &data_space {
@@ -405,19 +429,47 @@ impl RlRuns {
             env_names.push(env.name);
         }
         let env_space = shared_space.expect("env_ids validated non-empty");
-        if matches!(base.model.kind, RlBaseModelKind::Omni | RlBaseModelKind::OmniRl)
-            && let Some(ref base_sp) = base.model.action_space
-        {
+        if let Some(ref base_sp) = base.model.action_space {
             let base_data_sp = to_data_action_space(base_sp)?;
-            let base_act = WorldActionConfig::from_action_space(&base_data_sp)
-                .map_err(|e| err_invalid_config(format!("base model action_space: {e}")))?;
-            let env_act = WorldActionConfig::from_action_space(&env_space)
-                .map_err(|e| err_invalid_config(format!("env action_space: {e}")))?;
-            if base_act != env_act {
+            if base_data_sp != env_space {
                 return Err(err_invalid_config(format!(
-                    "base model '{}' action space ({base_act:?}) does not match selected environment action space ({env_act:?})",
+                    "base model '{}' action space ({base_data_sp:?}) does not match selected environment action space ({env_space:?})",
                     base.model.id
                 )));
+            }
+        }
+        if base.model.kind == RlBaseModelKind::World
+            && let Ok(wmeta) = inspect_world_meta(&base.path)
+            && wmeta.model.latent_space
+        {
+            return Err(err_invalid_config(
+                "latent world models require an Omni checkpoint + VAE; register a pixel world model or an Omni model + VAE",
+            ));
+        }
+        if base.model.kind == RlBaseModelKind::OmniRl {
+            let pp = base.parent_omni_path.as_ref().ok_or_else(|| {
+                err_invalid_config(format!(
+                    "RL policy '{}' has no parent Omni world model checkpoint; cannot resume RL without its paired Omni backbone",
+                    base.model.id
+                ))
+            })?;
+            if !pp.is_file() {
+                return Err(err_invalid_config(format!(
+                    "parent Omni world model checkpoint '{}' for RL policy '{}' is missing on disk",
+                    pp.display(),
+                    base.model.id
+                )));
+            }
+            if config.ranked
+                && matches!(env_space, ActionSpace::Discrete { ref names } if names.len() >= 2)
+                && let Ok(ac_meta) = inspect_omni_actor_critic_meta(&base.path)
+                && !ac_meta.config.use_q_critic
+            {
+                return Err(err_invalid_config(format!(
+                    "RL policy '{}' was trained without a Q critic (use_q_critic=false) and cannot be resumed with ranked=true on a discrete action space",
+                    base.model.id
+                ))
+                .hint("set ranked=false when continuing from this policy, or start a new run with ranked=true"));
             }
         }
 
@@ -668,6 +720,15 @@ impl RlRuns {
     }
 }
 
+/// Computes the worst-case RGB replay frame byte footprint for one environment using checked arithmetic:
+/// `episodes_per_env * (max_steps + 1) * w * h * 3`.
+pub(crate) fn env_replay_bytes(episodes_per_env: u32, max_steps: u32, resolution: [u32; 2]) -> Option<u64> {
+    let frames = u64::from(max_steps).checked_add(1)?;
+    let pixels = u64::from(resolution[0]).checked_mul(u64::from(resolution[1]))?;
+    let frame_bytes = pixels.checked_mul(3)?;
+    u64::from(episodes_per_env).checked_mul(frames)?.checked_mul(frame_bytes)
+}
+
 /// Validates static numeric bounds of an [`RlRunConfig`].
 pub fn validate_rl_run_config(c: &RlRunConfig) -> Result<()> {
     if c.base_model_id.trim().is_empty() {
@@ -675,6 +736,18 @@ pub fn validate_rl_run_config(c: &RlRunConfig) -> Result<()> {
     }
     if c.env_ids.is_empty() {
         return Err(err_invalid_config("env_ids: must contain at least one environment id"));
+    }
+    if c.env_ids.len() > MAX_RL_RUN_ENVS {
+        return Err(err_invalid_config(format!(
+            "env_ids: at most {MAX_RL_RUN_ENVS} environments allowed per run, got {}",
+            c.env_ids.len()
+        )));
+    }
+    let mut seen_envs = HashSet::with_capacity(c.env_ids.len());
+    for env_id in &c.env_ids {
+        if !seen_envs.insert(env_id.as_str()) {
+            return Err(err_invalid_config(format!("duplicate env_id '{env_id}'")));
+        }
     }
     let checks = [
         ((1..=10_000).contains(&c.iterations), "iterations", "must be in 1..=10000"),
@@ -701,4 +774,50 @@ fn default_rl_run_name(base_name: &str, preset: &str) -> String {
     let room = crate::store::MAX_RUN_NAME_CHARS.saturating_sub(suffix.chars().count() + 1);
     let base: String = base_name.chars().take(room).collect();
     format!("{}-{suffix}", base.trim_end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_cfg(env_ids: Vec<String>) -> RlRunConfig {
+        RlRunConfig {
+            name: None,
+            base_model_id: "omni:om_1".into(),
+            env_ids,
+            preset: folo_api::RlPreset::Fast,
+            iterations: 2,
+            episodes_per_env: 2,
+            dyna_rounds: 1,
+            horizon: 2,
+            batch_size: 4,
+            adapt_epochs: 0,
+            device: "cpu".into(),
+            amp: false,
+            ranked: false,
+            seed: 42,
+            objectives: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn validate_config_rejects_duplicate_and_excess_env_ids() {
+        let dup = validate_rl_run_config(&base_cfg(vec!["builtin:arena".into(), "builtin:arena".into()]))
+            .unwrap_err();
+        assert_eq!(dup.body.code, "invalid_config");
+        assert!(dup.body.message.contains("duplicate env_id"), "{}", dup.body.message);
+
+        let too_many =
+            validate_rl_run_config(&base_cfg((0..=MAX_RL_RUN_ENVS).map(|i| format!("rlenv_{i}")).collect()))
+                .unwrap_err();
+        assert_eq!(too_many.body.code, "invalid_config");
+        assert!(too_many.body.message.contains("at most 12"), "{}", too_many.body.message);
+    }
+
+    #[test]
+    fn env_replay_bytes_uses_checked_arithmetic() {
+        assert_eq!(env_replay_bytes(2, 128, [64, 64]), Some(2 * 129 * 64 * 64 * 3));
+        assert!(env_replay_bytes(200, 128, [64, 64]).unwrap() > MAX_RL_REPLAY_BYTES);
+        assert_eq!(env_replay_bytes(u32::MAX, u32::MAX, [u32::MAX, u32::MAX]), None);
+    }
 }

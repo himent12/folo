@@ -19,7 +19,7 @@ import Stat from '$lib/ui/Stat';
 import StatusBadge from '$lib/ui/StatusBadge';
 import { toast } from '$lib/ui/toast';
 import Callout from '../run/Callout';
-import { BASE_KIND_LABEL, isRlTerminal, PHASE_LABEL, PHASE_ORDER, rlRunBadgeState } from './state';
+import { BASE_KIND_LABEL, isRlTerminal, mapRlEventStatus, mergeRlIterations, PHASE_LABEL, PHASE_ORDER, rlRunBadgeState } from './state';
 
 export default function LiveRunMonitor(props: {
   run: RlRun;
@@ -31,6 +31,7 @@ export default function LiveRunMonitor(props: {
   const phaseDetail = signal<string | null>(props.run.phase_detail ?? null);
   const transfer = signal<RlTransferSummary | null>(props.run.transfer ?? null);
   const iterations = signal<RlRunIteration[]>([]);
+  const runIteration = signal<number>(props.run.iteration);
   const scores = signal<RlEnvScore[]>(props.run.env_scores);
   const meanReturn = signal<number | null>(props.run.mean_return ?? null);
   const bestReturn = signal<number | null>(props.run.best_return ?? null);
@@ -51,6 +52,8 @@ export default function LiveRunMonitor(props: {
     phase.set(initial.phase);
     phaseDetail.set(initial.phase_detail ?? null);
     transfer.set(initial.transfer ?? null);
+    iterations.set([]);
+    runIteration.set(initial.iteration);
     scores.set(initial.env_scores);
     meanReturn.set(initial.mean_return ?? null);
     bestReturn.set(initial.best_return ?? null);
@@ -59,23 +62,93 @@ export default function LiveRunMonitor(props: {
     stopping.set(false);
 
     const ac = new AbortController();
+    let terminalClosed = false;
+    let terminalNotified = false;
+    const stopStream = () => {
+      terminalClosed = true;
+      closeStream?.();
+      closeStream = null;
+    };
+    const notifyTerminalRefresh = () => {
+      if (terminalNotified) return;
+      terminalNotified = true;
+      props.onRefresh();
+    };
+    const applyRunSnapshot = (r: RlRun) => {
+      const lockedTerminal = isRlTerminal(status.peek()) && !isRlTerminal(r.status);
+      if (!lockedTerminal) {
+        status.set(r.status);
+        phase.set(r.phase);
+        phaseDetail.set(r.phase_detail ?? null);
+      }
+      runIteration.set((prev) => Math.max(prev, r.iteration));
+      if (r.transfer) transfer.set(r.transfer);
+      if (r.env_scores.length) scores.set(r.env_scores);
+      if (r.mean_return !== undefined && r.mean_return !== null) meanReturn.set(r.mean_return);
+      if (r.best_return !== undefined && r.best_return !== null) bestReturn.set(r.best_return);
+      if (r.policy_id) policyId.set(r.policy_id);
+      if (r.error !== undefined && r.error !== null) errorMsg.set(r.error);
+      else if (!lockedTerminal && r.error === null) errorMsg.set(null);
+    };
+    const reconcile = (notifyOnTerminal: boolean) => {
+      void Promise.all([
+        hub.api.rlRun(id, ac.signal).catch(() => null),
+        hub.api.rlRunMetrics(id, ac.signal).catch(() => null),
+      ]).then(([runSnap, metricsSnap]) => {
+        if (seq !== loadSeq || ac.signal.aborted) return;
+        if (metricsSnap) {
+          iterations.set((prev) => mergeRlIterations(prev, metricsSnap.iterations));
+          if (metricsSnap.env_scores.length) scores.set(metricsSnap.env_scores);
+          const last = metricsSnap.iterations.at(-1);
+          if (last && meanReturn.peek() === null) meanReturn.set(last.mean_return);
+          if (metricsSnap.iterations.length) {
+            const maxRet = Math.max(...metricsSnap.iterations.map((x) => x.mean_return));
+            bestReturn.set((prev) => (prev === null ? maxRet : Math.max(prev, maxRet)));
+          }
+        }
+        if (runSnap) {
+          applyRunSnapshot(runSnap);
+          if (isRlTerminal(runSnap.status)) {
+            stopStream();
+            if (notifyOnTerminal) notifyTerminalRefresh();
+          }
+        }
+      });
+    };
+
     void hub.api.rlRunMetrics(id, ac.signal).then((m) => {
       if (seq !== loadSeq || ac.signal.aborted) return;
-      iterations.set(m.iterations);
+      iterations.set((prev) => mergeRlIterations(prev, m.iterations));
       if (m.env_scores.length) scores.set(m.env_scores);
     }).catch(() => {});
 
     if (!isRlTerminal(initial.status)) {
-      closeStream = hub.api.rlRunEvents(id, {
+      const unsub = hub.api.rlRunEvents(id, {
+        status: (ev) => {
+          if (seq !== loadSeq) return;
+          const next = mapRlEventStatus(ev.status);
+          if (isRlTerminal(status.peek()) && !isRlTerminal(next)) return;
+          status.set(next);
+          if (ev.error !== undefined && ev.error !== null) errorMsg.set(ev.error);
+          if (isRlTerminal(next)) {
+            phase.set(next);
+            stopStream();
+            reconcile(false);
+            notifyTerminalRefresh();
+          }
+        },
         phase: (ev) => {
           if (seq !== loadSeq) return;
+          if (status.peek() === 'queued' && ev.phase !== 'queued' && ev.phase !== 'done' && ev.phase !== 'failed' && ev.phase !== 'stopped') {
+            status.set('running');
+          }
           phase.set(ev.phase);
           if (ev.detail !== undefined) phaseDetail.set(ev.detail ?? null);
           if (ev.transfer) transfer.set(ev.transfer);
         },
         iteration: (it) => {
           if (seq !== loadSeq) return;
-          iterations.set((prev) => (prev.some((x) => x.iteration === it.iteration) ? prev : [...prev, it]));
+          iterations.set((prev) => mergeRlIterations(prev, [it]));
           meanReturn.set(it.mean_return);
           bestReturn.set((prev) => (prev === null ? it.mean_return : Math.max(prev, it.mean_return)));
         },
@@ -90,28 +163,31 @@ export default function LiveRunMonitor(props: {
           if (ev.mean_return !== null) meanReturn.set(ev.mean_return);
           if (ev.best_return !== null) bestReturn.set(ev.best_return);
           if (ev.policy_id) policyId.set(ev.policy_id);
-          closeStream?.();
-          closeStream = null;
-          props.onRefresh();
+          stopStream();
+          notifyTerminalRefresh();
         },
         failed: (ev) => {
           if (seq !== loadSeq) return;
           status.set('failed');
           phase.set('failed');
           errorMsg.set(ev.error);
-          closeStream?.();
-          closeStream = null;
-          props.onRefresh();
+          stopStream();
+          notifyTerminalRefresh();
         },
         stopped: () => {
           if (seq !== loadSeq) return;
           status.set('stopped');
           phase.set('stopped');
-          closeStream?.();
-          closeStream = null;
-          props.onRefresh();
+          stopStream();
+          notifyTerminalRefresh();
+        },
+        reconnect: () => {
+          if (seq !== loadSeq) return;
+          reconcile(true);
         },
       });
+      if (terminalClosed) unsub();
+      else closeStream = unsub;
     }
 
     return () => {
@@ -124,7 +200,9 @@ export default function LiveRunMonitor(props: {
   onCleanup(() => { closeStream?.(); closeStream = null; });
 
   const totalIters = computed(() => Math.max(1, props.run.total_iterations || props.run.config.iterations || 1));
-  const doneIters = computed(() => Math.max(props.run.iteration, iterations.get().length));
+  const doneIters = computed(() =>
+    Math.max(props.run.iteration, runIteration.get(), iterations.get().length, iterations.get().at(-1)?.iteration ?? 0),
+  );
   const progress = computed(() => (status.get() === 'done' ? 1 : Math.min(1, doneIters.get() / totalIters.get())));
   const active = computed(() => !isRlTerminal(status.get()));
   const latest = computed(() => iterations.get().at(-1) ?? null);

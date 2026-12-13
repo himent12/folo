@@ -371,6 +371,7 @@ describe('CommandPalette entities, capabilities, async isolation & lifecycle', (
     const pop = hostEl('div'); pop.className = 'info-pop open'; key('Escape'); expect(go).not.toHaveBeenCalled(); pop.remove();
     key('g'); key('R', { shiftKey: true }); expect([gChord.get(), go.mock.calls[0]]).toEqual([false, ['/runs']]);
     key('g'); key('l'); expect(go).toHaveBeenLastCalledWith('/datasets/label');
+    key('g'); key('e'); expect(go).toHaveBeenLastCalledWith('/rl');
     key('g'); vi.advanceTimersByTime(G_CHORD_MS); expect(gChord.get()).toBe(false);
     key('g'); key('Escape'); expect(gChord.get()).toBe(false);
     const dlg = hostEl('dialog'); dlg.setAttribute('open', ''); palette.mockClear();

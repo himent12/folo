@@ -88,7 +88,7 @@ export default function RunPanel(props: {
         preset: preset.peek(),
         iterations: parseIntPos(iterations.peek(), 20, 1, 500),
         episodes_per_env: parseIntPos(episodesPerEnv.peek(), 4, 1, 64),
-        dyna_rounds: parseIntPos(dynaRounds.peek(), 2, 0, 32),
+        dyna_rounds: parseIntPos(dynaRounds.peek(), 2, 1, 100),
         horizon: parseIntPos(horizon.peek(), 6, 1, 64),
         adapt_epochs: needsAdapt.peek() ? parseIntPos(adaptEpochs.peek(), 2, 0, 50) : 0,
         device: device.peek(),
@@ -145,7 +145,7 @@ export default function RunPanel(props: {
               <Input id="rl-eps" type="number" min={1} max={64} bind:value={episodesPerEnv} />
             </Field>
             <Field label="Dyna rounds" for="rl-dyna">
-              <Input id="rl-dyna" type="number" min={0} max={32} bind:value={dynaRounds} />
+              <Input id="rl-dyna" type="number" min={1} max={100} bind:value={dynaRounds} />
             </Field>
             <Field label="Horizon" for="rl-horizon">
               <Input id="rl-horizon" type="number" min={1} max={64} bind:value={horizon} />

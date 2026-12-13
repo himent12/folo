@@ -1,6 +1,7 @@
 // Shared RL Studio labels, preset defaults, status adapters, and base-model-aware quick prompts.
 import type {
-  RlBaseModel, RlBaseModelKind, RlEnvDifficulty, RlPreset, RlRun, RlRunPhase, RlRunStatus, WorldActionSpace,
+  RlBaseModel, RlBaseModelKind, RlEnvDifficulty, RlPreset, RlRun, RlRunIteration, RlRunPhase, RlRunStatus, RunStatus,
+  WorldActionSpace,
 } from '$lib/api/types';
 import type { OwnStatus } from '$lib/ui/StatusBadge';
 
@@ -63,14 +64,40 @@ export const PRESET_DEFAULTS: Record<RlPreset, { iterations: number; episodesPer
   sota: { iterations: 40, episodesPerEnv: 6, dynaRounds: 4, horizon: 10, adaptEpochs: 3 },
 };
 
-export const isRlTerminal = (status: RlRunStatus): boolean => status === 'done' || status === 'failed' || status === 'stopped';
+export const isRlTerminal = (status: RlRunStatus): status is 'done' | 'failed' | 'stopped' =>
+  status === 'done' || status === 'failed' || status === 'stopped';
+
+/** Maps an SSE `StatusEvent.status` (`RunStatus | RlRunStatus`) onto `RlRunStatus`. */
+export function mapRlEventStatus(status: RunStatus | RlRunStatus): RlRunStatus {
+  if (status === 'completed' || status === 'done') return 'done';
+  if (status === 'failed') return 'failed';
+  if (status === 'stopped') return 'stopped';
+  if (status === 'queued') return 'queued';
+  return 'running';
+}
+
+/** Reconciles RL iteration histories, deduplicating by `iteration` and sorting ascending. */
+export function mergeRlIterations(
+  existing: readonly RlRunIteration[],
+  incoming: readonly RlRunIteration[],
+): RlRunIteration[] {
+  if (!incoming.length) return [...existing];
+  const byIter = new Map<number, RlRunIteration>();
+  for (const it of existing) byIter.set(it.iteration, it);
+  for (const it of incoming) byIter.set(it.iteration, it);
+  return [...byIter.values()].sort((a, b) => a.iteration - b.iteration);
+}
 
 export function rlRunBadgeState(run: Pick<RlRun, 'status' | 'phase'>): OwnStatus {
   if (run.status === 'done') return { status: 'completed', label: 'Done' };
   if (run.status === 'failed') return { status: 'failed', label: 'Failed' };
   if (run.status === 'stopped') return { status: 'stopped', label: 'Stopped' };
   if (run.status === 'queued') return { status: 'queued', label: 'Queued' };
-  return { status: 'running', label: PHASE_LABEL[run.phase] };
+  const label =
+    run.phase === 'queued' || run.phase === 'done' || run.phase === 'failed' || run.phase === 'stopped'
+      ? 'Running'
+      : PHASE_LABEL[run.phase];
+  return { status: 'running', label };
 }
 
 export function formatActionSpace(space: WorldActionSpace | null | undefined): string {

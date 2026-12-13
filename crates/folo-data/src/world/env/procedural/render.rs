@@ -7,6 +7,10 @@ use crate::synthetic::raster::{Canvas, Paint, Prim};
 use crate::world::env::{draw_hud_bar, entity_paint, fill_canvas_rect, flat_paint, rect_prim, rgb_f32};
 
 const PROJECTILE_RGB: [u8; 3] = [245, 240, 95];
+pub(crate) const ENTITY_MIN_RENDER_RADIUS: f32 = 1.5;
+pub(crate) const PROJECTILE_MIN_RENDER_RADIUS: f32 = 1.2;
+pub(crate) const PLAYER_MIN_RENDER_RADIUS: f32 = 2.0;
+const RECT_HALF_SCALE: f32 = 0.92;
 
 #[inline]
 fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
@@ -188,7 +192,7 @@ pub(crate) fn render_frame(spec: &ProceduralEnvSpec, state: &SimState, bg_cache:
         let ent_spec = &spec.entities[e.spec_idx];
         let cx = e.x * wf;
         let cy = e.y * hf;
-        let r = (ent_spec.radius * scale).max(1.5);
+        let r = (ent_spec.radius * scale).max(ENTITY_MIN_RENDER_RADIUS);
         draw_shape(&mut canvas, ent_spec.shape, cx, cy, r, e.facing, ent_spec.color, false);
     }
 
@@ -196,7 +200,7 @@ pub(crate) fn render_frame(spec: &ProceduralEnvSpec, state: &SimState, bg_cache:
     for p in &state.projectiles {
         let cx = p.x * wf;
         let cy = p.y * hf;
-        let r = (p.r * scale).max(1.2);
+        let r = (p.r * scale).max(PROJECTILE_MIN_RENDER_RADIUS);
         canvas.draw(&[Prim::Disc { c: [cx, cy], r }], &flat_paint(rgb_f32(PROJECTILE_RGB)));
         canvas.draw(&[Prim::Disc { c: [cx, cy], r: (r * 0.55).max(0.6) }], &flat_paint([1.0, 1.0, 0.95]));
     }
@@ -204,7 +208,7 @@ pub(crate) fn render_frame(spec: &ProceduralEnvSpec, state: &SimState, bg_cache:
     // 3. Player.
     let px = state.player_x * wf;
     let py = state.player_y * hf;
-    let pr = (spec.player.radius * scale).max(2.0);
+    let pr = (spec.player.radius * scale).max(PLAYER_MIN_RENDER_RADIUS);
     draw_shape(&mut canvas, spec.player.shape, px, py, pr, state.player_facing, spec.player.color, true);
 
     // 4. Subtle player HP bar when max HP > 1.
@@ -228,6 +232,156 @@ pub(crate) fn render_frame(spec: &ProceduralEnvSpec, state: &SimState, bg_cache:
     canvas.to_image_clean()
 }
 
+#[inline]
+fn triangle_verts(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> [[f32; 2]; 3] {
+    let (fx, fy) = (facing[0], facing[1]);
+    let (px, py) = (-fy, fx);
+    let tip = [cx + fx * r, cy + fy * r];
+    let left = [cx - fx * r * 0.82 + px * r * 0.82, cy - fy * r * 0.82 + py * r * 0.82];
+    let right = [cx - fx * r * 0.82 - px * r * 0.82, cy - fy * r * 0.82 - py * r * 0.82];
+    [tip, left, right]
+}
+
+#[inline]
+fn diamond_verts(cx: f32, cy: f32, r: f32) -> [[f32; 2]; 4] {
+    [[cx, cy - r], [cx + r, cy], [cx, cy + r], [cx - r, cy]]
+}
+
+#[inline]
+fn ring_params(r: f32) -> (f32, f32) {
+    (r * 0.72, (r * 0.28).max(0.9))
+}
+
+#[inline]
+fn ship_verts(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> [[f32; 2]; 4] {
+    let (fx, fy) = (facing[0], facing[1]);
+    let (px, py) = (-fy, fx);
+    let nose = [cx + fx * r, cy + fy * r];
+    let wing_l = [cx - fx * r * 0.78 + px * r * 0.90, cy - fy * r * 0.78 + py * r * 0.90];
+    let notch = [cx - fx * r * 0.35, cy - fy * r * 0.35];
+    let wing_r = [cx - fx * r * 0.78 - px * r * 0.90, cy - fy * r * 0.78 - py * r * 0.90];
+    [nose, wing_l, notch, wing_r]
+}
+
+#[inline]
+fn ship_cockpit(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> ([f32; 2], f32) {
+    ([cx + facing[0] * r * 0.12, cy + facing[1] * r * 0.12], (r * 0.22).max(0.8))
+}
+
+#[inline]
+fn car_body_verts(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> [[f32; 2]; 4] {
+    let (fx, fy) = (facing[0], facing[1]);
+    let (px, py) = (-fy, fx);
+    let hl = r * 0.95;
+    let hw = r * 0.62;
+    let fl = [cx + fx * hl + px * hw, cy + fy * hl + py * hw];
+    let fr = [cx + fx * hl - px * hw, cy + fy * hl - py * hw];
+    let br = [cx - fx * hl - px * hw, cy - fy * hl - py * hw];
+    let bl = [cx - fx * hl + px * hw, cy - fy * hl + py * hw];
+    [fl, fr, br, bl]
+}
+
+#[inline]
+fn car_headlights(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> ([f32; 2], [f32; 2], f32) {
+    let (fx, fy) = (facing[0], facing[1]);
+    let (px, py) = (-fy, fx);
+    let hl = r * 0.95;
+    let hw = r * 0.62;
+    let hr = (r * 0.16).max(0.7);
+    let h_off = hl * 0.88;
+    let hw_off = hw * 0.55;
+    (
+        [cx + fx * h_off + px * hw_off, cy + fy * h_off + py * hw_off],
+        [cx + fx * h_off - px * hw_off, cy + fy * h_off - py * hw_off],
+        hr,
+    )
+}
+
+#[inline]
+fn has_player_pip(shape: ProceduralShape) -> bool {
+    matches!(
+        shape,
+        ProceduralShape::Circle | ProceduralShape::Rect | ProceduralShape::Diamond | ProceduralShape::Ring
+    )
+}
+
+#[inline]
+fn player_pip(cx: f32, cy: f32, r: f32, facing: [f32; 2]) -> ([f32; 2], f32) {
+    ([cx + facing[0] * r * 0.48, cy + facing[1] * r * 0.48], (r * 0.22).max(0.8))
+}
+
+#[inline]
+fn disc_bounds(c: [f32; 2], r: f32) -> [f32; 4] {
+    [c[0] - r, c[1] - r, c[0] + r, c[1] + r]
+}
+
+#[inline]
+fn poly_bounds(pts: &[[f32; 2]]) -> [f32; 4] {
+    let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for p in pts {
+        b[0] = b[0].min(p[0]);
+        b[1] = b[1].min(p[1]);
+        b[2] = b[2].max(p[0]);
+        b[3] = b[3].max(p[1]);
+    }
+    b
+}
+
+#[inline]
+fn union_bounds(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+/// Computes exact clamped axis-aligned pixel bounds `[x0, y0, x1, y1]` for a rendered shape
+/// using the exact primitive vertices, discs, orientation, and minimum pixel radius of [`draw_shape`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shape_pixel_bounds(
+    shape: ProceduralShape,
+    x: f32,
+    y: f32,
+    radius: f32,
+    min_radius_px: f32,
+    facing: [f32; 2],
+    is_player: bool,
+    res: [u32; 2],
+) -> [f32; 4] {
+    let (wf, hf) = (res[0] as f32, res[1] as f32);
+    let cx = x * wf;
+    let cy = y * hf;
+    let r = (radius * wf.min(hf)).max(min_radius_px);
+
+    let mut b = match shape {
+        ProceduralShape::Circle => disc_bounds([cx, cy], r),
+        ProceduralShape::Rect => {
+            let h = r * RECT_HALF_SCALE;
+            [cx - h, cy - h, cx + h, cy + h]
+        }
+        ProceduralShape::Triangle => poly_bounds(&triangle_verts(cx, cy, r, facing)),
+        ProceduralShape::Diamond => poly_bounds(&diamond_verts(cx, cy, r)),
+        ProceduralShape::Ring => {
+            let (mid, half) = ring_params(r);
+            disc_bounds([cx, cy], mid + half)
+        }
+        ProceduralShape::Ship => {
+            let body = poly_bounds(&ship_verts(cx, cy, r, facing));
+            let (cc, cr) = ship_cockpit(cx, cy, r, facing);
+            union_bounds(body, disc_bounds(cc, cr))
+        }
+        ProceduralShape::Car => {
+            let body = poly_bounds(&car_body_verts(cx, cy, r, facing));
+            let (hl_c, hr_c, hr) = car_headlights(cx, cy, r, facing);
+            union_bounds(union_bounds(body, disc_bounds(hl_c, hr)), disc_bounds(hr_c, hr))
+        }
+    };
+
+    if is_player && has_player_pip(shape) {
+        let (pc, pr) = player_pip(cx, cy, r, facing);
+        b = union_bounds(b, disc_bounds(pc, pr));
+    }
+
+    [b[0].clamp(0.0, wf), b[1].clamp(0.0, hf), b[2].clamp(0.0, wf), b[3].clamp(0.0, hf)]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_shape(
     canvas: &mut Canvas,
@@ -248,45 +402,29 @@ fn draw_shape(
             canvas.draw(&[Prim::Disc { c: [cx, cy], r }], &paint);
         }
         ProceduralShape::Rect => {
-            let h = r * 0.92;
+            let h = r * RECT_HALF_SCALE;
             canvas.draw(&[rect_prim(cx - h, cy - h, cx + h, cy + h)], &paint);
         }
         ProceduralShape::Triangle => {
-            let tip = [cx + fx * r, cy + fy * r];
-            let left = [cx - fx * r * 0.82 + px * r * 0.82, cy - fy * r * 0.82 + py * r * 0.82];
-            let right = [cx - fx * r * 0.82 - px * r * 0.82, cy - fy * r * 0.82 - py * r * 0.82];
-            canvas.draw(&[Prim::Poly(vec![tip, left, right])], &paint);
+            canvas.draw(&[Prim::Poly(triangle_verts(cx, cy, r, facing).to_vec())], &paint);
         }
         ProceduralShape::Diamond => {
-            let pts = vec![[cx, cy - r], [cx + r, cy], [cx, cy + r], [cx - r, cy]];
-            canvas.draw(&[Prim::Poly(pts)], &paint);
+            canvas.draw(&[Prim::Poly(diamond_verts(cx, cy, r).to_vec())], &paint);
         }
         ProceduralShape::Ring => {
-            let mid = r * 0.72;
-            let half = (r * 0.28).max(0.9);
+            let (mid, half) = ring_params(r);
             canvas.draw(&[Prim::Annulus { c: [cx, cy], mid, half }], &paint);
         }
         ProceduralShape::Ship => {
-            let nose = [cx + fx * r, cy + fy * r];
-            let wing_l = [cx - fx * r * 0.78 + px * r * 0.90, cy - fy * r * 0.78 + py * r * 0.90];
-            let notch = [cx - fx * r * 0.35, cy - fy * r * 0.35];
-            let wing_r = [cx - fx * r * 0.78 - px * r * 0.90, cy - fy * r * 0.78 - py * r * 0.90];
-            canvas.draw(&[Prim::Poly(vec![nose, wing_l, notch, wing_r])], &paint);
+            canvas.draw(&[Prim::Poly(ship_verts(cx, cy, r, facing).to_vec())], &paint);
             // Bright cockpit accent.
-            canvas.draw(
-                &[Prim::Disc { c: [cx + fx * r * 0.12, cy + fy * r * 0.12], r: (r * 0.22).max(0.8) }],
-                &flat_paint([0.92, 0.98, 1.0]),
-            );
+            let (cc, cr) = ship_cockpit(cx, cy, r, facing);
+            canvas.draw(&[Prim::Disc { c: cc, r: cr }], &flat_paint([0.92, 0.98, 1.0]));
         }
         ProceduralShape::Car => {
-            let hl = r * 0.95;
-            let hw = r * 0.62;
-            let fl = [cx + fx * hl + px * hw, cy + fy * hl + py * hw];
-            let fr = [cx + fx * hl - px * hw, cy + fy * hl - py * hw];
-            let br = [cx - fx * hl - px * hw, cy - fy * hl - py * hw];
-            let bl = [cx - fx * hl + px * hw, cy - fy * hl + py * hw];
-            canvas.draw(&[Prim::Poly(vec![fl, fr, br, bl])], &paint);
+            canvas.draw(&[Prim::Poly(car_body_verts(cx, cy, r, facing).to_vec())], &paint);
             // Windshield near the front.
+            let hw = r * 0.62;
             let wf0 = r * 0.15;
             let wf1 = r * 0.52;
             let ww = hw * 0.76;
@@ -296,32 +434,17 @@ fn draw_shape(
             let wbl = [cx + fx * wf0 + px * ww, cy + fy * wf0 + py * ww];
             canvas.draw(&[Prim::Poly(vec![wfl, wfr, wbr, wbl])], &flat_paint([0.14, 0.22, 0.30]));
             // Headlights.
-            let hr = (r * 0.16).max(0.7);
-            let h_off = hl * 0.88;
-            let hw_off = hw * 0.55;
+            let (hl_c, hr_c, hr) = car_headlights(cx, cy, r, facing);
             canvas.draw(
-                &[
-                    Prim::Disc { c: [cx + fx * h_off + px * hw_off, cy + fy * h_off + py * hw_off], r: hr },
-                    Prim::Disc { c: [cx + fx * h_off - px * hw_off, cy + fy * h_off - py * hw_off], r: hr },
-                ],
+                &[Prim::Disc { c: hl_c, r: hr }, Prim::Disc { c: hr_c, r: hr }],
                 &flat_paint([1.0, 0.98, 0.72]),
             );
         }
     }
 
     // Subtle heading indicator pip on symmetric player silhouettes so orientation is visually legible.
-    if is_player
-        && matches!(
-            shape,
-            ProceduralShape::Circle
-                | ProceduralShape::Rect
-                | ProceduralShape::Diamond
-                | ProceduralShape::Ring
-        )
-    {
-        canvas.draw(
-            &[Prim::Disc { c: [cx + fx * r * 0.48, cy + fy * r * 0.48], r: (r * 0.22).max(0.8) }],
-            &flat_paint([0.96, 0.99, 1.0]),
-        );
+    if is_player && has_player_pip(shape) {
+        let (pc, pr) = player_pip(cx, cy, r, facing);
+        canvas.draw(&[Prim::Disc { c: pc, r: pr }], &flat_paint([0.96, 0.99, 1.0]));
     }
 }
