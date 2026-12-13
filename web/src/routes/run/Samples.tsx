@@ -116,7 +116,9 @@ export function SampleInspector<T extends Sample>(props: SampleInspectorProps<T>
 }
 
 export default function Samples(props: SamplesProps) {
-  const pick = signal('latest'), show = signal<'both' | 'pred' | 'truth'>('both'), conf = signal(0.25);
+  // Run samples only retain predictions at 0.25 and above (GET /runs/{id}/samples).
+  const minConfidence = 0.25;
+  const pick = signal('latest'), show = signal<'both' | 'pred' | 'truth'>('both'), conf = signal(minConfidence);
   const filter = signal<SampleFilter>('all'), order = signal<SampleSort>('order');
   const selected = signal<string | null>(null), cols = signal(4), showAll = signal(false), gridEl = signal<HTMLElement>();
   const FIRST = computed(() => cols.get() * Math.max(1, Math.round(8 / cols.get())));
@@ -165,7 +167,7 @@ export default function Samples(props: SamplesProps) {
   const truth = (s: ReviewedSample) => show.get() === 'pred' ? [] : s.truth;
   const describe = (s: ReviewedSample) =>
     `${s.tp} matched · ${s.fp} false positives · ${s.fn} missed · confidence ≥ ${conf.get().toFixed(2)}${s.meanIou === null ? '' : ' · mean IoU ' + s.meanIou.toFixed(2)}`;
-  const confSlider = () => <div class="conf"><Slider label="Min confidence" bind:value={conf} min={0.05} max={0.95} step={0.05} inline /></div>;
+  const confSlider = () => <div class="conf"><Slider label="Min confidence" bind:value={conf} min={minConfidence} max={0.95} step={0.05} inline /></div>;
 
   return (
     <>

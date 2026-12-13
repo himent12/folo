@@ -188,6 +188,11 @@ Use **So far** on Overview to follow the epochs with measurements, or **All** to
 still be billing. For two to four runs, **Compare** puts the baseline first. The CSV and Markdown actions
 in `src/screens/runs/compare_report.rs` export the scores and training settings in that order.
 
+To check the report against an isolated server with two completed runs and validation histories, set
+`FOLO_RUN_COMPARE_TEST_SERVER` to its URL and run `cargo test live_run_comparison_report -- --ignored`.
+The test changes the baseline, checks the scores against the server and verifies the copied Markdown.
+Set `FOLO_DESKTOP_QA_DIR` to an existing folder to save both reports and a screenshot.
+
 In **Settings**, use **Jump to** to reach Connection, Appearance or Shortcuts by keyboard or mouse. Cloud and
 Throughput appear when the server supports them. In **New run**, Model scale and Batch size have separate
 controls. The summary stays visible as you scroll. To check provider setup, use `--scenario cloud-connect+remote`

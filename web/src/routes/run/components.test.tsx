@@ -193,6 +193,7 @@ describe('RunCharts, KPI strip, Samples & SampleInspector', () => {
     choose('Show boxes', 'Truth');
     expect(labels()).toEqual(['Open sample extra']);
     const slider = target.querySelector<HTMLInputElement>('input[type="range"]')!;
+    expect(slider.min).toBe('0.25');
     slider.value = '0.75'; slider.dispatchEvent(new Event('input', { bubbles: true })); flushSync();
     expect(cells()).toHaveLength(0);
     findControl(target, 'Show all', 'button').click(); flushSync();

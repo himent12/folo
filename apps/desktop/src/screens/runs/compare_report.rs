@@ -197,6 +197,56 @@ mod tests {
     use super::*;
     use crate::app::test_helpers::AppHarness;
 
+    /// Compare a mounted, reordered report against the metrics on a disposable server.
+    #[test]
+    #[ignore = "requires an isolated server with two completed runs and their validation histories"]
+    fn live_run_comparison_report() {
+        use std::sync::Arc;
+
+        use crate::api::{Backend, http::HttpBackend};
+        use crate::theme::Mode;
+
+        let url = std::env::var("FOLO_RUN_COMPARE_TEST_SERVER").expect("set FOLO_RUN_COMPARE_TEST_SERVER");
+        let api = Arc::new(HttpBackend::new(&url));
+        let runs: Vec<_> = api.runs().unwrap().into_iter().filter(|r| r.best.is_some()).take(2).collect();
+        assert_eq!(runs.len(), 2, "need two completed runs with best metrics");
+        let mut h = AppHarness::open_live(api.clone(), 1440., 940., Mode::Dark);
+        h.drive_settle(|app, w, cx| {
+            app.run_compare.ids = runs.iter().map(|run| run.id.clone()).collect();
+            app.open_run_compare(None, w, cx);
+        });
+        h.assert_keys(&["run-cmp-save-csv", "run-cmp-copy-md"]);
+        h.act_settle(|app, cx| app.run_compare_make_baseline(&runs[1].id, cx));
+        h.capture_live("runs-reordered");
+        let selected = [runs[1].clone(), runs[0].clone()];
+        let report = h.read(|app| {
+            assert_eq!(app.run_compare.ids, [selected[0].id.clone(), selected[1].id.clone()]);
+            app.run_report(&selected)
+        });
+        assert_eq!(report.columns, column_names(&selected));
+        for (i, run) in selected.iter().enumerate() {
+            let history = api.metrics(&run.id).unwrap();
+            let best = run.best.as_ref().unwrap();
+            let val = &history.epochs.iter().find(|e| e.epoch == best.epoch).unwrap().val;
+            for (row, value) in [
+                ("Best mAP50-95", best.map50_95),
+                ("Precision (best-F1)", val.precision),
+                ("Recall (best-F1)", val.recall),
+            ] {
+                let values = &report.results.iter().find(|(label, _)| *label == row).unwrap().1;
+                assert_eq!(values[i], value.to_string());
+            }
+        }
+        h.activate_settle("run-cmp-copy-md");
+        let copied = h.act(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()).unwrap());
+        assert_eq!(copied, report.markdown());
+        if let Some(dir) = std::env::var_os("FOLO_DESKTOP_QA_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::write(dir.join("comparison.md"), copied).unwrap();
+            std::fs::write(dir.join("comparison.csv"), report.csv()).unwrap();
+        }
+    }
+
     #[test]
     fn comparison_snapshot_keeps_baseline_missing_scores_and_untrusted_names() {
         let mut h = AppHarness::open();

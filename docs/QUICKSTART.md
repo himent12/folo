@@ -249,7 +249,8 @@ folo serve                      # http://127.0.0.1:7878
   **TP** for matches. Each count is the number of images with at least one such box. One image can appear
   in several filters. Both apps match boxes of the same class at an overlap (IoU) of at least 0.50.
   Sort by **Worst** to see the most errors first, then open an image and use the arrow keys to move through
-  the filtered set. The confidence slider changes the results. Hiding a box layer only changes the drawing.
+  the filtered set. The server saves predictions with confidence of at least 0.25. Raise the slider to filter
+  out lower scores. Hiding a box layer only changes the drawing.
 - **Inspect an image.** In the Playground, use **Replace** beside the image to switch inputs. Open **Export**
   on a phone to save an annotated PNG or the detections as JSON. In **Compare A/B**, open **Models** to
   change either model or its compute location. After zooming in, focus the image and use the arrow keys to
