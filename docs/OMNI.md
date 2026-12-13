@@ -640,6 +640,35 @@ ignoring the other slopes and the apparent response of the tracked object.
 The four-direction and reversal rules below take precedence. A moving
 distractor can still mislead this fit.
 
+**Sparse rewards at contact.** A collected object may reappear somewhere else
+as soon as the reward arrives. Its average distance from the controlled object can
+then be a weak guide to the next action. The replay fit looks for a jump in the
+object's position at the time of the reward.
+
+Use at least four discrete commands or two continuous controls. Among nonterminal
+moves, require at least 32 observations, no negative rewards and at least two
+positive rewards on at most a tenth of the moves. On each axis, one class must
+account for over two thirds of the total explained variance weighted by squared
+reliability. Require the same class on both axes and squared reliability above 0.1
+on each. This identifies the object under control.
+
+For each class, measure the length `d` of the clipped displacement and compare
+the mean of `d / (0.04 + d)` on rewarded and unrewarded moves. The largest
+difference must reach 1/3 and exceed 1.5 times the runner-up. The winning class
+must differ from the controlled one. Require their measured separation to increase
+on average at the reward. If the checks pass, direct the controlled object toward
+that class. A different object that jumps at the same time can still mislead the fit.
+
+For discrete commands, estimate momentum on each axis. Let `v` be the preceding
+displacement (zero after a reset) and `u` the current displacement. Subtract the
+means conditioned on the current action from both to give residuals `v′` and `u′`.
+Estimate `ρ = clamp(sum(v′ u′) / (sum(v′²) + 0.00001 N), 0, 1)`. Use each action's
+mean of `u − ρ v` minus its overall mean. This separates the command's effect from
+motion carried into a turn. For two continuous controls, retain the estimates in
+step 2. Divide each two-axis effect by its length with a floor of 70% of the largest
+length. This keeps a nearly neutral command from becoming a full-strength one.
+The single-axis, four-direction and reversal rules take precedence.
+
 **Dense feedback on movement.** In a discrete replay, the sign of a reward can
 identify a goal more clearly than the return at a fixed position. For example,
 moving closer to an object may earn a small reward well before reaching it.

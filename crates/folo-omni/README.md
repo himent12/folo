@@ -146,6 +146,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/rl/dist.rs](src/rl/dist.rs) | `OmniPolicyDist` (DreamerV3 unimix categorical & bounded tanh-Gaussian log-prob, Jacobian, entropy, sampling) |
 | [src/rl/model/mod.rs](src/rl/model/mod.rs), [src/rl/model/nets.rs](src/rl/model/nets.rs) | `OmniPolicyHead`, `OmniCriticNet`, `OmniCriticEnsemble`, `OmniQCriticNet`, `OmniQCriticEnsemble`, `simnorm`, `expected_q_actor_loss`, `OmniActorCritic`, and sub-ms `select_action` |
 | [src/rl/model/motion.rs](src/rl/model/motion.rs) | Native replay fit from action effects on detected centers and the return associated with relative positions |
+| [src/rl/model/motion/jumps.rs](src/rl/model/motion/jumps.rs) | Identify a target from sparse rewards and separate the effect of a command from momentum |
 | [src/rl/model/motion/progress.rs](src/rl/model/motion/progress.rs) | Identify four directional controls and signed rewards for a change in relative position |
 | [src/rl/model/motion/response.rs](src/rl/model/motion/response.rs) | Measure whether movement toward another object reverses an action’s usual effect |
 | [src/rl/model/motion/detector.rs](src/rl/model/motion/detector.rs) | `DetectorMotionPolicy` uses centers from a frozen FOLO or FOLO2 detector and the same replay fit |

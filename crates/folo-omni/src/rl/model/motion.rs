@@ -14,6 +14,7 @@ use crate::rl::episodes::{CachedRlEpisode, build_cached_episode, map_encoded_epi
 use super::{OmniActorCritic, validate_action_space_compat};
 
 mod detector;
+mod jumps;
 mod progress;
 mod response;
 
@@ -68,6 +69,8 @@ impl OmniActorCritic {
     /// When signed rewards closely track distance changes and the replay identifies
     /// four directions of control, the actor uses those directions and the one
     /// strongest pair instead of estimating a preference for every pair.
+    /// With sparse positive rewards, the fit can identify a target by a
+    /// sudden change in its position when the reward arrives.
     /// With one dominant axis of control and a distinct object moving across it,
     /// the fit can track their separation along the controlled axis alone.
     /// Control variation is measured across the replay. Randomizing one fixed action
@@ -214,6 +217,7 @@ struct Motion {
     cross: Vec<f64>,
     responses: response::Responses,
     progress: Option<progress::Progress>,
+    jumps: Option<jumps::Jumps>,
 }
 
 impl Motion {
@@ -225,6 +229,7 @@ impl Motion {
             cross: vec![0.; 2 * k * actions.size()],
             responses: response::Responses::new(),
             progress: progress::Progress::new(k, actions),
+            jumps: jumps::Jumps::new(k, actions),
         }
     }
 
@@ -233,10 +238,12 @@ impl Motion {
         let k = self.shifts.len() / 2;
         let mut controls = vec![0.; dim];
         let mut previous = [None; MAX_GEOSPATIAL_PAIRWISE_CLASSES];
+        let mut last = [0.; 2 * MAX_GEOSPATIAL_PAIRWISE_CLASSES];
         for (t, done) in ep.dones.iter().enumerate() {
             // A reset or an episode boundary is not evidence of an action's motion.
             if done.is_done() {
                 previous.fill(None);
+                last.fill(0.);
                 continue;
             }
             self.n += 1.;
@@ -265,14 +272,22 @@ impl Motion {
                 // Clip jumps caused by respawns or sudden changes in detection confidence.
                 let v = (f64::from(after[j]) - f64::from(before[j])).clamp(-0.16, 0.16);
                 observe_sample(stats, v, inv);
+                change[i % k][i / k] = v as f32;
                 if let Some(a) = action {
-                    change[i % k][i / k] = v as f32;
-                    row[a] += (v - row[a]) / self.actions[a][0];
+                    let count = self.actions[a][0];
+                    row[a] += (v - row[a]) / count;
+                    if let Some(jumps) = &mut self.jumps {
+                        jumps.carry(i * dim + a, last[i], count, v - row[a]);
+                        last[i] = v;
+                    }
                 } else {
                     for (c, u) in row.iter_mut().zip(&controls) {
                         *c += (v - stats[0]) * u;
                     }
                 }
+            }
+            if self.jumps.is_some() {
+                self.observe_jumps(ep, t, &change[..k]);
             }
             if let Some(a) = action {
                 let p = k * (k - 1) / 2;
@@ -358,6 +373,9 @@ impl Motion {
             let r2 = (explained / self.n / (variance + 1e-5)).clamp(0., 1.);
             let reliability = r2.sqrt();
             let power = explained * r2;
+            if let Some(jumps) = &mut self.jumps {
+                jumps.control(k, coord, power, reliability);
+            }
             total += power;
             if power > peak {
                 peak = power;
@@ -382,6 +400,8 @@ impl Motion {
             && fraction > 1. / 3.
         {
             self.focus_axis(winner, &mut slopes, &supported);
+        } else if directional.is_none() && reversal.is_none() {
+            self.focus_jump(&mut slopes);
         }
         let p = slopes.len() / 3;
         let mut w = vec![0.; 2 * p * dim];
