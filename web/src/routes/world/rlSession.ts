@@ -22,7 +22,8 @@ function validFrameImage(png: string): boolean {
   if (typeof png !== 'string' || png.length > 64 * 1024 || !png.startsWith('iVBORw0KGgo')) return false;
   try {
     const data = atob(png);
-    if (data.length < 33 || data.slice(12, 16) !== 'IHDR') return false;
+    if (data.length < 57 || data.slice(12, 16) !== 'IHDR' || !data.includes('IDAT', 33)
+      || !data.endsWith('IEND\xaeB\x60\x82')) return false;
     const size = new DataView(Uint8Array.from(data.slice(16, 24), (c) => c.charCodeAt(0)).buffer);
     return [size.getUint32(0), size.getUint32(4)].every((d) => d > 0 && d <= 256);
   } catch { return false; }
@@ -45,14 +46,28 @@ function validSnapshot(r: WorldRlExperiment): boolean {
   return !!report && r.curve.length === config.iterations && r.world_losses.length === report.world_steps
     && [report.actor_steps, report.critic_steps, report.world_steps, report.episodes, report.max_steps].every((n) => Number.isSafeInteger(n) && n > 0)
     && [report.random_return, report.baseline_return, report.trained_return].every(Number.isFinite)
-    && Array.isArray(report.replay) && report.replay.length <= Math.min(64, report.max_steps)
+    && Array.isArray(report.replay) && report.replay.length > 0 && report.replay.length <= Math.min(64, report.max_steps)
     && report.replay.every((f, i) => typeof f?.action === 'string' && typeof f.done === 'boolean'
-      && (!f.done || i === report.replay.length - 1) && Number.isFinite(f.reward) && validFrameImage(f.png_base64));
+      && f.done === (i === report.replay.length - 1) && Number.isFinite(f.reward) && validFrameImage(f.png_base64));
+}
+
+// Decode the bounded frame set before exposing it for playback or export. The
+// structural checks above also work in clients without createImageBitmap.
+async function verifyReplay(r: WorldRlExperiment) {
+  if (!r?.report || !validSnapshot(r) || typeof createImageBitmap !== 'function') return;
+  try {
+    await Promise.all(r.report.replay.map(async frame => {
+      const bytes = Uint8Array.from(atob(frame.png_base64), c => c.charCodeAt(0));
+      const image = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+      image.close();
+    }));
+  } catch { throw new Error('The server returned a damaged replay image.'); }
 }
 
 export class RlSession {
   readonly data = signal<WorldRlExperiment | null>(null);
   readonly error = signal<string | null>(null);
+  readonly recovery = signal<{ id: string; config: WorldRlConfig } | null>(null);
   readonly pending = signal<'start' | 'cancel' | null>(null);
   readonly environment = signal(DEFAULT_RL.environment);
   readonly seed = signal(String(DEFAULT_RL.seed));
@@ -91,31 +106,42 @@ export class RlSession {
     }
     this.#interrupted = false;
     this.data.set(r);
+    this.recovery.set(null);
     if (this.#alive && !finished(r.phase)) {
       this.#timer = setTimeout(() => { void this.refresh(); }, 500);
     }
   }
 
   #readFailed(e: unknown) {
-    if (e instanceof ApiError && e.status === 404) this.data.set(null);
+    if (e instanceof ApiError && e.status === 404) {
+      if (this.recovery.peek()) {
+        this.recovery.set(null);
+        this.#interrupted = false;
+        this.error.set('Could not confirm the start. Older servers may still be training.');
+        return;
+      }
+      this.data.set(null);
+    }
     this.#interrupted = e instanceof ApiError && e.code === 'network';
     this.error.set(this.#interrupted ? 'Updates paused. Retrying automatically.' : words(e));
     // The connection monitor can miss a brief outage. Retry only the read for a
     // known experiment, never a start or stop whose response was lost.
-    if (this.#alive && this.#interrupted && this.running) {
+    if (this.#alive && this.#interrupted && (this.running || this.recovery.peek())) {
       this.#timer = setTimeout(() => { void this.refresh(); }, 3000);
     }
   }
 
   async refresh() {
-    const r = this.data.peek();
-    if (!this.#alive || !r || finished(r.phase) || this.pending.peek()) return;
+    const r = this.recovery.peek() ?? this.data.peek();
+    if (!this.#alive || !r || this.pending.peek() || (!this.recovery.peek() && !this.running)) return;
     this.#pauseRead();
     const read = new AbortController();
     this.#read = read;
     if (!this.#interrupted) this.error.set(null);
     try {
       const next = await this.#api.worldRl(r.id, read.signal);
+      if (read.signal.aborted) return;
+      await verifyReplay(next);
       if (read.signal.aborted) return;
       if (next.id !== r.id) throw new Error('The server returned a different experiment.');
       this.#accept(next, r.config);
@@ -127,19 +153,28 @@ export class RlSession {
   }
 
   async start() {
-    if (this.running || this.pending.peek() || !validSeed(this.seed.peek())) return;
+    if (this.running || this.recovery.peek() || this.pending.peek() || !validSeed(this.seed.peek())) return;
     this.#pauseRead();
     this.#interrupted = false;
     this.pending.set('start');
     this.error.set(null);
+    const config = { environment: this.environment.peek(), seed: Number(this.seed.peek()), iterations: this.iterations.peek() };
+    let id = '';
     try {
-      const config = { environment: this.environment.peek(), seed: Number(this.seed.peek()), iterations: this.iterations.peek() };
-      this.#accept(await this.#api.startWorldRl(config), config);
+      id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+      const next = await this.#api.startWorldRl(config, id);
+      await verifyReplay(next);
+      this.#accept(next, config);
     } catch (e) {
-      this.error.set(words(e));
+      if (id && e instanceof ApiError && e.code === 'network') {
+        this.recovery.set({ id, config });
+        this.#interrupted = true;
+        this.error.set('Checking whether the experiment started. Retrying automatically.');
+      } else this.error.set(words(e));
     } finally {
       this.pending.set(null);
     }
+    if (this.recovery.peek()) await this.refresh();
   }
 
   async cancel() {
@@ -150,6 +185,7 @@ export class RlSession {
     this.error.set(null);
     try {
       const next = await this.#api.cancelWorldRl(r.id);
+      await verifyReplay(next);
       if (next.id !== r.id) throw new Error('The server returned a different experiment.');
       this.#accept(next, r.config);
     } catch (e) {

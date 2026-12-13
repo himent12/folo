@@ -325,7 +325,7 @@ impl FoloApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if stops.as_ref().is_some_and(|s| s.is_empty()) {
+        if stops.as_ref().is_some_and(|s| s.is_empty()) && !self.world.rl.busy() {
             self.save_window_state(window, cx);
             return true;
         }

@@ -1046,6 +1046,7 @@ dependencies = [
  "folo-test-support",
  "folo-ui",
  "folo-vision",
+ "getrandom 0.4.3",
  "image",
  "serde",
  "serde_json",

@@ -9,8 +9,8 @@ function run(phase: WorldRlExperiment['phase']): WorldRlExperiment {
 }
 
 const api = () => ({
-  startWorldRl: vi.fn(async () => run('collecting')),
-  worldRl: vi.fn(async () => run('actor_training')),
+  startWorldRl: vi.fn(async (_config: WorldRlExperiment['config'], _id: string) => run('collecting')),
+  worldRl: vi.fn(async (_id: string) => run('actor_training')),
   cancelWorldRl: vi.fn(async () => run('cancelling')),
 });
 
@@ -34,7 +34,7 @@ describe('RL Lab session', () => {
     client.worldRl.mockResolvedValueOnce({ ...run('actor_training'), config });
     await Promise.all([s.start(), s.start()]);
     expect(client.startWorldRl).toHaveBeenCalledTimes(1);
-    expect(client.startWorldRl).toHaveBeenCalledWith({ environment: 'breakout', seed: 4294967295, iterations: 16 });
+    expect(client.startWorldRl).toHaveBeenCalledWith({ environment: 'breakout', seed: 4294967295, iterations: 16 }, expect.stringMatching(/^[0-9a-f]{32}$/));
     s.pause();
     await vi.advanceTimersByTimeAsync(5000);
     expect(client.worldRl).not.toHaveBeenCalled();
@@ -76,8 +76,14 @@ describe('RL Lab session', () => {
     earlyDone.id = 'trial-1';
     earlyDone.config = DEFAULT_RL;
     earlyDone.report!.replay[0]!.done = true;
+    const short = structuredClone(earlyDone);
+    short.report!.replay = short.report!.replay.slice(1, -1);
+    const broken = structuredClone(earlyDone);
+    const end = broken.report!.replay[0]!;
+    end.png_base64 = end.png_base64.slice(0, 44);
+    broken.report!.replay = [end];
     for (const invalid of [
-      run('completed'), earlyDone, { ...run('actor_training'), error: 'stale failure' },
+      run('completed'), earlyDone, short, broken, { ...run('actor_training'), error: 'stale failure' },
       { ...run('actor_training'), world_losses: [NaN] }, { ...run('evaluating'), progress: 2 },
     ]) {
       client.worldRl.mockResolvedValueOnce(invalid);
@@ -106,6 +112,29 @@ describe('RL Lab session', () => {
     expect(session.error.get()).toContain('different experiment settings');
     expect(session.data.get()?.phase).toBe('collecting');
     session.pause();
+  });
+
+  it('recovers an accepted start by ID after a lost reply and never repeats the POST', async () => {
+    vi.useFakeTimers();
+    const client = api(), s = new RlSession(client);
+    const offline = new ApiError(0, 'network', 'Disconnected');
+    client.startWorldRl.mockRejectedValueOnce(offline);
+    client.worldRl.mockRejectedValueOnce(offline).mockImplementation(async (id) => ({ ...run('evaluating'), id }));
+    s.resume();
+    await s.start();
+    const id = client.startWorldRl.mock.calls[0]![1];
+    expect(id).toMatch(/^[a-f0-9]{32}$/);
+    expect(s.recovery.peek()?.id).toBe(id);
+    await s.start();
+    s.pause();
+    s.resume();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.startWorldRl).toHaveBeenCalledTimes(1);
+    expect(client.worldRl.mock.calls.map(([x]) => x)).toEqual([id, id]);
+    expect(s.data.peek()?.id).toBe(id);
+    expect(s.recovery.peek()).toBeNull();
+    expect(s.error.peek()).toBeNull();
+    s.pause();
   });
 
   it('resumes reads after an outage without duplicating a start or a lost stop', async () => {

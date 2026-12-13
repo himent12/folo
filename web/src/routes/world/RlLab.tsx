@@ -28,7 +28,9 @@ export default function RlLab(props: { system?: SystemInfo }) {
   const current = computed(() => sessionFor(hub.api, hub.epoch));
   const available = computed(() => hasFeature(props.system, FEATURE_WORLD_RL) && !hub.lacks(FEATURE_WORLD_RL));
   const s = () => current.get();
-  const disabled = () => s().pending.get() !== null || s().running;
+  const checking = () => s().recovery.get() !== null;
+  const waiting = () => s().pending.get() !== null || checking() || data()?.phase === 'cancelling';
+  const disabled = () => waiting() || s().running;
   const invalid = () => !validSeed(s().seed.get());
   const data = () => s().data.get();
   const shown = () => data() ?? example;
@@ -65,11 +67,12 @@ export default function RlLab(props: { system?: SystemInfo }) {
               </Field>
             </div>
             <div class="launch">
-              {s().running ? (
-                <Button icon={Square} loading={s().pending.get() === 'cancel'} disabled={data()?.phase === 'cancelling'} onclick={() => void s().cancel()}>Stop experiment</Button>
-              ) : (
-                <Button variant="primary" icon={Play} disabled={invalid()} loading={s().pending.get() === 'start'} onclick={() => void s().start()}>Start experiment</Button>
-              )}
+              <Button variant={s().running ? 'secondary' : 'primary'} icon={s().running ? Square : Play}
+                disabled={!s().running && invalid()} aria-disabled={waiting() || undefined} aria-busy={waiting() || undefined}
+                onkeydown={(e) => { if (e.repeat && e.key === 'Enter') e.preventDefault(); }}
+                onclick={() => { if (!waiting()) void (s().running ? s().cancel() : s().start()); }}>
+                {checking() ? 'Checking start…' : waiting() ? (s().running ? 'Stopping…' : 'Starting…') : s().running ? 'Stop experiment' : 'Start experiment'}
+              </Button>
             </div>
           </div>
           <p class="help">{hint()} Each run starts from scratch.</p>
@@ -84,11 +87,11 @@ export default function RlLab(props: { system?: SystemInfo }) {
       {s().error.get() ? (
         <div class="warning" role="alert">
           <span>{s().error.get()}</span>
-          {s().running && available.get() ? <Button size="sm" icon={RefreshCw} onclick={() => void s().refresh()}>Retry</Button> : null}
+          {(s().running || checking()) && available.get() ? <Button size="sm" icon={RefreshCw} onclick={() => void s().refresh()}>Retry</Button> : null}
         </div>
       ) : null}
 
-      <div class="summary">
+      <div class="summary" hidden={checking()}>
         <div class="identity">
           {data() ? <Badge tone={shown().phase === 'failed' ? 'danger' : shown().phase === 'completed' ? 'success' : 'neutral'}>{phaseNames[shown().phase]}</Badge>
             : <Badge tone="info">Recorded example</Badge>}
@@ -106,7 +109,7 @@ export default function RlLab(props: { system?: SystemInfo }) {
         </div>
       ) : null}
       {shown().error ? <p class="warning" role="alert">{shown().error}</p> : null}
-      {shown().world_losses.length > 0 ? <Key when={shown().id}><RlResults run={shown()} /></Key> : null}
+      {!checking() && shown().world_losses.length > 0 ? <Key when={shown().id}><RlResults run={shown()} /></Key> : null}
     </div>
   );
 }
@@ -114,6 +117,8 @@ export default function RlLab(props: { system?: SystemInfo }) {
 css`
   .lab { min-width: 0; display: grid; gap: var(--space-4); grid-template-columns: minmax(0, 1fr); }
   .setup, .identity, .summary, .warning { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-3); }
+  .summary[hidden] { display: none; }
+  .launch :global([aria-busy="true"]) { cursor: progress; opacity: 0.8; }
   .setup { align-items: flex-start; gap: var(--space-4) var(--space-6); }
   .seed { width: 144px; max-width: 100%; }
   .launch { margin-inline-start: auto; padding-top: var(--space-6); }

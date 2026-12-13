@@ -38,6 +38,8 @@ pub(crate) struct Lab {
     pub error: Option<ApiError>,
     sequence: u64,
     pending: Option<Pending>,
+    // Retain the recovery ID across outages. A read can resume an admitted run without a second POST.
+    recovery: Option<(String, WorldRlConfig)>,
 }
 
 impl Default for Lab {
@@ -57,6 +59,7 @@ impl Default for Lab {
             error: None,
             sequence: 0,
             pending: None,
+            recovery: None,
         }
     }
 }
@@ -66,8 +69,19 @@ impl Lab {
         self.current.as_ref().is_some_and(|r| !self.example && !r.phase.is_terminal())
     }
 
+    fn tracked(&self) -> Option<(&str, WorldRlConfig)> {
+        if let Some((id, config)) = &self.recovery {
+            return Some((id.as_str(), *config));
+        }
+        self.current.as_ref().map(|r| (r.id.as_str(), r.config))
+    }
+
+    pub fn recovering(&self) -> bool {
+        self.recovery.is_some() && !matches!(self.pending, Some(Pending::Start(_)))
+    }
+
     pub fn busy(&self) -> bool {
-        matches!(self.pending, Some(Pending::Start(_))) || self.running()
+        matches!(self.pending, Some(Pending::Start(_))) || self.running() || self.recovering()
     }
 
     pub fn stopping(&self) -> bool {
@@ -168,12 +182,13 @@ impl Snapshot {
                 || [report.random_return, report.baseline_return, report.trained_return]
                     .iter()
                     .any(|v| !v.is_finite())
+                || report.replay.is_empty()
                 || report.replay.len() > 64.min(report.max_steps as usize)
             {
                 return Err(invalid());
             }
             for (i, frame) in report.replay.iter().enumerate() {
-                if (frame.done && i + 1 != report.replay.len())
+                if frame.done != (i + 1 == report.replay.len())
                     || !frame.reward.is_finite()
                     || frame.png_base64.len() > 64 * 1024
                 {
@@ -232,7 +247,16 @@ impl FoloApp {
         let lab = &self.world.rl;
         let Some(seed) = lab.seed_value(cx) else { return };
         let config = WorldRlConfig { environment: lab.environment, iterations: BUDGETS[lab.budget], seed };
-        self.rl_request(Pending::Start(config), move |api| api.start_world_rl(config), cx);
+        let mut bytes = [0; 16];
+        if getrandom::fill(&mut bytes).is_err() {
+            self.world.rl.error =
+                Some(ApiError::new("invalid_request", "Could not create an experiment ID."));
+            cx.notify();
+            return;
+        }
+        let id = format!("{:032x}", u128::from_be_bytes(bytes));
+        self.world.rl.recovery = Some((id.clone(), config));
+        self.rl_request(Pending::Start(config), move |api| api.start_world_rl(config, &id), cx);
     }
 
     pub(crate) fn rl_cancel(&mut self, cx: &mut Context<Self>) {
@@ -246,12 +270,13 @@ impl FoloApp {
     pub(crate) fn rl_poll(&mut self, cx: &mut Context<Self>) {
         if !self.rl_available()
             || self.hold_loading
-            || !self.world.rl.running()
+            || !(self.world.rl.running() || self.world.rl.recovering())
             || self.world.rl.pending.is_some()
         {
             return;
         }
-        let Some(id) = self.world.rl.current.as_ref().map(|r| r.id.clone()) else { return };
+        let Some((id, _)) = self.world.rl.tracked() else { return };
+        let id = id.to_owned();
         self.rl_request(Pending::Poll, move |api| api.world_rl(&id), cx);
     }
 
@@ -268,8 +293,8 @@ impl FoloApp {
         let (expected_id, expected_config) = match kind {
             Pending::Start(config) => (None, config),
             Pending::Poll | Pending::Cancel => {
-                let Some(run) = lab.current.as_ref() else { return };
-                (Some(run.id.clone()), run.config)
+                let Some((id, config)) = lab.tracked() else { return };
+                (Some(id.to_owned()), config)
             }
         };
         lab.pending = Some(kind);
@@ -290,9 +315,18 @@ impl FoloApp {
                 let lab = &mut this.world.rl;
                 lab.pending = None;
                 match response {
-                    Ok(data) => lab.install(data, false, cx),
-                    Err(e) => {
-                        if e.status == Some(404) && !matches!(kind, Pending::Start(_)) {
+                    Ok(data) => {
+                        lab.recovery = None;
+                        lab.install(data, false, cx);
+                    }
+                    Err(mut e) => {
+                        if e.code != "server_unreachable" && lab.recovery.take().is_some() {
+                            if e.status == Some(404) && kind == Pending::Poll {
+                                e.message =
+                                    "Could not confirm the start. Older servers may still be training."
+                                        .into();
+                            }
+                        } else if e.status == Some(404) {
                             lab.current = None;
                         }
                         lab.error = Some(e);
@@ -358,6 +392,12 @@ mod tests {
         assert!(Snapshot::decode(run).is_err());
         let mut run = recorded();
         run.world_losses.pop();
+        assert!(Snapshot::decode(run).is_err());
+        let mut run = recorded();
+        run.report.as_mut().unwrap().replay.pop();
+        assert!(Snapshot::decode(run).is_err());
+        let mut run = recorded();
+        run.report.as_mut().unwrap().replay.clear();
         assert!(Snapshot::decode(run).is_err());
         let mut run = recorded();
         run.report.as_mut().unwrap().replay[0].done = true;

@@ -300,6 +300,13 @@ fn rl_lab_preserves_busy_setup_and_recovers_only_disconnected_experiments() {
     h.press_settle("escape");
     h.act_settle(|t, cx| t.forget_unreachable_world(cx));
     h.check(|t| t.world.rl.running() && t.world.rl.error.is_none());
+    // The owned server has no detector runs. Closing would still erase this in-memory experiment.
+    h.drive_settle(|t, w, cx| {
+        assert!(!t.should_close_with(Some(Vec::new()), w, cx));
+        assert!(t.confirm_close.is_some());
+    });
+    h.activate_settle("close-cancel");
+    h.check(|t| t.confirm_close.is_none() && t.world.rl.running());
     h.act_settle(|t, cx| {
         t.world.rl.error = Some(ApiError::new("invalid_response", "Invalid experiment"));
         t.forget_unreachable_world(cx);
@@ -359,6 +366,10 @@ fn real_server_rl_lab_round_trip() {
             t.world.rl.environment = WorldRlEnvironment::Arena;
         });
         h.activate_settle("rl-start");
+        // An interrupted Start response is recovered with a read, never another start.
+        if h.read(|t| t.world.rl.recovering()) {
+            h.act_settle(|t, cx| t.rl_poll(cx));
+        }
         h.assert_mounted(&["rl-stop"]);
         assert!(h.read(|t| t.world.rl.running() && !t.world.rl.example));
         if stop {

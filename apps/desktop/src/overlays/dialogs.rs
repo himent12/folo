@@ -63,11 +63,21 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = theme(cx);
+        let mut body = dialog_body(None);
+        if !names.is_empty() || !self.world.rl.busy() {
+            body = body.child(dialog_para(&t, what_stops(names)));
+        }
+        if self.world.rl.busy() {
+            body = body.child(dialog_para(
+                &t,
+                "Closing Desktop stops the local RL experiment. Its progress and replay will be lost.",
+            ));
+        }
         self.danger_confirm(
             &t,
             "close-dialog",
             "Close FOLO Desktop?",
-            dialog_body(None).child(dialog_para(&t, what_stops(names))),
+            body,
             ("close-cancel", "Keep open"),
             ("close-confirm", "Stop and close", Some("icons/stop.svg"), None),
             act(|this, w, cx| {

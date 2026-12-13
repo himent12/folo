@@ -324,7 +324,7 @@ fn breakout_collection_reaches_the_paddle_and_records_misses() {
     use folo_api::WorldRlEnvironment;
     let config = WorldRlConfig { environment: WorldRlEnvironment::Breakout, seed: 42, iterations: 1 };
     let lab = super::Lab::default();
-    let job = lab.submit(config, |job| Ok(job.clone())).unwrap();
+    let job = lab.submit(config, None, |job| Ok(job.clone())).unwrap();
     let data = collect(&job, config).unwrap();
     let episodes = &data.episodes;
     assert!(episodes.iter().any(|e| e.transitions.actions_discrete.len() == TRAIN_STEPS as usize));

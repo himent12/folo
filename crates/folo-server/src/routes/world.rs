@@ -18,7 +18,7 @@ use futures_util::Stream;
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 
 use crate::AppState;
-use crate::error::{ApiPath, Error, Result};
+use crate::error::{ApiPath, ApiQuery, Error, Result};
 use crate::routes::{
     Path1, Path2, St, blocking, clamp_limit, serve_image, serve_weights, sse_response,
     status_resync_sse_frames,
@@ -81,15 +81,31 @@ impl<'de> Deserialize<'de> for ExperimentBody {
     }
 }
 
+#[derive(Deserialize)]
+struct StartParams {
+    request_id: Option<String>,
+}
+
+async fn start_experiment(
+    State(st): St,
+    ApiQuery(params): ApiQuery<StartParams>,
+    WorldJson(ExperimentBody(config)): WorldJson<ExperimentBody>,
+) -> Result<Response> {
+    super::created(&st, move |store| {
+        let worlds = store.worlds()?;
+        match params.request_id {
+            Some(id) => worlds.start_rl_with_id(config, &id),
+            None => worlds.start_rl(config),
+        }
+    })
+    .await
+}
+
 /// Router mounted under `/api/world`.
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/envs", get(handler!(sync | s | Ok(WorldEnvList { envs: s.worlds()?.list_envs()? }))))
-        .route(
-            "/rl/experiments",
-            post(handler!(created |s, wjson r: ExperimentBody| s.worlds()?.start_rl(r.0)))
-                .layer(DefaultBodyLimit::max(1024)),
-        )
+        .route("/rl/experiments", post(start_experiment).layer(DefaultBodyLimit::max(1024)))
         .route(
             "/rl/experiments/{id}",
             get(handler!(json | s, id | s.worlds()?.get_rl(id)))

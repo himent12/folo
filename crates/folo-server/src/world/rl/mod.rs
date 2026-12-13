@@ -100,7 +100,12 @@ impl Lab {
 
     // Start the worker under the admission lock so shutdown cannot miss it. Publish the new
     // job and evict old results only after a successful spawn.
-    fn submit<T>(&self, config: WorldRlConfig, start: impl FnOnce(&Arc<Job>) -> Result<T>) -> Result<T> {
+    fn submit<T>(
+        &self,
+        config: WorldRlConfig,
+        requested: Option<&str>,
+        start: impl FnOnce(&Arc<Job>) -> Result<T>,
+    ) -> Result<T> {
         if !(1..=WORLD_RL_MAX_ITERATIONS).contains(&config.iterations) {
             return Err(Error::new(
                 StatusCode::BAD_REQUEST,
@@ -113,14 +118,32 @@ impl Lab {
             return Err(super::runs::shutting_down());
         }
         history.expire();
+        // An interrupted POST can be recovered via GET without repeating the training request.
+        // Reject reuse even after completion so the recovery ID still identifies one snapshot.
+        let id = if let Some(id) = requested {
+            if id.len() != 32
+                || !id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                || history.jobs.iter().any(|job| job.lock().data.id == id)
+            {
+                return Err(Error::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_config",
+                    "Use a fresh request_id with 32 lowercase hexadecimal digits.",
+                ));
+            }
+            id.to_owned()
+        } else {
+            let mut bytes = [0; 16];
+            getrandom::fill(&mut bytes)
+                .map_err(|_| Error::internal("Could not allocate an experiment ID."))?;
+            URL_SAFE_NO_PAD.encode(bytes)
+        };
         // There can only be one nonterminal job, and it is always the newest.
         if history.jobs.back().is_some_and(|job| job.lock().finished.is_none()) {
             return Err(Error::conflict("world_rl_busy", "Another RL experiment is still running."));
         }
-        let mut bytes = [0; 16];
-        getrandom::fill(&mut bytes).map_err(|_| Error::internal("Could not allocate an experiment ID."))?;
         let data = WorldRlExperiment {
-            id: URL_SAFE_NO_PAD.encode(bytes),
+            id,
             config,
             phase: Phase::Collecting,
             progress: 0.,
@@ -140,7 +163,15 @@ impl Lab {
     }
 
     pub(super) fn start(&self, config: WorldRlConfig) -> Result<WorldRlExperiment> {
-        self.submit(config, |job| {
+        self.start_with_id(config, None)
+    }
+
+    pub(super) fn start_with_id(
+        &self,
+        config: WorldRlConfig,
+        requested: Option<&str>,
+    ) -> Result<WorldRlExperiment> {
+        self.submit(config, requested, |job| {
             let initial = job.lock().data.clone();
             let worker = job.clone();
             std::thread::Builder::new()

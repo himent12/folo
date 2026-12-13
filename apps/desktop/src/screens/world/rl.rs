@@ -46,14 +46,19 @@ impl FoloApp {
         let mut body = vstack(16.).child(self.rl_setup(t, w, cx));
         let lab = &self.world.rl;
         if let Some(error) = &lab.error {
-            let retry =
-                lab.running().then(|| self.kit(w, cx).retry("rl-retry", |app, _, cx| app.rl_poll(cx)));
-            let message = if lab.running() && error.code == "server_unreachable" {
+            let retry = (lab.running() || lab.recovering())
+                .then(|| self.kit(w, cx).retry("rl-retry", |app, _, cx| app.rl_poll(cx)));
+            let message = if lab.recovering() {
+                "Checking whether the experiment started. Retrying automatically.".to_owned()
+            } else if lab.running() && error.code == "server_unreachable" {
                 "Updates paused. Retrying automatically.".to_owned()
             } else {
                 error.message.clone()
             };
             body = body.child(hwrap(8.).child(sm(t.danger_text, message)).children(retry));
+        }
+        if lab.recovering() {
+            return body.into_any_element();
         }
         let Some(run) = lab.current.clone() else {
             return body.into_any_element();
@@ -177,6 +182,8 @@ impl FoloApp {
                 lab.stopping().then_some("Waiting for the worker to stop"),
                 |app, _, cx| app.rl_cancel(cx),
             )
+        } else if lab.recovering() {
+            ui.dis("rl-checking", "Checking start…", Btn::Primary, None, "Looking up the original request")
         } else if busy {
             ui.dis("rl-starting", "Starting…", Btn::Primary, None, "Creating the experiment")
         } else {

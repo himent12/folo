@@ -284,7 +284,7 @@ export interface Api {
   benchEvents(id: string, handlers: BenchEventHandlers): () => void;
 
   worldEnvs(signal?: AbortSignal): Promise<WorldEnvInfo[]>;
-  startWorldRl(config: WorldRlConfig): Promise<WorldRlExperiment>;
+  startWorldRl(config: WorldRlConfig, requestId: string): Promise<WorldRlExperiment>;
   worldRl(id: string, signal?: AbortSignal): Promise<WorldRlExperiment>;
   cancelWorldRl(id: string): Promise<WorldRlExperiment>;
   worldDatasets(signal?: AbortSignal): Promise<WorldDataset[]>;
@@ -573,7 +573,7 @@ export class HttpApi implements Api {
 
   // ---------- World models ----------
   worldEnvs = (signal?: AbortSignal) => this.#list<WorldEnvInfo>('/world/envs', 'envs', signal);
-  startWorldRl = (config: WorldRlConfig) => this.#post<WorldRlExperiment>('/world/rl/experiments', config);
+  startWorldRl = (config: WorldRlConfig, requestId: string) => this.#post<WorldRlExperiment>(`/world/rl/experiments?request_id=${encodeURIComponent(requestId)}`, config);
   worldRl = (id: string, signal?: AbortSignal) => this.#get<WorldRlExperiment>(this.#p('/world/rl/experiments', id), signal);
   cancelWorldRl = (id: string) => this.#del<WorldRlExperiment>(this.#p('/world/rl/experiments', id));
   worldDatasets = (signal?: AbortSignal) => this.#list<WorldDataset>('/world/datasets', 'datasets', signal);

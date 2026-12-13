@@ -293,7 +293,7 @@ impl FoloApp {
         reset(&mut self.world.inspector.page, unreachable);
         reset(&mut self.world.inspector.detail, unreachable);
         reset(&mut self.world.inspector.frame, unreachable);
-        if self.world.rl.running() && self.world.rl.error.as_ref().is_some_and(unreachable) {
+        if self.world.rl.busy() && self.world.rl.error.as_ref().is_some_and(unreachable) {
             self.world.rl.error = None;
         }
         if self.route == Route::World

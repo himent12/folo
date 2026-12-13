@@ -281,7 +281,7 @@ pub trait Backend: Send + Sync + 'static {
 
     unsupported_methods! { no_world();
         fn world_envs(&self) -> ApiResult<WorldEnvList>;
-        fn start_world_rl(&self, _config: WorldRlConfig) -> ApiResult<WorldRlExperiment>;
+        fn start_world_rl(&self, _config: WorldRlConfig, _request_id: &str) -> ApiResult<WorldRlExperiment>;
         fn world_rl(&self, _id: &str) -> ApiResult<WorldRlExperiment>;
         fn cancel_world_rl(&self, _id: &str) -> ApiResult<WorldRlExperiment>;
         fn world_datasets(&self) -> ApiResult<WorldDatasetList>;

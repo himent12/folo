@@ -545,7 +545,7 @@ impl Backend for HttpBackend {
         fn create_label_dataset(&self, id: &str, req: &LabelDatasetRequest) -> Dataset => post_slow(&format!("/label/jobs/{}/dataset", seg(id)), req);
 
         fn world_envs(&self) -> WorldEnvList => call(world_envs_impl);
-        fn start_world_rl(&self, config: WorldRlConfig) -> WorldRlExperiment => post("/world/rl/experiments", &config);
+        fn start_world_rl(&self, config: WorldRlConfig, request_id: &str) -> WorldRlExperiment => post(&format!("/world/rl/experiments?request_id={}", seg(request_id)), &config);
         fn world_rl(&self, id: &str) -> WorldRlExperiment => get(&format!("/world/rl/experiments/{}", seg(id)));
         fn cancel_world_rl(&self, id: &str) -> WorldRlExperiment => delete(&format!("/world/rl/experiments/{}", seg(id)));
         fn world_datasets(&self) -> WorldDatasetList => call(world_datasets_impl);
