@@ -250,49 +250,41 @@ mod tests {
         folo_gpu::init().ok()
     }
 
-    fn assert_bit_identical(got: &Tensor, want: &Tensor, label: &str) {
-        assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
-        let g: Vec<u32> = got
-            .to_dtype(DType::F32)
-            .unwrap()
-            .to_device(Device::Cpu)
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap()
-            .into_iter()
-            .map(f32::to_bits)
-            .collect();
-        let w: Vec<u32> = want
-            .to_dtype(DType::F32)
-            .unwrap()
-            .to_device(Device::Cpu)
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap()
-            .into_iter()
-            .map(f32::to_bits)
-            .collect();
-        assert_eq!(g, w, "{label}: not bit-identical");
+    fn to_cpu_f32(t: &Tensor) -> Vec<f32> {
+        t.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap()
     }
 
-    fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
+    fn assert_close(got: &Tensor, want: &Tensor, tol: f32, label: &str) {
         assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
-        let g = got.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-        let w = want.to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-        for (i, (&a, &b)) in g.iter().zip(&w).enumerate() {
-            assert!(
-                (a - b).abs() <= atol + rtol * b.abs(),
-                "{label}[{i}]: got {a}, want {b} (atol={atol}, rtol={rtol})"
-            );
+        for (i, (a, b)) in to_cpu_f32(got).into_iter().zip(to_cpu_f32(want)).enumerate() {
+            assert!((a - b).abs() <= tol + tol * b.abs(), "{label}[{i}]: {a} vs {b} (tol={tol})");
         }
     }
 
+    fn clone_cell_to(src: &SpatialMemoryCell, dev: Device, dt: DType) -> SpatialMemoryCell {
+        let mut dst =
+            SpatialMemoryCell::new(src.proj_in.weight.dims()[1], src.mem_channels(), &mut Rng::seed(0))
+                .unwrap();
+        {
+            let _ng = no_grad();
+            for ((_, s), (_, d)) in src.named_parameters().into_iter().zip(dst.named_parameters()) {
+                d.copy_from(&s).unwrap();
+            }
+        }
+        if dt != DType::F32 {
+            dst.to_dtype(dt).unwrap();
+        }
+        if !dev.is_cpu() {
+            dst.to_device(dev).unwrap();
+        }
+        dst
+    }
+
     fn ref_memory_forward(cell: &SpatialMemoryCell, feat: &Tensor, h_prev: &Tensor) -> (Tensor, Tensor) {
-        let feat_norm = cell.norm.forward(feat).unwrap();
-        let feat_proj = cell.proj_in.forward(&feat_norm).unwrap();
+        let feat_proj = cell.proj_in.forward(&cell.norm.forward(feat).unwrap()).unwrap();
         let h_in = match_dtype(h_prev, feat_proj.dtype()).unwrap();
-        let gate_in = Tensor::cat(&[feat_proj.clone(), h_in.clone()], 1).unwrap();
-        let gates = cell.gates_conv.forward(&gate_in).unwrap();
+        let gates =
+            cell.gates_conv.forward(&Tensor::cat(&[feat_proj.clone(), h_in.clone()], 1).unwrap()).unwrap();
         let c = cell.mem_channels();
         let r = gates.narrow(1, 0, c).unwrap().sigmoid().unwrap();
         let z = gates.narrow(1, c, c).unwrap().sigmoid().unwrap();
@@ -303,27 +295,27 @@ mod tests {
         let h_in_c = match_dtype(&h_in, h_cand.dtype()).unwrap();
         let h_next =
             z_c.rsub_scalar(1.0).unwrap().mul(&h_in_c).unwrap().add(&z_c.mul(&h_cand).unwrap()).unwrap();
-        let h_norm = cell.out_norm.forward(&h_next).unwrap();
-        let delta = cell.fuse_out.forward(&h_norm).unwrap();
-        let feat_out = match_dtype(feat, delta.dtype()).unwrap().add(&delta).unwrap();
-        (feat_out, h_next)
-    }
-
-    fn perturb_fuse_out(cell: &SpatialMemoryCell, rng: &mut Rng) {
-        let _ng = no_grad();
-        cell.fuse_out.weight.copy_from(&Tensor::randn(cell.fuse_out.weight.dims(), 0.0, 0.3, rng)).unwrap();
-        if let Some(ref b) = cell.fuse_out.bias {
-            b.copy_from(&Tensor::randn(b.dims(), 0.0, 0.2, rng)).unwrap();
-        }
+        let delta = cell.fuse_out.forward(&cell.out_norm.forward(&h_next).unwrap()).unwrap();
+        (match_dtype(feat, delta.dtype()).unwrap().add(&delta).unwrap(), h_next)
     }
 
     #[test]
     fn spatial_memory_cell_fused_parity_cpu_gpu_f16_amp_and_trace() {
         let mut rng = Rng::seed(1501);
         let cell_cpu = SpatialMemoryCell::new(16, 8, &mut rng).unwrap();
-        perturb_fuse_out(&cell_cpu, &mut rng);
+        {
+            let _ng = no_grad();
+            cell_cpu
+                .fuse_out
+                .weight
+                .copy_from(&Tensor::randn(cell_cpu.fuse_out.weight.dims(), 0.0, 0.3, &mut rng))
+                .unwrap();
+            if let Some(ref b) = cell_cpu.fuse_out.bias {
+                b.copy_from(&Tensor::randn(b.dims(), 0.0, 0.2, &mut rng)).unwrap();
+            }
+        }
 
-        // 1. CPU grad vs no_grad bit-exact forward parity for both B=1 and B=2.
+        // 1. CPU grad vs no_grad vs unfused reference bit-exact parity (B=1 & B=2).
         for batch in [1usize, 2] {
             let feat = Tensor::randn([batch, 16, 4, 4], 0.0, 0.5, &mut rng);
             let h0 = Tensor::randn([batch, 8, 4, 4], 0.0, 0.5, &mut rng);
@@ -331,179 +323,111 @@ mod tests {
             let _ng = no_grad();
             let (y_got, h_got) = cell_cpu.forward(&feat, &h0).unwrap();
             let (y_ref, h_ref) = ref_memory_forward(&cell_cpu, &feat, &h0);
-            assert_bit_identical(&y_grad, &y_got, &format!("memory cpu grad vs no_grad B={batch} feat"));
-            assert_bit_identical(&h_grad, &h_got, &format!("memory cpu grad vs no_grad B={batch} h"));
-            assert_bit_identical(&y_got, &y_ref, &format!("memory cpu no_grad B={batch} feat"));
-            assert_bit_identical(&h_got, &h_ref, &format!("memory cpu no_grad B={batch} h"));
+            for (g, w) in [(&y_grad, &y_got), (&h_grad, &h_got), (&y_got, &y_ref), (&h_got, &h_ref)] {
+                assert_eq!(g.dims(), w.dims(), "B={batch} shape");
+                let gb: Vec<u32> = to_cpu_f32(g).into_iter().map(f32::to_bits).collect();
+                let wb: Vec<u32> = to_cpu_f32(w).into_iter().map(f32::to_bits).collect();
+                assert_eq!(gb, wb, "B={batch} not bit-identical");
+            }
         }
 
-        // 2. CPU 2-step BPTT autograd forward & backward parity (all params + inputs).
-        let f1 = Tensor::randn([2, 16, 4, 4], 0.0, 0.5, &mut rng);
-        let f2 = Tensor::randn([2, 16, 4, 4], 0.0, 0.5, &mut rng);
-        let h0 = Tensor::randn([2, 8, 4, 4], 0.0, 0.5, &mut rng);
-        let wy = Tensor::randn([2, 16, 4, 4], 0.0, 0.3, &mut rng);
-        let wh = Tensor::randn([2, 8, 4, 4], 0.0, 0.3, &mut rng);
-
+        // 2. CPU 2-step BPTT autograd forward & backward parity.
+        let (f1, f2, h0) = (
+            Tensor::randn([2, 16, 4, 4], 0.0, 0.5, &mut rng),
+            Tensor::randn([2, 16, 4, 4], 0.0, 0.5, &mut rng),
+            Tensor::randn([2, 8, 4, 4], 0.0, 0.5, &mut rng),
+        );
+        let (wy, wh) = (
+            Tensor::randn([2, 16, 4, 4], 0.0, 0.3, &mut rng),
+            Tensor::randn([2, 8, 4, 4], 0.0, 0.3, &mut rng),
+        );
+        let bptt_loss = |y1: &Tensor, y2: &Tensor, h2: &Tensor, wy: &Tensor, wh: &Tensor| {
+            y1.mul(wy)
+                .unwrap()
+                .mean_all()
+                .unwrap()
+                .add(&y2.mul(wy).unwrap().mean_all().unwrap())
+                .unwrap()
+                .add(&h2.mul(wh).unwrap().mean_all().unwrap())
+                .unwrap()
+        };
         let (f1_t, f2_t, h0_t) =
             (f1.detach().requires_grad_(), f2.detach().requires_grad_(), h0.detach().requires_grad_());
         let (y1_t, h1_t) = cell_cpu.forward(&f1_t, &h0_t).unwrap();
         let (y2_t, h2_t) = cell_cpu.forward(&f2_t, &h1_t).unwrap();
-        let g_t = y1_t
-            .mul(&wy)
-            .unwrap()
-            .mean_all()
-            .unwrap()
-            .add(&y2_t.mul(&wy).unwrap().mean_all().unwrap())
-            .unwrap()
-            .add(&h2_t.mul(&wh).unwrap().mean_all().unwrap())
-            .unwrap()
-            .backward()
-            .unwrap();
+        let g_t = bptt_loss(&y1_t, &y2_t, &h2_t, &wy, &wh).backward().unwrap();
 
         let (f1_r, f2_r, h0_r) =
             (f1.detach().requires_grad_(), f2.detach().requires_grad_(), h0.detach().requires_grad_());
         let (y1_r, h1_r) = ref_memory_forward(&cell_cpu, &f1_r, &h0_r);
         let (y2_r, h2_r) = ref_memory_forward(&cell_cpu, &f2_r, &h1_r);
-        assert_close(&y2_t, &y2_r, 1e-5, 1e-5, "memory cpu train y2");
-        assert_close(&h2_t, &h2_r, 1e-5, 1e-5, "memory cpu train h2");
-        let g_r = y1_r
-            .mul(&wy)
-            .unwrap()
-            .mean_all()
-            .unwrap()
-            .add(&y2_r.mul(&wy).unwrap().mean_all().unwrap())
-            .unwrap()
-            .add(&h2_r.mul(&wh).unwrap().mean_all().unwrap())
-            .unwrap()
-            .backward()
-            .unwrap();
-        assert_close(g_t.get(&f1_t).unwrap(), g_r.get(&f1_r).unwrap(), 1e-5, 1e-5, "memory cpu df1");
-        assert_close(g_t.get(&h0_t).unwrap(), g_r.get(&h0_r).unwrap(), 1e-5, 1e-5, "memory cpu dh0");
+        assert_close(&y2_t, &y2_r, 1e-5, "cpu y2");
+        assert_close(&h2_t, &h2_r, 1e-5, "cpu h2");
+        let g_r = bptt_loss(&y1_r, &y2_r, &h2_r, &wy, &wh).backward().unwrap();
+        assert_close(g_t.get(&f1_t).unwrap(), g_r.get(&f1_r).unwrap(), 1e-5, "cpu df1");
+        assert_close(g_t.get(&h0_t).unwrap(), g_r.get(&h0_r).unwrap(), 1e-5, "cpu dh0");
         for (name, p) in cell_cpu.named_parameters() {
-            assert_close(
-                g_t.get(&p).unwrap(),
-                g_r.get(&p).unwrap(),
-                1e-5,
-                1e-5,
-                &format!("memory cpu grad {name}"),
-            );
+            assert_close(g_t.get(&p).unwrap(), g_r.get(&p).unwrap(), 1e-5, &format!("cpu grad {name}"));
         }
 
-        // 3. GPU F32, GPU F16, GPU AMP (GradScaler 65536.0), and isolated GPU dispatch trace.
+        // 3. GPU F32, GPU F16, AMP (GradScaler), and isolated GPU fusion trace.
         let Some(dev) = gpu() else { return };
-        let mut cell_gpu = SpatialMemoryCell::new(16, 8, &mut Rng::seed(1501)).unwrap();
-        {
-            let _ng = no_grad();
-            for ((_, pc), (_, pg)) in cell_cpu.named_parameters().into_iter().zip(cell_gpu.named_parameters())
-            {
-                pg.copy_from(&pc).unwrap();
-            }
-        }
-        cell_gpu.to_device(dev).unwrap();
-
+        let cell_gpu = clone_cell_to(&cell_cpu, dev, DType::F32);
         let (f1_g, f2_g, h0_g) =
             (f1.to_device(dev).unwrap(), f2.to_device(dev).unwrap(), h0.to_device(dev).unwrap());
         let (wy_g, wh_g) = (wy.to_device(dev).unwrap(), wh.to_device(dev).unwrap());
 
-        // Trace GPU no_grad dispatches on a private GpuContext (isolated from shared context races):
-        // fused Sigmoid/Tanh + eliminated (1 - z) leaves ZERO ew1 ops.
+        // Trace GPU no_grad dispatches on a private GpuContext.
         let pctx = folo_gpu::GpuContext::new().unwrap();
         let pdev = Device::Gpu(8);
         folo_gpu::register(pctx.clone(), pdev).unwrap();
-        let mut cell_trace = SpatialMemoryCell::new(16, 8, &mut Rng::seed(1501)).unwrap();
-        {
-            let _ng = no_grad();
-            for ((_, pc), (_, pt)) in
-                cell_cpu.named_parameters().into_iter().zip(cell_trace.named_parameters())
-            {
-                pt.copy_from(&pc).unwrap();
-            }
-        }
-        cell_trace.to_device(pdev).unwrap();
+        let cell_trace = clone_cell_to(&cell_cpu, pdev, DType::F32);
         let (f1_p, h0_p) = (f1.to_device(pdev).unwrap(), h0.to_device(pdev).unwrap());
         let (y1_ge, h1_ge, ops) = {
             let _ng = no_grad();
-            // Warm up pipelines before tracing.
             let _ = cell_trace.forward(&f1_p, &h0_p).unwrap();
             pctx.trace_begin();
             let (y, h) = cell_trace.forward(&f1_p, &h0_p).unwrap();
-            let ops = pctx.trace_end();
-            (y, h, ops)
+            (y, h, pctx.trace_end())
         };
-        assert!(!ops.is_empty(), "SpatialMemoryCell::forward(no_grad) produced an empty GPU trace");
-        assert_close(&y1_ge, &y1_r, 3e-4, 3e-4, "memory gpu f32 no_grad y1");
-        assert_close(&h1_ge, &h1_r, 3e-4, 3e-4, "memory gpu f32 no_grad h1");
-        let ew1_count = ops.iter().filter(|o| o.name == "ew1" || o.name == "unary").count();
-        assert_eq!(
-            ew1_count,
-            0,
-            "SpatialMemoryCell::forward(no_grad) should fuse sigmoid/tanh and skip 1-z (ops={:?})",
-            ops.iter().map(|o| o.name).collect::<Vec<_>>()
-        );
+        assert!(!ops.is_empty());
+        assert_close(&y1_ge, &y1_r, 3e-4, "gpu y1");
+        assert_close(&h1_ge, &h1_r, 3e-4, "gpu h1");
+        assert_eq!(ops.iter().filter(|o| o.name == "ew1" || o.name == "unary").count(), 0);
         if pctx.caps().max_storage_buffers >= folo_gpu::kernels::gemm_cat::CAT_STORAGE_BUFFERS {
-            let cat_conv_count =
-                ops.iter().filter(|o| o.name == "gemm_cat" || o.name == "coop_gemm_cat").count();
-            assert_eq!(
-                cat_conv_count,
-                2,
-                "SpatialMemoryCell::forward(no_grad) should dispatch fused 3x3 conv2d_act_cat for gates & cand (ops={:?})",
-                ops.iter().map(|o| o.name).collect::<Vec<_>>()
-            );
+            assert_eq!(ops.iter().filter(|o| o.name == "gemm_cat" || o.name == "coop_gemm_cat").count(), 2);
         }
         if pctx.caps().max_storage_buffers >= 5 {
-            let res_conv_count = ops
-                .iter()
-                .filter(|o| {
-                    o.name == "gemm_res" || o.name == "coop_gemm_res" || o.name == "conv_split_finish_res"
-                })
-                .count();
             assert_eq!(
-                res_conv_count,
-                1,
-                "SpatialMemoryCell::forward(no_grad) should dispatch fused conv2d_add for fuse_out (ops={:?})",
-                ops.iter().map(|o| o.name).collect::<Vec<_>>()
+                ops.iter()
+                    .filter(|o| matches!(o.name, "gemm_res" | "coop_gemm_res" | "conv_split_finish_res"))
+                    .count(),
+                1
             );
         }
 
-        // GPU F32 2-step BPTT backward parity vs CPU.
+        // GPU F32 2-step BPTT backward parity.
         let (f1_gt, f2_gt, h0_gt) =
             (f1_g.detach().requires_grad_(), f2_g.detach().requires_grad_(), h0_g.detach().requires_grad_());
         let (y1_gt, h1_gt) = cell_gpu.forward(&f1_gt, &h0_gt).unwrap();
         let (y2_gt, h2_gt) = cell_gpu.forward(&f2_gt, &h1_gt).unwrap();
-        assert_close(&y2_gt, &y2_r, 3e-4, 3e-4, "memory gpu f32 train y2");
-        assert_close(&h2_gt, &h2_r, 3e-4, 3e-4, "memory gpu f32 train h2");
-        let g_gt = y1_gt
-            .mul(&wy_g)
-            .unwrap()
-            .mean_all()
-            .unwrap()
-            .add(&y2_gt.mul(&wy_g).unwrap().mean_all().unwrap())
-            .unwrap()
-            .add(&h2_gt.mul(&wh_g).unwrap().mean_all().unwrap())
-            .unwrap()
-            .backward()
-            .unwrap();
-        assert_close(g_gt.get(&f1_gt).unwrap(), g_r.get(&f1_r).unwrap(), 6e-4, 6e-4, "memory gpu f32 df1");
-        assert_close(g_gt.get(&h0_gt).unwrap(), g_r.get(&h0_r).unwrap(), 6e-4, 6e-4, "memory gpu f32 dh0");
+        assert_close(&y2_gt, &y2_r, 3e-4, "gpu train y2");
+        assert_close(&h2_gt, &h2_r, 3e-4, "gpu train h2");
+        let g_gt = bptt_loss(&y1_gt, &y2_gt, &h2_gt, &wy_g, &wh_g).backward().unwrap();
+        assert_close(g_gt.get(&f1_gt).unwrap(), g_r.get(&f1_r).unwrap(), 6e-4, "gpu df1");
+        assert_close(g_gt.get(&h0_gt).unwrap(), g_r.get(&h0_r).unwrap(), 6e-4, "gpu dh0");
         for ((name, pc), (_, pg)) in cell_cpu.named_parameters().into_iter().zip(cell_gpu.named_parameters())
         {
-            assert_close(
-                g_gt.get(&pg).unwrap(),
-                g_r.get(&pc).unwrap(),
-                8e-4,
-                8e-4,
-                &format!("memory gpu f32 grad {name}"),
-            );
+            assert_close(g_gt.get(&pg).unwrap(), g_r.get(&pc).unwrap(), 8e-4, &format!("gpu grad {name}"));
         }
 
         if folo_core::backend::computes_f16(dev) {
-            // GPU AMP training + GradScaler(65536.0).
             let f1_a = f1_g.to_dtype(DType::F16).unwrap().detach().requires_grad_();
             let h0_a = h0_g.to_dtype(DType::F16).unwrap().detach().requires_grad_();
             let (y1_a, h1_a) = with_autocast(true, || cell_gpu.forward(&f1_a, &h0_a).unwrap());
             assert_eq!((y1_a.dtype(), h1_a.dtype()), (DType::F16, DType::F16));
-            assert_close(&y1_a, &y1_r, 3e-2, 3e-2, "memory gpu amp y1");
-            assert_close(&h1_a, &h1_r, 3e-2, 3e-2, "memory gpu amp h1");
+            assert_close(&y1_a, &y1_r, 3e-2, "amp y1");
+            assert_close(&h1_a, &h1_r, 3e-2, "amp h1");
             let g_a = y1_a
                 .to_dtype(DType::F32)
                 .unwrap()
@@ -518,48 +442,34 @@ mod tests {
                 .backward()
                 .unwrap();
             for (name, p) in cell_gpu.named_parameters() {
-                let g = g_a.get(&p).unwrap_or_else(|| panic!("memory amp missing grad {name}"));
-                assert_eq!(g.dtype(), DType::F32, "memory amp grad dtype {name}");
-                let vals = g.to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-                assert!(vals.iter().all(|v| v.is_finite()), "memory amp non-finite grad {name}");
+                let g = g_a.get(&p).unwrap_or_else(|| panic!("amp missing grad {name}"));
+                assert_eq!(g.dtype(), DType::F32);
+                assert!(to_cpu_f32(g).iter().all(|v| v.is_finite()));
             }
 
-            // Pure F16 inference (both B=1 and B=2) plus mixed-dtype (feat: F16, h_prev: F32).
-            let mut cell_f16 = SpatialMemoryCell::new(16, 8, &mut Rng::seed(1501)).unwrap();
-            {
-                let _ng = no_grad();
-                for ((_, pc), (_, pf)) in
-                    cell_cpu.named_parameters().into_iter().zip(cell_f16.named_parameters())
-                {
-                    pf.copy_from(&pc).unwrap();
-                }
-            }
-            cell_f16.to_dtype(DType::F16).unwrap();
-            cell_f16.to_device(dev).unwrap();
+            let cell_f16 = clone_cell_to(&cell_cpu, dev, DType::F16);
             let _ng = no_grad();
-            let f1_b1_f16 = f1_g.narrow(0, 0, 1).unwrap().to_dtype(DType::F16).unwrap();
-            let h0_b1_f16 = h0_g.narrow(0, 0, 1).unwrap().to_dtype(DType::F16).unwrap();
-            let (y_f16_b1, h_f16_b1) = cell_f16.forward(&f1_b1_f16, &h0_b1_f16).unwrap();
-            assert_eq!((y_f16_b1.dtype(), h_f16_b1.dtype()), (DType::F16, DType::F16));
-            assert_close(&y_f16_b1, &y1_r.narrow(0, 0, 1).unwrap(), 3e-2, 3e-2, "memory gpu f16 B=1 y1");
-            assert_close(&h_f16_b1, &h1_r.narrow(0, 0, 1).unwrap(), 3e-2, 3e-2, "memory gpu f16 B=1 h1");
-
-            let f1_b2_f16 = f1_g.to_dtype(DType::F16).unwrap();
-            let h0_b2_f16 = h0_g.to_dtype(DType::F16).unwrap();
-            let (y_f16, h_f16) = cell_f16.forward(&f1_b2_f16, &h0_b2_f16).unwrap();
-            assert_eq!((y_f16.dtype(), h_f16.dtype()), (DType::F16, DType::F16));
-            assert_close(&y_f16, &y1_r, 3e-2, 3e-2, "memory gpu f16 B=2 y1");
-            assert_close(&h_f16, &h1_r, 3e-2, 3e-2, "memory gpu f16 B=2 h1");
-
-            // Mixed-dtype (feat: F16, h_prev: F32) aligns cleanly under pure F16 and AMP.
-            let (y_mix, h_mix) = cell_f16.forward(&f1_b2_f16, &h0_g).unwrap();
-            assert_eq!((y_mix.dtype(), h_mix.dtype()), (DType::F16, DType::F16));
-            assert_close(&y_mix, &y1_r, 3e-2, 3e-2, "memory gpu f16 mixed-h y1");
-            assert_close(&h_mix, &h1_r, 3e-2, 3e-2, "memory gpu f16 mixed-h h1");
-            let (y_amp_mix, h_amp_mix) = with_autocast(true, || cell_gpu.forward(&f1_b2_f16, &h0_g).unwrap());
-            assert_eq!((y_amp_mix.dtype(), h_amp_mix.dtype()), (DType::F16, DType::F16));
-            assert_close(&y_amp_mix, &y1_r, 3e-2, 3e-2, "memory gpu amp mixed-h y1");
-            assert_close(&h_amp_mix, &h1_r, 3e-2, 3e-2, "memory gpu amp mixed-h h1");
+            let (f1_f16, h0_f16) = (f1_g.to_dtype(DType::F16).unwrap(), h0_g.to_dtype(DType::F16).unwrap());
+            for (f_in, h_in, y_ref_in, h_ref_in, tag) in [
+                (
+                    f1_f16.narrow(0, 0, 1).unwrap(),
+                    h0_f16.narrow(0, 0, 1).unwrap(),
+                    y1_r.narrow(0, 0, 1).unwrap(),
+                    h1_r.narrow(0, 0, 1).unwrap(),
+                    "f16 B=1",
+                ),
+                (f1_f16.clone(), h0_f16, y1_r.clone(), h1_r.clone(), "f16 B=2"),
+                (f1_f16.clone(), h0_g.clone(), y1_r.clone(), h1_r.clone(), "f16 mixed-h"),
+            ] {
+                let (yf, hf) = cell_f16.forward(&f_in, &h_in).unwrap();
+                assert_eq!((yf.dtype(), hf.dtype()), (DType::F16, DType::F16), "{tag}");
+                assert_close(&yf, &y_ref_in, 3e-2, tag);
+                assert_close(&hf, &h_ref_in, 3e-2, tag);
+            }
+            let (ym, hm) = with_autocast(true, || cell_gpu.forward(&f1_f16, &h0_g).unwrap());
+            assert_eq!((ym.dtype(), hm.dtype()), (DType::F16, DType::F16));
+            assert_close(&ym, &y1_r, 3e-2, "amp mixed-h y1");
+            assert_close(&hm, &h1_r, 3e-2, "amp mixed-h h1");
         }
     }
 }

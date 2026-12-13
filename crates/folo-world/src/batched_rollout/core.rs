@@ -13,8 +13,9 @@ use folo_gpu::ForwardPlans;
 use super::BatchedNoiseMode;
 use super::helpers::{
     build_batched_action_history, build_single_action_history, checked_shape_bytes,
-    empty_batched_action_history, ensure_tight_dense, init_batched_memory, prepare_action_batch_tensor,
-    tile_batch, validate_action_history, validate_memory,
+    empty_batched_action_history, encode_context_rgb, ensure_tight_dense, init_batched_memory,
+    prepare_action_batch_tensor, tile_batch, validate_action_history, validate_memory,
+    validate_rollout_model, validate_state_context, validate_step_memory,
 };
 use super::state::{BatchedRolloutState, BatchedRolloutStep};
 use crate::codec::{images_batch_to_context_tensor, images_to_context_tensor};
@@ -54,33 +55,7 @@ impl BatchedRolloutCore {
         let device = model.device();
         let dtype = model.weight_dtype();
         let cfg = model.config();
-        let codec = model.codec();
-        let c_z = codec.latent_channels();
-        let ds = codec.spatial_downsample();
-        if c_z == 0 || ds == 0 {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutEngine::new: codec latent_channels ({c_z}) and spatial_downsample ({ds}) must be >= 1"
-            )));
-        }
-        if c_z != cfg.latent_channels {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutEngine::new: codec latent_channels ({c_z}) != model.config().latent_channels ({}); wrap latent backbones with a paired SpatialCodec (e.g. LatentFlowWorldModel)",
-                cfg.latent_channels
-            )));
-        }
-        if cfg.latent_space && codec.is_pixel_identity() {
-            return Err(WorldError::Invalid(
-                "BatchedRolloutEngine::new: latent-space model (latent_space=true) cannot run with PixelIdentityCodec; pair it with a SpatialCodec via LatentFlowWorldModel".into(),
-            ));
-        }
-        let [w, h] = cfg.image_size;
-        if !(w as usize).is_multiple_of(ds) || !(h as usize).is_multiple_of(ds) {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutEngine::new: image_size [{w}, {h}] must be divisible by codec spatial_downsample {ds}"
-            )));
-        }
-        let latent_h = (h as usize) / ds;
-        let latent_w = (w as usize) / ds;
+        let (c_z, _ds, latent_h, latent_w) = validate_rollout_model(model, "BatchedRolloutEngine::new")?;
         let ctx_c = c_z.checked_mul(cfg.context_len).ok_or_else(|| {
             WorldError::Invalid(format!(
                 "BatchedRolloutEngine::new: context channels {c_z} * {} overflows",
@@ -177,63 +152,32 @@ impl BatchedRolloutCore {
             )));
         }
         let cfg = model.config();
-        let codec = model.codec();
-        let c_z = codec.latent_channels();
-        let ds = codec.spatial_downsample();
         let ctx_rgb =
             images_to_context_tensor(frames, cfg.context_len, cfg.image_size, self.device, self.dtype)?;
+        let single_ctx = encode_context_rgb(model, ctx_rgb, 1, self.device, self.dtype, false)?;
         let _ng = no_grad();
-        with_autocast(false, || -> Result<()> {
-            let mut single_ctx = if codec.is_pixel_identity() {
-                ctx_rgb
-            } else {
-                let [w, h] = cfg.image_size;
-                let pixels_01 = ctx_rgb
-                    .reshape([cfg.context_len, 3, h as usize, w as usize])?
-                    .add_scalar(1.0)?
-                    .mul_scalar(0.5)?;
-                let latents = codec.encode(&pixels_01)?;
-                let (lb, lc, lh, lw) = latents.dims4()?;
-                if lb != cfg.context_len || lc != c_z || lh != (h as usize) / ds || lw != (w as usize) / ds {
-                    return Err(WorldError::Invalid(format!(
-                        "codec::encode returned {:?}, expected [{}, {c_z}, {}, {}]",
-                        latents.dims(),
-                        cfg.context_len,
-                        (h as usize) / ds,
-                        (w as usize) / ds
-                    )));
-                }
-                latents.reshape([1, c_z * cfg.context_len, lh, lw])?
-            };
-            if single_ctx.dtype() != self.dtype {
-                single_ctx = single_ctx.to_dtype(self.dtype)?;
-            }
-            if single_ctx.device() != self.device {
-                single_ctx = single_ctx.to_device(self.device)?;
-            }
-            let single_ah = build_single_action_history(
-                &cfg.action,
-                cfg.context_len,
-                context_actions,
-                self.dtype,
-                self.device,
-            )?;
-            let b = self.state.batch_size;
-            let context = tile_batch(&single_ctx, b)?;
-            let action_history = tile_batch(&single_ah, b)?;
-            let (_, _, h, w) = context.dims4()?;
-            let memory = init_batched_memory(model, b, [h, w], self.dtype, self.device)?;
-            self.state = BatchedRolloutState {
-                context,
-                action_history,
-                memory,
-                batch_size: b,
-                step: 0,
-                seed: seed.unwrap_or(self.state.seed),
-                rng_counter: 0,
-            };
-            Ok(())
-        })
+        let single_ah = build_single_action_history(
+            &cfg.action,
+            cfg.context_len,
+            context_actions,
+            self.dtype,
+            self.device,
+        )?;
+        let b = self.state.batch_size;
+        let context = tile_batch(&single_ctx, b)?;
+        let action_history = tile_batch(&single_ah, b)?;
+        let (_, _, h, w) = context.dims4()?;
+        let memory = init_batched_memory(model, b, [h, w], self.dtype, self.device)?;
+        self.state = BatchedRolloutState {
+            context,
+            action_history,
+            memory,
+            batch_size: b,
+            step: 0,
+            seed: seed.unwrap_or(self.state.seed),
+            rng_counter: 0,
+        };
+        Ok(())
     }
 
     /// Encode `B` distinct episodes' visual contexts and chronological action histories in a single
@@ -267,9 +211,6 @@ impl BatchedRolloutCore {
             action_slices.push(context_actions);
         }
         let cfg = model.config();
-        let codec = model.codec();
-        let c_z = codec.latent_channels();
-        let ds = codec.spatial_downsample();
         let ctx_rgb = images_batch_to_context_tensor(
             &frame_slices,
             cfg.context_len,
@@ -277,61 +218,27 @@ impl BatchedRolloutCore {
             self.device,
             self.dtype,
         )?;
+        let context = encode_context_rgb(model, ctx_rgb, b, self.device, self.dtype, true)?;
         let _ng = no_grad();
-        with_autocast(false, || -> Result<()> {
-            let mut context = if codec.is_pixel_identity() {
-                ctx_rgb
-            } else {
-                let [w, h] = cfg.image_size;
-                let total_frames = b.checked_mul(cfg.context_len).ok_or_else(|| {
-                    WorldError::Invalid(format!(
-                        "BatchedRolloutCore::reset_batch_frames_with_actions: batch {b} * context_len {} overflows",
-                        cfg.context_len
-                    ))
-                })?;
-                let pixels_01 = ctx_rgb
-                    .reshape([total_frames, 3, h as usize, w as usize])?
-                    .add_scalar(1.0)?
-                    .mul_scalar(0.5)?;
-                let latents = codec.encode(&pixels_01)?;
-                let (lb, lc, lh, lw) = latents.dims4()?;
-                if lb != total_frames || lc != c_z || lh != (h as usize) / ds || lw != (w as usize) / ds {
-                    return Err(WorldError::Invalid(format!(
-                        "codec::encode returned {:?}, expected [{total_frames}, {c_z}, {}, {}]",
-                        latents.dims(),
-                        (h as usize) / ds,
-                        (w as usize) / ds
-                    )));
-                }
-                latents.reshape([b, c_z * cfg.context_len, lh, lw])?
-            };
-            context = ensure_tight_dense(&context)?;
-            if context.dtype() != self.dtype {
-                context = context.to_dtype(self.dtype)?;
-            }
-            if context.device() != self.device {
-                context = context.to_device(self.device)?;
-            }
-            let action_history = build_batched_action_history(
-                &cfg.action,
-                cfg.context_len,
-                &action_slices,
-                self.dtype,
-                self.device,
-            )?;
-            let (_, _, h, w) = context.dims4()?;
-            let memory = init_batched_memory(model, b, [h, w], self.dtype, self.device)?;
-            self.state = BatchedRolloutState {
-                context,
-                action_history,
-                memory,
-                batch_size: b,
-                step: 0,
-                seed: seed.unwrap_or(self.state.seed),
-                rng_counter: 0,
-            };
-            Ok(())
-        })
+        let action_history = build_batched_action_history(
+            &cfg.action,
+            cfg.context_len,
+            &action_slices,
+            self.dtype,
+            self.device,
+        )?;
+        let (_, _, h, w) = context.dims4()?;
+        let memory = init_batched_memory(model, b, [h, w], self.dtype, self.device)?;
+        self.state = BatchedRolloutState {
+            context,
+            action_history,
+            memory,
+            batch_size: b,
+            step: 0,
+            seed: seed.unwrap_or(self.state.seed),
+            rng_counter: 0,
+        };
+        Ok(())
     }
 
     pub(crate) fn reset_from_rollout_state<W: WorldModel>(
@@ -341,26 +248,14 @@ impl BatchedRolloutCore {
     ) -> Result<()> {
         let cfg = model.config();
         let expected_c = model.codec().latent_channels() * cfg.context_len;
-        let (sb, c, h, w) = state.context.dims4().map_err(|_| {
-            WorldError::Invalid(format!(
-                "BatchedRolloutEngine::reset_from_rollout_state: invalid context shape {:?}",
-                state.context.dims()
-            ))
-        })?;
-        if sb != 1 || c != expected_c || h == 0 || w == 0 {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutEngine::reset_from_rollout_state: context shape [{sb}, {c}, {h}, {w}] does not match [1, {expected_c}, H>0, W>0]"
-            )));
-        }
-        if state.context.device() != self.device || state.context.dtype() != self.dtype {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutEngine::reset_from_rollout_state: state ({:?}, {}) does not match engine ({:?}, {})",
-                state.context.device(),
-                state.context.dtype(),
-                self.device,
-                self.dtype
-            )));
-        }
+        let (h, w) = validate_state_context(
+            &state.context,
+            1,
+            expected_c,
+            self.device,
+            self.dtype,
+            "BatchedRolloutEngine::reset_from_rollout_state",
+        )?;
         validate_action_history(
             &state.action_history,
             &cfg.action,
@@ -504,26 +399,14 @@ impl BatchedRolloutCore {
         }
         let cfg = model.config();
         let expected_c = model.codec().latent_channels() * cfg.context_len;
-        let (cb, c, h, w) = state.context.dims4().map_err(|_| {
-            WorldError::Invalid(format!(
-                "BatchedRolloutEngine::restore_state: invalid context shape {:?}",
-                state.context.dims()
-            ))
-        })?;
-        if cb != b || c != expected_c || h == 0 || w == 0 {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutEngine::restore_state: context shape [{cb}, {c}, {h}, {w}] does not match [{b}, {expected_c}, H>0, W>0]"
-            )));
-        }
-        if state.context.device() != self.device || state.context.dtype() != self.dtype {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutEngine::restore_state: state ({:?}, {}) does not match engine ({:?}, {})",
-                state.context.device(),
-                state.context.dtype(),
-                self.device,
-                self.dtype
-            )));
-        }
+        let (h, w) = validate_state_context(
+            &state.context,
+            b,
+            expected_c,
+            self.device,
+            self.dtype,
+            "BatchedRolloutEngine::restore_state",
+        )?;
         validate_action_history(
             &state.action_history,
             &cfg.action,
@@ -845,36 +728,15 @@ impl BatchedRolloutCore {
                     out.push(full_action);
                     mask |= SLOT_NEXT_ACT_HIST;
                 }
-                match (expected_mem_shape, sampled.memory) {
-                    (Some(exp_shape), Some(next_mem)) => {
-                        if next_mem.dims() != exp_shape || next_mem.device() != engine_device {
-                            return Err(WorldError::Invalid(format!(
-                                "BatchedRolloutEngine::step_batch: model returned memory ({:?}, {:?}), expected ({exp_shape:?}, {:?})",
-                                next_mem.dims(),
-                                next_mem.device(),
-                                engine_device,
-                            )));
-                        }
-                        let next_mem = if next_mem.dtype() == engine_dtype {
-                            next_mem
-                        } else {
-                            next_mem.to_dtype(engine_dtype)?
-                        };
-                        out.push(next_mem);
-                        mask |= SLOT_NEXT_MEMORY;
-                    }
-                    (Some(exp_shape), None) => {
-                        return Err(WorldError::Invalid(format!(
-                            "BatchedRolloutEngine::step_batch: stateful model omitted memory_out (expected {exp_shape:?})"
-                        )));
-                    }
-                    (None, Some(next_mem)) => {
-                        return Err(WorldError::Invalid(format!(
-                            "BatchedRolloutEngine::step_batch: stateless model unexpectedly returned memory_out {:?}",
-                            next_mem.dims()
-                        )));
-                    }
-                    (None, None) => {}
+                if let Some(next_mem) = validate_step_memory(
+                    expected_mem_shape,
+                    sampled.memory,
+                    engine_device,
+                    engine_dtype,
+                    "BatchedRolloutEngine::step_batch",
+                )? {
+                    out.push(next_mem);
+                    mask |= SLOT_NEXT_MEMORY;
                 }
                 if let Some(prev) = expected_mask
                     && prev != mask

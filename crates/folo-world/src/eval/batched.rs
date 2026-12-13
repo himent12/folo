@@ -71,6 +71,74 @@ fn default_valid_action(cfg: &WorldActionConfig) -> Action {
     }
 }
 
+fn pad_actions(actions: &mut Vec<Action>, target: usize, dummy: &Action) {
+    while actions.len() < target {
+        actions.push(dummy.clone());
+    }
+}
+
+pub(super) type EnvPrefix = (
+    Box<dyn Environment>,
+    folo_data::world::ActionSpace,
+    Rng,
+    ScriptedPolicy,
+    folo_data::world::StepInfo,
+    Vec<Image>,
+    Vec<Action>,
+    bool,
+);
+
+/// Reset a built-in environment and roll out `ctx_len - 1` scripted prefix steps.
+pub(super) fn warmup_env_prefix(
+    env_name: &str,
+    env_cfg: &EnvConfig,
+    ep_seed: u64,
+    pol_seed_parts: &[u64],
+    ctx_len: usize,
+) -> Result<EnvPrefix> {
+    let mut env = create_env(env_name, env_cfg.clone())?;
+    let space = env.action_space();
+    let mut pol_rng = Rng::derive(pol_seed_parts);
+    let mut policy = ScriptedPolicy::new(PolicyKind::default());
+    policy.reset();
+    let init = env.reset(ep_seed);
+    let mut ctx_frames = Vec::with_capacity(ctx_len);
+    let mut ctx_actions = Vec::with_capacity(ctx_len.saturating_sub(1));
+    ctx_frames.push(init.frame);
+    let mut cur_info = init.info;
+    let mut prefix_terminated = matches!(init.done, DoneFlag::Terminated);
+    for _ in 0..ctx_len.saturating_sub(1) {
+        let a = policy.act(env_name, &space, &cur_info, &mut pol_rng);
+        let step_out = env.step(&a);
+        if matches!(step_out.done, DoneFlag::Terminated) {
+            prefix_terminated = true;
+        }
+        ctx_actions.push(a);
+        ctx_frames.push(step_out.frame);
+        cur_info = step_out.info;
+    }
+    Ok((env, space, pol_rng, policy, cur_info, ctx_frames, ctx_actions, prefix_terminated))
+}
+
+pub(super) fn load_dataset_context(
+    ds: &dyn WorldDataset,
+    q: &QualifiedEpisode,
+    space: &folo_data::world::ActionSpace,
+    start: usize,
+    ctx_len: usize,
+    target_size: [u32; 2],
+) -> Result<(Vec<Image>, Vec<Action>)> {
+    let mut ctx_frames = Vec::with_capacity(ctx_len);
+    let mut ctx_actions = Vec::with_capacity(ctx_len.saturating_sub(1));
+    for k in 0..ctx_len {
+        ctx_frames.push(fit_frame(ds.get_frame(q.ep, start + k)?, target_size));
+        if k + 1 < ctx_len {
+            ctx_actions.push(extract_action(&q.trans, space, start + k));
+        }
+    }
+    Ok((ctx_frames, ctx_actions))
+}
+
 /// Construct a `[B, C_z, H_z, W_z]` device-resident Philox noise batch whose `i`-th slice matches
 /// `RolloutEngine` seeded with `seeds[i]` at `rng_counter`.
 ///
@@ -171,32 +239,16 @@ pub(super) fn evaluate_env_episodes_batched<W: WorldModel>(
 
         let mut slots = Vec::with_capacity(active_len);
         for ep_idx in ep_start..ep_end {
-            let mut env = create_env(env_name, env_cfg.clone())?;
-            let space = env.action_space();
             let ep_seed = mix_seed(&[cfg.seed, 0xE7A1_0001, ep_idx as u64]);
-            let mut pol_rng = Rng::derive(&[cfg.seed, 0xE7A1_0002, ep_idx as u64]);
-            let mut policy = ScriptedPolicy::new(PolicyKind::default());
-            policy.reset();
-
-            let init = env.reset(ep_seed);
-            let mut ctx_frames = Vec::with_capacity(ctx_len);
-            let mut ctx_actions = Vec::with_capacity(ctx_len.saturating_sub(1));
-            ctx_frames.push(init.frame);
-            let mut cur_info = init.info;
-            let mut prefix_terminated = matches!(init.done, DoneFlag::Terminated);
-            for _ in 0..ctx_len.saturating_sub(1) {
-                let a = policy.act(env_name, &space, &cur_info, &mut pol_rng);
-                let step_out = env.step(&a);
-                if matches!(step_out.done, DoneFlag::Terminated) {
-                    prefix_terminated = true;
-                }
-                ctx_actions.push(a);
-                ctx_frames.push(step_out.frame);
-                cur_info = step_out.info;
-            }
+            let (env, space, pol_rng, policy, cur_info, ctx_frames, ctx_actions, prefix_terminated) =
+                warmup_env_prefix(
+                    env_name,
+                    env_cfg,
+                    ep_seed,
+                    &[cfg.seed, 0xE7A1_0002, ep_idx as u64],
+                    ctx_len,
+                )?;
             let ctx_last = ctx_frames.last().expect("non-empty").clone();
-            let pred_prev = ctx_last.clone();
-            let gt_prev = ctx_last.clone();
             slots.push(EnvSlot {
                 env,
                 space,
@@ -205,9 +257,9 @@ pub(super) fn evaluate_env_episodes_batched<W: WorldModel>(
                 cur_info,
                 ctx_frames,
                 ctx_actions,
+                pred_prev: ctx_last.clone(),
+                gt_prev: ctx_last.clone(),
                 ctx_last,
-                pred_prev,
-                gt_prev,
                 gt_already_terminated: prefix_terminated,
                 rollout_seed: mix_seed(&[cfg.seed, ep_idx as u64]),
             });
@@ -239,9 +291,7 @@ pub(super) fn evaluate_env_episodes_batched<W: WorldModel>(
                 step_actions.push(a);
                 gts.push(gt);
             }
-            while step_actions.len() < padded_b {
-                step_actions.push(dummy_action.clone());
-            }
+            pad_actions(&mut step_actions, padded_b, &dummy_action);
 
             let t0 = out.timer.mark();
             let z0 = build_per_branch_z0(model, &seeds, step_i as u64, &cfg.sample, device, dtype)?;
@@ -339,25 +389,14 @@ pub(super) fn evaluate_env_counterfactuals_batched<W: WorldModel>(
 
         let mut pairs = Vec::with_capacity(active_pairs);
         for pair_idx in pair_start..pair_end {
-            let mut env = create_env(env_name, env_cfg.clone())?;
-            let space = env.action_space();
             let ep_seed = mix_seed(&[cfg.seed, 0xCF01_0001, pair_idx as u64]);
-            let mut pol_rng = Rng::derive(&[cfg.seed, 0xCF01_0002, pair_idx as u64]);
-            let mut policy = ScriptedPolicy::new(PolicyKind::default());
-            policy.reset();
-
-            let init = env.reset(ep_seed);
-            let mut ctx_frames = Vec::with_capacity(ctx_len);
-            let mut ctx_actions = Vec::with_capacity(ctx_len.saturating_sub(1));
-            ctx_frames.push(init.frame);
-            let mut cur_info = init.info;
-            for _ in 0..ctx_len.saturating_sub(1) {
-                let a = policy.act(env_name, &space, &cur_info, &mut pol_rng);
-                let out = env.step(&a);
-                ctx_actions.push(a);
-                ctx_frames.push(out.frame);
-                cur_info = out.info;
-            }
+            let (env, space, _, _, _, ctx_frames, ctx_actions, _) = warmup_env_prefix(
+                env_name,
+                env_cfg,
+                ep_seed,
+                &[cfg.seed, 0xCF01_0002, pair_idx as u64],
+                ctx_len,
+            )?;
 
             let (a1, a2) = pair_actions(&space, pair_idx);
             let mut gt_env1 = env.clone_box();
@@ -544,14 +583,7 @@ pub(super) fn evaluate_dataset_batched<W: WorldModel>(
         let mut any_has_rew = false;
         let mut any_has_done = false;
         for (offset, q) in qualifying[chunk_start..chunk_end].iter().enumerate() {
-            let mut ctx_frames = Vec::with_capacity(ctx_len);
-            let mut ctx_actions = Vec::with_capacity(ctx_len.saturating_sub(1));
-            for k in 0..ctx_len {
-                ctx_frames.push(fit_frame(ds.get_frame(q.ep, k)?, target_size));
-                if k + 1 < ctx_len {
-                    ctx_actions.push(extract_action(&q.trans, space, k));
-                }
-            }
+            let (ctx_frames, ctx_actions) = load_dataset_context(ds, q, space, 0, ctx_len, target_size)?;
             let ctx_last = ctx_frames.last().expect("non-empty").clone();
             let has_rew = ds.has_rewards() && q.trans.rewards.is_some();
             let has_done = ds.has_dones() && q.trans.dones.is_some();
@@ -609,9 +641,7 @@ pub(super) fn evaluate_dataset_batched<W: WorldModel>(
                 step_actions.push(extract_action(&q.trans, space, t_idx));
                 gt_frames.push(fit_frame(ds.get_frame(q.ep, ctx_len + step_i)?, target_size));
             }
-            while step_actions.len() < padded_b {
-                step_actions.push(dummy_action.clone());
-            }
+            pad_actions(&mut step_actions, padded_b, &dummy_action);
 
             let t0 = timer.mark();
             let z0 = build_per_branch_z0(model, &seeds, step_i as u64, &cfg.sample, device, dtype)?;
@@ -687,55 +717,45 @@ pub(super) fn evaluate_dataset_batched<W: WorldModel>(
                 }
             }
             if !eligible_acs.is_empty() {
-                if is_gpu || eligible_acs.len() == padded_b {
-                    let core = pool.get_or_create(model, padded_b, seeds[0])?;
-                    core.restore_state(model, init_state)?;
-                    let mut alt_actions = vec![dummy_action.clone(); padded_b];
-                    for (slot_idx, _, _, alt) in &eligible_acs {
-                        alt_actions[*slot_idx] = alt.clone();
-                    }
-                    let alt_step =
-                        core.step_batch_inner(model, &alt_actions, Some(z0_first), &cfg.sample, true)?;
-                    let alt_frames = alt_step.frame_images_checked()?;
-                    for (slot_idx, gt1, pred1, _) in &eligible_acs {
-                        let (is_finite, ref pred_alt) = alt_frames[*slot_idx];
-                        if is_finite {
-                            let div = l1(pred1, pred_alt)?;
-                            acs_div_sum += div;
-                            if l1(pred1, gt1)? < l1(pred_alt, gt1)? {
-                                acs_acc_hits += 1;
-                            }
+                let (alt_frames, indexed_by_slot): (Vec<(bool, Image)>, bool) =
+                    if is_gpu || eligible_acs.len() == padded_b {
+                        let core = pool.get_or_create(model, padded_b, seeds[0])?;
+                        core.restore_state(model, init_state)?;
+                        let mut alt_actions = vec![dummy_action.clone(); padded_b];
+                        for (slot_idx, _, _, alt) in &eligible_acs {
+                            alt_actions[*slot_idx] = alt.clone();
                         }
-                        acs_pairs += 1;
-                    }
-                } else {
-                    let sub_slots: Vec<usize> = eligible_acs.iter().map(|(idx, _, _, _)| *idx).collect();
-                    let sub_state = gather_state_subset(&init_state, &sub_slots)?;
-                    let sub_z0 = {
-                        let _ng = no_grad();
-                        let ids: Vec<u32> = sub_slots.iter().map(|&s| s as u32).collect();
-                        let idx = Tensor::from_vec(ids, [sub_slots.len()])?;
-                        z0_first.index_select(0, &idx)?
+                        let all_frames = core
+                            .step_batch_inner(model, &alt_actions, Some(z0_first), &cfg.sample, true)?
+                            .frame_images_checked()?;
+                        (all_frames, true)
+                    } else {
+                        let sub_slots: Vec<usize> = eligible_acs.iter().map(|(idx, _, _, _)| *idx).collect();
+                        let sub_state = gather_state_subset(&init_state, &sub_slots)?;
+                        let sub_z0 = {
+                            let _ng = no_grad();
+                            let ids: Vec<u32> = sub_slots.iter().map(|&s| s as u32).collect();
+                            let idx = Tensor::from_vec(ids, [sub_slots.len()])?;
+                            z0_first.index_select(0, &idx)?
+                        };
+                        let alt_actions: Vec<Action> =
+                            eligible_acs.iter().map(|(_, _, _, alt)| alt.clone()).collect();
+                        let sub_core = pool.get_or_create(model, sub_slots.len(), seeds[sub_slots[0]])?;
+                        sub_core.restore_state(model, sub_state)?;
+                        let sub_frames = sub_core
+                            .step_batch_inner(model, &alt_actions, Some(sub_z0), &cfg.sample, true)?
+                            .frame_images_checked()?;
+                        (sub_frames, false)
                     };
-                    let alt_actions: Vec<Action> =
-                        eligible_acs.iter().map(|(_, _, _, alt)| alt.clone()).collect();
-                    let sub_core = pool.get_or_create(model, sub_slots.len(), seeds[sub_slots[0]])?;
-                    sub_core.restore_state(model, sub_state)?;
-                    let alt_step =
-                        sub_core.step_batch_inner(model, &alt_actions, Some(sub_z0), &cfg.sample, true)?;
-                    let alt_frames = alt_step.frame_images_checked()?;
-                    for ((_, gt1, pred1, _), (is_finite, pred_alt)) in
-                        eligible_acs.iter().zip(alt_frames.iter())
-                    {
-                        if *is_finite {
-                            let div = l1(pred1, pred_alt)?;
-                            acs_div_sum += div;
-                            if l1(pred1, gt1)? < l1(pred_alt, gt1)? {
-                                acs_acc_hits += 1;
-                            }
+                for (i, (slot_idx, gt1, pred1, _)) in eligible_acs.iter().enumerate() {
+                    let (is_finite, pred_alt) = &alt_frames[if indexed_by_slot { *slot_idx } else { i }];
+                    if *is_finite {
+                        acs_div_sum += l1(pred1, pred_alt)?;
+                        if l1(pred1, gt1)? < l1(pred_alt, gt1)? {
+                            acs_acc_hits += 1;
                         }
-                        acs_pairs += 1;
                     }
+                    acs_pairs += 1;
                 }
             }
         }
@@ -785,15 +805,8 @@ pub(super) fn evaluate_dataset_batched<W: WorldModel>(
             for probe in probe_chunk {
                 let q = &qualifying[probe.qual_idx];
                 any_has_rew |= probe.has_rew;
-                let mut probe_ctx_frames = Vec::with_capacity(ctx_len);
-                let mut probe_ctx_actions = Vec::with_capacity(ctx_len.saturating_sub(1));
-                for k in 0..ctx_len {
-                    probe_ctx_frames
-                        .push(fit_frame(ds.get_frame(probe.ep, probe.probe_ctx_start + k)?, target_size));
-                    if k + 1 < ctx_len {
-                        probe_ctx_actions.push(extract_action(&q.trans, space, probe.probe_ctx_start + k));
-                    }
-                }
+                let (probe_ctx_frames, probe_ctx_actions) =
+                    load_dataset_context(ds, q, space, probe.probe_ctx_start, ctx_len, target_size)?;
                 ctx_frames_all.push(probe_ctx_frames);
                 ctx_actions_all.push(probe_ctx_actions);
                 seeds.push(mix_seed(&[cfg.seed, 0x7E43_0001, probe.ep as u64]));

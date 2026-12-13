@@ -8,7 +8,10 @@ use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, Module, RoPE2d, ch
 
 use super::blocks::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, RewardDoneHead};
 use super::memory::SpatialMemoryCell;
-use super::{VelocityOutput, WorldModel, match_dtype};
+use super::{
+    VelocityOutput, WorldModel, match_dtype, prepare_spatial_memory_input, world_to_nn_err,
+    x1_residual_velocity,
+};
 use crate::config::WorldModelConfig;
 use crate::error::{Result, WorldError};
 
@@ -103,14 +106,6 @@ fn run_attn_block(
         Ok(checkpoint_module(&pair, &[x], move |xs| b.forward(&xs[0], r.as_ref()).map_err(world_to_nn_err))?)
     } else {
         block.forward(x, rope.as_ref())
-    }
-}
-
-fn world_to_nn_err(e: WorldError) -> folo_nn::Error {
-    match e {
-        WorldError::Core(c) => folo_nn::Error::Core(c),
-        WorldError::Nn(n) => n,
-        other => folo_nn::Error::Invalid(other.to_string()),
     }
 }
 
@@ -394,26 +389,13 @@ impl WorldModel for FlowWorldModel {
         let mid1 = run_res_block(&self.mid_res1, &feat, &cond, ckpt)?;
         let (mid1, memory_out) = match &self.spatial_memory {
             Some(cell) => {
-                let expected = [b, self.config.memory_channels, h / 8, w / 8];
-                let h_in = match memory {
-                    Some(h_prev) => {
-                        if h_prev.dims() != expected {
-                            return Err(WorldError::Invalid(format!(
-                                "FlowWorldModel: memory shape {:?} does not match expected {expected:?}",
-                                h_prev.dims()
-                            )));
-                        }
-                        if h_prev.device() != mid1.device() {
-                            return Err(WorldError::Invalid(format!(
-                                "FlowWorldModel: memory device {:?} does not match model device {:?}",
-                                h_prev.device(),
-                                mid1.device()
-                            )));
-                        }
-                        h_prev.clone()
-                    }
-                    None => Tensor::zeros_with(expected, mid1.dtype(), mid1.device())?,
-                };
+                let h_in = prepare_spatial_memory_input(
+                    memory,
+                    [b, self.config.memory_channels, h / 8, w / 8],
+                    mid1.dtype(),
+                    mid1.device(),
+                    "FlowWorldModel",
+                )?;
                 let (fused, h_next) = cell.forward(&mid1, &h_in)?;
                 (fused, Some(h_next))
             }
@@ -449,19 +431,7 @@ impl WorldModel for FlowWorldModel {
             None => (None, None),
         };
         let delta = self.out_conv.forward(&feat)?;
-
-        // Rectified-Flow x1-residual parameterization (JiT / DIAMOND-style pixel skip):
-        //   x1_hat = (1 - tau) * c_last + delta,   v = (x1_hat - x_t) / max(1 - t, 0.05)
-        // With zero-init `out_conv`, initial trajectories flow directly to `c_last`, and `delta`
-        // only has to model the noise-free physical frame change `x1 - c_last`.
-        let out_dt = delta.dtype();
-        let c_last = context.narrow(1, c_z * (self.config.context_len - 1), c_z)?;
-        let c_last = match_dtype(&c_last, out_dt)?;
-        let x_t_c = match_dtype(x_t, out_dt)?;
-        let keep_ctx = match_dtype(&tau.reshape([b, 1, 1, 1])?.rsub_scalar(1.0)?, out_dt)?;
-        let x1_hat = c_last.mul(&keep_ctx)?.add(&delta)?;
-        let denom = match_dtype(&t.reshape([b, 1, 1, 1])?.rsub_scalar(1.0)?.maximum_scalar(0.05)?, out_dt)?;
-        let velocity = x1_hat.sub(&x_t_c)?.div(&denom)?;
+        let velocity = x1_residual_velocity(&delta, context, x_t, t, tau, b, c_z, self.config.context_len)?;
         Ok(VelocityOutput { velocity, reward, done_logits, memory_out })
     }
 }

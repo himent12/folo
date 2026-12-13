@@ -43,9 +43,9 @@ use crate::rollout::RolloutState;
 use crate::sampler::SampleConfig;
 
 use self::beam::{BeamWarmStart, branch_factor, plan_beam};
-use self::cem::{CemWarmStart, plan_cem};
+use self::cem::{DistWarmStart, plan_cem};
 use self::exhaustive::plan_exhaustive;
-use self::mppi::{MppiWarmStart, plan_mppi};
+use self::mppi::plan_mppi;
 
 pub use self::scoring::{BranchScoreContext, BranchScorer, StepScore, TrajectoryAccumulator};
 pub use self::value_bootstrap::ValueBootstrappedScorer;
@@ -405,24 +405,22 @@ pub struct PlanResult {
 #[derive(Debug, Clone)]
 enum WarmStartState {
     Beam(BeamWarmStart),
-    Cem(CemWarmStart),
-    Mppi(MppiWarmStart),
+    Cem(DistWarmStart),
+    Mppi(DistWarmStart),
 }
 
 impl WarmStartState {
     fn shift(&mut self, action_space: &ActionSpace) {
         match self {
             Self::Beam(b) => b.shift(action_space),
-            Self::Cem(c) => c.shift(action_space),
-            Self::Mppi(m) => m.shift(action_space),
+            Self::Cem(d) | Self::Mppi(d) => d.shift(action_space),
         }
     }
 
     fn nominal_sequence(&self) -> Vec<Action> {
         match self {
             Self::Beam(b) => b.nominal.clone(),
-            Self::Cem(c) => c.nominal_sequence(),
-            Self::Mppi(m) => m.nominal_sequence(),
+            Self::Cem(d) | Self::Mppi(d) => d.nominal_sequence(),
         }
     }
 }
@@ -577,48 +575,35 @@ impl<W: WorldModel> WorldPlanner<W> {
 
     /// Plan from a single-stream [`RolloutState`] (carrying forward its context frames, action
     /// history, optional recurrent spatial memory, and Philox RNG stream with zero pixel
-    /// re-encoding).
-    ///
-    /// Transactional on error: if reset or planning fails, the underlying engine state, warm-start
-    /// cache, and step counter are restored to their pre-call values.
+    /// re-encoding). Transactional on error.
     pub fn plan_from_state(&mut self, state: &RolloutState) -> Result<PlanResult> {
-        let prev_engine = self.engine.fork_state();
-        let res = (|| -> Result<PlanResult> {
-            self.engine.reset_from_rollout_state(state)?;
-            let root_state = self.engine.fork_state();
-            self.plan_from_batched_root(&root_state, None)
-        })();
-        if res.is_err() {
-            let _ = self.engine.restore_state(prev_engine);
-        }
-        res
+        self.plan_from_state_inner(state, None)
     }
 
     /// Plan from a single-stream [`RolloutState`] using a custom [`BranchScorer`] callback/closure.
-    ///
-    /// Transactional on error: if reset or planning fails, the underlying engine state, warm-start
-    /// cache, and step counter are restored to their pre-call values.
+    /// Transactional on error.
     pub fn plan_from_state_with_scorer<S: BranchScorer>(
         &mut self,
         state: &RolloutState,
         scorer: &mut S,
     ) -> Result<PlanResult> {
-        let prev_engine = self.engine.fork_state();
-        let res = (|| -> Result<PlanResult> {
-            self.engine.reset_from_rollout_state(state)?;
-            let root_state = self.engine.fork_state();
-            self.plan_from_batched_root(&root_state, Some(scorer))
-        })();
-        if res.is_err() {
-            let _ = self.engine.restore_state(prev_engine);
-        }
-        res
+        self.plan_from_state_inner(state, Some(scorer))
+    }
+
+    fn plan_from_state_inner<'a>(
+        &mut self,
+        state: &RolloutState,
+        scorer: Option<&mut (dyn BranchScorer + 'a)>,
+    ) -> Result<PlanResult> {
+        self.run_transactional(|this| {
+            this.engine.reset_from_rollout_state(state)?;
+            let root_state = this.engine.fork_state();
+            this.plan_from_batched_root(&root_state, scorer)
+        })
     }
 
     /// Plan directly from recent RGB context [`Image`]s (oldest to newest, no prior action history).
-    ///
-    /// Unlike [`Self::plan_from_state`], frame-based planning initializes recurrent spatial memory
-    /// to zero for stateful models. Transactional on error.
+    /// Transactional on error.
     pub fn plan_from_context_frames(&mut self, frames: &[Image]) -> Result<PlanResult> {
         self.plan_from_context_frames_with_actions(frames, &[])
     }
@@ -631,18 +616,7 @@ impl<W: WorldModel> WorldPlanner<W> {
         frames: &[Image],
         context_actions: &[Action],
     ) -> Result<PlanResult> {
-        let prev_engine = self.engine.fork_state();
-        let res = (|| -> Result<PlanResult> {
-            let step_idx = self.effective_plan_step();
-            let rollout_seed = mix_seed(&[self.config.seed, step_idx, 0x504C_414E]);
-            self.engine.reset_broadcast(frames, context_actions, Some(rollout_seed))?;
-            let root_state = self.engine.fork_state();
-            self.plan_from_batched_root(&root_state, None)
-        })();
-        if res.is_err() {
-            let _ = self.engine.restore_state(prev_engine);
-        }
-        res
+        self.plan_from_context_frames_inner(frames, context_actions, None)
     }
 
     /// Plan from recent RGB context [`Image`]s and `context_actions` with a custom [`BranchScorer`]
@@ -653,14 +627,27 @@ impl<W: WorldModel> WorldPlanner<W> {
         context_actions: &[Action],
         scorer: &mut S,
     ) -> Result<PlanResult> {
+        self.plan_from_context_frames_inner(frames, context_actions, Some(scorer))
+    }
+
+    fn plan_from_context_frames_inner<'a>(
+        &mut self,
+        frames: &[Image],
+        context_actions: &[Action],
+        scorer: Option<&mut (dyn BranchScorer + 'a)>,
+    ) -> Result<PlanResult> {
+        self.run_transactional(|this| {
+            let step_idx = this.effective_plan_step();
+            let rollout_seed = mix_seed(&[this.config.seed, step_idx, 0x504C_414E]);
+            this.engine.reset_broadcast(frames, context_actions, Some(rollout_seed))?;
+            let root_state = this.engine.fork_state();
+            this.plan_from_batched_root(&root_state, scorer)
+        })
+    }
+
+    fn run_transactional<F: FnOnce(&mut Self) -> Result<PlanResult>>(&mut self, f: F) -> Result<PlanResult> {
         let prev_engine = self.engine.fork_state();
-        let res = (|| -> Result<PlanResult> {
-            let step_idx = self.effective_plan_step();
-            let rollout_seed = mix_seed(&[self.config.seed, step_idx, 0x504C_414E]);
-            self.engine.reset_broadcast(frames, context_actions, Some(rollout_seed))?;
-            let root_state = self.engine.fork_state();
-            self.plan_from_batched_root(&root_state, Some(scorer))
-        })();
+        let res = f(self);
         if res.is_err() {
             let _ = self.engine.restore_state(prev_engine);
         }

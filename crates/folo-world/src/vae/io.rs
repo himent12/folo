@@ -172,7 +172,7 @@ pub fn load_world_vae_from_bytes(bytes: Vec<u8>) -> Result<(WorldVae, WorldVaeMe
     load_vae_from_opened_file(&file)
 }
 
-fn load_vae_from_opened_file(file: &FoloFile) -> Result<(WorldVae, WorldVaeMeta)> {
+fn parse_vae_meta(file: &FoloFile) -> Result<WorldVaeMeta> {
     if file.task() != world_vae_task_kind() {
         return Err(WorldError::Invalid(format!(
             "expected folo.task = `{WORLD_VAE_TASK}`, found `{}`",
@@ -184,6 +184,11 @@ fn load_vae_from_opened_file(file: &FoloFile) -> Result<(WorldVae, WorldVaeMeta)
         .ok_or_else(|| WorldError::Invalid("world-vae .folo file is missing CustomMetadata".into()))?;
     let meta: WorldVaeMeta = cm.parse_config()?;
     meta.validate()?;
+    Ok(meta)
+}
+
+fn load_vae_from_opened_file(file: &FoloFile) -> Result<(WorldVae, WorldVaeMeta)> {
+    let meta = parse_vae_meta(file)?;
     validate_vae_header_shapes(file, &meta.vae)?;
 
     let model = WorldVae::new(meta.vae.clone(), &mut Rng::seed(0))?;
@@ -198,10 +203,8 @@ mod native {
 
     use folo_nn::io::{FileKind, FileMetadata, FloatDType, FoloFile, export_module_any, save_weights_any};
 
-    use super::{
-        WORLD_VAE_TASK, WorldVaeMeta, check_meta_matches_vae, load_vae_from_opened_file, world_vae_task_kind,
-    };
-    use crate::error::{Result, WorldError};
+    use super::{WorldVaeMeta, check_meta_matches_vae, load_vae_from_opened_file, parse_vae_meta};
+    use crate::error::Result;
     use crate::vae::WorldVae;
 
     /// Save [`WorldVae`] inference weights (`folo.kind = "weights"`, `folo.task = "world-vae"`) atomically
@@ -240,19 +243,7 @@ mod native {
 
     /// Inspect only the [`WorldVaeMeta`] of a `world-vae` `.folo` file without allocating weights.
     pub fn inspect_world_vae_meta(path: impl AsRef<Path>) -> Result<WorldVaeMeta> {
-        let file = FoloFile::open(path)?;
-        if file.task() != world_vae_task_kind() {
-            return Err(WorldError::Invalid(format!(
-                "expected folo.task = `{WORLD_VAE_TASK}`, found `{}`",
-                file.task()
-            )));
-        }
-        let cm = file
-            .as_custom_metadata()
-            .ok_or_else(|| WorldError::Invalid("world-vae .folo file is missing CustomMetadata".into()))?;
-        let meta: WorldVaeMeta = cm.parse_config()?;
-        meta.validate()?;
-        Ok(meta)
+        parse_vae_meta(&FoloFile::open(path)?)
     }
 }
 

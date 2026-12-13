@@ -15,7 +15,7 @@ use shortcut::compute_shortcut_predictions;
 
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
-use crate::model::{WorldModel, symlog};
+use crate::model::{WorldModel, match_dtype, symlog};
 
 /// Differentiable total loss plus scalar component breakdowns returned by [`FlowObjective::compute_loss`].
 #[derive(Debug, Clone)]
@@ -267,7 +267,7 @@ impl FlowObjective {
         let one_minus_t = t_4d.rsub_scalar(1.0)?;
 
         // 2. Linear interpolant x_t = (1 - t) * z0 + t * x1, target velocity v* = x1 - z0.
-        let x1_f32 = if x1.dtype() == DType::F32 { x1.clone() } else { x1.to_dtype(DType::F32)? };
+        let x1_f32 = match_dtype(x1, DType::F32)?;
         let z0 = Tensor::randn_on([b, c, h, w], 0.0, 1.0, DType::F32, device, rng)?;
         let x_t = one_minus_t.mul(&z0)?.add(&t_4d.mul(&x1_f32)?)?;
         let v_target = x1_f32.sub(&z0)?;
@@ -284,8 +284,7 @@ impl FlowObjective {
             }
         }
         let tau_dev = to_device_f32(&tau_vals, [b], device)?;
-        let ctx_f32 =
-            if context.dtype() == DType::F32 { context.clone() } else { context.to_dtype(DType::F32)? };
+        let ctx_f32 = match_dtype(context, DType::F32)?;
         let ctx_noisy = if any_noise {
             let eps_c = Tensor::randn_on(ctx_f32.dims(), 0.0, 1.0, DType::F32, device, rng)?;
             let tau_4d = tau_dev.reshape([b, 1, 1, 1])?;
@@ -335,11 +334,7 @@ impl FlowObjective {
 
         // 6. Compute losses in F32 with autocast off for numerical stability under AMP (staying on device).
         let loss = with_autocast(false, || -> Result<FlowLossTensors> {
-            let v_pred = if pred.velocity.dtype() == DType::F32 {
-                pred.velocity
-            } else {
-                pred.velocity.to_dtype(DType::F32)?
-            };
+            let v_pred = match_dtype(&pred.velocity, DType::F32)?;
             let diff = v_pred.sub(&v_target)?;
             let need_x1_err = cfg.x1_loss_weighting || cfg.l1_loss_weight > 0.0 || cfg.edge_loss_weight > 0.0;
             let x1_err = if need_x1_err { Some(diff.mul(&one_minus_t)?) } else { None };
@@ -359,11 +354,7 @@ impl FlowObjective {
             let mut total = vel_loss.clone();
 
             let shortcut_opt = if let Some((v_pred_sc, v_target_sc)) = shortcut_pair {
-                let v_pred_f32 = if v_pred_sc.dtype() == DType::F32 {
-                    v_pred_sc
-                } else {
-                    v_pred_sc.to_dtype(DType::F32)?
-                };
+                let v_pred_f32 = match_dtype(&v_pred_sc, DType::F32)?;
                 let sc_loss = v_pred_f32.sub(&v_target_sc)?.square()?.mean_all()?;
                 total = total.add(&sc_loss.mul_scalar(cfg.shortcut_consistency_weight)?)?;
                 Some(sc_loss)
@@ -375,15 +366,9 @@ impl FlowObjective {
             if let (Some(r_pred), Some(r_tgt)) = (pred.reward, reward_target)
                 && cfg.reward_loss_weight > 0.0
             {
-                let r_pred_f32 =
-                    if r_pred.dtype() == DType::F32 { r_pred } else { r_pred.to_dtype(DType::F32)? };
-                let r_tgt_f32 = if r_tgt.dtype() == DType::F32 {
-                    r_tgt.reshape([b, 1])?
-                } else {
-                    r_tgt.to_dtype(DType::F32)?.reshape([b, 1])?
-                };
-                let r_tgt_sym = symlog(&r_tgt_f32)?;
-                let r_sq = r_pred_f32.sub(&r_tgt_sym)?.square()?;
+                let r_pred_f32 = match_dtype(&r_pred, DType::F32)?;
+                let r_tgt_f32 = match_dtype(r_tgt, DType::F32)?.reshape([b, 1])?;
+                let r_sq = r_pred_f32.sub(&symlog(&r_tgt_f32)?)?.square()?;
                 let r_loss = if cfg.aux_low_t_weighting {
                     r_sq.mul(&one_minus_t.reshape([b, 1])?)?.mean_all()?
                 } else {
@@ -397,9 +382,7 @@ impl FlowObjective {
             if let (Some(d_logits), Some(d_tgt)) = (pred.done_logits, done_target)
                 && cfg.done_loss_weight > 0.0
             {
-                let d_logits_f32 =
-                    if d_logits.dtype() == DType::F32 { d_logits } else { d_logits.to_dtype(DType::F32)? };
-                let log_probs = d_logits_f32.log_softmax(-1)?;
+                let log_probs = match_dtype(&d_logits, DType::F32)?.log_softmax(-1)?;
                 let weighted_oh = build_binary_one_hot_weighted(d_tgt, b, cfg.done_pos_weight, device)?;
                 let per_sample_ce = weighted_oh.mul(&log_probs)?.sum([1], false)?.neg()?;
                 let ce = if cfg.aux_low_t_weighting {

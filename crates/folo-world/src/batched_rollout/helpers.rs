@@ -1,17 +1,166 @@
 //! Internal tensor-tiling, action-batch encoding, and state-validation helpers for
 //! [`super::BatchedRolloutEngine`].
 
-use folo_core::{DType, Device, Tensor, no_grad};
+use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::world::Action;
 
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
 use crate::model::WorldModel;
 
+/// Validate codec/config invariants shared by [`crate::RolloutEngine`] and
+/// [`super::BatchedRolloutEngine`], returning `(c_z, ds, latent_h, latent_w)`.
+pub(crate) fn validate_rollout_model<W: WorldModel>(
+    model: &W,
+    caller: &str,
+) -> Result<(usize, usize, usize, usize)> {
+    let cfg = model.config();
+    let codec = model.codec();
+    let (c_z, ds) = (codec.latent_channels(), codec.spatial_downsample());
+    if c_z == 0 || ds == 0 {
+        return Err(WorldError::Invalid(format!(
+            "{caller}: codec latent_channels ({c_z}) and spatial_downsample ({ds}) must be >= 1"
+        )));
+    }
+    if c_z != cfg.latent_channels {
+        return Err(WorldError::Invalid(format!(
+            "{caller}: codec latent_channels ({c_z}) != model.config().latent_channels ({}); wrap latent backbones with a paired SpatialCodec (e.g. LatentFlowWorldModel)",
+            cfg.latent_channels
+        )));
+    }
+    if cfg.latent_space && codec.is_pixel_identity() {
+        return Err(WorldError::Invalid(format!(
+            "{caller}: latent-space model (latent_space=true) cannot run with PixelIdentityCodec; pair it with a SpatialCodec via LatentFlowWorldModel"
+        )));
+    }
+    let [w, h] = cfg.image_size;
+    if !(w as usize).is_multiple_of(ds) || !(h as usize).is_multiple_of(ds) {
+        return Err(WorldError::Invalid(format!(
+            "{caller}: image_size [{w}, {h}] must be divisible by codec spatial_downsample {ds}"
+        )));
+    }
+    Ok((c_z, ds, (h as usize) / ds, (w as usize) / ds))
+}
+
+/// Encode `[-1, 1]` RGB context tensor `[B, 3 * L, H, W]` through `model.codec()` into
+/// `[B, C_z * L, H_z, W_z]` aligned to `(device, dtype)`.
+pub(crate) fn encode_context_rgb<W: WorldModel>(
+    model: &W,
+    ctx_rgb: Tensor,
+    batch_size: usize,
+    device: Device,
+    dtype: DType,
+    tight: bool,
+) -> Result<Tensor> {
+    let cfg = model.config();
+    let codec = model.codec();
+    let (c_z, ds) = (codec.latent_channels(), codec.spatial_downsample());
+    let _ng = no_grad();
+    with_autocast(false, || -> Result<Tensor> {
+        let mut ctx = if codec.is_pixel_identity() {
+            ctx_rgb
+        } else {
+            let [w, h] = cfg.image_size;
+            let total_frames = batch_size.checked_mul(cfg.context_len).ok_or_else(|| {
+                WorldError::Invalid(format!(
+                    "encode_context_rgb: batch {batch_size} * context_len {} overflows",
+                    cfg.context_len
+                ))
+            })?;
+            let pixels_01 = ctx_rgb
+                .reshape([total_frames, 3, h as usize, w as usize])?
+                .add_scalar(1.0)?
+                .mul_scalar(0.5)?;
+            let latents = codec.encode(&pixels_01)?;
+            let (lb, lc, lh, lw) = latents.dims4()?;
+            if lb != total_frames || lc != c_z || lh != (h as usize) / ds || lw != (w as usize) / ds {
+                return Err(WorldError::Invalid(format!(
+                    "codec::encode returned {:?}, expected [{total_frames}, {c_z}, {}, {}]",
+                    latents.dims(),
+                    (h as usize) / ds,
+                    (w as usize) / ds
+                )));
+            }
+            latents.reshape([batch_size, c_z * cfg.context_len, lh, lw])?
+        };
+        if tight {
+            ctx = ensure_tight_dense(&ctx)?;
+        }
+        if ctx.dtype() != dtype {
+            ctx = ctx.to_dtype(dtype)?;
+        }
+        if ctx.device() != device {
+            ctx = ctx.to_device(device)?;
+        }
+        Ok(ctx)
+    })
+}
+
+/// Validate a 4-D state context tensor `[expected_b, expected_c, H>0, W>0]` on `(device, dtype)`.
+pub(crate) fn validate_state_context(
+    context: &Tensor,
+    expected_b: usize,
+    expected_c: usize,
+    device: Device,
+    dtype: DType,
+    caller: &str,
+) -> Result<(usize, usize)> {
+    let (b, c, h, w) = context
+        .dims4()
+        .map_err(|_| WorldError::Invalid(format!("{caller}: invalid context shape {:?}", context.dims())))?;
+    if b != expected_b || c != expected_c || h == 0 || w == 0 {
+        return Err(WorldError::Invalid(format!(
+            "{caller}: context shape [{b}, {c}, {h}, {w}] does not match [{expected_b}, {expected_c}, H>0, W>0]"
+        )));
+    }
+    if context.device() != device || context.dtype() != dtype {
+        return Err(WorldError::Invalid(format!(
+            "{caller}: state ({:?}, {}) does not match engine ({device:?}, {dtype})",
+            context.device(),
+            context.dtype()
+        )));
+    }
+    Ok((h, w))
+}
+
+/// Validate `sampled.memory` against `expected_mem_shape` and align dtype to `engine_dtype`.
+pub(crate) fn validate_step_memory(
+    expected_mem_shape: Option<[usize; 4]>,
+    memory: Option<Tensor>,
+    engine_device: Device,
+    engine_dtype: DType,
+    caller: &str,
+) -> Result<Option<Tensor>> {
+    match (expected_mem_shape, memory) {
+        (Some(exp_shape), Some(next_mem)) => {
+            if next_mem.dims() != exp_shape || next_mem.device() != engine_device {
+                return Err(WorldError::Invalid(format!(
+                    "{caller}: model returned memory ({:?}, {:?}), expected ({exp_shape:?}, {engine_device:?})",
+                    next_mem.dims(),
+                    next_mem.device(),
+                )));
+            }
+            Ok(Some(if next_mem.dtype() == engine_dtype {
+                next_mem
+            } else {
+                next_mem.to_dtype(engine_dtype)?
+            }))
+        }
+        (Some(exp_shape), None) => Err(WorldError::Invalid(format!(
+            "{caller}: stateful model omitted memory_out (expected {exp_shape:?})"
+        ))),
+        (None, Some(next_mem)) => Err(WorldError::Invalid(format!(
+            "{caller}: stateless model unexpectedly returned memory_out {:?}",
+            next_mem.dims()
+        ))),
+        (None, None) => Ok(None),
+    }
+}
+
 /// Ensure `t` is a detached, contiguous, zero-offset tensor whose backing storage length matches
 /// `t.numel()` exactly (avoiding GPU `ForwardPlans` replay misses or `B×` VRAM retention when a
 /// tensor originates from a `narrow()` slice).
-pub(super) fn ensure_tight_dense(t: &Tensor) -> Result<Tensor> {
+pub(crate) fn ensure_tight_dense(t: &Tensor) -> Result<Tensor> {
     let tight =
         t.is_contiguous() && t.layout().offset() == 0 && t.with_view(|v| v.storage.len()) == t.numel();
     if tight {
@@ -60,7 +209,7 @@ pub(super) fn tile_batch(single: &Tensor, batch_size: usize) -> Result<Tensor> {
     Ok(single.broadcast_to(target)?.contiguous()?)
 }
 
-pub(super) fn init_batched_memory<W: WorldModel>(
+pub(crate) fn init_batched_memory<W: WorldModel>(
     model: &W,
     batch_size: usize,
     latent_hw: [usize; 2],
@@ -79,7 +228,7 @@ pub(super) fn init_batched_memory<W: WorldModel>(
     Ok(Some(Tensor::zeros_with(shape, dtype, device)?))
 }
 
-pub(super) fn empty_batched_action_history(
+pub(crate) fn empty_batched_action_history(
     cfg: &WorldActionConfig,
     batch_size: usize,
     context_len: usize,
@@ -109,7 +258,7 @@ pub(super) fn empty_batched_action_history(
     })
 }
 
-pub(super) fn build_single_action_history(
+pub(crate) fn build_single_action_history(
     cfg: &WorldActionConfig,
     context_len: usize,
     context_actions: &[Action],
@@ -292,7 +441,7 @@ pub(super) fn prepare_action_batch_tensor(
     }
 }
 
-pub(super) fn validate_action_history(
+pub(crate) fn validate_action_history(
     action_history: &Tensor,
     action_cfg: &WorldActionConfig,
     batch_size: usize,
@@ -320,7 +469,7 @@ pub(super) fn validate_action_history(
     Ok(())
 }
 
-pub(super) fn validate_memory<W: WorldModel>(
+pub(crate) fn validate_memory<W: WorldModel>(
     model: &W,
     memory: &Option<Tensor>,
     batch_size: usize,

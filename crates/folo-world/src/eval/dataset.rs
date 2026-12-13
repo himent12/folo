@@ -7,7 +7,7 @@ use folo_data::world::{
 use folo_data::{Image, mix_seed};
 
 use super::accum::{HorizonAccum, RewardDoneAccum, StepTimer, contrasting_action};
-use super::batched::evaluate_dataset_batched;
+use super::batched::{evaluate_dataset_batched, load_dataset_context};
 use super::{WorldEvalConfig, WorldEvalResult};
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
@@ -18,6 +18,31 @@ pub(super) struct QualifiedEpisode {
     pub ep: usize,
     pub expected_trans: usize,
     pub trans: EpisodeTransitions,
+}
+
+fn qualify_episode(
+    ds: &dyn WorldDataset,
+    ep: usize,
+    ctx_len: usize,
+    h_steps: usize,
+    space: &ActionSpace,
+) -> Result<Option<QualifiedEpisode>> {
+    let n = ds.episode_len(ep);
+    if n < ctx_len + h_steps {
+        return Ok(None);
+    }
+    let trans = ds.get_transitions(ep)?;
+    let expected_trans = n - 1;
+    validate_episode_transitions(
+        ep,
+        ds.episode_id(ep),
+        expected_trans,
+        space,
+        &trans,
+        ds.has_rewards(),
+        ds.has_dones(),
+    )?;
+    Ok(Some(QualifiedEpisode { ep, expected_trans, trans }))
 }
 
 pub(super) fn evaluate_dataset<W: WorldModel>(
@@ -41,36 +66,18 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
         )));
     }
 
+    let mut preloaded = Vec::new();
     if cfg.eval_batch_size > 1 {
-        let mut qualifying = Vec::with_capacity(cfg.max_episodes.min(ds.len()));
         for ep in 0..ds.len() {
-            if qualifying.len() >= cfg.max_episodes {
+            if preloaded.len() >= cfg.max_episodes {
                 break;
             }
-            let n = ds.episode_len(ep);
-            if n < ctx_len + h_steps {
-                continue;
+            if let Some(q) = qualify_episode(ds, ep, ctx_len, h_steps, space)? {
+                preloaded.push(q);
             }
-            let trans = ds.get_transitions(ep)?;
-            let expected_trans = n - 1;
-            validate_episode_transitions(
-                ep,
-                ds.episode_id(ep),
-                expected_trans,
-                space,
-                &trans,
-                ds.has_rewards(),
-                ds.has_dones(),
-            )?;
-            qualifying.push(QualifiedEpisode { ep, expected_trans, trans });
         }
-        if qualifying.is_empty() {
-            return Err(WorldError::Invalid(format!(
-                "no episode in dataset had at least context_len ({ctx_len}) + horizon ({h_steps}) frames"
-            )));
-        }
-        if qualifying.len() > 1 {
-            let out = evaluate_dataset_batched(engine.model(), engine.plans_enabled(), ds, &qualifying, cfg)?;
+        if preloaded.len() > 1 {
+            let out = evaluate_dataset_batched(engine.model(), engine.plans_enabled(), ds, &preloaded, cfg)?;
             let acs_acc =
                 if out.acs_pairs > 0 { (out.acs_acc_hits as f64 / out.acs_pairs as f64) as f32 } else { 0.0 };
             let acs_div =
@@ -79,7 +86,7 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
             let report = out.acc.finish_report(acs_acc, acs_div, step_ms, fps, &out.reward_acc);
             return Ok(WorldEvalResult {
                 report,
-                episodes_evaluated: qualifying.len(),
+                episodes_evaluated: preloaded.len(),
                 mean_centroid_err_px: None,
                 entity_presence_recall: None,
                 mean_motion_delta_error: out.acc.mean_motion_delta_error() as f32,
@@ -90,38 +97,38 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
     let mut acc = HorizonAccum::new(h_steps);
     let mut reward_acc = RewardDoneAccum::default();
     let mut timer = StepTimer::new();
-    let mut evaluated = 0usize;
     let mut acs_div_sum = 0.0f64;
     let mut acs_acc_hits = 0u64;
     let mut acs_pairs = 0u64;
+    let mut episodes_evaluated = 0usize;
 
-    for ep in 0..ds.len() {
-        if evaluated >= cfg.max_episodes {
-            break;
-        }
-        let n = ds.episode_len(ep);
-        if n < ctx_len + h_steps {
-            continue;
-        }
-        let trans = ds.get_transitions(ep)?;
-        let expected_trans = n - 1;
-        validate_episode_transitions(
-            ep,
-            ds.episode_id(ep),
-            expected_trans,
-            space,
-            &trans,
-            ds.has_rewards(),
-            ds.has_dones(),
-        )?;
-        let mut ctx_frames = Vec::with_capacity(ctx_len);
-        let mut ctx_actions = Vec::with_capacity(ctx_len.saturating_sub(1));
-        for k in 0..ctx_len {
-            ctx_frames.push(fit_frame(ds.get_frame(ep, k)?, target_size));
-            if k + 1 < ctx_len {
-                ctx_actions.push(extract_action(&trans, space, k));
+    let mut ep_cursor = 0usize;
+    let mut pre_iter = preloaded.into_iter();
+    while episodes_evaluated < cfg.max_episodes {
+        let q = if cfg.eval_batch_size > 1 {
+            match pre_iter.next() {
+                Some(q) => q,
+                None => break,
             }
-        }
+        } else {
+            let mut found = None;
+            while ep_cursor < ds.len() {
+                let ep = ep_cursor;
+                ep_cursor += 1;
+                if let Some(q) = qualify_episode(ds, ep, ctx_len, h_steps, space)? {
+                    found = Some(q);
+                    break;
+                }
+            }
+            match found {
+                Some(q) => q,
+                None => break,
+            }
+        };
+        episodes_evaluated += 1;
+        let q = &q;
+        let (ep, expected_trans, trans) = (q.ep, q.expected_trans, &q.trans);
+        let (ctx_frames, ctx_actions) = load_dataset_context(ds, q, space, 0, ctx_len, target_size)?;
         let ctx_last = ctx_frames.last().expect("non-empty").clone();
         engine.reset_frames_with_actions(
             &ctx_frames,
@@ -145,7 +152,7 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
 
         for step_i in 0..h_steps {
             let t_idx = ctx_len - 1 + step_i;
-            let a = extract_action(&trans, space, t_idx);
+            let a = extract_action(trans, space, t_idx);
             let gt_frame = fit_frame(ds.get_frame(ep, ctx_len + step_i)?, target_size);
 
             let t0 = timer.mark();
@@ -214,14 +221,8 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
         {
             let probe_first_t = term_t + 1 - h_steps;
             let probe_ctx_start = probe_first_t - (ctx_len - 1);
-            let mut probe_ctx_frames = Vec::with_capacity(ctx_len);
-            let mut probe_ctx_actions = Vec::with_capacity(ctx_len.saturating_sub(1));
-            for k in 0..ctx_len {
-                probe_ctx_frames.push(fit_frame(ds.get_frame(ep, probe_ctx_start + k)?, target_size));
-                if k + 1 < ctx_len {
-                    probe_ctx_actions.push(extract_action(&trans, space, probe_ctx_start + k));
-                }
-            }
+            let (probe_ctx_frames, probe_ctx_actions) =
+                load_dataset_context(ds, q, space, probe_ctx_start, ctx_len, target_size)?;
             engine.reset_frames_with_actions(
                 &probe_ctx_frames,
                 &probe_ctx_actions,
@@ -229,7 +230,7 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
             )?;
             for step_i in 0..h_steps {
                 let t_idx = probe_first_t + step_i;
-                let a = extract_action(&trans, space, t_idx);
+                let a = extract_action(trans, space, t_idx);
                 let pred = engine.step_with_config(&a, &cfg.sample)?;
                 if t_idx >= initial_end_t {
                     let gt_r = if has_rew { trans.rewards.as_ref().map_or(0.0, |v| v[t_idx]) } else { 0.0 };
@@ -240,11 +241,9 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
                 }
             }
         }
-
-        evaluated += 1;
     }
 
-    if evaluated == 0 {
+    if episodes_evaluated == 0 {
         return Err(WorldError::Invalid(format!(
             "no episode in dataset had at least context_len ({ctx_len}) + horizon ({h_steps}) frames"
         )));
@@ -257,7 +256,7 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
 
     Ok(WorldEvalResult {
         report,
-        episodes_evaluated: evaluated,
+        episodes_evaluated,
         mean_centroid_err_px: None,
         entity_presence_recall: None,
         mean_motion_delta_error: acc.mean_motion_delta_error() as f32,
