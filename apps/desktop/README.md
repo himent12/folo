@@ -203,6 +203,11 @@ If a run exhausts GPU memory, the recovery button shows the smaller batch size w
 It opens the new run form so you can review the settings before training. Choose **Technical details**
 in the failure notice to read the original memory diagnostic.
 
+In Playground, expand **Inference** to choose a single pass (**Standard**), overlapping tiles (**SAHI**)
+or several views (**TTA**). The same presets in `src/screens/playground/inference.rs` apply to both sides
+of a comparison and to every image in a batch. The demo uses Standard. On servers without enhanced
+prediction, choose a local device to run SAHI or TTA.
+
 In Playground **Compare A/B**, choose **Inspect** on either image to open that model’s detection
 list. Moving focus down the list highlights each box and shows its class and confidence above the image.
 The **Boxes** and **Labels** toggles stay in view as you scroll. Use **Setup** to jump to the model
@@ -400,6 +405,15 @@ Everything comes through `api::Backend`, typed with the shared `crates/folo-api`
 
 - **`HttpBackend`** talks to `folo serve` (docs/API.md): JSON over HTTP with `ureq`, live runs over SSE on a
   background thread, image bytes for the grid, multipart uploads for the Playground.
+- **Inference options** (`src/screens/playground/inference.rs`) are shared by single-image, A/B and batch
+  predictions. Changing the method or a preset clears previous batch detections. Run All to refresh the batch.
+  A live server needs `predict_options` for SAHI and TTA. With an older server, use Local CPU or Local GPU.
+  JSON includes the selected enhancement and parameters. Standard keeps the original request and export shape.
+  For the end-to-end check, point `FOLO_PLAYGROUND_TEST_SERVER` at an isolated CPU server with a small
+  training run, two checkpoints with matching classes and at least two validation images. Run
+  `cargo test live_playground_methods -- --ignored` to exercise the keyboard controls, A/B predictions,
+  the move to local CPU, batch inference and JSON exports. Set `FOLO_DESKTOP_QA_DIR` to an existing output
+  directory to capture the SAHI, TTA and batch states.
 - **Local inference** (`src/local.rs`): Playground's *Run on* switch runs the model in this process instead of on the
   server: Local GPU (folo-gpu, wgpu) or Local CPU. Weights are the f16 export from
   `GET /api/models/{id}/weights?format=f16`, held in memory and revalidated by ETag before each run (a retrained model

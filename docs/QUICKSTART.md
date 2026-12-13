@@ -263,6 +263,18 @@ folo serve                      # http://127.0.0.1:7878
   On phones, choose **Stacked** to see both images or **Split** to slide between them. Focus the split
   handle to adjust how much of the image each model covers. A and B count detections at the current
   settings. An extra detection might be a false positive, so check the boxes before choosing a model.
+- **Choose an inference method.** In the Playground, expand **Inference** to try **SAHI** for small objects
+  in large images or **TTA** to combine predictions from several scales or mirrored views. Both can take
+  longer than **Standard**. Start with the same image and confidence so you can compare the boxes.
+  Both apps merge the views before applying the overlap slider. The default view keeps at most 300 detections.
+  A tile, a view or the merged result can reach 30,000 candidates and drop lower-confidence detections.
+  Desktop can check the merged result only. It warns when that limit may affect your thresholds.
+  JSON flags the prediction with `truncated: true`. The batch summary marks that image as `truncated`,
+  and the detections CSV adds a `truncated` column if any image is flagged. A flagged image with no
+  visible detections has blank box fields. Individual view limits are invisible after merging, so use
+  a smaller region to double-check a dense scene even when no warning appears.
+  On Desktop the method applies to both models in A/B and to the batch. After changing it, choose **Run All**
+  to refresh all images. On older servers, choose a local device to use the extra methods.
 - **World Models.** With an empty workspace, open **World Models** in Studio and choose **Generate dataset**.
   In Studio or Desktop, open **World Models → Datasets** and select a recording. Frame zero is the starting
   state. Move the slider to see which action led to each frame, the reward and whether the episode ended.

@@ -185,6 +185,16 @@ impl Store {
         self.has_feature("run_cli")
     }
 
+    /// Server accepts tiled inference and test-time augmentation on both prediction endpoints.
+    pub fn supports_predict_options(&self) -> bool {
+        const KEY: &str = "predict_options";
+        // Health usually resolves ahead of the first hardware probe. Once available,
+        // /system is authoritative, including if a new server dropped this feature.
+        self.has_feature(KEY)
+            || (self.system.ready().is_none()
+                && self.health.ready().is_some_and(|h| h.features.iter().any(|f| f == KEY)))
+    }
+
     pub fn supports_threshold_calibration(&self) -> bool {
         self.has_feature(FEATURE_THRESHOLD_CALIBRATION)
     }

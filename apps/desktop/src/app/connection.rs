@@ -182,6 +182,7 @@ impl FoloApp {
         (self.play_model, self.play_model_run, self.play_model_gone, self.play_class) =
             (None, None, None, None);
         self.play_thresholds.reset_for_backend();
+        self.play_inference = Default::default();
         self.play_fetched_per_class.clear();
         self.play_thresh_import_seq += 1;
         self.play_compare.reset_for_backend();

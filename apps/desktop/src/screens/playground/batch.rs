@@ -84,6 +84,8 @@ pub struct BatchItemResult {
     pub iou_bits: u32,
     pub target: Option<crate::local::Target>,
     pub floor: f32,
+    /// Lowest returned score if the enhanced candidate limit was reached.
+    pub candidate_cutoff: Option<f32>,
     pub per_class_conf: BTreeMap<u32, f32>,
     /// Content hash of file bytes used for inference (`None` for server dataset images).
     pub content_hash: Option<u64>,
@@ -132,6 +134,7 @@ pub struct BatchSummary {
     pub failed: usize,
     pub running: usize,
     pub total_detections: usize,
+    pub truncated: usize,
 }
 
 /// Playground multi-image / folder batch state owned by `FoloApp`.
@@ -295,6 +298,9 @@ impl PlayBatchState {
                         .is_some_and(|m| res.matches_current(m, iou, target, conf, per_class, e2e)) =>
                 {
                     s.done += 1;
+                    if super::inference::possibly_truncated(res.candidate_cutoff, conf, per_class) {
+                        s.truncated += 1;
+                    }
                     s.total_detections +=
                         filter_detections_with_per_class(&res.pred.boxes, conf, per_class, class_filter)
                             .len();

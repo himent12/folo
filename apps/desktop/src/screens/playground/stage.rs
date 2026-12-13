@@ -297,8 +297,14 @@ impl FoloApp {
             + 6.;
         let stage_w = self.play_stage_width(window);
         let bar_gap = if stage_w < 520. { 8. } else { 10. };
-        let sim = self.play_target.is_none() && !self.store.api.local_inference();
-        let latency_label = self.play_pred.ready().map(|p| latency_text(p.timing.total_ms, sim));
+        let sim = self.play_target.is_none() && self.simulated_predictions();
+        let latency_label = self.play_pred.ready().map(|p| {
+            let timing = latency_text(p.timing.total_ms, sim);
+            match self.play_inference.active() {
+                Some(method) => format!("{} · {timing}", method.label()),
+                None => timing,
+            }
+        });
         let (boxes, count, loading) = match &self.play_pred {
             Load::Ready(p) => {
                 let b = self.visible_boxes(p, active);

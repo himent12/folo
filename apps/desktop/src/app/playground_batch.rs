@@ -524,6 +524,7 @@ impl FoloApp {
                     iou_bits: meta.iou_bits,
                     target: meta.target,
                     floor: meta.floor,
+                    candidate_cutoff: meta.candidate_cutoff,
                     per_class_conf: meta.per_class_conf.clone(),
                     content_hash,
                 });
@@ -566,6 +567,11 @@ impl FoloApp {
         {
             return;
         }
+        if self.defer_enhanced_prediction() {
+            self.play_batch.cancel();
+            self.toast(Tone::Neutral, "Check the server connection before resuming this batch", None, cx);
+            return;
+        }
         let Some(model_id) = self.play_model.clone() else {
             self.play_batch.cancel();
             return;
@@ -574,7 +580,7 @@ impl FoloApp {
         item.status = BatchItemStatus::Running;
         let (source, name, per_class) =
             (item.source.clone(), item.name.to_string(), self.play_thresholds.per_class.clone());
-        let (req_template, floor) = self.build_predict_request(
+        let (req_template, floor, filter) = self.build_predict_request(
             model_id.clone(),
             PredictInput::Dataset { dataset_id: String::new(), image_id: String::new() },
             &per_class,
@@ -590,11 +596,13 @@ impl FoloApp {
             move |api| {
                 let (input, dims, content_hash) = prepare_batch_input(api, source, name, target.is_some())?;
                 let req = PredictRequest { input, ..req_template };
-                let mut pred = execute_predict(api, &req, target, local_gen, &ticket)?;
+                let (mut pred, candidate_cutoff) =
+                    execute_predict(api, &req, filter, target, local_gen, &ticket)?;
                 normalize_box_names(&mut pred);
                 let (width, height) = dims.unwrap_or((pred.image.width, pred.image.height));
                 Ok(BatchItemResult {
                     pred,
+                    candidate_cutoff,
                     width,
                     height,
                     model_id: req.model_id,

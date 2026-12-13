@@ -14,6 +14,7 @@ type BatchExportRows<'a> = (&'a str, &'a str, bool, Vec<(String, &'a BatchItemRe
 
 /// One completed image entry included in a Playground batch export.
 pub struct BatchImageExport<'a> {
+    pub truncated: bool,
     pub filename: &'a str,
     pub width: u32,
     pub height: u32,
@@ -38,6 +39,7 @@ pub fn batch_summary_export_filename(model_name: &str, count: usize) -> String {
 /// Formats completed Playground batch predictions as pretty-printed JSON.
 #[allow(clippy::too_many_arguments)]
 pub fn batch_detections_json(
+    inference: Option<super::inference::Enhancement>,
     model: &str,
     model_id: &str,
     conf: f32,
@@ -56,10 +58,14 @@ pub fn batch_detections_json(
         cold: bool,
         timing: &'a Timing,
         detection_count: usize,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
         detections: &'a [&'a ScoredBox],
     }
     #[derive(serde::Serialize)]
     struct BatchExport<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        inference: Option<super::inference::Enhancement>,
         mode: &'static str,
         model: &'a str,
         model_id: &'a str,
@@ -73,6 +79,8 @@ pub fn batch_detections_json(
         total_images: usize,
         exported_images: usize,
         total_detections: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        truncated_images: Option<usize>,
         images: Vec<ImageEntry<'a>>,
     }
     let images = entries
@@ -85,10 +93,14 @@ pub fn batch_detections_json(
             cold: e.pred.cold,
             timing: &e.pred.timing,
             detection_count: e.boxes.len(),
+            truncated: e.truncated,
             detections: e.boxes,
         })
         .collect();
+    let truncated = entries.iter().filter(|e| e.truncated).count();
     Ok(serde_json::to_string_pretty(&BatchExport {
+        truncated_images: (truncated > 0).then_some(truncated),
+        inference,
         mode: "batch",
         model,
         model_id,
@@ -105,9 +117,15 @@ pub fn batch_detections_json(
 
 /// Formats completed Playground batch detections as RFC 4180 CSV with LF (`\n`) record endings.
 pub fn batch_detections_csv(entries: &[BatchImageExport<'_>]) -> String {
-    let mut out = String::from("filename,class,confidence,x1,y1,x2,y2,width,height\n");
+    let include_flag = entries.iter().any(|e| e.truncated);
+    let mut out = String::from("filename,class,confidence,x1,y1,x2,y2,width,height");
+    out.push_str(if include_flag { ",truncated\n" } else { "\n" });
     let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
     for entry in entries {
+        if entry.truncated && entry.boxes.is_empty() {
+            push_csv_safe_text(&mut out, entry.filename);
+            out.push_str(",,,,,,,,,true\n");
+        }
         for b in entry.boxes {
             let (s, x1, y1, x2, y2) = (safe_score(b.score), fin(b.x1), fin(b.y1), fin(b.x2), fin(b.y2));
             push_csv_safe_text(&mut out, entry.filename);
@@ -115,9 +133,16 @@ pub fn batch_detections_csv(entries: &[BatchImageExport<'_>]) -> String {
             push_csv_safe_text(&mut out, &box_class_name(b));
             let _ = writeln!(
                 out,
-                ",{s:.4},{x1:.2},{y1:.2},{x2:.2},{y2:.2},{:.2},{:.2}",
+                ",{s:.4},{x1:.2},{y1:.2},{x2:.2},{y2:.2},{:.2},{:.2}{}",
                 (x2 - x1).max(0.0),
-                (y2 - y1).max(0.0)
+                (y2 - y1).max(0.0),
+                if !include_flag {
+                    ""
+                } else if entry.truncated {
+                    ",true"
+                } else {
+                    ",false"
+                }
             );
         }
     }
@@ -212,6 +237,11 @@ impl FoloApp {
             .iter()
             .map(|(fname, res, boxes)| BatchImageExport {
                 filename: fname,
+                truncated: super::inference::possibly_truncated(
+                    res.candidate_cutoff,
+                    self.play_conf,
+                    &res.per_class_conf,
+                ),
                 width: res.width,
                 height: res.height,
                 pred: &res.pred,
@@ -219,11 +249,12 @@ impl FoloApp {
             })
             .collect();
         let total_dets: usize = entries.iter().map(|e| e.boxes.len()).sum();
+        let note = if entries.iter().any(|e| e.truncated) { " · Candidate limit reached" } else { "" };
         Some((
             f(model_name, model_id, e2e, &entries),
             batch_export_filename(model_name, entries.len(), ext),
             format!(
-                "{} · {}",
+                "{} · {}{note}",
                 counted(entries.len() as u64, "image", "images"),
                 plural(total_dets, "detection")
             ),
@@ -235,6 +266,7 @@ impl FoloApp {
         let (res, fname, summary) =
             self.with_batch_entries("json", |model_name, model_id, e2e, entries| {
                 batch_detections_json(
+                    self.play_inference.active(),
                     model_name,
                     model_id,
                     self.play_conf,
@@ -285,7 +317,15 @@ impl FoloApp {
                         }
                         BatchSummaryRow {
                             filename,
-                            status: "done",
+                            status: if super::inference::possibly_truncated(
+                                res.candidate_cutoff,
+                                self.play_conf,
+                                &res.per_class_conf,
+                            ) {
+                                "truncated"
+                            } else {
+                                "done"
+                            },
                             detection_count: Some(vis.len()),
                             classes: names.into_iter().collect::<Vec<_>>().join("; "),
                             top_confidence: top,
@@ -328,7 +368,7 @@ mod tests {
         pred: &'a PredictResponse,
         boxes: &'a [&'a ScoredBox],
     ) -> BatchImageExport<'a> {
-        BatchImageExport { filename, width, height, pred, boxes }
+        BatchImageExport { filename, width, height, pred, boxes, truncated: false }
     }
 
     #[test]
@@ -357,7 +397,22 @@ mod tests {
                 "\"dir/img, 01.jpg\",class 2,0.0000,50.00,40.00,30.00,60.00,0.00,20.00",
             ]
         );
+        let mut capped = exp("dense.jpg", 640, 480, &p3, &r3);
+        capped.truncated = true;
+        let mut empty = exp("empty.jpg", 640, 480, &p3, &[]);
+        empty.truncated = true;
+        let csv = batch_detections_csv(&[capped, empty]);
+        assert!(csv.starts_with("filename,class,confidence,x1,y1,x2,y2,width,height,truncated\n"));
+        assert!(csv.ends_with("empty.jpg,,,,,,,,,true\n"));
+        assert!(csv.lines().skip(1).all(|row| row.ends_with(",true")));
+        let mut capped = exp("dense.jpg", 640, 480, &p3, &r3);
+        capped.truncated = true;
+        let json = batch_detections_json(None, "model", "id", 0.25, None, None, None, 1, &[capped]).unwrap();
+        let output: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(output["truncated_images"], 1);
+        assert_eq!(output["images"][0]["truncated"], true);
         let raw = batch_detections_json(
+            None,
             "folo-n",
             "m_1",
             0.3,

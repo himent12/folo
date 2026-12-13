@@ -138,7 +138,7 @@ fwd_fns! {
         boxes: Vec<ScoredBox>,
     ) -> BatchItemResult => BatchItemResult {
         pred: mk_pred(model_id, width, height, boxes), width, height, model_id: model_id.into(),
-        iou_bits: iou.to_bits(), target: None, floor, per_class_conf, content_hash: None,
+        iou_bits: iou.to_bits(), target: None, floor, candidate_cutoff: None, per_class_conf, content_hash: None,
     };
     fn mk_batch_done(
         m: &str, w: u32, h: u32, floor: f32, pcc: BTreeMap<u32, f32>, boxes: Vec<ScoredBox>,

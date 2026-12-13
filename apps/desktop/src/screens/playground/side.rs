@@ -120,14 +120,14 @@ impl FoloApp {
     fn run_on(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use crate::local::Target;
         let t = theme(cx);
-        let local = self.store.api.local_inference();
-        let no_local: Option<SharedString> =
-            (!local).then(|| "Needs folo serve: the built-in demo has no weights to run here".into());
-        let gpu_why = no_local.clone().or_else(|| match &self.local_gpu {
+        if self.simulated_predictions() {
+            return muted_wrap(&t, "Demo predictions · Connect to run locally").w_full().into_any_element();
+        }
+        let gpu_why = match &self.local_gpu {
             Load::Ready(_) => None,
             Load::Failed(_) => Some("No GPU this app can use was found".into()),
             _ => Some("Looking for a GPU…".into()),
-        });
+        };
         let selected = match self.play_target {
             None => 0,
             Some(Target::Gpu) => 1,
@@ -135,9 +135,9 @@ impl FoloApp {
         };
         let control = self.segmented_fill_with(
             "play-target",
-            &[if local { "Server" } else { "Demo" }, "Local GPU", "Local CPU"],
+            &["Server", "Local GPU", "Local CPU"],
             selected,
-            &[None, gpu_why, no_local],
+            &[None, gpu_why, None],
             window,
             cx,
             Rc::new(|this, i, _, cx| {
@@ -158,7 +158,6 @@ impl FoloApp {
             cx,
         );
         let note = match (self.play_target, &self.local_gpu) {
-            (None, _) if !local => "Simulated demo · local runs need folo serve".into(),
             (None, _) => format!("On folo serve at {}", self.store.api.describe()),
             (Some(Target::Gpu), Load::Ready(name)) => format!("In this app, on {}", short_gpu(name)),
             (Some(Target::Gpu), _) => "In this app, on this PC's GPU".into(),
@@ -182,39 +181,57 @@ impl FoloApp {
         let model = self.play_shown_model().cloned();
         let e2e = model.as_ref().is_some_and(|m| self.model_e2e(m));
         let best_conf = model.as_ref().and_then(|m| m.metrics.as_ref()).and_then(offered_conf);
-        let simulated = self.play_target.is_none() && !self.store.api.local_inference();
+        let simulated = self.play_target.is_none() && self.simulated_predictions();
         let empty_lbl = if self.store.models.error().is_some() { "Models didn't load" } else { "No models" };
 
         // Keep display options and both ends of the comparison rail one click
         // away, even when per-class settings or a long results list are open.
         let qa_zero_match = self.play_batch_qa_zero_match();
         let stage_excluded = qa_zero_match || self.play_stage_excluded_by_qa();
-        let tools = (comparison.is_some() && self.play_image.is_some() && !stage_excluded).then(|| {
-            let options = self.play_overlay_chips(&t, false, window, cx);
-            let mut jump = |k: &'static str, lbl: &'static str, to_bottom: bool, focus: &'static str| {
-                self.button(
-                    k,
-                    lbl,
-                    Btn::Secondary,
-                    None,
-                    window,
-                    cx,
-                    act(move |a, w, cx| {
-                        if to_bottom {
-                            a.play_side_scroll.scroll_to_bottom();
-                        } else {
-                            a.play_side_scroll.set_offset(Default::default());
-                        }
-                        a.focus_key_and_reveal(focus, w, cx);
-                    }),
-                )
-                .px(px(6.))
-                .h(px(24.))
-            };
-            let setup = jump("play-jump-setup", "Setup", false, "play-model");
-            let results = jump("play-jump-results", "Results", true, "play-compare-tab");
-            options.flex_none().px(px(10.)).child(div().flex_1()).child(setup).child(results)
-        });
+        // Changing a method should not move the controls out from under the pointer.
+        let pin_single = comparison.is_none() && self.play_inference.expanded;
+        let tools = ((comparison.is_some() || pin_single) && self.play_image.is_some() && !stage_excluded)
+            .then(|| {
+                let options = self.play_overlay_chips(&t, false, window, cx);
+                let mut jump = |k: &'static str, lbl: &'static str, to_bottom: bool, focus: &'static str| {
+                    if to_bottom && pin_single && self.play_pred.ready().is_none() {
+                        return self
+                            .button_disabled(
+                                k,
+                                lbl,
+                                Btn::Secondary,
+                                None,
+                                "Results appear after the prediction finishes.",
+                                window,
+                                cx,
+                            )
+                            .px(px(6.))
+                            .h(px(24.));
+                    }
+                    self.button(
+                        k,
+                        lbl,
+                        Btn::Secondary,
+                        None,
+                        window,
+                        cx,
+                        act(move |a, w, cx| {
+                            if to_bottom {
+                                a.play_side_scroll.scroll_to_bottom();
+                            } else {
+                                a.play_side_scroll.set_offset(Default::default());
+                            }
+                            a.focus_key_and_reveal(focus, w, cx);
+                        }),
+                    )
+                    .px(px(6.))
+                    .h(px(24.))
+                };
+                let setup = jump("play-jump-setup", "Setup", false, "play-model");
+                let focus = if pin_single { "play-export-png" } else { "play-compare-tab" };
+                let results = jump("play-jump-results", "Results", true, focus);
+                options.flex_none().px(px(10.)).child(div().flex_1()).child(setup).child(results)
+            });
         let select = self.play_model_select(
             "play-model",
             &models,
@@ -236,7 +253,7 @@ impl FoloApp {
         let iou = self.slider("play-iou", self.play_iou, 0.3, 0.95, 0.01, window, cx);
         let conf_help = self.help_icon(
             "help-conf",
-            "Hide detections scoring below this. Filtering is instant; it doesn't rerun the model.",
+            "Hide lower scores. With class overrides, changing confidence can rerun inference.",
             window,
             cx,
         );
@@ -327,6 +344,17 @@ impl FoloApp {
                     field("NMS IoU", format!("{:.2}", self.play_iou), iou.into_any_element(), iou_help)
                 };
                 d.child(run_on)
+                    .child(self.play_inference_controls(window, cx))
+                    .when(
+                        self.prediction_truncated(false)
+                            || (self.play_compare_on() && self.prediction_truncated(true)),
+                        |d| {
+                            d.child(muted_wrap(
+                                &t,
+                                "Candidate limit reached. Some detections may be missing.",
+                            ))
+                        },
+                    )
                     .child(field("Confidence", fmt_conf(self.play_conf), conf.into_any_element(), conf_help))
                     .child(between(6.).h(px(22.)).children(per_class_toggle).children(best_el))
                     .children(per_class_drawer)
@@ -446,7 +474,7 @@ impl FoloApp {
                         .col()
                         .flex_none()
                         .child(panel_header(&t, "Detections").h(px(32.)).child(text(ty::SM, t.text_tertiary).tnum().child(count_str)))
-                        .child(self.play_overlay_chips(&t, true, window, cx))
+                        .when(!pin_single, |d| d.child(self.play_overlay_chips(&t, true, window, cx)))
                         .child(self.play_export_bar(&t, window, cx))
                         .children(class_bar)
                         .child(

@@ -841,6 +841,10 @@ impl Backend for HttpBackend {
                     model_id: &'a str,
                     dataset_id: &'a str,
                     image_id: &'a str,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    tile: Option<&'a folo_vision::TileConfig>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    tta: Option<&'a folo_vision::TtaConfig>,
                     conf: f32,
                     iou: f32,
                     max_det: u32,
@@ -855,6 +859,8 @@ impl Backend for HttpBackend {
                         model_id: &req.model_id,
                         dataset_id,
                         image_id,
+                        tile: req.options.tile.as_ref(),
+                        tta: req.options.tta.as_ref(),
                         conf: req.conf,
                         iou: req.iou,
                         max_det: req.max_det,
@@ -886,6 +892,13 @@ impl Backend for HttpBackend {
                 }
                 if req.conf_inclusive {
                     field("conf_inclusive", "true");
+                }
+                let encode = |e: serde_json::Error| ApiError::new("invalid_predict_options", e.to_string());
+                if let Some(tile) = &req.options.tile {
+                    field("tile", &serde_json::to_string(tile).map_err(encode)?);
+                }
+                if let Some(tta) = &req.options.tta {
+                    field("tta", &serde_json::to_string(tta).map_err(encode)?);
                 }
                 let safe_name = name.replace(['"', '\r', '\n'], "_");
                 let _ = write!(

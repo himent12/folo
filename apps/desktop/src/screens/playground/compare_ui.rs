@@ -175,7 +175,7 @@ impl FoloApp {
         let file = super::batch::batch_tile_label(name.as_ref()).to_string();
 
         let (active_a, active_b) = (self.play_active(window, cx), self.play_active_b(window, cx));
-        let sim = self.play_target.is_none() && !self.store.api.local_inference();
+        let sim = self.play_target.is_none() && self.simulated_predictions();
         let mname = |m: Option<&Model>, id: &Option<String>, def: &str| {
             m.map(|x| x.name.clone()).or_else(|| id.clone()).unwrap_or_else(|| def.into())
         };
@@ -445,18 +445,13 @@ impl FoloApp {
         let (has_img, has_json) = (self.play_image.is_some(), self.has_play_export_json());
         let (json_lbl, json_tip, copy_lbl, copy_tip) = if self.play_compare_on() {
             (
-                "Export A/B JSON",
+                "A/B JSON",
                 "Save A/B comparison, per-class diff (Both / Only A / Only B), and detections as JSON",
                 "Copy A/B JSON",
                 "Copy A/B comparison and per-class diff as JSON",
             )
         } else {
-            (
-                "Export JSON",
-                "Save detections payload as formatted JSON",
-                "Copy JSON",
-                "Copy visible detections as JSON",
-            )
+            ("JSON", "Save detections as JSON", "Copy JSON", "Copy visible detections as JSON")
         };
         let batch_row = self.play_batch.is_active().then(|| self.play_batch_export_row(window, cx));
         let bar = self.play_ctx(window, cx).sec_bar(
@@ -464,7 +459,7 @@ impl FoloApp {
             [
                 (
                     "play-export-png",
-                    "Export PNG",
+                    "PNG",
                     "icons/download.svg",
                     opt_tip(has_img, "Save annotated image as PNG", "Open an image first"),
                     act(|a, _, cx| a.export_play_png(cx)),
@@ -472,7 +467,7 @@ impl FoloApp {
                 (
                     "play-export-json",
                     json_lbl,
-                    "icons/file-text.svg",
+                    "icons/download.svg",
                     opt_tip(has_json, json_tip, "Run a prediction first"),
                     act(|a, _, cx| a.export_play_json(cx)),
                 ),

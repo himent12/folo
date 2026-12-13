@@ -320,7 +320,9 @@ impl FoloApp {
         };
 
         let model_prefix = if compare_on { "Model A · " } else { "" };
-        let status_label = if running {
+        let status_label = if summary.truncated > 0 {
+            format!("{model_prefix}{} / {total} run · {} may be incomplete", summary.done, summary.truncated)
+        } else if running {
             let cur = self
                 .play_batch
                 .items

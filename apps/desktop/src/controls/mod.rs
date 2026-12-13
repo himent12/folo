@@ -152,6 +152,8 @@ fn switch_name(key: &str) -> Option<&'static str> {
         "set-spawn" => "Start a local server automatically",
         "set-motion" => "Reduce motion",
         "ds-boxes" => "Boxes",
+        "play-full" => "Full image pass",
+        "play-flip" => "Horizontal flip",
         "gs-example-boxes" => "Show boxes",
         "label-fast" => "Fast mode",
         "del-files" => "Also delete the images",

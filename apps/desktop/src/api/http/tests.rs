@@ -790,3 +790,53 @@ fn http_create_generated_bench_posts_exact_generated_source_schema() {
         )
     );
 }
+
+#[test]
+fn prediction_options_match_between_dataset_and_file_requests() {
+    let ok = json(
+        "200 OK",
+        r#"{"model_id":"m","image":{"width":12,"height":16},"boxes":[],"timing":{"preprocess_ms":1,"inference_ms":2,"postprocess_ms":3,"total_ms":6},"device":"cpu","cold":false}"#,
+    );
+    let (url, requests) = canned_server(vec![ok; 6]);
+    let api = HttpBackend::new(&url);
+    for options in [
+        folo_vision::PredictOptions::default(),
+        folo_vision::PredictOptions::with_tile(folo_vision::TileConfig::new(512)),
+        folo_vision::PredictOptions::with_tta(folo_vision::TtaConfig::default()),
+    ] {
+        let req = PredictRequest {
+            model_id: "m".into(),
+            input: PredictInput::Dataset { dataset_id: "d".into(), image_id: "i".into() },
+            conf: 0.2,
+            iou: 0.7,
+            max_det: 300,
+            conf_inclusive: true,
+            per_class_conf: Some([(3, 0.4)].into()),
+            options,
+        };
+        api.predict(&req).unwrap();
+        let request = requests.recv().unwrap();
+        assert!(request.starts_with("POST /api/predict "));
+        let body: serde_json::Value =
+            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        api.predict(&PredictRequest {
+            input: PredictInput::File { name: "image.jpg".into(), bytes: std::sync::Arc::new(vec![1, 2]) },
+            ..req.clone()
+        })
+        .unwrap();
+        let multipart = requests.recv().unwrap();
+        assert!(multipart.starts_with("POST /api/predict "));
+        for (key, present) in [
+            ("tile", req.options.tile.is_some()),
+            ("tta", req.options.tta.is_some()),
+            ("conf_inclusive", true),
+            ("per_class_conf", true),
+        ] {
+            let field = multipart.split_once(&format!("name=\"{key}\"\r\n\r\n")).map(|(_, rest)| {
+                serde_json::from_str::<serde_json::Value>(rest.lines().next().unwrap()).unwrap()
+            });
+            assert_eq!(body.get(key).is_some(), present, "{key}");
+            assert_eq!(field.as_ref(), body.get(key), "{key}");
+        }
+    }
+}

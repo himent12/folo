@@ -7,7 +7,7 @@ use std::sync::Arc;
 use folo_ui::{Context, SharedString, Window};
 
 use crate::api::*;
-use crate::screens::playground::{PlayPredMeta, thresholds_match};
+use crate::screens::playground::{CANDIDATES, EnhancedFilter, PlayPredMeta, thresholds_match};
 use crate::store::*;
 use crate::ui::*;
 
@@ -108,6 +108,7 @@ pub(super) fn batch_item_meta(
         iou_bits: res.iou_bits,
         target: res.target,
         floor: res.floor,
+        candidate_cutoff: res.candidate_cutoff,
         per_class_conf: res.per_class_conf.clone(),
     }
 }
@@ -116,14 +117,17 @@ pub(super) fn batch_item_meta(
 pub(super) fn execute_predict(
     api: &dyn Backend,
     req: &PredictRequest,
+    filter: Option<EnhancedFilter>,
     target: Option<crate::local::Target>,
     generation: crate::local::Generation,
     ticket: &crate::local::Ticket,
-) -> ApiResult<PredictResponse> {
-    match target {
+) -> ApiResult<(PredictResponse, Option<f32>)> {
+    let mut result = match target {
         Some(t) => crate::local::predict(api, req, t, generation, ticket),
         None => api.predict(req),
-    }
+    }?;
+    let cutoff = filter.and_then(|f| f.apply(&mut result.boxes));
+    Ok((result, cutoff))
 }
 
 fn engine_reads(head: &[u8]) -> bool {
@@ -220,7 +224,25 @@ impl FoloApp {
         model_id: String,
         input: PredictInput,
         per_class: &BTreeMap<u32, f32>,
-    ) -> (PredictRequest, f32) {
+    ) -> (PredictRequest, f32, Option<EnhancedFilter>) {
+        if self.play_inference.active().is_some() {
+            let e2e = self.store.model(&model_id).is_some_and(|m| self.model_e2e(m));
+            let filter = EnhancedFilter::new(if e2e { 1. } else { self.play_iou }, self.play_conf, per_class);
+            let conf = filter.floor();
+            let floor = if per_class.is_empty() { conf } else { self.play_conf };
+            let req = PredictRequest {
+                model_id,
+                input,
+                conf,
+                iou: 1.,
+                max_det: CANDIDATES,
+                options: self.play_inference.options(1., CANDIDATES),
+                per_class_conf: None,
+                conf_inclusive: false,
+            };
+            return (req, floor, Some(filter));
+        }
+        let max_det = 300;
         let (conf, per_class_conf, conf_inclusive, floor) = self.play_predict_threshold_params(per_class);
         (
             PredictRequest {
@@ -228,16 +250,21 @@ impl FoloApp {
                 input,
                 conf,
                 iou: self.play_iou,
-                max_det: 300,
+                max_det,
+                options: Default::default(),
                 per_class_conf,
                 conf_inclusive,
             },
             floor,
+            None,
         )
     }
 
     /// Starts Model A (`is_b = false`) or Model B (`is_b = true`) inference on the staged image.
     pub(super) fn start_stage_predict(&mut self, is_b: bool, cx: &mut Context<Self>) {
+        if self.defer_enhanced_prediction() {
+            return;
+        }
         if is_b {
             if !self.play_compare.enabled {
                 return;
@@ -257,9 +284,10 @@ impl FoloApp {
             self.play_pred_seq += 1;
             (m, self.play_thresholds.per_class.clone(), self.play_pred_seq, self.play_line.clone())
         };
-        let (req, floor) = self.build_predict_request(model.clone(), input, &per_class);
+        let (req, floor, filter) = self.build_predict_request(model.clone(), input, &per_class);
         let key = (self.play_image_gen, model.clone());
-        let meta = PlayPredMeta {
+        let mut meta = PlayPredMeta {
+            candidate_cutoff: None,
             image_gen: self.play_image_gen,
             model_id: model,
             iou_bits: self.play_iou.to_bits(),
@@ -271,9 +299,13 @@ impl FoloApp {
             (self.play_target, crate::local::generation(), crate::local::Ticket::take(&line), key.clone());
         self.fetch(
             cx,
-            move |api| execute_predict(api, &req, target, generation, &ticket),
+            move |api| execute_predict(api, &req, filter, target, generation, &ticket),
             move |this, r, cx| {
-                this.finish_stage_predict(is_b, seq, key_cb, Some(meta), r);
+                let pred = r.map(|(pred, cutoff)| {
+                    meta.candidate_cutoff = cutoff;
+                    pred
+                });
+                this.finish_stage_predict(is_b, seq, key_cb, Some(meta), pred);
                 if !is_b {
                     this.reconcile_play_batch_active(cx);
                 }
@@ -325,7 +357,7 @@ impl FoloApp {
         }
     }
 
-    pub(super) fn run_stage_predict(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn run_stage_predict(&mut self, cx: &mut Context<Self>) {
         self.run_predict(cx);
         if self.play_compare.enabled {
             self.run_predict_b(cx);
@@ -574,6 +606,11 @@ impl FoloApp {
             return;
         }
         self.play_target = target;
+        if self.play_inference_unavailable().is_some() && self.play_inference.active().is_some() {
+            self.play_inference.standard();
+            self.refresh_play_inference(cx);
+            return;
+        }
         self.invalidate_play_batch();
         for is_b in [false, true] {
             if is_b && !self.play_compare.enabled {
@@ -587,6 +624,17 @@ impl FoloApp {
                 self.rerun_stage_predict(is_b, cx);
             }
         }
+    }
+
+    /// A change to the inference method affects every cached box, including a hidden comparison.
+    pub(crate) fn refresh_play_inference(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_play_batch();
+        self.play_pred_seq += 1;
+        self.play_compare.pred_b_seq += 1;
+        self.clear_stage_pred(false);
+        self.clear_stage_pred(true);
+        self.clear_all_play_hover();
+        self.run_stage_predict(cx);
     }
 
     /// Returns the validation dataset offered for the active Playground model.
