@@ -12,7 +12,7 @@ import ModelCompare from './ModelCompare';
 import Models from './Models';
 import {
   btn, captureDownloads, chooseOpt, click, deferred, flushMicro, openRoute, paletteItems, pressKey, q, qa, setViewportWidth,
-  setupHub, stubClipboard, stubDialogEnv, stubMatchMedia, teardownRoute, textOf, until,
+  setupHub, stubClipboard, stubDialogEnv, stubMatchMedia, teardownRoute, textOf, typeIn, until,
 } from './routeTestHarness.testing';
 
 let api: MockApi;
@@ -40,6 +40,29 @@ describe('Compare models', () => {
     expect(parse(link.hash).query.get('ids')).toBe(firstTwo.join(','));
     paletteItems().find((p) => p.label === 'Compare models')!.run();
     expect(router.route.name).toBe('model-compare');
+  });
+
+  it('uses both visible search results even when they belong to different groups', async () => {
+    const { target } = openRoute('/models', () => <Models />);
+    const link = await until(() => q<HTMLAnchorElement>('a[aria-label="Compare models"]', target));
+    typeIn(q<HTMLInputElement>('[aria-label="Filter models"]', target)!, 'shapes-n');
+    await until(() => qa('tr[data-row]', target).length === 2);
+    const visible = qa('tr[data-row]', target).map((tr) => tr.dataset.id);
+    expect(parse(link.hash).query.get('ids')).toBe(visible.join(','));
+  });
+
+  it('keeps keyboard focus on a replaced slot after evaluations settle', async () => {
+    open();
+    await ready();
+    const picker = q<HTMLSelectElement>('#compare-model-1')!;
+    picker.focus();
+    choose('Model 2', 'm_fast_n');
+    await ready();
+    expect(picker.isConnected).toBe(true);
+    expect(document.activeElement?.id).toBe(picker.id);
+    choose('Add model', 'm_shapes_s');
+    await ready();
+    expect(document.activeElement?.id).toBe('compare-model-2');
   });
 
   it('reconciles missing and duplicate IDs, replaces, adds, changes baseline and removes without re-evaluating peers', async () => {

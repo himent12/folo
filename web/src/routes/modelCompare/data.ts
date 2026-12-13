@@ -64,11 +64,15 @@ function alignClasses(columns: Column[]) {
   let ambiguous = false;
   const cells = columns.map(({ choice, report }) => {
     const map = new Map<string, ClassMetrics | null>();
+    // Validation omits classes without ground truth. A name can be ambiguous
+    // even if it appears only once in the sparse evaluation.
+    const counts = new Map<string, number>();
+    for (const name of choice.model.classes) counts.set(name, (counts.get(name) ?? 0) + 1);
     for (const row of report?.per_class ?? []) {
       const name = choice.model.classes[row.class];
       if (!name?.trim()) { ambiguous = true; continue; }
       names.add(name);
-      if (map.has(name)) { ambiguous = true; map.set(name, null); }
+      if (counts.get(name) !== 1 || map.has(name)) { ambiguous = true; map.set(name, null); }
       else map.set(name, row);
     }
     return map;

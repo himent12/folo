@@ -175,8 +175,8 @@ export default function Models() {
 
   const canExport = computed(() => !!models.data && shownCount.get() > 0);
   const comparePath = computed(() => {
-    const group = dsFilter.get() !== 'all' || query.get().trim() ? groups.get()[0] : null;
-    const ids = group?.rows.slice(0, 2).map((m) => encodeURIComponent(m.id)).join(',');
+    if (dsFilter.get() === 'all' && !query.get().trim()) return '/models/compare';
+    const ids = groups.get().flatMap((g) => g.rows).slice(0, 2).map((m) => encodeURIComponent(m.id)).join(',');
     return ids ? `/models/compare?ids=${ids}` : '/models/compare';
   });
   const searchEl = signal<HTMLInputElement | undefined>(undefined);

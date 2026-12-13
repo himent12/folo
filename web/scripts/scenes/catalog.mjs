@@ -98,6 +98,9 @@ export const modelScenes = [
     setup: async (page) => {
       await pickOption(page, 'select[aria-label="Add model"]', 'm_shapes_e5');
       await until(page, '#compare-model-3');
+      await until(page, '#model-ap table[aria-busy="false"]');
+      if (!await page.locator('#compare-model-3').evaluate((el) => document.activeElement === el))
+        throw new Error('Adding a model lost focus when the evaluations finished.');
       await page.getByRole('button', { name: 'Set baseline for shapes-n-best' }).click();
       await page.getByRole('radio', { name: 'AP50', exact: true }).click();
       await until(page, '#model-ap table[aria-busy="false"]');

@@ -45,6 +45,17 @@ describe('Model comparison', () => {
     expect(delta({ label: '', values: [0.5, 0.4999] }, 1)).toBe(0);
   });
 
+  it('never pairs duplicate names when the evaluation omits classes without ground truth', () => {
+    const a = column(model('a', 0.3, ['nut', 'nut']), evaluation([0.8]));
+    const b = column(model('b', 0.4, ['nut', 'nut']), evaluation([0.2]));
+    b.report!.per_class[0]!.class = 1;
+    const data = comparison([a, b], 'metric');
+    expect(data.caution).toContain('duplicate class names');
+    expect(data.classes.map50_95).toEqual([{ label: 'nut', values: [null, null] }]);
+    expect(report(data, 'csv')).toContain('per_class_ap50_95,nut,,,\r\n');
+    expect(report(data, 'md')).toContain('| nut | — | — | — |');
+  });
+
   it('distinguishes current evaluations, unknown splits and training images from saved metrics', () => {
     const a = column(model('a', 0.5));
     for (const [change, expected] of [

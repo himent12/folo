@@ -7,7 +7,7 @@ import GitCompare from '$icons/git-compare-arrows';
 import Plus from '$icons/plus';
 import TriangleAlert from '$icons/triangle-alert';
 import X from '$icons/x';
-import { computed, css, For, Index, Key, MediaQuery, signal, tick } from 'fw';
+import { computed, css, For, Index, Key, MediaQuery, Show, signal, tick } from 'fw';
 import { hub } from '$lib/api/index';
 import { media } from '$lib/design/tokens';
 import { href } from '$lib/router';
@@ -120,7 +120,7 @@ function ComparisonPage() {
       {keyPrefs.singleKeys ? <span class="keys"><Kbd keys="B" subtle /> Next baseline</span> : null}
     </>
   );
-  const manage = () => (
+  const ModelPickers = () => (
     <div class="models" role="group" aria-label="Models to compare" style={{ '--n': s.ids.get().length }}>
       <Index each={s.selected.get()}>
         {(choice, i) => {
@@ -156,41 +156,39 @@ function ComparisonPage() {
   );
   return (
     <Page title="Compare models" sub={ready() ? facts : undefined} subPhone={ready() ? () => <span>{s.ids.get().length} of 4 selected</span> : undefined} actions={ready() ? actions : undefined}>
-      {s.models.error && !s.models.data ? (
+      <Show when={ready()} fallback={s.models.error && !s.models.data ? (
         <ErrorState title="Could not load models" error={s.models.error} retry={() => s.models.refresh()} />
       ) : (s.models.data && s.models.data.length < 2) ? (
         <Panel pad="none"><EmptyState icon={GitCompare} title="Two models needed" description="Finish a training run or import weights to compare at least two models." actions={() => <Button href={href('/models')}>All models</Button>} /></Panel>
-      ) : !ready() ? (
-        <div role="status" aria-label="Loading models"><Skeleton w="100%" h="108px" /><Skeleton w="100%" h="320px" /></div>
       ) : (
-        <>
-          {manage()}
-          {s.missing.get().length ? <div role="status" class="notice">
-            <span>Updated the selection. Unavailable models: {s.missing.get().join(', ')}.</span>
-            <Button size="sm" variant="ghost" onclick={() => s.missing.set([])}>Dismiss</Button>
-          </div> : null}
-          {s.models.stale || s.contextError() ? <div class="notice" role="status">
-            <span>{s.models.stale ? 'Could not refresh the models. These scores may be out of date.' : 'Could not load all run and dataset information.'}</span>
-            <Button size="sm" onclick={s.retryContext}>Retry</Button>
-          </div> : null}
-          {s.data.get().caution ? <Callout icon={TriangleAlert} tone="warning" title="Compare with caution" label="Evaluation context">{s.data.get().caution}</Callout> : null}
-          {s.data.get().pending ? <div class="notice" role="status"><Spinner /> Loading per-class evaluations…</div> : null}
-          <For each={s.columns.get().filter((c) => c.failure)} key={(c) => c.choice.model.id}>
-            {(c) => <div class="notice" role="status">
-              <span>{c().choice.short} · {c().failure}.</span>
-              <Button size="sm" aria-label={`Retry evaluation for ${c().choice.short}`} onclick={() => s.retry(c().choice.model)}>Retry</Button>
-            </div>}
-          </For>
-          {paired() ? (
-            <div class="pager">
-              <Button variant="ghost" icon={ChevronLeft} aria-label="Previous model" onclick={() => step(-1)} />
-              <span aria-live="polite">{s.data.get().names[other()]} · {other()} of {s.ids.get().length - 1}</span>
-              <Button variant="ghost" icon={ChevronRight} aria-label="Next model" onclick={() => step(1)} />
-            </div>
-          ) : null}
-          <Tables data={s.data.get()} slots={slots.get()} bind:ap={s.ap} />
-        </>
-      )}
+        <div role="status" aria-label="Loading models"><Skeleton w="100%" h="108px" /><Skeleton w="100%" h="320px" /></div>
+      )}>
+        <ModelPickers />
+        {s.missing.get().length ? <div role="status" class="notice">
+          <span>Updated the selection. Unavailable models: {s.missing.get().join(', ')}.</span>
+          <Button size="sm" variant="ghost" onclick={() => s.missing.set([])}>Dismiss</Button>
+        </div> : null}
+        {s.models.stale || s.contextError() ? <div class="notice" role="status">
+          <span>{s.models.stale ? 'Could not refresh the models. These scores may be out of date.' : 'Could not load all run and dataset information.'}</span>
+          <Button size="sm" onclick={s.retryContext}>Retry</Button>
+        </div> : null}
+        {s.data.get().caution ? <Callout icon={TriangleAlert} tone="warning" title="Compare with caution" label="Evaluation context">{s.data.get().caution}</Callout> : null}
+        {s.data.get().pending ? <div class="notice" role="status"><Spinner /> Loading per-class evaluations…</div> : null}
+        <For each={s.columns.get().filter((c) => c.failure)} key={(c) => c.choice.model.id}>
+          {(c) => <div class="notice" role="status">
+            <span>{c().choice.short} · {c().failure}.</span>
+            <Button size="sm" aria-label={`Retry evaluation for ${c().choice.short}`} onclick={() => s.retry(c().choice.model)}>Retry</Button>
+          </div>}
+        </For>
+        {paired() ? (
+          <div class="pager">
+            <Button variant="ghost" icon={ChevronLeft} aria-label="Previous model" onclick={() => step(-1)} />
+            <span aria-live="polite">{s.data.get().names[other()]} · {other()} of {s.ids.get().length - 1}</span>
+            <Button variant="ghost" icon={ChevronRight} aria-label="Next model" onclick={() => step(1)} />
+          </div>
+        ) : null}
+        <Tables data={s.data.get()} slots={slots.get()} bind:ap={s.ap} />
+      </Show>
       <p class="sr-only" role="status">{liveNote.get()}</p>
     </Page>
   );
