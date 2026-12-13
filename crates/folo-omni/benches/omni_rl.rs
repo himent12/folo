@@ -3,7 +3,7 @@
 //! Also supports breakout and pong. No dataset or expert labels are used at evaluation.
 //! Append `--sparse SEED` to isolate guidance on one random replay draw with either action space.
 //! The sparse comparison also accepts Snake and Drive because it only needs recorded rewards.
-//! Use `--direct SEED` to compare saved motion and replay policies without optimizer steps.
+//! Use `--direct SEED [TRAIN_EPISODES]` to compare saved motion and replay policies without optimizer steps.
 //! Use `--steer SEED` to try active search on a continuous model, including Drive and Racer3D.
 
 use std::path::Path;
@@ -168,12 +168,23 @@ fn direct(
         println!(
             "{}",
             serde_json::json!({"game":game,"seed":seed,"evaluation_seed":eval_seed,
-            "actor":kind,"fit_s":fit_s,"bytes":file.metadata().unwrap().len(),"mean_return":mean,"scores":scores})
+            "actor":kind,"train_episodes":replay.len(),"fit_s":fit_s,"bytes":file.metadata().unwrap().len(),"mean_return":mean,"scores":scores})
         );
     };
     let start = Instant::now();
-    let motion = OmniActorCritic::fit_from_motion(&model, replay).unwrap();
-    evaluate_policy(&model, "motion", &motion, start.elapsed().as_secs_f64());
+    match OmniActorCritic::fit_from_motion(&model, replay) {
+        Ok(motion) => evaluate_policy(&model, "motion", &motion, start.elapsed().as_secs_f64()),
+        Err(folo_omni::OmniError::Invalid(reason))
+            if reason == "no usable link between object motion and logged rewards"
+                || reason == "replay needs variation in every control or coverage of every action" =>
+        {
+            println!(
+                "{}",
+                serde_json::json!({"game":game,"seed":seed,"actor":"motion","train_episodes":replay.len(),"skipped":true,"reason":reason})
+            );
+        }
+        Err(e) => panic!("motion fit failed: {e}"),
+    }
     let arch = OmniActorCriticConfig::ranked_for_model(model.config());
     let config = OmniRlTrainConfig {
         device,
@@ -187,7 +198,10 @@ fn direct(
     if let Some(actor) = trainer.relation_actor().unwrap() {
         evaluate_policy(trainer.world_model(), "relations", &actor, start.elapsed().as_secs_f64());
     } else {
-        println!("{}", serde_json::json!({"game":game,"seed":seed,"actor":"relations","skipped":true}));
+        println!(
+            "{}",
+            serde_json::json!({"game":game,"seed":seed,"actor":"relations","train_episodes":replay.len(),"skipped":true})
+        );
     }
 }
 
@@ -241,7 +255,7 @@ fn steering(game: &str, model: &FoloOmniModel, data: &dyn WorldDataset, seed: u6
     );
 }
 
-fn compare(game: &str, weights: &Path, sparse: Option<u64>, mode: &str) {
+fn compare(game: &str, weights: &Path, sparse: Option<u64>, mode: &str, train: usize) {
     let steer = mode == "--steer";
     folo_gpu::request_tensor_cores();
     let device = folo_gpu::init().expect("GPU with AMP support");
@@ -265,10 +279,12 @@ fn compare(game: &str, weights: &Path, sparse: Option<u64>, mode: &str) {
     model.to_device(device).unwrap();
     model.eval();
     let tmp = TestDir::new("omni-rl-bench");
+    let val = train.div_ceil(10);
+    let episodes = train.checked_add(val).expect("episode count overflow");
     let data = WorldSynthConfig {
         environment: game.into(),
-        episodes: if steer { 272 } else { 220 },
-        val_fraction: if steer { 1. / 17. } else { 1.0 / 11.0 },
+        episodes: if steer { 272 } else { episodes },
+        val_fraction: if steer { 1. / 17. } else { val as f32 / episodes as f32 },
         resolution: [64, 64],
         fps: 15.0,
         max_steps: if steer { 96 } else { 32 },
@@ -286,6 +302,7 @@ fn compare(game: &str, weights: &Path, sparse: Option<u64>, mode: &str) {
         return steering(game, &model, &ds.train, sparse.unwrap());
     }
     if mode == "--direct" {
+        assert_eq!(ds.train.len(), train);
         return direct(game, model, &ds.train, sparse.unwrap(), eval_seed, tmp.path());
     }
     for &seed in seeds {
@@ -339,7 +356,15 @@ fn compare(game: &str, weights: &Path, sparse: Option<u64>, mode: &str) {
 }
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).filter(|s| s != "--bench").collect();
-    let (game, weights, sparse, mode) = match args.as_slice() {
+    let (args, train) = match args.as_slice() {
+        [_, _, flag, _, count] if flag == "--direct" => {
+            let n: usize = count.to_str().unwrap().parse().expect("expected a training episode count");
+            assert!(n >= 2, "expected at least two training episodes");
+            (&args[..4], n)
+        }
+        args => (args, 200),
+    };
+    let (game, weights, sparse, mode) = match args {
         [game, weights] => (game, weights, None, ""),
         [game, weights, flag, seed] if flag == "--sparse" || flag == "--direct" || flag == "--steer" => (
             game,
@@ -349,12 +374,12 @@ fn main() {
         ),
         _ => {
             eprintln!(
-                "cargo bench -p folo-omni --bench omni_rl -- <arena|breakout|pong> <weights.folo> [--sparse SEED | --direct SEED]\n\
-                 cargo bench -p folo-omni --bench omni_rl -- <snake|drive> <weights.folo> (--sparse SEED | --direct SEED)\n\
+                "cargo bench -p folo-omni --bench omni_rl -- <arena|breakout|pong> <weights.folo> [--sparse SEED | --direct SEED [TRAIN_EPISODES]]\n\
+                 cargo bench -p folo-omni --bench omni_rl -- <snake|drive> <weights.folo> (--sparse SEED | --direct SEED [TRAIN_EPISODES])\n\
                  cargo bench -p folo-omni --bench omni_rl -- <continuous-env> <weights.folo> --steer SEED"
             );
             return;
         }
     };
-    compare(game.to_str().unwrap(), Path::new(weights), sparse, mode);
+    compare(game.to_str().unwrap(), Path::new(weights), sparse, mode, train);
 }

@@ -74,16 +74,41 @@ struct Evidence {
     squares: f64,
     other: f64,
     other_squares: f64,
+    opposed: bool,
 }
 
 impl Evidence {
     fn supported(&self) -> bool {
         self.other > 3. * self.other_squares.sqrt()
     }
+
+    // Four ordinary responses (one per learned direction) need more than
+    // four effective moves each. Require net opposition in three directions
+    // before borrowing strength. The pooled reversal test still applies.
+    fn share(evidence: &[Self]) -> bool {
+        evidence.iter().filter(|e| e.other > 2. * e.other_squares.sqrt()).count() == 4
+            && evidence.iter().filter(|e| e.sum < 0.).count() >= 3
+    }
+
+    fn reverses(&self, shared: bool, n: usize, sum: f64) -> bool {
+        if !shared {
+            return self.supported() && self.sum < 0.;
+        }
+        if self.sum < 0. {
+            return true;
+        }
+        // Smooth an ambiguous direction with two observations at the mean
+        // of the other directions. Never invent a reversal from a slowdown
+        // or override more than two effective moves in the usual direction.
+        if !self.opposed || self.sum * self.sum > 2. * self.squares {
+            return false;
+        }
+        self.sum + 2. * (sum - self.sum) / ((n - self.n) as f64) < 0.
+    }
 }
 
 impl Motion {
-    pub(super) fn reversal(&self, k: usize) -> Option<Reversal> {
+    pub(super) fn reversal(&self, k: usize, directional: Option<usize>) -> Option<Reversal> {
         if self.responses.sample.is_empty() {
             return None;
         }
@@ -117,6 +142,7 @@ impl Motion {
                         let e = &mut evidence[row.action];
                         if axis == bearing {
                             e.n += 1;
+                            e.opposed |= toward < 0.;
                             e.sum += toward;
                             e.squares += toward * toward;
                         } else {
@@ -124,8 +150,9 @@ impl Motion {
                             e.other_squares += toward * toward;
                         }
                     }
+                    let shared = directional == Some(anchor) && Evidence::share(&evidence);
                     let (mut n, mut sum, mut squares) = (0, 0., 0.);
-                    for e in evidence.iter().filter(|e| e.supported()) {
+                    for e in evidence.iter().filter(|e| shared || e.supported()) {
                         n += e.n;
                         sum += e.sum;
                         squares += e.squares;
@@ -138,7 +165,7 @@ impl Motion {
                         best = margin;
                         found = Some((pair, sign, anchor));
                         for (active, e) in supported.iter_mut().zip(&evidence) {
-                            *active = e.supported() && e.sum < 0.;
+                            *active = e.reverses(shared, n, sum);
                         }
                     }
                 }
@@ -164,5 +191,31 @@ impl Motion {
                 .collect();
             Reversal { pair, factors }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn borrow_only_for_an_ambiguous_command_that_has_moved_both_ways() {
+        let usual =
+            Evidence { n: 10, sum: -1., squares: 0.1, other: 1.6, other_squares: 0.16, opposed: true };
+        let mut rows = [usual; 4];
+        // Six ordinary moves and two conflicting attempts toward the neighbor.
+        rows[3] =
+            Evidence { n: 2, sum: 0.08, squares: 0.0104, other: 0.6, other_squares: 0.06, opposed: true };
+        assert!(!rows[3].supported());
+        assert!(Evidence::share(&rows));
+        assert!(rows[3].reverses(true, 32, -2.92));
+        assert!(!rows[3].reverses(false, 32, -2.92));
+
+        // Even a very slow command is not a reversal if it only moved forward.
+        rows[3].opposed = false;
+        assert!(!rows[3].reverses(true, 32, -2.92));
+        // A second ambiguous direction rules out pooling.
+        rows[2].sum = 0.;
+        assert!(!Evidence::share(&rows));
     }
 }

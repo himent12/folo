@@ -227,9 +227,11 @@ impl Motion {
         let dim = self.actions.len();
         let k = self.shifts.len() / 2;
         let mut controls = vec![0.; dim];
+        let mut previous = [None; MAX_GEOSPATIAL_PAIRWISE_CLASSES];
         for (t, done) in ep.dones.iter().enumerate() {
             // A reset or an episode boundary is not evidence of an action's motion.
             if done.is_done() {
+                previous.fill(None);
                 continue;
             }
             self.n += 1.;
@@ -272,7 +274,7 @@ impl Motion {
                 let relations = &before[before.len() - 3 * p..];
                 self.responses.observe(self.n as u64, a, change, relations);
                 if let Some(progress) = &mut self.progress {
-                    progress.observe(a, &change[..k], relations, ep.rewards[t]);
+                    progress.observe(a, &change[..k], relations, ep.rewards[t], &mut previous[..k]);
                 }
             }
         }
@@ -317,9 +319,10 @@ impl Motion {
             }
         }
         let mut slopes = EpisodeMoments::slopes(moments);
-        if let Some(progress) = &self.progress {
-            progress.apply(&self.actions, &mut slopes, &mut self.cross);
-        }
+        let directional = self
+            .progress
+            .as_ref()
+            .and_then(|progress| progress.apply(&self.actions, &mut slopes, &mut self.cross));
         let p = slopes.len() / 3;
         let mut w = vec![0.; 2 * p * dim];
         let mut pair = 0;
@@ -338,7 +341,7 @@ impl Motion {
             }
         }
         ensure_omni!(w.iter().all(|x| x.is_finite()), "non-finite motion scores");
-        Ok((w, self.reversal(k)))
+        Ok((w, self.reversal(k, directional)))
     }
 }
 
@@ -415,7 +418,7 @@ mod tests {
         for n in 1..=16 {
             motion.responses.observe(n, 0, change, &[0.5, 0., 0.5]);
             if n == 1 {
-                assert!(motion.reversal(2).is_none());
+                assert!(motion.reversal(2, None).is_none());
             }
         }
         // A slower rightward command can have a negative centered response.
@@ -423,13 +426,13 @@ mod tests {
         for n in 17..=32 {
             motion.responses.observe(n, 0, change, &[-0.5, 0., 0.5]);
         }
-        assert!(motion.reversal(2).is_none());
+        assert!(motion.reversal(2, None).is_none());
         change[1][0] = 0.15;
         for n in 33..=96 {
             motion.responses.observe(n, 1, change, &[0.5, 0., 0.5]);
         }
         // Only the other action has shown movement in its usual direction.
-        assert!(motion.reversal(2).is_none());
+        assert!(motion.reversal(2, None).is_none());
         change[1][0] = -0.1;
         for n in 97..=160 {
             motion.responses.observe(n, 0, change, &[-0.5, 0., 0.5]);
@@ -437,7 +440,7 @@ mod tests {
         for n in 161..=176 {
             motion.responses.observe(n, 1, change, &[-0.5, 0., 0.5]);
         }
-        let reversal = motion.reversal(2).unwrap();
+        let reversal = motion.reversal(2, None).unwrap();
         let config = OmniActorCriticConfig {
             action: WorldActionConfig::Discrete { num_actions: 2 },
             feature_dim: 19,

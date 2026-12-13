@@ -631,10 +631,23 @@ correlate `u` with the sign of the immediate reward, adding `1e-5` to the varian
 `u`. Consider only the strongest pair, and only for absolute correlation above 0.5.
 
 A second check asks whether one member of this pair has reliable controls. For
-each of the four directions, find the action with the highest observed probability
-of moving that way. Count movement on the dominant axis when its magnitude exceeds
-0.01. Require distinct actions with at least three observations each. Across the
-`N` observations of the four winners, require more than `N/4 + 3√(3N/16)` moves
+each direction, distinguish an active turn from continuing along the previous path.
+Count movement on the dominant axis when its magnitude exceeds 0.01. A turn is a
+move onto the other axis. The first step and any step after a reset or negligible
+movement give no turn evidence.
+
+For the `n` uses of an action, let `h` count moves in the candidate direction, `b`
+moves in either direction on its axis, `m` opportunities to turn onto that axis
+and `t` turns into the candidate direction. Discard directions with no hits.
+Rank the actions by the product of three smoothed rates
+
+```text
+((h + 0.5) / (n + 2)) × ((b + 1) / (n + 2)) × ((t + 1) / (m + 2))
+```
+
+This favors commands with a consistent axis even when the object sometimes moves
+backwards. Require distinct winners with at least three observations each. Across
+the `N` uses of those four actions, require more than `N/4 + 3√(3N/16)` raw moves
 in the corresponding direction. This is a selection heuristic. Correlated
 observations and the choice of the winners limit its statistical interpretation.
 
@@ -663,13 +676,23 @@ the second object and compute the margin
 This heuristic needs repeated evidence of motion in the opposite direction. Adjacent
 transitions can be correlated.
 
+When the dense feedback fit identifies four directions, the fit can share
+evidence across them. This requires `sum(d) > 2 sqrt(sum(d²))` for each action
+when the neighbor lies elsewhere and net reversed motion toward the neighbor
+in at least three directions. Use all four directions for the same pooled margin
+test. If the test passes, smooth an ambiguous direction with two observations
+at the mean displacement of the other three. Only do this when it has actually
+moved backwards and its nonnegative total satisfies `sum(d)² ≤ 2 sum(d²)`.
+A slowdown alone cannot trigger the penalty. This assumes that the same turn
+constraint can apply in different directions. It may fail for asymmetric dynamics.
+
 When a pair passes this check, the fit adds ten hidden units to the saved actor. For each
 of four signed axes `v`, use the pair displacement `z` and radius `r` to form
 `v·z - r/2` and its negative. If `t` is the first projection after normalization, subtract
 `0.5 SiLU(8t)` from the action score in units of the original gain. Weight each axis by
 the positive part of its dot product with the action's usual unit direction. Only
-supported directions with negative total displacement toward the neighbor receive
-this penalty. The final two units apply a penalty of half the normalized radius to actions
+supported directions with negative total displacement toward the neighbor after
+any smoothing receive this penalty. The final two units apply a penalty of half the normalized radius to actions
 without a clear direction.
 The network runs through the same actor path at inference.
 
@@ -891,8 +914,10 @@ Then `E(z) = z tanh(z/2)`, so a coordinate product `xy` is approximately
 change a close decision. Neither the stochastic policy nor the value function has been fitted.
 
 Run `cargo bench -p folo-omni --bench omni_rl -- snake ./snake-nano.folo --direct 241`
-to compare the saved and reloaded policies. With the same four seeds, frozen worlds, random
-replay and evaluation starts as below, the two direct fits gave these mean returns.
+to compare the saved and reloaded policies. Append a training episode count to vary the
+replay budget, for example `--direct 241 16` instead of the default 200 episodes.
+With the same four seeds, frozen worlds, random replay and evaluation starts as below,
+the two direct fits gave these mean returns before the discrete movement corrections.
 
 | Discrete game | `fit_from_motion` | `relation_actor` |
 | --- | ---: | ---: |
