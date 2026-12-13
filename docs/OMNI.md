@@ -620,6 +620,55 @@ of that control. Correlated controls and detection errors can also distort the e
 previous frame, plan around a wall or identify an unseen outcome. Check performance on new
 starts before using it for control.
 
+**Tracking along one axis.** When a controller only moves horizontally, the
+vertical approach of another object can dominate its radial distance. A high
+return when that object is far away can then encourage the controller to move
+sideways *away* from it. Fit the horizontal gap alone when replay identifies this
+geometry. The same rule works with the axes swapped.
+
+Use discrete actions or one continuous control, with at least 32 nonterminal
+moves and at least four per action on average. For each coordinate, multiply
+its explained variance by the squared reliability from step 2. One coordinate
+must account for over 90% of the sum, with squared reliability above 1/3.
+A different object must dominate perpendicular movement. Its variance in
+step 2 must exceed twice the sum of the other perpendicular variances plus
+a variance floor, `2 (sum_others + 0.00001)`.
+
+For the gap along the controlled axis, require a nonzero slope and
+`c² > 2 sum_e(c_e²)`. Use its sign and the controller's measured motion,
+ignoring the other slopes and the apparent response of the tracked object.
+The four-direction and reversal rules below take precedence. A moving
+distractor can still mislead this fit.
+
+**Sparse rewards at contact.** A collected object may reappear somewhere else
+as soon as the reward arrives. Its average distance from the controlled object can
+then be a weak guide to the next action. The replay fit looks for a jump in the
+object's position at the time of the reward.
+
+Use at least four discrete commands or two continuous controls. Among nonterminal
+moves, require at least 32 observations, no negative rewards and at least two
+positive rewards on at most a tenth of the moves. On each axis, one class must
+account for over two thirds of the total explained variance weighted by squared
+reliability. Require the same class on both axes and squared reliability above 0.1
+on each. This identifies the object under control.
+
+For each class, measure the length `d` of the clipped displacement and compare
+the mean of `d / (0.04 + d)` on rewarded and unrewarded moves. The largest
+difference must reach 1/3 and exceed 1.5 times the runner-up. The winning class
+must differ from the controlled one. Require their measured separation to increase
+on average at the reward. If the checks pass, direct the controlled object toward
+that class. A different object that jumps at the same time can still mislead the fit.
+
+For discrete commands, estimate momentum on each axis. Let `v` be the preceding
+displacement (zero after a reset) and `u` the current displacement. Subtract the
+means conditioned on the current action from both to give residuals `v′` and `u′`.
+Estimate `ρ = clamp(sum(v′ u′) / (sum(v′²) + 0.00001 N), 0, 1)`. Use each action's
+mean of `u − ρ v` minus its overall mean. This separates the command's effect from
+motion carried into a turn. For two continuous controls, retain the estimates in
+step 2. Divide each two-axis effect by its length with a floor of 70% of the largest
+length. This keeps a nearly neutral command from becoming a full-strength one.
+The single-axis, four-direction and reversal rules take precedence.
+
 **Dense feedback on movement.** In a discrete replay, the sign of a reward can
 identify a goal more clearly than the return at a fixed position. For example,
 moving closer to an object may earn a small reward well before reaching it.
@@ -631,10 +680,23 @@ correlate `u` with the sign of the immediate reward, adding `1e-5` to the varian
 `u`. Consider only the strongest pair, and only for absolute correlation above 0.5.
 
 A second check asks whether one member of this pair has reliable controls. For
-each of the four directions, find the action with the highest observed probability
-of moving that way. Count movement on the dominant axis when its magnitude exceeds
-0.01. Require distinct actions with at least three observations each. Across the
-`N` observations of the four winners, require more than `N/4 + 3√(3N/16)` moves
+each direction, distinguish an active turn from continuing along the previous path.
+Count movement on the dominant axis when its magnitude exceeds 0.01. A turn is a
+move onto the other axis. The first step and any step after a reset or negligible
+movement give no turn evidence.
+
+For the `n` uses of an action, let `h` count moves in the candidate direction, `b`
+moves in either direction on its axis, `m` opportunities to turn onto that axis
+and `t` turns into the candidate direction. Discard directions with no hits.
+Rank the actions by the product of three smoothed rates
+
+```text
+((h + 0.5) / (n + 2)) × ((b + 1) / (n + 2)) × ((t + 1) / (m + 2))
+```
+
+This favors commands with a consistent axis even when the object sometimes moves
+backwards. Require distinct winners with at least three observations each. Across
+the `N` uses of those four actions, require more than `N/4 + 3√(3N/16)` raw moves
 in the corresponding direction. This is a selection heuristic. Correlated
 observations and the choice of the winners limit its statistical interpretation.
 
@@ -663,13 +725,23 @@ the second object and compute the margin
 This heuristic needs repeated evidence of motion in the opposite direction. Adjacent
 transitions can be correlated.
 
+When the dense feedback fit identifies four directions, the fit can share
+evidence across them. This requires `sum(d) > 2 sqrt(sum(d²))` for each action
+when the neighbor lies elsewhere and net reversed motion toward the neighbor
+in at least three directions. Use all four directions for the same pooled margin
+test. If the test passes, smooth an ambiguous direction with two observations
+at the mean displacement of the other three. Only do this when it has actually
+moved backwards and its nonnegative total satisfies `sum(d)² ≤ 2 sum(d²)`.
+A slowdown alone cannot trigger the penalty. This assumes that the same turn
+constraint can apply in different directions. It may fail for asymmetric dynamics.
+
 When a pair passes this check, the fit adds ten hidden units to the saved actor. For each
 of four signed axes `v`, use the pair displacement `z` and radius `r` to form
 `v·z - r/2` and its negative. If `t` is the first projection after normalization, subtract
 `0.5 SiLU(8t)` from the action score in units of the original gain. Weight each axis by
 the positive part of its dot product with the action's usual unit direction. Only
-supported directions with negative total displacement toward the neighbor receive
-this penalty. The final two units apply a penalty of half the normalized radius to actions
+supported directions with negative total displacement toward the neighbor after
+any smoothing receive this penalty. The final two units apply a penalty of half the normalized radius to actions
 without a clear direction.
 The network runs through the same actor path at inference.
 
@@ -725,6 +797,60 @@ Mean return rose from 3.22 with reversal handling alone to 4.25. The gain was 1.
 for each start before resampling starts 5,000 times. This interval treats the three
 worlds as fixed. Runs with no apples fell from 10.7% to 3.1% and wall collisions fell
 from 19.7% to 17.0%. Body collisions rose from 18.9% to 20.1%.
+
+### Control directly from a FOLO detector
+
+A trained FOLO or FOLO2 detector can also supply the positions for the
+[motion fit](#fit-an-actor-from-recorded-motion-and-rewards). On native builds,
+`DetectorMotionPolicy` keeps both the class and box heads and fits a small greedy policy.
+It needs frames, actions and rewards. No world model, box annotations on replay, critic
+or optimizer steps are required.
+
+```rust
+use folo_nn::Module;
+use folo_omni::DetectorMotionPolicy;
+use folo_vision::model::Detector;
+
+let model = Detector::open("arena.folo")?;
+model.eval();
+let policy = DetectorMotionPolicy::fit(&model, &dataset.train, &[0, 1, 2])?;
+let bytes = serde_json::to_vec(&policy)?;
+let saved: DetectorMotionPolicy = serde_json::from_slice(&bytes)?;
+let actions = saved.actions(&model, &frames)?;
+```
+
+Select 2–12 distinct detector class indices. Keep the exact same detector weights alongside
+the JSON. The policy checks image size, DFL margin, and the selected class indices and names,
+but two compatible files can still produce different predictions. Use `action_space()` to
+check the order and bounds against the live environment. Each RGB image can have its own size.
+The detector sees the usual letterboxed input and the controller works in its coordinates.
+
+Every one-to-many anchor votes at its **decoded center** with weight equal to the squared
+class score, including IoU fusion when enabled. A class with peak score `p` gets confidence
+`p / (p + 0.1)`. For a pair, measure each class from the other's centroid, weighting its
+votes by `1 / (distance² + 0.08)²`. Blend the two estimates in the same direction, giving
+more weight to the reference class with lower spatial variance. The result tracks nearby
+instances and preserves motion within one grid cell. Both confidences gate the pair.
+The replay fit uses the same action effects, return slopes and discrete movement
+corrections as above. A discrete policy evaluates the scores and any reversal penalty
+directly from the offsets and radii, then takes the highest score. A continuous policy
+scales its scores by the
+root mean square of the contributions before cancellation and maps them through `tanh`
+to the recorded bounds.
+
+Use this when relative position is informative and action effects have consistent directions.
+Occlusion, changing camera geometry, strong action correlations or a turn constraint can
+break those assumptions. Only the current frame is available at inference. A fit with
+missing action coverage or no usable reward signal returns an error.
+
+```sh
+cargo bench -p folo-omni --bench detector_control -- arena arena.folo 42 4
+cargo bench -p folo-omni --bench detector_control -- pong pong.folo 42 16 continuous
+```
+
+The CPU benchmark uses every class, collects random actions held for three steps and
+reloads the serialized policy. It reports fit and evaluation time, policy bytes and
+returns from 64 held-out starts with one warm-up action and 48 scored decisions each.
 
 ### Learning which objects matter from replay
 
@@ -837,8 +963,10 @@ Then `E(z) = z tanh(z/2)`, so a coordinate product `xy` is approximately
 change a close decision. Neither the stochastic policy nor the value function has been fitted.
 
 Run `cargo bench -p folo-omni --bench omni_rl -- snake ./snake-nano.folo --direct 241`
-to compare the saved and reloaded policies. With the same four seeds, frozen worlds, random
-replay and evaluation starts as below, the two direct fits gave these mean returns.
+to compare the saved and reloaded policies. Append a training episode count to vary the
+replay budget, for example `--direct 241 16` instead of the default 200 episodes.
+With the same four seeds, frozen worlds, random replay and evaluation starts as below,
+the two direct fits gave these mean returns before the discrete movement corrections.
 
 | Discrete game | `fit_from_motion` | `relation_actor` |
 | --- | ---: | ---: |

@@ -13,9 +13,44 @@ use crate::rl::episodes::{CachedRlEpisode, build_cached_episode, map_encoded_epi
 
 use super::{OmniActorCritic, validate_action_space_compat};
 
+mod detector;
+mod jumps;
 mod progress;
 mod response;
+
+pub use detector::DetectorMotionPolicy;
 pub(super) use response::{BASIS, Reversal};
+
+/// The common part of an Omni replay and a stream of detector outputs.
+/// Positions lead each row, and pairwise offsets and distances end it.
+#[derive(Clone, Copy)]
+struct MotionTrace<'a> {
+    features: &'a [f32],
+    feature_dim: usize,
+    discrete: &'a [u32],
+    continuous: &'a [f32],
+    rewards: &'a [f32],
+    dones: &'a [folo_data::world::DoneFlag],
+}
+
+impl<'a> From<&'a CachedRlEpisode> for MotionTrace<'a> {
+    fn from(ep: &'a CachedRlEpisode) -> Self {
+        Self {
+            features: &ep.features,
+            feature_dim: ep.feature_dim,
+            discrete: &ep.episode.actions_discrete,
+            continuous: &ep.episode.actions_continuous,
+            rewards: ep.episode.rewards.as_deref().expect("validated rewards"),
+            dones: &ep.episode.dones,
+        }
+    }
+}
+
+impl MotionTrace<'_> {
+    fn row(&self, t: usize) -> &[f32] {
+        &self.features[t * self.feature_dim..(t + 1) * self.feature_dim]
+    }
+}
 
 impl OmniActorCritic {
     /// Fit a greedy actor using only the logged rewards, actions and detected objects
@@ -34,6 +69,10 @@ impl OmniActorCritic {
     /// When signed rewards closely track distance changes and the replay identifies
     /// four directions of control, the actor uses those directions and the one
     /// strongest pair instead of estimating a preference for every pair.
+    /// With sparse positive rewards, the fit can identify a target by a
+    /// sudden change in its position when the reward arrives.
+    /// With one dominant axis of control and a distinct object moving across it,
+    /// the fit can track their separation along the controlled axis alone.
     /// Control variation is measured across the replay. Randomizing one fixed action
     /// per episode is valid, but systematic differences in drift across such episodes
     /// or strongly correlated controls can confound the fit.
@@ -64,8 +103,9 @@ impl OmniActorCritic {
             ensure_omni!(ep.rewards.is_some(), "fitting motion needs logged rewards for every episode");
             let cached =
                 build_cached_episode(world, ep, actor.feature_dim, actor.feature_mode, &scorer, &opts, 1.)?;
-            motion.observe(&cached, cfg.num_classes, actions);
-            Ok(EpisodeMoments::new(&cached, 3 * p))
+            let trace = MotionTrace::from(&cached);
+            motion.observe(trace, cfg.num_classes, actions);
+            Ok(EpisodeMoments::new(trace, 3 * p))
         })?;
         let (weights, reversal) = motion.scores(&moments, k, actions)?;
         let actor = if reversal.is_some() { actor.with_hidden_dim(4 * p + 2 * BASIS) } else { actor };
@@ -87,12 +127,12 @@ struct EpisodeMoments {
 }
 
 impl EpisodeMoments {
-    fn new(ep: &CachedRlEpisode, dim: usize) -> Self {
-        let rewards = ep.episode.rewards.as_ref().expect("validated rewards");
+    fn new(ep: MotionTrace<'_>, dim: usize) -> Self {
+        let rewards = ep.rewards;
         let mut sums = vec![[0.; 3]; dim];
         let (mut n, mut g, mut mean_return, mut return_squares) = (0., 0., 0., 0.);
         for t in (0..rewards.len()).rev() {
-            if ep.episode.dones[t].is_done() {
+            if ep.dones[t].is_done() {
                 g = 0.;
             }
             g = f64::from(rewards[t]) + 0.84 * g;
@@ -104,7 +144,7 @@ impl EpisodeMoments {
             mean_return += dg * inv;
             return_squares += dg * (g - mean_return);
             // Reward t follows action t. Measure the relation *before* that action.
-            let row = &ep.feature_slice(t)[ep.feature_dim - dim..];
+            let row = &ep.row(t)[ep.feature_dim - dim..];
             for ([mean, squares, cross], &v) in sums.iter_mut().zip(row) {
                 let x = f64::from(v.abs());
                 let dx = x - *mean;
@@ -122,7 +162,7 @@ impl EpisodeMoments {
         first + episodes.iter().map(|ep| (value(ep) - first) * ep.n).sum::<f64>() / n
     }
 
-    fn slopes(episodes: &[Self]) -> Vec<f64> {
+    fn slopes(episodes: &[Self]) -> (Vec<f64>, Vec<bool>) {
         let n: f64 = episodes.iter().map(|e| e.n).sum();
         let g = Self::mean(episodes, n, |ep| ep.mean_return);
         let vg =
@@ -147,12 +187,15 @@ impl EpisodeMoments {
                 // different episodes. Ignore roundoff relative to the two variances.
                 let agreement = cov * cov - within;
                 if agreement <= f64::EPSILON * variance * vg {
-                    return 0.;
+                    return (0., false);
                 }
                 let evidence = agreement / (variance + 0.001);
-                evidence * cov / (variance + 0.15 * (variance + 0.01))
+                let slope = evidence * cov / (variance + 0.15 * (variance + 0.01));
+                // Focusing on a single coordinate discards the other slopes.
+                // Require more than two effective episodes for that decision.
+                (slope, cov * cov > 2. * within)
             })
-            .collect()
+            .unzip()
     }
 }
 
@@ -174,6 +217,7 @@ struct Motion {
     cross: Vec<f64>,
     responses: response::Responses,
     progress: Option<progress::Progress>,
+    jumps: Option<jumps::Jumps>,
 }
 
 impl Motion {
@@ -185,30 +229,35 @@ impl Motion {
             cross: vec![0.; 2 * k * actions.size()],
             responses: response::Responses::new(),
             progress: progress::Progress::new(k, actions),
+            jumps: jumps::Jumps::new(k, actions),
         }
     }
 
-    fn observe(&mut self, ep: &CachedRlEpisode, nc: usize, actions: &ActionSpace) {
+    fn observe(&mut self, ep: MotionTrace<'_>, nc: usize, actions: &ActionSpace) {
         let dim = self.actions.len();
         let k = self.shifts.len() / 2;
         let mut controls = vec![0.; dim];
-        for (t, done) in ep.episode.dones.iter().enumerate() {
+        let mut previous = [None; MAX_GEOSPATIAL_PAIRWISE_CLASSES];
+        let mut last = [0.; 2 * MAX_GEOSPATIAL_PAIRWISE_CLASSES];
+        for (t, done) in ep.dones.iter().enumerate() {
             // A reset or an episode boundary is not evidence of an action's motion.
             if done.is_done() {
+                previous.fill(None);
+                last.fill(0.);
                 continue;
             }
             self.n += 1.;
             let inv = 1. / self.n;
-            let (before, after) = (ep.feature_slice(t), ep.feature_slice(t + 1));
+            let (before, after) = (ep.row(t), ep.row(t + 1));
             let action = match actions {
                 ActionSpace::Discrete { .. } => {
-                    let a = ep.episode.actions_discrete[t] as usize;
+                    let a = ep.discrete[t] as usize;
                     self.actions[a][0] += 1.;
                     Some(a)
                 }
                 ActionSpace::Continuous { low, high, .. } => {
                     for (a, u) in controls.iter_mut().enumerate() {
-                        let x = f64::from(ep.episode.actions_continuous[t * dim + a]);
+                        let x = f64::from(ep.continuous[t * dim + a]);
                         let (lo, hi) = (f64::from(low[a]), f64::from(high[a]));
                         let control = 2. * (x - lo) / (hi - lo) - 1.;
                         *u = observe_sample(&mut self.actions[a], control, inv);
@@ -223,25 +272,67 @@ impl Motion {
                 // Clip jumps caused by respawns or sudden changes in detection confidence.
                 let v = (f64::from(after[j]) - f64::from(before[j])).clamp(-0.16, 0.16);
                 observe_sample(stats, v, inv);
+                change[i % k][i / k] = v as f32;
                 if let Some(a) = action {
-                    change[i % k][i / k] = v as f32;
-                    row[a] += (v - row[a]) / self.actions[a][0];
+                    let count = self.actions[a][0];
+                    row[a] += (v - row[a]) / count;
+                    if let Some(jumps) = &mut self.jumps {
+                        jumps.carry(i * dim + a, last[i], count, v - row[a]);
+                        last[i] = v;
+                    }
                 } else {
                     for (c, u) in row.iter_mut().zip(&controls) {
                         *c += (v - stats[0]) * u;
                     }
                 }
             }
+            if self.jumps.is_some() {
+                self.observe_jumps(ep, t, &change[..k]);
+            }
             if let Some(a) = action {
                 let p = k * (k - 1) / 2;
                 let relations = &before[before.len() - 3 * p..];
                 self.responses.observe(self.n as u64, a, change, relations);
                 if let Some(progress) = &mut self.progress {
-                    let reward = ep.episode.rewards.as_ref().expect("validated rewards")[t];
-                    progress.observe(a, &change[..k], relations, reward);
+                    progress.observe(a, &change[..k], relations, ep.rewards[t], &mut previous[..k]);
                 }
             }
         }
+    }
+
+    // A controller constrained to one axis can track an object moving
+    // across it. Exclude radial distance, which mixes the controllable gap
+    // with the other object's approach and retreat on the perpendicular axis.
+    fn focus_axis(&mut self, coordinate: usize, slopes: &mut [f64], supported: &[bool]) -> bool {
+        let k = self.shifts.len() / 2;
+        let source = coordinate % k;
+        let axis = coordinate / k;
+        let transverse = &self.shifts[(1 - axis) * k..(2 - axis) * k];
+        let (target, &[_, peak]) = transverse
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a[1].total_cmp(&b[1]))
+            .expect("at least two classes");
+        let rest = transverse.iter().map(|v| v[1]).sum::<f64>() - peak;
+        if target == source || peak <= 2. * (rest + 1e-5 * self.n) {
+            return false;
+        }
+
+        let (i, j) = (source.min(target), source.max(target));
+        let pair = i * (2 * k - i - 1) / 2 + (j - i - 1);
+        let idx = axis * (slopes.len() / 3) + pair;
+        if !supported[idx] || slopes[idx] == 0. {
+            return false;
+        }
+        let slope = slopes[idx].signum();
+        slopes.fill(0.);
+        slopes[idx] = slope;
+        // Retain only the controlled object's motion. The ordinary pair
+        // difference below handles either class order.
+        let dim = self.actions.len();
+        let start = (axis * k + target) * dim;
+        self.cross[start..start + dim].fill(0.);
+        true
     }
 
     fn scores(
@@ -254,7 +345,10 @@ impl Motion {
         let dim = self.actions.len();
         // Estimate displacement per action (or per unit control). Suppress axes on
         // which most movement cannot be explained by the logged action.
-        for (&[mean, squares], row) in self.shifts.iter().zip(self.cross.chunks_exact_mut(dim)) {
+        let (mut total, mut peak, mut fraction, mut winner) = (0., 0., 0., 0);
+        for (coord, (&[mean, squares], row)) in
+            self.shifts.iter().zip(self.cross.chunks_exact_mut(dim)).enumerate()
+        {
             let mut explained = 0.;
             for (effect, &[x, xx]) in row.iter_mut().zip(&self.actions) {
                 let divisor = match space {
@@ -277,14 +371,37 @@ impl Motion {
                 continue;
             }
             let variance = squares / self.n;
-            let reliability = (explained / self.n / (variance + 1e-5)).clamp(0., 1.).sqrt();
+            let r2 = (explained / self.n / (variance + 1e-5)).clamp(0., 1.);
+            let reliability = r2.sqrt();
+            let power = explained * r2;
+            if let Some(jumps) = &mut self.jumps {
+                jumps.control(k, coord, power, reliability);
+            }
+            total += power;
+            if power > peak {
+                peak = power;
+                fraction = r2;
+                winner = coord;
+            }
             for m in row {
                 *m *= reliability;
             }
         }
-        let mut slopes = EpisodeMoments::slopes(moments);
-        if let Some(progress) = &self.progress {
-            progress.apply(&self.actions, &mut slopes, &mut self.cross);
+        let (mut slopes, supported) = EpisodeMoments::slopes(moments);
+        let directional = self
+            .progress
+            .as_ref()
+            .and_then(|progress| progress.apply(&self.actions, &mut slopes, &mut self.cross));
+        let reversal = self.reversal(k, directional);
+        if directional.is_none() && reversal.is_none() {
+            let tracking = (space.is_discrete() || dim == 1)
+                && self.n >= (4 * dim).max(32) as f64
+                && peak > 0.9 * total
+                && fraction > 1. / 3.
+                && self.focus_axis(winner, &mut slopes, &supported);
+            if !tracking {
+                self.focus_jump(&mut slopes);
+            }
         }
         let p = slopes.len() / 3;
         let mut w = vec![0.; 2 * p * dim];
@@ -304,7 +421,7 @@ impl Motion {
             }
         }
         ensure_omni!(w.iter().all(|x| x.is_finite()), "non-finite motion scores");
-        Ok((w, self.reversal(k)))
+        Ok((w, reversal))
     }
 }
 
@@ -315,6 +432,45 @@ mod tests {
     use folo_core::Tensor;
     use folo_data::world::{Action, DoneFlag};
     use folo_world::WorldActionConfig;
+
+    #[test]
+    fn single_axis_tracking_uses_the_gap_in_either_class_order() {
+        let space = ActionSpace::Discrete { names: vec!["minus".into(), "plus".into()] };
+        for (controlled, axis) in [(0, 0), (1, 1)] {
+            let mut motion = Motion::new(2, &space);
+            let mut episodes = Vec::new();
+            let order: f32 = if controlled == 0 { 1. } else { -1. };
+            for gap in [0.25, 0.75, 0.25, 0.75] {
+                // High return means a small controllable gap but a large
+                // radius. Adding the radial slope would reverse the preference.
+                let mut features = [[0.0f32; 7]; 17];
+                for (t, row) in features.iter_mut().enumerate() {
+                    let x = if t % 2 == 0 { 0.1 } else { 0. };
+                    let y = if gap < 0.5 { 0.9 } else { 0.05 } + 0.08 * ((t / 2) % 2) as f32;
+                    row[2 * axis + controlled] = x;
+                    row[2 * axis + 1 - controlled] = gap;
+                    row[2 * (1 - axis) + 1 - controlled] = y;
+                    row[4 + axis] = order * (gap - x);
+                    row[5 - axis] = order * y;
+                    row[6] = (gap - x).hypot(y);
+                }
+                let trace = MotionTrace {
+                    features: features.as_flattened(),
+                    feature_dim: 7,
+                    discrete: &[0, 1].repeat(8),
+                    continuous: &[],
+                    rewards: &[1. - gap; 16],
+                    dones: &[DoneFlag::Running; 16],
+                };
+                motion.observe(trace, 2, &space);
+                episodes.push(EpisodeMoments::new(trace, 3));
+            }
+            let (w, rev) = motion.scores(&episodes, 2, &space).unwrap();
+            assert!(rev.is_none());
+            assert!(w[2 * axis] * f64::from(order) < 0. && w[2 * axis + 1] * f64::from(order) > 0.);
+            assert_eq!(&w[2 * (1 - axis)..2 * (1 - axis) + 2], &[0., 0.]);
+        }
+    }
 
     #[test]
     fn reward_for_proximity_favors_motion_towards_either_side() {
@@ -352,8 +508,8 @@ mod tests {
                     dones: vec![DoneFlag::Running],
                 };
                 let cached = CachedRlEpisode::new(ep, row, 19, config.feature_mode, None, 1.);
-                motion.observe(&cached, 2, &space);
-                moments.push(EpisodeMoments::new(&cached, 3));
+                motion.observe((&cached).into(), 2, &space);
+                moments.push(EpisodeMoments::new((&cached).into(), 3));
             }
         }
         let (weights, reversal) = motion.scores(&moments, 2, &space).unwrap();
@@ -381,7 +537,7 @@ mod tests {
         for n in 1..=16 {
             motion.responses.observe(n, 0, change, &[0.5, 0., 0.5]);
             if n == 1 {
-                assert!(motion.reversal(2).is_none());
+                assert!(motion.reversal(2, None).is_none());
             }
         }
         // A slower rightward command can have a negative centered response.
@@ -389,13 +545,13 @@ mod tests {
         for n in 17..=32 {
             motion.responses.observe(n, 0, change, &[-0.5, 0., 0.5]);
         }
-        assert!(motion.reversal(2).is_none());
+        assert!(motion.reversal(2, None).is_none());
         change[1][0] = 0.15;
         for n in 33..=96 {
             motion.responses.observe(n, 1, change, &[0.5, 0., 0.5]);
         }
         // Only the other action has shown movement in its usual direction.
-        assert!(motion.reversal(2).is_none());
+        assert!(motion.reversal(2, None).is_none());
         change[1][0] = -0.1;
         for n in 97..=160 {
             motion.responses.observe(n, 0, change, &[-0.5, 0., 0.5]);
@@ -403,7 +559,7 @@ mod tests {
         for n in 161..=176 {
             motion.responses.observe(n, 1, change, &[-0.5, 0., 0.5]);
         }
-        let reversal = motion.reversal(2).unwrap();
+        let reversal = motion.reversal(2, None).unwrap();
         let config = OmniActorCriticConfig {
             action: WorldActionConfig::Discrete { num_actions: 2 },
             feature_dim: 19,
@@ -447,10 +603,10 @@ mod tests {
                     None,
                     1.,
                 );
-                EpisodeMoments::new(&cached, 1)
+                EpisodeMoments::new((&cached).into(), 1)
             })
             .collect();
-        assert_eq!(EpisodeMoments::slopes(&episodes), [0.]);
+        assert_eq!(EpisodeMoments::slopes(&episodes), (vec![0.], vec![false]));
     }
 
     #[test]
@@ -474,7 +630,7 @@ mod tests {
             let cached =
                 CachedRlEpisode::new(episode, features, 4, OmniRlFeatureMode::ObjectRelations, None, 1.);
             for _ in 0..count {
-                motion.observe(&cached, 2, &space);
+                motion.observe((&cached).into(), 2, &space);
             }
         }
         assert_eq!(motion.cross[0], 0.);

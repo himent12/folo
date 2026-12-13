@@ -58,6 +58,8 @@ pub use io::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use io::{inspect_omni_actor_critic_meta, load_omni_actor_critic, save_omni_actor_critic};
+#[cfg(not(target_arch = "wasm32"))]
+pub use model::DetectorMotionPolicy;
 pub use model::{
     OmniActorCritic, OmniCriticEnsemble, OmniCriticNet, OmniPolicyDist, OmniPolicyHead, OmniQCriticEnsemble,
     OmniQCriticNet, expected_q_actor_loss, simnorm,
