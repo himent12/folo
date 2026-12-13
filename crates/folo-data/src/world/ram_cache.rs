@@ -37,41 +37,42 @@ const EPISODE_OVERHEAD: u64 = (size_of::<Mutex<Option<Arc<CachedEpisode>>>>()
     + size_of::<CachedEpisode>()
     + 2 * size_of::<std::sync::atomic::AtomicUsize>()) as u64;
 
-/// Computes the exact RAM reservation needed to cache every episode (frames + transitions) of `ds`
-/// resized to `size`.
-pub fn world_ram_cache_bytes(ds: &dyn WorldDataset, size: [u32; 2]) -> u64 {
-    let frame_bytes = (size[0] as u64).saturating_mul(size[1] as u64).saturating_mul(3);
-    let dim_bytes = size_of::<[u32; 2]>() as u64;
-    let action_bytes_per_step = if ds.action_space().is_continuous() {
-        (ds.action_space().size() as u64).saturating_mul(4)
-    } else {
-        4
-    };
-    let reward_bytes = if ds.has_rewards() { 4 } else { 0 };
-    let done_bytes = if ds.has_dones() { 1 } else { 0 };
-    let step_bytes = action_bytes_per_step.saturating_add(reward_bytes).saturating_add(done_bytes);
+fn cache_bytes(ds: &dyn WorldDataset, size: [u32; 2], include_transitions: bool) -> u64 {
+    let per_frame = (size[0] as u64)
+        .saturating_mul(size[1] as u64)
+        .saturating_mul(3)
+        .saturating_add(size_of::<[u32; 2]>() as u64);
+    let step_bytes =
+        if include_transitions {
+            let action_bytes = if ds.action_space().is_continuous() {
+                (ds.action_space().size() as u64).saturating_mul(4)
+            } else {
+                4
+            };
+            action_bytes
+                .saturating_add(if ds.has_rewards() { 4 } else { 0 })
+                .saturating_add(if ds.has_dones() { 1 } else { 0 })
+        } else {
+            0
+        };
     (0..ds.len())
         .map(|ep| {
             let n = ds.episode_len(ep) as u64;
-            n.saturating_mul(frame_bytes.saturating_add(dim_bytes))
+            n.saturating_mul(per_frame)
                 .saturating_add(n.saturating_sub(1).saturating_mul(step_bytes))
                 .saturating_add(EPISODE_OVERHEAD)
         })
         .fold(0u64, u64::saturating_add)
 }
 
-/// Computes the exact RAM reservation needed to cache only the resized RGB24 frames of `ds` at `size`
-/// (without transition metadata).
+/// Computes the exact RAM reservation needed to cache every episode (frames + transitions) at `size`.
+pub fn world_ram_cache_bytes(ds: &dyn WorldDataset, size: [u32; 2]) -> u64 {
+    cache_bytes(ds, size, true)
+}
+
+/// Computes the exact RAM reservation needed to cache only resized RGB24 frames of `ds` at `size`.
 pub fn world_ram_cache_frame_bytes(ds: &dyn WorldDataset, size: [u32; 2]) -> u64 {
-    let frame_bytes = (size[0] as u64).saturating_mul(size[1] as u64).saturating_mul(3);
-    let dim_bytes = size_of::<[u32; 2]>() as u64;
-    (0..ds.len())
-        .map(|ep| {
-            (ds.episode_len(ep) as u64)
-                .saturating_mul(frame_bytes.saturating_add(dim_bytes))
-                .saturating_add(EPISODE_OVERHEAD)
-        })
-        .fold(0u64, u64::saturating_add)
+    cache_bytes(ds, size, false)
 }
 
 /// Resized per-episode contiguous RGB24 cache bound to one [`WorldDataset`] and sharing the crate's
@@ -347,34 +348,32 @@ mod tests {
     }
 
     fn solid_img(w: u32, h: u32, rgb: [u8; 3]) -> Image {
-        let mut data = Vec::with_capacity((w * h * 3) as usize);
-        for _ in 0..(w * h) {
-            data.extend_from_slice(&rgb);
-        }
-        Image { width: w, height: h, data }
+        Image { width: w, height: h, data: rgb.repeat((w * h) as usize) }
+    }
+
+    fn mock_ds(episodes: Vec<Vec<Image>>) -> Arc<MockWorldDataset> {
+        Arc::new(MockWorldDataset {
+            episodes,
+            action_space: ActionSpace::Discrete { names: vec!["a".into(), "b".into()] },
+            fail_transitions: true,
+            reads: AtomicUsize::new(0),
+        })
+    }
+
+    fn sample_episodes() -> Vec<Vec<Image>> {
+        vec![
+            vec![solid_img(4, 4, [10, 20, 30]), solid_img(4, 4, [40, 50, 60]), solid_img(4, 4, [70, 80, 90])],
+            vec![solid_img(4, 4, [100, 150, 200]), solid_img(4, 4, [255, 0, 128])],
+        ]
     }
 
     #[test]
     fn frame_only_cache_boundaries_errors_and_parallel_single_flight() {
-        let ds = Arc::new(MockWorldDataset {
-            episodes: vec![
-                vec![
-                    solid_img(4, 4, [10, 20, 30]),
-                    solid_img(4, 4, [40, 50, 60]),
-                    solid_img(4, 4, [70, 80, 90]),
-                ],
-                vec![solid_img(4, 4, [100, 150, 200]), solid_img(4, 4, [255, 0, 128])],
-            ],
-            action_space: ActionSpace::Discrete { names: vec!["a".into(), "b".into()] },
-            fail_transitions: true,
-            reads: AtomicUsize::new(0),
-        });
+        let ds = mock_ds(sample_episodes());
 
-        // Zero dimensions rejected.
         assert!(WorldRamCache::new_frames(ds.clone(), [0, 4], ResizeMode::Stretch).is_err());
         assert!(WorldRamCache::new_frames(ds.clone(), [4, 0], ResizeMode::Stretch).is_err());
 
-        // Full cache fails when transitions fail; frame-only cache succeeds without reading transitions.
         let full = WorldRamCache::new(ds.clone(), [4, 4], ResizeMode::Stretch).unwrap();
         assert!(full.with_frame_rgb24(0, 0, |_| ()).is_err());
 
@@ -382,62 +381,30 @@ mod tests {
         let cache = WorldRamCache::new_frames(ds.clone(), [4, 4], ResizeMode::Stretch).unwrap();
         assert_eq!(cache.size(), [4, 4]);
 
-        // Empty coords succeeds with empty buffer; mismatched buffer length fails.
         cache.fill_chw_01_batch(&[], &mut []).unwrap();
         assert!(cache.fill_chw_01_batch(&[(0, 0)], &mut [0.0; 10]).is_err());
-
-        // Out-of-range episode and frame indices fail cleanly.
         assert!(matches!(cache.with_frame_rgb24(2, 0, |_| ()), Err(DataError::OutOfRange { .. })));
         assert!(matches!(cache.with_frame_rgb24(0, 3, |_| ()), Err(DataError::OutOfRange { .. })));
 
-        // Parallel batch requesting multiple frames of the same uncached episode decodes it once.
-        let ds_par = Arc::new(MockWorldDataset {
-            episodes: vec![
-                vec![
-                    solid_img(4, 4, [10, 20, 30]),
-                    solid_img(4, 4, [40, 50, 60]),
-                    solid_img(4, 4, [70, 80, 90]),
-                ],
-                vec![solid_img(4, 4, [100, 150, 200]), solid_img(4, 4, [255, 0, 128])],
-            ],
-            action_space: ActionSpace::Discrete { names: vec!["a".into(), "b".into()] },
-            fail_transitions: true,
-            reads: AtomicUsize::new(0),
-        });
+        let ds_par = mock_ds(sample_episodes());
         let cache_par = WorldRamCache::new_frames(ds_par.clone(), [4, 4], ResizeMode::Stretch).unwrap();
         let coords = [(0, 0), (0, 1), (0, 2), (0, 1), (1, 1)];
         let mut out = vec![0.0f32; coords.len() * 3 * 16];
         cache_par.fill_chw_01_batch(&coords, &mut out).unwrap();
-        // Episode 0 has 3 frames + Episode 1 has 2 frames = 5 frame reads total despite 5 batch items (4 from ep 0).
         assert_eq!(ds_par.reads.load(Ordering::Relaxed), 5);
-        // Bit-exact check on frame (1, 1) -> RGB [255, 0, 128].
         let base = 4 * 3 * 16;
         assert_eq!(out[base].to_bits(), (255.0f32 * (1.0 / 255.0)).to_bits());
         assert_eq!(out[base + 16].to_bits(), 0.0f32.to_bits());
         assert_eq!(out[base + 32].to_bits(), (128.0f32 * (1.0 / 255.0)).to_bits());
 
-        // Malformed frame buffer length rejected with DataError::Format.
-        let bad_ds = Arc::new(MockWorldDataset {
-            episodes: vec![vec![Image { width: 4, height: 4, data: vec![0u8; 5] }]],
-            action_space: ActionSpace::Discrete { names: vec!["a".into(), "b".into()] },
-            fail_transitions: true,
-            reads: AtomicUsize::new(0),
-        });
+        let bad_ds = mock_ds(vec![vec![Image { width: 4, height: 4, data: vec![0u8; 5] }]]);
         let bad_cache = WorldRamCache::new_frames(bad_ds, [4, 4], ResizeMode::Stretch).unwrap();
         assert!(matches!(bad_cache.with_frame_rgb24(0, 0, |_| ()), Err(DataError::Format(_))));
 
-        // Mixed-aspect InMemoryWorldDataset frame (same byte count as episode_resolution) must resize,
-        // never silently reshape via get_raw_rgb24.
         let mut wide_data = vec![0u8; 8 * 2 * 3];
         for y in 0..2 {
             for x in 0..8 {
-                let off = (y * 8 + x) * 3;
-                // Left half red, right half blue.
-                if x < 4 {
-                    wide_data[off] = 255;
-                } else {
-                    wide_data[off + 2] = 255;
-                }
+                wide_data[(y * 8 + x) * 3 + if x < 4 { 0 } else { 2 }] = 255;
             }
         }
         let mixed_ds = Arc::new(crate::world::dataset::InMemoryWorldDataset {
@@ -464,10 +431,8 @@ mod tests {
         let mixed_cache = WorldRamCache::new_frames(mixed_ds, [4, 4], ResizeMode::Stretch).unwrap();
         mixed_cache
             .with_frame_rgb24(0, 1, |rgb| {
-                // Resized 8x2 -> 4x4 keeps red on left (x=0) and blue on right (x=3) across every row.
                 for y in 0..4 {
-                    let left = (y * 4) * 3;
-                    let right = (y * 4 + 3) * 3;
+                    let (left, right) = ((y * 4) * 3, (y * 4 + 3) * 3);
                     assert!(rgb[left] > 200 && rgb[left + 2] < 50, "row {y} left pixel must be red");
                     assert!(rgb[right + 2] > 200 && rgb[right] < 50, "row {y} right pixel must be blue");
                 }

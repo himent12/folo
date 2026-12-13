@@ -1,7 +1,4 @@
-//! World-model data pipeline: packed `.fep` episode format, deterministic [`SequenceLoader`], IEEE-exact synthetic
-//! world environments (`arena`, `breakout`, `drive`, `pong`, `snake`, `shooter`, `pacman`, `fps3d`, `flight3d`,
-//! `racer3d`), scripted policies, integrity checker, dataset statistics, episode-level splitting, tar packing, and
-//! IEEE-exact video & tracking metrics.
+//! World-model data pipeline: `.fep` shards, [`SequenceLoader`], synthetic envs, policies, and metrics.
 
 pub mod augment;
 pub mod boxes;

@@ -1,13 +1,20 @@
 //! Closed-loop expert policies for the 2D arcade suite (`pong`, `snake`, `shooter`, `pacman`).
 
+use super::{find_active, grid_bfs, sign_dir};
 use crate::world::env::pacman::{MAZE_COLS as PAC_COLS, MAZE_ROWS as PAC_ROWS, is_maze_open};
 use crate::world::types::{Action, ActionSpace, StepInfo};
 
+const CARDINAL_CANDS: [(u32, i32, i32); 4] = [(1, 0, -1), (2, 0, 1), (3, -1, 0), (4, 1, 0)];
+
+fn discrete_or_default(space: &ActionSpace, code: u32) -> Action {
+    match space {
+        ActionSpace::Discrete { .. } => Action::Discrete(code),
+        ActionSpace::Continuous { .. } => space.default_action(),
+    }
+}
+
 pub(super) fn pong_expert(space: &ActionSpace, info: &StepInfo) -> Action {
-    let Some(paddle) = info.entities.iter().find(|e| e.kind == "paddle" && e.active) else {
-        return space.default_action();
-    };
-    let Some(ball) = info.entities.iter().find(|e| e.kind == "ball" && e.active) else {
+    let (Some(paddle), Some(ball)) = (find_active(info, "paddle"), find_active(info, "ball")) else {
         return space.default_action();
     };
     let target_y = if ball.vx < 0.0 {
@@ -19,18 +26,17 @@ pub(super) fn pong_expert(space: &ActionSpace, info: &StepInfo) -> Action {
     let diff = target_y - paddle.y;
     match space {
         ActionSpace::Continuous { .. } => {
-            let cmd = (diff / paddle.radius.max(3.0)).clamp(-1.0, 1.0);
-            Action::Continuous(vec![cmd])
+            Action::Continuous(vec![(diff / paddle.radius.max(3.0)).clamp(-1.0, 1.0)])
         }
         ActionSpace::Discrete { .. } => {
             let deadband = paddle.radius * 0.22;
-            if diff < -deadband {
-                Action::Discrete(1) // up
+            Action::Discrete(if diff < -deadband {
+                1
             } else if diff > deadband {
-                Action::Discrete(2) // down
+                2
             } else {
-                Action::Discrete(0) // noop
-            }
+                0
+            })
         }
     }
 }
@@ -40,31 +46,22 @@ pub(super) fn snake_expert(space: &ActionSpace, info: &StepInfo) -> Action {
 }
 
 pub(super) fn snake_expert_with_hint(space: &ActionSpace, info: &StepInfo, hint: [Option<f32>; 2]) -> Action {
-    let Some(head) = info.entities.iter().find(|e| e.kind == "head" && e.active) else {
-        return space.default_action();
-    };
-    let Some(apple) = info.entities.iter().find(|e| e.kind == "apple" && e.active) else {
+    let (Some(head), Some(apple)) = (find_active(info, "head"), find_active(info, "apple")) else {
         return space.default_action();
     };
     let bodies: Vec<_> = info.entities.iter().filter(|e| e.kind == "body" && e.active).collect();
-
-    // Infer exact grid cell steps in pixels from heading velocity, adjacent body segments, or episode hint.
-    let mut step_x = head.vx.abs();
-    let mut step_y = head.vy.abs();
+    let (mut step_x, mut step_y) = (head.vx.abs(), head.vy.abs());
     if step_x < 1e-3 || step_y < 1e-3 {
-        let mut prev_x = head.x;
-        let mut prev_y = head.y;
+        let mut prev = (head.x, head.y);
         for b in &bodies {
-            let dx = (b.x - prev_x).abs();
-            let dy = (b.y - prev_y).abs();
+            let (dx, dy) = ((b.x - prev.0).abs(), (b.y - prev.1).abs());
             if step_x < 1e-3 && dx > 0.5 && dy < 0.25 {
                 step_x = dx;
             }
             if step_y < 1e-3 && dy > 0.5 && dx < 0.25 {
                 step_y = dy;
             }
-            prev_x = b.x;
-            prev_y = b.y;
+            prev = (b.x, b.y);
         }
     }
     if step_x < 1e-3
@@ -77,8 +74,7 @@ pub(super) fn snake_expert_with_hint(space: &ActionSpace, info: &StepInfo, hint:
     {
         step_y = hy;
     }
-    let step_x_known = step_x >= 1e-3;
-    let step_y_known = step_y >= 1e-3;
+    let (step_x_known, step_y_known) = (step_x >= 1e-3, step_y >= 1e-3);
     let fallback = (head.radius / 0.44).max(2.0);
     if !step_x_known {
         step_x = fallback;
@@ -87,60 +83,35 @@ pub(super) fn snake_expert_with_hint(space: &ActionSpace, info: &StepInfo, hint:
         step_y = fallback;
     }
 
-    let cur_dx = if head.vx > 0.25 {
-        1
-    } else if head.vx < -0.25 {
-        -1
-    } else {
-        0
-    };
-    let cur_dy = if head.vy > 0.25 {
-        1
-    } else if head.vy < -0.25 {
-        -1
-    } else {
-        0
-    };
-
-    // Board top offset matches SnakeEnv::board_rect across all resolutions >= 32x32.
+    let (cur_dx, cur_dy) = (sign_dir(head.vx, 0.25), sign_dir(head.vy, 0.25));
     let by0_est = 6.0f32.max(1.52 * step_y);
     let d_now = (head.x - apple.x).abs() / step_x + (head.y - apple.y).abs() / step_y;
-    const CANDS: [(u32, i32, i32); 4] = [(1, 0, -1), (2, 0, 1), (3, -1, 0), (4, 1, 0)];
+    let (mut best_code, mut best_score) = (0u32, f32::NEG_INFINITY);
 
-    let mut best_code = 0u32;
-    let mut best_score = f32::NEG_INFINITY;
-    for (code, dx, dy) in CANDS {
-        // Ignore 180-degree reversal.
+    for (code, dx, dy) in CARDINAL_CANDS {
         if (cur_dx != 0 || cur_dy != 0) && dx == -cur_dx && dy == -cur_dy {
             continue;
         }
-        let nx = head.x + dx as f32 * step_x;
-        let ny = head.y + dy as f32 * step_y;
-
+        let (nx, ny) = (head.x + dx as f32 * step_x, head.y + dy as f32 * step_y);
         let will_eat = (nx - apple.x).abs() < step_x * 0.55 && (ny - apple.y).abs() < step_y * 0.55;
         let check_len = if will_eat { bodies.len() } else { bodies.len().saturating_sub(1) };
         let hits_body = bodies
             .iter()
             .take(check_len)
             .any(|b| (nx - b.x).abs() < step_x * 0.55 && (ny - b.y).abs() < step_y * 0.55);
-
         let hits_wall = nx < step_x * 0.45
             || (step_x_known && nx > 12.45 * step_x)
             || ny < by0_est
             || (step_y_known && ny > by0_est + 12.0 * step_y);
 
-        let d_next = (nx - apple.x).abs() / step_x + (ny - apple.y).abs() / step_y;
-        let delta = d_now - d_next;
+        let delta = d_now - ((nx - apple.x).abs() / step_x + (ny - apple.y).abs() / step_y);
         let mut sc = delta;
         if delta > 0.1 {
-            // Only prefer continuing straight when strictly approaching the apple.
             if dx == cur_dx && dy == cur_dy {
                 sc += 0.05;
             }
         } else if dx * cur_dx + dy * cur_dy == 0 {
-            // When the apple is behind us, turn perpendicular immediately to U-turn safely.
             sc += 0.35;
-            // Bias turn away from nearer board edge.
             if dx != 0 && step_x_known {
                 let cx = 6.5 * step_x;
                 sc += if (nx - cx).abs() < (head.x - cx).abs() { 0.10 } else { -0.05 };
@@ -161,19 +132,11 @@ pub(super) fn snake_expert_with_hint(space: &ActionSpace, info: &StepInfo, hint:
             best_code = code;
         }
     }
-
-    match space {
-        ActionSpace::Discrete { .. } => Action::Discrete(best_code),
-        ActionSpace::Continuous { .. } => space.default_action(),
-    }
+    discrete_or_default(space, best_code)
 }
 
 pub(super) fn shooter_expert(space: &ActionSpace, info: &StepInfo) -> Action {
-    let Some(player) = info.entities.iter().find(|e| e.kind == "player" && e.active) else {
-        return space.default_action();
-    };
-
-    // Dodge incoming enemy projectiles directly above the ship.
+    let Some(player) = find_active(info, "player") else { return space.default_action() };
     let threat = info
         .entities
         .iter()
@@ -185,51 +148,51 @@ pub(super) fn shooter_expert(space: &ActionSpace, info: &StepInfo) -> Action {
                 && (e.x - player.x).abs() < player.radius * 2.5
         })
         .max_by(|a, b| a.y.total_cmp(&b.y));
-
     if let Some(eb) = threat {
-        let code = if eb.x >= player.x { if player.x < player.radius * 3.0 { 5 } else { 4 } } else { 5 };
-        return match space {
-            ActionSpace::Discrete { .. } => Action::Discrete(code),
-            ActionSpace::Continuous { .. } => space.default_action(),
-        };
+        let code = if eb.x >= player.x && player.x >= player.radius * 3.0 { 4 } else { 5 };
+        return discrete_or_default(space, code);
     }
-
-    // Target the lowest (most urgent) active alien, breaking ties by horizontal proximity.
     let target = info.entities.iter().filter(|e| e.kind == "enemy" && e.active).max_by(|a, b| {
-        let sa = a.y * 1.4 - (a.x - player.x).abs() * 0.4;
-        let sb = b.y * 1.4 - (b.x - player.x).abs() * 0.4;
-        sa.total_cmp(&sb)
+        (a.y * 1.4 - (a.x - player.x).abs() * 0.4).total_cmp(&(b.y * 1.4 - (b.x - player.x).abs() * 0.4))
     });
-
-    let code = match target {
-        Some(enemy) => {
-            let lead_x = enemy.x + enemy.vx * 2.2;
-            let diff = lead_x - player.x;
-            let deadband = player.radius * 0.45;
-            if diff < -deadband {
-                4 // left_fire
-            } else if diff > deadband {
-                5 // right_fire
-            } else {
-                3 // fire
-            }
+    let code = target.map_or(0, |enemy| {
+        let diff = (enemy.x + enemy.vx * 2.2) - player.x;
+        let deadband = player.radius * 0.45;
+        if diff < -deadband {
+            4
+        } else if diff > deadband {
+            5
+        } else {
+            3
         }
-        None => 0,
-    };
+    });
+    discrete_or_default(space, code)
+}
 
-    match space {
-        ActionSpace::Discrete { .. } => Action::Discrete(code),
-        ActionSpace::Continuous { .. } => space.default_action(),
+fn min_sorted_gap(vals: &mut [f32], init: f32) -> f32 {
+    vals.sort_by(f32::total_cmp);
+    vals.windows(2).map(|w| w[1] - w[0]).filter(|&d| d > 0.5).fold(init, f32::min)
+}
+
+fn exact_axis(
+    tagged: &[(i32, i32, f32, f32)],
+    pick: impl Fn(&(i32, i32, f32, f32)) -> (i32, f32),
+) -> Option<(f32, f32)> {
+    let lo = tagged.iter().map(&pick).min_by_key(|p| p.0)?;
+    let hi = tagged.iter().map(&pick).max_by_key(|p| p.0)?;
+    if hi.0 > lo.0 {
+        let c = (hi.1 - lo.1) / (hi.0 - lo.0) as f32;
+        if c > 0.5 {
+            return Some((lo.1 - (lo.0 as f32 + 0.5) * c, c));
+        }
     }
+    None
 }
 
 fn pacman_infer_grid(info: &StepInfo, player_r: f32) -> (f32, f32, f32, f32) {
-    // Pellets and power pellets carry exact grid coordinates via `id = 20 + gy * MAZE_COLS + gx`.
-    let mut tagged: Vec<(i32, i32, f32, f32)> = Vec::new();
-    let mut xs: Vec<f32> = Vec::with_capacity(info.entities.len());
-    let mut ys: Vec<f32> = Vec::with_capacity(info.entities.len());
-    let mut vel_dx = f32::INFINITY;
-    let mut vel_dy = f32::INFINITY;
+    let mut tagged = Vec::new();
+    let (mut xs, mut ys) = (Vec::with_capacity(info.entities.len()), Vec::with_capacity(info.entities.len()));
+    let (mut vel_dx, mut vel_dy) = (f32::INFINITY, f32::INFINITY);
     for e in info.entities.iter().filter(|e| e.active) {
         xs.push(e.x);
         ys.push(e.y);
@@ -246,84 +209,38 @@ fn pacman_infer_grid(info: &StepInfo, player_r: f32) -> (f32, f32, f32, f32) {
             }
         }
     }
-
-    // Recover exact (cw, mx0) and (ch, my0) from the widest-separated tagged pellet pairs.
-    let mut exact_x: Option<(f32, f32)> = None;
-    let mut exact_y: Option<(f32, f32)> = None;
-    if let (Some(lo_x), Some(hi_x)) = (tagged.iter().min_by_key(|t| t.0), tagged.iter().max_by_key(|t| t.0))
-        && hi_x.0 > lo_x.0
-    {
-        let cw = (hi_x.2 - lo_x.2) / (hi_x.0 - lo_x.0) as f32;
-        if cw > 0.5 {
-            exact_x = Some((lo_x.2 - (lo_x.0 as f32 + 0.5) * cw, cw));
-        }
-    }
-    if let (Some(lo_y), Some(hi_y)) = (tagged.iter().min_by_key(|t| t.1), tagged.iter().max_by_key(|t| t.1))
-        && hi_y.1 > lo_y.1
-    {
-        let ch = (hi_y.3 - lo_y.3) / (hi_y.1 - lo_y.1) as f32;
-        if ch > 0.5 {
-            exact_y = Some((lo_y.3 - (lo_y.1 as f32 + 0.5) * ch, ch));
-        }
-    }
-
+    let exact_x = exact_axis(&tagged, |t| (t.0, t.2));
+    let exact_y = exact_axis(&tagged, |t| (t.1, t.3));
     let fallback = (player_r / 0.43).max(2.0);
-    let mut min_dx = vel_dx;
-    let mut min_dy = vel_dy;
-    xs.sort_by(f32::total_cmp);
-    ys.sort_by(f32::total_cmp);
-    for w in xs.windows(2) {
-        let d = w[1] - w[0];
-        if d > 0.5 {
-            min_dx = min_dx.min(d);
-        }
-    }
-    for w in ys.windows(2) {
-        let d = w[1] - w[0];
-        if d > 0.5 {
-            min_dy = min_dy.min(d);
-        }
-    }
-
-    let cw_est =
-        exact_x.map(|(_, c)| c).unwrap_or_else(|| if min_dx.is_finite() { min_dx } else { fallback });
-    let ch_est =
-        exact_y.map(|(_, c)| c).unwrap_or_else(|| if min_dy.is_finite() { min_dy } else { fallback });
+    let min_dx = min_sorted_gap(&mut xs, vel_dx);
+    let min_dy = min_sorted_gap(&mut ys, vel_dy);
+    let cw_est = exact_x.map_or(if min_dx.is_finite() { min_dx } else { fallback }, |(_, c)| c);
+    let ch_est = exact_y.map_or(if min_dy.is_finite() { min_dy } else { fallback }, |(_, c)| c);
     let pad_est = ((PAC_COLS as f32 * cw_est / 0.96).min(PAC_ROWS as f32 * ch_est / 0.88) * 0.02).max(1.0);
 
-    let (mx0, cw) = match exact_x {
-        Some(pair) => pair,
-        None => {
-            if let Some(&(gx, _, x, _)) = tagged.first() {
-                let cw =
-                    if vel_dx.is_finite() { vel_dx } else { ((x - pad_est) / (gx as f32 + 0.5)).max(1.0) };
-                (x - (gx as f32 + 0.5) * cw, cw)
-            } else {
-                (pad_est, cw_est)
-            }
+    let (mx0, cw) = exact_x.unwrap_or_else(|| match tagged.first() {
+        Some(&(gx, _, x, _)) => {
+            let cw = if vel_dx.is_finite() { vel_dx } else { ((x - pad_est) / (gx as f32 + 0.5)).max(1.0) };
+            (x - (gx as f32 + 0.5) * cw, cw)
         }
-    };
-    let (my0, ch) = match exact_y {
-        Some(pair) => pair,
-        None => {
-            if let Some(&(_, gy, _, y)) = tagged.first() {
-                let ch = if vel_dy.is_finite() {
-                    vel_dy
+        None => (pad_est, cw_est),
+    });
+    let (my0, ch) = exact_y.unwrap_or_else(|| match tagged.first() {
+        Some(&(_, gy, _, y)) => {
+            let ch = if vel_dy.is_finite() {
+                vel_dy
+            } else {
+                let ch_prop = (y - pad_est / 9.0) / (PAC_ROWS as f32 / 9.0 + gy as f32 + 0.5);
+                if (PAC_ROWS as f32 * ch_prop + pad_est) / 9.0 >= pad_est + 4.0 {
+                    ch_prop.max(1.0)
                 } else {
-                    let ch_prop = (y - pad_est / 9.0) / (PAC_ROWS as f32 / 9.0 + gy as f32 + 0.5);
-                    if (PAC_ROWS as f32 * ch_prop + pad_est) / 9.0 >= pad_est + 4.0 {
-                        ch_prop.max(1.0)
-                    } else {
-                        ((y - (pad_est + 4.0)) / (gy as f32 + 0.5)).max(1.0)
-                    }
-                };
-                (y - (gy as f32 + 0.5) * ch, ch)
-            } else {
-                let top = ((PAC_ROWS as f32 * ch_est + mx0) / 9.0).max(mx0 + 4.0);
-                (top, ch_est)
-            }
+                    ((y - (pad_est + 4.0)) / (gy as f32 + 0.5)).max(1.0)
+                }
+            };
+            (y - (gy as f32 + 0.5) * ch, ch)
         }
-    };
+        None => (((PAC_ROWS as f32 * ch_est + mx0) / 9.0).max(mx0 + 4.0), ch_est),
+    });
     (mx0, my0, cw, ch)
 }
 
@@ -331,59 +248,22 @@ fn pacman_bfs_from(
     starts: &[(i32, i32)],
     blocked: Option<&[bool; PAC_COLS * PAC_ROWS]>,
 ) -> [u8; PAC_COLS * PAC_ROWS] {
-    const N: usize = PAC_COLS * PAC_ROWS;
-    let mut dist = [u8::MAX; N];
-    let mut queue = [(0i32, 0i32); N];
-    let (mut head, mut tail) = (0usize, 0usize);
-    for &(sx, sy) in starts {
-        if !is_maze_open(sx, sy) {
-            continue;
-        }
-        let idx = sy as usize * PAC_COLS + sx as usize;
-        if dist[idx] == u8::MAX {
-            dist[idx] = 0;
-            queue[tail] = (sx, sy);
-            tail += 1;
-        }
-    }
-    const DIRS: [(i32, i32); 4] = [(0, -1), (0, 1), (-1, 0), (1, 0)];
-    while head < tail {
-        let (x, y) = queue[head];
-        head += 1;
-        let nd = dist[y as usize * PAC_COLS + x as usize].saturating_add(1);
-        for (dx, dy) in DIRS {
-            let (nx, ny) = (x + dx, y + dy);
-            if !is_maze_open(nx, ny) {
-                continue;
-            }
-            let nidx = ny as usize * PAC_COLS + nx as usize;
-            if blocked.is_some_and(|b| b[nidx]) || dist[nidx] != u8::MAX {
-                continue;
-            }
-            dist[nidx] = nd;
-            queue[tail] = (nx, ny);
-            tail += 1;
-        }
-    }
-    dist
+    grid_bfs(PAC_COLS, starts, [(0, -1), (0, 1), (-1, 0), (1, 0)], is_maze_open, blocked)
 }
 
 pub(super) fn pacman_expert(space: &ActionSpace, info: &StepInfo) -> Action {
-    let Some(player) = info.entities.iter().find(|e| e.kind == "player" && e.active) else {
-        return space.default_action();
-    };
+    let Some(player) = find_active(info, "player") else { return space.default_action() };
     let (mx0, my0, cw, ch) = pacman_infer_grid(info, player.radius);
-    let to_cell = |x: f32, y: f32| -> (i32, i32) {
-        let gx = ((x - mx0) / cw - 0.5).round().clamp(0.0, (PAC_COLS - 1) as f32) as i32;
-        let gy = ((y - my0) / ch - 0.5).round().clamp(0.0, (PAC_ROWS - 1) as f32) as i32;
-        (gx, gy)
+    let to_cell = |x: f32, y: f32| {
+        (
+            ((x - mx0) / cw - 0.5).round().clamp(0.0, (PAC_COLS - 1) as f32) as i32,
+            ((y - my0) / ch - 0.5).round().clamp(0.0, (PAC_ROWS - 1) as f32) as i32,
+        )
     };
     let (px, py) = to_cell(player.x, player.y);
 
-    let mut ghost_cells = Vec::new();
-    let mut fright_cells = Vec::new();
-    let mut power_cells = Vec::new();
-    let mut pellet_cells = Vec::new();
+    let (mut ghost_cells, mut fright_cells, mut power_cells, mut pellet_cells) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for e in info.entities.iter().filter(|e| e.active) {
         match e.kind.as_str() {
             "ghost" => ghost_cells.push(to_cell(e.x, e.y)),
@@ -393,33 +273,11 @@ pub(super) fn pacman_expert(space: &ActionSpace, info: &StepInfo) -> Action {
             _ => {}
         }
     }
-
-    let cur_dx = if player.vx > 0.25 {
-        1
-    } else if player.vx < -0.25 {
-        -1
-    } else {
-        0
-    };
-    let cur_dy = if player.vy > 0.25 {
-        1
-    } else if player.vy < -0.25 {
-        -1
-    } else {
-        0
-    };
-
-    const CANDS: [(u32, i32, i32); 4] = [(1, 0, -1), (2, 0, 1), (3, -1, 0), (4, 1, 0)];
+    let (cur_dx, cur_dy) = (sign_dir(player.vx, 0.25), sign_dir(player.vy, 0.25));
     let ghost_dist = pacman_bfs_from(&ghost_cells, None);
-    let mut danger = [false; PAC_COLS * PAC_ROWS];
-    for (slot, &d) in danger.iter_mut().zip(ghost_dist.iter()) {
-        *slot = d <= 1;
-    }
-
-    let pac_idx = py as usize * PAC_COLS + px as usize;
-    let ghost_near = ghost_dist[pac_idx] <= 5;
-
-    let min_dist_to = |dist: &[u8; PAC_COLS * PAC_ROWS], cells: &[(i32, i32)]| -> Option<u8> {
+    let danger = std::array::from_fn(|i| ghost_dist[i] <= 1);
+    let ghost_near = ghost_dist[py as usize * PAC_COLS + px as usize] <= 5;
+    let min_dist_to = |dist: &[u8; PAC_COLS * PAC_ROWS], cells: &[(i32, i32)]| {
         cells
             .iter()
             .map(|&(cx, cy)| dist[cy as usize * PAC_COLS + cx as usize])
@@ -427,17 +285,13 @@ pub(super) fn pacman_expert(space: &ActionSpace, info: &StepInfo) -> Action {
             .min()
     };
 
-    let mut best_code = 0u32;
-    let mut best_score = f32::NEG_INFINITY;
-
-    for (code, dx, dy) in CANDS {
+    let (mut best_code, mut best_score) = (0u32, f32::NEG_INFINITY);
+    for (code, dx, dy) in CARDINAL_CANDS {
         let (nx, ny) = (px + dx, py + dy);
         if !is_maze_open(nx, ny) {
             continue;
         }
-        let nidx = ny as usize * PAC_COLS + nx as usize;
-        let gd = ghost_dist[nidx];
-        let mut sc = match gd {
+        let mut sc = match ghost_dist[ny as usize * PAC_COLS + nx as usize] {
             0 => -1000.0,
             1 => -220.0,
             2 => -14.0,
@@ -449,8 +303,6 @@ pub(super) fn pacman_expert(space: &ActionSpace, info: &StepInfo) -> Action {
                 }
             }
         };
-
-        // Exact shortest-path maze BFS from candidate neighbor (preferring ghost-safe routes).
         let safe_d = pacman_bfs_from(&[(nx, ny)], Some(&danger));
         let raw_d = pacman_bfs_from(&[(nx, ny)], None);
         let best_of =
@@ -466,7 +318,6 @@ pub(super) fn pacman_expert(space: &ActionSpace, info: &StepInfo) -> Action {
         {
             sc += 24.0 - dp as f32 * 2.8;
         }
-
         let any_pellet = min_dist_to(&safe_d, &pellet_cells)
             .into_iter()
             .chain(min_dist_to(&safe_d, &power_cells))
@@ -477,7 +328,6 @@ pub(super) fn pacman_expert(space: &ActionSpace, info: &StepInfo) -> Action {
         if let Some(dp) = any_pellet {
             sc += 18.0 - dp as f32 * 1.25;
         }
-
         if dx == cur_dx && dy == cur_dy {
             sc += 0.05;
         }
@@ -486,9 +336,5 @@ pub(super) fn pacman_expert(space: &ActionSpace, info: &StepInfo) -> Action {
             best_code = code;
         }
     }
-
-    match space {
-        ActionSpace::Discrete { .. } => Action::Discrete(best_code),
-        ActionSpace::Continuous { .. } => space.default_action(),
-    }
+    discrete_or_default(space, best_code)
 }

@@ -6,7 +6,7 @@ use crate::world::boxes::{FrameBox, WorldBoxSidecar, env_entity_classes, save_wo
 use crate::world::env::{EnvConfig, create_env};
 use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage};
 use crate::world::policy::{Policy, PolicyKind, ScriptedPolicy};
-use crate::world::shard::{EpisodeWrite, FepHeader, FepWriter, encode_frame};
+use crate::world::shard::{EpisodeWrite, FepHeader, ShardRoller, encode_frame};
 use crate::world::types::{Action, DoneFlag};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -233,6 +233,7 @@ pub fn write_world_synth_claimed(
     let mut frame_counts = [0usize; 2];
     let mut shard_counts = [0usize; 2];
 
+    let hdr = FepHeader::for_dataset(&action_space, cfg.codec, resolution, fps, true, true);
     for (si, (split_name, slice)) in
         [("train", &episodes[..n_train]), ("val", &episodes[n_train..])].into_iter().enumerate()
     {
@@ -240,42 +241,10 @@ pub fn write_world_synth_claimed(
             continue;
         }
         ep_counts[si] = slice.len();
-        let mut shard_idx = 0usize;
-        let mut writer: Option<FepWriter<_>> = None;
+        let mut roller = ShardRoller::new(claim.dir(), split_name, hdr, cfg.max_shard_bytes);
         for ep in slice {
             frame_counts[si] += ep.frames.len();
-            if writer
-                .as_ref()
-                .is_some_and(|w| w.bytes_written() >= cfg.max_shard_bytes && w.episode_count() > 0)
-            {
-                writer.take().expect("checked").finish()?;
-                shard_idx += 1;
-            }
-            if writer.is_none() {
-                let rel = format!("shards/{split_name}-{shard_idx:04}.fep");
-                if si == 0 {
-                    splits.train.push(rel.clone());
-                } else {
-                    splits.val.push(rel.clone());
-                }
-                shard_counts[si] += 1;
-                let hdr = FepHeader {
-                    version: 1,
-                    has_rewards: true,
-                    has_dones: true,
-                    continuous_actions: action_space.is_continuous(),
-                    codec: cfg.codec,
-                    action_dim: action_space.size() as u32,
-                    width: resolution[0],
-                    height: resolution[1],
-                    fps,
-                    episode_count: 0,
-                    index_offset: 64,
-                    payload_hash: 0,
-                };
-                writer = Some(FepWriter::create(&claim.dir().join(&rel), hdr)?);
-            }
-            let ep_write = EpisodeWrite {
+            roller.write_episode(&EpisodeWrite {
                 id: &ep.id,
                 width: ep.width,
                 height: ep.height,
@@ -285,11 +254,14 @@ pub fn write_world_synth_claimed(
                 rewards: Some(&ep.rewards),
                 dones: Some(&ep.dones),
                 meta_json: Some(&ep.meta_json),
-            };
-            writer.as_mut().expect("opened").write_episode(&ep_write)?;
+            })?;
         }
-        if let Some(w) = writer {
-            w.finish()?;
+        let paths = roller.finish()?;
+        shard_counts[si] = paths.len();
+        if si == 0 {
+            splits.train.extend(paths);
+        } else {
+            splits.val.extend(paths);
         }
         if cfg.include_boxes {
             let classes = env_entity_classes(&cfg.environment)
@@ -302,12 +274,9 @@ pub fn write_world_synth_claimed(
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect();
-            let mut ep_map = BTreeMap::new();
-            for ep in slice {
-                ep_map.insert(ep.id.clone(), ep.frame_boxes.clone());
-            }
-            let sidecar = WorldBoxSidecar { classes, episodes: ep_map };
-            save_world_boxes(claim.dir(), split_name, &sidecar)?;
+            let ep_map =
+                slice.iter().map(|ep| (ep.id.clone(), ep.frame_boxes.clone())).collect::<BTreeMap<_, _>>();
+            save_world_boxes(claim.dir(), split_name, &WorldBoxSidecar { classes, episodes: ep_map })?;
         }
     }
 

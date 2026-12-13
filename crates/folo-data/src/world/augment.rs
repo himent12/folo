@@ -82,9 +82,9 @@ pub struct SequenceAugmentConfig {
 impl SequenceAugmentConfig {
     /// Validates augmentation parameters against `space`.
     pub fn validate(&self, space: &ActionSpace) -> Result<()> {
-        for (name, g) in [("hsv[0]", self.hsv[0]), ("hsv[1]", self.hsv[1]), ("hsv[2]", self.hsv[2])] {
+        for (i, g) in self.hsv.into_iter().enumerate() {
             if !g.is_finite() || g < 0.0 {
-                return Err(DataError::Config(format!("augment {name} must be finite and >= 0, got {g}")));
+                return Err(DataError::Config(format!("augment hsv[{i}] must be finite and >= 0, got {g}")));
             }
         }
         if !self.flip_lr.is_finite() || !(0.0..=1.0).contains(&self.flip_lr) {
@@ -106,22 +106,20 @@ impl SequenceAugmentConfig {
                             names.len()
                         )));
                     }
-                    for (i, &target) in perm.iter().enumerate() {
-                        if (target as usize) >= names.len() {
-                            return Err(DataError::Config(format!(
-                                "flip_action_map perm[{i}] = {target} out of range (num_actions={})",
-                                names.len()
-                            )));
-                        }
+                    if let Some((i, &target)) =
+                        perm.iter().enumerate().find(|&(_, &t)| (t as usize) >= names.len())
+                    {
+                        return Err(DataError::Config(format!(
+                            "flip_action_map perm[{i}] = {target} out of range (num_actions={})",
+                            names.len()
+                        )));
                     }
                 }
                 (ActionSpace::Continuous { dim, .. }, FlipActionMap::ContinuousNegate { dims }) => {
-                    for &d in dims {
-                        if d >= *dim {
-                            return Err(DataError::Config(format!(
-                                "flip_action_map dim {d} out of range (dim={dim})"
-                            )));
-                        }
+                    if let Some(&d) = dims.iter().find(|&&d| d >= *dim) {
+                        return Err(DataError::Config(format!(
+                            "flip_action_map dim {d} out of range (dim={dim})"
+                        )));
                     }
                 }
                 _ => {

@@ -148,73 +148,59 @@ impl Drop for ScratchDirGuard {
     }
 }
 
-fn missing_ffmpeg_error(ffmpeg_bin: &Path) -> DataError {
-    DataError::Config(format!(
-        "ffmpeg binary `{}` was not found: install ffmpeg (https://ffmpeg.org) and ensure it is on PATH, \
-         or set `VideoImportConfig::ffmpeg_bin` to its full path",
-        ffmpeg_bin.display()
-    ))
+fn run_ffmpeg(
+    ffmpeg_bin: &Path,
+    mut cmd: Command,
+    on_fail: impl FnOnce(std::process::ExitStatus, &str) -> DataError,
+) -> Result<()> {
+    let output = cmd.output().map_err(|e| {
+        if e.kind() == ErrorKind::NotFound {
+            DataError::Config(format!(
+                "ffmpeg binary `{}` was not found: install ffmpeg (https://ffmpeg.org) and ensure it is on PATH, \
+                 or set `VideoImportConfig::ffmpeg_bin` to its full path",
+                ffmpeg_bin.display()
+            ))
+        } else {
+            DataError::io(ffmpeg_bin, e)
+        }
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        let suffix = if detail.is_empty() { String::new() } else { format!(": {detail}") };
+        return Err(on_fail(output.status, &suffix));
+    }
+    Ok(())
 }
 
 fn probe_ffmpeg(ffmpeg_bin: &Path) -> Result<()> {
-    let output = Command::new(ffmpeg_bin)
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-version"])
-        .output()
-        .map_err(|e| {
-            if e.kind() == ErrorKind::NotFound {
-                missing_ffmpeg_error(ffmpeg_bin)
-            } else {
-                DataError::io(ffmpeg_bin, e)
-            }
-        })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        let suffix = if detail.is_empty() { String::new() } else { format!(": {detail}") };
-        return Err(DataError::Config(format!(
-            "ffmpeg binary `{}` failed `-version` check with {}{suffix}",
-            ffmpeg_bin.display(),
-            output.status
-        )));
-    }
-    Ok(())
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-version"]);
+    run_ffmpeg(ffmpeg_bin, cmd, |st, suf| {
+        DataError::Config(format!(
+            "ffmpeg binary `{}` failed `-version` check with {st}{suf}",
+            ffmpeg_bin.display()
+        ))
+    })
 }
 
 fn run_ffmpeg_extract(ffmpeg_bin: &Path, video_path: &Path, scratch_dir: &Path, fps: f32) -> Result<()> {
-    let norm_video = crate::paths::normalize(video_path);
     let norm_scratch = crate::paths::normalize(scratch_dir);
-    let out_pattern = if let Some(s) = norm_scratch.to_str()
-        && s.contains('%')
-    {
-        PathBuf::from(s.replace('%', "%%")).join("frame_%06d.png")
-    } else {
-        norm_scratch.join("frame_%06d.png")
+    let out_pattern = match norm_scratch.to_str() {
+        Some(s) if s.contains('%') => PathBuf::from(s.replace('%', "%%")).join("frame_%06d.png"),
+        _ => norm_scratch.join("frame_%06d.png"),
     };
-    let vf = format!("fps={fps}");
-    let output = Command::new(ffmpeg_bin)
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-i"])
-        .arg(&norm_video)
-        .args(["-vf", &vf])
-        .arg(&out_pattern)
-        .output()
-        .map_err(|e| {
-            if e.kind() == ErrorKind::NotFound {
-                missing_ffmpeg_error(ffmpeg_bin)
-            } else {
-                DataError::io(ffmpeg_bin, e)
-            }
-        })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        let suffix = if detail.is_empty() { String::new() } else { format!(": {detail}") };
-        return Err(DataError::Format(format!(
-            "ffmpeg exited with {} while extracting frames from {}{suffix}",
-            output.status,
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-i"])
+        .arg(crate::paths::normalize(video_path))
+        .args(["-vf", &format!("fps={fps}")])
+        .arg(&out_pattern);
+    run_ffmpeg(ffmpeg_bin, cmd, |st, suf| {
+        DataError::Format(format!(
+            "ffmpeg exited with {st} while extracting frames from {}{suf}",
             crate::paths::shown(video_path)
-        )));
-    }
-    Ok(())
+        ))
+    })
 }
 
 fn slice_transitions(
@@ -223,21 +209,21 @@ fn slice_transitions(
     end_frame: usize,
     dim: usize,
 ) -> EpisodeTransitions {
-    let t_start = start;
-    let t_end = end_frame - 1;
-    let actions_discrete = if tr.actions_discrete.is_empty() {
-        Vec::new()
-    } else {
-        tr.actions_discrete[t_start..t_end].to_vec()
-    };
-    let actions_continuous = if tr.actions_continuous.is_empty() {
-        Vec::new()
-    } else {
-        tr.actions_continuous[t_start * dim..t_end * dim].to_vec()
-    };
-    let rewards = tr.rewards.as_ref().map(|r| r[t_start..t_end].to_vec());
-    let dones = tr.dones.as_ref().map(|d| d[t_start..t_end].to_vec());
-    EpisodeTransitions { actions_discrete, actions_continuous, rewards, dones }
+    let end = end_frame - 1;
+    EpisodeTransitions {
+        actions_discrete: if tr.actions_discrete.is_empty() {
+            Vec::new()
+        } else {
+            tr.actions_discrete[start..end].to_vec()
+        },
+        actions_continuous: if tr.actions_continuous.is_empty() {
+            Vec::new()
+        } else {
+            tr.actions_continuous[start * dim..end * dim].to_vec()
+        },
+        rewards: tr.rewards.as_ref().map(|r| r[start..end].to_vec()),
+        dones: tr.dones.as_ref().map(|d| d[start..end].to_vec()),
+    }
 }
 
 /// Imports a video recording (MP4, MKV, WebM, AVI, ...) plus a CSV or JSONL action log into a FOLO world dataset.

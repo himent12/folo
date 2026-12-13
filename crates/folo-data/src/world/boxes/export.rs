@@ -81,117 +81,74 @@ fn sanitize_filename_component(s: &str) -> String {
 
 fn parse_existing_yolo_yaml(yaml_path: &Path) -> Result<ExistingYoloYaml> {
     crate::guard::check(yaml_path).map_err(|e| DataError::io(yaml_path, e))?;
+    let shown = crate::paths::shown(yaml_path);
     let text = std::fs::read_to_string(yaml_path).map_err(|e| DataError::io(yaml_path, e))?;
     let v: serde_yaml::Value = serde_yaml::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text))
-        .map_err(|e| DataError::Format(format!("{}: invalid YAML: {e}", crate::paths::shown(yaml_path))))?;
+        .map_err(|e| DataError::Format(format!("{shown}: invalid YAML: {e}")))?;
     if !v.is_mapping() {
-        return Err(DataError::Format(format!(
-            "{}: expected a mapping at the top level",
-            crate::paths::shown(yaml_path)
-        )));
+        return Err(DataError::Format(format!("{shown}: expected a mapping at the top level")));
     }
-    if let Some(path_val) = v.get("path")
-        && !path_val.is_null()
-    {
-        match path_val.as_str() {
-            Some("" | "." | "./") => {}
-            _ => {
-                return Err(DataError::Config(format!(
-                    "{}: existing data.yaml declares unsupported `path` entry",
-                    crate::paths::shown(yaml_path)
-                )));
-            }
-        }
-    }
-    if let Some(valid_val) = v.get("valid")
-        && !valid_val.is_null()
-    {
+    if v.get("path").is_some_and(|p| !p.is_null() && !matches!(p.as_str(), Some("" | "." | "./"))) {
         return Err(DataError::Config(format!(
-            "{}: existing data.yaml declares unsupported `valid` split key (expected canonical `val: images/val`)",
-            crate::paths::shown(yaml_path)
+            "{shown}: existing data.yaml declares unsupported `path` entry"
         )));
     }
-
+    if v.get("valid").is_some_and(|p| !p.is_null()) {
+        return Err(DataError::Config(format!(
+            "{shown}: existing data.yaml declares unsupported `valid` split key (expected canonical `val: images/val`)"
+        )));
+    }
     let mut splits = [false; 3];
     for split in Split::ALL {
         let key = split.as_str();
-        let Some(val) = v.get(key) else { continue };
-        if val.is_null() {
-            continue;
-        }
+        let Some(val) = v.get(key).filter(|val| !val.is_null()) else { continue };
         let expected = format!("images/{key}");
-        match val.as_str() {
-            Some(s) if s == expected => splits[split as usize] = true,
-            _ => {
-                return Err(DataError::Config(format!(
-                    "{}: existing data.yaml declares unsupported `{key}` split path (expected \"{expected}\")",
-                    crate::paths::shown(yaml_path)
-                )));
-            }
+        if val.as_str() != Some(expected.as_str()) {
+            return Err(DataError::Config(format!(
+                "{shown}: existing data.yaml declares unsupported `{key}` split path (expected \"{expected}\")"
+            )));
         }
+        splits[split as usize] = true;
     }
-
-    let classes = parse_yaml_class_names(&v, yaml_path)?;
-    Ok(ExistingYoloYaml { classes, splits })
+    Ok(ExistingYoloYaml { classes: parse_yaml_class_names(&v, &shown)?, splits })
 }
 
-fn parse_yaml_class_names(v: &serde_yaml::Value, yaml_path: &Path) -> Result<Vec<String>> {
-    let Some(names) = v.get("names") else {
-        return Err(DataError::Format(format!(
-            "{}: existing data.yaml is missing `names`",
-            crate::paths::shown(yaml_path)
-        )));
-    };
+fn parse_yaml_class_names(v: &serde_yaml::Value, shown: &str) -> Result<Vec<String>> {
+    let names = v
+        .get("names")
+        .ok_or_else(|| DataError::Format(format!("{shown}: existing data.yaml is missing `names`")))?;
     match names {
         serde_yaml::Value::Sequence(seq) => seq
             .iter()
             .map(|item| {
-                item.as_str().map(str::to_string).ok_or_else(|| {
-                    DataError::Format(format!(
-                        "{}: non-string entry in `names`",
-                        crate::paths::shown(yaml_path)
-                    ))
-                })
+                item.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| DataError::Format(format!("{shown}: non-string entry in `names`")))
             })
             .collect(),
         serde_yaml::Value::Mapping(map) => {
             let mut indexed = Vec::with_capacity(map.len());
             for (k, val) in map {
-                let raw_idx = k.as_u64().ok_or_else(|| {
-                    DataError::Format(format!(
-                        "{}: non-integer key in `names`",
-                        crate::paths::shown(yaml_path)
-                    ))
-                })?;
+                let raw_idx = k
+                    .as_u64()
+                    .ok_or_else(|| DataError::Format(format!("{shown}: non-integer key in `names`")))?;
                 let idx = usize::try_from(raw_idx).map_err(|_| {
-                    DataError::Format(format!(
-                        "{}: `names` index {raw_idx} overflows usize",
-                        crate::paths::shown(yaml_path)
-                    ))
+                    DataError::Format(format!("{shown}: `names` index {raw_idx} overflows usize"))
                 })?;
-                let name = val.as_str().ok_or_else(|| {
-                    DataError::Format(format!(
-                        "{}: non-string value in `names`",
-                        crate::paths::shown(yaml_path)
-                    ))
-                })?;
+                let name = val
+                    .as_str()
+                    .ok_or_else(|| DataError::Format(format!("{shown}: non-string value in `names`")))?;
                 indexed.push((idx, name.to_string()));
             }
             indexed.sort_by_key(|(idx, _)| *idx);
-            for (expected, (idx, _)) in indexed.iter().enumerate() {
-                if *idx != expected {
-                    return Err(DataError::Format(format!(
-                        "{}: non-contiguous `names` index {idx} (expected {expected})",
-                        crate::paths::shown(yaml_path)
-                    )));
-                }
+            if let Some((expected, (idx, _))) = indexed.iter().enumerate().find(|(e, (i, _))| i != e) {
+                return Err(DataError::Format(format!(
+                    "{shown}: non-contiguous `names` index {idx} (expected {expected})"
+                )));
             }
             Ok(indexed.into_iter().map(|(_, n)| n).collect())
         }
-        _ => Err(DataError::Format(format!(
-            "{}: `names` must be a sequence or integer-keyed mapping",
-            crate::paths::shown(yaml_path)
-        ))),
+        _ => Err(DataError::Format(format!("{shown}: `names` must be a sequence or integer-keyed mapping"))),
     }
 }
 
@@ -275,36 +232,22 @@ fn ensure_target_absent(target: &Path, split_str: &str, out_dir: &Path) -> Resul
     }
 }
 
+#[derive(Default)]
 struct SplitStageGuard {
-    stage_img: Option<PathBuf>,
-    stage_lbl: Option<PathBuf>,
-    committed_img: Option<PathBuf>,
-    committed_lbl: Option<PathBuf>,
+    dirs: [Option<PathBuf>; 4],
     remove_empty_parents: Vec<PathBuf>,
 }
 
 impl SplitStageGuard {
     fn disarm(&mut self) {
-        self.stage_img = None;
-        self.stage_lbl = None;
-        self.committed_img = None;
-        self.committed_lbl = None;
+        self.dirs = Default::default();
         self.remove_empty_parents.clear();
     }
 }
 
 impl Drop for SplitStageGuard {
     fn drop(&mut self) {
-        if let Some(ref p) = self.stage_img {
-            let _ = std::fs::remove_dir_all(p);
-        }
-        if let Some(ref p) = self.stage_lbl {
-            let _ = std::fs::remove_dir_all(p);
-        }
-        if let Some(ref p) = self.committed_img {
-            let _ = std::fs::remove_dir_all(p);
-        }
-        if let Some(ref p) = self.committed_lbl {
+        for p in self.dirs.iter().flatten() {
             let _ = std::fs::remove_dir_all(p);
         }
         for parent in &self.remove_empty_parents {
@@ -489,38 +432,29 @@ pub fn export_world_split_to_yolo(
         let stage_img = images_parent.join(&tag);
         let stage_lbl = labels_parent.join(&tag);
 
-        let mut guard = SplitStageGuard {
-            stage_img: None,
-            stage_lbl: None,
-            committed_img: None,
-            committed_lbl: None,
-            remove_empty_parents,
-        };
+        let mut guard = SplitStageGuard { dirs: Default::default(), remove_empty_parents };
         std::fs::create_dir(&stage_img).map_err(|e| DataError::io(&stage_img, e))?;
-        guard.stage_img = Some(stage_img.clone());
+        guard.dirs[0] = Some(stage_img.clone());
         std::fs::create_dir(&stage_lbl).map_err(|e| DataError::io(&stage_lbl, e))?;
-        guard.stage_lbl = Some(stage_lbl.clone());
+        guard.dirs[1] = Some(stage_lbl.clone());
 
         jobs.par_iter().try_for_each(|(ep, frame_idx, stem, boxes)| -> Result<()> {
             let img = ds.get_frame(*ep, *frame_idx)?;
-            let img_path = stage_img.join(format!("{stem}.png"));
+            write_image(&img, &stage_img.join(format!("{stem}.png")), ImageFormat::Png)?;
             let lbl_path = stage_lbl.join(format!("{stem}.txt"));
-            write_image(&img, &img_path, ImageFormat::Png)?;
-            let text = format_yolo_labels(boxes);
-            std::fs::write(&lbl_path, text).map_err(|e| DataError::io(&lbl_path, e))
+            std::fs::write(&lbl_path, format_yolo_labels(boxes)).map_err(|e| DataError::io(&lbl_path, e))
         })?;
 
-        // Re-check target absence right before atomic directory promotion.
         ensure_target_absent(&img_dir, split_str, out_dir)?;
         ensure_target_absent(&lbl_dir, split_str, out_dir)?;
 
         std::fs::rename(&stage_img, &img_dir).map_err(|e| DataError::io(&img_dir, e))?;
-        guard.stage_img = None;
-        guard.committed_img = Some(img_dir);
+        guard.dirs[0] = None;
+        guard.dirs[2] = Some(img_dir);
 
         std::fs::rename(&stage_lbl, &lbl_dir).map_err(|e| DataError::io(&lbl_dir, e))?;
-        guard.stage_lbl = None;
-        guard.committed_lbl = Some(lbl_dir);
+        guard.dirs[1] = None;
+        guard.dirs[3] = Some(lbl_dir);
 
         // Emit committed splits from existing data.yaml plus the newly promoted split in canonical order.
         let mut splits_yaml = String::new();

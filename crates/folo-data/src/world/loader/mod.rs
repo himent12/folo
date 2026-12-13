@@ -1,12 +1,4 @@
 //! Deterministic multi-threaded sequence loader ([`SequenceLoader`]) for world-model training and evaluation.
-//!
-//! Guarantees:
-//! - Never crosses episode boundaries.
-//! - Output is **bit-identical across all worker counts** (`workers = 0, 1, 2, 4, 8, ...`) using `(seed, epoch, pos)`
-//!   RNG derivation and an O(1) power-of-two ring-buffer collator.
-//! - Zero-copy fast path when uncompressed `RawRgb24` frames match `cfg.size`, converting directly to planar via
-//!   `crate::simd::planar` and `crate::simd::hsv`.
-//! - Dropping [`SequenceEpochIter`] cleanly stops and joins all worker and collator threads.
 
 mod collate;
 mod index;
@@ -213,37 +205,35 @@ impl SequenceLoader {
     /// when `cfg.cache == CacheMode::Ram`.
     pub fn new(ds: Arc<dyn WorldDataset>, cfg: SequenceLoaderConfig) -> Result<Self> {
         let layout = validate_config(ds.as_ref(), &cfg)?;
-        let (episode_boxes, box_classes) = if cfg.load_boxes {
-            if let Some(sidecar) = ds.load_boxes()? {
-                sidecar.validate()?;
-                let mut by_ep = Vec::with_capacity(ds.len());
-                let mut seen_ids = HashSet::with_capacity(ds.len());
-                for ep in 0..ds.len() {
-                    let ep_id = ds.episode_id(ep);
-                    if !seen_ids.insert(ep_id) {
-                        return Err(DataError::Format(format!(
-                            "world dataset contains duplicate episode id {ep_id:?}"
-                        )));
+        let (episode_boxes, box_classes) =
+            match cfg.load_boxes.then(|| ds.load_boxes()).transpose()?.flatten() {
+                Some(sidecar) => {
+                    sidecar.validate()?;
+                    let mut by_ep = Vec::with_capacity(ds.len());
+                    let mut seen_ids = HashSet::with_capacity(ds.len());
+                    for ep in 0..ds.len() {
+                        let ep_id = ds.episode_id(ep);
+                        if !seen_ids.insert(ep_id) {
+                            return Err(DataError::Format(format!(
+                                "world dataset contains duplicate episode id {ep_id:?}"
+                            )));
+                        }
+                        let ep_len = ds.episode_len(ep);
+                        let frames = sidecar.episodes.get(ep_id).ok_or_else(|| {
+                            DataError::Format(format!("world box sidecar is missing episode {ep_id:?}"))
+                        })?;
+                        if frames.len() != ep_len {
+                            return Err(DataError::Format(format!(
+                                "world box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
+                                frames.len()
+                            )));
+                        }
+                        by_ep.push(frames.clone());
                     }
-                    let ep_len = ds.episode_len(ep);
-                    let frames = sidecar.episodes.get(ep_id).ok_or_else(|| {
-                        DataError::Format(format!("world box sidecar is missing episode {ep_id:?}"))
-                    })?;
-                    if frames.len() != ep_len {
-                        return Err(DataError::Format(format!(
-                            "world box sidecar for episode {ep_id:?} has {} frames, expected {ep_len}",
-                            frames.len()
-                        )));
-                    }
-                    by_ep.push(frames.clone());
+                    (Some(by_ep), Some(sidecar.classes))
                 }
-                (Some(by_ep), Some(sidecar.classes))
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
+                None => (None, None),
+            };
         let num_box_classes = box_classes.as_deref().map_or(0, <[String]>::len);
         let idx = build_window_index(ds.as_ref(), &cfg, layout, episode_boxes.as_deref(), num_box_classes)?;
         let ram = match cfg.cache {

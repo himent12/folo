@@ -6,7 +6,7 @@ use crate::rng::Rng;
 use crate::world::boxes::{WorldBoxSidecar, save_world_boxes};
 use crate::world::dataset::{LoadedWorldDataset, WorldDataset};
 use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage};
-use crate::world::shard::{EpisodeWrite, FepHeader, FepWriter, encode_frame};
+use crate::world::shard::{FepHeader, ShardRoller};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -173,6 +173,14 @@ pub fn split_world_dataset(
     std::fs::create_dir_all(&shards_dir).map_err(|e| DataError::io(&shards_dir, e))?;
 
     let max_bytes = max_shard_bytes.unwrap_or(256 * 1024 * 1024).max(1);
+    let hdr = FepHeader::for_dataset(
+        &ds.manifest.action_space,
+        codec,
+        ds.manifest.resolution,
+        ds.manifest.fps,
+        ds.manifest.has_rewards,
+        ds.manifest.has_dones,
+    );
     let mut splits = WorldSplits::default();
 
     for (split, idxs) in
@@ -181,84 +189,32 @@ pub fn split_world_dataset(
         if idxs.is_empty() {
             continue;
         }
-        let mut shard_idx = 0usize;
-        let mut writer: Option<FepWriter<_>> = None;
+        let mut roller = ShardRoller::new(claim.dir(), split.as_str(), hdr, max_bytes);
         let mut out_boxes = shared_box_classes.as_ref().map(|_| BTreeMap::new());
         for &pool_i in idxs {
             let (src_split, ep) = pool[pool_i];
             let src = ds.split(src_split);
-            if writer.as_ref().is_some_and(|w| w.bytes_written() >= max_bytes && w.episode_count() > 0) {
-                writer.take().expect("checked").finish()?;
-                shard_idx += 1;
-            }
-            if writer.is_none() {
-                let rel = format!("shards/{split}-{shard_idx:04}.fep");
-                splits.paths_mut(split).push(rel.clone());
-                let hdr = FepHeader {
-                    version: 1,
-                    has_rewards: ds.manifest.has_rewards,
-                    has_dones: ds.manifest.has_dones,
-                    continuous_actions: ds.manifest.action_space.is_continuous(),
-                    codec,
-                    action_dim: ds.manifest.action_space.size() as u32,
-                    width: ds.manifest.resolution[0],
-                    height: ds.manifest.resolution[1],
-                    fps: ds.manifest.fps,
-                    episode_count: 0,
-                    index_offset: 64,
-                    payload_hash: 0,
-                };
-                writer = Some(FepWriter::create(&claim.dir().join(&rel), hdr)?);
-            }
-            let n = src.episode_len(ep);
-            let res = src.episode_resolution(ep);
-            let mut frames = Vec::with_capacity(n);
-            for f in 0..n {
-                let img = src.get_frame(ep, f)?;
-                frames.push(encode_frame(&img, codec, jpeg_quality)?);
-            }
-            let tr = src.get_transitions(ep)?;
-            let meta = src.get_meta_json(ep)?;
-            let ep_id = src.episode_id(ep);
-            let ep_write = EpisodeWrite {
-                id: ep_id,
-                width: res[0],
-                height: res[1],
-                frames: &frames,
-                actions_discrete: &tr.actions_discrete,
-                actions_continuous: &tr.actions_continuous,
-                rewards: tr.rewards.as_deref(),
-                dones: tr.dones.as_deref(),
-                meta_json: meta.as_deref(),
-            };
-            writer.as_mut().expect("opened").write_episode(&ep_write)?;
+            roller.write_dataset_episode(src, ep, jpeg_quality)?;
             if let Some(ref mut map) = out_boxes {
+                let ep_id = src.episode_id(ep);
                 let sc = src_sidecars[src_split as usize].as_ref().expect("validated");
                 map.insert(ep_id.to_string(), sc.episodes[ep_id].clone());
             }
         }
-        if let Some(w) = writer {
-            w.finish()?;
-        }
+        splits.paths_mut(split).extend(roller.finish()?);
         if let (Some(classes), Some(episodes)) = (&shared_box_classes, out_boxes) {
-            let sidecar = WorldBoxSidecar { classes: classes.clone(), episodes };
-            save_world_boxes(claim.dir(), split.as_str(), &sidecar)?;
+            save_world_boxes(
+                claim.dir(),
+                split.as_str(),
+                &WorldBoxSidecar { classes: classes.clone(), episodes },
+            )?;
         }
     }
 
-    let manifest = WorldManifest {
-        format_version: ds.manifest.format_version,
-        storage: WorldStorage::Packed,
-        codec,
-        fps: ds.manifest.fps,
-        resolution: ds.manifest.resolution,
-        environment: ds.manifest.environment.clone(),
-        seed: ds.manifest.seed,
-        action_space: ds.manifest.action_space.clone(),
-        has_rewards: ds.manifest.has_rewards,
-        has_dones: ds.manifest.has_dones,
-        splits,
-    };
+    let mut manifest = ds.manifest.clone();
+    manifest.storage = WorldStorage::Packed;
+    manifest.codec = codec;
+    manifest.splits = splits;
     manifest.write_to(&claim.dir().join(WORLD_MANIFEST_FILE))?;
     claim.finish()?;
     Ok(manifest)

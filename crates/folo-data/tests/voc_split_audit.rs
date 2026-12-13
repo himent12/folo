@@ -17,40 +17,47 @@ fn approx(a: f32, b: f32) -> bool {
     (a - b).abs() < 1e-4
 }
 
+fn write_voc_item(
+    r: &std::path::Path,
+    stem: &str,
+    sz: (u32, u32),
+    rgb: [u8; 3],
+    objs: &[(&str, [f32; 4], bool)],
+) {
+    let img = format!("{stem}.png");
+    write_png(&r.join("JPEGImages").join(&img), sz.0, sz.1, rgb);
+    write(&r.join(format!("Annotations/{stem}.xml")), voc_xml(&img, Some(sz), objs));
+}
+
 #[test]
 fn voc_classic_layout_with_imagesets_entities_difficult_one_based_and_roundtrip() {
     let t = TempDir::new("voc-classic");
     let r = t.path();
-    for (n, w, h, rgb) in [
-        ("000001.png", 100, 50, [200, 10, 10]),
-        ("000002.png", 80, 40, [10, 200, 10]),
-        ("000003.png", 60, 60, [10, 10, 200]),
-        ("000004.png", 40, 40, [100, 100, 100]),
-    ] {
-        write_png(&r.join("JPEGImages").join(n), w, h, rgb);
-    }
-    write(
-        &r.join("Annotations/000001.xml"),
-        voc_xml(
-            "000001.png",
-            Some((100, 50)),
-            &[
-                ("cat &amp; kitten", [11.0, 6.0, 50.0, 25.0], false),
-                ("dog", [1.0, 1.0, 100.0, 50.0], true),
-                ("dog", [1.0, 1.0, 1.0, 1.0], false),
-            ],
-        ),
+    write_voc_item(
+        r,
+        "000001",
+        (100, 50),
+        [200, 10, 10],
+        &[
+            ("cat &amp; kitten", [11.0, 6.0, 50.0, 25.0], false),
+            ("dog", [1.0, 1.0, 100.0, 50.0], true),
+            ("dog", [1.0, 1.0, 1.0, 1.0], false),
+        ],
     );
+    write_png(&r.join("JPEGImages/000002.png"), 80, 40, [10, 200, 10]);
     write(
         &r.join("Annotations/000002.xml"),
         "\u{feff}<!-- comment -->\n<annotation><filename>000002.png</filename>\
          <object><name><![CDATA[dog]]></name><difficult>0</difficult>\
          <bndbox><xmin>9.0</xmin><ymin>5.0</ymin><xmax>48.0</xmax><ymax>24.0</ymax></bndbox></object></annotation>\n",
     );
-    write(&r.join("Annotations/000003.xml"), voc_xml("000003.png", Some((60, 60)), &[]));
-    write(
-        &r.join("Annotations/000004.xml"),
-        voc_xml("000004.png", Some((40, 40)), &[("cat &amp; kitten", [5.0, 5.0, 20.0, 20.0], false)]),
+    write_voc_item(r, "000003", (60, 60), [10, 10, 200], &[]);
+    write_voc_item(
+        r,
+        "000004",
+        (40, 40),
+        [100, 100, 100],
+        &[("cat &amp; kitten", [5.0, 5.0, 20.0, 20.0], false)],
     );
     for (set, body) in [
         ("train.txt", "000001 1\n000002 -1\n"),
@@ -290,17 +297,13 @@ fn voc_malformed_xml_errors_check_reconciliation_and_shared_file_leakage() {
 
     let t = TempDir::new("voc-check");
     let r = t.path();
-    write_png(&r.join("JPEGImages/good.png"), 32, 32, [200, 0, 0]);
+    write_voc_item(r, "good", (32, 32), [200, 0, 0], &[("cat", [2.0, 2.0, 12.0, 12.0], false)]);
     write_png(&r.join("JPEGImages/mismatch.png"), 16, 16, [0, 200, 0]);
-    write_png(&r.join("JPEGImages/bad.png"), 16, 16, [0, 0, 200]);
-    write(
-        &r.join("Annotations/good.xml"),
-        voc_xml("good.png", Some((32, 32)), &[("cat", [2.0, 2.0, 12.0, 12.0], false)]),
-    );
     write(
         &r.join("Annotations/mismatch.xml"),
         voc_xml("mismatch.png", Some((64, 64)), &[("cat", [25.0, 2.0, 40.0, 12.0], false)]),
     );
+    write_png(&r.join("JPEGImages/bad.png"), 16, 16, [0, 0, 200]);
     write(&r.join("Annotations/bad.xml"), "<annotation><object><name>cat</object></annotation>");
     write(&r.join("ImageSets/Main/train.txt"), "good\nmismatch\nbad\n");
     write(&r.join("ImageSets/Main/val.txt"), "good\n");
@@ -321,11 +324,7 @@ fn voc_malformed_xml_errors_check_reconciliation_and_shared_file_leakage() {
     assert!(rep.issues.iter().any(|i| i.kind == CheckKind::ZeroSizeBox && i.file.ends_with("mismatch.xml")));
     assert!(rep.issues.iter().any(|i| i.kind == CheckKind::EmptyImage && i.file.ends_with("mismatch.png")));
 
-    write_png(&r.join("JPEGImages/copy_of_good.png"), 32, 32, [200, 0, 0]);
-    write(
-        &r.join("Annotations/copy_of_good.xml"),
-        voc_xml("copy_of_good.png", Some((32, 32)), &[("cat", [2.0, 2.0, 12.0, 12.0], false)]),
-    );
+    write_voc_item(r, "copy_of_good", (32, 32), [200, 0, 0], &[("cat", [2.0, 2.0, 12.0, 12.0], false)]);
     write(&r.join("ImageSets/Main/train.txt"), "copy_of_good\ngood\nmismatch\nbad\n");
     write(&r.join("ImageSets/Main/val.txt"), "good\n");
     let rep2 = check(r, &CheckOptions::default()).unwrap();

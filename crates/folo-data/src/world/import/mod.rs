@@ -1,13 +1,4 @@
 //! Custom world dataset importers and automatic horizontal-flip action map inference.
-//!
-//! Supports importing:
-//! - [`import_frames_with_log`]: single episode directories (`frames/` + CSV/JSONL action log) or parent folders of
-//!   multiple episode subdirectories.
-//! - [`import_video_with_log`]: MP4/MKV/WebM/AVI videos extracted via system `ffmpeg` paired with a CSV/JSONL action
-//!   log, with optional fixed-length episode chunking.
-//! - [`import_episodes_jsonl`]: standard RL/robotics episode exports (`episodes.jsonl`, Gymnasium/Atari/LeRobot flat
-//!   or per-episode `frames/` + `actions.csv`/`steps.jsonl` exports).
-//! - [`infer_flip_action_map`]: automatic horizontal-flip action remapping for discrete and continuous action spaces.
 
 pub mod align;
 pub mod episodes;
@@ -194,6 +185,14 @@ pub(crate) fn natural_cmp(a: &str, b: &str) -> Ordering {
     ab.len().cmp(&bb.len())
 }
 
+fn sort_paths_naturally(paths: &mut [PathBuf]) {
+    paths.sort_by(|a, b| {
+        let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        natural_cmp(an, bn).then_with(|| a.cmp(b))
+    });
+}
+
 /// Collects all image files directly inside `dir`, sorted naturally by filename.
 pub(crate) fn collect_image_files(dir: &Path) -> Result<Vec<PathBuf>> {
     crate::guard::check(dir).map_err(|e| DataError::io(dir, e))?;
@@ -202,11 +201,7 @@ pub(crate) fn collect_image_files(dir: &Path) -> Result<Vec<PathBuf>> {
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| crate::guard::check(p).is_ok() && p.is_file() && is_image_path(p))
         .collect();
-    paths.sort_by(|a, b| {
-        let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        natural_cmp(an, bn).then_with(|| a.cmp(b))
-    });
+    sort_paths_naturally(&mut paths);
     Ok(paths)
 }
 
@@ -341,20 +336,12 @@ fn list_sorted_subdirs(dir: &Path) -> Result<Vec<PathBuf>> {
                 && !p.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.starts_with('.'))
         })
         .collect();
-    subdirs.sort_by(|a, b| {
-        let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        natural_cmp(an, bn).then_with(|| a.cmp(b))
-    });
+    sort_paths_naturally(&mut subdirs);
     Ok(subdirs)
 }
 
 fn looks_like_episode_dir(dir: &Path, explicit_log: Option<&Path>) -> Result<bool> {
-    if crate::guard::check(dir).is_err() {
-        return Ok(false);
-    }
-    let has_frames = find_frames_dir_or_self(dir)?.is_some();
-    if !has_frames {
+    if crate::guard::check(dir).is_err() || find_frames_dir_or_self(dir)?.is_none() {
         return Ok(false);
     }
     if let Some(p) = explicit_log {
@@ -374,8 +361,8 @@ pub(crate) fn finalize_raw_episodes(
     }
     let has_rewards = raws.iter().any(|r| r.has_rewards);
     let has_dones = raws.iter().any(|r| r.has_dones);
-    let ep_dim_names: Vec<Option<Vec<String>>> = raws.iter().map(|r| r.dim_names.clone()).collect();
-    let logs: Vec<Vec<LogRecord>> = raws.iter().map(|r| r.aligned_records.clone()).collect();
+    let ep_dim_names: Vec<_> = raws.iter().map(|r| r.dim_names.clone()).collect();
+    let logs: Vec<_> = raws.iter().map(|r| r.aligned_records.clone()).collect();
 
     let (space, transitions) = resolve_action_space_and_transitions(
         &logs,
@@ -384,8 +371,7 @@ pub(crate) fn finalize_raw_episodes(
         has_rewards,
         has_dones,
     )?;
-
-    let staged: Vec<StagedEpisode> = raws
+    let staged: Vec<_> = raws
         .into_iter()
         .zip(transitions)
         .map(|(r, tr)| StagedEpisode {
@@ -402,13 +388,7 @@ pub(crate) fn finalize_raw_episodes(
     Ok(report)
 }
 
-/// Imports either a single episode directory (`frames/` + CSV/JSONL action log) or a parent folder of
-/// multiple episode subdirectories into a valid FOLO world dataset (`Packed` `.fep` shards or loose `Frames`).
-///
-/// Supports discrete actions (integer IDs or string names mapped automatically to `ActionSpace::Discrete`),
-/// continuous action vectors, optional `reward`/`done` columns, optional timestamp alignment at `cfg.fps`,
-/// optional frame resizing (`cfg.target_size`, `cfg.resize_mode`), deterministic episode-level train/val/test
-/// splitting, and atomic staging via [`crate::unfinished::claim`].
+/// Imports a single episode directory (`frames/` + action log) or a parent folder of episode directories.
 pub fn import_frames_with_log(
     src_dir: &Path,
     out_dir: &Path,
@@ -422,27 +402,23 @@ pub fn import_frames_with_log(
             std::io::Error::new(std::io::ErrorKind::NotFound, "source directory does not exist"),
         ));
     }
-
     if looks_like_episode_dir(src_dir, cfg.log_file.as_deref())? {
-        let ep = load_single_episode_dir(src_dir, cfg, 0)?;
-        return finalize_raw_episodes(vec![ep], out_dir, cfg);
+        return finalize_raw_episodes(vec![load_single_episode_dir(src_dir, cfg, 0)?], out_dir, cfg);
     }
 
-    let mut subdirs = list_sorted_subdirs(src_dir)?;
-    let mut ep_dirs: Vec<PathBuf> = Vec::new();
-    for d in &subdirs {
-        if looks_like_episode_dir(d, cfg.log_file.as_deref())? {
-            ep_dirs.push(d.clone());
-        }
-    }
-    let episodes_sub = src_dir.join("episodes");
-    if ep_dirs.is_empty() && crate::guard::check(&episodes_sub).is_ok() && episodes_sub.is_dir() {
-        subdirs = list_sorted_subdirs(&episodes_sub)?;
-        for d in &subdirs {
-            if looks_like_episode_dir(d, cfg.log_file.as_deref())? {
-                ep_dirs.push(d.clone());
+    let collect_eps = |dir: &Path| -> Result<Vec<PathBuf>> {
+        let mut out = Vec::new();
+        for d in list_sorted_subdirs(dir)? {
+            if looks_like_episode_dir(&d, cfg.log_file.as_deref())? {
+                out.push(d);
             }
         }
+        Ok(out)
+    };
+    let mut ep_dirs = collect_eps(src_dir)?;
+    let episodes_sub = src_dir.join("episodes");
+    if ep_dirs.is_empty() && crate::guard::check(&episodes_sub).is_ok() && episodes_sub.is_dir() {
+        ep_dirs = collect_eps(&episodes_sub)?;
     }
     if ep_dirs.is_empty() {
         return Err(DataError::Format(format!(
@@ -450,10 +426,10 @@ pub fn import_frames_with_log(
             crate::paths::shown(src_dir)
         )));
     }
-
-    let mut raws = Vec::with_capacity(ep_dirs.len());
-    for (idx, ep_dir) in ep_dirs.iter().enumerate() {
-        raws.push(load_single_episode_dir(ep_dir, cfg, idx)?);
-    }
+    let raws = ep_dirs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| load_single_episode_dir(d, cfg, i))
+        .collect::<Result<Vec<_>>>()?;
     finalize_raw_episodes(raws, out_dir, cfg)
 }

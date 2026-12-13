@@ -7,8 +7,70 @@ mod core;
 mod game3d;
 
 use crate::rng::Rng;
-use crate::world::types::{Action, ActionSpace, StepInfo};
+use crate::world::types::{Action, ActionSpace, EntityState, StepInfo};
 use serde::{Deserialize, Serialize};
+
+pub(super) fn find_active<'a>(info: &'a StepInfo, kind: &str) -> Option<&'a EntityState> {
+    info.entities.iter().find(|e| e.kind == kind && e.active)
+}
+
+#[inline]
+pub(super) fn sign_dir(v: f32, thresh: f32) -> i32 {
+    if v > thresh {
+        1
+    } else if v < -thresh {
+        -1
+    } else {
+        0
+    }
+}
+
+#[inline]
+pub(super) fn dist2(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let (dx, dy) = (ax - bx, ay - by);
+    dx * dx + dy * dy
+}
+
+pub(super) fn grid_bfs<const N: usize>(
+    cols: usize,
+    starts: &[(i32, i32)],
+    dirs: [(i32, i32); 4],
+    is_open: impl Fn(i32, i32) -> bool,
+    blocked: Option<&[bool; N]>,
+) -> [u8; N] {
+    let mut dist = [u8::MAX; N];
+    let mut queue = [(0i32, 0i32); N];
+    let (mut head, mut tail) = (0usize, 0usize);
+    for &(sx, sy) in starts {
+        if is_open(sx, sy) {
+            let idx = sy as usize * cols + sx as usize;
+            if dist[idx] == u8::MAX {
+                dist[idx] = 0;
+                queue[tail] = (sx, sy);
+                tail += 1;
+            }
+        }
+    }
+    while head < tail {
+        let (x, y) = queue[head];
+        head += 1;
+        let nd = dist[y as usize * cols + x as usize].saturating_add(1);
+        for (dx, dy) in dirs {
+            let (nx, ny) = (x + dx, y + dy);
+            if !is_open(nx, ny) {
+                continue;
+            }
+            let nidx = ny as usize * cols + nx as usize;
+            if blocked.is_some_and(|b| b[nidx]) || dist[nidx] != u8::MAX {
+                continue;
+            }
+            dist[nidx] = nd;
+            queue[tail] = (nx, ny);
+            tail += 1;
+        }
+    }
+    dist
+}
 
 /// Behaviour profile for [`ScriptedPolicy`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -76,7 +138,7 @@ impl ScriptedPolicy {
     }
 
     fn update_snake_step_hint(&mut self, info: &StepInfo) {
-        if let Some(head) = info.entities.iter().find(|e| e.kind == "head" && e.active) {
+        if let Some(head) = find_active(info, "head") {
             if head.vx.abs() > 0.25 {
                 self.snake_step_hint[0] = Some(head.vx.abs());
             }
@@ -85,8 +147,7 @@ impl ScriptedPolicy {
             }
             let mut prev = (head.x, head.y);
             for b in info.entities.iter().filter(|e| e.kind == "body" && e.active) {
-                let dx = (b.x - prev.0).abs();
-                let dy = (b.y - prev.1).abs();
+                let (dx, dy) = ((b.x - prev.0).abs(), (b.y - prev.1).abs());
                 if dx > 0.5 && dy < 0.25 {
                     self.snake_step_hint[0] = Some(dx);
                 }

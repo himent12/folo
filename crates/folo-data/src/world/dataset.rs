@@ -126,7 +126,20 @@ pub struct WorldSplitDataset {
 }
 
 impl WorldSplitDataset {
-    /// Creates an empty split matching `manifest`.
+    fn from_manifest(root: Option<PathBuf>, split: Split, m: &WorldManifest, backing: SplitBacking) -> Self {
+        Self {
+            root,
+            split,
+            action_space: m.action_space.clone(),
+            fps: m.fps,
+            resolution: m.resolution,
+            has_rewards: m.has_rewards,
+            has_dones: m.has_dones,
+            codec: m.codec,
+            backing,
+        }
+    }
+
     pub(crate) fn empty(root: Option<PathBuf>, split: Split, manifest: &WorldManifest) -> Self {
         let backing = match manifest.storage {
             WorldStorage::Packed => {
@@ -134,25 +147,12 @@ impl WorldSplitDataset {
             }
             WorldStorage::Frames => SplitBacking::Frames { episodes: Vec::new() },
         };
-        WorldSplitDataset {
-            root,
-            split,
-            action_space: manifest.action_space.clone(),
-            fps: manifest.fps,
-            resolution: manifest.resolution,
-            has_rewards: manifest.has_rewards,
-            has_dones: manifest.has_dones,
-            codec: manifest.codec,
-            backing,
-        }
+        Self::from_manifest(root, split, manifest, backing)
     }
 
-    /// Loads the optional additive entity bounding-box sidecar (`<split>_boxes.json`) for this split.
-    ///
-    /// Returns `Ok(None)` when no sidecar file is present alongside this dataset.
+    /// Loads the optional entity bounding-box sidecar (`<split>_boxes.json`) for this split.
     pub fn load_boxes(&self) -> Result<Option<WorldBoxSidecar>> {
-        let Some(root) = &self.root else { return Ok(None) };
-        load_world_boxes(root, self.split.as_str())
+        self.root.as_deref().map_or(Ok(None), |r| load_world_boxes(r, self.split.as_str()))
     }
 
     /// Frame codec configured for this split.
@@ -241,16 +241,13 @@ impl WorldDataset for WorldSplitDataset {
     fn get_frame(&self, ep: usize, frame: usize) -> Result<Image> {
         match &self.backing {
             SplitBacking::Packed { shards, episodes, .. } => {
-                let e = episodes.get(ep).ok_or(DataError::OutOfRange { index: ep, len: episodes.len() })?;
+                let e = get_checked(episodes, ep)?;
                 shards[e.shard_idx].decode_frame(e.local_idx, frame)
             }
             SplitBacking::Frames { episodes } => {
-                let e = episodes.get(ep).ok_or(DataError::OutOfRange { index: ep, len: episodes.len() })?;
-                let p = e
-                    .frame_paths
-                    .get(frame)
-                    .ok_or(DataError::OutOfRange { index: frame, len: e.frame_paths.len() })?;
-                crate::guard::check(p).map_err(|err| DataError::io(p, err))?;
+                let e = get_checked(episodes, ep)?;
+                let p = get_checked(&e.frame_paths, frame)?;
+                guard(p)?;
                 read_image(p)
             }
         }
@@ -272,7 +269,7 @@ impl WorldDataset for WorldSplitDataset {
     fn get_transitions(&self, ep: usize) -> Result<EpisodeTransitions> {
         match &self.backing {
             SplitBacking::Packed { shards, episodes, .. } => {
-                let e = episodes.get(ep).ok_or(DataError::OutOfRange { index: ep, len: episodes.len() })?;
+                let e = get_checked(episodes, ep)?;
                 let block = shards[e.shard_idx].episode(e.local_idx)?;
                 Ok(EpisodeTransitions {
                     actions_discrete: block.discrete_actions()?,
@@ -282,7 +279,7 @@ impl WorldDataset for WorldSplitDataset {
                 })
             }
             SplitBacking::Frames { episodes } => {
-                let e = episodes.get(ep).ok_or(DataError::OutOfRange { index: ep, len: episodes.len() })?;
+                let e = get_checked(episodes, ep)?;
                 parse_steps_jsonl(
                     &e.steps_path,
                     e.frame_paths.len() - 1,
@@ -297,16 +294,14 @@ impl WorldDataset for WorldSplitDataset {
     fn get_meta_json(&self, ep: usize) -> Result<Option<String>> {
         match &self.backing {
             SplitBacking::Packed { shards, episodes, .. } => {
-                let e = episodes.get(ep).ok_or(DataError::OutOfRange { index: ep, len: episodes.len() })?;
+                let e = get_checked(episodes, ep)?;
                 let block = shards[e.shard_idx].episode(e.local_idx)?;
                 Ok((!block.meta_json.is_empty()).then(|| block.meta_json.to_string()))
             }
             SplitBacking::Frames { episodes } => {
-                let e = episodes.get(ep).ok_or(DataError::OutOfRange { index: ep, len: episodes.len() })?;
-                let Some(p) = &e.meta_path else { return Ok(None) };
-                crate::guard::check(p).map_err(|err| DataError::io(p, err))?;
-                let text = std::fs::read_to_string(p).map_err(|err| DataError::io(p, err))?;
-                Ok(Some(text))
+                let Some(p) = &get_checked(episodes, ep)?.meta_path else { return Ok(None) };
+                guard(p)?;
+                Ok(Some(std::fs::read_to_string(p).map_err(|err| DataError::io(p, err))?))
             }
         }
     }
@@ -450,17 +445,12 @@ fn load_packed_split(
         shards.push(shard);
         shard_paths.push(full);
     }
-    Ok(WorldSplitDataset {
-        root: Some(root.to_path_buf()),
+    Ok(WorldSplitDataset::from_manifest(
+        Some(root.to_path_buf()),
         split,
-        action_space: manifest.action_space.clone(),
-        fps: manifest.fps,
-        resolution: manifest.resolution,
-        has_rewards: manifest.has_rewards,
-        has_dones: manifest.has_dones,
-        codec: manifest.codec,
-        backing: SplitBacking::Packed { shards, shard_paths, episodes },
-    })
+        manifest,
+        SplitBacking::Packed { shards, shard_paths, episodes },
+    ))
 }
 
 fn load_frames_split(
@@ -473,7 +463,7 @@ fn load_frames_split(
     let mut episodes = Vec::new();
     for rel in rels {
         let dir = root.join(rel);
-        crate::guard::check(&dir).map_err(|e| DataError::io(&dir, e))?;
+        guard(&dir)?;
         sources.push(dir.clone());
         if !dir.is_dir() {
             return Err(DataError::io(
@@ -495,21 +485,16 @@ fn load_frames_split(
             }
         }
     }
-    Ok(WorldSplitDataset {
-        root: Some(root.to_path_buf()),
+    Ok(WorldSplitDataset::from_manifest(
+        Some(root.to_path_buf()),
         split,
-        action_space: manifest.action_space.clone(),
-        fps: manifest.fps,
-        resolution: manifest.resolution,
-        has_rewards: manifest.has_rewards,
-        has_dones: manifest.has_dones,
-        codec: manifest.codec,
-        backing: SplitBacking::Frames { episodes },
-    })
+        manifest,
+        SplitBacking::Frames { episodes },
+    ))
 }
 
 pub(crate) fn scan_frames_episode(ep_dir: &Path, manifest: &WorldManifest) -> Result<FramesEpisodeEntry> {
-    crate::guard::check(ep_dir).map_err(|e| DataError::io(ep_dir, e))?;
+    guard(ep_dir)?;
     let id = ep_dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -518,7 +503,7 @@ pub(crate) fn scan_frames_episode(ep_dir: &Path, manifest: &WorldManifest) -> Re
         })?
         .to_string();
     let frames_dir = ep_dir.join("frames");
-    crate::guard::check(&frames_dir).map_err(|e| DataError::io(&frames_dir, e))?;
+    guard(&frames_dir)?;
     if !frames_dir.is_dir() {
         return Err(DataError::Format(format!(
             "episode {id} is missing frames/ directory at {}",
@@ -538,14 +523,13 @@ pub(crate) fn scan_frames_episode(ep_dir: &Path, manifest: &WorldManifest) -> Re
         )));
     }
     let steps_path = ep_dir.join("steps.jsonl");
-    crate::guard::check(&steps_path).map_err(|e| DataError::io(&steps_path, e))?;
+    guard(&steps_path)?;
     if !steps_path.is_file() {
         return Err(DataError::Format(format!(
             "episode {id} is missing steps.jsonl at {}",
             crate::paths::shown(&steps_path)
         )));
     }
-    // Validate transitions count and syntax on open.
     let _ = parse_steps_jsonl(
         &steps_path,
         frame_paths.len() - 1,
@@ -554,16 +538,14 @@ pub(crate) fn scan_frames_episode(ep_dir: &Path, manifest: &WorldManifest) -> Re
         manifest.has_dones,
     )?;
     for f in &frame_paths {
-        crate::guard::check(f).map_err(|e| DataError::io(f, e))?;
+        guard(f)?;
     }
     let (w, h) = probe_size(&frame_paths[0])?;
-    let mut total_bytes = std::fs::metadata(&steps_path).map_or(0, |m| m.len());
-    for f in &frame_paths {
-        total_bytes += std::fs::metadata(f).map_or(0, |m| m.len());
-    }
+    let mut total_bytes = std::fs::metadata(&steps_path).map_or(0, |m| m.len())
+        + frame_paths.iter().map(|f| std::fs::metadata(f).map_or(0, |m| m.len())).sum::<u64>();
     let meta_candidate = ep_dir.join("meta.json");
     let meta_path = if meta_candidate.is_file() {
-        crate::guard::check(&meta_candidate).map_err(|e| DataError::io(&meta_candidate, e))?;
+        guard(&meta_candidate)?;
         total_bytes += std::fs::metadata(&meta_candidate).map_or(0, |m| m.len());
         Some(meta_candidate)
     } else {
@@ -707,19 +689,24 @@ impl WorldDataset for InMemoryWorldDataset {
         [f.width, f.height]
     }
     fn get_frame(&self, ep: usize, frame: usize) -> Result<Image> {
-        let e = self.episodes.get(ep).ok_or(DataError::OutOfRange { index: ep, len: self.episodes.len() })?;
-        e.frames.get(frame).cloned().ok_or(DataError::OutOfRange { index: frame, len: e.frames.len() })
+        get_checked(&get_checked(&self.episodes, ep)?.frames, frame).cloned()
     }
     fn get_raw_rgb24(&self, ep: usize, frame: usize) -> Option<&[u8]> {
         let img = self.episodes.get(ep)?.frames.get(frame)?;
         ([img.width, img.height] == self.episode_resolution(ep)).then_some(img.data.as_slice())
     }
     fn get_transitions(&self, ep: usize) -> Result<EpisodeTransitions> {
-        let e = self.episodes.get(ep).ok_or(DataError::OutOfRange { index: ep, len: self.episodes.len() })?;
-        Ok(e.transitions.clone())
+        Ok(get_checked(&self.episodes, ep)?.transitions.clone())
     }
     fn get_meta_json(&self, ep: usize) -> Result<Option<String>> {
-        let e = self.episodes.get(ep).ok_or(DataError::OutOfRange { index: ep, len: self.episodes.len() })?;
-        Ok(e.meta_json.clone())
+        Ok(get_checked(&self.episodes, ep)?.meta_json.clone())
     }
+}
+
+fn guard(path: &Path) -> Result<()> {
+    crate::guard::check(path).map_err(|e| DataError::io(path, e))
+}
+
+fn get_checked<T>(slice: &[T], index: usize) -> Result<&T> {
+    slice.get(index).ok_or(DataError::OutOfRange { index, len: slice.len() })
 }

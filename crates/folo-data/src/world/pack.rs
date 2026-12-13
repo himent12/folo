@@ -8,7 +8,7 @@ use crate::world::boxes::{
 };
 use crate::world::dataset::{LoadedWorldDataset, WorldDataset, open_world};
 use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage};
-use crate::world::shard::{EpisodeWrite, FepHeader, FepWriter, encode_frame};
+use crate::world::shard::{FepHeader, ShardRoller};
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -51,6 +51,14 @@ pub fn pack_frames_to_fep(
     std::fs::create_dir_all(&shards_dir).map_err(|e| DataError::io(&shards_dir, e))?;
 
     let max_bytes = max_shard_bytes.unwrap_or(256 * 1024 * 1024).max(1);
+    let hdr = FepHeader::for_dataset(
+        &ds.manifest.action_space,
+        codec,
+        ds.manifest.resolution,
+        ds.manifest.fps,
+        ds.manifest.has_rewards,
+        ds.manifest.has_dones,
+    );
     let mut splits = WorldSplits::default();
 
     for split in Split::ALL {
@@ -58,75 +66,20 @@ pub fn pack_frames_to_fep(
         if src.is_empty() {
             continue;
         }
-        let mut shard_idx = 0usize;
-        let mut writer: Option<FepWriter<_>> = None;
+        let mut roller = ShardRoller::new(claim.dir(), split.as_str(), hdr, max_bytes);
         for ep in 0..src.len() {
-            if writer.as_ref().is_some_and(|w| w.bytes_written() >= max_bytes && w.episode_count() > 0) {
-                writer.take().expect("checked").finish()?;
-                shard_idx += 1;
-            }
-            if writer.is_none() {
-                let rel = format!("shards/{split}-{shard_idx:04}.fep");
-                splits.paths_mut(split).push(rel.clone());
-                let hdr = FepHeader {
-                    version: 1,
-                    has_rewards: ds.manifest.has_rewards,
-                    has_dones: ds.manifest.has_dones,
-                    continuous_actions: ds.manifest.action_space.is_continuous(),
-                    codec,
-                    action_dim: ds.manifest.action_space.size() as u32,
-                    width: ds.manifest.resolution[0],
-                    height: ds.manifest.resolution[1],
-                    fps: ds.manifest.fps,
-                    episode_count: 0,
-                    index_offset: 64,
-                    payload_hash: 0,
-                };
-                writer = Some(FepWriter::create(&claim.dir().join(&rel), hdr)?);
-            }
-            let n = src.episode_len(ep);
-            let res = src.episode_resolution(ep);
-            let mut frames = Vec::with_capacity(n);
-            for f in 0..n {
-                let img = src.get_frame(ep, f)?;
-                frames.push(encode_frame(&img, codec, jpeg_quality)?);
-            }
-            let tr = src.get_transitions(ep)?;
-            let meta = src.get_meta_json(ep)?;
-            let ep_write = EpisodeWrite {
-                id: src.episode_id(ep),
-                width: res[0],
-                height: res[1],
-                frames: &frames,
-                actions_discrete: &tr.actions_discrete,
-                actions_continuous: &tr.actions_continuous,
-                rewards: tr.rewards.as_deref(),
-                dones: tr.dones.as_deref(),
-                meta_json: meta.as_deref(),
-            };
-            writer.as_mut().expect("opened").write_episode(&ep_write)?;
+            roller.write_dataset_episode(src, ep, jpeg_quality)?;
         }
-        if let Some(w) = writer {
-            w.finish()?;
-        }
+        splits.paths_mut(split).extend(roller.finish()?);
     }
     for (split, sidecar) in &split_sidecars {
         save_world_boxes(claim.dir(), split.as_str(), sidecar)?;
     }
 
-    let manifest = WorldManifest {
-        format_version: ds.manifest.format_version,
-        storage: WorldStorage::Packed,
-        codec,
-        fps: ds.manifest.fps,
-        resolution: ds.manifest.resolution,
-        environment: ds.manifest.environment.clone(),
-        seed: ds.manifest.seed,
-        action_space: ds.manifest.action_space.clone(),
-        has_rewards: ds.manifest.has_rewards,
-        has_dones: ds.manifest.has_dones,
-        splits,
-    };
+    let mut manifest = ds.manifest.clone();
+    manifest.storage = WorldStorage::Packed;
+    manifest.codec = codec;
+    manifest.splits = splits;
     manifest.write_to(&claim.dir().join(WORLD_MANIFEST_FILE))?;
     claim.finish()?;
     Ok(manifest)
@@ -152,6 +105,27 @@ fn padded(len: u64) -> u64 {
     len.div_ceil(BLOCK) * BLOCK
 }
 
+fn push_file(
+    entries: &mut Vec<(String, std::path::PathBuf, u64, bool)>,
+    rel: String,
+    path: &Path,
+) -> Result<()> {
+    crate::guard::check(path).map_err(|e| DataError::io(path, e))?;
+    let len = std::fs::metadata(path).map_err(|e| DataError::io(path, e))?.len();
+    entries.push((rel, path.to_path_buf(), len, false));
+    Ok(())
+}
+
+fn copy_exact_len<W: Write + ?Sized>(file: &Path, len: u64, out: &mut W) -> Result<()> {
+    let f = std::fs::File::open(file).map_err(|e| DataError::io(file, e))?;
+    let copied = std::io::copy(&mut f.take(len), out).map_err(|e| DataError::io(file, e))?;
+    if copied != len {
+        let msg = format!("file shrank from {len} to {copied} bytes while packing");
+        return Err(DataError::io(file, std::io::Error::new(std::io::ErrorKind::UnexpectedEof, msg)));
+    }
+    Ok(())
+}
+
 fn visit_world(ds: &LoadedWorldDataset, mut f: impl FnMut(&str, TarContent<'_>) -> Result<()>) -> Result<()> {
     if ds.train.is_empty() && ds.val.is_empty() && ds.test.is_empty() {
         return Err(DataError::Config(format!(
@@ -160,49 +134,34 @@ fn visit_world(ds: &LoadedWorldDataset, mut f: impl FnMut(&str, TarContent<'_>) 
         )));
     }
     let mut canonical_splits = WorldSplits::default();
-    let mut entries: Vec<(String, std::path::PathBuf, u64, bool)> = Vec::new();
-    match ds.manifest.storage {
-        WorldStorage::Packed => {
-            for split in Split::ALL {
-                let s = ds.split(split);
+    let mut entries = Vec::new();
+    for split in Split::ALL {
+        let s = ds.split(split);
+        if s.is_empty() {
+            continue;
+        }
+        match ds.manifest.storage {
+            WorldStorage::Packed => {
                 for (i, shard_path) in s.shard_paths().iter().enumerate() {
-                    crate::guard::check(shard_path).map_err(|e| DataError::io(shard_path, e))?;
                     let rel = format!("shards/{split}-{i:04}.fep");
-                    let len = std::fs::metadata(shard_path).map_err(|e| DataError::io(shard_path, e))?.len();
                     canonical_splits.paths_mut(split).push(rel.clone());
-                    entries.push((rel, shard_path.clone(), len, false));
+                    push_file(&mut entries, rel, shard_path)?;
                 }
             }
-        }
-        WorldStorage::Frames => {
-            for split in Split::ALL {
-                let s = ds.split(split);
-                if s.is_empty() {
-                    continue;
-                }
+            WorldStorage::Frames => {
                 canonical_splits.paths_mut(split).push(format!("episodes/{split}"));
                 for ep in s.frame_episodes() {
                     let base = format!("episodes/{split}/{}", ep.id);
                     for frame_path in &ep.frame_paths {
-                        crate::guard::check(frame_path).map_err(|e| DataError::io(frame_path, e))?;
                         let fname = frame_path
                             .file_name()
                             .and_then(|n| n.to_str())
                             .ok_or_else(|| DataError::Format("non-UTF-8 frame filename".into()))?;
-                        let len =
-                            std::fs::metadata(frame_path).map_err(|e| DataError::io(frame_path, e))?.len();
-                        entries.push((format!("{base}/frames/{fname}"), frame_path.clone(), len, false));
+                        push_file(&mut entries, format!("{base}/frames/{fname}"), frame_path)?;
                     }
-                    crate::guard::check(&ep.steps_path).map_err(|e| DataError::io(&ep.steps_path, e))?;
-                    let slen = std::fs::metadata(&ep.steps_path)
-                        .map_err(|e| DataError::io(&ep.steps_path, e))?
-                        .len();
-                    entries.push((format!("{base}/steps.jsonl"), ep.steps_path.clone(), slen, false));
+                    push_file(&mut entries, format!("{base}/steps.jsonl"), &ep.steps_path)?;
                     if let Some(meta_path) = &ep.meta_path {
-                        crate::guard::check(meta_path).map_err(|e| DataError::io(meta_path, e))?;
-                        let mlen =
-                            std::fs::metadata(meta_path).map_err(|e| DataError::io(meta_path, e))?.len();
-                        entries.push((format!("{base}/meta.json"), meta_path.clone(), mlen, false));
+                        push_file(&mut entries, format!("{base}/meta.json"), meta_path)?;
                     }
                 }
             }
@@ -232,8 +191,7 @@ fn visit_world(ds: &LoadedWorldDataset, mut f: impl FnMut(&str, TarContent<'_>) 
     Ok(())
 }
 
-/// Streams a deterministic ustar tar archive of `ds` into `out` and returns exact bytes written
-/// (equal to [`packed_world_len`]).
+/// Streams a deterministic ustar tar archive of `ds` into `out` and returns exact bytes written.
 pub fn pack_world<W: Write + ?Sized>(ds: &LoadedWorldDataset, out: &mut W) -> Result<u64> {
     let mut written = 0u64;
     visit_world(ds, |name, content| {
@@ -250,18 +208,10 @@ pub fn pack_world<W: Write + ?Sized>(ds: &LoadedWorldDataset, out: &mut W) -> Re
         match content {
             TarContent::File(file, len) => {
                 crate::guard::check(file).map_err(|e| DataError::io(file, e))?;
-                let f = std::fs::File::open(file).map_err(|e| DataError::io(file, e))?;
-                let copied = std::io::copy(&mut f.take(len), out).map_err(|e| DataError::io(file, e))?;
-                if copied != len {
-                    let e = std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        format!("file shrank from {len} to {copied} bytes while packing"),
-                    );
-                    return Err(DataError::io(file, e));
-                }
+                copy_exact_len(file, len, out)?;
             }
             TarContent::SidecarFile(file, len) => {
-                let (canon_file, meta) = resolve_contained_sidecar(&ds.root, file)?.ok_or_else(|| {
+                let (canon, meta) = resolve_contained_sidecar(&ds.root, file)?.ok_or_else(|| {
                     DataError::io(
                         file,
                         std::io::Error::new(
@@ -276,16 +226,7 @@ pub fn pack_world<W: Write + ?Sized>(ds: &LoadedWorldDataset, out: &mut W) -> Re
                         crate::paths::shown(file)
                     )));
                 }
-                let f = std::fs::File::open(&canon_file).map_err(|e| DataError::io(&canon_file, e))?;
-                let copied =
-                    std::io::copy(&mut f.take(len), out).map_err(|e| DataError::io(&canon_file, e))?;
-                if copied != len {
-                    let e = std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        format!("file shrank from {len} to {copied} bytes while packing"),
-                    );
-                    return Err(DataError::io(&canon_file, e));
-                }
+                copy_exact_len(&canon, len, out)?;
             }
             TarContent::Bytes(bytes) => out.write_all(bytes).map_err(|e| DataError::io(name, e))?,
         }

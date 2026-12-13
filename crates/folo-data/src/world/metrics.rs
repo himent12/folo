@@ -29,11 +29,15 @@ pub fn mse(a: &Image, b: &Image) -> Result<f64> {
     if a.data.is_empty() {
         return Ok(0.0);
     }
-    let mut sum_sq: u64 = 0;
-    for (&x, &y) in a.data.iter().zip(&b.data) {
-        let d = x as i64 - y as i64;
-        sum_sq += (d * d) as u64;
-    }
+    let sum_sq: u64 = a
+        .data
+        .iter()
+        .zip(&b.data)
+        .map(|(&x, &y)| {
+            let d = x as i64 - y as i64;
+            (d * d) as u64
+        })
+        .sum();
     Ok(sum_sq as f64 / (a.data.len() as f64 * 65025.0))
 }
 
@@ -43,26 +47,17 @@ pub fn l1(a: &Image, b: &Image) -> Result<f64> {
     if a.data.is_empty() {
         return Ok(0.0);
     }
-    let mut sum_abs: u64 = 0;
-    for (&x, &y) in a.data.iter().zip(&b.data) {
-        sum_abs += (x as i64 - y as i64).unsigned_abs();
-    }
+    let sum_abs: u64 = a.data.iter().zip(&b.data).map(|(&x, &y)| (x as i64 - y as i64).unsigned_abs()).sum();
     Ok(sum_abs as f64 / (a.data.len() as f64 * 255.0))
 }
 
 /// Peak Signal-to-Noise Ratio in dB using IEEE-exact `synthetic::math::ln`.
-/// Returns `f64::INFINITY` when `a` and `b` are identical.
 pub fn psnr(a: &Image, b: &Image) -> Result<f64> {
     let m = mse(a, b)?;
-    if m == 0.0 {
-        return Ok(f64::INFINITY);
-    }
-    Ok(-10.0 * math::ln(m) / std::f64::consts::LN_10)
+    Ok(if m == 0.0 { f64::INFINITY } else { -10.0 * math::ln(m) / std::f64::consts::LN_10 })
 }
 
 /// Windowed 7×7 Structural Similarity Index (`SSIM`) averaged across valid windows and all 3 RGB channels.
-/// Falls back to a single full-image window when `width < 7` or `height < 7`.
-/// Returns `1.0` for identical images.
 pub fn ssim(a: &Image, b: &Image) -> Result<f64> {
     check_same_dims(a, b)?;
     let (w, h) = (a.width as usize, a.height as usize);
@@ -71,73 +66,49 @@ pub fn ssim(a: &Image, b: &Image) -> Result<f64> {
     }
     const C1: f64 = 0.01 * 0.01;
     const C2: f64 = 0.03 * 0.03;
-    const WIN: usize = 7;
+    const INV255: f64 = 1.0 / 255.0;
 
-    let (win_w, win_h) = (WIN.min(w), WIN.min(h));
+    let (win_w, win_h) = (7usize.min(w), 7usize.min(h));
     let inv_n = 1.0 / (win_w * win_h) as f64;
     let sw = w + 1;
-
-    let mut sat_a = vec![0.0f64; sw * (h + 1)];
-    let mut sat_b = vec![0.0f64; sw * (h + 1)];
-    let mut sat_aa = vec![0.0f64; sw * (h + 1)];
-    let mut sat_bb = vec![0.0f64; sw * (h + 1)];
-    let mut sat_ab = vec![0.0f64; sw * (h + 1)];
-
+    let mut sat = vec![[0.0f64; 5]; sw * (h + 1)];
     let mut total_ssim = 0.0f64;
-    let inv255 = 1.0 / 255.0;
 
     for ch in 0..3 {
-        sat_a.fill(0.0);
-        sat_b.fill(0.0);
-        sat_aa.fill(0.0);
-        sat_bb.fill(0.0);
-        sat_ab.fill(0.0);
-
+        sat.fill([0.0; 5]);
         for y in 0..h {
-            let (mut ra, mut rb, mut raa, mut rbb, mut rab) = (0.0, 0.0, 0.0, 0.0, 0.0);
-            let prev = y * sw;
-            let cur = (y + 1) * sw;
+            let mut r = [0.0f64; 5];
+            let (prev, cur) = (y * sw, (y + 1) * sw);
             for x in 0..w {
                 let idx = (y * w + x) * 3 + ch;
-                let va = a.data[idx] as f64 * inv255;
-                let vb = b.data[idx] as f64 * inv255;
-                ra += va;
-                rb += vb;
-                raa += va * va;
-                rbb += vb * vb;
-                rab += va * vb;
+                let (va, vb) = (a.data[idx] as f64 * INV255, b.data[idx] as f64 * INV255);
+                let vals = [va, vb, va * va, vb * vb, va * vb];
                 let col = x + 1;
-                sat_a[cur + col] = sat_a[prev + col] + ra;
-                sat_b[cur + col] = sat_b[prev + col] + rb;
-                sat_aa[cur + col] = sat_aa[prev + col] + raa;
-                sat_bb[cur + col] = sat_bb[prev + col] + rbb;
-                sat_ab[cur + col] = sat_ab[prev + col] + rab;
+                for k in 0..5 {
+                    r[k] += vals[k];
+                    sat[cur + col][k] = sat[prev + col][k] + r[k];
+                }
             }
         }
-
-        let ny = h - win_h + 1;
-        let nx = w - win_w + 1;
+        let (ny, nx) = (h - win_h + 1, w - win_w + 1);
         let mut ch_sum = 0.0f64;
         for y in 0..ny {
-            let y0 = y * sw;
-            let y1 = (y + win_h) * sw;
+            let (y0, y1) = (y * sw, (y + win_h) * sw);
             for x in 0..nx {
-                let x0 = x;
-                let x1 = x + win_w;
-                let box_sum = |sat: &[f64]| sat[y1 + x1] - sat[y0 + x1] - sat[y1 + x0] + sat[y0 + x0];
-                let mu_a = box_sum(&sat_a) * inv_n;
-                let mu_b = box_sum(&sat_b) * inv_n;
-                let var_a = (box_sum(&sat_aa) * inv_n - mu_a * mu_a).max(0.0);
-                let var_b = (box_sum(&sat_bb) * inv_n - mu_b * mu_b).max(0.0);
-                let cov_ab = box_sum(&sat_ab) * inv_n - mu_a * mu_b;
-                let num = (2.0 * mu_a * mu_b + C1) * (2.0 * cov_ab + C2);
-                let den = (mu_a * mu_a + mu_b * mu_b + C1) * (var_a + var_b + C2);
-                ch_sum += num / den;
+                let (x0, x1) = (x, x + win_w);
+                let s = |k: usize| {
+                    (sat[y1 + x1][k] - sat[y0 + x1][k] - sat[y1 + x0][k] + sat[y0 + x0][k]) * inv_n
+                };
+                let (mu_a, mu_b) = (s(0), s(1));
+                let var_a = (s(2) - mu_a * mu_a).max(0.0);
+                let var_b = (s(3) - mu_b * mu_b).max(0.0);
+                let cov_ab = s(4) - mu_a * mu_b;
+                ch_sum += ((2.0 * mu_a * mu_b + C1) * (2.0 * cov_ab + C2))
+                    / ((mu_a * mu_a + mu_b * mu_b + C1) * (var_a + var_b + C2));
             }
         }
         total_ssim += ch_sum / (nx * ny) as f64;
     }
-
     Ok(total_ssim / 3.0)
 }
 
@@ -275,22 +246,18 @@ pub fn track_entities_by_color(frame: &Image, entities: &[EntityState], color_to
 
 /// Mean centroid error in pixels across all visible tracked entities (`None` if none visible).
 pub fn mean_tracking_error(tracks: &[EntityTrack]) -> Option<f32> {
-    let mut sum = 0.0f64;
-    let mut n = 0usize;
-    for t in tracks {
-        if let Some(err) = t.centroid_error_px {
-            sum += err as f64;
-            n += 1;
-        }
-    }
+    let (sum, n) = tracks
+        .iter()
+        .filter_map(|t| t.centroid_error_px)
+        .fold((0.0f64, 0usize), |(s, n), e| (s + e as f64, n + 1));
     (n > 0).then(|| (sum / n as f64) as f32)
 }
 
 /// Fraction of active tracked entities detected as visible (`1.0` if `tracks` is empty).
 pub fn visibility_recall(tracks: &[EntityTrack]) -> f32 {
     if tracks.is_empty() {
-        return 1.0;
+        1.0
+    } else {
+        tracks.iter().filter(|t| t.visible).count() as f32 / tracks.len() as f32
     }
-    let vis = tracks.iter().filter(|t| t.visible).count();
-    vis as f32 / tracks.len() as f32
 }

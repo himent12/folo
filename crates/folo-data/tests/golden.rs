@@ -26,9 +26,7 @@ impl Fnv {
         }
     }
     fn f32s(&mut self, v: &[f32]) {
-        for x in v {
-            self.bytes(&x.to_bits().to_le_bytes());
-        }
+        v.iter().for_each(|x| self.bytes(&x.to_bits().to_le_bytes()));
     }
     fn u64(&mut self, v: u64) {
         self.bytes(&v.to_le_bytes());
@@ -39,16 +37,10 @@ fn digest(b: &Batch) -> u64 {
     let mut h = Fnv::new();
     h.bytes(&b.images_u8);
     h.f32s(&b.images);
-    for &d in &b.shape {
-        h.u64(d as u64);
-    }
-    for t in &b.targets {
-        h.f32s(t);
-    }
+    b.shape.iter().for_each(|&d| h.u64(d as u64));
+    b.targets.iter().for_each(|t| h.f32s(t));
     for m in &b.meta {
-        for v in [m.index as u64, m.orig_size[0] as u64, m.orig_size[1] as u64] {
-            h.u64(v);
-        }
+        [m.index, m.orig_size[0] as usize, m.orig_size[1] as usize].into_iter().for_each(|v| h.u64(v as u64));
         h.f32s(&m.ratio);
         h.f32s(&m.pad);
     }

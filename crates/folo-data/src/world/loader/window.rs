@@ -97,61 +97,55 @@ impl Shared {
             }
         }
 
-        // Write pixels for each slot (reusing frame 0 buffer for RepeatFirst) and record exact per-slot source dims.
-        let mut repeat_zero_u8: Option<(Vec<u8>, [u32; 2])> = None;
-        let mut repeat_zero_f32: Option<(Vec<f32>, [u32; 2])> = None;
+        let mut repeat_u8: Option<(Vec<u8>, [u32; 2])> = None;
+        let mut repeat_f32: Option<(Vec<f32>, [u32; 2])> = None;
         let mut slot_src_sizes = vec![orig_size; t_len];
         for (k, &maybe_idx) in slot_indices.iter().enumerate() {
-            let dst_off = k * frame_elems;
+            let dst_rng = k * frame_elems..(k + 1) * frame_elems;
             match maybe_idx {
                 None => match self.cfg.start_padding {
-                    StartPadding::Zero => {
-                        // Already zero-filled!
-                    }
+                    StartPadding::Zero => {}
                     StartPadding::RepeatFirst => {
-                        if self.cfg.u8_frames {
-                            if repeat_zero_u8.is_none() {
-                                let mut b = vec![0u8; frame_elems];
-                                let src_size =
-                                    self.write_frame_u8(spec.ep, 0, cached.as_deref(), &plan, &mut b)?;
-                                repeat_zero_u8 = Some((b, src_size));
-                            }
-                            let (buf, src_size) = repeat_zero_u8.as_ref().expect("populated");
-                            frames_u8[dst_off..dst_off + frame_elems].copy_from_slice(buf);
-                            slot_src_sizes[k] = *src_size;
+                        slot_src_sizes[k] = if self.cfg.u8_frames {
+                            let (buf, sz) = match repeat_u8.as_ref() {
+                                Some(v) => v,
+                                None => {
+                                    let mut b = vec![0u8; frame_elems];
+                                    let s =
+                                        self.write_frame_u8(spec.ep, 0, cached.as_deref(), &plan, &mut b)?;
+                                    repeat_u8.insert((b, s))
+                                }
+                            };
+                            frames_u8[dst_rng].copy_from_slice(buf);
+                            *sz
                         } else {
-                            if repeat_zero_f32.is_none() {
-                                let mut b = vec![0.0f32; frame_elems];
-                                let src_size =
-                                    self.write_frame_f32(spec.ep, 0, cached.as_deref(), &plan, &mut b)?;
-                                repeat_zero_f32 = Some((b, src_size));
-                            }
-                            let (buf, src_size) = repeat_zero_f32.as_ref().expect("populated");
-                            frames_f32[dst_off..dst_off + frame_elems].copy_from_slice(buf);
-                            slot_src_sizes[k] = *src_size;
-                        }
+                            let (buf, sz) = match repeat_f32.as_ref() {
+                                Some(v) => v,
+                                None => {
+                                    let mut b = vec![0.0f32; frame_elems];
+                                    let s =
+                                        self.write_frame_f32(spec.ep, 0, cached.as_deref(), &plan, &mut b)?;
+                                    repeat_f32.insert((b, s))
+                                }
+                            };
+                            frames_f32[dst_rng].copy_from_slice(buf);
+                            *sz
+                        };
                     }
                     StartPadding::None => unreachable!("unpadded window has negative frame index"),
                 },
                 Some(idx) => {
-                    let src_size = if self.cfg.u8_frames {
-                        self.write_frame_u8(
-                            spec.ep,
-                            idx,
-                            cached.as_deref(),
-                            &plan,
-                            &mut frames_u8[dst_off..dst_off + frame_elems],
-                        )?
+                    slot_src_sizes[k] = if self.cfg.u8_frames {
+                        self.write_frame_u8(spec.ep, idx, cached.as_deref(), &plan, &mut frames_u8[dst_rng])?
                     } else {
                         self.write_frame_f32(
                             spec.ep,
                             idx,
                             cached.as_deref(),
                             &plan,
-                            &mut frames_f32[dst_off..dst_off + frame_elems],
+                            &mut frames_f32[dst_rng],
                         )?
                     };
-                    slot_src_sizes[k] = src_size;
                 }
             }
         }
@@ -181,16 +175,7 @@ impl Shared {
                 }
                 if let Some(ref d) = transitions.dones {
                     let end = (f_src + stride).min(d.len());
-                    // Propagate the strongest termination flag in the strided interval.
-                    let mut flag = 0u8;
-                    for &df in &d[f_src..end] {
-                        let v = df.as_u8();
-                        if v != 0 {
-                            flag = v;
-                            break;
-                        }
-                    }
-                    dones[k] = flag;
+                    dones[k] = d[f_src..end].iter().map(|df| df.as_u8()).find(|&v| v != 0).unwrap_or(0);
                 }
             }
         }
@@ -247,6 +232,33 @@ impl Shared {
         })
     }
 
+    fn with_resized_rgb(
+        &self,
+        ep: usize,
+        frame_idx: usize,
+        cached: Option<&CachedEpisode>,
+        f: impl FnOnce(&[u8]),
+    ) -> Result<[u32; 2]> {
+        let [w, h] = self.cfg.size;
+        let plane = w as usize * h as usize;
+        if let Some(c) = cached {
+            f(c.frame_slice(frame_idx));
+            return Ok(c.frame_orig_sizes[frame_idx]);
+        }
+        if self.ds.episode_resolution(ep) == self.cfg.size
+            && let Some(raw) = self.ds.get_raw_rgb24(ep, frame_idx)
+            && raw.len() == plane * 3
+        {
+            f(raw);
+            return Ok(self.cfg.size);
+        }
+        let img = self.ds.get_frame(ep, frame_idx)?;
+        let dims = [img.width, img.height];
+        let resized = resize_frame(&img, self.cfg.size, self.cfg.resize_mode);
+        f(&resized.data);
+        Ok(dims)
+    }
+
     fn write_frame_u8(
         &self,
         ep: usize,
@@ -255,43 +267,30 @@ impl Shared {
         plan: &WindowAugmentPlan,
         dst: &mut [u8],
     ) -> Result<[u32; 2]> {
-        let [w, h] = self.cfg.size;
-        let (wu, hu) = (w as usize, h as usize);
+        let (wu, hu) = (self.cfg.size[0] as usize, self.cfg.size[1] as usize);
         let plane = wu * hu;
         let (r, rest) = dst.split_at_mut(plane);
         let (g, b) = rest.split_at_mut(plane);
-        let rgb_slice_owned;
-        let (rgb, src_size): (&[u8], [u32; 2]) = if let Some(c) = cached {
-            (c.frame_slice(frame_idx), c.frame_orig_sizes[frame_idx])
-        } else if self.ds.episode_resolution(ep) == self.cfg.size
-            && let Some(raw) = self.ds.get_raw_rgb24(ep, frame_idx)
-            && raw.len() == plane * 3
-        {
-            (raw, self.cfg.size)
-        } else {
-            let img = self.ds.get_frame(ep, frame_idx)?;
-            let dims = [img.width, img.height];
-            rgb_slice_owned = resize_frame(&img, self.cfg.size, self.cfg.resize_mode);
-            (&rgb_slice_owned.data, dims)
-        };
         let stride = wu * 3;
-        for y in 0..hu {
-            let src_row = &rgb[y * stride..(y + 1) * stride];
-            let rng = y * wu..(y + 1) * wu;
-            if let Some(ref hsv) = plan.hsv {
-                let mut pr = PlanarRow::U8 { r: &mut r[rng.clone()], g: &mut g[rng.clone()], b: &mut b[rng] };
-                rgb_row_to_planar_fused(src_row, Some(hsv), plan.flip_lr, &mut pr);
-            } else {
-                rgb_to_planar_u8(
-                    src_row,
-                    &mut r[rng.clone()],
-                    &mut g[rng.clone()],
-                    &mut b[rng],
-                    plan.flip_lr,
-                );
+        self.with_resized_rgb(ep, frame_idx, cached, |rgb| {
+            for y in 0..hu {
+                let src_row = &rgb[y * stride..(y + 1) * stride];
+                let rng = y * wu..(y + 1) * wu;
+                if let Some(ref hsv) = plan.hsv {
+                    let mut pr =
+                        PlanarRow::U8 { r: &mut r[rng.clone()], g: &mut g[rng.clone()], b: &mut b[rng] };
+                    rgb_row_to_planar_fused(src_row, Some(hsv), plan.flip_lr, &mut pr);
+                } else {
+                    rgb_to_planar_u8(
+                        src_row,
+                        &mut r[rng.clone()],
+                        &mut g[rng.clone()],
+                        &mut b[rng],
+                        plan.flip_lr,
+                    );
+                }
             }
-        }
-        Ok(src_size)
+        })
     }
 
     fn write_frame_f32(
@@ -302,72 +301,58 @@ impl Shared {
         plan: &WindowAugmentPlan,
         dst: &mut [f32],
     ) -> Result<[u32; 2]> {
-        let [w, h] = self.cfg.size;
-        let (wu, hu) = (w as usize, h as usize);
+        let (wu, hu) = (self.cfg.size[0] as usize, self.cfg.size[1] as usize);
         let plane = wu * hu;
         let (r, rest) = dst.split_at_mut(plane);
         let (g, b) = rest.split_at_mut(plane);
-        let rgb_slice_owned;
-        let (rgb, src_size): (&[u8], [u32; 2]) = if let Some(c) = cached {
-            (c.frame_slice(frame_idx), c.frame_orig_sizes[frame_idx])
-        } else if self.ds.episode_resolution(ep) == self.cfg.size
-            && let Some(raw) = self.ds.get_raw_rgb24(ep, frame_idx)
-            && raw.len() == plane * 3
-        {
-            (raw, self.cfg.size)
-        } else {
-            let img = self.ds.get_frame(ep, frame_idx)?;
-            let dims = [img.width, img.height];
-            rgb_slice_owned = resize_frame(&img, self.cfg.size, self.cfg.resize_mode);
-            (&rgb_slice_owned.data, dims)
-        };
         let stride = wu * 3;
         let mut tmp_row = if self.cfg.normalize == FrameNormalize::NegOneToOne && plan.hsv.is_some() {
             vec![0u8; stride]
         } else {
             Vec::new()
         };
-        for y in 0..hu {
-            let src_row = &rgb[y * stride..(y + 1) * stride];
-            let rng = y * wu..(y + 1) * wu;
-            match self.cfg.normalize {
-                FrameNormalize::ZeroToOne => {
-                    if let Some(ref hsv) = plan.hsv {
-                        let mut pr = PlanarRow::F32Div255 {
-                            r: &mut r[rng.clone()],
-                            g: &mut g[rng.clone()],
-                            b: &mut b[rng],
-                        };
-                        rgb_row_to_planar_fused(src_row, Some(hsv), plan.flip_lr, &mut pr);
-                    } else {
-                        rgb_to_planar_f32_div255(
-                            src_row,
-                            &mut r[rng.clone()],
-                            &mut g[rng.clone()],
-                            &mut b[rng],
-                            plan.flip_lr,
-                        );
+        self.with_resized_rgb(ep, frame_idx, cached, |rgb| {
+            for y in 0..hu {
+                let src_row = &rgb[y * stride..(y + 1) * stride];
+                let rng = y * wu..(y + 1) * wu;
+                match self.cfg.normalize {
+                    FrameNormalize::ZeroToOne => {
+                        if let Some(ref hsv) = plan.hsv {
+                            let mut pr = PlanarRow::F32Div255 {
+                                r: &mut r[rng.clone()],
+                                g: &mut g[rng.clone()],
+                                b: &mut b[rng],
+                            };
+                            rgb_row_to_planar_fused(src_row, Some(hsv), plan.flip_lr, &mut pr);
+                        } else {
+                            rgb_to_planar_f32_div255(
+                                src_row,
+                                &mut r[rng.clone()],
+                                &mut g[rng.clone()],
+                                &mut b[rng],
+                                plan.flip_lr,
+                            );
+                        }
                     }
-                }
-                FrameNormalize::NegOneToOne => {
-                    let row = if let Some(ref hsv) = plan.hsv {
-                        tmp_row.copy_from_slice(src_row);
-                        apply_hsv_row(&mut tmp_row, hsv);
-                        &tmp_row[..]
-                    } else {
-                        src_row
-                    };
-                    let (rr, gg, bb) = (&mut r[rng.clone()], &mut g[rng.clone()], &mut b[rng]);
-                    for (x, px) in row.as_chunks::<3>().0.iter().enumerate() {
-                        let d = if plan.flip_lr { wu - 1 - x } else { x };
-                        rr[d] = NEG_ONE_TO_ONE_LUT[px[0] as usize];
-                        gg[d] = NEG_ONE_TO_ONE_LUT[px[1] as usize];
-                        bb[d] = NEG_ONE_TO_ONE_LUT[px[2] as usize];
+                    FrameNormalize::NegOneToOne => {
+                        let row = if let Some(ref hsv) = plan.hsv {
+                            tmp_row.copy_from_slice(src_row);
+                            apply_hsv_row(&mut tmp_row, hsv);
+                            &tmp_row[..]
+                        } else {
+                            src_row
+                        };
+                        let (rr, gg, bb) = (&mut r[rng.clone()], &mut g[rng.clone()], &mut b[rng]);
+                        for (x, px) in row.as_chunks::<3>().0.iter().enumerate() {
+                            let d = if plan.flip_lr { wu - 1 - x } else { x };
+                            rr[d] = NEG_ONE_TO_ONE_LUT[px[0] as usize];
+                            gg[d] = NEG_ONE_TO_ONE_LUT[px[1] as usize];
+                            bb[d] = NEG_ONE_TO_ONE_LUT[px[2] as usize];
+                        }
                     }
                 }
             }
-        }
-        Ok(src_size)
+        })
     }
 }
 

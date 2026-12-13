@@ -83,6 +83,14 @@ pub(super) fn spawn_seq(
     let (batch_tx, batch_rx) = bounded::<Result<SequenceBatch>>(prefetch);
     let mut threads = Vec::with_capacity(workers + 1);
 
+    let fallback_sync = |gate: Arc<Gate>, threads: Vec<JoinHandle<()>>, shared, specs| {
+        gate.shutdown();
+        for h in threads {
+            let _ = h.join();
+        }
+        SeqInner::Sync { shared, specs, epoch, next_batch: 0, num_batches }
+    };
+
     for w in 0..workers {
         let (shared_w, specs_w, gate_w, tx) =
             (shared.clone(), specs.clone(), gate.clone(), sample_tx.clone());
@@ -90,8 +98,7 @@ pub(super) fn spawn_seq(
             buffers::pooled(|| {
                 par::serial(|| {
                     while let Some(pos) = gate_w.claim(total, window) {
-                        let res = shared_w.build_window(specs_w[pos], epoch, pos);
-                        if tx.send((pos, res)).is_err() {
+                        if tx.send((pos, shared_w.build_window(specs_w[pos], epoch, pos))).is_err() {
                             break;
                         }
                     }
@@ -100,72 +107,56 @@ pub(super) fn spawn_seq(
         }) {
             Ok(handle) => threads.push(handle),
             Err(_) => {
-                gate.shutdown();
-                drop(sample_tx);
-                drop(sample_rx);
-                drop(batch_tx);
-                drop(batch_rx);
-                for h in threads {
-                    let _ = h.join();
-                }
-                return SeqInner::Sync { shared, specs, epoch, next_batch: 0, num_batches };
+                drop((sample_tx, sample_rx, batch_tx, batch_rx));
+                return fallback_sync(gate, threads, shared, specs);
             }
         }
     }
     drop(sample_tx);
 
-    let collator_res = {
-        let (shared_c, gate_c) = (shared.clone(), gate.clone());
-        std::thread::Builder::new().name("folo-world-collate".into()).spawn(move || {
-            let bs = shared_c.cfg.batch_size;
-            let mut pending: Vec<Option<Result<BuiltWindow>>> = (0..ring_cap).map(|_| None).collect();
-            let mut batch_items: Vec<BuiltWindow> = Vec::with_capacity(bs.min(total));
-            for b in 0..num_batches {
-                let (lo, hi) = (b * bs, ((b + 1) * bs).min(total));
-                let need = hi - lo;
-                let mut ready = (lo..hi).filter(|&p| pending[p & ring_mask].is_some()).count();
-                while ready < need {
-                    let Ok((p, item)) = sample_rx.recv() else { return };
-                    let slot = &mut pending[p & ring_mask];
-                    debug_assert!(slot.is_none(), "duplicate window position {p}");
-                    *slot = Some(item);
-                    if p >= lo && p < hi {
-                        ready += 1;
-                    }
-                }
-                batch_items.clear();
-                let mut first_err = None;
-                for p in lo..hi {
-                    match pending[p & ring_mask].take().expect("ready slot") {
-                        Ok(w) => batch_items.push(w),
-                        Err(e) => {
-                            first_err.get_or_insert(e);
-                        }
-                    }
-                }
-                let batch = match first_err {
-                    Some(e) => Err(e),
-                    None => Ok(collate_batch(&shared_c, &mut batch_items)),
-                };
-                gate_c.advance(hi);
-                if batch_tx.send(batch).is_err() {
-                    return;
+    let (shared_c, gate_c) = (shared.clone(), gate.clone());
+    let collator_res = std::thread::Builder::new().name("folo-world-collate".into()).spawn(move || {
+        let bs = shared_c.cfg.batch_size;
+        let mut pending: Vec<Option<Result<BuiltWindow>>> = (0..ring_cap).map(|_| None).collect();
+        let mut batch_items = Vec::with_capacity(bs.min(total));
+        for b in 0..num_batches {
+            let (lo, hi) = (b * bs, ((b + 1) * bs).min(total));
+            let need = hi - lo;
+            let mut ready = (lo..hi).filter(|&p| pending[p & ring_mask].is_some()).count();
+            while ready < need {
+                let Ok((p, item)) = sample_rx.recv() else { return };
+                let slot = &mut pending[p & ring_mask];
+                debug_assert!(slot.is_none(), "duplicate window position {p}");
+                *slot = Some(item);
+                if p >= lo && p < hi {
+                    ready += 1;
                 }
             }
-        })
-    };
+            batch_items.clear();
+            let mut first_err = None;
+            for p in lo..hi {
+                match pending[p & ring_mask].take().expect("ready slot") {
+                    Ok(w) => batch_items.push(w),
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+            let batch = first_err.map_or_else(|| Ok(collate_batch(&shared_c, &mut batch_items)), Err);
+            gate_c.advance(hi);
+            if batch_tx.send(batch).is_err() {
+                return;
+            }
+        }
+    });
     match collator_res {
         Ok(collator) => {
             threads.push(collator);
             SeqInner::Threads { rx: Some(batch_rx), gate, threads }
         }
         Err(_) => {
-            gate.shutdown();
             drop(batch_rx);
-            for h in threads {
-                let _ = h.join();
-            }
-            SeqInner::Sync { shared, specs, epoch, next_batch: 0, num_batches }
+            fallback_sync(gate, threads, shared, specs)
         }
     }
 }
