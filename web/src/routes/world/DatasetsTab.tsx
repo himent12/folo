@@ -5,7 +5,7 @@ import Database from '$icons/database';
 import Eye from '$icons/eye';
 import Plus from '$icons/plus';
 import Trash2 from '$icons/trash-2';
-import { bindable, computed, css, effect, For, signal, untrack } from 'fw';
+import { bindable, computed, createUniqueId, css, effect, For, signal, untrack } from 'fw';
 import { hub } from '$lib/api/index';
 import type { WorldDataset, WorldEnvInfo, WorldEpisodeDetail, WorldEpisodeSummary } from '$lib/api/types';
 import { ago, date, num } from '$lib/format';
@@ -37,6 +37,11 @@ export default function DatasetsTab(props: DatasetsTabProps) {
   const epOffset = signal(0), epTotal = signal(0), epId = signal(''), epDetail = signal<WorldEpisodeDetail | null>(null);
   const frameIdx = signal(0), frameUrl = signal<string | null>(null), epLoading = signal(false), epError = signal<{ stage: 'page' | 'detail'; cause: unknown } | null>(null);
   const pageRetry = signal(0), detailRetry = signal(0), frameRetry = signal(0), frameFailed = signal(false);
+  const scrubberId = createUniqueId();
+  function retryFrame() {
+    document.getElementById(scrubberId)?.focus({ preventScroll: true });
+    frameRetry.set((n) => n + 1);
+  }
   const synthOpen = bindable(props, 'createOpen', false), synthName = signal('arena-synth'), synthEnv = signal('arena');
   const synthEpisodes = signal('64'), synthSteps = signal('64'), synthRes = signal('64'), synthSeed = signal('0');
   const synthBusy = signal(false), synthErr = signal<string | null>(null);
@@ -249,7 +254,7 @@ export default function DatasetsTab(props: DatasetsTabProps) {
                 {frameFailed.get() ? (
                   <div class="ep-frame recovery" role="status">
                     <span>Frame unavailable</span>
-                    <Button size="sm" onclick={() => frameRetry.set((n) => n + 1)}>Retry frame</Button>
+                    <Button size="sm" onclick={retryFrame}>Retry frame</Button>
                   </div>
                 ) : frameUrl.get() ? (
                   <img class="ep-frame" src={frameUrl.get()!} alt={`Episode ${epDetail.get()!.id} frame ${frameIdx.get()}`}
@@ -265,7 +270,7 @@ export default function DatasetsTab(props: DatasetsTabProps) {
                 <div class="scrub-nav">
                   <Button size="sm" icon={ChevronLeft} aria-label="Previous frame" disabled={frameIdx.get() <= 0} onclick={() => frameIdx.set((i) => Math.max(0, i - 1))} />
                   <div class="scrub-slider">
-                    <Slider label="Frame" min={0} max={Math.max(0, epDetail.get()!.frames - 1)} step={1}
+                    <Slider id={scrubberId} label="Frame" min={0} max={Math.max(0, epDetail.get()!.frames - 1)} step={1}
                       format={(v) => `${Math.round(v)} / ${Math.max(0, epDetail.get()!.frames - 1)}`} value={frameIdx.get()} oninput={(v) => frameIdx.set(Math.round(v))} />
                   </div>
                   <Button size="sm" icon={ChevronRight} aria-label="Next frame" disabled={frameIdx.get() >= epDetail.get()!.frames - 1}

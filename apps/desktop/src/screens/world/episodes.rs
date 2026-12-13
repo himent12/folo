@@ -61,6 +61,16 @@ impl FoloApp {
             return None;
         }
         let offset = state.offset;
+        let previous_page = |ui: &mut ScreenUi<'_, '_, '_, '_>| {
+            ui.opt(
+                "world-ep-page-prev",
+                "Previous page",
+                Btn::Secondary,
+                Some("icons/chevron-left.svg"),
+                (offset == 0).then_some("First page"),
+                move |app, _, cx| app.world_episode_page(offset.saturating_sub(EPISODE_PAGE_SIZE), cx),
+            )
+        };
         let header = panel_header(t, "Episode inspector")
             .child(sm(t.text_secondary, ds.name.clone()).min_w_0().flex_1().ellipsis())
             .child(sm_tnum(
@@ -70,9 +80,14 @@ impl FoloApp {
         let panel = panel_col(t).child(header);
         let body = match &state.page {
             Load::Idle | Load::Loading => loading_rows(t, "world-ep-load", 3),
-            Load::Failed(e) => hwrap(8.).p(px(16.)).child(sm(t.danger_text, e.message.clone()).wrap()).child(
-                self.kit(w, cx).retry("world-ep-retry", move |app, _, cx| app.world_episode_page(offset, cx)),
-            ),
+            Load::Failed(e) => {
+                let mut ui = self.kit(w, cx);
+                let mut row = hwrap(8.).p(px(16.)).child(sm(t.danger_text, e.message.clone()).wrap());
+                if offset > 0 {
+                    row = row.child(previous_page(&mut ui));
+                }
+                row.child(ui.retry("world-ep-retry", move |app, _, cx| app.world_episode_page(offset, cx)))
+            }
             Load::Ready(page) if page.episodes.is_empty() => {
                 div().p(px(16.)).child(sm(t.text_secondary, "No episodes recorded."))
             }
@@ -99,16 +114,7 @@ impl FoloApp {
                 let mut controls = hwrap(12.).child(div().grow().min_w(px(192.)).child(picker));
                 if page.total > EPISODE_PAGE_SIZE {
                     let end = offset + page.episodes.len() as u64;
-                    let previous = ui.opt(
-                        "world-ep-page-prev",
-                        "Previous page",
-                        Btn::Secondary,
-                        Some("icons/chevron-left.svg"),
-                        (offset == 0).then_some("First page"),
-                        move |app, _, cx| {
-                            app.world_episode_page(offset.saturating_sub(EPISODE_PAGE_SIZE), cx)
-                        },
-                    );
+                    let previous = previous_page(&mut ui);
                     let next = ui.opt(
                         "world-ep-page-next",
                         "Next page",

@@ -7,6 +7,50 @@ use crate::api::{ApiError, Backend, SyntheticWorldDataset};
 use crate::store::Load;
 use crate::world::WorldTab;
 
+/// Manual comparison of the mounted inspector with a page and detail read directly over HTTP.
+#[test]
+#[ignore = "requires an isolated server with more than 40 recorded episodes"]
+fn real_server_world_episodes() {
+    use crate::api::http::HttpBackend;
+    use crate::app::Route;
+    use crate::app::test_helpers::AppHarness;
+    use crate::theme::Mode;
+
+    let url = std::env::var("FOLO_EPISODE_TEST_SERVER").expect("set FOLO_EPISODE_TEST_SERVER");
+    let api = Arc::new(HttpBackend::new(&url));
+    let id = api
+        .world_datasets()
+        .unwrap()
+        .datasets
+        .into_iter()
+        .find(|d| d.splits.train + d.splits.val > 40)
+        .expect("a second page")
+        .id;
+    let page = api.world_episodes(&id, None, 40, 40).unwrap();
+    let last = page.episodes.last().unwrap();
+    let expected = api.world_episode(&id, &last.id).unwrap();
+    let mut h = AppHarness::open_live(api, 1280., 900., Mode::Dark);
+    h.nav(Route::World);
+    h.act_settle(|t, cx| t.world_set_tab(WorldTab::Datasets, cx));
+    h.act_settle(|t, cx| t.world_select_dataset(id, cx));
+    h.activate_settle("world-ep-page-next");
+    h.act_settle(|t, cx| t.world_select_episode(page.episodes.len() - 1, cx));
+    h.focus("world-ep-frame");
+    h.press_settle("end");
+    h.check(|t| {
+        let s = &t.world.inspector;
+        s.offset == 40
+            && s.detail.ready() == Some(&expected)
+            && s.index + 1 == expected.frames
+            && s.frame.ready().is_some()
+    });
+    h.capture_live("episodes-last");
+    h.press_settle("home");
+    h.check(|t| t.world.inspector.index == 0 && t.world.inspector.frame.ready().is_some());
+    h.activate_settle("world-ep-page-prev");
+    h.check(|t| t.world.inspector.offset == 0 && t.world.inspector.frame.ready().is_some());
+}
+
 #[test]
 fn world_episode_paging_selects_detail_and_includes_the_last_transition() {
     let (api, mut h) = open_world_spy(true, WorldTab::Datasets);
@@ -65,6 +109,15 @@ fn world_episode_paging_selects_detail_and_includes_the_last_transition() {
         },
         (40, 6, 0, true),
     );
+    // A persistent failure on the second page must not trap a one-dataset workspace.
+    let fail_page = |t: &mut crate::app::FoloApp| {
+        t.world.inspector.page = Load::Failed(ApiError::new("internal", "Page unavailable"));
+    };
+    h.mutate_settle(fail_page);
+    h.assert_mounted(&["world-ep-page-prev", "world-ep-retry"]);
+    h.activate_settle("world-ep-retry");
+    h.check(|t| t.world.inspector.offset == 40 && t.world.inspector.page.ready().is_some());
+    h.mutate_settle(fail_page);
     h.activate_settle("world-ep-page-prev");
     h.check(|t| {
         let s = &t.world.inspector;

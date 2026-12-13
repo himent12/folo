@@ -228,6 +228,10 @@ In **World Models → Datasets**, select a dataset, then choose a recording in t
 Use the page buttons for datasets with more than 40 recordings. Frame zero shows the starting state.
 Every later frame shows the action, reward and termination flag for the transition into that frame.
 Use **Retry** to fetch a failed image without changing position. Try `--scenario world+episodes` for a later page or `--scenario world+episodes+frame-error` for recovery.
+If a later page fails, **Previous page** stays available alongside **Retry**.
+For a live check, set `FOLO_EPISODE_TEST_SERVER` to a disposable server with more than 40 recordings
+in one dataset and run `cargo test real_server_world_episodes -- --ignored`. To capture the last frame,
+point `FOLO_DESKTOP_QA_DIR` at an existing output directory.
 
 In **World Models → Playground**, the live frame sits beside a directional pad for the built-in Arena actions.
 Click a direction or **No-op** to advance one step. Custom action sets keep their own controls. **Compare branches**

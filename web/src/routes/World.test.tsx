@@ -233,8 +233,10 @@ describe('World Models route (#/world)', () => {
     step();
     await until(() => textOf(inspector).includes('Retry frame'), 'frame error');
     expect(fields().slice(1)).toEqual(['-2.000', 'Yes']);
+    btn(inspector, 'Retry frame').focus();
     click(btn(inspector, 'Retry frame'));
     await until(() => q<HTMLImageElement>('img', inspector)?.alt.endsWith('frame 2'), 'recovered');
+    expect(document.activeElement).toBe(q('input[type="range"]', inspector));
     expect(load.mock.calls.slice(-2).map(([url]) => url)).toEqual(['c', 'c']);
     expect(q<HTMLButtonElement>('button[aria-label="Next frame"]', inspector)?.disabled).toBe(true);
   });
