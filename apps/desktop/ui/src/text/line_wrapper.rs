@@ -51,20 +51,10 @@ impl LineWrapper {
         wrap_width: Pixels,
         carry_indent: bool,
     ) -> impl Iterator<Item = Boundary> + 'a {
-        let mut width = px(0.);
-        let mut first_non_ws = None;
-        let mut line_has_non_ws = false;
-        let mut indent = None;
-        let mut last_cand_ix = 0;
-        let mut last_cand_w = px(0.);
-        let mut last_wrap_ix = 0;
-        let mut prev_c = '\0';
-        let mut index = 0;
-        let mut frag_ix = 0;
-        let mut current_borrowed: &'a str = "";
-        let mut merged = String::new();
-        let mut using_merged = false;
-        let mut text_offset = 0;
+        let (mut width, mut last_cand_w) = (px(0.), px(0.));
+        let (mut first_non_ws, mut indent, mut line_has_non_ws, mut prev_c) = (None, None, false, '\0');
+        let (mut last_cand_ix, mut last_wrap_ix, mut index, mut frag_ix, mut text_offset) = (0, 0, 0, 0, 0);
+        let (mut current_borrowed, mut merged, mut using_merged) = ("", String::new(), false);
 
         iter::from_fn(move || {
             loop {
@@ -79,7 +69,10 @@ impl LineWrapper {
                         match frag {
                             LineFragment::Element { width, len_utf8 } => break Some((*width, *len_utf8)),
                             LineFragment::Text { text } => {
-                                if matches!(fragments.get(frag_ix), Some(LineFragment::Text { .. })) {
+                                text_offset = 0;
+                                using_merged =
+                                    matches!(fragments.get(frag_ix), Some(LineFragment::Text { .. }));
+                                if using_merged {
                                     merged.clear();
                                     merged.push_str(text);
                                     while let Some(LineFragment::Text { text: next }) = fragments.get(frag_ix)
@@ -87,18 +80,15 @@ impl LineWrapper {
                                         merged.push_str(next);
                                         frag_ix += 1;
                                     }
-                                    using_merged = true;
-                                    text_offset = 0;
-                                    if !merged.is_empty() {
-                                        break None;
-                                    }
                                 } else {
-                                    using_merged = false;
                                     current_borrowed = text;
-                                    text_offset = 0;
-                                    if !current_borrowed.is_empty() {
-                                        break None;
-                                    }
+                                }
+                                if !(if using_merged {
+                                    merged.is_empty()
+                                } else {
+                                    current_borrowed.is_empty()
+                                }) {
+                                    break None;
                                 }
                             }
                         }
@@ -243,11 +233,10 @@ impl LineWrapper {
                         break;
                     }
                 }
-                let cut_at = para_start + last_line_in_para + cut_in_tail;
-                let mut result = String::with_capacity(cut_at + truncation_suffix.len());
-                result.push_str(&text[..cut_at]);
-                result.push_str(truncation_suffix);
-                return (SharedString::from(result), true);
+                return (
+                    with_suffix(&text, para_start + last_line_in_para + cut_in_tail, truncation_suffix),
+                    true,
+                );
             }
             lines_used += boundaries.len() + 1;
             para_start += para.len() + 1;
@@ -271,10 +260,7 @@ impl LineWrapper {
             }
             width += self.width_for_grapheme(grapheme);
             if width.floor() > truncate_width {
-                let mut result = String::with_capacity(truncate_ix + truncation_suffix.len());
-                result.push_str(&line[..truncate_ix]);
-                result.push_str(truncation_suffix);
-                return (SharedString::from(result), true);
+                return (with_suffix(&line, truncate_ix, truncation_suffix), true);
             }
         }
         (line, false)
@@ -335,6 +321,13 @@ impl LineWrapper {
             .layout_line(s, self.font_size, &[FontRun { len: s.len(), font_id: self.font_id }])
             .width
     }
+}
+
+fn with_suffix(text: &str, cut: usize, suffix: &str) -> SharedString {
+    let mut out = String::with_capacity(cut + suffix.len());
+    out.push_str(&text[..cut]);
+    out.push_str(suffix);
+    SharedString::from(out)
 }
 
 /// Fresh runs for the truncated `result` (`runs` cut where the suffix starts, the run there extended by

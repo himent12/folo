@@ -13,17 +13,17 @@ use crate::{
 };
 use anyhow::{Context as _, Result, anyhow};
 use parking_lot::{Mutex, RwLock};
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 macro_rules! metric_forwarders {
-    ($(#[doc = $doc:literal] $name:ident),* $(,)?) => {
+    ($(#[doc = $doc:literal] $name:ident -> $ret:ty),* $(,)?) => {
         $(
             #[doc = $doc]
-            pub fn $name(&self, font_id: FontId, font_size: Pixels) -> Pixels {
+            pub fn $name(&self, font_id: FontId, font_size: Pixels) -> $ret {
                 self.read_metrics(font_id, |m| m.$name(font_size))
             }
         )*
@@ -64,18 +64,10 @@ impl TextSystem {
             font_ids_by_font: RwLock::default(),
             wrapper_pool: Mutex::default(),
             // GPUI's stack, in GPUI's order.
-            fallback_font_stack: smallvec![
-                font(".ZedMono"),
-                font(".ZedSans"),
-                font("Helvetica"),
-                font("Segoe UI"),
-                font("Ubuntu"),
-                font("Adwaita Sans"),
-                font("Cantarell"),
-                font("Noto Sans"),
-                font("DejaVu Sans"),
-                font("Arial"),
-            ],
+            fallback_font_stack: ".ZedMono,.ZedSans,Helvetica,Segoe UI,Ubuntu,Adwaita Sans,Cantarell,Noto Sans,DejaVu Sans,Arial"
+                .split(',')
+                .map(font)
+                .collect(),
             glyph_blend: OnceLock::new(),
             font_generation: AtomicU64::new(0),
         }
@@ -182,10 +174,6 @@ impl TextSystem {
         read(metrics)
     }
 
-    /// The font's bounding box (every glyph superimposed) at `font_size`.
-    pub fn bounding_box(&self, font_id: FontId, font_size: Pixels) -> Bounds<Pixels> {
-        self.read_metrics(font_id, |m| m.bounding_box(font_size))
-    }
     /// Font units per em.
     pub fn units_per_em(&self, font_id: FontId) -> u32 {
         self.read_metrics(font_id, |m| m.units_per_em)
@@ -210,14 +198,16 @@ impl TextSystem {
     }
 
     metric_forwarders! {
+        /// The font's bounding box (every glyph superimposed) at `font_size`.
+        bounding_box -> Bounds<Pixels>,
         /// The height of a capital letter at `font_size`.
-        cap_height,
+        cap_height -> Pixels,
         /// The height of a lowercase x at `font_size`.
-        x_height,
+        x_height -> Pixels,
         /// The distance from the baseline to the top of the glyphs at `font_size`.
-        ascent,
+        ascent -> Pixels,
         /// The font's descent at `font_size` (negative: below the baseline, as GPUI).
-        descent,
+        descent -> Pixels,
     }
 
     char_metric_forwarders! {

@@ -185,7 +185,7 @@ impl Job {
             }
             (Self::Image(key, .., origin), Made::Image(copy), Primitive::Image(m)) => {
                 caches.images.insert(key, copy.clone(), copy.bytes());
-                Prep::Image(Box::new(ImageDraw::new(copy, origin, m.opacity, m)))
+                Prep::Image(Box::new(ImageDraw::new(copy, origin, m)))
             }
             (Self::Path(key, ..), Made::Path(mask), Primitive::Path(p)) => {
                 caches.paths.insert(key, mask.clone(), mask.bytes());
@@ -268,23 +268,19 @@ pub(crate) fn prepare(
         Primitive::Shadow(s) => {
             let (origin, shape) = shadow_shape(s, frame);
             let key = shape.key();
-            match caches.shadows.get(&key) {
-                Some(mask) => Prepared::Item(shadow_prep(s, mask, origin)),
-                None => Prepared::Pending(Job::Shadow(key, shape, origin)),
-            }
+            caches.shadows.get(&key).map_or_else(
+                || Prepared::Pending(Job::Shadow(key, shape, origin)),
+                |mask| Prepared::Item(shadow_prep(s, mask, origin)),
+            )
         }
         Primitive::MonoSprite(s) => Prepared::Glyph(glyphs.index(caches, s.color, blend)),
         Primitive::ColorSprite(_) | Primitive::Underline(_) => Prepared::Lazy,
         Primitive::Image(m) => {
             let (origin, key, dst) = image_key(m, frame);
-            match caches.images.get(&key) {
-                Some(copy) => {
-                    Prepared::Item(Prep::Image(Box::new(ImageDraw::new(copy, origin, m.opacity, m))))
-                }
-                None => {
-                    Prepared::Pending(Job::Image(key, m.image.clone(), m.frame, m.grayscale, dst, origin))
-                }
-            }
+            caches.images.get(&key).map_or_else(
+                || Prepared::Pending(Job::Image(key, m.image.clone(), m.frame, m.grayscale, dst, origin)),
+                |copy| Prepared::Item(Prep::Image(Box::new(ImageDraw::new(copy, origin, m)))),
+            )
         }
         Primitive::Path(p) => {
             let c = &p.clip;
@@ -294,56 +290,47 @@ pub(crate) fn prepare(
                 finish(mix_f4(p.path.geometry_hash(), clip[0], clip[1], clip[2], clip[3])),
                 bounds_rect(&p.bounds).intersect(&frame),
             );
-            match caches.paths.get(&key) {
-                Some(mask) => Prepared::Item(path_prep(p, mask, caches)),
-                None => Prepared::Pending(Job::Path(key, p.path.clone(), clip)),
-            }
+            caches.paths.get(&key).map_or_else(
+                || Prepared::Pending(Job::Path(key, p.path.clone(), clip)),
+                |mask| Prepared::Item(path_prep(p, mask, caches)),
+            )
         }
     }
 }
 
 pub(crate) fn draw(t: &mut Target, prim: &Primitive, used: Use, r: IRect) {
-    match used {
-        Use::Prep(Prep::Quad(q)) => return q.draw(t, r),
-        Use::Prep(Prep::Shadow { mask, origin, tint, alpha }) => {
-            return draw_shadow(t, mask, *origin, tint, *alpha, r);
+    match (used, prim) {
+        (Use::Prep(Prep::Quad(q)), _) => q.draw(t, r),
+        (Use::Prep(Prep::Shadow { mask, origin, tint, alpha }), _) => {
+            draw_shadow(t, mask, *origin, tint, *alpha, r);
         }
-        Use::Prep(Prep::Image(d)) => return d.draw(t, r),
-        Use::Prep(Prep::Path { mask, paint }) => {
+        (Use::Prep(Prep::Image(d)), _) => d.draw(t, r),
+        (Use::Prep(Prep::Path { mask, paint }), _) => {
             let r = r.intersect(&mask.rect);
             if !r.is_empty() {
                 draw_path(t, mask, paint, r);
             }
-            return;
         }
-        Use::Quad(cell) => {
-            if let Primitive::Quad(q) = prim {
-                cell.get_or_init(|| QuadPrep::new(QuadShader::new(q), None)).draw(t, r);
-            }
-            return;
+        (Use::Quad(cell), Primitive::Quad(q)) => {
+            cell.get_or_init(|| QuadPrep::new(QuadShader::new(q), None)).draw(t, r);
         }
-        Use::Glyph(..) | Use::Lazy => {}
-    }
-    match prim {
-        Primitive::Quad(q) if is_plain_quad(q) && q.background.tag == BackgroundTag::Solid => {
+        (Use::Lazy, Primitive::Quad(q)) if is_plain_quad(q) && q.background.tag == BackgroundTag::Solid => {
             fill_rect(t, &Src::new(rgba(q.background.solid)), r);
         }
-        Primitive::Quad(q) => QuadPrep::new(QuadShader::new(q), None).draw(t, r),
-        Primitive::MonoSprite(s) => {
-            if let Use::Glyph((lut, tint)) = used {
-                match s.kind {
-                    SpriteKind::Glyph => draw_glyph(t, &s.mask, origin_of(&s.bounds), lut, tint, r),
-                    SpriteKind::Svg => {
-                        let b = &s.bounds;
-                        let ax = Axis::new(b.origin.x.0, b.size.width.0, s.mask.size.width.0);
-                        let ay = Axis::new(b.origin.y.0, b.size.height.0, s.mask.size.height.0);
-                        draw_svg(t, &s.mask, &ax, &ay, lut, tint, r);
-                    }
-                }
+        (Use::Lazy, Primitive::Quad(q)) => QuadPrep::new(QuadShader::new(q), None).draw(t, r),
+        (Use::Glyph((lut, tint)), Primitive::MonoSprite(s)) => match s.kind {
+            SpriteKind::Glyph => draw_glyph(t, &s.mask, origin_of(&s.bounds), lut, tint, r),
+            SpriteKind::Svg => {
+                let b = &s.bounds;
+                let ax = Axis::new(b.origin.x.0, b.size.width.0, s.mask.size.width.0);
+                let ay = Axis::new(b.origin.y.0, b.size.height.0, s.mask.size.height.0);
+                draw_svg(t, &s.mask, &ax, &ay, lut, tint, r);
             }
+        },
+        (Use::Lazy, Primitive::ColorSprite(s)) => {
+            draw_color(t, &s.mask, origin_of(&s.bounds), alpha16(s.opacity), r)
         }
-        Primitive::ColorSprite(s) => draw_color(t, &s.mask, origin_of(&s.bounds), alpha16(s.opacity), r),
-        Primitive::Underline(u) => draw_underline(t, u, rgba(u.color), r),
-        Primitive::Shadow(_) | Primitive::Image(_) | Primitive::Path(_) => {}
+        (Use::Lazy, Primitive::Underline(u)) => draw_underline(t, u, rgba(u.color), r),
+        _ => {}
     }
 }

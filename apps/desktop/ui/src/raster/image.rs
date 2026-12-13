@@ -178,17 +178,12 @@ pub(crate) struct ImageDraw {
 }
 
 impl ImageDraw {
-    pub fn new(
-        copy: std::sync::Arc<ImageCopy>,
-        origin: (i32, i32),
-        opacity: f32,
-        img: &crate::Image,
-    ) -> Self {
+    pub fn new(copy: std::sync::Arc<ImageCopy>, origin: (i32, i32), img: &crate::Image) -> Self {
         let r = &img.corner_radii;
         Self {
             copy,
             origin,
-            opacity: alpha16(opacity),
+            opacity: alpha16(img.opacity),
             bounds_origin: [img.bounds.origin.x.0, img.bounds.origin.y.0],
             bounds_size: [img.bounds.size.width.0, img.bounds.size.height.0],
             radii: [r.top_left.0, r.top_right.0, r.bottom_right.0, r.bottom_left.0],
@@ -210,6 +205,8 @@ impl ImageDraw {
         let rounded = self.radii.iter().any(|&v| v > 0.);
         let (x0, n) = ((r.x0 - self.origin.0) as usize, (r.x1 - r.x0) as usize);
         let copy = self.opacity >= ONE && self.copy.opaque;
+        let blend_px =
+            |dst: u32, s: u32, m: u32| over_pm8(dst, s >> 24, (s >> 16) & 0xff, (s >> 8) & 0xff, s & 0xff, m);
         for y in r.y0..r.y1 {
             let start = (y - self.origin.1) as usize * self.copy.w + x0;
             let src = &self.copy.px[start..start + n];
@@ -220,16 +217,14 @@ impl ImageDraw {
                 copy_rgb_span(&mut row[ia..ib], &src[ia..ib]);
             } else {
                 for (p, &s) in row[ia..ib].iter_mut().zip(&src[ia..ib]) {
-                    let al = s >> 24;
-                    if al != 0 {
-                        *p = over_pm8(*p, al, (s >> 16) & 0xff, (s >> 8) & 0xff, s & 0xff, self.opacity);
+                    if (s >> 24) != 0 {
+                        *p = blend_px(*p, s, self.opacity);
                     }
                 }
             }
             for i in (0..ia).chain(ib..n) {
                 let s = src[i];
-                let al = s >> 24;
-                if al == 0 {
+                if (s >> 24) == 0 {
                     continue;
                 }
                 let d = quad_sdf(
@@ -240,7 +235,7 @@ impl ImageDraw {
                 );
                 let m = ((self.opacity as f32) * sat(0.5 - d) + 0.5) as u32;
                 if m != 0 {
-                    row[i] = over_pm8(row[i], al, (s >> 16) & 0xff, (s >> 8) & 0xff, s & 0xff, m);
+                    row[i] = blend_px(row[i], s, m);
                 }
             }
         }
@@ -271,15 +266,12 @@ mod tests {
         );
 
         for a in 0..=255u32 {
-            let af = a as f32 / 255.;
             for c in 0..=255u32 {
-                let want = (sat((c as f32 / 255.) * af) * 255. + 0.5) as u32;
-                let got = if a == 255 {
-                    c
-                } else if a == 0 {
-                    0
-                } else {
-                    (c * a + 127) / 255
+                let want = (sat((c as f32 / 255.) * (a as f32 / 255.)) * 255. + 0.5) as u32;
+                let got = match a {
+                    0 => 0,
+                    255 => c,
+                    _ => (c * a + 127) / 255,
                 };
                 assert_eq!(got, want, "c={c} a={a}");
             }
@@ -288,16 +280,15 @@ mod tests {
 
     #[test]
     fn fast_image_copy_matches_general_sampler_across_modes() {
-        let mut buf = ::image::RgbaImage::new(13, 11);
-        for (x, y, p) in buf.enumerate_pixels_mut() {
+        let mut buf = ::image::RgbaImage::from_fn(13, 11, |x, y| {
             let a = if (x + y) % 5 == 0 { ((x * 37) % 256) as u8 } else { 255 };
-            *p = ::image::Rgba([
+            ::image::Rgba([
                 ((x * 23 + y * 7) % 256) as u8,
                 ((x * 11 + y * 29) % 256) as u8,
                 ((x * 41 + y * 13) % 256) as u8,
                 a,
-            ]);
-        }
+            ])
+        });
         let mixed = RenderImage::new([::image::Frame::new(buf.clone())]);
         buf.pixels_mut().for_each(|p| p.0[3] = 255);
         let opaque_img = RenderImage::new([::image::Frame::new(buf)]);

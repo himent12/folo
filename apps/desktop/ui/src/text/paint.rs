@@ -48,26 +48,22 @@ impl<T> Span<T> {
         next_x: Pixels,
         lh: Pixels,
         half_w: Pixels,
-        mut paint: impl FnMut(Point<Pixels>, Pixels, &T),
+        paint: impl FnMut(Point<Pixels>, Pixels, &T),
     ) {
-        if let Some((o, style)) = self.0.as_mut() {
-            if end_x == o.x {
-                o.x -= half_w;
-            }
-            paint(*o, end_x - o.x, style);
-            o.x = next_x;
-            o.y += lh;
+        Self::flush(self.0.as_ref(), end_x, half_w, false, paint);
+        if let Some((o, _)) = self.0.as_mut() {
+            (o.x, o.y) = (next_x, o.y + lh);
         }
     }
 
     fn flush(
-        span: Option<(Point<Pixels>, T)>,
+        span: Option<&(Point<Pixels>, T)>,
         end_x: Pixels,
         half_w: Pixels,
         pre_nudge_w: bool,
         mut paint: impl FnMut(Point<Pixels>, Pixels, &T),
     ) {
-        if let Some((mut o, style)) = span {
+        if let Some(&(mut o, ref style)) = span {
             let mut w = end_x - o.x;
             if o.x == end_x {
                 o.x -= half_w;
@@ -75,12 +71,12 @@ impl<T> Span<T> {
                     w = end_x - o.x;
                 }
             }
-            paint(o, w, &style);
+            paint(o, w, style);
         }
     }
 
     fn finish(&mut self, end_x: Pixels, half_w: Pixels, paint: impl FnMut(Point<Pixels>, Pixels, &T)) {
-        Self::flush(self.0.take(), end_x, half_w, false, paint);
+        Self::flush(self.0.take().as_ref(), end_x, half_w, false, paint);
     }
 }
 
@@ -98,7 +94,7 @@ impl<T: PartialEq> Span<T> {
         if let Some(style) = resolved {
             self.0.get_or_insert((start, style));
         }
-        Self::flush(done, start.x, half_w, pre_nudge_w, paint);
+        Self::flush(done.as_ref(), start.x, half_w, pre_nudge_w, paint);
     }
 }
 
@@ -196,21 +192,17 @@ pub fn paint_line(
     let (mut max_glyph_size, mut last_font_id) = (size(px(0.), px(0.)), None);
     let has_decor = decoration_runs.iter().any(|r| r.underline.is_some() || r.strikethrough.is_some());
     if !has_decor
-        && line_height.0.is_finite()
         && line_height.0 >= 0.0
-        && origin.y.0.is_finite()
-        && content_mask.origin.y.0.is_finite()
-        && content_mask.size.height.0.is_finite()
+        && [line_height.0, origin.y.0, content_mask.origin.y.0, content_mask.size.height.0]
+            .into_iter()
+            .all(f32::is_finite)
     {
         let first_font = layout.runs[0].font_id;
         if layout.runs.iter().all(|r| r.font_id == first_font) {
             max_glyph_size = text_system.bounding_box(first_font, layout.font_size).size;
             last_font_id = Some(first_font);
             if max_glyph_size.height.0.is_finite() {
-                let mut last_y = origin.y;
-                for _ in wrap_boundaries {
-                    last_y += line_height;
-                }
+                let last_y = wrap_boundaries.iter().fold(origin.y, |y, _| y + line_height);
                 let max_bottom = last_y + max_glyph_size.height;
                 if max_bottom.0.is_finite()
                     && !(origin.y < content_mask.bottom() && max_bottom > content_mask.top())

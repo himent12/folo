@@ -239,9 +239,12 @@ impl PathMask {
     }
 }
 
+fn covered_samples(b: u8) -> usize {
+    (0..4).filter(|k| (b >> (2 * k)) & COUNT_MAX != 0).count()
+}
+
 pub(crate) fn coverage_of(b: u8) -> u8 {
-    const QUARTERS: [u8; 5] = [0, 64, 128, 191, 255];
-    QUARTERS[(0..4).filter(|k| (b >> (2 * k)) & COUNT_MAX != 0).count()]
+    [0, 64, 128, 191, 255][covered_samples(b)]
 }
 
 pub(crate) fn sample_lut(a: f32) -> AlphaLut {
@@ -320,17 +323,11 @@ mod tests {
     fn pt(x: f32, y: f32) -> Point<ScaledPixels> {
         point(ScaledPixels(x), ScaledPixels(y))
     }
-
     fn tri(p: [(f32, f32); 3]) -> Vec<Point<ScaledPixels>> {
-        p.iter().map(|&(x, y)| pt(x, y)).collect()
+        p.into_iter().map(|(x, y)| pt(x, y)).collect()
     }
-
     fn rect_tris(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<Point<ScaledPixels>> {
         [pt(x0, y0), pt(x1, y0), pt(x1, y1), pt(x0, y0), pt(x1, y1), pt(x0, y1)].to_vec()
-    }
-
-    fn covered(b: u8) -> u32 {
-        (0..4).filter(|k| (b >> (2 * k)) & COUNT_MAX != 0).count() as u32
     }
 
     #[test]
@@ -379,7 +376,7 @@ mod tests {
         }
         let r4 = IRect::new(0, 0, 4, 4);
         for (x1, want) in [(2.1, 0), (2.2, 1), (2.5, 2), (2.7, 3), (2.9, 4)] {
-            assert_eq!(covered(triangle_coverage(&rect_tris(0., 0., x1, 4.), OPEN, r4)[6]), want);
+            assert_eq!(covered_samples(triangle_coverage(&rect_tris(0., 0., x1, 4.), OPEN, r4)[6]), want);
         }
         let one = tri([(0., 0.), (4., 0.), (0., 4.)]);
         let reversed = tri([(0., 0.), (0., 4.), (4., 0.)]);
@@ -388,14 +385,14 @@ mod tests {
         assert_eq!(triangle_coverage(&one.repeat(4), OPEN, r4)[0], 0xff);
         assert_eq!(triangle_coverage(&one.repeat(2), OPEN, r4)[0], 0b10_10_10_10);
 
-        assert_eq!(covered(triangle_coverage(&rect_tris(0., 0., 2.375, 4.), OPEN, r4)[6]), 1);
-        assert_eq!(covered(triangle_coverage(&rect_tris(2.375, 0., 9., 4.), OPEN, r4)[6]), 3);
+        assert_eq!(covered_samples(triangle_coverage(&rect_tris(0., 0., 2.375, 4.), OPEN, r4)[6]), 1);
+        assert_eq!(covered_samples(triangle_coverage(&rect_tris(2.375, 0., 9., 4.), OPEN, r4)[6]), 3);
 
         let big = rect_tris(0., 0., 8., 8.);
         let r8 = IRect::new(0, 0, 8, 8);
         let c = triangle_coverage(&big, [2.5, 0., 8., 8.], r8);
-        assert_eq!(c[8..13].iter().map(|&b| covered(b)).collect::<Vec<_>>(), [0, 0, 2, 4, 4]);
-        assert_eq!(covered(triangle_coverage(&big, [2.375, 0., 8., 8.], r8)[10]), 3);
+        assert_eq!(c[8..13].iter().map(|&b| covered_samples(b)).collect::<Vec<_>>(), [0, 0, 2, 4, 4]);
+        assert_eq!(covered_samples(triangle_coverage(&big, [2.375, 0., 8., 8.], r8)[10]), 3);
 
         let mut state = 0x1234_5678_9abc_def0u64;
         let mut next_f = || {

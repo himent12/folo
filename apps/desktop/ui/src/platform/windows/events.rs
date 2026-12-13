@@ -19,8 +19,7 @@ use ::windows::Win32::UI::Shell::{
 };
 use ::windows::Win32::UI::WindowsAndMessaging::*;
 use ::windows::core::PCWSTR;
-use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::{rc::Rc, sync::atomic::Ordering};
 
 const AUTO_HIDE_TASKBAR_THICKNESS_PX: i32 = 1;
 
@@ -367,13 +366,7 @@ impl WindowInner {
         }
         // SAFETY: default hit testing of our window.
         let hit = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-        #[rustfmt::skip]
-        let resize_hit = matches!(
-            hit.0 as u32,
-            HTNOWHERE | HTRIGHT | HTLEFT | HTTOPLEFT | HTTOP | HTTOPRIGHT
-                | HTBOTTOMRIGHT | HTBOTTOM | HTBOTTOMLEFT
-        );
-        if resize_hit {
+        if hit.0 as u32 == HTNOWHERE || is_resize_hit(hit.0 as u32) {
             return Some(hit.0);
         }
         // SAFETY: plain queries.
@@ -410,6 +403,20 @@ impl WindowInner {
             modifiers: super::keyboard::current_modifiers(),
         });
         self.dispatch_input(input).filter(|r| !r.propagate).map(|_| 0)
+    }
+
+    fn dispatch_mouse_up(
+        &self,
+        button: MouseButton,
+        position: Point<Pixels>,
+        click_count: usize,
+    ) -> Option<DispatchEventResult> {
+        self.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position,
+            modifiers: super::keyboard::current_modifiers(),
+            click_count,
+        }))
     }
 
     fn handle_nc_mouse_down(
@@ -460,14 +467,8 @@ impl WindowInner {
                 return Some(0);
             }
         }
-        let scale = self.state.borrow().scale_factor;
-        let input = PlatformInput::MouseUp(MouseUpEvent {
-            button,
-            position: screen_to_logical(hwnd, lparam, scale),
-            modifiers: super::keyboard::current_modifiers(),
-            click_count: 1,
-        });
-        if self.dispatch_input(input).is_some_and(|r| !r.propagate) {
+        let pos = screen_to_logical(hwnd, lparam, self.state.borrow().scale_factor);
+        if self.dispatch_mouse_up(button, pos, 1).is_some_and(|r| !r.propagate) {
             return Some(0);
         }
         let (pressed, code) = (self.state.borrow_mut().nc_button_pressed.take(), wparam.0 as u32);
@@ -557,12 +558,7 @@ impl WindowInner {
         if suppressed {
             return Some(0);
         }
-        handled_result(self.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
-            button,
-            position: lparam_logical(lparam, scale),
-            modifiers: super::keyboard::current_modifiers(),
-            click_count,
-        })))
+        handled_result(self.dispatch_mouse_up(button, lparam_logical(lparam, scale), click_count))
     }
 
     fn end_presses(&self, hwnd: HWND) {
@@ -623,12 +619,7 @@ impl WindowInner {
         );
         let position = logical_point(cx, cy, scale);
         for button in buttons {
-            self.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
-                button,
-                position,
-                modifiers: super::keyboard::current_modifiers(),
-                click_count,
-            }));
+            self.dispatch_mouse_up(button, position, click_count);
         }
     }
 
@@ -639,10 +630,8 @@ impl WindowInner {
             (s.scale_factor, s.wheel)
         };
         let raw = wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
-        let delta = if horizontal {
-            point(-raw * wheel.scroll_chars as f32, 0.)
-        } else if modifiers.shift {
-            point(raw * wheel.scroll_chars as f32, 0.)
+        let delta = if horizontal || modifiers.shift {
+            point((if horizontal { -raw } else { raw }) * wheel.scroll_chars as f32, 0.)
         } else {
             point(0., raw * wheel.scroll_lines as f32)
         };
@@ -656,12 +645,7 @@ impl WindowInner {
 
     fn handle_set_cursor(&self, hwnd: HWND, lparam: LPARAM) -> Option<isize> {
         // SAFETY: plain query.
-        if !unsafe { IsWindowEnabled(hwnd) }.as_bool()
-            || matches!(
-                lparam.loword() as u32,
-                HTLEFT | HTRIGHT | HTTOP | HTTOPLEFT | HTTOPRIGHT | HTBOTTOM | HTBOTTOMLEFT | HTBOTTOMRIGHT
-            )
-        {
+        if !unsafe { IsWindowEnabled(hwnd) }.as_bool() || is_resize_hit(lparam.loword() as u32) {
             return None;
         }
         // SAFETY: setting a shared system cursor (or none).
@@ -721,12 +705,12 @@ fn xbutton(wparam: WPARAM) -> Option<MouseButton> {
     }
 }
 
+fn is_resize_hit(hit: u32) -> bool {
+    matches!(hit, HTLEFT | HTRIGHT | HTTOP | HTTOPLEFT | HTTOPRIGHT | HTBOTTOM | HTBOTTOMLEFT | HTBOTTOMRIGHT)
+}
+
 fn client_area_insets(hwnd: HWND, is_maximized: bool, version: WindowsVersion) -> RECT {
-    // SAFETY: plain queries.
-    let (dpi, frame) = unsafe {
-        let dpi = GetDpiForWindow(hwnd);
-        (dpi, GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi))
-    };
+    let (dpi, frame) = resize_frame_px(hwnd);
     let top = if is_maximized {
         frame
     } else if version == WindowsVersion::Win11 {
