@@ -75,9 +75,9 @@ impl Fit {
 }
 
 pub(super) struct ConditionalMotion {
-    goal: usize,
-    cue: usize,
-    coeff: Tensor,
+    pub(super) goal: usize,
+    pub(super) cue: usize,
+    pub(super) coeff: Tensor,
 }
 
 /// Sufficient statistics from the unconditional motion fit.

@@ -333,14 +333,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         (engine.into_model(), self.actor_critic)
     }
 
-    /// Run `self.cfg.iterations` imagination Actor-Critic iterations and return [`OmniRlTrainReport`].
-    pub fn train(&mut self) -> Result<OmniRlTrainReport> {
-        self.train_iterations(self.cfg.iterations)
-    }
-
-    /// Run `num_iterations` imagination Actor-Critic updates.
-    pub fn train_iterations(&mut self, num_iterations: usize) -> Result<OmniRlTrainReport> {
-        ensure_omni!(num_iterations > 0, "OmniRlTrainer::train_iterations: num_iterations must be >= 1");
+    fn refresh_relations(&mut self) -> Result<()> {
         // The pool is append-only. Refit once after Dyna collection, including when
         // the previous pool had insufficient variation to form a prior.
         if self.cfg.relation_weight > 0.0 && self.relation_episodes != self.episodes.len() {
@@ -353,6 +346,33 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             )?;
             self.relation_episodes = self.episodes.len();
         }
+        Ok(())
+    }
+
+    /// Project the replay guide into a separate, greedy actor without any optimizer steps.
+    /// This leaves the training policy and critic untouched. The new value head starts at zero.
+    ///
+    /// Returns `None` when `relation_weight` is zero, evidence is insufficient, or any
+    /// action or control lacks support. A local approximation represents pose dependence,
+    /// so nearly tied scores can change order. Use greedy action selection.
+    pub fn relation_actor(&mut self) -> Result<Option<OmniActorCritic>> {
+        self.refresh_relations()?;
+        let Some(prior) = &self.relation_prior else {
+            return Ok(None);
+        };
+        let cfg = OmniActorCriticConfig::ranked_for_model(self.engine().omni_model().config());
+        prior.actor(cfg, self.cfg.device)
+    }
+
+    /// Run `self.cfg.iterations` imagination Actor-Critic iterations and return [`OmniRlTrainReport`].
+    pub fn train(&mut self) -> Result<OmniRlTrainReport> {
+        self.train_iterations(self.cfg.iterations)
+    }
+
+    /// Run `num_iterations` imagination Actor-Critic updates.
+    pub fn train_iterations(&mut self, num_iterations: usize) -> Result<OmniRlTrainReport> {
+        ensure_omni!(num_iterations > 0, "OmniRlTrainer::train_iterations: num_iterations must be >= 1");
+        self.refresh_relations()?;
         let (
             mut critic_losses,
             mut actor_losses,

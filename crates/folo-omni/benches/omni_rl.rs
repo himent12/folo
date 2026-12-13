@@ -3,6 +3,7 @@
 //! Also supports breakout and pong. No dataset or expert labels are used at evaluation.
 //! Append `--sparse SEED` to isolate guidance on one random replay draw with either action space.
 //! The sparse comparison also accepts Snake and Drive because it only needs recorded rewards.
+//! Use `--direct SEED` to compare saved motion and replay policies without optimizer steps.
 
 use std::path::Path;
 use std::time::Instant;
@@ -10,14 +11,14 @@ use std::time::Instant;
 use folo_api::{OmniAxis, OmniPlanObjective};
 use folo_core::{Tensor, no_grad};
 use folo_data::world::{
-    EnvConfig, FrameCodec, Policy, PolicyKind, ScriptedPolicy, WorldSynthConfig, create_env, open_world,
-    write_world_synth,
+    EnvConfig, FrameCodec, Policy, PolicyKind, ScriptedPolicy, WorldDataset, WorldSynthConfig, create_env,
+    open_world, write_world_synth,
 };
 use folo_data::{Image, Rng, mix_seed};
 use folo_nn::Module;
 use folo_omni::{
     FoloOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniRlTrainConfig, OmniRlTrainer,
-    load_omni_weights,
+    load_omni_actor_critic, load_omni_weights, save_omni_actor_critic,
 };
 use folo_test_support::TestDir;
 use folo_world::WorldActionConfig;
@@ -126,7 +127,50 @@ fn evaluate(game: &str, model: &FoloOmniModel, ac: &OmniActorCritic, eval_seed: 
     scores
 }
 
-fn compare(game: &str, weights: &Path, sparse: Option<u64>) {
+fn direct(
+    game: &str,
+    model: FoloOmniModel,
+    replay: &dyn WorldDataset,
+    seed: u64,
+    eval_seed: u64,
+    path: &Path,
+) {
+    // Both fits see the same frozen model, random actions and logged rewards.
+    // Time the whole fit, including perception. Evaluate the reloaded checkpoint.
+    let device = model.device();
+    let evaluate_policy = |model: &FoloOmniModel, kind: &str, policy: &OmniActorCritic, fit_s: f64| {
+        let file = path.join(format!("{kind}.folo"));
+        save_omni_actor_critic(&file, policy, replay.action_space(), None).unwrap();
+        let (saved, _) = load_omni_actor_critic(&file, device).unwrap();
+        let scores = evaluate(game, model, &saved, eval_seed);
+        let mean = scores.iter().sum::<f32>() / N as f32;
+        println!(
+            "{}",
+            serde_json::json!({"game":game,"seed":seed,"evaluation_seed":eval_seed,
+            "actor":kind,"fit_s":fit_s,"bytes":file.metadata().unwrap().len(),"mean_return":mean,"scores":scores})
+        );
+    };
+    let start = Instant::now();
+    let motion = OmniActorCritic::fit_from_motion(&model, replay).unwrap();
+    evaluate_policy(&model, "motion", &motion, start.elapsed().as_secs_f64());
+    let arch = OmniActorCriticConfig::ranked_for_model(model.config());
+    let config = OmniRlTrainConfig {
+        device,
+        relation_weight: 1.,
+        bc_weight: 0.,
+        offline_critic_weight: 0.,
+        ..OmniRlTrainConfig::ranked_for_model(model.config())
+    };
+    let start = Instant::now();
+    let mut trainer = OmniRlTrainer::new(model, arch, config, replay).unwrap();
+    if let Some(actor) = trainer.relation_actor().unwrap() {
+        evaluate_policy(trainer.world_model(), "relations", &actor, start.elapsed().as_secs_f64());
+    } else {
+        println!("{}", serde_json::json!({"game":game,"seed":seed,"actor":"relations","skipped":true}));
+    }
+}
+
+fn compare(game: &str, weights: &Path, sparse: Option<u64>, direct_fit: bool) {
     folo_gpu::request_tensor_cores();
     let device = folo_gpu::init().expect("GPU with AMP support");
     let (mut model, _) = load_omni_weights(weights).unwrap();
@@ -165,6 +209,9 @@ fn compare(game: &str, weights: &Path, sparse: Option<u64>) {
     };
     write_world_synth(&data, tmp.path()).unwrap();
     let ds = open_world(tmp.path()).unwrap();
+    if direct_fit {
+        return direct(game, model, &ds.train, sparse.unwrap(), eval_seed, tmp.path());
+    }
     for &seed in seeds {
         // The sparse comparison changes just the auxiliary weight. Alternate
         // order across seeds to share cold-start overhead between arms.
@@ -216,18 +263,21 @@ fn compare(game: &str, weights: &Path, sparse: Option<u64>) {
 }
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).filter(|s| s != "--bench").collect();
-    let (game, weights, sparse) = match args.as_slice() {
-        [game, weights] => (game, weights, None),
-        [game, weights, flag, seed] if flag == "--sparse" => {
-            (game, weights, Some(seed.to_str().unwrap().parse().expect("expected a numeric seed")))
-        }
+    let (game, weights, sparse, direct_fit) = match args.as_slice() {
+        [game, weights] => (game, weights, None, false),
+        [game, weights, flag, seed] if flag == "--sparse" || flag == "--direct" => (
+            game,
+            weights,
+            Some(seed.to_str().unwrap().parse().expect("expected a numeric seed")),
+            flag == "--direct",
+        ),
         _ => {
             eprintln!(
-                "cargo bench -p folo-omni --bench omni_rl -- <arena|breakout|pong> <weights.folo> [--sparse SEED]\n\
-                 cargo bench -p folo-omni --bench omni_rl -- <snake|drive> <weights.folo> --sparse SEED"
+                "cargo bench -p folo-omni --bench omni_rl -- <arena|breakout|pong> <weights.folo> [--sparse SEED | --direct SEED]\n\
+                 cargo bench -p folo-omni --bench omni_rl -- <snake|drive> <weights.folo> (--sparse SEED | --direct SEED)"
             );
             return;
         }
     };
-    compare(game.to_str().unwrap(), Path::new(weights), sparse);
+    compare(game.to_str().unwrap(), Path::new(weights), sparse, direct_fit);
 }
