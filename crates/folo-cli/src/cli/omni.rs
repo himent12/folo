@@ -254,6 +254,9 @@ define_args! {
         /// Enable deterministic EMA running-scale balancing between flow and detection losses in `joint` mode.
         #[arg(long)]
         pub adaptive_task_balance: bool,
+        /// Location loss for current-frame classes with boxes smaller than one P3 cell (default 0).
+        #[arg(long, value_name = "W")]
+        pub subcell_weight: Option<f32>,
         /// Motion-aware Rectified Flow salience boost `lambda_motion` [>= 0] (`0` disables).
         #[arg(long, value_name = "W")]
         pub motion_flow_weight: Option<f32>,

@@ -461,7 +461,7 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
         ["epochs"]: TRAIN_EPOCHS, ["steps", "batch", "aux_vision_every"]: POSITIVE_INT, ["lr"]: TRAIN_LR0,
         ["context"]: OMNI_CONTEXT_LEN, ["memory_channels"]: WORLD_MEMORY_CHANNELS,
         ["rare_class_oversample"]: OMNI_RARE_CLASS_OVERSAMPLE,
-        ["motion_flow_weight", "laplacian_flow_weight", "flow_straightness_weight", "jepa_cosine_weight"]: NON_NEGATIVE_FLOAT,
+        ["subcell_weight", "motion_flow_weight", "laplacian_flow_weight", "flow_straightness_weight", "jepa_cosine_weight"]: NON_NEGATIVE_FLOAT,
         ["prior_grad_scale", "small_entity_knockout_prob", "context_corrupt_prob"]: UNIT_INTERVAL,
         ["freeze_encoder_epochs", "val_every"]: NON_NEGATIVE_INT,
         ["encoder_lr_scale", "dynamics_lr_scale", "aux_vision_weight"]: POSITIVE_FLOAT,

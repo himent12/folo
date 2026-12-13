@@ -86,6 +86,9 @@ pub struct OmniObjectiveConfig {
 
     /// Weight applied to the current-frame object detection loss in `Joint` mode (`>= 0.0`).
     pub det_loss_weight: f32,
+    /// Current-image location loss for classes whose boxes all fit inside one P3 cell.
+    /// Zero disables this extra supervision in both joint and vision-only training.
+    pub subcell_weight: f32,
     /// Weight applied to the separate geometric IoU quality head loss when `model.config().iou_head` is true.
     pub iou_loss_weight: f32,
     /// Spatial importance boost `lambda_obj >= 0.0` on object pixels in Object-Aware Rectified Flow.
@@ -155,6 +158,7 @@ impl Default for OmniObjectiveConfig {
             shortcut_dt: 0.25,
             shortcut_batch_fraction: 0.25,
             det_loss_weight: 0.12,
+            subcell_weight: 0.0,
             iou_loss_weight: 0.25,
             obj_flow_weight: 2.0,
             obj_mask_feather_px: 2.0,
@@ -246,6 +250,7 @@ impl OmniObjectiveConfig {
             ("flow_straightness_weight", self.flow_straightness_weight),
             ("perceptual_loss_weight", self.perceptual_loss_weight),
             ("det_loss_weight", self.det_loss_weight),
+            ("subcell_weight", self.subcell_weight),
             ("iou_loss_weight", self.iou_loss_weight),
             ("obj_flow_weight", self.obj_flow_weight),
             ("obj_mask_feather_px", self.obj_mask_feather_px),

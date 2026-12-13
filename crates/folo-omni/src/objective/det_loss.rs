@@ -513,17 +513,22 @@ pub(super) fn compute_heads_detection_losses_batched(
     Ok(results.into_iter().map(|r| r.expect("every head populated")).collect())
 }
 
-/// Compute per-sample mean F32 detection loss (`(o2m_or_dual + iou_quality) / B`) from a single `head`.
+/// Compute the current-image detection loss, including any location supervision.
 pub(super) fn compute_head_detection_loss(
     head: &HeadOutputV2,
     targets: &[ImageTargets],
-    loss_cfg: &LossConfig,
-    iou_loss_weight: f32,
+    cfg: &super::OmniObjectiveConfig,
     o2m_w: f32,
 ) -> Result<HeadDetLoss> {
-    let mut res =
-        compute_heads_detection_losses_batched(&[(head, targets)], loss_cfg, iou_loss_weight, o2m_w)?;
-    Ok(res.pop().expect("single head result"))
+    let mut res = compute_heads_detection_losses_batched(
+        &[(head, targets)],
+        &cfg.loss_cfg,
+        cfg.iou_loss_weight,
+        o2m_w,
+    )?;
+    let mut loss = res.pop().expect("single head result");
+    super::subcell::add(&mut loss, head, targets, cfg.subcell_weight)?;
+    Ok(loss)
 }
 
 fn compute_head_detection_loss_host(
