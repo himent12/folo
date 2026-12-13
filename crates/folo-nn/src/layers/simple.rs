@@ -241,53 +241,49 @@ impl Forward for Upsample {
     }
 }
 
-/// Rearranges `[N, C * r * r, H, W]` into `[N, C, H * r, W * r]` (no tensors).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PixelShuffle {
+macro_rules! define_pixel_shuffle {
+    ($(#[$doc:meta])* $name:ident, $(#[$fdoc:meta])* $field:ident, $(#[$ndoc:meta])* $op:ident) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct $name {
+            $(#[$fdoc])*
+            pub $field: usize,
+        }
+        impl $name {
+            $(#[$ndoc])*
+            pub fn new($field: usize) -> Result<Self> {
+                if $field == 0 {
+                    return Err(Error::Invalid(concat!(stringify!($name), ": ", stringify!($field), " must be >= 1").into()));
+                }
+                Ok(Self { $field })
+            }
+        }
+        impl Module for $name {}
+        impl Forward for $name {
+            fn forward(&self, x: &Tensor) -> Result<Tensor> {
+                Ok(x.$op(self.$field)?)
+            }
+        }
+    };
+}
+
+define_pixel_shuffle!(
+    /// Rearranges `[N, C * r * r, H, W]` into `[N, C, H * r, W * r]` (no tensors).
+    PixelShuffle,
     /// Spatial upscaling factor `r >= 1`.
-    pub upscale_factor: usize,
-}
-
-impl PixelShuffle {
+    upscale_factor,
     /// PixelShuffle with spatial upscaling factor `upscale_factor >= 1`.
-    pub fn new(upscale_factor: usize) -> Result<Self> {
-        if upscale_factor == 0 {
-            return Err(Error::Invalid("PixelShuffle: upscale_factor must be >= 1".into()));
-        }
-        Ok(Self { upscale_factor })
-    }
-}
+    pixel_shuffle
+);
 
-impl Module for PixelShuffle {}
-impl Forward for PixelShuffle {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        Ok(x.pixel_shuffle(self.upscale_factor)?)
-    }
-}
-
-/// Rearranges `[N, C, H * r, W * r]` into `[N, C * r * r, H, W]` (no tensors).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PixelUnshuffle {
+define_pixel_shuffle!(
+    /// Rearranges `[N, C, H * r, W * r]` into `[N, C * r * r, H, W]` (no tensors).
+    PixelUnshuffle,
     /// Spatial downscaling factor `r >= 1`.
-    pub downscale_factor: usize,
-}
-
-impl PixelUnshuffle {
+    downscale_factor,
     /// PixelUnshuffle with spatial downscaling factor `downscale_factor >= 1`.
-    pub fn new(downscale_factor: usize) -> Result<Self> {
-        if downscale_factor == 0 {
-            return Err(Error::Invalid("PixelUnshuffle: downscale_factor must be >= 1".into()));
-        }
-        Ok(Self { downscale_factor })
-    }
-}
-
-impl Module for PixelUnshuffle {}
-impl Forward for PixelUnshuffle {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        Ok(x.pixel_unshuffle(self.downscale_factor)?)
-    }
-}
+    pixel_unshuffle
+);
 
 /// Concatenation along `dim` (channels = 1 in FOLO). Multi-input, so not [`Forward`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

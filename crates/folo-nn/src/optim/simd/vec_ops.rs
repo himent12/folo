@@ -259,16 +259,12 @@ unsafe fn scale_div_avx2<const SCALED: bool>(buf: &mut [f32], scale: f32, denom:
 
 #[inline]
 fn polar_lmo_row(dst: &mut [f32], u_row: &[f32], neg_lr: f32, ns_eps: f32) {
-    let sc_big = if max_abs_f32_slice(u_row) > BIG_THRESH { DOWN_SCALE } else { 1.0 };
-    let denom = sum_sq_f32_slice(u_row, sc_big).sqrt() + ns_eps * sc_big;
-    if sc_big == 1.0 {
-        for (d, &v) in dst.iter_mut().zip(u_row) {
-            *d += neg_lr * (v / denom);
-        }
+    let sc = if max_abs_f32_slice(u_row) > BIG_THRESH { DOWN_SCALE } else { 1.0 };
+    let denom = sum_sq_f32_slice(u_row, sc).sqrt() + ns_eps * sc;
+    if sc == 1.0 {
+        dst.iter_mut().zip(u_row).for_each(|(d, &v)| *d += neg_lr * (v / denom));
     } else {
-        for (d, &v) in dst.iter_mut().zip(u_row) {
-            *d += neg_lr * ((v * sc_big) / denom);
-        }
+        dst.iter_mut().zip(u_row).for_each(|(d, &v)| *d += neg_lr * ((v * sc) / denom));
     }
 }
 
@@ -281,12 +277,12 @@ pub(crate) fn muon_dw_polar_step_slice(
     lr: f32,
     ns_eps: f32,
 ) {
-    assert_eq!(p.len(), rows * cols);
-    assert_eq!(u.len(), rows * cols);
-    let neg_lr = -lr;
-    for r in 0..rows {
-        let base = r * cols;
-        polar_lmo_row(&mut p[base..base + cols], &u[base..base + cols], neg_lr, ns_eps);
+    assert_eq!((p.len(), u.len()), (rows * cols, rows * cols));
+    if cols == 0 {
+        return;
+    }
+    for (p_row, u_row) in p.chunks_exact_mut(cols).zip(u.chunks_exact(cols)) {
+        polar_lmo_row(p_row, u_row, -lr, ns_eps);
     }
 }
 
@@ -303,26 +299,27 @@ pub(crate) fn muon_dw_polar_fused_slice(
     lr: f32,
     ns_eps: f32,
 ) {
-    assert_eq!(p.len(), rows * cols);
-    assert_eq!(b.len(), rows * cols);
-    assert_eq!(g.len(), rows * cols);
+    let n = rows * cols;
+    assert_eq!((p.len(), b.len(), g.len()), (n, n, n));
+    if cols == 0 {
+        return;
+    }
     let (one_minus_mu, neg_lr) = (1.0 - mu, -lr);
     let mut stack_u = [0.0f32; 64];
     let mut heap_u: Vec<f32> = if nesterov && cols > stack_u.len() { vec![0.0f32; cols] } else { Vec::new() };
 
-    for r in 0..rows {
-        let base = r * cols;
-        let b_row = &mut b[base..base + cols];
-        let g_row = &g[base..base + cols];
+    for ((p_row, b_row), g_row) in
+        p.chunks_exact_mut(cols).zip(b.chunks_exact_mut(cols)).zip(g.chunks_exact(cols))
+    {
         let u_row: &[f32] = if nesterov {
-            let u_buf: &mut [f32] = if cols <= stack_u.len() { &mut stack_u[..cols] } else { &mut heap_u };
+            let u_buf = if cols <= stack_u.len() { &mut stack_u[..cols] } else { &mut heap_u };
             muon_momentum_nesterov_slice(b_row, g_row, u_buf, mu);
             u_buf
         } else {
             axpby_slice(b_row, g_row, mu, one_minus_mu);
             b_row
         };
-        polar_lmo_row(&mut p[base..base + cols], u_row, neg_lr, ns_eps);
+        polar_lmo_row(p_row, u_row, neg_lr, ns_eps);
     }
 }
 
@@ -336,20 +333,20 @@ pub(crate) fn ortho_normalize_batch(
     ns_eps: f32,
 ) -> (Vec<f32>, Vec<f32>) {
     assert_eq!(x.len(), batch * stride);
-    let mut norms = if use_s4 { Vec::with_capacity(batch) } else { Vec::new() };
-    let mut eps_ss = if use_s4 { Vec::with_capacity(batch) } else { Vec::new() };
+    let (mut norms, mut eps_ss) = if use_s4 {
+        (Vec::with_capacity(batch), Vec::with_capacity(batch))
+    } else {
+        (Vec::new(), Vec::new())
+    };
     for bi in 0..batch {
         let slice = &mut x[bi * stride..(bi + 1) * stride];
+        let sc = if use_s4 && max_abs_f32_slice(slice) > BIG_THRESH { DOWN_SCALE } else { 1.0 };
+        let eps_s = if use_s4 { sc * ns_eps } else { ns_eps };
+        let norm = sum_sq_f32_slice(slice, sc).sqrt() + eps_s;
+        scale_div_slice(slice, sc, norm);
         if use_s4 {
-            let sc = if max_abs_f32_slice(slice) > BIG_THRESH { DOWN_SCALE } else { 1.0 };
-            let eps_s = sc * ns_eps;
-            let norm = sum_sq_f32_slice(slice, sc).sqrt() + eps_s;
-            scale_div_slice(slice, sc, norm);
             norms.push(norm);
             eps_ss.push(eps_s);
-        } else {
-            let norm = sum_sq_f32_slice(slice, 1.0).sqrt() + ns_eps;
-            scale_div_slice(slice, 1.0, norm);
         }
     }
     (norms, eps_ss)

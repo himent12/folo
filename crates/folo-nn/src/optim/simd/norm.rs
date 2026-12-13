@@ -275,12 +275,7 @@ pub(crate) fn sum_sq_f64_slice(src: &[f32]) -> f64 {
 
 #[inline]
 fn sum_sq_f64_scalar(src: &[f32]) -> f64 {
-    let mut sq = 0.0f64;
-    for &v in src {
-        let d = v as f64;
-        sq += d * d;
-    }
-    sq
+    src.iter().fold(0.0f64, |sq, &v| sq + (v as f64) * (v as f64))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -299,50 +294,35 @@ unsafe fn scan_sum_sq_f64_avx2<const UNSCALE: bool, const CHECK_FINITE: bool>(
         (_mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd());
     let mut i = 0;
 
-    macro_rules! load8 {
-        ($off:expr) => {{
+    macro_rules! accum8 {
+        ($off:expr, $lo:ident, $hi:ident) => {{
             let mut v = _mm256_loadu_ps(ptr.add($off));
             if UNSCALE {
                 v = _mm256_mul_ps(v, v_inv);
                 _mm256_storeu_ps(ptr.add($off), v);
             }
-            v
+            if CHECK_FINITE {
+                let b = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), exp_mask), exp_mask);
+                bad = _mm256_or_si256(bad, b);
+            }
+            let d0 = _mm256_cvtps_pd(_mm256_castps256_ps128(v));
+            let d1 = _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(v));
+            $lo = _mm256_add_pd($lo, _mm256_mul_pd(d0, d0));
+            $hi = _mm256_add_pd($hi, _mm256_mul_pd(d1, d1));
         }};
     }
 
     while i + 16 <= n {
         // SAFETY: `i + 16 <= n`; `ptr` is writable when `UNSCALE` and readable for `n` `f32` elements.
         unsafe {
-            let (v0, v1) = (load8!(i), load8!(i + 8));
-            if CHECK_FINITE {
-                let b0 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v0), exp_mask), exp_mask);
-                let b1 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v1), exp_mask), exp_mask);
-                bad = _mm256_or_si256(bad, _mm256_or_si256(b0, b1));
-            }
-            let d0 = _mm256_cvtps_pd(_mm256_castps256_ps128(v0));
-            let d1 = _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(v0));
-            let d2 = _mm256_cvtps_pd(_mm256_castps256_ps128(v1));
-            let d3 = _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(v1));
-            acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(d0, d0));
-            acc1 = _mm256_add_pd(acc1, _mm256_mul_pd(d1, d1));
-            acc2 = _mm256_add_pd(acc2, _mm256_mul_pd(d2, d2));
-            acc3 = _mm256_add_pd(acc3, _mm256_mul_pd(d3, d3));
+            accum8!(i, acc0, acc1);
+            accum8!(i + 8, acc2, acc3);
         }
         i += 16;
     }
     while i + 8 <= n {
         // SAFETY: `i + 8 <= n`; same pointer preconditions as above.
-        unsafe {
-            let v0 = load8!(i);
-            if CHECK_FINITE {
-                let b0 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v0), exp_mask), exp_mask);
-                bad = _mm256_or_si256(bad, b0);
-            }
-            let d0 = _mm256_cvtps_pd(_mm256_castps256_ps128(v0));
-            let d1 = _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(v0));
-            acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(d0, d0));
-            acc1 = _mm256_add_pd(acc1, _mm256_mul_pd(d1, d1));
-        }
+        unsafe { accum8!(i, acc0, acc1) };
         i += 8;
     }
 

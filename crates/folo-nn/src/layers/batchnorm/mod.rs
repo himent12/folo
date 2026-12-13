@@ -181,58 +181,47 @@ impl BatchNorm2d {
 
     fn forward_plain(&self, x: &Tensor, act: Activation) -> Result<(Tensor, bool)> {
         let (c, n) = self.check_input(x)?;
+        let training = self.mode.is_training();
+        if training {
+            check_train_count(n, x)?;
+        }
         if x.dtype() == DType::F16 && self.weight.dtype() == DType::F32 {
-            if self.mode.is_training() {
-                check_train_count(n, x)?;
-            }
             let (y32, applied) = self.forward_plain(&x.to_dtype(DType::F32)?, act)?;
             return Ok((y32.to_dtype(DType::F16)?, applied));
         }
         let bshape = [1, c, 1, 1];
-        if !self.mode.is_training() {
+        if !training {
             let (scale, shift) = self.eval_scale_shift()?;
             return Ok((x.mul(&scale.reshape(bshape)?)?.add(&shift.reshape(bshape)?)?, false));
         }
-        check_train_count(n, x)?;
-        let fused =
-            [x, &self.weight, &self.bias].iter().all(|t| t.device().is_cpu() && t.dtype() == DType::F32);
-        let cpu_act = match act {
-            Activation::Identity => Some(ACT_NONE),
-            Activation::Silu => Some(ACT_SILU),
-            Activation::Relu => Some(ACT_RELU),
-            _ => None,
-        };
         let (m, keep) = (self.momentum as f32, 1.0 - self.momentum as f32);
         let unbias = (n as f64 / (n as f64 - 1.0)) as f32;
         let update_stats = is_bn_stats_update_enabled();
-        if fused {
+        if [x, &self.weight, &self.bias].iter().all(|t| t.device().is_cpu() && t.dtype() == DType::F32) {
             let (w, b) = (&self.weight, &self.bias);
-            let (y, mean, var) = match cpu_act.unwrap_or(ACT_NONE) {
-                ACT_SILU => train_cpu_raw::<ACT_SILU>(x, w, b, self.eps)?,
-                ACT_RELU => train_cpu_raw::<ACT_RELU>(x, w, b, self.eps)?,
-                _ => train_cpu_raw::<ACT_NONE>(x, w, b, self.eps)?,
+            let ((y, mean, var), applied) = match act {
+                Activation::Silu => (train_cpu_raw::<ACT_SILU>(x, w, b, self.eps)?, true),
+                Activation::Relu => (train_cpu_raw::<ACT_RELU>(x, w, b, self.eps)?, true),
+                Activation::Identity => (train_cpu_raw::<ACT_NONE>(x, w, b, self.eps)?, true),
+                _ => (train_cpu_raw::<ACT_NONE>(x, w, b, self.eps)?, false),
             };
             if update_stats {
                 let _g = no_grad();
                 update_running_cpu_or_tensor(&self.running_mean, &mean, keep, m)?;
                 update_running_cpu_or_tensor(&self.running_var, &var, keep, m * unbias)?;
             }
-            return Ok((y, cpu_act.is_some()));
+            return Ok((y, applied));
         }
 
         let mean = x.mean([0, 2, 3], true)?;
         let diff = x.sub(&mean)?;
         let var = diff.square()?.mean([0, 2, 3], true)?;
-        let inv = var.add_scalar(self.eps as f32)?.rsqrt()?;
-        let scale = inv.mul(&self.weight.reshape(bshape)?)?;
+        let scale = var.add_scalar(self.eps as f32)?.rsqrt()?.mul(&self.weight.reshape(bshape)?)?;
         let y = diff.mul(&scale)?.add(&self.bias.reshape(bshape)?)?;
         if update_stats {
-            let (mean, var) = (mean.detach().reshape([c])?, var.detach().reshape([c])?);
             let _g = no_grad();
-            self.running_mean.mul_scalar_assign(keep)?;
-            self.running_mean.add_scaled_assign(&mean, m)?;
-            self.running_var.mul_scalar_assign(keep)?;
-            self.running_var.add_scaled_assign(&var, m * unbias)?;
+            ema_assign(&self.running_mean, &mean.detach().reshape([c])?, keep, m)?;
+            ema_assign(&self.running_var, &var.detach().reshape([c])?, keep, m * unbias)?;
         }
         Ok((y, false))
     }
@@ -257,20 +246,19 @@ impl Forward for BatchNorm2d {
     }
 }
 
+fn ema_assign(dst: &Tensor, src: &Tensor, keep: f32, alpha: f32) -> Result<()> {
+    dst.mul_scalar_assign(keep)?;
+    dst.add_scaled_assign(src, alpha)?;
+    Ok(())
+}
+
 fn update_running_cpu_or_tensor(dst: &Tensor, stat: &[f32], keep: f32, alpha: f32) -> Result<()> {
     if dst.device().is_cpu() && dst.dtype() == DType::F32 && dst.is_contiguous() && dst.dims() == [stat.len()]
     {
-        dst.update_f32(|d| {
-            for (r, &s) in d.iter_mut().zip(stat) {
-                *r = *r * keep + alpha * s;
-            }
-        })?;
+        dst.update_f32(|d| d.iter_mut().zip(stat).for_each(|(r, &s)| *r = *r * keep + alpha * s))?;
         return Ok(());
     }
-    let t = Tensor::from_slice(stat, [stat.len()])?.to_device(dst.device())?;
-    dst.mul_scalar_assign(keep)?;
-    dst.add_scaled_assign(&t, alpha)?;
-    Ok(())
+    ema_assign(dst, &Tensor::from_slice(stat, [stat.len()])?.to_device(dst.device())?, keep, alpha)
 }
 
 fn check_train_count(n: usize, x: &Tensor) -> Result<()> {

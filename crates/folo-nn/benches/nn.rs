@@ -25,32 +25,29 @@ fn ms(d: Duration) -> f64 {
 }
 
 fn bn_composite(x: &Tensor, bn: &BatchNorm2d) -> Tensor {
-    let c = bn.channels();
-    let mean = x.mean([0, 2, 3], true).unwrap();
-    let diff = x.sub(&mean).unwrap();
+    let sh = [1, bn.channels(), 1, 1];
+    let diff = x.sub(&x.mean([0, 2, 3], true).unwrap()).unwrap();
     let var = diff.square().unwrap().mean([0, 2, 3], true).unwrap();
-    let inv = var.add_scalar(bn.eps as f32).unwrap().rsqrt().unwrap();
-    let scale = inv.mul(&bn.weight.reshape([1, c, 1, 1]).unwrap()).unwrap();
-    diff.mul(&scale).unwrap().add(&bn.bias.reshape([1, c, 1, 1]).unwrap()).unwrap()
+    let scale =
+        var.add_scalar(bn.eps as f32).unwrap().rsqrt().unwrap().mul(&bn.weight.reshape(sh).unwrap()).unwrap();
+    diff.mul(&scale).unwrap().add(&bn.bias.reshape(sh).unwrap()).unwrap()
 }
 
 fn main() {
-    let budget = Duration::from_millis(1500);
-    let mut rng = Rng::seed(0);
+    let (budget, mut rng) = (Duration::from_millis(1500), Rng::seed(0));
 
     println!("BatchNorm2d train, forward + backward");
     for (n, c, hw) in [(16, 32, 160), (16, 64, 80), (16, 256, 20)] {
-        let x = Tensor::randn([n, c, hw, hw], 0.0, 1.0, &mut rng).requires_grad_();
-        let bn = BatchNorm2d::new(c);
-        let fused = bench(budget, || {
-            let _ = bn.forward(&x).unwrap().sum_all().unwrap().backward().unwrap();
-        });
-        let fused_silu = bench(budget, || {
-            let _ = bn.forward_act(&x, Activation::Silu).unwrap().sum_all().unwrap().backward().unwrap();
-        });
-        let comp = bench(budget, || {
-            let _ = bn_composite(&x, &bn).sum_all().unwrap().backward().unwrap();
-        });
+        let (x, bn) =
+            (Tensor::randn([n, c, hw, hw], 0.0, 1.0, &mut rng).requires_grad_(), BatchNorm2d::new(c));
+        let run = |f: fn(&Tensor, &BatchNorm2d) -> Tensor| {
+            bench(budget, || {
+                let _ = f(&x, &bn).sum_all().unwrap().backward().unwrap();
+            })
+        };
+        let fused = run(|x, bn| bn.forward(x).unwrap());
+        let fused_silu = run(|x, bn| bn.forward_act(x, Activation::Silu).unwrap());
+        let comp = run(bn_composite);
         let gb = (n * c * hw * hw * 4) as f64 / 1e9;
         println!(
             "  [{n}, {c}, {hw}, {hw}] ({gb:.2} GB): fused {:.2} ms, fused+SiLU {:.2} ms, composite {:.2} ms ({:.1}x)",
@@ -61,10 +58,8 @@ fn main() {
         );
     }
 
-    let mk_stack = |rng: &mut Rng| {
-        ModuleList::new(
-            (0..255).map(|_| Conv2d::new(Conv2dConfig::new(32, 36, 3).bias(false), rng)).collect(),
-        )
+    let mk_stack = |r: &mut Rng| {
+        ModuleList::new((0..255).map(|_| Conv2d::new(Conv2dConfig::new(32, 36, 3).bias(false), r)).collect())
     };
     let model = mk_stack(&mut rng);
     let params = folo_nn::Module::named_parameters(&model);
@@ -86,25 +81,19 @@ fn main() {
     let p_only: Vec<Tensor> = params.iter().map(|(_, p)| p.clone()).collect();
     let mut acc = GradAccumulator::new(&p_only);
     acc.add(&grads).unwrap();
-    println!(
-        "  GradAccumulator::unscale_clip (max_norm=10): {:.2} ms",
-        ms(bench(budget, || {
-            let _ = acc.unscale_clip(1.0, 10.0).unwrap();
-        }))
-    );
     let mut ema = ModelEma::new(mk_stack(&mut rng), &model).unwrap();
-    println!("  EMA update: {:.2} ms", ms(bench(budget, || ema.update(&model).unwrap())));
-
     let dir = std::env::temp_dir().join("folo-nn-bench");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("w.folo");
     let meta =
         Metadata::new(FileKind::Weights, ModelConfig::new("n", 1).unwrap(), vec!["a".into()], 640).unwrap();
-    println!("  save weights: {:.2} ms", ms(bench(budget, || save_weights(&path, &meta, &model).unwrap())));
-    println!(
-        "  open + strict load: {:.2} ms",
-        ms(bench(budget, || {
-            ModelFile::open(&path).unwrap().load(&model, &LoadOptions::strict(Purpose::Training)).unwrap();
-        }))
-    );
+    let report = |label: &str, f: &mut dyn FnMut()| println!("  {label}: {:.2} ms", ms(bench(budget, f)));
+    report("GradAccumulator::unscale_clip (max_norm=10)", &mut || {
+        let _ = acc.unscale_clip(1.0, 10.0).unwrap();
+    });
+    report("EMA update", &mut || ema.update(&model).unwrap());
+    report("save weights", &mut || save_weights(&path, &meta, &model).unwrap());
+    report("open + strict load", &mut || {
+        ModelFile::open(&path).unwrap().load(&model, &LoadOptions::strict(Purpose::Training)).unwrap();
+    });
 }

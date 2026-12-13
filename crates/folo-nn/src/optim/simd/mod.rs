@@ -77,30 +77,56 @@ macro_rules! avx2_unroll32 {
 #[cfg(target_arch = "x86_64")]
 pub(super) use avx2_unroll32;
 
-/// Coupled SGD update on contiguous CPU slices: `d = g + wd*p`, `b = mu*b + d`, `u = d + mu*b | b`, `p -= lr*u`.
-pub(crate) fn sgd_coupled_slice(p: &mut [f32], g: &[f32], buf: Option<&mut [f32]>, c: SgdParams) {
+#[inline]
+fn sgd_slice<const DECOUPLED: bool>(p: &mut [f32], g: &[f32], buf: Option<&mut [f32]>, c: SgdParams) {
     assert_eq!(p.len(), g.len());
     let has_wd = c.wd != 0.0;
     match buf {
         Some(b) if c.mu != 0.0 => {
             assert_eq!(p.len(), b.len());
-            avx2_dispatch!(match (has_wd, c.nesterov) {
-                (false, false) => sgd_coupled_avx2::<true, false, false>(p, g, b.as_mut_ptr(), c),
-                (false, true) => sgd_coupled_avx2::<true, false, true>(p, g, b.as_mut_ptr(), c),
-                (true, false) => sgd_coupled_avx2::<true, true, false>(p, g, b.as_mut_ptr(), c),
-                (true, true) => sgd_coupled_avx2::<true, true, true>(p, g, b.as_mut_ptr(), c),
+            avx2_dispatch!({
+                let bp = b.as_mut_ptr();
+                match (has_wd, DECOUPLED && c.cautious_wd, c.nesterov) {
+                    (false, _, false) => sgd_avx2::<DECOUPLED, true, false, false, false>(p, g, bp, c),
+                    (false, _, true) => sgd_avx2::<DECOUPLED, true, false, false, true>(p, g, bp, c),
+                    (true, false, false) => sgd_avx2::<DECOUPLED, true, true, false, false>(p, g, bp, c),
+                    (true, false, true) => sgd_avx2::<DECOUPLED, true, true, false, true>(p, g, bp, c),
+                    (true, true, false) => sgd_avx2::<DECOUPLED, true, true, true, false>(p, g, bp, c),
+                    (true, true, true) => sgd_avx2::<DECOUPLED, true, true, true, true>(p, g, bp, c),
+                }
             });
-            sgd_coupled_mom_scalar(p, g, b, c, has_wd);
+            if DECOUPLED {
+                sgd_decoupled_mom_scalar(p, g, b, c, has_wd);
+            } else {
+                sgd_coupled_mom_scalar(p, g, b, c, has_wd);
+            }
         }
         _ => {
-            avx2_dispatch!(if has_wd {
-                sgd_coupled_avx2::<false, true, false>(p, g, std::ptr::null_mut(), c)
-            } else {
-                sgd_coupled_avx2::<false, false, false>(p, g, std::ptr::null_mut(), c)
+            avx2_dispatch!({
+                let bp = std::ptr::null_mut();
+                match (has_wd, DECOUPLED && c.cautious_wd) {
+                    (false, _) => sgd_avx2::<DECOUPLED, false, false, false, false>(p, g, bp, c),
+                    (true, false) => sgd_avx2::<DECOUPLED, false, true, false, false>(p, g, bp, c),
+                    (true, true) => sgd_avx2::<DECOUPLED, false, true, true, false>(p, g, bp, c),
+                }
             });
-            sgd_coupled_nomom_scalar(p, g, c, has_wd);
+            if DECOUPLED {
+                sgd_decoupled_nomom_scalar(p, g, c, has_wd);
+            } else {
+                sgd_coupled_nomom_scalar(p, g, c, has_wd);
+            }
         }
     }
+}
+
+/// Coupled SGD update on contiguous CPU slices: `d = g + wd*p`, `b = mu*b + d`, `u = d + mu*b | b`, `p -= lr*u`.
+pub(crate) fn sgd_coupled_slice(p: &mut [f32], g: &[f32], buf: Option<&mut [f32]>, c: SgdParams) {
+    sgd_slice::<false>(p, g, buf, c);
+}
+
+/// Decoupled / cautious SGD update on contiguous CPU slices: `p = p - lr*u - decay`.
+pub(crate) fn sgd_decoupled_slice(p: &mut [f32], g: &[f32], buf: Option<&mut [f32]>, c: SgdParams) {
+    sgd_slice::<true>(p, g, buf, c);
 }
 
 #[inline]
@@ -120,81 +146,6 @@ pub(super) fn sgd_coupled_nomom_scalar(p: &mut [f32], g: &[f32], c: SgdParams, h
     for (p, &g) in p.iter_mut().zip(g) {
         let d = if has_wd { g + c.wd * *p } else { g };
         *p += neg_lr * d;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn sgd_coupled_avx2<const HAS_MOM: bool, const HAS_WD: bool, const NESTEROV: bool>(
-    p: &mut [f32],
-    g: &[f32],
-    b_ptr: *mut f32,
-    c: SgdParams,
-) {
-    use std::arch::x86_64::*;
-
-    let (n, p_ptr, g_ptr) = (p.len(), p.as_mut_ptr(), g.as_ptr());
-    let (v_neg_lr, v_mu, v_wd) = (_mm256_set1_ps(-c.lr), _mm256_set1_ps(c.mu), _mm256_set1_ps(c.wd));
-    let mut i = 0;
-
-    macro_rules! step8 {
-        ($off:expr) => {{
-            let vp = _mm256_loadu_ps(p_ptr.add($off));
-            let vg = _mm256_loadu_ps(g_ptr.add($off));
-            let vd = if HAS_WD { _mm256_add_ps(vg, _mm256_mul_ps(v_wd, vp)) } else { vg };
-            let vu = if HAS_MOM {
-                let vb = _mm256_loadu_ps(b_ptr.add($off));
-                let nb = _mm256_add_ps(_mm256_mul_ps(v_mu, vb), vd);
-                _mm256_storeu_ps(b_ptr.add($off), nb);
-                if NESTEROV { _mm256_add_ps(vd, _mm256_mul_ps(v_mu, nb)) } else { nb }
-            } else {
-                vd
-            };
-            _mm256_storeu_ps(p_ptr.add($off), _mm256_add_ps(vp, _mm256_mul_ps(v_neg_lr, vu)));
-        }};
-    }
-
-    avx2_unroll32!(i, n, step8);
-    if HAS_MOM {
-        // SAFETY: when `HAS_MOM` is true, caller passed a valid mutable buffer of length `n`.
-        let b_tail = unsafe { std::slice::from_raw_parts_mut(b_ptr.add(i), n - i) };
-        sgd_coupled_mom_scalar(&mut p[i..], &g[i..], b_tail, c, HAS_WD);
-    } else {
-        sgd_coupled_nomom_scalar(&mut p[i..], &g[i..], c, HAS_WD);
-    }
-}
-
-/// Decoupled / cautious SGD update on contiguous CPU slices: `p = p - lr*u - decay`.
-pub(crate) fn sgd_decoupled_slice(p: &mut [f32], g: &[f32], buf: Option<&mut [f32]>, c: SgdParams) {
-    assert_eq!(p.len(), g.len());
-    let has_wd = c.wd != 0.0;
-    match buf {
-        Some(b) if c.mu != 0.0 => {
-            assert_eq!(p.len(), b.len());
-            avx2_dispatch!({
-                let bp = b.as_mut_ptr();
-                match (has_wd, c.cautious_wd, c.nesterov) {
-                    (false, _, false) => sgd_decoupled_avx2::<true, false, false, false>(p, g, bp, c),
-                    (false, _, true) => sgd_decoupled_avx2::<true, false, false, true>(p, g, bp, c),
-                    (true, false, false) => sgd_decoupled_avx2::<true, true, false, false>(p, g, bp, c),
-                    (true, false, true) => sgd_decoupled_avx2::<true, true, false, true>(p, g, bp, c),
-                    (true, true, false) => sgd_decoupled_avx2::<true, true, true, false>(p, g, bp, c),
-                    (true, true, true) => sgd_decoupled_avx2::<true, true, true, true>(p, g, bp, c),
-                }
-            });
-            sgd_decoupled_mom_scalar(p, g, b, c, has_wd);
-        }
-        _ => {
-            avx2_dispatch!({
-                let bp = std::ptr::null_mut();
-                match (has_wd, c.cautious_wd) {
-                    (false, _) => sgd_decoupled_avx2::<false, false, false, false>(p, g, bp, c),
-                    (true, false) => sgd_decoupled_avx2::<false, true, false, false>(p, g, bp, c),
-                    (true, true) => sgd_decoupled_avx2::<false, true, true, false>(p, g, bp, c),
-                }
-            });
-            sgd_decoupled_nomom_scalar(p, g, c, has_wd);
-        }
     }
 }
 
@@ -218,7 +169,8 @@ pub(super) fn sgd_decoupled_nomom_scalar(p: &mut [f32], g: &[f32], c: SgdParams,
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn sgd_decoupled_avx2<
+unsafe fn sgd_avx2<
+    const DECOUPLED: bool,
     const HAS_MOM: bool,
     const HAS_WD: bool,
     const CAUTIOUS: bool,
@@ -232,33 +184,38 @@ unsafe fn sgd_decoupled_avx2<
     use std::arch::x86_64::*;
 
     let (n, p_ptr, g_ptr) = (p.len(), p.as_mut_ptr(), g.as_ptr());
-    let (v_lr, v_mu, v_wd, v_zero) =
-        (_mm256_set1_ps(c.lr), _mm256_set1_ps(c.mu), _mm256_set1_ps(c.wd), _mm256_setzero_ps());
+    let (v_lr, v_neg_lr) = (_mm256_set1_ps(c.lr), _mm256_set1_ps(-c.lr));
+    let (v_mu, v_wd, v_zero) = (_mm256_set1_ps(c.mu), _mm256_set1_ps(c.wd), _mm256_setzero_ps());
     let mut i = 0;
 
     macro_rules! step8 {
         ($off:expr) => {{
             let vp = _mm256_loadu_ps(p_ptr.add($off));
             let vg = _mm256_loadu_ps(g_ptr.add($off));
+            let vd = if !DECOUPLED && HAS_WD { _mm256_add_ps(vg, _mm256_mul_ps(v_wd, vp)) } else { vg };
             let vu = if HAS_MOM {
                 let vb = _mm256_loadu_ps(b_ptr.add($off));
-                let nb = _mm256_add_ps(_mm256_mul_ps(v_mu, vb), vg);
+                let nb = _mm256_add_ps(_mm256_mul_ps(v_mu, vb), vd);
                 _mm256_storeu_ps(b_ptr.add($off), nb);
-                if NESTEROV { _mm256_add_ps(vg, _mm256_mul_ps(v_mu, nb)) } else { nb }
+                if NESTEROV { _mm256_add_ps(vd, _mm256_mul_ps(v_mu, nb)) } else { nb }
             } else {
-                vg
+                vd
             };
-            let sub = _mm256_sub_ps(vp, _mm256_mul_ps(v_lr, vu));
-            let np = if HAS_WD {
-                let raw = _mm256_mul_ps(v_wd, vp);
-                let decay = if CAUTIOUS {
-                    _mm256_and_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_mul_ps(vu, vp), v_zero), raw)
+            let np = if DECOUPLED {
+                let sub = _mm256_sub_ps(vp, _mm256_mul_ps(v_lr, vu));
+                if HAS_WD {
+                    let raw = _mm256_mul_ps(v_wd, vp);
+                    let decay = if CAUTIOUS {
+                        _mm256_and_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_mul_ps(vu, vp), v_zero), raw)
+                    } else {
+                        raw
+                    };
+                    _mm256_sub_ps(sub, decay)
                 } else {
-                    raw
-                };
-                _mm256_sub_ps(sub, decay)
+                    sub
+                }
             } else {
-                sub
+                _mm256_add_ps(vp, _mm256_mul_ps(v_neg_lr, vu))
             };
             _mm256_storeu_ps(p_ptr.add($off), np);
         }};
@@ -268,9 +225,15 @@ unsafe fn sgd_decoupled_avx2<
     if HAS_MOM {
         // SAFETY: when `HAS_MOM` is true, caller passed a valid mutable buffer of length `n`.
         let b_tail = unsafe { std::slice::from_raw_parts_mut(b_ptr.add(i), n - i) };
-        sgd_decoupled_mom_scalar(&mut p[i..], &g[i..], b_tail, c, HAS_WD);
-    } else {
+        if DECOUPLED {
+            sgd_decoupled_mom_scalar(&mut p[i..], &g[i..], b_tail, c, HAS_WD);
+        } else {
+            sgd_coupled_mom_scalar(&mut p[i..], &g[i..], b_tail, c, HAS_WD);
+        }
+    } else if DECOUPLED {
         sgd_decoupled_nomom_scalar(&mut p[i..], &g[i..], c, HAS_WD);
+    } else {
+        sgd_coupled_nomom_scalar(&mut p[i..], &g[i..], c, HAS_WD);
     }
 }
 

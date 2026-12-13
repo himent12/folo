@@ -2,22 +2,25 @@
 //!
 //! `-- --steps N` runs N timed steps (default 5); `-- --loop` runs forever for a sampling profiler.
 
+use std::borrow::Borrow;
 use std::time::{Duration, Instant};
 
 use folo_core::rng::Rng;
 use folo_core::{Grads, Tensor};
 use folo_nn::optim::{Optimizer, ParamGroup, Sgd};
 use folo_nn::{
-    Activation, Concat, Conv2d, Conv2dConfig, ConvBnAct, Forward, MaxPool2d, Module, ModuleList, Sequential,
-    Upsample,
+    Activation, Concat, Conv2d, Conv2dConfig, ConvBnAct, Forward, Layer, MaxPool2d, Module, ModuleList,
+    Result, Sequential, Upsample,
 };
 
 fn conv(c1: usize, c2: usize, k: usize, s: usize, rng: &mut Rng) -> ConvBnAct {
     ConvBnAct::new(c1, c2, k, s, 1, Activation::Silu, rng)
 }
-
 fn dwconv(c: usize, k: usize, rng: &mut Rng) -> ConvBnAct {
     ConvBnAct::new(c, c, k, 1, c, Activation::Silu, rng)
+}
+fn cat<T: Borrow<Tensor>>(xs: &[T]) -> Result<Tensor> {
+    Concat::channels().forward(xs)
 }
 
 macro_rules! impl_module {
@@ -35,14 +38,15 @@ struct Bottleneck {
     cv2: ConvBnAct,
 }
 impl_module!(Bottleneck => cv1, cv2);
-
 impl Bottleneck {
     fn new(c: usize, e: f64, rng: &mut Rng) -> Self {
         let h = (c as f64 * e) as usize;
         Self { cv1: conv(c, h, 3, 1, rng), cv2: conv(h, c, 3, 1, rng) }
     }
-    fn forward(&self, x: &Tensor) -> Tensor {
-        x.add(&self.cv2.forward(&self.cv1.forward(x).unwrap()).unwrap()).unwrap()
+}
+impl Forward for Bottleneck {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        Ok(x.add(&self.cv2.forward(&self.cv1.forward(x)?)?)?)
     }
 }
 
@@ -53,7 +57,6 @@ struct C3k {
     blocks: ModuleList<Bottleneck>,
 }
 impl_module!(C3k => cv1, cv2, cv3, blocks);
-
 impl C3k {
     fn new(c1: usize, c2: usize, rng: &mut Rng) -> Self {
         let h = c2 / 2;
@@ -64,24 +67,11 @@ impl C3k {
             blocks: ModuleList::new(vec![Bottleneck::new(h, 1.0, rng), Bottleneck::new(h, 1.0, rng)]),
         }
     }
-    fn forward(&self, x: &Tensor) -> Tensor {
-        let a = self.blocks.iter().fold(self.cv1.forward(x).unwrap(), |a, b| b.forward(&a));
-        let b = self.cv2.forward(x).unwrap();
-        self.cv3.forward(&Concat::channels().forward(&[a, b]).unwrap()).unwrap()
-    }
 }
-
-enum Block {
-    Bottleneck(Bottleneck),
-    C3k(C3k),
-}
-
-impl Module for Block {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        match self {
-            Self::Bottleneck(b) => b.visit_children(f),
-            Self::C3k(b) => b.visit_children(f),
-        }
+impl Forward for C3k {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let a = self.blocks.iter().try_fold(self.cv1.forward(x)?, |a, b| b.forward(&a))?;
+        self.cv3.forward(&cat(&[a, self.cv2.forward(x)?])?)
     }
 }
 
@@ -89,28 +79,29 @@ struct C3k2 {
     c: usize,
     cv1: ConvBnAct,
     cv2: ConvBnAct,
-    block: Block,
+    block: Box<dyn Layer>,
 }
-impl_module!(C3k2 => cv1, cv2, block);
-
+impl Module for C3k2 {
+    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        f("cv1", &self.cv1);
+        f("cv2", &self.cv2);
+        f("block", self.block.as_ref());
+    }
+}
 impl C3k2 {
     fn new(c1: usize, c2: usize, c3k: bool, e: f64, rng: &mut Rng) -> Self {
         let c = (c2 as f64 * e) as usize;
         let cv1 = conv(c1, 2 * c, 1, 1, rng);
-        let block = if c3k {
-            Block::C3k(C3k::new(c, c, rng))
-        } else {
-            Block::Bottleneck(Bottleneck::new(c, 0.5, rng))
-        };
+        let block: Box<dyn Layer> =
+            if c3k { Box::new(C3k::new(c, c, rng)) } else { Box::new(Bottleneck::new(c, 0.5, rng)) };
         Self { c, cv1, cv2: conv(3 * c, c2, 1, 1, rng), block }
     }
-    fn forward(&self, x: &Tensor) -> Tensor {
-        let parts = self.cv1.forward(x).unwrap().split_sizes(&[self.c, self.c], 1).unwrap();
-        let y2 = match &self.block {
-            Block::Bottleneck(b) => b.forward(&parts[1]),
-            Block::C3k(b) => b.forward(&parts[1]),
-        };
-        self.cv2.forward(&Concat::channels().forward(&[&parts[0], &parts[1], &y2]).unwrap()).unwrap()
+}
+impl Forward for C3k2 {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let p = self.cv1.forward(x)?.split_sizes(&[self.c, self.c], 1)?;
+        let y2 = self.block.forward(&p[1])?;
+        self.cv2.forward(&cat(&[&p[0], &p[1], &y2])?)
     }
 }
 
@@ -119,18 +110,19 @@ struct Sppf {
     cv2: ConvBnAct,
 }
 impl_module!(Sppf => cv1, cv2);
-
 impl Sppf {
     fn new(c1: usize, c2: usize, rng: &mut Rng) -> Self {
         Self { cv1: conv(c1, c1 / 2, 1, 1, rng), cv2: conv(2 * c1, c2, 1, 1, rng) }
     }
-    fn forward(&self, x: &Tensor) -> Tensor {
+}
+impl Forward for Sppf {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let pool = MaxPool2d::new(5, 1, 2);
-        let x = self.cv1.forward(x).unwrap();
-        let y1 = pool.forward(&x).unwrap();
-        let y2 = pool.forward(&y1).unwrap();
-        let y3 = pool.forward(&y2).unwrap();
-        self.cv2.forward(&Concat::channels().forward(&[x, y1, y2, y3]).unwrap()).unwrap()
+        let x = self.cv1.forward(x)?;
+        let y1 = pool.forward(&x)?;
+        let y2 = pool.forward(&y1)?;
+        let y3 = pool.forward(&y2)?;
+        self.cv2.forward(&cat(&[x, y1, y2, y3])?)
     }
 }
 
@@ -139,7 +131,6 @@ struct HeadLevel {
     cls: Sequential,
 }
 impl_module!(HeadLevel => bx, cls);
-
 impl HeadLevel {
     fn new(c: usize, c_box: usize, c_cls: usize, nc: usize, rng: &mut Rng) -> Self {
         Self {
@@ -155,8 +146,10 @@ impl HeadLevel {
                 .push(Conv2d::new(Conv2dConfig::new(c_cls, nc, 1), rng)),
         }
     }
-    fn forward(&self, x: &Tensor) -> Tensor {
-        Tensor::cat(&[self.bx.forward(x).unwrap(), self.cls.forward(x).unwrap()], 1).unwrap()
+}
+impl Forward for HeadLevel {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        cat(&[self.bx.forward(x)?, self.cls.forward(x)?])
     }
 }
 
@@ -200,32 +193,22 @@ impl Net {
             out4: C3k2::new(192, 128, false, 0.5, rng),
             down4n: conv(128, 128, 3, 2, rng),
             out5: C3k2::new(384, 256, true, 0.5, rng),
-            head: ModuleList::new(vec![
-                HeadLevel::new(64, 64, 80, 80, rng),
-                HeadLevel::new(128, 64, 80, 80, rng),
-                HeadLevel::new(256, 64, 80, 80, rng),
-            ]),
+            head: ModuleList::new([64, 128, 256].map(|c| HeadLevel::new(c, 64, 80, 80, rng)).into()),
         }
     }
 
-    fn forward(&self, x: &Tensor) -> [Tensor; 3] {
-        let (cat, up) = (Concat::channels(), Upsample::nearest(2));
-        let x = self.stage2.forward(&self.down2.forward(&self.stem.forward(x).unwrap()).unwrap());
-        let p3 = self.stage3.forward(&self.down3.forward(&x).unwrap());
-        let p4 = self.stage4.forward(&self.down4.forward(&p3).unwrap());
-        let p5 = self.sppf.forward(&self.stage5.forward(&self.down5.forward(&p4).unwrap()));
-        let t4 = self.td4.forward(&cat.forward(&[up.forward(&p5).unwrap(), p4]).unwrap());
-        let o3 = self.out3.forward(&cat.forward(&[up.forward(&t4).unwrap(), p3]).unwrap());
-        let o4 = self.out4.forward(&cat.forward(&[self.down3n.forward(&o3).unwrap(), t4]).unwrap());
-        let o5 = self.out5.forward(&cat.forward(&[self.down4n.forward(&o4).unwrap(), p5]).unwrap());
-        [self.head[0].forward(&o3), self.head[1].forward(&o4), self.head[2].forward(&o5)]
+    fn forward(&self, x: &Tensor) -> Result<[Tensor; 3]> {
+        let up = Upsample::nearest(2);
+        let x = self.stage2.forward(&self.down2.forward(&self.stem.forward(x)?)?)?;
+        let p3 = self.stage3.forward(&self.down3.forward(&x)?)?;
+        let p4 = self.stage4.forward(&self.down4.forward(&p3)?)?;
+        let p5 = self.sppf.forward(&self.stage5.forward(&self.down5.forward(&p4)?)?)?;
+        let t4 = self.td4.forward(&cat(&[up.forward(&p5)?, p4])?)?;
+        let o3 = self.out3.forward(&cat(&[up.forward(&t4)?, p3])?)?;
+        let o4 = self.out4.forward(&cat(&[self.down3n.forward(&o3)?, t4])?)?;
+        let o5 = self.out5.forward(&cat(&[self.down4n.forward(&o4)?, p5])?)?;
+        Ok([self.head[0].forward(&o3)?, self.head[1].forward(&o4)?, self.head[2].forward(&o5)?])
     }
-}
-
-fn summary(name: &str, mut v: Vec<Duration>) {
-    v.sort();
-    let ms = |d: Duration| d.as_secs_f64() * 1e3;
-    println!("  {name:<9} best {:8.1} ms   median {:8.1} ms", ms(v[0]), ms(v[v.len() / 2]));
 }
 
 fn main() {
@@ -237,9 +220,7 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(5usize);
-    let (batch, size) = (8, 320);
-
-    let mut rng = Rng::seed(0);
+    let (batch, size, mut rng) = (8, 320, Rng::seed(0));
     let net = Net::new(&mut rng);
     let params = net.named_parameters();
     let numel: usize = params.iter().map(|(_, t)| t.numel()).sum();
@@ -254,9 +235,9 @@ fn main() {
         rayon::current_num_threads()
     );
 
-    let mut step = |grads_out: &mut Option<Grads>| -> (Duration, Duration, Duration) {
+    let mut step = || -> ([Duration; 4], Grads) {
         let t0 = Instant::now();
-        let outs = net.forward(&x);
+        let outs = net.forward(&x).unwrap();
         let loss = outs[1..].iter().fold(outs[0].square().unwrap().mean_all().unwrap(), |l, o| {
             l.add(&o.square().unwrap().mean_all().unwrap()).unwrap()
         });
@@ -266,30 +247,26 @@ fn main() {
         let t2 = Instant::now();
         sgd.step(&grads).unwrap();
         let t3 = Instant::now();
-        *grads_out = Some(grads);
-        (t1 - t0, t2 - t1, t3 - t2)
+        ([t1 - t0, t2 - t1, t3 - t2, t3 - t0], grads)
     };
 
-    let mut keep = None;
-    step(&mut keep);
-    keep = None;
+    drop(step());
     if forever {
         loop {
-            step(&mut keep);
-            keep = None;
+            drop(step());
         }
     }
-    let (mut f, mut b, mut o, mut tot) = (vec![], vec![], vec![], vec![]);
+    let mut times: [Vec<Duration>; 4] = Default::default();
     for _ in 0..steps {
-        let (tf, tb, to) = step(&mut keep);
-        keep = None;
-        f.push(tf);
-        b.push(tb);
-        o.push(to);
-        tot.push(tf + tb + to);
+        let (ts, grads) = step();
+        drop(grads);
+        for (slot, dt) in times.iter_mut().zip(ts) {
+            slot.push(dt);
+        }
     }
-    summary("forward", f);
-    summary("backward", b);
-    summary("sgd", o);
-    summary("total", tot);
+    for (name, mut v) in ["forward", "backward", "sgd", "total"].into_iter().zip(times) {
+        v.sort();
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        println!("  {name:<9} best {:8.1} ms   median {:8.1} ms", ms(v[0]), ms(v[v.len() / 2]));
+    }
 }

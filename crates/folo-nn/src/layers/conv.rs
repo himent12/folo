@@ -28,6 +28,18 @@ pub struct Conv2dConfig {
     pub bias: bool,
 }
 
+macro_rules! config_setters {
+    ($( $(#[$attr:meta])* $name:ident: $ty:ty; )*) => {
+        $(
+            $(#[$attr])*
+            pub fn $name(mut self, v: $ty) -> Self {
+                self.$name = v;
+                self
+            }
+        )*
+    };
+}
+
 impl Conv2dConfig {
     /// `in → out` with `k × k` kernel, stride 1, padding `k / 2`, dilation 1, 1 group, with bias.
     pub fn new(in_channels: usize, out_channels: usize, kernel: usize) -> Self {
@@ -43,34 +55,17 @@ impl Conv2dConfig {
         }
     }
 
-    /// Set the stride.
-    pub fn stride(mut self, s: usize) -> Self {
-        self.stride = s;
-        self
-    }
-
-    /// Set the padding.
-    pub fn padding(mut self, p: usize) -> Self {
-        self.padding = p;
-        self
-    }
-
-    /// Set the dilation.
-    pub fn dilation(mut self, d: usize) -> Self {
-        self.dilation = d;
-        self
-    }
-
-    /// Set the number of groups.
-    pub fn groups(mut self, g: usize) -> Self {
-        self.groups = g;
-        self
-    }
-
-    /// Enable or disable the bias.
-    pub fn bias(mut self, on: bool) -> Self {
-        self.bias = on;
-        self
+    config_setters! {
+        /// Set the stride.
+        stride: usize;
+        /// Set the padding.
+        padding: usize;
+        /// Set the dilation.
+        dilation: usize;
+        /// Set the number of groups.
+        groups: usize;
+        /// Enable or disable the bias.
+        bias: bool;
     }
 
     /// Weight shape `[out, in / groups, k, k]`.

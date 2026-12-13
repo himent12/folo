@@ -199,17 +199,38 @@ fn for_each_batch_slice(
     Ok(())
 }
 
-fn tensor_inv_alpha(alpha: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
+fn apply_scaled_update(x: &Tensor, mat: &Tensor, batch: usize, k: f32, inv_as: &[f32]) -> Result<()> {
+    let bx = mat.matmul(x)?;
+    for_each_batch_slice(x, &bx, batch, |bi, x_b, bx_b| axpby_slice(x_b, bx_b, k * inv_as[bi], inv_as[bi]))
+}
+
+fn tensor_inv_alpha(
+    src: &Tensor,
+    norm: &Tensor,
+    eps_s: Option<&Tensor>,
+    sqrts: usize,
+) -> Result<(Tensor, Tensor, Tensor)> {
+    let mut alpha = src.square()?.sum([1, 2], true)?;
+    for _ in 0..sqrts {
+        alpha = alpha.sqrt()?;
+    }
+    let alpha = alpha.add(&eps_s.expect("s4 enabled").div(norm)?)?;
     let zeros = Tensor::zeros_with(alpha.shape(), DType::F32, alpha.device())?;
     let inv_a = alpha.eq_scalar(0.0)?.where_cond(&zeros, &alpha.recip()?)?;
     let ia2 = inv_a.square()?;
     Ok((inv_a, ia2.clone(), ia2.square()?))
 }
 
+fn tensor_step_x(x: &Tensor, bm: &Tensor, k: f32, inv_a: Option<&Tensor>) -> Result<Tensor> {
+    match inv_a {
+        Some(ia) => Ok(x.mul(&ia.mul_scalar(k)?)?.add(&bm.matmul(x)?.mul(ia)?)?),
+        None => Ok(x.mul_scalar(k)?.add(&bm.matmul(x)?)?),
+    }
+}
+
 fn ortho_cpu_batch(x: &mut Tensor, rmax: usize, ortho: MuonOrtho) -> Result<()> {
-    let batch = x.dims()[0];
+    let (batch, use_s4) = (x.dims()[0], ortho.schatten4());
     let stride = x.numel() / batch;
-    let use_s4 = ortho.schatten4();
     let (norms, eps_ss) = x.update_f32(|xs| ortho_normalize_batch(xs, batch, stride, use_s4, NS_EPS))?;
     if let Some(cs9) = ortho.cs9_schedule() {
         for (step, &(gamma, delta, eta, xi, c4)) in cs9.iter().enumerate() {
@@ -228,20 +249,10 @@ fn ortho_cpu_batch(x: &mut Tensor, rmax: usize, ortho: MuonOrtho) -> Result<()> 
                 for_each_batch_slice(&s2, &am, batch, |bi, s2_b, am_b| {
                     axpby_slice(s2_b, am_b, c4, eta * inv_as[bi] * inv_as[bi]);
                 })?;
-                let bx = s2.matmul(x)?;
-                for_each_batch_slice(x, &bx, batch, |bi, x_b, bx_b| {
-                    axpby_slice(x_b, bx_b, xi * inv_as[bi], inv_as[bi]);
-                })?;
+                apply_scaled_update(x, &s2, batch, xi, &inv_as)?;
             } else {
-                let am_stride = aa.numel() / batch;
-                am.with_f32_slice(|am_s| {
-                    aa.update_f32(|aa_s| {
-                        axpby_slice(aa_s, am_s, 1.0, gamma);
-                        for bi in 0..batch {
-                            add_diag(&mut aa_s[bi * am_stride..(bi + 1) * am_stride], rmax, delta);
-                        }
-                    })
-                })??;
+                axpby_whole(&aa, &am, 1.0, gamma)?;
+                aa.update_f32(|s| s.chunks_exact_mut(rmax * rmax).for_each(|b| add_diag(b, rmax, delta)))?;
                 let s2 = aa.matmul(&aa)?;
                 axpby_whole(&s2, &am, c4, eta)?;
                 axpby_whole(x, &s2.matmul(x)?, xi, 1.0)?;
@@ -260,10 +271,7 @@ fn ortho_cpu_batch(x: &mut Tensor, rmax: usize, ortho: MuonOrtho) -> Result<()> 
                 axpby_slice(aa_b, am_b, c * inv_a4, b * inv_a2);
                 inv_as.push(inv_a);
             })?;
-            let bx = aa.matmul(x)?;
-            for_each_batch_slice(x, &bx, batch, |bi, x_b, bx_b| {
-                axpby_slice(x_b, bx_b, a * inv_as[bi], inv_as[bi]);
-            })?;
+            apply_scaled_update(x, &aa, batch, a, &inv_as)?;
         } else {
             axpby_whole(&aa, &am, c, b)?;
             axpby_whole(x, &aa.matmul(x)?, a, 1.0)?;
@@ -294,39 +302,28 @@ fn ortho_tensor_batch(mut x: Tensor, rmax: usize, ortho: MuonOrtho) -> Result<Te
         for (step, &(gamma, delta, eta, xi, c4)) in cs9.iter().enumerate() {
             let am = x.matmul(&x.transpose(1, 2)?.contiguous()?)?;
             let a2 = am.matmul(&am)?;
-            if step == 0 {
-                let alpha = a2
-                    .square()?
-                    .sum([1, 2], true)?
-                    .sqrt()?
-                    .sqrt()?
-                    .sqrt()?
-                    .add(&eps_s.as_ref().unwrap().div(&norm)?)?;
-                let (inv_a, ia2, ia4) = tensor_inv_alpha(&alpha)?;
+            let (bm, inv_a) = if step == 0 {
+                let (inv_a, ia2, ia4) = tensor_inv_alpha(&a2, &norm, eps_s.as_ref(), 3)?;
                 let s0 =
                     eye.mul_scalar(delta)?.add(&am.mul(&ia2.mul_scalar(gamma)?)?)?.add(&a2.mul(&ia4)?)?;
-                let bm = am.mul(&ia2.mul_scalar(eta)?)?.add(&s0.matmul(&s0)?.mul_scalar(c4)?)?;
-                x = x.mul(&inv_a.mul_scalar(xi)?)?.add(&bm.matmul(&x)?.mul(&inv_a)?)?;
+                (am.mul(&ia2.mul_scalar(eta)?)?.add(&s0.matmul(&s0)?.mul_scalar(c4)?)?, Some(inv_a))
             } else {
                 let sm = eye.mul_scalar(delta)?.add(&am.mul_scalar(gamma)?)?.add(&a2)?;
-                let bm = am.mul_scalar(eta)?.add(&sm.matmul(&sm)?.mul_scalar(c4)?)?;
-                x = x.mul_scalar(xi)?.add(&bm.matmul(&x)?)?;
-            }
+                (am.mul_scalar(eta)?.add(&sm.matmul(&sm)?.mul_scalar(c4)?)?, None)
+            };
+            x = tensor_step_x(&x, &bm, xi, inv_a.as_ref())?;
         }
         return Ok(x);
     }
     for (step, &(a, b, c)) in ortho.schedule().iter().enumerate() {
         let am = x.matmul(&x.transpose(1, 2)?.contiguous()?)?;
-        if step == 0 && use_s4 {
-            let alpha =
-                am.square()?.sum([1, 2], true)?.sqrt()?.sqrt()?.add(&eps_s.as_ref().unwrap().div(&norm)?)?;
-            let (inv_a, ia2, ia4) = tensor_inv_alpha(&alpha)?;
-            let bm = am.mul(&ia2.mul_scalar(b)?)?.add(&am.matmul(&am)?.mul(&ia4.mul_scalar(c)?)?)?;
-            x = x.mul(&inv_a.mul_scalar(a)?)?.add(&bm.matmul(&x)?.mul(&inv_a)?)?;
+        let (bm, inv_a) = if step == 0 && use_s4 {
+            let (inv_a, ia2, ia4) = tensor_inv_alpha(&am, &norm, eps_s.as_ref(), 2)?;
+            (am.mul(&ia2.mul_scalar(b)?)?.add(&am.matmul(&am)?.mul(&ia4.mul_scalar(c)?)?)?, Some(inv_a))
         } else {
-            let bm = am.mul_scalar(b)?.add(&am.matmul(&am)?.mul_scalar(c)?)?;
-            x = x.mul_scalar(a)?.add(&bm.matmul(&x)?)?;
-        }
+            (am.mul_scalar(b)?.add(&am.matmul(&am)?.mul_scalar(c)?)?, None)
+        };
+        x = tensor_step_x(&x, &bm, a, inv_a.as_ref())?;
     }
     Ok(x)
 }

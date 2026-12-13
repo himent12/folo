@@ -77,20 +77,19 @@ fn to_optim_step(c: AdamWParams) -> OptimStep {
 }
 
 fn zero_state(groups: &[ParamGroup]) -> Result<Vec<Vec<(Tensor, Tensor)>>> {
-    groups
-        .iter()
-        .map(|g| {
-            g.params
-                .iter()
-                .map(|(_, p)| {
-                    Ok((
-                        Tensor::zeros_with(p.shape(), DType::F32, p.device())?,
-                        Tensor::zeros_with(p.shape(), DType::F32, p.device())?,
-                    ))
-                })
-                .collect()
-        })
-        .collect()
+    let z = |p: &Tensor| Tensor::zeros_with(p.shape(), DType::F32, p.device());
+    groups.iter().map(|g| g.params.iter().map(|(_, p)| Ok((z(p)?, z(p)?))).collect()).collect()
+}
+
+fn check_step_bounds(map: &BTreeMap<String, u64>, step: u64, prefix: &str, label: &str) -> Result<()> {
+    for (name, &s) in map {
+        if s > step {
+            return Err(Error::Load(format!(
+                "{prefix}: `param_steps[{name}]` ({s}) exceeds {label} ({step})"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn update(p: &Tensor, g: &Tensor, m: &Tensor, v: &Tensor, c: AdamWParams, cautious: bool) -> Result<()> {
@@ -199,19 +198,14 @@ impl Optimizer for AdamW {
         if c.kind == OptimKind::AdamW && !c.param_steps.is_empty() {
             let known: HashSet<&str> =
                 self.groups.iter().flat_map(|g| g.params.iter().map(|(n, _)| n.as_str())).collect();
-            for (name, &s) in &c.param_steps {
+            for name in c.param_steps.keys() {
                 if !known.contains(name.as_str()) {
                     return Err(Error::Load(format!(
                         "folo.optim: `param_steps` names `{name}`, which is not a parameter of this run"
                     )));
                 }
-                if s > c.step {
-                    return Err(Error::Load(format!(
-                        "folo.optim: `param_steps[{name}]` ({s}) exceeds optimizer step ({})",
-                        c.step
-                    )));
-                }
             }
+            check_step_bounds(&c.param_steps, c.step, "folo.optim", "optimizer step")?;
         }
         apply_group_contract(self, c)?;
         self.loaded_param_steps = (!c.param_steps.is_empty()).then(|| (c.step, c.param_steps.clone()));
@@ -247,13 +241,7 @@ impl Optimizer for AdamW {
                     "AdamW state: step ({step}) disagrees with contract step ({expected_step}) for `param_steps`"
                 )));
             }
-            for (name, &s) in map {
-                if s > step {
-                    return Err(Error::Load(format!(
-                        "AdamW state: `param_steps[{name}]` ({s}) exceeds step ({step})"
-                    )));
-                }
-            }
+            check_step_bounds(map, step, "AdamW state", "step")?;
         }
         let loaded = collect_state(
             &self.groups,
@@ -269,14 +257,12 @@ impl Optimizer for AdamW {
             let dst = if k == 0 { &fresh[gi][pi].0 } else { &fresh[gi][pi].1 };
             dst.copy_from(&t.to_device(dst.device())?)?;
         }
+        let ov = overrides.as_ref().map(|(_, m)| m);
         self.param_steps = self
             .groups
             .iter()
             .map(|g| {
-                g.params
-                    .iter()
-                    .map(|(n, _)| overrides.as_ref().and_then(|(_, m)| m.get(n).copied()).unwrap_or(step))
-                    .collect()
+                g.params.iter().map(|(n, _)| ov.and_then(|m| m.get(n).copied()).unwrap_or(step)).collect()
             })
             .collect();
         self.state = fresh;

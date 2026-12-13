@@ -45,18 +45,10 @@ impl RunningStats {
 
     fn capture_filtered<M: Module + ?Sized>(model: &M, filter: BufferFilter) -> Result<Self> {
         let _g = no_grad();
-        let (mut saved, mut err) = (Vec::new(), None);
-        visit_float_buffers(model, filter, &mut |b| {
-            if err.is_none() {
-                match allocate_copy(b) {
-                    Ok(copy) => saved.push((b.clone(), copy)),
-                    Err(e) => err = Some(e),
-                }
-            }
-        });
-        if let Some(e) = err {
-            return Err(e);
-        }
+        let saved = collect_float_buffers(model, filter)
+            .into_iter()
+            .map(|b| Ok((b.clone(), allocate_copy(&b)?)))
+            .collect::<Result<_>>()?;
         Ok(Self { saved })
     }
 
@@ -134,12 +126,7 @@ impl RunningStats {
     }
 
     fn all_finite_filtered<M: Module + ?Sized>(model: &M, filter: BufferFilter) -> Result<bool> {
-        let mut bufs = Vec::new();
-        visit_float_buffers(model, filter, &mut |b| {
-            if b.dtype() == DType::F32 {
-                bufs.push(b.clone());
-            }
-        });
+        let bufs = collect_float_buffers(model, filter);
         let Some(device) = check_cpu_collect_device(bufs.iter())? else { return Ok(false) };
         device_f32_all_finite(&device)
     }
@@ -152,20 +139,25 @@ enum BufferFilter {
     EvalOnly,
 }
 
-fn visit_float_buffers<M: Module + ?Sized>(model: &M, filter: BufferFilter, f: &mut dyn FnMut(&Tensor)) {
-    let include_own = match filter {
-        BufferFilter::All => true,
-        BufferFilter::TrainingOnly => model.mode().is_none_or(Mode::is_training),
-        BufferFilter::EvalOnly => model.mode().is_some_and(|m| !m.is_training()),
-    };
-    if include_own {
-        model.visit_tensors(&mut |_, t, kind| {
-            if kind == TensorKind::Buffer && t.dtype().is_float() {
-                f(t);
-            }
-        });
+fn collect_float_buffers<M: Module + ?Sized>(model: &M, filter: BufferFilter) -> Vec<Tensor> {
+    fn visit<M: Module + ?Sized>(model: &M, filter: BufferFilter, out: &mut Vec<Tensor>) {
+        let include = match filter {
+            BufferFilter::All => true,
+            BufferFilter::TrainingOnly => model.mode().is_none_or(Mode::is_training),
+            BufferFilter::EvalOnly => model.mode().is_some_and(|m| !m.is_training()),
+        };
+        if include {
+            model.visit_tensors(&mut |_, t, kind| {
+                if kind == TensorKind::Buffer && t.dtype().is_float() {
+                    out.push(t.clone());
+                }
+            });
+        }
+        model.visit_children(&mut |_, child| visit(child, filter, out));
     }
-    model.visit_children(&mut |_, child| visit_float_buffers(child, filter, f));
+    let mut out = Vec::new();
+    visit(model, filter, &mut out);
+    out
 }
 
 /// Check every CPU `F32` buffer immediately (`Ok(None)` if any is non-finite) and collect non-empty device `F32` ones.
@@ -215,18 +207,10 @@ fn device_group_finite_scalar(group: &[&Tensor]) -> Result<Tensor> {
         return Ok(partials.max_all()?);
     }
     let flat: Vec<Tensor> = group.iter().map(|b| Ok(b.flatten_all()?)).collect::<Result<_>>()?;
-    let refs: Vec<&Tensor> = flat.iter().collect();
-    Ok(Tensor::cat(&refs, 0)?.mul_scalar(0.0)?.sum_all()?)
+    Ok(Tensor::cat(&flat, 0)?.mul_scalar(0.0)?.sum_all()?)
 }
 
 fn device_f32_all_finite(bufs: &[&Tensor]) -> Result<bool> {
-    if bufs.is_empty() {
-        return Ok(true);
-    }
-    let _g = no_grad();
-    if let Some(partials) = Tensor::norm_partials_many(bufs, NormReduce::AbsMax, None)? {
-        return Ok(partials.max_all()?.item::<f32>()?.is_finite());
-    }
     let mut remaining: Vec<&Tensor> = bufs.to_vec();
     while !remaining.is_empty() {
         let dev = remaining[0].device();

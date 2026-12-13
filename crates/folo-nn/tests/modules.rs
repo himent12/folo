@@ -5,6 +5,10 @@ use folo_core::testing::{GradCheck, grad_check_with};
 use folo_core::{Tensor, no_grad};
 use folo_nn::*;
 
+fn f32s(t: &Tensor) -> Vec<f32> {
+    t.to_vec::<f32>().unwrap()
+}
+
 fn close(a: &[f32], b: &[f64], tol: f64) {
     assert_eq!(a.len(), b.len());
     for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
@@ -18,9 +22,13 @@ fn assert_max_diff(a: &[f32], b: &[f32], tol: f32, label: &str) {
     assert!(worst <= tol, "{label}: max diff {worst}");
 }
 
-fn no_grad_fwd(m: &dyn Layer, x: &Tensor) -> Tensor {
+fn no_grad_run<R>(f: impl FnOnce() -> R) -> R {
     let _g = no_grad();
-    m.forward(x).unwrap()
+    f()
+}
+
+fn no_grad_fwd(m: &dyn Layer, x: &Tensor) -> Tensor {
+    no_grad_run(|| m.forward(x).unwrap())
 }
 
 fn core(e: Error) -> folo_core::Error {
@@ -82,8 +90,8 @@ fn names_order_counts_and_modes() {
     assert!(model.is_training());
 
     let again = ConvBnAct::new(3, 16, 3, 2, 1, Activation::Silu, &mut Rng::seed(0));
-    let first = model.named_parameters()[0].1.to_vec::<f32>().unwrap();
-    assert_eq!(again.conv.weight.to_vec::<f32>().unwrap(), first);
+    let first = f32s(&model.named_parameters()[0].1);
+    assert_eq!(f32s(&again.conv.weight), first);
     assert!(first.iter().all(|v| v.abs() <= 1.0 / 27f32.sqrt()));
 }
 
@@ -91,34 +99,34 @@ fn names_order_counts_and_modes() {
 fn simple_layers() {
     let x = Tensor::from_vec((0..32).map(|v| v as f32).collect(), [1, 2, 4, 4]).unwrap();
     let up = Upsample::nearest(2).forward(&x).unwrap();
-    assert_eq!((up.dims(), &up.to_vec::<f32>().unwrap()[..4]), (&[1, 2, 8, 8][..], &[0., 0., 1., 1.][..]));
+    assert_eq!((up.dims(), &f32s(&up)[..4]), (&[1, 2, 8, 8][..], &[0., 0., 1., 1.][..]));
     let mp = MaxPool2d::new(5, 1, 2).forward(&x).unwrap();
-    assert_eq!((mp.dims(), mp.to_vec::<f32>().unwrap()[0]), (&[1, 2, 4, 4][..], 10.0));
+    assert_eq!((mp.dims(), f32s(&mp)[0]), (&[1, 2, 4, 4][..], 10.0));
     assert_eq!(Concat::channels().forward(&[&x, &mp]).unwrap().dims(), &[1, 4, 4, 4]);
-    assert_eq!(Identity.forward(&x).unwrap().to_vec::<f32>().unwrap(), x.to_vec::<f32>().unwrap());
+    assert_eq!(f32s(&Identity.forward(&x).unwrap()), f32s(&x));
 
     let a = Tensor::from_slice(&[-1.0f32, 2.0], [2]).unwrap();
-    assert_eq!(Activation::LeakyRelu(0.1).forward(&a).unwrap().to_vec::<f32>().unwrap(), [-0.1, 2.0]);
-    assert_eq!(Activation::Relu.forward(&a).unwrap().to_vec::<f32>().unwrap(), [0.0, 2.0]);
+    assert_eq!(f32s(&Activation::LeakyRelu(0.1).forward(&a).unwrap()), [-0.1, 2.0]);
+    assert_eq!(f32s(&Activation::Relu.forward(&a).unwrap()), [0.0, 2.0]);
     close(
-        &Activation::Silu.forward(&a).unwrap().to_vec::<f32>().unwrap(),
+        &f32s(&Activation::Silu.forward(&a).unwrap()),
         &[-1.0 / (1.0 + 1f64.exp()), 2.0 / (1.0 + (-2f64).exp())],
         1e-6,
     );
+
     let mut rng = Rng::seed(3);
     let lin = Linear::new(4, 3, true, &mut rng);
     let y = lin.forward(&Tensor::ones([2, 5, 4])).unwrap();
     assert_eq!(y.dims(), &[2, 5, 3]);
-    let (w, b) = (lin.weight.to_vec2::<f32>().unwrap(), lin.bias.as_ref().unwrap().to_vec::<f32>().unwrap());
+    let (w, b) = (lin.weight.to_vec2::<f32>().unwrap(), f32s(lin.bias.as_ref().unwrap()));
     let want: Vec<f64> = (0..3).map(|o| w[o].iter().map(|&v| v as f64).sum::<f64>() + b[o] as f64).collect();
-    close(&y.to_vec::<f32>().unwrap()[..3], &want, 1e-6);
+    close(&f32s(&y)[..3], &want, 1e-6);
     assert!(Conv2d::try_new(Conv2dConfig::new(3, 4, 3).groups(2), &mut rng).is_err());
 }
 
 #[test]
 fn conv2d_grad_check_groups_stride_dilation() {
-    let mut rng = Rng::seed(1);
-    let opts = GradCheck { max_checks: 24, ..Default::default() };
+    let (mut rng, opts) = (Rng::seed(1), GradCheck { max_checks: 24, ..Default::default() });
     for cfg in [
         Conv2dConfig::new(4, 6, 3).stride(2).groups(2),
         Conv2dConfig::new(4, 4, 3).groups(4).padding(2).dilation(2),
@@ -144,8 +152,7 @@ fn conv2d_grad_check_groups_stride_dilation() {
 
 #[test]
 fn batchnorm_and_conv_block_grad_check_in_train_mode() {
-    let mut rng = Rng::seed(2);
-    let opts = GradCheck { max_checks: 32, ..Default::default() };
+    let (mut rng, opts) = (Rng::seed(2), GradCheck { max_checks: 32, ..Default::default() });
     let mk_bn = |c, w: &Tensor, b: &Tensor| {
         BatchNorm2d::from_tensors(
             w.clone(),
@@ -184,27 +191,26 @@ fn batchnorm_and_conv_block_grad_check_in_train_mode() {
 #[test]
 fn batchnorm_hand_computed_train_and_eval() {
     let bn = BatchNorm2d::new(1);
-    {
-        let _g = no_grad();
+    no_grad_run(|| {
         bn.weight.fill_assign(2.0).unwrap();
         bn.bias.fill_assign(0.5).unwrap();
-    }
+    });
     let x = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0], [2, 1, 1, 2]).unwrap();
     close(
-        &bn.forward(&x).unwrap().to_vec::<f32>().unwrap(),
+        &f32s(&bn.forward(&x).unwrap()),
         &[-2.1822089039291006, -0.3940696346430336, 1.3940696346430337, 3.1822089039291006],
         1e-6,
     );
-    close(&bn.running_mean.to_vec::<f32>().unwrap(), &[0.075], 1e-7);
-    close(&bn.running_var.to_vec::<f32>().unwrap(), &[1.02], 1e-7);
+    close(&f32s(&bn.running_mean), &[0.075], 1e-7);
+    close(&f32s(&bn.running_var), &[1.02], 1e-7);
     bn.eval();
-    let rm = bn.running_mean.to_vec::<f32>().unwrap();
+    let rm = f32s(&bn.running_mean);
     close(
-        &bn.forward(&x).unwrap().to_vec::<f32>().unwrap(),
+        &f32s(&bn.forward(&x).unwrap()),
         &[2.3308756862901383, 4.310200752549747, 6.289525818809356, 8.268850885068964],
         1e-6,
     );
-    assert_eq!(bn.running_mean.to_vec::<f32>().unwrap(), rm);
+    assert_eq!(f32s(&bn.running_mean), rm);
     bn.train();
     assert!(bn.forward(&Tensor::ones([1, 1, 1, 1])).is_err());
     assert!(bn.forward(&Tensor::ones([1, 2, 2, 2])).is_err());
@@ -215,11 +221,9 @@ fn running_stats_guard_restores_after_non_finite_batch() {
     let mut rng = Rng::seed(4);
     let m = Sequential::new().push_named("a", ConvBnAct::new(2, 3, 3, 1, 1, Activation::Silu, &mut rng));
     m.forward(&Tensor::randn([2, 2, 4, 4], 0.0, 1.0, &mut rng)).unwrap();
-    let bufs = |m: &Sequential| {
-        m.named_buffers().iter().map(|(_, t)| t.to_vec::<f32>().unwrap()).collect::<Vec<_>>()
-    };
+    let bufs = |m: &Sequential| m.named_buffers().iter().map(|(_, t)| f32s(t)).collect::<Vec<_>>();
     let (before, snap) = (bufs(&m), RunningStats::capture(&m).unwrap());
-    let mut bad = Tensor::randn([2, 2, 4, 4], 0.0, 1.0, &mut rng).to_vec::<f32>().unwrap();
+    let mut bad = f32s(&Tensor::randn([2, 2, 4, 4], 0.0, 1.0, &mut rng));
     bad[5] = f32::NAN;
     m.forward(&Tensor::from_vec(bad, [2, 2, 4, 4]).unwrap()).unwrap();
     assert!(!RunningStats::all_finite(&m).unwrap());
@@ -235,40 +239,28 @@ fn fused_conv_matches_unfused_eval() {
         for _ in 0..3 {
             blk.forward(&Tensor::randn([2, 8, 6, 6], 0.5, 2.0, &mut rng)).unwrap();
         }
-        {
+        no_grad_run(|| {
             let bn = blk.bn.as_ref().unwrap();
-            let _g = no_grad();
             bn.weight.copy_from(&Tensor::rand_uniform([8], 0.5, 1.5, &mut rng)).unwrap();
             bn.bias.copy_from(&Tensor::rand_uniform([8], -0.5, 0.5, &mut rng)).unwrap();
-        }
+        });
         blk.eval();
         let x = Tensor::randn([2, 8, 6, 6], 0.0, 1.0, &mut rng);
-        let want = {
-            let _g = no_grad();
-            blk.act
-                .forward(&blk.bn.as_ref().unwrap().forward(&blk.conv.forward(&x).unwrap()).unwrap())
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap()
-        };
-        assert_max_diff(
-            &no_grad_fwd(&blk, &x).to_vec::<f32>().unwrap(),
-            &want,
-            1e-5,
-            &format!("k{k} s{s} g{g} fold"),
-        );
+        let want = no_grad_run(|| {
+            f32s(
+                &blk.act
+                    .forward(&blk.bn.as_ref().unwrap().forward(&blk.conv.forward(&x).unwrap()).unwrap())
+                    .unwrap(),
+            )
+        });
+        assert_max_diff(&f32s(&no_grad_fwd(&blk, &x)), &want, 1e-5, &format!("k{k} s{s} g{g} fold"));
         blk.fuse_().unwrap();
         assert!(blk.is_fused());
         assert_eq!(
             blk.named_tensors().into_iter().map(|t| t.name).collect::<Vec<_>>(),
             ["conv.weight", "conv.bias"]
         );
-        assert_max_diff(
-            &no_grad_fwd(&blk, &x).to_vec::<f32>().unwrap(),
-            &want,
-            1e-5,
-            &format!("k{k} s{s} g{g} fused"),
-        );
+        assert_max_diff(&f32s(&no_grad_fwd(&blk, &x)), &want, 1e-5, &format!("k{k} s{s} g{g} fused"));
     }
 }
 
@@ -276,12 +268,7 @@ fn fused_conv_matches_unfused_eval() {
 fn linear_cpu_no_grad_fast_path_matches_grad_path() {
     let mut rng = Rng::seed(9);
     let check = |lin: &Linear, x: &Tensor, tag: &str| {
-        assert_max_diff(
-            &lin.forward(x).unwrap().to_vec::<f32>().unwrap(),
-            &no_grad_fwd(lin, x).to_vec::<f32>().unwrap(),
-            1e-5,
-            tag,
-        );
+        assert_max_diff(&f32s(&lin.forward(x).unwrap()), &f32s(&no_grad_fwd(lin, x)), 1e-5, tag);
     };
     for (has_bias, shape) in
         [(true, vec![5, 16]), (false, vec![5, 16]), (true, vec![2, 4, 16]), (false, vec![2, 3, 16])]

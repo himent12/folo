@@ -16,77 +16,60 @@ use crate::{Error, Result};
 /// Largest accepted header (`N`), in bytes.
 pub const MAX_HEADER: u64 = 100_000_000;
 
-/// Safetensors element type (`FileDType::to_core` maps the five FOLO supports).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(missing_docs)]
-pub enum FileDType {
-    Bool,
-    U8,
-    I8,
-    F8E5M2,
-    F8E4M3,
-    I16,
-    U16,
-    F16,
-    BF16,
-    I32,
-    U32,
-    F32,
-    F64,
-    I64,
-    U64,
+macro_rules! file_dtypes {
+    ($($var:ident => ($name:literal, $size:literal)),+ $(,)?) => {
+        /// Safetensors element type (`FileDType::to_core` maps the five FOLO supports).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[allow(missing_docs)]
+        pub enum FileDType { $($var),+ }
+
+        impl FileDType {
+            /// Header spelling (`"F32"`, `"BF16"`, ...).
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$var => $name),+ }
+            }
+
+            /// Parse a header spelling.
+            pub fn parse(s: &str) -> Option<Self> {
+                match s { $($name => Some(Self::$var)),+, _ => None }
+            }
+
+            /// Bytes per element.
+            pub fn size(self) -> usize {
+                match self { $(Self::$var => $size),+ }
+            }
+
+            /// The folo-core dtype (`F32`, `F16`, `I64`, `U8`, `U32`).
+            pub fn to_core(self) -> Option<DType> {
+                Some(match self {
+                    Self::F32 => DType::F32,
+                    Self::F16 => DType::F16,
+                    Self::I64 => DType::I64,
+                    Self::U8 => DType::U8,
+                    Self::U32 => DType::U32,
+                    _ => return None,
+                })
+            }
+
+            /// The file dtype of a folo-core dtype.
+            pub fn from_core(d: DType) -> Self {
+                match d {
+                    DType::F32 => Self::F32,
+                    DType::F16 => Self::F16,
+                    DType::I64 => Self::I64,
+                    DType::U8 => Self::U8,
+                    DType::U32 => Self::U32,
+                }
+            }
+        }
+    };
 }
 
-impl FileDType {
-    const TABLE: [(Self, &'static str, usize); 15] = [
-        (Self::Bool, "BOOL", 1),
-        (Self::U8, "U8", 1),
-        (Self::I8, "I8", 1),
-        (Self::F8E5M2, "F8_E5M2", 1),
-        (Self::F8E4M3, "F8_E4M3", 1),
-        (Self::I16, "I16", 2),
-        (Self::U16, "U16", 2),
-        (Self::F16, "F16", 2),
-        (Self::BF16, "BF16", 2),
-        (Self::I32, "I32", 4),
-        (Self::U32, "U32", 4),
-        (Self::F32, "F32", 4),
-        (Self::F64, "F64", 8),
-        (Self::I64, "I64", 8),
-        (Self::U64, "U64", 8),
-    ];
-    const CORE: [(Self, DType); 5] = [
-        (Self::F32, DType::F32),
-        (Self::F16, DType::F16),
-        (Self::I64, DType::I64),
-        (Self::U8, DType::U8),
-        (Self::U32, DType::U32),
-    ];
-
-    /// Header spelling (`"F32"`, `"BF16"`, ...).
-    pub fn as_str(self) -> &'static str {
-        Self::TABLE.iter().find(|(d, _, _)| *d == self).expect("all variants in TABLE").1
-    }
-
-    /// Parse a header spelling.
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::TABLE.iter().find(|(_, name, _)| *name == s).map(|(d, _, _)| *d)
-    }
-
-    /// Bytes per element.
-    pub fn size(self) -> usize {
-        Self::TABLE.iter().find(|(d, _, _)| *d == self).expect("all variants in TABLE").2
-    }
-
-    /// The folo-core dtype (`F32`, `F16`, `I64`, `U8`, `U32`).
-    pub fn to_core(self) -> Option<DType> {
-        Self::CORE.iter().find(|(f, _)| *f == self).map(|(_, c)| *c)
-    }
-
-    /// The file dtype of a folo-core dtype.
-    pub fn from_core(d: DType) -> Self {
-        Self::CORE.iter().find(|(_, c)| *c == d).expect("all core dtypes in CORE").0
-    }
+file_dtypes! {
+    Bool => ("BOOL", 1), U8 => ("U8", 1), I8 => ("I8", 1), F8E5M2 => ("F8_E5M2", 1), F8E4M3 => ("F8_E4M3", 1),
+    I16 => ("I16", 2), U16 => ("U16", 2), F16 => ("F16", 2), BF16 => ("BF16", 2),
+    I32 => ("I32", 4), U32 => ("U32", 4), F32 => ("F32", 4),
+    F64 => ("F64", 8), I64 => ("I64", 8), U64 => ("U64", 8),
 }
 
 /// One tensor entry of a parsed header.
@@ -176,23 +159,21 @@ impl Container {
         let data_len = file_len - data_start as u64;
         let mut tensors = Vec::with_capacity(raw.entries.len());
         for (name, r) in raw.entries {
-            let dtype = FileDType::parse(&r.dtype)
-                .ok_or_else(|| Error::Format(format!("tensor `{name}`: unknown dtype `{}`", r.dtype)))?;
+            let err = |msg: String| Error::Format(format!("tensor `{name}`: {msg}"));
+            let dtype =
+                FileDType::parse(&r.dtype).ok_or_else(|| err(format!("unknown dtype `{}`", r.dtype)))?;
             let (mut numel, mut extent, mut shape) = (1usize, 1usize, Vec::with_capacity(r.shape.len()));
             for &d in &r.shape {
-                let d = usize::try_from(d)
-                    .map_err(|_| Error::Format(format!("tensor `{name}`: dimension {d} is too large")))?;
-                let ov = || Error::Format(format!("tensor `{name}`: shape overflows"));
+                let d = usize::try_from(d).map_err(|_| err(format!("dimension {d} is too large")))?;
+                let ov = || err("shape overflows".into());
                 numel = numel.checked_mul(d).ok_or_else(ov)?;
                 extent = extent.checked_mul(d.max(1)).ok_or_else(ov)?;
                 shape.push(d);
             }
-            let nbytes = numel
-                .checked_mul(dtype.size())
-                .ok_or_else(|| Error::Format(format!("tensor `{name}`: size overflows")))?;
+            let nbytes = numel.checked_mul(dtype.size()).ok_or_else(|| err("size overflows".into()))?;
             let [b, e] = r.data_offsets;
             let (Ok(b), Ok(e)) = (usize::try_from(b), usize::try_from(e)) else {
-                return Err(Error::Format(format!("tensor `{name}`: invalid data_offsets [{b}, {e}]")));
+                return Err(err(format!("invalid data_offsets [{b}, {e}]")));
             };
             ensure_err!(b <= e, Format, "tensor `{name}`: invalid data_offsets [{b}, {e}]");
             ensure_err!(
@@ -458,9 +439,7 @@ mod tests {
         ] {
             assert!(Container::parse(&file(h, d)).is_err(), "accepted {h}");
         }
-        let mut huge = (MAX_HEADER + 1).to_le_bytes().to_vec();
-        huge.push(b'{');
-        assert!(Container::parse(&huge).is_err());
+        assert!(Container::parse(&[(MAX_HEADER + 1).to_le_bytes().as_slice(), b"{"].concat()).is_err());
 
         let z = file(
             r#"{"s":{"dtype":"I64","shape":[],"data_offsets":[0,8]},"z":{"dtype":"F32","shape":[0,3],"data_offsets":[8,8]}}"#,
@@ -498,16 +477,18 @@ mod tests {
         );
         let (whole, header) = (Container::parse(&ok).unwrap(), read(&ok).unwrap());
         assert_eq!((header.metadata, header.tensors), (whole.metadata, whole.tensors));
-        let mut long = ok.clone();
-        long.push(0);
+        let long = [ok.as_slice(), &[0]].concat();
         for bad in [&long[..], &ok[..ok.len() - 1]] {
             assert!(read(bad).unwrap_err().to_string().contains("data section"));
         }
         assert!(read(&[1, 0, 0]).is_err());
         assert!(read(&file("{}", &[])[..9]).unwrap_err().to_string().contains("runs past the end"));
-        let mut huge = (MAX_HEADER + 1).to_le_bytes().to_vec();
-        huge.push(b'{');
-        assert!(read(&huge).unwrap_err().to_string().contains("limit"));
+        assert!(
+            read(&[(MAX_HEADER + 1).to_le_bytes().as_slice(), b"{"].concat())
+                .unwrap_err()
+                .to_string()
+                .contains("limit")
+        );
         assert!(Container::read_header(&dir.join("missing")).is_err());
     }
 }
