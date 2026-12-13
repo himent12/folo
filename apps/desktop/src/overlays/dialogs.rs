@@ -241,6 +241,7 @@ impl FoloApp {
                 this.delete_files = !this.delete_files;
                 cx.notify();
             });
+            let on_label = toggle.clone();
             let switch = self.switch("del-files", files, window, cx, toggle);
             hstack(16.)
                 .mt(px(4.))
@@ -249,10 +250,7 @@ impl FoloApp {
                     vstack(2.)
                         .id("del-files-label")
                         .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.delete_files = !this.delete_files;
-                            cx.notify();
-                        }))
+                        .on_click(cx.listener(move |this, _, w, cx| on_label(this, w, cx)))
                         .flex_1()
                         .min_w_0()
                         .child(
@@ -383,6 +381,12 @@ impl FoloApp {
                 }))
                 .into_any_element()
         };
+        let opt_hdr = |label: SharedString, optional: bool| {
+            hstack(0.)
+                .justify_between()
+                .child(field_label(&t, label))
+                .when(optional, |d| d.child(text(ty::SM, t.text_tertiary).child("Optional")))
+        };
         let first_secret = p.fields.iter().position(|f| f.secret);
         let rows: Vec<AnyElement> = p
             .fields
@@ -421,14 +425,7 @@ impl FoloApp {
                         .tooltip(crate::controls::tip(tip_url, None))
                 });
                 vstack(6.)
-                    .child(
-                        hstack(0.)
-                            .justify_between()
-                            .child(field_label(&t, field.label.clone()))
-                            .when(!field.required, |d| {
-                                d.child(text(ty::SM, t.text_tertiary).child("Optional"))
-                            }),
-                    )
+                    .child(opt_hdr(field.label.clone().into(), !field.required))
                     .child(control)
                     .when_some(err, |d, e| d.child(danger_wrap(&t, e)))
                     .when(field.help.is_some() || docs.is_some(), |d| {
@@ -462,16 +459,7 @@ impl FoloApp {
                     }),
             )
             .children(rows)
-            .child(
-                vstack(6.)
-                    .child(
-                        hstack(0.)
-                            .justify_between()
-                            .child(field_label(&t, "Name"))
-                            .child(text(ty::SM, t.text_tertiary).child("Optional")),
-                    )
-                    .child(name_box),
-            );
+            .child(vstack(6.).child(opt_hdr("Name".into(), true)).child(name_box));
         let close = act(|this, w, cx| this.close_connect(w, cx));
         let cancel = self.button("cc-cancel", "Cancel", Btn::Secondary, None, window, cx, close.clone());
         let go = self.action_button(

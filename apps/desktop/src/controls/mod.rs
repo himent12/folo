@@ -105,26 +105,45 @@ fn button_shell(
         .child(text(ty::BASE, fg).font_weight(FontWeight::MEDIUM).whitespace_nowrap().child(label))
 }
 
-fn btn_colors(t: &Theme, kind: Btn) -> (Hsla, Hsla, Option<Hsla>, Hsla) {
+fn btn_colors(t: &Theme, kind: Btn) -> (Hsla, Hsla, Option<Hsla>, Hsla, Hsla) {
     match kind {
         Btn::Primary => (
             t.accent_solid,
             t.accent_on,
             Some(if t.is_dark() { folo_ui::transparent_black() } else { t.line_default }),
             t.accent_solid_hover,
+            crate::theme::over(t.accent_solid, folo_ui::hsla(0., 0., 0., 0.14)),
         ),
-        Btn::Secondary => {
-            (t.bg_raised, t.text_primary, Some(t.line_control), crate::theme::over(t.bg_raised, t.bg_hover))
-        }
-        Btn::Danger => (t.danger_muted, t.danger_text, None, crate::theme::alpha(t.danger_solid, 0.2)),
-        Btn::DangerCommit => {
-            (t.danger_muted, t.danger_text, Some(t.danger_solid), crate::theme::alpha(t.danger_solid, 0.2))
-        }
+        Btn::Secondary => (
+            t.bg_raised,
+            t.text_primary,
+            Some(t.line_control),
+            crate::theme::over(t.bg_raised, t.bg_hover),
+            crate::theme::over(t.bg_raised, t.bg_active),
+        ),
+        Btn::Danger => (
+            t.danger_muted,
+            t.danger_text,
+            None,
+            crate::theme::alpha(t.danger_solid, 0.2),
+            crate::theme::alpha(t.danger_solid, 0.28),
+        ),
+        Btn::DangerCommit => (
+            t.danger_muted,
+            t.danger_text,
+            Some(t.danger_solid),
+            crate::theme::alpha(t.danger_solid, 0.2),
+            crate::theme::alpha(t.danger_solid, 0.28),
+        ),
     }
 }
 
 fn switch_box(id: String) -> Stateful<Div> {
     div().id(SharedString::from(id)).w(px(36.)).h(px(28.)).center().flex_none()
+}
+
+fn switch_track() -> Div {
+    div().relative().w(px(30.)).h(px(18.)).flex_none().rounded_full()
 }
 
 // Switches draw their labels outside the control. Only publish known public labels.
@@ -292,12 +311,7 @@ impl FoloApp {
         action: Action,
     ) -> Stateful<Div> {
         let t = theme(cx);
-        let (bg, fg, border, hover) = btn_colors(&t, kind);
-        let pressed = match kind {
-            Btn::Primary => crate::theme::over(t.accent_solid, folo_ui::hsla(0., 0., 0., 0.14)),
-            Btn::Secondary => crate::theme::over(t.bg_raised, t.bg_active),
-            Btn::Danger | Btn::DangerCommit => crate::theme::alpha(t.danger_solid, 0.28),
-        };
+        let (bg, fg, border, hover, pressed) = btn_colors(&t, kind);
         let el = button_shell(key.to_string(), label.into(), icon_path, bg, fg, border)
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
@@ -488,13 +502,8 @@ impl FoloApp {
             )
             .into_any_element()
         };
-        let track = div()
+        let track = switch_track()
             .id(SharedString::from(format!("{key}-track")))
-            .relative()
-            .w(px(30.))
-            .h(px(18.))
-            .flex_none()
-            .rounded_full()
             .bg(if on { t.accent_fill() } else { t.line_control })
             .when(!on, |d| {
                 d.group_hover(group.clone(), |s| s.bg(t.text_tertiary))
@@ -527,23 +536,9 @@ impl FoloApp {
     pub fn switch_disabled(&self, key: &str, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = theme(cx);
         switch_box(format!("{key}-disabled")).child(
-            div()
-                .relative()
-                .w(px(30.))
-                .h(px(18.))
-                .rounded_full()
-                .bg(t.bg_inset)
-                .border_1()
-                .border_color(t.line_default)
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(1.))
-                        .left(px(1.))
-                        .size(px(14.))
-                        .rounded_full()
-                        .bg(t.text_tertiary),
-                ),
+            switch_track().bg(t.bg_inset).border_1().border_color(t.line_default).child(
+                div().absolute().top(px(1.)).left(px(1.)).size(px(14.)).rounded_full().bg(t.text_tertiary),
+            ),
         )
     }
 }

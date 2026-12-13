@@ -108,22 +108,17 @@ impl FoloApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let flip = act(move |this, _, cx| {
+            if let Some(f) = this.new_run.as_mut() {
+                toggle(f);
+                cx.notify();
+            }
+        });
+        let on_label = flip.clone();
         let switch = if disabled {
             self.switch_disabled(key, cx).into_any_element()
         } else {
-            self.switch(
-                key,
-                on,
-                window,
-                cx,
-                act(move |this, _, cx| {
-                    if let Some(f) = this.new_run.as_mut() {
-                        toggle(f);
-                        cx.notify();
-                    }
-                }),
-            )
-            .into_any_element()
+            self.switch(key, on, window, cx, flip).into_any_element()
         };
         hstack(16.)
             .w(folo_ui::relative(0.5))
@@ -133,12 +128,7 @@ impl FoloApp {
                 vstack(2.)
                     .id(label_id)
                     .when(!disabled, |d| {
-                        d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(f) = this.new_run.as_mut() {
-                                toggle(f);
-                                cx.notify();
-                            }
-                        }))
+                        d.cursor_pointer().on_click(cx.listener(move |this, _, w, cx| on_label(this, w, cx)))
                     })
                     .flex_1()
                     .min_w_0()
@@ -439,15 +429,15 @@ impl FoloApp {
             cx,
             Rc::new(|this, i, _, cx| this.nr_set_arch(i, cx)),
         );
+        let (err_txt, hint_txt) = (
+            |msg: SharedString| text(ty::SM, t.danger_text).child(msg),
+            |msg: SharedString| text(ty::SM, t.text_tertiary).child(msg),
+        );
         let arch_seg = vstack(6.)
             .w_full()
             .child(arch_fam_seg)
-            .when(arch_probe_pending, |d| {
-                d.child(text(ty::SM, t.text_tertiary).child("Checking model architecture…"))
-            })
-            .when_some(folo2_blocked.filter(|_| !arch_probe_pending), |d, why| {
-                d.child(text(ty::SM, t.danger_text).child(why))
-            })
+            .when(arch_probe_pending, |d| d.child(hint_txt("Checking model architecture…".into())))
+            .when_some(folo2_blocked.filter(|_| !arch_probe_pending), |d, why| d.child(err_txt(why.into())))
             .into_any_element();
         let (start_select, start_hint) = (self.start_from_select(window, cx), self.nr_start_hint());
         let (weights_gone, no_train) = (self.nr_weights_gone(), self.dataset_blocked());
@@ -489,7 +479,7 @@ impl FoloApp {
         );
         let device_seg = vstack(6.)
             .child(device_ctl)
-            .when_some(device_gone.clone(), |d, why| d.child(text(ty::SM, t.danger_text).child(why)))
+            .when_some(device_gone.clone(), |d, why| d.child(err_txt(why.into())))
             .into_any_element();
         let epochs_slider = self
             .slider("nr-epochs", epochs, 10f32.min(epochs), 300f32.max(epochs), 5., window, cx)
@@ -518,24 +508,21 @@ impl FoloApp {
             (_, Some(idx), Some(g)) if device_gone.is_none() => format!("GPU {idx}: {g}").into(),
             (d, _, _) => device_label(d).into(),
         };
-        let size_col = vstack(8.)
-            .child(hstack(4.).h(px(16.)).child(field_label(&t, "Image size")).child(self.help_icon(
-                "nr-help-size",
-                "Pixels. Images are letterboxed to a square.",
-                window,
-                cx,
-            )))
-            .child(size_seg);
+        let mut icon_field = |name, help_key, tip, control: AnyElement| {
+            let h = self.help_icon(help_key, tip, window, cx);
+            vstack(8.)
+                .w_full()
+                .min_w_0()
+                .child(hstack(4.).h(px(16.)).child(field_label(&t, name)).child(h))
+                .child(control)
+                .into_any_element()
+        };
+        let size_col =
+            icon_field("Image size", "nr-help-size", "Pixels. Images are letterboxed to a square.", size_seg);
         let mut help_field =
             |name, help_key, tip, long_help: SharedString, control: AnyElement| -> AnyElement {
                 if short {
-                    let h = self.help_icon(help_key, tip, window, cx);
-                    vstack(8.)
-                        .w_full()
-                        .min_w_0()
-                        .child(hstack(4.).h(px(16.)).child(field_label(&t, name)).child(h))
-                        .child(control)
-                        .into_any_element()
+                    icon_field(name, help_key, tip, control)
                 } else {
                     nr_field(&t, name, control, Some(long_help)).into_any_element()
                 }
@@ -605,12 +592,8 @@ impl FoloApp {
                         .children(summary.map(|s| text(ty::SM, t.text_tertiary).tnum().ellipsis().child(s))),
                 )
                 .child(ds_select)
-                .when(ds_gone, |d| {
-                    d.child(
-                        text(ty::SM, t.danger_text).child(format!("{gone_name} was removed. Pick another.")),
-                    )
-                })
-                .when_some(no_train, |d, why| d.child(text(ty::SM, t.danger_text).child(why)))
+                .when(ds_gone, |d| d.child(err_txt(format!("{gone_name} was removed. Pick another.").into())))
+                .when_some(no_train, |d, why| d.child(err_txt(why.into())))
                 .when_some(no_val, |d, note| {
                     d.child(
                         div()
@@ -653,9 +636,7 @@ impl FoloApp {
                     vstack(8.)
                         .w_full()
                         .child(start_select)
-                        .when_some(weights_gone.clone(), |d, why| {
-                            d.child(text(ty::SM, t.danger_text).child(why))
-                        })
+                        .when_some(weights_gone.clone(), |d, why| d.child(err_txt(why.into())))
                         .into_any_element(),
                     weights_gone.is_none().then(|| start_hint.into()),
                 ),

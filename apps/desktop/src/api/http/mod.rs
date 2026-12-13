@@ -4,7 +4,7 @@ mod refused;
 mod server;
 mod world;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::sync::{Mutex, atomic::Ordering, mpsc::channel};
 use std::time::Duration;
@@ -26,23 +26,19 @@ fn json<T: DeserializeOwned>(body: &mut ureq::Body, limit: u64) -> Result<T, ure
     serde_json::from_slice(&body.with_config().limit(limit).read_to_vec()?).map_err(ureq::Error::Json)
 }
 
-fn agent(timeout: Option<Duration>) -> ureq::Agent {
+fn build_agent(global: Option<Duration>, recv: Option<Duration>, per_read: Option<Duration>) -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(2)))
-        .timeout_global(timeout)
+        .timeout_global(global)
+        .timeout_recv_response(recv)
+        .timeout_per_read(per_read)
         .build()
         .into()
 }
 
-fn stream_agent(headers: Duration, silence: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(2)))
-        .timeout_recv_response(Some(headers))
-        .timeout_per_read(Some(silence))
-        .build()
-        .into()
+fn agent(timeout: Option<Duration>) -> ureq::Agent {
+    build_agent(timeout, None, None)
 }
 
 /// Format a server message/hint as a sentence (capitalized, ending in punctuation; backtick names preserved).
@@ -190,7 +186,7 @@ impl HttpBackend {
         Self {
             base,
             agent: agent(Some(Duration::from_secs(30))),
-            stream_agent: stream_agent(handshake, silence),
+            stream_agent: build_agent(None, Some(handshake), Some(silence)),
             not_an_address,
             arch_cache: Mutex::new(ArchCache::default()),
         }
@@ -318,6 +314,11 @@ impl HttpBackend {
         resp.body_mut().with_config().limit(limit).read_to_vec().map_err(|e| self.body_failed(e, ""))
     }
 
+    fn get_image(&self, path: &str, thumb: Option<u32>) -> ApiResult<ImageData> {
+        let q = thumb.map_or(String::new(), |t| format!("?thumb={t}"));
+        Ok(ImageData::Encoded(self.get_bytes(&format!("{path}{q}"), IMAGE_LIMIT)?))
+    }
+
     fn get_with_header<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -400,6 +401,10 @@ impl HttpBackend {
         Ok(body)
     }
 
+    fn arch_gen(&self) -> u64 {
+        self.arch_cache.lock().unwrap().generation
+    }
+
     fn cache_arch(&self, cache_gen: u64, run_id: Option<String>, model_id: Option<String>, arch: String) {
         let mut cache = self.arch_cache.lock().unwrap();
         if cache.generation == cache_gen {
@@ -416,11 +421,13 @@ impl HttpBackend {
 macro_rules! http_routes {
     (@body $self:ident, get($path:expr)) => { $self.get($path) };
     (@body $self:ident, get_field($path:expr, $wrap:ty, $field:ident)) => { $self.get::<$wrap>($path).map(|l| l.$field) };
+    (@body $self:ident, get_image($path:expr, $thumb:expr)) => { $self.get_image($path, $thumb) };
     (@body $self:ident, post($path:expr, $body:expr)) => { $self.post($path, $body) };
     (@body $self:ident, post_slow($path:expr, $body:expr)) => { $self.post_slow($path, $body) };
     (@body $self:ident, post_empty($path:expr)) => { $self.post_empty($path) };
     (@body $self:ident, put($path:expr, $body:expr)) => { $self.put($path, $body) };
     (@body $self:ident, delete($path:expr)) => { $self.delete($path) };
+    (@body $self:ident, sse($path:expr, $parse:expr, $fin:expr)) => { $self.sse_stream($path, $parse, $fin) };
     (@body $self:ident, call($m:ident $(, $a:expr)*)) => { $self.$m($($a),*) };
     ($( fn $name:ident(&$self:ident $(, $arg:ident : $ty:ty)* ) -> $ret:ty => $kind:ident ( $($args:tt)+ ); )+) => {
         $( fn $name(&$self $(, $arg : $ty)*) -> ApiResult<$ret> { http_routes!(@body $self, $kind($($args)+)) } )+
@@ -474,6 +481,7 @@ impl Backend for HttpBackend {
         fn runs(&self) -> Vec<Run> => get_field("/runs", folo_api::RunList, runs);
         fn run(&self, id: &str) -> Run => get(&format!("/runs/{}", seg(id)));
         fn create_run(&self, config: TrainConfig) -> Run => post("/runs", &config);
+        fn resume_run(&self, id: &str) -> Run => post("/runs", &serde_json::json!({ "resume_run_id": id }));
         fn stop_run(&self, id: &str) -> Run => post_empty(&format!("/runs/{}/stop", seg(id)));
         fn delete_run(&self, id: &str) -> () => delete(&format!("/runs/{}", seg(id)));
         fn delete_dataset(&self, id: &str, files: bool) -> () => delete(&format!("/datasets/{}{}", seg(id), if files { "?files=true" } else { "" }));
@@ -484,8 +492,11 @@ impl Backend for HttpBackend {
         fn register_dataset(&self, req: &RegisterDataset) -> Dataset => post_slow("/datasets", req);
         fn synth_dataset(&self, req: &SyntheticDataset) -> Dataset => post_slow("/datasets/synthetic", req);
         fn dataset_issues(&self, id: &str) -> IssuePage => get(&format!("/datasets/{}/issues?limit=1", seg(id)));
+        fn image(&self, dataset_id: &str, image_id: &str, thumb: Option<u32>) -> ImageData => get_image(&format!("/datasets/{}/images/{}", seg(dataset_id), seg(image_id)), thumb);
         fn metrics(&self, id: &str) -> RunMetrics => get(&format!("/runs/{}/metrics", seg(id)));
         fn logs(&self, id: &str) -> RunLogs => get(&format!("/runs/{}/logs?limit=1000", seg(id)));
+        fn samples(&self, id: &str, epoch: Option<u32>) -> RunSamples => get(&format!("/runs/{}/samples{}", seg(id), epoch.map_or(String::new(), |e| format!("?epoch={e}"))));
+        fn events(&self, id: &str) -> Subscription => sse(&format!("/runs/{}/events", seg(id)), RunEvent::from_sse, |ev| matches!(ev, RunEvent::Status(s) if !s.status.is_active()));
 
         fn cloud_providers(&self) -> Vec<CloudProvider> => get_field("/cloud/providers", folo_api::CloudProviderList, providers);
         fn cloud_connections(&self) -> Vec<CloudConnection> => get_field("/cloud/connections", folo_api::CloudConnectionList, connections);
@@ -516,6 +527,7 @@ impl Backend for HttpBackend {
         fn start_bench_loop(&self, id: &str, req: &StartBenchLoop) -> BenchLoop => post(&format!("/bench/benchmarks/{}/loops", seg(id)), req);
         fn stop_bench_loop(&self, id: &str, loop_id: &str) -> BenchLoop => post_empty(&format!("/bench/benchmarks/{}/loops/{}/stop", seg(id), seg(loop_id)));
         fn delete_bench_loop(&self, id: &str, loop_id: &str) -> () => delete(&format!("/bench/benchmarks/{}/loops/{}", seg(id), seg(loop_id)));
+        fn bench_events(&self, id: &str) -> BenchSubscription => sse(&format!("/bench/benchmarks/{}/events", seg(id)), BenchEvent::from_sse, |_| false);
 
         fn label_agents(&self) -> Vec<LabelAgent> => get_field("/label/agents", LabelAgentList, agents);
         fn label_jobs(&self) -> Vec<LabelJob> => get_field("/label/jobs", LabelJobList, jobs);
@@ -523,9 +535,11 @@ impl Backend for HttpBackend {
         fn import_label_images(&self, id: &str, req: &ImportLabelImages) -> LabelImagesAdded => post_slow(&format!("/label/jobs/{}/images", seg(id)), req);
         fn update_label_image(&self, job_id: &str, image_id: &str, req: &UpdateLabelImage) -> LabelImage => put(&format!("/label/jobs/{}/images/{}", seg(job_id), seg(image_id)), req);
         fn delete_label_image(&self, job_id: &str, image_id: &str) -> () => delete(&format!("/label/jobs/{}/images/{}", seg(job_id), seg(image_id)));
+        fn label_image(&self, job_id: &str, image_id: &str, thumb: Option<u32>) -> ImageData => get_image(&format!("/label/jobs/{}/images/{}", seg(job_id), seg(image_id)), thumb);
         fn start_labeling(&self, id: &str, req: &StartLabeling) -> LabelJob => post(&format!("/label/jobs/{}/start", seg(id)), req);
         fn stop_labeling(&self, id: &str) -> LabelJob => post_empty(&format!("/label/jobs/{}/stop", seg(id)));
         fn label_logs(&self, id: &str) -> RunLogs => get(&format!("/label/jobs/{}/logs?limit=500", seg(id)));
+        fn label_events(&self, id: &str) -> LabelSubscription => sse(&format!("/label/jobs/{}/events", seg(id)), LabelEvent::from_sse, |_| false);
         fn create_label_dataset(&self, id: &str, req: &LabelDatasetRequest) -> Dataset => post_slow(&format!("/label/jobs/{}/dataset", seg(id)), req);
 
         fn world_envs(&self) -> WorldEnvList => call(world_envs_impl);
@@ -560,18 +574,13 @@ impl Backend for HttpBackend {
         dataset_id: &str,
         split: Split,
     ) -> ApiResult<Option<folo_vision::ThresholdCalibration>> {
-        #[derive(Serialize)]
-        struct Body<'a> {
-            model_id: &'a str,
-            dataset_id: &'a str,
-            split: Split,
-        }
         #[derive(serde::Deserialize)]
         struct Resp {
             #[serde(default)]
             thresholds: Option<folo_vision::ThresholdCalibration>,
         }
-        Ok(self.post_slow::<_, Resp>("/val", &Body { model_id, dataset_id, split })?.thresholds)
+        let body = serde_json::json!({ "model_id": model_id, "dataset_id": dataset_id, "split": split });
+        Ok(self.post_slow::<_, Resp>("/val", &body)?.thresholds)
     }
 
     fn export_model(&self, id: &str, format: &str) -> ApiResult<ExportResult> {
@@ -584,32 +593,21 @@ impl Backend for HttpBackend {
         if opts.format != "onnx" {
             return self.export_model(id, opts.format);
         }
-        #[derive(Serialize)]
-        struct OnnxExportBody {
-            format: folo_api::ExportFormat,
-            #[serde(skip_serializing_if = "std::ops::Not::not")]
-            decode: bool,
-            #[serde(skip_serializing_if = "std::ops::Not::not")]
-            dynamic: bool,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            dynamic_batch: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            dynamic_hw: Option<bool>,
-            #[serde(skip_serializing_if = "std::ops::Not::not")]
-            half: bool,
-        }
+        let mut body =
+            serde_json::Map::from_iter([("format".into(), serde_json::json!(folo_api::ExportFormat::Onnx))]);
         let both = opts.dynamic_batch && opts.dynamic_hw;
-        self.post(
-            &format!("/models/{}/export", seg(id)),
-            &OnnxExportBody {
-                format: folo_api::ExportFormat::Onnx,
-                decode: opts.decode,
-                dynamic: both,
-                dynamic_batch: (!both && opts.dynamic_batch).then_some(true),
-                dynamic_hw: (!both && opts.dynamic_hw).then_some(true),
-                half: opts.half,
-            },
-        )
+        for (k, on) in [
+            ("decode", opts.decode),
+            ("dynamic", both),
+            ("dynamic_batch", !both && opts.dynamic_batch),
+            ("dynamic_hw", !both && opts.dynamic_hw),
+            ("half", opts.half),
+        ] {
+            if on {
+                body.insert(k.into(), true.into());
+            }
+        }
+        self.post(&format!("/models/{}/export", seg(id)), &body)
     }
 
     fn export_download_url(&self, id: &str, format: &str) -> Option<String> {
@@ -670,7 +668,7 @@ impl Backend for HttpBackend {
 
     fn create_run_with_arch(&self, config: TrainConfig, arch_override: Option<&str>) -> ApiResult<Run> {
         let Some(arch) = arch_override else { return self.create_run(config) };
-        let cache_gen = self.arch_cache.lock().unwrap().generation;
+        let cache_gen = self.arch_gen();
         let run: Run = self.post("/runs", &Self::with_arch_body(&config, arch)?)?;
         self.cache_arch(cache_gen, Some(run.id.clone()), run.model_id.clone(), arch.into());
         Ok(run)
@@ -688,20 +686,12 @@ impl Backend for HttpBackend {
     }
 
     fn run_cli(&self, id: &str) -> ApiResult<CliCommand> {
-        let cache_gen = self.arch_cache.lock().unwrap().generation;
+        let cache_gen = self.arch_gen();
         let cmd: CliCommand = self.get(&format!("/runs/{}/cli", seg(id)))?;
         if let Some(arch) = crate::arch::ModelArch::from_cli_argv(&cmd.argv) {
             self.cache_arch(cache_gen, Some(id.to_string()), None, arch.as_str().to_string());
         }
         Ok(cmd)
-    }
-
-    fn resume_run(&self, id: &str) -> ApiResult<Run> {
-        #[derive(Serialize)]
-        struct Resume<'a> {
-            resume_run_id: &'a str,
-        }
-        self.post("/runs", &Resume { resume_run_id: id })
     }
 
     fn images(&self, id: &str, q: &ImageQuery) -> ApiResult<ImagePage> {
@@ -722,16 +712,6 @@ impl Backend for HttpBackend {
             |p: ImagePage| (p.total, p.images),
         )?;
         Ok(ImagePage { total, images })
-    }
-
-    fn image(&self, dataset_id: &str, image_id: &str, thumb: Option<u32>) -> ApiResult<ImageData> {
-        let q = thumb.map_or(String::new(), |t| format!("?thumb={t}"));
-        Ok(ImageData::Encoded(
-            self.get_bytes(
-                &format!("/datasets/{}/images/{}{q}", seg(dataset_id), seg(image_id)),
-                IMAGE_LIMIT,
-            )?,
-        ))
     }
 
     fn bench_images(
@@ -758,8 +738,7 @@ impl Backend for HttpBackend {
         let mut path = format!("/bench/benchmarks/{}/images/{}", seg(id), seg(image_id));
         let mut q = Vec::new();
         if let Some((c, s)) = condition {
-            q.push(format!("condition={}", seg(c)));
-            q.push(format!("severity={s}"));
+            q.push(format!("condition={}&severity={s}", seg(c)));
         }
         if let Some(t) = thumb {
             q.push(format!("thumb={t}"));
@@ -769,10 +748,6 @@ impl Backend for HttpBackend {
             path.push_str(&q.join("&"));
         }
         Ok(ImageData::Encoded(self.get_bytes(&path, IMAGE_LIMIT)?))
-    }
-
-    fn bench_events(&self, id: &str) -> ApiResult<BenchSubscription> {
-        self.sse_stream(&format!("/bench/benchmarks/{}/events", seg(id)), BenchEvent::from_sse, |_| false)
     }
 
     fn create_label_job(&self, req: &CreateLabelJob) -> ApiResult<LabelJob> {
@@ -790,28 +765,10 @@ impl Backend for HttpBackend {
         Ok(LabelImagePage { total, images })
     }
 
-    fn label_image(&self, job_id: &str, image_id: &str, thumb: Option<u32>) -> ApiResult<ImageData> {
-        let q = thumb.map_or(String::new(), |t| format!("?thumb={t}"));
-        Ok(ImageData::Encoded(
-            self.get_bytes(&format!("/label/jobs/{}/images/{}{q}", seg(job_id), seg(image_id)), IMAGE_LIMIT)?,
-        ))
-    }
-
-    fn label_events(&self, id: &str) -> ApiResult<LabelSubscription> {
-        self.sse_stream(&format!("/label/jobs/{}/events", seg(id)), LabelEvent::from_sse, |_| false)
-    }
-
     fn model_weights(&self, id: &str, etag: Option<&str>) -> ApiResult<Option<Weights>> {
         let url = self.url(&format!("/models/{}/weights?format=f16", seg(id)));
-        let headers = if etag.is_some() { 15 } else { 300 };
-        let mut req = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(2)))
-            .timeout_recv_response(Some(Duration::from_secs(headers)))
-            .timeout_global(Some(Duration::from_secs(600)))
-            .build()
-            .new_agent()
-            .get(&url);
+        let headers = Duration::from_secs(if etag.is_some() { 15 } else { 300 });
+        let mut req = build_agent(Some(Duration::from_secs(600)), Some(headers), None).get(&url);
         if let Some(e) = etag {
             req = req.header("If-None-Match", e);
         }
@@ -830,57 +787,45 @@ impl Backend for HttpBackend {
         Ok(Some(Weights { bytes, etag }))
     }
 
-    fn samples(&self, id: &str, epoch: Option<u32>) -> ApiResult<RunSamples> {
-        let q = epoch.map_or(String::new(), |e| format!("?epoch={e}"));
-        self.get(&format!("/runs/{}/samples{q}", seg(id)))
-    }
-
-    fn events(&self, id: &str) -> ApiResult<Subscription> {
-        self.sse_stream(
-            &format!("/runs/{}/events", seg(id)),
-            RunEvent::from_sse,
-            |ev| matches!(ev, RunEvent::Status(s) if !s.status.is_active()),
-        )
-    }
-
     fn predict(&self, req: &PredictRequest) -> ApiResult<PredictResponse> {
         let per_class = req.per_class_conf.as_ref().filter(|m| !m.is_empty());
         match &req.input {
             PredictInput::Dataset { dataset_id, image_id } => {
-                #[derive(Serialize)]
-                struct JsonPredictBody<'a> {
-                    #[serde(flatten)]
-                    base: folo_api::PredictRequest,
+                #[derive(serde::Serialize)]
+                struct Body<'a, P: serde::Serialize> {
+                    model_id: &'a str,
+                    dataset_id: &'a str,
+                    image_id: &'a str,
+                    conf: f32,
+                    iou: f32,
+                    max_det: u32,
                     #[serde(skip_serializing_if = "Option::is_none")]
-                    per_class_conf: Option<&'a BTreeMap<u32, f32>>,
+                    per_class_conf: Option<&'a P>,
                     #[serde(skip_serializing_if = "std::ops::Not::not")]
                     conf_inclusive: bool,
                 }
                 self.post(
                     "/predict",
-                    &JsonPredictBody {
-                        base: folo_api::PredictRequest {
-                            model_id: req.model_id.clone(),
-                            dataset_id: dataset_id.clone(),
-                            image_id: image_id.clone(),
-                            conf: req.conf,
-                            iou: req.iou,
-                            max_det: req.max_det,
-                        },
+                    &Body {
+                        model_id: &req.model_id,
+                        dataset_id,
+                        image_id,
+                        conf: req.conf,
+                        iou: req.iou,
+                        max_det: req.max_det,
                         per_class_conf: per_class,
                         conf_inclusive: req.conf_inclusive,
                     },
                 )
             }
             PredictInput::File { name, bytes } => {
+                use std::io::Write;
                 let boundary = format!("folo-{:016x}", crate::synth::hash(name) ^ bytes.len() as u64);
                 let mut body = Vec::with_capacity(bytes.len() + 1024);
                 let mut field = |k: &str, v: &str| {
-                    body.extend_from_slice(
-                        format!(
-                            "--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"
-                        )
-                        .as_bytes(),
+                    let _ = write!(
+                        body,
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"
                     );
                 };
                 for (k, v) in [
@@ -898,9 +843,12 @@ impl Backend for HttpBackend {
                     field("conf_inclusive", "true");
                 }
                 let safe_name = name.replace(['"', '\r', '\n'], "_");
-                body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());
+                let _ = write!(
+                    body,
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+                );
                 body.extend_from_slice(bytes);
-                body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+                let _ = write!(body, "\r\n--{boundary}--\r\n");
                 let resp = self
                     .agent
                     .post(&self.url("/predict"))

@@ -602,25 +602,20 @@ impl FoloApp {
         } else {
             ("Start training", "Starting…", "icons/play.svg")
         };
-        let start_blocked = if submitting {
-            Some("Creating the run…")
-        } else if ds.is_none() {
-            Some("Pick a dataset first")
-        } else if dataset_blocked {
-            Some("Pick a dataset with training images")
-        } else if weights_gone {
-            Some("Pick what to start from")
-        } else if device_gone.is_some() {
-            Some("Pick an available device")
-        } else if epochs_bad || lr_bad || close_bad {
-            Some("Fix the highlighted fields first")
-        } else if opt_unknown {
-            Some("Pick an optimizer first")
-        } else if arch_probe_pending {
-            Some("Checking model architecture…")
-        } else {
-            folo2_blocked.or(compute_blocked)
-        };
+        let start_blocked = [
+            (submitting, "Creating the run…"),
+            (ds.is_none(), "Pick a dataset first"),
+            (dataset_blocked, "Pick a dataset with training images"),
+            (weights_gone, "Pick what to start from"),
+            (device_gone.is_some(), "Pick an available device"),
+            (epochs_bad || lr_bad || close_bad, "Fix the highlighted fields first"),
+            (opt_unknown, "Pick an optimizer first"),
+            (arch_probe_pending, "Checking model architecture…"),
+        ]
+        .into_iter()
+        .find_map(|(cond, msg)| cond.then_some(msg))
+        .or(folo2_blocked)
+        .or(compute_blocked);
         let start = self.action_button(
             "nr-start",
             if submitting {

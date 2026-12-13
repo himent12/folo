@@ -17,7 +17,7 @@ use crate::api::time;
 use crate::api::*;
 use crate::synth::hash;
 
-use super::{MOCK_NOW, err};
+use super::{MOCK_NOW, ensure, err};
 use datasets::{MockWorldDataset, canonical_env, env_catalog, make_eval_report, make_synth_id};
 use sessions::MockWorldSession;
 
@@ -73,40 +73,32 @@ pub(super) fn encode_png(frame: &folo_data::Image) -> ApiResult<Vec<u8>> {
 
 fn validate_run_config(c: &WorldTrainConfig) -> ApiResult<()> {
     for (name, dim) in [("width", c.width), ("height", c.height)] {
-        if let Some(v) = dim
-            && (!(8..=512).contains(&v) || !v.is_multiple_of(8))
-        {
-            return Err(err("invalid_config", format!("{name}: must be a multiple of 8 in 8..=512")));
-        }
+        ensure!(
+            !dim.is_some_and(|v| !(8..=512).contains(&v) || !v.is_multiple_of(8)),
+            err("invalid_config", format!("{name}: must be a multiple of 8 in 8..=512"))
+        );
     }
-    if !(8..=512).contains(&c.imgsz) || !c.imgsz.is_multiple_of(8) {
-        return Err(err("invalid_config", "imgsz: must be a multiple of 8 in 8..=512"));
-    }
-    if c.memory_channels > 0
-        && (!(4..=512).contains(&c.memory_channels) || !c.memory_channels.is_multiple_of(4))
-    {
-        return Err(err("invalid_config", "memory_channels: must be 0 or a multiple of 4 in 4..=512"));
-    }
-    if !(1..=64).contains(&c.bptt_steps) {
-        return Err(err("invalid_config", "bptt_steps: must be in 1..=64"));
-    }
-    if let Some(p) = c.self_forcing_prob
-        && (!p.is_finite() || !(0.0..=1.0).contains(&p))
-    {
-        return Err(err("invalid_config", "self_forcing_prob: must be finite and in [0, 1]"));
-    }
-    if let Some(t) = c.terminal_oversample
-        && !(1..=64).contains(&t)
-    {
-        return Err(err("invalid_config", "terminal_oversample: must be in 1..=64"));
-    }
+    ensure!(
+        (8..=512).contains(&c.imgsz) && c.imgsz.is_multiple_of(8),
+        err("invalid_config", "imgsz: must be a multiple of 8 in 8..=512")
+    );
+    ensure!(
+        c.memory_channels == 0
+            || ((4..=512).contains(&c.memory_channels) && c.memory_channels.is_multiple_of(4)),
+        err("invalid_config", "memory_channels: must be 0 or a multiple of 4 in 4..=512")
+    );
+    ensure!((1..=64).contains(&c.bptt_steps), err("invalid_config", "bptt_steps: must be in 1..=64"));
+    ensure!(
+        !c.self_forcing_prob.is_some_and(|p| !p.is_finite() || !(0.0..=1.0).contains(&p)),
+        err("invalid_config", "self_forcing_prob: must be finite and in [0, 1]")
+    );
+    ensure!(
+        !c.terminal_oversample.is_some_and(|t| !(1..=64).contains(&t)),
+        err("invalid_config", "terminal_oversample: must be in 1..=64")
+    );
     if let Some(ref vae) = c.vae_id {
-        if vae.trim().is_empty() {
-            return Err(err("invalid_config", "vae_id: must not be empty when specified"));
-        }
-        if c.compute.is_some() {
-            return Err(err("invalid_config", "vae_id is only supported for local world runs"));
-        }
+        ensure!(!vae.trim().is_empty(), err("invalid_config", "vae_id: must not be empty when specified"));
+        ensure!(c.compute.is_none(), err("invalid_config", "vae_id is only supported for local world runs"));
     }
     Ok(())
 }
@@ -170,6 +162,32 @@ struct MockWorldInner {
     seq: u64,
 }
 
+macro_rules! world_finder {
+    ($get:ident; $field:ident, $ty:ty, $($id:ident).+, $code:literal, $noun:literal) => {
+        fn $get(&self, id: &str) -> ApiResult<&$ty> {
+            self.$field.iter().find(|x| x.$($id).+ == id).ok_or_else(|| err($code, format!("No world {} '{id}'", $noun)))
+        }
+    };
+    ($get:ident, $get_mut:ident; $field:ident, $ty:ty, $($id:ident).+, $code:literal, $noun:literal) => {
+        world_finder!($get; $field, $ty, $($id).+, $code, $noun);
+        fn $get_mut(&mut self, id: &str) -> ApiResult<&mut $ty> {
+            self.$field.iter_mut().find(|x| x.$($id).+ == id).ok_or_else(|| err($code, format!("No world {} '{id}'", $noun)))
+        }
+    };
+}
+
+impl MockWorldInner {
+    world_finder!(dataset; datasets, MockWorldDataset, meta.id, "dataset_not_found", "dataset");
+    world_finder!(run, run_mut; runs, MockWorldRun, run.id, "run_not_found", "run");
+    world_finder!(model, model_mut; models, MockWorldModel, model.id, "model_not_found", "model");
+    fn session(&self, id: &str) -> ApiResult<&MockWorldSession> {
+        self.sessions.get(id).ok_or_else(|| err("session_not_found", format!("No world session '{id}'")))
+    }
+    fn session_mut(&mut self, id: &str) -> ApiResult<&mut MockWorldSession> {
+        self.sessions.get_mut(id).ok_or_else(|| err("session_not_found", format!("No world session '{id}'")))
+    }
+}
+
 /// Deterministic in-process mock world-model store backing `MockBackend`.
 pub(super) struct MockWorlds {
     inner: Mutex<MockWorldInner>,
@@ -178,48 +196,21 @@ pub(super) struct MockWorlds {
 impl MockWorlds {
     pub(super) fn new() -> Self {
         let h = |hours: f64| time::format(MOCK_NOW - (hours * 3600.0) as i64);
-        let ds_arena = MockWorldDataset::new(
-            "wds_arena".into(),
-            "arena-64".into(),
-            "arena",
-            20,
-            24,
-            64,
-            0.2,
-            101,
-            h(48.0),
-        );
-        let ds_breakout = MockWorldDataset::new(
-            "wds_breakout".into(),
-            "breakout-64".into(),
-            "breakout",
-            16,
-            24,
-            64,
-            0.25,
-            202,
-            h(32.0),
-        );
-        let ds_drive = MockWorldDataset::new(
-            "wds_drive".into(),
-            "drive-64".into(),
-            "drive",
-            12,
-            24,
-            64,
-            0.25,
-            303,
-            h(18.0),
-        );
+        let datasets: Vec<MockWorldDataset> = [
+            ("wds_arena", "arena-64", "arena", 20, 0.2, 101, 48.0),
+            ("wds_breakout", "breakout-64", "breakout", 16, 0.25, 202, 32.0),
+            ("wds_drive", "drive-64", "drive", 12, 0.25, 303, 18.0),
+        ]
+        .into_iter()
+        .map(|(id, name, env, eps, vf, seed, hrs)| {
+            MockWorldDataset::new(id.into(), name.into(), env, eps, 24, 64, vf, seed, h(hrs))
+        })
+        .collect();
 
-        let eval_arena = make_eval_report(28.4, 0.912, 4.6, 0.94, 0.085, 8, 11.8);
-        let eval_breakout = make_eval_report(27.1, 0.894, 3.9, 0.91, 0.072, 8, 12.4);
-        let eval_drive = make_eval_report(26.2, 0.871, 3.4, 0.88, 0.068, 8, 15.6);
-
-        let mk_cfg =
-            |name: &str, ds: &str, arch: WorldArch, epochs: u32, solver: WorldOdeSolver| WorldTrainConfig {
-                name: name.into(),
-                dataset_id: ds.into(),
+        let mk_cfg = |name: String, ds: String, arch: WorldArch, epochs: u32, solver: WorldOdeSolver| {
+            WorldTrainConfig {
+                name,
+                dataset_id: ds,
                 arch,
                 epochs,
                 batch: 16,
@@ -245,28 +236,43 @@ impl MockWorlds {
                 flip_augment: false,
                 vae_id: None,
                 compute: None,
-            };
-        let mk_run = |id: &str,
-                      name: &str,
-                      ds_id: &str,
-                      ds_name: &str,
-                      arch: WorldArch,
-                      solver: WorldOdeSolver,
-                      status: RunStatus,
-                      (ep, epochs): (u32, u32),
-                      (psnr, ssim, acs): (f32, f32, f32),
-                      model_id: Option<&str>,
-                      created_h: f64| {
-            let done = !status.is_active();
+            }
+        };
+        let arch_of = |is_s: bool| {
+            if is_s {
+                (WorldArch::FoloWorldS, WorldOdeSolver::Midpoint, "s")
+            } else {
+                (WorldArch::FoloWorldN, WorldOdeSolver::Euler, "n")
+            }
+        };
+        use RunStatus::{Completed, Running};
+        let runs = [
+            ("wrun_c303", "drive", true, Running, (18, 50), (25.4, 0.861, 0.86), None, 1.5),
+            (
+                "wrun_b202",
+                "breakout",
+                false,
+                Completed,
+                (30, 30),
+                (27.1, 0.894, 0.91),
+                Some("wm_breakout"),
+                22.0,
+            ),
+            ("wrun_a101", "arena", false, Completed, (30, 30), (28.4, 0.912, 0.94), Some("wm_arena"), 38.0),
+        ]
+        .into_iter()
+        .map(|(id, env, is_s, status, (ep, epochs), (psnr, ssim, acs), model_id, hrs)| {
+            let (arch, solver, suf) = arch_of(is_s);
+            let (name, done) = (format!("{env}-world-{suf}"), !status.is_active());
             MockWorldRun {
                 run: WorldRun {
                     id: id.into(),
-                    name: name.into(),
+                    name: name.clone(),
                     status,
-                    config: mk_cfg(name, ds_id, arch, epochs, solver),
-                    created: h(created_h),
-                    started: Some(h(created_h - 0.05)),
-                    finished: done.then(|| h(created_h - 0.8)),
+                    config: mk_cfg(name, format!("wds_{env}"), arch, epochs, solver),
+                    created: h(hrs),
+                    started: Some(h(hrs - 0.05)),
+                    finished: done.then(|| h(hrs - 0.8)),
                     epoch: ep,
                     epochs,
                     step: ep as u64 * 4,
@@ -283,143 +289,83 @@ impl MockWorlds {
                     error: None,
                     error_code: None,
                     queue_position: None,
-                    dataset_name: Some(ds_name.into()),
+                    dataset_name: Some(format!("{env}-64")),
                     cloud: None,
                     has_checkpoint: ep > 0,
                     has_best: ep > 0,
                 },
                 metrics: build_run_metrics(ep, 4, psnr),
             }
-        };
-        let runs = vec![
-            mk_run(
-                "wrun_c303",
-                "drive-world-s",
-                "wds_drive",
-                "drive-64",
-                WorldArch::FoloWorldS,
-                WorldOdeSolver::Midpoint,
-                RunStatus::Running,
-                (18, 50),
-                (25.4, 0.861, 0.86),
-                None,
-                1.5,
-            ),
-            mk_run(
-                "wrun_b202",
-                "breakout-world-n",
-                "wds_breakout",
-                "breakout-64",
-                WorldArch::FoloWorldN,
-                WorldOdeSolver::Euler,
-                RunStatus::Completed,
-                (30, 30),
-                (27.1, 0.894, 0.91),
-                Some("wm_breakout"),
-                22.0,
-            ),
-            mk_run(
-                "wrun_a101",
-                "arena-world-n",
-                "wds_arena",
-                "arena-64",
-                WorldArch::FoloWorldN,
-                WorldOdeSolver::Euler,
-                RunStatus::Completed,
-                (30, 30),
-                (28.4, 0.912, 0.94),
-                Some("wm_arena"),
-                38.0,
-            ),
-        ];
+        })
+        .collect();
 
-        let mk_model = |id: &str,
-                        name: &str,
-                        env_name: &str,
-                        arch: WorldArch,
-                        solver: WorldOdeSolver,
-                        action_space: WorldActionSpace,
-                        (params, bytes): (u64, u64),
-                        run_id: Option<&str>,
-                        ds_id: &str,
-                        eval: WorldEvalReport,
-                        created_h: f64| MockWorldModel {
-            model: WorldModel {
-                id: id.into(),
-                name: name.into(),
-                arch,
-                imgsz: 64,
-                context_frames: 4,
-                denoise_steps: 4,
-                solver,
-                action_space,
-                predict_reward: true,
-                predict_done: true,
-                params,
-                bytes,
-                created: h(created_h),
-                run_id: run_id.map(Into::into),
-                dataset_id: Some(ds_id.into()),
-                eval: Some(eval),
-                precision: Some(ModelPrecision::F32),
-                path: None,
-                width: Some(64),
-                height: Some(64),
-                memory_channels: 0,
-                latent_space: false,
-            },
-            env_name: env_name.into(),
-        };
-        let models = vec![
-            mk_model(
+        let models = [
+            (
                 "wm_arena",
-                "arena-world-n",
                 "arena",
-                WorldArch::FoloWorldN,
-                WorldOdeSolver::Euler,
-                ds_arena.meta.action_space.clone(),
+                false,
+                0,
                 (3_420_000, 13_698_432),
                 Some("wrun_a101"),
-                "wds_arena",
-                eval_arena,
+                (28.4, 0.912, 4.6, 0.94, 0.085, 11.8),
                 37.0,
             ),
-            mk_model(
+            (
                 "wm_breakout",
-                "breakout-world-n",
                 "breakout",
-                WorldArch::FoloWorldN,
-                WorldOdeSolver::Euler,
-                ds_breakout.meta.action_space.clone(),
+                false,
+                1,
                 (3_415_000, 13_678_432),
                 Some("wrun_b202"),
-                "wds_breakout",
-                eval_breakout,
+                (27.1, 0.894, 3.9, 0.91, 0.072, 12.4),
                 21.1,
             ),
-            mk_model(
+            (
                 "wm_drive",
-                "drive-world-s",
                 "drive",
-                WorldArch::FoloWorldS,
-                WorldOdeSolver::Midpoint,
-                ds_drive.meta.action_space.clone(),
+                true,
+                2,
                 (11_240_000, 44_978_432),
                 None,
-                "wds_drive",
-                eval_drive,
+                (26.2, 0.871, 3.4, 0.88, 0.068, 15.6),
                 16.0,
             ),
-        ];
+        ]
+        .into_iter()
+        .map(|(id, env, is_s, ds_idx, (params, bytes), run_id, (p, s, d, aa, ad, ms), hrs)| {
+            let (arch, solver, suf) = arch_of(is_s);
+            MockWorldModel {
+                model: WorldModel {
+                    id: id.into(),
+                    name: format!("{env}-world-{suf}"),
+                    arch,
+                    imgsz: 64,
+                    context_frames: 4,
+                    denoise_steps: 4,
+                    solver,
+                    action_space: datasets[ds_idx].meta.action_space.clone(),
+                    predict_reward: true,
+                    predict_done: true,
+                    params,
+                    bytes,
+                    created: h(hrs),
+                    run_id: run_id.map(Into::into),
+                    dataset_id: Some(format!("wds_{env}")),
+                    eval: Some(make_eval_report(p, s, d, aa, ad, 8, ms)),
+                    precision: Some(ModelPrecision::F32),
+                    path: None,
+                    width: Some(64),
+                    height: Some(64),
+                    memory_channels: 0,
+                    latent_space: false,
+                },
+                env_name: env.into(),
+            }
+        })
+        .collect();
 
         Self {
-            inner: Mutex::new(MockWorldInner {
-                datasets: vec![ds_arena, ds_breakout, ds_drive],
-                runs,
-                models,
-                sessions: HashMap::new(),
-                seq: 1,
-            }),
+            inner: Mutex::new(MockWorldInner { datasets, runs, models, sessions: HashMap::new(), seq: 1 }),
         }
     }
 
@@ -428,24 +374,19 @@ impl MockWorlds {
     }
 
     pub(super) fn datasets(&self, empty: bool) -> ApiResult<WorldDatasetList> {
-        if empty {
-            return Ok(WorldDatasetList { datasets: Vec::new() });
-        }
-        let g = self.inner.lock().unwrap();
-        Ok(WorldDatasetList { datasets: g.datasets.iter().map(|d| d.meta.clone()).collect() })
+        let datasets = if empty {
+            Vec::new()
+        } else {
+            self.inner.lock().unwrap().datasets.iter().map(|d| d.meta.clone()).collect()
+        };
+        Ok(WorldDatasetList { datasets })
     }
 
     #[allow(dead_code)]
     pub(super) fn dataset(&self, id: &str) -> ApiResult<WorldDataset> {
         let g = self.inner.lock().unwrap();
-        let ds = g
-            .datasets
-            .iter()
-            .find(|d| d.meta.id == id)
-            .ok_or_else(|| err("dataset_not_found", format!("No world dataset '{id}'")))?;
-        let mut out = ds.meta.clone();
-        out.stats = Some(ds.stats.clone());
-        Ok(out)
+        let ds = g.dataset(id)?;
+        Ok(WorldDataset { stats: Some(ds.stats.clone()), ..ds.meta.clone() })
     }
 
     pub(super) fn create_synthetic_dataset(
@@ -455,12 +396,11 @@ impl MockWorlds {
     ) -> ApiResult<WorldDataset> {
         let env_id = canonical_env(&req.env)?;
         let name = req.name.trim();
-        if name.is_empty() {
-            return Err(err("invalid_body", "Enter a dataset name"));
-        }
-        if req.episodes == 0 || req.steps == 0 || req.resolution < 32 {
-            return Err(err("invalid_body", "Episodes, steps, and resolution must be valid"));
-        }
+        ensure!(!name.is_empty(), err("invalid_body", "Enter a dataset name"));
+        ensure!(
+            req.episodes > 0 && req.steps > 0 && req.resolution >= 32,
+            err("invalid_body", "Episodes, steps, and resolution must be valid")
+        );
         let mut g = self.inner.lock().unwrap();
         g.seq += 1;
         let id = make_synth_id(name, g.seq);
@@ -475,8 +415,7 @@ impl MockWorlds {
             req.seed,
             time::format(now),
         );
-        let mut out = ds.meta.clone();
-        out.stats = Some(ds.stats.clone());
+        let out = WorldDataset { stats: Some(ds.stats.clone()), ..ds.meta.clone() };
         g.datasets.push(ds);
         Ok(out)
     }
@@ -485,9 +424,7 @@ impl MockWorlds {
         let mut g = self.inner.lock().unwrap();
         let before = g.datasets.len();
         g.datasets.retain(|d| d.meta.id != id);
-        if g.datasets.len() == before {
-            return Err(err("dataset_not_found", format!("No world dataset '{id}'")));
-        }
+        ensure!(g.datasets.len() != before, err("dataset_not_found", format!("No world dataset '{id}'")));
         Ok(())
     }
 
@@ -566,32 +503,21 @@ impl MockWorlds {
     }
 
     fn find_dataset(&self, id: &str) -> ApiResult<MockWorldDataset> {
-        self.inner
-            .lock()
-            .unwrap()
-            .datasets
-            .iter()
-            .find(|d| d.meta.id == id)
-            .cloned()
-            .ok_or_else(|| err("dataset_not_found", format!("No world dataset '{id}'")))
+        self.inner.lock().unwrap().dataset(id).cloned()
     }
 
     pub(super) fn runs(&self, empty: bool) -> ApiResult<WorldRunList> {
-        if empty {
-            return Ok(WorldRunList { runs: Vec::new() });
-        }
-        let g = self.inner.lock().unwrap();
-        Ok(WorldRunList { runs: g.runs.iter().map(|r| r.run.clone()).collect() })
+        let runs = if empty {
+            Vec::new()
+        } else {
+            self.inner.lock().unwrap().runs.iter().map(|r| r.run.clone()).collect()
+        };
+        Ok(WorldRunList { runs })
     }
 
     #[allow(dead_code)]
     pub(super) fn run(&self, id: &str) -> ApiResult<WorldRun> {
-        let g = self.inner.lock().unwrap();
-        g.runs
-            .iter()
-            .find(|r| r.run.id == id)
-            .map(|r| r.run.clone())
-            .ok_or_else(|| err("run_not_found", format!("No world run '{id}'")))
+        Ok(self.inner.lock().unwrap().run(id)?.run.clone())
     }
 
     pub(super) fn create_run(
@@ -602,12 +528,7 @@ impl MockWorlds {
     ) -> ApiResult<WorldRun> {
         validate_run_config(req)?;
         let mut g = self.inner.lock().unwrap();
-        let ds = g
-            .datasets
-            .iter()
-            .find(|d| d.meta.id == req.dataset_id)
-            .cloned()
-            .ok_or_else(|| err("dataset_not_found", format!("No world dataset '{}'", req.dataset_id)))?;
+        let ds = g.dataset(&req.dataset_id)?.clone();
         g.seq += 1;
         let id = format!("wrun_{:04x}", (hash(&ds.meta.name) ^ g.seq) & 0xFFFF);
         let mut cfg = req.clone();
@@ -675,22 +596,16 @@ impl MockWorlds {
 
     pub(super) fn stop_run(&self, id: &str, now: i64) -> ApiResult<WorldRun> {
         let mut g = self.inner.lock().unwrap();
-        let entry = g
-            .runs
-            .iter_mut()
-            .find(|r| r.run.id == id)
-            .ok_or_else(|| err("run_not_found", format!("No world run '{id}'")))?;
-        if !entry.run.status.is_active() {
-            return Err(err("run_not_active", format!("World run '{id}' is not active")));
-        }
-        entry.run.status = RunStatus::Stopped;
-        entry.run.eta_s = None;
-        entry.run.finished = Some(time::format(now));
+        let entry = g.run_mut(id)?;
+        ensure!(
+            entry.run.status.is_active(),
+            err("run_not_active", format!("World run '{id}' is not active"))
+        );
+        (entry.run.status, entry.run.eta_s, entry.run.finished) =
+            (RunStatus::Stopped, None, Some(time::format(now)));
         if let Some(c) = entry.run.cloud.as_mut() {
-            c.ended_in = Some(c.phase);
-            c.phase = CloudPhase::Released;
-            entry.run.has_checkpoint = true;
-            entry.run.has_best = true;
+            (c.ended_in, c.phase) = (Some(c.phase), CloudPhase::Released);
+            (entry.run.has_checkpoint, entry.run.has_best) = (true, true);
         }
         Ok(entry.run.clone())
     }
@@ -702,47 +617,35 @@ impl MockWorlds {
             .iter()
             .position(|r| r.run.id == id)
             .ok_or_else(|| err("run_not_found", format!("No world run '{id}'")))?;
-        if g.runs[pos].run.status.is_active() {
-            return Err(err("run_active", format!("World run '{id}' is still active")));
-        }
+        ensure!(
+            !g.runs[pos].run.status.is_active(),
+            err("run_active", format!("World run '{id}' is still active"))
+        );
         g.runs.remove(pos);
         Ok(())
     }
 
     pub(super) fn run_metrics(&self, id: &str) -> ApiResult<WorldRunMetrics> {
-        let g = self.inner.lock().unwrap();
-        g.runs
-            .iter()
-            .find(|r| r.run.id == id)
-            .map(|r| r.metrics.clone())
-            .ok_or_else(|| err("run_not_found", format!("No world run '{id}'")))
+        Ok(self.inner.lock().unwrap().run(id)?.metrics.clone())
     }
 
     pub(super) fn models(&self, empty: bool) -> ApiResult<WorldModelList> {
-        if empty {
-            return Ok(WorldModelList { models: Vec::new() });
-        }
-        let g = self.inner.lock().unwrap();
-        Ok(WorldModelList { models: g.models.iter().map(|m| m.model.clone()).collect() })
+        let models = if empty {
+            Vec::new()
+        } else {
+            self.inner.lock().unwrap().models.iter().map(|m| m.model.clone()).collect()
+        };
+        Ok(WorldModelList { models })
     }
 
     #[allow(dead_code)]
     pub(super) fn model(&self, id: &str) -> ApiResult<WorldModel> {
-        let g = self.inner.lock().unwrap();
-        g.models
-            .iter()
-            .find(|m| m.model.id == id)
-            .map(|m| m.model.clone())
-            .ok_or_else(|| err("model_not_found", format!("No world model '{id}'")))
+        Ok(self.inner.lock().unwrap().model(id)?.model.clone())
     }
 
     pub(super) fn eval_model(&self, id: &str, req: &WorldEvalRequest) -> ApiResult<WorldEvalReport> {
         let mut g = self.inner.lock().unwrap();
-        let entry = g
-            .models
-            .iter_mut()
-            .find(|m| m.model.id == id)
-            .ok_or_else(|| err("model_not_found", format!("No world model '{id}'")))?;
+        let entry = g.model_mut(id)?;
         let solver_bonus = match req.solver.unwrap_or(entry.model.solver) {
             WorldOdeSolver::Euler | WorldOdeSolver::Unknown => 0.0,
             WorldOdeSolver::Midpoint => 0.35,
@@ -770,18 +673,14 @@ impl MockWorlds {
 
     pub(super) fn export_model(&self, id: &str, req: &WorldExportSpec) -> ApiResult<WorldExportResult> {
         let g = self.inner.lock().unwrap();
-        let entry = g
-            .models
-            .iter()
-            .find(|m| m.model.id == id)
-            .ok_or_else(|| err("model_not_found", format!("No world model '{id}'")))?;
+        let m = &g.model(id)?.model;
         let (ext, bytes) = match req.format {
-            WorldExportFormat::FoloF16 => ("f16.folo", entry.model.bytes / 2),
-            WorldExportFormat::FoloF32 => ("f32.folo", entry.model.bytes),
-            WorldExportFormat::Onnx => ("onnx", entry.model.bytes + 96_000),
+            WorldExportFormat::FoloF16 => ("f16.folo", m.bytes / 2),
+            WorldExportFormat::FoloF32 => ("f32.folo", m.bytes),
+            WorldExportFormat::Onnx => ("onnx", m.bytes + 96_000),
         };
         Ok(WorldExportResult {
-            path: format!("D:/folo/world-models/{}.{ext}", entry.model.name),
+            path: format!("D:/folo/world-models/{}.{ext}", m.name),
             bytes,
             format: req.format,
         })

@@ -19,47 +19,35 @@ pub(super) fn canonical_env(id: &str) -> ApiResult<&'static str> {
         .ok_or_else(|| err("world_env_not_found", format!("Unknown world environment '{id}'")))
 }
 
+pub(super) fn open_env(
+    name: &str,
+    resolution: [u32; 2],
+    max_steps: u32,
+) -> ApiResult<Box<dyn folo_data::world::Environment>> {
+    create_env(name, EnvConfig { resolution, max_steps, ..EnvConfig::default() })
+        .map_err(|e| err("internal", e.to_string()))
+}
+
 pub(super) fn env_catalog() -> Vec<WorldEnvInfo> {
-    let entries: &[(&str, &str, &str)] = &[
-        (
-            "arena",
-            "Arena",
-            "2D physics arena with a controllable player disc, elastic bouncing shapes, static obstacles, and collectible stars.",
-        ),
-        (
-            "breakout",
-            "Breakout",
-            "Arcade brick-breaker with a controllable paddle, swept ball-brick collisions, and a persistent 4x6 brick grid.",
-        ),
-        (
-            "drive",
-            "Drive",
-            "Top-down driving on a winding closed track with continuous steering and throttle, checkpoint gates, and a patrolling hazard.",
-        ),
-    ];
-    entries
-        .iter()
-        .map(|&(id, name, description)| {
-            let env = create_env(
-                id,
-                EnvConfig {
-                    resolution: [DEFAULT_ENV_RES, DEFAULT_ENV_RES],
-                    max_steps: DEFAULT_ENV_STEPS,
-                    ..EnvConfig::default()
-                },
-            )
-            .expect("built-in world env");
-            WorldEnvInfo {
-                id: id.into(),
-                name: name.into(),
-                description: description.into(),
-                default_resolution: DEFAULT_ENV_RES,
-                fps: env.fps(),
-                action_space: action_space_to_api(&env.action_space()),
-                default_steps: DEFAULT_ENV_STEPS,
-            }
-        })
-        .collect()
+    [
+        ("arena", "Arena", "2D physics arena with a controllable player disc, elastic bouncing shapes, static obstacles, and collectible stars."),
+        ("breakout", "Breakout", "Arcade brick-breaker with a controllable paddle, swept ball-brick collisions, and a persistent 4x6 brick grid."),
+        ("drive", "Drive", "Top-down driving on a winding closed track with continuous steering and throttle, checkpoint gates, and a patrolling hazard."),
+    ]
+    .into_iter()
+    .map(|(id, name, description)| {
+        let env = open_env(id, [DEFAULT_ENV_RES, DEFAULT_ENV_RES], DEFAULT_ENV_STEPS).expect("built-in world env");
+        WorldEnvInfo {
+            id: id.into(),
+            name: name.into(),
+            description: description.into(),
+            default_resolution: DEFAULT_ENV_RES,
+            fps: env.fps(),
+            action_space: action_space_to_api(&env.action_space()),
+            default_steps: DEFAULT_ENV_STEPS,
+        }
+    })
+    .collect()
 }
 
 pub(super) fn make_eval_report(
@@ -119,11 +107,7 @@ impl MockWorldDataset {
         seed: u64,
         created: String,
     ) -> Self {
-        let env = create_env(
-            env_name,
-            EnvConfig { resolution: [resolution, resolution], max_steps: steps, ..EnvConfig::default() },
-        )
-        .expect("built-in world env");
+        let env = open_env(env_name, [resolution, resolution], steps).expect("built-in world env");
         let space = env.action_space();
         let val = (((episodes as f64) * (val_fraction as f64)).round() as u32).min(episodes);
         let train = episodes - val;
@@ -182,15 +166,8 @@ impl MockWorldDataset {
 
     pub(super) fn rollout_episode(&self, ep_idx: u64) -> ApiResult<EpisodeRollout> {
         let ep_seed = folo_data::mix_seed(&[self.seed, ep_idx, 0xE915_0DE5]);
-        let mut env = create_env(
-            &self.env_name,
-            EnvConfig {
-                resolution: [self.meta.resolution, self.meta.resolution],
-                max_steps: self.steps_per_ep,
-                ..EnvConfig::default()
-            },
-        )
-        .map_err(|e| err("internal", e.to_string()))?;
+        let mut env =
+            open_env(&self.env_name, [self.meta.resolution, self.meta.resolution], self.steps_per_ep)?;
         let space = env.action_space();
         let mut policy = ScriptedPolicy::new(PolicyKind::default());
         policy.reset();

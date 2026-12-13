@@ -14,6 +14,10 @@ use super::{
     thumb_size,
 };
 
+fn f1_score(p: f32, r: f32) -> f32 {
+    2.0 * p * r / (p + r).max(1e-6)
+}
+
 fn pr_params(ap: f32) -> (f32, f32) {
     if ap * 7. / 6. <= 1. { (ap * 7. / 6., 6.) } else { (1., ap / (1. - ap).max(1e-3)) }
 }
@@ -52,76 +56,42 @@ fn fake_predictions(truth: &[BBox], w: u32, h: u32, q: f32, names: &[String], se
     out
 }
 
-macro_rules! delegate_benches {
-    ($(fn $method:ident(&self $(, $arg:ident : $ty:ty)*) -> ApiResult<$ret:ty> => $target:ident;)*) => {
-        $(
-            fn $method(&self $(, $arg: $ty)*) -> ApiResult<$ret> {
-                self.check()?;
-                self.benches.$target($($arg,)* (&self.datasets, &self.models))
-            }
-        )*
-    };
-    (empty $(fn $method:ident(&self) -> ApiResult<Vec<$ret:ty>> => $target:ident;)*) => {
-        $(
-            fn $method(&self) -> ApiResult<Vec<$ret>> {
-                self.check()?;
-                if self.empty && self.benches.enabled { return Ok(Vec::new()); }
-                self.benches.$target((&self.datasets, &self.models))
-            }
-        )*
-    };
-    (pixels $(fn $method:ident(&self $(, $arg:ident : $ty:ty)*) -> ApiResult<ImageData> => $target:ident;)*) => {
-        $(
-            fn $method(&self $(, $arg: $ty)*) -> ApiResult<ImageData> {
-                self.check()?;
-                self.pixels_check()?;
-                self.benches.$target($($arg,)* (&self.datasets, &self.models))
-            }
-        )*
-    };
-    (events $(fn $method:ident(&self, id: &str) -> ApiResult<$ret:ty> => $target:ident;)*) => {
-        $(
-            fn $method(&self, id: &str) -> ApiResult<$ret> {
-                self.check()?;
-                crate::api::mock_bench::MockBench::$target(self.benches.clone(), id, self.datasets.clone(), self.models.clone())
-            }
-        )*
-    };
-}
-
-macro_rules! delegate_worlds {
-    ($(fn $method:ident(&self $(, $arg:ident : $ty:ty)*) -> ApiResult<$ret:ty> => $target:ident;)*) => {
-        $(
-            fn $method(&self $(, $arg: $ty)*) -> ApiResult<$ret> {
-                self.check()?;
-                self.worlds.$target($($arg),*)
-            }
-        )*
-    };
-    (empty $(fn $method:ident(&self) -> ApiResult<$ret:ty> => $target:ident;)*) => {
-        $(
-            fn $method(&self) -> ApiResult<$ret> {
-                self.check()?;
-                self.worlds.$target(self.empty)
-            }
-        )*
-    };
-    (now $(fn $method:ident(&self $(, $arg:ident : $ty:ty)*) -> ApiResult<$ret:ty> => $target:ident;)*) => {
-        $(
-            fn $method(&self $(, $arg: $ty)*) -> ApiResult<$ret> {
-                self.check()?;
-                self.worlds.$target($($arg,)* self.sim_now())
-            }
-        )*
-    };
-    (pixels $(fn $method:ident(&self $(, $arg:ident : $ty:ty)*) -> ApiResult<ImageData> => $target:ident;)*) => {
-        $(
-            fn $method(&self $(, $arg: $ty)*) -> ApiResult<ImageData> {
-                self.check()?;
-                self.pixels_check()?;
-                self.worlds.$target($($arg),*)
-            }
-        )*
+macro_rules! delegate_mock {
+    (@body $self:ident, bench($target:ident $(, $a:ident)*)) => {{
+        $self.check()?; $self.benches.$target($($a,)* (&$self.datasets, &$self.models))
+    }};
+    (@body $self:ident, bench_empty($target:ident)) => {{
+        $self.check()?;
+        if $self.empty && $self.benches.enabled { return Ok(Vec::new()); }
+        $self.benches.$target((&$self.datasets, &$self.models))
+    }};
+    (@body $self:ident, bench_pixels($target:ident $(, $a:ident)*)) => {{
+        $self.check()?; $self.pixels_check()?;
+        $self.benches.$target($($a,)* (&$self.datasets, &$self.models))
+    }};
+    (@body $self:ident, bench_events($target:ident, $id:ident)) => {{
+        $self.check()?;
+        crate::api::mock_bench::MockBench::$target($self.benches.clone(), $id, $self.datasets.clone(), $self.models.clone())
+    }};
+    (@body $self:ident, world($target:ident $(, $a:ident)*)) => {{
+        $self.check()?; $self.worlds.$target($($a),*)
+    }};
+    (@body $self:ident, world_empty($target:ident)) => {{
+        $self.check()?; $self.worlds.$target($self.empty)
+    }};
+    (@body $self:ident, world_now($target:ident $(, $a:ident)*)) => {{
+        $self.check()?; $self.worlds.$target($($a,)* $self.sim_now())
+    }};
+    (@body $self:ident, world_pixels($target:ident $(, $a:ident)*)) => {{
+        $self.check()?; $self.pixels_check()?; $self.worlds.$target($($a),*)
+    }};
+    (@body $self:ident, call($target:ident $(, $a:expr)*)) => {{
+        $self.$target($($a),*)
+    }};
+    ($(fn $method:ident(&$self:ident $(, $arg:ident : $ty:ty)*) -> $ret:ty => $kind:ident($($args:tt)+);)*) => {
+        $(fn $method(&$self $(, $arg: $ty)*) -> ApiResult<$ret> {
+            delegate_mock!(@body $self, $kind($($args)+))
+        })*
     };
 }
 
@@ -368,10 +338,7 @@ impl Backend for MockBackend {
                 let (r1, k) = pr_params(ap);
                 let (recall, precision) = (1..=200)
                     .map(|i| (i as f32 / 200., pr_at(r1, k, i as f32 / 200.)))
-                    .max_by(|a, b| {
-                        (2. * a.0 * a.1 / (a.0 + a.1).max(1e-6))
-                            .total_cmp(&(2. * b.0 * b.1 / (b.0 + b.1).max(1e-6)))
-                    })
+                    .max_by(|a, b| f1_score(a.0, a.1).total_cmp(&f1_score(b.0, b.1)))
                     .unwrap_or((metrics.recall, metrics.precision));
                 ClassMetrics {
                     class: c,
@@ -444,7 +411,7 @@ impl Backend for MockBackend {
         let (m, ev) = (self.model(model_id)?, self.model_eval(model_id)?);
         let r3 = |v: f32| (v * 1000.0).round() / 1000.0;
         let r4 = |v: f32| (v * 10000.0).round() / 10000.0;
-        let f1_of = |p: f32, r: f32| if p + r > 0.0 { r4(2.0 * p * r / (p + r)) } else { 0.0 };
+        let f1_of = |p: f32, r: f32| if p + r > 0.0 { r4(f1_score(p, r)) } else { 0.0 };
         let base_conf = m.metrics.and_then(|mm| mm.best_f1_conf).unwrap_or(0.35).clamp(0.05, 0.95);
         let seed = hash(model_id) ^ hash(dataset_id);
         let per_class: Vec<folo_vision::ClassThreshold> = ev
@@ -526,12 +493,6 @@ impl Backend for MockBackend {
         self.check()?;
         Ok(Self::snapshot(find_run(&self.runs.lock().unwrap(), id)?))
     }
-    fn create_run(&self, config: TrainConfig) -> ApiResult<Run> {
-        self.create_run_inner(config, None)
-    }
-    fn create_run_with_arch(&self, config: TrainConfig, arch_override: Option<&str>) -> ApiResult<Run> {
-        self.create_run_inner(config, arch_override)
-    }
     fn run_cli(&self, id: &str) -> ApiResult<CliCommand> {
         self.check()?;
         let arch = self.run_archs.lock().unwrap().get(id).cloned();
@@ -542,19 +503,6 @@ impl Backend for MockBackend {
         self.check()?;
         let (training, inference) = self.measured.lock().unwrap().clone();
         Ok(with_reference(training, inference))
-    }
-    fn benchmark(&self, req: &BenchmarkRequest) -> ApiResult<BenchmarkReport> {
-        self.benchmark_for(req)
-    }
-    fn estimate_run(&self, config: &TrainConfig) -> ApiResult<RunEstimate> {
-        self.estimate_for(config, None)
-    }
-    fn estimate_run_with_arch(
-        &self,
-        config: &TrainConfig,
-        arch_override: Option<&str>,
-    ) -> ApiResult<RunEstimate> {
-        self.estimate_for(config, arch_override)
     }
 
     fn queue_run(&self, id: &str, _req: QueueRequest) -> ApiResult<Run> {
@@ -716,30 +664,6 @@ impl Backend for MockBackend {
         Ok(self.connections.lock().unwrap().clone())
     }
 
-    fn connect_cloud(&self, req: &ConnectCloud) -> ApiResult<CloudConnection> {
-        self.connect_cloud_impl(req)
-    }
-
-    fn check_cloud(&self, id: &str) -> ApiResult<CloudConnection> {
-        self.check_cloud_impl(id)
-    }
-
-    fn disconnect_cloud(&self, id: &str) -> ApiResult<()> {
-        self.disconnect_cloud_impl(id)
-    }
-
-    fn cloud_offers(&self, connection: &str, _refresh: bool) -> ApiResult<CloudOfferList> {
-        self.cloud_offers_impl(connection)
-    }
-
-    fn cloud_instances(&self) -> ApiResult<Vec<CloudInstance>> {
-        self.cloud_instances_impl()
-    }
-
-    fn terminate_instance(&self, id: &str) -> ApiResult<CloudInstance> {
-        self.terminate_instance_impl(id)
-    }
-
     fn predict(&self, req: &PredictRequest) -> ApiResult<PredictResponse> {
         let r = (|| {
             self.check()?;
@@ -840,89 +764,86 @@ impl Backend for MockBackend {
         self.benches.catalog()
     }
 
-    delegate_benches! { empty
-        fn benches(&self) -> ApiResult<Vec<Bench>> => list;
-        fn label_jobs(&self) -> ApiResult<Vec<LabelJob>> => jobs;
-    }
-    delegate_benches! { pixels
-        fn bench_image(&self, id: &str, image_id: &str, condition: Option<(&str, u8)>, thumb: Option<u32>) -> ApiResult<ImageData> => image_pixels;
-        fn label_image(&self, job_id: &str, image_id: &str, thumb: Option<u32>) -> ApiResult<ImageData> => label_image_pixels;
-    }
-    delegate_benches! { events
-        fn bench_events(&self, id: &str) -> ApiResult<BenchSubscription> => events;
-        fn label_events(&self, id: &str) -> ApiResult<LabelSubscription> => label_events;
-    }
-    delegate_benches! {
-        fn create_bench(&self, req: &CreateBench) -> ApiResult<Bench> => create;
-        fn create_generated_bench(&self, req: &CreateGeneratedBench) -> ApiResult<Bench> => create_generated;
-        fn update_bench(&self, id: &str, req: &UpdateBench) -> ApiResult<Bench> => update;
-        fn delete_bench(&self, id: &str) -> ApiResult<()> => delete;
-        fn design_bench(&self, id: &str, req: &DesignBench) -> ApiResult<BenchDesign> => design;
-        fn bench_images(&self, id: &str, offset: u32, limit: u32, condition: Option<(&str, u8)>) -> ApiResult<BenchImagePage> => images;
-        fn bench_entries(&self, id: &str) -> ApiResult<Vec<BenchEntry>> => entries;
-        fn bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<BenchEntry> => entry;
-        fn start_bench_entry(&self, id: &str, req: &StartBenchEntry) -> ApiResult<BenchEntry> => start_entry;
-        fn send_bench_predictions(&self, id: &str, entry_id: &str, req: &BenchPredictions) -> ApiResult<BenchEntry> => send_predictions;
-        fn finish_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<BenchEntry> => finish_entry;
-        fn bench_result(&self, id: &str, entry_id: &str) -> ApiResult<BenchResult> => result;
-        fn bench_entry_images(&self, id: &str, entry_id: &str, sort: &str, offset: u32, limit: u32) -> ApiResult<BenchEntryImagePage> => entry_images;
-        fn stop_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<BenchEntry> => stop_entry;
-        fn delete_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<()> => delete_entry;
-        fn bench_loops(&self, id: &str) -> ApiResult<Vec<BenchLoop>> => loops;
-        fn start_bench_loop(&self, id: &str, req: &StartBenchLoop) -> ApiResult<BenchLoop> => start_loop;
-        fn stop_bench_loop(&self, id: &str, loop_id: &str) -> ApiResult<BenchLoop> => stop_loop;
-        fn delete_bench_loop(&self, id: &str, loop_id: &str) -> ApiResult<()> => delete_loop;
-        fn label_agents(&self) -> ApiResult<Vec<LabelAgent>> => agents;
-        fn create_label_job(&self, req: &CreateLabelJob) -> ApiResult<LabelJob> => create_label_job;
-        fn delete_label_job(&self, id: &str) -> ApiResult<()> => delete_label_job;
-        fn import_label_images(&self, id: &str, req: &ImportLabelImages) -> ApiResult<LabelImagesAdded> => import_label_images;
-        fn label_images(&self, id: &str, offset: u32, limit: u32) -> ApiResult<LabelImagePage> => label_images;
-        fn update_label_image(&self, job_id: &str, image_id: &str, req: &UpdateLabelImage) -> ApiResult<LabelImage> => update_label_image;
-        fn delete_label_image(&self, job_id: &str, image_id: &str) -> ApiResult<()> => delete_label_image;
-        fn start_labeling(&self, id: &str, req: &StartLabeling) -> ApiResult<LabelJob> => start_labeling;
-        fn stop_labeling(&self, id: &str) -> ApiResult<LabelJob> => stop_labeling;
-        fn label_logs(&self, id: &str) -> ApiResult<RunLogs> => label_logs;
-        fn create_label_dataset(&self, id: &str, req: &LabelDatasetRequest) -> ApiResult<Dataset> => create_label_dataset;
-    }
-
-    delegate_worlds! { empty
-        fn world_datasets(&self) -> ApiResult<WorldDatasetList> => datasets;
-        fn world_runs(&self) -> ApiResult<WorldRunList> => runs;
-        fn world_models(&self) -> ApiResult<WorldModelList> => models;
-    }
     fn world_create_run(&self, req: &WorldTrainConfig) -> ApiResult<WorldRun> {
         self.check()?;
-        let cloud_target = match req.compute.as_ref() {
-            Some(c) => Some(self.compute_offer_for_device(c, &req.device)?),
-            None => None,
-        };
+        let cloud_target =
+            req.compute.as_ref().map(|c| self.compute_offer_for_device(c, &req.device)).transpose()?;
         self.worlds.create_run(req, cloud_target, self.sim_now())
     }
 
-    delegate_worlds! { now
-        fn world_create_synthetic_dataset(&self, req: &SyntheticWorldDataset) -> ApiResult<WorldDataset> => create_synthetic_dataset;
-        fn world_stop_run(&self, id: &str) -> ApiResult<WorldRun> => stop_run;
-        fn world_create_session(&self, req: &CreateWorldSession) -> ApiResult<WorldSession> => create_session;
-    }
-    delegate_worlds! { pixels
-        fn world_episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> ApiResult<ImageData> => episode_frame;
-        fn world_session_frame(&self, id: &str, key: &str) -> ApiResult<ImageData> => session_frame;
-    }
-    delegate_worlds! {
-        fn world_envs(&self) -> ApiResult<WorldEnvList> => envs;
-        fn world_dataset(&self, id: &str) -> ApiResult<WorldDataset> => dataset;
-        fn world_delete_dataset(&self, id: &str) -> ApiResult<()> => delete_dataset;
-        fn world_episodes(&self, id: &str, split: Option<Split>, offset: u64, limit: u64) -> ApiResult<WorldEpisodePage> => episodes;
-        fn world_episode(&self, id: &str, episode_id: &str) -> ApiResult<WorldEpisodeDetail> => episode;
-        fn world_run(&self, id: &str) -> ApiResult<WorldRun> => run;
-        fn world_delete_run(&self, id: &str) -> ApiResult<()> => delete_run;
-        fn world_run_metrics(&self, id: &str) -> ApiResult<WorldRunMetrics> => run_metrics;
-        fn world_model(&self, id: &str) -> ApiResult<WorldModel> => model;
-        fn world_eval_model(&self, id: &str, req: &WorldEvalRequest) -> ApiResult<WorldEvalReport> => eval_model;
-        fn world_export_model(&self, id: &str, req: &WorldExportSpec) -> ApiResult<WorldExportResult> => export_model;
-        fn world_step_session(&self, id: &str, req: &WorldStepRequest) -> ApiResult<WorldStepResponse> => step_session;
-        fn world_reset_session(&self, id: &str, req: &WorldResetRequest) -> ApiResult<WorldSession> => reset_session;
-        fn world_rollout_session(&self, id: &str, req: &WorldRolloutRequest) -> ApiResult<WorldRolloutResponse> => rollout_session;
-        fn world_delete_session(&self, id: &str) -> ApiResult<()> => delete_session;
+    delegate_mock! {
+        fn create_run(&self, config: TrainConfig) -> Run => call(create_run_inner, config, None);
+        fn create_run_with_arch(&self, config: TrainConfig, arch_override: Option<&str>) -> Run => call(create_run_inner, config, arch_override);
+        fn benchmark(&self, req: &BenchmarkRequest) -> BenchmarkReport => call(benchmark_for, req);
+        fn estimate_run(&self, config: &TrainConfig) -> RunEstimate => call(estimate_for, config, None);
+        fn estimate_run_with_arch(&self, config: &TrainConfig, arch_override: Option<&str>) -> RunEstimate => call(estimate_for, config, arch_override);
+        fn connect_cloud(&self, req: &ConnectCloud) -> CloudConnection => call(connect_cloud_impl, req);
+        fn check_cloud(&self, id: &str) -> CloudConnection => call(check_cloud_impl, id);
+        fn disconnect_cloud(&self, id: &str) -> () => call(disconnect_cloud_impl, id);
+        fn cloud_offers(&self, connection: &str, _refresh: bool) -> CloudOfferList => call(cloud_offers_impl, connection);
+        fn cloud_instances(&self) -> Vec<CloudInstance> => call(cloud_instances_impl);
+        fn terminate_instance(&self, id: &str) -> CloudInstance => call(terminate_instance_impl, id);
+
+        fn benches(&self) -> Vec<Bench> => bench_empty(list);
+        fn label_jobs(&self) -> Vec<LabelJob> => bench_empty(jobs);
+        fn bench_image(&self, id: &str, image_id: &str, condition: Option<(&str, u8)>, thumb: Option<u32>) -> ImageData => bench_pixels(image_pixels, id, image_id, condition, thumb);
+        fn label_image(&self, job_id: &str, image_id: &str, thumb: Option<u32>) -> ImageData => bench_pixels(label_image_pixels, job_id, image_id, thumb);
+        fn bench_events(&self, id: &str) -> BenchSubscription => bench_events(events, id);
+        fn label_events(&self, id: &str) -> LabelSubscription => bench_events(label_events, id);
+
+        fn create_bench(&self, req: &CreateBench) -> Bench => bench(create, req);
+        fn create_generated_bench(&self, req: &CreateGeneratedBench) -> Bench => bench(create_generated, req);
+        fn update_bench(&self, id: &str, req: &UpdateBench) -> Bench => bench(update, id, req);
+        fn delete_bench(&self, id: &str) -> () => bench(delete, id);
+        fn design_bench(&self, id: &str, req: &DesignBench) -> BenchDesign => bench(design, id, req);
+        fn bench_images(&self, id: &str, offset: u32, limit: u32, condition: Option<(&str, u8)>) -> BenchImagePage => bench(images, id, offset, limit, condition);
+        fn bench_entries(&self, id: &str) -> Vec<BenchEntry> => bench(entries, id);
+        fn bench_entry(&self, id: &str, entry_id: &str) -> BenchEntry => bench(entry, id, entry_id);
+        fn start_bench_entry(&self, id: &str, req: &StartBenchEntry) -> BenchEntry => bench(start_entry, id, req);
+        fn send_bench_predictions(&self, id: &str, entry_id: &str, req: &BenchPredictions) -> BenchEntry => bench(send_predictions, id, entry_id, req);
+        fn finish_bench_entry(&self, id: &str, entry_id: &str) -> BenchEntry => bench(finish_entry, id, entry_id);
+        fn bench_result(&self, id: &str, entry_id: &str) -> BenchResult => bench(result, id, entry_id);
+        fn bench_entry_images(&self, id: &str, entry_id: &str, sort: &str, offset: u32, limit: u32) -> BenchEntryImagePage => bench(entry_images, id, entry_id, sort, offset, limit);
+        fn stop_bench_entry(&self, id: &str, entry_id: &str) -> BenchEntry => bench(stop_entry, id, entry_id);
+        fn delete_bench_entry(&self, id: &str, entry_id: &str) -> () => bench(delete_entry, id, entry_id);
+        fn bench_loops(&self, id: &str) -> Vec<BenchLoop> => bench(loops, id);
+        fn start_bench_loop(&self, id: &str, req: &StartBenchLoop) -> BenchLoop => bench(start_loop, id, req);
+        fn stop_bench_loop(&self, id: &str, loop_id: &str) -> BenchLoop => bench(stop_loop, id, loop_id);
+        fn delete_bench_loop(&self, id: &str, loop_id: &str) -> () => bench(delete_loop, id, loop_id);
+        fn label_agents(&self) -> Vec<LabelAgent> => bench(agents);
+        fn create_label_job(&self, req: &CreateLabelJob) -> LabelJob => bench(create_label_job, req);
+        fn delete_label_job(&self, id: &str) -> () => bench(delete_label_job, id);
+        fn import_label_images(&self, id: &str, req: &ImportLabelImages) -> LabelImagesAdded => bench(import_label_images, id, req);
+        fn label_images(&self, id: &str, offset: u32, limit: u32) -> LabelImagePage => bench(label_images, id, offset, limit);
+        fn update_label_image(&self, job_id: &str, image_id: &str, req: &UpdateLabelImage) -> LabelImage => bench(update_label_image, job_id, image_id, req);
+        fn delete_label_image(&self, job_id: &str, image_id: &str) -> () => bench(delete_label_image, job_id, image_id);
+        fn start_labeling(&self, id: &str, req: &StartLabeling) -> LabelJob => bench(start_labeling, id, req);
+        fn stop_labeling(&self, id: &str) -> LabelJob => bench(stop_labeling, id);
+        fn label_logs(&self, id: &str) -> RunLogs => bench(label_logs, id);
+        fn create_label_dataset(&self, id: &str, req: &LabelDatasetRequest) -> Dataset => bench(create_label_dataset, id, req);
+
+        fn world_datasets(&self) -> WorldDatasetList => world_empty(datasets);
+        fn world_runs(&self) -> WorldRunList => world_empty(runs);
+        fn world_models(&self) -> WorldModelList => world_empty(models);
+        fn world_create_synthetic_dataset(&self, req: &SyntheticWorldDataset) -> WorldDataset => world_now(create_synthetic_dataset, req);
+        fn world_stop_run(&self, id: &str) -> WorldRun => world_now(stop_run, id);
+        fn world_create_session(&self, req: &CreateWorldSession) -> WorldSession => world_now(create_session, req);
+        fn world_episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> ImageData => world_pixels(episode_frame, id, episode_id, frame);
+        fn world_session_frame(&self, id: &str, key: &str) -> ImageData => world_pixels(session_frame, id, key);
+        fn world_envs(&self) -> WorldEnvList => world(envs);
+        fn world_dataset(&self, id: &str) -> WorldDataset => world(dataset, id);
+        fn world_delete_dataset(&self, id: &str) -> () => world(delete_dataset, id);
+        fn world_episodes(&self, id: &str, split: Option<Split>, offset: u64, limit: u64) -> WorldEpisodePage => world(episodes, id, split, offset, limit);
+        fn world_episode(&self, id: &str, episode_id: &str) -> WorldEpisodeDetail => world(episode, id, episode_id);
+        fn world_run(&self, id: &str) -> WorldRun => world(run, id);
+        fn world_delete_run(&self, id: &str) -> () => world(delete_run, id);
+        fn world_run_metrics(&self, id: &str) -> WorldRunMetrics => world(run_metrics, id);
+        fn world_model(&self, id: &str) -> WorldModel => world(model, id);
+        fn world_eval_model(&self, id: &str, req: &WorldEvalRequest) -> WorldEvalReport => world(eval_model, id, req);
+        fn world_export_model(&self, id: &str, req: &WorldExportSpec) -> WorldExportResult => world(export_model, id, req);
+        fn world_step_session(&self, id: &str, req: &WorldStepRequest) -> WorldStepResponse => world(step_session, id, req);
+        fn world_reset_session(&self, id: &str, req: &WorldResetRequest) -> WorldSession => world(reset_session, id, req);
+        fn world_rollout_session(&self, id: &str, req: &WorldRolloutRequest) -> WorldRolloutResponse => world(rollout_session, id, req);
+        fn world_delete_session(&self, id: &str) -> () => world(delete_session, id);
     }
 }
