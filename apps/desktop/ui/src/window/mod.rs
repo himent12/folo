@@ -167,36 +167,16 @@ impl WindowInputHandler {
     }
 }
 
+#[rustfmt::skip]
 impl PlatformInputHandler for WindowInputHandler {
-    fn selected_text_range(&mut self, ignore: bool) -> Option<UTF16Selection> {
-        self.with(|h, w, cx| h.selected_text_range(ignore, w, cx)).flatten()
-    }
-    fn marked_text_range(&mut self) -> Option<Range<usize>> {
-        self.with(|h, w, cx| h.marked_text_range(w, cx)).flatten()
-    }
-    fn text_for_range(&mut self, r: Range<usize>, adj: &mut Option<Range<usize>>) -> Option<String> {
-        self.with(|h, w, cx| h.text_for_range(r, adj, w, cx)).flatten()
-    }
-    fn replace_text_in_range(&mut self, r: Option<Range<usize>>, text: &str) {
-        self.with(|h, w, cx| h.replace_text_in_range(r, text, w, cx));
-    }
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        r: Option<Range<usize>>,
-        t: &str,
-        sel: Option<Range<usize>>,
-    ) {
-        self.with(|h, w, cx| h.replace_and_mark_text_in_range(r, t, sel, w, cx));
-    }
-    fn unmark_text(&mut self) {
-        self.with(|h, w, cx| h.unmark_text(w, cx));
-    }
-    fn bounds_for_range(&mut self, r: Range<usize>) -> Option<Bounds<Pixels>> {
-        self.with(|h, w, cx| h.bounds_for_range(r, w, cx)).flatten()
-    }
-    fn character_index_for_point(&mut self, pt: Point<Pixels>) -> Option<usize> {
-        self.with(|h, w, cx| h.character_index_for_point(pt, w, cx)).flatten()
-    }
+    fn selected_text_range(&mut self, i: bool) -> Option<UTF16Selection> { self.with(|h, w, cx| h.selected_text_range(i, w, cx)).flatten() }
+    fn marked_text_range(&mut self) -> Option<Range<usize>> { self.with(|h, w, cx| h.marked_text_range(w, cx)).flatten() }
+    fn text_for_range(&mut self, r: Range<usize>, a: &mut Option<Range<usize>>) -> Option<String> { self.with(|h, w, cx| h.text_for_range(r, a, w, cx)).flatten() }
+    fn replace_text_in_range(&mut self, r: Option<Range<usize>>, t: &str) { self.with(|h, w, cx| h.replace_text_in_range(r, t, w, cx)); }
+    fn replace_and_mark_text_in_range(&mut self, r: Option<Range<usize>>, t: &str, s: Option<Range<usize>>) { self.with(|h, w, cx| h.replace_and_mark_text_in_range(r, t, s, w, cx)); }
+    fn unmark_text(&mut self) { self.with(|h, w, cx| h.unmark_text(w, cx)); }
+    fn bounds_for_range(&mut self, r: Range<usize>) -> Option<Bounds<Pixels>> { self.with(|h, w, cx| h.bounds_for_range(r, w, cx)).flatten() }
+    fn character_index_for_point(&mut self, p: Point<Pixels>) -> Option<usize> { self.with(|h, w, cx| h.character_index_for_point(p, w, cx)).flatten() }
 }
 
 pub(crate) type ShouldCloseHandler = Box<dyn FnMut(&mut Window, &mut App) -> bool>;
@@ -368,11 +348,6 @@ impl Window {
         }
     }
 
-    /// The window's handle.
-    pub fn window_handle(&self) -> AnyWindowHandle {
-        self.handle
-    }
-
     /// Marks the window dirty and asks the platform for one frame (idempotent; ignored while drawing).
     pub fn refresh(&mut self) {
         if !self.drawing && !self.dirty.replace(true) {
@@ -415,34 +390,9 @@ impl Window {
         self.should_close_handler = Some(Box::new(f));
     }
 
-    /// The system's light / dark appearance, as this window sees it.
-    pub fn appearance(&self) -> WindowAppearance {
-        self.platform_window.appearance()
-    }
-
     /// Registers the handler called after the system's appearance changes. The window redraws either way.
     pub fn on_appearance_changed(&mut self, _cx: &App, f: impl FnMut(&mut Window, &mut App) + 'static) {
         self.appearance_handler = Some(Box::new(f));
-    }
-
-    /// Draws the window's system frame dark or light, or following the system (`None`).
-    pub fn set_frame_appearance(&self, appearance: Option<WindowAppearance>) {
-        self.platform_window.set_frame_appearance(appearance);
-    }
-
-    /// Phase timings of the last drawn frame.
-    pub fn last_frame_times(&self) -> FrameTimes {
-        self.frame_times
-    }
-
-    /// The display list of the frame on screen.
-    pub fn rendered_scene(&self) -> &crate::Scene {
-        &self.rendered_frame.scene
-    }
-
-    /// The framebuffer the last frame was rendered into.
-    pub fn framebuffer(&self) -> &Framebuffer {
-        &self.framebuffer
     }
 
     /// Sizes the framebuffer to the viewport in device pixels.
@@ -455,21 +405,6 @@ impl Window {
         }
     }
 
-    /// The client area's size (logical px).
-    pub fn viewport_size(&self) -> Size<Pixels> {
-        self.viewport_size
-    }
-
-    /// Device pixels per logical pixel.
-    pub fn scale_factor(&self) -> f32 {
-        self.scale_factor
-    }
-
-    /// The root font size (16 px).
-    pub fn rem_size(&self) -> Pixels {
-        self.rem_size
-    }
-
     /// The text style's line height at the current font size.
     pub fn line_height(&self) -> Pixels {
         let rem_size = self.rem_size();
@@ -479,79 +414,51 @@ impl Window {
         }
     }
 
-    /// The per-window text system (shaping, line layout cache).
-    pub fn text_system(&self) -> &Arc<WindowTextSystem> {
-        &self.text_system
-    }
-
-    /// The mouse position (window logical px).
-    pub fn mouse_position(&self) -> Point<Pixels> {
-        self.mouse_position
-    }
-
-    /// Modifier keys held.
-    pub fn modifiers(&self) -> Modifiers {
-        self.modifiers
-    }
-
-    /// The window's outer bounds (screen logical px).
-    pub fn bounds(&self) -> Bounds<Pixels> {
-        self.platform_window.bounds()
-    }
-
-    /// The restored bounds and mode (what the app saves).
-    pub fn window_bounds(&self) -> WindowBounds {
-        self.platform_window.window_bounds()
-    }
-
     /// The display the window is on.
     pub fn display(&self, _cx: &App) -> Option<Rc<dyn PlatformDisplay>> {
         self.platform_window.display()
     }
 
-    /// Whether the window is maximized.
-    pub fn is_maximized(&self) -> bool {
-        self.platform_window.is_maximized()
-    }
-
-    /// Whether the window is full screen.
-    pub fn is_fullscreen(&self) -> bool {
-        self.platform_window.is_fullscreen()
-    }
-
-    /// Whether the window is active.
-    pub fn is_window_active(&self) -> bool {
-        self.active.get()
-    }
-
-    /// How many times the window became active since it opened.
-    pub fn window_activations(&self) -> u64 {
-        self.activations
-    }
-
-    /// Enters or leaves full screen.
-    pub fn toggle_fullscreen(&self) {
-        self.platform_window.toggle_fullscreen()
-    }
-
-    /// Minimizes the window.
-    pub fn minimize_window(&self) {
-        self.platform_window.minimize()
-    }
-
-    /// Maximizes or restores the window.
-    pub fn zoom_window(&self) {
-        self.platform_window.zoom()
-    }
-
-    /// Sets the title.
-    pub fn set_window_title(&mut self, title: &str) {
-        self.platform_window.set_title(title)
-    }
-
     /// Closes the window after the current update.
     pub fn remove_window(&mut self) {
         self.removed = true;
+    }
+}
+
+macro_rules! window_getters {
+    ($( $doc:literal pub fn $name:ident(&$self:ident $(, $a:ident: $at:ty)*) -> $ret:ty { $body:expr } )*) => {
+        impl Window { $( #[doc = $doc] pub fn $name(&$self $(, $a: $at)*) -> $ret { $body } )* }
+    };
+}
+
+window_getters! {
+    "The window's handle." pub fn window_handle(&self) -> AnyWindowHandle { self.handle }
+    "The system's light / dark appearance, as this window sees it." pub fn appearance(&self) -> WindowAppearance { self.platform_window.appearance() }
+    "Draws the window's system frame dark or light, or following the system (`None`)." pub fn set_frame_appearance(&self, a: Option<WindowAppearance>) -> () { self.platform_window.set_frame_appearance(a) }
+    "Phase timings of the last drawn frame." pub fn last_frame_times(&self) -> FrameTimes { self.frame_times }
+    "The display list of the frame on screen." pub fn rendered_scene(&self) -> &crate::Scene { &self.rendered_frame.scene }
+    "The framebuffer the last frame was rendered into." pub fn framebuffer(&self) -> &Framebuffer { &self.framebuffer }
+    "The client area's size (logical px)." pub fn viewport_size(&self) -> Size<Pixels> { self.viewport_size }
+    "Device pixels per logical pixel." pub fn scale_factor(&self) -> f32 { self.scale_factor }
+    "The root font size (16 px)." pub fn rem_size(&self) -> Pixels { self.rem_size }
+    "The per-window text system (shaping, line layout cache)." pub fn text_system(&self) -> &Arc<WindowTextSystem> { &self.text_system }
+    "The mouse position (window logical px)." pub fn mouse_position(&self) -> Point<Pixels> { self.mouse_position }
+    "Modifier keys held." pub fn modifiers(&self) -> Modifiers { self.modifiers }
+    "The window's outer bounds (screen logical px)." pub fn bounds(&self) -> Bounds<Pixels> { self.platform_window.bounds() }
+    "The restored bounds and mode (what the app saves)." pub fn window_bounds(&self) -> WindowBounds { self.platform_window.window_bounds() }
+    "Whether the window is maximized." pub fn is_maximized(&self) -> bool { self.platform_window.is_maximized() }
+    "Whether the window is full screen." pub fn is_fullscreen(&self) -> bool { self.platform_window.is_fullscreen() }
+    "Whether the window is active." pub fn is_window_active(&self) -> bool { self.active.get() }
+    "How many times the window became active since it opened." pub fn window_activations(&self) -> u64 { self.activations }
+    "Enters or leaves full screen." pub fn toggle_fullscreen(&self) -> () { self.platform_window.toggle_fullscreen() }
+    "Minimizes the window." pub fn minimize_window(&self) -> () { self.platform_window.minimize() }
+    "Maximizes or restores the window." pub fn zoom_window(&self) -> () { self.platform_window.zoom() }
+}
+
+impl Window {
+    /// Sets the title.
+    pub fn set_window_title(&mut self, title: &str) {
+        self.platform_window.set_title(title)
     }
 
     /// Focuses `handle`; the window redraws (no-op if already focused).

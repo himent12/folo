@@ -216,52 +216,16 @@ impl Deferred {
     }
 }
 
-impl Element for Deferred {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-    fn source_location(&self) -> Option<&'static panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        (self.child.as_mut().expect("deferred lays out once").request_layout(window, cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        _: &mut App,
-    ) {
-        let child = self.child.take().expect("deferred prepaints once");
+crate::element::impl_simple_element!(
+    for () Deferred,
+    req_state = (),
+    request_layout(this, window, cx) {
+        (this.child.as_mut().expect("deferred lays out once").request_layout(window, cx), ())
+    },
+    prepaint(this, _r, window, _cx) {
+        let child = this.child.take().expect("deferred prepaints once");
         let offset = window.element_offset();
-        window.defer_draw(child, offset, self.priority);
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        _: &mut (),
-        _: &mut Window,
-        _: &mut App,
-    ) {
-    }
-}
-
-impl_into_element!(Deferred);
+        window.defer_draw(child, offset, this.priority);
+    },
+    paint(_this, _r, _window, _cx) {}
+);

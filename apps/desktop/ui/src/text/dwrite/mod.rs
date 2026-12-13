@@ -43,10 +43,7 @@ pub fn apply_contrast_and_gamma_correction(
     enhanced_contrast_factor: f32,
     g: [f32; 4],
 ) -> f32 {
-    let b = color[0] * 0.30 + color[1] * 0.59 + color[2] * 0.11;
-    let k = enhanced_contrast_factor * (4.0 * (0.75 - b)).clamp(0.0, 1.0);
-    let a = sample * (k + 1.0) / (sample * k + 1.0);
-    a + a * (1.0 - a) * ((g[0] * b + g[1]) * a + (g[2] * b + g[3]))
+    crate::raster::sprite::apply_contrast_and_gamma_correction(sample, color, enhanced_contrast_factor, g)
 }
 
 /// The DirectWrite text backend.

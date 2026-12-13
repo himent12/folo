@@ -430,49 +430,27 @@ fn range_property(node: &Node, property: UIA_PROPERTY_ID) -> Option<VARIANT> {
     })
 }
 
+impl Child {
+    fn slider(&self) -> Result<(bool, f32, f32, f32, f32)> {
+        let node = self.node()?;
+        let Slider { value, min, max, step } = node.role else { return Err(unavailable()) };
+        Ok((node.writable, value, min, max, step))
+    }
+}
+
+#[rustfmt::skip]
 impl IRangeValueProvider_Impl for Child_Impl {
-    fn Value(&self) -> Result<f64> {
-        let Slider { value, .. } = self.node()?.role else { return Err(unavailable()) };
-        Ok(value.into())
-    }
-
-    fn IsReadOnly(&self) -> Result<BOOL> {
-        let node = self.node()?;
-        if !matches!(node.role, Slider { .. }) {
-            return Err(unavailable());
-        }
-        Ok((!node.writable).into())
-    }
-
+    fn Value(&self) -> Result<f64> { Ok(self.slider()?.1.into()) }
+    fn IsReadOnly(&self) -> Result<BOOL> { Ok((!self.slider()?.0).into()) }
+    fn Maximum(&self) -> Result<f64> { Ok(self.slider()?.3.into()) }
+    fn Minimum(&self) -> Result<f64> { Ok(self.slider()?.2.into()) }
+    fn SmallChange(&self) -> Result<f64> { Ok(self.slider()?.4.into()) }
+    fn LargeChange(&self) -> Result<f64> { Ok(f64::from(self.slider()?.4) * 10.) }
     fn SetValue(&self, val: f64) -> Result<()> {
-        let node = self.node()?;
-        let Slider { min, max, .. } = node.role else { return Err(unavailable()) };
-        if !node.writable {
-            return Err(read_only());
-        }
-        if !(f64::from(min)..=f64::from(max)).contains(&val) {
-            return Err(E_INVALIDARG.into());
-        }
+        let (writable, _, min, max, _) = self.slider()?;
+        if !writable { return Err(read_only()); }
+        if !(f64::from(min)..=f64::from(max)).contains(&val) { return Err(E_INVALIDARG.into()); }
         self.0.request(self.1, Request::SetValue(self.1, AccessibleValue::Range(val as f32)))
-    }
-
-    fn Maximum(&self) -> Result<f64> {
-        let Slider { max, .. } = self.node()?.role else { return Err(unavailable()) };
-        Ok(max.into())
-    }
-
-    fn Minimum(&self) -> Result<f64> {
-        let Slider { min, .. } = self.node()?.role else { return Err(unavailable()) };
-        Ok(min.into())
-    }
-
-    fn SmallChange(&self) -> Result<f64> {
-        let Slider { step, .. } = self.node()?.role else { return Err(unavailable()) };
-        Ok(step.into())
-    }
-
-    fn LargeChange(&self) -> Result<f64> {
-        Ok(self.SmallChange()? * 10.)
     }
 }
 

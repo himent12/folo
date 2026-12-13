@@ -327,13 +327,13 @@ mod tests {
 
     fn make_key(
         rules: TextRules,
-        logical: Key,
-        unmod: Key,
+        l: Key,
+        u: Key,
         code: KeyCode,
         text: Option<&str>,
         mods: &str,
     ) -> Keystroke {
-        let modifiers = Modifiers {
+        let m = Modifiers {
             control: mods.contains("ctrl"),
             alt: mods.contains("alt"),
             shift: mods.contains("shift"),
@@ -342,8 +342,8 @@ mod tests {
         };
         keystroke_for(
             rules,
-            KeyInput { logical: &logical, unmodified: &unmod, physical: PhysicalKey::Code(code), text },
-            modifiers,
+            KeyInput { logical: &l, unmodified: &u, physical: PhysicalKey::Code(code), text },
+            m,
         )
     }
 
@@ -369,11 +369,10 @@ mod tests {
             let k = make_key(cur, ch(l), ch(u), code, txt, mods);
             assert_eq!((k.unparse(), k.key_char.as_deref()), (want.into(), kc));
         }
-        let ctrl_comma = make_key(cur, ch(","), ch(","), KeyCode::Comma, Some(","), "ctrl");
         assert!(
-            ctrl_comma.should_match(&crate::KeybindingKeystroke::from_keystroke(
-                Keystroke::parse("ctrl-,").unwrap()
-            ))
+            make_key(cur, ch(","), ch(","), KeyCode::Comma, Some(","), "ctrl").should_match(
+                &crate::KeybindingKeystroke::from_keystroke(Keystroke::parse("ctrl-,").unwrap())
+            )
         );
 
         #[rustfmt::skip]
@@ -387,8 +386,11 @@ mod tests {
         ];
         for (key, text, mods, want, kc) in named_cases {
             let k = make_key(cur, Key::Named(key), Key::Named(key), KeyCode::Escape, text, mods);
-            assert_eq!((k.unparse(), k.key_char.as_deref()), (want.into(), kc));
-            assert_eq!(Keystroke::parse(want).unwrap().key, k.key);
+            assert!(
+                k.unparse() == want
+                    && k.key_char.as_deref() == kc
+                    && Keystroke::parse(want).unwrap().key == k.key
+            );
         }
         assert_eq!(
             make_key(
@@ -426,9 +428,17 @@ mod tests {
             assert_eq!(typed(r, l, u, c, t, m).as_deref(), want);
         }
         for r in [Windows, Xkb] {
-            for m in ["alt", "ctrl", "ctrl shift", "cmd"] {
-                assert_eq!(typed(r, "k", "k", KeyCode::KeyK, "k", m), None);
-            }
+            assert!(
+                ["alt", "ctrl", "ctrl shift", "cmd"].iter().all(|m| typed(
+                    r,
+                    "k",
+                    "k",
+                    KeyCode::KeyK,
+                    "k",
+                    m
+                )
+                .is_none())
+            );
             assert_eq!(typed(r, "A", "a", KeyCode::KeyA, "A", "shift").as_deref(), Some("A"));
         }
     }
@@ -442,22 +452,25 @@ mod tests {
             matches!(scroll_delta(MouseScrollDelta::PixelDelta(PhysicalPosition::new(3., 30.)), 1.5), ScrollDelta::Pixels(p) if (p.x, p.y) == (px(2.), px(20.)))
         );
         assert!(matches!(touch_phase(WinitPhase::Cancelled), TouchPhase::Ended));
-        assert_eq!(button(WinitButton::Back), Some(MouseButton::Navigate(NavigationDirection::Back)));
-        assert_eq!(button(WinitButton::Other(9)), None);
-        assert_eq!(cursor_icon(CursorStyle::IBeam), Some(CursorIcon::Text));
-        assert_eq!(cursor_icon(CursorStyle::ResizeUpLeftDownRight), Some(CursorIcon::NwseResize));
-        assert_eq!(cursor_icon(CursorStyle::None), None);
+        assert!(
+            button(WinitButton::Back) == Some(MouseButton::Navigate(NavigationDirection::Back))
+                && button(WinitButton::Other(9)).is_none()
+        );
+        assert!(
+            cursor_icon(CursorStyle::IBeam) == Some(CursorIcon::Text)
+                && cursor_icon(CursorStyle::ResizeUpLeftDownRight) == Some(CursorIcon::NwseResize)
+                && cursor_icon(CursorStyle::None).is_none()
+        );
 
         let (mut drops, at) = (FileDropTracker::default(), point(px(5.), px(6.)));
         drops.hovered("a.png".into());
         drops.hovered("b.png".into());
         assert!(
             matches!(&drops.flush(at)[..], [FileDropEvent::Entered { paths, .. }] if paths.paths().len() == 2)
+                && drops.is_active()
         );
-        assert!(drops.is_active());
         drops.dropped("a.png".into());
-        assert!(matches!(&drops.flush(at)[..], [FileDropEvent::Submit { .. }]));
-        assert!(!drops.is_active());
+        assert!(matches!(&drops.flush(at)[..], [FileDropEvent::Submit { .. }]) && !drops.is_active());
         drops.dropped("c.png".into());
         assert!(matches!(
             &drops.flush(at)[..],
@@ -466,32 +479,35 @@ mod tests {
         drops.hovered("d.png".into());
         drops.flush(at);
         drops.cancelled();
-        assert!(matches!(&drops.flush(at)[..], [FileDropEvent::Exited]));
-        assert!(drops.flush(at).is_empty());
+        assert!(matches!(&drops.flush(at)[..], [FileDropEvent::Exited]) && drops.flush(at).is_empty());
 
         use WindowControlArea::*;
         let mut chrome = Chrome::default();
-        assert_eq!(chrome.press(Some(Drag), false, 1), ChromeAction::Drag);
-        assert_eq!(chrome.press(Some(Drag), false, 2), ChromeAction::ToggleMaximize);
-        assert_eq!(chrome.press(Some(Drag), true, 1), ChromeAction::None);
-        assert_eq!(chrome.press(None, false, 1), ChromeAction::None);
+        assert!(
+            chrome.press(Some(Drag), false, 1) == ChromeAction::Drag
+                && chrome.press(Some(Drag), false, 2) == ChromeAction::ToggleMaximize
+                && chrome.press(Some(Drag), true, 1) == ChromeAction::None
+                && chrome.press(None, false, 1) == ChromeAction::None
+        );
         for (area, want) in
             [(Close, ChromeAction::Close), (Min, ChromeAction::Minimize), (Max, ChromeAction::ToggleMaximize)]
         {
-            assert_eq!(chrome.press(Some(area), false, 1), ChromeAction::None);
-            assert_eq!(chrome.release(Some(area), false), want);
+            assert!(
+                chrome.press(Some(area), false, 1) == ChromeAction::None
+                    && chrome.release(Some(area), false) == want
+            );
         }
-        for (press_h, rel_area, rel_h, cancel) in [
+        for (ph, area, rh, cancel) in [
             (false, Min, false, false),
             (true, Close, false, false),
             (false, Close, true, false),
             (false, Close, false, true),
         ] {
-            chrome.press(Some(Close), press_h, 1);
+            chrome.press(Some(Close), ph, 1);
             if cancel {
                 chrome.cancel();
             }
-            assert_eq!(chrome.release(Some(rel_area), rel_h), ChromeAction::None);
+            assert_eq!(chrome.release(Some(area), rh), ChromeAction::None);
         }
     }
 }

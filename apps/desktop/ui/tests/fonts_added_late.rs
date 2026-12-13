@@ -38,77 +38,53 @@ fn add_geist(app: &mut HeadlessApp) {
     app.update(|cx| cx.text_system().add_fonts(vec![Cow::Borrowed(GEIST_REGULAR)]).unwrap());
 }
 
-fn assert_a_late_font_is_used(text: TextBackend) {
-    let (mut app, window) = open(text);
-    let before = app.frame(window).clone();
-    let generation = app.read(|cx| cx.text_system().font_generation());
+fn check_late_font_frame(text: TextBackend) {
+    let (mut app, win) = open(text);
+    let (before, gen0) = (app.frame(win).clone(), app.read(|cx| cx.text_system().font_generation()));
     add_geist(&mut app);
-    assert_eq!(app.read(|cx| cx.text_system().font_generation()), generation + 1);
-    app.update(|cx| cx.update_window(window, |_, w, _| w.refresh())).unwrap();
-    let after = app.frame(window).clone();
+    assert_eq!(app.read(|cx| cx.text_system().font_generation()), gen0 + 1);
+    app.update(|cx| cx.update_window(win, |_, w, _| w.refresh())).unwrap();
+    let after = app.frame(win).clone();
 
-    let (mut fresh, fresh_window) = open(text);
+    let (mut fresh, fwin) = open(text);
     add_geist(&mut fresh);
-    let want = fresh.frame(fresh_window).clone();
-    let differing = |a: &[u32], b: &[u32]| {
-        assert_eq!(a.len(), b.len());
-        a.iter().zip(b).filter(|(a, b)| a != b).count()
+    let want = fresh.frame(fwin).clone();
+    assert!(before.pixels != want.pixels && after.pixels == want.pixels, "{text:?}");
+}
+
+fn check_late_font_backend(ts: &dyn PlatformTextSystem, fresh_ts: &dyn PlatformTextSystem) {
+    let metrics = |s: &dyn PlatformTextSystem, id: FontId| {
+        let m = s.font_metrics(id);
+        (m.units_per_em, m.ascent, m.descent, m.cap_height, m.x_height)
     };
-    assert!(differing(&before.pixels, &want.pixels) > 0, "{text:?}: fallback looks different from Geist");
-    assert_eq!(differing(&after.pixels, &want.pixels), 0, "{text:?}: Geist after it was added");
-}
-
-#[cfg(any(not(windows), feature = "portable-text"))]
-#[test]
-fn a_font_added_after_the_first_frame_is_used_portable() {
-    use folo_ui::text::portable::CosmicTextSystem;
-    let system = CosmicTextSystem::new();
-    let fallbacks =
-        ["Helvetica", "Segoe UI", "Ubuntu", "Adwaita Sans", "Cantarell", "Noto Sans", "DejaVu Sans", "Arial"];
-    if !fallbacks.iter().any(|family| system.font_id(&font(*family)).is_ok()) {
-        eprintln!("skipped: none of the fallback families {fallbacks:?} is installed");
-        return;
-    }
-    assert_a_late_font_is_used(TextBackend::Portable);
-}
-
-#[cfg(windows)]
-#[test]
-fn a_font_added_after_the_first_frame_is_used_direct_write() {
-    assert_a_late_font_is_used(TextBackend::Native);
-}
-
-fn metrics(ts: &dyn PlatformTextSystem, id: FontId) -> (u32, f32, f32, f32, f32) {
-    let m = ts.font_metrics(id);
-    (m.units_per_em, m.ascent, m.descent, m.cap_height, m.x_height)
-}
-
-fn assert_the_backend_resolves_again(ts: &dyn PlatformTextSystem, fresh: &dyn PlatformTextSystem) {
     let geist = font("Geist");
     let before = ts.font_id(&geist).ok().map(|id| (id, metrics(ts, id)));
     ts.add_fonts(vec![Cow::Borrowed(GEIST_REGULAR)]).unwrap();
+    fresh_ts.add_fonts(vec![Cow::Borrowed(GEIST_REGULAR)]).unwrap();
     let after = ts.font_id(&geist).unwrap();
-    fresh.add_fonts(vec![Cow::Borrowed(GEIST_REGULAR)]).unwrap();
-    assert_eq!(metrics(ts, after), metrics(fresh, fresh.font_id(&geist).unwrap()));
+    assert_eq!(metrics(ts, after), metrics(fresh_ts, fresh_ts.font_id(&geist).unwrap()));
     if let Some((id, face)) = before {
-        assert_ne!(face, metrics(ts, after));
-        assert_eq!(metrics(ts, id), face);
+        assert!(face != metrics(ts, after) && metrics(ts, id) == face);
     }
 }
 
 #[cfg(any(not(windows), feature = "portable-text"))]
 #[test]
-fn the_portable_backend_resolves_families_again_after_fonts_are_added() {
+fn late_font_portable() {
     use folo_ui::text::portable::CosmicTextSystem;
-    assert_the_backend_resolves_again(&CosmicTextSystem::new(), &CosmicTextSystem::new());
+    check_late_font_backend(&CosmicTextSystem::new(), &CosmicTextSystem::new());
+    let system = CosmicTextSystem::new();
+    let fallbacks =
+        ["Helvetica", "Segoe UI", "Ubuntu", "Adwaita Sans", "Cantarell", "Noto Sans", "DejaVu Sans", "Arial"];
+    if fallbacks.iter().any(|f| system.font_id(&font(*f)).is_ok()) {
+        check_late_font_frame(TextBackend::Portable);
+    }
 }
 
 #[cfg(windows)]
 #[test]
-fn direct_write_selects_fonts_again_after_fonts_are_added() {
+fn late_font_direct_write() {
     use folo_ui::text::dwrite::DirectWriteTextSystem;
-    assert_the_backend_resolves_again(
-        &DirectWriteTextSystem::new().unwrap(),
-        &DirectWriteTextSystem::new().unwrap(),
-    );
+    check_late_font_backend(&DirectWriteTextSystem::new().unwrap(), &DirectWriteTextSystem::new().unwrap());
+    check_late_font_frame(TextBackend::Native);
 }

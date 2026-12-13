@@ -10,7 +10,7 @@ mod items;
 pub(crate) mod path;
 mod prep;
 mod quad;
-mod sprite;
+pub(crate) mod sprite;
 mod tiles;
 
 pub use cache::{CachedMask, GlyphMask, Mask, MaskCache};

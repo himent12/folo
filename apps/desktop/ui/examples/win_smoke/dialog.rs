@@ -1,5 +1,4 @@
-//! The modal file dialog (only on a private desktop, `--dialog`): while `IFileOpenDialog` runs its
-//! own message loop, main-thread tasks and frames must keep running; cancelling it gives `Ok(None)`.
+//! Modal file dialog checks (`--dialog` and `--offscreen-dialog`, private desktop only).
 
 use crate::common::*;
 use ::windows::Win32::Foundation::*;
@@ -14,11 +13,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-/// The visible dialog box (`#32770`) of thread `thread`, if one is up.
 fn find_dialog(thread: u32) -> Option<isize> {
     unsafe extern "system" fn each(hwnd: HWND, found: LPARAM) -> BOOL {
         let mut class = [0u16; 16];
-        // SAFETY: a valid buffer; `found` is the Option the caller passed.
+        // SAFETY: valid buffer; `found` points to caller's Option<isize>.
         unsafe {
             let n = GetClassNameW(hwnd, &mut class) as usize;
             if IsWindowVisible(hwnd).as_bool() && String::from_utf16_lossy(&class[..n]) == "#32770" {
@@ -29,7 +27,7 @@ fn find_dialog(thread: u32) -> Option<isize> {
         BOOL(1)
     }
     let mut found: Option<isize> = None;
-    // SAFETY: the callback only writes `found`, which outlives the call.
+    // SAFETY: callback only writes `found`, which outlives the call.
     let _ = unsafe { EnumThreadWindows(thread, Some(each), LPARAM(&mut found as *mut _ as isize)) };
     found
 }
@@ -41,50 +39,41 @@ pub fn dialog(
     log: &Rc<RefCell<Log>>,
     frame: &Rc<RefCell<Frame>>,
 ) {
-    // SAFETY: a plain query.
+    // SAFETY: plain query.
     let main_thread = unsafe { GetCurrentThreadId() };
-    let open = Arc::new(AtomicBool::new(false));
-    let ran_while_open = Arc::new(AtomicUsize::new(0));
-    let frames_before = Rc::new(RefCell::new(0usize));
-    let d = platform.dispatcher();
-    // A helper thread: waits for the dialog, queues main-thread tasks while it is up, then cancels it.
-    let helper = {
-        let (open, ran) = (open.clone(), ran_while_open.clone());
-        std::thread::spawn(move || {
-            let mut dialog = None;
-            for _ in 0..250 {
-                dialog = find_dialog(main_thread);
-                if dialog.is_some() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
+    let (open, ran_while_open, d) =
+        (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)), platform.dispatcher());
+    let (open2, ran2) = (open.clone(), ran_while_open.clone());
+    let helper = std::thread::spawn(move || {
+        let mut dlg = None;
+        for _ in 0..250 {
+            dlg = find_dialog(main_thread);
+            if dlg.is_some() {
+                break;
             }
-            let Some(dialog) = dialog else { return false };
-            open.store(true, Ordering::SeqCst);
-            for _ in 0..10 {
-                let (ran, open, dd) = (ran.clone(), open.clone(), d.clone());
-                let (runnable, task) = async_task::spawn(
-                    async move {
-                        if open.load(Ordering::SeqCst) {
-                            ran.fetch_add(1, Ordering::SeqCst);
-                        }
-                    },
-                    move |r| dd.dispatch_on_main_thread(r),
-                );
-                task.detach();
-                runnable.schedule();
-                std::thread::sleep(Duration::from_millis(30));
-            }
-            open.store(false, Ordering::SeqCst);
-            // SAFETY: posting Cancel to the dialog.
-            unsafe {
-                PostMessageW(Some(HWND(dialog as _)), WM_COMMAND, WPARAM(IDCANCEL.0 as usize), LPARAM(0))
-                    .is_ok()
-            }
-        })
-    };
-    // An animation runs meanwhile: its frames come through the dialog's loop.
-    *frames_before.borrow_mut() = log.borrow().frames.len();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let Some(dlg) = dlg else { return false };
+        open2.store(true, Ordering::SeqCst);
+        for _ in 0..10 {
+            let (ran, open, dd) = (ran2.clone(), open2.clone(), d.clone());
+            spawn_detached(
+                move |r| dd.dispatch_on_main_thread(r),
+                move || {
+                    if open.load(Ordering::SeqCst) {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        open2.store(false, Ordering::SeqCst);
+        // SAFETY: posting Cancel to the dialog.
+        unsafe {
+            PostMessageW(Some(HWND(dlg as _)), WM_COMMAND, WPARAM(IDCANCEL.0 as usize), LPARAM(0)).is_ok()
+        }
+    });
+    let frames_before = log.borrow().frames.len();
     frame.borrow_mut().animate = 100_000;
     window.borrow().request_frame();
     let mut rx = platform.prompt_for_paths(PathPromptOptions {
@@ -101,9 +90,11 @@ pub fn dialog(
         result.is_some()
     });
     frame.borrow_mut().animate = 0;
-    let cancelled = helper.join().unwrap_or(false);
-    let frames = log.borrow().frames.len() - *frames_before.borrow();
-    let ran = ran_while_open.load(Ordering::SeqCst);
+    let (cancelled, frames, ran) = (
+        helper.join().unwrap_or(false),
+        log.borrow().frames.len() - frames_before,
+        ran_while_open.load(Ordering::SeqCst),
+    );
     checks.check(
         "file dialog opens and cancels",
         done && cancelled && matches!(result, Some(Ok(None))),
@@ -116,12 +107,8 @@ pub fn dialog(
     );
 }
 
-/// Off screen (`--offscreen-dialog`, only on a private desktop): both file dialogs answer with an
-/// error at once and show nothing (a dialog of a window that is never active has no owner, and
-/// opened centred on the primary display), and a visible window of the process that appears on a
-/// display is moved off every display.
 pub fn refused_dialogs(checks: &mut Checks, platform: &Rc<WindowsPlatform>) {
-    // SAFETY: a plain query.
+    // SAFETY: plain query.
     let main_thread = unsafe { GetCurrentThreadId() };
     let mut paths = platform.prompt_for_paths(PathPromptOptions {
         files: true,
@@ -140,7 +127,6 @@ pub fn refused_dialogs(checks: &mut Checks, platform: &Rc<WindowsPlatform>) {
         }
         answers.0.is_some() && answers.1.is_some()
     });
-    // Give a dialog that was opened anyway the time to show.
     pump_until(Duration::from_millis(500), || false);
     let shown = find_dialog(main_thread);
     checks.check(
@@ -149,8 +135,7 @@ pub fn refused_dialogs(checks: &mut Checks, platform: &Rc<WindowsPlatform>) {
         format!("errors {answers:?}, dialog {shown:?}"),
     );
 
-    // A stray window: visible, on the primary display (whose top left is (0, 0)).
-    // SAFETY: a plain STATIC popup of ours, destroyed below.
+    // SAFETY: plain STATIC popup of ours, destroyed below.
     let stray = unsafe {
         CreateWindowExW(
             WS_EX_NOACTIVATE,
@@ -173,7 +158,7 @@ pub fn refused_dialogs(checks: &mut Checks, platform: &Rc<WindowsPlatform>) {
     checks.check(
         "off screen, a window that shows on a display is moved off every display",
         parked,
-        format!("({}, {}) - ({}, {})", r.left, r.top, r.right, r.bottom),
+        format!("({},{})-({},{})", r.left, r.top, r.right, r.bottom),
     );
     if let Ok(h) = stray {
         // SAFETY: our own window, on its thread.

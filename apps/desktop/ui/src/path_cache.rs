@@ -311,101 +311,22 @@ mod tests {
 
     fn assert_alloc_matches(c: &PathCache, base: isize, ctx: &str) {
         let held = (counting::live() - base) as usize;
-        assert!(held <= c.bytes(), "{held} allocated, {} counted ({ctx})", c.bytes());
-        assert!(c.bytes() <= BUDGET, "{} bytes ({ctx})", c.bytes());
-        assert!(c.bytes() - held <= 64, "{held} allocated, {} counted ({ctx})", c.bytes());
-    }
-
-    #[test]
-    fn a_path_built_again_is_the_same_path_and_comes_from_the_cache() {
-        clear();
-        let fresh = chart_line(200, 0., 1.5, false).build_uncached().unwrap();
-        let first = chart_line(200, 0., 1.5, false).build().unwrap();
-        let hits = stats().2;
-        let again = chart_line(200, 0., 1.5, false).build().unwrap();
-        assert_eq!((first, again), (fresh.clone(), fresh));
-        assert_eq!(stats().2, hits + 1, "the second build is a hit");
-    }
-
-    #[test]
-    fn any_difference_in_the_input_builds_anew() {
-        clear();
-        let base = chart_line(120, 0., 1.5, false);
-        let _ = base.clone().build().unwrap();
-        let poly = |x0: f32| {
-            let mut f = PathBuilder::fill();
-            f.add_polygon(&[point(px(x0), px(0.)), point(px(9.), px(0.)), point(px(0.), px(9.))], true);
-            f
-        };
-        let mut closed = base.clone();
-        closed.close();
-        let mut moved = base.clone();
-        moved.translate(point(px(0.5), px(0.)));
-        for v in [
-            chart_line(120, 0.001, 1.5, false),
-            chart_line(121, 0., 1.5, false),
-            chart_line(120, 0., 2.0, false),
-            chart_line(120, 0., 1.5, true),
-            closed,
-            moved,
-            poly(0.),
-            poly(-0.), // -0.0 has distinct float bits
-        ] {
-            let hits = stats().2;
-            let got = v.clone().build().unwrap();
-            assert_eq!(stats().2, hits, "{v:?} is not the cached path");
-            assert_eq!(got, v.build_uncached().unwrap());
-        }
-    }
-
-    #[test]
-    fn the_cache_counts_what_it_holds() {
-        let mut c = PathCache::default();
-        let mut key = Vec::with_capacity(100_000);
-        key.extend([1, 2, 3]);
-        let mut path = triangles(1, 1);
-        c.insert_slice(&key, &mut path);
-        let e = c.entries.values().next().unwrap();
-        assert_eq!((std::mem::size_of_val(&*e.key), e.path.triangles.len()), (12, 3));
-        assert!(Arc::ptr_eq(&e.path.triangles, &path.triangles));
-        assert_eq!(c.heap, e.bytes());
-        assert_eq!(c.bytes(), e.bytes() + table_bytes(c.entries.capacity()));
-        assert!(c.bytes() < 1000, "{} bytes", c.bytes());
-    }
-
-    #[test]
-    fn the_cache_allocates_no_more_than_its_budget() {
-        let base = counting::live();
-        let mut c = PathCache::default();
-        let mut most = 0;
-        for i in 0..300_000 {
-            let mut path = triangles(i, 1);
-            c.insert_slice(&[i], &mut path);
-            drop(path);
-            assert_alloc_matches(&c, base, "loop");
-            most = most.max((counting::live() - base) as usize);
-        }
-        assert!(c.evictions >= 2 && most > BUDGET / 2);
-        drop(c);
-        assert_eq!(counting::live(), base, "all of it freed");
-    }
-
-    #[test]
-    fn a_path_too_big_to_keep_is_not_copied() {
-        let mut c = PathCache::default();
-        let mut big = triangles(1, MAX_ENTRY / std::mem::size_of::<Point<Pixels>>());
-        let peak = measure_peak(|| c.insert_slice(&[7], &mut big));
-        assert!(c.entries.is_empty() && peak < 1024, "peak {peak} bytes");
+        assert!(
+            held <= c.bytes() && c.bytes() <= BUDGET && c.bytes() - held <= 64,
+            "{held}/{} ({ctx})",
+            c.bytes()
+        );
     }
 
     fn fill_near_budget(c: &mut PathCache, margin: usize, tris: usize) -> Vec<BuiltPath<Pixels>> {
         let mut kept = Vec::new();
-        let mut i = 0u32;
-        while c.bytes() + margin < BUDGET {
+        for i in 0u32.. {
+            if c.bytes() + margin >= BUDGET {
+                break;
+            }
             let mut path = triangles(i, tris);
             c.insert_slice(&[i], &mut path);
             kept.push(path);
-            i += 1;
         }
         assert_eq!(c.evictions, 0);
         kept
@@ -416,101 +337,79 @@ mod tests {
     }
 
     #[test]
-    fn a_big_path_into_a_full_cache_evicts_in_one_pass() {
-        let mut c = PathCache::default();
-        let count = fill_near_budget(&mut c, 4096, 100).len() as u32;
-        let mut big = triangles(0, MAX_ENTRY / std::mem::size_of::<Point<Pixels>>() / 6);
-        c.insert_slice(&[u32::MAX], &mut big);
-        assert!(c.evictions == 1 && c.bytes() <= LOW_WATER);
-        assert_heap(&c);
-        assert!(c.get(&[u32::MAX]).is_some() && c.get(&[count - 1]).is_some() && c.get(&[0]).is_none());
-    }
-
-    #[test]
-    fn a_cache_of_small_paths_is_not_cut_on_every_insert() {
-        let mut c = PathCache::default();
-        let mut key = [0u32; 22];
-        assert_eq!(entry_bytes(22, 6), 136 + ARC_HEADER);
-        let mut i = 0;
-        while c.evictions == 0 {
-            key[0] = i;
-            c.insert_slice(&key, &mut triangles(i, 2));
-            i += 1;
-        }
-        for _ in 0..3000 {
-            key[0] = i;
-            c.insert_slice(&key, &mut triangles(i, 2));
-            i += 1;
-            assert!(c.bytes() <= BUDGET, "{} bytes after {i}", c.bytes());
-        }
-        assert!(c.evictions <= 3, "{} cuts in 3000 inserts", c.evictions - 1);
-    }
-
-    #[test]
-    fn cached_path_shares_triangles_and_scaled_path_data_within_budget() {
+    fn hits_differences_scaled_data_and_zero_alloc_scratch() {
         clear();
-        let first = chart_line(100, 0., 1.5, false).build().unwrap();
-        let second = chart_line(100, 0., 1.5, false).build().unwrap();
-        assert!(Arc::ptr_eq(&first.triangles, &second.triangles));
+        let builder = chart_line(200, 0., 1.5, false);
+        let fresh = builder.clone().build_uncached().unwrap();
+        let first = builder.clone().build().unwrap();
+        let (hits, b, mut again) = (stats().2, builder.clone(), None);
+        let peak = measure_peak(|| again = Some(b.build().unwrap()));
+        let again = again.unwrap();
+        assert!(peak == 0 && stats().2 == hits + 1 && first == fresh && again == fresh);
+        assert!(Arc::ptr_eq(&first.triangles, &again.triangles));
 
-        let (d1, d2) = (scaled_path_data(&first, 1.5), scaled_path_data(&second, 1.5));
-        assert!(Arc::ptr_eq(&d1, &d2));
-        assert_eq!(d1.geometry_hash(), crate::raster::path::compute_geometry_hash(&d1));
-
-        let d3 = scaled_path_data(&second, 2.0);
+        // Scaled path data sharing, scale change, and triangle mutation invalidation.
+        let (d1, d2) = (scaled_path_data(&first, 1.5), scaled_path_data(&again, 1.5));
+        assert!(
+            Arc::ptr_eq(&d1, &d2) && d1.geometry_hash() == crate::raster::path::compute_geometry_hash(&d1)
+        );
+        let d3 = scaled_path_data(&again, 2.0);
         assert!(!Arc::ptr_eq(&d1, &d3) && d3.triangles.len() == first.triangles.len());
         assert!(Arc::ptr_eq(&d3, &scaled_path_data(&first, 2.0)));
-
-        let mut mutated = second;
+        let mut mutated = again;
         mutated.triangles = Arc::from([point(px(1.), px(2.)), point(px(3.), px(4.)), point(px(5.), px(6.))]);
         let dm = scaled_path_data(&mutated, 2.0);
         assert!(!Arc::ptr_eq(&d3, &dm) && dm.triangles.len() == 3);
-    }
 
-    #[test]
-    fn scaled_path_data_obeys_max_entry_budget_and_allocator_accounting() {
-        // 1. Exact allocator accounting for scaled attachment and scale replacement.
-        let base = counting::live();
-        let mut c = PathCache::default();
-        let mut p = triangles(1, 50);
-        c.insert_slice(&[1], &mut p);
-        let d1 = c.scaled_path_data(&p, 1.5);
-        assert_eq!(c.heap, c.entries.values().map(Entry::bytes).sum::<usize>());
-        let d2 = c.scaled_path_data(&p, 2.0);
-        assert!(!Arc::ptr_eq(&d1, &d2));
-        drop((d1, d2, p));
-        assert_alloc_matches(&c, base, "scaled");
-        drop(c);
-        assert_eq!(counting::live(), base, "all scaled and logical allocations freed");
-
-        // 2. MAX_ENTRY guard: base fits (> MAX_ENTRY/2), base + scaled > MAX_ENTRY.
-        let mut c = PathCache::default();
-        let n_tris = (MAX_ENTRY * 3 / 4) / (3 * std::mem::size_of::<Point<Pixels>>());
-        let mut large = triangles(7, n_tris);
-        c.insert_slice(&[7], &mut large);
-        let heap_before = c.heap;
-        let _ = c.scaled_path_data(&large, 1.5);
-        assert!(c.entries.len() == 1 && c.entries.values().next().unwrap().scaled.is_none());
-        assert_eq!(c.heap, heap_before);
-
-        // 3. BUDGET eviction when attaching scaled data pushes total over BUDGET.
-        let mut c = PathCache::default();
-        for path in &fill_near_budget(&mut c, 32_768, 500) {
-            let _ = c.scaled_path_data(path, 1.5);
-            assert!(c.bytes() <= BUDGET);
-            assert_heap(&c);
+        // Any input difference (including -0.0) misses cache.
+        clear();
+        let base = chart_line(120, 0., 1.5, false);
+        let _ = base.clone().build().unwrap();
+        let poly = |x0: f32| {
+            let mut f = PathBuilder::fill();
+            f.add_polygon(&[point(px(x0), px(0.)), point(px(9.), px(0.)), point(px(0.), px(9.))], true);
+            f
+        };
+        let (mut closed, mut moved) = (base.clone(), base.clone());
+        closed.close();
+        moved.translate(point(px(0.5), px(0.)));
+        for v in [
+            chart_line(120, 0.001, 1.5, false),
+            chart_line(121, 0., 1.5, false),
+            chart_line(120, 0., 2.0, false),
+            chart_line(120, 0., 1.5, true),
+            closed,
+            moved,
+            poly(0.),
+            poly(-0.),
+        ] {
+            let h = stats().2;
+            let got = v.clone().build().unwrap();
+            assert!(stats().2 == h && got == v.build_uncached().unwrap());
         }
-        assert!(c.evictions >= 1);
-    }
 
-    #[test]
-    fn a_path_built_after_the_cache_is_gone_is_built_uncached() {
+        // Scratch cap trim and alternating large hits under cap allocate zero bytes.
+        clear();
+        let _ = chart_line(6000, 0., 1.5, false).build().unwrap();
+        assert_eq!(CACHE.with_borrow(|c| c.key_scratch.capacity()), 0);
+        let (small, large) = (chart_line(3_330, 0., 1.5, false), chart_line(4_000, 0., 1.5, false));
+        let _ = (small.clone().build().unwrap(), large.clone().build().unwrap());
+        let cap = CACHE.with_borrow(|c| c.key_scratch.capacity());
+        assert!(cap > 0 && cap <= MAX_SCRATCH_WORDS);
+        assert_eq!(
+            measure_peak(|| {
+                let _ = (small.build().unwrap(), large.build().unwrap());
+            }),
+            0
+        );
+
+        // Thread-local teardown builds uncached without panicking.
         struct BuildsOnDrop(std::sync::mpsc::Sender<(bool, bool)>);
         impl Drop for BuildsOnDrop {
             fn drop(&mut self) {
                 let gone = CACHE.try_with(|_| ()).is_err();
-                let built = std::panic::catch_unwind(|| chart_line(50, 0., 1.5, false).build().is_ok());
-                let _ = self.0.send((gone, built.unwrap_or(false)));
+                let ok = std::panic::catch_unwind(|| chart_line(50, 0., 1.5, false).build().is_ok());
+                let _ = self.0.send((gone, ok.unwrap_or(false)));
             }
         }
         thread_local! { static LATE: RefCell<Option<BuildsOnDrop>> = const { RefCell::new(None) }; }
@@ -525,11 +424,81 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_stays_within_its_budget() {
+    fn budget_eviction_max_entry_and_allocator_accounting() {
+        // Exact entry accounting and oversized entry rejection.
+        let mut c = PathCache::default();
+        let mut key = Vec::with_capacity(100_000);
+        key.extend([1, 2, 3]);
+        let mut path = triangles(1, 1);
+        c.insert_slice(&key, &mut path);
+        let e = c.entries.values().next().unwrap();
+        assert!(std::mem::size_of_val(&*e.key) == 12 && e.path.triangles.len() == 3);
+        assert!(Arc::ptr_eq(&e.path.triangles, &path.triangles) && c.heap == e.bytes() && c.bytes() < 1000);
+        let mut c = PathCache::default();
+        let mut big = triangles(1, MAX_ENTRY / std::mem::size_of::<Point<Pixels>>());
+        assert!(measure_peak(|| c.insert_slice(&[7], &mut big)) < 1024 && c.entries.is_empty());
+
+        // Single-pass eviction of a large path into a full cache + small-path hysteresis.
+        let mut c = PathCache::default();
+        let count = fill_near_budget(&mut c, 4096, 100).len() as u32;
+        let mut big = triangles(0, MAX_ENTRY / std::mem::size_of::<Point<Pixels>>() / 6);
+        c.insert_slice(&[u32::MAX], &mut big);
+        assert!(c.evictions == 1 && c.bytes() <= LOW_WATER);
+        assert_heap(&c);
+        assert!(c.get(&[u32::MAX]).is_some() && c.get(&[count - 1]).is_some() && c.get(&[0]).is_none());
+
+        let (mut c, mut key, mut i) = (PathCache::default(), [0u32; 22], 0u32);
+        assert_eq!(entry_bytes(22, 6), 136 + ARC_HEADER);
+        while c.evictions == 0 {
+            key[0] = i;
+            c.insert_slice(&key, &mut triangles(i, 2));
+            i += 1;
+        }
+        for _ in 0..3000 {
+            key[0] = i;
+            c.insert_slice(&key, &mut triangles(i, 2));
+            i += 1;
+            assert!(c.bytes() <= BUDGET);
+        }
+        assert!(c.evictions <= 3);
+
+        // Scaled entry allocator accounting, MAX_ENTRY guard, and BUDGET eviction.
+        let base = counting::live();
+        let (mut c, mut p) = (PathCache::default(), triangles(1, 50));
+        c.insert_slice(&[1], &mut p);
+        let d1 = c.scaled_path_data(&p, 1.5);
+        assert_heap(&c);
+        let d2 = c.scaled_path_data(&p, 2.0);
+        assert!(!Arc::ptr_eq(&d1, &d2));
+        drop((d1, d2, p));
+        assert_alloc_matches(&c, base, "scaled");
+        drop(c);
+        assert_eq!(counting::live(), base);
+
+        let mut c = PathCache::default();
+        let mut large = triangles(7, (MAX_ENTRY * 3 / 4) / (3 * std::mem::size_of::<Point<Pixels>>()));
+        c.insert_slice(&[7], &mut large);
+        let heap_before = c.heap;
+        let _ = c.scaled_path_data(&large, 1.5);
+        assert!(
+            c.entries.len() == 1
+                && c.entries.values().next().unwrap().scaled.is_none()
+                && c.heap == heap_before
+        );
+
+        let mut c = PathCache::default();
+        for path in &fill_near_budget(&mut c, 32_768, 500) {
+            let _ = c.scaled_path_data(path, 1.5);
+            assert!(c.bytes() <= BUDGET);
+            assert_heap(&c);
+        }
+        assert!(c.evictions >= 1);
+
+        // End-to-end TLS budget + 300k-entry allocator bound.
         clear();
         for i in 0..200 {
             let _ = chart_line(800, i as f32, 1.5, false).build().unwrap();
-            assert!(stats().1 <= BUDGET, "{} bytes after {i}", stats().1);
+            assert!(stats().1 <= BUDGET);
         }
         let (entries, bytes, hits) = stats();
         assert!(entries < 200 && bytes > BUDGET / 2);
@@ -537,39 +506,17 @@ mod tests {
         assert_eq!(stats().2, hits + 1);
         let _ = chart_line(800, 0., 1.5, false).build().unwrap();
         assert_eq!(stats().2, hits + 1);
-    }
 
-    #[test]
-    fn repeated_path_build_hit_allocates_zero_bytes() {
-        clear();
-        let builder = chart_line(200, 0., 1.5, false);
-        let first = builder.clone().build().unwrap();
-        let hits = stats().2;
-        let mut second = None;
-        let peak = measure_peak(|| second = Some(builder.build().unwrap()));
-        assert_eq!((peak, stats().2), (0, hits + 1));
-        assert!(Arc::ptr_eq(&first.triangles, &second.unwrap().triangles));
-    }
-
-    #[test]
-    fn oversized_key_scratch_is_trimmed_after_build() {
-        clear();
-        let _ = chart_line(6000, 0., 1.5, false).build().unwrap();
-        assert_eq!(CACHE.with_borrow(|c| c.key_scratch.capacity()), 0);
-    }
-
-    #[test]
-    fn alternating_large_keys_within_cap_allocate_zero_bytes() {
-        clear();
-        let (small, large) = (chart_line(3_330, 0., 1.5, false), chart_line(4_000, 0., 1.5, false));
-        let _ = small.clone().build().unwrap();
-        let _ = large.clone().build().unwrap();
-        let cap = CACHE.with_borrow(|c| c.key_scratch.capacity());
-        assert!(cap > 0 && cap <= MAX_SCRATCH_WORDS, "cap {cap}");
-        let peak = measure_peak(|| {
-            let _ = small.build().unwrap();
-            let _ = large.build().unwrap();
-        });
-        assert_eq!(peak, 0, "alternating hits under MAX_SCRATCH_WORDS must allocate nothing");
+        let (base, mut c, mut most) = (counting::live(), PathCache::default(), 0);
+        for i in 0..300_000 {
+            let mut path = triangles(i, 1);
+            c.insert_slice(&[i], &mut path);
+            drop(path);
+            assert_alloc_matches(&c, base, "loop");
+            most = most.max((counting::live() - base) as usize);
+        }
+        assert!(c.evictions >= 2 && most > BUDGET / 2);
+        drop(c);
+        assert_eq!(counting::live(), base);
     }
 }

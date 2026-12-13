@@ -471,32 +471,23 @@ impl App {
         ));
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn dispatch_global_action(&mut self, action: &dyn Action, phase: DispatchPhase) {
+    pub(crate) fn dispatch_global_action(&mut self, action: &dyn Action, phase: DispatchPhase) -> bool {
         if phase == DispatchPhase::Capture {
             self.propagate_event = true;
         }
         let Some(listeners) = self.global_action_listeners.get(&action.as_any().type_id()).cloned() else {
-            return;
+            return true;
+        };
+        let mut run = |l: &crate::app::GlobalActionListener| {
+            if phase == DispatchPhase::Bubble {
+                self.propagate_event = false;
+            }
+            l(action.as_any(), phase, self);
+            self.propagate_event
         };
         match phase {
-            DispatchPhase::Capture => {
-                for listener in &listeners {
-                    listener(action.as_any(), phase, self);
-                    if !self.propagate_event {
-                        break;
-                    }
-                }
-            }
-            DispatchPhase::Bubble => {
-                for listener in listeners.iter().rev() {
-                    self.propagate_event = false;
-                    listener(action.as_any(), phase, self);
-                    if !self.propagate_event {
-                        break;
-                    }
-                }
-            }
+            DispatchPhase::Capture => listeners.iter().all(&mut run),
+            DispatchPhase::Bubble => listeners.iter().rev().all(&mut run),
         }
     }
 

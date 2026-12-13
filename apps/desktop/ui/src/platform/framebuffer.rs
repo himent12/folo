@@ -105,35 +105,22 @@ mod tests {
     use crate::{point, size};
 
     #[test]
-    fn rows_are_top_down_and_row_major() {
+    fn rows_resize_and_clamped_damage_copy() {
         let mut fb = Framebuffer::new(3, 2);
-        assert_eq!(fb.pixels.len(), 6);
         fb.set_pixel(2, 1, pack_rgb(1, 2, 3));
         fb.row_mut(0)[1] = 0x00ff_0000;
-        assert_eq!(fb.pixels[5], 0x0001_0203);
-        assert_eq!(fb.pixels[1], 0x00ff_0000);
-        assert_eq!(fb.row(1), &[0, 0, 0x0001_0203]);
-        assert_eq!(fb.pixel(1, 0), 0x00ff_0000);
-        assert_eq!(unpack_rgb(fb.pixel(2, 1)), [1, 2, 3]);
-    }
-
-    #[test]
-    fn resize_changes_length() {
-        let mut fb = Framebuffer::new(4, 4);
+        assert!(
+            fb.pixels.len() == 6
+                && fb.pixels[5] == 0x0001_0203
+                && fb.pixels[1] == 0x00ff_0000
+                && fb.row(1) == [0, 0, 0x0001_0203]
+                && fb.pixel(1, 0) == 0x00ff_0000
+                && unpack_rgb(fb.pixel(2, 1)) == [1, 2, 3]
+        );
         fb.fill(7);
         fb.resize(2, 3);
-        assert_eq!((fb.width, fb.height, fb.pixels.len()), (2, 3, 6));
-        assert_eq!(fb.row(2).len(), 2);
-    }
+        assert_eq!((fb.width, fb.height, fb.pixels.len(), fb.row(2).len()), (2, 3, 6, 2));
 
-    #[test]
-    #[should_panic]
-    fn row_out_of_range_panics() {
-        Framebuffer::new(2, 2).row(2);
-    }
-
-    #[test]
-    fn damage_is_clamped_and_copied_exactly() {
         let b = |x, y, w, h| {
             Bounds::new(point(DevicePixels(x), DevicePixels(y)), size(DevicePixels(w), DevicePixels(h)))
         };
@@ -150,12 +137,15 @@ mod tests {
         .filter_map(|r| clip_damage_rect(r, 4, 4))
         .collect();
         assert_eq!(rects, [(0, 1, 2, 2), (3, 3, 1, 1)]);
-        let src: Vec<u32> = (0..16).collect();
-        let mut dst = vec![99; 16];
-        for r in rects {
-            copy_damage_rect(&src, &mut dst, 4, r);
-        }
+        let (src, mut dst) = ((0..16u32).collect::<Vec<_>>(), vec![99; 16]);
+        rects.into_iter().for_each(|r| copy_damage_rect(&src, &mut dst, 4, r));
         #[rustfmt::skip]
         assert_eq!(dst, [99, 99, 99, 99, 4, 5, 99, 99, 8, 9, 99, 99, 99, 99, 99, 15]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn row_out_of_range_panics() {
+        Framebuffer::new(2, 2).row(2);
     }
 }
