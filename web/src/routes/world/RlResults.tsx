@@ -21,7 +21,7 @@ const metrics: { value: Metric; label: string }[] = [
 ];
 
 const notes: Record<Metric, string> = {
-  imagined_return: 'Return predicted by the learned world model.',
+  imagined_return: 'Model estimate with a curiosity bonus and critic values.',
   actor_loss: 'The objective used to update the policy.',
   critic_loss: 'Error in the critic’s return predictions.',
   entropy: 'Higher entropy means less predictable actions.',

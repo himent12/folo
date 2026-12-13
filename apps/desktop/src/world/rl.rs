@@ -16,7 +16,7 @@ pub(crate) const BUDGETS: [u32; 4] = [4, 8, 16, 32];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pending {
-    Start,
+    Start(WorldRlConfig),
     Poll,
     Cancel,
 }
@@ -65,7 +65,7 @@ impl Lab {
     }
 
     pub fn busy(&self) -> bool {
-        self.pending == Some(Pending::Start) || self.running()
+        matches!(self.pending, Some(Pending::Start(_))) || self.running()
     }
 
     pub fn stopping(&self) -> bool {
@@ -173,7 +173,7 @@ impl Snapshot {
                     image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png)
                         .into_dimensions()
                         .map_err(|_| invalid())?;
-                if w > 256 || h > 256 {
+                if !(1..=256).contains(&w) || !(1..=256).contains(&h) {
                     return Err(invalid());
                 }
                 frames.push(world_frame_image(ImageData::Encoded(bytes)).ok_or_else(invalid)?);
@@ -221,7 +221,7 @@ impl FoloApp {
         let lab = &self.world.rl;
         let Some(seed) = lab.seed_value(cx) else { return };
         let config = WorldRlConfig { environment: lab.environment, iterations: BUDGETS[lab.budget], seed };
-        self.rl_request(Pending::Start, move |api| api.start_world_rl(config), cx);
+        self.rl_request(Pending::Start(config), move |api| api.start_world_rl(config), cx);
     }
 
     pub(crate) fn rl_cancel(&mut self, cx: &mut Context<Self>) {
@@ -254,14 +254,20 @@ impl FoloApp {
         let lab = &mut self.world.rl;
         lab.sequence += 1;
         let sequence = lab.sequence;
-        let expected = if kind == Pending::Start { None } else { lab.current.as_ref().map(|r| r.id.clone()) };
+        let (expected_id, expected_config) = match kind {
+            Pending::Start(config) => (None, config),
+            Pending::Poll | Pending::Cancel => {
+                let Some(run) = lab.current.as_ref() else { return };
+                (Some(run.id.clone()), run.config)
+            }
+        };
         lab.pending = Some(kind);
         lab.error = None;
         self.fetch(
             cx,
             move |api| {
                 let run = request(api)?;
-                if expected.is_some_and(|id| id != run.id) {
+                if run.config != expected_config || expected_id.is_some_and(|id| id != run.id) {
                     return Err(invalid());
                 }
                 Snapshot::decode(run)
@@ -275,7 +281,7 @@ impl FoloApp {
                 match response {
                     Ok(data) => lab.install(data, false, cx),
                     Err(e) => {
-                        if e.status == Some(404) && kind != Pending::Start {
+                        if e.status == Some(404) && !matches!(kind, Pending::Start(_)) {
                             lab.current = None;
                         }
                         lab.error = Some(e.message);

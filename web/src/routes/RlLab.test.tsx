@@ -26,7 +26,7 @@ describe('RL Lab', () => {
     expect(textOf(report)).toContain('Imagined return');
     const change = recording.report.trained_return - recording.report.baseline_return;
     expect(textOf(report)).toContain(change ? `${signed(change)} vs. start` : 'No change');
-    expect(textOf(report)).toContain('Return predicted by the learned world model.');
+    expect(textOf(report)).toContain('Model estimate with a curiosity bonus and critic values.');
     const frames = recording.report.replay;
     expect(frames.length).toBeGreaterThan(1);
     const moves = new Set(frames.map((f) => f.action)).size;

@@ -354,7 +354,7 @@ impl FoloApp {
         chart.height = 156.;
         chart.y_ticks = 4;
         let note = match metric {
-            0 => "Return predicted by the learned world model.",
+            0 => "Model estimate with a curiosity bonus and critic values.",
             1 => "The objective used to update the policy.",
             2 => "Error in the critic’s return predictions.",
             3 => "Higher entropy means less predictable actions.",

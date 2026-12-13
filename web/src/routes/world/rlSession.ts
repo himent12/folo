@@ -17,6 +17,17 @@ const words = (e: unknown) => e instanceof ApiError && e.code === 'world_rl_busy
   ? 'Another experiment is running on this server. Try again after it finishes.'
   : e instanceof Error ? e.message : 'Could not reach RL Lab.';
 
+// Read the PNG dimensions from IHDR before handing a replay to the browser.
+function validFrameImage(png: string): boolean {
+  if (typeof png !== 'string' || png.length > 64 * 1024 || !png.startsWith('iVBORw0KGgo')) return false;
+  try {
+    const data = atob(png);
+    if (data.length < 33 || data.slice(12, 16) !== 'IHDR') return false;
+    const size = new DataView(Uint8Array.from(data.slice(16, 24), (c) => c.charCodeAt(0)).buffer);
+    return [size.getUint32(0), size.getUint32(4)].every((d) => d > 0 && d <= 256);
+  } catch { return false; }
+}
+
 // Only a completed run can own a replay. Refuse mismatched or unbounded series
 // before any chart, image or download uses the response.
 function validSnapshot(r: WorldRlExperiment): boolean {
@@ -35,7 +46,7 @@ function validSnapshot(r: WorldRlExperiment): boolean {
     && [report.random_return, report.baseline_return, report.trained_return].every(Number.isFinite)
     && Array.isArray(report.replay) && report.replay.length <= Math.min(64, report.max_steps)
     && report.replay.every((f) => typeof f?.action === 'string' && typeof f.done === 'boolean' && Number.isFinite(f.reward)
-      && typeof f.png_base64 === 'string' && f.png_base64.length <= 64 * 1024 && f.png_base64.startsWith('iVBORw0KGgo'));
+      && validFrameImage(f.png_base64));
 }
 
 export class RlSession {
@@ -70,9 +81,12 @@ export class RlSession {
     this.#pauseRead();
   }
 
-  #accept(r: WorldRlExperiment) {
+  #accept(r: WorldRlExperiment, config: WorldRlConfig) {
     if (!r || !Object.hasOwn(phaseNames, r.phase)) throw new Error('This server uses a newer RL Lab protocol. Update Studio.');
     if (!validSnapshot(r)) throw new Error('The server returned an invalid RL Lab experiment.');
+    if (r.config.seed !== config.seed || r.config.environment !== config.environment || r.config.iterations !== config.iterations) {
+      throw new Error('The server returned different experiment settings.');
+    }
     this.data.set(r);
     if (this.#alive && !finished(r.phase)) {
       this.#timer = setTimeout(() => { void this.refresh(); }, 500);
@@ -90,7 +104,7 @@ export class RlSession {
       const next = await this.#api.worldRl(r.id, read.signal);
       if (read.signal.aborted) return;
       if (next.id !== r.id) throw new Error('The server returned a different experiment.');
-      this.#accept(next);
+      this.#accept(next, r.config);
     } catch (e) {
       if (read.signal.aborted) return;
       if (e instanceof ApiError && e.status === 404) this.data.set(null);
@@ -104,9 +118,8 @@ export class RlSession {
     this.pending.set('start');
     this.error.set(null);
     try {
-      this.#accept(await this.#api.startWorldRl({
-        environment: this.environment.peek(), seed: Number(this.seed.peek()), iterations: this.iterations.peek(),
-      }));
+      const config = { environment: this.environment.peek(), seed: Number(this.seed.peek()), iterations: this.iterations.peek() };
+      this.#accept(await this.#api.startWorldRl(config), config);
     } catch (e) {
       this.error.set(words(e));
     } finally {
@@ -123,7 +136,7 @@ export class RlSession {
     try {
       const next = await this.#api.cancelWorldRl(r.id);
       if (next.id !== r.id) throw new Error('The server returned a different experiment.');
-      this.#accept(next);
+      this.#accept(next, r.config);
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) this.data.set(null);
       this.error.set(words(e));

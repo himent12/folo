@@ -28,6 +28,9 @@ describe('RL Lab session', () => {
     s.environment.set('breakout');
     s.seed.set('4294967295');
     s.iterations.set(16);
+    const config = { environment: 'breakout' as const, seed: 4294967295, iterations: 16 };
+    client.startWorldRl.mockResolvedValueOnce({ ...run('collecting'), config });
+    client.worldRl.mockResolvedValueOnce({ ...run('actor_training'), config });
     await Promise.all([s.start(), s.start()]);
     expect(client.startWorldRl).toHaveBeenCalledTimes(1);
     expect(client.startWorldRl).toHaveBeenCalledWith({ environment: 'breakout', seed: 4294967295, iterations: 16 });
@@ -80,6 +83,23 @@ describe('RL Lab session', () => {
     s.pause();
   });
 
+  it('refuses an unrelated result even when its id matches the selected run', async () => {
+    vi.useFakeTimers();
+    const client = api(), session = new RlSession(client);
+    session.resume();
+    const unexpected = { ...run('actor_training'), config: { ...DEFAULT_RL, seed: 43 } };
+    client.startWorldRl.mockResolvedValueOnce(unexpected);
+    await session.start();
+    expect(session.error.get()).toContain('different experiment settings');
+    expect(session.data.get()).toBeNull();
+    await session.start();
+    client.worldRl.mockResolvedValueOnce(unexpected);
+    await session.refresh();
+    expect(session.error.get()).toContain('different experiment settings');
+    expect(session.data.get()?.phase).toBe('collecting');
+    session.pause();
+  });
+
   it('retains input on rejection, retries a lost read and clears an expired run', async () => {
     vi.useFakeTimers();
     const client = api(), s = new RlSession(client);
@@ -89,6 +109,7 @@ describe('RL Lab session', () => {
     await s.start();
     expect(s.error.get()).toContain('Another experiment');
     expect(s.seed.get()).toBe('91');
+    client.startWorldRl.mockResolvedValueOnce({ ...run('collecting'), config: { ...DEFAULT_RL, seed: 91 } });
     await s.start();
     client.worldRl.mockRejectedValueOnce(new Error('Lost connection'));
     await vi.advanceTimersByTimeAsync(2000);
