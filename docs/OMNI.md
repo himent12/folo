@@ -1205,7 +1205,9 @@ All tables below are verified measurements from **NVIDIA GeForce RTX 4080 SUPER*
 [examples/omni-arena/README.md](https://github.com/himent12/folo-examples/blob/main/omni-arena/README.md).
 
 The [forecast chart](../README.md#forecasting-objects-with-folo-omni) plots the Axis 3 tables below.
-Each value is mAP@0.50 for predicted boxes at that specific future step, measured against the simulator's boxes.
+The [evaluator](../crates/folo-bench/src/omni/eval/mod.rs) supplies the simulator's action sequence one step
+at a time. Each value is mAP@0.50 for predicted boxes at that specific future step, measured against the
+simulator's boxes.
 
 Reproducible commands:
 

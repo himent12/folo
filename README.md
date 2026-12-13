@@ -16,11 +16,11 @@
 
 # Forecast Outcomes, Look Once
 
-FOLO is a Rust framework for real-time object detection and world models.
+FOLO brings real-time object detection and world models to Rust.
 
 Watch the red car in the [dashcam example](https://github.com/himent12/folo-examples/tree/main/omni-dashcam).
-The top row shows the recording. Below it, FOLO-Omni predicts two seconds of traffic from four recent
-frames and an estimate of the camera car’s motion, without seeing the future images.
+FOLO-Omni gets four starting frames and the camera car’s motion for the next two seconds, estimated
+offline from the recording. Compare the recorded frames in the top row with the predictions below.
 
 ![The top row shows recorded dashcam frames every half second. Below, FOLO-Omni predicts the red car and motorcycle from the same starting scene.](docs/img/omni-dashcam/rollout-strip.webp)
 
@@ -37,11 +37,12 @@ frames and an estimate of the camera car’s motion, without seeing the future i
 
 On an RTX 4080 SUPER, `folo-n` took **1.60 ms** to turn a decoded 640×640 image into boxes on the host,
 including non-maximum suppression. Ultralytics `yolo26n` took **6.92 ms** on the same machine.
-Both used batch 1 and FP32 for this comparison.
+At batch 1, FOLO used strict FP32. The YOLO26 run allowed cuDNN to use TF32 for convolutions.
+The benchmark has no strict FP32 end-to-end result for YOLO26.
 
 | 640×640 images | `folo-n` | `yolo26n` | `folo-s` | `yolo26s` |
 |---|---:|---:|---:|---:|
-| GPU end to end · FP32 · batch 1 | **1.60 ms** | 6.92 ms | **2.65 ms** | 8.59 ms |
+| GPU end to end · batch 1 · FP32 (YOLO26 allows TF32) | **1.60 ms** | 6.92 ms | **2.65 ms** | 8.59 ms |
 | CPU end to end · FP32 · batch 1 | **13.6 ms** | 24.8 ms | **29.4 ms** | 51.1 ms |
 | GPU end to end · FP16 · batch 16 | **2,428 img/s** | 615 img/s | **1,372 img/s** | 446 img/s |
 
@@ -129,8 +130,9 @@ When objects disappear behind an obstacle, earlier frames help. On **Arena** wit
 `folo-omni-n` scored **0.7041 mAP@0.50** from a single frame and **0.9249** with temporal fusion.
 On **Breakout** the gain was smaller, from **0.8057** to **0.8204**.
 
-The [forecast test](docs/OMNI.md#verified-rtx-4080-super-benchmarks) compares predicted boxes with the
-simulator’s ground truth on 24 test episodes per environment. Four steps ahead, the model scored at least
+The [forecast test](docs/OMNI.md#verified-rtx-4080-super-benchmarks) gives the model the same sequence of
+actions as the simulator, one step at a time. It compares predicted boxes with the simulator’s ground
+truth on 24 test episodes per environment. Four steps ahead, the model scored at least
 0.94 mAP@0.50 in both environments. At sixteen steps it scored 0.4713 on Arena and 0.7105 on Breakout.
 
 <p align="center">

@@ -59,8 +59,12 @@ export function renderLanding(md: MarkdownIt, page: ParsedPage, slug: string): L
     return section(s, cls, `<div class="l-prose prose">${render(s.tokens)}</div>`, eyebrow);
   };
 
-  const introBlocks = blocks(intro), lead = introBlocks.find((b) => isType(b, 'paragraph_open'));
-  if (!lead) throw new Error('README.md: the landing page needs an opening paragraph');
+  const introBlocks = blocks(intro);
+  const [lead, example, preview] = introBlocks.filter((b) => isType(b, 'paragraph_open'));
+  const heroShot = imageOf(preview ?? []);
+  if (!lead || !example || imageOf(example) || !heroShot) {
+    throw new Error('README.md: the landing page needs an opening paragraph, an example and its image');
+  }
   const kids = (lead[1].children ?? []).filter((c) => !(c.type === 'text' && c.content === ''));
   const hasStrong = kids[0]?.type === 'strong_open' && kids[2]?.type === 'strong_close';
   const eyebrow = hasStrong ? kids[1].content.replace(/\.$/, '') : '';
@@ -72,13 +76,12 @@ export function renderLanding(md: MarkdownIt, page: ParsedPage, slug: string): L
     'Why FOLO: the numbers', 'World models', 'Quickstart', 'FOLO Studio', 'FOLO Desktop', 'Use FOLO from an agent', 'Project status', 'Docs',
   ].map(need);
 
-  const studioShot = blocks(studio.tokens).map(imageOf).find(Boolean);
-  if (!studioShot) throw new Error('README.md: "## FOLO Studio" needs a screenshot');
   const hero = `<section class="hero" aria-labelledby="hero-title">
   <div class="hero-text">
     ${eyebrow ? `<p class="eyebrow eyebrow-strong">${escapeHtml(eyebrow)}</p>` : ''}
     <h1 id="hero-title">${escapeHtml(headline)}</h1>
     ${leadRest ? `<p class="hero-lead">${escapeHtml(leadRest.charAt(0).toUpperCase() + leadRest.slice(1))}</p>` : ''}
+    <div class="hero-lead prose">${render(example)}</div>
     <div class="hero-actions">
       <a class="btn btn-primary" href="${relUrl(slug, slugFor('docs/QUICKSTART.md'))}">Get started ${ICONS.arrowRight}</a>
       <a class="btn" href="${relUrl(slug, slugFor('docs/CLI.md'))}">CLI reference</a>
@@ -86,7 +89,7 @@ export function renderLanding(md: MarkdownIt, page: ParsedPage, slug: string): L
     </div>
     ${status ? `<div class="hero-status">${render(status.slice(1, -1))}</div>` : ''}
   </div>
-  <figure class="hero-shot"><img src="${attr(studioShot, 'src')}" alt="${escapeHtml(inlineText(studioShot))}"${dims(studioShot)} fetchpriority="high"></figure>
+  <figure class="hero-shot"><img src="${attr(heroShot, 'src')}" alt="${escapeHtml(inlineText(heroShot))}"${dims(heroShot)} fetchpriority="high"></figure>
 </section>`;
 
   const featureCards = features
@@ -129,7 +132,7 @@ export function renderLanding(md: MarkdownIt, page: ParsedPage, slug: string): L
     main: `<div class="landing">\n${hero}\n${featureCards}\n${proseSection(numbers, 'l-numbers', 'Benchmarks')}\n${proseSection(world, 'l-world', 'Simulation')}\n${proseSection(quick, 'l-quick', 'Get started')}\n${appsHtml}\n${agentHtml}\n${docsHtml}\n${proseSection(projectStatus, 'l-status', 'Status', false)}\n</div>`,
     anchors, description: plain,
     sections: [
-      { id: '', title: page.title, text: plainText([...lead, ...(features ?? []), ...(status ?? [])]) },
+      { id: '', title: page.title, text: plainText([...lead, ...example, ...(features ?? []), ...(status ?? [])]) },
       ...sectionEntries(numbers, anchors), ...sectionEntries(world, anchors), ...sectionEntries(quick, anchors), ...appSections,
       { id: agent.id, title: agent.title, text: plainText([...(agentPara ?? []), ...(agentCode ?? [])]) },
       { id: docsTable.id, title: 'Explore the docs', text: docsTextParts.join(' ').replace(/\s+/g, ' ').trim() },

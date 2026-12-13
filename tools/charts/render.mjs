@@ -73,7 +73,7 @@ const figures = {
     xTitle: 'Steps ahead', xTicks: data.omni_forecast.horizons, xValues: data.omni_forecast.horizons,
     yTicks: [0, 0.25, 0.5, 0.75, 1], yFormat: (v, end) => end ? v.toFixed(4) : v.toFixed(2),
     series: data.omni_forecast.series,
-    footer: ['Each point compares predicted boxes with the simulator’s boxes at that step. Higher is better.'],
+    footer: ['Given the simulator’s actions, FOLO-Omni predicts boxes at each marked step. Higher is better.'],
   }, t),
 
   'coco-curves': (t) => linesFigure({

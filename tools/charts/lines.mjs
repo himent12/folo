@@ -18,6 +18,11 @@ export function linesFigure(spec, t) {
   out.push(cardRect(cardX, y, cardW, cardH, t));
   const plotTop = y + CARD_PAD_Y, x0 = cardX + CARD_PAD_X + LEFT, x1 = cardX + cardW - CARD_PAD_X - RIGHT;
   const xMax = spec.xMax ?? spec.xTicks.at(-1), yMax = spec.yMax ?? spec.yTicks.at(-1);
+  for (const s of spec.series) {
+    if (s.values.some((v) => !Number.isFinite(v) || v < 0 || v > yMax)) {
+      throw new Error(`${spec.title}: expected finite values in [0, ${yMax}] for ${s.label}`);
+    }
+  }
   const px = (v) => x0 + (v / xMax) * (x1 - x0), py = (v) => plotTop + PLOT_H - (v / yMax) * PLOT_H;
 
   for (const tick of spec.yTicks) {

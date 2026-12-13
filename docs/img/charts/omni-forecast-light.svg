@@ -48,5 +48,5 @@
 <circle cx="380" cy="178.23" r="3.5" fill="#AD6C00" stroke="#F8F9FC" stroke-width="1.5"/>
 <circle cx="678" cy="179.48" r="4.5" fill="#AD6C00" stroke="#F8F9FC" stroke-width="2"/>
 <text x="688" y="183.48" font-size="12" xml:space="preserve"><tspan font-family="'Geist Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace" font-weight="600" fill="#0C0E12">0.7105</tspan><tspan fill="#485362"> Breakout</tspan></text>
-<text x="24" y="428" font-size="11.5" fill="#5E6979">Each point compares predicted boxes with the simulator’s boxes at that step. Higher is better.</text>
+<text x="24" y="428" font-size="11.5" fill="#5E6979">Given the simulator’s actions, FOLO-Omni predicts boxes at each marked step. Higher is better.</text>
 </svg>
