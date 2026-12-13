@@ -70,19 +70,18 @@ fn class_local_diou_owners(
     classes: &[u32],
     thr: f32,
 ) -> Vec<u32> {
-    let key = |s: f32| if s.is_nan() { f32::NEG_INFINITY } else { s };
     let mut own = self_owners(boxes.len(), kept);
     for (kp, &k) in kept.iter().enumerate() {
         let bk = boxes[k];
         if !bk.is_finite() {
             continue;
         }
-        let (sk, ck) = (key(scores[k]), classes[k]);
+        let (sk, ck) = (kernel::nan_last(scores[k]), classes[k]);
         for j in 0..boxes.len() {
             if own[j] != u32::MAX || classes[j] != ck || !boxes[j].is_finite() {
                 continue;
             }
-            let sj = key(scores[j]);
+            let sj = kernel::nan_last(scores[j]);
             let lower = sj.total_cmp(&sk).is_lt() || (sj.total_cmp(&sk).is_eq() && j > k);
             if lower && crate::boxes::iou(&bk, &boxes[j], crate::boxes::IouKind::Diou) > thr {
                 own[j] = kp as u32;
@@ -100,16 +99,22 @@ fn cap_candidates<T>(items: &mut Vec<T>, max: usize, cand_of: impl Fn(&T) -> Can
         items.clear();
         return;
     }
-    let key = |c: Cand| if c.score.is_nan() { f32::NEG_INFINITY } else { c.score };
     items.select_nth_unstable_by(max - 1, |a, b| {
         let (ca, cb) = (cand_of(a), cand_of(b));
-        key(cb).total_cmp(&key(ca)).then(ca.idx.cmp(&cb.idx)).then(ca.class.cmp(&cb.class))
+        kernel::nan_last(cb.score)
+            .total_cmp(&kernel::nan_last(ca.score))
+            .then(ca.idx.cmp(&cb.idx))
+            .then(ca.class.cmp(&cb.class))
     });
     items.truncate(max);
     items.sort_unstable_by_key(|t| {
         let c = cand_of(t);
         (c.idx, c.class)
     });
+}
+
+fn by_cand<'a, T: Copy>(slice: Option<&'a [T]>, cs: &'a [Cand]) -> Option<impl Fn(usize) -> T + 'a> {
+    slice.map(|s| move |k: usize| s[cs[k].idx as usize])
 }
 
 fn finish(
@@ -124,10 +129,7 @@ fn finish(
         let mut valid: Vec<(Cand, Xyxy)> = cands
             .into_iter()
             .filter_map(|c| {
-                if !c.score.is_finite() {
-                    return None;
-                }
-                let bx = bbox_of(c.idx);
+                let bx = c.score.is_finite().then(|| bbox_of(c.idx))?;
                 bx.is_finite().then_some((c, bx))
             })
             .collect();
@@ -161,48 +163,38 @@ fn finish(
         let ks = kept.iter().map(|&k| scores[k]).collect();
         (kept, ks, owner)
     } else {
-        let sigma = cfg.nms_kind.gaussian_sigma();
         let thr_for = |c: u32| cfg.conf_for_class(c);
-        let pairs = if cfg.nms_kind.is_matrix() {
-            matrix::batched_matrix_nms_with_thr(
-                &boxes,
-                &scores,
-                &classes,
-                &thr_for,
-                cfg.conf_inclusive,
-                sigma,
-                cfg.max_det,
-                cfg.agnostic,
-            )
-        } else {
-            kernel::batched_soft_nms_with_thr(
-                &boxes,
-                &scores,
-                &classes,
-                cfg.iou,
-                &thr_for,
-                cfg.conf_inclusive,
-                sigma,
-                cfg.max_det,
-                cfg.agnostic,
-            )
-        };
-        let (kept, ks): (Vec<usize>, Vec<f32>) = pairs.into_iter().unzip();
+        let (kept, ks): (Vec<usize>, Vec<f32>) = kernel::batched_soft_dispatch(
+            &boxes,
+            &scores,
+            &classes,
+            cfg.iou,
+            &thr_for,
+            cfg.conf_inclusive,
+            cfg.max_det,
+            cfg.agnostic,
+            cfg.nms_kind,
+        )
+        .into_iter()
+        .unzip();
         let self_own = cfg.fusion.wants_owner().then(|| self_owners(boxes.len(), &kept));
         (kept, ks, self_own)
     };
 
     let cs = cands.as_slice();
-    let prec_fn = dfl.precision.map(|p| move |k: usize| p[cs[k].idx as usize]);
+    let prec_fn = by_cand(dfl.precision, cs);
     let prec_ref = prec_fn.as_ref().map(|f| f as &dyn Fn(usize) -> [f32; 4]);
     let fused = match cfg.fusion {
         BoxFusion::None => None,
-        BoxFusion::Vote => {
-            Some(fuse_boxes(&kept, &boxes, &scores, &classes, cfg.agnostic, cfg.fusion_iou, None))
-        }
-        BoxFusion::Dfl => {
-            Some(fuse_boxes(&kept, &boxes, &scores, &classes, cfg.agnostic, cfg.fusion_iou, prec_ref))
-        }
+        BoxFusion::Vote | BoxFusion::Dfl => Some(fuse_boxes(
+            &kept,
+            &boxes,
+            &scores,
+            &classes,
+            cfg.agnostic,
+            cfg.fusion_iou,
+            (cfg.fusion == BoxFusion::Dfl).then_some(prec_ref).flatten(),
+        )),
         BoxFusion::Sebf => Some(fuse_boxes_sebf(
             &kept,
             &boxes,
@@ -228,41 +220,36 @@ fn finish(
     let diou_own = (cfg.agnostic && calibrated && cfg.nms_kind == NmsKind::Diou)
         .then(|| class_local_diou_owners(&kept, &boxes, &scores, &classes, cfg.iou));
     let score_owner = if cfg.agnostic { diou_own.as_deref() } else { owner.as_deref() };
-    let new_scores = if !use_score_rule {
-        None
-    } else {
-        match cfg.score {
-            ScoreRule::None => None,
-            ScoreRule::Consensus => Some(consensus_scores(&kept, &boxes, &scores, &classes)),
-            ScoreRule::Elc => Some(elc_scores(&kept, &boxes, &scores, &classes, score_owner, cfg.iou)),
-            ScoreRule::DflConsensus => {
-                let bp = dfl.bin_precision.map(|p| move |k: usize| p[cs[k].idx as usize]);
-                let bp = bp.as_ref().map(|f| f as &dyn Fn(usize) -> [f32; 4]);
-                Some(dfl_consensus_scores(&kept, &boxes, &scores, &classes, score_owner, cfg.iou, bp))
-            }
-            ScoreRule::DflRepulse | ScoreRule::DflCgr | ScoreRule::DflCgrDiou => {
-                let repulse: Vec<Xyxy> = dets.iter().map(|d| d.bbox).collect();
-                let ent = dfl.entropy.map(|e| move |k: usize| e[cs[k].idx as usize]);
-                let st = dfl.strides.map(|s| move |k: usize| s[cs[k].idx as usize]);
-                let scorer = match cfg.score {
-                    ScoreRule::DflCgrDiou => dfl_cgr_diou_scores,
-                    ScoreRule::DflCgr => dfl_cgr_scores,
-                    _ => dfl_repulse_scores,
-                };
-                Some(scorer(
-                    &kept,
-                    &boxes,
-                    &repulse,
-                    &scores,
-                    &classes,
-                    score_owner,
-                    cfg.iou,
-                    ent.as_ref().map(|f| f as &dyn Fn(usize) -> f32),
-                    st.as_ref().map(|f| f as &dyn Fn(usize) -> f32),
-                ))
-            }
+    let new_scores = use_score_rule.then(|| match cfg.score {
+        ScoreRule::None => unreachable!(),
+        ScoreRule::Consensus => consensus_scores(&kept, &boxes, &scores, &classes),
+        ScoreRule::Elc => elc_scores(&kept, &boxes, &scores, &classes, score_owner, cfg.iou),
+        ScoreRule::DflConsensus => {
+            let bp = by_cand(dfl.bin_precision, cs);
+            let bp = bp.as_ref().map(|f| f as &dyn Fn(usize) -> [f32; 4]);
+            dfl_consensus_scores(&kept, &boxes, &scores, &classes, score_owner, cfg.iou, bp)
         }
-    };
+        ScoreRule::DflRepulse | ScoreRule::DflCgr | ScoreRule::DflCgrDiou => {
+            let repulse: Vec<Xyxy> = dets.iter().map(|d| d.bbox).collect();
+            let (ent, st) = (by_cand(dfl.entropy, cs), by_cand(dfl.strides, cs));
+            let scorer = match cfg.score {
+                ScoreRule::DflCgrDiou => dfl_cgr_diou_scores,
+                ScoreRule::DflCgr => dfl_cgr_scores,
+                _ => dfl_repulse_scores,
+            };
+            scorer(
+                &kept,
+                &boxes,
+                &repulse,
+                &scores,
+                &classes,
+                score_owner,
+                cfg.iou,
+                ent.as_ref().map(|f| f as &dyn Fn(usize) -> f32),
+                st.as_ref().map(|f| f as &dyn Fn(usize) -> f32),
+            )
+        }
+    });
     if let Some(new_scores) = new_scores {
         for (d, s) in dets.iter_mut().zip(new_scores) {
             d.score = s;
@@ -282,15 +269,17 @@ pub(crate) fn class_allowed(cfg: &NmsConfig, c: u32) -> bool {
     cfg.classes.as_ref().is_none_or(|cs| cs.contains(&c))
 }
 
+fn cand_allowed(cfg: &NmsConfig, score: f32, class: u32) -> bool {
+    cfg.score_passes(score, cfg.candidate_conf_for_class(class)) && class_allowed(cfg, class)
+}
+
 /// Apply confidence/class filter, candidate cap and batched NMS to a list of detections.
 pub fn nms_detections(dets: &[Detection], cfg: &NmsConfig) -> Vec<Detection> {
     assert!(dets.len() <= u32::MAX as usize, "nms_detections: too many detections");
     let cands = dets
         .iter()
         .enumerate()
-        .filter(|(_, d)| {
-            cfg.score_passes(d.score, cfg.candidate_conf_for_class(d.class)) && class_allowed(cfg, d.class)
-        })
+        .filter(|(_, d)| cand_allowed(cfg, d.score, d.class))
         .map(|(i, d)| Cand { score: d.score, idx: i as u32, class: d.class })
         .collect();
     finish(cands, cfg, |i| dets[i as usize].bbox, DflInputs::default())
@@ -401,7 +390,7 @@ pub fn non_max_suppression_pairs_with_inputs(
     pairs.sort_unstable_by_key(|&(a, c, _)| (a, c));
     let cands = pairs
         .into_iter()
-        .filter(|&(_, c, s)| cfg.score_passes(s, cfg.candidate_conf_for_class(c)) && class_allowed(cfg, c))
+        .filter(|&(_, c, s)| cand_allowed(cfg, s, c))
         .map(|(idx, class, score)| Cand { score, idx, class })
         .collect();
     finish(cands, cfg, bbox_of, dfl)
@@ -497,9 +486,7 @@ pub fn nms_candidates_with_inputs(
     let list = cands
         .iter()
         .enumerate()
-        .filter(|(_, c)| {
-            cfg.score_passes(c.score, cfg.candidate_conf_for_class(c.class)) && class_allowed(cfg, c.class)
-        })
+        .filter(|(_, c)| cand_allowed(cfg, c.score, c.class))
         .map(|(i, c)| Cand { score: c.score, idx: i as u32, class: c.class })
         .collect();
     finish(list, cfg, |i| cands[i as usize].bbox, dfl)

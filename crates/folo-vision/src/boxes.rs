@@ -412,63 +412,62 @@ mod tests {
     use super::*;
 
     const ALL_KINDS: [IouKind; 4] = [IouKind::Iou, IouKind::Giou, IouKind::Diou, IouKind::Ciou];
-
+    const fn bx(x1: f32, y1: f32, x2: f32, y2: f32) -> Xyxy {
+        Xyxy::new(x1, y1, x2, y2)
+    }
     fn close(a: f32, b: f32, tol: f32) -> bool {
         (a - b).abs() <= tol
     }
 
     #[test]
     fn conversions_degenerate_and_letterbox() {
-        let b = Xyxy::new(10.0, 20.0, 50.0, 80.0);
+        let b = bx(10., 20., 50., 80.);
         let c = b.to_cxcywh();
-        assert_eq!(c, Cxcywh::new(30.0, 50.0, 40.0, 60.0));
-        assert_eq!(c.to_xyxy(), b);
-        assert_eq!(Xyxy::from(c), b);
-        assert_eq!((b.area(), c.area()), (2400.0, 2400.0));
-        assert_eq!(Xyxy::from_array(b.to_array()), b);
-
-        assert_eq!(Xyxy::new(10.0, 10.0, 5.0, 20.0).area(), 0.0);
-        assert_eq!(Xyxy::new(-5.0, -5.0, 700.0, 300.0).clip(640.0, 480.0), Xyxy::new(0.0, 0.0, 640.0, 300.0));
+        assert_eq!(
+            (c, c.to_xyxy(), Xyxy::from(c), Xyxy::from_array(b.to_array())),
+            (Cxcywh::new(30., 50., 40., 60.), b, b, b)
+        );
+        assert_eq!((b.area(), c.area(), bx(10., 10., 5., 20.).area()), (2400., 2400., 0.));
+        assert_eq!(bx(-5., -5., 700., 300.).clip(640., 480.), bx(0., 0., 640., 300.));
 
         let lb = Letterbox::fit(1280, 720, 640, 640);
-        assert_eq!((lb.gain, lb.pad_x, lb.pad_y, lb.resized_w, lb.resized_h), (0.5, 0.0, 140.0, 640, 360));
-        let box0 = Xyxy::new(100.0, 200.0, 300.0, 400.0);
+        assert_eq!((lb.gain, lb.pad_x, lb.pad_y, lb.resized_w, lb.resized_h), (0.5, 0., 140., 640, 360));
+        let box0 = bx(100., 200., 300., 400.);
         let f = lb.forward(box0);
-        assert_eq!((f, lb.inverse(f)), (Xyxy::new(50.0, 240.0, 150.0, 340.0), box0));
-        let lb = Letterbox::fit(1280, 854, 640, 640);
-        assert_eq!(lb.pad_y, 106.0);
-        assert_eq!(lb.inverse_clipped(Xyxy::new(-10.0, 0.0, 700.0, 640.0), 1280, 854).x2, 1280.0);
-        let lb = Letterbox::fit(1280, 853, 640, 640);
-        assert_eq!((lb.resized_w, lb.resized_h, lb.pad_y), (640, 426, 107.0));
+        assert_eq!((f, lb.inverse(f)), (bx(50., 240., 150., 340.), box0));
+        let lb2 = Letterbox::fit(1280, 854, 640, 640);
+        assert_eq!((lb2.pad_y, lb2.inverse_clipped(bx(-10., 0., 700., 640.), 1280, 854).x2), (106., 1280.));
+        let lb3 = Letterbox::fit(1280, 853, 640, 640);
+        assert_eq!((lb3.resized_w, lb3.resized_h, lb3.pad_y), (640, 426, 107.));
     }
 
     #[test]
     fn iou_hand_computed_variants() {
-        let (a, b) = (Xyxy::new(0.0, 0.0, 2.0, 2.0), Xyxy::new(1.0, 0.0, 3.0, 2.0));
-        assert!(close(box_iou(&a, &b), 1.0 / 3.0, 1e-7));
-        assert!(close(iou(&a, &b, IouKind::Giou), 1.0 / 3.0, 1e-7));
-        assert!(close(iou(&a, &b, IouKind::Diou), 1.0 / 3.0 - 1.0 / 13.0, 1e-7));
-        assert!(close(iou(&a, &b, IouKind::Ciou), 1.0 / 3.0 - 1.0 / 13.0, 1e-7));
-
-        let (u, v_box) = (Xyxy::new(0.0, 0.0, 1.0, 1.0), Xyxy::new(2.0, 0.0, 3.0, 1.0));
-        assert_eq!(box_iou(&u, &v_box), 0.0);
-        assert!(close(iou(&u, &v_box, IouKind::Giou), -1.0 / 3.0, 1e-7));
-        assert!(close(iou(&u, &v_box, IouKind::Diou), -0.4, 1e-7));
-
-        let (p, q) = (Xyxy::new(0.0, 0.0, 2.0, 2.0), Xyxy::new(0.0, 0.0, 2.0, 4.0));
+        let (a, b, u, vb) = (bx(0., 0., 2., 2.), bx(1., 0., 3., 2.), bx(0., 0., 1., 1.), bx(2., 0., 3., 1.));
+        assert!(close(box_iou(&a, &b), 1. / 3., 1e-7) && box_iou(&u, &vb) == 0.);
+        for (x, y, k, want) in [
+            (a, b, IouKind::Giou, 1. / 3.),
+            (a, b, IouKind::Diou, 1. / 3. - 1. / 13.),
+            (a, b, IouKind::Ciou, 1. / 3. - 1. / 13.),
+            (u, vb, IouKind::Giou, -1. / 3.),
+            (u, vb, IouKind::Diou, -0.4),
+        ] {
+            assert!(close(iou(&x, &y, k), want, 1e-7));
+        }
+        let (p, q) = (bx(0., 0., 2., 2.), bx(0., 0., 2., 4.));
         let d = (0.5f64).atan() - std::f64::consts::FRAC_PI_4;
-        let v = 4.0 / (std::f64::consts::PI * std::f64::consts::PI) * d * d;
-        let want = (0.5 - (1.0 / 20.0 + v * (v / (v + 0.5)))) as f32;
-        assert!(close(iou(&p, &q, IouKind::Ciou), want, 1e-6));
-        assert!(close(iou(&q, &p, IouKind::Ciou), want, 1e-6));
+        let v = 4. / (std::f64::consts::PI * std::f64::consts::PI) * d * d;
+        let want = (0.5 - (1. / 20. + v * (v / (v + 0.5)))) as f32;
+        assert!(
+            close(iou(&p, &q, IouKind::Ciou), want, 1e-6) && close(iou(&q, &p, IouKind::Ciou), want, 1e-6)
+        );
     }
 
     #[test]
     fn identical_degenerate_and_nonfinite_cases() {
-        let a = Xyxy::new(3., 4., 9., 12.);
+        let (a, pt, ln, inv) =
+            (bx(3., 4., 9., 12.), bx(5., 5., 5., 5.), bx(0., 5., 10., 5.), bx(10., 10., 0., 0.));
         assert!(ALL_KINDS.iter().all(|&k| iou(&a, &a, k) == 1.0));
-        let (pt, ln, inv) =
-            (Xyxy::new(5., 5., 5., 5.), Xyxy::new(0., 5., 10., 5.), Xyxy::new(10., 10., 0., 0.));
         let cases = [
             (pt, pt),
             (pt, ln),
@@ -476,37 +475,37 @@ mod tests {
             (inv, a),
             (inv, inv),
             (pt, a),
-            (Xyxy::new(100., 0., 0., 10.), Xyxy::new(0., 0., 1., 10.)),
-            (Xyxy::new(0., 0., 1., 10.), Xyxy::new(5., 500., -300., 0.)),
-            (Xyxy::new(100., 0., 100., 0.), Xyxy::new(100., 0., 100.000_01, 0.)),
-            (Xyxy::new(0., 0., 1e-25, 1e-25), Xyxy::new(2e-25, 0., 3e-25, 1e-25)),
-            (Xyxy::new(0., 0., 1e25, 1e25), Xyxy::new(0.5e25, 0., 1.5e25, 1e25)),
+            (bx(100., 0., 0., 10.), bx(0., 0., 1., 10.)),
+            (bx(0., 0., 1., 10.), bx(5., 500., -300., 0.)),
+            (bx(100., 0., 100., 0.), bx(100., 0., 100.000_01, 0.)),
+            (bx(0., 0., 1e-25, 1e-25), bx(2e-25, 0., 3e-25, 1e-25)),
+            (bx(0., 0., 1e25, 1e25), bx(0.5e25, 0., 1.5e25, 1e25)),
         ];
         for (x, y) in cases {
             for (k, lo) in
-                [(IouKind::Iou, 0.0), (IouKind::Giou, -1.0), (IouKind::Diou, -1.0), (IouKind::Ciou, -1.5)]
+                [(IouKind::Iou, 0.), (IouKind::Giou, -1.), (IouKind::Diou, -1.), (IouKind::Ciou, -1.5)]
             {
                 let v = iou(&x, &y, k);
-                assert!(v.is_finite() && (lo..=1.0).contains(&v) && v == iou(&y, &x, k));
+                assert!(v.is_finite() && (lo..=1.).contains(&v) && v == iou(&y, &x, k));
             }
             let ce = ciou_eps(&x, &y);
-            assert!(ce.is_finite() && (-1.5..=1.0).contains(&ce) && (ce - ciou_eps(&y, &x)).abs() <= 1e-3);
+            assert!(ce.is_finite() && (-1.5..=1.).contains(&ce) && (ce - ciou_eps(&y, &x)).abs() <= 1e-3);
         }
         assert!(cases[..cases.len() - 1].iter().all(|(x, y)| box_iou(x, y) == 0.0));
-        let huge = Xyxy::new(0., 0., 1e25, 1e25);
+        let huge = bx(0., 0., 1e25, 1e25);
         assert_eq!(
             (iou(&huge, &huge, IouKind::Iou), iou_matrix(&[huge], &[huge], IouKind::Iou)),
             (1.0, vec![1.0])
         );
 
-        let v = Xyxy::new(0., 0., 10., 10.);
+        let v = bx(0., 0., 10., 10.);
         for bad in [
-            Xyxy::new(f32::NAN, 1., 9., 9.),
-            Xyxy::new(1., f32::NAN, 9., 9.),
-            Xyxy::new(1., 1., f32::NAN, 9.),
-            Xyxy::new(1., 1., 9., f32::NAN),
-            Xyxy::new(f32::INFINITY, 1., 9., 9.),
-            Xyxy::new(1., 1., 9., f32::NEG_INFINITY),
+            bx(f32::NAN, 1., 9., 9.),
+            bx(1., f32::NAN, 9., 9.),
+            bx(1., 1., f32::NAN, 9.),
+            bx(1., 1., 9., f32::NAN),
+            bx(f32::INFINITY, 1., 9., 9.),
+            bx(1., 1., 9., f32::NEG_INFINITY),
         ] {
             assert_eq!(
                 (
@@ -527,18 +526,16 @@ mod tests {
 
     #[test]
     fn matrix_and_elementwise_agree_with_scalar() {
-        let a: Vec<Xyxy> = (0..7)
-            .map(|i| Xyxy::new(i as f32, i as f32 * 0.5, i as f32 * 1.3 + 4.0, i as f32 * 0.5 + 3.0))
-            .collect();
-        let b: Vec<Xyxy> =
-            (0..5).map(|i| Xyxy::new(2.0 * i as f32, 1.0, 2.0 * i as f32 + 3.0, 4.0 + i as f32)).collect();
+        let a: Vec<_> =
+            (0..7).map(|i| bx(i as f32, i as f32 * 0.5, i as f32 * 1.3 + 4., i as f32 * 0.5 + 3.)).collect();
+        let b: Vec<_> = (0..5).map(|i| bx(2. * i as f32, 1., 2. * i as f32 + 3., 4. + i as f32)).collect();
         for k in ALL_KINDS {
             let (m, e) = (iou_matrix(&a, &b, k), iou_elementwise(&a[..5], &b, k));
-            for (i, x) in a.iter().enumerate() {
-                for (j, y) in b.iter().enumerate() {
-                    assert!(close(m[i * b.len() + j], iou(x, y, k), 1e-6));
-                }
-            }
+            assert!(a.iter().enumerate().all(|(i, x)| b.iter().enumerate().all(|(j, y)| close(
+                m[i * b.len() + j],
+                iou(x, y, k),
+                1e-6
+            ))));
             assert!((0..5).all(|i| e[i] == iou(&a[i], &b[i], k)));
         }
         assert!(iou_matrix(&a, &[], IouKind::Iou).is_empty());

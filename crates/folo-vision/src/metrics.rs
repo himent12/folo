@@ -216,13 +216,7 @@ impl Evaluator {
         self.update_confusion(preds, truths);
 
         let coco = self.cfg.coco_compatible;
-        self.s.pred_order.clear();
-        for (i, p) in preds.iter().enumerate() {
-            if !p.score.is_nan() {
-                self.s.pred_order.push((((p.class as u64) << 32) | desc_f32_key(p.score) as u64, i as u32));
-            }
-        }
-        self.s.pred_order.sort_unstable();
+        sort_dets_by_class_score(preds, &mut self.s.pred_order);
         self.s.gt_order.clear();
         for (i, t) in truths.iter().enumerate() {
             let ign = coco && outside_coco_area(&t.bbox);
@@ -544,6 +538,18 @@ impl Evaluator {
 pub(crate) fn desc_f32_key(s: f32) -> u32 {
     let b = s.to_bits();
     !(b ^ (((b as i32) >> 31) as u32 | 0x8000_0000))
+}
+
+/// Pack non-NaN detections as `((class << 32) | desc_score_key, idx)` and sort into `out` (reusing capacity).
+pub(crate) fn sort_dets_by_class_score(dets: &[Detection], out: &mut Vec<(u64, u32)>) {
+    out.clear();
+    out.extend(
+        dets.iter()
+            .enumerate()
+            .filter(|(_, d)| !d.score.is_nan())
+            .map(|(i, d)| (((d.class as u64) << 32) | desc_f32_key(d.score) as u64, i as u32)),
+    );
+    out.sort_unstable();
 }
 
 #[inline]

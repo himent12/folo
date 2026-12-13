@@ -392,13 +392,22 @@ fn nms_sorted_inner(
     (keep, owner)
 }
 
+#[inline]
+pub(super) fn nan_last(s: f32) -> f32 {
+    if s.is_nan() { f32::NEG_INFINITY } else { s }
+}
+
 /// Order of indices by descending score, ties by ascending index. NaN scores sort last.
 fn score_order(scores: &[f32], idx: &mut [u32]) {
-    let key = |i: &u32| {
-        let s = scores[*i as usize];
-        if s.is_nan() { f32::NEG_INFINITY } else { s }
-    };
-    idx.sort_unstable_by(|a, b| key(b).total_cmp(&key(a)).then(a.cmp(b)));
+    idx.sort_unstable_by(|a, b| {
+        nan_last(scores[*b as usize]).total_cmp(&nan_last(scores[*a as usize])).then(a.cmp(b))
+    });
+}
+
+fn validate_batched(ctx: &str, boxes: &[Xyxy], scores: &[f32], classes: &[u32]) {
+    assert_eq!(boxes.len(), scores.len(), "{ctx}: boxes/scores length mismatch");
+    assert_eq!(boxes.len(), classes.len(), "{ctx}: boxes/classes length mismatch");
+    assert!(boxes.len() <= u32::MAX as usize, "{ctx}: too many boxes");
 }
 
 /// Group `order` into per-class buckets preserving order inside each bucket.
@@ -484,14 +493,7 @@ pub fn batched_nms_with_kind(
         .map(|i| (i, scores[i]))
         .collect();
     }
-    let (sigma, thr) = (kind.gaussian_sigma(), |_: u32| score_thr);
-    if kind.is_matrix() {
-        super::matrix::batched_matrix_nms_with_thr(
-            boxes, scores, classes, &thr, false, sigma, max_det, agnostic,
-        )
-    } else {
-        batched_soft_nms_with_thr(boxes, scores, classes, iou_thr, &thr, false, sigma, max_det, agnostic)
-    }
+    batched_soft_dispatch(boxes, scores, classes, iou_thr, &|_| score_thr, false, max_det, agnostic, kind)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -505,13 +507,11 @@ pub(super) fn batched_nms_inner(
     track_owner: bool,
     diou: bool,
 ) -> (Vec<usize>, Option<Vec<u32>>) {
-    assert_eq!(boxes.len(), scores.len(), "batched_nms: boxes/scores length mismatch");
-    assert_eq!(boxes.len(), classes.len(), "batched_nms: boxes/classes length mismatch");
+    validate_batched("batched_nms", boxes, scores, classes);
     let n = boxes.len();
     if n == 0 || max_det == 0 {
         return (Vec::new(), None);
     }
-    assert!(n <= u32::MAX as usize, "batched_nms: too many boxes");
     let mut order: Vec<u32> = (0..n as u32).collect();
     score_order(scores, &mut order);
 
@@ -566,22 +566,20 @@ pub(super) fn batched_nms_inner(
 
 /// Shared class-aware bucketing driver for score-decaying NMS variants (Soft-NMS and Matrix-NMS).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn batched_decay_nms<F>(
-    ctx: &str,
+pub(super) fn batched_soft_dispatch(
     boxes: &[Xyxy],
     scores: &[f32],
     classes: &[u32],
+    iou_thr: f32,
     score_thr_for: &(dyn Fn(u32) -> f32 + Sync),
-    sigma: Option<f32>,
+    inclusive: bool,
     max_det: usize,
     agnostic: bool,
-    run_one: F,
-) -> Vec<(usize, f32)>
-where
-    F: Fn(&[Xyxy], &[f32], &dyn Fn(usize) -> f32) -> Vec<(usize, f32)> + Sync,
-{
-    assert_eq!(boxes.len(), scores.len(), "{ctx}: boxes/scores length mismatch");
-    assert_eq!(boxes.len(), classes.len(), "{ctx}: boxes/classes length mismatch");
+    kind: NmsKind,
+) -> Vec<(usize, f32)> {
+    let (ctx, sigma) =
+        (if kind.is_matrix() { "batched_matrix_nms" } else { "batched_soft_nms" }, kind.gaussian_sigma());
+    validate_batched(ctx, boxes, scores, classes);
     if let Some(s) = sigma {
         assert!(s.is_finite() && s > 0.0, "{ctx}: sigma must be finite and > 0, got {s}");
     }
@@ -589,7 +587,13 @@ where
     if n == 0 || max_det == 0 {
         return Vec::new();
     }
-    assert!(n <= u32::MAX as usize, "{ctx}: too many boxes");
+    let run_one = |b: &[Xyxy], s: &[f32], thr_of: &dyn Fn(usize) -> f32| {
+        if kind.is_matrix() {
+            super::matrix::matrix_nms_sorted_inner(b, s, thr_of, inclusive, sigma, max_det)
+        } else {
+            soft_nms_sorted_inner(b, s, iou_thr, thr_of, inclusive, sigma, max_det)
+        }
+    };
     if agnostic {
         return run_one(boxes, scores, &|i| score_thr_for(classes[i]));
     }
@@ -612,31 +616,6 @@ where
     kept
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn batched_soft_nms_with_thr(
-    boxes: &[Xyxy],
-    scores: &[f32],
-    classes: &[u32],
-    iou_thr: f32,
-    score_thr_for: &(dyn Fn(u32) -> f32 + Sync),
-    inclusive: bool,
-    sigma: Option<f32>,
-    max_det: usize,
-    agnostic: bool,
-) -> Vec<(usize, f32)> {
-    batched_decay_nms(
-        "batched_soft_nms",
-        boxes,
-        scores,
-        classes,
-        score_thr_for,
-        sigma,
-        max_det,
-        agnostic,
-        |b, s, thr_of| soft_nms_sorted_inner(b, s, iou_thr, thr_of, inclusive, sigma, max_det),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -644,23 +623,23 @@ mod tests {
     #[test]
     fn partial_nan_boxes_never_falsely_suppress_and_match_avx2() {
         let mut boxes = vec![
-            Xyxy::new(1.0, 1.0, 9.0, f32::NAN),
-            Xyxy::new(0.0, 0.0, 10.0, 10.0),
+            Xyxy::new(1., 1., 9., f32::NAN),
+            Xyxy::new(0., 0., 10., 10.),
             Xyxy::new(0.5, 0.5, 10.5, 10.5),
-            Xyxy::new(f32::NAN, 0.0, 10.0, 10.0),
-            Xyxy::new(0.0, f32::INFINITY, 10.0, 10.0),
-            Xyxy::new(50.0, 50.0, 60.0, 60.0),
+            Xyxy::new(f32::NAN, 0., 10., 10.),
+            Xyxy::new(0., f32::INFINITY, 10., 10.),
+            Xyxy::new(50., 50., 60., 60.),
         ];
-        for i in 0..18 {
-            let x = 100.0 + (i as f32) * 20.0;
-            boxes.push(if i % 5 == 0 {
-                Xyxy::new(1.0, 1.0, 9.0, f32::NAN)
+        boxes.extend((0..18).map(|i| {
+            let x = 100.0 + i as f32 * 20.0;
+            if i % 5 == 0 {
+                Xyxy::new(1., 1., 9., f32::NAN)
             } else if i % 7 == 0 {
-                Xyxy::new(0.0, 0.0, 9.8, 9.8)
+                Xyxy::new(0., 0., 9.8, 9.8)
             } else {
-                Xyxy::new(x, 0.0, x + 10.0, 10.0)
-            });
-        }
+                Xyxy::new(x, 0., x + 10., 10.)
+            }
+        }));
         let keep = nms_sorted(&boxes, 0.5, 100);
         assert!(keep.contains(&1) && !keep.contains(&2) && keep.contains(&3) && keep.contains(&5));
 
@@ -674,32 +653,32 @@ mod tests {
                 boxes.iter().map(Xyxy::area).collect(),
             );
             let soa = Soa { x1: &x1, y1: &y1, x2: &x2, y2: &y2, area: &area };
-            for pivot in [boxes[0], boxes[1]] {
-                for track_own in [false, true] {
-                    let (mut sup_s, mut sup_a) = (vec![false; boxes.len()], vec![false; boxes.len()]);
-                    let (mut own_s, mut own_a) = (vec![u32::MAX; boxes.len()], vec![u32::MAX; boxes.len()]);
-                    suppress_iou_scalar(
+            for (pivot, track_own) in
+                [(boxes[0], false), (boxes[0], true), (boxes[1], false), (boxes[1], true)]
+            {
+                let (mut sup_s, mut sup_a) = (vec![false; boxes.len()], vec![false; boxes.len()]);
+                let (mut own_s, mut own_a) = (vec![u32::MAX; boxes.len()], vec![u32::MAX; boxes.len()]);
+                suppress_iou_scalar(
+                    pivot,
+                    pivot.area(),
+                    soa,
+                    0.5,
+                    7,
+                    &mut sup_s,
+                    track_own.then_some(&mut own_s[..]),
+                );
+                unsafe {
+                    suppress_iou_avx2(
                         pivot,
                         pivot.area(),
                         soa,
                         0.5,
                         7,
-                        &mut sup_s,
-                        track_own.then_some(&mut own_s[..]),
+                        &mut sup_a,
+                        track_own.then_some(&mut own_a[..]),
                     );
-                    unsafe {
-                        suppress_iou_avx2(
-                            pivot,
-                            pivot.area(),
-                            soa,
-                            0.5,
-                            7,
-                            &mut sup_a,
-                            track_own.then_some(&mut own_a[..]),
-                        )
-                    };
-                    assert_eq!((sup_s, own_s), (sup_a, own_a));
                 }
+                assert_eq!((sup_s, own_s), (sup_a, own_a));
             }
         }
     }

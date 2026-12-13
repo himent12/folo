@@ -28,16 +28,18 @@ fn basic_class_aware_sparse_ties_and_post_filters() {
     assert_eq!(batched_nms(&boxes[..3], &[0.9, 0.8, 0.7], &[u32::MAX, u32::MAX, 7], 0.5, 300, false), [0, 2]);
     assert_eq!(batched_nms(&[b(0., 0., 10., 10.); 2], &[0.5, 0.5], &[0, 0], 0.5, 10, false), [0]);
 
-    let fb = [b(0., 0., 10., 10.), b(0., 0., 10., 10.), b(20., 20., 30., 30.)];
-    let fs = [0.9, 0.3, 0.2, 0.8, 0.1, 0.05];
-    let cfg = NmsConfig { conf: 0.25, iou: 0.5, ..NmsConfig::default() };
-    let out = non_max_suppression(&fb, &fs, 2, &cfg);
-    assert_eq!(out.iter().map(|d| (d.class, d.score)).collect::<Vec<_>>(), [(0, 0.9), (1, 0.8)]);
-    let ml = non_max_suppression(&fb, &fs, 2, &NmsConfig { multi_label: true, ..cfg.clone() });
-    assert_eq!(ml.iter().map(|d| d.score).collect::<Vec<_>>(), [0.9, 0.8]);
-    let only1 = non_max_suppression(&fb, &fs, 2, &NmsConfig { classes: Some(vec![1]), ..cfg.clone() });
-    assert!(only1.len() == 1 && only1[0].class == 1);
-    assert_eq!(non_max_suppression(&fb, &fs, 2, &NmsConfig { max_candidates: 1, ..cfg }).len(), 1);
+    let (fb, fs) =
+        ([b(0., 0., 10., 10.), b(0., 0., 10., 10.), b(20., 20., 30., 30.)], [0.9, 0.3, 0.2, 0.8, 0.1, 0.05]);
+    let cfg = NmsConfig { conf: 0.25, iou: 0.5, ..Default::default() };
+    for (c, want) in [
+        (cfg.clone(), vec![(0, 0.9), (1, 0.8)]),
+        (NmsConfig { multi_label: true, ..cfg.clone() }, vec![(0, 0.9), (1, 0.8)]),
+        (NmsConfig { classes: Some(vec![1]), ..cfg.clone() }, vec![(1, 0.8)]),
+        (NmsConfig { max_candidates: 1, ..cfg }, vec![(0, 0.9)]),
+    ] {
+        let got: Vec<_> = non_max_suppression(&fb, &fs, 2, &c).iter().map(|d| (d.class, d.score)).collect();
+        assert_eq!(got, want);
+    }
     assert!(non_max_suppression(&[], &[], 2, &NmsConfig::default()).is_empty());
 
     let d = det(b(1., 2., 3., 4.), 0.5, 7);
@@ -65,7 +67,7 @@ fn rows_pairs_and_candidates_match_split_nms() {
         }
     }
     for multi_label in [false, true] {
-        let cfg = NmsConfig { conf: 0.05, multi_label, max_candidates: 4000, ..NmsConfig::default() };
+        let cfg = NmsConfig { conf: 0.05, multi_label, max_candidates: 4000, ..Default::default() };
         let want = non_max_suppression(&boxes, &scores, nc, &cfg);
         assert!(want.len() > 50 && non_max_suppression_rows(&rows, nc, &cfg) == want);
     }
@@ -74,20 +76,16 @@ fn rows_pairs_and_candidates_match_split_nms() {
     let (pa, conf) = (40usize, 0.25f32);
     let levels = [0.5, 0.5, conf, 0.3, f32::NAN, 0.1, 0.5, 0.0, f32::from_bits(conf.to_bits() + 1)];
     let (mut prows, mut pairs) = (Vec::new(), Vec::new());
-    for i in 0..pa {
-        let x = (i / 4 * 30 + i % 4) as f32;
+    for i in 0..pa + 2 {
+        let x = if i < pa { (i / 4 * 30 + i % 4) as f32 } else { (i * 30) as f32 };
         prows.extend_from_slice(&[x, 0.0, x + 20.0, 20.0]);
-        for c in 0..nc {
-            let s = levels[(i * 3 + c * 5) % levels.len()];
-            prows.push(s);
-            pairs.push((i as u32, c as u32, s));
-        }
-    }
-    for (i, s) in [(pa, [conf, f32::NAN, 0.1]), (pa + 1, [0.0, conf, f32::NAN])] {
-        let x = (i * 30) as f32;
-        prows.extend_from_slice(&[x, 0.0, x + 20.0, 20.0]);
-        prows.extend_from_slice(&s);
-        pairs.extend((0..nc).map(|c| (i as u32, c as u32, s[c])));
+        let srow = match i {
+            x if x == pa => [conf, f32::NAN, 0.1],
+            x if x == pa + 1 => [0.0, conf, f32::NAN],
+            _ => std::array::from_fn(|c| levels[(i * 3 + c * 5) % levels.len()]),
+        };
+        prows.extend_from_slice(&srow);
+        pairs.extend((0..nc).map(|c| (i as u32, c as u32, srow[c])));
     }
     let mut shuf = 7u64;
     for k in (1..pairs.len()).rev() {
@@ -111,14 +109,14 @@ fn rows_pairs_and_candidates_match_split_nms() {
     assert!(non_max_suppression_pairs(Vec::new(), bbox, &NmsConfig::val()).is_empty());
 
     let (ca, cnc) = (50usize, 4usize);
-    let cboxes: Vec<Xyxy> = (0..ca)
-        .map(|i| b((i % 7) as f32, (i % 5) as f32, (i % 7) as f32 + 9.0, (i % 5) as f32 + 9.0))
+    let cboxes: Vec<_> = (0..ca)
+        .map(|i| b((i % 7) as f32, (i % 5) as f32, (i % 7) as f32 + 9., (i % 5) as f32 + 9.))
         .collect();
-    let cscores: Vec<f32> = (0..ca * cnc).map(|i| ((i * 37) % 11) as f32 / 10.0).collect();
+    let cscores: Vec<_> = (0..ca * cnc).map(|i| ((i * 37) % 11) as f32 / 10.0).collect();
     for cfg in [
-        NmsConfig { conf: 0.25, iou: 0.5, ..NmsConfig::default() },
-        NmsConfig { conf: 0.05, iou: 0.3, max_det: 7, max_candidates: 20, ..NmsConfig::default() },
-        NmsConfig { classes: Some(vec![1, 3]), agnostic: true, ..NmsConfig::default() },
+        NmsConfig { conf: 0.25, iou: 0.5, ..Default::default() },
+        NmsConfig { conf: 0.05, iou: 0.3, max_det: 7, max_candidates: 20, ..Default::default() },
+        NmsConfig { classes: Some(vec![1, 3]), agnostic: true, ..Default::default() },
     ] {
         let want = non_max_suppression(&cboxes, &cscores, cnc, &cfg);
         let cands: Vec<Candidate> = (0..ca)
@@ -149,8 +147,7 @@ fn nms_sorted_avx2_matches_naive_across_vector_lengths() {
                 b(x, y, x + 2.0 + lcg(&mut s) * 20.0, y + 2.0 + lcg(&mut s) * 20.0)
             })
             .collect();
-        let thr = 0.45f32;
-        let (kept, own) = nms_sorted_with_owner(&boxes, thr, n);
+        let (thr, (kept, own)) = (0.45f32, nms_sorted_with_owner(&boxes, 0.45, n));
         let (mut ref_sup, mut ref_kept, mut ref_own) = (vec![false; n], Vec::new(), vec![u32::MAX; n]);
         for i in 0..n {
             if ref_sup[i] {
@@ -171,38 +168,29 @@ fn nms_sorted_avx2_matches_naive_across_vector_lengths() {
 
 #[test]
 fn soft_nms_decay_monotonicity_boundaries_ties_and_degenerate() {
-    let boxes = [b(0., 0., 10., 10.), b(0., 0., 10., 5.), b(50., 50., 60., 60.)];
-    let scores = [0.9, 0.8, 0.6];
-    let lin = soft_nms_sorted(&boxes, &scores, 0.4, 0.25, None, 10);
-    assert!(
-        lin.len() == 3
-            && lin[0] == (0, 0.9)
-            && lin[1] == (2, 0.6)
-            && lin[2].0 == 1
-            && (lin[2].1 - 0.4).abs() < 1e-6
-    );
+    let (boxes, scores) = ([b(0., 0., 10., 10.), b(0., 0., 10., 5.), b(50., 50., 60., 60.)], [0.9, 0.8, 0.6]);
+    let want_g = 0.8 * (-0.5f32).exp();
+    for (iou, thr, sigma, want2) in [(0.4, 0.25, None, 0.4), (0.7, 0.25, Some(0.5), want_g)] {
+        let out = soft_nms_sorted(&boxes, &scores, iou, thr, sigma, 10);
+        assert!(
+            out.len() == 3
+                && out[0] == (0, 0.9)
+                && out[1] == (2, 0.6)
+                && out[2].0 == 1
+                && (out[2].1 - want2).abs() < 1e-6
+        );
+    }
     assert_eq!(soft_nms_sorted(&boxes, &scores, 0.4, 0.45, None, 10), [(0, 0.9), (2, 0.6)]);
-
-    let want = 0.8 * (-0.5f32).exp();
-    let gauss = soft_nms_sorted(&boxes, &scores, 0.7, 0.25, Some(0.5), 10);
-    assert!(
-        gauss.len() == 3
-            && gauss[0] == (0, 0.9)
-            && gauss[1] == (2, 0.6)
-            && gauss[2].0 == 1
-            && (gauss[2].1 - want).abs() < 1e-6
-    );
 
     let dets: Vec<Detection> = boxes.iter().zip(scores).map(|(&bx, s)| det(bx, s, 0)).collect();
     let cfg = NmsConfig {
         conf: 0.25,
         iou: 0.4,
         nms_kind: NmsKind::SoftGaussian { sigma: 0.5 },
-        ..NmsConfig::default()
+        ..Default::default()
     };
-    assert!(
-        nms_detections(&dets, &cfg).len() == 3 && (nms_detections(&dets, &cfg)[2].score - want).abs() < 1e-6
-    );
+    let gd = nms_detections(&dets, &cfg);
+    assert!(gd.len() == 3 && (gd[2].score - want_g).abs() < 1e-6);
     assert!(!serde_json::to_string(&NmsConfig::default()).unwrap().contains("nms_kind"));
     let cfg_json = serde_json::to_string(&cfg).unwrap();
     assert!(
@@ -213,7 +201,6 @@ fn soft_nms_decay_monotonicity_boundaries_ties_and_degenerate() {
     for sigma in [None, Some(0.5)] {
         assert_eq!(soft_nms_sorted(&same, &[-0.1, -0.2], 0.5, -1.0, sigma, 10), [(0, -0.1), (1, -0.2)]);
     }
-
     let mut cfg_sebf = NmsConfig {
         iou: 0.2,
         fusion: crate::fusion::BoxFusion::Sebf,
@@ -222,11 +209,13 @@ fn soft_nms_decay_monotonicity_boundaries_ties_and_degenerate() {
     };
     let out_a = nms_detections(&dets, &cfg_sebf);
     cfg_sebf.iou = 0.9;
-    assert!(out_a == nms_detections(&dets, &cfg_sebf) && (out_a[2].score - want).abs() < 1e-6);
+    assert!(out_a == nms_detections(&dets, &cfg_sebf) && (out_a[2].score - want_g).abs() < 1e-6);
 
     assert_eq!(soft_nms_sorted(&boxes[..2], &[0.9, 0.8], 0.5, 0.0, None, 10), [(0, 0.9), (1, 0.8)]);
-    let crowd = [b(0., 0., 10., 10.), b(5., 0., 15., 10.), b(0., 0., 10., 5.), b(1., 0., 11., 10.)];
-    let cscores = [0.95, 0.80, 0.80, 0.80];
+    let (crowd, cscores) = (
+        [b(0., 0., 10., 10.), b(5., 0., 15., 10.), b(0., 0., 10., 5.), b(1., 0., 11., 10.)],
+        [0.95, 0.80, 0.80, 0.80],
+    );
     for sigma in [None, Some(0.5), Some(0.25)] {
         let out = soft_nms_sorted(&crowd, &cscores, 0.2, 0.0, sigma, 10);
         assert!(
@@ -254,19 +243,15 @@ fn soft_nms_decay_monotonicity_boundaries_ties_and_degenerate() {
             conf: 0.25,
             max_candidates: 1,
             nms_kind: NmsKind::SoftGaussian { sigma: 0.5 },
-            ..NmsConfig::default()
+            ..Default::default()
         },
     );
     assert!(kept_inf.len() == 1 && kept_inf[0].score == 0.8);
 
-    let near = soft_nms_sorted(&[b(0., 0., 1., 1.), b(1e-8, 0., 1., 1.)], &[0.9, 0.8], 0.5, 0.0, None, 10);
-    let ultra = soft_nms_sorted(&[b(0., 0., 1., 1.), b(1e-20, 0., 1., 1.)], &[0.9, 0.8], 0.5, 0.0, None, 10);
-    assert!(
-        near.len() == 2
-            && (near[1].1 - 8e-9).abs() < 1e-9
-            && ultra.len() == 2
-            && (ultra[1].1 - 8e-21).abs() < 1e-22
-    );
+    for (dx, want, tol) in [(1e-8, 8e-9, 1e-9), (1e-20, 8e-21, 1e-22)] {
+        let out = soft_nms_sorted(&[b(0., 0., 1., 1.), b(dx, 0., 1., 1.)], &[0.9, 0.8], 0.5, 0.0, None, 10);
+        assert!(out.len() == 2 && (out[1].1 - want).abs() < tol);
+    }
 
     let sboxes = [b(0., 0., 10., 10.), b(50., 50., 60., 60.)];
     for kind in [NmsKind::SoftLinear, NmsKind::SoftGaussian { sigma: 0.5 }, NmsKind::MatrixLinear] {
@@ -274,7 +259,7 @@ fn soft_nms_decay_monotonicity_boundaries_ties_and_degenerate() {
             &sboxes,
             &[f32::INFINITY, 0.8, f32::NAN, 0.75],
             2,
-            &NmsConfig { conf: 0.25, nms_kind: kind, ..NmsConfig::default() },
+            &NmsConfig { conf: 0.25, nms_kind: kind, ..Default::default() },
         );
         assert_eq!(out.iter().map(|d| (d.class, d.score)).collect::<Vec<_>>(), [(1, 0.8), (1, 0.75)]);
     }
@@ -294,7 +279,7 @@ fn diou_nms_behavior_ownership_and_random_reference_parity() {
     let dets = [det(boxes[0], 0.9, 0), det(boxes[1], 0.8, 0), det(boxes[2], 0.7, 0)];
     let out = nms_detections(
         &dets,
-        &NmsConfig { conf: 0.25, iou: 0.59, nms_kind: NmsKind::Diou, ..NmsConfig::default() },
+        &NmsConfig { conf: 0.25, iou: 0.59, nms_kind: NmsKind::Diou, ..Default::default() },
     );
     assert_eq!(out.iter().map(|d| d.score).collect::<Vec<_>>(), [0.9, 0.8]);
 
@@ -311,15 +296,17 @@ fn diou_nms_behavior_ownership_and_random_reference_parity() {
             agnostic: true,
             nms_kind: NmsKind::Diou,
             score: crate::fusion::ScoreRule::Elc,
-            ..NmsConfig::default()
+            ..Default::default()
         },
     );
     let solo = crate::fusion::elc_scores(&[0], &[b(0., 0., 10., 10.)], &[0.90], &[0], None, 0.782)[0];
     assert!((ag_out.iter().find(|d| d.class == 0).unwrap().score - solo).abs() < 1e-6);
 
     let exact_diou = iou(&boxes[0], &boxes[1], IouKind::Diou);
-    assert_eq!(diou_nms_sorted(&boxes[..2], exact_diou, 10), [0, 1]);
-    assert_eq!(diou_nms_sorted(&boxes[..2], exact_diou - 1e-5, 10), [0]);
+    assert_eq!(
+        (diou_nms_sorted(&boxes[..2], exact_diou, 10), diou_nms_sorted(&boxes[..2], exact_diou - 1e-5, 10)),
+        (vec![0, 1], vec![0])
+    );
     assert!(diou_nms_sorted(&[], 0.5, 10).is_empty() && diou_nms_sorted(&boxes[..2], 0.5, 0).is_empty());
     assert_eq!(
         batched_nms_with_kind(

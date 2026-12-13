@@ -152,22 +152,16 @@ pub fn attribute(name: &str, v: &AttrValue) -> Msg {
     let mut a = Msg::default();
     a.string(1, name);
     match v {
-        AttrValue::Float(f) => {
-            a.float(2, *f).int(20, 1);
-        }
-        AttrValue::Int(i) => {
-            a.int(3, *i).int(20, 2);
-        }
-        AttrValue::Str(s) => {
-            a.string(4, s).int(20, 3);
-        }
-        AttrValue::Ints(v) => {
-            for &i in v {
+        AttrValue::Float(f) => a.float(2, *f).int(20, 1),
+        AttrValue::Int(i) => a.int(3, *i).int(20, 2),
+        AttrValue::Str(s) => a.string(4, s).int(20, 3),
+        AttrValue::Ints(vs) => {
+            for &i in vs {
                 a.int(8, i);
             }
-            a.int(20, 7);
+            a.int(20, 7)
         }
-    }
+    };
     a
 }
 

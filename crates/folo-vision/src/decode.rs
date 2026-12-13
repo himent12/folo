@@ -163,26 +163,29 @@ mod avx2_16 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn moments(logits: &[f32; 16]) -> Option<(f32, f32)> {
-        let (_, _, p0, p1, z, e) = unsafe { base(logits)? };
+    #[inline]
+    unsafe fn mean_var16(p0: __m256, p1: __m256, z: f32, e: f32) -> (f32, f32) {
         let k0_sq = _mm256_setr_ps(0.0, 1.0, 4.0, 9.0, 16.0, 25.0, 36.0, 49.0);
         let k1_sq = _mm256_setr_ps(64.0, 81.0, 100.0, 121.0, 144.0, 169.0, 196.0, 225.0);
         let e2 = unsafe { dot16(p0, p1, k0_sq, k1_sq) };
         let mean = e / z;
-        Some((mean, (e2 / z - mean * mean).max(0.0)))
+        (mean, (e2 / z - mean * mean).max(0.0))
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn moments(logits: &[f32; 16]) -> Option<(f32, f32)> {
+        let (_, _, p0, p1, z, e) = unsafe { base(logits)? };
+        Some(unsafe { mean_var16(p0, p1, z, e) })
     }
 
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn moments_and_entropy(logits: &[f32; 16]) -> Option<(f32, f32, f32)> {
         let (uc0, uc1, p0, p1, z, e) = unsafe { base(logits)? };
-        let k0_sq = _mm256_setr_ps(0.0, 1.0, 4.0, 9.0, 16.0, 25.0, 36.0, 49.0);
-        let k1_sq = _mm256_setr_ps(64.0, 81.0, 100.0, 121.0, 144.0, 169.0, 196.0, 225.0);
-        let e2 = unsafe { dot16(p0, p1, k0_sq, k1_sq) };
+        let (mean, var) = unsafe { mean_var16(p0, p1, z, e) };
         let su = unsafe { dot16(p0, p1, uc0, uc1) };
-        let mean = e / z;
         let raw_ent = z.ln() - su / z;
         let ent = if raw_ent.is_finite() { raw_ent.max(0.0) } else { f32::NAN };
-        Some((mean, (e2 / z - mean * mean).max(0.0), ent))
+        Some((mean, var, ent))
     }
 }
 
@@ -406,42 +409,32 @@ mod tests {
     #[test]
     fn anchors_640_and_rect() {
         let a = make_anchors(640, 640, &[8, 16, 32], 0.5);
-        assert_eq!(a.len(), 8400);
-        assert_eq!(
-            a.levels.iter().map(|l| (l.height, l.start)).collect::<Vec<_>>(),
-            [(80, 0), (40, 6400), (20, 8000)]
-        );
+        let lvls: Vec<_> = a.levels.iter().map(|l| (l.height, l.start)).collect();
+        assert_eq!((a.len(), lvls), (8400, vec![(80, 0), (40, 6400), (20, 8000)]));
         assert_eq!((a.points[0], a.points[1], a.points[80]), ([0.5, 0.5], [1.5, 0.5], [0.5, 1.5]));
         assert_eq!((a.point_px(6400), a.point_px(8399)), ([8.0, 8.0], [624.0, 624.0]));
-        let a = make_anchors(384, 640, &[8, 16, 32], 0.5);
-        assert_eq!(a.len(), 5040);
-        assert_eq!(a.levels[2], AnchorLevel { stride: 32, height: 12, width: 20, start: 4800 });
-        assert_eq!(a.point_px(4820), [16.0, 48.0]);
-        let a = make_anchors(100, 50, &[32], 0.5);
-        assert_eq!((a.levels[0].height, a.levels[0].width), (4, 2));
+        let r = make_anchors(384, 640, &[8, 16, 32], 0.5);
+        let l2 = AnchorLevel { stride: 32, height: 12, width: 20, start: 4800 };
+        assert_eq!((r.len(), r.levels[2], r.point_px(4820)), (5040, l2, [16.0, 48.0]));
+        let c = make_anchors(100, 50, &[32], 0.5);
+        assert_eq!((c.levels[0].height, c.levels[0].width), (4, 2));
     }
 
     #[test]
     fn softmax_expectation_moments_and_entropy() {
-        assert!((softmax_expectation(&[0.0; 4]) - 1.5).abs() < 1e-6);
-        assert!((softmax_expectation(&[-100.0, -100.0, 100.0, -100.0]) - 2.0).abs() < 1e-6);
-        assert!((softmax_expectation(&[0.0, 1e4, 0.0, 1e4]) - 2.0).abs() < 1e-6);
-        assert_eq!(softmax_expectation(&[]), 0.0);
-        assert_eq!(softmax_moments_and_entropy(&[]), (0.0, 0.0, 0.0));
+        let cases = [(&[0.0; 4][..], 1.5), (&[-100., -100., 100., -100.], 2.0), (&[0., 1e4, 0., 1e4], 2.0)];
+        assert!(cases.iter().all(|&(inp, w)| (softmax_expectation(inp) - w).abs() < 1e-6));
+        assert_eq!((softmax_expectation(&[]), softmax_moments_and_entropy(&[])), (0.0, (0.0, 0.0, 0.0)));
 
-        let u = [0.0f32; 16];
-        let ((m, v, h), (m0, v0)) = (softmax_moments_and_entropy(&u), softmax_moments(&u));
+        let ((m, v, h), (m0, v0)) = (softmax_moments_and_entropy(&[0.0; 16]), softmax_moments(&[0.0; 16]));
         assert_eq!((m.to_bits(), v.to_bits()), (m0.to_bits(), v0.to_bits()));
         assert!((h - 16f32.ln()).abs() < 1e-5);
-        assert_eq!(
-            softmax_moments_and_entropy(&[f32::NEG_INFINITY, 10.0, f32::NEG_INFINITY, f32::NEG_INFINITY]),
-            (1.0, 0.0, 0.0)
-        );
+        let one_hot = [f32::NEG_INFINITY, 10.0, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        assert_eq!(softmax_moments_and_entropy(&one_hot), (1.0, 0.0, 0.0));
         let (m2, v2, h2) = softmax_moments_and_entropy(&[0.0, 1e4, 0.0, 1e4]);
         assert!((m2 - 2.0).abs() < 1e-6 && (v2 - 1.0).abs() < 1e-5 && (h2 - 2f32.ln()).abs() < 1e-5);
-        for bad in [&[f32::NAN; 4][..], &[f32::INFINITY, 0.0, 0.0, 0.0], &[f32::NEG_INFINITY; 4]] {
-            assert!(softmax_moments_and_entropy(bad).2.is_nan());
-        }
+        let bads: [&[f32]; 3] = [&[f32::NAN; 4], &[f32::INFINITY, 0., 0., 0.], &[f32::NEG_INFINITY; 4]];
+        assert!(bads.iter().all(|b| softmax_moments_and_entropy(b).2.is_nan()));
         let mut row = vec![-100.0f32; 16];
         row[0..4].fill(0.0);
         (row[4], row[8], row[12]) = (100.0, 100.0, 100.0);
@@ -461,11 +454,10 @@ mod tests {
         let mut ltrb = vec![0.0; a.len() * 4];
         dfl_decode_into(&reg, reg_max, &mut ltrb);
         for i in 0..a.len() {
-            let want: [f32; 4] = std::array::from_fn(|k| ((i + k) % reg_max) as f32);
             let d = bbox2dist(a.point_px(i), &boxes[i]);
             for k in 0..4 {
-                assert!((ltrb[i * 4 + k] - want[k]).abs() < 1e-5);
-                assert!((d[k] - want[k] * a.strides[i]).abs() < 1e-3);
+                let w = ((i + k) % reg_max) as f32;
+                assert!((ltrb[i * 4 + k] - w).abs() < 1e-5 && (d[k] - w * a.strides[i]).abs() < 1e-3);
             }
         }
         let (bx, sc) = decode_head(&reg, &vec![0.0; a.len() * 3], &a, reg_max, 3);
@@ -474,28 +466,25 @@ mod tests {
         let mut s = 0x1234_5678u64;
         for case in 0..200 {
             let mut logits = [0.0f32; 16];
+            let scale = if case % 5 == 0 { 80.0 } else { 8.0 };
             for x in &mut logits {
                 s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                *x = ((((s >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0)
-                    * if case % 5 == 0 { 80.0 } else { 8.0 };
+                *x = ((((s >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0) * scale;
             }
             if case == 10 {
                 (logits[0], logits[15]) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
             }
             let (rm, rv, rh) = scalar_moments_and_entropy(&logits);
-            let (gm, (gm2, gv2), (gm3, gv3, gh3)) = (
-                softmax_expectation(&logits),
-                softmax_moments(&logits),
-                softmax_moments_and_entropy(&logits),
-            );
+            let gm = softmax_expectation(&logits);
+            let ((gm2, gv2), (gm3, gv3, gh3)) =
+                (softmax_moments(&logits), softmax_moments_and_entropy(&logits));
             assert_eq!((gm2.to_bits(), gv2.to_bits()), (gm3.to_bits(), gv3.to_bits()));
             assert!((gm - rm).abs() <= 1e-5 && (gm2 - rm).abs() <= 1e-5);
             assert!((gv2 - rv).abs() <= 1e-4 && (gh3 - rh).abs() <= 2e-5);
         }
         let mut inf16 = [0.0f32; 16];
         inf16[7] = f32::INFINITY;
-        for bad in [[f32::NAN; 16], inf16, [f32::NEG_INFINITY; 16]] {
-            assert!(softmax_moments_and_entropy(&bad).2.is_nan());
-        }
+        let bad16 = [[f32::NAN; 16], inf16, [f32::NEG_INFINITY; 16]];
+        assert!(bad16.iter().all(|b| softmax_moments_and_entropy(b).2.is_nan()));
     }
 }
