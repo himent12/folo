@@ -16,7 +16,27 @@ pub(super) const LABEL_CLI_DIR: &str = "folo-label";
 pub(super) const NO_TOOLS_NOTE: &str = "Do not call any tools or read any files; every image is already attached inline. Reply with one JSON object and nothing else.";
 
 const LABEL_AGENT_MD: &str = "---\nname: folo-labeler\ndescription: FOLO single-turn image labeler with native tools and customizations disabled.\nmainAgent: true\nsubagent: false\ntools:\n  - send_message\ncommandExecutionPolicy: \"off\"\ninheritMcp: false\ninheritCustomizations: false\n---\nDo not call any tools or read any files; every image is already attached inline. Reply with one JSON object and nothing else.\n";
-const STRICT_SETTINGS_JSON: &str = r#"{"agentMode":"","toolPermission":"strict","allowNonWorkspaceAccess":false,"enableTerminalSandbox":true,"permissions":{"allow":[],"ask":[],"deny":["read_file(*)","write_file(*)","command(*)","unsandboxed(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}"#;
+const STRICT_SETTINGS_JSON: &str = r#"{
+  "agentMode": "",
+  "toolPermission": "strict",
+  "allowNonWorkspaceAccess": false,
+  "enableTerminalSandbox": true,
+  "permissions": {
+    "allow": [],
+    "ask": [],
+    "deny": [
+      "read_file(*)",
+      "write_file(*)",
+      "command(*)",
+      "unsandboxed(*)",
+      "read_url(*)",
+      "execute_url(*)",
+      "download_url(*)",
+      "mcp(*)"
+    ]
+  }
+}
+"#;
 const RESTRICTED_MODES: &[&str] =
     &["strict", "default", "request-review", "request_review", "ask", "read-only", "read_only", "plan"];
 const EFFORT_IDS: &[&str] = &["thought_level", "thinking_level", "effort"];
