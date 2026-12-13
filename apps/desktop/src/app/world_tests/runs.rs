@@ -31,16 +31,18 @@ fn world_datasets_runs_models_e2e_shortcuts_and_next_selection() {
         list.iter().find(|d| d.name == "test-arena-mini").unwrap().id.clone()
     });
     h.check(|t| {
-        t.world.episodes.get(&new_ds_id).and_then(|l| l.ready()).is_some_and(|p| !p.episodes.is_empty())
+        t.world.inspector.dataset == new_ds_id
+            && t.world.inspector.page.ready().is_some_and(|p| !p.episodes.is_empty())
     });
     h.drive_settle(|t, _, cx| t.world_delete_dataset(new_ds_id, cx));
     assert_eq!(h.read(|t| t.world.datasets.ready().unwrap().datasets.len()), before_ds);
     assert!(h.read(|t| t.world.selected_dataset_id.as_deref() == Some("wds_arena")
-        && !t.world.episodes.contains_key("wds_breakout")));
+        && t.world.inspector.dataset == "wds_arena"));
     h.drive_settle(|t, _, cx| t.world_delete_dataset("wds_arena".into(), cx));
     h.check(|t| {
         t.world.selected_dataset_id.as_deref() == Some("wds_breakout")
-            && t.world.episodes.get("wds_breakout").and_then(|l| l.ready()).is_some()
+            && t.world.inspector.dataset == "wds_breakout"
+            && t.world.inspector.detail.ready().is_some()
     });
 
     // 2. Form shortcuts scoped to active tab.

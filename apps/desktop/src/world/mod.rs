@@ -2,10 +2,12 @@
 //! datasets, training runs, and trained world models).
 
 mod actions;
+mod episodes;
 mod manage;
 mod state;
 
 pub use actions::frame_key_from_url;
+pub(crate) use episodes::PAGE_SIZE as EPISODE_PAGE_SIZE;
 pub use state::{
     WORLD_ARCHS, WORLD_BPTT_OPTIONS, WORLD_DENOISE_STEPS, WORLD_ENV_OPTIONS, WORLD_EPISODES_OPTIONS,
     WORLD_EPOCHS_OPTIONS, WORLD_MEMORY_OPTIONS, WORLD_RES_OPTIONS, WORLD_SELF_FORCING_OPTIONS,

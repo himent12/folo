@@ -518,6 +518,22 @@ impl AppHarness {
         fn scene(&mut self) -> &Scene => self.app.scene(self.window.into());
         fn check_eq<T: PartialEq + Debug>(&mut self, f: impl FnOnce(&FoloApp) -> T, want: T) => assert_eq!(self.read(f), want);
     }
+    /// Run an opt-in live check with bundled icons and text so its screenshots match the app.
+    pub(crate) fn open_live(api: Arc<dyn Backend>, w: f32, h: f32, mode: Mode) -> Self {
+        let mut h = Self::open_ext(api, w, h, 1.0, mode, true, true, true);
+        h.mutate_settle(|app| app.server_mode = super::ServerMode::Local);
+        h
+    }
+
+    /// Optional output directory for manual acceptance checks against disposable servers.
+    pub(crate) fn capture_live(&mut self, scene: &str) {
+        if let Some(dir) = std::env::var_os("FOLO_DESKTOP_QA_DIR") {
+            let frame = self.app.frame(self.window.into());
+            folo_ui::raster::debug::write_png(frame, PathBuf::from(dir).join(format!("{scene}.png")))
+                .expect("write live acceptance capture");
+        }
+    }
+
     fn sim(&mut self, ev: PlatformInput) {
         self.app.simulate_input(self.window.into(), ev);
         self.app.run_until_idle();

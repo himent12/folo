@@ -1,6 +1,8 @@
 //! Deterministic app states for screenshots (`--scenario <name>`) and procedural `synth` scenes
 //! backing the in-app mock backend.
 
+mod episodes;
+
 use folo_ui::{Context, Window};
 
 use crate::app::{FoloApp, Route, RunFilter, SampleView};
@@ -315,7 +317,7 @@ pub const ALL: &[&str] = &[
     "bench-new", "bench", "bench+light", "bench+score-key", "bench-plan", "bench-design", "bench-design+proposal",
     "bench-loops", "bench-loop-new", "bench-entry", "bench-entry+light", "bench-entry+bottom",
     "bench-compare", "bench-compare+light", "bench-external", "labeling", "labeling+light", "label-job",
-    "label-job+light", "label-job+review", "label-job+image-error", "world", "world+light", "world+empty", "world+frame-error", "overview+cloud", "runs+cloud", "settings+cloud", "settings+cloud+light",
+    "label-job+light", "label-job+review", "label-job+image-error", "world", "world+light", "world+empty", "world+episodes", "world+episodes+frame-error", "world+frame-error", "overview+cloud", "runs+cloud", "settings+cloud", "settings+cloud+light",
     "settings+cloud+empty", "settings+cloud+trouble", "settings+cloud+trouble+light", "cloud-connect",
     "cloud-connect+light", "cloud-connect+rejected", "cloud-connect+remote", "cloud-connect+remote+light",
     "cloud-connect+colab", "cloud-connect+colab+light",
@@ -345,7 +347,7 @@ const SCREEN_MODIFIERS: &[(&str, &[&str])] = &[
     ("bench-compare", &["bottom", "partial"]),
     ("bench", &["score-key"]),
     ("label-job", &["review", "image-error"]),
-    ("world", &["frame-error"]),
+    ("world", &["frame-error", "episodes"]),
     ("cloud-connect", &["remote", "colab", "rejected"]),
     ("run-cloud", &["syncing", "training", "released", "no-history"]),
 ];
@@ -589,7 +591,14 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
         } else if screen == "model" && s.has("many-classes") {
             preload_many_classes(app);
         } else if screen == "world" {
-            preload_world(app, s.has("frame-error"));
+            preload_world(app, s.has("frame-error") && !s.has("episodes"));
+            if s.has("episodes") {
+                app.world.tab = crate::world::WorldTab::Datasets;
+                app.scroll_end_pending = 60;
+                if !s.empty {
+                    episodes::preload(app, s.has("frame-error"));
+                }
+            }
         }
     }
     match screen {
@@ -848,7 +857,6 @@ fn preload_world(app: &mut FoloApp, fail_last_frame: bool) {
         && let Some(first) = list.datasets.first()
     {
         app.world.selected_dataset_id = Some(first.id.clone());
-        app.world.episodes.insert(first.id.clone(), api.world_episodes(&first.id, None, 0, 24).into());
     }
     if let Ok(list) = &runs
         && let Some(first) = list.runs.first()

@@ -286,7 +286,7 @@ impl FoloApp {
         forget_unreachable(&mut l.logs);
         reset_if_unreachable(&mut l.jobs);
         reset_if_unreachable(&mut l.agents);
-        self.forget_unreachable_world();
+        self.forget_unreachable_world(cx);
         if refresh_cloud && self.cloud_on() {
             self.refresh_instances(cx);
         }

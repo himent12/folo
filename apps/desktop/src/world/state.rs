@@ -167,7 +167,7 @@ pub struct WorldState {
 
     // Datasets tab
     pub selected_dataset_id: Option<String>,
-    pub episodes: HashMap<String, Load<WorldEpisodePage>>,
+    pub(crate) inspector: super::episodes::Inspector,
     pub synth_form: Option<WorldSynthForm>,
     pub deleting_datasets: HashSet<String>,
 
@@ -220,7 +220,7 @@ impl Default for WorldState {
             session_seq: 0,
             rollout_seq: 0,
             selected_dataset_id: None,
-            episodes: HashMap::new(),
+            inspector: Default::default(),
             synth_form: None,
             deleting_datasets: HashSet::new(),
             selected_run_id: None,

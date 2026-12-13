@@ -264,6 +264,7 @@ impl FoloApp {
         if let Some((id, api)) = self.world_take_session_handle() {
             spawn_delete_world_session(api, id, cx);
         }
+        self.clear_world_episodes(cx);
         let textures = self.world.take_textures();
         if !textures.is_empty() {
             cx.defer(move |cx| {
@@ -277,7 +278,7 @@ impl FoloApp {
     }
 
     /// Resets unreachable World loads after a reconnect.
-    pub fn forget_unreachable_world(&mut self) {
+    pub fn forget_unreachable_world(&mut self, cx: &mut Context<Self>) {
         let unreachable = |e: &ApiError| e.code == "server_unreachable";
         fn reset<T>(l: &mut Load<T>, pred: fn(&ApiError) -> bool) {
             if l.error().is_some_and(pred) {
@@ -288,7 +289,14 @@ impl FoloApp {
         reset(&mut self.world.datasets, unreachable);
         reset(&mut self.world.runs, unreachable);
         reset(&mut self.world.models, unreachable);
-        self.world.episodes.retain(|_, l| !l.error().is_some_and(unreachable));
+        reset(&mut self.world.inspector.page, unreachable);
+        reset(&mut self.world.inspector.detail, unreachable);
+        reset(&mut self.world.inspector.frame, unreachable);
+        if self.route == Route::World
+            && let Some(id) = self.world.selected_dataset_id.clone()
+        {
+            self.ensure_world_episodes(&id, cx);
+        }
         self.world.run_metrics.retain(|_, l| !l.error().is_some_and(unreachable));
         self.world.eval_reports.retain(|_, l| !l.error().is_some_and(unreachable));
     }

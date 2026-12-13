@@ -286,9 +286,7 @@ pub trait Backend: Send + Sync + 'static {
         fn world_create_synthetic_dataset(&self, _req: &SyntheticWorldDataset) -> ApiResult<WorldDataset>;
         fn world_delete_dataset(&self, _id: &str) -> ApiResult<()>;
         fn world_episodes(&self, _id: &str, _split: Option<Split>, _offset: u64, _limit: u64) -> ApiResult<WorldEpisodePage>;
-        #[allow(dead_code)]
         fn world_episode(&self, _id: &str, _episode_id: &str) -> ApiResult<WorldEpisodeDetail>;
-        #[allow(dead_code)]
         fn world_episode_frame(&self, _id: &str, _episode_id: &str, _frame: u32) -> ApiResult<ImageData>;
         fn world_runs(&self) -> ApiResult<WorldRunList>;
         #[allow(dead_code)]

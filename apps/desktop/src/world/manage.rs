@@ -51,15 +51,6 @@ impl FoloApp {
         );
     }
 
-    pub fn ensure_world_episodes(&mut self, dataset_id: &str, cx: &mut Context<Self>) {
-        self.ensure_world_cached(
-            dataset_id,
-            |w| &mut w.episodes,
-            |api, id| api.world_episodes(id, None, 0, 24),
-            cx,
-        );
-    }
-
     pub fn world_open_synth_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.world.form_seq += 1;
         let name = text_input("arena-synth", "arena-custom", cx);
@@ -175,8 +166,8 @@ impl FoloApp {
                 if let Some(list) = this.world.datasets.ready_mut() {
                     list.datasets.retain(|d| d.id != id);
                 }
-                this.world.episodes.remove(&id);
                 if this.world.selected_dataset_id.as_deref() == Some(id.as_str()) {
+                    this.clear_world_episodes(cx);
                     let next =
                         this.world.datasets.ready().and_then(|l| l.datasets.first()).map(|d| d.id.clone());
                     this.world.selected_dataset_id = next.clone();

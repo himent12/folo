@@ -2,6 +2,7 @@
 //! and shared layout helpers strictly backed by `design/tokens.json` tokens.
 
 mod datasets;
+mod episodes;
 mod models;
 mod playground;
 mod runs;
