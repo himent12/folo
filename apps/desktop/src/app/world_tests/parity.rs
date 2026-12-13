@@ -306,11 +306,12 @@ fn real_server_rl_lab_round_trip() {
     let url =
         std::env::var("FOLO_RL_TEST_SERVER").expect("set FOLO_RL_TEST_SERVER to an isolated folo serve");
     let api = Arc::new(HttpBackend::new(&url));
-    let mut h = AppHarness::open_api_keys(api.clone(), 1120., 800., Mode::Dark);
+    let mut h = AppHarness::open_live(api.clone(), 1440., 1000., Mode::Dark);
     h.nav(Route::World);
     h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Rl, cx));
     h.assert_mounted(&["rl-start"]);
     assert!(h.read(|t| t.world.rl.example && t.rl_available()));
+    h.capture_live("rl-example");
     for stop in [true, false] {
         h.mutate_settle(|t| {
             t.world.rl.budget = if stop { 3 } else { 0 };
@@ -340,11 +341,13 @@ fn real_server_rl_lab_round_trip() {
         assert!(wire.world_steps > 0 && wire.actor_steps > 0 && wire.critic_steps > 0);
         assert_eq!(h.read(|t| t.world.rl.frames.len()), wire.replay.len());
         assert_eq!(result.report.as_ref().unwrap().trained_return, wire.trained_return);
+        h.capture_live("rl-completed");
         h.activate_settle("rl-next");
         assert_eq!(h.read(|t| t.world.rl.index), 1);
         h.focus("rl-step");
         h.press_settle("end");
         assert_eq!(h.read(|t| t.world.rl.index + 1), wire.replay.len());
         h.assert_mounted(&["rl-export", "rl-play"]);
+        h.capture_live("rl-last-step");
     }
 }
