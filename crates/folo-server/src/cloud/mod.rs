@@ -515,7 +515,11 @@ pub(crate) fn check_device(config: &folo_api::TrainConfig) -> Result<()> {
         if config.compute.as_ref().is_some_and(|c| c.swarm_size == 2) {
             return Ok(());
         }
-        return Err(Error::bad_request("hybrid training needs compute.swarm_size = 2"));
+        return Err(Error::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_config",
+            "hybrid training needs compute.swarm_size = 2",
+        ));
     }
     if matches!(config.device.trim().to_ascii_lowercase().as_str(), "" | "auto") {
         return Ok(());

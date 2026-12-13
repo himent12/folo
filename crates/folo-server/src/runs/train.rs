@@ -59,18 +59,28 @@ pub(super) fn execute(
             st.file.arch_override.clone(),
         )
     };
-    let mut trainer =
-        match build(e, &config, &dataset, weights, auto_batch, arch_override, hold, worker, e.stop.clone()) {
-            Ok(t) => t,
-            Err((code, msg)) => {
-                if let Ok(device) = engine::resolve(&config.device) {
-                    engine::release_gpu_memory(device);
-                }
-                e.log(LogLevel::Error, msg.clone());
-                e.state.lock().unwrap().outcome = Some((RunStatus::Failed, Some(msg), Some(code)));
-                return;
+    let mut trainer = match build(
+        e,
+        &config,
+        &dataset,
+        weights,
+        auto_batch,
+        arch_override,
+        hold,
+        worker,
+        e.stop.clone(),
+        None,
+    ) {
+        Ok(t) => t,
+        Err((code, msg)) => {
+            if let Ok(device) = engine::resolve(&config.device) {
+                engine::release_gpu_memory(device);
             }
-        };
+            e.log(LogLevel::Error, msg.clone());
+            e.state.lock().unwrap().outcome = Some((RunStatus::Failed, Some(msg), Some(code)));
+            return;
+        }
+    };
     let actual_batch = trainer.config().batch as u32;
     let device = trainer.device();
     {
@@ -113,6 +123,37 @@ pub(super) fn execute(
     engine::release_gpu_memory(device);
 }
 
+/// Hash the canonical upload stream, including split order, labels and image
+/// bytes. No archive or additional dataset copy is retained on the controller.
+pub(crate) fn pack_digest(
+    ds: &folo_data::LoadedDataset,
+    out: &mut dyn std::io::Write,
+    stopped: impl Fn() -> bool,
+) -> std::io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    struct Tee<'a> {
+        out: &'a mut dyn std::io::Write,
+        hash: Sha256,
+        stopped: &'a dyn Fn() -> bool,
+    }
+    impl std::io::Write for Tee<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if (self.stopped)() {
+                return Err(std::io::Error::other("dataset verification stopped"));
+            }
+            self.out.write_all(bytes)?;
+            self.hash.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.out.flush()
+        }
+    }
+    let mut tee = Tee { out, hash: Sha256::new(), stopped: &stopped };
+    folo_data::pack::pack(ds, &mut tee).map_err(std::io::Error::other)?;
+    Ok(tee.hash.finalize().into())
+}
+
 /// Local leader of a hybrid run. Its stop flag belongs to this attempt, so
 /// interrupting a lost peer does not latch a user stop across checkpoint retries.
 pub(crate) fn hybrid_trainer(
@@ -120,6 +161,7 @@ pub(crate) fn hybrid_trainer(
     worker: &Arc<crate::SwarmWorker>,
     device: &str,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    digest: [u8; 32],
 ) -> std::result::Result<Trainer, (String, String)> {
     let mut config = e.run().config;
     config.compute = None;
@@ -134,6 +176,7 @@ pub(crate) fn hybrid_trainer(
         &Arc::default(),
         Some(worker),
         stop,
+        Some(digest),
     )
 }
 
@@ -148,6 +191,7 @@ fn build(
     hold: &Arc<EpochHold>,
     worker: Option<&Arc<crate::SwarmWorker>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    hybrid_digest: Option<[u8; 32]>,
 ) -> std::result::Result<Trainer, (String, String)> {
     let device =
         engine::resolve(&config.device).map_err(|err| (err.body.code.to_string(), err.body.message))?;
@@ -157,6 +201,17 @@ fn build(
         .map_err(|err| ("data_error".to_string(), format!("opening the dataset {}: {err}", dataset.path)))?;
     if ds.train.is_empty() {
         return Err(("invalid_dataset".into(), "the dataset has no training images".into()));
+    }
+    if let Some(expected) = hybrid_digest {
+        let actual =
+            pack_digest(&ds, &mut std::io::sink(), || stop.load(std::sync::atomic::Ordering::Relaxed))
+                .map_err(|e| ("data_error".into(), format!("checking the hybrid dataset: {e}")))?;
+        if actual != expected {
+            return Err((
+                "data_error".into(),
+                "the dataset changed during hybrid setup. Retry with a stable dataset".into(),
+            ));
+        }
     }
     let data = TrainData {
         train: Arc::new(ds.split(Split::Train).clone()),

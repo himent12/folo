@@ -22,15 +22,23 @@ impl Exec {
             CloudPhase::Syncing,
             format!("uploading the dataset {} ({images} images, {})", d.name, size(total)),
         );
+        let hybrid = self.hybrid();
+        let mut hybrid_digest = None;
         let req = CreateUpload {
             kind: UploadKind::Dataset,
             name: d.name.clone(),
             format: DatasetFormat::Yolo,
-            fingerprint: self.fingerprint.clone(),
+            // Hybrid runs verify the exact uploaded bytes, not a metadata cache hit.
+            fingerprint: if hybrid { None } else { self.fingerprint.clone() },
             bytes: Some(total),
         };
         let (uploaded, sent) = self.upload("the dataset", client, &req, |w| {
-            folo_data::pack::pack(ds, w).map(drop).map_err(|e| std::io::Error::other(e.to_string()))
+            if hybrid {
+                hybrid_digest = Some(crate::runs::train::pack_digest(ds, w, || false)?);
+                Ok(())
+            } else {
+                folo_data::pack::pack(ds, w).map(drop).map_err(|e| std::io::Error::other(e.to_string()))
+            }
         })?;
         let dataset = uploaded.dataset.ok_or_else(|| {
             failed("cloud_sync_failed", "the worker's answer to the dataset upload has no dataset")
@@ -71,7 +79,7 @@ impl Exec {
             }
         };
         self.save();
-        Ok(Synced { dataset_id: dataset.id, model })
+        Ok(Synced { dataset_id: dataset.id, hybrid_digest, model })
     }
 
     fn upload(

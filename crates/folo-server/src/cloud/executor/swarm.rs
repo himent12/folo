@@ -326,8 +326,14 @@ impl Exec {
                 other => other,
             });
         }
-        let client = started?;
-        if self.hybrid() { self.train_hybrid(images) } else { self.train(&client) }
+        let (client, digest) = started?;
+        if self.hybrid() {
+            let digest =
+                digest.ok_or_else(|| failed("cloud_sync_failed", "missing hybrid dataset digest"))?;
+            self.train_hybrid(images, digest)
+        } else {
+            self.train(&client)
+        }
     }
 
     fn launch_group(
@@ -336,7 +342,7 @@ impl Exec {
         ds: LoadedDataset,
         size: usize,
         images: usize,
-    ) -> Result<Client, Halt> {
+    ) -> Result<(Client, Option<[u8; 32]>), Halt> {
         // In hybrid mode the primary rental is rank 1. Only the controller
         // needs the peer's endpoint, so it never exposes a local listener.
         let hybrid = self.hybrid();
@@ -392,8 +398,9 @@ impl Exec {
                 "all {size} GPUs ready. Each trains a distinct shard, GPU 1 validates and checkpoints"
             ));
         }
+        let digest = synced.hybrid_digest;
         self.start_worker_run(&client, synced)?;
-        Ok(client)
+        Ok((client, digest))
     }
 
     fn swarm_budget(&mut self) -> Result<u64, Halt> {
@@ -401,7 +408,7 @@ impl Exec {
         Ok(remaining.clamp(1, folo_api::MAX_MAX_HOURS as u64 * 3600))
     }
 
-    fn train_hybrid(&mut self, images: usize) -> Result<Outcome, Halt> {
+    fn train_hybrid(&mut self, images: usize, digest: [u8; 32]) -> Result<Outcome, Halt> {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let worker = Arc::new(crate::SwarmWorker::new(!self.core.tuning.require_gpu));
@@ -448,7 +455,7 @@ impl Exec {
                 }
                 None
             });
-            let result = crate::runs::train::hybrid_trainer(&self.entry, &worker, device, stop)
+            let result = crate::runs::train::hybrid_trainer(&self.entry, &worker, device, stop, digest)
                 .map_err(|(code, msg)| failed(&code, msg))
                 .and_then(|mut trainer| {
                     let gpu = trainer.device();

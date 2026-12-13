@@ -358,7 +358,13 @@ leader and rents one paid Colab GPU. Both train different shards. The local GPU 
 `weights/last.folo` and `weights/best.folo` directly. No incoming port is required on the controller.
 This mode uses the cloud executor, so leave GPU 0 free and keep the controller running. Stopping it
 interrupts both workers. After a crash, reopen the same data directory for cleanup and resume the run
-from its last completed epoch. A slow link can make this much slower than either GPU alone. Compare the
+from its last completed epoch. If the final checkpoint was already written, recovery recognizes the completed
+run and a resume request cannot rent another GPU for it.
+
+Keep the dataset unchanged until training ends. FOLO hashes the packed upload and checks the local
+images, labels and split order against that hash before the local trainer starts. This requires one extra
+local read. Each model block gets a size-based transfer allowance for both the download and the return
+upload, within the run deadline. A slow link can make this much slower than either GPU alone. Compare the
 logged synchronization time with the time to train a full epoch on one GPU before scheduling a long run.
 
 On a test with one RTX 4080 SUPER and one Colab L4, the first `folo-n` epoch took **412.9 seconds**.

@@ -80,12 +80,16 @@ impl Reply {
 impl Api {
     /// A client of `service` (never follows redirects so bearer keys and worker tokens cannot be forwarded).
     pub fn new(service: &'static str) -> Api {
+        Self::with_timeout(service, REQUEST_TIMEOUT)
+    }
+
+    pub(crate) fn with_timeout(service: &'static str, timeout: Duration) -> Api {
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
             .max_redirects_will_error(false)
             .timeout_connect(Some(CONNECT_TIMEOUT))
-            .timeout_global(Some(REQUEST_TIMEOUT))
+            .timeout_global(Some(timeout))
             .build()
             .into();
         Api { agent, service }

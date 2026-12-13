@@ -104,6 +104,7 @@ enum Endpoint {
 
 struct Synced {
     dataset_id: String,
+    hybrid_digest: Option<[u8; 32]>,
     model: Option<(String, bool)>,
 }
 

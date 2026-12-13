@@ -38,6 +38,10 @@ impl Exec {
         // The local trainer died with the controller. The only remote run is a
         // follower, which cannot finish or supply authoritative checkpoints.
         if self.hybrid() {
+            if self.entry.recover_completed_checkpoint() {
+                self.info("the local hybrid checkpoint completed training before the controller restarted");
+                return Ok(Outcome::plain(folo_api::RunStatus::Completed));
+            }
             return Err(Halt::Interrupted(self.phase_now()));
         }
         if self.private.recovering_preemption && self.private.instance_id.is_none() {

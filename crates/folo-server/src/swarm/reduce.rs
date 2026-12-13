@@ -83,8 +83,13 @@ fn parallel<T: Send>(
     })
 }
 
+// An 8 MiB block can take over a minute in either direction at 1 Mbit/s.
+fn transfer_grace(bytes: usize) -> Duration {
+    TRANSIENT_GRACE + Duration::from_secs(bytes as u64 / 96_000)
+}
+
 fn broadcast(group: &Group, path: &str, bytes: &[u8], stop: &AtomicBool) -> Result<()> {
-    parallel(group, stop, TRANSIENT_GRACE, |c| Ok(c.put::<bool>(path, bytes)?.then_some(())))?;
+    parallel(group, stop, transfer_grace(bytes.len()), |c| Ok(c.put::<bool>(path, bytes)?.then_some(())))?;
     Ok(())
 }
 
@@ -94,10 +99,7 @@ pub(super) fn average(group: &Group, block: Block, values: &mut [f32], stop: &At
         block.epoch, block.batch, block.part, block.layout, block.images
     );
     let len = values.len() * 4;
-    // A tunnel can deliver an 8 MiB response at ~1 Mbit/s. Allow time for
-    // the payload as well as retries, still bounded by both absolute deadlines.
-    let grace = TRANSIENT_GRACE + Duration::from_secs(len as u64 / 96_000);
-    let inputs = parallel(group, stop, grace, |c| {
+    let inputs = parallel(group, stop, transfer_grace(len), |c| {
         let (_, bytes) = c.get_bytes_limited(&path, len as u64)?;
         Ok((!bytes.is_empty()).then_some(bytes))
     })?;
@@ -158,6 +160,14 @@ pub(super) fn finish(group: &Group, boundary: &Boundary, stop: &AtomicBool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_blocks_get_transfer_time_in_both_directions() {
+        assert_eq!(transfer_grace(4096), TRANSIENT_GRACE);
+        let grace = transfer_grace(super::super::BLOCK_BYTES);
+        assert!(grace >= TRANSIENT_GRACE + Duration::from_secs(68));
+        assert!(grace <= Duration::from_secs(120));
+    }
 
     #[test]
     fn a_stalled_first_request_is_bounded_by_the_remaining_run_budget() {
