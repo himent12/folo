@@ -5,29 +5,34 @@ use std::sync::Arc;
 
 use super::data::IMAGE_PAGE;
 use super::previews::PREVIEW_PAGE;
-use super::test_helpers::{AppHarness, down_err, is_ready, quads_in, rect_of, sec, sp, sprites_in};
+use super::test_helpers::{
+    AppHarness, api_err, down_err, err_load, is_ready, map_err, quad_rects, sec, sprites_in,
+};
 use super::{DsTab, FoloApp, Route, ServerMode};
 use crate::api::mock::MockBackend;
-use crate::api::{ApiError, ImageQuery, IssueCounts, Label, Split, SplitsExt};
+use crate::api::{ImageQuery, IssueCounts, Label, Split, SplitsExt};
 use crate::store::{ImgKey, ImgKind, Load};
 use crate::ui::Tone;
 
 const BIG_ID: &str = "ds_8f2c";
 
 fn loaded_all(t: &FoloApp) -> bool {
-    matches!((t.img_len(BIG_ID), t.ds_total(BIG_ID)), (Some(n), Some(total)) if n == total)
+    matches!((t.img_len(BIG_ID), t.ds_total(BIG_ID)), (Some(n), Some(tot)) if n == tot)
         && !t.images_pending(BIG_ID)
         && t.failed_image_page(BIG_ID).is_none()
 }
 fn fail_p2(api: &MockBackend, code: &'static str, msg: &'static str, transient: bool) {
-    api.fail_images_from_with(IMAGE_PAGE, ApiError::new(code, msg), transient);
+    api.fail_images_from_with(IMAGE_PAGE, api_err(code, msg), transient);
+}
+fn first_offset(api: &MockBackend, since: usize) -> Option<u32> {
+    api.image_lists()[since..].first().map(|(_, q)| q.offset)
 }
 
 #[test]
 fn large_dataset_paging_retries_sample_jump_and_card_previews() {
     let (_, mut h) = AppHarness::open_big_ds(BIG_ID, 100_000);
-    h.drive(|t, _, cx| t.ensure_dataset(BIG_ID, cx));
-    h.drive(|t, _, _| {
+    h.ensure_ds(BIG_ID);
+    h.act(|t, _| {
         let ds = t.ds(BIG_ID).clone();
         assert_eq!(t.img_len(BIG_ID), Some(ds.splits.total()));
         t.ds_split = Some(Split::Val);
@@ -35,27 +40,20 @@ fn large_dataset_paging_retries_sample_jump_and_card_previews() {
     });
 
     let (api, mut h) = AppHarness::open_big_ds(BIG_ID, 25_000);
-    let second =
-        h.hold_two(&api, "images", false, |h| h.update(|t, _, cx| t.ensure_dataset(BIG_ID, cx)), "img");
-    h.update(|t, _, cx| {
+    let second = h.hold_two(&api, "images", false, |h| h.upd_cx(|t, cx| t.ensure_dataset(BIG_ID, cx)), "img");
+    h.upd_cx(|t, cx| {
         assert!(t.img_len(BIG_ID) == Some(u64::from(IMAGE_PAGE)) && t.images_pending(BIG_ID));
         t.store.images.remove(BIG_ID);
         t.ensure_dataset(BIG_ID, cx);
     });
     h.release(second);
-    h.read(|t| {
-        assert_eq!(
-            t.img_len(BIG_ID).expect("loaded images after releasing held page"),
-            t.ds_total(BIG_ID).expect("loaded dataset summary after releasing held page")
-        );
-        assert!(!t.images_pending(BIG_ID));
-    });
+    h.check(loaded_all);
 
     for remove_mid in [false, true] {
         let (api, mut h) = AppHarness::open_big_ds(BIG_ID, 25_000);
         api.fail_images_once_from(IMAGE_PAGE);
-        h.drive(|t, _, cx| t.ensure_dataset(BIG_ID, cx));
-        h.drive(|t, _, _| {
+        h.ensure_ds(BIG_ID);
+        h.act(|t, _| {
             assert!(t.img_len(BIG_ID) == Some(u64::from(IMAGE_PAGE)) && t.images_pending(BIG_ID));
             if remove_mid {
                 t.store.images.remove(BIG_ID);
@@ -65,23 +63,16 @@ fn large_dataset_paging_retries_sample_jump_and_card_previews() {
             api.fail_images_once_from(IMAGE_PAGE);
         }
         h.advance(sec(5));
-        h.read(|t| {
-            assert!(!t.images_pending(BIG_ID));
-            if remove_mid {
-                assert!(!t.store.images.contains_key(BIG_ID));
-            } else {
-                assert_eq!(
-                    t.img_len(BIG_ID).expect("loaded images after transient failure retry"),
-                    t.ds_total(BIG_ID).expect("loaded dataset summary after transient failure retry")
-                );
-            }
+        h.check(|t| {
+            !t.images_pending(BIG_ID)
+                && if remove_mid { !t.store.images.contains_key(BIG_ID) } else { loaded_all(t) }
         });
     }
 
     let (api, mut h) = AppHarness::open_big_ds(BIG_ID, 25_000);
-    h.drive(|t, _, cx| t.ensure_dataset(BIG_ID, cx));
+    h.ensure_ds(BIG_ID);
     let want = format!("img_{}", h.read(|t| t.ds_total(BIG_ID).unwrap()));
-    h.drive(|t, _, _| t.store.images.remove(BIG_ID));
+    h.act(|t, _| t.store.images.remove(BIG_ID));
     let want_c = want.clone();
     let second = h.hold_two(
         &api,
@@ -91,16 +82,10 @@ fn large_dataset_paging_retries_sample_jump_and_card_previews() {
         "smp",
     );
     h.frame();
-    assert_eq!(h.update(|t, _, _| t.inspector.as_ref().unwrap().want.clone()), Some(want.clone()));
+    assert_eq!(h.upd(|t| t.insp().want.clone()), Some(want.clone()));
     h.release(second);
     h.frame();
-    h.read(|t| {
-        let i = t.inspector.as_ref().unwrap();
-        assert!(
-            i.want.is_none()
-                && t.filtered_image(BIG_ID, i.index).map(|m| m.id.as_str()) == Some(want.as_str())
-        );
-    });
+    h.assert_insp(BIG_ID, &want);
 
     let (api, mut h) = AppHarness::open_big_ds(BIG_ID, 25_000);
     let asked = || -> Vec<ImageQuery> {
@@ -112,9 +97,9 @@ fn large_dataset_paging_retries_sample_jump_and_card_previews() {
     h.check(|t| t.card_images(BIG_ID, 4).len() == 4 && t.img_len(BIG_ID).is_none());
     h.nav(Route::Dataset(BIG_ID.into()));
     let total = h.read(|t| {
-        let total = t.store.dataset_summary(BIG_ID).unwrap().splits.total();
-        assert!(t.img_len(BIG_ID) == Some(total) && !t.images_pending(BIG_ID));
-        total
+        let tot = t.store.dataset_summary(BIG_ID).unwrap().splits.total();
+        assert!(t.img_len(BIG_ID) == Some(tot) && !t.images_pending(BIG_ID));
+        tot
     });
     let pages = total.div_ceil(u64::from(IMAGE_PAGE)) as usize;
     assert!(asked().len() == 1 + pages && asked()[1].offset == 0);
@@ -164,12 +149,12 @@ fn later_page_errors_backoff_revision_revalidation_mid_paging_drop_and_inspector
     h.advance(sec(60));
     assert_eq!(api.image_lists().len(), calls);
     api.clear_fail_images();
-    h.drive(|t, _, cx| t.retry_failed_image_page(BIG_ID, cx));
+    h.act(|t, cx| t.retry_failed_image_page(BIG_ID, cx));
     h.check(loaded_all);
 
     let (api, mut h) = AppHarness::open_big_ds(BIG_ID, 25_000);
     api.fail_images_from_with(IMAGE_PAGE, down_err(), false);
-    h.drive(|t, _, cx| t.ensure_dataset(BIG_ID, cx));
+    h.ensure_ds(BIG_ID);
     assert_eq!(api.image_lists().len(), 2);
     for (wait_s, expect) in [(3u64, 3usize), (6, 4), (12, 5)] {
         h.advance_idle(sec(wait_s - 1));
@@ -181,90 +166,77 @@ fn later_page_errors_backoff_revision_revalidation_mid_paging_drop_and_inspector
     h.advance_idle(sec(60));
     assert_eq!(api.image_lists().len(), 5);
     api.clear_fail_images();
-    h.drive(|t, _, cx| t.reconnected(cx));
+    h.reconnected();
     h.check(loaded_all);
 
     let (api, mut h) = AppHarness::open_big_ds(BIG_ID, 25_000);
     api.set_dataset_revision(BIG_ID, Some("rev-1"));
-    api.fail_images_from_with(
-        IMAGE_PAGE,
-        ApiError::new("service_unavailable", "Busy").with_status(503),
-        true,
-    );
-    h.drive(|t, _, cx| t.ensure_dataset(BIG_ID, cx));
+    api.fail_images_from_with(IMAGE_PAGE, api_err("service_unavailable", "Busy").with_status(503), true);
+    h.ensure_ds(BIG_ID);
     h.check(|t| t.images_pending(BIG_ID) && t.failed_image_page(BIG_ID).is_none());
     let before = api.image_lists().len();
     api.set_dataset_revision(BIG_ID, Some("rev-2"));
     h.advance(sec(3));
     h.check(loaded_all);
-    assert_eq!(api.image_lists()[before..].first().map(|(_, q)| q.offset), Some(0));
+    assert_eq!(first_offset(&api, before), Some(0));
 
     let (api2, mut h2) = AppHarness::open_big_ds(BIG_ID, 25_000);
-    api2.fail_images_from_with(IMAGE_PAGE, ApiError::new("http_error", "HTTP 404").with_status(404), false);
-    h2.drive(|t, _, cx| t.ensure_dataset(BIG_ID, cx));
+    api2.fail_images_from_with(IMAGE_PAGE, api_err("http_error", "HTTP 404").with_status(404), false);
+    h2.ensure_ds(BIG_ID);
     h2.advance_idle(sec(30));
     assert_eq!(api2.image_lists().len(), 2);
     h2.check_eq(|t| t.failed_image_page(BIG_ID).and_then(|f| f.error.status), Some(404));
 
-    for (new_rev, expected_offset) in [(None, IMAGE_PAGE), (Some("rev-2"), 0)] {
+    for (new_rev, want_off) in [(None, IMAGE_PAGE), (Some("rev-2"), 0)] {
         let (api, mut h) = AppHarness::open_big_ds(BIG_ID, 25_000);
         api.set_dataset_revision(BIG_ID, Some("rev-1"));
         fail_p2(&api, "permission_denied", "Denied", false);
-        h.drive(|t, _, cx| t.ensure_dataset(BIG_ID, cx));
+        h.ensure_ds(BIG_ID);
         let before = api.image_lists().len();
         api.clear_fail_images();
         if let Some(rev) = new_rev {
             api.set_dataset_revision(BIG_ID, Some(rev));
         }
-        h.drive(|t, _, cx| t.retry_failed_image_page(BIG_ID, cx));
-        assert_eq!(api.image_lists()[before..].first().map(|(_, q)| q.offset), Some(expected_offset));
+        h.act(|t, cx| t.retry_failed_image_page(BIG_ID, cx));
+        assert_eq!(first_offset(&api, before), Some(want_off));
     }
 
     let (api, mut h) = AppHarness::open_big_ds(BIG_ID, 25_000);
     fail_p2(&api, "dataset_not_found", "Gone", false);
     let second =
-        h.hold_two(&api, "images", false, |h| h.update(|t, _, cx| t.ensure_dataset(BIG_ID, cx)), "paging");
-    h.update(|t, _, _| t.store.images.remove(BIG_ID));
+        h.hold_two(&api, "images", false, |h| h.upd_cx(|t, cx| t.ensure_dataset(BIG_ID, cx)), "paging");
+    h.upd(|t| t.store.images.remove(BIG_ID));
     h.release(second);
     h.check(|t| t.failed_image_page(BIG_ID).is_none() && !t.images_pending(BIG_ID));
 
-    // Inspector keeps requested image on failed page and recovers on Retry button click.
     let (api, mut h) = AppHarness::open_big_ds(BIG_ID, 25_000);
     fail_p2(&api, "permission_denied", "Denied", false);
     let want = format!("img_{}", IMAGE_PAGE + 50);
-    h.drive_settle(|t, w, cx| t.open_sample(BIG_ID.into(), want.clone(), "run_x".into(), w, cx));
+    h.open_sample(BIG_ID, &want, "run_x");
     h.assert_keys(&["insp-page-retry"]);
-    let (ov_bg, acc_bg) =
-        h.drive(|_, _, cx| (crate::theme::theme(cx).bg_overlay, crate::theme::theme(cx).accent_fill()));
+    let (ov_bg, acc_bg) = h.theme(|t| (t.bg_overlay, t.accent_fill()));
     let (rx, ry) = {
         let sc = h.scene();
-        let card = quads_in(sc, |q| q.background.solid == ov_bg && sp(q.bounds.size.width) >= 400.)[0].bounds;
-        let (_, cy0, _, cy1) = rect_of(card);
+        let (_, cy0, _, cy1) =
+            quad_rects(sc, |q, (x, _, r, _)| q.background.solid == ov_bg && r - x >= 400.)[0];
         assert!(cy0 >= 0. && cy1 <= 800.);
-        let retry =
-            quads_in(sc, |q| q.background.solid == acc_bg && (cy0..=cy1).contains(&sp(q.bounds.origin.y)))
+        let (x, y, r, b) =
+            *quad_rects(sc, |q, (_, y, _, _)| q.background.solid == acc_bg && (cy0..=cy1).contains(&y))
                 .last()
-                .unwrap()
-                .bounds;
-        (sp(retry.center().x), sp(retry.center().y))
+                .unwrap();
+        ((x + r) * 0.5, (y + b) * 0.5)
     };
-    h.check_eq(|t| t.inspector.as_ref().unwrap().want.clone(), Some(want.clone()));
+    h.check_eq(|t| t.insp().want.clone(), Some(want.clone()));
     api.clear_fail_images();
     h.click_n(rx, ry, 1);
     h.settle();
-    h.read(|t| {
-        let insp = t.inspector.as_ref().unwrap();
-        assert!(
-            insp.want.is_none()
-                && t.filtered_image(BIG_ID, insp.index).map(|m| m.id.as_str()) == Some(want.as_str())
-        );
-    });
+    h.assert_insp(BIG_ID, &want);
 }
 
 #[test]
 fn dataset_warnings_synth_tabs_card_folder_health_and_last_known_counts() {
     let mut h = AppHarness::open();
-    h.drive(|t, _, cx| {
+    h.act(|t, cx| {
         let mut ds = t.ds_list()[0].clone();
         (ds.id, ds.name, ds.splits) = ("ds_0000".into(), "broken".into(), Default::default());
         t.dataset_added(ds, "Added", cx);
@@ -302,9 +274,9 @@ fn dataset_warnings_synth_tabs_card_folder_health_and_last_known_counts() {
     assert!(
         !h.focus_keys().iter().any(|k| k == "ds-tile" || k.starts_with("ds-class-") || k == "ds-empty-tile")
     );
-    h.notify_settle(|t, _| t.ds_tab = DsTab::Statistics);
+    h.set_ds_tab(DsTab::Statistics);
     h.assert_keys(&["ds-empty-tile", "ds-health"]);
-    h.notify_settle(|t, _| (t.ds_tab, t.ds_empty_of) = (DsTab::Images, Some("ds_3b91".into())));
+    h.mutate_settle(|t| (t.ds_tab, t.ds_empty_of) = (DsTab::Images, Some("ds_3b91".into())));
     h.assert_keys(&["ds-empty-chip"]);
 
     let clean_id = h.read(|t| t.ds_list().iter().find(|d| d.id != "ds_3b91").unwrap().id.clone());
@@ -314,24 +286,20 @@ fn dataset_warnings_synth_tabs_card_folder_health_and_last_known_counts() {
             && t.store.issues.contains_key(&clean_id)
     });
 
-    // Card follows its folder away & back and paints full tooltip.
     let (api, mut h) = AppHarness::open_mock();
     let (id, format) = h.read(|t| (t.ds_list()[0].id.clone(), Label::label(&t.ds_list()[0].format)));
     let card = |h: &mut AppHarness| {
         h.settle();
         h.read(|t| t.dataset_card_badge(t.store.dataset_summary(&id).unwrap()))
     };
-    let warning_badges = |h: &mut AppHarness| {
-        let fill = h.drive_settle(|t, w, cx| {
-            t.navigate(Route::Datasets, w, cx);
-            crate::theme::theme(cx).warning_muted
-        });
-        h.settle();
-        quads_in(h.scene(), |q| q.background.solid == fill).len()
+    let warn_badges = |h: &mut AppHarness| {
+        h.nav(Route::Datasets);
+        let fill = h.theme(|t| t.warning_muted);
+        quad_rects(h.scene(), |q, _| q.background.solid == fill).len()
     };
     h.nav(Route::Overview);
     assert_eq!(card(&mut h), (format, Tone::Neutral, None));
-    let healthy = warning_badges(&mut h);
+    let healthy = warn_badges(&mut h);
 
     api.break_dataset(&id, "path_not_found", "Dataset folder not found: D:/data/shapes");
     h.nav(Route::Datasets);
@@ -340,19 +308,19 @@ fn dataset_warnings_synth_tabs_card_folder_health_and_last_known_counts() {
         card(&mut h),
         ("Folder missing", Tone::Warning, Some("Dataset folder not found: D:/data/shapes".into()))
     );
-    assert_eq!(warning_badges(&mut h), healthy + 1);
+    assert_eq!(warn_badges(&mut h), healthy + 1);
 
     h.nav(Route::Dataset(id.clone()));
     h.assert_keys(&["ds-problem-retry", "ds-problem-delete"]);
     h.assert_no_keys(&["ds-detail-retry-settings"]);
 
     api.mend_dataset(&id);
-    h.notify_settle(|t, _| {
+    h.mutate_settle(|t| {
         t.ds_recheck.insert(id.clone());
     });
-    h.check(|t| is_ready(&t.store.dataset, &id));
+    h.check(|t| t.ds_ready(&id));
     h.nav(Route::Overview);
-    assert!(card(&mut h) == (format, Tone::Neutral, None) && warning_badges(&mut h) == healthy);
+    assert!(card(&mut h) == (format, Tone::Neutral, None) && warn_badges(&mut h) == healthy);
 
     api.break_dataset(&id, "invalid_dataset", "no images found");
     h.nav(Route::Datasets);
@@ -380,7 +348,6 @@ fn dataset_warnings_synth_tabs_card_folder_health_and_last_known_counts() {
         ts > short.len() as i64 / 2 && tl - ts == extra.chars().filter(|c| !c.is_whitespace()).count() as i64
     );
 
-    // Fresh app: missing folder counts only as last known.
     let (api, mut h) = AppHarness::open_mock();
     let (id, all, its) = h.read(|t| {
         let l = t.ds_list();
@@ -409,7 +376,7 @@ fn stale_dataset_reads_relists_issue_checks_pixel_forgets_and_reconnect_rechecks
     for first_broken in [true, false] {
         let (api, mut h) = AppHarness::open_mock();
         let id = h.first_ds();
-        h.drive_settle(|t, _, cx| t.ensure_dataset(&id, cx));
+        h.act_settle(|t, cx| t.ensure_dataset(&id, cx));
         let set = |b: bool| {
             if b { api.break_dataset(&id, "path_not_found", "missing") } else { api.mend_dataset(&id) }
         };
@@ -419,12 +386,11 @@ fn stale_dataset_reads_relists_issue_checks_pixel_forgets_and_reconnect_rechecks
             t.ensure_dataset(&id, cx);
         });
         set(!first_broken);
-        h.step_held(1, |t, _, cx| {
+        h.step_cx(1, |t, cx| {
             t.ds_recheck.insert(id.clone());
             t.ensure_dataset(&id, cx);
         });
-        let is_err =
-            |h: &mut AppHarness| h.update(|t, _, _| t.store.dataset.get(&id).map(|l| l.error().is_some()));
+        let is_err = |h: &mut AppHarness| h.upd(|t| t.store.dataset.get(&id).map(|l| l.error().is_some()));
         assert_eq!(is_err(&mut h), Some(!first_broken));
         h.release(first);
         assert_eq!(is_err(&mut h), Some(!first_broken));
@@ -432,8 +398,8 @@ fn stale_dataset_reads_relists_issue_checks_pixel_forgets_and_reconnect_rechecks
 
     let mut h = AppHarness::open();
     let id = h.first_ds();
-    h.drive(|t, _, cx| t.ensure_dataset(&id, cx));
-    let total = h.drive(|t, _, _| {
+    h.ensure_ds(&id);
+    let total = h.act(|t, _| {
         let real = t.ds(&id).clone();
         let mut old = real.clone();
         old.splits.train += 1;
@@ -441,12 +407,15 @@ fn stale_dataset_reads_relists_issue_checks_pixel_forgets_and_reconnect_rechecks
         let list = t.imgs_mut(&id);
         let extra = list.last().cloned().unwrap();
         list.push(extra);
-        t.store.issues.insert(id.clone(), Load::Failed(ApiError::new("old", "old")));
+        t.store.issues.insert(id.clone(), err_load("old", "old"));
         real.splits.total()
     });
     h.nav(Route::Datasets);
-    h.check(|t| t.ds_total(&id) == Some(total) && !t.store.images.contains_key(&id));
-    h.check(|t| t.store.issues.get(&id).is_none_or(|l| l.error().is_none_or(|e| e.code != "old")));
+    h.check(|t| {
+        t.ds_total(&id) == Some(total)
+            && !t.store.images.contains_key(&id)
+            && map_err(&t.store.issues, &id) != Some("old")
+    });
     h.nav(Route::Dataset(id.clone()));
     h.check_eq(|t| t.img_len(&id), Some(total));
 
@@ -457,34 +426,31 @@ fn stale_dataset_reads_relists_issue_checks_pixel_forgets_and_reconnect_rechecks
         t.store.issues.remove(id);
         t.ensure_issues(id, cx);
     });
-    h.step_held(1, |t, _, cx| {
+    h.step_cx(1, |t, cx| {
         t.forget_dataset_contents(id, cx);
         t.ensure_issues(id, cx);
     });
-    assert!(h.update(|t, _, _| is_ready(&t.store.issues, id)));
-    h.update(|t, _, _| t.store.issues.insert(id.into(), Load::Ready(IssueCounts::default())));
+    assert!(h.upd(|t| is_ready(&t.store.issues, id)));
+    h.upd(|t| t.store.issues.insert(id.into(), Load::Ready(IssueCounts::default())));
     h.release(old);
-    assert_eq!(h.update(|t, _, _| t.store.issues.get(id).and_then(|l| l.ready()).map(|c| c.error)), Some(0));
+    assert_eq!(h.upd(|t| t.store.issues.get(id).and_then(|l| l.ready()).map(|c| c.error)), Some(0));
 
     let key = ImgKey { dataset: id.into(), image: "img_1".into(), kind: ImgKind::Thumb };
     let (a, b) = (api.hold("pixels ds_3b91 img_1"), api.hold("pixels ds_3b91 img_1"));
-    h.step_held(1, |t, _, cx| {
-        t.forget_dataset_contents(id, cx);
-        assert!(t.image(id, "img_1", ImgKind::Thumb, cx).is_none());
-    });
-    a.wait_held();
-    h.step_held(2, |t, _, cx| {
-        t.forget_dataset_contents(id, cx);
-        assert!(t.image(id, "img_1", ImgKind::Thumb, cx).is_none());
-    });
-    b.wait_held();
+    for (n, held) in [(1, &a), (2, &b)] {
+        h.step_cx(n, |t, cx| {
+            t.forget_dataset_contents(id, cx);
+            assert!(t.image(id, "img_1", ImgKind::Thumb, cx).is_none());
+        });
+        held.wait_held();
+    }
     drop(a);
     h.app.run_until_held(1);
-    assert_eq!(h.update(|t, _, _| t.slot_state(&key)), "loading");
+    assert_eq!(h.upd(|t| t.slot_state(&key)), "loading");
     h.release(b);
-    assert_eq!(h.update(|t, _, _| t.slot_state(&key)), "ready");
+    assert_eq!(h.upd(|t| t.slot_state(&key)), "ready");
 
-    h.drive(|t, _, cx| {
+    h.act(|t, cx| {
         t.store.dataset.insert(id.into(), Load::Failed(down_err()));
         t.ds_recheck.insert(id.into());
         t.reconnected(cx);
@@ -492,5 +458,5 @@ fn stale_dataset_reads_relists_issue_checks_pixel_forgets_and_reconnect_rechecks
         t.ensure_dataset(id, cx);
         assert!(t.ds_read_seq == before + 1 && !t.ds_recheck.contains(id));
     });
-    h.check(|t| is_ready(&t.store.dataset, id));
+    h.check(|t| t.ds_ready(id));
 }

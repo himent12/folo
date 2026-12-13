@@ -12,66 +12,48 @@ use folo_ui::{
     size,
 };
 
-use super::test_helpers::{AppHarness, open_view, quads_in, rect_of, sp, sprites_in};
-use super::{Drag, Route, ServerMode};
+use super::test_helpers::{AppHarness, open_view, px_rect, quad_rects, quads_in, rect_of, sp, sprites_in};
+use super::{Drag, FoloApp, Route, ServerMode};
 use crate::bench::BenchTab;
 use crate::theme::{Mode, Theme, alpha, theme};
 
 const BACKDROP: (f32, f32) = (1200., 700.);
-const SYNTH_BUTTON: (f32, f32) = (1050., 84.);
-
-fn datasets() -> AppHarness {
-    let mut h = AppHarness::open();
-    h.drive_frame(|t, w, cx| {
-        t.server_mode = ServerMode::Local;
-        t.navigate(Route::Datasets, w, cx);
-    });
-    h
-}
-fn synth_open(h: &mut AppHarness) -> bool {
-    h.read(|t| t.synth.is_some())
-}
-fn caption_at(h: &mut AppHarness, x: f32) -> Option<WindowControlArea> {
-    h.mouse_move(x, super::titlebar::TITLEBAR / 2., false);
-    h.drive(|_, w, _| w.hit_test_window_control())
-}
-fn palette_with(text: &str) -> AppHarness {
-    let mut h = AppHarness::open_keys(1280., 800., Mode::Dark);
-    let text = text.to_string();
-    h.drive_frame(move |t, w, cx| {
-        t.open_palette(w, cx);
-        t.set_text(&t.palette.as_ref().unwrap().input, text, cx);
-    });
-    h.press("end");
-    h
-}
-fn field(h: &mut AppHarness) -> (String, Range<usize>) {
-    h.drive(|t, _, cx| {
-        let input = t.palette.as_ref().unwrap().input.read(cx);
-        (input.text().to_string(), input.selection())
-    })
-}
+const SYNTH_BTN: (f32, f32) = (1050., 84.);
+const TB: f32 = super::titlebar::TITLEBAR;
 
 #[test]
 fn overlay_press_double_click_confirmation_breadcrumb_and_scrim_guards() {
-    // 1. Synth dialog double/triple click & backdrop guards.
+    let datasets = || {
+        let mut h = AppHarness::open();
+        h.drive_frame(|t, w, cx| {
+            t.server_mode = ServerMode::Local;
+            t.navigate(Route::Datasets, w, cx);
+        });
+        h
+    };
+    let synth_open = |h: &mut AppHarness| h.read(|t| t.synth.is_some());
+    let caption = |h: &mut AppHarness, x: f32| {
+        h.mouse_move(x, TB / 2., false);
+        h.drive(|_, w, _| w.hit_test_window_control())
+    };
+
     let mut h = datasets();
-    for (pt, count, open) in [
-        (SYNTH_BUTTON, 1, true),
-        (SYNTH_BUTTON, 2, true),
-        (SYNTH_BUTTON, 3, true),
+    for (pt, n, open) in [
+        (SYNTH_BTN, 1, true),
+        (SYNTH_BTN, 2, true),
+        (SYNTH_BTN, 3, true),
         (BACKDROP, 1, false),
-        (SYNTH_BUTTON, 1, true),
-        (SYNTH_BUTTON, 2, true),
+        (SYNTH_BTN, 1, true),
+        (SYNTH_BTN, 2, true),
     ] {
-        h.click_n(pt.0, pt.1, count);
+        h.click_n(pt.0, pt.1, n);
         assert_eq!(synth_open(&mut h), open);
     }
 
     let mut h = datasets();
-    h.drive_frame(|t, w, cx| t.open_synth(w, cx));
-    for (count, open) in [(1, false), (2, false), (1, true)] {
-        h.click_n(SYNTH_BUTTON.0, SYNTH_BUTTON.1, count);
+    h.open_synth();
+    for (n, open) in [(1, false), (2, false), (1, true)] {
+        h.click_n(SYNTH_BTN.0, SYNTH_BTN.1, n);
         assert_eq!(synth_open(&mut h), open);
     }
 
@@ -86,7 +68,7 @@ fn overlay_press_double_click_confirmation_breadcrumb_and_scrim_guards() {
     }
 
     let mut h = datasets();
-    h.drive_frame(|t, w, cx| t.open_synth(w, cx));
+    h.open_synth();
     h.mouse_down(640., 400., 1);
     h.frame();
     assert!(synth_open(&mut h));
@@ -94,21 +76,20 @@ fn overlay_press_double_click_confirmation_breadcrumb_and_scrim_guards() {
     assert!(!synth_open(&mut h));
     h.mouse_up(640., 400., 1);
     h.frame();
-    h.click_n(SYNTH_BUTTON.0, SYNTH_BUTTON.1, 2);
+    h.click_n(SYNTH_BTN.0, SYNTH_BTN.1, 2);
     assert!(synth_open(&mut h));
 
     let mut h = datasets();
     h.focus("ds-synth");
-    h.drive_frame(|t, w, cx| t.open_synth(w, cx));
-    for count in [1, 2] {
-        h.mouse_down(BACKDROP.0, BACKDROP.1, count);
-        h.mouse_up(BACKDROP.0, BACKDROP.1, count);
-        assert!(!synth_open(&mut h) && h.is_focused("ds-synth"));
+    h.open_synth();
+    for n in [1, 2] {
+        h.mouse_down(BACKDROP.0, BACKDROP.1, n);
+        h.mouse_up(BACKDROP.0, BACKDROP.1, n);
+        assert!(!synth_open(&mut h));
+        h.assert_focused("ds-synth");
     }
 
-    // 2. Palette, Delete confirmation, and breadcrumb press guards.
-    let mut h = AppHarness::open_keys(1280., 800., Mode::Dark);
-    h.nav(Route::Runs);
+    let mut h = AppHarness::keys_on(1280., 800., Mode::Dark, Route::Runs);
     h.click_n(BACKDROP.0, BACKDROP.1, 1);
     h.press("ctrl-k");
     h.check(|t| t.palette.is_some());
@@ -117,30 +98,25 @@ fn overlay_press_double_click_confirmation_breadcrumb_and_scrim_guards() {
 
     let mut h = AppHarness::open();
     h.drive_frame(|t, w, cx| t.navigate(Route::Run("run_52e8".into()), w, cx));
-    let raised = h.drive(|_, _, cx| theme(cx).bg_raised);
-    let del = quads_in(h.scene(), |q| {
-        let (x, y, _, b) = rect_of(q.bounds);
+    let raised = h.theme(|t| t.bg_raised);
+    let del = quad_rects(h.scene(), |q, (x, y, _, b)| {
         q.background.solid == raised
             && (40. ..=140.).contains(&y)
             && x >= 240.
             && (24. ..=36.).contains(&(b - y))
     })
     .into_iter()
-    .min_by(|a, b| {
-        (sp(a.bounds.origin.y).round() as i32)
-            .cmp(&(sp(b.bounds.origin.y).round() as i32))
-            .then_with(|| sp(a.bounds.origin.x).total_cmp(&sp(b.bounds.origin.x)))
-    })
-    .map(|q| (sp(q.bounds.center().x), sp(q.bounds.center().y)))
+    .min_by(|a, b| (a.1.round() as i32).cmp(&(b.1.round() as i32)).then_with(|| a.0.total_cmp(&b.0)))
+    .map(|(x, y, r, b)| ((x + r) * 0.5, (y + b) * 0.5))
     .expect("Delete button painted");
     h.click_n(del.0, del.1, 1);
     h.check(|t| t.confirm_delete.is_some());
-    let body = h.read(|t| t.dialog_scroll.bounds());
-    let confirm = (f32::from(body.right()) - 28., f32::from(body.bottom()) + 22.);
+    let (_, _, br, bb) = px_rect(h.read(|t| t.dialog_scroll.bounds()));
+    let confirm = (br - 28., bb + 22.);
     h.click_n(confirm.0, confirm.1, 2);
-    h.check(|t| t.confirm_delete.is_some() && t.store.run("run_52e8").is_some());
+    h.check(|t| t.confirm_delete.is_some() && t.has_run("run_52e8"));
     h.click_n(confirm.0, confirm.1, 1);
-    h.check(|t| t.confirm_delete.is_none() && t.store.run("run_52e8").is_none());
+    h.check(|t| t.confirm_delete.is_none() && !t.has_run("run_52e8"));
 
     let mut h = AppHarness::open();
     let page = Route::Dataset("ds_3b91".into());
@@ -155,31 +131,24 @@ fn overlay_press_double_click_confirmation_breadcrumb_and_scrim_guards() {
     let from = crate::theme::size::SIDEBAR as i32 + 2;
     let band = (from..1280)
         .step_by(2)
-        .find(|&x| caption_at(&mut h, x as f32) == Some(WindowControlArea::Drag))
+        .find(|&x| caption(&mut h, x as f32) == Some(WindowControlArea::Drag))
         .unwrap();
-    let crumb =
-        ((band..1280).step_by(2).find(|&x| caption_at(&mut h, x as f32).is_none()).unwrap() + 4) as f32;
-    h.drive(|t, _, _| t.kb = true);
-    h.click_n(crumb, super::titlebar::TITLEBAR / 2., 1);
+    let crumb = ((band..1280).step_by(2).find(|&x| caption(&mut h, x as f32).is_none()).unwrap() + 4) as f32;
+    h.act(|t, _| t.kb = true);
+    h.click_n(crumb, TB / 2., 1);
     h.check_eq(|t| (t.route.clone(), t.kb), (Route::Datasets, false));
     to_page(&mut h);
-    h.drive_frame(|t, w, cx| t.open_synth(w, cx));
-    h.click_n(crumb, super::titlebar::TITLEBAR + 12., 1);
+    h.open_synth();
+    h.click_n(crumb, TB + 12., 1);
     assert!(!synth_open(&mut h));
-    h.click_n(crumb, super::titlebar::TITLEBAR / 2., 2);
-    h.check_eq(|t| t.route.clone(), page);
+    h.click_n(crumb, TB / 2., 2);
+    h.assert_route(page);
 
-    // 3. Toast z-order over dialog, scrim dismisses dropdown before dialog, zoomed inspector margin click.
-    let mut h = AppHarness::open();
-    h.resize(960., 620.);
+    let mut h = AppHarness::open_at(960., 620.);
     h.settle();
     let before = h.drive_frame(|t, w, cx| {
-        t.toast(
-            crate::ui::Tone::Accent,
-            "Started shapes-s-1",
-            Some("Live metrics stream into the dashboard.".into()),
-            cx,
-        );
+        let body = Some("Live metrics stream into the dashboard.".into());
+        t.toast(crate::ui::Tone::Accent, "Started shapes-s-1", body, cx);
         t.open_new_run(None, w, cx);
         t.run_list().len()
     });
@@ -190,11 +159,8 @@ fn overlay_press_double_click_confirmation_breadcrumb_and_scrim_guards() {
     h.check(|t| t.new_run.is_none() && t.run_list().len() == before + 1);
 
     let mut h = AppHarness::open();
-    h.drive_frame(|t, w, cx| {
-        t.open_new_run(None, w, cx);
-        t.menu_open = Some("nr-dataset");
-        cx.notify();
-    });
+    h.open_new_run(None);
+    h.mutate_frame(|t| t.menu_open = Some("nr-dataset"));
     h.click_n(BACKDROP.0, BACKDROP.1, 1);
     h.frame();
     h.check(|t| t.menu_open.is_none() && t.new_run.is_some());
@@ -207,9 +173,9 @@ fn overlay_press_double_click_confirmation_breadcrumb_and_scrim_guards() {
         (t.menu_open, t.export_open) = (Some("play-model"), true);
         t.open_inspector("ds_8f2c".into(), 0, w, cx);
     });
-    let (mx, my) = h.drive_frame(|t, _, cx| {
+    let (mx, my) = h.act_frame(|t, cx| {
         assert!(t.menu_open.is_none() && !t.export_open);
-        let i = t.inspector.as_mut().unwrap();
+        let i = t.insp_mut();
         (i.zoom, i.pan, i.focused_box) = (4.0, (0., 0.), None);
         cx.notify();
         let inner = t.insp_view.get().unwrap();
@@ -217,64 +183,49 @@ fn overlay_press_double_click_confirmation_breadcrumb_and_scrim_guards() {
     });
     h.click_n(mx, my, 1);
     h.frame();
-    h.check(|t| {
-        let i = t.inspector.as_ref().unwrap();
-        i.focused_box.is_none() && i.zoom == 4.0 && i.pan == (0., 0.)
-    });
+    h.check(|t| t.insp().focused_box.is_none() && t.insp().zoom == 4.0 && t.insp().pan == (0., 0.));
 }
 
 #[test]
 fn inspector_hover_stuck_drag_release_select_menus_and_modified_arrows() {
-    // 1. Inspector hover cleanup, modified shortcuts ignored, stuck drag release, slider exit drag.
-    let mut h = AppHarness::open();
-    h.nav(Route::Dataset("ds_8f2c".into()));
+    let mut h = AppHarness::on(Route::Dataset("ds_8f2c".into()));
     h.open_inspector("ds_8f2c", 0);
     let (stage, cx_, cy_) = h.read(|t| {
         let b = t.insp_view.get().expect("inspector stage painted");
-        let meta = t.filtered_image("ds_8f2c", 0).unwrap();
-        let bx = &meta.boxes[0];
-        let rect = crate::viz::image_rect(
+        let m = t.filtered_image("ds_8f2c", 0).unwrap();
+        let bx = &m.boxes[0];
+        let r = crate::viz::image_rect(
             b,
-            meta.width as f32,
-            meta.height as f32,
+            m.width as f32,
+            m.height as f32,
             crate::viz::Fit::Contain,
             1.,
             (0., 0.),
         );
-        (
-            b,
-            f32::from(rect.left() + rect.size.width * ((bx.x1 + bx.x2) * 0.5 / meta.width as f32)),
-            f32::from(rect.top() + rect.size.height * ((bx.y1 + bx.y2) * 0.5 / meta.height as f32)),
-        )
+        let cx = f32::from(r.left() + r.size.width * ((bx.x1 + bx.x2) * 0.5 / m.width as f32));
+        let cy = f32::from(r.top() + r.size.height * ((bx.y1 + bx.y2) * 0.5 / m.height as f32));
+        (b, cx, cy)
     });
     h.hover(cx_, cy_);
-    h.check(|t| t.inspector.as_ref().is_some_and(|i| i.hover_box.is_some() && i.hover_from_stage));
+    h.check(|t| t.insp().hover_box.is_some() && t.insp().hover_from_stage);
     h.hover(f32::from(stage.left()) + 10., 32.);
-    h.check(|t| t.inspector.as_ref().is_some_and(|i| i.hover_box.is_none() && !i.hover_from_stage));
+    h.check(|t| t.insp().hover_box.is_none() && !t.insp().hover_from_stage);
 
     h.key_down("=");
-    let insp_state = |t: &super::FoloApp| {
-        let i = t.inspector.as_ref().unwrap();
-        (i.zoom, i.pan, i.index)
-    };
-    let zoomed = h.read(insp_state);
-    assert!(zoomed.0 > 1.0);
-    for key in ["ctrl-0", "alt-left", "ctrl--"] {
-        h.key_down(key);
-    }
-    h.check_eq(insp_state, zoomed);
+    let insp_state = |t: &FoloApp| (t.insp().zoom, t.insp().pan, t.insp().index);
+    assert!(h.read(insp_state).0 > 1.0);
+    h.check_keys_noop(&["ctrl-0", "alt-left", "ctrl--"], insp_state);
 
     let (mx, my) = (f32::from(stage.center().x), f32::from(stage.center().y));
     h.drag((mx, my), (mx + 20., my + 10.));
     let panned = h.read(|t| {
-        let i = t.inspector.as_ref().unwrap();
-        assert!(i.drag_from.is_some());
-        i.pan
+        assert!(t.insp().drag_from.is_some());
+        t.insp().pan
     });
     h.hover(mx + 80., my + 40.);
-    h.check(|t| t.inspector.as_ref().is_some_and(|i| i.drag_from.is_none() && i.pan == panned));
+    h.check(|t| t.insp().drag_from.is_none() && t.insp().pan == panned);
 
-    h.drive(|t, _, _| {
+    h.act(|t, _| {
         t.drag = Some(Drag { id: "play-conf" });
         t.slider_bounds
             .borrow_mut()
@@ -286,16 +237,11 @@ fn inspector_hover_stuck_drag_release_select_menus_and_modified_arrows() {
     h.hover(60., 18.);
     h.check(|t| t.drag.is_none());
 
-    h.drive_settle(|t, w, cx| {
-        t.close_inspector(w, cx);
-        t.navigate(Route::Playground, w, cx);
-    });
+    h.close_inspector();
+    h.nav(Route::Playground);
     let b = h.read(|t| *t.slider_bounds.borrow().get("play-iou").unwrap());
-    let (x0, x1, y) = (
-        f32::from(b.left() + b.size.width * 0.3),
-        f32::from(b.left() + b.size.width * 0.8),
-        f32::from(b.center().y),
-    );
+    let (l, _, r, _) = px_rect(b);
+    let (x0, x1, y) = (l + (r - l) * 0.3, l + (r - l) * 0.8, f32::from(b.center().y));
     h.mouse_down(x0, y, 1);
     h.frame();
     let seq = h.read(|t| {
@@ -317,16 +263,15 @@ fn inspector_hover_stuck_drag_release_select_menus_and_modified_arrows() {
     h.frame();
     h.check(|t| t.play_iou > before && t.drag.as_ref().map(|d| d.id) == Some("play-iou"));
 
-    // 2. Select repick, unset option 0 by pointer & keys, per-dataset class filter, long menu scroll.
     let mut h = AppHarness::open();
     h.open_new_run(Some("ds_8f2c"));
-    let at = h.drive_frame(|t, _, _| {
-        t.ds_list_mut().iter_mut().find(|d| d.id == "ds_8f2c").unwrap().splits.train = 0;
+    let at = h.act_frame(|t, _| {
+        t.ds_item_mut("ds_8f2c").splits.train = 0;
         assert!(t.dataset_blocked().is_some());
         t.ds_list().iter().position(|d| d.id == "ds_8f2c").unwrap()
     });
     h.click_option("nr-dataset", at);
-    h.check(|t| t.new_run.as_ref().unwrap().dataset == "ds_8f2c" && t.dataset_blocked().is_none());
+    h.check(|t| t.nr().dataset == "ds_8f2c" && t.dataset_blocked().is_none());
 
     let mut h = AppHarness::open();
     h.drive_frame(|t, w, cx| {
@@ -334,19 +279,22 @@ fn inspector_hover_stuck_drag_release_select_menus_and_modified_arrows() {
         t.ensure_bench("bn_5e12", cx);
         t.ensure_agents(cx);
     });
-    let first = h.drive_frame(|t, _, cx| {
+    let first = h.act_frame(|t, cx| {
         t.bench.tab = BenchTab::Loops;
         t.open_new_loop(cx);
         let b = t.bench.list.ready().unwrap().iter().find(|b| b.id == "bn_5e12").unwrap().clone();
-        t.bench_teachers(&b).first().unwrap().id.clone()
+        t.bench_teachers(&b)[0].id.clone()
     });
-    h.notify_frame(|t, _| t.bench.new_loop.as_mut().unwrap().teacher = None);
-    h.click_option("bench-loop-teacher", 0);
-    h.check_eq(|t| t.bench.new_loop.as_ref().unwrap().teacher.clone(), Some(first.clone()));
-    h.notify_frame(|t, _| t.bench.new_loop.as_mut().unwrap().teacher = None);
-    h.focus("bench-loop-teacher");
-    h.press_all(&["enter", "home", "enter"]);
-    h.check_eq(|t| t.bench.new_loop.as_ref().unwrap().teacher.clone(), Some(first));
+    for via_keys in [false, true] {
+        h.mutate_frame(|t| t.bench.new_loop.as_mut().unwrap().teacher = None);
+        if via_keys {
+            h.focus("bench-loop-teacher");
+            h.press_all(&["enter", "home", "enter"]);
+        } else {
+            h.click_option("bench-loop-teacher", 0);
+        }
+        h.check_eq(|t| t.bench.new_loop.as_ref().unwrap().teacher.clone(), Some(first.clone()));
+    }
 
     let mut h = AppHarness::open();
     let (hard, shapes) = (Route::Dataset("ds_3b91".into()), Route::Dataset("ds_8f2c".into()));
@@ -369,13 +317,16 @@ fn inspector_hover_stuck_drag_release_select_menus_and_modified_arrows() {
     h.nav(Route::Datasets);
     h.nav(shapes);
     assert_eq!(filter(&mut h), Some(1));
-    h.notify_frame(|t, _| t.ds_class = Some(("ds_8f2c".into(), 4)));
-    h.click_option("ds-class", 0);
-    assert_eq!(filter(&mut h), None);
-    h.notify_frame(|t, _| t.ds_class = Some(("ds_8f2c".into(), 4)));
-    h.focus("ds-class");
-    h.press_all(&["enter", "home", "enter"]);
-    assert_eq!(filter(&mut h), None);
+    for via_keys in [false, true] {
+        h.mutate_frame(|t| t.ds_class = Some(("ds_8f2c".into(), 4)));
+        if via_keys {
+            h.focus("ds-class");
+            h.press_all(&["enter", "home", "enter"]);
+        } else {
+            h.click_option("ds-class", 0);
+        }
+        assert_eq!(filter(&mut h), None);
+    }
 
     h.drive_frame(|t, w, cx| {
         t.ds_mut("ds_8f2c").classes = (0..25).map(|i| format!("cls_{i:02}")).collect();
@@ -388,37 +339,27 @@ fn inspector_hover_stuck_drag_release_select_menus_and_modified_arrows() {
         t.menu_open == Some("ds-class") && t.menu_hl == 21 && f32::from(t.menu_scroll.offset().y) < 0.
     });
 
-    // 3. Modified arrows do not activate tabs/charts/selects & narrow charts render cleanly (Sprint 8).
-    let mut h = AppHarness::open();
-    h.nav(Route::Bench("bn_3c90".into()));
+    let mut h = AppHarness::on(Route::Bench("bn_3c90".into()));
     h.focus("bench-tab-0");
     h.settle();
-    h.key_settle("ctrl-right");
-    h.check_eq(|t| t.bench.tab, BenchTab::Leaderboard);
+    h.check_keys_noop(&["ctrl-right"], |t| t.bench.tab);
+    h.check(|t| t.bench.tab == BenchTab::Leaderboard);
 
     let rid = h.first_run();
     h.nav(Route::Run(rid));
     h.focus("run-loss-smooth");
     h.settle();
-    let before = h.read(|t| t.run_chart_opts.loss_smooth);
-    h.key_settle("ctrl-right");
-    h.key_settle("ctrl-end");
-    h.check_eq(|t| t.run_chart_opts.loss_smooth, before);
-
+    h.check_keys_noop(&["ctrl-right", "ctrl-end"], |t| t.run_chart_opts.loss_smooth);
     h.focus("run-charts");
     h.settle();
-    h.key_settle("ctrl-left");
-    h.key_settle("ctrl-right");
-    h.check_eq(|t| t.chart_hover, None);
+    h.check_keys_noop(&["ctrl-left", "ctrl-right"], |t| t.chart_hover);
+    h.check(|t| t.chart_hover.is_none());
 
     let ds = h.first_ds();
     h.nav(Route::Dataset(ds));
     h.activate_settle("ds-class");
-    let before = h.read(|t| (t.menu_open, t.menu_hl));
-    assert_eq!(before.0, Some("ds-class"));
-    h.key_settle("ctrl-down");
-    h.key_settle("ctrl-end");
-    h.check_eq(|t| (t.menu_open, t.menu_hl), before);
+    h.assert_menu(Some("ds-class"));
+    h.check_keys_noop(&["ctrl-down", "ctrl-end"], |t| (t.menu_open, t.menu_hl));
 
     struct ChartClampView;
     impl folo_ui::Render for ChartClampView {
@@ -454,14 +395,13 @@ fn inspector_hover_stuck_drag_release_select_menus_and_modified_arrows() {
             div().size_full().flex().flex_col().child(crate::charts::line_chart(&t, lc)).child(hist)
         }
     }
-    let (mut narrow, w) = open_view(140., 280., false, |_, _| ChartClampView);
+    let (mut narrow, w) = open_view(140., 280., false, false, |_, _| ChartClampView);
     narrow.frame(w.into());
-    let scene = narrow.scene(w.into());
-    let mono = sprites_in(scene, |_| true);
-    let chips = quads_in(scene, |q| sp(q.bounds.size.height) == 16. && sp(q.bounds.origin.y) < 160.);
+    let sc = narrow.scene(w.into());
+    let mono = sprites_in(sc, |_| true);
+    let chips = quad_rects(sc, |_, (_, y, _, b)| b - y == 16. && y < 160.);
     assert!(mono.iter().any(|s| sp(s.bounds.origin.y) < 160.) && chips.len() == 1);
-    let (cx0, _, cx1, _) = rect_of(chips[0].bounds);
-    assert!(cx0 >= -1. && cx1 <= 141.);
+    assert!(chips[0].0 >= -1. && chips[0].2 <= 141.);
     assert!(mono.iter().all(|s| {
         let (x0, _, x1, _) = rect_of(s.bounds);
         x0 >= -1. && x1 <= 141.
@@ -471,44 +411,67 @@ fn inspector_hover_stuck_drag_release_select_menus_and_modified_arrows() {
 #[test]
 #[allow(clippy::reversed_empty_ranges)]
 fn text_input_selection_pointer_ime_sanitization_double_click_and_rtl_highlight() {
-    let mut h = palette_with("shapes hard");
-    h.press("shift-home");
-    assert_eq!(field(&mut h), ("shapes hard".into(), 0..11));
-    h.press_all(&["home", "shift-end"]);
-    assert_eq!(field(&mut h).1, 0..11);
-    h.press("backspace");
-    assert_eq!(field(&mut h).0, "");
+    let pal = |text: &str| {
+        let mut h = AppHarness::open_keys(1280., 800., Mode::Dark);
+        let text = text.to_string();
+        h.drive_frame(move |t, w, cx| {
+            t.open_palette(w, cx);
+            t.set_text(&t.pal().input, text, cx);
+        });
+        h.press("end");
+        h
+    };
+    let field = |h: &mut AppHarness| -> (String, Range<usize>) {
+        h.act(|t, cx| {
+            let i = t.pal().input.read(cx);
+            (i.text().to_string(), i.selection())
+        })
+    };
 
-    let mut h = palette_with("shapes hard run");
-    for (key, sel) in [("ctrl-shift-left", 12..15), ("ctrl-shift-left", 7..15)] {
-        h.press(key);
-        assert_eq!(field(&mut h).1, sel);
+    for (init, steps) in [
+        (
+            "shapes hard",
+            &[
+                (&["shift-home"][..], "shapes hard", 0..11),
+                (&["home", "shift-end"], "shapes hard", 0..11),
+                (&["backspace"], "", 0..0),
+            ][..],
+        ),
+        (
+            "shapes hard run",
+            &[
+                (&["ctrl-shift-left"], "shapes hard run", 12..15),
+                (&["ctrl-shift-left"], "shapes hard run", 7..15),
+                (&["home", "ctrl-shift-right"], "shapes hard run", 0..6),
+            ],
+        ),
+        (
+            "shapes hard",
+            &[(&["home", "ctrl-delete"], " hard", 0..0), (&["end", "ctrl-delete"], " hard", 5..5)],
+        ),
+    ] {
+        let mut h = pal(init);
+        for (keys, want_t, want_s) in steps {
+            h.press_all(keys);
+            assert_eq!(field(&mut h), ((*want_t).into(), want_s.clone()));
+        }
     }
-    h.press_all(&["home", "ctrl-shift-right"]);
-    assert_eq!(field(&mut h).1, 0..6);
 
-    let mut h = palette_with("shapes hard");
-    h.press_all(&["home", "ctrl-delete"]);
-    assert_eq!(field(&mut h), (" hard".into(), 0..0));
-    h.press_all(&["end", "ctrl-delete"]);
-    assert_eq!(field(&mut h).0, " hard");
-
-    let mut h = palette_with("");
+    let mut h = pal("");
     h.drive(|t, w, cx| {
-        let input = t.palette.as_ref().unwrap().input.clone();
-        let b = input.read(cx).last_bounds().unwrap();
+        let inp = t.pal().input.clone();
+        let b = inp.read(cx).last_bounds().unwrap();
         let mid = point(b.left() + px(24.), b.top() + b.size.height * 0.5);
-        assert_eq!(input.update(cx, |i, cx| i.character_index_for_point(mid, w, cx)), Some(0));
+        assert_eq!(inp.update(cx, |i, cx| i.character_index_for_point(mid, w, cx)), Some(0));
     });
 
-    let mut h =
-        palette_with("abcdefghijklmnopqrstuvwxyz_0123456789_abcdefghijklmnopqrstuvwxyz_0123456789_end");
+    let mut h = pal("abcdefghijklmnopqrstuvwxyz_0123456789_abcdefghijklmnopqrstuvwxyz_0123456789_end");
     let (left, y) = h.drive(|t, w, cx| {
-        let input = t.palette.as_ref().unwrap().input.clone();
-        let b = input.read(cx).last_bounds().unwrap();
+        let inp = t.pal().input.clone();
+        let b = inp.read(cx).last_bounds().unwrap();
         let y = b.top() + b.size.height * 0.5;
-        let i0 = input.update(cx, |i, cx| i.character_index_for_point(point(b.left() + px(4.), y), w, cx));
-        let i1 = input.update(cx, |i, cx| i.character_index_for_point(point(b.left() + px(80.), y), w, cx));
+        let i0 = inp.update(cx, |i, cx| i.character_index_for_point(point(b.left() + px(4.), y), w, cx));
+        let i1 = inp.update(cx, |i, cx| i.character_index_for_point(point(b.left() + px(80.), y), w, cx));
         assert!(i1.unwrap() > i0.unwrap());
         (f32::from(b.left()), f32::from(y))
     });
@@ -518,46 +481,49 @@ fn text_input_selection_pointer_ime_sanitization_double_click_and_rtl_highlight(
     h.hover(left + 140., y);
     assert_eq!(field(&mut h).1, dragged);
 
-    let mut h = palette_with("hello world");
+    let mut h = pal("hello world");
     h.press_all(&["shift-left", "shift-left"]);
     assert_eq!(field(&mut h).1, 9..11);
     h.drive_frame(|t, w, cx| {
-        let inp = t.palette.as_ref().unwrap().input.clone();
-        inp.update(cx, |i, cx| i.replace_and_mark_text_in_range(None, "XY", Some(0..1), w, cx));
+        t.pal()
+            .input
+            .clone()
+            .update(cx, |i, cx| i.replace_and_mark_text_in_range(None, "XY", Some(0..1), w, cx));
     });
     assert_eq!(field(&mut h), ("hello worXY".into(), 9..10));
     h.press("shift-right");
     assert_eq!(field(&mut h).1, 9..11);
 
-    let mut h = palette_with("abcdef");
+    let mut h = pal("abcdef");
     h.drive(|t, w, cx| {
-        let input = t.palette.as_ref().unwrap().input.clone();
+        let inp = t.pal().input.clone();
         let mut actual = None;
-        let got = input.update(cx, |i, cx| i.text_for_range(4..1, &mut actual, w, cx));
+        let got = inp.update(cx, |i, cx| i.text_for_range(4..1, &mut actual, w, cx));
         assert_eq!((got.as_deref(), actual), (Some("bcd"), Some(1..4)));
-        input.update(cx, |i, cx| i.replace_text_in_range(Some(4..1), "X\r\nY\u{0}", w, cx));
-        assert_eq!(input.read(cx).text().as_ref(), "aX Yef");
-        input.update(cx, |i, cx| i.replace_and_mark_text_in_range(Some(4..2), "PQ\n", Some(3..1), w, cx));
-        assert_eq!((input.read(cx).text().as_ref(), input.read(cx).selection()), ("aXPQ ef", 3..5));
-        input.update(cx, |i, cx| i.set_text("", cx));
-        input.update(cx, |i, cx| i.replace_and_mark_text_in_range(None, "A\r\nBC", Some(3..3), w, cx));
-        assert_eq!((input.read(cx).text().as_ref(), input.read(cx).selection()), ("A BC", 2..2));
+        inp.update(cx, |i, cx| i.replace_text_in_range(Some(4..1), "X\r\nY\u{0}", w, cx));
+        assert_eq!(inp.read(cx).text().as_ref(), "aX Yef");
+        inp.update(cx, |i, cx| i.replace_and_mark_text_in_range(Some(4..2), "PQ\n", Some(3..1), w, cx));
+        assert_eq!((inp.read(cx).text().as_ref(), inp.read(cx).selection()), ("aXPQ ef", 3..5));
+        inp.update(cx, |i, cx| {
+            i.set_text("", cx);
+            i.replace_and_mark_text_in_range(None, "A\r\nBC", Some(3..3), w, cx);
+        });
+        assert_eq!((inp.read(cx).text().as_ref(), inp.read(cx).selection()), ("A BC", 2..2));
     });
 
-    let mut h = palette_with("abc");
+    let mut h = pal("abc");
     let changes = Rc::new(Cell::new(0usize));
     let sub_c = changes.clone();
-    h.drive(move |t, _, cx| {
-        let input = t.palette.as_ref().unwrap().input.clone();
-        let sub = cx.subscribe(&input, move |_, _, _, _| sub_c.set(sub_c.get() + 1));
-        t._subs.push(sub);
+    h.act(move |t, cx| {
+        let i = t.pal().input.clone();
+        t._subs.push(cx.subscribe(&i, move |_, _, _, _| sub_c.set(sub_c.get() + 1)));
     });
     for (mv, del) in [("home", "backspace"), ("end", "delete")] {
         h.press_all(&[mv, del]);
         assert_eq!(changes.get(), 0);
     }
-    let (left, y) = h.drive(|t, _, cx| {
-        let b = t.palette.as_ref().unwrap().input.read(cx).last_bounds().unwrap();
+    let (left, y) = h.act(|t, cx| {
+        let b = t.pal().input.read(cx).last_bounds().unwrap();
         (f32::from(b.left()), f32::from(b.top() + b.size.height * 0.5))
     });
     h.mouse_down(left + 16., y, 2);
@@ -567,42 +533,42 @@ fn text_input_selection_pointer_ime_sanitization_double_click_and_rtl_highlight(
     h.frame();
     assert_eq!(field(&mut h).1, 0..3);
 
-    // RTL partial & full selection highlight (Sprint 8).
     struct RtlInputView(Entity<crate::input::TextInput>);
     impl folo_ui::Render for RtlInputView {
         fn render(&mut self, _: &mut folo_ui::Window, cx: &mut folo_ui::Context<Self>) -> impl IntoElement {
             div().size_full().bg(theme(cx).bg_panel).p(px(8.)).child(self.0.clone())
         }
     }
-    let (mut app, window) =
-        open_view(240., 60., true, |_, cx| RtlInputView(cx.new(|cx| crate::input::TextInput::new("", cx))));
-    let input = app.update(|cx| window.update(cx, |v, _, _| v.0.clone()).unwrap());
-    app.update(|cx| {
-        input.update(cx, |inp, cx| inp.set_text("שלום", cx));
-        cx.update_window(window.into(), |_, w, cx| w.focus(&input.read(cx).focus_handle(cx))).unwrap();
+    let (mut app, win) = open_view(240., 60., true, false, |_, cx| {
+        RtlInputView(cx.new(|cx| crate::input::TextInput::new("", cx)))
     });
-    app.frame(window.into());
+    let inp = app.update(|cx| win.update(cx, |v, _, _| v.0.clone()).unwrap());
+    app.update(|cx| {
+        inp.update(cx, |i, cx| i.set_text("שלום", cx));
+        cx.update_window(win.into(), |_, w, cx| w.focus(&inp.read(cx).focus_handle(cx))).unwrap();
+    });
+    app.frame(win.into());
     let send = |app: &mut folo_ui::HeadlessApp, spec: &str| {
-        let ev = PlatformInput::KeyDown(KeyDownEvent {
-            keystroke: Keystroke::parse(spec).unwrap(),
-            is_held: false,
-        });
-        app.simulate_input(window.into(), ev);
-        app.frame(window.into());
+        app.simulate_input(
+            win.into(),
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke::parse(spec).unwrap(),
+                is_held: false,
+            }),
+        );
+        app.frame(win.into());
     };
-    for spec in ["home", "shift-right", "shift-right"] {
-        send(&mut app, spec);
-    }
+    ["home", "shift-right", "shift-right"].iter().for_each(|s| send(&mut app, s));
     let accent_sel = alpha(Theme::new(Mode::Dark).accent_fill(), 0.28);
-    let sel = quads_in(app.scene(window.into()), |q| q.background.solid == accent_sel);
+    let sel = quads_in(app.scene(win.into()), |q| q.background.solid == accent_sel);
     assert!(sel.len() == 1 && sp(sel[0].bounds.size.width) > 0.);
 
-    app.update(|cx| input.update(cx, |inp, cx| inp.set_text("hello שלום", cx)));
-    app.frame(window.into());
+    app.update(|cx| inp.update(cx, |i, cx| i.set_text("hello שלום", cx)));
+    app.frame(win.into());
     send(&mut app, "ctrl-a");
-    let scene = app.scene(window.into());
-    let right_g = sprites_in(scene, |_| true).iter().map(|s| sp(s.bounds.right())).fold(0.0_f32, f32::max);
-    let right_s = quads_in(scene, |q| q.background.solid == accent_sel)
+    let sc = app.scene(win.into());
+    let right_g = sprites_in(sc, |_| true).iter().map(|s| sp(s.bounds.right())).fold(0.0_f32, f32::max);
+    let right_s = quads_in(sc, |q| q.background.solid == accent_sel)
         .iter()
         .map(|q| sp(q.bounds.right()))
         .fold(0.0_f32, f32::max);
