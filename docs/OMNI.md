@@ -962,7 +962,10 @@ not replace an actor checkpoint for further PPO training.
 
 The search runs 107–195 trials, including final comparisons. Each begins with
 `context_len - 1` random warm-up moves followed by at most the requested number of
-scored actions. The search reads frames, rewards and termination flags. It requires
+scored actions. Warm-ups use the same sticky random sampler as replay collection.
+It interpolates in double precision if a draw would fall outside the control bounds,
+including when the span overflows in single precision.
+The search reads frames, rewards and termination flags. It requires
 neither ground-truth positions nor an expert policy. Ambiguous detections, camera
 rotation and changing turn rates can break the single-turn model.
 

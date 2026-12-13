@@ -262,7 +262,20 @@ fn sample_random_action(space: &ActionSpace, rng: &mut Rng) -> Action {
     match space {
         ActionSpace::Discrete { names } => Action::Discrete(rng.below(names.len()) as u32),
         ActionSpace::Continuous { dim, low, high, .. } => {
-            Action::Continuous((0..*dim).map(|i| rng.uniform(low[i], high[i])).collect())
+            let sample = |i: usize| {
+                let (lo, hi) = (low[i], high[i]);
+                // Preserve the seeded f32 sequence for ordinary bounds. Even
+                // finite endpoints can have a span that overflows in f32.
+                let t = rng.f32();
+                let x = lo + (hi - lo) * t;
+                if (lo..=hi).contains(&x) {
+                    x
+                } else {
+                    let t = f64::from(t);
+                    (f64::from(lo) * (1. - t) + f64::from(hi) * t) as f32
+                }
+            };
+            Action::Continuous((0..*dim).map(sample).collect())
         }
     }
 }
