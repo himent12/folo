@@ -42,6 +42,7 @@ pub fn run(cmd: OmniCommand, out: Out) -> Result<(), CliError> {
         OmniCommand::Synth(a) => synth::synth(a, out),
         OmniCommand::Train(a) => train::train(a, out),
         OmniCommand::RlTrain(a) => rl::rl_train(a, out),
+        OmniCommand::RlFit(a) => rl::rl_fit(a, out),
         OmniCommand::Detect(a) => detect::detect(a, out),
         OmniCommand::Rollout(a) => rollout::rollout(a, out),
         OmniCommand::Plan(a) => plan::plan(a, out),
@@ -97,8 +98,9 @@ pub(super) fn load_omni_policy(
     device: Device,
 ) -> Result<(OmniActorCritic, OmniActorCriticMeta), CliError> {
     if !path.exists() {
-        return Err(not_found_err("model_not_found", format!("{} does not exist", json::path(path)))
-            .hint("pass a `.folo` (`omni-rl`) policy file written by `folo omni rl-train`"));
+        return Err(not_found_err("model_not_found", format!("{} does not exist", json::path(path))).hint(
+            "pass a `.folo` (`omni-rl`) policy file written by `folo omni rl-train` or `folo omni rl-fit`",
+        ));
     }
     load_omni_actor_critic(path, device).map_err(|e| omni_rl_weights_error(path, e))
 }
@@ -137,7 +139,7 @@ pub(super) fn omni_rl_weights_error(path: &Path, e: OmniError) -> CliError {
         e,
         "omni-rl `.folo` policy",
         "policy",
-        "pass a `.folo` file with `folo.task = \"omni-rl\"` produced by `folo omni rl-train`",
+        "pass a `.folo` file with `folo.task = \"omni-rl\"` produced by `folo omni rl-train` or `folo omni rl-fit`",
     )
 }
 

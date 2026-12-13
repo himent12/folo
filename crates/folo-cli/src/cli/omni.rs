@@ -31,6 +31,9 @@ pub enum OmniCommand {
     /// (or latent `LatentOmniModel` with `--vae`).
     #[command(name = "rl-train")]
     RlTrain(OmniRlTrainArgs),
+    /// Fit a greedy actor from recorded rewards, actions and detected object motion in replay.
+    #[command(name = "rl-fit")]
+    RlFit(OmniRlFitArgs),
     /// Run single-image detection (`--image`) or streaming temporal predictive detection (`--frames` / `--dataset`)
     /// with optional multi-step box anticipation (`--anticipate`).
     Detect(OmniDetectArgs),
@@ -434,6 +437,26 @@ define_args! {
         /// Arguments given explicitly on the command line. Explicit values override preset defaults.
         #[arg(skip)]
         pub explicit: Vec<String>,
+    }
+}
+
+define_args! {
+    /// `folo omni rl-fit`.
+    pub struct OmniRlFitArgs {
+        /// Frozen Omni world with a trained detector and at least two classes.
+        #[arg(long, value_name = "PATH")]
+        pub weights: PathBuf,
+        /// Matching frozen WorldVae file, required for latent worlds only.
+        #[arg(long, value_name = "PATH")]
+        pub vae: Option<PathBuf>,
+        /// World dataset folder or world.yaml with rewards and varied actions in its training split.
+        #[arg(long, visible_alias = "data", value_name = "DIR")]
+        pub dataset: PathBuf,
+        /// Greedy .folo policy with an untrained critic. Save outside loose replay splits.
+        #[arg(long, visible_alias = "out", value_name = "PATH")]
+        pub output: PathBuf,
+        @omni_tc,
+        @device,
     }
 }
 

@@ -1,4 +1,5 @@
-//! `folo omni rl-train`: native DreamerV3/TD-MPC2 imagination Actor-Critic RL training
+//! `folo omni rl-fit` fits a greedy actor from logged motion and rewards.
+//! `folo omni rl-train` provides DreamerV3/TD-MPC2 imagination actor-critic training
 //! (`OmniRlTrainer`) inside a frozen pixel-space `FoloOmniModel` or latent-space
 //! `LatentOmniModel` (with `--vae`), saving an `omni-rl` `.folo` policy file.
 
@@ -6,18 +7,19 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use folo_api::json;
-use folo_data::world::WorldDataset;
+use folo_data::world::{LoadedWorldDataset, WorldDataset};
 use folo_nn::Module;
 use folo_nn::io::FoloFile;
 use folo_omni::{
-    LatentOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniModel, OmniRlFeatureMode, OmniRlTrainConfig,
-    OmniRlTrainReport, OmniRlTrainer, save_omni_actor_critic, vae_fingerprint,
+    FoloOmniModel, LatentOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniModel, OmniRlFeatureMode,
+    OmniRlTrainConfig, OmniRlTrainReport, OmniRlTrainer, OmniWeightsMeta, save_omni_actor_critic,
+    vae_fingerprint,
 };
 use folo_world::{SampleConfig, WorldVae};
 use serde_json::json;
 
 use crate::bench::usage_err;
-use crate::cli::{OmniRlTrainArgs, bounds};
+use crate::cli::{OmniRlFitArgs, OmniRlTrainArgs, bounds};
 use crate::dataset::canonical_target;
 use crate::output::{CliError, Out};
 use crate::world::vae::load_world_vae_model;
@@ -29,6 +31,64 @@ use crate::world::{
 
 use super::plan::parse_objectives;
 use super::{check_omni_action_space_compat, load_omni_model_any, load_omni_policy, omni_error};
+
+pub(super) fn rl_fit(args: OmniRlFitArgs, out: Out) -> Result<(), CliError> {
+    const CMD: &str = "omni rl-fit";
+    let check_paths = || check_policy_paths(&args.weights, args.vae.as_deref(), &args.dataset, &args.output);
+    check_paths()?;
+    if args.tensor_cores {
+        folo_gpu::context::request_tensor_cores();
+    }
+    let device = resolve_world_device(CMD, &args.device)?;
+    let (model, meta) = load_rl_world(&args.weights, args.vae.as_deref(), device)?;
+    let data = open_world_dataset(&args.dataset)?;
+    require_non_empty_train(&data, &args.dataset, "supply recorded episodes with rewards and actions")?;
+    let train = &data.train;
+    check_omni_action_space_compat(&meta, train.action_space(), "dataset")?;
+    let check_dataset = || check_fit_output(&data, &args.output);
+    check_dataset()?;
+    let start = Instant::now();
+    let policy = if let Some(vae) = &args.vae {
+        let latent = with_vae(model, &args.weights, vae, CMD)?;
+        OmniActorCritic::fit_from_motion(&latent, train)
+    } else {
+        OmniActorCritic::fit_from_motion(&model, train)
+    }
+    .map_err(|e| omni_error(CMD, e))?;
+    let elapsed = start.elapsed().as_secs_f64();
+    ensure_parent_dir(&args.output)?;
+    check_paths()?;
+    check_dataset()?;
+    let metrics = json!({"method": "motion", "episodes": train.len(), "critic_trained": false});
+    save_omni_actor_critic(&args.output, &policy, train.action_space(), Some(metrics))
+        .map_err(|e| omni_error(CMD, e))?;
+
+    out.record(&json!({
+        "event": "done",
+        "weights": json::path(&args.weights),
+        "vae": args.vae.as_deref().map(json::path),
+        "dataset": json::path(&args.dataset),
+        "output": json::path(&args.output),
+        "scale": meta.model.scale.as_str(),
+        "latent_space": meta.model.latent_space,
+        "device": device_label(device),
+        "tensor_cores": args.tensor_cores,
+        "method": "motion",
+        "episodes": train.len(),
+        "action_space": describe_action_space(train.action_space()),
+        "feature_mode": "relations",
+        "hidden_dim": policy.config().hidden_dim,
+        "parameters": policy.num_parameters(),
+        "critic_trained": false,
+        "elapsed_s": elapsed,
+    }));
+    out.human(format!(
+        "Fitted greedy actor from {} episodes in {elapsed:.2}s. Saved {} with an untrained value critic.",
+        train.len(),
+        json::path(&args.output),
+    ));
+    Ok(())
+}
 
 pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> {
     validate_rl_train_args(&args)?;
@@ -50,22 +110,7 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
             .map_err(|e| crate::engine::engine_error("omni rl-train", e))?;
     }
 
-    let (model, meta) = load_omni_model_any(&args.weights, device)?;
-    if meta.model.latent_space && args.vae.is_none() {
-        return Err(invalid_config(format!(
-            "{} is a latent-space omni model (latent_channels={}); pass `--vae <PATH>` with the matching WorldVae",
-            json::path(&args.weights),
-            meta.model.latent_channels,
-        ))
-        .hint("pass `--vae <PATH>` pointing to the `.folo` WorldVae used to train this model"));
-    }
-    if !meta.model.latent_space && args.vae.is_some() {
-        return Err(invalid_config(format!(
-            "{} is a pixel-space omni model; omit `--vae` when training an RL policy on it",
-            json::path(&args.weights),
-        )));
-    }
-
+    let (model, meta) = load_rl_world(&args.weights, args.vae.as_deref(), device)?;
     let loaded = open_world_dataset(&args.dataset)?;
     require_non_empty_train(
         &loaded,
@@ -247,14 +292,7 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
     let critic_lr = train_cfg.critic_lr;
     let t0 = Instant::now();
     let (trained_ac, report) = if let Some(ref vae_path) = args.vae {
-        let (mut vae, _vae_meta) = load_world_vae_model(vae_path, device)?;
-        validate_latent_vae_against_weights(&args.weights, &vae)?;
-        let model_dtype = model.weight_dtype();
-        if vae.weight_dtype() != model_dtype {
-            vae.to_dtype(model_dtype).map_err(|e| omni_error("omni rl-train", e.into()))?;
-        }
-        vae.eval();
-        let latent_model = LatentOmniModel::new(model, vae).map_err(|e| omni_error("omni rl-train", e))?;
+        let latent_model = with_vae(model, &args.weights, vae_path, "omni rl-train")?;
         run_rl_trainer(latent_model, ac_cfg.clone(), resume_policy, &action_space, train_cfg, &train_ds)?
     } else {
         run_rl_trainer(model, ac_cfg.clone(), resume_policy, &action_space, train_cfg, &train_ds)?
@@ -274,7 +312,7 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         "return_scale": report.return_scale,
     });
     ensure_parent_dir(&args.output)?;
-    check_output_not_overwriting_inputs(&args)?;
+    check_policy_paths(&args.weights, args.vae.as_deref(), &args.dataset, &args.output)?;
     save_omni_actor_critic(&args.output, &trained_ac, &action_space, Some(metrics_json))
         .map_err(|e| omni_error("omni rl-train", e))?;
 
@@ -324,6 +362,45 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
     Ok(())
 }
 
+fn load_rl_world(
+    weights: &Path,
+    vae: Option<&Path>,
+    device: folo_core::Device,
+) -> Result<(FoloOmniModel, OmniWeightsMeta), CliError> {
+    let (model, meta) = load_omni_model_any(weights, device)?;
+    if meta.model.latent_space && vae.is_none() {
+        return Err(invalid_config(format!(
+            "{} is a latent-space omni model (latent_channels={}); pass `--vae <PATH>` with the matching WorldVae",
+            json::path(weights),
+            meta.model.latent_channels,
+        ))
+        .hint("pass `--vae <PATH>` pointing to the `.folo` WorldVae used to train this model"));
+    }
+    if !meta.model.latent_space && vae.is_some() {
+        return Err(invalid_config(format!(
+            "{} is a pixel-space omni model; omit `--vae` when training an RL policy on it",
+            json::path(weights),
+        )));
+    }
+    Ok((model, meta))
+}
+
+fn with_vae(
+    model: FoloOmniModel,
+    weights: &Path,
+    vae_path: &Path,
+    command: &str,
+) -> Result<LatentOmniModel, CliError> {
+    let (mut vae, _vae_meta) = load_world_vae_model(vae_path, model.device())?;
+    validate_latent_vae_against_weights(weights, &vae, command)?;
+    let model_dtype = model.weight_dtype();
+    if vae.weight_dtype() != model_dtype {
+        vae.to_dtype(model_dtype).map_err(|e| omni_error(command, e.into()))?;
+    }
+    vae.eval();
+    LatentOmniModel::new(model, vae).map_err(|e| omni_error(command, e))
+}
+
 fn run_rl_trainer<M: OmniModel>(
     world_model: M,
     ac_cfg: OmniActorCriticConfig,
@@ -345,22 +422,10 @@ fn run_rl_trainer<M: OmniModel>(
 }
 
 fn validate_rl_train_args(args: &OmniRlTrainArgs) -> Result<(), CliError> {
-    check_non_empty_path("--weights", &args.weights)?;
-    check_non_empty_path("--dataset", &args.dataset)?;
-    check_non_empty_path("--output", &args.output)?;
-    if let Some(ref vae) = args.vae {
-        check_non_empty_path("--vae", vae)?;
-    }
+    check_policy_paths(&args.weights, args.vae.as_deref(), &args.dataset, &args.output)?;
     if let Some(ref resume) = args.resume {
         check_non_empty_path("--resume", resume)?;
     }
-    if args.output.is_dir() {
-        return Err(invalid_config(format!(
-            "--output {} is an existing directory; pass a `.folo` file path",
-            json::path(&args.output)
-        )));
-    }
-    check_output_not_overwriting_inputs(args)?;
     for (flag, v) in [
         ("--iterations", args.iterations),
         ("--batch-size", args.batch_size),
@@ -392,8 +457,12 @@ fn validate_rl_train_args(args: &OmniRlTrainArgs) -> Result<(), CliError> {
 
 /// When `--weights` carries latent training checkpoint metadata (`folo.omni.vae_latent_scale`
 /// and/or `folo.omni.vae_fingerprint`), verify the loaded [`WorldVae`] matches before RL training.
-fn validate_latent_vae_against_weights(weights_path: &Path, vae: &WorldVae) -> Result<(), CliError> {
-    let file = FoloFile::open(weights_path).map_err(|e| omni_error("omni rl-train", e.into()))?;
+fn validate_latent_vae_against_weights(
+    weights_path: &Path,
+    vae: &WorldVae,
+    command: &str,
+) -> Result<(), CliError> {
+    let file = FoloFile::open(weights_path).map_err(|e| omni_error(command, e.into()))?;
     let Some(cm) = file.as_custom_metadata() else {
         return Ok(());
     };
@@ -419,7 +488,7 @@ fn validate_latent_vae_against_weights(weights_path: &Path, vae: &WorldVae) -> R
                 json::path(weights_path)
             ))
         })?;
-        let cur_fp = vae_fingerprint(vae).map_err(|e| omni_error("omni rl-train", e))?;
+        let cur_fp = vae_fingerprint(vae).map_err(|e| omni_error(command, e))?;
         if cur_fp != saved_fp {
             return Err(invalid_config(format!(
                 "--vae config or weights do not match {} (WorldVae fingerprint mismatch)",
@@ -434,27 +503,77 @@ fn resolve_target_path(path: &Path) -> PathBuf {
     canonical_target(path).unwrap_or_else(|| path.to_path_buf())
 }
 
-fn check_output_not_overwriting_inputs(args: &OmniRlTrainArgs) -> Result<(), CliError> {
-    if same_target_path(&args.weights, &args.output) {
+fn check_fit_output(data: &LoadedWorldDataset, output: &Path) -> Result<(), CliError> {
+    let target = resolve_target_path(output);
+    for source in &data.sources {
+        let path = resolve_target_path(source);
+        if same_resolved_path(&path, &target) {
+            return Err(usage_err("--output must not overwrite a dataset file"));
+        }
+        // A loose split treats new subdirectories as episodes. Also check
+        // missing parents that create_dir_all could create on the way to `..`.
+        if source.is_dir()
+            && (target.starts_with(&path)
+                || output
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|p| !p.exists())
+                    .any(|p| resolve_target_path(p).starts_with(&path)))
+        {
+            return Err(usage_err("--output must be outside loose replay split directories"));
+        }
+    }
+    // A loose frame or step log can itself be a link to a file outside the
+    // split. No need to scan the paths of every frame for a new output.
+    if output.exists()
+        && data
+            .loose_episode_files()
+            .any(|file| std::fs::canonicalize(file).is_ok_and(|path| same_resolved_path(&path, &target)))
+    {
+        return Err(usage_err("--output must not overwrite a replay episode file"));
+    }
+    Ok(())
+}
+
+fn check_policy_paths(
+    weights: &Path,
+    vae: Option<&Path>,
+    dataset: &Path,
+    output: &Path,
+) -> Result<(), CliError> {
+    check_non_empty_path("--weights", weights)?;
+    check_non_empty_path("--dataset", dataset)?;
+    check_non_empty_path("--output", output)?;
+    if let Some(vae) = vae {
+        check_non_empty_path("--vae", vae)?;
+    }
+    if output.is_dir() {
+        return Err(invalid_config(format!(
+            "--output {} is an existing directory; pass a `.folo` file path",
+            json::path(output)
+        )));
+    }
+    if same_target_path(weights, output) {
         return Err(usage_err("--output must not overwrite --weights"));
     }
-    if let Some(ref vae) = args.vae
-        && same_target_path(vae, &args.output)
+    if let Some(vae) = vae
+        && same_target_path(vae, output)
     {
         return Err(usage_err("--output must not overwrite --vae"));
     }
-    if same_target_path(&args.dataset, &args.output) {
+    if same_target_path(dataset, output) {
         return Err(usage_err("--output must not overwrite --dataset"));
     }
-    let resolved_ds = resolve_target_path(&args.dataset);
-    let ds_root = if resolved_ds.is_dir() { Some(resolved_ds.as_path()) } else { resolved_ds.parent() };
+    // Like locate_world, resolve sidecars beside the supplied manifest, even
+    // when that manifest is a symlink to a file in another directory.
+    let ds_root = if dataset.is_dir() { Some(dataset) } else { dataset.parent() };
     if let Some(root) = ds_root {
-        if same_target_path(&root.join("world.yaml"), &args.output) {
+        if same_target_path(&root.join("world.yaml"), output) {
             return Err(usage_err("--output must not overwrite --dataset manifest `world.yaml`"));
         }
-        for sidecar in ["train_boxes.json", "val_boxes.json"] {
+        for sidecar in ["train_boxes.json", "val_boxes.json", "test_boxes.json"] {
             let p = root.join(sidecar);
-            if p.exists() && same_target_path(&p, &args.output) {
+            if p.exists() && same_target_path(&p, output) {
                 return Err(usage_err(format!("--output must not overwrite --dataset sidecar `{sidecar}`")));
             }
         }
@@ -463,8 +582,10 @@ fn check_output_not_overwriting_inputs(args: &OmniRlTrainArgs) -> Result<(), Cli
 }
 
 fn same_target_path(existing_input: &Path, output: &Path) -> bool {
-    let a = resolve_target_path(existing_input);
-    let b = resolve_target_path(output);
+    same_resolved_path(&resolve_target_path(existing_input), &resolve_target_path(output))
+}
+
+fn same_resolved_path(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
         a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
@@ -505,6 +626,14 @@ mod tests {
             let aliased = link.join("..").join("new").join("..").join("model.folo");
             assert!(same_target_path(&real_weights, &aliased));
             assert!(!same_target_path(&real_weights, &work.join("model.folo")));
+
+            let manifest = work.join("world.yaml");
+            let config = dir.join("world.yaml");
+            let sidecar = work.join("test_boxes.json");
+            std::fs::write(&config, b"stub").unwrap();
+            std::os::unix::fs::symlink(config, &manifest).unwrap();
+            std::fs::write(&sidecar, b"stub").unwrap();
+            assert!(check_policy_paths(&real_weights, None, &manifest, &sidecar).is_err());
         }
 
         #[cfg(windows)]
