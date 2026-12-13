@@ -48,25 +48,29 @@ fn folo_with(args: &[&str], cache: Option<&Path>) -> (i32, Vec<Value>, String) {
     run_cmd_json(&mut cmd)
 }
 
-fn run_ok(prefix: &[&str], flags: &str) -> Vec<Value> {
+fn run_ok_in(prefix: &[&str], flags: &str, cache: Option<&Path>) -> Vec<Value> {
     let mut a = argv(prefix, flags);
     a.push("--json");
-    let (code, lines, stderr) = folo(&a);
+    let (code, lines, stderr) = folo_with(&a, cache);
     assert_eq!(code, 0, "{a:?}: {stderr}");
     lines
 }
-
+fn run_ok(prefix: &[&str], flags: &str) -> Vec<Value> {
+    run_ok_in(prefix, flags, None)
+}
 fn run_last(prefix: &[&str], flags: &str) -> Value {
     run_ok(prefix, flags).pop().unwrap()
 }
-
-fn run_err(prefix: &[&str], flags: &str, exit: i32, want: &str) -> Value {
+fn run_err_in(prefix: &[&str], flags: &str, exit: i32, want: &str, cache: Option<&Path>) -> Value {
     let mut a = argv(prefix, flags);
     a.push("--json");
-    let (code, lines, stderr) = folo(&a);
+    let (code, lines, stderr) = folo_with(&a, cache);
     let e = lines.last().unwrap_or_else(|| panic!("{a:?}: {stderr}"))["error"].clone();
     assert_eq!((code, e["code"].as_str()), (exit, Some(want)), "{a:?}: {e}");
     e
+}
+fn run_err(prefix: &[&str], flags: &str, exit: i32, want: &str) -> Value {
+    run_err_in(prefix, flags, exit, want, None)
 }
 
 fn first_file(dir: &Path) -> PathBuf {

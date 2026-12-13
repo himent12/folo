@@ -248,50 +248,35 @@ mod tests {
     #[test]
     fn format_simd_describes_isa_and_int8_status() {
         let none = SimdOverrides::default();
-        for (avx2, avx_vnni, avx512_vnni, neon, int8_fast, kernel, overrides, want) in [
+        for (flags, kernel, overrides, want) in [
             (
-                true,
-                true,
-                true,
-                false,
-                true,
+                [true, true, true, false, true],
                 "AVX-512 VNNI (512-bit)",
                 none,
                 "avx2, avx-vnni, avx512-vnni (int8: AVX-512 VNNI (512-bit))",
             ),
             (
-                true,
-                true,
-                true,
-                false,
-                true,
+                [true, true, true, false, true],
                 "AVX-VNNI",
                 SimdOverrides { no_avx512: true, ..none },
                 "avx2, avx-vnni, avx512-vnni (int8: AVX-VNNI; override: FOLO_Q8_NO_AVX512)",
             ),
             (
-                true,
-                true,
-                false,
-                false,
-                false,
+                [true, true, false, false, false],
                 "portable",
                 SimdOverrides { scalar: true, ..none },
                 "avx2, avx-vnni (int8: portable; disabled by FOLO_Q8_SCALAR)",
             ),
             (
-                true,
-                false,
-                false,
-                false,
-                false,
+                [true, false, false, false, false],
                 "AVX2",
                 SimdOverrides { no_vnni: true, ..none },
                 "avx2 (int8: AVX2; override: FOLO_Q8_NO_VNNI)",
             ),
-            (false, false, false, true, false, "portable", none, "neon (int8: portable)"),
-            (false, false, false, false, false, "portable", none, "none (int8: portable)"),
+            ([false, false, false, true, false], "portable", none, "neon (int8: portable)"),
+            ([false, false, false, false, false], "portable", none, "none (int8: portable)"),
         ] {
+            let [avx2, avx_vnni, avx512_vnni, neon, int8_fast] = flags;
             let simd = CpuSimd { avx2, avx_vnni, avx512_vnni, neon, int8_fast, int8_kernel: kernel.into() };
             assert_eq!(format_simd(&simd, overrides), want);
         }

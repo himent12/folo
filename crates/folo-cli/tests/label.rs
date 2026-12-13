@@ -54,6 +54,7 @@ fn photos(dir: &Path) -> PathBuf {
     dir.to_path_buf()
 }
 
+#[derive(Clone)]
 struct Env {
     claude: PathBuf,
     no_codex: PathBuf,
@@ -81,13 +82,9 @@ impl Env {
     }
 
     fn after(&self, args: &[&str]) -> Env {
-        Env {
-            claude: self.claude.clone(),
-            no_codex: self.no_codex.clone(),
-            antigravity: self.antigravity.clone(),
-            user_home: self.user_home.clone(),
-            after: self.after.iter().cloned().chain(args.iter().map(|a| (*a).into())).collect(),
-        }
+        let mut out = self.clone();
+        out.after.extend(args.iter().map(|a| (*a).into()));
+        out
     }
 
     fn cmd(&self) -> Command {
@@ -287,14 +284,15 @@ fn view_keeps_the_photos(env: &Env, t: &Path, args: &[&str], server: Option<&fol
     if let Some(srv) = server {
         srv.delete(&format!("/label/jobs/{job}/images/{}", id(0))).unwrap();
     }
-    let view = ["view", job.as_str(), id(2), "-o"];
+    let id2 = id(2);
+    let view_err = |p: &str, exit: i32| env.error(&["view", &job, id2, "-o", p], exit);
     let before: Vec<_> = photos.iter().map(|p| std::fs::read(p).unwrap()).collect();
     let mut refused = vec![paths[1].to_string(), paths[2].to_string()];
     if cfg!(windows) {
         refused.push(format!("{}.", paths[1]));
     }
     for p in &refused {
-        assert_eq!(env.fails(&[&view[..], &[p.as_str()]].concat(), 2), "usage", "{p}");
+        assert_eq!(view_err(p, 2)["code"], "usage", "{p}");
     }
     assert_eq!(photos.iter().map(|p| std::fs::read(p).unwrap()).collect::<Vec<_>>(), before);
 
@@ -302,14 +300,14 @@ fn view_keeps_the_photos(env: &Env, t: &Path, args: &[&str], server: Option<&fol
     std::fs::create_dir_all(preview.parent().unwrap()).unwrap();
     for _ in 0..2 {
         std::fs::write(&preview, b"old").unwrap();
-        env.ok(&[&view[..], &[ps(&preview)]].concat());
+        env.ok(&["view", &job, id2, "-o", ps(&preview)]);
         assert_eq!(&std::fs::read(&preview).unwrap()[..2], [0xff, 0xd8]);
     }
     let new = t.join("previews/new.jpg");
-    env.ok(&[&view[..], &[ps(&new)]].concat());
+    env.ok(&["view", &job, id2, "-o", ps(&new)]);
     assert!(new.is_file());
-    assert_eq!(env.fails(&[&view[..], &[ps(&t.join("previews"))]].concat(), 1), "io_error");
-    let e = env.error(&[&view[..], &[ps(&t.join("missing/x.jpg"))]].concat(), 1);
+    assert_eq!(view_err(ps(&t.join("previews")), 1)["code"], "io_error");
+    let e = view_err(ps(&t.join("missing/x.jpg")), 1);
     assert!(e["code"] == "io_error" && s(&e["message"]).contains("missing/x.jpg: "));
 }
 
@@ -445,19 +443,10 @@ fn numeric_class_name_round_trips_and_rejects_ambiguous_bare_token() {
         .collect();
     assert_eq!(displayed, vec!["id:0,1,1,10,10", "id:1,2,2,20,20"]);
 
-    let rt = env.ok(&[
-        "set",
-        &job,
-        img,
-        "--expect",
-        rev2,
-        "--size",
-        "64x48",
-        "--box",
-        &displayed[0],
-        "--box",
-        &displayed[1],
-    ]);
+    let rt = env.ok_f(
+        &["set", &job, img, "--expect", rev2],
+        &format!("--size 64x48 --box {} --box {}", displayed[0], displayed[1]),
+    );
     assert_eq!(rt["boxes"], json!([[0, 1, 1, 10, 10], [1, 2, 2, 20, 20]]));
     let rev3 = s(&rt["revision"]);
     let amb = env.error(&argv(&["set", &job, img, "--expect", rev3], "--size 64x48 --box 0,2,2,20,20"), 2);

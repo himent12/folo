@@ -143,9 +143,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_second_server_sees_the_first_and_its_address() {
+    fn a_second_server_sees_the_first_and_stale_addresses_are_dropped() {
         let dir = TestDir::new("serve-lock");
+        std::fs::write(dir.path().join("serve.json"), r#"{"url":"http://127.0.0.1:1"}"#).unwrap();
         let Acquire::Held(first) = acquire(dir.path()).unwrap() else { panic!("the first takes the lock") };
+        assert!(!dir.path().join("serve.json").exists());
         assert!(matches!(acquire(dir.path()).unwrap(), Acquire::InUse { url: None }));
         first.publish("http://127.0.0.1:4242").unwrap();
         assert!(
@@ -154,14 +156,6 @@ mod tests {
         drop(first);
         assert!(!dir.path().join("serve.json").exists());
         assert!(matches!(acquire(dir.path()).unwrap(), Acquire::Held(_)));
-    }
-
-    #[test]
-    fn a_stale_address_is_dropped_by_the_next_owner() {
-        let dir = TestDir::new("serve-lock-stale");
-        std::fs::write(dir.path().join("serve.json"), r#"{"url":"http://127.0.0.1:1"}"#).unwrap();
-        let Acquire::Held(_lock) = acquire(dir.path()).unwrap() else { panic!("free") };
-        assert!(!dir.path().join("serve.json").exists());
     }
 
     fn slow_server(dir: &Path, delay: Duration) -> String {

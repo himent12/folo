@@ -228,11 +228,7 @@ fn create(a: BenchCreateArgs, out: Out) -> Result<(), CliError> {
         folo_server::bench::check_create(&a.name, &a.description, a.max_images, a.seed, plan.as_ref())
             .map_err(api_error)?;
         let s = open(&a.conn, None)?;
-        let split = a.split.map(|s| match s {
-            SplitArg::Train => folo_api::Split::Train,
-            SplitArg::Val => folo_api::Split::Val,
-            SplitArg::Test => folo_api::Split::Test,
-        });
+        let split = a.split.map(Into::into);
         let mut registered_ds = None;
         let source = match (a.dataset, a.data, a.label_job) {
             (Some(dataset_id), _, _) => BenchSource::Dataset { dataset_id, split },

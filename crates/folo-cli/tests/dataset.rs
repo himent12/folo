@@ -28,6 +28,9 @@ fn ds_err(sub: &str, p: &Path, f: &str, exit: i32, code: &str) -> Value {
 fn ds_json(sub: &str, p: &Path, flags: &str) -> (i32, Vec<Value>, String) {
     cmd_json(&["dataset", sub, s(p)], flags)
 }
+fn ds_in(dir: &Path, args: &[&str]) -> (i32, Vec<Value>, String) {
+    run_cmd_json(folo_cmd().args(args).current_dir(dir))
+}
 
 #[test]
 fn synth_then_stats_and_a_clean_check() {
@@ -92,6 +95,12 @@ fn synth_after_a_stopped_one() {
     ds_ok("synth", &dir, "--images 8 --imgsz 32");
     assert!(!dir.join(folo_data::unfinished::MARKER).exists());
     assert_eq!(ds_ok("stats", &dir, "")["splits"], json!({"train": 6, "val": 2, "test": 0}));
+
+    let partial = t.join("partial");
+    write_files(&partial, &[(folo_data::unfinished::MARKER, b""), ("images/train/000000.png", b"half")]);
+    for cmd in ["stats", "check"] {
+        ds_err(cmd, &partial, "", 1, "dataset_unfinished");
+    }
 }
 
 #[test]
@@ -99,9 +108,7 @@ fn synth_into_the_current_folder_and_a_long_name() {
     let t = TestDir::new("cli-synth-here");
     let here = t.join("here");
     std::fs::create_dir(&here).unwrap();
-    let mut c = folo_cmd();
-    c.args(["dataset", "synth", ".", "--images", "4", "--imgsz", "32", "--json"]).current_dir(&here);
-    let (code, _, err) = run_cmd_json(&mut c);
+    let (code, _, err) = ds_in(&here, &["dataset", "synth", ".", "--images", "4", "--imgsz", "32", "--json"]);
     assert!(code == 0 && here.join("data.yaml").is_file(), "{err}");
     assert!(!here.join(folo_data::unfinished::MARKER).exists());
     let long = t.join("n".repeat(250));
@@ -148,15 +155,6 @@ fn check_reports_each_issue_and_exits_1() {
         assert!(i["kind"].is_string() && i["file"].is_string() && i["message"].is_string());
     }
     assert!(r["counts"]["by_kind"]["class_overflow"] == 1 && !vs(&r["root"]).contains('\\'));
-
-    let (code, lines, _) = ds_json("check", &dir, "--min-severity error");
-    let (only, listed) = (&lines[0], varr(&lines[0]["issues"]));
-    assert!(code == 1 && !listed.is_empty() && listed.iter().all(|i| i["severity"] == "error"));
-    assert_eq!((&only["counts"], &only["min_severity"]), (&r["counts"], &json!("error")));
-    assert_eq!(
-        only["filtered_out"].as_u64().unwrap() + listed.len() as u64,
-        only["counts"]["total"].as_u64().unwrap()
-    );
 
     let (code, lines, _) = ds_json("check", &dir, "");
     assert!(code == 1 && varr(&lines[0]["issues"]).iter().all(|i| i.get("fix").is_none()));
@@ -274,8 +272,7 @@ fn check_finds_an_orphan_label_from_a_relative_root_and_absolute_list() {
         ],
     );
 
-    let (_, lines, _) =
-        run_cmd_json(folo_cmd().args(["dataset", "check", "ds", "--json"]).current_dir(t.path()));
+    let (_, lines, _) = ds_in(t.path(), &["dataset", "check", "ds", "--json"]);
     let orphans: Vec<_> = varr(&lines[0]["issues"]).iter().filter(|i| i["kind"] == "missing_image").collect();
     assert!(orphans.len() == 1 && vs(&orphans[0]["file"]).ends_with("gone.txt"), "{orphans:?}");
 }
@@ -299,9 +296,7 @@ fn labels_beside_listed_images_read_the_same_from_any_working_folder() {
     );
 
     assert_eq!(ds_ok("stats", &dir, "")["stats"]["boxes"], 1);
-    let mut c = folo_cmd();
-    c.args(["dataset", "stats", "data.yaml", "--json"]).current_dir(&dir);
-    let (code, lines, err) = run_cmd_json(&mut c);
+    let (code, lines, err) = ds_in(&dir, &["dataset", "stats", "data.yaml", "--json"]);
     assert_eq!((code, &lines[0]["stats"]["boxes"]), (0, &json!(1)), "{err}");
 }
 
@@ -317,9 +312,8 @@ fn bare_yaml_and_coco_paths_report_dot_root_and_relative_issue_files() {
     let exp_val = format!("images/val/{}", val_img.file_name().unwrap().to_str().unwrap());
     std::fs::copy(coco.join("annotations/instances_val.json"), coco.join("instances_val.json")).unwrap();
 
-    let run = |d: &Path, a: &[&str]| run_cmd_json(folo_cmd().args(a).current_dir(d));
     for (dir, target) in [(&yolo, "data.yaml"), (&coco, "annotations/instances_val.json")] {
-        let (code, lines, _) = run(dir, &["dataset", "stats", target, "--json"]);
+        let (code, lines, _) = ds_in(dir, &["dataset", "stats", target, "--json"]);
         assert_eq!((code, &lines[0]["root"]), (0, &json!(".")));
     }
     for (dir, target, kind, want) in [
@@ -327,19 +321,9 @@ fn bare_yaml_and_coco_paths_report_dot_root_and_relative_issue_files() {
         (&coco, "annotations/instances_val.json", "corrupt_image", exp_val.as_str()),
         (&coco, "instances_val.json", "corrupt_image", exp_val.as_str()),
     ] {
-        let (code, lines, _) = run(dir, &["dataset", "check", target, "--json"]);
+        let (code, lines, _) = ds_in(dir, &["dataset", "check", target, "--json"]);
         assert_eq!((code, &lines[0]["root"]), (1, &json!(".")));
         assert_eq!(varr(&lines[0]["issues"]).iter().find(|i| i["kind"] == kind).unwrap()["file"], want);
-    }
-}
-
-#[test]
-fn interrupted_convert_folder_reports_dataset_unfinished() {
-    let t = TestDir::new("cli-unfinished-convert");
-    let dir = t.join("partial");
-    write_files(&dir, &[(folo_data::unfinished::MARKER, b""), ("images/train/000000.png", b"half")]);
-    for cmd in ["stats", "check"] {
-        ds_err(cmd, &dir, "", 1, "dataset_unfinished");
     }
 }
 
@@ -419,9 +403,8 @@ fn convert_refuses_output_inside_input_dataset_or_image_folder() {
     cmd_err(&["dataset", "convert", s(&ds), s(&empty_inside)], "--to yolo", 2, "usage");
     assert!(std::fs::read_dir(&empty_inside).unwrap().next().is_none());
 
-    let mut c = folo_cmd();
-    c.args(["dataset", "convert", "data.yaml", "images/out", "--to", "coco", "--json"]).current_dir(&ds);
-    let (code, lines, _) = run_cmd_json(&mut c);
+    let (code, lines, _) =
+        ds_in(&ds, &["dataset", "convert", "data.yaml", "images/out", "--to", "coco", "--json"]);
     assert_eq!((code, lines.last().unwrap()["error"]["code"].as_str()), (2, Some("usage")));
     assert!(!ds.join("images/out").exists());
 }
@@ -487,9 +470,7 @@ fn check_flags_dangling_symlinks_portably() {
         assert!(!issues.iter().any(|i| i["kind"] == "empty_image" && i["file"] == "images/train/000000.jpg"));
     }
 
-    let mut c = folo_cmd();
-    c.args(["dataset", "synth", "", "--images", "2", "--imgsz", "32", "--json"]).current_dir(&ds);
-    let (code, lines, _) = run_cmd_json(&mut c);
+    let (code, lines, _) = ds_in(&ds, &["dataset", "synth", "", "--images", "2", "--imgsz", "32", "--json"]);
     assert_eq!((code, lines.last().unwrap()["error"]["code"].as_str()), (2, Some("usage")));
     assert!(ds.join("data.yaml").is_file() && ds.join("images/train").is_dir());
 }

@@ -182,20 +182,12 @@ mod tests {
     use folo_test_support::TestDir;
 
     #[test]
-    fn the_list_says_whether_each_file_is_downloaded() {
+    fn sums_sha256_and_cache_word() {
         assert_eq!((cache_word(true), cache_word(false)), ("downloaded", "not downloaded"));
-    }
-
-    #[test]
-    fn sums_lookup() {
         let sums = "abc123  folo-n-coco.folo\nDEF456 *folo-n-coco-f16.folo\n";
         assert_eq!(expected_sha256(sums, "folo-n-coco.folo").as_deref(), Some("abc123"));
         assert_eq!(expected_sha256(sums, "folo-n-coco-f16.folo").as_deref(), Some("def456"));
         assert_eq!(expected_sha256(sums, "folo-n.folo"), None);
-    }
-
-    #[test]
-    fn sha256_known_value() {
         let dir = TestDir::new("sha");
         let f = dir.join("abc.txt");
         std::fs::write(&f, b"abc").unwrap();

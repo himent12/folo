@@ -153,10 +153,25 @@ const RESUME_MAY_CHANGE: &[&str] =
 pub(super) fn check_resume_flags(args: &TrainArgs, stored: &TrainConfig) -> Result<(), CliError> {
     let have = serde_json::to_value(stored).expect("configs serialize");
     for id in args.explicit.iter().filter(|id| !RESUME_MAY_CHANGE.contains(&id.as_str())) {
-        let (stored_value, given) = match id.as_str() {
+        let k = id.as_str();
+        let (stored_value, given) = match k {
             "model" => (have["arch"].clone(), json!(args.model)),
-            "name" => (have["name"].clone(), json!(args.name)),
-            "epochs" => (have["epochs"].clone(), json!(args.epochs)),
+            "name" => (have[k].clone(), json!(args.name)),
+            "epochs" => (have[k].clone(), json!(args.epochs)),
+            "imgsz" => (have[k].clone(), json!(args.imgsz)),
+            "lrf" => (have[k].clone(), json!(args.lrf)),
+            "cos_lr" => (have[k].clone(), json!(args.cos_lr)),
+            "amp" => (have[k].clone(), json!(args.amp)),
+            "warmup_epochs" => (have[k].clone(), json!(args.warmup_epochs)),
+            "patience" => (have[k].clone(), json!(args.patience)),
+            "seed" => (have[k].clone(), json!(args.seed)),
+            "lr0" => (have[k].clone(), json!(folo_vision::train::f32_decimal(args.lr0))),
+            "optimizer" => (have[k].clone(), json!(format!("{:?}", args.optimizer).to_lowercase())),
+            "head" => (have[k].clone(), json!(args.head.map(folo_vision::model::HeadMode::from))),
+            "lr_schedule" => (
+                json!(stored.effective_lr_schedule()),
+                json!(args.lr_schedule.map(folo_vision::train::LrScheduleKind::from)),
+            ),
             "batch" => match args.batch {
                 crate::cli::BatchArg::Auto if stored.auto_batch => (json!("auto"), json!("auto")),
                 crate::cli::BatchArg::Auto => (have["batch"].clone(), json!("auto")),
@@ -166,39 +181,22 @@ pub(super) fn check_resume_flags(args: &TrainArgs, stored: &TrainConfig) -> Resu
                 if let Some(t) = args.auto_batch_target {
                     check_auto_batch_target(t)?;
                 }
-                let prev = if stored.auto_batch { have["auto_batch_target"].clone() } else { Value::Null };
-                (prev, json!(args.auto_batch_target))
+                (if stored.auto_batch { have[k].clone() } else { Value::Null }, json!(args.auto_batch_target))
             }
-            "imgsz" => (have["imgsz"].clone(), json!(args.imgsz)),
-            "optimizer" => (have["optimizer"].clone(), json!(format!("{:?}", args.optimizer).to_lowercase())),
-            "lr0" => (have["lr0"].clone(), json!(folo_vision::train::f32_decimal(args.lr0))),
-            "lrf" => (have["lrf"].clone(), json!(args.lrf)),
-            "cos_lr" => (have["cos_lr"].clone(), json!(args.cos_lr)),
-            "lr_schedule" => (
-                json!(stored.effective_lr_schedule()),
-                json!(args.lr_schedule.map(folo_vision::train::LrScheduleKind::from)),
-            ),
-            "amp" => (have["amp"].clone(), json!(args.amp)),
-            "head" => (have["head"].clone(), json!(args.head.map(folo_vision::model::HeadMode::from))),
-            "warmup_epochs" => (have["warmup_epochs"].clone(), json!(args.warmup_epochs)),
-            "patience" => (have["patience"].clone(), json!(args.patience)),
-            "seed" => (have["seed"].clone(), json!(args.seed)),
-            "mosaic" => (have["augment"]["mosaic"].clone(), json!(args.mosaic)),
-            "mixup" => (have["augment"]["mixup"].clone(), json!(args.mixup)),
-            "fliplr" => (have["augment"]["fliplr"].clone(), json!(args.fliplr)),
-            "scale" => (have["augment"]["scale"].clone(), json!(args.scale)),
-            "translate" => (have["augment"]["translate"].clone(), json!(args.translate)),
-            "close_mosaic" => (have["augment"]["close_mosaic"].clone(), json!(args.close_mosaic)),
-            "hsv" => (have["augment"]["hsv"].clone(), json!(args.hsv)),
+            "mosaic" => (have["augment"][k].clone(), json!(args.mosaic)),
+            "mixup" => (have["augment"][k].clone(), json!(args.mixup)),
+            "fliplr" => (have["augment"][k].clone(), json!(args.fliplr)),
+            "scale" => (have["augment"][k].clone(), json!(args.scale)),
+            "translate" => (have["augment"][k].clone(), json!(args.translate)),
+            "close_mosaic" => (have["augment"][k].clone(), json!(args.close_mosaic)),
+            "hsv" => (have["augment"][k].clone(), json!(args.hsv)),
             "weights" => {
-                return Err(invalid_config(
-                    "--weights cannot change a resumed run (it continues from its checkpoint)",
-                )
-                .hint("leave --weights out to resume the run, or start a new run from those weights without --resume"));
+                return Err(invalid_config("--weights cannot change a resumed run (it continues from its checkpoint)")
+                    .hint("leave --weights out to resume the run, or start a new run from those weights without --resume"));
             }
             _ => continue,
         };
-        let f32_setting = !matches!(id.as_str(), "lrf" | "warmup_epochs" | "auto_batch_target");
+        let f32_setting = !matches!(k, "lrf" | "warmup_epochs" | "auto_batch_target");
         if !same(&stored_value, &given, f32_setting) {
             let flag = format!("--{}", id.replace('_', "-"));
             return Err(invalid_config(format!(

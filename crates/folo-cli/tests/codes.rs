@@ -37,14 +37,13 @@ fn check_cli_code(file: &Path, code: &str, exit: u8) {
 }
 
 fn helper_codes<'a>(file: &Path, text: &'a str, name: &str) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    let bytes = text.as_bytes();
-    let mut offset = 0;
+    let (mut out, bytes, mut offset) = (Vec::new(), text.as_bytes(), 0);
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     while let Some(rel) = text[offset..].find(name) {
         let start = offset + rel;
         let after_name = start + name.len();
         offset = after_name;
-        if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        if start > 0 && is_id(bytes[start - 1]) {
             continue;
         }
         let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
@@ -54,10 +53,7 @@ fn helper_codes<'a>(file: &Path, text: &'a str, name: &str) -> Vec<&'a str> {
         let Some(after_paren) = text[after_name..].trim_start().strip_prefix('(') else { continue };
         let before = text[..start].trim_end();
         if before.ends_with("fn")
-            && before
-                .as_bytes()
-                .get(before.len().wrapping_sub(3))
-                .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+            && before.as_bytes().get(before.len().wrapping_sub(3)).is_none_or(|b| !is_id(*b))
         {
             continue;
         }
@@ -66,7 +62,7 @@ fn helper_codes<'a>(file: &Path, text: &'a str, name: &str) -> Vec<&'a str> {
         });
         let end = lit
             .find('"')
-            .unwrap_or_else(|| panic!("{}: unterminated string literal in `{name}(...)`", file.display()));
+            .unwrap_or_else(|| panic!("{}: unterminated string in `{name}(...)`", file.display()));
         out.push(&lit[..end]);
     }
     out

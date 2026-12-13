@@ -264,6 +264,7 @@ fn fetch(
 }
 
 fn fetch_once(agent: &ureq::Agent, url: &str, name: &str, dest: &Path, out: Out) -> Attempt {
+    let retry = |err, summary, retry_after| Attempt::Retryable { err, summary, retry_after };
     let res = match agent.get(url).call() {
         Ok(res) => res,
         Err(e) => {
@@ -271,11 +272,7 @@ fn fetch_once(agent: &ureq::Agent, url: &str, name: &str, dest: &Path, out: Out)
             let err = rt_err("download_failed", format!("could not download {url}: {summary}")).hint(format!(
                 "check this machine's network connection (or proxy) and try again; {BASE_URL_ENV} downloads from a mirror instead"
             ));
-            return if is_retryable_transport(&e) {
-                Attempt::Retryable { err, summary, retry_after: None }
-            } else {
-                Attempt::Fatal(err)
-            };
+            return if is_retryable_transport(&e) { retry(err, summary, None) } else { Attempt::Fatal(err) };
         }
     };
     let status = res.status().as_u16();
@@ -291,7 +288,7 @@ fn fetch_once(agent: &ureq::Agent, url: &str, name: &str, dest: &Path, out: Out)
             "the server's trouble: try again later; {BASE_URL_ENV} downloads from a mirror instead"
         ));
         return if is_retryable_status(status) {
-            Attempt::Retryable { err, summary: format!("HTTP {status}"), retry_after: ra }
+            retry(err, format!("HTTP {status}"), ra)
         } else {
             Attempt::Fatal(err)
         };
@@ -315,11 +312,7 @@ fn fetch_once(agent: &ureq::Agent, url: &str, name: &str, dest: &Path, out: Out)
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => {
                 let why = e.to_string();
-                break Err(Attempt::Retryable {
-                    err: broke_off(done, why.clone()),
-                    summary: format!("connection broke off: {why}"),
-                    retry_after: None,
-                });
+                break Err(retry(broke_off(done, why.clone()), format!("connection broke off: {why}"), None));
             }
         };
         if let Err(e) = file.write_all(&buf[..n]) {
@@ -330,11 +323,11 @@ fn fetch_once(agent: &ureq::Agent, url: &str, name: &str, dest: &Path, out: Out)
     };
     progress.finish();
     let outcome = outcome.and_then(|()| match total.filter(|&t| t != done) {
-        Some(t) => Err(Attempt::Retryable {
-            err: broke_off(done, format!("the server announced {t} bytes")),
-            summary: format!("incomplete download ({done}/{t} bytes)"),
-            retry_after: None,
-        }),
+        Some(t) => Err(retry(
+            broke_off(done, format!("the server announced {t} bytes")),
+            format!("incomplete download ({done}/{t} bytes)"),
+            None,
+        )),
         None => Ok(()),
     });
     if let Err(attempt) = outcome {
@@ -486,12 +479,8 @@ mod tests {
 
     #[test]
     fn retryable_status_and_transport_classification() {
-        for s in [408, 429, 500, 502, 503, 504] {
-            assert!(is_retryable_status(s), "{s}");
-        }
-        for s in [200, 302, 400, 401, 403, 404, 410, 451] {
-            assert!(!is_retryable_status(s), "{s}");
-        }
+        assert!([408, 429, 500, 502, 503, 504].into_iter().all(is_retryable_status));
+        assert!([200, 302, 400, 401, 403, 404, 410, 451].into_iter().all(|s| !is_retryable_status(s)));
         let io = |k| ureq::Error::Io(std::io::Error::new(k, "err"));
         for err in [
             ureq::Error::HostNotFound,
@@ -593,13 +582,14 @@ mod tests {
             0,
             max_w,
         );
-        assert_eq!((w1, f1.chars().count() - 1), (max_w, max_w));
-        assert!(f1.starts_with('\r') && f1.ends_with("..."));
+        assert!(
+            w1 == max_w && f1.chars().count() - 1 == max_w && f1.starts_with('\r') && f1.ends_with("...")
+        );
         let short = "m.folo: 5.0 MB (50%)";
         let (f2, w2) = render_progress_frame(short, w1, max_w);
         assert_eq!(
-            (w2, f2.chars().count() - 1, &f2),
-            (short.chars().count(), w1, &format!("\r{short}{}", " ".repeat(w1 - w2)))
+            (w2, f2.chars().count() - 1, f2),
+            (short.chars().count(), w1, format!("\r{short}{}", " ".repeat(w1 - w2)))
         );
         assert_eq!(render_progress_clear(w2, max_w), format!("\r{}\r", " ".repeat(w2)));
     }

@@ -373,25 +373,13 @@ mod tests {
         let mut cfg = TrainConfig::default();
         assert!(auto_batch_json(&cfg, None, 1, false).is_none());
         (cfg.auto_batch, cfg.batch, cfg.auto_batch_target) = (true, 8, 0.75);
-
-        let cpu = auto_batch_json(&cfg, None, 8, false).unwrap();
-        assert_eq!(
-            (&cpu["probed"], &cpu["fallback"], cpu.get("resumed")),
-            (&json!(false), &json!("cpu"), None)
-        );
-        assert_eq!(
-            (&cpu["chosen_batch"], &cpu["grad_accum"], &cpu["effective_batch"]),
-            (&json!(8), &json!(8), &json!(64))
-        );
-
-        let resumed = auto_batch_json(&cfg, None, 8, true).unwrap();
-        assert_eq!(
-            (&resumed["probed"], &resumed["resumed"], resumed.get("fallback")),
-            (&json!(false), &json!(true), None)
-        );
-        assert_eq!(
-            (&resumed["chosen_batch"], &resumed["grad_accum"], &resumed["effective_batch"]),
-            (&json!(8), &json!(8), &json!(64))
-        );
+        for (resumed, key, val) in [(false, "fallback", json!("cpu")), (true, "resumed", json!(true))] {
+            let mut want = json!({
+                "probed": false, "chosen_batch": 8, "grad_accum": 8, "effective_batch": 64,
+                "target_utilization": 0.75,
+            });
+            want[key] = val;
+            assert_eq!(auto_batch_json(&cfg, None, 8, resumed).unwrap(), want);
+        }
     }
 }

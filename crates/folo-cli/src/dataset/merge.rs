@@ -154,11 +154,10 @@ pub(super) fn merge(args: MergeArgs, out: Out) -> Result<(), CliError> {
         "splits": splits_json(report.splits), "boxes": report.boxes,
         "renamed_collisions": report.renamed_collisions, "skipped_images": skipped, "seconds": secs,
     });
-    if !unmatched_remaps.is_empty() {
-        rec["unmatched_remaps"] = json!(unmatched_remaps);
-    }
-    if !unmatched_drops.is_empty() {
-        rec["unmatched_drops"] = json!(unmatched_drops);
+    for (key, list) in [("unmatched_remaps", &unmatched_remaps), ("unmatched_drops", &unmatched_drops)] {
+        if !list.is_empty() {
+            rec[key] = json!(list);
+        }
     }
     out.record(&rec);
     let [train, val, test] = report.splits;
@@ -166,17 +165,12 @@ pub(super) fn merge(args: MergeArgs, out: Out) -> Result<(), CliError> {
         "merged {} dataset(s) → {} ({train} train / {val} val / {test} test images, {} classes, {} boxes, {} renamed collision(s)) in {secs:.1}s",
         args.inputs.len(), json::path(&report.root), report.classes.len(), report.boxes, report.renamed_collisions,
     ));
-    if !unmatched_remaps.is_empty() {
-        out.human(format!(
-            "  warning: unmatched --remap source class(es) not found in inputs: {}",
-            unmatched_remaps.join(", ")
-        ));
-    }
-    if !unmatched_drops.is_empty() {
-        out.human(format!(
-            "  warning: unmatched --drop-class name(s) not found in inputs: {}",
-            unmatched_drops.join(", ")
-        ));
+    for (label, list) in
+        [("--remap source class(es)", &unmatched_remaps), ("--drop-class name(s)", &unmatched_drops)]
+    {
+        if !list.is_empty() {
+            out.human(format!("  warning: unmatched {label} not found in inputs: {}", list.join(", ")));
+        }
     }
     if skipped > 0 {
         out.human(format!("  {skipped} image(s) were skipped across inputs (unreadable or broken labels); run `folo dataset check` on each input"));

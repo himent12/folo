@@ -2,10 +2,10 @@
 
 use folo_data::AugmentConfig;
 use folo_vision::TrainConfig;
-use folo_vision::train::{LrScheduleKind, OptimizerChoice};
+use folo_vision::train::LrScheduleKind;
 use serde_json::json;
 
-use crate::cli::{OptimizerArg, TrainArgs};
+use crate::cli::TrainArgs;
 use crate::output::CliError;
 
 use super::invalid_config;
@@ -18,12 +18,6 @@ pub(super) fn config_of(
     arch: String,
     default_head: folo_vision::model::HeadMode,
 ) -> TrainConfig {
-    let optimizer = match args.optimizer {
-        OptimizerArg::Auto => OptimizerChoice::Auto,
-        OptimizerArg::Sgd => OptimizerChoice::Sgd,
-        OptimizerArg::Adamw => OptimizerChoice::Adamw,
-        OptimizerArg::Musgd => OptimizerChoice::Musgd,
-    };
     TrainConfig {
         name,
         dataset,
@@ -56,7 +50,7 @@ pub(super) fn config_of(
             close_mosaic: args.close_mosaic,
             ..AugmentConfig::default()
         },
-        ..TrainConfig::for_arch_and_optimizer(arch, optimizer)
+        ..TrainConfig::for_arch_and_optimizer(arch, args.optimizer.into())
     }
 }
 

@@ -191,10 +191,6 @@ fn server_run_id(run_dir: &Path) -> Option<String> {
     v["run"]["id"].as_str().map(str::to_string)
 }
 
-pub(super) fn watch_ctrl_c(stop: Arc<AtomicBool>) {
-    watch_interrupt(stop, "stopping after the current batch (interrupt again to abort)…");
-}
-
 /// First Ctrl+C (or Ctrl+Break on Windows) sets `stop` and prints `message`; second exits (130).
 pub(crate) fn watch_interrupt(stop: Arc<AtomicBool>, message: &'static str) {
     let (ready, registered) = std::sync::mpsc::channel::<()>();

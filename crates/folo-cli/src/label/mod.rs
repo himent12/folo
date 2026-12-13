@@ -9,10 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use folo_api::{
-    LabelAgentId, LabelDatasetRequest, LabelEffort, LabelImageStatus, LabelJob, LabelOutcome, LabelRun,
-    LabelScope, StartLabeling, json,
-};
+use folo_api::{LabelDatasetRequest, LabelJob, LabelOutcome, LabelRun, LabelScope, StartLabeling, json};
 use folo_mcp::label::hints::{self, Front};
 use folo_mcp::label::{BoxEdit, Labels, looks_absolute};
 use folo_mcp::types::{LabelImageViewResult, LabelRunStarted, PxBox};
@@ -75,15 +72,9 @@ pub fn run(cmd: LabelCommand, out: Out) -> Result<(), CliError> {
             if !bounds::LABEL_LIMIT.contains_u64(a.limit) {
                 return Err(usage("--limit must be in 1..=1000"));
             }
-            let status = a.status.map(|s| match s {
-                ImageStatusArg::Pending => LabelImageStatus::Pending,
-                ImageStatusArg::Labeling => LabelImageStatus::Labeling,
-                ImageStatusArg::Labeled => LabelImageStatus::Labeled,
-                ImageStatusArg::Failed => LabelImageStatus::Failed,
-            });
             let (items, total) = open(&a.conn, false)?
                 .labels
-                .image_page(&a.job, status, a.reviewed, a.boxes, a.offset, a.limit)
+                .image_page(&a.job, a.status.map(Into::into), a.reviewed, a.boxes, a.offset, a.limit)
                 .map_err(api_error)?;
             let end = a.offset + items.len() as u64;
             out.record(
@@ -212,17 +203,9 @@ fn start(a: LabelStartArgs, out: Out) -> Result<(), CliError> {
     }
     let s = open(&a.conn, false)?;
     let req = StartLabeling {
-        agent: match a.agent {
-            AgentArg::Claude => LabelAgentId::Claude,
-            AgentArg::Codex => LabelAgentId::Codex,
-            AgentArg::Antigravity => LabelAgentId::Antigravity,
-        },
+        agent: a.agent.into(),
         model: a.model,
-        effort: a.effort.map(|e| match e {
-            EffortArg::Low => LabelEffort::Low,
-            EffortArg::Medium => LabelEffort::Medium,
-            EffortArg::High => LabelEffort::High,
-        }),
+        effort: a.effort.map(Into::into),
         fast: a.fast,
         scope: if a.all { LabelScope::All } else { LabelScope::Unlabeled },
         image_ids: (!a.images.is_empty()).then_some(a.images),
