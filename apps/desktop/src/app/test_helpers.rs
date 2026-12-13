@@ -521,7 +521,7 @@ impl AppHarness {
     /// Run an opt-in live check with bundled icons and text so its screenshots match the app.
     pub(crate) fn open_live(api: Arc<dyn Backend>, w: f32, h: f32, mode: Mode) -> Self {
         let mut h = Self::open_ext(api, w, h, 1.0, mode, true, true, true);
-        h.settle();
+        h.mutate_settle(|app| app.server_mode = super::ServerMode::Local);
         h
     }
 
