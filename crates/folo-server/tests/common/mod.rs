@@ -625,7 +625,7 @@ pub fn dir_names_opt(dir: &Path) -> Vec<String> {
 pub fn walk_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display())) {
-        let p = entry.unwrap().path();
+        let p = entry.unwrap_or_else(|e| panic!("read_dir entry {}: {e}", dir.display())).path();
         if p.is_dir() { out.extend(walk_files(&p)) } else { out.push(p) }
     }
     out

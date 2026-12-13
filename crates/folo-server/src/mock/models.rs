@@ -526,9 +526,9 @@ impl MockStore {
     }
 
     pub(super) fn model_eval_impl(&self, id: &str) -> Result<ModelEval> {
-        if let Some(basis) =
-            self.models.read().unwrap().iter().find(|m| m.model.id == id).map(|m| m.basis.clone())
-        {
+        let static_basis =
+            self.models.read().unwrap().iter().find(|m| m.model.id == id).map(|m| m.basis.clone());
+        if let Some(basis) = static_basis {
             return Ok(basis.eval());
         }
         let user_runs = self.user_runs();

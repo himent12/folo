@@ -402,6 +402,8 @@ async fn review_filters_and_revisions() {
 
     let r1 = f.start(&job.id, json!({ "agent": "claude" })).await.run.unwrap().id;
     f.idle(&job.id).await;
+    let first = f.images(&job.id, "").await;
+    assert!(first.images.iter().all(|i| i.status == LabelImageStatus::Labeled && !i.reviewed));
     let r2 = f.start(&job.id, json!({ "agent": "claude", "scope": "all" })).await.run.unwrap().id;
     f.idle(&job.id).await;
     assert!(r1.starts_with("lr_") && r2.starts_with("lr_") && r1 != r2);

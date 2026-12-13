@@ -318,8 +318,12 @@ mod tests {
             .get_envs()
             .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
             .collect();
-        for (var, val) in ENV {
-            assert!(env.contains(&(var.into(), val.into())), "{var} missing from {env:?}");
+        for var in [
+            "DISABLE_PROMPT_CACHING",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "CLAUDE_CODE_DISABLE_ADVISOR_TOOL",
+        ] {
+            assert!(env.contains(&(var.into(), "1".into())), "{var} missing from {env:?}");
         }
         let line = stdin(&req);
         let c =
