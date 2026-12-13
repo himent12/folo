@@ -4,7 +4,6 @@
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
 
-use crate::api::*;
 use crate::app::FoloApp;
 use crate::controls::Btn;
 use crate::screens::overview::kit::*;

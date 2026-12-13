@@ -1,6 +1,6 @@
 //! Public descriptions for shared controls. Never use element IDs or arbitrary option text as labels.
 
-use crate::api::SplitsExt;
+use crate::api::{Label, SplitsExt};
 use crate::app::{FoloApp, Route};
 use crate::charts::nearest;
 use folo_ui::{AccessibleRole, SharedString};
