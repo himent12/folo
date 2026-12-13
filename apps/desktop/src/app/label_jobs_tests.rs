@@ -143,7 +143,7 @@ fn edits_keep_box_indices_and_preserve_unrelated_changes_when_reopened() {
     h.act_settle(|t, cx| {
         let f = t.label.new_job.as_ref().unwrap();
         t.set_text(&f.name, "Seal review", cx);
-        t.set_text(&f.classes, &changed.join(", "), cx);
+        t.set_text(&f.classes, changed.join(", "), cx);
         t.set_text(&f.instructions, "Mark the outer rim.", cx);
         t.submit_label_form(cx);
     });
