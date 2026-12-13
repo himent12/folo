@@ -39,7 +39,7 @@ use super::runs::RlRunEntry;
 use super::{err_invalid_config, from_data_action_space, omni_error};
 
 const MAX_COLLECT_STEPS: usize = 64;
-const EVAL_EPISODES_PER_ENV: usize = 2;
+pub(super) const EVAL_EPISODES_PER_ENV: usize = 2;
 
 enum PreparedOmni {
     Pixel {
@@ -218,7 +218,7 @@ fn instantiate_all(envs_store: &RlEnvs, env_ids: &[String]) -> Result<Vec<Instan
     Ok(out)
 }
 
-fn round_omni_dim(dim: u32) -> usize {
+pub(super) fn round_omni_dim(dim: u32) -> usize {
     let clamped = dim.clamp(32, 128);
     let rounded = ((clamped + 15) / 32) * 32;
     rounded.clamp(32, 128) as usize

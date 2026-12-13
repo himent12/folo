@@ -42,10 +42,13 @@ describe('FOLO Studio RL (#/rl)', () => {
     await until(() => card.getAttribute('aria-checked') === 'true', 'pre-selected aria-checked');
     expect(textOf(target)).toContain(`Selected: ${targetDetect.name}`);
 
-    // Model detail screen shows "RL this model" button linking to #/rl?base=detect:<id>
+    // Model detail screen shows BOTH "Compare" (#1111) and "RL this model" linking to #/rl?base=detect:<id>
     const { target: tModel } = openRoute(`/models/${targetDetect.id}`, () => <Model />, { api, features: [RL_FEATURE] });
     const modelRlLink = await until(() => q<HTMLAnchorElement>(`a[href="#/rl?base=${encodeURIComponent(`detect:${targetDetect.id}`)}"]`, tModel), 'model rl button');
     expect(textOf(modelRlLink)).toContain('RL this model');
+    const modelCompareLink = q<HTMLAnchorElement>(`a[href="#/models/compare?ids=${encodeURIComponent(targetDetect.id)}"]`, tModel);
+    expect(modelCompareLink).not.toBeNull();
+    expect(textOf(modelCompareLink)).toContain('Compare');
 
     // World Models tab shows "RL this model" links for non-VAE world models
     const worldModels = (await api.worldModels()).filter((m) => m.imgsz > 0);
@@ -230,5 +233,44 @@ describe('FOLO Studio RL (#/rl)', () => {
     expect(textOf(target)).toContain('Arena Chase');
     expect(rlRunSpy).toHaveBeenCalledTimes(2);
     expect(rlMetricsSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('clears stale phaseDetail when terminal done or stopped SSE events arrive', async () => {
+    const api = new MockApi('normal', 0);
+    const seedRun = (await api.rlRuns())[0]!;
+    const runningRun: RlRun = {
+      ...seedRun,
+      id: 'rlrun_terminal_detail',
+      name: 'terminal-detail-run',
+      status: 'running',
+      phase: 'training_rl',
+      phase_detail: 'Dyna round 2/2',
+      iteration: 2,
+      total_iterations: 4,
+      policy_id: null,
+      error: null,
+      finished: null,
+    };
+
+    for (const kind of ['done', 'stopped'] as const) {
+      let handlers: RlEventHandlers | null = null;
+      vi.spyOn(api, 'rlRunEvents').mockImplementation((_id, h) => {
+        handlers = h;
+        return () => {};
+      });
+      const { target } = openRoute('/rl', () => <LiveRunMonitor run={runningRun} onRefresh={() => {}} />, { api, features: [RL_FEATURE] });
+      await until(() => handlers !== null, `subscribed (${kind})`);
+      expect(textOf(q('.prog-head', target))).toContain('Dyna round 2/2');
+      if (kind === 'done') {
+        handlers!.done?.({ mean_return: 11.2, best_return: 11.2, policy_id: 'rlpol_done_clear' });
+        await until(() => textOf(q('.prog-head', target)).includes('Done'), 'done clears phaseDetail');
+        expect(textOf(q('.prog-head', target))).not.toContain('Dyna round 2/2');
+      } else {
+        handlers!.stopped?.({});
+        await until(() => textOf(q('.prog-head', target)).includes('Stopped'), 'stopped clears phaseDetail');
+        expect(textOf(q('.prog-head', target))).not.toContain('Dyna round 2/2');
+      }
+      teardownRoute();
+    }
   });
 });

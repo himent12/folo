@@ -447,6 +447,35 @@ mod tests {
         let mismatch_cont = api.create_rl_run(&cfg("world:wm_drive", &["builtin_arena_chase"])).unwrap_err();
         assert_eq!(mismatch_cont.code, "invalid_config");
 
+        // Same-arity discrete spaces with different/reordered names must be rejected (full equality).
+        let up_down_env = api
+            .generate_rl_envs(&GenerateRlEnvsRequest {
+                agent: LabelAgentId::Codex,
+                model: None,
+                effort: None,
+                fast: None,
+                base_model_id: "detect:m_44c0".into(),
+                goal: "vertical dodge".into(),
+                count: 1,
+                difficulty_spread: None,
+                resolution: None,
+                action_space: Some(WorldActionSpace::Discrete {
+                    names: vec!["stay".into(), "up".into(), "down".into()],
+                }),
+            })
+            .unwrap()
+            .envs
+            .remove(0);
+        // `world:wm_breakout` declares ["stay", "left", "right"] != ["stay", "up", "down"].
+        let mismatch_names =
+            api.create_rl_run(&cfg("world:wm_breakout", &[up_down_env.id.as_str()])).unwrap_err();
+        assert_eq!(mismatch_names.code, "invalid_config");
+        // Mixing `builtin_breakout_rally` (["stay", "left", "right"]) with ["stay", "up", "down"].
+        let mismatch_env_names = api
+            .create_rl_run(&cfg("detect:m_44c0", &["builtin_breakout_rally", up_down_env.id.as_str()]))
+            .unwrap_err();
+        assert_eq!(mismatch_env_names.code, "invalid_config");
+
         // Compatible multi-env selection succeeds.
         assert!(
             api.create_rl_run(&cfg("omni:om_arena_n", &["builtin_arena_chase", "rlenv_evasion_01"])).is_ok()

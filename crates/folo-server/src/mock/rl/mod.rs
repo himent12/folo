@@ -30,8 +30,9 @@ use crate::rl::generate::{
 use crate::rl::runs::validate_rl_run_config;
 use crate::rl::{
     RlEnvFilter, RlRunSseResync, RlRunSseSubscription, RlStore, err_base_model_not_found, err_env_not_found,
-    err_invalid_body, err_invalid_config, err_policy_not_found, err_run_active, err_run_not_active,
-    err_run_not_found, from_data_action_space, rl_status_to_run_status, to_data_action_space,
+    err_invalid_body, err_invalid_config, err_policy_in_use, err_policy_not_found, err_run_active,
+    err_run_not_active, err_run_not_found, from_data_action_space, rl_status_to_run_status,
+    to_data_action_space,
 };
 use crate::store::{ImageData, SseFrame, Store, Weights, WeightsBody, WeightsFormat, weights_file_name};
 use crate::util::{fnv1a, rfc3339, unique_id, unix_now};
@@ -348,12 +349,17 @@ impl RlStore for MockRl {
         let target_res = resolve_target_resolution(req.resolution, &base)?;
         let target_space = resolve_target_action_space(req.action_space.as_ref(), &base)?;
 
-        let diffs = [
-            RlEnvDifficulty::Easy,
-            RlEnvDifficulty::Medium,
-            RlEnvDifficulty::Hard,
-            RlEnvDifficulty::Adversarial,
-        ];
+        let diffs: &[RlEnvDifficulty] =
+            match req.difficulty_spread.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+                Some("hard") => &[RlEnvDifficulty::Hard, RlEnvDifficulty::Adversarial],
+                Some("uniform") => &[RlEnvDifficulty::Medium],
+                _ => &[
+                    RlEnvDifficulty::Easy,
+                    RlEnvDifficulty::Medium,
+                    RlEnvDifficulty::Hard,
+                    RlEnvDifficulty::Adversarial,
+                ],
+            };
         let mut generated = Vec::with_capacity(req.count as usize);
         let created = rfc3339(unix_now());
         let generator = RlEnvGenerator {
@@ -662,7 +668,65 @@ impl RlStore for MockRl {
     fn delete_policy(&self, id: &str) -> Result<()> {
         let mut guard = self.policies.write().unwrap();
         let pos = guard.iter().position(|p| p.policy.id == id).ok_or_else(|| err_policy_not_found(id))?;
+        let base_id = format!("omni-rl:{id}");
+        let active = self.runs.read().unwrap().iter().any(|r| {
+            let st = r.state.lock().unwrap();
+            !st.deleted && !st.run.status.is_terminal() && st.run.base_model_id == base_id
+        });
+        if active {
+            return Err(err_policy_in_use(id));
+        }
         guard.remove(pos);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::MockStore;
+    use folo_api::LabelAgentId;
+
+    #[test]
+    fn mock_generate_envs_honors_difficulty_spread() {
+        let store = MockStore::new();
+        let rl = store.rl().unwrap();
+        let make_req = |spread: Option<&str>| GenerateRlEnvsRequest {
+            agent: LabelAgentId::Codex,
+            model: None,
+            effort: None,
+            fast: None,
+            base_model_id: "omni:om_mock1".into(),
+            goal: "test spread".into(),
+            count: 4,
+            difficulty_spread: spread.map(str::to_string),
+            resolution: None,
+            action_space: None,
+        };
+
+        let hard = rl.generate_envs(&store, make_req(Some("hard"))).unwrap();
+        assert_eq!(
+            hard.envs.iter().map(|e| e.difficulty).collect::<Vec<_>>(),
+            vec![
+                RlEnvDifficulty::Hard,
+                RlEnvDifficulty::Adversarial,
+                RlEnvDifficulty::Hard,
+                RlEnvDifficulty::Adversarial,
+            ]
+        );
+
+        let uniform = rl.generate_envs(&store, make_req(Some("uniform"))).unwrap();
+        assert!(uniform.envs.iter().all(|e| e.difficulty == RlEnvDifficulty::Medium));
+
+        let curriculum = rl.generate_envs(&store, make_req(Some("curriculum"))).unwrap();
+        assert_eq!(
+            curriculum.envs.iter().map(|e| e.difficulty).collect::<Vec<_>>(),
+            vec![
+                RlEnvDifficulty::Easy,
+                RlEnvDifficulty::Medium,
+                RlEnvDifficulty::Hard,
+                RlEnvDifficulty::Adversarial,
+            ]
+        );
     }
 }

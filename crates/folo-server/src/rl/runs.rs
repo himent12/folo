@@ -13,7 +13,7 @@ use folo_api::{
     RlRunIteration, RlRunMetrics, RlRunPhase, RlRunStatus, RlTransferSummary, RunFailed, StatusEvent,
 };
 use folo_data::world::ActionSpace;
-use folo_omni::inspect_omni_actor_critic_meta;
+use folo_omni::{inspect_omni_actor_critic_meta, inspect_omni_meta};
 use folo_world::inspect_world_meta;
 use tokio::sync::broadcast;
 
@@ -25,8 +25,8 @@ use crate::util::{fnv1a, one_per_id, rfc3339, unique_id, unix_now};
 
 use super::base_models::ResolvedBaseModel;
 use super::envs::RlEnvs;
-use super::policies::RlPolicies;
-use super::train_exec::execute_rl_run;
+use super::policies::{PolicyPin, RlPolicies};
+use super::train_exec::{EVAL_EPISODES_PER_ENV, execute_rl_run, round_omni_dim};
 use super::{
     RlRunSseResync, RlRunSseSubscription, err_invalid_config, err_run_active, err_run_not_active,
     err_run_not_found, rl_status_to_run_status, to_data_action_space,
@@ -55,6 +55,7 @@ struct RunState {
     iterations: Vec<RlRunIteration>,
     claimed: bool,
     deleted: bool,
+    pin: Option<PolicyPin>,
 }
 
 /// One persisted RL training run and its live SSE broadcast channel.
@@ -67,12 +68,18 @@ pub struct RlRunEntry {
 }
 
 impl RlRunEntry {
-    fn new(id: String, dir: PathBuf, run: RlRun, iterations: Vec<RlRunIteration>) -> Self {
+    fn new(
+        id: String,
+        dir: PathBuf,
+        run: RlRun,
+        iterations: Vec<RlRunIteration>,
+        pin: Option<PolicyPin>,
+    ) -> Self {
         let (sse_tx, _) = broadcast::channel(EVENT_BUFFER);
         Self {
             id,
             dir,
-            state: Mutex::new(RunState { run, iterations, claimed: false, deleted: false }),
+            state: Mutex::new(RunState { run, iterations, claimed: false, deleted: false, pin }),
             sse_tx,
             stop: Arc::new(AtomicBool::new(false)),
         }
@@ -167,7 +174,7 @@ impl RlRunEntry {
     }
 
     pub(crate) fn finish_done(&self, policy_id: Option<String>) {
-        let (done_ev, status_ev) = {
+        let (done_ev, status_ev, _pin) = {
             let mut st = self.lock();
             st.claimed = false;
             st.run.status = RlRunStatus::Done;
@@ -175,17 +182,19 @@ impl RlRunEntry {
             st.run.phase_detail = None;
             st.run.policy_id = policy_id.clone();
             st.run.finished.get_or_insert_with(now);
+            let pin = st.pin.take();
             self.persist_run(&st);
             let done =
                 RlRunDone { mean_return: st.run.mean_return, best_return: st.run.best_return, policy_id };
-            (done, Self::status_event(&st.run))
+            (done, Self::status_event(&st.run), pin)
         };
+        drop(_pin);
         self.broadcast(&RlEvent::Done(done_ev));
         self.broadcast(&RlEvent::Status(status_ev));
     }
 
     pub(crate) fn finish_failed(&self, error: String) {
-        let (fail_ev, status_ev) = {
+        let (fail_ev, status_ev, _pin) = {
             let mut st = self.lock();
             st.claimed = false;
             st.run.status = RlRunStatus::Failed;
@@ -193,30 +202,34 @@ impl RlRunEntry {
             st.run.phase_detail = Some(error.clone());
             st.run.error = Some(error.clone());
             st.run.finished.get_or_insert_with(now);
+            let pin = st.pin.take();
             self.persist_run(&st);
-            (RunFailed { error }, Self::status_event(&st.run))
+            (RunFailed { error }, Self::status_event(&st.run), pin)
         };
+        drop(_pin);
         self.broadcast(&RlEvent::Failed(fail_ev));
         self.broadcast(&RlEvent::Status(status_ev));
     }
 
     pub(crate) fn finish_stopped(&self) {
-        let status_ev = {
+        let (status_ev, _pin) = {
             let mut st = self.lock();
             self.finish_stopped_locked(&mut st)
         };
+        drop(_pin);
         self.broadcast(&RlEvent::Stopped);
         self.broadcast(&RlEvent::Status(status_ev));
     }
 
-    fn finish_stopped_locked(&self, st: &mut RunState) -> StatusEvent {
+    fn finish_stopped_locked(&self, st: &mut RunState) -> (StatusEvent, Option<PolicyPin>) {
         st.claimed = false;
         st.run.status = RlRunStatus::Stopped;
         st.run.phase = RlRunPhase::Stopped;
         st.run.phase_detail = None;
         st.run.finished.get_or_insert_with(now);
+        let pin = st.pin.take();
         self.persist_run(st);
-        Self::status_event(&st.run)
+        (Self::status_event(&st.run), pin)
     }
 
     fn status_event(r: &RlRun) -> StatusEvent {
@@ -313,7 +326,7 @@ impl RlRuns {
                     run.error = Some("the server stopped while the RL run was active".into());
                     run.finished.get_or_insert_with(now);
                 }
-                let entry = Arc::new(RlRunEntry::new(run.id.clone(), d, run, iterations));
+                let entry = Arc::new(RlRunEntry::new(run.id.clone(), d, run, iterations, None));
                 if interrupted {
                     let st = entry.lock();
                     entry.persist_run(&st);
@@ -392,29 +405,11 @@ impl RlRuns {
             folo_vision::train::amp_available(device).map_err(engine::engine_error)?;
         }
 
-        // Validate all selected environments exist, share an identical full ActionSpace, and stay within
-        // the aggregate replay frame-byte budget before queueing or allocating.
-        let mut env_names = Vec::with_capacity(config.env_ids.len());
+        // Validate all selected environments exist and share an identical full ActionSpace.
+        let mut envs = Vec::with_capacity(config.env_ids.len());
         let mut shared_space = None;
-        let mut total_replay_bytes: u64 = 0;
         for env_id in &config.env_ids {
             let env = self.envs.get(env_id)?;
-            let env_bytes = env_replay_bytes(config.episodes_per_env, env.max_steps, env.resolution)
-                .and_then(|b| total_replay_bytes.checked_add(b));
-            match env_bytes {
-                Some(acc) if acc <= MAX_RL_REPLAY_BYTES => total_replay_bytes = acc,
-                _ => {
-                    return Err(err_invalid_config(format!(
-                        "estimated replay frame buffer exceeds the {} MiB limit ({} env(s), {} episodes/env)",
-                        MAX_RL_REPLAY_BYTES / (1024 * 1024),
-                        config.env_ids.len(),
-                        config.episodes_per_env
-                    ))
-                    .hint(
-                        "reduce episodes_per_env, select fewer environments, or use lower-resolution/shorter environments",
-                    ));
-                }
-            }
             let data_space = to_data_action_space(&env.action_space)?;
             if let Some(ref first) = shared_space {
                 if first != &data_space {
@@ -426,7 +421,7 @@ impl RlRuns {
             } else {
                 shared_space = Some(data_space);
             }
-            env_names.push(env.name);
+            envs.push(env);
         }
         let env_space = shared_space.expect("env_ids validated non-empty");
         if let Some(ref base_sp) = base.model.action_space {
@@ -446,6 +441,11 @@ impl RlRuns {
                 "latent world models require an Omni checkpoint + VAE; register a pixel world model or an Omni model + VAE",
             ));
         }
+
+        // Pin server-managed source policies before checking files on disk so a concurrent delete
+        // cannot remove the `.folo` policy or its owned `.omni.folo` backbone while queued or running.
+        let policy_pin = base.source_policy_id.as_deref().map(|pid| self.policies.pin(pid)).transpose()?;
+
         if base.model.kind == RlBaseModelKind::OmniRl {
             let pp = base.parent_omni_path.as_ref().ok_or_else(|| {
                 err_invalid_config(format!(
@@ -472,6 +472,37 @@ impl RlRuns {
                 .hint("set ranked=false when continuing from this policy, or start a new run with ranked=true"));
             }
         }
+
+        // Preflight aggregate replay RAM across initial, Dyna online, and evaluation episodes at
+        // max(env.resolution, target_res) so high-res base models or high Dyna rounds fail upfront.
+        let target_res = target_replay_resolution(&base, envs[0].resolution);
+        let total_eps = planned_episodes_per_env(&config);
+        let mut total_replay_bytes: u64 = 0;
+        let mut max_budget_res = [0u32; 2];
+        for env in &envs {
+            let budget_res = [env.resolution[0].max(target_res[0]), env.resolution[1].max(target_res[1])];
+            max_budget_res = [max_budget_res[0].max(budget_res[0]), max_budget_res[1].max(budget_res[1])];
+            let acc = total_eps
+                .and_then(|eps| env_replay_bytes(eps, env.max_steps, budget_res))
+                .and_then(|b| total_replay_bytes.checked_add(b));
+            match acc {
+                Some(sum) if sum <= MAX_RL_REPLAY_BYTES => total_replay_bytes = sum,
+                _ => {
+                    return Err(err_invalid_config(format!(
+                        "estimated replay frame buffer exceeds the {} MiB limit ({} env(s), {} total episode(s)/env at up to {}x{})",
+                        MAX_RL_REPLAY_BYTES / (1024 * 1024),
+                        config.env_ids.len(),
+                        total_eps.unwrap_or(u32::MAX),
+                        max_budget_res[0],
+                        max_budget_res[1],
+                    ))
+                    .hint(
+                        "reduce episodes_per_env or dyna_rounds, select fewer environments, or use lower-resolution models/environments",
+                    ));
+                }
+            }
+        }
+        let env_names: Vec<String> = envs.into_iter().map(|e| e.name).collect();
 
         let run_name = match config.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(n) => {
@@ -518,7 +549,7 @@ impl RlRuns {
                 started: None,
                 finished: None,
             };
-            let entry = Arc::new(RlRunEntry::new(id, dir.clone(), run, Vec::new()));
+            let entry = Arc::new(RlRunEntry::new(id, dir.clone(), run, Vec::new(), policy_pin));
             let res = (|| -> Result<RlRun> {
                 let st = entry.lock();
                 entry.persist_run_checked(&st)?;
@@ -555,9 +586,10 @@ impl RlRuns {
         match st.run.status {
             RlRunStatus::Queued if !st.claimed => {
                 lock_m(&self.queue).runs.retain(|x| x.entry.id != id);
-                let status_ev = e.finish_stopped_locked(&mut st);
+                let (status_ev, _pin) = e.finish_stopped_locked(&mut st);
                 let out = st.run.clone();
                 drop(st);
+                drop(_pin);
                 e.broadcast(&RlEvent::Stopped);
                 e.broadcast(&RlEvent::Status(status_ev));
                 Ok(out)
@@ -641,8 +673,9 @@ impl RlRuns {
             let e = item.entry;
             let mut st = e.lock();
             if st.run.status == RlRunStatus::Queued && !st.deleted {
-                let status_ev = e.finish_stopped_locked(&mut st);
+                let (status_ev, _pin) = e.finish_stopped_locked(&mut st);
                 drop(st);
+                drop(_pin);
                 e.broadcast(&RlEvent::Stopped);
                 e.broadcast(&RlEvent::Status(status_ev));
             }
@@ -720,13 +753,47 @@ impl RlRuns {
     }
 }
 
+/// Target frame resolution `[w, h]` that `train_exec` stores replay frames at for `base`.
+pub(crate) fn target_replay_resolution(base: &ResolvedBaseModel, first_env_res: [u32; 2]) -> [u32; 2] {
+    match base.model.kind {
+        RlBaseModelKind::Omni => inspect_omni_meta(&base.path)
+            .map(|m| [m.model.image_size[0] as u32, m.model.image_size[1] as u32])
+            .unwrap_or(base.model.resolution),
+        RlBaseModelKind::World => inspect_world_meta(&base.path)
+            .map(|m| {
+                [round_omni_dim(m.model.image_size[0]) as u32, round_omni_dim(m.model.image_size[1]) as u32]
+            })
+            .unwrap_or_else(|_| {
+                [
+                    round_omni_dim(base.model.resolution[0]) as u32,
+                    round_omni_dim(base.model.resolution[1]) as u32,
+                ]
+            }),
+        RlBaseModelKind::Detect => {
+            [round_omni_dim(first_env_res[0]) as u32, round_omni_dim(first_env_res[1]) as u32]
+        }
+        RlBaseModelKind::OmniRl => base
+            .parent_omni_path
+            .as_deref()
+            .and_then(|p| inspect_omni_meta(p).ok())
+            .map(|m| [m.model.image_size[0] as u32, m.model.image_size[1] as u32])
+            .unwrap_or(base.model.resolution),
+    }
+}
+
+/// Total episodes stored per environment across initial collection, Dyna online rounds, and evaluation.
+pub(crate) fn planned_episodes_per_env(config: &RlRunConfig) -> Option<u32> {
+    let dyna = config.dyna_rounds.min(config.iterations).saturating_sub(1);
+    config.episodes_per_env.checked_add(dyna)?.checked_add(EVAL_EPISODES_PER_ENV as u32)
+}
+
 /// Computes the worst-case RGB replay frame byte footprint for one environment using checked arithmetic:
-/// `episodes_per_env * (max_steps + 1) * w * h * 3`.
-pub(crate) fn env_replay_bytes(episodes_per_env: u32, max_steps: u32, resolution: [u32; 2]) -> Option<u64> {
+/// `total_episodes * (max_steps + 1) * w * h * 3`.
+pub(crate) fn env_replay_bytes(total_episodes: u32, max_steps: u32, resolution: [u32; 2]) -> Option<u64> {
     let frames = u64::from(max_steps).checked_add(1)?;
     let pixels = u64::from(resolution[0]).checked_mul(u64::from(resolution[1]))?;
     let frame_bytes = pixels.checked_mul(3)?;
-    u64::from(episodes_per_env).checked_mul(frames)?.checked_mul(frame_bytes)
+    u64::from(total_episodes).checked_mul(frames)?.checked_mul(frame_bytes)
 }
 
 /// Validates static numeric bounds of an [`RlRunConfig`].
@@ -815,9 +882,16 @@ mod tests {
     }
 
     #[test]
-    fn env_replay_bytes_uses_checked_arithmetic() {
+    fn env_replay_bytes_uses_checked_arithmetic_and_includes_dyna_and_eval() {
         assert_eq!(env_replay_bytes(2, 128, [64, 64]), Some(2 * 129 * 64 * 64 * 3));
         assert!(env_replay_bytes(200, 128, [64, 64]).unwrap() > MAX_RL_REPLAY_BYTES);
         assert_eq!(env_replay_bytes(u32::MAX, u32::MAX, [u32::MAX, u32::MAX]), None);
+
+        let mut dyna_cfg = base_cfg(vec!["builtin:arena".into()]);
+        dyna_cfg.episodes_per_env = 1;
+        dyna_cfg.dyna_rounds = 100;
+        dyna_cfg.iterations = 100;
+        assert_eq!(planned_episodes_per_env(&dyna_cfg), Some(102));
+        assert!(env_replay_bytes(102, 128, [128, 128]).unwrap() > MAX_RL_REPLAY_BYTES);
     }
 }

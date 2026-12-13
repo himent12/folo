@@ -78,6 +78,19 @@ pub enum RlEnvSourceArg {
     Custom,
 }
 
+/// Filter value for `folo rl envs --difficulty`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum RlDifficultyArg {
+    /// Easy difficulty tier.
+    Easy,
+    /// Medium difficulty tier.
+    Medium,
+    /// Hard difficulty tier.
+    Hard,
+    /// Adversarial difficulty tier.
+    Adversarial,
+}
+
 /// Difficulty progression strategy for agent-generated RL environment batches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum RlSpreadArg {
@@ -135,6 +148,9 @@ pub struct RlEnvsArgs {
     /// Only list environments from this source (`builtin`, `agent`, or `custom`).
     #[arg(long, value_enum)]
     pub source: Option<RlEnvSourceArg>,
+    /// Only list environments matching this difficulty tier (`easy`, `medium`, `hard`, or `adversarial`).
+    #[arg(long, value_enum)]
+    pub difficulty: Option<RlDifficultyArg>,
 }
 
 /// `folo rl generate`.

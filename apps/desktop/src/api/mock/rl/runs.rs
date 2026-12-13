@@ -49,7 +49,7 @@ impl MockRl {
             let env = g.env(eid)?;
             if let Some(ref first) = shared_space {
                 ensure!(
-                    first == &env.action_space,
+                    action_spaces_compatible(first, &env.action_space),
                     err(
                         "invalid_config",
                         format!(
@@ -59,6 +59,10 @@ impl MockRl {
                     )
                 );
             } else {
+                ensure!(
+                    action_spaces_compatible(&env.action_space, &env.action_space),
+                    err("invalid_config", format!("environment '{eid}' has an invalid action space"))
+                );
                 shared_space = Some(env.action_space.clone());
             }
             env_names.push(env.name.clone());

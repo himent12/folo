@@ -1,7 +1,8 @@
 //! Saved RL policy catalog (`<data_dir>/rl/policies.json` + `<data_dir>/rl/policies/<id>.folo`).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, RwLock};
 
 use axum::http::StatusCode;
 use folo_api::{RlBaseModelKind, RlPolicy, WorldActionSpace};
@@ -13,7 +14,7 @@ use crate::index::write_atomic;
 use crate::store::{Weights, WeightsFormat, weights_file_name};
 use crate::util::{fnv1a, rfc3339, unique_id, unix_now};
 
-use super::{err_policy_not_found, omni_error};
+use super::{err_policy_in_use, err_policy_not_found, omni_error};
 
 /// Persisted policy metadata plus server-local paths for resumption and weight streaming.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -58,11 +59,25 @@ pub(crate) struct RegisterTrainedPolicy<'a> {
     pub(crate) vae_path: Option<PathBuf>,
 }
 
+/// RAII pin guard keeping a saved RL policy (and its owned `.omni.folo` backbone) alive while a
+/// continuation RL run is queued or running.
+pub(crate) struct PolicyPin {
+    policies: Arc<RlPolicies>,
+    policy_id: String,
+}
+
+impl Drop for PolicyPin {
+    fn drop(&mut self) {
+        self.policies.unpin(&self.policy_id);
+    }
+}
+
 /// Manages saved RL policies on disk under `<data_dir>/rl/policies/` and `policies.json`.
 pub struct RlPolicies {
     weights_dir: PathBuf,
     index_path: PathBuf,
     records: RwLock<Vec<PolicyRecord>>,
+    pins: Mutex<HashMap<String, usize>>,
 }
 
 impl RlPolicies {
@@ -79,7 +94,31 @@ impl RlPolicies {
                 }
             })
             .unwrap_or_default();
-        Self { weights_dir, index_path, records: RwLock::new(records) }
+        Self { weights_dir, index_path, records: RwLock::new(records), pins: Mutex::new(HashMap::new()) }
+    }
+
+    /// Pins saved policy `id` against deletion until the returned [`PolicyPin`] is dropped.
+    pub(crate) fn pin(self: &Arc<Self>, id: &str) -> Result<PolicyPin> {
+        let records = self.records.read().unwrap_or_else(|p| p.into_inner());
+        if !records.iter().any(|r| r.policy.id == id) {
+            return Err(err_policy_not_found(id));
+        }
+        let mut pins = self.pins.lock().unwrap_or_else(|p| p.into_inner());
+        *pins.entry(id.to_string()).or_insert(0) += 1;
+        drop(pins);
+        drop(records);
+        Ok(PolicyPin { policies: Arc::clone(self), policy_id: id.to_string() })
+    }
+
+    fn unpin(&self, id: &str) {
+        let mut pins = self.pins.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = pins.get_mut(id) {
+            if *count <= 1 {
+                pins.remove(id);
+            } else {
+                *count -= 1;
+            }
+        }
     }
 
     /// Lists all saved RL policies, newest first.
@@ -113,10 +152,16 @@ impl RlPolicies {
     }
 
     /// Deletes a saved RL policy and its `.folo` weights file (plus its owned `.omni.folo` backbone
-    /// when no other saved policy still references it).
+    /// when no other saved policy still references it). Refuses with `409` while pinned by an active run.
     pub fn delete(&self, id: &str) -> Result<()> {
         let mut guard = self.records.write().unwrap_or_else(|p| p.into_inner());
         let pos = guard.iter().position(|r| r.policy.id == id).ok_or_else(|| err_policy_not_found(id))?;
+        {
+            let pins = self.pins.lock().unwrap_or_else(|p| p.into_inner());
+            if pins.get(id).copied().unwrap_or(0) > 0 {
+                return Err(err_policy_in_use(id));
+            }
+        }
         let rec = guard.remove(pos);
         if let Err(e) = self.persist_locked(&guard) {
             guard.insert(pos, rec);
@@ -222,5 +267,100 @@ impl RlPolicies {
             .map_err(|e| Error::internal(format!("serializing {}: {e}", self.index_path.display())))?;
         write_atomic(&self.index_path, &bytes)
             .map_err(|e| Error::io(format!("writing {}: {e}", self.index_path.display())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folo_core::rng::Rng;
+    use folo_data::world::ActionSpace;
+    use folo_omni::{OmniModelConfig, OmniScale};
+    use folo_test_support::TestDir;
+    use folo_world::{OdeSolver, WorldActionConfig};
+
+    #[test]
+    fn pinned_policy_refuses_delete_until_unpinned_and_preserves_shared_omni() {
+        let dir = TestDir::new("rl-policy-pins");
+        let policies = Arc::new(RlPolicies::open(dir.join("policies")));
+        let src_pol = dir.join("dummy_policy.folo");
+        std::fs::write(&src_pol, b"dummy-policy-bytes").unwrap();
+
+        let action_space = WorldActionSpace::Discrete { names: vec!["stay".into(), "go".into()] };
+        let data_space = ActionSpace::Discrete { names: vec!["stay".into(), "go".into()] };
+        let mcfg = OmniModelConfig::new(
+            OmniScale::TinyTest,
+            [32, 32],
+            1,
+            2,
+            WorldActionConfig::Discrete { num_actions: 2 },
+        )
+        .with_reward_done(true);
+        let omni = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(3)).unwrap();
+        let meta = OmniWeightsMeta::new(mcfg, OdeSolver::Euler, 1, Some(data_space)).unwrap();
+
+        let pol1 = policies
+            .register_trained(RegisterTrainedPolicy {
+                name: "pol-1".into(),
+                run_id: "rlrun_1".into(),
+                base_model_id: "detect:m_1".into(),
+                base_model_kind: RlBaseModelKind::Detect,
+                base_model_name: "det".into(),
+                env_ids: vec!["builtin:arena".into()],
+                action_space: action_space.clone(),
+                mean_return: Some(1.0),
+                resolution: [32, 32],
+                classes: vec!["player".into()],
+                src_weights: &src_pol,
+                parent_omni_path: None,
+                parent_omni_to_save: Some((&omni, &meta)),
+                vae_path: None,
+            })
+            .unwrap();
+        let rec1 = policies.find_record(&pol1.id).unwrap();
+        let owned_omni = PathBuf::from(rec1.parent_omni_path.as_deref().unwrap());
+        assert!(owned_omni.is_file());
+
+        // Pin policy 1 twice (e.g. two queued continuation runs) and verify delete returns 409.
+        let pin_a = policies.pin(&pol1.id).unwrap();
+        let pin_b = policies.pin(&pol1.id).unwrap();
+        let err = policies.delete(&pol1.id).unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.body.code, "run_active");
+        assert!(owned_omni.is_file());
+
+        drop(pin_a);
+        // Still pinned by pin_b.
+        assert_eq!(policies.delete(&pol1.id).unwrap_err().status, StatusCode::CONFLICT);
+
+        // Register child policy 2 referencing pol1's owned `.omni.folo`, then unpin pol1.
+        let pol2 = policies
+            .register_trained(RegisterTrainedPolicy {
+                name: "pol-2".into(),
+                run_id: "rlrun_2".into(),
+                base_model_id: format!("omni-rl:{}", pol1.id),
+                base_model_kind: RlBaseModelKind::OmniRl,
+                base_model_name: pol1.name.clone(),
+                env_ids: vec!["builtin:arena".into()],
+                action_space,
+                mean_return: Some(2.0),
+                resolution: [32, 32],
+                classes: vec!["player".into()],
+                src_weights: &src_pol,
+                parent_omni_path: Some(owned_omni.clone()),
+                parent_omni_to_save: None,
+                vae_path: None,
+            })
+            .unwrap();
+        drop(pin_b);
+
+        // Now deleting pol1 succeeds, while the shared `.omni.folo` stays intact for pol2.
+        policies.delete(&pol1.id).unwrap();
+        assert!(owned_omni.is_file(), "shared .omni.folo must stay alive while pol2 references it");
+        assert!(policies.find_record(&pol1.id).is_none());
+
+        // Deleting pol2 cleans up the now-orphaned `.omni.folo`.
+        policies.delete(&pol2.id).unwrap();
+        assert!(!owned_omni.exists(), "orphaned .omni.folo should be removed after pol2 is deleted");
     }
 }

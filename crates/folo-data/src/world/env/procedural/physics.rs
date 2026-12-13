@@ -383,8 +383,191 @@ fn bounce_bounds(x: &mut f32, y: &mut f32, vx: &mut f32, vy: &mut f32, r: f32) {
     }
 }
 
+/// Result of a continuous swept circle-vs-AABB intersection over `t in [0.0, 1.0]`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SweptWallHit {
+    /// Earliest entry fraction along the displacement segment in `[0.0, 1.0]`.
+    pub t: f64,
+    /// Outward unit normal at the contact point (pointing from wall toward circle center).
+    pub nx: f32,
+    pub ny: f32,
+}
+
 pub(crate) fn circle_hits_wall(cx: f32, cy: f32, r: f32, w: &ProceduralWall) -> bool {
     dist2(cx, cy, cx.clamp(w.x, w.x + w.w), cy.clamp(w.y, w.y + w.h)) < r * r
+}
+
+/// Exact, deterministic, zero-`libm` swept circle-vs-AABB intersection over `t in [0.0, 1.0]`.
+///
+/// Tests the segment `(x0, y0) -> (x0 + dx, y0 + dy)` against the open Minkowski sum of `w`
+/// with a disc of radius `r` (open X-expanded slab, open Y-expanded slab, and 4 open corner
+/// discs of radius `r`), returning the earliest entry time `t in [0.0, 1.0]` and outward normal.
+pub(crate) fn swept_circle_wall(
+    x0: f64,
+    y0: f64,
+    dx: f64,
+    dy: f64,
+    r: f64,
+    w: &ProceduralWall,
+) -> Option<SweptWallHit> {
+    let (wx0, wy0) = (w.x as f64, w.y as f64);
+    let (wx1, wy1) = ((w.x + w.w) as f64, (w.y + w.h) as f64);
+
+    let mut best: Option<f64> = None;
+    let mut consider = |cand: Option<f64>| {
+        if let Some(t) = cand
+            && best.is_none_or(|b| t < b)
+        {
+            best = Some(t);
+        }
+    };
+
+    consider(segment_open_aabb(x0, y0, dx, dy, wx0 - r, wy0, wx1 + r, wy1));
+    consider(segment_open_aabb(x0, y0, dx, dy, wx0, wy0 - r, wx1, wy1 + r));
+    consider(segment_open_disc(x0, y0, dx, dy, wx0, wy0, r));
+    consider(segment_open_disc(x0, y0, dx, dy, wx1, wy0, r));
+    consider(segment_open_disc(x0, y0, dx, dy, wx0, wy1, r));
+    consider(segment_open_disc(x0, y0, dx, dy, wx1, wy1, r));
+
+    let t = best?.clamp(0.0, 1.0);
+    let (px, py) = (x0 + dx * t, y0 + dy * t);
+    let (ox, oy) = (px - px.clamp(wx0, wx1), py - py.clamp(wy0, wy1));
+    let d2 = ox * ox + oy * oy;
+    let (nx, ny) = if d2 > 1e-18 {
+        let d = d2.sqrt();
+        ((ox / d) as f32, (oy / d) as f32)
+    } else {
+        // Circle center is inside the unexpanded wall AABB (only possible at t == 0).
+        let (dl, dr, dt, db) = ((px - wx0).abs(), (wx1 - px).abs(), (py - wy0).abs(), (wy1 - py).abs());
+        let m = dl.min(dr).min(dt).min(db);
+        if m == dl {
+            (-1.0, 0.0)
+        } else if m == dr {
+            (1.0, 0.0)
+        } else if m == dt {
+            (0.0, -1.0)
+        } else {
+            (0.0, 1.0)
+        }
+    };
+    Some(SweptWallHit { t, nx, ny })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn segment_open_aabb(
+    x0: f64,
+    y0: f64,
+    dx: f64,
+    dy: f64,
+    ax0: f64,
+    ay0: f64,
+    ax1: f64,
+    ay1: f64,
+) -> Option<f64> {
+    let (tx0, tx1) = if dx == 0.0 {
+        if x0 > ax0 && x0 < ax1 {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        } else {
+            return None;
+        }
+    } else {
+        let t0 = (ax0 - x0) / dx;
+        let t1 = (ax1 - x0) / dx;
+        if t0 <= t1 { (t0, t1) } else { (t1, t0) }
+    };
+    let (ty0, ty1) = if dy == 0.0 {
+        if y0 > ay0 && y0 < ay1 {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        } else {
+            return None;
+        }
+    } else {
+        let t0 = (ay0 - y0) / dy;
+        let t1 = (ay1 - y0) / dy;
+        if t0 <= t1 { (t0, t1) } else { (t1, t0) }
+    };
+    let t_enter = tx0.max(ty0);
+    let t_exit = tx1.min(ty1);
+    if t_enter < t_exit && t_exit > 0.0 && t_enter < 1.0 {
+        // Reject 1-ULP corner-tangency artifacts when both slab intersections are finite.
+        if t_enter.is_finite() && t_exit.is_finite() && (t_exit - t_enter) <= 1e-13 {
+            return None;
+        }
+        Some(t_enter.max(0.0))
+    } else {
+        None
+    }
+}
+
+fn segment_open_disc(x0: f64, y0: f64, dx: f64, dy: f64, cx: f64, cy: f64, r: f64) -> Option<f64> {
+    let ox = x0 - cx;
+    let oy = y0 - cy;
+    let r2 = r * r;
+    let c = ox * ox + oy * oy - r2;
+    if c < 0.0 {
+        return Some(0.0);
+    }
+    let a = dx * dx + dy * dy;
+    if a <= 0.0 {
+        return None;
+    }
+    let b = ox * dx + oy * dy;
+    if b >= 0.0 {
+        return None;
+    }
+    // Lagrange identity: b^2 - a*c = a*r^2 - (ox*dy - oy*dx)^2 avoids cancellation on grazing rays.
+    let cross = ox * dy - oy * dx;
+    let disc = a * r2 - cross * cross;
+    if disc <= 1e-14 * a * r2 {
+        return None;
+    }
+    let sqrt_disc = disc.sqrt();
+    // Citardauq root avoids cancellation when c is small; non-negative since c >= 0 and -b > 0.
+    let t_enter = c / (-b + sqrt_disc);
+    if t_enter < 1.0 { Some(t_enter.max(0.0)) } else { None }
+}
+
+/// Separates circle `(cx, cy, r)` outside `w` with `skin` clearance and returns the outward normal.
+pub(crate) fn push_circle_outside_wall(
+    cx: &mut f32,
+    cy: &mut f32,
+    r: f32,
+    w: &ProceduralWall,
+    skin: f32,
+    fallback_normal: (f32, f32),
+) -> (f32, f32) {
+    let (wx0, wy0, wx1, wy1) = (w.x, w.y, w.x + w.w, w.y + w.h);
+    let (ox, oy) = (*cx - cx.clamp(wx0, wx1), *cy - cy.clamp(wy0, wy1));
+    let d2 = ox * ox + oy * oy;
+    let target = r + skin;
+    if d2 > 1e-10 {
+        let d = d2.sqrt();
+        let (ux, uy) = (ox / d, oy / d);
+        if d < target {
+            let push = target - d;
+            *cx += ux * push;
+            *cy += uy * push;
+        }
+        (ux, uy)
+    } else {
+        let (dl, dr, dt, db) = ((*cx - wx0).abs(), (wx1 - *cx).abs(), (*cy - wy0).abs(), (wy1 - *cy).abs());
+        let m = dl.min(dr).min(dt).min(db);
+        if m == dl {
+            *cx = wx0 - target;
+            (-1.0, 0.0)
+        } else if m == dr {
+            *cx = wx1 + target;
+            (1.0, 0.0)
+        } else if m == dt {
+            *cy = wy0 - target;
+            (0.0, -1.0)
+        } else if m == db {
+            *cy = wy1 + target;
+            (0.0, 1.0)
+        } else {
+            fallback_normal
+        }
+    }
 }
 
 pub(crate) fn resolve_circle_wall(

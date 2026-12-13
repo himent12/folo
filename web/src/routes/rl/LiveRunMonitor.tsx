@@ -160,6 +160,7 @@ export default function LiveRunMonitor(props: {
           if (seq !== loadSeq) return;
           status.set('done');
           phase.set('done');
+          phaseDetail.set(null);
           if (ev.mean_return !== null) meanReturn.set(ev.mean_return);
           if (ev.best_return !== null) bestReturn.set(ev.best_return);
           if (ev.policy_id) policyId.set(ev.policy_id);
@@ -170,6 +171,7 @@ export default function LiveRunMonitor(props: {
           if (seq !== loadSeq) return;
           status.set('failed');
           phase.set('failed');
+          phaseDetail.set(null);
           errorMsg.set(ev.error);
           stopStream();
           notifyTerminalRefresh();
@@ -178,6 +180,7 @@ export default function LiveRunMonitor(props: {
           if (seq !== loadSeq) return;
           status.set('stopped');
           phase.set('stopped');
+          phaseDetail.set(null);
           stopStream();
           notifyTerminalRefresh();
         },

@@ -52,6 +52,8 @@ pub struct ResolvedBaseModel {
     pub vae_path: Option<PathBuf>,
     /// Optional parent `FoloOmniModel` weights path for resuming `omni-rl` policies.
     pub parent_omni_path: Option<PathBuf>,
+    /// Policy id in [`RlPolicies`] when this base model resolved from a server-managed saved policy.
+    pub(crate) source_policy_id: Option<String>,
     /// Optional vision run id or world dataset id for finding sample reference images.
     pub(crate) sample_dataset_id: Option<String>,
     /// Optional world dataset id for finding sample episode frames.
@@ -90,7 +92,11 @@ impl RlBaseModels {
         // 1. Registered base models (`omni:*`, `detect:*`, `world:*`, `omni-rl:*`).
         for reg in self.registered.read().unwrap_or_else(|p| p.into_inner()).iter() {
             if seen.insert(reg.model.id.clone()) {
-                out.push(reg.model.clone());
+                let mut m = reg.model.clone();
+                if m.kind == RlBaseModelKind::OmniRl && reg.parent_omni_path.is_none() {
+                    m.ready_for_direct_rl = false;
+                }
+                out.push(m);
             }
         }
 
@@ -165,7 +171,7 @@ impl RlBaseModels {
                     size_bytes: rec.policy.size_bytes,
                     created: rec.policy.created,
                     path: Some(rec.weights_path),
-                    ready_for_direct_rl: true,
+                    ready_for_direct_rl: rec.parent_omni_path.is_some(),
                 });
             }
         }
@@ -276,7 +282,7 @@ impl RlBaseModels {
                     [64, 64],
                     Some(from_data_action_space(&meta.action_space)),
                     true,
-                    true,
+                    false,
                 )
             } else {
                 return Err(invalid_weights_err(format!(
@@ -359,10 +365,17 @@ impl RlBaseModels {
             let path =
                 reg.model.path.as_deref().map(PathBuf::from).ok_or_else(|| err_base_model_not_found(id))?;
             return Ok(ResolvedBaseModel {
-                model: reg.model.clone(),
+                model: {
+                    let mut m = reg.model.clone();
+                    if m.kind == RlBaseModelKind::OmniRl && reg.parent_omni_path.is_none() {
+                        m.ready_for_direct_rl = false;
+                    }
+                    m
+                },
                 path,
                 vae_path: reg.vae_path.as_deref().map(PathBuf::from),
                 parent_omni_path: reg.parent_omni_path.as_deref().map(PathBuf::from),
+                source_policy_id: None,
                 sample_dataset_id: None,
                 sample_world_dataset_id: None,
             });
@@ -371,10 +384,11 @@ impl RlBaseModels {
         if let Some(pol_id) = id.strip_prefix("omni-rl:")
             && let Some(rec) = policies.find_record(pol_id)
         {
+            let ready = rec.parent_omni_path.is_some();
             return Ok(ResolvedBaseModel {
                 model: RlBaseModel {
                     id: id.to_string(),
-                    source_id: rec.policy.id,
+                    source_id: rec.policy.id.clone(),
                     kind: RlBaseModelKind::OmniRl,
                     name: rec.policy.name,
                     arch: "folo-omni-rl".into(),
@@ -385,11 +399,12 @@ impl RlBaseModels {
                     size_bytes: rec.policy.size_bytes,
                     created: rec.policy.created,
                     path: Some(rec.weights_path.clone()),
-                    ready_for_direct_rl: true,
+                    ready_for_direct_rl: ready,
                 },
                 path: PathBuf::from(&rec.weights_path),
                 vae_path: rec.vae_path.as_deref().map(PathBuf::from),
                 parent_omni_path: rec.parent_omni_path.as_deref().map(PathBuf::from),
+                source_policy_id: Some(rec.policy.id),
                 sample_dataset_id: None,
                 sample_world_dataset_id: None,
             });
@@ -426,6 +441,7 @@ impl RlBaseModels {
                 path: PathBuf::from(p),
                 vae_path: None,
                 parent_omni_path: None,
+                source_policy_id: None,
                 sample_dataset_id,
                 sample_world_dataset_id: None,
             });
@@ -458,6 +474,7 @@ impl RlBaseModels {
                 path: PathBuf::from(p),
                 vae_path: None,
                 parent_omni_path: None,
+                source_policy_id: None,
                 sample_dataset_id: None,
                 sample_world_dataset_id: m.dataset_id,
             });

@@ -1,8 +1,8 @@
 //! Deterministic, zero-`libm` simulation state, SplitMix64 RNG, action handling, and shaping for [`super::ProceduralEnv`].
 
 use super::physics::{
-    circle_hits_wall, clamp_speed, resolve_circle_wall, resolve_contacts, rotate_unit, step_entities,
-    step_projectiles,
+    SweptWallHit, circle_hits_wall, clamp_speed, push_circle_outside_wall, resolve_circle_wall,
+    resolve_contacts, rotate_unit, step_entities, step_projectiles, swept_circle_wall,
 };
 use super::spec::{
     ContinuousControlMode, ProceduralActionBinding, ProceduralEntitySpec, ProceduralEnvSpec,
@@ -307,7 +307,7 @@ impl SimState {
         let prev_approach_dist =
             spec.rules.approach_class.as_deref().and_then(|cls| self.nearest_class_dist(spec, cls));
 
-        // 1. Apply action and advance player with bounded substepping against boundaries & walls.
+        // 1. Apply action and advance player with continuous swept collision detection against walls.
         self.apply_action(spec, bindings, action);
         let (wall_r, wall_e) = self.advance_player_with_walls(spec);
         reward += wall_r;
@@ -343,88 +343,186 @@ impl SimState {
         if reward.is_finite() { reward } else { 0.0 }
     }
 
-    /// Advances the player along `(player_vx, player_vy)` in bounded substeps so high-speed
-    /// moves and dashes cannot tunnel across thin solid or deadly walls.
+    /// Advances the player along `(player_vx, player_vy)` using exact continuous swept
+    /// circle-vs-AABB collision detection against playfield boundaries and static walls,
+    /// preventing tunneling or missed grazing contacts on arbitrarily thin solid or deadly walls.
     fn advance_player_with_walls(&mut self, spec: &ProceduralEnvSpec) -> (f32, u32) {
-        const MAX_SUBSTEPS: usize = 512;
-        let pr = spec.player.radius;
-        let disp = (self.player_vx * self.player_vx + self.player_vy * self.player_vy).sqrt();
-        let substeps = if spec.walls.is_empty() || disp <= 1e-7 {
-            1
-        } else {
-            // Even an arbitrarily thin wall overlaps a circle of radius `pr` over a span >= 2 * pr,
-            // so substeps <= 0.45 * pr always hit on the entry side without tunneling.
-            let max_step = (0.45 * pr).max(1e-4);
-            ((disp / max_step).ceil() as usize).clamp(1, MAX_SUBSTEPS)
-        };
-        let dt = 1.0 / substeps as f32;
+        const MAX_ITERS: usize = 32;
+        const WALL_SKIN: f32 = 2e-5;
 
+        #[derive(Clone, Copy)]
+        enum SolidHit {
+            Wall { idx: usize, hit: SweptWallHit },
+            BoundLeft,
+            BoundRight,
+            BoundTop,
+            BoundBottom,
+        }
+
+        let pr = spec.player.radius;
+        let pr_64 = pr as f64;
+        let max_pos_64 = (1.0f32 - pr) as f64;
+        let mut rem = 1.0f64;
         let mut reward = 0.0f32;
         let mut events = event::NONE;
-        // Track walls that already dealt deadly damage this step to prevent multi-substep double hits.
+        // Track walls that already dealt deadly damage this step to prevent duplicate hits.
         let mut deadly_hit_mask = 0u64;
 
-        for _ in 0..substeps {
-            self.player_x += self.player_vx * dt;
-            self.player_y += self.player_vy * dt;
+        for iter in 0..MAX_ITERS {
+            let (x0_64, y0_64) = (self.player_x as f64, self.player_y as f64);
+            let (dx_64, dy_64) = (self.player_vx as f64 * rem, self.player_vy as f64 * rem);
 
-            // Clamp player to playfield boundaries.
-            if self.player_x < pr {
-                self.player_x = pr;
-                self.player_vx = 0.0;
-                events |= event::WALL_BOUNCE;
-            } else if self.player_x > 1.0 - pr {
-                self.player_x = 1.0 - pr;
-                self.player_vx = 0.0;
-                events |= event::WALL_BOUNCE;
-            }
-            if self.player_y < pr {
-                self.player_y = pr;
-                self.player_vy = 0.0;
-                events |= event::WALL_BOUNCE;
-            } else if self.player_y > 1.0 - pr {
-                self.player_y = 1.0 - pr;
-                self.player_vy = 0.0;
-                events |= event::WALL_BOUNCE;
+            if iter > 0 && (rem <= 1e-7 || (dx_64 == 0.0 && dy_64 == 0.0)) {
+                break;
             }
 
-            // Player vs static walls (solid & deadly).
-            for (wi, w) in spec.walls.iter().enumerate() {
-                if !circle_hits_wall(self.player_x, self.player_y, pr, w) {
-                    continue;
+            // 1. Find earliest solid obstacle along the current segment (playfield bounds + solid walls).
+            let mut best_solid: Option<(f64, SolidHit)> = None;
+            let mut consider_solid = |t: f64, hit: SolidHit| {
+                if best_solid.is_none_or(|(bt, _)| t < bt) {
+                    best_solid = Some((t, hit));
                 }
-                if w.deadly {
+            };
+
+            if x0_64 < pr_64 {
+                consider_solid(0.0, SolidHit::BoundLeft);
+            } else if dx_64 < 0.0 && x0_64 + dx_64 < pr_64 {
+                consider_solid(((pr_64 - x0_64) / dx_64).clamp(0.0, 1.0), SolidHit::BoundLeft);
+            }
+            if x0_64 > max_pos_64 {
+                consider_solid(0.0, SolidHit::BoundRight);
+            } else if dx_64 > 0.0 && x0_64 + dx_64 > max_pos_64 {
+                consider_solid(((max_pos_64 - x0_64) / dx_64).clamp(0.0, 1.0), SolidHit::BoundRight);
+            }
+            if y0_64 < pr_64 {
+                consider_solid(0.0, SolidHit::BoundTop);
+            } else if dy_64 < 0.0 && y0_64 + dy_64 < pr_64 {
+                consider_solid(((pr_64 - y0_64) / dy_64).clamp(0.0, 1.0), SolidHit::BoundTop);
+            }
+            if y0_64 > max_pos_64 {
+                consider_solid(0.0, SolidHit::BoundBottom);
+            } else if dy_64 > 0.0 && y0_64 + dy_64 > max_pos_64 {
+                consider_solid(((max_pos_64 - y0_64) / dy_64).clamp(0.0, 1.0), SolidHit::BoundBottom);
+            }
+
+            for (wi, w) in spec.walls.iter().enumerate() {
+                if w.solid
+                    && let Some(hit) = swept_circle_wall(x0_64, y0_64, dx_64, dy_64, pr_64, w)
+                {
+                    consider_solid(hit.t, SolidHit::Wall { idx: wi, hit });
+                }
+            }
+
+            let t_limit = best_solid.map_or(1.0, |(t, _)| t);
+
+            // 2. Process all deadly wall contacts at or before `t_limit` in chronological order.
+            for _ in 0..spec.walls.len() {
+                let mut best_deadly: Option<(f64, usize)> = None;
+                for (wi, w) in spec.walls.iter().enumerate() {
+                    if !w.deadly {
+                        continue;
+                    }
                     let bit = if wi < 64 { 1u64 << wi } else { 0 };
-                    if bit == 0 || (deadly_hit_mask & bit) == 0 {
-                        deadly_hit_mask |= bit;
-                        self.player_hp = self.player_hp.saturating_sub(1);
-                        reward -= 1.0;
-                        self.score -= 1.0;
-                        events |= event::COLLISION | event::MISS;
-                        if self.player_hp == 0 {
-                            self.done = DoneFlag::Terminated;
-                            break;
-                        }
+                    if bit != 0 && (deadly_hit_mask & bit) != 0 {
+                        continue;
+                    }
+                    if let Some(hit) = swept_circle_wall(x0_64, y0_64, dx_64, dy_64, pr_64, w)
+                        && hit.t <= t_limit
+                        && best_deadly.is_none_or(|(bt, _)| hit.t < bt)
+                    {
+                        best_deadly = Some((hit.t, wi));
                     }
                 }
-                if w.solid
-                    && resolve_circle_wall(
-                        &mut self.player_x,
-                        &mut self.player_y,
-                        &mut self.player_vx,
-                        &mut self.player_vy,
-                        pr,
-                        w,
-                    )
-                {
+                let Some((t_d, wi)) = best_deadly else {
+                    break;
+                };
+                if wi < 64 {
+                    deadly_hit_mask |= 1u64 << wi;
+                }
+                self.player_hp = self.player_hp.saturating_sub(1);
+                reward -= 1.0;
+                self.score -= 1.0;
+                events |= event::COLLISION | event::MISS;
+                if self.player_hp == 0 {
+                    self.player_x = ((x0_64 + dx_64 * t_d) as f32).clamp(pr, 1.0 - pr);
+                    self.player_y = ((y0_64 + dy_64 * t_d) as f32).clamp(pr, 1.0 - pr);
+                    self.done = DoneFlag::Terminated;
+                    return (reward, events);
+                }
+            }
+
+            // 3. Advance to the earliest solid contact (or finish the remaining segment).
+            let Some((t_hit, solid_hit)) = best_solid else {
+                self.player_x = ((x0_64 + dx_64) as f32).clamp(pr, 1.0 - pr);
+                self.player_y = ((y0_64 + dy_64) as f32).clamp(pr, 1.0 - pr);
+                break;
+            };
+
+            match solid_hit {
+                SolidHit::BoundLeft => {
+                    self.player_x = pr;
+                    self.player_y = ((y0_64 + dy_64 * t_hit) as f32).clamp(pr, 1.0 - pr);
+                    self.player_vx = self.player_vx.max(0.0);
+                    events |= event::WALL_BOUNCE;
+                }
+                SolidHit::BoundRight => {
+                    self.player_x = 1.0 - pr;
+                    self.player_y = ((y0_64 + dy_64 * t_hit) as f32).clamp(pr, 1.0 - pr);
+                    self.player_vx = self.player_vx.min(0.0);
+                    events |= event::WALL_BOUNCE;
+                }
+                SolidHit::BoundTop => {
+                    self.player_x = ((x0_64 + dx_64 * t_hit) as f32).clamp(pr, 1.0 - pr);
+                    self.player_y = pr;
+                    self.player_vy = self.player_vy.max(0.0);
+                    events |= event::WALL_BOUNCE;
+                }
+                SolidHit::BoundBottom => {
+                    self.player_x = ((x0_64 + dx_64 * t_hit) as f32).clamp(pr, 1.0 - pr);
+                    self.player_y = 1.0 - pr;
+                    self.player_vy = self.player_vy.min(0.0);
+                    events |= event::WALL_BOUNCE;
+                }
+                SolidHit::Wall { idx, hit } => {
+                    let w = &spec.walls[idx];
+                    let mut cx = (x0_64 + dx_64 * hit.t) as f32;
+                    let mut cy = (y0_64 + dy_64 * hit.t) as f32;
+                    let (nx, ny) =
+                        push_circle_outside_wall(&mut cx, &mut cy, pr, w, WALL_SKIN, (hit.nx, hit.ny));
+                    self.player_x = cx;
+                    self.player_y = cy;
+                    let vn = self.player_vx * nx + self.player_vy * ny;
+                    if vn < 0.0 {
+                        self.player_vx -= vn * nx;
+                        self.player_vy -= vn * ny;
+                    }
+                    if self.player_x < pr {
+                        self.player_x = pr;
+                        self.player_vx = self.player_vx.max(0.0);
+                    } else if self.player_x > 1.0 - pr {
+                        self.player_x = 1.0 - pr;
+                        self.player_vx = self.player_vx.min(0.0);
+                    }
+                    if self.player_y < pr {
+                        self.player_y = pr;
+                        self.player_vy = self.player_vy.max(0.0);
+                    } else if self.player_y > 1.0 - pr {
+                        self.player_y = 1.0 - pr;
+                        self.player_vy = self.player_vy.min(0.0);
+                    }
                     events |= event::WALL_BOUNCE;
                 }
             }
 
-            if self.done.is_done() || (self.player_vx == 0.0 && self.player_vy == 0.0) {
+            rem *= (1.0 - t_hit).max(0.0);
+            if self.player_vx == 0.0 && self.player_vy == 0.0 {
                 break;
             }
         }
+
+        // Safety clamp in case a degenerate multi-wall wedge exhausted MAX_ITERS.
+        self.player_x = self.player_x.clamp(pr, 1.0 - pr);
+        self.player_y = self.player_y.clamp(pr, 1.0 - pr);
 
         (reward, events)
     }

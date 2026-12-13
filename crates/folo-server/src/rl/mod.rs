@@ -390,6 +390,12 @@ pub fn err_run_active(id: &str) -> Error {
         .hint(format!("stop it first: POST /api/rl/runs/{id}/stop"))
 }
 
+/// `409 run_active` when attempting to delete an RL policy pinned by an active or queued RL run.
+pub fn err_policy_in_use(id: &str) -> Error {
+    Error::conflict("run_active", format!("RL policy '{id}' is in use by an active RL run"))
+        .hint("wait for queued or running RL runs using this policy to finish, or stop them first")
+}
+
 /// `409 run_not_active` when attempting to stop an already finished RL run.
 pub fn err_run_not_active(id: &str, status: &str) -> Error {
     Error::conflict("run_not_active", format!("RL run '{id}' is already {status}"))

@@ -72,12 +72,9 @@ export default function Model() {
   const runId = computed(() => model.data?.run_id ?? null);
   const finetunePath = (mid: string) => `/runs/new?weights=${encodeURIComponent(mid)}`;
   const tryPath = (mid: string) => `/playground?model=${encodeURIComponent(mid)}`;
-<<<<<<< HEAD
   const comparePath = () => `/models/compare?ids=${encodeURIComponent(model.data!.id)}`;
-=======
   const rlPath = (mid: string) => `/rl?base=${encodeURIComponent(`detect:${mid}`)}`;
   const hasRl = computed(() => !hub.lacks(RL_FEATURE) && hasFeature(sys.data, RL_FEATURE));
->>>>>>> 6b7b3e8f5 (rl: add agent-generated RL environments for any base model)
 
   pageCommands((): PageCommand[] => {
     const m = model.data;

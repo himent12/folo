@@ -161,7 +161,7 @@ async fn real_rl_training_from_detect_vision_model_transfers_adapts_and_saves_po
     let policy_id = done.policy_id.expect("policy created from detect transfer");
 
     let (_h, bytes) = c.bytes(&format!("/api/rl/policies/{policy_id}/weights")).await;
-    let (_ac, _meta) = load_omni_actor_critic_from_bytes(bytes, folo_core::Device::Cpu).unwrap();
+    let (_ac, _meta) = load_omni_actor_critic_from_bytes(bytes.clone(), folo_core::Device::Cpu).unwrap();
 
     // Deleting the finished run must NOT break continuing RL from `omni-rl:<policy_id>` because the
     // derived Omni backbone is persisted under `<data_dir>/rl/policies/<policy_id>.omni.folo`.
@@ -191,6 +191,7 @@ async fn real_rl_training_from_detect_vision_model_transfers_adapts_and_saves_po
     .await;
 
     // Continue RL training from `omni-rl:<policy_id>` after deleting the first run.
+    // While the continuation run is queued/active, deleting `policy_id` must be refused with 409.
     let run2: RlRun = c
         .created(
             "/api/rl/runs",
@@ -198,7 +199,7 @@ async fn real_rl_training_from_detect_vision_model_transfers_adapts_and_saves_po
                 "base_model_id": format!("omni-rl:{policy_id}"),
                 "env_ids": [generated.envs[0].id],
                 "preset": "fast",
-                "iterations": 2,
+                "iterations": 3,
                 "episodes_per_env": 2,
                 "dyna_rounds": 1,
                 "horizon": 2,
@@ -208,15 +209,51 @@ async fn real_rl_training_from_detect_vision_model_transfers_adapts_and_saves_po
             }),
         )
         .await;
+    // Queue a second continuation run behind run2 so policy_id stays deterministically pinned while run2 runs.
+    let run3: RlRun = c
+        .created(
+            "/api/rl/runs",
+            json!({
+                "base_model_id": format!("omni-rl:{policy_id}"),
+                "env_ids": [generated.envs[0].id],
+                "preset": "fast",
+                "iterations": 1,
+                "episodes_per_env": 1,
+                "dyna_rounds": 1,
+                "horizon": 2,
+                "batch_size": 4,
+                "adapt_epochs": 0,
+                "device": "cpu"
+            }),
+        )
+        .await;
+    c.err_del(&format!("/api/rl/policies/{policy_id}"), 409, "run_active").await;
+    // Stop the queued run3 so the test stays fast, and let run2 finish.
+    let _stopped3: RlRun = c.post(&format!("/api/rl/runs/{}/stop", run3.id), json!({})).await;
     let done2 = wait_rl_run_done(&c, &run2.id).await;
+    let _done3 = wait_rl_run_done(&c, &run3.id).await;
     assert_eq!(done2.status, RlRunStatus::Done, "error: {:?}", done2.error);
     let transfer2 = done2.transfer.as_ref().expect("resumed transfer summary");
     assert_eq!(transfer2.source_task, "omni-rl");
     assert!(transfer2.loaded_tensors > 0 && transfer2.loaded_tensors == transfer2.total_tensors);
     let policy2_id = done2.policy_id.expect("continued policy id");
 
-    // Deleting policy 1 keeps `<policy1>.omni.folo` while policy 2 still references it; deleting
-    // policy 2 then cleans up the orphaned `.omni.folo`.
+    // Registering a standalone `omni-rl` `.folo` file from disk (no paired parent Omni) must report
+    // `ready_for_direct_rl: false`, while the server-managed policy stays `ready_for_direct_rl: true`.
+    let standalone_pol = dir.join("standalone_policy.folo");
+    std::fs::write(&standalone_pol, &bytes).unwrap();
+    let standalone_reg: RlBaseModel =
+        c.created("/api/rl/base-models", json!({ "name": "standalone-rl", "path": standalone_pol })).await;
+    assert_eq!(standalone_reg.kind, RlBaseModelKind::OmniRl);
+    assert!(!standalone_reg.ready_for_direct_rl);
+    let all_bases: RlBaseModelList = c.get("/api/rl/base-models").await;
+    assert!(all_bases.models.iter().any(|m| m.id == standalone_reg.id && !m.ready_for_direct_rl));
+    assert!(
+        all_bases.models.iter().any(|m| m.id == format!("omni-rl:{policy2_id}") && m.ready_for_direct_rl)
+    );
+
+    // Deleting policy 1 now succeeds, keeping `<policy1>.omni.folo` while policy 2 still references it;
+    // deleting policy 2 then cleans up the orphaned `.omni.folo`.
     c.del(&format!("/api/rl/policies/{policy_id}")).await;
     assert!(owned_omni_file.is_file(), "shared parent omni must remain while policy 2 references it");
     c.del(&format!("/api/rl/policies/{policy2_id}")).await;
@@ -401,8 +438,8 @@ async fn rl_run_validation_rejects_duplicates_cap_budget_action_order_and_latent
     )
     .await;
 
-    // 4. Aggregate replay frame byte budget (> 256 MiB) rejected upfront with hint.
-    //    200 * (128 + 1) * 64 * 64 * 3 = 317,030,400 bytes (~302 MiB > 256 MiB).
+    // 4. Aggregate replay frame byte budget (> 256 MiB) rejected upfront with hint:
+    //    4a. High episode count on 64x64 env.
     let oom = c
         .err_post(
             "/api/rl/runs",
@@ -419,6 +456,62 @@ async fn rl_run_validation_rejects_duplicates_cap_budget_action_order_and_latent
         .await;
     assert!(oom.message.contains("256 MiB"), "{}", oom.message);
     assert!(oom.hint.is_some(), "expected replay-budget hint: {oom:?}");
+
+    //    4b. High-res 512x512 Omni base model with a tiny 32x32 env must budget at 512x512!
+    //        (4 + 0 + 2) * (64 + 1) * 512 * 512 * 3 = 306,708,480 bytes (~292 MiB > 256 MiB).
+    let omni512_path = dir.join("base_512.folo");
+    save_tiny_omni(&omni512_path, &["player", "target"], &["stay", "left", "right"], 512);
+    let base512: RlBaseModel =
+        c.created("/api/rl/base-models", json!({ "name": "omni-512", "path": omni512_path })).await;
+    let env_tiny32: RlEnv = c
+        .created(
+            "/api/rl/envs",
+            json!({ "spec": custom_discrete_env_spec("Tiny32", &["stay", "left", "right"], 32, 64) }),
+        )
+        .await;
+    let oom_512 = c
+        .err_post(
+            "/api/rl/runs",
+            json!({
+                "base_model_id": base512.id,
+                "env_ids": [env_tiny32.id],
+                "iterations": 1,
+                "episodes_per_env": 4,
+                "dyna_rounds": 1,
+                "device": "cpu"
+            }),
+            400,
+            "invalid_config",
+        )
+        .await;
+    assert!(oom_512.message.contains("256 MiB"), "{}", oom_512.message);
+    assert!(oom_512.message.contains("512x512"), "{}", oom_512.message);
+
+    //    4c. Low initial episodes_per_env=1 but high dyna_rounds=100, iterations=100 must include
+    //        planned online Dyna + eval episodes (1 + 99 + 2 = 102 episodes/env).
+    //        102 * (64 + 1) * 128 * 128 * 3 = 325,877,760 bytes (~311 MiB > 256 MiB).
+    let env_128: RlEnv = c
+        .created(
+            "/api/rl/envs",
+            json!({ "spec": custom_discrete_env_spec("Wide128", &["stay", "left", "right"], 128, 64) }),
+        )
+        .await;
+    let oom_dyna = c
+        .err_post(
+            "/api/rl/runs",
+            json!({
+                "base_model_id": base.id,
+                "env_ids": [env_128.id],
+                "iterations": 100,
+                "episodes_per_env": 1,
+                "dyna_rounds": 100,
+                "device": "cpu"
+            }),
+            400,
+            "invalid_config",
+        )
+        .await;
+    assert!(oom_dyna.message.contains("256 MiB"), "{}", oom_dyna.message);
 
     // 5. Latent `folo.task = "world"` checkpoint rejected cleanly at registration.
     let latent_world_path = dir.join("latent_world.folo");

@@ -215,14 +215,15 @@ impl RlState {
             .or_else(|| list.first())
     }
 
-    /// Auto-selects a single compatible default environment: prefers the first env matching the
-    /// selected base model's `action_space` (if any), else falls back to the first available env.
+    /// Auto-selects a single compatible default environment: when the selected base model declares
+    /// an explicit `action_space`, picks the first environment matching it (or leaves selection
+    /// empty when none match); otherwise falls back to the first available environment.
     pub fn select_default_env(&mut self) {
         let Some(envs) = self.envs.ready() else { return };
-        let base_space = self.selected_base().and_then(|b| b.action_space.as_ref());
-        let picked = base_space
-            .and_then(|sp| envs.iter().find(|e| action_spaces_compatible(&e.action_space, sp)))
-            .or_else(|| envs.first());
+        let picked = match self.selected_base().and_then(|b| b.action_space.as_ref()) {
+            Some(sp) => envs.iter().find(|e| action_spaces_compatible(&e.action_space, sp)),
+            None => envs.first(),
+        };
         self.selected_env_ids.clear();
         if let Some(env) = picked {
             self.selected_env_ids.insert(env.id.clone());
@@ -257,17 +258,11 @@ impl RlState {
             self.selected_env_ids.clear();
             return;
         };
-        let canonical = envs
+        self.selected_env_ids = envs
             .iter()
-            .find(|e| action_spaces_compatible(&e.action_space, &target))
-            .map(|e| e.action_space.clone());
-        match canonical {
-            Some(canon) => {
-                self.selected_env_ids =
-                    envs.iter().filter(|e| e.action_space == canon).map(|e| e.id.clone()).collect();
-            }
-            None => self.selected_env_ids.clear(),
-        }
+            .filter(|e| action_spaces_compatible(&e.action_space, &target))
+            .map(|e| e.id.clone())
+            .collect();
     }
 
     /// Clears environment selection.
@@ -282,14 +277,29 @@ impl RlState {
     }
 }
 
-/// True when two action spaces share the same kind and arity/dimension (matching server validation).
+/// True when both action spaces are valid, non-empty, and match in full meaning (exact ordered
+/// discrete `names`, or exact continuous `dim`, `names`, `low`, and `high`), matching the live
+/// server's `ActionSpace` validation.
 pub fn action_spaces_compatible(a: &WorldActionSpace, b: &WorldActionSpace) -> bool {
     match (a, b) {
         (WorldActionSpace::Discrete { names: x }, WorldActionSpace::Discrete { names: y }) => {
-            !x.is_empty() && x.len() == y.len()
+            !x.is_empty() && x.iter().all(|n| !n.trim().is_empty()) && x == y
         }
-        (WorldActionSpace::Continuous { dim: x, .. }, WorldActionSpace::Continuous { dim: y, .. }) => {
-            *x > 0 && x == y
+        (
+            WorldActionSpace::Continuous { dim: dx, names: nx, low: lx, high: hx },
+            WorldActionSpace::Continuous { dim: dy, names: ny, low: ly, high: hy },
+        ) => {
+            let d = *dx as usize;
+            *dx > 0
+                && dx == dy
+                && lx.len() == d
+                && hx.len() == d
+                && (nx.is_empty() || nx.len() == d)
+                && nx.iter().all(|n| !n.trim().is_empty())
+                && lx.iter().zip(hx.iter()).all(|(lo, hi)| lo.is_finite() && hi.is_finite() && lo <= hi)
+                && nx == ny
+                && lx == ly
+                && hx == hy
         }
         _ => false,
     }

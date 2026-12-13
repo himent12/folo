@@ -19,6 +19,28 @@ fn upsert_run(runs: &mut Vec<RlRun>, run: RlRun) {
     }
 }
 
+/// Merges fetched `incoming` metrics into `existing` (deduplicated and sorted by `iteration`),
+/// filling in missed iterations without discarding newer live SSE events received while the fetch
+/// was in flight.
+fn merge_rl_metrics(existing: &mut Option<RlRunMetrics>, incoming: RlRunMetrics) {
+    match existing {
+        Some(cur) if cur.run_id == incoming.run_id => {
+            let prev_max = cur.iterations.iter().map(|i| i.iteration).max().unwrap_or(0);
+            let inc_max = incoming.iterations.iter().map(|i| i.iteration).max().unwrap_or(0);
+            for it in incoming.iterations {
+                if cur.iterations.iter().all(|prev| prev.iteration != it.iteration) {
+                    let pos = cur.iterations.partition_point(|prev| prev.iteration < it.iteration);
+                    cur.iterations.insert(pos, it);
+                }
+            }
+            if !incoming.env_scores.is_empty() && (cur.env_scores.is_empty() || inc_max >= prev_max) {
+                cur.env_scores = incoming.env_scores;
+            }
+        }
+        _ => *existing = Some(incoming),
+    }
+}
+
 /// True only when `device: auto` explicitly resolves to a non-CPU device that supports AMP.
 pub(crate) fn auto_amp_supported(capabilities: Option<&Capabilities>) -> bool {
     capabilities.is_some_and(|c| {
@@ -468,7 +490,7 @@ impl FoloApp {
                 if this.rl.active_run_id.as_deref() == Some(run_id.as_str())
                     && let Ok(metrics) = r
                 {
-                    this.rl.active_metrics = Some(metrics);
+                    merge_rl_metrics(&mut this.rl.active_metrics, metrics);
                 }
             },
         );
@@ -588,9 +610,38 @@ impl FoloApp {
         self.fetch_rl(
             cx,
             |api| api.rl_runs(),
-            |this, r, _| {
-                if let Ok(list) = r {
+            |this, r, cx| {
+                if let Ok(mut list) = r {
+                    let mut newly_terminal = false;
+                    if let Some(prev) = this.rl.runs.ready() {
+                        for next in &mut list {
+                            let Some(old) = prev.iter().find(|p| p.id == next.id) else {
+                                continue;
+                            };
+                            if old.status.is_terminal() && !next.status.is_terminal() {
+                                *next = old.clone();
+                            } else if next.status.is_terminal() && !old.status.is_terminal() {
+                                newly_terminal = true;
+                            } else if !next.status.is_terminal() && old.iteration > next.iteration {
+                                next.iteration = old.iteration;
+                                if old.mean_return.is_some() {
+                                    next.mean_return = old.mean_return;
+                                }
+                                next.best_return = match (old.best_return, next.best_return) {
+                                    (Some(a), Some(b)) => Some(a.max(b)),
+                                    (a, b) => a.or(b),
+                                };
+                                if !old.env_scores.is_empty() {
+                                    next.env_scores = old.env_scores.clone();
+                                }
+                            }
+                        }
+                    }
                     this.rl.runs = Load::Ready(list);
+                    if newly_terminal {
+                        this.rl_refresh_policies(cx);
+                        this.rl_refresh_base_models(cx);
+                    }
                 }
             },
         );
@@ -605,14 +656,16 @@ impl FoloApp {
         self.fetch_rl(
             cx,
             move |api| api.rl_run_events(&id),
-            move |this, r, _| {
+            move |this, r, cx| {
                 if this.rl.subscribing.as_deref() == Some(run_id.as_str()) {
                     this.rl.subscribing = None;
                 }
                 if let Ok(sub) = r
                     && this.rl.active_run_id.as_deref() == Some(run_id.as_str())
                 {
-                    this.rl.events = Some((run_id, sub));
+                    this.rl.events = Some((run_id.clone(), sub));
+                    this.rl_refresh_runs(cx);
+                    this.rl_fetch_run_metrics(run_id, cx);
                 }
             },
         );
@@ -629,7 +682,7 @@ impl FoloApp {
         let mut ended = false;
         let mut completed_id: Option<String> = None;
         let stream_id = self.rl.events.as_ref().map(|(id, _)| id.clone());
-        if let Some(run_id) = stream_id {
+        if let Some(run_id) = stream_id.as_deref() {
             loop {
                 let ev = match self.rl.events.as_ref().map(|(_, rx)| rx.try_recv()) {
                     Some(Ok(ev)) => ev,
@@ -640,7 +693,7 @@ impl FoloApp {
                     }
                 };
                 changed = true;
-                self.apply_rl_event(&run_id, ev, &mut completed_id, cx);
+                self.apply_rl_event(run_id, ev, &mut completed_id, cx);
             }
         }
         if ended || completed_id.is_some() {
@@ -649,6 +702,9 @@ impl FoloApp {
                 self.rl_refresh_runs(cx);
                 self.rl_refresh_policies(cx);
                 self.rl_refresh_base_models(cx);
+                self.rl_fetch_run_metrics(rid, cx);
+            } else if ended && let Some(rid) = stream_id {
+                self.rl_refresh_runs(cx);
                 self.rl_fetch_run_metrics(rid, cx);
             }
         }

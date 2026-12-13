@@ -733,3 +733,95 @@ fn render_boxes_encloses_rotated_ship_and_triangle_vertices() {
         }
     }
 }
+
+#[test]
+fn swept_ccd_catches_grazing_deadly_and_solid_wall_contacts() {
+    let make_graze_spec = |start_pos: [f32; 2], walls: Vec<ProceduralWall>, hp: u32| {
+        let mut spec = minimal_spec();
+        spec.player.start_pos = start_pos;
+        spec.player.radius = 0.02;
+        spec.player.speed = 0.25;
+        spec.player.hp = hp;
+        spec.action_space = ActionSpace::Discrete { names: ["right"].map(Into::into).to_vec() };
+        spec.action_bindings = vec![ProceduralActionBinding::Move { dx: 1.0, dy: 0.0 }];
+        spec.walls = walls;
+        spec.entities = vec![ProceduralEntitySpec {
+            class_name: "marker".into(),
+            count: 1,
+            motion: ProceduralMotion::Static,
+            spawn_region: ProceduralSpawnRegion::Bottom,
+            ..Default::default()
+        }];
+        spec.rules = ProceduralRules { approach_class: None, contacts: Vec::new(), ..Default::default() };
+        spec
+    };
+
+    // 1. Exact grazing deadly wall scenario (substepping at 0.45*r completely skips this overlap):
+    //    r = 0.02, start (0.5, 0.48001), dx = 0.25 past deadly wall at (0.5044, 0.5, w=0.0005, h=0.02).
+    let deadly_thin = ProceduralWall { x: 0.5044, y: 0.5, w: 0.0005, h: 0.02, solid: false, deadly: true };
+    let mut deadly_env =
+        ProceduralEnv::new(make_graze_spec([0.5, 0.48001], vec![deadly_thin.clone()], 1)).unwrap();
+    deadly_env.reset(1);
+    let out = deadly_env.step(&Action::Discrete(0));
+    let hit_x = out.info.entities[0].x / deadly_env.resolution()[0] as f32;
+    assert_eq!(out.done, DoneFlag::Terminated, "grazing contact with thin deadly wall must terminate");
+    assert_ne!(out.info.events & event::MISS, 0);
+    assert_ne!(out.info.events & event::COLLISION, 0);
+    assert!(out.reward <= -1.0, "expected deadly wall penalty, got {}", out.reward);
+    assert!(
+        (hit_x - 0.50377).abs() < 1e-3,
+        "player should stop at exact grazing contact (~0.50377), got {hit_x}"
+    );
+
+    // 2. Multi-HP player grazing the same deadly non-solid wall takes exactly one hit and continues.
+    let mut hp2_env =
+        ProceduralEnv::new(make_graze_spec([0.5, 0.48001], vec![deadly_thin.clone()], 2)).unwrap();
+    hp2_env.reset(2);
+    let hp2_out = hp2_env.step(&Action::Discrete(0));
+    assert_eq!(hp2_out.done, DoneFlag::Running);
+    assert!(
+        (hp2_out.info.score - (-1.0)).abs() < 1e-5,
+        "expected single -1.0 hit, got {}",
+        hp2_out.info.score
+    );
+    assert_ne!(hp2_out.info.events & event::COLLISION, 0);
+
+    // 3. True near-miss (y = 0.47999 -> clearance 0.02001 > r = 0.02) must NOT falsely trigger a hit.
+    let mut miss_env = ProceduralEnv::new(make_graze_spec([0.5, 0.47999], vec![deadly_thin], 1)).unwrap();
+    miss_env.reset(3);
+    let miss_out = miss_env.step(&Action::Discrete(0));
+    assert_eq!(miss_out.done, DoneFlag::Running, "near-miss outside radius must not hit deadly wall");
+    assert_eq!(miss_out.info.events & (event::COLLISION | event::MISS), 0);
+
+    // 4. Grazing contact with a thin solid wall must detect contact, emit WALL_BOUNCE, and deflect cleanly.
+    let solid_thin = ProceduralWall { x: 0.5044, y: 0.5, w: 0.0005, h: 0.02, solid: true, deadly: false };
+    let mut solid_env = ProceduralEnv::new(make_graze_spec([0.5, 0.48001], vec![solid_thin], 1)).unwrap();
+    solid_env.reset(4);
+    let solid_out = solid_env.step(&Action::Discrete(0));
+    let py = solid_out.info.entities[0].y / solid_env.resolution()[1] as f32;
+    let pvy = solid_out.info.entities[0].vy / solid_env.resolution()[1] as f32;
+    assert_ne!(
+        solid_out.info.events & event::WALL_BOUNCE,
+        0,
+        "grazing thin solid wall must trigger WALL_BOUNCE"
+    );
+    assert!(py < 0.48, "grazing thin solid wall must deflect player upward past corner (y<0.48), got {py}");
+    assert!(pvy < 0.0, "grazing thin solid wall must impart upward deflection velocity, got vy={pvy}");
+
+    // 5. Chronological ordering: a solid wall in front of a deadly wall blocks the player before the deadly wall.
+    let shield_solid = ProceduralWall { x: 0.55, y: 0.40, w: 0.01, h: 0.20, solid: true, deadly: false };
+    let behind_deadly = ProceduralWall { x: 0.60, y: 0.40, w: 0.01, h: 0.20, solid: false, deadly: true };
+    let mut shielded_env =
+        ProceduralEnv::new(make_graze_spec([0.50, 0.50], vec![behind_deadly, shield_solid], 1)).unwrap();
+    shielded_env.reset(5);
+    let shielded_out = shielded_env.step(&Action::Discrete(0));
+    let sx = shielded_out.info.entities[0].x / shielded_env.resolution()[0] as f32;
+    assert_eq!(
+        shielded_out.done,
+        DoneFlag::Running,
+        "solid wall must shield player from deadly wall behind it"
+    );
+    assert_eq!(shielded_out.info.events & event::MISS, 0);
+    assert_ne!(shielded_out.info.events & event::WALL_BOUNCE, 0);
+    assert!(sx <= 0.55 - 0.02 + 1e-3, "expected player stopped before solid shield (x<=0.53), got {sx}");
+}

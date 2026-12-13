@@ -57,7 +57,7 @@ pub fn run(args: RlArgs, out: Out) -> Result<(), CliError> {
             let filter = RlEnvFilter {
                 source: a.source.map(Into::into),
                 base_model_id: a.base.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
-                difficulty: None,
+                difficulty: a.difficulty.map(Into::into),
             };
             let envs = open(&conn, None)?.list_envs(&filter)?;
             out.record(&RlEnvList { envs: envs.clone() });
@@ -170,6 +170,13 @@ impl RlBackend {
             Self::Local { store, .. } => {
                 store.rl().map_err(store_error)?.list_envs(filter).map_err(store_error)
             }
+        }
+    }
+
+    fn get_env(&self, id: &str) -> Result<RlEnv, CliError> {
+        match self {
+            Self::Http { client } => client.get(&format!("/rl/envs/{}", encode(id))).map_err(client_error),
+            Self::Local { store, .. } => store.rl().map_err(store_error)?.get_env(id).map_err(store_error),
         }
     }
 
@@ -311,6 +318,10 @@ fn train(conn: &Conn, a: RlTrainArgs, out: Out) -> Result<(), CliError> {
     if let Some(agent) = a.agent {
         let count = a.generate_envs.unwrap_or(4);
         let spread = a.spread.unwrap_or_default();
+        let action_space = match env_ids.first() {
+            Some(first_env_id) => Some(backend.get_env(first_env_id)?.action_space),
+            None => None,
+        };
         let req = GenerateRlEnvsRequest {
             agent: agent.into(),
             model: a.agent_model,
@@ -321,7 +332,7 @@ fn train(conn: &Conn, a: RlTrainArgs, out: Out) -> Result<(), CliError> {
             count,
             difficulty_spread: Some(spread.as_str().to_string()),
             resolution: None,
-            action_space: None,
+            action_space,
         };
         let generated = backend.generate_envs(req)?;
         record_event(&generated, "generated_envs", out);

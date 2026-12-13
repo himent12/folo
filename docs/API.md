@@ -1617,8 +1617,9 @@ Servers implementing these endpoints advertise `"rl"` (`folo_api::FEATURE_RL`) i
 - `POST /api/rl/base-models` body `RegisterRlBaseModel` (`{ "name"?, "path", "vae_path"? }`) → `201 RlBaseModel`.
   Inspects a server-local `.folo` weights file (`detect`, `world`, `omni`, or `omni-rl`) and persists it in
   `<data dir>/rl/base_models.json` (updating metadata in place when the same `(kind, path)` is already registered).
-  `name` defaults to the file stem; `vae_path` is only valid for latent-space `omni` or `world` base models
-  (`400 invalid_config` otherwise). Unreadable or unsupported `.folo` files answer `422 invalid_weights`.
+  `name` defaults to the file stem; `vae_path` is only valid for latent-space `omni` base models (passing `vae_path`
+  for non-`omni` or non-latent models — including latent `world` checkpoints — is rejected with `400 invalid_config`).
+  Unreadable or unsupported `.folo` files answer `422 invalid_weights`.
 
 **Environments**
 - `GET /api/rl/envs[?source=builtin|agent|custom&base_model_id=<id>&difficulty=easy|medium|hard|adversarial]` →
@@ -1659,11 +1660,14 @@ Servers implementing these endpoints advertise `"rl"` (`folo_api::FEATURE_RL`) i
   "iterations"?: 20, "episodes_per_env"?: 4, "dyna_rounds"?: 2, "horizon"?: 6, "batch_size"?: 8, "adapt_epochs"?: 1,
   "device"?: "auto", "amp"?: false, "ranked"?: false, "seed"?: 42, "objectives"?: [OmniPlanObjective] }`) →
   `201 RlRun`.
-  Validates bounds (`env_ids` non-empty, `iterations` `1..=10000`, `episodes_per_env` `1..=500`, `dyna_rounds`
-  `1..=100`, `horizon` `1..=64`, `batch_size` `1..=512`, `adapt_epochs` `0..=100`, `device` in `auto | cpu | gpu:<n>`),
-  checks AMP support when `amp: true` (`501 not_supported`), requires all selected environments to share one
-  `WorldActionSpace` (and match `base_model_id`'s action space for `omni` and `omni-rl`), and enqueues the run on a
-  FIFO worker thread (`folo-rl-runs`).
+  Validates bounds (`env_ids` non-empty, unique, at most 12 environments per run; `iterations` `1..=10000`,
+  `episodes_per_env` `1..=500`, `dyna_rounds` `1..=100`, `horizon` `1..=64`, `batch_size` `1..=512`,
+  `adapt_epochs` `0..=100`, `device` in `auto | cpu | gpu:<n>`), enforces a 256 MiB aggregate RGB replay frame-byte
+  budget across all selected environments (`400 invalid_config` if exceeded), checks AMP support when `amp: true`
+  (`501 not_supported`), requires full `ActionSpace` equality (exact ordered discrete action names, or exact continuous
+  dimension, axis names, and lower/upper bounds) across all selected environments and any base model declaring an
+  `action_space` (`world`, `omni`, `omni-rl`), rejects latent-space `world` checkpoints (`400 invalid_config`), and
+  enqueues the run on a FIFO worker thread (`folo-rl-runs`).
   Lifecycle status (`RlRunStatus`): `"queued"`, `"running"`, `"done"`, `"failed"`, `"stopped"`.
   Pipeline phases (`RlRunPhase`): `"queued"` → `"preparing_base"` (direct load for `omni`, weight transfer into
   `FoloOmniModel` for `detect` / `world` reporting `RlTransferSummary`, or policy resume for `omni-rl`) →

@@ -72,6 +72,11 @@ fn embedded_agents_envs_and_register() {
     let agent_envs = rl_ok(&["envs", "--data-dir", s(&data), "--source", "agent"]);
     assert!(varr(&agent_envs["envs"]).is_empty());
 
+    let hard_envs = rl_ok(&["envs", "--data-dir", s(&data), "--difficulty", "hard"]);
+    let hard_list = varr(&hard_envs["envs"]);
+    assert!(!hard_list.is_empty(), "{hard_envs}");
+    assert!(hard_list.iter().all(|e| vs(&e["difficulty"]) == "hard"), "{hard_envs}");
+
     let ckpt = dir.join("tiny_omni.folo");
     save_tiny_omni(&ckpt, "arena", 2, false, true, false, None, 7);
 
@@ -136,6 +141,22 @@ fn mock_server_end_to_end_generate_train_and_policies() {
     let filtered = rl_ok(&["envs", "--server", url, "--source", "agent", "--base", &omni_id]);
     assert_eq!(varr(&filtered["envs"]).len(), 3, "{filtered}");
 
+    let hard_gen = rl_ok(&[
+        "generate", "--server", url, "--agent", "codex", "--base", &omni_id, "--count", "2", "--spread",
+        "hard",
+    ]);
+    let hard_gen_envs = varr(&hard_gen["envs"]);
+    assert_eq!(hard_gen_envs.len(), 2, "{hard_gen}");
+    assert!(
+        hard_gen_envs.iter().all(|e| matches!(vs(&e["difficulty"]), "hard" | "adversarial")),
+        "{hard_gen}"
+    );
+
+    let hard_filtered = rl_ok(&["envs", "--server", url, "--difficulty", "hard"]);
+    let hard_filtered_envs = varr(&hard_filtered["envs"]);
+    assert!(!hard_filtered_envs.is_empty(), "{hard_filtered}");
+    assert!(hard_filtered_envs.iter().all(|e| vs(&e["difficulty"]) == "hard"), "{hard_filtered}");
+
     let (code, records, stderr) = run_rl(&[
         "train",
         "--server",
@@ -192,4 +213,33 @@ fn mock_server_end_to_end_generate_train_and_policies() {
     assert_eq!(varr(&oneshot[0]["envs"]).len(), 2);
     assert_eq!(varr(&oneshot[1]["env_ids"]).len(), 2);
     assert!(vstr(&oneshot[1]["id"]).starts_with("rlrun_"));
+
+    // Combining explicit --envs with --agent --generate-envs on a detect base must inherit the
+    // existing env's action space so the generated envs match and the run is accepted cleanly.
+    let detect_id = bases
+        .iter()
+        .find(|m| vs(&m["kind"]) == "detect")
+        .map(|m| vstr(&m["id"]))
+        .expect("seeded detect base model");
+    let (code, mixed, stderr) = run_rl(&[
+        "train",
+        "--server",
+        url,
+        "--base",
+        &detect_id,
+        "--envs",
+        "builtin:arena",
+        "--agent",
+        "codex",
+        "--generate-envs",
+        "2",
+        "--no-wait",
+    ]);
+    assert_eq!(code, 0, "stderr:\n{stderr}\nrecords: {mixed:?}");
+    assert_eq!(mixed.len(), 2, "{mixed:?}");
+    assert_eq!(vs(&mixed[0]["event"]), "generated_envs");
+    assert_eq!(varr(&mixed[0]["envs"]).len(), 2);
+    let mixed_env_ids: Vec<&str> = varr(&mixed[1]["env_ids"]).iter().map(vs).collect();
+    assert_eq!(mixed_env_ids.len(), 3, "{mixed:?}");
+    assert_eq!(mixed_env_ids[0], "builtin:arena");
 }

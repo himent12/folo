@@ -273,6 +273,7 @@ impl_enum_from!(AgentArg => folo_api::LabelAgentId { Claude, Codex, Antigravity 
 impl_enum_from!(EffortArg => folo_api::LabelEffort { Low, Medium, High });
 impl_enum_from!(ImageStatusArg => folo_api::LabelImageStatus { Pending, Labeling, Labeled, Failed });
 impl_enum_from!(RlEnvSourceArg => folo_api::RlEnvSource { Builtin, Agent, Custom });
+impl_enum_from!(RlDifficultyArg => folo_api::RlEnvDifficulty { Easy, Medium, Hard, Adversarial });
 impl_enum_from!(RlPresetArg => folo_api::RlPreset { Fast, Balanced, Sota });
 
 /// Learning-rate decay schedule (`folo train --lr-schedule`).
