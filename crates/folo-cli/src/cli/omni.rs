@@ -452,7 +452,7 @@ define_args! {
         /// World dataset folder or world.yaml with rewards and varied actions in its training split.
         #[arg(long, visible_alias = "data", value_name = "DIR")]
         pub dataset: PathBuf,
-        /// Output .folo policy for greedy control. The value critic remains untrained.
+        /// Greedy .folo policy with an untrained critic. Save outside loose replay splits.
         #[arg(long, visible_alias = "out", value_name = "PATH")]
         pub output: PathBuf,
         @omni_tc,

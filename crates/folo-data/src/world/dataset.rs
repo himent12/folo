@@ -343,6 +343,19 @@ impl LoadedWorldDataset {
         [self.train.len(), self.val.len(), self.test.len()]
     }
 
+    /// Frame, step and optional metadata files in all loose splits. For packed
+    /// data this is empty. The manifest, split folders and shards are in [`Self::sources`].
+    pub fn loose_episode_files(&self) -> impl Iterator<Item = &Path> {
+        Split::ALL.into_iter().flat_map(|split| {
+            self.split(split).frame_episodes().iter().flat_map(|ep| {
+                std::iter::once(&ep.steps_path)
+                    .chain(&ep.meta_path)
+                    .chain(&ep.frame_paths)
+                    .map(PathBuf::as_path)
+            })
+        })
+    }
+
     /// Computes summary statistics across all splits.
     pub fn stats(&self) -> Result<crate::world::stats::WorldDatasetStats> {
         crate::world::stats::compute_world_stats(self)

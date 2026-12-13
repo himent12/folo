@@ -144,6 +144,40 @@ fn describe_omni_covers_every_subcommand_and_flag() {
 }
 
 #[test]
+fn rl_fit_protects_loose_recordings_before_creating_output_directories() {
+    let dir = TestDir::new("cli-omni-fit-recordings");
+    let ds = dir.join("replay");
+    let model = dir.join("world.folo");
+    tiny_omni(&model, "arena", 2);
+    cmd_ok(
+        &["world", "synth", "--env", "arena", "--out", s(&ds)],
+        "--format frames --episodes 2 --steps 2 --size 32 --val-fraction 0",
+    );
+    let data = open_world(&ds).unwrap();
+    let steps = data.loose_episode_files().find(|p| p.ends_with("steps.jsonl")).unwrap();
+    let reject = |output: &Path| {
+        cmd_err(
+            &["omni", "rl-fit", "--weights", s(&model), "--dataset", s(&ds), "--output", s(output)],
+            "--device cpu",
+            2,
+            "usage",
+        );
+    };
+    reject(steps);
+    let policies = ds.join("episodes/train/policies");
+    reject(&policies.join("actor.folo"));
+    assert!(!policies.exists());
+    #[cfg(unix)]
+    {
+        let external = dir.join("recording.jsonl");
+        std::fs::rename(steps, &external).unwrap();
+        std::os::unix::fs::symlink(&external, steps).unwrap();
+        reject(&external);
+    }
+    assert_eq!(open_world(&ds).unwrap().split_sizes(), [2, 0, 0]);
+}
+
+#[test]
 fn omni_synth_generates_box_annotated_dataset() {
     let dir = TestDir::new("cli-omni-synth");
     let ds = dir.join("arena_omni");

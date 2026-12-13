@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use folo_api::json;
-use folo_data::world::WorldDataset;
+use folo_data::world::{LoadedWorldDataset, WorldDataset};
 use folo_nn::Module;
 use folo_nn::io::FoloFile;
 use folo_omni::{
@@ -45,12 +45,7 @@ pub(super) fn rl_fit(args: OmniRlFitArgs, out: Out) -> Result<(), CliError> {
     require_non_empty_train(&data, &args.dataset, "supply recorded episodes with rewards and actions")?;
     let train = &data.train;
     check_omni_action_space_compat(&meta, train.action_space(), "dataset")?;
-    let check_dataset = || {
-        if data.sources.iter().any(|src| same_target_path(src, &args.output)) {
-            return Err(usage_err("--output must not overwrite a dataset file"));
-        }
-        Ok(())
-    };
+    let check_dataset = || check_fit_output(&data, &args.output);
     check_dataset()?;
     let start = Instant::now();
     let policy = if let Some(vae) = &args.vae {
@@ -508,6 +503,38 @@ fn resolve_target_path(path: &Path) -> PathBuf {
     canonical_target(path).unwrap_or_else(|| path.to_path_buf())
 }
 
+fn check_fit_output(data: &LoadedWorldDataset, output: &Path) -> Result<(), CliError> {
+    let target = resolve_target_path(output);
+    for source in &data.sources {
+        let path = resolve_target_path(source);
+        if same_resolved_path(&path, &target) {
+            return Err(usage_err("--output must not overwrite a dataset file"));
+        }
+        // A loose split treats new subdirectories as episodes. Also check
+        // missing parents that create_dir_all could create on the way to `..`.
+        if source.is_dir()
+            && (target.starts_with(&path)
+                || output
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|p| !p.exists())
+                    .any(|p| resolve_target_path(p).starts_with(&path)))
+        {
+            return Err(usage_err("--output must be outside loose replay split directories"));
+        }
+    }
+    // A loose frame or step log can itself be a link to a file outside the
+    // split. No need to scan the paths of every frame for a new output.
+    if output.exists()
+        && data
+            .loose_episode_files()
+            .any(|file| std::fs::canonicalize(file).is_ok_and(|path| same_resolved_path(&path, &target)))
+    {
+        return Err(usage_err("--output must not overwrite a replay episode file"));
+    }
+    Ok(())
+}
+
 fn check_policy_paths(
     weights: &Path,
     vae: Option<&Path>,
@@ -543,7 +570,7 @@ fn check_policy_paths(
         if same_target_path(&root.join("world.yaml"), output) {
             return Err(usage_err("--output must not overwrite --dataset manifest `world.yaml`"));
         }
-        for sidecar in ["train_boxes.json", "val_boxes.json"] {
+        for sidecar in ["train_boxes.json", "val_boxes.json", "test_boxes.json"] {
             let p = root.join(sidecar);
             if p.exists() && same_target_path(&p, output) {
                 return Err(usage_err(format!("--output must not overwrite --dataset sidecar `{sidecar}`")));
@@ -554,8 +581,10 @@ fn check_policy_paths(
 }
 
 fn same_target_path(existing_input: &Path, output: &Path) -> bool {
-    let a = resolve_target_path(existing_input);
-    let b = resolve_target_path(output);
+    same_resolved_path(&resolve_target_path(existing_input), &resolve_target_path(output))
+}
+
+fn same_resolved_path(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
         a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()

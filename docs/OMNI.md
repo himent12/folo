@@ -569,7 +569,8 @@ folo omni rl-fit --weights ./runs/arena-omni/weights/best.folo --dataset ./arena
   --output ./runs/arena-omni/motion.folo --device auto --json
 ```
 
-For a latent world, include the matching `--vae`. The final record describes the input data,
+For a latent world, include the matching `--vae`. Save the policy outside loose replay split
+folders. The loader treats each subfolder of a split as an episode. The final record describes the input data,
 the saved policy and the elapsed fit time. In Rust, use the following calls instead.
 
 ```rust
