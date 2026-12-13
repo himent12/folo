@@ -165,17 +165,11 @@ fn error_message(result: &Value) -> String {
     let mut parts = Vec::new();
     add(&mut parts, result["result"].as_str().unwrap_or_default());
     for err in result["errors"].as_array().into_iter().flatten() {
-        match err {
-            Value::String(s) => add(&mut parts, s),
-            other => {
-                add(&mut parts, &other["message"].as_str().map_or_else(|| other.to_string(), str::to_string))
-            }
-        }
+        let s = err.as_str().or_else(|| err["message"].as_str());
+        add(&mut parts, &s.map_or_else(|| err.to_string(), str::to_string));
     }
-    match &result["api_error"] {
-        Value::String(s) => add(&mut parts, s),
-        Value::Object(_) => add(&mut parts, result["api_error"]["message"].as_str().unwrap_or_default()),
-        _ => {}
+    if let Some(s) = result["api_error"].as_str().or_else(|| result["api_error"]["message"].as_str()) {
+        add(&mut parts, s);
     }
     if parts.is_empty()
         && let Some(status) = result["api_error_status"].as_u64()

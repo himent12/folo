@@ -243,13 +243,9 @@ fn command(path: &Path, req: &AgentRequest<'_>, files: &Files) -> Command {
         "-c",
         &format!("model_instructions_file={}", toml_string(&folo_api::json::path(&files.instructions))),
     ])
-    .args(["-c", &format!("model_reasoning_effort='{}'", req.effort.as_str())]);
-    for key in CONFIG {
-        cmd.args(["-c", key]);
-    }
-    for feature in FEATURES_OFF {
-        cmd.args(["-c", &format!("features.{feature}=false")]);
-    }
+    .args(["-c", &format!("model_reasoning_effort='{}'", req.effort.as_str())])
+    .args(CONFIG.iter().flat_map(|k| ["-c", k]))
+    .args(FEATURES_OFF.iter().flat_map(|f| ["-c".to_string(), format!("features.{f}=false")]));
     if let Some(catalog) = &files.catalog {
         cmd.args(["-c", &format!("model_catalog_json={}", toml_string(&folo_api::json::path(catalog)))]);
     }
@@ -259,11 +255,10 @@ fn command(path: &Path, req: &AgentRequest<'_>, files: &Files) -> Command {
     if let Some(model) = req.model {
         cmd.args(["--model", model]);
     }
-    cmd.arg("--output-schema").arg(&files.schema);
-    for image in &files.images {
-        cmd.arg("--image").arg(image);
-    }
-    cmd.arg("-");
+    cmd.arg("--output-schema")
+        .arg(&files.schema)
+        .args(files.images.iter().flat_map(|img| [std::ffi::OsStr::new("--image"), img.as_os_str()]))
+        .arg("-");
     cmd
 }
 

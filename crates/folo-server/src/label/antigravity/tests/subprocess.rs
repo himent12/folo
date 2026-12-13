@@ -31,7 +31,19 @@ fn subprocess_acp_handles_clean_exit_early_exit_with_helper_and_wedged_cancel() 
         (TestDir::new("label-agy-subproc"), json!({ "type": "object" }), AtomicBool::new(false));
     let (home, imgs) = (dir.join("user-home"), vec![vec![0xff, 0xd8, 0xff, 0xd9]]);
 
-    let bin = write_fake_agy(&dir.join("clean"), FakeMode::Clean);
+    let run_case = |name, mode, imgs: &[Vec<u8>], model, cancel: &AtomicBool, mark| {
+        let (bin, scratch, t0) =
+            (write_fake_agy(&dir.join(name), mode), dir.join(format!("s-{name}")), Instant::now());
+        let req = test_req(&scratch, imgs, model, LabelEffort::Low, &schema, cancel);
+        let c = run_acp_checked(&bin, &req, TIMEOUT, Some(&home), mark);
+        assert!(c.pipes_closed && t0.elapsed() < MAX_ELAPSED);
+        if mark.is_some() {
+            assert!(c.saw_stdout_marker && c.stderr.contains(ERR_MARK));
+        }
+        (bin, c)
+    };
+
+    let (bin, c) = run_case("clean", FakeMode::Clean, &imgs, Some("gemini-4-neon"), &cancel, Some(OUT_MARK));
     let agy = Antigravity::new();
     agy.cli.remember(bin.to_str().unwrap(), "1.5.13");
     let info = agy.info();
@@ -40,38 +52,20 @@ fn subprocess_acp_handles_clean_exit_early_exit_with_helper_and_wedged_cancel() 
         (info.models[0].id.as_str(), info.models[0].label.as_str()),
         ("gemini-4-neon", "Gemini 4 Neon")
     );
-
-    let (s_clean, t0) = (dir.join("s-clean"), Instant::now());
-    let req = test_req(&s_clean, &imgs, Some("gemini-4-neon"), LabelEffort::Low, &schema, &cancel);
-    let c = run_acp_checked(&bin, &req, TIMEOUT, Some(&home), Some(OUT_MARK));
     let reply = c.result.unwrap();
-    assert!(
-        c.saw_stdout_marker && c.stderr.contains(ERR_MARK) && c.pipes_closed && t0.elapsed() < MAX_ELAPSED
-    );
     assert_eq!(reply.text, r#"{"images":[{"image":1,"boxes":[["car",1,2,30,40]]}]}"#);
     assert_eq!((reply.usage.calls, reply.usage.input_tokens, reply.usage.output_tokens), (1, 512, 32));
 
-    let (early_bin, s_early, t1) =
-        (write_fake_agy(&dir.join("early"), FakeMode::EarlyExit), dir.join("s-early"), Instant::now());
-    let req = test_req(&s_early, &[], None, LabelEffort::Low, &schema, &cancel);
-    let c = run_acp_checked(&early_bin, &req, TIMEOUT, Some(&home), Some(OUT_MARK));
+    let (_, c) = run_case("early", FakeMode::EarlyExit, &[], None, &cancel, Some(OUT_MARK));
     assert!(
         matches!(c.result, Err(AgentError::Failed(ref f)) if f.message.contains("early crash")),
         "{:?}",
         c.result
     );
-    assert!(
-        c.saw_stdout_marker && c.stderr.contains(ERR_MARK) && c.pipes_closed && t1.elapsed() < MAX_ELAPSED
-    );
 
-    let (wedged_bin, s_wedged, t2) =
-        (write_fake_agy(&dir.join("wedged"), FakeMode::Wedged), dir.join("s-wedged"), Instant::now());
-    let c_flag = cancel_when(s_wedged.join("work/wedged"));
-    let req = test_req(&s_wedged, &[], None, LabelEffort::Low, &schema, &c_flag);
-    let c = run_acp_checked(&wedged_bin, &req, TIMEOUT, Some(&home), None);
-    assert!(
-        matches!(c.result, Err(AgentError::Cancelled(_))) && c.pipes_closed && t2.elapsed() < MAX_ELAPSED
-    );
+    let c_flag = cancel_when(dir.join("s-wedged/work/wedged"));
+    let (_, c) = run_case("wedged", FakeMode::Wedged, &[], None, &c_flag, None);
+    assert!(matches!(c.result, Err(AgentError::Cancelled(_))));
 }
 
 fn write_fake_agy(dir: &Path, mode: FakeMode) -> PathBuf {

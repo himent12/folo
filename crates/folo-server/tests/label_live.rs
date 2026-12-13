@@ -60,48 +60,46 @@ fn label_shapes(agent: LabelAgentId, max_input_per_call: u64) {
     assert_eq!(job.counts.images as usize, IMAGES);
 
     let model = std::env::var("FOLO_LABEL_LIVE_MODEL").ok();
-    let start: StartLabeling =
-        serde_json::from_value(serde_json::json!({ "agent": agent, "model": model })).unwrap();
-    labeler.start(&job.id, start).unwrap();
+    labeler
+        .start(
+            &job.id,
+            serde_json::from_value(serde_json::json!({ "agent": agent, "model": model })).unwrap(),
+        )
+        .unwrap();
     let job = loop {
-        let job = labeler.get(&job.id).unwrap();
-        if job.status == LabelJobStatus::Idle {
-            break job;
+        let j = labeler.get(&job.id).unwrap();
+        if j.status == LabelJobStatus::Idle {
+            break j;
         }
         std::thread::sleep(Duration::from_millis(200));
     };
     let run = job.run.clone().unwrap();
-    let logs = labeler.logs(&job.id, 100).unwrap();
-    let log = logs.iter().map(|l| l.message.as_str()).collect::<Vec<_>>().join("\n");
+    let log =
+        labeler.logs(&job.id, 100).unwrap().into_iter().map(|l| l.message).collect::<Vec<_>>().join("\n");
     assert_eq!(run.outcome, Some(LabelOutcome::Completed), "{:?} {:?}\n{log}", run.error, run.hint);
     assert_eq!((job.counts.labeled as usize, job.counts.failed), (IMAGES, 0), "{log}");
 
-    // One call per batch, and no call near what a default (tool-laden) agent session costs.
     let batch = if agent == LabelAgentId::Claude { 4 } else { 8 };
     assert_eq!(run.usage.calls as usize, IMAGES.div_ceil(batch), "{log}");
     let per_call = run.usage.input_tokens / run.usage.calls;
     assert!(per_call <= max_input_per_call, "{per_call} input tokens per call\n{log}");
 
-    // Every true box against the best labeled box of its class.
     let labeled = labeler.images(&job.id, None, 0, 1000).unwrap().images;
     let (mut boxes, mut found, mut iou_sum) = (0usize, 0usize, 0.0f32);
     for entry in truth.train.entries() {
         let name = Path::new(&entry.image).file_name().unwrap().to_string_lossy();
         let image = labeled.iter().find(|i| i.file == name).unwrap();
+        let (w, h) = (image.width as f32, image.height as f32);
         for t in &entry.boxes {
             let [x1, y1, x2, y2] = t.xyxy();
-            let (w, h) = (image.width as f32, image.height as f32);
             let t = BBox { class: t.class, x1: x1 * w, y1: y1 * h, x2: x2 * w, y2: y2 * h };
             let best =
                 image.boxes.iter().filter(|b| b.class == t.class).map(|b| iou(&t, b)).fold(0.0, f32::max);
-            boxes += 1;
-            iou_sum += best;
-            found += usize::from(best >= 0.5);
+            (boxes, iou_sum, found) = (boxes + 1, iou_sum + best, found + usize::from(best >= 0.5));
         }
     }
     println!(
-        "{} ({}): {found} of {boxes} boxes found at IoU 0.5, mean IoU {:.2}; {} calls, {} input tokens \
-         ({} cached), {} output, cost {:?}",
+        "{} ({}): {found} of {boxes} boxes found at IoU 0.5, mean IoU {:.2}; {} calls, {} input tokens ({} cached), {} output, cost {:?}",
         info.name,
         run.model.as_deref().unwrap_or("default"),
         iou_sum / boxes as f32,

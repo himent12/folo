@@ -13,7 +13,7 @@ use folo_api::{LabelEffort, LabelModel, LabelUsage};
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
-use super::acp::{CANCEL_GRACE, DriveOutcome, StdoutLine, drive_acp_inner};
+use super::acp::{DriveOutcome, StdoutLine, drive_acp_inner};
 use super::process::{MAX_STDERR_BYTES, acp_command, read_bounded_line, read_stdout_loop};
 use super::protocol::{
     LABEL_AGENT_NAME, LABEL_CLI_DIR, find_effort_option, find_model_option, parse_config_options,
@@ -36,12 +36,16 @@ fn opt(id: &str, cur: &str, vals: &[&str]) -> Value {
     let options: Vec<Value> = vals.iter().map(|v| json!({ "value": v })).collect();
     json!({ "id": id, "category": id, "currentValue": cur, "options": options })
 }
+fn opt1(id: &str, v: &str) -> Value {
+    opt(id, v, &[v])
+}
 fn rpc(id: Option<u64>, r: Value) -> StdoutLine {
     StdoutLine::Line(json!({ "jsonrpc": "2.0", "id": id, "result": r }).to_string())
 }
 fn upd(u: Value) -> StdoutLine {
-    let p = json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "update": u } });
-    StdoutLine::Line(p.to_string())
+    StdoutLine::Line(
+        json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "update": u } }).to_string(),
+    )
 }
 fn cfg_upd(opts: &[Value]) -> StdoutLine {
     upd(json!({ "sessionUpdate": "config_option_update", "configOptions": opts }))
@@ -67,17 +71,31 @@ fn end_prompt(tx: &mpsc::Sender<StdoutLine>, id: Option<u64>) {
     let _ = tx.send(upd(c));
     let _ = tx.send(rpc(id, json!({ "stopReason": "end_turn" })));
 }
+fn cfg_res(v: &[Value]) -> Value {
+    json!({ "configOptions": v })
+}
+fn u_io(i: u64, o: u64) -> LabelUsage {
+    LabelUsage { calls: 1, input_tokens: i, output_tokens: o, ..Default::default() }
+}
+fn mk_work(tag: &str) -> (TestDir, std::path::PathBuf) {
+    let dir = TestDir::new(tag);
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    (dir, work)
+}
 
 fn drive_ex(
     req: &AgentRequest<'_>,
     work: &Path,
     session: Option<Value>,
-    stderr: &dyn Fn() -> String,
-    exited: &mut dyn FnMut() -> bool,
-    mut on_msg: impl FnMut(&str, Option<u64>, &Value, &mpsc::Sender<StdoutLine>),
+    stderr: &str,
+    exited: Option<&AtomicBool>,
+    mut on_msg: impl FnMut(&str, Option<u64>, &Value, &mpsc::Sender<StdoutLine>) -> bool,
 ) -> DriveOutcome {
     let (tx, rx) = mpsc::channel::<StdoutLine>();
+    let mut tx_opt = Some(tx);
     let mut send = |msg: &Value| {
+        let Some(tx) = tx_opt.as_ref() else { return false };
         let (m, id) = (msg["method"].as_str().unwrap_or(""), msg.get("id").and_then(Value::as_u64));
         if let Some(s) = &session {
             if m == "initialize" {
@@ -86,20 +104,35 @@ fn drive_ex(
                 let _ = tx.send(rpc(id, s.clone()));
             }
         }
-        on_msg(m, id, msg, &tx);
+        if !on_msg(m, id, msg, tx) {
+            tx_opt = None;
+        }
         true
     };
-    let (to, gr) = (Duration::from_secs(5), Duration::from_millis(200));
-    drive_acp_inner(req, work, to, gr, &mut send, &rx, stderr, exited)
+    let get_err = || stderr.to_string();
+    let mut is_exited = || exited.is_some_and(|e| e.load(Ordering::Relaxed));
+    drive_acp_inner(
+        req,
+        work,
+        Duration::from_secs(5),
+        Duration::from_millis(200),
+        &mut send,
+        &rx,
+        &get_err,
+        &mut is_exited,
+    )
 }
 
 fn drive(
     req: &AgentRequest<'_>,
     work: &Path,
     session: Value,
-    on_msg: impl FnMut(&str, Option<u64>, &Value, &mpsc::Sender<StdoutLine>),
+    mut on_msg: impl FnMut(&str, Option<u64>, &Value, &mpsc::Sender<StdoutLine>),
 ) -> DriveOutcome {
-    drive_ex(req, work, Some(session), &String::new, &mut || false, on_msg)
+    drive_ex(req, work, Some(session), "", None, |m, id, msg, tx| {
+        on_msg(m, id, msg, tx);
+        true
+    })
 }
 
 fn assert_err(
@@ -118,10 +151,6 @@ fn assert_err(
         }
         _ => panic!("expected unavail={unavail}({needle}), got {res:?}"),
     }
-}
-
-fn u_io(i: u64, o: u64) -> LabelUsage {
-    LabelUsage { calls: 1, input_tokens: i, output_tokens: o, ..Default::default() }
 }
 
 #[test]
@@ -179,9 +208,7 @@ fn agy_models_and_option_resolution() {
 
 #[test]
 fn acp_round_trip_merges_usage_denies_tools_and_verifies_snapshots() {
-    let dir = TestDir::new("label-agy-acp");
-    let work = dir.join("work");
-    std::fs::create_dir_all(&work).unwrap();
+    let (dir, work) = mk_work("label-agy-acp");
     let (schema, cancel) = (json!({ "type": "object" }), AtomicBool::new(false));
     let imgs = vec![vec![0xff, 0xd8, 1, 2], vec![0xff, 0xd8, 3, 4]];
     let req = test_req(dir.path(), &imgs, Some(NEON_XH), LabelEffort::Low, &schema, &cancel);
@@ -193,7 +220,7 @@ fn acp_round_trip_merges_usage_denies_tools_and_verifies_snapshots() {
             opt("thought_level", ef, &["low", "xhigh"])
         ])
     };
-    let reply = drive_ex(&req, &work, None, &String::new, &mut || false, |m, id, msg, tx| {
+    let reply = drive_ex(&req, &work, None, "", None, |m, id, msg, tx| {
         sent.push(msg.clone());
         match m {
             "initialize" => { let _ = tx.send(init_ok(id, true, true)); }
@@ -219,6 +246,7 @@ fn acp_round_trip_merges_usage_denies_tools_and_verifies_snapshots() {
             }
             _ => {}
         }
+        true
     })
     .result
     .unwrap();
@@ -253,37 +281,39 @@ fn acp_round_trip_merges_usage_denies_tools_and_verifies_snapshots() {
 
 #[test]
 fn fail_closed_handshake_mode_config_drift_and_policy_invariants() {
-    let dir = TestDir::new("label-agy-invariants");
-    let work = dir.join("work");
-    std::fs::create_dir_all(&work).unwrap();
+    let (dir, work) = mk_work("label-agy-invariants");
     let (schema, cancel, imgs) =
         (json!({ "type": "object" }), AtomicBool::new(false), vec![vec![0xff, 0xd8, 0xff, 0xd9]]);
-    let req = test_req(dir.path(), &[], None, LabelEffort::Low, &schema, &cancel);
+    let mk_r = |m, e| test_req(dir.path(), &[], m, e, &schema, &cancel);
     let img_req = test_req(dir.path(), &imgs, None, LabelEffort::Low, &schema, &cancel);
-    let low_n = test_req(dir.path(), &[], Some(NEON), LabelEffort::Low, &schema, &cancel);
-    let high_n = test_req(dir.path(), &[], Some(NEON), LabelEffort::High, &schema, &cancel);
-    let low_enc = test_req(dir.path(), &[], Some(NEON_LOW), LabelEffort::Low, &schema, &cancel);
-    let low = opt("thought_level", "low", &["low"]);
-    let cfg_res = |v: &[Value]| json!({ "configOptions": v });
+    let (req, low_n, high_n, low_enc) = (
+        mk_r(None, LabelEffort::Low),
+        mk_r(Some(NEON), LabelEffort::Low),
+        mk_r(Some(NEON), LabelEffort::High),
+        mk_r(Some(NEON_LOW), LabelEffort::Low),
+    );
+    let low = opt1("thought_level", "low");
 
     for (r, ver, needle) in [(&req, 2u64, "protocol version"), (&img_req, 1, "inline image")] {
-        let out = drive_ex(r, &work, None, &String::new, &mut || false, |m, id, _, tx| {
+        let out = drive_ex(r, &work, None, "", None, |m, id, _, tx| {
             if m == "initialize" {
                 let _ = tx.send(rpc(id, json!({ "protocolVersion": ver })));
             }
+            true
         });
         assert_err(&out.result, needle, true);
     }
 
-    let (m_fl, m_ne) = (opt("model", FLASH, &[NEON]), opt("model", NEON, &[NEON]));
+    let (m_fl, m_ne) = (opt("model", FLASH, &[NEON]), opt1("model", NEON));
     let (m_nb, m_fb) = (opt("model", NEON, BOTH), opt("model", FLASH, BOTH));
     let (e_lo, e_hi) =
         (opt("thought_level", "low", &["low", "high"]), opt("thought_level", "high", &["low", "high"]));
     let (mo_def, mo_auto) =
         (opt("mode", "default", &["default", "auto"]), opt("mode", "auto", &["default", "auto"]));
     let leg = json!({ "sessionId": "s1", "models": { "currentModelId": FLASH, "availableModels": [{ "modelId": FLASH }, { "modelId": NEON }] }, "configOptions": [e_lo.clone()] });
+    let (fb_hi, auto_err) = (cfg_res(&[m_fb.clone(), e_hi.clone()]), "non-restricted mode `auto`");
 
-    for (s, resp, r, needle, unavail) in [
+    let cases = [
         (
             sess(std::slice::from_ref(&m_fl)),
             Some(json!({})),
@@ -295,24 +325,12 @@ fn fail_closed_handshake_mode_config_drift_and_policy_invariants() {
             sess(&[mo_def.clone(), m_fl.clone()]),
             Some(cfg_res(&[mo_auto.clone(), m_ne.clone()])),
             &low_n,
-            "non-restricted mode `auto`",
+            auto_err,
             true,
         ),
-        (
-            sess(&[m_nb.clone(), e_lo.clone()]),
-            Some(cfg_res(&[m_fb.clone(), e_hi.clone()])),
-            &high_n,
-            FLASH_NOT_NEON,
-            false,
-        ),
-        (
-            sess(&[opt("mode", "untrusted-custom", &["untrusted-custom"])]),
-            None,
-            &req,
-            "offers no restricted mode",
-            true,
-        ),
-        (leg.clone(), Some(cfg_res(&[m_fb.clone(), e_hi.clone()])), &high_n, FLASH_NOT_NEON, false),
+        (sess(&[m_nb.clone(), e_lo.clone()]), Some(fb_hi.clone()), &high_n, FLASH_NOT_NEON, false),
+        (sess(&[opt1("mode", "untrusted-custom")]), None, &req, "offers no restricted mode", true),
+        (leg.clone(), Some(fb_hi), &high_n, FLASH_NOT_NEON, false),
         (
             sess(&[m_fl, e_hi.clone()]),
             Some(cfg_res(&[m_ne])),
@@ -327,7 +345,8 @@ fn fail_closed_handshake_mode_config_drift_and_policy_invariants() {
             FLASH_NOT_NEON,
             false,
         ),
-    ] {
+    ];
+    for (s, resp, r, needle, unavail) in cases {
         let mut saw_prompt = false;
         let out = drive(r, &work, s, |m, id, _, tx| match m {
             "session/set_config_option" => {
@@ -351,33 +370,17 @@ fn fail_closed_handshake_mode_config_drift_and_policy_invariants() {
         opt("thought_level", "high", &["medium", "high"]),
         opt("thought_level", "medium", &["medium", "high"]),
     );
-    let low_s = sess(std::slice::from_ref(&low));
-    for (s, r, notif, expect, used) in [
-        (
-            low_s.clone(),
-            &req,
-            upd(json!({ "sessionUpdate": "tool_call", "title": "read_file" })),
-            "invoke a tool",
-            Some(u_io(321, 11)),
-        ),
-        (low_s.clone(), &req, mode_auto.clone(), "non-restricted mode `auto`", Some(u_io(321, 11))),
-        (
-            low_s.clone(),
-            &req,
-            cfg_upd(&[opt("mode", "auto", &["auto"])]),
-            "non-restricted mode `auto`",
-            Some(u_io(321, 11)),
-        ),
-        (
-            sess(&[opt("mode", "default", &["default"]), low.clone()]),
-            &req,
-            cfg_upd(&[]),
-            "omitted `mode`",
-            None,
-        ),
+    let (low_s, u321) = (sess(std::slice::from_ref(&low)), Some(u_io(321, 11)));
+    let tool = upd(json!({ "sessionUpdate": "tool_call", "title": "read_file" }));
+    let aborts = [
+        (low_s.clone(), &req, tool, "invoke a tool", u321),
+        (low_s.clone(), &req, mode_auto.clone(), auto_err, u321),
+        (low_s.clone(), &req, cfg_upd(&[opt1("mode", "auto")]), auto_err, u321),
+        (sess(&[opt1("mode", "default"), low.clone()]), &req, cfg_upd(&[]), "omitted `mode`", None),
         (sess(&[m_nb, e_mh]), &high_n, cfg_upd(&[m_fb, e_mm]), FLASH_NOT_NEON, Some(u_io(200, 10))),
         (sess(&neon_cfg), &req, cfg_upd(&flash_cfg), FLASH_NOT_NEON, None),
-    ] {
+    ];
+    for (s, r, notif, expect, used) in aborts {
         let mut saw_cancel = false;
         let out = drive(r, &work, s, |m, _, _, tx| match m {
             "session/prompt" => {
@@ -413,9 +416,9 @@ fn fail_closed_handshake_mode_config_drift_and_policy_invariants() {
             _ => {}
         });
         assert!(!saw_prompt);
-        assert_err(&out.result, "non-restricted mode `auto`", !after_ack);
+        assert_err(&out.result, auto_err, !after_ack);
     }
-    for mode in [0u8, 1, 2] {
+    for mode in 0u8..3 {
         let mut saw_set = false;
         let out = drive(&low_n, &work, leg.clone(), |m, id, _, tx| match m {
             "session/set_model" => {
@@ -448,7 +451,7 @@ fn fail_closed_handshake_mode_config_drift_and_policy_invariants() {
     assert!(out.kill_immediately);
     assert_err(&out.result, FLASH_NOT_NEON, false);
 
-    let ok = drive(&low_enc, &work, sess(&[opt("model", NEON_LOW, &[NEON_LOW])]), |m, id, _, tx| {
+    let ok = drive(&low_enc, &work, sess(&[opt1("model", NEON_LOW)]), |m, id, _, tx| {
         if m == "session/prompt" {
             end_prompt(tx, id);
         }
@@ -489,12 +492,10 @@ fn fail_closed_handshake_mode_config_drift_and_policy_invariants() {
 
 #[test]
 fn usage_cancel_parent_exit_hints_isolation_and_stdio_framing() {
-    let dir = TestDir::new("label-agy-misc");
-    let work = dir.join("work");
-    std::fs::create_dir_all(&work).unwrap();
+    let (dir, work) = mk_work("label-agy-misc");
     let (schema, cancel) = (json!({ "type": "object" }), AtomicBool::new(false));
     let req = test_req(dir.path(), &[], None, LabelEffort::Low, &schema, &cancel);
-    let low_s = sess(&[opt("thought_level", "low", &["low"])]);
+    let low_s = sess(&[opt1("thought_level", "low")]);
 
     let out = drive(&req, &work, low_s.clone(), |m, id, _, tx| {
         if m == "session/prompt" {
@@ -504,35 +505,13 @@ fn usage_cancel_parent_exit_hints_isolation_and_stdio_framing() {
     });
     assert_eq!(out.result.unwrap().usage, LabelUsage { calls: 1, ..Default::default() });
 
-    let (tx, rx) = mpsc::channel::<StdoutLine>();
-    let mut tx_opt = Some(tx);
-    let mut send = |msg: &Value| {
-        let (id, Some(tx)) = (msg.get("id").and_then(Value::as_u64), tx_opt.as_ref()) else { return false };
-        match msg["method"].as_str() {
-            Some("initialize") => {
-                let _ = tx.send(init_ok(id, false, false));
-            }
-            Some("session/new") => {
-                let _ = tx.send(rpc(id, low_s.clone()));
-            }
-            Some("session/prompt") => {
-                let _ = tx.send(usage_upd(777, 12));
-                tx_opt.take();
-            }
-            _ => {}
+    let err = drive_ex(&req, &work, Some(low_s.clone()), "", None, |m, _, _, tx| {
+        if m == "session/prompt" {
+            let _ = tx.send(usage_upd(777, 12));
+            return false;
         }
         true
-    };
-    let err = drive_acp_inner(
-        &req,
-        &work,
-        Duration::from_secs(5),
-        CANCEL_GRACE,
-        &mut send,
-        &rx,
-        &String::new,
-        &mut || false,
-    )
+    })
     .result
     .unwrap_err();
     assert_eq!(
@@ -567,13 +546,8 @@ fn usage_cancel_parent_exit_hints_isolation_and_stdio_framing() {
     assert!(out.kill_immediately && !saw_prompt && matches!(out.result, Err(AgentError::Cancelled(_))));
 
     let (exited, mut spammer, t0) = (AtomicBool::new(false), None, Instant::now());
-    let out = drive_ex(
-        &req,
-        &work,
-        Some(low_s.clone()),
-        &|| "helper spam crash".into(),
-        &mut || exited.load(Ordering::Relaxed),
-        |m, _, _, tx| {
+    let out =
+        drive_ex(&req, &work, Some(low_s.clone()), "helper spam crash", Some(&exited), |m, _, _, tx| {
             if m == "session/prompt" {
                 exited.store(true, Ordering::Relaxed);
                 let tx = tx.clone();
@@ -584,8 +558,8 @@ fn usage_cancel_parent_exit_hints_isolation_and_stdio_framing() {
                     }
                 }));
             }
-        },
-    );
+            true
+        });
     if let Some(h) = spammer {
         let _ = h.join();
     }
@@ -606,15 +580,13 @@ fn usage_cancel_parent_exit_hints_isolation_and_stdio_framing() {
     ] {
         assert!(agy.hint(msg).unwrap().contains(needle), "{msg}");
     }
-    let (tail, (go_tx, go_rx)) = (Piped::new(MAX_STDERR_BYTES), mpsc::channel::<()>());
+    let tail = Piped::new(MAX_STDERR_BYTES);
     let t = tail.clone();
     let w = std::thread::spawn(move || {
-        go_rx.recv().unwrap();
         t.push(&vec![b'a'; MAX_STDERR_BYTES + 100]);
         t.push(b"\nAuthentication required\n");
         t.done.mark();
     });
-    go_tx.send(()).unwrap();
     let text = tail.drain_text(Duration::from_secs(5));
     w.join().unwrap();
     assert!(text.len() == MAX_STDERR_BYTES && text.ends_with("Authentication required\n"));
@@ -627,8 +599,8 @@ fn usage_cancel_parent_exit_hints_isolation_and_stdio_framing() {
     let md = std::fs::read_to_string(iso.work.join(".agents/agents").join(LABEL_AGENT_NAME).join("agent.md"))
         .unwrap();
     assert!(md.contains("inheritMcp: false") && md.contains("inheritCustomizations: false"));
-    let cfg_path = home.join(".gemini/antigravity-cli").join(LABEL_CLI_DIR).join("settings.json");
-    let s: Value = serde_json::from_str(&std::fs::read_to_string(cfg_path).unwrap()).unwrap();
+    let cfg_p = home.join(".gemini/antigravity-cli").join(LABEL_CLI_DIR).join("settings.json");
+    let s: Value = serde_json::from_str(&std::fs::read_to_string(cfg_p).unwrap()).unwrap();
     assert!(
         s["toolPermission"] == "strict"
             && s["allowNonWorkspaceAccess"] == false
@@ -642,13 +614,14 @@ fn usage_cancel_parent_exit_hints_isolation_and_stdio_framing() {
     );
     assert!(args.iter().any(|a| a == "--sandbox") && Path::new(cmd.get_program()).is_absolute());
 
-    let mut r1 = BufReader::with_capacity(3, Cursor::new(b"ab\ncd\r\n\n\r\nef".as_slice()));
-    for w in [Some("ab"), Some("cd"), Some(""), Some(""), Some("ef"), None] {
-        assert_eq!(read_bounded_line(&mut r1, 4).unwrap().as_deref(), w);
-    }
-    let mut r2 = BufReader::with_capacity(5, Cursor::new(b"abcd\r\nok".as_slice()));
-    for w in [Some("abcd"), Some("ok"), None] {
-        assert_eq!(read_bounded_line(&mut r2, 4).unwrap().as_deref(), w);
+    let ok1: &[Option<&str>] = &[Some("ab"), Some("cd"), Some(""), Some(""), Some("ef"), None];
+    let ok2: &[Option<&str>] = &[Some("abcd"), Some("ok"), None];
+    for (cap, data, want) in [(3, b"ab\ncd\r\n\n\r\nef".as_slice(), ok1), (5, b"abcd\r\nok".as_slice(), ok2)]
+    {
+        let mut r = BufReader::with_capacity(cap, Cursor::new(data));
+        for &w in want {
+            assert_eq!(read_bounded_line(&mut r, 4).unwrap().as_deref(), w);
+        }
     }
     for (cap, data, max) in [
         (5, b"abcd\r".as_slice(), 4),
@@ -674,26 +647,20 @@ fn usage_cancel_parent_exit_hints_isolation_and_stdio_framing() {
         assert!(join_bounded(h, &sig, Duration::from_secs(5)) && t1.elapsed() < Duration::from_secs(2));
     }
 
-    let out = drive_ex(
-        &req,
-        &work,
-        Some(low_s.clone()),
-        &|| "unrelated stderr".into(),
-        &mut || false,
-        |m, _, _, tx| {
-            if m == "session/prompt" {
-                let StdoutLine::Line(u) = usage_upd(410, 19) else { unreachable!() };
-                let stream = format!("{u}\n{}\n", "x".repeat(u.len() + 64));
-                read_stdout_loop(
-                    BufReader::new(Cursor::new(stream.into_bytes())),
-                    u.len() + 16,
-                    None,
-                    &AtomicBool::new(false),
-                    tx,
-                );
-            }
-        },
-    );
+    let out = drive_ex(&req, &work, Some(low_s.clone()), "unrelated stderr", None, |m, _, _, tx| {
+        if m == "session/prompt" {
+            let StdoutLine::Line(u) = usage_upd(410, 19) else { unreachable!() };
+            let stream = format!("{u}\n{}\n", "x".repeat(u.len() + 64));
+            read_stdout_loop(
+                BufReader::new(Cursor::new(stream.into_bytes())),
+                u.len() + 16,
+                None,
+                &AtomicBool::new(false),
+                tx,
+            );
+        }
+        true
+    });
     let f = assert_err(&out.result, "stdout framing error", false).unwrap();
     assert!(
         out.kill_immediately
@@ -705,13 +672,8 @@ fn usage_cancel_parent_exit_hints_isolation_and_stdio_framing() {
 
     for with_exit in [false, true] {
         let (exited, mut saw_prompt) = (AtomicBool::new(false), false);
-        let out = drive_ex(
-            &req,
-            &work,
-            Some(low_s.clone()),
-            &|| "broken pipe".into(),
-            &mut || exited.load(Ordering::Relaxed),
-            |m, _, _, tx| match m {
+        let out = drive_ex(&req, &work, Some(low_s.clone()), "broken pipe", Some(&exited), |m, _, _, tx| {
+            match m {
                 "session/new" => {
                     if with_exit {
                         let _ = tx.send(usage_upd(222, 11));
@@ -723,8 +685,9 @@ fn usage_cancel_parent_exit_hints_isolation_and_stdio_framing() {
                 }
                 "session/prompt" => saw_prompt = true,
                 _ => {}
-            },
-        );
+            }
+            true
+        });
         assert!(out.kill_immediately && !saw_prompt);
         let f = assert_err(&out.result, "stdout framing error", false).unwrap();
         if with_exit {

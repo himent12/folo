@@ -506,24 +506,27 @@ impl SseStream {
 
     pub async fn read_n(&mut self, n: usize, timeout: Duration) -> Vec<(String, String)> {
         let (deadline, mut out) = (tokio::time::Instant::now() + timeout, Vec::with_capacity(n));
-        while out.len() < n {
-            let Some(ev) =
-                self.next_raw(deadline.saturating_duration_since(tokio::time::Instant::now())).await
-            else {
-                break;
-            };
+        while out.len() < n
+            && let Some(ev) = self.next_before(deadline).await
+        {
             out.push(ev);
         }
         out
     }
 
+    async fn next_before(&mut self, deadline: tokio::time::Instant) -> Option<(String, String)> {
+        self.next_raw(deadline.saturating_duration_since(tokio::time::Instant::now())).await
+    }
+
+    async fn next_json_before(&mut self, deadline: tokio::time::Instant) -> (String, Value) {
+        let (n, d) = self.next_before(deadline).await.expect("SSE event in time");
+        (n, serde_json::from_str(&d).unwrap())
+    }
+
     pub async fn until(&mut self, timeout: Duration, mut stop: impl FnMut(&str, &str) -> bool) {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let (n, d) = self
-                .next_raw(deadline.saturating_duration_since(tokio::time::Instant::now()))
-                .await
-                .expect("expected SSE event before timeout");
+            let (n, d) = self.next_before(deadline).await.expect("expected SSE event before timeout");
             if stop(&n, &d) {
                 return;
             }
@@ -533,7 +536,7 @@ impl SseStream {
     pub async fn until_status(&mut self, timeout: Duration, statuses: &[&str]) -> Vec<(String, Value)> {
         let (deadline, mut seen) = (tokio::time::Instant::now() + timeout, Vec::new());
         loop {
-            let ev = self.next_json(deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+            let ev = self.next_json_before(deadline).await;
             let done = ev.0 == "status" && statuses.contains(&ev.1["status"].as_str().unwrap());
             seen.push(ev);
             if done {
@@ -545,8 +548,7 @@ impl SseStream {
     pub async fn until_event(&mut self, timeout: Duration, event: &str) -> Value {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let (n, v) =
-                self.next_json(deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+            let (n, v) = self.next_json_before(deadline).await;
             if n == event {
                 return v;
             }
@@ -597,9 +599,8 @@ pub fn patch_json(path: &Path, f: impl FnOnce(&mut Value)) {
 
 fn read_dir_names(dir: &Path, rd: std::fs::ReadDir) -> Vec<String> {
     let mut out: Vec<String> = rd
-        .map(|entry| {
-            entry
-                .unwrap_or_else(|e| panic!("read_dir entry in {}: {e}", dir.display()))
+        .map(|e| {
+            e.unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()))
                 .file_name()
                 .to_string_lossy()
                 .into_owned()
@@ -610,8 +611,7 @@ fn read_dir_names(dir: &Path, rd: std::fs::ReadDir) -> Vec<String> {
 }
 
 pub fn dir_names(dir: &Path) -> Vec<String> {
-    let rd = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
-    read_dir_names(dir, rd)
+    read_dir_names(dir, std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display())))
 }
 
 pub fn dir_names_opt(dir: &Path) -> Vec<String> {
@@ -624,14 +624,9 @@ pub fn dir_names_opt(dir: &Path) -> Vec<String> {
 
 pub fn walk_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let rd = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
-    for entry in rd {
-        let p = entry.unwrap_or_else(|e| panic!("read_dir entry in {}: {e}", dir.display())).path();
-        if p.is_dir() {
-            out.extend(walk_files(&p));
-        } else {
-            out.push(p);
-        }
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display())) {
+        let p = entry.unwrap_or_else(|e| panic!("read_dir entry {}: {e}", dir.display())).path();
+        if p.is_dir() { out.extend(walk_files(&p)) } else { out.push(p) }
     }
     out
 }

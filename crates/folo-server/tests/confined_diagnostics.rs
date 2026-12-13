@@ -48,11 +48,11 @@ async fn a_failed_registration_does_not_read_what_the_guard_refuses() {
     assert!(!names_inside(&said[1]), "a refused folder is not looked into: {}", said[1]);
     assert!(names_inside(&said[2]) && said[2].contains("c/open"), "an allowed one is: {}", said[2]);
 
-    // Dangling-link probing must also honour the read guard and never overwrite a guard-denied issue.
+    let fp = |p: &std::path::PathBuf| folo_server::Fingerprint::of(std::slice::from_ref(p), &[]);
     let forbidden_link = t.join("b/forbidden/dead");
     let link_guard = create_dangling_link(&forbidden_link, &t.join("dead-target"));
     assert_eq!(folo_server::dangling_link_message(&forbidden_link), None);
-    let fp_with_link = folo_server::Fingerprint::of(std::slice::from_ref(&forbidden_link), &[]);
+    let fp_with_link = fp(&forbidden_link);
     assert_eq!((fp_with_link.files, fp_with_link.bytes), (0, 0));
     let mut report = folo_data::check::CheckReport {
         root: t.join("c/open"),
@@ -70,7 +70,6 @@ async fn a_failed_registration_does_not_read_what_the_guard_refuses() {
     folo_server::enrich_dangling_symlinks(&t.join("c/open"), &mut report);
     assert!(report.issues[0].message.contains(folo_data::guard::DENIED));
 
-    // End-to-end confined registration referencing a refused dangling split: no dangling-link probe or issue.
     let allowed_ds = t.join("d/allowed");
     write_mini_ds(
         &allowed_ds,
@@ -89,32 +88,25 @@ async fn a_failed_registration_does_not_read_what_the_guard_refuses() {
         "refused forbidden link must not be probed during registration: {issues_body}"
     );
 
-    // A denied descendant under an allowed watch root is never enumerated or hashed by `Fingerprint::of`.
     let denied_sub = allowed_ds.join("forbidden");
     std::fs::create_dir_all(&denied_sub).unwrap();
-    let fp_before = folo_server::Fingerprint::of(std::slice::from_ref(&allowed_ds), &[]);
+    let fp_before = fp(&allowed_ds);
     std::fs::write(denied_sub.join("secret.txt"), "top-secret-contents").unwrap();
-    assert_eq!(fp_before, folo_server::Fingerprint::of(std::slice::from_ref(&allowed_ds), &[]));
+    assert_eq!(fp_before, fp(&allowed_ds));
 
-    // Multi-level absent path under a refused folder is also rejected without probing.
-    let fp_deep = folo_server::Fingerprint::of(&[t.join("b/forbidden/missing_a/missing_b")], &[]);
+    let fp_deep = fp(&t.join("b/forbidden/missing_a/missing_b"));
     assert_eq!((fp_deep.files, fp_deep.bytes, fp_deep.hash.as_str()), (0, 0, "cbf29ce484222325"));
 
-    // A dataset directly at a confinement root still fingerprints its files and refreshes when labels change.
     let confined_root = t.join("confined_parent/confined_root");
     let lbl = write_mini_ds(&confined_root, [40, 50, 60], "path: .\ntrain: images/train\nnames: [x]\n");
-    let fp_root = folo_server::Fingerprint::of(std::slice::from_ref(&confined_root), &[]);
-    assert!(fp_root.files >= 3, "confinement root must be fingerprinted: {fp_root:?}");
+    assert!(fp(&confined_root).files >= 3);
     let root_ds: Value = app.created("/api/datasets", json!({ "path": confined_root })).await;
     let root_issues = format!("/api/datasets/{}/issues?limit=100", root_ds["id"].as_str().unwrap());
     assert_eq!(app.get::<Value>(&root_issues).await["total"], 0);
     std::fs::write(&lbl, "99 0.5 0.5 0.4 0.4\n").unwrap();
     let after: Value = app.get(&root_issues).await;
-    assert!(
-        after["issues"].as_array().unwrap().iter().any(|i| i["kind"] == "class_overflow"),
-        "editing a dataset at the confinement root must invalidate its fingerprint: {after}"
-    );
+    assert!(after["issues"].as_array().unwrap().iter().any(|i| i["kind"] == "class_overflow"), "{after}");
 
     drop(link_guard);
-    assert_eq!(fp_with_link, folo_server::Fingerprint::of(&[forbidden_link], &[]));
+    assert_eq!(fp_with_link, fp(&forbidden_link));
 }

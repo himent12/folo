@@ -22,11 +22,10 @@ impl Labeler {
     pub fn start(&self, id: &str, req: StartLabeling) -> Result<LabelJob> {
         let note = check_text("note", &req.note, MAX_NOTE_CHARS)?;
         let model = check_model(req.model.as_deref())?;
-        if req.batch.is_some_and(|b| !(1..=MAX_BATCH).contains(&b)) {
-            return Err(invalid(format!("batch must be in 1..={MAX_BATCH}")));
-        }
-        if req.parallel.is_some_and(|p| !(1..=MAX_PARALLEL).contains(&p)) {
-            return Err(invalid(format!("parallel must be in 1..={MAX_PARALLEL}")));
+        for (val, max, name) in [(req.batch, MAX_BATCH, "batch"), (req.parallel, MAX_PARALLEL, "parallel")] {
+            if val.is_some_and(|v| !(1..=max).contains(&v)) {
+                return Err(invalid(format!("{name} must be in 1..={max}")));
+            }
         }
         let job = self.job(id)?;
         let agent = self.agent(req.agent)?;
@@ -142,10 +141,7 @@ impl Labeler {
         let info = agent.info();
         if !info.available {
             let e = unsupported(format!("{} is not installed on the server's machine", info.name));
-            return Err(match info.hint {
-                Some(hint) => e.hint(hint),
-                None => e,
-            });
+            return Err(if let Some(h) = info.hint { e.hint(h) } else { e });
         }
         Ok(agent.clone())
     }
