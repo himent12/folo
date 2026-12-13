@@ -502,6 +502,31 @@ After random init (§2.9):
   over the level's cells. For `nc = 80`: −11.5366 (P3), −10.1503 (P4), −8.7641 (P5). For `nc = 4`: −8.5409,
   −7.1546, −5.7683. The 640 is a constant, independent of the training image size.
 
+**Small objects at low resolution.** For a new run from scratch on FOLO or FOLO2, try
+`--set tiny_box_prior=true` if most objects occupy about one grid cell or less. A uniform
+16-bin distribution starts with a 120 px box on the stride-8 grid, even for a 64 px image.
+This can make the first matches with a 4 px target very weak.
+
+The trainer estimates the mean area `A` of the training boxes, measured in cells
+of the finest grid after letterboxing to `imgsz`. It uses the original labels before
+augmentation, assumes square images when dimensions are unavailable, and reads no validation
+labels. If `A > 1` or there are no usable boxes, it keeps the uniform box logits.
+Otherwise the initial distance in stride units is
+
+```text
+μ = sqrt(A / 4 + 1 / 12)
+p(k) = q^k / Σ_j q^j,    Σ_k k p(k) = μ
+bias[k] = 2 + k ln(q)
+```
+
+For square targets of mean area `A`, the half-side contributes `A / 4` to the mean squared edge
+distance. An independent center offset uniform over half a cell in either direction adds
+`1 / 12`. The geometric distribution maximizes entropy at that mean. The trainer solves
+for `q` over the actual bins and uses the same distance in grid units at each level, so
+coarser levels start with larger boxes. It initializes both sets of v1 box projections
+when using the one-to-one head, or the shared v2 projections, before copying the EMA.
+Existing weights, resumed runs, class biases and decoding are unchanged.
+
 ### 6.6 One-to-one (NMS-free) branch, `head = "o2o"`
 As in YOLOv10 / YOLO26's end-to-end mode. `head = "o2o"` models (`folo train --head o2o`, `TrainConfig.head`) have
 both branches and are trained with dual assignment; `head = "o2m"` files (every v1 file) are unchanged.
@@ -777,6 +802,7 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `v2_plus`, `v2_iou_head`, `v2_spd_stem`, `v2_fullpad` | none | `folo2-*` only: optional `bool` overrides on `FoloV2Config` (§11.1; rejected on `folo-*`) |
 | `iou_loss_gain` | 1.0 | loss gain for `folo2-*` opt-in `iou_head` quality branch (§11.4) |
 | `transfer_load_ema` | false | when starting from `--weights`, load `ema.*` weights (if present) instead of live weights (continuation-safe warm-start) |
+| `tiny_box_prior` | false | initialize box distances from the training labels when their mean area is at most one finest-grid cell on a run from scratch (§6.5) |
 | `transfer_bias_lr_cap` | none | optional upper clamp on `warmup_bias_lr` during `--weights` transfer runs |
 | `ema_bn_recalibrate_batches` | 0 | opt-in number of clean (non-mosaic) batches used to recalibrate EMA BatchNorm running stats at the close-mosaic transition and final epoch |
 

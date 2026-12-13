@@ -190,6 +190,8 @@ pub struct TrainConfig {
     pub musgd: MuSgdConfig,
     /// Whether the run started from pretrained weights (set by [`super::Trainer::new`]).
     pub transfer: bool,
+    /// Initialize box logits for sub-cell objects on new runs from scratch (docs/MODEL.md §6.5).
+    pub tiny_box_prior: bool,
     /// Dense distillation from a frozen teacher (docs/MODEL.md §8.9).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub distill: Option<crate::loss::DistillConfig>,
@@ -314,6 +316,7 @@ impl Default for TrainConfig {
             loss: LossConfig::default(),
             musgd: MuSgdConfig::default(),
             transfer: false,
+            tiny_box_prior: false,
             distill: None,
             decoupled_wd: false,
             cautious_wd: false,

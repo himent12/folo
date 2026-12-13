@@ -6,7 +6,7 @@ use std::path::Path;
 use folo_api::LogLevel;
 use folo_core::Device;
 use folo_core::rng::Rng;
-use folo_data::{DataLoader, LoaderConfig};
+use folo_data::{DataLoader, Letterbox, LetterboxOptions, LoaderConfig};
 use folo_nn::io::{BestState, ModelConfig, ModelFile, Source};
 use folo_nn::optim::{AdamW, GradAccumulator, MuSgd, OptimKind, Optimizer, ParamGroup, Sgd, StandardGroups};
 use folo_nn::{
@@ -75,6 +75,71 @@ fn validate_setup(cfg: &TrainConfig, data: &TrainData, opts: &TrainOptions) -> R
         swarm.validate(cfg, data.train.len())?;
     }
     cfg.validate()
+}
+
+// Normalize the mean box area by the finest grid cell. Only use
+// training annotations, without decoding images or changing the sampler.
+fn tiny_box_area(train: &dyn folo_data::Dataset, imgsz: u32, stride: u32) -> Option<f64> {
+    let opts = LetterboxOptions::default();
+    let (mut sum, mut count) = (0.0, 0usize);
+    for i in 0..train.len() {
+        // Datasets without image headers use square normalized coordinates.
+        let resized = match train.image_size(i) {
+            Some((w, h)) if w > 0 && h > 0 => Letterbox::compute(w, h, imgsz, imgsz, &opts).resized,
+            _ => [imgsz; 2],
+        };
+        let [width, height] = resized.map(|v| f64::from(v) / f64::from(stride));
+        for b in train.boxes(i) {
+            let area = (f64::from(b.w) * width) * (f64::from(b.h) * height);
+            if area.is_finite() && area > 0.0 {
+                sum += area;
+                count += 1;
+            }
+        }
+    }
+    (count > 0 && sum <= count as f64).then(|| sum / count as f64)
+}
+
+// A cell center offset uniform on [-1/2, 1/2] adds 1/12 to the mean
+// squared distance from center to edge. Match this RMS in stride units,
+// so each coarser level initially spans a correspondingly larger object.
+fn init_tiny_boxes(model: &Detector, area: f64) -> Result<()> {
+    let bins = model.reg_max();
+    let mean = (area * 0.25 + 1.0 / 12.0).sqrt().min((bins - 1) as f64 * 0.5);
+    // The maximum-entropy distribution with a fixed mean on these bins
+    // has p(k) proportional to q^k. Solve for q on the finite bin support.
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    for _ in 0..48 {
+        let q = (lo + hi) * 0.5;
+        let residual = (0..bins).rev().fold(0.0, |acc, k| acc * q + (k as f64 - mean));
+        if residual > 0.0 {
+            hi = q;
+        } else {
+            lo = q;
+        }
+    }
+    let slope = ((lo + hi) * 0.5).ln();
+    let logits = (0..4 * bins)
+        .map(|k| (f64::from(folo_nn::init::BOX_BIAS_PRIOR) + slope * (k % bins) as f64) as f32)
+        .collect();
+    let src = folo_core::Tensor::from_vec(logits, [4 * bins])?;
+    let _guard = folo_core::no_grad();
+    // V1 has separate one-to-one box projections. V2 shares its boxes.
+    for i in 0..model.strides().len() {
+        let (main, extra) = match model {
+            Detector::V1(m) => (
+                &m.head.levels[i].box_branch.out,
+                m.head.o2o.as_ref().map(|levels| &levels[i].box_branch.out),
+            ),
+            Detector::V2(m) => (&m.head.levels[i].box_branch.out, None),
+        };
+        for proj in std::iter::once(main).chain(extra) {
+            if let Some(bias) = &proj.bias {
+                bias.copy_from(&src)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Trainer {
@@ -321,6 +386,21 @@ impl Trainer {
         );
         crate::precompile::precompile(device, &pre_tag, &format!("imgsz {} batch {}", cfg.imgsz, cfg.batch));
         let mut model = Detector::from_model_config(&mconf, &mut Rng::seed(cfg.seed))?;
+        if cfg.tiny_box_prior && !is_resume && !cfg.transfer {
+            let stride = model.strides()[0];
+            let message = if let Some(area) = tiny_box_area(data.train.as_ref(), cfg.imgsz, stride) {
+                init_tiny_boxes(&model, area)?;
+                format!(
+                    "tiny box prior applied for a mean training box area of {:.2} px² at stride {stride}",
+                    area * f64::from(stride).powi(2)
+                )
+            } else {
+                format!(
+                    "kept uniform box priors because the mean box area exceeds one stride-{stride} cell or no usable boxes were found"
+                )
+            };
+            pending_logs.push((LogLevel::Info, message));
+        }
         if cfg.loss.uses_focal_bias_prior() {
             for (name, p) in model.named_parameters() {
                 if is_cls_head_param(&name) && name.ends_with(".out.bias") {
