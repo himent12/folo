@@ -110,6 +110,22 @@ describe('Shell chrome: OfflineNotice, Sidebar, SidebarLive, TabBar, Topbar, Con
     watched.runs = [mk('next-on-b')]; flush(); expect(sl.target.querySelector('[aria-live]')!.textContent).toBe('next-on-b started training');
   });
 
+  it('keeps Labeling in the Tools group on job details and in Datasets on a phone', () => {
+    router.route = parse('#/datasets/label/job-1'); sidebar.narrow = false; prefs.sidebarCollapsed = false;
+    const { target, unmount } = mountShell(() => <><Sidebar /><TabBar /></>);
+    const active = target.querySelector('.sidebar [aria-current="location"]')!;
+    expect(active.getAttribute('href')).toBe('#/datasets/label');
+    expect(active.closest('ul')?.getAttribute('aria-label')).toBe('Tools');
+    expect(target.querySelectorAll('.sidebar .item.active')).toHaveLength(1);
+    expect(target.querySelectorAll('.tabbar a')).toHaveLength(5);
+    const phone = target.querySelector('.tabbar a.active')!;
+    expect(phone.getAttribute('href')).toBe('#/datasets');
+    expect(phone.getAttribute('aria-label')).toContain('current section Labeling');
+    router.route = parse('#/datasets/label'); flush();
+    expect(active.getAttribute('aria-current')).toBe('page');
+    unmount();
+  });
+
   it('renders Runs badges, phone nav, scroll padding, Topbar crumbs/theme tooltip, ConnectionStatus, Page, and Ident', async () => {
     router.route = parse('#/'); sidebar.narrow = false; prefs.sidebarCollapsed = false;
     const s1 = mountShell(() => <Sidebar />); watched.runs = await makeMockRuns(1, 2); flush();
@@ -354,15 +370,18 @@ describe('CommandPalette entities, capabilities, async isolation & lifecycle', (
     key('Escape'); expect(go).toHaveBeenCalledWith('/runs'); go.mockClear();
     const pop = hostEl('div'); pop.className = 'info-pop open'; key('Escape'); expect(go).not.toHaveBeenCalled(); pop.remove();
     key('g'); key('R', { shiftKey: true }); expect([gChord.get(), go.mock.calls[0]]).toEqual([false, ['/runs']]);
+    key('g'); key('l'); expect(go).toHaveBeenLastCalledWith('/datasets/label');
     key('g'); vi.advanceTimersByTime(G_CHORD_MS); expect(gChord.get()).toBe(false);
     key('g'); key('Escape'); expect(gChord.get()).toBe(false);
     const dlg = hostEl('dialog'); dlg.setAttribute('open', ''); palette.mockClear();
     key('k', { ctrlKey: true }); expect(palette).not.toHaveBeenCalled();
     dlg.className = 'shortcuts'; key('k', { ctrlKey: true }); expect(palette).toHaveBeenCalledTimes(1); dlg.remove();
-    expect(['run', 'model', 'label-job', 'settings'].map((name) => backPath({ name }))).toEqual(['/runs', '/models', '/datasets/label', null]);
+    expect(['run', 'model', 'label-job', 'label-jobs', 'settings'].map((name) => backPath({ name }))).toEqual(['/runs', '/models', '/datasets/label', null, null]);
     expect(shortcutList).toEqual(expect.arrayContaining([expect.objectContaining({ keys: 'B', group: 'Charts', single: true })]));
     stubMatchMedia((q) => q.includes('hover: none')); shortcuts.mockClear();
     key('?'); showShortcuts(); expect(shortcuts).not.toHaveBeenCalled();
+    const { target } = mountShell(() => <Topbar onsearch={palette} />);
+    expect(target.querySelector('button.shortcuts')).toBeNull();
     offSc(); expect(gChord.get()).toBe(false);
   });
 });

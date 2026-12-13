@@ -537,6 +537,7 @@ impl FoloApp {
         if let Some(nav) = self.label.pending_nav.take() {
             match nav {
                 crate::label::PendingRouteNav::Navigate(r) => self.navigate(r, window, cx),
+                crate::label::PendingRouteNav::Shortcuts => self.open_keyboard_shortcuts(window, cx),
                 crate::label::PendingRouteNav::Back => self.back(window, cx),
                 crate::label::PendingRouteNav::Forward => self.forward(window, cx),
                 crate::label::PendingRouteNav::CloseWindow => {

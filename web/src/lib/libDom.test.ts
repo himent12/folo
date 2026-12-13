@@ -135,7 +135,7 @@ describe('router & navigation guards', () => {
       ['#/datasets/label/lb_3f9a?image=17', { name: 'label-job', params: { id: 'lb_3f9a' } }], ['#/datasets/%ZZ', { name: 'not-found' }], ['#a', { name: 'not-found', path: 'a' }],
     ] as [string, Partial<{ name: RouteName; path: string; params: Record<string, string> }>][]) expect(parse(h), h).toMatchObject(want);
     expect([section('run-new'), section('label-job'), hashUrl({ pathname: '/playground', search: '?mock=1', hash: '' }), hashUrl({ pathname: '/studio/runs', search: '', hash: '' }, '/studio/'), hashUrl({ pathname: '/', search: '', hash: '' })]).toEqual([
-      'runs', 'datasets', '/?mock=1#/playground', '/studio/#/runs', null,
+      'runs', 'label-jobs', '/?mock=1#/playground', '/studio/#/runs', null,
     ]);
     const both = hashUrl({ pathname: '/runs/new', search: '?mock=1&from=run%20a%26b&scenario=oom', hash: '' })!;
     expect(Object.fromEntries(parse(both.slice(both.indexOf('#'))).query)).toEqual({ from: 'run a&b' });

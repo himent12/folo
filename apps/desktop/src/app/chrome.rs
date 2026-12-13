@@ -8,7 +8,8 @@ use folo_ui::{
 
 use crate::api::*;
 use crate::store::*;
-use crate::theme::{Theme, radius, size as tsize, theme, ty};
+use crate::theme::{ModePref, Theme, radius, size as tsize, theme, ty};
+use crate::ui::ui_ext::LayoutExt;
 use crate::ui::*;
 
 use super::{FoloApp, Route, Section, act};
@@ -25,7 +26,7 @@ fn sidebar_row(id: &'static str, compact: bool) -> folo_ui::Stateful<folo_ui::Di
         .px(px(if compact { 0. } else { 12. }))
         .flex()
         .items_center()
-        .gap(px(10.))
+        .gap(px(12.))
         .rounded(px(radius::MD))
         .cursor_pointer()
 }
@@ -34,19 +35,72 @@ fn titlebar_row() -> folo_ui::Div {
     div().h(px(TITLEBAR)).flex_none().flex().items_center().border_b_1()
 }
 
-struct NavEntry {
-    sec: Section,
-    label: &'static str,
-    icon: &'static str,
-    route: Route,
+/// Sidebar and palette destinations, in keyboard shortcut order.
+pub(crate) struct NavEntry {
+    pub(crate) label: &'static str,
+    pub(crate) icon: &'static str,
+    pub(crate) route: Route,
+    pub(crate) keys: &'static [&'static str],
     shortcut: &'static str,
 }
+
+macro_rules! destination {
+    ($label:literal, $icon:literal, $route:ident, $key:literal) => {
+        NavEntry {
+            label: $label,
+            icon: concat!("icons/", $icon, ".svg"),
+            route: Route::$route,
+            keys: &["Ctrl", $key],
+            shortcut: concat!("Ctrl ", $key),
+        }
+    };
+}
+
+pub(crate) const MAIN_NAV: [NavEntry; 8] = [
+    destination!("Overview", "nav-overview", Overview, "1"),
+    destination!("Datasets", "nav-datasets", Datasets, "2"),
+    destination!("Runs", "nav-runs", Runs, "3"),
+    destination!("Models", "nav-models", Models, "4"),
+    destination!("Benchmarks", "nav-benchmarks", Benches, "5"),
+    destination!("Playground", "nav-playground", Playground, "6"),
+    destination!("Labeling", "nav-labeling", LabelJobs, "7"),
+    destination!("World Models", "nav-world", World, "8"),
+];
+pub(crate) const SETTINGS_NAV: NavEntry = destination!("Settings", "settings", Settings, ",");
 
 fn live_tip(r: &Run, stale: bool) -> String {
     format!("{}{} · epoch {} / {}", if stale { "Last known · " } else { "" }, r.name, r.epoch, r.epochs)
 }
 fn live_pct(r: &Run) -> String {
-    format!("{:.0}%", r.progress() * 100.0)
+    format!("{}%", r.progress_percent())
+}
+
+/// Displayed seconds. Beyond two minutes, refresh only when the displayed minute changes.
+pub(super) fn sidebar_eta(r: &Run, stale: bool) -> Option<u64> {
+    let settled = r.epoch > 1
+        || (r.steps_per_epoch > 0 && r.step >= r.steps_per_epoch)
+        || (r.epochs == 1 && r.progress() >= 0.5);
+    let s = r.eta_s.filter(|s| !stale && settled && s.is_finite() && *s >= 0.)?.round() as u64;
+    Some(if s < 120 { s } else { s.div_ceil(60).saturating_mul(60) })
+}
+
+fn eta_label(seconds: u64) -> String {
+    if (120..3600).contains(&seconds) {
+        format!("{}m left", seconds / 60)
+    } else {
+        format!("{} left", time::duration(seconds as f64))
+    }
+}
+
+/// Public numbers only. Run names and IDs can contain private information.
+fn live_status(r: &Run, stale: bool) -> SharedString {
+    let prefix = if stale { "Last known, " } else { "" };
+    let mut value = format!("{prefix}epoch {} of {}, {} complete", r.epoch, r.epochs, live_pct(r));
+    if let Some(eta) = sidebar_eta(r, stale) {
+        value.push_str(", ");
+        value.push_str(&eta_label(eta));
+    }
+    value.into()
 }
 
 impl FoloApp {
@@ -58,6 +112,8 @@ impl FoloApp {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut scope = DefaultHasher::new();
         self.backend_gen.hash(&mut scope);
+        // Invalidate an old training link when another run takes its place.
+        self.store.live_run().map(|r| &r.id).hash(&mut scope);
         std::mem::discriminant(&self.route).hash(&mut scope);
         match &self.route {
             Route::Dataset(id)
@@ -108,22 +164,12 @@ impl FoloApp {
         } else {
             self.store.runs.ready().map_or(RunsBadge::default(), |r| RunsBadge::of(r))
         };
-        let entry = |sec, label, icon, route, shortcut| NavEntry { sec, label, icon, route, shortcut };
-        let nav = [
-            entry(Section::Overview, "Overview", "icons/layout-dashboard.svg", Route::Overview, "Ctrl 1"),
-            entry(Section::Datasets, "Datasets", "icons/images.svg", Route::Datasets, "Ctrl 2"),
-            entry(Section::Runs, "Runs", "icons/activity.svg", Route::Runs, "Ctrl 3"),
-            entry(Section::Models, "Models", "icons/box.svg", Route::Models, "Ctrl 4"),
-            entry(Section::Benchmarks, "Benchmarks", "icons/target.svg", Route::Benches, "Ctrl 5"),
-            entry(Section::Playground, "Playground", "icons/scan-eye.svg", Route::Playground, "Ctrl 6"),
-            entry(Section::Labeling, "Labeling", "icons/sparkles.svg", Route::LabelJobs, "Ctrl 7"),
-            entry(Section::World, "World Models", "icons/layers.svg", Route::World, "Ctrl 8"),
-        ];
-        let mut items: Vec<AnyElement> = nav
+        let mut items: Vec<AnyElement> = MAIN_NAV
             .into_iter()
             .map(|e| {
-                let badge = (e.sec == Section::Runs && counts.total() > 0).then_some(counts);
-                let active = section == e.sec;
+                let sec = e.route.section();
+                let badge = (sec == Section::Runs && counts.total() > 0).then_some(counts);
+                let active = section == sec;
                 self.nav_item(e, active, badge, compact, window, cx)
             })
             .collect();
@@ -141,7 +187,7 @@ impl FoloApp {
                         text(ty::SM, t.text_tertiary)
                             .font_weight(FontWeight::MEDIUM)
                             .px(px(12.))
-                            .pt(px(if second { 18. } else { 8. }))
+                            .pt(px(if second { 20. } else { 8. }))
                             .pb(px(6.))
                             .child(name),
                     )
@@ -151,16 +197,8 @@ impl FoloApp {
                 })
                 .children(rows)
         };
-        let settings = self.nav_item(
-            entry(Section::Settings, "Settings", "icons/settings.svg", Route::Settings, "Ctrl ,"),
-            section == Section::Settings,
-            None,
-            compact,
-            window,
-            cx,
-        );
+        let settings = self.nav_item(SETTINGS_NAV, section == Section::Settings, None, compact, window, cx);
         let live_card = live.map(|r| self.live_card(&r, compact, window, cx));
-        let collapse_btn = (!forced_compact).then(|| self.sidebar_toggle(compact, window, cx));
         let brand = self
             .drag_strip("brand", cx)
             .h(px(TITLEBAR))
@@ -175,14 +213,15 @@ impl FoloApp {
                     div()
                         .flex()
                         .items_end()
-                        .gap(px(6.))
-                        .child(div().pb(px(MD_UNDER_BASELINE)).child(wordmark(&t, 22.)))
+                        .gap(px(8.))
+                        .child(div().pb(px(MD_UNDER_BASELINE)).child(wordmark(&t, 24.)))
                         .child(
                             text(ty::MD, t.text_secondary).font_weight(FontWeight::MEDIUM).child("Desktop"),
                         ),
                 )
             });
-        let health = self.connection_line(compact, window, cx);
+        let health = self.connection_line(compact, window, cx).into_any_element();
+        let toggle = (!forced_compact).then(|| self.sidebar_toggle(compact, window, cx));
         div()
             .w(px(if compact { tsize::SIDEBAR_COLLAPSED } else { tsize::SIDEBAR }))
             .flex_none()
@@ -205,38 +244,46 @@ impl FoloApp {
             )
             .child(div().flex_1())
             .children(live_card)
+            .child(div().flex().flex_col().gap(px(2.)).px(px(8.)).pb(px(4.)).child(settings))
             .child(
                 div()
+                    .mx(px(8.))
+                    .flex_none()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .px(px(8.))
-                    .pb(px(4.))
-                    .child(settings)
-                    .children(collapse_btn),
+                    .items_center()
+                    .min_h(px(tsize::TOPBAR))
+                    .py(px(8.))
+                    .gap(px(4.))
+                    .when(compact, |d| d.flex_col().justify_center())
+                    .border_t_1()
+                    .border_color(t.line_subtle)
+                    .child(health)
+                    .children(toggle),
             )
-            .child(health)
     }
 
     fn sidebar_toggle(&self, compact: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
         let (label, icon_path) = if compact {
-            ("Expand sidebar", "icons/chevron-right.svg")
+            ("Expand sidebar", "icons/sidebar-open.svg")
         } else {
-            ("Collapse sidebar", "icons/chevron-left.svg")
+            ("Collapse sidebar", "icons/sidebar-close.svg")
         };
         let ring = self.ring(&self.fh("nav-sidebar-toggle", cx), window);
-        let el = sidebar_row("nav-sidebar-toggle", compact)
+        let el = div()
+            .id("nav-sidebar-toggle")
+            .relative()
+            .size(px(tsize::CONTROL_MD))
+            .flex_none()
+            .center()
+            .cursor_pointer()
+            .rounded(px(radius::MD))
             .accessible(label, AccessibleRole::Button)
             .hover(|s| s.bg(t.bg_hover))
             .active(|s| s.bg(t.bg_active))
             .tooltip(crate::controls::tip(label, Some("Ctrl B")))
-            .when(compact, |d| {
-                d.justify_center()
-                    .when(ring, |d| d.child(crate::controls::focus_tip(&t, format!("{label} · Ctrl B"), 34.)))
-            })
-            .child(icon(icon_path, 16., t.text_tertiary))
-            .when(!compact, |d| d.child(text(ty::SM, t.text_tertiary).flex_1().child("Collapse")));
+            .when(ring, |d| d.child(crate::controls::focus_tip(&t, format!("{label} · Ctrl B"), 28.)))
+            .child(icon(icon_path, 16., t.text_tertiary));
         self.bind(
             el,
             "nav-sidebar-toggle",
@@ -258,7 +305,7 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = theme(cx);
-        let id = entry.sec.nav_id();
+        let id = entry.route.section().nav_id();
         let ring = self.ring(&self.fh(id, cx), window);
         let tip_text: SharedString = badge.map_or_else(|| entry.label.into(), |b| b.text(entry.label).into());
         let route = entry.route;
@@ -330,6 +377,9 @@ impl FoloApp {
         let nav = act(move |this, w, cx| this.navigate(Route::Run(id.clone()), w, cx));
         let card = div()
             .id(if compact { "live-rail" } else { "live-mini" })
+            .when(window.accessibility_requested(), |d| {
+                d.accessible("Training run", AccessibleRole::StatusLink { value: live_status(r, stale) })
+            })
             .flex()
             .flex_col()
             .justify_center()
@@ -375,14 +425,23 @@ impl FoloApp {
                             .flex_1()
                             .child(if stale { "Last known" } else { "Training" }),
                     )
-                    .child(text(ty::SM, t.text_secondary).tnum().child(live_pct(r))),
+                    .when_some(sidebar_eta(r, stale), |d, eta| {
+                        d.child(text(ty::SM, t.text_secondary).tnum().child(eta_label(eta)))
+                    }),
             )
             .child(
-                text(ty::BASE, t.text_primary)
-                    .font_weight(FontWeight::MEDIUM)
-                    .min_w_0()
-                    .ellipsis()
-                    .child(r.name.clone()),
+                div()
+                    .row()
+                    .gap(px(8.))
+                    .child(
+                        text(ty::BASE, t.text_primary)
+                            .font_weight(FontWeight::MEDIUM)
+                            .flex_1()
+                            .min_w_0()
+                            .ellipsis()
+                            .child(r.name.clone()),
+                    )
+                    .child(text(ty::SM, t.text_secondary).tnum().child(live_pct(r))),
             )
             .child(progress(&t, r.progress(), ink, 4.))
             .into_any_element()
@@ -393,6 +452,9 @@ impl FoloApp {
         let (color, glyph, label): (_, &'static str, SharedString) = match &self.store.health {
             _ if self.connecting.is_some() => {
                 (t.warning_solid, "icons/refresh-cw.svg", self.connecting.clone().unwrap_or_default())
+            }
+            Load::Ready(h) if self.server_mode == super::ServerMode::Mock => {
+                (t.text_tertiary, "icons/demo.svg", format!("Demo data · v{}", h.version).into())
             }
             Load::Ready(h) => (
                 t.success_solid,
@@ -415,14 +477,14 @@ impl FoloApp {
         let el = div()
             .id("connection")
             .relative()
-            .h(px(tsize::TOPBAR))
-            .flex_none()
+            .h(px(tsize::CONTROL_MD))
+            .rounded(px(radius::MD))
+            .when(compact, |d| d.w(px(tsize::CONTROL_MD)).flex_none())
+            .when(!compact, |d| d.flex_1().min_w_0())
             .flex()
             .items_center()
             .gap(px(8.))
-            .px(px(if compact { 0. } else { 16. }))
-            .border_t_1()
-            .border_color(t.line_subtle)
+            .px(px(if compact { 0. } else { 8. }))
             .cursor_pointer()
             .hover(|s| s.bg(t.bg_hover))
             .active(|s| s.bg(t.bg_active))
@@ -433,18 +495,30 @@ impl FoloApp {
                     .when(ring, |d| d.child(crate::controls::focus_tip(&t, tip, 30.)))
             })
             .when(!compact, |d| {
-                d.child(icon(glyph, 16., color))
+                d.child(icon(glyph, 14., color))
                     .child(text(ty::SM, t.text_secondary).flex_1().min_w_0().ellipsis().child(label))
-                    .child(icon("icons/chevron-right.svg", 14., t.text_tertiary))
             });
         self.bind(
             el.accessible("Connection settings", AccessibleRole::Link { current: false }),
             "connection",
-            0.,
+            radius::MD,
             window,
             cx,
             act(|this, w, cx| this.navigate(Route::Settings, w, cx)),
         )
+    }
+
+    /// Keep the destination when a labeling draft defers navigation until the next frame.
+    pub(super) fn open_keyboard_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.label_route_has_renderable_dirty_draft() {
+            self.label.editor.pending_switch = Some(crate::label::PendingImageSwitch::Shortcuts);
+            return cx.notify();
+        }
+        self.navigate(Route::Settings, window, cx);
+        self.close_menus();
+        self.reveal_shortcuts = true;
+        self.focus_key("set-jump-Shortcuts", window, cx);
+        cx.notify();
     }
 
     pub(super) fn titlebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -453,9 +527,9 @@ impl FoloApp {
         let (maximized, fullscreen) = (window.is_maximized(), window.is_fullscreen());
         let search = div()
             .id("titlebar-search")
-            .accessible("Search or run a command", AccessibleRole::Button)
+            .accessible("Search and commands", AccessibleRole::Button)
             .relative()
-            .w(px(320.))
+            .w(px(if window.viewport_size().width < px(1120.) { 256. } else { 320. }))
             .h(px(tsize::CONTROL_LG))
             .mr(px(12.))
             .px(px(8.))
@@ -479,8 +553,29 @@ impl FoloApp {
                 act(|this, w, cx| this.open_palette(w, cx)),
             )
             .child(icon("icons/search.svg", 16., t.text_secondary))
-            .child(text(ty::BASE, t.text_secondary).flex_1().child("Search or run a command…"))
+            .child(text(ty::BASE, t.text_secondary).flex_1().child("Search and commands"))
             .child(shortcut(&t, &["Ctrl", "K"]));
+        let shortcuts = self.icon_button(
+            "titlebar-shortcuts",
+            "icons/keyboard.svg",
+            "Keyboard shortcuts",
+            window,
+            cx,
+            act(Self::open_keyboard_shortcuts),
+        );
+        let (glyph, tip, next) = match self.theme_prefs.mode {
+            ModePref::Dark => ("icons/moon.svg", "Dark mode · switch to light", ModePref::Light),
+            ModePref::Light => ("icons/sun.svg", "Light mode · follow system", ModePref::System),
+            ModePref::System => ("icons/monitor.svg", "System mode · switch to dark", ModePref::Dark),
+        };
+        let theme_button = self.icon_button(
+            "titlebar-theme",
+            glyph,
+            tip,
+            window,
+            cx,
+            act(move |this, _, cx| this.set_mode(next, cx)),
+        );
         let max_icon = if maximized || fullscreen { "icons/win-restore.svg" } else { "icons/win-max.svg" };
         let captions = [
             ("win-min", WindowControlArea::Min, "icons/win-min.svg", false),
@@ -565,6 +660,9 @@ impl FoloApp {
                     })),
             )
             .child(search)
+            .child(shortcuts)
+            .child(div().w(px(1.)).h(px(20.)).mx(px(8.)).bg(t.line_default))
+            .child(theme_button.mr(px(8.)))
             .children(captions)
     }
 
@@ -651,55 +749,24 @@ impl FoloApp {
     }
 }
 
-fn brand_mark(
-    t: &Theme,
-    path: &'static str,
-    w: f32,
-    h: f32,
-    dot_top: f32,
-    dot_left: f32,
-    dot_size: f32,
-) -> impl IntoElement {
+fn brand_mark(t: &Theme, path: &'static str, accent: &'static str, w: f32, h: f32) -> impl IntoElement {
+    let layer = |p, color| folo_ui::svg().path(p).w(px(w)).h(px(h)).text_color(color);
     div()
         .relative()
         .w(px(w))
         .h(px(h))
         .flex_none()
-        .child(folo_ui::svg().path(path).w(px(w)).h(px(h)).text_color(t.text_primary))
-        .child(
-            div()
-                .absolute()
-                .top(px(dot_top))
-                .left(px(dot_left))
-                .size(px(dot_size))
-                .rounded_full()
-                .bg(t.accent_solid),
-        )
+        .child(layer(path, t.text_primary))
+        .child(layer(accent, t.accent_line).absolute().top_0().left_0())
 }
 
-/// The FOLO mark (`design/logo.svg`): the f and the signal dot.
+/// The compact mark and its open ring, tinted with the current theme.
 pub fn logo(t: &Theme, size: f32) -> impl IntoElement {
-    brand_mark(
-        t,
-        "icons/logo-mark.svg",
-        size,
-        size,
-        size * (14.75 - 6.375) / 24.0,
-        size * (17.25 - 6.375) / 24.0,
-        size * 12.75 / 24.0,
-    )
+    brand_mark(t, "icons/logo-mark.svg", "icons/logo-mark-accent.svg", size, size)
 }
 
 fn wordmark(t: &Theme, h: f32) -> impl IntoElement {
-    brand_mark(
-        t,
-        "icons/logo-wordmark.svg",
-        h * 207.0 / 93.0,
-        h,
-        h * (61.0 - 31.0) / 93.0,
-        h * (176.0 - 31.0) / 93.0,
-        h * 62.0 / 93.0,
-    )
+    brand_mark(t, "icons/logo-wordmark.svg", "icons/logo-wordmark-accent.svg", h * 207. / 93., h)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -745,12 +812,47 @@ mod tests {
             h.click_n(x, 357., 1);
             h.check_eq(|app| app.route.clone(), Route::World);
             h.settle();
-            h.click_n(x, if width < 1120. { 504. } else { 442. }, 1);
+            h.click_n(x, 500., 1);
             h.check_eq(|app| app.route.clone(), Route::Run(live));
             h.settle();
             h.click_n(x, 596., 1);
             h.check_eq(|app| app.route.clone(), Route::Settings);
         }
+    }
+
+    #[test]
+    fn training_status_exposes_public_progress_and_only_a_fresh_eta() {
+        let mut h = AppHarness::open_at(1280., 800.);
+        h.settle();
+        let mut run = h.read(|app| app.store.live_run().unwrap().clone());
+        run.name = "private-name".into();
+        run.id = "private-id".into();
+        run.eta_s = Some(721.);
+        let status = super::live_status(&run, false);
+        assert!(status.ends_with("% complete, 13m left"));
+        assert!(!status.contains("private"));
+        let stale = super::live_status(&run, true);
+        assert!(stale.starts_with("Last known, epoch ") && stale.ends_with("% complete"));
+    }
+
+    #[test]
+    fn titlebar_cycles_modes_and_opens_the_keyboard_reference() {
+        use crate::theme::ModePref;
+        let mut h = AppHarness::open_at(960., 620.);
+        h.act_settle(|t, cx| t.set_mode(ModePref::Dark, cx));
+        for next in [ModePref::Light, ModePref::System, ModePref::Dark] {
+            h.activate_settle("titlebar-theme");
+            h.check_eq(|t| t.theme_prefs.mode, next);
+        }
+        h.activate_settle("titlebar-shortcuts");
+        h.check_eq(|t| t.route.clone(), Route::Settings);
+        assert!(h.is_focused("set-jump-Shortcuts"));
+        let from_titlebar = h.read(|t| t.page_scroll.offset().y);
+        assert!(from_titlebar < folo_ui::px(-400.));
+        assert!(!h.read(|t| t.reveal_shortcuts));
+        h.activate_settle("set-jump-Connection");
+        h.activate_settle("set-jump-Shortcuts");
+        assert_eq!(h.read(|t| t.page_scroll.offset().y), from_titlebar);
     }
 
     #[test]

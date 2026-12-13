@@ -10,6 +10,7 @@ import { media } from '$lib/design/tokens';
 import { ago, count as counted, num } from '$lib/format';
 import { href, router } from '$lib/router';
 import { ownCreateAction, setCrumbs } from '$lib/shell/crumbs';
+import PhoneSections from '$lib/shell/PhoneSections';
 import Page from '$lib/shell/Page';
 import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
@@ -47,7 +48,7 @@ function JobProgress(props: { job: LabelJob }) {
 }
 
 export default function LabelJobs() {
-  setCrumbs({ label: 'Datasets', path: '/datasets' }, { label: 'Label images' });
+  setCrumbs({ label: 'Labeling' });
   ownCreateAction();
 
   const system = new Resource((s) => hub.api.system(s));
@@ -113,7 +114,7 @@ export default function LabelJobs() {
   return (
     <>
       <Page
-        title="Label images"
+        title="Labeling"
         sub={() => <span>Review boxes drawn by Claude Code, Codex or Antigravity and turn your images into a dataset.</span>}
         subPhone={() => <span>Review agent labels</span>}
         actions={() => (
@@ -126,6 +127,7 @@ export default function LabelJobs() {
           </>
         )}
       >
+        <PhoneSections label="Datasets and labeling" items={[{ label: 'Datasets', path: '/datasets', current: false }, { label: 'Labeling', path: '/datasets/label', current: true }]} />
         {unsupported.get() ? <Unsupported /> : (
           <>
             <div class="list-toolbar" hidden={jobs.data?.length === 0}>

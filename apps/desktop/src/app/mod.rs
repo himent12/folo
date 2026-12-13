@@ -84,6 +84,7 @@ use crate::ui::*;
 
 pub(crate) use actions::picked as picked_path;
 pub use chrome::logo;
+pub(crate) use chrome::{MAIN_NAV, SETTINGS_NAV};
 pub(crate) use connection::persistable_server_url;
 pub use connection::{Connector, Reason};
 pub use forms::{
@@ -195,6 +196,7 @@ pub struct FoloApp {
     pub kb: bool,
     pub pointer_moved: bool,
     pub page_scroll: ScrollHandle,
+    pub reveal_shortcuts: bool,
     pub scroll_drag: Option<(ScrollHandle, Pixels, Pixels)>,
     pub play_side_scroll: ScrollHandle,
     pub dialog_scroll: ScrollHandle,
@@ -489,6 +491,7 @@ impl FoloApp {
             kb: false,
             pointer_moved: false,
             page_scroll: ScrollHandle::new(),
+            reveal_shortcuts: false,
             scroll_drag: None,
             play_side_scroll: ScrollHandle::new(),
             dialog_scroll: ScrollHandle::new(),

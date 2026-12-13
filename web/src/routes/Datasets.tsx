@@ -16,6 +16,7 @@ import { LABEL_FEATURE } from '$lib/label';
 import { href, router } from '$lib/router';
 import Page from '$lib/shell/Page';
 import { ownCreateAction, setCrumbs } from '$lib/shell/crumbs';
+import PhoneSections from '$lib/shell/PhoneSections';
 import Badge from '$lib/ui/Badge';
 import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
@@ -280,6 +281,7 @@ export default function Datasets() {
           </Gate>
         )}
       >
+        {canLabel.get() ? <PhoneSections label="Datasets and labeling" items={[{ label: 'Datasets', path: '/datasets', current: true }, { label: 'Labeling', path: '/datasets/label', current: false }]} /> : null}
         <div class="list-toolbar">
           <div class="lt-filter">
             <Segmented

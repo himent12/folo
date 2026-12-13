@@ -443,6 +443,11 @@ under `FOLO_TEST_TMP` and remove them, also when a test fails ([CI.md](CI.md#tes
 
 ## Front ends
 
+Studio and Desktop share the [wordmark and section icons](../design/README.md#logo-and-navigation).
+Their Workspace group has Overview, Datasets, Runs and Models. Tools has Benchmarks, Playground, Labeling
+and World Models. Labeling opens with `G L` in Studio or `Ctrl+7` in Desktop. On phones it stays under
+Datasets. Search, keyboard shortcuts and a Dark → Light → System switch sit in the apps' title bars.
+
 ### FOLO Studio
 `web/`: TypeScript + Vite on fw, FOLO's own UI framework (`web/framework/`: JSX compiled at build time into
 deduplicated cloned DOM templates with fine-grained signals, keyed list reconciliation, tree-order effect flushing

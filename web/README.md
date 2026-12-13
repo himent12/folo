@@ -21,6 +21,7 @@ npm run check     # generated tokens are fresh, contrast (and its tests), icons 
 npm test          # vitest (logic, components, the framework, the scripts' own tests)
 npm run build     # -> dist/, served by `folo serve`; fails if a built stylesheet lost an unprefixed declaration
 npm run preview   # serves dist/ (vite preview)
+npm run artwork   # regenerates both apps’ logos, navigation SVGs, favicon and Windows icon from design/artwork.json
 npm run tokens    # regenerates src/lib/design/tokens.css and tokens.ts from ../design/tokens.json
 npm run shoot r1  # screenshots of every screen/state -> shots/r1/ (uses the installed Chrome); -- --theme paper: one theme
 npm run qa        # the shoot's layout checks on the production build at tablet/phone sizes, no shots, then
@@ -82,7 +83,7 @@ server shows that offline state: start `folo serve`, or open `http://localhost:5
 | `src/routes/` | The screens (table below); each screen's parts in the folder beside it |
 | `src/lib/api/` | `index.ts` (`hub`: live server or mock), `client.ts` (the `Api` interface, `HttpApi`, and fetch-backed SSE `openEventStream`), `archHydrate.ts` (bounded canonical `folo2-*` arch hydration), `types.ts` (docs/API.md's types), `resource.ts`, `live*.ts`, `reach.ts` (`Reach` and `Access`), `handshake.ts`, `upload.ts`, `mock/`, and `testHelpers.testing.tsx` for tests |
 | `src/lib/router.ts` | The hash router (`router`, `href`, `RouteName`) |
-| `src/lib/shell/` | App chrome: `Sidebar`, `Topbar`, `TabBar`, `CommandPalette` (parts in `commandPalette/`: `providers.ts`, `scoring.ts`), `GChordIndicator`, `Page` (the page frame), `nav.ts`, `crumbs.ts`, `shortcuts.ts`, `RunWatch`, and `testHelpers.testing.tsx` for tests |
+| `src/lib/shell/` | App chrome: `Sidebar` (Workspace and Tools groups, including Labeling on `G L`), `Topbar`, `TabBar`, `CommandPalette` (parts in `commandPalette/`: `providers.ts`, `scoring.ts`), `GChordIndicator`, `Page` (the page frame), `nav.ts`, `crumbs.ts`, `shortcuts.ts`, `RunWatch`, and `testHelpers.testing.tsx` for tests |
 | `src/lib/ui/` | The design system's components (`Button`, `Panel`, `Dialog`, `Menu`, `Segmented`, `KpiStrip`, `Stat`, `StatusBadge`, `Field`, ...) and their helpers (`focus.ts`, `motion.ts`, `toast.ts`, `internal.ts`, and `testHelpers.testing.tsx` for tests) |
 | `src/lib/charts/` | SVG/canvas charts (`LineChart` with folded end-label, legend, tooltip, and swatch rendering, `Sparkline`, `Histogram` with folded category-bar geometry, `ConfusionMatrix` with folded overview paging, `XYChart`), their geometry/pointer helpers (`lineAxes.ts` with folded end-label layout and path memoization, `lineHover.ts`, `pin.ts`, `domain.ts`, `endLabels.ts`, `rampInk.ts` for contrast on a theme's heatmap, ...), and `testHelpers.testing.tsx` for tests |
 | `src/lib/detect/` | Images with detection boxes (`DetectionView`, `DatasetImage`), label chips, NMS run in the browser (the Playground filters the server's candidates with it) |
@@ -92,7 +93,7 @@ server shows that offline state: start `folo serve`, or open `http://localhost:5
 | `src/lib/*.ts` | Shared rules and wording: `arch.ts` (FOLO v1/v2 architecture families, scales, and `folo2_arch` capability helpers), `chunkError.ts` (retryable chunk fetch vs reload-only evaluation errors), `failedStyles.ts` (stylesheets that failed to load, loaded again before the next chunk), `format.ts`, `prefs.ts` (preferences in localStorage: the mode, each mode's theme, the custom themes in `folo.themes`), `keys.ts`, `tableExport.ts` (CSV/JSON table export with RFC-4180 quoting and spreadsheet formula neutralization), `trainCli.ts`, `throughput.ts`, `cloud.ts`, `label.ts`, ... |
 | `framework/` | fw, the UI framework: [framework/README.md](framework/README.md) |
 | `public/` | Copied as is into `dist/`: `favicon.svg`, and `folo-wasm/` once `scripts/build-wasm.sh` has built it |
-| `scripts/` | `tokens.mjs` (built-in theme resolution and token generation), `lint-spacing.mjs`, `builtCss.mjs` (the build's CSS check), `shoot.mjs` with `scenes.mjs` and `scenes/` (screenshots and QA), `load-faults.mjs` (recovery from a stylesheet or the mock that failed to load), `parity.mjs` (with its PNG codec), `perf.mjs` (with CDP wire accounting), `entries.mjs`, `scripts.test.mjs`, the smoke tests |
+| `scripts/` | `artwork.mjs` (shared SVGs and app icon), `tokens.mjs` (built-in theme resolution and token generation), `lint-spacing.mjs`, `builtCss.mjs` (the build's CSS check), `shoot.mjs` with `scenes.mjs` and `scenes/` (screenshots and QA), `load-faults.mjs` (recovery from a stylesheet or the mock that failed to load), `parity.mjs` (with its PNG codec), `perf.mjs` (with CDP wire accounting), `entries.mjs`, `scripts.test.mjs`, the smoke tests |
 | `shots/`, `dist/` | Output of `npm run shoot` and `npm run build`; git-ignored |
 | `notes/` | The design review record: the rubric each round was scored against, and the log of the rounds |
 | `DESIGN_DIRECTION.md` | The design rules Studio's code follows |

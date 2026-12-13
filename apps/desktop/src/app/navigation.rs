@@ -292,6 +292,7 @@ impl FoloApp {
 
     fn after_navigate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cloud.reveal_instance = None;
+        self.reveal_shortcuts = false;
         if self.route == Route::Settings {
             if !self.throughput.is_loading() {
                 self.throughput = Load::Idle;
@@ -521,7 +522,8 @@ impl FoloApp {
             .any(|(k, f)| (k.starts_with("nav-") || k.as_ref() == "connection") && f.is_focused(window));
         let at = if in_nav {
             0
-        } else if self.fh("titlebar-search", cx).is_focused(window) {
+        } else if self.focus.borrow().iter().any(|(k, f)| k.starts_with("titlebar-") && f.is_focused(window))
+        {
             1
         } else {
             2

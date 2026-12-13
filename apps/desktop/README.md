@@ -23,7 +23,7 @@ Two folders are called `ui`: `src/ui/` is a module of this app (its stateless bu
 | --- | --- |
 | `src/lib.rs` | `run`, the app: arguments (`USAGE` is `--help`), the bundled fonts (`design/fonts`), the data source, the window, key bindings |
 | `src/main.rs` | the `folo-desktop` binary: `fn main` calls `folo_desktop::run`, and the `bench-alloc` allocator |
-| `src/app/` | `FoloApp`, the root view: `Route` and navigation (`navigation.rs`), title bar and sidebar (`chrome.rs`), routing a route to its page and applying themes (`render.rs`), fetching and the live event pump (`data.rs`), dataset paging and card previews (`datasets.rs`: one small page per card, those with boxes first; a dataset's whole image list is read only when it is opened), finding or starting a server (`connection.rs`), actions and key bindings (`mod.rs`, `actions.rs`), lists/overlays/forms/playground state (`lists.rs`, `overlay_state.rs`, `new_run.rs`, `forms.rs`, `playground*.rs`); most of the app's behaviour tests (`tests.rs`, `*_tests.rs`, `world_tests/`) |
+| `src/app/` | `FoloApp`, the root view: `Route` and navigation (`navigation.rs`), title bar and sidebar (`chrome.rs`, including `MAIN_NAV` shared with the palette), routing a route to its page and applying themes (`render.rs`), fetching and the live event pump (`data.rs`), dataset paging and card previews (`datasets.rs`: one small page per card, those with boxes first; a dataset's whole image list is read only when it is opened), finding or starting a server (`connection.rs`), actions and key bindings (`mod.rs`, `actions.rs`), lists/overlays/forms/playground state (`lists.rs`, `overlay_state.rs`, `new_run.rs`, `forms.rs`, `playground*.rs`); most of the app's behaviour tests (`tests.rs`, `*_tests.rs`, `world_tests/`) |
 | `src/screens/` | one folder per page, each `impl FoloApp` methods that return it: `overview/`, `datasets/` (the index, a dataset's images, statistics, class-balance & annotation quality strip in `balance.rs`, Health Report CSV/JSON export in `report.rs`, and verified `folo dataset` Curate, Convert & COCO Export CLI builder in `curate_cli/`), `runs/` (the list with v1/v2 family & scale filters, the live training dashboard with cloud spot preemption auto-resume status in `cloud.rs`, metrics CSV/JSON export & checkpoint CLI quick-copy in `export.rs`, per-image validation error explorer in `samples.rs`, and side-by-side Run Compare in `compare.rs` / `compare_data.rs`), `models/` (the list with v1/v2 family & scale filters, a model's evaluation with on-demand `POST /api/val` threshold calibration & Playground handoff in `pr.rs` / `detail.rs`, export, interactive Export / Validate (`--save-thresholds`) / Predict (`--thresholds`) CLI builder with selective-`f32` INT8 quantize presets in `export_builder/`, and side-by-side Model Compare with summary metrics, per-class AP deltas, and RFC 4180 CSV / GFM Markdown export in `compare/`), `bench/` (Benchmarks: the list, New benchmark supporting dataset splits, labeling jobs, and server-side generated scenes, a benchmark's leaderboard, external predictions import, side-by-side compare, plan and loops, an entry with error-analysis image filters and TP/FP/FN detail inspection in `entry_images.rs` / `entry_image_detail.rs` / `error_analysis.rs`), `playground/` (Single and side-by-side Model A/B Visual Compare with per-class confidence threshold overrides & `ThresholdCalibration` JSON import/copy/export in `thresholds.rs`, interactive `Both` / `Only A` / `Only B` class-diff filters and A/B JSON export in `compare.rs` / `compare_ui.rs`, multi-image / folder batch filmstrip, sequential Run All, and Batch QA filters (`All` / `With detections` / `Empty` / `By class`) in `batch.rs` / `batch_ui.rs`, plus annotated PNG, formatted JSON, and Batch JSON/CSV/Summary CSV export in `export.rs` / `batch_export.rs`), `label/` (Agent Labeling: job list, creation/import/export forms, interactive bounding-box review stage with draw, move, 8-handle resize, undo/redo, `1`–`9` class hotkeys, and sequence accelerators (`U` next unlabeled, `Ctrl+D` duplicate box, `P` copy previous frame) in `stage.rs` / `box_rail.rs` / `review.rs` / `notices.rs` / `filmstrip.rs` and agent panel), `world/` (World Models: interactive World Playground with model/checkpoint/env/seed/solver/denoise controls, rectangular W×H rendered frames, discrete & continuous actions, non-mutating counterfactual branching rollouts, and live KPI/sparkline strip in `playground.rs`, plus `datasets.rs`, `runs/` with New World Run W×H/SOTA/VAE/cloud controls in `new_run.rs` and rollout PSNR/SSIM decay & ACS diagnostic charts plus mid-run checkpoint Playground launch in `diagnostics.rs`, and `models.rs`), `settings/` (connection, throughput, cloud, appearance, shortcuts); `first_step.rs` is what an empty Runs or Models page asks for |
 | `src/overlays/` | what sits above the page: the command palette (`palette.rs`), the New run dialog (`new_run.rs`, `new_run_footer.rs`), the Generate synthetic, confirmation and cloud dialogs (`dialogs.rs`), the image inspector (`inspector.rs`, `inspector_ui.rs`), and toasts (`mod.rs`) |
 | `src/controls/` | focusable controls, each an `impl FoloApp` method taking a stable key (`mod.rs`, `inputs.rs`, `select.rs`), with public names and values for Windows in `accessibility.rs`: buttons, segmented, tabs, chips and switches, slider, select, search, tooltip, scroll |
@@ -121,8 +121,8 @@ Each recipe names an existing example to copy.
 - **A screen.** Add a `Route` variant (and a `Section`, for a new sidebar entry) with its `--open` name in
   `Route::parse` (`src/app/navigation.rs`); a folder under `src/screens/` declared in `screens/mod.rs`, whose
   `impl FoloApp` method returns the page; its arm in `FoloApp::page` (`src/app/render.rs`). The compiler lists every
-  other exhaustive `match` on `Route` or `Section`. Then the sidebar's `nav` list (`src/app/chrome.rs`), the
-  palette's (`palette_items` in `src/overlays/palette.rs`), `USAGE` in `src/lib.rs`, and a scenario in
+  other exhaustive `match` on `Route` or `Section`. Then `MAIN_NAV` in `src/app/chrome.rs` (also feeds the
+  palette), `USAGE` in `src/lib.rs`, and a scenario in
   `src/scenario.rs` (`ALL` and `apply`). Example: Benchmarks (`Route::Benches`, `screens/bench/`).
 - **An API call.** Check the endpoint in docs/API.md and its types in `crates/folo-api`. `src/api/mod.rs`
   re-exports those types by name (`pub mod types`), so a new type goes into its `pub use folo_api::{…}` list. Add the method
@@ -202,8 +202,9 @@ with the usual Playground settings. When only some classes have positive F1 scor
 use the global cutoff in Playground and in the calibrated JSON you copy.
 
 On Windows, [UI Automation](ui/README.md#windows-ui-automation) exposes the sidebar, named buttons and
-switches, numeric New run fields, and selected sliders, dropdowns and segmented controls. Focus Training
-charts to read the epoch and values. Arrow keys move through measurements and switch metrics. Loss readings
+switches, numeric New run fields, and selected sliders, dropdowns and segmented controls. The **Training run**
+link reads the epoch, progress and time left in either sidebar layout. Last-known progress omits the estimate.
+Focus Training charts to read the epoch and values. Arrow keys move through measurements and switch metrics. Loss readings
 use raw values. On a model, focus the precision–recall chart and use Left and Right to inspect the curve.
 Select a numbered class row to pin its curve. In the confusion matrix, the arrows move between cells and
 announce both class numbers, the count and row percentage. Match these one-based numbers to the visible
@@ -291,8 +292,8 @@ Closed while minimized, it keeps the mode it had before (`window_state::closing_
 `folo serve` the app started: when a run of this machine is training or queued on it, the app asks first (Keep open,
 or Stop and close).
 
-The app icon (taskbar, Alt-Tab, Explorer) is `assets/folo.ico`, the logo of `design/logo-icon.svg` drawn with the
-tokens by `tools/make-icon.ps1` (run it again when either changes, and commit the .ico). folo-ui loads icon resource
+The app icon (taskbar, Alt-Tab, Explorer) is `assets/folo.ico`, rendered from the same artwork as
+`design/logo-icon.svg`. Regenerate it with `npm run artwork` in `web/` when the paths or colours change. folo-ui loads icon resource
 1 from the executable; `build.rs` turns the .ico into a compiled resource file in plain Rust and hands it to the linker, so the
 build needs no resource compiler or extra crate (MSVC targets only).
 
@@ -362,7 +363,7 @@ on your desktop take the request and open their window on your screen.
   executable is `$CARGO_TARGET_DIR/release/folo-desktop.exe`; pass another as the first argument.
 - `cross-check.sh` (bash, any host): type-checks and lints folo-ui for Linux and both macOS targets (CI runs it on
   Linux).
-- `make-icon.ps1`: draws `assets/folo.ico`, the logo of `design/logo-icon.svg`, with the tokens.
+- `make-icon.ps1` rebuilds just `assets/folo.ico` using the Studio artwork script after `npm ci` in `web/`.
 - `review-brief.md`: the brief a design reviewer gets with a round's shots.
 
 ## Data

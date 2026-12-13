@@ -6,7 +6,7 @@
   --tabbar-h: 56px; --dock-h: 0px; --toast-h: 0px;
 }
 :root[data-dock] { --tabbar-h: 0px; }
-@media (min-width: 768px) { :root { --size-topbar: 56px; } }
+@media (min-width: 768px) and (pointer: coarse) { :root { --size-topbar: 56px; } }
 
 *, *::before, *::after { box-sizing: border-box; }
 * { margin: 0; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }

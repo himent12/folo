@@ -72,7 +72,7 @@ export default function LabelJob() {
   const unsupported = computed(() => labelUnavailable(system.data, live.error));
 
   ownCreateAction();
-  effect(() => { setCrumbs({ label: 'Datasets', path: '/datasets' }, { label: 'Label images', path: '/datasets/label' }, { label: job.get()?.name ?? id.get() }); });
+  effect(() => { setCrumbs({ label: 'Labeling', path: '/datasets/label' }, { label: job.get()?.name ?? id.get() }); });
 
   const { setQuery, isBacking } = useQueryPatch('label-job', () => id.peek(), (x) => `/datasets/label/${encodeURIComponent(x)}`, 'labeljob.from');
   const shown = computed(() => (show.get() === 'all' ? live.images : live.images.filter((i) => inFilter(i, show.get()))));
@@ -189,7 +189,7 @@ export default function LabelJob() {
     <>
       <input ref={(e) => (fileInput = e)} type="file" accept="image/jpeg,image/png,image/bmp,image/webp" multiple hidden onchange={onfiles} />
       {unsupported.get() ? (
-        <Page title="Label images"><Unsupported /></Page>
+        <Page title="Labeling"><Unsupported /></Page>
       ) : live.error ? (
         <Page title="Labeling job" actions={() => <Button icon={ArrowLeft} href={href('/datasets/label')}>All labeling jobs</Button>}>
           {live.error instanceof ApiError && live.error.status === 404

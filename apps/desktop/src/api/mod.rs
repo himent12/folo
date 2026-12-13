@@ -436,7 +436,10 @@ pub mod types {
 
     /// Derived values of a run.
     pub trait RunExt {
+        /// Fraction of the planned schedule, using completed epochs when step counts are unavailable.
         fn progress(&self) -> f32;
+        /// Whole percent completed, rounded down before reducing precision for drawing.
+        fn progress_percent(&self) -> u32;
         fn close_mosaic_epochs(&self) -> u32;
         fn cloud_pending(&self) -> Option<&RunCloud>;
         fn can_continue(&self) -> bool;
@@ -451,6 +454,18 @@ pub mod types {
         close_mosaic.min(epochs / 2)
     }
 
+    // Same fallback as Studio's runProgress. The server may report the active epoch before its first step.
+    fn run_progress(run: &Run) -> f64 {
+        let planned = f64::from(run.epochs.max(1));
+        if run.steps_per_epoch > 0 {
+            (run.step as f64 / (planned * run.steps_per_epoch as f64)).min(1.)
+        } else if run.status == RunStatus::Completed {
+            1.
+        } else {
+            (f64::from(run.epoch.saturating_sub(1)) / planned).min(1.)
+        }
+    }
+
     impl RunExt for Run {
         fn close_mosaic_epochs(&self) -> u32 {
             if self.config.augment.mosaic <= 0. {
@@ -462,8 +477,10 @@ pub mod types {
                 .unwrap_or_else(|| capped_close_mosaic(self.config.augment.close_mosaic, self.epochs))
         }
         fn progress(&self) -> f32 {
-            let total = (self.epochs as u64 * self.steps_per_epoch).max(1);
-            (self.step as f64 / total as f64).clamp(0.0, 1.0) as f32
+            run_progress(self) as f32
+        }
+        fn progress_percent(&self) -> u32 {
+            (run_progress(self) * 100. + 1e-9).floor() as u32
         }
         fn failed_epoch(&self) -> u32 {
             let from_steps =
@@ -555,6 +572,15 @@ pub mod types {
                     && run.best.as_ref().unwrap().epoch == 11
                     && (run.progress() - 340.0 / 5000.0).abs() < 1e-6
             );
+
+            assert_eq!(run.progress_percent(), 6);
+            let mut early = Run { step: 4_999, ..run.clone() };
+            assert_eq!(early.progress_percent(), 99);
+            early.steps_per_epoch = 0;
+            early.epoch = 13;
+            assert_eq!(early.progress_percent(), 12);
+            early.status = RunStatus::Completed;
+            assert_eq!(early.progress(), 1.);
 
             let base = crate::api::mock::MockBackend::new(4200, true).run("run_a19f").unwrap();
             for ((e, s, spe), want) in

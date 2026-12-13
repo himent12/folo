@@ -254,12 +254,28 @@ impl FoloApp {
         let mut scroll =
             col().id("page").size_full().overflow_y_scroll().track_scroll(&self.page_scroll).on_scroll_wheel(
                 cx.listener(|this, _, w, cx| {
+                    this.reveal_shortcuts = false;
                     if w.default_prevented() && this.close_menus() {
                         cx.notify();
                     }
                 }),
             );
         for (i, (name, target, content)) in sections.into_iter().enumerate() {
+            // Cloud and throughput rows can grow after the first frame. Follow them until
+            // they settle, unless the user has scrolled or left the shortcuts control.
+            if self.reveal_shortcuts && name == "Shortcuts" {
+                let focused = self.fh(target, cx).is_focused(window) && self.scroll_drag.is_none();
+                if focused {
+                    self.page_scroll.scroll_to_top_of_item(i);
+                }
+                let cloud_loading = self.cloud_on()
+                    && (self.cloud.connections.is_loading()
+                        || self.cloud.providers.is_loading()
+                        || self.cloud.instances.is_loading());
+                let throughput_loading =
+                    self.store.features.iter().any(|f| f == "throughput") && self.throughput.is_loading();
+                self.reveal_shortcuts = focused && (cloud_loading || throughput_loading);
+            }
             let key = format!("set-jump-{name}");
             let link = hstack(4.)
                 .id(SharedString::from(key.clone()))
@@ -279,6 +295,7 @@ impl FoloApp {
                 cx,
                 act(move |this, w, cx| {
                     this.close_menus();
+                    this.reveal_shortcuts = name == "Shortcuts";
                     this.page_scroll.scroll_to_top_of_item(i);
                     this.focus_key(target, w, cx);
                     cx.notify();

@@ -16,12 +16,12 @@ Sizes are logical px. "Both" means both apps change; otherwise the app named aft
 | Part | The one look | From | Changes |
 |---|---|---|---|
 | Sidebar | 232 wide, `bg.panel`, the logo lockup at the top | both | none |
-| Nav rows | 40 high in Studio, 36 on Desktop. Use `text.secondary`, with a semibold label on `accent.muted` for the current page | both | Desktop adds a short bar and Studio colours the active label |
-| Nav icons | Overview `layout-dashboard`, Datasets `images`, Runs `activity`, Models `box`, Benchmarks `target`, Playground `scan-eye`, Settings `settings` | Desktop | → Studio (Overview was `gauge`, Playground `scan-search`) |
+| Nav rows | 36 high, 44 for touch. Workspace holds Overview, Datasets, Runs and Models. Tools holds Benchmarks, Playground, Labeling and World Models | both | A bar, accent icon and semibold label on `accent.muted` mark the current section |
+| Nav icons | Use the paths in `artwork.json` for both sidebars and the palette destinations | both | The same 18 px symbols when collapsed |
 | Runs badge | The number of training and queued runs at the right end of the Runs row: lime text on `accent.muted`, 20 high | Desktop | → Studio |
 | Live run | A shortcut above Settings shows the run name, percentage and progress rail, plus time remaining where available. The collapsed sidebar keeps the percentage and rail | both | Opens the run from any screen |
-| Foot | One status line: a status dot, the data source, the version ("Demo data · v0.1.0"). Studio keeps its collapse button at the line's right end | Desktop | → Studio |
-| Top bar | Studio uses 56 px from the tablet tier up and 48 on phones. Desktop uses a 48 px title bar. Keep command search prominent, with breadcrumbs on nested pages | both | Studio adds keyboard shortcuts and theme controls, Desktop keeps the window controls |
+| Foot | One connection link with the source and version, plus a collapse button where available | both | Show the connection state in compact mode too |
+| Top bar | 48 px, 56 px for tablet touch. Breadcrumbs on nested pages, search, shortcuts and theme controls on the right | both | Desktop keeps the native window controls |
 | New run | The lime primary of Overview and Runs, and a palette command. Never in the top bar | Desktop | → Studio |
 
 Studio uses an icon sidebar at 768–1279 px. Phones keep the title and back action in the top bar and use a

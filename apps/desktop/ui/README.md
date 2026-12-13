@@ -167,6 +167,8 @@ optional COM interface outputs so a missing sibling, pattern, host or focus retu
 Keep names static and values explicitly public. Never pass element keys, paths, IDs, arbitrary labels,
 secrets or free-form text. Desktop's shared controls opt in as follows.
 
+- The sidebar's **Training run** link uses `StatusLink` for read-only Value and ItemStatus.
+  It exposes the epoch, completion percentage and remaining time while keeping the run name and ID private.
 - New run exposes the name field for focus only. Epochs, final epochs without mosaic, learning rate and
   maximum hours expose their numeric text when shown. Invalid nonnumeric input stays private.
 - Selected New run, Playground and Run controls expose slider ranges and the current segmented choice.

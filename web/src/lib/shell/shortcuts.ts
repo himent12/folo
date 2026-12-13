@@ -72,7 +72,7 @@ export function backPath(route: { name: string; params?: Record<string, string> 
   const bench = `/benchmarks/${encodeURIComponent(route.params?.id ?? '')}`;
   const map: Record<string, string> = {
     run: '/runs', 'run-compare': '/runs', model: '/models', dataset: '/datasets',
-    'label-jobs': '/datasets', 'label-job': '/datasets/label', benchmark: '/benchmarks',
+    'label-job': '/datasets/label', benchmark: '/benchmarks',
     'bench-entry': bench, 'bench-compare': bench, 'bench-loop': `${bench}?tab=loops`,
   };
   return Object.hasOwn(map, route.name) ? map[route.name]! : null;
