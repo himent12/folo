@@ -112,15 +112,10 @@ fn csv_markdown_exports_and_eval_provenance_rules() {
     let mixed_csv = build_model_compare_csv(&[&a, &b], &archs, &build(&eb));
     assert!(mixed_csv.contains("per_class_ap50_95,'=circle,0.650,0.700,\r\n"));
     assert!(!mixed_csv.contains("0.650,0.700,+0.050"));
-    assert_eq!(
-        mixed_csv
-            .split("\r\n")
-            .find(|l| l.starts_with("summary,Evaluation caveat,"))
-            .unwrap()
-            .matches(',')
-            .count(),
-        4
-    );
+    // A comma inside the note belongs to its quoted cell. Both remaining cells stay blank.
+    assert!(mixed_csv.lines().any(|line| {
+        line == r#"summary,Evaluation caveat,"Per-class differences require the same dataset revision, split and image count.",,"#
+    }));
 
     // Markdown escaping & tables.
     let mut ma = sample_model("m_a", "base | [v1](http://x)", Arch::S, 0.624, 0.874);
@@ -305,6 +300,10 @@ fn live_comparison_snapshot() {
         for md in [false, true] {
             app.export_model_compare(md, false, cx);
             let report = cx.read_from_clipboard().and_then(|s| s.text()).unwrap();
+            if let Some(dir) = std::env::var_os("FOLO_DESKTOP_QA_DIR") {
+                let file = if md { "comparison.md" } else { "comparison.csv" };
+                std::fs::write(std::path::PathBuf::from(dir).join(file), &report).unwrap();
+            }
             assert!(report.contains("same dataset revision"));
             assert!(report.contains(if md { "## Per-class AP50" } else { "per_class_ap50," }));
         }
