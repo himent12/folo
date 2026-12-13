@@ -165,12 +165,7 @@ pub trait Backend: Send + Sync + 'static {
         } else {
             self.reduce(op, x, dim)?
         };
-        if s.dtype() == out {
-            Ok(s)
-        } else {
-            let out_shape = x.shape().with_dim(dim, 1);
-            self.cast(View::new(&s, &Layout::contiguous(out_shape)), out)
-        }
+        cast_if_needed(self, s, || x.shape().with_dim(dim, 1), out)
     }
 
     /// Scaled [`Backend::matmul`] `alpha * (a @ b)` storing the result as `out` (`F16 x F16 -> F32`
@@ -181,8 +176,7 @@ pub trait Backend: Send + Sync + 'static {
         out_dims.extend([a.layout.dims()[r - 2], b.layout.dims()[r - 1]]);
         let out_shape = Shape::from(out_dims);
         let mut s = if a.storage.dtype() == DType::F16 && (out == DType::F32 || !self.computes_f16()) {
-            let a32 = self.cast(a, DType::F32)?;
-            let b32 = self.cast(b, DType::F32)?;
+            let (a32, b32) = (self.cast(a, DType::F32)?, self.cast(b, DType::F32)?);
             self.matmul(
                 View::new(&a32, &Layout::contiguous(a.shape().clone())),
                 View::new(&b32, &Layout::contiguous(b.shape().clone())),
@@ -196,7 +190,7 @@ pub trait Backend: Send + Sync + 'static {
             let sl = Layout::new(out_shape.clone(), crate::shape::DimVec::from_elem(0, out_shape.rank()), 0);
             s = self.binary(BinaryOp::Mul, View::new(&s, &l), View::new(&sc, &sl))?;
         }
-        if s.dtype() == out { Ok(s) } else { self.cast(View::new(&s, &Layout::contiguous(out_shape)), out) }
+        cast_if_needed(self, s, || out_shape, out)
     }
 
     /// [`Backend::conv2d_backward_weight`] stored as `out`; defaults to computing then casting.
@@ -208,12 +202,12 @@ pub trait Backend: Send + Sync + 'static {
         p: &Conv2dParams,
         out: DType,
     ) -> Result<Storage> {
-        let s = self.conv2d_backward_weight(x, grad, weight_shape, p)?;
-        if s.dtype() == out {
-            Ok(s)
-        } else {
-            self.cast(View::new(&s, &Layout::contiguous(weight_shape.clone())), out)
-        }
+        cast_if_needed(
+            self,
+            self.conv2d_backward_weight(x, grad, weight_shape, p)?,
+            || weight_shape.clone(),
+            out,
+        )
     }
 
     /// [`Backend::max_pool2d`] values alone (may skip index allocation); defaults to dropping indices.
@@ -269,6 +263,15 @@ pub trait Backend: Send + Sync + 'static {
     ) -> Result<Storage> {
         self.conv2d_act_at(x, w, bias, p, act, at)
     }
+}
+
+fn cast_if_needed<B: Backend + ?Sized>(
+    b: &B,
+    s: Storage,
+    shape: impl FnOnce() -> Shape,
+    out: DType,
+) -> Result<Storage> {
+    if s.dtype() == out { Ok(s) } else { b.cast(View::new(&s, &Layout::contiguous(shape())), out) }
 }
 
 static GPU_BACKENDS: RwLock<Vec<Option<Arc<dyn Backend>>>> = RwLock::new(Vec::new());

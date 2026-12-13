@@ -7,7 +7,9 @@ use smallvec::SmallVec;
 
 use super::{ConvGeom, with_tls_scratch};
 use crate::cpu::gemm::{ColumnMap, NR};
-use crate::cpu::par_chunks;
+#[cfg(target_arch = "x86_64")]
+use crate::cpu::has_avx2;
+use crate::cpu::run_par_chunks;
 
 /// Maximum per-thread `padded` row scratch retained in TLS (64K floats = 256 KiB).
 const SHIFTED_TLS_CAP: usize = 1 << 16;
@@ -20,21 +22,14 @@ thread_local! {
 /// `vshufps` + `vpermq` or Wasm SIMD128 `i32x4_shuffle` when available.
 pub(super) fn deinterleave_f32_even_odd(src: &[f32], even: &mut [f32], odd: &mut [f32]) {
     let pairs = even.len();
-    assert_eq!(odd.len(), pairs, "deinterleave_f32_even_odd: output length mismatch");
-    assert!(src.len() >= 2 * pairs, "deinterleave_f32_even_odd: source too short");
-    #[cfg(target_arch = "x86_64")]
-    if pairs >= 8 && std::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 detected above and slice lengths asserted.
-        unsafe { deinterleave_f32_even_odd_avx2(src, even, odd) };
-        return;
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if pairs >= 4 {
-        deinterleave_f32_even_odd_wasm(src, even, odd);
-        return;
-    }
-    for ((e, o), p) in even.iter_mut().zip(odd.iter_mut()).zip(src.as_chunks::<2>().0) {
-        (*e, *o) = (p[0], p[1]);
+    assert!(odd.len() == pairs && src.len() >= 2 * pairs, "deinterleave_f32_even_odd: bad lengths");
+    // SAFETY: AVX2 detected when selected and slice lengths asserted above.
+    let done = crate::cpu::simd_done!(
+        x86: pairs >= 8 && has_avx2() => unsafe { deinterleave_f32_even_odd_avx2(src, even, odd) },
+        wasm: pairs >= 4 => deinterleave_f32_even_odd_wasm(src, even, odd),
+    );
+    for j in done..pairs {
+        (even[j], odd[j]) = (src[2 * j], src[2 * j + 1]);
     }
 }
 
@@ -48,17 +43,15 @@ pub(super) fn deinterleave_f32_padded(srow: &[f32], even: &mut [f32], odd: &mut 
         deinterleave_f32_even_odd(srow, &mut even[..full], &mut odd[..full]);
     }
     for ox in full..ow {
-        let x = 2 * ox;
-        even[ox] = srow.get(x).copied().unwrap_or(0.0);
-        odd[ox] = srow.get(x + 1).copied().unwrap_or(0.0);
+        even[ox] = srow.get(2 * ox).copied().unwrap_or(0.0);
+        odd[ox] = srow.get(2 * ox + 1).copied().unwrap_or(0.0);
     }
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn deinterleave_f32_even_odd_wasm(src: &[f32], even: &mut [f32], odd: &mut [f32]) {
+fn deinterleave_f32_even_odd_wasm(src: &[f32], even: &mut [f32], odd: &mut [f32]) -> usize {
     use std::arch::wasm32::*;
-    let pairs = even.len();
-    let vec_n = pairs / 4 * 4;
+    let vec_n = even.len() / 4 * 4;
     // SAFETY: `j + 4 <= vec_n <= pairs` and `2 * (j + 4) <= 2 * pairs <= src.len()`.
     unsafe {
         for j in (0..vec_n).step_by(4) {
@@ -68,9 +61,7 @@ fn deinterleave_f32_even_odd_wasm(src: &[f32], even: &mut [f32], odd: &mut [f32]
             v128_store(odd.as_mut_ptr().add(j) as *mut v128, i32x4_shuffle::<1, 3, 5, 7>(lo, hi));
         }
     }
-    for j in vec_n..pairs {
-        (even[j], odd[j]) = (src[2 * j], src[2 * j + 1]);
-    }
+    vec_n
 }
 
 /// Load 16 floats from `ptr` and de-interleave into `(even[8], odd[8])`.
@@ -102,9 +93,9 @@ pub(super) unsafe fn deint8_even_odd(
 /// The CPU supports AVX2, `even.len() == odd.len()`, and `src.len() >= 2 * even.len()`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn deinterleave_f32_even_odd_avx2(src: &[f32], even: &mut [f32], odd: &mut [f32]) {
+unsafe fn deinterleave_f32_even_odd_avx2(src: &[f32], even: &mut [f32], odd: &mut [f32]) -> usize {
     use std::arch::x86_64::*;
-    let (pairs, vec_n) = (even.len(), even.len() / 8 * 8);
+    let vec_n = even.len() / 8 * 8;
     // SAFETY: `j + 8 <= vec_n <= pairs` and `2 * (j + 8) <= 2 * pairs <= src.len()`.
     unsafe {
         for j in (0..vec_n).step_by(8) {
@@ -113,7 +104,7 @@ unsafe fn deinterleave_f32_even_odd_avx2(src: &[f32], even: &mut [f32], odd: &mu
             _mm256_storeu_ps(odd.as_mut_ptr().add(j), od);
         }
     }
-    (vec_n..pairs).for_each(|j| (even[j], odd[j]) = (src[2 * j], src[2 * j + 1]));
+    vec_n
 }
 
 /// The shifted-rows form of one image's (one group's) conv input, read in place as GEMM rows.
@@ -229,14 +220,11 @@ impl ShiftedRows {
         };
         let (body, slack) = buf.split_at_mut(planes.len() * per_ci);
         slack.fill(0.0);
-        if parallel && body.len() >= SHIFTED_PAR_MIN {
-            let per_task = SHIFTED_TASK.div_ceil(per_ci);
-            par_chunks(body, per_task * per_ci, &|t, chunk| {
-                chunk.chunks_mut(per_ci).enumerate().for_each(|(c, dst)| fill((t * per_task + c, dst)))
-            });
-        } else {
-            body.chunks_mut(per_ci).enumerate().for_each(fill);
-        }
+        let per_task = SHIFTED_TASK.div_ceil(per_ci);
+        let par = parallel && body.len() >= SHIFTED_PAR_MIN;
+        run_par_chunks(body, per_task * per_ci, par, |t, chunk| {
+            chunk.chunks_mut(per_ci).enumerate().for_each(|(c, dst)| fill((t * per_task + c, dst)))
+        });
         let base = buf.as_ptr();
         let mut rows = Vec::with_capacity(planes.len() * g.kh * g.kw);
         for ci in 0..planes.len() {

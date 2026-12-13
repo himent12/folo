@@ -9,7 +9,7 @@ use super::shifted::{ShiftedRows, shifted_scratch};
 use super::{ConvGeom, image_lanes};
 use crate::cpu::elementwise::{SendPtr, transpose_f32_2d, transpose_f32_2d_serial};
 use crate::cpu::gemm::{ColumnMap, KC, MR, NR, Operand, gemm, gemm_arows};
-use crate::cpu::{par_chunks, par_for};
+use crate::cpu::{run_par, run_par_chunks};
 
 struct Im2ColT<'a> {
     x: &'a [f32],
@@ -226,11 +226,7 @@ fn backward_weight_group(x: &[f32], gy: &[f32], gw: &mut [f32], g: &ConvGeom, gr
                 kk += len;
             }
         };
-        if 2 * m * n * k >= crate::cpu::gemm::PAR_FLOPS && tiles * active > 1 {
-            par_for(tiles * active, &task);
-        } else {
-            (0..tiles * active).for_each(task);
-        }
+        run_par(tiles * active, 2 * m * n * k >= crate::cpu::gemm::PAR_FLOPS, task);
         for im in images {
             crate::cpu::recycle(im.grad);
             if let Some(sr) = im.sr {
@@ -244,11 +240,7 @@ fn backward_weight_group(x: &[f32], gy: &[f32], gw: &mut [f32], g: &ConvGeom, gr
             row.iter_mut().zip(&rest[p * m * n + i * n..][..n]).for_each(|(v, &w)| *v += w);
         }
     };
-    if parts * m * n >= crate::cpu::PAR_MIN {
-        par_chunks(sum, n, &|i, c| add((i, c)));
-    } else {
-        sum.chunks_mut(n).enumerate().for_each(add);
-    }
+    run_par_chunks(sum, n, parts * m * n >= crate::cpu::PAR_MIN, |i, c| add((i, c)));
     transpose_f32_2d(sum, n, gw, m, m, n);
     crate::cpu::recycle(partial);
 }

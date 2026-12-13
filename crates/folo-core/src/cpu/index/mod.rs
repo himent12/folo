@@ -15,15 +15,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rayon::prelude::*;
 
 use super::elementwise::SendPtr;
-use super::reduce::col_sum_slice;
-use super::{CHUNK, PAR_MIN, alloc_uninit, par_chunks, par_for};
-use crate::{Error, Result};
-
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
-#[inline]
-fn has_avx2() -> bool {
-    std::is_x86_feature_detected!("avx2")
-}
+use super::has_avx2;
+use super::reduce::col_sum_slice;
+use super::{CHUNK, PAR_MIN, alloc_uninit, par_chunks, par_for, run_par_chunks};
+use crate::{Error, Result};
 
 /// Scalar fallback for index validation and conversion to `usize`.
 fn to_usize_scalar<I: Copy + Into<i64>>(op: &'static str, idx: &[I], size: usize) -> Result<Vec<usize>> {
@@ -45,32 +41,31 @@ macro_rules! def_to_usize {
             if idx.is_empty() {
                 return Ok(Vec::new());
             }
+            let err = |i: usize| Error::IndexOutOfRange { op, index: idx[i].into(), size };
             if size == 0 {
-                return Err(Error::IndexOutOfRange { op, index: idx[0].into(), size: 0 });
+                return Err(err(0));
             }
             #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
             if ($avx_ok)(size) && has_avx2() {
                 let mut out = vec![0usize; idx.len()];
                 let run = |s: &[$ty], d: &mut [usize]| ($avx_call)(s, d, size);
-                if idx.len() >= PAR_MIN {
-                    let first_bad = AtomicUsize::new(usize::MAX);
-                    par_chunks(&mut out, CHUNK, &|c, chunk| {
-                        let start = c * CHUNK;
-                        if start < first_bad.load(Ordering::Relaxed)
-                            && let Some(off) = run(&idx[start..start + chunk.len()], chunk)
+                let bad = if idx.len() >= PAR_MIN {
+                    let first = AtomicUsize::new(usize::MAX);
+                    par_chunks(&mut out, CHUNK, &|c, ch| {
+                        let s = c * CHUNK;
+                        if s < first.load(Ordering::Relaxed)
+                            && let Some(off) = run(&idx[s..s + ch.len()], ch)
                         {
-                            first_bad.fetch_min(start + off, Ordering::Relaxed);
+                            first.fetch_min(s + off, Ordering::Relaxed);
                         }
                     });
-                    let bad = first_bad.load(Ordering::Relaxed);
-                    return if bad != usize::MAX {
-                        Err(Error::IndexOutOfRange { op, index: idx[bad].into(), size })
-                    } else {
-                        Ok(out)
-                    };
-                }
-                return match run(idx, &mut out) {
-                    Some(bad) => Err(Error::IndexOutOfRange { op, index: idx[bad].into(), size }),
+                    let b = first.load(Ordering::Relaxed);
+                    (b != usize::MAX).then_some(b)
+                } else {
+                    run(idx, &mut out)
+                };
+                return match bad {
+                    Some(b) => Err(err(b)),
                     None => Ok(out),
                 };
             }
@@ -78,7 +73,7 @@ macro_rules! def_to_usize {
             if idx.len() >= 4 {
                 let mut out = vec![0usize; idx.len()];
                 return match ($wasm_call)(idx, &mut out, size) {
-                    Some(bad) => Err(Error::IndexOutOfRange { op, index: idx[bad].into(), size }),
+                    Some(b) => Err(err(b)),
                     None => Ok(out),
                 };
             }
@@ -165,26 +160,29 @@ fn par_2d_tiles(
     });
 }
 
+fn copy_selected_rows<T: Copy + Send + Sync>(x: &[T], out: &mut [T], d: usize, inner: usize, idx: &[usize]) {
+    let n = idx.len();
+    par_row_chunks(out, inner, |r, dst| {
+        let s = ((r / n) * d + idx[r % n]) * inner;
+        dst.copy_from_slice(&x[s..s + inner]);
+    });
+}
+
 /// `out[o, i, :] = x[o, idx[i], :]` for `f32`, using pooled uninitialized storage and AVX2 gather for `inner == 1`.
 pub(crate) fn index_select_f32(
     x: &[f32],
     (outer, d, inner): (usize, usize, usize),
     idx: &[usize],
 ) -> Vec<f32> {
-    let n = idx.len();
-    let mut out = alloc_uninit(outer * n * inner);
-    if out.is_empty() {
-        return out;
-    }
-    if inner == 1 {
-        par_2d_tiles(&mut out, outer, n, |o, i0, dst| {
-            gather_1d_slice(&x[o * d..(o + 1) * d], &idx[i0..i0 + dst.len()], dst);
-        });
-    } else {
-        par_row_chunks(&mut out, inner, |r, dst| {
-            let s = ((r / n) * d + idx[r % n]) * inner;
-            dst.copy_from_slice(&x[s..s + inner]);
-        });
+    let mut out = alloc_uninit(outer * idx.len() * inner);
+    if !out.is_empty() {
+        if inner == 1 {
+            par_2d_tiles(&mut out, outer, idx.len(), |o, i0, dst| {
+                gather_1d_slice(&x[o * d..(o + 1) * d], &idx[i0..i0 + dst.len()], dst);
+            });
+        } else {
+            copy_selected_rows(x, &mut out, d, inner, idx);
+        }
     }
     out
 }
@@ -195,13 +193,9 @@ pub(crate) fn index_select<T: Copy + Send + Sync + Default>(
     (outer, d, inner): (usize, usize, usize),
     idx: &[usize],
 ) -> Vec<T> {
-    let n = idx.len();
-    let mut out = vec![T::default(); outer * n * inner];
+    let mut out = vec![T::default(); outer * idx.len() * inner];
     if !out.is_empty() {
-        par_row_chunks(&mut out, inner, |r, dst| {
-            let s = ((r / n) * d + idx[r % n]) * inner;
-            dst.copy_from_slice(&x[s..s + inner]);
-        });
+        copy_selected_rows(x, &mut out, d, inner, idx);
     }
     out
 }
@@ -286,11 +280,9 @@ pub(crate) fn index_add_into(
 
 fn copy_then_acc(x: &[f32], f: impl FnOnce(&mut [f32])) -> Vec<f32> {
     let mut out = alloc_uninit(x.len());
-    if out.len() >= PAR_MIN {
-        out.par_chunks_mut(CHUNK).zip(x.par_chunks(CHUNK)).for_each(|(d, s)| d.copy_from_slice(s));
-    } else {
-        out.copy_from_slice(x);
-    }
+    run_par_chunks(&mut out, CHUNK, x.len() >= PAR_MIN, |c, d| {
+        d.copy_from_slice(&x[c * CHUNK..c * CHUNK + d.len()])
+    });
     f(&mut out);
     out
 }
@@ -313,17 +305,13 @@ pub(crate) fn gather_f32(
     }
     if inner == 1 {
         if di == 1 {
-            let run_chunk = |c: usize, dst: &mut [f32]| {
+            let par = out.len() >= PAR_MIN;
+            run_par_chunks(&mut out, CHUNK, par, |c, dst| {
                 let (o0, len) = (c * CHUNK, dst.len());
                 for (t, (v, &j)) in dst.iter_mut().zip(&idx[o0..o0 + len]).enumerate() {
                     *v = x[(o0 + t) * d + j];
                 }
-            };
-            if out.len() >= PAR_MIN {
-                par_chunks(&mut out, CHUNK, &run_chunk);
-            } else {
-                run_chunk(0, &mut out);
-            }
+            });
         } else {
             par_2d_tiles(&mut out, outer, di, |o, i0, dst| {
                 gather_1d_slice(&x[o * d..(o + 1) * d], &idx[o * di + i0..o * di + i0 + dst.len()], dst);

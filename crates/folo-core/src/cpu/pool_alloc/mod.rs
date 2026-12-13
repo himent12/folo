@@ -60,6 +60,7 @@ impl Class {
     }
 }
 
+#[derive(Default)]
 struct Pool {
     free: HashMap<usize, Class>,
     bytes: usize,
@@ -71,18 +72,6 @@ struct Pool {
 }
 
 impl Pool {
-    fn new() -> Self {
-        Pool {
-            free: HashMap::new(),
-            bytes: 0,
-            traffic: 0,
-            next_stale: 0,
-            next_forget: 0,
-            #[cfg(test)]
-            scans: 0,
-        }
-    }
-
     fn take(&mut self, n: usize) -> Option<Vec<f32>> {
         let c = self.free.get_mut(&n)?;
         c.touch(self.traffic);
@@ -165,8 +154,7 @@ impl Pool {
                 soonest = soonest.min(at);
             }
         }
-        self.bytes -= freed;
-        self.next_stale = soonest;
+        (self.bytes, self.next_stale) = (self.bytes - freed, soonest);
     }
 
     fn forget(&mut self, limit: usize) {
@@ -282,10 +270,6 @@ struct PoolState {
 }
 
 impl PoolState {
-    const fn new() -> Self {
-        PoolState { pool: None, epoch: 0 }
-    }
-
     fn sync_epoch(&mut self, cur_epoch: u64, total_bytes: &AtomicUsize) -> Option<Pool> {
         if self.epoch < cur_epoch {
             self.epoch = cur_epoch;
@@ -330,7 +314,7 @@ impl Cache {
             epoch: CachePadded(AtomicU64::new(1)),
             set_limit_lock: Mutex::new(()),
             slots: Mutex::new(Vec::new()),
-            pool: CachePadded(Mutex::new(PoolState::new())),
+            pool: CachePadded(Mutex::new(PoolState { pool: None, epoch: 0 })),
             tls_bytes: CachePadded(AtomicUsize::new(0)),
             total_bytes: CachePadded(AtomicUsize::new(0)),
         }
@@ -475,7 +459,7 @@ impl Cache {
             if cur_limit == 0 || expected_epoch != cur_epoch {
                 (stale, pending)
             } else {
-                let p = g.pool.get_or_insert_with(Pool::new);
+                let p = g.pool.get_or_insert_with(Pool::default);
                 let evicted = pending
                     .drain(..)
                     .flat_map(|v| p.put_with_budget(v, cur_limit, Some(&self.total_bytes)))
@@ -524,17 +508,14 @@ fn with_slot<R>(f: impl FnOnce(Option<&Mutex<Slot>>) -> R) -> R {
 pub fn poison_uninit(on: bool) {
     POISON.store(on, Ordering::Relaxed);
 }
-
 /// Cap the bytes held by the CPU buffer cache (default 1 GiB; 0 disables caching). Shrinks immediately.
 pub fn set_buffer_cache_limit(bytes: usize) {
     CACHE.set_limit(bytes);
 }
-
 /// Release every cached buffer.
 pub fn clear_buffer_cache() {
     CACHE.clear();
 }
-
 /// Bytes currently held by the cache.
 pub fn buffer_cache_bytes() -> usize {
     CACHE.bytes()
@@ -547,31 +528,25 @@ fn take(n: usize) -> Option<Vec<f32>> {
 /// A buffer of `n` floats with unspecified contents (for kernels that overwrite every element).
 pub(crate) fn alloc_uninit(n: usize) -> Vec<f32> {
     if POISON.load(Ordering::Relaxed) {
-        return alloc_filled(n, f32::NAN);
+        alloc_filled(n, f32::NAN)
+    } else {
+        take(n).unwrap_or_else(|| vec![0.0; n])
     }
-    take(n).unwrap_or_else(|| vec![0.0; n])
 }
-
 /// A zeroed buffer of `n` floats.
 pub(crate) fn alloc_zeroed(n: usize) -> Vec<f32> {
     alloc_filled(n, 0.0)
 }
-
 /// A buffer of `n` copies of `v`.
 pub(crate) fn alloc_filled(n: usize, v: f32) -> Vec<f32> {
-    match take(n) {
-        Some(mut b) => {
-            if b.len() <= (1 << 16) {
-                b.fill(v);
-            } else {
-                b.par_chunks_mut(1 << 16).for_each(|c| c.fill(v));
-            }
-            b
-        }
-        None => vec![v; n],
+    let Some(mut b) = take(n) else { return vec![v; n] };
+    if b.len() <= (1 << 16) {
+        b.fill(v)
+    } else {
+        b.par_chunks_mut(1 << 16).for_each(|c| c.fill(v))
     }
+    b
 }
-
 /// Return a buffer to the cache (dropped if small, or if the cache is full and nothing in it is stale).
 pub(crate) fn recycle(v: Vec<f32>) {
     if v.len() >= MIN_POOLED && v.capacity() == v.len() {

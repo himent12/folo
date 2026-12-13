@@ -7,7 +7,7 @@ use super::arows::arows_kernel;
 use super::kernel::kernel;
 use super::{ARows, BiasAct, KC, MR, NR, Operand, PACK_BUDGET, PAR_FLOPS};
 use crate::cpu::elementwise::SendPtr;
-use crate::cpu::{par_chunks, par_for};
+use crate::cpu::{run_par, run_par_chunks};
 
 thread_local! {
     static PACK_BUFS: RefCell<Vec<Vec<f32>>> = const { RefCell::new(Vec::new()) };
@@ -96,14 +96,11 @@ const PACK_A_TASK: usize = 1 << 15;
 
 /// Pack the A panels (`panel` floats each) of `pa` in parallel when large enough.
 fn pack_lhs_panels(pa: &mut [f32], panel: usize, parallel: bool, pack: impl Fn((usize, &mut [f32])) + Sync) {
-    if parallel && pa.len() >= PACK_A_PAR_MIN {
-        let per_task = PACK_A_TASK.div_ceil(panel);
-        par_chunks(pa, per_task * panel, &|t, chunk| {
-            chunk.chunks_mut(panel).enumerate().for_each(|(p, dst)| pack((t * per_task + p, dst)))
-        });
-    } else {
-        pa.chunks_mut(panel).enumerate().for_each(pack);
-    }
+    let per_task = PACK_A_TASK.div_ceil(panel);
+    let par = parallel && pa.len() >= PACK_A_PAR_MIN;
+    run_par_chunks(pa, per_task * panel, par, |t, chunk| {
+        chunk.chunks_mut(panel).enumerate().for_each(|(p, dst)| pack((t * per_task + p, dst)))
+    });
 }
 
 /// Parameters for one K super-block passed to a tile callback by [`run_lhs_superblocks`].
@@ -164,17 +161,12 @@ pub(super) fn run_lhs_superblocks<T: Operand + ?Sized>(
                 });
             }
             let sb = SuperBlock { s0, ksz, first, last, multi, ain, pa };
-            let tile = |t: usize| {
+            run_par(tm * tn, parallel, |t| {
                 let (ti, tj) = (t / tn, t % tn);
                 let (i0, i1) = (ti * g.mc, ((ti + 1) * g.mc).min(m));
                 let (j0, j1) = (tj * g.nc, ((tj + 1) * g.nc).min(n));
                 on_tile(sb, i0, i1, j0, j1);
-            };
-            if parallel {
-                par_for(tm * tn, &tile);
-            } else {
-                (0..tm * tn).for_each(tile);
-            }
+            });
             s0 += ksz;
         }
     });
@@ -212,37 +204,30 @@ pub(crate) fn gemm_ex(
         let parts = k.div_ceil(step);
         let mn = m * n;
         let mut partials = crate::cpu::alloc_uninit(parts * mn);
-        let run_part = |p: usize, buf: &mut [f32]| {
+        run_par_chunks(&mut partials, mn, threads > 1, |p, buf| {
             let k0 = p * step;
             gemm_blocked(m, n, k0..(k0 + step).min(k), a, b, buf, n, false, 1, None);
-        };
-        if threads > 1 {
-            par_chunks(&mut partials, mn, &run_part);
-        } else {
-            partials.chunks_mut(mn).enumerate().for_each(|(p, buf)| run_part(p, buf));
-        }
+        });
         let partials_ref = &partials;
-        let reduce_row = |i: usize, row: &mut [f32]| {
-            let row = &mut row[..n];
-            if !accumulate {
-                row.fill(0.0);
-            }
-            for p in 0..parts {
-                for (r, &v) in row.iter_mut().zip(&partials_ref[p * mn + i * n..][..n]) {
-                    *r += v;
+        run_par_chunks(
+            &mut c[..(m - 1) * ldc + n],
+            ldc,
+            threads > 1 && m > 1 && parts * mn >= crate::cpu::PAR_MIN,
+            |i, row| {
+                let row = &mut row[..n];
+                if !accumulate {
+                    row.fill(0.0);
                 }
-            }
-            if let Some(e) = epi {
-                e.apply(i, row);
-            }
-        };
-        if threads > 1 && m > 1 && parts * mn >= crate::cpu::PAR_MIN {
-            par_chunks(&mut c[..(m - 1) * ldc + n], ldc, &reduce_row);
-        } else {
-            for i in 0..m {
-                reduce_row(i, &mut c[i * ldc..i * ldc + n]);
-            }
-        }
+                for p in 0..parts {
+                    for (r, &v) in row.iter_mut().zip(&partials_ref[p * mn + i * n..][..n]) {
+                        *r += v;
+                    }
+                }
+                if let Some(e) = epi {
+                    e.apply(i, row);
+                }
+            },
+        );
         crate::cpu::recycle(partials);
         return;
     }

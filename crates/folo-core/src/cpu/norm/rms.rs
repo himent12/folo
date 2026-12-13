@@ -30,10 +30,10 @@ pub(crate) fn rms_norm(
     d: usize,
     eps: f32,
 ) -> (Vec<f32>, Vec<f32>) {
-    assert_eq!(x.len(), outer.checked_mul(d).expect("rms_norm: outer * d overflow"));
-    if let Some(w) = weight {
-        assert_eq!(w.len(), d, "rms_norm: weight length");
-    }
+    assert!(
+        x.len() == outer.checked_mul(d).expect("rms_norm: outer * d overflow")
+            && weight.is_none_or(|w| w.len() == d)
+    );
     if outer == 0 || d == 0 {
         return (Vec::new(), Vec::new());
     }
@@ -52,12 +52,9 @@ pub(crate) fn rms_norm_backward(
     need_weight: bool,
 ) -> (Vec<f32>, Option<Vec<f32>>) {
     let total = outer.checked_mul(d).expect("rms_norm_backward: outer * d overflow");
-    assert_eq!(x.len(), total, "rms_norm_backward: x length");
-    assert_eq!(grad.len(), total, "rms_norm_backward: grad length");
-    assert_eq!(rstd.len(), outer, "rms_norm_backward: rstd length");
-    if let Some(w) = weight {
-        assert_eq!(w.len(), d, "rms_norm_backward: weight length");
-    }
+    assert!(
+        x.len() == total && grad.len() == total && rstd.len() == outer && weight.is_none_or(|w| w.len() == d)
+    );
     let (dx, dw, _) = norm_backward::<false>(x, grad, weight, &[], rstd, outer, d, need_weight, false);
     (dx, dw)
 }

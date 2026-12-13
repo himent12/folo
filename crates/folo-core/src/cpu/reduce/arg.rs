@@ -2,10 +2,10 @@
 //! the scalar reference on all inputs (first-maximum/minimum tie-breaking, `-0.0 == +0.0`, `±∞`, and
 //! first-NaN precedence).
 
-#[cfg(target_arch = "x86_64")]
-use super::{avx2_col16_8, has_avx2};
 use super::{run_col_tiles, run_rows};
 use crate::cpu::PAR_MIN;
+#[cfg(target_arch = "x86_64")]
+use crate::cpu::{has_avx2, simd_avx2};
 
 /// Column strip width for `inner > 1` arg-reductions (`256 * (4 + 4) = 2 KiB` in L1, zero heap allocs).
 pub(super) const ARG_COL_TILE: usize = 256;
@@ -44,49 +44,79 @@ pub(super) fn merge_arg_lanes<const MAX: bool>(
     bi as i64
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-fn arg_take8<const MAX: bool>(
-    v: std::arch::x86_64::__m256,
-    b: std::arch::x86_64::__m256,
-) -> std::arch::x86_64::__m256 {
-    use std::arch::x86_64::*;
-    let cmp = if MAX { _mm256_cmp_ps::<_CMP_GT_OQ>(v, b) } else { _mm256_cmp_ps::<_CMP_LT_OQ>(v, b) };
-    _mm256_and_ps(_mm256_cmp_ps::<_CMP_ORD_Q>(b, b), _mm256_or_ps(cmp, _mm256_cmp_ps::<_CMP_UNORD_Q>(v, v)))
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+macro_rules! define_arg_simd {
+    ($v:ident, lanes: $lanes:literal, k16: $k16:literal, [$(#[$meta:meta])*], row: $arg_row:ident, col: $arg_col:ident) => {
+        $(#[$meta])*
+        pub(super) unsafe fn $arg_row<const MAX: bool>(row: &[f32]) -> i64 {
+            debug_assert!(row.len() >= 16 && row.len() <= i32::MAX as usize);
+            let ((chunks, tail), (mut best_vals, mut best_idxs)) = (row.as_chunks::<16>(), ([0f32; 16], [0i32; 16]));
+            // SAFETY: `chunks` is non-empty (`row.len() >= 16`) and each chunk is `[f32; 16]`.
+            unsafe {
+                let first = chunks[0].as_ptr();
+                let mut b = std::array::from_fn::<_, $k16, _>(|k| $v!(ld first.add(k * $lanes)));
+                let mut ix = $v!(init_ix);
+                let step = $v!(isplat 16);
+                let mut cur = std::array::from_fn::<_, $k16, _>(|k| $v!(iadd ix[k], step));
+                for ch in &chunks[1..] {
+                    for k in 0..$k16 {
+                        let vv = $v!(ld ch.as_ptr().add(k * $lanes));
+                        let t = $v!(arg_take MAX, vv, b[k]);
+                        b[k] = $v!(select t, vv, b[k]);
+                        ix[k] = $v!(sel_i t, cur[k], ix[k]);
+                        cur[k] = $v!(iadd cur[k], step);
+                    }
+                }
+                for k in 0..$k16 {
+                    $v!(st best_vals.as_mut_ptr().add(k * $lanes), b[k]);
+                    $v!(st_i best_idxs.as_mut_ptr().add(k * $lanes), ix[k]);
+                }
+            }
+            crate::cpu::reduce::arg::merge_arg_lanes::<MAX>(&best_vals, &best_idxs, tail, chunks.len() * 16)
+        }
+
+        $(#[$meta])*
+        pub(super) unsafe fn $arg_col<const MAX: bool>(src: &[f32], dst: &mut [i64], d: usize, inner: usize, c0: usize) {
+            let tw = dst.len();
+            debug_assert!(tw <= crate::cpu::reduce::arg::ARG_COL_TILE && d <= i32::MAX as usize);
+            let (mut best_v, mut best_i) = ([0f32; crate::cpu::reduce::arg::ARG_COL_TILE], [0i32; crate::cpu::reduce::arg::ARG_COL_TILE]);
+            best_v[..tw].copy_from_slice(&src[c0..c0 + tw]);
+            let vn = tw / $lanes * $lanes;
+            for r in 1..d {
+                let (row, vr) = (&src[r * inner + c0..r * inner + c0 + tw], $v!(isplat r as i32));
+                // SAFETY: `j + $lanes <= vn <= tw <= ARG_COL_TILE`.
+                unsafe {
+                    crate::cpu::simd_step_2x!(tw, $lanes, |j| {
+                        let (bp, ip) = (best_v.as_mut_ptr().add(j), best_i.as_mut_ptr().add(j));
+                        let (vv, b) = ($v!(ld row.as_ptr().add(j)), $v!(ld bp));
+                        let t = $v!(arg_take MAX, vv, b);
+                        $v!(st bp, $v!(select t, vv, b));
+                        $v!(st_i ip, $v!(sel_i t, vr, $v!(ld_i ip)));
+                    });
+                }
+                for jj in vn..tw {
+                    if crate::cpu::reduce::arg::better::<MAX>(row[jj], best_v[jj]) {
+                        (best_v[jj], best_i[jj]) = (row[jj], r as i32);
+                    }
+                }
+            }
+            // SAFETY: `j + $lanes <= vn <= tw == dst.len()`.
+            unsafe {
+                for j in (0..vn).step_by($lanes) {
+                    $v!(st_i64 dst.as_mut_ptr().add(j), $v!(ld_i best_i.as_ptr().add(j)));
+                }
+            }
+            for jj in vn..tw {
+                dst[jj] = best_i[jj] as i64;
+            }
+        }
+    };
 }
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(super) use define_arg_simd;
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn arg_row_avx2<const MAX: bool>(row: &[f32]) -> i64 {
-    use std::arch::x86_64::*;
-    debug_assert!(row.len() >= 16 && row.len() <= i32::MAX as usize);
-    let ((chunks, tail), (mut best_vals, mut best_idxs)) = (row.as_chunks::<16>(), ([0f32; 16], [0i32; 16]));
-    // SAFETY: `chunks` is non-empty (`row.len() >= 16`), each chunk is `[f32; 16]`, and AVX2 is enabled.
-    unsafe {
-        let first = chunks[0].as_ptr();
-        let (mut b0, mut b1) = (_mm256_loadu_ps(first), _mm256_loadu_ps(first.add(8)));
-        let (mut i0, mut i1) =
-            (_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), _mm256_setr_epi32(8, 9, 10, 11, 12, 13, 14, 15));
-        let step = _mm256_set1_epi32(16);
-        let (mut cur0, mut cur1) = (_mm256_add_epi32(i0, step), _mm256_add_epi32(i1, step));
-        for c in &chunks[1..] {
-            let (v0, v1) = (_mm256_loadu_ps(c.as_ptr()), _mm256_loadu_ps(c.as_ptr().add(8)));
-            let (t0, t1) = (arg_take8::<MAX>(v0, b0), arg_take8::<MAX>(v1, b1));
-            (b0, b1) = (_mm256_blendv_ps(b0, v0, t0), _mm256_blendv_ps(b1, v1, t1));
-            i0 =
-                _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(i0), _mm256_castsi256_ps(cur0), t0));
-            i1 =
-                _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(i1), _mm256_castsi256_ps(cur1), t1));
-            (cur0, cur1) = (_mm256_add_epi32(cur0, step), _mm256_add_epi32(cur1, step));
-        }
-        _mm256_storeu_ps(best_vals.as_mut_ptr(), b0);
-        _mm256_storeu_ps(best_vals.as_mut_ptr().add(8), b1);
-        _mm256_storeu_si256(best_idxs.as_mut_ptr() as *mut __m256i, i0);
-        _mm256_storeu_si256(best_idxs.as_mut_ptr().add(8) as *mut __m256i, i1);
-    }
-    merge_arg_lanes::<MAX>(&best_vals, &best_idxs, tail, chunks.len() * 16)
-}
+define_arg_simd!(simd_avx2, lanes: 8, k16: 2, [#[target_feature(enable = "avx2")]], row: arg_row_avx2, col: arg_col_tile_avx2);
 
 #[inline]
 fn arg_row<const MAX: bool>(row: &[f32]) -> i64 {
@@ -97,7 +127,8 @@ fn arg_row<const MAX: bool>(row: &[f32]) -> i64 {
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if row.len() >= 16 && row.len() <= i32::MAX as usize {
-        return super::wasm_simd::arg_row_wasm::<MAX>(row);
+        // SAFETY: `16 <= row.len() <= i32::MAX`.
+        return unsafe { super::wasm_simd::arg_row_wasm::<MAX>(row) };
     }
     let (mut bi, mut best) = (0usize, row[0]);
     for (r, &v) in row.iter().enumerate().skip(1) {
@@ -108,61 +139,6 @@ fn arg_row<const MAX: bool>(row: &[f32]) -> i64 {
     bi as i64
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn arg_col_tile_avx2<const MAX: bool>(
-    src: &[f32],
-    dst: &mut [i64],
-    d: usize,
-    inner: usize,
-    c0: usize,
-) {
-    use std::arch::x86_64::*;
-    let tw = dst.len();
-    debug_assert!(tw <= ARG_COL_TILE && d <= i32::MAX as usize);
-    let (mut best_v, mut best_i) = ([0f32; ARG_COL_TILE], [0i32; ARG_COL_TILE]);
-    best_v[..tw].copy_from_slice(&src[c0..c0 + tw]);
-    let v8 = tw / 8 * 8;
-    for r in 1..d {
-        let row = &src[r * inner + c0..r * inner + c0 + tw];
-        let vr_ps = _mm256_castsi256_ps(_mm256_set1_epi32(r as i32));
-        // SAFETY: `j + 8 <= v8 <= tw <= ARG_COL_TILE` and AVX2 is enabled.
-        unsafe {
-            avx2_col16_8!(tw, |j| {
-                let (rp, bp, ip) =
-                    (row.as_ptr().add(j), best_v.as_mut_ptr().add(j), best_i.as_mut_ptr().add(j));
-                let (v, b) = (_mm256_loadu_ps(rp), _mm256_loadu_ps(bp));
-                let t = arg_take8::<MAX>(v, b);
-                _mm256_storeu_ps(bp, _mm256_blendv_ps(b, v, t));
-                let bi = _mm256_castsi256_ps(_mm256_loadu_si256(ip as *const __m256i));
-                _mm256_storeu_si256(ip as *mut __m256i, _mm256_castps_si256(_mm256_blendv_ps(bi, vr_ps, t)));
-            });
-        }
-        for jj in v8..tw {
-            if better::<MAX>(row[jj], best_v[jj]) {
-                (best_v[jj], best_i[jj]) = (row[jj], r as i32);
-            }
-        }
-    }
-    // SAFETY: `j + 8 <= v8 <= tw == dst.len()`.
-    unsafe {
-        for j in (0..v8).step_by(8) {
-            let idx8 = _mm256_loadu_si256(best_i.as_ptr().add(j) as *const __m256i);
-            _mm256_storeu_si256(
-                dst.as_mut_ptr().add(j) as *mut __m256i,
-                _mm256_cvtepi32_epi64(_mm256_castsi256_si128(idx8)),
-            );
-            _mm256_storeu_si256(
-                dst.as_mut_ptr().add(j + 4) as *mut __m256i,
-                _mm256_cvtepi32_epi64(_mm256_extracti128_si256::<1>(idx8)),
-            );
-        }
-    }
-    for jj in v8..tw {
-        dst[jj] = best_i[jj] as i64;
-    }
-}
-
 fn arg_col_tile<const MAX: bool>(src: &[f32], dst: &mut [i64], d: usize, inner: usize, c0: usize) {
     #[cfg(target_arch = "x86_64")]
     if dst.len() >= 8 && d <= i32::MAX as usize && has_avx2() {
@@ -171,7 +147,8 @@ fn arg_col_tile<const MAX: bool>(src: &[f32], dst: &mut [i64], d: usize, inner: 
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if dst.len() >= 4 && d <= i32::MAX as usize {
-        return super::wasm_simd::arg_col_tile_wasm::<MAX>(src, dst, d, inner, c0);
+        // SAFETY: `dst.len() <= ARG_COL_TILE` and `d <= i32::MAX`.
+        return unsafe { super::wasm_simd::arg_col_tile_wasm::<MAX>(src, dst, d, inner, c0) };
     }
     let (tw, mut best) = (dst.len(), [0f32; ARG_COL_TILE]);
     best[..tw].copy_from_slice(&src[c0..c0 + tw]);

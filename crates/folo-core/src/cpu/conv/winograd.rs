@@ -7,13 +7,9 @@ use crate::cpu::elementwise::SendPtr;
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::gemm::apply_bias_act_avx2;
 use crate::cpu::gemm::{MR, NR, gemm_packed_a_strided_b_serial, with_scratch};
-use crate::cpu::par_for;
-
 #[cfg(target_arch = "x86_64")]
-#[inline]
-pub(super) fn has_avx2_fma() -> bool {
-    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
-}
+pub(super) use crate::cpu::has_avx2_fma;
+use crate::cpu::{par_for, run_par};
 
 /// Tiles a segment of one tile row is processed in at most (stack buffers).
 pub(super) const SEG: usize = 64;
@@ -269,19 +265,14 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
             crate::cpu::recycle(vall);
             return;
         }
-        let run = |b: usize| {
+        run_par(blocks, threads > 1, |b| {
             with_scratch(XI * (c + o) * tb, |buf| {
                 let (v, m) = buf[..XI * (c + o) * tb].split_at_mut(XI * c * tb);
                 in_tx(planes_ref, 0, blk(b), v.as_mut_ptr());
                 run_winograd_gemms::<XI>(u, v, 0..o, pm, c, tb, m);
                 out_tx(m, 0..o, blk(b), planes_ref, optr.0);
             });
-        };
-        if threads > 1 && blocks > 1 {
-            par_for(blocks, &run);
-        } else {
-            (0..blocks).for_each(run);
-        }
+        });
     });
 }
 

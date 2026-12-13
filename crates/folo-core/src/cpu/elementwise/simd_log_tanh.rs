@@ -81,10 +81,9 @@ macro_rules! define_log_tanh {
             let (ax, sign) = ($v!(abs x), $v!(sign x));
             let x2 = $v!(mul ax, ax);
             let mut q = $v!(splat TANH_C5);
-            q = $v!(add $v!(mul q, x2), $v!(splat TANH_C4));
-            q = $v!(add $v!(mul q, x2), $v!(splat TANH_C3));
-            q = $v!(add $v!(mul q, x2), $v!(splat TANH_C2));
-            q = $v!(add $v!(mul q, x2), $v!(splat TANH_C1));
+            for c in [TANH_C4, TANH_C3, TANH_C2, TANH_C1] {
+                q = $v!(add $v!(mul q, x2), $v!(splat c));
+            }
             let poly = $v!(add ax, $v!(mul ax, $v!(mul x2, q)));
             let e = $exp_clamped($v!(max_b $v!(mul $v!(splat -2.0), ax), $v!(splat -104.0)));
             let large = $v!(sub $v!(splat 1.0), $v!(mul $v!(splat 2.0), $v!(mul e, $recip_1_plus(e))));
@@ -109,9 +108,9 @@ macro_rules! define_log_tanh {
             let z = $v!(mul half, u);
             let z2 = $v!(mul z, z);
             let mut p = $v!(splat LN1P_C4);
-            p = $v!(add $v!(mul p, z2), $v!(splat LN1P_C3));
-            p = $v!(add $v!(mul p, z2), $v!(splat LN1P_C2));
-            p = $v!(add $v!(mul p, z2), $v!(splat LN1P_C1));
+            for c in [LN1P_C3, LN1P_C2, LN1P_C1] {
+                p = $v!(add $v!(mul p, z2), $v!(splat c));
+            }
             let ln1p_e = $v!(add u, $v!(mul u, $v!(mul z2, p)));
             $v!(select $v!(is_nan x), x, $v!(add $v!(max_b x, $v!(splat 0.0)), ln1p_e))
         }
@@ -122,14 +121,11 @@ macro_rules! define_log_tanh {
             let (zero, half, one, lim) =
                 ($v!(splat 0.0), $v!(splat 0.5), $v!(splat 1.0), $v!(splat GELU_SAT_LIMIT));
             let xc = $v!(min_b $v!(max_b x, $v!(splat -GELU_SAT_LIMIT)), lim);
-            let x2 = $v!(mul xc, xc);
-            let x3 = $v!(mul x2, xc);
+            let x3 = $v!(mul $v!(mul xc, xc), xc);
             let u = $v!(mul $v!(splat GELU_SQRT_2_OVER_PI), $v!(add xc, $v!(mul $v!(splat GELU_COEF), x3)));
-            let t = $tanh(u);
-            let raw = $v!(mul $v!(mul half, xc), $v!(add one, t));
+            let raw = $v!(mul $v!(mul half, xc), $v!(add one, $tanh(u)));
             let sat = $v!(select $v!(ge x, zero), x, zero);
-            let res = $v!(select $v!(ge $v!(abs x), lim), sat, raw);
-            $v!(select $v!(is_nan x), x, res)
+            $v!(select $v!(is_nan x), x, $v!(select $v!(ge $v!(abs x), lim), sat, raw))
         }
 
         $(#[$meta])*
@@ -139,21 +135,123 @@ macro_rules! define_log_tanh {
                 ($v!(splat 0.0), $v!(splat 0.5), $v!(splat 1.0), $v!(splat GELU_SAT_LIMIT));
             let xc = $v!(min_b $v!(max_b x, $v!(splat -GELU_SAT_LIMIT)), lim);
             let x2 = $v!(mul xc, xc);
-            let x3 = $v!(mul x2, xc);
-            let u = $v!(mul $v!(splat GELU_SQRT_2_OVER_PI), $v!(add xc, $v!(mul $v!(splat GELU_COEF), x3)));
-            let t = $tanh(u);
-            let sech2 = $tanh_deriv(u);
+            let u = $v!(mul $v!(splat GELU_SQRT_2_OVER_PI), $v!(add xc, $v!(mul $v!(splat GELU_COEF), $v!(mul x2, xc))));
             let du =
                 $v!(mul $v!(splat GELU_SQRT_2_OVER_PI), $v!(add one, $v!(mul $v!(splat GELU_COEF_3), x2)));
-            let raw = $v!(mul half, $v!(add $v!(add one, t), $v!(mul $v!(mul xc, sech2), du)));
+            let raw = $v!(mul half, $v!(add $v!(add one, $tanh(u)), $v!(mul $v!(mul xc, $tanh_deriv(u)), du)));
             let sat = $v!(select $v!(ge x, zero), one, zero);
-            let res = $v!(select $v!(ge $v!(abs x), lim), sat, raw);
-            $v!(select $v!(is_nan x), x, res)
+            $v!(select $v!(is_nan x), x, $v!(select $v!(ge $v!(abs x), lim), sat, raw))
         }
     };
 }
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(super) use define_log_tanh;
+
+/// Generate SIMD unary forward, unary backward, and bias+activation dispatchers for AVX2 or Wasm SIMD128.
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+macro_rules! define_simd_ops {
+    (
+        $v:ident, [$(#[$meta:meta])*], guard: $guard:expr,
+        go1: $go1:ident, go2: $go2:ident, go_bias: $go_bias:ident,
+        unary: $try_unary:ident, bwd: $try_bwd:ident, bias_act: $try_bias_act:ident
+    ) => {
+        $(#[$meta])*
+        fn hardswish_v(v: $v!(ty)) -> $v!(ty) {
+            let c = $v!(min_c $v!(max_c $v!(add v, $v!(splat 3.0)), $v!(zero)), $v!(splat 6.0));
+            $v!(mul $v!(mul v, c), $v!(splat 1.0 / 6.0))
+        }
+
+        $(#[$meta])*
+        fn hardswish_bwd_v(x: $v!(ty), g: $v!(ty)) -> $v!(ty) {
+            let c3 = $v!(splat 3.0);
+            let mid = $v!(mul $v!(mul g, $v!(add $v!(mul $v!(splat 2.0), x), c3)), $v!(splat 1.0 / 6.0));
+            let r = $v!(select $v!(gt x, c3), g, mid);
+            $v!(select $v!(lt x, $v!(splat -3.0)), $v!(zero), r)
+        }
+
+        $(#[$meta])*
+        fn round_away_v(v: $v!(ty)) -> $v!(ty) {
+            let sb = $v!(splat -0.0);
+            let r = $v!(trunc $v!(add $v!(abs v), $v!(splat f32::from_bits(0x3eff_ffff))));
+            $v!(or r, $v!(and v, sb))
+        }
+
+        $(#[$meta])*
+        fn sign_v(v: $v!(ty)) -> $v!(ty) {
+            let z = $v!(zero);
+            $v!(or $v!(and $v!(gt v, z), $v!(splat 1.0)), $v!(and $v!(lt v, z), $v!(splat -1.0)))
+        }
+
+        pub(super) fn $try_unary(op: UnaryOp, x: &[f32], lx: &Layout) -> Option<Vec<f32>> {
+            if !$guard { return None; }
+            use UnaryOp::*;
+            match op {
+                Neg => $go1!(x, lx; v => $v!(neg v), s => -s),
+                Abs => $go1!(x, lx; v => $v!(abs v), s => s.abs()),
+                Sqrt | PowScalar(0.5) => $go1!(x, lx; v => $v!(sqrt v), s => s.sqrt()),
+                Rsqrt => $go1!(x, lx; v => $v!(div $v!(splat 1.0), $v!(sqrt v)), s => 1.0 / s.sqrt()),
+                Recip => $go1!(x, lx; v => $v!(div $v!(splat 1.0), v), s => 1.0 / s),
+                Square | PowScalar(2.0) => $go1!(x, lx; v => $v!(mul v, v), s => s * s),
+                Relu => $go1!(x, lx; v => $v!(max_c v, $v!(zero)), s => max_num(s, 0.0)),
+                LeakyRelu(a) => $go1!(x, lx; v => $v!(select $v!(gt v, $v!(zero)), v, $v!(mul av, v)), s => if s > 0.0 { s } else { a * s }; a => av),
+                Hardswish => $go1!(x, lx; v => hardswish_v(v), s => hardswish_scalar(s)),
+                Clamp(lo, hi) if !lo.is_nan() && !hi.is_nan() => $go1!(x, lx; v => $v!(min_c $v!(max_c v, vlo), vhi), s => min_num(max_num(s, lo), hi); lo => vlo, hi => vhi),
+                Clamp(lo, hi) => $go1!(x, lx; v => $v!(min_exact $v!(max_exact v, vlo), vhi), s => min_num(max_num(s, lo), hi); lo => vlo, hi => vhi),
+                AddScalar(c) => $go1!(x, lx; v => $v!(add v, cv), s => s + c; c => cv),
+                MulScalar(c) => $go1!(x, lx; v => $v!(mul v, cv), s => s * c; c => cv),
+                RSubScalar(c) => $go1!(x, lx; v => $v!(sub cv, v), s => c - s; c => cv),
+                RDivScalar(c) => $go1!(x, lx; v => $v!(div cv, v), s => c / s; c => cv),
+                DivScalar(c) => $go1!(x, lx; v => $v!(div v, cv), s => s / c; c => cv),
+                MaxScalar(c) if !c.is_nan() => $go1!(x, lx; v => $v!(max_c v, cv), s => max_num(s, c); c => cv),
+                MaxScalar(c) => $go1!(x, lx; v => $v!(max_exact v, cv), s => max_num(s, c); c => cv),
+                MinScalar(c) if !c.is_nan() => $go1!(x, lx; v => $v!(min_c v, cv), s => min_num(s, c); c => cv),
+                MinScalar(c) => $go1!(x, lx; v => $v!(min_exact v, cv), s => min_num(s, c); c => cv),
+                Floor => $go1!(x, lx; v => $v!(floor v), s => s.floor()),
+                Ceil => $go1!(x, lx; v => $v!(ceil v), s => s.ceil()),
+                Round => $go1!(x, lx; v => round_away_v(v), s => s.round()),
+                Sign => $go1!(x, lx; v => sign_v(v), s => sign(s)),
+                _ => None,
+            }
+        }
+
+        pub(super) fn $try_bwd(op: UnaryOp, x: &[f32], lx: &Layout, g: &[f32], lg: &Layout) -> Option<Vec<f32>> {
+            if !$guard { return None; }
+            use UnaryOp::*;
+            match op {
+                Neg | RSubScalar(_) => $go2!(x, lx, g, lg; _vx, vg => $v!(neg vg); _sx, sg => -sg),
+                Abs => $go2!(x, lx, g, lg; vx, vg => $v!(mul vg, sign_v(vx)); sx, sg => sg * sign(sx)),
+                AddScalar(_) => $go2!(x, lx, g, lg; _vx, vg => vg; _sx, sg => sg),
+                MulScalar(c) => $go2!(x, lx, g, lg; _vx, vg => $v!(mul vg, cv); _sx, sg => sg * c; c => cv),
+                DivScalar(c) => $go2!(x, lx, g, lg; _vx, vg => $v!(div vg, cv); _sx, sg => sg / c; c => cv),
+                RDivScalar(c) => $go2!(x, lx, g, lg; vx, vg => $v!(div $v!(neg $v!(mul vg, $v!(div cv, vx))), vx); sx, sg => -(sg * (c / sx)) / sx; c => cv),
+                Sqrt => $go2!(x, lx, g, lg; vx, vg => $v!(div $v!(mul vg, $v!(splat 0.5)), $v!(sqrt vx)); sx, sg => sg * 0.5 / sx.sqrt()),
+                Rsqrt => $go2!(x, lx, g, lg; vx, vg => $v!(div $v!(div $v!(mul $v!(splat -0.5), vg), $v!(sqrt vx)), vx); sx, sg => -0.5 * sg / sx.sqrt() / sx),
+                Recip => $go2!(x, lx, g, lg; vx, vg => $v!(div $v!(neg $v!(div vg, vx)), vx); sx, sg => -(sg / sx) / sx),
+                Square => $go2!(x, lx, g, lg; vx, vg => $v!(mul $v!(mul $v!(splat 2.0), vx), vg); sx, sg => 2.0 * sx * sg),
+                Relu => $go2!(x, lx, g, lg; vx, vg => $v!(and vg, $v!(gt vx, $v!(zero))); sx, sg => if sx > 0.0 { sg } else { 0.0 }),
+                LeakyRelu(a) => $go2!(x, lx, g, lg; vx, vg => $v!(select $v!(gt vx, $v!(zero)), vg, $v!(mul av, vg)); sx, sg => if sx > 0.0 { sg } else { a * sg }; a => av),
+                Hardswish => $go2!(x, lx, g, lg; vx, vg => hardswish_bwd_v(vx, vg); sx, sg => hardswish_bwd_scalar(sx, sg)),
+                Clamp(lo, hi) => $go2!(x, lx, g, lg; vx, vg => $v!(and vg, $v!(and $v!(ge vx, vlo), $v!(le vx, vhi))); sx, sg => if sx >= lo && sx <= hi { sg } else { 0.0 }; lo => vlo, hi => vhi),
+                MaxScalar(c) => $go2!(x, lx, g, lg; vx, vg => $v!(and vg, $v!(ge vx, cv)); sx, sg => if sx >= c { sg } else { 0.0 }; c => cv),
+                MinScalar(c) => $go2!(x, lx, g, lg; vx, vg => $v!(and vg, $v!(le vx, cv)); sx, sg => if sx <= c { sg } else { 0.0 }; c => cv),
+                _ => None,
+            }
+        }
+
+        pub(super) fn $try_bias_act(op: Option<UnaryOp>, bias: f32, v: &mut [f32]) -> bool {
+            if !$guard { return false; }
+            match op {
+                None => $go_bias!(v, bias; x => x, s => s),
+                Some(UnaryOp::Relu) => $go_bias!(v, bias; x => $v!(max_c x, $v!(zero)), s => max_num(s, 0.0)),
+                Some(UnaryOp::LeakyRelu(a)) => $go_bias!(v, bias; x => $v!(select $v!(gt x, $v!(zero)), x, $v!(mul av, x)), s => if s > 0.0 { s } else { a * s }; a => av),
+                Some(UnaryOp::Hardswish) => $go_bias!(v, bias; x => hardswish_v(x), s => hardswish_scalar(s)),
+                _ => false,
+            }
+        }
+    };
+}
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+pub(super) use define_simd_ops;
 
 define_log_tanh!(
     scalar_v, [#[inline(always)]],

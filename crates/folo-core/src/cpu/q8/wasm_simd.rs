@@ -15,6 +15,11 @@ fn quant_lane_wasm(v: v128, inv: v128, lo: v128, hi: v128, zero: v128) -> v128 {
 }
 
 #[inline(always)]
+fn unpack_c4_wasm(w: v128, mask: v128) -> [v128; 4] {
+    [v128_and(w, mask), v128_and(u32x4_shr(w, 8), mask), v128_and(u32x4_shr(w, 16), mask), u32x4_shr(w, 24)]
+}
+
+#[inline(always)]
 fn pack_c4_wasm(q: [v128; 4]) -> v128 {
     let bytes = u8x16_narrow_i16x8(i16x8_narrow_i32x4(q[0], q[1]), i16x8_narrow_i32x4(q[2], q[3]));
     u8x16_shuffle::<0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15>(bytes, bytes)
@@ -87,20 +92,14 @@ pub(super) fn quantize_group_wasm(p: [&[f32]; 4], gs: [Grid; 4], out: &mut [u32]
 pub(super) fn dequantize_group_wasm(src: &[u32], gs: [Grid; 4], p: &mut [&mut [f32]; 4]) {
     let len = src.len();
     debug_assert!(p.iter().all(|s| s.len() >= len));
-    let mask = i32x4_splat(0xFF);
-    let (vz, vs) = (gs.map(|g| i32x4_splat(g.zero as i32)), gs.map(|g| f32x4_splat(g.scale)));
+    let (mask, vz, vs) =
+        (i32x4_splat(0xFF), gs.map(|g| i32x4_splat(g.zero as i32)), gs.map(|g| f32x4_splat(g.scale)));
     let dsts = [p[0].as_mut_ptr(), p[1].as_mut_ptr(), p[2].as_mut_ptr(), p[3].as_mut_ptr()];
     let mut i = 0;
     // SAFETY: `i + 4 <= len` and all five slices have at least `len` elements.
     unsafe {
         while i + 4 <= len {
-            let w = v128_load(src.as_ptr().add(i) as *const v128);
-            let qs = [
-                v128_and(w, mask),
-                v128_and(u32x4_shr(w, 8), mask),
-                v128_and(u32x4_shr(w, 16), mask),
-                u32x4_shr(w, 24),
-            ];
+            let qs = unpack_c4_wasm(v128_load(src.as_ptr().add(i) as *const v128), mask);
             for r in 0..4 {
                 v128_store(
                     dsts[r].add(i) as *mut v128,
@@ -282,24 +281,26 @@ pub(super) fn quantize_row_wasm(row: &[f32], dst: &mut [i8]) -> f32 {
 /// Note `f32x4_pmax(b, a)` matches `maxps(a, b)` on every IEEE-754 value including `NaN` and `±0.0`.
 #[inline(always)]
 pub(super) fn silu_q8_wasm4(x: v128) -> v128 {
-    let x = f32x4_pmax(x, f32x4_splat(-85.0));
+    macro_rules! fm {
+        ($a:expr, $b:expr, $c:expr) => {
+            f32x4_add(f32x4_mul($a, $b), $c)
+        };
+    }
+    let (x, magic, one) = (f32x4_pmax(x, f32x4_splat(-85.0)), f32x4_splat(MAGIC_EXP), f32x4_splat(1.0));
     let u = f32x4_pmax(f32x4_splat(-124.0), f32x4_mul(x, f32x4_splat(NEG_LOG2_E)));
-    let magic = f32x4_splat(MAGIC_EXP);
     let z = f32x4_add(u, magic);
     let f = f32x4_sub(u, f32x4_sub(z, magic));
     let f2 = f32x4_mul(f, f);
-    let p01 = f32x4_add(f32x4_mul(f32x4_splat(C1), f), f32x4_splat(C0));
-    let p23 = f32x4_add(f32x4_mul(f32x4_splat(C3), f), f32x4_splat(C2));
-    let p45 = f32x4_add(f32x4_mul(f32x4_splat(C5), f), f32x4_splat(C4));
-    let p = f32x4_add(f32x4_mul(f32x4_add(f32x4_mul(p45, f2), p23), f2), p01);
-    let one = f32x4_splat(1.0);
-    let d = f32x4_add(one, f32x4_mul(p, i32x4_shl(z, 23)));
+    let (p01, p23, p45) = (
+        fm!(f32x4_splat(C1), f, f32x4_splat(C0)),
+        fm!(f32x4_splat(C3), f, f32x4_splat(C2)),
+        fm!(f32x4_splat(C5), f, f32x4_splat(C4)),
+    );
+    let d = f32x4_add(one, f32x4_mul(fm!(fm!(p45, f2, p23), f2, p01), i32x4_shl(z, 23)));
     let r0 = i32x4_sub(i32x4_splat(RECIP_MAGIC as i32), d);
-    let e0 = f32x4_add(f32x4_mul(f32x4_neg(d), r0), one);
-    let u2 = f32x4_add(f32x4_mul(r0, e0), r0);
-    let e2 = f32x4_mul(e0, e0);
-    let t2 = f32x4_add(f32x4_mul(e2, e2), e2);
-    f32x4_mul(x, f32x4_add(f32x4_mul(u2, t2), u2))
+    let e0 = fm!(f32x4_neg(d), r0, one);
+    let (u2, e2) = (fm!(r0, e0, r0), f32x4_mul(e0, e0));
+    f32x4_mul(x, fm!(u2, fm!(e2, e2, e2), u2))
 }
 
 /// Wasm SIMD128 [`super::kernel::accumulate_part_f32`], 4 columns per `f32x4`, bit-exact with scalar on `wasm32`.
@@ -354,13 +355,7 @@ pub(super) unsafe fn apply_epi_wasm<const FROM_F32: bool>(
                 y = y.map(silu_q8_wasm4);
             }
             if let Some((rs, rz)) = epi.res {
-                let rw = v128_load(res_ptr.add(col) as *const v128);
-                let rb = [
-                    v128_and(rw, mask),
-                    v128_and(u32x4_shr(rw, 8), mask),
-                    v128_and(u32x4_shr(rw, 16), mask),
-                    u32x4_shr(rw, 24),
-                ];
+                let rb = unpack_c4_wasm(v128_load(res_ptr.add(col) as *const v128), mask);
                 for r in 0..4 {
                     let rv = f32x4_convert_i32x4(i32x4_sub(rb[r], i32x4_splat(rz[r])));
                     y[r] = f32x4_add(f32x4_mul(f32x4_splat(rs[r]), rv), y[r]);
@@ -444,39 +439,23 @@ mod tests {
             crate::cpu::q8::silu::minps(crate::cpu::q8::silu::maxps(x * 255.0, 0.0), 255.0).round_ties_even()
                 as i32 as u8
         };
-        for p in 0..h * w {
-            assert_eq!(
-                rgb0[p],
-                u32::from_le_bytes([to_u8(rgb[p]), to_u8(rgb[h * w + p]), to_u8(rgb[2 * h * w + p]), 0])
-            );
-        }
-        let qs = QStem::new(
-            &(0..o * 27).map(|_| rng.uniform(-0.5, 0.5)).collect::<Vec<_>>(),
-            &(0..o).map(|_| rng.uniform(-0.5, 0.5)).collect::<Vec<_>>(),
-            (o, 3),
-            2,
-            1,
-            true,
+        assert!((0..h * w).all(|p| rgb0[p]
+            == u32::from_le_bytes([to_u8(rgb[p]), to_u8(rgb[h * w + p]), to_u8(rgb[2 * h * w + p]), 0])));
+        let (ws, bs): (Vec<_>, Vec<_>) = (
+            (0..o * 27).map(|_| rng.uniform(-0.5, 0.5)).collect(),
+            (0..o).map(|_| rng.uniform(-0.5, 0.5)).collect(),
         );
+        let qs = QStem::new(&ws, &bs, (o, 3), 2, 1, true);
         let (oh, ow) = qs.out_hw(h, w);
         let mut out_f = vec![0f32; o * oh * ow];
         stem_u8(&rgb0, 1, h, w, &qs, crate::cpu::q8::QOut::F32 { data: &mut out_f });
         assert!(out_f.iter().all(|v| v.is_finite()));
 
-        let special = [
-            -200.0f32,
-            -85.0,
-            -1.5,
-            -0.0,
-            0.0,
-            0.5,
-            3.25,
-            85.0,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NAN,
-            -0.125,
-        ];
+        #[rustfmt::skip]
+        let special = [-200.0f32, -85.0, -1.5, -0.0, 0.0, 0.5, 3.25, 85.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -0.125];
+        let eq_f32 = |g: f32, w: f32| {
+            if w.is_nan() { assert!(g.is_nan()) } else { assert_eq!(g.to_bits(), w.to_bits()) }
+        };
         for chunk in special.as_chunks::<4>().0 {
             let mut out = [0f32; 4];
             // SAFETY: `chunk` and `out` hold 4 `f32` lanes.
@@ -486,14 +465,7 @@ mod tests {
                     silu_q8_wasm4(v128_load(chunk.as_ptr() as *const v128)),
                 )
             };
-            for (g, &x) in out.iter().zip(chunk) {
-                let w = crate::cpu::q8::silu_q8(x);
-                if x.is_nan() {
-                    assert!(g.is_nan());
-                } else {
-                    assert_eq!(g.to_bits(), w.to_bits());
-                }
-            }
+            out.iter().zip(chunk).for_each(|(&g, &x)| eq_f32(g, crate::cpu::q8::silu_q8(x)));
         }
         let max_rel = (0..4_000).fold(0.0f64, |acc, _| {
             let x = rng.uniform(-86.0, 86.0);
@@ -514,87 +486,60 @@ mod tests {
             (acc[1][j], init_tile[1][j]) = (corr[1], (target - 120.0) / 8.0);
         }
         let (scale, bias) = ([0.004f32, 0.012, 0.007, 0.019], [-0.25f32, 0.0, 0.75, -1.1]);
-        let (rs, rz) = ([0.02f32, 0.03, 0.015, 0.025], [10i32, 128, 0, 200]);
-        let (inv, zero) = ([12.5f32, 8.0, 15.0, 6.25], [32i32, 120, 0, 210]);
-        let res = [0u32; NR].map(|_| rng.next_u64() as u32);
-        let (mut dst_w, mut dst_s) = (init_tile, init_tile);
+        let ((rs, rz), (inv, zero)) = (
+            ([0.02f32, 0.03, 0.015, 0.025], [10i32, 128, 0, 200]),
+            ([12.5f32, 8.0, 15.0, 6.25], [32i32, 120, 0, 210]),
+        );
+        let (res, mut dst_w, mut dst_s) = ([0u32; NR].map(|_| rng.next_u64() as u32), init_tile, init_tile);
         accumulate_part_f32_wasm(&acc, &corr, &scale, &mut dst_w);
         for r in 0..MR {
             for j in 0..NR {
                 dst_s[r][j] += (acc[r][j].wrapping_sub(corr[r]) as f32) * scale[r];
-                if dst_s[r][j].is_nan() {
-                    assert!(dst_w[r][j].is_nan());
-                } else {
-                    assert_eq!(dst_w[r][j].to_bits(), dst_s[r][j].to_bits());
-                }
+                eq_f32(dst_w[r][j], dst_s[r][j]);
             }
         }
-        for silu in [false, true] {
-            for has_res in [false, true] {
-                for is_u8 in [false, true] {
-                    let epi = Epi {
-                        corr: &corr,
-                        scale: &scale,
-                        bias: &bias,
-                        silu,
-                        res: has_res.then_some((&rs, &rz)),
-                        out: if is_u8 { Out::U8 { inv: &inv, zero: &zero } } else { Out::F32 },
-                    };
-                    let res_ptr = if has_res { res.as_ptr() } else { std::ptr::null() };
-                    let ((mut qw, mut qs, mut qfw, mut qfs), (mut fw, mut fs, mut ffw, mut ffs)) = (
-                        ([0u32; NR], [0u32; NR], [0u32; NR], [0u32; NR]),
-                        ([[0f32; NR]; MR], [[0f32; NR]; MR], [[0f32; NR]; MR], [[0f32; NR]; MR]),
+        for (silu, has_res, is_u8) in (0..8).map(|m| (m & 1 != 0, m & 2 != 0, m & 4 != 0)) {
+            let epi = Epi {
+                corr: &corr,
+                scale: &scale,
+                bias: &bias,
+                silu,
+                res: has_res.then_some((&rs, &rz)),
+                out: if is_u8 { Out::U8 { inv: &inv, zero: &zero } } else { Out::F32 },
+            };
+            let res_ptr = if has_res { res.as_ptr() } else { std::ptr::null() };
+            let (mut q, mut f) = ([[0u32; NR]; 4], [[[0f32; NR]; MR]; 4]);
+            let ([qw, qs, qfw, qfs], [fw, fs, ffw, ffs]) = (&mut q, &mut f);
+            // SAFETY: local arrays hold `NR` words.
+            unsafe {
+                apply_epi_wasm::<false>(&epi, Some(&acc), None, res.as_ptr(), qw.as_mut_ptr(), fw);
+                apply_epi_wasm::<true>(&epi, None, Some(&dst_w), res.as_ptr(), qfw.as_mut_ptr(), ffw);
+            }
+            epi.apply(&acc, NR, &res, qs, fs);
+            epi.apply_f32(&dst_s, NR, &res, qfs, ffs);
+            if is_u8 {
+                let (mut qd, mut qfd) = ([0u32; NR], [0u32; NR]);
+                // SAFETY: `qd`/`qfd` hold `NR` words; `res_ptr` is valid when `has_res`.
+                unsafe {
+                    epi.apply_full_u8_direct(&acc, res_ptr, qd.as_mut_ptr());
+                    epi.apply_f32_full_u8_direct(&dst_w, res_ptr, qfd.as_mut_ptr());
+                }
+                assert_eq!((*qw, *qfw, qd, qfd), (*qs, *qfs, *qs, *qfs));
+                if !silu && !has_res {
+                    assert_eq!(
+                        (0..5).map(|j| qfd[j].to_le_bytes()[0]).collect::<Vec<_>>(),
+                        [0, 255, 0, 255, 0]
                     );
-                    // SAFETY: local arrays hold `NR` words.
-                    unsafe {
-                        apply_epi_wasm::<false>(
-                            &epi,
-                            Some(&acc),
-                            None,
-                            res.as_ptr(),
-                            qw.as_mut_ptr(),
-                            &mut fw,
-                        );
-                        apply_epi_wasm::<true>(
-                            &epi,
-                            None,
-                            Some(&dst_w),
-                            res.as_ptr(),
-                            qfw.as_mut_ptr(),
-                            &mut ffw,
-                        );
-                    }
-                    epi.apply(&acc, NR, &res, &mut qs, &mut fs);
-                    epi.apply_f32(&dst_s, NR, &res, &mut qfs, &mut ffs);
-                    if is_u8 {
-                        let (mut qd, mut qfd) = ([0u32; NR], [0u32; NR]);
-                        // SAFETY: `qd`/`qfd` hold `NR` words; `res_ptr` is valid when `has_res`.
-                        unsafe {
-                            epi.apply_full_u8_direct(&acc, res_ptr, qd.as_mut_ptr());
-                            epi.apply_f32_full_u8_direct(&dst_w, res_ptr, qfd.as_mut_ptr());
-                        }
-                        assert_eq!((qw, qfw, qd, qfd), (qs, qfs, qs, qfs));
-                        if !silu && !has_res {
-                            assert_eq!(
-                                (0..5).map(|j| qfd[j].to_le_bytes()[0]).collect::<Vec<_>>(),
-                                [0, 255, 0, 255, 0]
-                            );
-                            assert_eq!(
-                                (0..6).map(|j| qfd[j].to_le_bytes()[1]).collect::<Vec<_>>(),
-                                [0, 2, 2, 120, 122, 254]
-                            );
-                        }
-                    } else {
-                        for r in 0..MR {
-                            for j in 0..NR {
-                                assert_eq!(fw[r][j].to_bits(), fs[r][j].to_bits());
-                                if ffs[r][j].is_nan() {
-                                    assert!(ffw[r][j].is_nan());
-                                } else {
-                                    assert_eq!(ffw[r][j].to_bits(), ffs[r][j].to_bits());
-                                }
-                            }
-                        }
+                    assert_eq!(
+                        (0..6).map(|j| qfd[j].to_le_bytes()[1]).collect::<Vec<_>>(),
+                        [0, 2, 2, 120, 122, 254]
+                    );
+                }
+            } else {
+                for r in 0..MR {
+                    for j in 0..NR {
+                        assert_eq!(fw[r][j].to_bits(), fs[r][j].to_bits());
+                        eq_f32(ffw[r][j], ffs[r][j]);
                     }
                 }
             }

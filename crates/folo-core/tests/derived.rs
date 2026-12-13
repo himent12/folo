@@ -8,8 +8,7 @@ use folo_core::Tensor;
 
 #[test]
 fn derived_values_are_kept_per_key_and_layout_and_dropped_by_writes() {
-    let t = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], [2, 2]).unwrap();
-    let made = AtomicUsize::new(0);
+    let (t, made) = (Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], [2, 2]).unwrap(), AtomicUsize::new(0));
     let copy = |x: &Tensor, key: u64| {
         x.derived_f32(key, |v| {
             made.fetch_add(1, Ordering::Relaxed);
@@ -30,7 +29,6 @@ fn derived_values_are_kept_per_key_and_layout_and_dropped_by_writes() {
     assert_eq!((b.as_slice(), made.load(Ordering::Relaxed)), ([0.5; 4].as_slice(), 3));
     assert!(!Arc::ptr_eq(&b, &copy(&t, 2)) && made.load(Ordering::Relaxed) == 4);
 
-    // Concurrent write queued behind a build drops the stale value.
     let (t, queued, (started, wait)) =
         (Tensor::from_vec(vec![1.0f32; 4], [4]).unwrap(), AtomicBool::new(false), mpsc::channel());
     let v0 = t.storage_version();

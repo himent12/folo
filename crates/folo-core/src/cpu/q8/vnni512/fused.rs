@@ -14,96 +14,90 @@ use super::{
     load_and_dp_512, sweep_zmm_cols,
 };
 
+/// Shared flat + padded-`Rows` tile sweep for single-part and multi-part 512-bit AVX-512 VNNI drivers.
+macro_rules! sweep_fused_512 {
+    (
+        $tc:expr, $ks_total:expr,
+        |$g:ident, $c0:ident, $c1:ident| flat => $flat:block,
+        |$g2:ident| setup => { $($setup:stmt;)* },
+        |$col:ident, $oy0:ident, $ox0:ident| pair48 => $pair48:block,
+        |$cols:ident| single24 => $single24:block
+    ) => {{
+        if $tc.wq == $tc.ow {
+            let (col_start, col_end) = ($tc.cb_start * NR, ($tc.cb_end * NR).min($tc.r_n));
+            let col_tile = ((24 * 1024 / ($ks_total.max(1) * NR512 * 4)).clamp(1, 8)) * NR512;
+            let mut $c0 = col_start;
+            while $c0 < col_end {
+                let $c1 = ($c0 + col_tile).min(col_end);
+                for $g in $tc.ob_start..$tc.ob_end $flat
+                $c0 = $c1;
+            }
+            return;
+        }
+        let cb_tile = (24 * 1024 / ($ks_total.max(1) * NR * 4)).clamp(1, 16);
+        let mut c0 = $tc.cb_start;
+        while c0 < $tc.cb_end {
+            let c1 = (c0 + cb_tile).min($tc.cb_end);
+            for $g2 in $tc.ob_start..$tc.ob_end {
+                $($setup)*
+                let mut chunk = c0;
+                while chunk < c1 {
+                    let $col = chunk * NR;
+                    let ($oy0, $ox0) = ($col / $tc.wq, $col % $tc.wq);
+                    if chunk + 1 < c1 && $col + NR512 <= $tc.r_n && $oy0 < $tc.oh && $ox0 + NR512 <= $tc.ow {
+                        $pair48
+                        chunk += 2;
+                        continue;
+                    }
+                    let $cols = NR.min($tc.r_n - $col);
+                    $single24
+                    chunk += 1;
+                }
+            }
+            c0 = c1;
+        }
+    }};
+}
+
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
 unsafe fn run_single_spec<const SILU: bool, const HAS_RES: bool, const OUT_U8: bool>(t: &SinglePartTask<'_>) {
     let (tc, ks) = (&t.c, t.ks);
     let (mut sc512, mut sc24) = (Scratch512::new(), Scratch256::new());
     // SAFETY: caller validated all slice extents and disjoint task ownership.
     unsafe {
-        if tc.wq == tc.ow {
-            let (col_start, col_end) = (tc.cb_start * NR, (tc.cb_end * NR).min(tc.r_n));
-            let col_tile = ((24 * 1024 / (ks.max(1) * NR512 * 4)).clamp(1, 8)) * NR512;
-            let mut c0 = col_start;
-            while c0 < col_end {
-                let c1 = (c0 + col_tile).min(col_end);
-                for g in tc.ob_start..tc.ob_end {
-                    let a_panel = t.a.as_ptr().add(g * ks * MR);
-                    let ge = GroupEpi::single::<HAS_RES, OUT_U8>(t, g);
-                    macro_rules! on_z {
-                        ($col:expr, $zv:literal, $len:expr) => {{
-                            k_loop_bmode_512::<$zv>(
-                                t.b_mode,
-                                ks,
-                                a_panel,
-                                tc.rows.as_ptr(),
-                                $col,
-                                &mut sc512.acc,
-                            );
-                            emit_contig_512::<SILU, HAS_RES, OUT_U8, $zv, false>(
-                                &ge,
-                                std::ptr::null(),
-                                &mut sc512,
-                                $col,
-                                $len,
-                            );
-                        }};
-                    }
-                    macro_rules! on_8 {
-                        ($col:expr, $len:expr) => {{
-                            k_loop_bmode_8(t.b_mode, ks, a_panel, tc.rows.as_ptr(), $col, &mut sc24.acc);
-                            ge.emit_contig::<SILU, HAS_RES, OUT_U8, 1, false>(
-                                std::ptr::null(),
-                                &mut sc24,
-                                $col,
-                                $len,
-                            );
-                        }};
-                    }
-                    sweep_zmm_cols!(c0, c1, on_z, on_8);
+        sweep_fused_512!(
+            tc, ks,
+            |g, c0, c1| flat => {
+                let (a_panel, ge) = (t.a.as_ptr().add(g * ks * MR), GroupEpi::single::<HAS_RES, OUT_U8>(t, g));
+                macro_rules! on_z {
+                    ($col:expr, $zv:literal, $len:expr) => {{
+                        k_loop_bmode_512::<$zv>(t.b_mode, ks, a_panel, tc.rows.as_ptr(), $col, &mut sc512.acc);
+                        emit_contig_512::<SILU, HAS_RES, OUT_U8, $zv, false>(&ge, std::ptr::null(), &mut sc512, $col, $len);
+                    }};
                 }
-                c0 = c1;
-            }
-            return;
-        }
-        // General padded-width `Rows` mode (`tc.wq != tc.ow`): pair contiguous 48-col tiles into ZMMs and use
-        // the hybrid 1×ZMM + 1×YMM 24-col kernel on cross-row/tail chunks.
-        let cb_tile = (24 * 1024 / (ks.max(1) * NR * 4)).clamp(1, 16);
-        let mut c0 = tc.cb_start;
-        while c0 < tc.cb_end {
-            let c1 = (c0 + cb_tile).min(tc.cb_end);
-            for g in tc.ob_start..tc.ob_end {
+                macro_rules! on_8 {
+                    ($col:expr, $len:expr) => {{
+                        k_loop_bmode_8(t.b_mode, ks, a_panel, tc.rows.as_ptr(), $col, &mut sc24.acc);
+                        ge.emit_contig::<SILU, HAS_RES, OUT_U8, 1, false>(std::ptr::null(), &mut sc24, $col, $len);
+                    }};
+                }
+                sweep_zmm_cols!(c0, c1, on_z, on_8);
+            },
+            |g| setup => {
                 let a_panel = t.a.as_ptr().add(g * ks * MR);
                 let ge = GroupEpi::single::<HAS_RES, OUT_U8>(t, g);
-                let mut chunk = c0;
-                while chunk < c1 {
-                    let col = chunk * NR;
-                    let (oy0, ox0) = (col / tc.wq, col % tc.wq);
-                    if chunk + 1 < c1 && col + NR512 <= tc.r_n && oy0 < tc.oh && ox0 + NR512 <= tc.ow {
-                        k_loop_rows_512::<3>(ks, a_panel, tc.rows.as_ptr(), col, &mut sc512.acc);
-                        emit_contig_512::<SILU, HAS_RES, OUT_U8, 3, false>(
-                            &ge,
-                            std::ptr::null(),
-                            &mut sc512,
-                            oy0 * tc.ow + ox0,
-                            NR512,
-                        );
-                        chunk += 2;
-                        continue;
-                    }
-                    let cols = NR.min(tc.r_n - col);
-                    kernel_avx512vnni_zmm(ks, a_panel, tc.rows.as_ptr(), col, &mut sc24.acc.0);
-                    ge.emit_noncontig::<SILU, HAS_RES, OUT_U8, 3, false>(
-                        std::ptr::null(),
-                        &mut sc24,
-                        cols,
-                        (oy0, ox0),
-                        (tc.oh, tc.ow, tc.wq),
-                    );
-                    chunk += 1;
-                }
+            },
+            |col, oy0, ox0| pair48 => {
+                k_loop_rows_512::<3>(ks, a_panel, tc.rows.as_ptr(), col, &mut sc512.acc);
+                emit_contig_512::<SILU, HAS_RES, OUT_U8, 3, false>(&ge, std::ptr::null(), &mut sc512, oy0 * tc.ow + ox0, NR512);
+            },
+            |cols| single24 => {
+                kernel_avx512vnni_zmm(ks, a_panel, tc.rows.as_ptr(), col, &mut sc24.acc.0);
+                ge.emit_noncontig::<SILU, HAS_RES, OUT_U8, 3, false>(
+                    std::ptr::null(), &mut sc24, cols, (oy0, ox0), (tc.oh, tc.ow, tc.wq),
+                );
             }
-            c0 = c1;
-        }
+        );
     }
 }
 
@@ -121,8 +115,7 @@ unsafe fn run_multi_spec<const SILU: bool, const HAS_RES: bool, const OUT_U8: bo
     let tc = &t.c;
     let total_ks: usize = t.parts.iter().map(|p| p.ks).sum();
     let (mut sc512, mut sc24) = (Scratch512::new(), Scratch256::new());
-    let mut tile512 = AlignedTileF32_512([[0.0; NR512]; MR]);
-    let mut tile24 = AlignedTileF32([[0.0; NR]; MR]);
+    let (mut tile512, mut tile24) = (AlignedTileF32_512([[0.0; NR512]; MR]), AlignedTileF32([[0.0; NR]; MR]));
     // SAFETY: caller validated all slice extents and disjoint task ownership.
     unsafe {
         macro_rules! run_multi_z {
@@ -165,72 +158,35 @@ unsafe fn run_multi_spec<const SILU: bool, const HAS_RES: bool, const OUT_U8: bo
                 );
             }};
         }
-        if tc.wq == tc.ow {
-            let (col_start, col_end) = (tc.cb_start * NR, (tc.cb_end * NR).min(tc.r_n));
-            let col_tile = ((24 * 1024 / (total_ks.max(1) * NR512 * 4)).clamp(1, 8)) * NR512;
-            let mut c0 = col_start;
-            while c0 < col_end {
-                let c1 = (c0 + col_tile).min(col_end);
-                for g in tc.ob_start..tc.ob_end {
-                    let ge = GroupEpi::multi::<HAS_RES, OUT_U8>(tc, g);
-                    macro_rules! multi_z {
-                        ($col:expr, $zv:literal, $len:expr) => {
-                            run_multi_z!(ge, g, $col, $col, $zv, $len)
-                        };
-                    }
-                    macro_rules! multi_tail {
-                        ($col:expr, $len:expr) => {
-                            run_multi_z!(ge, g, $col, $col, 1, $len)
-                        };
-                    }
-                    sweep_zmm_cols!(c0, c1, multi_z, multi_tail);
-                }
-                c0 = c1;
-            }
-            return;
-        }
-        // General padded-width `Rows` mode (`tc.wq != tc.ow`).
-        let cb_tile = (24 * 1024 / (total_ks.max(1) * NR * 4)).clamp(1, 16);
-        let mut c0 = tc.cb_start;
-        while c0 < tc.cb_end {
-            let c1 = (c0 + cb_tile).min(tc.cb_end);
-            for g in tc.ob_start..tc.ob_end {
+        sweep_fused_512!(
+            tc, total_ks,
+            |g, c0, c1| flat => {
                 let ge = GroupEpi::multi::<HAS_RES, OUT_U8>(tc, g);
-                let mut chunk = c0;
-                while chunk < c1 {
-                    let col = chunk * NR;
-                    let (oy0, ox0) = (col / tc.wq, col % tc.wq);
-                    if chunk + 1 < c1 && col + NR512 <= tc.r_n && oy0 < tc.oh && ox0 + NR512 <= tc.ow {
-                        run_multi_z!(ge, g, col, oy0 * tc.ow + ox0, 3, NR512);
-                        chunk += 2;
-                        continue;
-                    }
-                    let cols = NR.min(tc.r_n - col);
-                    if t.parts.is_empty() {
-                        tile24.0 = [[0.0; NR]; MR];
-                    }
-                    for (pi, part) in t.parts.iter().enumerate() {
-                        kernel_avx512vnni_zmm(
-                            part.ks,
-                            part.a.as_ptr().add(g * part.ks * MR),
-                            tc.rows.as_ptr().add(part.row_offset),
-                            col,
-                            &mut sc24.acc.0,
-                        );
-                        accum_part_f32_256::<3>(&sc24.acc, part, g, pi, &mut tile24);
-                    }
-                    ge.emit_noncontig::<SILU, HAS_RES, OUT_U8, 3, true>(
-                        tile24.0.as_ptr() as *const f32,
-                        &mut sc24,
-                        cols,
-                        (oy0, ox0),
-                        (tc.oh, tc.ow, tc.wq),
-                    );
-                    chunk += 1;
+                macro_rules! multi_z { ($col:expr, $zv:literal, $len:expr) => { run_multi_z!(ge, g, $col, $col, $zv, $len) }; }
+                macro_rules! multi_tail { ($col:expr, $len:expr) => { run_multi_z!(ge, g, $col, $col, 1, $len) }; }
+                sweep_zmm_cols!(c0, c1, multi_z, multi_tail);
+            },
+            |g| setup => {
+                let ge = GroupEpi::multi::<HAS_RES, OUT_U8>(tc, g);
+            },
+            |col, oy0, ox0| pair48 => {
+                run_multi_z!(ge, g, col, oy0 * tc.ow + ox0, 3, NR512);
+            },
+            |cols| single24 => {
+                if t.parts.is_empty() {
+                    tile24.0 = [[0.0; NR]; MR];
                 }
+                for (pi, part) in t.parts.iter().enumerate() {
+                    kernel_avx512vnni_zmm(
+                        part.ks, part.a.as_ptr().add(g * part.ks * MR), tc.rows.as_ptr().add(part.row_offset), col, &mut sc24.acc.0,
+                    );
+                    accum_part_f32_256::<3>(&sc24.acc, part, g, pi, &mut tile24);
+                }
+                ge.emit_noncontig::<SILU, HAS_RES, OUT_U8, 3, true>(
+                    tile24.0.as_ptr() as *const f32, &mut sc24, cols, (oy0, ox0), (tc.oh, tc.ow, tc.wq),
+                );
             }
-            c0 = c1;
-        }
+        );
     }
 }
 

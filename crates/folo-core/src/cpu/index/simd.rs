@@ -5,21 +5,25 @@
     all(target_arch = "x86_64", target_pointer_width = "64"),
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
-#[inline]
-fn validate_tail<I: Copy>(
-    sr: &[I],
-    dr: &mut [usize],
-    tail_base: usize,
-    ok: impl Fn(I) -> bool,
-    cast: impl Fn(I) -> usize,
-) -> Option<usize> {
-    for (k, (&val, out)) in sr.iter().zip(dr.iter_mut()).enumerate() {
-        if !ok(val) {
-            return Some(tail_base + k);
+macro_rules! validate_chunks {
+    ($src:expr, $dst:expr, $n:literal, $ok:expr, |$s:ident, $d:ident| $body:block) => {{
+        debug_assert_eq!($src.len(), $dst.len());
+        let ok = $ok;
+        let ((sc, sr), (dc, dr)) = ($src.as_chunks::<$n>(), $dst.as_chunks_mut::<$n>());
+        for (ci, ($s, $d)) in sc.iter().zip(dc.iter_mut()).enumerate() {
+            // SAFETY: fixed-size chunks matching SIMD vector widths and target feature enabled.
+            if unsafe { $body } {
+                return $s.iter().position(|&v| !ok(v)).map(|k| ci * $n + k);
+            }
         }
-        *out = cast(val);
-    }
-    None
+        for (k, (&v, out)) in sr.iter().zip(dr.iter_mut()).enumerate() {
+            if !ok(v) {
+                return Some(sc.len() * $n + k);
+            }
+            *out = v as usize;
+        }
+        None
+    }};
 }
 
 /// Validate and copy `src[..]` (`i64`) into `dst[..]` (`usize`) using AVX2 4-wide signed range checks.
@@ -31,21 +35,17 @@ pub(super) unsafe fn to_usize_i64_chunk_avx2(
     max_valid: i64,
 ) -> Option<usize> {
     use std::arch::x86_64::*;
-    debug_assert_eq!(src.len(), dst.len());
     let (zero, vmax) = (_mm256_setzero_si256(), _mm256_set1_epi64x(max_valid));
-    let ((sc, sr), (dc, dr)) = (src.as_chunks::<4>(), dst.as_chunks_mut::<4>());
-    for (ci, (s, d)) in sc.iter().zip(dc.iter_mut()).enumerate() {
-        // SAFETY: `s` is `[i64; 4]`, `d` is `[usize; 4]` (32 bytes on 64-bit), AVX2 is enabled.
-        unsafe {
-            let v = _mm256_loadu_si256(s.as_ptr() as *const __m256i);
-            let bad = _mm256_or_si256(_mm256_cmpgt_epi64(zero, v), _mm256_cmpgt_epi64(v, vmax));
-            if _mm256_testz_si256(bad, bad) == 0 {
-                return s.iter().position(|&val| val < 0 || val > max_valid).map(|k| ci * 4 + k);
-            }
+    validate_chunks!(src, dst, 4, |v: i64| v >= 0 && v <= max_valid, |s, d| {
+        let v = _mm256_loadu_si256(s.as_ptr() as *const __m256i);
+        let bad = _mm256_or_si256(_mm256_cmpgt_epi64(zero, v), _mm256_cmpgt_epi64(v, vmax));
+        if _mm256_testz_si256(bad, bad) == 0 {
+            true
+        } else {
             _mm256_storeu_si256(d.as_mut_ptr() as *mut __m256i, v);
+            false
         }
-    }
-    validate_tail(sr, dr, sc.len() * 4, |v| v >= 0 && v <= max_valid, |v| v as usize)
+    })
 }
 
 /// Validate and copy `src[..]` (`u32`) into `dst[..]` (`usize`) using AVX2 8-wide unsigned range checks.
@@ -53,75 +53,61 @@ pub(super) unsafe fn to_usize_i64_chunk_avx2(
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn to_usize_u32_chunk_avx2(src: &[u32], dst: &mut [usize], size: usize) -> Option<usize> {
     use std::arch::x86_64::*;
-    debug_assert_eq!(src.len(), dst.len());
     let bounded = size <= u32::MAX as usize;
     let max_u32 = if bounded { (size - 1) as u32 } else { u32::MAX };
     let vmax = _mm256_set1_epi32(max_u32 as i32);
-    let ((sc, sr), (dc, dr)) = (src.as_chunks::<8>(), dst.as_chunks_mut::<8>());
-    for (ci, (s, d)) in sc.iter().zip(dc.iter_mut()).enumerate() {
-        // SAFETY: `s` is `[u32; 8]`, `d` is `[usize; 8]` (64 bytes on 64-bit), AVX2 is enabled.
-        unsafe {
-            let v = _mm256_loadu_si256(s.as_ptr() as *const __m256i);
-            if bounded && _mm256_movemask_epi8(_mm256_cmpeq_epi32(_mm256_max_epu32(v, vmax), vmax)) != -1 {
-                return s.iter().position(|&val| val > max_u32).map(|k| ci * 8 + k);
-            }
+    validate_chunks!(src, dst, 8, |v: u32| (v as u64) < size as u64, |s, d| {
+        let v = _mm256_loadu_si256(s.as_ptr() as *const __m256i);
+        if bounded && _mm256_movemask_epi8(_mm256_cmpeq_epi32(_mm256_max_epu32(v, vmax), vmax)) != -1 {
+            true
+        } else {
+            let dp = d.as_mut_ptr();
+            _mm256_storeu_si256(dp as *mut __m256i, _mm256_cvtepu32_epi64(_mm256_castsi256_si128(v)));
             _mm256_storeu_si256(
-                d.as_mut_ptr() as *mut __m256i,
-                _mm256_cvtepu32_epi64(_mm256_castsi256_si128(v)),
-            );
-            _mm256_storeu_si256(
-                d.as_mut_ptr().add(4) as *mut __m256i,
+                dp.add(4) as *mut __m256i,
                 _mm256_cvtepu32_epi64(_mm256_extracti128_si256::<1>(v)),
             );
+            false
         }
-    }
-    validate_tail(sr, dr, sc.len() * 8, |v| (v as u64) < size as u64, |v| v as usize)
+    })
 }
 
 /// Validate and copy `src[..]` (`i64`) into `dst[..]` (`usize` = `u32` on `wasm32`) using Wasm SIMD128.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(super) fn to_usize_i64_chunk_wasm(src: &[i64], dst: &mut [usize], max_valid: i64) -> Option<usize> {
     use std::arch::wasm32::*;
-    debug_assert_eq!(src.len(), dst.len());
     let (zero, vmax) = (i64x2_splat(0), i64x2_splat(max_valid));
-    let ((sc, sr), (dc, dr)) = (src.as_chunks::<4>(), dst.as_chunks_mut::<4>());
-    for (ci, (s, d)) in sc.iter().zip(dc.iter_mut()).enumerate() {
-        // SAFETY: `s` is `[i64; 4]` (32 bytes) and `d` is `[usize; 4]` (16 bytes on `wasm32`).
-        unsafe {
-            let p = s.as_ptr() as *const v128;
-            let (v0, v1) = (v128_load(p), v128_load(p.add(1)));
-            let bad = v128_or(
-                v128_or(i64x2_lt(v0, zero), i64x2_gt(v0, vmax)),
-                v128_or(i64x2_lt(v1, zero), i64x2_gt(v1, vmax)),
-            );
-            if v128_any_true(bad) {
-                return s.iter().position(|&val| val < 0 || val > max_valid).map(|k| ci * 4 + k);
-            }
+    validate_chunks!(src, dst, 4, |v: i64| v >= 0 && v <= max_valid, |s, d| {
+        let p = s.as_ptr() as *const v128;
+        let (v0, v1) = (v128_load(p), v128_load(p.add(1)));
+        let bad = v128_or(
+            v128_or(i64x2_lt(v0, zero), i64x2_gt(v0, vmax)),
+            v128_or(i64x2_lt(v1, zero), i64x2_gt(v1, vmax)),
+        );
+        if v128_any_true(bad) {
+            true
+        } else {
             v128_store(d.as_mut_ptr() as *mut v128, u32x4_shuffle::<0, 2, 4, 6>(v0, v1));
+            false
         }
-    }
-    validate_tail(sr, dr, sc.len() * 4, |v| v >= 0 && v <= max_valid, |v| v as usize)
+    })
 }
 
 /// Validate and copy `src[..]` (`u32`) into `dst[..]` (`usize` = `u32` on `wasm32`) using Wasm SIMD128.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(super) fn to_usize_u32_chunk_wasm(src: &[u32], dst: &mut [usize], size: usize) -> Option<usize> {
     use std::arch::wasm32::*;
-    debug_assert_eq!(src.len(), dst.len());
     let max_u32 = (size - 1) as u32;
     let vmax = u32x4_splat(max_u32);
-    let ((sc, sr), (dc, dr)) = (src.as_chunks::<4>(), dst.as_chunks_mut::<4>());
-    for (ci, (s, d)) in sc.iter().zip(dc.iter_mut()).enumerate() {
-        // SAFETY: `s` is `[u32; 4]` and `d` is `[usize; 4]` (16 bytes on `wasm32`).
-        unsafe {
-            let v = v128_load(s.as_ptr() as *const v128);
-            if v128_any_true(u32x4_gt(v, vmax)) {
-                return s.iter().position(|&val| val > max_u32).map(|k| ci * 4 + k);
-            }
+    validate_chunks!(src, dst, 4, |v: u32| v <= max_u32, |s, d| {
+        let v = v128_load(s.as_ptr() as *const v128);
+        if v128_any_true(u32x4_gt(v, vmax)) {
+            true
+        } else {
             v128_store(d.as_mut_ptr() as *mut v128, v);
+            false
         }
-    }
-    validate_tail(sr, dr, sc.len() * 4, |v| v <= max_u32, |v| v as usize)
+    })
 }
 
 /// Pack 8 validated `usize` values (each `<= i32::MAX`) into 8 `i32` lanes in one `__m256i`.

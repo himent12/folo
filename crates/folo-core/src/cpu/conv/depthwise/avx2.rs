@@ -90,28 +90,17 @@ macro_rules! def_avx2_row_ops {
         #[target_feature(enable = "avx2")]
         pub(in super::super) unsafe fn $row_fn(dst: &mut [f32], src: &[f32], $($arg: $aty),*) {
             use std::arch::x86_64::*;
-            assert_eq!(dst.len(), src.len());
-            let ((d16, d_rem), (s16, s_rem)) = (dst.as_chunks_mut::<16>(), src.as_chunks::<16>());
-            for (dc, sc) in d16.iter_mut().zip(s16) {
-                // SAFETY: `[f32; 16]` chunks and AVX2 enabled.
-                unsafe {
-                    let (dp, sp) = (dc.as_mut_ptr(), sc.as_ptr());
-                    let $sv = _mm256_loadu_ps(sp);
-                    _mm256_storeu_ps(dp, _mm256_add_ps(_mm256_loadu_ps(dp), $fv));
-                    let $sv = _mm256_loadu_ps(sp.add(8));
-                    _mm256_storeu_ps(dp.add(8), _mm256_add_ps(_mm256_loadu_ps(dp.add(8)), $fv));
-                }
-            }
-            let ((d8, d_tail), (s8, s_tail)) = (d_rem.as_chunks_mut::<8>(), s_rem.as_chunks::<8>());
-            for (dc, sc) in d8.iter_mut().zip(s8) {
-                // SAFETY: `[f32; 8]` chunks and AVX2 enabled.
-                unsafe {
-                    let (dp, sp) = (dc.as_mut_ptr(), sc.as_ptr());
-                    let $sv = _mm256_loadu_ps(sp);
-                    _mm256_storeu_ps(dp, _mm256_add_ps(_mm256_loadu_ps(dp), $fv));
-                }
-            }
-            d_tail.iter_mut().zip(s_tail).for_each(|(d, &$ss)| *d += $fs);
+            let n = dst.len();
+            assert_eq!(n, src.len());
+            let (dp, sp) = (dst.as_mut_ptr(), src.as_ptr());
+            // SAFETY: `off + 8 <= n`, lengths asserted above, AVX2 enabled.
+            let done = unsafe {
+                crate::cpu::simd_step_2x!(n, 8, |off| {
+                    let $sv = _mm256_loadu_ps(sp.add(off));
+                    _mm256_storeu_ps(dp.add(off), _mm256_add_ps(_mm256_loadu_ps(dp.add(off)), $fv));
+                })
+            };
+            dst[done..].iter_mut().zip(&src[done..]).for_each(|(d, &$ss)| *d += $fs);
         }
 
         /// # Safety

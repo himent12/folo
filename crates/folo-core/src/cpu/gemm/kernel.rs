@@ -21,7 +21,7 @@ macro_rules! define_microkernel {
             static K: std::sync::OnceLock<$ty> = std::sync::OnceLock::new();
             *K.get_or_init(|| {
                 #[cfg(target_arch = "x86_64")]
-                if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                if crate::cpu::has_avx2_fma() {
                     return $entry as $ty;
                 }
                 $generic as $ty
@@ -244,34 +244,45 @@ pub(super) unsafe fn store_block_avx2(
         None => v,
         Some(e) => apply_bias_act_avx2(v, e.act, _mm256_set1_ps(e.bias[i])),
     };
-    // SAFETY: every access is inside the mr x nr block at `c` (the caller's) or the local `tmp`.
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn store_rows<const FULL_NR: bool>(
+        rows: &[[__m256; 2]],
+        c: *mut f32,
+        ldc: usize,
+        mr: usize,
+        nr: usize,
+        acc: bool,
+        finish: impl Fn(__m256, usize) -> __m256,
+    ) {
+        let mut tmp = [0f32; NR];
+        // SAFETY: every access is inside the mr x nr block at `c` (the caller's) or the local `tmp`.
+        unsafe {
+            for (i, r) in rows.iter().enumerate().take(mr) {
+                let cp = c.add(i * ldc);
+                let dst = if FULL_NR { cp } else { tmp.as_mut_ptr() };
+                let (mut v0, mut v1) = (r[0], r[1]);
+                if acc {
+                    if !FULL_NR {
+                        std::ptr::copy_nonoverlapping(cp, dst, nr);
+                    }
+                    v0 = _mm256_add_ps(_mm256_loadu_ps(dst), v0);
+                    v1 = _mm256_add_ps(_mm256_loadu_ps(dst.add(8)), v1);
+                }
+                _mm256_storeu_ps(dst, finish(v0, i));
+                _mm256_storeu_ps(dst.add(8), finish(v1, i));
+                if !FULL_NR {
+                    std::ptr::copy_nonoverlapping(dst, cp, nr);
+                }
+            }
+        }
+    }
+    // SAFETY: AVX2+FMA enabled by caller; `mr <= rows.len() && nr <= NR` asserted above.
     unsafe {
         if nr == NR {
-            for (i, r) in rows.iter().enumerate().take(mr) {
-                let cp = c.add(i * ldc);
-                let (mut v0, mut v1) = (r[0], r[1]);
-                if acc {
-                    v0 = _mm256_add_ps(_mm256_loadu_ps(cp), v0);
-                    v1 = _mm256_add_ps(_mm256_loadu_ps(cp.add(8)), v1);
-                }
-                _mm256_storeu_ps(cp, finish(v0, i));
-                _mm256_storeu_ps(cp.add(8), finish(v1, i));
-            }
+            store_rows::<true>(rows, c, ldc, mr, nr, acc, finish);
         } else {
-            let mut tmp = [0f32; NR];
-            let t = tmp.as_mut_ptr();
-            for (i, r) in rows.iter().enumerate().take(mr) {
-                let cp = c.add(i * ldc);
-                let (mut v0, mut v1) = (r[0], r[1]);
-                if acc {
-                    std::ptr::copy_nonoverlapping(cp, t, nr);
-                    v0 = _mm256_add_ps(_mm256_loadu_ps(t), v0);
-                    v1 = _mm256_add_ps(_mm256_loadu_ps(t.add(8)), v1);
-                }
-                _mm256_storeu_ps(t, finish(v0, i));
-                _mm256_storeu_ps(t.add(8), finish(v1, i));
-                std::ptr::copy_nonoverlapping(t, cp, nr);
-            }
+            store_rows::<false>(rows, c, ldc, mr, nr, acc, finish);
         }
     }
 }

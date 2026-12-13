@@ -14,19 +14,34 @@ use super::transpose::TILE;
 unsafe fn transpose_4x4_block(sptr: *const f32, src_rs: usize, dptr: *mut f32, dst_rs: usize) {
     // SAFETY: guaranteed by caller.
     unsafe {
-        let r0 = v128_load(sptr as *const v128);
-        let r1 = v128_load(sptr.add(src_rs) as *const v128);
-        let r2 = v128_load(sptr.add(2 * src_rs) as *const v128);
-        let r3 = v128_load(sptr.add(3 * src_rs) as *const v128);
-        let t0 = u32x4_shuffle::<0, 4, 1, 5>(r0, r1);
-        let t1 = u32x4_shuffle::<2, 6, 3, 7>(r0, r1);
-        let t2 = u32x4_shuffle::<0, 4, 1, 5>(r2, r3);
-        let t3 = u32x4_shuffle::<2, 6, 3, 7>(r2, r3);
-        v128_store(dptr as *mut v128, u32x4_shuffle::<0, 1, 4, 5>(t0, t2));
-        v128_store(dptr.add(dst_rs) as *mut v128, u32x4_shuffle::<2, 3, 6, 7>(t0, t2));
-        v128_store(dptr.add(2 * dst_rs) as *mut v128, u32x4_shuffle::<0, 1, 4, 5>(t1, t3));
-        v128_store(dptr.add(3 * dst_rs) as *mut v128, u32x4_shuffle::<2, 3, 6, 7>(t1, t3));
+        let [r0, r1, r2, r3] = std::array::from_fn(|i| v128_load(sptr.add(i * src_rs) as *const v128));
+        let (t0, t1, t2, t3) = (
+            u32x4_shuffle::<0, 4, 1, 5>(r0, r1),
+            u32x4_shuffle::<2, 6, 3, 7>(r0, r1),
+            u32x4_shuffle::<0, 4, 1, 5>(r2, r3),
+            u32x4_shuffle::<2, 6, 3, 7>(r2, r3),
+        );
+        let out = [
+            u32x4_shuffle::<0, 1, 4, 5>(t0, t2),
+            u32x4_shuffle::<2, 3, 6, 7>(t0, t2),
+            u32x4_shuffle::<0, 1, 4, 5>(t1, t3),
+            u32x4_shuffle::<2, 3, 6, 7>(t1, t3),
+        ];
+        for (i, v) in out.into_iter().enumerate() {
+            v128_store(dptr.add(i * dst_rs) as *mut v128, v);
+        }
     }
+}
+
+#[inline]
+fn assert_src_bounds(src: &[f32], rows_m1: usize, src_rs: usize, j0: usize, cols: usize) {
+    assert!(
+        rows_m1
+            .checked_mul(src_rs)
+            .and_then(|v| v.checked_add(j0))
+            .and_then(|v| v.checked_add(cols))
+            .is_some_and(|need| src.len() >= need)
+    );
 }
 
 /// Wasm SIMD128 4-column deinterleave (`[N, 4] -> [4, N]`).
@@ -42,13 +57,7 @@ pub(super) unsafe fn transpose_c4_deinterleave_wasm(
     j0: usize,
 ) {
     assert!(src_rows > 0 && dst_rs >= src_rows);
-    assert!(
-        (src_rows - 1)
-            .checked_mul(src_rs)
-            .and_then(|v| v.checked_add(j0))
-            .and_then(|v| v.checked_add(4))
-            .is_some_and(|need| src.len() >= need)
-    );
+    assert_src_bounds(src, src_rows - 1, src_rs, j0, 4);
     let i_vec = src_rows / 4 * 4;
     for i in (0..i_vec).step_by(4) {
         // SAFETY: `(i + 3) * src_rs + j0 + 4 <= src.len()` and `i + 4 <= src_rows <= dst_rs`.
@@ -76,13 +85,7 @@ pub(super) unsafe fn transpose_c4_interleave_wasm(
     bh: usize,
 ) {
     assert!(bh > 0 && dst_rs >= 4);
-    assert!(
-        3usize
-            .checked_mul(src_rs)
-            .and_then(|v| v.checked_add(j0))
-            .and_then(|v| v.checked_add(bh))
-            .is_some_and(|need| src.len() >= need)
-    );
+    assert_src_bounds(src, 3, src_rs, j0, bh);
     let j_vec = bh / 4 * 4;
     for j in (0..j_vec).step_by(4) {
         // SAFETY: `3 * src_rs + j0 + j + 4 <= src.len()` and `(j + 3) * dst_rs + 4` is owned by caller.
@@ -111,18 +114,17 @@ pub(super) unsafe fn transpose_band_wasm(
     bh: usize,
 ) {
     assert!(bh > 0 && src_rows > 0 && dst_rs >= src_rows);
-    assert!(
-        (src_rows - 1)
-            .checked_mul(src_rs)
-            .and_then(|v| v.checked_add(j0))
-            .and_then(|v| v.checked_add(bh))
-            .is_some_and(|need| src.len() >= need)
-    );
+    assert_src_bounds(src, src_rows - 1, src_rs, j0, bh);
     let j_vec = bh / 4 * 4;
     for i0 in (0..src_rows).step_by(TILE) {
         let i1 = (i0 + TILE).min(src_rows);
         let i_vec = i0 + (i1 - i0) / 4 * 4;
 
+        let copy_col = |jc: usize, ia: usize, ib: usize| {
+            // SAFETY: `jc < bh`, `ia..ib <= src_rows <= dst_rs`.
+            let d = unsafe { std::slice::from_raw_parts_mut(dst_ptr.add(jc * dst_rs + ia), ib - ia) };
+            d.iter_mut().enumerate().for_each(|(k, v)| *v = src[(ia + k) * src_rs + j0 + jc]);
+        };
         for j in (0..j_vec).step_by(4) {
             for i in (i0..i_vec).step_by(4) {
                 // SAFETY: `i + 3 < src_rows`, `j0 + j + 3 < j0 + bh`, and `j + 3 < bh`.
@@ -136,23 +138,9 @@ pub(super) unsafe fn transpose_band_wasm(
                 }
             }
             if i_vec < i1 {
-                for jc in j..j + 4 {
-                    // SAFETY: `jc < bh`, `i_vec..i1 <= src_rows <= dst_rs`.
-                    let d = unsafe {
-                        std::slice::from_raw_parts_mut(dst_ptr.add(jc * dst_rs + i_vec), i1 - i_vec)
-                    };
-                    for (k, v) in d.iter_mut().enumerate() {
-                        *v = src[(i_vec + k) * src_rs + j0 + jc];
-                    }
-                }
+                (j..j + 4).for_each(|jc| copy_col(jc, i_vec, i1));
             }
         }
-        for j in j_vec..bh {
-            // SAFETY: `j < bh`, `i0..i1 <= src_rows <= dst_rs`.
-            let d = unsafe { std::slice::from_raw_parts_mut(dst_ptr.add(j * dst_rs + i0), i1 - i0) };
-            for (k, v) in d.iter_mut().enumerate() {
-                *v = src[(i0 + k) * src_rs + j0 + j];
-            }
-        }
+        (j_vec..bh).for_each(|j| copy_col(j, i0, i1));
     }
 }

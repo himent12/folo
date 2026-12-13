@@ -9,7 +9,9 @@ use std::borrow::Cow;
 
 use half::f16;
 
-use super::{CHUNK, PAR_MIN, alloc_uninit, contiguous, elementwise, par_chunks, recycle};
+#[cfg(target_arch = "x86_64")]
+use super::has_avx2;
+use super::{CHUNK, PAR_MIN, alloc_uninit, contiguous, elementwise, recycle, run_par_chunks};
 use crate::{CpuStorage, DType, Element, Layout, with_cpu_storage};
 
 // `half::f16` is `#[repr(transparent)]` over `u16` (2 bytes, alignment 2), allowing direct unaligned SIMD loads/stores.
@@ -27,12 +29,6 @@ fn cast_storage<S: Element>(src: &[S], dtype: DType) -> CpuStorage {
         DType::U32 => CpuStorage::U32(cast_vec(src)),
         DType::I64 => CpuStorage::I64(cast_vec(src)),
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn has_avx2() -> bool {
-    std::is_x86_feature_detected!("avx2")
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -197,67 +193,65 @@ mod wasm_simd {
     use half::f16;
     use std::arch::wasm32::*;
 
-    pub(super) fn u8_to_f32(src: &[u8], dst: &mut [f32]) -> usize {
-        let ((s16, _), (d16, _)) = (src.as_chunks::<16>(), dst.as_chunks_mut::<16>());
-        for (sc, dc) in s16.iter().zip(d16.iter_mut()) {
-            // SAFETY: `sc` is `[u8; 16]` and `dc` is `[f32; 16]`.
-            unsafe {
-                let b = v128_load(sc.as_ptr() as *const v128);
-                let (lo16, hi16, o) =
-                    (u16x8_extend_low_u8x16(b), u16x8_extend_high_u8x16(b), dc.as_mut_ptr());
-                v128_store(o as *mut v128, f32x4_convert_u32x4(u32x4_extend_low_u16x8(lo16)));
-                v128_store(o.add(4) as *mut v128, f32x4_convert_u32x4(u32x4_extend_high_u16x8(lo16)));
-                v128_store(o.add(8) as *mut v128, f32x4_convert_u32x4(u32x4_extend_low_u16x8(hi16)));
-                v128_store(o.add(12) as *mut v128, f32x4_convert_u32x4(u32x4_extend_high_u16x8(hi16)));
+    macro_rules! wasm_chunks {
+        ($src:expr, $dst:expr, $n:literal, |$sc:ident, $dc:ident| $body:block) => {{
+            let ((sc, _), (dc, _)) = ($src.as_chunks::<$n>(), $dst.as_chunks_mut::<$n>());
+            for ($sc, $dc) in sc.iter().zip(dc.iter_mut()) {
+                // SAFETY: `$sc` and `$dc` are fixed-size arrays of `$n` elements.
+                unsafe { $body }
             }
-        }
-        s16.len() * 16
+            sc.len() * $n
+        }};
+    }
+
+    pub(super) fn u8_to_f32(src: &[u8], dst: &mut [f32]) -> usize {
+        wasm_chunks!(src, dst, 16, |sc, dc| {
+            let b = v128_load(sc.as_ptr() as *const v128);
+            let (lo, hi, o) = (u16x8_extend_low_u8x16(b), u16x8_extend_high_u8x16(b), dc.as_mut_ptr());
+            let vs = [
+                u32x4_extend_low_u16x8(lo),
+                u32x4_extend_high_u16x8(lo),
+                u32x4_extend_low_u16x8(hi),
+                u32x4_extend_high_u16x8(hi),
+            ];
+            for (k, v) in vs.into_iter().enumerate() {
+                v128_store(o.add(4 * k) as *mut v128, f32x4_convert_u32x4(v));
+            }
+        })
     }
 
     pub(super) fn f32_to_u8(src: &[f32], dst: &mut [u8]) -> usize {
         let (zero, max255) = (f32x4_splat(0.0), f32x4_splat(255.0));
-        let ((s16, _), (d16, _)) = (src.as_chunks::<16>(), dst.as_chunks_mut::<16>());
-        for (sc, dc) in s16.iter().zip(d16.iter_mut()) {
-            // SAFETY: `sc` is `[f32; 16]` and `dc` is `[u8; 16]`.
-            unsafe {
-                let p = sc.as_ptr();
-                let cvt = |off| {
-                    i32x4_trunc_sat_f32x4(f32x4_pmin(
-                        max255,
-                        f32x4_pmax(zero, v128_load(p.add(off) as *const v128)),
-                    ))
-                };
-                v128_store(
-                    dc.as_mut_ptr() as *mut v128,
-                    u8x16_narrow_i16x8(
-                        i16x8_narrow_i32x4(cvt(0), cvt(4)),
-                        i16x8_narrow_i32x4(cvt(8), cvt(12)),
-                    ),
-                );
-            }
-        }
-        s16.len() * 16
+        wasm_chunks!(src, dst, 16, |sc, dc| {
+            let p = sc.as_ptr();
+            let cvt = |off| {
+                i32x4_trunc_sat_f32x4(f32x4_pmin(
+                    max255,
+                    f32x4_pmax(zero, v128_load(p.add(off) as *const v128)),
+                ))
+            };
+            let out =
+                u8x16_narrow_i16x8(i16x8_narrow_i32x4(cvt(0), cvt(4)), i16x8_narrow_i32x4(cvt(8), cvt(12)));
+            v128_store(dc.as_mut_ptr() as *mut v128, out);
+        })
     }
 
     pub(super) fn u32_to_f32(src: &[u32], dst: &mut [f32]) -> usize {
-        let ((s4, _), (d4, _)) = (src.as_chunks::<4>(), dst.as_chunks_mut::<4>());
-        for (sc, dc) in s4.iter().zip(d4.iter_mut()) {
-            // SAFETY: `sc` is `[u32; 4]` and `dc` is `[f32; 4]`.
-            unsafe {
-                v128_store(
-                    dc.as_mut_ptr() as *mut v128,
-                    f32x4_convert_u32x4(v128_load(sc.as_ptr() as *const v128)),
-                )
-            };
-        }
-        s4.len() * 4
+        wasm_chunks!(src, dst, 4, |sc, dc| {
+            v128_store(
+                dc.as_mut_ptr() as *mut v128,
+                f32x4_convert_u32x4(v128_load(sc.as_ptr() as *const v128)),
+            );
+        })
     }
 
     #[inline(always)]
     fn f16x4_to_f32x4(h32: v128) -> v128 {
-        let sign = u32x4_shl(v128_and(h32, u32x4_splat(0x8000)), 16);
-        let exp = v128_and(u32x4_shr(h32, 10), u32x4_splat(0x1F));
-        let mant = v128_and(h32, u32x4_splat(0x03FF));
+        let (sign, exp, mant) = (
+            u32x4_shl(v128_and(h32, u32x4_splat(0x8000)), 16),
+            v128_and(u32x4_shr(h32, 10), u32x4_splat(0x1F)),
+            v128_and(h32, u32x4_splat(0x03FF)),
+        );
         let norm =
             v128_or(sign, v128_or(u32x4_shl(u32x4_add(exp, u32x4_splat(112)), 23), u32x4_shl(mant, 13)));
         let sub =
@@ -290,30 +284,22 @@ mod wasm_simd {
     }
 
     pub(super) fn f16_to_f32(src: &[f16], dst: &mut [f32]) -> usize {
-        let ((s8, _), (d8, _)) = (src.as_chunks::<8>(), dst.as_chunks_mut::<8>());
-        for (sc, dc) in s8.iter().zip(d8.iter_mut()) {
-            // SAFETY: `sc` is `[f16; 8]` (16 bytes) and `dc` is `[f32; 8]` (32 bytes).
-            unsafe {
-                let (h, dp) = (v128_load(sc.as_ptr() as *const v128), dc.as_mut_ptr());
-                v128_store(dp as *mut v128, f16x4_to_f32x4(u32x4_extend_low_u16x8(h)));
-                v128_store(dp.add(4) as *mut v128, f16x4_to_f32x4(u32x4_extend_high_u16x8(h)));
-            }
-        }
-        s8.len() * 8
+        wasm_chunks!(src, dst, 8, |sc, dc| {
+            let (h, dp) = (v128_load(sc.as_ptr() as *const v128), dc.as_mut_ptr());
+            v128_store(dp as *mut v128, f16x4_to_f32x4(u32x4_extend_low_u16x8(h)));
+            v128_store(dp.add(4) as *mut v128, f16x4_to_f32x4(u32x4_extend_high_u16x8(h)));
+        })
     }
 
     pub(super) fn f32_to_f16(src: &[f32], dst: &mut [f16]) -> usize {
-        let ((s8, _), (d8, _)) = (src.as_chunks::<8>(), dst.as_chunks_mut::<8>());
-        for (sc, dc) in s8.iter().zip(d8.iter_mut()) {
-            // SAFETY: `sc` is `[f32; 8]` (32 bytes) and `dc` is `[f16; 8]` (16 bytes).
-            unsafe {
-                let sp = sc.as_ptr();
-                let lo = f32x4_to_f16x4(v128_load(sp as *const v128));
-                let hi = f32x4_to_f16x4(v128_load(sp.add(4) as *const v128));
-                v128_store(dc.as_mut_ptr() as *mut v128, u16x8_shuffle::<0, 2, 4, 6, 8, 10, 12, 14>(lo, hi));
-            }
-        }
-        s8.len() * 8
+        wasm_chunks!(src, dst, 8, |sc, dc| {
+            let sp = sc.as_ptr();
+            let (lo, hi) = (
+                f32x4_to_f16x4(v128_load(sp as *const v128)),
+                f32x4_to_f16x4(v128_load(sp.add(4) as *const v128)),
+            );
+            v128_store(dc.as_mut_ptr() as *mut v128, u16x8_shuffle::<0, 2, 4, 6, 8, 10, 12, 14>(lo, hi));
+        })
     }
 }
 
@@ -345,11 +331,7 @@ fn par_map_slice<S: Copy + Send + Sync, D: Send>(
     out: &mut [D],
     f: impl Fn(&[S], &mut [D]) + Sync,
 ) {
-    if src.len() >= PAR_MIN {
-        par_chunks(out, CHUNK, &|c, chunk| f(&src[c * CHUNK..c * CHUNK + chunk.len()], chunk));
-    } else {
-        f(src, out);
-    }
+    run_par_chunks(out, CHUNK, src.len() >= PAR_MIN, |c, ch| f(&src[c * CHUNK..c * CHUNK + ch.len()], ch));
 }
 
 fn map_to_f32<S: Copy + Send + Sync>(src: &[S], f: impl Fn(&[S], &mut [f32]) + Sync) -> Vec<f32> {

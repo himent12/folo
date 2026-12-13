@@ -96,23 +96,20 @@ pub(super) fn dot_stride2_wasm(g: &[f32], x: &[f32]) -> f32 {
 
 /// 8-wide Wasm SIMD128 row update `dst[i] += wv * src[i]`, bitwise identical to scalar `*d += wv * s`.
 pub(super) fn mul_add_row_wasm(dst: &mut [f32], src: &[f32], wv: f32) {
-    assert_eq!(dst.len(), src.len());
-    let w = f32x4_splat(wv);
-    let step4 = |dp: *mut f32, sp: *const f32| unsafe {
-        v128_store(
-            dp as *mut v128,
-            f32x4_add(v128_load(dp as *const v128), f32x4_mul(w, v128_load(sp as *const v128))),
-        );
+    let n = dst.len();
+    assert_eq!(n, src.len());
+    let (w, dp, sp) = (f32x4_splat(wv), dst.as_mut_ptr(), src.as_ptr());
+    // SAFETY: `off + 4 <= n`, lengths asserted above.
+    let done = unsafe {
+        crate::cpu::simd_step_2x!(n, 4, |off| {
+            let p = dp.add(off) as *mut v128;
+            v128_store(
+                p,
+                f32x4_add(v128_load(p as *const v128), f32x4_mul(w, v128_load(sp.add(off) as *const v128))),
+            );
+        })
     };
-    let ((d8, d_rem), (s8, s_rem)) = (dst.as_chunks_mut::<8>(), src.as_chunks::<8>());
-    for (dc, sc) in d8.iter_mut().zip(s8) {
-        // SAFETY: `dc` and `sc` are `[f32; 8]`.
-        step4(dc.as_mut_ptr(), sc.as_ptr());
-        unsafe { step4(dc.as_mut_ptr().add(4), sc.as_ptr().add(4)) };
-    }
-    let ((d4, d_tail), (s4, s_tail)) = (d_rem.as_chunks_mut::<4>(), s_rem.as_chunks::<4>());
-    d4.iter_mut().zip(s4).for_each(|(dc, sc)| step4(dc.as_mut_ptr(), sc.as_ptr()));
-    d_tail.iter_mut().zip(s_tail).for_each(|(d, &s)| *d += wv * s);
+    dst[done..].iter_mut().zip(&src[done..]).for_each(|(d, &s)| *d += wv * s);
 }
 
 /// 4-wide Wasm SIMD128 stride-2 scatter update `dst[2 * k] += wv * src[k]`, preserving odd elements bit-for-bit.
