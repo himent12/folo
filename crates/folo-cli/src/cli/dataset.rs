@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand, ValueEnum};
 
 use super::SplitArg;
+use super::bounds::define_args;
 
 /// `folo dataset`.
 #[derive(Debug, Subcommand)]
@@ -67,7 +68,6 @@ pub enum ClassNormalizeArg {
     #[value(name = "case-and-whitespace")]
     CaseAndWhitespace,
 }
-
 impl_enum_from!(ClassNormalizeArg => folo_data::ClassNormalize { Exact, CaseAndWhitespace });
 
 /// How splits from input datasets are combined during `folo dataset merge`.
@@ -95,7 +95,6 @@ pub enum CollisionArg {
     #[value(name = "always-prefix")]
     AlwaysPrefix,
 }
-
 impl_enum_from!(CollisionArg => folo_data::CollisionPolicy { PrefixOnCollision, AlwaysPrefix });
 
 /// `folo dataset check`.
@@ -201,29 +200,25 @@ pub struct ConvertArgs {
     pub from: FormatArg,
 }
 
-/// `folo dataset split`.
-#[derive(Debug, Args)]
-pub struct SplitArgs {
-    /// Dataset to split: a folder (YOLO, COCO or Pascal VOC), data.yaml, COCO .json or Pascal VOC .xml.
-    pub path: PathBuf,
-    /// Output folder (created; must be empty if it exists).
-    #[arg(long, value_name = "DIR")]
-    pub out: PathBuf,
-    /// Fraction of images assigned to `val` [0..=1] (train receives `1 - val - test`).
-    #[arg(long, value_name = "RATIO")]
-    pub val: f64,
-    /// Fraction of images assigned to `test` [0..=1].
-    #[arg(long, value_name = "RATIO", default_value_t = 0.0)]
-    pub test: f64,
-    /// RNG seed for deterministic multi-label stratification.
-    #[arg(long, default_value_t = 0)]
-    pub seed: u64,
-    /// Format of the input.
-    #[arg(long, value_enum, default_value_t = FormatArg::Auto)]
-    pub from: FormatArg,
-    /// Target format [default: the input dataset's format].
-    #[arg(long, value_enum)]
-    pub to: Option<TargetFormatArg>,
+define_args! {
+    /// `folo dataset split`.
+    pub struct SplitArgs {
+        /// Dataset to split: a folder (YOLO, COCO or Pascal VOC), data.yaml, COCO .json or Pascal VOC .xml.
+        pub path: PathBuf,
+        /// Output folder (created; must be empty if it exists).
+        #[arg(long, value_name = "DIR")]
+        pub out: PathBuf,
+        /// Fraction of images assigned to `val` [0..=1] (train receives `1 - val - test`).
+        #[arg(long, value_name = "RATIO")]
+        pub val: f64,
+        /// Fraction of images assigned to `test` [0..=1].
+        #[arg(long, value_name = "RATIO", default_value_t = 0.0)]
+        pub test: f64,
+        /// RNG seed for deterministic multi-label stratification.
+        #[arg(long, default_value_t = 0)]
+        pub seed: u64,
+        @ds_from_to,
+    }
 }
 
 /// `folo dataset merge`.
@@ -270,68 +265,39 @@ pub struct MergeArgs {
     pub prefix: Vec<String>,
 }
 
-/// `folo dataset filter`.
-#[derive(Debug, Args)]
-pub struct FilterArgs {
-    /// Dataset to filter: a folder (YOLO, COCO or Pascal VOC), data.yaml, COCO .json or Pascal VOC .xml.
-    pub path: PathBuf,
-    /// Output dataset folder (created; must be empty if it exists).
-    #[arg(long, value_name = "DIR")]
-    pub out: PathBuf,
-    /// Format of the input.
-    #[arg(long, value_enum, default_value_t = FormatArg::Auto)]
-    pub from: FormatArg,
-    /// Target format [default: the input dataset's format].
-    #[arg(long, value_enum)]
-    pub to: Option<TargetFormatArg>,
-    /// Keep only boxes of these class names (whitelist; comma-separated or repeatable).
-    #[arg(long = "include-class", value_name = "NAME", value_delimiter = ',')]
-    pub include_class: Vec<String>,
-    /// Drop boxes of these class names (blacklist, applied after --include-class; comma-separated or repeatable).
-    #[arg(long = "exclude-class", value_name = "NAME", value_delimiter = ',')]
-    pub exclude_class: Vec<String>,
-    /// How class names in --include-class / --exclude-class are matched against the dataset's classes.
-    #[arg(long, value_enum, default_value_t = ClassNormalizeArg::Exact)]
-    pub normalize: ClassNormalizeArg,
-    /// Keep the full original class list and IDs instead of compacting to retained classes.
-    #[arg(long)]
-    pub keep_all_classes: bool,
-    /// Keep only these splits (`train`, `val`, `test`; comma-separated or repeatable).
-    #[arg(long = "split", value_enum, value_delimiter = ',')]
-    pub split: Vec<SplitArg>,
-    /// Minimum normalised box area `w * h` in [0..=1] (inclusive).
-    #[arg(long, value_name = "AREA")]
-    pub min_box_area: Option<f32>,
-    /// Maximum normalised box area `w * h` in [0..=1] (inclusive).
-    #[arg(long, value_name = "AREA")]
-    pub max_box_area: Option<f32>,
-    /// Minimum box width in pixels [>= 0] (inclusive).
-    #[arg(long, value_name = "PX")]
-    pub min_box_width: Option<f32>,
-    /// Maximum box width in pixels [>= 0] (inclusive).
-    #[arg(long, value_name = "PX")]
-    pub max_box_width: Option<f32>,
-    /// Minimum box height in pixels [>= 0] (inclusive).
-    #[arg(long, value_name = "PX")]
-    pub min_box_height: Option<f32>,
-    /// Maximum box height in pixels [>= 0] (inclusive).
-    #[arg(long, value_name = "PX")]
-    pub max_box_height: Option<f32>,
-    /// Minimum image width in pixels [>= 1] (inclusive).
-    #[arg(long, value_name = "PX")]
-    pub min_image_width: Option<u32>,
-    /// Maximum image width in pixels [>= 1] (inclusive).
-    #[arg(long, value_name = "PX")]
-    pub max_image_width: Option<u32>,
-    /// Minimum image height in pixels [>= 1] (inclusive).
-    #[arg(long, value_name = "PX")]
-    pub min_image_height: Option<u32>,
-    /// Maximum image height in pixels [>= 1] (inclusive).
-    #[arg(long, value_name = "PX")]
-    pub max_image_height: Option<u32>,
-    /// Remove images that have zero surviving boxes after filtering.
-    #[arg(long)]
-    pub drop_empty_images: bool,
+define_args! {
+    /// `folo dataset filter`.
+    pub struct FilterArgs {
+        /// Dataset to filter: a folder (YOLO, COCO or Pascal VOC), data.yaml, COCO .json or Pascal VOC .xml.
+        pub path: PathBuf,
+        /// Output dataset folder (created; must be empty if it exists).
+        #[arg(long, value_name = "DIR")]
+        pub out: PathBuf,
+        @ds_from_to,
+        /// Keep only boxes of these class names (whitelist; comma-separated or repeatable).
+        #[arg(long = "include-class", value_name = "NAME", value_delimiter = ',')]
+        pub include_class: Vec<String>,
+        /// Drop boxes of these class names (blacklist, applied after --include-class; comma-separated or repeatable).
+        #[arg(long = "exclude-class", value_name = "NAME", value_delimiter = ',')]
+        pub exclude_class: Vec<String>,
+        /// How class names in --include-class / --exclude-class are matched against the dataset's classes.
+        #[arg(long, value_enum, default_value_t = ClassNormalizeArg::Exact)]
+        pub normalize: ClassNormalizeArg,
+        /// Keep the full original class list and IDs instead of compacting to retained classes.
+        #[arg(long)]
+        pub keep_all_classes: bool,
+        /// Keep only these splits (`train`, `val`, `test`; comma-separated or repeatable).
+        #[arg(long = "split", value_enum, value_delimiter = ',')]
+        pub split: Vec<SplitArg>,
+        @minmax(min_box_area, max_box_area, "AREA", f32, "normalised box area `w * h` in [0..=1] (inclusive)"),
+        @minmax(min_box_width, max_box_width, "PX", f32, "box width in pixels [>= 0] (inclusive)"),
+        @minmax(min_box_height, max_box_height, "PX", f32, "box height in pixels [>= 0] (inclusive)"),
+        @minmax(min_image_width, max_image_width, "PX", u32, "image width in pixels [>= 1] (inclusive)"),
+        @minmax(min_image_height, max_image_height, "PX", u32, "image height in pixels [>= 1] (inclusive)"),
+        /// Remove images that have zero surviving boxes after filtering.
+        #[arg(long)]
+        pub drop_empty_images: bool,
+    }
 }
 
 /// Export format of `folo dataset export`.
@@ -353,7 +319,6 @@ pub enum CocoImageModeArg {
     /// Do not copy or link images; reference source images in place via relative paths from `<out>/annotations/`.
     Reference,
 }
-
 impl_enum_from!(CocoImageModeArg => folo_data::convert::CocoImageMode { Copy, Link, Reference });
 
 /// `folo dataset export`.
@@ -395,16 +360,20 @@ mod tests {
         let mut cmd = Cli::command();
         let synth = cmd.find_subcommand_mut("dataset").unwrap().find_subcommand_mut("synth").unwrap();
         let help = synth.render_long_help().to_string();
-        assert!(help.contains("[default: circle,square,triangle]"), "{help}");
-        assert!(help.contains("Comma-separated"), "{help}");
+        assert!(
+            help.contains("[default: circle,square,triangle]") && help.contains("Comma-separated"),
+            "{help}"
+        );
 
-        let parsed = Cli::try_parse_from(["folo", "dataset", "synth", "out"]).unwrap();
-        let Command::Dataset(DatasetCommand::Synth(args)) = parsed.command else { panic!("expected synth") };
-        assert_eq!(args.classes, ["circle", "square", "triangle"]);
-
-        let custom =
-            Cli::try_parse_from(["folo", "dataset", "synth", "out", "--classes", "circle,square"]).unwrap();
-        let Command::Dataset(DatasetCommand::Synth(args)) = custom.command else { panic!("expected synth") };
-        assert_eq!(args.classes, ["circle", "square"]);
+        for (argv, want) in [
+            (&["folo", "dataset", "synth", "out"][..], &["circle", "square", "triangle"][..]),
+            (&["folo", "dataset", "synth", "out", "--classes", "circle,square"], &["circle", "square"]),
+        ] {
+            let Command::Dataset(DatasetCommand::Synth(args)) = Cli::try_parse_from(argv).unwrap().command
+            else {
+                panic!("expected synth")
+            };
+            assert_eq!(args.classes, want);
+        }
     }
 }

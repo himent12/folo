@@ -4,19 +4,16 @@ use std::process::Stdio;
 
 use serde_json::json;
 
-use super::common::DEFAULT_TIMEOUT;
-use super::harness::{ALL_TOOLS, assert_match, folo_cmd, spawn_old, spawn_serve, varr, vs, vstr};
+use super::harness::{ALL_TOOLS, assert_match, folo_cmd, spawn_old, spawn_serve_with, varr, vs, vstr};
 
 #[test]
 fn proxy_mode_forwards_to_folo_serve() {
-    let mut srv = folo_cmd();
-    srv.args(["serve", "--mock", "--port", "0", "--json"]).env("RUST_LOG", "warn");
-    let served = spawn_serve(srv, DEFAULT_TIMEOUT, false);
+    let served = spawn_serve_with(&["--mock", "--port", "0", "--json"], &[], false);
     let url = served.url.as_str();
 
     let mut c = spawn_old(&["--server", url]);
     c.check_tools(&ALL_TOOLS);
-    assert_match(&c.chk("folo_info", json!({})), json!({"mode": "proxy", "server": url}));
+    assert_match(&c.chk0("folo_info"), json!({"mode": "proxy", "server": url}));
     assert_match(&c.chk("list_datasets", json!({"limit": 1})), json!({"total": 3, "next_cursor": "o1"}));
     c.chk("get_dataset", json!({"dataset_id": "ds_7c2f"}));
     let imgs = c.chk("list_dataset_images", json!({"dataset_id": "ds_7c2f", "split": "test", "limit": 2}));
@@ -40,7 +37,7 @@ fn proxy_mode_forwards_to_folo_serve() {
 
     let offers = c.chk("cloud_offers", json!({"connection_id": "cc_4d2a", "refresh": true}));
     assert!(varr(&offers["offers"]).len() > 1);
-    let seeded = c.chk("cloud_instances", json!({}))["instances"][0]["id"].clone();
+    let seeded = c.chk0("cloud_instances")["instances"][0]["id"].clone();
     c.chk("cloud_terminate", json!({"instance_id": seeded}));
     c.tool_error("cloud_terminate", json!({"instance_id": "ci_none"}), "instance_not_found");
 
@@ -53,8 +50,12 @@ fn proxy_mode_forwards_to_folo_serve() {
     assert_eq!(r, json!({"run_id": q2["run_id"], "status": "queued", "queue_position": 1}));
     assert_eq!(c.chk("run_status", json!({"run_id": q1["run_id"]}))["queue_position"], 2);
     assert_eq!(c.chk("reorder_run", json!({"run_id": q2["run_id"], "position": 2}))["queue_position"], 2);
-    c.tool_error("reorder_run", json!({"run_id": "run_2b02", "action": "top"}), "run_not_queued");
-    c.tool_error("reorder_run", json!({"run_id": q1["run_id"]}), "invalid_arguments");
+    c.tool_errors(&[
+        ("reorder_run", json!({"run_id": "run_2b02", "action": "top"}), "run_not_queued"),
+        ("reorder_run", json!({"run_id": q1["run_id"]}), "invalid_arguments"),
+        ("export", json!({"model_id": "m_31aa", "format": "folo-f16", "decode": true}), "invalid_arguments"),
+        ("get_dataset", json!({"dataset_id": "nope"}), "dataset_not_found"),
+    ]);
     for q in [&q1, &q2] {
         c.chk("stop_run", json!({"run_id": q["run_id"]}));
     }
@@ -62,12 +63,6 @@ fn proxy_mode_forwards_to_folo_serve() {
     c.chk("export", json!({"model_id": "m_31aa", "format": "folo-f16"}));
     let x = c.chk("export", json!({"model_id": "m_31aa", "format": "onnx", "half": true}));
     assert!(vs(&x["path"]).ends_with("f16.onnx"));
-    c.tool_error(
-        "export",
-        json!({"model_id": "m_31aa", "format": "folo-f16", "decode": true}),
-        "invalid_arguments",
-    );
-    c.tool_error("get_dataset", json!({"dataset_id": "nope"}), "dataset_not_found");
 
     let kept = c.chk("train", json!({"dataset_id": "ds_5a1e", "epochs": 100}));
     c.finish();
@@ -80,14 +75,15 @@ fn proxy_mode_forwards_to_folo_serve() {
 #[test]
 fn proxy_mode_sends_the_token() {
     const SECRET: &str = "mcp-s3cret";
-    let mut srv = folo_cmd();
-    srv.args(["serve", "--mock", "--port", "0", "--json"]).env("FOLO_TOKEN", SECRET);
-    srv.env("RUST_LOG", "folo_server=debug,tower_http=trace");
-    let mut served = spawn_serve(srv, DEFAULT_TIMEOUT, true);
+    let mut served = spawn_serve_with(
+        &["--mock", "--port", "0", "--json"],
+        &[("FOLO_TOKEN", SECRET), ("RUST_LOG", "folo_server=debug,tower_http=trace")],
+        true,
+    );
     assert!(served.listening["token"] == true && !served.first_line.contains(SECRET));
 
     let mut c = spawn_old(&["--server", &served.url, "--token", SECRET]);
-    assert_eq!(c.ok("list_datasets", json!({}))["total"], 3);
+    assert_eq!(c.ok0("list_datasets")["total"], 3);
     c.finish();
     let mut c = spawn_old(&["--server", &served.url]);
     assert!(vs(&c.tool_error("list_datasets", json!({}), "unauthorized")["hint"]).contains("--token"));

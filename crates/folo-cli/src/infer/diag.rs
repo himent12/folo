@@ -175,15 +175,16 @@ pub(super) fn compute(
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+
     use super::*;
     use crate::output::ExitCode;
-    use clap::Parser;
 
     #[test]
     fn check_diag_args_validates_thresholds_and_worst() {
         let parse = |extra: &[&str]| {
-            let mut argv = vec!["folo", "val", "--model", "m", "--data", "d"];
-            argv.extend_from_slice(extra);
+            let argv =
+                ["folo", "val", "--model", "m", "--data", "d"].into_iter().chain(extra.iter().copied());
             let crate::cli::Command::Val(v) = crate::cli::Cli::try_parse_from(argv).unwrap().command else {
                 panic!()
             };

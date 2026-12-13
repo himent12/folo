@@ -2,6 +2,123 @@
 
 use serde_json::{Map, Value, json};
 
+/// Generates a `pub const fn` mapping every variant of a CLI `ValueEnum` to a value.
+macro_rules! impl_enum_map {
+    ($ty:ty, $doc:literal, $fn_name:ident -> $ret:ty { $($v:ident => $out:expr),+ $(,)? }) => {
+        impl $ty {
+            #[doc = $doc]
+            pub const fn $fn_name(self) -> $ret { match self { $(Self::$v => $out,)+ } }
+        }
+    };
+}
+pub(super) use impl_enum_map;
+
+/// Generates a server-connection `Args` struct (`BenchServerArgs`, `LabelServerArgs`) with its exact `data_dir` doc.
+macro_rules! define_server_args {
+    ($struct_doc:literal, $name:ident, $data_dir_doc:literal) => {
+        #[doc = $struct_doc]
+        #[derive(Debug, clap::Args)]
+        pub struct $name {
+            #[doc = $data_dir_doc]
+            #[arg(long, env = "FOLO_DATA_DIR")]
+            pub data_dir: Option<std::path::PathBuf>,
+            /// Use the `folo serve` at this URL (e.g. http://127.0.0.1:7878) instead of the data dir.
+            #[arg(long, env = "FOLO_SERVER", value_name = "URL", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+            pub server: Option<String>,
+            /// The token that `folo serve` was started with (`--token`).
+            #[arg(long, env = "FOLO_TOKEN", hide_env_values = true, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+            pub token: Option<String>,
+            /// PEM CA certificate file to trust when connecting to an https:// `folo serve` (for self-signed or private-CA
+            /// certificates).
+            #[arg(long = "tls-ca", env = "FOLO_TLS_CA", value_name = "PATH")]
+            pub tls_ca: Option<std::path::PathBuf>,
+        }
+    };
+}
+pub(super) use define_server_args;
+
+/// Defines a flat `#[derive(Debug, clap::Args)]` struct with reusable `@preset` field blocks so callers keep flat
+/// field access and `folo describe` keeps exact field order and help text.
+#[rustfmt::skip]
+macro_rules! define_args {
+    ($(#[$smeta:meta])* pub struct $name:ident { $($body:tt)* }) => {
+        $crate::cli::bounds::define_args!(@munch [$(#[$smeta])*] $name [] $($body)*);
+    };
+    (@munch [$($smeta:tt)*] $name:ident [$($acc:tt)*]) => {
+        #[derive(Debug, clap::Args)] $($smeta)* pub struct $name { $($acc)* }
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @device, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Device: `auto`, `cpu`, `gpu`, or `gpu:<n>`."] #[arg(long, default_value = "auto")] pub device: String,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @amp, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Enable mixed-precision training (`f16` autocast + `GradScaler`; requires GPU tensor cores)."] #[arg(long)] pub amp: bool,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @seed, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Master deterministic RNG seed."] #[arg(long, default_value_t = 0)] pub seed: u64,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @val_fraction, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Fraction of episodes assigned to the `val` split [0..=1]."] #[arg(long, default_value_t = 0.2)] pub val_fraction: f32,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @synth_counts, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Total episodes to generate across `train` and `val` [>= 1]."] #[arg(long, default_value_t = 32)] pub episodes: usize, #[doc = "Maximum rollout steps per episode [>= 1]."] #[arg(long, default_value_t = 32)] pub steps: u32,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @synth_policy, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Scripted policy driving episode rollouts."] #[arg(long, value_enum, default_value_t = $crate::cli::WorldPolicyArg::Mixed)] pub policy: $crate::cli::WorldPolicyArg,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @discount_term, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Per-step reward discount factor in (0, 1]."] #[arg(long, default_value_t = 0.99)] pub discount: f64, #[doc = "Non-negative penalty subtracted proportionally to predicted termination probability [>= 0]."] #[arg(long, default_value_t = 0.0)] pub terminal_penalty: f64,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @world_data, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "World dataset folder or `world.yaml` path."] #[arg(long, value_name = "DIR")] pub data: std::path::PathBuf,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @world_src_out, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Source world dataset folder or `world.yaml` path."] #[arg(long, value_name = "DIR")] pub data: std::path::PathBuf, #[doc = "Output dataset folder (must not exist or be empty)."] #[arg(long, value_name = "DIR")] pub out: std::path::PathBuf,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @world_cache, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Training episode frame cache mode (`none` or `ram`)."] #[arg(long, value_enum, default_value_t = $crate::cli::WorldCacheArg::None)] pub cache: $crate::cli::WorldCacheArg,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @world_model, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Path to a `.folo` (`TaskKind::World`) weights or checkpoint file."] #[arg(long, value_name = "PATH")] pub model: std::path::PathBuf,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @world_vae, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Path to the matching `.folo` (`world-vae`) codec (required for latent-space world models)."] #[arg(long, value_name = "PATH")] pub vae: Option<std::path::PathBuf>,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @world_ode, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "ODE solver override [default: the model's stored default solver]."] #[arg(long, value_enum)] pub solver: Option<$crate::cli::WorldSolverArg>, #[doc = "ODE denoising steps per frame override [>= 1] [default: the model's stored default]."] #[arg(long)] pub denoise_steps: Option<usize>,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @world_ode_full, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)*] @world_ode, #[doc = "ODE flow-time schedule (`uniform`, `cosine`, or `shifted:<S>` with finite `S > 0`)."] #[arg(long, value_name = "SPEC", default_value = "uniform")] pub schedule: String, #[doc = "Classifier-free guidance scale [>= 0] (`1.0` disables CFG)."] #[arg(long, default_value_t = 1.0)] pub cfg: f32, #[doc = "CFG variance-rescaling strength `phi` in `[0..=1]` (`0` disables; active when `--cfg != 1`)."] #[arg(long, value_name = "F32", default_value_t = 0.0)] pub cfg_rescale: f32, $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @omni_model, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Path to a `.folo` (`folo.task = \"omni\"`) weights or checkpoint file."] #[arg(long, value_name = "PATH")] pub model: std::path::PathBuf,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @omni_ode, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "ODE solver override (`euler`, `midpoint`, or `heun`) [default: the model's stored default solver]."] #[arg(long, value_enum)] pub solver: Option<$crate::cli::WorldSolverArg>, #[doc = "ODE denoising steps per frame override [>= 1] [default: the model's stored default]."] #[arg(long, value_name = "K")] pub denoise_steps: Option<usize>,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @omni_tc, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Request hardware GPU cooperative-matrix tensor cores before initializing the GPU backend."] #[arg(long)] pub tensor_cores: bool,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @ds_from_to, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = "Format of the input."] #[arg(long, value_enum, default_value_t = $crate::cli::FormatArg::Auto)] pub from: $crate::cli::FormatArg, #[doc = "Target format [default: the input dataset's format]."] #[arg(long, value_enum)] pub to: Option<$crate::cli::TargetFormatArg>,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] @minmax($lo:ident, $hi:ident, $vn:literal, $ty:ty, $desc:literal), $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* #[doc = concat!("Minimum ", $desc, ".")] #[arg(long, value_name = $vn, help = concat!("Minimum ", $desc))] pub $lo: Option<$ty>, #[doc = concat!("Maximum ", $desc, ".")] #[arg(long, value_name = $vn, help = concat!("Maximum ", $desc))] pub $hi: Option<$ty>,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] $(#[$fmeta:meta])* pub $f:ident : $ty:ty, $($r:tt)*) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* $(#[$fmeta])* pub $f: $ty,] $($r)*);
+    };
+    (@munch [$($m:tt)*] $n:ident [$($a:tt)*] $(#[$fmeta:meta])* pub $f:ident : $ty:ty) => {
+        $crate::cli::bounds::define_args!(@munch [$($m)*] $n [$($a)* $(#[$fmeta])* pub $f: $ty,]);
+    };
+}
+pub(super) use define_args;
+
+macro_rules! cmd_table {
+    ($( $cmd:literal => { $( [ $( $arg:literal ),+ $(,)? ] : $val:expr ),* $(,)? } ),* $(,)?) => {
+        &[ $( $( $( ($cmd, $arg, $val), )+ )* )* ]
+    };
+}
+
 /// A numeric bound value (unsigned integer or finite float) serialized without spurious `.0` on integers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BoundValue {
@@ -92,40 +209,24 @@ impl NumericBounds {
     /// Whether an unsigned integer value satisfies these bounds.
     pub fn contains_u64(self, v: u64) -> bool {
         let min_ok = self.min.is_none_or(|b| match b {
-            BoundValue::Int(lo) => {
-                if self.min_inclusive {
-                    v >= lo
-                } else {
-                    v > lo
-                }
-            }
+            BoundValue::Int(lo) => v > lo || (self.min_inclusive && v == lo),
             BoundValue::Float(lo) if !lo.is_finite() => false,
             BoundValue::Float(lo) if lo < 0.0 => true,
             BoundValue::Float(0.0) => self.min_inclusive || v > 0,
             BoundValue::Float(lo) => {
-                let floor = lo.floor();
-                floor < u64::MAX as f64 && {
-                    let k = floor as u64;
-                    if lo == floor && self.min_inclusive { v >= k } else { v > k }
-                }
+                let f = lo.floor();
+                f < u64::MAX as f64
+                    && if lo == f && self.min_inclusive { v >= f as u64 } else { v > f as u64 }
             }
         });
         let max_ok = self.max.is_none_or(|b| match b {
-            BoundValue::Int(hi) => {
-                if self.max_inclusive {
-                    v <= hi
-                } else {
-                    v < hi
-                }
-            }
+            BoundValue::Int(hi) => v < hi || (self.max_inclusive && v == hi),
             BoundValue::Float(hi) if !hi.is_finite() || hi < 0.0 => false,
             BoundValue::Float(0.0) => self.max_inclusive && v == 0,
             BoundValue::Float(hi) => {
-                let floor = hi.floor();
-                floor >= u64::MAX as f64 || {
-                    let k = floor as u64;
-                    if hi == floor && !self.max_inclusive { v < k } else { v <= k }
-                }
+                let f = hi.floor();
+                f >= u64::MAX as f64
+                    || if hi == f && !self.max_inclusive { v < f as u64 } else { v <= f as u64 }
             }
         });
         min_ok && max_ok && self.multiple_of.is_none_or(|step| step > 0 && v.is_multiple_of(step))
@@ -133,18 +234,16 @@ impl NumericBounds {
 
     /// Whether a finite floating-point value satisfies these bounds (`NaN` and infinities always fail).
     pub fn contains_f64(self, v: f64) -> bool {
-        if !v.is_finite() {
-            return false;
-        }
-        let min_ok = self.min.is_none_or(|b| {
-            let lo = b.as_f64();
-            lo.is_finite() && if self.min_inclusive { v >= lo } else { v > lo }
-        });
-        let max_ok = self.max.is_none_or(|b| {
-            let hi = b.as_f64();
-            hi.is_finite() && if self.max_inclusive { v <= hi } else { v < hi }
-        });
-        min_ok && max_ok && self.multiple_of.is_none_or(|step| step > 0 && (v % step as f64) == 0.0)
+        v.is_finite()
+            && self.min.is_none_or(|b| {
+                let lo = b.as_f64();
+                lo.is_finite() && (v > lo || (self.min_inclusive && v == lo))
+            })
+            && self.max.is_none_or(|b| {
+                let hi = b.as_f64();
+                hi.is_finite() && (v < hi || (self.max_inclusive && v == hi))
+            })
+            && self.multiple_of.is_none_or(|step| step > 0 && (v % step as f64) == 0.0)
     }
 
     /// Serializes active bounds as a JSON object (`minimum`/`exclusive_minimum`, `maximum`/`exclusive_maximum`, `multiple_of`).
@@ -181,18 +280,15 @@ pub const NON_NEGATIVE_FLOAT: NumericBounds = NumericBounds::float_min(0.0, true
 pub const POSITIVE_FLOAT: NumericBounds = NumericBounds::float_min(0.0, false);
 /// Half-open unit interval `[0, 1)` (SAHI tile overlap ratio).
 pub const TILE_OVERLAP: NumericBounds = NumericBounds::float_range(0.0, true, 1.0, false);
-
 /// Network stride divisor for square input sizes.
 pub const IMGSZ_STRIDE: u64 = 32;
 /// Maximum square input size for inference, ONNX export, quantization, and synthetic generation.
 pub const INFER_IMGSZ_MAX: u32 = 8192;
-
 /// Square input size for `predict`, `export`, and `quantize`: `32..=8192`, multiple of 32.
 pub const INFER_IMGSZ: NumericBounds =
     NumericBounds::int_range_multiple(IMGSZ_STRIDE, INFER_IMGSZ_MAX as u64, IMGSZ_STRIDE);
 /// Square input size for `val`: `>= 32`, multiple of 32.
 pub const VAL_IMGSZ: NumericBounds = NumericBounds::int_min_multiple(IMGSZ_STRIDE, IMGSZ_STRIDE);
-
 /// `folo train --epochs`.
 pub const TRAIN_EPOCHS: NumericBounds = NumericBounds::int_range(1, 10_000);
 /// `folo train --auto-batch-target`.
@@ -219,15 +315,12 @@ pub const CLOUD_SWARM_SIZE: NumericBounds = NumericBounds::int_range(1, folo_api
 /// `folo train --cloud --max-preempt-retries`.
 pub const CLOUD_MAX_PREEMPT_RETRIES: NumericBounds =
     NumericBounds::int_range(0, folo_server::store::MAX_PREEMPT_RETRIES as u64);
-
 /// `folo quantize --tail` (open interval `(0, 0.5)`).
 pub const QUANTIZE_TAIL: NumericBounds = NumericBounds::float_range(0.0, false, 0.5, false);
-
 /// `folo dataset synth --images`.
 pub const SYNTH_IMAGES: NumericBounds = NumericBounds::int_range(1, 1_000_000);
 /// `folo dataset synth --imgsz`.
 pub const SYNTH_IMGSZ: NumericBounds = NumericBounds::int_range(32, INFER_IMGSZ_MAX as u64);
-
 /// `folo label start --batch`.
 pub const LABEL_BATCH: NumericBounds = NumericBounds::int_range(1, 16);
 /// `folo label start --parallel`.
@@ -240,13 +333,10 @@ pub const LABEL_LIMIT: NumericBounds = NumericBounds::int_range(1, 1000);
 pub const LABEL_VIEW_SIZE: NumericBounds = NumericBounds::int_range(256, 1568);
 /// `folo label export --val-fraction`.
 pub const LABEL_VAL_FRACTION: NumericBounds = NumericBounds::float_range(0.0, true, 0.5, true);
-
 /// `folo serve --port` (`0..=65535`; `0` picks a free port).
 pub const SERVE_PORT: NumericBounds = NumericBounds::int_range(0, u16::MAX as u64);
-
 /// `folo dataset check --dhash-threshold` (64-bit Hamming distance `0..=64`).
 pub const DHASH_THRESHOLD: NumericBounds = NumericBounds::int_range(0, 64);
-
 /// `folo bench create --max-images` / `--images`.
 pub const BENCH_MAX_IMAGES: NumericBounds = NumericBounds::int_range(1, 5000);
 /// `folo bench create --generated --imgsz`.
@@ -256,7 +346,6 @@ pub const BENCH_GENERATED_IMGSZ: NumericBounds = NumericBounds::int_range(
 );
 /// `folo bench create --seed` (exact JS safe integer limit `2^53 - 1`).
 pub const BENCH_SEED: NumericBounds = NumericBounds::int_range(0, (1u64 << 53) - 1);
-
 /// `folo world vae train --downsample` (`4` or `8`).
 pub const WORLD_VAE_DOWNSAMPLE: NumericBounds = NumericBounds::int_range_multiple(4, 8, 4);
 /// `folo world vae train --latent-channels` (`1..=512`).
@@ -285,217 +374,104 @@ pub const OMNI_RARE_CLASS_OVERSAMPLE: NumericBounds = NumericBounds::int_range(1
 pub const OMNI_RL_CRITICS: NumericBounds = NumericBounds::int_range(1, folo_omni::rl::MAX_RL_CRITICS as u64);
 
 /// Validated numeric bounds for CLI arguments, keyed by `(command_path, arg_id)`.
-pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = &[
-    ("folo serve", "port", SERVE_PORT),
-    ("folo train", "epochs", TRAIN_EPOCHS),
-    ("folo train", "auto_batch_target", TRAIN_AUTO_BATCH_TARGET),
-    ("folo train", "imgsz", TRAIN_IMGSZ),
-    ("folo train", "lr0", TRAIN_LR0),
-    ("folo train", "lrf", TRAIN_LRF),
-    ("folo train", "warmup_epochs", NON_NEGATIVE_FLOAT),
-    ("folo train", "mosaic", UNIT_INTERVAL),
-    ("folo train", "mixup", UNIT_INTERVAL),
-    ("folo train", "hsv", NON_NEGATIVE_FLOAT),
-    ("folo train", "fliplr", UNIT_INTERVAL),
-    ("folo train", "scale", TRAIN_SCALE),
-    ("folo train", "translate", NON_NEGATIVE_FLOAT),
-    ("folo train", "max_hours", CLOUD_MAX_HOURS),
-    ("folo train", "disk_gb", CLOUD_DISK_GB),
-    ("folo train", "swarm_size", CLOUD_SWARM_SIZE),
-    ("folo train", "max_preempt_retries", CLOUD_MAX_PREEMPT_RETRIES),
-    ("folo val", "batch", POSITIVE_INT),
-    ("folo val", "imgsz", VAL_IMGSZ),
-    ("folo val", "conf", UNIT_INTERVAL),
-    ("folo val", "iou", UNIT_INTERVAL),
-    ("folo val", "max_det", POSITIVE_INT),
-    ("folo val", "fusion_iou", UNIT_INTERVAL),
-    ("folo val", "worst", POSITIVE_INT),
-    ("folo val", "diag_conf", UNIT_INTERVAL),
-    ("folo val", "diag_tp_iou", UNIT_INTERVAL),
-    ("folo val", "diag_bg_iou", UNIT_INTERVAL),
-    ("folo predict", "conf", UNIT_INTERVAL),
-    ("folo predict", "iou", UNIT_INTERVAL),
-    ("folo predict", "max_det", POSITIVE_INT),
-    ("folo predict", "fusion_iou", UNIT_INTERVAL),
-    ("folo predict", "imgsz", INFER_IMGSZ),
-    ("folo predict", "tile", POSITIVE_INT),
-    ("folo predict", "tile_overlap", TILE_OVERLAP),
-    ("folo predict", "tile_batch", POSITIVE_INT),
-    ("folo predict", "tta_scales", POSITIVE_FLOAT),
-    ("folo predict", "track_high_thresh", UNIT_INTERVAL),
-    ("folo predict", "track_low_thresh", UNIT_INTERVAL),
-    ("folo predict", "track_new_thresh", UNIT_INTERVAL),
-    ("folo predict", "track_match_iou", UNIT_INTERVAL),
-    ("folo predict", "track_min_hits", POSITIVE_INT),
-    ("folo export", "imgsz", INFER_IMGSZ),
-    ("folo export", "batch", POSITIVE_INT),
-    ("folo export", "max_det", POSITIVE_INT),
-    ("folo quantize", "images", POSITIVE_INT),
-    ("folo quantize", "tail", QUANTIZE_TAIL),
-    ("folo quantize", "imgsz", INFER_IMGSZ),
-    ("folo quantize", "batch", POSITIVE_INT),
-    ("folo quantize", "max_f32_macs", UNIT_INTERVAL),
-    ("folo dataset check", "dhash_threshold", DHASH_THRESHOLD),
-    ("folo dataset synth", "images", SYNTH_IMAGES),
-    ("folo dataset synth", "imgsz", SYNTH_IMGSZ),
-    ("folo dataset synth", "val_frac", UNIT_INTERVAL),
-    ("folo dataset split", "val", UNIT_INTERVAL),
-    ("folo dataset split", "test", UNIT_INTERVAL),
-    ("folo dataset merge", "val", UNIT_INTERVAL),
-    ("folo dataset merge", "test", UNIT_INTERVAL),
-    ("folo dataset filter", "min_box_area", UNIT_INTERVAL),
-    ("folo dataset filter", "max_box_area", UNIT_INTERVAL),
-    ("folo dataset filter", "min_box_width", NON_NEGATIVE_FLOAT),
-    ("folo dataset filter", "max_box_width", NON_NEGATIVE_FLOAT),
-    ("folo dataset filter", "min_box_height", NON_NEGATIVE_FLOAT),
-    ("folo dataset filter", "max_box_height", NON_NEGATIVE_FLOAT),
-    ("folo dataset filter", "min_image_width", POSITIVE_INT),
-    ("folo dataset filter", "max_image_width", POSITIVE_INT),
-    ("folo dataset filter", "min_image_height", POSITIVE_INT),
-    ("folo dataset filter", "max_image_height", POSITIVE_INT),
-    ("folo label start", "batch", LABEL_BATCH),
-    ("folo label start", "parallel", LABEL_PARALLEL),
-    ("folo label status", "log", LABEL_LOG),
-    ("folo label images", "limit", LABEL_LIMIT),
-    ("folo label view", "size", LABEL_VIEW_SIZE),
-    ("folo label view", "from", POSITIVE_INT),
-    ("folo label set", "remove", POSITIVE_INT),
-    ("folo label export", "val_fraction", LABEL_VAL_FRACTION),
-    ("folo bench create", "images", BENCH_MAX_IMAGES),
-    ("folo bench create", "imgsz", BENCH_GENERATED_IMGSZ),
-    ("folo bench create", "max_images", BENCH_MAX_IMAGES),
-    ("folo bench create", "seed", BENCH_SEED),
-    ("folo bench run", "max_images", POSITIVE_INT),
-    ("folo world synth", "episodes", POSITIVE_INT),
-    ("folo world synth", "steps", POSITIVE_INT),
-    ("folo world synth", "val_fraction", UNIT_INTERVAL),
-    ("folo world pack", "jpeg_quality", JPEG_QUALITY),
-    ("folo world split", "val_fraction", UNIT_INTERVAL),
-    ("folo world split", "test_fraction", UNIT_INTERVAL),
-    ("folo world import", "fps", POSITIVE_FLOAT),
-    ("folo world import", "val_fraction", UNIT_INTERVAL),
-    ("folo world import", "episode_len", WORLD_EPISODE_LEN),
-    ("folo world vae train", "downsample", WORLD_VAE_DOWNSAMPLE),
-    ("folo world vae train", "latent_channels", WORLD_VAE_LATENT_CHANNELS),
-    ("folo world vae train", "base_channels", WORLD_VAE_BASE_CHANNELS),
-    ("folo world vae train", "groups", POSITIVE_INT),
-    ("folo world vae train", "epochs", TRAIN_EPOCHS),
-    ("folo world vae train", "batch", POSITIVE_INT),
-    ("folo world vae train", "lr", TRAIN_LR0),
-    ("folo world train", "epochs", TRAIN_EPOCHS),
-    ("folo world train", "batch", POSITIVE_INT),
-    ("folo world train", "grad_accum", POSITIVE_INT),
-    ("folo world train", "context", POSITIVE_INT),
-    ("folo world train", "lr", TRAIN_LR0),
-    ("folo world train", "memory_channels", WORLD_MEMORY_CHANNELS),
-    ("folo world train", "bptt_steps", POSITIVE_INT),
-    ("folo world train", "self_forcing", UNIT_INTERVAL),
-    ("folo world train", "self_forcing_steps", POSITIVE_INT),
-    ("folo world train", "shortcut_weight", NON_NEGATIVE_FLOAT),
-    ("folo world train", "shortcut_dt", WORLD_SHORTCUT_DT),
-    ("folo world train", "shortcut_fraction", WORLD_SHORTCUT_FRACTION),
-    ("folo world train", "context_noise", NON_NEGATIVE_FLOAT),
-    ("folo world train", "context_noise_prob", UNIT_INTERVAL),
-    ("folo world train", "terminal_oversample", WORLD_TERMINAL_OVERSAMPLE),
-    ("folo world train", "eval_episodes", POSITIVE_INT),
-    ("folo world train", "eval_horizon", POSITIVE_INT),
-    ("folo world train", "denoise_steps", POSITIVE_INT),
-    ("folo world train", "cfg", NON_NEGATIVE_FLOAT),
-    ("folo world train", "cfg_rescale", UNIT_INTERVAL),
-    ("folo world eval", "horizon", POSITIVE_INT),
-    ("folo world eval", "episodes", POSITIVE_INT),
-    ("folo world eval", "eval_batch_size", POSITIVE_INT),
-    ("folo world eval", "denoise_steps", POSITIVE_INT),
-    ("folo world eval", "cfg", NON_NEGATIVE_FLOAT),
-    ("folo world eval", "cfg_rescale", UNIT_INTERVAL),
-    ("folo world bench", "horizon", POSITIVE_INT),
-    ("folo world bench", "episodes", POSITIVE_INT),
-    ("folo world bench", "denoise_steps", POSITIVE_INT),
-    ("folo world bench", "cfg", NON_NEGATIVE_FLOAT),
-    ("folo world rollout", "steps", POSITIVE_INT),
-    ("folo world rollout", "denoise_steps", POSITIVE_INT),
-    ("folo world rollout", "cfg", NON_NEGATIVE_FLOAT),
-    ("folo world rollout", "cfg_rescale", UNIT_INTERVAL),
-    ("folo world plan", "horizon", POSITIVE_INT),
-    ("folo world plan", "branches", POSITIVE_INT),
-    ("folo world plan", "beam_width", POSITIVE_INT),
-    ("folo world plan", "iterations", POSITIVE_INT),
-    ("folo world plan", "elites", POSITIVE_INT),
-    ("folo world plan", "temperature", POSITIVE_FLOAT),
-    ("folo world plan", "discount", WORLD_DISCOUNT),
-    ("folo world plan", "terminal_penalty", NON_NEGATIVE_FLOAT),
-    ("folo world plan", "action_repeat", POSITIVE_INT),
-    ("folo world plan", "steps", POSITIVE_INT),
-    ("folo world plan", "episodes", POSITIVE_INT),
-    ("folo world plan", "denoise_steps", POSITIVE_INT),
-    ("folo world plan", "cfg", NON_NEGATIVE_FLOAT),
-    ("folo omni synth", "episodes", POSITIVE_INT),
-    ("folo omni synth", "steps", POSITIVE_INT),
-    ("folo omni synth", "val_fraction", UNIT_INTERVAL),
-    ("folo omni train", "epochs", TRAIN_EPOCHS),
-    ("folo omni train", "steps", POSITIVE_INT),
-    ("folo omni train", "batch", POSITIVE_INT),
-    ("folo omni train", "lr", TRAIN_LR0),
-    ("folo omni train", "context", OMNI_CONTEXT_LEN),
-    ("folo omni train", "memory_channels", WORLD_MEMORY_CHANNELS),
-    ("folo omni train", "rare_class_oversample", OMNI_RARE_CLASS_OVERSAMPLE),
-    ("folo omni train", "motion_flow_weight", NON_NEGATIVE_FLOAT),
-    ("folo omni train", "laplacian_flow_weight", NON_NEGATIVE_FLOAT),
-    ("folo omni train", "flow_straightness_weight", NON_NEGATIVE_FLOAT),
-    ("folo omni train", "prior_grad_scale", UNIT_INTERVAL),
-    ("folo omni train", "small_entity_knockout_prob", UNIT_INTERVAL),
-    ("folo omni train", "jepa_cosine_weight", NON_NEGATIVE_FLOAT),
-    ("folo omni train", "context_corrupt_prob", UNIT_INTERVAL),
-    ("folo omni train", "freeze_encoder_epochs", NON_NEGATIVE_INT),
-    ("folo omni train", "encoder_lr_scale", POSITIVE_FLOAT),
-    ("folo omni train", "dynamics_lr_scale", POSITIVE_FLOAT),
-    ("folo omni train", "aux_vision_every", POSITIVE_INT),
-    ("folo omni train", "aux_vision_weight", POSITIVE_FLOAT),
-    ("folo omni train", "val_every", NON_NEGATIVE_INT),
-    ("folo omni rl-train", "iterations", POSITIVE_INT),
-    ("folo omni rl-train", "batch_size", POSITIVE_INT),
-    ("folo omni rl-train", "horizon", POSITIVE_INT),
-    ("folo omni rl-train", "gamma", UNIT_INTERVAL),
-    ("folo omni rl-train", "lambda", UNIT_INTERVAL),
-    ("folo omni rl-train", "actor_lr", TRAIN_LR0),
-    ("folo omni rl-train", "critic_lr", TRAIN_LR0),
-    ("folo omni rl-train", "offline_critic_weight", NON_NEGATIVE_FLOAT),
-    ("folo omni rl-train", "bc_weight", NON_NEGATIVE_FLOAT),
-    ("folo omni rl-train", "steps", POSITIVE_INT),
-    ("folo omni rl-train", "hidden_dim", POSITIVE_INT),
-    ("folo omni rl-train", "critics", OMNI_RL_CRITICS),
-    ("folo omni rl-train", "simnorm_groups", NON_NEGATIVE_INT),
-    ("folo omni detect", "max_frames", POSITIVE_INT),
-    ("folo omni detect", "anticipate", NON_NEGATIVE_INT),
-    ("folo omni detect", "conf", UNIT_INTERVAL),
-    ("folo omni detect", "iou", UNIT_INTERVAL),
-    ("folo omni detect", "max_det", POSITIVE_INT),
-    ("folo omni rollout", "horizon", POSITIVE_INT),
-    ("folo omni rollout", "denoise_steps", POSITIVE_INT),
-    ("folo omni rollout", "cfg", NON_NEGATIVE_FLOAT),
-    ("folo omni rollout", "conf", UNIT_INTERVAL),
-    ("folo omni rollout", "iou", UNIT_INTERVAL),
-    ("folo omni plan", "horizon", POSITIVE_INT),
-    ("folo omni plan", "samples", POSITIVE_INT),
-    ("folo omni plan", "beam_width", POSITIVE_INT),
-    ("folo omni plan", "iterations", POSITIVE_INT),
-    ("folo omni plan", "elites", POSITIVE_INT),
-    ("folo omni plan", "steps", POSITIVE_INT),
-    ("folo omni plan", "discount", WORLD_DISCOUNT),
-    ("folo omni plan", "terminal_penalty", NON_NEGATIVE_FLOAT),
-    ("folo omni plan", "denoise_steps", POSITIVE_INT),
-    ("folo omni plan", "policy_prior_fraction", UNIT_INTERVAL),
-    ("folo omni plan", "policy_prior_weight", NON_NEGATIVE_FLOAT),
-    ("folo omni plan", "conf", UNIT_INTERVAL),
-    ("folo omni plan", "iou", UNIT_INTERVAL),
-    ("folo omni bench", "episodes", POSITIVE_INT),
-    ("folo omni bench", "horizon", POSITIVE_INT),
-    ("folo omni bench", "counterfactual_pairs", NON_NEGATIVE_INT),
-    ("folo omni bench", "mpc_episodes", NON_NEGATIVE_INT),
-    ("folo omni bench", "denoise_steps", POSITIVE_INT),
-    ("folo omni bench", "conf", UNIT_INTERVAL),
-    ("folo omni bench", "iou", UNIT_INTERVAL),
-];
+pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
+    "folo serve" => { ["port"]: SERVE_PORT },
+    "folo train" => {
+        ["epochs"]: TRAIN_EPOCHS, ["auto_batch_target"]: TRAIN_AUTO_BATCH_TARGET, ["imgsz"]: TRAIN_IMGSZ,
+        ["lr0"]: TRAIN_LR0, ["lrf"]: TRAIN_LRF, ["scale"]: TRAIN_SCALE,
+        ["warmup_epochs", "hsv", "translate"]: NON_NEGATIVE_FLOAT,
+        ["mosaic", "mixup", "fliplr"]: UNIT_INTERVAL,
+        ["max_hours"]: CLOUD_MAX_HOURS, ["disk_gb"]: CLOUD_DISK_GB,
+        ["swarm_size"]: CLOUD_SWARM_SIZE, ["max_preempt_retries"]: CLOUD_MAX_PREEMPT_RETRIES,
+    },
+    "folo val" => {
+        ["batch", "max_det", "worst"]: POSITIVE_INT, ["imgsz"]: VAL_IMGSZ,
+        ["conf", "iou", "fusion_iou", "diag_conf", "diag_tp_iou", "diag_bg_iou"]: UNIT_INTERVAL,
+    },
+    "folo predict" => {
+        ["conf", "iou", "fusion_iou", "track_high_thresh", "track_low_thresh", "track_new_thresh", "track_match_iou"]: UNIT_INTERVAL,
+        ["max_det", "tile", "tile_batch", "track_min_hits"]: POSITIVE_INT,
+        ["imgsz"]: INFER_IMGSZ, ["tile_overlap"]: TILE_OVERLAP, ["tta_scales"]: POSITIVE_FLOAT,
+    },
+    "folo export" => { ["imgsz"]: INFER_IMGSZ, ["batch", "max_det"]: POSITIVE_INT },
+    "folo quantize" => {
+        ["images", "batch"]: POSITIVE_INT, ["tail"]: QUANTIZE_TAIL, ["imgsz"]: INFER_IMGSZ,
+        ["max_f32_macs"]: UNIT_INTERVAL,
+    },
+    "folo dataset check" => { ["dhash_threshold"]: DHASH_THRESHOLD },
+    "folo dataset synth" => { ["images"]: SYNTH_IMAGES, ["imgsz"]: SYNTH_IMGSZ, ["val_frac"]: UNIT_INTERVAL },
+    "folo dataset split" => { ["val", "test"]: UNIT_INTERVAL },
+    "folo dataset merge" => { ["val", "test"]: UNIT_INTERVAL },
+    "folo dataset filter" => {
+        ["min_box_area", "max_box_area"]: UNIT_INTERVAL,
+        ["min_box_width", "max_box_width", "min_box_height", "max_box_height"]: NON_NEGATIVE_FLOAT,
+        ["min_image_width", "max_image_width", "min_image_height", "max_image_height"]: POSITIVE_INT,
+    },
+    "folo label start" => { ["batch"]: LABEL_BATCH, ["parallel"]: LABEL_PARALLEL },
+    "folo label status" => { ["log"]: LABEL_LOG },
+    "folo label images" => { ["limit"]: LABEL_LIMIT },
+    "folo label view" => { ["size"]: LABEL_VIEW_SIZE, ["from"]: POSITIVE_INT },
+    "folo label set" => { ["remove"]: POSITIVE_INT },
+    "folo label export" => { ["val_fraction"]: LABEL_VAL_FRACTION },
+    "folo bench create" => {
+        ["images", "max_images"]: BENCH_MAX_IMAGES, ["imgsz"]: BENCH_GENERATED_IMGSZ, ["seed"]: BENCH_SEED,
+    },
+    "folo bench run" => { ["max_images"]: POSITIVE_INT },
+    "folo world synth" => { ["episodes", "steps"]: POSITIVE_INT, ["val_fraction"]: UNIT_INTERVAL },
+    "folo world pack" => { ["jpeg_quality"]: JPEG_QUALITY },
+    "folo world split" => { ["val_fraction", "test_fraction"]: UNIT_INTERVAL },
+    "folo world import" => { ["fps"]: POSITIVE_FLOAT, ["val_fraction"]: UNIT_INTERVAL, ["episode_len"]: WORLD_EPISODE_LEN },
+    "folo world vae train" => {
+        ["downsample"]: WORLD_VAE_DOWNSAMPLE, ["latent_channels"]: WORLD_VAE_LATENT_CHANNELS,
+        ["base_channels"]: WORLD_VAE_BASE_CHANNELS, ["groups", "batch"]: POSITIVE_INT,
+        ["epochs"]: TRAIN_EPOCHS, ["lr"]: TRAIN_LR0,
+    },
+    "folo world train" => {
+        ["epochs"]: TRAIN_EPOCHS, ["lr"]: TRAIN_LR0, ["memory_channels"]: WORLD_MEMORY_CHANNELS,
+        ["batch", "grad_accum", "context", "bptt_steps", "self_forcing_steps", "eval_episodes", "eval_horizon", "denoise_steps"]: POSITIVE_INT,
+        ["self_forcing", "context_noise_prob", "cfg_rescale"]: UNIT_INTERVAL,
+        ["shortcut_weight", "context_noise", "cfg"]: NON_NEGATIVE_FLOAT,
+        ["shortcut_dt"]: WORLD_SHORTCUT_DT, ["shortcut_fraction"]: WORLD_SHORTCUT_FRACTION,
+        ["terminal_oversample"]: WORLD_TERMINAL_OVERSAMPLE,
+    },
+    "folo world eval" => {
+        ["horizon", "episodes", "eval_batch_size", "denoise_steps"]: POSITIVE_INT,
+        ["cfg"]: NON_NEGATIVE_FLOAT, ["cfg_rescale"]: UNIT_INTERVAL,
+    },
+    "folo world bench" => { ["horizon", "episodes", "denoise_steps"]: POSITIVE_INT, ["cfg"]: NON_NEGATIVE_FLOAT },
+    "folo world rollout" => { ["steps", "denoise_steps"]: POSITIVE_INT, ["cfg"]: NON_NEGATIVE_FLOAT, ["cfg_rescale"]: UNIT_INTERVAL },
+    "folo world plan" => {
+        ["horizon", "branches", "beam_width", "iterations", "elites", "action_repeat", "steps", "episodes", "denoise_steps"]: POSITIVE_INT,
+        ["temperature"]: POSITIVE_FLOAT, ["discount"]: WORLD_DISCOUNT, ["terminal_penalty", "cfg"]: NON_NEGATIVE_FLOAT,
+    },
+    "folo omni synth" => { ["episodes", "steps"]: POSITIVE_INT, ["val_fraction"]: UNIT_INTERVAL },
+    "folo omni train" => {
+        ["epochs"]: TRAIN_EPOCHS, ["steps", "batch", "aux_vision_every"]: POSITIVE_INT, ["lr"]: TRAIN_LR0,
+        ["context"]: OMNI_CONTEXT_LEN, ["memory_channels"]: WORLD_MEMORY_CHANNELS,
+        ["rare_class_oversample"]: OMNI_RARE_CLASS_OVERSAMPLE,
+        ["motion_flow_weight", "laplacian_flow_weight", "flow_straightness_weight", "jepa_cosine_weight"]: NON_NEGATIVE_FLOAT,
+        ["prior_grad_scale", "small_entity_knockout_prob", "context_corrupt_prob"]: UNIT_INTERVAL,
+        ["freeze_encoder_epochs", "val_every"]: NON_NEGATIVE_INT,
+        ["encoder_lr_scale", "dynamics_lr_scale", "aux_vision_weight"]: POSITIVE_FLOAT,
+    },
+    "folo omni rl-train" => {
+        ["iterations", "batch_size", "horizon", "steps", "hidden_dim"]: POSITIVE_INT,
+        ["gamma", "lambda"]: UNIT_INTERVAL, ["actor_lr", "critic_lr"]: TRAIN_LR0,
+        ["offline_critic_weight", "bc_weight"]: NON_NEGATIVE_FLOAT,
+        ["critics"]: OMNI_RL_CRITICS, ["simnorm_groups"]: NON_NEGATIVE_INT,
+    },
+    "folo omni detect" => { ["max_frames", "max_det"]: POSITIVE_INT, ["anticipate"]: NON_NEGATIVE_INT, ["conf", "iou"]: UNIT_INTERVAL },
+    "folo omni rollout" => { ["horizon", "denoise_steps"]: POSITIVE_INT, ["cfg"]: NON_NEGATIVE_FLOAT, ["conf", "iou"]: UNIT_INTERVAL },
+    "folo omni plan" => {
+        ["horizon", "samples", "beam_width", "iterations", "elites", "steps", "denoise_steps"]: POSITIVE_INT,
+        ["discount"]: WORLD_DISCOUNT, ["terminal_penalty", "policy_prior_weight"]: NON_NEGATIVE_FLOAT,
+        ["policy_prior_fraction", "conf", "iou"]: UNIT_INTERVAL,
+    },
+    "folo omni bench" => {
+        ["episodes", "horizon", "denoise_steps"]: POSITIVE_INT,
+        ["counterfactual_pairs", "mpc_episodes"]: NON_NEGATIVE_INT, ["conf", "iou"]: UNIT_INTERVAL,
+    },
+};
 
 /// Looks up the validated numeric bounds for `(cmd_path, arg_id)`, if any.
 pub fn for_arg(cmd_path: &str, arg_id: &str) -> Option<NumericBounds> {
@@ -503,77 +479,41 @@ pub fn for_arg(cmd_path: &str, arg_id: &str) -> Option<NumericBounds> {
 }
 
 /// Peer arguments unconditionally required whenever an argument is supplied, keyed by `(command_path, arg_id)`.
-pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = &[
-    ("folo serve", "tls_cert", &["tls_key"]),
-    ("folo serve", "tls_key", &["tls_cert"]),
-    ("folo predict", "tile_overlap", &["tile"]),
-    ("folo predict", "no_tile_full_image", &["tile"]),
-    ("folo predict", "tile_batch", &["tile"]),
-    ("folo predict", "tile_merge", &["tile"]),
-    ("folo predict", "tta_scales", &["tta"]),
-    ("folo predict", "no_tta_hflip", &["tta"]),
-    ("folo predict", "track_high_thresh", &["track"]),
-    ("folo predict", "track_low_thresh", &["track"]),
-    ("folo predict", "track_new_thresh", &["track"]),
-    ("folo predict", "track_match_iou", &["track"]),
-    ("folo predict", "track_buffer", &["track"]),
-    ("folo predict", "track_min_hits", &["track"]),
-    ("folo predict", "track_class_agnostic", &["track"]),
-    ("folo bench create", "images", &["generated"]),
-    ("folo bench create", "classes", &["generated"]),
-    ("folo bench create", "imgsz", &["generated"]),
-    ("folo bench create", "vary_aspect", &["generated"]),
-    ("folo bench compare", "min_delta", &["fail_on_regression"]),
-    ("folo train", "offer", &["cloud"]),
-    ("folo train", "max_hours", &["cloud"]),
-    ("folo train", "disk_gb", &["cloud"]),
-    ("folo train", "swarm_size", &["cloud"]),
-    ("folo train", "max_preempt_retries", &["cloud"]),
-    ("folo world import", "chunk_overlap", &["episode_len"]),
-    ("folo world eval", "split", &["data"]),
-    ("folo world rollout", "split", &["data"]),
-    ("folo world rollout", "episode", &["data"]),
-    ("folo world rollout", "policy", &["env"]),
-    ("folo omni train", "aux_vision_every", &["aux_vision"]),
-    ("folo omni train", "aux_vision_weight", &["aux_vision"]),
-    ("folo omni detect", "split", &["dataset"]),
-    ("folo omni detect", "episode", &["dataset"]),
-    ("folo omni rollout", "split", &["dataset"]),
-    ("folo omni rollout", "episode", &["dataset"]),
-    ("folo omni rollout", "policy", &["env"]),
-];
+pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
+    "folo serve" => { ["tls_cert"]: &["tls_key"], ["tls_key"]: &["tls_cert"] },
+    "folo predict" => {
+        ["tile_overlap", "no_tile_full_image", "tile_batch", "tile_merge"]: &["tile"],
+        ["tta_scales", "no_tta_hflip"]: &["tta"],
+        ["track_high_thresh", "track_low_thresh", "track_new_thresh", "track_match_iou", "track_buffer", "track_min_hits", "track_class_agnostic"]: &["track"],
+    },
+    "folo bench create" => { ["images", "classes", "imgsz", "vary_aspect"]: &["generated"] },
+    "folo bench compare" => { ["min_delta"]: &["fail_on_regression"] },
+    "folo train" => { ["offer", "max_hours", "disk_gb", "swarm_size", "max_preempt_retries"]: &["cloud"] },
+    "folo world import" => { ["chunk_overlap"]: &["episode_len"] },
+    "folo world eval" => { ["split"]: &["data"] },
+    "folo world rollout" => { ["split", "episode"]: &["data"], ["policy"]: &["env"] },
+    "folo omni train" => { ["aux_vision_every", "aux_vision_weight"]: &["aux_vision"] },
+    "folo omni detect" => { ["split", "episode"]: &["dataset"] },
+    "folo omni rollout" => { ["split", "episode"]: &["dataset"], ["policy"]: &["env"] },
+};
 
 /// Peer arguments required when an env-backed argument is passed explicitly on the command line.
-pub const ARG_CLI_REQUIRES: &[(&str, &str, &[&str])] = &[
-    ("folo train", "data_dir", &["cloud"]),
-    ("folo train", "server", &["cloud"]),
-    ("folo train", "token", &["cloud"]),
-    ("folo train", "tls_ca", &["cloud"]),
-];
+pub const ARG_CLI_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
+    "folo train" => { ["data_dir", "server", "token", "tls_ca"]: &["cloud"] },
+};
 
 /// Effective defaults for conditional `Option<T>` arguments that cannot carry clap `default_value_t`.
-pub const ARG_EFFECTIVE_DEFAULTS: &[(&str, &str, &str)] = &[
-    ("folo train", "auto_batch_target", "0.80"),
-    ("folo train", "max_hours", "12"),
-    ("folo train", "swarm_size", "1"),
-    ("folo train", "max_preempt_retries", "3"),
-    ("folo bench compare", "min_delta", "0.0"),
-    ("folo world train", "self_forcing", "0.2"),
-    ("folo world train", "terminal_oversample", "4"),
-    ("folo world eval", "split", "val"),
-    ("folo world rollout", "split", "val"),
-    ("folo world rollout", "episode", "0"),
-    ("folo world rollout", "policy", "mixed"),
-    ("folo omni train", "aux_vision_every", "4"),
-    ("folo omni train", "aux_vision_weight", "1.0"),
-    ("folo omni rl-train", "hidden_dim", "256"),
-    ("folo omni rl-train", "critics", "2"),
-    ("folo omni detect", "split", "val"),
-    ("folo omni detect", "episode", "0"),
-    ("folo omni rollout", "split", "val"),
-    ("folo omni rollout", "episode", "0"),
-    ("folo omni rollout", "policy", "mixed"),
-];
+pub const ARG_EFFECTIVE_DEFAULTS: &[(&str, &str, &str)] = cmd_table! {
+    "folo train" => { ["auto_batch_target"]: "0.80", ["max_hours"]: "12", ["swarm_size"]: "1", ["max_preempt_retries"]: "3" },
+    "folo bench compare" => { ["min_delta"]: "0.0" },
+    "folo world train" => { ["self_forcing"]: "0.2", ["terminal_oversample"]: "4" },
+    "folo world eval" => { ["split"]: "val" },
+    "folo world rollout" => { ["split"]: "val", ["episode"]: "0", ["policy"]: "mixed" },
+    "folo omni train" => { ["aux_vision_every"]: "4", ["aux_vision_weight"]: "1.0" },
+    "folo omni rl-train" => { ["hidden_dim"]: "256", ["critics"]: "2" },
+    "folo omni detect" => { ["split"]: "val", ["episode"]: "0" },
+    "folo omni rollout" => { ["split"]: "val", ["episode"]: "0", ["policy"]: "mixed" },
+};
 
 /// Looks up the peer argument ids required whenever `(cmd_path, arg_id)` is supplied on the command line.
 pub fn required_args(cmd_path: &str, arg_id: &str) -> &'static [&'static str] {
@@ -595,8 +535,12 @@ mod tests {
 
     #[test]
     fn contains_f64_handles_inclusive_exclusive_nonfinite_and_multiple_of() {
-        let cases: &[(NumericBounds, &[f64], &[f64])] = &[
-            (UNIT_INTERVAL, &[0.0, 0.5, 1.0], &[-0.001, 1.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY]),
+        for &(b, ok, bad) in &[
+            (
+                UNIT_INTERVAL,
+                &[0.0, 0.5, 1.0][..],
+                &[-0.001, 1.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY][..],
+            ),
             (QUANTIZE_TAIL, &[1e-4], &[0.0, 0.5, f64::NAN]),
             (TRAIN_LR0, &[0.01], &[0.0, 10.0]),
             (TRAIN_LRF, &[1.0], &[0.0]),
@@ -604,21 +548,18 @@ mod tests {
             (NON_NEGATIVE_FLOAT, &[0.0, 100.0], &[-1e-9, f64::INFINITY, f64::NAN]),
             (INFER_IMGSZ, &[32.0, 640.0], &[33.0, 32.5]),
             (NumericBounds::int_min_multiple(1, 0), &[], &[32.0]),
-        ];
-        for &(b, ok, bad) in cases {
-            for &v in ok {
-                assert!(b.contains_f64(v), "{b:?} should accept {v}");
-            }
-            for &v in bad {
-                assert!(!b.contains_f64(v), "{b:?} should reject {v}");
-            }
+        ] {
+            assert!(
+                ok.iter().all(|&v| b.contains_f64(v)) && bad.iter().all(|&v| !b.contains_f64(v)),
+                "{b:?}"
+            );
         }
     }
 
     #[test]
     fn contains_u64_enforces_int_float_and_multiple_of_bounds() {
-        let cases: &[(NumericBounds, &[u64], &[u64])] = &[
-            (POSITIVE_INT, &[1], &[0]),
+        for &(b, ok, bad) in &[
+            (POSITIVE_INT, &[1u64][..], &[0u64][..]),
             (INFER_IMGSZ, &[32, 8192], &[0, 33, 8224]),
             (NumericBounds::int_min_multiple(1, 0), &[], &[32]),
             (BENCH_SEED, &[0, (1u64 << 53) - 1], &[1u64 << 53]),
@@ -627,14 +568,11 @@ mod tests {
             (TRAIN_SCALE, &[0], &[1]),
             (TRAIN_LR0, &[1, 9], &[0, 10]),
             (NumericBounds::float_range(f64::NAN, true, 1.0, true), &[], &[0]),
-        ];
-        for &(b, ok, bad) in cases {
-            for &v in ok {
-                assert!(b.contains_u64(v), "{b:?} should accept {v}");
-            }
-            for &v in bad {
-                assert!(!b.contains_u64(v), "{b:?} should reject {v}");
-            }
+        ] {
+            assert!(
+                ok.iter().all(|&v| b.contains_u64(v)) && bad.iter().all(|&v| !b.contains_u64(v)),
+                "{b:?}"
+            );
         }
     }
 

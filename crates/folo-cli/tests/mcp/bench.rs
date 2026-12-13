@@ -3,20 +3,16 @@
 
 use serde_json::json;
 
-use super::harness::{ALL_TOOLS, s, save_tiny_model, spawn_with_weights, tmp_dir};
+use super::harness::{ALL_TOOLS, s, save_tiny_model, spawn_weights_old, tmp_dir};
 
 #[test]
 fn a_published_model_runs_a_benchmark() {
     let dir = tmp_dir("bench");
     let (weights, home) = (dir.join("weights"), dir.join("home"));
     save_tiny_model(&weights.join("folo-n-coco.folo"), &["circle", "square"], Some(64), 9);
-    let mut c = spawn_with_weights(&["--data-dir", s(&home), "--device", "cpu"], None, &weights);
-    c.init_old();
+    let mut c = spawn_weights_old(&["--data-dir", s(&home), "--device", "cpu"], &weights);
     c.check_tools(&ALL_TOOLS);
-    let ds = c.ok(
-        "create_synthetic_dataset",
-        json!({"name": "shapes", "images": 20, "imgsz": 64, "classes": ["circle", "square"], "seed": 3}),
-    );
+    let ds = c.synth_ds("shapes", 20, &["circle", "square"], 3);
     let plan = json!({"conditions": [{"condition": "haze", "severities": [2]}]});
     let b = c.chk("create_benchmark", json!({"name": "shapes", "dataset_id": ds["id"], "plan": plan}));
     let started = c.chk(

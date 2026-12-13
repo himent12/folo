@@ -40,7 +40,7 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
             ("--decode", args.decode),
             ("--head", args.head.is_some()),
         ];
-        if let Some((flag, _)) = onnx_only.iter().find(|(_, on)| *on) {
+        if let Some((flag, _)) = onnx_only.into_iter().find(|&(_, on)| on) {
             return Err(usage_err(format!("{flag} only applies to --format onnx"))
                 .hint("`.folo` exports are size-independent; --format folo-f16 is the f16 one"));
         }
@@ -49,11 +49,10 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
         return Err(usage_err("--batch and --dynamic / --dynamic-batch exclude each other")
             .hint("symbolic batch makes the batch dimension dynamic; leave out --batch"));
     }
-    if args.batch.is_some_and(|b| !bounds::POSITIVE_INT.contains_u64(b as u64)) {
-        return Err(usage_err("--batch must be at least 1"));
-    }
-    if !bounds::POSITIVE_INT.contains_u64(args.max_det as u64) {
-        return Err(usage_err("--max-det must be at least 1"));
+    for (flag, val) in [("--batch", args.batch), ("--max-det", Some(args.max_det))] {
+        if val.is_some_and(|v| !bounds::POSITIVE_INT.contains_u64(v as u64)) {
+            return Err(usage_err(format!("{flag} must be at least 1")));
+        }
     }
     if let Some(imgsz) = args.imgsz
         && onnx
@@ -61,14 +60,16 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
         check_onnx_imgsz(imgsz)?;
     }
     args.model = crate::weights::resolve(&args.model)?;
-    let (dtype, suffix, ext) = match args.format {
-        ExportFormatArg::FoloF16 => (FloatDType::F16, "-f16", "folo"),
-        ExportFormatArg::Folo => (FloatDType::F32, "-fused", "folo"),
-        ExportFormatArg::Weights => (FloatDType::F32, "-weights", "folo"),
-        ExportFormatArg::Onnx if args.half && args.decode => (FloatDType::F16, "-decoded-f16", "onnx"),
-        ExportFormatArg::Onnx if args.half => (FloatDType::F16, "-f16", "onnx"),
-        ExportFormatArg::Onnx if args.decode => (FloatDType::F32, "-decoded", "onnx"),
-        ExportFormatArg::Onnx => (FloatDType::F32, "", "onnx"),
+    let (fmt, dtype, suffix, ext) = match args.format {
+        ExportFormatArg::FoloF16 => ("folo-f16", FloatDType::F16, "-f16", "folo"),
+        ExportFormatArg::Folo => ("folo", FloatDType::F32, "-fused", "folo"),
+        ExportFormatArg::Weights => ("weights", FloatDType::F32, "-weights", "folo"),
+        ExportFormatArg::Onnx if args.half && args.decode => {
+            ("onnx", FloatDType::F16, "-decoded-f16", "onnx")
+        }
+        ExportFormatArg::Onnx if args.half => ("onnx", FloatDType::F16, "-f16", "onnx"),
+        ExportFormatArg::Onnx if args.decode => ("onnx", FloatDType::F32, "-decoded", "onnx"),
+        ExportFormatArg::Onnx => ("onnx", FloatDType::F32, "", "onnx"),
     };
     let dtype_name = dtype.as_str().to_ascii_lowercase();
 
@@ -170,11 +171,6 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
     }
     let out_path = output.publish()?;
     let bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
-    let fmt = match args.format {
-        ExportFormatArg::FoloF16 => "folo-f16",
-        ExportFormatArg::Weights => "weights",
-        _ => "folo",
-    };
     out.record(&json!({
         "path": json::path(&out_path), "bytes": bytes, "format": fmt, "dtype": dtype_name,
         "fused": fused, "source": source, "arch": meta.arch, "classes": meta.classes,

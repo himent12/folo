@@ -4,6 +4,9 @@ use std::path::PathBuf;
 
 use clap::{Args, ValueEnum};
 
+const TTA_ARGS: [&str; 3] = ["tta", "tta_scales", "no_tta_hflip"];
+const TILE_ARGS: [&str; 5] = ["tile", "tile_overlap", "no_tile_full_image", "tile_batch", "tile_merge"];
+
 /// Detection head (docs/MODEL.md §6.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum HeadArg {
@@ -13,7 +16,6 @@ pub enum HeadArg {
     #[value(alias = "end2end")]
     O2o,
 }
-
 impl_enum_from!(HeadArg => folo_vision::model::HeadMode { O2m, O2o });
 
 /// Box fusion after NMS (docs/MODEL.md §9.4).
@@ -28,7 +30,6 @@ pub enum FusionArg {
     /// Student-t Exclusive Box Fusion: exclusive NMS ownership + IoU^4 affinity + 1-step Student-t IRLS.
     Sebf,
 }
-
 impl_enum_from!(FusionArg => folo_vision::fusion::BoxFusion { None, Vote, Dfl, Sebf });
 
 /// How the boxes NMS keeps are scored (docs/MODEL.md §9.4).
@@ -56,7 +57,6 @@ pub enum ScoreArg {
     #[value(name = "dfl-cgr-diou")]
     DflCgrDiou,
 }
-
 impl_enum_from!(ScoreArg => folo_vision::fusion::ScoreRule { None, Consensus, Elc, DflConsensus, DflRepulse, DflCgr, DflCgrDiou });
 
 /// Dataset split.
@@ -69,7 +69,6 @@ pub enum SplitArg {
     /// Test split.
     Test,
 }
-
 impl_enum_from!(SplitArg => folo_data::Split { Train, Val, Test });
 
 /// Precision of `val` and `predict`.
@@ -105,6 +104,41 @@ pub enum F32PolicyArg {
     P5Tail,
     /// Quantize every eligible conv to int8 unless named with `--f32-conv`.
     None,
+}
+
+/// Shared post-NMS box fusion options for `val` and `predict`.
+#[derive(Debug, Args)]
+pub struct FusionArgs {
+    /// Refine each kept box from its NMS cluster (docs/MODEL.md §9.4): `vote` moves each side to the
+    /// score-weighted mean of its cluster, `dfl` weighs each member's side by its score times the certainty of its
+    /// DFL distribution, and `sebf` (Student-t Exclusive Box Fusion) fuses exclusively owned cluster members with
+    /// `IoU⁴` affinity and 1-step Student-t (`ν = 3`) IRLS outlier rejection. Off by default.
+    #[arg(long, value_enum, default_value_t = FusionArg::None)]
+    pub fusion: FusionArg,
+    /// With --fusion: a kept box's cluster is the candidates of its class whose IoU with it is at least this [0..=1].
+    #[arg(long, default_value_t = folo_vision::fusion::FUSION_IOU)]
+    pub fusion_iou: f32,
+}
+
+/// Shared device and precision options for `val` and `predict`.
+#[derive(Debug, Args)]
+pub struct InferRuntimeArgs {
+    /// Device: auto, cpu or gpu:<n>.
+    #[arg(long, default_value = "auto")]
+    pub device: String,
+    /// Half precision: f16 weights and activations (f32 accumulation) on a GPU with shader-f16; runs in f32 with a
+    /// note anywhere else.
+    #[arg(long)]
+    pub half: bool,
+    /// Precision: f32, f16 (the same as --half) or int8 (the backbone and neck on the CPU's int8 kernels, with the
+    /// calibration `folo quantize` stored in the weights; CPU only) [default: f32].
+    #[arg(long, value_enum, conflicts_with = "half")]
+    pub precision: Option<PrecisionArg>,
+    /// With --half, run the f16 convolutions and matrix products on the GPU's tensor cores (wgpu's experimental
+    /// cooperative matrices; the same as FOLO_GPU_TENSOR_CORES=1). Falls back to the regular kernels, with a note,
+    /// where they are not available.
+    #[arg(long)]
+    pub tensor_cores: bool,
 }
 
 /// `folo quantize`.
@@ -194,15 +228,9 @@ pub struct ValArgs {
     /// Maximum detections per image [>= 1] (COCO's AP reads the best 100 of them).
     #[arg(long, default_value_t = 300)]
     pub max_det: u32,
-    /// Refine each kept box from its NMS cluster (docs/MODEL.md §9.4): `vote` moves each side to the
-    /// score-weighted mean of its cluster, `dfl` weighs each member's side by its score times the certainty of its
-    /// DFL distribution, and `sebf` (Student-t Exclusive Box Fusion) fuses exclusively owned cluster members with
-    /// `IoU⁴` affinity and 1-step Student-t (`ν = 3`) IRLS outlier rejection. Off by default.
-    #[arg(long, value_enum, default_value_t = FusionArg::None)]
-    pub fusion: FusionArg,
-    /// With --fusion: a kept box's cluster is the candidates of its class whose IoU with it is at least this [0..=1].
-    #[arg(long, default_value_t = folo_vision::fusion::FUSION_IOU)]
-    pub fusion_iou: f32,
+    /// Post-NMS box fusion options.
+    #[command(flatten)]
+    pub fusion: FusionArgs,
     /// Score of each kept box (docs/MODEL.md §9.4): `elc` updates log-odds from exclusive NMS suppressor mass,
     /// `dfl-consensus` adds scale-free fused DFL precision, `dfl-repulse` combines power-weighted exclusive
     /// consensus, DFL Shannon entropy, cross-stride agreement and greedy log-survival soft repulsion (best with
@@ -215,22 +243,9 @@ pub struct ValArgs {
     /// evaluates such a model's one-to-many branch with NMS.
     #[arg(long, value_enum)]
     pub head: Option<HeadArg>,
-    /// Device: auto, cpu or gpu:<n>.
-    #[arg(long, default_value = "auto")]
-    pub device: String,
-    /// Half precision: f16 weights and activations (f32 accumulation) on a GPU with shader-f16; runs in f32 with a
-    /// note anywhere else.
-    #[arg(long)]
-    pub half: bool,
-    /// Precision: f32, f16 (the same as --half) or int8 (the backbone and neck on the CPU's int8 kernels, with the
-    /// calibration `folo quantize` stored in the weights; CPU only) [default: f32].
-    #[arg(long, value_enum, conflicts_with = "half")]
-    pub precision: Option<PrecisionArg>,
-    /// With --half, run the f16 convolutions and matrix products on the GPU's tensor cores (wgpu's experimental
-    /// cooperative matrices; the same as FOLO_GPU_TENSOR_CORES=1). Falls back to the regular kernels, with a note,
-    /// where they are not available.
-    #[arg(long)]
-    pub tensor_cores: bool,
+    /// Device and precision options.
+    #[command(flatten)]
+    pub runtime: InferRuntimeArgs,
     /// Data loader worker threads [default: min(cores, 16)].
     #[arg(long)]
     pub workers: Option<usize>,
@@ -284,15 +299,9 @@ pub struct PredictArgs {
     /// Maximum detections per image [>= 1].
     #[arg(long, default_value_t = 300)]
     pub max_det: u32,
-    /// Refine each kept box from its NMS cluster (docs/MODEL.md §9.4): `vote` moves each side to the
-    /// score-weighted mean of its cluster, `dfl` weighs each member's side by its score times the certainty of its
-    /// DFL distribution, and `sebf` (Student-t Exclusive Box Fusion) fuses exclusively owned cluster members with
-    /// `IoU⁴` affinity and 1-step Student-t (`ν = 3`) IRLS outlier rejection. Off by default.
-    #[arg(long, value_enum, default_value_t = FusionArg::None)]
-    pub fusion: FusionArg,
-    /// With --fusion: a kept box's cluster is the candidates of its class whose IoU with it is at least this [0..=1].
-    #[arg(long, default_value_t = folo_vision::fusion::FUSION_IOU)]
-    pub fusion_iou: f32,
+    /// Post-NMS box fusion options.
+    #[command(flatten)]
+    pub fusion: FusionArgs,
     /// Score of each kept box (docs/MODEL.md §9.4): `elc`, `dfl-consensus`, `dfl-repulse`, `dfl-cgr` and `dfl-cgr-diou` update
     /// log-odds from exclusive suppressor mass (plus DFL precision / entropy and soft repulsion) while preserving
     /// the `[0, 1]` scale; when `--conf > 0.10`, supporting anchors are gathered down to 0.10 before filtering
@@ -307,75 +316,34 @@ pub struct PredictArgs {
     /// Letterbox size in pixels [32..=8192, multiple of 32] [default: the model's training size].
     #[arg(long)]
     pub imgsz: Option<u32>,
-    /// Device: auto, cpu or gpu:<n>.
-    #[arg(long, default_value = "auto")]
-    pub device: String,
-    /// Half precision: f16 weights and activations (f32 accumulation) on a GPU with shader-f16; runs in f32 with a
-    /// note anywhere else.
-    #[arg(long)]
-    pub half: bool,
-    /// Precision: f32, f16 (the same as --half) or int8 (the backbone and neck on the CPU's int8 kernels, with the
-    /// calibration `folo quantize` stored in the weights; CPU only) [default: f32].
-    #[arg(long, value_enum, conflicts_with = "half")]
-    pub precision: Option<PrecisionArg>,
-    /// With --half, run the f16 convolutions and matrix products on the GPU's tensor cores (wgpu's experimental
-    /// cooperative matrices; the same as FOLO_GPU_TENSOR_CORES=1). Falls back to the regular kernels, with a note,
-    /// where they are not available.
-    #[arg(long)]
-    pub tensor_cores: bool,
+    /// Device and precision options.
+    #[command(flatten)]
+    pub runtime: InferRuntimeArgs,
     /// SAHI tiled inference: square tile size in pixels [>= 1] (clamped to the image size). Slices large images
     /// into overlapping windows and merges detections across tiles. Mutually exclusive with --tta.
-    #[arg(long, value_name = "PX", conflicts_with_all = ["tta", "tta_scales", "no_tta_hflip"])]
+    #[arg(long, value_name = "PX", conflicts_with_all = TTA_ARGS)]
     pub tile: Option<u32>,
     /// With --tile: overlap ratio between adjacent tiles in [0, 1) [default: 0.2].
-    #[arg(
-        long,
-        value_name = "RATIO",
-        requires = "tile",
-        conflicts_with_all = ["tta", "tta_scales", "no_tta_hflip"]
-    )]
+    #[arg(long, value_name = "RATIO", requires = "tile", conflicts_with_all = TTA_ARGS)]
     pub tile_overlap: Option<f32>,
     /// With --tile: skip the full-image pass alongside the cropped tiles (tiles only).
-    #[arg(long, requires = "tile", conflicts_with_all = ["tta", "tta_scales", "no_tta_hflip"])]
+    #[arg(long, requires = "tile", conflicts_with_all = TTA_ARGS)]
     pub no_tile_full_image: bool,
     /// With --tile: maximum cropped tiles predicted per batch [>= 1] [default: 8].
-    #[arg(
-        long,
-        value_name = "N",
-        requires = "tile",
-        conflicts_with_all = ["tta", "tta_scales", "no_tta_hflip"]
-    )]
+    #[arg(long, value_name = "N", requires = "tile", conflicts_with_all = TTA_ARGS)]
     pub tile_batch: Option<usize>,
     /// With --tile: cross-tile overlap metric (`ios` or `iou`) [default: ios].
-    #[arg(
-        long,
-        value_enum,
-        requires = "tile",
-        conflicts_with_all = ["tta", "tta_scales", "no_tta_hflip"]
-    )]
+    #[arg(long, value_enum, requires = "tile", conflicts_with_all = TTA_ARGS)]
     pub tile_merge: Option<TileMergeArg>,
     /// Test-Time Augmentation: multi-scale + horizontal-flip ensembling (`0.83,1.0,1.17` with horizontal flip by
     /// default). Mutually exclusive with --tile.
-    #[arg(
-        long,
-        conflicts_with_all = ["tile", "tile_overlap", "no_tile_full_image", "tile_batch", "tile_merge"]
-    )]
+    #[arg(long, conflicts_with_all = TILE_ARGS)]
     pub tta: bool,
     /// With --tta: comma-separated scale multipliers (> 0) applied to --imgsz [default: 0.83,1.0,1.17].
-    #[arg(
-        long,
-        value_name = "SCALES",
-        value_delimiter = ',',
-        requires = "tta",
-        conflicts_with_all = ["tile", "tile_overlap", "no_tile_full_image", "tile_batch", "tile_merge"]
-    )]
+    #[arg(long, value_name = "SCALES", value_delimiter = ',', requires = "tta", conflicts_with_all = TILE_ARGS)]
     pub tta_scales: Option<Vec<f32>>,
     /// With --tta: disable the horizontally flipped view at each scale.
-    #[arg(
-        long,
-        requires = "tta",
-        conflicts_with_all = ["tile", "tile_overlap", "no_tile_full_image", "tile_batch", "tile_merge"]
-    )]
+    #[arg(long, requires = "tta", conflicts_with_all = TILE_ARGS)]
     pub no_tta_hflip: bool,
     /// Enable ByteTrack multi-object tracking across ordered image / directory inputs; each emitted box includes
     /// persistent `track_id`, `age`, and `hits`.
@@ -417,7 +385,6 @@ pub enum TileMergeArg {
     /// Standard Intersection-over-Union.
     Iou,
 }
-
 impl_enum_from!(TileMergeArg => folo_vision::TileMergeMetric { Ios, Iou });
 
 /// Export format.

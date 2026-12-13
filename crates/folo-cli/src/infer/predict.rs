@@ -23,8 +23,8 @@ use crate::engine::engine_error;
 use crate::output::{CliError, Out, record_path};
 
 use super::{
-    check_fusion_iou, check_infer_args, check_pos, check_unit, class_name, invalid_config, open_model,
-    precision_of, write_atomic,
+    check_fusion_iou, check_infer_args, check_pos, check_unit, class_name, ensure_parent, invalid_config,
+    open_model, precision_of, write_atomic,
 };
 
 fn check_save_dir(save: Option<&Path>) -> Result<(), CliError> {
@@ -98,10 +98,11 @@ fn save_paths(dir: &Path, images: &[(PathBuf, PathBuf)]) -> Result<Vec<(PathBuf,
         };
         let base = dir.join(rel).with_extension("");
         let mut dst = PathBuf::from(format!("{}.{ext}", base.display()));
-        let mut i = 2;
-        while !used.insert(dst.to_string_lossy().to_lowercase()) {
+        for i in 2u32.. {
+            if used.insert(dst.to_string_lossy().to_lowercase()) {
+                break;
+            }
             dst = PathBuf::from(format!("{}_{i}.{ext}", base.display()));
-            i += 1;
         }
         if std::fs::canonicalize(&dst).ok().is_some_and(|c| inputs.contains(&c)) {
             return Err(usage_err(format!("--save would overwrite the input image {}", json::path(path)))
@@ -145,44 +146,46 @@ fn build_predict_options(args: &PredictArgs) -> Result<PredictOptions, CliError>
             "--tile and --tta cannot be combined in the same prediction call",
         ));
     }
-    let tile = if let Some(sz) = args.tile {
-        check_pos("predict", "--tile", u64::from(sz))?;
-        let overlap = args.tile_overlap.unwrap_or(0.2);
-        if !bounds::TILE_OVERLAP.contains_f64(f64::from(overlap)) {
-            return Err(invalid_config(
-                "predict",
-                format!("--tile-overlap must be in [0, 1), got {overlap}"),
-            ));
-        }
-        let tile_batch = args.tile_batch.unwrap_or(8);
-        check_pos("predict", "--tile-batch", tile_batch as u64)?;
-        let cfg = TileConfig {
-            tile_width: sz,
-            tile_height: sz,
-            overlap_x: overlap,
-            overlap_y: overlap,
-            full_image: !args.no_tile_full_image,
-            tile_batch,
-            merge_metric: args.tile_merge.map_or(TileMergeMetric::Ios, Into::into),
-            max_det: args.max_det as usize,
-            ..TileConfig::default()
-        };
-        cfg.validate().map_err(eng)?;
-        Some(cfg)
-    } else {
-        None
-    };
-    let tta = if args.tta {
-        let scales = args.tta_scales.clone().unwrap_or_else(|| DEFAULT_TTA_SCALES.to_vec());
-        let cfg = TtaConfig { hflip: !args.no_tta_hflip, scales, ..TtaConfig::default() };
-        cfg.validate().map_err(eng)?;
-        if let Some(imgsz) = args.imgsz {
-            cfg.resolve_imgszs(imgsz).map_err(eng)?;
-        }
-        Some(cfg)
-    } else {
-        None
-    };
+    let tile = args
+        .tile
+        .map(|sz| -> Result<TileConfig, CliError> {
+            check_pos("predict", "--tile", u64::from(sz))?;
+            let overlap = args.tile_overlap.unwrap_or(0.2);
+            if !bounds::TILE_OVERLAP.contains_f64(f64::from(overlap)) {
+                return Err(invalid_config(
+                    "predict",
+                    format!("--tile-overlap must be in [0, 1), got {overlap}"),
+                ));
+            }
+            let tile_batch = args.tile_batch.unwrap_or(8);
+            check_pos("predict", "--tile-batch", tile_batch as u64)?;
+            let cfg = TileConfig {
+                tile_width: sz,
+                tile_height: sz,
+                overlap_x: overlap,
+                overlap_y: overlap,
+                full_image: !args.no_tile_full_image,
+                tile_batch,
+                merge_metric: args.tile_merge.map_or(TileMergeMetric::Ios, Into::into),
+                max_det: args.max_det as usize,
+                ..TileConfig::default()
+            };
+            cfg.validate().map_err(eng)?;
+            Ok(cfg)
+        })
+        .transpose()?;
+    let tta = args
+        .tta
+        .then(|| -> Result<TtaConfig, CliError> {
+            let scales = args.tta_scales.clone().unwrap_or_else(|| DEFAULT_TTA_SCALES.to_vec());
+            let cfg = TtaConfig { hflip: !args.no_tta_hflip, scales, ..TtaConfig::default() };
+            cfg.validate().map_err(eng)?;
+            if let Some(imgsz) = args.imgsz {
+                cfg.resolve_imgszs(imgsz).map_err(eng)?;
+            }
+            Ok(cfg)
+        })
+        .transpose()?;
     Ok(PredictOptions { tta, tile })
 }
 
@@ -328,9 +331,7 @@ fn save_annotated(
         None => annotate(&mut canvas, detections),
     }
     let io = |e: String| io_err(format!("cannot write {}: {e}", json::path(dst)));
-    if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| io(e.to_string()))?;
-    }
+    ensure_parent(dst).map_err(|e| io(e.to_string()))?;
     let encoded = folo_data::encode(&canvas, fmt).map_err(|e| io(e.to_string()))?;
     write_atomic(dst, &encoded).map_err(|e| io(e.to_string()))?;
     Ok(dst.to_path_buf())
@@ -338,7 +339,7 @@ fn save_annotated(
 
 pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     let eng = |e| engine_error("predict", e);
-    check_fusion_iou(args.fusion_iou)?;
+    check_fusion_iou(args.fusion.fusion_iou)?;
     check_infer_args("predict", args.conf, args.iou, args.max_det, args.imgsz, bounds::INFER_IMGSZ, None)?;
     let (predict_opts, track_cfg) = (build_predict_options(&args)?, build_track_config(&args)?);
     let cal = args
@@ -349,14 +350,7 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     check_save_dir(args.save.as_deref())?;
     check_save_outside(args.save.as_deref(), &args.sources)?;
     let shape = format!("imgsz {:?} head {:?} tile {:?} tta {}", args.imgsz, args.head, args.tile, args.tta);
-    let model = open_model(
-        "predict",
-        &args.model,
-        &args.device,
-        (args.half, args.precision),
-        args.tensor_cores,
-        &shape,
-    )?;
+    let model = open_model("predict", &args.model, &args.runtime, &shape)?;
     if let Some((path, c)) = &cal {
         super::thresholds::check_thresholds_for_model(path, c, model.classes().len())?;
     }
@@ -372,8 +366,8 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
         max_det: args.max_det as usize,
         rect: true,
         head: args.head.map(Into::into),
-        fusion: args.fusion.into(),
-        fusion_iou: args.fusion_iou,
+        fusion: args.fusion.fusion.into(),
+        fusion_iou: args.fusion.fusion_iou,
         score: score_rule,
         ..PredictConfig::default()
     };
@@ -384,14 +378,12 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
     let cal_gate =
         cal.as_ref().filter(|(_, c)| !c.is_empty()).map(|(_, c)| (c.global.best_conf, c.per_class_map()));
     if let Some(tc) = &track_cfg {
+        let floor = |c| track_det_conf(c, tc.low_thresh, score_rule, head_mode);
         let mut pcfg = predictor.config().clone();
-        pcfg.conf = track_det_conf(pcfg.conf, tc.low_thresh, score_rule, head_mode);
+        pcfg.conf = floor(pcfg.conf);
         predictor.set_config(pcfg).map_err(eng)?;
         if let Some(map) = predictor.per_class_conf() {
-            let lowered = map
-                .iter()
-                .map(|(&k, &v)| (k, track_det_conf(v, tc.low_thresh, score_rule, head_mode)))
-                .collect();
+            let lowered = map.iter().map(|(&k, &v)| (k, floor(v))).collect();
             predictor.set_per_class_conf(Some(lowered)).map_err(eng)?;
             predictor.set_conf_inclusive(tc.low_thresh == 0.0);
         }
@@ -571,13 +563,11 @@ mod tests {
         for ok in [None, Some(dir.path()), Some(&dir.join("new-folder"))] {
             check_save_dir(ok).unwrap();
         }
-        let empty = check_save_dir(Some(Path::new(""))).unwrap_err();
-        assert_eq!((empty.exit, empty.code.as_str()), (ExitCode::Usage, "usage"));
-        assert!(empty.message.contains("--save"));
-
-        let is_file = check_save_dir(Some(&file)).unwrap_err();
-        assert_eq!((is_file.exit, is_file.code.as_str()), (ExitCode::Usage, "usage"));
-        assert!(is_file.message.contains("not a folder"), "{}", is_file.message);
+        for (bad, needle) in [(Path::new(""), "--save"), (file.as_path(), "not a folder")] {
+            let e = check_save_dir(Some(bad)).unwrap_err();
+            assert_eq!((e.exit, e.code.as_str()), (ExitCode::Usage, "usage"));
+            assert!(e.message.contains(needle), "{}", e.message);
+        }
     }
 
     #[test]
@@ -609,8 +599,10 @@ mod tests {
         let colliding = dir.join(&colliding_name);
         let counter = std::sync::atomic::AtomicU64::new(0);
         super::super::write_atomic_with(&colliding, b"exact", &counter).unwrap();
-        assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 2);
-        assert_eq!(std::fs::read(&colliding).unwrap(), b"exact");
+        assert_eq!(
+            (counter.load(std::sync::atomic::Ordering::Relaxed), std::fs::read(&colliding).unwrap()),
+            (2, b"exact".to_vec())
+        );
 
         let existing_dir = dir.join("taken");
         std::fs::create_dir(&existing_dir).unwrap();
