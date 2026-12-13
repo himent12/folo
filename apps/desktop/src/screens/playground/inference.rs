@@ -1,0 +1,325 @@
+//! Playground enhancement presets shared by A/B, the batch queue and single-image prediction.
+//! Keep the choices and JSON metadata in step with `web/src/lib/inference/options.ts`.
+
+use std::rc::Rc;
+
+use folo_ui::{
+    AccessibleRole, AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Styled, Window, px,
+};
+use folo_vision::{PredictOptions, TileConfig, TtaConfig};
+
+use super::{between, col, hover_bg, label_med, muted_wrap, row};
+use crate::app::{FoloApp, act};
+use crate::theme::{radius, theme, ty};
+use crate::ui::*;
+
+const SIZES: [u32; 4] = [320, 512, 640, 1024];
+const OVERLAPS: [f32; 4] = [0., 0.1, 0.2, 0.3];
+const SCALES: &[f32] = &[0.83, 1., 1.17];
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    #[default]
+    Standard,
+    Sahi,
+    Tta,
+}
+
+/// Remember each mode's tuning when switching back to it. Only active settings go on the wire.
+#[derive(Clone, Copy)]
+pub(crate) struct PlayInference {
+    expanded: bool,
+    mode: Mode,
+    size: usize,
+    overlap: usize,
+    full_image: bool,
+    multi: bool,
+    flip: bool,
+}
+
+impl Default for PlayInference {
+    fn default() -> Self {
+        Self {
+            expanded: false,
+            mode: Mode::Standard,
+            size: 2,
+            overlap: 2,
+            full_image: true,
+            multi: true,
+            flip: true,
+        }
+    }
+}
+
+/// Public prediction metadata, independent of the device that produced the result.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub(crate) enum Enhancement {
+    Sahi { tile_size: u32, overlap: f32, full_image: bool },
+    Tta { hflip: bool, scales: &'static [f32] },
+}
+
+impl Enhancement {
+    fn label(self) -> String {
+        match self {
+            Self::Sahi { tile_size, .. } => format!("SAHI {tile_size}px"),
+            Self::Tta { hflip, scales } => {
+                format!("TTA {}×{}", scales.len(), if hflip { " + flip" } else { "" })
+            }
+        }
+    }
+
+    fn options(self, iou: f32, limit: usize) -> PredictOptions {
+        match self {
+            Self::Sahi { tile_size, overlap, full_image } => PredictOptions::with_tile(TileConfig {
+                overlap_x: overlap,
+                overlap_y: overlap,
+                full_image,
+                max_det: limit,
+                ..TileConfig::new(tile_size)
+            }),
+            Self::Tta { hflip, scales } => PredictOptions::with_tta(TtaConfig {
+                hflip,
+                scales: scales.to_vec(),
+                merge_iou: Some(if iou >= 0.99 { 0.7 } else { iou }),
+                max_det: Some(limit),
+                ..Default::default()
+            }),
+        }
+    }
+}
+
+impl PlayInference {
+    pub(crate) fn active(&self) -> Option<Enhancement> {
+        match self.mode {
+            Mode::Standard => None,
+            Mode::Sahi => Some(Enhancement::Sahi {
+                tile_size: SIZES[self.size],
+                overlap: OVERLAPS[self.overlap],
+                full_image: self.full_image,
+            }),
+            Mode::Tta => {
+                Some(Enhancement::Tta { hflip: self.flip, scales: if self.multi { SCALES } else { &[1.] } })
+            }
+        }
+    }
+
+    pub(crate) fn options(&self, iou: f32, limit: u32) -> PredictOptions {
+        self.active().map(|mode| mode.options(iou, limit as usize)).unwrap_or_default()
+    }
+
+    pub(crate) fn standard(&mut self) {
+        self.mode = Mode::Standard;
+    }
+}
+
+impl FoloApp {
+    pub(crate) fn play_inference_unavailable(&self) -> Option<&'static str> {
+        if !self.store.api.local_inference() {
+            Some("Demo uses single-pass detections. Connect to a live server for SAHI and TTA.")
+        } else if self.play_target.is_none() && !self.store.supports_predict_options() {
+            Some(
+                "This server does not advertise SAHI or TTA. Choose Local CPU or GPU, or upgrade folo serve.",
+            )
+        } else {
+            None
+        }
+    }
+
+    fn change_inference(&mut self, update: impl FnOnce(&mut PlayInference), cx: &mut Context<Self>) {
+        let before = self.play_inference.active();
+        update(&mut self.play_inference);
+        if self.play_inference_unavailable().is_some() {
+            self.play_inference.standard();
+        }
+        if self.play_inference.active() != before {
+            self.refresh_play_inference(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn play_inference_controls(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = theme(cx);
+        let opts = self.play_inference;
+        let summary = opts.active().map(Enhancement::label).unwrap_or_else(|| "Standard".into());
+        let header = hover_bg(&t, row(4.).id("play-inference").h(px(28.)).mx(px(-4.)).px(px(4.)))
+            .accessible("Inference options", AccessibleRole::Toggle { on: opts.expanded })
+            .child(icon(
+                if opts.expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
+                12.,
+                t.text_tertiary,
+            ))
+            .child(label_med(&t, "Inference"))
+            .child(folo_ui::div().flex_1())
+            .child(
+                text(ty::SM, if opts.mode == Mode::Standard { t.text_tertiary } else { t.accent_text })
+                    .child(summary),
+            );
+        let toggle = self.play_ctx(window, cx).bind(header, "play-inference", radius::SM, |app, _, cx| {
+            app.play_inference.expanded = !app.play_inference.expanded;
+            cx.notify();
+        });
+        let mut body = col(8.).child(toggle);
+        if !opts.expanded {
+            return body.into_any_element();
+        }
+
+        let reason = self.play_inference_unavailable();
+        let why = reason.map(SharedString::from);
+        body = body.child(self.segmented_fill_with(
+            "play-method",
+            &["Standard", "SAHI", "TTA"],
+            opts.mode as usize,
+            &[None, why.clone(), why],
+            window,
+            cx,
+            Rc::new(|app, i, _, cx| {
+                app.change_inference(
+                    |cfg| {
+                        cfg.mode = match i {
+                            1 => Mode::Sahi,
+                            2 => Mode::Tta,
+                            _ => Mode::Standard,
+                        }
+                    },
+                    cx,
+                )
+            }),
+        ));
+        match opts.mode {
+            Mode::Standard => body.child(
+                muted_wrap(
+                    &t,
+                    reason.unwrap_or(
+                        "One pass per image. Use SAHI for small objects or TTA to combine several views.",
+                    ),
+                )
+                .w_full(),
+            ),
+            Mode::Sahi => body
+                .child(label_med(&t, "Tile size (px)"))
+                .child(self.segmented_fill_with(
+                    "play-tile-size",
+                    &["320", "512", "640", "1024"],
+                    opts.size,
+                    &[],
+                    window,
+                    cx,
+                    Rc::new(|app, i, _, cx| app.change_inference(|cfg| cfg.size = i, cx)),
+                ))
+                .child(label_med(&t, "Overlap"))
+                .child(self.segmented_fill_with(
+                    "play-overlap",
+                    &["0%", "10%", "20%", "30%"],
+                    opts.overlap,
+                    &[],
+                    window,
+                    cx,
+                    Rc::new(|app, i, _, cx| app.change_inference(|cfg| cfg.overlap = i, cx)),
+                ))
+                .child(between(8.).child(label_med(&t, "Full image pass")).child(self.switch(
+                    "play-full",
+                    opts.full_image,
+                    window,
+                    cx,
+                    act(|app, _, cx| {
+                        app.change_inference(|cfg| cfg.full_image = !cfg.full_image, cx);
+                    }),
+                )))
+                .child(
+                    muted_wrap(
+                        &t,
+                        "Overlapping tiles help find small objects. A full pass also catches larger ones.",
+                    )
+                    .w_full(),
+                ),
+            Mode::Tta => body
+                .child(label_med(&t, "Scales"))
+                .child(self.segmented_fill_with(
+                    "play-scales",
+                    &["3 scales", "1.0× only"],
+                    usize::from(!opts.multi),
+                    &[],
+                    window,
+                    cx,
+                    Rc::new(|app, i, _, cx| app.change_inference(|cfg| cfg.multi = i == 0, cx)),
+                ))
+                .child(between(8.).child(label_med(&t, "Horizontal flip")).child(self.switch(
+                    "play-flip",
+                    opts.flip,
+                    window,
+                    cx,
+                    act(|app, _, cx| {
+                        app.change_inference(|cfg| cfg.flip = !cfg.flip, cx);
+                    }),
+                )))
+                .child(
+                    muted_wrap(
+                        &t,
+                        match (opts.multi, opts.flip) {
+                            (true, true) => {
+                                "Fuse detections at 0.83×, 1× and 1.17× and their mirrored views."
+                            }
+                            (true, false) => "Fuse detections at 0.83×, 1× and 1.17×.",
+                            (false, true) => "Fuse detections from the original and mirrored image.",
+                            (false, false) => "One view. Add a scale or flip to combine detections.",
+                        },
+                    )
+                    .w_full(),
+                ),
+        }
+        .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{Route, test_helpers::AppHarness};
+
+    #[test]
+    fn presets_match_studio_and_send_one_method_at_a_time() {
+        let mut state = PlayInference::default();
+        assert_eq!(state.options(0.6, 200), PredictOptions::default());
+        state.mode = Mode::Sahi;
+        let options = state.options(0.6, 200);
+        assert!(options.tta.is_none());
+        let tile = options.tile.unwrap();
+        assert_eq!((tile.tile_width, tile.tile_height, tile.max_det), (640, 640, 200));
+        assert_eq!((tile.overlap_x, tile.overlap_y, tile.full_image), (0.2, 0.2, true));
+        state.mode = Mode::Tta;
+        let options = state.options(0.6, 200);
+        assert!(options.tile.is_none());
+        let tta = options.tta.unwrap();
+        assert_eq!((tta.hflip, tta.merge_iou, tta.max_det), (true, Some(0.6), Some(200)));
+        assert_eq!(tta.scales, SCALES);
+        state.multi = false;
+        state.flip = false;
+        let single = state.options(1., 300).tta.unwrap();
+        assert_eq!((single.scales, single.hflip, single.merge_iou), (vec![1.], false, Some(0.7)));
+        let summary = serde_json::to_value(state.active()).unwrap();
+        assert_eq!(summary, serde_json::json!({"mode": "tta", "scales": [1.], "hflip": false}));
+    }
+
+    #[test]
+    fn keyboard_does_not_enable_enhanced_predictions_on_demo_data() {
+        let mut h = AppHarness::open();
+        h.drive_settle(|app, w, cx| {
+            app.navigate(Route::Playground, w, cx);
+            app.pick_play_model("m_44c0".into(), cx);
+        });
+        h.assert_keys(&["play-inference"]);
+        h.activate_settle("play-inference");
+        h.check(|app| app.play_inference.expanded && app.play_inference_unavailable().is_some());
+        h.act_settle(|app, cx| app.change_inference(|state| state.mode = Mode::Tta, cx));
+        h.check(|app| app.play_inference.active().is_none());
+        h.assert_no_keys(&["play-flip", "play-full"]);
+        h.activate_settle("play-inference");
+        h.check(|app| !app.play_inference.expanded);
+    }
+}

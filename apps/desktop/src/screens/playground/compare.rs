@@ -384,6 +384,7 @@ pub struct CompareSideExport<'a> {
 /// Formats Compare A/B predictions and delta summary as pretty-printed JSON.
 #[allow(clippy::too_many_arguments)]
 pub fn compare_detections_json(
+    inference: Option<super::inference::Enhancement>,
     image: &str,
     image_size: (u32, u32),
     conf: f32,
@@ -427,6 +428,8 @@ pub fn compare_detections_json(
     }
     #[derive(serde::Serialize)]
     struct CompareExport<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        inference: Option<super::inference::Enhancement>,
         mode: &'static str,
         image: &'a str,
         image_size: ImageDims,
@@ -455,6 +458,7 @@ pub fn compare_detections_json(
     }
 
     Ok(serde_json::to_string_pretty(&CompareExport {
+        inference,
         mode: "compare",
         image,
         image_size: ImageDims { width: image_size.0, height: image_size.1 },
@@ -550,6 +554,7 @@ mod tests {
         let (sa, sb) = (mk("shapes-n", "m_a", Some(0.7), &pa, &ra), mk("shapes-s", "m_b", None, &pb, &rb));
         let v: serde_json::Value = serde_json::from_str(
             &compare_detections_json(
+                None,
                 "shapes / val_001.png",
                 (640, 480),
                 0.25,

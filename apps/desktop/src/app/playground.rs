@@ -221,6 +221,7 @@ impl FoloApp {
         input: PredictInput,
         per_class: &BTreeMap<u32, f32>,
     ) -> (PredictRequest, f32) {
+        let max_det = 300;
         let (conf, per_class_conf, conf_inclusive, floor) = self.play_predict_threshold_params(per_class);
         (
             PredictRequest {
@@ -228,7 +229,8 @@ impl FoloApp {
                 input,
                 conf,
                 iou: self.play_iou,
-                max_det: 300,
+                max_det,
+                options: self.play_inference.options(self.play_iou, max_det),
                 per_class_conf,
                 conf_inclusive,
             },
@@ -574,6 +576,11 @@ impl FoloApp {
             return;
         }
         self.play_target = target;
+        if self.play_inference_unavailable().is_some() && self.play_inference.active().is_some() {
+            self.play_inference.standard();
+            self.refresh_play_inference(cx);
+            return;
+        }
         self.invalidate_play_batch();
         for is_b in [false, true] {
             if is_b && !self.play_compare.enabled {
@@ -587,6 +594,17 @@ impl FoloApp {
                 self.rerun_stage_predict(is_b, cx);
             }
         }
+    }
+
+    /// A change to the inference method affects every cached box, including a hidden comparison.
+    pub(crate) fn refresh_play_inference(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_play_batch();
+        self.play_pred_seq += 1;
+        self.play_compare.pred_b_seq += 1;
+        self.clear_stage_pred(false);
+        self.clear_stage_pred(true);
+        self.clear_all_play_hover();
+        self.run_stage_predict(cx);
     }
 
     /// Returns the validation dataset offered for the active Playground model.

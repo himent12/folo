@@ -52,7 +52,9 @@ pub(crate) fn filter_detections(boxes: &[ScoredBox], conf: f32, class: Option<u3
 }
 
 /// Formats the currently visible Playground detections as pretty-printed JSON for clipboard or file export.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn detections_json(
+    inference: Option<super::inference::Enhancement>,
     model: &str,
     image: &str,
     conf: f32,
@@ -63,6 +65,8 @@ pub(crate) fn detections_json(
 ) -> anyhow::Result<String> {
     #[derive(serde::Serialize)]
     struct Export<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        inference: Option<super::inference::Enhancement>,
         model: &'a str,
         image: &'a str,
         conf: f32,
@@ -75,6 +79,7 @@ pub(crate) fn detections_json(
         detections: &'a [&'a ScoredBox],
     }
     Ok(serde_json::to_string_pretty(&Export {
+        inference,
         model,
         image,
         conf,

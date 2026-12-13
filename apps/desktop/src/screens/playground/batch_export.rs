@@ -38,6 +38,7 @@ pub fn batch_summary_export_filename(model_name: &str, count: usize) -> String {
 /// Formats completed Playground batch predictions as pretty-printed JSON.
 #[allow(clippy::too_many_arguments)]
 pub fn batch_detections_json(
+    inference: Option<super::inference::Enhancement>,
     model: &str,
     model_id: &str,
     conf: f32,
@@ -60,6 +61,8 @@ pub fn batch_detections_json(
     }
     #[derive(serde::Serialize)]
     struct BatchExport<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        inference: Option<super::inference::Enhancement>,
         mode: &'static str,
         model: &'a str,
         model_id: &'a str,
@@ -89,6 +92,7 @@ pub fn batch_detections_json(
         })
         .collect();
     Ok(serde_json::to_string_pretty(&BatchExport {
+        inference,
         mode: "batch",
         model,
         model_id,
@@ -235,6 +239,7 @@ impl FoloApp {
         let (res, fname, summary) =
             self.with_batch_entries("json", |model_name, model_id, e2e, entries| {
                 batch_detections_json(
+                    self.play_inference.active(),
                     model_name,
                     model_id,
                     self.play_conf,
@@ -358,6 +363,7 @@ mod tests {
             ]
         );
         let raw = batch_detections_json(
+            None,
             "folo-n",
             "m_1",
             0.3,

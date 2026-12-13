@@ -7,10 +7,13 @@ mod batch_ui;
 mod compare;
 mod compare_ui;
 mod export;
+mod inference;
 mod page;
 mod side;
 mod stage;
 mod thresholds;
+
+pub(crate) use inference::PlayInference;
 
 use std::borrow::Cow;
 use std::rc::Rc;

@@ -426,7 +426,7 @@ fn run(
     p.set_per_class_conf(req.per_class_conf.as_ref().filter(|m| !m.is_empty()).cloned())
         .map_err(engine_error)?;
     p.set_conf_inclusive(req.conf_inclusive);
-    let out = p.predict(&img).map_err(engine_error)?;
+    let out = p.predict_with_options(&img, &req.options).map_err(engine_error)?;
     let timing = folo_vision::Timing::new(
         out.timing.preprocess_ms + decode_ms,
         out.timing.inference_ms,
@@ -479,6 +479,7 @@ mod tests {
             max_det: 300,
             per_class_conf: None,
             conf_inclusive: false,
+            options: Default::default(),
         }
     }
 
@@ -675,6 +676,7 @@ mod tests {
             max_det: 300,
             per_class_conf: None,
             conf_inclusive: false,
+            options: Default::default(),
         };
         let server = api.predict(&req).unwrap();
         let top = |r: &PredictResponse| r.boxes.iter().filter(|b| b.score >= 0.25).count();

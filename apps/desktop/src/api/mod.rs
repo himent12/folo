@@ -87,6 +87,8 @@ pub enum PredictInput {
 pub struct PredictRequest {
     pub model_id: String,
     pub input: PredictInput,
+    /// Shared by the local engine and the JSON and multipart server requests.
+    pub options: folo_vision::PredictOptions,
     pub conf: f32,
     pub iou: f32,
     pub max_det: u32,

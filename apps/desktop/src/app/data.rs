@@ -174,6 +174,12 @@ impl FoloApp {
                         this.store.capabilities = s.capabilities;
                         this.store.data_dir = s.data_dir;
                         this.store.features = s.features;
+                        if this.play_inference.active().is_some()
+                            && this.play_inference_unavailable().is_some()
+                        {
+                            this.play_inference.standard();
+                            this.refresh_play_inference(cx);
+                        }
                         s.system
                     })
                     .into();

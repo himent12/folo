@@ -185,6 +185,11 @@ impl Store {
         self.has_feature("run_cli")
     }
 
+    /// Server accepts tiled inference and test-time augmentation on both prediction endpoints.
+    pub fn supports_predict_options(&self) -> bool {
+        self.has_feature(folo_api::FEATURE_PREDICT_OPTIONS)
+    }
+
     pub fn supports_threshold_calibration(&self) -> bool {
         self.has_feature(FEATURE_THRESHOLD_CALIBRATION)
     }

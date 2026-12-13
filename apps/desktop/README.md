@@ -389,6 +389,10 @@ Everything comes through `api::Backend`, typed with the shared `crates/folo-api`
 
 - **`HttpBackend`** talks to `folo serve` (docs/API.md): JSON over HTTP with `ureq`, live runs over SSE on a
   background thread, image bytes for the grid, multipart uploads for the Playground.
+- **Inference options** (`src/screens/playground/inference.rs`) are shared by single-image, A/B and batch
+  predictions. Changing the method or a preset clears previous batch detections. Run All to refresh the batch.
+  A live server needs `predict_options` for SAHI and TTA. With an older server, use Local CPU or Local GPU.
+  JSON includes the selected enhancement and parameters. Standard keeps the original request and export shape.
 - **Local inference** (`src/local.rs`): Playground's *Run on* switch runs the model in this process instead of on the
   server: Local GPU (folo-gpu, wgpu) or Local CPU. Weights are the f16 export from
   `GET /api/models/{id}/weights?format=f16`, held in memory and revalidated by ETag before each run (a retrained model

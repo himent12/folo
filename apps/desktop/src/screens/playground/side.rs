@@ -327,6 +327,7 @@ impl FoloApp {
                     field("NMS IoU", format!("{:.2}", self.play_iou), iou.into_any_element(), iou_help)
                 };
                 d.child(run_on)
+                    .child(self.play_inference_controls(window, cx))
                     .child(field("Confidence", fmt_conf(self.play_conf), conf.into_any_element(), conf_help))
                     .child(between(6.).h(px(22.)).children(per_class_toggle).children(best_el))
                     .children(per_class_drawer)

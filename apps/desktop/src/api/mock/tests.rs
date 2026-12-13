@@ -122,6 +122,7 @@ fn mock_eval_operating_points_images_and_stream_stop_flush() {
         max_det: 100,
         per_class_conf: None,
         conf_inclusive: false,
+        options: Default::default(),
     };
     let (lo, hi) = (m.predict(&req(0.1)).unwrap().boxes, m.predict(&req(0.6)).unwrap().boxes);
     assert!(hi.len() <= lo.len() && lo.iter().all(|b| b.score >= 0.1) && hi.iter().all(|b| b.score >= 0.6));
