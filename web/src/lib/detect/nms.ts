@@ -10,9 +10,8 @@ export function iou(a: NmsBox, b: NmsBox): number {
 }
 
 export function nms<T extends NmsBox>(boxes: readonly T[], iouThreshold: number, maxDet = Infinity): T[] {
-  const order = boxes.map((_, i) => i).sort((i, j) => boxes[j]!.score - boxes[i]!.score || i - j);
   const kept: T[] = [], byClass = new Map<number, T[]>();
-  for (const i of order) {
+  for (const i of boxes.map((_, k) => k).sort((a, b) => boxes[b]!.score - boxes[a]!.score || a - b)) {
     if (kept.length >= maxDet) break;
     const b = boxes[i]!, same = byClass.get(b.class);
     if (same?.some((k) => iou(k, b) > iouThreshold)) continue;
@@ -22,10 +21,10 @@ export function nms<T extends NmsBox>(boxes: readonly T[], iouThreshold: number,
   return kept;
 }
 
-export function thresholdForClass(classId: number, globalConf: number, perClassConf?: Readonly<Record<number, number>> | null): number {
-  const override = perClassConf?.[classId];
-  return typeof override === 'number' && Number.isFinite(override) ? override : globalConf;
-}
+export const thresholdForClass = (classId: number, globalConf: number, perClassConf?: Readonly<Record<number, number>> | null): number => {
+  const v = perClassConf?.[classId];
+  return typeof v === 'number' && Number.isFinite(v) ? v : globalConf;
+};
 
 export function effectiveMinConf(globalConf: number, perClassConf?: Readonly<Record<number, number>> | null): number {
   let min = globalConf;
@@ -34,9 +33,6 @@ export function effectiveMinConf(globalConf: number, perClassConf?: Readonly<Rec
 }
 
 export function filterDetections<T extends NmsBox>(boxes: readonly T[], o: FilterOptions): T[] {
-  const inclusive = o.confInclusive ?? true, map = o.perClassConf, hasMap = !!map && Object.keys(map).length > 0;
-  return nms(
-    boxes.filter((b) => { const t = hasMap ? thresholdForClass(b.class, o.conf, map) : o.conf; return inclusive ? b.score >= t : b.score > t; }),
-    o.iou, Math.max(0, Math.floor(o.maxDet)),
-  );
+  const inc = o.confInclusive ?? true, map = o.perClassConf, hasMap = !!map && Object.keys(map).length > 0;
+  return nms(boxes.filter((b) => { const t = hasMap ? thresholdForClass(b.class, o.conf, map) : o.conf; return inc ? b.score >= t : b.score > t; }), o.iou, Math.max(0, Math.floor(o.maxDet)));
 }

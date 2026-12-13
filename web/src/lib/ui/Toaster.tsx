@@ -10,18 +10,18 @@ export default function Toaster() {
   let el!: HTMLElement, hovered = false, focused = false, from: HTMLElement | null = null;
   let ro: ResizeObserver | null = null, mo: MutationObserver | null = null, mounted = true;
   const hold = () => toast.hold(hovered || focused);
+  const restoreFocus = (allow: boolean) => {
+    focused = false; hold();
+    if (allow && from?.isConnected) from.focus({ preventScroll: true });
+    from = null;
+  };
 
-  // Release hold and return focus immediately when a focused toast leaves `toast.items` programmatically.
   effect(() => {
     const items = toast.items;
     if (!focused) return;
-    const active = document.activeElement;
-    const host = active instanceof Element && el?.contains(active) ? active.closest<HTMLElement>('[data-toast]') : null;
+    const active = document.activeElement, host = active instanceof Element && el?.contains(active) ? active.closest<HTMLElement>('[data-toast]') : null;
     if (host && items.some((t) => t.id === Number(host.dataset.toast))) return;
-    focused = false;
-    hold();
-    if (from?.isConnected && (host !== null || !active || active === document.body)) from.focus({ preventScroll: true });
-    from = null;
+    restoreFocus(host !== null || !active || active === document.body);
   });
 
   const syncToastHeight = () => {
@@ -33,8 +33,7 @@ export default function Toaster() {
   effect(() => { void toast.items.length; syncToastHeight(); queueMicrotask(syncToastHeight); });
 
   const bindHost = (node: HTMLElement) => {
-    el = node;
-    ro?.disconnect(); mo?.disconnect();
+    el = node; ro?.disconnect(); mo?.disconnect();
     ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(syncToastHeight);
     ro?.observe(node);
     mo = typeof MutationObserver === 'undefined' ? null : new MutationObserver(syncToastHeight);
@@ -43,29 +42,18 @@ export default function Toaster() {
   };
 
   onCleanup(() => {
-    mounted = false;
-    ro?.disconnect(); mo?.disconnect(); ro = mo = null;
+    mounted = false; ro?.disconnect(); mo?.disconnect(); ro = mo = null; from = null;
     if (typeof document !== 'undefined') document.documentElement.style.removeProperty('--toast-h');
-    from = null;
     if (hovered || focused) (hovered = focused = false, hold());
   });
 
-  const onfocusin = (e: FocusEvent) => {
-    if (e.relatedTarget instanceof HTMLElement && !el.contains(e.relatedTarget)) from = e.relatedTarget;
-    focused = true; hold();
-  };
-  const onfocusout = (e: FocusEvent) => {
-    if (e.relatedTarget instanceof Node && el.contains(e.relatedTarget)) return;
-    focused = false; hold();
-  };
+  const onfocusin = (e: FocusEvent) => { if (e.relatedTarget instanceof HTMLElement && !el.contains(e.relatedTarget)) from = e.relatedTarget; focused = true; hold(); };
+  const onfocusout = (e: FocusEvent) => { if (!(e.relatedTarget instanceof Node && el.contains(e.relatedTarget))) (focused = false, hold()); };
   function close(id: number, run?: () => void) {
     run?.();
     const inside = !!el.querySelector(`[data-toast="${id}"]`)?.contains(document.activeElement);
     toast.dismiss(id);
-    if (!inside) return;
-    focused = false; hold();
-    if (from?.isConnected) from.focus({ preventScroll: true });
-    from = null;
+    if (inside) restoreFocus(true);
   }
   const keepFocus = (e: MouseEvent) => e.preventDefault();
 
@@ -77,11 +65,7 @@ export default function Toaster() {
             <li class={`toast ${t().tone}`} data-toast={t().id} role={t().tone === 'error' ? 'alert' : 'status'} transition:fly={{ y: 8, duration: motion(160), easing: cubicOut }}>
               <span class="icon"><Dynamic component={TONE_ICONS[t().tone]} size={16} strokeWidth={1.75} /></span>
               <p class="title">{t().title}</p>
-              {t().detail ? (
-                <p class="detail">
-                  {typeof t().detail === 'string' ? t().detail : <Meta><For each={t().detail as string[]} key={(d) => d}>{(d) => <span>{d()}</span>}</For></Meta>}
-                </p>
-              ) : null}
+              {t().detail ? <p class="detail">{typeof t().detail === 'string' ? t().detail : <Meta><For each={t().detail as string[]} key={(d) => d}>{(d) => <span>{d()}</span>}</For></Meta>}</p> : null}
               {t().action ? <button type="button" class="action" onmousedown={keepFocus} onclick={() => close(t().id, t().action!.run)}>{t().action!.label}</button> : null}
               <button type="button" class="close" aria-label="Dismiss" onmousedown={keepFocus} onclick={() => close(t().id)}><X size={14} /></button>
             </li>

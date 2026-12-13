@@ -18,43 +18,28 @@ export default function Dialog(props: DialogProps) {
   provideStatus(status);
   let el!: HTMLDialogElement, restore: (() => void) | null = null, alive = true, shown = false;
   const closedTick = signal(0);
+  const finishFocus = () => { const r = restore; restore = null; r?.(); };
 
   effect(() => {
     void closedTick.get();
     if (open.get() && !el.open) {
-      restore = rememberFocus();
-      shown = true;
-      el.showModal();
-      backdrop.opened();
-      el.focus();
+      restore = rememberFocus(); shown = true;
+      el.showModal(); backdrop.opened(); el.focus();
     } else if (!open.get() && el.open) (el.close(), untrack(onDialogClose));
   });
 
-  onCleanup(() => {
-    alive = shown = false;
-    const r = restore;
-    restore = null;
-    if (el?.open) el.close();
-    r?.();
-  });
+  onCleanup(() => { alive = shown = false; if (el?.open) el.close(); finishFocus(); });
 
   function onDialogClose() {
     if (!alive || el?.open || !shown) return;
-    shown = false;
-    closedTick.set((n) => n + 1);
-    open.set(false);
-    status.clear();
-    p.onclose?.();
-    void open.peek();
-    const r = restore;
-    restore = null;
-    r?.();
+    shown = false; closedTick.set((n) => n + 1); open.set(false); status.clear(); p.onclose?.();
+    void open.peek(); finishFocus();
   }
   const dismiss = () => { if (!p.onbeforeclose || p.onbeforeclose()) (el.close(), onDialogClose()); };
   const backdrop = backdropClose(() => el, dismiss);
 
   return (
-    <dialog ref={(e) => (el = e)} tabindex={-1} class={`${p.size} ${p.class}`} aria-labelledby={`${uid}-title`} aria-describedby={p.description ? `${uid}-desc` : undefined} onclose={onDialogClose} oncancel={(e) => { e.preventDefault(); dismiss(); }} onpointerdown={backdrop.onpointerdown} onmousedown={backdrop.onmousedown} onclick={backdrop.onclick}>
+    <dialog ref={(e) => (el = e)} tabindex={-1} class={`${p.size} ${p.class}`} aria-labelledby={`${uid}-title`} aria-describedby={p.description ? `${uid}-desc` : undefined} onclose={onDialogClose} oncancel={(e) => (e.preventDefault(), dismiss())} onpointerdown={backdrop.onpointerdown} onmousedown={backdrop.onmousedown} onclick={backdrop.onclick}>
       <div class="frame">
         <header use:sheetDrag={{ sheet: () => el, close: dismiss, enabled: () => sheet.current }}>
           {sheet.current ? <SheetHandle /> : null}

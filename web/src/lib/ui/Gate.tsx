@@ -2,20 +2,11 @@
 import { createUniqueId, css, untrack } from 'fw';
 import { tooltip } from './tooltip';
 
-export interface GateProps {
-  reason: string | null | undefined;
-  /** Control render callback receiving the reason element id (`why()`) for `aria-describedby`. */
-  children: (why: () => string | undefined) => JSX.Element;
-}
+export interface GateProps { reason: string | null | undefined; children: (why: () => string | undefined) => JSX.Element; }
 
 export default function Gate(props: GateProps) {
-  const uid = createUniqueId();
-  const why = () => (props.reason ? `${uid}-why` : undefined);
-  const body = () => {
-    const children = props.children;
-    return untrack(() => children(why));
-  };
-
+  const uid = createUniqueId(), why = () => (props.reason ? `${uid}-why` : undefined);
+  const body = () => { const children = props.children; return untrack(() => children(why)); };
   return (
     <>
       <span class="gate" class:off={!!props.reason} use:tooltip={props.reason}>{body()}</span>

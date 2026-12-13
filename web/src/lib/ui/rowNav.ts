@@ -1,13 +1,11 @@
 // Keyboard roving focus for list tables (`use:rowNav`): J/K, arrows, Home/End, Enter, optional X toggle, and session resume.
 import { isTyping } from '$lib/keys';
-import { on } from './internal';
+import { offAll, on } from './internal';
 import { keyPrefs } from './keyPrefs';
 
 export interface RowNavOptions { toggle?: (row: HTMLElement) => void; }
-
 const isRowVisible = (r: HTMLElement) => !r.hidden && r.style.display !== 'none' && (!r.checkVisibility || r.checkVisibility());
 
-/** Visible `[data-row]` elements inside a visible container. */
 export function navRows(root: HTMLElement): HTMLElement[] {
   if (root.checkVisibility && !root.checkVisibility()) return [];
   const out: HTMLElement[] = [];
@@ -19,28 +17,25 @@ function stepVisibleRow(root: HTMLElement, from: HTMLElement, move: number | 'fi
   if (root.checkVisibility && !root.checkVisibility()) return undefined;
   const list = root.querySelectorAll<HTMLElement>('[data-row]'), n = list.length;
   if (!n) return undefined;
-  const firstVis = () => { for (let i = 0; i < n; i++) if (isRowVisible(list[i]!)) return list[i]; };
-  if (move === 'first') return firstVis();
-  if (move === 'last') { for (let i = n - 1; i >= 0; i--) if (isRowVisible(list[i]!)) return list[i]; return undefined; }
+  const scan = (start: number, dir: 1 | -1) => { for (let i = start; i >= 0 && i < n; i += dir) if (isRowVisible(list[i]!)) return list[i]; };
+  if (move === 'first') return scan(0, 1);
+  if (move === 'last') return scan(n - 1, -1);
   let idx = -1;
   for (let i = 0; i < n; i++) if (list[i] === from) { idx = i; break; }
-  if (idx < 0) return firstVis();
+  if (idx < 0) return scan(0, 1);
   const dir = move > 0 ? 1 : -1;
-  for (let i = idx + dir; i >= 0 && i < n; i += dir) if (isRowVisible(list[i]!)) return list[i];
-  return isRowVisible(from) ? from : undefined;
+  return scan(idx + dir, dir) ?? (isRowVisible(from) ? from : undefined);
 }
 
 const hasRowNode = (nodes: NodeList) =>
   Array.from(nodes).some((n) => n.nodeType === 1 && ((n as Element).hasAttribute('data-row') || !!(n as Element).querySelector('[data-row]')));
 
-/** Assigns tabindex=0 to `keep` (if in `rows`) or the first row, and -1 to the rest. */
 export function settleTabStop(rows: HTMLElement[], keep?: HTMLElement | null): HTMLElement | undefined {
   const stop = keep && rows.includes(keep) ? keep : rows[0];
   for (const r of rows) r.tabIndex = r === stop ? 0 : -1;
   return stop;
 }
 
-/** Row `delta` steps from `from` (clamped), or `'first'` / `'last'`. */
 export function stepRow(rows: HTMLElement[], from: HTMLElement | null, delta: number | 'first' | 'last'): HTMLElement | undefined {
   if (!rows.length) return undefined;
   if (delta === 'first') return rows[0];
@@ -52,11 +47,8 @@ export function stepRow(rows: HTMLElement[], from: HTMLElement | null, delta: nu
 const MOVES: Record<string, number | 'first' | 'last'> = { j: 1, ArrowDown: 1, k: -1, ArrowUp: -1, Home: 'first', End: 'last' };
 const LETTERS = new Set(['j', 'k', 'x']), lastRow = new Map<string, string>();
 const listKey = (root: HTMLElement) => `${location.hash.split('?')[0]}|${root.getAttribute('aria-label') ?? ''}`;
-
-/** Clears remembered list row positions (for tests). */
 export const forgetRows = () => lastRow.clear();
 
-/** Action (`use:rowNav`) wiring roving row navigation onto a table or list container. */
 export function rowNav(root: HTMLElement, opts: RowNavOptions = {}) {
   let options = opts, current: HTMLElement | null = null, resumed = false;
   const list = listKey(root);
@@ -65,7 +57,7 @@ export function rowNav(root: HTMLElement, opts: RowNavOptions = {}) {
     const prev = current;
     current = row;
     if (rows) settleTabStop(rows, row);
-    else if (prev && prev !== row && root.contains(prev) && prev.tabIndex === 0) (prev.tabIndex = -1, row.tabIndex = 0);
+    else if (prev && prev !== row && root.contains(prev) && prev.tabIndex === 0) (prev.tabIndex = -1, (row.tabIndex = 0));
     else settleTabStop(navRows(root), row);
   };
   const settle = () => {
@@ -84,7 +76,7 @@ export function rowNav(root: HTMLElement, opts: RowNavOptions = {}) {
 
   const observer = typeof MutationObserver === 'undefined' ? null : new MutationObserver((records) => { if (records.some((r) => hasRowNode(r.addedNodes) || hasRowNode(r.removedNodes))) settle(); });
   observer?.observe(root, { childList: true, subtree: true });
-  const off = [
+  const off = offAll([
     on<KeyboardEvent>(root, 'keydown', (e) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
       const row = closestRow(e.target);
@@ -106,11 +98,9 @@ export function rowNav(root: HTMLElement, opts: RowNavOptions = {}) {
       const active = document.activeElement;
       if (active && active !== document.body && !(active instanceof HTMLElement && active.matches('main, h1, [data-route-focus]'))) return;
       const rows = navRows(root);
-      if (!rows.length) return;
-      e.preventDefault();
-      focusRow(current && rows.includes(current) ? current : rows[0], rows);
+      if (rows.length) (e.preventDefault(), focusRow(current && rows.includes(current) ? current : rows[0], rows));
     }),
-  ];
+  ]);
   settle();
-  return { update(next: RowNavOptions = {}) { options = next; }, destroy() { observer?.disconnect(); off.forEach((f) => f()); } };
+  return { update(next: RowNavOptions = {}) { options = next; }, destroy() { observer?.disconnect(); off(); } };
 }

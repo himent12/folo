@@ -8,17 +8,13 @@ export type ToastTone = 'success' | 'error' | 'info';
 export interface Toast { id: number; tone: ToastTone; title: string; detail?: string | string[]; action?: { label: string; run: () => void }; timeout: number; key?: string; }
 export interface ToastOptions { key?: string; }
 
-/** Default auto-dismiss timeout (ms) for plain notices. */
 export const AUTO_DISMISS_MS = 6000;
-/** Auto-dismiss durations by toast kind. */
 export const TOAST_MS = { note: AUTO_DISMISS_MS, action: 12_000, error: 20_000 };
 
-/** True when a server hint references API endpoints, MCP tools, or API docs meant for agents. */
 export const forAgents = (hint: string) => /\b(?:GET|POST|PUT|PATCH|DELETE) \/api\/|\(MCP\)|docs\/API\.md/.test(hint);
 const AGENT_TAIL = /(?::\s*(?:GET|POST|PUT|PATCH|DELETE) \/api\/\S*|\s*\([^()]*\))\s*$/;
 const PLAIN_HINTS = new Map<string, string>([['connection_in_use', 'stop its runs and wait until its instances are terminated']]);
 
-/** Strips agent-only endpoints from a server hint, returning actionable user clauses or null. */
 export function humanHint(hint: string): string | null {
   if (!forAgents(hint)) return hint;
   const parts: { text: string; sep: string }[] = [];
@@ -27,17 +23,15 @@ export function humanHint(hint: string): string | null {
     const c = hint[i];
     if (c === '(') depth++;
     else if (c === ')') depth = Math.max(0, depth - 1);
-    else if (depth === 0 && (c === ',' || c === ';') && hint[i + 1] === ' ') (parts.push({ text: hint.slice(from, i), sep: hint.slice(i, i + 2) }), from = i + 2);
+    else if (depth === 0 && (c === ',' || c === ';') && hint[i + 1] === ' ') (parts.push({ text: hint.slice(from, i), sep: hint.slice(i, i + 2) }), (from = i + 2));
   }
   parts.push({ text: hint.slice(from), sep: '' });
   const kept = parts.map((p) => ({ ...p, text: (forAgents(p.text) ? p.text.replace(AGENT_TAIL, '') : p.text).trim() })).filter((p) => p.text && !forAgents(p.text));
   return kept.map((p, i) => p.text + (i < kept.length - 1 ? p.sep : '')).join('') || null;
 }
 
-/** User-actionable hint for an `ApiError`, substituting plain copy where the endpoint is the subject. */
 export const userHint = (err: ApiError): string | null => (!err.hint ? null : (forAgents(err.hint) && PLAIN_HINTS.get(err.code)) || humanHint(err.hint));
 
-/** Formats an error (and user-facing `ApiError` hint) into a concise sentence or two. */
 export function errorDetail(err: unknown): string {
   const message = err instanceof ApiError && isOom(err) ? 'The GPU ran out of memory.' : err instanceof Error ? err.message : String(err);
   if (!(err instanceof ApiError)) return message;
@@ -62,10 +56,7 @@ class Toasts {
     this.#startedAt.set(id, Date.now());
     this.#timers.set(id, setTimeout(() => this.dismiss(id), ms));
   }
-  #dropState(id: number) {
-    clearTimeout(this.#timers.get(id));
-    this.#timers.delete(id); this.#remaining.delete(id); this.#startedAt.delete(id);
-  }
+  #dropState(id: number) { clearTimeout(this.#timers.get(id)); this.#timers.delete(id); this.#remaining.delete(id); this.#startedAt.delete(id); }
 
   show(t: Omit<Toast, 'id' | 'timeout'> & { timeout?: number }): number {
     const id = ++this.#id, timeout = t.tone === 'error' ? TOAST_MS.error : t.action ? TOAST_MS.action : TOAST_MS.note;
@@ -83,7 +74,6 @@ class Toasts {
   clear(key: string) { for (const t of this.items) if (t.key === key) this.dismiss(t.id); }
   dismiss(id: number) { this.#dropState(id); this.items = this.items.filter((t) => t.id !== id); }
 
-  /** Pauses or resumes auto-dismiss and eviction while pointer or focus is in the stack. */
   hold(on: boolean) {
     if (on === this.#held) return;
     this.#held = on;

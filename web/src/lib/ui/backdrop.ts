@@ -1,9 +1,5 @@
 // Modal `<dialog>` backdrop close handler that ignores drags starting inside and double-click opener spillovers.
-
-/** Window (ms) after pointer-triggered open during which a nearby press is treated as the second half of a double-click. */
-export const OPEN_GRACE_MS = 500;
-/** Maximum distance (px) from the opening press for a double-click continuation. */
-export const DOUBLE_CLICK_SLOP_PX = 16;
+export const OPEN_GRACE_MS = 500, DOUBLE_CLICK_SLOP_PX = 16;
 const OPENER_MS = 250;
 
 let last: { x: number; y: number; up: number } | null = null, listening = false;
@@ -15,18 +11,13 @@ function listen() {
   document.addEventListener('pointerup', () => last && (last.up = performance.now()), opts);
 }
 
-/** Returns `opened`, `onpointerdown`, `onmousedown`, and `onclick` backdrop handlers for a `<dialog>`. */
 export function backdropClose(dialog: () => HTMLDialogElement, close: () => void) {
   listen();
   let opener: { x: number; y: number; at: number } | null = null, down = false, continuing = false;
   return {
-    opened() {
-      const now = performance.now();
-      opener = last && now - Math.min(last.up, now) < OPENER_MS ? { x: last.x, y: last.y, at: now } : null;
-    },
+    opened() { const now = performance.now(); opener = last && now - Math.min(last.up, now) < OPENER_MS ? { x: last.x, y: last.y, at: now } : null; },
     onpointerdown(e: PointerEvent) {
-      const o = opener;
-      opener = null;
+      const o = opener; opener = null;
       continuing = !!o && performance.now() - o.at < OPEN_GRACE_MS && Math.hypot(e.clientX - o.x, e.clientY - o.y) <= DOUBLE_CLICK_SLOP_PX;
       down = e.target === dialog() && !continuing;
     },

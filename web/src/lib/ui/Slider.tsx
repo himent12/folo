@@ -8,7 +8,6 @@ export default function Slider(props: SliderProps) {
   const uid = createUniqueId(), field = getField();
   const p = defaults(props, { min: 0, max: 1, step: 0.01, format: (v: number) => v.toFixed(2), inline: false, id: `slider-${uid}` });
   const value = bindable(props, 'value'), pct = computed(() => ((value.get() - p.min) / (p.max - p.min || 1)) * 100);
-
   return (
     <div class="slider" class:inline={p.inline}>
       <div class="top"><label for={p.id}>{p.label}</label><output for={p.id} class="val">{p.format(value.get())}</output></div>
@@ -32,12 +31,7 @@ css`
   input::-webkit-slider-runnable-track { height: 4px; border-radius: 999px; background: linear-gradient(to right, var(--accent-line) 0, var(--accent-line) var(--pct), var(--line-control) var(--pct), var(--line-control) 100%); }
   input::-moz-range-track { height: 4px; border-radius: 999px; background: var(--line-control); }
   input::-moz-range-progress { height: 4px; border-radius: 999px; background: var(--accent-line); }
-  input::-webkit-slider-thumb {
-    -webkit-appearance: none; box-sizing: border-box; width: 16px; height: 16px;
-    margin-top: -6px;
-    border-radius: 50%; background: var(--bg-panel); border: 2px solid var(--accent-line);
-    box-shadow: 0 0 0 1px var(--line-strong), var(--shadow-sm); transition: transform var(--dur-fast) var(--ease-standard);
-  }
+  input::-webkit-slider-thumb { -webkit-appearance: none; box-sizing: border-box; width: 16px; height: 16px; margin-top: -6px; border-radius: 50%; background: var(--bg-panel); border: 2px solid var(--accent-line); box-shadow: 0 0 0 1px var(--line-strong), var(--shadow-sm); transition: transform var(--dur-fast) var(--ease-standard); }
   input::-moz-range-thumb { box-sizing: border-box; width: 16px; height: 16px; border-radius: 50%; background: var(--bg-panel); border: 2px solid var(--accent-line); box-shadow: 0 0 0 1px var(--line-strong); }
   input:hover::-webkit-slider-thumb, input:active::-webkit-slider-thumb { transform: scale(1.15); }
   input:focus-visible { outline: none; }

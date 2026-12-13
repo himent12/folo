@@ -6,7 +6,6 @@ import type { IconType } from './types';
 type Part = { t: string; k: 'n' | 'u' | 'slash' };
 const DURATION = /^~?\d+[hms]( \d+[hms])?$/;
 
-/** Splits a KPI value into numeric figures, duration unit suffixes, or pair slashes. */
 export function figureParts(value: string): Part[] {
   const pair = value.split(' / ');
   if (pair.length === 2) return [{ t: pair[0]!, k: 'n' }, { t: ' / ', k: 'slash' }, { t: pair[1]!, k: 'n' }];
@@ -16,7 +15,6 @@ export function figureParts(value: string): Part[] {
   return out;
 }
 
-/** Formatted KPI value with small tertiary unit suffixes. */
 export function Figure(props: { value: string; unit?: string }) {
   return (
     <>
@@ -33,17 +31,9 @@ export default function Stat(props: StatProps) {
   return (
     <div class={`stat ${p.size}`}>
       <span class="label">{p.icon ? <Dynamic component={p.icon} size={14} strokeWidth={1.75} aria-hidden="true" /> : null}{p.label}</span>
-      {p.loading ? (
-        <>
-          <span class="value ph"><Skeleton w={p.size === 'lg' ? '96px' : '64px'} h={p.size === 'lg' ? '28px' : p.size === 'sm' ? '12px' : '16px'} /></span>
-          {p.sub ? <span class="sub ph"><Skeleton w="72px" h="10px" /></span> : null}
-        </>
-      ) : (
-        <>
-          <span class="value"><Figure value={p.value} unit={p.unit} /></span>
-          {p.sub ? <span class="sub">{p.sub}</span> : null}
-        </>
-      )}
+      {p.loading
+        ? <><span class="value ph"><Skeleton w={p.size === 'lg' ? '96px' : '64px'} h={p.size === 'lg' ? '28px' : p.size === 'sm' ? '12px' : '16px'} /></span>{p.sub ? <span class="sub ph"><Skeleton w="72px" h="10px" /></span> : null}</>
+        : <><span class="value"><Figure value={p.value} unit={p.unit} /></span>{p.sub ? <span class="sub">{p.sub}</span> : null}</>}
     </div>
   );
 }

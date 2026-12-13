@@ -1,6 +1,6 @@
 // Shared collision-aware tooltip action (`use:tooltip`), popover-hosted inside open dialogs or body.
 import { formatKeys } from '$lib/keys';
-import { on } from './internal';
+import { offAll, on } from './internal';
 
 export type Side = 'top' | 'bottom' | 'right' | 'left';
 export type TooltipOptions = string | { text: string; keys?: string; side?: Side } | null | undefined;
@@ -8,10 +8,8 @@ interface Box { left: number; top: number; right: number; bottom: number; }
 
 const [GAP, ARROW_INSET, GRACE_MS] = [8, 8, 150];
 const FOCUSABLE = 'button, a[href], input, select, textarea, [tabindex]';
-/** Minimum margin kept from viewport edges and fixed chrome. */
 export const EDGE = 8;
 
-/** Computes collision-aware tooltip coordinates, flipped side, and arrow offset within `bounds`. */
 export function placeTip(anchor: Box, size: { width: number; height: number }, side: Side, bounds: Box) {
   const room: Record<Side, number> = { top: anchor.top - bounds.top, bottom: bounds.bottom - anchor.bottom, left: anchor.left - bounds.left, right: bounds.right - anchor.right };
   const need = (s: Side) => (s === 'top' || s === 'bottom' ? size.height : size.width) + GAP;
@@ -31,11 +29,9 @@ export function placeTip(anchor: Box, size: { width: number; height: number }, s
   return { x: Math.round(x), y: Math.round(y), side: s, arrow: Math.round(arrow) };
 }
 
-/** Placement bounds for a tooltip or InfoButton popover: viewport minus fixed chrome, narrowed to enclosing panel if wide enough. */
 export function boundsFor(node: HTMLElement, width: number): Box {
   const vw = document.documentElement.clientWidth || window.innerWidth;
-  const view = { left: EDGE, top: EDGE, right: vw - EDGE, bottom: window.innerHeight - EDGE };
-  const a = node.getBoundingClientRect();
+  const view = { left: EDGE, top: EDGE, right: vw - EDGE, bottom: window.innerHeight - EDGE }, a = node.getBoundingClientRect();
   for (const c of document.querySelectorAll<HTMLElement>('[data-tip-chrome]')) {
     if (c.contains(node)) continue;
     const r = c.getBoundingClientRect();
@@ -53,7 +49,6 @@ let tip: HTMLDivElement | null = null, showTimer: ReturnType<typeof setTimeout> 
 let lastHide = 0, activeAnchor: HTMLElement | null = null, pendingAnchor: HTMLElement | null = null, hideCurrent: (() => void) | null = null;
 
 const leave = () => { if (activeAnchor) (clearTimeout(hideTimer), (hideTimer = setTimeout(() => hideCurrent?.(), GRACE_MS))); };
-/** True when the browser supports the Popover API. */
 export const popovers = () => typeof HTMLElement !== 'undefined' && 'showPopover' in HTMLElement.prototype;
 
 function mount(host: HTMLElement): HTMLDivElement {
@@ -72,9 +67,8 @@ function mount(host: HTMLElement): HTMLDivElement {
 
 const norm = (o: TooltipOptions) => (!o ? null : typeof o === 'string' ? { text: o, side: 'top' as const } : { side: 'top' as const, ...o });
 
-/** Action (`use:tooltip`) attaching a hoverable, keyboard-accessible tooltip to `node`. */
 export function tooltip(node: HTMLElement, opts: TooltipOptions) {
-  let o = norm(opts), described: HTMLElement = node, offActive: (() => void)[] = [];
+  let o = norm(opts), described: HTMLElement = node, offActive = () => {};
   const target = () => (node.matches(FOCUSABLE) ? node : (node.querySelector<HTMLElement>(FOCUSABLE) ?? node));
   const own = (el: HTMLElement) => (el.getAttribute('aria-describedby') ?? '').split(/\s+/).filter((id) => id && id !== 'folo-tooltip');
   const release = (el: HTMLElement) => { const rest = own(el); rest.length ? el.setAttribute('aria-describedby', rest.join(' ')) : el.removeAttribute('aria-describedby'); };
@@ -89,33 +83,26 @@ export function tooltip(node: HTMLElement, opts: TooltipOptions) {
       el.appendChild(k);
     }
     const t = el.getBoundingClientRect(), p = placeTip(node.getBoundingClientRect(), t, o.side, boundsFor(node, t.width));
-    el.dataset.side = p.side;
-    el.style.setProperty('--arrow', `${p.arrow}px`);
-    el.style.transform = `translate(${p.x}px, ${p.y}px)`;
+    el.dataset.side = p.side; el.style.setProperty('--arrow', `${p.arrow}px`); el.style.transform = `translate(${p.x}px, ${p.y}px)`;
   };
 
   const hide = () => {
     cancelPending();
     if (activeAnchor !== node) return;
-    clearTimeout(hideTimer);
-    activeAnchor = null;
+    clearTimeout(hideTimer); activeAnchor = null;
     if (hideCurrent === hide) hideCurrent = null;
     if (tip && 'show' in tip.dataset) {
-      delete tip.dataset.show;
-      lastHide = Date.now();
+      delete tip.dataset.show; lastHide = Date.now();
       if (popovers() && tip.matches(':popover-open')) tip.hidePopover();
-      tip.hidden = true;
-      tip.textContent = '';
+      tip.hidden = true; tip.textContent = '';
     }
-    offActive.forEach((f) => f());
-    offActive = [];
+    offActive(); offActive = () => {};
     release(described);
   };
 
   const show = (immediate: boolean, focused?: HTMLElement) => {
     if (!o) return;
-    clearTimeout(showTimer);
-    pendingAnchor = node;
+    clearTimeout(showTimer); pendingAnchor = node;
     const delay = immediate || activeAnchor !== null || Date.now() - lastHide < 300 ? 0 : 450;
     showTimer = setTimeout(() => {
       if (pendingAnchor === node) pendingAnchor = null;
@@ -123,33 +110,28 @@ export function tooltip(node: HTMLElement, opts: TooltipOptions) {
       clearTimeout(hideTimer);
       if (activeAnchor && activeAnchor !== node) hideCurrent?.();
       const el = mount(node.closest<HTMLElement>('dialog[open]') ?? document.body);
-      el.dataset.show = '';
-      activeAnchor = node;
-      hideCurrent = hide;
-      paint(el);
+      el.dataset.show = ''; activeAnchor = node; hideCurrent = hide; paint(el);
       const next = focused ?? target();
       if (next !== described) release(described);
       described = next;
       described.setAttribute('aria-describedby', [...own(described), el.id].join(' '));
-      offActive.forEach((f) => f());
-      offActive = [
+      offActive();
+      offActive = offAll([
         on<KeyboardEvent>(document, 'keydown', (e) => { if (e.key === 'Escape') (e.preventDefault(), hide()); }),
         on(window, 'scroll', (e) => {
           const t = e.target;
-          if (t !== window && t !== e.currentTarget && t !== document && !(t instanceof Node && t.contains(node))) return;
-          clearTimeout(showTimer); pendingAnchor = null; hide();
+          if (t === window || t === e.currentTarget || t === document || (t instanceof Node && t.contains(node))) (clearTimeout(showTimer), (pendingAnchor = null), hide());
         }, { capture: true, passive: true }),
-      ];
+      ]);
     }, delay);
   };
 
-  const offNode = [
+  const offNode = offAll([
     on(node, 'pointerenter', () => { if (activeAnchor === node) clearTimeout(hideTimer); show(false); }),
     on(node, 'pointerleave', () => { cancelPending(); if (activeAnchor === node) leave(); }),
     on<FocusEvent>(node, 'focusin', (e) => { if (e.target instanceof HTMLElement && e.target.matches(':focus-visible')) show(true, e.target); }),
-    on(node, 'focusout', hide),
-    on(node, 'pointerdown', hide),
-  ];
+    on(node, 'focusout', hide), on(node, 'pointerdown', hide),
+  ]);
 
   return {
     update(next: TooltipOptions) {
@@ -157,6 +139,6 @@ export function tooltip(node: HTMLElement, opts: TooltipOptions) {
       if (!o) { if (activeAnchor === node || pendingAnchor === node) hide(); }
       else if (activeAnchor === node && tip && 'show' in tip.dataset) paint(tip);
     },
-    destroy() { o = null; cancelPending(); if (activeAnchor === node) hide(); offNode.forEach((f) => f()); },
+    destroy() { o = null; cancelPending(); if (activeAnchor === node) hide(); offNode(); },
   };
 }

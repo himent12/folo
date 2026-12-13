@@ -26,8 +26,8 @@ export function resolveGeneratedShapes(classes: readonly string[]): GeneratedSha
   for (const raw of classes) { const k = shapeIndex(raw); if (k >= 0) taken[k] = true; }
   return classes.map((raw) => {
     let k = shapeIndex(raw);
-    if (k < 0) { k = taken.findIndex((used) => !used); if (k < 0) k = 0; else taken[k] = true; }
-    return GENERATED_SHAPES[k]!;
+    if (k < 0) k = taken.findIndex((used) => !used);
+    return GENERATED_SHAPES[k < 0 ? 0 : ((taken[k] = true), k)]!;
   });
 }
 
@@ -59,13 +59,14 @@ export const isEntryActive = (e: Pick<BenchEntry, 'status'>) => ACTIVE_ENTRY.inc
 export const isLoopActive = (l: Pick<BenchLoop, 'status'>) => ACTIVE_LOOP.includes(l.status);
 
 export function rankEntries(entries: readonly BenchEntry[]): BenchEntry[] {
-  const ranked = (e: BenchEntry) => e.status === 'done' && !!e.score;
-  const byScore = (a: BenchEntry, b: BenchEntry) => (b.score?.total ?? 0) - (a.score?.total ?? 0) || a.created.localeCompare(b.created) || a.id.localeCompare(b.id);
-  return [
-    ...entries.filter((e) => ranked(e) && !e.score!.partial).sort(byScore),
-    ...entries.filter((e) => ranked(e) && e.score!.partial).sort(byScore),
-    ...entries.filter((e) => !ranked(e)).sort((a, b) => b.created.localeCompare(a.created) || b.id.localeCompare(a.id)),
-  ];
+  const tier = (e: BenchEntry) => (e.status === 'done' && e.score ? (e.score.partial ? 1 : 0) : 2);
+  return [...entries].sort((a, b) => {
+    const ta = tier(a), tb = tier(b);
+    if (ta !== tb) return ta - tb;
+    return ta < 2
+      ? (b.score?.total ?? 0) - (a.score?.total ?? 0) || a.created.localeCompare(b.created) || a.id.localeCompare(b.id)
+      : b.created.localeCompare(a.created) || b.id.localeCompare(a.id);
+  });
 }
 
 export function benchNameError(name: string): string | null {

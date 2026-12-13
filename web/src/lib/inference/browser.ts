@@ -1,4 +1,4 @@
-// Running FOLO models in this browser via folo-wasm (crates/folo-wasm, docs/WASM.md) on WebGPU or wasm CPU.
+// Browser WASM inference via folo-wasm (WebGPU or wasm CPU).
 import { ApiError } from '$lib/api/client';
 import type { Prediction, SystemInfo } from '$lib/api/types';
 import { signal } from 'fw';
@@ -38,12 +38,13 @@ export interface WasmModule {
 
 export function detectorInfoBadge(info: DetectorInfo | null | undefined): string | null {
   if (!info) return null;
-  const parts: string[] = [];
-  if (info.arch) parts.push(info.arch);
-  if (info.family === 'folo2' || info.arch.startsWith('folo2-')) parts.push('FOLO v2');
-  if (info.headMode === 'o2o' || info.headMode === 'o2m') parts.push(info.headMode);
-  if (info.hasIouHead) parts.push('IoU head');
-  if (info.precision === 'int8') parts.push('INT8'); else if (info.precision === 'f16') parts.push('f16');
+  const parts = [
+    info.arch,
+    (info.family === 'folo2' || info.arch.startsWith('folo2-')) && 'FOLO v2',
+    (info.headMode === 'o2o' || info.headMode === 'o2m') && info.headMode,
+    info.hasIouHead && 'IoU head',
+    info.precision === 'int8' ? 'INT8' : info.precision === 'f16' ? 'f16' : '',
+  ].filter(Boolean);
   return parts.length ? parts.join(' · ') : null;
 }
 
@@ -83,14 +84,12 @@ const WASM_FILES = [['folo-wasm/folo_wasm.js', /javascript/], ['folo-wasm/folo_w
 let probe: Promise<boolean | null> | null = null;
 export function probeWasm(fetcher: typeof fetch = fetch): Promise<boolean | null> {
   if (probe) return probe;
-  const p = Promise.all(
-    WASM_FILES.map(([path, type]): Promise<boolean | null> =>
-      fetcher(`${import.meta.env.BASE_URL}${path}`, { method: 'HEAD' }).then(
-        (r) => (r.ok ? type.test(r.headers.get('content-type') ?? '') : r.status === 404 || r.status === 410 ? false : null),
-        () => null,
-      ),
+  const p = Promise.all(WASM_FILES.map(([path, type]): Promise<boolean | null> =>
+    fetcher(`${import.meta.env.BASE_URL}${path}`, { method: 'HEAD' }).then(
+      (r) => (r.ok ? type.test(r.headers.get('content-type') ?? '') : r.status === 404 || r.status === 410 ? false : null),
+      () => null,
     ),
-  ).then((ok) => (ok.includes(false) ? false : ok.includes(null) ? null : true));
+  )).then((ok) => (ok.includes(false) ? false : ok.includes(null) ? null : true));
   probe = p;
   void p.then((v) => { if (v === null && probe === p) probe = null; });
   return p;
@@ -102,6 +101,7 @@ const detectorLoadErrors = new WeakSet<object>();
 export const isDetectorLoadError = (e: unknown): boolean => typeof e === 'object' && e !== null && detectorLoadErrors.has(e);
 const predMetaMap = new WeakMap<Prediction, { info: DetectorInfo; precision: BrowserPrecision }>();
 const predInfoVersion = signal(0);
+const readMeta = (pred: Prediction | null | undefined) => (void predInfoVersion.get(), pred ? predMetaMap.get(pred) : undefined);
 
 interface DetectorRequest {
   modelId: string; file: File | null; download: () => Promise<ArrayBuffer>; tag?: string | null;
@@ -113,6 +113,8 @@ interface Entry { detector: Promise<Detector>; users: number; evicted: boolean; 
 
 const unsupportedWasm = (code: string, feature: string, method: string) =>
   new ApiError(501, code, `This browser runtime build does not support ${feature}.`, `Rebuild folo-wasm with ${BUILD_WASM_HINT} to enable ${method}.`);
+const detCaps = (obj: Partial<Pick<Detector, 'detectTiled' | 'detectTta'>> | undefined): Partial<BrowserCapabilities> =>
+  obj ? { tiled: typeof obj.detectTiled === 'function', tta: typeof obj.detectTta === 'function' } : {};
 
 export class BrowserEngine {
   #phase = signal<Phase>('idle');
@@ -130,13 +132,11 @@ export class BrowserEngine {
   set info(v: DetectorInfo | null) { this.#info.set(v); }
   get capabilities(): BrowserCapabilities { return this.#capabilities.get(); }
 
-  infoFor(pred: Prediction | null | undefined): DetectorInfo | null { void predInfoVersion.get(); return pred ? (predMetaMap.get(pred)?.info ?? null) : null; }
-  precisionFor(pred: Prediction | null | undefined): BrowserPrecision | null { void predInfoVersion.get(); return pred ? (predMetaMap.get(pred)?.precision ?? null) : null; }
+  infoFor(pred: Prediction | null | undefined): DetectorInfo | null { return readMeta(pred)?.info ?? null; }
+  precisionFor(pred: Prediction | null | undefined): BrowserPrecision | null { return readMeta(pred)?.precision ?? null; }
   copyPredictionInfo(from: Prediction | null | undefined, to: Prediction): void {
     const meta = from ? predMetaMap.get(from) : undefined;
-    if (!meta) return;
-    predMetaMap.set(to, meta);
-    predInfoVersion.set((v) => v + 1);
+    if (meta) (predMetaMap.set(to, meta), predInfoVersion.set((v) => v + 1));
   }
 
   constructor(readonly load: () => Promise<WasmModule> = loadWasm, readonly decode: (image: Blob) => Promise<ImageData> = toImageData) {}
@@ -145,7 +145,7 @@ export class BrowserEngine {
   clearImageCache() { this.#lastImage = null; resetDecodeCanvas(); }
   dispose() {
     this.#requestSeq++;
-    for (const e of this.#detectors.values()) { e.evicted = true; this.#release(e); }
+    for (const e of this.#detectors.values()) (e.evicted = true, this.#release(e));
     this.#detectors.clear(); this.#lastImage = null; this.#inFlightDownload = null; resetDecodeCanvas();
   }
 
@@ -158,7 +158,7 @@ export class BrowserEngine {
       try { det = await entry.detector; }
       catch (err) { if (typeof err === 'object' && err !== null) detectorLoadErrors.add(err); throw err; }
       superseded();
-      this.#setCapabilities({ tiled: typeof det.detectTiled === 'function', tta: typeof det.detectTta === 'function' });
+      this.#setCapabilities(detCaps(det));
       this.#setPhase('ready', reqSeq, req.signal);
       const pixels = await this.#pixels(req, superseded);
       superseded();
@@ -193,10 +193,7 @@ export class BrowserEngine {
     const next: BrowserCapabilities = { tiled: patch.tiled ?? cur.tiled, tta: patch.tta ?? cur.tta, tracker: patch.tracker ?? cur.tracker };
     if (cur.tiled !== next.tiled || cur.tta !== next.tta || cur.tracker !== next.tracker) this.#capabilities.set(next);
   }
-  #recordModuleCaps(m: WasmModule) {
-    const proto = m.FoloDetector?.prototype;
-    this.#setCapabilities({ ...(proto ? { tiled: typeof proto.detectTiled === 'function', tta: typeof proto.detectTta === 'function' } : {}), tracker: typeof m.FoloTracker === 'function' });
-  }
+  #recordModuleCaps(m: WasmModule) { this.#setCapabilities({ ...detCaps(m.FoloDetector?.prototype), tracker: typeof m.FoloTracker === 'function' }); }
 
   async #pixels(req: { image: () => Promise<Blob>; imageKey?: string }, superseded: () => void): Promise<ImageData> {
     let key = req.imageKey !== undefined ? `key:${req.imageKey}` : null;
@@ -235,7 +232,7 @@ export class BrowserEngine {
         const loading = m.FoloDetector.load(bytes, { backend: req.backend, modelId: req.modelId, ...(prec !== 'auto' ? { precision: prec } : {}) });
         bytes = null;
         const det = await loading;
-        this.#setCapabilities({ tiled: typeof det.detectTiled === 'function', tta: typeof det.detectTta === 'function' });
+        this.#setCapabilities(detCaps(det));
         entry.phase = 'ready';
         return det;
       } finally { bytes = null; if (dl) this.#releaseDownload(dl); }
@@ -254,10 +251,10 @@ export class BrowserEngine {
   #acquireDownload(req: Pick<DetectorRequest, 'modelId' | 'download' | 'tag' | 'weightsFormat'>): DownloadSlot {
     if (!req.tag) return { key: null, bytes: req.download(), readers: 1 };
     const key = `${req.modelId}|${req.weightsFormat ?? 'f16'}|${req.tag}`;
-    if (this.#inFlightDownload?.key === key) { this.#inFlightDownload.readers++; return this.#inFlightDownload; }
-    const bytes = req.download(), slot: DownloadSlot = { key, bytes, readers: 1 };
+    if (this.#inFlightDownload?.key === key) return (this.#inFlightDownload.readers++, this.#inFlightDownload);
+    const slot: DownloadSlot = { key, bytes: req.download(), readers: 1 };
     this.#inFlightDownload = slot;
-    bytes.catch(() => { if (this.#inFlightDownload === slot) this.#inFlightDownload = null; });
+    slot.bytes.catch(() => { if (this.#inFlightDownload === slot) this.#inFlightDownload = null; });
     return slot;
   }
   #releaseDownload(slot: DownloadSlot) {
@@ -274,32 +271,26 @@ const fileId = (f: Blob) => { let id = fileIds.get(f); if (id === undefined) fil
 type DecodeCanvas = { canvas: OffscreenCanvas | HTMLCanvasElement; ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D };
 let decodeCanvas: DecodeCanvas | null = null;
 
-function createDecodeCanvas(width: number, height: number): DecodeCanvas {
-  if (typeof OffscreenCanvas !== 'undefined') {
-    try { const canvas = new OffscreenCanvas(width, height), ctx = canvas.getContext('2d', { willReadFrequently: true }); if (ctx) return { canvas, ctx }; }
-    catch { /* fall through */ }
-  }
-  if (typeof document !== 'undefined') {
-    const canvas = document.createElement('canvas'); canvas.width = width; canvas.height = height;
+function createDecodeCanvas(w: number, h: number): DecodeCanvas {
+  const tryCtx = (canvas: OffscreenCanvas | HTMLCanvasElement) => {
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (ctx) return { canvas, ctx };
-  }
+    return ctx ? ({ canvas, ctx } as DecodeCanvas) : null;
+  };
+  if (typeof OffscreenCanvas !== 'undefined') try { const c = tryCtx(new OffscreenCanvas(w, h)); if (c) return c; } catch { /* fall through */ }
+  if (typeof document !== 'undefined') { const c = tryCtx(Object.assign(document.createElement('canvas'), { width: w, height: h })); if (c) return c; }
   throw new Error('This browser cannot read image pixels (no 2D canvas).');
 }
 
-export function resetDecodeCanvas() {
-  if (!decodeCanvas) return;
-  decodeCanvas.canvas.width = decodeCanvas.canvas.height = 0;
-  decodeCanvas = null;
-}
+export function resetDecodeCanvas() { if (decodeCanvas) (decodeCanvas.canvas.width = decodeCanvas.canvas.height = 0, decodeCanvas = null); }
 
 export async function toImageData(blob: Blob): Promise<ImageData> {
   const bmp = await createImageBitmap(blob);
   try {
-    if (!decodeCanvas) decodeCanvas = createDecodeCanvas(bmp.width, bmp.height);
-    else if (decodeCanvas.canvas.width !== bmp.width || decodeCanvas.canvas.height !== bmp.height) { decodeCanvas.canvas.width = bmp.width; decodeCanvas.canvas.height = bmp.height; }
-    else decodeCanvas.ctx.clearRect(0, 0, bmp.width, bmp.height);
+    const { width: w, height: h } = bmp;
+    if (!decodeCanvas) decodeCanvas = createDecodeCanvas(w, h);
+    else if (decodeCanvas.canvas.width !== w || decodeCanvas.canvas.height !== h) (decodeCanvas.canvas.width = w, decodeCanvas.canvas.height = h);
+    else decodeCanvas.ctx.clearRect(0, 0, w, h);
     decodeCanvas.ctx.drawImage(bmp, 0, 0);
-    return decodeCanvas.ctx.getImageData(0, 0, bmp.width, bmp.height);
+    return decodeCanvas.ctx.getImageData(0, 0, w, h);
   } finally { bmp.close(); }
 }

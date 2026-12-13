@@ -6,9 +6,7 @@ import Skeleton from '$lib/ui/Skeleton';
 import DetectionView, { type DetectionViewProps, type ViewBox } from './DetectionView';
 
 export interface DatasetImageProps extends Omit<DetectionViewProps, 'src' | 'trails' | 'truthOnly' | 'keepPrevious' | 'onload'> {
-  /** Changes after decode and whenever this image is replaced, retried or fails. */
   onready?: (id: string, ready: boolean) => void;
-  /** Move keyboard focus before the standalone retry button is removed. */
   onretryfocus?: () => void;
   datasetId?: string; jobId?: string; imageId: string; rev?: number; thumb?: number;
 }
@@ -20,6 +18,7 @@ export default function DatasetImage(props: DatasetImageProps) {
   const src = signal<string | null>(null), phase = signal<'loading' | 'ready' | 'error'>('loading'), attempt = signal(0), el = signal<HTMLElement>();
   const host = computed(() => el.get()?.parentElement?.closest<HTMLElement>('button, a[href]') ?? null);
   const nested = computed(() => !!host.get());
+  const bump = () => attempt.set((a) => a + 1);
 
   effect(() => {
     const h = host.get();
@@ -32,11 +31,11 @@ export default function DatasetImage(props: DatasetImageProps) {
 
   let since = 0, back = untrack(() => hub.back), rechecked = false, gone = false;
   onCleanup(() => (gone = true));
-  function setPhase(next: 'loading' | 'ready' | 'error') {
+  const setPhase = (next: 'loading' | 'ready' | 'error') => {
     phase.set(next);
     if (props.onready) untrack(() => props.onready?.(props.imageId, next === 'ready'));
-  }
-  const failed = () => { if (untrack(() => hub.back) !== since) attempt.set((a) => a + 1); else setPhase('error'); };
+  };
+  const failed = () => (untrack(() => hub.back) !== since ? bump() : setPhase('error'));
 
   effect(() => {
     void attempt.get();
@@ -45,23 +44,21 @@ export default function DatasetImage(props: DatasetImageProps) {
     src.set(null); setPhase('loading');
     const { jobId, imageId, thumb, rev } = props;
     (jobId ? hub.api.labelImageUrl(jobId, imageId, thumb) : hub.api.imageUrl(props.datasetId ?? '', imageId, thumb)).then(
-      (u: string) => { if (live) src.set(rev && !/^(blob|data):/.test(u) ? `${u}${u.includes('?') ? '&' : '?'}rev=${rev}` : u); },
-      () => { if (live) failed(); },
+      (u: string) => live && src.set(rev && !/^(blob|data):/.test(u) ? `${u}${u.includes('?') ? '&' : '?'}rev=${rev}` : u),
+      () => live && failed(),
     );
     return () => { live = false; };
   });
 
   effect(() => {
     const now = hub.back;
-    if (now === back) return;
-    back = now;
-    if (untrack(() => phase.get()) === 'error') attempt.set((a) => a + 1);
+    if (now !== back) ((back = now), untrack(() => phase.get()) === 'error' && bump());
   });
 
   function imageFailed() {
     const at = untrack(() => attempt.get()), once = !rechecked;
     rechecked = true;
-    void hub.suspect().then((up) => { if (up && once && !gone && untrack(() => attempt.get()) === at && untrack(() => phase.get()) === 'error') attempt.set((a) => a + 1); });
+    void hub.suspect().then((up) => up && once && !gone && untrack(() => attempt.get()) === at && untrack(() => phase.get()) === 'error' && bump());
     failed();
   }
 
@@ -69,7 +66,7 @@ export default function DatasetImage(props: DatasetImageProps) {
     e.stopPropagation(); e.preventDefault();
     if (!nested.peek() && e.currentTarget === document.activeElement) props.onretryfocus?.();
     rechecked = false;
-    attempt.set((a) => a + 1);
+    bump();
   }
 
   return (
@@ -78,7 +75,7 @@ export default function DatasetImage(props: DatasetImageProps) {
         src={phase.get() === 'error' ? null : src.get()}
         boxes={phase.get() === 'ready' ? (props.boxes ?? NO_BOXES) : NO_BOXES}
         truth={phase.get() === 'ready' ? (props.truth ?? NO_BOXES) : NO_BOXES}
-        onload={(ok) => { if (ok) ((rechecked = false), setPhase('ready')); else imageFailed(); }}
+        onload={(ok) => (ok ? ((rechecked = false), setPhase('ready')) : imageFailed())}
         {...(rest as Omit<DetectionViewProps, 'src'>)}
       />
       {phase.get() === 'loading' ? <span class="cover"><Skeleton w="100%" h="100%" r="0" image /></span>

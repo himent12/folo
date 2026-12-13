@@ -6,14 +6,12 @@ import { Window } from 'happy-dom';
 import { parseSync } from 'oxc-parser';
 import { describe, expect, it } from 'vitest';
 
-const document = new Window().document as unknown as Document;
-const SRC = resolve(process.cwd(), 'src');
-
+const document = new Window().document as unknown as Document, SRC = resolve(process.cwd(), 'src');
 function walk(dir: string, out: string[] = []): string[] {
   for (const name of readdirSync(dir)) {
     const p = join(dir, name);
     if (statSync(p).isDirectory()) walk(p, out);
-    else if (/\.tsx?$/.test(name) && !/\.test\.tsx?$/.test(name) && !/\.testing\.tsx?$/.test(name)) out.push(p);
+    else if (/\.tsx?$/.test(name) && !/\.(test|testing)\.tsx?$/.test(name)) out.push(p);
   }
   return out;
 }
@@ -39,48 +37,42 @@ describe('a cloud run says its phase wherever its status shows', () => {
     const out: string[] = [];
     for (const n of nodes(parse(source))) {
       if (n.type !== 'JSXOpeningElement' || elementName(n.name) !== 'StatusBadge') continue;
-      const attrs: Node[] = n.attributes;
-      const named = attrs.filter((a) => a.type === 'JSXAttribute' && (a.name.name === 'run' || a.name.name === 'state'));
-      const bad = attrs.some((a) => a.type === 'JSXSpreadAttribute' || (a.type === 'JSXAttribute' && (a.name.name === 'status' || a.name.name === 'label')))
-        || named.length !== 1 || named[0].value?.type !== 'JSXExpressionContainer' || named[0].value.expression.type === 'ObjectExpression';
-      if (bad) out.push(source.slice(n.start, n.end));
+      const attrs: Node[] = n.attributes, named = attrs.filter((a) => a.type === 'JSXAttribute' && (a.name.name === 'run' || a.name.name === 'state'));
+      if (attrs.some((a) => a.type === 'JSXSpreadAttribute' || (a.type === 'JSXAttribute' && (a.name.name === 'status' || a.name.name === 'label')))
+        || named.length !== 1 || named[0].value?.type !== 'JSXExpressionContainer' || named[0].value.expression.type === 'ObjectExpression') out.push(source.slice(n.start, n.end));
     }
     return out;
   }
-  const rebuiltWords = (source: string): string[] => [...source.matchAll(/\bstatusWord\(\s*\{[^)]*\)/g)].map((m) => m[0]);
+  const rebuiltWords = (source: string) => [...source.matchAll(/\bstatusWord\(\s*\{[^)]*\)/g)].map((m) => m[0]);
 
   it('takes the run whole in every StatusBadge and statusWord', () => {
-    const hits: string[] = [];
-    for (const { rel, text } of sources) {
-      if (rel.endsWith('.tsx') && text.includes('<StatusBadge')) for (const b of rebuilt(text)) hits.push(`${rel}: ${b}`);
-      for (const w of rebuiltWords(text)) hits.push(`${rel}: ${w}`);
-    }
+    const hits = sources.flatMap(({ rel, text }) => [
+      ...(rel.endsWith('.tsx') && text.includes('<StatusBadge') ? rebuilt(text) : []),
+      ...rebuiltWords(text),
+    ].map((x) => `${rel}: ${x}`));
     expect(hits).toEqual([]);
   });
 
   it('tells a run passed whole from one rebuilt without its cloud state', () => {
-    const jsx = (s: string) => `const x = ${s};`;
     for (const ok of ['<StatusBadge run={run} />', '<StatusBadge run={live.run ?? r} plain />', '<StatusBadge plain state={jobStatus(j)} lastKnown={x} />'])
-      expect(rebuilt(jsx(ok)), ok).toEqual([]);
+      expect(rebuilt(`const x = ${ok};`), ok).toEqual([]);
     for (const bad of [
       '<StatusBadge run={{ status: r.status }} plain />', '<StatusBadge plain />', '<StatusBadge run="queued" plain />',
       '<StatusBadge {...r} plain />', '<StatusBadge plain status={r.status} />',
       '<StatusBadge plain state={{ status: r.status, label: "Queued" }} />', '<StatusBadge run={r} state={st} plain />',
-    ]) expect(rebuilt(jsx(bad)), bad).toHaveLength(1);
+    ]) expect(rebuilt(`const x = ${bad};`), bad).toHaveLength(1);
     expect(rebuiltWords('statusWord(x); statusWord({ status: x.status })')).toEqual(['statusWord({ status: x.status })']);
   });
 });
 
 it('never toasts from a component while its modal dialog is open', () => {
-  const call = /\btoast\.(success|info|error|show)\(/;
-  const closed = /!open\b|\.get\(\)\s*\)\s*return|\b\w*[oO]pen(\.set\(false\)| = false)|\bconfirm\w*(\.set\(false\)| = false)|page-level:/;
+  const call = /\btoast\.(success|info|error|show)\(/, closed = /!open\b|\.get\(\)\s*\)\s*return|\b\w*[oO]pen(\.set\(false\)| = false)|\bconfirm\w*(\.set\(false\)| = false)|page-level:/;
   const bad: string[] = [];
   for (const { rel, text } of components) {
     if (!/<Dialog\b|\.showModal\(/.test(text)) continue;
     const lines = text.split('\n');
     lines.forEach((line, i) => {
-      if (!call.test(line) || /^\s*(\/\/|\*)/.test(line)) return;
-      if (!closed.test(lines.slice(Math.max(0, i - 8), i + 1).join('\n'))) bad.push(`${rel}:${i + 1}: ${line.trim()}`);
+      if (call.test(line) && !/^\s*(\/\/|\*)/.test(line) && !closed.test(lines.slice(Math.max(0, i - 8), i + 1).join('\n'))) bad.push(`${rel}:${i + 1}: ${line.trim()}`);
     });
   }
   expect(bad).toEqual([]);
@@ -109,29 +101,23 @@ it('never puts a ClassStrip (a button) inside a link or a label, where a click w
 
 describe('touch text', () => {
   const NOT_EDITABLE = /^(checkbox|radio|range|file|color|hidden|button|submit|reset|image)$/;
-
   function coarseBlocks(css: string): string[] {
     const out: string[] = [];
     for (const m of css.matchAll(/@media\s*\(pointer:\s*coarse\)\s*\{/g)) {
       let depth = 1, i = m.index! + m[0].length;
       const start = i;
-      for (; i < css.length && depth > 0; i++) {
-        if (css[i] === '{') depth++; else if (css[i] === '}') depth--;
-      }
+      for (; i < css.length && depth > 0; i++) depth += css[i] === '{' ? 1 : css[i] === '}' ? -1 : 0;
       out.push(css.slice(start, i - 1));
     }
     return out;
   }
-
-  const touchSelectors = (css: string): string[] =>
+  const touchSelectors = (css: string) =>
     coarseBlocks(css.replace(/\/\*[\s\S]*?\*\//g, '')).flatMap((b) =>
       [...b.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
         .filter(([, , body]) => /font-size:\s*var\(--type-(lg|xl|2xl)-size\)/.test(body!))
         .flatMap(([, sel]) => sel!.split(','))
-        .map((sel) => sel.replace(/:global\(([^()]*(?:\([^()]*\)[^()]*)*)\)/g, '$1').trim())
-        .filter(Boolean),
+        .map((sel) => sel.replace(/:global\(([^()]*(?:\([^()]*\)[^()]*)*)\)/g, '$1').trim()).filter(Boolean),
     );
-
   function staticClasses(v: Node): string[] {
     if (!v) return [];
     if (v.type === 'Literal' || v.type === 'StringLiteral') return String(v.value).split(/\s+/).filter(Boolean);
@@ -143,45 +129,31 @@ describe('touch text', () => {
     }
     return out.filter((c) => /^[\w-]+$/.test(c));
   }
-
   function editables(source: string, file = 'x.tsx'): Element[] {
     const root = document.createElement('div');
     const build = (n: Node, parent: Element) => {
       if (!n || typeof n !== 'object') return;
       if (Array.isArray(n)) return n.forEach((x) => build(x, parent));
       if (n.type === 'JSXElement') {
-        const name = elementName(n.openingElement.name);
-        const el = document.createElement(/^[a-z]/.test(name) && !name.includes(':') ? name : `c-${name.replace(/[^\w-]/g, '-')}`);
+        const name = elementName(n.openingElement.name), el = document.createElement(/^[a-z]/.test(name) && !name.includes(':') ? name : `c-${name.replace(/[^\w-]/g, '-')}`);
         for (const a of n.openingElement.attributes) {
           if (a.type !== 'JSXAttribute') continue;
           const an = a.name.type === 'JSXNamespacedName' ? `${a.name.namespace.name}:${a.name.name.name}` : a.name.name;
           if (an === 'class') el.classList.add(...staticClasses(a.value?.type === 'JSXExpressionContainer' ? a.value.expression : a.value));
-          else if (an.startsWith('class:')) el.classList.add(an.slice('class:'.length));
+          else if (an.startsWith('class:')) el.classList.add(an.slice(6));
           else if (an === 'type' && (a.value?.type === 'Literal' || a.value?.type === 'StringLiteral')) el.setAttribute('type', String(a.value.value));
         }
-        parent.appendChild(el);
-        build(n.children, el);
-        return;
+        parent.appendChild(el); build(n.children, el); return;
       }
       if (n.type === 'JSXFragment') return build(n.children, parent);
       for (const k in n) build(n[k], parent);
     };
-    const visit = (n: Node) => {
-      if (!n || typeof n !== 'object') return;
-      if (Array.isArray(n)) return n.forEach(visit);
-      if (n.type === 'JSXElement' || n.type === 'JSXFragment') return build(n, root);
-      for (const k in n) visit(n[k]);
-    };
-    visit(parse(source, file));
+    build(parse(source, file), root);
     return [...root.querySelectorAll('input, select, textarea')].filter((el) => !(el.tagName === 'INPUT' && NOT_EDITABLE.test(el.getAttribute('type') ?? '')));
   }
-
-  const matches = (el: Element, sel: string): boolean => { try { return el.matches(sel); } catch { return false; } };
+  const matches = (el: Element, sel: string) => { try { return el.matches(sel); } catch { return false; } };
   const styleOf = (text: string) => /\ncss`([\s\S]*?)`;/.exec(text)?.[1] ?? '';
-  const covered = (css: string, markup: string) => {
-    const sels = touchSelectors(css);
-    return editables(`const x = <>${markup}</>;`).every((el) => sels.some((sel) => matches(el, sel)));
-  };
+  const covered = (css: string, markup: string) => { const sels = touchSelectors(css); return editables(`const x = <>${markup}</>;`).every((el) => sels.some((sel) => matches(el, sel))); };
 
   it('every editable control is at least 16 px on a coarse pointer, by a rule that matches it as rendered', () => {
     const misses: string[] = [];

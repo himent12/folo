@@ -6,11 +6,8 @@ import type { RunCloud, RunStatus } from '$lib/api/types';
 import { inHandover, phaseLabel } from '$lib/cloud';
 
 const STATUS_LABEL: Record<RunStatus, string> = { queued: 'Queued', running: 'Running', stopping: 'Stopping', stopped: 'Stopped', completed: 'Completed', failed: 'Failed' };
-/** Subset of `Run` or `WorldRun` needed to derive status display and cloud handover phase. */
 export type RunState = { status: RunStatus; cloud?: RunCloud | null };
-/** Single-word status label for a run, returning its cloud phase during handover. */
 export const statusWord = (run: RunState): string => (inHandover(run) ? phaseLabel(run.cloud.phase) : STATUS_LABEL[run.status]);
-/** Non-run entity status pairing a run status mark with a custom label. */
 export interface OwnStatus { status: RunStatus; label: string; }
 export type StatusBadgeProps = ({ run: RunState; state?: never } | { state: OwnStatus; run?: never }) & { size?: 'sm' | 'md'; plain?: boolean; dotOnly?: boolean; lastKnown?: string; };
 
@@ -21,11 +18,11 @@ export default function StatusBadge(props: StatusBadgeProps) {
   const word = computed(() => props.lastKnown ?? (props.run ? statusWord(props.run) : props.state!.label));
   const silent = () => !!props.run && workerSilent(props.run);
   const held = computed(() => !!props.lastKnown || silent() || (hub.offline && LIVE.has(status.get())));
-  const reason = () => silent() ? 'Last known status: the worker is not answering' : 'Last known status: the server is not answering';
+  const reason = () => (silent() ? 'Last known status: the worker is not answering' : 'Last known status: the server is not answering');
   return (
     <span class={`badge ${status.get()} ${props.size ?? 'md'}`} class:plain={props.plain ?? false} class:alone={props.dotOnly ?? false} class:held={held.get()} title={held.get() && !props.lastKnown ? reason() : undefined}>
-      {status.get() === 'completed' ? <svg class="mark" viewBox="0 0 8 8" aria-hidden="true"><path d="M1.2 4.3 3.2 6.2 6.8 1.9" /></svg>
-        : status.get() === 'failed' ? <svg class="mark" viewBox="0 0 8 8" aria-hidden="true"><path d="M1.8 1.8 6.2 6.2M6.2 1.8 1.8 6.2" /></svg>
+      {status.get() === 'completed' || status.get() === 'failed'
+        ? <svg class="mark" viewBox="0 0 8 8" aria-hidden="true"><path d={status.get() === 'completed' ? 'M1.2 4.3 3.2 6.2 6.8 1.9' : 'M1.8 1.8 6.2 6.2M6.2 1.8 1.8 6.2'} /></svg>
         : <span class="dot" aria-hidden="true"></span>}
       {props.dotOnly ? <span class="sr-only">{word.get()}</span> : word.get()}
     </span>

@@ -3,17 +3,13 @@ import { signal } from 'fw';
 import { readStorage, writeStorage } from './internal';
 
 type Density = 's' | 'm' | 'l';
-const BOXES = 'folo.datasets.boxes';
-const DENSITY = 'folo.datasets.density';
+const BOXES = 'folo.datasets.boxes', DENSITY = 'folo.datasets.density';
+const boxes = signal(readStorage(BOXES) !== 'off');
+const density = signal<Density>(((d) => (d === 's' || d === 'l' ? d : 'm'))(readStorage(DENSITY)));
 
-class GridView {
-  #boxes = signal(readStorage(BOXES) !== 'off');
-  #density = signal<Density>(((d) => (d === 's' || d === 'l' ? d : 'm'))(readStorage(DENSITY)));
-
-  get boxes() { return this.#boxes.get(); }
-  set boxes(on: boolean) { this.#boxes.set(on); writeStorage(BOXES, on ? 'on' : 'off'); }
-  get density() { return this.#density.get(); }
-  set density(d: Density) { this.#density.set(d); writeStorage(DENSITY, d); }
-}
-
-export const gridView = new GridView();
+export const gridView = {
+  get boxes() { return boxes.get(); },
+  set boxes(on: boolean) { boxes.set(on); writeStorage(BOXES, on ? 'on' : 'off'); },
+  get density() { return density.get(); },
+  set density(d: Density) { density.set(d); writeStorage(DENSITY, d); },
+};

@@ -1,17 +1,9 @@
 /** Full-width table body row framing an inline EmptyState or ErrorState. */
 import { css } from 'fw';
 
-export interface TableStateProps {
-  cols: number;
-  children: JSX.Element;
-}
-
+export interface TableStateProps { cols: number; children: JSX.Element; }
 export default function TableState(props: TableStateProps) {
-  return (
-    <tr class="state">
-      <td colspan={props.cols}><div class="frame">{props.children}</div></td>
-    </tr>
-  );
+  return <tr class="state"><td colspan={props.cols}><div class="frame">{props.children}</div></td></tr>;
 }
 
 css`

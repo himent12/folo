@@ -1,20 +1,12 @@
 // In-memory browser history stub for happy-dom tests (`pushState`/`replaceState`/`go` + async `popstate`/`hashchange`).
-// Restore with `vi.restoreAllMocks()`.
 import { vi } from 'vitest';
 
 export interface TabHistory {
-  follow(hash: string): void;
-  back(): void;
-  forward(): void;
-  hashes(): string[];
-  at(): number;
-  settle(): Promise<void>;
+  follow(hash: string): void; back(): void; forward(): void; hashes(): string[]; at(): number; settle(): Promise<void>;
 }
 
-/** The tab on its current page; `before`: the hashes of older entries without state, behind it. */
 export function tabHistory(before: string[] = []): TabHistory {
-  const push = history.pushState.bind(history);
-  const replace = history.replaceState.bind(history);
+  const push = history.pushState.bind(history), replace = history.replaceState.bind(history);
   let entries: { url: string; state: unknown }[] = [
     ...before.map((hash) => ({ url: new URL(hash, location.href).href, state: null })),
     { url: location.href, state: history.state },
@@ -37,8 +29,7 @@ export function tabHistory(before: string[] = []): TabHistory {
     moving++;
     setTimeout(() => {
       moving--;
-      const prev = location.hash;
-      const entry = entries[(at = to)]!;
+      const prev = location.hash, entry = entries[(at = to)]!;
       replace(entry.state, '', entry.url);
       window.dispatchEvent(new PopStateEvent('popstate', { state: entry.state }));
       if (location.hash !== prev) window.dispatchEvent(new HashChangeEvent('hashchange'));
@@ -47,12 +38,8 @@ export function tabHistory(before: string[] = []): TabHistory {
 
   return {
     follow(hash) { add(null, hash); window.dispatchEvent(new HashChangeEvent('hashchange')); },
-    back: () => history.go(-1),
-    forward: () => history.go(1),
-    hashes: () => entries.map((e) => new URL(e.url).hash),
-    at: () => at,
-    async settle() {
-      for (let quiet = 0; quiet < 2; quiet = moving ? 0 : quiet + 1) await new Promise((done) => setTimeout(done, 0));
-    },
+    back: () => history.go(-1), forward: () => history.go(1),
+    hashes: () => entries.map((e) => new URL(e.url).hash), at: () => at,
+    async settle() { for (let quiet = 0; quiet < 2; quiet = moving ? 0 : quiet + 1) await new Promise((done) => setTimeout(done, 0)); },
   };
 }

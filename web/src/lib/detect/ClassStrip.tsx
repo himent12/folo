@@ -18,6 +18,15 @@ export default function ClassStrip(props: ClassStripProps) {
   const rest = computed(() => ranked.get().slice(BREAKDOWN_MAX));
   const restN = computed(() => rest.get().reduce((a, c) => a + c.n, 0));
 
+  const row = (label: () => string, n: () => number, color?: () => string, cls = '') => (
+    <span class={`bd-row ${cls}`} role="listitem">
+      <span class="sw" style:background={color?.()} aria-hidden="true"></span>{' '}
+      <span class="bd-name">{label()}</span>{' '}
+      <span class="bd-n num">{num(n())}</span>{' '}
+      <span class="bd-p num">{share(n())}</span>
+    </span>
+  );
+
   const strip = () => (
     <>
       {p.named ? <span class="cs-head" aria-hidden="true">Class balance<ChevronDown class="cs-chev" size={12} strokeWidth={2} /></span> : null}{' '}
@@ -37,24 +46,8 @@ export default function ClassStrip(props: ClassStripProps) {
           <span class="bd-h">Class balance <span class="bd-sub num">{num(total.get())} boxes</span></span>{' '}
           {total.get() ? (
             <span class="bd-rows" role="list">
-              <For each={shown.get()} key={(c) => c.i}>
-                {(c) => (
-                  <span class="bd-row" role="listitem">
-                    <span class="sw" style:background={classInk(c().i)} aria-hidden="true"></span>{' '}
-                    <span class="bd-name">{c().name}</span>{' '}
-                    <span class="bd-n num">{num(c().n)}</span>{' '}
-                    <span class="bd-p num">{share(c().n)}</span>
-                  </span>
-                )}
-              </For>{' '}
-              {rest.get().length ? (
-                <span class="bd-row bd-rest" role="listitem">
-                  <span class="sw" aria-hidden="true"></span>{' '}
-                  <span class="bd-name">{rest.get().length} more classes</span>{' '}
-                  <span class="bd-n num">{num(restN.get())}</span>{' '}
-                  <span class="bd-p num">{share(restN.get())}</span>
-                </span>
-              ) : null}
+              <For each={shown.get()} key={(c) => c.i}>{(c) => row(() => c().name, () => c().n, () => classInk(c().i))}</For>{' '}
+              {rest.get().length ? row(() => `${rest.get().length} more classes`, () => restN.get(), undefined, 'bd-rest') : null}
             </span>
           ) : <span>No boxes yet.</span>}
         </span>

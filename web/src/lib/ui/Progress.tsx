@@ -2,13 +2,7 @@
 import { computed, css, defaults } from 'fw';
 
 type Tone = 'accent' | 'success' | 'danger' | 'warning' | 'neutral';
-
-export interface ProgressProps {
-  value: number;
-  tone?: Tone;
-  size?: 'xs' | 'sm' | 'md';
-  label?: string;
-}
+export interface ProgressProps { value: number; tone?: Tone; size?: 'xs' | 'sm' | 'md'; label?: string; }
 
 export default function Progress(props: ProgressProps) {
   const p = defaults(props, { tone: 'accent', size: 'sm' });
