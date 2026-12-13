@@ -5,7 +5,7 @@ import Database from '$icons/database';
 import Eye from '$icons/eye';
 import Plus from '$icons/plus';
 import Trash2 from '$icons/trash-2';
-import { bindable, computed, css, effect, For, signal, untrack } from 'fw';
+import { bindable, computed, css, effect, For, signal, untrack, type Signal } from 'fw';
 import { hub } from '$lib/api/index';
 import type { WorldDataset, WorldEnvInfo, WorldEpisodeDetail, WorldEpisodeSummary } from '$lib/api/types';
 import { ago, date, num } from '$lib/format';
@@ -15,294 +15,147 @@ import Dialog from '$lib/ui/Dialog';
 import EmptyState from '$lib/ui/EmptyState';
 import ErrorState from '$lib/ui/ErrorState';
 import Field from '$lib/ui/Field';
-import Input from '$lib/ui/Input';
 import Ident from '$lib/ui/Ident';
+import Input from '$lib/ui/Input';
 import Panel from '$lib/ui/Panel';
 import Select from '$lib/ui/Select';
 import Slider from '$lib/ui/Slider';
 import TableState from '$lib/ui/TableState';
 import { toast } from '$lib/ui/toast';
-import { formatAction, formatActionSpace } from './worldCanvas';
+import { autoSelectFirst, errMsg, formatAction, formatActionSpace, parseWholeInt, rowSelectKey } from './worldCanvas';
 
-export interface DatasetsTabProps {
-  createOpen?: boolean;
-  datasets: WorldDataset[];
-  envs: WorldEnvInfo[];
-  loading: boolean;
-  error: unknown;
-  onRefresh: () => void;
+interface DatasetsTabProps {
+  createOpen?: boolean; datasets: WorldDataset[]; envs: WorldEnvInfo[];
+  loading: boolean; error: unknown; onRefresh: () => void;
 }
 
 const PAGE_SIZE = 40;
 const MAX_SYNTHETIC_WORLD_BYTES = 128 * 1024 * 1024;
-
-function parseWholeInt(raw: string): number | null {
-  const t = raw.trim();
-  if (!/^-?\d+$/.test(t)) return null;
-  const n = Number(t);
-  return Number.isSafeInteger(n) ? n : null;
-}
+const onInput = (s: Signal<string>) => (e: Event) => s.set((e.currentTarget as HTMLInputElement).value);
 
 export default function DatasetsTab(props: DatasetsTabProps) {
-  const selectedId = signal<string | null>(null);
-  const episodes = signal<WorldEpisodeSummary[]>([]);
-  const epLoadedDatasetId = signal<string | null>(null);
-  const epOffset = signal(0);
-  const epTotal = signal(0);
-  const epId = signal<string>('');
-  const epDetail = signal<WorldEpisodeDetail | null>(null);
-  const frameIdx = signal<number>(0);
-  const frameUrl = signal<string | null>(null);
-  const epLoading = signal(false);
-  const epError = signal<unknown>(null);
-
-  // Synthetic dataset dialog state (raw strings so validation reports exact out-of-range inputs without silently clamping)
-  const synthOpen = bindable(props, 'createOpen', false);
-  const synthName = signal('arena-synth');
-  const synthEnv = signal('arena');
-  const synthEpisodes = signal('64');
-  const synthSteps = signal('64');
-  const synthRes = signal('64');
-  const synthSeed = signal('0');
-  const synthBusy = signal(false);
-  const synthErr = signal<string | null>(null);
+  const selectedId = signal<string | null>(null), episodes = signal<WorldEpisodeSummary[]>([]), epLoadedDatasetId = signal<string | null>(null);
+  const epOffset = signal(0), epTotal = signal(0), epId = signal(''), epDetail = signal<WorldEpisodeDetail | null>(null);
+  const frameIdx = signal(0), frameUrl = signal<string | null>(null), epLoading = signal(false), epError = signal<unknown>(null);
+  const synthOpen = bindable(props, 'createOpen', false), synthName = signal('arena-synth'), synthEnv = signal('arena');
+  const synthEpisodes = signal('64'), synthSteps = signal('64'), synthRes = signal('64'), synthSeed = signal('0');
+  const synthBusy = signal(false), synthErr = signal<string | null>(null);
 
   const budget = computed(() => {
-    const episodes = parseWholeInt(synthEpisodes.get()), steps = parseWholeInt(synthSteps.get()), side = parseWholeInt(synthRes.get());
-    if (!episodes || !steps || !side || episodes < 0 || steps < 0 || side < 0) return null;
-    const bytes = episodes * (steps + 1) * side * side * 3;
-    return { bytes, frames: episodes * (steps + 1) };
+    const eps = parseWholeInt(synthEpisodes.get()), steps = parseWholeInt(synthSteps.get()), side = parseWholeInt(synthRes.get());
+    if (!eps || !steps || !side || eps < 0 || steps < 0 || side < 0) return null;
+    return { bytes: eps * (steps + 1) * side * side * 3, frames: eps * (steps + 1) };
   });
 
-  let prevDsId: string | null = null;
-  let pageSeq = 0;
-  let detailSeq = 0;
-  let frameSeq = 0;
-
+  let prevDsId: string | null = null, pageSeq = 0, detailSeq = 0, frameSeq = 0;
   const selectedDataset = computed(() => props.datasets.find((d) => d.id === selectedId.get()) ?? null);
+  autoSelectFirst(() => props.datasets, selectedId);
 
-  // Auto-select first dataset when available
-  effect(() => {
-    const cur = untrack(() => selectedId.get());
-    if (props.datasets.length && (!cur || !props.datasets.some((d) => d.id === cur))) {
-      selectedId.set(props.datasets[0]!.id);
-    } else if (!props.datasets.length && cur) {
-      selectedId.set(null);
-    }
-  });
+  const clearEpSelection = () => { epLoadedDatasetId.set(null); epId.set(''); epDetail.set(null); frameIdx.set(0); frameUrl.set(null); };
 
-  // Load episode page when selected dataset or page offset changes; clear stale episode state immediately on dataset switch
   effect(() => {
     const id = selectedId.get();
     let offset = epOffset.get();
     if (id !== prevDsId) {
       prevDsId = id;
-      if (offset !== 0) {
-        untrack(() => epOffset.set(0));
-        offset = 0;
-      }
-      untrack(() => {
-        episodes.set([]);
-        epTotal.set(0);
-        epLoadedDatasetId.set(null);
-        epId.set('');
-        epDetail.set(null);
-        epError.set(null);
-        frameIdx.set(0);
-        frameUrl.set(null);
-      });
+      if (offset !== 0) { untrack(() => epOffset.set(0)); offset = 0; }
+      untrack(() => { episodes.set([]); epTotal.set(0); epError.set(null); clearEpSelection(); });
     }
-    if (!id) {
-      pageSeq++;
-      epLoading.set(false);
-      return;
-    }
-    const seq = ++pageSeq;
-    const api = hub.api;
+    if (!id) { pageSeq++; epLoading.set(false); return; }
+    const seq = ++pageSeq, api = hub.api;
     let cancelled = false;
-    untrack(() => {
-      epLoading.set(true);
-      epError.set(null);
-      epLoadedDatasetId.set(null);
-      epId.set('');
-      epDetail.set(null);
-      frameIdx.set(0);
-      frameUrl.set(null);
-    });
+    untrack(() => { epLoading.set(true); epError.set(null); clearEpSelection(); });
     void api.worldDatasetEpisodes(id, { offset, limit: PAGE_SIZE }).then(
       (page) => {
         if (cancelled || seq !== pageSeq) return;
-        episodes.set(page.episodes);
-        epTotal.set(page.total);
-        epLoadedDatasetId.set(id);
-        const first = page.episodes[0]?.id ?? '';
-        epId.set(first);
-        frameIdx.set(0);
-        epLoading.set(false);
+        episodes.set(page.episodes); epTotal.set(page.total); epLoadedDatasetId.set(id);
+        epId.set(page.episodes[0]?.id ?? ''); frameIdx.set(0); epLoading.set(false);
       },
-      (e) => {
-        if (!cancelled && seq === pageSeq) {
-          epError.set(e);
-          epLoading.set(false);
-        }
-      },
+      (e) => { if (!cancelled && seq === pageSeq) { epError.set(e); epLoading.set(false); } },
     );
     return () => { cancelled = true; };
   });
 
-  // Load episode detail ONLY when epId belongs to the current dataset's loaded episode page
   effect(() => {
-    const dsId = selectedId.get();
-    const loadedDs = epLoadedDatasetId.get();
-    const id = epId.get();
-    const list = episodes.get();
-    if (!dsId || !id || loadedDs !== dsId || !list.some((e) => e.id === id)) {
-      detailSeq++;
-      epDetail.set(null);
-      frameUrl.set(null);
-      return;
+    const dsId = selectedId.get(), id = epId.get();
+    if (!dsId || !id || epLoadedDatasetId.get() !== dsId || !episodes.get().some((e) => e.id === id)) {
+      detailSeq++; epDetail.set(null); frameUrl.set(null); return;
     }
-    const seq = ++detailSeq;
-    const api = hub.api;
+    const seq = ++detailSeq, api = hub.api;
     let cancelled = false;
-    untrack(() => {
-      epError.set(null);
-      epDetail.set(null);
-      frameUrl.set(null);
-    });
+    untrack(() => { epError.set(null); epDetail.set(null); frameUrl.set(null); });
     void api.worldEpisode(dsId, id).then(
-      (detail) => {
-        if (cancelled || seq !== detailSeq) return;
-        epError.set(null);
-        epDetail.set(detail);
-        frameIdx.set(0);
-      },
+      (detail) => { if (!cancelled && seq === detailSeq) { epError.set(null); epDetail.set(detail); frameIdx.set(0); } },
       (e) => { if (!cancelled && seq === detailSeq) epError.set(e); },
     );
     return () => { cancelled = true; };
   });
 
-  // Resolve current scrubbed frame URL
   effect(() => {
-    const detail = epDetail.get();
-    const idx = frameIdx.get();
-    const raw = detail?.frame_urls[idx];
+    const raw = epDetail.get()?.frame_urls[frameIdx.get()];
     if (!raw) { frameSeq++; frameUrl.set(null); return; }
     frameUrl.set(null);
-    const seq = ++frameSeq;
-    const api = hub.api;
+    const seq = ++frameSeq, api = hub.api;
     let cancelled = false;
     void api.worldFrameUrl(raw).then((u) => { if (!cancelled && seq === frameSeq) frameUrl.set(u); }, () => {});
     return () => { cancelled = true; };
   });
 
   const envOptions = computed(() =>
-    (props.envs.length ? props.envs : [{ id: 'arena', name: 'Arena' }, { id: 'breakout', name: 'Breakout' }, { id: 'drive', name: 'Drive' }]).map((e) => ({ value: e.id, label: e.name })),
-  );
-  const episodeOptions = computed(() =>
-    episodes.get().map((e) => ({ value: e.id, label: `${e.id} · ${e.split} · ${e.frames} frames` })),
-  );
-
+    (props.envs.length ? props.envs : [{ id: 'arena', name: 'Arena' }, { id: 'breakout', name: 'Breakout' }, { id: 'drive', name: 'Drive' }]).map((e) => ({ value: e.id, label: e.name })));
+  const episodeOptions = computed(() => episodes.get().map((e) => ({ value: e.id, label: `${e.id} · ${e.split} · ${e.frames} frames` })));
   const currentAction = computed(() => {
-    const d = epDetail.get();
-    const ds = selectedDataset.get();
-    const i = frameIdx.get();
-    if (!d || i >= d.actions.length) return 'End of episode';
-    return formatAction(ds?.action_space, d.actions[i]!);
+    const d = epDetail.get(), i = frameIdx.get();
+    return !d || i >= d.actions.length ? 'End of episode' : formatAction(selectedDataset.get()?.action_space, d.actions[i]!);
   });
-  const currentReward = computed(() => {
-    const d = epDetail.get();
-    const i = frameIdx.get();
-    if (!d?.rewards || i >= d.rewards.length) return null;
-    return d.rewards[i]!;
-  });
-  const currentDone = computed(() => {
-    const d = epDetail.get();
-    const i = frameIdx.get();
-    if (!d?.dones || i >= d.dones.length) return null;
-    return d.dones[i]!;
-  });
+  const currentReward = computed(() => { const d = epDetail.get(), i = frameIdx.get(); return d?.rewards && i < d.rewards.length ? d.rewards[i]! : null; });
+  const currentDone = computed(() => { const d = epDetail.get(), i = frameIdx.get(); return d?.dones && i < d.dones.length ? d.dones[i]! : null; });
 
   async function submitSynthetic(e: SubmitEvent) {
     e.preventDefault();
     const name = synthName.peek().trim();
-    if (!name) { synthErr.set('Enter a dataset name.'); return; }
-    if ([...name].length > 64) { synthErr.set('Dataset name must be at most 64 characters.'); return; }
-    const eps = parseWholeInt(synthEpisodes.peek());
-    if (eps === null || eps < 1 || eps > 10_000) { synthErr.set('Episodes must be an integer between 1 and 10,000.'); return; }
-    const steps = parseWholeInt(synthSteps.peek());
-    if (steps === null || steps < 2 || steps > 4096) { synthErr.set('Steps per episode must be an integer between 2 and 4,096.'); return; }
-    const resolution = parseWholeInt(synthRes.peek());
-    if (resolution === null || resolution < 32 || resolution > 512 || resolution % 8 !== 0) {
-      synthErr.set('Resolution must be a multiple of 8 between 32 and 512 px.');
-      return;
-    }
-    const seedVal = parseWholeInt(synthSeed.peek());
-    if (seedVal === null || seedVal < 0) { synthErr.set('Seed must be a non-negative integer.'); return; }
-    const totalBytes = budget.peek()!.bytes;
-    if (!Number.isFinite(totalBytes) || totalBytes > MAX_SYNTHETIC_WORLD_BYTES) {
-      synthErr.set('Dataset exceeds the 128 MiB uncompressed frame budget. Reduce episodes, steps, or resolution.');
-      return;
-    }
-    synthBusy.set(true);
-    synthErr.set(null);
+    const eps = parseWholeInt(synthEpisodes.peek()), steps = parseWholeInt(synthSteps.peek());
+    const resolution = parseWholeInt(synthRes.peek()), seedVal = parseWholeInt(synthSeed.peek());
+    const err = !name ? 'Enter a dataset name.'
+      : [...name].length > 64 ? 'Dataset name must be at most 64 characters.'
+      : eps === null || eps < 1 || eps > 10_000 ? 'Episodes must be an integer between 1 and 10,000.'
+      : steps === null || steps < 2 || steps > 4096 ? 'Steps per episode must be an integer between 2 and 4,096.'
+      : resolution === null || resolution < 32 || resolution > 512 || resolution % 8 !== 0 ? 'Resolution must be a multiple of 8 between 32 and 512 px.'
+      : seedVal === null || seedVal < 0 ? 'Seed must be a non-negative integer.'
+      : !Number.isFinite(budget.peek()!.bytes) || budget.peek()!.bytes > MAX_SYNTHETIC_WORLD_BYTES ? 'Dataset exceeds the 128 MiB uncompressed frame budget. Reduce episodes, steps, or resolution.'
+      : null;
+    if (err) return void synthErr.set(err);
+    synthBusy.set(true); synthErr.set(null);
     try {
-      const created = await hub.api.createSyntheticWorldDataset({
-        name,
-        env: synthEnv.peek(),
-        episodes: eps,
-        steps,
-        resolution,
-        seed: seedVal,
-      });
-      synthOpen.set(false);
-      selectedId.set(created.id);
-      props.onRefresh();
+      const created = await hub.api.createSyntheticWorldDataset({ name, env: synthEnv.peek(), episodes: eps!, steps: steps!, resolution: resolution!, seed: seedVal! });
+      synthOpen.set(false); selectedId.set(created.id); props.onRefresh();
       toast.success(`Generated world dataset ${created.name}.`);
-    } catch (err) {
-      synthErr.set(err instanceof Error ? err.message : String(err));
-    } finally {
-      synthBusy.set(false);
-    }
+    } catch (e) { synthErr.set(errMsg(e)); } finally { synthBusy.set(false); }
   }
 
+  // page-level: Delete runs from a table row, never while the Generate dialog is open.
   async function removeDataset(ds: WorldDataset) {
-    // page-level: table row action
     try {
       await hub.api.deleteWorldDataset(ds.id);
       if (selectedId.peek() === ds.id) selectedId.set(null);
-      props.onRefresh();
-      toast.info(`Deleted world dataset ${ds.name}.`);
-    } catch (err) {
-      toast.error(err, 'Could not delete dataset');
-    }
+      props.onRefresh(); toast.info(`Deleted world dataset ${ds.name}.`);
+    } catch (err) { toast.error(err, 'Could not delete dataset'); }
   }
 
   return (
     <div class="world-ds" data-world-tab="datasets">
-      <Panel
-        title="Episode datasets"
-        pad="none"
-        actions={() => (
-          <Button variant="primary" size="sm" icon={Plus} onclick={() => { synthErr.set(null); synthOpen.set(true); }}>
-            Generate dataset
-          </Button>
-        )}
-      >
+      <Panel title="Episode datasets" pad="none" actions={() => (
+        <Button variant="primary" size="sm" icon={Plus} onclick={() => { synthErr.set(null); synthOpen.set(true); }}>Generate dataset</Button>
+      )}>
         <div class="catalog">
           <table class="table" aria-label="World datasets">
             {props.datasets.length > 0 ? (
               <thead>
                 <tr>
-                  <th>Name</th>
-                  <th class="hide-sm" style:width="104px">Environment</th>
-                  <th class="r hide-sm" style:width="96px">Resolution</th>
-                  <th class="hide-md" style:width="136px">Train / val / test</th>
-                  <th class="r" style:width="84px">Episodes</th>
-                  <th class="r hide-md" style:width="104px">Frames</th>
-                  <th class="hide-lg" style:width="144px">Action space</th>
-                  <th class="r hide-lg" style:width="96px">Created</th>
-                  <th class="r" style:width="88px">Actions</th>
+                  <th>Name</th><th class="hide-sm" style:width="104px">Environment</th><th class="r hide-sm" style:width="96px">Resolution</th>
+                  <th class="hide-md" style:width="136px">Train / val / test</th><th class="r" style:width="84px">Episodes</th>
+                  <th class="r hide-md" style:width="104px">Frames</th><th class="hide-lg" style:width="144px">Action space</th>
+                  <th class="r hide-lg" style:width="96px">Created</th><th class="r" style:width="88px">Actions</th>
                 </tr>
               </thead>
             ) : null}
@@ -313,27 +166,14 @@ export default function DatasetsTab(props: DatasetsTabProps) {
                 <TableState cols={9}><p role="status">Loading datasets…</p></TableState>
               ) : props.datasets.length === 0 ? (
                 <TableState cols={9}>
-                  <EmptyState
-                    icon={Database}
-                    title="No world datasets yet"
-                    description="Generate episodes in Arena, Breakout or Drive to train a world model."
-                    actions={() => <Button icon={Plus} onclick={() => { synthErr.set(null); synthOpen.set(true); }}>Generate dataset</Button>}
-                  />
+                  <EmptyState icon={Database} title="No world datasets yet" description="Generate episodes in Arena, Breakout or Drive to train a world model."
+                    actions={() => <Button icon={Plus} onclick={() => { synthErr.set(null); synthOpen.set(true); }}>Generate dataset</Button>} />
                 </TableState>
               ) : (
                 <For each={props.datasets} key={(d) => d.id}>
                   {(d) => (
-                    <tr
-                      class="link"
-                      class:on={selectedId.get() === d().id}
-                      tabindex={0}
-                      aria-selected={selectedId.get() === d().id}
-                      onclick={() => selectedId.set(d().id)}
-                      onkeydown={(e) => {
-                        if (e.target !== e.currentTarget) return;
-                        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectedId.set(d().id); }
-                      }}
-                    >
+                    <tr class="link" class:on={selectedId.get() === d().id} tabindex={0} aria-selected={selectedId.get() === d().id}
+                      onclick={() => selectedId.set(d().id)} onkeydown={(e) => rowSelectKey(e, () => selectedId.set(d().id))}>
                       <td>
                         <span class="name">{d().name}</span>
                         <span class="sub compact-facts">{[d().env, `${d().resolution}×${d().resolution}`].filter(Boolean).join(' · ')}</span>
@@ -360,7 +200,6 @@ export default function DatasetsTab(props: DatasetsTabProps) {
         </div>
       </Panel>
 
-      {/* Inline Episode Inspector & Frame Scrubber */}
       {selectedDataset.get() ? (
         <Panel title="Episode inspector">
           <div class="ep-controls">
@@ -369,37 +208,16 @@ export default function DatasetsTab(props: DatasetsTabProps) {
               <div class="ep-head-acts">
                 {epTotal.get() > PAGE_SIZE ? (
                   <div class="ep-pager" role="group" aria-label="Episode pages">
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      icon={ChevronLeft}
-                      aria-label="Previous episode page"
-                      disabled={epOffset.get() <= 0 || epLoading.get()}
-                      onclick={() => epOffset.set((o) => Math.max(0, o - PAGE_SIZE))}
-                    />
-                    <span class="ep-page-num num">
-                      {`${epOffset.get() + 1}–${Math.min(epTotal.get(), epOffset.get() + Math.max(episodes.get().length, 1))} / ${num(epTotal.get())}`}
-                    </span>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      icon={ChevronRight}
-                      aria-label="Next episode page"
-                      disabled={epOffset.get() + PAGE_SIZE >= epTotal.get() || epLoading.get()}
-                      onclick={() => epOffset.set((o) => o + PAGE_SIZE)}
-                    />
+                    <Button size="sm" variant="ghost" icon={ChevronLeft} aria-label="Previous episode page"
+                      disabled={epOffset.get() <= 0 || epLoading.get()} onclick={() => epOffset.set((o) => Math.max(0, o - PAGE_SIZE))} />
+                    <span class="ep-page-num num">{`${epOffset.get() + 1}–${Math.min(epTotal.get(), epOffset.get() + Math.max(episodes.get().length, 1))} / ${num(epTotal.get())}`}</span>
+                    <Button size="sm" variant="ghost" icon={ChevronRight} aria-label="Next episode page"
+                      disabled={epOffset.get() + PAGE_SIZE >= epTotal.get() || epLoading.get()} onclick={() => epOffset.set((o) => o + PAGE_SIZE)} />
                   </div>
                 ) : null}
                 {episodeOptions.get().length ? (
                   <div class="ep-pick">
-                    <Select
-                      id="world-ep-select"
-                      size="sm"
-                      label="Select episode"
-                      value={epId.get()}
-                      options={episodeOptions.get()}
-                      onchange={(v) => epId.set(v)}
-                    />
+                    <Select id="world-ep-select" size="sm" label="Select episode" value={epId.get()} options={episodeOptions.get()} onchange={(v) => epId.set(v)} />
                   </div>
                 ) : null}
               </div>
@@ -410,46 +228,22 @@ export default function DatasetsTab(props: DatasetsTabProps) {
           ) : epDetail.get() ? (
             <div class="inspector" data-episode-inspector>
               <div class="scrubber-stage">
-                {frameUrl.get() ? (
-                  <img class="ep-frame" src={frameUrl.get()!} alt={`Episode ${epDetail.get()!.id} frame ${frameIdx.get()}`} />
-                ) : (
-                  <div class="ep-frame blank" />
-                )}
+                {frameUrl.get() ? <img class="ep-frame" src={frameUrl.get()!} alt={`Episode ${epDetail.get()!.id} frame ${frameIdx.get()}`} /> : <div class="ep-frame blank" />}
               </div>
               <div class="scrubber-meta">
                 <div class="episode-name">
-                  <Ident value={epDetail.get()!.id} kind="id" />
-                  <Badge>{epDetail.get()!.split}</Badge>
+                  <Ident value={epDetail.get()!.id} kind="id" /><Badge>{epDetail.get()!.split}</Badge>
                   <span class="muted-note">{`${num(epDetail.get()!.frames)} frames`}</span>
                 </div>
                 <div class="scrub-nav">
-                  <Button
-                    size="sm"
-                    icon={ChevronLeft}
-                    aria-label="Previous frame"
-                    disabled={frameIdx.get() <= 0}
-                    onclick={() => frameIdx.set((i) => Math.max(0, i - 1))}
-                  />
+                  <Button size="sm" icon={ChevronLeft} aria-label="Previous frame" disabled={frameIdx.get() <= 0} onclick={() => frameIdx.set((i) => Math.max(0, i - 1))} />
                   <div class="scrub-slider">
-                    <Slider
-                      label="Frame"
-                      min={0}
-                      max={Math.max(0, epDetail.get()!.frames - 1)}
-                      step={1}
-                      format={(v) => `${Math.round(v)} / ${Math.max(0, epDetail.get()!.frames - 1)}`}
-                      value={frameIdx.get()}
-                      oninput={(v) => frameIdx.set(Math.round(v))}
-                    />
+                    <Slider label="Frame" min={0} max={Math.max(0, epDetail.get()!.frames - 1)} step={1}
+                      format={(v) => `${Math.round(v)} / ${Math.max(0, epDetail.get()!.frames - 1)}`} value={frameIdx.get()} oninput={(v) => frameIdx.set(Math.round(v))} />
                   </div>
-                  <Button
-                    size="sm"
-                    icon={ChevronRight}
-                    aria-label="Next frame"
-                    disabled={frameIdx.get() >= epDetail.get()!.frames - 1}
-                    onclick={() => frameIdx.set((i) => Math.min(epDetail.get()!.frames - 1, i + 1))}
-                  />
+                  <Button size="sm" icon={ChevronRight} aria-label="Next frame" disabled={frameIdx.get() >= epDetail.get()!.frames - 1}
+                    onclick={() => frameIdx.set((i) => Math.min(epDetail.get()!.frames - 1, i + 1))} />
                 </div>
-
                 <dl class="step-facts">
                   <div><dt>Action</dt><dd>{currentAction.get()}</dd></div>
                   <div><dt>Reward</dt><dd class="num">{currentReward.get() !== null ? num(currentReward.get(), 3) : '—'}</dd></div>
@@ -457,45 +251,28 @@ export default function DatasetsTab(props: DatasetsTabProps) {
                 </dl>
               </div>
             </div>
-          ) : (
-            <p class="muted-note">{epLoading.get() || epId.get() ? 'Loading episode…' : 'No episodes available.'}</p>
-          )}
+          ) : <p class="muted-note">{epLoading.get() || epId.get() ? 'Loading episode…' : 'No episodes available.'}</p>}
         </Panel>
       ) : null}
 
-      <Dialog
-        bind:open={synthOpen}
-        title="Generate synthetic dataset"
-        description="Use the same seed and settings to reproduce these episodes."
-        footer={() => (
-          <>
-            <Button variant="ghost" onclick={() => synthOpen.set(false)}>Cancel</Button>
-            <Button variant="primary" type="submit" form="world-synth-form" loading={synthBusy.get()}>Generate</Button>
-          </>
-        )}
-      >
+      <Dialog bind:open={synthOpen} title="Generate synthetic dataset" description="Use the same seed and settings to reproduce these episodes." footer={() => (
+        <>
+          <Button variant="ghost" onclick={() => synthOpen.set(false)}>Cancel</Button>
+          <Button variant="primary" type="submit" form="world-synth-form" loading={synthBusy.get()}>Generate</Button>
+        </>
+      )}>
         <form id="world-synth-form" class="dialog-form" onsubmit={(e) => void submitSynthetic(e)}>
-          <Field label="Dataset name" for="synth-name">
-            <Input id="synth-name" value={synthName.get()} oninput={(e) => synthName.set((e.currentTarget as HTMLInputElement).value)} />
-          </Field>
+          <Field label="Dataset name" for="synth-name"><Input id="synth-name" value={synthName.get()} oninput={onInput(synthName)} /></Field>
           <Field label="Environment" for="synth-env">
             <Select id="synth-env" label="Environment" value={synthEnv.get()} options={envOptions.get()} onchange={(v) => { synthEnv.set(v); synthName.set(`${v}-synth`); }} />
           </Field>
           <div class="two-col generation">
-            <Field label="Episodes" for="synth-eps" hint="1–10,000">
-              <Input id="synth-eps" type="number" min={1} max={10000} value={synthEpisodes.get()} oninput={(e) => synthEpisodes.set((e.currentTarget as HTMLInputElement).value)} />
-            </Field>
-            <Field label="Steps per episode" for="synth-steps" hint="2–4,096">
-              <Input id="synth-steps" type="number" min={2} max={4096} value={synthSteps.get()} oninput={(e) => synthSteps.set((e.currentTarget as HTMLInputElement).value)} />
-            </Field>
+            <Field label="Episodes" for="synth-eps" hint="1–10,000"><Input id="synth-eps" type="number" min={1} max={10000} value={synthEpisodes.get()} oninput={onInput(synthEpisodes)} /></Field>
+            <Field label="Steps per episode" for="synth-steps" hint="2–4,096"><Input id="synth-steps" type="number" min={2} max={4096} value={synthSteps.get()} oninput={onInput(synthSteps)} /></Field>
           </div>
           <div class="two-col">
-            <Field label="Resolution (px)" for="synth-res" hint="32–512, multiple of 8">
-              <Input id="synth-res" type="number" min={32} max={512} step={8} value={synthRes.get()} oninput={(e) => synthRes.set((e.currentTarget as HTMLInputElement).value)} />
-            </Field>
-            <Field label="Seed" for="synth-seed" hint="≥ 0">
-              <Input id="synth-seed" type="number" min={0} value={synthSeed.get()} oninput={(e) => synthSeed.set((e.currentTarget as HTMLInputElement).value)} />
-            </Field>
+            <Field label="Resolution (px)" for="synth-res" hint="32–512, multiple of 8"><Input id="synth-res" type="number" min={32} max={512} step={8} value={synthRes.get()} oninput={onInput(synthRes)} /></Field>
+            <Field label="Seed" for="synth-seed" hint="≥ 0"><Input id="synth-seed" type="number" min={0} value={synthSeed.get()} oninput={onInput(synthSeed)} /></Field>
           </div>
           {budget.get() ? (
             <div class="budget num" class:over={budget.get()!.bytes > MAX_SYNTHETIC_WORLD_BYTES}>

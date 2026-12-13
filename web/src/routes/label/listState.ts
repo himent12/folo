@@ -30,10 +30,7 @@ export function emptyFilterSummary(s: Pick<LabelListState, 'filter' | 'q'>): str
   return 'Try another status or search term.';
 }
 
-let leftFor: { entry: number; query: string } | null = null;
-export const leftForLabelJob = (entry: number, query: string): void => { leftFor = query ? { entry, query } : null; };
-export function returnQuery(entry: number, query: URLSearchParams): string | null {
-  const l = leftFor;
-  leftFor = null;
-  return l && l.query && !query.toString() && entry === l.entry + 1 ? l.query : null;
-}
+import { createReturnMemory } from '../routeUi';
+const mem = createReturnMemory();
+export const leftForLabelJob = mem.leave;
+export const returnQuery = mem.restore;

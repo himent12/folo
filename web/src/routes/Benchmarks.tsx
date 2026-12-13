@@ -5,7 +5,7 @@ import Download from '$icons/download';
 import Plus from '$icons/plus';
 import Search from '$icons/search';
 import Target from '$icons/target';
-import { computed, css, effect, For, MediaQuery, onCleanup, signal, untrack } from 'fw';
+import { computed, css, effect, For, MediaQuery, signal } from 'fw';
 import { hub } from '$lib/api/index';
 import { Resource } from '$lib/api/resource';
 import type { Bench } from '$lib/api/types';
@@ -35,12 +35,11 @@ import SortHeader from '$lib/ui/SortHeader';
 import StatusBadge from '$lib/ui/StatusBadge';
 import TableState from '$lib/ui/TableState';
 import { tooltip } from '$lib/ui/tooltip';
-import { useAnnounce } from './bench/dialogForm';
+import { cannotBench, Unsupported, useAnnounce } from './bench/dialogForm';
 import { benchmarksExport } from './bench/export';
 import { emptyFilterSummary, leftForBench, readState, returnQuery, writeState, type BenchFilter as Filter, type BenchSortKey as Key } from './bench/listState';
 import NewBenchDialog from './bench/NewBenchDialog';
-import { cannotBench } from './bench/support';
-import Unsupported from './bench/Unsupported';
+import { focusInput, useListUrlSync, useNewQuery } from './routeUi';
 import { entriesText, entryStatus, imagesText, scoreText, sourceKind } from './bench/words';
 import { tickingNow } from './runs/when';
 
@@ -73,45 +72,25 @@ export default function Benchmarks() {
   const unsupported = computed(() => noBench.get() || cannotBench(system.data, benches.error));
 
   const creating = signal(false);
-  effect(() => {
-    if (router.route.name !== 'benchmarks' || router.route.query.get('new') !== '1' || (hub.mode === 'connecting' && hub.connectError === null)) return;
-    untrack(() => {
-      if (!unsupported.peek() && hub.mode !== 'connecting') creating.set(true);
-      const q = new URLSearchParams(router.route.query);
-      q.delete('new');
-      router.go(`/benchmarks${q.toString() ? `?${q.toString()}` : ''}`, { replace: true });
-    });
-  });
-  effect(() => { if ((unsupported.get() || hub.mode === 'connecting') && creating.peek()) creating.set(false); });
+  useNewQuery('benchmarks', '/benchmarks', unsupported, creating);
 
-  const back = untrack(() => returnQuery(router.entry, router.route.query));
-  if (back !== null) router.go(`/benchmarks?${back}`, { replace: true });
-  const startQuery = back !== null ? new URLSearchParams(back) : untrack(() => router.route.query);
-  const start = readState(startQuery);
-  const [sortKey, sortDir, query, filter] = [signal<Key>(start.sort), signal<'asc' | 'desc'>(start.dir), signal(start.q), signal<Filter>(start.filter)];
+  const { sortKey, sortDir, query, filter } = useListUrlSync({
+    routeName: 'benchmarks', path: '/benchmarks', childRoute: 'benchmark',
+    read: readState, write: writeState, leave: leftForBench, restore: returnQuery,
+    init: (s) => {
+      const sortKey = signal<Key>(s.sort), sortDir = signal<'asc' | 'desc'>(s.dir), query = signal(s.q), filter = signal<Filter>(s.filter);
+      return {
+        sortKey, sortDir, query, filter,
+        readState: () => ({ filter: filter.get(), sort: sortKey.get(), dir: sortDir.get(), q: query.get() }),
+        peekState: () => ({ filter: filter.peek(), sort: sortKey.peek(), dir: sortDir.peek(), q: query.peek() }),
+        applyState: (st) => { filter.set(st.filter); sortKey.set(st.sort); sortDir.set(st.dir); query.set(st.q); },
+      };
+    },
+  });
 
   const defaultDir = (c: Col) => (c.num || c.key === 'leader' ? 'desc' : 'asc');
   const sortBy = (c: Col) => (sortKey.peek() === c.key ? sortDir.set((d) => (d === 'asc' ? 'desc' : 'asc')) : (sortKey.set(c.key), sortDir.set(defaultDir(c))));
   const pickSortKey = (key: Key) => { const c = cols.find((x) => x.key === key); if (c && sortKey.peek() !== key) { sortKey.set(key); sortDir.set(defaultDir(c)); } };
-
-  const norm = (q: URLSearchParams) => writeState(readState(q));
-  let written = norm(startQuery);
-  onCleanup(() => router.location.name === 'benchmark' && leftForBench(router.entry, written));
-  effect(() => {
-    const next = writeState({ filter: filter.get(), sort: sortKey.get(), dir: sortDir.get(), q: query.get() });
-    if (next === written || untrack(() => router.route.name) !== 'benchmarks' || untrack(() => router.location.name) !== 'benchmarks') return;
-    written = next;
-    const full = writeState({ filter: filter.peek(), sort: sortKey.peek(), dir: sortDir.peek(), q: query.peek() }, untrack(() => router.route.query));
-    router.go(`/benchmarks${full ? `?${full}` : ''}`, { replace: true });
-  });
-  effect(() => {
-    if (router.route.name !== 'benchmarks' || router.location.name !== 'benchmarks') return;
-    const urlState = norm(router.location.query);
-    if (urlState === written && urlState === writeState({ filter: filter.peek(), sort: sortKey.peek(), dir: sortDir.peek(), q: query.peek() })) return;
-    const st = readState(router.location.query);
-    written = urlState;
-    filter.set(st.filter); sortKey.set(st.sort); sortDir.set(st.dir); query.set(st.q);
-  });
 
   const emptySummary = computed(() => emptyFilterSummary({ filter: filter.get(), q: query.get() }));
   const counts = computed(
@@ -176,10 +155,7 @@ export default function Benchmarks() {
     { label: 'Export CSV', icon: Download, onclick: () => exportList('csv') },
     { label: 'Export JSON', icon: Download, onclick: () => exportList('json') },
   ];
-  function clearFilters() {
-    query.set(''); filter.set('all'); announce('Cleared benchmark filters.');
-    queueMicrotask(() => { const input = isAlive() ? searchEl.peek() : undefined; if (input?.isConnected && !input.disabled) input.focus(); });
-  }
+  function clearFilters() { query.set(''); filter.set('all'); announce('Cleared benchmark filters.'); focusInput(searchEl, isAlive); }
   const filterMeta = (f: Filter) => (benches.data?.length ? String(count(f)) : undefined);
 
   return (

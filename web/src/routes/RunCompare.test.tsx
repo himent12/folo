@@ -9,29 +9,13 @@ import { metric } from '$lib/format';
 import { router } from '$lib/router';
 import { gChord } from '$lib/shell/shortcuts';
 import {
-  btn,
-  chooseOpt,
-  click,
-  deferred,
-  hostEl,
-  openRoute,
-  pressKey,
-  q,
-  qa,
-  resetSubcase,
-  setupHub,
-  setViewportWidth,
-  stubDescriptor,
-  stubDialogEnv,
-  teardownRoute,
-  tickFake,
-  until,
+  btn, chooseOpt, click, deferred, hostEl, openRoute, pressKey, q, qa, resetSubcase,
+  setupHub, setViewportWidth, stubDescriptor, stubDialogEnv, teardownRoute, tickFake, until,
 } from './routeTestHarness.testing';
 import { emaSetting } from './run/resolved';
 import RunCompare, { COMPARE_POLL_MS } from './RunCompare';
 
 let api: MockApi;
-
 beforeEach(() => { stubDialogEnv(); api = setupHub('normal'); });
 afterEach(teardownRoute);
 
@@ -52,36 +36,24 @@ describe('Compare runs: phone pagination, desktop diffs, shortcuts, and deep lin
     await until(() => qa('tbody tr', table).some((tr) => q('td.k', tr)?.textContent === 'Precision · recall' && tr.textContent?.includes('ep ')), 'precision · recall');
 
     const check = (baseline: string, other: string) => {
-      expect([qa('thead th', table).slice(1).map((th) => q('.th-name', th)?.textContent), q('colgroup', table), Boolean(qa('thead th', table)[1]!.querySelector('.base-tag'))]).toEqual([
-        [baseline, other], null, true,
-      ]);
+      expect([qa('thead th', table).slice(1).map((th) => q('.th-name', th)?.textContent), q('colgroup', table), Boolean(qa('thead th', table)[1]!.querySelector('.base-tag'))]).toEqual([[baseline, other], null, true]);
       const rows = qa('tbody tr:not(.fold)', table);
       expect(rows.length).toBeGreaterThan(3);
       for (const tr of rows) expect(qa('td', tr)).toHaveLength(3);
       const cells = qa('td', rows.find((tr) => q('td.k', tr)?.textContent === 'Precision · recall')!).slice(1).map((td) => td.textContent ?? '');
-      [baseline, other].forEach((n, i) => {
-        const ep = runs.find((r) => r.name === n)?.best?.epoch;
-        expect(cells[i]).toContain(ep != null ? `ep ${ep}` : '—');
-      });
+      [baseline, other].forEach((n, i) => { const ep = runs.find((r) => r.name === n)?.best?.epoch; expect(cells[i]).toContain(ep != null ? `ep ${ep}` : '—'); });
     };
 
     check(names[0]!, names[1]!);
-    click(q<HTMLButtonElement>('button[aria-label="Next run"]', target)!);
-    check(names[0]!, names[2]!);
+    click(q<HTMLButtonElement>('button[aria-label="Next run"]', target)!); check(names[0]!, names[2]!);
     const chipD = chipButtons(target).find((b) => b.textContent === names[3])!;
-    click(chipD);
-    expect(chipD.getAttribute('aria-pressed')).toBe('true');
-    check(names[0]!, names[2]!);
-    click(q<HTMLButtonElement>(`#cmp-table button[aria-label="Swap baseline to ${names[2]}"]`, target)!);
-    check(names[2]!, names[0]!);
-    click(chipButtons(target).find((b) => b.textContent === names[1])!);
-    check(names[2]!, names[0]!);
+    click(chipD); expect(chipD.getAttribute('aria-pressed')).toBe('true'); check(names[0]!, names[2]!);
+    click(q<HTMLButtonElement>(`#cmp-table button[aria-label="Swap baseline to ${names[2]}"]`, target)!); check(names[2]!, names[0]!);
+    click(chipButtons(target).find((b) => b.textContent === names[1])!); check(names[2]!, names[0]!);
     click(q<HTMLButtonElement>('button[aria-label="Next run"]', target)!);
     const secondHead = qa('#cmp-table thead th .th-name', target)[1]?.textContent ?? '';
-    check(names[2]!, secondHead);
-    expect(secondHead).not.toBe(names[0]);
+    check(names[2]!, secondHead); expect(secondHead).not.toBe(names[0]);
 
-    // Removing active baseline resets to first remaining run and stays reset on re-add.
     const heads = (t: HTMLElement) => qa('#cmp-table thead th .th-name', t).map((th) => th.textContent);
     click(q<HTMLButtonElement>('button.manage', target)!);
     click(await until(() => q<HTMLButtonElement>(`button[aria-label="Remove ${names[2]}"]`), 'Remove button'));
@@ -94,8 +66,7 @@ describe('Compare runs: phone pagination, desktop diffs, shortcuts, and deep lin
   });
 
   it('marks per-dataset best, diffs/EMA, shortcuts (B/1-4/Escape/menu), AddRun reset, and ?ids= dedup/missing', async () => {
-    const runs = await nonQueuedRuns(4);
-    const { target } = openCompare(runs.map((r) => r.id));
+    const runs = await nonQueuedRuns(4), { target } = openCompare(runs.map((r) => r.id));
     const table = await until(() => q('#cmp-table table', target), 'table');
     expect(tableBaseline(table)).toBe(runs[0]!.name);
     const best = qa('tbody tr', table).find((tr) => q('td.k', tr)?.textContent?.startsWith('Best mAP50-95'))!;
@@ -112,7 +83,6 @@ describe('Compare runs: phone pagination, desktop diffs, shortcuts, and deep lin
     }
     expect(q('td.cfg.same', table)).toBeTruthy();
 
-    // Singular diff count + EMA fold.
     const a = (await api.runs()).find((r) => r.status === 'completed' && !r.cloud)!;
     const twin = { ...a, id: 'run_twin', name: 'twin', config: { ...a.config, imgsz: a.config.imgsz + 32 } };
     const [realRuns, realMetrics] = [api.runs.bind(api), api.runMetrics.bind(api)];
@@ -124,16 +94,12 @@ describe('Compare runs: phone pagination, desktop diffs, shortcuts, and deep lin
     const ema = await until(() => qa('#cmp-table tbody tr', t2).find((tr) => q('td.k', tr)?.textContent === 'EMA'), 'EMA row');
     expect(qa('td.cfg', ema).map((td) => td.textContent)).toEqual([emaSetting(a.resolved!)!.value, emaSetting(a.resolved!)!.value]);
 
-    // Shortcuts (B, 1–4, Escape, chord/menu suppression), AddRun reset, and ?ids= dedup/missing.
     resetSubcase();
-    const r3 = runs.slice(0, 3);
-    const { target: tKey } = openCompare(r3.map((r) => r.id));
+    const r3 = runs.slice(0, 3), { target: tKey } = openCompare(r3.map((r) => r.id));
     const tbl = await until(() => q('#cmp-table table', tKey), 'key table');
     expect(tableBaseline(tbl)).toBe(r3[0]!.name);
-    pressKey(window, 'b');
-    expect(tableBaseline(tbl)).toBe(r3[1]!.name);
-    pressKey(window, 'b'); pressKey(window, 'b');
-    expect(tableBaseline(tbl)).toBe(r3[0]!.name);
+    pressKey(window, 'b'); expect(tableBaseline(tbl)).toBe(r3[1]!.name);
+    pressKey(window, 'b'); pressKey(window, 'b'); expect(tableBaseline(tbl)).toBe(r3[0]!.name);
 
     pressKey(window, '2');
     expect([chipButtons(tKey)[1]!.getAttribute('aria-pressed'), chipButtons(tKey).map((b) => b.getAttribute('aria-keyshortcuts'))]).toEqual(['true', ['1', '2', '3']]);
@@ -145,17 +111,13 @@ describe('Compare runs: phone pagination, desktop diffs, shortcuts, and deep lin
     gChord.set(false);
 
     chipButtons(tKey)[0]!.dispatchEvent(new FocusEvent('focusin', { bubbles: true })); flushSync();
-    pressKey(window, '2');
-    expect(chipButtons(tKey)[1]!.getAttribute('aria-pressed')).toBe('false');
+    pressKey(window, '2'); expect(chipButtons(tKey)[1]!.getAttribute('aria-pressed')).toBe('false');
     pressKey(window, '2');
     expect([chipButtons(tKey)[1]!.getAttribute('aria-pressed'), pressKey(document, 'Escape').defaultPrevented, chipButtons(tKey)[1]!.getAttribute('aria-pressed')]).toEqual(['true', true, 'false']);
-    pressKey(window, '1');
-    expect(chipButtons(tKey)[0]!.getAttribute('aria-pressed')).toBe('true');
-    pressKey(window, '1');
-    expect(chipButtons(tKey)[0]!.getAttribute('aria-pressed')).toBe('false');
+    pressKey(window, '1'); expect(chipButtons(tKey)[0]!.getAttribute('aria-pressed')).toBe('true');
+    pressKey(window, '1'); expect(chipButtons(tKey)[0]!.getAttribute('aria-pressed')).toBe('false');
 
-    const menu = hostEl('div');
-    menu.setAttribute('role', 'menu');
+    const menu = hostEl('div'); menu.setAttribute('role', 'menu');
     pressKey(window, '2'); pressKey(window, 'b');
     expect([chipButtons(tKey)[1]!.getAttribute('aria-pressed'), tableBaseline(tbl)]).toEqual(['false', r3[0]!.name]);
     menu.remove();
@@ -166,8 +128,7 @@ describe('Compare runs: phone pagination, desktop diffs, shortcuts, and deep lin
     expect([select.value, router.route.query.get('ids')]).toEqual(['', `${r3[0]!.id},${r3[1]!.id}`]);
 
     const { target: tDup } = openCompare([r3[0]!.id, r3[0]!.id, r3[1]!.id]);
-    const dupTable = await until(() => q('#cmp-table table', tDup), 'dedup table');
-    expect(qa('thead th .th-name', dupTable).map((n) => n.textContent)).toEqual([r3[0]!.name, r3[1]!.name]);
+    expect(qa('thead th .th-name', await until(() => q('#cmp-table table', tDup), 'dedup table')).map((n) => n.textContent)).toEqual([r3[0]!.name, r3[1]!.name]);
     const { target: tMiss } = openCompare([r3[0]!.id, 'run_gone', r3[1]!.id]);
     await until(() => q('#cmp-table table', tMiss) && (q('.swap', tMiss) || tMiss.textContent?.includes("Could not load these runs' metrics")), 'chart');
     expect(tMiss.textContent).not.toContain("Could not load these runs' metrics");
@@ -181,8 +142,7 @@ describe('Compare: live polling, recovery, and partial failure', () => {
     const [listRuns, readMetrics] = [api.runs.bind(api), api.runMetrics.bind(api)];
     const state = { training, gate, fail: 0, epoch: 2, deleted: false };
     const runsSpy = vi.spyOn(api, 'runs').mockImplementation(async (...a) =>
-      (await listRuns(...a))
-        .filter((r) => !(state.deleted && r.id === other!.id))
+      (await listRuns(...a)).filter((r) => !(state.deleted && r.id === other!.id))
         .map((r) => (state.training && r.id === done!.id ? { ...r, status: 'running', epoch: state.epoch, best: null } : r)),
     );
     vi.spyOn(api, 'runMetrics').mockImplementation(async (id, ...rest) => {
@@ -201,45 +161,31 @@ describe('Compare: live polling, recovery, and partial failure', () => {
   }
 
   it('follows a live run through completion, in-flight metrics overlap, transient refresh failure, and sibling deletion', async () => {
-    const t1 = await trainingCompare();
-    await tickFake();
+    const t1 = await trainingCompare(); await tickFake();
     expect([t1.chip().includes('live'), t1.chip().includes(t1.first)]).toEqual([true, true]);
-    t1.state.training = false;
-    await tickFake(COMPARE_POLL_MS);
+    t1.state.training = false; await tickFake(COMPARE_POLL_MS);
     expect([t1.chip().includes('live'), t1.chip().includes(t1.last)]).toEqual([false, true]);
 
     resetSubcase();
-    const gate = deferred();
-    const t2 = await trainingCompare(gate.promise);
-    await tickFake();
+    const gate = deferred(), t2 = await trainingCompare(gate.promise); await tickFake();
     expect(t2.chip()).toContain('live');
-    t2.state.training = false; t2.state.gate = null;
-    await tickFake(COMPARE_POLL_MS);
+    t2.state.training = false; t2.state.gate = null; await tickFake(COMPARE_POLL_MS);
     expect(t2.chip()).not.toContain('live');
-    gate.resolve();
-    await tickFake();
-    expect(t2.chip()).toContain(t2.last);
+    gate.resolve(); await tickFake(); expect(t2.chip()).toContain(t2.last);
 
     resetSubcase();
-    const t3 = await trainingCompare();
-    await tickFake();
-    t3.state.training = false; t3.state.fail = 1;
-    await tickFake(COMPARE_POLL_MS);
+    const t3 = await trainingCompare(); await tickFake();
+    t3.state.training = false; t3.state.fail = 1; await tickFake(COMPARE_POLL_MS);
     expect(q('.stale-note', t3.target)?.textContent).toContain("Could not refresh these runs' metrics");
     await tickFake(COMPARE_POLL_MS);
     expect([q('.stale-note', t3.target), t3.chip().includes(t3.last)]).toEqual([null, true]);
 
     resetSubcase();
-    const t4 = await trainingCompare();
-    await tickFake();
-    t4.state.epoch = 3;
-    await tickFake(COMPARE_POLL_MS);
-    expect(t4.chip()).toContain(t4.second);
-    t4.state.deleted = true;
-    await tickFake(COMPARE_POLL_MS);
+    const t4 = await trainingCompare(); await tickFake();
+    t4.state.epoch = 3; await tickFake(COMPARE_POLL_MS); expect(t4.chip()).toContain(t4.second);
+    t4.state.deleted = true; await tickFake(COMPARE_POLL_MS);
     expect(qa('.chip', t4.target).some((el) => el.textContent?.includes(t4.other.name))).toBe(false);
-    t4.state.training = false;
-    await tickFake(COMPARE_POLL_MS);
+    t4.state.training = false; await tickFake(COMPARE_POLL_MS);
     expect([t4.chip().includes('live'), t4.chip().includes(t4.last)]).toEqual([false, true]);
   });
 
@@ -248,86 +194,55 @@ describe('Compare: live polling, recovery, and partial failure', () => {
     const [fullA, fullB] = await Promise.all([api.runMetrics(a!.id).then((m) => m.epochs), api.runMetrics(b!.id).then((m) => m.epochs)]);
     const [listRuns, readMetrics] = [api.runs.bind(api), api.runMetrics.bind(api)];
 
-    const listed = deferred();
-    let reads = 0;
-    vi.spyOn(api, 'runs').mockImplementation(async (...args) => {
-      const list = await listRuns(...args);
-      await listed.promise;
-      return list.map((r) => (r.id === a!.id ? { ...r, status: 'failed', epoch: 1, best: null } : r));
-    });
+    const listed = deferred(); let reads = 0;
+    vi.spyOn(api, 'runs').mockImplementation(async (...args) => ((await listed.promise), (await listRuns(...args)).map((r) => (r.id === a!.id ? { ...r, status: 'failed', epoch: 1, best: null } : r))));
     vi.spyOn(api, 'runMetrics').mockImplementation(async (id, ...rest) => {
       const m = await readMetrics(id, ...rest);
       return id === a!.id ? { ...m, epochs: m.epochs.slice(0, reads++ === 0 ? 0 : 1) } : m;
     });
     vi.useFakeTimers();
-    const { target } = openCompare([a!.id, b!.id]);
-    await tickFake();
-    expect(reads).toBe(1);
-    listed.resolve();
-    await tickFake(); await tickFake(COMPARE_POLL_MS);
+    const { target } = openCompare([a!.id, b!.id]); await tickFake(); expect(reads).toBe(1);
+    listed.resolve(); await tickFake(); await tickFake(COMPARE_POLL_MS);
     expect(chipText(target, a!.name)).toContain(metric(fullA[0]!.val.map50_95));
-    await tickFake(COMPARE_POLL_MS);
-    expect(reads).toBe(2);
+    await tickFake(COMPARE_POLL_MS); expect(reads).toBe(2);
 
-    // Idle stop + visibilitychange resume + stop again.
     resetSubcase();
-    const t = await trainingCompare(null, false);
-    await tickFake();
+    const t = await trainingCompare(null, false); await tickFake();
     expect(t.chip()).not.toContain('live');
     const afterSync = t.runsSpy.mock.calls.length;
-    await tickFake(COMPARE_POLL_MS * 4);
-    expect(t.runsSpy.mock.calls.length).toBe(afterSync);
+    await tickFake(COMPARE_POLL_MS * 4); expect(t.runsSpy.mock.calls.length).toBe(afterSync);
     t.state.training = true;
     const vis = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
-    document.dispatchEvent(new Event('visibilitychange')); await tickFake();
-    expect(t.chip()).not.toContain('live');
+    document.dispatchEvent(new Event('visibilitychange')); await tickFake(); expect(t.chip()).not.toContain('live');
     vis.mockReturnValue('visible');
-    document.dispatchEvent(new Event('visibilitychange')); await tickFake();
-    expect(t.chip()).toContain('live');
-    t.state.training = false;
-    await tickFake(COMPARE_POLL_MS);
+    document.dispatchEvent(new Event('visibilitychange')); await tickFake(); expect(t.chip()).toContain('live');
+    t.state.training = false; await tickFake(COMPARE_POLL_MS);
     const afterComplete = t.runsSpy.mock.calls.length;
-    await tickFake(COMPARE_POLL_MS * 4);
-    expect(t.runsSpy.mock.calls.length).toBe(afterComplete);
+    await tickFake(COMPARE_POLL_MS * 4); expect(t.runsSpy.mock.calls.length).toBe(afterComplete);
 
-    // Mid-epoch failed run stops polling once synced.
     resetSubcase();
-    const runsSpy2 = vi.spyOn(api, 'runs').mockImplementation(async (...args) =>
-      (await listRuns(...args)).map((r) => (r.id === a!.id ? { ...r, status: 'failed', epoch: 2, best: null } : r)),
-    );
-    vi.spyOn(api, 'runMetrics').mockImplementation(async (id, ...rest) => {
-      const m = await readMetrics(id, ...rest);
-      return id === a!.id ? { ...m, epochs: m.epochs.slice(0, 1) } : m;
-    });
+    const runsSpy2 = vi.spyOn(api, 'runs').mockImplementation(async (...args) => (await listRuns(...args)).map((r) => (r.id === a!.id ? { ...r, status: 'failed', epoch: 2, best: null } : r)));
+    vi.spyOn(api, 'runMetrics').mockImplementation(async (id, ...rest) => { const m = await readMetrics(id, ...rest); return id === a!.id ? { ...m, epochs: m.epochs.slice(0, 1) } : m; });
     vi.useFakeTimers();
     openCompare([a!.id, b!.id]); await tickFake();
     const afterMid = runsSpy2.mock.calls.length;
-    await tickFake(COMPARE_POLL_MS * 4);
-    expect(runsSpy2.mock.calls.length).toBe(afterMid);
+    await tickFake(COMPARE_POLL_MS * 4); expect(runsSpy2.mock.calls.length).toBe(afterMid);
 
-    // Healthy live run advances beside persistently failing sibling, then sibling recovers.
     resetSubcase();
     const st = { training: true, epoch: 2, failB: true };
-    vi.spyOn(api, 'runs').mockImplementation(async (...args) =>
-      (await listRuns(...args)).map((r) => (st.training && r.id === a!.id ? { ...r, status: 'running', epoch: st.epoch, best: null } : r)),
-    );
+    vi.spyOn(api, 'runs').mockImplementation(async (...args) => (await listRuns(...args)).map((r) => (st.training && r.id === a!.id ? { ...r, status: 'running', epoch: st.epoch, best: null } : r)));
     vi.spyOn(api, 'runMetrics').mockImplementation(async (id, ...rest) => {
       if (id === b!.id && st.failB) throw new ApiError(500, 'internal', 'broken');
       const m = await readMetrics(id, ...rest);
       return st.training && id === a!.id ? { ...m, epochs: m.epochs.slice(0, st.epoch - 1) } : m;
     });
     vi.useFakeTimers();
-    const { target: tSib } = openCompare([a!.id, b!.id]);
-    await tickFake();
+    const { target: tSib } = openCompare([a!.id, b!.id]); await tickFake();
     expect([chipText(tSib, a!.name).includes(metric(fullA[0]!.val.map50_95)), chipText(tSib, b!.name).includes('metrics failed')]).toEqual([true, true]);
-    st.training = false;
-    await tickFake(COMPARE_POLL_MS);
+    st.training = false; await tickFake(COMPARE_POLL_MS);
     expect([chipText(tSib, a!.name).includes(metric(fullA.at(-1)!.val.map50_95)), chipText(tSib, b!.name).includes('metrics failed')]).toEqual([true, true]);
-    st.failB = false;
-    await tickFake(COMPARE_POLL_MS);
-    expect([q('.stale-note', tSib), chipText(tSib, b!.name).includes(metric(fullB.at(-1)!.val.map50_95)), chipText(tSib, a!.name).includes(metric(fullA.at(-1)!.val.map50_95))]).toEqual([
-      null, true, true,
-    ]);
+    st.failB = false; await tickFake(COMPARE_POLL_MS);
+    expect([q('.stale-note', tSib), chipText(tSib, b!.name).includes(metric(fullB.at(-1)!.val.map50_95)), chipText(tSib, a!.name).includes(metric(fullA.at(-1)!.val.map50_95))]).toEqual([null, true, true]);
   });
 });
 
@@ -336,25 +251,17 @@ describe('Compare: slot reclamation, Retry/404 loop guard, Precision, and layout
     const { target: tM } = openCompare(['missing_1', 'missing_2', 'missing_3', 'missing_4']);
     const notice = await until(() => q('[data-missing-runs]', tM), 'missing runs notice');
     expect([
-      notice.textContent?.includes('Removed 4 missing runs'),
-      notice.textContent?.includes('missing_1'),
-      notice.textContent?.includes('missing_4'),
-      router.route.query.get('ids'),
-      Boolean(q('.empty select[aria-label="Add a run to the comparison"]', tM)),
-      tM.textContent?.includes('Pick runs to compare'),
+      notice.textContent?.includes('Removed 4 missing runs'), notice.textContent?.includes('missing_1'), notice.textContent?.includes('missing_4'),
+      router.route.query.get('ids'), Boolean(q('.empty select[aria-label="Add a run to the comparison"]', tM)), tM.textContent?.includes('Pick runs to compare'),
     ]).toEqual([true, true, true, null, true, true]);
-    click(q<HTMLButtonElement>('button', notice)!);
-    expect(q('[data-missing-runs]', tM)).toBeNull();
+    click(q<HTMLButtonElement>('button', notice)!); expect(q('[data-missing-runs]', tM)).toBeNull();
 
-    const [n1] = await nonQueuedRuns(1);
-    const { target: tPart } = openCompare([n1!.id, 'gone_1', 'gone_2', 'gone_3']);
+    const [n1] = await nonQueuedRuns(1), { target: tPart } = openCompare([n1!.id, 'gone_1', 'gone_2', 'gone_3']);
     await until(() => q('[data-missing-runs]', tPart), 'missing notice');
     expect([router.route.query.get('ids'), qa('.chip', tPart).length, Boolean(q('select[aria-label="Add a run to the comparison"]', tPart))]).toEqual([n1!.id, 1, true]);
 
-    // Per-run Retry, total ErrorState Retry, and 404 loop guard.
     resetSubcase();
-    const [a, b] = await completedRuns(2);
-    const [realRuns, realMetrics] = [api.runs.bind(api), api.runMetrics.bind(api)];
+    const [a, b] = await completedRuns(2), [realRuns, realMetrics] = [api.runs.bind(api), api.runMetrics.bind(api)];
     const [fullA, fullB] = await Promise.all([realMetrics(a!.id).then((m) => m.epochs), realMetrics(b!.id).then((m) => m.epochs)]);
     let failB = true;
     const metricsSpy = vi.spyOn(api, 'runMetrics').mockImplementation(async (id, ...rest) => {
@@ -362,18 +269,14 @@ describe('Compare: slot reclamation, Retry/404 loop guard, Precision, and layout
       return realMetrics(id, ...rest);
     });
     vi.useFakeTimers();
-    const { target } = openCompare([a!.id, b!.id]);
-    await tickFake();
+    const { target } = openCompare([a!.id, b!.id]); await tickFake();
     expect([
-      Boolean(q('.swap', target)),
-      chipText(target, a!.name).includes(metric(fullA.at(-1)!.val.map50_95)),
-      chipText(target, b!.name).includes('metrics failed'),
-      Boolean(q(`a[aria-label="Open ${b!.name}"]`, target)),
+      Boolean(q('.swap', target)), chipText(target, a!.name).includes(metric(fullA.at(-1)!.val.map50_95)),
+      chipText(target, b!.name).includes('metrics failed'), Boolean(q(`a[aria-label="Open ${b!.name}"]`, target)),
       q('.stale-note', target)?.textContent?.includes(`Could not load metrics for ${b!.name}`),
     ]).toEqual([true, true, true, true, true]);
     metricsSpy.mockClear(); failB = false;
-    click(q<HTMLButtonElement>(`button[aria-label="Retry metrics for ${b!.name}"]`, target)!);
-    await tickFake();
+    click(q<HTMLButtonElement>(`button[aria-label="Retry metrics for ${b!.name}"]`, target)!); await tickFake();
     expect([q('.stale-note', target), metricsSpy.mock.calls.length, chipText(target, b!.name).includes(metric(fullB.at(-1)!.val.map50_95))]).toEqual([null, 1, true]);
     expect(metricsSpy).toHaveBeenCalledWith(b!.id, expect.any(AbortSignal));
 
@@ -383,13 +286,11 @@ describe('Compare: slot reclamation, Retry/404 loop guard, Precision, and layout
     const { target: tAll } = openCompare([a!.id, b!.id]);
     await until(() => tAll.textContent?.includes("Could not load these runs' metrics"), 'full error state');
     expect(q('.stale-note', tAll)).toBeNull();
-    failAll = false;
-    click(btn(tAll, /^Retry$/));
+    failAll = false; click(btn(tAll, /^Retry$/));
     await until(() => q('.swap', tAll) && !tAll.textContent?.includes("Could not load these runs' metrics"), 'recovered');
 
     resetSubcase();
-    let [runsCall, bCalls] = [0, 0];
-    let bState: '500' | '404' = '500';
+    let [runsCall, bCalls] = [0, 0], bState: '500' | '404' = '500';
     const heldRefresh = deferred();
     vi.spyOn(api, 'runs').mockImplementation(async (...rest) => {
       const list = await realRuns(...rest);
@@ -398,44 +299,28 @@ describe('Compare: slot reclamation, Retry/404 loop guard, Precision, and layout
       return list.filter((r) => r.id !== b!.id);
     });
     vi.spyOn(api, 'runMetrics').mockImplementation(async (id, ...rest) => {
-      if (id === b!.id) {
-        bCalls++;
-        throw bState === '500' ? new ApiError(500, 'internal', 'boom') : new ApiError(404, 'run_not_found', 'deleted');
-      }
+      if (id === b!.id) { bCalls++; throw bState === '500' ? new ApiError(500, 'internal', 'boom') : new ApiError(404, 'run_not_found', 'deleted'); }
       return realMetrics(id, ...rest);
     });
     vi.useFakeTimers();
-    const { target: t404 } = openCompare([a!.id, b!.id]);
-    await tickFake();
-    expect(bCalls).toBe(1);
-    bState = '404';
-    click(q<HTMLButtonElement>(`button[aria-label="Retry metrics for ${b!.name}"]`, t404)!);
-    await tickFake();
-    expect(bCalls).toBe(2);
-    heldRefresh.resolve();
-    await tickFake();
+    const { target: t404 } = openCompare([a!.id, b!.id]); await tickFake(); expect(bCalls).toBe(1);
+    bState = '404'; click(q<HTMLButtonElement>(`button[aria-label="Retry metrics for ${b!.name}"]`, t404)!);
+    await tickFake(); expect(bCalls).toBe(2);
+    heldRefresh.resolve(); await tickFake();
     expect([router.route.query.get('ids'), bCalls]).toEqual([a!.id, 2]);
   });
 
   it('supports Precision metric, zero-detection label, By-progress cursor reset on X switch, and phone sheet close across resize', async () => {
-    const [a, b] = await completedRuns(2);
-    const mA = await api.runMetrics(a!.id);
-    const { target } = openCompare([a!.id, b!.id]);
-    await until(() => q('.swap', target), 'chart');
+    const [a, b] = await completedRuns(2), mA = await api.runMetrics(a!.id);
+    const { target } = openCompare([a!.id, b!.id]); await until(() => q('.swap', target), 'chart');
     const precRadio = btn(q('[role="radiogroup"][aria-label="Metric"]', target)!, 'Precision', '[role="radio"]');
     click(precRadio);
-    expect([
-      precRadio.getAttribute('aria-checked'),
-      chipText(target, a!.name).includes(metric(mA.epochs.at(-1)!.val.precision)),
-      q('.chips-head .at', target)!.textContent?.includes('at best-F1 conf'),
-    ]).toEqual(['true', true, true]);
+    expect([precRadio.getAttribute('aria-checked'), chipText(target, a!.name).includes(metric(mA.epochs.at(-1)!.val.precision)), q('.chips-head .at', target)!.textContent?.includes('at best-F1 conf')]).toEqual(['true', true, true]);
 
     const realMetrics = api.runMetrics.bind(api);
     vi.spyOn(api, 'runMetrics').mockImplementation(async (id, ...rest) => {
       const m = await realMetrics(id, ...rest);
-      if (id !== a!.id) return m;
-      const val = { map50: 0, map50_95: 0, precision: 0, recall: 0, per_class: [], best_f1_conf: 1 };
-      return { ...m, epochs: m.epochs.map((e) => ({ ...e, val })) };
+      return id !== a!.id ? m : { ...m, epochs: m.epochs.map((e) => ({ ...e, val: { map50: 0, map50_95: 0, precision: 0, recall: 0, per_class: [], best_f1_conf: 1 } })) };
     });
     const { target: tZero } = openCompare([a!.id, b!.id]);
     const pr = await until(() => qa('#cmp-table tbody tr', tZero).find((tr) => q('td.k', tr)?.textContent === 'Precision · recall' && tr.textContent?.includes('ep ')), 'precision · recall');
@@ -444,20 +329,11 @@ describe('Compare: slot reclamation, Retry/404 loop guard, Precision, and layout
 
     resetSubcase();
     const listRuns = api.runs.bind(api);
-    const ep = (base: Awaited<ReturnType<typeof realMetrics>>['epochs'][number], epoch: number, m: number) => ({
-      ...base, epoch, val: { ...base.val, map50: m, map50_95: m, precision: 0.5, recall: 0.5, per_class: [], best_f1_conf: 0.5 },
-    });
-    vi.spyOn(api, 'runs').mockImplementation(async (...args) =>
-      (await listRuns(...args)).map((r) => (r.id === a!.id ? { ...r, epochs: 10, epoch: 10 } : r.id === b!.id ? { ...r, epochs: 50, epoch: 50 } : r)),
-    );
+    const ep = (base: Awaited<ReturnType<typeof realMetrics>>['epochs'][number], epoch: number, m: number) => ({ ...base, epoch, val: { ...base.val, map50: m, map50_95: m, precision: 0.5, recall: 0.5, per_class: [], best_f1_conf: 0.5 } });
+    vi.spyOn(api, 'runs').mockImplementation(async (...args) => (await listRuns(...args)).map((r) => (r.id === a!.id ? { ...r, epochs: 10, epoch: 10 } : r.id === b!.id ? { ...r, epochs: 50, epoch: 50 } : r)));
     vi.spyOn(api, 'runMetrics').mockImplementation(async (id, ...rest) => {
-      const m = await realMetrics(id, ...rest);
-      const base = m.epochs[0]!;
-      return id === a!.id
-        ? { ...m, epochs: Array.from({ length: 10 }, (_, i) => ep(base, i + 1, 0.2 + i * 0.05)) }
-        : id === b!.id
-          ? { ...m, epochs: Array.from({ length: 50 }, (_, i) => ep(base, i + 1, 0.1 + i * 0.01)) }
-          : m;
+      const m = await realMetrics(id, ...rest), base = m.epochs[0]!;
+      return id === a!.id ? { ...m, epochs: Array.from({ length: 10 }, (_, i) => ep(base, i + 1, 0.2 + i * 0.05)) } : id === b!.id ? { ...m, epochs: Array.from({ length: 50 }, (_, i) => ep(base, i + 1, 0.1 + i * 0.01)) } : m;
     });
     stubDescriptor(HTMLElement.prototype, 'clientWidth', { get: () => 640 });
     const { target: tProg } = openCompare([a!.id, b!.id]);
@@ -467,18 +343,12 @@ describe('Compare: slot reclamation, Retry/404 loop guard, Precision, and layout
     click(qa<HTMLButtonElement>('[aria-label="X axis"] [role="radio"]', tProg).find((el) => el.textContent?.includes('epoch'))!);
     expect(q('.chips-head .at', tProg)!.textContent).toContain('Latest');
 
-    resetSubcase();
-    stubDialogEnv();
+    resetSubcase(); stubDialogEnv();
     const { target: tSheet } = openCompare([a!.id, b!.id], 768);
     await until(() => q('.c-head', tSheet), 'tablet layout');
     setViewportWidth(390);
-    click(await until(() => btn(tSheet, /^Edit$/), 'phone Edit button'));
-    expect(q('dialog[open]')).not.toBeNull();
-    setViewportWidth(768);
-    await until(() => !!q('.c-head', tSheet), 'tablet again');
-    expect(q('dialog[open]')).toBeNull();
-    setViewportWidth(390);
-    await until(() => !q('.c-head', tSheet), 'phone again');
-    expect(q('dialog[open]')).toBeNull();
+    click(await until(() => btn(tSheet, /^Edit$/), 'phone Edit button')); expect(q('dialog[open]')).not.toBeNull();
+    setViewportWidth(768); await until(() => !!q('.c-head', tSheet), 'tablet again'); expect(q('dialog[open]')).toBeNull();
+    setViewportWidth(390); await until(() => !q('.c-head', tSheet), 'phone again'); expect(q('dialog[open]')).toBeNull();
   });
 });

@@ -47,6 +47,7 @@ import TableState from '$lib/ui/TableState';
 import { tooltip } from '$lib/ui/tooltip';
 import FirstStepAction, { firstStepHref, firstStepLabel, noDatasetsYet, refreshOnDatasetChange } from './firstStep';
 import { followNewDatasets } from './overview/newDatasets';
+import { focusInput, useAnnounce, useListUrlSync } from './routeUi';
 import { moveQueued, queueItems, REMOVE_LABEL } from './run/queueActions';
 import { ACTIVE } from './run/runModel';
 import StopRun, { DeleteRun, RemoveQueuedDialog } from './run/StopRun';
@@ -124,27 +125,18 @@ export default function Runs() {
   };
 
   // URL-synced filter, search, sort, and Compare selection state.
-  const back = untrack(() => returnQuery(router.entry, router.route.query));
-  if (back !== null) router.go(`/runs?${back}`, { replace: true });
-  const startQuery = back !== null ? new URLSearchParams(back) : untrack(() => router.route.query);
-  const start = readState(startQuery);
-  const filter = signal<Filter>(start.filter), query = signal(start.q), sortKey = signal<SortKey>(start.sort), sortDir = signal(start.dir), selected = signal<string[]>(start.sel);
-  const norm = (q: URLSearchParams) => writeState(readState(q));
-  let written = norm(startQuery);
-
-  onCleanup(() => { if (router.location.name === 'run') leftForRun(router.entry, written); });
-  effect(() => {
-    const next = writeState({ filter: filter.get(), q: query.get(), sort: sortKey.get(), dir: sortDir.get(), sel: selected.get() });
-    if (next === written || untrack(() => router.route.name) !== 'runs' || untrack(() => router.location.name) !== 'runs') return;
-    written = next;
-    router.go(`/runs${next ? `?${next}` : ''}`, { replace: true });
-  });
-  effect(() => {
-    const r = router.route;
-    if (r.name !== 'runs' || norm(r.query) === written) return;
-    const st = readState(r.query);
-    written = norm(r.query);
-    filter.set(st.filter); query.set(st.q); sortKey.set(st.sort); sortDir.set(st.dir); selected.set(st.sel);
+  const { filter, query, sortKey, sortDir, selected } = useListUrlSync({
+    routeName: 'runs', path: '/runs', childRoute: 'run',
+    read: readState, write: writeState, leave: leftForRun, restore: returnQuery,
+    init: (s) => {
+      const filter = signal<Filter>(s.filter), query = signal(s.q), sortKey = signal<SortKey>(s.sort), sortDir = signal(s.dir), selected = signal<string[]>(s.sel);
+      return {
+        filter, query, sortKey, sortDir, selected,
+        readState: () => ({ filter: filter.get(), q: query.get(), sort: sortKey.get(), dir: sortDir.get(), sel: selected.get() }),
+        peekState: () => ({ filter: filter.peek(), q: query.peek(), sort: sortKey.peek(), dir: sortDir.peek(), sel: selected.peek() }),
+        applyState: (st) => { filter.set(st.filter); query.set(st.q); sortKey.set(st.sort); sortDir.set(st.dir); selected.set(st.sel); },
+      };
+    },
   });
   effect(() => {
     const ids = runs.data?.map((r) => r.id);
@@ -157,19 +149,10 @@ export default function Runs() {
   const dirOf = (k: SortKey) => (sortKey.get() === k ? sortDir.get() : null);
   const now = tickingNow();
   const picking = signal(false), choosing = computed(() => picking.get() || selected.get().length > 0);
-  const searchEl = signal<HTMLInputElement | undefined>(undefined), liveNote = signal(''), hasFiltered = signal(false);
-  let noteSeq = 0;
-  onCleanup(() => noteSeq++);
-  function announce(message: string) {
-    const seq = ++noteSeq;
-    if (liveNote.peek() === message) (liveNote.set(''), queueMicrotask(() => mounted && seq === noteSeq && liveNote.set(message)));
-    else liveNote.set(message);
-  }
+  const searchEl = signal<HTMLInputElement | undefined>(undefined), hasFiltered = signal(false);
+  const { liveNote, announce } = useAnnounce();
   effect(() => { if ((filter.get() !== 'all' || query.get().trim().length > 0) && !hasFiltered.peek()) hasFiltered.set(true); });
-  function clearFilters() {
-    filter.set('all'); query.set(''); announce('Cleared run filters.');
-    queueMicrotask(() => { const input = searchEl.peek(); if (mounted && input?.isConnected && !input.disabled) input.focus(); });
-  }
+  function clearFilters() { filter.set('all'); query.set(''); announce('Cleared run filters.'); focusInput(searchEl, () => mounted); }
   function clearSelection() {
     picking.set(false); selected.set([]);
     const input = searchEl.peek();

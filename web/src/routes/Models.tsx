@@ -2,7 +2,7 @@
 import Box from '$icons/box';
 import Download from '$icons/download';
 import Search from '$icons/search';
-import { computed, css, effect, For, MediaQuery, onCleanup, signal, untrack } from 'fw';
+import { computed, css, effect, For, MediaQuery, signal } from 'fw';
 import { hub } from '$lib/api/index';
 import { modelsResource, refreshOnModelsChange } from '$lib/api/models';
 import { Resource } from '$lib/api/resource';
@@ -38,6 +38,7 @@ import FirstStepAction, { noDatasetsYet, refreshOnDatasetChange } from './firstS
 import { isLast } from './model/helpers';
 import { emptyFilterSummary, leftForModel, modelsExport, readState, returnQuery, writeState, type ModelSortKey as Key } from './models/state';
 import Versus from './models/Versus';
+import { focusInput, useAnnounce, useListUrlSync } from './routeUi';
 
 interface Col { key: Key; label: string; num?: boolean; get: (m: Model) => number | string | null; hide?: 'md' | 'lg'; w?: string; }
 interface EvalSet { key: string; label: string; filter: string; ctx: ScoreContext; ranked: boolean; }
@@ -99,26 +100,18 @@ export default function Models() {
     { key: 'created', label: 'Created', num: true, get: (m) => finite(Date.parse(m.created)), w: '112px' },
   ]);
 
-  const back = untrack(() => returnQuery(router.entry, router.route.query));
-  if (back !== null) router.go(`/models?${back}`, { replace: true });
-  const startQuery = back !== null ? new URLSearchParams(back) : untrack(() => router.route.query);
-  const start = readState(startQuery);
-  const [sortKey, sortDir, query, dsFilter] = [signal<Key>(start.sort), signal<'asc' | 'desc'>(start.dir), signal(start.q), signal(start.group)];
-  const norm = (q: URLSearchParams) => writeState(readState(q));
-  let written = norm(startQuery);
-  onCleanup(() => { if (router.location.name === 'model') leftForModel(router.entry, written); });
-  effect(() => {
-    const next = writeState({ group: dsFilter.get(), sort: sortKey.get(), dir: sortDir.get(), q: query.get() });
-    if (next === written || untrack(() => router.route.name) !== 'models' || untrack(() => router.location.name) !== 'models') return;
-    written = next;
-    router.go(`/models${next ? `?${next}` : ''}`, { replace: true });
-  });
-  effect(() => {
-    const r = router.route;
-    if (r.name !== 'models' || norm(r.query) === written) return;
-    const st = readState(r.query);
-    written = norm(r.query);
-    dsFilter.set(st.group); sortKey.set(st.sort); sortDir.set(st.dir); query.set(st.q);
+  const { sortKey, sortDir, query, dsFilter } = useListUrlSync({
+    routeName: 'models', path: '/models', childRoute: 'model',
+    read: readState, write: writeState, leave: leftForModel, restore: returnQuery,
+    init: (s) => {
+      const sortKey = signal<Key>(s.sort), sortDir = signal<'asc' | 'desc'>(s.dir), query = signal(s.q), dsFilter = signal(s.group);
+      return {
+        sortKey, sortDir, query, dsFilter,
+        readState: () => ({ group: dsFilter.get(), sort: sortKey.get(), dir: sortDir.get(), q: query.get() }),
+        peekState: () => ({ group: dsFilter.peek(), sort: sortKey.peek(), dir: sortDir.peek(), q: query.peek() }),
+        applyState: (st) => { dsFilter.set(st.group); sortKey.set(st.sort); sortDir.set(st.dir); query.set(st.q); },
+      };
+    },
   });
 
   const sortBy = (c: Col) => (sortKey.peek() === c.key ? sortDir.set(sortDir.peek() === 'asc' ? 'desc' : 'asc') : (sortKey.set(c.key), sortDir.set(c.num ? 'desc' : 'asc')));
@@ -197,14 +190,8 @@ export default function Models() {
     best.get().marks.has(m().id) ? <span class="best" title={sameAsBest(m()) ? 'Best and last are the same epoch: the same weights' : undefined}>{best.get().marks.get(m().id)}</span> : null;
 
   const canExport = computed(() => !!models.data && shownCount.get() > 0);
-  const [searchEl, liveNote, hasFiltered] = [signal<HTMLInputElement | undefined>(undefined), signal(''), signal(false)];
-  let [alive, noteSeq] = [true, 0];
-  onCleanup(() => { alive = false; noteSeq++; });
-  function announce(message: string) {
-    const seq = ++noteSeq;
-    if (liveNote.peek() === message) { liveNote.set(''); queueMicrotask(() => { if (alive && seq === noteSeq) liveNote.set(message); }); }
-    else liveNote.set(message);
-  }
+  const searchEl = signal<HTMLInputElement | undefined>(undefined), hasFiltered = signal(false);
+  const { liveNote, announce, isAlive } = useAnnounce();
   effect(() => { if ((dsFilter.get() !== 'all' || query.get().trim().length > 0) && !hasFiltered.peek()) hasFiltered.set(true); });
   const filterStatus = computed(() => {
     const all = models.data;
@@ -225,10 +212,7 @@ export default function Models() {
     { label: 'Export CSV', icon: Download, onclick: () => exportList('csv') },
     { label: 'Export JSON', icon: Download, onclick: () => exportList('json') },
   ];
-  function clearFilters() {
-    dsFilter.set('all'); query.set(''); announce('Cleared model filters.');
-    queueMicrotask(() => { const input = alive ? searchEl.peek() : undefined; if (input?.isConnected && !input.disabled) input.focus(); });
-  }
+  function clearFilters() { dsFilter.set('all'); query.set(''); announce('Cleared model filters.'); focusInput(searchEl, isAlive); }
   const factsEl = () => <span class="num">{facts.get()}</span>;
   const loadedFilter = () => !!models.data?.length;
   const readyFilter = () => !!(models.data || models.error);

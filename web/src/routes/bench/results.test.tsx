@@ -21,7 +21,7 @@ import {
 import { FROZEN, loopPlanText } from './words';
 
 const env = useBenchDom();
-const page = (comp: Parameters<typeof env.page>[0], path: string) => env.page(comp, path, 24);
+const page = (comp: Parameters<typeof env.page>[0], path: string) => env.page(comp, path, 16);
 
 async function failGen0Loop(end: 'entry' | 'loop', expectedStatus: 'failed' | 'stopped') {
   const l = await hub.api.benchLoop('bn_3c90', 'bl_g0a1');
@@ -32,38 +32,31 @@ async function failGen0Loop(end: 'entry' | 'loop', expectedStatus: 'failed' | 's
 }
 
 describe("an entry's page", () => {
-  it('reads a complete entry: rows that add up, every section, charts by keyboard, images paged & opened large', async () => {
+  it('reads a complete entry: rows that add up, every section, heatmap preview, and keyboard charts', async () => {
     await withWidth(async () => {
       await page(BenchEntry, '/benchmarks/bn_3c90/entries/be_f101');
       const links = qa<HTMLAnchorElement>('nav.jump a').map((a) => a.getAttribute('href')!);
-      expect(links).toHaveLength(7);
-      for (const id of links) expect(q(id)).not.toBeNull();
+      expect(links).toHaveLength(7); for (const id of links) expect(q(id)).not.toBeNull();
 
       const pts = qa('#score .r[data-axis] .c-pts').map((x) => Number(x.textContent!.replace('+', '')));
       const total = Number(q('#score .r.sum .c-pts').textContent);
-      expect(pts).toHaveLength(5);
+      expect([pts.length, q('#score .big')?.textContent]).toEqual([5, String(total)]);
       expect(pts.reduce((a, b) => a + b, 0)).toBeCloseTo(total, 6);
-      expect(q('#score .big')?.textContent).toBe(String(total));
 
-      const rows = qa('#robustness .heat tbody tr');
-      expect(rows).toHaveLength(12);
-      const means = rows.map((r) => Number(q('.mean', r).textContent!.replace('%', '')));
-      expect(means).toEqual([...means].sort((a, b) => a - b));
+      const rows = qa('#robustness .heat tbody tr'), means = rows.map((r) => Number(q('.mean', r).textContent!.replace('%', '')));
+      expect([rows.length, means]).toEqual([12, [...means].sort((a, b) => a - b)]);
 
       const lead = q('#robustness .lead').textContent!;
-      expect(lead).toMatch(/stronger a cell’s shade, the more it lost/);
-      expect(lead).not.toMatch(/darker|lighter/i);
+      expect([/stronger a cell’s shade, the more it lost/.test(lead), /darker|lighter/i.test(lead)]).toEqual([true, false]);
 
       const jump = q('#robustness .preview-jump');
       click(q<HTMLButtonElement>('#robustness button.cell[aria-label^="Distance, severity 3:"]'));
       expect(q('[role="status"]', jump)?.textContent).toMatch(/Preview: Distance · severity 3/);
 
-      const previewAnchor = q<HTMLDivElement>('#robustness .preview-anchor');
-      const scrollSpy = vi.fn();
+      const previewAnchor = q<HTMLDivElement>('#robustness .preview-anchor'), scrollSpy = vi.fn();
       previewAnchor.scrollIntoView = scrollSpy;
       clickBtn('View preview', jump);
-      expect(scrollSpy).toHaveBeenCalledWith({ block: 'start' });
-      expect(previewAnchor.contains(document.activeElement)).toBe(true);
+      expect(scrollSpy).toHaveBeenCalledWith({ block: 'start' }); expect(previewAnchor.contains(document.activeElement)).toBe(true);
 
       click(qa<HTMLButtonElement>('[role="radio"]', previewAnchor).find((r) => r.textContent?.trim() === '2')!);
       expect(q('[role="status"]', jump)?.textContent).toMatch(/Preview: Distance · severity 2/);
@@ -71,48 +64,38 @@ describe("an entry's page", () => {
       for (const s of speakChart('#self-labeling')) expect(s).toMatch(/^From [01]\.\d+ up: [\d,]+ labels?, \d+% right/);
       for (const s of speakChart('#calibration')) expect(s).toMatch(/\d/);
     });
+  });
 
-    await settle(24);
+  it('pages entry images and opens the large viewer', async () => {
+    await page(BenchEntry, '/benchmarks/bn_3c90/entries/be_f101');
+    await settle(16);
     const tiles = () => qa<HTMLButtonElement>('#images .tile:not(.sk)');
     expect(tiles()).toHaveLength(GALLERY_PAGE);
-    clickBtn(/^Show \d+ more/);
-    await settle(24);
-    expect(tiles()).toHaveLength(2 * GALLERY_PAGE);
-    click(tiles()[0]!);
-    await settle(24);
-    expect(q('.v-pos', dlg())?.textContent).toBe('1 of 360');
-    expect(qa('.v-list li', dlg()).length).toBeGreaterThan(0);
-    clickBtn(/^Next/, dlg());
-    await settle(24);
-    expect(q('.v-pos', dlg())?.textContent).toBe('2 of 360');
+    clickBtn(/^Show \d+ more/); await settle(16); expect(tiles()).toHaveLength(2 * GALLERY_PAGE);
+    click(tiles()[0]!); await settle(12);
+    expect([q('.v-pos', dlg())?.textContent, qa('.v-list li', dlg()).length > 0]).toEqual(['1 of 360', true]);
+    clickBtn(/^Next/, dlg()); await settle(12); expect(q('.v-pos', dlg())?.textContent).toBe('2 of 360');
   });
 
   it('shows unscored agent, scored agent (#739), running, and failed entry states', async () => {
     await page(BenchEntry, '/benchmarks/bn_3c90/entries/be_f104');
-    expect([Boolean(q('#score')), q('#calibration svg'), q('#robustness .heat')]).toEqual([true, null, null]);
-    expect(q('#calibration .n-why')?.textContent).toMatch(/did not report confidences/);
-    expect(q('#score .r[data-axis="accuracy"] .c-w').textContent!).toMatch(/^weight \d+%\d+% in the plan$/);
+    expect([Boolean(q('#score')), q('#calibration svg'), q('#robustness .heat'), /did not report confidences/.test(q('#calibration .n-why')?.textContent ?? ''), /^weight \d+%\d+% in the plan$/.test(q('#score .r[data-axis="accuracy"] .c-w').textContent!)]).toEqual([true, null, null, true, true]);
 
-    const realEntries = hub.api.benchEntries.bind(hub.api);
-    const realResult = hub.api.benchResult.bind(hub.api);
+    const realEntries = hub.api.benchEntries.bind(hub.api), realResult = hub.api.benchResult.bind(hub.api);
     const modelResult = await realResult('bn_3c90', 'be_f101');
     const scoredAxes = modelResult.entry.score!.axes.map((a) => (a.axis === 'robustness' ? { ...a, value: null } : a));
-    vi.spyOn(hub.api, 'benchEntries').mockImplementation(async (id, s) =>
-      (await realEntries(id, s)).map((e) => (e.id === 'be_f104' ? { ...e, scored: true, score: { ...e.score!, axes: scoredAxes } } : e)),
-    );
+    vi.spyOn(hub.api, 'benchEntries').mockImplementation(async (id, s) => (await realEntries(id, s)).map((e) => (e.id === 'be_f104' ? { ...e, scored: true, score: { ...e.score!, axes: scoredAxes } } : e)));
     vi.spyOn(hub.api, 'benchResult').mockImplementation(async (id, eid, s) => {
       const r = await realResult(id, eid, s);
       return eid !== 'be_f104' ? r : { ...r, entry: { ...r.entry, scored: true, score: { ...r.entry.score!, axes: scoredAxes } }, calibration: modelResult.calibration, self_labeling: modelResult.self_labeling };
     });
     await withWidth(async () => {
       await page(BenchEntry, '/benchmarks/bn_3c90/entries/be_f104');
-      expect(q('#score .r[data-axis="calibration"] .c-raw')?.textContent).toMatch(/^ECE /);
-      expect([Boolean(q('#calibration svg')), Boolean(q('#calibration .tone')?.textContent), Boolean(q('#self-labeling svg')), q('#self-labeling .one')]).toEqual([true, true, true, null]);
+      expect([/^ECE /.test(q('#score .r[data-axis="calibration"] .c-raw')?.textContent ?? ''), Boolean(q('#calibration svg')), Boolean(q('#calibration .tone')?.textContent), Boolean(q('#self-labeling svg')), q('#self-labeling .one')]).toEqual([true, true, true, true, null]);
     });
 
     await page(BenchEntry, '/benchmarks/bn_3c90/entries/be_f108');
-    expect(qa('.passes .pill.done').length).toBeGreaterThan(0);
-    expect([qa('.passes .pill.now').length, q('nav.jump')]).toEqual([1, null]);
+    expect([qa('.passes .pill.done').length > 0, qa('.passes .pill.now').length, q('nav.jump')]).toEqual([true, 1, null]);
     await page(BenchEntry, '/benchmarks/bn_3c90/entries/be_f107');
     expect(text()).toContain((await hub.api.benchEntry('bn_3c90', 'be_f107')).error!);
   });
@@ -132,169 +115,106 @@ describe('New loop', () => {
     const { onstarted } = await mountNewLoop(env, { teacher: 'm_fast_n' });
     expect(qd('.fc').getAttribute('data-forecast')).toBe('ok');
     const [ep, sz] = [qd<HTMLInputElement>('input[id$="-ep"]'), qd<HTMLInputElement>('input[id$="-sz"]')];
-    typeInput(ep, '0');
-    typeInput(sz, '650');
-    await send();
+    typeInput(ep, '0'); typeInput(sz, '650'); await send();
     expect([Boolean(fieldError(ep)), Boolean(fieldError(sz)), onstarted.mock.calls.length]).toEqual([true, true, 0]);
 
     const start = vi.spyOn(hub.api, 'startBenchLoop').mockRejectedValueOnce(new ApiError(400, 'invalid_config', 'imgsz must be at least 64 for training, got 32'));
-    typeInput(ep, '20');
-    typeInput(sz, '32');
-    await send();
-    expect(start).toHaveBeenCalledTimes(1);
-    expect(fieldError(sz)).toMatch(/imgsz must be at least 64/);
-    expect(q('dialog[open] .error-state')).toBeNull();
-    typeInput(sz, '640');
-    await send();
+    typeInput(ep, '20'); typeInput(sz, '32'); await send();
+    expect([start.mock.calls.length, /imgsz must be at least 64/.test(fieldError(sz) ?? ''), q('dialog[open] .error-state')]).toEqual([1, true, null]);
+    typeInput(sz, '640'); await send();
     expect(onstarted).toHaveBeenCalledWith(expect.objectContaining({ status: 'running', config: expect.objectContaining({ teacher: 'm_fast_n', student: expect.objectContaining({ epochs: 20 }) }) }));
   });
 
-  it('tracks architecture defaults across teacher switches and reopenings', async () => {
+  it('tracks architecture defaults across teacher switches', async () => {
     await mountNewLoop(env, { benchId: 'bn_5e12' });
-    const teacher = qd<HTMLSelectElement>('select[id$="-teacher"]');
-    const arch = () => qd<HTMLSelectElement>('select[id$="-arch"]').value;
-    pickOption(teacher, 'm_shapes_s');
-    await settle();
-    expect(arch()).toBe('folo-s');
-    pickOption(teacher, 'm_shapes_e5');
-    await settle();
-    expect(arch()).toBe('folo-n');
-    pickOption(qd<HTMLSelectElement>('select[id$="-arch"]'), 'folo-m');
-    await settle();
-    pickOption(teacher, 'm_shapes_s');
-    await settle();
-    expect(arch()).toBe('folo-m');
-
-    await page(BenchmarkPage, '/benchmarks/bn_3c90?tab=loops');
-    const openLoop = async () => (clickBtn('New loop'), await settle());
-    const closeLoop = async () => (clickBtn('Cancel', dlg()), await settle());
-    for (let k = 0; k < 2; k++) {
-      await openLoop();
-      expect([arch(), qd<HTMLInputElement>('input[id$="-sz"]').value, submitBtn().disabled], `opening ${k + 1}`).toEqual(['folo-n', '640', false]);
-      await closeLoop();
-    }
-    await openLoop();
-    pickOption(qd<HTMLSelectElement>('select[id$="-arch"]'), 'folo-m');
-    await settle();
-    expect(arch()).toBe('folo-m');
-    await closeLoop();
-    await openLoop();
-    expect(arch()).toBe('folo-n');
+    const teacher = qd<HTMLSelectElement>('select[id$="-teacher"]'), arch = () => qd<HTMLSelectElement>('select[id$="-arch"]').value;
+    pickOption(teacher, 'm_shapes_s'); await settle(); expect(arch()).toBe('folo-s');
+    pickOption(teacher, 'm_shapes_e5'); await settle(); expect(arch()).toBe('folo-n');
+    pickOption(qd<HTMLSelectElement>('select[id$="-arch"]'), 'folo-m'); await settle();
+    pickOption(teacher, 'm_shapes_s'); await settle(); expect(arch()).toBe('folo-m');
   });
 
-  it('preserves forecast on bench events and requires explicit confidence when threshold or best-F1 is absent', async () => {
-    await page(BenchEntry, '/benchmarks/bn_3c90/entries/be_f103');
-    await settle(24);
-    clickBtn(/^Test it: start a loop/);
-    await settle();
-    expect(qd('.fc').getAttribute('data-forecast')).toBe('ok');
-    const results = vi.spyOn(hub.api, 'benchResult');
-    let during: string | null | undefined;
-    const off = hub.api.benchEvents('bn_3c90', { bench: () => (flushSync(), (during = q('dialog[open] .fc')?.getAttribute('data-forecast'))) });
-    await hub.api.updateBench('bn_3c90', { name: 'Fasteners, renamed' });
-    off();
-    expect(during).toBe('ok');
-    await settle(24);
-    expect([results.mock.calls.length, qd('.fc').getAttribute('data-forecast')]).toEqual([0, 'ok']);
+  it('resets architecture defaults when reopened', async () => {
+    await page(BenchmarkPage, '/benchmarks/bn_3c90?tab=loops');
+    const arch = () => qd<HTMLSelectElement>('select[id$="-arch"]').value;
+    const openLoop = async () => (clickBtn('New loop'), await settle()), closeLoop = async () => (clickBtn('Cancel', dlg()), await settle());
+    for (let k = 0; k < 2; k++) { await openLoop(); expect([arch(), qd<HTMLInputElement>('input[id$="-sz"]').value, submitBtn().disabled], `opening ${k + 1}`).toEqual(['folo-n', '640', false]); await closeLoop(); }
+    await openLoop(); pickOption(qd<HTMLSelectElement>('select[id$="-arch"]'), 'folo-m'); await settle(); expect(arch()).toBe('folo-m');
+    await closeLoop(); await openLoop(); expect(arch()).toBe('folo-n');
+  });
 
-    env.resetSubcase();
+  it('preserves forecast on bench events', async () => {
+    await page(BenchEntry, '/benchmarks/bn_3c90/entries/be_f103'); await settle(24);
+    clickBtn(/^Test it: start a loop/); await settle(); expect(qd('.fc').getAttribute('data-forecast')).toBe('ok');
+    const results = vi.spyOn(hub.api, 'benchResult'); let during: string | null | undefined;
+    const off = hub.api.benchEvents('bn_3c90', { bench: () => (flushSync(), (during = q('dialog[open] .fc')?.getAttribute('data-forecast'))) });
+    await hub.api.updateBench('bn_3c90', { name: 'Fasteners, renamed' }); off(); expect(during).toBe('ok');
+    await settle(24); expect([results.mock.calls.length, qd('.fc').getAttribute('data-forecast')]).toEqual([0, 'ok']);
+  });
+
+  it('requires explicit confidence when threshold or best-F1 is absent', async () => {
     await mountNewLoop(env, { teacher: 'm_shapes_e5', benchId: 'bn_5e12' });
-    const fc = () => qd('.fc');
-    const confInput = qd<HTMLInputElement>('input[id$="-conf"]');
-    expect([fc().getAttribute('data-forecast'), fc().getAttribute('role'), qd<HTMLInputElement>('input[type=checkbox]').disabled, confInput.value, submitBtn().disabled]).toEqual([
-      'none', 'alert', true, '', true,
-    ]);
-    typeInput(confInput, '0.9');
-    await settle(24);
-    expect([fc().getAttribute('data-forecast'), submitBtn().disabled]).toEqual(['stops', false]);
+    const fc = () => qd('.fc'), confInput = qd<HTMLInputElement>('input[id$="-conf"]');
+    expect([fc().getAttribute('data-forecast'), fc().getAttribute('role'), qd<HTMLInputElement>('input[type=checkbox]').disabled, confInput.value, submitBtn().disabled]).toEqual(['none', 'alert', true, '', true]);
+    typeInput(confInput, '0.9'); await settle(24); expect([fc().getAttribute('data-forecast'), submitBtn().disabled]).toEqual(['stops', false]);
 
     const right = () => Number(/(\d+)% of its labels are right/.exec(fc().textContent!)![1]);
-    typeInput(confInput, '0.30');
-    await settle(24);
-    expect(fc().getAttribute('data-forecast')).toBe('ok');
-    const before = right();
-    typeInput(confInput, '0.05');
-    await settle(24);
-    expect(fc().textContent).toMatch(/From 0\.050, /);
-    expect(right()).toBeLessThan(before);
+    typeInput(confInput, '0.30'); await settle(24); expect(fc().getAttribute('data-forecast')).toBe('ok');
+    const before = right(); typeInput(confInput, '0.05'); await settle(24);
+    expect([/From 0\.050, /.test(fc().textContent ?? ''), right() < before]).toEqual([true, true]);
 
     const real = hub.api.benchResult.bind(hub.api);
     vi.spyOn(hub.api, 'benchResult').mockImplementation(async (id, entryId) => {
       const r = await real(id, entryId);
       return { ...r, accuracy: { ...r.accuracy, precision: 0, recall: 0, f1: 0, best_conf: 1 }, self_labeling: { ...r.self_labeling, readiness: 'not_ready' } };
     });
-    await mountNewLoop(env, { teacher: 'm_fast_n' });
-    clickBtn('Keep labels from a lower confidence', qd('.fc'));
-    await settle(24);
+    await mountNewLoop(env, { teacher: 'm_fast_n' }); clickBtn('Keep labels from a lower confidence', qd('.fc')); await settle(24);
     const field = qd<HTMLInputElement>('input[id$="-conf"]');
-    expect(field.value).toBe('');
-    expect(qd('.conf').textContent).toMatch(/This teacher has no measured best confidence: set one yourself\./);
-    typeInput(field, '0.4');
-    await settle(24);
-    expect(qd('.fc').textContent).toMatch(/From 0\.40, /);
+    expect([field.value, /This teacher has no measured best confidence: set one yourself\./.test(qd('.conf').textContent ?? '')]).toEqual(['', true]);
+    typeInput(field, '0.4'); await settle(24); expect(qd('.fc').textContent).toMatch(/From 0\.40, /);
   });
 });
 
 describe('loops page, loops tab, and failure gallery', () => {
-  it('renders improved, gen0, starved/failed, running, legacy redirect, and dataset refetch states', async () => {
+  it('renders improved, gen0, starved/failed, and legacy redirect loop states', async () => {
     await page(BenchLoop, '/benchmarks/bn_5e12/loops/bl_07d1');
     expect([q('.v-word')?.textContent, qa('table.gens tbody tr').length, qa('table.gens tbody .ln').length]).toEqual(['Improved', 4, 3]);
 
-    hub.api = new MockApi('bench-loop-gen0', 0);
-    await page(BenchLoop, '/benchmarks/bn_3c90/loops/bl_g0a1');
-    expect(qa('.steps li .s-state').map((x) => x.textContent)).toEqual(['now']);
-    expect(qa('table.gens tbody tr.future')).toHaveLength(2);
+    hub.api = new MockApi('bench-loop-gen0', 0); await page(BenchLoop, '/benchmarks/bn_3c90/loops/bl_g0a1');
+    expect([qa('.steps li .s-state').map((x) => x.textContent), qa('table.gens tbody tr.future').length]).toEqual([['now'], 2]);
 
-    hub.api = new MockApi('normal', 0);
-    await page(BenchLoop, '/benchmarks/bn_5e12/loops/bl_9e40');
-    expect(text()).toContain((await hub.api.benchLoop('bn_5e12', 'bl_9e40')).error!);
-    expect([Boolean(q('[role=alert]')), q('.steps')]).toEqual([true, null]);
-    expect(qa('table.gens tbody .no-value .sr-only').map((x) => x.textContent)).toEqual(['not benchmarked', 'not benchmarked', 'not run', 'not run']);
-
-    const datasets = vi.spyOn(hub.api, 'datasets');
-    await page(BenchLoop, '/benchmarks/bn_3c90/loops/bl_f3a0');
-    expect(qa('table.gens tbody .no-value .sr-only').map((x) => x.textContent)).toContain('not yet');
-    expect(qa('.steps li .s-state').map((x) => x.textContent)).toEqual(['done', 'now', 'next']);
-    expect(button(/^Stop loop/)).toBeTruthy();
-    expect(datasets.mock.calls.length).toBe(2);
-    await settle(24);
-    expect(datasets.mock.calls.length).toBe(2);
-    expect(text()).toMatch(/dataset deleted/);
-
-    env.resetSubcase();
-    const real = hub.api.datasets.bind(hub.api);
-    const made = (await hub.api.benchLoop('bn_3c90', 'bl_f3a0')).generations[1]!.labels!.dataset_id;
-    let calls = 0;
-    vi.spyOn(hub.api, 'datasets').mockImplementation(async (s) => {
-      const list = await real(s);
-      return ++calls === 1 ? list : [...list, { ...list[0]!, id: made, name: 'fasteners-n-best loop gen 1' }];
-    });
-    await page(BenchLoop, '/benchmarks/bn_3c90/loops/bl_f3a0');
-    expect(text()).not.toMatch(/dataset deleted/);
-    expect(q(`a[href$="/datasets/${made}"]`)).not.toBeNull();
+    hub.api = new MockApi('normal', 0); await page(BenchLoop, '/benchmarks/bn_5e12/loops/bl_9e40');
+    expect([text().includes((await hub.api.benchLoop('bn_5e12', 'bl_9e40')).error!), Boolean(q('[role=alert]')), q('.steps'), qa('table.gens tbody .no-value .sr-only').map((x) => x.textContent)]).toEqual([true, true, null, ['not benchmarked', 'not benchmarked', 'not run', 'not run']]);
 
     const go = vi.spyOn(router, 'go').mockImplementation(() => {});
     await page(BenchmarkPage, '/benchmarks/bn_5e12?tab=loops&loop=bl_07d1');
     expect(go).toHaveBeenCalledWith('/benchmarks/bn_5e12/loops/bl_07d1', { replace: true });
   });
 
-  it('handles gen0 chart hint and loops tab failure/missing labels', async () => {
-    for (const [end, status] of [['entry', 'failed'], ['loop', 'stopped']] as const) {
-      env.resetSubcase({ scenario: 'bench-loop-gen0' });
-      await page(BenchLoop, '/benchmarks/bn_3c90/loops/bl_g0a1');
-      expect(q('.hint')?.textContent).toMatch(/^No generation graded yet: the first point is the teacher’s/);
-      await failGen0Loop(end, status);
-      await settle(24);
-      expect(q('.hint')?.textContent).toBe('No generation was graded.');
-    }
+  it('handles running loop dataset refetch and live link discovery', async () => {
+    const datasets = vi.spyOn(hub.api, 'datasets');
+    await page(BenchLoop, '/benchmarks/bn_3c90/loops/bl_f3a0');
+    expect([qa('table.gens tbody .no-value .sr-only').map((x) => x.textContent).includes('not yet'), qa('.steps li .s-state').map((x) => x.textContent), Boolean(button(/^Stop loop/)), datasets.mock.calls.length]).toEqual([true, ['done', 'now', 'next'], true, 2]);
+    await settle(16); expect([datasets.mock.calls.length, /dataset deleted/.test(text())]).toEqual([2, true]);
 
     env.resetSubcase();
-    await page(BenchmarkPage, '/benchmarks/bn_5e12?tab=loops');
-    const loop = (await hub.api.benchLoops('bn_5e12')).find((l) => l.name === 'shapes-n-early loop')!;
-    expect(loop.generations.filter((g) => g.score !== null)).toHaveLength(1);
-    expect(qa('ul.rows li').find((r) => /shapes-n-early loop/.test(r.textContent ?? ''))!.querySelector('.m-meta')?.textContent).not.toMatch(/→/);
-    const failed = await hub.api.benchLoop('bn_5e12', 'bl_9e40');
-    expect(qa('table.loops tbody tr').find((r) => r.textContent?.includes(failed.name))!.querySelector('.cause')?.textContent).toContain(failed.error!.slice(0, 40));
+    const real = hub.api.datasets.bind(hub.api), made = (await hub.api.benchLoop('bn_3c90', 'bl_f3a0')).generations[1]!.labels!.dataset_id;
+    let calls = 0;
+    vi.spyOn(hub.api, 'datasets').mockImplementation(async (s) => { const list = await real(s); return ++calls === 1 ? list : [...list, { ...list[0]!, id: made, name: 'fasteners-n-best loop gen 1' }]; });
+    await page(BenchLoop, '/benchmarks/bn_3c90/loops/bl_f3a0');
+    expect([/dataset deleted/.test(text()), Boolean(q(`a[href$="/datasets/${made}"]`))]).toEqual([false, true]);
+  });
+
+  it('handles gen0 chart hint and loops tab failure/missing labels', async () => {
+    for (const [end, status] of [['entry', 'failed'], ['loop', 'stopped']] as const) {
+      env.resetSubcase({ scenario: 'bench-loop-gen0' }); await page(BenchLoop, '/benchmarks/bn_3c90/loops/bl_g0a1');
+      expect(q('.hint')?.textContent).toMatch(/^No generation graded yet: the first point is the teacher’s/);
+      await failGen0Loop(end, status); await settle(24); expect(q('.hint')?.textContent).toBe('No generation was graded.');
+    }
+
+    env.resetSubcase(); await page(BenchmarkPage, '/benchmarks/bn_5e12?tab=loops');
+    const loop = (await hub.api.benchLoops('bn_5e12')).find((l) => l.name === 'shapes-n-early loop')!, failed = await hub.api.benchLoop('bn_5e12', 'bl_9e40');
+    expect([loop.generations.filter((g) => g.score !== null).length, /→/.test(qa('ul.rows li').find((r) => /shapes-n-early loop/.test(r.textContent ?? ''))!.querySelector('.m-meta')?.textContent ?? ''), qa('table.loops tbody tr').find((r) => r.textContent?.includes(failed.name))!.querySelector('.cause')?.textContent?.includes(failed.error!.slice(0, 40))]).toEqual([1, false, true]);
 
     env.resetSubcase({ scenario: 'bench-loop-gen0' });
     const missing = async () => {
@@ -303,25 +223,17 @@ describe('loops page, loops tab, and failure gallery', () => {
       return qa('.no-value .sr-only', qa('table.loops tbody tr').find((r) => r.textContent?.includes(l.name))!).map((x) => x.textContent);
     };
     expect(await missing()).toEqual(['no score yet', 'no verdict yet']);
-    await failGen0Loop('entry', 'failed');
-    expect(await missing()).toEqual(['no score', 'no verdict']);
+    await failGen0Loop('entry', 'failed'); expect(await missing()).toEqual(['no score', 'no verdict']);
   });
 
   it('keeps failure gallery pages and open modal intact when bench events arrive', async () => {
-    await page(BenchEntry, '/benchmarks/bn_3c90/entries/be_f101');
-    await settle(40);
+    await page(BenchEntry, '/benchmarks/bn_3c90/entries/be_f101'); await settle(16);
     const tiles = () => qa<HTMLButtonElement>('#images .tile:not(.sk)');
-    clickBtn(/^Show 24 more/);
-    await settle(40);
-    expect(tiles()).toHaveLength(2 * GALLERY_PAGE);
-    click(tiles()[30]!);
-    await settle(24);
-    expect(q('.v-pos', dlg())?.textContent).toBe('31 of 360');
+    clickBtn(/^Show 24 more/); await settle(16); expect(tiles()).toHaveLength(2 * GALLERY_PAGE);
+    click(tiles()[30]!); await settle(12); expect(q('.v-pos', dlg())?.textContent).toBe('31 of 360');
     const pages = vi.spyOn(hub.api, 'benchEntryImages');
-    await hub.api.updateBench('bn_3c90', { name: 'Fasteners, renamed' });
-    await settle(40);
-    expect([pages.mock.calls.length, tiles().length, q('.v-pos', dlg())?.textContent]).toEqual([0, 2 * GALLERY_PAGE, '31 of 360']);
-    expect(qa('.v-list li', dlg()).length).toBeGreaterThan(0);
+    await hub.api.updateBench('bn_3c90', { name: 'Fasteners, renamed' }); await settle(16);
+    expect([pages.mock.calls.length, tiles().length, q('.v-pos', dlg())?.textContent, qa('.v-list li', dlg()).length > 0]).toEqual([0, 2 * GALLERY_PAGE, '31 of 360', true]);
   });
 });
 
@@ -333,13 +245,9 @@ describe('entry section panels, zero-F1 gallery captions, and leaderboard rankin
 
   async function loadZeroF1(accuracy: Partial<BenchResultT['accuracy']>, gallery: (real: Page) => Page) {
     const [result, images] = [hub.api.benchResult.bind(hub.api), hub.api.benchEntryImages.bind(hub.api)];
-    vi.spyOn(hub.api, 'benchResult').mockImplementation(async (id, eid) => {
-      const r = await result(id, eid);
-      return { ...r, accuracy: { ...r.accuracy, precision: 0, recall: 0, f1: 0, best_conf: 1, ...accuracy } };
-    });
+    vi.spyOn(hub.api, 'benchResult').mockImplementation(async (id, eid) => { const r = await result(id, eid); return { ...r, accuracy: { ...r.accuracy, precision: 0, recall: 0, f1: 0, best_conf: 1, ...accuracy } }; });
     vi.spyOn(hub.api, 'benchEntryImages').mockImplementation(async (id, eid, query) => gallery(await images(id, eid, query)));
-    await page(BenchEntry, '/benchmarks/bn_3c90/entries/be_f101');
-    await settle(40);
+    await page(BenchEntry, '/benchmarks/bn_3c90/entries/be_f101'); await settle(40);
     return { accuracy: q('#accuracy p.cap').textContent ?? '', images: q('#images .what').textContent ?? '', tiles: qa('#images .tile:not(.sk)').map((t) => q('.image-description', t).textContent) };
   }
 
@@ -347,113 +255,63 @@ describe('entry section panels, zero-F1 gallery captions, and leaderboard rankin
     const bin = (lo: number, count: number, gap = 0) => ({ lo, hi: lo + 0.1, count, confidence: lo + 0.05, precision: lo + 0.05 - gap });
     const bins = [{ lo: 0, hi: 0.1, count: 0, confidence: null, precision: null }, bin(0.1, 0), bin(0.2, 15), bin(0.3, 15), bin(0.4, 15), bin(0.5, 22, 0.11), bin(0.6, 15), bin(0.7, 18), bin(0.8, 0), bin(0.9, 0)];
     env.open(CalibrationSection, { result: { calibration: { ece: 0.0242, detections: 100, bins } } as unknown as BenchResultT, entry: {} as BenchEntryT, bench: {} as Bench });
-    expect(q('#calibration .tone')?.textContent).toBe('Well calibrated');
-    expect(q('#calibration .sentence')?.textContent).toBe('Close to the diagonal on average (ECE 0.02). Some of its scores are off by more: read the bins.');
+    expect([q('#calibration .tone')?.textContent, q('#calibration .sentence')?.textContent]).toEqual(['Well calibrated', 'Close to the diagonal on average (ECE 0.02). Some of its scores are off by more: read the bins.']);
 
     const accuracy = { map50_95: 0.4, ci95: [0.35, 0.45], map50: 0.6, map75: 0.4, precision: 0.8, recall: 0.5, f1: 0.6, best_conf: 1, map_small: null, map_medium: 0.4, map_large: 0.45, per_class: [] };
     env.open(AccuracySection, { result: { accuracy } as unknown as BenchResultT, entry: { images: 48, scored: false, missing_classes: [] } as unknown as BenchEntryT, bench: { classes: [], images: 360 } as unknown as Bench });
-    const small = qa('#accuracy .sizes li').find((li) => /Small/.test(li.textContent ?? ''))!;
-    expect(small.textContent).not.toMatch(/in this benchmark/);
-    expect(small.textContent).toMatch(/None in the 48 images it ran/);
+    const small = qa('#accuracy .sizes li').find((li) => /Small/.test(li.textContent ?? ''))!.textContent!;
+    expect([/in this benchmark/.test(small), /None in the 48 images it ran/.test(small)]).toEqual([false, true]);
 
     const self_labeling = { target_precision: 0.9, threshold: null, precision: 0.95, recall: 0.62, mean_iou: 0.8, labels_per_image: 0.83, labels: 40, readiness: 'ready', curve: [{ confidence: 0, precision: 0.95, recall: 0.62, labels: 40 }] };
-    env.open(SelfLabelSection, { result: { self_labeling } as unknown as BenchResultT, entry: { scored: false, images: 48 } as BenchEntryT, loop: null });
+    env.open(SelfLabelSection, { result: { self_labeling } as unknown as BenchResultT, entry: { scored: false, images: 48 } as unknown as BenchEntryT, loop: null });
     const kv = Object.fromEntries(qa('#self-labeling .kv > div').map((d) => [q('dt', d).textContent, q('dd', d).textContent]));
-    expect(kv['Axis (objects at 90%)']).toBe('62%');
-    expect(Object.keys(kv).some((k) => /none kept/.test(k))).toBe(false);
+    expect([kv['Axis (objects at 90%)'], Object.keys(kv).some((k) => /none kept/.test(k))]).toEqual(['62%', false]);
   });
 
   it.each<[string, Partial<BenchResultT['accuracy']>, (real: Page) => Page, (said: Awaited<ReturnType<typeof loadZeroF1>>) => void]>([
-    [
-      '100 wrong above 1 right shows every detection without claiming none is right',
-      {},
-      (real) => {
-        const im = real.images.find((x) => x.image.boxes.length)!;
-        const truth = im.image.boxes[0]!;
-        const wrong = Array.from({ length: 100 }, () => ({ class: truth.class, score: 0.9, x1: 0, y1: 0, x2: 1, y2: 1 }));
-        return { total: 1, conf: 0, images: [{ image: { ...im.image, boxes: [truth] }, detections: [...wrong, { ...truth, score: 0.3 }], missed: 0, wrong: 100 }] };
-      },
-      (s) => {
-        expect([s.accuracy, s.tiles]).toEqual([NO_F1, [expect.stringMatching(/: 1 of 1 found, 0 missed, 100 wrong\. Open$/)]]);
-        expect(s.images).toMatch(EVERY);
-        expect(s.accuracy + s.images).not.toMatch(/none is right|no detection is right|right detection/i);
-      },
-    ],
-    [
-      'older FOLO entry shows detections from 1.00 up',
-      {},
-      (real) => ({ total: real.total, images: noDets(real.images) }),
-      (s) => {
-        expect(s.images).toMatch(/^Its detections from confidence 1\.00 up, on the unchanged images: an older FOLO graded it, and running the benchmark again shows every detection\./);
-        expect(s.images).not.toMatch(/every confidence|best F1/);
-      },
-    ],
+    ['100 wrong above 1 right shows every detection without claiming none is right', {}, (real) => {
+      const im = real.images.find((x) => x.image.boxes.length)!, truth = im.image.boxes[0]!;
+      return { total: 1, conf: 0, images: [{ image: { ...im.image, boxes: [truth] }, detections: [...Array.from({ length: 100 }, () => ({ class: truth.class, score: 0.9, x1: 0, y1: 0, x2: 1, y2: 1 })), { ...truth, score: 0.3 }], missed: 0, wrong: 100 }] };
+    }, (s) => expect([s.accuracy, s.tiles, EVERY.test(s.images), /none is right|no detection is right|right detection/i.test(s.accuracy + s.images)]).toEqual([NO_F1, [expect.stringMatching(/: 1 of 1 found, 0 missed, 100 wrong\. Open$/)], true, false])],
+    ['older FOLO entry shows detections from 1.00 up', {}, (real) => ({ total: real.total, images: noDets(real.images) }),
+      (s) => expect([/^Its detections from confidence 1\.00 up, on the unchanged images: an older FOLO graded it, and running the benchmark again shows every detection\./.test(s.images), /every confidence|best F1/.test(s.images)]).toEqual([true, false])],
     ['no detections made across whole gallery', {}, (real) => ({ total: 2, conf: 0, images: noDets(real.images.slice(0, 2)) }), (s) => expect(s.images).toMatch(/^It made no detections on the unchanged images\./)],
-    [
-      'cutoff caption while first page has none and more pages remain',
-      {},
-      (real) => {
-        const none = noDets([real.images[0]!])[0]!;
-        return { total: 27, conf: 0, images: Array.from({ length: 24 }, (_, i) => ({ ...none, image: { ...none.image, id: `i${i}`, file: `${i}.jpg` } })) };
-      },
-      (s) => {
-        expect(s.tiles).toHaveLength(24);
-        expect(s.images).toMatch(EVERY);
-        expect(s.images).not.toMatch(/no detections|every detection it made/i);
-      },
-    ],
-    [
-      'no class evaluated reports no best-F1 and never 0.00',
-      { best_conf: 0, map_small: null, per_class: [] },
+    ['cutoff caption while first page has none and more pages remain', {}, (real) => {
+      const none = noDets([real.images[0]!])[0]!;
+      return { total: 27, conf: 0, images: Array.from({ length: 24 }, (_, i) => ({ ...none, image: { ...none.image, id: `i${i}`, file: `${i}.jpg` } })) };
+    }, (s) => expect([s.tiles.length, EVERY.test(s.images), /no detections|every detection it made/i.test(s.images)]).toEqual([24, true, false])],
+    ['no class evaluated reports no best-F1 and never 0.00', { best_conf: 0, map_small: null, per_class: [] },
       (real) => ({ total: 1, conf: 0, images: [{ image: { ...real.images[0]!.image, boxes: [] }, detections: [{ class: 0, score: 0.3, x1: 0, y1: 0, x2: 5, y2: 5 }], missed: 0, wrong: 1 }] }),
-      (s) => {
-        expect(s.accuracy).toBe(NO_F1);
-        expect(s.images).toMatch(EVERY);
-        expect(s.accuracy + s.images).not.toMatch(/0\.00/);
-      },
-    ],
+      (s) => expect([s.accuracy, EVERY.test(s.images), /0\.00/.test(s.accuracy + s.images)]).toEqual([NO_F1, true, false])],
   ])('zero-F1: %s', async (_name, acc, gallery, check) => check(await loadZeroF1(acc, gallery)));
 
   it('keeps normal entry images at best F1, shows open external records, unfreezes stopped plan, and ranks leaderboard', async () => {
-    await page(BenchEntry, '/benchmarks/bn_3c90/entries/be_f101');
-    await settle(40);
+    await page(BenchEntry, '/benchmarks/bn_3c90/entries/be_f101'); await settle(40);
     const r = await hub.api.benchResult('bn_3c90', 'be_f101');
     expect(q('#images .what').textContent!.startsWith(`Its detections from confidence ${conf(r.accuracy.best_conf)} up (its best F1), on the unchanged images.`)).toBe(true);
 
     const images = (await hub.api.benchImages('bn_3c90', { limit: 1000 })).images;
     const openExt = await hub.api.startBenchEntry('bn_3c90', { name: 'yolo-big', contestant: { kind: 'external', open: true, predictions: images.slice(0, 120).map((i) => ({ image: i.id, boxes: [] })) } });
     await page(BenchEntry, `/benchmarks/bn_3c90/entries/${openExt.id}`);
-    expect(text()).toMatch(/120 of 13,320 records/);
-    expect(q('.passes')).toBeNull();
+    expect([/120 of 13,320 records/.test(text()), q('.passes')]).toEqual([true, null]);
 
     const stoppedExt = await hub.api.startBenchEntry('bn_9f03', { name: 'gone', contestant: { kind: 'external', open: true } });
-    await page(BenchmarkPage, '/benchmarks/bn_9f03?tab=conditions');
-    expect(text()).toContain(FROZEN);
+    await page(BenchmarkPage, '/benchmarks/bn_9f03?tab=conditions'); expect(text()).toContain(FROZEN);
     await hub.api.stopBenchEntry('bn_9f03', stoppedExt.id);
     await page(BenchmarkPage, '/benchmarks/bn_9f03?tab=conditions');
-    expect(text()).not.toContain(FROZEN);
-    expect(button(/^Design with an agent/)?.disabled).toBe(false);
+    expect([text().includes(FROZEN), button(/^Design with an agent/)?.disabled]).toEqual([false, false]);
 
     await page(BenchmarkPage, '/benchmarks/bn_3c90');
-    const rows = qa('table.board tbody tr[data-id]');
-    const ids = rows.map((row) => row.dataset.id);
-    const rank = (row: HTMLElement) => q('td.rank', row)?.textContent?.trim() ?? '';
+    const rows = qa('table.board tbody tr[data-id]'), ids = rows.map((row) => row.dataset.id), rank = (row: HTMLElement) => q('td.rank', row)?.textContent?.trim() ?? '';
     expect(rank(rows.find((row) => row.dataset.id === 'be_f100')!)).not.toMatch(/^\d+$/);
     const finishedCurrent = rows.filter((row) => /^\d+$/.test(rank(row)));
     expect(finishedCurrent.length).toBeGreaterThan(1);
     for (const row of finishedCurrent) expect(ids.indexOf(row.dataset.id)).toBeLessThan(ids.indexOf('be_f100'));
-    expect(rows[0]!.dataset.id).toBe('be_f101');
-
     const mini = rows.find((row) => /fasteners-mini-n/.test(row.textContent ?? ''))!;
-    expect([Boolean(q('path.off', mini)), q('line.whisker', mini), Boolean(q('line.whisker', rows[0]!))]).toEqual([true, null, true]);
-    expect([q('table.board tbody tr[data-id="be_f107"] td.cost .no-value .sr-only')?.textContent, q('table.board tbody tr[data-id="be_f108"] td.cost .no-value .sr-only')?.textContent]).toEqual([
-      'unavailable', 'not yet',
-    ]);
+    expect([rows[0]!.dataset.id, Boolean(q('path.off', mini)), q('line.whisker', mini), Boolean(q('line.whisker', rows[0]!)), q('table.board tbody tr[data-id="be_f107"] td.cost .no-value .sr-only')?.textContent, q('table.board tbody tr[data-id="be_f108"] td.cost .no-value .sr-only')?.textContent]).toEqual(['be_f101', true, null, true, 'unavailable', 'not yet']);
 
     await page(BenchCompare, '/benchmarks/bn_3c90/compare?entries=be_f101,be_f100');
     const chips = qa('.chips .chip');
-    expect(chips.map((x) => q('.st', x)?.textContent ?? '')).toEqual(['', 'Earlier version']);
-    expect(chips.map((x) => q('.nm', x)?.textContent)).toEqual(['fasteners-s-v1', 'fasteners-s-v1']);
-    expect(qa('.cmp tbody .dd').map((x) => x.textContent)).not.toContain('±0');
+    expect([chips.map((x) => q('.st', x)?.textContent ?? ''), chips.map((x) => q('.nm', x)?.textContent), qa('.cmp tbody .dd').map((x) => x.textContent).includes('±0')]).toEqual([['', 'Earlier version'], ['fasteners-s-v1', 'fasteners-s-v1'], false]);
   });
 });

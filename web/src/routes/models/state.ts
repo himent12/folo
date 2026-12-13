@@ -2,6 +2,7 @@
 import type { Model } from '$lib/api/types';
 import type { ScoreContext } from '$lib/scoreSummary';
 import type { CsvCell } from '$lib/tableExport';
+import { createReturnMemory } from '../routeUi';
 
 export type ModelSortKey = 'name' | 'arch' | 'classes' | 'bytes' | 'map50_95' | 'map50' | 'source' | 'created';
 export type Dir = 'asc' | 'desc';
@@ -43,19 +44,9 @@ export function emptyFilterSummary(s: Pick<ModelListState, 'group' | 'q'>, group
   return term ? `No models match "${term}".` : 'Try another dataset or search term.';
 }
 
-let leftFor: { entry: number; query: string } | null = null;
-
-/** Remembers the list's query when navigating into a model page so Escape restores it. */
-export function leftForModel(entry: number, query: string): void {
-  leftFor = query ? { entry, query } : null;
-}
-
-/** Restores the remembered query once when returning to bare `/models` immediately after that model page. */
-export function returnQuery(entry: number, query: URLSearchParams): string | null {
-  const l = leftFor;
-  leftFor = null;
-  return l && l.query && !query.toString() && entry === l.entry + 1 ? l.query : null;
-}
+const mem = createReturnMemory();
+export const leftForModel = mem.leave;
+export const returnQuery = mem.restore;
 
 /** Builds CSV/JSON export payloads for the grouped Models list, preserving active group filter and sort order. */
 export function modelsExport(groups: readonly ExportModelGroup[], bestMarks: ReadonlyMap<string, string>, sourceName: (m: Model) => string): ModelsExportPayload {

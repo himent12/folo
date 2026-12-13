@@ -6,65 +6,44 @@ import { hub } from '$lib/api/index';
 import { MockApi, type Scenario } from '$lib/api/mock';
 import type { Bench, BenchAccuracy, BenchEntry, BenchEntryImage, BenchImagePage, BenchResult, Model } from '$lib/api/types';
 import { parse, router } from '$lib/router';
-import { revokePendingBlobUrls } from '$lib/tableExport';
 import { keyPrefs } from '$lib/ui/keyPrefs';
 import { AgentChoice } from '../label/agentChoice';
 import {
-  chooseOpt, click, deferred, mountView, onTeardown, pressKey, qa, resetSubcase,
-  settle as settleRounds, setupHub, stubClipboard as stubClip, stubDialogEnv, teardownRoute, typeIn, unmountViews, until,
+  captureDownloads as baseCaptureDownloads, chooseOpt, click, deferred, findByText, hostEl, mountView, onTeardown, pressKey, qa, resetSubcase,
+  settle as settleRounds, setupHub, stubClientSize, stubClipboard as stubClip, stubDialogEnv, teardownRoute, typeIn, unmountViews, until, withClientWidth,
 } from '../routeTestHarness.testing';
 import AddEntryDialog from './AddEntryDialog';
 import NewLoopDialog from './NewLoopDialog';
 
-export { chooseOpt as pickOption, click, deferred, pressKey, qa, until, until as waitUntil };
+export { chooseOpt as pickOption, click, deferred, pressKey, qa, stubClientSize, until, until as waitUntil };
 
 export interface BenchDomEnv {
-  readonly target: HTMLElement;
-  onCleanup(fn: () => void): void;
-  mount(view: () => JSX.Element): void;
-  open<P extends object>(comp: Component<P>, props?: P): void;
-  route<P extends object>(comp: Component<P>, path: string, props?: P): void;
-  page<P extends object>(comp: Component<P>, path: string, rounds?: number): Promise<void>;
-  unmount(): void;
+  readonly target: HTMLElement; onCleanup(fn: () => void): void; mount(view: () => JSX.Element): void;
+  open<P extends object>(comp: Component<P>, props?: P): void; route<P extends object>(comp: Component<P>, path: string, props?: P): void;
+  page<P extends object>(comp: Component<P>, path: string, rounds?: number): Promise<void>; unmount(): void;
   resetSubcase(opts?: { scenario?: Scenario; latency?: number }): void;
 }
 
-/** Installs per-test MockApi, dialog shims, and throw-safe LIFO teardown via `routeTestHarness`. */
 export function useBenchDom(opts: { scenario?: Scenario; latency?: number } = {}): BenchDomEnv {
   let target!: HTMLElement;
   const init = (o?: { scenario?: Scenario; latency?: number }) => {
     stubDialogEnv();
     setupHub(new MockApi(o?.scenario ?? opts.scenario ?? 'normal', o?.latency ?? opts.latency ?? 0), { features: null });
-    keyPrefs.singleKeys = true;
-    onTeardown(() => { keyPrefs.singleKeys = true; });
-    target = document.createElement('div');
-    document.body.appendChild(target);
-    onTeardown(() => target.remove());
+    keyPrefs.singleKeys = true; onTeardown(() => { keyPrefs.singleKeys = true; });
+    target = hostEl('div');
   };
-
   beforeEach(() => init());
-  afterEach(() => teardownRoute());
-
+  afterEach(teardownRoute);
   const env: BenchDomEnv = {
-    get target() { return target; },
-    onCleanup: onTeardown,
+    get target() { return target; }, onCleanup: onTeardown,
     mount(fn) { unmountViews(); mountView(fn, { target }); },
     open: <P extends object>(comp: Component<P>, props = {} as P) => env.mount(() => createComponent(comp, props)),
     route<P extends object>(comp: Component<P>, path: string, props = {} as P) {
       const hash = path.startsWith('#') ? path : `#${path}`;
-      history.replaceState(history.state, '', hash);
-      router.route = parse(hash);
-      env.open(comp, props);
+      history.replaceState(history.state, '', hash); router.route = parse(hash); env.open(comp, props);
     },
-    async page<P extends object>(comp: Component<P>, path: string, rounds = 20) {
-      env.route(comp, path);
-      await settle(rounds);
-    },
-    unmount: unmountViews,
-    resetSubcase(nextOpts) {
-      resetSubcase();
-      init(nextOpts);
-    },
+    async page<P extends object>(comp: Component<P>, path: string, rounds = 20) { env.route(comp, path); await settle(rounds); },
+    unmount: unmountViews, resetSubcase(nextOpts) { resetSubcase(); init(nextOpts); },
   };
   return env;
 }
@@ -76,63 +55,33 @@ export const why = (el: HTMLElement) => document.getElementById(el.getAttribute(
 export const submitBtn = (root: ParentNode = document) => root.querySelector<HTMLButtonElement>('dialog[open] button[type="submit"]')!;
 export const settle = (rounds = 12) => settleRounds(rounds);
 export const typeInput = (el: HTMLInputElement | HTMLTextAreaElement, value: string) => void typeIn(el, value);
-
-export function submitForm(root: ParentNode = dlg() ?? document) {
-  q<HTMLFormElement>('form', root).dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
-  flushSync();
-}
-export const button = (match: string | RegExp, root: ParentNode = document) =>
-  qa<HTMLButtonElement>('button', root).find((b) => { const t = b.textContent?.replace(/\s+/g, ' ').trim() ?? ''; return typeof match === 'string' ? t === match : match.test(t); });
+export const submitForm = (root: ParentNode = dlg() ?? document) => { q<HTMLFormElement>('form', root).dispatchEvent(new Event('submit', { cancelable: true, bubbles: true })); flushSync(); };
+export const button = (match: string | RegExp, root: ParentNode = document) => findByText(root, match, 'button');
 export const radio = (match: string | RegExp, root: ParentNode = document) =>
   qa<HTMLButtonElement>('[role="radio"]', root).find((r) => { const t = r.textContent?.trim() ?? ''; return typeof match === 'string' ? t.includes(match) : match.test(t); });
 export const clickBtn = (match: string | RegExp, root: ParentNode = document) => click(button(match, root)!);
 export const clickRadio = (match: string | RegExp, root: ParentNode = document) => click(radio(match, root)!);
 export const goRoute = (path: string) => { router.route = parse(path.startsWith('#') ? path : `#${path}`); flushSync(); };
 export const stubRouterGo = () => vi.spyOn(router, 'go').mockImplementation((path) => void (router.route = parse(`#${path}`)));
-
 export function selectFile(file: File, root: ParentNode = document) {
   const input = q<HTMLInputElement>('input[type="file"]', root);
   Object.defineProperty(input, 'files', { configurable: true, value: [file] });
-  input.dispatchEvent(new Event('change', { bubbles: true }));
-  flushSync();
+  input.dispatchEvent(new Event('change', { bubbles: true })); flushSync();
 }
-export async function withWidth(fn: () => Promise<void>, width = 600) {
-  const spy = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(width);
-  try { await fn(); } finally { spy.mockRestore(); }
+export const withWidth = (fn: () => Promise<void>, width = 600) => withClientWidth(width, fn);
+export function captureDownloads(_env?: BenchDomEnv) {
+  const dl = baseCaptureDownloads('blob:test/');
+  dl.clickSpy.mockClear();
+  return { raw: dl.raw, click: dl.clickSpy, read: dl.read, cleanup: dl.cleanup };
 }
-export function stubClientSize(w: number, h: number) {
-  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(w);
-  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(h);
-}
-
-export function captureDownloads(env?: BenchDomEnv) {
-  const blobs = new Map<string, Blob>(), raw: Array<{ filename: string; type: string; blob: Blob }> = [];
-  const createSpy = vi.spyOn(URL, 'createObjectURL').mockImplementation((b) => { const url = `blob:test/${blobs.size}`; blobs.set(url, b as Blob); return url; });
-  const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
-  const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
-    const blob = blobs.get(this.getAttribute('href') ?? '');
-    if (blob) raw.push({ filename: this.download, type: blob.type, blob });
-  });
-  clickSpy.mockClear();
-  const cleanup = () => { try { revokePendingBlobUrls(); } finally { createSpy.mockRestore(); revokeSpy.mockRestore(); clickSpy.mockRestore(); } };
-  env?.onCleanup(cleanup);
-  return { raw, click: clickSpy, read: () => Promise.all(raw.map(async (r) => ({ filename: r.filename, type: r.type, text: await r.blob.text() }))), cleanup };
-}
-
-export function stubClipboard(_env?: BenchDomEnv) {
-  const written: string[] = [];
-  return { written, writeText: stubClip(async (s) => void written.push(s)) };
-}
+export function stubClipboard(_env?: BenchDomEnv) { const written: string[] = []; return { written, writeText: stubClip(async (s) => void written.push(s)) }; }
 
 export async function clickMenuItem(root: ParentNode, triggerLabel: string, itemLabel: string) {
   const trigger = q<HTMLButtonElement>(`button[aria-haspopup="menu"][aria-label="${triggerLabel}"]`, root);
-  expect(trigger).not.toBeNull();
-  click(trigger); await tick();
+  expect(trigger).not.toBeNull(); click(trigger); await tick();
   const item = qa<HTMLElement>('[role="menuitem"]', root).find((el) => el.textContent?.trim() === itemLabel);
-  expect(item).not.toBeUndefined();
-  click(item!); await settle(4);
+  expect(item).not.toBeUndefined(); click(item!); await settle(4);
 }
-
 export function speakChart(root: string) {
   const svg = q<SVGElement>(`${root} svg[aria-roledescription=chart]`);
   expect(svg, root).not.toBeNull();
@@ -163,13 +112,12 @@ export async function mountAddEntry(env: BenchDomEnv, opts: { kind?: 'model' | '
   const [bench, allModels, agents, entries, catalog, imagesPage] = await Promise.all([
     hub.api.bench(benchId), hub.api.models(), hub.api.labelAgents(), hub.api.benchEntries(benchId), hub.api.benchCatalog(), hub.api.benchImages(benchId, { limit: 1000 }),
   ]);
-  const models = opts.onlyModels ? allModels.filter(opts.onlyModels) : allModels;
   const validJson = JSON.stringify(imagesPage.images.map((i) => ({ image: i.id, boxes: i.boxes.map((b) => ({ ...b, score: 0.8 })) })));
   if (opts.interceptBenchImages) vi.spyOn(hub.api, 'benchImages').mockImplementation((id) => opts.interceptBenchImages!(id));
   let choice!: AgentChoice;
   env.onCleanup(createRoot((dispose) => ((choice = new AgentChoice(() => agents)), dispose)));
   const isOpen = signal(true), kind = signal<'model' | 'agent' | 'external'>(opts.kind ?? 'model'), onstarted = vi.fn();
-  env.open(AddEntryDialog, bindSignals({ bench, catalog, entries, models, modelsError: undefined, agents, agentsError: undefined, retryAgents: () => {}, choice, onstarted }, { open: isOpen as Signal<unknown>, kind: kind as Signal<unknown> }));
+  env.open(AddEntryDialog, bindSignals({ bench, catalog, entries, models: opts.onlyModels ? allModels.filter(opts.onlyModels) : allModels, modelsError: undefined, agents, agentsError: undefined, retryAgents: () => {}, choice, onstarted }, { open: isOpen as Signal<unknown>, kind: kind as Signal<unknown> }));
   if (opts.settleAfter ?? true) await settle();
   return { isOpen, kind, onstarted, bench, imagesPage, validJson };
 }
@@ -187,14 +135,11 @@ export async function remoteUpdateWeight(benchId: string, match: (condition: str
   const b = await hub.api.bench(benchId);
   await updateFn(benchId, { plan: { ...b.plan, conditions: b.plan.conditions.map((c) => (match(c.condition) ? { ...c, weight } : c)) } });
 }
-
 export function holdNextUpdateBench(afterWrite = false) {
   const real = hub.api.updateBench.bind(hub.api), gate = deferred();
   vi.spyOn(hub.api, 'updateBench').mockImplementationOnce(async (id, req) => {
     if (!afterWrite) return (await gate.promise, real(id, req));
-    const out = await real(id, req);
-    await gate.promise;
-    return out;
+    const out = await real(id, req); await gate.promise; return out;
   });
   return { release: gate.resolve, real };
 }

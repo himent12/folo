@@ -72,7 +72,7 @@ describe('Logs', () => {
     expect(tDone.querySelector('[role="log"]')?.getAttribute('aria-live')).toBe('off');
   });
 
-  it('preserves row nodes across streaming trims, matches full level scan across fuzz rounds, and handles truncation notices', () => {
+  it('preserves row nodes across streaming trims and handles truncation notices', () => {
     const initial = Array.from({ length: 600 }, (_, i) => makeLog(`line ${i}`, 'info', `t${i}`));
     const { log, version, target } = mountLogs(initial, { live: true });
     const rows = () => qa<HTMLElement>('.line', target);
@@ -87,6 +87,25 @@ describe('Logs', () => {
     expect(now.at(-1)?.querySelector('.m')?.textContent).toBe('line 600');
 
     resetSubcase();
+    const open = (cnt: number, earlier = 0) => mountLogs(Array.from({ length: cnt }, (_, i) => makeLog(`epoch ${i + 1}`)), { earlier }).target;
+    const head = (t: ParentNode) => (t.querySelector('.earlier') ? textOf(t.querySelector('.earlier')) : undefined);
+    let t = open(704);
+    expect([t.textContent?.includes('704'), t.querySelectorAll('.line').length, head(t)]).toEqual([true, 500, '204 lines earlier Show them']);
+    t.querySelector<HTMLButtonElement>('.earlier button')!.click(); flushSync();
+    expect([t.querySelectorAll('.line').length, t.querySelector('.line')?.textContent?.includes('epoch 1'), head(t)]).toEqual([704, true, undefined]);
+
+    t = open(2000, 704);
+    expect([(t.querySelector('header, .head')?.textContent ?? t.textContent)?.includes('2704'), head(t)]).toEqual([true, '2,204 lines earlier Show 1,500 lines']);
+    t.querySelector<HTMLButtonElement>('.earlier button')!.click(); flushSync();
+    expect(head(t)).toBe("704 lines earlier are in the run folder's log.jsonl.");
+    expect(head(open(30))).toBeUndefined();
+
+    const tWarn = mountLogs(Array.from({ length: 550 }, (_, i) => makeLog(`w ${i}`, i % 5 === 0 ? 'error' : 'warn'))).target;
+    findControl(tWarn, /^Warn/).click(); flushSync();
+    expect([tWarn.querySelectorAll('.line').length, head(tWarn)]).toEqual([500, '50 lines earlier Show them']);
+  });
+
+  it('matches full level scan across streaming fuzz rounds', () => {
     let seed = 3, n = 0;
     const rnd = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
     const LEVELS: LogLine['level'][] = ['debug', 'info', 'info', 'info', 'warn', 'error'];
@@ -111,24 +130,6 @@ describe('Logs', () => {
       expect(option('Warn').textContent?.replace('Warn', '').trim()).toBe(warns ? String(warns) : '');
       expect(option('Error').textContent?.replace('Error', '').trim()).toBe(errors ? String(errors) : '');
     }
-
-    resetSubcase();
-    const open = (cnt: number, earlier = 0) => mountLogs(Array.from({ length: cnt }, (_, i) => makeLog(`epoch ${i + 1}`)), { earlier }).target;
-    const head = (t: ParentNode) => (t.querySelector('.earlier') ? textOf(t.querySelector('.earlier')) : undefined);
-    let t = open(704);
-    expect([t.textContent?.includes('704'), t.querySelectorAll('.line').length, head(t)]).toEqual([true, 500, '204 lines earlier Show them']);
-    t.querySelector<HTMLButtonElement>('.earlier button')!.click(); flushSync();
-    expect([t.querySelectorAll('.line').length, t.querySelector('.line')?.textContent?.includes('epoch 1'), head(t)]).toEqual([704, true, undefined]);
-
-    t = open(2000, 704);
-    expect([(t.querySelector('header, .head')?.textContent ?? t.textContent)?.includes('2704'), head(t)]).toEqual([true, '2,204 lines earlier Show 1,500 lines']);
-    t.querySelector<HTMLButtonElement>('.earlier button')!.click(); flushSync();
-    expect(head(t)).toBe("704 lines earlier are in the run folder's log.jsonl.");
-    expect(head(open(30))).toBeUndefined();
-
-    const tWarn = mountLogs(Array.from({ length: 550 }, (_, i) => makeLog(`w ${i}`, i % 5 === 0 ? 'error' : 'warn'))).target;
-    findControl(tWarn, /^Warn/).click(); flushSync();
-    expect([tWarn.querySelectorAll('.line').length, head(tWarn)]).toEqual([500, '50 lines earlier Show them']);
   });
 
   it('searches, copies visible lines, pins without double layout reads, restores focus, and switches AppendLog instances', async () => {
