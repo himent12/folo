@@ -1,12 +1,6 @@
-// In-place optimizer updates, one thread per element (or vec4<f32> when VEC4 is set), in the exact op order
-// of folo-nn's CPU loops. `optim.rs` prepends `alias V = f32;` or `alias V = vec4<f32>;`.
-// Spec: MODE (0 SGD, 1 SGD with momentum, 2 AdamW, 3 p = a·p + b·g, 4/5 decoupled SGD no-mom/mom,
-// 6/7 cautious decoupled SGD no-mom/mom), FLAG (SGD: weight decay, AdamW: decoupled decay), NESTEROV, VEC4.
-// Params: 0 = n (elements when scalar, vec4 units when VEC4), then
-//   SGD (0,1):     1 = lr, 2 = momentum, 3 = coupled weight decay
-//   SGD (4..7):    1 = lr, 2 = momentum, 3 = decoupled wd_step (unscaled_lr * wd)
-//   AdamW (2):     1 = decay, 2 = β1, 3 = 1 − β1, 4 = β2, 5 = 1 − β2, 6 = step size, 7 = sqrt(1 − β2^t), 8 = ε
-//   axpby (3):     1 = a, 2 = b
+// In-place optimizer updates (`V = f32 | vec4<f32>`), matching folo-nn CPU op order.
+// Spec: MODE (0..1 SGD, 2 AdamW, 3 axpby, 4..7 decoupled/cautious SGD), FLAG, NESTEROV, VEC4.
+// Params: 0 = n; SGD: 1 = lr, 2 = mu, 3 = wd; AdamW: 1..8 = decay, b1, 1-b1, b2, 1-b2, step, sqrt(1-b2^t), eps; axpby: 1 = a, 2 = b.
 @group(0) @binding(1) var<storage, read_write> PARAM: array<V>;
 @group(0) @binding(2) var<storage, read> G: array<V>;
 @group(0) @binding(3) var<storage, read_write> S0: array<V>;
@@ -35,10 +29,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             if (FLAG) { p = p * pf(1u); }
             let m = pf(2u) * S0[i] + pf(3u) * g;
             let v = pf(4u) * S1[i] + pf(5u) * (g * g);
-            S0[i] = m;
-            S1[i] = v;
-            let denom = sqrt(v) / pf(7u) + V(pf(8u));
-            p = p + (-pf(6u)) * (m / denom);
+            S0[i] = m; S1[i] = v;
+            p = p + (-pf(6u)) * (m / (sqrt(v) / pf(7u) + V(pf(8u))));
         }
         case 4u, 5u, 6u, 7u: {
             var u = g;
@@ -50,17 +42,12 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             }
             var decay = V(0.0);
             if (FLAG) {
-                if (MODE >= 6u) {
-                    decay = select(V(0.0), pf(3u) * p, u * p > V(0.0));
-                } else {
-                    decay = pf(3u) * p;
-                }
+                if (MODE >= 6u) { decay = select(V(0.0), pf(3u) * p, u * p > V(0.0)); }
+                else { decay = pf(3u) * p; }
             }
             p = p - pf(1u) * u - decay;
         }
-        default: {
-            p = p * pf(1u) + g * pf(2u);
-        }
+        default: { p = p * pf(1u) + g * pf(2u); }
     }
     PARAM[i] = p;
 }

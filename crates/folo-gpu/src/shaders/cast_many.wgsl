@@ -1,7 +1,4 @@
-// Exact integer IEEE-754 RNE f32-bits -> binary16-bits helpers for `cast_many_f32_to_f16`.
-// Bit-exact with `half::f16::from_f32` and `kernels::strided::{cast, cast_f16_vec4}` (signed zero,
-// subnormals, round-to-nearest-even, overflow to +/-Inf, and `half`-crate NaN payloads).
-// Uses pure u32 bit arithmetic so no `shader-f16` extension is required.
+// Exact integer IEEE-754 RNE f32-bits -> binary16-bits helpers for `cast_many_f32_to_f16` (no shader-f16 needed).
 
 fn f16bits_u32(b: u32) -> u32 {
   let sgn = (b >> 16u) & 0x8000u;
@@ -28,15 +25,11 @@ fn f16bits_u32(b: u32) -> u32 {
 fn cast_f32x4_to_f16x4(bx: vec4<u32>) -> vec2<u32> {
   let ax = bx & vec4<u32>(0x7fffffffu);
   let is_zero = ax == vec4<u32>(0u);
-  let is_norm = (ax >= vec4<u32>(0x38800000u)) & (ax < vec4<u32>(0x477ff000u));
-  if (all(is_norm | is_zero)) {
+  if (all(((ax >= vec4<u32>(0x38800000u)) & (ax < vec4<u32>(0x477ff000u))) | is_zero)) {
     let sgn = (bx >> vec4<u32>(16u)) & vec4<u32>(0x8000u);
     let norm = ((ax - vec4<u32>(0x38000000u)) + vec4<u32>(0x0fffu) + ((ax >> vec4<u32>(13u)) & vec4<u32>(1u))) >> vec4<u32>(13u);
     let h = sgn | select(norm, vec4<u32>(0u), is_zero);
     return vec2<u32>(h.x | (h.y << 16u), h.z | (h.w << 16u));
   }
-  return vec2<u32>(
-    f16bits_u32(bx.x) | (f16bits_u32(bx.y) << 16u),
-    f16bits_u32(bx.z) | (f16bits_u32(bx.w) << 16u),
-  );
+  return vec2<u32>(f16bits_u32(bx.x) | (f16bits_u32(bx.y) << 16u), f16bits_u32(bx.z) | (f16bits_u32(bx.w) << 16u));
 }

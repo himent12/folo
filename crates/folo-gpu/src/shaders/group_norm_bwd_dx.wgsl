@@ -1,11 +1,6 @@
-// Backward `dx` kernel for fused GroupNorm (+ optional FiLM + optional activation) over dense NCHW `[N, C, H, W]`
-// (`F32` or `F16` activations and params, `F32` stats).
-// `group_norm/shader.rs` prepends `vec_prelude` / `vec_prelude_f16`, scalar param preludes, bindings
-// (`X`, `G`, `W`, optional `B`/`FS`/`FB`, `STATS`, `DX`), `eval_gw`, `CACHE_ROW`, `RMS = false`,
-// `LANE_HELPERS`, reduction helpers, and `@compute fn main`.
-// Params: 0 = ng (`N * G`), 1 = units (`M / 4` when `VEC4` else `M`), 2 = cpg (`C / G`),
-//         3 = hw_or_hwu (`hw / 4` when `HW_VEC4` else `hw`), 4 = num_groups (`G`), 5 = `inv_m` (`1 / M`).
-//         When `HAS_FILM`: 6 = `fs_off`, 7 = `fs_stride`, 8 = `fb_off`, 9 = `fb_stride`.
+// Backward `dx` for fused GroupNorm (+ optional FiLM + optional activation) over dense NCHW `[N, C, H, W]`.
+// `group_norm/shader.rs` prepends preludes, bindings, `eval_gw`, `CACHE_ROW`, reduction helpers, and `main`.
+// Params: 0 = ng, 1 = units, 2 = cpg, 3 = hw_or_hwu, 4 = G, 5 = inv_m, [6..9 = FiLM].
 
 fn gn_dx(d: vec4<f32>, rstd_s: f32, scale: f32) -> E {
     if (scale == 1.0) { return OUT(rstd_s * d); }
@@ -22,47 +17,26 @@ fn gn_dx(d: vec4<f32>, rstd_s: f32, scale: f32) -> E {
 
 fn gn_bwd_dx_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {
     let row = wid.y * nwg.x + wid.x;
-    let ng = pu(0u);
-    let units = pu(1u);
-    let cpg = pu(2u);
-    let hw_or_hwu = pu(3u);
-    let num_groups = pu(4u);
+    let ng = pu(0u); let units = pu(1u); let cpg = pu(2u); let hw_or_hwu = pu(3u); let num_groups = pu(4u);
     let inv_m = pf(5u);
     let valid = row < ng;
     let base = row * units;
     let n_idx = row / num_groups;
     let g_base_c = (row - n_idx * num_groups) * cpg;
-    var fs_base = 0u;
-    var fb_base = 0u;
-    if (HAS_FILM) {
-        fs_base = pu(6u) + n_idx * pu(7u);
-        fb_base = pu(8u) + n_idx * pu(9u);
-    }
-    var mean = 0.0;
-    var rstd_s = 0.0;
-    var scale = 1.0;
-    if (valid) {
-        mean = STATS[row * 3u];
-        rstd_s = STATS[row * 3u + 1u];
-        scale = STATS[row * 3u + 2u];
-    }
+    var fs_base = 0u; var fb_base = 0u;
+    if (HAS_FILM) { fs_base = pu(6u) + n_idx * pu(7u); fb_base = pu(8u) + n_idx * pu(9u); }
+    var mean = 0.0; var rstd_s = 0.0; var scale = 1.0;
+    if (valid) { mean = STATS[row * 3u]; rstd_s = STATS[row * 3u + 1u]; scale = STATS[row * 3u + 2u]; }
 
     if (CACHE_ROW) {
         var xh0 = vec4<f32>(0.0); var gw0 = vec4<f32>(0.0);
         var xh1 = vec4<f32>(0.0); var gw1 = vec4<f32>(0.0);
         var xh2 = vec4<f32>(0.0); var gw2 = vec4<f32>(0.0);
         var xh3 = vec4<f32>(0.0); var gw3 = vec4<f32>(0.0);
-        let i0 = lid;
-        let i1 = lid + 256u;
-        let i2 = lid + 512u;
-        let i3 = lid + 768u;
-        let h0 = valid && i0 < units;
-        let h1 = valid && i1 < units;
-        let h2 = valid && i2 < units;
-        let h3 = valid && i3 < units;
-        var s1 = 0.0;
-        var s2 = 0.0;
-        var s3 = 0.0;
+        let i0 = lid; let i1 = lid + 256u; let i2 = lid + 512u; let i3 = lid + 768u;
+        let h0 = valid && i0 < units; let h1 = valid && i1 < units;
+        let h2 = valid && i2 < units; let h3 = valid && i3 < units;
+        var s1 = 0.0; var s2 = 0.0; var s3 = 0.0;
         if (h0) {
             xh0 = gn_xh(V4(X[base + i0]), mean, rstd_s, scale);
             gw0 = eval_gw(xh0, V4(G[base + i0]), g_base_c, fs_base, fb_base, i0, hw_or_hwu);
@@ -94,9 +68,7 @@ fn gn_bwd_dx_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32)
         return;
     }
 
-    var s1 = 0.0;
-    var s2 = 0.0;
-    var s3 = 0.0;
+    var s1 = 0.0; var s2 = 0.0; var s3 = 0.0;
     if (valid) {
         for (var i = lid; i < units; i += 256u) {
             let xh = gn_xh(V4(X[base + i]), mean, rstd_s, scale);
