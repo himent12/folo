@@ -6,16 +6,14 @@ import { gChord } from '$lib/shell/shortcuts';
 import { toast } from '$lib/ui/toast';
 
 /** Copies `text` to the clipboard and shows a success or error toast. */
-export async function copyWithToast(text: string, okTitle: string, failTitle = 'Could not copy', detail?: string, key?: string): Promise<boolean> {
+export async function copyWithToast(text: string, okTitle: string, failTitle = 'Could not copy', detail?: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
-    if (key) toast.success(okTitle, detail, undefined, { key });
-    else if (detail !== undefined) toast.success(okTitle, detail);
+    if (detail !== undefined) toast.success(okTitle, detail);
     else toast.success(okTitle);
     return true;
   } catch (err) {
-    if (key) toast.error(err, failTitle, { key });
-    else toast.error(err, failTitle);
+    toast.error(err, failTitle);
     return false;
   }
 }
@@ -116,11 +114,12 @@ export function useTimedFlag(ms = 1600) {
   let timer: ReturnType<typeof setTimeout> | undefined, alive = true;
   onCleanup(() => { alive = false; clearTimeout(timer); timer = undefined; });
   const trigger = () => {
+    if (!alive) return;
     flag.set(true);
     clearTimeout(timer);
     timer = setTimeout(() => { timer = undefined; if (alive) flag.set(false); }, ms);
   };
-  return { flag, trigger };
+  return { flag, trigger, isAlive: () => alive };
 }
 
 /** Focuses a bound input element on the next microtask if still connected and enabled. */
@@ -215,13 +214,14 @@ export function useSyncedList<S extends Record<string, unknown>>(opts: {
 export function useFilterStatus(opts: {
   isFiltered: () => boolean; total: () => number | undefined; shown: () => number;
   one: string; many: string; skip?: () => boolean; requireNonEmpty?: boolean;
+  formatAll?: (all: number) => string;
 }) {
   const hasFiltered = signal(false);
   effect(() => { if (opts.isFiltered() && !hasFiltered.peek()) hasFiltered.set(true); });
   return computed(() => {
     const all = opts.total();
     if (all === undefined || (opts.requireNonEmpty && !all) || !hasFiltered.get() || opts.skip?.()) return '';
-    const n = opts.shown(), noun = all === 1 ? opts.one : opts.many;
-    return n < all ? `Showing ${n} of ${all} ${noun}.` : `Showing all ${all} ${noun}.`;
+    const n = opts.shown(), totalText = opts.formatAll ? opts.formatAll(all) : `${all} ${all === 1 ? opts.one : opts.many}`;
+    return n < all ? `Showing ${n} of ${totalText}.` : `Showing all ${totalText}.`;
   });
 }

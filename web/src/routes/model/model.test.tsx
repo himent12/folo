@@ -520,5 +520,20 @@ describe('Models list URL state & Engine speed table (Versus)', () => {
     const cpuTable = withDev('Intel Core i7-14700KF', { device: 'cpu', training: [] });
     expect([versusMarkdown(cpuTable).includes('CPU end to end, batch 1'), versusCsv(cpuTable).rows.at(-1)![2]]).toEqual([true, 'CPU end to end, batch 1']);
     unmountViews(); expect(q('tbody.here', mountView(() => <Versus table={cpuTable} />).target)!.textContent).toContain('CPU end to end, batch 1');
+
+    // Late clipboard settlement after unmount must not toast or schedule timers.
+    for (const reject of [false, true]) {
+      unmountViews(); toast.items.forEach((t) => toast.dismiss(t.id));
+      const clip = deferred<void>(), timerSpy = vi.spyOn(globalThis, 'setTimeout');
+      stubClipboard(() => clip.promise);
+      const { target: tLate } = mountView(() => <Versus table={table} />);
+      click(btn(tLate, 'Copy Markdown'));
+      unmountViews();
+      const beforeTimers = timerSpy.mock.calls.length;
+      if (reject) clip.reject(new Error('denied')); else clip.resolve();
+      await Promise.resolve(); await Promise.resolve(); flushSync();
+      expect([toast.items.length, timerSpy.mock.calls.length]).toEqual([0, beforeTimers]);
+      timerSpy.mockRestore();
+    }
   });
 });

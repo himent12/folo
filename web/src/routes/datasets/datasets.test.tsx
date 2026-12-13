@@ -161,6 +161,22 @@ describe('Datasets list: missing folders, sort, gating, ?add= dialogs, polling, 
     const newer = trackGen({ ...g, since: g.since + 1 }); generationEnded(g); expect(pendingGeneration(g.server)).toEqual(newer);
     generationEnded(newer); expect(pendingGeneration(g.server)).toBeNull();
   });
+
+  it('formats four-digit dataset totals with thousands grouping in the filter live region', async () => {
+    const sample = (await api.datasets())[0]!;
+    const many = Array.from({ length: 1000 }, (_, i) => ({ ...sample, id: `ds_${i}`, name: `ds-${i}` }));
+    const bigApi = new MockApi('normal', 0);
+    vi.spyOn(bigApi, 'datasets').mockResolvedValue(many);
+    vi.spyOn(bigApi, 'dataset').mockImplementation(async (id) => many.find((d) => d.id === id) ?? sample);
+    vi.spyOn(bigApi, 'datasetImages').mockResolvedValue({ total: 0, images: [] });
+    const { target } = openDatasets('/datasets?view=list&q=ds-0', bigApi);
+    const status = () => q('[data-filter-status]', target)?.textContent ?? '';
+    await until(() => status().includes('1,000 datasets'), 'grouped filtered status');
+    expect(status()).toBe('Showing 1 of 1,000 datasets.');
+    const search = q<HTMLInputElement>('input[type="search"]', target)!;
+    typeInput(search, '');
+    await until(() => status() === 'Showing all 1,000 datasets.', 'grouped cleared status');
+  });
 });
 
 describe('AddDatasetDialog & DatasetCard', () => {

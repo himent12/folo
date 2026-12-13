@@ -93,7 +93,7 @@ export default function Versus(props: VersusProps) {
   const table = () => props.table ?? null;
   const hereRows = computed(() => serverVersusRows(table()));
   let how: HTMLDetailsElement | undefined;
-  const { flag: copiedMd, trigger: markCopied } = useTimedFlag(1600);
+  const { flag: copiedMd, trigger: markCopied, isAlive } = useTimedFlag(1600);
 
   async function showHow() {
     if (!how) return;
@@ -105,9 +105,12 @@ export default function Versus(props: VersusProps) {
   async function copyMarkdown() {
     try {
       await navigator.clipboard.writeText(versusMarkdown(table()));
+      if (!isAlive()) return;
       markCopied();
       toast.success('Markdown copied', 'Engine speed comparison table copied to clipboard.', undefined, { key: 'versus-export' });
-    } catch { toast.error(new Error('Your browser blocked clipboard access.'), 'Could not copy Markdown', { key: 'versus-export' }); }
+    } catch {
+      if (isAlive()) toast.error(new Error('Your browser blocked clipboard access.'), 'Could not copy Markdown', { key: 'versus-export' });
+    }
   }
   function downloadCsv() {
     const csv = versusCsv(table());

@@ -257,6 +257,7 @@ export default function Datasets() {
   const filterStatus = useFilterStatus({
     isFiltered: () => format.get() !== 'all' || query.get().trim().length > 0,
     total: () => listed.data?.length, shown: () => shown.get().length, one: 'dataset', many: 'datasets', requireNonEmpty: true,
+    formatAll: (all) => count(all, 'dataset'),
   });
 
   const offline = computed(() => !listed.data && isDisconnected(listed.error));
