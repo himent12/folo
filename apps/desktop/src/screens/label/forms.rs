@@ -70,11 +70,13 @@ impl FoloApp {
             submitting.then_some(submit_spec.3),
             on_submit,
         );
-        let actions = if actions_pt > 0. {
-            hstack(8.).justify_end().pt(px(actions_pt)).child(cancel).child(submit)
-        } else {
-            div().flex().justify_end().gap(px(8.)).child(cancel).child(submit)
-        };
+        let actions = div()
+            .flex()
+            .justify_end()
+            .gap(px(8.))
+            .when(actions_pt > 0., |d| d.items_center().pt(px(actions_pt)))
+            .child(cancel)
+            .child(submit);
         panel_col(t)
             .child(panel_header(t, title))
             .child(body.p(px(16.)).children(err.map(|e| inline_error(t, e))).child(actions))
@@ -190,17 +192,9 @@ impl FoloApp {
             ((labeled as f32 * LABEL_VAL_FRACTIONS[val_idx]).round() as u64).min(labeled.saturating_sub(1));
         let train_n = labeled.saturating_sub(val_n);
         let left = job.counts.pending + job.counts.failed;
-        let summary = if left > 0 {
-            format!(
-                "{} train · {} val ({} boxes). {} unlabeled left out.",
-                int(train_n),
-                int(val_n),
-                int(job.counts.boxes),
-                int(left)
-            )
-        } else {
-            format!("{} train · {} val ({} boxes).", int(train_n), int(val_n), int(job.counts.boxes))
-        };
+        let tail = if left > 0 { format!(" {} unlabeled left out.", int(left)) } else { String::new() };
+        let summary =
+            format!("{} train · {} val ({} boxes).{tail}", int(train_n), int(val_n), int(job.counts.boxes));
         let (err, sub) = (form.error.clone(), form.submitting);
         let val_seg =
             self.kit(window, cx).seg("label-export-val", &["10%", "20%", "30%"], val_idx, |this, idx, cx| {

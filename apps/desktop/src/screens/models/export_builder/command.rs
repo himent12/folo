@@ -309,6 +309,10 @@ fn resolve_model_path_arg(
     }
 }
 
+fn push_args(parts: &mut Vec<String>, args: &[&str]) {
+    parts.extend(args.iter().map(|&s| s.to_string()));
+}
+
 fn push_flags(parts: &mut Vec<String>, flags: &[(bool, &str)]) {
     parts.extend(flags.iter().filter(|(on, _)| *on).map(|(_, f)| (*f).into()));
 }
@@ -392,27 +396,21 @@ pub fn build_model_cli_with_arch(
             CliExportFormat::Int8Quantize => {
                 let data_arg = resolve_dataset_arg(run_dataset_path, &mut notes);
                 let out_arg = resolve_model_path_arg(m, true, state, "<output-int8>", &mut notes);
-                parts.extend([
-                    "folo quantize".into(),
-                    "--model".into(),
-                    model_arg,
-                    "--data".into(),
-                    data_arg,
-                ]);
+                push_args(&mut parts, &["folo quantize", "--model", &model_arg, "--data", &data_arg]);
                 if state.quant_method != QuantMethod::Percentile {
                     parts.push(format!("--method {}", state.quant_method.label()));
                 }
                 match state.quant_f32_policy {
                     QuantF32Policy::Auto if state.quant_f32_macs != QuantF32MacBudget::Pct5 => {
-                        parts.extend([
-                            "--f32-policy auto".into(),
-                            format!("--max-f32-macs {}", state.quant_f32_macs.cli_value()),
-                        ]);
+                        parts.push(format!(
+                            "--f32-policy auto --max-f32-macs {}",
+                            state.quant_f32_macs.cli_value()
+                        ));
                     }
                     QuantF32Policy::Auto => {}
                     p => parts.push(format!("--f32-policy {}", p.cli_value())),
                 }
-                parts.extend(["--output".into(), out_arg]);
+                push_args(&mut parts, &["--output", &out_arg]);
                 match (state.quant_f32_policy, model_arch.is_v2()) {
                     (QuantF32Policy::Auto, true) => format!(
                         "FOLO v2 selective-f32 auto policy (≤{} MACs in f32, SQNR < 35 dB, keeps P5 head & bottleneck pairs); calibrates 512 images on CPU.",
@@ -428,7 +426,7 @@ pub fn build_model_cli_with_arch(
                 }
             }
             fmt => {
-                parts.extend(["folo export".into(), "--model".into(), model_arg, "--format".into()]);
+                push_args(&mut parts, &["folo export", "--model", &model_arg, "--format"]);
                 match fmt {
                     CliExportFormat::Onnx => {
                         parts.push("onnx".into());
@@ -486,7 +484,7 @@ pub fn build_model_cli_with_arch(
         },
         ModelCliMode::Validate => {
             let data_arg = resolve_dataset_arg(run_dataset_path, &mut notes);
-            parts.extend(["folo val".into(), "--model".into(), model_arg, "--data".into(), data_arg]);
+            push_args(&mut parts, &["folo val", "--model", &model_arg, "--data", &data_arg]);
             if state.val_split != Split::Val {
                 parts.push(format!("--split {}", state.val_split.as_str()));
             }
@@ -516,7 +514,7 @@ pub fn build_model_cli_with_arch(
             }
         }
         ModelCliMode::Predict => {
-            parts.extend(["folo predict".into(), "--model".into(), model_arg, "<images>".into()]);
+            push_args(&mut parts, &["folo predict", "--model", &model_arg, "<images>"]);
             if state.predict_use_thresholds {
                 push_thresholds_arg(&mut parts, &mut notes, "--thresholds", m, state, use_quantized_output);
             } else {

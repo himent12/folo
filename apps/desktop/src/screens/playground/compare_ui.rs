@@ -27,6 +27,7 @@ use crate::theme::{Theme, radius, theme, ty};
 use crate::ui::*;
 use crate::viz::{DrawBox, Fit};
 
+#[derive(Default)]
 struct PaneReadout {
     boxes: Vec<DrawBox>,
     count: Option<usize>,
@@ -50,20 +51,14 @@ fn pane_readout(
             }
             PaneReadout { count: Some(boxes.len()), boxes, latency: Some(lat), loading: pending, error: None }
         }
-        Load::Loading => {
-            PaneReadout { boxes: Vec::new(), count: None, latency: None, loading: true, error: None }
-        }
-        Load::Failed(e) => PaneReadout {
-            boxes: Vec::new(),
-            count: None,
-            latency: None,
-            loading: false,
-            error: Some(e.message.clone()),
-        },
-        Load::Idle => {
-            PaneReadout { boxes: Vec::new(), count: None, latency: None, loading: false, error: None }
-        }
+        Load::Loading => PaneReadout { loading: true, ..Default::default() },
+        Load::Failed(e) => PaneReadout { error: Some(e.message.clone()), ..Default::default() },
+        Load::Idle => PaneReadout::default(),
     }
+}
+
+fn fmt_opt_count(n: Option<usize>) -> String {
+    n.map_or_else(|| "—".into(), |v| v.to_string())
 }
 
 // A/B panes share their width. Use space beyond the fitted image for the
@@ -75,6 +70,27 @@ fn inspection_rows(height: f32, width: f32, (iw, ih): (f32, f32)) -> usize {
     let fitted = (width * 0.5 - 24.).max(0.) * ih / iw + 24.;
     let chrome = 160. + 86.; // page header & gutters, then toolbar & model headings
     ((height - chrome - fitted - 44.) / 32.).clamp(0., 5.) as usize
+}
+
+fn class_delta_row(
+    t: &Theme,
+    r: &super::compare::CompareClassRow,
+    gap: f32,
+    h: f32,
+    px_val: f32,
+    cols: [f32; 3],
+    pill: Option<folo_ui::Div>,
+) -> folo_ui::Div {
+    let d_ink = if matches!(r.delta, Some(0) | None) { t.text_tertiary } else { t.text_primary };
+    row(gap)
+        .h(px(h))
+        .when(px_val > 0., |d| d.px(px(px_val)))
+        .child(class_swatch(t, r.color_class, 8.))
+        .child(text(ty::SM, t.text_primary).grow_min0().ellipsis().child(r.name.clone()))
+        .children(pill)
+        .child(right_tnum(t.text_secondary, cols[0], fmt_opt_count(r.count_a)))
+        .child(right_tnum(t.text_secondary, cols[1], fmt_opt_count(r.count_b)))
+        .child(right_tnum(d_ink, cols[2], format_signed_delta(r.delta)))
 }
 
 fn comparison_preview(
@@ -98,19 +114,11 @@ fn comparison_preview(
         .child(right_tnum(t.text_tertiary, 72., "Model A"))
         .child(right_tnum(t.text_tertiary, 72., "Model B"))
         .child(right_tnum(t.text_tertiary, 70., "Change"));
-    let rows = summary.classes.iter().take(limit).map(|r| {
-        row(12.)
-            .h(px(32.))
-            .child(class_swatch(t, r.color_class, 8.))
-            .child(text(ty::SM, t.text_primary).grow_min0().ellipsis().child(r.name.clone()))
-            .child(right_tnum(t.text_secondary, 72., r.count_a.unwrap_or_default().to_string()))
-            .child(right_tnum(t.text_secondary, 72., r.count_b.unwrap_or_default().to_string()))
-            .child(right_tnum(
-                if r.delta == Some(0) { t.text_tertiary } else { t.text_primary },
-                70.,
-                format_signed_delta(r.delta),
-            ))
-    });
+    let rows = summary
+        .classes
+        .iter()
+        .take(limit)
+        .map(|r| class_delta_row(t, r, 12., 32., 0., [72., 72., 70.], None));
     Some(
         col(0.)
             .flex_none()
@@ -168,16 +176,11 @@ impl FoloApp {
 
         let (active_a, active_b) = (self.play_active(window, cx), self.play_active_b(window, cx));
         let sim = self.play_target.is_none() && !self.store.api.local_inference();
-        let model_a = self
-            .play_shown_model()
-            .map(|m| m.name.clone())
-            .or_else(|| self.play_model.clone())
-            .unwrap_or_else(|| "Model A".into());
-        let model_b = self
-            .play_shown_model_b()
-            .map(|m| m.name.clone())
-            .or_else(|| self.play_compare.model_b.clone())
-            .unwrap_or_else(|| "Model B".into());
+        let mname = |m: Option<&Model>, id: &Option<String>, def: &str| {
+            m.map(|x| x.name.clone()).or_else(|| id.clone()).unwrap_or_else(|| def.into())
+        };
+        let model_a = mname(self.play_shown_model(), &self.play_model, "Model A");
+        let model_b = mname(self.play_shown_model_b(), &self.play_compare.model_b, "Model B");
 
         let state_a =
             pane_readout(&self.play_pred, self.play_pred_pending, sim, |p| self.visible_boxes(p, active_a));
@@ -340,16 +343,16 @@ impl FoloApp {
             let retry = self.play_ctx(window, cx).retry(retry_key, move |a, _, cx| {
                 if is_b { a.rerun_predict_b(cx) } else { a.rerun_predict(cx) }
             });
-            surface(t.danger_muted, t.line_default, radius::MD)
+            between(8.)
+                .rounded(px(radius::MD))
+                .bg(t.danger_muted)
+                .border_1()
+                .border_color(t.line_default)
                 .absolute()
                 .top(px(8.))
                 .left(px(8.))
                 .right(px(8.))
                 .pad_xy(10., 6.)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
                 .on_mouse_down(folo_ui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(text(ty::SM, t.danger_text).grow_min0().ellipsis().child(msg))
                 .child(retry)
@@ -507,12 +510,10 @@ impl FoloApp {
                 a.set_play_single_class(None, cx);
                 a.focus_key("play-boxes", w, cx);
             });
-            section_bar(t, 6.)
+            between(6.)
+                .pad_xy(12., 6.)
+                .rule_b(t)
                 .bg(t.bg_inset)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.))
                 .child(
                     row(6.).grow_min0().child(class_swatch(t, cid, 8.)).child(
                         text(ty::XS, t.text_secondary)
@@ -523,18 +524,13 @@ impl FoloApp {
                 )
                 .child(clear)
         });
-        let tab_idx = match self.play_compare.side_tab {
-            CompareSideTab::Summary => 0,
-            CompareSideTab::ModelA => 1,
-            CompareSideTab::ModelB => 2,
-        };
-        let fmt_cnt = |n: Option<usize>| n.map_or("—".into(), |v| v.to_string());
+        let tab_idx = self.play_compare.side_tab as usize;
         let tabs = self.segmented_fill(
             "play-compare-tab",
             &[
                 "Delta",
-                &format!("A ({})", fmt_cnt(summary.count_a)),
-                &format!("B ({})", fmt_cnt(summary.count_b)),
+                &format!("A ({})", fmt_opt_count(summary.count_a)),
+                &format!("B ({})", fmt_opt_count(summary.count_b)),
             ],
             tab_idx,
             window,
@@ -582,7 +578,6 @@ impl FoloApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let fmt_opt = |n: Option<usize>| n.map_or("—".to_string(), |v| v.to_string());
         let fmt_lat = |ms: Option<f64>, cold: Option<bool>| {
             ms.map_or("—".into(), |v| {
                 if cold == Some(true) { format!("{v:.1} ms (cold)") } else { format!("{v:.1} ms") }
@@ -606,29 +601,15 @@ impl FoloApp {
             .into_iter()
             .map(|r| {
                 // More detections could be false positives. Counts alone do not indicate quality.
-                let d_color =
-                    if matches!(r.delta, Some(0) | None) { t.text_tertiary } else { t.text_primary };
                 let pill = r.status.map(|st| {
-                    badge(
-                        t,
-                        st.label(),
-                        match st {
-                            CompareClassStatus::Both => Tone::Neutral,
-                            CompareClassStatus::OnlyA => Tone::Accent,
-                            CompareClassStatus::OnlyB => Tone::Info,
-                        },
-                    )
+                    let tone = match st {
+                        CompareClassStatus::Both => Tone::Neutral,
+                        CompareClassStatus::OnlyA => Tone::Accent,
+                        CompareClassStatus::OnlyB => Tone::Info,
+                    };
+                    badge(t, st.label(), tone)
                 });
-                row(6.)
-                    .h(px(28.))
-                    .px(px(6.))
-                    .child(class_swatch(t, r.color_class, 8.))
-                    .child(text(ty::SM, t.text_primary).grow_min0().ellipsis().child(r.name.clone()))
-                    .children(pill)
-                    .child(right_tnum(t.text_secondary, 24., fmt_opt(r.count_a)))
-                    .child(right_tnum(t.text_secondary, 24., fmt_opt(r.count_b)))
-                    .child(right_tnum(d_color, 28., format_signed_delta(r.delta)))
-                    .into_any_element()
+                class_delta_row(t, r, 6., 28., 6., [24., 24., 28.], pill).into_any_element()
             })
             .collect();
 
@@ -733,7 +714,11 @@ impl FoloApp {
                         format!("Δ {}", format_signed_delta(summary.count_delta)),
                         Tone::Neutral,
                     )))
-                    .child(ab_row(t.text_primary, fmt_opt(summary.count_a), fmt_opt(summary.count_b)))
+                    .child(ab_row(
+                        t.text_primary,
+                        fmt_opt_count(summary.count_a),
+                        fmt_opt_count(summary.count_b),
+                    ))
                     .child(div().h(px(1.)).bg(t.line_subtle))
                     .child(
                         between(0.)
@@ -793,11 +778,11 @@ impl FoloApp {
             Load::Loading => loading_rows(t, if is_b { "detb" } else { "deta" }, 4).into_any_element(),
             Load::Failed(e) => {
                 let (msg, hint) = (e.message.clone(), e.hint.clone());
-                let retry = self.play_ctx(window, cx).sec(
+                let retry = self.play_ctx(window, cx).retry(
                     if is_b { "play-retry-b" } else { "play-retry" },
-                    "Retry",
-                    "icons/refresh-cw.svg",
-                    move |a, _, cx| if is_b { a.rerun_predict_b(cx) } else { a.rerun_predict(cx) },
+                    move |a, _, cx| {
+                        if is_b { a.rerun_predict_b(cx) } else { a.rerun_predict(cx) }
+                    },
                 );
                 err_panel(t, 12., 8., msg, hint, retry)
             }

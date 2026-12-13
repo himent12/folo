@@ -42,30 +42,22 @@ struct WorldRunCols {
 impl WorldRunCols {
     fn fit(content: f32) -> Self {
         let wide = content >= 980.;
-        let gap = if wide { space::S_3 } else { space::S_2 };
-        let arch_w = if wide { 96. } else { 88. };
-        let size_w = if wide { 80. } else { 72. };
-        let dataset_w = 96.;
-        let status_w = if wide { 96. } else { 88. };
-        let epoch_w = if wide { 64. } else { 56. };
-        let psnr_w = if wide { 64. } else { 58. };
-        let actions_w = 172.;
+        let (gap, arch_w, size_w, dataset_w, status_w, epoch_w, psnr_w, actions_w) = if wide {
+            (space::S_3, 96., 80., 96., 96., 64., 64., 172.)
+        } else {
+            (space::S_2, 88., 72., 96., 88., 56., 58., 172.)
+        };
         // Inner row width: subtract outer mx(4)*2 + px(12)*2 + panel border (2).
         let inner = (content - 34.).max(0.);
-        let run_min = 168.;
-        let mut used = run_min + status_w + epoch_w + actions_w + gap * 3.;
+        let mut used = 168. + status_w + epoch_w + actions_w + gap * 3.;
         let mut take = |w: f32| {
-            if used + w + gap <= inner {
+            let ok = used + w + gap <= inner;
+            if ok {
                 used += w + gap;
-                true
-            } else {
-                false
             }
+            ok
         };
-        let psnr = take(psnr_w);
-        let size = take(size_w);
-        let arch = take(arch_w);
-        let dataset = take(dataset_w);
+        let (psnr, size, arch, dataset) = (take(psnr_w), take(size_w), take(arch_w), take(dataset_w));
         Self {
             gap,
             arch,

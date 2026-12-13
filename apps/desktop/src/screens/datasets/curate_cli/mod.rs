@@ -22,8 +22,6 @@ pub use command::{
     build_dataset_cli, split_image_count,
 };
 
-const OPT_FORMATS: [Option<DatasetTargetFormat>; 4] =
-    [None, Some(DatasetTargetFormat::Yolo), Some(DatasetTargetFormat::Coco), Some(DatasetTargetFormat::Voc)];
 const SPLIT_CHOICES: [(Option<Split>, &str); 4] = [
     (None, "All splits"),
     (Some(Split::Train), "train"),
@@ -58,17 +56,17 @@ fn tog_chip(
     })
 }
 
-fn idx_chips(
+fn choice_chips<T: Copy + PartialEq + 'static>(
     ui: &mut ScreenUi<'_, '_, '_, '_>,
     prefix: &str,
-    labels: &[&'static str],
-    cur: usize,
-    set: fn(&mut DatasetCliState, usize),
+    items: &[(T, &'static str)],
+    cur: T,
+    set: fn(&mut DatasetCliState, T),
 ) -> Vec<AnyElement> {
-    labels
+    items
         .iter()
         .enumerate()
-        .map(|(i, &l)| cli_chip(ui, &format!("{prefix}-{i}"), l, cur == i, move |s| set(s, i)))
+        .map(|(i, &(val, lbl))| cli_chip(ui, &format!("{prefix}-{i}"), lbl, cur == val, move |s| set(s, val)))
         .collect()
 }
 
@@ -78,19 +76,13 @@ fn fmt_chips(
     cur: Option<DatasetTargetFormat>,
     set: fn(&mut DatasetCliState, Option<DatasetTargetFormat>),
 ) -> Vec<AnyElement> {
-    OPT_FORMATS
-        .into_iter()
-        .enumerate()
-        .map(|(i, fmt)| {
-            cli_chip(
-                ui,
-                &format!("{prefix}-{i}"),
-                fmt.map_or("Same", DatasetTargetFormat::label),
-                cur == fmt,
-                move |s| set(s, fmt),
-            )
-        })
-        .collect()
+    const ITEMS: [(Option<DatasetTargetFormat>, &str); 4] = [
+        (None, "Same"),
+        (Some(DatasetTargetFormat::Yolo), "YOLO"),
+        (Some(DatasetTargetFormat::Coco), "COCO"),
+        (Some(DatasetTargetFormat::Voc), "VOC"),
+    ];
+    choice_chips(ui, prefix, &ITEMS, cur, set)
 }
 
 impl FoloApp {
@@ -128,17 +120,17 @@ impl FoloApp {
                 }))
                 .into_any_element(),
             DatasetCliMode::Split => {
-                let val_chips = idx_chips(
+                let val_chips = choice_chips(
                     &mut ui,
                     "ds-cli-split-val",
-                    &["10%", "20%", "30%"],
+                    &[(0, "10%"), (1, "20%"), (2, "30%")],
                     cli.split_val_idx,
                     |s, i| s.split_val_idx = i,
                 );
-                let test_chips = idx_chips(
+                let test_chips = choice_chips(
                     &mut ui,
                     "ds-cli-split-test",
-                    &["None", "10%", "20%"],
+                    &[(0, "None"), (1, "10%"), (2, "20%")],
                     cli.split_test_idx,
                     |s, i| s.split_test_idx = i,
                 );
@@ -150,19 +142,10 @@ impl FoloApp {
                     .into_any_element()
             }
             DatasetCliMode::Filter => {
-                let split_chips: Vec<AnyElement> = SPLIT_CHOICES
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (sp, l))| {
-                        cli_chip(
-                            &mut ui,
-                            &format!("ds-cli-flt-split-{i}"),
-                            l,
-                            cli.filter_split == sp,
-                            move |s| s.filter_split = sp,
-                        )
-                    })
-                    .collect();
+                let split_chips =
+                    choice_chips(&mut ui, "ds-cli-flt-split", &SPLIT_CHOICES, cli.filter_split, |s, sp| {
+                        s.filter_split = sp
+                    });
                 let drop_empty =
                     tog_chip(&mut ui, "ds-cli-flt-empty", "Drop empty images", cli.filter_drop_empty, |s| {
                         &mut s.filter_drop_empty

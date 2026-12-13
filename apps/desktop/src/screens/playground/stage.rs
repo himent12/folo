@@ -476,32 +476,19 @@ impl FoloApp {
             &str,
             BtnState,
             crate::app::Action,
-        ) = if models_failed {
+        ) = if models_failed || (no_models && datasets_failed) {
+            let (hl, lbl, f): (_, _, crate::app::Action) = if models_failed {
+                ("The model list didn't load", "Retry", act(|this, _, cx| this.retry_models(cx)))
+            } else {
+                ("The dataset list didn't load", "Retry datasets", act(|this, _, cx| this.retry_datasets(cx)))
+            };
             (
-                "The model list didn't load",
+                hl,
                 "Check the connection, then try again.".into(),
-                "Retry",
+                lbl,
                 "icons/refresh-cw.svg",
                 BtnState::Plain,
-                act(|this, _, cx| this.retry_models(cx)),
-            )
-        } else if no_models && datasets_failed {
-            (
-                "The dataset list didn't load",
-                "Check the connection, then try again.".into(),
-                "Retry datasets",
-                "icons/refresh-cw.svg",
-                BtnState::Plain,
-                act(|this, _, cx| this.retry_datasets(cx)),
-            )
-        } else if no_models && datasets_loading {
-            (
-                "Train a model to start detecting",
-                "The Playground runs your trained models. Start a run, then come back with an image.".into(),
-                "New run",
-                "icons/plus.svg",
-                BtnState::Off("Loading datasets…"),
-                act(|_, _, _| {}),
+                f,
             )
         } else if no_models && no_datasets {
             (
@@ -516,12 +503,13 @@ impl FoloApp {
                 }),
             )
         } else if no_models {
+            let st = if datasets_loading { BtnState::Off("Loading datasets…") } else { BtnState::Plain };
             (
                 "Train a model to start detecting",
                 "The Playground runs your trained models. Start a run, then come back with an image.".into(),
                 "New run",
                 "icons/plus.svg",
-                BtnState::Plain,
+                st,
                 act(|this, w, cx| this.open_new_run(None, w, cx)),
             )
         } else {

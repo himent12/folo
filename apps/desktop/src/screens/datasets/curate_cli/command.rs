@@ -4,82 +4,49 @@
 
 use crate::api::{Dataset, DatasetFormat, Label, Split};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum DatasetCliMode {
-    #[default]
-    Convert,
-    Split,
-    Filter,
-    DedupCheck,
-    ExportCoco,
+macro_rules! ds_enum {
+    (pub enum $name:ident { $( $(#[$vm:meta])* $var:ident => $lbl:literal ),+ $(,)? }) => {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+        pub enum $name { $($(#[$vm])* $var,)+ }
+        impl $name {
+            pub const ALL: [Self; [$($lbl),+].len()] = [$(Self::$var),+];
+            pub fn label(self) -> &'static str { [$($lbl),+][self as usize] }
+        }
+    };
+    (pub enum $name:ident { $( $(#[$vm:meta])* $var:ident => ($lbl:literal, $cli:literal) ),+ $(,)? }) => {
+        ds_enum!(pub enum $name { $( $(#[$vm])* $var => $lbl ),+ });
+        impl $name {
+            pub fn cli_value(self) -> &'static str { [$($cli),+][self as usize] }
+        }
+    };
 }
 
-impl DatasetCliMode {
-    pub const ALL: [Self; 5] = [Self::Convert, Self::Split, Self::Filter, Self::DedupCheck, Self::ExportCoco];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Convert => "Convert",
-            Self::Split => "Split",
-            Self::Filter => "Filter",
-            Self::DedupCheck => "Dedup check",
-            Self::ExportCoco => "Export COCO",
-        }
+ds_enum! {
+    pub enum DatasetCliMode {
+        #[default] Convert => "Convert",
+        Split => "Split",
+        Filter => "Filter",
+        DedupCheck => "Dedup check",
+        ExportCoco => "Export COCO",
     }
 }
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum DatasetTargetFormat {
-    #[default]
-    Yolo,
-    Coco,
-    Voc,
+ds_enum! {
+    pub enum DatasetTargetFormat {
+        #[default] Yolo => ("YOLO", "yolo"),
+        Coco => ("COCO", "coco"),
+        Voc => ("VOC", "voc"),
+    }
 }
-
 impl DatasetTargetFormat {
-    pub const ALL: [Self; 3] = [Self::Yolo, Self::Coco, Self::Voc];
-
-    fn meta(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Yolo => ("YOLO", "yolo"),
-            Self::Coco => ("COCO", "coco"),
-            Self::Voc => ("VOC", "voc"),
-        }
-    }
-    pub fn label(self) -> &'static str {
-        self.meta().0
-    }
-    pub fn cli_value(self) -> &'static str {
-        self.meta().1
-    }
     fn default_convert_target(fmt: DatasetFormat) -> Self {
         if fmt == DatasetFormat::Coco { Self::Yolo } else { Self::Coco }
     }
 }
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum CocoImageMode {
-    #[default]
-    Copy,
-    Link,
-    Reference,
-}
-
-impl CocoImageMode {
-    pub const ALL: [Self; 3] = [Self::Copy, Self::Link, Self::Reference];
-
-    fn meta(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Copy => ("Copy images", "copy"),
-            Self::Link => ("Hardlink", "link"),
-            Self::Reference => ("Reference only", "reference"),
-        }
-    }
-    pub fn label(self) -> &'static str {
-        self.meta().0
-    }
-    pub fn cli_value(self) -> &'static str {
-        self.meta().1
+ds_enum! {
+    pub enum CocoImageMode {
+        #[default] Copy => ("Copy images", "copy"),
+        Link => ("Hardlink", "link"),
+        Reference => ("Reference only", "reference"),
     }
 }
 

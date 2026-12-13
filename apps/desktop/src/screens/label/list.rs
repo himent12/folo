@@ -73,17 +73,16 @@ impl FoloApp {
             let active_n = l.iter().filter(|j| j.status.is_active()).count();
             let failed_n =
                 l.iter().filter(|j| !j.status.is_active() && job_status(j).2 == StatusKind::Failed).count();
-            let idle_n = l.len().saturating_sub(active_n + failed_n);
-            let labels = [
-                format!("All\u{a0}{}", int(l.len() as u64)),
-                format!("Labeling\u{a0}{}", int(active_n as u64)),
-                format!("Failed\u{a0}{}", int(failed_n as u64)),
-                format!("Idle\u{a0}{}", int(idle_n as u64)),
+            let buckets = [
+                (LabelJobFilter::All, "All", l.len()),
+                (LabelJobFilter::Active, "Labeling", active_n),
+                (LabelJobFilter::Failed, "Failed", failed_n),
+                (LabelJobFilter::Idle, "Idle", l.len().saturating_sub(active_n + failed_n)),
             ];
+            let labels: Vec<String> =
+                buckets.iter().map(|(_, s, n)| format!("{s}\u{a0}{}", int(*n as u64))).collect();
             let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-            let buckets =
-                [LabelJobFilter::All, LabelJobFilter::Active, LabelJobFilter::Failed, LabelJobFilter::Idle];
-            let sel = buckets.iter().position(|b| *b == filter).unwrap_or(0);
+            let sel = buckets.iter().position(|(b, _, _)| *b == filter).unwrap_or(0);
             let search = self.search_field(
                 "label-search",
                 self.label_search.clone(),
@@ -93,7 +92,7 @@ impl FoloApp {
             );
             let mut ui = self.kit(window, cx);
             let seg = ui.seg("label-filter", &refs, sel, move |this, i, cx| {
-                this.label.list_filter = buckets[i.min(buckets.len() - 1)];
+                this.label.list_filter = buckets[i.min(buckets.len() - 1)].0;
                 cx.notify();
             });
             let reset_btn = filters_active.then(|| {

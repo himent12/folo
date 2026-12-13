@@ -191,36 +191,28 @@ impl FoloApp {
         let stage_excluded = qa_zero_match || self.play_stage_excluded_by_qa();
         let tools = (comparison.is_some() && self.play_image.is_some() && !stage_excluded).then(|| {
             let options = self.play_overlay_chips(&t, false, window, cx);
-            let setup = self
-                .button(
-                    "play-jump-setup",
-                    "Setup",
+            let mut jump = |k: &'static str, lbl: &'static str, to_bottom: bool, focus: &'static str| {
+                self.button(
+                    k,
+                    lbl,
                     Btn::Secondary,
                     None,
                     window,
                     cx,
-                    act(|a, w, cx| {
-                        a.play_side_scroll.set_offset(Default::default());
-                        a.focus_key_and_reveal("play-model", w, cx);
+                    act(move |a, w, cx| {
+                        if to_bottom {
+                            a.play_side_scroll.scroll_to_bottom();
+                        } else {
+                            a.play_side_scroll.set_offset(Default::default());
+                        }
+                        a.focus_key_and_reveal(focus, w, cx);
                     }),
                 )
                 .px(px(6.))
-                .h(px(24.));
-            let results = self
-                .button(
-                    "play-jump-results",
-                    "Results",
-                    Btn::Secondary,
-                    None,
-                    window,
-                    cx,
-                    act(|a, w, cx| {
-                        a.play_side_scroll.scroll_to_bottom();
-                        a.focus_key_and_reveal("play-compare-tab", w, cx);
-                    }),
-                )
-                .px(px(6.))
-                .h(px(24.));
+                .h(px(24.))
+            };
+            let setup = jump("play-jump-setup", "Setup", false, "play-model");
+            let results = jump("play-jump-results", "Results", true, "play-compare-tab");
             options.flex_none().px(px(10.)).child(div().flex_1()).child(setup).child(results)
         });
         let select = self.play_model_select(
@@ -479,8 +471,7 @@ impl FoloApp {
                         e.code == "gpu_out_of_memory" && self.play_target == Some(crate::local::Target::Gpu);
                     let (msg, hint) = (e.message.clone(), e.hint.clone());
                     let mut u = self.play_ctx(window, cx);
-                    let retry =
-                        u.sec("play-retry", "Retry", "icons/refresh-cw.svg", |a, _, cx| a.rerun_predict(cx));
+                    let retry = u.retry("play-retry", |a, _, cx| a.rerun_predict(cx));
                     let to_cpu = oom_gpu.then(|| {
                         u.sec("play-to-cpu", "Run on Local CPU", "", |a, _, cx| {
                             a.set_play_target(Some(crate::local::Target::Cpu), cx)

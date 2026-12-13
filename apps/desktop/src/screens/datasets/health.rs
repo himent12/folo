@@ -238,31 +238,30 @@ mod tests {
     use super::*;
     use crate::api::{Backend, mock::MockBackend};
 
+    fn mock_ds() -> (Dataset, DatasetStats) {
+        let d = MockBackend::new(4200, true).dataset("ds_3b91").unwrap();
+        let s = d.stats.clone().unwrap();
+        (d, s)
+    }
+
     fn hist(edges: &[f64], counts: &[u64]) -> Histogram {
         Histogram { edges: edges.to_vec(), counts: counts.to_vec() }
     }
 
     #[test]
     fn findings_are_counted_as_studio_counts_them() {
-        let api = MockBackend::new(4200, true);
-        let mut d = api.dataset("ds_3b91").unwrap();
-        let mut s = d.stats.clone().unwrap();
-        s.broken_labels = 3;
+        let (mut d, mut s) = mock_ds();
+        (s.broken_labels, s.empty_images) = (3, 40);
         s.class_counts = vec![1000, 900, 100, 0, 950];
         s.box_size_hist = hist(&[0., 0.02, 0.05, 1.], &[30, 10, 60]);
-        s.empty_images = 40;
         let counts = IssueCounts { error: 3, warning: 2, info: 0, by_kind: Default::default() };
         let items = health_checks(&d, &s, Some(&counts));
         let shorts: Vec<&str> = items.iter().map(|f| f.short.as_str()).collect();
         assert_eq!(items[0].short, "3 broken labels");
-        assert!(
-            shorts.contains(&"2 check warnings") && shorts.contains(&"1 class without boxes"),
-            "{shorts:?}"
-        );
-        assert!(
-            shorts.contains(&"10.0× class imbalance") && shorts.contains(&"40% tiny boxes"),
-            "{shorts:?}"
-        );
+        for want in ["2 check warnings", "1 class without boxes", "10.0× class imbalance", "40% tiny boxes"]
+        {
+            assert!(shorts.contains(&want), "missing {want} in {shorts:?}");
+        }
         assert!(items.windows(2).all(|w| w[0].severity <= w[1].severity));
         assert_eq!(finding_count(&items), items.len());
 
@@ -288,9 +287,7 @@ mod tests {
 
     #[test]
     fn a_small_dataset_is_counted_in_the_singular_at_one() {
-        let api = MockBackend::new(4200, true);
-        let mut d = api.dataset("ds_3b91").unwrap();
-        let s = d.stats.clone().unwrap();
+        let (mut d, s) = mock_ds();
         let small = |d: &Dataset| {
             health_checks(d, &s, None).into_iter().map(|f| f.short).find(|s| s.starts_with("only "))
         };

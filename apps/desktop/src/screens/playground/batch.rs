@@ -200,16 +200,20 @@ impl PlayBatchState {
         self.items.len() >= 2
     }
 
+    fn reset_where(&mut self, mut pred: impl FnMut(&BatchItemStatus) -> bool) {
+        for item in &mut self.items {
+            if pred(&item.status) {
+                item.status = BatchItemStatus::Pending;
+            }
+        }
+    }
+
     /// Cancels an active sequential Run All and resets any `Running` item back to `Pending`.
     pub fn cancel(&mut self) -> bool {
         let was_running = std::mem::replace(&mut self.running, false);
         self.run_gen += 1;
         let _ = crate::local::Ticket::take(&self.line);
-        for item in &mut self.items {
-            if matches!(item.status, BatchItemStatus::Running) {
-                item.status = BatchItemStatus::Pending;
-            }
-        }
+        self.reset_where(|s| matches!(s, BatchItemStatus::Running));
         was_running
     }
 
@@ -223,29 +227,20 @@ impl PlayBatchState {
 
     /// Marks all completed/failed items back to `Pending` when model, device, or NMS IoU changes.
     pub fn invalidate_results(&mut self) {
-        for item in &mut self.items {
-            item.status = BatchItemStatus::Pending;
-        }
+        self.reset_where(|_| true);
     }
 
     /// Marks any completed item whose recorded NMS IoU differs from `iou` back to `Pending`.
     pub fn invalidate_mismatched_iou(&mut self, iou: f32) {
         let bits = iou.to_bits();
-        for item in &mut self.items {
-            if matches!(&item.status, BatchItemStatus::Done(res) if res.iou_bits != bits) {
-                item.status = BatchItemStatus::Pending;
-            }
-        }
+        self.reset_where(|s| matches!(s, BatchItemStatus::Done(res) if res.iou_bits != bits));
     }
 
     /// Marks any completed item whose fetched confidence floor or per-class map no longer matches.
     pub fn invalidate_for_thresholds(&mut self, conf: f32, per_class: &BTreeMap<u32, f32>) {
-        for item in &mut self.items {
-            if matches!(&item.status, BatchItemStatus::Done(res) if !thresholds_match(&res.per_class_conf, res.floor, conf, per_class))
-            {
-                item.status = BatchItemStatus::Pending;
-            }
-        }
+        self.reset_where(|s| {
+            matches!(s, BatchItemStatus::Done(res) if !thresholds_match(&res.per_class_conf, res.floor, conf, per_class))
+        });
     }
 
     /// Unified effective class filter for batch matching, filmstrip counts, and Summary CSV.
@@ -606,6 +601,7 @@ mod tests {
             ],
             ..Default::default()
         };
+        let filt = |q: &PlayBatchState| q.filtered_indices(Some("m_1"), 0.7, None, 0.25, &empty, None, false);
         let counts = qa.qa_counts(
             Some("m_1"),
             0.7,
@@ -619,16 +615,16 @@ mod tests {
         assert_eq!((counts.all, counts.with_detections, counts.empty), (4, 2, 1));
         assert_eq!(counts.by_class, [(0, "circle".into(), 2), (1, "square".into(), 1)]);
         qa.qa_filter = BatchQaFilter::WithDetections;
-        let dets = qa.filtered_indices(Some("m_1"), 0.7, None, 0.25, &empty, None, false);
+        let dets = filt(&qa);
         assert_eq!(
             (&dets, qa.next_filtered_index(&dets, 1), qa.next_filtered_index(&dets, -1)),
             (&vec![0, 2], Some(2), Some(2))
         );
         qa.active = 1;
         assert_eq!((qa.next_filtered_index(&dets, 1), qa.next_filtered_index(&dets, -1)), (Some(2), Some(0)));
-        qa.qa_filter = BatchQaFilter::Empty;
-        assert_eq!(qa.filtered_indices(Some("m_1"), 0.7, None, 0.25, &empty, None, false), [1]);
-        qa.qa_filter = BatchQaFilter::ByClass(1);
-        assert_eq!(qa.filtered_indices(Some("m_1"), 0.7, None, 0.25, &empty, None, false), [2]);
+        for (filter, want) in [(BatchQaFilter::Empty, vec![1]), (BatchQaFilter::ByClass(1), vec![2])] {
+            qa.qa_filter = filter;
+            assert_eq!(filt(&qa), want);
+        }
     }
 }

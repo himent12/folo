@@ -176,106 +176,36 @@ pub fn build_dataset_health_json(
     stats: &DatasetStats,
     issues: Option<&IssueCounts>,
 ) -> anyhow::Result<String> {
-    #[derive(serde::Serialize)]
-    struct DatasetMeta<'a> {
-        id: &'a str,
-        name: &'a str,
-        path: &'a str,
-        format: &'a str,
-        created: &'a str,
-    }
-    #[derive(serde::Serialize)]
-    struct SplitBreakdown {
-        train: u64,
-        val: u64,
-        test: u64,
-        total: u64,
-    }
-    #[derive(serde::Serialize)]
-    struct SummaryExport {
-        total_images: u64,
-        total_boxes: u64,
-        class_count: usize,
-        empty_images: u64,
-        empty_share_pct: f64,
-        broken_labels: u64,
-        imbalance_ratio: Option<f64>,
-        balance_severity: &'static str,
-        dominant_class: Option<String>,
-        rarest_class: Option<String>,
-        zero_box_classes: Vec<String>,
-        underrepresented_class_count: usize,
-    }
-    #[derive(serde::Serialize)]
-    struct FindingExport<'a> {
-        severity: &'static str,
-        summary: &'a str,
-        detail: &'static str,
-    }
-    #[derive(serde::Serialize)]
-    struct IssuesExport<'a> {
-        error: u64,
-        warning: u64,
-        info: u64,
-        by_kind: BTreeMap<&'a str, u64>,
-    }
-    #[derive(serde::Serialize)]
-    struct Payload<'a> {
-        dataset: DatasetMeta<'a>,
-        summary: SummaryExport,
-        splits: SplitBreakdown,
-        classes: Vec<DatasetClassReportRow>,
-        health_findings: Vec<FindingExport<'a>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        check_issues: Option<IssuesExport<'a>>,
-    }
-
     let summary = ClassBalanceSummary::compute(ds, stats);
-    let findings = health_checks(ds, stats, issues);
-    let payload = Payload {
-        dataset: DatasetMeta {
-            id: &ds.id,
-            name: &ds.name,
-            path: &ds.path,
-            format: ds.format.label(),
-            created: &ds.created,
+    let findings: Vec<_> = health_checks(ds, stats, issues)
+        .into_iter()
+        .map(|f| serde_json::json!({ "severity": severity_str(f.severity), "summary": f.short, "detail": f.detail }))
+        .collect();
+    let mut payload = serde_json::json!({
+        "dataset": { "id": ds.id, "name": ds.name, "path": ds.path, "format": ds.format.label(), "created": ds.created },
+        "summary": {
+            "total_images": summary.total_images,
+            "total_boxes": summary.total_boxes,
+            "class_count": ds.classes.len(),
+            "empty_images": summary.empty_images,
+            "empty_share_pct": (summary.empty_share * 10_000.0).round() / 100.0,
+            "broken_labels": stats.broken_labels,
+            "imbalance_ratio": summary.imbalance_ratio,
+            "balance_severity": balance_severity_str(summary.severity),
+            "dominant_class": summary.dominant.map(|c| c.name),
+            "rarest_class": summary.rarest_present.map(|c| c.name),
+            "zero_box_classes": summary.zero_classes.into_iter().map(|(_, n)| n).collect::<Vec<_>>(),
+            "underrepresented_class_count": summary.underrepresented_count,
         },
-        summary: SummaryExport {
-            total_images: summary.total_images,
-            total_boxes: summary.total_boxes,
-            class_count: ds.classes.len(),
-            empty_images: summary.empty_images,
-            empty_share_pct: (summary.empty_share * 10_000.0).round() / 100.0,
-            broken_labels: stats.broken_labels,
-            imbalance_ratio: summary.imbalance_ratio,
-            balance_severity: balance_severity_str(summary.severity),
-            dominant_class: summary.dominant.map(|c| c.name),
-            rarest_class: summary.rarest_present.map(|c| c.name),
-            zero_box_classes: summary.zero_classes.into_iter().map(|(_, n)| n).collect(),
-            underrepresented_class_count: summary.underrepresented_count,
-        },
-        splits: SplitBreakdown {
-            train: ds.splits.train,
-            val: ds.splits.val,
-            test: ds.splits.test,
-            total: ds.splits.total(),
-        },
-        classes: sorted_class_distribution(ds, stats),
-        health_findings: findings
-            .iter()
-            .map(|f| FindingExport {
-                severity: severity_str(f.severity),
-                summary: &f.short,
-                detail: f.detail,
-            })
-            .collect(),
-        check_issues: issues.map(|c| IssuesExport {
-            error: c.error,
-            warning: c.warning,
-            info: c.info,
-            by_kind: c.by_kind.iter().map(|(k, &v)| (k.as_str(), v)).collect(),
-        }),
-    };
+        "splits": { "train": ds.splits.train, "val": ds.splits.val, "test": ds.splits.test, "total": ds.splits.total() },
+        "classes": sorted_class_distribution(ds, stats),
+        "health_findings": findings,
+    });
+    if let Some(c) = issues {
+        let by_kind: BTreeMap<&str, u64> = c.by_kind.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+        payload["check_issues"] =
+            serde_json::json!({ "error": c.error, "warning": c.warning, "info": c.info, "by_kind": by_kind });
+    }
     Ok(serde_json::to_string_pretty(&payload)?)
 }
 
@@ -434,25 +364,15 @@ mod tests {
 
         let v: serde_json::Value =
             serde_json::from_str(&build_dataset_health_json(&ds, &s, Some(&issues)).unwrap()).unwrap();
-        assert_eq!(
-            (&v["dataset"]["name"], &v["splits"]["total"], &v["check_issues"]["by_kind"]["duplicate_image"]),
-            (&serde_json::json!(ds.name), &serde_json::json!(110), &serde_json::json!(3))
-        );
-        assert_eq!(
-            (
-                &v["classes"][0]["name"],
-                &v["classes"][0]["boxes"],
-                &v["classes"][1]["name"],
-                &v["classes"][2]["name"],
-                &v["classes"][2]["status"]
-            ),
-            (
-                &serde_json::json!("person, ped"),
-                &serde_json::json!(400),
-                &serde_json::json!("+car"),
-                &serde_json::json!("@bike"),
-                &serde_json::json!("zero_boxes")
-            )
+        assert!(
+            v["dataset"]["name"] == ds.name
+                && v["splits"]["total"] == 110
+                && v["check_issues"]["by_kind"]["duplicate_image"] == 3
+                && v["classes"][0]["name"] == "person, ped"
+                && v["classes"][0]["boxes"] == 400
+                && v["classes"][1]["name"] == "+car"
+                && v["classes"][2]["name"] == "@bike"
+                && v["classes"][2]["status"] == "zero_boxes"
         );
         assert!(!v["health_findings"].as_array().unwrap().is_empty());
         assert_eq!(dataset_report_filename(&ds, "csv"), "evil-1-2-road-health-report.csv");

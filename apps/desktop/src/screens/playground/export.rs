@@ -220,10 +220,10 @@ fn clip_box_to_pane(b: &ScoredBox, ox: u32, oy: u32, pane_w: u32, pane_h: u32) -
     }
     let (pw, ph) = (pane_w as f64, pane_h as f64);
     let (x1, y1, x2, y2) = (
-        (b.x1 as f64).clamp(0.0, pw),
-        (b.y1 as f64).clamp(0.0, ph),
-        (b.x2 as f64).clamp(0.0, pw),
-        (b.y2 as f64).clamp(0.0, ph),
+        (b.x1 as f64).clamp(0., pw),
+        (b.y1 as f64).clamp(0., ph),
+        (b.x2 as f64).clamp(0., pw),
+        (b.y2 as f64).clamp(0., ph),
     );
     if x2 <= x1 || y2 <= y1 {
         return None;
@@ -617,39 +617,40 @@ mod tests {
     use super::*;
     use crate::theme::Mode;
 
-    fn decode(bytes: &[u8]) -> RgbaImage {
+    fn dec(bytes: &[u8]) -> RgbaImage {
         image::load_from_memory(bytes).unwrap().to_rgba8()
     }
-    fn cap(title: &str, meta: &str) -> ComparePaneCaption {
-        ComparePaneCaption { title: title.into(), meta: meta.into() }
+    fn cap((t, m): (&str, &str)) -> ComparePaneCaption {
+        ComparePaneCaption { title: t.into(), meta: m.into() }
+    }
+    fn img(w: u32, h: u32, c: [u8; 4]) -> RgbaImage {
+        RgbaImage::from_pixel(w, h, image::Rgba(c))
     }
     fn test_ts(text: folo_ui::TextBackend) -> Arc<TextSystem> {
         let app = folo_ui::HeadlessApp::new(folo_ui::HeadlessOptions { text, ..Default::default() });
         let ts = app.read(|cx| cx.text_system().clone());
-        ts.add_fonts(crate::FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect())
-            .expect("load Geist fonts");
+        ts.add_fonts(crate::FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()).expect("load Geist fonts");
         ts
     }
-
     fn s_png(
-        img: &RgbaImage,
-        boxes: &[ScoredBox],
+        im: &RgbaImage,
+        bx: &[ScoredBox],
         show: bool,
-        pal: &ExportPalette,
+        p: &ExportPalette,
         ts: Option<&Arc<TextSystem>>,
     ) -> RgbaImage {
-        decode(&render_annotated_single_png(img, boxes, show, true, pal, ts).unwrap())
+        dec(&render_annotated_single_png(im, bx, show, true, p, ts).unwrap())
     }
     fn c_png(
-        img: &RgbaImage,
-        ca: &ComparePaneCaption,
+        im: &RgbaImage,
+        ca: (&str, &str),
         ba: &[ScoredBox],
-        cb: &ComparePaneCaption,
+        cb: (&str, &str),
         bb: &[ScoredBox],
-        pal: &ExportPalette,
+        p: &ExportPalette,
         ts: Option<&Arc<TextSystem>>,
     ) -> RgbaImage {
-        decode(&render_annotated_compare_png(img, ca, ba, cb, bb, true, true, pal, ts).unwrap())
+        dec(&render_annotated_compare_png(im, &cap(ca), ba, &cap(cb), bb, true, true, p, ts).unwrap())
     }
 
     #[test]
@@ -668,7 +669,7 @@ mod tests {
         let pal = ExportPalette::from_theme(&Theme::new(Mode::Dark));
         assert_eq!(pal.classes.len(), tokens::CLASS_PALETTE.len());
 
-        let base = RgbaImage::from_pixel(160, 120, image::Rgba([24, 32, 48, 255]));
+        let base = img(160, 120, [24, 32, 48, 255]);
         let ba = [
             sbox_rect(0, "circle", 0.94, [20., 25., 70., 85.]),
             sbox_rect(15, "square", 0.81, [80., 30., 140., 100.]),
@@ -678,29 +679,19 @@ mod tests {
         let p = dir.path().join("single.png");
         write_export_bytes(&p, &render_annotated_single_png(&base, &ba, true, true, &pal, None).unwrap())
             .unwrap();
-        let dec = image::open(&p).unwrap().to_rgba8();
-        assert_eq!(dec.dimensions(), (160, 120));
-        assert!(dec.pixels().zip(base.pixels()).filter(|(a, b)| a != b).count() > 200);
+        let d1 = image::open(&p).unwrap().to_rgba8();
+        assert_eq!(d1.dimensions(), (160, 120));
+        assert!(d1.pixels().zip(base.pixels()).filter(|(a, b)| a != b).count() > 200);
         assert_eq!(s_png(&base, &ba, false, &pal, None), base);
 
         let cp = dir.path().join("compare.png");
-        let bytes = render_annotated_compare_png(
-            &base,
-            &cap("A · shapes-n", "2 dets · 12.0 ms"),
-            &ba,
-            &cap("B · shapes-s", "1 det · 8.5 ms"),
-            &bb,
-            true,
-            true,
-            &pal,
-            None,
-        )
-        .unwrap();
-        write_export_bytes(&cp, &bytes).unwrap();
-        let dcmp = image::open(&cp).unwrap().to_rgba8();
-        assert!(dcmp.width() > 320 && dcmp.height() > 120);
+        let (ca, cb) = (cap(("A · shapes-n", "2 dets · 12.0 ms")), cap(("B · shapes-s", "1 det · 8.5 ms")));
+        let cbytes = render_annotated_compare_png(&base, &ca, &ba, &cb, &bb, true, true, &pal, None).unwrap();
+        write_export_bytes(&cp, &cbytes).unwrap();
+        let d2 = image::open(&cp).unwrap().to_rgba8();
+        assert!(d2.width() > 320 && d2.height() > 120);
 
-        let small = RgbaImage::from_pixel(120, 80, image::Rgba([20, 20, 20, 255]));
+        let small = img(120, 80, [20, 20, 20, 255]);
         let invisible = [
             sbox_rect(0, "nan", f32::NAN, [f32::NAN, 0., 50., 50.]),
             sbox_rect(0, "deg", 0.9, [50., 10., 50., 40.]),
@@ -709,76 +700,50 @@ mod tests {
         ];
         assert_eq!(s_png(&small, &invisible, true, &pal, None), small);
         let huge = [sbox_rect(1, "huge", f32::NAN, [-1e20, -1e20, 1e20, 1e20])];
-        assert!(
-            c_png(&small, &cap("A", "1 det"), &huge, &cap("B", "1 det"), &huge, &pal, None).width() > 240
-        );
+        assert!(c_png(&small, ("A", "1 det"), &huge, ("B", "1 det"), &huge, &pal, None).width() > 240);
     }
 
     #[test]
     fn narrow_two_line_headers_and_unicode_multiline_text_system_render_cleanly() {
         let ts = test_ts(folo_ui::TextBackend::Native);
         let pal = ExportPalette::from_theme(&Theme::new(Mode::Dark));
-        let narrow = RgbaImage::from_pixel(64, 480, image::Rgba([24, 32, 48, 255]));
-        let (ca, cb) = (
-            cap("A · shapes-hard-s-best", "2 dets · 12.0 ms"),
-            cap("B · shapes-hard-n-best", "1 det · 8.5 ms"),
-        );
+        let narrow = img(64, 480, [24, 32, 48, 255]);
+        let (ca, cb) =
+            (("A · shapes-hard-s-best", "2 dets · 12.0 ms"), ("B · shapes-hard-n-best", "1 det · 8.5 ms"));
         for backend in [None, Some(&ts)] {
-            let dec = c_png(&narrow, &ca, &[], &cb, &[], &pal, backend);
-            assert!(dec.width() >= 480 && dec.height() >= 526);
-            let head_h = dec.height() - 480;
-            let meta_px = (0..240)
-                .flat_map(|x| ((head_h * 52) / 100..head_h).map(move |y| (x, y)))
-                .filter(|&(x, y)| dec.get_pixel(x, y).0 != pal.header_bg)
+            let d = c_png(&narrow, ca, &[], cb, &[], &pal, backend);
+            assert!(d.width() >= 480 && d.height() >= 526);
+            let h = d.height() - 480;
+            let n = (0..240)
+                .flat_map(|x| ((h * 52) / 100..h).map(move |y| (x, y)))
+                .filter(|&(x, y)| d.get_pixel(x, y).0 != pal.header_bg)
                 .count();
-            assert!(meta_px > 20);
+            assert!(n > 20);
         }
 
-        let base = RgbaImage::from_pixel(220, 120, image::Rgba([24, 32, 48, 255]));
+        let base = img(220, 120, [24, 32, 48, 255]);
         let mk = |name: &str| [sbox_rect(0, name, 0.91, [20., 35., 180., 100.])];
-        assert_ne!(
-            s_png(&base, &mk("café"), true, &pal, Some(&ts)),
-            s_png(&base, &mk("caf?"), true, &pal, Some(&ts))
-        );
-        assert_ne!(
-            s_png(&base, &mk("丸"), true, &pal, Some(&ts)),
-            s_png(&base, &mk("?"), true, &pal, Some(&ts))
-        );
+        let s1 = |name: &str| s_png(&base, &mk(name), true, &pal, Some(&ts));
+        assert_ne!(s1("café"), s1("caf?"));
+        assert_ne!(s1("丸"), s1("?"));
 
-        let cb2 = cap("B · 丸-v2", "1 det · 3.0 ms");
-        let cmp = |title: &str| {
-            c_png(&base, &cap(title, "1 det · 4.0 ms"), &mk("café"), &cb2, &mk("丸"), &pal, Some(&ts))
-        };
+        let cb2 = ("B · 丸-v2", "1 det · 3.0 ms");
+        let cmp = |t: &str| c_png(&base, (t, "1 det · 4.0 ms"), &mk("café"), cb2, &mk("丸"), &pal, Some(&ts));
         assert_ne!(cmp("A · café-model"), cmp("A · caf?-model"));
-        assert_eq!(
-            s_png(&base, &mk("traffic\nlight\r\n\u{2028}\u{2029}إشارة"), true, &pal, Some(&ts)).dimensions(),
-            (220, 120)
-        );
+        assert_eq!(s1("traffic\nlight\r\n\u{2028}\u{2029}إشارة").dimensions(), (220, 120));
+        let a_cap = ("A · model\nline2\u{2029}إشارة", "1 det\r\n· 2.0 ms");
+        let b_cap = ("B · model\rB\u{2028}C", "0 dets");
         assert!(
-            c_png(
-                &base,
-                &cap("A · model\nline2\u{2029}إشارة", "1 det\r\n· 2.0 ms"),
-                &mk("sign\nstop\u{2029}إشارة"),
-                &cap("B · model\rB\u{2028}C", "0 dets"),
-                &[],
-                &pal,
-                Some(&ts)
-            )
-            .width()
-                >= 480
+            c_png(&base, a_cap, &mk("sign\nstop\u{2029}إشارة"), b_cap, &[], &pal, Some(&ts)).width() >= 480
         );
 
         #[cfg(any(not(windows), feature = "portable-text"))]
-        assert_eq!(
-            s_png(
-                &base,
-                &mk("traffic\u{2029}إشارة\u{001E}end"),
-                true,
-                &pal,
-                Some(&test_ts(folo_ui::TextBackend::Portable))
-            )
-            .dimensions(),
-            (220, 120)
-        );
+        {
+            let pts = test_ts(folo_ui::TextBackend::Portable);
+            assert_eq!(
+                s_png(&base, &mk("traffic\u{2029}إشارة\u{001E}end"), true, &pal, Some(&pts)).dimensions(),
+                (220, 120)
+            );
+        }
     }
 }
