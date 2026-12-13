@@ -683,6 +683,9 @@ impl Store for RealStore {
     fn worlds(&self) -> Result<&dyn crate::world::WorldStore> {
         Ok(&self.worlds)
     }
+    fn rl(&self) -> Result<&dyn crate::rl::RlStore> {
+        Ok(&self.rl)
+    }
     fn check_run(&self, config: &TrainConfig) -> Result<()> {
         self.run_settings(&mut config.clone(), &mut None).map(|_| ())
     }
@@ -772,6 +775,7 @@ impl Store for RealStore {
             benches.shutdown();
         }
         self.labeler.shutdown();
+        self.rl.shutdown(Some(SHUTDOWN_WAIT));
         self.worlds.shutdown(Some(SHUTDOWN_WAIT));
         self.runs.shutdown(Some(SHUTDOWN_WAIT));
         self.throughput.flush();

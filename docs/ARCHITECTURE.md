@@ -50,7 +50,8 @@ table in [The crates](#the-crates) lists them all).
      └──► folo-gpu ──┴──► folo-core ◄──────────────────────────────┘
 
  Among the edges not drawn: folo-api is a direct dependency of folo-cli, folo-mcp, folo-server, folo-cloud,
- folo-bench, folo-vision, folo-world, folo-omni, folo-wasm and folo-desktop; folo-omni also uses folo-nn,
+ folo-bench, folo-vision, folo-world, folo-omni, folo-wasm and folo-desktop; folo-server also uses folo-world
+ and folo-omni (for `/api/world` and `/api/rl`); folo-omni also uses folo-nn,
  folo-gpu, folo-data and folo-core; folo-wasm and folo-desktop also use folo-nn,
  folo-gpu, folo-data and folo-core. folo-test-support is a dev-dependency only.
 ```
@@ -66,7 +67,7 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
  an MCP client ┄┄ stdio ┄┄► folo mcp ┄┄ HTTP, with --server ┄┄► folo serve ┄┄ HTTP (folo-client) ┄┄► folo serve
                             (else embedded)                      ┊      ┊                            on a cloud worker
                                                                  ┊      └┄┄ HTTP (folo-cloud) ┄┄► a provider's API
-                                                                 └┄┄ spawns ┄┄► claude -p / codex exec / agy acp (agent labeling)
+                                                                 └┄┄ spawns ┄┄► claude -p / codex exec / agy acp (agent labeling, bench design, RL env generation)
 ```
 
 ## Repository map
@@ -210,6 +211,7 @@ Paths are under `crates/` unless they start with `web/`, `apps/` or `site/`. Eac
 | change the detector | `folo-vision/src/model/` (`blocks.rs`, `head.rs`, `mod.rs`, `v2/` for FOLO v2-Iso, `quant/` for int8 inference); ONNX graphs mirror `forward` in `export/onnx/blocks.rs` (v1) and `export/onnx/v2.rs` (v2) | `folo-vision/tests/model/` (`v1.rs`, `v2.rs`, `v2_e2e.rs`, `o2o.rs`, `onnx.rs`), `folo-vision/tests/detect/` (`int8.rs`, `int8_v2.rs`); CLI ONNX parity `folo-cli/tests/onnx.rs` | [MODEL.md](MODEL.md) (normative), [VISION.md](VISION.md) |
 | change the world model, latent VAE codec, ODE rollout engine, or MPC planner | `folo-world/src/model/` (`blocks.rs`, `memory.rs`, `unet.rs`, `latent.rs`, `dit/`, `value_head.rs`, `mod.rs`), `folo-world/src/vae/` (`config.rs`, `model.rs`, `loss.rs`, `io.rs`, `train.rs`), `flow/` (`mod.rs`, `config.rs`, `shortcut.rs`), `sampler.rs`, `rollout.rs`, `batched_rollout/` (`mod.rs`, `state.rs`, `helpers.rs`), `planner/` (`mod.rs`, `scoring.rs`, `value_bootstrap.rs`, `exhaustive.rs`, `beam.rs`, `cem.rs`, `mppi.rs`), `io.rs`, `train/` (`config.rs`, `batch.rs`, `latent/`, `source.rs`, `memory/`, `trainer/`, `value/`), `eval/` (`mod.rs`, `env.rs`, `dataset.rs`, `accum.rs`) | `folo-world/tests/` (`dit/`, `model_and_sampler/`, `eval_and_rollout.rs`, `memory/`, `io_and_resume.rs`, `latent_trainer.rs`, `self_forcing_curriculum.rs`, `shortcut_and_df.rs`, `convergence.rs`, `gpu.rs`, `vae/`, `batched_rollout/`, `planner/`, `value_head/`); `cargo check --target wasm32-unknown-unknown -p folo-world`; `cargo bench -p folo-world --bench rollout`; `cargo bench -p folo-world --bench latent_rollout`; `cargo bench -p folo-world --bench batched_rollout`; `cargo bench -p folo-world --bench planner` | [WORLD.md](WORLD.md) |
 | change FOLO-Omni (unified Vision + World model, engines, planner, imagination RL, objective, or trainer) | `folo-omni/src/` (`config.rs`, `io.rs`, `model/`, `engine/`, `planner/`, `rl/`, `objective/`, `train/`), wire types in `folo-api/src/omni.rs`, 6-axis suite in `folo-bench/src/omni/`, browser wrapper in `folo-wasm/src/omni/` and `folo-wasm/src/omni_js.rs`, CLI in `folo-cli/src/cli/omni.rs` and `folo-cli/src/omni/` | `folo-omni/tests/` (`model.rs`, `gpu.rs`, `engine_and_planner/`, `rl/`, `train/`); `cargo check --target wasm32-unknown-unknown -p folo-omni`; `cargo bench -p folo-omni --bench omni_speed`; `cargo run --release --bin omni-arena -- --fast-smoke` (in `folo-examples`) | [OMNI.md](OMNI.md) |
+| change RL & agent-generated RL environments | `folo-data/src/world/env/procedural/` (`ProceduralEnvSpec`, `ProceduralEnv`, physics, render), wire types in `folo-api/src/rl.rs`, server service & routes in `folo-server/src/rl/` (`base_models.rs`, `envs.rs`, `generate.rs`, `runs.rs`, `train_exec.rs`, `policies.rs`) and `folo-server/src/routes/rl.rs` (plus `mock/rl/`), CLI in `folo-cli/src/cli/rl.rs` and `folo-cli/src/rl/`, Studio in `web/src/routes/Rl.tsx`, `web/src/routes/rl/`, and `web/src/lib/api/rlTypes.ts`, Desktop in `apps/desktop/src/rl/`, `apps/desktop/src/screens/rl/`, `apps/desktop/src/api/http/rl.rs`, and `apps/desktop/src/api/mock/rl/` | `folo-data/src/world/env/procedural/tests.rs`, `folo-api/src/rl.rs`, `folo-server/tests/rl/`, `web/src/routes/rl/rl.test.tsx`, `apps/desktop/src/app/rl_tests.rs` | [API.md](API.md#reinforcement-learning--agent-generated-environments-apirl), [OMNI.md](OMNI.md#agent-generated-rl-environments--universal-base-model-rl), [CLI.md](CLI.md#reinforcement-learning-folo-rl) |
 | change the loss or assigner | `folo-vision/src/loss/` (`mod.rs`, `assignment.rs`, `terms/`, `device.rs`, `distill/`) and `assign.rs`; the GPU path in `folo-gpu/src/detect.rs` / `distill.rs`, `kernels/detect.rs` / `distill.rs` and the `det_*` / `tal_*` / `kd_*` / `dfl_stats.wgsl` shaders | `folo-vision/tests/train/` (`assign_loss.rs`, `wave7.rs`, `distill.rs`), `folo-vision/tests/gpu/` (`loss.rs`, `loss_math.rs`, `distill.rs`) | [MODEL.md](MODEL.md) §7, §8.9, [VISION.md](VISION.md) |
 | change the `.folo` format | `folo-nn/src/io/` (`safetensors.rs`, `meta.rs`, `file.rs`, `checkpoint.rs`, `export.rs`); the trainer's side in `folo-vision/src/train/checkpoint.rs` | `folo-nn/tests/folo_io/` | [FORMAT.md](FORMAT.md), [NN.md](NN.md) |
 | add a metric | `folo-vision/src/metrics.rs` (`Evaluator`), `cocoeval.rs` for COCOeval numbers | `folo-vision/tests/detect/metrics_coco.rs` | [METRICS.md](METRICS.md) |
@@ -401,9 +403,10 @@ events) and FOLO Desktop share. `codes::CODES` lists every error code with its H
 
 ### folo-server
 axum + tokio, implementing [API.md](API.md): datasets, models, training runs with live SSE metrics, inference, cloud
-compute, agent labeling, vision benchmarks, and world models (`/api/world/*`: episode datasets, training runs with SSE,
-checkpoints, evaluation, interactive rollout sessions and bounded Omni policy experiments). The real
-store's `world/rl/` worker fits a pixel world, freezes it for actor-critic training and tests the
+compute, agent labeling, vision benchmarks, world models (`/api/world/*`: episode datasets, training runs with SSE,
+checkpoints, evaluation, interactive rollout sessions and bounded Omni policy experiments), and reinforcement learning
+with agent-generated procedural environments (`/api/rl/*`, using `folo-omni` for universal base-model RL and policy
+training). The real store's `world/rl/` worker fits a pixel world, freezes it for actor-critic training and tests the
 policy in held-out simulations. Studio and Desktop request snapshots through the same API.
 Handlers sit on a `Store` trait: `MockStore` for `--mock`, `RealStore`
 for the engine, and folo-mcp's HTTP-backed store. The real store trains with folo-vision's `Trainer` on one background

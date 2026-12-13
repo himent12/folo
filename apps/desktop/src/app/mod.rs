@@ -42,6 +42,8 @@ mod playtest_ux_tests;
 mod register;
 mod render;
 #[cfg(test)]
+mod rl_tests;
+#[cfg(test)]
 mod run_actions_compare_tests;
 #[cfg(test)]
 mod run_page_tests;
@@ -115,6 +117,7 @@ actions!(
         GoPlayground,
         GoLabeling,
         GoWorld,
+        GoRl,
         GoSettings,
         ToggleTheme,
         ToggleSidebar,
@@ -141,7 +144,7 @@ pub fn bind_keys(cx: &mut App) {
         "ctrl-k" => OpenPalette, "ctrl-p" => OpenPalette, "ctrl-n" => NewRunAction,
         "ctrl-1" => GoOverview, "ctrl-2" => GoDatasets, "ctrl-3" => GoRuns, "ctrl-4" => GoModels,
         "ctrl-5" => GoBenchmarks, "ctrl-6" => GoPlayground, "ctrl-7" => GoLabeling, "ctrl-8" => GoWorld,
-        "ctrl-," => GoSettings,
+        "ctrl-9" => GoRl, "ctrl-," => GoSettings,
         "ctrl-b" => ToggleSidebar, "ctrl-shift-l" => ToggleTheme, "f11" => ToggleFullscreen,
         "alt-left" => Back, "alt-right" => Forward, "escape" => Dismiss, "ctrl-o" => OpenImage,
         "tab" => FocusNext, "shift-tab" => FocusPrev, "f6" => NextRegion, "shift-f6" => PrevRegion,
@@ -381,6 +384,8 @@ pub struct FoloApp {
     pub bench: crate::bench::BenchState,
     pub label: crate::label::LabelState,
     pub world: crate::world::WorldState,
+    pub rl: crate::rl::RlState,
+    pub rl_goal_input: Entity<TextInput>,
     pub route_pending: Option<Route>,
     pub deleted: navigation::Deleted,
     pub tp_view: usize,
@@ -471,6 +476,11 @@ impl FoloApp {
             r#"{"global":{"best_conf":0.35},"per_class":[{"class":0,"best_conf":0.5}]}"#,
             cx,
             |this, _, _| this.play_thresholds.import_error = None,
+        );
+        let rl_goal_input = sub_input(
+            "Describe the target skills, hazards, or curriculum to generate…",
+            cx,
+            |this, text, _| this.rl.goal = text.to_string(),
         );
         let mut this = Self {
             store: Store::new(api),
@@ -662,6 +672,8 @@ impl FoloApp {
             bench: Default::default(),
             label: Default::default(),
             world: Default::default(),
+            rl: Default::default(),
+            rl_goal_input,
             route_pending: None,
             deleted: Default::default(),
             tp_view: 0,

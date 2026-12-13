@@ -5,7 +5,7 @@ export type RouteName =
   | 'overview' | 'datasets' | 'dataset' | 'label-jobs' | 'label-job'
   | 'runs' | 'run-new' | 'run-compare' | 'run' | 'models' | 'model-compare' | 'model'
   | 'benchmarks' | 'benchmark' | 'bench-entry' | 'bench-compare' | 'bench-loop'
-  | 'playground' | 'world' | 'settings' | 'not-found';
+  | 'playground' | 'world' | 'rl' | 'settings' | 'not-found';
 export interface Route { name: RouteName; params: Record<string, string>; query: URLSearchParams; path: string; }
 export type NavigationGuard = (to: Route, proceed: () => void) => boolean;
 export interface EntryChange { from: number; to: number; traverse: boolean; }
@@ -20,7 +20,7 @@ const table: [RouteName, RegExp, string[]][] = [
   ['bench-entry', /^\/benchmarks\/([^/]+)\/entries\/([^/]+)$/, ['id', 'entryId']],
   ['bench-loop', /^\/benchmarks\/([^/]+)\/loops\/([^/]+)$/, ['id', 'loopId']],
   ['benchmark', /^\/benchmarks\/([^/]+)$/, ['id']],
-  ['playground', /^\/playground$/, []], ['world', /^\/world$/, []], ['settings', /^\/settings$/, []],
+  ['playground', /^\/playground$/, []], ['world', /^\/world$/, []], ['rl', /^\/rl$/, []], ['settings', /^\/settings$/, []],
 ];
 
 const SECTION: Partial<Record<RouteName, string>> = {

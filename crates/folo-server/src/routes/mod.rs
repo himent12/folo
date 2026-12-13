@@ -7,6 +7,7 @@
 //! - `runs`: `/runs*` and `/runs/estimate` with live SSE;
 //! - `bench_label`: `/label/*` and `/bench/*` with live SSE;
 //! - `world`: `/world/*` (envs, datasets, runs + SSE, models, sessions);
+//! - `rl`: `/rl/*` (agents, base models, procedural envs + agent generation + preview, RL runs + SSE, policies);
 //! - `mod.rs`: `/uploads*`, `/cloud/*`, shared response/ETag/SSE helpers, and `404`/`405` fallbacks.
 
 macro_rules! handler {
@@ -90,6 +91,7 @@ macro_rules! handler {
 
 mod assets;
 mod bench_label;
+mod rl;
 mod runs;
 pub(crate) mod system;
 mod world;
@@ -176,6 +178,7 @@ pub fn api() -> Router<AppState> {
         .merge(runs::routes())
         .merge(bench_label::routes())
         .nest("/world", world::routes())
+        .nest("/rl", rl::routes())
         .fallback(api_not_found)
         .method_not_allowed_fallback(method_not_allowed)
 }

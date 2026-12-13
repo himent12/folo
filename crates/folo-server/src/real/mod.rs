@@ -9,6 +9,7 @@
 //! - `throughput.json`: measured throughput table; `uploads/<id>/`, `uploads.json`: upload sessions/fingerprints.
 //! - `cloud/connections.json`, `cloud/instances/`: cloud control plane; `label/<id>/`: labeling; `bench/<id>/`: benches.
 //! - `world/datasets.json`, `world/datasets/`, `world/runs/<id>/`, `world/models/`: world datasets, training runs, and models ([`crate::world`]).
+//! - `rl/base_models.json`, `rl/envs/<id>.json`, `rl/runs/<id>/`, `rl/policies.json`, `rl/policies/`: RL base models, environments, runs, and policies ([`crate::rl`]).
 //!
 //! Files: `mod.rs`, `store.rs`, `datasets.rs`, `registry.rs`, `thumbs.rs`, `deletion.rs`, `training.rs`,
 //! `models.rs`, `uploads.rs`, `gpu_idle.rs`, `tests.rs`.
@@ -39,6 +40,7 @@ use crate::error::{Error, Result};
 use crate::index::Index;
 use crate::label::Labeler;
 use crate::models::Models;
+use crate::rl::RlService;
 use crate::runs::Runs;
 use crate::throughput::Throughput;
 use crate::uploads::Uploads;
@@ -194,12 +196,13 @@ pub struct RealStore {
     labeler: Labeler,
     benches: Option<Benches>,
     worlds: Worlds,
+    rl: RlService,
 }
 
 impl RealStore {
     /// Checks that core subdirectories under `data_dir` are readable directories where they exist.
     pub fn check_layout(data_dir: &Path) -> std::result::Result<(), String> {
-        for name in ["runs", "label", "bench", "datasets", "models", "uploads", "world"] {
+        for name in ["runs", "label", "bench", "datasets", "models", "uploads", "world", "rl"] {
             let p = data_dir.join(name);
             let Ok(meta) = std::fs::metadata(&p) else { continue };
             if !meta.is_dir() {
@@ -294,6 +297,7 @@ impl RealStore {
         let cloud = Arc::new(Cloud::with(&data_dir, providers, tuning));
         cloud.recover_and_reap(&runs);
         let worlds = Worlds::open_with_cloud(&data_dir, Some(cloud.clone()));
+        let rl = RlService::open(&data_dir);
         RealStore {
             labeler: Labeler::open(&data_dir),
             models: Models::new(data_dir.clone()),
@@ -314,6 +318,7 @@ impl RealStore {
             cloud,
             benches,
             worlds,
+            rl,
         }
     }
 
@@ -330,6 +335,7 @@ impl RealStore {
             benches.set_device(&self.device);
         }
         self.worlds.set_device(&self.device);
+        self.rl.set_device(&self.device);
         self
     }
 
@@ -440,6 +446,7 @@ impl Drop for RealStore {
             benches.shutdown();
         }
         self.labeler.shutdown();
+        self.rl.shutdown(None);
         self.worlds.shutdown(None);
         self.runs.shutdown(None);
     }

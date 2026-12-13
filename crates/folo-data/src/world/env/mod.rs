@@ -8,6 +8,7 @@ pub mod flight3d;
 pub mod fps3d;
 pub mod pacman;
 pub mod pong;
+pub mod procedural;
 pub mod racer3d;
 pub mod shooter;
 pub mod snake;
@@ -18,6 +19,13 @@ use crate::synthetic::raster::Canvas;
 use crate::world::boxes::{FrameBox, entities_to_frame_boxes, env_entity_classes, rect_to_frame_box};
 use crate::world::types::{Action, ActionSpace, EntityState, StepInfo, StepOut};
 use serde::{Deserialize, Serialize};
+
+pub use procedural::{
+    ContinuousControlMode, ProceduralActionBinding, ProceduralBackdrop, ProceduralContactEffect,
+    ProceduralContactRule, ProceduralEntitySpec, ProceduralEnv, ProceduralEnvSpec, ProceduralMotion,
+    ProceduralPlayerSpec, ProceduralRole, ProceduralRules, ProceduralShape, ProceduralSpawnRegion,
+    ProceduralTheme, ProceduralWall,
+};
 
 /// Core benchmark built-in synthetic world environment names.
 pub const ENV_NAMES: [&str; 3] = ["arena", "breakout", "drive"];

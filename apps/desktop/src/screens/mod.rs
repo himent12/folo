@@ -7,6 +7,7 @@ pub mod label;
 pub mod models;
 pub mod overview;
 pub mod playground;
+pub mod rl;
 pub mod runs;
 pub mod settings;
 pub mod world;
@@ -291,6 +292,7 @@ impl FoloApp {
         self.clear_bench();
         self.clear_label();
         self.clear_world(cx);
+        self.clear_rl(cx);
         self.run_compare.clear();
         cx.notify();
     }

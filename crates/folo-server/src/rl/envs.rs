@@ -1,0 +1,364 @@
+//! Built-in and procedural RL environment catalog (`/api/rl/envs`): listing, creation, validation,
+//! smoke-testing, instantiation, deterministic PNG previews, and deletion.
+
+use std::path::PathBuf;
+use std::sync::RwLock;
+
+use folo_api::{CreateRlEnvRequest, OmniPlanObjective, RlBaseModelKind, RlEnv, RlEnvDifficulty, RlEnvSource};
+use folo_data::world::{
+    ALL_ENV_NAMES, Action, ActionSpace, EnvConfig, Environment, ProceduralEnv, ProceduralEnvSpec, create_env,
+    env_entity_classes,
+};
+
+use crate::error::{Error, Result};
+use crate::index::write_atomic;
+use crate::store::ImageData;
+use crate::util::{fnv1a, rfc3339, unique_id, unix_now};
+
+use super::{encode_png, err_env_not_found, err_invalid_body, from_data_action_space};
+
+/// Default square resolution for built-in environments listed in `/api/rl/envs`.
+pub const DEFAULT_BUILTIN_RES: u32 = 64;
+/// Default maximum steps per episode for built-in environments.
+pub const DEFAULT_BUILTIN_STEPS: u32 = 128;
+/// Maximum preview rollout steps clamped on `GET /api/rl/envs/{id}/preview?step=`.
+pub const MAX_PREVIEW_STEPS: u32 = 64;
+/// Fixed timestamp for built-in environments so listing order is deterministic.
+const BUILTIN_CREATED: &str = "2026-01-01T00:00:00Z";
+
+/// Manages built-in simulation environments and persisted procedural RL environments under `<data_dir>/rl/envs/`.
+pub struct RlEnvs {
+    dir: PathBuf,
+    saved: RwLock<Vec<RlEnv>>,
+}
+
+impl RlEnvs {
+    /// Opens `<data_dir>/rl/envs/` and loads all persisted custom and agent-generated environments.
+    pub fn open(dir: PathBuf) -> Self {
+        let mut saved = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                match std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<RlEnv>(&b).ok()) {
+                    Some(env) => saved.push(env),
+                    None => tracing::warn!("skipping unreadable RL env {}", path.display()),
+                }
+            }
+        }
+        saved.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
+        Self { dir, saved: RwLock::new(saved) }
+    }
+
+    /// Lists all persisted (newest first) and built-in RL environments.
+    pub fn list(&self) -> Vec<RlEnv> {
+        let mut out = self.saved.read().unwrap_or_else(|p| p.into_inner()).clone();
+        out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
+        out.extend(builtin_envs());
+        out
+    }
+
+    /// Returns one RL environment by id (built-in or persisted).
+    pub fn get(&self, id: &str) -> Result<RlEnv> {
+        if let Some(name) = id.strip_prefix("builtin:") {
+            return builtin_env_meta(name).ok_or_else(|| err_env_not_found(id));
+        }
+        self.saved
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|e| e.id == id)
+            .cloned()
+            .ok_or_else(|| err_env_not_found(id))
+    }
+
+    /// Validates, smoke-tests, and persists a custom procedural RL environment (`POST /api/rl/envs`).
+    pub fn create(&self, req: CreateRlEnvRequest) -> Result<RlEnv> {
+        let mut spec: ProceduralEnvSpec = serde_json::from_value(req.spec)
+            .map_err(|e| err_invalid_body(format!("invalid ProceduralEnvSpec: {e}")))?;
+        if let Some(name) = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            spec.name = name.chars().take(80).collect();
+        }
+        let mut env = ProceduralEnv::new(spec.clone())
+            .map_err(|e| err_invalid_body(format!("invalid env spec: {e}")))?;
+        env.smoke_test(0, 8).map_err(|e| err_invalid_body(format!("environment failed smoke test: {e}")))?;
+
+        let classes = env.class_names().to_vec();
+        let objectives =
+            if req.objectives.is_empty() { derive_default_objectives(&spec) } else { req.objectives };
+        let base_model_kind = req.base_model_id.as_deref().and_then(infer_base_kind);
+        let spec_json = serde_json::to_value(&spec)
+            .map_err(|e| Error::internal(format!("serializing ProceduralEnvSpec: {e}")))?;
+
+        let mut guard = self.saved.write().unwrap_or_else(|p| p.into_inner());
+        let id = self.next_id(&guard, &spec.name);
+        let record = RlEnv {
+            id: id.clone(),
+            name: spec.name.clone(),
+            description: spec.description.clone(),
+            source: RlEnvSource::Custom,
+            difficulty: req.difficulty,
+            base_model_id: req.base_model_id,
+            base_model_kind,
+            rationale: req.rationale,
+            goal: None,
+            generated_by: None,
+            resolution: spec.resolution,
+            fps: spec.fps,
+            max_steps: spec.max_steps,
+            action_space: from_data_action_space(&spec.action_space),
+            classes,
+            objectives,
+            spec: Some(spec_json),
+            preview_url: format!("/api/rl/envs/{id}/preview"),
+            created: rfc3339(unix_now()),
+        };
+        self.write_env(&record)?;
+        guard.push(record.clone());
+        Ok(record)
+    }
+
+    /// Persists an already validated and smoke-tested agent-generated [`RlEnv`].
+    pub(crate) fn save_generated(&self, mut record: RlEnv) -> Result<RlEnv> {
+        let mut guard = self.saved.write().unwrap_or_else(|p| p.into_inner());
+        let id = self.next_id(&guard, &record.name);
+        record.id = id.clone();
+        record.preview_url = format!("/api/rl/envs/{id}/preview");
+        self.write_env(&record)?;
+        guard.push(record.clone());
+        Ok(record)
+    }
+
+    /// Instantiates a live executable [`Environment`] along with its semantic class list and [`RlEnv`] metadata.
+    pub fn instantiate(&self, id: &str) -> Result<(Box<dyn Environment>, Vec<String>, RlEnv)> {
+        if let Some(name) = id.strip_prefix("builtin:") {
+            let meta = builtin_env_meta(name).ok_or_else(|| err_env_not_found(id))?;
+            let env = create_env(
+                name,
+                EnvConfig {
+                    resolution: meta.resolution,
+                    fps: meta.fps,
+                    max_steps: meta.max_steps,
+                    continuous: None,
+                },
+            )
+            .map_err(|e| Error::internal(format!("instantiating built-in env '{name}': {e}")))?;
+            let classes = meta.classes.clone();
+            return Ok((env, classes, meta));
+        }
+
+        let meta = self.get(id)?;
+        let spec_val = meta
+            .spec
+            .clone()
+            .ok_or_else(|| Error::internal(format!("RL environment '{id}' is missing its spec")))?;
+        let spec: ProceduralEnvSpec = serde_json::from_value(spec_val)
+            .map_err(|e| Error::internal(format!("parsing spec of RL environment '{id}': {e}")))?;
+        let proc_env = ProceduralEnv::new(spec)
+            .map_err(|e| Error::internal(format!("building ProceduralEnv '{id}': {e}")))?;
+        let classes = proc_env.class_names().to_vec();
+        Ok((Box::new(proc_env), classes, meta))
+    }
+
+    /// Renders a deterministic preview frame of environment `id` at `seed` after `step.min(64)` steps as PNG.
+    pub fn preview(&self, id: &str, seed: u64, step: u32) -> Result<ImageData> {
+        let (mut env, _, _) = self.instantiate(id)?;
+        render_preview_png(env.as_mut(), seed, step)
+    }
+
+    /// Deletes a saved custom or agent-generated environment (`400 invalid_body` for built-ins).
+    pub fn delete(&self, id: &str) -> Result<()> {
+        if id.starts_with("builtin:") {
+            return Err(err_invalid_body("built-in environments cannot be deleted")
+                .hint("only custom and agent-generated environments can be deleted"));
+        }
+        let mut guard = self.saved.write().unwrap_or_else(|p| p.into_inner());
+        let pos = guard.iter().position(|e| e.id == id).ok_or_else(|| err_env_not_found(id))?;
+        let path = self.dir.join(format!("{id}.json"));
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(Error::io(format!("removing {}: {e}", path.display())));
+        }
+        guard.remove(pos);
+        Ok(())
+    }
+
+    fn next_id(&self, existing: &[RlEnv], name: &str) -> String {
+        let seed = fnv1a(name.as_bytes()) ^ unix_now().to_bits();
+        unique_id("rlenv", seed, |cand| {
+            existing.iter().any(|e| e.id == cand) || self.dir.join(format!("{cand}.json")).exists()
+        })
+    }
+
+    fn write_env(&self, env: &RlEnv) -> Result<()> {
+        let path = self.dir.join(format!("{}.json", env.id));
+        let bytes = serde_json::to_vec_pretty(env)
+            .map_err(|e| Error::internal(format!("serializing {}: {e}", path.display())))?;
+        write_atomic(&path, &bytes).map_err(|e| Error::io(format!("writing {}: {e}", path.display())))
+    }
+}
+
+/// Renders a deterministic PNG preview of any [`Environment`] at `(seed, step)`.
+pub(crate) fn render_preview_png(env: &mut dyn Environment, seed: u64, step: u32) -> Result<ImageData> {
+    let steps = step.min(MAX_PREVIEW_STEPS);
+    let mut out = env.reset(seed);
+    let actions = deterministic_preview_actions(&env.action_space());
+    if !actions.is_empty() {
+        for s in 0..steps {
+            let act = &actions[(s as usize) % actions.len()];
+            out = env.step(act);
+            if out.done.is_done() && s + 1 < steps {
+                out = env.reset(seed.wrapping_add(u64::from(s) + 1));
+            }
+        }
+    }
+    encode_png(&out.frame)
+}
+
+fn deterministic_preview_actions(space: &ActionSpace) -> Vec<Action> {
+    match space {
+        ActionSpace::Discrete { names } => (0..names.len() as u32).map(Action::Discrete).collect(),
+        ActionSpace::Continuous { dim, low, high, .. } => vec![
+            space.default_action(),
+            Action::Continuous((0..*dim).map(|i| 0.5 * high[i]).collect()),
+            Action::Continuous((0..*dim).map(|i| 0.5 * low[i]).collect()),
+            Action::Continuous(
+                (0..*dim).map(|i| if i % 2 == 0 { 0.4 * high[i] } else { 0.4 * low[i] }).collect(),
+            ),
+        ],
+    }
+}
+
+/// Derives object-aware [`OmniPlanObjective`]s from a [`ProceduralEnvSpec`]'s reward rules.
+pub(crate) fn derive_default_objectives(spec: &ProceduralEnvSpec) -> Vec<OmniPlanObjective> {
+    let mut out = vec![OmniPlanObjective::NeuralReward { weight: 1.0 }];
+    let player = spec.player.class_name.clone();
+    if let Some(ref target) = spec.rules.approach_class
+        && spec.rules.approach_weight.abs() > 1e-4
+    {
+        out.push(OmniPlanObjective::Approach {
+            actor_class: player.clone(),
+            target_class: target.clone(),
+            weight: spec.rules.approach_weight.abs().clamp(0.1, 5.0),
+        });
+    }
+    if let Some(ref hazard) = spec.rules.avoid_class
+        && spec.rules.avoid_penalty.abs() > 1e-4
+    {
+        out.push(OmniPlanObjective::Avoid {
+            actor_class: player,
+            hazard_class: hazard.clone(),
+            min_dist_norm: spec.rules.avoid_min_dist.clamp(0.05, 0.8),
+            penalty: spec.rules.avoid_penalty.abs().clamp(0.1, 5.0),
+        });
+    }
+    out
+}
+
+/// Returns metadata for all 10 built-in simulation environments (`builtin:<name>`).
+pub(crate) fn builtin_envs() -> Vec<RlEnv> {
+    ALL_ENV_NAMES.iter().filter_map(|&n| builtin_env_meta(n)).collect()
+}
+
+/// Returns metadata for one built-in simulation environment by bare name (`arena`, `pong`, ...).
+pub(crate) fn builtin_env_meta(name: &str) -> Option<RlEnv> {
+    let canonical = ALL_ENV_NAMES.iter().copied().find(|&n| n.eq_ignore_ascii_case(name))?;
+    let env = create_env(
+        canonical,
+        EnvConfig {
+            resolution: [DEFAULT_BUILTIN_RES, DEFAULT_BUILTIN_RES],
+            max_steps: DEFAULT_BUILTIN_STEPS,
+            ..EnvConfig::default()
+        },
+    )
+    .ok()?;
+    let (display, description, difficulty) = builtin_copy(canonical);
+    let classes: Vec<String> =
+        env_entity_classes(canonical).unwrap_or(&[]).iter().map(|s| (*s).to_string()).collect();
+    let id = format!("builtin:{canonical}");
+    Some(RlEnv {
+        id: id.clone(),
+        name: display.to_string(),
+        description: description.to_string(),
+        source: RlEnvSource::Builtin,
+        difficulty,
+        base_model_id: None,
+        base_model_kind: None,
+        rationale: None,
+        goal: None,
+        generated_by: None,
+        resolution: env.resolution(),
+        fps: env.fps(),
+        max_steps: DEFAULT_BUILTIN_STEPS,
+        action_space: from_data_action_space(&env.action_space()),
+        classes,
+        objectives: vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
+        spec: None,
+        preview_url: format!("/api/rl/envs/{id}/preview"),
+        created: BUILTIN_CREATED.to_string(),
+    })
+}
+
+fn builtin_copy(name: &str) -> (&'static str, &'static str, RlEnvDifficulty) {
+    match name {
+        "arena" => (
+            "Arena",
+            "2D physics arena with a controllable player disc, elastic obstacles, and collectible stars.",
+            RlEnvDifficulty::Easy,
+        ),
+        "breakout" => (
+            "Breakout",
+            "Arcade brick-breaker with paddle control, swept ball collisions, and a persistent brick grid.",
+            RlEnvDifficulty::Medium,
+        ),
+        "drive" => (
+            "Drive",
+            "Top-down continuous steering and throttle driving on a closed track with checkpoints and hazards.",
+            RlEnvDifficulty::Medium,
+        ),
+        "pong" => (
+            "Pong",
+            "Classic paddle rally against an AI opponent with elastic angle deflection.",
+            RlEnvDifficulty::Easy,
+        ),
+        "snake" => (
+            "Snake",
+            "Grid navigation collecting food while avoiding walls and a growing tail.",
+            RlEnvDifficulty::Medium,
+        ),
+        "shooter" => (
+            "Space Shooter",
+            "Top-down arcade shooter dodging incoming waves and firing at moving enemies.",
+            RlEnvDifficulty::Hard,
+        ),
+        "pacman" => (
+            "Maze Chaser",
+            "Corridor maze pellet collection while evading patrolling ghosts.",
+            RlEnvDifficulty::Hard,
+        ),
+        "fps3d" => (
+            "Raycaster 3D Arena",
+            "First-person 3D raycasted corridor navigation and target engagement.",
+            RlEnvDifficulty::Hard,
+        ),
+        "flight3d" => (
+            "3D Flight Rings",
+            "First-person 3D flight control threading through aerial checkpoint rings.",
+            RlEnvDifficulty::Hard,
+        ),
+        "racer3d" => (
+            "3D Pseudo-3D Racer",
+            "High-speed pseudo-3D road racing overtaking traffic around curved horizons.",
+            RlEnvDifficulty::Hard,
+        ),
+        _ => ("Built-in Environment", "Built-in FOLO simulation environment.", RlEnvDifficulty::Medium),
+    }
+}
+
+fn infer_base_kind(base_model_id: &str) -> Option<RlBaseModelKind> {
+    let prefix = base_model_id.split_once(':')?.0;
+    RlBaseModelKind::parse(prefix)
+}

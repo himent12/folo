@@ -242,6 +242,7 @@ impl MockStore {
             }),
             cloud,
             worlds: super::world::MockWorlds::new(),
+            rl: super::rl::MockRl::new(),
         }
     }
 

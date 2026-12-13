@@ -2,6 +2,7 @@
 
 mod backend;
 mod cloud;
+mod rl;
 #[cfg(test)]
 mod tests;
 mod training;
@@ -261,6 +262,7 @@ pub struct MockBackend {
     connections: Mutex<Vec<CloudConnection>>,
     benches: Arc<super::mock_bench::MockBench>,
     worlds: Arc<world::MockWorlds>,
+    rl: Arc<rl::MockRl>,
     faults: Faults,
     run_archs: Mutex<HashMap<String, String>>,
     model_archs: Mutex<HashMap<String, String>>,
@@ -598,6 +600,7 @@ impl MockBackend {
             connections: Mutex::new(vec![runpod_connection()]),
             benches: Arc::new(crate::api::mock_bench::MockBench::new(frozen, now)),
             worlds: world::new_mock_worlds(),
+            rl: rl::MockRl::new(frozen),
             faults: Faults::default(),
             run_archs: Mutex::new(HashMap::from([("run_d204".into(), "folo2-n".into())])),
             model_archs: Mutex::new(HashMap::from([("m_7c12".into(), "folo2-n".into())])),

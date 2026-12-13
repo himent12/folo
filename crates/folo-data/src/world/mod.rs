@@ -29,7 +29,11 @@ pub use dataset::{
     WorldSplitDataset, open_world,
 };
 pub use env::{
-    ALL_ENV_NAMES, ARCADE_ENV_NAMES, ENV_NAMES, EnvConfig, Environment, GAME_3D_ENV_NAMES, create_env,
+    ALL_ENV_NAMES, ARCADE_ENV_NAMES, ContinuousControlMode, ENV_NAMES, EnvConfig, Environment,
+    GAME_3D_ENV_NAMES, ProceduralActionBinding, ProceduralBackdrop, ProceduralContactEffect,
+    ProceduralContactRule, ProceduralEntitySpec, ProceduralEnv, ProceduralEnvSpec, ProceduralMotion,
+    ProceduralPlayerSpec, ProceduralRole, ProceduralRules, ProceduralShape, ProceduralSpawnRegion,
+    ProceduralTheme, ProceduralWall, create_env,
 };
 pub use import::{
     ActionLogMapping, TimestampAlignMode, TimestampUnit, VideoImportConfig, WorldImportConfig,

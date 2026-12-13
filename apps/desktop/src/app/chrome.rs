@@ -17,11 +17,11 @@ use super::{FoloApp, Route, Section, act};
 pub(super) const TITLEBAR: f32 = tsize::TOPBAR;
 const MD_UNDER_BASELINE: f32 = 5.;
 
-fn sidebar_row(id: &'static str, compact: bool) -> folo_ui::Stateful<folo_ui::Div> {
+fn sidebar_row(id: &'static str, compact: bool, dense: bool) -> folo_ui::Stateful<folo_ui::Div> {
     div()
         .id(id)
         .relative()
-        .h(px(tsize::ROW))
+        .h(px(if dense { tsize::ROW_DENSE } else { tsize::ROW }))
         .flex_none()
         .px(px(if compact { 0. } else { 12. }))
         .flex()
@@ -56,7 +56,7 @@ macro_rules! destination {
     };
 }
 
-pub(crate) const MAIN_NAV: [NavEntry; 8] = [
+pub(crate) const MAIN_NAV: [NavEntry; 9] = [
     destination!("Overview", "nav-overview", Overview, "1"),
     destination!("Datasets", "nav-datasets", Datasets, "2"),
     destination!("Runs", "nav-runs", Runs, "3"),
@@ -65,6 +65,7 @@ pub(crate) const MAIN_NAV: [NavEntry; 8] = [
     destination!("Playground", "nav-playground", Playground, "6"),
     destination!("Labeling", "nav-labeling", LabelJobs, "7"),
     destination!("World Models", "nav-world", World, "8"),
+    destination!("RL", "zap", Rl, "9"),
 ];
 pub(crate) const SETTINGS_NAV: NavEntry = destination!("Settings", "settings", Settings, ",");
 
@@ -164,18 +165,19 @@ impl FoloApp {
         } else {
             self.store.runs.ready().map_or(RunsBadge::default(), |r| RunsBadge::of(r))
         };
+        let short = window.viewport_size().height < px(680.);
         let mut items: Vec<AnyElement> = MAIN_NAV
             .into_iter()
             .map(|e| {
                 let sec = e.route.section();
                 let badge = (sec == Section::Runs && counts.total() > 0).then_some(counts);
                 let active = section == sec;
-                self.nav_item(e, active, badge, compact, window, cx)
+                self.nav_item(e, active, badge, compact, short, window, cx)
             })
             .collect();
         // Short windows and the rail get a rule instead of headings to keep full-size targets.
         let tools = items.split_off(4);
-        let labels = !compact && window.viewport_size().height >= px(680.);
+        let labels = !compact && !short;
         let group = |name: &'static str, rows: Vec<AnyElement>, second: bool| {
             div()
                 .flex()
@@ -197,7 +199,7 @@ impl FoloApp {
                 })
                 .children(rows)
         };
-        let settings = self.nav_item(SETTINGS_NAV, section == Section::Settings, None, compact, window, cx);
+        let settings = self.nav_item(SETTINGS_NAV, section == Section::Settings, None, compact, short, window, cx);
         let live_card = live.map(|r| self.live_card(&r, compact, window, cx));
         let brand = self
             .drag_strip("brand", cx)
@@ -262,7 +264,12 @@ impl FoloApp {
             )
     }
 
-    fn sidebar_toggle(&self, compact: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn sidebar_toggle(
+        &self,
+        compact: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = theme(cx);
         let (label, icon_path) = if compact {
             ("Expand sidebar", "icons/sidebar-open.svg")
@@ -301,6 +308,7 @@ impl FoloApp {
         active: bool,
         badge: Option<RunsBadge>,
         compact: bool,
+        dense: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -309,7 +317,7 @@ impl FoloApp {
         let ring = self.ring(&self.fh(id, cx), window);
         let tip_text: SharedString = badge.map_or_else(|| entry.label.into(), |b| b.text(entry.label).into());
         let route = entry.route;
-        let el = sidebar_row(id, compact)
+        let el = sidebar_row(id, compact, dense)
             .accessible(entry.label, AccessibleRole::Link { current: active })
             .when(active, |d| d.bg(t.accent_muted).child(select_bar(&t).top(px(9.)).bottom(px(9.)).w(px(3.))))
             .when(!active, |d| d.hover(|s| s.bg(t.bg_hover)))
@@ -744,6 +752,7 @@ impl FoloApp {
             Route::BenchEntry(b, e) => bench_pair(b, self.bench_entry_name(b, e).into()),
             Route::BenchCompare(b) => bench_pair(b, "Compare".into()),
             Route::LabelJob(id) => pair("Labeling", Route::LabelJobs, self.label_job_name(id).into()),
+            Route::Rl => vec![],
             _ => vec![],
         }
     }
@@ -809,10 +818,14 @@ mod tests {
             let mut h = AppHarness::open_at(width, 620.);
             h.settle();
             let live = h.read(|app| app.store.live_run().unwrap().id.clone());
-            h.click_n(x, 357., 1);
-            h.check_eq(|app| app.route.clone(), Route::World);
+            h.click_n(x, 327., 1);
+            h.check_eq(|app| app.route.clone(), Route::Rl);
             h.settle();
+<<<<<<< HEAD
             h.click_n(x, 500., 1);
+=======
+            h.click_n(x, if width < 1120. { 516. } else { 456. }, 1);
+>>>>>>> 441c79817 (rl: add agent-generated RL environments for any base model)
             h.check_eq(|app| app.route.clone(), Route::Run(live));
             h.settle();
             h.click_n(x, 596., 1);

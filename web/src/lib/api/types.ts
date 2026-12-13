@@ -307,3 +307,4 @@ export interface BenchLoop {
 export interface BenchEventMap { bench: Bench; entry: BenchEntry; loop: BenchLoop; removed: { id: string }; }
 
 export * from './worldTypes';
+export * from './rlTypes';

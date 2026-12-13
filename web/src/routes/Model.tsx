@@ -6,14 +6,16 @@ import Download from '$icons/download';
 import GitCompare from '$icons/git-compare-arrows';
 import Play from '$icons/play';
 import ScanSearch from '$icons/scan-search';
+import Sparkles from '$icons/sparkles';
 import TriangleAlert from '$icons/triangle-alert';
 import { computed, css, effect, MediaQuery, onCleanup, signal, tick } from 'fw';
 import { ApiError } from '$lib/api/client';
 import { fromModelEval } from '$lib/api/evaluation';
 import { hub } from '$lib/api/index';
 import { refreshOnModelsChange } from '$lib/api/models';
+import { hasFeature } from '$lib/api/queue';
 import { Resource } from '$lib/api/resource';
-import type { Dataset, Model as ModelT, Run } from '$lib/api/types';
+import { RL_FEATURE, type Dataset, type Model as ModelT, type Run } from '$lib/api/types';
 import { media } from '$lib/design/tokens';
 import { fallbackNotice, sourceShort, splitWord, type EvalSource } from '$lib/evaluated';
 import { ago, bytes, date, num } from '$lib/format';
@@ -70,13 +72,19 @@ export default function Model() {
   const runId = computed(() => model.data?.run_id ?? null);
   const finetunePath = (mid: string) => `/runs/new?weights=${encodeURIComponent(mid)}`;
   const tryPath = (mid: string) => `/playground?model=${encodeURIComponent(mid)}`;
+<<<<<<< HEAD
   const comparePath = () => `/models/compare?ids=${encodeURIComponent(model.data!.id)}`;
+=======
+  const rlPath = (mid: string) => `/rl?base=${encodeURIComponent(`detect:${mid}`)}`;
+  const hasRl = computed(() => !hub.lacks(RL_FEATURE) && hasFeature(sys.data, RL_FEATURE));
+>>>>>>> 6b7b3e8f5 (rl: add agent-generated RL environments for any base model)
 
   pageCommands((): PageCommand[] => {
     const m = model.data;
     if (!m) return [];
     return [
       ...(m.fused !== true ? [{ id: 'model-finetune', label: `Fine-tune from ${m.name}`, match: ['Fine-tune', 'New run', 'Train'], icon: Play, run: () => router.go(finetunePath(m.id)) }] : []),
+      ...(hasRl.get() ? [{ id: 'model-rl', label: `RL ${m.name}`, match: ['RL this model', 'Reinforcement learning', 'Environments'], icon: Sparkles, run: () => router.go(rlPath(m.id)) }] : []),
       { id: 'model-export', label: `Export ${m.name}`, match: ['Export model', 'ONNX'], icon: Download, run: () => exportOpen.set(true) },
       ...(operatingPoint.get() ? [
         ...(serverCal.get() || canCalibrate.get() ? [{ id: 'model-download-thresholds', label: 'Download calibrated thresholds (JSON)', match: ['thresholds.json', 'per-class'], icon: Download, run: () => void downloadThresholds() }] : []),
@@ -266,12 +274,18 @@ export default function Model() {
             actions={() => phone.current ? (
               <>
                 <Button variant="primary" icon={ScanSearch} aria-label="Try in Playground" href={href(tryPath(m().id))}>Try</Button>
-                <Menu label="More model actions" items={[{ label: 'Compare', icon: GitCompare, href: href(comparePath()) }, ...(m().fused !== true ? [{ label: 'Fine-tune', icon: Play, onclick: () => router.go(finetunePath(m().id)) }] : []), { label: 'Export', icon: Download, onclick: () => exportOpen.set(true) }]} />
+                <Menu label="More model actions" items={[
+                  { label: 'Compare', icon: GitCompare, href: href(comparePath()) },
+                  ...(m().fused !== true ? [{ label: 'Fine-tune', icon: Play, onclick: () => router.go(finetunePath(m().id)) }] : []),
+                  ...(hasRl.get() ? [{ label: 'RL this model', icon: Sparkles, onclick: () => router.go(rlPath(m().id)) }] : []),
+                  { label: 'Export', icon: Download, onclick: () => exportOpen.set(true) },
+                ]} />
               </>
             ) : (
               <>
                 <Button icon={GitCompare} href={href(comparePath())}>Compare</Button>
                 {m().fused !== true ? <Button icon={Play} href={href(finetunePath(m().id))}>Fine-tune</Button> : null}
+                {hasRl.get() ? <Button icon={Sparkles} href={href(rlPath(m().id))}>RL this model</Button> : null}
                 <Button icon={Download} onclick={() => exportOpen.set(true)}>Export</Button>
                 <Button variant="primary" icon={ScanSearch} href={href(tryPath(m().id))}>Try in Playground</Button>
               </>

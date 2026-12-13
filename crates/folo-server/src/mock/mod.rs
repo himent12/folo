@@ -13,6 +13,7 @@ mod cloud;
 mod curve;
 mod datasets;
 mod models;
+mod rl;
 mod runs;
 mod seed;
 mod world;
@@ -62,6 +63,7 @@ pub struct MockStore {
     cloud: MockCloud,
     connections: RwLock<Vec<CloudConnection>>,
     worlds: world::MockWorlds,
+    rl: rl::MockRl,
 }
 
 /// Environment variable that picks the mock GPU's tensor-core state ([`MockTensorCores`]): `on`, `off`, or `none`.
@@ -662,5 +664,8 @@ impl Store for MockStore {
     }
     fn worlds(&self) -> Result<&dyn crate::world::WorldStore> {
         Ok(&self.worlds)
+    }
+    fn rl(&self) -> Result<&dyn crate::rl::RlStore> {
+        Ok(&self.rl)
     }
 }

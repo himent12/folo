@@ -45,7 +45,7 @@ impl WorldModelCols {
         let psnr_w = if wide { 64. } else { 52. };
         let ssim_w = if wide { 60. } else { 52. };
         let fps_w = 46.;
-        let ops_w = 352.;
+        let ops_w = 480.;
         // Inner row width: subtract outer mx(4)*2 + px(12)*2 + panel border (2).
         let inner = (content - 34.).max(0.);
         let model_min = 148.;
@@ -130,8 +130,15 @@ impl FoloApp {
                         let ssim =
                             m.eval.as_ref().map_or_else(|| "–".into(), |e| format!("{:.3}", e.ssim_1step));
                         let fps = m.eval.as_ref().map_or_else(|| "–".into(), |e| format!("{:.0}", e.fps));
-                        let (sel_id, eval_id, f16_id, f32_id, play_id) =
-                            (m.id.clone(), m.id.clone(), m.id.clone(), m.id.clone(), m.id.clone());
+                        let (sel_id, eval_id, f16_id, f32_id, play_id, rl_id) = (
+                            m.id.clone(),
+                            m.id.clone(),
+                            m.id.clone(),
+                            m.id.clone(),
+                            m.id.clone(),
+                            m.id.clone(),
+                        );
+                        let rl_on = self.rl_on();
 
                         let mut ui = self.kit(window, cx);
                         let eval_btn = ui.opt(
@@ -188,6 +195,20 @@ impl FoloApp {
                             is_vae.then_some("Spatial VAE codec — select as Spatial VAE in New World Run"),
                             move |this, _, cx| this.world_open_model_in_playground(play_id.clone(), cx),
                         );
+                        let rl_btn = ui.opt(
+                            &format!("world-model-rl-{}", m.id),
+                            "RL this model",
+                            Btn::Secondary,
+                            Some("icons/zap.svg"),
+                            if is_vae {
+                                Some("Spatial VAE codec")
+                            } else if !rl_on {
+                                Some("Server does not advertise RL")
+                            } else {
+                                None
+                            },
+                            move |this, w, cx| this.open_rl_for_base(format!("world:{rl_id}"), w, cx),
+                        );
 
                         let base_row = hstack(cols.gap)
                             .id(folo_ui::SharedString::from(format!("world-model-row-{}", m.id)))
@@ -227,6 +248,7 @@ impl FoloApp {
                                     .child(eval_btn)
                                     .child(f16_btn)
                                     .child(f32_btn)
+                                    .child(rl_btn)
                                     .child(play_btn),
                             ),
                         );

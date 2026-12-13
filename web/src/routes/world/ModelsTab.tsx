@@ -3,6 +3,7 @@ import Box from '$icons/box';
 import Download from '$icons/download';
 import Gauge from '$icons/gauge';
 import Play from '$icons/play';
+import Sparkles from '$icons/sparkles';
 import Trash2 from '$icons/trash-2';
 import Upload from '$icons/upload';
 import { computed, css, effect, For, onCleanup, signal } from 'fw';
@@ -11,6 +12,7 @@ import type { WorldEvalReport, WorldExportFormat, WorldExportResult, WorldModel 
 import LineChart from '$lib/charts/LineChart';
 import { bytes, compact, ms, num, pct } from '$lib/format';
 import { prefs } from '$lib/prefs';
+import { href } from '$lib/router';
 import Badge from '$lib/ui/Badge';
 import Button from '$lib/ui/Button';
 import Dialog from '$lib/ui/Dialog';
@@ -28,7 +30,7 @@ import HorizonTable from './HorizonTable';
 import { autoSelectFirst, errMsg, formatPsnr, formatWorldSize, ROLLOUT_METRIC_OPTIONS, rowSelectKey } from './worldCanvas';
 
 interface ModelsTabProps {
-  setupAction?: JSX.Element; models: WorldModel[]; loading: boolean; error: unknown;
+  setupAction?: JSX.Element; models: WorldModel[]; loading: boolean; error: unknown; rlEnabled?: boolean;
   onRefresh: () => void; onOpenPlayground: (modelId: string) => void;
 }
 
@@ -149,6 +151,10 @@ export default function ModelsTab(props: ModelsTabProps) {
                               <Button size="sm" icon={Gauge} aria-label={`Evaluate ${m().name}`} disabled={isVae()}
                                 title={isVae() ? 'Spatial VAE codecs cannot be evaluated as world rollouts.' : 'Evaluate'}
                                 loading={evalBusyId.get() === m().id} onclick={() => void runEval(m())} />
+                              {props.rlEnabled && !isVae() ? (
+                                <Button size="sm" variant="ghost" icon={Sparkles} aria-label={`RL ${m().name}`} title="RL this model"
+                                  href={href(`/rl?base=${encodeURIComponent(`world:${m().id}`)}`)} />
+                              ) : null}
                               <Button size="sm" variant="ghost" icon={Upload} disabled={isVae()} aria-label={`Export ${m().name}`} onclick={() => openExport(m())} />
                               <Button size="sm" variant="ghost" icon={Download} aria-label={`Download ${m().name} weights`} disabled={hub.mode === 'mock'}
                                 title={hub.mode === 'mock' ? 'Binary weights download requires a live server.' : undefined}
@@ -173,6 +179,9 @@ export default function ModelsTab(props: ModelsTabProps) {
           return (
             <div class="eval-acts">
               <Button size="sm" icon={Gauge} variant="primary" loading={evalBusyId.get() === m.id} onclick={() => void runEval(m)}>Evaluate</Button>
+              {props.rlEnabled ? (
+                <Button size="sm" icon={Sparkles} href={href(`/rl?base=${encodeURIComponent(`world:${m.id}`)}`)}>RL this model</Button>
+              ) : null}
               <Button size="sm" variant="ghost" icon={Upload} aria-label={`Export ${m.name} from panel`} onclick={() => openExport(m)}>Export</Button>
               <Button size="sm" variant="ghost" icon={Download} aria-label={`Download ${m.name} weights from panel`} disabled={hub.mode === 'mock'}
                 title={hub.mode === 'mock' ? 'Binary weights download requires a live server.' : undefined}

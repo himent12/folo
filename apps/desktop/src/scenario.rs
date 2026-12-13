@@ -37,7 +37,7 @@ pub const ALL: &[&str] = &[
     "bench-new", "bench", "bench+light", "bench+score-key", "bench-plan", "bench-design", "bench-design+proposal",
     "bench-loops", "bench-loop-new", "bench-entry", "bench-entry+light", "bench-entry+bottom",
     "bench-compare", "bench-compare+light", "bench-external", "labeling", "labeling+light", "label-job",
-    "label-job+light", "label-job+edit", "label-job+review", "label-job+image-error", "world", "world+light", "world+empty", "world+episodes", "world+episodes+frame-error", "world+frame-error", "overview+cloud", "runs+cloud", "settings+cloud", "settings+cloud+light",
+    "label-job+light", "label-job+edit", "label-job+review", "label-job+image-error", "world", "world+light", "world+empty", "world+episodes", "world+episodes+frame-error", "world+frame-error", "rl", "rl+light", "rl+empty", "overview+cloud", "runs+cloud", "settings+cloud", "settings+cloud+light",
     "settings+cloud+empty", "settings+cloud+trouble", "settings+cloud+trouble+light", "cloud-connect",
     "cloud-connect+light", "cloud-connect+rejected", "cloud-connect+remote", "cloud-connect+remote+light",
     "cloud-connect+colab", "cloud-connect+colab+light",
@@ -260,6 +260,7 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
         "labeling" => app.route = Route::LabelJobs,
         "label-job" => app.route = Route::LabelJob("lb_4f10".into()),
         "world" => app.route = Route::World,
+        "rl" => app.route = Route::Rl,
         "playground" => app.route = Route::Playground,
         "settings" | "cloud-connect" | "cloud-disconnect" | "cloud-terminate" => {
             (app.route, app.throughput) = (Route::Settings, app.store.api.throughput().into());
@@ -331,6 +332,9 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
                     episodes::preload(app, s.has("frame-error"));
                 }
             }
+        } else if screen == "rl" {
+            preload_system(app);
+            crate::rl::preload_scenario(app);
         }
     }
     match screen {

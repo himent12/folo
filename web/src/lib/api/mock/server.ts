@@ -14,6 +14,7 @@ import { f1 } from '../../bench/score';
 import { CLOUD_SPOT_RESUME_FEATURE, COLAB_SWARM_FEATURE } from '../../cloud';
 import { LABEL_FEATURE } from '../../label';
 import { closeMosaicEpochs, isActiveRunStatus } from '../progress';
+import { RL_FEATURE } from '../rlTypes';
 import { FEATURE_WORLD_MODELS } from '../worldTypes';
 import { compute, REF_CPU, REF_STARTUP_S, referenceRates, referenceSpread, referenceVram } from '$lib/reference';
 import { MockBench } from './bench';
@@ -24,6 +25,7 @@ import { renderImage } from './render';
 import { hash, smoothNoise } from './rng';
 import { badBody, badConfig, byCreatedDesc, checkInt, clamp, conflict, DAY, HOUR, iso, mean, MIN, mustFind, netErr, normPath, notImpl, pageSlice, r1, r2, r3, r4, round, shortId, sleep, UrlCache } from './util';
 import { archInfo, bestOf, epochAt, GPU_NAME, profiles, progressAt, toRun, trainEnd, type RunProfile } from './runs';
+import { MockRl } from './rl';
 import { MockWorld } from './world';
 
 export { sleep } from './util';
@@ -35,7 +37,7 @@ export type Scenario =
   | 'tensor-cores-off' | 'no-tensor-cores' | 'finishing' | 'train-split' | 'no-throughput'
   | 'amp-refused' | 'stale' | 'stale-lists' | 'no-wasm' | 'no-labeling' | 'all-agents'
   | 'no-bench' | 'bench-agent-fails' | 'bench-loop-gen0' | 'bench-failed-only'
-  | 'no-world'
+  | 'no-world' | 'no-rl'
   | 'cloud-none' | 'cloud-off' | 'cloud-trouble' | 'cloud-training' | 'cloud-upload';
 
 /** The `stale` scenario: how long the server answers before it stops. */
@@ -231,7 +233,7 @@ const isLiveInstance = (i: CloudInstance) => i.status !== 'terminated' && i.stat
 
 interface MockState {
   t0: number; runs: RunProfile[]; datasets: MockDatasetSpec[]; nextId: number; queue: string[];
-  throughput: MockThroughput; created: Set<string>; label: MockLabeling; bench: MockBench; world: MockWorld;
+  throughput: MockThroughput; created: Set<string>; label: MockLabeling; bench: MockBench; world: MockWorld; rl: MockRl;
   connections: CloudConnection[]; cloudOn: boolean; unplugged: boolean; ampRefused: boolean;
 }
 
@@ -248,11 +250,17 @@ export class MockServer {
     const bench = new MockBench(t0, { models: () => this.allModels(), datasets: () => this.state.datasets, labeling: label, agents: () => mockAgents(this.scenario === 'all-agents') });
     bench.designFails = scenario === 'bench-agent-fails';
     const cloudOn = !['cloud-off', 'no-throughput'].includes(scenario);
+    const world = new MockWorld(t0, scenario === 'empty');
+    const rl = new MockRl(t0, {
+      detectModels: () => this.allModels(),
+      worldModels: () => world.models(Date.now()),
+      agents: () => mockAgents(true),
+    }, scenario === 'empty', latency === 0);
     this.state = {
       t0, runs, datasets: scenario === 'empty' ? [] : [...specs], nextId: 1,
       queue: runs.filter((p) => p.startedAt === null && !p.terminal).sort((a, b) => a.createdAt - b.createdAt).map((p) => p.id),
       throughput: new MockThroughput(t0), created: new Set(), label, bench,
-      world: new MockWorld(t0, scenario === 'empty'), cloudOn,
+      world, rl, cloudOn,
       connections: cloudOn && !['empty', 'cloud-none'].includes(scenario) ? [seedConnection(t0, scenario === 'cloud-trouble')] : [],
       unplugged: false, ampRefused: false,
     };
@@ -296,6 +304,7 @@ export class MockServer {
   protected labeling = () => this.scenario !== 'no-labeling' && this.scenario !== 'no-throughput';
   protected benching = () => this.scenario !== 'no-bench' && this.labeling();
   protected worldOn = () => this.scenario !== 'no-world' && this.scenario !== 'no-throughput';
+  protected rlOn = () => this.scenario !== 'no-rl' && this.scenario !== 'no-throughput';
 
   // ---------- system ----------
 
@@ -337,6 +346,7 @@ export class MockServer {
           ...(this.labeling() ? [LABEL_FEATURE, 'label_job_expect'] : []),
           ...(this.benching() ? [BENCH_FEATURE, BENCH_GENERATED_FEATURE] : []),
           ...(this.worldOn() ? [FEATURE_WORLD_MODELS] : []),
+          ...(this.rlOn() ? [RL_FEATURE] : []),
           ...(this.state.cloudOn ? ['cloud', CLOUD_SPOT_RESUME_FEATURE, COLAB_SWARM_FEATURE] : []),
         ],
         capabilities: this.capabilities(),

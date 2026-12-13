@@ -15,6 +15,7 @@ mod omni;
 mod output;
 mod output_file;
 mod quantize;
+mod rl;
 mod serve;
 mod serve_lock;
 mod train;
@@ -246,6 +247,7 @@ fn run(cli: Cli, out: Out) -> Result<(), CliError> {
         Command::Label(cmd) => label::run(cmd, out),
         Command::World(args) => world::run(args.command, out),
         Command::Omni(args) => omni::run(args.command, out),
+        Command::Rl(args) => rl::run(args, out),
         Command::Mcp(args) => mcp::mcp(args),
     }
 }
@@ -433,7 +435,7 @@ mod tests {
             d["commands"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
         for want in [
             "serve", "describe", "doctor", "train", "stop", "val", "predict", "export", "quantize", "bench",
-            "dataset", "world", "omni", "mcp",
+            "dataset", "world", "omni", "rl", "mcp",
         ] {
             assert!(names.contains(&want), "{want} missing from {names:?}");
         }
@@ -530,17 +532,24 @@ mod tests {
         }
         let mut found = Vec::new();
         check_cmd(&Cli::command(), &mut found, "");
-        for want in ["folo mcp", "folo train", "folo bench catalog", "folo bench compare", "folo label jobs"]
-        {
+        for want in [
+            "folo mcp",
+            "folo train",
+            "folo bench catalog",
+            "folo bench compare",
+            "folo label jobs",
+            "folo rl",
+        ] {
             assert!(found.contains(&want.to_string()), "{found:?}");
         }
-        assert_eq!(found.len(), 23, "{found:?}");
+        assert_eq!(found.len(), 24, "{found:?}");
         for argv in [
             &["folo", "mcp", "--server", ""][..],
             &["folo", "train", "--data", "d", "--cloud", "cc_1", "--server", ""],
             &["folo", "bench", "catalog", "--server", ""],
             &["folo", "bench", "compare", "bn_1", "be_1", "be_2", "--server", ""],
             &["folo", "label", "jobs", "--server", ""],
+            &["folo", "rl", "agents", "--server", ""],
         ] {
             assert!(Cli::try_parse_from(argv).is_err(), "{argv:?} must fail");
         }

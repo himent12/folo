@@ -39,7 +39,8 @@ fn features(st: &AppState) -> Vec<String> {
         crate::store::FEATURE_THRESHOLD_CALIBRATION,
         crate::store::FEATURE_TRAIN_SCHEDULE_OVERRIDES,
     ];
-    let (labeling, benches) = (st.store.labeler().is_ok(), st.store.benches().is_ok());
+    let (labeling, benches, rl) =
+        (st.store.labeler().is_ok(), st.store.benches().is_ok(), st.store.rl().is_ok());
     let optional = [
         (st.swarm_worker, crate::swarm::PROTOCOL),
         (st.web_wasm, folo_api::FEATURE_WEB_WASM),
@@ -51,6 +52,7 @@ fn features(st: &AppState) -> Vec<String> {
         (benches, folo_api::FEATURE_VISION_BENCH),
         (benches, crate::store::FEATURE_BENCH_UPLOAD_SAFE),
         (benches, crate::store::FEATURE_BENCH_GENERATED_SOURCE),
+        (rl, folo_api::FEATURE_RL),
     ];
     ALWAYS
         .iter()

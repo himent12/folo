@@ -25,12 +25,14 @@ mod dataset;
 mod infer;
 mod label;
 mod omni;
+mod rl;
 mod world;
 pub use bench::*;
 pub use dataset::*;
 pub use infer::*;
 pub use label::*;
 pub use omni::*;
+pub use rl::*;
 pub use world::*;
 
 /// FOLO: a from-scratch, very fast vision framework (YOLO-style detector, training, export, Studio).
@@ -96,6 +98,8 @@ pub enum Command {
     World(WorldArgs),
     /// Unified Vision + World models (`FoloOmniModel`): box-annotated synth, training, temporal detection, rollouts, object-aware MPC planning, 6-axis benchmarks and export.
     Omni(OmniArgs),
+    /// Reinforcement learning and agent-generated RL environments: base models, procedural environments, multi-env RL training, and policies.
+    Rl(RlArgs),
     /// Run a Model Context Protocol server over stdio so agents can drive FOLO.
     Mcp(McpArgs),
 }
@@ -268,6 +272,8 @@ impl_enum_from!(SplitArg => folo_api::Split { Train, Val, Test });
 impl_enum_from!(AgentArg => folo_api::LabelAgentId { Claude, Codex, Antigravity });
 impl_enum_from!(EffortArg => folo_api::LabelEffort { Low, Medium, High });
 impl_enum_from!(ImageStatusArg => folo_api::LabelImageStatus { Pending, Labeling, Labeled, Failed });
+impl_enum_from!(RlEnvSourceArg => folo_api::RlEnvSource { Builtin, Agent, Custom });
+impl_enum_from!(RlPresetArg => folo_api::RlPreset { Fast, Balanced, Sota });
 
 /// Learning-rate decay schedule (`folo train --lr-schedule`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
