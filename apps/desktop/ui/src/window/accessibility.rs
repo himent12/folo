@@ -24,6 +24,7 @@ impl Control {
             AccessibleRole::Button
             | AccessibleRole::IndexedButton { .. }
             | AccessibleRole::Link { .. }
+            | AccessibleRole::StatusLink { .. }
             | AccessibleRole::Toggle { .. } => self.click.is_some(),
             AccessibleRole::ComboBox { enabled, .. } | AccessibleRole::Choice { enabled, .. } => enabled,
             _ => true,

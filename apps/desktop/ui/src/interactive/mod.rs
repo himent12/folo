@@ -129,6 +129,8 @@ pub enum AccessibleRole {
     IndexedButton { number: usize, value: SharedString },
     /// A navigation destination. The flag marks the current page.
     Link { current: bool },
+    /// A link with a changing, public status. The static name stays stable as the readout updates.
+    StatusLink { value: SharedString },
     /// A two-state control.
     Toggle { on: bool },
     /// A keyboard-editable field. The contents are private.

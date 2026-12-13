@@ -121,7 +121,8 @@ css`
     .search:hover { background: var(--bg-hover); }
     .search-label, .search-keys, .shortcuts span { display: none; }
   }
-  @media (max-width: 1023px) and (pointer: coarse) { .search, .shortcuts { width: 44px; height: 44px; justify-content: center; } }
+  @media (pointer: coarse) { .search, .shortcuts { height: 44px; } }
+  @media (max-width: 1023px) and (pointer: coarse) { .search, .shortcuts { width: 44px; justify-content: center; } }
   @media (max-width: 767px) {
     .topbar { container: toolbar / inline-size; padding: 0 var(--space-2) 0 var(--space-4); gap: var(--space-2); }
     .actions { gap: 0; }

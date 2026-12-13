@@ -202,8 +202,9 @@ with the usual Playground settings. When only some classes have positive F1 scor
 use the global cutoff in Playground and in the calibrated JSON you copy.
 
 On Windows, [UI Automation](ui/README.md#windows-ui-automation) exposes the sidebar, named buttons and
-switches, numeric New run fields, and selected sliders, dropdowns and segmented controls. Focus Training
-charts to read the epoch and values. Arrow keys move through measurements and switch metrics. Loss readings
+switches, numeric New run fields, and selected sliders, dropdowns and segmented controls. The **Training run**
+link reads the epoch, progress and time left in either sidebar layout. Last-known progress omits the estimate.
+Focus Training charts to read the epoch and values. Arrow keys move through measurements and switch metrics. Loss readings
 use raw values. On a model, focus the precision–recall chart and use Left and Right to inspect the curve.
 Select a numbered class row to pin its curve. In the confusion matrix, the arrows move between cells and
 announce both class numbers, the count and row percentage. Match these one-based numbers to the visible

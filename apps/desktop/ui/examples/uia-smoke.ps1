@@ -79,6 +79,20 @@ $check = {
         $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
         if ($root.Current.ProcessId -ne $process.Id) { throw "Unexpected window" }
 
+        foreach ($toggle in @("Collapse sidebar", "Expand sidebar")) {
+            $live = Find-DemoControl "Training run"
+            $infoText = Get-DemoValue $live
+            if ($live.Current.ControlType -ne [System.Windows.Automation.ControlType]::Hyperlink -or
+                -not $infoText.Current.IsReadOnly -or
+                $infoText.Current.Value -notmatch '^epoch \d+ of \d+, \d+% complete, .+ left$' -or
+                $live.Current.ItemStatus -notmatch '^epoch \d+ of \d+, \d+% complete, .+ left$') {
+                throw "Training link or progress missing before $toggle"
+            }
+            $null = Get-DemoInvoke $live
+            (Get-DemoInvoke (Find-DemoControl $toggle)).Invoke()
+            if ($toggle -eq "Collapse sidebar") { $null = Find-DemoControl "Expand sidebar" }
+            else { $null = Find-DemoControl "Collapse sidebar" }
+        }
         $chart = Focus-DemoChart "Training charts"
         $readout = Get-DemoValue $chart
         Wait-DemoState { $chart.Current.HasKeyboardFocus -and $readout.Current.Value -match "epoch .*mAP50" } "Chart focus or readout missing"

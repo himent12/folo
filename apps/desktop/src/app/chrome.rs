@@ -92,6 +92,17 @@ fn eta_label(seconds: u64) -> String {
     }
 }
 
+/// Public numbers only. Run names and IDs can contain private information.
+fn live_status(r: &Run, stale: bool) -> SharedString {
+    let prefix = if stale { "Last known, " } else { "" };
+    let mut value = format!("{prefix}epoch {} of {}, {} complete", r.epoch, r.epochs, live_pct(r));
+    if let Some(eta) = sidebar_eta(r, stale) {
+        value.push_str(", ");
+        value.push_str(&eta_label(eta));
+    }
+    value.into()
+}
+
 impl FoloApp {
     // A focus key such as "stop-confirm" or "model-export" can refer to a different
     // record after navigation. Keep this context private, including the connection epoch.
@@ -101,6 +112,8 @@ impl FoloApp {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut scope = DefaultHasher::new();
         self.backend_gen.hash(&mut scope);
+        // Invalidate an old training link when another run takes its place.
+        self.store.live_run().map(|r| &r.id).hash(&mut scope);
         std::mem::discriminant(&self.route).hash(&mut scope);
         match &self.route {
             Route::Dataset(id)
@@ -364,6 +377,9 @@ impl FoloApp {
         let nav = act(move |this, w, cx| this.navigate(Route::Run(id.clone()), w, cx));
         let card = div()
             .id(if compact { "live-rail" } else { "live-mini" })
+            .when(window.accessibility_requested(), |d| {
+                d.accessible("Training run", AccessibleRole::StatusLink { value: live_status(r, stale) })
+            })
             .flex()
             .flex_col()
             .justify_center()
@@ -802,6 +818,21 @@ mod tests {
             h.click_n(x, 596., 1);
             h.check_eq(|app| app.route.clone(), Route::Settings);
         }
+    }
+
+    #[test]
+    fn training_status_exposes_public_progress_and_only_a_fresh_eta() {
+        let mut h = AppHarness::open_at(1280., 800.);
+        h.settle();
+        let mut run = h.read(|app| app.store.live_run().unwrap().clone());
+        run.name = "private-name".into();
+        run.id = "private-id".into();
+        run.eta_s = Some(721.);
+        let status = super::live_status(&run, false);
+        assert!(status.ends_with("% complete, 13m left"));
+        assert!(!status.contains("private"));
+        let stale = super::live_status(&run, true);
+        assert!(stale.starts_with("Last known, epoch ") && stale.ends_with("% complete"));
     }
 
     #[test]
