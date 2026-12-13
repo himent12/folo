@@ -132,10 +132,10 @@ fn csv_jsonl_discrete_continuous_loose_resize_and_timestamp_alignment() {
     assert_eq!((r2.manifest.storage, r2.manifest.resolution), (WorldStorage::Frames, [16, 16]));
     assert_clean(&o2);
     let ds2 = open_world(&o2).unwrap();
-    assert_eq!(
-        ds2.train.get_transitions(0).unwrap().dones,
-        Some(vec![DoneFlag::Running, DoneFlag::Running, DoneFlag::Truncated])
-    );
+    let tr2 = ds2.train.get_transitions(0).unwrap();
+    assert_eq!(tr2.actions_discrete, vec![0, 2, 1]);
+    assert_eq!(tr2.rewards, Some(vec![0.0, 1.5, -0.5]));
+    assert_eq!(tr2.dones, Some(vec![DoneFlag::Running, DoneFlag::Running, DoneFlag::Truncated]));
     assert_eq!(ds2.train.get_meta_json(0).unwrap().as_deref(), Some(r#"{"source":"unit"}"#));
 
     // 3. JSONL continuous arrays (RawRgb24 + CenterCrop) & CSV multi-col continuous (`steer,throttle`).
@@ -611,6 +611,11 @@ fn infer_flip_action_map_and_import_validation_regressions() {
     );
     for (tag, line, want_sub) in [
         ("bl", "{\"id\":\"ep0\",\"frames_dir\":\"frames\",\"actions\":[0,1],\"terminated\":[0]}\n", ""),
+        (
+            "bt",
+            "{\"id\":\"ep0\",\"frames\":[\"frames/000000.png\",\"frames/000001.png\"],\"actions\":[0],\"terminated\":[true],\"truncated\":[\"typo\"]}\n",
+            "truncated[0]",
+        ),
         ("na", "{\"id\":\"ep0\",\"frames_dir\":\"frames\"}\n", ""),
         (
             "cc",
@@ -627,6 +632,25 @@ fn infer_flip_action_map_and_import_validation_regressions() {
             assert!(e.to_string().contains(want_sub));
         }
     }
+    let nf = tmp.join("nf_alias");
+    make_ep(
+        &nf,
+        3,
+        16,
+        16,
+        5,
+        "episodes.jsonl",
+        "{\"id\":\"ep0\",\"meta\":null,\"metadata\":{\"k\":1},\"steps\":[{\"frame\":\"frames/000000.png\",\"action\":0,\"next_frame\":null,\"next_image\":\"frames/000002.png\"}],\"last_frame\":\"frames/000001.png\"}\n",
+    );
+    let onf = tmp.join("onf");
+    import_episodes_jsonl(&nf, &onf, &cfg0).unwrap();
+    let dsnf = open_world(&onf).unwrap();
+    assert_eq!(dsnf.train.get_meta_json(0).unwrap(), None);
+    assert_eq!(dsnf.train.episode_len(0), 2);
+    assert_eq!(
+        dsnf.train.get_frame(0, 1).unwrap().data,
+        folo_data::decode(&std::fs::read(nf.join("frames/000001.png")).unwrap()).unwrap().data
+    );
     assert!(
         VideoImportConfig {
             import: WorldImportConfig { val_fraction: 0.2, ..Default::default() },

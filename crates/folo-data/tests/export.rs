@@ -321,6 +321,22 @@ fn export_voc_modes_zero_based_validation_long_stems_and_dhash_roundtrip() {
     assert!(
         back_zb.report.issues.is_empty() && back_zb.split_sizes() == [3, 0, 1] && back_zb.stats().boxes == 4
     );
+    for split in [Split::Train, Split::Test] {
+        let mut orig: Vec<_> = yolo.split(split).entries().iter().collect();
+        orig.sort_by_key(|e| e.image.to_string_lossy().replace('\\', "/"));
+        for (o, b) in orig.iter().zip(back_zb.split(split).entries()) {
+            let expected: Vec<BBox> = o
+                .boxes
+                .iter()
+                .map(|bx| {
+                    let cname = &yolo.classes[bx.class as usize];
+                    let mapped = back_zb.classes.iter().position(|c| c == cname).unwrap() as u32;
+                    BBox::new(mapped, bx.cx, bx.cy, bx.w, bx.h)
+                })
+                .collect();
+            assert_boxes_close(&expected, &b.boxes, 1e-4);
+        }
+    }
 
     // Invalid inputs rejected before writing.
     let s1 = t.join("y1");
@@ -330,6 +346,10 @@ fn export_voc_modes_zero_based_validation_long_stems_and_dhash_roundtrip() {
         &[("train", "a.png", (16, 16), [50; 3], Some("0 0.5 0.5 0.5 0.5\n"))],
     );
     let ds1 = open(&s1).unwrap();
+    let occ = t.join("v-occ");
+    std::fs::create_dir_all(&occ).unwrap();
+    std::fs::write(occ.join("keep.txt"), "x").unwrap();
+    assert!(export_voc(&ds1, &occ, &VocExportOptions::default()).is_err());
     assert!(
         export_voc(
             &ds1,
@@ -337,6 +357,7 @@ fn export_voc_modes_zero_based_validation_long_stems_and_dhash_roundtrip() {
             &VocExportOptions { splits: vec![Split::Val], ..Default::default() }
         )
         .is_err()
+            && !t.join("v-no-val").exists()
     );
     for bad in ["", " lead", "a\nb", "bad\x01c", "\u{feff}dog"] {
         let mut bd = ds1.clone();
@@ -348,7 +369,10 @@ fn export_voc_modes_zero_based_validation_long_stems_and_dhash_roundtrip() {
     }
     let mut dup = ds1.clone();
     dup.classes = vec!["car".into(), "car".into()];
-    assert!(export_voc(&dup, &t.join("v-dup"), &VocExportOptions::default()).is_err());
+    assert!(
+        export_voc(&dup, &t.join("v-dup"), &VocExportOptions::default()).is_err()
+            && !t.join("v-dup").exists()
+    );
     for bf in ["", " pad", "a\nb", "bad\x07"] {
         assert!(
             export_voc(
@@ -357,16 +381,22 @@ fn export_voc_modes_zero_based_validation_long_stems_and_dhash_roundtrip() {
                 &VocExportOptions { folder: Some(bf.into()), ..Default::default() }
             )
             .is_err()
+                && !t.join("v-bf").exists()
         );
     }
     let mut oob = ds1.clone();
     oob.classes.clear();
-    assert!(export_voc(&oob, &t.join("v-oob"), &VocExportOptions::default()).is_err());
+    assert!(
+        export_voc(&oob, &t.join("v-oob"), &VocExportOptions::default()).is_err()
+            && !t.join("v-oob").exists()
+    );
     let mut nd = ds1.clone();
     let mut e = nd.train.entries()[0].clone();
     e.boxes = vec![BBox::new(0, f32::NAN, 0.5, 0.5, 0.5)];
     nd.train = FileDataset::new(Split::Train, ds1.classes.clone(), vec![e]);
-    assert!(export_voc(&nd, &t.join("v-nan"), &VocExportOptions::default()).is_err());
+    assert!(
+        export_voc(&nd, &t.join("v-nan"), &VocExportOptions::default()).is_err() && !t.join("v-nan").exists()
+    );
 
     // Long colliding stems + leading BOM filename.
     let lb = t.join("long_bom");

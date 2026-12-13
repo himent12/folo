@@ -129,8 +129,9 @@ fn registry_golden_digests_and_byte_exact_determinism() {
             tr.into_iter().map(|o| (o.frame.data, o.reward, o.done)).collect::<Vec<_>>()
         };
         let a = trace(42);
+        let b = trace(43);
         assert_eq!(a, trace(42), "{name} {cont:?} byte-exact determinism");
-        assert_ne!(a, trace(43), "{name} {cont:?} seed divergence");
+        assert!(a.iter().zip(&b).any(|(x, y)| x.0 != y.0), "{name} {cont:?} seed pixel divergence");
     }
 }
 

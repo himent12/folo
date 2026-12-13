@@ -734,7 +734,9 @@ fn rect_loader_geometry_augments_determinism_cache_and_validation() {
         collect(&DataLoader::new_rect(ds.clone(), mk(3, true, CacheMode::Ram), size).unwrap(), 0),
         ref_u8
     );
+    assert_eq!(ref_f32.len(), ref_u8.len());
     for (bf, bu) in ref_f32.iter().zip(&ref_u8) {
+        assert_eq!((bf.images.len(), &bf.targets, &bf.meta), (bu.images_u8.len(), &bu.targets, &bu.meta));
         assert!(
             bf.images.iter().zip(&bu.images_u8).all(|(&f, &u)| f.to_bits() == (u as f32 / 255.0).to_bits())
         );

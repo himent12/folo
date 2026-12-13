@@ -295,7 +295,11 @@ fn merge_remap_filter_and_curation_edge_cases() {
         &[("train", "d.png", (32, 32), [50; 3], Some("0 0.5 0.5 0.0000004 0.0000004\n"))],
     );
     let dst = open(&ty).unwrap();
-    assert_eq!(write_merged(&[&dst], &t.join("tiny_o"), &MergeConfig::default()).unwrap().boxes, 1);
+    let tiny_o = t.join("tiny_o");
+    assert_eq!(write_merged(&[&dst], &tiny_o, &MergeConfig::default()).unwrap().boxes, 1);
+    let reopened = open(&tiny_o).unwrap();
+    assert_eq!(reopened.train.boxes(0).len(), 1);
+    assert!(reopened.train.boxes(0)[0].w > 0.0);
     for bad_box in [BBox::new(0, f32::NAN, 0.5, 0.2, 0.2), BBox::new(0, 0.75, 0.5, 2.0f32.powi(-24), 0.2)] {
         let mut bd = dst.clone();
         let mut e = bd.train.entries()[0].clone();
@@ -426,6 +430,8 @@ fn perceptual_dhash_audit_and_deduplication_policies_and_edge_cases() {
     };
     let prev = write_deduplicated(&dds, &dout, &dry_opts).unwrap();
     assert!(!dout.exists() && prev.dry_run && prev.total_dropped() == 4 && prev.output_splits == [3, 1, 0]);
+    let perc_kept = &prev.groups.iter().find(|g| g.kind == DedupMatchKind::Perceptual).unwrap().kept;
+    assert!(perc_kept.path.ends_with("a_hi.png") && perc_kept.resolution == Some((64, 48)));
     let w_opts = DedupOptions { dry_run: false, ..dry_opts };
     let wr = deduplicate_path(&dsrc, &dout, &w_opts).unwrap();
     assert_eq!((wr.output_splits, &wr.groups), (prev.output_splits, &prev.groups));
@@ -449,6 +455,10 @@ fn perceptual_dhash_audit_and_deduplication_policies_and_edge_cases() {
         )
         .unwrap();
         assert_eq!(r.output_splits, want_splits, "{perc:?} {keep:?} {cross:?}");
+        if perc && matches!((keep, cross), (DedupKeepPolicy::KeepMostBoxes, CrossSplitPolicy::PreferTrain)) {
+            let kept = &r.groups.iter().find(|g| g.kind == DedupMatchKind::Perceptual).unwrap().kept;
+            assert!(kept.path.ends_with("a_lo.jpg") && kept.boxes == 3);
+        }
         if matches!(cross, CrossSplitPolicy::IgnoreSplit) {
             assert_eq!(r.groups.iter().find(|g| g.kind == DedupMatchKind::Exact).unwrap().kept.boxes, 4);
         }

@@ -77,7 +77,7 @@ fn get_opt_array<'a>(
 }
 
 fn first_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
-    keys.iter().find_map(|&k| obj.get(k).and_then(Value::as_str))
+    keys.iter().find_map(|&k| obj.get(k)).and_then(Value::as_str)
 }
 
 struct InlineSteps {
@@ -165,7 +165,8 @@ fn parse_episodes_jsonl_file(
         let id = sanitize_episode_id(&raw_id, raws.len());
         let meta_json = ["meta", "metadata", "info"]
             .iter()
-            .find_map(|&k| obj.get(k).filter(|v| !v.is_null()))
+            .find_map(|&k| obj.get(k))
+            .filter(|v| !v.is_null())
             .map(|v| v.to_string());
 
         if let Some(dir_str) = first_str(obj, &["path", "dir", "episode_dir"]) {
@@ -331,10 +332,10 @@ fn parse_episodes_jsonl_file(
                     {
                         flag = DoneFlag::Terminated;
                     }
-                    if flag == DoneFlag::Running
-                        && let Some(tr) = trunc_arr
+                    if let Some(tr) = trunc_arr
                         && parse_bool_json(&tr[ai])
                             .map_err(|m| lbl_err(jsonl_path, ln, format!("truncated[{ai}]: {m}")))?
+                        && flag == DoneFlag::Running
                     {
                         flag = DoneFlag::Truncated;
                     }

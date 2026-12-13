@@ -446,8 +446,12 @@ impl<'a> CheckCtx<'a> {
             let mut subs = Vec::new();
             for entry in rd {
                 match entry {
-                    Ok(e) if e.path().is_dir() => subs.push(e.path()),
-                    Ok(_) => {}
+                    Ok(e) => {
+                        let p = e.path();
+                        if p.is_dir() {
+                            subs.push(p);
+                        }
+                    }
                     Err(e) => self.push(
                         WorldCheckKind::CorruptEpisode,
                         None,
