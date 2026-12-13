@@ -35,7 +35,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             while (mask != 0u) {
                 let c = (w << 5u) | countTrailingZeros(mask);
                 mask &= mask - 1u;
-                emit_cand(region, at, cap, a, c, DEC[base + c * na]);
+                if (at < cap) { emit_cand(region, at, cap, a, c, DEC[base + c * na]); }
                 at++;
             }
         }
