@@ -188,7 +188,12 @@ pub trait Backend: Send + Sync + 'static {
     #[allow(dead_code)]
     fn run(&self, id: &str) -> ApiResult<Run>;
     fn create_run(&self, config: TrainConfig) -> ApiResult<Run>;
-    fn create_run_with_arch(&self, config: TrainConfig, _arch_override: Option<&str>) -> ApiResult<Run> {
+    fn create_run_with_options(
+        &self,
+        config: TrainConfig,
+        _arch_override: Option<&str>,
+        _max_preempt_retries: Option<u32>,
+    ) -> ApiResult<Run> {
         self.create_run(config)
     }
     fn stop_run(&self, id: &str) -> ApiResult<Run>;

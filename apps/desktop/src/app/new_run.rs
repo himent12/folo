@@ -352,6 +352,7 @@ impl FoloApp {
             advanced: false,
             run_on: None,
             swarm_size: 1,
+            preempt_retries: crate::cloud::DEFAULT_RETRIES,
             offer: None,
             max_hours: folo_api::DEFAULT_MAX_HOURS,
             hours_input,
@@ -657,6 +658,7 @@ impl FoloApp {
 
     pub fn submit_new_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let config = self.form_config(cx);
+        let retries = self.preemption_retries();
         let blocked = self.nr_common_blocked()
             || self.dataset_blocked().is_some()
             || self.nr_weights_gone().is_some()
@@ -674,7 +676,7 @@ impl FoloApp {
         let form_id = form.name.entity_id();
         self.fetch(
             cx,
-            move |api| api.create_run_with_arch(config, model_arch.wire_override()),
+            move |api| api.create_run_with_options(config, model_arch.wire_override(), retries),
             move |this, r, cx| {
                 let mine = this.new_run.as_ref().is_some_and(|f| f.name.entity_id() == form_id);
                 match r {

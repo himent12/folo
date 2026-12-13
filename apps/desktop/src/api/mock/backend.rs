@@ -159,6 +159,7 @@ impl Backend for MockBackend {
             FEATURE_THRESHOLD_CALIBRATION,
             crate::arch::FEATURE_FOLO2_ARCH,
             folo_api::FEATURE_CLOUD,
+            crate::cloud::SPOT_RESUME,
             folo_api::FEATURE_COLAB_SWARM,
             folo_api::FEATURE_WORLD_MODELS,
         ]
@@ -773,8 +774,8 @@ impl Backend for MockBackend {
     }
 
     delegate_mock! {
-        fn create_run(&self, config: TrainConfig) -> Run => call(create_run_inner, config, None);
-        fn create_run_with_arch(&self, config: TrainConfig, arch_override: Option<&str>) -> Run => call(create_run_inner, config, arch_override);
+        fn create_run(&self, config: TrainConfig) -> Run => call(create_run_inner, config, None, None);
+        fn create_run_with_options(&self, config: TrainConfig, arch_override: Option<&str>, retries: Option<u32>) -> Run => call(create_run_inner, config, arch_override, retries);
         fn benchmark(&self, req: &BenchmarkRequest) -> BenchmarkReport => call(benchmark_for, req);
         fn estimate_run(&self, config: &TrainConfig) -> RunEstimate => call(estimate_for, config, None);
         fn estimate_run_with_arch(&self, config: &TrainConfig, arch_override: Option<&str>) -> RunEstimate => call(estimate_for, config, arch_override);

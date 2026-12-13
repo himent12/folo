@@ -541,8 +541,15 @@ impl MockBackend {
         &self,
         config: TrainConfig,
         arch_override: Option<&str>,
+        retries: Option<u32>,
     ) -> ApiResult<Run> {
         self.check()?;
+        if let Some(n) = retries {
+            ensure!(
+                config.compute.is_some() && n <= crate::cloud::MAX_RETRIES,
+                err("invalid_config", "max_preempt_retries requires cloud compute and a value from 0 to 20")
+            );
+        }
         let model_arch = self.check_arch_cloud(&config, arch_override)?;
         let ds = self.fixture(&config.dataset_id)?;
         let target = match &config.compute {

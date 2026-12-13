@@ -13,6 +13,11 @@ use crate::input::TextInput;
 use crate::store::Load;
 use crate::ui::Tone;
 
+/// Per-run recovery limits advertised by the server (docs/CLOUD.md).
+pub const SPOT_RESUME: &str = "cloud_spot_resume";
+pub const DEFAULT_RETRIES: u32 = 3;
+pub const MAX_RETRIES: u32 = 20;
+
 #[derive(Default)]
 pub struct CloudState {
     pub providers: Load<Vec<CloudProvider>>,
@@ -60,6 +65,7 @@ pub enum ComputeField {
     RunOn,
     Gpu,
     StopAfter,
+    Retries,
 }
 
 /// Preselected offer: cheapest startable offer meeting `need` VRAM, else cheapest startable with max VRAM.
@@ -127,6 +133,7 @@ pub fn compute_error_field(e: &ApiError) -> Option<ComputeField> {
         "offer_not_found" | "cloud_refused" => Some(ComputeField::Gpu),
         "connection_not_found" => Some(ComputeField::RunOn),
         "invalid_config" if e.message.contains("max_hours") => Some(ComputeField::StopAfter),
+        "invalid_config" if e.message.contains("max_preempt_retries") => Some(ComputeField::Retries),
         _ => None,
     }
 }
@@ -168,6 +175,20 @@ fn reset_if_failed<T>(load: &mut Load<T>) {
 impl FoloApp {
     pub fn cloud_on(&self) -> bool {
         self.store.features.iter().any(|f| f == folo_api::FEATURE_CLOUD)
+    }
+
+    pub fn cloud_provisions(&self, c: &CloudConnection) -> bool {
+        self.cloud.providers.ready().is_some_and(|ps| ps.iter().any(|p| p.id == c.provider && p.provisions))
+    }
+
+    /// Use the same gate when rendering the field and creating the run. Zero is an explicit opt-out.
+    pub fn preemption_retries(&self) -> Option<u32> {
+        let form = self.new_run.as_ref()?;
+        let connection = self.connection(form.run_on.as_deref()?)?;
+        (self.cloud_on()
+            && self.store.features.iter().any(|f| f == SPOT_RESUME)
+            && self.cloud_provisions(connection))
+        .then_some(form.preempt_retries)
     }
 
     pub fn colab_swarm_available(&self) -> bool {
@@ -836,6 +857,7 @@ mod tests {
             ("cloud_refused", "no capacity", Some(ComputeField::Gpu)),
             ("connection_not_found", "gone", Some(ComputeField::RunOn)),
             ("invalid_config", "max_hours must be from 0.25 to 720", Some(ComputeField::StopAfter)),
+            ("invalid_config", "max_preempt_retries must be in 0..=20", Some(ComputeField::Retries)),
             ("invalid_config", "epochs must be 1..=10000", None),
         ] {
             assert_eq!(compute_error_field(&ApiError::new(code, msg)), want);

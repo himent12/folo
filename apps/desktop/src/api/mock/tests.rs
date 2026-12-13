@@ -84,7 +84,8 @@ fn resolve_matches_trainer_v1_and_v2_defaults() {
         serde_json::json!({ "dataset_id": "ds_8f2c", "name": "v2-created", "batch": 8, "epochs": 10 }),
     )
     .unwrap();
-    let cr = MockBackend::new(0, true).create_run_inner(req, Some("folo2-n")).unwrap().resolved.unwrap();
+    let cr =
+        MockBackend::new(0, true).create_run_inner(req, Some("folo2-n"), None).unwrap().resolved.unwrap();
     assert!(
         (cr.lr0 - folo_nn::optim::AUTO_V2_SCRATCH_LR0).abs() < 1e-12
             && (cr.weight_decay - folo_vision::train::FOLO2_CAUTIOUS_WEIGHT_DECAY).abs() < 1e-12

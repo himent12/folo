@@ -392,11 +392,20 @@ impl HttpBackend {
         Ok(sub)
     }
 
-    fn with_arch_body(config: &TrainConfig, arch: &str) -> ApiResult<serde_json::Value> {
+    fn run_body(
+        config: &TrainConfig,
+        arch: Option<&str>,
+        retries: Option<u32>,
+    ) -> ApiResult<serde_json::Value> {
         let mut body = serde_json::to_value(config)
             .map_err(|e| ApiError::new("bad_request", format!("Could not encode run config: {e}")))?;
         if let Some(obj) = body.as_object_mut() {
-            obj.insert("arch".into(), serde_json::Value::String(arch.into()));
+            if let Some(arch) = arch {
+                obj.insert("arch".into(), arch.into());
+            }
+            if let Some(n) = retries.filter(|_| config.compute.is_some()) {
+                obj.insert("max_preempt_retries".into(), n.into());
+            }
         }
         Ok(body)
     }
@@ -667,11 +676,20 @@ impl Backend for HttpBackend {
         cache.models.clear();
     }
 
-    fn create_run_with_arch(&self, config: TrainConfig, arch_override: Option<&str>) -> ApiResult<Run> {
-        let Some(arch) = arch_override else { return self.create_run(config) };
+    fn create_run_with_options(
+        &self,
+        config: TrainConfig,
+        arch_override: Option<&str>,
+        retries: Option<u32>,
+    ) -> ApiResult<Run> {
+        if arch_override.is_none() && retries.is_none() {
+            return self.create_run(config);
+        }
         let cache_gen = self.arch_gen();
-        let run: Run = self.post("/runs", &Self::with_arch_body(&config, arch)?)?;
-        self.cache_arch(cache_gen, Some(run.id.clone()), run.model_id.clone(), arch.into());
+        let run: Run = self.post("/runs", &Self::run_body(&config, arch_override, retries)?)?;
+        if let Some(arch) = arch_override {
+            self.cache_arch(cache_gen, Some(run.id.clone()), run.model_id.clone(), arch.into());
+        }
         Ok(run)
     }
 
@@ -682,7 +700,7 @@ impl Backend for HttpBackend {
     ) -> ApiResult<RunEstimate> {
         match arch_override {
             None => self.estimate_run(config),
-            Some(arch) => self.post("/runs/estimate", &Self::with_arch_body(config, arch)?),
+            Some(arch) => self.post("/runs/estimate", &Self::run_body(config, Some(arch), None)?),
         }
     }
 

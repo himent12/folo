@@ -95,6 +95,39 @@ pub(super) fn assert_req_line(rx: &Receiver<String>, expected: &str) {
 }
 
 #[test]
+fn preemption_retries_are_only_sent_when_creating_a_supported_cloud_run() {
+    let run = crate::api::mock::MockBackend::new(4200, true).run("run_a19f").unwrap();
+    let created = json("201 Created", &serde_json::to_string(&run).unwrap());
+    let (url, rx) = canned_server(vec![
+        created.clone(),
+        created.clone(),
+        created,
+        json("400 Bad Request", r#"{"code":"invalid_config","message":"test estimate"}"#),
+    ]);
+    let api = HttpBackend::new(&url);
+    let read = |path: &str| {
+        let request = rx.recv().unwrap();
+        assert!(request.starts_with(&format!("POST /api/{path} ")));
+        serde_json::from_str::<serde_json::Value>(request.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let mut config = run.config;
+    config.compute = None;
+    api.create_run_with_options(config.clone(), Some("folo2-n"), Some(0)).unwrap();
+    let local = read("runs");
+    assert_eq!(local["arch"], "folo2-n");
+    assert!(local.get("max_preempt_retries").is_none());
+    config.compute = crate::cloud::form_compute(true, Some("c"), Some("gpu"), 1.);
+    api.create_run_with_options(config.clone(), None, Some(0)).unwrap();
+    let opted_out = read("runs");
+    assert_eq!(opted_out["max_preempt_retries"], 0);
+    assert!(opted_out["compute"].get("max_preempt_retries").is_none());
+    api.create_run_with_options(config.clone(), None, None).unwrap();
+    assert!(read("runs").get("max_preempt_retries").is_none());
+    let _ = api.estimate_run_with_arch(&config, None);
+    assert!(read("runs/estimate").get("max_preempt_retries").is_none());
+}
+
+#[test]
 fn path_segments_are_encoded() {
     assert_eq!(seg("ds_8f2c"), "ds_8f2c");
     assert_eq!(seg("a b/c"), "a%20b%2Fc");

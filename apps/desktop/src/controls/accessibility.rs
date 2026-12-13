@@ -35,6 +35,8 @@ pub(super) fn dropdown(
         "nr-weights" => "Start from",
         "nr-run-on" => "Training location",
         "nr-gpu" => "Cloud GPU",
+        "nr-swarm" => "GPU swarm",
+        "nr-preempt" => "Preemption retries",
         "play-model" => "Model",
         "play-model-b" => "Model B",
         "samples-epoch" => "Sample epoch",
@@ -141,6 +143,9 @@ impl FoloApp {
                 _ => "Cloud connection",
             }
             .into(),
+            "nr-swarm" => format!("{} GPUs", i + 1),
+            "nr-preempt" if i == 0 => "Off".into(),
+            "nr-preempt" => format!("{i} retries"),
             "nr-gpu" => {
                 let id = self.new_run.as_ref()?.run_on.as_ref()?;
                 let list = self.cloud.offers.get(id)?.ready()?;

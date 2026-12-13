@@ -217,6 +217,7 @@ pub struct NewRunForm {
     pub advanced: bool,
     pub run_on: Option<String>,
     pub swarm_size: u32,
+    pub preempt_retries: u32,
     pub offer: Option<String>,
     pub max_hours: f32,
     pub hours_input: Entity<TextInput>,

@@ -51,10 +51,6 @@ impl FoloApp {
             .cloned()
     }
 
-    pub(super) fn cloud_provisions(&self, c: &crate::api::CloudConnection) -> bool {
-        self.cloud.providers.ready().is_some_and(|ps| ps.iter().any(|p| p.id == c.provider && p.provisions))
-    }
-
     fn nr_number_box(
         &self,
         t: &Theme,
