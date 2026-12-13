@@ -564,8 +564,9 @@ fn check_policy_paths(
     if same_target_path(dataset, output) {
         return Err(usage_err("--output must not overwrite --dataset"));
     }
-    let resolved_ds = resolve_target_path(dataset);
-    let ds_root = if resolved_ds.is_dir() { Some(resolved_ds.as_path()) } else { resolved_ds.parent() };
+    // Like locate_world, resolve sidecars beside the supplied manifest, even
+    // when that manifest is a symlink to a file in another directory.
+    let ds_root = if dataset.is_dir() { Some(dataset) } else { dataset.parent() };
     if let Some(root) = ds_root {
         if same_target_path(&root.join("world.yaml"), output) {
             return Err(usage_err("--output must not overwrite --dataset manifest `world.yaml`"));
@@ -625,6 +626,14 @@ mod tests {
             let aliased = link.join("..").join("new").join("..").join("model.folo");
             assert!(same_target_path(&real_weights, &aliased));
             assert!(!same_target_path(&real_weights, &work.join("model.folo")));
+
+            let manifest = work.join("world.yaml");
+            let config = dir.join("world.yaml");
+            let sidecar = work.join("test_boxes.json");
+            std::fs::write(&config, b"stub").unwrap();
+            std::os::unix::fs::symlink(config, &manifest).unwrap();
+            std::fs::write(&sidecar, b"stub").unwrap();
+            assert!(check_policy_paths(&real_weights, None, &manifest, &sidecar).is_err());
         }
 
         #[cfg(windows)]
