@@ -262,6 +262,9 @@ impl FoloApp {
 
     /// Starts Model A (`is_b = false`) or Model B (`is_b = true`) inference on the staged image.
     pub(super) fn start_stage_predict(&mut self, is_b: bool, cx: &mut Context<Self>) {
+        if self.defer_enhanced_prediction() {
+            return;
+        }
         if is_b {
             if !self.play_compare.enabled {
                 return;
@@ -354,7 +357,7 @@ impl FoloApp {
         }
     }
 
-    pub(super) fn run_stage_predict(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn run_stage_predict(&mut self, cx: &mut Context<Self>) {
         self.run_predict(cx);
         if self.play_compare.enabled {
             self.run_predict_b(cx);

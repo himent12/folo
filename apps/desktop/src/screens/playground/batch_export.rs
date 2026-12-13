@@ -117,9 +117,15 @@ pub fn batch_detections_json(
 
 /// Formats completed Playground batch detections as RFC 4180 CSV with LF (`\n`) record endings.
 pub fn batch_detections_csv(entries: &[BatchImageExport<'_>]) -> String {
-    let mut out = String::from("filename,class,confidence,x1,y1,x2,y2,width,height\n");
+    let include_flag = entries.iter().any(|e| e.truncated);
+    let mut out = String::from("filename,class,confidence,x1,y1,x2,y2,width,height");
+    out.push_str(if include_flag { ",truncated\n" } else { "\n" });
     let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
     for entry in entries {
+        if entry.truncated && entry.boxes.is_empty() {
+            push_csv_safe_text(&mut out, entry.filename);
+            out.push_str(",,,,,,,,,true\n");
+        }
         for b in entry.boxes {
             let (s, x1, y1, x2, y2) = (safe_score(b.score), fin(b.x1), fin(b.y1), fin(b.x2), fin(b.y2));
             push_csv_safe_text(&mut out, entry.filename);
@@ -127,9 +133,16 @@ pub fn batch_detections_csv(entries: &[BatchImageExport<'_>]) -> String {
             push_csv_safe_text(&mut out, &box_class_name(b));
             let _ = writeln!(
                 out,
-                ",{s:.4},{x1:.2},{y1:.2},{x2:.2},{y2:.2},{:.2},{:.2}",
+                ",{s:.4},{x1:.2},{y1:.2},{x2:.2},{y2:.2},{:.2},{:.2}{}",
                 (x2 - x1).max(0.0),
-                (y2 - y1).max(0.0)
+                (y2 - y1).max(0.0),
+                if !include_flag {
+                    ""
+                } else if entry.truncated {
+                    ",true"
+                } else {
+                    ",false"
+                }
             );
         }
     }
@@ -384,6 +397,14 @@ mod tests {
                 "\"dir/img, 01.jpg\",class 2,0.0000,50.00,40.00,30.00,60.00,0.00,20.00",
             ]
         );
+        let mut capped = exp("dense.jpg", 640, 480, &p3, &r3);
+        capped.truncated = true;
+        let mut empty = exp("empty.jpg", 640, 480, &p3, &[]);
+        empty.truncated = true;
+        let csv = batch_detections_csv(&[capped, empty]);
+        assert!(csv.starts_with("filename,class,confidence,x1,y1,x2,y2,width,height,truncated\n"));
+        assert!(csv.ends_with("empty.jpg,,,,,,,,,true\n"));
+        assert!(csv.lines().skip(1).all(|row| row.ends_with(",true")));
         let mut capped = exp("dense.jpg", 640, 480, &p3, &r3);
         capped.truncated = true;
         let json = batch_detections_json(None, "model", "id", 0.25, None, None, None, 1, &[capped]).unwrap();

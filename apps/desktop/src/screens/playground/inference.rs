@@ -91,6 +91,7 @@ enum Mode {
 #[derive(Clone, Copy)]
 pub(crate) struct PlayInference {
     pub(super) expanded: bool,
+    resume_on_health: bool,
     mode: Mode,
     size: usize,
     overlap: usize,
@@ -103,6 +104,7 @@ impl Default for PlayInference {
     fn default() -> Self {
         Self {
             expanded: false,
+            resume_on_health: false,
             mode: Mode::Standard,
             size: 2,
             overlap: 2,
@@ -172,6 +174,7 @@ impl PlayInference {
 
     pub(crate) fn standard(&mut self) {
         self.mode = Mode::Standard;
+        self.resume_on_health = false;
     }
 }
 
@@ -202,6 +205,19 @@ impl FoloApp {
         }
     }
 
+    /// A server at the same address may now be a demo. Wait for the new handshake
+    /// before retrying an enhanced request, even if /system still advertises it.
+    pub(crate) fn defer_enhanced_prediction(&mut self) -> bool {
+        if self.play_target.is_none()
+            && self.play_inference.active().is_some()
+            && self.store.health.ready().is_none()
+        {
+            self.play_inference.resume_on_health = true;
+            return true;
+        }
+        false
+    }
+
     /// A reconnect can point to a mock or older server. Discard results from the former method.
     pub(crate) fn reconcile_play_capabilities(&mut self, cx: &mut Context<Self>) {
         if self.simulated_predictions() && self.play_target.take().is_some() {
@@ -217,6 +233,9 @@ impl FoloApp {
         {
             self.play_inference.standard();
             self.refresh_play_inference(cx);
+        } else if self.play_inference.resume_on_health && self.store.health.ready().is_some() {
+            self.play_inference.resume_on_health = false;
+            self.run_stage_predict(cx);
         }
     }
 
@@ -459,11 +478,22 @@ mod tests {
             assert!(app.play_inference.active().is_none());
             app.store.features.push("predict_options".into());
             app.play_inference.mode = Mode::Tta;
+            app.store.health = Load::Loading;
+            assert!(app.defer_enhanced_prediction());
+            app.reconcile_play_capabilities(cx);
+            assert!(app.play_inference.resume_on_health);
+            app.store.health = Load::Ready(health.clone());
+            app.reconcile_play_capabilities(cx);
+            assert!(!app.play_inference.resume_on_health);
+            assert!(app.play_inference.active().is_some());
+            app.store.health = Load::Idle;
+            assert!(app.defer_enhanced_prediction());
             health.mock = true;
             app.store.health = Load::Ready(health);
             app.reconcile_play_capabilities(cx);
             assert!(app.play_inference_unavailable().unwrap().contains("Demo"));
             assert!(app.play_inference.active().is_none());
+            assert!(!app.play_inference.resume_on_health);
             app.store.api = original;
         });
     }

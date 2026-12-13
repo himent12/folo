@@ -567,6 +567,11 @@ impl FoloApp {
         {
             return;
         }
+        if self.defer_enhanced_prediction() {
+            self.play_batch.cancel();
+            self.toast(Tone::Neutral, "Check the server connection before resuming this batch", None, cx);
+            return;
+        }
         let Some(model_id) = self.play_model.clone() else {
             self.play_batch.cancel();
             return;
