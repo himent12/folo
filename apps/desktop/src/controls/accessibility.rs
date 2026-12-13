@@ -143,8 +143,10 @@ impl FoloApp {
                 _ => "Cloud connection",
             }
             .into(),
+            "nr-swarm" if i == 0 => "1 GPU".into(),
             "nr-swarm" => format!("{} GPUs", i + 1),
             "nr-preempt" if i == 0 => "Off".into(),
+            "nr-preempt" if i == 1 => "1 retry".into(),
             "nr-preempt" => format!("{i} retries"),
             "nr-gpu" => {
                 let id = self.new_run.as_ref()?.run_on.as_ref()?;

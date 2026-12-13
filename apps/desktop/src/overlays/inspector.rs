@@ -197,7 +197,7 @@ impl FoloApp {
         }
         let sample_line = sample_ctx.as_ref().map(|(run, view)| {
             let name = self.store.run(run).map_or_else(|| run.clone(), |r| r.name.clone());
-            match (&sample_preds, view) {
+            let (title, mut how) = match (&sample_preds, view) {
                 (Some((epoch, _, _)), SampleView::Both) => (
                     format!("{name} · epoch {epoch}"),
                     format!("Predictions ≥ {conf:.2} solid · labels dashed"),
@@ -209,7 +209,15 @@ impl FoloApp {
                     (format!("{name} · epoch {epoch}"), "Ground-truth labels only".to_string())
                 }
                 (None, _) => (name, "Not one of this run's samples: labels only".to_string()),
+            };
+            if let Some((_, _, samples)) = &sample_set
+                && let Some(smp) = samples.iter().find(|s| s.image_id == meta.id)
+            {
+                let st = crate::screens::runs::samples::analyze_sample(smp, conf);
+                let iou = st.mean_iou.map_or_else(String::new, |v| format!(" · mean IoU {v:.2}"));
+                how.push_str(&format!("\n{} TP · {} FP · {} FN{iou}", st.tp, st.fp, st.fn_count));
             }
+            (title, how)
         });
         let stage = self.inspector_stage(&t, &ds_id, &meta.id, img, dims, &boxes, window, cx);
         let side_meta = if has_sample {

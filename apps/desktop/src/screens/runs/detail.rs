@@ -89,6 +89,7 @@ impl FoloApp {
         };
         self.ensure_run_data(id, cx);
         self.ensure_logs(id, cx);
+        self.ensure_run_preemption(&r, cx);
         if self.evaluated_epoch(&r) > 0 {
             self.ensure_samples(id, cx);
         }

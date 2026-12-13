@@ -237,7 +237,7 @@ impl FoloApp {
                 elapsed,
             ));
         let footer = if stale { None } else { self.system_footer(cx) };
-        let range = (observed > 0 && observed < r.epochs).then(|| {
+        let range = (observed > 0 && extent < r.epochs).then(|| {
             let all = format!("All {}", r.epochs);
             self.kit(window, cx)
                 .seg_bool("ov-x-fit", ["So far", &all], fit, |this, fit| {

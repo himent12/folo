@@ -49,7 +49,10 @@ impl FoloApp {
         {
             return;
         }
-        if self.label_on() && !self.label.jobs_refreshing && (refresh || self.label.jobs.needs_fetch()) {
+        if self.label_on()
+            && self.label.jobs_refreshing.is_none()
+            && (refresh || self.label.jobs.needs_fetch())
+        {
             if self.label.jobs.needs_fetch() {
                 self.label.jobs = Load::Loading;
             }
@@ -241,8 +244,11 @@ impl FoloApp {
             section = section.child(panel(&t).p(px(4.)).grid().grid_cols(cols as u16).children(tiles));
         }
         if !stale.is_empty() {
-            section = section
-                .child(sm(t.warning_text, format!("Could not refresh {}. Retrying…", stale.join(" and "))));
+            let sources = match stale.as_slice() {
+                [a, b, c] => format!("{a}, {b} and {c}"),
+                _ => stale.join(" and "),
+            };
+            section = section.child(sm(t.warning_text, format!("Could not refresh {sources}. Retrying…")));
         }
         Some(section.into_any_element())
     }

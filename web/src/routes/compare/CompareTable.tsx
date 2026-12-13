@@ -111,7 +111,7 @@ export function buildRunCompareCsv(input: RunCompareExportInput): { filenameBase
   push('result', 'Precision (best-F1)', ordered.map((r) => finite(bestEpochVal(r, input.metrics)?.precision)));
   push('result', 'Recall (best-F1)', ordered.map((r) => finite(bestEpochVal(r, input.metrics)?.recall)));
   push('result', 'Best-F1 conf', ordered.map((r) => { const v = bestEpochVal(r, input.metrics); return !v || (v.precision === 0 && v.recall === 0) ? null : finite(v.best_f1_conf); }));
-  for (const [label, fn] of progressRows) push('result', label, ordered.map(fn));
+  for (const [label, fn] of progressRows) push('result', label, ordered.map(fn).map((v) => v === '—' ? null : v));
   for (const [label, fn] of buildCompareSettingRows(input.datasets, input.startOf)) push('setting', label, ordered.map((r) => settingText(fn(r))));
   return { filenameBase: `runs-compare-${ordered[0]?.name ?? 'runs'}-${ordered.length}`, headers, rows };
 }
@@ -173,6 +173,7 @@ export async function copyRunCompareMarkdown(input: RunCompareExportInput): Prom
 
 /** Side-by-side comparison table panel for Compare runs. */
 export default function CompareTable(props: {
+  fill?: (id: string) => string;
   chosen: Run[]; ids: string[]; narrow: boolean; datasets: Resource<Dataset[]>; metrics: Resource<Map<string, RunMetrics>>;
   sameData: boolean; startOf: (r: Run) => string | null; showSame?: boolean; allRuns?: boolean; otherAt?: number;
   baselineId?: string | null; onCopyMarkdown?: () => void; onDownloadCsv?: () => void; copiedMd?: boolean;
@@ -296,7 +297,7 @@ export default function CompareTable(props: {
                 {(r) => (
                   <th scope="col" tabindex={r() === base.get() ? -1 : undefined}>
                     <span class="th">
-                      <span class="th-name" class:truncate={!pairMode.get()} title={pairMode.get() ? undefined : r().name}>{r().name}</span>
+                      <span class="th-name" class:truncate={!pairMode.get()} title={pairMode.get() ? undefined : r().name}>{props.fill ? <i aria-hidden="true" style:background={props.fill(r().id)} /> : null}{r().name}</span>
                       {props.chosen.length > 1 ? (
                         r() === base.get() ? <span class="base-tag">Baseline</span> : (
                           <button type="button" class="set-base" aria-label={`Swap baseline to ${r().name}`} title="Make this run the baseline" onclick={() => setBaseline(r())}><ArrowLeftRight size={12} aria-hidden="true" />Swap</button>
@@ -372,6 +373,7 @@ css`
   .val.whole { white-space: nowrap; }
   .th { display: grid; justify-items: start; color: var(--text-primary); font-size: var(--type-sm-size); }
   .th-name { max-width: 100%; }
+  .th-name i { display: inline-block; vertical-align: middle; width: 16px; height: 4px; margin-right: var(--space-2); border-radius: 2px; box-shadow: inset 0 0 0 1px var(--chart-swatch-edge); }
   .base-tag, .tag { font-size: var(--type-sm-size); font-weight: var(--weight-regular); color: var(--text-tertiary); }
   .tag { display: inline-block; white-space: nowrap; } .two .tag { white-space: normal; }
   .chg-row { display: block; position: relative; }

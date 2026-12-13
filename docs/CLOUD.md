@@ -145,7 +145,9 @@ stopped run shows exactly where it stopped):
   `folo train --cloud <CONNECTION_ID> --max-preempt-retries N`, MCP `train` (`max_preempt_retries`), or
   `POST /api/runs` (`max_preempt_retries`, advertised by `cloud_spot_resume` in `/api/health` `features`; rejected on
   local runs with `invalid_config`). Recovery state (`retries`, `max_retries`, `recovering`, `preempted_instances`) is
-  persisted in `runs/<id>/cloud.json` across restarts and surfaced as `cloud_preemption` on `GET /api/runs/{id}`, in
+  persisted in `runs/<id>/cloud.json` across restarts. Desktop reads the saved limit from run detail,
+  shows **Off** for zero, and updates when a replacement worker starts. The same recovery state is
+  available as `cloud_preemption` on `GET /api/runs/{id}`, in
   MCP `run_status`, and in `folo train --cloud` progress output; a server crash during preemption recovery backoff
   resumes automatically on restart. Automatic resume never runs after a manual termination (`DELETE /api/cloud/instances/{id}` / `folo cloud
   terminate`), a user stop request (`POST /api/runs/{id}/stop` — a stop requested during recovery backoff cancels

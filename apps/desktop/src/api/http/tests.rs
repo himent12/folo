@@ -128,6 +128,18 @@ fn preemption_retries_are_only_sent_when_creating_a_supported_cloud_run() {
 }
 
 #[test]
+fn cloud_retry_status_comes_from_run_detail_and_preserves_zero() {
+    let (url, rx) = canned_server(vec![
+        json("200 OK", r#"{"id":"run","cloud_preemption":{"max_retries":0,"retries":0,"recovering":false}}"#),
+        json("200 OK", r#"{"id":"run"}"#),
+    ]);
+    let api = HttpBackend::new(&url);
+    assert_eq!(api.run_preemption("run").unwrap().unwrap().max_retries, 0);
+    assert!(rx.recv().unwrap().starts_with("GET /api/runs/run "));
+    assert_eq!(api.run_preemption("run").unwrap(), None);
+}
+
+#[test]
 fn path_segments_are_encoded() {
     assert_eq!(seg("ds_8f2c"), "ds_8f2c");
     assert_eq!(seg("a b/c"), "a%20b%2Fc");

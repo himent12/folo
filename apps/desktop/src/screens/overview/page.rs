@@ -108,12 +108,13 @@ impl FoloApp {
             );
             return self.page_frame(&t, header, body, cx);
         }
-        if nothing_yet {
-            let body = self.getting_started(window, cx);
-            return self.page_frame(&t, header, body, cx);
-        }
         self.ensure_overview_work(false, cx);
         let activity = self.overview_work(window, cx);
+        if nothing_yet {
+            // A cloud instance can still be billing after the final run is removed.
+            let body = vstack(16.).children(activity).child(self.getting_started(window, cx));
+            return self.page_frame(&t, header, body, cx);
+        }
         let live = self.store.live_run().cloned();
         let hero = match &live {
             Some(r) => self.live_panel(r, window, cx),

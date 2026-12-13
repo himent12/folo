@@ -383,6 +383,8 @@ describe('runExport, CheckpointCli & Compare export', () => {
     expect(csvText).toContain('setting,Seed,');
     expect(csvText).toContain('result,Epochs,');
     expect(csvText).toContain('result,Duration,');
+    const queued = input.chosen.map((r) => ({ ...r, started: null }));
+    expect(buildRunCompareCsv({ ...input, chosen: queued }).rows.find((row) => row[1] === 'Duration')?.slice(3)).toEqual(queued.map(() => null));
 
     const md = buildRunCompareMarkdown(input);
     expect(md).toContain('# Run comparison');

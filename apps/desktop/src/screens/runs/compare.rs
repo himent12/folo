@@ -645,8 +645,9 @@ impl FoloApp {
                         .into_any_element()
                 } else {
                     let rid = r.id.clone();
-                    ui.sec(&format!("run-cmp-base-{}", r.id), "Make baseline", None, move |this, _, cx| {
-                        this.run_compare_make_baseline(&rid, cx)
+                    ui.sec(&format!("run-cmp-base-{}", r.id), "Make baseline", None, move |this, w, cx| {
+                        this.run_compare_make_baseline(&rid, cx);
+                        this.focus_key_and_reveal(&format!("run-cmp-open-{rid}"), w, cx);
                     })
                     .into_any_element()
                 };

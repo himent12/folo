@@ -28,6 +28,9 @@ pub enum SpotRecoveryState {
     Exhausted,
     NoCheckpoint,
     StoppedDuringRecovery,
+    Disabled,
+    Loading,
+    Unavailable,
     Armed,
     WaitingForCheckpoint,
     NotUsed,
@@ -65,6 +68,9 @@ impl SpotRecoveryStatus {
             S::Exhausted => format!("Exhausted · {}/{m}", self.retries.max(m)),
             S::NoCheckpoint => "No checkpoint yet".into(),
             S::StoppedDuringRecovery => format!("Stopped · {u}/{m}"),
+            S::Disabled => "Off".into(),
+            S::Loading => "Checking…".into(),
+            S::Unavailable => "Unavailable".into(),
             S::Armed => format!("Armed · 0/{m} used"),
             S::WaitingForCheckpoint => format!("Waiting for ckpt · 0/{m}"),
             S::NotUsed => format!("0/{m} used"),
@@ -86,6 +92,9 @@ impl SpotRecoveryStatus {
             S::Exhausted => format!("Automatic checkpoint resume used all {m} retry attempt(s). Synced weights are preserved on disk — use Resume to continue manually."),
             S::NoCheckpoint => "Worker was preempted without a resumable synced checkpoint (weights/last.folo), so automatic resume could not continue.".into(),
             S::StoppedDuringRecovery => "Run ended while automatic preemption recovery was underway; the last synced checkpoint stays on disk.".into(),
+            S::Disabled => "Automatic retries were turned off for this run.".into(),
+            S::Loading => "Checking this run's retry budget.".into(),
+            S::Unavailable => "The server could not confirm this run's retry budget.".into(),
             S::Armed => format!("A synced checkpoint is on disk; if the spot instance is preempted, folo serve auto-resumes up to {m} times."),
             S::WaitingForCheckpoint => format!("Auto-resume (up to {m} retries) activates once the first checkpoint copies back to this server."),
             S::NotUsed => "No spot preemption occurred during this run.".into(),
@@ -173,7 +182,13 @@ impl SpotRecoveryStatus {
                 ),
                 Tone::Neutral,
             ),
-            S::Armed | S::WaitingForCheckpoint | S::NotUsed | S::Unsupported => return None,
+            S::Disabled
+            | S::Loading
+            | S::Unavailable
+            | S::Armed
+            | S::WaitingForCheckpoint
+            | S::NotUsed
+            | S::Unsupported => return None,
         })
     }
 
@@ -277,9 +292,13 @@ pub fn spot_recovery_status(
     provider_provisions: bool,
     logs: Option<&[LogLine]>,
     instances: Option<&[CloudInstance]>,
+    detail: Option<crate::api::RunPreemption>,
 ) -> SpotRecoveryStatus {
     if !provider_provisions {
         return SpotRecoveryStatus::default();
+    }
+    if detail.is_some_and(|d| d.max_retries == 0) {
+        return SpotRecoveryStatus { state: SpotRecoveryState::Disabled, ..Default::default() };
     }
     let parsed = logs.map(parse_preempt_logs).unwrap_or_default();
     let floor = parsed.manual_resume_t.as_deref();
@@ -297,21 +316,32 @@ pub fn spot_recovery_status(
     });
     let err_lower = r.error.as_deref().unwrap_or("").to_ascii_lowercase();
     let exhausted_max = parse_exhausted_max(&err_lower);
-    let max_retries = exhausted_max.or(parsed.max_retries).unwrap_or(DEFAULT_MAX_PREEMPTION_RETRIES);
+    let max_retries = detail
+        .map(|d| d.max_retries)
+        .or(exhausted_max)
+        .or(parsed.max_retries)
+        .unwrap_or(DEFAULT_MAX_PREEMPTION_RETRIES);
     let err_exhausted = r.status == RunStatus::Failed
         && (exhausted_max.is_some() || err_lower.contains("automatic checkpoint resume exhausted"));
     let err_no_ckpt = r.status == RunStatus::Failed
         && ((err_lower.contains("no synced checkpoint") && err_lower.contains("auto-resume"))
             || err_lower.contains("no incomplete training state to auto-resume")
             || err_lower.contains("no incomplete weights/last.folo"));
-    let has_evidence = parsed.attempt.is_some()
+    let reported = detail.map_or(0, |d| d.retries);
+    let has_evidence = reported > 0
+        || parsed.attempt.is_some()
         || parsed.restarted_during_recovery
         || parsed.stopped_during_recovery_log
         || err_exhausted
         || err_no_ckpt
         || err_lower.contains("during preemption recovery");
     let replaced_instances = if has_evidence { ledger_replaced } else { 0 };
-    let retries = parsed.attempt.unwrap_or(0).max(replaced_instances).max(exhausted_max.unwrap_or(0));
+    let retries = parsed
+        .attempt
+        .unwrap_or(0)
+        .max(reported)
+        .max(if detail.is_some() { 0 } else { replaced_instances })
+        .max(exhausted_max.unwrap_or(0));
 
     let has_activity = retries > 0 || parsed.restarted_during_recovery;
     let ended_early = c.ended_in.is_some_and(|p| p < CloudPhase::Training);
@@ -339,7 +369,12 @@ pub fn spot_recovery_status(
     } else if failed_in_recovery {
         SpotRecoveryState::RecoveryFailed
     } else if has_activity {
-        if r.status.is_active() && c.phase < CloudPhase::Training {
+        if r.status.is_active()
+            && (c.phase < CloudPhase::Training
+                || (detail.is_some_and(|d| d.recovering)
+                    && !parsed.confirmed_resumed_after_preempt
+                    && c.phase == CloudPhase::Training))
+        {
             SpotRecoveryState::Recovering
         } else {
             SpotRecoveryState::Recovered
@@ -371,7 +406,32 @@ impl FoloApp {
             .and_then(|ps| ps.iter().find(|p| p.id == c.provider))
             .map_or(c.provider != "remote", |p| p.provisions);
         let logs = self.store.logs.get(&r.id).and_then(|l| l.ready()).map(|h| h.lines.as_slice());
-        spot_recovery_status(r, c, provisions, logs, self.cloud.instances.ready().map(Vec::as_slice))
+        let supported = provisions && self.store.features.iter().any(|f| f == crate::cloud::SPOT_RESUME);
+        let detail = supported.then(|| self.cloud.preemption.ready().copied().flatten()).flatten();
+        let mut status = spot_recovery_status(
+            r,
+            c,
+            provisions,
+            logs,
+            self.cloud.instances.ready().map(Vec::as_slice),
+            detail,
+        );
+        if supported
+            && detail.is_none()
+            && matches!(
+                status.state,
+                SpotRecoveryState::Armed
+                    | SpotRecoveryState::WaitingForCheckpoint
+                    | SpotRecoveryState::NotUsed
+            )
+        {
+            status.state = if self.cloud.preemption.is_loading() {
+                SpotRecoveryState::Loading
+            } else {
+                SpotRecoveryState::Unavailable
+            };
+        }
+        status
     }
 
     pub(super) fn cloud_run_panel(
@@ -587,7 +647,7 @@ mod tests {
         logs: Option<&[LogLine]>,
         inst: Option<&[CloudInstance]>,
     ) -> SpotRecoveryStatus {
-        spot_recovery_status(r, c, true, logs, inst)
+        spot_recovery_status(r, c, true, logs, inst, None)
     }
     fn old_inst(r: &Run, c: &RunCloud, id: &str, hhmm: &str) -> CloudInstance {
         CloudInstance {
@@ -608,9 +668,24 @@ mod tests {
     }
 
     #[test]
+    fn structured_budget_including_off_is_visible_before_logs_arrive() {
+        let (r, mut c) = fixture();
+        c.synced = Some("2026-11-08T07:20:00Z".into());
+        let detail = |max_retries, retries| {
+            let cp = crate::api::RunPreemption { max_retries, retries, recovering: false };
+            spot_recovery_status(&r, &c, true, None, None, Some(cp))
+        };
+        let off = detail(0, 0);
+        assert_eq!(off.fact_value(), "Off");
+        assert!(off.header_badge().is_none() && off.banner().is_none());
+        assert_eq!(detail(7, 0).fact_value(), "Armed · 0/7 used");
+        assert_eq!(detail(7, 2).fact_value(), "Recovered · 2/7 used");
+    }
+
+    #[test]
     fn armed_waiting_unsupported_and_preemption_log_parsing() {
         let (mut r, mut c) = fixture();
-        let remote = spot_recovery_status(&r, &c, false, None, None);
+        let remote = spot_recovery_status(&r, &c, false, None, None, None);
         assert_eq!((remote.state, remote.fact_value()), (S::Unsupported, "Not applicable".into()));
         assert!(remote.banner().is_none() && remote.header_badge().is_none());
 

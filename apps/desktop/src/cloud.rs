@@ -23,6 +23,10 @@ pub struct CloudState {
     pub providers: Load<Vec<CloudProvider>>,
     pub connections: Load<Vec<CloudConnection>>,
     pub instances: Load<Vec<CloudInstance>>,
+    /// Keep just the visible cloud run. A replacement worker or a new phase can change its retry count.
+    preemption_key: Option<(String, RunStatus, CloudPhase, Option<String>)>,
+    preemption_seq: u64,
+    pub preemption: Load<Option<RunPreemption>>,
     pub offers: HashMap<String, Load<CloudOfferList>>,
     pub checking: HashSet<String>,
     pub connect: Option<ConnectForm>,
@@ -189,6 +193,32 @@ impl FoloApp {
             && self.store.features.iter().any(|f| f == SPOT_RESUME)
             && self.cloud_provisions(connection))
         .then_some(form.preempt_retries)
+    }
+
+    /// List and SSE summaries omit the configured retry budget. Refresh from detail on transitions.
+    pub fn ensure_run_preemption(&mut self, r: &Run, cx: &mut Context<Self>) {
+        let Some(c) = &r.cloud else { return };
+        if c.provider == "remote" || !self.store.features.iter().any(|f| f == SPOT_RESUME) {
+            return;
+        }
+        let key = (r.id.clone(), r.status, c.phase, c.instance_id.clone());
+        if self.cloud.preemption_key.as_ref() == Some(&key) && !self.cloud.preemption.needs_fetch() {
+            return;
+        }
+        let id = r.id.clone();
+        self.cloud.preemption_key = Some(key);
+        self.cloud.preemption_seq += 1;
+        let seq = self.cloud.preemption_seq;
+        self.cloud.preemption = Load::Loading;
+        self.fetch(
+            cx,
+            move |api| api.run_preemption(&id),
+            move |this, result, _| {
+                if this.cloud.preemption_seq == seq {
+                    this.cloud.preemption = result.into();
+                }
+            },
+        );
     }
 
     pub fn colab_swarm_available(&self) -> bool {

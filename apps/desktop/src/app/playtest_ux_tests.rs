@@ -574,6 +574,12 @@ fn overview_links_to_active_jobs_and_stops_refreshing_when_the_screen_changes() 
     h.settle();
     h.mutate_settle(|t| t.label_job_mut("lb_4f10").status = LabelJobStatus::Running);
     h.assert_keys(&["ov-work-Labeling-lb_4f10", "ov-work-Benchmark-bn_3c90", "ov-work-Loop-bl_3c10"]);
+    h.mutate_settle(|t| {
+        t.store.datasets = Load::Ready(Vec::new());
+        t.store.runs = Load::Ready(Vec::new());
+        t.store.models = Load::Ready(Vec::new());
+    });
+    h.assert_keys(&["ov-work-Labeling-lb_4f10", "ov-work-Loop-bl_3c10"]);
     h.activate_settle("ov-work-Loop-bl_3c10");
     h.check(|t| t.route == Route::Bench("bn_3c90".into()) && t.bench.tab == BenchTab::Loops);
     let seq = h.read(|t| t.label.jobs_seq);
@@ -582,4 +588,19 @@ fn overview_links_to_active_jobs_and_stops_refreshing_when_the_screen_changes() 
     h.nav(Route::Overview);
     h.activate_settle("ov-work-Labeling-lb_4f10");
     h.check(|t| t.route == Route::LabelJob("lb_4f10".into()));
+}
+
+#[test]
+fn an_intervening_job_edit_does_not_permanently_pause_overview_refreshes() {
+    let mut h = AppHarness::open();
+    h.settle();
+    h.act_settle(|t, cx| {
+        t.refresh_label_jobs(cx);
+        assert_eq!(t.label.jobs_refreshing, Some(t.label.jobs_seq));
+        t.label.jobs_seq += 1;
+    });
+    let seq = h.read(|t| t.label.jobs_seq);
+    h.check(|t| t.label.jobs_refreshing.is_none());
+    h.act_settle(|t, cx| t.ensure_overview_work(true, cx));
+    h.check(|t| t.label.jobs_seq == seq + 1 && t.label.jobs_refreshing.is_none());
 }

@@ -231,13 +231,15 @@ export default function Samples(props: SamplesProps) {
             <div class="grid" ref={gridEl}>
               <For each={shown.get()} key={(s) => s.image_id}>
                 {(s) => (
-                  <button class="cell" style:aspect-ratio={`${s().width} / ${s().height}`} onclick={() => selected.set(s().image_id)} aria-label={`${props.datasetGone ? 'The dataset was removed ' : ''}Open sample ${s().image_id}. ${describe(s())}`}>
-                    {props.datasetGone ? <span class="gone"><ImageOff size={16} strokeWidth={1.75} aria-hidden="true" />The dataset was removed</span>
-                      : <DatasetImage datasetId={s().dataset_id} imageId={s().image_id} width={s().width} height={s().height} thumb={384} boxes={preds(s())} truth={truth(s())} classes={props.classes} compact />}
+                  <button class="cell" onclick={() => selected.set(s().image_id)} aria-label={`${props.datasetGone ? 'The dataset was removed ' : ''}Open sample ${s().image_id}. ${describe(s())}`}>
+                    <span class="sample-image" style:aspect-ratio={`${s().width} / ${s().height}`}>
+                      {props.datasetGone ? <span class="gone"><ImageOff size={16} strokeWidth={1.75} aria-hidden="true" />The dataset was removed</span>
+                        : <DatasetImage datasetId={s().dataset_id} imageId={s().image_id} width={s().width} height={s().height} thumb={384} boxes={preds(s())} truth={truth(s())} classes={props.classes} compact />}
+                    </span>
                     <span class="count num" aria-hidden="true">
-                      {s().fp ? <span>{s().fp} FP</span> : null}
-                      {s().fn ? <span>{s().fn} FN</span> : null}
-                      <span>{s().tp} TP</span>
+                      <span class:matched={s().tp > 0}>{s().tp} TP</span>
+                      {s().fp ? <span class="false">{s().fp} FP</span> : null}
+                      {s().fn ? <span class="missed">{s().fn} FN</span> : null}
                     </span>
                   </button>
                 )}
@@ -278,7 +280,8 @@ css`
   .more:hover { color: var(--text-primary); }
   @media (pointer: coarse) { .more { height: 44px; } }
   .grid :global(.cell-sk) { aspect-ratio: 4 / 3; }
-  .cell { position: relative; display: block; border-radius: var(--radius-md); overflow: hidden; box-shadow: 0 0 0 1px var(--line-subtle); transition: box-shadow var(--dur-fast) var(--ease-standard); }
+  .sample-image { position: relative; display: block; width: 100%; overflow: hidden; }
+  .cell { position: relative; display: flex; flex-direction: column; justify-content: space-between; min-width: 0; border-radius: var(--radius-md); overflow: hidden; box-shadow: 0 0 0 1px var(--line-subtle); transition: box-shadow var(--dur-fast) var(--ease-standard); }
   .cell:hover { box-shadow: 0 0 0 1px var(--line-strong); }
   .cell:focus-visible { outline-offset: 2px; }
   .triage { display: grid; gap: var(--space-2); margin-bottom: var(--space-3); }
@@ -286,7 +289,10 @@ css`
   .filters { justify-content: space-between; }
   .hint, .empty-samples { color: var(--text-secondary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
   .empty-samples { padding: var(--space-3) 0; }
-  .count { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-1); max-width: calc(100% - 8px); position: absolute; right: 4px; bottom: 4px; padding: 1px 6px; border-radius: var(--radius-xs); background: #000000b3; color: #fff; font-size: var(--type-micro-size); /* small: image chip */ line-height: 14px; }
+  .count { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: var(--space-2); width: 100%; padding: var(--space-1); background: var(--bg-panel); color: var(--text-secondary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); font-weight: var(--weight-medium); }
+  .count .matched { color: var(--success-text); }
+  .count .false { color: var(--danger-text); }
+  .count .missed { color: var(--warning-text); }
   .count > span { white-space: nowrap; }
   .none, .gone, .pos { color: var(--text-tertiary); }
   .gone { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-1); width: 100%; height: 100%; padding: var(--space-2); font-size: var(--type-sm-size); text-align: center; background: var(--bg-inset); }

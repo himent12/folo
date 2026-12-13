@@ -238,6 +238,7 @@ fn cloud_instance_link_phases_billing_warnings_silent_worker_ledger_and_spot_pre
             true,
             logs,
             t.cloud.instances.ready().map(Vec::as_slice),
+            Some(t.cloud.preemption.ready().copied().flatten().unwrap()),
         );
         assert_eq!(
             (s.state, s.retries, s.max_retries, s.replaced_instances),
@@ -488,6 +489,26 @@ fn validation_samples_staleness_waiting_live_refresh_evaluated_epoch_and_error_e
             vec![mk_scored(0, "c0", 0.90, 10., 10., 110., 110.)],
         )
     };
+    h.mutate_frame(|t| {
+        put_smp(
+            t,
+            &rid,
+            5,
+            (0..10)
+                .map(|i| {
+                    let mut s = clean();
+                    s.image_id = format!("sample-{i}");
+                    s
+                })
+                .collect(),
+        )
+    });
+    h.assert_keys(&["smp-more", "smp-7"]);
+    assert!(h.keys_with("smp-9").is_empty());
+    h.activate_settle("smp-more");
+    h.assert_keys(&["smp-9"]);
+    h.activate_settle("smp-more");
+    assert!(h.keys_with("smp-9").is_empty());
     let samples = vec![
         clean(),
         mk_sample(

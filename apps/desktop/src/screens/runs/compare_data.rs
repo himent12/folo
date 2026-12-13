@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::{fmt_optimizer_name, head_label, mosaic_label, precision_label};
+use super::fmt_optimizer_name;
 use crate::api::{Optimizer, Run, RunStatus};
 use crate::store::RunData;
 
@@ -228,12 +228,20 @@ pub fn hyperparam_rows_with_arch(
     };
     vec![
         make("Dataset", &|r| (r.config.dataset_id.clone(), dataset_name(r))),
-        make("Architecture", &|r| {
+        make("Model", &|r| {
             let a = arch_of(r).as_str().to_string();
             (a.clone(), a)
         }),
-        make("Image size", &|r| (r.config.imgsz.to_string(), format!("{} px", r.config.imgsz))),
-        make("Batch", &|r| (r.config.batch.to_string(), r.config.batch.to_string())),
+        make("Start from", &|r| {
+            (
+                r.config.weights.clone().unwrap_or_default(),
+                r.config.weights.as_deref().map_or_else(|| "From scratch".into(), &model_name),
+            )
+        }),
+        make("Batch", &|r| {
+            let batch = r.resolved.as_ref().map_or(r.config.batch, |s| s.batch).to_string();
+            (batch.clone(), batch)
+        }),
         make("Effective batch", &|r| {
             let Some(s) = &r.resolved else { return (String::new(), "—".into()) };
             let batch = u64::from(s.batch) * u64::from(s.accumulate);
@@ -243,6 +251,28 @@ pub fn hyperparam_rows_with_arch(
                 batch.to_string()
             };
             (text.clone(), text)
+        }),
+        make("Image size", &|r| (r.config.imgsz.to_string(), format!("{} px", r.config.imgsz))),
+        make("Optimizer", &|r| {
+            let key = match (r.config.optimizer, r.resolved.as_ref().map(|s| s.optimizer)) {
+                (Optimizer::Auto, None) => "Auto:pending".into(),
+                (Optimizer::Auto, Some(opt)) => format!("Auto:{opt:?}"),
+                (Optimizer::Sgd, _) => "Sgd".into(),
+                (Optimizer::Adamw, _) => "Adamw".into(),
+                (Optimizer::Musgd, _) => "Musgd".into(),
+                (other, resolved) => format!("{other:?}:{resolved:?}"),
+            };
+            (key, fmt_optimizer_name(r))
+        }),
+        make("LR", &|r| {
+            let lr0 = r.resolved.as_ref().map_or(r.config.lr0 as f64, |s| s.lr0);
+            let requested = r.config.lr0;
+            let value = if lr0 as f32 == requested {
+                requested.to_string()
+            } else {
+                format!("{lr0} (requested {requested})")
+            };
+            (format!("{lr0:.6e}"), value)
         }),
         make("Warmup", &|r| {
             let Some(s) = &r.resolved else { return (String::new(), "—".into()) };
@@ -263,35 +293,9 @@ pub fn hyperparam_rows_with_arch(
                 .unwrap_or_else(|| "—".into());
             (text.clone(), text)
         }),
-        make("Learning rate", &|r| {
-            let lr0 = r.resolved.as_ref().map_or(r.config.lr0 as f64, |s| s.lr0);
-            (format!("{lr0:.6e}"), crate::ui::fmt_lr(lr0))
-        }),
-        make("Optimizer", &|r| {
-            let key = match (r.config.optimizer, r.resolved.as_ref().map(|s| s.optimizer)) {
-                (Optimizer::Auto, None) => "Auto:pending".into(),
-                (Optimizer::Auto, Some(opt)) => format!("Auto:{opt:?}"),
-                (Optimizer::Sgd, _) => "Sgd".into(),
-                (Optimizer::Adamw, _) => "Adamw".into(),
-                (Optimizer::Musgd, _) => "Musgd".into(),
-                (other, resolved) => format!("{other:?}:{resolved:?}"),
-            };
-            (key, fmt_optimizer_name(r))
-        }),
-        make("Precision", &|r| (r.config.amp.to_string(), precision_label(r.config.amp).into())),
-        make("Head", &|r| (format!("{:?}", r.config.head), head_label(r.config.head).into())),
-        make("Pretrained weights", &|r| {
-            (
-                r.config.weights.clone().unwrap_or_default(),
-                r.config.weights.as_deref().map_or_else(|| "none".into(), &model_name),
-            )
-        }),
         make("Mosaic / mixup", &|r| {
             let a = &r.config.augment;
-            (
-                format!("{}:{}", a.mosaic.to_bits(), a.mixup.to_bits()),
-                format!("{} / {}", mosaic_label(a.mosaic), crate::ui::fmt_aug(a.mixup)),
-            )
+            (format!("{}:{}", a.mosaic.to_bits(), a.mixup.to_bits()), format!("{} / {}", a.mosaic, a.mixup))
         }),
         make("Close mosaic", &|r| {
             let requested = r.config.augment.close_mosaic;
@@ -310,10 +314,32 @@ pub fn hyperparam_rows_with_arch(
             }
             (text.clone(), text)
         }),
+        make("Precision", &|r| {
+            (r.config.amp.to_string(), if r.config.amp { "Mixed precision (f16)" } else { "f32" }.into())
+        }),
+        make("Head", &|r| {
+            (
+                format!("{:?}", r.config.head),
+                if r.config.head == crate::api::Head::O2o {
+                    "End-to-end (no NMS)"
+                } else {
+                    "NMS (one-to-many)"
+                }
+                .into(),
+            )
+        }),
         make("Seed", &|r| (r.config.seed.to_string(), r.config.seed.to_string())),
         make("Device", &|r| {
             let d = if r.device.is_empty() { r.config.device.clone() } else { r.device.clone() };
-            (d.clone(), d)
+            let display = if let Some(name) = d.strip_suffix(" (cpu)") {
+                format!(
+                    "{} (CPU)",
+                    name.strip_prefix("Intel(R) ").or_else(|| name.strip_prefix("AMD ")).unwrap_or(name)
+                )
+            } else {
+                crate::ui::device_label(&d)
+            };
+            (d, display)
         }),
     ]
 }
@@ -356,8 +382,8 @@ mod tests {
         assert!(
             same_dataset(&pair)
                 && !find("Dataset").differs
-                && find("Architecture").differs
-                && find("Architecture").off_base == [false, true]
+                && find("Model").differs
+                && find("Model").off_base == [false, true]
                 && find("Precision").values == ["mixed (f16)", "f32"]
         );
         assert!(

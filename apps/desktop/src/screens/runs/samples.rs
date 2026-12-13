@@ -284,8 +284,10 @@ impl FoloApp {
                 let counts = count_sample_filters(&analyzed);
                 let matched = filter_and_sort_samples(analyzed, active_filter, active_sort);
                 let matched_total = matched.len();
+                const FIRST: usize = 8;
+                let limit = if self.sample_show_all { matched_total } else { FIRST };
                 let shown_samples: Vec<_> =
-                    matched.into_iter().take(8).map(|(_, smp, st)| (smp.clone(), st)).collect();
+                    matched.into_iter().take(limit).map(|(_, smp, st)| (smp.clone(), st)).collect();
 
                 let filter_chips: Vec<AnyElement> = [
                     (
@@ -495,11 +497,23 @@ impl FoloApp {
                     SampleView::Truth => format!("ground-truth labels · error badges at score ≥ {conf:.2}"),
                     SampleView::Both => format!("ground truth and predictions with score ≥ {conf:.2}"),
                 };
+                let expand = (matched_total > FIRST).then(|| {
+                    let label = if self.sample_show_all {
+                        "Show fewer".into()
+                    } else {
+                        format!("Show all {matched_total} samples")
+                    };
+                    self.ui_ctx(window, cx).sec("smp-more", &label, None, |app, _, cx| {
+                        app.sample_show_all = !app.sample_show_all;
+                        cx.notify();
+                    })
+                });
                 vstack(8.)
                     .pad(16.)
                     .children(error_bar)
                     .children(empty_filter)
                     .children(rows)
+                    .children(expand)
                     .child(
                         hbetween(12.)
                             .child(

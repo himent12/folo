@@ -2,7 +2,7 @@
 
 use folo_ui::{ClipboardItem, Context};
 
-use super::compare_data::{HyperparamRow, hyperparam_rows_with_arch, same_dataset};
+use super::compare_data::{HyperparamRow, best_map_winners, hyperparam_rows_with_arch, same_dataset};
 use super::duration_of;
 use super::export::run_export_filename;
 use crate::api::{Run, ValMetrics, time};
@@ -14,6 +14,7 @@ struct Report {
     results: Vec<(&'static str, Vec<String>)>,
     settings: Vec<HyperparamRow>,
     same_data: bool,
+    winners: Vec<bool>,
 }
 
 fn metric(value: Option<f32>) -> String {
@@ -94,6 +95,7 @@ impl FoloApp {
             results,
             settings: self.comparison_settings(runs),
             same_data: same_dataset(runs),
+            winners: best_map_winners(runs),
         }
     }
 
@@ -131,6 +133,11 @@ fn csv_row(out: &mut String, lead: [&str; 3], values: &[String]) {
     out.push_str("\r\n");
 }
 
+fn report_cell(s: &str) -> String {
+    // Brackets stay escaped, so parentheses in plain text and batch notes are safe.
+    escape_md_cell(s).replace(r"\(", "(").replace(r"\)", ")")
+}
+
 fn md_row(out: &mut String, label: &str, values: &[String], highlight: &[bool]) {
     out.push_str("| ");
     out.push_str(label);
@@ -140,7 +147,7 @@ fn md_row(out: &mut String, label: &str, values: &[String], highlight: &[bool]) 
         let mark = if bold { "**" } else { "" };
         out.push(' ');
         out.push_str(mark);
-        out.push_str(&if v.is_empty() { "—".to_string() } else { escape_md_cell(v) });
+        out.push_str(&if v.is_empty() { "—".to_string() } else { report_cell(v) });
         out.push_str(mark);
         out.push_str(" |");
     }
@@ -164,6 +171,14 @@ impl Report {
 
     fn markdown(&self) -> String {
         let mut out = String::from("# Run comparison\n");
+        if let Some(first) = self.columns.first() {
+            let name = first.strip_suffix(" (baseline)").unwrap_or(first);
+            out.push_str(&format!(
+                "\n{} runs · **{}** is the baseline.\n",
+                self.columns.len(),
+                report_cell(name)
+            ));
+        }
         if !self.same_data {
             out.push_str(
                 "\n> These runs use different datasets. Compare mAP and loss only within the same dataset.\n",
@@ -176,7 +191,17 @@ impl Report {
         };
         header(&mut out, "Results", "Measure");
         for (name, values) in &self.results {
-            md_row(&mut out, name, values, &[]);
+            if matches!(*name, "Best mAP50-95" | "Precision (best-F1)" | "Recall (best-F1)" | "Best-F1 conf")
+            {
+                let scores: Vec<_> = values
+                    .iter()
+                    .map(|v| v.parse::<f32>().map_or_else(|_| v.clone(), |x| format!("{x:.3}")))
+                    .collect();
+                let highlights: &[bool] = if *name == "Best mAP50-95" { &self.winners } else { &[] };
+                md_row(&mut out, name, &scores, highlights);
+            } else {
+                md_row(&mut out, name, values, &[]);
+            }
         }
         for (changed, title) in [(true, "Configuration differences"), (false, "Identical settings")] {
             let mut rows = self.settings.iter().filter(|r| r.differs == changed).peekable();
@@ -252,15 +277,16 @@ mod tests {
         let mut h = AppHarness::open();
         h.drive_settle(|app, w, cx| app.open_run_compare(Some("run_52e8"), w, cx));
         h.assert_keys(&["run-cmp-save-csv", "run-cmp-copy-md"]);
+        let second = h.read(|app| app.run_compare.ids[1].clone());
+        h.activate_settle(&format!("run-cmp-base-{second}"));
+        h.assert_focused(&format!("run-cmp-open-{second}"));
         h.drive(|app, _, cx| {
-            let second = app.run_compare.ids[1].clone();
-            app.run_compare_make_baseline(&second, cx);
             let mut runs: Vec<_> =
                 app.run_compare.ids.iter().map(|id| app.store.run(id).unwrap().clone()).collect();
             app.export_run_comparison(true, cx);
             let md = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
             assert_eq!(md, app.run_report(&runs).markdown());
-            assert!(md.contains(&format!("| Measure | {} |", escape_md_cell(&column_names(&runs)[0]))));
+            assert!(md.contains(&format!("| Measure | {} |", report_cell(&column_names(&runs)[0]))));
             assert_eq!(runs[0].id, second);
             runs.truncate(2);
             for run in &mut runs {

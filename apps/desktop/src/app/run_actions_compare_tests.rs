@@ -347,7 +347,7 @@ fn run_compare_routing_pinning_hyperparams_controls_tooltips_and_viewports() {
     let selected: Vec<_> =
         defaults.iter().filter_map(|id| runs.iter().find(|r| &r.id == id).cloned()).collect();
     let rows = hyperparam_rows(&selected, |r| r.config.dataset_id.clone(), |m| m.to_string());
-    assert!(["Architecture", "Learning rate", "Batch"].iter().all(|l| rows.iter().any(|r| r.label == *l)));
+    assert!(["Model", "LR", "Batch"].iter().all(|l| rows.iter().any(|r| r.label == *l)));
     let _ = same_dataset(&selected);
     let (mut r_a, mut r_b) = (selected[0].clone(), selected[0].clone());
     (r_a.config.dataset_id, r_b.config.dataset_id) = ("ds_one".into(), "ds_two".into());
@@ -359,7 +359,7 @@ fn run_compare_routing_pinning_hyperparams_controls_tooltips_and_viewports() {
     let canon = hyperparam_rows(&[r_a, r_b], |_| "same-name".into(), |m| m.to_string());
     let ds_row = canon.iter().find(|r| r.label == "Dataset").unwrap();
     assert!(ds_row.differs && ds_row.off_base == [false, true]);
-    assert!(!canon.iter().find(|r| r.label == "Learning rate").unwrap().differs);
+    assert!(!canon.iter().find(|r| r.label == "LR").unwrap().differs);
     assert!(!canon.iter().find(|r| r.label == "Optimizer").unwrap().differs);
     assert_eq!(
         (compare_best_badge_label(true), compare_best_badge_label(false)),

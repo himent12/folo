@@ -584,6 +584,7 @@ impl MockBackend {
                 super::cloud::launch_state(&id, &compute, &conn.provider, offer, conn.provider != "remote");
             let mut sim = CloudSim::new(base, self.clock, self.clock.now(), f.run.epochs as u64 * spe);
             sim.upload_bytes = ds.ds.splits.total() * 180_000;
+            sim.max_retries = retries.unwrap_or(crate::cloud::DEFAULT_RETRIES);
             f.cloud = Some(sim);
         } else if !self.frozen {
             f.live = Some((0, Instant::now()));

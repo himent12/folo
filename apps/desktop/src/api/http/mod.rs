@@ -676,6 +676,14 @@ impl Backend for HttpBackend {
         cache.models.clear();
     }
 
+    fn run_preemption(&self, id: &str) -> ApiResult<Option<RunPreemption>> {
+        #[derive(serde::Deserialize)]
+        struct Detail {
+            cloud_preemption: Option<RunPreemption>,
+        }
+        Ok(self.get::<Detail>(&format!("/runs/{}", seg(id)))?.cloud_preemption)
+    }
+
     fn create_run_with_options(
         &self,
         config: TrainConfig,

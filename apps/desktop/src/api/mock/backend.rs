@@ -495,6 +495,14 @@ impl Backend for MockBackend {
         self.check()?;
         Ok(Self::snapshot(find_run(&self.runs.lock().unwrap(), id)?))
     }
+    fn run_preemption(&self, id: &str) -> ApiResult<Option<RunPreemption>> {
+        self.check()?;
+        Ok(find_run(&self.runs.lock().unwrap(), id)?.cloud.as_ref().map(|sim| RunPreemption {
+            max_retries: sim.max_retries,
+            retries: u32::from(sim.preempted),
+            recovering: false,
+        }))
+    }
     fn run_cli(&self, id: &str) -> ApiResult<CliCommand> {
         self.check()?;
         let arch = self.run_archs.lock().unwrap().get(id).cloned();

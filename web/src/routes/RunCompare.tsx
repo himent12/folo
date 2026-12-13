@@ -92,6 +92,7 @@ export default function RunCompare() {
 
   const chips = () => (
     <RunChips
+      baselineId={s.baselineId.get() ?? s.chosen.get()[0]?.id}
       hint={s.hint.get()}
       readoutAt={s.readoutAt.get()}
       bind:managing={s.managing}
@@ -246,6 +247,7 @@ export default function RunCompare() {
           </section>
           {s.chosen.get().length ? (
             <CompareTable
+              fill={s.fill}
               chosen={s.chosen.get()}
               ids={s.ids.get()}
               narrow={s.narrow()}
