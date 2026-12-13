@@ -100,18 +100,22 @@ fn csv_markdown_exports_and_eval_provenance_rules() {
             && csv.lines().next().unwrap().contains("'=CMD(")
     );
     for needle in [
-        "per_class_ap50_95,'=circle,0.650,0.700,+0.050",
-        "per_class_ap50_95,square,0.750,0.730,-0.020",
-        "per_class_ap50_95,star,,0.600,",
+        "summary,Model ID,m_a,m_b,",
+        "per_class_ap50_95,'=circle,0.65,0.7,",
+        "per_class_ap50_95,square,0.75,0.73,",
+        "per_class_ap50_95,star,,0.6,",
         "summary,Architecture,folo-n,folo2-n,",
-        "summary,mAP50-95,0.700,0.742,+0.042",
+        "summary,mAP50-95,0.7,0.742,",
     ] {
         assert!(csv.contains(needle), "missing {needle:?}");
     }
+    assert!(csv.contains(&format!("summary,mAP50-95,0.7,0.742,{}\r\n", 0.742_f32 - 0.7)));
+    assert!(csv.contains(&format!("per_class_ap50_95,square,0.75,0.73,{}\r\n", 0.73_f32 - 0.75)));
+    assert!(csv.contains("split unverified"));
     eb.revision = Some("r2".into());
     let mixed_csv = build_model_compare_csv(&[&a, &b], &archs, &build(&eb));
-    assert!(mixed_csv.contains("per_class_ap50_95,'=circle,0.650,0.700,\r\n"));
-    assert!(!mixed_csv.contains("0.650,0.700,+0.050"));
+    assert!(mixed_csv.contains("per_class_ap50_95,'=circle,0.65,0.7,\r\n"));
+    assert!(!mixed_csv.contains("0.65,0.7,0.05"));
     // A comma inside the note belongs to its quoted cell. Both remaining cells stay blank.
     assert!(mixed_csv.lines().any(|line| {
         line == r#"summary,Evaluation caveat,"Per-class differences require the same dataset revision, split and image count.",,"#
@@ -137,6 +141,7 @@ fn csv_markdown_exports_and_eval_provenance_rules() {
         "cand v2\\_\\`test\\`",
         "part \\[left\\]\\(right\\) \\| \\*a\\*",
         "different datasets",
+        "| Model ID | m\\_a | m\\_b | — |",
         "| mAP50-95 | 0.624 | 0.660 | +0.036 |",
     ] {
         assert!(md.contains(needle), "missing {needle:?}");
@@ -239,7 +244,7 @@ fn class_identity_and_revision_checks_are_pairwise_across_reordered_sparse_repor
     assert!(selected.warnings.iter().any(|m| m.contains("duplicate")));
     let archs = [ModelArch::v1(Arch::N); 4];
     let csv = build_model_compare_csv(&models, &archs, &selected);
-    assert!(csv.contains("per_class_ap50,circle,0.500,0.700,+0.200,,,0.800,\r\n"));
+    assert!(csv.contains(&format!("per_class_ap50,circle,0.5,0.7,{},,,0.8,\r\n", 0.7_f32 - 0.5)));
     let md = build_model_compare_markdown(&models, &archs, &selected);
     assert!(md.contains("| circle | 0.300 | 0.600 | +0.300 | — | — | 0.700 | — |"));
     let mut named = vec![a.clone(), b.clone()];

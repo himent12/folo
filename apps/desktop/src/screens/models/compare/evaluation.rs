@@ -137,7 +137,8 @@ mod tests {
         h.drive_settle(|app, w, cx| app.open_model_compare(Some("m_7c12".into()), w, cx));
         h.check(|app| app.model_compare.reads.is_empty() && app.model_compare.ids.len() == 1);
         h.mutate_settle(|app| app.store.datasets = Load::Failed(ApiError::new("failed", "test")));
-        h.assert_mounted(&["model-cmp-retry"]);
+        h.assert_mounted(&["model-cmp-retry", "model-cmp-copy-csv"]);
+        h.check(|app| app.model_compare_export_inputs().is_some());
         h.activate_settle("model-cmp-retry");
         h.check(|app| app.model_compare.ids.len() == 2 && app.model_compare_export_inputs().is_some());
     }

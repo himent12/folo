@@ -137,7 +137,9 @@ export function comparison(columns: Column[], units: 'binary' | 'metric') {
   ];
   return {
     models, names: columns.map((c) => c.choice.short), pending, caution: notes.join(' '),
-    saved: contexts.map(groupLabel), current: sets.map((s) => s.label), scores, classes, details,
+    // Historical split counts aren't stored on the run. Today's split only helps pick a pair.
+    saved: contexts.map((c) => c.kind === 'run' && c.split ? `${c.datasetName ?? c.datasetId} · split unverified` : groupLabel(c)),
+    current: sets.map((s) => s.label), scores, classes, details,
   };
 }
 

@@ -113,23 +113,18 @@ pub fn fmt_signed_delta2(delta: f32) -> String {
     fmt_signed(delta, 2)
 }
 
-fn fmt_metric_cells(
-    vals: &[Option<f32>],
-    d: usize,
-    missing: &str,
-    comparable: Option<&[bool]>,
-) -> Vec<String> {
+fn fmt_metric_cells(vals: &[Option<f32>], d: usize, md: bool, comparable: Option<&[bool]>) -> Vec<String> {
+    let missing = if md { "—" } else { "" };
     let base = vals.first().copied().flatten().filter(|x| x.is_finite());
     let mut out = Vec::with_capacity(vals.len() * 2);
     for (i, &v) in vals.iter().enumerate() {
         let v = v.filter(|x| x.is_finite());
-        out.push(v.map_or_else(|| missing.into(), |x| format!("{x:.d$}")));
+        out.push(v.map_or_else(|| missing.into(), |x| if md { format!("{x:.d$}") } else { x.to_string() }));
         if i > 0 {
-            out.push(
-                v.zip(base)
-                    .filter(|_| comparable.is_none_or(|valid| valid[i]))
-                    .map_or_else(|| missing.into(), |(a, b)| fmt_signed(a - b, d)),
-            );
+            out.push(v.zip(base).filter(|_| comparable.is_none_or(|valid| valid[i])).map_or_else(
+                || missing.into(),
+                |(a, b)| if md { fmt_signed(a - b, d) } else { (a - b).to_string() },
+            ));
         }
     }
     out
@@ -279,11 +274,12 @@ fn build_compare_report(md: bool, models: &[&Model], archs: &[ModelArch], compar
     let push_metric = |out: &mut String, section: &str, metric: &str, vals: Vec<Option<f32>>, d: usize| {
         let mut row: Vec<String> = if md { vec![metric.into()] } else { vec![section.into(), metric.into()] };
         let valid = (section != "summary").then_some(comparison.comparable.as_slice());
-        row.extend(fmt_metric_cells(&vals, d, missing, valid));
+        row.extend(fmt_metric_cells(&vals, d, md, valid));
         if md { md_row(out, &row) } else { csv_row(out, &row, 2) }
     };
 
     for (label, vals) in [
+        ("Model ID", models.iter().map(|m| m.id.clone()).collect()),
         ("Architecture", archs.iter().map(|a| a.as_str().into()).collect()),
         ("Family", archs.iter().map(|a| a.family.label().into()).collect()),
         ("Saved scores", comparison.saved.clone()),

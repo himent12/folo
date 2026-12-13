@@ -32,7 +32,9 @@ export default function Tables(props: { data: Comparison; slots: number[]; ap: A
       </tr>
     </thead>
   );
-  const scores = (values: () => ScoreRow[]) => (
+  const sameRun = () => !!props.data.models[0]?.run_id &&
+    props.data.models.every((m) => m.run_id === props.data.models[0]!.run_id);
+  const scores = (values: () => ScoreRow[], saved = false) => (
     <tbody>
       <For each={values()} key={(r) => r.label}>
         {(r) => (
@@ -41,7 +43,7 @@ export default function Tables(props: { data: Comparison; slots: number[]; ap: A
             <For each={props.slots} key={(i) => i}>
               {(i) => {
                 const v = () => r().values[i()], d = () => delta(r(), i());
-                const color = () => directional() && !r().threshold ? d() ?? 0 : 0;
+                const color = () => directional() && (!saved || sameRun()) && !r().threshold ? d() ?? 0 : 0;
                 return (
                   <td class="r" class:base={i() === 0}>
                     {v() != null ? (
@@ -70,7 +72,7 @@ export default function Tables(props: { data: Comparison; slots: number[]; ap: A
       <Panel title="Saved metrics" meta="Δ from baseline" pad="none" id="model-scores">
         <table class="table" aria-label="Saved metrics and changes from baseline">
           {heading('Metric', 'saved')}
-          {scores(() => props.data.scores)}
+          {scores(() => props.data.scores, true)}
         </table>
       </Panel>
       <Panel title="Per-class AP" meta={rows.get().length ? count(rows.get().length, 'class', 'classes') : undefined} pad="none" id="model-ap"

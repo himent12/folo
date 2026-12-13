@@ -268,7 +268,9 @@ folo serve                      # http://127.0.0.1:7878
   **Saved metrics** come from the weights. **Per-class AP** matches class names across current evaluations.
   Studio and Desktop recheck the group when you add or replace a checkpoint. Both show per-class differences only
   for the same dataset revision, split and image count. If a revision cannot be verified, the individual
-  scores are still available. Check the source of saved scores separately, especially for imported weights.
+  scores are still available. Runs record the dataset name but omit historical split counts. Both apps label
+  those saved scores **split unverified**. Only the current evaluation confirms which split it used. The CSV
+  includes model IDs and unrounded scores and differences. Markdown rounds numbers for reading.
   **Export** in Studio and the **Copy** and **Save** buttons in Desktop include every selected model and both AP measures in CSV or Markdown.
   For engine speed measurements, open **Engine benchmarks** below the Models list.
 - **Mock mode.** `folo serve --mock` serves deterministic demo data. If Studio cannot reach the server, choose

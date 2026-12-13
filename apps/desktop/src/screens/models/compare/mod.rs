@@ -142,8 +142,9 @@ impl FoloApp {
     }
 
     fn model_compare_export_inputs(&self) -> Option<CompareExportInputs> {
-        self.store.runs.ready()?;
-        self.store.datasets.ready()?;
+        if !self.comparison_context_settled() {
+            return None;
+        }
         let all = self.store.models.ready()?;
         let mut ids = self.model_compare.ids.clone();
         reconcile_compare_models(&mut ids, &self.store, all);
@@ -227,10 +228,15 @@ impl FoloApp {
         .detach();
     }
 
+    fn comparison_context_settled(&self) -> bool {
+        (self.store.runs.ready().is_some() || self.store.runs.error().is_some())
+            && (self.store.datasets.ready().is_some() || self.store.datasets.error().is_some())
+    }
+
     pub fn model_compare_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
-        let context_ready = self.store.runs.ready().is_some() && self.store.datasets.ready().is_some();
-        let all_models = self.store.models.ready().filter(|_| context_ready).cloned();
+        let partial = self.store.runs.error().is_some() || self.store.datasets.error().is_some();
+        let all_models = self.store.models.ready().filter(|_| self.comparison_context_settled()).cloned();
         let back_btn = self
             .mctx(window, cx)
             .sec("model-cmp-back", "All models", Some("icons/arrow-left.svg"), |t, w, cx| {
@@ -334,10 +340,32 @@ impl FoloApp {
                 .child(icon("icons/triangle-alert.svg", 14., t.warning_solid))
                 .child(sm_wrap(t.warning_text, comparison.warnings.join(" ")).grow_min0())
         });
+        let retry = partial.then(|| {
+            row(12.)
+                .child(
+                    sm_wrap(
+                        t.text_secondary,
+                        "Run or dataset details are unavailable. Check the score sources.",
+                    )
+                    .grow_min0(),
+                )
+                .child(self.mctx(window, cx).sec(
+                    "model-cmp-retry",
+                    "Retry",
+                    Some("icons/refresh-cw.svg"),
+                    |app, _, cx| app.retry_all(cx),
+                ))
+        });
         self.page_frame(
             &t,
             header,
-            col(16.).child(chips).children(caveat).child(summary_panel).child(per_class_panel).child(details),
+            col(16.)
+                .child(chips)
+                .children(retry)
+                .children(caveat)
+                .child(summary_panel)
+                .child(per_class_panel)
+                .child(details),
             cx,
         )
     }
@@ -425,7 +453,7 @@ impl FoloApp {
                     let mid_base = m.id.clone();
                     u.sec(&format!("model-cmp-base-{}", m.id), "Set baseline", None, move |t, w, cx| {
                         t.model_compare_make_baseline(&mid_base, cx);
-                        w.focus(&t.fh(format!("model-cmp-open-{mid_base}"), cx));
+                        t.focus_key_and_reveal(&format!("model-cmp-open-{mid_base}"), w, cx);
                     })
                 });
                 let rm_btn = can_remove.then(|| {
@@ -497,7 +525,10 @@ impl FoloApp {
         comparison: &Comparison,
         lead_w: f32,
     ) -> (AnyElement, AnyElement) {
-        let same_set = !self.model_compare.pending() && comparison.warnings.is_empty();
+        let same_set = !self.model_compare.pending()
+            && comparison.warnings.is_empty()
+            && chosen[0].run_id.is_some()
+            && chosen.iter().all(|m| m.run_id == chosen[0].run_id);
         let row_frame = |label: &'static str, cells: Vec<AnyElement>| {
             let mut r = row_rule(t, 12.)
                 .min_h(px(36.))
@@ -665,7 +696,7 @@ impl FoloApp {
             let mut r = row_rule(t, 12.)
                 .min_h(px(34.))
                 .py(px(6.))
-                .child(div().w_fix(lead_w).child(sm(t.text_primary, pc.name.clone()).ellipsis()));
+                .child(div().w_fix(lead_w).child(sm_wrap(t.text_primary, pc.name.clone())));
             let pick = |(avg, half): (f32, f32)| if ap50 { half } else { avg };
             let base = pc.cells[0].map(pick);
             for (i, cell) in pc.cells.iter().enumerate() {

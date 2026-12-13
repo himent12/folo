@@ -133,7 +133,7 @@ impl Comparison {
         if models.iter().zip(&saved).zip(&reports).any(|((m, set), report)| {
             set.ranked && report.is_some() && set.key != eval_set_with_report(store, m, *report).key
         }) {
-            warnings.push("A current evaluation uses a different dataset or split from its saved scores.");
+            warnings.push("A current evaluation differs from the split suggested by the dataset today.");
         }
         if saved.iter().any(|s| s.ranked && s.key.ends_with(":train"))
             || reports.iter().flatten().any(|r| r.split == Some(Split::Train) || r.split_fallback.is_some())
@@ -146,6 +146,28 @@ impl Comparison {
         if ambiguous {
             warnings.push("Missing or duplicate class names prevent some AP comparisons.");
         }
-        Self { saved: saved.into_iter().map(|s| s.label).collect(), current, comparable, rows, warnings }
+        // Runs retain the original dataset name but not the split counts at training time.
+        // Current split counts can help choose a pair, never establish historical provenance.
+        let saved = saved
+            .into_iter()
+            .zip(models)
+            .map(|(set, m)| {
+                if !set.ranked {
+                    return set.label;
+                }
+                let run = m.run_id.as_deref().and_then(|id| store.run(id));
+                let name = run.map_or_else(
+                    || "Unknown dataset".into(),
+                    |r| {
+                        r.dataset
+                            .as_ref()
+                            .map(|ds| ds.name.clone())
+                            .unwrap_or_else(|| store.run_dataset_name(r))
+                    },
+                );
+                format!("{name} · split unverified")
+            })
+            .collect();
+        Self { saved, current, comparable, rows, warnings }
     }
 }

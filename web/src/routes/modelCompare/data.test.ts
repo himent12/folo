@@ -89,6 +89,7 @@ describe('Model comparison', () => {
     }
     const file = column(model('b', 0.7), evaluation([0.5]), { kind: 'imported', datasetId: null, datasetName: null, split: null });
     const data = comparison([a, file], 'binary');
+    expect(data.saved[0]).toContain('split unverified');
     expect(data.saved[1]).toContain('Imported');
     expect(data.current[1]).toContain('shapes · validation');
     expect(data.caution).toContain('Imported or published');
