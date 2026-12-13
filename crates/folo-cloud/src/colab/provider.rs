@@ -216,8 +216,15 @@ impl Provider for Colab {
     fn terminate(&self, values: &Values, provider_ref: &str) -> Result<()> {
         let (creds, quota_project) = self.parse_connection(values)?;
         check_runtime_id(provider_ref)?;
-        let token = self.token(&creds)?;
-        self.delete_runtime(&token, &creds, quota_project.as_deref(), provider_ref)
+        // Even an OAuth refresh plus DELETE should fit the controller's 30 s
+        // shutdown window. Keep the token cache, but use a separate HTTP agent
+        // so a busy worker proxy cannot delay deletion.
+        let cleanup = Self {
+            api: crate::http::Api::with_timeout("Google Colab", std::time::Duration::from_secs(10)),
+            ..self.clone()
+        };
+        let token = cleanup.token(&creds)?;
+        cleanup.delete_runtime(&token, &creds, quota_project.as_deref(), provider_ref)
     }
 }
 

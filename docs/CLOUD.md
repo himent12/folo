@@ -61,9 +61,8 @@ release:
 
 ## A cloud run, step by step
 `POST /api/runs` with `compute` answers at once with the run (`queued`); a thread of its own drives it from there
-(cloud runs do not wait in the local training queue and do not use the local GPU, so several can run side by side
-and next to a local run). `TrainConfig.device` must be omitted or `"auto"` (a cloud run always trains on the device
-its worker selects; any other value is `400 invalid_config`). `compute.max_hours` defaults to `12` (valid range
+(cloud runs do not wait in the local training queue). Omit `TrainConfig.device` or use `"auto"` to train
+entirely on rented GPUs. Only `"hybrid"` also uses GPU 0 here, as described below. `compute.max_hours` defaults to `12` (valid range
 `0.25..=720`, i.e. 15 minutes to 30 days) and `compute.disk_gb` is optional (`10..=4096` GB; when omitted, sized to
 twice the packed dataset size plus 20 GB, capped at 4096 GB). `Run.cloud.phase` and the SSE `cloud` event follow the
 lifecycle, and `Run.cloud.ended_in` records the phase the run was in when it entered `releasing` (so a failed or
@@ -353,6 +352,28 @@ single workers. Swarms use the **Google Colab** connection, with one account and
    leader. Find all runtimes by the same `run_id` in **Settings → Cloud** or `GET /api/cloud/instances`.
    Stop the run to release the entire group. The CLI also handles Ctrl+C.
 
+**One local GPU and one Colab GPU.** If Colab only grants one concurrent assignment, use
+`--hybrid` in place of `--swarm-size 2` in the command above. FOLO uses GPU 0 on the controller as the
+leader and rents one paid Colab GPU. Both train different shards. The local GPU validates and writes
+`weights/last.folo` and `weights/best.folo` directly. No incoming port is required on the controller.
+This mode uses the cloud executor, so leave GPU 0 free and keep the controller running. Stopping it
+interrupts both workers. After a crash, reopen the same data directory for cleanup and resume the run
+from its last completed epoch. If the final checkpoint was already written, recovery recognizes the completed
+run and a resume request cannot rent another GPU for it.
+
+Keep the dataset unchanged until training ends. FOLO hashes the packed upload and checks the local
+images, labels and split order against that hash before the local trainer starts. This requires one extra
+local read. Each model block gets a size-based transfer allowance for both the download and the return
+upload, within the run deadline. A slow link can make this much slower than either GPU alone. Compare the
+logged synchronization time with the time to train a full epoch on one GPU before scheduling a long run.
+
+On a test with one RTX 4080 SUPER and one Colab L4, the first `folo-n` epoch took **412.9 seconds**.
+Waiting for the peer and averaging 39.6 MiB in each direction took 409.0 seconds of that time.
+An L4 alone took 59.6 seconds for its first epoch and the 4080 SUPER alone took 9.4 seconds.
+These are single observations with 2,048 synthetic training images, 128 validation images, 640 px input,
+FP32 and batch 16 per GPU. Times include validation and exclude provisioning and dataset upload.
+The hybrid run completed one epoch. No steady-state hybrid rate or accuracy comparison was measured.
+
 **Billing and startup.** Each runtime consumes units during setup, upload, training, validation and waiting.
 Two runtimes for two hours can consume four runtime-hours, with the rate in units set by Colab. Deletion can take
 additional time. An absent USD price does not mean free compute. FOLO checks the balance using the same
@@ -364,7 +385,7 @@ or is empty, FOLO asks the leader to stop. Once the leader stops, FOLO queues th
 and tries to save both `last.folo` and `best.folo` independently, even if final metrics are unavailable.
 Each file has a 90-second download budget including retries. Stop, collection and deletion can extend
 billing past the training limit. Keep the controller online to enforce that limit and confirm deletion.
-If it goes offline, the workers can keep training. Restart it on the same data directory to resume supervision.
+If it goes offline, an all-cloud group can keep training. Restart it on the same data directory to resume supervision.
 Check Colab's runtime manager if the controller cannot reconnect.
 
 The fastest startup uses a tagged Linux release or a trusted `worker_base_url` mirror of a matching release.

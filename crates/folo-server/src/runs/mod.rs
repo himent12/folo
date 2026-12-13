@@ -8,7 +8,7 @@ mod queue;
 pub use queue::CheckpointSnapshot;
 mod registry;
 mod resume;
-mod train;
+pub(crate) mod train;
 
 use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom, Write};

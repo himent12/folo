@@ -239,13 +239,17 @@ impl Runs {
         resumable(&st, &e.id)?;
         let last = e.dir.join("weights/last.folo");
         let has_last = last.is_file();
-        let ckpt = has_last
-            .then(|| {
-                crate::engine::read_model_file(&last)
-                    .ok()
-                    .and_then(|f| f.checkpoint().map(|c| (c.epoch, c.best)))
-            })
-            .flatten();
+        let ckpt = if has_last && (wanted.device == "hybrid" || st.file.run.config.device == "hybrid") {
+            // Validate under the run lock before marking the run queued. A
+            // completed or corrupt local checkpoint must never cause a rental.
+            let file = engine::read_model_file(&last)?;
+            validate_checkpoint(&file, &e.id, &e.id, Some(st.file.run.epochs as u64))?;
+            file.checkpoint().map(|c| (c.epoch, c.best))
+        } else if has_last {
+            engine::read_model_file(&last).ok().and_then(|f| f.checkpoint().map(|c| (c.epoch, c.best)))
+        } else {
+            None
+        };
         let resume_epoch = if has_last {
             ckpt.map_or(st.file.epochs_done, |(ep, _)| ep.min(u32::MAX as u64) as u32)
         } else {
@@ -318,6 +322,31 @@ fn remove_samples_after(run_dir: &Path, resume_epoch: u32) {
 }
 
 impl RunEntry {
+    /// The local leader can publish its final checkpoint before the controller
+    /// persists its outcome. Restore progress from the same schedule and early
+    /// stopping checks used when accepting a continuation.
+    pub(crate) fn recover_completed_checkpoint(&self) -> bool {
+        let Ok(file) = engine::read_model_file(&self.dir.join("weights/last.folo")) else {
+            return false;
+        };
+        let mut st = self.state.lock().unwrap();
+        let cap = u64::from(st.file.run.epochs);
+        if !validate_checkpoint(&file, &self.id, &self.id, Some(cap))
+            .is_err_and(|e| e.body.code == "run_not_resumable")
+        {
+            return false;
+        }
+        let Some(c) = file.checkpoint().filter(|c| c.epoch > 0 && c.epoch <= cap) else {
+            return false;
+        };
+        let epoch = c.epoch as u32;
+        if st.file.epochs_done != epoch {
+            self.apply_checkpoint_rollback(&mut st, epoch, best_from_ckpt(c.best, Some(epoch)));
+            self.persist(&st);
+        }
+        true
+    }
+
     pub(crate) fn resumable_checkpoint(&self) -> Option<(u32, Option<BestEpoch>)> {
         let last = self.dir.join("weights/last.folo");
         if !last.is_file() {

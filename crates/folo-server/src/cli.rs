@@ -127,6 +127,9 @@ pub fn train_command(
     {
         arg("patience", p.to_string());
     }
+    if swarm.is_some() && config.device == "hybrid" {
+        argv.push("--hybrid".into());
+    }
     if config.amp {
         argv.push("--amp".into());
     }

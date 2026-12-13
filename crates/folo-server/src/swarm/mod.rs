@@ -67,7 +67,7 @@ impl Worker {
         self.group.get().map(|g| g.assignment.size)
     }
 
-    fn configure(&self, assignment: Assignment) -> Result<()> {
+    pub(crate) fn configure(&self, assignment: Assignment) -> Result<()> {
         let a = &assignment;
         let expected = if a.rank == 0 { a.size.saturating_sub(1) } else { 0 };
         if !(2..=folo_api::MAX_SWARM_SIZE as usize).contains(&a.size)
@@ -93,7 +93,7 @@ impl Worker {
                 return Err(Error::bad_request("invalid swarm peer"));
             }
             peers.push(
-                Client::with_timeouts(&p.url, Duration::from_secs(8), Duration::from_secs(60))
+                Client::with_timeouts(&p.url, Duration::from_secs(8), Duration::from_secs(120))
                     .token(&p.token),
             );
         }

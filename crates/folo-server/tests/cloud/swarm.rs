@@ -116,6 +116,105 @@ fn exhausted_balance_after_provisioning_releases_the_group_before_training() {
 }
 
 #[test]
+fn hybrid_swarm_trains_two_shards_with_one_rental_and_local_checkpoints() {
+    let e = Env::new("cloud-hybrid");
+    e.cloud.swarm.store(true, Ordering::SeqCst);
+    let mut cfg = config(&e, 2);
+    cfg.device = "hybrid".into();
+    cfg.epochs = 2;
+    for size in [1, 3] {
+        let mut bad = cfg.clone();
+        bad.compute.as_mut().unwrap().swarm_size = size;
+        for err in [e.store.estimate_run(bad.clone()).unwrap_err(), e.store.create_run(bad).unwrap_err()] {
+            assert_eq!(err.body.code, "invalid_config");
+            assert!(err.body.message.contains("swarm_size"));
+        }
+    }
+    let estimate = e.store.estimate_run(cfg.clone()).unwrap();
+    assert!(estimate.basis.note.contains("One Colab runtime"));
+    assert!(estimate.cli.unwrap().contains("--hybrid"));
+    let run = e.store.create_run(cfg).unwrap();
+    let done = e.finish(&run.id);
+    assert_eq!(done.status, RunStatus::Completed, "{:?}", log_of(&e.store, &run.id));
+    assert_eq!(phase(&done), CloudPhase::Released);
+    assert_eq!(epochs(&e.metrics(&run.id)), [1, 2]);
+    assert!(e.logged(&run.id, "averaged 2 workers"));
+    assert_eq!((e.cloud.live(), e.cloud.calls(Call::Launch)), (0, 1));
+    assert!(e.store.run_cli(&run.id).unwrap().cli.contains("--hybrid"));
+    let file = folo_nn::io::ModelFile::open(e.weights(&run.id).join("last.folo")).unwrap();
+    let checkpoint = file.checkpoint().unwrap();
+    assert_eq!(checkpoint.epoch, 2);
+    assert_eq!(checkpoint.train["swarm_size"], 2);
+    assert!(e.weights(&run.id).join("best.folo").is_file());
+
+    // Replay a crash between writing the completed local checkpoint and
+    // persisting the controller outcome, then a stale interrupted record.
+    use super::harness::{fast, finished, patch_json, plane};
+    use serde_json::json;
+    e.store.shutdown();
+    let dir = e.home.join("runs").join(&run.id);
+    patch_json(&dir.join("cloud.json"), |v| v["outcome"] = json!(null));
+    patch_json(&dir.join("run.json"), |v| {
+        v["run"]["status"] = json!("running");
+        v["run"]["finished"] = json!(null);
+        v["run"]["cloud"]["phase"] = json!("training");
+    });
+    let recovered = plane(&e.home, &e.cloud, fast());
+    assert_eq!(finished(&recovered, &run.id).status, RunStatus::Completed);
+    recovered.shutdown();
+    patch_json(&dir.join("run.json"), |v| v["run"]["status"] = json!("stopped"));
+    let stale = plane(&e.home, &e.cloud, fast());
+    let err = stale.resume_run(&run.id, &Default::default()).unwrap_err();
+    assert_eq!(err.body.code, "run_not_resumable");
+    assert_eq!(e.cloud.calls(Call::Launch), 1);
+}
+
+#[test]
+fn hybrid_rejects_changed_images_even_when_split_counts_match() {
+    let e = Env::new("hybrid-changed-images");
+    e.cloud.swarm.store(true, Ordering::SeqCst);
+    let ds = folo_data::open(&e.ds.path).unwrap();
+    let images = ds.train.entries();
+    e.cloud.hold_after(Call::Balance, 1);
+    let mut cfg = config(&e, 2);
+    cfg.device = "hybrid".into();
+    let run = e.store.create_run(cfg).unwrap();
+    until("uploaded the original dataset", || (e.cloud.calls(Call::Balance) == 2).then_some(()));
+    let changed = std::fs::copy(&images[0].image, &images[1].image);
+    e.cloud.release(Call::Balance);
+    changed.unwrap();
+    let done = e.finish(&run.id);
+    assert_eq!(done.status, RunStatus::Failed, "{:?}", log_of(&e.store, &run.id));
+    assert!(e.logged(&run.id, "dataset changed"));
+    assert_eq!(e.cloud.live(), 0);
+    assert!(e.metrics(&run.id).steps.is_empty());
+}
+
+#[test]
+fn hybrid_shutdown_releases_the_only_rental_instead_of_detaching() {
+    let e = Env::new("hybrid-shutdown");
+    e.cloud.swarm.store(true, Ordering::SeqCst);
+    let mut cfg = config(&e, 2);
+    cfg.device = "hybrid".into();
+    cfg.epochs = 100;
+    let run = e.store.create_run(cfg).unwrap();
+    e.wait_training(&run.id, 1);
+    e.cloud.hold(Call::State);
+    std::thread::scope(|scope| {
+        scope.spawn(|| e.store.shutdown());
+        super::harness::wait_sync(
+            "delete without waiting for provider state",
+            Duration::from_secs(10),
+            || (e.cloud.calls(Call::Terminate) > 0).then_some(()),
+        );
+        e.cloud.release(Call::State);
+    });
+    let done = e.finish(&run.id);
+    assert_eq!((done.status, phase(&done)), (RunStatus::Stopped, CloudPhase::Released));
+    assert_eq!((e.cloud.live(), e.cloud.calls(Call::Launch)), (0, 1));
+}
+
+#[test]
 fn three_swarm_workers_share_one_epoch_and_one_checkpoint() {
     let e = Env::new("cloud-swarm");
     e.cloud.swarm.store(true, Ordering::SeqCst);

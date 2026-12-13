@@ -57,7 +57,11 @@ impl Core {
                     Ok(None)
                 };
             }
-            let gone = refs.iter().all(|r| matches!(c.provider.state(&vals, r), Ok(InstanceState::Gone)));
+            // A state probe is only for refining the estimated end time. Colab's
+            // proxy may stall through the entire shutdown window. Its DELETE is
+            // idempotent and accepts a missing runtime, so send it immediately.
+            let gone = !c.provider.supports_swarm()
+                && refs.iter().all(|r| matches!(c.provider.state(&vals, r), Ok(InstanceState::Gone)));
             refs.iter().try_for_each(|r| c.provider.terminate(&vals, r)).map_err(|e| e.message)?;
             Ok(Some(gone))
         });

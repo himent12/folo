@@ -63,6 +63,14 @@ pub(super) fn reject_explicit_cloud_conn_flags(args: &TrainArgs) -> Result<(), C
 
 /// Validates cloud-mode arguments before touching disk or the network.
 pub(super) fn validate_cloud_args(args: &TrainArgs) -> Result<(folo_api::Arch, Option<String>), CliError> {
+    if args.hybrid {
+        if args.explicit.iter().any(|s| s == "swarm_size") && args.swarm_size != 2 {
+            return Err(invalid_config("--hybrid requires exactly two GPUs (one local, one Colab)"));
+        }
+        if args.server.is_some() {
+            return Err(invalid_config("--hybrid uses this machine's GPU. Run it without --server"));
+        }
+    }
     if args.resume.is_some() {
         return Err(usage_err("--cloud cannot be combined with local checkpoint --resume")
             .hint("resume stopped/failed cloud runs from Studio or via MCP `train` with `resume_run_id`"));
@@ -177,8 +185,14 @@ fn open_session(args: &TrainArgs) -> Result<CloudSession, CliError> {
     }
 }
 
-pub(super) fn train_cloud(args: TrainArgs, out: Out) -> Result<(), CliError> {
+pub(super) fn train_cloud(mut args: TrainArgs, out: Out) -> Result<(), CliError> {
     let (mut arch, _) = validate_cloud_args(&args)?;
+    if args.hybrid {
+        args.swarm_size = 2;
+        if args.amp {
+            folo_gpu::context::request_tensor_cores();
+        }
+    }
     let connection_id = args.cloud.clone().expect("train_cloud requires --cloud");
     let data_arg = args.data.as_deref().expect("clap requires --data without --resume");
     let session = open_session(&args)?;
@@ -230,7 +244,7 @@ pub(super) fn train_cloud(args: TrainArgs, out: Out) -> Result<(), CliError> {
         epochs: args.epochs,
         batch: args.batch.fixed_or_default(),
         imgsz: args.imgsz,
-        device: "auto".into(),
+        device: if args.hybrid { "hybrid" } else { "auto" }.into(),
         optimizer: match args.optimizer {
             OptimizerArg::Auto => Optimizer::Auto,
             OptimizerArg::Sgd => Optimizer::Sgd,
@@ -273,7 +287,9 @@ pub(super) fn train_cloud(args: TrainArgs, out: Out) -> Result<(), CliError> {
     };
 
     let stop = Arc::new(AtomicBool::new(false));
-    if args.swarm_size > 1 {
+    if args.hybrid {
+        out.human("Hybrid swarm: GPU 0 here and one paid Colab GPU. Transferring model state can outweigh the training time saved.");
+    } else if args.swarm_size > 1 {
         out.human(format!(
             "Colab swarm: {} paid runtimes, {} images per GPU per batch. Each runtime uses compute units.",
             args.swarm_size, cfg.batch
@@ -286,7 +302,7 @@ pub(super) fn train_cloud(args: TrainArgs, out: Out) -> Result<(), CliError> {
     out.record(&json!({
         "event": "started", "run_id": run.id, "name": run.name, "status": run.status,
         "connection_id": connection_id, "offer_id": offer_id, "max_preempt_retries": retries,
-        "swarm_size": args.swarm_size,
+        "swarm_size": args.swarm_size, "hybrid": args.hybrid,
     }));
     out.human(format!(
         "started cloud run {} '{}' on {} (offer {}, max spot retries: {retries})",
@@ -516,6 +532,9 @@ mod tests {
         }
 
         for (extra, needle) in [
+            ("--hybrid --swarm-size 1", "--hybrid"),
+            ("--hybrid --swarm-size 3", "--hybrid"),
+            ("--hybrid --server http://localhost:7878", "--hybrid"),
             ("--swarm-size 0", "--swarm-size"),
             ("--swarm-size 9", "--swarm-size"),
             ("--format voc", "--format voc"),
@@ -533,6 +552,9 @@ mod tests {
             "folo train --data d --cloud cc_1 --offer t4 --swarm-size 3 --max-hours 2.5 --disk-gb 80 --max-preempt-retries 5 --model folo-s",
         );
         assert_eq!(ok.swarm_size, 3);
+        assert!(Cli::try_parse_from(["folo", "train", "--data", "d", "--hybrid"]).is_err());
+        let hybrid = parse_train_cmd("folo train --data d --cloud cc_1 --hybrid");
+        assert!(hybrid.hybrid && validate_cloud_args(&hybrid).is_ok());
         assert!(Cli::try_parse_from(["folo", "train", "--data", "d", "--swarm-size", "2"]).is_err());
         assert_eq!(validate_cloud_args(&ok).unwrap(), (folo_api::Arch::S, None));
     }

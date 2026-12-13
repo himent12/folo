@@ -421,11 +421,16 @@ pub(crate) fn estimate_device(offer: &CloudOffer) -> crate::throughput::DeviceId
     crate::throughput::DeviceId { device: device.into(), device_name: offer.gpu.clone() }
 }
 
-pub(crate) fn swarm_estimate(mut e: folo_api::RunEstimate, size: u32) -> folo_api::RunEstimate {
+pub(crate) fn swarm_estimate(mut e: folo_api::RunEstimate, size: u32, hybrid: bool) -> folo_api::RunEstimate {
     e.device = "cloud".into();
-    e.device_name = format!("{size} Colab GPUs (single GPU reference)");
+    let (devices, billing) = if hybrid {
+        ("Local GPU + Colab GPU".to_string(), "One Colab runtime uses compute units.".to_string())
+    } else {
+        (format!("{size} Colab GPUs"), format!("Each of {size} Colab runtimes uses compute units."))
+    };
+    e.device_name = format!("{devices} (single GPU reference)");
     e.basis.note = format!(
-        "Single GPU reference only. Each of {size} Colab runtimes uses compute units. Startup, data transfer, averaging and the slowest worker determine the swarm's actual time. {}",
+        "Single GPU reference only. {billing} Startup, data transfer, averaging and the slowest worker determine the swarm's actual time. {}",
         e.basis.note
     );
     if e.cli.is_none() {
@@ -504,6 +509,16 @@ pub(crate) fn run_cloud(compute: &Compute, connected: &Connected, offer: CloudOf
 }
 
 pub(crate) fn check_device(config: &folo_api::TrainConfig) -> Result<()> {
+    if config.device == "hybrid" {
+        if config.compute.as_ref().is_some_and(|c| c.swarm_size == 2) {
+            return Ok(());
+        }
+        return Err(Error::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_config",
+            "hybrid training needs compute.swarm_size = 2",
+        ));
+    }
     if matches!(config.device.trim().to_ascii_lowercase().as_str(), "" | "auto") {
         return Ok(());
     }
