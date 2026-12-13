@@ -376,7 +376,7 @@ describe('CommandPalette entities, capabilities, async isolation & lifecycle', (
     const dlg = hostEl('dialog'); dlg.setAttribute('open', ''); palette.mockClear();
     key('k', { ctrlKey: true }); expect(palette).not.toHaveBeenCalled();
     dlg.className = 'shortcuts'; key('k', { ctrlKey: true }); expect(palette).toHaveBeenCalledTimes(1); dlg.remove();
-    expect(['run', 'model', 'label-job', 'settings'].map((name) => backPath({ name }))).toEqual(['/runs', '/models', '/datasets/label', null]);
+    expect(['run', 'model', 'label-job', 'label-jobs', 'settings'].map((name) => backPath({ name }))).toEqual(['/runs', '/models', '/datasets/label', null, null]);
     expect(shortcutList).toEqual(expect.arrayContaining([expect.objectContaining({ keys: 'B', group: 'Charts', single: true })]));
     stubMatchMedia((q) => q.includes('hover: none')); shortcuts.mockClear();
     key('?'); showShortcuts(); expect(shortcuts).not.toHaveBeenCalled();

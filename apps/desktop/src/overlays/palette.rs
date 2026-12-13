@@ -195,7 +195,7 @@ impl FoloApp {
         if !self.narrow {
             let c = self.sidebar_collapsed;
             push_act!(
-                if c { "icons/chevron-right.svg" } else { "icons/chevron-left.svg" },
+                if c { "icons/sidebar-open.svg" } else { "icons/sidebar-close.svg" },
                 if c { "Expand sidebar" } else { "Collapse sidebar" },
                 "",
                 &["Ctrl", "B"],

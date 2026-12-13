@@ -24,9 +24,12 @@ const svg = ({ width, height }, body) =>
   `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">\n${body}\n</svg>\n`;
 const path = (d, color) => `  <path d="${d}" fill="${color}" fill-rule="evenodd"/>`;
 const logo = (art, palette) => path(art.ink, palette.text.primary) + '\n' + path(art.accent, palette.accent.line);
+// Keep the border portable to SVG readers that only accept six-digit colours.
+const border = dark.line.strong;
+const opacity = border.length === 9 ? Number.parseInt(border.slice(7), 16) / 255 : 1;
 const tile = svg({ width: 64, height: 64 },
   `  <rect width="64" height="64" rx="15" fill="${dark.bg.panel}"/>
-  <rect x=".5" y=".5" width="63" height="63" rx="14.5" fill="none" stroke="${dark.line.strong}"/>
+  <rect x=".5" y=".5" width="63" height="63" rx="14.5" fill="none" stroke="${border.slice(0, 7)}" stroke-opacity="${opacity.toFixed(4)}"/>
   <g transform="translate(8 8) scale(2)">
 ${logo(mark, dark)}
   </g>`);

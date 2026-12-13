@@ -238,7 +238,10 @@ impl FoloApp {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .when(compact, |d| d.flex_col())
+                    .min_h(px(tsize::TOPBAR))
+                    .py(px(8.))
+                    .gap(px(4.))
+                    .when(compact, |d| d.flex_col().justify_center())
                     .border_t_1()
                     .border_color(t.line_subtle)
                     .child(health)
@@ -458,8 +461,9 @@ impl FoloApp {
         let el = div()
             .id("connection")
             .relative()
-            .h(px(tsize::TOPBAR - 1.))
-            .when(compact, |d| d.w_full().flex_none())
+            .h(px(tsize::CONTROL_MD))
+            .rounded(px(radius::MD))
+            .when(compact, |d| d.w(px(tsize::CONTROL_MD)).flex_none())
             .when(!compact, |d| d.flex_1().min_w_0())
             .flex()
             .items_center()
@@ -481,7 +485,7 @@ impl FoloApp {
         self.bind(
             el.accessible("Connection settings", AccessibleRole::Link { current: false }),
             "connection",
-            0.,
+            radius::MD,
             window,
             cx,
             act(|this, w, cx| this.navigate(Route::Settings, w, cx)),
