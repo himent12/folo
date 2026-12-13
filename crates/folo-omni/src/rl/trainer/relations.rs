@@ -294,7 +294,7 @@ mod tests {
     fn only_action_dependent_motion_changes_the_preferred_turn() {
         // A moves toward B on average with command 0. The vertical position
         // of C can change that response, or merely predict common drift.
-        for changes_effect in [false, true] {
+        for (changes_effect, scale) in [(false, 1.), (false, 0.00016), (true, 1.)] {
             let mut replay = Vec::new();
             for sample in 0..512 {
                 let action = (sample % 2) as u32;
@@ -313,7 +313,11 @@ mod tests {
                     row[0] = -d * 0.5;
                     row[1] = d * 0.5;
                     row[24] = 1.; // local A→B, x
-                    row[28] = cue; // local A→C, y
+                    if scale < 1. {
+                        // A much larger independent x axis must not hide shared drift on y.
+                        row[25] = if sample / 8 % 2 == 0 { 0.5 } else { -0.5 };
+                    }
+                    row[28] = cue * scale; // local A→C, y
                 }
                 let ep = OmniRlEpisode {
                     num_frames: 3,
@@ -334,7 +338,7 @@ mod tests {
             let mut query = vec![0.; 2 * 33];
             for (x, y) in query.as_chunks_mut::<33>().0.iter_mut().zip([0.5, -0.5]) {
                 x[24] = 1.;
-                x[28] = y;
+                x[28] = y * scale;
             }
             let roots = Tensor::from_vec(query, [2, 33]).unwrap();
             let p = prior.targets(&roots, 2).unwrap().labels.to_vec::<f32>().unwrap();

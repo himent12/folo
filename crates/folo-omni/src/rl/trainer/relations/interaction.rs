@@ -39,27 +39,28 @@ impl Fit {
         }
     }
 
-    // Solve the two-axis normal equations. When the common fit has only
-    // one identifiable direction, project on the stronger column alone.
-    fn slopes(&self, ridge: XY, count: f64) -> Slopes {
+    // A zero-variance axis has no slope. For two varying axes, check
+    // 1 - corr² so the decision is independent of their units. Skip an
+    // ill-conditioned fit instead of projecting out only part of the drift.
+    fn slopes(&self, ridge: XY, count: f64) -> Option<Slopes> {
         let [xx, xy, yy] = self.xx;
         let a = xx.max(0.) + ridge[0] * count;
         let b = yy.max(0.) + ridge[1] * count;
-        let det = a * b - xy * xy;
         let [u, v] = self.xy;
-        if det <= f64::EPSILON.sqrt() * a.max(b).powi(2) {
-            let mut slope = [[0.; 2]; 2];
-            if a >= b && a > 0.0 {
-                slope[0] = u.map(|x| x / a);
-            } else if b > 0.0 {
-                slope[1] = v.map(|x| x / b);
-            }
-            return slope;
+        if a == 0. {
+            return (b > 0.).then(|| [[0.; 2], v.map(|x| x / b)]);
         }
-        [
+        if b == 0. {
+            return Some([u.map(|x| x / a), [0.; 2]]);
+        }
+        let det = a * b - xy * xy;
+        if det <= f64::EPSILON.sqrt() * a * b {
+            return None;
+        }
+        Some([
             std::array::from_fn(|i| (b * u[i] - xy * v[i]) / det),
             std::array::from_fn(|i| (a * v[i] - xy * u[i]) / det),
-        ]
+        ])
     }
 
     // Xᵀ(Y - X B) = XᵀY - XᵀX B. Reuse the centered statistics so both
@@ -144,12 +145,12 @@ impl Evidence<'_> {
                 row[cue].center_into(self.count(i), &mut pooled);
             }
             let ridge = [pooled.xx[0], pooled.xx[2]].map(|s| 0.1 * (s / moves).max(1e-6));
-            let common = pooled.slopes([0.; 2], moves);
+            let Some(common) = pooled.slopes([0.; 2], moves) else { continue };
             let mut score = 0.;
             for (i, row) in fits.chunks_exact_mut(pairs).enumerate() {
                 let r = &mut row[cue];
                 r.remove_drift(common);
-                let b = r.slopes(ridge, self.count(i));
+                let b = r.slopes(ridge, self.count(i)).unwrap_or_default();
                 // Penalized reduction in residual energy at the ridge optimum.
                 for (slope, cross) in b.iter().zip(r.xy) {
                     for (k, g) in gain.into_iter().enumerate() {
@@ -204,7 +205,7 @@ impl ConditionalMotion {
         let mut avg = [[0.; 3]; 2];
         for (i, slopes) in slopes.iter_mut().enumerate() {
             let r = &groups[i * pairs + cue];
-            let b = r.slopes(ridge, f.count(i));
+            let b = r.slopes(ridge, f.count(i)).unwrap_or_default();
             for (k, mean) in avg.iter_mut().enumerate() {
                 let (u, v) = (b[0][k], b[1][k]);
                 slopes[k] = [-u * r.mean[0] - v * r.mean[1], u, v];
