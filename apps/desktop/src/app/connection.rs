@@ -328,7 +328,15 @@ impl FoloApp {
         use crate::api::http::{Probe, Spawned};
         let connector = self.connector;
         self.hold_loading = why != Reason::Recover;
+        // The user can switch servers during a manual refresh. Invalidate that
+        // probe before the new connection is established, not just at install.
+        self.store.system_check_requested = false;
         if why != Reason::Recover {
+            self.system_seq += 1;
+            self.system_out = false;
+            if self.store.system.is_loading() {
+                self.store.system = Load::Idle;
+            }
             self.recovered();
         }
         self.connecting = Some(format!("Connecting to {}", url.trim_start_matches("http://")).into());

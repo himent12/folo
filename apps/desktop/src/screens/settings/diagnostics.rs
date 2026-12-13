@@ -2,7 +2,7 @@
 //! request for latency. Never forward arbitrary server strings to the clipboard.
 use folo_ui::{AnyElement, ClipboardItem, Context, IntoElement, ParentElement, Window};
 
-use super::{help_rich, hstack, panel_col, settings_row, sm};
+use super::{help_rich, hstack, panel_col, settings_row, sm_tnum};
 use crate::app::{FoloApp, ServerMode};
 use crate::theme::{Mode, theme};
 use crate::ui::{Tone, panel_header};
@@ -41,14 +41,14 @@ struct Snapshot {
     latency: String,
     hardware: String,
     tools: Vec<&'static str>,
-    features_known: bool,
+    tools_pending: Option<&'static str>,
     environment: String,
 }
 
 impl Snapshot {
     fn tool_summary(&self) -> String {
-        if !self.features_known {
-            "Unavailable".into()
+        if let Some(state) = self.tools_pending {
+            state.into()
         } else if self.tools.is_empty() {
             "No recognized tools reported".into()
         } else {
@@ -98,28 +98,42 @@ impl FoloApp {
             (Some(_), Some(d)) => format!("{} ms", d.as_millis()),
             _ => "Checking…".into(),
         };
+        let pending = if switching {
+            "Connecting"
+        } else if store.unreachable() || store.system.error().is_some() {
+            "Unavailable"
+        } else {
+            "Checking…"
+        };
         let hardware = system.map_or_else(
-            || "Unavailable".to_string(),
+            || pending.to_owned(),
             |s| {
+                let device = match store.capabilities.as_ref().map(|c| c.device.as_str()) {
+                    Some("cpu") => " · Auto CPU",
+                    Some(d) if d.strip_prefix("gpu:").and_then(|n| n.parse::<u32>().ok()).is_some() => {
+                        " · Auto GPU"
+                    }
+                    _ => "",
+                };
                 let gpus = s.gpus.len();
                 let ram = s.memory.total_bytes as f64 / 1_073_741_824.;
                 let threads = s.cpu.threads;
                 format!(
-                    "{threads} CPU thread{} · {ram:.1} GiB RAM · {gpus} GPU{}",
+                    "{threads} CPU thread{} · {ram:.1} GiB RAM · {gpus} GPU{}{device}",
                     if threads == 1 { "" } else { "s" },
                     if gpus == 1 { "" } else { "s" }
                 )
             },
         );
-        let features_known = system.is_some();
+        let tools_pending = system.is_none().then_some(pending);
         let tools = TOOLS
             .iter()
-            .filter(|(key, _)| features_known && store.features.iter().any(|f| f == key))
+            .filter(|(key, _)| tools_pending.is_none() && store.features.iter().any(|f| f == key))
             .map(|&(_, name)| name)
             .collect();
         let environment =
             format!("{} · {} · {} theme", std::env::consts::OS, std::env::consts::ARCH, mode.as_str());
-        Snapshot { server, latency, hardware, tools, features_known, environment }
+        Snapshot { server, latency, hardware, tools, tools_pending, environment }
     }
 
     pub(super) fn diagnostics_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -145,20 +159,33 @@ impl FoloApp {
         let copy =
             ui.sec("set-copy-diagnostics", "Copy diagnostics", Some("icons/copy.svg"), |app, _, cx| {
                 let report = app.diagnostics(theme(cx).mode).report();
-                cx.write_to_clipboard(ClipboardItem::new_string(report));
-                app.toast(Tone::Success, "Diagnostics copied", None, cx);
+                cx.write_to_clipboard(ClipboardItem::new_string(report.clone()));
+                if cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .is_some_and(|text| text.replace("\r\n", "\n") == report)
+                {
+                    app.toast(Tone::Success, "Diagnostics copied", None, cx);
+                } else {
+                    app.toast(
+                        Tone::Neutral,
+                        "Could not confirm the copy",
+                        Some("Try copying again.".into()),
+                        cx,
+                    );
+                }
             });
         let row = |title: &str, help: &str, control: AnyElement| {
             settings_row(&t, title, help_rich(&t, help), control)
         };
-        let value = |s: String| sm(t.text_primary, s).into_any_element();
-        let count = if info.features_known { info.tools.len().to_string() } else { "—".into() };
+        let value = |s: String| sm_tnum(t.text_primary, s).into_any_element();
+        let count = if info.tools_pending.is_none() { info.tools.len().to_string() } else { "—".into() };
         panel_col(&t)
             .child(panel_header(&t, "Diagnostics"))
             .child(row(
                 "Server and latency",
                 &info.server,
-                hstack(12.).child(sm(t.text_primary, info.latency)).child(check).into_any_element(),
+                hstack(12.).child(sm_tnum(t.text_primary, info.latency)).child(check).into_any_element(),
             ))
             .child(row(
                 "Server hardware",
@@ -222,6 +249,16 @@ mod tests {
         let live = h.clipboard();
         assert!(live.contains("<1 ms") && live.contains("CPU thread") && live.ends_with("Tools: RL Lab"));
         assert!(!live.contains("private") && !live.contains("secret"));
+        h.upd_cx(|app, _| {
+            app.connecting = Some("private destination".into());
+            let switching = app.diagnostics(Mode::Light).report();
+            assert!(switching.contains("Hardware: Connecting") && switching.contains("Tools: Connecting"));
+            assert!(!switching.contains("private") && !switching.contains("CPU thread"));
+            app.connecting = None;
+            app.store.system = crate::store::Load::Loading;
+            let loading = app.diagnostics(Mode::Light).report();
+            assert!(loading.contains("Hardware: Checking…") && loading.contains("Tools: Checking…"));
+        });
         h.mutate_settle(|app| {
             app.store.system = err_load("server_unreachable", "private error");
         });

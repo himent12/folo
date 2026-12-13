@@ -154,8 +154,10 @@ impl FoloApp {
                 this.system_out = false;
                 this.store.system_latency = r.as_ref().ok().map(|(_, elapsed)| *elapsed);
                 let r = r.map(|(system, _)| system);
-                if std::mem::take(&mut this.store.system_check_requested) {
-                    let (tone, title) = if r.is_ok() {
+                if std::mem::take(&mut this.store.system_check_requested) && this.connecting.is_none() {
+                    let (tone, title) = if r.is_ok() && this.server_mode == crate::app::ServerMode::Mock {
+                        (Tone::Neutral, "Demo details refreshed")
+                    } else if r.is_ok() {
                         (Tone::Success, "Diagnostics refreshed")
                     } else {
                         (Tone::Danger, "Could not refresh diagnostics")
