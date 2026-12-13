@@ -3,22 +3,80 @@
 
 use smallvec::SmallVec;
 
-use super::{grads, with_views_dyn, with_views_of};
+use super::{
+    cast_dtype, grads, opt_unsupported_f16, push_opt, to_f32_detached, with_views_dyn, with_views_of,
+};
 use crate::backend::{QkvNormRopeParams, Rope2dViews};
 use crate::{CpuStorage, DType, Error, Result, Shape, Storage, Tensor};
 
-fn opt_rope_unsupported<T>(has_f16: bool, r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(Error::NotSupported { .. }) => Ok(None),
-        Err(Error::UnsupportedDType { .. } | Error::DTypeMismatch { .. }) if has_f16 => Ok(None),
-        Err(e) => Err(e),
+fn check_rope_tables(
+    base: &Tensor,
+    (ch, sh, cw, sw, gh, gw): Rope2dArg<'_>,
+    n: usize,
+    hd: usize,
+    op: &'static str,
+) -> Result<()> {
+    if hd < 4 || !hd.is_multiple_of(4) {
+        return Err(Error::invalid_shape(op, base.shape(), format!("head_dim {hd} not divisible by 4")));
     }
+    if gh.checked_mul(gw) != Some(n) {
+        return Err(Error::invalid_shape(op, base.shape(), format!("seq len {n} != {gh} * {gw}")));
+    }
+    let q = hd / 4;
+    base.check_same_device_all(&[ch, sh, cw, sw], op)?;
+    for (t, exp) in [(ch, [gh, q]), (sh, [gh, q]), (cw, [gw, q]), (sw, [gw, q])] {
+        if !t.dtype().is_float() {
+            return Err(Error::DTypeMismatch { op, expected: DType::F32, got: t.dtype() });
+        }
+        if t.dims() != exp {
+            return Err(Error::ShapeMismatch { op, lhs: Shape::new(&exp), rhs: t.shape().clone() });
+        }
+    }
+    Ok(())
 }
 
-pub(super) fn to_f32_detached(t: &Tensor) -> Result<Tensor> {
-    let d = t.detach();
-    if d.dtype() == DType::F32 { Ok(d) } else { d.to_dtype(DType::F32) }
+#[derive(Clone)]
+pub(super) struct SavedRope {
+    det: Option<(Tensor, Tensor, Tensor, Tensor, usize, usize)>,
+    req: [bool; 4],
+    dts: [DType; 4],
+}
+
+impl SavedRope {
+    pub(super) fn from_arg(rope2d: Option<Rope2dArg<'_>>) -> Self {
+        Self {
+            det: rope2d.map(|(a, b, c, d, gh, gw)| (a.detach(), b.detach(), c.detach(), d.detach(), gh, gw)),
+            req: rope2d.map_or([false; 4], |(a, b, c, d, _, _)| {
+                [a.requires_grad(), b.requires_grad(), c.requires_grad(), d.requires_grad()]
+            }),
+            dts: rope2d
+                .map_or([DType::F32; 4], |(a, b, c, d, _, _)| [a.dtype(), b.dtype(), c.dtype(), d.dtype()]),
+        }
+    }
+    pub(super) fn any_req(&self) -> bool {
+        self.req.iter().any(|&r| r)
+    }
+    pub(super) fn as_arg(&self) -> Option<Rope2dArg<'_>> {
+        self.det.as_ref().map(|(a, b, c, d, gh, gw)| (a, b, c, d, *gh, *gw))
+    }
+    pub(super) fn push_grads(
+        &self,
+        gs: &mut SmallVec<[Option<Tensor>; 2]>,
+        qkv: &Tensor,
+        cfg: &QkvCfg<'_>,
+        dq: Option<&Tensor>,
+        dk: Option<&Tensor>,
+        rstd_qk: Option<&Tensor>,
+    ) -> Result<()> {
+        if self.det.is_some() {
+            if self.any_req() {
+                gs.extend(qkv_rope2d_table_grads(qkv, cfg, dq, dk, rstd_qk, self.req, self.dts)?);
+            } else {
+                gs.extend([const { None }; 4]);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn rope2d_cpu_f32(
@@ -111,7 +169,7 @@ fn rope2d_composite(
         let (xx1, xx2) = (x5.narrow(4, 2 * q, q)?, x5.narrow(4, 3 * q, q)?);
         let (rx1, rx2) = (xx1.mul(&cw)?.sub(&xx2.mul(&sw)?)?, xx1.mul(&sw)?.add(&xx2.mul(&cw)?)?);
         let y = Tensor::cat(&[ry1, ry2, rx1, rx2], 4)?.reshape([b, heads, n, d])?;
-        if dt == DType::F32 { Ok(y) } else { y.to_dtype(dt) }
+        cast_dtype(y, dt)
     })
 }
 
@@ -131,7 +189,7 @@ fn rope2d_raw(
     }
     let has_f16 = [x, cos_h, sin_h, cos_w, sin_w].iter().any(|t| t.dtype() == DType::F16);
     let be = x.backend()?;
-    let fused = opt_rope_unsupported(
+    let fused = opt_unsupported_f16(
         has_f16,
         with_views_of([x, cos_h, sin_h, cos_w, sin_w], |[xv, chv, shv, cwv, swv]| {
             be.rope2d(xv, chv, shv, cwv, swv, inverse)
@@ -226,23 +284,8 @@ pub(super) fn validate_qkv_cfg<'a>(
             return Err(Error::ShapeMismatch { op, lhs: Shape::new(&[hd]), rhs: w.shape().clone() });
         }
     }
-    if let Some((ch, sh, cw, sw, gh, gw)) = rope2d {
-        if hd < 4 || !hd.is_multiple_of(4) {
-            return Err(Error::invalid_shape(op, qkv.shape(), format!("head_dim {hd} not divisible by 4")));
-        }
-        if gh.checked_mul(gw) != Some(n) {
-            return Err(Error::invalid_shape(op, qkv.shape(), format!("seq len {n} != {gh} * {gw}")));
-        }
-        let q = hd / 4;
-        qkv.check_same_device_all(&[ch, sh, cw, sw], op)?;
-        for (t, exp) in [(ch, [gh, q]), (sh, [gh, q]), (cw, [gw, q]), (sw, [gw, q])] {
-            if !t.dtype().is_float() {
-                return Err(Error::DTypeMismatch { op, expected: DType::F32, got: t.dtype() });
-            }
-            if t.dims() != exp {
-                return Err(Error::ShapeMismatch { op, lhs: Shape::new(&exp), rhs: t.shape().clone() });
-            }
-        }
+    if let Some(r) = rope2d {
+        check_rope_tables(qkv, r, n, hd, op)?;
     }
     Ok(QkvCfg { b, n, h: num_heads, hd, qk_norm, w_q, w_k, eps_q, eps_k, rope2d })
 }
@@ -375,8 +418,7 @@ fn qkv_composite(
             q = rope2d_raw(&q, ch, sh, cw, sw, false)?;
             k = rope2d_raw(&k, ch, sh, cw, sw, false)?;
         }
-        let cast = |t: Tensor| if dt == DType::F32 { Ok(t) } else { t.to_dtype(dt) };
-        Ok((cast(q)?, cast(k)?, cast(v0)?, rstd))
+        Ok((cast_dtype(q, dt)?, cast_dtype(k, dt)?, cast_dtype(v0, dt)?, rstd))
     })
 }
 
@@ -414,10 +456,7 @@ fn qkv_bwd_composite(
             let c2 = gw.mul(&xh)?.mean(-1, true)?;
             let dx = r.mul(&gw.sub(&xh.mul(&c2)?)?)?.transpose(1, 2)?.reshape([b, n, d])?;
             let dw = match (nw, w_opt) {
-                (true, Some(w)) => {
-                    let s = gp.mul(&xh)?.sum([0, 1, 2], false)?;
-                    Some(if w.dtype() == DType::F32 { s } else { s.to_dtype(w.dtype())? })
-                }
+                (true, Some(w)) => Some(cast_dtype(gp.mul(&xh)?.sum([0, 1, 2], false)?, w.dtype())?),
                 _ => None,
             };
             Ok((dx, dw))
@@ -429,8 +468,7 @@ fn qkv_bwd_composite(
                 Some(g) => to_f32_detached(g)?.transpose(1, 2)?.reshape([b, n, d])?,
                 None => Tensor::zeros_with([b, n, d], DType::F32, qkv.device())?,
             };
-            let cat = Tensor::cat(&[dx_q, dx_k, dx_v], 2)?;
-            Some(if dt == DType::F32 { cat } else { cat.to_dtype(dt)? })
+            Some(cast_dtype(Tensor::cat(&[dx_q, dx_k, dx_v], 2)?, dt)?)
         } else {
             None
         };
@@ -446,21 +484,15 @@ fn with_qkv_params<'a, R>(
     f: impl FnOnce(&[crate::backend::View<'_>], &[Option<usize>], &QkvNormRopeParams<'_>) -> Result<R>,
 ) -> Result<Option<R>> {
     let mut ts: SmallVec<[&'a Tensor; 11]> = smallvec::smallvec![qkv];
-    let mut push = |opt: Option<&'a Tensor>| {
-        opt.map(|t| {
-            ts.push(t);
-            ts.len() - 1
-        })
-    };
-    let ex_idx: SmallVec<[Option<usize>; 4]> = extra.iter().map(|&o| push(o)).collect();
-    let (wqi, wki) = (push(c.w_q), push(c.w_k));
+    let ex_idx: SmallVec<[Option<usize>; 4]> = extra.iter().map(|&o| push_opt(&mut ts, o)).collect();
+    let (wqi, wki) = (push_opt(&mut ts, c.w_q), push_opt(&mut ts, c.w_k));
     let ri = c.rope2d.map(|(ch, sh, cw, sw, gh, gw)| {
         let base = ts.len();
         ts.extend([ch, sh, cw, sw]);
         (base, gh, gw)
     });
     let has_f16 = ts.iter().any(|t| t.dtype() == DType::F16);
-    opt_rope_unsupported(
+    opt_unsupported_f16(
         has_f16,
         with_views_dyn(&ts, |vs| {
             let p = QkvNormRopeParams {
@@ -577,8 +609,7 @@ pub(super) fn qkv_qk_norm_rope2d_bwd_raw(
             let cast_w = |s: Option<Storage>, w: Option<&Tensor>| -> Result<Option<Tensor>> {
                 match (s, w) {
                     (Some(st), Some(wt)) => {
-                        let t = Tensor::wrap(st, Shape::new(&[c.hd]), OP)?;
-                        if t.dtype() == wt.dtype() { Ok(Some(t)) } else { Ok(Some(t.to_dtype(wt.dtype())?)) }
+                        Ok(Some(cast_dtype(Tensor::wrap(st, Shape::new(&[c.hd]), OP)?, wt.dtype())?))
                     }
                     _ => Ok(None),
                 }
@@ -628,7 +659,7 @@ pub(super) fn qkv_rope2d_table_grads(
         }
         for i in 0..4 {
             if let Some(t) = acc[i].take() {
-                acc[i] = Some(if dts[i] == DType::F32 { t } else { t.to_dtype(dts[i])? });
+                acc[i] = Some(cast_dtype(t, dts[i])?);
             }
         }
         Ok(acc)
@@ -644,39 +675,14 @@ impl Tensor {
     /// `F32` internally and outputs `self.dtype()`.
     pub fn rope2d(&self, cos_h: &Tensor, sin_h: &Tensor, cos_w: &Tensor, sin_w: &Tensor) -> Result<Tensor> {
         const OP: &str = "rope2d";
-        self.check_same_device_all(&[cos_h, sin_h, cos_w, sin_w], OP)?;
         self.check_float(OP)?;
-        for t in [cos_h, sin_h, cos_w, sin_w] {
-            if !t.dtype().is_float() {
-                return Err(Error::DTypeMismatch { op: OP, expected: DType::F32, got: t.dtype() });
-            }
-        }
         let (b, heads, n, d) =
             self.dims4().map_err(|_| Error::invalid_shape(OP, self.shape(), "expected [B, H, h * w, D]"))?;
-        if d < 4 || !d.is_multiple_of(4) {
-            return Err(Error::invalid_shape(
-                OP,
-                self.shape(),
-                format!("head_dim must be >= 4 and divisible by 4 (got {d})"),
-            ));
-        }
-        let q = d / 4;
-        let (h, qh) =
+        let (h, _) =
             cos_h.dims2().map_err(|_| Error::invalid_shape(OP, cos_h.shape(), "cos_h must be [h, D/4]"))?;
-        let (w, qw) =
+        let (w, _) =
             cos_w.dims2().map_err(|_| Error::invalid_shape(OP, cos_w.shape(), "cos_w must be [w, D/4]"))?;
-        for (tab, exp) in [(cos_h, [h, q]), (sin_h, [h, q]), (cos_w, [w, q]), (sin_w, [w, q])] {
-            if tab.dims() != exp || qh != q || qw != q {
-                return Err(Error::ShapeMismatch { op: OP, lhs: Shape::new(&exp), rhs: tab.shape().clone() });
-            }
-        }
-        if h.checked_mul(w) != Some(n) {
-            return Err(Error::invalid_shape(
-                OP,
-                self.shape(),
-                format!("sequence length {n} != h * w ({h} * {w})"),
-            ));
-        }
+        check_rope_tables(self, (cos_h, sin_h, cos_w, sin_w, h, w), n, d, OP)?;
 
         let out = rope2d_raw(self, cos_h, sin_h, cos_w, sin_w, false)?;
         Ok(out.maybe_track(OP, &[self, cos_h, sin_h, cos_w, sin_w], || {
@@ -695,10 +701,7 @@ impl Tensor {
                 g.check_same_device(&ch_d, OP)?;
                 g.check_float(OP)?;
                 let dx = req[0]
-                    .then(|| {
-                        let r = rope2d_raw(g, &ch_d, &sh_d, &cw_d, &sw_d, true)?;
-                        if r.dtype() == dts[0] { Ok(r) } else { r.to_dtype(dts[0]) }
-                    })
+                    .then(|| cast_dtype(rope2d_raw(g, &ch_d, &sh_d, &cw_d, &sw_d, true)?, dts[0]))
                     .transpose()?;
                 if !any_tab {
                     return Ok(grads![dx, None, None, None, None]);
@@ -712,7 +715,7 @@ impl Tensor {
                     )?;
                     for i in 0..4 {
                         if let Some(t) = raw[i].take() {
-                            raw[i] = Some(if dts[i + 1] == DType::F32 { t } else { t.to_dtype(dts[i + 1])? });
+                            raw[i] = Some(cast_dtype(t, dts[i + 1])?);
                         }
                     }
                     Ok::<_, Error>(raw)
@@ -748,13 +751,7 @@ impl Tensor {
             return Ok((q, k, v));
         }
         let rstd_cell = rstd_qk.as_ref().map(Tensor::saved_cell);
-        let rope_det =
-            rope2d.map(|(a, b, c, d, gh, gw)| (a.detach(), b.detach(), c.detach(), d.detach(), gh, gw));
-        let rope_req = rope2d.map_or([false; 4], |(a, b, c, d, _, _)| {
-            [a.requires_grad(), b.requires_grad(), c.requires_grad(), d.requires_grad()]
-        });
-        let rope_dts =
-            rope2d.map_or([DType::F32; 4], |(a, b, c, d, _, _)| [a.dtype(), b.dtype(), c.dtype(), d.dtype()]);
+        let rope_save = SavedRope::from_arg(rope2d);
         let (b, n, h, hd) = (cfg.b, cfg.n, cfg.h, cfg.hd);
 
         let attach_qk = |out: Tensor, is_q: bool, w_opt: Option<&Tensor>| -> Tensor {
@@ -769,12 +766,12 @@ impl Tensor {
             let saved: SmallVec<[_; 1]> = rstd_cell.iter().cloned().collect();
             let (qkv_d, qkv_req) = (self.detach(), self.requires_grad());
             let (w_d, w_req) = (w_opt.map(Tensor::detach), w_opt.is_some_and(Tensor::requires_grad));
-            let (rstd_c, r_det) = (rstd_qk.clone(), rope_det.clone());
+            let (rstd_c, rs) = (rstd_qk.clone(), rope_save.clone());
             out.track_saved_cells(OP, &ins, saved, move |g| {
-                let r_ref = r_det.as_ref().map(|(a, b, c, d, gh, gw)| (a, b, c, d, *gh, *gw));
                 let (wq_r, wk_r) =
                     (is_q.then_some(w_d.as_ref()).flatten(), (!is_q).then_some(w_d.as_ref()).flatten());
-                let c_bw = QkvCfg { b, n, h, hd, qk_norm, w_q: wq_r, w_k: wk_r, eps_q, eps_k, rope2d: r_ref };
+                let c_bw =
+                    QkvCfg { b, n, h, hd, qk_norm, w_q: wq_r, w_k: wk_r, eps_q, eps_k, rope2d: rs.as_arg() };
                 let gin = if is_q { [Some(g), None, None] } else { [None, Some(g), None] };
                 let (dqkv, dwq, dwk) = qkv_qk_norm_rope2d_bwd_raw(
                     &qkv_d,
@@ -787,21 +784,7 @@ impl Tensor {
                 if w_d.is_some() {
                     gs.push(if is_q { dwq } else { dwk });
                 }
-                if r_det.is_some() {
-                    if rope_req.iter().any(|&r| r) {
-                        gs.extend(qkv_rope2d_table_grads(
-                            &qkv_d,
-                            &c_bw,
-                            gin[0],
-                            gin[1],
-                            rstd_c.as_ref(),
-                            rope_req,
-                            rope_dts,
-                        )?);
-                    } else {
-                        gs.extend([None, None, None, None]);
-                    }
-                }
+                rs.push_grads(&mut gs, &qkv_d, &c_bw, gin[0], gin[1], rstd_c.as_ref())?;
                 Ok(gs)
             })
         };
@@ -843,6 +826,7 @@ impl Tensor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::test_mock::assert_close;
     use crate::rng::Rng;
     use crate::testing::grad_check;
 
@@ -857,10 +841,11 @@ mod tests {
         for &(b, heads, h, w, d) in &[(2usize, 3usize, 2usize, 3usize, 4usize), (2, 2, 3, 2, 16)] {
             let x = Tensor::randn([b, heads, h * w, d], 0.0, 1.0, &mut rng);
             let (ch, sh, cw, sw) = make_tables(h, w, d / 4, &mut rng);
-            let (got, want) =
-                (x.rope2d(&ch, &sh, &cw, &sw)?, rope2d_composite(&x, &ch, &sh, &cw, &sw, false)?);
-            assert!(
-                got.to_vec::<f32>()?.iter().zip(want.to_vec::<f32>()?).all(|(a, b)| (a - b).abs() < 1e-6)
+            assert_close(
+                &x.rope2d(&ch, &sh, &cw, &sw)?,
+                &rope2d_composite(&x, &ch, &sh, &cw, &sw, false)?,
+                1e-6,
+                "rope2d",
             );
             grad_check(|xs| xs[0].rope2d(&ch, &sh, &cw, &sw), std::slice::from_ref(&x))?;
             grad_check(
@@ -873,10 +858,11 @@ mod tests {
                 cw.to_dtype(DType::F16)?,
                 sw.to_dtype(DType::F16)?,
             );
-            let got16 = x.rope2d(&ch16, &sh16, &cw16, &sw16)?;
-            let want16 = rope2d_composite(&x, &ch16, &sh16, &cw16, &sw16, false)?;
-            assert!(
-                got16.to_vec::<f32>()?.iter().zip(want16.to_vec::<f32>()?).all(|(a, b)| (a - b).abs() < 1e-6)
+            assert_close(
+                &x.rope2d(&ch16, &sh16, &cw16, &sw16)?,
+                &rope2d_composite(&x, &ch16, &sh16, &cw16, &sw16, false)?,
+                1e-6,
+                "rope2d_f16",
             );
             grad_check(|xs| xs[0].rope2d(&ch16, &sh16, &cw16, &sw16), &[x])?;
         }
@@ -884,21 +870,27 @@ mod tests {
         let (ch_b, sh_b, cw_b, sw_b) = make_tables(5, 6, 2, &mut rng);
         let (ch, sh, cw, sw) =
             (ch_b.narrow(0, 1, 2)?, sh_b.narrow(0, 1, 2)?, cw_b.narrow(0, 2, 3)?, sw_b.narrow(0, 2, 3)?);
-        let (got, want) =
-            (x_nc.rope2d(&ch, &sh, &cw, &sw)?, rope2d_composite(&x_nc, &ch, &sh, &cw, &sw, false)?);
-        assert!(got.to_vec::<f32>()?.iter().zip(want.to_vec::<f32>()?).all(|(a, b)| (a - b).abs() < 1e-6));
+        assert_close(
+            &x_nc.rope2d(&ch, &sh, &cw, &sw)?,
+            &rope2d_composite(&x_nc, &ch, &sh, &cw, &sw, false)?,
+            1e-6,
+            "rope2d_nc",
+        );
         grad_check(|xs| xs[0].transpose(1, 2)?.rope2d(&ch, &sh, &cw, &sw), &[x_nc.transpose(1, 2)?])?;
         let empty = Tensor::zeros([0, 2, 6, 8]).requires_grad_();
         let ey = empty.rope2d(&ch, &sh, &cw, &sw)?;
-        assert_eq!(ey.dims(), &[0, 2, 6, 8]);
         assert_eq!(
-            ey.backward_with(&Tensor::zeros([0, 2, 6, 8]))?.get(&empty).unwrap().dims(),
-            &[0, 2, 6, 8]
+            (ey.dims(), ey.backward_with(&Tensor::zeros([0, 2, 6, 8]))?.get(&empty).unwrap().dims()),
+            (&[0, 2, 6, 8][..], &[0, 2, 6, 8][..])
         );
-        assert!(Tensor::zeros([2, 6, 8]).rope2d(&ch, &sh, &cw, &sw).is_err());
-        assert!(Tensor::zeros([1, 1, 6, 6]).rope2d(&ch, &sh, &cw, &sw).is_err());
-        assert!(Tensor::zeros([1, 1, 5, 8]).rope2d(&ch, &sh, &cw, &sw).is_err());
-        assert!(Tensor::zeros([1, 1, 6, 8]).rope2d(&Tensor::zeros([2, 3]), &sh, &cw, &sw).is_err());
+        for r in [
+            Tensor::zeros([2, 6, 8]).rope2d(&ch, &sh, &cw, &sw),
+            Tensor::zeros([1, 1, 6, 6]).rope2d(&ch, &sh, &cw, &sw),
+            Tensor::zeros([1, 1, 5, 8]).rope2d(&ch, &sh, &cw, &sw),
+            Tensor::zeros([1, 1, 6, 8]).rope2d(&Tensor::zeros([2, 3]), &sh, &cw, &sw),
+        ] {
+            assert!(r.is_err());
+        }
         Ok(())
     }
 
@@ -910,11 +902,7 @@ mod tests {
         let qkv = Tensor::randn([b, n, 3 * d], 0.0, 1.0, &mut rng);
         let (wq, wk) = (Tensor::randn([hd], 1.0, 0.2, &mut rng), Tensor::randn([hd], 1.0, 0.2, &mut rng));
         let (ch, sh, cw, sw) = make_tables(gh, gw, hd / 4, &mut rng);
-        let (a_q, a_k, a_v) = (
-            Tensor::randn([b, h, n, hd], 0.0, 0.5, &mut rng),
-            Tensor::randn([b, h, n, hd], 0.0, 0.5, &mut rng),
-            Tensor::randn([b, h, n, hd], 0.0, 0.5, &mut rng),
-        );
+        let [a_q, a_k, a_v] = [0, 1, 2].map(|_| Tensor::randn([b, h, n, hd], 0.0, 0.5, &mut rng));
         for qk_norm in [false, true] {
             for use_rope in [false, true] {
                 let r_arg = use_rope.then_some((&ch, &sh, &cw, &sw, gh, gw));
@@ -923,36 +911,19 @@ mod tests {
                 let cfg = validate_qkv_cfg(&qkv, h, qk_norm, wqr, wkr, 1e-6, 1e-6, r_arg, "test")?;
                 let (qr, kr, vr, _) = qkv_composite(&qkv, &cfg, false)?;
                 for (g, w) in [(&q, &qr), (&k, &kr), (&v, &vr)] {
-                    assert!(
-                        g.to_vec::<f32>()?.iter().zip(w.to_vec::<f32>()?).all(|(a, b)| (a - b).abs() < 1e-5)
-                    );
+                    assert_close(g, w, 1e-5, "qkv");
                 }
-                if qk_norm {
-                    grad_check(
-                        |xs| {
-                            let (q, k, v) = xs[0].qkv_qk_norm_rope2d(
-                                h,
-                                true,
-                                Some(&xs[1]),
-                                Some(&xs[2]),
-                                1e-6,
-                                1e-6,
-                                r_arg,
-                            )?;
-                            q.mul(&a_q)?.add(&k.mul(&a_k)?)?.add(&v.mul(&a_v)?)
-                        },
-                        &[qkv.clone(), wq.clone(), wk.clone()],
-                    )?;
-                } else {
-                    grad_check(
-                        |xs| {
-                            let (q, k, v) =
-                                xs[0].qkv_qk_norm_rope2d(h, false, None, None, 1e-6, 1e-6, r_arg)?;
-                            q.mul(&a_q)?.add(&k.mul(&a_k)?)?.add(&v.mul(&a_v)?)
-                        },
-                        std::slice::from_ref(&qkv),
-                    )?;
-                }
+                let inputs: Vec<Tensor> =
+                    if qk_norm { vec![qkv.clone(), wq.clone(), wk.clone()] } else { vec![qkv.clone()] };
+                grad_check(
+                    |xs| {
+                        let (wq_i, wk_i) = if qk_norm { (Some(&xs[1]), Some(&xs[2])) } else { (None, None) };
+                        let (q, k, v) =
+                            xs[0].qkv_qk_norm_rope2d(h, qk_norm, wq_i, wk_i, 1e-6, 1e-6, r_arg)?;
+                        q.mul(&a_q)?.add(&k.mul(&a_k)?)?.add(&v.mul(&a_v)?)
+                    },
+                    &inputs,
+                )?;
             }
         }
         grad_check(

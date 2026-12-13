@@ -3,11 +3,8 @@
 
 use smallvec::SmallVec;
 
-use super::rope::{
-    QkvCfg, qkv_qk_norm_rope2d_bwd_raw, qkv_qk_norm_rope2d_raw, qkv_rope2d_table_grads, to_f32_detached,
-    validate_qkv_cfg,
-};
-use super::{opt_unsupported, with_views_of};
+use super::rope::{QkvCfg, SavedRope, qkv_qk_norm_rope2d_bwd_raw, qkv_qk_norm_rope2d_raw, validate_qkv_cfg};
+use super::{cast_dtype, opt_unsupported, to_f32_detached, with_views_of};
 use crate::backend::FlashAttnParams;
 use crate::{CpuStorage, DType, Device, Error, Result, Shape, Storage, Tensor};
 
@@ -93,19 +90,12 @@ impl Tensor {
             (w_q.map(Tensor::detach), w_q.is_some_and(Tensor::requires_grad)),
             (w_k.map(Tensor::detach), w_k.is_some_and(Tensor::requires_grad)),
         );
-        let rope_det =
-            rope2d.map(|(a, b, c, d, gh, gw)| (a.detach(), b.detach(), c.detach(), d.detach(), gh, gw));
-        let rope_req = rope2d.map_or([false; 4], |(a, b, c, d, _, _)| {
-            [a.requires_grad(), b.requires_grad(), c.requires_grad(), d.requires_grad()]
-        });
-        let rope_dts =
-            rope2d.map_or([DType::F32; 4], |(a, b, c, d, _, _)| [a.dtype(), b.dtype(), c.dtype(), d.dtype()]);
+        let rope_save = SavedRope::from_arg(rope2d);
         Ok(out.track_saved_cells(OP, &ins, saved, move |g| {
             let g4 = if out_bnhd { g.reshape([b, n, h, hd])? } else { g.clone() };
-            let any_rope = rope_req.iter().any(|&r| r);
+            let any_rope = rope_save.any_req();
             let need_qkv = [qkv_req || wq_req || any_rope, qkv_req || wk_req || any_rope, qkv_req];
             let [dq, dk, dv] = flash_attn_bwd_raw([&q, &k, &v, &o4, &g4, &lse_t], fp, need_qkv)?;
-            let r_ref = rope_det.as_ref().map(|(a, b, c, d, gh, gw)| (a, b, c, d, *gh, *gw));
             let c_bw = QkvCfg {
                 b,
                 n,
@@ -116,7 +106,7 @@ impl Tensor {
                 w_k: wk_d.as_ref(),
                 eps_q,
                 eps_k,
-                rope2d: r_ref,
+                rope2d: rope_save.as_arg(),
             };
             let (dqkv, dwq, dwk) = qkv_qk_norm_rope2d_bwd_raw(
                 &qkv_d,
@@ -132,21 +122,7 @@ impl Tensor {
             if wk_d.is_some() {
                 gs.push(dwk);
             }
-            if rope_det.is_some() {
-                if any_rope {
-                    gs.extend(qkv_rope2d_table_grads(
-                        &qkv_d,
-                        &c_bw,
-                        dq.as_ref(),
-                        dk.as_ref(),
-                        rstd_qk.as_ref(),
-                        rope_req,
-                        rope_dts,
-                    )?);
-                } else {
-                    gs.extend([const { None }; 4]);
-                }
-            }
+            rope_save.push_grads(&mut gs, &qkv_d, &c_bw, dq.as_ref(), dk.as_ref(), rstd_qk.as_ref())?;
             Ok(gs)
         }))
     }
@@ -163,11 +139,7 @@ fn axpy_f32(dst: &mut [f32], src: &[f32], s: f32) {
 }
 
 fn cast_dev_opt(t: Option<Tensor>, dev: Device, dt: DType) -> Result<Option<Tensor>> {
-    t.map(|x| {
-        let x = if x.device() == dev { x } else { x.to_device(dev)? };
-        if x.dtype() == dt { Ok(x) } else { x.to_dtype(dt) }
-    })
-    .transpose()
+    t.map(|x| cast_dtype(if x.device() == dev { x } else { x.to_device(dev)? }, dt)).transpose()
 }
 
 fn cast_dev3(gs: [Option<Tensor>; 3], dev: Device, dt: DType) -> Result<[Option<Tensor>; 3]> {

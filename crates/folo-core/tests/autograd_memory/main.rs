@@ -34,8 +34,12 @@ impl LiveStats {
     fn peak(&self) -> usize {
         self.peak_bytes.load(Ordering::Relaxed)
     }
-    fn reset_peak(&self) {
+    fn measure_peak<R>(&self, base: usize, f: impl FnOnce() -> Result<R>) -> Result<(usize, R)> {
         self.peak_bytes.store(self.live(), Ordering::Relaxed);
+        let out = f()?;
+        let peak = self.peak() - base;
+        assert_eq!(self.live(), base);
+        Ok((peak, out))
     }
 }
 
@@ -173,17 +177,20 @@ impl Backend for TrackingBackend {
 
 type UnaryCase = (&'static str, fn(&Tensor) -> Result<Tensor>);
 
-fn bits(t: &Tensor) -> Result<Vec<u32>> {
-    Ok(t.to_vec::<f32>()?.into_iter().map(f32::to_bits).collect())
-}
-
 fn assert_bit_exact(name: &str, a: &Tensor, b: &Tensor) -> Result<()> {
     assert_eq!((a.shape(), a.dtype()), (b.shape(), b.dtype()), "{name}: meta mismatch");
     let (av, bv) = (a.to_vec::<f32>()?, b.to_vec::<f32>()?);
-    let max_diff = av.iter().zip(&bv).map(|(p, q)| (p - q).abs()).fold(0.0f32, f32::max);
-    assert_eq!(max_diff, 0.0, "{name}: max_abs_diff = {max_diff}");
-    assert_eq!(bits(a)?, bits(b)?, "{name}: bitwise mismatch");
+    assert_eq!(
+        av.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        bv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "{name}: bitwise mismatch"
+    );
     Ok(())
+}
+
+fn assert_both_bwd_err(y: &Tensor) {
+    assert!(matches!(y.backward(), Err(Error::Autograd(_))));
+    assert!(matches!(y.clone().backward_consuming(), Err(Error::Autograd(_))));
 }
 
 #[test]
@@ -226,20 +233,29 @@ fn storage_free_ops_do_not_retain_input_storage() -> Result<()> {
 
     // Copy, view, reduction, pooling, upsampling, softmax, and indexing ops.
     let (a, b) = (make_act()?, other.add_scalar(0.1)?);
-    let y_cat = Tensor::cat(&[&a, &b], 1)?;
-    let y_pad = a.pad(&[(1, 1), (1, 1)], 0.0)?;
-    let y_sum = a.sum([1, 2], false)?;
-    let y_mean = a.mean([1, 2], false)?;
-    let y_rsum = a.reduce_sum_as([2, 3], true, DType::F32)?;
-    let y_up = a.upsample_nearest2d(2)?;
-    let y_avg = a.avg_pool2d(2, 2, 0)?;
-    let y_aavg = a.adaptive_avg_pool2d([2, 2])?;
-    let y_max = a.max_pool2d(2, 2, 0)?;
-    let y_sm = a.softmax(-1)?;
-    let y_lsm = a.log_softmax(-1)?;
+    let (y_sm, y_lsm) = (a.softmax(-1)?, a.log_softmax(-1)?);
     let nc = a.transpose(1, 2)?;
     let (y_contig, y_nc_reshape) = (nc.contiguous()?, nc.reshape([-1])?);
     drop(nc);
+    let idx = Tensor::from_slice(&[0i64, 2, 1], [3])?;
+    let (y_topk, _) = a.topk(2, true)?;
+    let ops = [
+        Tensor::cat(&[&a, &b], 1)?,
+        a.pad(&[(1, 1), (1, 1)], 0.0)?,
+        a.sum([1, 2], false)?,
+        a.mean([1, 2], false)?,
+        a.reduce_sum_as([2, 3], true, DType::F32)?,
+        a.upsample_nearest2d(2)?,
+        a.avg_pool2d(2, 2, 0)?,
+        a.adaptive_avg_pool2d([2, 2])?,
+        a.max_pool2d(2, 2, 0)?,
+        y_contig,
+        y_nc_reshape,
+        a.index_select(1, &idx)?,
+        a.index_add(1, &idx, &Tensor::zeros([2, 3, 4, 4]))?,
+        y_topk,
+        frozen.gt_scalar(0.0)?.where_cond(&a, &b)?,
+    ];
     let loss_views = a
         .reshape([2, 64])?
         .transpose(0, 1)?
@@ -247,32 +263,9 @@ fn storage_free_ops_do_not_retain_input_storage() -> Result<()> {
         .narrow(1, 0, 32)?
         .broadcast_to([3, 2, 32])?
         .sum_all()?;
-    let idx = Tensor::from_slice(&[0i64, 2, 1], [3])?;
-    let y_isel = a.index_select(1, &idx)?;
-    let y_iadd = a.index_add(1, &idx, &Tensor::zeros([2, 3, 4, 4]))?;
-    let (y_topk, _) = a.topk(2, true)?;
-    let y_where = frozen.gt_scalar(0.0)?.where_cond(&a, &b)?;
     assert_eq!((a.storage_ref_count(), b.storage_ref_count()), (1, 1));
     assert!(y_sm.storage_ref_count() >= 2 && y_lsm.storage_ref_count() >= 2);
-    for t in [
-        y_cat,
-        y_pad,
-        y_sum,
-        y_mean,
-        y_rsum,
-        y_up,
-        y_avg,
-        y_aavg,
-        y_max,
-        y_sm,
-        y_lsm,
-        y_contig,
-        y_nc_reshape,
-        y_isel,
-        y_iadd,
-        y_topk,
-        y_where,
-    ] {
+    for t in ops.into_iter().chain([y_sm, y_lsm]) {
         assert!(t.sum_all()?.backward().is_ok());
     }
     assert!(loss_views.backward().is_ok());
@@ -280,63 +273,56 @@ fn storage_free_ops_do_not_retain_input_storage() -> Result<()> {
     // Asymmetric requires_grad: Mul / Div / MatMul / Conv2d save ONLY operands read in backward.
     let a = make_act()?;
     let y_mul = a.mul(&frozen)?;
-    assert_eq!(a.storage_ref_count(), 1, "mul(grad, frozen) must not retain lhs");
-    assert!(frozen.storage_ref_count() >= 2);
-    assert!(y_mul.sum_all()?.backward().is_ok());
+    assert!(
+        a.storage_ref_count() == 1 && frozen.storage_ref_count() >= 2 && y_mul.sum_all()?.backward().is_ok()
+    );
     drop(y_mul);
     assert_eq!(frozen.storage_ref_count(), 1);
-
-    let y_mul_r = frozen.mul(&a)?;
-    assert_eq!(a.storage_ref_count(), 1, "mul(frozen, grad) must not retain rhs");
-    assert!(y_mul_r.sum_all()?.backward().is_ok());
-
-    let y_div = a.div(&frozen.abs()?.add_scalar(0.5)?)?;
-    assert_eq!(a.storage_ref_count(), 1, "div(grad, frozen) must not retain numerator");
-    assert!(y_div.sum_all()?.backward().is_ok());
+    for y in [frozen.mul(&a)?, a.div(&frozen.abs()?.add_scalar(0.5)?)?] {
+        assert!(a.storage_ref_count() == 1 && y.sum_all()?.backward().is_ok());
+    }
 
     let x2_act = Tensor::randn([4, 8], 0.0, 1.0, &mut rng).requires_grad_().add_scalar(0.1)?;
     let w_frozen = Tensor::randn([8, 6], 0.0, 1.0, &mut rng);
     let y_mm = x2_act.matmul(&w_frozen)?;
-    assert_eq!(x2_act.storage_ref_count(), 1, "matmul(grad, frozen_w) must not retain lhs");
-    assert!(y_mm.sum_all()?.backward().is_ok());
-
+    assert!(x2_act.storage_ref_count() == 1 && y_mm.sum_all()?.backward().is_ok());
     let w_grad = Tensor::randn([8, 6], 0.0, 1.0, &mut rng).requires_grad_();
     let y_mm2 = Tensor::randn([4, 8], 0.0, 1.0, &mut rng).matmul(&w_grad)?;
-    assert_eq!(w_grad.storage_ref_count(), 1, "matmul(frozen_x, grad_w) must not retain rhs");
-    assert!(y_mm2.sum_all()?.backward().is_ok());
-
+    assert!(w_grad.storage_ref_count() == 1 && y_mm2.sum_all()?.backward().is_ok());
     let y_mm0 = x2_act.matmul_scaled_as(&w_grad, 0.0, DType::F32)?;
-    assert_eq!((x2_act.storage_ref_count(), w_grad.storage_ref_count()), (1, 1));
-    assert!(y_mm0.sum_all()?.backward().is_ok());
-
+    assert!(
+        (x2_act.storage_ref_count(), w_grad.storage_ref_count()) == (1, 1)
+            && y_mm0.sum_all()?.backward().is_ok()
+    );
     let cw_frozen = Tensor::randn([4, 4, 3, 3], 0.0, 0.2, &mut rng);
     let cb_grad = Tensor::zeros([4]).requires_grad_();
     let y_conv = a.conv2d(&cw_frozen, Some(&cb_grad), 1, 1, 1, 1)?;
-    assert_eq!((a.storage_ref_count(), cb_grad.storage_ref_count()), (1, 1));
-    assert!(y_conv.sum_all()?.backward().is_ok());
+    assert!(
+        (a.storage_ref_count(), cb_grad.storage_ref_count()) == (1, 1)
+            && y_conv.sum_all()?.backward().is_ok()
+    );
 
     // F16-capable backend: `to_dtype(F16)` and autocast `matmul` / `conv2d` never pin F32 activations.
     let dev = Device::Gpu(55);
     let (be, _) = TrackingBackend::new(dev, true);
     let _ = register_backend(dev, be);
-    let x = Tensor::randn([2, 8], 0.0, 1.0, &mut rng).to_device(dev)?.detach().requires_grad_();
-    let w = Tensor::randn([8, 6], 0.0, 0.2, &mut rng).to_device(dev)?.detach().requires_grad_();
+    let on_dev = |t: Tensor| -> Result<Tensor> { Ok(t.to_device(dev)?.detach().requires_grad_()) };
+    let (x, w) = (
+        on_dev(Tensor::randn([2, 8], 0.0, 1.0, &mut rng))?,
+        on_dev(Tensor::randn([8, 6], 0.0, 0.2, &mut rng))?,
+    );
     let h = x.add_scalar(0.1)?;
     let h16 = h.to_dtype(DType::F16)?;
-    assert_eq!(h.storage_ref_count(), 1, "to_dtype(F16) must not retain F32 input");
-    assert!(h16.to_dtype(DType::F32)?.sum_all()?.backward().is_ok());
+    assert!(h.storage_ref_count() == 1 && h16.to_dtype(DType::F32)?.sum_all()?.backward().is_ok());
 
     let _ac = autocast();
     let y_mm = h.matmul(&w)?;
-    assert_eq!(h.storage_ref_count(), 1, "autocast matmul must not retain F32 activation");
-    assert!(y_mm.to_dtype(DType::F32)?.sum_all()?.backward().is_ok());
-
-    let cx = Tensor::randn([1, 4, 4, 4], 0.0, 1.0, &mut rng).to_device(dev)?.detach().requires_grad_();
-    let cw = Tensor::randn([4, 4, 3, 3], 0.0, 0.2, &mut rng).to_device(dev)?.detach().requires_grad_();
+    assert!(h.storage_ref_count() == 1 && y_mm.to_dtype(DType::F32)?.sum_all()?.backward().is_ok());
+    let cx = on_dev(Tensor::randn([1, 4, 4, 4], 0.0, 1.0, &mut rng))?;
+    let cw = on_dev(Tensor::randn([4, 4, 3, 3], 0.0, 0.2, &mut rng))?;
     let ch = cx.add_scalar(0.1)?;
     let y_cv = ch.conv2d(&cw, None, 1, 1, 1, 1)?;
-    assert_eq!(ch.storage_ref_count(), 1, "autocast conv2d must not retain F32 activation");
-    assert!(y_cv.to_dtype(DType::F32)?.sum_all()?.backward().is_ok());
+    assert!(ch.storage_ref_count() == 1 && y_cv.to_dtype(DType::F32)?.sum_all()?.backward().is_ok());
     Ok(())
 }
 
@@ -397,17 +383,35 @@ impl MiniNet {
         ]
     }
 
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let h1 = x.conv2d(&self.c1_w, Some(&self.c1_b), 1, 1, 1, 1)?.silu()?;
-        let h2 = h1.avg_pool2d(2, 2, 0)?.conv2d(&self.c2_w, Some(&self.c2_b), 1, 1, 1, 1)?.gelu()?;
-        let cat = Tensor::cat(&[&h1, &h2.upsample_nearest2d(2)?], 1)?;
-        let fused = cat.conv2d(&self.c3_w, Some(&self.c3_b), 1, 0, 1, 1)?.add(&h1)?;
+    fn forward_ex(&self, x: &Tensor, amp: bool, pin_all: Option<&mut Vec<Tensor>>) -> Result<Tensor> {
+        let _ac = amp.then(autocast);
+        let cell = pin_all.is_some().then(|| std::cell::RefCell::new(Vec::new()));
+        let pin = |t: Tensor| -> Tensor {
+            if let Some(c) = &cell {
+                c.borrow_mut().push(t.clone());
+            }
+            t
+        };
+        let h1 = pin(pin(x.conv2d(&self.c1_w, Some(&self.c1_b), 1, 1, 1, 1)?).silu()?);
+        let down = pin(h1.avg_pool2d(2, 2, 0)?);
+        let h2 = pin(pin(down.conv2d(&self.c2_w, Some(&self.c2_b), 1, 1, 1, 1)?).gelu()?);
+        let up = pin(h2.upsample_nearest2d(2)?);
+        let cat = pin(Tensor::cat(&[&h1, &up], 1)?);
+        let fused = pin(pin(cat.conv2d(&self.c3_w, Some(&self.c3_b), 1, 0, 1, 1)?).add(&h1)?);
         let (b, c, h, w) = fused.dims4()?;
-        let tokens = fused.reshape([b, c, h * w])?.transpose(1, 2)?;
-        let normed = tokens.layer_norm(Some(&self.ln_w), Some(&self.ln_b), 1e-5)?;
-        let (q, k, v) = (normed.matmul(&self.q_w)?, normed.matmul(&self.k_w)?, normed.matmul(&self.v_w)?);
-        let attn = q.matmul(&k.transpose(1, 2)?)?.mul_scalar((c as f32).sqrt().recip())?.softmax(-1)?;
-        attn.matmul(&v)?.matmul(&self.o_w)?.add(&tokens)?.square()?.mean_all()
+        let tokens = pin(fused.reshape([b, c, h * w])?.transpose(1, 2)?);
+        let src =
+            if amp { tokens.clone() } else { tokens.layer_norm(Some(&self.ln_w), Some(&self.ln_b), 1e-5)? };
+        let (q, k, v) =
+            (pin(src.matmul(&self.q_w)?), pin(src.matmul(&self.k_w)?), pin(src.matmul(&self.v_w)?));
+        let scores = pin(q.matmul(&k.transpose(1, 2)?)?.mul_scalar((c as f32).sqrt().recip())?);
+        let attn = pin(scores.softmax(-1)?);
+        let out = pin(pin(pin(attn.matmul(&v)?).matmul(&self.o_w)?).add(&tokens)?);
+        let loss = (if amp { out.to_dtype(DType::F32)? } else { out }).square()?.mean_all()?;
+        if let (Some(dst), Some(c)) = (pin_all, cell) {
+            dst.extend(c.into_inner());
+        }
+        Ok(loss)
     }
 }
 
@@ -417,13 +421,11 @@ fn backward_consuming_matches_backward_bit_exact() -> Result<()> {
     let x = Tensor::randn([2, 8, 8, 8], 0.0, 1.0, &mut rng).requires_grad_();
     let net = MiniNet::new(Device::Cpu, 1004)?;
 
-    let loss_keep = net.forward(&x)?;
+    let loss_keep = net.forward_ex(&x, false, None)?;
     let (g_ref1, g_ref2) = (loss_keep.backward()?, loss_keep.backward()?);
-    let g_cons = net.forward(&x)?.backward_consuming()?;
+    let g_cons = net.forward_ex(&x, false, None)?.backward_consuming()?;
 
-    assert_bit_exact("x (repeat)", g_ref1.get(&x).unwrap(), g_ref2.get(&x).unwrap())?;
-    assert_bit_exact("x (consuming)", g_ref1.get(&x).unwrap(), g_cons.get(&x).unwrap())?;
-    for (name, p) in net.params() {
+    for (name, p) in std::iter::once(("x", &x)).chain(net.params()) {
         assert_bit_exact(name, g_ref1.get(p).unwrap(), g_ref2.get(p).unwrap())?;
         assert_bit_exact(name, g_ref1.get(p).unwrap(), g_cons.get(p).unwrap())?;
     }
@@ -466,14 +468,12 @@ fn backward_consuming_rejects_double_consumption_cleanly() -> Result<()> {
     let loss = x.mul(&w)?.silu()?.sum_all()?;
     let clone = loss.clone();
     assert_eq!(loss.backward_consuming()?.len(), 2);
-    assert!(matches!(clone.backward(), Err(Error::Autograd(_))));
-    assert!(matches!(clone.backward_consuming(), Err(Error::Autograd(_))));
+    assert_both_bwd_err(&clone);
 
     let shared = x.mul(&w)?.silu()?;
     let (root1, root2) = (shared.add_scalar(1.0)?.sum_all()?, shared.mul_scalar(2.0)?.sum_all()?);
     assert!(root1.backward_consuming().is_ok());
-    assert!(matches!(root2.backward(), Err(Error::Autograd(_))));
-    assert!(matches!(root2.backward_consuming(), Err(Error::Autograd(_))));
+    assert_both_bwd_err(&root2);
 
     assert!(matches!(x.mul(&w)?.backward_consuming(), Err(Error::Autograd(_))));
     assert!(matches!(Tensor::ones([1]).backward_consuming(), Err(Error::Autograd(_))));
@@ -504,24 +504,21 @@ fn progressive_release_reduces_peak_live_bytes() -> Result<()> {
     let scale = Tensor::full([1, 32, 1, 1], 0.5).to_device(dev)?.detach();
 
     let run_forward =
-        |mut keep_all: Option<&mut Vec<Tensor>>, probe: Option<&Arc<Mutex<Vec<usize>>>>| -> Result<Tensor> {
+        |keep_all: Option<&mut Vec<Tensor>>, probe: Option<&Arc<Mutex<Vec<usize>>>>| -> Result<Tensor> {
             let mut h = x.clone();
-            let mut pin = |t: &Tensor| {
-                if let Some(v) = keep_all.as_deref_mut() {
-                    v.push(t.clone());
+            let cell = keep_all.is_some().then(|| std::cell::RefCell::new(Vec::new()));
+            let pin = |t: Tensor| -> Tensor {
+                if let Some(c) = &cell {
+                    c.borrow_mut().push(t.clone());
                 }
+                t
             };
             for i in 0..layers {
-                let conv = h.conv2d(&conv_ws[i], Some(&conv_bs[i]), 1, 1, 1, 1)?;
-                pin(&conv);
-                let act = conv.silu()?;
-                pin(&act);
-                let scaled = act.mul(&scale)?;
-                pin(&scaled);
-                let shifted = scaled.add_scalar(0.01)?;
-                pin(&shifted);
-                let res = shifted.add(&h)?;
-                pin(&res);
+                let res =
+                    pin(pin(pin(pin(pin(h.conv2d(&conv_ws[i], Some(&conv_bs[i]), 1, 1, 1, 1)?).silu()?)
+                        .mul(&scale)?)
+                    .add_scalar(0.01)?)
+                    .add(&h)?);
                 h = if let Some(samples) = probe {
                     let (s_ref, st_ref) = (samples.clone(), stats.clone());
                     let out = with_no_grad(|| res.contiguous())?;
@@ -533,65 +530,48 @@ fn progressive_release_reduces_peak_live_bytes() -> Result<()> {
                     res
                 };
             }
-            let flat = h.reshape([2, 32, 256])?;
-            pin(&flat);
-            let probs = flat.softmax(-1)?;
-            pin(&probs);
-            let pooled = probs.mean(-1, false)?;
-            pin(&pooled);
-            pooled.sum_all()
+            let loss = pin(pin(pin(h.reshape([2, 32, 256])?).softmax(-1)?).mean(-1, false)?).sum_all()?;
+            if let (Some(dst), Some(c)) = (keep_all, cell) {
+                dst.extend(c.into_inner());
+            }
+            Ok(loss)
         };
 
     let base_live = stats.live();
-    stats.reset_peak();
-    let (peak_legacy, fwd_live_legacy) = {
+    let (peak_legacy, fwd_live_legacy) = stats.measure_peak(base_live, || {
         let mut pinned = Vec::new();
         let loss = run_forward(Some(&mut pinned), None)?;
-        let fwd_live = stats.live() - base_live;
+        let fwd = stats.live() - base_live;
         assert_eq!(loss.backward()?.len(), 2 * layers);
-        (stats.peak() - base_live, fwd_live)
-    };
-    assert_eq!(stats.live(), base_live);
-
-    stats.reset_peak();
-    let (peak_graph_edge, fwd_live_new) = {
+        Ok(fwd)
+    })?;
+    let (peak_graph_edge, fwd_live_new) = stats.measure_peak(base_live, || {
         let loss = run_forward(None, None)?;
-        let fwd_live = stats.live() - base_live;
+        let fwd = stats.live() - base_live;
         assert_eq!(loss.backward()?.len(), 2 * layers);
-        (stats.peak() - base_live, fwd_live)
-    };
-    assert_eq!(stats.live(), base_live);
-
+        Ok(fwd)
+    })?;
     let samples = Arc::new(Mutex::new(Vec::new()));
-    let post_bwd_live = {
+    let (_, post_bwd_live) = stats.measure_peak(base_live, || {
         let loss = run_forward(None, Some(&samples))?;
         let grads = loss.backward_consuming()?;
         assert_eq!(grads.len(), 2 * layers);
-        stats.live() - base_live
-    };
-    assert_eq!(stats.live(), base_live);
-
-    stats.reset_peak();
-    let peak_consuming = {
+        Ok(stats.live() - base_live)
+    })?;
+    let (peak_consuming, ()) = stats.measure_peak(base_live, || {
         let loss = run_forward(None, None)?;
         assert_eq!(loss.backward_consuming()?.len(), 2 * layers);
-        stats.peak() - base_live
-    };
-    assert_eq!(stats.live(), base_live);
+        Ok(())
+    })?;
 
     let reduction_pct = (1.0 - peak_consuming as f64 / peak_legacy as f64) * 100.0;
     let probe_vals = samples.lock().unwrap().clone();
-    eprintln!(
-        "autograd_memory F32 ResConv+Softmax: fwd_live {fwd_live_legacy}B -> {fwd_live_new}B | \
-         peak_live legacy={peak_legacy}B -> graph_edge={peak_graph_edge}B -> consuming={peak_consuming}B \
-         ({reduction_pct:.1}% reduction) | post_bwd={post_bwd_live}B | probe={probe_vals:?}"
+    assert!(fwd_live_new < fwd_live_legacy && peak_consuming < peak_graph_edge && reduction_pct >= 30.0);
+    assert!(
+        probe_vals.len() == layers
+            && probe_vals.windows(2).all(|w| w[0] > w[1])
+            && post_bwd_live < fwd_live_new
     );
-    assert!(fwd_live_new < fwd_live_legacy);
-    assert!(peak_consuming < peak_graph_edge);
-    assert!(reduction_pct >= 30.0, "got {reduction_pct:.1}%");
-    assert_eq!(probe_vals.len(), layers);
-    assert!(probe_vals.windows(2).all(|w| w[0] > w[1]), "non-monotonic probe: {probe_vals:?}");
-    assert!(post_bwd_live < fwd_live_new);
 
     // Weak leaf edge releases leaf StorageCell immediately upon drop while preserving gradient delivery.
     {
@@ -601,7 +581,7 @@ fn progressive_release_reduces_peak_live_bytes() -> Result<()> {
         let y = leaf.add_scalar(1.0)?.sum_all()?;
         assert_eq!(leaf.storage_ref_count(), 1);
         drop(leaf);
-        assert!(stats.live() <= before + 16, "live={} before={}", stats.live(), before);
+        assert!(stats.live() <= before + 16);
         assert!(y.backward_consuming()?.iter().any(|(id, g)| id == leaf_id && g.dims() == [1, 8, 8, 8]));
     }
 
@@ -615,84 +595,22 @@ fn progressive_release_reduces_peak_live_bytes() -> Result<()> {
     Tensor::prewarm_f16_caches(&param_refs)?;
     let base16 = stats16.live();
 
-    let run_amp = |mut pin_all: Option<&mut Vec<Tensor>>| -> Result<Tensor> {
-        let _ac = autocast();
-        let mut pin = |t: &Tensor| {
-            if let Some(v) = pin_all.as_deref_mut() {
-                v.push(t.clone());
-            }
-        };
-        let h1 = x16.conv2d(&net.c1_w, Some(&net.c1_b), 1, 1, 1, 1)?;
-        pin(&h1);
-        let h1a = h1.silu()?;
-        pin(&h1a);
-        let down = h1a.avg_pool2d(2, 2, 0)?;
-        pin(&down);
-        let h2 = down.conv2d(&net.c2_w, Some(&net.c2_b), 1, 1, 1, 1)?;
-        pin(&h2);
-        let h2a = h2.gelu()?;
-        pin(&h2a);
-        let up = h2a.upsample_nearest2d(2)?;
-        pin(&up);
-        let cat = Tensor::cat(&[&h1a, &up], 1)?;
-        pin(&cat);
-        let c3 = cat.conv2d(&net.c3_w, Some(&net.c3_b), 1, 0, 1, 1)?;
-        pin(&c3);
-        let fused = c3.add(&h1a)?;
-        pin(&fused);
-        let (b, c, h, w) = fused.dims4()?;
-        let tokens = fused.reshape([b, c, h * w])?.transpose(1, 2)?;
-        pin(&tokens);
-        let (q, k, v) = (tokens.matmul(&net.q_w)?, tokens.matmul(&net.k_w)?, tokens.matmul(&net.v_w)?);
-        pin(&q);
-        pin(&k);
-        pin(&v);
-        let scores = q.matmul(&k.transpose(1, 2)?)?.mul_scalar((c as f32).sqrt().recip())?;
-        pin(&scores);
-        let attn = scores.softmax(-1)?;
-        pin(&attn);
-        let av = attn.matmul(&v)?;
-        pin(&av);
-        let proj = av.matmul(&net.o_w)?;
-        pin(&proj);
-        let out = proj.add(&tokens)?;
-        pin(&out);
-        out.to_dtype(DType::F32)?.square()?.mean_all()
-    };
-
-    stats16.reset_peak();
-    let peak_amp_legacy = {
+    let (peak_amp_legacy, ()) = stats16.measure_peak(base16, || {
         let mut pinned = Vec::new();
-        let loss = run_amp(Some(&mut pinned))?;
-        let _g = loss.backward()?;
-        stats16.peak() - base16
-    };
-    assert_eq!(stats16.live(), base16);
-
-    stats16.reset_peak();
-    let peak_amp_graph_edge = {
-        let loss = run_amp(None)?;
-        let _g = loss.backward()?;
-        stats16.peak() - base16
-    };
-    assert_eq!(stats16.live(), base16);
-
-    stats16.reset_peak();
-    let peak_amp_consuming = {
-        let loss = run_amp(None)?;
-        let _g = loss.backward_consuming()?;
-        stats16.peak() - base16
-    };
-    assert_eq!(stats16.live(), base16);
-
+        let _g = net.forward_ex(&x16, true, Some(&mut pinned))?.backward()?;
+        Ok(())
+    })?;
+    let (peak_amp_graph_edge, ()) = stats16.measure_peak(base16, || {
+        let _g = net.forward_ex(&x16, true, None)?.backward()?;
+        Ok(())
+    })?;
+    let (peak_amp_consuming, ()) = stats16.measure_peak(base16, || {
+        let _g = net.forward_ex(&x16, true, None)?.backward_consuming()?;
+        Ok(())
+    })?;
     let amp_red = (1.0 - peak_amp_consuming as f64 / peak_amp_legacy as f64) * 100.0;
-    eprintln!(
-        "autograd_memory AMP MiniNet ResConv+Attention F16: \
-         peak_live legacy={peak_amp_legacy}B -> graph_edge={peak_amp_graph_edge}B -> consuming={peak_amp_consuming}B \
-         ({amp_red:.1}% reduction)"
+    assert!(
+        peak_amp_graph_edge < peak_amp_legacy && peak_amp_consuming < peak_amp_graph_edge && amp_red >= 25.0
     );
-    assert!(peak_amp_graph_edge < peak_amp_legacy);
-    assert!(peak_amp_consuming < peak_amp_graph_edge);
-    assert!(amp_red >= 25.0, "got {amp_red:.1}%");
     Ok(())
 }

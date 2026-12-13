@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn minmax_avx2_matches_scalar_on_nans_signed_zeros_and_tails() {
+fn minmax_sum_var_and_arg_avx2_match_scalar_and_reference() {
     let mut xs: Vec<f32> = (0..1037).map(|i| ((i as f32) * 0.37).sin() * 100.0).collect();
     let zeros: Vec<f32> = (0..37).map(|i| if i % 2 == 0 { -0.0 } else { 0.0 }).collect();
     let zeros_pos: Vec<f32> = (0..37).map(|i| if i % 2 == 0 { 0.0 } else { -0.0 }).collect();
@@ -26,70 +26,14 @@ fn minmax_avx2_matches_scalar_on_nans_signed_zeros_and_tails() {
         for o in 0..outer {
             for c in 0..inner {
                 let want = (0..d).fold(identity(op), |a, r| combine(op, a, grid[(o * d + r) * inner + c]));
-                assert_eq!(got[o * inner + c].to_bits(), want.to_bits(), "col {op:?} at ({o}, {c})");
+                assert_eq!(got[o * inner + c].to_bits(), want.to_bits());
             }
         }
     }
     xs[0] = f32::INFINITY;
     assert_eq!(reduce_block(ReduceOp::Max, &xs), f32::INFINITY);
-}
 
-#[test]
-fn topk_bounded_k_matches_full_sort_with_nans_ties_and_signed_zeros() {
-    let ref_topk = |x: &[f32], rows: usize, d: usize, k: usize, largest: bool| {
-        let key = |v: f32| if v == 0.0 { 0.0 } else { v };
-        let cmp = |a: &(f32, usize), b: &(f32, usize)| {
-            let o = if largest { key(b.0).total_cmp(&key(a.0)) } else { key(a.0).total_cmp(&key(b.0)) };
-            o.then(a.1.cmp(&b.1))
-        };
-        let (mut vals, mut idxs) = (Vec::with_capacity(rows * k), Vec::with_capacity(rows * k));
-        for r in 0..rows {
-            let mut items: Vec<(f32, usize)> = x[r * d..(r + 1) * d].iter().copied().zip(0..).collect();
-            items.sort_unstable_by(cmp);
-            for &(v, i) in items.iter().take(k) {
-                vals.push(v);
-                idxs.push(i as i64);
-            }
-        }
-        (vals, idxs)
-    };
-
-    let (rows, d) = (6, 257);
-    let mut x: Vec<f32> = (0..rows * d).map(|i| (((i * 37) % 19) as f32) - 9.0).collect();
-    let specials = [
-        0.0,
-        -0.0,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::from_bits(0x7fc0_0001),
-        f32::from_bits(0x7fc0_0002),
-        f32::from_bits(0xffc0_0001),
-        f32::from_bits(0xffc0_0002),
-    ];
-    for r in 0..rows {
-        for (j, &s) in specials.iter().enumerate() {
-            x[r * d + (j * 29 + r * 3) % d] = s;
-        }
-    }
-    for k in [0, 1, 2, 3, 10, 32, 100, d] {
-        for largest in [true, false] {
-            let ((gv, gi), (wv, wi)) = (topk(&x, rows, d, k, largest), ref_topk(&x, rows, d, k, largest));
-            assert_eq!(gi, wi, "topk idx (k={k}, largest={largest})");
-            assert!(
-                gv.iter().zip(&wv).all(|(a, b)| a.to_bits() == b.to_bits()),
-                "topk val (k={k}, largest={largest})"
-            );
-        }
-    }
-    assert_eq!(topk(&[], 0, 10, 3, true), (vec![], vec![]));
-    let px: Vec<f32> = (0..64 * 600).map(|i| ((i as f32) * 0.17).sin()).collect();
-    let ((gv, gi), (wv, wi)) = (topk(&px, 64, 600, 12, true), ref_topk(&px, 64, 600, 12, true));
-    assert_eq!(gi, wi);
-    assert!(gv.iter().zip(&wv).all(|(a, b)| a.to_bits() == b.to_bits()));
-}
-
-#[test]
-fn sum_and_col_sum_avx2_match_scalar_bitwise() {
+    // Sum + col_sum bitwise parity.
     let ref_sum16 = |x: &[f32]| -> f32 {
         let (mut acc, (chunks, rest)) = ([0f32; 16], x.as_chunks::<16>());
         for c in chunks {
@@ -103,15 +47,15 @@ fn sum_and_col_sum_avx2_match_scalar_bitwise() {
         acc.into_iter().sum()
     };
     for len in [0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 255, 257, 1039] {
-        let xs: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.41).sin() * 17.5).collect();
-        assert_eq!(sum_slice(&xs).to_bits(), ref_sum16(&xs).to_bits(), "sum len={len}");
-        let ys: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.19).cos() * 3.25).collect();
-        let (mut got, mut want) = (xs.clone(), xs);
-        col_sum_slice(&mut got, &ys);
-        want.iter_mut().zip(&ys).for_each(|(a, &b)| *a += b);
-        assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "col_sum len={len}");
+        let s1: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.41).sin() * 17.5).collect();
+        assert_eq!(sum_slice(&s1).to_bits(), ref_sum16(&s1).to_bits());
+        let s2: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.19).cos() * 3.25).collect();
+        let (mut got, mut want) = (s1.clone(), s1);
+        col_sum_slice(&mut got, &s2);
+        want.iter_mut().zip(&s2).for_each(|(a, &b)| *a += b);
+        assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
     }
-    let special = vec![
+    let mut special = vec![
         -0.0f32,
         0.0,
         1.0,
@@ -131,38 +75,34 @@ fn sum_and_col_sum_avx2_match_scalar_bitwise() {
         11.0,
     ];
     assert_eq!(sum_slice(&special).to_bits(), ref_sum16(&special).to_bits());
-    let mut with_nan = special;
-    with_nan[9] = f32::NAN;
-    assert!(sum_slice(&with_nan).is_nan());
-}
+    special[9] = f32::NAN;
+    assert!(sum_slice(&special).is_nan());
 
-#[test]
-fn reduce_var_matches_f64_reference_across_shapes_and_edges() {
+    // reduce_var against f64 reference.
     for &(outer, d, inner) in &[(3, 19, 1), (2, 10003, 1), (2, 17, 300), (1, 1, 5), (0, 7, 3)] {
         let x: Vec<f32> = (0..outer * d * inner).map(|i| ((i as f32) * 0.13).sin() * 4.0 + 10.0).collect();
         for unbiased in [false, true] {
-            let got = reduce_var_f32(&x, (outer, d, inner), unbiased);
-            assert_eq!(got.len(), outer * inner);
-            let denom = if unbiased { d.saturating_sub(1) } else { d };
+            let (got, denom) = (
+                reduce_var_f32(&x, (outer, d, inner), unbiased),
+                if unbiased { d.saturating_sub(1) } else { d },
+            );
             for o in 0..outer {
                 for c in 0..inner {
                     let g = got[o * inner + c];
                     if denom == 0 {
-                        assert!(g.is_nan(), "expected NaN for denom=0 at ({o},{c})");
+                        assert!(g.is_nan());
                         continue;
                     }
                     let mean = (0..d).map(|r| x[(o * d + r) * inner + c] as f64).sum::<f64>() / d as f64;
                     let var = (0..d).map(|r| (x[(o * d + r) * inner + c] as f64 - mean).powi(2)).sum::<f64>()
                         / denom as f64;
-                    assert!((g as f64 - var).abs() <= 1e-4 * var.abs().max(1.0), "var ({outer},{d},{inner})");
+                    assert!((g as f64 - var).abs() <= 1e-4 * var.abs().max(1.0));
                 }
             }
         }
     }
-}
 
-#[test]
-fn reduce_arg_avx2_matches_scalar_across_shapes_ties_and_nans() {
+    // ArgMax / ArgMin AVX2 vs scalar.
     let ref_arg = |max: bool, x: &[f32], (outer, d, inner): (usize, usize, usize)| -> Vec<i64> {
         let mut out = vec![0i64; outer * inner];
         if out.is_empty() || d <= 1 {
@@ -183,8 +123,7 @@ fn reduce_arg_avx2_matches_scalar_across_shapes_ties_and_nans() {
         }
         out
     };
-
-    let shapes = [
+    for &(outer, d, inner) in &[
         (0, 5, 3),
         (2, 1, 7),
         (3, 1, 1),
@@ -198,8 +137,7 @@ fn reduce_arg_avx2_matches_scalar_across_shapes_ties_and_nans() {
         (1, 37, 257),
         (1, 80, 600),
         (3, 29, 275),
-    ];
-    for &(outer, d, inner) in &shapes {
+    ] {
         let mut x: Vec<f32> = (0..outer * d * inner).map(|i| (((i * 29) % 23) as f32) - 11.0).collect();
         if !x.is_empty() && d >= 16 {
             let last = x.len() - 1;
@@ -221,7 +159,57 @@ fn reduce_arg_avx2_matches_scalar_across_shapes_ties_and_nans() {
         let mut row = vec![1.0f32; 37];
         (row[p1], row[p2]) = (f32::from_bits(0x7fc0_0011), f32::from_bits(0xffc0_0022));
         for max in [true, false] {
-            assert_eq!(reduce_arg(max, &row, (1, 37, 1)), vec![p1 as i64], "first NaN ({p1},{p2})");
+            assert_eq!(reduce_arg(max, &row, (1, 37, 1)), vec![p1 as i64]);
         }
     }
+}
+
+#[test]
+fn topk_bounded_k_matches_full_sort_with_nans_ties_and_signed_zeros() {
+    let ref_topk = |x: &[f32], rows: usize, d: usize, k: usize, largest: bool| {
+        let key = |v: f32| if v == 0.0 { 0.0 } else { v };
+        let cmp = |a: &(f32, usize), b: &(f32, usize)| {
+            (if largest { key(b.0).total_cmp(&key(a.0)) } else { key(a.0).total_cmp(&key(b.0)) })
+                .then(a.1.cmp(&b.1))
+        };
+        let (mut vals, mut idxs) = (Vec::with_capacity(rows * k), Vec::with_capacity(rows * k));
+        for r in 0..rows {
+            let mut items: Vec<(f32, usize)> = x[r * d..(r + 1) * d].iter().copied().zip(0..).collect();
+            items.sort_unstable_by(cmp);
+            for &(v, i) in items.iter().take(k) {
+                vals.push(v);
+                idxs.push(i as i64);
+            }
+        }
+        (vals, idxs)
+    };
+    let (rows, d) = (6, 257);
+    let mut x: Vec<f32> = (0..rows * d).map(|i| (((i * 37) % 19) as f32) - 9.0).collect();
+    let specials = [
+        0.0,
+        -0.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::from_bits(0x7fc0_0001),
+        f32::from_bits(0x7fc0_0002),
+        f32::from_bits(0xffc0_0001),
+        f32::from_bits(0xffc0_0002),
+    ];
+    for r in 0..rows {
+        for (j, &s) in specials.iter().enumerate() {
+            x[r * d + (j * 29 + r * 3) % d] = s;
+        }
+    }
+    for k in [0, 1, 2, 3, 10, 32, 100, d] {
+        for largest in [true, false] {
+            let ((gv, gi), (wv, wi)) = (topk(&x, rows, d, k, largest), ref_topk(&x, rows, d, k, largest));
+            assert_eq!(gi, wi);
+            assert!(gv.iter().zip(&wv).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+    }
+    assert_eq!(topk(&[], 0, 10, 3, true), (vec![], vec![]));
+    let px: Vec<f32> = (0..64 * 600).map(|i| ((i as f32) * 0.17).sin()).collect();
+    let ((gv, gi), (wv, wi)) = (topk(&px, 64, 600, 12, true), ref_topk(&px, 64, 600, 12, true));
+    assert_eq!(gi, wi);
+    assert!(gv.iter().zip(&wv).all(|(a, b)| a.to_bits() == b.to_bits()));
 }

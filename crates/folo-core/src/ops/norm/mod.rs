@@ -10,19 +10,10 @@ mod tests;
 
 use smallvec::SmallVec;
 
-use super::with_views_dyn;
-use crate::{DType, Error, Result, Shape, Tensor};
-
-/// Maps `NotSupported` (and, for already-validated `F16` calls, `UnsupportedDType`/`DTypeMismatch` from
-/// backends whose norm hooks only implement `F32`) to `Ok(None)` so the caller falls back cleanly.
-pub(super) fn opt_norm_unsupported<T>(f16: bool, r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(Error::NotSupported { .. }) => Ok(None),
-        Err(Error::UnsupportedDType { .. } | Error::DTypeMismatch { .. }) if f16 => Ok(None),
-        Err(e) => Err(e),
-    }
-}
+use super::{
+    cast_dtype, check_bwd_grad_f16, check_f16_or_same, opt_unsupported_f16, push_opt, with_views_dyn,
+};
+use crate::{DType, Error, Result, Shape, Storage, Tensor};
 
 fn check_norm_args(
     x: &Tensor,
@@ -43,10 +34,7 @@ fn check_norm_args(
         return Err(Error::invalid_arg(op, format!("eps must be finite and >= 0 (got {eps})")));
     }
     for param in [weight, bias].into_iter().flatten() {
-        x.check_same_device(param, op)?;
-        if !(x.dtype() == DType::F16 && param.dtype() == DType::F32) {
-            param.check_float_like(x, op)?;
-        }
+        check_f16_or_same(x, param, op)?;
         if param.dims() != [d] {
             return Err(Error::ShapeMismatch { op, lhs: Shape::new(&[d]), rhs: param.shape().clone() });
         }
@@ -66,8 +54,7 @@ pub(super) fn check_group_norm_base(
     if x.rank() != 4 {
         return Err(Error::invalid_shape(op, x.shape(), "expected NCHW (rank 4)"));
     }
-    let d = x.dims();
-    let (n, c, h, w) = (d[0], d[1], d[2], d[3]);
+    let [n, c, h, w] = [x.dims()[0], x.dims()[1], x.dims()[2], x.dims()[3]];
     if num_groups == 0 {
         return Err(Error::invalid_arg(op, "num_groups must be positive"));
     }
@@ -87,15 +74,52 @@ pub(super) fn check_group_norm_base(
         return Err(Error::invalid_arg(op, format!("eps must be finite and >= 0 (got {eps})")));
     }
     for param in [weight, bias].into_iter().flatten() {
-        x.check_same_device(param, op)?;
-        if !(x.dtype() == DType::F16 && param.dtype() == DType::F32) {
-            param.check_float_like(x, op)?;
-        }
+        check_f16_or_same(x, param, op)?;
         if param.dims() != [c] {
             return Err(Error::ShapeMismatch { op, lhs: Shape::new(&[c]), rhs: param.shape().clone() });
         }
     }
     Ok((n, c, h, w))
+}
+
+pub(super) fn empty_or_unused_norm_grads(
+    x: &Tensor,
+    params: &[Option<&Tensor>],
+    need: &[bool],
+    empty: bool,
+) -> Result<Option<SmallVec<[Option<Tensor>; 2]>>> {
+    if empty {
+        let mut out: SmallVec<[Option<Tensor>; 2]> =
+            smallvec::smallvec![need[0].then(|| x.zeros_like()).transpose()?];
+        for (p, &n) in params.iter().zip(&need[1..]) {
+            if let Some(t) = p {
+                out.push(n.then(|| t.zeros_like()).transpose()?);
+            }
+        }
+        return Ok(Some(out));
+    }
+    if !need.iter().any(|&v| v) {
+        let mut out: SmallVec<[Option<Tensor>; 2]> = smallvec::smallvec![None];
+        out.extend(params.iter().filter(|p| p.is_some()).map(|_| None));
+        return Ok(Some(out));
+    }
+    Ok(None)
+}
+
+pub(super) fn wrap_norm_grads<'a>(
+    dx: Option<Storage>,
+    x_shape: &Shape,
+    params: impl IntoIterator<Item = (Option<&'a Tensor>, Option<Storage>)>,
+    op: &'static str,
+) -> Result<SmallVec<[Option<Tensor>; 2]>> {
+    let mut gs: SmallVec<[Option<Tensor>; 2]> =
+        smallvec::smallvec![dx.map(|s| Tensor::wrap(s, x_shape.clone(), op)).transpose()?];
+    for (p, s) in params {
+        if let Some(t) = p {
+            gs.push(s.map(|s| cast_dtype(Tensor::wrap(s, t.shape().clone(), op)?, t.dtype())).transpose()?);
+        }
+    }
+    Ok(gs)
 }
 
 impl Tensor {
@@ -122,28 +146,22 @@ impl Tensor {
         let (n, c, h, w) = check_group_norm_base(self, num_groups, weight, bias, eps, op)?;
         let b = self.backend()?;
         let mut ts: SmallVec<[&Tensor; 3]> = smallvec::smallvec![self];
-        let wi = weight.map(|t| {
-            ts.push(t);
-            ts.len() - 1
-        });
-        let bi = bias.map(|t| {
-            ts.push(t);
-            ts.len() - 1
-        });
-        let fused = opt_norm_unsupported(
+        let (wi, bi) = (push_opt(&mut ts, weight), push_opt(&mut ts, bias));
+        let fused = opt_unsupported_f16(
             self.dtype() == DType::F16,
             with_views_dyn(&ts, |v| b.group_norm(v[0], num_groups, wi.map(|i| v[i]), bi.map(|i| v[i]), eps)),
         )?;
         let Some((ys, ss)) = fused else {
             if self.dtype() == DType::F16 {
-                let x32 = self.to_dtype(DType::F32)?;
-                let w32 = weight.map(|t| t.to_dtype(DType::F32)).transpose()?;
-                let b32 = bias.map(|t| t.to_dtype(DType::F32)).transpose()?;
+                let (x32, w32, b32) = (
+                    self.to_dtype(DType::F32)?,
+                    weight.map(|t| t.to_dtype(DType::F32)).transpose()?,
+                    bias.map(|t| t.to_dtype(DType::F32)).transpose()?,
+                );
                 return x32.group_norm(num_groups, w32.as_ref(), b32.as_ref(), eps)?.to_dtype(DType::F16);
             }
-            let group_size = (c / num_groups) * h * w;
             let y = self
-                .reshape([n * num_groups, group_size])?
+                .reshape([n * num_groups, (c / num_groups) * h * w])?
                 .layer_norm(None, None, eps)?
                 .reshape([n, c, h, w])?;
             let y = match weight {
@@ -159,29 +177,23 @@ impl Tensor {
         if !Tensor::needs_track(&ts) {
             return Ok(out);
         }
-        let ng = n * num_groups;
-        let stats = Tensor::wrap(ss, Shape::new(&[ng, 3]), op)?;
+        let stats = Tensor::wrap(ss, Shape::new(&[n * num_groups, 3]), op)?;
         let saved: SmallVec<[_; 1]> = smallvec::smallvec![stats.saved_cell()];
         let (x_inp, x, w_inp, b_inp) = (self.clone(), self.detach(), weight.cloned(), bias.cloned());
         Ok(out.track_saved_cells(op, &ts, saved, move |g| {
-            x.check_same_device(g, op)?;
-            let f32_seed_on_f16 = x.dtype() == DType::F16 && g.dtype() == DType::F32;
-            if !f32_seed_on_f16 {
-                g.check_float_like(&x, op)?;
-            }
-            let need_x = x_inp.requires_grad();
-            let need_w = w_inp.as_ref().is_some_and(Tensor::requires_grad);
-            let need_b = b_inp.as_ref().is_some_and(Tensor::requires_grad);
-            let res = if f32_seed_on_f16 {
+            let f32_on_f16 = check_bwd_grad_f16(&x, g, op)?;
+            let need = (
+                x_inp.requires_grad(),
+                w_inp.as_ref().is_some_and(Tensor::requires_grad),
+                b_inp.as_ref().is_some_and(Tensor::requires_grad),
+            );
+            let res = if f32_on_f16 {
                 None
             } else {
                 let b = x.backend()?;
                 let mut bts: SmallVec<[&Tensor; 4]> = smallvec::smallvec![&x, g, &stats];
-                let wi = w_inp.as_ref().map(|wt| {
-                    bts.push(wt);
-                    bts.len() - 1
-                });
-                opt_norm_unsupported(
+                let wi = push_opt(&mut bts, w_inp.as_ref());
+                opt_unsupported_f16(
                     x.dtype() == DType::F16,
                     with_views_dyn(&bts, |v| {
                         b.group_norm_backward(
@@ -190,9 +202,9 @@ impl Tensor {
                             num_groups,
                             wi.map(|i| v[i]),
                             v[2],
-                            need_x,
-                            need_w,
-                            need_b,
+                            need.0,
+                            need.1,
+                            need.2,
                         )
                     }),
                 )?
@@ -205,18 +217,10 @@ impl Tensor {
                     w_inp.as_ref(),
                     b_inp.as_ref(),
                     &stats,
-                    (need_x, need_w, need_b),
+                    need,
                 );
             };
-            let dx = dxs.map(|s| Tensor::wrap(s, x.shape().clone(), op)).transpose()?;
-            let mut gs: SmallVec<[Option<Tensor>; 2]> = smallvec::smallvec![dx];
-            if let Some(wt) = &w_inp {
-                gs.push(wrap_param_grad(dws, Shape::new(&[c]), wt.dtype(), op)?);
-            }
-            if let Some(bt) = &b_inp {
-                gs.push(wrap_param_grad(dbs, Shape::new(&[c]), bt.dtype(), op)?);
-            }
-            Ok(gs)
+            wrap_norm_grads(dxs, x.shape(), [(w_inp.as_ref(), dws), (b_inp.as_ref(), dbs)], op)
         }))
     }
 
@@ -228,19 +232,12 @@ impl Tensor {
         is_layer: bool,
     ) -> Result<Tensor> {
         let op = if is_layer { "layer_norm" } else { "rms_norm" };
-        let (outer, d) = check_norm_args(self, weight, bias, eps, op)?;
+        let (outer, _d) = check_norm_args(self, weight, bias, eps, op)?;
 
         let b = self.backend()?;
         let mut ts: SmallVec<[&Tensor; 3]> = smallvec::smallvec![self];
-        let wi = weight.map(|t| {
-            ts.push(t);
-            ts.len() - 1
-        });
-        let bi = bias.map(|t| {
-            ts.push(t);
-            ts.len() - 1
-        });
-        let fused = opt_norm_unsupported(
+        let (wi, bi) = (push_opt(&mut ts, weight), push_opt(&mut ts, bias));
+        let fused = opt_unsupported_f16(
             self.dtype() == DType::F16,
             with_views_dyn(&ts, |v| {
                 if is_layer {
@@ -283,27 +280,16 @@ impl Tensor {
         saved.push(rstd.saved_cell());
         let (x, w_inp, b_inp) = (self.detach(), weight.cloned(), bias.cloned());
         Ok(out.track_saved_cells(op, &ts, saved, move |g| {
-            x.check_same_device(g, op)?;
-            let f32_seed_on_f16 = x.dtype() == DType::F16 && g.dtype() == DType::F32;
-            if !f32_seed_on_f16 {
-                g.check_float_like(&x, op)?;
-            }
+            let f32_on_f16 = check_bwd_grad_f16(&x, g, op)?;
             let need_w = w_inp.as_ref().is_some_and(Tensor::requires_grad);
             let need_b = b_inp.as_ref().is_some_and(Tensor::requires_grad);
-            let res = if f32_seed_on_f16 {
+            let res = if f32_on_f16 {
                 None
             } else {
                 let b = x.backend()?;
                 let mut bts: SmallVec<[&Tensor; 5]> = smallvec::smallvec![&x, g, &rstd];
-                let mi = mean.as_ref().map(|m| {
-                    bts.push(m);
-                    bts.len() - 1
-                });
-                let wi = w_inp.as_ref().map(|wt| {
-                    bts.push(wt);
-                    bts.len() - 1
-                });
-                opt_norm_unsupported(
+                let (mi, wi) = (push_opt(&mut bts, mean.as_ref()), push_opt(&mut bts, w_inp.as_ref()));
+                opt_unsupported_f16(
                     x.dtype() == DType::F16,
                     with_views_dyn(&bts, |v| {
                         if let Some(mi) = mi {
@@ -326,30 +312,9 @@ impl Tensor {
                     (need_w, need_b),
                 );
             };
-            let mut gs: SmallVec<[Option<Tensor>; 2]> =
-                smallvec::smallvec![Some(Tensor::wrap(dxs, x.shape().clone(), op)?)];
-            if let Some(wt) = &w_inp {
-                gs.push(wrap_param_grad(dws, Shape::new(&[d]), wt.dtype(), op)?);
-            }
-            if let Some(bt) = &b_inp {
-                gs.push(wrap_param_grad(dbs, Shape::new(&[d]), bt.dtype(), op)?);
-            }
-            Ok(gs)
+            wrap_norm_grads(Some(dxs), x.shape(), [(w_inp.as_ref(), dws), (b_inp.as_ref(), dbs)], op)
         }))
     }
-}
-
-pub(super) fn wrap_param_grad(
-    s: Option<crate::Storage>,
-    shape: Shape,
-    target_dtype: DType,
-    op: &'static str,
-) -> Result<Option<Tensor>> {
-    s.map(|s| {
-        let t = Tensor::wrap(s, shape, op)?;
-        if t.dtype() == target_dtype { Ok(t) } else { t.to_dtype(target_dtype) }
-    })
-    .transpose()
 }
 
 pub(super) fn scaled_normalize(u: &Tensor, eps: f32) -> Result<Tensor> {
@@ -374,12 +339,8 @@ fn norm_backward_composite(
     rstd: &Tensor,
     (need_w, need_b): (bool, bool),
 ) -> Result<SmallVec<[Option<Tensor>; 2]>> {
-    let x_dt = x.dtype();
-    let x32 = if x_dt == DType::F32 { x.clone() } else { x.to_dtype(DType::F32)? };
-    let g32 = if g.dtype() == DType::F32 { g.clone() } else { g.to_dtype(DType::F32)? };
-    let w32 = w
-        .map(|wt| if wt.dtype() == DType::F32 { Ok(wt.clone()) } else { wt.to_dtype(DType::F32) })
-        .transpose()?;
+    let (x32, g32) = (cast_dtype(x.clone(), DType::F32)?, cast_dtype(g.clone(), DType::F32)?);
+    let w32 = w.map(|t| cast_dtype(t.clone(), DType::F32)).transpose()?;
     let stat_shape = x32.shape().with_dim(x32.rank() - 1, 1);
     let r = rstd.reshape(&stat_shape)?;
     let xh = match mean {
@@ -397,12 +358,10 @@ fn norm_backward_composite(
     } else {
         r.mul(&gw.sub(&xh.mul(&c2)?)?)?
     };
-    let dx = if x_dt == DType::F32 { dx32 } else { dx32.to_dtype(x_dt)? };
-    let mut out: SmallVec<[Option<Tensor>; 2]> = smallvec::smallvec![Some(dx)];
+    let mut out: SmallVec<[Option<Tensor>; 2]> = smallvec::smallvec![Some(cast_dtype(dx32, x.dtype())?)];
     let reduce_dims: crate::shape::DimVec = (0..x32.rank() - 1).collect();
     let sum_outer = |t: Tensor, dt: DType| -> Result<Tensor> {
-        let s = if reduce_dims.is_empty() { t } else { t.sum(&reduce_dims, false)? };
-        if dt == DType::F32 { Ok(s) } else { s.to_dtype(dt) }
+        cast_dtype(if reduce_dims.is_empty() { t } else { t.sum(&reduce_dims, false)? }, dt)
     };
     if let Some(wt) = w {
         out.push(need_w.then(|| sum_outer(g32.mul(&xh)?, wt.dtype())).transpose()?);
@@ -424,57 +383,31 @@ pub(super) fn group_norm_backward_composite(
     (need_x, need_w, need_b): (bool, bool, bool),
 ) -> Result<SmallVec<[Option<Tensor>; 2]>> {
     let (n, c, h, wi) = x.dims4()?;
-    let x_dt = x.dtype();
-    if n == 0 {
-        let mut out: SmallVec<[Option<Tensor>; 2]> =
-            smallvec::smallvec![need_x.then(|| x.zeros_like()).transpose()?];
-        if let Some(wt) = w {
-            out.push(need_w.then(|| wt.zeros_like()).transpose()?);
-        }
-        if let Some(bt) = b {
-            out.push(need_b.then(|| bt.zeros_like()).transpose()?);
-        }
-        return Ok(out);
+    if let Some(early) = empty_or_unused_norm_grads(x, &[w, b], &[need_x, need_w, need_b], n == 0)? {
+        return Ok(early);
     }
-    if !need_x && !need_w && !need_b {
-        let mut out: SmallVec<[Option<Tensor>; 2]> = smallvec::smallvec![None];
-        if w.is_some() {
-            out.push(None);
-        }
-        if b.is_some() {
-            out.push(None);
-        }
-        return Ok(out);
-    }
-    let g32 = if g.dtype() == DType::F32 { g.clone() } else { g.to_dtype(DType::F32)? };
+    let g32 = cast_dtype(g.clone(), DType::F32)?;
     let group_size = (c / num_groups) * h * wi;
     let xh_g = if need_x || need_w {
-        let x32 = if x_dt == DType::F32 { x.clone() } else { x.to_dtype(DType::F32)? };
-        let mean = stats.narrow(1, 0, 1)?;
-        let rstd_s = stats.narrow(1, 1, 1)?;
-        let scale = stats.narrow(1, 2, 1)?;
+        let x32 = cast_dtype(x.clone(), DType::F32)?;
+        let (mean, rstd_s, scale) = (stats.narrow(1, 0, 1)?, stats.narrow(1, 1, 1)?, stats.narrow(1, 2, 1)?);
         Some(x32.reshape([n * num_groups, group_size])?.mul(&scale)?.sub(&mean.mul(&scale)?)?.mul(&rstd_s)?)
     } else {
         None
     };
-    let dx = if need_x {
-        let xh_g = xh_g.as_ref().unwrap();
-        let dx32 = gn_dx_from_du(&g32, xh_g, w, stats, (n, c, h, wi, num_groups))?;
-        Some(if x_dt == DType::F32 { dx32 } else { dx32.to_dtype(x_dt)? })
-    } else {
-        None
-    };
+    let dx = need_x
+        .then(|| {
+            let dx32 = gn_dx_from_du(&g32, xh_g.as_ref().unwrap(), w, stats, (n, c, h, wi, num_groups))?;
+            cast_dtype(dx32, x.dtype())
+        })
+        .transpose()?;
     let mut out: SmallVec<[Option<Tensor>; 2]> = smallvec::smallvec![dx];
-    let sum_ch = |t: Tensor, dt: DType| -> Result<Tensor> {
-        let s = t.sum([0, 2, 3], false)?;
-        if dt == DType::F32 { Ok(s) } else { s.to_dtype(dt) }
-    };
     if let Some(wt) = w {
         let xh = need_w.then(|| xh_g.as_ref().unwrap().reshape([n, c, h, wi])).transpose()?;
-        out.push(xh.map(|xh| sum_ch(g32.mul(&xh)?, wt.dtype())).transpose()?);
+        out.push(xh.map(|xh| cast_dtype(g32.mul(&xh)?.sum([0, 2, 3], false)?, wt.dtype())).transpose()?);
     }
     if let Some(bt) = b {
-        out.push(need_b.then(|| sum_ch(g32.clone(), bt.dtype())).transpose()?);
+        out.push(need_b.then(|| cast_dtype(g32.sum([0, 2, 3], false)?, bt.dtype())).transpose()?);
     }
     Ok(out)
 }
@@ -489,11 +422,8 @@ pub(super) fn gn_dx_from_du(
     (n, c, h, wi, num_groups): (usize, usize, usize, usize, usize),
 ) -> Result<Tensor> {
     let group_size = (c / num_groups) * h * wi;
-    let rstd_s = stats.narrow(1, 1, 1)?;
-    let scale = stats.narrow(1, 2, 1)?;
-    let w32 = w
-        .map(|wt| if wt.dtype() == DType::F32 { Ok(wt.clone()) } else { wt.to_dtype(DType::F32) })
-        .transpose()?;
+    let (rstd_s, scale) = (stats.narrow(1, 1, 1)?, stats.narrow(1, 2, 1)?);
+    let w32 = w.map(|t| cast_dtype(t.clone(), DType::F32)).transpose()?;
     let gw = match &w32 {
         Some(wt) => du.mul(&wt.reshape([1, c, 1, 1])?)?,
         None => du.clone(),
@@ -506,7 +436,6 @@ pub(super) fn gn_dx_from_du(
     let combined_abs = combined.abs()?;
     let use_combined =
         combined_abs.ge_scalar(f32::MIN_POSITIVE)?.mul(&combined_abs.lt_scalar(f32::INFINITY)?)?;
-    let dx_combined = d_centered.mul(&combined)?;
-    let dx_staged = d_centered.mul(&rstd_s)?.mul(&scale)?;
+    let (dx_combined, dx_staged) = (d_centered.mul(&combined)?, d_centered.mul(&rstd_s)?.mul(&scale)?);
     use_combined.where_cond(&dx_combined, &dx_staged)?.reshape([n, c, h, wi])
 }

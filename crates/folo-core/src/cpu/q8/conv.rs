@@ -653,30 +653,12 @@ fn conv_inner(
                         },
                     }
                 };
-                let (mut stack_parts, heap_parts) =
-                    ([const { std::mem::MaybeUninit::uninit() }; 8], Vec::new());
-                let part_slices: &[super::fused::PartSlice<'_>] = if cv.parts.len() <= 8 {
-                    for (i, dst) in stack_parts.iter_mut().enumerate().take(cv.parts.len()) {
-                        dst.write(make_slice(i));
-                    }
-                    // SAFETY: elements `0..cv.parts.len()` were just initialized above.
-                    unsafe { std::slice::from_raw_parts(stack_parts.as_ptr() as *const _, cv.parts.len()) }
-                } else {
-                    let mut v = heap_parts;
-                    v.extend((0..cv.parts.len()).map(make_slice));
-                    // Leak-free: bind via `run_multi_part` right below.
-                    let task = super::fused::MultiPartTask {
-                        c: common,
-                        parts: &v,
-                        pointwise_hw: if direct_1x1_multi { h * w } else { 0 },
-                    };
-                    // SAFETY: `isa` matches `active_isa()`; bounds validated above.
-                    unsafe { super::fused::run_multi_part(isa, &task) };
-                    return;
-                };
+                let mut part_slices =
+                    smallvec::SmallVec::<[super::fused::PartSlice<'_>; 8]>::with_capacity(cv.parts.len());
+                part_slices.extend((0..cv.parts.len()).map(make_slice));
                 let task = super::fused::MultiPartTask {
                     c: common,
-                    parts: part_slices,
+                    parts: &part_slices,
                     pointwise_hw: if direct_1x1_multi { h * w } else { 0 },
                 };
                 // SAFETY: `isa` matches `active_isa()`; every slice and disjoint task range was validated above.

@@ -881,5 +881,47 @@ mod tests {
             view.contiguous().unwrap().to_vec::<f32>().unwrap(),
             copy_strided(&x.to_vec::<f32>().unwrap(), view.layout())
         );
+
+        for (rows, cols, sp, dp) in [
+            (1, 1, 0, 0),
+            (7, 9, 0, 0),
+            (8, 8, 0, 0),
+            (13, 29, 3, 5),
+            (32, 32, 0, 0),
+            (37, 41, 7, 2),
+            (73, 19, 1, 4),
+            (257, 193, 5, 3),
+        ] {
+            let (srs, drs) = (cols + sp, rows + dp);
+            let mut src: Vec<f32> = (0..rows * srs).map(|i| (i as f32) * 0.5 - 10.0).collect();
+            if src.len() > 3 {
+                (src[0], src[1], src[2]) = (-0.0, f32::from_bits(0x7fc0_1234), f32::NEG_INFINITY);
+            }
+            let mut dst = vec![-999.0f32; cols * drs];
+            transpose_f32_2d(&src, srs, &mut dst, drs, rows, cols);
+            for j in 0..cols {
+                for i in 0..rows {
+                    assert_eq!(dst[j * drs + i].to_bits(), src[i * srs + j].to_bits());
+                }
+            }
+        }
+        for (dims, strides, off, blen) in [
+            (&[5, 37, 29][..], &[37 * 29, 1, 37][..], 0, 5 * 37 * 29),
+            (&[193, 211], &[1, 193], 7, 193 * 211 + 10),
+            (&[2, 181, 191], &[181 * 191, 1, 181], 0, 2 * 181 * 191),
+            (&[6, 73, 83], &[73 * 83, 1, 73], 0, 6 * 73 * 83),
+            (&[2, 17, 13, 19], &[19 * 17 * 13, 13, 1, 17 * 13], 0, 2 * 19 * 17 * 13),
+            (&[2, 19, 17, 13], &[17 * 13 * 19, 1, 13 * 19, 19], 0, 2 * 17 * 13 * 19),
+            (&[15, 11], &[1, 3], 2, 15 + 10 * 3 + 4),
+            (&[4, 17], &[1, 0], 1, 10),
+            (&[0, 12], &[12, 1], 5, 0),
+        ] {
+            let l = Layout::new(crate::Shape::new(dims), strides.into(), off);
+            let mut src: Vec<f32> = (0..blen).map(|i| (i as f32) * 0.25 - 3.0).collect();
+            if blen > 2 {
+                (src[0], src[1]) = (-0.0, f32::from_bits(0x7fc0_beef));
+            }
+            assert_bits_eq(&copy_strided_f32(&src, &l), &copy_strided(&src, &l), "copy_strided_f32");
+        }
     }
 }

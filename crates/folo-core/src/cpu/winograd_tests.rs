@@ -1,4 +1,4 @@
-//! CPU inference conv Winograd dispatch and transformed-weight cache tests.
+//! CPU inference conv Winograd dispatch, transformed-weight cache, and overflow/non-finite fallback tests.
 
 use super::CpuBackend;
 use super::conv::{transform4_attempts, winograd_calls, winograd4_calls};
@@ -43,248 +43,225 @@ fn assert_sites_64x40(got: &[f32], want: &[f32], sites: &[usize]) {
 }
 
 #[test]
-fn inference_conv_takes_winograd() {
+fn winograd_dispatch_cache_and_edge_cases() {
     let mut rng = Rng::seed(1);
     for (c, hw, expect_f4) in [(32usize, 32usize, false), (64, 40, true)] {
-        let x = Tensor::randn([1, c, hw, hw], 0.0, 1.0, &mut rng);
-        let w = Tensor::randn([c, c, 3, 3], 0.0, 0.1, &mut rng);
-        let b = Tensor::randn([c], 0.0, 0.1, &mut rng);
-        let (direct, calls) = counting(|| x.conv2d_with(&w, Some(&b), &P).unwrap().to_vec::<f32>().unwrap());
-        assert_eq!(calls, [0, 0], "autograd conv ran Winograd ({c}@{hw})");
+        let (x, w, b) = (
+            Tensor::randn([1, c, hw, hw], 0.0, 1.0, &mut rng),
+            Tensor::randn([c, c, 3, 3], 0.0, 0.1, &mut rng),
+            Tensor::randn([c], 0.0, 0.1, &mut rng),
+        );
+        let (direct, calls) = counting(|| to_f32(x.conv2d_with(&w, Some(&b), &P).unwrap()));
+        assert_eq!(calls, [0, 0]);
         let _g = no_grad();
         let ((wino, calls4), calls) = counting(|| counting4(|| act_vec(&x, &w, Some(&b), &P, None)));
-        assert_eq!(calls, [1, 1], "inference conv did not run Winograd ({c}@{hw})");
-        assert_eq!(calls4, if expect_f4 { [1, 1] } else { [0, 0] });
+        assert_eq!((calls, calls4), ([1, 1], if expect_f4 { [1, 1] } else { [0, 0] }));
         assert!(direct.iter().all(|v| v.is_finite()) && wino.iter().all(|v| v.is_finite()));
-        let max_err = direct.iter().zip(&wino).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-        assert!(max_err < 1e-4, "Winograd vs direct differ by {max_err} ({c}@{hw})");
+        assert!(direct.iter().zip(&wino).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) < 1e-4);
         assert!(direct.iter().zip(&wino).any(|(a, b)| a.to_bits() != b.to_bits()));
     }
-}
 
-#[test]
-fn transformed_weights_follow_the_weights() {
-    let mut rng = Rng::seed(2);
-    let x = Tensor::randn([2, 32, 34, 33], 0.0, 1.0, &mut rng);
-    let w = Tensor::randn([32, 32, 3, 3], 0.0, 0.1, &mut rng);
-    let b = Tensor::randn([32], 0.0, 0.1, &mut rng);
+    // Transformed-weight cache follows writes, updates, and subviews.
+    let (x, w, b) = (
+        Tensor::randn([2, 32, 34, 33], 0.0, 1.0, &mut rng),
+        Tensor::randn([32, 32, 3, 3], 0.0, 0.1, &mut rng),
+        Tensor::randn([32], 0.0, 0.1, &mut rng),
+    );
     let _g = no_grad();
     let (first, calls) = conv_act(&x, &w, &b);
     assert_eq!(calls, [1, 1]);
     assert_eq!(conv_act(&x, &w, &b), (first.clone(), [0, 1]));
     assert_eq!(conv_act(&x, &fresh(&w), &b), (first.clone(), [1, 1]));
-
     let w2 = Tensor::randn([32, 32, 3, 3], 0.0, 0.1, &mut rng);
     w.copy_from(&w2).unwrap();
     let (after_copy, calls) = conv_act(&x, &w, &b);
-    assert_eq!(calls, [1, 1]);
-    assert_ne!(after_copy, first);
-    assert_eq!(after_copy, conv_act(&x, &w2, &b).0);
-    assert_eq!(conv_act(&x, &w, &b), (after_copy, [0, 1]));
-
+    assert!(
+        calls == [1, 1]
+            && after_copy != first
+            && after_copy == conv_act(&x, &w2, &b).0
+            && conv_act(&x, &w, &b) == (after_copy, [0, 1])
+    );
     w.update_f32(|v| v.iter_mut().for_each(|e| *e *= -2.0)).unwrap();
-    let (after_update, calls) = conv_act(&x, &w, &b);
-    assert_eq!(calls, [1, 1]);
-    assert_eq!(after_update, conv_act(&x, &fresh(&w), &b).0);
-
+    let (after_upd, calls) = conv_act(&x, &w, &b);
+    assert!(calls == [1, 1] && after_upd == conv_act(&x, &fresh(&w), &b).0);
     w.sub_assign(&w2).unwrap();
     let (after_sub, calls) = conv_act(&x, &w, &b);
-    assert_eq!(calls, [1, 1]);
-    assert_eq!(after_sub, conv_act(&x, &fresh(&w), &b).0);
-
+    assert!(calls == [1, 1] && after_sub == conv_act(&x, &fresh(&w), &b).0);
     let both = Tensor::randn([64, 32, 3, 3], 0.0, 0.1, &mut rng);
     let (lo, hi) = (both.narrow(0, 0, 32).unwrap(), both.narrow(0, 32, 32).unwrap());
     let (want_lo, want_hi) = (conv_act(&x, &fresh(&lo), &b).0, conv_act(&x, &fresh(&hi), &b).0);
-    for transforms in [1, 0] {
-        assert_eq!(conv_act(&x, &lo, &b), (want_lo.clone(), [transforms, 1]));
-        assert_eq!(conv_act(&x, &hi, &b), (want_hi.clone(), [transforms, 1]));
+    for t in [1, 0] {
+        assert_eq!(
+            (conv_act(&x, &lo, &b), conv_act(&x, &hi, &b)),
+            ((want_lo.clone(), [t, 1]), (want_hi.clone(), [t, 1]))
+        );
     }
-}
 
-#[test]
-fn rebound_view_does_not_use_the_cache() {
-    let x = Tensor::from_vec(vec![1f32; 64 * 4 * 4], vec![1, 64, 4, 4]).unwrap();
-    let w = Tensor::from_vec(vec![1f32; 64 * 64 * 9], vec![64, 64, 3, 3]).unwrap();
-    let zeros = Storage::Cpu(CpuStorage::F32(vec![0.0; 64 * 64 * 9]));
-    let _g = no_grad();
-    let run = |rebind: bool| {
+    // Rebound view does not hit stale cache.
+    let (x1, w1, zeros) = (
+        Tensor::ones([1, 64, 4, 4]),
+        Tensor::ones([64, 64, 3, 3]),
+        Storage::Cpu(CpuStorage::F32(vec![0.0; 64 * 64 * 9])),
+    );
+    let run_rebind = |rebind: bool| {
         counting(|| {
-            x.with_view(|xv| {
-                w.with_view(|wv| {
+            x1.with_view(|xv| {
+                w1.with_view(|wv| {
                     let mut wv = wv;
                     if rebind {
                         wv.storage = &zeros;
                     }
-                    match CpuBackend.conv2d_act(xv, wv, None, &P, None).unwrap() {
-                        Storage::Cpu(CpuStorage::F32(v)) => v,
-                        s => panic!("not f32: {s:?}"),
-                    }
+                    let Storage::Cpu(CpuStorage::F32(v)) =
+                        CpuBackend.conv2d_act(xv, wv, None, &P, None).unwrap()
+                    else {
+                        unreachable!()
+                    };
+                    v
                 })
             })
         })
     };
-    let (ones, calls) = run(false);
-    assert_eq!(calls, [1, 1]);
-    assert_eq!((&ones[..4], ones[5]), (&[256.0, 384.0, 384.0, 256.0][..], 576.0));
-    let (zero, calls) = run(true);
-    assert_eq!(calls, [1, 1]);
-    assert!(zero.iter().all(|&v| v == 0.0));
-    assert_eq!(run(false), (ones, [0, 1]));
-}
+    let ((ones, c1), (zero, c2)) = (run_rebind(false), run_rebind(true));
+    assert_eq!((c1, &ones[..4], ones[5], c2), ([1, 1], &[256.0, 384.0, 384.0, 256.0][..], 576.0, [1, 1]));
+    assert!(zero.iter().all(|&v| v == 0.0) && run_rebind(false) == (ones, [0, 1]));
 
-#[test]
-fn winograd4_public_conv_edge_cases() {
-    let mut rng = Rng::seed(3);
-    let _g = no_grad();
-    let bypass = [
+    // Bypass shapes & F(4x4) non-default padding.
+    for p in [
         Conv2dParams { groups: 2, ..P },
         Conv2dParams { padding: [2, 2], dilation: [2, 2], ..P },
         Conv2dParams { stride: [2, 2], ..P },
-    ];
-    for p in bypass {
-        let x = Tensor::randn([1, 64, 32, 32], 0.0, 1.0, &mut rng);
-        let w = Tensor::randn([64, 64 / p.groups, 3, 3], 0.0, 0.1, &mut rng);
-        let b = Tensor::randn([64], 0.0, 0.1, &mut rng);
-        let direct = x.conv2d_with(&w, Some(&b), &p).unwrap().to_vec::<f32>().unwrap();
-        let ((got, calls4), calls) = counting(|| counting4(|| act_vec(&x, &w, Some(&b), &p, None)));
-        assert_eq!((calls, calls4), ([0, 0], [0, 0]), "unexpected Winograd call for {p:?}");
-        assert_eq!(bits(&got), bits(&direct), "bypass mismatch for {p:?}");
+    ] {
+        let (x, w, b) = (
+            Tensor::randn([1, 64, 32, 32], 0.0, 1.0, &mut rng),
+            Tensor::randn([64, 64 / p.groups, 3, 3], 0.0, 0.1, &mut rng),
+            Tensor::randn([64], 0.0, 0.1, &mut rng),
+        );
+        let direct = to_f32(x.conv2d_with(&w, Some(&b), &p).unwrap());
+        let ((got, c4), c2) = counting(|| counting4(|| act_vec(&x, &w, Some(&b), &p, None)));
+        assert_eq!((c2, c4, bits(&got)), ([0, 0], [0, 0], bits(&direct)));
     }
-    let x = Tensor::randn([1, 64, 33, 35], 0.0, 1.0, &mut rng);
-    let b = Tensor::randn([64], 0.0, 0.1, &mut rng);
+    let (xp, bp) =
+        (Tensor::randn([1, 64, 33, 35], 0.0, 1.0, &mut rng), Tensor::randn([64], 0.0, 0.1, &mut rng));
     for padding in [[0, 0], [2, 2], [5, 5], [0, 2]] {
-        let p = Conv2dParams { padding, ..P };
-        let w = Tensor::randn([64, 64, 3, 3], 0.0, 0.1, &mut rng);
-        let direct = x.conv2d_with(&w, Some(&b), &p).unwrap().to_vec::<f32>().unwrap();
-        let (got, calls4) = counting4(|| act_vec(&x, &w, Some(&b), &p, None));
-        assert_eq!(calls4, [1, 1], "expected F(4x4) for padding {padding:?}");
-        assert!(direct.iter().all(|v| v.is_finite()) && got.iter().all(|v| v.is_finite()));
-        let max_err = direct.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-        assert!(max_err < 2e-4, "F(4x4) padding {padding:?} max_err {max_err}");
+        let (p, w) = (Conv2dParams { padding, ..P }, Tensor::randn([64, 64, 3, 3], 0.0, 0.1, &mut rng));
+        let (direct, (got, c4)) = (
+            to_f32(xp.conv2d_with(&w, Some(&bp), &p).unwrap()),
+            counting4(|| act_vec(&xp, &w, Some(&bp), &p, None)),
+        );
+        assert_eq!(c4, [1, 1]);
+        assert!(
+            direct.iter().all(|v| v.is_finite())
+                && got.iter().all(|v| v.is_finite())
+                && direct.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) < 2e-4
+        );
     }
 }
 
 #[test]
-fn winograd4_large_finite_weight_falls_back_without_nan() {
+fn winograd_overflow_cancellation_and_nonfinite_fallbacks() {
     let _g = no_grad();
+    // 1. Large finite weight falls back without NaN and caches failure.
     let mut w_data = vec![0.0f32; 64 * 64 * 9];
     w_data[0] = 1e38_f32;
-    let w = Tensor::from_vec(w_data, [64, 64, 3, 3]).unwrap();
-
-    let x_zero = Tensor::zeros([1, 64, 40, 40]);
-    let direct_zero = x_zero.conv2d_with(&w, None, &P).unwrap().to_vec::<f32>().unwrap();
+    let (w, x_zero) = (Tensor::from_vec(w_data, [64, 64, 3, 3]).unwrap(), Tensor::zeros([1, 64, 40, 40]));
+    let direct_zero = to_f32(x_zero.conv2d_with(&w, None, &P).unwrap());
     for pass in 0..2 {
         let before = transform4_attempts();
-        let (got, calls4) = counting4(|| act_vec(&x_zero, &w, None, &P, None));
-        assert_eq!(transform4_attempts() - before, usize::from(pass == 0));
-        assert_eq!(calls4, [0, 0]);
-        assert!(got.iter().all(|&v| v.to_bits() == 0));
-        assert_eq!(bits(&got), bits(&direct_zero));
+        let (got, c4) = counting4(|| act_vec(&x_zero, &w, None, &P, None));
+        assert_eq!(
+            (transform4_attempts() - before, c4, bits(&got)),
+            (usize::from(pass == 0), [0, 0], bits(&direct_zero))
+        );
     }
-    let at = Tensor::from_vec(vec![0u32, 41, 1599], [3]).unwrap();
-    let before = transform4_attempts();
-    let (got_tiles, c4t) = counting4(|| to_f32(x_zero.conv2d_act_at_tiles(&w, None, &P, None, &at).unwrap()));
-    let (got_at, c4a) = counting4(|| to_f32(x_zero.conv2d_act_at(&w, None, &P, None, &at).unwrap()));
-    assert_eq!((transform4_attempts() - before, c4t, c4a), (0, [0, 0], [0, 0]));
-    assert_sites_64x40(&got_tiles, &direct_zero, &[0, 41, 1599]);
-    assert_sites_64x40(&got_at, &direct_zero, &[0, 41, 1599]);
-
-    let x_small = Tensor::from_vec(vec![1e-10_f32; 64 * 40 * 40], [1, 64, 40, 40]).unwrap();
-    let direct_small = to_f32(x_small.conv2d_with(&w, None, &P).unwrap());
-    let (got_small, calls4) = counting4(|| act_vec(&x_small, &w, None, &P, None));
-    assert_eq!(calls4, [0, 0]);
-    assert!(got_small.iter().all(|v| v.is_finite()));
-    assert_eq!(bits(&got_small), bits(&direct_small));
-}
-
-#[test]
-fn winograd4_transform_domain_gemm_overflow_falls_back_per_tile() {
-    let _g = no_grad();
-    let (mut w_data, mut x_data) = (vec![0.0f32; 64 * 64 * 9], vec![0.0f32; 64 * 40 * 40]);
-    (w_data[0], x_data[5 * 40 + 5]) = (2e37_f32, 2.0_f32);
-    let (w, x) = (
-        Tensor::from_vec(w_data, [64, 64, 3, 3]).unwrap(),
-        Tensor::from_vec(x_data, [1, 64, 40, 40]).unwrap(),
+    let (at, before) = (Tensor::from_vec(vec![0u32, 41, 1599], [3]).unwrap(), transform4_attempts());
+    let ((gt, c4t), (ga, c4a)) = (
+        counting4(|| to_f32(x_zero.conv2d_act_at_tiles(&w, None, &P, None, &at).unwrap())),
+        counting4(|| to_f32(x_zero.conv2d_act_at(&w, None, &P, None, &at).unwrap())),
     );
-    let sites_idx = [4 * 40 + 4, 6 * 40 + 6, 0, 39 * 40 + 39];
-    let at = Tensor::from_vec(sites_idx.map(|s| s as u32).to_vec(), [sites_idx.len()]).unwrap();
-    let direct = to_f32(x.conv2d_with(&w, None, &P).unwrap());
-    assert_eq!((direct[4 * 40 + 4], direct[6 * 40 + 6]), (0.0, 4e37_f32));
+    assert_eq!((transform4_attempts() - before, c4t, c4a), (0, [0, 0], [0, 0]));
+    assert_sites_64x40(&gt, &direct_zero, &[0, 41, 1599]);
+    assert_sites_64x40(&ga, &direct_zero, &[0, 41, 1599]);
+    let x_small = Tensor::full([1, 64, 40, 40], 1e-10_f32);
+    let (got_s, c4s) = counting4(|| act_vec(&x_small, &w, None, &P, None));
+    assert_eq!((c4s, bits(&got_s)), ([0, 0], bits(&to_f32(x_small.conv2d_with(&w, None, &P).unwrap()))));
 
+    // 2. Transform-domain GEMM overflow falls back per tile.
+    let (mut wd, mut xd) = (vec![0.0f32; 64 * 64 * 9], vec![0.0f32; 64 * 40 * 40]);
+    (wd[0], xd[5 * 40 + 5]) = (2e37_f32, 2.0_f32);
+    let (w, x) =
+        (Tensor::from_vec(wd, [64, 64, 3, 3]).unwrap(), Tensor::from_vec(xd, [1, 64, 40, 40]).unwrap());
+    let sidx = [4 * 40 + 4, 6 * 40 + 6, 0, 39 * 40 + 39];
+    let at = Tensor::from_vec(sidx.map(|s| s as u32).to_vec(), [4]).unwrap();
     for (i, act) in
         [None, Some(UnaryOp::Relu), Some(UnaryOp::Silu), Some(UnaryOp::Sigmoid)].into_iter().enumerate()
     {
-        let (dense, calls4) = counting4(|| act_vec(&x, &w, None, &P, act));
-        assert_eq!(calls4, [usize::from(i == 0), 1]);
-        assert!(dense.iter().all(|v| v.is_finite()));
+        let (dense, c4) = counting4(|| act_vec(&x, &w, None, &P, act));
+        assert!(c4 == [usize::from(i == 0), 1] && dense.iter().all(|v| v.is_finite()));
         if act.is_none() || act == Some(UnaryOp::Relu) {
             assert_eq!((dense[4 * 40 + 4], dense[6 * 40 + 6]), (0.0, 4e37_f32));
         }
-        let (sparse_tiles, c4t) =
-            counting4(|| to_f32(x.conv2d_act_at_tiles(&w, None, &P, act, &at).unwrap()));
+        let (st, c4t) = counting4(|| to_f32(x.conv2d_act_at_tiles(&w, None, &P, act, &at).unwrap()));
         assert_eq!(c4t, [0, 1]);
-        assert_sites_64x40(&sparse_tiles, &dense, &sites_idx);
-        let (sparse_rf, c4rf) = counting4(|| to_f32(x.conv2d_act_at(&w, None, &P, act, &at).unwrap()));
-        assert_eq!(c4rf, [0, 0]);
+        assert_sites_64x40(&st, &dense, &sidx);
+        let (sr, c4r) = counting4(|| to_f32(x.conv2d_act_at(&w, None, &P, act, &at).unwrap()));
+        assert_eq!(c4r, [0, 0]);
         if act.is_none() || act == Some(UnaryOp::Relu) {
-            assert_eq!((sparse_rf[4 * 40 + 4], sparse_rf[6 * 40 + 6]), (0.0, 4e37_f32));
+            assert_eq!((sr[4 * 40 + 4], sr[6 * 40 + 6]), (0.0, 4e37_f32));
         }
     }
-
-    let w_zero = Tensor::zeros([64, 64, 3, 3]);
     let mut x_huge = vec![0.0f32; 64 * 40 * 40];
     x_huge[5 * 40 + 5] = 3e38_f32;
-    let x_huge = Tensor::from_vec(x_huge, [1, 64, 40, 40]).unwrap();
-    let (got, calls4) = counting4(|| act_vec(&x_huge, &w_zero, None, &P, None));
-    assert_eq!(calls4, [1, 1]);
-    assert!(got.iter().all(|&v| v.to_bits() == 0));
-}
+    let (got, c4) = counting4(|| {
+        act_vec(
+            &Tensor::from_vec(x_huge, [1, 64, 40, 40]).unwrap(),
+            &Tensor::zeros([64, 64, 3, 3]),
+            None,
+            &P,
+            None,
+        )
+    });
+    assert!(c4 == [1, 1] && got.iter().all(|&v| v.to_bits() == 0));
 
-#[test]
-fn winograd4_direct_fallback_cancellation_stays_finite() {
-    let _g = no_grad();
-    let site = 4 * 40 + 4;
-    let at = Tensor::from_vec(vec![site as u32], [1]).unwrap();
-    let bias = Tensor::from_vec(vec![0.5f32; 64], [64]).unwrap();
-    for (a_val, a_wt, b_val, b_wt) in
-        [(-2e38_f32, 1.0f32, 2e38_f32, 2.0f32), (2e38_f32, 2.0f32, -2e38_f32, 1.0f32)]
-    {
-        let (mut w_data, mut x_data) = (vec![0.0f32; 64 * 64 * 9], vec![0.0f32; 64 * 40 * 40]);
-        (w_data[0], w_data[9]) = (a_wt, b_wt);
-        (x_data[3 * 40 + 3], x_data[1600 + 3 * 40 + 3]) = (a_val, b_val);
-        let (w, x) = (
-            Tensor::from_vec(w_data, [64, 64, 3, 3]).unwrap(),
-            Tensor::from_vec(x_data, [1, 64, 40, 40]).unwrap(),
-        );
-        for (i, (b_opt, act)) in [(None, None), (Some(&bias), Some(UnaryOp::Silu))].into_iter().enumerate() {
-            let (dense, calls4) = counting4(|| act_vec(&x, &w, b_opt, &P, act));
-            assert_eq!(calls4, [usize::from(i == 0), 1]);
-            assert!(dense.iter().all(|v| v.is_finite()) && dense[site] == 2e38_f32);
-            let (sparse, c4_at) =
-                counting4(|| to_f32(x.conv2d_act_at_tiles(&w, b_opt, &P, act, &at).unwrap()));
-            assert_eq!(c4_at, [0, 1]);
+    // 3. Direct fallback cancellation stays finite.
+    let (site, bias) = (4 * 40 + 4, Tensor::full([64], 0.5f32));
+    let at1 = Tensor::from_vec(vec![site as u32], [1]).unwrap();
+    for (av, aw, bv, bw) in [(-2e38_f32, 1.0f32, 2e38_f32, 2.0f32), (2e38_f32, 2.0f32, -2e38_f32, 1.0f32)] {
+        let (mut wd, mut xd) = (vec![0.0f32; 64 * 64 * 9], vec![0.0f32; 64 * 40 * 40]);
+        (wd[0], wd[9], xd[3 * 40 + 3], xd[1600 + 3 * 40 + 3]) = (aw, bw, av, bv);
+        let (w, x) =
+            (Tensor::from_vec(wd, [64, 64, 3, 3]).unwrap(), Tensor::from_vec(xd, [1, 64, 40, 40]).unwrap());
+        for (i, (bo, act)) in [(None, None), (Some(&bias), Some(UnaryOp::Silu))].into_iter().enumerate() {
+            let (dense, c4) = counting4(|| act_vec(&x, &w, bo, &P, act));
+            assert!(
+                c4 == [usize::from(i == 0), 1]
+                    && dense.iter().all(|v| v.is_finite())
+                    && dense[site] == 2e38_f32
+            );
+            let (sparse, c4a) = counting4(|| to_f32(x.conv2d_act_at_tiles(&w, bo, &P, act, &at1).unwrap()));
+            assert_eq!(c4a, [0, 1]);
             assert_sites_64x40(&sparse, &dense, &[site]);
         }
     }
-}
 
-#[test]
-fn winograd_f2_nonfinite_weight_preserves_inf_without_nan() {
-    let _g = no_grad();
-    let p = Conv2dParams { padding: [0, 0], ..P };
-    let mut x_data = vec![0.0f32; 16 * 34 * 34];
+    // 4. F(2x2) non-finite weight preserves inf without NaN.
+    let (mut xd, mut wd) = (vec![0.0f32; 16 * 34 * 34], vec![0.0f32; 8 * 16 * 9]);
     let pat = [1.0f32, 1.0, 0.0, 1.0];
     for r in 0..4 {
         for c in 0..4 {
-            x_data[r * 34 + c] = pat[r] * pat[c];
+            xd[r * 34 + c] = pat[r] * pat[c];
         }
     }
-    let mut w_data = vec![0.0f32; 8 * 16 * 9];
-    w_data[4] = f32::INFINITY; // w[0, 0, 1, 1]
-    let x = Tensor::from_vec(x_data, [1, 16, 34, 34]).unwrap();
-    let w = Tensor::from_vec(w_data, [8, 16, 3, 3]).unwrap();
-    let ((got, calls4), calls) = counting(|| counting4(|| act_vec(&x, &w, None, &p, None)));
-    assert_eq!(calls, [1, 1], "expected Winograd F(2x2) dispatch");
-    assert_eq!(calls4, [0, 0], "expected F(2x2), not F(4x4)");
-    assert_eq!(got[0], f32::INFINITY);
+    wd[4] = f32::INFINITY;
+    let ((got, c4), c2) = counting(|| {
+        counting4(|| {
+            act_vec(
+                &Tensor::from_vec(xd, [1, 16, 34, 34]).unwrap(),
+                &Tensor::from_vec(wd, [8, 16, 3, 3]).unwrap(),
+                None,
+                &Conv2dParams { padding: [0, 0], ..P },
+                None,
+            )
+        })
+    });
+    assert_eq!((c2, c4, got[0]), ([1, 1], [0, 0], f32::INFINITY));
 }
