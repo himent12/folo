@@ -21,7 +21,7 @@ export function toJson(data: unknown): string {
   return `${text}\n`;
 }
 
-export const safeFilename = (base: string, ext: 'csv' | 'json'): string =>
+export const safeFilename = (base: string, ext: 'csv' | 'json' | 'md'): string =>
   `${base.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80).replace(/-+$/g, '') || 'export'}.${ext}`;
 
 const pendingRevokes = new Set<{ timer: ReturnType<typeof setTimeout>; url: string }>();

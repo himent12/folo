@@ -3,6 +3,7 @@ import { computed, createRoot, effect, onCleanup, ReactiveMap, signal, untrack }
 import { ApiError, hub } from '$lib/api/index';
 import { modelsResource, refreshOnModelsChange } from '$lib/api/models';
 import { Resource } from '$lib/api/resource';
+import { reuse } from '$lib/api/share';
 import type { Model, ModelEval } from '$lib/api/types';
 import { prefs } from '$lib/prefs';
 import { router } from '$lib/router';
@@ -11,20 +12,26 @@ import { watched } from '$lib/shell/runList';
 import { comparison, pickModels, type Ap, type Column } from './data';
 
 // A baseline change just reorders columns. Resource owns aborts, stale completions and reconnects.
-// The model list structurally reuses unchanged models. Replaced weights under an existing ID get a new read.
+// Match by ID before structural comparison. A newly finished run can shift the whole list
+// without changing any selected checkpoint. Replaced weights still invalidate their own read.
 function evaluations(selected: () => Model[]) {
-  const reads = new ReactiveMap<Model, { resource: Resource<ModelEval>; dispose: () => void }>();
+  const reads = new ReactiveMap<string, { model: Model; resource: Resource<ModelEval>; dispose: () => void }>();
   effect(() => {
-    const wanted = new Set(selected());
+    const wanted = new Map(selected().map((m) => [m.id, m]));
     untrack(() => {
-      for (const [m, entry] of reads) if (!wanted.has(m)) { entry.dispose(); reads.delete(m); }
-      for (const m of wanted) if (!reads.has(m)) {
-        reads.set(m, createRoot((dispose) => ({ resource: new Resource((s) => hub.api.modelEval(m.id, s)), dispose })));
+      for (const [id, entry] of reads) {
+        const model = wanted.get(id);
+        if (model && reuse(entry.model, model) === entry.model) continue;
+        entry.dispose();
+        reads.delete(id);
+      }
+      for (const [id, model] of wanted) if (!reads.has(id)) {
+        reads.set(id, createRoot((dispose) => ({ model, resource: new Resource((s) => hub.api.modelEval(id, s)), dispose })));
       }
     });
   });
   onCleanup(() => { for (const entry of reads.values()) entry.dispose(); });
-  return (m: Model) => reads.get(m)?.resource;
+  return (m: Model) => reads.get(m.id)?.resource;
 }
 
 function failureText(error: unknown) {
@@ -86,12 +93,16 @@ export function modelCompareState() {
   const data = computed(() => comparison(columns.get(), prefs.units));
   const canExport = () => ids.get().length >= 2 && !runs.loading && !datasets.loading && !data.get().pending && !models.stale;
   const retry = (m: Model) => {
-    const r = read(m);
-    if (r?.error instanceof ApiError && r.error.code === 'model_not_found') void models.refresh();
+    const r = read(m), error = r?.error ?? r?.stale;
+    if (error instanceof ApiError && error.code === 'model_not_found') void models.refresh();
     void r?.refresh();
   };
   const contextError = () => runs.error ?? datasets.error ?? runs.stale ?? datasets.stale;
-  const retryContext = () => { void runs.refresh(); void datasets.refresh(); };
+  const retryContext = () => {
+    if (models.stale) void models.refresh();
+    if (runs.error ?? runs.stale) void runs.refresh();
+    if (datasets.error ?? datasets.stale) void datasets.refresh();
+  };
   const ap = { get: () => metric.get(), set: (v: Ap) => setIds(ids.peek(), v) };
   return { models, choices, selected, ids, setIds, ap, missing, columns, data, canExport, retry, contextError, retryContext };
 }

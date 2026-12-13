@@ -24,7 +24,14 @@ export function report(data: Comparison, format: 'csv' | 'md'): string {
   function scores(section: string, values: ScoreRow[]) {
     for (const r of values) add(section, r.label, pair(
       (i) => md ? metric(r.values[i]) : r.values[i],
-      (i) => { const d = delta(r, i); return md && d !== null ? signed(d) : d; },
+      (i) => {
+        if (!md) {
+          const base = r.values[0], value = r.values[i];
+          return base == null || value == null ? null : value - base;
+        }
+        const d = delta(r, i);
+        return d === null ? null : signed(d);
+      },
     ));
   }
 
@@ -38,7 +45,7 @@ export function report(data: Comparison, format: 'csv' | 'md'): string {
   for (const [key, label] of [['map50_95', 'AP50-95'], ['map50', 'AP50']] as const) {
     lines.push('');
     section(`Per-class ${label}`, 'Class');
-    add('evaluation', label, pair((i) => data.current[i]));
+    add('evaluation', md ? 'Evaluation' : label, pair((i) => data.current[i]));
     scores(`per_class_${key.slice(1)}`, data.classes[key]);
   }
   return md ? `${lines.join('\n')}\n` : toCsv(['section', 'metric', ...headers], rows);

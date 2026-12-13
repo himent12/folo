@@ -98,7 +98,7 @@ export const modelScenes = [
     setup: async (page) => {
       await pickOption(page, 'select[aria-label="Add model"]', 'm_shapes_e5');
       await until(page, '#compare-model-3');
-      await page.getByRole('button', { name: 'Set shapes-n-best as baseline' }).click();
+      await page.getByRole('button', { name: 'Set baseline for shapes-n-best' }).click();
       await page.getByRole('radio', { name: 'AP50', exact: true }).click();
       await until(page, '#model-ap table[aria-busy="false"]');
       await park(page);

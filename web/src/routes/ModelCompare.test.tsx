@@ -84,14 +84,14 @@ describe('Compare models', () => {
     expect(qa('#model-details thead a').map(textOf)).toEqual(models());
     click(btn(document.body, 'AP50'));
     expect(q('#model-ap table')?.getAttribute('aria-label')).toBe('Per-class AP50');
-    click(q('button[aria-label="Set shapes-hard-s-last as baseline"]')!);
+    click(q('button[aria-label="Set baseline for shapes-hard-s-last"]')!);
     expect(models()).toEqual(['shapes-hard-s-last', 'shapes-n-best']);
     expect(router.route.query.get('ap')).toBe('50');
     click(exportBtn());
     click(await until(() => q('[role="menuitem"]'), 'export sheet'));
     await until(() => downloads.raw.length, 'downloaded');
     const csv = (await downloads.read())[0]!;
-    expect(csv.filename).toBe('folo-model-comparison.csv');
+    expect(csv.filename).toBe('shapes-hard-s-last-vs-shapes-n-best-vs-shapes-s-best-compare.csv');
     expect(csv.text).toContain('shapes-hard-s-last (baseline),shapes-n-best,shapes-n-best delta vs baseline,shapes-s-best');
     expect(csv.text).toContain('per_class_ap50_95,circle');
     expect(csv.text).toContain('per_class_ap50,circle');
@@ -120,6 +120,32 @@ describe('Compare models', () => {
     await ready();
     expect(reads.mock.calls.map(([id]) => id)).toEqual(['m_shapes_n', 'm_shapes_s', 'm_shapes_n']);
     expect(q('#model-scores .up')).toBeTruthy();
+  });
+
+  it('keeps evaluation results when another run prepends a checkpoint', async () => {
+    const inventory = await api.models(), reads = vi.spyOn(api, 'modelEval');
+    open();
+    await ready();
+    vi.spyOn(api, 'models').mockResolvedValue([{ ...inventory[0]!, id: 'new', name: 'new weights' }, ...structuredClone(inventory)]);
+    modelsChanged();
+    await until(() => q('select[aria-label="Add model"] optgroup option[value="new"]'));
+    expect(reads).toHaveBeenCalledTimes(2);
+    expect(exportBtn().disabled).toBe(false);
+  });
+
+  it('retries stale inventory and dataset information in one action', async () => {
+    open();
+    await ready();
+    const list = vi.spyOn(api, 'models').mockRejectedValueOnce(new Error('offline'));
+    const context = vi.spyOn(api, 'datasets').mockRejectedValueOnce(new Error('offline'));
+    modelsChanged();
+    await until(() => document.body.textContent?.includes('Could not refresh the models'));
+    await flushMicro();
+    click(btn(document.body, 'Retry'));
+    await until(() => !qa('button').some((b) => textOf(b) === 'Retry'));
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(context).toHaveBeenCalledTimes(2);
+    expect(exportBtn().disabled).toBe(false);
   });
 
   it('drops late responses from replaced weights and a previous server, including identical IDs', async () => {

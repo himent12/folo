@@ -14,7 +14,7 @@ import { href } from '$lib/router';
 import { setCrumbs } from '$lib/shell/crumbs';
 import Page from '$lib/shell/Page';
 import { pageKeys } from '$lib/shell/pageCommands';
-import { downloadText } from '$lib/tableExport';
+import { downloadText, safeFilename } from '$lib/tableExport';
 import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
 import ErrorState from '$lib/ui/ErrorState';
@@ -42,6 +42,14 @@ function ComparisonPage() {
   const { announce, liveNote, isAlive } = useAnnounce();
   const ready = () => s.ids.get().length >= 2;
   const candidates = computed(() => s.choices.get().filter((c) => !s.ids.get().includes(c.model.id)));
+  const candidateGroups = computed(() => {
+    const groups = new Map<string, ReturnType<typeof candidates.get>>();
+    for (const c of candidates.get()) {
+      if (!groups.has(c.group)) groups.set(c.group, []);
+      groups.get(c.group)!.push(c);
+    }
+    return [...groups];
+  });
   const peer = signal<string | null>(null);
   const paired = () => phone.current && s.ids.get().length > 2;
   const other = () => Math.max(1, s.ids.get().indexOf(peer.get() ?? ''));
@@ -75,7 +83,7 @@ function ComparisonPage() {
     const data = s.data.peek(), text = report(data, format), label = format === 'md' ? 'Markdown' : 'CSV';
     const detail = `Comparison of ${data.models.length} models.`;
     if (copy) void copyWithToast(text, `${label} copied`, `Could not copy ${label}`, detail);
-    else if (downloadText(text, `folo-model-comparison.${format}`, `text/${format === 'md' ? 'markdown' : 'csv'};charset=utf-8`))
+    else if (downloadText(text, safeFilename(`${data.names.join('-vs-')}-compare`, format), `text/${format === 'md' ? 'markdown' : 'csv'};charset=utf-8`))
       toast.success(`${label} downloaded`, detail);
   }
   const exports: MenuItem[] = [
@@ -95,7 +103,11 @@ function ComparisonPage() {
             e.currentTarget.value = '';
           }}>
             <option value="">Add model</option>
-            <For each={candidates.get()} key={(c) => c.model.id}>{(c) => <option value={c().model.id}>{c().label}</option>}</For>
+            <Index each={candidateGroups.get()}>{(group) => (
+              <optgroup label={group()[0]}>
+                <For each={group()[1]} key={(c) => c.model.id}>{(c) => <option value={c().model.id}>{c().label}</option>}</For>
+              </optgroup>
+            )}</Index>
           </select>
         </label>
       ) : null}
@@ -127,7 +139,7 @@ function ComparisonPage() {
           return (
             <div class="slot">
               <div class="tools">
-                <button type="button" class="base" aria-pressed={i === 0} aria-label={`Set ${choice().short} as baseline`} onclick={() => baseline(id())}>
+                <button type="button" class="base" aria-pressed={i === 0} aria-label={`${i === 0 ? 'Baseline' : 'Set baseline'} for ${choice().short}`} onclick={() => baseline(id())}>
                   {i === 0 || phone.current ? 'Baseline' : 'Set baseline'}
                 </button>
                 {s.ids.get().length > 2 ? <Button variant="ghost" size="sm" icon={X} aria-label={`Remove ${choice().short}`} onclick={() => {
@@ -159,7 +171,7 @@ function ComparisonPage() {
           </div> : null}
           {s.models.stale || s.contextError() ? <div class="notice" role="status">
             <span>{s.models.stale ? 'Could not refresh the models. These scores may be out of date.' : 'Could not load all run and dataset information.'}</span>
-            <Button size="sm" onclick={() => s.models.stale ? void s.models.refresh() : s.retryContext()}>Retry</Button>
+            <Button size="sm" onclick={s.retryContext}>Retry</Button>
           </div> : null}
           {s.data.get().caution ? <Callout icon={TriangleAlert} tone="warning" title="Compare with caution" label="Evaluation context">{s.data.get().caution}</Callout> : null}
           {s.data.get().pending ? <div class="notice" role="status"><Spinner /> Loading per-class evaluations…</div> : null}
@@ -213,7 +225,7 @@ css`
     .slot { display: flex; align-items: center; gap: var(--space-2); }
     .slot :global(.select) { flex: 1; order: -1; }
     .tools { gap: 0; }
-    .base { width: 68px; gap: var(--space-1-5); }
+    .base { min-width: 68px; white-space: nowrap; gap: var(--space-1-5); }
   }
   @media (pointer: coarse) {
     .add, .base, .slot :global(select) { min-height: 44px; }
