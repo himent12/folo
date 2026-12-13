@@ -241,7 +241,6 @@ impl OmniPolicyHead {
     /// coordinate by the same positive scale. SiLU(x) - SiLU(-x) is exactly x.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn set_motion_scores(&self, weights: &[f64], pairs: usize) -> Result<()> {
-        let _guard = folo_core::no_grad();
         let width = 2 * pairs;
         let offset = self.feature_dim - 3 * pairs;
         let outputs = self.action.size();
@@ -270,16 +269,29 @@ impl OmniPolicyHead {
                 scores[at + width] = -scores[at];
             }
         }
+        self.set_motion_projection(projection, vec![0.; 2 * width], scores)
+    }
+
+    // Both replay fits build a fresh, one-layer policy on CPU.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::rl) fn set_motion_projection(
+        &self,
+        projection: Vec<f32>,
+        bias: Vec<f32>,
+        scores: Vec<f32>,
+    ) -> Result<()> {
+        let _guard = folo_core::no_grad();
+        let width = bias.len();
         let hidden = &self.layers[0].linear;
-        hidden.weight.copy_from(&Tensor::from_vec(projection, [2 * width, self.feature_dim])?)?;
-        if let Some(bias) = &hidden.bias {
-            bias.copy_from(&Tensor::zeros([2 * width]))?;
+        hidden.weight.copy_from(&Tensor::from_vec(projection, [width, self.feature_dim])?)?;
+        if let Some(b) = &hidden.bias {
+            b.copy_from(&Tensor::from_vec(bias, [width])?)?;
         }
         let out = match &self.head {
             PolicyOutHead::Discrete { out } => out,
             PolicyOutHead::Continuous { mean_out, .. } => mean_out,
         };
-        out.weight.copy_from(&Tensor::from_vec(scores, [outputs, 2 * width])?)?;
+        out.weight.copy_from(&Tensor::from_vec(scores, [self.action.size(), width])?)?;
         Ok(())
     }
 

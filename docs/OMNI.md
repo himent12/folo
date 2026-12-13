@@ -698,6 +698,62 @@ The prior changes only actor training. The saved actor uses the same features an
 Logged associations can be misleading if different actions occur in very different situations, or if
 the goal depends on velocity, a particular distance, or an object outside the first 12 classes.
 
+**A greedy policy without optimizer updates.** A native trainer can turn this fitted guide
+directly into a separate actor. For example, run the following before the first training step.
+
+```rust
+let arch = OmniActorCriticConfig::ranked_for_model(world.config());
+let config = OmniRlTrainConfig {
+    device: world.device(),
+    relation_weight: 1.0,
+    bc_weight: 0.0,
+    offline_critic_weight: 0.0,
+    ..OmniRlTrainConfig::ranked_for_model(world.config())
+};
+let mut trainer = OmniRlTrainer::new(world, arch, config, &dataset.train)?;
+if let Some(actor) = trainer.relation_actor()? {
+    save_omni_actor_critic("guide.folo", &actor, trainer.action_space(), None)?;
+}
+```
+
+The guide uses the trainer's scored replay, including its configured objectives. A positive
+`relation_weight` enables the fit. The weight's magnitude only scales the training loss.
+If any output lacks support or the guide is unavailable, `relation_actor()` returns `None`.
+The trainer can still use partial guidance during normal training. The method leaves its policy,
+critic and optimizer state alone. It uses the same cached fit as training and refreshes it after
+replay grows. The trainer keeps its replay in memory.
+
+The saved policy has the usual one-layer `ObjectRelations` actor and a zero-initialized value
+head. Use greedy evaluation with the same world. Opposite hidden units encode linear terms
+using `SiLU(z) − SiLU(−z) = z`. For a pose correction, let `E(z) = SiLU(z) + SiLU(−z)`.
+Then `E(z) = z tanh(z/2)`, so a coordinate product `xy` is approximately
+`(E(t(x+y)) − E(t(x−y))) / (2t²)` for `t = 1/16`. Two constant hidden units at
+`±sqrt(hidden_dim/2)` keep the LayerNorm scale close to one. The approximation can
+change a close decision. Neither the stochastic policy nor the value function has been fitted.
+
+Run `cargo bench -p folo-omni --bench omni_rl -- snake ./snake-nano.folo --direct 241`
+to compare the saved and reloaded policies. With the same four seeds, frozen worlds, random
+replay and evaluation starts as below, the two direct fits gave these mean returns.
+
+| Discrete game | `fit_from_motion` | `relation_actor` |
+| --- | ---: | ---: |
+| Snake | −0.681 | **3.819** |
+| Arena | 4.481 | 4.518 |
+| Breakout | 2.541 | 2.542 |
+| Pong | 2.000 | 2.000 |
+
+The largest difference was on Snake, where the fitted command response depended on pose.
+Positive returns increased from 210 to 1,002 out of 1,024 evaluations. The four training seeds
+reuse the same 256 evaluation starts and a single frozen world for each game. On four more
+Snake replay seeds (9029, 10319, 31759, 55381) with a fresh set of 256 starts
+(`DISCRETE_SEED = 29_631_847`), mean return rose from −0.420 to 3.676. The new policy
+won 954 paired starts, tied 36 and lost 34.
+
+For continuous actions, the earlier motion fit scored higher on both games where the new
+fit had full support. With seeds 241, 382, 709 and 886, the two means were 4.419 versus
+4.291 on Arena and 1.992 versus 1.979 on Pong. Check both policies on fresh starts before
+choosing one. These comparisons concern direct fits without policy optimization.
+
 **Random replay benchmark.** Append `--sparse SEED` to the `omni_rl` benchmark above. For example,
 `cargo bench -p folo-omni --bench omni_rl -- arena ./arena-nano.folo --sparse 241`.
 Each seed draws 200 training episodes with random actions (stickiness 0.2), without box labels.

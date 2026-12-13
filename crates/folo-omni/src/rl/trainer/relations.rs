@@ -9,6 +9,7 @@ use crate::rl::{MAX_GEOSPATIAL_PAIRWISE_CLASSES, OmniPolicyDist};
 
 use super::CachedRlEpisode;
 
+mod actor;
 mod controls;
 mod interaction;
 use controls::Controls;
@@ -277,12 +278,22 @@ impl RelationTargets {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rl::{OmniRlEpisode, OmniRlFeatureMode};
+    use crate::rl::{OmniActorCriticConfig, OmniRlEpisode, OmniRlFeatureMode};
     use folo_core::testing::{GradCheck, grad_check_with};
     use folo_data::world::DoneFlag;
+    use folo_world::WorldActionConfig;
 
     fn discrete(n: usize) -> ActionSpace {
         ActionSpace::Discrete { names: (0..n).map(|i| i.to_string()).collect() }
+    }
+
+    fn policy_config(feature_dim: usize, num_actions: usize) -> OmniActorCriticConfig {
+        OmniActorCriticConfig {
+            feature_dim,
+            feature_mode: OmniRlFeatureMode::ObjectRelations,
+            action: WorldActionConfig::Discrete { num_actions },
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -318,7 +329,11 @@ mod tests {
                 assert!(prior.is_none());
                 continue;
             }
-            let targets = prior.unwrap().targets(&roots, 3).unwrap();
+            let prior = prior.unwrap();
+            let cfg = policy_config(19, 3);
+            // An unobserved action cannot safely be assigned a zero logit.
+            assert!(prior.actor(cfg, Device::Cpu).unwrap().is_none());
+            let targets = prior.targets(&roots, 3).unwrap();
             let labels = targets.labels.to_vec::<f32>().unwrap();
             let best = usize::from(sign > 0.);
             assert!(labels[best] > 0.99 && labels[3 - best] > 0.99);
@@ -387,6 +402,15 @@ mod tests {
             let p = prior.targets(&roots, 2).unwrap().labels.to_vec::<f32>().unwrap();
             assert!(p[0] > p[1]);
             assert_eq!(p[3] > p[2], changes_effect);
+
+            let cfg = policy_config(33, 2);
+            let actor = prior.actor(cfg, Device::Cpu).unwrap().unwrap();
+            let OmniPolicyDist::Discrete { logits, .. } = actor.forward_actor(&roots).unwrap() else {
+                panic!("expected a discrete policy");
+            };
+            let values = logits.to_vec::<f32>().unwrap();
+            assert!(values[0] > values[1]);
+            assert_eq!(values[3] > values[2], changes_effect);
         }
     }
 
