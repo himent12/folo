@@ -79,6 +79,9 @@ pub struct Store {
     pub api: Arc<dyn Backend>,
     pub health: Load<Health>,
     pub system: Load<SystemInfo>,
+    /// Duration of the last successful system request on this connection.
+    pub system_latency: Option<std::time::Duration>,
+    pub system_check_requested: bool,
     pub capabilities: Option<Capabilities>,
     pub features: Vec<String>,
     pub data_dir: Option<String>,
@@ -123,6 +126,8 @@ impl Store {
             api,
             health: Load::Idle,
             system: Load::Idle,
+            system_latency: None,
+            system_check_requested: false,
             capabilities: None,
             data_dir: None,
             features: Vec::new(),

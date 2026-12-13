@@ -127,7 +127,7 @@ impl FoloApp {
     }
 
     /// Refreshes `/system` in place (at most one request in flight at a time).
-    pub(super) fn refresh_system(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_system(&mut self, cx: &mut Context<Self>) {
         if self.system_out {
             return;
         }
@@ -143,12 +143,25 @@ impl FoloApp {
         let seq = self.system_seq;
         self.fetch(
             cx,
-            |api| api.system(),
+            |api| {
+                let start = std::time::Instant::now();
+                api.system().map(|system| (system, start.elapsed()))
+            },
             move |this, r, cx| {
                 if this.system_seq != seq {
                     return;
                 }
                 this.system_out = false;
+                this.store.system_latency = r.as_ref().ok().map(|(_, elapsed)| *elapsed);
+                let r = r.map(|(system, _)| system);
+                if std::mem::take(&mut this.store.system_check_requested) {
+                    let (tone, title) = if r.is_ok() {
+                        (Tone::Success, "Diagnostics refreshed")
+                    } else {
+                        (Tone::Danger, "Could not refresh diagnostics")
+                    };
+                    this.toast(tone, title, None, cx);
+                }
                 if let Ok(s) = &r
                     && let Some(g) = s.system.gpus.first().and_then(|g| g.util)
                 {

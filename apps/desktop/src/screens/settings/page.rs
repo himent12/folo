@@ -241,6 +241,7 @@ impl FoloApp {
             };
             sections.push(("Cloud", target, cloud.into_any_element()));
         }
+        sections.push(("Diagnostics", "set-check-system", self.diagnostics_panel(window, cx)));
         if self.store.features.iter().any(|f| f == "throughput") {
             sections.push(("Throughput", "tp-reload", self.throughput_panel(window, cx)));
         }

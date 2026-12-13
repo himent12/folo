@@ -1,7 +1,8 @@
-//! Settings: connection, device throughput, appearance, keyboard shortcuts and about.
+//! Settings: connection, diagnostics, device throughput, appearance, keyboard shortcuts and about.
 
 mod appearance;
 mod cloud;
+mod diagnostics;
 mod page;
 mod throughput;
 

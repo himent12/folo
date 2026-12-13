@@ -258,6 +258,8 @@ impl FoloApp {
         let s = &mut self.store;
         s.health = Load::Idle;
         s.system = Load::Idle;
+        s.system_latency = None;
+        s.system_check_requested = false;
         s.capabilities = None;
         s.data_dir = None;
         s.features.clear();

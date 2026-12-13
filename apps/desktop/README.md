@@ -245,6 +245,18 @@ session. **Restart with settings** starts a new session with all selected option
 uses the latest step latency. Use `--scenario world+frame-error`
 to check recovery. In short windows, the frame header also shows reward, latency and completion.
 
+### Connection diagnostics
+
+**Settings → Diagnostics** (`src/screens/settings/diagnostics.rs`) shows the active server, system
+request latency, CPU threads, RAM, GPU count, recognized tools and Desktop environment. **Refresh** shares
+the existing system request when one is in flight. Built-in demo data has no network latency.
+**Copy diagnostics** uses public labels and numeric hardware counts. It excludes addresses, device names,
+credentials, paths, server-provided error messages and unrecognized feature strings.
+
+For a manual check, set `FOLO_DIAGNOSTICS_TEST_SERVER` to a disposable local server and run
+`cargo test live_settings_diagnostics -- --ignored`. Set `FOLO_DESKTOP_QA_DIR` to an existing output
+directory to capture both themes and the copied summaries.
+
 ## Window
 
 The app draws its own title bar (`titlebar()` in `src/app/chrome.rs`) and tells Windows which parts of it are caption
