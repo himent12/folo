@@ -258,6 +258,18 @@ folo serve                      # http://127.0.0.1:7878
   **Compare branches** previews several choices from the same step without changing the live session.
   **Est. steps/s** estimates how many steps could run in a second using the last step's latency.
   For repeatable starts, enter a nonnegative whole number as the seed in **Session settings**.
+- **RL Lab.** In either app, open **World Models → RL Lab** or search for **reinforcement learning** in
+  the command palette. Press **Play** on the recorded example
+  or scrub to a step to inspect the action, reward and end of the episode. On a server with `world_rl`,
+  choose **Arena** or **Breakout**, set a seed and iteration count, then choose **Start experiment**.
+  Each run builds a small world model on the CPU and trains an actor and critics in it. No dataset or
+  checkpoint is required. **Stop experiment** cancels the current run.
+
+  **Simulator returns** compares the trained actor, the same actor before training and random actions on
+  the same three unseen starts. A change of zero or a decrease is possible with these short budgets.
+  **Imagined return** comes from the learned model. Use the simulator results to judge actual play.
+  **Export JSON** saves the configuration, curve, evaluation and replay. The server keeps results in
+  memory for up to 30 minutes and retains at most eight experiments.
 - **Models.** Models are the finished runs' weights, plus every `.folo` file under `<data dir>/models/`. To bring in
   a model you trained with the CLI, copy it there: `mkdir -p ~/.folo/models && cp runs/shapes-n/weights/best.folo
   ~/.folo/models/shapes-n.folo` (with `--data-dir D`, use `D/models/`).

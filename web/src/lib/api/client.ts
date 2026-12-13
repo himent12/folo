@@ -12,7 +12,7 @@ import type {
   RunLogs, RunMetrics, RunSamples, StartBenchEntry, StartBenchLoop, StartLabeling, SyntheticWorldDataset, SystemInfo,
   ThroughputTable, TrainConfig, UpdateBench, UpdateLabelJob, ValReport, ValRequest, WorldDataset, WorldEnvInfo,
   WorldEpisodeDetail, WorldEpisodePage, WorldEpisodesQuery, WorldEvalReport, WorldEvalRequest, WorldEventMap,
-  WorldExportResult, WorldExportSpec, WorldModel, WorldResetRequest, WorldRolloutRequest, WorldRolloutResponse, WorldRun,
+  WorldExportResult, WorldExportSpec, WorldModel, WorldResetRequest, WorldRlConfig, WorldRlExperiment, WorldRolloutRequest, WorldRolloutResponse, WorldRun,
   WorldRunMetrics, WorldRunSamples, WorldSession, WorldStepRequest, WorldStepResponse,
 } from './types';
 import { isArch } from '$lib/arch';
@@ -284,6 +284,9 @@ export interface Api {
   benchEvents(id: string, handlers: BenchEventHandlers): () => void;
 
   worldEnvs(signal?: AbortSignal): Promise<WorldEnvInfo[]>;
+  startWorldRl(config: WorldRlConfig): Promise<WorldRlExperiment>;
+  worldRl(id: string, signal?: AbortSignal): Promise<WorldRlExperiment>;
+  cancelWorldRl(id: string): Promise<WorldRlExperiment>;
   worldDatasets(signal?: AbortSignal): Promise<WorldDataset[]>;
   worldDataset(id: string, signal?: AbortSignal): Promise<WorldDataset>;
   registerWorldDataset(body: RegisterWorldDataset): Promise<WorldDataset>;
@@ -570,6 +573,9 @@ export class HttpApi implements Api {
 
   // ---------- World models ----------
   worldEnvs = (signal?: AbortSignal) => this.#list<WorldEnvInfo>('/world/envs', 'envs', signal);
+  startWorldRl = (config: WorldRlConfig) => this.#post<WorldRlExperiment>('/world/rl/experiments', config);
+  worldRl = (id: string, signal?: AbortSignal) => this.#get<WorldRlExperiment>(this.#p('/world/rl/experiments', id), signal);
+  cancelWorldRl = (id: string) => this.#del<WorldRlExperiment>(this.#p('/world/rl/experiments', id));
   worldDatasets = (signal?: AbortSignal) => this.#list<WorldDataset>('/world/datasets', 'datasets', signal);
   worldDataset = (id: string, signal?: AbortSignal) => this.#get<WorldDataset>(this.#p('/world/datasets', id), signal);
   registerWorldDataset = (body: RegisterWorldDataset) => this.#post<WorldDataset>('/world/datasets', body);

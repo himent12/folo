@@ -1,0 +1,64 @@
+// @vitest-environment happy-dom
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Api } from '$lib/api/client';
+import { MockApi } from '$lib/api/mock';
+import { FEATURE_WORLD_MODELS, FEATURE_WORLD_RL, type WorldRlExperiment } from '$lib/api/types';
+import recording from '../../../design/rl-example.json';
+import { btn, click, openRoute, q, teardownRoute, textOf, typeIn, until } from './routeTestHarness.testing';
+import World from './World';
+import { DEFAULT_RL } from './world/rlSession';
+
+afterEach(teardownRoute);
+
+function snapshot(phase: 'collecting' | 'cancelled'): WorldRlExperiment {
+  return { id: 'demo-request', config: DEFAULT_RL, phase, progress: 0, world_losses: [], curve: [], report: null, error: null };
+}
+
+describe('RL Lab', () => {
+  it('labels the recorded simulator run and exposes transport controls without a training endpoint', async () => {
+    const api = new MockApi('normal', 0);
+    const start = vi.spyOn(api, 'startWorldRl');
+    const { target } = openRoute('/world?tab=rl', () => <World />, { api });
+    const report = await until(() => q<HTMLElement>('[data-rl-report]', target), 'recording');
+    expect(textOf(target)).toContain('Recorded example');
+    expect(textOf(target)).not.toContain('Start experiment');
+    expect(textOf(report)).toContain('Simulator returns');
+    expect(textOf(report)).toContain('Imagined return');
+    expect(textOf(report)).toContain('No change');
+    expect(textOf(report)).toContain('Return predicted by the learned world model.');
+    const frames = recording.report.replay;
+    expect(frames.length).toBeGreaterThan(1);
+    expect(recording.curve).toHaveLength(recording.config.iterations);
+    const image = () => q<HTMLImageElement>('img', report)!;
+    expect(image().alt).toContain('step 1,');
+    click(q<HTMLButtonElement>('[aria-label="Next step"]', report)!);
+    expect(image().alt).toContain('step 2,');
+    const slider = q<HTMLInputElement>('input[type="range"]', report)!;
+    typeIn(slider, frames.length);
+    expect(image().alt).toContain('step ' + frames.length + ',');
+    expect(textOf(report)).toContain('Replay');
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('validates the seed and starts and stops the right server experiment', async () => {
+    const api: Api = new MockApi('normal', 0);
+    const features = [FEATURE_WORLD_MODELS, FEATURE_WORLD_RL];
+    vi.spyOn(api, 'system').mockResolvedValue({ ...await api.system(), features });
+    const start = vi.spyOn(api, 'startWorldRl').mockResolvedValue(snapshot('collecting'));
+    const stop = vi.spyOn(api, 'cancelWorldRl').mockResolvedValue(snapshot('cancelled'));
+    const { target } = openRoute('/world?tab=rl', () => <World />, { api, mode: 'live', features });
+    const input = await until(() => q<HTMLInputElement>('#rl-seed', target), 'seed input');
+    typeIn(input, '4294967296');
+    expect(btn(target, 'Start experiment').disabled).toBe(true);
+    typeIn(input, '42');
+    click(btn(target, 'Start experiment'));
+    await until(() => textOf(target).includes('Stop experiment'), 'stop control');
+    expect(start).toHaveBeenCalledWith(DEFAULT_RL);
+    expect(q('[data-rl-report]', target)).toBeNull();
+    expect(input.disabled).toBe(true);
+    click(btn(target, 'Stop experiment'));
+    await until(() => textOf(target).includes('Stopped'), 'cancellation');
+    expect(stop).toHaveBeenCalledWith('demo-request');
+    expect(btn(target, 'Start experiment').disabled).toBe(false);
+  });
+});

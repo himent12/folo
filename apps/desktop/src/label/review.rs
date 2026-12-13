@@ -516,6 +516,7 @@ impl FoloApp {
             PendingImageSwitch::Shortcuts => PendingRouteNav::Shortcuts,
             PendingImageSwitch::Back => PendingRouteNav::Back,
             PendingImageSwitch::Forward => PendingRouteNav::Forward,
+            PendingImageSwitch::RlLab => PendingRouteNav::RlLab,
             PendingImageSwitch::CloseWindow => PendingRouteNav::CloseWindow,
         };
         self.label.pending_nav = Some(nav);

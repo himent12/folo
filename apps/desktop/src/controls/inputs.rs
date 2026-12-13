@@ -392,6 +392,10 @@ impl FoloApp {
                 self.world_seek_frame(at(0., self.world.inspector.last() as f32).round() as u32, cx)
             }
             "sample-conf" => self.sample_conf = clamp_q(crate::screens::runs::SAMPLE_CONF),
+            "rl-step" => {
+                let last = self.world.rl.frames.len();
+                self.world.rl.seek((at(1., last as f32).round() as usize).saturating_sub(1));
+            }
             "model-cli-conf" => self.model_cli.predict_conf = clamp_q(crate::screens::models::MODEL_CLI_CONF),
             "model-cli-iou" => self.model_cli.predict_iou = clamp_q(crate::screens::models::MODEL_CLI_IOU),
             _ => {

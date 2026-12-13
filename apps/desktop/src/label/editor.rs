@@ -142,6 +142,7 @@ pub enum PendingImageSwitch {
     Shortcuts,
     Back,
     Forward,
+    RlLab,
     CloseWindow,
 }
 
@@ -152,6 +153,7 @@ pub enum PendingRouteNav {
     Shortcuts,
     Back,
     Forward,
+    RlLab,
     CloseWindow,
 }
 

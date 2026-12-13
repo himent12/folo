@@ -35,7 +35,7 @@ Two folders are called `ui`: `src/ui/` is a module of this app (its stateless bu
 | `src/api/` | the `Backend` trait and wire types (`mod.rs`, with `pub mod types` re-exported from `crates/folo-api`), timestamps (`time.rs`); `http/`, the client of `folo serve` (`mod.rs` transport/SSE/images/inference, `server.rs`, which starts a local `folo serve`, and `refused.rs`, which tells a closed port on this machine at once); `mock/` and `mock_bench/`, the built-in demo |
 | `src/bench/` | the state and actions behind the Benchmarks screens (`mod.rs`, `sync.rs`, `contestants.rs`, `compare.rs`, `external.rs`, `forms.rs`), and the open benchmark's event stream |
 | `src/label/` | the state, loading, live SSE stream (`mod.rs`, `sync.rs`), interactive box editor (`editor.rs`), review actions and sequence accelerators (`review.rs`), and mutations/form actions (`actions.rs`) behind the Agent Labeling screens |
-| `src/world/` | the state (`state.rs`), playground/polling actions (`actions.rs`), paged episode selection and frame loading (`episodes.rs`), and dataset/run/model management (`manage.rs`) behind the World Models screen (`screens/world/`): interactive World Playground sessions, non-mutating counterfactual branching rollouts, synthetic episode dataset generation, world runs, and on-demand model evaluation/export |
+| `src/world/` | the state (`state.rs`), playground/polling actions (`actions.rs`), paged episode selection and frame loading (`episodes.rs`), and dataset/run/model management (`manage.rs`) behind the World Models screen (`screens/world/`): interactive World Playground sessions, non-mutating counterfactual branching rollouts, synthetic episode dataset generation, world runs, and on-demand model evaluation/export. `rl.rs` and `screens/world/rl.rs` manage RL Lab experiments, playback, return comparisons, learning curves and JSON export. |
 | `src/rl/` | the state (`state.rs`) and actions/SSE pump (`actions.rs`) behind the RL screen (`screens/rl/`): coding-agent RL environment synthesis (Claude Code, Codex, Antigravity), base model selection & handoff from Models/World Models, multi-environment RL training, live SSE progress/metrics monitor, and trained policies |
 | `src/cloud.rs` | cloud compute: the state and rules Settings › Cloud, New run and a cloud run's page share |
 | `src/local.rs` | Playground's local inference (`folo-vision` predictor in process, on `folo-gpu` or the CPU), plus canonical FOLO v1 (`folo-n..x`) and FOLO v2 (`folo2-n..x`) architecture specs (`arch`) |
@@ -236,6 +236,11 @@ For a live check, set `FOLO_EPISODE_TEST_SERVER` to a disposable server with mor
 in one dataset and run `cargo test real_server_world_episodes -- --ignored`. To capture the last frame,
 point `FOLO_DESKTOP_QA_DIR` at an existing output directory.
 
+In **World Models → RL Lab**, try the recorded simulator replay, or connect to a server advertising
+`world_rl` to train an Omni policy. Use the step slider to inspect each action or play the episode.
+The simulator compares all three controllers on the same starts. The learning curve shows estimates
+and losses from training. Export the JSON to keep the full report after closing Desktop.
+
 In **World Models → Playground**, the live frame sits beside a directional pad for the built-in Arena actions.
 Click a direction or **No-op** to advance one step. Custom action sets keep their own controls. **Compare branches**
 previews different actions from that step without advancing the session. If a new image fails to load,
@@ -398,6 +403,10 @@ Everything comes through `api::Backend`, typed with the shared `crates/folo-api`
   Images are shown upright by their EXIF orientation, as the engine reads them (`folo_data::decode`), so the boxes
   land on what is shown.
   `FOLO_SERVER=… cargo test real_server -- --ignored` checks local results against the server's.
+- **RL Lab acceptance.** Start an isolated `folo serve --device cpu` with a temporary data directory.
+  In this workspace, set `FOLO_RL_TEST_SERVER` to its loopback URL and run
+  `cargo test real_server_rl_lab_round_trip -- --ignored`. The test launches and stops a 32-iteration job,
+  completes a four-iteration run, checks its report against the server and scrubs the replay.
 - **`MockBackend`** is built-in demo data (procedural shapes datasets, models and runs with a live simulator) used
   for screenshots and tests, and when picked (`--mock`, `--scenario`, Settings › Connection); an unreachable server
   shows as unreachable, never as demo data. It also has cloud compute (docs/CLOUD.md), as

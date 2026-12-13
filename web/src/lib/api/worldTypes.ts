@@ -4,6 +4,25 @@ import type { Compute, LogLine, Optimizer, RunCloud, RunStatus, Split, Time } fr
 /** `/api/system` feature flag indicating `/api/world/*` endpoints are enabled. */
 export const FEATURE_WORLD_MODELS = 'world_models';
 
+/** Seeded, in-memory Omni policy experiments on the server CPU. */
+export const FEATURE_WORLD_RL = 'world_rl';
+export type WorldRlEnvironment = 'arena' | 'breakout';
+export interface WorldRlConfig { environment: WorldRlEnvironment; seed: number; iterations: number }
+export type WorldRlPhase = 'collecting' | 'world_training' | 'baseline' | 'actor_training' | 'evaluating' | 'cancelling' | 'cancelled' | 'completed' | 'failed';
+export interface WorldRlPoint { iteration: number; imagined_return: number; actor_loss: number; critic_loss: number; entropy: number }
+export interface WorldRlFrame { png_base64: string; action: string; reward: number; done: boolean }
+export interface WorldRlReport {
+  world_steps: number; actor_steps: number; critic_steps: number;
+  episodes: number; max_steps: number;
+  random_return: number; baseline_return: number; trained_return: number;
+  replay: WorldRlFrame[];
+}
+export interface WorldRlExperiment {
+  id: string; config: WorldRlConfig; phase: WorldRlPhase; progress: number;
+  world_losses: number[]; curve: WorldRlPoint[];
+  report: WorldRlReport | null; error: string | null;
+}
+
 export type WorldArch = 'folo-world-n' | 'folo-world-s' | 'folo-world-m';
 export type WorldOdeSolver = 'euler' | 'midpoint' | 'heun';
 export type WorldDatasetFormat = 'auto' | 'packed' | 'frames';

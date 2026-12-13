@@ -544,6 +544,7 @@ impl FoloApp {
                 crate::label::PendingRouteNav::Shortcuts => self.open_keyboard_shortcuts(window, cx),
                 crate::label::PendingRouteNav::Back => self.back(window, cx),
                 crate::label::PendingRouteNav::Forward => self.forward(window, cx),
+                crate::label::PendingRouteNav::RlLab => self.open_rl_lab(window, cx),
                 crate::label::PendingRouteNav::CloseWindow => {
                     if self.should_close(window, cx) {
                         window.remove_window();

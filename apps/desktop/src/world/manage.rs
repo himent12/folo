@@ -561,7 +561,7 @@ impl FoloApp {
         let dismissed = match self.world.tab {
             WorldTab::Datasets => self.world.synth_form.take().is_some(),
             WorldTab::Runs => self.world.new_run_form.take().is_some(),
-            WorldTab::Playground | WorldTab::Models => false,
+            WorldTab::Playground | WorldTab::Models | WorldTab::Rl => false,
         };
         if dismissed {
             window.focus(&self.root_focus);

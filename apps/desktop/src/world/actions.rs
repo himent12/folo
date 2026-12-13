@@ -265,7 +265,8 @@ impl FoloApp {
             spawn_delete_world_session(api, id, cx);
         }
         self.clear_world_episodes(cx);
-        let textures = self.world.take_textures();
+        let mut textures = self.world.take_textures();
+        textures.append(&mut self.world.rl.frames);
         if !textures.is_empty() {
             cx.defer(move |cx| {
                 for img in textures {
@@ -376,7 +377,7 @@ impl FoloApp {
         if tick.is_multiple_of(20) && self.world.has_active_run() {
             self.poll_world_active_runs(cx);
         }
-        false
+        self.rl_tick(tick, cx)
     }
 
     /// Polls `world_runs` in place while any run is active; refreshes metrics for active or newly
@@ -486,6 +487,7 @@ impl FoloApp {
     }
 
     pub fn world_set_tab(&mut self, tab: WorldTab, cx: &mut Context<Self>) {
+        self.world.rl.playing = false;
         self.world.tab = tab;
         match tab {
             WorldTab::Datasets => {
@@ -498,7 +500,7 @@ impl FoloApp {
                     self.ensure_world_run_metrics(&id, cx);
                 }
             }
-            WorldTab::Playground | WorldTab::Models => {}
+            WorldTab::Playground | WorldTab::Models | WorldTab::Rl => {}
         }
         cx.notify();
     }

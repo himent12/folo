@@ -459,6 +459,9 @@ export class MockApi extends MockServer implements Api {
     this.featureCall(this.worldOn(), path, 'World models are not enabled on this server.', 'Upgrade folo serve to a build with world_models support.', () => fn(this.state.world, Date.now()), latency);
 
   worldEnvs(): Promise<WorldEnvInfo[]> { return this.#w('GET /api/world/envs', (w) => w.envs(), 50); }
+  async startWorldRl(): Promise<never> { throw new ApiError(501, 'not_implemented', 'Demo mode cannot train a policy.'); }
+  worldRl(): Promise<never> { return this.startWorldRl(); }
+  cancelWorldRl(): Promise<never> { return this.startWorldRl(); }
   worldDatasets(): Promise<WorldDataset[]> { return this.#w('GET /api/world/datasets', (w) => w.datasets()); }
   worldDataset(id: string): Promise<WorldDataset> { return this.#w(`GET /api/world/datasets/${id}`, (w) => w.dataset(id)); }
   registerWorldDataset(body: RegisterWorldDataset): Promise<WorldDataset> { return this.#w('POST /api/world/datasets', (w) => w.registerDataset(body), 240); }

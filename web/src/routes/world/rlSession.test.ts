@@ -1,0 +1,88 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ApiError } from '$lib/api/client';
+import type { WorldRlExperiment } from '$lib/api/types';
+import { DEFAULT_RL, RlSession, sessionFor, validSeed } from './rlSession';
+
+function run(phase: WorldRlExperiment['phase']): WorldRlExperiment {
+  return { id: 'trial-1', config: DEFAULT_RL, phase, progress: 0.4, world_losses: [], curve: [], report: null, error: null };
+}
+
+const api = () => ({
+  startWorldRl: vi.fn(async () => run('collecting')),
+  worldRl: vi.fn(async () => run('actor_training')),
+  cancelWorldRl: vi.fn(async () => run('cancelling')),
+});
+
+afterEach(() => vi.useRealTimers());
+
+describe('RL Lab session', () => {
+  it('allows the complete u32 range and refuses empty, fractional and oversized seeds', () => {
+    expect(['0', '42', '4294967295', '', ' 1', '-1', '1.5', '1e6', '4294967296'].map(validSeed))
+      .toEqual([true, true, true, false, false, false, false, false, false]);
+  });
+
+  it('keeps requests independent across connections and resumes just one read after a tab switch', async () => {
+    vi.useFakeTimers();
+    const client = api(), s = sessionFor(client, 1);
+    s.resume();
+    s.environment.set('breakout');
+    s.seed.set('4294967295');
+    s.iterations.set(16);
+    await Promise.all([s.start(), s.start()]);
+    expect(client.startWorldRl).toHaveBeenCalledTimes(1);
+    expect(client.startWorldRl).toHaveBeenCalledWith({ environment: 'breakout', seed: 4294967295, iterations: 16 });
+    s.pause();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(client.worldRl).not.toHaveBeenCalled();
+    expect(sessionFor(client, 1)).toBe(s);
+    s.resume();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.worldRl).toHaveBeenCalledTimes(1);
+    s.pause();
+    expect(sessionFor(client, 2).data.get()).toBeNull();
+    expect(sessionFor(api(), 1).data.get()).toBeNull();
+  });
+
+  it('ignores a late poll after cancellation and stops polling at the terminal snapshot', async () => {
+    vi.useFakeTimers();
+    const client = api(), s = new RlSession(client);
+    let resolve!: (value: WorldRlExperiment) => void;
+    client.worldRl.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
+    s.resume();
+    await s.start();
+    await vi.advanceTimersByTimeAsync(500);
+    await s.cancel();
+    resolve(run('actor_training'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(s.data.get()?.phase).toBe('cancelling');
+    client.worldRl.mockResolvedValueOnce(run('cancelled'));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(s.running).toBe(false);
+    expect(client.worldRl).toHaveBeenCalledTimes(2);
+    expect(client.cancelWorldRl).toHaveBeenCalledExactlyOnceWith('trial-1');
+    s.pause();
+  });
+
+  it('retains input on rejection, retries a lost read and clears an expired run', async () => {
+    vi.useFakeTimers();
+    const client = api(), s = new RlSession(client);
+    s.resume();
+    s.seed.set('91');
+    client.startWorldRl.mockRejectedValueOnce(new ApiError(409, 'world_rl_busy', 'busy'));
+    await s.start();
+    expect(s.error.get()).toContain('Another experiment');
+    expect(s.seed.get()).toBe('91');
+    await s.start();
+    client.worldRl.mockRejectedValueOnce(new Error('Lost connection'));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(s.error.get()).toBe('Lost connection');
+    expect(s.running).toBe(true);
+    expect(client.worldRl).toHaveBeenCalledTimes(1);
+    client.worldRl.mockRejectedValueOnce(new ApiError(404, 'world_rl_not_found', 'Expired'));
+    await s.refresh();
+    expect(s.running).toBe(false);
+    expect(s.error.get()).toBe('Expired');
+    expect(s.data.get()).toBeNull();
+    s.pause();
+  });
+});

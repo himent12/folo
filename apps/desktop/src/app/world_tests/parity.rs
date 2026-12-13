@@ -210,3 +210,124 @@ fn world_models_and_runs_fit_without_clipping_at_1120px_full_sidebar() {
         "World Runs W×H+Mem+VAE at 1120px",
     );
 }
+
+#[test]
+fn rl_lab_example_has_keyboard_replay_and_never_trains_on_demo() {
+    let mut h = open_world(1120., 800.);
+    h.nav(crate::app::Route::Overview);
+    h.drive_settle(|t, w, cx| {
+        t.open_palette(w, cx);
+        t.set_text(&t.pal().input, "reinforcement learning", cx);
+    });
+    h.check(|t| t.pal().shown.first().is_some_and(|item| item.1 == "Open RL Lab"));
+    h.press_settle("enter");
+    h.assert_route(crate::app::Route::World);
+    h.check(|t| t.world.tab == WorldTab::Rl);
+    h.frame();
+    h.assert_keys(&["rl-export", "rl-play", "rl-next", "rl-step", "rl-metric"]);
+    assert!(h.keys_with("rl-start").is_empty());
+    let frames = h.read(|t| {
+        let lab = &t.world.rl;
+        assert!(lab.example && !lab.busy() && !t.rl_available());
+        let sample = lab.current.as_ref().unwrap();
+        assert_eq!(sample.phase, WorldRlPhase::Completed);
+        assert_eq!(sample.config.iterations as usize, sample.curve.len());
+        let report = sample.report.as_ref().unwrap();
+        assert_eq!(report.replay.len(), lab.frames.len());
+        assert!(report.replay.last().unwrap().done);
+        lab.frames.len()
+    });
+    assert!(frames > 1);
+    assert_sprites_unclipped(sprites_in(h.scene(), |_| true), Some(1120.), "RL Lab at 1120px");
+    h.activate_settle("rl-next");
+    assert_eq!(h.read(|t| t.world.rl.index), 1);
+    h.activate_settle("rl-prev");
+    assert_eq!(h.read(|t| t.world.rl.index), 0);
+    h.focus("rl-step");
+    h.press("end");
+    assert_eq!(h.read(|t| t.world.rl.index), frames - 1);
+    h.press("home");
+    assert_eq!(h.read(|t| t.world.rl.index), 0);
+    h.drive_settle(|t, _, cx| t.rl_start(cx));
+    assert!(h.read(|t| t.world.rl.example && !t.world.rl.busy()));
+}
+
+#[test]
+fn rl_lab_seed_matches_the_unsigned_api_range() {
+    let mut h = open_world(1120., 800.);
+    h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Rl, cx));
+    h.drive(|t, _, cx| {
+        let lab = &t.world.rl;
+        let seed = lab.seed.clone().unwrap();
+        assert_eq!(lab.seed_value(cx), Some(42));
+        for (raw, expected) in [
+            ("0", Some(0)),
+            ("4294967295", Some(u32::MAX)),
+            ("4294967296", None),
+            ("-3", None),
+            ("1.5", None),
+            ("", None),
+        ] {
+            seed.update(cx, |field, cx| field.set_text(raw.to_string(), cx));
+            assert_eq!(lab.seed_value(cx), expected);
+        }
+    });
+}
+
+/// End-to-end acceptance with a disposable, RL-enabled service (see the Desktop README).
+#[test]
+#[ignore = "requires an isolated folo serve with world_rl"]
+fn real_server_rl_lab_round_trip() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use crate::api::http::HttpBackend;
+    use crate::app::Route;
+    use crate::app::test_helpers::AppHarness;
+    use crate::theme::Mode;
+
+    let url =
+        std::env::var("FOLO_RL_TEST_SERVER").expect("set FOLO_RL_TEST_SERVER to an isolated folo serve");
+    let api = Arc::new(HttpBackend::new(&url));
+    let mut h = AppHarness::open_api_keys(api.clone(), 1120., 800., Mode::Dark);
+    h.nav(Route::World);
+    h.drive_settle(|t, _, cx| t.world_set_tab(WorldTab::Rl, cx));
+    h.assert_mounted(&["rl-start"]);
+    assert!(h.read(|t| t.world.rl.example && t.rl_available()));
+    for stop in [true, false] {
+        h.mutate_settle(|t| {
+            t.world.rl.budget = if stop { 3 } else { 0 };
+            t.world.rl.environment = WorldRlEnvironment::Arena;
+        });
+        h.activate_settle("rl-start");
+        h.assert_mounted(&["rl-stop"]);
+        assert!(h.read(|t| t.world.rl.running() && !t.world.rl.example));
+        if stop {
+            h.activate_settle("rl-stop");
+        }
+        let deadline = Instant::now() + Duration::from_secs(180);
+        while h.read(|t| t.world.rl.running()) {
+            assert!(Instant::now() < deadline);
+            h.act_settle(|t, cx| t.rl_poll(cx));
+            h.read(|t| assert!(t.world.rl.error.is_none(), "{:?}", t.world.rl.error));
+        }
+        let result = h.read(|t| t.world.rl.current.clone().unwrap());
+        if stop {
+            assert_eq!(result.phase, WorldRlPhase::Cancelled);
+            assert!(result.report.is_none());
+            continue;
+        }
+        assert_eq!(result.phase, WorldRlPhase::Completed, "{:?}", result.error);
+        assert_eq!(result.curve.len(), 4);
+        let wire = api.world_rl(&result.id).unwrap().report.unwrap();
+        assert!(wire.world_steps > 0 && wire.actor_steps > 0 && wire.critic_steps > 0);
+        assert_eq!(h.read(|t| t.world.rl.frames.len()), wire.replay.len());
+        assert_eq!(result.report.as_ref().unwrap().trained_return, wire.trained_return);
+        h.activate_settle("rl-next");
+        assert_eq!(h.read(|t| t.world.rl.index), 1);
+        h.focus("rl-step");
+        h.press_settle("end");
+        assert_eq!(h.read(|t| t.world.rl.index + 1), wire.replay.len());
+        h.assert_mounted(&["rl-export", "rl-play"]);
+    }
+}

@@ -1,0 +1,280 @@
+//! Connection-scoped RL Lab controls. A late poll can never overwrite a cancellation or new result.
+
+use std::sync::Arc;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use folo_ui::{Context, Entity, RenderImage, Subscription, Window};
+
+use crate::api::*;
+use crate::app::{FoloApp, Route, text_input};
+use crate::input::{InputEvent, TextInput};
+use crate::store::world_frame_image;
+
+use super::WorldTab;
+
+pub(crate) const BUDGETS: [u32; 4] = [4, 8, 16, 32];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pending {
+    Start,
+    Poll,
+    Cancel,
+}
+
+pub(crate) struct Lab {
+    pub environment: WorldRlEnvironment,
+    pub seed: Option<Entity<TextInput>>,
+    seed_listener: Option<Subscription>,
+    pub budget: usize,
+    pub current: Option<Arc<WorldRlExperiment>>,
+    pub example: bool,
+    pub frames: Vec<Arc<RenderImage>>,
+    pub index: usize,
+    pub playing: bool,
+    pub metric: usize,
+    pub error: Option<String>,
+    sequence: u64,
+    pending: Option<Pending>,
+}
+
+impl Default for Lab {
+    fn default() -> Self {
+        Self {
+            environment: WorldRlEnvironment::Arena,
+            seed: None,
+            seed_listener: None,
+            budget: 1,
+            current: None,
+            example: true,
+            frames: Vec::new(),
+            index: 0,
+            playing: false,
+            metric: 0,
+            error: None,
+            sequence: 0,
+            pending: None,
+        }
+    }
+}
+
+impl Lab {
+    pub fn running(&self) -> bool {
+        self.current.as_ref().is_some_and(|r| !self.example && !r.phase.is_terminal())
+    }
+
+    pub fn busy(&self) -> bool {
+        self.pending == Some(Pending::Start) || self.running()
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.pending == Some(Pending::Cancel)
+            || self.current.as_ref().is_some_and(|r| r.phase == WorldRlPhase::Cancelling)
+    }
+
+    pub fn seed_value(&self, cx: &folo_ui::App) -> Option<u32> {
+        let raw = self.seed.as_ref()?.read(cx).text();
+        if raw.len() > 10 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        raw.parse().ok()
+    }
+
+    pub fn seek(&mut self, index: usize) {
+        self.playing = false;
+        self.index = index.min(self.frames.len().saturating_sub(1));
+    }
+
+    pub fn toggle_play(&mut self) {
+        if self.frames.len() < 2 {
+            return;
+        }
+        if self.index + 1 >= self.frames.len() {
+            self.index = 0;
+        }
+        self.playing = !self.playing;
+    }
+
+    fn install(&mut self, data: Snapshot, example: bool, cx: &mut Context<FoloApp>) {
+        for image in self.frames.drain(..) {
+            cx.drop_image(image, None);
+        }
+        self.frames = data.frames;
+        self.current = Some(Arc::new(data.run));
+        self.example = example;
+        self.seek(0);
+    }
+}
+
+struct Snapshot {
+    run: WorldRlExperiment,
+    frames: Vec<Arc<RenderImage>>,
+}
+
+fn invalid() -> ApiError {
+    ApiError::new("invalid_response", "The server returned an invalid RL Lab experiment.")
+}
+
+impl Snapshot {
+    // Decode once per completed experiment, off the render thread for server responses.
+    fn decode(run: WorldRlExperiment) -> ApiResult<Self> {
+        if run.phase == WorldRlPhase::Unknown
+            || run.id.is_empty()
+            || run.phase == WorldRlPhase::Completed && run.report.is_none()
+            || !(0.0..=1.0).contains(&run.progress)
+        {
+            return Err(invalid());
+        }
+        let mut frames = Vec::new();
+        if let Some(report) = &run.report {
+            if report.replay.len() > 64 {
+                return Err(invalid());
+            }
+            for frame in &report.replay {
+                if frame.png_base64.len() > 64 * 1024 {
+                    return Err(invalid());
+                }
+                let bytes = STANDARD.decode(&frame.png_base64).map_err(|_| invalid())?;
+                let (w, h) =
+                    image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png)
+                        .into_dimensions()
+                        .map_err(|_| invalid())?;
+                if w > 256 || h > 256 {
+                    return Err(invalid());
+                }
+                frames.push(world_frame_image(ImageData::Encoded(bytes)).ok_or_else(invalid)?);
+            }
+        }
+        Ok(Self { run, frames })
+    }
+}
+
+impl FoloApp {
+    pub(crate) fn open_rl_lab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.label_route_has_renderable_dirty_draft() {
+            self.label.editor.pending_switch = Some(crate::label::PendingImageSwitch::RlLab);
+            return cx.notify();
+        }
+        self.navigate(Route::World, w, cx);
+        self.world_set_tab(WorldTab::Rl, cx);
+    }
+
+    pub(crate) fn rl_available(&self) -> bool {
+        self.store.features.iter().any(|f| f == FEATURE_WORLD_RL)
+    }
+
+    pub(crate) fn ensure_rl(&mut self, cx: &mut Context<Self>) {
+        if self.world.rl.seed.is_none() {
+            let input = text_input("Seed", "42", cx);
+            self.world.rl.seed_listener =
+                Some(cx.subscribe(&input, |_, _, InputEvent::Changed(_), cx| cx.notify()));
+            self.world.rl.seed = Some(input);
+        }
+        if self.world.rl.current.is_none() && self.world.rl.pending.is_none() {
+            let sample = include_str!("../../../../design/rl-example.json");
+            if let Ok(snapshot) =
+                serde_json::from_str(sample).map_err(|_| invalid()).and_then(Snapshot::decode)
+            {
+                self.world.rl.install(snapshot, true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn rl_start(&mut self, cx: &mut Context<Self>) {
+        if !self.rl_available() || self.hold_loading || self.world.rl.busy() {
+            return;
+        }
+        let lab = &self.world.rl;
+        let Some(seed) = lab.seed_value(cx) else { return };
+        let config = WorldRlConfig { environment: lab.environment, iterations: BUDGETS[lab.budget], seed };
+        self.rl_request(Pending::Start, move |api| api.start_world_rl(config), cx);
+    }
+
+    pub(crate) fn rl_cancel(&mut self, cx: &mut Context<Self>) {
+        if !self.rl_available() || self.hold_loading || !self.world.rl.running() || self.world.rl.stopping() {
+            return;
+        }
+        let Some(id) = self.world.rl.current.as_ref().map(|r| r.id.clone()) else { return };
+        self.rl_request(Pending::Cancel, move |api| api.cancel_world_rl(&id), cx);
+    }
+
+    pub(crate) fn rl_poll(&mut self, cx: &mut Context<Self>) {
+        if !self.rl_available()
+            || self.hold_loading
+            || !self.world.rl.running()
+            || self.world.rl.pending.is_some()
+        {
+            return;
+        }
+        let Some(id) = self.world.rl.current.as_ref().map(|r| r.id.clone()) else { return };
+        self.rl_request(Pending::Poll, move |api| api.world_rl(&id), cx);
+    }
+
+    fn rl_request(
+        &mut self,
+        kind: Pending,
+        request: impl FnOnce(&dyn Backend) -> ApiResult<WorldRlExperiment> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let epoch = self.world.epoch;
+        let lab = &mut self.world.rl;
+        lab.sequence += 1;
+        let sequence = lab.sequence;
+        let expected = if kind == Pending::Start { None } else { lab.current.as_ref().map(|r| r.id.clone()) };
+        lab.pending = Some(kind);
+        lab.error = None;
+        self.fetch(
+            cx,
+            move |api| {
+                let run = request(api)?;
+                if expected.is_some_and(|id| id != run.id) {
+                    return Err(invalid());
+                }
+                Snapshot::decode(run)
+            },
+            move |this, response, cx| {
+                if this.world.epoch != epoch || this.world.rl.sequence != sequence {
+                    return;
+                }
+                let lab = &mut this.world.rl;
+                lab.pending = None;
+                match response {
+                    Ok(data) => lab.install(data, false, cx),
+                    Err(e) => {
+                        if e.status == Some(404) && kind != Pending::Start {
+                            lab.current = None;
+                        }
+                        lab.error = Some(e.message);
+                    }
+                }
+            },
+        );
+        if kind != Pending::Poll {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn rl_tick(&mut self, tick: u64, cx: &mut Context<Self>) -> bool {
+        if self.route != Route::World || self.world.tab != WorldTab::Rl {
+            self.world.rl.playing = false;
+            return false;
+        }
+        if tick.is_multiple_of(5) && self.world.rl.error.is_none() {
+            self.rl_poll(cx);
+        }
+        let lab = &mut self.world.rl;
+        if lab.playing && tick.is_multiple_of(2) {
+            lab.index = (lab.index + 1).min(lab.frames.len().saturating_sub(1));
+            lab.playing = lab.index + 1 < lab.frames.len();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn rl_export(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = self.world.rl.current.as_ref().filter(|r| r.report.is_some()) else { return };
+        let filename = format!("folo-rl-{}-{}.json", run.config.environment.as_str(), run.config.seed);
+        let built =
+            serde_json::to_string_pretty(run.as_ref()).map(|text| (text, filename, "RL experiment".into()));
+        self.save_text_export(built.map_err(Into::into), "Exported RL experiment", "Export failed", cx);
+    }
+}

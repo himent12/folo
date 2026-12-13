@@ -13,6 +13,15 @@ Both apps bundle the same first-run example. `fasteners.webp` is a generated ima
 `fasteners.json` holds the source dimensions, class names and hand-marked boxes in image pixels. Keep the pair
 together when updating the example. Showing or hiding the boxes is local and creates no training data.
 
+### RL Lab recording
+
+Both apps load `rl-example.json` locally when you open RL Lab. It contains a real, completed
+`world_rl` experiment with its server-specific ID replaced by `example`. To refresh it, start a
+CPU server, send `{"environment":"arena","seed":42,"iterations":8}` to
+`POST /api/world/rl/experiments`, then poll `GET /api/world/rl/experiments/{id}` until it completes.
+Keep the full report, training curve, losses and 32 × 32 replay frames. Use the same seed even
+when a different trial scores higher. The apps label this run as a recorded example.
+
 ## How the tokens reach each consumer
 
 - Web: `cd web && npm run tokens` (`web/scripts/tokens.mjs`) writes `web/src/lib/design/tokens.css` (CSS custom

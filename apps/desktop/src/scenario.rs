@@ -37,7 +37,7 @@ pub const ALL: &[&str] = &[
     "bench-new", "bench", "bench+light", "bench+score-key", "bench-plan", "bench-design", "bench-design+proposal",
     "bench-loops", "bench-loop-new", "bench-entry", "bench-entry+light", "bench-entry+bottom",
     "bench-compare", "bench-compare+light", "bench-external", "labeling", "labeling+light", "label-job",
-    "label-job+light", "label-job+edit", "label-job+review", "label-job+image-error", "world", "world+light", "world+empty", "world+episodes", "world+episodes+frame-error", "world+frame-error", "rl", "rl+light", "rl+empty", "overview+cloud", "runs+cloud", "settings+cloud", "settings+cloud+light",
+    "label-job+light", "label-job+edit", "label-job+review", "label-job+image-error", "world", "world+light", "world+empty", "world+episodes", "world+episodes+frame-error", "world+frame-error", "world+rl", "world+rl+light", "rl", "rl+light", "rl+empty", "overview+cloud", "runs+cloud", "settings+cloud", "settings+cloud+light",
     "settings+cloud+empty", "settings+cloud+trouble", "settings+cloud+trouble+light", "cloud-connect",
     "cloud-connect+light", "cloud-connect+rejected", "cloud-connect+remote", "cloud-connect+remote+light",
     "cloud-connect+colab", "cloud-connect+colab+light",
@@ -67,7 +67,7 @@ const SCREEN_MODIFIERS: &[(&str, &[&str])] = &[
     ("bench-compare", &["bottom", "partial"]),
     ("bench", &["score-key"]),
     ("label-job", &["review", "image-error", "edit"]),
-    ("world", &["frame-error", "episodes"]),
+    ("world", &["frame-error", "episodes", "rl"]),
     ("cloud-connect", &["remote", "colab", "rejected"]),
     ("run-cloud", &["syncing", "training", "released", "no-history"]),
 ];
@@ -331,6 +331,8 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
                 if !s.empty {
                     episodes::preload(app, s.has("frame-error"));
                 }
+            } else if s.has("rl") {
+                app.world.tab = crate::world::WorldTab::Rl;
             }
         } else if screen == "rl" {
             preload_system(app);
