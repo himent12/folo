@@ -29,12 +29,12 @@ fn tiny_box_prior_matches_letterboxed_targets_in_all_box_heads_and_ema() {
     use folo_data::{BBox, Image, InMemoryDataset, Sample, Split};
     use std::sync::Arc;
 
-    // At 64 px the non-square source becomes 64 x 32. An 8 x 2 label
-    // has equivalent side 4 px. Adding a 12 x 12 box brings the mean
-    // area above a cell even though the geometric mean stays below it.
+    // Letterboxing rounds 64 x 32.5 to 64 x 33. The small label covers 16.5 px².
+    // With both labels the mean is 64.68 px², over one cell. Using the
+    // unrounded height would give 63.70 px² and incorrectly apply the prior.
     let split = |split, boxes| {
         Arc::new(InMemoryDataset {
-            samples: vec![Sample { image: Image::new(128, 64, [0; 3]), boxes }],
+            samples: vec![Sample { image: Image::new(128, 65, [0; 3]), boxes }],
             classes: vec!["target".into()],
             split,
         })
@@ -42,7 +42,7 @@ fn tiny_box_prior_matches_letterboxed_targets_in_all_box_heads_and_ema() {
     for (arch, tiny) in [("folo-n", true), ("folo2-n", true), ("folo-n", false)] {
         let mut boxes = vec![BBox::new(0, 0.25, 0.5, 0.125, 0.0625)];
         if !tiny {
-            boxes.push(BBox::new(0, 0.75, 0.5, 0.1875, 0.375));
+            boxes.push(BBox::new(0, 0.75, 0.5, 0.1875, 0.285));
         }
         let data = TrainData {
             train: split(Split::Train, boxes),
@@ -56,7 +56,7 @@ fn tiny_box_prior_matches_letterboxed_targets_in_all_box_heads_and_ema() {
             ..small_cfg(OptimizerChoice::Sgd)
         };
         let trainer = Trainer::new(cfg, data, TrainOptions::default()).unwrap();
-        let target = if tiny { (0.25_f32 / 4.0 + 1.0 / 12.0).sqrt() } else { 7.5 };
+        let target = if tiny { (16.5_f32 / 64.0 / 4.0 + 1.0 / 12.0).sqrt() } else { 7.5 };
         for det in [trainer.detector(), trainer.ema_detector().unwrap()] {
             let mut checked = 0;
             for (name, tensor) in det.named_parameters() {

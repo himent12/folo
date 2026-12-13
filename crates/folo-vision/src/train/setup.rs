@@ -6,7 +6,7 @@ use std::path::Path;
 use folo_api::LogLevel;
 use folo_core::Device;
 use folo_core::rng::Rng;
-use folo_data::{DataLoader, LoaderConfig};
+use folo_data::{DataLoader, Letterbox, LetterboxOptions, LoaderConfig};
 use folo_nn::io::{BestState, ModelConfig, ModelFile, Source};
 use folo_nn::optim::{AdamW, GradAccumulator, MuSgd, OptimKind, Optimizer, ParamGroup, Sgd, StandardGroups};
 use folo_nn::{
@@ -80,13 +80,15 @@ fn validate_setup(cfg: &TrainConfig, data: &TrainData, opts: &TrainOptions) -> R
 // Normalize the mean box area by the finest grid cell. Only use
 // training annotations, without decoding images or changing the sampler.
 fn tiny_box_area(train: &dyn folo_data::Dataset, imgsz: u32, stride: u32) -> Option<f64> {
-    let cells = f64::from(imgsz) / f64::from(stride);
+    let opts = LetterboxOptions::default();
     let (mut sum, mut count) = (0.0, 0usize);
     for i in 0..train.len() {
         // Datasets without image headers use square normalized coordinates.
-        let (w, h) = train.image_size(i).unwrap_or((1, 1));
-        let scale = cells / f64::from(w.max(h));
-        let (width, height) = (f64::from(w) * scale, f64::from(h) * scale);
+        let resized = match train.image_size(i) {
+            Some((w, h)) if w > 0 && h > 0 => Letterbox::compute(w, h, imgsz, imgsz, &opts).resized,
+            _ => [imgsz; 2],
+        };
+        let [width, height] = resized.map(|v| f64::from(v) / f64::from(stride));
         for b in train.boxes(i) {
             let area = (f64::from(b.w) * width) * (f64::from(b.h) * height);
             if area.is_finite() && area > 0.0 {
