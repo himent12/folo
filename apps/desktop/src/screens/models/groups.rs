@@ -37,7 +37,7 @@ pub fn eval_set(store: &Store, m: &Model) -> EvalSet {
     if m.source == Some(ModelSource::Published) {
         return unranked_set("~published", "Published weights · split unknown", 1, String::new());
     }
-    let Some(run_id) = &m.run_id else {
+    let Some(run_id) = m.run_id.as_ref().filter(|_| m.source != Some(ModelSource::File)) else {
         return unranked_set("~imported", "Imported · split unknown", 2, String::new());
     };
     let run = store.run(run_id);
@@ -73,7 +73,7 @@ pub fn eval_set_with_report(store: &Store, m: &Model, eval: Option<&ModelEval>) 
     let (Some(ev), Some(run_id)) = (eval, m.run_id.as_deref()) else {
         return eval_set(store, m);
     };
-    if m.source == Some(ModelSource::Published) {
+    if matches!(m.source, Some(ModelSource::Published | ModelSource::File)) {
         return eval_set(store, m);
     }
     let Some(split) = ev.split else { return eval_set(store, m) };

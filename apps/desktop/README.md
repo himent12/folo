@@ -398,6 +398,9 @@ Everything comes through `api::Backend`, typed with the shared `crates/folo-api`
   Images are shown upright by their EXIF orientation, as the engine reads them (`folo_data::decode`), so the boxes
   land on what is shown.
   `FOLO_SERVER=… cargo test real_server -- --ignored` checks local results against the server's.
+  To check comparison with a real server, set `FOLO_COMPARE_TEST_SERVER` to its URL and run
+  `cargo test live_comparison_snapshot -- --ignored`. Supply two checkpoints on one dataset
+  and one on a different dataset. Set `FOLO_DESKTOP_QA_DIR` to an existing directory for screenshots.
 - **`MockBackend`** is built-in demo data (procedural shapes datasets, models and runs with a live simulator) used
   for screenshots and tests, and when picked (`--mock`, `--scenario`, Settings › Connection); an unreachable server
   shows as unreachable, never as demo data. It also has cloud compute (docs/CLOUD.md), as

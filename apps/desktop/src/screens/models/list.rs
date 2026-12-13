@@ -18,7 +18,7 @@ use super::{
 use crate::api::{Arch, Model, time};
 use crate::app::{FoloApp, Route, act};
 use crate::arch::ArchFamily;
-use crate::controls::{focus_tip, tip};
+use crate::controls::{Btn, focus_tip, tip};
 use crate::screens::{FirstStep, loading_rows, page_header, th};
 use crate::theme::{Theme, theme, ty};
 use crate::ui::*;
@@ -83,16 +83,44 @@ impl FoloApp {
             (None, _, Some(_)) => "The model list didn't load".into(),
             _ => "Loading…".into(),
         };
+        let query = self.model_search.read(cx).text().to_string();
+        let is_filtered = self.models_family_filter.is_some()
+            || self.models_arch_filter.is_some()
+            || !query.trim().is_empty();
+        let filtered: Vec<_> = filter_models_with_family(
+            &self.store,
+            models.as_deref().unwrap_or_default(),
+            self.models_family_filter,
+            self.models_arch_filter,
+            &query,
+        )
+        .into_iter()
+        .cloned()
+        .collect();
+        let selection = is_filtered.then(|| {
+            super::compare::data::default_compare_models(
+                &self.store,
+                &filtered,
+                filtered.first().filter(|_| filtered.len() == 1).map(|m| m.id.as_str()),
+            )
+        });
         let mut header_actions = Vec::new();
         {
             let mut u = self.mctx(window, cx);
             if models.as_ref().is_some_and(|m| m.len() >= 2) {
                 header_actions.push(
-                    u.sec(
+                    u.opt(
                         "models-compare",
                         "Compare models",
+                        Btn::Secondary,
                         Some("icons/git-compare-arrows.svg"),
-                        |t, w, cx| t.open_model_compare(None, w, cx),
+                        filtered.is_empty().then_some("Clear filters to compare models"),
+                        move |t, w, cx| {
+                            if let Some(ids) = &selection {
+                                t.model_compare.ids.clone_from(ids);
+                            }
+                            t.open_model_compare(None, w, cx);
+                        },
                     )
                     .into_any_element(),
                 );
@@ -200,20 +228,6 @@ impl FoloApp {
                         ),
                     )
                 };
-                let query = self.model_search.read(cx).text().to_string();
-                let filtered: Vec<Model> = filter_models_with_family(
-                    &self.store,
-                    &l,
-                    self.models_family_filter,
-                    self.models_arch_filter,
-                    &query,
-                )
-                .into_iter()
-                .cloned()
-                .collect();
-                let is_filtered = self.models_family_filter.is_some()
-                    || self.models_arch_filter.is_some()
-                    || !query.trim().is_empty();
                 let search = self.search_field("models-search", self.model_search.clone(), 240., window, cx);
                 let toolbar = wrap_row(12.)
                     .child(fam_seg)

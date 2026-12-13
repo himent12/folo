@@ -464,6 +464,16 @@ impl FoloApp {
         {
             return;
         }
+        if self.route == Route::ModelCompare && plain && key == "b" && self.model_compare.ids.len() >= 2 {
+            if !ev.is_held {
+                self.model_compare.ids.rotate_left(1);
+                let first = &self.model_compare.ids[0];
+                window.focus(&self.fh(format!("model-cmp-open-{first}"), cx));
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.route == Route::Playground
             && (self.play_image.is_some() || self.play_batch.is_active())
             && !(m.control || m.alt || m.platform)

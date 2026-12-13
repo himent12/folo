@@ -142,7 +142,7 @@ impl FoloApp {
         self.ds_img_sort = crate::screens::datasets::ImageSort::Default;
         self.reset_run_filters(super::RunFilter::All, cx);
         (self.models_family_filter, self.models_arch_filter, self.class_table_sort) = (None, None, None);
-        self.model_compare.ids.clear();
+        self.model_compare = Default::default();
         self.model_classes_expanded.clear();
         self.exporting.clear();
         self.forward_history.clear();
@@ -248,6 +248,7 @@ impl FoloApp {
         forget_unreachable(&mut s.previews);
         forget_unreachable(&mut s.issues);
         forget_unreachable(&mut s.evals);
+        self.model_compare.forget_unreachable();
         forget_unreachable(&mut s.calibrations);
         forget_unreachable(&mut s.run_data);
         forget_unreachable(&mut s.samples);

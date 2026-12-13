@@ -36,6 +36,11 @@ pub(super) fn dropdown(
         "nr-run-on" => "Training location",
         "nr-gpu" => "Cloud GPU",
         "play-model" => "Model",
+        "model-cmp-add" => "Add model",
+        "model-cmp-slot-0" => "Baseline model",
+        "model-cmp-slot-1" => "Model 2",
+        "model-cmp-slot-2" => "Model 3",
+        "model-cmp-slot-3" => "Model 4",
         "play-model-b" => "Model B",
         "samples-epoch" => "Sample epoch",
         "label-class-picker" => "Annotation class",
@@ -79,6 +84,7 @@ pub(super) fn choice(
         "nr-opt" => "Optimizer",
         "nr-device" => "Device",
         "play-mode" => "Playground mode",
+        "model-cmp-ap" => "Average precision",
         "play-target" => "Inference location",
         "reg-format" => "Dataset format",
         "run-loss-smooth" => "Loss smoothing",
@@ -122,6 +128,11 @@ impl FoloApp {
                 format!("Episode {}, {}, {} frames", state.offset + i as u64 + 1, ep.split.label(), ep.frames)
             }
             "play-model" | "play-model-b" => describe_model(self, self.store.models.ready()?.get(i)?),
+            "model-cmp-add" => describe_model(self, self.comparison_options(None).get(i)?),
+            _ if key.starts_with("model-cmp-slot-") => {
+                let slot = key.strip_prefix("model-cmp-slot-")?.parse::<usize>().ok()?;
+                describe_model(self, self.comparison_options(Some(slot)).get(i)?)
+            }
             "nr-weights" if i == 0 => "From scratch".into(),
             "nr-weights" => {
                 let choices = self.nr_start_choices();
