@@ -141,7 +141,7 @@ export default function Overview() {
                   e.currentTarget.value = '';
                   if (file && pickerEpoch === hub.epoch) openPlaygroundImage(file);
                 }} />
-              <Button icon={ImagePlus} onclick={browse} title="Run a model in Playground using your current inference settings">Open image</Button>
+              <Button icon={ImagePlus} onclick={browse} title="Open in Playground. Server inference sends this image to the connected server.">Open image</Button>
             </>
           ) : null}
           <FirstStepAction noDatasets={noDatasets.get()} primary />

@@ -23,7 +23,7 @@ export const PROGRESS_HOW = 'Each run is drawn over its own planned epochs, so a
 /** Line dash pattern assigned per comparison slot. */
 export const SLOT_PATTERN = [undefined, undefined, 'dash', 'dot'] as const;
 /** Caveat banner text when compared runs trained on different datasets. */
-export const DATA_CAVEAT = 'Different datasets: compare the shape of the curves, not their values.';
+export const DATA_CAVEAT = 'Compare mAP and loss values only within the same dataset.';
 
 /** Horizontal alignment mode for Compare runs curves. */
 export type Axis = 'epoch' | 'progress';

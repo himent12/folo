@@ -48,7 +48,9 @@ describe('Compare runs: phone pagination, desktop diffs, shortcuts, and deep lin
     click(q<HTMLButtonElement>('button[aria-label="Next run"]', target)!); check(names[0]!, names[2]!);
     const chipD = chipButtons(target).find((b) => b.textContent === names[3])!;
     click(chipD); expect(chipD.getAttribute('aria-pressed')).toBe('true'); check(names[0]!, names[2]!);
-    click(q<HTMLButtonElement>(`#cmp-table button[aria-label="Swap baseline to ${names[2]}"]`, target)!); check(names[2]!, names[0]!);
+    const swap = q<HTMLButtonElement>(`#cmp-table button[aria-label="Swap baseline to ${names[2]}"]`, target)!;
+    swap.focus(); click(swap); check(names[2]!, names[0]!);
+    await until(() => document.activeElement === q('thead .base-tag', table)?.closest('th'), 'baseline column focus');
     click(chipButtons(target).find((b) => b.textContent === names[1])!); check(names[2]!, names[0]!);
     click(q<HTMLButtonElement>('button[aria-label="Next run"]', target)!);
     const secondHead = qa('#cmp-table thead th .th-name', target)[1]?.textContent ?? '';
@@ -84,7 +86,7 @@ describe('Compare runs: phone pagination, desktop diffs, shortcuts, and deep lin
     expect(q('td.cfg.same', table)).toBeTruthy();
 
     const a = (await api.runs()).find((r) => r.status === 'completed' && !r.cloud)!;
-    const twin = { ...a, id: 'run_twin', name: 'twin', config: { ...a.config, imgsz: a.config.imgsz + 32 } };
+    const twin = { ...a, id: 'run_twin', name: 'twin', epoch: a.epoch + 1, epochs: a.epochs + 1, config: { ...a.config, imgsz: a.config.imgsz + 32 } };
     const [realRuns, realMetrics] = [api.runs.bind(api), api.runMetrics.bind(api)];
     vi.spyOn(api, 'runs').mockImplementation(async (...rest) => [...(await realRuns(...rest)), twin]);
     vi.spyOn(api, 'runMetrics').mockImplementation((id, ...rest) => realMetrics(id === twin.id ? a.id : id, ...rest));
@@ -99,6 +101,7 @@ describe('Compare runs: phone pagination, desktop diffs, shortcuts, and deep lin
     const tbl = await until(() => q('#cmp-table table', tKey), 'key table');
     expect(tableBaseline(tbl)).toBe(r3[0]!.name);
     pressKey(window, 'b'); expect(tableBaseline(tbl)).toBe(r3[1]!.name);
+    expect(q('thead th:nth-child(2) .th-name', tbl)?.textContent).toBe(r3[1]!.name);
     pressKey(window, 'b'); pressKey(window, 'b'); expect(tableBaseline(tbl)).toBe(r3[0]!.name);
 
     pressKey(window, '2');

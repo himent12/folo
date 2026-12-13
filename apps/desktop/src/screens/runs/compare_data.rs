@@ -234,6 +234,35 @@ pub fn hyperparam_rows_with_arch(
         }),
         make("Image size", &|r| (r.config.imgsz.to_string(), format!("{} px", r.config.imgsz))),
         make("Batch", &|r| (r.config.batch.to_string(), r.config.batch.to_string())),
+        make("Effective batch", &|r| {
+            let Some(s) = &r.resolved else { return (String::new(), "—".into()) };
+            let batch = u64::from(s.batch) * u64::from(s.accumulate);
+            let text = if s.accumulate > 1 {
+                format!("{batch} ({} × {})", s.accumulate, s.batch)
+            } else {
+                batch.to_string()
+            };
+            (text.clone(), text)
+        }),
+        make("Warmup", &|r| {
+            let Some(s) = &r.resolved else { return (String::new(), "—".into()) };
+            let steps = s.warmup_iters;
+            let text = if steps == 0 {
+                "None".into()
+            } else {
+                let epochs = steps as f64 / s.optimizer_steps_per_epoch.max(1) as f64;
+                let rounded = if epochs < 10. { (epochs * 10.).round() / 10. } else { epochs.round() };
+                let step = if steps == 1 { "step" } else { "steps" };
+                let epoch = if rounded == 1. { "epoch" } else { "epochs" };
+                format!("{steps} optimizer {step} ({rounded} {epoch})")
+            };
+            (text.clone(), text)
+        }),
+        make("EMA", &|r| {
+            let text = crate::ui::fmt_ema_window(r.resolved.as_ref().and_then(|s| s.ema_decay))
+                .unwrap_or_else(|| "—".into());
+            (text.clone(), text)
+        }),
         make("Learning rate", &|r| {
             let lr0 = r.resolved.as_ref().map_or(r.config.lr0 as f64, |s| s.lr0);
             (format!("{lr0:.6e}"), crate::ui::fmt_lr(lr0))
@@ -263,6 +292,23 @@ pub fn hyperparam_rows_with_arch(
                 format!("{}:{}", a.mosaic.to_bits(), a.mixup.to_bits()),
                 format!("{} / {}", mosaic_label(a.mosaic), crate::ui::fmt_aug(a.mixup)),
             )
+        }),
+        make("Close mosaic", &|r| {
+            let requested = r.config.augment.close_mosaic;
+            let actual = r
+                .resolved
+                .as_ref()
+                .and_then(|s| s.close_mosaic)
+                .unwrap_or_else(|| crate::api::capped_close_mosaic(requested, r.config.epochs));
+            let mut text = match actual {
+                0 => "never".to_string(),
+                1 => "last 1 epoch".to_string(),
+                n => format!("last {n} epochs"),
+            };
+            if actual != requested {
+                text.push_str(&format!(" (requested {requested})"));
+            }
+            (text.clone(), text)
         }),
         make("Seed", &|r| (r.config.seed.to_string(), r.config.seed.to_string())),
         make("Device", &|r| {
@@ -319,6 +365,32 @@ mod tests {
                 && best_map_winners(&[r_s.clone(), r_other]) == [false, false]
                 && best_map_winners(&pair).iter().any(|&w| w)
         );
+
+        let mut unresolved = r_s.clone();
+        unresolved.resolved = None;
+        let mut resolved = r_s.clone();
+        let s = resolved.resolved.as_mut().expect("mock training settings");
+        s.batch = 8;
+        s.accumulate = 4;
+        s.warmup_iters = 3;
+        s.optimizer_steps_per_epoch = 2;
+        s.ema_decay = Some(0.9999);
+        s.close_mosaic = Some(1);
+        resolved.config.augment.close_mosaic = 10;
+        let settings =
+            hyperparam_rows(&[unresolved, resolved], |r| r.config.dataset_id.clone(), str::to_string);
+        for (label, expected) in [
+            ("Effective batch", "32 (4 × 8)"),
+            ("Warmup", "3 optimizer steps (1.5 epochs)"),
+            ("EMA", "window 10000 steps"),
+            ("Close mosaic", "last 1 epoch (requested 10)"),
+        ] {
+            let values = &settings.iter().find(|row| row.label == label).unwrap().values;
+            assert_eq!(values[1], expected);
+            if label != "Close mosaic" {
+                assert_eq!(values[0], "—");
+            }
+        }
 
         let data = RunData::new(api.metrics(&r_s.id).unwrap(), r_s.steps_per_epoch);
         let (ep, pct) = (

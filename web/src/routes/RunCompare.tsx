@@ -3,6 +3,7 @@ import ChevronRight from '$icons/chevron-right';
 import Copy from '$icons/copy';
 import Download from '$icons/download';
 import GitCompare from '$icons/git-compare-arrows';
+import TriangleAlert from '$icons/triangle-alert';
 import { computed, css, fade, For, Key, onDocument } from 'fw';
 import ChartSkeleton from '$lib/charts/ChartSkeleton';
 import { fitFloor } from '$lib/charts/domain';
@@ -29,6 +30,7 @@ import CompareTable, { copyRunCompareMarkdown, exportRunCompareCsv } from './com
 import RunChips, { AddRun, ManageSheet } from './compare/RunChips';
 import { compareState, DATA_CAVEAT, METRIC_OPTIONS, PROGRESS_HOW, X_OPTIONS, X_PHONE, Y_OPTIONS } from './compare/state';
 import { isEscapeBlocked, useAnnounce, useTimedFlag } from './routeUi';
+import Callout from './run/Callout';
 
 export { COMPARE_POLL_MS, startFrom } from './compare/state';
 
@@ -37,6 +39,8 @@ export default function RunCompare() {
 
   const s = compareState();
   const axisInfo = provideInfoSlot('cmp-axis-info');
+  const datasetNotice = () => !s.sameData.get() && s.chosen.get().length > 1
+    ? <Callout icon={TriangleAlert} tone="warning" runIn title="Different datasets" label="Run comparison">{DATA_CAVEAT}</Callout> : null;
 
   const { flag: copiedMd, trigger: markCopiedMd } = useTimedFlag();
   const { liveNote, announce, isAlive } = useAnnounce();
@@ -205,7 +209,7 @@ export default function RunCompare() {
                 </header>
                 <InfoRegion slot={axisInfo} />
                 {chips()}
-                {!s.sameData.get() && s.chosen.get().length > 1 ? <p class="caveat">{DATA_CAVEAT}</p> : null}
+                {datasetNotice()}
                 {plot()}
                 <details class="about">
                   <summary><ChevronRight size={14} aria-hidden="true" />{' '}<span>How to read this</span></summary>
@@ -225,7 +229,7 @@ export default function RunCompare() {
             ) : (
               <>
                 {chips()}
-                {!s.sameData.get() && s.chosen.get().length > 1 ? <p class="caveat">{DATA_CAVEAT}</p> : null}
+                {datasetNotice()}
                 <header class="c-head">
                   <span class="c-what">
                     <Segmented label="Metric" bind:value={s.metricId} options={METRIC_OPTIONS} />

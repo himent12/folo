@@ -380,6 +380,9 @@ describe('runExport, CheckpointCli & Compare export', () => {
     expect(csvText).toContain("'=run|alpha (bbbb) (baseline)");
     expect(csvText).toContain('result,Best mAP50-95,');
     expect(csvText).toContain('setting,Model,');
+    expect(csvText).toContain('setting,Seed,');
+    expect(csvText).toContain('result,Epochs,');
+    expect(csvText).toContain('result,Duration,');
 
     const md = buildRunCompareMarkdown(input);
     expect(md).toContain('# Run comparison');

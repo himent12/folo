@@ -5,7 +5,7 @@ import ChevronLeft from '$icons/chevron-left';
 import ChevronRight from '$icons/chevron-right';
 import Copy from '$icons/copy';
 import Download from '$icons/download';
-import { bindable, computed, css, effect, For, MediaQuery, signal } from 'fw';
+import { bindable, computed, css, effect, For, MediaQuery, signal, tick } from 'fw';
 import { trainingSeconds } from '$lib/api/progress';
 import type { Resource } from '$lib/api/resource';
 import type { Dataset, Run, RunMetrics } from '$lib/api/types';
@@ -40,13 +40,18 @@ const boldMd = (s: string) => (s.trim() ? `**${escMd(s.trim())}**` : escMd(s));
 const dsNameOf = (id: string, datasets: readonly Dataset[] | undefined, runs: readonly Run[]) =>
   datasets?.find((d) => d.id === id)?.name ?? runs.find((r) => r.config.dataset_id === id)?.dataset?.name ?? id;
 
+// Progress and elapsed time are outcomes. They don't make otherwise identical settings differ.
+const progressRows: [string, (run: Run) => string][] = [
+  ['Epochs', (r) => `${r.epoch} / ${r.epochs}`],
+  ['Duration', (r) => r.started ? duration(trainingSeconds(r)) : '—'],
+];
+
 function buildCompareSettingRows(datasets: readonly Dataset[] | undefined, startOf: (r: Run) => string | null): CompareSettingRow[] {
   const plain = (value: string): Setting => ({ value }), ident = (value: string): Setting => ({ value, ident: true });
   return [
     ['Dataset', (r) => plain(dsNameOf(r.config.dataset_id, datasets, [r]))],
     ['Model', (r) => ident(r.config.arch)],
     ['Start from', (r) => (startOf(r) ? ident(startOf(r)!) : plain(FROM_SCRATCH))],
-    ['Epochs', (r) => plain(`${r.epoch}/${r.epochs}`)],
     ['Batch', (r) => batchSetting(r.config, r.resolved)],
     ['Effective batch', (r) => (r.resolved ? effectiveBatchSetting(r.resolved) : plain('—'))],
     ['Image size', (r) => plain(`${r.config.imgsz} px`)],
@@ -58,8 +63,8 @@ function buildCompareSettingRows(datasets: readonly Dataset[] | undefined, start
     ['Close mosaic', (r) => closeMosaicSetting(r)],
     ['Precision', (r) => precisionSetting(r.config)],
     ['Head', (r) => headSetting(r.config)],
+    ['Seed', (r) => plain(Number.isSafeInteger(r.config.seed) ? String(r.config.seed) : '—')],
     ['Device', (r) => plain(deviceName(r.device))],
-    ['Duration', (r) => plain(r.started ? duration(trainingSeconds(r)) : '—')],
   ];
 }
 
@@ -106,6 +111,7 @@ export function buildRunCompareCsv(input: RunCompareExportInput): { filenameBase
   push('result', 'Precision (best-F1)', ordered.map((r) => finite(bestEpochVal(r, input.metrics)?.precision)));
   push('result', 'Recall (best-F1)', ordered.map((r) => finite(bestEpochVal(r, input.metrics)?.recall)));
   push('result', 'Best-F1 conf', ordered.map((r) => { const v = bestEpochVal(r, input.metrics); return !v || (v.precision === 0 && v.recall === 0) ? null : finite(v.best_f1_conf); }));
+  for (const [label, fn] of progressRows) push('result', label, ordered.map(fn));
   for (const [label, fn] of buildCompareSettingRows(input.datasets, input.startOf)) push('setting', label, ordered.map((r) => settingText(fn(r))));
   return { filenameBase: `runs-compare-${ordered[0]?.name ?? 'runs'}-${ordered.length}`, headers, rows };
 }
@@ -118,13 +124,14 @@ export function buildRunCompareMarkdown(input: RunCompareExportInput): string {
   const cols = labels.map((name, i) => (i === 0 ? `${escMd(name)} (baseline)` : escMd(name)));
   const head = (lead: string) => [`| ${[lead, ...cols].join(' | ')} |`, `| ${['---', ...labels.map(() => '---')].join(' | ')} |`];
   const lines = ['# Run comparison', '', `${ordered.length} ${ordered.length === 1 ? 'run' : 'runs'} · baseline: ${boldMd(labels[0]!)}`];
-  if (!input.sameData && ordered.length > 1) lines.push('', `> ${escMd(DATA_CAVEAT)}`);
+  if (!input.sameData && ordered.length > 1) lines.push('', `> These runs use different datasets. ${escMd(DATA_CAVEAT)}`);
   lines.push(
     '', '## Results', '', ...head('Measure'),
     `| Status | ${ordered.map((r) => escMd(r.status)).join(' | ')} |`,
     `| Best mAP50-95 | ${ordered.map((r) => { const m = marks.get(r.id), val = r.best && m ? r.best.map50_95.toFixed(m.decimals) : metric(r.best?.map50_95); return m?.word ? `**${escMd(val)}** (${escMd(m.word)})` : escMd(val); }).join(' | ')} |`,
     `| Best epoch | ${ordered.map((r) => (r.best ? String(r.best.epoch) : '—')).join(' | ')} |`,
     `| Precision · recall | ${ordered.map((r) => escMd(formatPrSummary(r, input.metrics))).join(' | ')} |`,
+    ...progressRows.map(([label, fn]) => `| ${label} | ${ordered.map((r) => escMd(fn(r))).join(' | ')} |`),
   );
   const evalRows = buildCompareSettingRows(input.datasets, input.startOf).map(([label, fn]) => {
     const values = ordered.map((r) => settingText(fn(r)));
@@ -206,7 +213,16 @@ export default function CompareTable(props: {
   const shared = computed(() => !pairMode.get() && laptopUp.current && props.chosen.length <= 3);
   const base = computed(() => props.chosen.find((r) => r.id === baselineId.get()) ?? props.chosen[0]);
   const others = computed(() => props.chosen.filter((r) => r !== base.get()));
-  const setBaseline = (r: Run) => { const prev = base.peek(); baselineId.set(r.id); otherAt.set(Math.max(0, props.chosen.filter((x) => x !== r).indexOf(prev!))); };
+  const setBaseline = (r: Run) => {
+    const prev = base.peek();
+    const inHeader = tableEl.peek()?.querySelector('thead')?.contains(document.activeElement);
+    baselineId.set(r.id);
+    otherAt.set(Math.max(0, props.chosen.filter((x) => x !== r).indexOf(prev!)));
+    // The selected Swap button is replaced by a label as its column moves to the front.
+    if (inHeader) void tick().then(() => {
+      tableEl.peek()?.querySelector<HTMLElement>('thead th[tabindex]')?.focus();
+    });
+  };
   const other = computed(() => others.get()[Math.min(otherAt.get(), others.get().length - 1)]);
   pageKeys((k) => {
     if (document.querySelector('[aria-expanded="true"][aria-haspopup], [role="menu"]')) return false;
@@ -216,7 +232,7 @@ export default function CompareTable(props: {
     return true;
   });
 
-  const shown = computed(() => (pairMode.get() && base.get() && other.get() ? [base.get()!, other.get()!] : props.chosen)), pairH = signal(0);
+  const shown = computed(() => (pairMode.get() && base.get() && other.get() ? [base.get()!, other.get()!] : orderedRunsForExport(props.chosen, baselineId.get()))), pairH = signal(0);
   const stepOther = (d: number) => { const n = others.peek().length; otherAt.set((Math.min(otherAt.peek(), n - 1) + d + n) % n); };
   const offBase = (r: Run, f: (r: Run) => Setting) => { const b = base.get(); return r !== b && !!b && settingText(f(r)) !== settingText(f(b)); };
   const cell = (v: () => Setting) => (
@@ -245,7 +261,7 @@ export default function CompareTable(props: {
   const showExport = computed(() => props.chosen.length >= 2 && !!(props.onCopyMarkdown || props.onDownloadCsv));
 
   return (
-    <Panel title="Side by side" meta={sameRows.get().length ? `${count(diffRows.get().length, 'setting')} ${diffRows.get().length === 1 ? 'differs' : 'differ'}` : undefined} pad="none" id="cmp-table" actions={
+    <Panel title="Hyperparameters & results" meta={sameRows.get().length ? `${count(diffRows.get().length, 'setting')} ${diffRows.get().length === 1 ? 'differs' : 'differ'}` : undefined} pad="none" id="cmp-table" actions={
       showExport.get() ? (
         <span class="cmp-export-actions" data-run-compare-export-actions>
           {props.onCopyMarkdown ? <Button size="sm" variant="ghost" icon={props.copiedMd ? Check : Copy} data-run-compare-copy-md onclick={props.onCopyMarkdown}>{props.copiedMd ? 'Copied' : 'Copy Markdown'}</Button> : null}
@@ -278,7 +294,7 @@ export default function CompareTable(props: {
               <th style:width={shared.get() ? undefined : `${pairMode.get() ? PAIR_SETTING_COL : SETTING_COL}px`} scope="col"><span class="sr-only">Setting</span></th>
               <For each={shown.get()} key={(r) => r.id}>
                 {(r) => (
-                  <th>
+                  <th scope="col" tabindex={r() === base.get() ? -1 : undefined}>
                     <span class="th">
                       <span class="th-name" class:truncate={!pairMode.get()} title={pairMode.get() ? undefined : r().name}>{r().name}</span>
                       {props.chosen.length > 1 ? (
@@ -318,6 +334,9 @@ export default function CompareTable(props: {
                 }}
               </For>
             </tr>
+            <For each={progressRows} key={(row) => row[0]}>{(row) => (
+              <tr><td class="k">{row()[0]}</td><For each={shown.get()} key={(r) => r.id}>{(r) => <td class="num">{row()[1](r())}</td>}</For></tr>
+            )}</For>
             <For each={diffRows.get()} key={(row) => row[0]}>{(row) => settingRow(row, true)}</For>
             {sameRows.get().length ? (
               <>
