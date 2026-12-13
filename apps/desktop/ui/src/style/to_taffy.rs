@@ -154,24 +154,23 @@ impl AvailableSpace {
     }
 }
 
-impl From<AvailableSpace> for taffy::style::AvailableSpace {
-    fn from(space: AvailableSpace) -> Self {
-        match space {
-            AvailableSpace::Definite(Pixels(v)) => Self::Definite(v),
-            AvailableSpace::MinContent => Self::MinContent,
-            AvailableSpace::MaxContent => Self::MaxContent,
+macro_rules! impl_available_space_conv {
+    ($($src:path => $dst:path : |$v:ident| $wrap:expr),+ $(,)?) => {$(
+        impl From<$src> for $dst {
+            fn from(space: $src) -> Self {
+                use $src as S;
+                match space {
+                    S::Definite($v) => Self::Definite($wrap),
+                    S::MinContent => Self::MinContent,
+                    S::MaxContent => Self::MaxContent,
+                }
+            }
         }
-    }
+    )+};
 }
-
-impl From<taffy::style::AvailableSpace> for AvailableSpace {
-    fn from(space: taffy::style::AvailableSpace) -> Self {
-        match space {
-            taffy::style::AvailableSpace::Definite(v) => Self::Definite(Pixels(v)),
-            taffy::style::AvailableSpace::MinContent => Self::MinContent,
-            taffy::style::AvailableSpace::MaxContent => Self::MaxContent,
-        }
-    }
+impl_available_space_conv! {
+    AvailableSpace => taffy::style::AvailableSpace : |v| v.0,
+    taffy::style::AvailableSpace => AvailableSpace : |v| Pixels(v),
 }
 
 impl From<Pixels> for AvailableSpace {

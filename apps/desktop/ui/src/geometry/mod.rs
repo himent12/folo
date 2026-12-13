@@ -42,23 +42,20 @@ mod macros {
     }
 
     macro_rules! impl_unit_ops {
-        ($($t:ident : $inner:ty),+ $(,)?) => {$(
+        (base $($t:ident : $inner:ty),+ $(,)?) => {$(
             impl_binop!($t, Add::add, Self => Self, |a, b| Self(a.0 + b.0));
             impl_binop!(assign $t, AddAssign::add_assign, Self, |a, b| a.0 += b.0);
             impl_binop!($t, Sub::sub, Self => Self, |a, b| Self(a.0 - b.0));
             impl_binop!(assign $t, SubAssign::sub_assign, Self, |a, b| a.0 -= b.0);
             impl_binop!($t, Div::div, $inner => Self, |a, b| Self(a.0 / b));
         )+};
-    }
-
-    macro_rules! impl_neg_and_div_assign {
-        ($($t:ident : $inner:ty),+ $(,)?) => {$(
-            impl std::ops::Neg for $t {
-                type Output = Self;
-                fn neg(self) -> Self { Self(-self.0) }
-            }
-            impl_binop!(assign $t, DivAssign::div_assign, $inner, |a, b| a.0 /= b);
-        )+};
+        (signed $($t:ident : $inner:ty),+ $(,)?) => {
+            impl_unit_ops!(base $($t: $inner),+);
+            $(
+                impl std::ops::Neg for $t { type Output = Self; fn neg(self) -> Self { Self(-self.0) } }
+                impl_binop!(assign $t, DivAssign::div_assign, $inner, |a, b| a.0 /= b);
+            )+
+        };
     }
 
     macro_rules! impl_float_unit_ops {
@@ -85,20 +82,18 @@ mod macros {
             impl_binop!($t, Mul::mul, f32 => Self, |a, b| Self(a.0 * b));
             impl_binop!(assign $t, MulAssign::mul_assign, f32, |a, b| a.0 *= b);
             impl_binop!($t, Mul::mul, usize => Self, |a, b| a * (b as f32));
-            impl std::ops::Mul<$t> for f32 {
-                type Output = $t;
-                fn mul(self, rhs: $t) -> $t { rhs * self }
-            }
-            impl std::ops::Mul<$t> for usize {
-                type Output = $t;
-                fn mul(self, rhs: $t) -> $t { rhs * self }
-            }
+            impl_binop!(f32, Mul::mul, $t => $t, |a, b| b * a);
+            impl_binop!(usize, Mul::mul, $t => $t, |a, b| b * a);
         )+};
     }
 
     macro_rules! impl_vec2_ops {
         ($ty:ident { $a:ident, $b:ident }) => {
             impl<T: Clone + std::fmt::Debug + Default + PartialEq> $ty<T> {
+                /// Creates a new value with the given components.
+                pub const fn new($a: T, $b: T) -> Self {
+                    Self { $a, $b }
+                }
                 /// Transforms both components by applying `f`.
                 #[must_use]
                 pub fn map<U: Clone + std::fmt::Debug + Default + PartialEq>(
@@ -106,6 +101,12 @@ mod macros {
                     f: impl Fn(T) -> U,
                 ) -> $ty<U> {
                     $ty { $a: f(self.$a.clone()), $b: f(self.$b.clone()) }
+                }
+            }
+            impl $ty<Pixels> {
+                /// Scales both components by `factor`.
+                pub fn scale(&self, factor: f32) -> $ty<ScaledPixels> {
+                    self.map(|v| v.scale(factor))
                 }
             }
             impl<T: Clone + std::fmt::Debug + Default + PartialEq> Along for $ty<T> {
@@ -161,68 +162,35 @@ mod macros {
     macro_rules! impl_quad_box {
         ($ty:ident { $f0:ident, $f1:ident, $f2:ident, $f3:ident }) => {
             impl<T: Copy + Clone + std::fmt::Debug + Default + PartialEq> Copy for $ty<T> {}
-
             impl<T: Clone + std::fmt::Debug + Default + PartialEq> $ty<T> {
                 /// Constructs a value where all four fields equal `value`.
                 pub fn all(value: T) -> Self {
                     Self { $f0: value.clone(), $f1: value.clone(), $f2: value.clone(), $f3: value }
                 }
-
                 /// Applies `f` to each field, producing a new box.
                 #[must_use]
-                pub fn map<U: Clone + std::fmt::Debug + Default + PartialEq>(
-                    &self,
-                    f: impl Fn(&T) -> U,
-                ) -> $ty<U> {
+                pub fn map<U: Clone + std::fmt::Debug + Default + PartialEq>(&self, f: impl Fn(&T) -> U) -> $ty<U> {
                     $ty { $f0: f(&self.$f0), $f1: f(&self.$f1), $f2: f(&self.$f2), $f3: f(&self.$f3) }
                 }
             }
-
             impl $ty<AbsoluteLength> {
                 /// Converts each `AbsoluteLength` field to `Pixels` using `rem_size`.
-                pub fn to_pixels(self, rem_size: Pixels) -> $ty<Pixels> {
-                    $ty {
-                        $f0: self.$f0.to_pixels(rem_size),
-                        $f1: self.$f1.to_pixels(rem_size),
-                        $f2: self.$f2.to_pixels(rem_size),
-                        $f3: self.$f3.to_pixels(rem_size),
-                    }
-                }
+                pub fn to_pixels(self, rem_size: Pixels) -> $ty<Pixels> { self.map(|v| v.to_pixels(rem_size)) }
             }
-
             impl $ty<Pixels> {
                 /// Scales each field by `factor`, returning `ScaledPixels`.
                 #[must_use]
-                pub fn scale(&self, factor: f32) -> $ty<ScaledPixels> {
-                    $ty {
-                        $f0: self.$f0.scale(factor),
-                        $f1: self.$f1.scale(factor),
-                        $f2: self.$f2.scale(factor),
-                        $f3: self.$f3.scale(factor),
-                    }
-                }
-
+                pub fn scale(&self, factor: f32) -> $ty<ScaledPixels> { self.map(|v| v.scale(factor)) }
                 /// Returns the maximum value of any field.
                 #[must_use]
-                pub fn max(&self) -> Pixels {
-                    self.$f0.max(self.$f1).max(self.$f2).max(self.$f3)
-                }
+                pub fn max(&self) -> Pixels { self.$f0.max(self.$f1).max(self.$f2).max(self.$f3) }
             }
-
-            impl<T: std::ops::Mul<Output = T> + Clone + std::fmt::Debug + Default + PartialEq> std::ops::Mul
-                for $ty<T>
-            {
+            impl<T: std::ops::Mul<Output = T> + Clone + std::fmt::Debug + Default + PartialEq> std::ops::Mul for $ty<T> {
                 type Output = Self;
                 fn mul(self, rhs: Self) -> Self {
-                    Self {
-                        $f0: self.$f0 * rhs.$f0,
-                        $f1: self.$f1 * rhs.$f1,
-                        $f2: self.$f2 * rhs.$f2,
-                        $f3: self.$f3 * rhs.$f3,
-                    }
+                    Self { $f0: self.$f0 * rhs.$f0, $f1: self.$f1 * rhs.$f1, $f2: self.$f2 * rhs.$f2, $f3: self.$f3 * rhs.$f3 }
                 }
             }
-
             impl<T: std::ops::Mul<S, Output = T> + Clone + std::fmt::Debug + Default + PartialEq, S: Clone>
                 std::ops::MulAssign<S> for $ty<T>
             {
@@ -233,18 +201,7 @@ mod macros {
                     self.$f3 = self.$f3.clone() * rhs;
                 }
             }
-
-            impl From<f32> for $ty<Pixels> {
-                fn from(val: f32) -> Self {
-                    Self::all(Pixels::from(val))
-                }
-            }
-
-            impl From<Pixels> for $ty<Pixels> {
-                fn from(val: Pixels) -> Self {
-                    Self::all(val)
-                }
-            }
+            impl_from_casts! { f32 => $ty<Pixels> : |v| Self::all(Pixels::from(v)), Pixels => $ty<Pixels> : |v| Self::all(v) }
         };
     }
 }
@@ -329,56 +286,28 @@ macro_rules! impl_scalar_traits {
 impl_scalar_traits!(prim i32: 2, f32: 2.);
 impl_scalar_traits!(unit DevicePixels: 2, 0, ScaledPixels: 2., 0., Pixels: 2., 0., Rems: 2., 0.);
 
-impl IsZero for AbsoluteLength {
-    fn is_zero(&self) -> bool {
-        match self {
-            AbsoluteLength::Pixels(p) => p.is_zero(),
-            AbsoluteLength::Rems(r) => r.is_zero(),
+macro_rules! impl_is_zero {
+    (concrete $( $t:ty : |$s:ident| $body:expr ),* $(,)?) => {$(
+        impl IsZero for $t { fn is_zero(&self) -> bool { let $s = self; $body } }
+    )*};
+    (generic $( $t:ident : |$s:ident| $body:expr ),* $(,)?) => {$(
+        impl<T: IsZero + Clone + Debug + Default + PartialEq> IsZero for $t<T> {
+            fn is_zero(&self) -> bool { let $s = self; $body }
         }
-    }
+    )*};
 }
 
-impl IsZero for DefiniteLength {
-    fn is_zero(&self) -> bool {
-        match self {
-            DefiniteLength::Absolute(length) => length.is_zero(),
-            DefiniteLength::Fraction(fraction) => *fraction == 0.,
-        }
-    }
-}
-
-impl IsZero for Length {
-    fn is_zero(&self) -> bool {
-        matches!(self, Length::Definite(length) if length.is_zero())
-    }
-}
-
-impl<T: IsZero + Clone + Debug + Default + PartialEq> IsZero for Point<T> {
-    fn is_zero(&self) -> bool {
-        self.x.is_zero() && self.y.is_zero()
-    }
-}
-
-impl<T: IsZero + Clone + Debug + Default + PartialEq> IsZero for Size<T> {
-    fn is_zero(&self) -> bool {
-        self.width.is_zero() || self.height.is_zero()
-    }
-}
-
-impl<T: IsZero + Clone + Debug + Default + PartialEq> IsZero for Bounds<T> {
-    fn is_zero(&self) -> bool {
-        self.size.is_zero()
-    }
-}
-
-impl<T: IsZero + Clone + Debug + Default + PartialEq> IsZero for Corners<T> {
-    fn is_zero(&self) -> bool {
-        self.top_left.is_zero()
-            && self.top_right.is_zero()
-            && self.bottom_right.is_zero()
-            && self.bottom_left.is_zero()
-    }
-}
+impl_is_zero!(concrete
+    AbsoluteLength : |s| match s { AbsoluteLength::Pixels(p) => p.is_zero(), AbsoluteLength::Rems(r) => r.is_zero() },
+    DefiniteLength : |s| match s { DefiniteLength::Absolute(l) => l.is_zero(), DefiniteLength::Fraction(f) => *f == 0. },
+    Length : |s| matches!(s, Length::Definite(l) if l.is_zero()),
+);
+impl_is_zero!(generic
+    Point : |s| s.x.is_zero() && s.y.is_zero(),
+    Size : |s| s.width.is_zero() || s.height.is_zero(),
+    Bounds : |s| s.size.is_zero(),
+    Corners : |s| s.top_left.is_zero() && s.top_right.is_zero() && s.bottom_right.is_zero() && s.bottom_left.is_zero(),
+);
 
 #[cfg(test)]
 mod tests;

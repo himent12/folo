@@ -2,11 +2,7 @@
 //! input handler, tooltip requests, window control areas, element states) and its types.
 //! Owner tag: `"window"`.
 
-use std::{
-    any::{Any, TypeId},
-    borrow::Borrow,
-    hash::{Hash, Hasher},
-};
+use std::any::{Any, TypeId};
 
 use smallvec::SmallVec;
 
@@ -168,46 +164,11 @@ pub(crate) struct ElementStateKeyRef<'a> {
     pub(crate) type_id: TypeId,
 }
 
-pub(crate) trait AsElementStateKey {
-    fn as_element_state_key(&self) -> ElementStateKeyRef<'_>;
-}
-
-impl PartialEq for dyn AsElementStateKey + '_ {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_element_state_key() == other.as_element_state_key()
-    }
-}
-impl Eq for dyn AsElementStateKey + '_ {}
-impl Hash for dyn AsElementStateKey + '_ {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_element_state_key().hash(state);
-    }
-}
-impl AsElementStateKey for ElementStateKey {
-    fn as_element_state_key(&self) -> ElementStateKeyRef<'_> {
-        ElementStateKeyRef { global_id: &self.0, type_id: self.1 }
-    }
-}
-impl AsElementStateKey for ElementStateKeyRef<'_> {
-    fn as_element_state_key(&self) -> ElementStateKeyRef<'_> {
-        *self
-    }
-}
-impl PartialEq for ElementStateKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_element_state_key() == other.as_element_state_key()
-    }
-}
-impl Hash for ElementStateKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_element_state_key().hash(state);
-    }
-}
-impl<'a> Borrow<dyn AsElementStateKey + 'a> for ElementStateKey {
-    fn borrow(&self) -> &(dyn AsElementStateKey + 'a) {
-        self
-    }
-}
+crate::impl_borrowed_key!(
+    AsElementStateKey,
+    ElementStateKey => ElementStateKeyRef,
+    |s| ElementStateKeyRef { global_id: &s.0, type_id: s.1 }
+);
 
 pub(crate) type ElementStateMap = crate::text::fx_hash::FxHashMap<ElementStateKey, Box<dyn Any>>;
 pub(crate) type ElementIdMap = crate::text::fx_hash::FxHashMap<u64, SmallVec<[GlobalElementId; 1]>>;
@@ -267,23 +228,20 @@ impl Frame {
     /// Hit tests `position` against this frame's hitboxes (topmost first).
     pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
         let mut hit_test = HitTest::default();
-        let mut hover_count_set = false;
+        let mut hover_count = None;
         for hitbox in self.hitboxes.iter().rev() {
             if !hitbox.clipped.contains(&position) {
                 continue;
             }
             hit_test.ids.push(hitbox.id);
-            if !hover_count_set && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll {
-                hit_test.hover_hitbox_count = hit_test.ids.len();
-                hover_count_set = true;
+            if hover_count.is_none() && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll {
+                hover_count = Some(hit_test.ids.len());
             }
             if hitbox.behavior == HitboxBehavior::BlockMouse {
                 break;
             }
         }
-        if !hover_count_set {
-            hit_test.hover_hitbox_count = hit_test.ids.len();
-        }
+        hit_test.hover_hitbox_count = hover_count.unwrap_or(hit_test.ids.len());
         hit_test
     }
 

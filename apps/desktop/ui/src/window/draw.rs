@@ -235,7 +235,6 @@ impl Window {
         self.frame_times.layout_us = micros_since(built);
 
         root_element.prepaint_at(Point::default(), self, cx);
-        self.sort_deferred_draws();
         self.run_deferred_draws(cx, true, |el, offset, window, cx| {
             window.with_absolute_element_offset(offset, |w| el.prepaint(w, cx));
         });
@@ -315,8 +314,7 @@ impl Window {
     /// Sets the platform cursor from the rendered frame, when the mouse is over the window.
     pub(crate) fn reset_cursor_style(&self, cx: &App) {
         if self.hovered.get() {
-            let style = self.rendered_frame.cursor_style(self).unwrap_or_default();
-            cx.platform.set_cursor_style(style);
+            cx.platform.set_cursor_style(self.rendered_frame.cursor_style(self).unwrap_or_default());
         }
     }
 
@@ -394,22 +392,19 @@ impl Window {
         winner
     }
 
-    fn sort_deferred_draws(&mut self) {
-        let mut order = std::mem::take(&mut self.scratch_order);
-        order.clear();
-        order.extend(0..self.next_frame.deferred_draws.len());
-        order.sort_by_key(|ix| self.next_frame.deferred_draws[*ix].priority);
-        self.scratch_order = order;
-    }
-
     fn run_deferred_draws(
         &mut self,
         cx: &mut App,
-        check_no_nested: bool,
+        sort_and_check: bool,
         mut f: impl FnMut(&mut AnyElement, Point<Pixels>, &mut Window, &mut App),
     ) {
         let mut draws = std::mem::take(&mut self.next_frame.deferred_draws);
-        let order = std::mem::take(&mut self.scratch_order);
+        let mut order = std::mem::take(&mut self.scratch_order);
+        if sort_and_check {
+            order.clear();
+            order.extend(0..draws.len());
+            order.sort_by_key(|ix| draws[*ix].priority);
+        }
         for &ix in &order {
             let draw = &mut draws[ix];
             self.element_id_stack.clone_from(&draw.element_id_stack);
@@ -424,7 +419,7 @@ impl Window {
                 f(element, draw.absolute_offset, self, cx);
             }
         }
-        if check_no_nested {
+        if sort_and_check {
             debug_assert!(self.next_frame.deferred_draws.is_empty(), "defer_draw during deferred drawing");
         }
         self.next_frame.deferred_draws = draws;

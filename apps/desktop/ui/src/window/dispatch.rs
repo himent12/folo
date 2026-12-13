@@ -390,14 +390,15 @@ impl DispatchTree {
         keystroke: &Keystroke,
         dispatch_path: &[DispatchNodeId],
     ) -> KeyMatch {
-        let mut bindings = SmallVec::new();
-        if let Some(keymap) = &self.keymap {
+        let bindings = self.keymap.as_ref().map_or_else(SmallVec::new, |keymap| {
             let contexts = self.context_path(dispatch_path);
-            let keymap = keymap.borrow();
-            for binding in keymap.bindings_for_input(std::slice::from_ref(keystroke), &contexts) {
-                bindings.push(binding.action().boxed_clone());
-            }
-        }
+            keymap
+                .borrow()
+                .bindings_for_input(std::slice::from_ref(keystroke), &contexts)
+                .into_iter()
+                .map(|b| b.action().boxed_clone())
+                .collect()
+        });
         KeyMatch { bindings }
     }
 
@@ -405,29 +406,17 @@ impl DispatchTree {
     pub(crate) fn next_tab_stop(&self, focused: Option<FocusId>, reverse: bool) -> Option<FocusId> {
         let key = |ix: usize| (self.tab_stops[ix].tab_index, ix);
         let anchor = focused.and_then(|id| self.tab_stop_last_index.get(&id).copied());
-        let candidates = || {
-            (0..self.tab_stops.len()).filter(|&ix| {
+        let pick = |after_anchor: bool| {
+            let iter = (0..self.tab_stops.len()).filter(|&ix| {
                 let stop = &self.tab_stops[ix];
-                stop.tab_stop && self.tab_stop_last_index.get(&stop.focus_id) == Some(&ix)
-            })
+                stop.tab_stop
+                    && self.tab_stop_last_index.get(&stop.focus_id) == Some(&ix)
+                    && (!after_anchor
+                        || anchor.is_some_and(|a| if reverse { key(ix) < key(a) } else { key(ix) > key(a) }))
+            });
+            if reverse { iter.max_by_key(|&ix| key(ix)) } else { iter.min_by_key(|&ix| key(ix)) }
         };
-        let found = match (anchor, reverse) {
-            (Some(anchor), false) => {
-                candidates().filter(|ix| key(*ix) > key(anchor)).min_by_key(|ix| key(*ix))
-            }
-            (Some(anchor), true) => {
-                candidates().filter(|ix| key(*ix) < key(anchor)).max_by_key(|ix| key(*ix))
-            }
-            (None, _) => None,
-        };
-        let found = found.or_else(|| {
-            if reverse {
-                candidates().max_by_key(|ix| key(*ix))
-            } else {
-                candidates().min_by_key(|ix| key(*ix))
-            }
-        });
-        found.map(|ix| self.tab_stops[ix].focus_id)
+        anchor.and_then(|_| pick(true)).or_else(|| pick(false)).map(|ix| self.tab_stops[ix].focus_id)
     }
 }
 

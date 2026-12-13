@@ -21,7 +21,7 @@ pub use options::*;
 
 use crate::{
     Bounds, Capslock, CursorStyle, DevicePixels, DispatchEventResult, Modifiers, Pixels, PlatformInput,
-    PlatformTextSystem, Point, Size, WindowControlArea, point,
+    PlatformTextSystem, Point, Size, WindowControlArea,
 };
 use anyhow::Result;
 use async_task::Runnable;
@@ -88,10 +88,7 @@ pub trait PlatformDisplay: Send + Sync + Debug {
     /// Default window placement: `DEFAULT_WINDOW_SIZE` (clipped) centred on this display.
     fn default_bounds(&self) -> Bounds<Pixels> {
         let bounds = self.bounds();
-        let center = bounds.center();
-        let size = DEFAULT_WINDOW_SIZE.min(&bounds.size);
-        let offset = size / 2.0;
-        Bounds::new(point(center.x - offset.width, center.y - offset.height), size)
+        Bounds::centered_at(bounds.center(), DEFAULT_WINDOW_SIZE.min(&bounds.size))
     }
 }
 

@@ -5,9 +5,7 @@
 use crate::{AlphaMask, AssetSource, Bounds, DevicePixels, IsZero, ScaledPixels, SharedString, Size};
 use parking_lot::Mutex;
 use resvg::tiny_skia::{Pixmap, Transform};
-use std::borrow::Borrow;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 /// SVGs are rendered at twice their device size and drawn scaled down, for smoother edges.
@@ -29,39 +27,11 @@ pub(crate) struct RenderSvgParamsRef<'a> {
     pub size: Size<DevicePixels>,
 }
 
-/// Trait object bridge allowing `MaskCache<RenderSvgParams>` lookups with [`RenderSvgParamsRef`].
-pub(crate) trait AsRenderSvgKeyRef {
-    fn as_render_svg_key_ref(&self) -> RenderSvgParamsRef<'_>;
-}
-
-impl AsRenderSvgKeyRef for RenderSvgParams {
-    fn as_render_svg_key_ref(&self) -> RenderSvgParamsRef<'_> {
-        RenderSvgParamsRef { path: self.path.as_str(), size: self.size }
-    }
-}
-impl AsRenderSvgKeyRef for RenderSvgParamsRef<'_> {
-    fn as_render_svg_key_ref(&self) -> RenderSvgParamsRef<'_> {
-        *self
-    }
-}
-
-macro_rules! impl_svg_key_eq_hash {
-    ($($ty:ty),+) => {$(
-        impl PartialEq for $ty {
-            fn eq(&self, other: &Self) -> bool { self.as_render_svg_key_ref() == other.as_render_svg_key_ref() }
-        }
-        impl Hash for $ty {
-            fn hash<H: Hasher>(&self, state: &mut H) { self.as_render_svg_key_ref().hash(state); }
-        }
-    )+};
-}
-impl_svg_key_eq_hash!(dyn AsRenderSvgKeyRef + '_, RenderSvgParams);
-impl Eq for dyn AsRenderSvgKeyRef + '_ {}
-impl<'a> Borrow<dyn AsRenderSvgKeyRef + 'a> for RenderSvgParams {
-    fn borrow(&self) -> &(dyn AsRenderSvgKeyRef + 'a) {
-        self as &dyn AsRenderSvgKeyRef
-    }
-}
+crate::impl_borrowed_key!(
+    AsRenderSvgKeyRef,
+    RenderSvgParams => RenderSvgParamsRef,
+    |s| RenderSvgParamsRef { path: s.path.as_str(), size: s.size }
+);
 
 impl RenderSvgParams {
     pub(crate) fn size_for_bounds(bounds: &Bounds<ScaledPixels>) -> Size<DevicePixels> {

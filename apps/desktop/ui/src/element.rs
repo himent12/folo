@@ -88,36 +88,27 @@ pub trait RenderOnce: 'static {
 macro_rules! impl_simple_element {
     (
         for ($($gen:tt)*) $ty:ty,
-        req_state = $rs:ty,
-        $(id($s0:ident) $id_body:block,)?
-        request_layout($s1:ident, $w1:ident, $c1:ident) $req:block,
-        prepaint($s2:ident, $r2:ident, $w2:ident, $c2:ident) $pre:block,
-        paint($s3:ident, $r3:ident, $w3:ident, $c3:ident) $pnt:block
-        $(, into_any_element($sa:ident) $any:block)?
+        state = ($rs:ty, $ps:ty),
+        $(id($s0:ident) => $id_body:expr,)?
+        request_layout($s1:ident, $g1:pat_param, $w1:pat_param, $c1:pat_param) => $req:expr,
+        prepaint($s2:ident, $g2:pat_param, $b2:pat_param, $r2:pat_param, $w2:pat_param, $c2:pat_param) => $pre:expr,
+        paint($s3:ident, $g3:pat_param, $b3:pat_param, $r3:pat_param, $p3:pat_param, $w3:pat_param, $c3:pat_param) => $pnt:expr
+        $(, into_any_element($sa:ident) => $any:expr)?
     ) => {
-        impl <$($gen)*> $crate::Element for $ty {
+        impl<$($gen)*> $crate::Element for $ty {
             type RequestLayoutState = $rs;
-            type PrepaintState = ();
+            type PrepaintState = $ps;
             fn id(&self) -> Option<$crate::ElementId> {
                 $(let $s0 = self; return $id_body;)?
                 #[allow(unreachable_code)]
                 None
             }
             fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
-            fn request_layout(
-                &mut self, _: Option<&$crate::GlobalElementId>, _: Option<&$crate::InspectorElementId>,
-                $w1: &mut $crate::Window, $c1: &mut $crate::App,
-            ) -> ($crate::LayoutId, $rs) { let $s1 = self; $req }
-            fn prepaint(
-                &mut self, _: Option<&$crate::GlobalElementId>, _: Option<&$crate::InspectorElementId>,
-                _: $crate::Bounds<$crate::Pixels>, $r2: &mut $rs, $w2: &mut $crate::Window, $c2: &mut $crate::App,
-            ) { let $s2 = self; $pre }
-            fn paint(
-                &mut self, _: Option<&$crate::GlobalElementId>, _: Option<&$crate::InspectorElementId>,
-                _: $crate::Bounds<$crate::Pixels>, $r3: &mut $rs, _: &mut (), $w3: &mut $crate::Window, $c3: &mut $crate::App,
-            ) { let $s3 = self; $pnt }
+            fn request_layout(&mut self, $g1: Option<&$crate::GlobalElementId>, _: Option<&$crate::InspectorElementId>, $w1: &mut $crate::Window, $c1: &mut $crate::App) -> ($crate::LayoutId, $rs) { let $s1 = self; $req }
+            fn prepaint(&mut self, $g2: Option<&$crate::GlobalElementId>, _: Option<&$crate::InspectorElementId>, $b2: $crate::Bounds<$crate::Pixels>, $r2: &mut $rs, $w2: &mut $crate::Window, $c2: &mut $crate::App) -> $ps { let $s2 = self; $pre }
+            fn paint(&mut self, $g3: Option<&$crate::GlobalElementId>, _: Option<&$crate::InspectorElementId>, $b3: $crate::Bounds<$crate::Pixels>, $r3: &mut $rs, $p3: &mut $ps, $w3: &mut $crate::Window, $c3: &mut $crate::App) { let $s3 = self; $pnt }
         }
-        impl <$($gen)*> $crate::IntoElement for $ty {
+        impl<$($gen)*> $crate::IntoElement for $ty {
             type Element = Self;
             fn into_element(self) -> Self { self }
             $(fn into_any_element(self) -> $crate::AnyElement { let $sa = self; $any })?
@@ -140,13 +131,13 @@ impl<C: RenderOnce> Component<C> {
 
 impl_simple_element!(
     for (C: RenderOnce) Component<C>,
-    req_state = AnyElement,
-    request_layout(this, window, cx) {
+    state = (AnyElement, ()),
+    request_layout(this, _, window, cx) => {
         let mut el = this.component.take().expect("a component renders once").render(window, cx).into_any_element();
         (el.request_layout(window, cx), el)
     },
-    prepaint(_this, el, window, cx) { el.prepaint(window, cx); },
-    paint(_this, el, window, cx) { el.paint(window, cx); }
+    prepaint(_this, _, _, el, window, cx) => { el.prepaint(window, cx); },
+    paint(_this, _, _, el, _, window, cx) => { el.paint(window, cx); }
 );
 
 /// An element with children (`child`, `children`).
@@ -373,11 +364,11 @@ impl AnyElement {
 
 impl_simple_element!(
     for () AnyElement,
-    req_state = (),
-    request_layout(this, window, cx) { (this.request_layout(window, cx), ()) },
-    prepaint(this, _r, window, cx) { this.prepaint(window, cx); },
-    paint(this, _r, window, cx) { this.paint(window, cx); },
-    into_any_element(this) { this }
+    state = ((), ()),
+    request_layout(this, _, window, cx) => (this.request_layout(window, cx), ()),
+    prepaint(this, _, _, _, window, cx) => { this.prepaint(window, cx); },
+    paint(this, _, _, _, _, window, cx) => { this.paint(window, cx); },
+    into_any_element(this) => this
 );
 
 /// An element that draws nothing and takes no space.
@@ -386,10 +377,10 @@ pub struct Empty;
 
 impl_simple_element!(
     for () Empty,
-    req_state = (),
-    request_layout(_this, window, cx) { (window.request_layout(Style::default(), None, cx), ()) },
-    prepaint(_this, _r, _window, _cx) {},
-    paint(_this, _r, _window, _cx) {}
+    state = ((), ()),
+    request_layout(_this, _, window, cx) => (window.request_layout(Style::default(), None, cx), ()),
+    prepaint(_this, _, _, _, _, _) => {},
+    paint(_this, _, _, _, _, _, _) => {}
 );
 
 impl<T: IntoElement> IntoElement for Option<T> {

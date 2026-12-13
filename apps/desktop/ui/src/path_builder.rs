@@ -345,29 +345,25 @@ impl PathBuilder {
             }
             None => k.push(0),
         }
-        let push_pt = |k: &mut Vec<u32>, p: Point<Pixels>| {
-            k.extend([f32::from(p.x).to_bits(), f32::from(p.y).to_bits()])
+        let push_pts = |k: &mut Vec<u32>, tag: u32, pts: &[Point<Pixels>]| {
+            k.push(tag);
+            for p in pts {
+                k.extend([p.x.0.to_bits(), p.y.0.to_bits()]);
+            }
         };
         for s in &self.subpaths {
-            k.extend([2, u32::from(s.closed), s.segments.len() as u32]);
-            push_pt(k, s.start);
+            k.extend([
+                2,
+                u32::from(s.closed),
+                s.segments.len() as u32,
+                s.start.x.0.to_bits(),
+                s.start.y.0.to_bits(),
+            ]);
             for &seg in &s.segments {
                 match seg {
-                    Segment::Line(to) => {
-                        k.push(0);
-                        push_pt(k, to);
-                    }
-                    Segment::Quadratic { ctrl, to } => {
-                        k.push(1);
-                        push_pt(k, ctrl);
-                        push_pt(k, to);
-                    }
-                    Segment::Cubic { ctrl1, ctrl2, to } => {
-                        k.push(2);
-                        push_pt(k, ctrl1);
-                        push_pt(k, ctrl2);
-                        push_pt(k, to);
-                    }
+                    Segment::Line(to) => push_pts(k, 0, &[to]),
+                    Segment::Quadratic { ctrl, to } => push_pts(k, 1, &[ctrl, to]),
+                    Segment::Cubic { ctrl1, ctrl2, to } => push_pts(k, 2, &[ctrl1, ctrl2, to]),
                 }
             }
         }
@@ -381,17 +377,11 @@ impl PathBuilder {
         for s in &self.subpaths {
             b.move_to(lp(s.start));
             for &seg in &s.segments {
-                match seg {
-                    Segment::Line(to) => {
-                        b.line_to(lp(to));
-                    }
-                    Segment::Quadratic { ctrl, to } => {
-                        b.quadratic_bezier_to(lp(ctrl), lp(to));
-                    }
-                    Segment::Cubic { ctrl1, ctrl2, to } => {
-                        b.cubic_bezier_to(lp(ctrl1), lp(ctrl2), lp(to));
-                    }
-                }
+                let _ = match seg {
+                    Segment::Line(to) => b.line_to(lp(to)),
+                    Segment::Quadratic { ctrl, to } => b.quadratic_bezier_to(lp(ctrl), lp(to)),
+                    Segment::Cubic { ctrl1, ctrl2, to } => b.cubic_bezier_to(lp(ctrl1), lp(ctrl2), lp(to)),
+                };
             }
             if s.closed {
                 b.close();
@@ -411,16 +401,19 @@ impl PathBuilder {
 }
 
 fn tessellate_fill(path: &lyon::path::Path, options: &FillOptions) -> anyhow::Result<BuiltPath<Pixels>> {
-    use lyon::tessellation::{BuffersBuilder, FillTessellator, FillVertex, VertexBuffers};
+    use lyon::tessellation as lt;
     let rule = match options.fill_rule {
-        FillRule::NonZero => lyon::tessellation::FillRule::NonZero,
-        FillRule::EvenOdd => lyon::tessellation::FillRule::EvenOdd,
+        FillRule::NonZero => lt::FillRule::NonZero,
+        FillRule::EvenOdd => lt::FillRule::EvenOdd,
     };
-    let opts =
-        lyon::tessellation::FillOptions::default().with_fill_rule(rule).with_tolerance(options.tolerance);
-    let mut buf: VertexBuffers<lyon::math::Point, u16> = VertexBuffers::new();
-    FillTessellator::new()
-        .tessellate_path(path, &opts, &mut BuffersBuilder::new(&mut buf, |v: FillVertex| v.position()))
+    let opts = lt::FillOptions::default().with_fill_rule(rule).with_tolerance(options.tolerance);
+    let mut buf: lt::VertexBuffers<lyon::math::Point, u16> = lt::VertexBuffers::new();
+    lt::FillTessellator::new()
+        .tessellate_path(
+            path,
+            &opts,
+            &mut lt::BuffersBuilder::new(&mut buf, |v: lt::FillVertex| v.position()),
+        )
         .map_err(|e| anyhow::anyhow!("fill tessellation: {e:?}"))?;
     Ok(built_path(buf))
 }
@@ -431,7 +424,7 @@ fn tessellate_stroke(
     options: &StrokeOptions,
 ) -> anyhow::Result<BuiltPath<Pixels>> {
     use lyon::algorithms::measure::{PathMeasurements, SampleType};
-    use lyon::tessellation::{BuffersBuilder, StrokeTessellator, StrokeVertex, VertexBuffers};
+    use lyon::tessellation as lt;
     let dashed;
     let path = if let Some(dash_array) = dash_array {
         if dash_array.iter().any(|d| !d.0.is_finite() || d.0 < 0.) {
@@ -440,9 +433,7 @@ fn tessellate_stroke(
         let measurements = PathMeasurements::from_path(path, 0.01);
         let mut sampler = measurements.create_sampler(path, SampleType::Normalized);
         let total = sampler.length();
-        if total.is_infinite() {
-            anyhow::bail!("dashing a path of infinite length");
-        }
+        anyhow::ensure!(!total.is_infinite(), "dashing a path of infinite length");
         let mut builder = lyon::path::Path::builder();
         let (mut pos, mut idx, mut period_start) = (0., 0, 0.);
         while pos < total && !dash_array.is_empty() {
@@ -465,24 +456,28 @@ fn tessellate_stroke(
         path
     };
     let cap = match options.line_cap {
-        LineCap::Butt => lyon::tessellation::LineCap::Butt,
-        LineCap::Square => lyon::tessellation::LineCap::Square,
-        LineCap::Round => lyon::tessellation::LineCap::Round,
+        LineCap::Butt => lt::LineCap::Butt,
+        LineCap::Square => lt::LineCap::Square,
+        LineCap::Round => lt::LineCap::Round,
     };
     let join = match options.line_join {
-        LineJoin::Miter => lyon::tessellation::LineJoin::Miter,
-        LineJoin::Bevel => lyon::tessellation::LineJoin::Bevel,
-        LineJoin::Round => lyon::tessellation::LineJoin::Round,
+        LineJoin::Miter => lt::LineJoin::Miter,
+        LineJoin::Bevel => lt::LineJoin::Bevel,
+        LineJoin::Round => lt::LineJoin::Round,
     };
-    let opts = lyon::tessellation::StrokeOptions::default()
+    let opts = lt::StrokeOptions::default()
         .with_line_width(options.line_width)
         .with_line_cap(cap)
         .with_line_join(join)
-        .with_miter_limit(options.miter_limit.max(lyon::tessellation::StrokeOptions::MINIMUM_MITER_LIMIT))
+        .with_miter_limit(options.miter_limit.max(lt::StrokeOptions::MINIMUM_MITER_LIMIT))
         .with_tolerance(options.tolerance);
-    let mut buf: VertexBuffers<lyon::math::Point, u16> = VertexBuffers::new();
-    StrokeTessellator::new()
-        .tessellate_path(path, &opts, &mut BuffersBuilder::new(&mut buf, |v: StrokeVertex| v.position()))
+    let mut buf: lt::VertexBuffers<lyon::math::Point, u16> = lt::VertexBuffers::new();
+    lt::StrokeTessellator::new()
+        .tessellate_path(
+            path,
+            &opts,
+            &mut lt::BuffersBuilder::new(&mut buf, |v: lt::StrokeVertex| v.position()),
+        )
         .map_err(|e| anyhow::anyhow!("stroke tessellation: {e:?}"))?;
     Ok(built_path(buf))
 }

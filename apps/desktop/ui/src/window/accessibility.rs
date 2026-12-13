@@ -114,56 +114,56 @@ impl Window {
         if self.removed {
             return;
         }
-        if matches!(request, Request::Snapshot) {
+        let id = match &request {
             // The first client opts the view into producing dynamic metadata.
-            self.draw(cx);
-            return;
-        }
+            Request::Snapshot => {
+                self.draw(cx);
+                return;
+            }
+            Request::Focus(id)
+            | Request::Activate(id)
+            | Request::Expand(id, _)
+            | Request::SetValue(id, _) => *id,
+        };
         // As with keyboard dispatch, flush invalidations before resolving the target. Never
         // route through the current focus, a screen coordinate, or a previous frame's listener.
         if self.dirty.get() {
             self.draw(cx);
         }
-        let id = match &request {
-            Request::Focus(id)
-            | Request::Activate(id)
-            | Request::Expand(id, _)
-            | Request::SetValue(id, _) => *id,
-            Request::Snapshot => return,
-        };
         let Some(control) = self.rendered_frame.controls.iter().find(|c| c.id == id && id != 0) else {
             return;
         };
         if !control.enabled() && !matches!(request, Request::Focus(_)) {
             return;
         }
-        if let Request::SetValue(_, value) = request {
-            // Revalidate the current range after a redraw, before calling the current listener.
-            let valid = match (&control.role, &value) {
-                (AccessibleRole::Number { .. }, AccessibleValue::Number(_)) => true,
-                (AccessibleRole::Slider { min, max, .. }, AccessibleValue::Range(x)) => {
-                    (min..=max).contains(&x)
+        match request {
+            Request::SetValue(_, value) => {
+                // Revalidate the current range after a redraw, before calling the current listener.
+                let valid = match (&control.role, &value) {
+                    (AccessibleRole::Number { .. }, AccessibleValue::Number(_)) => true,
+                    (AccessibleRole::Slider { min, max, .. }, AccessibleValue::Range(x)) => {
+                        (min..=max).contains(&x)
+                    }
+                    _ => false,
+                };
+                if valid && let Some(set) = control.setter.clone() {
+                    set(&value, self, cx);
                 }
-                _ => false,
-            };
-            if valid && let Some(set) = control.setter.clone() {
-                set(&value, self, cx);
             }
-            return;
-        }
-        if let Request::Expand(_, target) = request
-            && !matches!(control.role, AccessibleRole::ComboBox { expanded, .. } if expanded != target)
-        {
-            return;
-        }
-        let (focus, bounds, click) = (control.focus, control.bounds, control.click.clone());
-        self.focus_id(focus);
-        if matches!(request, Request::Activate(_) | Request::Expand(..))
-            && let Some(click) = click
-        {
-            let propagate = std::mem::replace(&mut cx.propagate_event, true);
-            click(&ClickEvent::Accessibility(bounds), self, cx);
-            cx.propagate_event = propagate;
+            Request::Expand(_, target) if !matches!(control.role, AccessibleRole::ComboBox { expanded, .. } if expanded != target) =>
+                {}
+            Request::Focus(_) | Request::Activate(_) | Request::Expand(..) => {
+                let (focus, bounds, click) = (control.focus, control.bounds, control.click.clone());
+                self.focus_id(focus);
+                if !matches!(request, Request::Focus(_))
+                    && let Some(click) = click
+                {
+                    let propagate = std::mem::replace(&mut cx.propagate_event, true);
+                    click(&ClickEvent::Accessibility(bounds), self, cx);
+                    cx.propagate_event = propagate;
+                }
+            }
+            Request::Snapshot => {}
         }
     }
 }

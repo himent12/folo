@@ -20,6 +20,15 @@ use crate::{
     },
 };
 
+macro_rules! with_stack {
+    ($self:ident . $stack:ident, $val:expr, $f:expr) => {{
+        $self.$stack.push($val);
+        let result = $f($self);
+        $self.$stack.pop();
+        result
+    }};
+}
+
 impl Window {
     /// Runs `f` with `mask` intersected into the content mask (`None` leaves it as is).
     pub fn with_content_mask<R>(
@@ -29,10 +38,7 @@ impl Window {
     ) -> R {
         let Some(mask) = mask else { return f(self) };
         let mask = mask.intersect(&self.content_mask());
-        self.content_mask_stack.push(mask);
-        let result = f(self);
-        self.content_mask_stack.pop();
-        result
+        with_stack!(self.content_mask_stack, mask, f)
     }
 
     /// The current content mask (the whole viewport at the root).
@@ -58,10 +64,7 @@ impl Window {
         let Some(style) = style else { return f(self) };
         let mut resolved = self.text_style();
         resolved.refine(style);
-        self.text_style_stack.push(resolved);
-        let result = f(self);
-        self.text_style_stack.pop();
-        result
+        with_stack!(self.text_style_stack, resolved, f)
     }
 
     /// The text style in effect (the default refined by every pushed refinement).
@@ -105,10 +108,7 @@ impl Window {
         offset: Point<Pixels>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        self.element_offset_stack.push(offset);
-        let result = f(self);
-        self.element_offset_stack.pop();
-        result
+        with_stack!(self.element_offset_stack, offset, f)
     }
 
     /// Interns a `GlobalElementId` for the current `element_id_stack` across two frame generations.
@@ -151,10 +151,7 @@ impl Window {
 
     /// Runs `f` with `id` pushed on the id path.
     pub fn with_id<R>(&mut self, id: impl Into<ElementId>, f: impl FnOnce(&mut Self) -> R) -> R {
-        self.element_id_stack.push(id.into());
-        let result = f(self);
-        self.element_id_stack.pop();
-        result
+        with_stack!(self.element_id_stack, id.into(), f)
     }
 
     fn take_element_state<S: 'static>(

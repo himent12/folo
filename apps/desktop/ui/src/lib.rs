@@ -59,3 +59,29 @@ pub use svg::*;
 pub use text::*;
 pub use view::*;
 pub use window::*;
+
+/// Generates a trait-object bridge (`Borrow<dyn $trait>`) for zero-clone `HashMap` lookups with a
+/// borrowed key view `$borrowed<'_>`.
+macro_rules! impl_borrowed_key {
+    (@eq_hash $($ty:ty),+) => {$(
+        impl PartialEq for $ty { fn eq(&self, other: &Self) -> bool { self.as_key_ref() == other.as_key_ref() } }
+        impl std::hash::Hash for $ty { fn hash<H: std::hash::Hasher>(&self, s: &mut H) { self.as_key_ref().hash(s); } }
+    )+};
+    ($trait:ident, $owned:ty => $borrowed:ident, |$s:ident| $to_ref:expr) => {
+        pub(crate) trait $trait {
+            fn as_key_ref(&self) -> $borrowed<'_>;
+        }
+        impl $trait for $owned {
+            fn as_key_ref(&self) -> $borrowed<'_> { let $s = self; $to_ref }
+        }
+        impl $trait for $borrowed<'_> {
+            fn as_key_ref(&self) -> $borrowed<'_> { *self }
+        }
+        $crate::impl_borrowed_key!(@eq_hash dyn $trait + '_, $owned);
+        impl Eq for dyn $trait + '_ {}
+        impl<'a> std::borrow::Borrow<dyn $trait + 'a> for $owned {
+            fn borrow(&self) -> &(dyn $trait + 'a) { self }
+        }
+    };
+}
+pub(crate) use impl_borrowed_key;

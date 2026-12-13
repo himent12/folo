@@ -361,10 +361,7 @@ impl Interactivity {
     }
 
     fn apply_refinements(style: &mut Style, a: Option<&StyleRefinement>, b: Option<&StyleRefinement>) {
-        if let Some(r) = a {
-            style.refine(r);
-        }
-        if let Some(r) = b {
+        for r in [a, b].into_iter().flatten() {
             style.refine(r);
         }
     }
@@ -378,15 +375,12 @@ impl Interactivity {
         window: &mut Window,
     ) -> Style {
         let (group_hover, self_hover) = self.active_hover_refinements(hitbox, window);
-        if let Some(index) = reused_index {
-            if group_hover.is_none() && self_hover.is_none() {
-                return std::mem::take(&mut window.frame_styles[index]);
-            }
-            if !clicked.is_clicked() {
-                let mut style = std::mem::take(&mut window.frame_styles[index]);
-                Self::apply_refinements(&mut style, group_hover, self_hover);
-                return style;
-            }
+        if let Some(index) = reused_index
+            && (!clicked.is_clicked() || (group_hover.is_none() && self_hover.is_none()))
+        {
+            let mut style = std::mem::take(&mut window.frame_styles[index]);
+            Self::apply_refinements(&mut style, group_hover, self_hover);
+            return style;
         }
         self.compute_style_internal(hitbox, element_state, window)
     }

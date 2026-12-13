@@ -105,10 +105,7 @@ impl DefiniteLength {
     pub fn to_pixels(self, base_size: AbsoluteLength, rem_size: Pixels) -> Pixels {
         match self {
             DefiniteLength::Absolute(size) => size.to_pixels(rem_size),
-            DefiniteLength::Fraction(fraction) => match base_size {
-                AbsoluteLength::Pixels(px) => px * fraction,
-                AbsoluteLength::Rems(rems) => rems * rem_size * fraction,
-            },
+            DefiniteLength::Fraction(fraction) => base_size.to_pixels(rem_size) * fraction,
         }
     }
 }

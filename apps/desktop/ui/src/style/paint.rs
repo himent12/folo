@@ -3,8 +3,8 @@
 
 use super::{BoxShadow, Overflow, Style};
 use crate::{
-    Background, BackgroundTag, BorderStyle, Bounds, Corners, Edges, Fill, Hsla, Pixels, Point, Quad,
-    ScaledPixels, Scene, Shadow, point,
+    Background, BackgroundTag, BorderStyle, Bounds, Corners, Edges, Fill, Hsla, Pixels, Quad, ScaledPixels,
+    Scene, Shadow, point,
 };
 use std::fmt::Debug;
 
@@ -183,11 +183,9 @@ impl Style {
             Bounds::from_corners(top.bottom_right() - point(max_bw, Pixels::ZERO), bottom.top_right());
 
         let border_color = self.border_color.unwrap_or_default();
-        let mut background = border_color;
-        background.a = 0.;
         let (scaled_radii, scaled_widths) = (corner_radii.scale(sf), border_widths.scale(sf));
-        let (faded_bg, faded_border) =
-            (Background::from(background).opacity(cx.opacity), border_color.opacity(cx.opacity));
+        let faded_bg = Background::from(Hsla { a: 0., ..border_color }).opacity(cx.opacity);
+        let faded_border = border_color.opacity(cx.opacity);
         for side in [top, right, bottom, left] {
             let clip = side.intersect(&cx.content_mask.bounds).scale(sf);
             if scaled_bounds.intersect(&clip).is_empty() {
@@ -213,10 +211,9 @@ impl Style {
         }
         let (mut min, mut max) = (bounds.origin, bounds.bottom_right());
         if self.border_color.is_some_and(|c| !c.is_transparent()) {
-            min.x += self.border_widths.left.to_pixels(rem_size);
-            max.x -= self.border_widths.right.to_pixels(rem_size);
-            min.y += self.border_widths.top.to_pixels(rem_size);
-            max.y -= self.border_widths.bottom.to_pixels(rem_size);
+            let b = self.border_widths.to_pixels(rem_size);
+            min += point(b.left, b.top);
+            max -= point(b.right, b.bottom);
         }
         let bounds = match (x_vis, y_vis) {
             (true, false) => {
@@ -236,15 +233,6 @@ pub fn svg_sprite_bounds(
     bounds: Bounds<ScaledPixels>,
     mask_size: crate::Size<crate::DevicePixels>,
 ) -> Bounds<ScaledPixels> {
-    let factor = crate::SMOOTH_SVG_SCALE_FACTOR;
-    let half = Point::new(
-        ScaledPixels::from(mask_size.width.0 as f32 / factor / 2.),
-        ScaledPixels::from(mask_size.height.0 as f32 / factor / 2.),
-    );
-    Bounds {
-        origin: bounds.center() - half,
-        size: mask_size.map(|v| ScaledPixels::from(v.0 as f32 / factor)),
-    }
-    .map_origin(|o| o.round())
-    .map_size(|s| s.ceil())
+    let size = mask_size.map(|v| ScaledPixels::from(v.0 as f32 / crate::SMOOTH_SVG_SCALE_FACTOR));
+    Bounds::centered_at(bounds.center(), size).map_origin(|o| o.round()).map_size(|s| s.ceil())
 }

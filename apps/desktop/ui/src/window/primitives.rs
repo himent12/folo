@@ -34,26 +34,20 @@ pub struct PaintQuad {
     pub border_style: BorderStyle,
 }
 
+macro_rules! quad_setters {
+    ($( $doc:literal $field:ident : $ty:ty ),* $(,)?) => {$(
+        #[doc = $doc]
+        pub fn $field(self, $field: impl Into<$ty>) -> Self { Self { $field: $field.into(), ..self } }
+    )*};
+}
+
 impl PaintQuad {
-    /// Sets the corner radii.
-    pub fn corner_radii(self, corner_radii: impl Into<Corners<Pixels>>) -> Self {
-        PaintQuad { corner_radii: corner_radii.into(), ..self }
-    }
-
-    /// Sets the border widths.
-    pub fn border_widths(self, border_widths: impl Into<Edges<Pixels>>) -> Self {
-        PaintQuad { border_widths: border_widths.into(), ..self }
-    }
-
-    /// Sets the border colour.
-    pub fn border_color(self, border_color: impl Into<Hsla>) -> Self {
-        PaintQuad { border_color: border_color.into(), ..self }
-    }
-
-    /// Sets the background.
-    pub fn background(self, background: impl Into<Background>) -> Self {
-        PaintQuad { background: background.into(), ..self }
-    }
+    quad_setters!(
+        "Sets the corner radii." corner_radii: Corners<Pixels>,
+        "Sets the border widths." border_widths: Edges<Pixels>,
+        "Sets the border colour." border_color: Hsla,
+        "Sets the background." background: Background,
+    );
 }
 
 /// A quad with everything given.
@@ -230,15 +224,14 @@ impl Window {
         let scale_factor = self.scale_factor;
         let glyph_origin = origin.scale(scale_factor);
         let is_emoji = color.is_none();
+        let variant = |v: f32, n: u8| ((v.rem_euclid(1.0) * n as f32).floor() as u8).min(n.saturating_sub(1));
         let subpixel_variant = if is_emoji {
             Point::default()
         } else {
-            Point {
-                x: ((glyph_origin.x.0.rem_euclid(1.0) * SUBPIXEL_VARIANTS_X as f32).floor() as u8)
-                    .min(SUBPIXEL_VARIANTS_X.saturating_sub(1)),
-                y: ((glyph_origin.y.0.rem_euclid(1.0) * SUBPIXEL_VARIANTS_Y as f32).floor() as u8)
-                    .min(SUBPIXEL_VARIANTS_Y.saturating_sub(1)),
-            }
+            Point::new(
+                variant(glyph_origin.x.0, SUBPIXEL_VARIANTS_X),
+                variant(glyph_origin.y.0, SUBPIXEL_VARIANTS_Y),
+            )
         };
         let params =
             RenderGlyphParams { font_id, glyph_id, font_size, subpixel_variant, scale_factor, is_emoji };
