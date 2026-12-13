@@ -50,7 +50,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
     deterministic `f64` scoring over all five `folo_api::OmniPlanObjective` variants (`NeuralReward`, `Approach`,
     `Avoid`, `AlignAxis`, `KeepVisible`), zero-shot goal switching via `set_objectives()`, fast-path skipping of
     `decode_future_head` when only `NeuralReward` is active, optional terminal `WorldValueHead` or `OmniActorCritic`
-    bootstrapping (`LegacyPool` or `GeoSpatial`, `V`-critic or `Q`-critic, with or without `SimNorm`), unified
+    bootstrapping (all feature layouts, `V`-critic or `Q`-critic, with or without `SimNorm`), unified
     single-batch mixed Policy + Exploratory rollout evaluation (`planner/mixed.rs` + `RootPolicyCache`), opt-in
     `fast_future_prior` & `fast_future_rl_features` zero-re-encode lookahead, TD-MPC2 policy-guided proposal
     trajectories (`policy_prior_fraction`), and `BeamSearch` policy prior bonuses (`policy_prior_weight`).
@@ -59,15 +59,17 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
     bounded tanh-Gaussian, with optional TD-MPC2 `SimNorm` simplex normalization) and Twin/Ensemble `SymlogTwoHot`
     distributional `V(s)` or discrete action-value `Q(s, a)` Critics (`Min` / `Mean` aggregation; `sota_for_model`
     enables `GeoSpatial` + `SimNorm-8` + sharper 65-bin `SymlogTwoHot` + discrete `Q`-critics) operating directly over
-    `FoloOmniModel`'s shared perception pyramid under either `OmniRlFeatureMode::LegacyPool` or coordinate-moment,
-    motion-dipole, quadrant, and pairwise-relational `OmniRlFeatureMode::GeoSpatial` with zero duplicate pixel encoders.
+    `FoloOmniModel`'s shared perception pyramid. Use `LegacyPool` for global features, `GeoSpatial` for
+    geometry and motion, or `ObjectRelations` for compact class positions and nearby targets.
   - **`OmniRlTrainer`** *(native, CPU + GPU + F16 AMP)*: trains directly inside `BatchedOmniRolloutEngine`
     imagination rollouts over neural rewards and/or zero-shot `OmniPlanObjective`s with survival-weighted TD(λ)
     returns, DreamerV3 5th/95th percentile `ReturnNormalizer`, PPO clipped multi-epoch reuse, Zero-Variance Exact
     Discrete Expected-Q soft policy gradients, critic-ensemble epistemic curiosity, TD-error prioritized replay,
     zero-duplicate-perception `FuturePyramid` imagination, slow-EMA target critic regularization, optional offline
     TD(λ) critic grounding & behavior-cloning anchor, periodic MPC expert distillation, and Dyna-style
-    `collect_env_episodes` (Actor or Policy-Guided `OmniPlanner` for both `LegacyPool` and `GeoSpatial`).
+    `collect_env_episodes` (Actor or Policy-Guided `OmniPlanner` for all feature layouts).
+    `OmniRlTrainConfig::ranked()` compares discrete actions from a shared replay state and trains the actor
+    on their relative rewards. Pair it with `OmniActorCriticConfig::ranked_for_model` or use `rl-train --ranked`.
   - **Unified `.folo` persistence (`folo.task = "omni-rl"`, spec v1 & v2)**: `wasm32`-clean byte IO and native atomic
     save/load/inspect preserving live Actor, live `V`/`Q` Critics, slow-EMA target Critics, `ActionSpace`, and
     `ReturnNormalizer` state with full v1 backward compatibility.
@@ -128,20 +130,21 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/engine/batched/helpers.rs](src/engine/batched/helpers.rs) | Context shape, state validation/broadcast helpers, and `broadcast_root` / `FuturePyramidReuse` `perception_plans` runners |
 | [src/engine/batched/state.rs](src/engine/batched/state.rs) | `BatchedPriorMode`, `BatchedOmniState`, `BatchedOmniStep`, and tamper-proof `FuturePyramidTag` / `PrevFutureF3Tag` provenance tags |
 | [src/planner/mod.rs](src/planner/mod.rs) | `OmniPlannerConfig` (`fast_future_prior`, `fast_future_rl_features`) and `OmniPlanner` with zero-shot objective switching, `OmniActorCritic` policy guidance, and warm-start shifting |
-| [src/planner/mixed.rs](src/planner/mixed.rs) | Unified single-batch mixed Policy + Exploratory rollout evaluator (`evaluate_mixed_omni_trajectories`), `B = 1` `RootPolicyCache`, and mode-aware `FuturePyramid` RL feature extractors (`LegacyPool` & `GeoSpatial`) |
+| [src/planner/mixed.rs](src/planner/mixed.rs) | Unified single-batch mixed Policy + Exploratory rollout evaluator (`evaluate_mixed_omni_trajectories`), `B = 1` `RootPolicyCache`, and mode-aware `FuturePyramid` RL feature extractors |
 | [src/planner/objectives.rs](src/planner/objectives.rs) | `ObjectAwareBranchScorer` validating and scoring `folo_api::OmniPlanObjective` in `f64` |
 | [src/planner/scoring.rs](src/planner/scoring.rs) | Discounted survival-weighted accumulator, `NeuralReward` fast path, `WorldValueHead` / `OmniActorCritic` (`V` & `Q`) terminal bootstrapping, and policy validation |
 | [src/planner/tree.rs](src/planner/tree.rs) | `Exhaustive` and policy-guided `BeamSearch` (in-place `select_branches` + chunked) tree-search planners |
 | [src/planner/sampling.rs](src/planner/sampling.rs) | TD-MPC2 policy-guided `Cem` and `Mppi` sampling-based trajectory optimization planners and warm-start shifting |
 | [src/rl/mod.rs](src/rl/mod.rs) | Native DreamerV3 / TD-MPC2 / PPO / Expected-Q Imagination Actor-Critic module exports |
 | [src/rl/config/mod.rs](src/rl/config/mod.rs), [src/rl/config/train.rs](src/rl/config/train.rs) | `OmniRlFeatureMode`, `OmniActorCriticConfig` (`sota_for_model` with 65-bin `SymlogTwoHot`), `OmniCriticAgg`, and native `OmniRlTrainConfig` (`sota()`), `OmniRlTrainReport`, `OmniCollectReport` |
-| [src/rl/features.rs](src/rl/features.rs) | `OmniRlFeatures` and zero-duplicate-CNN `LegacyPool` & `GeoSpatial` feature extraction (`ctx`, `state`, `batched_state`, `future`) |
+| [src/rl/features.rs](src/rl/features.rs) | `OmniRlFeatures` and zero-duplicate-CNN `LegacyPool`, `GeoSpatial` and `ObjectRelations` feature extraction (`ctx`, `state`, `batched_state`, `future`) |
 | [src/rl/dist.rs](src/rl/dist.rs) | `OmniPolicyDist` (DreamerV3 unimix categorical & bounded tanh-Gaussian log-prob, Jacobian, entropy, sampling) |
 | [src/rl/model/mod.rs](src/rl/model/mod.rs), [src/rl/model/nets.rs](src/rl/model/nets.rs) | `OmniPolicyHead`, `OmniCriticNet`, `OmniCriticEnsemble`, `OmniQCriticNet`, `OmniQCriticEnsemble`, `simnorm`, `expected_q_actor_loss`, `OmniActorCritic`, and sub-ms `select_action` |
 | [src/rl/model/offline.rs](src/rl/model/offline.rs) | Distill fully scored action tables into the actor and Q critics, fold fixed input normalization into an independent checkpoint |
 | [src/rl/returns.rs](src/rl/returns.rs) | Survival-weighted `compute_imagination_lambda_returns`, `compute_survival_weights`, and DreamerV3 `ReturnNormalizer` |
 | [src/rl/io.rs](src/rl/io.rs) | `.folo` (`folo.task = "omni-rl"`, v1 & v2) `wasm32`-clean byte IO and native save/load/inspect |
 | [src/rl/episodes.rs](src/rl/episodes.rs), [src/rl/episodes/tests.rs](src/rl/episodes/tests.rs) | Native `OmniRlEpisode` dataset encoding, reset-safe context/history packing, cached feature extraction, and unit tests |
+| [src/rl/trainer/ranking.rs](src/rl/trainer/ranking.rs) | Discrete action proposals, survival-weighted group targets and conditional policy loss |
 | [src/rl/trainer/mod.rs](src/rl/trainer/mod.rs), [src/rl/trainer/imagination.rs](src/rl/trainer/imagination.rs), [src/rl/trainer/updates.rs](src/rl/trainer/updates.rs) | Native `OmniRlTrainer` (imagination rollouts, `FuturePyramid` features, TD(λ) V/Q critics, PPO / Expected-Q, curiosity, PER, MPC distillation, offline grounding, BC, Dyna `collect_env_episodes`) |
 | [src/io.rs](src/io.rs) | `.folo` (`folo.task = "omni"`) weights, byte IO, inspect, and F16 export |
 | [src/objective/config.rs](src/objective/config.rs) | `OmniObjectiveConfig`, `OmniObjectiveConfig::sota()`, and `OmniObjectiveConfig::sota_v2()` hyperparameters & validation |
@@ -177,4 +180,5 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [tests/train/main.rs](tests/train/main.rs) | Multi-task objective gradient checks, Laplacian/Straight-Flow/JEPA/corruption losses (`objective_and_losses.rs`), causal high-`t` calibration & self-perceptual isolation (`causal_and_perceptual.rs`), joint/vision/self-supervised training, BPTT, bit-exact resume & GPU F16 AMP (`trainer_core.rs`), freeze-encoder, co-training & rectangular vision (`co_train_and_rect.rs`), `into_best_model` & validation edges (`best_and_val.rs`), latent trainer & `vision_transfer` (`latent_and_transfer.rs`), and fast pipeline parity & `rare_class_oversample` (`fast_parity_and_rare.rs`) |
 | [tests/trainer_and_rl_perf/main.rs](tests/trainer_and_rl_perf/main.rs) | Native GPU `F16` `index_select_backward` / `gather_backward` parity & finite-diff checks, `OmniTrainer` `u8` GPU upload / `add_owned` / shortcut+Straight-Flow dedup / isolated private-`GpuContext` `vram_stats()` stability, and `OmniRlTrainer` + `OmniPlanner` batched deferred readback parity (`rl_planner_deferred.rs`, covering partial chunks, `action_repeat = 2`, `value_weight = 0.0`, and `F16` odd-length `B = 1, H = 3` tensors) |
 | [benches/omni_speed.rs](benches/omni_speed.rs) | GPU/CPU inference microbenchmarks (`detect_image`, `OmniRolloutEngine`, `TemporalDetectEngine`, `BatchedOmniRolloutEngine`, `OmniPlanner`) vs standalone `folo-vision` & `folo-world` baselines |
+| [benches/omni_rl.rs](benches/omni_rl.rs) | Matched actor training and real-environment reward on Arena, Breakout and Pong |
 | [benches/omni_train_speed.rs](benches/omni_train_speed.rs) | GPU/CPU training throughput & validation microbenchmarks (`Joint` F32 & AMP, `64×64` & `128×128`, `bptt=1/2`, Self-Forcing, perceptual, `grad_accum`, in-loop validation) |

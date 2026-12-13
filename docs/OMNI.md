@@ -344,7 +344,7 @@ candidate proposals (`policy_prior_fraction`, default `0.25` when an `OmniActorC
 `FoloOmniModel` / `LatentOmniModel` imagination rollouts (`BatchedOmniRolloutEngine`) with zero duplicate CNN pixel
 encoders:
 
-- **Shared perception & memory features (`OmniRlFeatures`, `OmniRlFeatureMode`):** supports both `LegacyPool` (global
+- **Shared perception & memory features (`OmniRlFeatures`, `OmniRlFeatureMode`):** supports `LegacyPool` (global
   GAP/GMP pooling over `n3`, `s3`, `|delta_n3|`, `n5`, and optional `memory`) and SOTA **`GeoSpatial`** (default in
   `OmniActorCriticConfig::sota_for_model`, CLI `--feature-mode geospatial`), which adds **squared-saliency mass-gated
   spatial moments** (`s3^2 / (sum(s3^2) + eps)`) for 2-D `(x, y)` centroids and spreads per class saliency channel,
@@ -368,7 +368,7 @@ encoders:
   from `OmniPlanner`, slow-target critic regularization + optional offline real-dataset TD(λ) grounding
   (`offline_critic_weight`), optional behavior-cloning anchor (`bc_weight`), fast SOTA LRs (`critic_lr = 2e-3`,
   `actor_lr = 5e-4`, `critic_ema_tau = 0.05`), and Dyna-style online rollouts via `collect_env_episodes` (Actor or
-  Policy-Guided `OmniPlanner` across both `LegacyPool` and `GeoSpatial` policies).
+  Policy-Guided `OmniPlanner` across all three feature layouts).
 - **Real replay.** The trainer encodes each recorded frame once when adding an episode. It reuses the
   same features for motion and optional object scoring. A transition at `t` uses the action at `t`
   and scores the frame at `t + 1`. For logged actions the Q critics use one-step Expected SARSA,
@@ -414,6 +414,89 @@ deterministically in `f64`:
 | `AlignAxis { actor_class, target_class, axis, weight }` | `align-axis:<actor>:<target>:<x\|y>[:weight]` | `weight * (1 - abs(actor_coord - target_coord))` along `x` or `y` |
 | `KeepVisible { class_name, bonus }` | `keep-visible:<class>[:bonus]` | `+bonus` whenever at least one instance of `class_name` is detected |
 | *(planner survival penalty)* | `survive[:weight]` | CLI shorthand adding `weight` (default `1.0`) to `terminal_penalty` on predicted `done_prob` |
+
+### Ranking discrete actions from the same state
+
+Use `folo omni rl-train --ranked` with a trained detector when the right action depends on nearby objects.
+For example, an actor chasing a target can compare going left, going right and waiting from the same frame.
+
+```sh
+folo omni rl-train --ranked --weights ./runs/arena-omni/weights/best.folo --dataset ./arena-omni \
+  --output ./runs/arena-omni/ranked.folo --iterations 200 --amp \
+  --objective neural-reward --objective approach:player:star:0.55 --objective avoid:player:obstacle:0.16:0.25
+```
+
+In Rust, pair `OmniActorCriticConfig::ranked_for_model` with `OmniRlTrainConfig::ranked()`.
+The preset uses a 128-wide actor, discrete Q critics, 48 branches, two imagined steps, discount 0.95
+and an imitation weight of 0.1. Use `--bc-weight 0` if the logged actions are unsuitable for imitation.
+Each group contains three distinct actions sampled uniformly without replacement, or both actions
+for a binary policy. The batch size must be a multiple of the group size. With the defaults, each
+update samples 16 real states in a game with at least three actions. Training keeps one replay
+priority per sampled state, averaging the absolute TD errors across its branches.
+
+**How the comparison works.** After the first action, each branch follows the actor. The branches
+share world noise and use the same random quantile to sample their respective action distributions.
+For branch `i`, let `G_i` be its discounted sum of predicted rewards, weighted by the probability of
+reaching each step. There is no critic bootstrap in this comparison. The separate Q update keeps
+its TD(λ) targets.
+
+- Compute `a_i = max(G_i - mean(G), 0)` within a group. Normalize the positive values to sum to one.
+- Let `d = max(G) - min(G)`. Weight the group by `d / (d + mean_batch(d) / 4)`. An exact tie gives
+  zero loss. An offset common to the group's returns or a positive rescaling of the whole batch
+  leaves these labels unchanged.
+- Minimize cross-entropy against the policy conditioned on the sampled actions. Add 0.05 times
+  the usual Expected-Q actor loss, including its entropy term, plus any configured imitation losses.
+
+**What the actor sees.** `--feature-mode relations` selects `OmniRlFeatureMode::ObjectRelations`.
+It keeps each class's position, spread and four quadrant means. The class map uses all three
+detector levels. This matters for objects such as a wide paddle that may disappear at stride 8.
+Starting at the coarsest level, upsample by nearest neighbor, multiply by
+`0.5 × 0.01 / (0.01 + peak_fine)` per class, and take the maximum with the next finer map.
+Halving the score compensates for copying a cell four times before squaring. The remaining factor
+keeps a confident fine location from being diluted by coarser evidence.
+
+To estimate the direction from class `i` to `j`, weight each location `x` on the normalized
+`[-1, 1]` grid by `s_j(x)^2 / (0.08 + ||x - center_i||²)^2`. Take the weighted mean displacement
+from `center_i`. Combine that estimate with the negated reverse direction. Weight each anchor
+by `1 / (0.02 + variance_x + variance_y)`
+so a scattered class has less influence as an anchor. Let `g_i = max(s_i) / (max(s_i) + 0.1)` and
+`r` be the length of the combined displacement. The policy gets `3 g_i g_j (dx, dy, r) / (0.1 + r)`
+for every pair among the first 12 classes. Four classes give 50 inputs. The layout omits backbone,
+motion and memory pools. It depends on useful class maps and can lose information when velocity
+or background cues matter.
+
+The checkpoint stores the layout as `object_relations` in the existing v2 policy format. Load it with
+a build that supports that layout. The ranking objective is training-only. Pass `--ranked` again to
+continue ranking with `--resume`. The saved policy can act greedily without any rollouts.
+
+For greedy control use `OmniActorCritic::select_action` or `select_actions_batched` with
+`greedy = true`. These run the actor evaluated below. With Q critics, `OmniReflexRunner` returns
+action values in `policy_scores` (`is_q_values = true`). Their argmax can differ from the actor's
+choice because only the actor learns the ranking objective.
+
+**Measure the policy.** Run `cargo bench -p folo-omni --bench omni_rl -- arena /path/to/arena-nano.folo`
+on an AMP-capable GPU. The benchmark also accepts `breakout` and `pong`. Supply a matching 64×64 pixel
+world with four context frames, discrete actions and no recurrent memory. It generates mixed-policy
+replay, trains both controllers with the same rollout budget and reports real episode returns as JSON.
+Evaluation uses 256 fresh starts with three common warm-up actions and up to 48 scored decisions.
+The controller receives only pixels. Environment rewards determine the score.
+
+In a local run on an RTX 4080 SUPER (optimized dev build, AMP and tensor cores), each game had one
+frozen Nano world trained for 12 epochs with the joint objective. Four policy seeds shared the same
+256 evaluation starts (seed `1947421`). The baseline used `GeoSpatial`, SimNorm-8 and Expected-Q. Both methods had the
+same 128-unit width, 200 updates, 48 branches, two steps, 0.1 imitation weight, mixed replay with
+`expert_prob = 0.45`, and task-specific object objectives alongside neural reward.
+
+| Game | Uniform random | Matched baseline | Ranked | Scripted expert |
+| --- | ---: | ---: | ---: | ---: |
+| Arena | 0.43 | 0.28 | **4.18** | 4.61 |
+| Breakout | 0.68 | 0.90 | **2.59** | 2.80 |
+| Pong | −0.89 | −1.40 | **2.00** | 2.00 |
+
+Values are mean episode returns. The scripted expert sees simulator state. Ranking and the new
+feature layout changed together, and the gains held for each of the four controller seeds. The
+test does not measure variation across world models. Median training time per 200 updates was
+17.2–18.4 s across games and methods, excluding preparation and evaluation.
 
 ## CLI quickstart (`folo omni`)
 

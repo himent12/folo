@@ -477,9 +477,9 @@ pub struct OmniPlanAndStepOutput {
 pub struct OmniPolicyInfo {
     /// Always `"folo-omni-rl"`.
     pub family: String,
-    /// Schema revision (`1` for legacy `LegacyPool` + `V`-critic, `2` for `GeoSpatial` / `SimNorm` / `Q`-critic).
+    /// Schema revision (`1` for legacy `LegacyPool` + `V`-critic, `2` for non-legacy features, `SimNorm` or `Q` critics).
     pub spec: u32,
-    /// RL perception feature pooling layout (`"legacy_pool"` or `"geo_spatial"`).
+    /// RL perception feature pooling layout (`"legacy_pool"`, `"geo_spatial"` or `"object_relations"`).
     pub feature_mode: OmniRlFeatureMode,
     /// Input feature dimension expected by the Actor and Critic MLPs.
     pub feature_dim: usize,

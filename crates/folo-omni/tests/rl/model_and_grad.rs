@@ -133,6 +133,31 @@ fn feature_extraction_geospatial_moments_zero_init_and_twohot_parity() {
             && gv[off + 1].abs() < 1e-6
     );
 
+    // The two targets have a centroid to the right of the anchor. The nearer
+    // target is to its left, so the local relation must point left. Class 2 is absent.
+    let mut s3 = vec![0.0_f32; nc * 16];
+    for i in [5, 16 + 4, 16 + 7] {
+        s3[i] = 1.0;
+    }
+    let mut local = ctx.clone();
+    local.s3 = Tensor::from_vec(s3, [1, nc, 4, 4]).unwrap();
+    local.s4 = Tensor::zeros([1, nc, 2, 2]);
+    local.s5 = Tensor::zeros([1, nc, 1, 1]);
+    let f = extract_rl_features_from_ctx_mode(&local, None, OmniRlFeatureMode::ObjectRelations).unwrap();
+    let values = f.as_tensor().to_vec::<f32>().unwrap();
+    assert_eq!(values.len(), 8 * nc + 3 * pairs);
+    assert!(values[8 * nc] < -1.0);
+    for row in values[8 * nc..].chunks_exact(pairs) {
+        assert_eq!(&row[1..], &[0.0, 0.0]);
+    }
+    // Class 2 is visible only in the bottom right of P4, as with a wide paddle.
+    let mut s4 = vec![0.0_f32; nc * 4];
+    s4[2 * 4 + 3] = 1.0;
+    local.s4 = Tensor::from_vec(s4, [1, nc, 2, 2]).unwrap();
+    let f = extract_rl_features_from_ctx_mode(&local, None, OmniRlFeatureMode::ObjectRelations).unwrap();
+    let v = f.as_tensor().to_vec::<f32>().unwrap();
+    assert!(v[2] > 0.5 && v[nc + 2] > 0.5 && v[8 * nc] < -1.0);
+
     for (size, nc_c, mem_ch) in [([32, 32], 1usize, 0usize), ([32, 32], 15, 8), ([64, 64], 4, 4)] {
         let mcfg = tiny_disc_cfg(size, nc_c, 2, 4).with_memory_channels(mem_ch);
         let m = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(17 + nc_c as u64)).unwrap();
@@ -507,6 +532,10 @@ fn gpu_vs_cpu_parity_legacy_and_geospatial_q_critic() {
             (ac_cpu.forward_actor(fc.as_tensor()).unwrap(), ac_gpu.forward_actor(fg.as_tensor()).unwrap());
         assert_close(&dg.entropy().unwrap(), &dc.entropy().unwrap(), 3e-3, 3e-3, "entropy");
         if sota {
+            let layout = OmniRlFeatureMode::ObjectRelations;
+            let cpu = extract_rl_features_from_state_mode(ec.omni_model(), ec.state(), layout).unwrap();
+            let gpu = extract_rl_features_from_state_mode(eg.omni_model(), eg.state(), layout).unwrap();
+            assert_close(gpu.as_tensor(), cpu.as_tensor(), 3e-3, 3e-3, "object relations");
             let (qc, qg) = (
                 ac_cpu.predict_q_values(fc.as_tensor()).unwrap(),
                 ac_gpu.predict_q_values(fg.as_tensor()).unwrap(),

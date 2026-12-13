@@ -334,7 +334,7 @@ const tempOut = await omni.detectNext(imageData, undefined, undefined, 1, {
 // 5. Optional v1/v2 OmniActorCritic policy (`folo.task = "omni-rl"`) + Policy-Guided Object-Aware MPC
 //    (requires `{ backend: "cpu" }` on wasm32; inspect `omni.info().supportsPlanning`):
 if (info.supportsPlanning) {
-  const policyInfo = omni.loadPolicyFromBytes(policyBytes); // v1 LegacyPool or v2 GeoSpatial + SimNorm + Q-Critic
+  const policyInfo = omni.loadPolicyFromBytes(policyBytes); // v1 LegacyPool or v2, including ObjectRelations
   if (omni.hasPolicy()) {
     const greedyAction = omni.selectPolicyAction(true);     // direct policy inference (WorldActionValue)
     void greedyAction;
@@ -430,10 +430,11 @@ Options (`FoloOmniLoadOptions`, all optional; unknown fields are ignored):
   planner loop — inspect `omni.info().supportsPlanning` at runtime (`true` on CPU and native GPU, `false` on `wasm32`
   WebGPU) and load with `{ backend: "cpu" }` when in-browser planning is needed.
 - `omni.loadPolicyFromBytes(bytes) → FoloOmniPolicyInfo`: loads a v1 (`LegacyPool + V-critic`) or v2
-  (`GeoSpatial + SimNorm + Q-critic`) `folo.task = "omni-rl"` policy from a `Uint8Array` or `ArrayBuffer`, validates
+  (including `GeoSpatial` and `ObjectRelations`) `folo.task = "omni-rl"` policy from a `Uint8Array` or `ArrayBuffer`, validates
   feature dimension and action space compatibility without clobbering any previously loaded policy on error, attaches
   the policy to this runtime and any cached planner, and returns
   `{ family, spec, featureMode, featureDim, hiddenDim, numLayers, numCritics, simnormGroups, useQCritic, twohotBins, actionSpace }`.
+  `featureMode` is `legacy_pool`, `geo_spatial` or `object_relations`.
 - `omni.clearPolicy() → void`: detaches any currently loaded `omni-rl` policy from this runtime and cached planner.
 - `omni.hasPolicy() → boolean`: returns `true` when an `omni-rl` policy is currently attached.
 - `omni.selectPolicyAction(deterministic?, seed?) → WorldActionValue`: selects an action directly from the attached

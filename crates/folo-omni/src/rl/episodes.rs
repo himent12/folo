@@ -14,7 +14,7 @@ use crate::model::FoloOmniModel;
 use crate::planner::ObjectAwareBranchScorer;
 
 use super::config::{OmniRlFeatureMode, OmniRlTrainConfig};
-use super::features::extract_rl_features_from_parts;
+use super::features::{extract_rl_features_from_parts, policy_class_map};
 use super::model::OmniActorCritic;
 
 const PRIORITY_EPS: f32 = 1e-3;
@@ -341,7 +341,7 @@ pub(crate) fn build_cached_episode(
             let inputs = omni.encoder.forward_neck_inputs_opt(&frames, false)?;
             let neck = omni.neck.forward_from_inputs(&inputs)?;
             drop(inputs);
-            let mut cls3 = None;
+            let mut cls_maps = None;
             if let Some(scored) = &mut rewards {
                 // A logged transition t is scored on its successor frame t + 1.
                 let skip = usize::from(start == 0);
@@ -349,11 +349,10 @@ pub(crate) fn build_cached_episode(
                 let zeros = [0.0; 32];
                 let raw = episode.rewards.as_ref().map_or(&zeros[..range.len()], |r| &r[range]);
                 let detections = if scorer.needs_detections() {
-                    let (head, [p3, _, _]) =
-                        omni.detect_head.forward_with_cls_maps_mode(&neck, pixel_hw, true)?;
-                    // Policies always consume the one-to-many class map, even when scoring O2O boxes.
+                    let (head, maps) = omni.detect_head.forward_with_cls_maps_mode(&neck, pixel_hw, true)?;
+                    // Policies always consume the one-to-many class maps, even when scoring O2O boxes.
                     if omni.detect_head.head_mode() == HeadMode::O2m {
-                        cls3 = Some(p3);
+                        cls_maps = Some(maps);
                     }
                     Some(head.detections(&cfg.nms, cfg.iou_alpha)?)
                 } else {
@@ -363,11 +362,7 @@ pub(crate) fn build_cached_episode(
                 let values = scorer.score_batch(dets, pixel_hw, raw)?;
                 scored.extend(checked_scores_to_f32(&values)?);
             }
-            let s3 = match cls3 {
-                Some(logits) => logits,
-                None => omni.detect_head.forward_p3_cls_map(&neck.n3)?,
-            }
-            .sigmoid()?;
+            let s3 = policy_class_map(omni, &neck, cls_maps.as_ref(), feature_mode)?;
             let delta = if model.context_len > 1 {
                 let base = start.saturating_sub(1);
                 let indices: Vec<_> =

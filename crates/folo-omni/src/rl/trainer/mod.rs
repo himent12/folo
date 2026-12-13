@@ -1,6 +1,7 @@
 //! Native DreamerV3 / TD-MPC2 / PPO / Expected-Q Imagination Actor-Critic trainer ([`OmniRlTrainer`]).
 
 mod imagination;
+mod ranking;
 mod updates;
 
 use folo_core::rng::Rng;
@@ -115,6 +116,20 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             mcfg.action
         );
         validate_action_space_compat(&mcfg.action, &action_space, "OmniRlTrainer::from_episodes")?;
+        if train_cfg.rank_actions {
+            let group = train_cfg.action_group_size(&action_space);
+            if !actor_critic.config().use_q_critic || group < 2 {
+                return Err(OmniError::Invalid(
+                    "ranked rollouts require a discrete Q critic and at least two actions".into(),
+                ));
+            }
+            if !train_cfg.batch_size.is_multiple_of(group) {
+                return Err(OmniError::Invalid(format!(
+                    "ranked rollouts require batch_size ({}) to be a multiple of {group}",
+                    train_cfg.batch_size
+                )));
+            }
+        }
 
         let scorer =
             ObjectAwareBranchScorer::new(train_cfg.objectives.clone(), &mcfg.class_names, mcfg.num_classes)?;
@@ -188,7 +203,11 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             train_cfg.batch_size,
             mix_seed(&[train_cfg.seed, 0x524C_524F]),
         )?;
-        rollout_engine.set_noise_mode(BatchedNoiseMode::Independent);
+        rollout_engine.set_noise_mode(if train_cfg.rank_actions {
+            BatchedNoiseMode::Shared
+        } else {
+            BatchedNoiseMode::Independent
+        });
 
         let actor_opt = AdamW::new(StandardGroups::from_module(&actor_critic.actor).into_groups(
             train_cfg.actor_lr,

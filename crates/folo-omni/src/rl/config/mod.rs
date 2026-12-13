@@ -53,8 +53,8 @@ pub const DEFAULT_RL_SIMNORM_GROUPS: usize = 8;
 /// imagination RL runs while preserving the full `±4.85e8` symlog return range.
 pub const DEFAULT_RL_SOTA_TWOHOT_BINS: usize = 65;
 
-/// Maximum number of leading detection classes included in [`OmniRlFeatureMode::GeoSpatial`]
-/// pairwise relational geometry (`0 <= i < j < min(num_classes, 12)`).
+/// Maximum number of leading detection classes used for pairwise geometry by
+/// [`OmniRlFeatureMode::GeoSpatial`] and [`OmniRlFeatureMode::ObjectRelations`] (`0 <= i < j < min(num_classes, 12)`).
 pub const MAX_GEOSPATIAL_PAIRWISE_CLASSES: usize = 12;
 
 /// Spatial feature pooling layout extracted from [`crate::FoloOmniModel`]'s shared perception
@@ -78,6 +78,9 @@ pub enum OmniRlFeatureMode {
     /// - mass-gated pairwise relational geometry `(m_i * m_j * dx, m_i * m_j * dy, m_i * m_j * dist)`
     ///   for every class pair `0 <= i < j < min(num_classes, 12)` (`3 * K * (K - 1) / 2`).
     GeoSpatial,
+    /// Class positions, spread and quadrants across detector levels plus proximity-weighted
+    /// directions between classes. Omits pooled backbone channels and recurrent memory.
+    ObjectRelations,
 }
 
 /// Ensemble aggregation rule across distributional critic value estimates `V_k(s)` or `Q_k(s, a)`.
@@ -176,8 +179,7 @@ impl OmniActorCriticConfig {
     }
 
     /// Compute the exact RL state feature dimension extracted from a [`crate::FoloOmniModel`]
-    /// configured with `model_cfg` under `mode` ([`OmniRlFeatureMode::LegacyPool`] or
-    /// [`OmniRlFeatureMode::GeoSpatial`]).
+    /// configured with `model_cfg` under the selected pooling layout.
     pub const fn feature_dim_for_model_mode(model_cfg: &OmniModelConfig, mode: OmniRlFeatureMode) -> usize {
         let spec = model_cfg.scale.spec();
         let cn3 = spec.neck[0];
@@ -186,6 +188,7 @@ impl OmniActorCriticConfig {
         let legacy = 3 * cn3 + 2 * nc + 2 * cn5 + 2 * model_cfg.memory_channels;
         match mode {
             OmniRlFeatureMode::LegacyPool => legacy,
+            OmniRlFeatureMode::ObjectRelations => 8 * nc + 3 * Self::geospatial_pairwise_count(nc),
             OmniRlFeatureMode::GeoSpatial => {
                 let pairs = Self::geospatial_pairwise_count(nc);
                 // moments(s3): 4*nc, motion_dipoles(delta_n3): 3*cn3,
@@ -239,6 +242,18 @@ impl OmniActorCriticConfig {
         }
     }
 
+    /// Compact controller for ranking discrete first actions in object-centric scenes.
+    pub fn ranked_for_model(model_cfg: &OmniModelConfig) -> Self {
+        let feature_mode = OmniRlFeatureMode::ObjectRelations;
+        Self {
+            feature_dim: Self::feature_dim_for_model_mode(model_cfg, feature_mode),
+            feature_mode,
+            hidden_dim: 128,
+            simnorm_groups: 0,
+            ..Self::sota_for_model(model_cfg)
+        }
+    }
+
     builder_setters! {
         /// Override the feature width directly (e.g. for standalone synthetic feature tests).
         with_feature_dim(feature_dim: usize);
@@ -280,8 +295,10 @@ impl OmniActorCriticConfig {
             "folo-omni-rl-f{}h{}l{}k{}-{}",
             self.feature_dim, self.hidden_dim, self.num_layers, self.num_critics, act
         );
-        if self.feature_mode == OmniRlFeatureMode::GeoSpatial {
-            s.push_str("-geo");
+        match self.feature_mode {
+            OmniRlFeatureMode::LegacyPool => {}
+            OmniRlFeatureMode::GeoSpatial => s.push_str("-geo"),
+            OmniRlFeatureMode::ObjectRelations => s.push_str("-rel"),
         }
         if self.simnorm_groups > 0 {
             s.push_str(&format!("-sn{}", self.simnorm_groups));

@@ -99,6 +99,26 @@ fn omni_rl_train_sota_geospatial_q_critic_fast_plan_detect_and_rollout() {
     assert_near(&rl_sota["critic_lr"], 2e-3, 1e-12);
     assert!(sota_policy.is_file());
 
+    // The ranked preset overrides clap defaults but keeps an explicit rollout budget.
+    let ranked = cmd_ok(
+        &[
+            "omni",
+            "rl-train",
+            "--weights",
+            s(&model),
+            "--dataset",
+            s(&ds),
+            "--output",
+            s(&dir.join("ranked.folo")),
+        ],
+        "--ranked --iterations 1 --batch-size 3 --no-amp --seed 5 --device cpu",
+    );
+    assert_match(
+        &ranked,
+        json!({"ranked": true, "feature_mode": "relations", "use_q_critic": true,
+            "batch_size": 3, "horizon": 2, "hidden_dim": 128, "simnorm_groups": 0}),
+    );
+
     let rl_lr = cmd_ok(
         &[
             "omni",
