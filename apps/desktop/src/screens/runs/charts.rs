@@ -297,7 +297,7 @@ impl FoloApp {
                 .into_any_element()
         };
         let card = |title: &str, sub: &str, extra: AnyElement, chart: AnyElement| {
-            panel(&t).grow_min0().child(chart_section(&t, title, sub, extra, chart, short))
+            panel(&t).grow_min0().child(chart_section(&t, title, sub, None, extra, chart, short))
         };
         let custom_card = |head: folo_ui::Div,
                            leg: AnyElement,

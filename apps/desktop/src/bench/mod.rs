@@ -225,6 +225,7 @@ pub struct BenchState {
     pub early_entries: HashMap<String, Vec<BenchEntry>>,
     pub early_loops: HashMap<String, Vec<BenchLoop>>,
     pub reloading: HashMap<(String, Reload), bool>,
+    pub refresh_failures: HashSet<(String, Reload)>,
     pub agents: Load<Vec<LabelAgent>>,
     pub jobs: Load<Vec<LabelJob>>,
     pub entry_images: HashMap<(String, String), EntryImages>,

@@ -167,7 +167,7 @@ export default function Playground() {
     inference: { config: () => inf.config.get(), restore: inf.restore }, conf, iou, maxDet, perClassConf, classes: () => classes.get(),
     onRestorePerClassOrigin: (origin) => { if (origin.modelId) { lastModelId = origin.modelId; lastModelClasses = origin.classes; } },
     labels, scores, truth, hidden, compare: cmp.compare, modelB: () => cmp.modelBId.get() ?? cmp.pickedModelB.get(),
-    pickModelB: (id) => cmp.pickedModelB.set(id), compareView: cmp.compareView, setSource, choose,
+    pickModelB: (id) => cmp.pickedModelB.set(id), compareView: cmp.compareView, setSource, setFiles, choose,
     model: () => modelId.get() ?? queryModel.get() ?? null, pickModel: (id) => pickedModel.set(id), onModelUrl: (write) => (late.syncModelUrl = write),
   });
 

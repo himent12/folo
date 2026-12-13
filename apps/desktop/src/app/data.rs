@@ -718,6 +718,7 @@ impl FoloApp {
                         }
                         if tick.is_multiple_of(50) {
                             this.poll_lists(cx);
+                            this.ensure_overview_work(true, cx);
                             if this.instance_alive() || this.instances_missing() {
                                 this.refresh_instances(cx);
                             }

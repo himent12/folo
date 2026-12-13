@@ -14,7 +14,7 @@ impl FoloApp {
         let t = theme(cx);
         if self.store.runs.is_loading() {
             let hero_h = hero_height(window);
-            let pad_y = if hero_h < 120. { 12. } else { 16. };
+            let pad_y = if hero_h < 140. { 12. } else { 16. };
             let chart = vstack(4.)
                 .child(div().h(px(20.)).w(px(120.)).child(skeleton(&t, "hero-chart-title")))
                 .child(div().mt(px(2.)).h(px(18.)).w(px(220.)).child(skeleton(&t, "hero-chart-legend")))
@@ -37,7 +37,7 @@ impl FoloApp {
                     ))
                     .child(chart.grow().pad_xy(16., pad_y).rule_l(&t))
             } else {
-                vstack(if hero_h < 120. { 8. } else { 16. })
+                vstack(if hero_h < 140. { 8. } else { 16. })
                     .pad_xy(16., pad_y)
                     .child(div().grid().grid_cols(4).children((0..4).map(|c| {
                         div()

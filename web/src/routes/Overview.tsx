@@ -1,17 +1,19 @@
 // Overview (`#/`): live run, activity, recent runs, best models, datasets, and first-run onboarding.
 import Activity from '$icons/activity';
 import ArrowRight from '$icons/arrow-right';
+import ImagePlus from '$icons/image-plus';
 import Images from '$icons/images';
 import Plus from '$icons/plus';
 import RefreshCwOff from '$icons/refresh-cw-off';
 import WifiOff from '$icons/wifi-off';
-import { computed, css, effect, For, Key, onCleanup, signal, tick } from 'fw';
+import { computed, css, effect, For, Key, MediaQuery, onCleanup, signal, tick } from 'fw';
 import { readDatasets } from '$lib/api/datasetReads';
 import { asOf, Now } from '$lib/api/freshness';
 import { hub } from '$lib/api/index';
 import { modelsResource } from '$lib/api/models';
 import { Resource } from '$lib/api/resource';
 import type { Dataset, Run } from '$lib/api/types';
+import { media } from '$lib/design/tokens';
 import { count } from '$lib/format';
 import { href } from '$lib/router';
 import { runDatasetLabel } from '$lib/runDataset';
@@ -26,6 +28,7 @@ import Panel from '$lib/ui/Panel';
 import Skeleton from '$lib/ui/Skeleton';
 import DatasetCard, { DatasetCardSkeleton } from './datasets/DatasetCard';
 import type { ListedDataset } from './datasets/problem';
+import { openPlaygroundImage } from './playground/openImage';
 import FirstStepAction, { refreshOnDatasetChange } from './firstStep';
 import BestModels from './overview/BestModels';
 import { Onboard, Reconnect } from './overview/GettingStarted';
@@ -48,6 +51,10 @@ function DatasetsPanel(props: { datasets: Resource<ListedDataset[]> }) {
 
 export default function Overview() {
   setCrumbs({ label: 'Overview' });
+  const phone = new MediaQuery(media.phone, false);
+  let picker!: HTMLInputElement;
+  let pickerEpoch = 0;
+  const browse = () => { pickerEpoch = hub.epoch; picker.click(); };
 
   const runs = new Resource((s) => hub.api.runs(s), { poll: 5000, startFrom: () => watched.source });
   const models = modelsResource(), datasets = new Resource(readDatasets), system = new Resource((s) => hub.api.system(s));
@@ -124,7 +131,22 @@ export default function Overview() {
     <Page
       title="Overview"
       sub={facts.get() ? () => <span class="facts num">{facts.get()}</span> : undefined}
-      actions={fresh.get() || down.get() ? undefined : () => <FirstStepAction noDatasets={noDatasets.get()} primary />}
+      actions={fresh.get() || down.get() ? undefined : () => (
+        <>
+          {!phone.current && models.data?.length ? (
+            <>
+              <input type="file" accept="image/*" ref={(e) => (picker = e)} class="sr-only" tabindex={-1} aria-hidden="true"
+                onchange={(e) => {
+                  const file = e.currentTarget.files?.[0];
+                  e.currentTarget.value = '';
+                  if (file && pickerEpoch === hub.epoch) openPlaygroundImage(file);
+                }} />
+              <Button icon={ImagePlus} onclick={browse} title="Run a model in Playground using your current inference settings">Open image</Button>
+            </>
+          ) : null}
+          <FirstStepAction noDatasets={noDatasets.get()} primary />
+        </>
+      )}
     >
       {fresh.get() ? (
         <><Onboard system={system.data} systemError={system.error} published={!!models.data?.length} /> <AlsoRunning system={system.data} /></>

@@ -83,7 +83,7 @@ pub(super) fn choice(
         "reg-format" => "Dataset format",
         "run-loss-smooth" => "Loss smoothing",
         "run-loss-scale" => "Loss scale",
-        "run-x-fit" => "Epoch range",
+        "run-x-fit" | "ov-x-fit" => "Epoch range",
         _ => return None,
     };
     let value = match selected {

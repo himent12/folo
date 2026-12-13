@@ -137,6 +137,7 @@ impl FoloApp {
             return;
         }
         self.label.jobs_seq += 1;
+        self.label.jobs_refreshing = true;
         let (seq, seen_seqs) = (self.label.jobs_seq, self.label.job_event_seq.clone());
         self.fetch_label(
             cx,
@@ -145,6 +146,8 @@ impl FoloApp {
                 if this.label.jobs_seq != seq {
                     return;
                 }
+                this.label.jobs_refreshing = false;
+                this.label.jobs_refresh_failed = r.is_err();
                 match r {
                     Ok(mut list) => {
                         list.retain(|j| !this.label.removed.contains(&j.id));

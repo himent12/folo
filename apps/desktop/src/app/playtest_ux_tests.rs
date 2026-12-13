@@ -548,3 +548,38 @@ fn responsive_layout_failed_run_map_card_broken_labels_playground_toolbar_and_ov
         assert_sprites_unclipped(footer, Some(w), &format!("system footer {w}×{ht}"));
     }
 }
+
+#[test]
+fn overview_live_range_resets_the_cursor_and_leaves_run_charts_independent() {
+    let mut h = AppHarness::open_keys(1120., 800., Mode::Dark);
+    h.settle();
+    h.assert_keys(&["ov-x-fit", "ov-chart"]);
+    assert!(h.read(|t| t.run_x_fit.is_none()));
+    h.focus("ov-x-fit");
+    h.mutate_settle(|t| t.chart_hover = Some(0.75));
+    h.press("end");
+    assert_eq!(h.read(|t| (t.run_x_fit, t.chart_hover)), (Some(false), None));
+    h.press("home");
+    assert_eq!(h.read(|t| t.run_x_fit), Some(true));
+    h.activate_settle("ov-dash");
+    assert!(h.read(|t| matches!(t.route, Route::Run(_)) && t.run_x_fit.is_none()));
+}
+
+#[test]
+fn overview_links_to_active_jobs_and_stops_refreshing_when_the_screen_changes() {
+    use crate::api::LabelJobStatus;
+    use crate::bench::BenchTab;
+
+    let mut h = AppHarness::open_keys(1440., 940., Mode::Dark);
+    h.settle();
+    h.mutate_settle(|t| t.label_job_mut("lb_4f10").status = LabelJobStatus::Running);
+    h.assert_keys(&["ov-work-Labeling-lb_4f10", "ov-work-Benchmark-bn_3c90", "ov-work-Loop-bl_3c10"]);
+    h.activate_settle("ov-work-Loop-bl_3c10");
+    h.check(|t| t.route == Route::Bench("bn_3c90".into()) && t.bench.tab == BenchTab::Loops);
+    let seq = h.read(|t| t.label.jobs_seq);
+    h.act_settle(|t, cx| t.ensure_overview_work(true, cx));
+    assert_eq!(h.read(|t| t.label.jobs_seq), seq);
+    h.nav(Route::Overview);
+    h.activate_settle("ov-work-Labeling-lb_4f10");
+    h.check(|t| t.route == Route::LabelJob("lb_4f10".into()));
+}

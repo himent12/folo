@@ -239,6 +239,10 @@ folo serve                      # http://127.0.0.1:7878
 - **Train and inspect.** Open a dataset and choose **Train on this dataset**. Follow validation scores on Overview.
   **So far** focuses on measured epochs. **All** shows the planned run. Open the run for validation samples,
   per-class mAP and logs, then try a saved model on a new image in the Playground.
+- **Overview.** During training, use **So far** to see the early epochs in detail or **All** to
+  see the whole schedule. Select a labeling job, benchmark or loop below the chart to open it.
+  **Open image** takes a local image into the Playground on larger screens. It uses the current
+  inference settings, so a server model receives the selected image.
 - **Inspect an image.** In the Playground, use **Replace** beside the image to switch inputs. Open **Export**
   on a phone to save an annotated PNG or the detections as JSON. In **Compare A/B**, open **Models** to
   change either model or its compute location. After zooming in, focus the image and use the arrow keys to
