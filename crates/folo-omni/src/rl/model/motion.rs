@@ -68,6 +68,8 @@ impl OmniActorCritic {
     /// When signed rewards closely track distance changes and the replay identifies
     /// four directions of control, the actor uses those directions and the one
     /// strongest pair instead of estimating a preference for every pair.
+    /// With one dominant axis of control and a distinct object moving across it,
+    /// the fit can track their separation along the controlled axis alone.
     /// Control variation is measured across the replay. Randomizing one fixed action
     /// per episode is valid, but systematic differences in drift across such episodes
     /// or strongly correlated controls can confound the fit.
@@ -157,7 +159,7 @@ impl EpisodeMoments {
         first + episodes.iter().map(|ep| (value(ep) - first) * ep.n).sum::<f64>() / n
     }
 
-    fn slopes(episodes: &[Self]) -> Vec<f64> {
+    fn slopes(episodes: &[Self]) -> (Vec<f64>, Vec<bool>) {
         let n: f64 = episodes.iter().map(|e| e.n).sum();
         let g = Self::mean(episodes, n, |ep| ep.mean_return);
         let vg =
@@ -182,12 +184,15 @@ impl EpisodeMoments {
                 // different episodes. Ignore roundoff relative to the two variances.
                 let agreement = cov * cov - within;
                 if agreement <= f64::EPSILON * variance * vg {
-                    return 0.;
+                    return (0., false);
                 }
                 let evidence = agreement / (variance + 0.001);
-                evidence * cov / (variance + 0.15 * (variance + 0.01))
+                let slope = evidence * cov / (variance + 0.15 * (variance + 0.01));
+                // Focusing on a single coordinate discards the other slopes.
+                // Require more than two effective episodes for that decision.
+                (slope, cov * cov > 2. * within)
             })
-            .collect()
+            .unzip()
     }
 }
 
@@ -280,6 +285,40 @@ impl Motion {
         }
     }
 
+    // A controller constrained to one axis can track an object moving
+    // across it. Exclude radial distance, which mixes the controllable gap
+    // with the other object's approach and retreat on the perpendicular axis.
+    fn focus_axis(&mut self, coordinate: usize, slopes: &mut [f64], supported: &[bool]) {
+        let k = self.shifts.len() / 2;
+        let source = coordinate % k;
+        let axis = coordinate / k;
+        let transverse = &self.shifts[(1 - axis) * k..(2 - axis) * k];
+        let (target, &[_, peak]) = transverse
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a[1].total_cmp(&b[1]))
+            .expect("at least two classes");
+        let rest = transverse.iter().map(|v| v[1]).sum::<f64>() - peak;
+        if target == source || peak <= 2. * (rest + 1e-5 * self.n) {
+            return;
+        }
+
+        let (i, j) = (source.min(target), source.max(target));
+        let pair = i * (2 * k - i - 1) / 2 + (j - i - 1);
+        let idx = axis * (slopes.len() / 3) + pair;
+        if !supported[idx] || slopes[idx] == 0. {
+            return;
+        }
+        let slope = slopes[idx].signum();
+        slopes.fill(0.);
+        slopes[idx] = slope;
+        // Retain only the controlled object's motion. The ordinary pair
+        // difference below handles either class order.
+        let dim = self.actions.len();
+        let start = (axis * k + target) * dim;
+        self.cross[start..start + dim].fill(0.);
+    }
+
     fn scores(
         mut self,
         moments: &[EpisodeMoments],
@@ -290,7 +329,10 @@ impl Motion {
         let dim = self.actions.len();
         // Estimate displacement per action (or per unit control). Suppress axes on
         // which most movement cannot be explained by the logged action.
-        for (&[mean, squares], row) in self.shifts.iter().zip(self.cross.chunks_exact_mut(dim)) {
+        let (mut total, mut peak, mut fraction, mut winner) = (0., 0., 0., 0);
+        for (coord, (&[mean, squares], row)) in
+            self.shifts.iter().zip(self.cross.chunks_exact_mut(dim)).enumerate()
+        {
             let mut explained = 0.;
             for (effect, &[x, xx]) in row.iter_mut().zip(&self.actions) {
                 let divisor = match space {
@@ -313,16 +355,34 @@ impl Motion {
                 continue;
             }
             let variance = squares / self.n;
-            let reliability = (explained / self.n / (variance + 1e-5)).clamp(0., 1.).sqrt();
+            let r2 = (explained / self.n / (variance + 1e-5)).clamp(0., 1.);
+            let reliability = r2.sqrt();
+            let power = explained * r2;
+            total += power;
+            if power > peak {
+                peak = power;
+                fraction = r2;
+                winner = coord;
+            }
             for m in row {
                 *m *= reliability;
             }
         }
-        let mut slopes = EpisodeMoments::slopes(moments);
+        let (mut slopes, supported) = EpisodeMoments::slopes(moments);
         let directional = self
             .progress
             .as_ref()
             .and_then(|progress| progress.apply(&self.actions, &mut slopes, &mut self.cross));
+        let reversal = self.reversal(k, directional);
+        if directional.is_none()
+            && reversal.is_none()
+            && (space.is_discrete() || dim == 1)
+            && self.n >= (4 * dim).max(32) as f64
+            && peak > 0.9 * total
+            && fraction > 1. / 3.
+        {
+            self.focus_axis(winner, &mut slopes, &supported);
+        }
         let p = slopes.len() / 3;
         let mut w = vec![0.; 2 * p * dim];
         let mut pair = 0;
@@ -341,7 +401,7 @@ impl Motion {
             }
         }
         ensure_omni!(w.iter().all(|x| x.is_finite()), "non-finite motion scores");
-        Ok((w, self.reversal(k, directional)))
+        Ok((w, reversal))
     }
 }
 
@@ -352,6 +412,45 @@ mod tests {
     use folo_core::Tensor;
     use folo_data::world::{Action, DoneFlag};
     use folo_world::WorldActionConfig;
+
+    #[test]
+    fn single_axis_tracking_uses_the_gap_in_either_class_order() {
+        let space = ActionSpace::Discrete { names: vec!["minus".into(), "plus".into()] };
+        for (controlled, axis) in [(0, 0), (1, 1)] {
+            let mut motion = Motion::new(2, &space);
+            let mut episodes = Vec::new();
+            let order: f32 = if controlled == 0 { 1. } else { -1. };
+            for gap in [0.25, 0.75, 0.25, 0.75] {
+                // High return means a small controllable gap but a large
+                // radius. Adding the radial slope would reverse the preference.
+                let mut features = [[0.0f32; 7]; 17];
+                for (t, row) in features.iter_mut().enumerate() {
+                    let x = if t % 2 == 0 { 0.1 } else { 0. };
+                    let y = if gap < 0.5 { 0.9 } else { 0.05 } + 0.08 * ((t / 2) % 2) as f32;
+                    row[2 * axis + controlled] = x;
+                    row[2 * axis + 1 - controlled] = gap;
+                    row[2 * (1 - axis) + 1 - controlled] = y;
+                    row[4 + axis] = order * (gap - x);
+                    row[5 - axis] = order * y;
+                    row[6] = (gap - x).hypot(y);
+                }
+                let trace = MotionTrace {
+                    features: features.as_flattened(),
+                    feature_dim: 7,
+                    discrete: &[0, 1].repeat(8),
+                    continuous: &[],
+                    rewards: &[1. - gap; 16],
+                    dones: &[DoneFlag::Running; 16],
+                };
+                motion.observe(trace, 2, &space);
+                episodes.push(EpisodeMoments::new(trace, 3));
+            }
+            let (w, rev) = motion.scores(&episodes, 2, &space).unwrap();
+            assert!(rev.is_none());
+            assert!(w[2 * axis] * f64::from(order) < 0. && w[2 * axis + 1] * f64::from(order) > 0.);
+            assert_eq!(&w[2 * (1 - axis)..2 * (1 - axis) + 2], &[0., 0.]);
+        }
+    }
 
     #[test]
     fn reward_for_proximity_favors_motion_towards_either_side() {
@@ -487,7 +586,7 @@ mod tests {
                 EpisodeMoments::new((&cached).into(), 1)
             })
             .collect();
-        assert_eq!(EpisodeMoments::slopes(&episodes), [0.]);
+        assert_eq!(EpisodeMoments::slopes(&episodes), (vec![0.], vec![false]));
     }
 
     #[test]

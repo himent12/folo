@@ -620,6 +620,26 @@ of that control. Correlated controls and detection errors can also distort the e
 previous frame, plan around a wall or identify an unseen outcome. Check performance on new
 starts before using it for control.
 
+**Tracking along one axis.** When a controller only moves horizontally, the
+vertical approach of another object can dominate its radial distance. A high
+return when that object is far away can then encourage the controller to move
+sideways *away* from it. Fit the horizontal gap alone when replay identifies this
+geometry. The same rule works with the axes swapped.
+
+Use discrete actions or one continuous control, with at least 32 nonterminal
+moves and at least four per action on average. For each coordinate, multiply
+its explained variance by the squared reliability from step 2. One coordinate
+must account for over 90% of the sum, with squared reliability above 1/3.
+A different object must dominate perpendicular movement. Its variance in
+step 2 must exceed twice the sum of the other perpendicular variances plus
+a variance floor, `2 (sum_others + 0.00001)`.
+
+For the gap along the controlled axis, require a nonzero slope and
+`c² > 2 sum_e(c_e²)`. Use its sign and the controller's measured motion,
+ignoring the other slopes and the apparent response of the tracked object.
+The four-direction and reversal rules below take precedence. A moving
+distractor can still mislead this fit.
+
 **Dense feedback on movement.** In a discrete replay, the sign of a reward can
 identify a goal more clearly than the return at a fixed position. For example,
 moving closer to an object may earn a small reward well before reaching it.
