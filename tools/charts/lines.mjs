@@ -1,4 +1,4 @@
-// Line chart of series over a shared x axis (epochs) inside a raised card.
+// Line chart over consecutive epochs or explicit sample positions on a shared linear axis.
 import { cardRect, drawFooter, drawTitle, frame, line, n, runs, text, textWidth, vAreaGrad } from './lib.mjs';
 
 const W = 840, PAD = 24, CARD_PAD_X = 20, CARD_PAD_Y = 18, PLOT_H = 240, LEFT = 38, RIGHT = 118;
@@ -30,14 +30,23 @@ export function linesFigure(spec, t) {
   }
   out.push(text((x0 + x1) / 2, plotTop + PLOT_H + 36, spec.xTitle, { size: 11.5, fill: t.ink3, anchor: 'middle' }));
 
-  const pathOf = (vals) => vals.map((v, k) => `${k ? 'L' : 'M'}${n(px(k + 1))} ${n(py(v))}`).join('');
+  const xs = spec.xValues;
+  if (xs && (spec.series.some((s) => s.values.length !== xs.length) ||
+    xs.some((x, i) => !Number.isFinite(x) || x < 0 || x > xMax || (i > 0 && x <= xs[i - 1])))) {
+    throw new Error(`${spec.title}: expected one increasing x coordinate per sample within the plot`);
+  }
+  const sampleX = (k) => px(xs ? xs[k] : k + 1);
+  const pathOf = (vals) => vals.map((v, k) => `${k ? 'L' : 'M'}${n(sampleX(k))} ${n(py(v))}`).join('');
   const leadIndex = spec.series.reduce((best, s, i) => (s.values.at(-1) > spec.series[best].values.at(-1) ? i : best), 0), lead = spec.series[leadIndex];
   defs.push(vAreaGrad('area-lead', t.series[leadIndex], t.mode === 'dark' ? 0.16 : 0.12));
-  out.push(`<path d="${pathOf(lead.values)}L${n(px(lead.values.length))} ${n(py(0))}L${n(px(1))} ${n(py(0))}Z" fill="url(#area-lead)"/>`);
+  out.push(`<path d="${pathOf(lead.values)}L${n(sampleX(lead.values.length - 1))} ${n(py(0))}L${n(sampleX(0))} ${n(py(0))}Z" fill="url(#area-lead)"/>`);
 
   spec.series.forEach((s, i) => out.push(`<path d="${pathOf(s.values)}" stroke="${t.series[i]}" stroke-width="2.25" fill="none" stroke-linejoin="round" stroke-linecap="round"/>`));
   spec.series.forEach((s, i) => {
-    const ex = px(s.values.length), ey = py(s.values.at(-1)), endVal = spec.yFormat(s.values.at(-1), true), at = s.labelAt === 'below' ? ex - 6 : ex + 10;
+    if (xs) s.values.slice(0, -1).forEach((v, k) => {
+      out.push(`<circle cx="${n(sampleX(k))}" cy="${n(py(v))}" r="3.5" fill="${t.series[i]}" stroke="${t.card}" stroke-width="1.5"/>`);
+    });
+    const ex = sampleX(s.values.length - 1), ey = py(s.values.at(-1)), endVal = spec.yFormat(s.values.at(-1), true), at = s.labelAt === 'below' ? ex - 6 : ex + 10;
     out.push(`<circle cx="${n(ex)}" cy="${n(ey)}" r="4.5" fill="${t.series[i]}" stroke="${t.card}" stroke-width="2"/>`);
     if (at + textWidth(endVal, 12, 600, true) + textWidth(` ${s.short}`, 12) > cardX + cardW - CARD_PAD_X + 4) throw new Error(`${spec.title}: the end label of "${s.label}" does not fit`);
     out.push(runs(at, s.labelAt === 'below' ? ey + 21 : ey + 4, [[endVal, { weight: 600, fill: t.ink, mono: true }], [` ${s.short}`, { fill: t.ink2 }]], { size: 12 }));

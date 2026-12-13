@@ -482,6 +482,32 @@ ring shift in every mode):
 | F16 2-step Midpoint | eager | 6.350 / 157.5 | 5.380 / 185.9 | **+18.0%** | 0/30 |
 | F16 2-step Midpoint | `ForwardPlans` | 6.233 / 160.4 | **5.135 / 194.7** | **+21.4%** | 30/30 |
 
+### December 2026 rollout measurements
+
+On 2026-12-13 we reran the [pixel rollout benchmark](../crates/folo-world/benches/rollout.rs)
+at `4d5f0383d` on a Windows desktop with an RTX 4080 SUPER (Vulkan, driver 621.01, Rust 1.100.0).
+Run `cargo bench -p folo-world --bench rollout` three times. These are the `ForwardPlans` rows
+for `folo-world-n` without recurrent memory or reward and termination heads.
+
+The benchmark uses seeded random weights and input, a four-frame context, nine discrete actions,
+64×64 pixels and batch 1. The [timing loop](../crates/folo-world/benches/common/mod.rs) warms up for four
+steps, synchronizes the GPU, advances 30 frames and synchronizes again. All 30 steps replayed cached
+commands in each run. Frames stay on the GPU. This measures simulation throughput and excludes frame
+readback and display.
+
+Each run column gives mean milliseconds per frame. The last two columns give the median run's time and
+throughput, rounded independently. The runs used a shared desktop, so these timings alone cannot
+establish a speedup over the earlier measurements.
+
+| Precision and solver | Run 1 | Run 2 | Run 3 | Median ms/frame | Frames/s |
+|---|---:|---:|---:|---:|---:|
+| FP32 1-step Euler | 1.252 | 1.123 | 1.006 | **1.123** | 890.6 |
+| FP32 3-step Euler | 3.111 | 3.189 | 3.249 | **3.189** | 313.6 |
+| FP32 2-step Midpoint | 4.249 | 4.171 | 4.260 | **4.249** | 235.3 |
+| FP16 1-step Euler | 1.033 | 1.072 | 0.993 | **1.033** | 968.4 |
+| FP16 3-step Euler | 3.084 | 3.272 | 3.124 | **3.124** | 320.1 |
+| FP16 2-step Midpoint | 4.157 | 4.156 | 4.200 | **4.157** | 240.6 |
+
 ### Head-to-head SOTA comparison (`arena64` & `breakout64`, RTX 4080 SUPER)
 
 Measured on the same 16 held-out 64×64 validation episodes (`context_len = 4`, 16-step autoregressive

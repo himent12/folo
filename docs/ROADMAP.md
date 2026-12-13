@@ -149,6 +149,8 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 - [x] Compare two to four trained models in Studio and Desktop, switch the baseline, check evaluation
   context and export saved metrics and class-aligned AP to CSV or Markdown.
 - [x] README showcase, QUICKSTART, screenshots, llms.txt (#71)
+- [x] [README benchmarks](../README.md#why-folo-the-numbers) cover both detector sizes, world rollouts,
+  FOLO-Omni forecasts over 16 steps and the Drive steering experiment.
 - [x] dogfooding report 3 (#134) and its fixes: GPU memory released after runs, published weights as models, AMP refused up front, server-built CLI command (#140); eval provenance (#138)
 - [x] test hygiene: every test cleans up its temp dirs, `FOLO_TEST_TMP`, CI fails on leftovers (#160)
 - [x] docs site: `site/`, generated from docs/, README.md and the examples (search, link checking, llms.txt; #122); build

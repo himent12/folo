@@ -78,9 +78,10 @@ Terms used below:
 
 The charts on this page, in the README and in [examples/coco](https://github.com/himent12/folo-examples/blob/main/coco/README.md) are SVG files in
 `docs/img/charts`, one per theme, drawn by `tools/charts/render.mjs` (plain Node, no dependencies) in the colours of
-`design/tokens.json`. Their numbers are in `tools/charts/data.json`, each group with the section of this page it was
-copied from. After changing a number here, change it there and run `node tools/charts/render.mjs`; the `site`
-workflow runs it with `--check` and fails when a committed chart differs from the data.
+`design/tokens.json`. Each group in `tools/charts/data.json` names its source. The README’s forecast chart uses
+the [FOLO-Omni benchmarks](OMNI.md#verified-rtx-4080-super-benchmarks). When a measurement changes, update the
+source and the data together, then run `node tools/charts/render.mjs`. The `site` workflow runs it with `--check`
+and fails when a committed chart differs from the data.
 
 ## Machine
 

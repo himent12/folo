@@ -63,6 +63,14 @@
       ]
     }
   },
+  "omni_forecast": {
+    "source": "docs/OMNI.md, Verified RTX 4080 SUPER benchmarks, Axis 3 for arena and breakout. folo-omni-n forecast mAP@0.50 at each future step.",
+    "horizons": [1, 2, 4, 8, 16],
+    "series": [
+      { "label": "Arena", "short": "Arena", "values": [0.9918, 0.9851, 0.9518, 0.7519, 0.4713] },
+      { "label": "Breakout", "short": "Breakout", "values": [0.9377, 0.9235, 0.9400, 0.7157, 0.7105] }
+    ]
+  },
   "coco_curves": {
     "source": "This file is the extract: `val.map50_95` of every `epoch` event in the three runs' metrics.jsonl (examples/coco/README.md), rounded to four decimals. The Curve tables there print selected epochs of the same series to three decimals",
     "series": [
