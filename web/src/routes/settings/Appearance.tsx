@@ -26,12 +26,12 @@ const SLOT: Record<Mode, { name: string; desc: string }> = {
   light: { name: 'Light theme', desc: 'Used when the theme is Light, or System while your system is light.' },
 };
 
-let canvas: CanvasRenderingContext2D | null | undefined;
+let canvas: CanvasRenderingContext2D | null = null;
 function textWidth(text: string, font: string): number {
-  if (canvas === undefined) canvas = document.createElement('canvas').getContext('2d');
-  if (!canvas) return 0;
-  canvas.font = font;
-  return canvas.measureText(text).width;
+  const c = (canvas ??= document.createElement('canvas').getContext('2d'));
+  if (!c) return 0;
+  c.font = font;
+  return c.measureText(text).width;
 }
 
 /** Single-line summary of one theme import result. */

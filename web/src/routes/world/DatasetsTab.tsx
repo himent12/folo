@@ -5,7 +5,7 @@ import Database from '$icons/database';
 import Eye from '$icons/eye';
 import Plus from '$icons/plus';
 import Trash2 from '$icons/trash-2';
-import { bindable, computed, css, effect, For, signal, untrack, type Signal } from 'fw';
+import { bindable, computed, css, effect, For, signal, untrack } from 'fw';
 import { hub } from '$lib/api/index';
 import type { WorldDataset, WorldEnvInfo, WorldEpisodeDetail, WorldEpisodeSummary } from '$lib/api/types';
 import { ago, date, num } from '$lib/format';
@@ -22,6 +22,7 @@ import Select from '$lib/ui/Select';
 import Slider from '$lib/ui/Slider';
 import TableState from '$lib/ui/TableState';
 import { toast } from '$lib/ui/toast';
+import { onInput } from '../routeUi';
 import { autoSelectFirst, errMsg, formatAction, formatActionSpace, parseWholeInt, rowSelectKey } from './worldCanvas';
 
 interface DatasetsTabProps {
@@ -29,9 +30,7 @@ interface DatasetsTabProps {
   loading: boolean; error: unknown; onRefresh: () => void;
 }
 
-const PAGE_SIZE = 40;
-const MAX_SYNTHETIC_WORLD_BYTES = 128 * 1024 * 1024;
-const onInput = (s: Signal<string>) => (e: Event) => s.set((e.currentTarget as HTMLInputElement).value);
+const PAGE_SIZE = 40, MAX_SYNTHETIC_WORLD_BYTES = 128 * 1024 * 1024;
 
 export default function DatasetsTab(props: DatasetsTabProps) {
   const selectedId = signal<string | null>(null), episodes = signal<WorldEpisodeSummary[]>([]), epLoadedDatasetId = signal<string | null>(null);

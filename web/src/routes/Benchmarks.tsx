@@ -39,13 +39,11 @@ import { cannotBench, Unsupported, useAnnounce } from './bench/dialogForm';
 import { benchmarksExport } from './bench/export';
 import { emptyFilterSummary, leftForBench, readState, returnQuery, writeState, type BenchFilter as Filter, type BenchSortKey as Key } from './bench/listState';
 import NewBenchDialog from './bench/NewBenchDialog';
-import { focusInput, useListUrlSync, useNewQuery } from './routeUi';
+import { finite, focusInput, sortByKey, tickingNow, useFilterStatus, useNewQuery, useSyncedList } from './routeUi';
 import { entriesText, entryStatus, imagesText, scoreText, sourceKind } from './bench/words';
-import { tickingNow } from './runs/when';
 
 interface Col { key: Key; label: string; num?: boolean; get: (b: Bench) => number | string | null; hide?: 'md' | 'lg'; w?: string; }
 
-const finite = (v: number | null | undefined): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const cols: Col[] = [
   { key: 'name', label: 'Benchmark', get: (b) => b.name.toLowerCase() },
   { key: 'source', label: 'Images from', get: (b) => b.source_name.toLowerCase(), hide: 'md', w: '176px' },
@@ -74,18 +72,8 @@ export default function Benchmarks() {
   const creating = signal(false);
   useNewQuery('benchmarks', '/benchmarks', unsupported, creating);
 
-  const { sortKey, sortDir, query, filter } = useListUrlSync({
-    routeName: 'benchmarks', path: '/benchmarks', childRoute: 'benchmark',
-    read: readState, write: writeState, leave: leftForBench, restore: returnQuery,
-    init: (s) => {
-      const sortKey = signal<Key>(s.sort), sortDir = signal<'asc' | 'desc'>(s.dir), query = signal(s.q), filter = signal<Filter>(s.filter);
-      return {
-        sortKey, sortDir, query, filter,
-        readState: () => ({ filter: filter.get(), sort: sortKey.get(), dir: sortDir.get(), q: query.get() }),
-        peekState: () => ({ filter: filter.peek(), sort: sortKey.peek(), dir: sortDir.peek(), q: query.peek() }),
-        applyState: (st) => { filter.set(st.filter); sortKey.set(st.sort); sortDir.set(st.dir); query.set(st.q); },
-      };
-    },
+  const { sort: sortKey, dir: sortDir, q: query, filter } = useSyncedList({
+    routeName: 'benchmarks', path: '/benchmarks', childRoute: 'benchmark', read: readState, write: writeState, leave: leftForBench, restore: returnQuery,
   });
 
   const defaultDir = (c: Col) => (c.num || c.key === 'leader' ? 'desc' : 'asc');
@@ -113,11 +101,8 @@ export default function Benchmarks() {
     return (benches.data ?? []).filter((b) => keep(b, f) && (!q || `${b.name} ${b.source_name} ${b.classes.join(' ')} ${b.best?.name ?? ''}`.toLowerCase().includes(q)));
   });
   const shown = computed(() => {
-    const [col, sign] = [cols.find((c) => c.key === sortKey.get()) ?? cols[0]!, sortDir.get() === 'asc' ? 1 : -1];
-    return filtered.get().map((b) => ({ b, k: col.get(b) })).sort((a, b) => {
-      if (a.k === null || b.k === null) return a.k === b.k ? a.b.name.localeCompare(b.b.name) : a.k === null ? 1 : -1;
-      return (typeof a.k === 'number' && typeof b.k === 'number' ? a.k - b.k : String(a.k).localeCompare(String(b.k))) * sign || a.b.name.localeCompare(b.b.name);
-    }).map((x) => x.b);
+    const col = cols.find((c) => c.key === sortKey.get()) ?? cols[0]!;
+    return sortByKey(filtered.get(), col.get, sortDir.get(), (a, b) => a.name.localeCompare(b.name));
   });
 
   const facts = computed<string[] | null>(() => {
@@ -134,14 +119,11 @@ export default function Benchmarks() {
     computed(() => !unsupported.get() && !!benches.data && shown.get().length > 0),
   ];
   const phone = new MediaQuery(media.phone, false);
-  const [searchEl, hasFiltered] = [signal<HTMLInputElement | undefined>(undefined), signal(false)];
+  const searchEl = signal<HTMLInputElement | undefined>(undefined);
   const { liveNote, announce, isAlive } = useAnnounce();
-  effect(() => { if ((filter.get() !== 'all' || query.get().trim().length > 0) && !hasFiltered.peek()) hasFiltered.set(true); });
-  const filterStatus = computed(() => {
-    const all = benches.data;
-    if (!all || !hasFiltered.get()) return '';
-    const unit = all.length === 1 ? 'benchmark' : 'benchmarks';
-    return shown.get().length < all.length ? `Showing ${shown.get().length} of ${all.length} ${unit}.` : `Showing all ${all.length} ${unit}.`;
+  const filterStatus = useFilterStatus({
+    isFiltered: () => filter.get() !== 'all' || query.get().trim().length > 0,
+    total: () => benches.data?.length, shown: () => shown.get().length, one: 'benchmark', many: 'benchmarks',
   });
 
   function exportList(format: 'csv' | 'json') {

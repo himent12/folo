@@ -1,14 +1,80 @@
-// Reactive queue position, wait-time estimation, and optimistic queue moves for a queued run page.
+// Reactive queue position, wait-time estimation, shared queue actions/copy, and optimistic queue moves for Run and Runs.
+import ArrowDown from '$icons/arrow-down';
+import ArrowUp from '$icons/arrow-up';
+import ChevronsUp from '$icons/chevrons-up';
+import X from '$icons/x';
 import { computed, onCleanup, untrack } from 'fw';
+import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import type { LiveRun } from '$lib/api/live';
 import { settledEta } from '$lib/api/progress';
 import { hasFeature, withQueueMove } from '$lib/api/queue';
 import { Resource } from '$lib/api/resource';
+import { runsChanged } from '$lib/api/runs';
 import type { QueueRequest, Run, SystemInfo } from '$lib/api/types';
 import { withoutInexactSeed } from '$lib/seed';
 import { timeRange } from '$lib/throughput';
-import { moveQueued, queueWait, type Length } from './queueActions';
+import type { MenuItem } from '$lib/ui/Menu';
+import { toast } from '$lib/ui/toast';
+
+export type Length = { lo: number; hi: number } | null;
+export const REMOVE_LABEL = 'Remove from queue';
+export const startLabel = (training: Pick<Run, 'name'> | null | undefined) => (training ? 'Start next' : 'Start now');
+export const startHint = (training: Pick<Run, 'name'> | null | undefined) =>
+  training ? `Moves it to the front. It starts when ${training.name} finishes: FOLO never interrupts a run.` : 'Starts it now: nothing else is training.';
+export const removeTitle = (name: string) => `Remove ${name} from the queue?`;
+export const removeDescription = (run: Pick<Run, 'started'>) =>
+  run.started
+    ? 'It stops waiting and keeps what it trained so far. You can resume it later.'
+    : 'It has not started yet, so nothing is lost: it leaves the queue and the runs list. You can start it again from New run.';
+export const queueToastKey = (id: string) => `run-queue:${id}`;
+export const removedToast = (run: Pick<Run, 'id' | 'name'>): void =>
+  void toast.success(`Removed ${run.name} from the queue`, undefined, undefined, { key: queueToastKey(run.id) });
+
+/** Applies an optimistic queue move, reverts on failure, and toasts the outcome. */
+export async function moveQueued(
+  run: Pick<Run, 'id' | 'name'>, req: QueueRequest, apply: () => () => void, refresh: () => void, training?: Pick<Run, 'name'> | null,
+): Promise<Run | null> {
+  const undo = apply();
+  try {
+    const r = await hub.api.moveRun(run.id, req);
+    runsChanged();
+    if ('action' in req && req.action === 'start') {
+      if (r.queue_position == null) toast.success(`Starting ${r.name}`);
+      else toast.success(`${r.name} starts next`, training ? `When ${training.name} finishes.` : undefined);
+    }
+    return r;
+  } catch (e) {
+    undo();
+    if (e instanceof ApiError && e.code === 'run_not_queued') (toast.info('It already started', `${run.name} left the queue before the move.`), refresh());
+    else toast.error(e, `Could not move ${run.name}`);
+    return null;
+  }
+}
+
+/** Removes a queued run (deletes if never started, stops if resumed). */
+export async function removeQueued(run: Pick<Run, 'id' | 'started'>): Promise<Run | null> {
+  const r = run.started ? await hub.api.stopRun(run.id) : (await hub.api.deleteRun(run.id), null);
+  runsChanged();
+  return r;
+}
+
+/** Builds canonical queue action menu items (`Start next`, `Move up`, `Move down`, `Remove from queue`). */
+export const queueItems = (
+  position: number, waiting: number, training: Pick<Run, 'name'> | null | undefined, move: (req: QueueRequest) => void, remove: () => void,
+): MenuItem[] => [
+  ...(position > 1 || !training ? [{ label: startLabel(training), icon: ChevronsUp, onclick: () => move({ action: 'start' }) }] : []),
+  ...(position > 1 ? [{ label: 'Move up', icon: ArrowUp, onclick: () => move({ action: 'up' }) }] : []),
+  ...(position < waiting ? [{ label: 'Move down', icon: ArrowDown, onclick: () => move({ action: 'down' }) }] : []),
+  { label: REMOVE_LABEL, icon: X, danger: true, onclick: remove },
+];
+
+/** Sums remaining time of the active run (`left`) and queued runs ahead (`lengths`), flagging unknown parts as a floor. */
+export function queueWait(left: number | null | undefined, lengths: readonly Length[]): { lo: number; hi: number; known: boolean } | null {
+  const parts: Length[] = [...(left === undefined ? [] : [left === null ? null : { lo: left, hi: left }]), ...lengths];
+  const got = parts.filter((p): p is { lo: number; hi: number } => p !== null);
+  return got.length ? { lo: got.reduce((a, p) => a + p.lo, 0), hi: got.reduce((a, p) => a + p.hi, 0), known: got.length === parts.length } : null;
+}
 
 interface QueueSource { run: () => Run | undefined; live: LiveRun; others: Resource<Run[]>; system: Resource<SystemInfo>; }
 

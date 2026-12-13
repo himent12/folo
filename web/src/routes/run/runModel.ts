@@ -1,18 +1,127 @@
-// Incremental metric series (`Smoother`, `StepSeries`, `EpochSeries`) and reactive `RunModel` for a run's KPIs and charts.
+// Run readings, resolved-setting formatters, incremental metric series (`Smoother`, `StepSeries`, `EpochSeries`), and reactive `RunModel`.
 import { computed, effect, signal, untrack, type Signal } from 'fw';
 import type { AppendLog, LogCursor } from '$lib/api/appendLog';
-import { etaSettled, heldResults, runProgress, stoppedEarly, trainingSeconds, workerSilent } from '$lib/api/progress';
-import type { Epoch, Run, Step } from '$lib/api/types';
+import { closeMosaicEpochs, etaSettled, heldResults, runProgress, stoppedEarly, trainingSeconds, workerSilent } from '$lib/api/progress';
+import type { Epoch, LogLine, Optimizer, ResolvedTrain, Run, Step, TrainConfig } from '$lib/api/types';
 import { BestPulse, CompleteFocus } from '$lib/charts/bestPulse';
 import { holdDomain, logDomain, niceDomain, unitDomain, type Fit, type Held } from '$lib/charts/domain';
 import type { Pt } from '$lib/charts/downsample';
 import { runHorizon } from '$lib/charts/horizon';
 import type { Future, Marker, Series, XMark } from '$lib/charts/LineChart';
 import type { Scale, Smoothing } from '$lib/charts/LossOptions';
-import { axisMetric, eta } from '$lib/format';
+import type { EvalSource } from '$lib/evaluated';
+import { axisMetric, eta, lr as fmtLr, pct } from '$lib/format';
 import { prefs } from '$lib/prefs';
-import { epochsDone, failedEpoch, mosaicOffText, stepEpoch } from './readings';
-import { effectiveCloseMosaic, warmupEpochs } from './resolved';
+
+// --- Run readings & resolved-setting formatters ---
+
+export interface Setting { value: string; ident?: boolean; note?: string; about?: string; }
+const PLAIN_EXP: Record<string, string> = { '⁻': '−', '⁰': '0', '¹': '1', '²': '2', '³': '3', '⁴': '4', '⁵': '5', '⁶': '6', '⁷': '7', '⁸': '8', '⁹': '9' };
+const OPTIMIZER: Record<ResolvedTrain['optimizer'], string> = { sgd: 'SGD', adamw: 'AdamW', musgd: 'MuSGD' };
+const AUTO_OPTIMIZER_ABOUT = 'MuSGD for every run';
+const STATIC_FAILURES: Record<string, string> = {
+  training_failed: 'Training diverged or produced no usable batch.', not_supported: 'This machine cannot train with these settings.',
+  internal: 'The trainer failed unexpectedly (a bug in FOLO).', cloud_boot_failed: 'The cloud instance never started a usable worker.',
+  cloud_sync_failed: 'Copying data to or from the cloud worker failed.', cloud_instance_lost: 'The cloud instance was gone before the run ended.',
+};
+const pl = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+export const HEAD_LABEL = { o2m: 'NMS (one-to-many)', o2o: 'End-to-end (no NMS)' } as const;
+export const PRECISION_LABEL = { amp: 'Mixed precision (f16)', f32: 'f32' } as const;
+export const LOSS_TERMS: [term: string, means: string][] = [
+  ['total', 'box, cls and dfl weighted and added: what training lowers.'],
+  ['box', 'box regression: how far predicted boxes are from the true ones.'],
+  ['cls', 'classification: how wrong the class scores are.'],
+  ['dfl', 'distribution focal: how sharply each box edge is placed.'],
+  ['EMA', "smoothing over steps (0.98: about the last 50); a higher value reacts more slowly. The chart's header gives the last raw step beside the smoothed total."],
+];
+
+export function mosaicOffText(
+  n: number, epochs: number, epoch: number, live: boolean, early = false, ended: 'stopped' | 'failed' | null = null, trained = epoch,
+): { cap: string; full: string } {
+  const from = epochs - n, last = pl(n, 'epoch', 'epochs'), offFrom = `Mosaic off from epoch ${from + 1}`;
+  if (early) return epoch <= from ? { cap: 'Stopped early, before mosaic off', full: `Stopped early at epoch ${epoch}: mosaic was to be off after epoch ${from}` } : { cap: offFrom, full: `${offFrom} until the early stop at epoch ${epoch}` };
+  if (ended && !live && epoch < epochs) {
+    if (epoch <= from && trained > from + 1e-9) return { cap: offFrom, full: `${offFrom} until the run ${ended} part-way through epoch ${Math.ceil(trained - 1e-9)}` };
+    if (epoch <= from) { const how = ended === 'failed' ? 'Failed' : 'Stopped'; return { cap: `${how} before mosaic off`, full: `${how} after ${epoch} finished ${epoch === 1 ? 'epoch' : 'epochs'}: mosaic was to be off after epoch ${from}` }; }
+    return { cap: offFrom, full: `${offFrom} until the run ${ended} after epoch ${epoch}` };
+  }
+  if (epoch < from) return { cap: `Mosaic off after epoch ${from}`, full: `Mosaic off after epoch ${from}: the last ${last} train without mosaic` };
+  if (live) { const final = n === 1 ? 'final epoch' : `final ${n} epochs`; return { cap: `Mosaic off · ${final}`, full: `Mosaic off now: the ${final} train without mosaic` }; }
+  return { cap: `Last ${last}: mosaic off`, full: `Last ${last}: mosaic off` };
+}
+export function lrParts(v: number | null | undefined): { value: string; unit?: string; exp?: string } {
+  const [m, e] = fmtLr(v).split(' × ');
+  return e ? { value: m!, unit: `× ${e}`, exp: [...e.slice(2)].map((c) => PLAIN_EXP[c] ?? c).join('') } : { value: m! };
+}
+export function stepEpoch(status: string, observed: number, finished: number): string {
+  const n = Math.max(1, Math.ceil(observed - 1e-9));
+  return `ep ${n}${status !== 'running' && status !== 'queued' && n > finished ? ' (partial)' : ''}`;
+}
+export const epochsDone = (status: string, epoch: number): number => (status === 'completed' || status === 'stopped' ? epoch : Math.max(0, epoch - 1));
+export function scoreDelta(now: number, prev: number): string {
+  const d = Math.round((now - prev) * 1000) / 1000;
+  return d === 0 ? 'no change' : `${d > 0 ? '▲' : '▼'} ${Math.abs(d).toFixed(3)}`;
+}
+export function failedEpoch(run: Pick<Run, 'epoch' | 'step' | 'steps_per_epoch'>): number | null {
+  const e = Math.max(run.epoch, run.steps_per_epoch > 0 && run.step > 0 ? Math.ceil(run.step / run.steps_per_epoch) : 0);
+  return e > 0 ? e : null;
+}
+export const failedTitle = (run: Pick<Run, 'epoch' | 'step' | 'steps_per_epoch'>): string => {
+  const e = failedEpoch(run);
+  return e === null ? 'Failed before training started' : `Failed in epoch ${e}`;
+};
+export function failureSummary(code: string | undefined, dataset: string, trained = true): string | null {
+  if (!code) return null;
+  if (code === 'data_error') return trained ? `Files of dataset ${dataset} went missing or changed during training.` : `The files of dataset ${dataset} are missing or could not be read.`;
+  if (code === 'io_error') return trained ? 'Reading or writing a file failed during training.' : 'Reading or writing a file failed.';
+  return STATIC_FAILURES[code] ?? null;
+}
+export function goneEvalOn(name: string | null, logs: readonly LogLine[]): EvalSource {
+  const onTrain = logs.some((l) => l.level === 'warn' && l.message.startsWith('the dataset has no validation images'));
+  return { datasetId: null, datasetName: name, split: onTrain ? 'train' : 'val', fallback: onTrain ? { requested: 'val', reason: 'empty_split', message: `${name ?? 'the dataset'} has no validation images` } : null };
+}
+
+export const optimizerLabel = (o: Optimizer | ResolvedTrain['optimizer']): string => (o === 'auto' ? `Auto (${AUTO_OPTIMIZER_ABOUT})` : OPTIMIZER[o]);
+export const optimizerSetting = (config: TrainConfig, resolved: ResolvedTrain | null | undefined): Setting =>
+  !resolved ? (config.optimizer === 'auto' ? { value: 'Auto', about: AUTO_OPTIMIZER_ABOUT } : { value: optimizerLabel(config.optimizer) }) : { value: optimizerLabel(resolved.optimizer), note: config.optimizer === 'auto' ? '(auto)' : undefined };
+export const lrSetting = (config: TrainConfig, resolved: ResolvedTrain | null | undefined): Setting =>
+  !resolved || resolved.lr0 === config.lr0 ? { value: String(resolved?.lr0 ?? config.lr0) } : { value: String(resolved.lr0), note: `(requested ${config.lr0})` };
+export const batchSetting = (config: TrainConfig, resolved: ResolvedTrain | null | undefined): Setting => ({ value: String(resolved?.batch ?? config.batch) });
+export const accumulationText = (accumulate: number, batch: number): string => `${pl(accumulate, 'batch', 'batches')} per optimizer step · effective batch ${accumulate * batch}`;
+export const effectiveBatchSetting = (resolved: ResolvedTrain): Setting =>
+  resolved.accumulate > 1 ? { value: String(resolved.accumulate * resolved.batch), note: `(${resolved.accumulate} × ${resolved.batch})` } : { value: String(resolved.batch) };
+export function warmupEpochs(resolved: ResolvedTrain): number {
+  const epochs = resolved.warmup_iters / Math.max(1, resolved.optimizer_steps_per_epoch);
+  return Number(epochs.toFixed(epochs < 10 ? 1 : 0));
+}
+export const warmupSetting = (resolved: ResolvedTrain): Setting =>
+  resolved.warmup_iters <= 0 ? { value: 'None' } : { value: pl(resolved.warmup_iters, 'optimizer step', 'optimizer steps'), note: `(${pl(warmupEpochs(resolved), 'epoch', 'epochs')})` };
+export const decaySetting = (resolved: ResolvedTrain): Setting => ({ value: `${resolved.cos_lr ? 'Cosine' : 'Linear'} to ${pct(resolved.lrf, resolved.lrf < 0.01 ? 1 : 0)}` });
+export const momentumSetting = (resolved: ResolvedTrain): [label: string, Setting] =>
+  resolved.betas ? ['Betas', { value: resolved.betas.join(' · ') }] : ['Momentum', { value: String(resolved.momentum) }];
+export function emaSetting(resolved: ResolvedTrain): Setting | null {
+  const d = resolved.ema_decay;
+  if (typeof d !== 'number' || !(d < 1)) return null;
+  const w = 1 / (1 - d), n = w - Math.floor(w) === 0.5 && Math.floor(w) % 2 === 0 ? Math.floor(w) : Math.round(w);
+  return { value: `window ${pl(n, 'step', 'steps')}` };
+}
+export function resolvedRows(resolved: ResolvedTrain): [label: string, Setting][] {
+  const ema = emaSetting(resolved), m = resolved.musgd;
+  return [['LR decay', decaySetting(resolved)], ['Warmup', warmupSetting(resolved)], momentumSetting(resolved), ['Weight decay', { value: String(resolved.weight_decay) }], ...(ema ? [['EMA', ema] as [string, Setting]] : []), ...(m ? [['MuSGD steps', { value: `muon ${m.muon} · sgd ${m.sgd}` }] as [string, Setting]] : [])];
+}
+export const settingText = (s: Setting) => (s.note ? `${s.value} ${s.note}` : s.value);
+export const headSetting = (config: TrainConfig): Setting => ({ value: HEAD_LABEL[config.head ?? 'o2m'] });
+export const precisionSetting = (config: TrainConfig): Setting => ({ value: config.amp ? PRECISION_LABEL.amp : PRECISION_LABEL.f32 });
+export function effectiveCloseMosaic(run: { config: TrainConfig; resolved?: ResolvedTrain | null }): number {
+  const served = run.resolved?.close_mosaic;
+  return typeof served === 'number' && Number.isFinite(served) ? served : closeMosaicEpochs(run.config.augment.close_mosaic, run.config.epochs);
+}
+export function closeMosaicSetting(run: { config: TrainConfig; resolved?: ResolvedTrain | null }): Setting {
+  const n = effectiveCloseMosaic(run), asked = run.config.augment.close_mosaic;
+  const value = n > 0 ? `last ${pl(n, 'epoch', 'epochs')}` : 'never';
+  return n === asked ? { value } : { value, note: `(requested ${asked})` };
+}
 
 export const ACTIVE = ['queued', 'running', 'stopping'];
 export const IPS_WINDOW = 120;

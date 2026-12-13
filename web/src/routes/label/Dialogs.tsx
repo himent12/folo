@@ -1,25 +1,31 @@
 /** Labeling job dialogs: `AddImagesDialog`, `DatasetDialog` (export YOLO dataset), and `JobDialog` (create/edit job). */
+import ArrowLeft from '$icons/arrow-left';
 import Database from '$icons/database';
 import FolderOpen from '$icons/folder-open';
 import Plus from '$icons/plus';
+import Tags from '$icons/tags';
 import Upload from '$icons/upload';
 import X from '$icons/x';
 import { bindable, computed, createUniqueId, css, effect, Index, MediaQuery, signal, untrack } from 'fw';
+import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
-import type { Dataset, LabelJob } from '$lib/api/types';
+import { hasFeature } from '$lib/api/queue';
+import type { Dataset, LabelJob, SystemInfo } from '$lib/api/types';
 import { classColor, media } from '$lib/design/tokens';
 import { count, num } from '$lib/format';
-import { CLASSES_MAX, classChangeError, classesError, folderPath, folderPathError, INSTRUCTIONS_MAX, JOB_NAME_MAX } from '$lib/label';
-import { router } from '$lib/router';
+import { CLASSES_MAX, classChangeError, classesError, folderPath, folderPathError, INSTRUCTIONS_MAX, JOB_NAME_MAX, LABEL_FEATURE } from '$lib/label';
+import { href, router } from '$lib/router';
 import { TOUCH_ONLY } from '$lib/shell/shortcuts';
 import Button from '$lib/ui/Button';
 import ClassChips, { addClasses } from '$lib/ui/ClassChips';
 import Dialog from '$lib/ui/Dialog';
+import EmptyState from '$lib/ui/EmptyState';
 import ErrorState from '$lib/ui/ErrorState';
 import Field from '$lib/ui/Field.tsx';
 import { DialogStatus } from '$lib/ui/feedback';
 import Gate from '$lib/ui/Gate';
 import Input from '$lib/ui/Input';
+import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
 import Tabs from '$lib/ui/Tabs';
 import TextArea from '$lib/ui/TextArea';
@@ -28,6 +34,19 @@ import Viewfinder from '$lib/ui/Viewfinder';
 import { NAME_RE, suggestName, uniqueName } from '../datasets/AddDatasetDialog';
 import { whyNothingAdded, type Uploads } from './UploadStatus';
 import { images, leftOutText } from './words';
+
+export const labelUnavailable = (system: SystemInfo | undefined, error?: unknown): boolean =>
+  hub.lacks(LABEL_FEATURE) || (error instanceof ApiError && error.status === 501 && error.code === 'not_implemented') || (!!system && !hasFeature(system, LABEL_FEATURE));
+
+export function Unsupported() {
+  return (
+    <Panel pad="none">
+      <EmptyState icon={Tags} title="This server cannot label images"
+        description="Labeling asks Claude Code, Codex or Antigravity on the server's machine, so it needs a current `folo serve` started without `--mock`."
+        actions={() => <Button icon={ArrowLeft} href={href('/datasets')}>All datasets</Button>} />
+    </Panel>
+  );
+}
 
 function GatedFooter(p: {
   whyHint?: string | null; oncancel: () => void; submit?: { form: string; reason: string | null; loading: boolean; icon?: Parameters<typeof Button>[0]['icon']; label: string } | null;

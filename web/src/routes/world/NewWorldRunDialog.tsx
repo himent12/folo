@@ -1,7 +1,7 @@
 // New World Training Run dialog: rectangular W×H presets & custom dims, cloud compute picker, and SOTA recipe controls.
 import ChevronRight from '$icons/chevron-right';
 import RotateCcw from '$icons/rotate-ccw';
-import { computed, css, effect, For, signal, untrack, type Signal } from 'fw';
+import { computed, css, effect, For, signal, untrack } from 'fw';
 import { hub } from '$lib/api/index';
 import { Resource } from '$lib/api/resource';
 import type { CloudConnection, CloudProvider, Compute, CreateWorldRun, SystemInfo, WorldArch, WorldDataset, WorldModel, WorldOdeSolver, WorldRun } from '$lib/api/types';
@@ -18,6 +18,7 @@ import Meta from '$lib/ui/Meta';
 import Segmented from '$lib/ui/Segmented';
 import Select from '$lib/ui/Select';
 import Switch from '$lib/ui/Switch';
+import { onInput } from '../routeUi';
 import { errMsg, parseWholeInt, SOLVER_OPTIONS } from './worldCanvas';
 
 interface NewWorldRunDialogProps {
@@ -32,8 +33,6 @@ const WORLD_SIZE_PRESETS = [
   { label: '64×64', width: 64, height: 64 }, { label: '128×72', width: 128, height: 72 }, { label: '128×128', width: 128, height: 128 },
   { label: '256×144', width: 256, height: 144 }, { label: '256×256', width: 256, height: 256 },
 ] as const;
-
-const onInput = (s: Signal<string>) => (e: Event) => s.set((e.currentTarget as HTMLInputElement).value);
 
 export default function NewWorldRunDialog(props: NewWorldRunDialogProps) {
   const formDatasetId = signal(''), formName = signal(''), formArch = signal<WorldArch>('folo-world-n');

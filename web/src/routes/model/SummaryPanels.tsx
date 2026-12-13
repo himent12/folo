@@ -24,7 +24,7 @@ import Lineage from '$lib/ui/Lineage';
 import Meta from '$lib/ui/Meta';
 import { Figure } from '$lib/ui/Stat';
 import { formatConfThreshold } from '../playground/perClassConf';
-import { HEAD_LABEL, PRECISION_LABEL } from '../run/resolved';
+import { HEAD_LABEL, PRECISION_LABEL } from '../run/runModel';
 import { trainedFor, weightsEpoch, type ModelOperatingSummary, type ServerModelCalibration } from './helpers';
 
 /** Per-resource provenance read failures surfaced under DetailsList. */

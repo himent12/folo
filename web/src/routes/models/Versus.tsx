@@ -3,7 +3,7 @@ import Check from '$icons/check';
 import ChevronDown from '$icons/chevron-down';
 import Copy from '$icons/copy';
 import Download from '$icons/download';
-import { computed, css, For, onCleanup, signal, tick } from 'fw';
+import { computed, css, For, tick } from 'fw';
 import type { ThroughputTable } from '$lib/api/types';
 import { advantage, BENCH_SOURCE, comparable, unlike, unlikeCondition, versusYolo26n, type Versus as VersusRow } from '$lib/benchmarks';
 import { deviceName, num } from '$lib/format';
@@ -12,6 +12,7 @@ import { latencyMs, latencyRange, measuredLatency, measuredTraining } from '$lib
 import Button from '$lib/ui/Button';
 import Panel from '$lib/ui/Panel';
 import { toast } from '$lib/ui/toast';
+import { useTimedFlag } from '../routeUi';
 
 export interface VersusReportRow {
   source: 'reference' | 'server'; id?: string; metric: string; unit: string;
@@ -91,9 +92,8 @@ const HOW_FACTS: readonly { dt: string; dd: string; num?: boolean }[] = [
 export default function Versus(props: VersusProps) {
   const table = () => props.table ?? null;
   const hereRows = computed(() => serverVersusRows(table()));
-  let how: HTMLDetailsElement | undefined, alive = true, copiedTimer: ReturnType<typeof setTimeout> | undefined;
-  const copiedMd = signal(false);
-  onCleanup(() => { alive = false; clearTimeout(copiedTimer); copiedTimer = undefined; });
+  let how: HTMLDetailsElement | undefined;
+  const { flag: copiedMd, trigger: markCopied, isAlive } = useTimedFlag(1600);
 
   async function showHow() {
     if (!how) return;
@@ -105,11 +105,12 @@ export default function Versus(props: VersusProps) {
   async function copyMarkdown() {
     try {
       await navigator.clipboard.writeText(versusMarkdown(table()));
-      if (!alive) return;
-      copiedMd.set(true); clearTimeout(copiedTimer);
-      copiedTimer = setTimeout(() => { copiedTimer = undefined; if (alive) copiedMd.set(false); }, 1600);
+      if (!isAlive()) return;
+      markCopied();
       toast.success('Markdown copied', 'Engine speed comparison table copied to clipboard.', undefined, { key: 'versus-export' });
-    } catch { if (alive) toast.error(new Error('Your browser blocked clipboard access.'), 'Could not copy Markdown', { key: 'versus-export' }); }
+    } catch {
+      if (isAlive()) toast.error(new Error('Your browser blocked clipboard access.'), 'Could not copy Markdown', { key: 'versus-export' });
+    }
   }
   function downloadCsv() {
     const csv = versusCsv(table());

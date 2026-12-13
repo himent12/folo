@@ -47,15 +47,14 @@ import TableState from '$lib/ui/TableState';
 import { tooltip } from '$lib/ui/tooltip';
 import FirstStepAction, { firstStepHref, firstStepLabel, noDatasetsYet, refreshOnDatasetChange } from './firstStep';
 import { followNewDatasets } from './overview/newDatasets';
-import { focusInput, useAnnounce, useListUrlSync } from './routeUi';
-import { moveQueued, queueItems, REMOVE_LABEL } from './run/queueActions';
+import { exactTime, focusInput, tickingNow, useAnnounce, useFilterStatus, useSyncedList } from './routeUi';
+import { moveQueued, queueItems, REMOVE_LABEL } from './run/queueState';
 import { ACTIVE } from './run/runModel';
 import StopRun, { DeleteRun, RemoveQueuedDialog } from './run/StopRun';
 import {
   COMPARE_CAP_TIP, COMPARE_MAX, compareHint, compareReason, emptyFilterSummary, groups,
   leftForRun, readState, returnQuery, sortRuns, writeState, type Filter, type SortKey,
 } from './runs/listState';
-import { exactTime, tickingNow } from './runs/when';
 
 const COLS = 11;
 const SKELETON_ROWS = [0, 1, 2, 3, 4];
@@ -125,18 +124,8 @@ export default function Runs() {
   };
 
   // URL-synced filter, search, sort, and Compare selection state.
-  const { filter, query, sortKey, sortDir, selected } = useListUrlSync({
-    routeName: 'runs', path: '/runs', childRoute: 'run',
-    read: readState, write: writeState, leave: leftForRun, restore: returnQuery,
-    init: (s) => {
-      const filter = signal<Filter>(s.filter), query = signal(s.q), sortKey = signal<SortKey>(s.sort), sortDir = signal(s.dir), selected = signal<string[]>(s.sel);
-      return {
-        filter, query, sortKey, sortDir, selected,
-        readState: () => ({ filter: filter.get(), q: query.get(), sort: sortKey.get(), dir: sortDir.get(), sel: selected.get() }),
-        peekState: () => ({ filter: filter.peek(), q: query.peek(), sort: sortKey.peek(), dir: sortDir.peek(), sel: selected.peek() }),
-        applyState: (st) => { filter.set(st.filter); query.set(st.q); sortKey.set(st.sort); sortDir.set(st.dir); selected.set(st.sel); },
-      };
-    },
+  const { filter, q: query, sort: sortKey, dir: sortDir, sel: selected } = useSyncedList({
+    routeName: 'runs', path: '/runs', childRoute: 'run', read: readState, write: writeState, leave: leftForRun, restore: returnQuery,
   });
   effect(() => {
     const ids = runs.data?.map((r) => r.id);
@@ -149,9 +138,8 @@ export default function Runs() {
   const dirOf = (k: SortKey) => (sortKey.get() === k ? sortDir.get() : null);
   const now = tickingNow();
   const picking = signal(false), choosing = computed(() => picking.get() || selected.get().length > 0);
-  const searchEl = signal<HTMLInputElement | undefined>(undefined), hasFiltered = signal(false);
+  const searchEl = signal<HTMLInputElement | undefined>(undefined);
   const { liveNote, announce } = useAnnounce();
-  effect(() => { if ((filter.get() !== 'all' || query.get().trim().length > 0) && !hasFiltered.peek()) hasFiltered.set(true); });
   function clearFilters() { filter.set('all'); query.set(''); announce('Cleared run filters.'); focusInput(searchEl, () => mounted); }
   function clearSelection() {
     picking.set(false); selected.set([]);
@@ -183,11 +171,9 @@ export default function Runs() {
     return sortRuns(list, key, sortDir.get(), key === 'duration' && list.some((r) => !!r.started && !r.finished) ? now.get() : 0);
   });
   const emptySummary = computed(() => emptyFilterSummary({ filter: filter.get(), q: query.get() }));
-  const filterStatus = computed(() => {
-    const all = runs.data;
-    if (!all?.length || !hasFiltered.get()) return '';
-    const n = shown.get().length, noun = all.length === 1 ? 'run' : 'runs';
-    return n < all.length ? `Showing ${n} of ${all.length} ${noun}.` : `Showing all ${all.length} ${noun}.`;
+  const filterStatus = useFilterStatus({
+    isFiltered: () => filter.get() !== 'all' || query.get().trim().length > 0,
+    total: () => runs.data?.length, shown: () => shown.get().length, one: 'run', many: 'runs', requireNonEmpty: true,
   });
   const comparing = computed(() => selected.get().length >= 2);
   const menuSlot = computed(() => shown.get().some((r) => rowItems(r).length > 0));

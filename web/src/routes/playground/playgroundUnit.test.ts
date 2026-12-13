@@ -7,7 +7,7 @@ import type { Dataset, DatasetImage, Model, Prediction } from '$lib/api/types';
 import { pendingBlobRevokeCount, revokePendingBlobUrls, toCsv } from '$lib/tableExport';
 import { toast } from '$lib/ui/toast';
 import { compareBadgeText, drawAnnotations, exportComparePng, exportDetectionsJson, exportFilename, visibleTruthBoxes } from './export';
-import { jsonLines, jsonText, jsonTokens } from './JsonView';
+import { jsonLines, jsonText, jsonTokens } from './ResultsPanel';
 import {
   clampMediaTime, createFpsTracker, createFrameThrottle, DEFAULT_FRAME_STEP_SEC, describeCameraError, formatMediaTime,
   frameIndexAt, isVideoFile, parseMp4FrameStep, parseWebmFrameStep, probeVideoFrameStep, stepFrameTime, stopMediaStream,

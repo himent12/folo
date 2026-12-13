@@ -22,10 +22,11 @@ import Note from '$lib/ui/Note';
 import Panel from '$lib/ui/Panel';
 import StatusBadge from '$lib/ui/StatusBadge';
 import { toast } from '$lib/ui/toast';
+import { escMd, finite } from '../routeUi';
 import {
   batchSetting, closeMosaicSetting, effectiveBatchSetting, emaSetting, headSetting,
   lrSetting, optimizerSetting, precisionSetting, settingText, warmupSetting, type Setting,
-} from '../run/resolved';
+} from '../run/runModel';
 import { DATA_CAVEAT } from './state';
 
 type CompareSettingRow = [string, (r: Run) => Setting];
@@ -35,7 +36,6 @@ interface RunCompareExportInput {
 }
 
 const EXPORT_KEY = 'run-compare-export', SETTING_COL = 152, PAIR_SETTING_COL = 104, RUN_COL_MIN = 136;
-const escMd = (s: string) => s.replace(/[\r\n]+/g, ' ').replace(/[\\|`*_~[\]<>&]/g, '\\$&');
 const boldMd = (s: string) => (s.trim() ? `**${escMd(s.trim())}**` : escMd(s));
 const dsNameOf = (id: string, datasets: readonly Dataset[] | undefined, runs: readonly Run[]) =>
   datasets?.find((d) => d.id === id)?.name ?? runs.find((r) => r.config.dataset_id === id)?.dataset?.name ?? id;
@@ -100,14 +100,12 @@ export function buildRunCompareCsv(input: RunCompareExportInput): { filenameBase
   const rows: CsvCell[][] = [];
   const push = (section: string, measure: string, vals: CsvCell[]) =>
     rows.push([section, measure, new Set(vals.map((v) => (v === null ? 'null' : String(v)))).size > 1 ? 'yes' : 'no', ...vals]);
-  const numVal = (n: number | null | undefined) => (typeof n === 'number' && Number.isFinite(n) ? n : null);
-
   push('result', 'Status', ordered.map((r) => r.status));
-  push('result', 'Best mAP50-95', ordered.map((r) => numVal(r.best?.map50_95)));
+  push('result', 'Best mAP50-95', ordered.map((r) => finite(r.best?.map50_95)));
   push('result', 'Best epoch', ordered.map((r) => r.best?.epoch ?? null));
-  push('result', 'Precision (best-F1)', ordered.map((r) => numVal(bestEpochVal(r, input.metrics)?.precision)));
-  push('result', 'Recall (best-F1)', ordered.map((r) => numVal(bestEpochVal(r, input.metrics)?.recall)));
-  push('result', 'Best-F1 conf', ordered.map((r) => { const v = bestEpochVal(r, input.metrics); return !v || (v.precision === 0 && v.recall === 0) ? null : numVal(v.best_f1_conf); }));
+  push('result', 'Precision (best-F1)', ordered.map((r) => finite(bestEpochVal(r, input.metrics)?.precision)));
+  push('result', 'Recall (best-F1)', ordered.map((r) => finite(bestEpochVal(r, input.metrics)?.recall)));
+  push('result', 'Best-F1 conf', ordered.map((r) => { const v = bestEpochVal(r, input.metrics); return !v || (v.precision === 0 && v.recall === 0) ? null : finite(v.best_f1_conf); }));
   for (const [label, fn] of buildCompareSettingRows(input.datasets, input.startOf)) push('setting', label, ordered.map((r) => settingText(fn(r))));
   return { filenameBase: `runs-compare-${ordered[0]?.name ?? 'runs'}-${ordered.length}`, headers, rows };
 }

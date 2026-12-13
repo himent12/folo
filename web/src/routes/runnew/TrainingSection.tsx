@@ -24,7 +24,7 @@ import Segmented from '$lib/ui/Segmented';
 import Select from '$lib/ui/Select';
 import Slider from '$lib/ui/Slider';
 import Switch from '$lib/ui/Switch';
-import { optimizerLabel } from '../run/resolved';
+import { optimizerLabel } from '../run/runModel';
 import { DEFAULT_AUGMENT, IMGSZ_OPTIONS } from './draft';
 import { AMP_SPEEDUP } from './estimate';
 import { LOCAL, type RunNewState } from './state';

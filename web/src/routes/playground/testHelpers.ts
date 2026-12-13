@@ -20,8 +20,8 @@ import type { Det, SinglePredictInput, Source } from './predict';
 import { consumeThresholdHandoff, session, URL_DELAY_MS } from './session';
 import type { BatchItem, UseBatchSessionInput } from './useBatchSession';
 import type { CompareControllerInput } from './useCompare';
-import type { MediaMode, MediaSession } from './useMediaSession';
-import type { UseTrackingInput } from './useTracking';
+import type { MediaMode, MediaSession } from './media';
+import type { UseTrackingInput } from './tracking';
 
 export { click, deferred as makeDeferred, onTeardown as onTestCleanup, setViewportWidth, stubClipboard as mockClipboard, textOf, until };
 

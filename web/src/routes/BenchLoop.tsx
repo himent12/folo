@@ -36,7 +36,7 @@ import { generationDomain, generationPoints } from './bench/charts';
 import { BenchPageShell, ConfirmDialog, useBenchLive, useConfirmAction } from './bench/dialogForm';
 import { hintText, intervalText, labelsLine, LOOP_CAVEAT, loopQuestion, loopStatus, loopSteps, loopVerdictText, progressFacts, scoreText, VERDICT } from './bench/words';
 import Callout from './run/Callout';
-import { tickingNow } from './runs/when';
+import { tickingNow } from './routeUi';
 
 const PLOT = 220;
 const SPLIT_NAME = { train: 'training', val: 'validation', test: 'test' } as const;

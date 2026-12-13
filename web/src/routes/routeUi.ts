@@ -1,8 +1,90 @@
-// Shared UI/router plumbing for Studio routes: live-region announcer, Escape guard, timed flags, ?new=1, and URL list sync.
-import { effect, onCleanup, signal, untrack, type ReadSignal, type Signal } from 'fw';
+// Shared UI/router/list plumbing for Studio routes: live-region announcer, Escape guard, timed flags, ?new=1, clocks, hub-reset, and URL list sync.
+import { computed, effect, onCleanup, signal, untrack, type ReadSignal, type Signal } from 'fw';
 import { hub } from '$lib/api/index';
 import { router } from '$lib/router';
 import { gChord } from '$lib/shell/shortcuts';
+import { toast } from '$lib/ui/toast';
+
+/** Copies `text` to the clipboard and shows a success or error toast. */
+export async function copyWithToast(text: string, okTitle: string, failTitle = 'Could not copy', detail?: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    if (detail !== undefined) toast.success(okTitle, detail);
+    else toast.success(okTitle);
+    return true;
+  } catch (err) {
+    toast.error(err, failTitle);
+    return false;
+  }
+}
+
+/** Returns `v` when it is a finite number, else `null`. */
+export const finite = (v: number | null | undefined): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+/** Escapes Markdown table cell / heading characters and collapses newlines. */
+export const escMd = (s: string): string => s.replace(/[\r\n]+/g, ' ').replace(/[\\|`*_~[\]<>&]/g, '\\$&');
+
+/** Strips line breaks from a URL `q` search param. */
+export const cleanQuery = (q: URLSearchParams): string => (q.get('q') ?? '').replace(/[\r\n]+/g, '');
+
+/** Reads an enum query param against `valid`, falling back to `fallback`. */
+export const readEnum = <T extends string>(raw: string | null, valid: readonly T[], fallback: T): T =>
+  raw && valid.includes(raw as T) ? (raw as T) : fallback;
+
+/** Copies query params from `preserve`, omitting keys in `own`. */
+export function copyParams(preserve: URLSearchParams | undefined, own: readonly string[]): URLSearchParams {
+  const q = new URLSearchParams();
+  if (preserve) for (const [k, v] of preserve.entries()) if (!own.includes(k)) q.append(k, v);
+  return q;
+}
+
+/** Formats a standard 0-match filter summary for list routes. */
+export function emptySummaryText(kind: string | null, term: string, noun: string, noneSuffix: string, fallback: string): string {
+  return kind && term ? `No ${kind} ${noun} match "${term}".`
+    : kind ? `No ${kind} ${noun} ${noneSuffix}`
+    : term ? `No ${noun} match "${term}".`
+    : fallback;
+}
+
+/** Stable sort placing null keys last in either direction, tie-breaking by `tie(a, b)`. */
+export function sortByKey<T>(items: readonly T[], keyOf: (item: T) => number | string | null, dir: 'asc' | 'desc', tie: (a: T, b: T) => number): T[] {
+  const sign = dir === 'asc' ? 1 : -1;
+  return items.map((item, i) => ({ item, i, k: keyOf(item) })).sort((a, b) => {
+    if (a.k === null || b.k === null) return a.k === b.k ? tie(a.item, b.item) || a.i - b.i : a.k === null ? 1 : -1;
+    return (typeof a.k === 'number' && typeof b.k === 'number' ? a.k - b.k : String(a.k).localeCompare(String(b.k))) * sign || tie(a.item, b.item) || a.i - b.i;
+  }).map((x) => x.item);
+}
+
+/** Formats an ISO timestamp in local 24h time for tooltips, or undefined if invalid. */
+export function exactTime(iso: string | null | undefined): string | undefined {
+  if (!iso) return undefined;
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? undefined : d.toLocaleString('en-US', { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+}
+
+/** Reactive epoch-ms clock ticking every `every` ms while mounted. */
+export function tickingNow(every = 30_000) {
+  const now = signal(Date.now());
+  effect(() => { const t = setInterval(() => now.set(Date.now()), every); return () => clearInterval(t); });
+  return now;
+}
+
+/** Live check for `hub.mode === 'connecting'` (avoids TypeScript narrowing across `await`). */
+export const isHubConnecting = () => hub.mode === 'connecting';
+
+/** Calls `onReset` whenever `hub.epoch` or `hub.mode === 'connecting'` changes after initial mount. */
+export function watchHubReset(onReset: (epoch: number, connecting: boolean) => void) {
+  let prevEpoch = untrack(() => hub.epoch), prevConnecting = untrack(() => hub.mode === 'connecting');
+  effect(() => {
+    const ep = hub.epoch, connecting = hub.mode === 'connecting';
+    if (ep === prevEpoch && connecting === prevConnecting) return;
+    prevEpoch = ep; prevConnecting = connecting;
+    onReset(ep, connecting);
+  });
+}
+
+/** Input handler wiring an `<input>`/`<textarea>` value into a string signal. */
+export const onInput = (s: Signal<string>) => (e: Event) => s.set((e.currentTarget as HTMLInputElement).value);
 
 /** True when an open popover, modal, menu, tooltip, or G-chord should own Escape. */
 export function isEscapeBlocked(): boolean {
@@ -32,11 +114,12 @@ export function useTimedFlag(ms = 1600) {
   let timer: ReturnType<typeof setTimeout> | undefined, alive = true;
   onCleanup(() => { alive = false; clearTimeout(timer); timer = undefined; });
   const trigger = () => {
+    if (!alive) return;
     flag.set(true);
     clearTimeout(timer);
     timer = setTimeout(() => { timer = undefined; if (alive) flag.set(false); }, ms);
   };
-  return { flag, trigger };
+  return { flag, trigger, isAlive: () => alive };
 }
 
 /** Focuses a bound input element on the next microtask if still connected and enabled. */
@@ -104,4 +187,41 @@ export function useListUrlSync<
     applyState(opts.read(router.location.query));
   });
   return res;
+}
+
+/** Signal-map wrapper over `useListUrlSync` for flat URL-synced list states. */
+export function useSyncedList<S extends Record<string, unknown>>(opts: {
+  routeName: string; path: string; childRoute?: string;
+  read: (q: URLSearchParams) => S; write: (s: S, preserve?: URLSearchParams) => string;
+  leave?: (entry: number, q: string) => void; restore?: (entry: number, q: URLSearchParams) => string | null;
+}): { [K in keyof S]: Signal<S[K]> } {
+  return useListUrlSync({
+    ...opts,
+    init: (start) => {
+      const keys = Object.keys(start) as (keyof S)[];
+      const sigs = Object.fromEntries(keys.map((k) => [k, signal(start[k])])) as unknown as { [K in keyof S]: Signal<S[K]> };
+      return {
+        ...sigs,
+        readState: () => Object.fromEntries(keys.map((k) => [k, sigs[k].get()])) as S,
+        peekState: () => Object.fromEntries(keys.map((k) => [k, sigs[k].peek()])) as S,
+        applyState: (st: S) => { for (const k of keys) sigs[k].set(st[k]); },
+      };
+    },
+  });
+}
+
+/** Tracks whether filters have ever been engaged and builds a polite screen-reader count summary. */
+export function useFilterStatus(opts: {
+  isFiltered: () => boolean; total: () => number | undefined; shown: () => number;
+  one: string; many: string; skip?: () => boolean; requireNonEmpty?: boolean;
+  formatAll?: (all: number) => string;
+}) {
+  const hasFiltered = signal(false);
+  effect(() => { if (opts.isFiltered() && !hasFiltered.peek()) hasFiltered.set(true); });
+  return computed(() => {
+    const all = opts.total();
+    if (all === undefined || (opts.requireNonEmpty && !all) || !hasFiltered.get() || opts.skip?.()) return '';
+    const n = opts.shown(), totalText = opts.formatAll ? opts.formatAll(all) : `${all} ${all === 1 ? opts.one : opts.many}`;
+    return n < all ? `Showing ${n} of ${totalText}.` : `Showing all ${totalText}.`;
+  });
 }

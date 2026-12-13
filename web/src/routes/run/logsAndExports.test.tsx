@@ -10,7 +10,7 @@ import { pendingBlobRevokeCount, revokePendingBlobUrls, toCsv } from '$lib/table
 import { buildRunCompareCsv, buildRunCompareMarkdown, orderedRunsForExport, runExportLabel } from '../compare/CompareTable';
 import RunPage from '../Run';
 import RunCompare from '../RunCompare';
-import CheckpointCli from './CheckpointCli';
+import { CheckpointCli } from './ConfigPanel';
 import Logs, { logPieces } from './Logs';
 import {
   buildCheckpointCli, buildLatestPerClass, buildRunMetricsCsvRows, buildRunMetricsJson,

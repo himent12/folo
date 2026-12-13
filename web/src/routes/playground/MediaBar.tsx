@@ -17,10 +17,8 @@ import Slider from '$lib/ui/Slider';
 import Switch from '$lib/ui/Switch';
 import { tooltip } from '$lib/ui/tooltip';
 import { drawAnnotations } from './export';
-import { formatMediaTime, frameIndexAt, totalFramesFor } from './media';
-import type { TrackTrail } from './tracking';
-import type { MediaSession } from './useMediaSession';
-import type { TrackingController } from './useTracking';
+import { formatMediaTime, frameIndexAt, totalFramesFor, type MediaSession } from './media';
+import type { TrackingController, TrackTrail } from './tracking';
 
 type VideoAction = 'step-back' | 'step-fwd' | 'detect';
 

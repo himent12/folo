@@ -43,7 +43,7 @@ import { axisWhyNot, costFacts, coverageFacts, entryStatus, hintText, scoreText,
 import { useScrollSpy } from './firstStep';
 import { modelLabel } from './label/words';
 import Callout from './run/Callout';
-import { tickingNow } from './runs/when';
+import { tickingNow } from './routeUi';
 
 const SECTIONS = [
   { id: 'score', label: 'Score' }, { id: 'accuracy', label: 'Accuracy' }, { id: 'robustness', label: 'Robustness' },
