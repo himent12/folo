@@ -1,15 +1,10 @@
 """Detector stem (Conv 3->16 s2, Conv 16->32 s2, BN folded, SiLU) in PyTorch for experiment H."""
 
-import os
+import os, sys
 from pathlib import Path
-import sys
-
-import numpy as np
-import torch
-import torch.nn.functional as F
+import numpy as np, torch, torch.nn.functional as F
 
 sys.path[:0] = [str(p) for p in (Path(__file__).resolve().parent, Path(__file__).resolve().parents[1]) if str(p) not in sys.path]
-
 from _common import read_jsonl  # noqa: E402
 from check_features import conv, read_folo  # noqa: E402
 
@@ -20,8 +15,7 @@ class Stem(torch.nn.Module):
         w = read_folo(weights, "backbone.")
         for name, key in (("c0", "backbone.stem"), ("c1", "backbone.down2")):
             k, b = conv(w, key)
-            self.register_buffer(name + "_w", k)
-            self.register_buffer(name + "_b", b)
+            self.register_buffer(name + "_w", k); self.register_buffer(name + "_b", b)
 
     @torch.no_grad()
     def forward(self, u8):

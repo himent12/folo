@@ -1,7 +1,6 @@
 """Thin client for boat.dev CPU sandboxes. CLI: python tools/boat.py ls | run <sid> <cmd> | stop <sid> | rm <sid>."""
-import json
-import sys
-import time
+
+import json, sys, time
 from pathlib import Path
 import requests
 
@@ -29,18 +28,16 @@ class Boat:
             raise RuntimeError(f"{method} {path} -> {r.status_code}: {js.get('code')} {js.get('message')}")
         return js
 
-    def ls(self):
-        return self._r("GET", "/sandboxes?limit=200")["sandboxes"]
-
-    def info(self, sid):
-        js = self._r("GET", f"/sandboxes/{sid}")
-        return js.get("sandbox", js)
+    def ls(self): return self._r("GET", "/sandboxes?limit=200")["sandboxes"]
+    def info(self, sid): return (js := self._r("GET", f"/sandboxes/{sid}")).get("sandbox", js)
+    def proc(self, sid, pid): return self._r("GET", f"/sandboxes/{sid}/commands/{pid}")
+    def stop(self, sid): return self._r("POST", f"/sandboxes/{sid}/stop", json={})
+    def delete(self, sid): return self._r("DELETE", f"/sandboxes/{sid}", headers={"X-Ascii-Confirm-Delete": sid})
 
     def wait(self, sid, timeout=900):
         t0 = time.time()
         while time.time() - t0 < timeout:
-            st = self.info(sid).get("state")
-            if st in ("ready", "idle", "running"):
+            if (st := self.info(sid).get("state")) in ("ready", "idle", "running"):
                 return st
             if st in ("error", "cancelled", "archived"):
                 raise RuntimeError(f"sandbox {sid} state {st}")
@@ -48,26 +45,19 @@ class Boat:
         raise TimeoutError(sid)
 
     def create(self, type="default", name=None, ttl=3600, wait=True, **extra):
-        body = {"type": type, "ttlSeconds": ttl, **extra, **({"name": name} if name else {})}
-        sid = self._r("POST", "/sandboxes", json=body)["sandbox"]["id"]
+        sid = self._r("POST", "/sandboxes", json={"type": type, "ttlSeconds": ttl, **extra, **({"name": name} if name else {})})["sandbox"]["id"]
         if wait:
             self.wait(sid)
         return sid
 
     def resume(self, sid, **body):
-        self._r("POST", f"/sandboxes/{sid}/resume", json=body)
-        self.wait(sid)
+        self._r("POST", f"/sandboxes/{sid}/resume", json=body); self.wait(sid)
 
     def run(self, sid, cmd, timeout=600, cwd=None):
-        body = {"command": cmd, "timeoutSeconds": timeout, **({"cwd": cwd} if cwd else {})}
-        return self._r("POST", f"/sandboxes/{sid}/commands", json=body, timeout=timeout + 60)
+        return self._r("POST", f"/sandboxes/{sid}/commands", json={"command": cmd, "timeoutSeconds": timeout, **({"cwd": cwd} if cwd else {})}, timeout=timeout + 60)
 
     def start(self, sid, cmd, cwd=None):
-        body = {"command": cmd, "detached": True, **({"cwd": cwd} if cwd else {})}
-        return self._r("POST", f"/sandboxes/{sid}/commands", json=body)["processId"]
-
-    def proc(self, sid, pid):
-        return self._r("GET", f"/sandboxes/{sid}/commands/{pid}")
+        return self._r("POST", f"/sandboxes/{sid}/commands", json={"command": cmd, "detached": True, **({"cwd": cwd} if cwd else {})})["processId"]
 
     def put(self, sid, local, remote):
         u = self._r("POST", f"/sandboxes/{sid}/files/upload-url", json={"path": remote, "ttlSeconds": 3600})
@@ -81,12 +71,6 @@ class Boat:
             with open(local, "wb") as f:
                 for chunk in r.iter_content(1 << 20):
                     f.write(chunk)
-
-    def stop(self, sid):
-        return self._r("POST", f"/sandboxes/{sid}/stop", json={})
-
-    def delete(self, sid):
-        return self._r("DELETE", f"/sandboxes/{sid}", headers={"X-Ascii-Confirm-Delete": sid})
 
 
 if __name__ == "__main__":

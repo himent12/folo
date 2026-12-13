@@ -2,28 +2,19 @@
 
 from __future__ import annotations
 
-import argparse
-import json
-import os
+import argparse, json, os, platform, re, subprocess, sys, threading, time
 from pathlib import Path
-import platform
-import re
-import subprocess
-import sys
-import threading
-import time
 
 sys.path[:0] = [str(p) for p in (Path(__file__).resolve().parent, Path(__file__).resolve().parents[1]) if str(p) not in sys.path]
 
-from _common import isolate_ultralytics, write_json  # noqa: E402
+from _common import cli, isolate_ultralytics, read_json, write_json  # noqa: E402
 from bench_timing import (  # noqa: E402,F401  (percentile, summarize: test_ultralytics_bench.py)
     cpu_cores_busy, cpu_snapshot, percentile, summarize, summarize_training, time_cuda, time_host, wait_for_quiet_cpu,
 )
 from bench_workloads import IMGSZ, MODELS, TRAIN_MODELS, load_detection_model, make_dataset, predict_e2e, sample_images  # noqa: E402
 
 os.environ["YOLO_AUTOINSTALL"] = "false"
-BUSY_PCT = 5.0
-SECTIONS = ("params", "gpu_fwd", "gpu_e2e", "cpu", "train_step", "train")
+BUSY_PCT, SECTIONS = 5.0, ("params", "gpu_fwd", "gpu_e2e", "cpu", "train_step", "train")
 
 
 def nvidia_smi() -> dict:
@@ -42,7 +33,6 @@ def our_pids() -> set[int]:
 def proc_label(pid: int) -> str:
     try:
         import psutil
-
         return f"pid {pid} {psutil.Process(pid).name()}"
     except Exception:
         return f"pid {pid}"
@@ -107,10 +97,8 @@ def wait_for_quiet_gpu(max_wait_s: float, max_failures: int = 3) -> dict[str, fl
     t0, failures, load = time.perf_counter(), 0, foreign_gpu_load()
     while load != {} and time.perf_counter() - t0 < max_wait_s:
         if load is None:
-            failures += 1
-            if failures >= max_failures:
-                print("[wait] cannot query GPU load; proceeding with contention unknown", flush=True)
-                break
+            if (failures := failures + 1) >= max_failures:
+                print("[wait] cannot query GPU load; proceeding with contention unknown", flush=True); break
             time.sleep(5)
         else:
             failures = 0
@@ -186,8 +174,7 @@ def section_gpu_fwd(weights_dir: Path, quick: bool) -> list[dict]:
                     r.update(model=name, precision=precision, batch=batch, cudnn_benchmark=bench_on)
                     rows.append(WATCH.tag(r))
                     print(f"[gpu_fwd] {name} {precision:11s} b{batch:<2d} cudnn.bench={int(bench_on)}: median {r['median_ms']:.3f} ms, p90 {r['p90_ms']:.3f} ms, {r['throughput_images_per_s']:.0f} img/s", flush=True)
-            del m
-            torch.cuda.empty_cache()
+            del m; torch.cuda.empty_cache()
     torch.backends.cudnn.benchmark, torch.backends.cudnn.allow_tf32 = False, True
     return rows
 
@@ -213,8 +200,7 @@ def section_cpu(weights_dir: Path, data_dir: Path, threads: list[int], quick: bo
     import torch
 
     images, rows, default_threads = sample_images(data_dir, 1), [], torch.get_num_threads()
-    WATCH.paused.set()
-    time.sleep(3.0)
+    WATCH.paused.set(); time.sleep(3.0)
 
     def measure(fn, extra: dict) -> dict:
         load, c0 = wait_for_quiet_cpu(max_wait_s), cpu_snapshot()
@@ -239,9 +225,7 @@ def section_cpu(weights_dir: Path, data_dir: Path, threads: list[int], quick: bo
                     dict(model=name, kind="e2e-ultralytics-default"))
         r["threads"] = r["torch_threads_seen"][-1]
         print(f"[cpu] {name} e2e UL default ({r['torch_threads_seen']} threads): median {r['median_ms']:.2f} ms", flush=True)
-    torch.set_num_threads(default_threads)
-    WATCH.reset()
-    WATCH.paused.clear()
+    torch.set_num_threads(default_threads); WATCH.reset(); WATCH.paused.clear()
     return rows
 
 
@@ -258,27 +242,21 @@ def section_train_step(weights_dir: Path, quick: bool) -> list[dict]:
             for p in m.parameters():
                 p.requires_grad_(True)
             m.args, per_img = get_cfg(), 8
-            img = torch.rand(batch, 3, IMGSZ, IMGSZ, generator=g).cuda()
             n = batch * per_img
-            xy = torch.rand(n, 2, generator=g) * 0.8 + 0.1
-            wh = torch.rand(n, 2, generator=g) * 0.15 + 0.03
+            bboxes = torch.cat([torch.rand(n, 2, generator=g) * 0.8 + 0.1, torch.rand(n, 2, generator=g) * 0.15 + 0.03], 1).cuda()
             targets = {
-                "img": img,
+                "img": torch.rand(batch, 3, IMGSZ, IMGSZ, generator=g).cuda(),
                 "batch_idx": torch.arange(batch).repeat_interleave(per_img).float().cuda(),
                 "cls": torch.randint(0, len(m.names), (n, 1), generator=g).float().cuda(),
-                "bboxes": torch.cat([xy, wh], 1).cuda(),
+                "bboxes": bboxes,
             }
-            opt = torch.optim.SGD(m.parameters(), lr=1e-3, momentum=0.937, nesterov=True, weight_decay=5e-4)
-            scaler = torch.amp.GradScaler("cuda", enabled=amp)
+            opt, scaler = torch.optim.SGD(m.parameters(), lr=1e-3, momentum=0.937, nesterov=True, weight_decay=5e-4), torch.amp.GradScaler("cuda", enabled=amp)
             torch.cuda.reset_peak_memory_stats()
 
             def step(m=m, opt=opt, scaler=scaler, amp=amp, targets=targets):
                 with torch.autocast("cuda", dtype=torch.float16, enabled=amp):
                     loss, _ = m.loss(targets)
-                scaler.scale(loss.sum()).backward()
-                scaler.step(opt)
-                scaler.update()
-                opt.zero_grad(set_to_none=True)
+                scaler.scale(loss.sum()).backward(); scaler.step(opt); scaler.update(); opt.zero_grad(set_to_none=True)
 
             iters = 30 // (3 if quick else 1)
             r = time_cuda(step, batch, warmup=10, iters=iters, tp_iters=iters)
@@ -286,8 +264,7 @@ def section_train_step(weights_dir: Path, quick: bool) -> list[dict]:
                      max_memory_reserved_mib=round(torch.cuda.max_memory_reserved() / 2**20))
             rows.append(WATCH.tag(r))
             print(f"[train_step] {name} amp={int(amp)}: median {r['median_ms']:.2f} ms/step, {r['throughput_images_per_s']:.0f} img/s, peak alloc {r['max_memory_allocated_mib']} MiB", flush=True)
-            del m, opt, targets
-            torch.cuda.empty_cache()
+            del m, opt, targets; torch.cuda.empty_cache()
     return rows
 
 
@@ -295,8 +272,7 @@ def train_one(weights: Path, data_yaml: Path, work_dir: Path, amp: bool, epochs:
     import torch
     from ultralytics import YOLO
 
-    WATCH.start()
-    torch.cuda.reset_peak_memory_stats()
+    WATCH.start(); torch.cuda.reset_peak_memory_stats()
     model, stamps, counts, epoch_wall, epoch_cpu, mem, state = YOLO(str(weights)), {}, {}, {}, {}, {}, {"pending": 0}
 
     def on_train_start(tr):
@@ -309,14 +285,11 @@ def train_one(weights: Path, data_yaml: Path, work_dir: Path, amp: bool, epochs:
 
     def on_batch_end(tr):
         torch.cuda.synchronize()
-        stamps[tr.epoch].append(time.perf_counter())
-        counts[tr.epoch].append(state["pending"])
+        stamps[tr.epoch].append(time.perf_counter()); counts[tr.epoch].append(state["pending"])
 
     def on_epoch_end(tr):
         torch.cuda.synchronize()
-        epoch_wall[tr.epoch].append(time.perf_counter())
-        epoch_cpu[tr.epoch].append(cpu_snapshot())
-        state["batch_size"] = tr.batch_size
+        epoch_wall[tr.epoch].append(time.perf_counter()); epoch_cpu[tr.epoch].append(cpu_snapshot()); state["batch_size"] = tr.batch_size
         mem.update(max_memory_allocated_mib=round(torch.cuda.max_memory_allocated() / 2**20),
                    max_memory_reserved_mib=round(torch.cuda.max_memory_reserved() / 2**20),
                    nvidia_smi_memory_used_mib=nvidia_smi().get("memory.used"))
@@ -328,12 +301,12 @@ def train_one(weights: Path, data_yaml: Path, work_dir: Path, amp: bool, epochs:
     model.train(data=str(data_yaml), imgsz=IMGSZ, epochs=epochs, batch=batch, workers=8, amp=amp, device=0,
                 optimizer="MuSGD", close_mosaic=0, val=False, plots=False, save=False,
                 project=str(work_dir / "runs"), name=f"{weights.stem}-amp{int(amp)}", exist_ok=True, verbose=False, seed=0)
-    total_train_call_s = time.perf_counter() - t0
-    out_json.write_text(json.dumps({
+    total_train_call_s = round(time.perf_counter() - t0, 2)
+    write_json(out_json, {
         "model": weights.stem, "amp": amp, "batch": batch, "effective_batch": state.get("batch_size", batch),
         "imgsz": IMGSZ, "workers": 8, **summarize_training(stamps, counts, epoch_wall, epoch_cpu),
-        "total_train_call_s": round(total_train_call_s, 2), **mem, **WATCH.tag({}),
-    }, indent=2))
+        "total_train_call_s": total_train_call_s, **mem, **WATCH.tag({}),
+    }, indent=2)
 
 
 def section_train(weights_dir: Path, work_dir: Path, data_yaml: Path, epochs: int, max_wait_s: float, repeats: int) -> list[dict]:
@@ -349,8 +322,7 @@ def section_train(weights_dir: Path, work_dir: Path, data_yaml: Path, epochs: in
         print(f"[train] {name} amp={int(amp)} (cpu load before {cpu_load}%) ...", flush=True)
         subprocess.run(cmd, check=True, cwd=work_dir)
         WATCH.reset()
-        r = json.loads(out.read_text())
-        r.update(repeat=rep_i, system_cpu_pct_before=cpu_load)
+        r = {**read_json(out), "repeat": rep_i, "system_cpu_pct_before": cpu_load}
         rows.append(r)
         last = r["epochs"][-1]
         print(f"[train] {name} amp={int(amp)} r{rep_i}: median-batch equivalent {r['steady_images_per_s']:.0f} img/s, "
@@ -360,10 +332,8 @@ def section_train(weights_dir: Path, work_dir: Path, data_yaml: Path, epochs: in
 
 
 _CLI_ARGS = (
-    ("--weights-dir", {"type": Path, "default": Path(".")}),
-    ("--work-dir", {"type": Path, "default": Path("D:/folo-bench")}),
-    ("--out", {"type": Path, "default": Path("bench/baselines/results.json")}),
-    ("--sections", {"default": ",".join(SECTIONS)}),
+    ("--weights-dir", {"type": Path, "default": Path(".")}), ("--work-dir", {"type": Path, "default": Path("D:/folo-bench")}),
+    ("--out", {"type": Path, "default": Path("bench/baselines/results.json")}), ("--sections", {"default": ",".join(SECTIONS)}),
     ("--cpu-threads", {"default": "", "help": "comma list, default: logical cores, physical cores, 8"}),
     ("--n-train", {"type": int, "default": 512}), ("--n-val", {"type": int, "default": 64}),
     ("--epochs", {"type": int, "default": 2}), ("--train-repeats", {"type": int, "default": 2}),
@@ -376,10 +346,7 @@ _CLI_ARGS = (
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for flag, kw in _CLI_ARGS:
-        ap.add_argument(flag, **kw)
-    args = ap.parse_args()
+    args = cli(_CLI_ARGS, __doc__, raw=True)
     work_dir = args.work_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     isolate_ultralytics(work_dir)
@@ -404,7 +371,7 @@ def main() -> None:
     results: dict = {"schema": 2, "date": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "environment": env, "config": config, "sections_meta": {}, "gpu_state": {}}
     prev: dict = {}
     if args.out.exists():
-        prev = json.loads(args.out.read_text())
+        prev = read_json(args.out)
         prev_meta = prev.get("sections_meta", {})
         for k in SECTIONS:
             if k in prev and (k not in sections or (k == "train" and args.train_append)):
@@ -422,9 +389,7 @@ def main() -> None:
         prev_runs = prev.get("train", []) if args.train_append else []
         new = section_train(weights_dir, work_dir, data_yaml, args.epochs, args.max_wait, args.train_repeats)
         first = max((r["repeat"] for r in prev_runs), default=-1) + 1
-        for r in new:
-            r["repeat"] += first
-        return prev_runs + new
+        return prev_runs + [{**r, "repeat": r["repeat"] + first} for r in new]
 
     runners = {
         "params": lambda: section_params(weights_dir), "gpu_fwd": lambda: section_gpu_fwd(weights_dir, args.quick),

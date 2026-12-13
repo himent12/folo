@@ -3,9 +3,9 @@ import { existsSync, readFileSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 import { REPO_DIR } from './config.ts';
 
-const DESIGN_DIR = resolve(REPO_DIR, 'design');
-const HEX = /^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$/;
+const DESIGN_DIR = resolve(REPO_DIR, 'design'), HEX = /^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$/;
 type Json = Record<string, unknown>;
+type Var = [string, string];
 interface Layer { x: number; y: number; blur: number; spread: number; color: string }
 interface FontSpec { family: string; fallback: string[]; weights: number[]; files: Record<string, string> }
 interface TypeStep { size: number; line: number; tracking: number; weight: number }
@@ -14,16 +14,14 @@ const kebab = (s: string) => s.replace(/[_.]/g, '-');
 const px = (n: number) => (n === 0 ? '0' : `${n}px`);
 const entries = (o: unknown) => Object.entries(o as Json).filter(([k]) => !k.startsWith('$'));
 const readTokens = () => JSON.parse(readFileSync(resolve(DESIGN_DIR, 'tokens.json'), 'utf8')) as Json;
-const block = (sel: string, vars: [string, string][], indent = '') =>
-  `${indent}${sel} {\n${vars.map(([k, v]) => `${indent}  ${k}: ${v};`).join('\n')}\n${indent}}\n`;
-
-function hex(v: unknown, where: string): string {
+const block = (sel: string, vars: Var[], indent = '') => `${indent}${sel} {\n${vars.map(([k, v]) => `${indent}  ${k}: ${v};`).join('\n')}\n${indent}}\n`;
+const hex = (v: unknown, where: string): string => {
   if (typeof v !== 'string' || !HEX.test(v)) throw new Error(`tokens.json ${where}: expected #RRGGBB or #RRGGBBAA, got ${v}`);
   return v.toLowerCase();
-}
+};
 
-function themeVars(t: Json, name: string): [string, string][] {
-  const out: [string, string][] = [];
+function themeVars(t: Json, name: string): Var[] {
+  const out: Var[] = [];
   for (const [group, val] of entries((t.color as Json)[name])) {
     if (typeof val === 'string') { out.push([`--${kebab(group)}`, hex(val, `color.${name}.${group}`)]); continue; }
     for (const [k, v] of entries(val)) {
@@ -40,10 +38,11 @@ function themeVars(t: Json, name: string): [string, string][] {
   return out;
 }
 
-function staticVars(t: Json): [string, string][] {
+function staticVars(t: Json): Var[] {
   const font = t.font as { sans: FontSpec; mono: FontSpec; weight: Record<string, number> };
+  const motion = t.motion as { duration: Record<string, number>; easing: Record<string, number[]> };
   const fam = (f: FontSpec) => [`"${f.family}"`, ...f.fallback.map((x) => (/\s/.test(x) ? `"${x}"` : x))].join(', ');
-  const out: [string, string][] = [['--font-sans', fam(font.sans)], ['--font-mono', fam(font.mono)]];
+  const out: Var[] = [['--font-sans', fam(font.sans)], ['--font-mono', fam(font.mono)]];
   for (const [k, v] of Object.entries(font.weight)) out.push([`--weight-${k}`, String(v)]);
   for (const [k, s] of entries(t.type) as [string, TypeStep][]) {
     out.push([`--type-${k}-size`, px(s.size)], [`--type-${k}-line`, px(s.line)], [`--type-${k}-tracking`, s.tracking === 0 ? '0' : `${s.tracking}em`], [`--type-${k}-weight`, String(s.weight)]);
@@ -54,7 +53,6 @@ function staticVars(t: Json): [string, string][] {
     if (typeof v === 'object' && v) for (const [k2, v2] of entries(v)) out.push([`--${kebab(k)}-${k2}`, px(v2 as number)]);
     else out.push([`--size-${kebab(k)}`, px(v as number)]);
   }
-  const motion = t.motion as { duration: Record<string, number>; easing: Record<string, number[]> };
   for (const [k, v] of entries(motion.duration)) out.push([`--dur-${k}`, `${v}ms`]);
   for (const [k, v] of entries(motion.easing)) out.push([`--ease-${k}`, `cubic-bezier(${(v as number[]).join(', ')})`]);
   for (const [k, v] of entries(t.z)) out.push([`--z-${k}`, String(v)]);
@@ -62,8 +60,7 @@ function staticVars(t: Json): [string, string][] {
 }
 
 function fontFaces(t: Json, cssDir: string): string {
-  const font = t.font as { sans: FontSpec; mono: FontSpec };
-  const rel = relative(cssDir, DESIGN_DIR).replace(/\\/g, '/');
+  const font = t.font as { sans: FontSpec; mono: FontSpec }, rel = relative(cssDir, DESIGN_DIR).replace(/\\/g, '/');
   return [font.sans, font.mono].flatMap((f) => f.weights.map((w) => {
     const file = f.files[String(w)];
     if (!file) throw new Error(`tokens.json font ${f.family}: no file for weight ${w}`);
@@ -79,14 +76,12 @@ export function themeColors(): { dark: string; light: string } {
 
 export function tokensCss(cssDir: string): string {
   const t = readTokens();
-  const dark: [string, string][] = [['color-scheme', 'dark'], ...themeVars(t, 'dark')];
-  const light: [string, string][] = [['color-scheme', 'light'], ...themeVars(t, 'light')];
-  const reduced: [string, string][] = entries((t.motion as { duration: Json }).duration).map(([k]) => [`--dur-${k}`, '0ms']);
+  const dark: Var[] = [['color-scheme', 'dark'], ...themeVars(t, 'dark')];
+  const light: Var[] = [['color-scheme', 'light'], ...themeVars(t, 'light')];
+  const reduced: Var[] = entries((t.motion as { duration: Json }).duration).map(([k]) => [`--dur-${k}`, '0ms']);
   return [
     '/* Generated by site/scripts/tokens.ts from design/tokens.json. Do not edit. */\n',
-    fontFaces(t, cssDir),
-    block(':root', staticVars(t)),
-    block(':root,\n:root[data-theme="dark"]', dark),
+    fontFaces(t, cssDir), block(':root', staticVars(t)), block(':root,\n:root[data-theme="dark"]', dark),
     `@media (prefers-color-scheme: light) {\n${block(':root:not([data-theme="dark"])', light, '  ')}}\n`,
     block(':root[data-theme="light"]', light),
     `@media (prefers-reduced-motion: reduce) {\n${block(':root', reduced, '  ')}}\n`,

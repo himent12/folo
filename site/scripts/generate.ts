@@ -23,20 +23,14 @@ interface Page extends PageRef { group: string; label: string; parsed: ParsedPag
 const read = (src: string) => readFileSync(resolve(REPO_DIR, src), 'utf8').replace(/\r\n/g, '\n');
 const writeFile = (path: string, data: string | Buffer) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, data); };
 
-function expectedSources(): string[] {
-  return readdirSync(resolve(REPO_DIR, 'docs')).filter((f) => f.endsWith('.md')).map((f) => `docs/${f}`);
-}
-
 function eachLinkHref(tokens: Token[], cb: (href: string, where: string) => void): void {
   for (const tok of tokens) {
     const where = tok.map ? `:${tok.map[0] + 1}` : '';
-    if (tok.type === 'html_block') for (const href of extractHtmlAnchorHrefs(tok.content)) cb(href, where);
+    if (tok.type === 'html_block') for (const h of extractHtmlAnchorHrefs(tok.content)) cb(h, where);
     if (tok.type !== 'inline' || !tok.children) continue;
-    for (const child of tok.children) {
-      if (child.type === 'link_open') cb(attr(child, 'href'), where);
-      else if (child.type === 'html_inline' && !child.meta?.generated) {
-        for (const href of extractHtmlAnchorHrefs(child.content)) cb(href, where);
-      }
+    for (const c of tok.children) {
+      if (c.type === 'link_open') cb(attr(c, 'href'), where);
+      else if (c.type === 'html_inline' && !c.meta?.generated) for (const h of extractHtmlAnchorHrefs(c.content)) cb(h, where);
     }
   }
 }
@@ -59,7 +53,7 @@ export async function generate({ write }: { write: boolean }): Promise<Generated
     if (seenSlugs.has(slug) || seenKeys.has(key)) problems.push(`${src} collides on site output "${slug || 'index'}" with another page`);
     seenSlugs.add(slug); seenKeys.add(key); validNav.push(entry);
   }
-  for (const src of expectedSources()) if (!seenNav.has(src)) problems.push(`${src} is not in the site navigation (site/scripts/config.ts, NAV)`);
+  for (const f of readdirSync(resolve(REPO_DIR, 'docs'))) if (f.endsWith('.md') && !seenNav.has(`docs/${f}`)) problems.push(`docs/${f} is not in the site navigation (site/scripts/config.ts, NAV)`);
 
   const pages = new Map<string, Page>();
   const parse = (src: string, group: string, label: string) => {
@@ -77,7 +71,7 @@ export async function generate({ write }: { write: boolean }): Promise<Generated
 
   landing.anchors = renderLanding(md, landing.parsed, '').anchors;
   const media = new Map<string, string>();
-  for (const page of pages.values()) rewriteLinks(page.parsed.tokens, { src: page.src, slug: page.slug, pages, media, errors: problems });
+  for (const p of pages.values()) rewriteLinks(p.parsed.tokens, { src: p.src, slug: p.slug, pages, media, errors: problems });
 
   const outputs: [string, string | Buffer][] = [], inputs: Record<string, string> = {};
   const html = (slug: string, content: string) => {
@@ -90,25 +84,22 @@ export async function generate({ write }: { write: boolean }): Promise<Generated
   html('', shell({ slug: '', title: 'FOLO', description: lp.description, main: lp.main, kind: 'landing' }));
 
   const order = [...new Set(NAV.flatMap((g) => g.pages.map((p) => pages.get(p.src))).filter((p): p is Page => !!p && p !== landing))];
-  order.forEach((page, i) => {
-    html(page.slug, shell({ slug: page.slug, title: page.parsed.title, description: page.parsed.description, main: docMain(md, page, order[i - 1], order[i + 1]), kind: 'doc' }));
-  });
+  order.forEach((p, i) => html(p.slug, shell({ slug: p.slug, title: p.parsed.title, description: p.parsed.description, main: docMain(md, p, order[i - 1], order[i + 1]), kind: 'doc' })));
 
   const all = [landing, ...order];
-  outputs.push([resolve(GEN_DIR, 'public', 'search.json'), JSON.stringify({
+  const pub = (...p: string[]) => resolve(GEN_DIR, 'public', ...p);
+  outputs.push([pub('search.json'), JSON.stringify({
     pages: all.map((p) => ({ t: p.parsed.title, l: p.label, u: p.slug, g: p.group })),
     sections: all.flatMap((p, i) => (p === landing ? lp.sections : sections(withoutTitle(p.parsed.tokens), p.parsed.title)).map((s) => [i, s.title, s.id, s.text])),
   })]);
-
-  for (const p of all) outputs.push([resolve(GEN_DIR, 'public', 'md', p.src), rewriteMarkdown(p.markdown, p.parsed.tokens, p.src, `md/${p.src}`, pages, media)]);
-  outputs.push([resolve(GEN_DIR, 'public', 'llms.txt'), llmsTxt(md, pages, media, problems)]);
+  for (const p of all) outputs.push([pub('md', p.src), rewriteMarkdown(p.markdown, p.parsed.tokens, p.src, `md/${p.src}`, pages, media)]);
+  outputs.push([pub('llms.txt'), llmsTxt(md, pages, media, problems)]);
   checkDocsIndex(pages, order, problems);
-  outputs.push([resolve(GEN_DIR, 'public', 'llms-full.txt'), all.map((p) =>
-    `<!-- source: ${p.src} (${BLOB_URL}/${p.src}) -->\n\n${rewriteMarkdown(p.markdown, p.parsed.tokens, p.src, 'llms-full.txt', pages, media).trim()}\n`).join('\n---\n\n')]);
+  outputs.push([pub('llms-full.txt'), all.map((p) => `<!-- source: ${p.src} (${BLOB_URL}/${p.src}) -->\n\n${rewriteMarkdown(p.markdown, p.parsed.tokens, p.src, 'llms-full.txt', pages, media).trim()}\n`).join('\n---\n\n')]);
 
-  for (const [repoPath, out] of media) outputs.push([resolve(GEN_DIR, 'public', out), readFileSync(resolve(REPO_DIR, repoPath))]);
+  for (const [repoPath, out] of media) outputs.push([pub(out), readFileSync(resolve(REPO_DIR, repoPath))]);
   outputs.push(
-    [resolve(GEN_DIR, 'public', 'favicon.svg'), read('design/logo-icon.svg')],
+    [pub('favicon.svg'), read('design/logo-icon.svg')],
     [resolve(GEN_DIR, 'tokens.css'), tokensCss(GEN_DIR)],
     [resolve(GEN_DIR, 'entry.ts'), "// Generated by site/scripts/generate.ts.\nimport './tokens.css';\nimport '../src/main.ts';\n"],
   );
@@ -152,11 +143,7 @@ function checkDocsIndex(pages: Map<string, Page>, order: Page[], problems: strin
   if (!docsIndex) return;
   const linked = new Set<string>();
   eachLinkHref(docsIndex.parsed.tokens, (href) => { const t = href.split('#')[0].split('?')[0]; if (t) linked.add(t); });
-  for (const page of order) {
-    if (page.src !== 'docs/README.md' && !linked.has(relUrl(docsIndex.slug, page.slug))) {
-      problems.push(`${page.src} is orphaned: not linked from docs/README.md`);
-    }
-  }
+  for (const p of order) if (p.src !== 'docs/README.md' && !linked.has(relUrl(docsIndex.slug, p.slug))) problems.push(`${p.src} is orphaned: not linked from docs/README.md`);
 }
 
 function llmsTxt(md: MarkdownIt, pages: Map<string, Page>, media: Map<string, string>, problems: string[]): string {
@@ -166,7 +153,6 @@ function llmsTxt(md: MarkdownIt, pages: Map<string, Page>, media: Map<string, st
   const llmsPages = new Map<string, PageRef>([[LLMS_SRC, { src: LLMS_SRC, slug: '', anchors: new Set((env.headings ?? []).map((h) => h.id)) }]]);
   for (const [src, p] of pages) llmsPages.set(src, { src, slug: p.slug, anchors: new Set(p.parsed.headings.map((h) => h.id)) });
   const ctx: LinkContext = { src: LLMS_SRC, slug: '', pages: llmsPages, media, errors: problems }, linkedPages = new Set<string>();
-
   eachLinkHref(tokens, (href, where) => {
     if (!href || isExternalUrl(href)) return;
     const rawPath = href.split('#')[0].split('?')[0];

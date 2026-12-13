@@ -2,17 +2,10 @@
 
 from __future__ import annotations
 
-import argparse
+import json, os, signal, subprocess, sys, threading, time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
-import json
-import os
 from pathlib import Path
-import signal
-import subprocess
-import sys
-import threading
-import time
 
 sys.path[:0] = [p for p in (str(Path(__file__).resolve().parent),) if p not in sys.path]
 
@@ -39,17 +32,9 @@ def train_config(key: common.RunKey, dataset_id: str, args, compute: dict | None
     }
 
 
-def parse_time(s: str | None) -> datetime | None:
-    return datetime.fromisoformat(s.replace("Z", "+00:00")) if s else None
-
-
 def wall_seconds(run: dict) -> float | None:
-    a, b = parse_time(run.get("started")), parse_time(run.get("finished"))
+    a, b = (datetime.fromisoformat(s.replace("Z", "+00:00")) if s else None for s in (run.get("started"), run.get("finished")))
     return (b - a).total_seconds() if a and b else None
-
-
-def last_model_id(run_id: str) -> str:
-    return f"m_{run_id.removeprefix('run_')}-last"
 
 
 class Matrix(Ownership):
@@ -75,8 +60,7 @@ class Matrix(Ownership):
     def base_model(self) -> dict:
         if self.base is None:
             want = self.args.weights
-            hits = [m for m in self.api.get("/api/models")["models"] if want in (m["id"], m["name"])]
-            if not hits:
+            if not (hits := [m for m in self.api.get("/api/models")["models"] if want in (m["id"], m["name"])]):
                 raise SystemExit(f"--weights {want!r}: no such model on the server (folo weights pull {want}?)")
             m = dict(hits[0])
             if m["arch"] != self.args.arch:
@@ -151,8 +135,7 @@ class Matrix(Ownership):
     def register(self, run_id: str, stem: str, name: str) -> None:
         with self.lock:
             self.active[run_id], self.tracked[name] = stem, run_id
-            self.reserved.pop(stem, None)
-            self.inflight.pop(name, None)
+            self.reserved.pop(stem, None); self.inflight.pop(name, None)
 
     def release_reservation(self, stem: str) -> None:
         with self.lock:
@@ -164,8 +147,7 @@ class Matrix(Ownership):
 
         def reg():
             ds = self.api.post("/api/datasets", {"name": label, "path": str(path), "format": "yolo"})
-            want = list(datasets.SPECS[key.dataset].classes)
-            if ds["classes"] != want:
+            if ds["classes"] != (want := list(datasets.SPECS[key.dataset].classes)):
                 raise RuntimeError(f"{key.dataset}: the server reads classes {ds['classes']}, expected {want}")
             return ds["id"]
 
@@ -182,8 +164,7 @@ class Matrix(Ownership):
         return keep
 
     def resume(self, key: common.RunKey, name: str, fp: str, spec: dict) -> dict | None:
-        entry = self.state.entry(key.stem)
-        if entry is None:
+        if (entry := self.state.entry(key.stem)) is None:
             if legacy := self.state.legacy_run(key.stem):
                 raise RuntimeError(f"{key.stem}: state.json lists run {legacy} of a run_folo.py before owner ids, which this version does not adopt: let it finish with the version that started it, or use another --work-dir")
             return None
@@ -257,8 +238,7 @@ class Matrix(Ownership):
                 best = f" best mAP50-95 {run['best']['map50_95']:.3f}" if run.get("best") else ""
                 line = f"{key.stem}: {run['status']}{phase} epoch {run.get('epoch')}/{run.get('epochs')}{best}"
                 if line != last_line:
-                    self.log(line)
-                    last_line = line
+                    self.log(line); last_line = line
                 if ended(run):
                     if run["status"] == "completed":
                         with self.lock:
@@ -268,8 +248,7 @@ class Matrix(Ownership):
                     raise KeyboardInterrupt
                 if self.args.budget_hard_usd is not None and self.spent_usd() > self.args.budget_hard_usd:
                     self.log(f"hard budget of ${self.args.budget_hard_usd:.2f} spent (${self.spent_usd():.2f}): stopping")
-                    self.stop.set()
-                    raise KeyboardInterrupt
+                    self.stop.set(); raise KeyboardInterrupt
                 self.stop.wait(self.args.poll_s)
         finally:
             with self.lock:
@@ -288,7 +267,7 @@ class Matrix(Ownership):
         gt = json.loads((data_dir / "annotations" / f"instances_{spec.eval_split}.json").read_text())
         det_path = out_dir / f"detections-{spec.eval_split}.json"
         val, metrics = self.score_weights(self.model_file(model, key.stem, "best.folo"), data_dir, spec.eval_split, det_path, gt)
-        metrics_last, last_id = None, last_model_id(run["id"])
+        metrics_last, last_id = None, f"m_{run['id'].removeprefix('run_')}-last"
         if run["model_id"] == last_id:
             metrics_last = metrics
         else:
@@ -388,10 +367,7 @@ _CLI_ARGS = (
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Fine-tune a FOLO detector through folo serve")
-    for flag, kw in _CLI_ARGS:
-        ap.add_argument(flag, **kw)
-    args = ap.parse_args(argv)
+    args = common.cli(_CLI_ARGS, "Fine-tune a FOLO detector through folo serve", argv)
     args.token = args.token or os.environ.get("FOLO_TOKEN")
     names, variants = [s.name for s in datasets.pick(args.datasets)], [v.strip() for v in args.variants.split(",") if v.strip()]
     keys = [
@@ -412,8 +388,7 @@ def main(argv: list[str] | None = None) -> int:
 
 def check_results(keys: list[common.RunKey], selections: dict[str, dict], results: Path) -> None:
     for key in keys:
-        path = key.result_path(results)
-        if not path.is_file():
+        if not (path := key.result_path(results)).is_file():
             continue
         try:
             r = json.loads(path.read_text())
@@ -454,17 +429,14 @@ def run_matrix(m: Matrix, keys: list[common.RunKey], variants: list[str]) -> int
                 except KeyboardInterrupt:
                     outcome[k.stem] = "interrupted"
                 except Exception as e:
-                    outcome[k.stem] = f"error: {e}"
-                    m.log(f"{k.stem}: error: {e}")
+                    outcome[k.stem] = f"error: {e}"; m.log(f"{k.stem}: error: {e}")
             if m.stop.is_set():
                 break
             m.maybe_reconcile()
     except KeyboardInterrupt:
         m.log("interrupted: stopping the active runs")
     finally:
-        m.close()
-        pool.shutdown(wait=False, cancel_futures=True)
-        m.settle(futures, m.args.settle_s)
+        m.close(); pool.shutdown(wait=False, cancel_futures=True); m.settle(futures, m.args.settle_s)
         problems = m.clean_up()
         if live_inst := m.live_instances():
             m.log(f"live cloud instances on the server: {[(i['id'], i['name'], i['status']) for i in live_inst]}")
@@ -476,8 +448,7 @@ def run_matrix(m: Matrix, keys: list[common.RunKey], variants: list[str]) -> int
 def finish(m: Matrix, todo: list[common.RunKey], outcome: dict[str, str], problems: list[str]) -> int:
     for stem, o in sorted(outcome.items()):
         m.log(f"{stem}: {o}")
-    missing = {k.stem: outcome.get(k.stem, "not run") for k in todo if not k.result_path(m.results).is_file()}
-    if missing:
+    if missing := {k.stem: outcome.get(k.stem, "not run") for k in todo if not k.result_path(m.results).is_file()}:
         m.log(f"FAILED: {len(missing)} of {len(todo)} runs have no result: " + "; ".join(f"{s}: {o}" for s, o in missing.items()))
     if problems:
         m.unconfirmed(problems)

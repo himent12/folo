@@ -6,9 +6,8 @@ import { preview } from 'vite';
 import { DIST_DIR, SITE_DIR } from './config.ts';
 
 const args = process.argv.slice(2), full = args.includes('--full'), pages = args.filter((a) => !a.startsWith('--'));
-const targets = pages.length ? pages : ['', 'cli/'];
+const targets = pages.length ? pages : ['', 'cli/'], outDir = resolve(SITE_DIR, 'shots');
 const VIEWPORTS = { desktop: { width: 1440, height: 900 }, phone: { width: 390, height: 844 } };
-const outDir = resolve(SITE_DIR, 'shots');
 mkdirSync(outDir, { recursive: true });
 
 const server = await preview({ root: DIST_DIR, build: { outDir: DIST_DIR }, preview: { port: 4179, strictPort: false }, configFile: false, logLevel: 'error' });
@@ -34,17 +33,11 @@ try {
         console.log(name);
       }
       if (!full) {
-        await page.keyboard.press('/');
-        await page.keyboard.type('mcp resources');
-        await page.waitForSelector('.search-result');
-        await page.keyboard.press('ArrowDown');
+        await page.keyboard.press('/'); await page.keyboard.type('mcp resources');
+        await page.waitForSelector('.search-result'); await page.keyboard.press('ArrowDown');
         await page.screenshot({ path: resolve(outDir, `search-${vp}-${theme}.png`) });
         await page.keyboard.press('Escape');
-        if (vp === 'phone') {
-          await page.click('.nav-toggle');
-          await page.waitForTimeout(300);
-          await page.screenshot({ path: resolve(outDir, `nav-${vp}-${theme}.png`) });
-        }
+        if (vp === 'phone') { await page.click('.nav-toggle'); await page.waitForTimeout(300); await page.screenshot({ path: resolve(outDir, `nav-${vp}-${theme}.png`) }); }
       }
       await ctx.close();
     }

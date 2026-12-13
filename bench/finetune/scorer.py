@@ -2,12 +2,8 @@
 
 from __future__ import annotations
 
-import contextlib
-import importlib
-import io
-import json
+import contextlib, importlib, io, json, sys
 from pathlib import Path
-import sys
 
 NEEDS = ("numpy", "pycocotools.coco", "pycocotools.cocoeval")
 
@@ -56,11 +52,9 @@ def ultralytics_to_gt(records: list[dict], gt: dict, class_map: list[int]) -> li
         raise ValueError("ground truth file names are not unique")
     cats, cls_of, out = [c["id"] for c in gt["categories"]], {cid: i for i, cid in enumerate(class_map)}, []
     for r in records:
-        name = r.get("file_name")
-        if name is None or name not in by_name:
+        if (name := r.get("file_name")) is None or name not in by_name:
             raise ValueError(f"detection of {name!r} (image_id {r.get('image_id')!r}) matches no ground-truth image")
-        c = cls_of.get(r["category_id"])
-        if c is None or c >= len(cats):
+        if (c := cls_of.get(r["category_id"])) is None or c >= len(cats):
             raise ValueError(f"category_id {r['category_id']} is not in the validator's class map")
         out.append({"image_id": by_name[name], "category_id": cats[c], "bbox": list(r["bbox"]), "score": r["score"]})
     return out
@@ -74,27 +68,16 @@ def score(gt: dict, dets: list[dict]) -> dict:
     dets, inverted = degenerate_to_empty(dets)
     gt = {"info": {}, "licenses": [], **gt}
     keys = ["ap", "ap50", "ap75", "ap_small", "ap_medium", "ap_large", "ar1", "ar10", "ar100", "ar_small", "ar_medium", "ar_large"]
-    base = {
-        "images": len(gt["images"]), "truths": len(gt["annotations"]), "detections": len(dets),
-        "images_without_detections": len({im["id"] for im in gt["images"]} - {d["image_id"] for d in dets}),
-        "inverted_boxes": inverted,
-    }
+    base = {"images": len(gt["images"]), "truths": len(gt["annotations"]), "detections": len(dets),
+            "images_without_detections": len({im["id"] for im in gt["images"]} - {d["image_id"] for d in dets}), "inverted_boxes": inverted}
     if not dets:
-        return {**{k: 0.0 for k in keys}, **base}
+        return {**dict.fromkeys(keys, 0.0), **base}
     with contextlib.redirect_stdout(io.StringIO()):
-        coco_gt = COCO()
-        coco_gt.dataset = gt
-        coco_gt.createIndex()
+        coco_gt = COCO(); coco_gt.dataset = gt; coco_gt.createIndex()
         ev = COCOeval(coco_gt, coco_gt.loadRes([dict(d) for d in dets]), "bbox")
-        ev.evaluate()
-        ev.accumulate()
-        ev.summarize()
+        ev.evaluate(); ev.accumulate(); ev.summarize()
     return {**{k: (float(v) if v >= 0 else None) for k, v in zip(keys, ev.stats)}, **base}
 
 
-def main(argv: list[str]) -> None:
-    print(json.dumps(score(json.loads(Path(argv[0]).read_text()), json.loads(Path(argv[1]).read_text())), indent=2))
-
-
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    print(json.dumps(score(json.loads(Path(sys.argv[1]).read_text()), json.loads(Path(sys.argv[2]).read_text())), indent=2))

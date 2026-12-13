@@ -6,58 +6,36 @@
 
 from __future__ import annotations
 
-import argparse
-import ctypes
-import json
-import shutil
-import subprocess
-import sys
-import time
+import ctypes, json, shutil, subprocess, sys, time
 from pathlib import Path
 
 sys.path[:0] = [p for p in (str(Path(__file__).resolve().parents[1]),) if p not in sys.path]
+from _common import cli, fmt_median_range, split_passthrough  # noqa: E402
 
-from _common import fmt_median_range, split_passthrough  # noqa: E402
-
-
-def _ft(ft) -> float:
-    return ((ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 1e7
+_ft = lambda ft: ((ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 1e7
 
 
-def system_busy_s() -> float | None:
+def _win_cpu(proc: subprocess.Popen | None = None) -> float | None:
     if sys.platform != "win32":
         return None
     from ctypes import wintypes
-
-    i, k, u = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
-    if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(i), ctypes.byref(k), ctypes.byref(u)):
-        return None
-    return _ft(k) + _ft(u) - _ft(i)
-
-
-def process_cpu_s(proc: subprocess.Popen) -> float | None:
-    if sys.platform != "win32":
-        return None
-    from ctypes import wintypes
-
+    if proc is None:
+        i, k, u = (wintypes.FILETIME() for _ in range(3))
+        return _ft(k) + _ft(u) - _ft(i) if ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(i), ctypes.byref(k), ctypes.byref(u)) else None
     c, e, k, u = (wintypes.FILETIME() for _ in range(4))
-    ok = ctypes.windll.kernel32.GetProcessTimes(
-        wintypes.HANDLE(int(proc._handle)), ctypes.byref(c), ctypes.byref(e), ctypes.byref(k), ctypes.byref(u)
-    )
+    ok = ctypes.windll.kernel32.GetProcessTimes(wintypes.HANDLE(int(proc._handle)), ctypes.byref(c), ctypes.byref(e), ctypes.byref(k), ctypes.byref(u))
     return _ft(k) + _ft(u) if ok else None
 
 
 def run(cmd: list[str], log: Path) -> dict:
-    busy0, t0 = system_busy_s(), time.perf_counter()
+    busy0, t0 = _win_cpu(), time.perf_counter()
     with log.open("w", encoding="utf-8", errors="replace") as f:
         proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT)
-        code = proc.wait()
-        ours = process_cpu_s(proc)
-    wall, busy1 = time.perf_counter() - t0, system_busy_s()
+        code, ours = proc.wait(), _win_cpu(proc)
+    wall, busy1 = time.perf_counter() - t0, _win_cpu()
     row = {"exit": code, "wall_s": round(wall, 2)}
     if ours is not None and busy0 is not None and busy1 is not None:
-        row["cores_ours"] = round(ours / wall, 1)
-        row["cores_others"] = round(max(0.0, busy1 - busy0 - ours) / wall, 1)
+        row.update(cores_ours=round(ours / wall, 1), cores_others=round(max(0.0, busy1 - busy0 - ours) / wall, 1))
     return row
 
 
@@ -79,8 +57,7 @@ def train_row(run_dir: Path) -> dict:
 def val_row(log: Path) -> dict:
     out = {}
     for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
-        s = line.strip()
-        if not s.startswith("{"):
+        if not (s := line.strip()).startswith("{"):
             continue
         try:
             r = json.loads(s)
@@ -92,20 +69,16 @@ def val_row(log: Path) -> dict:
     return out
 
 
-def summarize(name: str, values: list[float], unit: str) -> str:
-    return fmt_median_range(name, values, unit, best=True, nd=1)
-
-
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("kind", choices=["train", "val"])
-    ap.add_argument("--bin", action="append", required=True, metavar="NAME=PATH", help="a folo binary (repeat)")
-    ap.add_argument("--rounds", type=int, default=3)
-    ap.add_argument("--out", type=Path, default=Path("runs-bench"), help="scratch folder for runs and logs")
-    ap.add_argument("--keep", action="store_true", help="keep the run folders (default: only logs and metrics)")
-    ap.add_argument("--json", type=Path, help="also write every row to this JSON file")
     head, rest = split_passthrough()
-    args = ap.parse_args(head)
+    args = cli((
+        ("kind", {"choices": ["train", "val"]}),
+        ("--bin", {"action": "append", "required": True, "metavar": "NAME=PATH", "help": "a folo binary (repeat)"}),
+        ("--rounds", {"type": int, "default": 3}),
+        ("--out", {"type": Path, "default": Path("runs-bench"), "help": "scratch folder for runs and logs"}),
+        ("--keep", {"action": "store_true", "help": "keep the run folders (default: only logs and metrics)"}),
+        ("--json", {"type": Path, "help": "also write every row to this JSON file"}),
+    ), __doc__, head, raw=True)
     bins = [b.split("=", 1) for b in args.bin]
     args.out.mkdir(parents=True, exist_ok=True)
     rows = []
@@ -116,8 +89,7 @@ def main() -> int:
             if args.kind == "train":
                 run_dir = args.out / tag
                 shutil.rmtree(run_dir, ignore_errors=True)
-                cmd = [path, "train", *rest, "--project", str(args.out), "--name", tag, "--json", "--json-events", "epoch"]
-                row = {"bin": name, "round": r, **run(cmd, log)}
+                row = {"bin": name, "round": r, **run([path, "train", *rest, "--project", str(args.out), "--name", tag, "--json", "--json-events", "epoch"], log)}
                 if row["exit"] == 0:
                     row.update(train_row(run_dir))
                     shutil.copy(run_dir / "metrics.jsonl", args.out / f"{tag}.metrics.jsonl")
@@ -129,16 +101,16 @@ def main() -> int:
             rows.append(row)
             print(json.dumps(row), flush=True)
     print()
+    show = lambda name, vals, unit: print(fmt_median_range(name, vals, unit, best=True, nd=1))
     for name, _ in bins:
         mine = [r for r in rows if r["bin"] == name and r["exit"] == 0]
         if args.kind == "train":
             for e in range(max((len(r["train_img_s"]) for r in mine), default=0)):
-                print(summarize(f"{name} epoch {e + 1} train", [r["train_img_s"][e] for r in mine], "img/s"))
-                print(summarize(f"{name} epoch {e + 1} whole", [r["epoch_s"][e] for r in mine], "s"))
-        print(summarize(f"{name} process wall", [r["wall_s"] for r in mine], "s"))
-        others = [r["cores_others"] for r in mine if "cores_others" in r]
-        if others:
-            print(summarize(f"{name} cores used by other processes", others, "cores"))
+                show(f"{name} epoch {e + 1} train", [r["train_img_s"][e] for r in mine], "img/s")
+                show(f"{name} epoch {e + 1} whole", [r["epoch_s"][e] for r in mine], "s")
+        show(f"{name} process wall", [r["wall_s"] for r in mine], "s")
+        if others := [r["cores_others"] for r in mine if "cores_others" in r]:
+            show(f"{name} cores used by other processes", others, "cores")
     if args.json:
         args.json.write_text(json.dumps(rows, indent=1))
     return 0 if all(r["exit"] == 0 for r in rows) else 1

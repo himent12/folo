@@ -2,27 +2,19 @@
 
 from __future__ import annotations
 
-import contextlib
-import io
-import json
+import contextlib, io, json, sys
 from pathlib import Path
-import sys
 
 sys.path[:0] = [p for p in (str(Path(__file__).resolve().parents[1]),) if p not in sys.path]
 
-from _common import md_table as table, replace_between_markers  # noqa: E402
+from _common import md_table as table, read_json, replace_between_markers  # noqa: E402
 
 SECTIONS = ("params", "gpu_fwd", "gpu_e2e", "cpu", "train_step", "train")
 FOLO_MODEL_SIZE = {"yolo26n": ("2,624,064", "6.54"), "yolo26s": ("9,458,736", "21.59"), "yolo26m": ("20,114,672", "68.10")}
 
 
-def f(x, nd=2) -> str:
-    return f"{x:.{nd}f}"
-
-
-def _emit(title: str, head: list[str], rows: list[list]) -> None:
-    print(f"\n### {title}\n")
-    print(table(head, rows))
+def f(x, nd=2) -> str: return f"{x:.{nd}f}"
+def _emit(title: str, head: list[str], rows: list[list]) -> None: print(f"\n### {title}\n\n" + table(head, rows))
 
 
 def contention_label(r: dict) -> str:
@@ -43,55 +35,47 @@ def headline(d: dict) -> None:
         cpu_fwd = min(pick(cpu, kind="forward"), key=lambda r: r["median_ms"])
         cpu_e2e = min([r for r in cpu if r["kind"].startswith("e2e")], key=lambda r: r["median_ms"])
         rows.append([
-            m,
-            f(pick(fwd, model=m, batch=1, precision="fp32", cudnn_benchmark=False)[0]["median_ms"]),
+            m, f(pick(fwd, model=m, batch=1, precision="fp32", cudnn_benchmark=False)[0]["median_ms"]),
             f(pick(fwd, model=m, batch=1, precision="fp16", cudnn_benchmark=False)[0]["median_ms"]),
             f(min(r["median_ms"] for r in pick(fwd, model=m, batch=1))),
             f(pick(fwd, model=m, batch=16, precision="fp32", cudnn_benchmark=False)[0]["throughput_images_per_s"], 0),
             f(pick(fwd, model=m, batch=16, precision="fp16", cudnn_benchmark=False)[0]["throughput_images_per_s"], 0),
             f(pick(e2e, model=m, batch=1, precision="fp32")[0]["median_ms"]),
             f(pick(e2e, model=m, batch=16, precision="fp16")[0]["throughput_images_per_s"], 0),
-            f"{f(cpu_fwd['median_ms'], 1)} ({cpu_fwd['threads']} thr)",
-            f"{f(cpu_e2e['median_ms'], 1)} ({cpu_e2e['threads']} thr)",
+            f"{f(cpu_fwd['median_ms'], 1)} ({cpu_fwd['threads']} thr)", f"{f(cpu_e2e['median_ms'], 1)} ({cpu_e2e['threads']} thr)",
         ])
     _emit("Headline (medians; img/s = throughput)", [
-        "model", "GPU fwd b1 fp32 ms", "GPU fwd b1 fp16 ms", "GPU fwd b1 best ms",
-        "GPU fwd b16 fp32 img/s", "GPU fwd b16 fp16 img/s", "GPU e2e b1 fp32 ms",
-        "GPU e2e b16 fp16 img/s", "CPU fwd b1 best ms", "CPU e2e b1 best ms",
+        "model", "GPU fwd b1 fp32 ms", "GPU fwd b1 fp16 ms", "GPU fwd b1 best ms", "GPU fwd b16 fp32 img/s",
+        "GPU fwd b16 fp16 img/s", "GPU e2e b1 fp32 ms", "GPU e2e b16 fp16 img/s", "CPU fwd b1 best ms", "CPU e2e b1 best ms",
     ], rows)
     if "train" in d or "train_step" in d:
-        print()
         rows = []
         for r in d.get("train_step", []):
             runs = pick(d.get("train", []), model=r["model"], amp=r["amp"])
-            best = max((x["epochs"][-1]["images_per_s"] for x in runs), default=None)
-            lo = min((x["epochs"][-1]["images_per_s"] for x in runs), default=None)
+            ips = [x["epochs"][-1]["images_per_s"] for x in runs]
             rows.append([
                 r["model"], "AMP" if r["amp"] else "fp32 (TF32 convs)", f(r["throughput_images_per_s"], 0),
-                f(best, 0) if best else "not run", f"{f(lo, 0)}-{f(best, 0)} ({len(runs)} runs)" if runs else "",
+                f(max(ips), 0) if ips else "not run", f"{f(min(ips), 0)}-{f(max(ips), 0)} ({len(runs)} runs)" if runs else "",
                 max((x["max_memory_allocated_mib"] for x in runs), default=""),
             ])
-        print(table(["model", "precision", "train step img/s", "trainer last-epoch img/s, best", "trainer range", "trainer peak alloc MiB"], rows))
+        print("\n" + table(["model", "precision", "train step img/s", "trainer last-epoch img/s, best", "trainer range", "trainer peak alloc MiB"], rows))
 
 
 def section_meta(d: dict, section: str) -> tuple[dict, dict]:
-    m = d.get("sections_meta", {}).get(section)
-    return (m["environment"], m["config"]) if m else (d["environment"], d["config"])
+    return (m["environment"], m["config"]) if (m := d.get("sections_meta", {}).get(section)) else (d["environment"], d["config"])
 
 
 def env_rows(env: dict) -> list[list[str]]:
     smi = env.get("nvidia_smi", {})
     return [
         ["GPU", f"{env['gpu']} ({smi.get('memory.total', '?')} MiB), driver {smi.get('driver_version', '?')}"],
-        ["CPU", f"{env['cpu']} ({env['cpu_physical']} cores / {env['cpu_logical']} threads)"],
-        ["OS", env["os"]], ["Python", env["python"]],
-        ["torch", f"{env['torch']} (CUDA {env['torch_cuda']}, cuDNN {env['cudnn']})"],
-        ["ultralytics", env["ultralytics"]],
+        ["CPU", f"{env['cpu']} ({env['cpu_physical']} cores / {env['cpu_logical']} threads)"], ["OS", env["os"]],
+        ["Python", env["python"]], ["torch", f"{env['torch']} (CUDA {env['torch_cuda']}, cuDNN {env['cudnn']})"], ["ultralytics", env["ultralytics"]],
     ]
 
 
 def main(path: str) -> None:
-    render(json.loads(Path(path).read_text(encoding="utf-8")))
+    render(read_json(path))
 
 
 def render(d: dict) -> None:
@@ -102,9 +86,7 @@ def render(d: dict) -> None:
         print(table(["item", "value"], [*next(iter(envs.values()), env_rows(d["environment"])), ["sections", ", ".join(present)], ["date", d["date"]]]))
     else:
         for s in present:
-            print(f"\n`{s}`:\n")
-            print(table(["item", "value"], envs[s]))
-
+            print(f"\n`{s}`:\n\n" + table(["item", "value"], envs[s]))
     if "params" in d:
         headline(d)
         _emit("Model size (Ultralytics `model.info()`, 640x640)",

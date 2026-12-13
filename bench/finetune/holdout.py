@@ -2,19 +2,12 @@
 
 from __future__ import annotations
 
-import argparse
-import json
-import os
+import json, os, random, secrets, shutil, sys
 from pathlib import Path
-import random
-import secrets
-import shutil
-import sys
 
 sys.path[:0] = [p for p in (str(Path(__file__).resolve().parent),) if p not in sys.path]
 
-import common  # noqa: E402
-import datasets  # noqa: E402
+import common, datasets  # noqa: E402
 
 DEFAULT_FRACTION = 0.2
 
@@ -36,15 +29,13 @@ def split_label(seed: int, fraction: float = DEFAULT_FRACTION) -> str:
 
 
 def carve(spec: datasets.Spec, src: Path, dest_root: Path, seed: int, fraction: float = DEFAULT_FRACTION) -> dict:
-    source_digest = datasets.verify_layout(spec, src)
-    final = dest_root / folder_name(spec.name, seed)
+    source_digest, final = datasets.verify_layout(spec, src), dest_root / folder_name(spec.name, seed)
     if final.exists():
         try:
             meta = json.loads((final / "meta.json").read_text())
         except (OSError, json.JSONDecodeError):
             raise SystemExit(f"{final} is not a complete hold-out carve (no readable meta.json): remove it") from None
-        same = (meta.get("source_layout_sha256"), meta.get("seed"), meta.get("fraction")) == (source_digest, seed, fraction)
-        if same and datasets.layout_digest(final) == meta.get("layout_sha256"):
+        if (meta.get("source_layout_sha256"), meta.get("seed"), meta.get("fraction")) == (source_digest, seed, fraction) and datasets.layout_digest(final) == meta.get("layout_sha256"):
             return meta
         raise SystemExit(f"{final} holds another hold-out (or its files changed): remove it and carve it again")
     imgs = sorted(p for p in (src / "images" / "train").iterdir() if p.suffix.lower() in datasets.IMAGE_EXTS)
@@ -54,8 +45,7 @@ def carve(spec: datasets.Spec, src: Path, dest_root: Path, seed: int, fraction: 
     dest = dest_root / f".{folder_name(spec.name, seed)}.partial-{os.getpid()}-{secrets.token_hex(4)}"
     classes, val, n_train = list(spec.classes), [], 0
     for img in imgs:
-        split = "val" if img.name in ho else "train"
-        label = src / "labels" / "train" / (img.stem + ".txt")
+        split, label = ("val" if img.name in ho else "train"), src / "labels" / "train" / (img.stem + ".txt")
         common.link_or_copy(img, dest / "images" / split / img.name, copy_meta=True)
         if label.is_file():
             common.link_or_copy(label, dest / "labels" / split / label.name, copy_meta=True)
@@ -86,13 +76,12 @@ def carve(spec: datasets.Spec, src: Path, dest_root: Path, seed: int, fraction: 
 
 
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--root", required=True, type=Path, help="folder of datasets.py fetch")
-    ap.add_argument("--dest", required=True, type=Path, help="where the <name>-ho<seed> folders go")
-    ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--fraction", type=float, default=DEFAULT_FRACTION)
-    ap.add_argument("--only", help="comma-separated dataset names (default: all)")
-    args = ap.parse_args(argv)
+    args = common.cli((
+        ("--root", {"required": True, "type": Path, "help": "folder of datasets.py fetch"}),
+        ("--dest", {"required": True, "type": Path, "help": "where the <name>-ho<seed> folders go"}),
+        ("--seed", {"type": int, "default": 0}), ("--fraction", {"type": float, "default": DEFAULT_FRACTION}),
+        ("--only", {"help": "comma-separated dataset names (default: all)"}),
+    ), __doc__.split("\n\n")[0], argv)
     for spec in datasets.pick(args.only):
         m = carve(spec, args.root / spec.name, args.dest, args.seed, args.fraction)
         s = m["splits"]

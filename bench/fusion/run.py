@@ -1,23 +1,16 @@
 """Score post-processing configurations on a candidate dump."""
 
-import argparse
+import os, pickle, sys, time
 from concurrent.futures import ProcessPoolExecutor
-import json
-import os
 from pathlib import Path
-import pickle
-import sys
-import time
 
 sys.path[:0] = [str(p) for p in (Path(__file__).resolve().parent, Path(__file__).resolve().parents[1]) if str(p) not in sys.path]
-
-from _common import STAT_NAMES, chunks, fmt_ap_line, load_json_arg, write_json  # noqa: E402
+from _common import STAT_NAMES, chunks, cli, fmt_ap_line, load_json_arg, write_json  # noqa: E402
 import coco  # noqa: E402
 from dump import Dump  # noqa: E402
 from post import postprocess  # noqa: E402
 
-_dump = None
-_truths = {}
+_dump, _truths = None, {}
 
 
 def _init(path):
@@ -33,9 +26,8 @@ def _work(args):
 def run(dump_path, gt, cfgs, workers=8, chunk=125):
     d = Dump(dump_path)
     files, per_cfg = [m["file"] for m in d.images], [[] for _ in cfgs]
-    jobs = [(cfgs, lo, hi) for lo, hi in chunks(len(d), chunk)]
     with ProcessPoolExecutor(workers, initializer=_init, initargs=(dump_path,)) as ex:
-        for part in ex.map(_work, jobs):
+        for part in ex.map(_work, [(cfgs, lo, hi) for lo, hi in chunks(len(d), chunk)]):
             for k, r in enumerate(part):
                 per_cfg[k].extend(r)
     return files, per_cfg
@@ -43,23 +35,13 @@ def run(dump_path, gt, cfgs, workers=8, chunk=125):
 
 def _eval(args):
     gt, dets, want = args
-    if gt not in _truths:
-        _truths[gt] = coco.Truth(gt)
-    ev = coco.evaluate(_truths[gt], dets)
+    ev = coco.evaluate(_truths.setdefault(gt, coco.Truth(gt)), dets)
     return [float(x) for x in ev.stats], (coco.match_records(ev) if want else None)
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--dump", required=True)
-    ap.add_argument("--gt", required=True)
-    ap.add_argument("--configs", required=True)
-    ap.add_argument("--out")
-    ap.add_argument("--workers", type=int, default=8)
-    ap.add_argument("--eval-workers", type=int, default=6)
-    ap.add_argument("--records")
-    ap.add_argument("--save-json")
-    a = ap.parse_args()
+    a = cli((("--dump", {"required": True}), ("--gt", {"required": True}), ("--configs", {"required": True}), "--out",
+             ("--workers", {"type": int, "default": 8}), ("--eval-workers", {"type": int, "default": 6}), "--records", "--save-json"))
     cfgs, t0, truth = load_json_arg(a.configs), time.time(), coco.Truth(a.gt)
     files, per_cfg = run(a.dump, truth, cfgs, a.workers)
     t_post = time.time() - t0
