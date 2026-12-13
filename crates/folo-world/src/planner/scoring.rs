@@ -537,6 +537,37 @@ pub(crate) struct BatchEvalOutput {
     pub imagined_steps: usize,
 }
 
+/// Roll out `repeat` latent steps of `step_actions`, accumulating active-branch scores into `acc`
+/// and adding `active_branches * repeat` to `imagined_steps`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rollout_repeat_steps<'a, W: WorldModel>(
+    engine: &mut BatchedRolloutEngine<W>,
+    acc: &mut TrajectoryAccumulator,
+    step_actions: &[Action],
+    active_branches: usize,
+    horizon_step: usize,
+    repeat: usize,
+    scorer: &mut Option<&mut (dyn BranchScorer + 'a)>,
+    imagined_steps: &mut usize,
+) -> Result<()> {
+    for r in 0..repeat {
+        let rollout_step = horizon_step * repeat + r;
+        let step = engine.step_batch_latents(step_actions)?;
+        *imagined_steps = imagined_steps.saturating_add(active_branches);
+        acc.accumulate_step_with_context(
+            &step,
+            Some(&engine.state().context),
+            active_branches,
+            horizon_step,
+            r,
+            rollout_step,
+            step_actions,
+            scorer.as_deref_mut(),
+        )?;
+    }
+    Ok(())
+}
+
 /// Evaluate `sequences` (each of length `config.horizon`) in chunks of `engine.batch_size()`
 /// starting from `root_state`, using `step_batch_latents` (zero pixel/VAE decoding).
 ///
@@ -585,21 +616,16 @@ pub(crate) fn evaluate_trajectories<'a, W: WorldModel>(
             while step_actions.len() < batch_size {
                 step_actions.push(pad_action.clone());
             }
-            for r in 0..repeat {
-                let rollout_step = h * repeat + r;
-                let step = engine.step_batch_latents(&step_actions)?;
-                imagined_steps = imagined_steps.saturating_add(chunk_len);
-                acc.accumulate_step_with_context(
-                    &step,
-                    Some(&engine.state().context),
-                    chunk_len,
-                    h,
-                    r,
-                    rollout_step,
-                    &step_actions,
-                    scorer.as_deref_mut(),
-                )?;
-            }
+            rollout_repeat_steps(
+                engine,
+                &mut acc,
+                &step_actions,
+                chunk_len,
+                h,
+                repeat,
+                &mut scorer,
+                &mut imagined_steps,
+            )?;
         }
 
         let (chunk_r, chunk_s) = acc.finish_f64()?;

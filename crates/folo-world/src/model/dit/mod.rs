@@ -18,16 +18,17 @@ pub mod config;
 use std::sync::Arc;
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, is_grad_enabled};
+use folo_core::{Tensor, is_grad_enabled};
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, LayerNorm, Linear, Module, RoPE2d, checkpoint_module};
 
 use super::blocks::CondEmbed;
 use super::memory::SpatialMemoryCell;
 use super::{
-    VelocityOutput, WorldModel, match_dtype, prepare_spatial_memory_input, validate_latent_vae_pair,
-    world_to_nn_err, x1_residual_velocity,
+    BlockRopePair, VelocityOutput, WorldModel, impl_latent_world_model, match_dtype,
+    prepare_spatial_memory_input, validate_latent_vae_pair, validate_xt_and_context, world_to_nn_err,
+    x1_residual_velocity, zero_linear,
 };
-use crate::codec::SpatialCodec;
+use crate::codec::move_module_to;
 use crate::config::WorldModelConfig;
 use crate::error::{Result, WorldError};
 use crate::vae::WorldVae;
@@ -35,20 +36,6 @@ use crate::vae::WorldVae;
 pub use blocks::{DiTBlock, DiTRewardDoneHead, SwiGluFfn};
 use config::validate_attention_score_budget;
 pub use config::{DEFAULT_DIT_MLP_RATIO, DiTScale, DiTWorldConfig};
-
-/// Helper module pairing a [`DiTBlock`] and its shared [`RoPE2d`] tables for [`checkpoint_module`]
-/// so storage versions of both weights and RoPE buffers are tracked.
-struct DiTBlockCheckpointPair {
-    block: Arc<DiTBlock>,
-    rope: Arc<RoPE2d>,
-}
-
-impl Module for DiTBlockCheckpointPair {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("block", self.block.as_ref());
-        f("rope", self.rope.as_ref());
-    }
-}
 
 fn run_dit_block(
     block: &Arc<DiTBlock>,
@@ -60,7 +47,7 @@ fn run_dit_block(
     ckpt: bool,
 ) -> Result<Tensor> {
     if ckpt && is_grad_enabled() {
-        let pair = DiTBlockCheckpointPair { block: Arc::clone(block), rope: Arc::clone(rope) };
+        let pair = BlockRopePair { block: Arc::clone(block), rope: Arc::clone(rope) };
         let b = Arc::clone(block);
         let r = Arc::clone(rope);
         Ok(checkpoint_module(&pair, &[x, cond], move |xs| {
@@ -153,12 +140,8 @@ impl DiTWorldModel {
 
         let final_norm = LayerNorm::new(d)?.affine(false);
         let final_film = FiLM::new(d, d)?;
-        let patch_out_dim = c_z * p * p;
         // Zero-initialise unpatchify projection so initial residual `delta = 0` (`x1_hat = (1 - tau) * c_last`).
-        let final_proj = Linear::from_tensors(
-            Tensor::zeros([patch_out_dim, d]).requires_grad_(),
-            Some(Tensor::zeros([patch_out_dim]).requires_grad_()),
-        )?;
+        let final_proj = zero_linear(d, c_z * p * p)?;
 
         let reward_done_head =
             if config.base.predict_reward_done { Some(DiTRewardDoneHead::new(d, d, rng)?) } else { None };
@@ -191,14 +174,7 @@ impl DiTWorldModel {
     /// freshly initialised from `seed` (useful for EMA shadow allocation before copying tensors).
     pub fn clone_structure(&self, seed: u64) -> Result<Self> {
         let mut copy = Self::new(self.config.clone(), &mut Rng::seed(seed))?;
-        let dev = self.device();
-        let dt = self.weight_dtype();
-        if dt != DType::F32 {
-            copy.to_dtype(dt)?;
-        }
-        if !dev.is_cpu() {
-            copy.to_device(dev)?;
-        }
+        move_module_to(&mut copy, self.weight_dtype(), self.device())?;
         Ok(copy)
     }
 }
@@ -278,19 +254,16 @@ impl WorldModel for DiTWorldModel {
         let p = self.config.patch_size;
         let d = self.config.embed_dim;
 
-        let (b, cx, h, w) = x_t.dims4().map_err(|_| {
-            WorldError::Invalid(format!("DiTWorldModel: x_t must be [B, {c_z}, H, W], got {:?}", x_t.dims()))
-        })?;
-        if cx != c_z {
-            return Err(WorldError::Invalid(format!(
-                "DiTWorldModel: x_t must have {c_z} channels, got {cx}"
-            )));
-        }
-        if h < p || w < p || !h.is_multiple_of(p) || !w.is_multiple_of(p) {
-            return Err(WorldError::Invalid(format!(
-                "DiTWorldModel: spatial size {h}x{w} must be >= patch_size ({p}) and divisible by {p}"
-            )));
-        }
+        let (b, h, w) = validate_xt_and_context(
+            x_t,
+            context,
+            c_z,
+            self.config.base.context_channels(),
+            p,
+            format_args!("patch_size ({p})"),
+            self.spatial_memory.is_none() && memory.is_some(),
+            "DiTWorldModel",
+        )?;
         let (h_p, w_p) = (h / p, w / p);
         if h_p > self.rope2d.max_h() || w_p > self.rope2d.max_w() {
             return Err(WorldError::Invalid(format!(
@@ -303,25 +276,8 @@ impl WorldModel for DiTWorldModel {
             .checked_mul(w_p)
             .ok_or_else(|| WorldError::Invalid("DiTWorldModel: token count overflows usize".into()))?;
         validate_attention_score_budget(b, self.config.num_heads, n_tokens)?;
-        let expected_cc = self.config.base.context_channels();
-        let (bc, cc, hc, wc) = context.dims4().map_err(|_| {
-            WorldError::Invalid(format!(
-                "DiTWorldModel: context must be [B, {expected_cc}, H, W], got {:?}",
-                context.dims()
-            ))
-        })?;
-        if (bc, cc, hc, wc) != (b, expected_cc, h, w) {
-            return Err(WorldError::Invalid(format!(
-                "DiTWorldModel: context shape [{bc}, {cc}, {hc}, {wc}] does not match expected [{b}, {expected_cc}, {h}, {w}]"
-            )));
-        }
         validate_scalar_cond("t", t, b)?;
         validate_scalar_cond("tau", tau, b)?;
-        if self.spatial_memory.is_none() && memory.is_some() {
-            return Err(WorldError::Invalid(
-                "DiTWorldModel: received memory tensor for stateless model (memory_channels = 0)".into(),
-            ));
-        }
 
         let ckpt = self.config.base.grad_checkpoint;
         let cond = self.cond_embed.forward(t, tau, action, b)?;
@@ -423,62 +379,6 @@ impl LatentDiTWorldModel {
     pub fn dit(&self) -> &DiTWorldModel {
         &self.dit
     }
-
-    /// Borrow the underlying [`WorldVae`] spatial codec.
-    pub fn vae(&self) -> &WorldVae {
-        &self.vae
-    }
-
-    /// Consume `self` and return `(dit, vae)`.
-    pub fn into_parts(self) -> (DiTWorldModel, WorldVae) {
-        (self.dit, self.vae)
-    }
 }
 
-impl Module for LatentDiTWorldModel {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("dit", &self.dit);
-        f("vae", &self.vae);
-    }
-}
-
-impl WorldModel for LatentDiTWorldModel {
-    fn config(&self) -> &WorldModelConfig {
-        self.dit.config()
-    }
-
-    fn codec(&self) -> &dyn SpatialCodec {
-        &self.vae
-    }
-
-    fn supports_action_history(&self) -> bool {
-        self.dit.supports_action_history()
-    }
-
-    fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
-        self.dit.memory_shape(batch, latent_hw)
-    }
-
-    fn predict_velocity(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-    ) -> Result<VelocityOutput> {
-        self.dit.predict_velocity(x_t, context, t, tau, action)
-    }
-
-    fn predict_velocity_with_memory(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-        memory: Option<&Tensor>,
-    ) -> Result<VelocityOutput> {
-        self.dit.predict_velocity_with_memory(x_t, context, t, tau, action, memory)
-    }
-}
+impl_latent_world_model!(LatentDiTWorldModel, dit, "dit", DiTWorldModel);

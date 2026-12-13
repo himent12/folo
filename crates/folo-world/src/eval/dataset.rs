@@ -78,19 +78,15 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
         }
         if preloaded.len() > 1 {
             let out = evaluate_dataset_batched(engine.model(), engine.plans_enabled(), ds, &preloaded, cfg)?;
-            let acs_acc =
-                if out.acs_pairs > 0 { (out.acs_acc_hits as f64 / out.acs_pairs as f64) as f32 } else { 0.0 };
-            let acs_div =
-                if out.acs_pairs > 0 { (out.acs_div_sum / out.acs_pairs as f64) as f32 } else { 0.0 };
-            let (step_ms, fps) = out.timer.summary();
-            let report = out.acc.finish_report(acs_acc, acs_div, step_ms, fps, &out.reward_acc);
-            return Ok(WorldEvalResult {
-                report,
-                episodes_evaluated: preloaded.len(),
-                mean_centroid_err_px: None,
-                entity_presence_recall: None,
-                mean_motion_delta_error: out.acc.mean_motion_delta_error() as f32,
-            });
+            return Ok(finish_dataset_eval(
+                &out.acc,
+                &out.reward_acc,
+                &out.timer,
+                out.acs_acc_hits,
+                out.acs_div_sum,
+                out.acs_pairs,
+                preloaded.len(),
+            ));
         }
     }
 
@@ -144,10 +140,7 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
         let mut first_act = None;
         let has_rew = ds.has_rewards() && trans.rewards.is_some();
         let has_done = ds.has_dones() && trans.dones.is_some();
-        let mut gt_already_terminated = has_done
-            && trans.dones.as_ref().is_some_and(|d| {
-                d[..ctx_len.saturating_sub(1)].iter().any(|f| matches!(f, DoneFlag::Terminated))
-            });
+        let mut gt_already_terminated = prefix_already_terminated(trans, ctx_len, has_done);
         let mut initial_saw_done = false;
 
         for step_i in 0..h_steps {
@@ -173,21 +166,19 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
                 pred_prev = pred.frame_image()?;
             }
             if has_rew || has_done {
-                let gt_r = if has_rew { trans.rewards.as_ref().map_or(0.0, |v| v[t_idx]) } else { 0.0 };
-                let gt_d = if has_done {
-                    trans.dones.as_ref().map_or(DoneFlag::Running, |v| v[t_idx])
-                } else {
-                    DoneFlag::Running
-                };
                 let pred_r = has_rew.then(|| pred.reward()).transpose()?.flatten();
                 let pred_d = has_done.then(|| pred.done_checked()).transpose()?.flatten();
-                if pred_d.is_some() {
-                    initial_saw_done = true;
-                }
-                reward_acc.record(pred_r, gt_r, pred_d, gt_d, gt_already_terminated);
-                if matches!(gt_d, DoneFlag::Terminated) {
-                    gt_already_terminated = true;
-                }
+                record_dataset_rd(
+                    &mut reward_acc,
+                    trans,
+                    t_idx,
+                    has_rew,
+                    has_done,
+                    pred_r,
+                    pred_d,
+                    &mut gt_already_terminated,
+                    Some(&mut initial_saw_done),
+                );
             }
 
             gt_prev = gt_frame;
@@ -212,15 +203,15 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
         // Terminal-aligned reward/done probe for episodes whose first natural termination occurs
         // past the initial `0..ctx_len + horizon` rollout window.
         let initial_end_t = ctx_len - 1 + h_steps;
-        if has_done
-            && (engine.model().config().predict_reward_done || initial_saw_done)
-            && let Some(term_t) =
-                trans.dones.as_ref().and_then(|d| d.iter().position(|f| matches!(f, DoneFlag::Terminated)))
-            && term_t >= initial_end_t
-            && term_t < expected_trans
-        {
-            let probe_first_t = term_t + 1 - h_steps;
-            let probe_ctx_start = probe_first_t - (ctx_len - 1);
+        if let Some((probe_first_t, probe_ctx_start)) = terminal_probe_window(
+            trans,
+            has_done,
+            engine.model().config().predict_reward_done || initial_saw_done,
+            ctx_len,
+            h_steps,
+            initial_end_t,
+            expected_trans,
+        ) {
             let (probe_ctx_frames, probe_ctx_actions) =
                 load_dataset_context(ds, q, space, probe_ctx_start, ctx_len, target_size)?;
             engine.reset_frames_with_actions(
@@ -233,11 +224,20 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
                 let a = extract_action(trans, space, t_idx);
                 let pred = engine.step_with_config(&a, &cfg.sample)?;
                 if t_idx >= initial_end_t {
-                    let gt_r = if has_rew { trans.rewards.as_ref().map_or(0.0, |v| v[t_idx]) } else { 0.0 };
-                    let gt_d = trans.dones.as_ref().map_or(DoneFlag::Running, |v| v[t_idx]);
                     let pred_r = has_rew.then(|| pred.reward()).transpose()?.flatten();
                     let pred_d = pred.done_checked()?;
-                    reward_acc.record(pred_r, gt_r, pred_d, gt_d, false);
+                    let mut dummy_term = false;
+                    record_dataset_rd(
+                        &mut reward_acc,
+                        trans,
+                        t_idx,
+                        has_rew,
+                        true,
+                        pred_r,
+                        pred_d,
+                        &mut dummy_term,
+                        None,
+                    );
                 }
             }
         }
@@ -249,18 +249,96 @@ pub(super) fn evaluate_dataset<W: WorldModel>(
         )));
     }
 
+    Ok(finish_dataset_eval(
+        &acc,
+        &reward_acc,
+        &timer,
+        acs_acc_hits,
+        acs_div_sum,
+        acs_pairs,
+        episodes_evaluated,
+    ))
+}
+
+fn finish_dataset_eval(
+    acc: &HorizonAccum,
+    reward_acc: &RewardDoneAccum,
+    timer: &StepTimer,
+    acs_acc_hits: u64,
+    acs_div_sum: f64,
+    acs_pairs: u64,
+    episodes_evaluated: usize,
+) -> WorldEvalResult {
     let acs_acc = if acs_pairs > 0 { (acs_acc_hits as f64 / acs_pairs as f64) as f32 } else { 0.0 };
     let acs_div = if acs_pairs > 0 { (acs_div_sum / acs_pairs as f64) as f32 } else { 0.0 };
     let (step_ms, fps) = timer.summary();
-    let report = acc.finish_report(acs_acc, acs_div, step_ms, fps, &reward_acc);
-
-    Ok(WorldEvalResult {
+    let report = acc.finish_report(acs_acc, acs_div, step_ms, fps, reward_acc);
+    WorldEvalResult {
         report,
         episodes_evaluated,
         mean_centroid_err_px: None,
         entity_presence_recall: None,
         mean_motion_delta_error: acc.mean_motion_delta_error() as f32,
-    })
+    }
+}
+
+pub(super) fn prefix_already_terminated(trans: &EpisodeTransitions, ctx_len: usize, has_done: bool) -> bool {
+    has_done
+        && trans
+            .dones
+            .as_ref()
+            .is_some_and(|d| d[..ctx_len.saturating_sub(1)].iter().any(|f| matches!(f, DoneFlag::Terminated)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_dataset_rd(
+    reward_acc: &mut RewardDoneAccum,
+    trans: &EpisodeTransitions,
+    t_idx: usize,
+    has_rew: bool,
+    has_done: bool,
+    pred_r: Option<f32>,
+    pred_d: Option<Option<DoneFlag>>,
+    gt_already_terminated: &mut bool,
+    saw_done: Option<&mut bool>,
+) {
+    let gt_r = if has_rew { trans.rewards.as_ref().map_or(0.0, |v| v[t_idx]) } else { 0.0 };
+    let gt_d = if has_done {
+        trans.dones.as_ref().map_or(DoneFlag::Running, |v| v[t_idx])
+    } else {
+        DoneFlag::Running
+    };
+    if let Some(flag) = saw_done
+        && pred_d.is_some()
+    {
+        *flag = true;
+    }
+    reward_acc.record(pred_r, gt_r, pred_d, gt_d, *gt_already_terminated);
+    if matches!(gt_d, DoneFlag::Terminated) {
+        *gt_already_terminated = true;
+    }
+}
+
+pub(super) fn terminal_probe_window(
+    trans: &EpisodeTransitions,
+    has_done: bool,
+    model_emits_done: bool,
+    ctx_len: usize,
+    h_steps: usize,
+    initial_end_t: usize,
+    expected_trans: usize,
+) -> Option<(usize, usize)> {
+    if !has_done || !model_emits_done {
+        return None;
+    }
+    let term_t = trans.dones.as_ref()?.iter().position(|f| matches!(f, DoneFlag::Terminated))?;
+    if term_t >= initial_end_t && term_t < expected_trans {
+        let probe_first_t = term_t + 1 - h_steps;
+        let probe_ctx_start = probe_first_t - (ctx_len - 1);
+        Some((probe_first_t, probe_ctx_start))
+    } else {
+        None
+    }
 }
 
 fn validate_episode_transitions(
@@ -272,42 +350,30 @@ fn validate_episode_transitions(
     has_rewards: bool,
     has_dones: bool,
 ) -> Result<()> {
+    let check_len = |got: usize, need: usize, kind: &str| {
+        if got < need {
+            Err(WorldError::Invalid(format!(
+                "evaluate_dataset: episode {ep} (`{ep_id}`) has {got} {kind}, expected at least {need}"
+            )))
+        } else {
+            Ok(())
+        }
+    };
     match space {
         ActionSpace::Discrete { .. } => {
-            if trans.actions_discrete.len() < expected {
-                return Err(WorldError::Invalid(format!(
-                    "evaluate_dataset: episode {ep} (`{ep_id}`) has {} discrete actions, expected at least {expected}",
-                    trans.actions_discrete.len()
-                )));
-            }
+            check_len(trans.actions_discrete.len(), expected, "discrete actions")?
         }
-        ActionSpace::Continuous { dim, .. } => {
-            let need = expected.saturating_mul(*dim);
-            if trans.actions_continuous.len() < need {
-                return Err(WorldError::Invalid(format!(
-                    "evaluate_dataset: episode {ep} (`{ep_id}`) has {} continuous action values, expected at least {need}",
-                    trans.actions_continuous.len()
-                )));
-            }
-        }
+        ActionSpace::Continuous { dim, .. } => check_len(
+            trans.actions_continuous.len(),
+            expected.saturating_mul(*dim),
+            "continuous action values",
+        )?,
     }
-    if has_rewards
-        && let Some(ref r) = trans.rewards
-        && r.len() < expected
-    {
-        return Err(WorldError::Invalid(format!(
-            "evaluate_dataset: episode {ep} (`{ep_id}`) has {} rewards, expected at least {expected}",
-            r.len()
-        )));
+    if has_rewards && let Some(ref r) = trans.rewards {
+        check_len(r.len(), expected, "rewards")?;
     }
-    if has_dones
-        && let Some(ref d) = trans.dones
-        && d.len() < expected
-    {
-        return Err(WorldError::Invalid(format!(
-            "evaluate_dataset: episode {ep} (`{ep_id}`) has {} done flags, expected at least {expected}",
-            d.len()
-        )));
+    if has_dones && let Some(ref d) = trans.dones {
+        check_len(d.len(), expected, "done flags")?;
     }
     Ok(())
 }

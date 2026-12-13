@@ -5,117 +5,41 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
-use common::{bits, copy_module_tensors, gpu};
-use folo_api::WorldEvent;
+use common::{
+    copy_module_tensors, gpu_f16, rewrite_ckpt_train_json, state_bits, stop_after_epoch, synth_disc_dataset,
+    tiny_cfg, tiny_dit_cfg, tiny_train_cfg, tiny_vae_eval, verify_bit_exact_resume,
+};
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, is_grad_enabled};
-use folo_data::world::{ActionSpace, DoneFlag, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset};
-use folo_data::{Image, Split};
 use folo_nn::optim::{AdamW, Optimizer, StandardGroups};
 use folo_nn::{Module, TensorKind};
 use folo_test_support::TestDir;
 use folo_world::{
-    DiTScale, DiTWorldConfig, DiTWorldModel, FlowObjective, FlowObjectiveConfig, FlowWorldModel, OdeSolver,
-    Result, SampleConfig, VelocityOutput, WorldActionConfig, WorldCheckpointParts, WorldModel,
-    WorldModelConfig, WorldOptimizerChoice, WorldScale, WorldTrainConfig, WorldTrainer, WorldVae,
-    WorldVaeConfig, apply_context_noise, resume_world_checkpoint, save_world_checkpoint,
+    DiTWorldModel, FlowObjective, FlowObjectiveConfig, FlowWorldModel, Result, VelocityOutput, WorldModel,
+    WorldModelConfig, WorldTrainConfig, WorldTrainer, apply_context_noise,
 };
 
-fn state_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
-    m.named_tensors().into_iter().map(|nt| (nt.name, bits(&nt.tensor))).collect()
-}
-
-fn synthetic_discrete_dataset(size: u32) -> Arc<InMemoryWorldDataset> {
-    let episodes = [(0usize, 5usize), (1, 7), (2, 6)]
-        .into_iter()
-        .map(|(ep, len)| {
-            let steps = len - 1;
-            let mut dones = vec![DoneFlag::Running; steps];
-            dones[steps - 1] = DoneFlag::Terminated;
-            InMemoryEpisode {
-                id: format!("disc_ep_{ep}"),
-                frames: (0..len)
-                    .map(|f| {
-                        Image::new(
-                            size,
-                            size,
-                            [
-                                ((ep * 70 + f * 29 + 15) % 255) as u8,
-                                ((ep * 45 + f * 31 + 40) % 255) as u8,
-                                (230usize.saturating_sub(f * 23 + ep * 17) % 255) as u8,
-                            ],
-                        )
-                    })
-                    .collect(),
-                transitions: EpisodeTransitions {
-                    actions_discrete: (0..steps).map(|s| ((ep + s) % 3) as u32).collect(),
-                    actions_continuous: Vec::new(),
-                    rewards: Some((0..steps).map(|s| if s + 1 == steps { 1.0 } else { 0.1 }).collect()),
-                    dones: Some(dones),
-                },
-                meta_json: None,
-            }
-        })
-        .collect();
-    Arc::new(InMemoryWorldDataset {
-        split: Split::Train,
-        action_space: ActionSpace::Discrete { names: vec!["left".into(), "stay".into(), "right".into()] },
-        fps: 10.0,
-        resolution: [size, size],
-        has_rewards: true,
-        has_dones: true,
-        episodes,
-    })
-}
-
-fn train_ep1(tr: WorldTrainer) {
-    let stop = Arc::new(AtomicBool::new(false));
-    let scb = stop.clone();
-    assert_eq!(
-        tr.with_stop_flag(stop)
-            .with_event_callback(move |ev| {
-                if let WorldEvent::Epoch(ep) = ev
-                    && ep.epoch == 1
-                {
-                    scb.store(true, Ordering::Release);
-                }
-            })
-            .train()
-            .unwrap()
-            .epochs_completed,
-        1
-    );
-}
-
 fn base_pixel_cfg(context_len: usize) -> WorldTrainConfig {
-    WorldTrainConfig {
-        model: WorldModelConfig::new(
-            WorldScale::TinyTest,
-            [16, 16],
-            context_len,
-            WorldActionConfig::Discrete { num_actions: 3 },
-        )
-        .with_reward_done(true),
-        flow: FlowObjectiveConfig { context_noise_prob: 0.1, cfg_drop_prob: 0.1, ..Default::default() },
-        sample: SampleConfig::new(OdeSolver::Euler, 1),
-        optimizer: WorldOptimizerChoice::AdamW,
-        epochs: 2,
-        batch_size: 4,
-        lr0: 2e-3,
-        lrf: 0.1,
-        warmup_iters: 1,
-        bptt_steps: 1,
-        self_forcing_prob: 0.5,
-        use_ema: true,
-        seed: 73,
-        device: Device::Cpu,
-        eval_every: 0,
-        loader_workers: 0,
-        ..Default::default()
+    WorldTrainConfig { self_forcing_prob: 0.5, seed: 73, ..tiny_train_cfg(16, context_len, 3, 2) }
+}
+
+fn sc_df_trainer_cfg(mem_ch: usize, bptt: usize, dt: f32, latent: bool) -> WorldTrainConfig {
+    let mut cfg = WorldTrainConfig {
+        flow: FlowObjectiveConfig { context_noise_prob: 0.1, cfg_drop_prob: 0.1, ..Default::default() }
+            .with_shortcut_consistency(0.25, dt, 0.5),
+        bptt_steps: bptt,
+        context_noise_std: 0.15,
+        ..base_pixel_cfg(2)
+    };
+    if latent {
+        cfg.model = tiny_cfg(32, 2, 3).with_latent_channels(4).with_reward_done(true);
+        cfg.seed = 83;
+    } else {
+        cfg.model = cfg.model.with_memory_channels(mem_ch);
     }
+    cfg
 }
 
 #[test]
@@ -148,14 +72,15 @@ fn config_validation_zero_parity_and_legacy_checkpoint_compat() {
     let lf: FlowObjectiveConfig = serde_json::from_str("{}").unwrap();
     let af: FlowObjectiveConfig = serde_json::from_str(r#"{"shortcut_fraction":0.5}"#).unwrap();
     let lt: WorldTrainConfig = serde_json::from_str("{}").unwrap();
-    assert!(
+    assert_eq!(
         (
             lf.shortcut_consistency_weight,
             lf.shortcut_dt,
             lf.shortcut_batch_fraction,
             af.shortcut_batch_fraction,
             lt.context_noise_std
-        ) == (0.0, 0.25, 0.25, 0.5, 0.0)
+        ),
+        (0.0, 0.25, 0.25, 0.5, 0.0)
     );
 
     let ctx = Tensor::zeros([2, 6, 8, 8]);
@@ -165,14 +90,7 @@ fn config_validation_zero_parity_and_legacy_checkpoint_compat() {
     }
 
     // Zero-weight FlowObjective & zero-noise apply_context_noise bit-exact parity + zero extra RNG.
-    let mcfg = WorldModelConfig::new(
-        WorldScale::TinyTest,
-        [16, 16],
-        2,
-        WorldActionConfig::Discrete { num_actions: 3 },
-    )
-    .with_reward_done(true);
-    let model = FlowWorldModel::new(mcfg, &mut Rng::seed(11)).unwrap();
+    let model = FlowWorldModel::new(tiny_cfg(16, 2, 3).with_reward_done(true), &mut Rng::seed(11)).unwrap();
     let (x1, ctx4, act, rew, done) = (
         Tensor::randn([4, 3, 16, 16], 0.0, 0.5, &mut Rng::seed(12)),
         Tensor::randn([4, 6, 16, 16], 0.0, 0.5, &mut Rng::seed(13)),
@@ -202,7 +120,7 @@ fn config_validation_zero_parity_and_legacy_checkpoint_compat() {
 
     // WorldTrainer zero-parity & legacy checkpoint compat.
     let dir = TestDir::new("world-sc-df-zero");
-    let ds = synthetic_discrete_dataset(16);
+    let ds = synth_disc_dataset(16, &[5, 7, 6], false);
     let ref_cfg = base_pixel_cfg(2);
     let mut full = WorldTrainer::new(ref_cfg.clone(), ds.clone(), None).unwrap();
     let sfull = full.train().unwrap();
@@ -227,48 +145,30 @@ fn config_validation_zero_parity_and_legacy_checkpoint_compat() {
     );
 
     let ep1 = dir.join("ep1");
-    train_ep1(
-        WorldTrainer::new(
-            WorldTrainConfig { save_dir: Some(ep1.clone()), ..ref_cfg.clone() },
-            ds.clone(),
-            None,
+    assert_eq!(
+        stop_after_epoch(
+            WorldTrainer::new(
+                WorldTrainConfig { save_dir: Some(ep1.clone()), ..ref_cfg.clone() },
+                ds.clone(),
+                None
+            )
+            .unwrap(),
+            1
         )
-        .unwrap(),
+        .epochs_completed,
+        1
     );
     let leg = dir.join("legacy.folo");
-    let tm = FlowWorldModel::new(ref_cfg.model.clone(), &mut Rng::seed(1)).unwrap();
-    let mut to = ref_cfg.build_optimizer(&tm).unwrap();
-    let mut te =
-        folo_nn::ModelEma::with_power(tm.clone_structure(2).unwrap(), &tm, ref_cfg.ema_power).unwrap();
-    let raw =
-        resume_world_checkpoint(ep1.join("weights/last.folo"), &tm, to.as_mut(), Some(&mut te)).unwrap();
-    let mut lj = raw.resumed.train_config.clone();
-    if let Some(obj) = lj.as_object_mut() {
-        obj.remove("context_noise_std");
-        if let Some(fo) = obj.get_mut("flow").and_then(|v| v.as_object_mut()) {
-            for k in ["shortcut_consistency_weight", "shortcut_dt", "shortcut_batch_fraction"] {
-                fo.remove(k);
+    rewrite_ckpt_train_json(&ep1.join("weights/last.folo"), &leg, &ref_cfg, |j| {
+        if let Some(obj) = j.as_object_mut() {
+            obj.remove("context_noise_std");
+            if let Some(fo) = obj.get_mut("flow").and_then(|v| v.as_object_mut()) {
+                for k in ["shortcut_consistency_weight", "shortcut_dt", "shortcut_batch_fraction"] {
+                    fo.remove(k);
+                }
             }
         }
-    }
-    save_world_checkpoint(
-        &leg,
-        &WorldCheckpointParts {
-            model: &tm,
-            meta: &raw.meta,
-            ema: Some(&te),
-            optimizer: to.as_ref(),
-            schedule: &raw.resumed.schedule,
-            scaler: raw.scaler.as_ref(),
-            rng: &raw.resumed.rng,
-            epoch: raw.resumed.epoch,
-            best: raw.resumed.best,
-            best_from_val: raw.best_from_val.unwrap_or(false),
-            train_config: &lj,
-            metrics: None,
-        },
-    )
-    .unwrap();
+    });
     let mut res = WorldTrainer::resume(&leg, ref_cfg.clone(), ds.clone(), None).unwrap();
     assert_eq!(
         (
@@ -355,13 +255,7 @@ fn shortcut_teacher_detachment_curved_distillation_and_df_noise_independence() {
         }
     }
 
-    let cfg = WorldModelConfig::new(
-        WorldScale::TinyTest,
-        [8, 8],
-        2,
-        WorldActionConfig::Discrete { num_actions: 2 },
-    )
-    .with_reward_done(false);
+    let cfg = tiny_cfg(8, 2, 2).with_reward_done(false);
     let (x1, ctx, act) = (
         Tensor::zeros([4, 3, 8, 8]),
         Tensor::zeros([4, 6, 8, 8]),
@@ -442,12 +336,11 @@ fn shortcut_teacher_detachment_curved_distillation_and_df_noise_independence() {
             let (p, h) = (m.param.detach().to_vec::<f32>().unwrap()[0], 1.0 / n as f32);
             (0..n).map(|s| h * (p + m.curve * s as f32 * h)).sum::<f32>()
         };
-        let tgt = end(&teacher, s_t);
+        let (tgt, mut rng) = (end(&teacher, s_t), Rng::seed(23));
         let err0 = (end(&student, s_big) - tgt).abs();
         let obj = FlowObjective::new(clean_flow.clone().with_shortcut_consistency(10.0, dt, 1.0)).unwrap();
         let mut opt = AdamW::new(StandardGroups::from_module(&student).into_groups(0.05, 0.9, 0.0)).unwrap();
-        let (mut rng, xt) =
-            (Rng::seed(23), Tensor::full_with([4, 3, 8, 8], tgt as f64, DType::F32, Device::Cpu).unwrap());
+        let xt = Tensor::full_with([4, 3, 8, 8], tgt as f64, DType::F32, Device::Cpu).unwrap();
         for _ in 0..80 {
             opt.step(
                 &obj.compute_loss_with_teacher(
@@ -514,17 +407,7 @@ fn models_trainers_resume_and_gpu_f16_amp_with_shortcut_and_df() {
         Tensor::randn([4, 6, 16, 16], 0.0, 0.3, &mut rng),
         Tensor::from_slice(&[0u32, 1, 2, 0, 1, 2, 0, 1], [4, 2]).unwrap(),
     );
-    let unet = FlowWorldModel::new(
-        WorldModelConfig::new(
-            WorldScale::TinyTest,
-            [16, 16],
-            2,
-            WorldActionConfig::Discrete { num_actions: 3 },
-        )
-        .with_reward_done(false),
-        &mut Rng::seed(56),
-    )
-    .unwrap();
+    let unet = FlowWorldModel::new(tiny_cfg(16, 2, 3).with_reward_done(false), &mut Rng::seed(56)).unwrap();
     let obj_u = FlowObjective::new(
         FlowObjectiveConfig { context_noise_prob: 0.0, cfg_drop_prob: 0.0, ..Default::default() }
             .with_shortcut_consistency(0.5, 0.25, 0.5),
@@ -553,17 +436,8 @@ fn models_trainers_resume_and_gpu_f16_amp_with_shortcut_and_df() {
     }
     assert!(saw_sc && last < first);
 
-    let dit = DiTWorldModel::new(
-        DiTWorldConfig::from_scale(
-            DiTScale::TinyTest,
-            [16, 16],
-            2,
-            WorldActionConfig::Discrete { num_actions: 3 },
-        )
-        .with_reward_done(false),
-        &mut Rng::seed(58),
-    )
-    .unwrap();
+    let dit_cfg = tiny_dit_cfg(16, 2, 3).with_reward_done(false);
+    let dit = DiTWorldModel::new(dit_cfg.clone(), &mut Rng::seed(58)).unwrap();
     let dit_t = dit.clone_structure(59).unwrap();
     let dit_b = state_bits(&dit);
     let obj_d = FlowObjective::new(
@@ -592,120 +466,39 @@ fn models_trainers_resume_and_gpu_f16_amp_with_shortcut_and_df() {
 
     // 2. Pixel, BPTT memory, and Latent WorldTrainer bit-exact resume with shortcut + DF.
     let dir = TestDir::new("world-shortcut-df-trainers");
-    let (ds16, ds32) = (synthetic_discrete_dataset(16), synthetic_discrete_dataset(32));
-    let vae = WorldVae::new(
-        WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4).with_latent_scale(0.5),
-        &mut Rng::seed(81),
-    )
-    .unwrap();
-    vae.eval();
-
+    let (ds16, ds32) = (synth_disc_dataset(16, &[5, 7, 6], false), synth_disc_dataset(32, &[5, 7, 6], false));
+    let vae = tiny_vae_eval(4, 4, 0.5, 81);
     for (tag, mem_ch, bptt, dt, latent) in
         [("px", 0usize, 1usize, 0.25f32, false), ("bptt", 8, 2, 0.5, false), ("lat", 0, 1, 0.25, true)]
     {
-        let mut cfg = WorldTrainConfig {
-            flow: FlowObjectiveConfig { context_noise_prob: 0.1, cfg_drop_prob: 0.1, ..Default::default() }
-                .with_shortcut_consistency(0.25, dt, 0.5),
-            bptt_steps: bptt,
-            context_noise_std: 0.15,
-            ..base_pixel_cfg(2)
-        };
-        let ds = if latent {
-            cfg.model = WorldModelConfig::new(
-                WorldScale::TinyTest,
-                [32, 32],
-                2,
-                WorldActionConfig::Discrete { num_actions: 3 },
-            )
-            .with_latent_channels(4)
-            .with_reward_done(true);
-            cfg.seed = 83;
-            ds32.clone()
-        } else {
-            cfg.model = cfg.model.with_memory_channels(mem_ch);
-            ds16.clone()
-        };
-        let mk = |c: WorldTrainConfig| {
-            if latent {
-                WorldTrainer::new_latent(c, vae.clone_weights().unwrap(), ds.clone(), None).unwrap()
-            } else {
-                WorldTrainer::new(c, ds.clone(), None).unwrap()
-            }
-        };
-        let mut full = mk(cfg.clone());
-        let sf = full.train().unwrap();
-        let fl = state_bits(full.model());
-        let fe = full.ema_model().map(|m| state_bits(m));
-        let rdir = dir.join(tag);
-        train_ep1(mk(WorldTrainConfig { save_dir: Some(rdir.clone()), ..cfg.clone() }));
-        let ckpt = rdir.join("weights/last.folo");
-        let mut res = if latent {
-            WorldTrainer::resume_latent(&ckpt, cfg, vae.clone_weights().unwrap(), ds, None).unwrap()
-        } else {
-            WorldTrainer::resume(&ckpt, cfg, ds, None).unwrap()
-        };
-        assert_eq!(
-            (
-                res.train().unwrap().final_train_loss.total.to_bits(),
-                state_bits(res.model()),
-                res.ema_model().map(|m| state_bits(m)),
-            ),
-            (sf.final_train_loss.total.to_bits(), fl, fe),
-            "{tag}"
-        );
+        let cfg = sc_df_trainer_cfg(mem_ch, bptt, dt, latent);
+        let ds = if latent { ds32.clone() } else { ds16.clone() };
+        verify_bit_exact_resume(&dir.join(tag), cfg, ds, latent.then_some(&vae));
     }
 
     // 3. GPU F16 AMP smoke: pixel, BPTT, latent trainers + DiTWorldModel.
-    let Some(dev) = gpu().filter(|_| folo_gpu::GpuContext::shared().is_ok_and(|c| c.caps().shader_f16))
-    else {
-        return;
-    };
+    let Some(dev) = gpu_f16() else { return };
     for (mem_ch, bptt, dt, latent, seed) in
         [(0, 1, 0.25, false, 211u64), (8, 2, 0.5, false, 213), (0, 1, 0.25, true, 217)]
     {
-        let mut cfg = WorldTrainConfig {
-            flow: FlowObjectiveConfig { context_noise_prob: 0.1, cfg_drop_prob: 0.1, ..Default::default() }
-                .with_shortcut_consistency(0.25, dt, 0.5),
+        let cfg = WorldTrainConfig {
             epochs: 1,
             warmup_iters: 0,
-            bptt_steps: bptt,
-            self_forcing_prob: 0.5,
-            context_noise_std: 0.15,
             amp: true,
-            use_ema: true,
             device: dev,
             seed,
-            ..base_pixel_cfg(2)
+            ..sc_df_trainer_cfg(mem_ch, bptt, dt, latent)
         };
         let mut tr = if latent {
-            cfg.model = WorldModelConfig::new(
-                WorldScale::TinyTest,
-                [32, 32],
-                2,
-                WorldActionConfig::Discrete { num_actions: 3 },
-            )
-            .with_latent_channels(4)
-            .with_reward_done(true);
             WorldTrainer::new_latent(cfg, vae.clone_weights().unwrap(), ds32.clone(), None).unwrap()
         } else {
-            cfg.model = cfg.model.with_memory_channels(mem_ch);
             WorldTrainer::new(cfg, ds16.clone(), None).unwrap()
         };
         let before = state_bits(tr.model());
         assert!(tr.train().unwrap().final_train_loss.total.is_finite() && state_bits(tr.model()) != before);
     }
 
-    let mut gdit = DiTWorldModel::new(
-        DiTWorldConfig::from_scale(
-            DiTScale::TinyTest,
-            [16, 16],
-            2,
-            WorldActionConfig::Discrete { num_actions: 3 },
-        )
-        .with_reward_done(false),
-        &mut Rng::seed(219),
-    )
-    .unwrap();
+    let mut gdit = DiTWorldModel::new(dit_cfg, &mut Rng::seed(219)).unwrap();
     gdit.to_device(dev).unwrap();
     let gdit_t = gdit.clone_structure(220).unwrap();
     copy_module_tensors(&gdit_t, &gdit);

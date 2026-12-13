@@ -5,20 +5,18 @@ use std::sync::{Arc, Mutex};
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
-use folo_data::world::Action;
 use folo_nn::Module;
 use folo_nn::io::{FileKind, FileMetadata, write_weights_any};
 use folo_test_support::TestDir;
 use folo_world::vae::VaeUpsample;
 use folo_world::{
-    FlowWorldModel, LatentFlowWorldModel, OdeSolver, RolloutEngine, SampleConfig, SpatialCodec, VaeLoss,
-    VaeLossConfig, WorldActionConfig, WorldModelConfig, WorldScale, WorldVae, WorldVaeConfig, WorldVaeMeta,
-    WorldVaeTrainConfig, WorldVaeTrainer, export_world_vae_f16, inspect_world_vae_meta, load_world_vae,
-    load_world_vae_from_bytes, save_world_vae, write_world_vae_to_bytes,
+    SpatialCodec, VaeLoss, VaeLossConfig, WorldVae, WorldVaeConfig, WorldVaeMeta, WorldVaeTrainConfig,
+    WorldVaeTrainer, export_world_vae_f16, inspect_world_vae_meta, load_world_vae, load_world_vae_from_bytes,
+    save_world_vae, write_world_vae_to_bytes,
 };
 
-use crate::common::{assert_close, bits, f32s, gpu};
-use crate::{state_bits, synth_arena_dataset};
+use crate::common::{assert_close, bits, f32s, gpu, state_bits, tiny_cfg, tiny_vae_train_cfg};
+use crate::{check_latent_gpu_plans, check_vae_cpu_gpu_parity, synth_arena_dataset};
 
 fn finite_diff_check_recon(cfg: &VaeLossConfig, shape: [usize; 4], seed: u64, label: &str) {
     let mut rng = Rng::seed(seed);
@@ -179,8 +177,7 @@ fn vae_loss_ssim_laplacian_serde_and_finite_diff_gradients() {
         id.l1 == 0.0 && id.mse == 0.0 && id.grad == 0.0 && id.ssim_loss.abs() <= 1e-6 && id.laplacian == 0.0
     );
     let ci = Tensor::full([1, 3, 8, 8], 0.3);
-    let cl = VaeLoss::compute(&ssim_only, &ci, &ci, &mu, &lv).unwrap();
-    assert!((0.0..1e-4).contains(&cl.ssim_loss));
+    assert!((0.0..1e-4).contains(&VaeLoss::compute(&ssim_only, &ci, &ci, &mu, &lv).unwrap().ssim_loss));
 
     let pert = img.add(&Tensor::randn([2, 3, 8, 8], 0.0, 0.15, &mut rng)).unwrap().clamp(0.0, 1.0).unwrap();
     let pl = VaeLoss::compute(&def, &pert, &img, &mu, &lv).unwrap();
@@ -316,25 +313,20 @@ fn vae_pixel_shuffle_io_header_validation_and_kl_warmup_trainer() {
     assert_eq!(WorldVaeTrainConfig { kl_warmup_epochs: 0, ..sc }.effective_kl_weight(0), 1e-4);
 
     let (tds, vds) = (synth_arena_dataset(3, 5, 32, 701), synth_arena_dataset(1, 3, 32, 702));
+    let ps_vae = WorldVaeConfig::new(4, 4)
+        .with_base_channels(8)
+        .with_groups(4)
+        .with_upsample(VaeUpsample::PixelShuffle);
     let sota_cfg = WorldVaeTrainConfig {
-        vae: WorldVaeConfig::new(4, 4)
-            .with_base_channels(8)
-            .with_groups(4)
-            .with_upsample(VaeUpsample::PixelShuffle),
-        image_size: [32, 32],
-        epochs: 6,
+        vae: ps_vae.clone(),
         batch_size: 6,
         lr0: 5e-3,
         lrf: 0.1,
         weight_decay: 0.0,
         warmup_iters: 2,
         kl_warmup_epochs: 3,
-        use_ema: true,
-        seed: 77,
-        device: Device::Cpu,
         eval_every: 3,
-        eval_max_batches: 4,
-        ..WorldVaeTrainConfig::default()
+        ..tiny_vae_train_cfg(6)
     };
     let (mut ta, mut tb) = (
         WorldVaeTrainer::new(sota_cfg.clone(), tds.clone(), Some(vds.clone())).unwrap(),
@@ -354,22 +346,15 @@ fn vae_pixel_shuffle_io_header_validation_and_kl_warmup_trainer() {
     // KL warmup lowers epoch-1 loss; fixed-KL fallback ranking selects epoch 3 despite rising annealed loss.
     let tiny = synth_arena_dataset(1, 2, 32, 703);
     let mut kb = WorldVaeTrainConfig {
-        vae: WorldVaeConfig::new(4, 4)
-            .with_base_channels(8)
-            .with_groups(4)
-            .with_upsample(VaeUpsample::PixelShuffle),
-        image_size: [32, 32],
-        epochs: 2,
+        vae: ps_vae,
         batch_size: 3,
         lr0: 2e-3,
         kl_warmup_epochs: 0,
-        use_ema: true,
         amp: true,
         calibrate_latent_scale: false,
         seed: 78,
-        device: Device::Cpu,
         eval_every: 0,
-        ..WorldVaeTrainConfig::default()
+        ..tiny_vae_train_cfg(2)
     };
     kb.loss.kl_weight = 0.2;
     let mut t_nw = WorldVaeTrainer::new(kb.clone(), tiny.clone(), None).unwrap();
@@ -379,19 +364,15 @@ fn vae_pixel_shuffle_io_header_validation_and_kl_warmup_trainer() {
     assert!(s_w.initial_train_loss < s_nw.initial_train_loss);
 
     let mut rcfg = WorldVaeTrainConfig {
-        vae: WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4),
-        image_size: [32, 32],
-        epochs: 3,
         batch_size: 3,
         lr0: 4e-3,
         kl_warmup_epochs: 2,
         use_ema: false,
         calibrate_latent_scale: false,
         seed: 79,
-        device: Device::Cpu,
         eval_every: 0,
         save_dir: Some(dir.join("rank")),
-        ..WorldVaeTrainConfig::default()
+        ..tiny_vae_train_cfg(3)
     };
     rcfg.loss.kl_weight = 1.0;
     let evs = Arc::new(Mutex::new(Vec::new()));
@@ -417,82 +398,22 @@ fn gpu_pixel_shuffle_vae_parity_amp_and_forward_plans() {
         .with_base_channels(8)
         .with_groups(4)
         .with_upsample(VaeUpsample::PixelShuffle);
-    let cpu_v = WorldVae::new(vcfg.clone(), &mut Rng::seed(61)).unwrap();
-    let mut gpu_v = WorldVae::new(vcfg, &mut Rng::seed(61)).unwrap();
-    gpu_v.to_device(dev).unwrap();
-
-    let rgb_c = Tensor::randn([2, 3, 64, 64], 0.5, 0.15, &mut rng).clamp(0.0, 1.0).unwrap();
-    let rgb_g = rgb_c.to_device(dev).unwrap();
-    let ((mc, lvc), (mg, lvg)) = (cpu_v.encode_dist(&rgb_c).unwrap(), gpu_v.encode_dist(&rgb_g).unwrap());
-    let (rc, rg) = (cpu_v.decode_unscaled(&mc).unwrap(), gpu_v.decode_unscaled(&mg).unwrap());
-    assert_close(&rg, &rc, 3e-3, 3e-3, "ps dec");
-    let (lc, lg) = (
-        VaeLoss::compute(&VaeLossConfig::default(), &rc, &rgb_c, &mc, &lvc).unwrap(),
-        VaeLoss::compute(&VaeLossConfig::default(), &rg, &rgb_g, &mg, &lvg).unwrap(),
-    );
-    assert!(
-        (lg.ssim_loss - lc.ssim_loss).abs() < 3e-3
-            && (lg.laplacian - lc.laplacian).abs() < 3e-3
-            && (lg.total_value - lc.total_value).abs() < 5e-3
-    );
-    let (gc, gg) = (lc.total.backward().unwrap(), lg.total.backward().unwrap());
-    for ((n, pc), (_, pg)) in cpu_v.named_parameters().into_iter().zip(gpu_v.named_parameters()) {
-        assert_close(gg.get(&pg).unwrap(), gc.get(&pc).unwrap(), 1.5e-2, 1.5e-2, &n);
-    }
+    let _ = check_vae_cpu_gpu_parity(&vcfg, dev, 61, 5e-3, 1.5e-2, &mut rng);
     check_ssim_flat_and_nan(dev, "gpu");
 
     // PixelShuffle ForwardPlans::run_many (F32 & F16) + GPU AMP trainer.
     let f16_ok = folo_gpu::context_for(dev).is_some_and(|c| c.caps().shader_f16);
     for &dt in if f16_ok { &[DType::F32, DType::F16][..] } else { &[DType::F32][..] } {
-        let vps = WorldVae::new(
-            WorldVaeConfig::new(8, 8)
-                .with_base_channels(8)
-                .with_groups(4)
-                .with_upsample(VaeUpsample::PixelShuffle),
-            &mut Rng::seed(71),
-        )
-        .unwrap();
-        let fcfg = WorldModelConfig::new(
-            WorldScale::TinyTest,
-            [64, 64],
-            2,
-            WorldActionConfig::Discrete { num_actions: 5 },
-        )
-        .with_latent_channels(8);
-        let mut p =
-            LatentFlowWorldModel::new(FlowWorldModel::new(fcfg.clone(), &mut Rng::seed(72)).unwrap(), vps)
-                .unwrap();
-        let mut e = LatentFlowWorldModel::new(
-            FlowWorldModel::new(fcfg, &mut Rng::seed(72)).unwrap(),
-            p.vae().clone_weights().unwrap(),
-        )
-        .unwrap();
-        for m in [&mut p, &mut e] {
-            if dt != DType::F32 {
-                m.to_dtype(dt).unwrap();
-            }
-            m.to_device(dev).unwrap();
-            m.eval();
-        }
-        let (mut ep, mut ee) = (
-            RolloutEngine::new(p, SampleConfig::new(OdeSolver::Euler, 1), 777).unwrap(),
-            RolloutEngine::new(e, SampleConfig::new(OdeSolver::Euler, 1), 777).unwrap(),
+        check_latent_gpu_plans(
+            vcfg.clone(),
+            tiny_cfg(64, 2, 5).with_latent_channels(8),
+            dev,
+            dt,
+            true,
+            false,
+            1.5e-2,
+            &mut rng,
         );
-        ee.set_plans_enabled(false);
-        let init = Tensor::randn([1, 16, 8, 8], 0.0, 0.5, &mut rng);
-        ep.reset_tensor(init.clone(), Some(777)).unwrap();
-        ee.reset_tensor(init, Some(777)).unwrap();
-        let tol = if dt == DType::F16 { 1.5e-2 } else { 1e-4 };
-        for i in 0..4 {
-            assert_close(
-                &ep.step(&Action::Discrete(i % 5)).unwrap().frame,
-                &ee.step(&Action::Discrete(i % 5)).unwrap().frame,
-                tol,
-                tol,
-                "ps plan",
-            );
-        }
-        assert!(ep.plan_replays() >= 2, "refusal={:?}", ep.plan_refusal());
     }
 
     if f16_ok {
@@ -503,17 +424,13 @@ fn gpu_pixel_shuffle_vae_parity_amp_and_forward_plans() {
                     .with_base_channels(8)
                     .with_groups(4)
                     .with_upsample(VaeUpsample::PixelShuffle),
-                image_size: [32, 32],
-                epochs: 2,
                 batch_size: 2,
                 lr0: 2e-3,
                 kl_warmup_epochs: 2,
                 amp: true,
-                use_ema: true,
                 seed: 808,
                 device: dev,
-                eval_every: 1,
-                ..WorldVaeTrainConfig::default()
+                ..tiny_vae_train_cfg(2)
             },
             ds.clone(),
             Some(ds),

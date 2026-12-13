@@ -5,23 +5,25 @@
 //! 1. Positive `mean_copy_last_delta_psnr > 0.0` (beats copy-last baseline).
 //! 2. `acs_accuracy >= Some(0.5)` AND `acs_divergence > 0.0` (action-conditioned physics).
 
-use std::sync::Arc;
+#[path = "common/mod.rs"]
+mod common;
+
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use common::{test_eval_cfg, tiny_cfg, tiny_train_cfg};
 use folo_bench::world::{
     WorldBenchConfig, WorldBenchError, WorldEntry, WorldRolloutContext, WorldStepPrediction,
     evaluate_world_entry,
 };
-use folo_core::Device;
 use folo_data::Split;
 use folo_data::world::{
     Action, EnvConfig, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset, Policy, PolicyKind,
     ScriptedPolicy, create_env,
 };
 use folo_world::{
-    FlowObjectiveConfig, FlowWorldModel, OdeSolver, RolloutEngine, SampleConfig, WorldActionConfig,
-    WorldEvalConfig, WorldEvaluator, WorldModelConfig, WorldOptimizerChoice, WorldScale, WorldTrainConfig,
-    WorldTrainer,
+    FlowObjectiveConfig, FlowWorldModel, OdeSolver, RolloutEngine, SampleConfig, WorldEvaluator,
+    WorldTrainConfig, WorldTrainer,
 };
 
 struct FlowWorldBenchEntry {
@@ -38,7 +40,6 @@ impl WorldEntry for FlowWorldBenchEntry {
     fn name(&self) -> &str {
         &self.name
     }
-
     fn reset(&mut self, ctx: &WorldRolloutContext) -> folo_bench::world::Result<()> {
         self.engine
             .reset_frames_with_actions(
@@ -48,7 +49,6 @@ impl WorldEntry for FlowWorldBenchEntry {
             )
             .map_err(bench_err)
     }
-
     fn step(&mut self, action: &Action) -> folo_bench::world::Result<WorldStepPrediction> {
         let out = self.engine.step(action).map_err(bench_err)?;
         Ok(WorldStepPrediction {
@@ -62,23 +62,21 @@ impl WorldEntry for FlowWorldBenchEntry {
 fn build_arena_episodes(episodes: usize, steps: usize, seed: u64) -> Arc<InMemoryWorldDataset> {
     let env_cfg =
         EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: steps as u32 + 4, continuous: Some(false) };
-    let mut eps = Vec::with_capacity(episodes);
-    let mut space = None;
+    let (mut eps, mut space) = (Vec::with_capacity(episodes), None);
     for ep in 0..episodes {
         let mut env = create_env("arena", env_cfg.clone()).unwrap();
         let sp = env.action_space();
         space = Some(sp.clone());
         let mut rng = folo_data::Rng::derive(&[seed, 0xA2E4, ep as u64]);
-        // Mix random and expert actions so every directional action is well-represented in training.
         let mut pol = ScriptedPolicy::new(PolicyKind::Random { sticky_prob: 0.25 });
         pol.reset();
-
         let init = env.reset(seed + ep as u64);
-        let mut frames = Vec::with_capacity(steps + 1);
-        let mut actions = Vec::with_capacity(steps);
-        let mut rewards = Vec::with_capacity(steps);
-        let mut dones = Vec::with_capacity(steps);
-        frames.push(init.frame);
+        let (mut frames, mut actions, mut rewards, mut dones) = (
+            vec![init.frame],
+            Vec::with_capacity(steps),
+            Vec::with_capacity(steps),
+            Vec::with_capacity(steps),
+        );
         let mut info = init.info;
         for _ in 0..steps {
             let a = pol.act("arena", &sp, &info, &mut rng);
@@ -115,31 +113,19 @@ fn build_arena_episodes(episodes: usize, steps: usize, seed: u64) -> Arc<InMemor
 #[test]
 fn cpu_arena_32_convergence_gate() {
     let t0 = Instant::now();
-    // Deterministic 32x32 arena episodes with varied directional actions.
     let train_ds = build_arena_episodes(6, 12, 100);
-
-    let model_cfg = WorldModelConfig::new(
-        WorldScale::TinyTest,
-        [32, 32],
-        2,
-        WorldActionConfig::Discrete { num_actions: 9 },
-    )
-    .with_reward_done(false);
-
     let eval_sample = SampleConfig::new(OdeSolver::Euler, 2);
     let train_cfg = WorldTrainConfig {
-        model: model_cfg,
+        model: tiny_cfg(32, 2, 9),
         flow: FlowObjectiveConfig {
             logit_normal_mean: -0.6,
             logit_normal_std: 0.7,
             context_noise_prob: 0.0,
             max_context_noise: 0.0,
             cfg_drop_prob: 0.0,
-            ..FlowObjectiveConfig::default()
+            ..Default::default()
         },
         sample: eval_sample,
-        optimizer: WorldOptimizerChoice::AdamW,
-        epochs: 14,
         batch_size: 8,
         lr0: 1.5e-3,
         lrf: 0.05,
@@ -147,50 +133,33 @@ fn cpu_arena_32_convergence_gate() {
         warmup_iters: 8,
         use_ema: false,
         seed: 7,
-        device: Device::Cpu,
-        eval_every: 0,
-        loader_workers: 0,
-        self_forcing_prob: 0.0,
-        ..WorldTrainConfig::default()
+        ..tiny_train_cfg(32, 2, 9, 14)
     };
 
-    let first_epoch_loss = Arc::new(std::sync::Mutex::new(None::<f32>));
+    let first_epoch_loss = Arc::new(Mutex::new(None::<f32>));
     let first_epoch_cb = first_epoch_loss.clone();
     let mut trainer = WorldTrainer::new(train_cfg, train_ds, None).unwrap().with_event_callback(move |ev| {
         if let folo_api::WorldEvent::Epoch(ep) = ev {
-            if ep.epoch == 1 || ep.epoch % 4 == 0 {
-                eprintln!("  epoch {:2}: flow_loss={:.4}", ep.epoch, ep.train_loss.flow);
-            }
             let mut guard = first_epoch_cb.lock().unwrap();
             if guard.is_none() {
                 *guard = Some(ep.train_loss.flow);
             }
         }
     });
-
     let sum = trainer.train().unwrap();
-    let initial_loss = first_epoch_loss.lock().unwrap().expect("recorded epoch 1 loss");
-    let final_loss = sum.final_train_loss.flow;
+    let (initial_loss, final_loss) = (first_epoch_loss.lock().unwrap().unwrap(), sum.final_train_loss.flow);
+    let mut trained_engine = RolloutEngine::new(trainer.into_best_model(), eval_sample, 42).unwrap();
 
-    let trained_model = trainer.into_best_model();
-    let mut trained_engine = RolloutEngine::new(trained_model, eval_sample, 42).unwrap();
-
-    // Quick WorldEvaluator check on built-in arena.
-    let ev_cfg = WorldEvalConfig {
-        sample: eval_sample,
-        horizon: 2,
-        max_episodes: 1,
-        counterfactual_pairs: 2,
-        counterfactual_horizon: 2,
-        entity_color_tol: 36,
-        seed: 42,
-        ..WorldEvalConfig::default()
-    };
     let env_cfg = EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 32, continuous: Some(false) };
-    let eval_res = WorldEvaluator::evaluate_env(&mut trained_engine, "arena", env_cfg, &ev_cfg).unwrap();
+    let eval_res = WorldEvaluator::evaluate_env(
+        &mut trained_engine,
+        "arena",
+        env_cfg,
+        &test_eval_cfg(eval_sample, 2, 1, 2, 2, 42),
+    )
+    .unwrap();
     assert!(eval_res.report.psnr_1step.is_some());
 
-    // Official 4-axis `folo_bench::world::evaluate_world_entry` gate on `arena`.
     let bench_cfg = WorldBenchConfig {
         envs: vec!["arena".into()],
         resolution: [32, 32],
@@ -206,38 +175,18 @@ fn cpu_arena_32_convergence_gate() {
     };
     let mut trained_entry =
         FlowWorldBenchEntry { name: "folo-world-tiny".into(), engine: trained_engine, seed: 42 };
-
     let report = evaluate_world_entry("arena", &bench_cfg, &mut trained_entry).unwrap();
-
-    let elapsed = t0.elapsed().as_secs_f64();
     eprintln!(
-        "CPU arena 32x32 convergence gate ({elapsed:.2}s): epoch1_flow_loss={initial_loss:.4} -> \
-         final_flow_loss={final_loss:.4}, psnr={:.2} dB (copy_last {:.2} dB, delta {:+.2} dB), \
-         acs_acc={:?}, acs_div={:.4}",
-        report.horizon.mean_psnr,
-        report.horizon.mean_copy_last_psnr,
+        "CPU arena 32x32 convergence gate ({:.2}s): flow {initial_loss:.4} -> {final_loss:.4}, delta_psnr={:+.2} dB, acs={:?}/{:.4}",
+        t0.elapsed().as_secs_f64(),
         report.horizon.mean_copy_last_delta_psnr,
         report.counterfactual.acs_accuracy,
-        report.counterfactual.acs_divergence,
-    );
-
-    assert!(
-        final_loss < initial_loss * 0.65,
-        "flow loss did not drop substantially: initial={initial_loss}, final={final_loss}"
-    );
-    assert!(
-        report.horizon.mean_copy_last_delta_psnr > 0.0,
-        "expected positive copy_last_delta_psnr > 0.0, got {:.3}",
-        report.horizon.mean_copy_last_delta_psnr
-    );
-    assert!(
-        report.counterfactual.acs_accuracy.is_some_and(|a| a >= 0.5),
-        "expected acs_accuracy >= Some(0.5), got {:?}",
-        report.counterfactual.acs_accuracy
-    );
-    assert!(
-        report.counterfactual.acs_divergence > 0.0,
-        "expected acs_divergence > 0.0, got {}",
         report.counterfactual.acs_divergence
+    );
+    assert!(final_loss < initial_loss * 0.65);
+    assert!(report.horizon.mean_copy_last_delta_psnr > 0.0);
+    assert!(
+        report.counterfactual.acs_accuracy.is_some_and(|a| a >= 0.5)
+            && report.counterfactual.acs_divergence > 0.0
     );
 }

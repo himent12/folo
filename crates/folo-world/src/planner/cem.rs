@@ -160,6 +160,71 @@ pub(crate) fn finalize_plan_result(
     })
 }
 
+/// Shared discrete/continuous optimization distribution state for CEM and MPPI.
+pub(crate) enum DistState {
+    Discrete { probs: Vec<Vec<f32>>, num_actions: usize, uniform: f32 },
+    Continuous { means: Vec<Vec<f32>>, stds: Vec<Vec<f32>>, dim: usize },
+}
+
+impl DistState {
+    pub(crate) fn new(
+        action_space: &ActionSpace,
+        horizon: usize,
+        init_std: f32,
+        warm_start: Option<&DistWarmStart>,
+    ) -> Self {
+        match action_space {
+            ActionSpace::Discrete { names } => Self::Discrete {
+                probs: init_discrete_probs(horizon, names.len(), warm_start),
+                num_actions: names.len(),
+                uniform: 1.0 / names.len() as f32,
+            },
+            ActionSpace::Continuous { dim, low, high, .. } => Self::Continuous {
+                means: init_continuous_means(horizon, *dim, low, high, warm_start),
+                stds: vec![vec![init_std; *dim]; horizon],
+                dim: *dim,
+            },
+        }
+    }
+
+    pub(crate) fn sample(
+        &self,
+        action_space: &ActionSpace,
+        num_samples: usize,
+        sigma_override: Option<f32>,
+        rng: &mut Rng,
+    ) -> Vec<Vec<Action>> {
+        match (self, action_space) {
+            (Self::Discrete { probs, .. }, _) => sample_discrete_sequences(probs, num_samples, rng),
+            (Self::Continuous { means, stds, dim }, ActionSpace::Continuous { low, high, .. }) => {
+                if let Some(sigma) = sigma_override {
+                    let s = vec![vec![sigma; *dim]; means.len()];
+                    sample_continuous_sequences(means, &s, low, high, num_samples, rng)
+                } else {
+                    sample_continuous_sequences(means, stds, low, high, num_samples, rng)
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) fn nominal_sequence(&self) -> Vec<Action> {
+        match self {
+            Self::Discrete { probs, .. } => {
+                probs.iter().map(|p| Action::Discrete(argmax_prob(p) as u32)).collect()
+            }
+            Self::Continuous { means, .. } => means.iter().map(|m| Action::Continuous(m.clone())).collect(),
+        }
+    }
+
+    pub(crate) fn into_warm_start(self) -> DistWarmStart {
+        match self {
+            Self::Discrete { probs, .. } => DistWarmStart::Discrete { probs },
+            Self::Continuous { means, .. } => DistWarmStart::Continuous { means },
+        }
+    }
+}
+
 /// Run Cross-Entropy Method trajectory optimization over `config.iterations` rounds.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_cem<'a, W: WorldModel>(
@@ -174,23 +239,7 @@ pub(crate) fn plan_cem<'a, W: WorldModel>(
     let horizon = config.horizon;
     let num_samples = config.num_samples;
     let num_elites = config.num_elites;
-
-    enum State {
-        Discrete { probs: Vec<Vec<f32>>, num_actions: usize, uniform: f32 },
-        Continuous { means: Vec<Vec<f32>>, stds: Vec<Vec<f32>>, dim: usize },
-    }
-    let mut state = match action_space {
-        ActionSpace::Discrete { names } => State::Discrete {
-            probs: init_discrete_probs(horizon, names.len(), warm_start),
-            num_actions: names.len(),
-            uniform: 1.0 / names.len() as f32,
-        },
-        ActionSpace::Continuous { dim, low, high, .. } => State::Continuous {
-            means: init_continuous_means(horizon, *dim, low, high, warm_start),
-            stds: vec![vec![config.init_std; *dim]; horizon],
-            dim: *dim,
-        },
-    };
+    let mut state = DistState::new(action_space, horizon, config.init_std, warm_start);
 
     let mut best_return = f64::NEG_INFINITY;
     let mut best_survival = 1.0f64;
@@ -199,13 +248,7 @@ pub(crate) fn plan_cem<'a, W: WorldModel>(
     let mut branches_evaluated = 0usize;
 
     for iter in 0..config.iterations {
-        let sequences = match (&state, action_space) {
-            (State::Discrete { probs, .. }, _) => sample_discrete_sequences(probs, num_samples, rng),
-            (State::Continuous { means, stds, .. }, ActionSpace::Continuous { low, high, .. }) => {
-                sample_continuous_sequences(means, stds, low, high, num_samples, rng)
-            }
-            _ => unreachable!(),
-        };
+        let sequences = state.sample(action_space, num_samples, None, rng);
 
         let eval = evaluate_trajectories(
             engine,
@@ -229,7 +272,7 @@ pub(crate) fn plan_cem<'a, W: WorldModel>(
         }
 
         match (&mut state, action_space) {
-            (State::Discrete { probs, num_actions, uniform }, _) => {
+            (DistState::Discrete { probs, num_actions, uniform }, _) => {
                 let alpha = 1.0 - config.momentum;
                 let inv_elites = 1.0 / num_elites as f32;
                 let floor = if iter + 1 < config.iterations { 0.15 * *uniform } else { 1e-4 * *uniform };
@@ -246,7 +289,7 @@ pub(crate) fn plan_cem<'a, W: WorldModel>(
                     normalize_probs(p_t);
                 }
             }
-            (State::Continuous { means, stds, dim }, ActionSpace::Continuous { low, high, .. }) => {
+            (DistState::Continuous { means, stds, dim }, ActionSpace::Continuous { low, high, .. }) => {
                 let mom = f64::from(config.momentum);
                 let alpha = 1.0 - mom;
                 let inv_elites = 1.0 / num_elites as f64;
@@ -288,11 +331,7 @@ pub(crate) fn plan_cem<'a, W: WorldModel>(
         imagined_steps,
         "Cem",
     )?;
-    let ws = match state {
-        State::Discrete { probs, .. } => DistWarmStart::Discrete { probs },
-        State::Continuous { means, .. } => DistWarmStart::Continuous { means },
-    };
-    Ok((result, ws))
+    Ok((result, state.into_warm_start()))
 }
 
 pub(crate) fn argmax_prob(probs: &[f32]) -> usize {

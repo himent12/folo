@@ -1,12 +1,7 @@
 //! Latent-space Rectified Flow world model ([`LatentFlowWorldModel`]) pairing a
 //! [`FlowWorldModel`] with an owned [`WorldVae`] [`SpatialCodec`].
 
-use folo_core::Tensor;
-use folo_nn::Module;
-
-use super::{FlowWorldModel, VelocityOutput, WorldModel, validate_latent_vae_pair};
-use crate::codec::SpatialCodec;
-use crate::config::WorldModelConfig;
+use super::{FlowWorldModel, WorldModel, impl_latent_world_model, validate_latent_vae_pair};
 use crate::error::{Result, WorldError};
 use crate::vae::WorldVae;
 
@@ -55,62 +50,6 @@ impl LatentFlowWorldModel {
     pub fn flow(&self) -> &FlowWorldModel {
         &self.flow
     }
-
-    /// Borrow the underlying [`WorldVae`] spatial codec.
-    pub fn vae(&self) -> &WorldVae {
-        &self.vae
-    }
-
-    /// Consume `self` and return `(flow, vae)`.
-    pub fn into_parts(self) -> (FlowWorldModel, WorldVae) {
-        (self.flow, self.vae)
-    }
 }
 
-impl Module for LatentFlowWorldModel {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("flow", &self.flow);
-        f("vae", &self.vae);
-    }
-}
-
-impl WorldModel for LatentFlowWorldModel {
-    fn config(&self) -> &WorldModelConfig {
-        self.flow.config()
-    }
-
-    fn codec(&self) -> &dyn SpatialCodec {
-        &self.vae
-    }
-
-    fn supports_action_history(&self) -> bool {
-        self.flow.supports_action_history()
-    }
-
-    fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
-        self.flow.memory_shape(batch, latent_hw)
-    }
-
-    fn predict_velocity(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-    ) -> Result<VelocityOutput> {
-        self.flow.predict_velocity(x_t, context, t, tau, action)
-    }
-
-    fn predict_velocity_with_memory(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-        memory: Option<&Tensor>,
-    ) -> Result<VelocityOutput> {
-        self.flow.predict_velocity_with_memory(x_t, context, t, tau, action, memory)
-    }
-}
+impl_latent_world_model!(LatentFlowWorldModel, flow, "flow", FlowWorldModel);

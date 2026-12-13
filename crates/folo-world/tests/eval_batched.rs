@@ -5,41 +5,17 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, with_autocast};
-use folo_data::world::{
-    ActionSpace, DoneFlag, EnvConfig, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset,
-};
+use folo_data::world::{DoneFlag, EnvConfig, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset};
 use folo_data::{Image, Split};
 use folo_nn::Module;
 use folo_world::{
-    DEFAULT_EVAL_BATCH_SIZE, FlowWorldModel, LatentFlowWorldModel, OdeSolver, RolloutEngine, SampleConfig,
-    TimeSchedule, VelocityOutput, WorldActionConfig, WorldEvalConfig, WorldEvalResult, WorldEvaluator,
-    WorldModel, WorldModelConfig, WorldScale, symlog_f32,
+    DEFAULT_EVAL_BATCH_SIZE, OdeSolver, RolloutEngine, SampleConfig, TimeSchedule, VelocityOutput,
+    WorldActionConfig, WorldEvalConfig, WorldEvalResult, WorldEvaluator, WorldModel, WorldModelConfig,
+    WorldScale, symlog_f32,
 };
 
-use common::{gpu, randomize_zero_init_layers, synth_image, tiny_cfg, tiny_vae};
-
-fn make_flow(cfg: WorldModelConfig, seed: u64, dev: Device) -> FlowWorldModel {
-    let mut m = FlowWorldModel::new(cfg, &mut Rng::seed(seed)).unwrap();
-    randomize_zero_init_layers(&m, seed ^ 0xA5A5, 0.15);
-    if !dev.is_cpu() {
-        m.to_device(dev).unwrap();
-    }
-    m.eval();
-    m
-}
-
-fn make_latent(fcfg: WorldModelConfig, seed: u64, dev: Device) -> LatentFlowWorldModel {
-    let flow = make_flow(fcfg, seed, Device::Cpu);
-    let vae = tiny_vae(4, 4, seed ^ 0x5A5A);
-    let mut m = LatentFlowWorldModel::new(flow, vae).unwrap();
-    if !dev.is_cpu() {
-        m.to_device(dev).unwrap();
-    }
-    m.eval();
-    m
-}
+use common::{discrete_space, gpu, make_flow, make_latent, synth_image, test_eval_cfg, tiny_cfg};
 
 fn assert_opt_close(label: &str, a: Option<f32>, b: Option<f32>, tol: f32) {
     match (a, b) {
@@ -51,22 +27,23 @@ fn assert_opt_close(label: &str, a: Option<f32>, b: Option<f32>, tol: f32) {
 
 fn assert_eval_close(label: &str, s: &WorldEvalResult, b: &WorldEvalResult, tol: f32) {
     assert_eq!(s.episodes_evaluated, b.episodes_evaluated, "{label}");
-    assert_opt_close(&format!("{label}.psnr"), s.report.psnr_1step, b.report.psnr_1step, tol);
-    assert_opt_close(
-        &format!("{label}.delta_psnr"),
-        s.report.copy_last_delta_psnr,
-        b.report.copy_last_delta_psnr,
-        tol,
+    for (k, oa, ob) in [
+        ("psnr", s.report.psnr_1step, b.report.psnr_1step),
+        ("delta_psnr", s.report.copy_last_delta_psnr, b.report.copy_last_delta_psnr),
+        ("rew_mae", s.report.reward_mae, b.report.reward_mae),
+        ("done_f1", s.report.done_f1, b.report.done_f1),
+        ("ent_err", s.mean_centroid_err_px, b.mean_centroid_err_px),
+        ("ent_vis", s.entity_presence_recall, b.entity_presence_recall),
+    ] {
+        assert_opt_close(&format!("{label}.{k}"), oa, ob, tol);
+    }
+    assert!(
+        (s.report.ssim_1step - b.report.ssim_1step).abs() <= tol
+            && (s.report.acs_acc - b.report.acs_acc).abs() <= tol
+            && (s.report.acs_div - b.report.acs_div).abs() <= tol
+            && (s.mean_motion_delta_error - b.mean_motion_delta_error).abs() <= tol
+            && s.report.rollout.len() == b.report.rollout.len()
     );
-    assert_opt_close(&format!("{label}.rew_mae"), s.report.reward_mae, b.report.reward_mae, tol);
-    assert_opt_close(&format!("{label}.done_f1"), s.report.done_f1, b.report.done_f1, tol);
-    assert_opt_close(&format!("{label}.ent_err"), s.mean_centroid_err_px, b.mean_centroid_err_px, tol);
-    assert_opt_close(&format!("{label}.ent_vis"), s.entity_presence_recall, b.entity_presence_recall, tol);
-    assert!((s.report.ssim_1step - b.report.ssim_1step).abs() <= tol);
-    assert!((s.report.acs_acc - b.report.acs_acc).abs() <= tol);
-    assert!((s.report.acs_div - b.report.acs_div).abs() <= tol);
-    assert!((s.mean_motion_delta_error - b.mean_motion_delta_error).abs() <= tol);
-    assert_eq!(s.report.rollout.len(), b.report.rollout.len());
     for (hs, hb) in s.report.rollout.iter().zip(&b.report.rollout) {
         assert_opt_close(&format!("{label}.h{}.psnr", hs.horizon), hs.psnr, hb.psnr, tol);
         assert!(
@@ -102,7 +79,7 @@ fn make_mixed_dataset(size: u32) -> InMemoryWorldDataset {
     bad_ep6.transitions.actions_discrete.truncate(1);
     InMemoryWorldDataset {
         split: Split::Val,
-        action_space: ActionSpace::Discrete { names: (0..9).map(|i| format!("a{i}")).collect() },
+        action_space: discrete_space(9),
         fps: 15.0,
         resolution: [size, size],
         has_rewards: true,
@@ -121,15 +98,15 @@ fn make_mixed_dataset(size: u32) -> InMemoryWorldDataset {
 
 #[test]
 fn eval_config_validation_and_cpu_batched_parity() {
-    // 1. Config validation & legacy serde default.
     let def = WorldEvalConfig::default();
-    assert_eq!(def.eval_batch_size, DEFAULT_EVAL_BATCH_SIZE);
-    assert!(def.clone().with_eval_batch_size(0).validate().is_err());
+    assert!(
+        def.eval_batch_size == DEFAULT_EVAL_BATCH_SIZE && def.with_eval_batch_size(0).validate().is_err()
+    );
     let legacy: WorldEvalConfig =
         serde_json::from_str(r#"{"horizon":6,"max_episodes":3,"seed":99}"#).unwrap();
     assert_eq!((legacy.eval_batch_size, legacy.horizon, legacy.seed), (DEFAULT_EVAL_BATCH_SIZE, 6, 99));
 
-    // 2. Built-in env parity (discrete arena + CFG/rescale/shifted + determinism, continuous drive + memory + det_init).
+    // Built-in env parity (discrete arena + CFG/rescale/shifted + determinism, continuous drive + memory + det_init).
     let sc = SampleConfig::new(OdeSolver::Euler, 2)
         .with_cfg_scale(1.5)
         .with_cfg_rescale(0.5)
@@ -138,16 +115,7 @@ fn eval_config_validation_and_cpu_batched_parity() {
         RolloutEngine::new(make_flow(tiny_cfg(32, 2, 9).with_reward_done(true), 101, Device::Cpu), sc, 7)
             .unwrap();
     let ecfg = EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 24, continuous: Some(false) };
-    let ev = WorldEvalConfig {
-        sample: sc,
-        horizon: 3,
-        max_episodes: 5,
-        counterfactual_pairs: 3,
-        counterfactual_horizon: 2,
-        entity_color_tol: 36,
-        seed: 77,
-        eval_batch_size: 1,
-    };
+    let ev = test_eval_cfg(sc, 3, 5, 3, 2, 77);
     let r1 = WorldEvaluator::evaluate_env(&mut eng, "arena", ecfg.clone(), &ev).unwrap();
     let r4 =
         WorldEvaluator::evaluate_env(&mut eng, "arena", ecfg.clone(), &ev.clone().with_eval_batch_size(4))
@@ -170,16 +138,14 @@ fn eval_config_validation_and_cpu_batched_parity() {
             .unwrap();
     let dcfg = EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 24, continuous: Some(true) };
     for det in [false, true] {
-        let e = WorldEvalConfig {
-            sample: SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(det),
-            horizon: 3,
-            max_episodes: 4,
-            counterfactual_pairs: 2,
-            counterfactual_horizon: 2,
-            entity_color_tol: 36,
-            seed: 55,
-            eval_batch_size: 1,
-        };
+        let e = test_eval_cfg(
+            SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(det),
+            3,
+            4,
+            2,
+            2,
+            55,
+        );
         assert_eval_close(
             &format!("drive det={det}"),
             &WorldEvaluator::evaluate_env(&mut mem_eng, "drive", dcfg.clone(), &e).unwrap(),
@@ -189,18 +155,9 @@ fn eval_config_validation_and_cpu_batched_parity() {
         );
     }
 
-    // 3. Mixed dataset parity across stateless+rd, memory+rd, plain, and LatentFlowWorldModel.
+    // Mixed dataset parity across stateless+rd, memory+rd, plain, and LatentFlowWorldModel.
     let ds = make_mixed_dataset(32);
-    let ds_ev = WorldEvalConfig {
-        sample: SampleConfig::new(OdeSolver::Euler, 1),
-        horizon: 3,
-        max_episodes: 5,
-        counterfactual_pairs: 3,
-        counterfactual_horizon: 1,
-        entity_color_tol: 36,
-        seed: 123,
-        eval_batch_size: 1,
-    };
+    let ds_ev = test_eval_cfg(SampleConfig::new(OdeSolver::Euler, 1), 3, 5, 3, 1, 123);
     for (tag, cfg) in [
         ("stateless_rd", tiny_cfg(32, 2, 9).with_reward_done(true)),
         ("memory_rd", tiny_cfg(32, 2, 9).with_memory_channels(8).with_reward_done(true)),
@@ -220,16 +177,7 @@ fn eval_config_validation_and_cpu_batched_parity() {
         11,
     )
     .unwrap();
-    let lev = WorldEvalConfig {
-        sample: ds_ev.sample,
-        horizon: 2,
-        max_episodes: 4,
-        counterfactual_pairs: 2,
-        counterfactual_horizon: 2,
-        entity_color_tol: 36,
-        seed: 88,
-        eval_batch_size: 1,
-    };
+    let lev = test_eval_cfg(ds_ev.sample, 2, 4, 2, 2, 88);
     let ecfg2 = EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 20, continuous: Some(false) };
     assert_eval_close(
         "latent env",
@@ -268,8 +216,7 @@ fn evaluate_batched_isolates_non_finite_branches() {
         ) -> folo_world::Result<VelocityOutput> {
             let (b, _, h, w) = x.dims4()?;
             let c_last = ctx.narrow(1, 3 * (self.cfg.context_len - 1), 3)?.to_vec::<f32>()?;
-            let acts = act.to_vec::<u32>()?;
-            let stride = 3 * h * w;
+            let (acts, stride) = (act.to_vec::<u32>()?, 3 * h * w);
             let (mut vel, mut rew, mut done) =
                 (vec![0.0f32; b * stride], vec![0.0f32; b], vec![0.0f32; b * 2]);
             for s in 0..b {
@@ -315,7 +262,7 @@ fn evaluate_batched_isolates_non_finite_branches() {
     };
     let ds = InMemoryWorldDataset {
         split: Split::Val,
-        action_space: ActionSpace::Discrete { names: vec!["a0".into(), "a1".into()] },
+        action_space: discrete_space(2),
         fps: 15.0,
         resolution: [16, 16],
         has_rewards: true,
@@ -329,16 +276,7 @@ fn evaluate_batched_isolates_non_finite_branches() {
         5,
     )
     .unwrap();
-    let ev = WorldEvalConfig {
-        sample: sc,
-        horizon: 2,
-        max_episodes: 4,
-        counterfactual_pairs: 4,
-        counterfactual_horizon: 1,
-        entity_color_tol: 36,
-        seed: 13,
-        eval_batch_size: 1,
-    };
+    let ev = test_eval_cfg(sc, 2, 4, 4, 1, 13);
     let (r1, r4) = (
         WorldEvaluator::evaluate_dataset(&mut eng, &ds, &ev).unwrap(),
         WorldEvaluator::evaluate_dataset(&mut eng, &ds, &ev.with_eval_batch_size(4)).unwrap(),
@@ -352,7 +290,6 @@ fn evaluate_gpu_batched_parity_pixel_latent_autocast_and_padding() {
     let Some(dev) = gpu() else { return };
     let ds = make_mixed_dataset(32);
 
-    // 1. GPU pixel+memory+reward_done parity (env & dataset).
     let sc =
         SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(1.25).with_schedule(TimeSchedule::Shifted(1.5));
     let mut eng = RolloutEngine::new(
@@ -362,16 +299,7 @@ fn evaluate_gpu_batched_parity_pixel_latent_autocast_and_padding() {
     )
     .unwrap();
     let ecfg = EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 24, continuous: Some(false) };
-    let ev = WorldEvalConfig {
-        sample: sc,
-        horizon: 3,
-        max_episodes: 5,
-        counterfactual_pairs: 3,
-        counterfactual_horizon: 2,
-        entity_color_tol: 36,
-        seed: 42,
-        eval_batch_size: 1,
-    };
+    let ev = test_eval_cfg(sc, 3, 5, 3, 2, 42);
     assert_eval_close(
         "gpu env",
         &WorldEvaluator::evaluate_env(&mut eng, "arena", ecfg.clone(), &ev).unwrap(),
@@ -385,7 +313,7 @@ fn evaluate_gpu_batched_parity_pixel_latent_autocast_and_padding() {
         1e-2,
     );
 
-    // 2. GPU LatentFlowWorldModel + ambient with_autocast(true) + same-batch decode-mode switching.
+    // GPU LatentFlowWorldModel + ambient with_autocast(true).
     let lsc = SampleConfig::new(OdeSolver::Euler, 1);
     let mut leng = RolloutEngine::new(
         make_latent(tiny_cfg(32, 2, 9).with_latent_channels(4).with_reward_done(true), 606, dev),
@@ -393,16 +321,7 @@ fn evaluate_gpu_batched_parity_pixel_latent_autocast_and_padding() {
         5,
     )
     .unwrap();
-    let lev = WorldEvalConfig {
-        sample: lsc,
-        horizon: 2,
-        max_episodes: 4,
-        counterfactual_pairs: 2,
-        counterfactual_horizon: 2,
-        entity_color_tol: 36,
-        seed: 71,
-        eval_batch_size: 1,
-    };
+    let lev = test_eval_cfg(lsc, 2, 4, 2, 2, 71);
     let (ac1, ac4) = with_autocast(true, || {
         (
             WorldEvaluator::evaluate_dataset(&mut leng, &ds, &lev).unwrap(),
@@ -411,7 +330,7 @@ fn evaluate_gpu_batched_parity_pixel_latent_autocast_and_padding() {
     });
     assert_eval_close("gpu latent autocast", &ac1, &ac4, 1e-2);
 
-    // 3. GPU dummy padding slots emitting NaN must not poison active episodes in tail chunk (5 eps, B=4).
+    // GPU dummy padding slots emitting NaN must not poison active episodes in tail chunk (5 eps, B=4).
     struct DummyNanGpu {
         cfg: WorldModelConfig,
         anchor: Tensor,
@@ -458,7 +377,7 @@ fn evaluate_gpu_batched_parity_pixel_latent_autocast_and_padding() {
     }
     let pad_ds = InMemoryWorldDataset {
         split: Split::Val,
-        action_space: ActionSpace::Discrete { names: vec!["dummy".into(), "active".into()] },
+        action_space: discrete_space(2),
         fps: 15.0,
         resolution: [16, 16],
         has_rewards: true,
@@ -492,16 +411,7 @@ fn evaluate_gpu_batched_parity_pixel_latent_autocast_and_padding() {
         17,
     )
     .unwrap();
-    let pev = WorldEvalConfig {
-        sample: lsc,
-        horizon: 2,
-        max_episodes: 5,
-        counterfactual_pairs: 0,
-        counterfactual_horizon: 1,
-        entity_color_tol: 36,
-        seed: 29,
-        eval_batch_size: 1,
-    };
+    let pev = test_eval_cfg(lsc, 2, 5, 0, 1, 29);
     let (p1, p4) = (
         WorldEvaluator::evaluate_dataset(&mut peng, &pad_ds, &pev).unwrap(),
         WorldEvaluator::evaluate_dataset(&mut peng, &pad_ds, &pev.with_eval_batch_size(4)).unwrap(),

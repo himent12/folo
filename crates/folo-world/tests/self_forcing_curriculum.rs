@@ -5,198 +5,20 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use common::{bits, gpu};
-use folo_api::WorldEvent;
-use folo_core::Device;
-use folo_core::rng::Rng;
-use folo_data::world::{ActionSpace, DoneFlag, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset};
-use folo_data::{Image, Split};
-use folo_nn::Module;
-use folo_test_support::TestDir;
-use folo_world::{
-    FlowObjectiveConfig, FlowWorldModel, OdeSolver, SampleConfig, WorldActionConfig, WorldCheckpointParts,
-    WorldModelConfig, WorldOptimizerChoice, WorldScale, WorldTrainConfig, WorldTrainer, WorldVae,
-    WorldVaeConfig, resume_world_checkpoint, save_world_checkpoint,
+use common::{
+    gpu_f16, rewrite_ckpt_train_json, state_bits, stop_after_epoch, synth_cont_dataset, synth_disc_dataset,
+    tiny_cfg, tiny_train_cfg, tiny_vae_eval, verify_bit_exact_resume,
 };
-
-fn state_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
-    m.named_tensors().into_iter().map(|nt| (nt.name, bits(&nt.tensor))).collect()
-}
-
-fn synthetic_discrete_dataset(size: u32) -> Arc<InMemoryWorldDataset> {
-    let episodes = [(0usize, 3usize), (1, 8), (2, 7)]
-        .into_iter()
-        .map(|(ep, len)| {
-            let steps = len - 1;
-            let mut dones = vec![DoneFlag::Running; steps];
-            if steps >= 5 {
-                dones[3] = if ep == 1 { DoneFlag::Terminated } else { DoneFlag::Truncated };
-            }
-            dones[steps - 1] = DoneFlag::Terminated;
-            InMemoryEpisode {
-                id: format!("disc_ep_{ep}"),
-                frames: (0..len)
-                    .map(|f| {
-                        Image::new(
-                            size,
-                            size,
-                            [
-                                ((ep * 70 + f * 29 + 15) % 255) as u8,
-                                ((ep * 45 + f * 31 + 40) % 255) as u8,
-                                (230usize.saturating_sub(f * 23 + ep * 17) % 255) as u8,
-                            ],
-                        )
-                    })
-                    .collect(),
-                transitions: EpisodeTransitions {
-                    actions_discrete: (0..steps).map(|s| ((ep + s) % 3) as u32).collect(),
-                    actions_continuous: Vec::new(),
-                    rewards: Some((0..steps).map(|s| if s + 1 == steps { 1.0 } else { 0.1 }).collect()),
-                    dones: Some(dones),
-                },
-                meta_json: None,
-            }
-        })
-        .collect();
-    Arc::new(InMemoryWorldDataset {
-        split: Split::Train,
-        action_space: ActionSpace::Discrete { names: vec!["left".into(), "stay".into(), "right".into()] },
-        fps: 10.0,
-        resolution: [size, size],
-        has_rewards: true,
-        has_dones: true,
-        episodes,
-    })
-}
-
-fn synthetic_continuous_dataset(size: u32, dim: usize) -> Arc<InMemoryWorldDataset> {
-    let episodes = [(0usize, 3usize), (1, 7)]
-        .into_iter()
-        .map(|(ep, len)| {
-            let steps = len - 1;
-            let mut dones = vec![DoneFlag::Running; steps];
-            dones[steps - 1] = DoneFlag::Terminated;
-            InMemoryEpisode {
-                id: format!("cont_ep_{ep}"),
-                frames: (0..len)
-                    .map(|f| {
-                        Image::new(
-                            size,
-                            size,
-                            [
-                                ((ep * 80 + f * 33 + 25) % 255) as u8,
-                                ((ep * 35 + f * 27 + 60) % 255) as u8,
-                                (210usize.saturating_sub(f * 19) % 255) as u8,
-                            ],
-                        )
-                    })
-                    .collect(),
-                transitions: EpisodeTransitions {
-                    actions_discrete: Vec::new(),
-                    actions_continuous: (0..steps)
-                        .flat_map(|s| {
-                            (0..dim).map(move |d| (((ep + s + d) as f32 * 0.25) - 0.5).clamp(-1.0, 1.0))
-                        })
-                        .collect(),
-                    rewards: Some(vec![0.0; steps]),
-                    dones: Some(dones),
-                },
-                meta_json: None,
-            }
-        })
-        .collect();
-    Arc::new(InMemoryWorldDataset {
-        split: Split::Train,
-        action_space: ActionSpace::Continuous {
-            dim,
-            names: (0..dim).map(|d| format!("axis_{d}")).collect(),
-            low: vec![-1.0; dim],
-            high: vec![1.0; dim],
-        },
-        fps: 10.0,
-        resolution: [size, size],
-        has_rewards: true,
-        has_dones: true,
-        episodes,
-    })
-}
+use folo_test_support::TestDir;
+use folo_world::{WorldActionConfig, WorldModelConfig, WorldScale, WorldTrainConfig, WorldTrainer};
 
 fn base_pixel_cfg(context_len: usize, action: WorldActionConfig) -> WorldTrainConfig {
     WorldTrainConfig {
         model: WorldModelConfig::new(WorldScale::TinyTest, [16, 16], context_len, action)
             .with_reward_done(true),
-        flow: FlowObjectiveConfig { context_noise_prob: 0.1, cfg_drop_prob: 0.1, ..Default::default() },
-        sample: SampleConfig::new(OdeSolver::Euler, 1),
-        optimizer: WorldOptimizerChoice::AdamW,
-        epochs: 3,
-        batch_size: 4,
-        lr0: 2e-3,
-        lrf: 0.1,
-        warmup_iters: 1,
-        bptt_steps: 1,
         self_forcing_prob: 0.8,
-        use_ema: true,
-        seed: 41,
-        device: Device::Cpu,
-        eval_every: 0,
-        loader_workers: 0,
-        ..Default::default()
+        ..tiny_train_cfg(16, context_len, 3, 3)
     }
-}
-
-fn stop_after_ep1(tr: WorldTrainer) {
-    let stop = Arc::new(AtomicBool::new(false));
-    let scb = stop.clone();
-    assert_eq!(
-        tr.with_stop_flag(stop)
-            .with_event_callback(move |ev| {
-                if let WorldEvent::Epoch(ep) = ev
-                    && ep.epoch == 1
-                {
-                    scb.store(true, Ordering::Release);
-                }
-            })
-            .train()
-            .unwrap()
-            .epochs_completed,
-        1
-    );
-}
-
-fn verify_bit_exact_resume(
-    dir: &std::path::Path,
-    cfg: WorldTrainConfig,
-    ds: Arc<InMemoryWorldDataset>,
-    vae: Option<&WorldVae>,
-) -> Vec<(String, Vec<u32>)> {
-    let mk = |c: WorldTrainConfig| match vae {
-        Some(v) => WorldTrainer::new_latent(c, v.clone_weights().unwrap(), ds.clone(), None).unwrap(),
-        None => WorldTrainer::new(c, ds.clone(), None).unwrap(),
-    };
-    let mut full = mk(cfg.clone());
-    let sf = full.train().unwrap();
-    assert!(sf.final_train_loss.total.is_finite());
-    let (fl, fe) = (state_bits(full.model()), state_bits(full.ema_model().unwrap()));
-    stop_after_ep1(mk(WorldTrainConfig { save_dir: Some(dir.to_path_buf()), ..cfg.clone() }));
-    let ckpt = dir.join("weights/last.folo");
-    let mut res = match vae {
-        Some(v) => WorldTrainer::resume_latent(&ckpt, cfg, v.clone_weights().unwrap(), ds, None).unwrap(),
-        None => WorldTrainer::resume(&ckpt, cfg, ds, None).unwrap(),
-    };
-    let sr = res.train().unwrap();
-    assert_eq!(
-        (
-            sr.steps_completed,
-            sr.final_train_loss.total.to_bits(),
-            state_bits(res.model()),
-            state_bits(res.ema_model().unwrap())
-        ),
-        (sf.steps_completed, sf.final_train_loss.total.to_bits(), fl.clone(), fe)
-    );
-    fl
 }
 
 #[test]
@@ -215,7 +37,7 @@ fn config_validation_warmup_gate_and_legacy_checkpoint_compat() {
 
     // Warmup gate + legacy checkpoint without new fields.
     let dir = TestDir::new("world-sf-curriculum-compat");
-    let ds = synthetic_discrete_dataset(16);
+    let ds = synth_disc_dataset(16, &[3, 8, 7], true);
     let w_off = WorldTrainConfig {
         epochs: 1,
         warmup_iters: 100,
@@ -245,42 +67,24 @@ fn config_validation_warmup_gate_and_legacy_checkpoint_compat() {
     let (fl, fe) = (state_bits(full.model()), state_bits(full.ema_model().unwrap()));
 
     let ep1 = dir.join("ep1");
-    stop_after_ep1(
-        WorldTrainer::new(
-            WorldTrainConfig { save_dir: Some(ep1.clone()), ..ref_cfg.clone() },
-            ds.clone(),
-            None,
+    assert_eq!(
+        stop_after_epoch(
+            WorldTrainer::new(
+                WorldTrainConfig { save_dir: Some(ep1.clone()), ..ref_cfg.clone() },
+                ds.clone(),
+                None
+            )
+            .unwrap(),
+            1
         )
-        .unwrap(),
+        .epochs_completed,
+        1
     );
     let leg_ckpt = dir.join("legacy.folo");
-    let tm = FlowWorldModel::new(ref_cfg.model.clone(), &mut Rng::seed(1)).unwrap();
-    let mut to = ref_cfg.build_optimizer(&tm).unwrap();
-    let mut te =
-        folo_nn::ModelEma::with_power(tm.clone_structure(2).unwrap(), &tm, ref_cfg.ema_power).unwrap();
-    let raw =
-        resume_world_checkpoint(ep1.join("weights/last.folo"), &tm, to.as_mut(), Some(&mut te)).unwrap();
-    let mut lj = raw.resumed.train_config.clone();
-    lj.as_object_mut().unwrap().remove("self_forcing_ramp_epochs");
-    lj.as_object_mut().unwrap().remove("self_forcing_steps");
-    save_world_checkpoint(
-        &leg_ckpt,
-        &WorldCheckpointParts {
-            model: &tm,
-            meta: &raw.meta,
-            ema: Some(&te),
-            optimizer: to.as_ref(),
-            schedule: &raw.resumed.schedule,
-            scaler: raw.scaler.as_ref(),
-            rng: &raw.resumed.rng,
-            epoch: raw.resumed.epoch,
-            best: raw.resumed.best,
-            best_from_val: raw.best_from_val.unwrap_or(false),
-            train_config: &lj,
-            metrics: None,
-        },
-    )
-    .unwrap();
+    rewrite_ckpt_train_json(&ep1.join("weights/last.folo"), &leg_ckpt, &ref_cfg, |j| {
+        j.as_object_mut().unwrap().remove("self_forcing_ramp_epochs");
+        j.as_object_mut().unwrap().remove("self_forcing_steps");
+    });
     assert!(
         WorldTrainer::resume(&leg_ckpt, ref_cfg.clone().with_self_forcing_ramp_epochs(2), ds.clone(), None)
             .is_err()
@@ -303,7 +107,7 @@ fn config_validation_warmup_gate_and_legacy_checkpoint_compat() {
 #[test]
 fn multistep_ramped_pixel_latent_bptt_extended_amp_and_gpu_smoke() {
     let dir = TestDir::new("world-sf-curriculum");
-    let disc = synthetic_discrete_dataset(16);
+    let disc = synth_disc_dataset(16, &[3, 8, 7], true);
     let base_s1 = base_pixel_cfg(3, WorldActionConfig::Discrete { num_actions: 3 });
 
     let mut t_off =
@@ -338,7 +142,7 @@ fn multistep_ramped_pixel_latent_bptt_extended_amp_and_gpu_smoke() {
         base_pixel_cfg(3, WorldActionConfig::Continuous { dim: 2 })
             .with_self_forcing_ramp_epochs(1)
             .with_self_forcing_steps(3),
-        synthetic_continuous_dataset(16, 2),
+        synth_cont_dataset(16, 2),
         None,
     )
     .unwrap()
@@ -381,14 +185,7 @@ fn multistep_ramped_pixel_latent_bptt_extended_amp_and_gpu_smoke() {
 
     // BPTT ramped SF resume.
     let bptt_imm = WorldTrainConfig {
-        model: WorldModelConfig::new(
-            WorldScale::TinyTest,
-            [16, 16],
-            2,
-            WorldActionConfig::Discrete { num_actions: 3 },
-        )
-        .with_memory_channels(8)
-        .with_reward_done(true),
+        model: tiny_cfg(16, 2, 3).with_memory_channels(8).with_reward_done(true),
         bptt_steps: 3,
         self_forcing_prob: 0.9,
         seed: 79,
@@ -405,22 +202,10 @@ fn multistep_ramped_pixel_latent_bptt_extended_amp_and_gpu_smoke() {
     assert_ne!(bptt_live, state_bits(tb_imm.model()));
 
     // Latent 1/2/3-step ramped SF + bit-exact resume.
-    let ds32 = synthetic_discrete_dataset(32);
-    let vae = WorldVae::new(
-        WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4).with_latent_scale(0.5),
-        &mut Rng::seed(23),
-    )
-    .unwrap();
-    vae.eval();
+    let ds32 = synth_disc_dataset(32, &[3, 8, 7], true);
+    let vae = tiny_vae_eval(4, 4, 0.5, 23);
     let base_lat = WorldTrainConfig {
-        model: WorldModelConfig::new(
-            WorldScale::TinyTest,
-            [32, 32],
-            3,
-            WorldActionConfig::Discrete { num_actions: 3 },
-        )
-        .with_latent_channels(4)
-        .with_reward_done(true),
+        model: tiny_cfg(32, 3, 3).with_latent_channels(4).with_reward_done(true),
         self_forcing_prob: 0.85,
         seed: 61,
         ..base_pixel_cfg(3, WorldActionConfig::Discrete { num_actions: 3 })
@@ -450,10 +235,7 @@ fn multistep_ramped_pixel_latent_bptt_extended_amp_and_gpu_smoke() {
     assert!(tl3.train().unwrap().final_train_loss.total.is_finite() && state_bits(tl3.model()) != lat_s2);
 
     // GPU F16 AMP 2-step pixel & latent smoke.
-    let Some(dev) = gpu().filter(|_| folo_gpu::GpuContext::shared().is_ok_and(|c| c.caps().shader_f16))
-    else {
-        return;
-    };
+    let Some(dev) = gpu_f16() else { return };
     for (latent, seed) in [(false, 131u64), (true, 139)] {
         let mut cfg = WorldTrainConfig {
             epochs: 1,
@@ -467,14 +249,7 @@ fn multistep_ramped_pixel_latent_bptt_extended_amp_and_gpu_smoke() {
         }
         .with_self_forcing_steps(2);
         let mut tr = if latent {
-            cfg.model = WorldModelConfig::new(
-                WorldScale::TinyTest,
-                [32, 32],
-                3,
-                WorldActionConfig::Discrete { num_actions: 3 },
-            )
-            .with_latent_channels(4)
-            .with_reward_done(true);
+            cfg.model = tiny_cfg(32, 3, 3).with_latent_channels(4).with_reward_done(true);
             WorldTrainer::new_latent(cfg, vae.clone_weights().unwrap(), ds32.clone(), None).unwrap()
         } else {
             WorldTrainer::new(cfg, disc.clone(), None).unwrap()

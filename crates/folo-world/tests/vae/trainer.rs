@@ -5,18 +5,56 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use folo_core::{Device, Tensor, no_grad};
+use folo_core::{Tensor, no_grad};
 use folo_data::world::{ActionSpace, EpisodeTransitions, InMemoryWorldDataset, WorldDataset};
 use folo_data::{DataError, Image, Split};
 use folo_nn::Module;
 use folo_test_support::TestDir;
 use folo_world::{
-    SpatialCodec, WorldVaeConfig, WorldVaeEpochEvent, WorldVaeTrainConfig, WorldVaeTrainer,
-    inspect_world_vae_meta, load_world_vae,
+    SpatialCodec, WorldVaeEpochEvent, WorldVaeTrainConfig, WorldVaeTrainer, inspect_world_vae_meta,
+    load_world_vae,
 };
 
-use crate::common::f32s;
-use crate::{state_bits, synth_arena_dataset};
+use crate::common::{f32s, record_env_dataset, state_bits, tiny_vae_train_cfg};
+use crate::synth_arena_dataset;
+
+macro_rules! delegate_world_dataset_meta {
+    () => {
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+        fn split(&self) -> Split {
+            self.inner.split()
+        }
+        fn action_space(&self) -> &ActionSpace {
+            self.inner.action_space()
+        }
+        fn fps(&self) -> f32 {
+            self.inner.fps()
+        }
+        fn resolution(&self) -> [u32; 2] {
+            self.inner.resolution()
+        }
+        fn has_rewards(&self) -> bool {
+            self.inner.has_rewards()
+        }
+        fn has_dones(&self) -> bool {
+            self.inner.has_dones()
+        }
+        fn episode_len(&self, ep: usize) -> usize {
+            self.inner.episode_len(ep)
+        }
+        fn episode_id(&self, ep: usize) -> &str {
+            self.inner.episode_id(ep)
+        }
+        fn episode_resolution(&self, ep: usize) -> [u32; 2] {
+            self.inner.episode_resolution(ep)
+        }
+        fn get_meta_json(&self, ep: usize) -> folo_data::Result<Option<String>> {
+            self.inner.get_meta_json(ep)
+        }
+    };
+}
 
 struct CountingWorldDataset {
     inner: Arc<InMemoryWorldDataset>,
@@ -25,36 +63,7 @@ struct CountingWorldDataset {
     stop_at_read: Option<(usize, Arc<AtomicBool>)>,
 }
 impl WorldDataset for CountingWorldDataset {
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-    fn split(&self) -> Split {
-        self.inner.split()
-    }
-    fn action_space(&self) -> &ActionSpace {
-        self.inner.action_space()
-    }
-    fn fps(&self) -> f32 {
-        self.inner.fps()
-    }
-    fn resolution(&self) -> [u32; 2] {
-        self.inner.resolution()
-    }
-    fn has_rewards(&self) -> bool {
-        self.inner.has_rewards()
-    }
-    fn has_dones(&self) -> bool {
-        self.inner.has_dones()
-    }
-    fn episode_len(&self, ep: usize) -> usize {
-        self.inner.episode_len(ep)
-    }
-    fn episode_id(&self, ep: usize) -> &str {
-        self.inner.episode_id(ep)
-    }
-    fn episode_resolution(&self, ep: usize) -> [u32; 2] {
-        self.inner.episode_resolution(ep)
-    }
+    delegate_world_dataset_meta!();
     fn get_frame(&self, ep: usize, frame: usize) -> folo_data::Result<Image> {
         let prev = self.frame_reads.fetch_add(1, Ordering::Relaxed);
         if let Some((trigger, ref flag)) = self.stop_at_read
@@ -70,83 +79,40 @@ impl WorldDataset for CountingWorldDataset {
         }
         self.inner.get_transitions(ep)
     }
-    fn get_meta_json(&self, ep: usize) -> folo_data::Result<Option<String>> {
-        self.inner.get_meta_json(ep)
-    }
 }
 
 /// Returns mid-gray on first val pass and green later, pinning `best_epoch == Some(1)`.
 struct ShiftingValDataset {
-    action_space: ActionSpace,
-    resolution: [u32; 2],
+    inner: Arc<InMemoryWorldDataset>,
     frames_per_ep: usize,
     reads: AtomicUsize,
 }
 impl WorldDataset for ShiftingValDataset {
-    fn len(&self) -> usize {
-        1
-    }
-    fn split(&self) -> Split {
-        Split::Val
-    }
-    fn action_space(&self) -> &ActionSpace {
-        &self.action_space
-    }
-    fn fps(&self) -> f32 {
-        15.0
-    }
-    fn resolution(&self) -> [u32; 2] {
-        self.resolution
-    }
-    fn has_rewards(&self) -> bool {
-        false
-    }
-    fn has_dones(&self) -> bool {
-        false
-    }
-    fn episode_len(&self, _: usize) -> usize {
-        self.frames_per_ep
-    }
-    fn episode_id(&self, _: usize) -> &str {
-        "val_0"
-    }
-    fn episode_resolution(&self, _: usize) -> [u32; 2] {
-        self.resolution
-    }
+    delegate_world_dataset_meta!();
     fn get_frame(&self, _: usize, _: usize) -> folo_data::Result<Image> {
         let rgb = if self.reads.fetch_add(1, Ordering::Relaxed) < self.frames_per_ep {
             [128u8, 128, 128]
         } else {
             [0, 255, 0]
         };
-        let [w, h] = self.resolution;
-        Ok(Image { width: w, height: h, data: rgb.into_iter().cycle().take((w * h * 3) as usize).collect() })
+        let [w, h] = self.inner.resolution;
+        Ok(Image::new(w, h, rgb))
     }
-    fn get_transitions(&self, _: usize) -> folo_data::Result<EpisodeTransitions> {
-        Ok(EpisodeTransitions {
-            actions_discrete: vec![0; self.frames_per_ep - 1],
-            actions_continuous: Vec::new(),
-            rewards: None,
-            dones: None,
-        })
-    }
-    fn get_meta_json(&self, _: usize) -> folo_data::Result<Option<String>> {
-        Ok(None)
+    fn get_transitions(&self, ep: usize) -> folo_data::Result<EpisodeTransitions> {
+        self.inner.get_transitions(ep)
     }
 }
 
 fn dataset_frames_tensor(ds: &InMemoryWorldDataset) -> Tensor {
     let [w, h] = ds.resolution;
     let (hw, mut all, mut n) = ((w * h) as usize, Vec::new(), 0usize);
-    for ep in &ds.episodes {
-        for img in &ep.frames {
-            n += 1;
-            let base = all.len();
-            all.resize(base + 3 * hw, 0.0f32);
-            for p in 0..hw {
-                for c in 0..3 {
-                    all[base + c * hw + p] = (img.data[p * 3 + c] as f32) / 255.0;
-                }
+    for img in ds.episodes.iter().flat_map(|e| &e.frames) {
+        n += 1;
+        let base = all.len();
+        all.resize(base + 3 * hw, 0.0f32);
+        for p in 0..hw {
+            for c in 0..3 {
+                all[base + c * hw + p] = (img.data[p * 3 + c] as f32) / 255.0;
             }
         }
     }
@@ -182,23 +148,13 @@ fn vae_trainer_scale_calibration_epoch_events_and_ram_cache_parity() {
     let (train_raw, val_ds) = (synth_arena_dataset(3, 4, 32, 123), synth_arena_dataset(1, 3, 32, 456));
     let total_frames: usize = train_raw.episodes.iter().map(|e| e.frames.len()).sum();
     let all_frames = dataset_frames_tensor(&train_raw);
-
     let base = WorldVaeTrainConfig {
-        vae: WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4),
-        image_size: [32, 32],
-        epochs: 3,
         batch_size: 5,
-        lr0: 3e-3,
-        use_ema: true,
-        seed: 77,
-        device: Device::Cpu,
-        eval_every: 1,
-        eval_max_batches: 4,
         calibrate_latent_scale: true,
         calibrate_max_batches: 0,
         cache_ram: false,
         save_dir: Some(dir.join("uncached")),
-        ..WorldVaeTrainConfig::default()
+        ..tiny_vae_train_cfg(3)
     };
 
     let events = Arc::new(Mutex::new(Vec::<WorldVaeEpochEvent>::new()));
@@ -299,16 +255,13 @@ fn vae_trainer_scale_calibration_epoch_events_and_ram_cache_parity() {
     let enc_w = |t: &WorldVaeTrainer| {
         t.model().named_parameters().into_iter().find(|(n, _)| n == "enc.out.weight").unwrap().1
     };
-    {
-        let _g = no_grad();
-        enc_w(&tc).mul_scalar_assign(1e-4).unwrap();
+    for (scale, want) in [(1e-4f32, 20.0f32), (1e7, 0.05)] {
+        {
+            let _g = no_grad();
+            enc_w(&tc).mul_scalar_assign(scale).unwrap();
+        }
+        assert_eq!(tc.calibrate_latent_scale().unwrap(), want);
     }
-    assert_eq!(tc.calibrate_latent_scale().unwrap(), 20.0);
-    {
-        let _g = no_grad();
-        enc_w(&tc).mul_scalar_assign(1e7).unwrap();
-    }
-    assert_eq!(tc.calibrate_latent_scale().unwrap(), 0.05);
     {
         let _g = no_grad();
         for (n, p) in tc.model().named_parameters() {
@@ -335,8 +288,7 @@ fn vae_trainer_preserves_earlier_best_and_respects_stop_flags() {
 
     // 1. Earlier best_epoch=1 preserved on disk while calibrating latent_scale.
     let val: Arc<dyn WorldDataset> = Arc::new(ShiftingValDataset {
-        action_space: train_raw.action_space.clone(),
-        resolution: [32, 32],
+        inner: record_env_dataset("arena", 32, 1, 1, 0, Split::Val),
         frames_per_ep: 2,
         reads: AtomicUsize::new(0),
     });
@@ -344,21 +296,13 @@ fn vae_trainer_preserves_earlier_best_and_respects_stop_flags() {
     let cap = Arc::new(Mutex::new(None::<Vec<(String, Vec<u32>)>>));
     let (cap_cb, bp_cb) = (cap.clone(), earlier_dir.join("weights/vae_best.folo"));
     let cfg = WorldVaeTrainConfig {
-        vae: WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4),
-        image_size: [32, 32],
-        epochs: 3,
         batch_size: 5,
-        lr0: 3e-3,
-        use_ema: true,
         seed: 91,
-        device: Device::Cpu,
-        eval_every: 1,
-        eval_max_batches: 4,
         calibrate_latent_scale: true,
         calibrate_max_batches: 0,
         cache_ram: false,
         save_dir: Some(earlier_dir.clone()),
-        ..WorldVaeTrainConfig::default()
+        ..tiny_vae_train_cfg(3)
     };
     let sum = WorldVaeTrainer::new(cfg.clone(), train_raw.clone(), Some(val))
         .unwrap()

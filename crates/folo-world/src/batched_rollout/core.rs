@@ -1,7 +1,6 @@
 //! Model-borrowing core ([`BatchedRolloutCore`]) backing both [`super::BatchedRolloutEngine`]
 //! and [`crate::eval::WorldEvaluator`]'s batched GPU evaluation loops without requiring `W: Clone`.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 
 use folo_core::rng::Rng;
@@ -12,24 +11,24 @@ use folo_gpu::ForwardPlans;
 
 use super::BatchedNoiseMode;
 use super::helpers::{
-    build_batched_action_history, build_single_action_history, checked_shape_bytes,
+    PlanSlotKey, build_batched_action_history, build_single_action_history, checked_shape_bytes,
     empty_batched_action_history, encode_context_rgb, ensure_tight_dense, init_batched_memory,
-    prepare_action_batch_tensor, tile_batch, validate_action_history, validate_memory,
-    validate_rollout_model, validate_state_context, validate_step_memory,
+    prepare_action_batch_tensor, run_planned_rollout_step, tile_batch, validate_context_actions_len,
+    validate_full_state, validate_rollout_model,
 };
 use super::state::{BatchedRolloutState, BatchedRolloutStep};
-use crate::codec::{images_batch_to_context_tensor, images_to_context_tensor};
+use crate::codec::{images_batch_to_context_tensor, images_to_context_tensor, to_device_dtype};
 use crate::error::{Result, WorldError};
 use crate::model::WorldModel;
 use crate::rollout::RolloutState;
-use crate::sampler::{SampleConfig, canonical_f32_bits, sample_next_frame_from_noise_with_memory};
+use crate::sampler::SampleConfig;
 
 pub(crate) struct BatchedRolloutCore {
     sample_cfg: SampleConfig,
     noise_mode: BatchedNoiseMode,
     state: BatchedRolloutState,
     plans: ForwardPlans,
-    slot_masks: HashMap<([u64; 15], usize, usize, usize), u8>,
+    slot_masks: HashMap<PlanSlotKey, u8>,
     externals: Vec<Tensor>,
     device: Device,
     dtype: DType,
@@ -143,14 +142,11 @@ impl BatchedRolloutCore {
         context_actions: &[Action],
         seed: Option<u64>,
     ) -> Result<()> {
-        if context_actions.len() > frames.len().saturating_sub(1) {
-            return Err(WorldError::Invalid(format!(
-                "BatchedRolloutEngine::reset_broadcast: got {} context_actions for {} frames (at most {} transitions between consecutive frames)",
-                context_actions.len(),
-                frames.len(),
-                frames.len().saturating_sub(1)
-            )));
-        }
+        validate_context_actions_len(
+            frames.len(),
+            context_actions.len(),
+            "BatchedRolloutEngine::reset_broadcast",
+        )?;
         let cfg = model.config();
         let ctx_rgb =
             images_to_context_tensor(frames, cfg.context_len, cfg.image_size, self.device, self.dtype)?;
@@ -199,14 +195,11 @@ impl BatchedRolloutCore {
         let mut frame_slices = Vec::with_capacity(b);
         let mut action_slices = Vec::with_capacity(b);
         for (branch, &(frames, context_actions)) in episodes.iter().enumerate() {
-            if context_actions.len() > frames.len().saturating_sub(1) {
-                return Err(WorldError::Invalid(format!(
-                    "BatchedRolloutCore::reset_batch_frames_with_actions: branch {branch} got {} context_actions for {} frames (at most {} transitions)",
-                    context_actions.len(),
-                    frames.len(),
-                    frames.len().saturating_sub(1)
-                )));
-            }
+            validate_context_actions_len(
+                frames.len(),
+                context_actions.len(),
+                format_args!("BatchedRolloutCore::reset_batch_frames_with_actions: branch {branch}"),
+            )?;
             frame_slices.push(frames);
             action_slices.push(context_actions);
         }
@@ -246,30 +239,12 @@ impl BatchedRolloutCore {
         model: &W,
         state: &RolloutState,
     ) -> Result<()> {
-        let cfg = model.config();
-        let expected_c = model.codec().latent_channels() * cfg.context_len;
-        let (h, w) = validate_state_context(
-            &state.context,
-            1,
-            expected_c,
-            self.device,
-            self.dtype,
-            "BatchedRolloutEngine::reset_from_rollout_state",
-        )?;
-        validate_action_history(
-            &state.action_history,
-            &cfg.action,
-            1,
-            cfg.context_len,
-            self.device,
-            self.dtype,
-            "BatchedRolloutEngine::reset_from_rollout_state",
-        )?;
-        validate_memory(
+        let (h, w) = validate_full_state(
             model,
+            &state.context,
+            &state.action_history,
             &state.memory,
             1,
-            [h, w],
             self.device,
             self.dtype,
             "BatchedRolloutEngine::reset_from_rollout_state",
@@ -328,13 +303,7 @@ impl BatchedRolloutCore {
         }
         checked_shape_bytes(&[b, c, h, w], self.dtype, "BatchedRolloutEngine::reset_tensor")?;
         let _ng = no_grad();
-        let mut ctx = ensure_tight_dense(&context)?;
-        if ctx.dtype() != self.dtype {
-            ctx = ctx.to_dtype(self.dtype)?;
-        }
-        if ctx.device() != self.device {
-            ctx = ctx.to_device(self.device)?;
-        }
+        let ctx = to_device_dtype(ensure_tight_dense(&context)?, self.device, self.dtype)?;
         let action_history =
             empty_batched_action_history(&cfg.action, b, cfg.context_len, self.dtype, self.device)?;
         let memory = init_batched_memory(model, b, [h, w], self.dtype, self.device)?;
@@ -370,13 +339,7 @@ impl BatchedRolloutCore {
             )));
         }
         let _ng = no_grad();
-        let mut ctx = ensure_tight_dense(&context)?;
-        if ctx.dtype() != self.dtype {
-            ctx = ctx.to_dtype(self.dtype)?;
-        }
-        if ctx.device() != self.device {
-            ctx = ctx.to_device(self.device)?;
-        }
+        let ctx = to_device_dtype(ensure_tight_dense(&context)?, self.device, self.dtype)?;
         let tiled = tile_batch(&ctx, self.state.batch_size)?;
         self.reset_tensor(model, tiled, seed)
     }
@@ -397,30 +360,12 @@ impl BatchedRolloutCore {
                 state.batch_size
             )));
         }
-        let cfg = model.config();
-        let expected_c = model.codec().latent_channels() * cfg.context_len;
-        let (h, w) = validate_state_context(
-            &state.context,
-            b,
-            expected_c,
-            self.device,
-            self.dtype,
-            "BatchedRolloutEngine::restore_state",
-        )?;
-        validate_action_history(
-            &state.action_history,
-            &cfg.action,
-            b,
-            cfg.context_len,
-            self.device,
-            self.dtype,
-            "BatchedRolloutEngine::restore_state",
-        )?;
-        validate_memory(
+        validate_full_state(
             model,
+            &state.context,
+            &state.action_history,
             &state.memory,
             b,
-            [h, w],
             self.device,
             self.dtype,
             "BatchedRolloutEngine::restore_state",
@@ -529,12 +474,9 @@ impl BatchedRolloutCore {
                     self.state.batch_size
                 )));
             }
-            let codec = model.codec();
-            let c_z = codec.latent_channels();
-            let is_pixel_identity = codec.is_pixel_identity();
+            let c_z = model.codec().latent_channels();
             let model_cfg = model.config();
-            let context_len = model_cfg.context_len;
-            let use_history = model.supports_action_history() && context_len > 1;
+            let use_history = model.supports_action_history() && model_cfg.context_len > 1;
             let action_tensor = prepare_action_batch_tensor(
                 &model_cfg.action,
                 actions,
@@ -573,233 +515,52 @@ impl BatchedRolloutCore {
                         self.state.rng_counter,
                         0x574F_524C,
                     ]));
-                    match self.noise_mode {
-                        BatchedNoiseMode::Shared => Tensor::randn_on(
-                            [1, c_z, h, w],
-                            0.0,
-                            1.0,
-                            self.dtype,
-                            self.device,
-                            &mut step_rng,
-                        )?,
-                        BatchedNoiseMode::Independent => Tensor::randn_on(
-                            [batch_size, c_z, h, w],
-                            0.0,
-                            1.0,
-                            self.dtype,
-                            self.device,
-                            &mut step_rng,
-                        )?,
-                    }
+                    let noise_b =
+                        if matches!(self.noise_mode, BatchedNoiseMode::Shared) { 1 } else { batch_size };
+                    Tensor::randn_on([noise_b, c_z, h, w], 0.0, 1.0, self.dtype, self.device, &mut step_rng)?
                 };
                 (tile_z0, z0_input)
             };
 
-            let has_rd = model_cfg.predict_reward_done;
-            let expected_mem_shape = model.memory_shape(batch_size, [h, w]);
-            let has_memory = expected_mem_shape.is_some();
-            if has_memory != self.state.memory.is_some() {
-                return Err(WorldError::Invalid(format!(
-                    "BatchedRolloutEngine::step_batch: state memory presence ({}) disagrees with model memory_shape ({expected_mem_shape:?})",
-                    self.state.memory.is_some()
-                )));
+            let out = run_planned_rollout_step(
+                model,
+                &self.plans,
+                &mut self.slot_masks,
+                &self.externals,
+                &self.state.context,
+                &self.state.action_history,
+                self.state.memory.as_ref(),
+                &z0_input,
+                &action_tensor,
+                cfg,
+                batch_size,
+                h,
+                w,
+                self.device,
+                self.dtype,
+                use_history,
+                decode_frames,
+                tile_z0,
+                true,
+                "BatchedRolloutEngine::step_batch",
+            )?;
+            if let Some(ah) = out.next_action_history {
+                self.state.action_history = ah;
             }
-
-            let engine_device = self.device;
-            let engine_dtype = self.dtype;
-            let (sched_tag, sched_param_bits) = cfg.schedule.plan_key_parts();
-            let plan_key = [
-                cfg.solver.plan_tag(),
-                cfg.num_steps as u64,
-                canonical_f32_bits(cfg.cfg_scale) as u64,
-                canonical_f32_bits(cfg.context_noise_level) as u64,
-                u64::from(cfg.clamp_output),
-                sched_tag,
-                sched_param_bits,
-                canonical_f32_bits(cfg.cfg_rescale) as u64,
-                u64::from(cfg.deterministic_init),
-                context_len as u64,
-                u64::from(has_rd),
-                u64::from(use_history),
-                u64::from(has_memory),
-                u64::from(decode_frames),
-                u64::from(tile_z0),
-            ];
-            let slot_key = (plan_key, batch_size, h, w);
-
-            let externals = &self.externals;
-            let list_ext = |f: &mut dyn FnMut(&Tensor)| {
-                for t in externals {
-                    f(t);
-                }
-            };
-
-            const SLOT_RGB_FRAME: u8 = 1 << 0;
-            const SLOT_NEXT_CTX: u8 = 1 << 1;
-            const SLOT_RAW_LATENT: u8 = 1 << 2;
-            const SLOT_REWARD: u8 = 1 << 3;
-            const SLOT_DONE: u8 = 1 << 4;
-            const SLOT_NEXT_ACT_HIST: u8 = 1 << 5;
-            const SLOT_NEXT_MEMORY: u8 = 1 << 6;
-            let recorded_mask = Cell::new(None::<u8>);
-
-            let mut active_inputs: Vec<&Tensor> = Vec::with_capacity(5);
-            active_inputs.push(&self.state.context);
-            active_inputs.push(&z0_input);
-            active_inputs.push(&action_tensor);
-            let hist_idx = if use_history {
-                let idx = active_inputs.len();
-                active_inputs.push(&self.state.action_history);
-                Some(idx)
-            } else {
-                None
-            };
-            let mem_idx = if let Some(ref mem) = self.state.memory {
-                let idx = active_inputs.len();
-                active_inputs.push(mem);
-                Some(idx)
-            } else {
-                None
-            };
-
-            let expected_mask = self.slot_masks.get(&slot_key).copied();
-            let outs = self.plans.run_many::<WorldError>(&plan_key, &active_inputs, &list_ext, |ins| {
-                let z0_batch = if tile_z0 { tile_batch(ins[1], batch_size)? } else { ins[1].clone() };
-                let full_action = if let Some(hi) = hist_idx {
-                    let tail = ins[hi].narrow(1, 1, context_len - 1)?;
-                    Tensor::cat(&[tail, ins[2].clone()], 1)?
-                } else {
-                    ins[2].clone()
-                };
-                let mem_in = mem_idx.map(|mi| ins[mi]);
-                let sampled = sample_next_frame_from_noise_with_memory(
-                    model,
-                    ins[0],
-                    &full_action,
-                    &z0_batch,
-                    mem_in,
-                    cfg,
-                )?;
-
-                let mut mask = 0u8;
-                let mut out = Vec::with_capacity(7);
-
-                // Every tensor pushed to `out` must own a distinct whole GPU buffer so
-                // `ForwardPlans::run_many` never rejects aliased outputs.
-                if decode_frames {
-                    let rgb_frame = if is_pixel_identity {
-                        sampled.frame.clone()
-                    } else {
-                        model.codec().decode(&sampled.frame)?.mul_scalar(2.0)?.sub_scalar(1.0)?
-                    };
-                    out.push(rgb_frame);
-                    mask |= SLOT_RGB_FRAME;
-                }
-
-                let next_ctx_aliases_rgb = decode_frames && is_pixel_identity && context_len == 1;
-                if !next_ctx_aliases_rgb {
-                    if context_len > 1 {
-                        let tail = ins[0].narrow(1, c_z, c_z * (context_len - 1))?;
-                        let next_ctx = Tensor::cat(&[tail, sampled.frame], 1)?;
-                        out.push(next_ctx);
-                    } else {
-                        out.push(sampled.frame);
-                    }
-                    mask |= SLOT_NEXT_CTX;
-                }
-
-                let clamped_distinct = is_pixel_identity && cfg.clamp_output;
-                let sampled_frame_already_emitted = (decode_frames && is_pixel_identity) || context_len == 1;
-                let need_raw_slot = clamped_distinct || !sampled_frame_already_emitted;
-                if need_raw_slot {
-                    out.push(sampled.raw_frame);
-                    mask |= SLOT_RAW_LATENT;
-                }
-
-                if let Some(r) = sampled.reward {
-                    out.push(r);
-                    mask |= SLOT_REWARD;
-                }
-                if let Some(d) = sampled.done_logits {
-                    out.push(d);
-                    mask |= SLOT_DONE;
-                }
-                if use_history {
-                    out.push(full_action);
-                    mask |= SLOT_NEXT_ACT_HIST;
-                }
-                if let Some(next_mem) = validate_step_memory(
-                    expected_mem_shape,
-                    sampled.memory,
-                    engine_device,
-                    engine_dtype,
-                    "BatchedRolloutEngine::step_batch",
-                )? {
-                    out.push(next_mem);
-                    mask |= SLOT_NEXT_MEMORY;
-                }
-                if let Some(prev) = expected_mask
-                    && prev != mask
-                {
-                    return Err(WorldError::Invalid(format!(
-                        "BatchedRolloutEngine::step_batch: model changed output schema (mask {mask:#x} != cached {prev:#x}) for identical plan signature"
-                    )));
-                }
-                recorded_mask.set(Some(mask));
-                Ok(out)
-            })?;
-
-            let slot_mask = match recorded_mask.get() {
-                Some(m) => {
-                    self.slot_masks.insert(slot_key, m);
-                    m
-                }
-                None => expected_mask.ok_or_else(|| {
-                    WorldError::Invalid(
-                        "BatchedRolloutEngine: missing cached output slot mask for replayed plan".into(),
-                    )
-                })?,
-            };
-            if outs.len() != slot_mask.count_ones() as usize {
-                return Err(WorldError::Invalid(format!(
-                    "BatchedRolloutEngine::step_batch: output count {} does not match slot mask {slot_mask:#x} ({} slots)",
-                    outs.len(),
-                    slot_mask.count_ones()
-                )));
+            if let Some(mem) = out.next_memory {
+                self.state.memory = Some(mem);
             }
-
-            let mut iter = outs.into_iter();
-            let frames = if (slot_mask & SLOT_RGB_FRAME) != 0 {
-                Some(iter.next().expect("frames output"))
-            } else {
-                None
-            };
-            let next_context = if (slot_mask & SLOT_NEXT_CTX) != 0 {
-                iter.next().expect("shifted context output")
-            } else {
-                frames.as_ref().expect("frames output when next_context aliases frames").clone()
-            };
-            let raw_latents = if (slot_mask & SLOT_RAW_LATENT) != 0 {
-                iter.next().expect("raw latents output")
-            } else if decode_frames && is_pixel_identity {
-                frames.as_ref().expect("frames output when raw_latents aliases frames").clone()
-            } else {
-                next_context.clone()
-            };
-            let reward_tensor = if (slot_mask & SLOT_REWARD) != 0 { iter.next() } else { None };
-            let done_logits = if (slot_mask & SLOT_DONE) != 0 { iter.next() } else { None };
-            if (slot_mask & SLOT_NEXT_ACT_HIST) != 0 {
-                self.state.action_history = iter.next().expect("shifted action history output");
-            }
-            if (slot_mask & SLOT_NEXT_MEMORY) != 0 {
-                self.state.memory = Some(iter.next().expect("next memory output"));
-            }
-
-            self.state.context = next_context;
+            self.state.context = out.next_context;
             self.state.step += 1;
             self.state.rng_counter += 1;
 
-            Ok(BatchedRolloutStep { frames, raw_latents, reward_tensor, done_logits, step: self.state.step })
+            Ok(BatchedRolloutStep {
+                frames: out.frames,
+                raw_latents: out.raw_latents,
+                reward_tensor: out.reward_tensor,
+                done_logits: out.done_logits,
+                step: self.state.step,
+            })
         })
     }
 }

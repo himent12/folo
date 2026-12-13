@@ -4,28 +4,23 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use common::{assert_slice_close, bits, record_env_dataset};
+use common::{
+    assert_slice_close, f32s, record_env_dataset, state_bits, stop_after_epoch, tiny_cfg, tiny_train_cfg,
+    tiny_vae_eval,
+};
 use folo_api::WorldEvent;
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
+use folo_core::{Device, Tensor, no_grad};
 use folo_data::Split;
 use folo_data::world::{
     Action, FlipActionMap, SequenceAugmentConfig, SequenceLoader, SequenceLoaderConfig, WorldDataset,
 };
-use folo_nn::Module;
 use folo_test_support::TestDir;
 use folo_world::{
     FlowObjectiveConfig, LatentEpisodeCache, OdeSolver, RolloutEngine, SampleConfig, SpatialCodec,
-    WorldActionConfig, WorldModel, WorldModelConfig, WorldScale, WorldTrainConfig, WorldTrainer, WorldVae,
-    WorldVaeConfig, load_world_weights,
+    WorldModel, WorldTrainConfig, WorldTrainer, load_world_weights,
 };
-
-fn state_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
-    m.named_tensors().into_iter().map(|nt| (nt.name, bits(&nt.tensor))).collect()
-}
 
 fn image_to_rgb01(img: &folo_data::Image, flip_lr: bool) -> Tensor {
     let (w, h) = (img.width as usize, img.height as usize);
@@ -41,20 +36,10 @@ fn image_to_rgb01(img: &folo_data::Image, flip_lr: bool) -> Tensor {
     Tensor::from_vec(buf, [1, 3, h, w]).unwrap()
 }
 
-fn tiny_vae_d4c4(seed: u64) -> WorldVae {
-    let vae = WorldVae::new(
-        WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4).with_latent_scale(0.5),
-        &mut Rng::seed(seed),
-    )
-    .unwrap();
-    vae.eval();
-    vae
-}
-
 #[test]
 fn latent_episode_cache_matches_direct_encode_and_flipped_parity() {
     let ds = record_env_dataset("arena", 32, 2, 5, 101, Split::Train);
-    let vae = tiny_vae_d4c4(77);
+    let vae = tiny_vae_eval(4, 4, 0.5, 77);
     assert!(LatentEpisodeCache::build(ds.as_ref(), &vae, [32, 32], 0).is_err());
     assert!(LatentEpisodeCache::build(ds.as_ref(), &vae, [30, 32], 4).is_err());
 
@@ -82,23 +67,11 @@ fn latent_episode_cache_matches_direct_encode_and_flipped_parity() {
     for ep in 0..ds.len() {
         for fi in 0..ds.episode_len(ep) {
             let img = ds.get_frame(ep, fi).unwrap();
-            let direct = vae
-                .encode(&image_to_rgb01(&img, false))
-                .unwrap()
-                .to_dtype(DType::F32)
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap();
+            let direct = f32s(&vae.encode(&image_to_rgb01(&img, false)).unwrap());
             let cached = cache.frame_tensor(ep, fi, Device::Cpu).unwrap();
             assert_eq!(cached.dims(), [1, 4, 8, 8]);
             assert_slice_close(&cached.to_vec::<f32>().unwrap(), &direct, 1e-5, 1e-5, "cached");
-            let direct_f = vae
-                .encode(&image_to_rgb01(&img, true))
-                .unwrap()
-                .to_dtype(DType::F32)
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap();
+            let direct_f = f32s(&vae.encode(&image_to_rgb01(&img, true)).unwrap());
             assert_slice_close(cache.flipped_frame_slice(ep, fi).unwrap(), &direct_f, 1e-5, 1e-5, "flipped");
         }
     }
@@ -109,18 +82,10 @@ fn latent_world_trainer_converges_validates_and_resumes_bit_exactly() {
     let dir = TestDir::new("world-latent-all");
     let train_ds = record_env_dataset("arena", 32, 3, 8, 202, Split::Train);
     let val_ds = record_env_dataset("arena", 32, 1, 6, 303, Split::Train);
-    let vae = tiny_vae_d4c4(19);
+    let vae = tiny_vae_eval(4, 4, 0.5, 19);
 
-    let mcfg = WorldModelConfig::new(
-        WorldScale::TinyTest,
-        [32, 32],
-        2,
-        WorldActionConfig::Discrete { num_actions: 9 },
-    )
-    .with_latent_channels(4)
-    .with_reward_done(true);
     let tcfg = WorldTrainConfig {
-        model: mcfg,
+        model: tiny_cfg(32, 2, 9).with_latent_channels(4).with_reward_done(true),
         flow: FlowObjectiveConfig {
             context_noise_prob: 0.15,
             cfg_drop_prob: 0.1,
@@ -128,20 +93,15 @@ fn latent_world_trainer_converges_validates_and_resumes_bit_exactly() {
             ..Default::default()
         },
         sample: SampleConfig::new(OdeSolver::Euler, 2),
-        epochs: 6,
         batch_size: 6,
         lr0: 3e-3,
-        lrf: 0.1,
         warmup_iters: 2,
-        use_ema: true,
-        seed: 41,
-        device: Device::Cpu,
         eval_every: 3,
         eval_episodes: 1,
         eval_horizon: 2,
         self_forcing_prob: 0.25,
         save_dir: Some(dir.join("conv")),
-        ..WorldTrainConfig::default()
+        ..tiny_train_cfg(32, 2, 9, 6)
     };
     let (losses, psnrs) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
     let (lcb, pcb) = (losses.clone(), psnrs.clone());
@@ -180,7 +140,7 @@ fn latent_world_trainer_converges_validates_and_resumes_bit_exactly() {
 
     // Bit-exact latent resume across SF, BPTT+AMP, and BPTT+SF+AMP.
     let rds = record_env_dataset("arena", 32, 2, 7, 505, Split::Train);
-    let rvae = tiny_vae_d4c4(88);
+    let rvae = tiny_vae_eval(4, 4, 0.5, 88);
     let cache = Arc::new(LatentEpisodeCache::build(rds.as_ref(), &rvae, [32, 32], 4).unwrap());
     for (tag, mem_ch, bptt, sf_prob, amp) in [
         ("sf", 0usize, 1usize, 0.5f32, false),
@@ -188,30 +148,18 @@ fn latent_world_trainer_converges_validates_and_resumes_bit_exactly() {
         ("bptt_sf_amp", 8, 2, 0.5, true),
     ] {
         let cfg = WorldTrainConfig {
-            model: WorldModelConfig::new(
-                WorldScale::TinyTest,
-                [32, 32],
-                2,
-                WorldActionConfig::Discrete { num_actions: 9 },
-            )
-            .with_latent_channels(4)
-            .with_memory_channels(mem_ch)
-            .with_reward_done(true),
+            model: tiny_cfg(32, 2, 9)
+                .with_latent_channels(4)
+                .with_memory_channels(mem_ch)
+                .with_reward_done(true),
             flow: FlowObjectiveConfig { context_noise_prob: 0.3, cfg_drop_prob: 0.1, ..Default::default() },
             sample: SampleConfig::new(OdeSolver::Euler, 2),
-            epochs: 2,
-            batch_size: 4,
             lr0: 1e-3,
-            lrf: 0.1,
-            warmup_iters: 1,
             bptt_steps: bptt,
             self_forcing_prob: sf_prob,
             amp,
-            use_ema: true,
             seed: 63,
-            device: Device::Cpu,
-            eval_every: 0,
-            ..WorldTrainConfig::default()
+            ..tiny_train_cfg(32, 2, 9, 2)
         };
         let mut ref_tr = WorldTrainer::new_latent_from_cache(
             cfg.clone(),
@@ -224,25 +172,16 @@ fn latent_world_trainer_converges_validates_and_resumes_bit_exactly() {
         let (wl, we) = (state_bits(ref_tr.model()), state_bits(ref_tr.ema_model().unwrap()));
 
         let rdir = dir.join(format!("lat-{tag}"));
-        let stop = Arc::new(AtomicBool::new(false));
-        let scb = stop.clone();
-        let s1 = WorldTrainer::new_latent(
-            WorldTrainConfig { save_dir: Some(rdir.clone()), ..cfg.clone() },
-            rvae.clone_weights().unwrap(),
-            rds.clone(),
-            None,
-        )
-        .unwrap()
-        .with_stop_flag(stop)
-        .with_event_callback(move |ev| {
-            if let WorldEvent::Epoch(ep) = ev
-                && ep.epoch == 1
-            {
-                scb.store(true, Ordering::Release);
-            }
-        })
-        .train()
-        .unwrap();
+        let s1 = stop_after_epoch(
+            WorldTrainer::new_latent(
+                WorldTrainConfig { save_dir: Some(rdir.clone()), ..cfg.clone() },
+                rvae.clone_weights().unwrap(),
+                rds.clone(),
+                None,
+            )
+            .unwrap(),
+            1,
+        );
         assert!(s1.epochs_completed == 1 && s1.stopped);
         let ckpt = rdir.join("weights/last.folo");
         assert!(WorldTrainer::resume(&ckpt, cfg.clone(), rds.clone(), None).is_err());
@@ -263,12 +202,7 @@ fn latent_world_trainer_converges_validates_and_resumes_bit_exactly() {
     }
 
     // Guardrails: pixel model & HSV jitter rejected in latent mode.
-    let pmodel = WorldModelConfig::new(
-        WorldScale::TinyTest,
-        [32, 32],
-        2,
-        WorldActionConfig::Discrete { num_actions: 9 },
-    );
+    let pmodel = tiny_cfg(32, 2, 9);
     assert!(
         WorldTrainer::new_latent(
             WorldTrainConfig { model: pmodel.clone(), ..Default::default() },
@@ -307,12 +241,7 @@ fn cache_ram_augment_flip_action_map_and_vae_fingerprint_guards() {
         flip_lr: 0.5,
         flip_action_map: Some(FlipActionMap::Discrete { perm: flip_perm.clone() }),
     };
-    let base_model = WorldModelConfig::new(
-        WorldScale::TinyTest,
-        [32, 32],
-        2,
-        WorldActionConfig::Discrete { num_actions: 9 },
-    );
+    let base_model = tiny_cfg(32, 2, 9);
     for bad_aug in [
         SequenceAugmentConfig { hsv: [0.0; 3], flip_lr: 0.5, flip_action_map: None },
         SequenceAugmentConfig { hsv: [-0.1, 0.0, 0.0], flip_lr: 0.0, flip_action_map: None },
@@ -332,16 +261,10 @@ fn cache_ram_augment_flip_action_map_and_vae_fingerprint_guards() {
     // cache_ram=true bit-identical to cache_ram=false.
     let no_ram = WorldTrainConfig {
         model: base_model.clone(),
-        epochs: 2,
-        batch_size: 4,
         lr0: 1e-3,
-        warmup_iters: 1,
-        use_ema: true,
         seed: 91,
-        device: Device::Cpu,
-        eval_every: 0,
         cache_ram: false,
-        ..Default::default()
+        ..tiny_train_cfg(32, 2, 9, 2)
     };
     let ram = WorldTrainConfig { cache_ram: true, ..no_ram.clone() };
     let (mut t_no, mut t_ram) = (
@@ -371,29 +294,20 @@ fn cache_ram_augment_flip_action_map_and_vae_fingerprint_guards() {
     );
 
     let sdir = dir.join("aug-res");
-    let stop = Arc::new(AtomicBool::new(false));
-    let scb = stop.clone();
-    WorldTrainer::new(
-        WorldTrainConfig {
-            cache_ram: false,
-            save_dir: Some(sdir.clone()),
-            eval_every: 0,
-            ..full_aug.clone()
-        },
-        ds.clone(),
-        None,
-    )
-    .unwrap()
-    .with_stop_flag(stop)
-    .with_event_callback(move |ev| {
-        if let WorldEvent::Epoch(ep) = ev
-            && ep.epoch == 1
-        {
-            scb.store(true, Ordering::Release);
-        }
-    })
-    .train()
-    .unwrap();
+    stop_after_epoch(
+        WorldTrainer::new(
+            WorldTrainConfig {
+                cache_ram: false,
+                save_dir: Some(sdir.clone()),
+                eval_every: 0,
+                ..full_aug.clone()
+            },
+            ds.clone(),
+            None,
+        )
+        .unwrap(),
+        1,
+    );
     let ckpt = sdir.join("weights/last.folo");
     assert!(
         WorldTrainer::resume(
@@ -415,49 +329,42 @@ fn cache_ram_augment_flip_action_map_and_vae_fingerprint_guards() {
     assert_eq!(state_bits(t2.model()), state_bits(t_aug.model()));
 
     // Latent horizontal flip + VAE fingerprint mismatch & RGB step_batch rejection.
-    let vae_a = tiny_vae_d4c4(10);
+    let vae_a = tiny_vae_eval(4, 4, 0.5, 10);
     let mut vae_scaled = vae_a.clone_weights().unwrap();
     vae_scaled.set_latent_scale(2.0).unwrap();
-    let vae_other = tiny_vae_d4c4(20);
+    let vae_other = tiny_vae_eval(4, 4, 0.5, 20);
     let mut t_lf = WorldTrainer::new_latent(
         WorldTrainConfig {
             model: base_model.clone().with_latent_channels(4),
-            epochs: 1,
-            batch_size: 4,
             lr0: 1e-3,
-            warmup_iters: 1,
             use_ema: false,
             seed: 51,
-            device: Device::Cpu,
-            eval_every: 0,
             save_dir: Some(dir.join("fp")),
             augment: SequenceAugmentConfig {
                 hsv: [0.0; 3],
                 flip_lr: 0.5,
                 flip_action_map: Some(FlipActionMap::Discrete { perm: flip_perm }),
             },
-            ..Default::default()
+            ..tiny_train_cfg(32, 2, 9, 1)
         },
         vae_a.clone_weights().unwrap(),
         ds.clone(),
         None,
     )
     .unwrap();
-    assert!(t_lf.latent_cache().unwrap().has_flipped());
-    assert!(t_lf.train().unwrap().final_train_loss.total.is_finite());
+    assert!(
+        t_lf.latent_cache().unwrap().has_flipped()
+            && t_lf.train().unwrap().final_train_loss.total.is_finite()
+    );
 
     let cache = Arc::new(LatentEpisodeCache::build(ds.as_ref(), &vae_a, [32, 32], 4).unwrap());
     let fcfg = WorldTrainConfig {
         model: base_model.with_latent_channels(4),
-        epochs: 1,
         batch_size: 2,
         lr0: 1e-3,
-        warmup_iters: 1,
         use_ema: false,
         seed: 5,
-        device: Device::Cpu,
-        eval_every: 0,
-        ..Default::default()
+        ..tiny_train_cfg(32, 2, 9, 1)
     };
     assert!(
         WorldTrainer::new_latent_from_cache(

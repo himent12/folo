@@ -1,18 +1,17 @@
 //! Edge-case, precision, transactional-error, padding-lane, CRN invariance, and MPPI multimodal tests.
 
-use folo_core::{DType, Device, Tensor};
+use folo_core::{DType, Tensor};
+use folo_data::Image;
 use folo_data::world::{Action, ActionSpace};
-use folo_nn::{Module, NamedTensor, Result as NnResult};
+use folo_nn::Module;
 use folo_world::{
     BatchedNoiseMode, BatchedRolloutEngine, BranchScoreContext, OdeSolver, PlannerConfig, Result,
     SampleConfig, TrajectoryAccumulator, VelocityOutput, WorldActionConfig, WorldError, WorldModel,
     WorldModelConfig, WorldPlanner, WorldScale, symlog_f32,
 };
 
-use super::{
-    MockContinuousWorld, MockDiscreteWorld, continuous_space, discrete_space, impl_mock_module, solid_image,
-    zero_rollout_state,
-};
+use super::common::{continuous_space_range, discrete_space, tiny_cfg};
+use super::{MockContinuousWorld, MockDiscreteWorld, zero_rollout_state};
 
 struct NoiseSensitiveMockWorld {
     cfg: WorldModelConfig,
@@ -20,20 +19,12 @@ struct NoiseSensitiveMockWorld {
 }
 impl NoiseSensitiveMockWorld {
     fn new(num_actions: usize, poison_from: Option<usize>) -> Self {
-        Self {
-            cfg: WorldModelConfig::new(
-                WorldScale::TinyTest,
-                [8, 8],
-                1,
-                WorldActionConfig::Discrete { num_actions },
-            )
-            .with_reward_done(true),
-            poison_from,
-        }
+        Self { cfg: tiny_cfg(8, 1, num_actions).with_reward_done(true), poison_from }
     }
 }
 struct ZeroHeadModel(WorldModelConfig);
-impl_mock_module!(NoiseSensitiveMockWorld, ZeroHeadModel);
+impl Module for NoiseSensitiveMockWorld {}
+impl Module for ZeroHeadModel {}
 
 impl WorldModel for NoiseSensitiveMockWorld {
     fn config(&self) -> &WorldModelConfig {
@@ -95,12 +86,7 @@ fn mppi_multimodal_honesty_and_transactional_recovery() {
     let scfg = SampleConfig::new(OdeSolver::Euler, 1);
 
     // Discrete multimodal tie: [0,1] and [1,0] safe (+5), [0,0] and [1,1] hazardous.
-    let d_cfg = WorldModelConfig::new(
-        WorldScale::TinyTest,
-        [8, 8],
-        1,
-        WorldActionConfig::Discrete { num_actions: 2 },
-    );
+    let d_cfg = tiny_cfg(8, 1, 2);
     let root_d = zero_rollout_state(ZeroHeadModel(d_cfg.clone()));
     let mut dp = WorldPlanner::new(
         ZeroHeadModel(d_cfg),
@@ -126,8 +112,11 @@ fn mppi_multimodal_honesty_and_transactional_recovery() {
         Ok((r, d))
     };
     let rd = dp.plan_from_state_with_scorer(&root_d, &mut d_scorer).unwrap();
-    assert_ne!(rd.action_sequence[0], rd.action_sequence[1]);
-    assert!((rd.expected_return - 5.0).abs() < 1e-4 && (rd.survival_prob - 1.0).abs() < 1e-4);
+    assert!(
+        rd.action_sequence[0] != rd.action_sequence[1]
+            && (rd.expected_return - 5.0).abs() < 1e-4
+            && (rd.survival_prob - 1.0).abs() < 1e-4
+    );
 
     // Continuous bimodal hazard: |u| < 0.4 triggers hazard.
     let c_cfg =
@@ -136,7 +125,7 @@ fn mppi_multimodal_honesty_and_transactional_recovery() {
     let mut cp = WorldPlanner::new(
         ZeroHeadModel(c_cfg),
         scfg,
-        continuous_space(1, -1.0, 1.0),
+        continuous_space_range(1, -1.0, 1.0),
         PlannerConfig::mppi(1, 32, 0.25)
             .with_std(0.8, 0.05)
             .with_discount(1.0)
@@ -145,18 +134,11 @@ fn mppi_multimodal_honesty_and_transactional_recovery() {
     )
     .unwrap();
     let mut c_scorer = |ctx: &BranchScoreContext<'_>| -> Result<(Vec<f32>, Vec<f32>)> {
-        let (mut r, mut d) =
-            (Vec::with_capacity(ctx.active_branches), Vec::with_capacity(ctx.active_branches));
-        for a in ctx.actions {
-            if a.as_continuous().unwrap()[0].abs() < 0.4 {
-                r.push(0.0);
-                d.push(0.99);
-            } else {
-                r.push(5.0);
-                d.push(0.0);
-            }
-        }
-        Ok((r, d))
+        Ok(ctx
+            .actions
+            .iter()
+            .map(|a| if a.as_continuous().unwrap()[0].abs() < 0.4 { (0.0, 0.99) } else { (5.0, 0.0) })
+            .unzip())
     };
     let rc = cp.plan_from_state_with_scorer(&root_c, &mut c_scorer).unwrap();
     assert!(
@@ -171,7 +153,7 @@ fn mppi_multimodal_honesty_and_transactional_recovery() {
         PlannerConfig::cem(3, 16, 4, 2).with_terminal_penalty(10.0).with_seed(31),
         zero_rollout_state(MockDiscreteWorld::new(true)),
     );
-    let frames = vec![solid_image(8, 8, [0, 0, 0])];
+    let frames = [Image::new(8, 8, [0, 0, 0])];
     let mut fail_mid = |ctx: &BranchScoreContext<'_>| -> Result<(Vec<f32>, Vec<f32>)> {
         if ctx.horizon_step == 1 {
             return Err(WorldError::Invalid("injected".into()));
@@ -183,12 +165,14 @@ fn mppi_multimodal_honesty_and_transactional_recovery() {
             WorldPlanner::new(MockDiscreteWorld::new(true), scfg, space.clone(), cfg.clone()).unwrap();
         let mut pref =
             WorldPlanner::new(MockDiscreteWorld::new(true), scfg, space.clone(), cfg.clone()).unwrap();
-        let (r1, rr1) = if use_frames {
-            (p.plan_from_context_frames(&frames).unwrap(), pref.plan_from_context_frames(&frames).unwrap())
-        } else {
-            (p.plan_from_state(&root).unwrap(), pref.plan_from_state(&root).unwrap())
+        let run = |pl: &mut WorldPlanner<MockDiscreteWorld>| {
+            if use_frames {
+                pl.plan_from_context_frames(&frames).unwrap()
+            } else {
+                pl.plan_from_state(&root).unwrap()
+            }
         };
-        assert_eq!(r1, rr1);
+        assert_eq!(run(&mut p), run(&mut pref));
         let pre = (p.engine().state().step, p.engine().state().rng_counter, p.warm_start_sequence());
         let err = if use_frames {
             p.plan_from_context_frames_with_scorer(&frames, &[], &mut fail_mid)
@@ -197,12 +181,7 @@ fn mppi_multimodal_honesty_and_transactional_recovery() {
         };
         assert!(err.is_err());
         assert_eq!((p.engine().state().step, p.engine().state().rng_counter, p.warm_start_sequence()), pre);
-        let (r2, rr2) = if use_frames {
-            (p.plan_from_context_frames(&frames).unwrap(), pref.plan_from_context_frames(&frames).unwrap())
-        } else {
-            (p.plan_from_state(&root).unwrap(), pref.plan_from_state(&root).unwrap())
-        };
-        assert_eq!(r2, rr2);
+        assert_eq!(run(&mut p), run(&mut pref));
     }
 }
 
@@ -301,21 +280,16 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
         let mut pf =
             WorldPlanner::new(NoiseSensitiveMockWorld::new(3, None), scfg, space3.clone(), cfg.clone())
                 .unwrap();
-        let mut p1 = WorldPlanner::from_engine(
-            BatchedRolloutEngine::new(NoiseSensitiveMockWorld::new(3, None), scfg, 1, 42).unwrap(),
-            space3.clone(),
-            cfg.clone(),
-        )
-        .unwrap();
-        let mut p3 = WorldPlanner::from_engine(
-            BatchedRolloutEngine::new(NoiseSensitiveMockWorld::new(3, None), scfg, 3, 42).unwrap(),
-            space3.clone(),
-            cfg,
-        )
-        .unwrap();
         let rf = pf.plan_from_state(&nroot).unwrap();
-        assert_eq!(rf, p1.plan_from_state(&nroot).unwrap());
-        assert_eq!(rf, p3.plan_from_state(&nroot).unwrap());
+        for b in [1usize, 3] {
+            let mut pb = WorldPlanner::from_engine(
+                BatchedRolloutEngine::new(NoiseSensitiveMockWorld::new(3, None), scfg, b, 42).unwrap(),
+                space3.clone(),
+                cfg.clone(),
+            )
+            .unwrap();
+            assert_eq!(rf, pb.plan_from_state(&nroot).unwrap());
+        }
     }
     let mut ps = WorldPlanner::new(
         NoiseSensitiveMockWorld::new(3, None),
@@ -372,9 +346,12 @@ fn f64_precision_overflow_padding_isolation_and_crn_invariance() {
     .unwrap();
     let _ = wp.plan_from_state(&nroot).unwrap();
     assert!(wp.warm_start_sequence().is_some());
-    wp.set_config(PlannerConfig::cem(2, 8, 3, 2).with_action_repeat(2)).unwrap();
-    assert!(wp.warm_start_sequence().is_none());
-    let _ = wp.plan_from_state(&nroot).unwrap();
-    wp.set_config(PlannerConfig::cem(3, 8, 3, 2).with_action_repeat(2)).unwrap();
-    assert!(wp.warm_start_sequence().is_none());
+    for cfg in [
+        PlannerConfig::cem(2, 8, 3, 2).with_action_repeat(2),
+        PlannerConfig::cem(3, 8, 3, 2).with_action_repeat(2),
+    ] {
+        wp.set_config(cfg).unwrap();
+        assert!(wp.warm_start_sequence().is_none());
+        let _ = wp.plan_from_state(&nroot).unwrap();
+    }
 }

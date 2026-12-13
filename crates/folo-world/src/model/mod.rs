@@ -9,8 +9,10 @@ mod memory;
 mod unet;
 pub mod value_head;
 
+use std::sync::Arc;
+
 use folo_core::{DType, Device, Tensor};
-use folo_nn::Module;
+use folo_nn::{Conv2d, Conv2dConfig, Linear, Module, RoPE2d};
 
 use crate::codec::{PIXEL_IDENTITY_CODEC, SpatialCodec};
 use crate::config::WorldModelConfig;
@@ -252,3 +254,143 @@ pub(crate) fn validate_latent_vae_pair(
     }
     Ok(((w as usize) / ds, (h as usize) / ds))
 }
+
+/// Helper module pairing an attention/transformer block with its shared [`RoPE2d`] tables for
+/// [`folo_nn::checkpoint_module`] so storage versions of both weights and RoPE buffers are tracked.
+pub(crate) struct BlockRopePair<B: Module> {
+    pub block: Arc<B>,
+    pub rope: Arc<RoPE2d>,
+}
+
+impl<B: Module> Module for BlockRopePair<B> {
+    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        f("block", self.block.as_ref());
+        f("rope", self.rope.as_ref());
+    }
+}
+
+/// Construct a zero-initialised [`Linear`] (`in_dim -> out_dim`) with bias and `requires_grad`.
+pub(crate) fn zero_linear(in_dim: usize, out_dim: usize) -> Result<Linear> {
+    Ok(Linear::from_tensors(
+        Tensor::zeros([out_dim, in_dim]).requires_grad_(),
+        Some(Tensor::zeros([out_dim]).requires_grad_()),
+    )?)
+}
+
+/// Construct a zero-initialised [`Conv2d`] matching `cfg` with bias and `requires_grad`.
+pub(crate) fn zero_conv2d(cfg: Conv2dConfig) -> Result<Conv2d> {
+    let k = cfg.kernel;
+    Ok(Conv2d::from_tensors(
+        cfg,
+        Tensor::zeros([cfg.out_channels, cfg.in_channels, k, k]).requires_grad_(),
+        Some(Tensor::zeros([cfg.out_channels]).requires_grad_()),
+    )?)
+}
+
+/// Validate `x_t`, `context`, spatial divisibility, and stateless memory rejection shared by
+/// [`FlowWorldModel`] and [`DiTWorldModel`], returning `(batch, h, w)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_xt_and_context(
+    x_t: &Tensor,
+    context: &Tensor,
+    c_z: usize,
+    expected_cc: usize,
+    align: usize,
+    align_label: impl std::fmt::Display,
+    stateless_has_memory: bool,
+    caller: &str,
+) -> Result<(usize, usize, usize)> {
+    let (b, cx, h, w) = x_t.dims4().map_err(|_| {
+        WorldError::Invalid(format!("{caller}: x_t must be [B, {c_z}, H, W], got {:?}", x_t.dims()))
+    })?;
+    if cx != c_z {
+        return Err(WorldError::Invalid(format!("{caller}: x_t must have {c_z} channels, got {cx}")));
+    }
+    if h < align || w < align || !h.is_multiple_of(align) || !w.is_multiple_of(align) {
+        return Err(WorldError::Invalid(format!(
+            "{caller}: spatial size {h}x{w} must be >= {align_label} and divisible by {align}"
+        )));
+    }
+    let (bc, cc, hc, wc) = context.dims4().map_err(|_| {
+        WorldError::Invalid(format!(
+            "{caller}: context must be [B, {expected_cc}, H, W], got {:?}",
+            context.dims()
+        ))
+    })?;
+    if (bc, cc, hc, wc) != (b, expected_cc, h, w) {
+        return Err(WorldError::Invalid(format!(
+            "{caller}: context shape [{bc}, {cc}, {hc}, {wc}] does not match expected [{b}, {expected_cc}, {h}, {w}]"
+        )));
+    }
+    if stateless_has_memory {
+        return Err(WorldError::Invalid(format!(
+            "{caller}: received memory tensor for stateless model (memory_channels = 0)"
+        )));
+    }
+    Ok((b, h, w))
+}
+
+macro_rules! impl_latent_world_model {
+    ($wrapper:ty, $field:ident, $child_name:literal, $inner:ty) => {
+        impl $wrapper {
+            /// Borrow the underlying [`crate::vae::WorldVae`] spatial codec.
+            pub fn vae(&self) -> &crate::vae::WorldVae {
+                &self.vae
+            }
+
+            /// Consume `self` and return the inner world model and [`crate::vae::WorldVae`].
+            pub fn into_parts(self) -> ($inner, crate::vae::WorldVae) {
+                (self.$field, self.vae)
+            }
+        }
+
+        impl folo_nn::Module for $wrapper {
+            fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn folo_nn::Module)) {
+                f($child_name, &self.$field);
+                f("vae", &self.vae);
+            }
+        }
+
+        impl crate::model::WorldModel for $wrapper {
+            fn config(&self) -> &crate::config::WorldModelConfig {
+                self.$field.config()
+            }
+
+            fn codec(&self) -> &dyn crate::codec::SpatialCodec {
+                &self.vae
+            }
+
+            fn supports_action_history(&self) -> bool {
+                self.$field.supports_action_history()
+            }
+
+            fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
+                self.$field.memory_shape(batch, latent_hw)
+            }
+
+            fn predict_velocity(
+                &self,
+                x_t: &folo_core::Tensor,
+                context: &folo_core::Tensor,
+                t: &folo_core::Tensor,
+                tau: &folo_core::Tensor,
+                action: &folo_core::Tensor,
+            ) -> crate::error::Result<crate::model::VelocityOutput> {
+                self.$field.predict_velocity(x_t, context, t, tau, action)
+            }
+
+            fn predict_velocity_with_memory(
+                &self,
+                x_t: &folo_core::Tensor,
+                context: &folo_core::Tensor,
+                t: &folo_core::Tensor,
+                tau: &folo_core::Tensor,
+                action: &folo_core::Tensor,
+                memory: Option<&folo_core::Tensor>,
+            ) -> crate::error::Result<crate::model::VelocityOutput> {
+                self.$field.predict_velocity_with_memory(x_t, context, t, tau, action, memory)
+            }
+        }
+    };
+}
+pub(crate) use impl_latent_world_model;

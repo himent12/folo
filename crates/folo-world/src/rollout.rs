@@ -2,7 +2,6 @@
 //! O(1) counterfactual state branching ([`RolloutState`]), and [`folo_gpu::ForwardPlans::run_many`]
 //! command-list replay for zero-upload GPU stepping.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,17 +12,18 @@ use folo_data::world::{Action, DoneFlag};
 use folo_gpu::ForwardPlans;
 
 use crate::batched_rollout::helpers::{
-    build_single_action_history, empty_batched_action_history, encode_context_rgb, init_batched_memory,
-    validate_action_history, validate_memory, validate_rollout_model, validate_state_context,
-    validate_step_memory,
+    PlanSlotKey, build_single_action_history, empty_batched_action_history, encode_context_rgb,
+    init_batched_memory, run_planned_rollout_step, validate_context_actions_len, validate_full_state,
+    validate_rollout_model,
 };
 use crate::codec::{
     images_to_context_tensor, neg_one_tensor_to_image, neg_one_tensor_to_image_checked, tensor_all_finite,
+    to_device_dtype,
 };
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
 use crate::model::{WorldModel, symexp_f32};
-use crate::sampler::{SampleConfig, canonical_f32_bits, sample_next_frame_from_noise_with_memory};
+use crate::sampler::SampleConfig;
 
 /// Snapshot of a [`RolloutEngine`]'s device-resident context buffer, action history ring, optional
 /// recurrent spatial memory state, step count, and Philox RNG stream.
@@ -179,7 +179,7 @@ pub struct RolloutEngine<W: WorldModel> {
     state: RolloutState,
     plans: ForwardPlans,
     plans_enabled: AtomicBool,
-    slot_masks: HashMap<([u64; 13], usize, usize), u8>,
+    slot_masks: HashMap<PlanSlotKey, u8>,
     externals: Vec<Tensor>,
     discrete_actions: Vec<Tensor>,
     device: Device,
@@ -278,14 +278,11 @@ impl<W: WorldModel> RolloutEngine<W> {
         context_actions: &[Action],
         seed: Option<u64>,
     ) -> Result<()> {
-        if context_actions.len() > frames.len().saturating_sub(1) {
-            return Err(WorldError::Invalid(format!(
-                "RolloutEngine::reset_frames_with_actions: got {} context_actions for {} frames (at most {} transitions between consecutive frames)",
-                context_actions.len(),
-                frames.len(),
-                frames.len().saturating_sub(1)
-            )));
-        }
+        validate_context_actions_len(
+            frames.len(),
+            context_actions.len(),
+            "RolloutEngine::reset_frames_with_actions",
+        )?;
         let cfg = self.model.config();
         let ctx_rgb =
             images_to_context_tensor(frames, cfg.context_len, cfg.image_size, self.device, self.dtype)?;
@@ -327,13 +324,7 @@ impl<W: WorldModel> RolloutEngine<W> {
                 "RolloutEngine::reset_tensor: shape [{b}, {c}, {h}, {w}] does not match [1, {expected_c}, _, _]"
             )));
         }
-        let mut ctx = context.contiguous()?;
-        if ctx.dtype() != self.dtype {
-            ctx = ctx.to_dtype(self.dtype)?;
-        }
-        if ctx.device() != self.device {
-            ctx = ctx.to_device(self.device)?;
-        }
+        let ctx = to_device_dtype(context.contiguous()?, self.device, self.dtype)?;
         let memory = init_batched_memory(&self.model, 1, [h, w], self.dtype, self.device)?;
         self.state = RolloutState {
             context: ctx,
@@ -353,30 +344,12 @@ impl<W: WorldModel> RolloutEngine<W> {
 
     /// Restore a previously snapshotted [`RolloutState`].
     pub fn restore_state(&mut self, state: RolloutState) -> Result<()> {
-        let cfg = self.model.config();
-        let expected_c = self.model.codec().latent_channels() * cfg.context_len;
-        let (h, w) = validate_state_context(
-            &state.context,
-            1,
-            expected_c,
-            self.device,
-            self.dtype,
-            "RolloutEngine::restore_state",
-        )?;
-        validate_action_history(
-            &state.action_history,
-            &cfg.action,
-            1,
-            cfg.context_len,
-            self.device,
-            self.dtype,
-            "RolloutEngine::restore_state",
-        )?;
-        validate_memory(
+        validate_full_state(
             &self.model,
+            &state.context,
+            &state.action_history,
             &state.memory,
             1,
-            [h, w],
             self.device,
             self.dtype,
             "RolloutEngine::restore_state",
@@ -397,10 +370,7 @@ impl<W: WorldModel> RolloutEngine<W> {
         let _ng = no_grad();
         with_autocast(false, || -> Result<RolloutStep> {
             let (_, _, h, w) = self.state.context.dims4()?;
-            let codec = self.model.codec();
-            let c_z = codec.latent_channels();
-            let is_pixel_identity = codec.is_pixel_identity();
-
+            let c_z = self.model.codec().latent_channels();
             let z0 = if cfg.deterministic_init {
                 Tensor::zeros_with([1, c_z, h, w], self.dtype, self.device)?
             } else {
@@ -408,179 +378,47 @@ impl<W: WorldModel> RolloutEngine<W> {
                     Rng::seed(folo_data::mix_seed(&[self.state.seed, self.state.rng_counter, 0x574F_524C]));
                 Tensor::randn_on([1, c_z, h, w], 0.0, 1.0, self.dtype, self.device, &mut step_rng)?
             };
-            let model_cfg = self.model.config();
-            let context_len = model_cfg.context_len;
-            let use_history = self.model.supports_action_history() && context_len > 1;
+            let use_history = self.model.supports_action_history() && self.model.config().context_len > 1;
             let action_tensor = self.prepare_action_tensor(action, use_history)?;
-            let has_rd = model_cfg.predict_reward_done;
-            let expected_mem_shape = self.model.memory_shape(1, [h, w]);
-            let has_memory = expected_mem_shape.is_some();
-            if has_memory != self.state.memory.is_some() {
-                return Err(WorldError::Invalid(format!(
-                    "RolloutEngine::step: state memory presence ({}) disagrees with model memory_shape ({expected_mem_shape:?})",
-                    self.state.memory.is_some()
-                )));
+            let out = run_planned_rollout_step(
+                &self.model,
+                &self.plans,
+                &mut self.slot_masks,
+                &self.externals,
+                &self.state.context,
+                &self.state.action_history,
+                self.state.memory.as_ref(),
+                &z0,
+                &action_tensor,
+                cfg,
+                1,
+                h,
+                w,
+                self.device,
+                self.dtype,
+                use_history,
+                true,
+                false,
+                false,
+                "RolloutEngine::step",
+            )?;
+            if let Some(ah) = out.next_action_history {
+                self.state.action_history = ah;
             }
-            let engine_device = self.device;
-            let engine_dtype = self.dtype;
-            let (sched_tag, sched_param_bits) = cfg.schedule.plan_key_parts();
-            let plan_key = [
-                cfg.solver.plan_tag(),
-                cfg.num_steps as u64,
-                canonical_f32_bits(cfg.cfg_scale) as u64,
-                canonical_f32_bits(cfg.context_noise_level) as u64,
-                u64::from(cfg.clamp_output),
-                sched_tag,
-                sched_param_bits,
-                canonical_f32_bits(cfg.cfg_rescale) as u64,
-                u64::from(cfg.deterministic_init),
-                context_len as u64,
-                u64::from(has_rd),
-                u64::from(use_history),
-                u64::from(has_memory),
-            ];
-            let slot_key = (plan_key, h, w);
-
-            let externals = &self.externals;
-            let list_ext = |f: &mut dyn FnMut(&Tensor)| {
-                for t in externals {
-                    f(t);
-                }
-            };
-
-            const SLOT_NEXT_CTX: u8 = 1 << 0;
-            const SLOT_RAW_LATENT: u8 = 1 << 1;
-            const SLOT_REWARD: u8 = 1 << 2;
-            const SLOT_DONE: u8 = 1 << 3;
-            const SLOT_NEXT_ACT_HIST: u8 = 1 << 4;
-            const SLOT_NEXT_MEMORY: u8 = 1 << 5;
-            let recorded_mask = Cell::new(None::<u8>);
-
-            let model = &self.model;
-            // Omit `self.state.action_history` from plan inputs when `!use_history` (`context_len == 1`
-            // or a single-action `WorldModel`), avoiding GPU buffer-aliasing rejections on repeated
-            // discrete actions and preserving the `[B]` / `[B, A]` action contract for custom models.
-            let mut active_inputs: Vec<&Tensor> = Vec::with_capacity(5);
-            active_inputs.push(&self.state.context);
-            active_inputs.push(&z0);
-            active_inputs.push(&action_tensor);
-            let hist_idx = if use_history {
-                let idx = active_inputs.len();
-                active_inputs.push(&self.state.action_history);
-                Some(idx)
-            } else {
-                None
-            };
-            let mem_idx = if let Some(ref mem) = self.state.memory {
-                let idx = active_inputs.len();
-                active_inputs.push(mem);
-                Some(idx)
-            } else {
-                None
-            };
-            let outs = self.plans.run_many::<WorldError>(&plan_key, &active_inputs, &list_ext, |ins| {
-                let full_action = if let Some(hi) = hist_idx {
-                    let tail = ins[hi].narrow(1, 1, context_len - 1)?;
-                    Tensor::cat(&[tail, ins[2].clone()], 1)?
-                } else {
-                    ins[2].clone()
-                };
-                let mem_in = mem_idx.map(|mi| ins[mi]);
-                let sampled = sample_next_frame_from_noise_with_memory(
-                    model,
-                    ins[0],
-                    &full_action,
-                    ins[1],
-                    mem_in,
-                    cfg,
-                )?;
-                let mut mask = 0u8;
-                let mut out = Vec::with_capacity(7);
-                let rgb_frame = if is_pixel_identity {
-                    sampled.frame.clone()
-                } else {
-                    model.codec().decode(&sampled.frame)?.mul_scalar(2.0)?.sub_scalar(1.0)?
-                };
-                out.push(rgb_frame);
-                if context_len > 1 {
-                    let tail = ins[0].narrow(1, c_z, c_z * (context_len - 1))?;
-                    let next_ctx = Tensor::cat(&[tail, sampled.frame], 1)?;
-                    out.push(next_ctx);
-                    mask |= SLOT_NEXT_CTX;
-                } else if !is_pixel_identity {
-                    out.push(sampled.frame);
-                    mask |= SLOT_NEXT_CTX;
-                }
-                if (is_pixel_identity && cfg.clamp_output) || (!is_pixel_identity && context_len > 1) {
-                    out.push(sampled.raw_frame);
-                    mask |= SLOT_RAW_LATENT;
-                }
-                if let Some(r) = sampled.reward {
-                    out.push(r);
-                    mask |= SLOT_REWARD;
-                }
-                if let Some(d) = sampled.done_logits {
-                    out.push(d);
-                    mask |= SLOT_DONE;
-                }
-                if use_history {
-                    out.push(full_action);
-                    mask |= SLOT_NEXT_ACT_HIST;
-                }
-                if let Some(next_mem) = validate_step_memory(
-                    expected_mem_shape,
-                    sampled.memory,
-                    engine_device,
-                    engine_dtype,
-                    "RolloutEngine::step",
-                )? {
-                    out.push(next_mem);
-                    mask |= SLOT_NEXT_MEMORY;
-                }
-                recorded_mask.set(Some(mask));
-                Ok(out)
-            })?;
-
-            let slot_mask = match recorded_mask.get() {
-                Some(m) => {
-                    self.slot_masks.insert(slot_key, m);
-                    m
-                }
-                None => self.slot_masks.get(&slot_key).copied().ok_or_else(|| {
-                    WorldError::Invalid(
-                        "RolloutEngine: missing cached output slot mask for replayed plan".into(),
-                    )
-                })?,
-            };
-
-            let mut iter = outs.into_iter();
-            let frame = iter.next().expect("frame output");
-            let next_context = if (slot_mask & SLOT_NEXT_CTX) != 0 {
-                iter.next().expect("shifted context output")
-            } else {
-                frame.clone()
-            };
-            let raw_latent = if (slot_mask & SLOT_RAW_LATENT) != 0 {
-                iter.next().expect("raw latent output")
-            } else if !is_pixel_identity {
-                next_context.clone()
-            } else {
-                frame.clone()
-            };
-            let reward_tensor = if (slot_mask & SLOT_REWARD) != 0 { iter.next() } else { None };
-            let done_logits = if (slot_mask & SLOT_DONE) != 0 { iter.next() } else { None };
-            if (slot_mask & SLOT_NEXT_ACT_HIST) != 0 {
-                self.state.action_history = iter.next().expect("shifted action history output");
+            if let Some(mem) = out.next_memory {
+                self.state.memory = Some(mem);
             }
-            if (slot_mask & SLOT_NEXT_MEMORY) != 0 {
-                self.state.memory = Some(iter.next().expect("next memory output"));
-            }
-
-            self.state.context = next_context;
+            self.state.context = out.next_context;
             self.state.step += 1;
             self.state.rng_counter += 1;
 
-            Ok(RolloutStep { frame, raw_latent, reward_tensor, done_logits, step: self.state.step })
+            Ok(RolloutStep {
+                frame: out.frames.expect("decoded frame output"),
+                raw_latent: out.raw_latents,
+                reward_tensor: out.reward_tensor,
+                done_logits: out.done_logits,
+                step: self.state.step,
+            })
         })
     }
 
@@ -614,7 +452,7 @@ impl<W: WorldModel> RolloutEngine<W> {
                 if vals.iter().any(|v| !v.is_finite()) {
                     return Err(WorldError::Invalid("continuous action contains non-finite value".into()));
                 }
-                let mut t = if use_history {
+                let t = if use_history {
                     let mut with_flag = Vec::with_capacity(*dim + 1);
                     with_flag.extend_from_slice(vals);
                     with_flag.push(1.0);
@@ -622,13 +460,7 @@ impl<W: WorldModel> RolloutEngine<W> {
                 } else {
                     Tensor::from_slice(vals, [1, *dim])?
                 };
-                if self.dtype != DType::F32 {
-                    t = t.to_dtype(self.dtype)?;
-                }
-                if !self.device.is_cpu() {
-                    t = t.to_device(self.device)?;
-                }
-                Ok(t)
+                to_device_dtype(t, self.device, self.dtype)
             }
             (cfg, act) => {
                 Err(WorldError::Invalid(format!("action {act:?} does not match model action config {cfg:?}")))

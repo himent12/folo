@@ -1,7 +1,6 @@
 //! Multi-step truncated BPTT unrolling and `SequenceBatch` unpacking helpers for [`super::WorldTrainer`].
 
 mod self_forcing;
-mod unpack;
 
 use folo_api::WorldLoss;
 use folo_core::rng::Rng;
@@ -9,13 +8,13 @@ use folo_core::{Device, Tensor, with_autocast};
 use folo_data::world::SequenceBatch;
 
 use self_forcing::{apply_bptt_self_forcing, select_bptt_sf_lanes};
-use unpack::unpack_batch_step;
 
 use crate::codec::to_device_dtype;
 use crate::config::WorldModelConfig;
 use crate::error::{Result, WorldError};
 use crate::flow::{FlowLossTensors, FlowObjective, apply_context_noise};
 use crate::model::WorldModel;
+use crate::train::batch::unpack_target_step;
 
 /// Per-microbatch options for [`compute_bptt_microbatch`].
 #[derive(Debug, Clone, Copy)]
@@ -78,7 +77,7 @@ pub(super) fn compute_bptt_microbatch<W: WorldModel + ?Sized>(
 
     for k in 0..bptt_steps {
         let (x1, mut ctx, act, rew, done) =
-            unpack_batch_step(batch, k, model_cfg, opts.has_rewards, opts.has_dones, device)?;
+            unpack_target_step(batch, k, model_cfg, opts.has_rewards, opts.has_dones, true, device)?;
 
         if let Some((prev_ctx, prev_act, prev_h_in)) = prev_step.take() {
             let prev_act_step = (k - 1) + model_cfg.context_len - 1;
@@ -308,7 +307,7 @@ mod tests {
         assert!(masked_vals[16..24].iter().all(|&v| v == 0.0), "lane 2 (Truncated) state must be zeroed");
 
         let (x1_1, ctx_1, act_1, _, _) =
-            unpack_batch_step(&batch, 1, &cfg, false, false, Device::Cpu).unwrap();
+            unpack_target_step(&batch, 1, &cfg, false, false, true, Device::Cpu).unwrap();
         let (fl1, _) = obj
             .compute_loss_tensors_with_memory_and_teacher(
                 &model,

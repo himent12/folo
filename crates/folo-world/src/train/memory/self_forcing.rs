@@ -6,7 +6,7 @@ use folo_data::world::SequenceBatch;
 
 use crate::error::Result;
 use crate::model::{WorldModel, match_dtype};
-use crate::train::batch::merge_selected_lanes;
+use crate::train::batch::{lane_indices_tensor, merge_selected_lanes, predict_self_forcing_frame};
 
 /// Deterministically select eligible non-boundary, unpadded batch lanes for BPTT Self-Forcing.
 pub(super) fn select_bptt_sf_lanes(
@@ -61,23 +61,29 @@ pub(super) fn apply_bptt_self_forcing<W: WorldModel + ?Sized>(
     let (in_ctx, in_act, in_h) = if all_selected {
         (prev_ctx.clone(), prev_act.clone(), prev_h_in.cloned())
     } else {
-        let sel_cpu = Tensor::from_slice(selected_lanes, [k_sel])?;
-        let sel_idx = if device.is_cpu() { sel_cpu } else { sel_cpu.to_device(device)? };
-        let c = prev_ctx.index_select(0, &sel_idx)?;
-        let a = prev_act.index_select(0, &sel_idx)?;
-        let h_sel = prev_h_in.map(|hm| hm.index_select(0, &sel_idx)).transpose()?;
-        (c, a, h_sel)
+        let idx = lane_indices_tensor(selected_lanes, device)?;
+        (
+            prev_ctx.index_select(0, &idx)?,
+            prev_act.index_select(0, &idx)?,
+            prev_h_in.map(|hm| hm.index_select(0, &idx)).transpose()?,
+        )
     };
-
-    let t_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
-    let tau_zero = Tensor::zeros_with([k_sel], DType::F32, device)?;
-    let z0 = Tensor::randn_on([k_sel, c_z, h, w], 0.0, 1.0, DType::F32, device, rng)?;
-    let pred =
-        model.predict_velocity_with_memory(&z0, &in_ctx, &t_zero, &tau_zero, &in_act, in_h.as_ref())?;
+    let x_self = predict_self_forcing_frame(
+        model,
+        &in_ctx,
+        &in_act,
+        in_h.as_ref(),
+        k_sel,
+        c_z,
+        h,
+        w,
+        None,
+        cfg.latent_space,
+        device,
+        rng,
+    )?;
 
     with_autocast(false, || -> Result<Tensor> {
-        let v_f32 = match_dtype(&pred.velocity, DType::F32)?;
-        let x_self = if cfg.latent_space { z0.add(&v_f32)? } else { z0.add(&v_f32)?.clamp(-1.0, 1.0)? };
         let next_last = if all_selected {
             x_self
         } else {

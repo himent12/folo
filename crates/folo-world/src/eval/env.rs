@@ -1,15 +1,12 @@
 //! Evaluation and counterfactual action-sensitivity probes against built-in environments.
 
 use folo_data::mix_seed;
-use folo_data::world::{
-    DoneFlag, EnvConfig, Policy, create_env, l1, mean_tracking_error, track_entities_by_color,
-    visibility_recall,
-};
+use folo_data::world::{EnvConfig, Policy, create_env};
 
 use super::accum::{HorizonAccum, RewardDoneAccum, StepTimer, pair_actions};
 use super::batched::{
     BatchedCorePool, EnvBatchAccum, evaluate_env_counterfactuals_batched, evaluate_env_episodes_batched,
-    warmup_env_prefix,
+    rollout_gt_counterfactual_pair, score_counterfactual_pair, warmup_env_prefix,
 };
 use super::{WorldEvalConfig, WorldEvalResult};
 use crate::config::WorldActionConfig;
@@ -48,18 +45,18 @@ pub(super) fn evaluate_env<W: WorldModel>(
     let mut pool =
         (cfg.eval_batch_size > 1).then(|| BatchedCorePool::new(cfg.sample, engine.plans_enabled()));
 
+    let mut batch_accum = EnvBatchAccum {
+        acc: &mut acc,
+        reward_acc: &mut reward_acc,
+        timer: &mut timer,
+        ent_err_sum: &mut ent_err_sum,
+        ent_err_n: &mut ent_err_n,
+        ent_vis_sum: &mut ent_vis_sum,
+        ent_vis_n: &mut ent_vis_n,
+    };
     if let Some(ref mut batch_pool) = pool
         && cfg.max_episodes > 1
     {
-        let mut batch_accum = EnvBatchAccum {
-            acc: &mut acc,
-            reward_acc: &mut reward_acc,
-            timer: &mut timer,
-            ent_err_sum: &mut ent_err_sum,
-            ent_err_n: &mut ent_err_n,
-            ent_vis_sum: &mut ent_vis_sum,
-            ent_vis_n: &mut ent_vis_n,
-        };
         evaluate_env_episodes_batched(engine.model(), batch_pool, env_name, &env_cfg, cfg, &mut batch_accum)?;
     } else {
         for ep_idx in 0..cfg.max_episodes {
@@ -86,49 +83,33 @@ pub(super) fn evaluate_env<W: WorldModel>(
                 &ctx_actions,
                 Some(mix_seed(&[cfg.seed, ep_idx as u64])),
             )?;
-
-            let mut pred_prev = ctx_last.clone();
-            let mut gt_prev = ctx_last.clone();
-            let mut gt_already_terminated = prefix_terminated;
+            let (mut pred_prev, mut gt_prev, mut gt_term) =
+                (ctx_last.clone(), ctx_last.clone(), prefix_terminated);
             for step_i in 0..h_steps {
                 let a = policy.act(env_name, &space, &cur_info, &mut pol_rng);
                 let gt = env.step(&a);
                 cur_info = gt.info.clone();
-
-                let t0 = timer.mark();
+                let t0 = batch_accum.timer.mark();
                 let pred = engine.step_with_config(&a, &cfg.sample)?;
                 let pred_checked = pred.frame_image_checked()?;
-                timer.record(t0);
-
-                if let Some(pred_img) = pred_checked {
-                    acc.add_step(step_i, &ctx_last, &pred_prev, &pred_img, &gt_prev, &gt.frame)?;
-                    if !gt.info.entities.is_empty() {
-                        let tracks =
-                            track_entities_by_color(&pred_img, &gt.info.entities, cfg.entity_color_tol);
-                        if let Some(err) = mean_tracking_error(&tracks) {
-                            ent_err_sum += err as f64;
-                            ent_err_n += 1;
-                        }
-                        ent_vis_sum += visibility_recall(&tracks) as f64;
-                        ent_vis_n += 1;
-                    }
-                    pred_prev = pred_img;
-                } else {
-                    acc.mark_non_finite(step_i);
-                    pred_prev = pred.frame_image()?;
-                }
-                reward_acc.record(
+                batch_accum.timer.record(t0);
+                let (is_finite, pred_img) = match pred_checked {
+                    Some(img) => (true, img),
+                    None => (false, pred.frame_image()?),
+                };
+                batch_accum.record_step(
+                    step_i,
+                    &ctx_last,
+                    &mut pred_prev,
+                    &mut gt_prev,
+                    &mut gt_term,
+                    is_finite,
+                    pred_img,
+                    gt,
                     pred.reward()?,
-                    gt.reward,
                     pred.done_checked()?,
-                    gt.done,
-                    gt_already_terminated,
-                );
-                if matches!(gt.done, DoneFlag::Terminated) {
-                    gt_already_terminated = true;
-                }
-
-                gt_prev = gt.frame;
+                    cfg.entity_color_tol,
+                )?;
             }
         }
     }
@@ -177,14 +158,7 @@ fn evaluate_env_counterfactuals<W: WorldModel>(
         )?;
 
         let (a1, a2) = pair_actions(&space, pair_idx);
-        let mut gt_env1 = env.clone_box();
-        let mut gt_env2 = env.clone_box();
-        let mut gt1 = Vec::with_capacity(cf_h);
-        let mut gt2 = Vec::with_capacity(cf_h);
-        for _ in 0..cf_h {
-            gt1.push(gt_env1.step(&a1).frame);
-            gt2.push(gt_env2.step(&a2).frame);
-        }
+        let (gt1, gt2) = rollout_gt_counterfactual_pair(env.as_ref(), &a1, &a2, cf_h);
 
         engine.reset_frames_with_actions(
             &ctx_frames,
@@ -192,52 +166,21 @@ fn evaluate_env_counterfactuals<W: WorldModel>(
             Some(mix_seed(&[cfg.seed, 0xCF02, pair_idx as u64])),
         )?;
         let branch = engine.fork_state();
-        let mut p1 = Vec::with_capacity(cf_h);
-        let mut pair_finite = true;
-        for _ in 0..cf_h {
-            match engine.step_with_config(&a1, &cfg.sample)?.frame_image_checked()? {
-                Some(img) => p1.push(img),
-                None => {
-                    pair_finite = false;
-                    break;
-                }
-            }
-        }
-        engine.restore_state(branch)?;
-        let mut p2 = Vec::with_capacity(cf_h);
-        if pair_finite {
+        let rollout_branch = |eng: &mut RolloutEngine<W>, act| -> Result<Option<Vec<folo_data::Image>>> {
+            let mut frames = Vec::with_capacity(cf_h);
             for _ in 0..cf_h {
-                match engine.step_with_config(&a2, &cfg.sample)?.frame_image_checked()? {
-                    Some(img) => p2.push(img),
-                    None => {
-                        pair_finite = false;
-                        break;
-                    }
+                match eng.step_with_config(act, &cfg.sample)?.frame_image_checked()? {
+                    Some(img) => frames.push(img),
+                    None => return Ok(None),
                 }
             }
-        }
-
-        let mut gdiv = 0.0;
-        for t in 0..cf_h {
-            gdiv += l1(&gt1[t], &gt2[t])?;
-        }
-        if gdiv > 0.0 {
-            eligible += 1;
-        }
-        if pair_finite {
-            let (mut l11, mut l22, mut l12, mut l21, mut pdiv) = (0.0, 0.0, 0.0, 0.0, 0.0);
-            for t in 0..cf_h {
-                l11 += l1(&p1[t], &gt1[t])?;
-                l22 += l1(&p2[t], &gt2[t])?;
-                l12 += l1(&p1[t], &gt2[t])?;
-                l21 += l1(&p2[t], &gt1[t])?;
-                pdiv += l1(&p1[t], &p2[t])?;
-            }
-            div_sum += pdiv / (cf_h as f64);
-            if gdiv > 0.0 && (l11 + l22) < (l12 + l21) {
-                matched += 1;
-            }
-        }
+            Ok(Some(frames))
+        };
+        let p1 = rollout_branch(engine, &a1)?;
+        engine.restore_state(branch)?;
+        let p2 = if p1.is_some() { rollout_branch(engine, &a2)? } else { None };
+        let preds = p1.as_deref().zip(p2.as_deref());
+        score_counterfactual_pair(&gt1, &gt2, preds, &mut eligible, &mut matched, &mut div_sum)?;
     }
 
     let acc = if eligible > 0 { (matched as f64 / eligible as f64) as f32 } else { 0.0 };
