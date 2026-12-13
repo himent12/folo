@@ -416,7 +416,7 @@ deterministically in `f64`:
 | `KeepVisible { class_name, bonus }` | `keep-visible:<class>[:bonus]` | `+bonus` whenever at least one instance of `class_name` is detected |
 | *(planner survival penalty)* | `survive[:weight]` | CLI shorthand adding `weight` (default `1.0`) to `terminal_penalty` on predicted `done_prob` |
 
-### Ranking discrete actions from the same state
+### Ranking actions from the same state
 
 Use `folo omni rl-train --ranked` with a trained detector when the right action depends on nearby objects.
 For example, an actor chasing a target can compare going left, going right and waiting from the same frame.
@@ -427,27 +427,44 @@ folo omni rl-train --ranked --weights ./runs/arena-omni/weights/best.folo --data
   --objective neural-reward --objective approach:player:star:0.55 --objective avoid:player:obstacle:0.16:0.25
 ```
 
-In Rust, pair `OmniActorCriticConfig::ranked_for_model` with `OmniRlTrainConfig::ranked()`.
-The preset uses a 128-wide actor, discrete Q critics, 48 branches, two imagined steps, discount 0.95
-and an imitation weight of 0.1. Use `--bc-weight 0` if the logged actions are unsuitable for imitation.
-Each group contains three distinct actions sampled uniformly without replacement, or both actions
-for a binary policy. The batch size must be a multiple of the group size. With the defaults, each
-update samples 16 real states in a game with at least three actions. Training keeps one replay
-priority per sampled state, averaging the absolute TD errors across its branches.
+In Rust, pair `OmniActorCriticConfig::ranked_for_model` with `OmniRlTrainConfig::ranked_for_model`.
+For either action space, the preset uses a 128-wide actor, 48 branches, two imagined steps and discount 0.95.
+The batch size must be a multiple of the group size. Each sampled state gets one replay
+priority, the mean absolute TD error across its branches.
 
-**How the comparison works.** After the first action, each branch follows the actor. The branches
-share world noise and use the same random quantile to sample their respective action distributions.
+**Discrete actions.** Each group tries three distinct first actions drawn uniformly without
+replacement, or both actions for a binary policy. The default batch covers 16 states in a game
+with at least three actions. The actor uses Q critics and an imitation weight of 0.1.
+Use `--bc-weight 0` when the replay actions are unsuitable for imitation.
+`OmniRlTrainConfig::ranked()` keeps these defaults.
+
+**Continuous controls.** Use the same `--ranked` flag with continuous weights and replay. The
+default batch covers 24 states. For each state, draw one standard normal vector `z` and try the
+two controls `u± = μ ± σ z` before applying tanh and mapping to the action bounds. Both samples
+have the policy's usual Gaussian distribution. Each pair tests opposite changes from the same
+mean, even when the controls have asymmetric bounds. The preset uses state-value critics and
+defaults to no imitation. Set `--bc-weight` explicitly to imitate the recorded actions.
+
+**How the comparison works.** After the first action, each branch follows the actor. Branches
+share world noise. At each later step, siblings use the same random quantile for discrete
+actions or the same standard normal vector for continuous controls. Each branch applies that
+draw to its own policy distribution.
 For branch `i`, let `G_i` be its discounted sum of predicted rewards, weighted by the probability of
 reaching each step. Only the configured objectives enter the comparison. We compute the labels
-before adding any exploration bonus, so critic disagreement cannot break a tie. The Q update
-keeps the curiosity bonus and its bootstrapped TD(λ) targets.
+before adding any exploration bonus, so critic disagreement cannot break a tie. The critic
+update keeps the curiosity bonus and its bootstrapped TD(λ) targets.
 
 - Compute `a_i = max(G_i - mean(G), 0)` within a group. Normalize the positive values to sum to one.
 - Let `d = max(G) - min(G)`. Weight the group by `d / (d + mean_batch(d) / 4)`. An exact tie gives
-  zero loss. An offset common to the group's returns or a positive rescaling of the whole batch
-  leaves these labels unchanged.
-- Minimize cross-entropy against the policy conditioned on the sampled actions. Add 0.05 times
-  the usual Expected-Q actor loss, including its entropy term, plus any configured imitation losses.
+  zero comparison loss. An offset common to the group's returns or a positive rescaling of the
+  whole batch leaves these labels unchanged.
+- Minimize cross-entropy over first actions. For discrete actions use the policy conditioned
+  on the sampled actions. For a continuous pair, use the two scores
+  `log π_new(u_i | s) - log π_rollout(u_i | s)`. The shared transformation to bounded controls
+  cancels in each log ratio. Both scores start at zero, so saturation near an action bound
+  cannot favor one control before the update.
+- Add 0.05 times the usual actor loss (Expected-Q for discrete actions, PPO by default for
+  continuous controls), including its entropy term, plus any configured imitation losses.
 
 **What the actor sees.** `--feature-mode relations` selects `OmniRlFeatureMode::ObjectRelations`.
 It keeps each class's position, spread and four quadrant means. The class map uses all three
@@ -483,12 +500,13 @@ learns the ranking objective. Call `set_actor_only(false)` to restore the defaul
 
 **Measure the policy.** Run `cargo bench -p folo-omni --bench omni_rl -- arena /path/to/arena-nano.folo`
 on an AMP-capable GPU. The benchmark also accepts `breakout` and `pong`. Supply a matching 64×64 pixel
-world with four context frames, discrete actions and no recurrent memory. It generates mixed-policy
-replay, trains both controllers with the same rollout budget and reports real episode returns as JSON.
+world with four context frames and no recurrent memory. The model selects the action space. The
+benchmark generates mixed-policy replay, trains both controllers with the same rollout budget and
+reports real episode returns as JSON.
 Evaluation uses 256 fresh starts with three common warm-up actions and up to 48 scored decisions.
 The controller receives only pixels. Environment rewards determine the score.
 
-In a local run on an RTX 4080 SUPER (optimized dev build, AMP and tensor cores), each game had one
+In a discrete run on an RTX 4080 SUPER (optimized dev build, AMP and tensor cores), each game had one
 frozen Nano world trained for 12 epochs with the joint objective. Four policy seeds shared the same
 256 evaluation starts (seed `1947421`). The baseline used `GeoSpatial`, SimNorm-8 and Expected-Q. Both methods had the
 same 128-unit width, 200 updates, 48 branches, two steps, 0.1 imitation weight, mixed replay with
@@ -504,6 +522,21 @@ Values are mean episode returns. The scripted expert sees simulator state. Ranki
 feature layout changed together, and the gains held for each of the four controller seeds. The
 test does not measure variation across world models. Median training time per 200 updates was
 17.2–19.3 s across games and methods, excluding preparation and evaluation.
+
+For continuous controls we trained a separate world per game with the same setup. Both actors
+used PPO, state-value critics and zero imitation weight. The baseline kept `GeoSpatial` with
+SimNorm-8. The ranked actor used mirrored pairs and `ObjectRelations` without SimNorm. Four
+controller seeds shared 256 starts (seed `8397177`). The replay still included expert actions.
+
+| Game | Uniform random | Matched PPO | Mirrored pairs | Scripted expert |
+| --- | ---: | ---: | ---: | ---: |
+| Arena | 0.36 | 0.28 | **4.45** | 4.73 |
+| Breakout | 0.58 | 0.99 | **2.57** | 2.87 |
+| Pong | −0.83 | −1.39 | **2.00** | 2.00 |
+
+The mean return improved for all 12 game and controller seed combinations. As in the discrete
+comparison, this measures the combined effect of the loss and representation on a fixed world
+per game. It does not isolate the benefit of pairing alone.
 
 ## CLI quickstart (`folo omni`)
 

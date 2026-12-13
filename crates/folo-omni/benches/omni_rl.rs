@@ -18,8 +18,10 @@ use folo_omni::{
     load_omni_weights,
 };
 use folo_test_support::TestDir;
+use folo_world::WorldActionConfig;
 
-const EVAL_SEED: u64 = 1_947_421;
+const DISCRETE_SEED: u64 = 1_947_421;
+const CONTINUOUS_SEED: u64 = 8_397_177;
 const BATCH: usize = 32;
 const N: usize = 256;
 const STEPS: u32 = 48;
@@ -65,10 +67,12 @@ fn fill(dst: &mut [f32], frame: &Image) {
 
 /// Greedy closed-loop evaluation. Reuse the previous P3 like the reflex runner.
 /// The controller receives only RGB, never the simulator's object positions.
-fn evaluate(game: &str, model: &FoloOmniModel, ac: &OmniActorCritic) -> Vec<f32> {
+fn evaluate(game: &str, model: &FoloOmniModel, ac: &OmniActorCritic, eval_seed: u64) -> Vec<f32> {
     let _ng = no_grad();
     let mut scores = vec![0.0; N];
-    let cfg = EnvConfig { resolution: [64, 64], fps: 15.0, max_steps: STEPS + 8, continuous: Some(false) };
+    let continuous = matches!(model.config().action, WorldActionConfig::Continuous { .. });
+    let cfg =
+        EnvConfig { resolution: [64, 64], fps: 15.0, max_steps: STEPS + 8, continuous: Some(continuous) };
     for (batch, totals) in scores.as_chunks_mut::<BATCH>().0.iter_mut().enumerate() {
         let mut envs: Vec<_> = (0..BATCH).map(|_| create_env(game, cfg.clone()).unwrap()).collect();
         let space = envs[0].action_space();
@@ -76,8 +80,8 @@ fn evaluate(game: &str, model: &FoloOmniModel, ac: &OmniActorCritic) -> Vec<f32>
         let mut pixels = vec![0.0; BATCH * CONTEXT * IMAGE];
         for (i, env) in envs.iter_mut().enumerate() {
             let id = (batch * BATCH + i) as u64;
-            let mut obs = env.reset(mix_seed(&[EVAL_SEED, 0x0A16_C105, id]));
-            let mut rng = Rng::derive(&[EVAL_SEED, 0x0A16_AA01, id]);
+            let mut obs = env.reset(mix_seed(&[eval_seed, 0x0A16_C105, id]));
+            let mut rng = Rng::derive(&[eval_seed, 0x0A16_AA01, id]);
             let mut warmup = ScriptedPolicy::new(PolicyKind::Random { sticky_prob: 0.2 });
             warmup.reset();
             for t in 0..CONTEXT - 1 {
@@ -129,6 +133,8 @@ fn compare(game: &str, weights: &Path) {
     assert_eq!(cfg.image_size, [64, 64]);
     assert_eq!(cfg.context_len, CONTEXT);
     assert!(!cfg.latent_space && cfg.memory_channels == 0, "use a pixel model without recurrent memory");
+    let continuous = matches!(cfg.action, WorldActionConfig::Continuous { .. });
+    let eval_seed = if continuous { CONTINUOUS_SEED } else { DISCRETE_SEED };
     model.to_device(device).unwrap();
     model.eval();
     let tmp = TestDir::new("omni-rl-bench");
@@ -139,7 +145,7 @@ fn compare(game: &str, weights: &Path) {
         resolution: [64, 64],
         fps: 15.0,
         max_steps: 32,
-        continuous: Some(false),
+        continuous: Some(continuous),
         policy: PolicyKind::Mixed { expert_prob: 0.45, sticky_prob: 0.25, edge_probe_prob: 0.15 },
         codec: FrameCodec::RawRgb24,
         seed: 42 ^ 0x0A11_DA7A,
@@ -150,7 +156,7 @@ fn compare(game: &str, weights: &Path) {
     let ds = open_world(tmp.path()).unwrap();
     // Match optimizer settings, imitation weight, rollout budget and evaluation starts.
     // Only the representation, SimNorm and action comparisons change.
-    let common = OmniRlTrainConfig::ranked();
+    let common = OmniRlTrainConfig::ranked_for_model(model.config());
     for seed in [42, 97, 103, 910] {
         for ranked in [false, true] {
             let arch = if ranked {
@@ -175,11 +181,11 @@ fn compare(game: &str, weights: &Path) {
             let training = start.elapsed().as_secs_f64();
             let actor = tr.actor_critic();
             actor.eval();
-            let scores = evaluate(game, &model, actor);
+            let scores = evaluate(game, &model, actor, eval_seed);
             let mean = scores.iter().sum::<f32>() / N as f32;
             println!(
                 "{}",
-                serde_json::json!({"game":game,"ranked":ranked,"seed":seed,"evaluation_seed":EVAL_SEED,
+                serde_json::json!({"game":game,"continuous":continuous,"ranked":ranked,"seed":seed,"evaluation_seed":eval_seed,
                 "mean_return":mean,"setup_s":setup,"training_s":training,"scores":scores})
             );
         }

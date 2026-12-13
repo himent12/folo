@@ -118,9 +118,11 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         validate_action_space_compat(&mcfg.action, &action_space, "OmniRlTrainer::from_episodes")?;
         if train_cfg.rank_actions {
             let group = train_cfg.action_group_size(&action_space);
-            if !actor_critic.config().use_q_critic || group < 2 {
+            if matches!(action_space, ActionSpace::Discrete { .. })
+                && (!actor_critic.config().use_q_critic || group < 2)
+            {
                 return Err(OmniError::Invalid(
-                    "ranked rollouts require a discrete Q critic and at least two actions".into(),
+                    "ranked discrete rollouts require a Q critic and at least two actions".into(),
                 ));
             }
             if !train_cfg.batch_size.is_multiple_of(group) {

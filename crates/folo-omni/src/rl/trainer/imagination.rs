@@ -138,11 +138,11 @@ impl<M: OmniModel> OmniRlTrainer<M> {
 
             for step_h in 0..h {
                 step_feats.push(cur_feats.clone());
-                let (actions, raw_u) = if group > 1 && step_h == 0 {
+                let (actions, raw_u) = if use_q_critic && group > 1 && step_h == 0 {
                     (ranking::proposals(b, self.action_space.size(), group, &mut self.rng), None)
                 } else {
                     let dist = with_autocast(false, || self.actor_critic.forward_actor(&cur_feats))?;
-                    dist.sample_grouped(&self.action_space, &mut self.rng, group)?
+                    dist.sample_grouped(&self.action_space, &mut self.rng, group, step_h == 0)?
                 };
                 if let Some(u) = raw_u {
                     step_raw_u.push(u.detach());
@@ -396,18 +396,19 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         }
 
         self.actor_critic.return_normalizer.update(&flat_returns)?;
-        let signal = if let Some(targets) = ranked_targets {
-            ActorSignal::Ranked { targets: to_dev_1d(targets, dev)?, group }
-        } else if use_q_critic {
-            ActorSignal::ExpectedQ
+        let ranking =
+            if let Some(targets) = ranked_targets { Some((to_dev_1d(targets, dev)?, group)) } else { None };
+        let advantages = if use_q_critic {
+            None
         } else {
             let mut adv =
                 self.actor_critic.return_normalizer.normalize_advantages(&flat_returns, &flat_v_target)?;
             if self.cfg.normalize_advantage_std {
                 whiten_in_place(&mut adv);
             }
-            ActorSignal::Advantages(to_dev_1d(adv, dev)?)
+            Some(to_dev_1d(adv, dev)?)
         };
+        let signal = ActorSignal { advantages, ranking };
 
         let returns_t = to_dev_1d(flat_returns, dev)?;
         let v_target_t = to_dev_1d(flat_v_target, dev)?;
