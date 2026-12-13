@@ -171,7 +171,11 @@ describe('Compare models', () => {
     click(q('button[aria-label^="Retry evaluation"]')!);
     await ready();
     expect(reads.mock.calls.map(([id]) => id)).toEqual(['m_shapes_n', 'm_shapes_s', 'm_shapes_n']);
-    expect(q('#model-scores .up')).toBeTruthy();
+    // A fresh evaluation verifies the AP delta. Older runs omit historical split counts.
+    expect(q('#model-ap .delta .no-value')).toBeNull();
+    expect(q('#model-ap .up, #model-ap .down')).toBeTruthy();
+    expect(q('#model-scores .up, #model-scores .down')).toBeNull();
+    expect(q('#model-scores')?.textContent).toContain('split unverified');
   });
 
   it('keeps evaluation results when another run prepends a checkpoint', async () => {

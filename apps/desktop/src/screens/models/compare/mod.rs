@@ -2,6 +2,8 @@
 //! AP deltas, and copy/save CSV & Markdown export.
 
 pub(crate) mod data;
+mod evaluation;
+mod table;
 #[cfg(test)]
 mod tests;
 
@@ -12,11 +14,10 @@ use folo_ui::{
     AnyElement, Context, Div, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
 };
 
-use super::groups::eval_set_with_report;
 use super::{
-    ModelDivExt, arch_badge, col, fmt_pair, model_eval, panel_col, row, row_rule, sm, sm_tnum, wrap_row,
+    ModelDivExt, arch_badge, col, fmt_pair, panel_col, row, row_rule, sm, sm_tnum, sm_wrap, wrap_row,
 };
-use crate::api::{Head, Model, ModelEval};
+use crate::api::{Head, Model};
 use crate::app::{FoloApp, Route, act, export_default_dir, picked_save};
 use crate::arch::ModelArch;
 use crate::controls::Btn;
@@ -24,19 +25,36 @@ use crate::screens::playground::write_export_bytes;
 use crate::screens::{loading_rows, page_header};
 use crate::theme::{Theme, radius, theme, ty};
 use crate::ui::*;
+pub(crate) use evaluation::ModelCompareState;
+use table::Comparison;
 
-pub use data::{
-    MODEL_COMPARE_MAX, ModelCompareState, build_model_compare_csv, build_model_compare_markdown,
-    build_per_class_rows, fmt_signed_delta, fmt_signed_delta2, model_compare_filename,
-    reconcile_compare_models, same_eval_set_with_evals,
+use data::{
+    MODEL_COMPARE_MAX, build_model_compare_csv, build_model_compare_markdown, fmt_signed_delta,
+    fmt_signed_delta2, model_compare_filename, reconcile_compare_models,
 };
 
 struct CompareExportInputs {
     models: Vec<Model>,
     archs: Vec<ModelArch>,
-    sets: Vec<String>,
-    evals: Vec<Option<ModelEval>>,
-    same: bool,
+    comparison: Comparison,
+}
+
+fn duplicate_names(all: &[Model]) -> std::collections::HashSet<&str> {
+    let mut seen = std::collections::HashSet::new();
+    all.iter().map(|m| m.name.as_str()).filter(|s| !seen.insert(*s)).collect()
+}
+
+fn disambiguate(chosen: &mut [Model], all: &[Model]) {
+    let duplicates = duplicate_names(all);
+    for model in chosen {
+        if duplicates.contains(model.name.as_str()) {
+            model.name = format!("{} · {}", model.id, model.name);
+        }
+    }
+}
+
+fn missing_delta(t: &Theme, slot: usize) -> Option<Div> {
+    (slot > 0).then(|| text(ty::XS, t.text_tertiary).w_fix(46.).text_right().child("—"))
 }
 
 fn delta_span(t: &Theme, d: f32, decimals: usize, dir: bool) -> Div {
@@ -48,7 +66,21 @@ fn delta_span(t: &Theme, d: f32, decimals: usize, dir: bool) -> Div {
     } else {
         t.danger_text
     };
-    text(ty::XS, ink).tnum().child(if decimals == 2 { fmt_signed_delta2(d) } else { fmt_signed_delta(d) })
+    text(ty::XS, ink).tnum().w_fix(46.).text_right().child(if decimals == 2 {
+        fmt_signed_delta2(d)
+    } else {
+        fmt_signed_delta(d)
+    })
+}
+
+// Keep enough room for the score and signed difference on a four-model laptop view.
+fn score_bar(t: &Theme, slot: usize, value: Option<f32>, count: usize, lead: f32) -> Option<Div> {
+    let width = match (count, lead < 150.) {
+        (2, _) => 96.,
+        (3, false) => 54.,
+        _ => return None,
+    };
+    Some(div().w_fix(width).child(progress(t, value?, t.chart_series[slot], 4.)))
 }
 
 fn compare_table_head(
@@ -83,9 +115,7 @@ impl FoloApp {
             self.model_compare.ids.retain(|id| id != &sid);
             self.model_compare.ids.insert(0, sid);
         }
-        if let Some(models) = self.store.models.ready().cloned() {
-            reconcile_compare_models(&mut self.model_compare.ids, &self.store, &models);
-        }
+        self.model_compare.from_filter = None;
         self.navigate(Route::ModelCompare, window, cx);
     }
 
@@ -112,39 +142,34 @@ impl FoloApp {
     }
 
     fn model_compare_export_inputs(&self) -> Option<CompareExportInputs> {
+        if !self.comparison_context_settled() {
+            return None;
+        }
         let all = self.store.models.ready()?;
         let mut ids = self.model_compare.ids.clone();
         reconcile_compare_models(&mut ids, &self.store, all);
-        let models: Vec<Model> =
+        let mut models: Vec<Model> =
             ids.iter().filter_map(|id| all.iter().find(|m| m.id == *id).cloned()).collect();
-        if models.is_empty() {
+        if models.len() < 2 || self.model_compare.pending() || ids != self.model_compare.ids {
             return None;
         }
-        let archs: Vec<ModelArch> = models.iter().map(|m| self.store.model_arch(m)).collect();
-        let evals: Vec<Option<ModelEval>> =
-            models.iter().map(|m| model_eval(&self.store, &m.id).cloned()).collect();
-        let sets: Vec<String> = models
-            .iter()
-            .zip(evals.iter())
-            .map(|(m, ev)| eval_set_with_report(&self.store, m, ev.as_ref()).label)
-            .collect();
-        let refs: Vec<&Model> = models.iter().collect();
-        let e_refs: Vec<Option<&ModelEval>> = evals.iter().map(Option::as_ref).collect();
-        let same = same_eval_set_with_evals(&self.store, &refs, &e_refs);
-        Some(CompareExportInputs { models, archs, sets, evals, same })
+        let archs = models.iter().map(|m| self.store.model_arch(m)).collect();
+        let refs = models.iter().collect::<Vec<_>>();
+        let comparison = Comparison::new(&self.store, &self.model_compare, &refs);
+        disambiguate(&mut models, all);
+        Some(CompareExportInputs { models, archs, comparison })
     }
 
     pub(super) fn export_model_compare(&mut self, md: bool, save: bool, cx: &mut Context<Self>) {
         let Some(inp) = self.model_compare_export_inputs() else {
-            self.toast(Tone::Neutral, "No models to compare yet", None, cx);
+            self.toast(Tone::Neutral, "Comparison is not ready yet", None, cx);
             return;
         };
         let m_refs: Vec<&Model> = inp.models.iter().collect();
-        let e_refs: Vec<Option<&ModelEval>> = inp.evals.iter().map(Option::as_ref).collect();
         let content = if md {
-            build_model_compare_markdown(&m_refs, &inp.archs, &inp.sets, &e_refs, inp.same)
+            build_model_compare_markdown(&m_refs, &inp.archs, &inp.comparison)
         } else {
-            build_model_compare_csv(&m_refs, &inp.archs, &inp.sets, &e_refs, inp.same)
+            build_model_compare_csv(&m_refs, &inp.archs, &inp.comparison)
         };
         if save {
             let (kind, ext) = if md { ("Markdown", "md") } else { ("CSV", "csv") };
@@ -203,9 +228,15 @@ impl FoloApp {
         .detach();
     }
 
+    fn comparison_context_settled(&self) -> bool {
+        (self.store.runs.ready().is_some() || self.store.runs.error().is_some())
+            && (self.store.datasets.ready().is_some() || self.store.datasets.error().is_some())
+    }
+
     pub fn model_compare_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx);
-        let all_models = self.store.models.ready().cloned();
+        let partial = self.store.runs.error().is_some() || self.store.datasets.error().is_some();
+        let all_models = self.store.models.ready().filter(|_| self.comparison_context_settled()).cloned();
         let back_btn = self
             .mctx(window, cx)
             .sec("model-cmp-back", "All models", Some("icons/arrow-left.svg"), |t, w, cx| {
@@ -215,23 +246,42 @@ impl FoloApp {
 
         let Some(all) = all_models else {
             let header = page_header(&t, "Compare models", "Loading…", vec![back_btn]);
-            if let Some(e) = self.store.models.error().cloned() {
-                let err = self.error_panel(&e, "model-cmp-retry", window, cx);
+            if let Some(e) = self
+                .store
+                .models
+                .error()
+                .or_else(|| self.store.runs.error())
+                .or_else(|| self.store.datasets.error())
+            {
+                let err = self.error_panel_for(
+                    Some("Could not load comparison details"),
+                    e,
+                    "model-cmp-retry",
+                    window,
+                    cx,
+                );
                 return self.page_frame(&t, header, err, cx);
             }
             return self.page_frame(&t, header, panel(&t).child(loading_rows(&t, "model-cmp", 4)), cx);
         };
 
+        if let Some(ids) = self.model_compare.from_filter.take() {
+            let candidates =
+                ids.iter().filter_map(|id| all.iter().find(|m| m.id == *id).cloned()).collect::<Vec<_>>();
+            self.model_compare.ids = data::default_compare_models(
+                &self.store,
+                &candidates,
+                candidates.first().filter(|_| candidates.len() == 1).map(|m| m.id.as_str()),
+            );
+        }
         reconcile_compare_models(&mut self.model_compare.ids, &self.store, &all);
-        let chosen: Vec<Model> = self
+        let mut chosen: Vec<Model> = self
             .model_compare
             .ids
             .iter()
             .filter_map(|id| all.iter().find(|m| m.id == *id).cloned())
             .collect();
-        for m in &chosen {
-            self.ensure_eval(&m.id, cx);
-        }
+        self.ensure_comparison(&chosen, cx);
 
         if chosen.len() < 2 {
             let header = page_header(
@@ -250,17 +300,19 @@ impl FoloApp {
             return self.page_frame(&t, header, empty, cx);
         }
 
+        disambiguate(&mut chosen, &all);
+        let off = self.model_compare.pending().then_some("Waiting for evaluations");
         let mut actions: Vec<AnyElement> = {
             let mut u = self.mctx(window, cx);
             [
                 ("model-cmp-copy-csv", "Copy CSV", Btn::Secondary, "icons/copy.svg", false, false),
                 ("model-cmp-save-csv", "Save CSV", Btn::Secondary, "icons/download.svg", false, true),
                 ("model-cmp-copy-md", "Copy Markdown", Btn::Secondary, "icons/file-text.svg", true, false),
-                ("model-cmp-save-md", "Save Markdown", Btn::Primary, "icons/download.svg", true, true),
+                ("model-cmp-save-md", "Save Markdown", Btn::Secondary, "icons/download.svg", true, true),
             ]
             .into_iter()
             .map(|(k, lbl, kind, ic, md, save)| {
-                u.btn(k, lbl, kind, Some(ic), move |t, _, cx| t.export_model_compare(md, save, cx))
+                u.opt(k, lbl, kind, Some(ic), off, move |t, _, cx| t.export_model_compare(md, save, cx))
                     .into_any_element()
             })
             .collect()
@@ -269,36 +321,81 @@ impl FoloApp {
         let header = page_header(
             &t,
             "Compare models",
-            format!("{} · baseline: {}", plural(chosen.len(), "model"), chosen[0].name),
+            format!("{} of {MODEL_COMPARE_MAX} selected · B to cycle baseline", chosen.len()),
             actions,
         );
 
         let refs: Vec<&Model> = chosen.iter().collect();
         let archs: Vec<ModelArch> = chosen.iter().map(|m| self.store.model_arch(m)).collect();
-        let eval_refs: Vec<Option<&ModelEval>> =
-            chosen.iter().map(|m| model_eval(&self.store, &m.id)).collect();
-        let same_set = same_eval_set_with_evals(&self.store, &refs, &eval_refs);
+        let comparison = Comparison::new(&self.store, &self.model_compare, &refs);
         let lead_w = if self.content_width(window) < 880. { 130. } else { 164. };
-        let summary_panel = self.model_compare_summary(&t, &chosen, &archs, &eval_refs, same_set, lead_w);
-        let per_class_panel = self.model_compare_per_class(&t, &chosen, &refs, &eval_refs, lead_w);
-        let chips = self.model_compare_chips(&t, &chosen, &archs, &all, window, cx);
+        let (summary_panel, details) = self.model_compare_summary(&t, &chosen, &archs, &comparison, lead_w);
+        let per_class_panel = self.model_compare_per_class(&t, &chosen, &comparison, lead_w, window, cx);
+        let chips = self.model_compare_chips(&t, &chosen, &archs, window, cx);
 
-        let caveat = (!same_set).then(|| {
+        let caveat = (!comparison.warnings.is_empty()).then(|| {
             row(8.)
                 .pad_xy(14., 10.)
                 .surface_box(t.warning_muted, t.warning_muted, radius::MD)
                 .child(icon("icons/triangle-alert.svg", 14., t.warning_solid))
-                .child(sm(
-                    t.warning_text,
-                    "Compared models come from different evaluation sets or unranked splits — compare mAP deltas with caution.",
+                .child(sm_wrap(t.warning_text, comparison.warnings.join(" ")).grow_min0())
+        });
+        let retry = partial.then(|| {
+            row(12.)
+                .child(
+                    sm_wrap(
+                        t.text_secondary,
+                        "Run or dataset details are unavailable. Check the score sources.",
+                    )
+                    .grow_min0(),
+                )
+                .child(self.mctx(window, cx).sec(
+                    "model-cmp-retry",
+                    "Retry",
+                    Some("icons/refresh-cw.svg"),
+                    |app, _, cx| app.retry_all(cx),
                 ))
         });
         self.page_frame(
             &t,
             header,
-            col(16.).child(chips).children(caveat).child(summary_panel).child(per_class_panel),
+            col(16.)
+                .child(chips)
+                .children(retry)
+                .children(caveat)
+                .child(summary_panel)
+                .child(per_class_panel)
+                .child(details),
             cx,
         )
+    }
+
+    /// Options in the same order as the visible menu. Each slot owns its current model.
+    pub(crate) fn comparison_options(&self, slot: Option<usize>) -> Vec<&Model> {
+        let Some(all) = self.store.models.ready() else { return Vec::new() };
+        let current = slot.and_then(|i| self.model_compare.ids.get(i));
+        all.iter().filter(|m| current == Some(&m.id) || !self.model_compare.ids.contains(&m.id)).collect()
+    }
+
+    fn comparison_labels(&self, candidates: &[&Model]) -> Vec<(SharedString, Option<SharedString>)> {
+        let all = self.store.models.ready().map(Vec::as_slice).unwrap_or_default();
+        let duplicates = duplicate_names(all);
+        candidates
+            .iter()
+            .map(|m| {
+                let arch = self.store.model_arch(m).as_str();
+                let detail = m
+                    .metrics
+                    .as_ref()
+                    .map_or_else(|| arch.into(), |x| format!("{arch} · mAP {}", f3(x.map50_95)));
+                let title = if duplicates.contains(m.name.as_str()) {
+                    format!("{} · {}", m.id, m.name)
+                } else {
+                    m.name.clone()
+                };
+                (title.into(), Some(detail.into()))
+            })
+            .collect()
     }
 
     fn model_compare_chips(
@@ -306,15 +403,43 @@ impl FoloApp {
         t: &Theme,
         chosen: &[Model],
         archs: &[ModelArch],
-        all: &[Model],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        const SLOT_KEYS: [&str; MODEL_COMPARE_MAX] =
+            ["model-cmp-slot-0", "model-cmp-slot-1", "model-cmp-slot-2", "model-cmp-slot-3"];
         let can_remove = chosen.len() > 2;
         let mut bar = wrap_row(8.);
 
         for (slot, (m, &arch)) in chosen.iter().zip(archs).enumerate() {
             let is_base = slot == 0;
+            let candidates = self.comparison_options(Some(slot));
+            let picker = if candidates.len() > 1 {
+                let index = candidates.iter().position(|c| c.id == m.id).unwrap_or(0);
+                let ids: Vec<_> = candidates.iter().map(|c| c.id.clone()).collect();
+                let selected = m.id.clone();
+                let menu = self.select(
+                    SLOT_KEYS[slot],
+                    m.name.clone().into(),
+                    self.comparison_labels(&candidates),
+                    index,
+                    window,
+                    cx,
+                    Rc::new(move |app, i, _, cx| {
+                        if let Some(id) = ids.get(i)
+                            && app.model_compare.ids.get(slot) == Some(&selected)
+                            && !app.model_compare.ids.contains(id)
+                            && app.store.model(id).is_some()
+                        {
+                            app.model_compare.ids[slot].clone_from(id);
+                            cx.notify();
+                        }
+                    }),
+                );
+                div().w(px(if chosen.len() >= 3 { 138. } else { 188. })).child(menu)
+            } else {
+                sm(t.text_primary, m.name.clone()).med().max_w(px(180.)).ellipsis()
+            };
             let (open_btn, base_btn, rm_btn) = {
                 let mut u = self.mctx(window, cx);
                 let mid_open = m.id.clone();
@@ -326,9 +451,9 @@ impl FoloApp {
                 );
                 let base_btn = (!is_base).then(|| {
                     let mid_base = m.id.clone();
-                    u.sec(&format!("model-cmp-base-{}", m.id), "Baseline", None, move |t, w, cx| {
+                    u.sec(&format!("model-cmp-base-{}", m.id), "Set baseline", None, move |t, w, cx| {
                         t.model_compare_make_baseline(&mid_base, cx);
-                        w.focus(&t.fh(format!("model-cmp-open-{mid_base}"), cx));
+                        t.focus_key_and_reveal(&format!("model-cmp-open-{mid_base}"), w, cx);
                     })
                 });
                 let rm_btn = can_remove.then(|| {
@@ -356,29 +481,19 @@ impl FoloApp {
                 row(8.)
                     .pad_xy(10., 6.)
                     .surface_box(t.bg_raised, if is_base { t.accent_line } else { t.line_subtle }, radius::MD)
-                    .child(sm(t.text_primary, m.name.clone()).med().max_w(px(180.)).ellipsis())
-                    .child(arch_badge(t, arch))
-                    .when(is_base, |d| d.child(badge(t, "baseline", Tone::Accent)))
+                    .child(picker)
+                    .when(chosen.len() == 2, |d| d.child(arch_badge(t, arch)))
+                    .when(is_base, |d| d.child(badge(t, "Baseline", Tone::Accent)))
                     .children(base_btn)
                     .child(open_btn)
                     .children(rm_btn),
             );
         }
 
-        let candidates: Vec<&Model> = all.iter().filter(|m| !chosen.iter().any(|c| c.id == m.id)).collect();
+        let candidates = self.comparison_options(None);
         if chosen.len() < MODEL_COMPARE_MAX && !candidates.is_empty() {
             let cand_ids: Vec<String> = candidates.iter().map(|c| c.id.clone()).collect();
-            let options: Vec<(SharedString, Option<SharedString>)> = candidates
-                .iter()
-                .map(|c| {
-                    let arch = self.store.model_arch(c).as_str();
-                    let detail = c
-                        .metrics
-                        .as_ref()
-                        .map_or_else(|| arch.into(), |x| format!("{arch} · mAP {}", f3(x.map50_95)));
-                    (c.name.clone().into(), Some(detail.into()))
-                })
-                .collect();
+            let options = self.comparison_labels(&candidates);
             let adder = self.select(
                 "model-cmp-add",
                 "Add model…".into(),
@@ -397,7 +512,7 @@ impl FoloApp {
                     }
                 }),
             );
-            bar = bar.child(div().w(px(220.)).child(adder));
+            bar = bar.child(div().w(px(if chosen.len() >= 3 { 132. } else { 220. })).child(adder));
         }
         bar.into_any_element()
     }
@@ -407,10 +522,13 @@ impl FoloApp {
         t: &Theme,
         chosen: &[Model],
         archs: &[ModelArch],
-        evals: &[Option<&ModelEval>],
-        same_set: bool,
+        comparison: &Comparison,
         lead_w: f32,
-    ) -> AnyElement {
+    ) -> (AnyElement, AnyElement) {
+        let same_set = !self.model_compare.pending()
+            && comparison.warnings.is_empty()
+            && chosen[0].run_id.is_some()
+            && chosen.iter().all(|m| m.run_id == chosen[0].run_id);
         let row_frame = |label: &'static str, cells: Vec<AnyElement>| {
             let mut r = row_rule(t, 12.)
                 .min_h(px(36.))
@@ -444,40 +562,47 @@ impl FoloApp {
                         }
                         None => sm(t.text_tertiary, "—"),
                     };
-                    let delta =
-                        (i > 0).then(|| val.zip(base)).flatten().map(|(v, b)| delta_span(t, v - b, d, dir));
-                    div().flex().items_baseline().gap(px(6.)).child(main).children(delta).into_any_element()
+                    let delta = (i > 0)
+                        .then(|| val.zip(base))
+                        .flatten()
+                        .map(|(v, b)| delta_span(t, v - b, d, dir && same_set))
+                        .or_else(|| missing_delta(t, i));
+                    row(8.)
+                        .children(score_bar(t, i, val.filter(|_| dir), chosen.len(), lead_w))
+                        .child(main)
+                        .children(delta)
+                        .into_any_element()
                 })
                 .collect()
         };
 
         let mut p = panel_col(t)
             .overflow_hidden()
-            .child(panel_header(t, "Summary metrics"))
+            .child(panel_header(t, "Saved metrics"))
             .child(compare_table_head(t, lead_w, "Metric", true, chosen))
             .child(row_frame(
-                "Architecture",
-                archs
+                "Score source",
+                comparison
+                    .saved
                     .iter()
-                    .map(|&ma| {
-                        row(6.)
-                            .child(sm(t.text_primary, ma.as_str()).font_family(crate::theme::MONO))
-                            .when(ma.is_v2(), |d| d.child(badge(t, "v2", Tone::Accent)))
-                            .into_any_element()
-                    })
+                    .map(|label| sm_wrap(t.text_secondary, label.clone()).into_any_element())
                     .collect(),
+            ));
+        for (label, extract, d, hi, dir) in data::SUMMARY_METRICS {
+            p = p.child(row_frame(label, metric_cells(extract, d, hi, dir)));
+        }
+        let summary = p.into_any_element();
+        let mut p = panel_col(t)
+            .overflow_hidden()
+            .child(panel_header(t, "Model details"))
+            .child(compare_table_head(t, lead_w, "Detail", false, chosen))
+            .child(row_frame(
+                "Architecture",
+                archs.iter().map(|ma| sm(t.text_primary, ma.as_str()).into_any_element()).collect(),
             ))
             .child(row_frame(
-                "Evaluation set",
-                chosen
-                    .iter()
-                    .zip(evals)
-                    .map(|(m, &ev)| {
-                        sm(t.text_secondary, eval_set_with_report(&self.store, m, ev).label)
-                            .ellipsis()
-                            .into_any_element()
-                    })
-                    .collect(),
+                "Family",
+                archs.iter().map(|ma| sm(t.text_secondary, ma.family.label()).into_any_element()).collect(),
             ))
             .child(tnum_row("Input size", |m| format!("{} px", m.imgsz)))
             .child(row_frame(
@@ -497,77 +622,109 @@ impl FoloApp {
         ] {
             p = p.child(tnum_row(label, f));
         }
-        for (label, extract, d, hi, dir) in data::SUMMARY_METRICS {
-            p = p.child(row_frame(label, metric_cells(extract, d, hi, dir)));
-        }
-        p.into_any_element()
+        (summary, p.into_any_element())
     }
 
     fn model_compare_per_class(
         &self,
         t: &Theme,
         chosen: &[Model],
-        refs: &[&Model],
-        eval_refs: &[Option<&ModelEval>],
+        comparison: &Comparison,
         lead_w: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
-        let any_loading = chosen.iter().any(|m| self.store.evals.get(&m.id).is_some_and(|l| l.is_loading()));
-        let any_failed =
-            chosen.iter().any(|m| self.store.evals.get(&m.id).is_some_and(|l| l.error().is_some()));
-        let rows = build_per_class_rows(refs, eval_refs);
-        let status_hint = if any_loading {
-            "AP50-95 · signed Δ vs baseline · loading evals…"
-        } else if any_failed {
-            "AP50-95 · signed Δ vs baseline · some evals failed to load"
-        } else {
-            "AP50-95 · signed Δ vs baseline"
-        };
-        let mut p = panel_col(t).overflow_hidden().child(panel_header(t, "Per-class AP deltas").child(sm(
-            if any_failed && !any_loading { t.warning_text } else { t.text_tertiary },
-            status_hint,
-        )));
-
-        if rows.is_empty() {
-            let empty = if any_loading {
+        let ap50 = self.model_compare.ap50;
+        let selector = self.mctx(window, cx).seg(
+            "model-cmp-ap",
+            &["AP50-95", "AP50"],
+            usize::from(ap50),
+            |app, i, _| app.model_compare.ap50 = i == 1,
+        );
+        let header = panel_header(t, "Per-class AP").child(selector);
+        let mut p = panel_col(t)
+            .overflow_hidden()
+            .child(header)
+            .child(compare_table_head(t, lead_w, "Class", false, chosen));
+        let mut source =
+            row_rule(t, 12.).py(px(8.)).child(div().w_fix(lead_w).child(sm(t.text_secondary, "Evaluation")));
+        for (slot, m) in chosen.iter().enumerate() {
+            let failed = self.model_compare.reply(&m.id).is_some_and(|l| l.error().is_some());
+            let mut cell = col(4.).grow_min0().items_end().child(sm_wrap(
+                if failed { t.warning_text } else { t.text_secondary },
+                comparison.current[slot].clone(),
+            ));
+            if failed {
+                let id = m.id.clone();
+                cell = cell.child(self.mctx(window, cx).retry(
+                    &format!("model-cmp-retry-{id}"),
+                    move |app, w, cx| {
+                        if app
+                            .model_compare
+                            .reply(&id)
+                            .and_then(|r| r.error())
+                            .is_some_and(|e| e.code == "model_not_found")
+                        {
+                            app.model_compare.clear_reports();
+                            app.retry_models(cx);
+                            w.focus(&app.fh("model-cmp-back", cx));
+                        } else if let Some(model) = app.store.model(&id).cloned() {
+                            app.read_comparison(&model, cx);
+                            w.focus(&app.fh(format!("model-cmp-open-{id}"), cx));
+                        }
+                    },
+                ));
+            }
+            source = source.child(cell);
+        }
+        p = p.child(source);
+        if comparison.rows.is_empty() {
+            let empty = if self.model_compare.pending() {
                 loading_rows(t, "model-cmp-pc", 4)
             } else {
-                let (title, desc, tone) = if any_failed {
-                    (
-                        "Couldn't load per-class evaluation",
-                        "Evaluation reports for the selected models failed to load from the server.",
-                        Tone::Warning,
-                    )
-                } else {
-                    (
-                        "No per-class evaluation yet",
-                        "Per-class AP deltas appear once models have saved evaluation reports.",
-                        Tone::Neutral,
-                    )
-                };
-                empty_state(t, "icons/bar-chart-3.svg", title, desc, tone)
+                empty_state(
+                    t,
+                    "icons/bar-chart-3.svg",
+                    "No per-class scores available",
+                    "Only classes with labeled examples in the evaluation split have scores.",
+                    Tone::Neutral,
+                )
             };
             return p.child(empty).into_any_element();
         }
-
-        p = p.child(compare_table_head(t, lead_w, "Class", false, chosen));
-        for pc in rows {
+        for pc in &comparison.rows {
             let mut r = row_rule(t, 12.)
                 .min_h(px(34.))
                 .py(px(6.))
-                .child(div().w_fix(lead_w).child(sm(t.text_primary, pc.name).ellipsis()));
+                .child(div().w_fix(lead_w).child(sm_wrap(t.text_primary, pc.name.clone())));
+            let pick = |(avg, half): (f32, f32)| if ap50 { half } else { avg };
+            let base = pc.cells[0].map(pick);
             for (i, cell) in pc.cells.iter().enumerate() {
-                let main = match cell {
-                    Some((ap, _)) => sm_tnum(t.text_primary, f3(*ap)),
+                let score = cell.map(pick);
+                let main = match score {
+                    Some(ap) => sm_tnum(t.text_primary, f3(ap)),
                     None => sm(t.text_tertiary, "—"),
                 };
-                let delta = pc.deltas_50_95.get(i).copied().flatten().map(|d| delta_span(t, d, 3, true));
+                let delta = score
+                    .zip(base)
+                    .filter(|_| i > 0 && comparison.comparable[i])
+                    .map(|(v, b)| {
+                        delta_span(
+                            t,
+                            v - b,
+                            3,
+                            !self.model_compare.pending() && comparison.warnings.is_empty(),
+                        )
+                    })
+                    .or_else(|| missing_delta(t, i));
                 r = r.child(
                     div()
                         .grow_min0()
                         .flex()
-                        .items_baseline()
+                        .items_center()
                         .justify_end()
-                        .gap(px(6.))
+                        .gap(px(8.))
+                        .children(score_bar(t, i, score, chosen.len(), lead_w))
                         .child(main)
                         .children(delta),
                 );

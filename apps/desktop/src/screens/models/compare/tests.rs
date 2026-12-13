@@ -1,11 +1,14 @@
 //! Deterministic unit and headless UI tests for side-by-side Model Compare (`Route::ModelCompare`)
 //! and CSV / Markdown comparison export.
 
+use super::data::same_eval_set_with_evals;
+use super::evaluation::Evaluation;
 use super::*;
 use crate::api::mock::MockBackend;
 use crate::api::{Arch, Backend, ClassMetrics, Head, Model, ModelEval, ModelMetrics, ModelSource, Split};
 use crate::app::test_helpers::AppHarness;
 use crate::arch::ModelArch;
+use crate::store::{Load, Store};
 
 fn sample_model(id: &str, name: &str, arch: Arch, map50_95: f32, map50: f32) -> Model {
     let base = MockBackend::new(4200, true).models().unwrap().remove(0);
@@ -27,6 +30,14 @@ fn sample_model(id: &str, name: &str, arch: Arch, map50_95: f32, map50: f32) -> 
         source: None,
         ..base
     }
+}
+
+fn reported(mut report: ModelEval, id: &str, revision: &str) -> Evaluation {
+    report.dataset_id = Some(id.into());
+    report.dataset_name = Some("shapes".into());
+    report.split = Some(Split::Val);
+    report.split_fallback = None;
+    Evaluation { report, revision: Some(revision.into()) }
 }
 
 fn sample_eval(pairs: &[(u32, f32, f32)]) -> ModelEval {
@@ -67,43 +78,48 @@ fn csv_markdown_exports_and_eval_provenance_rules() {
     let ea = sample_eval(&[(0, 0.650, 0.880), (1, 0.750, 0.920)]);
     let eb = sample_eval(&[(0, 0.700, 0.910), (1, 0.730, 0.900), (2, 0.600, 0.800)]);
     let archs = [ModelArch::v1(Arch::N), ModelArch::v2(Arch::N)];
-    let csv = build_model_compare_csv(
-        &[&a, &b],
-        &archs,
-        &["shapes".into(), "shapes".into()],
-        &[Some(&ea), Some(&eb)],
-        true,
-    );
+    let api = MockBackend::new(4200, true);
+    let mut store = Store::new(std::sync::Arc::new(MockBackend::new(4200, true)));
+    (store.runs, store.datasets) = (Load::Ready(api.runs().unwrap()), Load::Ready(api.datasets().unwrap()));
+    let run = store
+        .runs
+        .ready()
+        .unwrap()
+        .iter()
+        .find(|r| store.dataset_summary(&r.config.dataset_id).is_some_and(|d| d.splits.val > 0))
+        .unwrap();
+    a.run_id = Some(run.id.clone());
+    b.run_id.clone_from(&a.run_id);
+    let ea = reported(ea, &run.config.dataset_id, "r1");
+    let mut eb = reported(eb, &run.config.dataset_id, "r1");
+    let build = |peer: &Evaluation| Comparison::from_evaluations(&store, &[&a, &b], &[Some(&ea), Some(peer)]);
+    let csv = build_model_compare_csv(&[&a, &b], &archs, &build(&eb));
     assert!(
         csv.contains("\r\n")
             && !csv.contains("Evaluation caveat")
             && csv.lines().next().unwrap().contains("'=CMD(")
     );
     for needle in [
-        "per_class_ap50_95,'=circle,0.650,0.700,+0.050",
-        "per_class_ap50_95,square,0.750,0.730,-0.020",
-        "per_class_ap50_95,star,,0.600,",
+        "summary,Model ID,m_a,m_b,",
+        "per_class_ap50_95,'=circle,0.65,0.7,",
+        "per_class_ap50_95,square,0.75,0.73,",
+        "per_class_ap50_95,star,,0.6,",
         "summary,Architecture,folo-n,folo2-n,",
-        "summary,mAP50-95,0.700,0.742,+0.042",
+        "summary,mAP50-95,0.7,0.742,",
     ] {
         assert!(csv.contains(needle), "missing {needle:?}");
     }
-    let mixed_csv = build_model_compare_csv(
-        &[&a, &b],
-        &archs,
-        &["Validation split of shapes".into(), "Training split of shapes".into()],
-        &[Some(&ea), Some(&eb)],
-        false,
-    );
-    assert_eq!(
-        mixed_csv
-            .split("\r\n")
-            .find(|l| l.starts_with("summary,Evaluation caveat,"))
-            .unwrap()
-            .matches(',')
-            .count(),
-        4
-    );
+    assert!(csv.contains(&format!("summary,mAP50-95,0.7,0.742,{}\r\n", 0.742_f32 - 0.7)));
+    assert!(csv.contains(&format!("per_class_ap50_95,square,0.75,0.73,{}\r\n", 0.73_f32 - 0.75)));
+    assert!(csv.contains("split unverified"));
+    eb.revision = Some("r2".into());
+    let mixed_csv = build_model_compare_csv(&[&a, &b], &archs, &build(&eb));
+    assert!(mixed_csv.contains("per_class_ap50_95,'=circle,0.65,0.7,\r\n"));
+    assert!(!mixed_csv.contains("0.65,0.7,0.05"));
+    // A comma inside the note belongs to its quoted cell. Both remaining cells stay blank.
+    assert!(mixed_csv.lines().any(|line| {
+        line == r#"summary,Evaluation caveat,"Per-class differences require the same dataset revision, split and image count.",,"#
+    }));
 
     // Markdown escaping & tables.
     let mut ma = sample_model("m_a", "base | [v1](http://x)", Arch::S, 0.624, 0.874);
@@ -114,15 +130,18 @@ fn csv_markdown_exports_and_eval_provenance_rules() {
     let md = build_model_compare_markdown(
         &[&ma, &mb],
         &[ModelArch::v1(Arch::S), ModelArch::v2(Arch::S)],
-        &["shapes-hard".into(), "shapes-hard".into()],
-        &[Some(&ema), Some(&emb)],
-        false,
+        &Comparison::from_evaluations(
+            &store,
+            &[&ma, &mb],
+            &[Some(&reported(ema, "a", "r1")), Some(&reported(emb, "b", "r1"))],
+        ),
     );
     for needle in [
         "base \\| \\[v1\\]\\(http://x\\)",
         "cand v2\\_\\`test\\`",
         "part \\[left\\]\\(right\\) \\| \\*a\\*",
         "different datasets",
+        "| Model ID | m\\_a | m\\_b | — |",
         "| mAP50-95 | 0.624 | 0.660 | +0.036 |",
     ] {
         assert!(md.contains(needle), "missing {needle:?}");
@@ -130,8 +149,6 @@ fn csv_markdown_exports_and_eval_provenance_rules() {
 
     // Eval provenance split labels and mixed-source caveat.
     use crate::screens::models::groups::eval_set_with_report;
-    use crate::store::Store;
-    let store = Store::new(std::sync::Arc::new(MockBackend::new(4200, true)));
     let (mut ra, mut rb) = (
         sample_model("m_run_a", "run-a", Arch::N, 0.70, 0.90),
         sample_model("m_run_b", "run-b", Arch::N, 0.75, 0.92),
@@ -171,6 +188,14 @@ fn model_compare_screen_opens_switches_baseline_and_copies_csv_and_markdown() {
     let mut h = AppHarness::open();
     h.drive_settle(|this, w, cx| this.open_model_compare(Some("m_7c12".into()), w, cx));
     h.assert_keys(&["model-cmp-copy-csv", "model-cmp-save-csv", "model-cmp-copy-md", "model-cmp-save-md"]);
+    h.focus("model-cmp-ap");
+    h.press_settle("right");
+    h.check(|t| t.model_compare.ap50);
+    let initial = h.read(|t| t.model_compare.ids.clone());
+    h.press_settle("b");
+    h.check(|t| t.model_compare.ids[0] == initial[1]);
+    h.assert_focused(&format!("model-cmp-open-{}", initial[1]));
+    h.press_settle("b");
     h.drive(|this, _, cx| {
         assert_eq!(
             (this.route.clone(), this.model_compare.ids.first().map(String::as_str)),
@@ -182,12 +207,113 @@ fn model_compare_screen_opens_switches_baseline_and_copies_csv_and_markdown() {
         this.export_model_compare(true, false, cx);
         let md = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
         assert!(
-            md.contains("## Summary metrics")
-                && md.contains("## Per-class AP50-95")
-                && md.contains("folo2-n")
+            md.contains("## Saved metrics") && md.contains("## Per-class AP50-95") && md.contains("folo2-n")
         );
         let cand = this.model_compare.ids[1].clone();
         this.model_compare_make_baseline(&cand, cx);
         assert_eq!(this.model_compare.ids[0], cand);
+    });
+}
+
+#[test]
+fn class_identity_and_revision_checks_are_pairwise_across_reordered_sparse_reports() {
+    let store = Store::new(std::sync::Arc::new(MockBackend::new(4200, true)));
+    let a = sample_model("m_a", "same", Arch::N, 0.6, 0.8);
+    let mut b = sample_model("m_b", "same", Arch::N, 0.7, 0.9);
+    b.classes.reverse();
+    let mut c = sample_model("m_c", "other", Arch::N, 0.7, 0.8);
+    c.classes = vec!["circle".into(), "circle".into(), " ".into()];
+    let base = reported(sample_eval(&[(0, 0.3, 0.5)]), "ds", "v1");
+    let mut peer = reported(sample_eval(&[(1, 0.6, 0.7)]), "ds", "v1");
+    let ambiguous = reported(sample_eval(&[(0, 0.9, 0.9), (2, 0.1, 0.1), (8, 0.3, 0.3)]), "ds", "v1");
+    let different = reported(sample_eval(&[(0, 0.7, 0.8)]), "other", "v1");
+    let d = sample_model("m_d", "different", Arch::N, 0.5, 0.6);
+    let models = [&a, &b, &c, &d];
+    let table = |other: &Evaluation| {
+        Comparison::from_evaluations(
+            &store,
+            &models,
+            &[Some(&base), Some(other), Some(&ambiguous), Some(&different)],
+        )
+    };
+    let selected = table(&peer);
+    assert_eq!(selected.rows.len(), 1);
+    assert_eq!(selected.rows[0].name, "circle");
+    assert_eq!(selected.rows[0].cells, vec![Some((0.3, 0.5)), Some((0.6, 0.7)), None, Some((0.7, 0.8))]);
+    assert_eq!(selected.comparable, [true, true, true, false]);
+    assert!(selected.warnings.iter().any(|m| m.contains("duplicate")));
+    let archs = [ModelArch::v1(Arch::N); 4];
+    let csv = build_model_compare_csv(&models, &archs, &selected);
+    assert!(csv.contains(&format!("per_class_ap50,circle,0.5,0.7,{},,,0.8,\r\n", 0.7_f32 - 0.5)));
+    let md = build_model_compare_markdown(&models, &archs, &selected);
+    assert!(md.contains("| circle | 0.300 | 0.600 | +0.300 | — | — | 0.700 | — |"));
+    let mut named = vec![a.clone(), b.clone()];
+    disambiguate(&mut named, &[a.clone(), b.clone()]);
+    assert_eq!(named[1].name, "m_b · same");
+    peer.report.images += 1;
+    assert!(!table(&peer).comparable[1]);
+    peer.report.images -= 1;
+    peer.report.split = Some(Split::Train);
+    assert!(!table(&peer).comparable[1]);
+    peer.report.split = Some(Split::Val);
+    peer.revision = None;
+    assert!(!table(&peer).comparable[1]);
+    peer.report.per_class.push(peer.report.per_class[0]);
+    assert_eq!(table(&peer).rows[0].cells[1], None);
+}
+
+/// Manual acceptance on a local CPU server with two distinct runs on separate datasets,
+/// including two checkpoints from one of those runs. No writes to the server.
+#[test]
+#[ignore = "needs a local server with matching and mixed checkpoints"]
+fn live_comparison_snapshot() {
+    use crate::api::http::HttpBackend;
+    use crate::theme::Mode;
+    let url = std::env::var("FOLO_COMPARE_TEST_SERVER").expect("set FOLO_COMPARE_TEST_SERVER");
+    let api = std::sync::Arc::new(HttpBackend::new(&url));
+    let runs = api.runs().unwrap();
+    let models = api.models().unwrap();
+    let dataset = |m: &Model| {
+        runs.iter().find(|r| Some(&r.id) == m.run_id.as_ref()).map(|r| r.config.dataset_id.clone())
+    };
+    let a = models
+        .iter()
+        .find(|m| dataset(m).is_some() && models.iter().any(|n| m.id != n.id && dataset(m) == dataset(n)))
+        .unwrap();
+    let b = models.iter().find(|n| a.id != n.id && dataset(a) == dataset(n)).unwrap();
+    let c = models.iter().find(|n| dataset(n).is_some() && dataset(a) != dataset(n)).unwrap();
+    let mut h = AppHarness::open_live(api, 1440., 1000., Mode::Dark);
+    h.drive_settle(|app, w, cx| {
+        app.model_compare.ids = vec![a.id.clone(), b.id.clone()];
+        app.open_model_compare(None, w, cx);
+    });
+    h.check(|app| app.model_compare_export_inputs().unwrap().comparison.comparable == [true, true]);
+    h.capture_live("compare-verified");
+    h.act_settle(|app, cx| app.model_compare_add(c.id.clone(), cx));
+    h.check(|app| {
+        let input = app.model_compare_export_inputs().unwrap();
+        !input.comparison.rows.is_empty() && input.comparison.comparable == [true, true, false]
+    });
+    h.focus("model-cmp-ap");
+    h.press_settle("right");
+    h.check(|app| app.model_compare.ap50);
+    let bottom = h.scroll_page_to_bottom();
+    h.capture_live("compare-mixed");
+    h.press_settle("b");
+    h.assert_focused(&format!("model-cmp-open-{}", b.id));
+    h.check(|app| bottom == 0. || f32::from(app.page_scroll.offset().y) > bottom);
+    h.capture_live("compare-rotated");
+    h.drive(|app, _, cx| {
+        assert_eq!(app.model_compare.ids[0], b.id);
+        for md in [false, true] {
+            app.export_model_compare(md, false, cx);
+            let report = cx.read_from_clipboard().and_then(|s| s.text()).unwrap();
+            if let Some(dir) = std::env::var_os("FOLO_DESKTOP_QA_DIR") {
+                let file = if md { "comparison.md" } else { "comparison.csv" };
+                std::fs::write(std::path::PathBuf::from(dir).join(file), &report).unwrap();
+            }
+            assert!(report.contains("same dataset revision"));
+            assert!(report.contains(if md { "## Per-class AP50" } else { "per_class_ap50," }));
+        }
     });
 }

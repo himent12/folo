@@ -1,12 +1,12 @@
 //! Pure data helpers and deterministic RFC 4180 CSV + GFM Markdown exporters for side-by-side
 //! model comparison (`Route::ModelCompare`).
 
-use std::collections::HashMap;
+use super::table::Comparison;
 
 use crate::api::{Head, Model, ModelEval};
 use crate::arch::ModelArch;
+use crate::screens::models::fmt_pair;
 use crate::screens::models::groups::{eval_set, eval_set_with_report, group_models};
-use crate::screens::models::{class_name, fmt_pair};
 use crate::store::Store;
 use crate::ui::{escape_md_cell, push_csv_safe_text};
 
@@ -25,18 +25,11 @@ pub(super) const SUMMARY_METRICS: [SummaryMetric; 5] = [
     (
         "Best F1 conf",
         |m| m.metrics.as_ref().and_then(|x| crate::ui::operating_conf(x.best_f1_conf, x.precision, x.recall)),
-        2,
+        3,
         false,
         false,
     ),
 ];
-
-/// State owned by `FoloApp` for side-by-side model comparison (`Route::ModelCompare`).
-#[derive(Clone, Debug, Default)]
-pub struct ModelCompareState {
-    /// Ordered model ids being compared (slot 0 is the Baseline).
-    pub ids: Vec<String>,
-}
 
 /// Picks up to 2 sensible default models to compare.
 pub fn default_compare_models(store: &Store, models: &[Model], seed: Option<&str>) -> Vec<String> {
@@ -97,49 +90,6 @@ pub fn same_eval_set_with_evals(store: &Store, models: &[&Model], evals: &[Optio
         })
 }
 
-/// One aligned per-class row across all compared models.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PerClassDeltaRow {
-    pub name: String,
-    pub cells: Vec<Option<(f32, f32)>>,
-    pub deltas_50_95: Vec<Option<f32>>,
-    pub deltas_50: Vec<Option<f32>>,
-}
-
-/// Aligns per-class AP metrics across `models` by class name.
-pub fn build_per_class_rows(models: &[&Model], evals: &[Option<&ModelEval>]) -> Vec<PerClassDeltaRow> {
-    let mut class_order: Vec<String> = Vec::new();
-    let mut per_model: Vec<HashMap<String, (f32, f32)>> = Vec::with_capacity(models.len());
-    for (m, ev) in models.iter().zip(evals.iter()) {
-        let mut map = HashMap::new();
-        if let Some(ev) = ev {
-            for c in &ev.per_class {
-                let name = class_name(&m.classes, c.class as usize);
-                if !class_order.contains(&name) {
-                    class_order.push(name.clone());
-                }
-                map.insert(name, (c.map50_95, c.map50));
-            }
-        }
-        per_model.push(map);
-    }
-    class_order
-        .into_iter()
-        .map(|name| {
-            let cells: Vec<Option<(f32, f32)>> = per_model.iter().map(|m| m.get(&name).copied()).collect();
-            let base = cells.first().copied().flatten();
-            let deltas = |pick: fn((f32, f32)) -> f32| {
-                cells
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| (i > 0).then(|| Some(pick((*c)?) - pick(base?))).flatten())
-                    .collect()
-            };
-            PerClassDeltaRow { name, deltas_50_95: deltas(|p| p.0), deltas_50: deltas(|p| p.1), cells }
-        })
-        .collect()
-}
-
 fn fmt_signed(delta: f32, d: usize) -> String {
     if !delta.is_finite() {
         return String::new();
@@ -163,14 +113,18 @@ pub fn fmt_signed_delta2(delta: f32) -> String {
     fmt_signed(delta, 2)
 }
 
-fn fmt_metric_cells(vals: &[Option<f32>], d: usize, missing: &str) -> Vec<String> {
+fn fmt_metric_cells(vals: &[Option<f32>], d: usize, md: bool, comparable: Option<&[bool]>) -> Vec<String> {
+    let missing = if md { "—" } else { "" };
     let base = vals.first().copied().flatten().filter(|x| x.is_finite());
     let mut out = Vec::with_capacity(vals.len() * 2);
     for (i, &v) in vals.iter().enumerate() {
         let v = v.filter(|x| x.is_finite());
-        out.push(v.map_or_else(|| missing.into(), |x| format!("{x:.d$}")));
+        out.push(v.map_or_else(|| missing.into(), |x| if md { format!("{x:.d$}") } else { x.to_string() }));
         if i > 0 {
-            out.push(v.zip(base).map_or_else(|| missing.into(), |(a, b)| fmt_signed(a - b, d)));
+            out.push(v.zip(base).filter(|_| comparable.is_none_or(|valid| valid[i])).map_or_else(
+                || missing.into(),
+                |(a, b)| if md { fmt_signed(a - b, d) } else { (a - b).to_string() },
+            ));
         }
     }
     out
@@ -265,14 +219,7 @@ fn md_table_head(out: &mut String, lead: &str, models: &[&Model]) {
     out.push('\n');
 }
 
-fn build_compare_report(
-    md: bool,
-    models: &[&Model],
-    archs: &[ModelArch],
-    eval_sets: &[String],
-    evals: &[Option<&ModelEval>],
-    same_set: bool,
-) -> String {
+fn build_compare_report(md: bool, models: &[&Model], archs: &[ModelArch], comparison: &Comparison) -> String {
     let mut out = String::new();
     if models.is_empty() {
         return out;
@@ -289,10 +236,10 @@ fn build_compare_report(
             .collect();
         out.push_str(&names.join(" vs "));
         out.push('\n');
-        if !same_set && models.len() > 1 {
-            out.push_str("\n> Note: These models were evaluated on different datasets or unranked splits; compare accuracy metrics with caution.\n");
+        for note in &comparison.warnings {
+            out.push_str(&format!("\n> {note}\n"));
         }
-        out.push_str("\n## Summary metrics\n\n");
+        out.push_str("\n## Saved metrics\n\n");
         md_table_head(&mut out, "Metric", models);
         ("—", 0)
     } else {
@@ -309,26 +256,26 @@ fn build_compare_report(
     };
     let push_metric = |out: &mut String, section: &str, metric: &str, vals: Vec<Option<f32>>, d: usize| {
         let mut row: Vec<String> = if md { vec![metric.into()] } else { vec![section.into(), metric.into()] };
-        row.extend(fmt_metric_cells(&vals, d, missing));
+        let valid = (section != "summary").then_some(comparison.comparable.as_slice());
+        row.extend(fmt_metric_cells(&vals, d, md, valid));
         if md { md_row(out, &row) } else { csv_row(out, &row, 2) }
     };
 
     for (label, vals) in [
+        ("Model ID", models.iter().map(|m| m.id.clone()).collect()),
         ("Architecture", archs.iter().map(|a| a.as_str().into()).collect()),
         ("Family", archs.iter().map(|a| a.family.label().into()).collect()),
-        ("Evaluation set", eval_sets.to_vec()),
+        ("Saved scores", comparison.saved.clone()),
+        ("Current evaluation", comparison.current.clone()),
     ] {
         push_text(&mut out, label, vals);
     }
-    if !md && !same_set && models.len() > 1 {
-        let mut caveat = vec![
-            "summary".into(),
-            "Evaluation caveat".into(),
-            "Models were evaluated on different datasets or unranked splits; compare deltas with caution."
-                .into(),
-        ];
-        caveat.resize(col_count, String::new());
-        csv_row(&mut out, &caveat, usize::MAX);
+    if !md {
+        for note in &comparison.warnings {
+            let mut caveat = vec!["summary".into(), "Evaluation caveat".into(), (*note).into()];
+            caveat.resize(col_count, String::new());
+            csv_row(&mut out, &caveat, usize::MAX);
+        }
     }
     type SpecRow = (&'static str, &'static str, fn(&Model) -> String, fn(&Model) -> String);
     let specs: [SpecRow; 5] = [
@@ -345,8 +292,7 @@ fn build_compare_report(
     for (label, extract, d, _, _) in SUMMARY_METRICS {
         push_metric(&mut out, "summary", label, models.iter().map(|m| extract(m)).collect(), d);
     }
-    let per_class = build_per_class_rows(models, evals);
-    if !per_class.is_empty() {
+    if !comparison.rows.is_empty() {
         for (section, heading, pick) in [
             (
                 "per_class_ap50_95",
@@ -359,7 +305,7 @@ fn build_compare_report(
                 out.push_str(heading);
                 md_table_head(&mut out, "Class", models);
             }
-            for row in &per_class {
+            for row in &comparison.rows {
                 push_metric(&mut out, section, &row.name, row.cells.iter().map(|c| c.map(pick)).collect(), 3);
             }
         }
@@ -369,24 +315,20 @@ fn build_compare_report(
 
 /// Builds an RFC 4180 CRLF CSV comparing `models` side by side (summary metrics + per-class AP
 /// deltas vs baseline slot 0). Every row has identical column count and formula-injection protection.
-pub fn build_model_compare_csv(
+pub(super) fn build_model_compare_csv(
     models: &[&Model],
     archs: &[ModelArch],
-    eval_sets: &[String],
-    evals: &[Option<&ModelEval>],
-    same_set: bool,
+    comparison: &Comparison,
 ) -> String {
-    build_compare_report(false, models, archs, eval_sets, evals, same_set)
+    build_compare_report(false, models, archs, comparison)
 }
 
 /// Builds a GitHub-Flavored Markdown comparison report (summary metrics table + per-class AP50-95
 /// and AP50 delta tables vs baseline slot 0).
-pub fn build_model_compare_markdown(
+pub(super) fn build_model_compare_markdown(
     models: &[&Model],
     archs: &[ModelArch],
-    eval_sets: &[String],
-    evals: &[Option<&ModelEval>],
-    same_set: bool,
+    comparison: &Comparison,
 ) -> String {
-    build_compare_report(true, models, archs, eval_sets, evals, same_set)
+    build_compare_report(true, models, archs, comparison)
 }

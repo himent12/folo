@@ -220,6 +220,15 @@ Models with no correct detections in validation offer no recommended threshold. 
 with the usual Playground settings. When only some classes have positive F1 scores, the other classes
 use the global cutoff in Playground and in the calibrated JSON you copy.
 
+In **Models → Compare**, put the baseline first or press **B** to cycle through the selected checkpoints.
+The comparison checks dataset revisions in `src/screens/models/compare/evaluation.rs`. The table in
+`table.rs` matches classes by name and withholds differences when the evaluations cannot be compared.
+Both CSV and Markdown in `data.rs` use the same checks and include AP50 and AP50–95.
+
+To check comparison with a real server, set `FOLO_COMPARE_TEST_SERVER` to its URL and run
+`cargo test live_comparison_snapshot -- --ignored`. Supply two checkpoints on one dataset
+and one on a different dataset. Set `FOLO_DESKTOP_QA_DIR` to an existing directory for screenshots.
+
 On Windows, [UI Automation](ui/README.md#windows-ui-automation) exposes the sidebar, named buttons and
 switches, numeric New run fields, and selected sliders, dropdowns and segmented controls. The **Training run**
 link reads the epoch, progress and time left in either sidebar layout. Last-known progress omits the estimate.

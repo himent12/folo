@@ -40,6 +40,11 @@ pub(super) fn dropdown(
         "nr-preempt" => "Preemption retries",
         "play-model" => "Model",
         "play-model-b" => "Model B",
+        "model-cmp-add" => "Add model",
+        "model-cmp-slot-0" => "Baseline model",
+        "model-cmp-slot-1" => "Model 2",
+        "model-cmp-slot-2" => "Model 3",
+        "model-cmp-slot-3" => "Model 4",
         "samples-epoch" => "Sample epoch",
         "label-class-picker" => "Annotation class",
         "world-ep-select" => "Select episode",
@@ -82,6 +87,7 @@ pub(super) fn choice(
         "nr-imgsz" => "Image size",
         "nr-opt" => "Optimizer",
         "nr-device" => "Device",
+        "model-cmp-ap" => "Average precision",
         "play-mode" => "Playground mode",
         "play-method" => "Inference method",
         "play-tile-size" => "Tile size in pixels",
@@ -133,6 +139,11 @@ impl FoloApp {
                 format!("Episode {}, {}, {} frames", state.offset + i as u64 + 1, ep.split.label(), ep.frames)
             }
             "play-model" | "play-model-b" => describe_model(self, self.store.models.ready()?.get(i)?),
+            "model-cmp-add" => describe_model(self, self.comparison_options(None).get(i)?),
+            _ if key.starts_with("model-cmp-slot-") => {
+                let slot = key.strip_prefix("model-cmp-slot-")?.parse::<usize>().ok()?;
+                describe_model(self, self.comparison_options(Some(slot)).get(i)?)
+            }
             "nr-weights" if i == 0 => "From scratch".into(),
             "nr-weights" => {
                 let choices = self.nr_start_choices();

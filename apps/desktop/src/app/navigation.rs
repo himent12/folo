@@ -333,6 +333,7 @@ impl FoloApp {
             }
             self.reload_cloud();
         }
+        self.model_compare.clear_reports();
         self.after_bench_navigate();
         self.after_label_navigate();
         self.after_world_navigate();
