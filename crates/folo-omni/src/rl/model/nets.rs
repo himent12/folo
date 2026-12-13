@@ -239,9 +239,15 @@ impl OmniPolicyHead {
     /// Embed a linear score over the two signed components of each pair in a
     /// fresh, single-layer actor. LayerNorm sees a zero mean and divides every
     /// coordinate by the same positive scale. SiLU(x) - SiLU(-x) is exactly x.
+    /// The optional reversal term uses the nonlinear response on individual axes.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn set_motion_scores(&self, weights: &[f64], pairs: usize) -> Result<()> {
-        let width = 2 * pairs;
+    pub(super) fn set_motion_scores(
+        &self,
+        weights: &[f64],
+        pairs: usize,
+        reversal: Option<&super::motion::Reversal>,
+    ) -> Result<()> {
+        let width = 2 * pairs + super::motion::BASIS * usize::from(reversal.is_some());
         let offset = self.feature_dim - 3 * pairs;
         let outputs = self.action.size();
         let mut projection = vec![0.; 2 * width * self.feature_dim];
@@ -255,7 +261,7 @@ impl OmniPolicyHead {
             peak.is_finite() && peak > 0.0,
             "no usable link between object motion and logged rewards"
         );
-        let gain = 2. * (outputs as f64 / width as f64).sqrt();
+        let gain = 2. * (outputs as f64 / (2 * pairs) as f64).sqrt();
         for (j, row) in weights.chunks_exact(outputs).enumerate() {
             if scales[j] == 0. {
                 continue;
@@ -268,6 +274,42 @@ impl OmniPolicyHead {
                 scores[at] = (gain * weight / scales[j]) as f32;
                 scores[at + width] = -scores[at];
             }
+        }
+        if let Some(response) = reversal {
+            // Four signed axes and a shared penalty for inactive actions.
+            // Bias each directional unit by half the radius. Only a target
+            // within 60 degrees of that axis activates its positive side.
+            let mut gamma = vec![1.; 2 * width];
+            for (idx, axis) in [-1_i8, 1, -2, 2, 0].into_iter().enumerate() {
+                let j = 2 * pairs + idx;
+                let r = offset + 2 * pairs + response.pair;
+                if axis == 0 {
+                    projection[j * self.feature_dim + r] = 1.;
+                } else {
+                    let c = offset + response.pair + usize::from(axis.abs() == 2) * pairs;
+                    projection[j * self.feature_dim + c] = f32::from(axis.signum());
+                    projection[j * self.feature_dim + r] = -0.5;
+                    gamma[j] = 8.;
+                    gamma[j + width] = 8.;
+                }
+                for c in [offset + response.pair, offset + pairs + response.pair, r] {
+                    projection[(j + width) * self.feature_dim + c] = -projection[j * self.feature_dim + c];
+                }
+                for (a, factors) in response.factors.iter().enumerate() {
+                    let at = a * 2 * width + j;
+                    scores[at] = -(gain as f32) * 0.5 * factors[idx];
+                    if axis == 0 {
+                        scores[at + width] = -scores[at];
+                    }
+                }
+            }
+            let _guard = folo_core::no_grad();
+            self.layers[0]
+                .norm
+                .weight
+                .as_ref()
+                .expect("affine LayerNorm")
+                .copy_from(&Tensor::from_vec(gamma, [2 * width])?)?;
         }
         self.set_motion_projection(projection, vec![0.; 2 * width], scores)
     }
