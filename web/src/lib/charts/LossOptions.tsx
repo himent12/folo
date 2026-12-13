@@ -8,8 +8,6 @@ import { media } from '$lib/design/tokens';
 export type Smoothing = '0' | '0.6' | '0.9' | '0.98';
 export type Scale = 'lin' | 'log';
 
-/** Default per-step loss EMA smoothing weight (~50 steps). */
-export const DEFAULT_SMOOTHING: Smoothing = '0.98';
 /** Trigger summary label, e.g. "EMA 0.98 · Log". */
 export const lossSummary = (smoothing: Smoothing, scale: Scale): string =>
   `${smoothing === '0' ? 'Raw' : `EMA ${smoothing}`} · ${scale === 'log' ? 'Log' : 'Linear'}`;

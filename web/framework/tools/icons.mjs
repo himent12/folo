@@ -55,6 +55,6 @@ if (missing.length) {
     }
   } finally { rmSync(tmp, { recursive: true, force: true }); }
 }
-const sorted = Object.fromEntries(Object.keys(out).sort().map((k) => [k, out[k]]));
-writeFileSync(file, JSON.stringify(sorted, null, 1) + '\n');
-console.log(`${Object.keys(sorted).length} icons vendored (${missing.length} added, ${unused.length} dropped)`);
+const sorted = Object.keys(out).sort().map((k) => `${JSON.stringify(k)}:${JSON.stringify(out[k])}`);
+writeFileSync(file, `{\n${sorted.join(',\n')}\n}\n`);
+console.log(`${sorted.length} icons vendored (${missing.length} added, ${unused.length} dropped)`);

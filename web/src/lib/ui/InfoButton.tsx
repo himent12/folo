@@ -6,9 +6,6 @@ import { infoSlot } from './infoSlot';
 import { isOccludedByDialog, on } from './internal';
 import { boundsFor, placeTip, popovers, type Side } from './tooltip';
 
-/** Maximum characters for a short help definition (two lines at 13 px in a 320 px popover). */
-export const HELP_MAX = 100;
-
 export interface InfoButtonProps { label: string; text?: string; children?: JSX.Element; trigger?: JSX.Element; decorativeTrigger?: boolean; controls?: string; chart?: boolean; open?: boolean; side?: Side; class?: string; how?: string | (() => JSX.Element); howLabel?: string; }
 
 export default function InfoButton(props: InfoButtonProps) {

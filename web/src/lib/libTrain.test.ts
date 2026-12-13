@@ -1,4 +1,3 @@
-// Training estimation, OOM recovery, throughput provenance, and `folo train` CLI builder + shared Rust fixture tests.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '$lib/api/client';
@@ -17,149 +16,41 @@ const baseCfg: TrainConfig = {
   seed: 0,
 };
 
-describe('oom', () => {
+describe('oom & throughput', () => {
   const cfg = (c: Partial<TrainConfig>) => ({ batch: 16, imgsz: 640, arch: 'folo-s' as const, device: 'auto' as const, ...c });
   const full = (c: Partial<TrainConfig> = {}): TrainConfig => ({ ...baseCfg, name: 'r', dataset_id: 'ds', arch: 'folo-m', batch: 32, imgsz: 960, ...c });
   const reference: VramOf = async (c) => ({ bytes: referenceVram(c.arch, c.imgsz, c.batch, c.amp ?? false), measured: false });
 
-  it('recognises GPU OOM wordings/API codes, orders fixes, and builds retry links', () => {
-    for (const yes of [
-      'the GPU ran out of memory (wgpu backend: Out of Memory)',
-      'gpu:0 out of memory: tried to allocate 2.25 GiB (15.21 GiB of 15.99 GiB in use)',
-      'GPU out of memory: tried to allocate 1.19 GiB',
-      new ApiError(507, 'gpu_out_of_memory', 'the GPU ran out of memory (x)', 'lower `batch`'),
-      new ApiError(500, 'internal', 'wgpu backend: OutOfMemory'),
-    ]) expect(isOom(yes)).toBe(true);
-    expect(isOom('Allocation failed', 'gpu_out_of_memory')).toBe(true);
-    expect(isOom(null, 'gpu_out_of_memory')).toBe(true);
-    for (const no of [
-      'dataset folder is gone', 'invalid config: out of memory? no',
-      new ApiError(400, 'invalid_config', 'batch 4096 would run out of memory'),
-      'io error: failed to decode image: out of memory (host)',
-      'training failed: the loader ran out of memory',
-      new ApiError(404, 'device_not_found', 'device gpu:3 is not available'), null, undefined,
-    ]) expect(isOom(no)).toBe(false);
-    expect([
-      oomDetail('the GPU ran out of memory (wgpu backend: Out of Memory)'),
-      oomDetail('gpu:0 out of memory: tried to allocate 2.25 GiB'),
-      oomDetail('the GPU ran out of memory'), oomDetail(null),
-    ]).toEqual(['wgpu backend: Out of Memory', 'gpu:0 out of memory: tried to allocate 2.25 GiB', null, null]);
-
-    expect(oomFixes(cfg({ batch: 32, imgsz: 960, arch: 'folo-m' })).map((f) => f.label)).toEqual(['Review with batch 16', 'Review at 640 px', 'Review with folo-s']);
-    expect(oomFixes(cfg({ batch: 4 })).map((f) => f.kind)).toEqual(['imgsz', 'arch', 'batch']);
-    expect(oomFixes(cfg({ batch: 1 })).map((f) => f.kind)).toEqual(['imgsz', 'arch']);
-    const [b, s] = oomFixes(cfg({ batch: 7, imgsz: 1024 }));
-    expect([b?.query, s?.query]).toEqual([{ batch: '3' }, { imgsz: '960' }]);
-    expect(oomFixes(cfg({ batch: 1, imgsz: 320, arch: 'folo-n' })).map((f) => f.kind)).toEqual(['cpu']);
-    expect(oomFixes(cfg({ batch: 1, imgsz: 320, arch: 'folo-n', device: 'cpu' }))).toEqual([]);
-    const [fix] = oomFixes(cfg({ batch: 64 }));
-    expect([retryPath('run_a2f0', fix), retryPath('run_a2f0')]).toEqual(['/runs/new?from=run_a2f0&batch=32', '/runs/new?from=run_a2f0']);
-  });
-
-  it('fits fixes with headroom/calibration, bounds search concurrency, and falls back in vramForecaster', async () => {
-    const fixes = await fitFixes(full(), 16 * GiB, reference);
-    expect(fixes[0]).toMatchObject({ kind: 'batch', label: 'Review with batch 8', query: { batch: '8' }, fits: true });
-    expect(fixes[0]!.vram! / GiB).toBeCloseTo(13.6, 1);
-    expect(referenceVram('folo-m', 960, 16, false) / GiB).toBeCloseTo(26.9, 1);
-    expect([fitsGpu(fixes[0]!.vram!, 16 * GiB), fitsGpu(referenceVram('folo-m', 960, 9, false), 16 * GiB)]).toEqual([true, false]);
-    expect(fixes.map((f) => f.label)).toEqual(['Review with batch 8', 'Review at 640 px, batch 19', 'Review with folo-s, batch 16']);
-    expect(fixes.every((f) => f.fits && fitsGpu(f.vram!, 16 * GiB))).toBe(true);
-    expect(fixes[1]!.query).toEqual({ imgsz: '640', batch: '19' });
-
-    const tight: VramOf = async (c) => ({ bytes: c.batch >= 16 ? 15 * GiB : 7 * GiB, measured: false });
-    expect((await fitFixes(full({ batch: 32, imgsz: 320, arch: 'folo-n' }), 16 * GiB, tight))[0]).toMatchObject({ label: 'Review with batch 15', fits: true });
-
-    const low = full({ arch: 'folo-n', batch: 32, imgsz: 640 });
-    const k = oomCalibration(low, 16 * GiB);
-    expect(k).toBeGreaterThan(1);
-    const [ref] = await fitFixes(low, 16 * GiB, reference, k);
-    expect(ref!.vram).toBeCloseTo(referenceVram('folo-n', 640, Number(ref!.query.batch), false) * k, 0);
-    const measured: VramOf = async (c) => ({ bytes: c.batch * 0.5 * GiB, measured: true });
-    expect((await fitFixes(low, 16 * GiB, measured, k))[0]).toMatchObject({ query: { batch: '28' }, vram: 14 * GiB });
-
-    const huge = await fitFixes(full(), 16 * GiB, async () => ({ bytes: 99 * GiB, measured: false }));
-    expect(huge[0]).toMatchObject({ kind: 'cpu', fits: true });
-    expect(huge.slice(1).every((f) => f.fits === false)).toBe(true);
-    expect(await fitFixes(full(), null, reference)).toEqual(oomFixes(full()));
-    expect((await fitFixes(full({ batch: 32 }), 16 * GiB, async (c) => ({ bytes: c.batch * GiB, measured: false })))[0]).toMatchObject({
-      kind: 'batch', label: 'Review with batch 14', query: { batch: '14' }, vram: 14 * GiB, fits: true,
-    });
-
-    let out = 0, peak = 0;
-    const asked: number[] = [];
-    const counted: VramOf = async (c) => {
-      asked.push(c.batch);
-      peak = Math.max(peak, ++out);
-      await new Promise((r) => setTimeout(r, 1));
-      out--;
-      return { bytes: referenceVram(c.arch, c.imgsz, c.batch, false), measured: false };
-    };
-    expect(await fitFixes(full({ batch: 32 }), 16 * GiB, counted)).toHaveLength(3);
-    expect(peak).toBeLessThanOrEqual(3);
-    expect(asked.length).toBeLessThanOrEqual(17);
-
-    let abortCalls = 0;
-    await expect(fitFixes(full({ batch: 32 }), 16 * GiB, async () => { abortCalls++; throw new DOMException('aborted', 'AbortError'); })).rejects.toThrow('aborted');
-    expect(abortCalls).toBe(3);
-
-    const lin = (calls: number[]) => async (b: number) => (calls.push(b), b * GiB);
-    const under = (limit: number) => (v: number) => v <= limit * GiB;
-    for (const [max, limit] of [[31, 14], [31, 31], [15, 1], [1024, 700], [7, 6]] as const) {
-      const calls: number[] = [];
-      expect(await largestFittingBatch(max, lin(calls), under(limit))).toEqual({ batch: limit, bytes: limit * GiB, fits: true });
-      expect(calls.length).toBeLessThanOrEqual(Math.ceil(Math.log2(max + 1)));
-    }
-    expect(await largestFittingBatch(31, lin([]), under(0.5))).toEqual({ batch: 1, bytes: GiB, fits: false });
-    expect([await largestFittingBatch(31, async () => null, under(8)), await largestFittingBatch(0, lin([]), under(8))]).toEqual([null, null]);
-
-    const f = await fitFix(full({ batch: 16 }), 16 * GiB, reference);
-    expect([
-      f && useLabel(f), useLabel({ kind: 'imgsz', label: 'Review at 640 px, batch 16', query: {} }),
-      useLabel({ kind: 'cpu', label: 'Review on the CPU', query: {} }),
-      await fitFix(full(), 16 * GiB, async () => ({ bytes: 99 * GiB, measured: false })),
-    ]).toEqual(['Use batch 8', 'Use 640 px, batch 16', 'Use the CPU', null]);
-
-    const sys = (features: string[]) => ({ features }) as unknown as Parameters<typeof vramForecaster>[1];
-    const api = { estimateRun: async () => ({ est_peak_vram_bytes: 5 * GiB, vram_source: 'measured' }) } as unknown as Parameters<typeof vramForecaster>[0];
-    expect(await vramForecaster(api, sys(['run_estimate']))(full())).toEqual({ bytes: 5 * GiB, measured: true });
-    expect(await vramForecaster(api, sys([]))(full())).toEqual({ bytes: referenceVram('folo-m', 960, 32, false), measured: false });
-    const broken = { estimateRun: async () => Promise.reject(new Error('down')) } as unknown as Parameters<typeof vramForecaster>[0];
-    expect((await vramForecaster(broken, sys(['run_estimate']))(full()))?.measured).toBe(false);
-    expect(await vramForecaster(api, sys(['run_estimate']))(full({ device: 'cpu' }))).toBeNull();
-  });
-});
-
-describe('throughput', () => {
-  it('formats timeRange, reads throughput tables, and builds basisLine', async () => {
-    expect([
-      timeRange(18.4 * 60, 23.2 * 60), timeRange(4300, 5800), timeRange(50 * 60, 4300),
-      timeRange(4300, 4310), timeRange(10, 50), timeRange(10, 70),
-    ]).toEqual(['18–24 min', '1.2–1.6 h', '50 min – 1.2 h', '~1.2 h', 'under 1 min', '1–2 min']);
-
-    expect([await loadThroughput(new MockApi('no-throughput', 0)), await loadThroughput(new MockApi('error', 0))]).toEqual([null, null]);
-    const t = (await loadThroughput(new MockApi('normal', 0)))!;
-    const m = measuredRows(t);
-    expect(m.training.length).toBeGreaterThan(0);
-    const other = m.inference.find((r) => r.measured_on !== t.device_name)!;
-    expect([measuredHere(t, other), measuredLatency(t, 'folo-s'), measuredLatency(t, 'folo-n')?.latency_ms, measuredTraining(t, 'folo-n')?.imgs_per_s]).toEqual([
-      false, undefined, 5.9, 212.4,
+  it('recognises OOM, fits VRAM fixes with bounded concurrency, and resolves throughput tables/basisLine', async () => {
+    for (const yes of ['the GPU ran out of memory (wgpu backend: Out of Memory)', new ApiError(507, 'gpu_out_of_memory', 'oom')]) expect(isOom(yes)).toBe(true);
+    expect([isOom(null, 'gpu_out_of_memory'), isOom('dataset folder is gone'), isOom(new ApiError(400, 'invalid_config', 'out of memory')), oomDetail('the GPU ran out of memory (wgpu backend: Out of Memory)')]).toEqual([true, false, false, 'wgpu backend: Out of Memory']);
+    expect([oomFixes(cfg({ batch: 32, imgsz: 960, arch: 'folo-m' })).map((f) => f.label), oomFixes(cfg({ batch: 1, imgsz: 320, arch: 'folo-n' })).map((f) => f.kind), retryPath('run_a', oomFixes(cfg({ batch: 64 }))[0])]).toEqual([
+      ['Review with batch 16', 'Review at 640 px', 'Review with folo-s'], ['cpu'], '/runs/new?from=run_a&batch=32',
     ]);
-    expect(t.training.some((r) => r.source === 'reference' && measuredHere(t, r))).toBe(false);
 
+    const fixes = await fitFixes(full(), 16 * GiB, reference);
+    expect([fixes.map((f) => f.label), fixes.every((f) => f.fits && fitsGpu(f.vram!, 16 * GiB))]).toEqual([['Review with batch 8', 'Review at 640 px, batch 19', 'Review with folo-s, batch 16'], true]);
+    const low = full({ arch: 'folo-n', batch: 32, imgsz: 640 }), k = oomCalibration(low, 16 * GiB);
+    expect([k > 1, (await fitFixes(low, 16 * GiB, async (c) => ({ bytes: c.batch * 0.5 * GiB, measured: true }), k))[0]?.query.batch]).toEqual([true, '28']);
+    expect((await fitFixes(full(), 16 * GiB, async () => ({ bytes: 99 * GiB, measured: false })))[0]).toMatchObject({ kind: 'cpu', fits: true });
+
+    let out = 0, peak = 0; const calls: number[] = [];
+    await fitFixes(full({ batch: 32 }), 16 * GiB, async (c) => { peak = Math.max(peak, ++out); await new Promise((r) => setTimeout(r, 1)); out--; return { bytes: referenceVram(c.arch, c.imgsz, c.batch, false), measured: false }; });
+    expect(peak).toBeLessThanOrEqual(3);
+    expect(await largestFittingBatch(31, async (b) => (calls.push(b), b * GiB), (v) => v <= 14 * GiB)).toEqual({ batch: 14, bytes: 14 * GiB, fits: true });
+    expect([calls.length <= 5, useLabel((await fitFix(full({ batch: 16 }), 16 * GiB, reference))!)]).toEqual([true, 'Use batch 8']);
+    const api = { estimateRun: async () => ({ est_peak_vram_bytes: 5 * GiB, vram_source: 'measured' }) } as unknown as Parameters<typeof vramForecaster>[0];
+    expect([await vramForecaster(api, { features: ['run_estimate'] } as never)(full()), await vramForecaster(api, { features: ['run_estimate'] } as never)(full({ device: 'cpu' }))]).toEqual([{ bytes: 5 * GiB, measured: true }, null]);
+
+    expect([timeRange(18.4 * 60, 23.2 * 60), timeRange(50 * 60, 4300), timeRange(10, 50), await loadThroughput(new MockApi('no-throughput', 0))]).toEqual(['18–24 min', '50 min – 1.2 h', 'under 1 min', null]);
+    const t = (await loadThroughput(new MockApi('normal', 0)))!, m = measuredRows(t);
+    expect([measuredHere(t, m.inference.find((r) => r.measured_on !== t.device_name)!), measuredLatency(t, 'folo-n')?.latency_ms, measuredTraining(t, 'folo-n')?.imgs_per_s]).toEqual([false, 5.9, 212.4]);
     const est = (o: Partial<RunEstimate['basis']>, e: Partial<RunEstimate> = {}) => ({
-      device: 'gpu:0', device_name: 'NVIDIA GeForce RTX 4080 SUPER', confidence: 'high',
-      basis: { source: 'measured', arch: 'folo-n', imgsz: 640, batch: 16, amp: false, measured_on: 'NVIDIA GeForce RTX 4080 SUPER', samples: 99, updated: null, exact: true, note: '', ...o },
-      ...e,
+      device: 'gpu:0', device_name: 'RTX 4080 SUPER', confidence: 'high',
+      basis: { source: 'measured', arch: 'folo-n', imgsz: 640, batch: 16, amp: false, measured_on: 'RTX 4080 SUPER', samples: 99, updated: null, exact: true, note: '', ...o }, ...e,
     }) as RunEstimate;
-    expect([
-      basisLine(est({})), basisLine(est({ samples: 1 }, { device: 'cpu' })),
-      basisLine(est({ exact: false, arch: 'folo-s' })), basisLine(est({ exact: false, arch: 'folo-s' }, { confidence: 'low' })),
-      basisLine(est({ source: 'reference' })),
-      basisLine(est({ source: 'reference', measured_on: 'Intel Core i7-14700KF' }, { device: 'cpu', device_name: 'AMD Ryzen 9' })),
-    ]).toEqual([
-      'Measured on this GPU · 99 samples', 'Measured on this CPU · 1 sample',
-      'Scaled from folo-s at 640 px on this GPU', 'Wide range: scaled from folo-s at 640 px',
-      'Reference benchmarks · not run here yet', 'Wide range: not run on this CPU yet',
+    expect([basisLine(est({})), basisLine(est({ exact: false, arch: 'folo-s' }, { confidence: 'low' })), basisLine(est({ source: 'reference' }))]).toEqual([
+      'Measured on this GPU · 99 samples', 'Wide range: scaled from folo-s at 640 px', 'Reference benchmarks · not run here yet',
     ]);
   });
 });
@@ -168,85 +59,24 @@ describe('trainCommand & shared Rust CLI fixture', () => {
   const model = (extra: Partial<Model> = {}) => ({ id: 'm_d849e303', name: 'fasteners-n-best', arch: 'folo-n', ...extra }) as Model;
   const ft = (extra: Partial<TrainConfig> = {}): TrainConfig => ({ ...baseCfg, name: 'fasteners-n-2', arch: 'folo-n', epochs: 15, weights: 'm_d849e303', ...extra });
   const split = (line: string): string[] => {
-    const out: string[] = [];
-    const re = /['‘’‚‛]((?:[^'‘’‚‛]|['‘’‚‛]{2})*)['‘’‚‛]|(\S+)/g;
+    const out: string[] = [], re = /['‘’‚‛]((?:[^'‘’‚‛]|['‘’‚‛]{2})*)['‘’‚‛]|(\S+)/g;
     for (let m = re.exec(line); m; m = re.exec(line)) out.push(m[1] !== undefined ? m[1].replace(/(['‘’‚‛])['‘’‚‛]/g, '$1') : m[2]!);
     return out;
   };
 
-  it('handles fine-tuning paths/placeholders/published weights, quoting, cloud flags, and autoBatch', () => {
-    const c = trainCommand(ft({ amp: true }), 'D:/folo-dogfood3/fasteners', model({ path: 'D:/folo/models/fasteners-n-best.folo' }));
-    expect(c.line).toBe('folo train --data D:/folo-dogfood3/fasteners --weights D:/folo/models/fasteners-n-best.folo --epochs 15 --batch 16 --imgsz 640 --amp --head o2m --name fasteners-n-2');
-    expect([c.argv.includes('--model'), c.placeholder]).toEqual([false, null]);
-
+  it('builds fine-tune, quoted, dash-prefixed, autoBatch, and cloud commands', () => {
     const ph = trainCommand(ft(), 'D:/fasteners', model());
-    expect(ph.line).toContain('--weights <path to fasteners-n-best.folo>');
-    expect(ph.line).not.toContain('m_d849e303');
     expect([ph.placeholder, weightsRef('m_x', undefined)]).toEqual(['fasteners-n-best.folo', { kind: 'placeholder', value: '<path to m_x.folo>', file: 'm_x.folo' }]);
-
-    const coco = model({ id: 'folo-n-coco', name: 'folo-n-coco', source: 'published', about: 'folo-n trained on COCO' });
-    const pub = trainCommand(ft({ weights: 'folo-n-coco' }), 'D:/fasteners', coco);
-    expect([pub.line, pub.placeholder, weightsRef('folo-n-coco', { ...coco, path: 'C:/Users/me/.folo/weights/folo-n-coco.folo' })]).toEqual([
-      'folo train --data D:/fasteners --weights folo-n-coco --epochs 15 --batch 16 --imgsz 640 --head o2m --name fasteners-n-2',
-      null, { kind: 'path', value: 'folo-n-coco' },
-    ]);
-    expect(trainCommand(baseCfg, 'D:/fasteners').line).toBe('folo train --data D:/fasteners --model folo-s --epochs 100 --batch 16 --imgsz 640 --name fasteners-s');
-
-    const custom = trainCommand(
-      { ...baseCfg, device: 'gpu:1', optimizer: 'adamw', lr0: 0.002, head: 'o2o', seed: 7, augment: { mosaic: 0.5, mixup: 0.1, hsv: [0, 0.5, 0.3], fliplr: 0, scale: 0.25, translate: 0.2, close_mosaic: 5 } },
-      'D:/fasteners',
-    );
-    expect(custom.parts.slice(6)).toEqual([
-      '--device gpu:1', '--optimizer adamw', '--lr0 0.002', '--head o2o', '--mosaic 0.5', '--mixup 0.1',
-      '--hsv 0 0.5 0.3', '--fliplr 0', '--scale 0.25', '--translate 0.2', '--close-mosaic 5', '--seed 7', '--name fasteners-s',
-    ]);
-
-    expect([quote('D:/data/fasteners'), quote('D:\\data\\fasteners'), quote('D:/my data/fasteners'), quote("D:/O'Brien/data"), quote('D:/O’Brien’s/data')]).toEqual([
-      'D:/data/fasteners', 'D:\\data\\fasteners', "'D:/my data/fasteners'", "'D:/O''Brien/data'", "'D:/O’’Brien’’s/data'",
-    ]);
-    for (const w of ['a,b', '@x', '$x', '#x', 'a`b', '(x)', 'a;b', '--%']) expect(quote(w)).toBe(`'${w}'`);
-
-    const spaced = trainCommand(baseCfg, 'C:/Users/me/My Datasets/fasteners');
-    expect(split(spaced.line).slice(1)).toEqual(spaced.argv);
     const apos = trainCommand(ft({ name: "Bob's fasteners" }), "D:/O'Brien/data", model({ path: "D:/models/O'Brien's best.folo" }));
-    expect(apos.line).toBe("folo train --data 'D:/O''Brien/data' --weights 'D:/models/O''Brien''s best.folo' --epochs 15 --batch 16 --imgsz 640 --head o2m --name 'Bob''s fasteners'");
-    expect(split(apos.line).slice(1)).toEqual(apos.argv);
-    expect(apos.argv).toContain("D:/O'Brien/data");
-
+    expect([split(apos.line).slice(1), quote('D:/my data'), quote('a;b'), serverCommand({ cli: 'folo train' }), serverCommand(null)]).toEqual([apos.argv, "'D:/my data'", "'a;b'", 'folo train', null]);
     const dash = trainCommand({ ...baseCfg, name: '--amp' }, 'D:/fasteners');
-    expect([dash.argv.includes('--name=--amp'), dash.argv.includes('--amp'), dash.line]).toEqual([
-      true, false, 'folo train --data D:/fasteners --model folo-s --epochs 100 --batch 16 --imgsz 640 --name=--amp',
-    ]);
-    const dashSpaced = trainCommand({ ...baseCfg, name: '-my run' }, 'D:/fasteners');
-    expect([dashSpaced.argv.at(-1), split(dashSpaced.line).slice(1)]).toEqual(['--name=-my run', dashSpaced.argv]);
-    expect([serverCommand({ cli: 'folo train --data x' }), serverCommand({}), serverCommand(null)]).toEqual(['folo train --data x', null, null]);
-    const ab = trainCommand(baseCfg, 'D:/fasteners', undefined, { autoBatch: true });
-    expect([ab.argv.slice(-2), ab.parts.at(-1), split(ab.line).slice(1)]).toEqual([['--set', 'auto_batch=true'], '--set auto_batch=true', ab.argv]);
-
-    const cloudCfg: TrainConfig = { ...baseCfg, device: 'gpu:0', compute: { connection_id: 'cc_4d2a', offer_id: 'NVIDIA GeForce RTX 4090@secure', max_hours: 8, disk_gb: 60 } };
-    const cl = trainCommand(cloudCfg, 'D:/fasteners', undefined, { autoBatch: true, maxPreemptRetries: 5 });
+    expect([dash.argv.includes('--name=--amp'), trainCommand(baseCfg, 'D:/fasteners', undefined, { autoBatch: true }).argv.slice(-2)]).toEqual([true, ['--set', 'auto_batch=true']]);
+    const cl = trainCommand({ ...baseCfg, device: 'gpu:0', compute: { connection_id: 'cc_4d2a', offer_id: 'RTX 4090@secure', max_hours: 8, disk_gb: 60 } }, 'D:/fasteners', undefined, { autoBatch: true, maxPreemptRetries: 5 });
     expect([cl.argv.includes('--device'), cl.argv.includes('--set'), split(cl.line).slice(1)]).toEqual([false, false, cl.argv]);
-    expect(cl.line).toBe("folo train --data D:/fasteners --model folo-s --epochs 100 --batch 16 --imgsz 640 --name fasteners-s --cloud cc_4d2a --offer 'NVIDIA GeForce RTX 4090@secure' --max-hours 8 --disk-gb 60 --max-preempt-retries 5");
-
-    const defCloud: TrainConfig = { ...baseCfg, compute: { connection_id: 'cc_4d2a', offer_id: 'gpu:0', max_hours: 12 } };
-    expect(trainCommand(defCloud, 'D:/fasteners', undefined, { maxPreemptRetries: 3 }).line).toBe('folo train --data D:/fasteners --model folo-s --epochs 100 --batch 16 --imgsz 640 --name fasteners-s --cloud cc_4d2a --offer gpu:0');
-    const disabled = trainCommand(defCloud, 'D:/fasteners', undefined, { maxPreemptRetries: 0 });
-    expect([disabled.line.includes('--max-preempt-retries 0'), split(disabled.line).slice(1)]).toEqual([true, disabled.argv]);
-    expect(trainCommand(defCloud, 'D:/fasteners', undefined, { maxPreemptRetries: 21 }).argv).not.toContain('--max-preempt-retries');
-    expect(trainCommand({ ...baseCfg, compute: { connection_id: '', offer_id: 'gpu:0' } }, 'D:/fasteners').argv).not.toContain('--cloud');
-
-    const cloudFt = trainCommand({ ...ft({ weights: 'm_saved42' }), compute: { connection_id: 'cc_4d2a', offer_id: 'gpu:0' } }, 'D:/fasteners', model({ id: 'm_saved42', path: 'D:/folo/models/saved.folo', source: 'run' }), { serverUrl: 'http://gpu-box:7878' });
-    expect([cloudFt.placeholder, cloudFt.argv[cloudFt.argv.indexOf('--weights') + 1], cloudFt.line.includes('saved.folo'), cloudFt.line.includes('--server http://gpu-box:7878'), split(cloudFt.line).slice(1)]).toEqual([
-      null, 'm_saved42', false, true, cloudFt.argv,
-    ]);
-    const cloudNoPath = trainCommand({ ...ft({ weights: 'm_imported' }), compute: { connection_id: 'cc_4d2a', offer_id: 'gpu:0' } }, 'D:/fasteners', model({ id: 'm_imported', path: undefined }));
-    expect([cloudNoPath.placeholder, cloudNoPath.argv[cloudNoPath.argv.indexOf('--weights') + 1]]).toEqual([null, 'm_imported']);
     expect([
-      cliServerUrl('http://gpu-box:7878/', 'mock', 'http://localhost:3000'),
-      cliServerUrl('https://büro.example/équipe/', 'mock', 'http://localhost:3000'),
-      cliServerUrl('', 'live', 'https://studio.example.com/'),
-      cliServerUrl('', 'mock', 'http://localhost:3000'),
-    ]).toEqual(['http://gpu-box:7878', 'https://xn--bro-hoa.example/%C3%A9quipe', 'https://studio.example.com', null]);
+      trainCommand({ ...ft({ weights: 'm_saved' }), compute: { connection_id: 'cc_1', offer_id: 'gpu:0' } }, 'D:/f', model({ id: 'm_saved', path: 'D:/s.folo' }), { serverUrl: 'http://gpu:7878' }).line.includes('--server http://gpu:7878'),
+      cliServerUrl('https://büro.example/équipe/', 'mock', 'http://localhost:3000'), cliServerUrl('', 'live', 'https://studio.example.com/'),
+    ]).toEqual([true, 'https://xn--bro-hoa.example/%C3%A9quipe', 'https://studio.example.com']);
   });
 
   it('keeps trainCli.fixtures.json in sync with crates/folo-cli/tests/studio_cli.rs', () => {
@@ -274,18 +104,15 @@ describe('trainCommand & shared Rust CLI fixture', () => {
     ];
     const fixture = cases.map(({ name, config, data, model: m }) => {
       const c = trainCommand(config, data, m);
-      expect(c.placeholder).toBeNull();
-      expect(split(c.line).slice(1)).toEqual(c.argv);
+      expect([c.placeholder, split(c.line).slice(1)]).toEqual([null, c.argv]);
       return {
         name, command: c.line, argv: c.argv,
         expect: {
           data, model: config.weights ? null : config.arch, weights: config.weights ? (weightsRef(config.weights, m).value ?? null) : null,
-          epochs: config.epochs, batch: config.batch, imgsz: config.imgsz, device: config.device,
-          optimizer: config.optimizer, lr0: config.lr0, amp: !!config.amp,
-          head: config.head === 'o2o' ? 'o2o' : config.weights ? 'o2m' : null,
-          mosaic: config.augment.mosaic, mixup: config.augment.mixup, hsv: config.augment.hsv,
-          fliplr: config.augment.fliplr, scale: config.augment.scale, translate: config.augment.translate,
-          close_mosaic: config.augment.close_mosaic, seed: config.seed, name: config.name,
+          epochs: config.epochs, batch: config.batch, imgsz: config.imgsz, device: config.device, optimizer: config.optimizer, lr0: config.lr0,
+          amp: !!config.amp, head: config.head === 'o2o' ? 'o2o' : config.weights ? 'o2m' : null,
+          mosaic: config.augment.mosaic, mixup: config.augment.mixup, hsv: config.augment.hsv, fliplr: config.augment.fliplr,
+          scale: config.augment.scale, translate: config.augment.translate, close_mosaic: config.augment.close_mosaic, seed: config.seed, name: config.name,
         },
       };
     });

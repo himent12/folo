@@ -40,8 +40,8 @@ interface MockWorldSession {
 }
 
 const envById = (id: string) => WORLD_ENVS.find((e) => e.id === id);
-const modelSize = (m: Pick<WorldModel, 'imgsz' | 'width' | 'height'>): [number, number] => [m.width ?? m.imgsz, m.height ?? m.imgsz];
-const configSize = (c: Pick<WorldTrainConfig, 'imgsz' | 'width' | 'height'>): [number, number] => [c.width ?? c.imgsz, c.height ?? c.imgsz];
+const dims = (x: { imgsz: number; width?: number | null; height?: number | null }): [number, number] => [x.width ?? x.imgsz, x.height ?? x.imgsz];
+const GPU_DEV = 'NVIDIA GeForce RTX 4080 SUPER (vulkan)';
 
 function makeRolloutMetrics(basePsnr: number, horizon: number): WorldHorizonMetric[] {
   return [1, 2, 4, 8, 16].filter((h) => h <= Math.max(4, horizon)).map((h) => {
@@ -123,74 +123,36 @@ export class MockWorld {
       this.#makeDataset('wds_breakout', 'breakout-64', 'breakout', 80, 96, 64, 0.2, 7, this.#t0 - 2 * DAY),
       this.#makeDataset('wds_drive', 'drive-64', 'drive', 60, 80, 64, 0.2, 19, this.#t0 - 18 * HOUR),
     ];
-    const arenaCfg: WorldTrainConfig = {
-      name: 'arena-world-s', dataset_id: 'wds_arena', arch: 'folo-world-s', epochs: 50, batch: 16, imgsz: 64,
-      width: 64, height: 64, memory_channels: 32, bptt_steps: 4, cache_ram: true,
-      context_frames: 4, rollout_horizon: 16, denoise_steps: 4, solver: 'midpoint', lr0: 0.0003,
-      optimizer: 'adamw', device: 'gpu:0', amp: false, seed: 42, predict_reward: true, predict_done: true,
-    };
-    const liveCfg: WorldTrainConfig = {
-      name: 'arena-world-n-live', dataset_id: 'wds_arena', arch: 'folo-world-n', epochs: 40, batch: 16, imgsz: 64,
-      width: 64, height: 64, memory_channels: 16, bptt_steps: 2,
-      context_frames: 4, rollout_horizon: 16, denoise_steps: 4, solver: 'euler', lr0: 0.0003,
-      optimizer: 'adamw', device: 'gpu:0', amp: false, seed: 11, predict_reward: true, predict_done: false,
-    };
-    const driveCfg: WorldTrainConfig = {
-      name: 'drive-world-n', dataset_id: 'wds_drive', arch: 'folo-world-n', epochs: 40, batch: 16, imgsz: 128,
-      width: 128, height: 72,
-      context_frames: 4, rollout_horizon: 8, denoise_steps: 4, solver: 'heun', lr0: 0.0003,
-      optimizer: 'adamw', device: 'gpu:0', amp: false, seed: 19, predict_reward: true, predict_done: false,
-    };
+    const mkCfg = (o: Partial<WorldTrainConfig> & Pick<WorldTrainConfig, 'name' | 'dataset_id' | 'arch'>): WorldTrainConfig => ({
+      epochs: 40, batch: 16, imgsz: 64, width: 64, height: 64, context_frames: 4, rollout_horizon: 16, denoise_steps: 4,
+      solver: 'euler', lr0: 0.0003, optimizer: 'adamw', device: 'gpu:0', amp: false, seed: 11, predict_reward: true, predict_done: false, ...o,
+    });
+    const arenaCfg = mkCfg({ name: 'arena-world-s', dataset_id: 'wds_arena', arch: 'folo-world-s', epochs: 50, memory_channels: 32, bptt_steps: 4, cache_ram: true, solver: 'midpoint', seed: 42, predict_done: true });
+    const liveCfg = mkCfg({ name: 'arena-world-n-live', dataset_id: 'wds_arena', arch: 'folo-world-n', memory_channels: 16, bptt_steps: 2 });
+    const driveCfg = mkCfg({ name: 'drive-world-n', dataset_id: 'wds_drive', arch: 'folo-world-n', imgsz: 128, width: 128, height: 72, rollout_horizon: 8, solver: 'heun', seed: 19 });
+    const mkRun = (id: string, config: WorldTrainConfig, datasetName: string, env: string, createdAt: number, epochMs: number, stepsPerEpoch: number, modelId: string, ep: number, doneAt?: number): MockWorldRun => ({
+      id, name: config.name, config, datasetName, env, createdAt, startedAt: doneAt !== undefined ? createdAt : createdAt + MIN, epochMs, stepsPerEpoch, modelId, device: GPU_DEV,
+      ...(doneAt !== undefined ? { terminal: { status: 'completed', atEpoch: ep, at: doneAt }, modelPublished: true } : {}),
+      liveSeedEpoch: ep, lastEmittedStep: ep * stepsPerEpoch, lastEmittedEpoch: ep,
+    });
     this.#runs = [
-      {
-        id: 'wrun_arena_live', name: liveCfg.name, config: liveCfg, datasetName: 'arena-64', env: 'arena',
-        createdAt: this.#t0 - 14 * MIN, startedAt: this.#t0 - 13 * MIN, epochMs: 12_000, stepsPerEpoch: 24,
-        modelId: 'wm_arena_live', device: 'NVIDIA GeForce RTX 4080 SUPER (vulkan)', liveSeedEpoch: 18,
-        lastEmittedStep: 18 * 24, lastEmittedEpoch: 18,
-      },
-      {
-        id: 'wrun_arena_done', name: arenaCfg.name, config: arenaCfg, datasetName: 'arena-64', env: 'arena',
-        createdAt: this.#t0 - 6 * HOUR, startedAt: this.#t0 - 6 * HOUR, epochMs: 15_000, stepsPerEpoch: 24,
-        modelId: 'wm_arena_s', device: 'NVIDIA GeForce RTX 4080 SUPER (vulkan)',
-        terminal: { status: 'completed', atEpoch: 50, at: this.#t0 - 5 * HOUR },
-        modelPublished: true, liveSeedEpoch: 50, lastEmittedStep: 50 * 24, lastEmittedEpoch: 50,
-      },
-      {
-        id: 'wrun_drive_done', name: driveCfg.name, config: driveCfg, datasetName: 'drive-64', env: 'drive',
-        createdAt: this.#t0 - 14 * HOUR, startedAt: this.#t0 - 14 * HOUR, epochMs: 14_000, stepsPerEpoch: 18,
-        modelId: 'wm_drive_n', device: 'NVIDIA GeForce RTX 4080 SUPER (vulkan)',
-        terminal: { status: 'completed', atEpoch: 40, at: this.#t0 - 13 * HOUR },
-        modelPublished: true, liveSeedEpoch: 40, lastEmittedStep: 40 * 18, lastEmittedEpoch: 40,
-      },
+      mkRun('wrun_arena_live', liveCfg, 'arena-64', 'arena', this.#t0 - 14 * MIN, 12_000, 24, 'wm_arena_live', 18),
+      mkRun('wrun_arena_done', arenaCfg, 'arena-64', 'arena', this.#t0 - 6 * HOUR, 15_000, 24, 'wm_arena_s', 50, this.#t0 - 5 * HOUR),
+      mkRun('wrun_drive_done', driveCfg, 'drive-64', 'drive', this.#t0 - 14 * HOUR, 14_000, 18, 'wm_drive_n', 40, this.#t0 - 13 * HOUR),
     ];
+    const mkModel = (id: string, name: string, arch: WorldArch, envIdx: number, solver: WorldOdeSolver, seed: number, createdMs: number, o: Partial<WorldModel> = {}): WorldModel => {
+      const precision = o.precision ?? 'f32', predictDone = o.predict_done ?? true, params = ARCH_SPECS[arch].params;
+      return {
+        id, name, arch, imgsz: 64, width: 64, height: 64, memory_channels: 0, latent_space: false, context_frames: 4, denoise_steps: 4,
+        solver, action_space: WORLD_ENVS[envIdx]!.action_space, predict_reward: true, predict_done: predictDone, params,
+        bytes: Math.round(params * (precision === 'f16' ? 2.04 : 4.02)), created: iso(createdMs), run_id: null, dataset_id: null, precision,
+        eval: makeEvalReport(arch, solver, 4, true, predictDone, seed, 16), ...o,
+      };
+    };
     this.#models = [
-      {
-        id: 'wm_arena_s', name: 'arena-world-s-best', arch: 'folo-world-s', imgsz: 64, width: 64, height: 64,
-        memory_channels: 32, latent_space: false, context_frames: 4,
-        denoise_steps: 4, solver: 'midpoint', action_space: WORLD_ENVS[0]!.action_space,
-        predict_reward: true, predict_done: true, params: ARCH_SPECS['folo-world-s'].params,
-        bytes: Math.round(ARCH_SPECS['folo-world-s'].params * 2.04), created: iso(this.#t0 - 5 * HOUR),
-        run_id: 'wrun_arena_done', dataset_id: 'wds_arena', precision: 'f16',
-        eval: makeEvalReport('folo-world-s', 'midpoint', 4, true, true, 42, 16),
-      },
-      {
-        id: 'wm_breakout_n', name: 'breakout-world-n', arch: 'folo-world-n', imgsz: 64, width: 64, height: 64,
-        memory_channels: 0, latent_space: false, context_frames: 4,
-        denoise_steps: 4, solver: 'euler', action_space: WORLD_ENVS[1]!.action_space,
-        predict_reward: true, predict_done: true, params: ARCH_SPECS['folo-world-n'].params,
-        bytes: Math.round(ARCH_SPECS['folo-world-n'].params * 4.02), created: iso(this.#t0 - 1 * DAY),
-        run_id: null, dataset_id: 'wds_breakout', precision: 'f32',
-        eval: makeEvalReport('folo-world-n', 'euler', 4, true, true, 7, 16),
-      },
-      {
-        id: 'wm_drive_n', name: 'drive-world-n-best', arch: 'folo-world-n', imgsz: 128, width: 128, height: 72,
-        memory_channels: 0, latent_space: false, context_frames: 4,
-        denoise_steps: 4, solver: 'heun', action_space: WORLD_ENVS[2]!.action_space,
-        predict_reward: true, predict_done: false, params: ARCH_SPECS['folo-world-n'].params,
-        bytes: Math.round(ARCH_SPECS['folo-world-n'].params * 4.02), created: iso(this.#t0 - 13 * HOUR),
-        run_id: 'wrun_drive_done', dataset_id: 'wds_drive', precision: 'f32',
-        eval: makeEvalReport('folo-world-n', 'heun', 4, true, false, 19, 16),
-      },
+      mkModel('wm_arena_s', 'arena-world-s-best', 'folo-world-s', 0, 'midpoint', 42, this.#t0 - 5 * HOUR, { memory_channels: 32, run_id: 'wrun_arena_done', dataset_id: 'wds_arena', precision: 'f16' }),
+      mkModel('wm_breakout_n', 'breakout-world-n', 'folo-world-n', 1, 'euler', 7, this.#t0 - DAY, { dataset_id: 'wds_breakout' }),
+      mkModel('wm_drive_n', 'drive-world-n-best', 'folo-world-n', 2, 'heun', 19, this.#t0 - 13 * HOUR, { imgsz: 128, width: 128, height: 72, predict_done: false, run_id: 'wrun_drive_done', dataset_id: 'wds_drive' }),
     ];
   }
 
@@ -226,37 +188,15 @@ export class MockWorld {
   }
 
   #modelFromRun(r: MockWorldRun, now: number, modelId = r.modelId, suffix = 'best'): WorldModel {
-    const ds = this.#datasets.find((d) => d.record.id === r.config.dataset_id);
-    const env = envById(r.env);
-    const actionSpace = ds?.record.action_space ?? env?.action_space ?? WORLD_ENVS[0]!.action_space;
-    const spec = ARCH_SPECS[r.config.arch];
-    const done = r.terminal?.atEpoch ?? r.config.epochs;
-    const [width, height] = configSize(r.config);
+    const actionSpace = this.#datasets.find((d) => d.record.id === r.config.dataset_id)?.record.action_space ?? envById(r.env)?.action_space ?? WORLD_ENVS[0]!.action_space;
+    const spec = ARCH_SPECS[r.config.arch], done = r.terminal?.atEpoch ?? r.config.epochs, [width, height] = dims(r.config);
     return {
-      id: modelId,
-      name: `${r.name}-${suffix}`,
-      arch: r.config.arch,
-      imgsz: Math.max(width, height),
-      width,
-      height,
-      memory_channels: r.config.memory_channels ?? 0,
-      latent_space: Boolean(r.config.vae_id),
-      context_frames: r.config.context_frames,
-      denoise_steps: r.config.denoise_steps,
-      solver: r.config.solver,
-      action_space: structuredClone(actionSpace),
-      predict_reward: r.config.predict_reward,
-      predict_done: r.config.predict_done,
-      params: spec.params,
-      bytes: Math.round(spec.params * 4.02),
-      created: iso(r.terminal?.at ?? now),
-      run_id: r.id,
-      dataset_id: r.config.dataset_id,
-      precision: 'f32',
-      eval: makeEvalReport(
-        r.config.arch, r.config.solver, r.config.denoise_steps,
-        r.config.predict_reward, r.config.predict_done, r.config.seed + done, r.config.rollout_horizon,
-      ),
+      id: modelId, name: `${r.name}-${suffix}`, arch: r.config.arch, imgsz: Math.max(width, height), width, height,
+      memory_channels: r.config.memory_channels ?? 0, latent_space: Boolean(r.config.vae_id), context_frames: r.config.context_frames,
+      denoise_steps: r.config.denoise_steps, solver: r.config.solver, action_space: structuredClone(actionSpace),
+      predict_reward: r.config.predict_reward, predict_done: r.config.predict_done, params: spec.params,
+      bytes: Math.round(spec.params * 4.02), created: iso(r.terminal?.at ?? now), run_id: r.id, dataset_id: r.config.dataset_id, precision: 'f32',
+      eval: makeEvalReport(r.config.arch, r.config.solver, r.config.denoise_steps, r.config.predict_reward, r.config.predict_done, r.config.seed + done, r.config.rollout_horizon),
     };
   }
 
@@ -583,7 +523,7 @@ export class MockWorld {
 
   #buildFrame(sess: MockWorldSession, state: SimState, format: WorldStepFormat, live: boolean): WorldStepFrame {
     const idx = sess.frameIndex++;
-    const [width, height] = modelSize(sess.model);
+    const [width, height] = dims(sess.model);
     const dataUrl = renderSimFrameDataUrl(state, width, height);
     if (live) {
       sess.currentFrameIndex = idx;
@@ -617,53 +557,28 @@ export class MockWorld {
   }
 
   #sessionToApi(s: MockWorldSession, frame: WorldStepFrame): WorldSession {
-    const [width, height] = modelSize(s.model);
+    const [width, height] = dims(s.model);
     return {
-      id: s.id,
-      model_id: s.model.id,
-      arch: s.model.arch,
-      resolution: Math.max(width, height),
-      width,
-      height,
-      memory_channels: s.model.memory_channels ?? 0,
-      latent_space: Boolean(s.model.latent_space),
-      action_space: structuredClone(s.model.action_space),
-      denoise_steps: s.denoiseSteps,
-      solver: s.solver,
-      step: s.step,
-      created: s.created,
-      frame,
+      id: s.id, model_id: s.model.id, arch: s.model.arch, resolution: Math.max(width, height), width, height,
+      memory_channels: s.model.memory_channels ?? 0, latent_space: Boolean(s.model.latent_space),
+      action_space: structuredClone(s.model.action_space), denoise_steps: s.denoiseSteps, solver: s.solver, step: s.step, created: s.created, frame,
     };
   }
 
   createSession(body: CreateWorldSession, now: number): WorldSession {
-    const modelId = body.model_id?.trim() ?? '';
-    const runId = body.run_id?.trim() ?? '';
-    if (!modelId && !runId) {
-      throw new ApiError(400, 'invalid_body', 'Specify either `model_id` or `run_id`.');
-    }
-    if (modelId && runId) {
-      throw new ApiError(400, 'invalid_body', 'Specify either `model_id` or `run_id`, not both.');
-    }
-    if (!runId && body.checkpoint !== undefined && body.checkpoint !== null) {
-      throw new ApiError(400, 'invalid_body', '`checkpoint` is only valid when `run_id` is specified.');
-    }
-    if (body.checkpoint !== undefined && body.checkpoint !== null && body.checkpoint !== 'best' && body.checkpoint !== 'last') {
+    const modelId = body.model_id?.trim() ?? '', runId = body.run_id?.trim() ?? '';
+    if (!modelId && !runId) throw new ApiError(400, 'invalid_body', 'Specify either `model_id` or `run_id`.');
+    if (modelId && runId) throw new ApiError(400, 'invalid_body', 'Specify either `model_id` or `run_id`, not both.');
+    if (!runId && body.checkpoint != null) throw new ApiError(400, 'invalid_body', '`checkpoint` is only valid when `run_id` is specified.');
+    if (body.checkpoint != null && body.checkpoint !== 'best' && body.checkpoint !== 'last')
       throw new ApiError(400, 'invalid_config', `checkpoint must be 'best' or 'last', got '${String(body.checkpoint)}'.`);
-    }
     let m: WorldModel;
     if (runId) {
-      const r = this.#findRun(runId);
-      const wr = this.#toRun(r, now);
-      const ckpt = body.checkpoint ?? (wr.has_best ? 'best' : 'last');
-      if ((ckpt === 'best' && !wr.has_best) || !wr.has_checkpoint) {
+      const r = this.#findRun(runId), wr = this.#toRun(r, now), ckpt = body.checkpoint ?? (wr.has_best ? 'best' : 'last');
+      if ((ckpt === 'best' && !wr.has_best) || !wr.has_checkpoint)
         throw new ApiError(404, 'world_model_not_found', `World run '${runId}' has no ${ckpt} checkpoint saved yet.`);
-      }
-      const runModelId = ckpt === 'last' ? `${r.modelId}-last` : r.modelId;
-      m = this.#modelFromRun(r, now, runModelId, ckpt);
-    } else {
-      m = this.#findModel(modelId);
-    }
+      m = this.#modelFromRun(r, now, ckpt === 'last' ? `${r.modelId}-last` : r.modelId, ckpt);
+    } else m = this.#findModel(modelId);
     const { env, state } = this.#envForModel(m, body.init);
     const id = shortId('ws', `${m.id}:${env}:${now}:${this.#nextId++}`);
     const sess: MockWorldSession = {
@@ -676,14 +591,8 @@ export class MockWorld {
   }
 
   session(id: string): WorldSession {
-    const s = this.#findSession(id);
-    const [width, height] = modelSize(s.model);
-    return this.#sessionToApi(s, {
-      index: s.currentFrameIndex,
-      width,
-      height,
-      url: `/api/world/sessions/${encodeURIComponent(s.id)}/frames/${s.currentFrameIndex}`,
-    });
+    const s = this.#findSession(id), [width, height] = dims(s.model);
+    return this.#sessionToApi(s, { index: s.currentFrameIndex, width, height, url: `/api/world/sessions/${encodeURIComponent(s.id)}/frames/${s.currentFrameIndex}` });
   }
 
   stepSession(id: string, body: WorldStepRequest): WorldStepResponse {

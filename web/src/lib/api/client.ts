@@ -188,11 +188,6 @@ export function openEventStream<M>(
   };
 }
 
-/** Opens the SSE event stream for a world training run (`GET /api/world/runs/{id}/events`). */
-export function openWorldRunEvents(base: string, id: string, handlers: WorldEventHandlers, watch?: StreamWatch): () => void {
-  return openEventStream(`${base}/api/world/runs/${encodeURIComponent(id)}/events`, WORLD_EVENTS, handlers, undefined, undefined, watch);
-}
-
 // ---------- API errors, interface & helpers ----------
 
 /** Typed HTTP/network error from the Studio API client (`request` is `METHOD /api/path` without query when known). */
@@ -424,16 +419,16 @@ export class HttpApi implements Api {
     return json as T;
   }
 
-  async #fetchWeights<T>(id: string, query: string, what: string, read: (res: Response) => Promise<T>, signal?: AbortSignal): Promise<T> {
-    const res = await this.#fetchRaw(`/models/${enc(id)}/weights${query}`, { signal });
+  async #fetchBinary<T>(path: string, what: string, read: (res: Response) => Promise<T>, signal?: AbortSignal, request?: string): Promise<T> {
+    const res = await this.#fetchRaw(path, { signal }, request);
     if (!res.ok) {
       const err = ((await res.json().catch(() => undefined)) as ErrShape)?.error;
-      throw new ApiError(res.status, err?.code ?? `http_${res.status}`, err?.message ?? `Could not download ${what} (HTTP ${res.status}).`, err?.hint);
+      throw new ApiError(res.status, err?.code ?? `http_${res.status}`, err?.message ?? `Could not download ${what} (HTTP ${res.status}).`, err?.hint, request);
     }
-    try { return await read(res); } catch (e) { this.#netErr(e); }
+    try { return await read(res); } catch (e) { this.#netErr(e, request); }
   }
   #weightsFile = (id: string, query: string, fallback: string, what: string, signal?: AbortSignal) =>
-    this.#fetchWeights(id, query, what, async (r) => new File([await r.blob()], attachmentName(r.headers.get('content-disposition')) ?? fallback, { type: 'application/octet-stream' }), signal);
+    this.#fetchBinary(`/models/${enc(id)}/weights${query}`, what, async (r) => new File([await r.blob()], attachmentName(r.headers.get('content-disposition')) ?? fallback, { type: 'application/octet-stream' }), signal);
 
   // ---------- System & datasets ----------
   async health(signal?: AbortSignal) { const h = await this.#get<Health>('/health', signal); this.#archs.noteCapabilities(h); return h; }
@@ -464,7 +459,7 @@ export class HttpApi implements Api {
   exportModel = (id: string, format: ExportFormat, switches?: OnnxSwitches) =>
     this.#post<ExportResult>(`/models/${enc(id)}/export`, format === 'onnx' && switches ? { format, ...switches } : { format });
   modelWeights = (id: string, signal?: AbortSignal, format: WeightsFormat = 'f16') =>
-    this.#fetchWeights(id, format === 'stored' ? '' : '?format=f16', 'the model', (r) => r.arrayBuffer(), signal);
+    this.#fetchBinary(`/models/${enc(id)}/weights${format === 'stored' ? '' : '?format=f16'}`, 'the model', (r) => r.arrayBuffer(), signal);
   onnxFile = (id: string, switches: OnnxSwitches, signal?: AbortSignal) => {
     const on = (k: keyof OnnxSwitches) => (switches[k] ? 'true' : undefined);
     return this.#weightsFile(id, qs({ format: 'onnx', decode: on('decode'), dynamic: on('dynamic'), half: on('half') }), onnxFileName('model', !!switches.half, !!switches.decode), 'the ONNX file', signal);
@@ -600,22 +595,13 @@ export class HttpApi implements Api {
   deleteWorldRun = (id: string) => this.#del(`/world/runs/${enc(id)}`);
   worldRunMetrics = (id: string, signal?: AbortSignal) => this.#get<WorldRunMetrics>(`/world/runs/${enc(id)}/metrics`, signal);
   worldRunSamples = (id: string, signal?: AbortSignal) => this.#get<WorldRunSamples>(`/world/runs/${enc(id)}/samples`, signal);
-  worldRunEvents = (id: string, handlers: WorldEventHandlers) => {
-    const watch = this.reach || this.access || this.onRecover ? { reach: this.reach, access: this.access, onRecover: this.onRecover } : undefined;
-    return openWorldRunEvents(this.base, id, handlers, watch);
-  };
+  worldRunEvents = (id: string, handlers: WorldEventHandlers) => this.#stream(`/world/runs/${enc(id)}/events`, WORLD_EVENTS, handlers);
   worldModels = (signal?: AbortSignal) => this.#list<WorldModel>('/world/models', 'models', signal);
   worldModel = (id: string, signal?: AbortSignal) => this.#get<WorldModel>(`/world/models/${enc(id)}`, signal);
   evalWorldModel = (id: string, body: WorldEvalRequest = {}, signal?: AbortSignal) => this.#post<WorldEvalReport>(`/world/models/${enc(id)}/eval`, body, signal);
   exportWorldModel = (id: string, body: WorldExportSpec) => this.#post<WorldExportResult>(`/world/models/${enc(id)}/export`, body);
-  async worldModelWeights(id: string, signal?: AbortSignal): Promise<ArrayBuffer> {
-    const res = await this.#fetchRaw(`/world/models/${enc(id)}/weights`, { signal }, `GET /api/world/models/${id}/weights`);
-    if (!res.ok) {
-      const err = ((await res.json().catch(() => undefined)) as ErrShape)?.error;
-      throw new ApiError(res.status, err?.code ?? `http_${res.status}`, err?.message ?? `Could not download world model weights (HTTP ${res.status}).`, err?.hint, `GET /api/world/models/${id}/weights`);
-    }
-    try { return await res.arrayBuffer(); } catch (e) { this.#netErr(e, `GET /api/world/models/${id}/weights`); }
-  }
+  worldModelWeights = (id: string, signal?: AbortSignal) =>
+    this.#fetchBinary(`/world/models/${enc(id)}/weights`, 'world model weights', (r) => r.arrayBuffer(), signal, `GET /api/world/models/${id}/weights`);
   worldModelWeightsUrl = (id: string) => `${this.base}/api/world/models/${enc(id)}/weights`;
   deleteWorldModel = (id: string) => this.#del(`/world/models/${enc(id)}`);
   createWorldSession = (body: CreateWorldSession) => this.#post<WorldSession>('/world/sessions', body);
