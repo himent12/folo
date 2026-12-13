@@ -51,6 +51,12 @@ impl FoloApp {
             return self.page_frame(&t, header, body, cx);
         };
 
+        if std::mem::take(&mut self.label.focus_edit_after_save)
+            && !self.any_overlay()
+            && self.label.new_job.is_none()
+        {
+            self.focus_key_and_reveal("label-edit", window, cx);
+        }
         let reviewed_n = self.label.images.get(id).and_then(|l| l.ready()).map(|imgs| {
             imgs.iter().filter(|i| i.status == LabelImageStatus::Labeled && i.reviewed).count() as u64
         });
@@ -94,7 +100,25 @@ impl FoloApp {
         let content_w = self.content_width(window);
         let rail_w = 304.;
         let stacked = content_w < 864. + rail_w + 16.;
+        let editing =
+            self.label.new_job.as_ref().and_then(|f| f.editing.as_ref()).is_some_and(|j| j.id == job.id);
+        let edit_why = if job.status.is_active() {
+            Some("Wait for the agent to finish before editing this job")
+        } else if self.label.editor.is_dirty() {
+            Some("Save or discard your box edits before editing this job")
+        } else {
+            None
+        };
         let mut ui = self.kit(window, cx);
+        let jid_edit = job.id.clone();
+        let edit_btn = ui.opt(
+            "label-edit",
+            "Edit job",
+            Btn::Secondary,
+            Some("icons/pencil.svg"),
+            edit_why,
+            move |this, w, cx| this.edit_label_job(&jid_edit, w, cx),
+        );
         let made_link = made_ds.map(|(target, label)| {
             ui.sec("label-open-ds", label, Some("icons/database.svg"), move |this, w, cx| {
                 this.navigate(Route::Dataset(target.clone()), w, cx)
@@ -150,13 +174,17 @@ impl FoloApp {
                 .into_any_element(),
             );
         }
-        actions.extend([
-            add_btn.into_any_element(),
-            export_btn.into_any_element(),
-            del_btn.into_any_element(),
-        ]);
+        if !editing {
+            actions.extend([
+                edit_btn.into_any_element(),
+                add_btn.into_any_element(),
+                export_btn.into_any_element(),
+                del_btn.into_any_element(),
+            ]);
+        }
         let header = detail_header(&t, title_row, subtitle, actions);
 
+        let edit_form = editing.then(|| self.new_label_job_form(&t, window, cx));
         let add_form = self
             .label
             .add_folder
@@ -178,7 +206,7 @@ impl FoloApp {
         } else {
             row(16.).items_start().child(div().grow().child(main)).child(w_fix(rail_w).min_w_0().child(rail))
         };
-        let body = vstack(16.).children(add_form).children(export_form).child(workspace);
+        let body = vstack(16.).children(edit_form).children(add_form).children(export_form).child(workspace);
         self.page_frame(&t, header, body, cx)
     }
 }

@@ -594,6 +594,7 @@ fn label_calls_hit_their_paths_page_and_decode_sse_and_conflicts() {
     let img2 = r#"{"id":"li_2","file":"b.jpg","width":640,"height":480,"status":"pending","boxes":[],"source":null,"error":null,"reviewed":false}"#;
     let sse = format!("event: job\ndata: {job_json}\n\nevent: reload\ndata: {{}}\n\n");
     let (url, reqs) = canned_server(vec![
+        json("200 OK", job_json),
         json("200 OK", &format!(r#"{{"images":[{img1}],"total":2}}"#)),
         json("200 OK", &format!(r#"{{"images":[{img2}],"total":2}}"#)),
         json(
@@ -603,6 +604,22 @@ fn label_calls_hit_their_paths_page_and_decode_sse_and_conflicts() {
         http_resp("200 OK", "content-type: text/event-stream\r\n", &sse),
     ]);
     let api = HttpBackend::new(&url);
+    let update = UpdateLabelJob {
+        name: Some("street".into()),
+        expect: Some(folo_api::LabelJobExpectation { name: Some("road".into()), ..Default::default() }),
+        ..Default::default()
+    };
+    let job = api.update_label_job("lb_1", &update).unwrap();
+    assert_eq!(job.classes, ["car", "person"]);
+    let request = reqs.recv().unwrap();
+    assert!(request.starts_with("PUT /api/label/jobs/lb_1 "));
+    let (_, payload) = request.split_once("\r\n\r\n").unwrap();
+    let sent: UpdateLabelJob = serde_json::from_str(payload).unwrap();
+    assert_eq!(sent, update);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(payload).unwrap(),
+        serde_json::json!({"name": "street", "expect": {"name": "road"}})
+    );
     let page = api.label_images("lb_1", 0, 1000).unwrap();
     assert_eq!(
         (page.total, page.images.len(), page.images[0].id.as_str(), page.images[1].id.as_str()),

@@ -12,7 +12,7 @@ import { lastKnown, Now } from '$lib/api/freshness';
 import { ApiError, hub } from '$lib/api/index';
 import { isActive, LiveLabelJob } from '$lib/api/liveLabel';
 import { Resource } from '$lib/api/resource';
-import type { Dataset } from '$lib/api/types';
+import type { Dataset, UpdateLabelJob } from '$lib/api/types';
 import { media } from '$lib/design/tokens';
 import { ago, num } from '$lib/format';
 import { AGENT_NAME, INSTRUCTIONS_MAX } from '$lib/label';
@@ -75,7 +75,21 @@ export default function LabelJob() {
   effect(() => { setCrumbs({ label: 'Labeling', path: '/datasets/label' }, { label: job.get()?.name ?? id.get() }); });
 
   const { setQuery, isBacking } = useQueryPatch('label-job', () => id.peek(), (x) => `/datasets/label/${encodeURIComponent(x)}`, 'labeljob.from');
-  const shown = computed(() => (show.get() === 'all' ? live.images : live.images.filter((i) => inFilter(i, show.get()))));
+  const classId = computed(() => {
+    const raw = router.route.query.get('class');
+    if (!raw || !/^(0|[1-9]\d*)$/.test(raw)) return null;
+    const index = Number(raw);
+    return index < (job.get()?.classes.length ?? 0) ? index : null;
+  });
+  const matching = computed(() => {
+    const cls = classId.get();
+    return cls === null ? live.images : live.images.filter((i) => i.boxes.some((b) => b.class === cls));
+  });
+  // The editor must step through exactly the sequence shown in the tile grid.
+  const shown = computed(() => {
+    const status = show.get();
+    return status === 'all' ? matching.get() : matching.get().filter((i) => inFilter(i, status));
+  });
   const reviewed = computed(() => live.images.reduce((n, i) => n + (i.status === 'labeled' && i.reviewed ? 1 : 0), 0));
 
   effect(() => {
@@ -89,8 +103,22 @@ export default function LabelJob() {
     });
   });
 
-  const instructions = new Instructions(() => live.job, (jobId, text) => live.act(() => hub.api.updateLabelJob(jobId, { instructions: text })));
-  effect(() => { const server = job.get()?.instructions ?? ''; untrack(() => instructions.sync(server)); });
+  async function saveJob(jobId: string, change: UpdateLabelJob) {
+    const epoch = hub.epoch;
+    try { return await live.act(() => hub.api.updateLabelJob(jobId, change)); }
+    catch (e) {
+      if (e instanceof ApiError && e.code === 'label_job_changed' && sameJob(jobId, epoch)) {
+        await live.act(() => hub.api.labelJob(jobId)).catch(() => undefined);
+      }
+      throw e;
+    }
+  }
+  const instructions = new Instructions(() => live.job, (jobId, text, previous) =>
+    saveJob(jobId, { instructions: text, expect: { instructions: previous } }));
+  effect(() => {
+    const server = job.get()?.instructions ?? '', source = `${hub.epoch}/${id.get()}`;
+    untrack(() => instructions.sync(server, source));
+  });
   effect(() => { if (instructions.text.length <= INSTRUCTIONS_MAX && instructions.error?.startsWith('At most')) instructions.error = null; });
 
   let mounted = true;
@@ -248,7 +276,10 @@ export default function LabelJob() {
             <div class="work" class:review-first={datasetNext.get() || j().counts.images === 0}>
               <div class="main">
                 <ImagesArea
-                  jobId={j().id} classes={j().classes} images={live.images} show={show.get()} uploads={uploads}
+                  jobId={j().id} classes={j().classes} images={matching.get()} show={show.get()} uploads={uploads}
+                  filter={{ classId: classId.get(), total: live.images.length, shown: shown.get() }}
+                  onclass={(value) => setQuery({ class: value })}
+                  onclear={() => setQuery({ class: null, show: null })}
                   onshow={(s) => setQuery({ show: s === 'all' ? null : s })}
                   onopen={(imageId) => setQuery({ image: imageId }, !imageParam.peek())}
                   onbrowse={() => fileInput?.click()} onadd={openAdd}
@@ -259,6 +290,7 @@ export default function LabelJob() {
                   <AgentPanel
                     job={j()} agents={agents.data} agentsError={agents.error} retryAgents={() => agents.refresh()} choice={choice}
                     bind:instructions={field(instructions, 'text')} instructionsError={instructions.error} instructionsSaved={instructions.saved}
+                    otherInstructions={instructions.other} onresolveinstructions={(keep) => instructions.resolve(keep)}
                     starting={starting.get()} startError={startError.get()} lost={live.lost !== null}
                     onsaveinstructions={() => void instructions.save()} onstart={() => void start()}
                     onagain={() => againOpen.set(true)} onstop={() => stopOpen.set(true)} onedit={() => editOpen.set(true)}
@@ -272,7 +304,7 @@ export default function LabelJob() {
           <Editor live={live} job={j()} images={shown.get()} imageId={imageParam.get()} choice={choice} onnavigate={(to) => setQuery({ image: to })} />
           <AddImagesDialog bind:open={addOpen} bind:tab={addTab} uploads={uploads} onbrowse={() => fileInput?.click()} />
           <DatasetDialog bind:open={datasetOpen} job={j()} oncreated={created} />
-          <JobDialog bind:open={editOpen} job={j()} hasBoxes={live.images.some((i) => i.boxes.length > 0)} onsave={(change) => live.act(() => hub.api.updateLabelJob(j().id, change))} />
+          <JobDialog bind:open={editOpen} job={j()} hasBoxes={live.images.some((i) => i.boxes.length > 0)} onsave={(change) => saveJob(j().id, change)} />
 
           <JobConfirm open={stopOpen} busy={stopBusy.get()} status={stopStatus} title={`Stop labeling ${j().name}?`} description="The agent's calls in flight end, and the images they held keep the labels they had. What it has labeled so far stays." cancelLabel="Keep labeling" confirmLabel="Stop" icon={Square} onConfirm={stop} />
           <JobConfirm open={againOpen} busy={starting.get()} status={againStatus} title={`Label all ${imagesText(j().counts.images)} again?`} description={`${choice.agent ? AGENT_NAME[choice.agent.id] : 'The agent'} labels every image again. The labels they have now, hand-drawn ones too, are replaced.`} confirmLabel="Label all again" icon={RotateCw} onConfirm={() => start('all')} />

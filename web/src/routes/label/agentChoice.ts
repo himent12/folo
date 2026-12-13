@@ -45,30 +45,63 @@ export class Instructions {
   #text = signal('');
   #error = signal<string | null>(null);
   #saved = signal(false);
+  #other = signal<string | null>(null);
   #taken = '';
+  #source: string | undefined;
   #queue: Promise<boolean> = Promise.resolve(true);
 
-  constructor(readonly job: () => LabelJob | undefined, readonly send: (jobId: string, instructions: string) => Promise<unknown>) {}
+  constructor(readonly job: () => LabelJob | undefined, readonly send: (jobId: string, instructions: string, previous: string) => Promise<unknown>) {}
 
   get text(): string { return this.#text.get(); }
   set text(v: string) { this.#text.set(v); if (v !== this.#taken) this.#saved.set(false); }
   get saved(): boolean { return this.#saved.get(); }
+  get other(): string | null { return this.#other.get(); }
   get error(): string | null { return this.#error.get(); }
   set error(v: string | null) { this.#error.set(v); }
 
-  sync(server: string) { if (this.#text.peek() === this.#taken) this.text = server; this.#taken = server; }
-  save(): Promise<boolean> { return (this.#queue = this.#queue.then(() => this.#save())); }
+  sync(server: string, source = this.job()?.id) {
+    if (source !== this.#source) {
+      this.#source = source;
+      this.#taken = server; this.text = server;
+      this.#other.set(null); this.error = null; this.#saved.set(false);
+      return;
+    }
+    // A remote edit must not silently change the precondition of a dirty draft.
+    if (this.#text.peek() === this.#taken || this.#text.peek() === server) {
+      this.#taken = server;
+      this.text = server;
+      this.#other.set(null);
+    } else {
+      this.#other.set(server === this.#taken ? null : server);
+    }
+  }
+  resolve(keepDraft: boolean) {
+    const latest = this.#other.peek();
+    if (latest === null) return;
+    this.#taken = latest;
+    if (!keepDraft) this.text = latest;
+    this.#other.set(null); this.error = null; this.#saved.set(false);
+  }
+  save(): Promise<boolean> {
+    const source = this.#source;
+    return (this.#queue = this.#queue.then(() => source === this.#source && this.#save(source)));
+  }
 
-  async #save(): Promise<boolean> {
+  async #save(source: string | undefined): Promise<boolean> {
     const job = this.job(), text = this.#text.peek();
+    if (this.#other.peek() !== null) return false;
     if (!job || isActive(job) || text === this.#taken) return true;
     if (text.length > INSTRUCTIONS_MAX) { this.error = `At most ${num(INSTRUCTIONS_MAX)} characters (now ${num(text.length)}).`; return false; }
     try {
-      await this.send(job.id, text);
-      this.#taken = text; this.error = null; this.#saved.set(this.#text.peek() === text);
-      return true;
+      await this.send(job.id, text, this.#taken);
+      if (source !== this.#source) return false;
+      this.#taken = text.trim();
+      if (this.#other.peek() === this.#taken) this.#other.set(null);
+      if (this.#text.peek() === text) this.text = this.#taken;
+      this.error = null; this.#saved.set(this.#text.peek() === this.#taken);
+      return this.#other.peek() === null;
     } catch (e) {
-      this.error = `Not saved: ${e instanceof Error ? e.message : String(e)}`;
+      if (source === this.#source && this.#other.peek() === null) this.error = `Not saved: ${e instanceof Error ? e.message : String(e)}`;
       return false;
     }
   }

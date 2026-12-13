@@ -320,6 +320,12 @@ describe('mock datasets, runs, queue, throughput, cloud & world models', () => {
     expect((await mk('all-agents').startLabeling('lb_7c21', { agent: 'antigravity', model: 'gemini-4-neon-xhigh' })).run).toMatchObject({ effort: 'high' });
 
     const ed = mk(), img = (await ed.labelImages('lb_7c21', { limit: 1 })).images[0]!;
+    const original = await ed.labelJob('lb_7c21');
+    await ed.updateLabelJob(original.id, { instructions: 'updated', expect: { instructions: original.instructions } });
+    await expect(ed.updateLabelJob(original.id, { name: 'stale', instructions: 'old', expect: { instructions: original.instructions } }))
+      .rejects.toMatchObject({ status: 409, code: 'label_job_changed' });
+    expect(await ed.updateLabelJob(original.id, { name: 'fresh', expect: { name: original.name } }))
+      .toMatchObject({ name: 'fresh', instructions: 'updated' });
     expect(await ed.updateLabelImage('lb_7c21', img.id, [{ class: 1, x1: -20, y1: 10, x2: 50, y2: img.height + 40 }])).toMatchObject({ status: 'labeled', source: 'manual', boxes: [{ class: 1, x1: 0, y1: 10, x2: 50, y2: img.height }] });
     const target = (await ed.labelImages('lb_51d0', { limit: 23 })).images[22]!, rev = boxRevision(target.boxes);
     await ed.updateLabelImage('lb_51d0', target.id, [], rev);

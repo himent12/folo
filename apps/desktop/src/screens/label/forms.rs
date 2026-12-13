@@ -1,4 +1,4 @@
-//! Inline forms for Agent Labeling: New labeling job, Add folder, and Export/Register as Dataset.
+//! Inline forms for Agent Labeling: Create or edit a labeling job, Add folder, and Export/Register as Dataset.
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{AnyElement, Context, Div, IntoElement, ParentElement, Styled, Window, div, px};
@@ -60,6 +60,7 @@ impl FoloApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let compact = prefix == "label-edit" && window.viewport_size().height < px(700.);
         let mut ui = self.kit(window, cx);
         let cancel = ui.sec(&format!("{prefix}-cancel"), "Cancel", None, on_cancel);
         let submit = ui.opt(
@@ -74,13 +75,16 @@ impl FoloApp {
             .flex()
             .justify_end()
             .gap(px(8.))
-            .when(actions_pt > 0., |d| d.items_center().pt(px(actions_pt)))
+            .when(!compact && actions_pt > 0., |d| d.items_center().pt(px(actions_pt)))
             .child(cancel)
             .child(submit);
-        panel_col(t)
-            .child(panel_header(t, title))
-            .child(body.p(px(16.)).children(err.map(|e| inline_error(t, e))).child(actions))
-            .into_any_element()
+        let header = panel_header(t, title);
+        let fields = body.p(px(16.)).children(err.map(|e| inline_error(t, e)));
+        if compact {
+            panel_col(t).child(header.child(actions)).child(fields).into_any_element()
+        } else {
+            panel_col(t).child(header).child(fields.child(actions)).into_any_element()
+        }
     }
 
     pub(super) fn new_label_job_form(
@@ -90,44 +94,76 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(form) = self.label.new_job.as_ref() else { return div().into_any_element() };
+        let edit = form.editing.is_some();
+        let compact = edit && window.viewport_size().height < px(700.);
         let classes_preview = parse_class_list(&form.classes.read(cx).text());
         let inp = |e| text_box(t, self, e, false, 34., window, cx).w_full();
         let (name_el, classes_el, instr_el) =
             (inp(form.name.clone()), inp(form.classes.clone()), inp(form.instructions.clone()));
         let (path_inp, err, sub) = (form.path.clone(), form.error.clone(), form.submitting);
-        let folder = self.folder_row(
-            t,
-            path_inp,
-            "label-new-browse",
-            |this, _, cx| this.browse_new_label_folder(cx),
-            window,
-            cx,
-        );
-        let body =
-            vstack(12.)
-                .child(
+        let folder = (!edit).then(|| {
+            self.folder_row(
+                t,
+                path_inp,
+                "label-new-browse",
+                |this, _, cx| this.browse_new_label_folder(cx),
+                window,
+                cx,
+            )
+        });
+        // Keep the review canvas in view on short windows. Fields wrap if space runs out.
+        let instructions = field_sm(t, "Instructions for the agent (optional)", instr_el);
+        let fields = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(12.))
+            .child(field_sm(t, "Name", name_el).flex_1().min_w(px(200.)))
+            .child(field_sm(t, "Classes (comma-separated)", classes_el).flex_1().min_w(px(260.)));
+        let mut below = None;
+        let fields = if compact {
+            fields.child(instructions.flex_1().min_w(px(260.)))
+        } else {
+            below = Some(instructions);
+            fields
+        };
+        let protected = form.editing.as_ref().is_some_and(|j| self.label_job_has_boxes(&j.id));
+        let body = vstack(12.)
+            .child(fields)
+            .when(!classes_preview.is_empty() || protected, |d| {
+                d.child(
                     div()
                         .flex()
+                        .items_center()
                         .flex_wrap()
-                        .gap(px(12.))
-                        .child(field_sm(t, "Name", name_el).flex_1().min_w(px(220.)))
-                        .child(field_sm(t, "Classes (comma-separated)", classes_el).flex_1().min_w(px(260.))),
+                        .gap(px(6.))
+                        .children(
+                            classes_preview.iter().enumerate().take(16).map(|(i, c)| class_pill(t, i, c)),
+                        )
+                        .when(protected, |d| {
+                            d.child(
+                                sm(
+                                    t.text_secondary,
+                                    "Keep class positions. Rename in place or append classes.",
+                                )
+                                .wrap(),
+                            )
+                        }),
                 )
-                .when(!classes_preview.is_empty(), |d| {
-                    d.child(div().flex().flex_wrap().gap(px(6.)).children(
-                        classes_preview.iter().enumerate().take(16).map(|(i, c)| class_pill(t, i, c)),
-                    ))
-                })
-                .child(field_sm(t, "Source folder (optional)", folder))
-                .child(field_sm(t, "Instructions for the agent (optional)", instr_el));
+            })
+            .when_some(folder, |d, folder| d.child(field_sm(t, "Source folder (optional)", folder)))
+            .children(below);
         self.label_form_card(
             t,
-            "New labeling job",
+            if edit { "Edit labeling job" } else { "New labeling job" },
             body,
             err.as_ref(),
-            "label-new",
+            if edit { "label-edit" } else { "label-new" },
             sub,
-            ("Creating…", "Create job", "icons/plus.svg", "Creating labeling job"),
+            if edit {
+                ("Saving…", "Save changes", "icons/check.svg", "Saving job changes")
+            } else {
+                ("Creating…", "Create job", "icons/plus.svg", "Creating labeling job")
+            },
             4.,
             |this, w, cx| this.close_new_label_job(w, cx),
             |this, _, cx| this.submit_new_label_job(cx),

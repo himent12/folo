@@ -88,7 +88,7 @@ api_structs! {
     Histogram { pub edges: Vec<f64> => "Bin edges, ascending.", pub counts: Vec<u64> => "Counts per bin." }
     /// `POST /api/datasets`: register a folder on disk.
     RegisterDataset {
-        #[serde(default)] pub name: Option<String> => "Display name; defaults to the folder name.",
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub name: Option<String> => "Display name; defaults to a unique name based on the folder.",
         pub path: String => "Root folder.",
         #[serde(default)] pub format: DatasetFormat => "Format; `auto` detects it.",
     }

@@ -499,10 +499,7 @@ mod tests {
         assert_eq!((init.event, snap.event), ("job", "job"));
         let mut rxs = [rx1, rx2, rx3];
         labeler
-            .update(
-                &job.id,
-                UpdateLabelJob { name: Some("cats-v2".into()), classes: None, instructions: None },
-            )
+            .update(&job.id, UpdateLabelJob { name: Some("cats-v2".into()), ..Default::default() })
             .unwrap();
         assert_shared_sse(&mut rxs, "job", "cats-v2").await;
         labeler.delete(&job.id).unwrap();

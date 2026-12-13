@@ -51,7 +51,7 @@ impl FoloApp {
                 cx,
                 act(|this, w, cx| {
                     this.navigate(Route::Datasets, w, cx);
-                    this.add_dataset_folder(cx);
+                    this.add_dataset_folder(w, cx);
                 }),
             ),
             FirstStep::NewRun => self.button(

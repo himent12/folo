@@ -169,7 +169,7 @@ export default function AddDatasetDialog(props: { open?: boolean; mode?: Mode; k
       const before = m === 'folder' ? (props.known ?? fetched.peek() ?? (await hub.api.datasets().catch(() => []))) : [];
       if (hub.epoch !== epoch || connecting()) return finish();
       const ds = m === 'folder'
-        ? await hub.api.createDataset({ name: folderName.get(), path: cleaned.get(), format: format.get() })
+        ? await hub.api.createDataset({ ...(name.peek().trim() ? { name: name.peek().trim() } : {}), path: cleaned.get(), format: format.get() })
         : await hub.api.createSyntheticDataset({ name: synthName.get(), images, classes: classes.get(), imgsz: Number(imgsz.get()), seed: parseSeed(seed.get())! });
       finish();
       if (hub.epoch !== epoch || connecting()) return;

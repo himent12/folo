@@ -33,8 +33,14 @@ export function classesError(classes: readonly string[]): string | null {
   return null;
 }
 
-export const classChangeError = (prev: readonly string[], next: readonly string[], hasBoxes: boolean): string | null =>
-  hasBoxes && next.length < prev.length ? 'Labels refer to classes by their place in the list, so classes can be renamed or added, not removed.' : null;
+export function classChangeError(prev: readonly string[], next: readonly string[], hasBoxes: boolean): string | null {
+  if (!hasBoxes) return null;
+  const positions = new Map(prev.map((name, i) => [name.toLowerCase(), i]));
+  const moved = next.some((name, i) => (positions.get(name.trim().toLowerCase()) ?? i) !== i);
+  return next.length < prev.length || moved
+    ? 'Labels refer to classes by their place in the list, so classes can be renamed or added, not removed or reordered.'
+    : null;
+}
 
 export function boxRevision(boxes: readonly Box[]): string {
   const dv = new DataView(new ArrayBuffer(20));

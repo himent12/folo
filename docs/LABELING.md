@@ -46,6 +46,10 @@ images you may not share with them.
    Drag from the centre of a small box to move it, or from a handle to resize it. The header counts unsaved
    boxes as you work. Use **Next unlabeled** to jump to an image that still needs boxes.
 
+   To check one class at a time, choose a class and a status above the grid. The status counts and
+   the editor’s previous and next buttons follow that selection. **Show all** clears both filters
+   when they have no matches.
+
    With a keyboard, press `1`–`9` (or click the quick class
    bar) to switch the active drawing class or reclassify the selected box, `D` to duplicate the selected box, `P` (or
    **Copy prev**) to copy boxes from the nearest preceding labeled image in the current filter (falling back to the
@@ -64,9 +68,22 @@ images you may not share with them.
    val, registered and ready for a training run. Images without labels are left out; a labeled image without
    boxes is kept as a background image. The job stays, so you can add images, label them and export again.
 
+When two people edit a job, Studio and Desktop send the previous values of the fields they change.
+On servers with `label_job_expect`, a rename can save alongside an instruction edit. If both people
+change the same field, the first save wins. For instructions in Studio, compare the saved version
+with your draft and choose **Use saved** or **Edit my draft**. For other edits, copy your draft,
+reopen the job and combine the changes. On older servers, coordinate edits to avoid overwriting them.
+
 ## Review in FOLO Desktop
 
-Open **Labeling**, choose a job and filter the images by review status or class. Use the numbered colour
+Open **Labeling** and choose a job. Between agent runs, use **Edit job** to change its name,
+classes or instructions. Once boxes exist, rename classes in place or add classes at the end.
+Each box keeps the same class index. Save box edits before changing the job. Adding classes at
+the end preserves Undo and Redo. Changing an existing class or removing a class clears that
+history. If someone else changes classes while you draw, review your draft before overwriting
+their changes. If a box uses a removed class, reload the server boxes to continue.
+
+You can filter the images by review status and class. Use the numbered colour
 buttons to choose a drawing class or reclassify the selected box. Short windows and jobs with more than
 three classes use a swatch menu to leave room for the box list. On Windows, assistive tools can select
 numbered boxes and read each box's class number, dimensions and selection state.

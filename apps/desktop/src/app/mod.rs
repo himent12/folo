@@ -39,6 +39,7 @@ mod playground_tests;
 mod playground_thresholds;
 #[cfg(test)]
 mod playtest_ux_tests;
+mod register;
 mod render;
 #[cfg(test)]
 mod run_actions_compare_tests;
@@ -360,6 +361,7 @@ pub struct FoloApp {
     pub new_run_draft: Option<NewRunForm>,
     pub new_run_last: Option<(crate::arch::ArchFamily, usize, usize, f32)>,
     pub open_new_run_pending: bool,
+    pub(crate) register: Option<register::RegisterForm>,
     pub synth: Option<SynthForm>,
     pub synth_seq: u64,
     pub restore_pending: bool,
@@ -640,6 +642,7 @@ impl FoloApp {
             new_run_draft: None,
             new_run_last: None,
             open_new_run_pending: false,
+            register: None,
             synth: None,
             synth_seq: 0,
             restore_pending: false,

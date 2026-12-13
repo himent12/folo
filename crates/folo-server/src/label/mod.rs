@@ -258,11 +258,19 @@ impl Labeler {
         let job = self.job(id)?;
         let mut state = job.live()?;
         state.check_idle("change the job")?;
+        if let Some(expect) = req.expect
+            && !expect.matches(&state.file.name, &state.file.classes, &state.file.instructions)
+        {
+            return Err(Error::conflict(
+                "label_job_changed",
+                "This field changed on the server. Reopen the job to review the latest value.",
+            ));
+        }
         if let Some(classes) = classes {
             let has_boxes = state.file.images.iter().any(|r| !r.boxes.is_empty());
-            if has_boxes && classes.len() < state.file.classes.len() {
+            if has_boxes && !folo_api::label_classes_keep_indices(&state.file.classes, &classes) {
                 return Err(invalid(format!(
-                    "the job's boxes refer to its {} classes by position: classes can be renamed and appended, not removed",
+                    "the job's boxes refer to its {} classes by position: classes can be renamed and appended, not removed or reordered",
                     state.file.classes.len()
                 )));
             }

@@ -46,6 +46,7 @@ fn features(st: &AppState) -> Vec<String> {
         (labeling, folo_api::FEATURE_AGENT_LABELING),
         (labeling, folo_api::FEATURE_LABEL_IMAGE_FILTERS),
         (labeling, folo_api::FEATURE_LABEL_REVISIONS),
+        (labeling, folo_api::FEATURE_LABEL_JOB_EXPECT),
         (labeling, folo_api::FEATURE_LABEL_IMAGE_PATH),
         (benches, folo_api::FEATURE_VISION_BENCH),
         (benches, crate::store::FEATURE_BENCH_UPLOAD_SAFE),

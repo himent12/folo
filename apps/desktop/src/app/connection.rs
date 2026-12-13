@@ -100,6 +100,7 @@ impl FoloApp {
     /// Swaps the data source; everything reloads from the new backend.
     pub fn set_backend(&mut self, api: Arc<dyn Backend>, mode: ServerMode, cx: &mut Context<Self>) {
         self.backend_gen += 1;
+        self.register = None;
         (self.throughput, self.bench_busy, self.bench_note) = (Load::Idle, false, None);
         (self.nr_estimate, self.nr_estimate_last, self.new_run_draft, self.new_run_last) =
             (None, None, None, None);
@@ -193,6 +194,7 @@ impl FoloApp {
         for e in [
             self.new_run.as_mut().map(|f| &mut f.error),
             self.synth.as_mut().map(|f| &mut f.error),
+            self.register.as_mut().map(|f| &mut f.error),
             self.bench.new_bench.as_mut().map(|f| &mut f.error),
             self.bench.new_loop.as_mut().map(|f| &mut f.error),
             self.bench.design.as_mut().map(|f| &mut f.error),

@@ -56,8 +56,8 @@ describe('AgentChoice & Instructions', () => {
   it('preserves mid-flight edits, serializes queued saves, reports errors, and skips saving while running', async () => {
     const setup = (status: LabelJob['status'] = 'idle') => {
       const job = { id: 'lb_1', status, instructions: 'old' } as LabelJob;
-      const sent: { text: string; answer: ReturnType<typeof deferred<void>> }[] = [];
-      const ins = new Instructions(() => job, (_id, text) => { const answer = deferred(); sent.push({ text, answer }); return answer.promise; });
+      const sent: { text: string; previous: string; answer: ReturnType<typeof deferred<void>> }[] = [];
+      const ins = new Instructions(() => job, (_id, text, previous) => { const answer = deferred(); sent.push({ text, previous, answer }); return answer.promise; });
       ins.sync('old');
       return { ins, sent };
     };
@@ -68,6 +68,20 @@ describe('AgentChoice & Instructions', () => {
     ins.sync('A'); expect(ins.text).toBe('B');
     void ins.save(); await tick();
     expect(sent.map((s) => s.text)).toEqual(['A', 'B']);
+    expect(sent.map((s) => s.previous)).toEqual(['old', 'A']);
+
+    const remote = setup();
+    remote.ins.text = 'my draft'; remote.ins.sync('another edit');
+    expect([remote.ins.text, remote.ins.other, await remote.ins.save(), remote.sent.length]).toEqual(['my draft', 'another edit', false, 0]);
+    remote.ins.resolve(true);
+    const retry = remote.ins.save(); await tick();
+    expect(remote.sent[0]).toMatchObject({ text: 'my draft', previous: 'another edit' });
+    remote.ins.sync('first instructions', 'another job');
+    remote.sent[0]!.answer.resolve();
+    expect([await retry, remote.ins.text, remote.ins.saved]).toEqual([false, 'first instructions', false]);
+    remote.ins.text = 'new draft'; remote.ins.sync('', 'another job');
+    remote.ins.resolve(false);
+    expect([remote.ins.text, remote.ins.other]).toEqual(['', null]);
 
     const q = setup();
     q.ins.text = 'A'; const first = q.ins.save(); await tick();
@@ -104,7 +118,7 @@ describe('AgentChoice & Instructions', () => {
     const active = setup('running');
     active.ins.sync('new'); expect(active.ins.text).toBe('new');
     active.ins.text = 'mine'; active.ins.sync('newer');
-    expect([active.ins.text, await active.ins.save(), active.sent.length]).toEqual(['mine', true, 0]);
+    expect([active.ins.text, await active.ins.save(), active.sent.length]).toEqual(['mine', false, 0]);
   });
 });
 
@@ -270,9 +284,11 @@ describe('label words, class rules, filter empty copy, and skip reasons', () => 
       classesError(['car', 'person']), classesError([]), classesError(['car', 'Car']), classesError(['a:b']),
       classesError(Array.from({ length: 81 }, (_, i) => `c${i}`)),
       classChangeError(['a', 'b'], ['a'], true), classChangeError(['a', 'b'], ['x', 'b', 'c'], true), classChangeError(['a', 'b'], ['a'], false),
+      classChangeError(['a', 'b'], ['B', 'a'], true), classChangeError(['a', 'b'], ['b', 'a'], false),
     ]).toEqual([
       null, expect.stringMatching(/at least one/), expect.stringMatching(/twice/), expect.stringMatching(/colon/),
       expect.stringMatching(/80/), expect.stringMatching(/not removed/), null, null,
+      expect.stringMatching(/reordered/), null,
     ]);
 
     const z = { pending: 0, labeling: 0, review: 0, reviewed: 0, failed: 0 };

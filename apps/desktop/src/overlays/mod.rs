@@ -6,6 +6,7 @@ mod inspector_ui;
 mod new_run;
 mod new_run_footer;
 mod palette;
+mod register;
 
 use folo_ui::prelude::FluentBuilder;
 use folo_ui::{
@@ -169,6 +170,7 @@ impl FoloApp {
     pub(crate) fn any_overlay(&self) -> bool {
         self.inspector.is_some()
             || self.new_run.is_some()
+            || self.register.is_some()
             || self.synth.is_some()
             || self.confirm_stop.is_some()
             || self.confirm_delete.is_some()
@@ -197,6 +199,9 @@ impl FoloApp {
         }
         if self.new_run.is_some() {
             push("new-run", self.new_run_dialog(window, cx));
+        }
+        if self.register.is_some() {
+            push("register", self.register_dialog(window, cx));
         }
         if self.synth.is_some() {
             push("synth", self.synth_dialog(window, cx));

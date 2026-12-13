@@ -16,6 +16,7 @@ import { TOUCH_ONLY } from '$lib/shell/shortcuts';
 import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
 import { gridView } from '$lib/ui/gridView';
+import { rafResize } from '$lib/ui/internal';
 import Panel from '$lib/ui/Panel';
 import Segmented from '$lib/ui/Segmented';
 import Select from '$lib/ui/Select';
@@ -64,10 +65,18 @@ const DENSITIES = [{ value: 's', label: 'S' }, { value: 'm', label: 'M' }, { val
 
 export default function ImagesArea(props: {
   jobId: string; classes: readonly string[]; images: readonly LabelImage[]; show: Show; uploads: Uploads;
+  filter?: { classId: number | null; total: number; shown: readonly LabelImage[] };
+  onclass?: (value: string | null) => void; onclear?: () => void;
   onshow: (s: Show) => void; onopen: (id: string) => void; onbrowse: () => void; onadd: (tab: 'upload' | 'folder') => void;
 }) {
   const touchOnly = new MediaQuery(TOUCH_ONLY, false), phoneQuery = new MediaQuery(media.phone, false);
   const phone = computed(() => phoneQuery.current), touch = computed(() => touchOnly.current || phone.get());
+  // A side-by-side agent panel leaves less room than the viewport suggests.
+  const width = signal(0);
+  const measure = (node: HTMLElement) => rafResize(node, () => width.set(node.clientWidth));
+  const compact = computed(() => phone.get() || (width.get() > 0 && width.get() < 720));
+  const split = computed(() => width.get() > 0 && width.get() < 425 && !!props.onclass && totalImages() > 0 && props.classes.length > 0);
+  const display = () => <DisplayMenu boxes={gridView.boxes} density={gridView.density} onboxes={(on) => (gridView.boxes = on)} ondensity={(d) => (gridView.density = d)} />;
   const counts = computed(() => {
     const c = { all: props.images.length, pending: 0, labeling: 0, review: 0, reviewed: 0, failed: 0 };
     for (const i of props.images) {
@@ -78,14 +87,24 @@ export default function ImagesArea(props: {
     }
     return c;
   });
-  const shown = computed(() => (props.show === 'all' ? props.images : props.images.filter((i) => inFilter(i, props.show))));
+  const shown = computed(() => props.filter?.shown ?? (props.show === 'all' ? props.images : props.images.filter((i) => inFilter(i, props.show))));
+  const classId = () => props.filter?.classId ?? null;
+  const totalImages = () => props.filter?.total ?? props.images.length;
+  const filterKey = () => `${props.show}:${classId() ?? 'all'}`;
+  const classOptions = computed(() => [{ value: '', label: 'All classes' }, ...props.classes.map((label, i) => ({ value: String(i), label }))]);
+  const classPicker = () => props.onclass && totalImages() > 0 && props.classes.length ? (
+    <span class="class-pick">
+      <Select label="Filter images by class" size="sm" options={classOptions.get()} value={String(classId() ?? '')}
+        onchange={(value) => props.onclass?.(value || null)} />
+    </span>
+  ) : null;
   const filterStatus = signal('');
-  let prevShow = untrack(() => props.show);
+  let prevShow = untrack(filterKey);
   effect(() => {
-    const cur = props.show;
+    const cur = filterKey();
     if (cur === prevShow) return;
     prevShow = cur;
-    const total = untrack(() => props.images.length);
+    const total = untrack(totalImages);
     if (!total) return void filterStatus.set('');
     const n = shown.peek().length;
     filterStatus.set(n < total ? `Showing ${num(n)} of ${count(total, 'image')}.` : `Showing all ${count(total, 'image')}.`);
@@ -139,19 +158,27 @@ export default function ImagesArea(props: {
 
   return (
     <section class="area" aria-label="Images" ondragenter={ondragenter} ondragover={(e) => hasFiles(e) && e.preventDefault()} ondragleave={ondragleave} ondrop={ondrop}>
-      <div class="lj-toolbar" class:phone={phone.get()}>
-        {phone.get() ? (
+      <div class="lj-toolbar" class:compact={compact.get()} class:split={split.get()} use:measure>
+        {compact.get() ? (
           <>
-            <span class="pick"><Select label="Filter images by status" size="sm" options={options.get().map((o) => ({ value: o.value, label: `${o.label} · ${o.meta}` }))} value={props.show} onchange={props.onshow} /></span>
-            <DisplayMenu boxes={gridView.boxes} density={gridView.density} onboxes={(on) => (gridView.boxes = on)} ondensity={(d) => (gridView.density = d)} />
-            <Button size="sm" icon={ImagePlus} aria-label="Add images" onclick={() => props.onadd('upload')} />
+            <div class="filters"><span class="pick"><Select label="Filter images by status" size="sm" options={options.get().map((o) => ({ value: o.value, label: `${o.label} · ${o.meta}`, short: split.get() ? o.label : undefined }))} value={props.show} onchange={props.onshow} /></span>
+            {classPicker()}</div>
+            {split.get() ? <span class="summary">{count(shown.get().length, 'image')}</span> : null}
+            {display()}
+            {split.get() ? <Button size="sm" icon={ImagePlus} onclick={() => props.onadd('upload')}>Add images</Button>
+              : <Button size="sm" icon={ImagePlus} aria-label="Add images" onclick={() => props.onadd('upload')} />}
           </>
         ) : (
           <>
-            <Segmented label="Filter images by status" size="sm" options={options.get()} value={props.show} onchange={props.onshow} disabled={!props.images.length} />
+            <Segmented label="Filter images by status" size="sm" options={options.get()} value={props.show} onchange={props.onshow} disabled={!totalImages()} />
+            {classPicker()}
             <span class="spacer"></span>
-            <ToggleButton pressed={gridView.boxes} label="Boxes" icon={Scan} onchange={(on) => (gridView.boxes = on)} />
-            <Segmented label="Thumbnail size" size="sm" options={[...DENSITIES]} value={gridView.density} onchange={(d) => (gridView.density = d)} />
+            {width.get() && width.get() < 910 ? display() : (
+              <>
+                <ToggleButton pressed={gridView.boxes} label="Boxes" icon={Scan} onchange={(on) => (gridView.boxes = on)} />
+                <Segmented label="Thumbnail size" size="sm" options={[...DENSITIES]} value={gridView.density} onchange={(d) => (gridView.density = d)} />
+              </>
+            )}
             <Button size="sm" icon={ImagePlus} onclick={() => props.onadd('upload')}>Add images</Button>
           </>
         )}
@@ -160,7 +187,7 @@ export default function ImagesArea(props: {
       <UploadStatus uploads={props.uploads} />
       <p class="sr-only" role="status" aria-live="polite" data-filter-status>{filterStatus.get()}</p>
 
-      {props.images.length === 0 ? (
+      {totalImages() === 0 ? (
         <div class="zone" class:dragging={dragging.get()}>
           <Viewfinder
             dragging={dragging.get()} title={touch.get() ? 'Choose images to label' : dragging.get() ? 'Release to add them' : 'Drop images to label'}
@@ -174,10 +201,14 @@ export default function ImagesArea(props: {
           />
         </div>
       ) : shown.get().length === 0 ? (
-        <Panel><EmptyState icon={ImageOff} title="No images here" description={emptyFilterDescription(props.show, counts.get())} actions={() => <Button onclick={() => props.onshow('all')}>Show all</Button>} /></Panel>
+        <Panel><EmptyState icon={ImageOff} title="No images here"
+          description={classId() === null ? emptyFilterDescription(props.show, counts.get())
+            : props.show === 'all' ? `No images have a “${props.classes[classId()!]}” box.`
+              : `No images with a “${props.classes[classId()!]}” box match this status.`}
+          actions={() => <Button onclick={() => props.onclear ? props.onclear() : props.onshow('all')}>Show all</Button>} /></Panel>
       ) : (
         <div class="grid-wrap">
-          <Key when={props.show}>
+          <Key when={filterKey()}>
             <TileGrid total={shown.get().length} density={gridView.density} aspect={aspect.get()} label={label} onopen={(i) => { const img = shown.peek()[i]; if (img) props.onopen(img.id); }} toolbar=".lj-toolbar" tile={tile} />
           </Key>
           {dragging.get() && !touch.get() ? <div class="over"><Viewfinder dragging title="Release to add them" description={() => <>They join the job as images to label.</>} /></div> : null}
@@ -191,8 +222,15 @@ css`
   .area { display: grid; gap: var(--space-3); align-content: start; min-width: 0; }
   .lj-toolbar { position: sticky; top: var(--size-topbar); z-index: calc(var(--z-sticky) - 1); display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); margin: calc(var(--space-2) * -1) 0 0; padding: var(--space-2) 0; background: color-mix(in srgb, var(--bg-app) 92%, transparent); backdrop-filter: blur(8px); }
   .spacer { flex: 1; }
-  .lj-toolbar.phone { flex-wrap: nowrap; gap: var(--space-2); }
-  .pick { flex: 1; min-width: 0; }
+  .lj-toolbar.compact { flex-wrap: nowrap; gap: var(--space-2); }
+  .filters { display: flex; flex: 1; min-width: 0; gap: var(--space-2); }
+  .lj-toolbar.split { flex-wrap: wrap; }
+  .split .filters { flex-basis: 100%; }
+  .summary { flex: 1; color: var(--text-secondary); font-size: var(--type-sm-size); font-variant-numeric: tabular-nums; }
+  .pick, .class-pick { flex: 1; min-width: 0; }
+  .class-pick { flex-basis: 136px; max-width: 192px; }
+  .compact .class-pick { flex-basis: 0; max-width: none; }
+  .compact .pick { flex-grow: 1.2; }
   .zone { display: grid; border-radius: var(--radius-lg); background: var(--bg-inset); --vf-pad: var(--space-8) var(--space-6); min-height: 360px; transition: background-color var(--dur-fast) var(--ease-standard); }
   .zone.dragging { background: color-mix(in srgb, var(--bg-inset), var(--accent-solid) 6%); }
   .grid-wrap { position: relative; }

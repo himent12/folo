@@ -98,7 +98,7 @@ impl FoloApp {
         let mut ui = self.kit(window, cx);
         let add = ui.pri("gs-add", "Add dataset", Some("icons/plus.svg"), |this, w, cx| {
             this.navigate(Route::Datasets, w, cx);
-            this.add_dataset_folder(cx);
+            this.add_dataset_folder(w, cx);
         });
         let synth = ui.sec("gs-synth", "Generate sample set", Some("icons/zap.svg"), |this, w, cx| {
             this.navigate(Route::Datasets, w, cx);

@@ -350,6 +350,7 @@ impl FoloApp {
 
     pub(super) fn dialog_open(&self) -> bool {
         self.new_run.is_some()
+            || self.register.is_some()
             || self.synth.is_some()
             || self.confirm_stop.is_some()
             || self.confirm_delete.is_some()
@@ -455,6 +456,7 @@ impl FoloApp {
             || self.new_run.as_ref().is_some_and(|f| {
                 [&f.name, &f.epochs_input, &f.lr_input, &f.close_input, &f.hours_input].into_iter().any(check)
             })
+            || self.register.as_ref().is_some_and(|f| [&f.path, &f.name].into_iter().any(check))
             || self.synth.as_ref().is_some_and(|f| [&f.name, &f.images].into_iter().any(check))
             || self.cloud.connect.as_ref().is_some_and(|f| f.fields.iter().chain([&f.name]).any(check))
             || self
@@ -500,6 +502,8 @@ impl FoloApp {
         } else if let Some(f) = &self.new_run {
             has_prefix(&["nr-", "dialog-close"])
                 || any_input(&[&f.name, &f.epochs_input, &f.lr_input, &f.close_input, &f.hours_input])
+        } else if let Some(f) = &self.register {
+            has_prefix(&["reg-", "dialog-close"]) || any_input(&[&f.path, &f.name])
         } else if let Some(f) = &self.synth {
             has_prefix(&["syn-", "dialog-close"]) || any_input(&[&f.name, &f.images])
         } else if self.inspector.is_some() {
@@ -543,7 +547,11 @@ impl FoloApp {
     pub(super) fn cycle_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let containers = if self.inspector.is_some() {
             vec![self.insp_list_scroll.clone()]
-        } else if self.new_run.is_some() || self.synth.is_some() || self.cloud.connect.is_some() {
+        } else if self.new_run.is_some()
+            || self.register.is_some()
+            || self.synth.is_some()
+            || self.cloud.connect.is_some()
+        {
             vec![self.dialog_scroll.clone()]
         } else if matches!(self.route, Route::Playground) {
             vec![self.play_side_scroll.clone(), self.page_scroll.clone()]

@@ -158,7 +158,13 @@ impl FoloApp {
                                 }
                             }
                         }
+                        if let Some(id) = route_label(&this.route)
+                            && let Some(next) = list.iter().find(|j| j.id == id)
+                        {
+                            this.prepare_label_class_update(next);
+                        }
                         this.label.jobs = Load::Ready(list);
+                        this.reconcile_label_class_filter();
                     }
                     Err(e) if this.label.jobs.ready().is_none() => this.label.jobs = Load::Failed(e),
                     Err(_) => {}
@@ -396,9 +402,11 @@ impl FoloApp {
         (l.selected_image, l.pending_advance, l.zoom, l.pan, l.scope) =
             (None, None, 1.0, (0., 0.), LabelScope::Unlabeled);
         l.editor.reset();
-        if !matches!(&self.route, Route::LabelJobs) {
-            l.new_job = None;
-        }
+        l.focus_edit_after_save = false;
+        l.new_job.take_if(|f| match &f.editing {
+            None => !matches!(self.route, Route::LabelJobs),
+            Some(job) => open_job.as_deref() != Some(&job.id),
+        });
         l.add_folder.take_if(|f| open_job.as_deref() != Some(f.job.as_str()));
         l.export_ds.take_if(|f| open_job.as_deref() != Some(f.job.as_str()));
         match &self.route {
@@ -419,11 +427,46 @@ impl FoloApp {
         if from_event {
             *self.label.job_event_seq.entry(job.id.clone()).or_insert(0) += 1;
         }
+        self.prepare_label_class_update(&job);
         if let Some(list) = self.label.jobs.ready_mut() {
             if !from_event {
                 self.label.jobs_seq += 1;
             }
             upsert_by_id(list, job, |j| j.id.as_str(), true);
+            self.reconcile_label_class_filter();
+        }
+    }
+
+    // A clean image can still have undo or redo snapshots with class indices that
+    // no longer exist or have a new meaning. Appends preserve all previous indices.
+    fn prepare_label_class_update(&mut self, next: &LabelJob) {
+        if self.label.editor.job_id.as_ref() != Some(&next.id)
+            || self.label_job_by_id(&next.id).is_none_or(|old| next.classes.starts_with(&old.classes))
+        {
+            return;
+        }
+        let editor = &mut self.label.editor;
+        editor.clear_drag();
+        editor.undo.clear();
+        editor.redo.clear();
+        editor.draw_class = editor.clamped_draw_class(next.classes.len());
+        if editor.is_dirty() {
+            editor.changed_elsewhere = true;
+            self.label.review_error = Some(ApiError::new(
+                "label_classes_changed",
+                "Classes changed on the server. Check the class of each box before saving.",
+            ));
+        }
+    }
+
+    // Both a local save and a remote update can remove a class on an empty job.
+    fn reconcile_label_class_filter(&mut self) {
+        let Some(class) = self.label.class_filter else { return };
+        let Some(id) = route_label(&self.route) else { return };
+        if self.label_job_by_id(id).is_some_and(|j| class as usize >= j.classes.len()) {
+            let id = id.to_string();
+            self.label.class_filter = None;
+            self.reconcile_selected_label_image(&id);
         }
     }
 

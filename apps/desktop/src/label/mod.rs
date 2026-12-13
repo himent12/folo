@@ -152,8 +152,10 @@ pub enum LabelImageFilter {
     Failed,
 }
 
-/// Inline form to create a new labeling job.
-pub struct NewLabelJobForm {
+/// Inline form to create a job or edit only the fields the user changed.
+pub struct LabelJobForm {
+    /// Original values identify the job and protect concurrent edits.
+    pub editing: Option<LabelJob>,
     pub seq: u64,
     pub name: Entity<TextInput>,
     pub classes: Entity<TextInput>,
@@ -238,7 +240,8 @@ pub struct LabelState {
     pub starting: bool,
     pub starting_seq: u64,
     pub start_error: Option<ApiError>,
-    pub new_job: Option<NewLabelJobForm>,
+    pub new_job: Option<LabelJobForm>,
+    pub focus_edit_after_save: bool,
     pub add_folder: Option<AddFolderForm>,
     pub export_ds: Option<ExportDatasetForm>,
     pub confirm_delete_job: Option<String>,
@@ -297,6 +300,7 @@ impl Default for LabelState {
             starting_seq: 0,
             start_error: None,
             new_job: None,
+            focus_edit_after_save: false,
             add_folder: None,
             export_ds: None,
             confirm_delete_job: None,

@@ -111,6 +111,187 @@ fn validation_routing_palette_job_crud_and_unsupported_backends() {
 }
 
 #[test]
+fn edits_keep_box_indices_and_preserve_unrelated_changes_when_reopened() {
+    let api = mock();
+    let mut h = AppHarness::open_api_keys(api.clone(), 1120., 720., Mode::Dark);
+    h.nav(Route::LabelJob(JOB.into()));
+    let before = h.read(|t| t.label_job_by_id(JOB).unwrap().clone());
+    assert!(before.counts.boxes > 0 && before.classes.len() > 1);
+    // A job event can omit boxes on non-labeled images from the aggregate.
+    // The loaded annotations must still protect class positions.
+    h.act(|t, _| {
+        t.label.jobs.ready_mut().unwrap().iter_mut().find(|j| j.id == JOB).unwrap().counts.boxes = 0;
+        assert!(t.label_job_has_boxes(JOB));
+    });
+    h.activate_settle("label-edit");
+    h.assert_mounted(&["label-edit-submit", "label-edit-cancel"]);
+    let mut swapped = before.classes.clone();
+    swapped.swap(0, 1);
+    for text in ["missing classes".to_string(), swapped.join(", ")] {
+        h.act_settle(|t, cx| {
+            let f = t.label.new_job.as_ref().unwrap();
+            t.set_text(&f.classes, &text, cx);
+            t.submit_label_form(cx);
+        });
+        h.check(|t| {
+            t.label
+                .new_job
+                .as_ref()
+                .unwrap()
+                .error
+                .as_ref()
+                .is_some_and(|e| e.message.contains("class position"))
+        });
+    }
+    let mut changed = before.classes.clone();
+    changed[0] = "seal".into();
+    changed.push("scratch".into());
+    h.act_settle(|t, cx| {
+        let f = t.label.new_job.as_ref().unwrap();
+        t.set_text(&f.name, "Seal review", cx);
+        t.set_text(&f.classes, changed.join(", "), cx);
+        t.set_text(&f.instructions, "Mark the outer rim.", cx);
+        t.submit_label_form(cx);
+    });
+    h.check(|t| t.label.new_job.is_none());
+    h.assert_focused("label-edit");
+    let saved = api.label_jobs().unwrap().into_iter().find(|j| j.id == JOB).unwrap();
+    assert_eq!(saved.name, "Seal review");
+    assert_eq!(saved.classes, changed);
+    assert_eq!(saved.instructions, "Mark the outer rim.");
+    assert_eq!(saved.counts.boxes, before.counts.boxes);
+
+    h.nav(Route::LabelJobs);
+    h.nav(Route::LabelJob(JOB.into()));
+    h.activate_settle("label-edit");
+    let update = crate::api::UpdateLabelJob {
+        instructions: Some("Mark the rim.\nSkip shadows.".into()),
+        ..Default::default()
+    };
+    api.update_label_job(JOB, &update).unwrap();
+    // The other client's update is on the server but its event has not arrived.
+    h.act_settle(|t, cx| {
+        let f = t.label.new_job.as_ref().unwrap();
+        t.set_text(&f.instructions, "Stale client", cx);
+        t.submit_label_form(cx);
+    });
+    h.check(|t| t.label.new_job.as_ref().unwrap().error.as_ref().unwrap().code == "label_job_changed");
+    let remote = api.label_jobs().unwrap().into_iter().find(|j| j.id == JOB).unwrap();
+    assert_eq!(remote.instructions, update.instructions.unwrap());
+    h.act_settle(|t, cx| {
+        t.label.jobs = t.store.api.label_jobs().into();
+        let f = t.label.new_job.as_ref().unwrap();
+        t.set_text(&f.instructions, "Overwrite", cx);
+        t.submit_label_form(cx);
+    });
+    h.check(|t| {
+        t.label
+            .new_job
+            .as_ref()
+            .unwrap()
+            .error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("changed on the server"))
+    });
+    h.press_settle("escape");
+    h.assert_route(Route::LabelJob(JOB.into()));
+    h.activate_settle("label-edit");
+    h.act_settle(|t, cx| {
+        t.set_text(&t.label.new_job.as_ref().unwrap().name, "Seals", cx);
+        t.submit_label_form(cx);
+    });
+    let final_job = api.label_jobs().unwrap().into_iter().find(|j| j.id == JOB).unwrap();
+    assert_eq!(final_job.name, "Seals");
+    assert_eq!(final_job.instructions, "Mark the rim.\nSkip shadows.");
+    h.activate_settle("label-edit");
+    let seq = h.read(|t| t.label.jobs_seq);
+    h.activate_settle("label-edit-submit");
+    h.assert_focused("label-edit");
+    assert_eq!(h.read(|t| t.label.jobs_seq), seq, "an unchanged form needs no PUT");
+
+    // A relist can drop the previous class. The visible filter and selection
+    // must agree even when that class was the only one selected.
+    h.act_settle(|t, cx| {
+        t.label.class_filter = Some(final_job.classes.len() as u32);
+        t.label.selected_image = None;
+        t.refresh_label_jobs(cx);
+    });
+    h.check(|t| t.label.class_filter.is_none() && t.label.selected_image.is_some());
+}
+
+#[test]
+fn class_changes_discard_incompatible_redo_after_save_relist_or_event() {
+    use crate::api::{BBox, CreateLabelJob, UpdateLabelJob};
+    let api = mock();
+    let job = api
+        .create_label_job(&CreateLabelJob {
+            name: "Empty images".into(),
+            path: Some("D:/images/parts".into()),
+            classes: vec!["bolt".into(), "nut".into(), "washer".into()],
+            instructions: String::new(),
+        })
+        .unwrap();
+    assert_eq!(job.counts.boxes, 0);
+    let mut h = AppHarness::open_api_keys(api.clone(), 1120., 720., Mode::Dark);
+    h.nav(Route::LabelJob(job.id.clone()));
+    let make_redo = |t: &mut super::FoloApp, class| {
+        let ed = &mut t.label.editor;
+        assert_eq!(ed.job_id.as_ref(), Some(&job.id));
+        ed.draw_class = class;
+        ed.add_box(BBox { class, x1: 10., y1: 10., x2: 20., y2: 20. });
+        assert!(ed.undo() && !ed.is_dirty() && ed.can_redo());
+    };
+    h.act(|t, _| make_redo(t, 2));
+    h.activate_settle("label-edit");
+    h.act_settle(|t, cx| {
+        let form = t.label.new_job.as_ref().unwrap();
+        t.set_text(&form.classes, "bolt, nut", cx);
+        t.submit_label_form(cx);
+    });
+    h.check(|t| !t.label.editor.can_redo() && t.label.editor.draw_class < 2);
+    h.act(|t, _| make_redo(t, 1));
+    let update = |classes: &[&str]| {
+        api.update_label_job(
+            &job.id,
+            &UpdateLabelJob {
+                classes: Some(classes.iter().map(|c| c.to_string()).collect()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    update(&["bolt", "nut", "screw"]);
+    h.act_settle(|t, cx| t.refresh_label_jobs(cx));
+    h.check(|t| t.label.editor.can_redo());
+    update(&["nut", "bolt", "screw"]);
+    h.act_settle(|t, cx| t.refresh_label_jobs(cx));
+    h.check(|t| !t.label.editor.can_redo());
+    let (tx, rx) = channel();
+    let (sub, _cancel) = LabelSubscription::new(rx);
+    let changed = update(&["bolt", "nut", "screw"]);
+    h.act_settle(|t, cx| {
+        make_redo(t, 1);
+        t.label.events = Some((job.id.clone(), sub));
+        tx.send(LabelEvent::Job(Box::new(changed))).unwrap();
+        assert!(t.label_pump(1, cx));
+        assert!(!t.label.editor.redo());
+    });
+    h.act(|t, _| {
+        make_redo(t, 2);
+        assert!(t.label.editor.redo() && t.label.editor.is_dirty());
+    });
+    update(&["bolt", "nut"]);
+    h.act_settle(|t, cx| t.refresh_label_jobs(cx));
+    h.act(|t, cx| {
+        assert!(t.label.editor.changed_elsewhere && t.label_draft_has_missing_class(&job.id));
+        let id = t.label.editor.image_id.clone().unwrap();
+        t.save_label_edits_overwrite(&job.id, &id, cx);
+        assert_eq!(t.label.review_error.as_ref().unwrap().code, "label_classes_changed");
+        assert!(t.label.editor.is_dirty() && !t.label.editor.can_undo());
+    });
+}
+
+#[test]
 fn review_workspace_keyboard_mutations_conflicts_agent_and_export() {
     let api = mock();
     let mut h = AppHarness::open_api_keys(api.clone(), 1280., 800., Mode::Light);

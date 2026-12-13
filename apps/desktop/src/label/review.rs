@@ -522,6 +522,12 @@ impl FoloApp {
         cx.notify();
     }
 
+    /// A removed class cannot be submitted, even after explicitly choosing Overwrite.
+    pub(crate) fn label_draft_has_missing_class(&self, job_id: &str) -> bool {
+        let classes = self.label_job_by_id(job_id).map_or(0, |job| job.classes.len());
+        self.label.editor.draft.iter().any(|b| b.class as usize >= classes)
+    }
+
     /// Saves the local draft boxes using `expect_rev` so concurrent remote edits return 409.
     pub fn save_label_edits(&mut self, job_id: &str, image_id: &str, advance: bool, cx: &mut Context<Self>) {
         self.save_label_edits_inner(job_id, image_id, advance, false, None, cx);
@@ -542,6 +548,16 @@ impl FoloApp {
         cx: &mut Context<Self>,
     ) {
         let Some(im) = self.prepare_editable_image(job_id, image_id, cx) else { return };
+        if self.label.editor.changed_elsewhere && !overwrite {
+            return;
+        }
+        if self.label_draft_has_missing_class(job_id) {
+            self.label.review_error = Some(ApiError::new(
+                "label_classes_changed",
+                "A class in this draft was removed. Load the server boxes before continuing.",
+            ));
+            return cx.notify();
+        }
         self.label.editor.pending_switch = None;
         let expect = Some(if overwrite {
             self.label.editor.base_revision()

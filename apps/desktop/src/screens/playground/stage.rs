@@ -499,7 +499,7 @@ impl FoloApp {
                 BtnState::Plain,
                 act(|this, w, cx| {
                     this.navigate(crate::app::Route::Datasets, w, cx);
-                    this.add_dataset_folder(cx);
+                    this.add_dataset_folder(w, cx);
                 }),
             )
         } else if no_models {

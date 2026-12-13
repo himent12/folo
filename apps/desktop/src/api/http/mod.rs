@@ -533,6 +533,7 @@ impl Backend for HttpBackend {
         fn label_jobs(&self) -> Vec<LabelJob> => get_field("/label/jobs", LabelJobList, jobs);
         fn delete_label_job(&self, id: &str) -> () => delete(&format!("/label/jobs/{}", seg(id)));
         fn import_label_images(&self, id: &str, req: &ImportLabelImages) -> LabelImagesAdded => post_slow(&format!("/label/jobs/{}/images", seg(id)), req);
+        fn update_label_job(&self, id: &str, req: &UpdateLabelJob) -> LabelJob => put(&format!("/label/jobs/{}", seg(id)), req);
         fn update_label_image(&self, job_id: &str, image_id: &str, req: &UpdateLabelImage) -> LabelImage => put(&format!("/label/jobs/{}/images/{}", seg(job_id), seg(image_id)), req);
         fn delete_label_image(&self, job_id: &str, image_id: &str) -> () => delete(&format!("/label/jobs/{}/images/{}", seg(job_id), seg(image_id)));
         fn label_image(&self, job_id: &str, image_id: &str, thumb: Option<u32>) -> ImageData => get_image(&format!("/label/jobs/{}/images/{}", seg(job_id), seg(image_id)), thumb);

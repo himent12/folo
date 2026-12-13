@@ -171,6 +171,37 @@ impl MockBench {
         })
     }
 
+    pub fn update_label_job(&self, id: &str, req: &UpdateLabelJob, ctx: BenchCtx<'_>) -> ApiResult<LabelJob> {
+        self.with(ctx, |d, _, _| {
+            let has_boxes =
+                d.label_images.get(id).is_some_and(|rows| rows.iter().any(|r| !r.image.boxes.is_empty()));
+            let job = find_job_mut(&mut d.jobs, id)?;
+            ensure!(!job.status.is_active(), err("label_job_active", "Stop the active agent run first."));
+            ensure!(
+                req.expect.as_ref().is_none_or(|e| e.matches(&job.name, &job.classes, &job.instructions)),
+                err(
+                    "label_job_changed",
+                    "This field changed on the server. Reopen the job to review the latest value."
+                )
+            );
+            let (name, classes) = validate_job(
+                req.name.as_deref().unwrap_or(&job.name),
+                req.classes.as_deref().unwrap_or(&job.classes),
+            )?;
+            ensure!(
+                !has_boxes || folo_api::label_classes_keep_indices(&job.classes, &classes),
+                bad("Existing boxes depend on the class order. Rename classes or add them at the end.")
+            );
+            if let Some(text) = &req.instructions {
+                ensure!(text.chars().count() <= 4000, bad("Instructions must be at most 4000 characters."));
+                job.instructions = text.trim().to_owned();
+            }
+            job.name = name;
+            job.classes = classes;
+            Ok(job.clone())
+        })
+    }
+
     pub fn delete_label_job(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<()> {
         self.with(ctx, |d, _, _| {
             let idx = find_job_idx(&d.jobs, id)?;
