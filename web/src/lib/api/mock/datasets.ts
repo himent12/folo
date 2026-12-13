@@ -1,7 +1,7 @@
 // Mock datasets (procedural images, stats, issues) and deterministic model evaluation synthesis (PR curves + confusion matrix).
 import type { Box, ClassMetrics, Dataset, DatasetImage, DatasetIssue, DatasetStats, ModelEval, ModelMetrics, Split } from '../types';
 import { gauss, hash, range, rng, weighted } from './rng';
-import { clamp, iou, iso, mean, r4 } from './util';
+import { clamp, iou, iso, mean, memoWeak, r4 } from './util';
 
 export type Shape = 'round' | 'square' | 'long';
 export interface MockDatasetSpec {
@@ -23,11 +23,11 @@ export const specs: MockDatasetSpec[] = [
 
 export const total = (s: MockDatasetSpec) => s.splits.train + s.splits.val + s.splits.test;
 export const splitOffset = (s: MockDatasetSpec, split: Split) => (split === 'train' ? 0 : split === 'val' ? s.splits.train : s.splits.train + s.splits.val);
-export const splitOf = (s: MockDatasetSpec, index: number): Split => (index < s.splits.train ? 'train' : index < s.splits.train + s.splits.val ? 'val' : 'test');
+const splitOf = (s: MockDatasetSpec, index: number): Split => (index < s.splits.train ? 'train' : index < s.splits.train + s.splits.val ? 'val' : 'test');
 export const imageId = (index: number) => `img_${String(index).padStart(6, '0')}`;
 export const imageIndex = (id: string) => Number.parseInt(id.replace(/^img_/, ''), 10);
 
-export function frameOf(s: MockDatasetSpec, index: number): { width: number; height: number } {
+function frameOf(s: MockDatasetSpec, index: number): { width: number; height: number } {
   if (!s.frames?.length) return { width: s.width, height: s.height };
   const f = s.frames[weighted(rng(seedOf(s) ^ hash(`frame:${index}`)), s.frames.map((x) => x.weight))]!;
   return { width: f.width, height: f.height };
@@ -63,13 +63,9 @@ const SIZE_EDGES = [0, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1];
 const PER_IMAGE_EDGES = [0, 1, 2, 4, 8, 16, 32, 64];
 const bin = (edges: number[], v: number) => { for (let i = 0; i < edges.length - 1; i++) if (v < (edges[i + 1] ?? Infinity)) return i; return edges.length - 2; };
 
-const statsCache = new WeakMap<MockDatasetSpec, DatasetStats>();
-const filterCache = new WeakMap<MockDatasetSpec, Map<string, number[]>>();
-const issuesCache = new WeakMap<MockDatasetSpec, DatasetIssue[]>();
+const filterCache = memoWeak<MockDatasetSpec, Map<string, number[]>>(() => new Map());
 
-export function stats(s: MockDatasetSpec): DatasetStats {
-  const hit = statsCache.get(s);
-  if (hit) return hit;
+export const stats: (s: MockDatasetSpec) => DatasetStats = memoWeak((s) => {
   const class_counts = s.classes.map(() => 0);
   const size = new Array<number>(SIZE_EDGES.length - 1).fill(0);
   const per = new Array<number>(PER_IMAGE_EDGES.length - 1).fill(0);
@@ -85,10 +81,8 @@ export function stats(s: MockDatasetSpec): DatasetStats {
       size[bin(SIZE_EDGES, Math.sqrt(((b.x2 - b.x1) * (b.y2 - b.y1)) / area))]!++;
     }
   }
-  const st: DatasetStats = { boxes, empty_images: empty, broken_labels: s.brokenLabels, class_counts, box_size_hist: { edges: SIZE_EDGES, counts: size }, boxes_per_image_hist: { edges: PER_IMAGE_EDGES, counts: per } };
-  statsCache.set(s, st);
-  return st;
-}
+  return { boxes, empty_images: empty, broken_labels: s.brokenLabels, class_counts, box_size_hist: { edges: SIZE_EDGES, counts: size }, boxes_per_image_hist: { edges: PER_IMAGE_EDGES, counts: per } };
+});
 
 export const toDataset = (s: MockDatasetSpec, now: number, withStats: boolean): Dataset => ({
   id: s.id, name: s.name, path: s.path, format: s.format, classes: [...s.classes],
@@ -98,8 +92,7 @@ export const toDataset = (s: MockDatasetSpec, now: number, withStats: boolean): 
 export function indices(s: MockDatasetSpec, split: Split | undefined, cls: number | undefined): number[] | null {
   if (split === undefined && cls === undefined) return null;
   const key = `${split ?? ''}|${cls ?? ''}`;
-  let byKey = filterCache.get(s);
-  if (!byKey) filterCache.set(s, (byKey = new Map()));
+  const byKey = filterCache(s);
   const hit = byKey.get(key);
   if (hit) return hit;
   const out: number[] = [];
@@ -110,9 +103,7 @@ export function indices(s: MockDatasetSpec, split: Split | undefined, cls: numbe
   return out;
 }
 
-export function issues(s: MockDatasetSpec): DatasetIssue[] {
-  const hit = issuesCache.get(s);
-  if (hit) return hit;
+export const issues: (s: MockDatasetSpec) => DatasetIssue[] = memoWeak((s) => {
   const r = rng(seedOf(s) ^ 0x51ed);
   const n = total(s);
   const labelOf = (file: string) => file.replace(/^images\//, 'labels/').replace(/\.[a-z]+$/, '.txt');
@@ -139,15 +130,13 @@ export function issues(s: MockDatasetSpec): DatasetIssue[] {
     const img = image(s, i);
     if (img.boxes.length === 0) out.push({ i, issue: { kind: 'empty_image', severity: 'info', file: img.file, line: null, message: 'no boxes (a background image)' } });
   }
-  const list = out.sort((x, y) => x.i - y.i).map((o) => o.issue);
-  issuesCache.set(s, list);
-  return list;
-}
+  return out.sort((x, y) => x.i - y.i).map((o) => o.issue);
+});
 
 // ---------- Deterministic evaluation synthesis ----------
 export interface ClassEvaluation { class: number; ap50: number; ap50_95: number; precision: number; recall: number; instances: number; }
 export interface Evaluation { perClass: ClassEvaluation[]; curves: { x: number; y: number }[][]; mean: { x: number; y: number }[]; confusion: number[][]; }
-export interface EvaluationInput { seed: string; classes: readonly string[]; metrics: ModelMetrics | null; perClass?: readonly ClassMetrics[] | null; instances?: readonly number[] | null; }
+interface EvaluationInput { seed: string; classes: readonly string[]; metrics: ModelMetrics | null; perClass?: readonly ClassMetrics[] | null; instances?: readonly number[] | null; }
 
 const LOOKALIKES = [
   ['bolt', 'screw', 'pin', 'rivet'], ['nut', 'washer', 'bearing'], ['circle', 'hexagon'],

@@ -41,17 +41,25 @@ export function together<T>(fn: () => T): { value: T; key: string } {
 export const abortError = () => new DOMException('The operation was aborted.', 'AbortError');
 const drop = (entry: Shared) => { if (joinable.get(entry.key) === entry) joinable.delete(entry.key); entry.ctrl.abort(); };
 
+/** Races `read` against `signal`, rejecting with `AbortError` and invoking `onAbort` if aborted first. */
+export function raceAbort<T>(read: Promise<T>, signal: AbortSignal, onAbort?: () => void): Promise<T> {
+  if (signal.aborted) { onAbort?.(); return Promise.reject(abortError()); }
+  return new Promise<T>((resolve, reject) => {
+    let slot: { ok: (v: T) => void; no: (e: unknown) => void } | null = {
+      ok: (v) => { signal.removeEventListener('abort', left); resolve(v); },
+      no: (e) => { signal.removeEventListener('abort', left); reject(e); },
+    };
+    const left = () => { slot = null; onAbort?.(); reject(abortError()); };
+    signal.addEventListener('abort', left, { once: true });
+    read.then((v) => slot?.ok(v), (e) => slot?.no(e));
+  });
+}
+
 function join<T>(entry: Shared, signal: AbortSignal | undefined): Promise<T> {
   const first = entry.callers++ === 0;
   entry.waiting++;
   const answer = entry.promise.then((v) => (first ? v : copy(v)) as T);
-  if (!signal) return answer;
-  if (signal.aborted) { if (--entry.waiting === 0) drop(entry); return Promise.reject(abortError()); }
-  return new Promise<T>((resolve, reject) => {
-    const gaveUp = () => { reject(abortError()); if (--entry.waiting === 0) drop(entry); };
-    signal.addEventListener('abort', gaveUp, { once: true });
-    answer.then((v) => { signal.removeEventListener('abort', gaveUp); resolve(v); }, (e) => { signal.removeEventListener('abort', gaveUp); reject(e); });
-  });
+  return signal ? raceAbort(answer, signal, () => { if (--entry.waiting === 0) drop(entry); }) : answer;
 }
 
 /** Deep-copies plain objects and arrays; passes non-plain values through unchanged. */
@@ -189,7 +197,7 @@ function same(prev: unknown, next: unknown): unknown {
     const out: Record<string, unknown> = {};
     for (const k in next) {
       n++;
-      const v = Object.prototype.hasOwnProperty.call(prev, k) ? same(prev[k], next[k]) : next[k];
+      const v = Object.hasOwn(prev, k) ? same(prev[k], next[k]) : next[k];
       if (v !== prev[k] || !(k in prev)) changed = true;
       out[k] = v;
     }

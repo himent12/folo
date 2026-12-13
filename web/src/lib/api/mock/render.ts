@@ -5,17 +5,15 @@ import { hash, range, rng } from './rng';
 import { clamp, encodeJpeg, makeCanvas, r1, type Ctx2D } from './util';
 
 const TAU = Math.PI * 2;
+const addStops = (g: CanvasGradient, stops: [number, string][]) => { for (const [o, c] of stops) g.addColorStop(o, c); return g; };
 const fillEllipse = (ctx: Ctx2D, x: number, y: number, rx: number, ry: number, rot = 0) => { ctx.beginPath(); ctx.ellipse(x, y, rx, ry, rot, 0, TAU); ctx.fill(); };
 const fillCircle = (ctx: Ctx2D, x: number, y: number, rad: number) => { ctx.beginPath(); ctx.arc(x, y, rad, 0, TAU); ctx.fill(); };
 const polyPath = (ctx: Ctx2D, n: number, pt: (i: number) => [number, number]) => {
   for (let i = 0; i < n; i++) { const [x, y] = pt(i); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
   ctx.closePath();
 };
-const fillStops = (ctx: Ctx2D, g: CanvasGradient, stops: [number, string][], x: number, y: number, w: number, h: number) => {
-  for (const [o, c] of stops) g.addColorStop(o, c);
-  ctx.fillStyle = g;
-  ctx.fillRect(x, y, w, h);
-};
+const fillRect = (ctx: Ctx2D, style: string | CanvasGradient, x: number, y: number, w: number, h: number) => { ctx.fillStyle = style; ctx.fillRect(x, y, w, h); };
+const fillStops = (ctx: Ctx2D, g: CanvasGradient, stops: [number, string][], x: number, y: number, w: number, h: number) => fillRect(ctx, addStops(g, stops), x, y, w, h);
 const shadow = (ctx: Ctx2D, color: string, blur: number, ox = 0, oy = 0) => { ctx.shadowColor = color; ctx.shadowBlur = blur; ctx.shadowOffsetX = ox; ctx.shadowOffsetY = oy; };
 const vignette = (ctx: Ctx2D, W: number, H: number, k: number) =>
   fillStops(ctx, ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.35, W / 2, H / 2, Math.max(W, H) * 0.75), [[0, 'rgba(0,0,0,0)'], [1, `rgba(0,0,0,${k})`]], 0, 0, W, H);
@@ -82,42 +80,33 @@ function shapePath(ctx: Ctx2D, cls: string, b: Box) {
 
 function drawShape(ctx: Ctx2D, cls: string, b: Box, r: () => number) {
   const fillRule: CanvasFillRule = cls === 'ring' ? 'evenodd' : 'nonzero';
-  const hue = range(r, 0, 360);
-  const g = ctx.createLinearGradient(b.x1, b.y1, b.x2, b.y2);
-  g.addColorStop(0, `hsl(${hue} ${range(r, 55, 85)}% ${range(r, 55, 66)}%)`);
-  g.addColorStop(1, `hsl(${(hue + 20) % 360} ${range(r, 55, 85)}% ${range(r, 32, 44)}%)`);
+  const [hue, w, h] = [range(r, 0, 360), b.x2 - b.x1, b.y2 - b.y1];
+  const g = addStops(ctx.createLinearGradient(b.x1, b.y1, b.x2, b.y2), [
+    [0, `hsl(${hue} ${range(r, 55, 85)}% ${range(r, 55, 66)}%)`],
+    [1, `hsl(${(hue + 20) % 360} ${range(r, 55, 85)}% ${range(r, 32, 44)}%)`],
+  ]);
   ctx.save();
-  shadow(ctx, 'rgba(0,0,0,0.28)', Math.min(b.x2 - b.x1, 40) * 0.25, 0, Math.min(b.y2 - b.y1, 40) * 0.08);
-  ctx.fillStyle = g;
-  shapePath(ctx, cls, b);
-  ctx.fill(fillRule);
+  shadow(ctx, 'rgba(0,0,0,0.28)', Math.min(w, 40) * 0.25, 0, Math.min(h, 40) * 0.08);
+  ctx.fillStyle = g; shapePath(ctx, cls, b); ctx.fill(fillRule);
   ctx.restore();
   ctx.save();
-  shapePath(ctx, cls, b);
-  ctx.clip(fillRule);
-  fillStops(ctx, ctx.createRadialGradient(b.x1 + (b.x2 - b.x1) * 0.3, b.y1 + (b.y2 - b.y1) * 0.25, 0, b.x1, b.y1, (b.x2 - b.x1) * 0.9), [[0, 'rgba(255,255,255,0.35)'], [1, 'rgba(255,255,255,0)']], b.x1, b.y1, b.x2 - b.x1, b.y2 - b.y1);
+  shapePath(ctx, cls, b); ctx.clip(fillRule);
+  fillStops(ctx, ctx.createRadialGradient(b.x1 + w * 0.3, b.y1 + h * 0.25, 0, b.x1, b.y1, w * 0.9), [[0, 'rgba(255,255,255,0.35)'], [1, 'rgba(255,255,255,0)']], b.x1, b.y1, w, h);
   ctx.restore();
 }
 
 // ---------- Fasteners ----------
 function drawConveyor(ctx: Ctx2D, { width: W, height: H }: DatasetImage, r: () => number) {
-  ctx.fillStyle = `hsl(210 8% ${range(r, 16, 24)}%)`;
-  ctx.fillRect(0, 0, W, H);
-  ctx.globalAlpha = 0.07;
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 1;
+  fillRect(ctx, `hsl(210 8% ${range(r, 16, 24)}%)`, 0, 0, W, H);
+  ctx.globalAlpha = 0.07; ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1;
   for (let x = -H; x < W; x += 6) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x + H, H); ctx.stroke(); }
   ctx.globalAlpha = 1;
-  ctx.fillStyle = 'rgba(0,0,0,0.25)';
-  ctx.fillRect(range(r, 0, W), 0, 3, H);
+  fillRect(ctx, 'rgba(0,0,0,0.25)', range(r, 0, W), 0, 3, H);
   fillStops(ctx, ctx.createRadialGradient(W * range(r, 0.3, 0.7), H * 0.35, 0, W * 0.5, H * 0.5, W * 0.75), [[0, 'rgba(255,248,235,0.16)'], [1, 'rgba(255,255,255,0)']], 0, 0, W, H);
 }
 
-function metal(ctx: Ctx2D, x1: number, y1: number, x2: number, y2: number, brass: boolean) {
-  const g = ctx.createLinearGradient(x1, y1, x2, y2);
-  for (const [o, c] of (brass ? [[0, '#f3d98b'], [0.45, '#c79a3c'], [1, '#6e5320']] : [[0, '#eef1f4'], [0.4, '#a9b1ba'], [0.7, '#7b848e'], [1, '#4a5058']]) as [number, string][]) g.addColorStop(o, c);
-  return g;
-}
+const metal = (ctx: Ctx2D, x1: number, y1: number, x2: number, y2: number, brass: boolean) =>
+  addStops(ctx.createLinearGradient(x1, y1, x2, y2), brass ? [[0, '#f3d98b'], [0.45, '#c79a3c'], [1, '#6e5320']] : [[0, '#eef1f4'], [0.4, '#a9b1ba'], [0.7, '#7b848e'], [1, '#4a5058']]);
 
 function drawFastener(ctx: Ctx2D, cls: string, b: Box, r: () => number) {
   const [w, h, brass] = [b.x2 - b.x1, b.y2 - b.y1, r() < 0.18];
@@ -160,8 +149,8 @@ function drawFastener(ctx: Ctx2D, cls: string, b: Box, r: () => number) {
     ring(L / 2, T / 2, L * 0.22, T * 0.22);
   } else if (cls === 'rivet') {
     fillEllipse(ctx, 0, 0, L / 2, T / 2); ctx.shadowColor = 'transparent';
-    const hl = ctx.createRadialGradient(-L * 0.15, -T * 0.15, 0, 0, 0, L / 2);
-    hl.addColorStop(0, 'rgba(255,255,255,0.55)'); hl.addColorStop(1, 'rgba(255,255,255,0)'); ctx.fillStyle = hl; ctx.fill();
+    ctx.fillStyle = addStops(ctx.createRadialGradient(-L * 0.15, -T * 0.15, 0, 0, 0, L / 2), [[0, 'rgba(255,255,255,0.55)'], [1, 'rgba(255,255,255,0)']]);
+    ctx.fill();
   } else {
     ring(L / 2, T / 2, L * 0.18, T * 0.18); ctx.shadowColor = 'transparent'; ctx.fillStyle = 'rgba(20,22,26,0.85)'; ring(L * 0.38, T * 0.38, L * 0.26, T * 0.26);
     ctx.fillStyle = metal(ctx, -L / 2, -T / 2, L / 2, T / 2, false);
@@ -225,8 +214,8 @@ export function conditionBoxes(boxes: readonly Box[], width: number, height: num
   return boxes.map((b) => ({ class: b.class, x1: r1(cx + (b.x1 - cx) * k), y1: r1(cy + (b.y1 - cy) * k), x2: r1(cx + (b.x2 - cx) * k), y2: r1(cy + (b.y2 - cy) * k) }));
 }
 
-export interface Patch { x: number; y: number; w: number; h: number; round: boolean; }
-export function occlusionPatches(boxes: readonly Box[], severity: number, seed: string): Patch[] {
+interface Patch { x: number; y: number; w: number; h: number; round: boolean; }
+function occlusionPatches(boxes: readonly Box[], severity: number, seed: string): Patch[] {
   const [share, r] = [0.12 * clamp(severity, 1, 5), rng(hash(`occlusion:${seed}`))];
   return boxes.map((b) => {
     const [w, h, side, along] = [b.x2 - b.x1, b.y2 - b.y1, Math.floor(r() * 4), range(r, 0.85, 1.15)];
@@ -244,7 +233,7 @@ function addNoise(ctx: Ctx2D, w: number, h: number, sigma: number, seed: number,
   ctx.putImageData(img, 0, 0);
 }
 
-export interface ConditionRender { condition: string; severity: number; boxes: readonly Box[]; fullWidth: number; seed: string; }
+interface ConditionRender { condition: string; severity: number; boxes: readonly Box[]; fullWidth: number; seed: string; }
 
 export async function renderCondition(base: Blob, o: ConditionRender): Promise<Blob> {
   const bmp = await createImageBitmap(base);
@@ -260,10 +249,10 @@ export async function renderCondition(base: Blob, o: ConditionRender): Promise<B
     case 'defocus': drawFiltered(`blur(${(0.0045 * s * short).toFixed(2)}px)`); break;
     case 'motion_blur': { const len = 0.012 * s * W; for (let i = 0; i < 14; i++) { ctx.globalAlpha = 1 / (i + 1); ctx.drawImage(bmp, -len / 2 + (len * i) / 13, 0); } ctx.globalAlpha = 1; break; }
     case 'sensor_noise': ctx.drawImage(bmp, 0, 0); addNoise(ctx, W, H, 5 * s, seed); break;
-    case 'haze': drawFiltered(`blur(${(0.0008 * s * short).toFixed(2)}px) contrast(${1 - 0.06 * s})`); ctx.fillStyle = `rgba(206, 212, 214, ${0.135 * s})`; ctx.fillRect(0, 0, W, H); break;
+    case 'haze': drawFiltered(`blur(${(0.0008 * s * short).toFixed(2)}px) contrast(${1 - 0.06 * s})`); fillRect(ctx, `rgba(206, 212, 214, ${0.135 * s})`, 0, 0, W, H); break;
     case 'color_cast':
-      ctx.drawImage(bmp, 0, 0); ctx.globalCompositeOperation = 'multiply'; ctx.fillStyle = `rgb(${Math.round(255 - 30 * s)}, ${Math.round(255 - 4 * s)}, ${Math.round(255 - 34 * s)})`; ctx.fillRect(0, 0, W, H);
-      ctx.globalCompositeOperation = 'source-over'; ctx.fillStyle = `rgba(52, 120, 64, ${0.045 * s})`; ctx.fillRect(0, 0, W, H); break;
+      ctx.drawImage(bmp, 0, 0); ctx.globalCompositeOperation = 'multiply'; fillRect(ctx, `rgb(${Math.round(255 - 30 * s)}, ${Math.round(255 - 4 * s)}, ${Math.round(255 - 34 * s)})`, 0, 0, W, H);
+      ctx.globalCompositeOperation = 'source-over'; fillRect(ctx, `rgba(52, 120, 64, ${0.045 * s})`, 0, 0, W, H); break;
     case 'jpeg': ctx.drawImage(bmp, 0, 0); quality = [0.32, 0.18, 0.1, 0.05, 0.02][s - 1]!; break;
     case 'low_resolution': {
       const f = 1 / (1 + 0.75 * s);
@@ -283,8 +272,8 @@ export async function renderCondition(base: Blob, o: ConditionRender): Promise<B
         const [x, y, w, h] = [p.x * k, p.y * k, p.w * k, p.h * k];
         ctx.save(); shadow(ctx, 'rgba(0,0,0,0.45)', Math.min(w, h) * 0.25, 0, Math.min(w, h) * 0.06);
         if (p.round) {
-          const g = ctx.createLinearGradient(x, y, x + w, y + h); g.addColorStop(0, 'hsl(118 34% 38%)'); g.addColorStop(1, 'hsl(128 40% 20%)');
-          ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, (r() - 0.5) * 0.6, 0, TAU);
+          ctx.fillStyle = addStops(ctx.createLinearGradient(x, y, x + w, y + h), [[0, 'hsl(118 34% 38%)'], [1, 'hsl(128 40% 20%)']]);
+          ctx.beginPath(); ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, (r() - 0.5) * 0.6, 0, TAU);
         } else { ctx.fillStyle = `hsl(28 ${12 + r() * 10}% ${26 + r() * 12}%)`; ctx.beginPath(); ctx.roundRect(x, y, w, h, Math.min(w, h) * 0.18); }
         ctx.fill(); ctx.restore();
       }

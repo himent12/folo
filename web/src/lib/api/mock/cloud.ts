@@ -1,10 +1,14 @@
 // Mock cloud compute providers, offers, seeded connection, URL validation, and pure timeline/log functions.
 import { bytes } from '../../format';
-import { ApiError } from '../client';
-import type { CloudConnection, CloudInstance, CloudInstanceStatus, CloudOffer, CloudPhase, CloudProvider, LogLevel, LogLine, RunCloud } from '../types';
-import { clamp, DAY, HOUR, iso, isoOrNull, MIN, r2 } from './util';
+import type { CloudConnection, CloudField, CloudInstance, CloudInstanceStatus, CloudOffer, CloudPhase, CloudProvider, LogLevel, LogLine, RunCloud } from '../types';
+import { badBody, clamp, DAY, HOUR, iso, isoOrNull, MIN, r2 } from './util';
 
 const GiB = 2 ** 30;
+const workerUrlField = (unit: string): CloudField => ({
+  key: 'worker_base_url', label: 'Worker download URL', secret: false, required: false, placeholder: 'https://example.com/folo',
+  help: `Where ${unit} download FOLO from (install.sh and the release archive) when not the public release of this version: a mirror, or your own build.`,
+});
+
 export const PROVIDERS: CloudProvider[] = [
   {
     id: 'runpod', name: 'RunPod',
@@ -12,7 +16,7 @@ export const PROVIDERS: CloudProvider[] = [
     docs_url: 'https://www.runpod.io/console/user/settings',
     fields: [
       { key: 'api_key', label: 'API key', secret: true, required: true, placeholder: 'rpa_…', help: 'RunPod console → Settings → API Keys; the key needs read and write access to pods.' },
-      { key: 'worker_base_url', label: 'Worker download URL', secret: false, required: false, placeholder: 'https://example.com/folo', help: 'Where instances download FOLO from (install.sh and the release archive) when not the public release of this version: a mirror, or your own build.' },
+      workerUrlField('instances'),
     ],
     provisions: true, self_terminates: true,
   },
@@ -23,7 +27,7 @@ export const PROVIDERS: CloudProvider[] = [
     fields: [
       { key: 'credentials_key', label: 'Google OAuth ADC JSON', secret: true, required: true, placeholder: '{"type":"authorized_user",…}', help: 'Contents of application_default_credentials.json created with a Desktop OAuth client (`gcloud auth application-default login --client-id-file=client_secret.json --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory`) after enabling colaboratory.googleapis.com (refreshable user credentials are required so FOLO can always delete the runtime when a run ends).' },
       { key: 'quota_project', label: 'Quota project ID', secret: false, required: false, placeholder: 'my-gcp-project', help: 'Optional Google Cloud project ID with colaboratory.googleapis.com enabled for the `x-goog-user-project` header (auto-detected from application_default_credentials.json when omitted).' },
-      { key: 'worker_base_url', label: 'Worker download URL', secret: false, required: false, placeholder: 'https://example.com/folo', help: 'Where runtimes download FOLO from (install.sh and the release archive) when not the public release of this version: a mirror, or your own build.' },
+      workerUrlField('runtimes'),
     ],
     provisions: true, self_terminates: false,
   },
@@ -35,7 +39,7 @@ export const PROVIDERS: CloudProvider[] = [
       { key: 'project', label: 'Project ID', secret: false, required: true, placeholder: 'my-folo-project', help: 'Google Cloud project ID with Compute Engine API enabled and GPU quota.' },
       { key: 'zone', label: 'Zone', secret: false, required: false, placeholder: 'us-central1-a', help: 'Compute Engine zone where GPU VMs launch (defaults to us-central1-a).' },
       { key: 'credentials_key', label: 'Credentials JSON or token', secret: true, required: true, placeholder: '{"type":"authorized_user",…}', help: 'Contents of application_default_credentials.json (`gcloud auth application-default login`), a Service Account JSON key, or an OAuth2 access token.' },
-      { key: 'worker_base_url', label: 'Worker download URL', secret: false, required: false, placeholder: 'https://example.com/folo', help: 'Where instances download FOLO from (install.sh and the release archive) when not the public release of this version: a mirror, or your own build.' },
+      workerUrlField('instances'),
     ],
     provisions: true, self_terminates: true,
   },
@@ -51,8 +55,8 @@ export const PROVIDERS: CloudProvider[] = [
   },
 ];
 
-const offer = (id: string, gpu: string, vram: number, price: number | null, detail: string | null, availability: CloudOffer['availability']): CloudOffer =>
-  ({ id, gpu, gpu_count: 1, vram_bytes: vram * GiB, price_per_hour: price, region: null, detail, availability });
+const offer = (id: string, gpu: string, vram: number, price: number | null, detail: string | null, availability: CloudOffer['availability'] = 'high', region: string | null = null): CloudOffer =>
+  ({ id, gpu, gpu_count: 1, vram_bytes: vram * GiB, price_per_hour: price, region, detail, availability });
 
 export const RUNPOD_OFFERS: CloudOffer[] = [
   offer('NVIDIA RTX A4000@community', 'RTX A4000', 16, 0.17, 'Community Cloud', 'high'),
@@ -65,19 +69,20 @@ export const RUNPOD_OFFERS: CloudOffer[] = [
 ];
 
 export const COLAB_OFFERS: CloudOffer[] = [
-  offer('T4@SHAPE_STANDARD', 'Tesla T4', 16, null, 'Colab Compute Units · Standard RAM', 'high'),
-  offer('L4@SHAPE_STANDARD', 'L4', 24, null, 'Colab Compute Units · Standard RAM', 'high'),
-  offer('A100@SHAPE_HIGHMEM', 'A100', 40, null, 'Colab Compute Units · High-RAM', 'high'),
-  offer('H100@SHAPE_HIGHMEM', 'H100', 80, null, 'Colab Compute Units · High-RAM', 'high'),
+  offer('T4@SHAPE_STANDARD', 'Tesla T4', 16, null, 'Colab Compute Units · Standard RAM'),
+  offer('L4@SHAPE_STANDARD', 'L4', 24, null, 'Colab Compute Units · Standard RAM'),
+  offer('A100@SHAPE_HIGHMEM', 'A100', 40, null, 'Colab Compute Units · High-RAM'),
+  offer('H100@SHAPE_HIGHMEM', 'H100', 80, null, 'Colab Compute Units · High-RAM'),
 ];
 
+const GCP_ZONE = 'us-central1-a';
 export const GCP_OFFERS: CloudOffer[] = [
-  { ...offer('nvidia-tesla-t4@spot', 'Tesla T4', 16, 0.16, 'Spot (preemptible) · n1-standard-4', 'high'), region: 'us-central1-a' },
-  { ...offer('nvidia-l4@spot', 'L4', 24, 0.28, 'Spot (preemptible) · g2-standard-4', 'high'), region: 'us-central1-a' },
-  { ...offer('nvidia-tesla-t4@standard', 'Tesla T4', 16, 0.54, 'Standard · n1-standard-4', 'high'), region: 'us-central1-a' },
-  { ...offer('nvidia-l4@standard', 'L4', 24, 0.71, 'Standard · g2-standard-4', 'high'), region: 'us-central1-a' },
-  { ...offer('nvidia-a100-80gb@spot', 'A100 80GB', 80, 1.51, 'Spot (preemptible) · a2-ultragpu-1g', 'high'), region: 'us-central1-a' },
-  { ...offer('nvidia-h100-80gb@spot', 'H100 80GB', 80, 3.32, 'Spot (preemptible) · a3-highgpu-1g', 'high'), region: 'us-central1-a' },
+  offer('nvidia-tesla-t4@spot', 'Tesla T4', 16, 0.16, 'Spot (preemptible) · n1-standard-4', 'high', GCP_ZONE),
+  offer('nvidia-l4@spot', 'L4', 24, 0.28, 'Spot (preemptible) · g2-standard-4', 'high', GCP_ZONE),
+  offer('nvidia-tesla-t4@standard', 'Tesla T4', 16, 0.54, 'Standard · n1-standard-4', 'high', GCP_ZONE),
+  offer('nvidia-l4@standard', 'L4', 24, 0.71, 'Standard · g2-standard-4', 'high', GCP_ZONE),
+  offer('nvidia-a100-80gb@spot', 'A100 80GB', 80, 1.51, 'Spot (preemptible) · a2-ultragpu-1g', 'high', GCP_ZONE),
+  offer('nvidia-h100-80gb@spot', 'H100 80GB', 80, 3.32, 'Spot (preemptible) · a3-highgpu-1g', 'high', GCP_ZONE),
 ];
 
 export const REMOTE_OFFER: CloudOffer = offer('gpu:0', 'RTX 3090', 24, null, null, 'unknown');
@@ -207,7 +212,7 @@ const isLocalIpv4 = (a: number, b: number, c: number, d: number) =>
   a <= 255 && b <= 255 && c <= 255 && d <= 255 && (a === 127 || a === 10 || (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31));
 
 export function parseRemoteUrl(raw: string): { host: string; local: boolean; https: boolean } {
-  const invalid = (why: string) => new ApiError(400, 'invalid_body', `\`url\` ${why}`);
+  const invalid = (why: string) => badBody(`\`url\` ${why}`);
   if (!/^[\x21-\x7e]+$/.test(raw)) throw invalid('must not contain spaces or control characters');
   if (!/^https?:\/\//i.test(raw)) throw invalid('must start with https:// or http://');
   if (raw.includes('?') || raw.includes('#')) throw invalid('must not have a query or a fragment');

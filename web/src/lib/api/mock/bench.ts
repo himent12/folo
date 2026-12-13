@@ -23,10 +23,10 @@ import {
   type BenchHost, type BenchImg, type MBench, type MEnd, type MEntry, type MLoop, type Skill,
 } from './benchData';
 import { image, splitOffset, type MockDatasetSpec } from './datasets';
-import { checkAgentId, checkMockModel, resolveAgentRequest } from './label';
+import { resolveAvailableAgent } from './label';
 import { conditionBoxes, renderCondition, renderImage } from './render';
 import { hash, rng } from './rng';
-import { EventHub, hex, iso, matchDetections, MIN, pageSlice, r4, SEC, UrlCache } from './util';
+import { badBody, badConfig, conflict, EventHub, hex, iso, matchDetections, MIN, mustFind, pageSlice, r4, SEC, UrlCache } from './util';
 
 export { OPEN_BOXES_MAX, setOpenBoxesMax } from './benchData';
 export type { MBench, MEntry, MLoop } from './benchData';
@@ -75,21 +75,9 @@ export class MockBench {
       if (!this.#state.benches.some((b) => b.id === id) && !this.#state.entries.some((e) => e.id === id) && !this.#state.loops.some((l) => l.id === id)) return id;
     }
   }
-  #bench(id: string): MBench {
-    const b = this.#state.benches.find((x) => x.id === id);
-    if (!b) throw new ApiError(404, 'bench_not_found', `No benchmark with id ${id}.`, 'List them with GET /api/bench/benchmarks.');
-    return b;
-  }
-  #entryOf(b: MBench, id: string): MEntry {
-    const e = this.#state.entries.find((x) => x.id === id && x.benchId === b.id);
-    if (!e) throw new ApiError(404, 'bench_entry_not_found', `${b.name} has no entry ${id}.`);
-    return e;
-  }
-  #loopOf(b: MBench, id: string): MLoop {
-    const l = this.#state.loops.find((x) => x.id === id && x.benchId === b.id);
-    if (!l) throw new ApiError(404, 'bench_loop_not_found', `${b.name} has no loop ${id}.`);
-    return l;
-  }
+  #bench = (id: string): MBench => mustFind(this.#state.benches, (x) => x.id === id, 'bench_not_found', `No benchmark with id ${id}.`, 'List them with GET /api/bench/benchmarks.');
+  #entryOf = (b: MBench, id: string): MEntry => mustFind(this.#state.entries, (x) => x.id === id && x.benchId === b.id, 'bench_entry_not_found', `${b.name} has no entry ${id}.`);
+  #loopOf = (b: MBench, id: string): MLoop => mustFind(this.#state.loops, (x) => x.id === id && x.benchId === b.id, 'bench_loop_not_found', `${b.name} has no loop ${id}.`);
   #entriesOf = (b: MBench) => this.#state.entries.filter((e) => e.benchId === b.id);
   #ready = (id: string, now: number): MBench => { const b = this.#bench(id); this.advance(now); return b; };
   #status = (e: MEntry, now: number): BenchEntry['status'] => e.end ? e.end.status : e.startedAt === null || now < e.startedAt ? 'queued' : e.stopAt !== null ? 'stopping' : 'running';
@@ -155,6 +143,7 @@ export class MockBench {
 
   #tell(e: MEntry, now: number) { e.lastEmit = now; const out = this.#toEntry(e, now); this.#hub.emit(e.benchId, (h) => h.entry?.(out)); }
   #emitBench(b: MBench): Bench { const out = this.#toBench(b); this.#hub.emit(b.id, (h) => h.bench?.(out)); return out; }
+  #emitLoop(b: MBench, l: MLoop): BenchLoop { const out = this.#toLoop(l); this.#hub.emit(b.id, (h) => h.loop?.(out)); return out; }
   #emitEntry(b: MBench, e: MEntry, now: number, withBench = false): BenchEntry {
     const out = this.#toEntry(e, now);
     this.#hub.emit(b.id, (h) => h.entry?.(out));
@@ -220,7 +209,7 @@ export class MockBench {
   #advanceLoop(l: MLoop, b: MBench, now: number) {
     if (l.end) return;
     const end = (status: MEnd['status'], at: number, error: string | null = null, hint: string | null = null) => { l.end = { status, at, error, hint }; l.step = null; };
-    const tell = () => { const out = this.#toLoop(l); this.#hub.emit(b.id, (h) => h.loop?.(out)); };
+    const tell = () => { this.#emitLoop(b, l); };
     if (l.stopAt !== null && l.stopAt <= now) { end('stopped', l.stopAt); return tell(); }
     const s = l.step;
     if (!s) {
@@ -298,11 +287,14 @@ export class MockBench {
   tick(id: string, now: number) { if (this.#state.benches.some((x) => x.id === id)) this.advance(now); }
 
   #checkFields(body: { name?: string; description?: string }) {
-    if (body.name !== undefined && (!body.name.trim() || body.name.trim().length > BENCH_NAME_MAX)) throw new ApiError(400, 'invalid_body', `field \`name\`: must not be blank, at most ${BENCH_NAME_MAX} characters`);
-    if (body.description !== undefined && body.description.length > DESCRIPTION_MAX) throw new ApiError(400, 'invalid_body', `field \`description\`: at most ${DESCRIPTION_MAX} characters`);
+    if (body.name !== undefined && (!body.name.trim() || body.name.trim().length > BENCH_NAME_MAX)) throw badBody(`field \`name\`: must not be blank, at most ${BENCH_NAME_MAX} characters`);
+    if (body.description !== undefined && body.description.length > DESCRIPTION_MAX) throw badBody(`field \`description\`: at most ${DESCRIPTION_MAX} characters`);
   }
-  #checkPlan(plan: BenchPlan) { const e = planError(plan, CONDITIONS); if (e) throw new ApiError(400, 'invalid_body', `field \`plan\`: ${e}`); }
-  #checkSeed(seed: number, field = 'seed') { if (!Number.isSafeInteger(seed) || seed < 0) throw new ApiError(400, 'invalid_body', `field \`${field}\`: a whole number from 0 to ${SEED_MAX}`); }
+  #checkPlan(plan: BenchPlan) { const e = planError(plan, CONDITIONS); if (e) throw badBody(`field \`plan\`: ${e}`); }
+  #checkSeed(seed: number, field = 'seed') { if (!Number.isSafeInteger(seed) || seed < 0) throw badBody(`field \`${field}\`: a whole number from 0 to ${SEED_MAX}`); }
+  #checkInt(val: number, lo: number, hi: number, field: string, suffix = '') {
+    if (!Number.isInteger(val) || val < lo || val > hi) throw badBody(`field \`${field}\`: ${lo} to ${hi}${suffix}`);
+  }
   #checkCondition(condition: string | undefined, severity: number | undefined) {
     if (condition === undefined && severity === undefined) return;
     if (condition === undefined || severity === undefined) throw new ApiError(400, 'invalid_query', '`condition` and `severity` go together');
@@ -312,8 +304,7 @@ export class MockBench {
 
   #sourceImages(source: BenchSource, now: number): { name: string; classes: string[]; images: Omit<BenchImg, 'id'>[] } {
     if (source.kind === 'dataset') {
-      const spec = this.host.datasets().find((d) => d.id === source.dataset_id);
-      if (!spec) throw new ApiError(404, 'dataset_not_found', `No dataset with id ${source.dataset_id}.`, 'List datasets with GET /api/datasets.');
+      const spec = mustFind(this.host.datasets(), (d) => d.id === source.dataset_id, 'dataset_not_found', `No dataset with id ${source.dataset_id}.`, 'List datasets with GET /api/datasets.');
       const split: Split = source.split ?? 'val';
       return { name: spec.name, classes: [...spec.classes], images: specBenchImgs(spec, splitOffset(spec, split), spec.splits[split]) };
     }
@@ -323,26 +314,26 @@ export class MockBench {
 
   create(body: CreateBench, now: number): Bench {
     this.#checkFields(body);
-    if (!body.name?.trim()) throw new ApiError(400, 'invalid_body', 'field `name`: must not be blank');
+    if (!body.name?.trim()) throw badBody('field `name`: must not be blank');
     if (body.plan) this.#checkPlan(body.plan);
     let classes: string[]; let source: BenchSource; let sourceName: string; let images: BenchImg[]; let seed: number;
     if (body.source.kind === 'generated') {
       const gs = body.source;
       const bad = Object.keys(body).find((k) => !GEN_TOP_KEYS.has(k)) ?? Object.keys(gs).find((k) => !GEN_SRC_KEYS.has(k));
       if (bad) throw new ApiError(422, 'invalid_body', `Failed to deserialize the JSON body into the target type: unknown field \`${bad}\``);
-      if (gs.images != null && body.max_images != null && gs.images !== body.max_images) throw new ApiError(400, 'invalid_body', `source.images (${gs.images}) and max_images (${body.max_images}) disagree: give one or the same count`);
+      if (gs.images != null && body.max_images != null && gs.images !== body.max_images) throw badBody(`source.images (${gs.images}) and max_images (${body.max_images}) disagree: give one or the same count`);
       const count = gs.images ?? body.max_images ?? GENERATED_IMAGES_DEFAULT;
-      if (!Number.isInteger(count) || count < 1 || count > IMAGES_MAX) throw new ApiError(400, 'invalid_body', `field \`source.images\`: 1 to ${IMAGES_MAX}`);
-      if (gs.seed != null && body.seed != null && gs.seed !== body.seed) throw new ApiError(400, 'invalid_body', `source.seed (${gs.seed}) and seed (${body.seed}) disagree: give one or the same seed`);
+      this.#checkInt(count, 1, IMAGES_MAX, 'source.images');
+      if (gs.seed != null && body.seed != null && gs.seed !== body.seed) throw badBody(`source.seed (${gs.seed}) and seed (${body.seed}) disagree: give one or the same seed`);
       seed = gs.seed ?? body.seed ?? 0;
       this.#checkSeed(seed);
       const imgsz = gs.imgsz ?? GENERATED_IMGSZ_DEFAULT;
-      if (!Number.isInteger(imgsz) || imgsz < GENERATED_IMGSZ_MIN || imgsz > GENERATED_IMGSZ_MAX) throw new ApiError(400, 'invalid_body', `field \`source.imgsz\`: ${GENERATED_IMGSZ_MIN} to ${GENERATED_IMGSZ_MAX}`);
+      this.#checkInt(imgsz, GENERATED_IMGSZ_MIN, GENERATED_IMGSZ_MAX, 'source.imgsz');
       classes = (gs.classes ?? [...GENERATED_CLASSES_DEFAULT]).map((c) => c.trim());
-      if (!classes.length || classes.length > GENERATED_CLASSES_MAX || classes.some((c) => !c)) throw new ApiError(400, 'invalid_body', `field \`source.classes\`: 1 to ${GENERATED_CLASSES_MAX} non-empty class names`);
-      if (new Set(classes).size !== classes.length) throw new ApiError(400, 'invalid_body', 'field `source.classes`: class names must be distinct');
+      if (!classes.length || classes.length > GENERATED_CLASSES_MAX || classes.some((c) => !c)) throw badBody(`field \`source.classes\`: 1 to ${GENERATED_CLASSES_MAX} non-empty class names`);
+      if (new Set(classes).size !== classes.length) throw badBody('field `source.classes`: class names must be distinct');
       const shapeDup = generatedShapeCollision(classes);
-      if (shapeDup) throw new ApiError(400, 'invalid_body', `two classes name the shape "${shapeDup}"`);
+      if (shapeDup) throw badBody(`two classes name the shape "${shapeDup}"`);
       const sc = (num: number, den: number) => Math.max(GENERATED_IMGSZ_MIN, Math.round((imgsz * num) / den));
       const renderShapes = resolveGeneratedShapes(classes);
       sourceName = generatedSourceName({ images: count, imgsz, seed, vary_aspect: !!gs.vary_aspect });
@@ -357,7 +348,7 @@ export class MockBench {
       images = specBenchImgs(spec, 0, count, (_, i) => `${String(i).padStart(6, '0')}.jpg`).map((im, i) => ({ ...im, id: String(i + 1) }));
     } else {
       const max = body.max_images ?? IMAGES_DEFAULT;
-      if (!Number.isInteger(max) || max < 1 || max > IMAGES_MAX) throw new ApiError(400, 'invalid_body', `field \`max_images\`: 1 to ${IMAGES_MAX}`);
+      this.#checkInt(max, 1, IMAGES_MAX, 'max_images');
       const src = this.#sourceImages(body.source, now);
       const where = body.source.kind === 'dataset' ? `the ${body.source.split ?? 'val'} split of ${src.name}` : src.name;
       if (!src.images.length) throw new ApiError(400, 'invalid_dataset', `${where[0]!.toUpperCase()}${where.slice(1)} has no labeled image.`, body.source.kind === 'label_job' ? 'Label some of its images first.' : 'Pick a split that has images.');
@@ -378,7 +369,7 @@ export class MockBench {
     this.#checkFields(body);
     if (body.plan) {
       const n = this.#entriesOf(b).filter((e) => planFreezes(this.#status(e, now))).length;
-      if (n) throw new ApiError(409, 'bench_frozen', `${b.name} has ${n} finished or running ${n === 1 ? 'entry' : 'entries'}: its plan is fixed so they stay comparable.`, 'Delete those entries, or make a new benchmark with the plan you want.');
+      if (n) throw conflict('bench_frozen', `${b.name} has ${n} finished or running ${n === 1 ? 'entry' : 'entries'}: its plan is fixed so they stay comparable.`, 'Delete those entries, or make a new benchmark with the plan you want.');
       this.#checkPlan(body.plan);
       b.plan = clonePlan(body.plan);
     }
@@ -390,7 +381,7 @@ export class MockBench {
   delete(id: string, now: number) {
     const b = this.#ready(id, now);
     if (this.#entriesOf(b).some((e) => isEntryActive(this.#toEntry(e, now))) || this.#state.loops.some((l) => l.benchId === b.id && !l.end))
-      throw new ApiError(409, 'bench_active', `An entry or a loop of ${b.name} is running.`, 'Stop it first, or wait for it to finish.');
+      throw conflict('bench_active', `An entry or a loop of ${b.name} is running.`, 'Stop it first, or wait for it to finish.');
     this.#state.benches = this.#state.benches.filter((x) => x !== b);
     this.#state.entries = this.#state.entries.filter((e) => e.benchId !== b.id);
     this.#state.loops = this.#state.loops.filter((l) => l.benchId !== b.id);
@@ -398,12 +389,9 @@ export class MockBench {
 
   design(id: string, body: DesignBench, now: number): BenchDesign {
     const b = this.#ready(id, now);
-    checkAgentId(body.agent);
-    if ((body.note ?? '').length > DESIGN_NOTE_MAX) throw new ApiError(400, 'invalid_body', `note must be at most ${DESIGN_NOTE_MAX} characters`);
-    const checkedModel = checkMockModel(body.model);
-    const agent = this.host.agents().find((a) => a.id === body.agent);
-    if (!agent?.available) throw new ApiError(501, 'not_supported', `${AGENT_NAME[body.agent]} is not installed on the server's machine.`, agent?.hint);
-    const { model } = resolveAgentRequest(body.agent, checkedModel, body.effort, agent.default_model, agent.default_effort);
+    const { model } = resolveAvailableAgent(this.host.agents(), body.agent, body.model, body.effort, undefined, () => {
+      if ((body.note ?? '').length > DESIGN_NOTE_MAX) throw badBody(`note must be at most ${DESIGN_NOTE_MAX} characters`);
+    });
     if (this.designFails) throw new ApiError(502, 'agent_failed', `${AGENT_NAME[body.agent]} answered, but not with a plan: its reply had no \`conditions\` array.`, 'Ask again; a larger model (Sonnet) follows the format more reliably.');
     const text = `${b.description}\n${body.note ?? ''}`;
     return { plan: designPlan(text, body.agent, model), usage: designUsage(text, body.agent, model) };
@@ -435,33 +423,39 @@ export class MockBench {
     return { map: map * (0.97 + r() * 0.05), fragility: big * (0.95 + r() * 0.1), ece: 0.035 + r() * 0.04, iou: 0.76 + r() * 0.05, selfRecall: Math.min(0.9, 0.2 + map * 0.8) };
   }
 
+  #gradeExternal(b: MBench, records: readonly BenchPrediction[], scored: boolean, now: number, getEntry: () => MEntry, useChecked: boolean): BenchEntry {
+    const check = checkPredictions(records, this.#ctx(b, scored));
+    if (!check.ok) throw badBody(check.error);
+    const e = getEntry();
+    e.conditions = check.summary.conditions.length > 0;
+    e.conditionsRun = check.summary.conditions.length < b.plan.conditions.length ? check.summary.conditions : null;
+    e.skill = externalSkill(b, useChecked ? check.predictions : records, scored);
+    e.open = null;
+    this.#finish(e, now);
+    return this.#emitEntry(b, e, now, true);
+  }
+
   start(id: string, body: StartBenchEntry, now: number): BenchEntry {
     const b = this.#ready(id, now);
     const c = body.contestant;
     if (c?.kind !== 'model' && c?.kind !== 'agent' && c?.kind !== 'external')
       throw new ApiError(422, 'invalid_body', `field \`contestant\`: unknown variant \`${String((c as { kind?: unknown })?.kind)}\`, expected \`model\`, \`agent\` or \`external\``);
     if (c.kind === 'external') {
-      if (!body.name?.trim()) throw new ApiError(400, 'invalid_body', 'field `name`: required for an external contestant');
-      if (body.max_images != null || body.conditions != null) throw new ApiError(400, 'invalid_body', '`max_images` and `conditions` are not for an external contestant');
+      if (!body.name?.trim()) throw badBody('field `name`: required for an external contestant');
+      if (body.max_images != null || body.conditions != null) throw badBody('`max_images` and `conditions` are not for an external contestant');
     }
-    if (body.name != null && body.name.trim().length > BENCH_NAME_MAX) throw new ApiError(400, 'invalid_body', `field \`name\`: at most ${BENCH_NAME_MAX} characters`);
-    if (body.max_images != null && (!Number.isInteger(body.max_images) || body.max_images < 1 || body.max_images > b.images.length))
-      throw new ApiError(400, 'invalid_body', `field \`max_images\`: 1 to ${b.images.length}, the benchmark's images`);
+    if (body.name != null && body.name.trim().length > BENCH_NAME_MAX) throw badBody(`field \`name\`: at most ${BENCH_NAME_MAX} characters`);
+    if (body.max_images != null) this.#checkInt(body.max_images, 1, b.images.length, 'max_images', ", the benchmark's images");
     let e: MEntry;
     if (c.kind === 'model') {
-      const m = this.host.models().find((x) => x.id === c.model_id);
-      if (!m) throw new ApiError(404, 'model_not_found', `No model with id ${c.model_id}.`);
+      const m = mustFind(this.host.models(), (x) => x.id === c.model_id, 'model_not_found', `No model with id ${c.model_id}.`);
       const missing = missingClasses(b.classes, m.classes);
       if (missing.length === b.classes.length) throw new ApiError(400, 'bench_class_mismatch', `None of ${m.name}'s ${m.classes.length} classes is a class of ${b.name}.`, `The benchmark's classes are ${b.classes.join(', ')}; a model is matched to them by name.`);
       const [msPass, msImg] = ARCH_BENCH[m.arch] ?? [5, 5, 0];
       e = makeEntry(b, { id: this.#id('be', m.id + now), name: body.name?.trim() || m.name, createdAt: now, contestant: { kind: 'model', model_id: m.id, arch: m.arch, params: m.params, imgsz: m.imgsz }, images: body.max_images ?? b.images.length, conditions: body.conditions ?? true, missing, skill: this.#modelSkill(m, b.id), speed: { device: 'gpu:0', ms_per_image: msImg } });
       e.duration = e.images * this.#passes(e, b).length * msPass;
     } else if (c.kind === 'agent') {
-      checkAgentId(c.agent);
-      const checkedModel = checkMockModel(c.model);
-      const agent = this.host.agents().find((a) => a.id === c.agent);
-      if (!agent?.available) throw new ApiError(501, 'not_supported', `${AGENT_NAME[c.agent]} is not installed on the server's machine.`, agent?.hint);
-      const { model, effort } = resolveAgentRequest(c.agent, checkedModel, c.effort, agent.default_model, agent.default_effort);
+      const { model, effort } = resolveAvailableAgent(this.host.agents(), c.agent, c.model, c.effort);
       e = makeEntry(b, { id: this.#id('be', c.agent + now), name: body.name?.trim() || agentEntryName(c.agent, model), createdAt: now, contestant: { kind: 'agent', agent: c.agent, model, effort }, images: body.max_images ?? Math.min(AGENT_IMAGES, b.images.length), conditions: body.conditions ?? false, scored: false, skill: agentSkill(c.agent, model, effort, `${b.id}:${now}`), startedAt: now + 600 });
       const totalPasses = e.images * this.#passes(e, b).length;
       e.duration = Math.ceil(totalPasses / PER_CALL[c.agent]!) * CALL_MS;
@@ -469,16 +463,15 @@ export class MockBench {
     } else if (c.open) {
       const [keys, first, scored] = [new Set<string>(), c.predictions ?? [], c.scored ?? true];
       const check = checkPredictions(first, this.#ctx(b, c.scored), { part: true, seen: keys });
-      if (!check.ok) throw new ApiError(400, 'invalid_body', check.error);
+      if (!check.ok) throw badBody(check.error);
       e = makeEntry(b, { id: this.#id('be', (body.name ?? '') + now), name: (body.name ?? '').trim(), createdAt: now, contestant: { kind: 'external' }, conditions: false, scored, skill: { map: 0, fragility: 1, ece: 0, iou: 0.6, selfRecall: 0 }, startedAt: now, duration: Infinity, open: { records: [...first], keys, byKey: new Map(first.map((r) => [predictionKey(r.image, r.condition, r.severity), boxesKey(r.boxes, scored)])), lastPart: now, boxes: first.reduce((n, r) => n + r.boxes.length, 0) } });
     } else {
-      const check = checkPredictions(c.predictions ?? [], this.#ctx(b, c.scored));
-      if (!check.ok) throw new ApiError(400, 'invalid_body', check.error);
       const scored = c.scored ?? true;
-      e = makeEntry(b, { id: this.#id('be', (body.name ?? '') + now), name: (body.name ?? '').trim(), createdAt: now, contestant: { kind: 'external' }, conditions: check.summary.conditions.length > 0, conditionsRun: check.summary.conditions.length < b.plan.conditions.length ? check.summary.conditions : null, scored, skill: externalSkill(b, check.predictions, scored), startedAt: now });
-      this.addEntry(e);
-      this.#finish(e, now);
-      return this.#emitEntry(b, e, now, true);
+      return this.#gradeExternal(b, c.predictions ?? [], scored, now, () => {
+        const entry = makeEntry(b, { id: this.#id('be', (body.name ?? '') + now), name: (body.name ?? '').trim(), createdAt: now, contestant: { kind: 'external' }, conditions: false, scored, skill: { map: 0, fragility: 1, ece: 0, iou: 0.6, selfRecall: 0 }, startedAt: now });
+        this.addEntry(entry);
+        return entry;
+      }, true);
     }
     this.addEntry(e);
     this.advance(now);
@@ -488,7 +481,7 @@ export class MockBench {
   #ctx = (b: MBench, scored?: boolean) => ({ imageIds: b.images.map((i) => i.id), classes: b.classes.length, plan: b.plan, catalog: CONDITIONS.map((x) => x.id), names: Object.fromEntries(CONDITIONS.map((x) => [x.id, x.name])), scored });
   #open(b: MBench, entryId: string, now: number) {
     const e = this.#entryOf(b, entryId);
-    if (!e.open) throw new ApiError(409, 'bench_entry_not_open', `${e.name} is not an open external entry (it is ${this.#status(e, now)}).`, 'Create one with `contestant.open: true`.');
+    if (!e.open) throw conflict('bench_entry_not_open', `${e.name} is not an open external entry (it is ${this.#status(e, now)}).`, 'Create one with `contestant.open: true`.');
     return e as MEntry & { open: NonNullable<MEntry['open']> };
   }
 
@@ -500,13 +493,13 @@ export class MockBench {
       const k = r && typeof r.image === 'string' ? predictionKey(r.image, r.condition, r.severity) : null;
       const had = k !== null ? e.open.byKey.get(k) : undefined;
       if (had === undefined) fresh.push(r);
-      else if (had !== boxesKey(r.boxes, e.scored)) throw new ApiError(400, 'invalid_body', `Record ${i + 1}: image "${r.image}"${r.condition ? ` under ${r.condition} ${r.severity}` : ''} was received before with other boxes.`);
+      else if (had !== boxesKey(r.boxes, e.scored)) throw badBody(`Record ${i + 1}: image "${r.image}"${r.condition ? ` under ${r.condition} ${r.severity}` : ''} was received before with other boxes.`);
     }
     const keys = new Set(e.open.keys);
     const check = checkPredictions(fresh, this.#ctx(b, e.scored), { part: true, seen: keys });
-    if (!check.ok) throw new ApiError(400, 'invalid_body', check.error);
+    if (!check.ok) throw badBody(check.error);
     const boxes = e.open.boxes + fresh.reduce((n, r) => n + r.boxes.length, 0);
-    if (boxes > openBoxesMax) throw new ApiError(400, 'invalid_body', `this part would make the entry hold ${boxes} boxes in memory, more than its ${openBoxesMax}: send it pass by pass (the unchanged images, then each condition and severity), so each condition's severity is graded and let go of as soon as all its images are in`);
+    if (boxes > openBoxesMax) throw badBody(`this part would make the entry hold ${boxes} boxes in memory, more than its ${openBoxesMax}: send it pass by pass (the unchanged images, then each condition and severity), so each condition's severity is graded and let go of as soon as all its images are in`);
     e.open.records.push(...fresh);
     for (const r of fresh) e.open.byKey.set(predictionKey(r.image, r.condition, r.severity), boxesKey(r.boxes, e.scored));
     Object.assign(e.open, { keys, boxes, lastPart: now });
@@ -516,19 +509,12 @@ export class MockBench {
   finishEntry(id: string, entryId: string, now: number): BenchEntry {
     const b = this.#ready(id, now);
     const e = this.#open(b, entryId, now);
-    const check = checkPredictions(e.open.records, this.#ctx(b, e.scored));
-    if (!check.ok) throw new ApiError(400, 'invalid_body', check.error);
-    e.conditions = check.summary.conditions.length > 0;
-    e.conditionsRun = check.summary.conditions.length < b.plan.conditions.length ? check.summary.conditions : null;
-    e.skill = externalSkill(b, e.open.records, e.scored);
-    (e as MEntry).open = null;
-    this.#finish(e, now);
-    return this.#emitEntry(b, e, now, true);
+    return this.#gradeExternal(b, e.open.records, e.scored, now, () => e, false);
   }
 
   #doneEntry(b: MBench, entryId: string, now: number) {
     const e = this.#entryOf(b, entryId);
-    if (e.end?.status !== 'done' || !e.result) throw new ApiError(409, 'bench_entry_not_done', `${e.name} is ${this.#status(e, now)}, not done.`, 'Results are there once the entry is done.');
+    if (e.end?.status !== 'done' || !e.result) throw conflict('bench_entry_not_done', `${e.name} is ${this.#status(e, now)}, not done.`, 'Results are there once the entry is done.');
     return e as MEntry & { result: NonNullable<MEntry['result']> };
   }
 
@@ -552,7 +538,7 @@ export class MockBench {
     const b = this.#ready(id, now);
     const e = this.#entryOf(b, entryId);
     const status = this.#status(e, now);
-    if (!isEntryActive({ status })) throw new ApiError(409, 'bench_entry_not_active', `${e.name} is ${status}: nothing to stop.`);
+    if (!isEntryActive({ status })) throw conflict('bench_entry_not_active', `${e.name} is ${status}: nothing to stop.`);
     if (e.open) { e.end = { status: 'stopped', at: now, error: null, hint: null }; e.open = null; return this.#emitEntry(b, e, now, true); }
     if (status === 'queued') e.end = { status: 'stopped', at: now, error: null, hint: null };
     else if (e.stopAt === null) e.stopAt = now + STOP_MS;
@@ -562,9 +548,9 @@ export class MockBench {
   deleteEntry(id: string, entryId: string, now: number) {
     const b = this.#ready(id, now);
     const e = this.#entryOf(b, entryId);
-    if (isEntryActive({ status: this.#status(e, now) })) throw new ApiError(409, 'bench_entry_active', `${e.name} is running.`, 'Stop it first.');
+    if (isEntryActive({ status: this.#status(e, now) })) throw conflict('bench_entry_active', `${e.name} is running.`, 'Stop it first.');
     const loop = this.#state.loops.find((l) => !l.end && l.generations.some((g) => g.entry_id === e.id));
-    if (loop) throw new ApiError(409, 'bench_entry_in_loop', `The loop ${loop.name} uses ${e.name}.`, 'Wait for the loop to end, or stop it.');
+    if (loop) throw conflict('bench_entry_in_loop', `The loop ${loop.name} uses ${e.name}.`, 'Wait for the loop to end, or stop it.');
     this.#state.entries = this.#state.entries.filter((x) => x !== e);
     this.#hub.emit(b.id, (h) => h.removed?.({ id: e.id }));
     this.#emitBench(b);
@@ -576,17 +562,16 @@ export class MockBench {
 
   startLoop(id: string, body: StartBenchLoop, now: number, fixedId?: string): BenchLoop {
     const b = this.#ready(id, now);
-    const m = this.host.models().find((x) => x.id === body.teacher);
-    if (!m) throw new ApiError(404, 'model_not_found', `No model with id ${body.teacher}.`);
+    const m = mustFind(this.host.models(), (x) => x.id === body.teacher, 'model_not_found', `No model with id ${body.teacher}.`);
     if (m.classes.length !== b.classes.length || m.classes.some((c, i) => c !== b.classes[i]))
-      throw new ApiError(400, 'invalid_body', `${m.name}'s classes are not ${b.name}'s (the same names in the same order).`, `The benchmark's classes: ${b.classes.join(', ')}.`);
+      throw badBody(`${m.name}'s classes are not ${b.name}'s (the same names in the same order).`, `The benchmark's classes: ${b.classes.join(', ')}.`);
     const gens = body.generations ?? 1;
-    if (!Number.isInteger(gens) || gens < 1 || gens > GENERATIONS_MAX) throw new ApiError(400, 'invalid_body', `field \`generations\`: 1 to ${GENERATIONS_MAX}`);
-    if (body.min_confidence != null && !(body.min_confidence >= 0 && body.min_confidence <= 1)) throw new ApiError(400, 'invalid_body', 'field `min_confidence`: 0 to 1');
+    this.#checkInt(gens, 1, GENERATIONS_MAX, 'generations');
+    if (body.min_confidence != null && !(body.min_confidence >= 0 && body.min_confidence <= 1)) throw badBody('field `min_confidence`: 0 to 1');
     const st = body.student;
     if (st?.weights && !this.host.models().some((x) => x.id === st.weights)) throw new ApiError(404, 'model_not_found', `No model with id ${st.weights} (student.weights).`, 'List models with GET /api/models.');
     if (st?.device && !['auto', 'cpu', 'gpu:0'].includes(st.device)) throw new ApiError(404, 'device_not_found', `No device ${st.device} on this machine.`, 'Devices: cpu, gpu:0.');
-    if (st?.imgsz != null && st.imgsz < 64) throw new ApiError(400, 'invalid_config', `imgsz must be at least 64 for training, got ${st.imgsz}`);
+    if (st?.imgsz != null && st.imgsz < 64) throw badConfig(`imgsz must be at least 64 for training, got ${st.imgsz}`);
     this.#checkSeed(st?.seed ?? 0, 'student.seed');
     const poolSrc = body.pool.kind === 'dataset' ? { ...body.pool, split: body.pool.split ?? 'train' } : { ...body.pool };
     const pool = this.#sourceImages(poolSrc, now);
@@ -599,29 +584,25 @@ export class MockBench {
     const l: MLoop = { id: fixedId ?? this.#id('bl', m.id + now), benchId: b.id, name: config.name!, createdAt: now, config, teacher: { id: m.id, name: m.name, arch: m.arch, imgsz: m.imgsz, skill: this.#modelSkill(m, b.id) }, student: config.student!.arch!, pool: { images: pool.images.length, excluded }, generations: [], step: null, gains: Array.from({ length: gens }, (_, g) => 0.004 + r() * 0.02 - g * 0.002), stopAt: null, end: null, lastEmit: 0 };
     this.addLoop(l);
     this.#advanceLoop(l, b, now);
-    const out = this.#toLoop(l);
-    this.#hub.emit(b.id, (h) => h.loop?.(out));
-    return out;
+    return this.#emitLoop(b, l);
   }
 
   stopLoop(id: string, loopId: string, now: number): BenchLoop {
     const b = this.#ready(id, now);
     const l = this.#loopOf(b, loopId);
-    if (l.end) throw new ApiError(409, 'bench_loop_not_active', `${l.name} has ended.`);
+    if (l.end) throw conflict('bench_loop_not_active', `${l.name} has ended.`);
     if (l.stopAt === null) {
       l.stopAt = now + STOP_MS;
       const e = l.step?.entryId ? this.#state.entries.find((x) => x.id === l.step!.entryId) : undefined;
       if (e && !e.end) this.stopEntry(b.id, e.id, now);
     }
-    const out = this.#toLoop(l);
-    this.#hub.emit(b.id, (h) => h.loop?.(out));
-    return out;
+    return this.#emitLoop(b, l);
   }
 
   deleteLoop(id: string, loopId: string, now: number) {
     const b = this.#ready(id, now);
     const l = this.#loopOf(b, loopId);
-    if (!l.end) throw new ApiError(409, 'bench_loop_active', `${l.name} is running.`, 'Stop it first.');
+    if (!l.end) throw conflict('bench_loop_active', `${l.name} is running.`, 'Stop it first.');
     this.#state.loops = this.#state.loops.filter((x) => x !== l);
     this.#hub.emit(b.id, (h) => h.removed?.({ id: l.id }));
   }

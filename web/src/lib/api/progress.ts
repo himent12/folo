@@ -1,12 +1,13 @@
 // Run progress, ETA settling, early-stop, validated-epoch, and training-duration calculations.
-import type { Run, RunCloud, Step } from './types';
+import type { Run, RunCloud, RunStatus, Step } from './types';
 
 type WorkerStatus = Pick<Run, 'status'> & { cloud?: RunCloud | null };
 type ProgressRun = Pick<Run, 'step' | 'epoch' | 'epochs' | 'steps_per_epoch'> & WorkerStatus;
 
+export const isActiveRunStatus = (status: RunStatus): boolean => status === 'queued' || status === 'running' || status === 'stopping';
+
 /** Only active runs can be waiting on a worker. A terminal snapshot may retain the last warning. */
-export const workerSilent = (run: WorkerStatus): boolean =>
-  (run.status === 'running' || run.status === 'stopping' || run.status === 'queued') && !!run.cloud?.unanswered_since;
+export const workerSilent = (run: WorkerStatus): boolean => isActiveRunStatus(run.status) && !!run.cloud?.unanswered_since;
 
 export function stepsPerEpoch(run: Pick<Run, 'steps_per_epoch'>, steps: readonly Step[] = []): number {
   if (run.steps_per_epoch > 0) return run.steps_per_epoch;
@@ -27,7 +28,7 @@ export const etaSettled = (run: ProgressRun): boolean =>
 export const stoppedEarly = (run: Pick<Run, 'status' | 'epoch' | 'epochs'>): boolean => run.status === 'completed' && run.epoch > 0 && run.epoch < run.epochs;
 export const settledEta = (run: ProgressRun & Pick<Run, 'eta_s'>): number | null => (run.eta_s !== null && etaSettled(run) ? run.eta_s : null);
 export const epochsValidated = (run: Pick<Run, 'status' | 'epoch' | 'best'>): number | null =>
-  ['queued', 'running', 'stopping'].includes(run.status) ? null : Math.max(run.best?.epoch ?? 0, run.status === 'completed' ? run.epoch : 0);
+  isActiveRunStatus(run.status) ? null : Math.max(run.best?.epoch ?? 0, run.status === 'completed' ? run.epoch : 0);
 
 export const SHORT_ANSWERS = 3;
 export interface HeldResults { pending: boolean; final: boolean; short: boolean; validated: number | null; }

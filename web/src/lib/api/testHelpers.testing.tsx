@@ -32,50 +32,29 @@ export function teardownApi() {
   if (firstErr !== undefined) throw firstErr;
 }
 
+const HUB_KEYS = ['api', 'mode', 'reason', 'version', 'features', 'serverMock', 'demoError', 'demoSlow', 'epoch'] as const;
+
 /** Saves current `hub` state and restores it during `teardownApi()` (after mocks/globals/timers are restored). */
 export function saveHub() {
-  const prev = {
-    api: hub.api,
-    mode: hub.mode,
-    reason: hub.reason,
-    version: hub.version,
-    features: hub.features,
-    serverMock: hub.serverMock,
-    demoError: hub.demoError,
-    demoSlow: hub.demoSlow,
-    epoch: hub.epoch,
-  };
-  onStateTeardown(() => {
-    hub.disconnect();
-    hub.api = prev.api;
-    hub.mode = prev.mode;
-    hub.reason = prev.reason;
-    hub.version = prev.version;
-    hub.features = prev.features;
-    hub.serverMock = prev.serverMock;
-    hub.demoError = prev.demoError;
-    hub.demoSlow = prev.demoSlow;
-    hub.epoch = prev.epoch;
-  });
+  const prev = Object.fromEntries(HUB_KEYS.map((k) => [k, hub[k]])) as Pick<typeof hub, (typeof HUB_KEYS)[number]>;
+  onStateTeardown(() => { hub.disconnect(); Object.assign(hub, prev); });
 }
 
-/** Runs `fn` inside a reactive root with idempotent manual teardown auto-registered in `onTeardown`. */
-export function root(fn: () => void): () => void {
+function onceTeardown(fn: () => void): () => void {
   let alive = true;
-  const dispose = createRoot((d) => (fn(), d));
-  const stop = () => { if (alive) ((alive = false), dispose()); };
+  const stop = () => { if (alive) ((alive = false), fn()); };
   onTeardown(stop);
   return stop;
 }
 
+/** Runs `fn` inside a reactive root with idempotent manual teardown auto-registered in `onTeardown`. */
+export const root = (fn: () => void): (() => void) => onceTeardown(createRoot((d) => (fn(), d)));
+
 /** Renders a JSX factory into a detached `<div>` and auto-unmounts it in `onTeardown`. */
 export function mountShell(code: () => JSX.Element): { el: HTMLDivElement; view: Rendered; unmount(): void } {
   const el = document.createElement('div');
-  let alive = true;
   const view = render(code, el);
-  const unmount = () => { if (alive) ((alive = false), view.unmount()); };
-  onTeardown(unmount);
-  return { el, view, unmount };
+  return { el, view, unmount: onceTeardown(() => view.unmount()) };
 }
 
 /** Creates a manually resolvable/rejectable deferred promise. */

@@ -2,14 +2,14 @@
 import { createRoot, effect, signal, untrack } from 'fw';
 import { watched } from '$lib/shell/runList';
 import { hub } from './index';
+import { isActiveRunStatus } from './progress';
 import { Resource } from './resource';
 import type { Model, Run } from './types';
 
-const ACTIVE = new Set(['queued', 'running', 'stopping']);
 const changes = signal(0);
 export const modelsChanged = (): void => { changes.set(changes.peek() + 1); };
 export const modelsKey = (runs: readonly Run[]): string =>
-  runs.filter((r) => !ACTIVE.has(r.status)).map((r) => `${r.id}:${r.status}:${r.model_id ?? ''}`).sort().join('|');
+  runs.filter((r) => !isActiveRunStatus(r.status)).map((r) => `${r.id}:${r.status}:${r.model_id ?? ''}`).sort().join('|');
 
 let watching = false;
 function watch() {

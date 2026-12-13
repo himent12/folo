@@ -112,7 +112,7 @@ export class MockApi extends MockServer implements Api {
     }, ds.splits.train);
   }
 
-  #cloudTarget(want: { connection_id: string; offer_id: string; max_hours?: number | null }, device: string, refuse = true, kind = 'run'): { conn: CloudConnection; offer: CloudOffer; hours: number } {
+  #cloudTarget(want: { connection_id: string; offer_id: string; max_hours?: number | null; swarm_size?: number | null }, device: string, refuse = true, kind = 'run'): { conn: CloudConnection; offer: CloudOffer; hours: number } {
     const conn = this.cloudConnection(want.connection_id);
     const width = want.swarm_size ?? 1;
     if (!validSwarmSize(width) || (width > 1 && conn.provider !== 'colab'))

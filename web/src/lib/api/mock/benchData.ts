@@ -38,12 +38,12 @@ export interface Skill {
   map: number; fragility: number; fragile?: Partial<Record<string, number>>; ece: number; iou: number;
   selfRecall: number; labelCurve?: number; calibration?: 'mixed' | 'none'; point?: { precision: number; recall: number };
 }
-export interface ResultInput {
+interface ResultInput {
   benchId: string; entryId: string; classes: number; plan: BenchPlan; benchImages: number;
   images: readonly Pick<BenchImage, 'width' | 'height' | 'boxes'>[]; conditions: boolean;
   conditionsRun?: readonly string[] | null; scored: boolean; missing: ReadonlySet<number>; skill: Skill;
 }
-export interface GeneratedResult {
+interface GeneratedResult {
   accuracy: BenchAccuracy; robustness: BenchRobustness | null; calibration: BenchCalibration | null;
   localization: BenchLocalization; self_labeling: BenchSelfLabeling; score: BenchScore;
 }
@@ -279,7 +279,7 @@ export const POND: MockDatasetSpec = {
   frames: [{ width: 960, height: 720, weight: 6 }, { width: 720, height: 960, weight: 3 }, { width: 1280, height: 720, weight: 2 }, { width: 960, height: 640, weight: 2 }, { width: 720, height: 1280, weight: 1 }, { width: 1600, height: 520, weight: 1 }],
   meanBoxes: 4.2, emptyRate: 0.03, sizeRange: [0.1, 0.3], brokenLabels: 0, createdAgoS: 0, style: 'pond', seed: 4242,
 };
-export const POND_DESCRIPTION = 'A camera over a garden pond, looking down through the water at koi, goldfish and the odd frog. The water is murky and green, and at dawn and dusk the light is low.';
+const POND_DESCRIPTION = 'A camera over a garden pond, looking down through the water at koi, goldfish and the odd frog. The water is murky and green, and at dawn and dusk the light is low.';
 const NOT_LOGGED_IN = { ms: 300, error: 'Not logged in · Please run /login', hint: 'Sign in to Claude Code on the server’s machine (run `claude` and follow /login), then add the entry again.' };
 
 export function seedBenches(mb: MockBench, t0: number, o: { loopAtGen0?: boolean; failedOnly?: boolean } = {}) {
