@@ -218,14 +218,14 @@ impl Deferred {
 
 crate::element::impl_simple_element!(
     for () Deferred,
-    req_state = (),
-    request_layout(this, window, cx) {
+    state = ((), ()),
+    request_layout(this, _, window, cx) => {
         (this.child.as_mut().expect("deferred lays out once").request_layout(window, cx), ())
     },
-    prepaint(this, _r, window, _cx) {
+    prepaint(this, _, _, _, window, _) => {
         let child = this.child.take().expect("deferred prepaints once");
         let offset = window.element_offset();
         window.defer_draw(child, offset, this.priority);
     },
-    paint(_this, _r, _window, _cx) {}
+    paint(_this, _, _, _, _, _, _) => {}
 );
