@@ -2,7 +2,7 @@
 //! and RGB HWC -> CHW normalization, and decoding the detection head into compact above-threshold candidates.
 
 use super::detect::{MAX_REG_MAX, common_prelude};
-use super::{check_buf, prod};
+use super::{WGSL_MAIN_1D, check_buf, check_storage_slots, emit_binds, prod};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
@@ -11,72 +11,54 @@ use crate::memory_budget::{AllocationKind, MemoryBudget, MemoryUsage};
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
 use crate::pool::GpuBuffer;
 
-static LETTERBOX_PREFILTER: KernelDef = KernelDef {
-    name: "letterbox_prefilter",
-    storage: &[Access::Read, Access::ReadWrite],
-    source: Source::Static(include_str!("../shaders/letterbox_prefilter.wgsl")),
-};
-static LETTERBOX: KernelDef = KernelDef {
-    name: "letterbox",
-    storage: &[Access::Read, Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_letterbox),
-};
-static DETECT: KernelDef = KernelDef {
-    name: "detect",
-    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read],
-    source: Source::Generated(|spec| {
-        let extra = format!("const R_CAP: u32 = {}u;\n", spec.get_u32("R", 0).max(1));
+use Access::{Read as R, ReadWrite as RW};
+macro_rules! kdef {
+    ($id:ident, $name:literal, $st:expr, $src:expr) => {
+        static $id: KernelDef = KernelDef { name: $name, storage: $st, source: $src };
+    };
+}
+kdef!(
+    LETTERBOX_PREFILTER,
+    "letterbox_prefilter",
+    &[R, RW],
+    Source::Static(include_str!("../shaders/letterbox_prefilter.wgsl"))
+);
+kdef!(LETTERBOX, "letterbox", &[R, R, RW], Source::Generated(gen_letterbox));
+kdef!(
+    DETECT,
+    "detect",
+    &[R, R, R, RW, R],
+    Source::Generated(|spec| {
         format!(
             "{}{}{}",
-            common_prelude(&extra),
+            common_prelude(&format!("const R_CAP: u32 = {}u;\n", spec.get_u32("R", 0).max(1))),
             super::detect::CLASS_CHOICE,
             include_str!("../shaders/detect.wgsl")
         )
-    }),
-};
-static U8_SCALE: KernelDef = KernelDef {
-    name: "u8_to_float_scale",
-    storage: &[Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_u8_scale),
-};
-static RGB8_CHW_NORM: KernelDef = KernelDef {
-    name: "rgb8_hwc_to_chw_norm",
-    storage: &[Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_rgb8_chw_norm),
-};
+    })
+);
+kdef!(U8_SCALE, "u8_to_float_scale", &[R, RW], Source::Generated(gen_u8_scale));
+kdef!(RGB8_CHW_NORM, "rgb8_hwc_to_chw_norm", &[R, RW], Source::Generated(gen_rgb8_chw_norm));
 
-fn wgsl_256_head(extra_bindings: &str, y_ty: &str, helper: &str, limit: &str, body: &str) -> String {
+fn wgsl_256_head(reads: &[(&str, &str)], y_ty: &str, helper: &str, limit: &str, body: &str) -> String {
     format!(
-        "@group(0) @binding(1) var<storage, read> SRC: array<u32>;\n{extra_bindings}\
-         @group(0) @binding({}) var<storage, read_write> Y: array<{y_ty}>;\n{helper}\
-         @compute @workgroup_size(256)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-         \x20       @builtin(local_invocation_index) lid: u32) {{\n\
-         \x20 let i = linear_id(wid, nwg, lid, 256u);\n\
-         \x20 if (i >= {limit}) {{ return; }}\n{body}}}\n",
-        if extra_bindings.is_empty() { 2 } else { 3 }
+        "{}{helper}{WGSL_MAIN_1D}  let i = linear_id(wid, nwg, lid, 256u); if (i >= {limit}) {{ return; }}\n{body}}}\n",
+        emit_binds(reads, &[("Y", y_ty)]),
     )
 }
 
 fn gen_letterbox(spec: &Spec) -> String {
-    let vec4 = spec.get_bool("VEC4");
-    let (y_ty, helper, limit, coords, pad_cond, pad_val, sample) = if vec4 {
+    let (y_ty, helper, limit, coords, pad_cond, pad_val, sample) = if spec.get_bool("VEC4") {
         (
             "vec4<T>",
-            "fn sample_lane(x: u32, px: u32, rw: u32, tx: u32, ya: u32, yb: u32, wy: u32, iwy: u32, pad_v: f32, scale: f32) -> vec3<f32> {\n\
-             \x20 if (x < px || x >= px + rw) { return vec3<f32>(pad_v); }\n\
-             \x20 return vec3<f32>(sample_bilinear(x - px, rw, tx, ya, yb, wy, iwy)) * scale;\n}\n",
+            "fn sample_lane(x: u32, px: u32, rw: u32, tx: u32, ya: u32, yb: u32, wy: u32, iwy: u32, pad_v: f32, scale: f32) -> vec3<f32> {\n  if (x < px || x >= px + rw) { return vec3<f32>(pad_v); } return vec3<f32>(sample_bilinear(x - px, rw, tx, ya, yb, wy, iwy)) * scale;\n}\n",
             "(pu(0u) >> 2u) * pu(1u)",
             "let ow = pu(0u) >> 2u; let x = (i % ow) << 2u;",
             "x + 4u <= px || x >= px + rw",
             "vec4<T>(T(pad_v))",
-            "  let c0 = sample_lane(x, px, rw, tx, ya, yb, wy, iwy, pad_v, scale);\n\
-             \x20 let c1 = sample_lane(x + 1u, px, rw, tx, ya, yb, wy, iwy, pad_v, scale);\n\
-             \x20 let c2 = sample_lane(x + 2u, px, rw, tx, ya, yb, wy, iwy, pad_v, scale);\n\
-             \x20 let c3 = sample_lane(x + 3u, px, rw, tx, ya, yb, wy, iwy, pad_v, scale);\n\
-             \x20 Y[base] = vec4<T>(vec4<f32>(c0.x, c1.x, c2.x, c3.x));\n\
-             \x20 Y[base + plane] = vec4<T>(vec4<f32>(c0.y, c1.y, c2.y, c3.y));\n\
-             \x20 Y[base + 2u * plane] = vec4<T>(vec4<f32>(c0.z, c1.z, c2.z, c3.z));\n",
+            "  let c0 = sample_lane(x, px, rw, tx, ya, yb, wy, iwy, pad_v, scale); let c1 = sample_lane(x + 1u, px, rw, tx, ya, yb, wy, iwy, pad_v, scale);\n\
+             \x20 let c2 = sample_lane(x + 2u, px, rw, tx, ya, yb, wy, iwy, pad_v, scale); let c3 = sample_lane(x + 3u, px, rw, tx, ya, yb, wy, iwy, pad_v, scale);\n\
+             \x20 Y[base] = vec4<T>(vec4<f32>(c0.x, c1.x, c2.x, c3.x)); Y[base + plane] = vec4<T>(vec4<f32>(c0.y, c1.y, c2.y, c3.y)); Y[base + 2u * plane] = vec4<T>(vec4<f32>(c0.z, c1.z, c2.z, c3.z));\n",
         )
     } else {
         (
@@ -86,96 +68,71 @@ fn gen_letterbox(spec: &Spec) -> String {
             "let ow = pu(0u); let x = i % ow;",
             "x < px || x >= px + rw",
             "T(pad_v)",
-            "  let v = sample_bilinear(x - px, rw, tx, ya, yb, wy, iwy);\n\
-             \x20 Y[base] = T(f32(v.x) * scale); Y[base + plane] = T(f32(v.y) * scale); Y[base + 2u * plane] = T(f32(v.z) * scale);\n",
+            "  let v = sample_bilinear(x - px, rw, tx, ya, yb, wy, iwy);\n  Y[base] = T(f32(v.x) * scale); Y[base + plane] = T(f32(v.y) * scale); Y[base + 2u * plane] = T(f32(v.z) * scale);\n",
         )
     };
     let body = format!(
-        "  {coords} let oh = pu(1u); let plane = ow * oh; let y = i / ow; let base = pu(12u) + i;\n\
-         \x20 let scale = pf(11u); let pad_v = f32(pu(10u)) * scale;\n\
+        "  {coords} let oh = pu(1u); let plane = ow * oh; let y = i / ow; let base = pu(12u) + i; let scale = pf(11u); let pad_v = f32(pu(10u)) * scale;\n\
          \x20 let px = pu(4u); let py = pu(5u); let rw = pu(6u); let rh = pu(7u);\n\
-         \x20 if (y < py || y >= py + rh || {pad_cond}) {{\n\
-         \x20   let pv = {pad_val}; Y[base] = pv; Y[base + plane] = pv; Y[base + 2u * plane] = pv; return;\n  }}\n\
-         \x20 let dy = y - py; let tx = pu(13u); let ty = tx + 3u * rw;\n\
-         \x20 let ya = TAPS[ty + dy]; let yb = TAPS[ty + rh + dy]; let wy = TAPS[ty + 2u * rh + dy]; let iwy = 2048u - wy;\n{sample}"
+         \x20 if (y < py || y >= py + rh || {pad_cond}) {{ let pv = {pad_val}; Y[base] = pv; Y[base + plane] = pv; Y[base + 2u * plane] = pv; return; }}\n\
+         \x20 let dy = y - py; let tx = pu(13u); let ty = tx + 3u * rw; let ya = TAPS[ty + dy]; let yb = TAPS[ty + rh + dy]; let wy = TAPS[ty + 2u * rh + dy]; let iwy = 2048u - wy;\n{sample}"
     );
-    let head = wgsl_256_head(
-        "@group(0) @binding(2) var<storage, read> TAPS: array<u32>;\n",
-        y_ty,
-        helper,
-        limit,
-        &body,
-    );
-    format!("{head}{}", include_str!("../shaders/letterbox.wgsl"))
+    format!(
+        "{}{}",
+        wgsl_256_head(&[("SRC", "u32"), ("TAPS", "u32")], y_ty, helper, limit, &body),
+        include_str!("../shaders/letterbox.wgsl")
+    )
 }
 
 fn gen_u8_scale(spec: &Spec) -> String {
-    if spec.get_bool("VEC4") {
-        wgsl_256_head(
-            "",
+    let (y_ty, lim, body) = if spec.get_bool("VEC4") {
+        (
             "vec4<T>",
-            "",
             "pu(0u)",
-            "  let w = SRC[pu(2u) + i];\n\
-             \x20 Y[pu(3u) + i] = vec4<T>(vec4<f32>(f32(w & 0xffu), f32((w >> 8u) & 0xffu), f32((w >> 16u) & 0xffu), f32(w >> 24u)) * pf(1u));\n",
+            "  let w = SRC[pu(2u) + i]; Y[pu(3u) + i] = vec4<T>(vec4<f32>(f32(w & 0xffu), f32((w >> 8u) & 0xffu), f32((w >> 16u) & 0xffu), f32(w >> 24u)) * pf(1u));\n",
         )
     } else if spec.get_bool("ALIGNED_SRC") {
-        wgsl_256_head(
-            "",
+        (
             "T",
-            "",
             "pu(4u)",
             "  let base = i * 4u; let rem = pu(0u) - base; let w = SRC[pu(2u) + i]; let scale = pf(1u); let o = pu(3u) + base;\n\
-             \x20 Y[o] = T(f32(w & 0xffu) * scale);\n\
-             \x20 if (rem > 1u) { Y[o + 1u] = T(f32((w >> 8u) & 0xffu) * scale); }\n\
-             \x20 if (rem > 2u) { Y[o + 2u] = T(f32((w >> 16u) & 0xffu) * scale); }\n\
-             \x20 if (rem > 3u) { Y[o + 3u] = T(f32(w >> 24u) * scale); }\n",
+            \x20 Y[o] = T(f32(w & 0xffu) * scale); if (rem > 1u) { Y[o + 1u] = T(f32((w >> 8u) & 0xffu) * scale); }\n\
+            \x20 if (rem > 2u) { Y[o + 2u] = T(f32((w >> 16u) & 0xffu) * scale); } if (rem > 3u) { Y[o + 3u] = T(f32(w >> 24u) * scale); }\n",
         )
     } else {
-        wgsl_256_head(
-            "",
+        (
             "T",
-            "",
             "pu(0u)",
-            "  let byte_off = pu(2u) + i;\n\
-             \x20 let b = (SRC[byte_off >> 2u] >> ((byte_off & 3u) * 8u)) & 0xffu;\n\
-             \x20 Y[pu(3u) + i] = T(f32(b) * pf(1u));\n",
+            "  let byte_off = pu(2u) + i; Y[pu(3u) + i] = T(f32((SRC[byte_off >> 2u] >> ((byte_off & 3u) * 8u)) & 0xffu) * pf(1u));\n",
         )
-    }
+    };
+    wgsl_256_head(&[("SRC", "u32")], y_ty, "", lim, body)
 }
 
 fn gen_rgb8_chw_norm(spec: &Spec) -> String {
-    if spec.get_bool("VEC4") {
-        wgsl_256_head(
-            "",
+    let (y_ty, helper, body) = if spec.get_bool("VEC4") {
+        (
             "vec4<T>",
             "",
-            "pu(0u)",
-            "  let plane4 = pu(1u); let img = i / plane4; let p4 = i - img * plane4;\n\
-             \x20 let sw = pu(3u) + i * 3u; let w0 = SRC[sw]; let w1 = SRC[sw + 1u]; let w2 = SRC[sw + 2u]; let scale = pf(2u);\n\
-             \x20 let r = vec4<f32>(f32(w0 & 0xffu), f32(w0 >> 24u), f32((w1 >> 16u) & 0xffu), f32((w2 >> 8u) & 0xffu)) * scale;\n\
-             \x20 let g = vec4<f32>(f32((w0 >> 8u) & 0xffu), f32(w1 & 0xffu), f32(w1 >> 24u), f32((w2 >> 16u) & 0xffu)) * scale;\n\
-             \x20 let b = vec4<f32>(f32((w0 >> 16u) & 0xffu), f32((w1 >> 8u) & 0xffu), f32(w2 & 0xffu), f32(w2 >> 24u)) * scale;\n\
-             \x20 let ob = pu(4u) + img * 3u * plane4 + p4;\n\
-             \x20 Y[ob] = vec4<T>(r); Y[ob + plane4] = vec4<T>(g); Y[ob + 2u * plane4] = vec4<T>(b);\n",
+            "  let plane4 = pu(1u); let img = i / plane4; let sw = pu(3u) + i * 3u; let w0 = SRC[sw]; let w1 = SRC[sw + 1u]; let w2 = SRC[sw + 2u]; let scale = pf(2u);\n\
+             \x20 let ob = pu(4u) + img * 3u * plane4 + (i - img * plane4);\n\
+             \x20 Y[ob] = vec4<T>(vec4<f32>(f32(w0 & 0xffu), f32(w0 >> 24u), f32((w1 >> 16u) & 0xffu), f32((w2 >> 8u) & 0xffu)) * scale);\n\
+             \x20 Y[ob + plane4] = vec4<T>(vec4<f32>(f32((w0 >> 8u) & 0xffu), f32(w1 & 0xffu), f32(w1 >> 24u), f32((w2 >> 16u) & 0xffu)) * scale);\n\
+             \x20 Y[ob + 2u * plane4] = vec4<T>(vec4<f32>(f32((w0 >> 16u) & 0xffu), f32((w1 >> 8u) & 0xffu), f32(w2 & 0xffu), f32(w2 >> 24u)) * scale);\n",
         )
     } else {
-        wgsl_256_head(
-            "",
+        (
             "T",
-            "fn rgb_at(i: u32) -> vec3<u32> {\n\
-             \x20 let wi = i >> 2u; let w0 = SRC[wi]; let s = (i & 3u) * 8u;\n\
+            "fn rgb_at(i: u32) -> vec3<u32> {\n  let wi = i >> 2u; let w0 = SRC[wi]; let s = (i & 3u) * 8u;\n\
              \x20 if (s == 0u) { return vec3<u32>(w0 & 0xffu, (w0 >> 8u) & 0xffu, (w0 >> 16u) & 0xffu); }\n\
              \x20 if (s == 8u) { return vec3<u32>((w0 >> 8u) & 0xffu, (w0 >> 16u) & 0xffu, w0 >> 24u); }\n\
-             \x20 let w1 = SRC[wi + 1u];\n\
-             \x20 if (s == 16u) { return vec3<u32>((w0 >> 16u) & 0xffu, w0 >> 24u, w1 & 0xffu); }\n\
+             \x20 let w1 = SRC[wi + 1u]; if (s == 16u) { return vec3<u32>((w0 >> 16u) & 0xffu, w0 >> 24u, w1 & 0xffu); }\n\
              \x20 return vec3<u32>(w0 >> 24u, w1 & 0xffu, (w1 >> 8u) & 0xffu);\n}\n",
-            "pu(0u)",
-            "  let hw = pu(1u); let img = i / hw; let p = i - img * hw;\n\
-             \x20 let rgb = rgb_at(pu(3u) + i * 3u); let scale = pf(2u); let ob = pu(4u) + img * 3u * hw + p;\n\
+            "  let hw = pu(1u); let img = i / hw; let rgb = rgb_at(pu(3u) + i * 3u); let scale = pf(2u); let ob = pu(4u) + img * 3u * hw + (i - img * hw);\n\
              \x20 Y[ob] = T(f32(rgb.x) * scale); Y[ob + hw] = T(f32(rgb.y) * scale); Y[ob + 2u * hw] = T(f32(rgb.z) * scale);\n",
         )
-    }
+    };
+    wgsl_256_head(&[("SRC", "u32")], y_ty, helper, "pu(0u)", body)
 }
 
 fn check_u32_end(off: usize, len: usize, msg: &str) -> Result<usize> {
@@ -354,27 +311,17 @@ pub fn detect_candidates_with_iou(
     dtype: DType,
 ) -> Result<()> {
     check_dtype(ctx, dtype, "detect_candidates")?;
-    if ctx.caps().max_storage_buffers < 5 {
-        return Err(GpuError::Limit("detect_candidates requires at least 5 storage buffers".into()));
-    }
+    check_storage_slots(ctx, 5, "detect_candidates")?;
     if anchors_n == 0 || nc == 0 || rm == 0 {
         return Err(shape_err("detect_candidates: empty head"));
     }
     if !iou_alpha.is_finite() || !(0.0..=1.0).contains(&iou_alpha) {
         return Err(shape_err(format!("detect_candidates: iou_alpha must be in 0..=1, got {iou_alpha}")));
     }
-    let ba = batch.checked_mul(anchors_n).ok_or_else(|| shape_err("detect_candidates: too many anchors"))?;
-    let words = batch
-        .checked_mul(
-            1usize
-                .checked_add(
-                    RECORD_WORDS
-                        .checked_mul(anchors_n)
-                        .ok_or_else(|| shape_err("detect_candidates: too many anchors"))?,
-                )
-                .ok_or_else(|| shape_err("detect_candidates: too many anchors"))?,
-        )
-        .ok_or_else(|| shape_err("detect_candidates: too many anchors"))?;
+    let too_many = || shape_err("detect_candidates: too many anchors");
+    let ba = batch.checked_mul(anchors_n).ok_or_else(too_many)?;
+    let per_img = RECORD_WORDS.checked_mul(anchors_n).and_then(|v| v.checked_add(1)).ok_or_else(too_many)?;
+    let words = batch.checked_mul(per_img).ok_or_else(too_many)?;
     let box_ch = prod(&[4, rm])?;
     check_buf(box_raw, prod(&[ba, box_ch])?, dtype, "detect box_raw")?;
     check_buf(cls_raw, prod(&[ba, nc])?, dtype, "detect cls_raw")?;
@@ -383,8 +330,7 @@ pub fn detect_candidates_with_iou(
     }
     check_buf(anchors, prod(&[3, anchors_n])?, DType::F32, "detect anchors")?;
     check_buf(out, words, DType::F32, "detect output")?;
-    let max_in = prod(&[ba, nc.max(box_ch)])?;
-    if (words as u64).max(max_in as u64) > u32::MAX as u64 {
+    if (words as u64).max(prod(&[ba, nc.max(box_ch)])? as u64) > u32::MAX as u64 {
         return Err(GpuError::Limit("detect_candidates: head too large".into()));
     }
     if batch == 0 {
@@ -392,9 +338,10 @@ pub fn detect_candidates_with_iou(
     }
     ctx.clear(out, 4 * words as u64);
     let has_iou = iou_raw.is_some() && iou_alpha > 0.0;
-    let iou_buf = iou_raw.unwrap_or(cls_raw);
-    let r_spec = if rm <= MAX_REG_MAX { rm as u32 } else { 0 };
-    let k = ctx.kernel(&DETECT, Spec::new().f16(dtype == DType::F16).u32("R", r_spec))?;
+    let k = ctx.kernel(
+        &DETECT,
+        Spec::new().f16(dtype == DType::F16).u32("R", if rm <= MAX_REG_MAX { rm as u32 } else { 0 }),
+    )?;
     let p = Params::new()
         .uz(ba)?
         .uz(anchors_n)?
@@ -403,7 +350,12 @@ pub fn detect_candidates_with_iou(
         .f(conf)
         .f(if has_iou { iou_alpha } else { 0.0 })
         .u(u32::from(has_iou));
-    ctx.dispatch(&k, &[box_raw, cls_raw, anchors, out, iou_buf], &p, ctx.grid_1d(ba as u64, 256)?)
+    ctx.dispatch(
+        &k,
+        &[box_raw, cls_raw, anchors, out, iou_raw.unwrap_or(cls_raw)],
+        &p,
+        ctx.grid_1d(ba as u64, 256)?,
+    )
 }
 
 fn check_u8_io(
@@ -412,13 +364,13 @@ fn check_u8_io(
     y: &wgpu::Buffer,
     (src_off, out_off, len): (usize, usize, usize),
     dtype: DType,
-    op: &'static str,
+    (op, src_lbl, out_lbl): (&'static str, &'static str, &'static str),
 ) -> Result<()> {
     check_dtype(ctx, dtype, op)?;
-    let src_end = check_u32_end(src_off, len, &format!("{op}: source range"))?;
-    let out_end = check_u32_end(out_off, len, &format!("{op}: output range"))?;
-    check_buf(src, src_end.div_ceil(4), DType::F32, &format!("{op} source"))?;
-    check_buf(y, out_end, dtype, &format!("{op} output"))
+    let src_end = check_u32_end(src_off, len, src_lbl)?;
+    let out_end = check_u32_end(out_off, len, out_lbl)?;
+    check_buf(src, src_end.div_ceil(4), DType::F32, src_lbl)?;
+    check_buf(y, out_end, dtype, out_lbl)
 }
 
 /// Converts `n` packed `u8` bytes from `src` (byte `src_offset`) into `y` (element `out_offset`) as `dtype`
@@ -434,18 +386,24 @@ pub fn u8_to_float_scale(
     scale: f32,
     dtype: DType,
 ) -> Result<()> {
-    check_u8_io(ctx, src, y, (src_offset, out_offset, n), dtype, "u8_to_float_scale")?;
+    check_u8_io(
+        ctx,
+        src,
+        y,
+        (src_offset, out_offset, n),
+        dtype,
+        ("u8_to_float_scale", "u8_to_float_scale source", "u8_to_float_scale output"),
+    )?;
     if n == 0 {
         return Ok(());
     }
     let half = dtype == DType::F16;
     let (spec, p, threads) =
         if src_offset.is_multiple_of(4) && out_offset.is_multiple_of(4) && n.is_multiple_of(4) {
-            let u = n / 4;
             (
                 Spec::new().bool("VEC4", true).f16(half),
-                Params::new().uz(u)?.f(scale).uz(src_offset / 4)?.uz(out_offset / 4)?,
-                u,
+                Params::new().uz(n / 4)?.f(scale).uz(src_offset / 4)?.uz(out_offset / 4)?,
+                n / 4,
             )
         } else if src_offset.is_multiple_of(4) {
             let w = n.div_ceil(4);
@@ -482,7 +440,14 @@ pub fn rgb8_hwc_to_chw_norm(
 ) -> Result<()> {
     let hw = prod(&[height, width])?;
     let pixels = prod(&[batch, hw])?;
-    check_u8_io(ctx, src, y, (src_offset, out_offset, prod(&[pixels, 3])?), dtype, "rgb8_hwc_to_chw_norm")?;
+    check_u8_io(
+        ctx,
+        src,
+        y,
+        (src_offset, out_offset, prod(&[pixels, 3])?),
+        dtype,
+        ("rgb8_hwc_to_chw_norm", "rgb8_hwc_to_chw_norm source", "rgb8_hwc_to_chw_norm output"),
+    )?;
     if pixels == 0 {
         return Ok(());
     }
@@ -590,14 +555,14 @@ mod tests {
         if ctx.caps().max_storage_buffers < 5 {
             return;
         }
-        let dummy = ctx.alloc(16).unwrap();
+        let d = ctx.alloc(16).unwrap();
         let res = super::detect_candidates_with_iou(
             &ctx,
-            dummy.raw(),
-            dummy.raw(),
+            d.raw(),
+            d.raw(),
             None,
-            dummy.raw(),
-            dummy.raw(),
+            d.raw(),
+            d.raw(),
             0,
             1,
             1,

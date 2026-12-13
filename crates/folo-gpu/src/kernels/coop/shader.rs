@@ -7,7 +7,7 @@ use super::{CoopConfig, FRAG, PAD};
 use crate::kernels::conv;
 use crate::kernels::gemm::shader::{
     CommonSpec, a_load_stmt, b_load_stmt, bias_col_vec4, emit_bindings, emit_c_store, emit_conv_setup,
-    emit_header_offsets, emit_res_add, load_dims, wgsl_ty,
+    emit_header_offsets, emit_res_add, guarded_assign, load_dims, wgsl_ty,
 };
 use crate::pipeline::{Access, KernelDef, Source, Spec};
 
@@ -43,25 +43,21 @@ fn emit_tile_store(
     (arr, stride, reg): (&str, u32, &str),
     (vec, trans, col): (bool, bool, bool),
 ) {
+    let swap = trans && !col;
     for u in 0..plan.count {
         let (o, i, mut body) = (plan.outer(u), plan.inner_expr(), String::new());
-        match (vec, trans && !col) {
-            (true, false) => {
-                for c in 0..4 {
-                    let _ = writeln!(body, "    {arr}[{o} * {stride}u + {i} * 4u + {c}u] = {reg}{u}[{c}];");
-                }
+        if vec {
+            for c in 0..4 {
+                let (r, col_i) = if swap {
+                    (format!("({i} * 4u + {c}u)"), o.clone())
+                } else {
+                    (o.clone(), format!("{i} * 4u + {c}u"))
+                };
+                let _ = writeln!(body, "    {arr}[{r} * {stride}u + {col_i}] = {reg}{u}[{c}];");
             }
-            (false, false) => {
-                let _ = writeln!(body, "    {arr}[{o} * {stride}u + {i}] = {reg}{u};");
-            }
-            (true, true) => {
-                for c in 0..4 {
-                    let _ = writeln!(body, "    {arr}[({i} * 4u + {c}u) * {stride}u + {o}] = {reg}{u}[{c}];");
-                }
-            }
-            (false, true) => {
-                let _ = writeln!(body, "    {arr}[{i} * {stride}u + {o}] = {reg}{u};");
-            }
+        } else {
+            let (r, col_i) = if swap { (i.as_str(), o.as_str()) } else { (o.as_str(), i.as_str()) };
+            let _ = writeln!(body, "    {arr}[{r} * {stride}u + {col_i}] = {reg}{u};");
         }
         st.push_str(&plan.guarded(body));
     }
@@ -103,17 +99,9 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
         wgsl_ty(true, c.vb && !conv_mode),
         "MRES",
     );
-    for b in 0..2 {
-        let _ = writeln!(
-            s,
-            "var<workgroup> As{b}: array<f16, {a_len}>;\nvar<workgroup> Bs{b}: array<f16, {b_len}>;"
-        );
-    }
     let _ = writeln!(
         s,
-        "var<workgroup> Cs: array<f32, {}>;\n@compute @workgroup_size({threads})\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32,\n\
-         \x20       @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32) {{",
+        "var<workgroup> As0: array<f16, {a_len}>; var<workgroup> Bs0: array<f16, {b_len}>; var<workgroup> As1: array<f16, {a_len}>; var<workgroup> Bs1: array<f16, {b_len}>; var<workgroup> Cs: array<f32, {}>;\n@compute @workgroup_size({threads}) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32, @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32) {{",
         subgroups * FRAG
     );
     emit_header_offsets(&mut s, &c);
@@ -165,31 +153,15 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
         }
         for u in 0..pa.count {
             let off = u * step;
-            let idx = if off == 0 { "a_kbase".to_string() } else { format!("a_kbase + {off}u * (KH * KW)") };
+            let idx = if off == 0 { "a_kbase".into() } else { format!("a_kbase + {off}u * (KH * KW)") };
             let m_c = format!("m0 + {} < M", pa.outer(u));
-            match (c.check_m, c.check_k) {
-                (true, true) => {
-                    let _ = writeln!(
-                        blk,
-                        "      if ({m_c} && a_kok) {{ ra{u} = MA[{idx}]; }} else {{ ra{u} = {a_zero}; }}"
-                    );
-                }
-                (true, false) => {
-                    let _ = writeln!(
-                        blk,
-                        "      if ({m_c}) {{ ra{u} = MA[{idx}]; }} else {{ ra{u} = {a_zero}; }}"
-                    );
-                }
-                (false, true) => {
-                    let _ = writeln!(
-                        blk,
-                        "      if (a_kok) {{ ra{u} = MA[{idx}]; }} else {{ ra{u} = {a_zero}; }}"
-                    );
-                }
-                (false, false) => {
-                    let _ = writeln!(blk, "      ra{u} = MA[{idx}];");
-                }
-            }
+            blk.push_str(&guarded_assign(
+                c.check_m.then_some(m_c.as_str()),
+                c.check_k.then_some("a_kok"),
+                &format!("ra{u}"),
+                &format!("MA[{idx}]"),
+                &a_zero,
+            ));
         }
         load.push_str(&pa.guarded(format!("    {{\n{blk}    }}\n")));
     } else {
@@ -344,38 +316,31 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
     s
 }
 
-pub(crate) static COOP: KernelDef = KernelDef {
-    name: "coop_gemm",
-    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_coop),
-};
-pub(crate) static COOP_SITES: KernelDef = KernelDef {
-    name: "coop_gemm_sites",
-    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read],
-    source: Source::Generated(gen_coop),
-};
-pub(crate) static COOP_RES: KernelDef = KernelDef {
-    name: "coop_gemm_res",
-    storage: &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read],
-    source: Source::Generated(gen_coop),
-};
-pub(crate) static COOP_CAT: KernelDef = KernelDef {
-    name: "coop_gemm_cat",
-    storage: &[
-        Access::Read,
-        Access::Read,
-        Access::Read,
-        Access::ReadWrite,
-        Access::Read,
-        Access::Read,
-        Access::Read,
-    ],
-    source: Source::Generated(gen_coop),
-};
+const R: Access = Access::Read;
+const RW: Access = Access::ReadWrite;
+macro_rules! cdef {
+    ($id:ident, $name:expr, $st:expr) => {
+        pub(crate) static $id: KernelDef =
+            KernelDef { name: $name, storage: $st, source: Source::Generated(gen_coop) };
+    };
+}
+cdef!(COOP, "coop_gemm", &[R, R, R, RW]);
+cdef!(COOP_SITES, "coop_gemm_sites", &[R, R, R, RW, R]);
+cdef!(COOP_RES, "coop_gemm_res", &[R, R, R, RW, R]);
+cdef!(COOP_CAT, "coop_gemm_cat", &[R, R, R, RW, R, R, R]);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn coop_spec(cfg: CoopConfig) -> Spec {
+        Spec::new()
+            .u32("BM", cfg.bm)
+            .u32("BN", cfg.bn)
+            .u32("BK", cfg.bk)
+            .u32("WGM", cfg.wgm)
+            .u32("WGN", cfg.wgn)
+    }
 
     #[test]
     fn epilogue_uses_subgroup_barriers_without_trailing_barrier() {
@@ -392,14 +357,8 @@ mod tests {
         ] {
             let frags = (cfg.fm() * cfg.fnn()) as usize;
             for subpixel in [false, true] {
-                let mut spec = Spec::new()
-                    .u32("BM", cfg.bm)
-                    .u32("BN", cfg.bn)
-                    .u32("BK", cfg.bk)
-                    .u32("WGM", cfg.wgm)
-                    .u32("WGN", cfg.wgn)
-                    .u32("CONV_MODE", u32::from(subpixel))
-                    .bool("SUBPIXEL", subpixel);
+                let mut spec =
+                    coop_spec(cfg).u32("CONV_MODE", u32::from(subpixel)).bool("SUBPIXEL", subpixel);
                 if subpixel {
                     spec = spec.u32("KH", 2).u32("KW", 2);
                 }
@@ -417,24 +376,21 @@ mod tests {
 
     #[test]
     fn col_major_tiles_emit_coop_load_and_skip_unused_axis_checks() {
-        let cfg = CoopConfig::C64X64;
-        let spec = Spec::new()
-            .u32("BM", cfg.bm)
-            .u32("BN", cfg.bn)
-            .u32("BK", cfg.bk)
-            .u32("WGM", cfg.wgm)
-            .u32("WGN", cfg.wgn)
-            .bool("VEC_A", true)
-            .bool("VEC_B", true)
-            .bool("VEC_C", true)
-            .bool("TRANS_A", true)
-            .bool("TRANS_B", true)
-            .bool("A_COL", true)
-            .bool("B_COL", true)
-            .bool("CHECK_M", false)
-            .bool("CHECK_N", true)
-            .bool("CHECK_K", false)
-            .u32("CONV_MODE", 0);
+        let mut spec = coop_spec(CoopConfig::C64X64).u32("CONV_MODE", 0);
+        for (k, v) in [
+            ("VEC_A", true),
+            ("VEC_B", true),
+            ("VEC_C", true),
+            ("TRANS_A", true),
+            ("TRANS_B", true),
+            ("A_COL", true),
+            ("B_COL", true),
+            ("CHECK_M", false),
+            ("CHECK_N", true),
+            ("CHECK_K", false),
+        ] {
+            spec = spec.bool(k, v);
+        }
         let src = gen_coop(&spec);
         assert!(
             src.contains("coopLoad<coop_mat16x16<f16, A>>")
@@ -450,18 +406,8 @@ mod tests {
 
     #[test]
     fn dx_direct_w_hoists_kernel_div_and_reads_unpermuted_weight() {
-        let cfg = CoopConfig::C32X32;
-        let spec = Spec::new()
-            .u32("BM", cfg.bm)
-            .u32("BN", cfg.bn)
-            .u32("BK", cfg.bk)
-            .u32("WGM", cfg.wgm)
-            .u32("WGN", cfg.wgn)
-            .bool("VEC_A", false)
-            .bool("VEC_B", false)
+        let spec = coop_spec(CoopConfig::C32X32)
             .bool("VEC_C", true)
-            .bool("TRANS_A", false)
-            .bool("TRANS_B", false)
             .bool("CHECK_M", true)
             .bool("CHECK_N", true)
             .bool("CHECK_K", true)
@@ -478,56 +424,32 @@ mod tests {
 
     #[test]
     fn residual_up2x_and_general_conv_cat_emit_expected_wgsl() {
-        let cfg = CoopConfig::C32X64;
-        let base = || {
-            Spec::new()
-                .u32("BM", cfg.bm)
-                .u32("BN", cfg.bn)
-                .u32("BK", cfg.bk)
-                .u32("WGM", cfg.wgm)
-                .u32("WGN", cfg.wgn)
+        let base = |vc, k| {
+            coop_spec(CoopConfig::C32X64)
                 .bool("OUT_F16", true)
                 .bool("CHECK_M", true)
                 .bool("CHECK_N", true)
                 .bool("CHECK_K", true)
-        };
-
-        // 1. Fused residual epilogue adds MRES in F32 before unary4 and single F16 round.
-        let res_src = gen_coop(
-            &base()
-                .bool("VEC_C", true)
-                .bool("HAS_RESIDUAL", true)
+                .bool("VEC_C", vc)
                 .u32("CONV_MODE", 1)
-                .u32("KH", 3)
-                .u32("KW", 3),
-        );
+                .u32("KH", k)
+                .u32("KW", k)
+        };
+        let res_src = gen_coop(&base(true, 3).bool("HAS_RESIDUAL", true));
         assert!(res_src.contains("@group(0) @binding(5) var<storage, read> MRES: array<vec4<CT>>;"));
         let res_pos = res_src.find("v += vec4<f32>(MRES[").expect("MRES add");
         let act_pos = res_src.find("v = unary4(ACT, v, act_alpha);").expect("unary4");
         let store_pos = res_src.find("MC[(offC + row * ldc + col) / 4u] = vec4<CT>(v);").expect("MC store");
         assert!(res_pos < act_pos && act_pos < store_pos);
 
-        // 2. UP2X direct scatter vs split-K dense slab write.
-        let up2x_src = gen_coop(
-            &base().bool("VEC_C", false).u32("CONV_MODE", 1).u32("KH", 2).u32("KW", 2).bool("UP2X", true),
-        );
+        let up2x_src = gen_coop(&base(false, 2).bool("UP2X", true));
         assert!(up2x_src.contains("let cih0 = i32(coh) - i32(1u - (b2 >> 1u));"));
         assert!(up2x_src.contains("let uqy = b2 >> 1u; let uqx = b2 & 1u; let uw2 = OW * 2u;"));
-        let up2x_split = gen_coop(
-            &base()
-                .bool("VEC_C", true)
-                .u32("CONV_MODE", 1)
-                .u32("KH", 2)
-                .u32("KW", 2)
-                .bool("UP2X", true)
-                .bool("SPLIT", true),
-        );
+        let up2x_split = gen_coop(&base(true, 2).bool("UP2X", true).bool("SPLIT", true));
         assert!(up2x_split.contains("let cih0 = i32(coh) - i32(1u - (b2 >> 1u));"));
         assert!(!up2x_split.contains("let uqy = b2 >> 1u;"));
 
-        // 3. General 3x3 CONV_MODE=1 with CAT=2 uses cat_b without offB prefix on tap_mask base.
-        let cat_src =
-            gen_coop(&base().bool("VEC_C", true).u32("CONV_MODE", 1).u32("KH", 3).u32("KW", 3).u32("CAT", 2));
+        let cat_src = gen_coop(&base(true, 3).u32("CAT", 2));
         assert!(cat_src.contains("fn cat_b(k: u32, i: u32, b1: u32)"));
         assert!(cat_src.contains("let wbase = bitcast<u32>(cih0 * i32(IW) + ciw0);"));
         assert!(cat_src.contains("cat_b(ch, wbase + (r / KW) * DHIW + (r % KW) * DW, b1)"));

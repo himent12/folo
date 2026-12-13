@@ -137,31 +137,18 @@ pub fn pick_config(m: usize, n: usize, batch: usize) -> CoopConfig {
 /// spatial planes (`C16X32`/`C16X64` for `m <= 16` up to `n <= 32`/`128`, `C32X32`/`C32X64` for `n <= 32`/`64`
 /// when `m > 16` and `m.div_ceil(32) <= 65_535`, else `C32X128`/`C64X64`/`C64X128`).
 pub fn pick_config_conv(m: usize, n: usize) -> CoopConfig {
-    if m <= 16 {
-        return if n <= 32 {
-            CoopConfig::C16X32
-        } else if n <= 128 {
-            CoopConfig::C16X64
-        } else {
-            CoopConfig::C16X256
-        };
+    match (m, n) {
+        (0..=16, 0..=32) => CoopConfig::C16X32,
+        (0..=16, 33..=128) => CoopConfig::C16X64,
+        (0..=16, _) => CoopConfig::C16X256,
+        (17..=32, 0..=32) => CoopConfig::C32X32,
+        (17..=32, 33..=64) => CoopConfig::C32X64,
+        (17..=32, _) => CoopConfig::C32X128,
+        (_, 0..=32) if m.div_ceil(32) <= 65_535 => CoopConfig::C32X32,
+        (_, 33..=64) if m.div_ceil(32) <= 65_535 => CoopConfig::C32X64,
+        _ if (m >= 128 && n >= 6400) || n.div_ceil(64) > 65_535 => CoopConfig::C64X128,
+        _ => CoopConfig::C64X64,
     }
-    if m <= 32 {
-        return if n <= 32 {
-            CoopConfig::C32X32
-        } else if n <= 64 {
-            CoopConfig::C32X64
-        } else {
-            CoopConfig::C32X128
-        };
-    }
-    if n <= 32 && m.div_ceil(32) <= 65_535 {
-        return CoopConfig::C32X32;
-    }
-    if n <= 64 && m.div_ceil(32) <= 65_535 {
-        return CoopConfig::C32X64;
-    }
-    if (m >= 128 && n >= 6400) || n.div_ceil(64) > 65_535 { CoopConfig::C64X128 } else { CoopConfig::C64X64 }
 }
 
 /// Batch-aware conv tile picker: picks `C32X32` for `batch == 1`, `n <= 400`, and `17 <= m <= 256`,

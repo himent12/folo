@@ -40,8 +40,7 @@ fn decode_f16(bytes: &[u8]) -> impl Iterator<Item = half::f16> + '_ {
 impl GpuTensor {
     /// Wraps an existing buffer, failing if it is too small for `shape` and `dtype`.
     pub fn from_buffer(ctx: &GpuContext, buf: Arc<GpuBuffer>, shape: &[usize], dtype: DType) -> Result<Self> {
-        let need = dtype.bytes(shape_numel(shape)?);
-        if buf.size() < need {
+        if buf.size() < dtype.bytes(shape_numel(shape)?) {
             return Err(shape_err(format!(
                 "buffer of {} bytes is too small for {shape:?} {dtype:?}",
                 buf.size()
@@ -307,12 +306,10 @@ impl GpuTensor {
             (rhs.shape[rb - 2], rhs.shape[rb - 1])
         };
         if ka != kb {
+            let (ta, tb) = (if trans_a { "^T" } else { "" }, if trans_b { "^T" } else { "" });
             return Err(shape_err(format!(
-                "matmul: inner dims differ ({:?}{} x {:?}{})",
-                self.shape,
-                if trans_a { "^T" } else { "" },
-                rhs.shape,
-                if trans_b { "^T" } else { "" }
+                "matmul: inner dims differ ({:?}{ta} x {:?}{tb})",
+                self.shape, rhs.shape
             )));
         }
         let (bat_a, bat_b) = (&self.shape[..ra - 2], &rhs.shape[..rb - 2]);

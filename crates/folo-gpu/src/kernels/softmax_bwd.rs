@@ -9,7 +9,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    WGSL_LANE_SUM, check_buf, prod, use_subgroups, vec_prelude_for, wg256_entry, wg256_reduce_sum_fn,
+    WGSL_LANE_SUM, WGSL_MAIN_1D, check_buf, emit_binds, prod, use_subgroups, vec_prelude_for, wg256_entry,
+    wg256_reduce_sum_fn,
 };
 use crate::DType;
 use crate::context::GpuContext;
@@ -17,69 +18,32 @@ use crate::error::Result;
 use crate::kernels::gemm::check_dtype;
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
 
-/// Max per-row units cached in per-thread registers (4 units × 256 threads).
 const SOFTMAX_BWD_CACHE_MAX: usize = 1024;
 
-const COLS_BODY: &str = r#"
-@group(0) @binding(1) var<storage, read> Y: array<E>;
-@group(0) @binding(2) var<storage, read> G: array<E>;
-@group(0) @binding(3) var<storage, read_write> DX: array<E>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
-        @builtin(local_invocation_index) lid: u32) {
-    let t = linear_id(wid, nwg, lid, 256u);
-    if (t >= pu(0u)) { return; }
-    let d = pu(1u);
-    let inner = pu(2u);
-    let base = (t / inner) * d * inner + t % inner;
-    var acc = vec4<f32>(0.0);
-    for (var i = 0u; i < d; i++) {
-        let o = base + i * inner;
-        let gv = V4(G[o]);
-        if (LOG) { acc += gv; } else { acc += gv * V4(Y[o]); }
-    }
-    for (var i = 0u; i < d; i++) {
-        let o = base + i * inner;
-        let yv = V4(Y[o]);
-        let gv = V4(G[o]);
-        if (LOG) { DX[o] = OUT(gv - exp(yv) * acc); } else { DX[o] = OUT(yv * (gv - acc)); }
-    }
+fn bwd_binds() -> String {
+    emit_binds(&[("Y", "E"), ("G", "E")], &[("DX", "E")])
 }
-"#;
 
 fn gen_rows(s: &Spec) -> String {
     let sg = s.is_subgroups();
-    let cache = s.get_bool("CACHE");
-    let sh_len = if sg { 8 } else { 256 };
     let mut out = format!(
-        "{}{WGSL_LANE_SUM}var<workgroup> sh: array<f32, {sh_len}>;\n{}\
-         @group(0) @binding(1) var<storage, read> Y: array<E>;\n\
-         @group(0) @binding(2) var<storage, read> G: array<E>;\n\
-         @group(0) @binding(3) var<storage, read_write> DX: array<E>;\n\
-         fn softmax_bwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
-         \x20 let row = wid.y * nwg.x + wid.x;\n\
-         \x20 let valid = row < pu(0u);\n\
-         \x20 let units = pu(1u);\n\
-         \x20 let base = row * units;\n\
-         \x20 var acc = 0.0;\n",
+        "{}{WGSL_LANE_SUM}var<workgroup> sh: array<f32, {}>;\n{}{}fn softmax_bwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
+         \x20 let row = wid.y * nwg.x + wid.x; let valid = row < pu(0u); let units = pu(1u); let base = row * units; var acc = 0.0;\n",
         vec_prelude_for(s),
+        if sg { 8 } else { 256 },
         wg256_reduce_sum_fn("reduce_sum", "sh", sg, false),
+        bwd_binds(),
     );
-    if cache {
+    if s.get_bool("CACHE") {
         for r in 0..4u32 {
-            let off = r * 256;
             let _ = writeln!(
                 out,
-                "  var y{r} = vec4<f32>(0.0); var g{r} = vec4<f32>(0.0);\n\
-                 \x20 let i{r} = lid + {off}u; let h{r} = valid && i{r} < units;\n\
-                 \x20 if (h{r}) {{ y{r} = V4(Y[base + i{r}]); g{r} = V4(G[base + i{r}]); acc += lane_sum(select(g{r} * y{r}, g{r}, LOG)); }}"
+                "  var y{r} = vec4<f32>(0.0); var g{r} = vec4<f32>(0.0); let i{r} = lid + {}u; let h{r} = valid && i{r} < units; if (h{r}) {{ y{r} = V4(Y[base + i{r}]); g{r} = V4(G[base + i{r}]); acc += lane_sum(select(g{r} * y{r}, g{r}, LOG)); }}",
+                r * 256
             );
         }
         out.push_str(
-            "  let rv = vec4<f32>(reduce_sum(lid, sgid, lane, acc));\n\
-             \x20 if (!valid) { return; }\n\
-             \x20 if (LOG) {\n",
+            "  let rv = vec4<f32>(reduce_sum(lid, sgid, lane, acc)); if (!valid) { return; }\n  if (LOG) {\n",
         );
         for r in 0..4u32 {
             let _ = writeln!(out, "    if (h{r}) {{ DX[base + i{r}] = OUT(g{r} - exp(y{r}) * rv); }}");
@@ -92,16 +56,12 @@ fn gen_rows(s: &Spec) -> String {
     } else {
         out.push_str(
             "  if (valid) {\n\
-             \x20   for (var i = lid; i < units; i += 256u) {\n\
-             \x20     let gv = V4(G[base + i]);\n\
-             \x20     if (LOG) { acc += lane_sum(gv); } else { acc += lane_sum(gv * V4(Y[base + i])); }\n\
-             \x20   }\n  }\n\
-             \x20 let rv = vec4<f32>(reduce_sum(lid, sgid, lane, acc));\n\
-             \x20 if (!valid) { return; }\n\
-             \x20 for (var i = lid; i < units; i += 256u) {\n\
-             \x20   let yv = V4(Y[base + i]); let gv = V4(G[base + i]);\n\
-             \x20   if (LOG) { DX[base + i] = OUT(gv - exp(yv) * rv); } else { DX[base + i] = OUT(yv * (gv - rv)); }\n\
-             \x20 }\n}\n",
+             \x20   if (LOG) { for (var i = lid; i < units; i += 256u) { acc += lane_sum(V4(G[base + i])); } }\n\
+             \x20   else { for (var i = lid; i < units; i += 256u) { acc += lane_sum(V4(G[base + i]) * V4(Y[base + i])); } }\n\
+             \x20 }\n\
+             \x20 let rv = vec4<f32>(reduce_sum(lid, sgid, lane, acc)); if (!valid) { return; }\n\
+             \x20 if (LOG) { for (var i = lid; i < units; i += 256u) { DX[base + i] = OUT(V4(G[base + i]) - exp(V4(Y[base + i])) * rv); } }\n\
+             \x20 else { for (var i = lid; i < units; i += 256u) { let yv = V4(Y[base + i]); DX[base + i] = OUT(yv * (V4(G[base + i]) - rv)); } }\n}\n",
         );
     }
     out.push_str(&wg256_entry("softmax_bwd_run", sg));
@@ -109,19 +69,23 @@ fn gen_rows(s: &Spec) -> String {
 }
 
 fn gen_cols(s: &Spec) -> String {
-    format!("{}{COLS_BODY}", vec_prelude_for(s))
+    format!(
+        "{}{}{WGSL_MAIN_1D}  let t = linear_id(wid, nwg, lid, 256u); if (t >= pu(0u)) {{ return; }}\n\
+         \x20 let d = pu(1u); let inner = pu(2u); let base = (t / inner) * d * inner + t % inner; var acc = vec4<f32>(0.0);\n\
+         \x20 if (LOG) {{ for (var i = 0u; i < d; i++) {{ acc += V4(G[base + i * inner]); }} }}\n\
+         \x20 else {{ for (var i = 0u; i < d; i++) {{ let o = base + i * inner; acc += V4(G[o]) * V4(Y[o]); }} }}\n\
+         \x20 if (LOG) {{ for (var i = 0u; i < d; i++) {{ let o = base + i * inner; DX[o] = OUT(V4(G[o]) - exp(V4(Y[o])) * acc); }} }}\n\
+         \x20 else {{ for (var i = 0u; i < d; i++) {{ let o = base + i * inner; let yv = V4(Y[o]); DX[o] = OUT(yv * (V4(G[o]) - acc)); }} }}\n}}\n",
+        vec_prelude_for(s),
+        bwd_binds(),
+    )
 }
 
-static SOFTMAX_BWD_ROWS: KernelDef = KernelDef {
-    name: "softmax_bwd_rows",
-    storage: &[Access::Read, Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_rows),
-};
-static SOFTMAX_BWD_COLS: KernelDef = KernelDef {
-    name: "softmax_bwd_cols",
-    storage: &[Access::Read, Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_cols),
-};
+use Access::{Read as R, ReadWrite as RW};
+static SOFTMAX_BWD_ROWS: KernelDef =
+    KernelDef { name: "softmax_bwd_rows", storage: &[R, R, RW], source: Source::Generated(gen_rows) };
+static SOFTMAX_BWD_COLS: KernelDef =
+    KernelDef { name: "softmax_bwd_cols", storage: &[R, R, RW], source: Source::Generated(gen_cols) };
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
 pub(crate) static DEFS: &[&KernelDef] = &[&SOFTMAX_BWD_ROWS, &SOFTMAX_BWD_COLS];

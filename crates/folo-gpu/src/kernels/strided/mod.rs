@@ -10,13 +10,14 @@ mod fast;
 
 use std::fmt::Write as _;
 
-use super::{WGSL_ISNAN1, WGSL_MAIN_1D, prod, shape_numel};
+use super::{WGSL_ISNAN1, WGSL_MAIN_1D, emit_binds, prod, shape_numel};
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::elementwise::MAX_RANK;
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
 
 /// Element types of untyped buffers (folo-core's dtypes).
+#[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Elem {
     /// 32-bit float.
@@ -50,23 +51,11 @@ impl Elem {
     }
 
     fn code(self) -> u32 {
-        match self {
-            Elem::F32 => 0,
-            Elem::F16 => 1,
-            Elem::U8 => 2,
-            Elem::U32 => 3,
-            Elem::I64 => 4,
-        }
+        self as u32
     }
 
     fn from_code(c: u32) -> Elem {
-        match c {
-            0 => Elem::F32,
-            1 => Elem::F16,
-            2 => Elem::U8,
-            3 => Elem::U32,
-            _ => Elem::I64,
-        }
+        [Elem::F32, Elem::F16, Elem::U8, Elem::U32, Elem::I64].get(c as usize).copied().unwrap_or(Elem::I64)
     }
 
     fn is_float(self) -> bool {
@@ -169,10 +158,9 @@ pub(super) fn scale_inner_aligned(
     if recoalesce {
         let refs: Vec<&[usize]> = scaled.iter().map(Vec::as_slice).collect();
         let (cd, cs) = coalesce(&d, &refs);
-        Some((cd, cs, offs))
-    } else {
-        Some((d, scaled, offs))
+        return Some((cd, cs, offs));
     }
+    Some((d, scaled, offs))
 }
 
 fn as_words(elem: Elem, dims: &[usize], strides: &[&[usize]], offsets: &[usize]) -> Option<Vec<Strided>> {
@@ -223,95 +211,46 @@ pub(crate) fn coords(rank: u32, dims_at: u32, strides_at: &[u32], vars: &[&str],
 const IDX_FNS: &str = "const BAD: u32 = 0xffffffffu;\n";
 
 pub(super) const FN_ATOMIC_ADD: &str = "\
-fn add(i: u32, v: f32) {\n\
-  var old = atomicLoad(&Y[i]);\n\
-  loop {\n\
-    let r = atomicCompareExchangeWeak(&Y[i], old, bitcast<u32>(bitcast<f32>(old) + v));\n\
-    if (r.exchanged) { break; }\n\
-    old = r.old_value;\n\
-  }\n}\n";
+fn add(i: u32, v: f32) { var old = atomicLoad(&Y[i]); loop { let r = atomicCompareExchangeWeak(&Y[i], old, bitcast<u32>(bitcast<f32>(old) + v)); if (r.exchanged) { break; } old = r.old_value; } }\n";
 
 pub(super) fn index_at_fn(idx64: bool) -> &'static str {
     if idx64 {
-        "fn index_at(e: u32, size: u32) -> u32 {\n\
-         \x20 let lo = IDX[2u * e]; let hi = IDX[2u * e + 1u];\n\
-         \x20 if (hi != 0u || lo >= size) { return BAD; }\n\
-         \x20 return lo;\n}\n"
+        "fn index_at(e: u32, size: u32) -> u32 { let lo = IDX[2u * e]; let hi = IDX[2u * e + 1u]; if (hi != 0u || lo >= size) { return BAD; } return lo; }\n"
     } else {
-        "fn index_at(e: u32, size: u32) -> u32 {\n\
-         \x20 let v = IDX[e]; if (v >= size) { return BAD; } return v;\n}\n"
+        "fn index_at(e: u32, size: u32) -> u32 { let v = IDX[e]; if (v >= size) { return BAD; } return v; }\n"
     }
 }
 
 /// Exact integer IEEE-754 RNE f32-bits -> binary16 bits (`half` crate NaN encoding), shared by `cast_any` and `cast_f16_vec4`.
-pub(super) const FN_F16_ENCODE: &str = r#"
-fn f16bits_u32(b: u32) -> u32 {
-  let sgn = (b >> 16u) & 0x8000u;
-  let a = b & 0x7fffffffu;
-  if (a > 0x7f800000u) { return sgn | 0x7e00u | ((a >> 13u) & 0x3ffu); }
-  if (a >= 0x477ff000u) { return sgn | 0x7c00u; }
-  let e = i32(a >> 23u) - 127;
-  if (e >= -14) {
-    var out = (u32(e + 15) << 10u) | ((a >> 13u) & 0x3ffu);
-    let rem = a & 0x1fffu;
-    if (rem > 0x1000u || (rem == 0x1000u && (out & 1u) == 1u)) { out += 1u; }
-    return sgn | out;
-  }
-  if (e < -25) { return sgn; }
-  let m = (a & 0x7fffffu) | 0x800000u;
-  let s = u32(-e - 1);
-  var out = m >> s;
-  let rem = m & ((1u << s) - 1u);
-  let half = 1u << (s - 1u);
-  if (rem > half || (rem == half && (out & 1u) == 1u)) { out += 1u; }
-  return sgn | out;
-}
-"#;
+pub(super) const FN_F16_ENCODE: &str = "fn f16bits_u32(b: u32) -> u32 {\n\
+  let sgn = (b >> 16u) & 0x8000u; let a = b & 0x7fffffffu;\n\
+  if (a > 0x7f800000u) { return sgn | 0x7e00u | ((a >> 13u) & 0x3ffu); } if (a >= 0x477ff000u) { return sgn | 0x7c00u; }\n\
+  let e = i32(a >> 23u) - 127;\n\
+  if (e >= -14) { var out = (u32(e + 15) << 10u) | ((a >> 13u) & 0x3ffu); let rem = a & 0x1fffu; if (rem > 0x1000u || (rem == 0x1000u && (out & 1u) == 1u)) { out += 1u; } return sgn | out; }\n\
+  if (e < -25) { return sgn; }\n\
+  let m = (a & 0x7fffffu) | 0x800000u; let s = u32(-e - 1); var out = m >> s; let rem = m & ((1u << s) - 1u); let half = 1u << (s - 1u);\n\
+  if (rem > half || (rem == half && (out & 1u) == 1u)) { out += 1u; } return sgn | out;\n}\n";
 
 /// Exact integer binary16 bits -> f32 bits (matches `half::f16::to_f32`), shared by `cast_any` and `cast_f16_vec4`.
-pub(super) const FN_F16_DECODE: &str = r#"
-fn f16tof32_bits(h: u32) -> u32 {
-  let sgn = (h & 0x8000u) << 16u;
-  let a = h & 0x7fffu;
-  if (a == 0u) { return sgn; }
-  if (a >= 0x7c00u) {
-    if (a == 0x7c00u) { return sgn | 0x7f800000u; }
-    return sgn | 0x7fc00000u | ((a & 0x3ffu) << 13u);
-  }
-  if (a < 0x0400u) {
-    let sh = countLeadingZeros(a) - 21u;
-    return sgn | ((113u - sh) << 23u) | (((a << sh) & 0x3ffu) << 13u);
-  }
-  return sgn | ((a << 13u) + 0x38000000u);
-}
-"#;
+pub(super) const FN_F16_DECODE: &str = "fn f16tof32_bits(h: u32) -> u32 {\n\
+  let sgn = (h & 0x8000u) << 16u; let a = h & 0x7fffu; if (a == 0u) { return sgn; }\n\
+  if (a >= 0x7c00u) { if (a == 0x7c00u) { return sgn | 0x7f800000u; } return sgn | 0x7fc00000u | ((a & 0x3ffu) << 13u); }\n\
+  if (a < 0x0400u) { let sh = countLeadingZeros(a) - 21u; return sgn | ((113u - sh) << 23u) | (((a << sh) & 0x3ffu) << 13u); }\n\
+  return sgn | ((a << 13u) + 0x38000000u);\n}\n";
 
-/// Appends the 4-byte, 8-byte, or sub-word packed `Y[t]` write body for `gen_move` (`is_move = true`)
-/// and `gen_cast` (`is_move = false`).
 fn push_packed_store(s: &mut String, eb: u32, is_move: bool) {
     match eb {
-        4 if is_move => s.push_str(
-            "  if (t >= n) { return; }\n  let src = src_of(t);\n  if (src == BAD) { Y[t] = 0u; } else { Y[t] = X[src]; }\n",
-        ),
-        4 => s.push_str("  if (t >= n) { return; }\n  Y[t] = conv(off + t).x;\n"),
-        8 if is_move => s.push_str(
-            "  if (t >= n) { return; }\n  let src = src_of(t);\n\
-             \x20 if (src == BAD) { Y[2u * t] = 0u; Y[2u * t + 1u] = 0u; }\n\
-             \x20 else { Y[2u * t] = X[2u * src]; Y[2u * t + 1u] = X[2u * src + 1u]; }\n",
-        ),
-        8 => s.push_str(
-            "  if (t >= n) { return; }\n  let v = conv(off + t); Y[2u * t] = v.x; Y[2u * t + 1u] = v.y;\n",
-        ),
+        4 if is_move => s.push_str("  if (t >= n) { return; } let src = src_of(t); if (src == BAD) { Y[t] = 0u; } else { Y[t] = X[src]; }\n"),
+        4 => s.push_str("  if (t >= n) { return; } Y[t] = conv(off + t).x;\n"),
+        8 if is_move => s.push_str("  if (t >= n) { return; } let src = src_of(t); if (src == BAD) { Y[2u * t] = 0u; Y[2u * t + 1u] = 0u; } else { Y[2u * t] = X[2u * src]; Y[2u * t + 1u] = X[2u * src + 1u]; }\n"),
+        8 => s.push_str("  if (t >= n) { return; } let v = conv(off + t); Y[2u * t] = v.x; Y[2u * t + 1u] = v.y;\n"),
         _ => {
             let per = 4 / eb;
-            let _ = writeln!(s, "  let e0 = t * {per}u;\n  if (e0 >= n) {{ return; }}\n  var w = 0u;");
+            let _ = writeln!(s, "  let e0 = t * {per}u; if (e0 >= n) {{ return; }} var w = 0u;");
             for q in 0..per {
                 let sh = q * eb * 8;
                 if is_move {
-                    let _ = writeln!(
-                        s,
-                        "  if (e0 + {q}u < n) {{ let src = src_of(e0 + {q}u); if (src != BAD) {{ w |= rd(src) << {sh}u; }} }}"
-                    );
+                    let _ = writeln!(s, "  if (e0 + {q}u < n) {{ let src = src_of(e0 + {q}u); if (src != BAD) {{ w |= rd(src) << {sh}u; }} }}");
                 } else {
                     let _ = writeln!(s, "  if (e0 + {q}u < n) {{ w |= conv(off + e0 + {q}u).x << {sh}u; }}");
                 }
@@ -326,30 +265,24 @@ fn push_packed_store(s: &mut String, eb: u32, is_move: bool) {
 fn gen_move(spec: &Spec) -> String {
     let (eb, mode, rank) = (spec.get_u32("EB", 4), spec.get_u32("MODE", 0), spec.get_u32("RANK", 0));
     let mut s = format!(
-        "@group(0) @binding(1) var<storage, read> X: array<u32>;\n\
-         @group(0) @binding(2) var<storage, read> IDX: array<u32>;\n\
-         @group(0) @binding(3) var<storage, read_write> Y: array<u32>;\n\
-         {IDX_FNS}{}{}fn src_of(e: u32) -> u32 {{\n",
+        "{}{IDX_FNS}{}{}fn src_of(e: u32) -> u32 {{\n",
+        emit_binds(&[("X", "u32"), ("IDX", "u32")], &[("Y", "u32")]),
         index_at_fn(spec.get_bool("IDX64")),
         rd_fn(eb),
     );
     match mode {
         0 => {
-            s.push_str("    var src = pu(1u);\n");
+            s.push_str("  var src = pu(1u);\n");
             s.push_str(&coords(rank, 4, &[12], &["src"], "e"));
-            s.push_str("    return src;\n");
+            s.push_str("  return src;\n");
         }
         1 => s.push_str(
-            "    let size = pu(1u); let inner = pu(2u); let l = pu(3u);\n\
-             \x20   let j = e % inner; let t = e / inner; let i = t % l; let o = t / l;\n\
-             \x20   let v = index_at(i, size); if (v == BAD) { return BAD; }\n\
-             \x20   return (o * size + v) * inner + j;\n",
+            "  let size = pu(1u); let inner = pu(2u); let l = pu(3u); let j = e % inner; let t = e / inner;\n\
+             \x20 let v = index_at(t % l, size); if (v == BAD) { return BAD; } return ((t / l) * size + v) * inner + j;\n",
         ),
         _ => s.push_str(
-            "    let size = pu(1u); let inner = pu(2u); let di = pu(3u);\n\
-             \x20   let j = e % inner; let o = e / inner / di;\n\
-             \x20   let v = index_at(e, size); if (v == BAD) { return BAD; }\n\
-             \x20   return (o * size + v) * inner + j;\n",
+            "  let size = pu(1u); let inner = pu(2u); let di = pu(3u); let j = e % inner; let o = e / inner / di;\n\
+             \x20 let v = index_at(e, size); if (v == BAD) { return BAD; } return (o * size + v) * inner + j;\n",
         ),
     }
     let _ = write!(s, "}}\n{WGSL_MAIN_1D}  let t = linear_id(wid, nwg, lid, 256u); let n = pu(0u);\n");
@@ -362,11 +295,8 @@ fn gen_scatter(spec: &Spec) -> String {
     let (eb, rank) = (spec.get_u32("EB", 4), spec.get_u32("RANK", 0));
     let y_ty = if eb < 4 { "atomic<u32>" } else { "u32" };
     let mut s = format!(
-        "@group(0) @binding(1) var<storage, read> X: array<u32>;\n\
-         @group(0) @binding(2) var<storage, read_write> Y: array<{y_ty}>;\n\
-         {}{WGSL_MAIN_1D}\
-         \x20 let e = linear_id(wid, nwg, lid, 256u); if (e >= pu(0u)) {{ return; }}\n\
-         \x20 var src = pu(1u); var dst = pu(2u);\n{}",
+        "{}{}{WGSL_MAIN_1D}  let e = linear_id(wid, nwg, lid, 256u); if (e >= pu(0u)) {{ return; }}\n  var src = pu(1u); var dst = pu(2u);\n{}",
+        emit_binds(&[("X", "u32")], &[("Y", y_ty)]),
         rd_fn(eb),
         coords(rank, 4, &[12, 20], &["src", "dst"], "e"),
     );
@@ -374,12 +304,10 @@ fn gen_scatter(spec: &Spec) -> String {
         4 => s.push_str("  Y[dst] = X[src];\n"),
         8 => s.push_str("  Y[2u * dst] = X[2u * src]; Y[2u * dst + 1u] = X[2u * src + 1u];\n"),
         _ => {
-            let per = 4 / eb;
-            let mask = if eb == 1 { "0xffu" } else { "0xffffu" };
+            let (per, mask) = (4 / eb, if eb == 1 { "0xffu" } else { "0xffffu" });
             let _ = writeln!(
                 s,
-                "  let sh = (dst % {per}u) * {}u; let w = dst / {per}u;\n\
-                 \x20 atomicAnd(&Y[w], ~({mask} << sh)); atomicOr(&Y[w], rd(src) << sh);",
+                "  let sh = (dst % {per}u) * {}u; let w = dst / {per}u;\n  atomicAnd(&Y[w], ~({mask} << sh)); atomicOr(&Y[w], rd(src) << sh);",
                 eb * 8
             );
         }
@@ -390,68 +318,41 @@ fn gen_scatter(spec: &Spec) -> String {
 
 /// `Y[t] = t even ? p0 : p1` over `n` words. Params: 0 = words, 1 = p0, 2 = p1.
 const FILL_SRC: &str = "@group(0) @binding(1) var<storage, read_write> Y: array<u32>;\n\
-     @compute @workgroup_size(256)\n\
-     fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-     \x20       @builtin(local_invocation_index) lid: u32) {\n\
-     \x20 let t = linear_id(wid, nwg, lid, 256u);\n\
-     \x20 if (t >= pu(0u)) { return; }\n\
-     \x20 Y[t] = select(pu(1u), pu(2u), (t & 1u) == 1u);\n}\n";
+@compute @workgroup_size(256) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {\n\
+  let t = linear_id(wid, nwg, lid, 256u); if (t >= pu(0u)) { return; } Y[t] = select(pu(1u), pu(2u), (t & 1u) == 1u);\n}\n";
 
 /// Conversions shared by casts (paired with `WGSL_ISNAN1`, `FN_F16_ENCODE`, `FN_F16_DECODE`).
-const CAST_FNS: &str = r#"
-fn f16bits(v: f32) -> u32 { return f16bits_u32(bitcast<u32>(v)); }
-fn f16tof32(h: u32) -> f32 { return bitcast<f32>(f16tof32_bits(h)); }
-fn shl64(v: vec2<u32>, s: u32) -> vec2<u32> {
-  if (s == 0u) { return v; }
-  if (s >= 32u) { return vec2<u32>(0u, v.x << (s - 32u)); }
-  return vec2<u32>(v.x << s, (v.y << s) | (v.x >> (32u - s)));
-}
-fn shr64(v: vec2<u32>, s: u32) -> vec2<u32> {
-  if (s == 0u) { return v; }
-  if (s >= 32u) { return vec2<u32>(v.y >> (s - 32u), 0u); }
-  return vec2<u32>((v.x >> s) | (v.y << (32u - s)), v.y >> s);
-}
-fn round_bits(v: vec2<u32>, n: u32) -> vec2<u32> {
-  var len = 32u - countLeadingZeros(v.x);
-  if (v.y != 0u) { len = 64u - countLeadingZeros(v.y); }
-  if (len <= n) { return v; }
-  let s = len - n;
-  var q = shr64(v, s);
-  let back = shl64(q, s);
-  let rlo = v.x - back.x;
-  let rhi = v.y - back.y - select(0u, 1u, v.x < back.x);
-  let half = shl64(vec2<u32>(1u, 0u), s - 1u);
-  let gt = rhi > half.y || (rhi == half.y && rlo > half.x);
-  let eq = rhi == half.y && rlo == half.x;
-  if (gt || (eq && (q.x & 1u) == 1u)) { q.x += 1u; if (q.x == 0u) { q.y += 1u; } }
-  return shl64(q, s);
-}
-fn int2f(v: vec2<u32>, n: u32) -> f32 {
-  let neg = (v.y >> 31u) == 1u;
-  var m = v;
-  if (neg) { m.x = ~v.x + 1u; m.y = ~v.y + select(0u, 1u, m.x == 0u); }
-  let r = round_bits(m, n);
-  let f = f32(r.y) * 4294967296.0 + f32(r.x);
-  return select(f, -f, neg);
-}
-fn f2u8(v: f32) -> u32 { if (isnan1(v) || v <= 0.0) { return 0u; } if (v >= 255.0) { return 255u; } return u32(v); }
-fn f2u32(v: f32) -> u32 { if (isnan1(v) || v <= 0.0) { return 0u; } if (v >= 4294967296.0) { return 0xffffffffu; } return u32(v); }
-fn f2i64(v: f32) -> vec2<u32> {
-  if (isnan1(v)) { return vec2<u32>(0u, 0u); }
-  if (v >= 9.223372e18) { return vec2<u32>(0xffffffffu, 0x7fffffffu); }
-  if (v <= -9.223372e18) { return vec2<u32>(0u, 0x80000000u); }
-  if (abs(v) < 2147483648.0) { let i = i32(v); return vec2<u32>(bitcast<u32>(i), select(0u, 0xffffffffu, i < 0)); }
-  let hi = floor(v / 4294967296.0);
-  return vec2<u32>(u32(v - hi * 4294967296.0), bitcast<u32>(i32(hi)));
-}
-fn i2u8(v: vec2<u32>) -> u32 { if (v.y != 0u) { return select(255u, 0u, (v.y >> 31u) == 1u); } return min(v.x, 255u); }
-fn i2u32(v: vec2<u32>) -> u32 { if (v.y != 0u) { return select(0xffffffffu, 0u, (v.y >> 31u) == 1u); } return v.x; }
-"#;
+const CAST_FNS: &str = "\
+fn f16bits(v: f32) -> u32 { return f16bits_u32(bitcast<u32>(v)); }\n\
+fn f16tof32(h: u32) -> f32 { return bitcast<f32>(f16tof32_bits(h)); }\n\
+fn shl64(v: vec2<u32>, s: u32) -> vec2<u32> { if (s == 0u) { return v; } if (s >= 32u) { return vec2<u32>(0u, v.x << (s - 32u)); } return vec2<u32>(v.x << s, (v.y << s) | (v.x >> (32u - s))); }\n\
+fn shr64(v: vec2<u32>, s: u32) -> vec2<u32> { if (s == 0u) { return v; } if (s >= 32u) { return vec2<u32>(v.y >> (s - 32u), 0u); } return vec2<u32>((v.x >> s) | (v.y << (32u - s)), v.y >> s); }\n\
+fn round_bits(v: vec2<u32>, n: u32) -> vec2<u32> {\n\
+  var len = 32u - countLeadingZeros(v.x); if (v.y != 0u) { len = 64u - countLeadingZeros(v.y); }\n\
+  if (len <= n) { return v; }\n\
+  let s = len - n; var q = shr64(v, s); let back = shl64(q, s);\n\
+  let rlo = v.x - back.x; let rhi = v.y - back.y - select(0u, 1u, v.x < back.x); let half = shl64(vec2<u32>(1u, 0u), s - 1u);\n\
+  let gt = rhi > half.y || (rhi == half.y && rlo > half.x); let eq = rhi == half.y && rlo == half.x;\n\
+  if (gt || (eq && (q.x & 1u) == 1u)) { q.x += 1u; if (q.x == 0u) { q.y += 1u; } }\n\
+  return shl64(q, s);\n}\n\
+fn int2f(v: vec2<u32>, n: u32) -> f32 {\n\
+  let neg = (v.y >> 31u) == 1u; var m = v;\n\
+  if (neg) { m.x = ~v.x + 1u; m.y = ~v.y + select(0u, 1u, m.x == 0u); }\n\
+  let r = round_bits(m, n); let f = f32(r.y) * 4294967296.0 + f32(r.x); return select(f, -f, neg);\n}\n\
+fn f2u8(v: f32) -> u32 { if (isnan1(v) || v <= 0.0) { return 0u; } if (v >= 255.0) { return 255u; } return u32(v); }\n\
+fn f2u32(v: f32) -> u32 { if (isnan1(v) || v <= 0.0) { return 0u; } if (v >= 4294967296.0) { return 0xffffffffu; } return u32(v); }\n\
+fn f2i64(v: f32) -> vec2<u32> {\n\
+  if (isnan1(v)) { return vec2<u32>(0u, 0u); }\n\
+  if (v >= 9.223372e18) { return vec2<u32>(0xffffffffu, 0x7fffffffu); }\n\
+  if (v <= -9.223372e18) { return vec2<u32>(0u, 0x80000000u); }\n\
+  if (abs(v) < 2147483648.0) { let i = i32(v); return vec2<u32>(bitcast<u32>(i), select(0u, 0xffffffffu, i < 0)); }\n\
+  let hi = floor(v / 4294967296.0); return vec2<u32>(u32(v - hi * 4294967296.0), bitcast<u32>(i32(hi)));\n}\n\
+fn i2u8(v: vec2<u32>) -> u32 { if (v.y != 0u) { return select(255u, 0u, (v.y >> 31u) == 1u); } return min(v.x, 255u); }\n\
+fn i2u32(v: vec2<u32>) -> u32 { if (v.y != 0u) { return select(0xffffffffu, 0u, (v.y >> 31u) == 1u); } return v.x; }\n";
 
 /// Cast between element types. Spec: SRC, DST (element codes). Params: 0 = elements, 1 = source offset.
 fn gen_cast(spec: &Spec) -> String {
-    let src = Elem::from_code(spec.get_u32("SRC", 0));
-    let dst = Elem::from_code(spec.get_u32("DST", 0));
+    let (src, dst) = (Elem::from_code(spec.get_u32("SRC", 0)), Elem::from_code(spec.get_u32("DST", 0)));
     let load_f = match src {
         Elem::F32 => "bitcast<f32>(X[e])",
         Elem::F16 => "f16tof32((X[e >> 1u] >> ((e & 1u) * 16u)) & 0xffffu)",
@@ -479,14 +380,11 @@ fn gen_cast(spec: &Spec) -> String {
         (Elem::I64, _, false) => "load_i(e)",
     };
     let mut s = format!(
-        "@group(0) @binding(1) var<storage, read> X: array<u32>;\n\
-         @group(0) @binding(2) var<storage, read_write> Y: array<u32>;\n\
-         {WGSL_ISNAN1}{FN_F16_ENCODE}{FN_F16_DECODE}{CAST_FNS}{}\
-         fn load_f(e: u32) -> f32 {{ return {load_f}; }}\n\
-         fn load_i(e: u32) -> vec2<u32> {{ return {load_i}; }}\n\
+        "{}{WGSL_ISNAN1}{FN_F16_ENCODE}{FN_F16_DECODE}{CAST_FNS}{}\
+         fn load_f(e: u32) -> f32 {{ return {load_f}; }}\nfn load_i(e: u32) -> vec2<u32> {{ return {load_i}; }}\n\
          fn conv(e: u32) -> vec2<u32> {{ return {conv}; }}\n\
-         {WGSL_MAIN_1D}\
-         \x20 let t = linear_id(wid, nwg, lid, 256u); let n = pu(0u); let off = pu(1u);\n",
+         {WGSL_MAIN_1D}  let t = linear_id(wid, nwg, lid, 256u); let n = pu(0u); let off = pu(1u);\n",
+        emit_binds(&[("X", "u32")], &[("Y", "u32")]),
         rd_fn(if src == Elem::U8 { 1 } else { 4 }),
     );
     push_packed_store(&mut s, dst.bytes() as u32, false);
@@ -497,15 +395,11 @@ fn gen_cast(spec: &Spec) -> String {
 fn gen_scatter_add(spec: &Spec) -> String {
     let idx_expr = if spec.get_u32("MODE", 0) == 0 { "index_at(t % l, size)" } else { "index_at(e, size)" };
     format!(
-        "@group(0) @binding(1) var<storage, read> SRC: array<f32>;\n\
-         @group(0) @binding(2) var<storage, read> IDX: array<u32>;\n\
-         @group(0) @binding(3) var<storage, read_write> Y: array<atomic<u32>>;\n\
-         {IDX_FNS}{}{FN_ATOMIC_ADD}{WGSL_MAIN_1D}\
+        "{}{IDX_FNS}{}{FN_ATOMIC_ADD}{WGSL_MAIN_1D}\
          \x20 let e = linear_id(wid, nwg, lid, 256u); if (e >= pu(0u)) {{ return; }}\n\
-         \x20 let size = pu(1u); let inner = pu(2u); let l = pu(3u);\n\
-         \x20 let j = e % inner; let t = e / inner; let o = t / l;\n\
-         \x20 let v = {idx_expr};\n\
-         \x20 if (v != BAD) {{ add((o * size + v) * inner + j, SRC[e]); }}\n}}\n",
+         \x20 let size = pu(1u); let inner = pu(2u); let l = pu(3u); let j = e % inner; let t = e / inner;\n\
+         \x20 let v = {idx_expr}; if (v != BAD) {{ add(((t / l) * size + v) * inner + j, SRC[e]); }}\n}}\n",
+        emit_binds(&[("SRC", "f32"), ("IDX", "u32")], &[("Y", "atomic<u32>")]),
         index_at_fn(spec.get_bool("IDX64")),
     )
 }
@@ -760,8 +654,12 @@ fn move_indexed_impl(
     let spec =
         Spec::new().u32("EB", elem.bytes() as u32).u32("MODE", mode).u32("RANK", 0).bool("IDX64", idx.i64);
     let k = ctx.kernel(&MOVE, spec)?;
-    let p = Params::new().uz(n)?.uz(d)?.uz(inner)?.uz(l)?;
-    ctx.dispatch(&k, &[x, idx.buf, out], &p, ctx.grid_1d(threads(elem, n), 256)?)
+    ctx.dispatch(
+        &k,
+        &[x, idx.buf, out],
+        &Params::new().uz(n)?.uz(d)?.uz(inner)?.uz(l)?,
+        ctx.grid_1d(threads(elem, n), 256)?,
+    )
 }
 
 /// `out[o, idx[i], j] += src[o, i, j]` (`index_add`) for `out` of `[outer, d, inner]` and `src` of

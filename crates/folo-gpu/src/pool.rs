@@ -477,44 +477,48 @@ mod tests {
 
     #[test]
     fn size_classes_bound_slack() {
-        assert_eq!(size_class(0), 256);
-        assert_eq!(size_class(256), 256);
-        assert_eq!(size_class(257), 512);
-        assert_eq!(size_class(1 << 20), 1 << 20);
-        assert_eq!(size_class((1 << 20) + 1), (1 << 20) + (1 << 18));
-        assert_eq!(size_class(3 << 20), 3 << 20);
-        assert_eq!(size_class(u64::MAX), u64::MAX);
-        assert_eq!(size_class((1 << 62) + 1), (1 << 62) + 1);
+        for (b, want) in [
+            (0, 256),
+            (256, 256),
+            (257, 512),
+            (1 << 20, 1 << 20),
+            ((1 << 20) + 1, (1 << 20) + (1 << 18)),
+            (3 << 20, 3 << 20),
+            (u64::MAX, u64::MAX),
+            ((1 << 62) + 1, (1 << 62) + 1),
+        ] {
+            assert_eq!(size_class(b), want);
+        }
         let mut prev = 0;
         for b in (1..5_000_000u64).step_by(9973) {
             let c = size_class(b);
-            assert!(c >= b, "{b} -> {c}");
-            assert!(c.is_multiple_of(256));
+            assert!(c >= b && c.is_multiple_of(256) && c >= prev, "{b} -> {c}");
             assert!(c as f64 <= (b as f64 * 1.25).max(256.0) + 256.0, "{b} -> {c}");
-            assert!(c >= prev);
             prev = c;
         }
     }
 
     #[test]
     fn next_size_class_steps_at_most_25_percent() {
-        assert_eq!(next_size_class(256), None);
-        assert_eq!(next_size_class(512), None);
-        assert_eq!(next_size_class(768), None);
-        assert_eq!(next_size_class(1024), Some(1280));
-        assert_eq!(next_size_class(1280), Some(1536));
-        assert_eq!(next_size_class(1536), Some(1792));
-        assert_eq!(next_size_class(1792), Some(2048));
-        assert_eq!(next_size_class(1 << 20), Some((1 << 20) + (1 << 18)));
-        assert_eq!(next_size_class(4 << 20), Some(5 << 20));
-        assert_eq!(next_size_class(1 << 62), None);
-        assert_eq!(next_size_class(u64::MAX), None);
+        for (c, want) in [
+            (256, None),
+            (512, None),
+            (768, None),
+            (1024, Some(1280)),
+            (1280, Some(1536)),
+            (1536, Some(1792)),
+            (1792, Some(2048)),
+            (1 << 20, Some((1 << 20) + (1 << 18))),
+            (4 << 20, Some(5 << 20)),
+            (1 << 62, None),
+            (u64::MAX, None),
+        ] {
+            assert_eq!(next_size_class(c), want);
+        }
         for b in (1024..8_000_000u64).step_by(17_389) {
             let c = size_class(b);
             let next = next_size_class(c).expect("quarter-step class >= 1024 has next");
-            assert!(next > c, "{c} -> {next}");
-            assert!(next <= c + c / 4, "slack > 25%: {c} -> {next}");
-            assert_eq!(size_class(next), next);
+            assert!(next > c && next <= c + c / 4 && size_class(next) == next, "{c} -> {next}");
         }
     }
 
@@ -524,30 +528,27 @@ mod tests {
         const GIB: u64 = 1 << 30;
         let vram = Arc::new(VramCounters::default());
         let pool = BufferPool::with_vram(2 * GIB, vram.clone());
-
-        // Total held (`live + cap`) is bounded by `max(max_cached_bytes, hw, min(need, 1.5*hw))`.
-        assert_eq!(pool.cache_cap_for(512 * MIB, 512 * MIB, 1024 * MIB), 1536 * MIB);
-        assert_eq!(pool.cache_cap_for(4 * GIB, 4 * GIB, 4 * GIB), 0);
-        assert_eq!(pool.cache_cap_for(4 * GIB, 4 * GIB, 5 * GIB), GIB);
-        assert_eq!(pool.cache_cap_for(4 * GIB, 4 * GIB, 6 * GIB), 2 * GIB);
-        assert_eq!(pool.cache_cap_for(4 * GIB, 4 * GIB, 12 * GIB), 2 * GIB);
-
-        // Forward/backward wave cycle around 6 GiB live: live + cap stays pinned at target_held.
-        let peak = 6 * GIB;
-        let need = 7 * GIB;
-        for live in [GIB, 2 * GIB, 4 * GIB, 5 * GIB, 6 * GIB] {
-            let cap = pool.cache_cap_for(live, peak, need);
-            assert_eq!(live + cap, need, "live={live}");
+        for (live, hw, need, want) in [
+            (512 * MIB, 512 * MIB, 1024 * MIB, 1536 * MIB),
+            (4 * GIB, 4 * GIB, 4 * GIB, 0),
+            (4 * GIB, 4 * GIB, 5 * GIB, GIB),
+            (4 * GIB, 4 * GIB, 6 * GIB, 2 * GIB),
+            (4 * GIB, 4 * GIB, 12 * GIB, 2 * GIB),
+        ] {
+            assert_eq!(pool.cache_cap_for(live, hw, need), want);
         }
-
-        // Soft limit above live bytes: capped to min(base, soft - live).
+        for live in [GIB, 2 * GIB, 4 * GIB, 5 * GIB, 6 * GIB] {
+            assert_eq!(live + pool.cache_cap_for(live, 6 * GIB, 7 * GIB), 7 * GIB, "live={live}");
+        }
         vram.soft_limit_bytes.store(3 * GIB, Ordering::Relaxed);
-        assert_eq!(pool.cache_cap_for(GIB, GIB, 2 * GIB), GIB);
-        assert_eq!(pool.cache_cap_for(2560 * MIB, 2560 * MIB, 3 * GIB), 512 * MIB);
-
-        // Soft limit equal to or below live bytes: saturates cleanly to 0 with no underflow.
-        assert_eq!(pool.cache_cap_for(3 * GIB, 3 * GIB, 4 * GIB), 0);
-        assert_eq!(pool.cache_cap_for(4 * GIB, 4 * GIB, 8 * GIB), 0);
+        for (live, hw, need, want) in [
+            (GIB, GIB, 2 * GIB, GIB),
+            (2560 * MIB, 2560 * MIB, 3 * GIB, 512 * MIB),
+            (3 * GIB, 3 * GIB, 4 * GIB, 0),
+            (4 * GIB, 4 * GIB, 8 * GIB, 0),
+        ] {
+            assert_eq!(pool.cache_cap_for(live, hw, need), want);
+        }
         vram.soft_limit_bytes.store(1, Ordering::Relaxed);
         assert_eq!(pool.cache_cap_for(10 * GIB, 10 * GIB, 20 * GIB), 0);
         assert_eq!(pool.cache_cap_for(u64::MAX, u64::MAX, u64::MAX), 0);
@@ -558,44 +559,29 @@ mod tests {
         const MIB: u64 = 1 << 20;
         let usage = wgpu::BufferUsages::STORAGE;
         let mut pool = BufferPool::new(1024);
-
-        // Spike to 80 MiB during window 0, then drop live back to 16 MiB.
         pool.record_lent(80 * MIB, usage);
         assert_eq!(pool.high_water, 80 * MIB);
         pool.release_live(80 * MIB, usage);
         pool.record_lent(16 * MIB, usage);
         assert_eq!(pool.high_water, 80 * MIB);
-
-        // Two-window horizon (matching `need_bytes`): spike stays in `cur`/`prev` for 2 rollovers.
-        pool.roll_window(false);
-        assert_eq!(pool.high_water, 80 * MIB);
-        pool.roll_window(false);
-        assert_eq!(pool.high_water, 80 * MIB);
-
-        // Subsequent quiet windows at 16 MiB live: high_water smoothly halves toward 16 MiB.
-        pool.roll_window(false);
-        assert_eq!(pool.high_water, 48 * MIB);
-        pool.roll_window(false);
-        assert_eq!(pool.high_water, 32 * MIB);
-        pool.roll_window(false);
-        assert_eq!(pool.high_water, 24 * MIB);
+        for want in [80, 80, 48, 32, 24] {
+            pool.roll_window(false);
+            assert_eq!(pool.high_water, want * MIB);
+        }
         for _ in 0..30 {
             pool.roll_window(false);
         }
         assert_eq!(pool.high_water, 16 * MIB);
-
-        // Steady-state cycle peaking at 40 MiB inside every window never decays below 40 MiB.
         for _ in 0..6 {
-            pool.record_lent(24 * MIB, usage); // live = 40 MiB
-            pool.release_live(24 * MIB, usage); // live = 16 MiB
+            pool.record_lent(24 * MIB, usage);
+            pool.release_live(24 * MIB, usage);
             pool.roll_window(false);
             assert_eq!(pool.high_water, 40 * MIB);
         }
-
-        // `clear()` forgets the decayed high_water and snaps to current live_bytes.
         pool.clear();
-        assert_eq!(pool.high_water, 16 * MIB);
-        assert_eq!(pool.window_peak_live, 16 * MIB);
-        assert_eq!(pool.prev_window_peak_live, 16 * MIB);
+        assert_eq!(
+            (pool.high_water, pool.window_peak_live, pool.prev_window_peak_live),
+            (16 * MIB, 16 * MIB, 16 * MIB)
+        );
     }
 }

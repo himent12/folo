@@ -117,14 +117,11 @@ pub(crate) fn emit_bindings(
     if c.phase {
         s.push_str(conv::PHASE_PIXEL);
     }
-    let _ = writeln!(
-        s,
-        "{prefix}@group(0) @binding(1) var<storage, read> {}: array<{}>;\n\
-         @group(0) @binding(2) var<storage, read> {}: array<{}>;\n\
-         @group(0) @binding(3) var<storage, read> {}: array<{}>;\n\
-         @group(0) @binding(4) var<storage, read_write> {}: array<{}>;",
-        names[0], tys[0], names[1], tys[1], names[2], tys[2], names[3], tys[3]
-    );
+    s.push_str(prefix);
+    for (i, (n, t)) in names.into_iter().zip(tys).enumerate() {
+        let rw = if i == 3 { "read_write" } else { "read" };
+        let _ = writeln!(s, "@group(0) @binding({}) var<storage, {rw}> {n}: array<{t}>;", i + 1);
+    }
     if c.cat > 1 {
         s.push_str(&gemm_cat::cat_source(c.cat, names[1], cat_b_ty, c.vb && c.mode == 0));
     }
@@ -181,7 +178,7 @@ pub(crate) fn emit_conv_setup(
                 s.push_str(&conv::forward_column(b_inner, c.sites));
             }
             if c.tap_mask {
-                let prefix = if c.cat > 1 { "" } else { "offB + " };
+                let pfx = if c.cat > 1 { "" } else { "offB + " };
                 s.push_str(&conv::tap_mask_setup_with(
                     kh,
                     kw,
@@ -189,7 +186,7 @@ pub(crate) fn emit_conv_setup(
                     dw,
                     ("cih0", "ciw0", "+", "IH", "IW"),
                     base_var,
-                    prefix,
+                    pfx,
                     "let IHW = IH * IW; let DHIW = DH * IW;",
                 ));
             }
@@ -200,9 +197,10 @@ pub(crate) fn emit_conv_setup(
                 "  let OH = pu(26u); let OW = pu(27u); let WR = pu(33u); let cj = n0 + {b_inner}; let cjok = cj < N;\n  let ca = pi(30u) + i32(cj / WR); let cb = pi(31u) + i32(cj % WR);"
             );
             if c.phase_tap_mask {
+                let (pth, ptw) = (spec.get_u32("PTH", 1), spec.get_u32("PTW", 1));
                 s.push_str(&conv::tap_mask_setup(
-                    spec.get_u32("PTH", 1),
-                    spec.get_u32("PTW", 1),
+                    pth,
+                    ptw,
                     1,
                     1,
                     ("ca", "cb", "-", "OH", "OW"),
@@ -242,7 +240,7 @@ pub(crate) fn emit_conv_setup(
     }
 }
 
-fn guarded_assign(c1: Option<&str>, c2: Option<&str>, dst: &str, val: &str, zero: &str) -> String {
+pub(crate) fn guarded_assign(c1: Option<&str>, c2: Option<&str>, dst: &str, val: &str, zero: &str) -> String {
     match (c1, c2) {
         (Some(a), Some(b)) => {
             format!("    if ({a} && {b}) {{ {dst} = {val}; }} else {{ {dst} = {zero}; }}\n")
@@ -319,18 +317,19 @@ pub(crate) fn b_load_stmt(
             ("KH * KW", "ch * IHW + (r / KW) * DHIW + (r % KW) * DW"),
             c.check_k,
         ),
-        1 if c.cat > 1 => format!(
-            "    {{ let k = k0 + {o}; let ci = k / (KH * KW); let r = k % (KH * KW);\n\
-             \x20     let ih = cih0 + i32((r / KW) * DH); let iw = ciw0 + i32((r % KW) * DW);\n\
-             \x20     if (cjok && {kcheck}ih >= 0 && ih < i32(IH) && iw >= 0 && iw < i32(IW)) {{ {dst} = {}; }} else {{ {dst} = {zero}; }} }}\n",
-            wrap_cast(cast, "cat_b(ci, u32(ih) * IW + u32(iw), b1)".into()),
-        ),
-        1 => format!(
-            "    {{ let k = k0 + {o}; let ci = k / (KH * KW); let r = k % (KH * KW);\n\
-             \x20     let ih = cih0 + i32((r / KW) * DH); let iw = ciw0 + i32((r % KW) * DW);\n\
-             \x20     if (cjok && {kcheck}ih >= 0 && ih < i32(IH) && iw >= 0 && iw < i32(IW)) {{ {dst} = {}; }} else {{ {dst} = {zero}; }} }}\n",
-            wrap_cast(cast, format!("{arr}[offB + (ci * IH + u32(ih)) * IW + u32(iw)]"))
-        ),
+        1 => {
+            let fetch = if c.cat > 1 {
+                "cat_b(ci, u32(ih) * IW + u32(iw), b1)".into()
+            } else {
+                format!("{arr}[offB + (ci * IH + u32(ih)) * IW + u32(iw)]")
+            };
+            format!(
+                "    {{ let k = k0 + {o}; let ci = k / (KH * KW); let r = k % (KH * KW);\n\
+                 \x20     let ih = cih0 + i32((r / KW) * DH); let iw = ciw0 + i32((r % KW) * DW);\n\
+                 \x20     if (cjok && {kcheck}ih >= 0 && ih < i32(IH) && iw >= 0 && iw < i32(IW)) {{ {dst} = {}; }} else {{ {dst} = {zero}; }} }}\n",
+                wrap_cast(cast, fetch)
+            )
+        }
         2 if c.phase_tap_mask => conv::tap_mask_load(
             (arr, "pbase", dst, cast, zero, o),
             ("PTH * PTW", "ch * OHW - (r / PTW) * OW - (r % PTW)"),
@@ -369,15 +368,23 @@ pub(crate) fn b_load_stmt(
     }
 }
 
+fn col_guard(check_n: bool, c: Option<usize>) -> (String, &'static str) {
+    match (check_n, c) {
+        (true, None) => ("if (col < N) { ".into(), " }"),
+        (true, Some(k)) => (format!("if (col + {k}u < N) {{ "), " }"),
+        _ => (String::new(), ""),
+    }
+}
+
 /// Adds residual buffer `arr` into `v: vec4<f32>` in F32 registers before activation and final store.
 pub(crate) fn emit_res_add(s: &mut String, ind: &str, arr: &str, vc: bool, check_n: bool) {
     if vc {
-        let (g, e) = if check_n { ("if (col < N) { ", " }") } else { ("", "") };
+        let (g, e) = col_guard(check_n, None);
         let _ = writeln!(s, "{ind}{g}v += vec4<f32>({arr}[(offC + row * ldc + col) / 4u]);{e}");
         return;
     }
     for c in 0..4 {
-        let (g, e) = if check_n { (format!("if (col + {c}u < N) {{ "), " }") } else { (String::new(), "") };
+        let (g, e) = col_guard(check_n, Some(c));
         let _ = writeln!(s, "{ind}{g}v[{c}] += f32({arr}[offC + row * ldc + col + {c}u]);{e}");
     }
 }
@@ -389,7 +396,7 @@ pub(crate) fn emit_c_store(
     (vc, check_n, phase, up2x): (bool, bool, bool, bool),
 ) {
     if vc {
-        let (g, e) = if check_n { ("if (col < N) { ", " }") } else { ("", "") };
+        let (g, e) = col_guard(check_n, None);
         let _ = writeln!(s, "{ind}{g}{arr}[(offC + row * ldc + col) / 4u] = {v_expr};{e}");
         return;
     }
@@ -398,28 +405,22 @@ pub(crate) fn emit_c_store(
             s,
             "{ind}var uy = col / OW; var ux = col - uy * OW; let uqy = b2 >> 1u; let uqx = b2 & 1u; let uw2 = OW * 2u;"
         );
-        for c in 0..4 {
-            let (g, e) =
-                if check_n { (format!("if (col + {c}u < N) {{ "), " }") } else { (String::new(), "") };
-            let _ = writeln!(
-                s,
-                "{ind}{g}{arr}[offC + row * ldc + (uy * 2u + uqy) * uw2 + ux * 2u + uqx] = {};{e}",
-                s_cast(c)
-            );
-            if c < 3 {
-                let _ = writeln!(s, "{ind}ux += 1u; if (ux == OW) {{ ux = 0u; uy += 1u; }}");
-            }
-        }
-        return;
-    }
-    if phase {
+    } else if phase {
         let _ = writeln!(s, "{ind}var pp = ppix_at(col);");
     }
     for c in 0..4 {
-        let at = if phase { "ppix_off(pp)".into() } else { format!("col + {c}u") };
-        let (g, e) = if check_n { (format!("if (col + {c}u < N) {{ "), " }") } else { (String::new(), "") };
+        let (g, e) = col_guard(check_n, Some(c));
+        let at = if up2x {
+            "(uy * 2u + uqy) * uw2 + ux * 2u + uqx".into()
+        } else if phase {
+            "ppix_off(pp)".into()
+        } else {
+            format!("col + {c}u")
+        };
         let _ = writeln!(s, "{ind}{g}{arr}[offC + row * ldc + {at}] = {};{e}", s_cast(c));
-        if phase && c < 3 {
+        if c < 3 && up2x {
+            let _ = writeln!(s, "{ind}ux += 1u; if (ux == OW) {{ ux = 0u; uy += 1u; }}");
+        } else if c < 3 && phase {
             let _ = writeln!(s, "{ind}ppix_next(&pp);");
         }
     }
@@ -445,26 +446,20 @@ fn emit_wg_store(
 ) {
     for u in 0..p.count {
         let o = format!("({o_var} + {}u)", u * p.step);
-        match (p.vec, row_is_inner, tile_vec) {
-            (true, false, true) => {
-                let _ = writeln!(st, "    {arr}[{k0s}u + {o}][{i_var}] = {reg}[{u}];");
+        if p.vec && !row_is_inner && tile_vec {
+            let _ = writeln!(st, "    {arr}[{k0s}u + {o}][{i_var}] = {reg}[{u}];");
+        } else if p.vec {
+            for k in 0..4 {
+                let (r, c) = if row_is_inner {
+                    (format!("{i_var} * 4u + {k}u"), o.clone())
+                } else {
+                    (o.clone(), format!("{i_var} * 4u + {k}u"))
+                };
+                let _ = writeln!(st, "    {arr}[{k0s}u + {r}][{c}] = {reg}[{u}][{k}];");
             }
-            (true, false, false) => {
-                for k in 0..4 {
-                    let _ = writeln!(st, "    {arr}[{k0s}u + {o}][{i_var} * 4u + {k}u] = {reg}[{u}][{k}];");
-                }
-            }
-            (true, true, _) => {
-                for k in 0..4 {
-                    let _ = writeln!(st, "    {arr}[{k0s}u + {i_var} * 4u + {k}u][{o}] = {reg}[{u}][{k}];");
-                }
-            }
-            (false, false, _) => {
-                let _ = writeln!(st, "    {arr}[{k0s}u + {o}][{i_var}] = {reg}[{}][{}];", u / 4, u % 4);
-            }
-            (false, true, _) => {
-                let _ = writeln!(st, "    {arr}[{k0s}u + {i_var}][{o}] = {reg}[{}][{}];", u / 4, u % 4);
-            }
+        } else {
+            let (r, c) = if row_is_inner { (i_var, o.as_str()) } else { (o.as_str(), i_var) };
+            let _ = writeln!(st, "    {arr}[{k0s}u + {r}][{c}] = {reg}[{}][{}];", u / 4, u % 4);
         }
     }
 }
@@ -474,16 +469,9 @@ pub(crate) fn gen_gemm(spec: &Spec) -> String {
     let (tm, tn, f16) = (spec.get_u32("TM", 8), spec.get_u32("TN", 8), spec.is_f16());
     let (c_f16, wgx, wgy, conv_mode) = (f16 && !spec.get_bool("OUT_F32"), c.bn / tn, c.bm / tm, c.mode != 0);
     let threads = wgx * wgy;
-    let pa = plan(c.va, c.ta, c.bm, c.bk, threads);
-    let pb = plan(c.vb, c.tb, c.bk, c.bn, threads);
+    let (pa, pb) = (plan(c.va, c.ta, c.bm, c.bk, threads), plan(c.vb, c.tb, c.bk, c.bn, threads));
     let (as_vec, bs_vec) = (pa.vec && c.ta, !conv_mode && pb.vec && !c.tb);
-    let b_pad = if c.mode == 3 && spec.get_bool("WG_PAD") {
-        4
-    } else if c.tb || c.mode == 3 {
-        1
-    } else {
-        0
-    };
+    let b_pad = if c.mode == 3 && spec.get_bool("WG_PAD") { 4 } else { u32::from(c.tb || c.mode == 3) };
     let (at, aw) = if as_vec { ("vec4<f32>", c.bm / 4) } else { ("f32", c.bm + 1) };
     let (bt, bw) = if bs_vec { ("vec4<f32>", c.bn / 4) } else { ("f32", c.bn + b_pad) };
 
@@ -550,10 +538,13 @@ pub(crate) fn gen_gemm(spec: &Spec) -> String {
         if vec { format!("{r}[{u}]") } else { format!("{r}[{}][{}]", u / 4, u % 4) }
     };
     let cast_zero = |vec: bool| if vec { ("vec4<f32>", "vec4<f32>(0.0)") } else { ("f32", "0.0") };
-    let (ac, az) = cast_zero(pa.vec);
+    let ((ac, az), (bc, bz)) = (cast_zero(pa.vec), cast_zero(pb.vec && !conv_mode));
     for u in 0..pa.count {
-        let dst = reg_slot(pa.vec, u, "ra");
-        load.push_str(&a_load_stmt(&c, (&format!("(ao + {}u)", u * pa.step), "ai"), ("A", &dst, ac, az)));
+        load.push_str(&a_load_stmt(
+            &c,
+            (&format!("(ao + {}u)", u * pa.step), "ai"),
+            ("A", &reg_slot(pa.vec, u, "ra"), ac, az),
+        ));
     }
     if let Some(wb) = &wb {
         load.push_str(&conv::wgrad_b_load(
@@ -566,13 +557,11 @@ pub(crate) fn gen_gemm(spec: &Spec) -> String {
             (c.check_k, c.check_n),
         ));
     }
-    let (bc, bz) = cast_zero(pb.vec && !conv_mode);
     for u in (0..pb.count).filter(|_| c.mode != 3) {
-        let dst = reg_slot(pb.vec, u, "rb");
         load.push_str(&b_load_stmt(
             &c,
             (&format!("(bo + {}u)", u * pb.step), "bi"),
-            ("B", "cbase", &dst, bc, bz),
+            ("B", "cbase", &reg_slot(pb.vec, u, "rb"), bc, bz),
         ));
     }
 
@@ -670,9 +659,7 @@ pub(crate) fn gen_gemm(spec: &Spec) -> String {
                     );
                     match c.bias {
                         1 => s.push_str("      v += vec4<f32>(f32(BIAS[offBias + row]));\n"),
-                        2 => {
-                            let _ = writeln!(s, "      v += {};", bias_col_vec4("BIAS", c.check_n));
-                        }
+                        2 => _ = writeln!(s, "      v += {};", bias_col_vec4("BIAS", c.check_n)),
                         _ => {}
                     }
                     if c.has_res {

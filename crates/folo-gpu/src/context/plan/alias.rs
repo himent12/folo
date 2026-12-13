@@ -111,25 +111,15 @@ mod tests {
     fn alias_empty_and_sequential_chain_uses_two_slots() {
         let (slot_of, slots) = alias_internal_intervals(&[]);
         assert!(slot_of.is_empty() && slots.is_empty());
-
-        // Producer-consumer chain: [0,1], [1,2], ..., [9,10].
-        // Adjacent intervals share an op index and must not alias; alternating ones do.
         let chain: Vec<_> = (0..10).map(|i| iv(1024, RW, i, i + 1)).collect();
         let (slot_of, slots) = alias_internal_intervals(&chain);
         verify_slot_invariants(&chain, &slot_of, &slots);
         assert_eq!(slots.len(), 2);
-        for i in 0..9 {
-            assert_ne!(slot_of[i], slot_of[i + 1]);
-        }
-        for i in 0..8 {
-            assert_eq!(slot_of[i], slot_of[i + 2]);
-        }
+        assert!((0..9).all(|i| slot_of[i] != slot_of[i + 1]) && (0..8).all(|i| slot_of[i] == slot_of[i + 2]));
     }
 
     #[test]
     fn alias_preserves_skip_connections_same_op_and_distinct_buckets() {
-        // Long residual [0, 10] overlapping an inner chain [1,2]..[5,6], plus same-op point intervals
-        // [5,5] & [5,5] and strictly disjoint different size / different usage intervals.
         let intervals = vec![
             iv(1024, RW, 0, 10),
             iv(1024, RW, 1, 2),
@@ -143,37 +133,19 @@ mod tests {
         ];
         let (slot_of, slots) = alias_internal_intervals(&intervals);
         verify_slot_invariants(&intervals, &slot_of, &slots);
-        // Residual [0,10] never shares with any inner interval; the two [5,5] never share with [4,5] or each other.
-        for i in 1..7 {
-            assert_ne!(slot_of[0], slot_of[i]);
-        }
-        assert_ne!(slot_of[4], slot_of[5]);
-        assert_ne!(slot_of[4], slot_of[6]);
-        assert_ne!(slot_of[5], slot_of[6]);
-        // Disjoint 2048 B RW interval aliases with a non-overlapping 1024 B RW lifetime, while distinct
-        // usage (STORAGE_DST) still gets its own dedicated slot.
-        assert_eq!(slots[slot_of[7]].size, 2048);
-        assert!(slots[slot_of[7]].members.len() >= 2);
+        assert!((1..7).all(|i| slot_of[0] != slot_of[i]));
+        assert!(slot_of[4] != slot_of[5] && slot_of[4] != slot_of[6] && slot_of[5] != slot_of[6]);
+        assert!(slots[slot_of[7]].size == 2048 && slots[slot_of[7]].members.len() >= 2);
         assert_eq!(slots[slot_of[8]].members, vec![8]);
-        // Peak live in RW is 4 at op 5 (one aliases with the 2048 B slot at [11,12]), plus 1 STORAGE_DST = 5 slots.
-        assert_eq!(slots.len(), 5);
-        assert_eq!(slots.iter().map(|s| s.size).sum::<u64>(), 2048 + 3 * 1024 + 1024);
+        assert_eq!((slots.len(), slots.iter().map(|s| s.size).sum::<u64>()), (5, 2048 + 4 * 1024));
     }
 
     #[test]
     fn alias_prefers_oldest_dead_slot_and_handles_unsorted_inputs() {
-        // Out-of-order inputs: slot A dies at op 1, slot B dies at op 3, interval C starts at op 5.
-        // Oldest-dead selection must reuse slot A (last_use 1 < 3) for maximum GPU pipelining distance.
-        let intervals = vec![
-            iv(512, RW, 5, 6), // C (input idx 0)
-            iv(512, RW, 0, 3), // B (input idx 1)
-            iv(512, RW, 0, 1), // A (input idx 2)
-        ];
+        let intervals = vec![iv(512, RW, 5, 6), iv(512, RW, 0, 3), iv(512, RW, 0, 1)];
         let (slot_of, slots) = alias_internal_intervals(&intervals);
         verify_slot_invariants(&intervals, &slot_of, &slots);
-        assert_eq!(slots.len(), 2);
-        assert_eq!(slot_of[0], slot_of[2]);
-        assert_ne!(slot_of[0], slot_of[1]);
+        assert!(slots.len() == 2 && slot_of[0] == slot_of[2] && slot_of[0] != slot_of[1]);
     }
 
     #[test]
@@ -185,23 +157,18 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        let sizes = [256u64, 512, 1024];
-        let usages = [RW, STORAGE_DST];
+        let (sizes, usages) = ([256u64, 512, 1024], [RW, STORAGE_DST]);
         for _ in 0..64 {
             let n = 1 + (next() as usize % 32);
-            let mut intervals = Vec::with_capacity(n);
-            for _ in 0..n {
-                let a = next() as usize % 20;
-                let b = a + (next() as usize % 8);
-                let size = sizes[next() as usize % sizes.len()];
-                let usage = usages[next() as usize % usages.len()];
-                intervals.push(iv(size, usage, a, b));
-            }
+            let intervals: Vec<_> = (0..n)
+                .map(|_| {
+                    let a = next() as usize % 20;
+                    let b = a + next() as usize % 8;
+                    iv(sizes[next() as usize % 3], usages[next() as usize % 2], a, b)
+                })
+                .collect();
             let (slot_of, slots) = alias_internal_intervals(&intervals);
             verify_slot_invariants(&intervals, &slot_of, &slots);
-
-            // Cross-size best-fit never exceeds exact-size slot counts per `(size, usage)` bucket
-            // and never uses more total bytes than exact-size interval coloring.
             let mut exact_bytes = 0u64;
             for &size in &sizes {
                 for &usage in &usages {
@@ -224,11 +191,8 @@ mod tests {
                     exact_bytes += max_live as u64 * size;
                 }
             }
-            let total_bytes: u64 = slots.iter().map(|s| s.size).sum();
-            assert!(total_bytes <= exact_bytes);
+            assert!(slots.iter().map(|s| s.size).sum::<u64>() <= exact_bytes);
         }
-
-        // Multi-resolution pyramid (descending + ascending stages): cross-size aliasing saves >= 50%.
         let pyramid: Vec<_> = [16u64, 16, 8, 8, 4, 4, 2, 2, 4, 8, 16]
             .iter()
             .enumerate()
@@ -236,7 +200,6 @@ mod tests {
             .collect();
         let (slot_of, slots) = alias_internal_intervals(&pyramid);
         verify_slot_invariants(&pyramid, &slot_of, &slots);
-        assert_eq!(slots.len(), 2);
-        assert_eq!(slots.iter().map(|s| s.size).sum::<u64>(), 32 << 20);
+        assert_eq!((slots.len(), slots.iter().map(|s| s.size).sum::<u64>()), (2, 32 << 20));
     }
 }

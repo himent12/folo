@@ -189,8 +189,7 @@ fn gen_binary(spec: &Spec) -> String {
         let expr = if is_v4 { format!("{upper}[i]") } else { format!("vec4<f32>({upper}[i])") };
         let _ = writeln!(
             s,
-            "alias T{upper} = {ty};\nconst BCAST_{upper}: bool = {b};\n\
-             fn ld_{lower}(i: u32) -> vec4<f32> {{ return {expr}; }}"
+            "alias T{upper} = {ty}; const BCAST_{upper}: bool = {b}; fn ld_{lower}(i: u32) -> vec4<f32> {{ return {expr}; }}"
         );
     }
     s.push_str(include_str!("../shaders/binary.wgsl"));
@@ -201,21 +200,13 @@ fn gen_bias_act(spec: &Spec) -> String {
     format!("{}{}{}", vec_prelude(spec.get_bool("VEC4")), UNARY_FN, include_str!("../shaders/bias_act.wgsl"))
 }
 
-static UNARY: KernelDef = KernelDef {
-    name: "unary",
-    storage: &[Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_unary),
-};
-static BINARY: KernelDef = KernelDef {
-    name: "binary",
-    storage: &[Access::Read, Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_binary),
-};
-static BIAS_ACT: KernelDef = KernelDef {
-    name: "bias_act",
-    storage: &[Access::Read, Access::Read, Access::ReadWrite],
-    source: Source::Generated(gen_bias_act),
-};
+use Access::{Read as R, ReadWrite as RW};
+static UNARY: KernelDef =
+    KernelDef { name: "unary", storage: &[R, RW], source: Source::Generated(gen_unary) };
+static BINARY: KernelDef =
+    KernelDef { name: "binary", storage: &[R, R, RW], source: Source::Generated(gen_binary) };
+static BIAS_ACT: KernelDef =
+    KernelDef { name: "bias_act", storage: &[R, R, RW], source: Source::Generated(gen_bias_act) };
 
 /// Maximum rank after broadcasting dims are coalesced.
 pub const MAX_RANK: usize = 8;

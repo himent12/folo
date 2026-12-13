@@ -23,17 +23,10 @@ rw_kernel!(CAST, "cast", include_str!("../shaders/cast.wgsl"));
 rw_kernel!(
     UPSAMPLE_2X_VEC4,
     "upsample_2x_vec4",
-    "@group(0) @binding(1) var<storage, read> X: array<vec2<T>>;\n\
-     @group(0) @binding(2) var<storage, read_write> Y: array<vec4<T>>;\n\
-     @compute @workgroup_size(256)\n\
-     fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-     \x20       @builtin(local_invocation_index) lid: u32) {\n\
-     \x20 let i = linear_id(wid, nwg, lid, 256u);\n\
-     \x20 if (i >= pu(0u)) { return; }\n\
-     \x20 let w2 = pu(1u); let x2 = i % w2; let t = i / w2; let v = X[i];\n\
-     \x20 let v4 = vec4<T>(v.x, v.x, v.y, v.y);\n\
-     \x20 let out0 = t * (2u * w2) + x2;\n\
-     \x20 Y[out0] = v4; Y[out0 + w2] = v4;\n}\n"
+    "@group(0) @binding(1) var<storage, read> X: array<vec2<T>>;\n@group(0) @binding(2) var<storage, read_write> Y: array<vec4<T>>;\n\
+     @compute @workgroup_size(256) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {\n\
+     \x20 let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) { return; }\n\
+     \x20 let w2 = pu(1u); let v = X[i]; let v4 = vec4<T>(v.x, v.x, v.y, v.y); let out0 = (i / w2) * (2u * w2) + (i % w2); Y[out0] = v4; Y[out0 + w2] = v4;\n}\n"
 );
 
 static COPY_ROWS: KernelDef = KernelDef {
@@ -112,13 +105,8 @@ pub fn permute(
         return Err(shape_err(format!("permute: rank {} after coalescing exceeds {MAX_RANK}", dims.len())));
     }
     let k = ctx.kernel(&PERMUTE, Spec::new().u32("RANK", dims.len() as u32).f16(f16))?;
-    let mut p = Params::new().uz(n)?.at(4);
-    for i in 0..MAX_RANK {
-        p = p.uz(dims.get(i).copied().unwrap_or(1))?;
-    }
-    for i in 0..MAX_RANK {
-        p = p.uz(st.get(i).copied().unwrap_or(0))?;
-    }
+    let p =
+        super::strided::push_dims(super::strided::push_dims(Params::new().uz(n)?, 4, &dims, 1)?, 12, &st, 0)?;
     ctx.dispatch(&k, &[x, y], &p, ctx.grid_1d(n as u64, 256)?)
 }
 

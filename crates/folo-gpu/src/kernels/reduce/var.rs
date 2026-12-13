@@ -12,8 +12,8 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
 use crate::kernels::{
-    WGSL_CHAN_MERGE, WGSL_LANE_SUM, WGSL_MAIN_1D, check_buf, prod, strided, use_subgroups, vec_prelude,
-    wg_chan_reduce, wg256_entry, wg256_reduce_sum_fn,
+    WGSL_CHAN_MERGE, WGSL_LANE_SUM, WGSL_MAIN_1D, check_buf, emit_binds, prod, strided, use_subgroups,
+    vec_prelude, wg_chan_reduce, wg256_entry, wg256_reduce_sum_fn,
 };
 use crate::pipeline::{Access, KernelDef, Params, Source, Spec};
 
@@ -43,20 +43,16 @@ fn gen_row_chan(sg: bool) -> String {
 }
 
 fn gen_var_mode0(cache: bool) -> String {
-    let mut s = String::from(
-        "@group(0) @binding(1) var<storage, read> X: array<E>;\n\
-         @group(0) @binding(2) var<storage, read_write> Y: array<f32>;\n\
-         fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {\n\
-         \x20 let row = wid.y * nwg.x + wid.x; let valid = row < pu(0u);\n\
-         \x20 let units = pu(1u); let inv_r = pf(2u); let inv_denom = pf(3u); let base = row * units;\n\
-         \x20 var s = 0.0;\n",
+    let mut s = format!(
+        "{}fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
+         \x20 let row = wid.y * nwg.x + wid.x; let valid = row < pu(0u); let units = pu(1u); let inv_r = pf(2u); let inv_denom = pf(3u); let base = row * units; var s = 0.0;\n",
+        emit_binds(&[("X", "E")], &[("Y", "f32")]),
     );
     if cache {
         for r in 0..4u32 {
             let _ = writeln!(
                 s,
-                "  var v{r} = vec4<f32>(0.0); let i{r} = lid + {}u; let h{r} = valid && i{r} < units;\n\
-                 \x20 if (h{r}) {{ v{r} = V4(X[base + i{r}]); s += lane_sum(v{r}); }}",
+                "  var v{r} = vec4<f32>(0.0); let i{r} = lid + {}u; let h{r} = valid && i{r} < units; if (h{r}) {{ v{r} = V4(X[base + i{r}]); s += lane_sum(v{r}); }}",
                 r * 256
             );
         }
@@ -71,78 +67,45 @@ fn gen_var_mode0(cache: bool) -> String {
              \x20 if (valid) { for (var i = lid; i < units; i += 256u) { let d = V4(X[base + i]) - mv; sq += lane_sum(d * d); } }\n",
         );
     }
-    s.push_str("  let tot = reduce_sum(lid, sgid, lane, sq);\n  if (lid == 0u && valid) { Y[row] = tot * inv_denom; }\n}\n");
+    s.push_str("  let tot = reduce_sum(lid, sgid, lane, sq); if (lid == 0u && valid) { Y[row] = tot * inv_denom; }\n}\n");
     s
 }
 
-/// MODE 1: split-K single-read Chan/Welford partial pass.
-const VAR_ROWS_MODE1: &str = r#"
-@group(0) @binding(1) var<storage, read> X: array<E>;
-@group(0) @binding(2) var<storage, read_write> PART: array<f32>;
-fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {
-    let row = wid.y * nwg.x + wid.x; let valid = row < pu(0u);
-    let units = pu(1u); let splits = pu(2u); let chunk = pu(3u); let nan_v = pf(4u);
-    var nt = 0.0; var mt = 0.0; var qt = 0.0; var nf = false;
-    if (valid) {
-        let o = row / splits; let k = row % splits;
-        let start = k * chunk; let end = min(start + chunk, units); let base = o * units;
-        let x0 = V4(X[base]).x; let anchor = select(0.0, x0, abs(x0) <= 1e30);
-        if (VEC) {
-            let av = vec4<f32>(anchor);
-            var n4 = 0.0; var m4 = vec4<f32>(0.0); var q4 = vec4<f32>(0.0);
-            for (var i = start + lid; i < end; i += 256u) {
-                let raw = V4(X[base + i]);
-                if (is_nonfinite1(raw.x) || is_nonfinite1(raw.y) || is_nonfinite1(raw.z) || is_nonfinite1(raw.w)) { nf = true; }
-                let v = raw - av; n4 += 1.0; let d = v - m4; m4 += d / n4; q4 += d * (v - m4);
-            }
-            if (n4 > 0.0) {
-                let ab = chan_merge(n4, m4.x, q4.x, n4, m4.y, q4.y);
-                let cd = chan_merge(n4, m4.z, q4.z, n4, m4.w, q4.w);
-                let all = chan_merge(ab.x, ab.y, ab.z, cd.x, cd.y, cd.z);
-                nt = all.x; mt = all.y; qt = select(all.z, nan_v, nf);
-            }
-        } else {
-            for (var i = start + lid; i < end; i += 256u) {
-                let raw = V4(X[base + i]).x;
-                if (is_nonfinite1(raw)) { nf = true; }
-                let v = raw - anchor; nt += 1.0; let d = v - mt; mt += d / nt; qt += d * (v - mt);
-            }
-            if (nf) { qt = nan_v; }
-        }
-    }
-    let res = reduce_chan(lid, sgid, lane, vec3<f32>(nt, mt, qt));
-    if (lid == 0u && valid) { let off = row * 3u; PART[off] = res.x; PART[off + 1u] = res.y; PART[off + 2u] = res.z; }
-}
-"#;
+const VAR_ROWS_MODE1: &str = "\
+@group(0) @binding(1) var<storage, read> X: array<E>;\n@group(0) @binding(2) var<storage, read_write> PART: array<f32>;\n\
+fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {\n\
+  let row = wid.y * nwg.x + wid.x; let valid = row < pu(0u); let units = pu(1u); let splits = pu(2u); let chunk = pu(3u); let nan_v = pf(4u);\n\
+  var nt = 0.0; var mt = 0.0; var qt = 0.0; var nf = false;\n\
+  if (valid) {\n\
+    let start = (row % splits) * chunk; let end = min(start + chunk, units); let base = (row / splits) * units;\n\
+    let x0 = V4(X[base]).x; let anchor = select(0.0, x0, abs(x0) <= 1e30);\n\
+    if (VEC) {\n\
+      let av = vec4<f32>(anchor); var n4 = 0.0; var m4 = vec4<f32>(0.0); var q4 = vec4<f32>(0.0);\n\
+      for (var i = start + lid; i < end; i += 256u) { let raw = V4(X[base + i]);\n\
+        if (is_nonfinite1(raw.x) || is_nonfinite1(raw.y) || is_nonfinite1(raw.z) || is_nonfinite1(raw.w)) { nf = true; }\n\
+        let v = raw - av; n4 += 1.0; let d = v - m4; m4 += d / n4; q4 += d * (v - m4); }\n\
+      if (n4 > 0.0) { let ab = chan_merge(n4, m4.x, q4.x, n4, m4.y, q4.y); let cd = chan_merge(n4, m4.z, q4.z, n4, m4.w, q4.w);\n\
+        let all = chan_merge(ab.x, ab.y, ab.z, cd.x, cd.y, cd.z); nt = all.x; mt = all.y; qt = select(all.z, nan_v, nf); }\n\
+    } else {\n\
+      for (var i = start + lid; i < end; i += 256u) { let raw = V4(X[base + i]).x; if (is_nonfinite1(raw)) { nf = true; }\n\
+        let v = raw - anchor; nt += 1.0; let d = v - mt; mt += d / nt; qt += d * (v - mt); }\n\
+      if (nf) { qt = nan_v; }\n    }\n  }\n\
+  let res = reduce_chan(lid, sgid, lane, vec3<f32>(nt, mt, qt));\n\
+  if (lid == 0u && valid) { let off = row * 3u; PART[off] = res.x; PART[off + 1u] = res.y; PART[off + 2u] = res.z; }\n}\n";
 
-/// MODE 2: split-K Chan merge finalize pass.
-const VAR_ROWS_MODE2: &str = r#"
-@group(0) @binding(1) var<storage, read> PART: array<f32>;
-@group(0) @binding(2) var<storage, read_write> Y: array<f32>;
-fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {
-    let row = wid.y * nwg.x + wid.x; let valid = row < pu(0u);
-    let splits = pu(1u); let inv_denom = pf(2u);
-    var acc = vec3<f32>(0.0);
-    if (valid) {
-        let base = row * splits;
-        for (var i = lid; i < splits; i += 256u) {
-            let off = (base + i) * 3u;
-            acc = chan_merge(acc.x, acc.y, acc.z, PART[off], PART[off + 1u], PART[off + 2u]);
-        }
-    }
-    let res = reduce_chan(lid, sgid, lane, acc);
-    if (lid == 0u && valid) { Y[row] = res.z * inv_denom; }
-}
-"#;
+const VAR_ROWS_MODE2: &str = "\
+@group(0) @binding(1) var<storage, read> PART: array<f32>;\n@group(0) @binding(2) var<storage, read_write> Y: array<f32>;\n\
+fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {\n\
+  let row = wid.y * nwg.x + wid.x; let valid = row < pu(0u); let splits = pu(1u); var acc = vec3<f32>(0.0);\n\
+  if (valid) { let base = row * splits; for (var i = lid; i < splits; i += 256u) { let off = (base + i) * 3u; acc = chan_merge(acc.x, acc.y, acc.z, PART[off], PART[off + 1u], PART[off + 2u]); } }\n\
+  let res = reduce_chan(lid, sgid, lane, acc); if (lid == 0u && valid) { Y[row] = res.z * pf(2u); }\n}\n";
 
 fn gen_var_rows(spec: &Spec) -> String {
-    let mode = spec.get_u32("MODE", 0);
-    let vec = mode < 2 && spec.get_bool("VEC4");
-    let sg = spec.is_subgroups();
+    let (mode, sg) = (spec.get_u32("MODE", 0), spec.is_subgroups());
     let red = if mode == 0 {
-        let n = if sg { 8 } else { 256 };
         format!(
-            "var<workgroup> sh_s: array<f32, {n}>;\n{}",
+            "var<workgroup> sh_s: array<f32, {}>;\n{}",
+            if sg { 8 } else { 256 },
             wg256_reduce_sum_fn("reduce_sum", "sh_s", sg, true)
         )
     } else {
@@ -155,54 +118,35 @@ fn gen_var_rows(spec: &Spec) -> String {
     };
     format!(
         "{}{WGSL_LANE_SUM}{FN_NONFINITE}{WGSL_CHAN_MERGE}{red}{body}{}",
-        vec_prelude(vec),
+        vec_prelude(mode < 2 && spec.get_bool("VEC4")),
         wg256_entry("run", sg)
     )
 }
 
-/// Column variance kernel (`inner > 1`), `VEC4` when `inner % 4 == 0`.
 fn gen_var_cols(spec: &Spec) -> String {
     let vec = spec.get_bool("VEC4");
-    let pre = vec_prelude(vec);
+    let hdr = format!("{}{}", vec_prelude(vec), emit_binds(&[("X", "E")], &[("Y", "E")]));
     if spec.get_bool("SMALL") {
         let cap = if vec { VAR_COL_SMALL_VEC4 } else { VAR_COL_SMALL_SCALAR };
         format!(
-            "{pre}@group(0) @binding(1) var<storage, read> X: array<E>;\n\
-             @group(0) @binding(2) var<storage, read_write> Y: array<E>;\n\
-             {WGSL_MAIN_1D}\
-             \x20 let t = linear_id(wid, nwg, lid, 256u); if (t >= pu(0u)) {{ return; }}\n\
-             \x20 let r = pu(1u); let inner = pu(2u); let inv_r = pf(3u); let inv_denom = pf(4u);\n\
-             \x20 let base = (t / inner) * r * inner + (t % inner);\n\
-             \x20 var vals: array<E, {cap}>; var sum = vec4<f32>(0.0);\n\
+            "{hdr}{WGSL_MAIN_1D}  let t = linear_id(wid, nwg, lid, 256u); if (t >= pu(0u)) {{ return; }}\n\
+             \x20 let r = pu(1u); let inner = pu(2u); let base = (t / inner) * r * inner + (t % inner); var vals: array<E, {cap}>; var sum = vec4<f32>(0.0);\n\
              \x20 for (var i = 0u; i < r; i += 1u) {{ let v = X[base + i * inner]; vals[i] = v; sum += V4(v); }}\n\
-             \x20 let mean = sum * inv_r; var sq = vec4<f32>(0.0);\n\
-             \x20 for (var i = 0u; i < r; i += 1u) {{ let d = V4(vals[i]) - mean; sq += d * d; }}\n\
-             \x20 Y[t] = OUT(sq * inv_denom);\n}}\n"
+             \x20 let mean = sum * pf(3u); var sq = vec4<f32>(0.0); for (var i = 0u; i < r; i += 1u) {{ let d = V4(vals[i]) - mean; sq += d * d; }}\n\
+             \x20 Y[t] = OUT(sq * pf(4u));\n}}\n"
         )
     } else {
         format!(
-            "{pre}@group(0) @binding(1) var<storage, read> X: array<E>;\n\
-             @group(0) @binding(2) var<storage, read_write> Y: array<E>;\n\
-             var<workgroup> sh: array<E, 256>;\n\
-             @compute @workgroup_size(64, 4)\n\
-             fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-             \x20       @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
-             \x20 let g = wid.y * nwg.x + wid.x;\n\
-             \x20 let outer = pu(0u); let r = pu(1u); let inner = pu(2u); let chunks = pu(3u);\n\
-             \x20 let inv_r = pf(4u); let inv_denom = pf(5u);\n\
-             \x20 let o = g / chunks; let col = (g % chunks) * 64u + lid.x;\n\
-             \x20 let valid = o < outer && col < inner; var acc = vec4<f32>(0.0);\n\
+            "{hdr}var<workgroup> sh: array<E, 256>;\n\
+             @compute @workgroup_size(64, 4) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
+             \x20 let g = wid.y * nwg.x + wid.x; let outer = pu(0u); let r = pu(1u); let inner = pu(2u); let chunks = pu(3u);\n\
+             \x20 let o = g / chunks; let col = (g % chunks) * 64u + lid.x; let valid = o < outer && col < inner; var acc = vec4<f32>(0.0);\n\
              \x20 if (valid) {{ let base = o * r * inner + col; for (var i = lid.y; i < r; i += 4u) {{ acc += V4(X[base + i * inner]); }} }}\n\
              \x20 let slot = lid.y * 64u + lid.x; sh[slot] = OUT(acc); workgroupBarrier();\n\
-             \x20 let mean = ((V4(sh[lid.x]) + V4(sh[64u + lid.x])) + (V4(sh[128u + lid.x]) + V4(sh[192u + lid.x]))) * inv_r;\n\
-             \x20 workgroupBarrier();\n\
-             \x20 var sq = vec4<f32>(0.0);\n\
-             \x20 if (valid) {{ let base = o * r * inner + col; for (var i = lid.y; i < r; i += 4u) {{ let d = V4(X[base + i * inner]) - mean; sq += d * d; }} }}\n\
+             \x20 let mean = ((V4(sh[lid.x]) + V4(sh[64u + lid.x])) + (V4(sh[128u + lid.x]) + V4(sh[192u + lid.x]))) * pf(4u); workgroupBarrier();\n\
+             \x20 var sq = vec4<f32>(0.0); if (valid) {{ let base = o * r * inner + col; for (var i = lid.y; i < r; i += 4u) {{ let d = V4(X[base + i * inner]) - mean; sq += d * d; }} }}\n\
              \x20 sh[slot] = OUT(sq); workgroupBarrier();\n\
-             \x20 if (lid.y == 0u && valid) {{\n\
-             \x20   let tot = (V4(sh[lid.x]) + V4(sh[64u + lid.x])) + (V4(sh[128u + lid.x]) + V4(sh[192u + lid.x]));\n\
-             \x20   Y[o * inner + col] = OUT(tot * inv_denom);\n\
-             \x20 }}\n}}\n"
+             \x20 if (lid.y == 0u && valid) {{ Y[o * inner + col] = OUT(((V4(sh[lid.x]) + V4(sh[64u + lid.x])) + (V4(sh[128u + lid.x]) + V4(sh[192u + lid.x]))) * pf(5u)); }}\n}}\n"
         )
     }
 }

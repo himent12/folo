@@ -49,13 +49,12 @@ fn wg256_reduce(
 
 fn gen_bce_fwd(spec: &Spec) -> String {
     let sg_body = format!(
-        "  if (subgroupAny(r.y != 0.0) && lane == 0u) {{ atomicOr(&MISC[0], 1u); }}\n\
-         \x20 let r_sg = subgroupAdd(r.x); if (lane == 0u) {{ ACC[min(sgid, 7u)] = r_sg; }}\n\
-         \x20 workgroupBarrier();\n  if (lid == 0u) {{ PART[wid.y * pu(2u) + wid.x] = {}; }}\n",
+        "  if (subgroupAny(r.y != 0.0) && lane == 0u) {{ atomicOr(&MISC[0], 1u); }} let r_sg = subgroupAdd(r.x); if (lane == 0u) {{ ACC[min(sgid, 7u)] = r_sg; }} workgroupBarrier();\n\
+         \x20 if (lid == 0u) {{ PART[wid.y * pu(2u) + wid.x] = {}; }}\n",
         tree8("ACC")
     );
-    let port_body = "  if (r.y != 0.0) { atomicOr(&MISC[0], 1u); }\n  ACC[lid] = r.x; workgroupBarrier();\n\
-        \x20 for (var step = 128u; step > 0u; step = step >> 1u) { if (lid < step) { ACC[lid] = ACC[lid] + ACC[lid + step]; } workgroupBarrier(); }\n\
+    let port_body = "  if (r.y != 0.0) { atomicOr(&MISC[0], 1u); } ACC[lid] = r.x; workgroupBarrier();\n\
+        \x20 for (var step = 128u; step > 0u; step >>= 1u) { if (lid < step) { ACC[lid] += ACC[lid + step]; } workgroupBarrier(); }\n\
         \x20 if (lid == 0u) { PART[wid.y * pu(2u) + wid.x] = ACC[0]; }\n";
     wg256_reduce(
         include_str!("../shaders/det_bce_fwd.wgsl"),
@@ -69,20 +68,17 @@ fn gen_bce_fwd(spec: &Spec) -> String {
 
 fn gen_combine(spec: &Spec) -> String {
     let sg_body = format!(
-        "  let s_sg = vec4<f32>(subgroupAdd(t.s.x), subgroupAdd(t.s.y), subgroupAdd(t.s.z), subgroupAdd(t.s.w));\n\
-         \x20 let nf_sg = subgroupAdd(t.nf); let crps_sg = subgroupAdd(t.crps); var ot = t.ot;\n\
-         \x20 if (dfl_ot_w > 0.0) {{ for (var off = 16u; off > 0u; off = off >> 1u) {{ let ox = subgroupShuffleDown(ot.x, off); let oy = subgroupShuffleDown(ot.y, off); if (lane < off) {{ ot = add_split(ot, vec2<f32>(ox, oy)); }} }} }}\n\
-         \x20 let sg = min(sgid, 7u); if (lane == 0u) {{ S[sg] = s_sg; NF[sg] = nf_sg; OT[sg] = ot; CRPS[sg] = crps_sg; }}\n\
-         \x20 workgroupBarrier();\n  if (lid == 0u) {{\n\
-         \x20   let r = {}; let nf_sum = {}; let crps_sum = {}; var ot_sum = vec2<f32>(0.0, 0.0);\n\
-         \x20   if (dfl_ot_w > 0.0) {{ ot_sum = add_split(add_split(add_split(OT[0], OT[1]), add_split(OT[2], OT[3])), add_split(add_split(OT[4], OT[5]), add_split(OT[6], OT[7]))); }}\n\
-         \x20   det_combine_finish(r, nf_sum, ot_sum, crps_sum, dfl_ot_w, dfl_crps_w);\n  }}\n",
+        "  let s_sg = vec4<f32>(subgroupAdd(t.s.x), subgroupAdd(t.s.y), subgroupAdd(t.s.z), subgroupAdd(t.s.w)); let nf_sg = subgroupAdd(t.nf); let crps_sg = subgroupAdd(t.crps); var ot = t.ot;\n\
+         \x20 if (dfl_ot_w > 0.0) {{ for (var off = 16u; off > 0u; off >>= 1u) {{ let ox = subgroupShuffleDown(ot.x, off); let oy = subgroupShuffleDown(ot.y, off); if (lane < off) {{ ot = add_split(ot, vec2<f32>(ox, oy)); }} }} }}\n\
+         \x20 let sg = min(sgid, 7u); if (lane == 0u) {{ S[sg] = s_sg; NF[sg] = nf_sg; OT[sg] = ot; CRPS[sg] = crps_sg; }} workgroupBarrier();\n\
+         \x20 if (lid == 0u) {{ var ot_sum = vec2<f32>(0.0, 0.0); if (dfl_ot_w > 0.0) {{ ot_sum = add_split(add_split(add_split(OT[0], OT[1]), add_split(OT[2], OT[3])), add_split(add_split(OT[4], OT[5]), add_split(OT[6], OT[7]))); }}\n\
+         \x20   det_combine_finish({}, {}, ot_sum, {}, dfl_ot_w, dfl_crps_w); }}\n",
         tree8("S"),
         tree8("NF"),
         tree8("CRPS")
     );
     let port_body = "  S[lid] = t.s; NF[lid] = t.nf; OT[lid] = t.ot; CRPS[lid] = t.crps; workgroupBarrier();\n\
-        \x20 for (var step = 128u; step > 0u; step = step >> 1u) { if (lid < step) { S[lid] += S[lid + step]; NF[lid] += NF[lid + step]; if (dfl_ot_w > 0.0) { OT[lid] = add_split(OT[lid], OT[lid + step]); } if (dfl_crps_w > 0.0) { CRPS[lid] += CRPS[lid + step]; } } workgroupBarrier(); }\n\
+        \x20 for (var step = 128u; step > 0u; step >>= 1u) { if (lid < step) { S[lid] += S[lid + step]; NF[lid] += NF[lid + step]; if (dfl_ot_w > 0.0) { OT[lid] = add_split(OT[lid], OT[lid + step]); } if (dfl_crps_w > 0.0) { CRPS[lid] += CRPS[lid + step]; } } workgroupBarrier(); }\n\
         \x20 if (lid == 0u) { det_combine_finish(S[0], NF[0], OT[0], CRPS[0], dfl_ot_w, dfl_crps_w); }\n";
     wg256_reduce(
         include_str!("../shaders/det_combine.wgsl"),
@@ -114,18 +110,15 @@ static BCE_FWD: KernelDef = KernelDef {
     source: Source::Generated(gen_bce_fwd),
 };
 fn gen_box(spec: &Spec) -> String {
-    let mode = spec.get_u32("MODE", 0);
-    let box_kind = spec.get_u32("BOX_KIND", 0);
-    let has_nwd = spec.get_bool("HAS_NWD");
-    let has_ot = spec.get_bool("HAS_OT") && spec.get_u32("R", 16) > 2;
-    let has_crps = spec.get_bool("HAS_CRPS");
-    let safe_split = spec.get_bool("SAFE_SPLIT");
-    let fwd = mode == 0;
-    let bwd = !fwd;
-    let rpiou = box_kind == 1;
-    let saeiou = box_kind == 2;
-    let ciou = !rpiou && !saeiou;
-    let split_jac = rpiou || saeiou;
+    let (fwd, box_kind) = (spec.get_u32("MODE", 0) == 0, spec.get_u32("BOX_KIND", 0));
+    let (bwd, rpiou, saeiou) = (!fwd, box_kind == 1, box_kind == 2);
+    let (ciou, split_jac) = (!rpiou && !saeiou, rpiou || saeiou);
+    let (has_nwd, has_ot, has_crps, safe_split) = (
+        spec.get_bool("HAS_NWD"),
+        spec.get_bool("HAS_OT") && spec.get_u32("R", 16) > 2,
+        spec.get_bool("HAS_CRPS"),
+        spec.get_bool("SAFE_SPLIT"),
+    );
     let eval = |tag: &str| match tag {
         "FWD" => fwd,
         "BWD" => bwd,
@@ -152,7 +145,7 @@ fn gen_box(spec: &Spec) -> String {
     let tmpl = include_str!("../shaders/det_box.wgsl");
     let mut out = common_prelude("");
     out.reserve(tmpl.len());
-    let mut stack: Vec<(bool, bool)> = Vec::new(); // (parent_active, branch_active)
+    let mut stack: Vec<(bool, bool)> = Vec::new();
     for line in tmpl.lines() {
         let trim = line.trim();
         if let Some(tag) = trim.strip_prefix("// @if ") {
@@ -172,28 +165,15 @@ fn gen_box(spec: &Spec) -> String {
     out
 }
 
+use Access::{Read as R, ReadWrite as RW};
 detect_kernel!(BCE_BWD, "det_bce_bwd", "det_bce_bwd.wgsl", [Read, Read, Read, Read, ReadWrite]);
-static BOX: KernelDef = KernelDef {
-    name: "det_box",
-    storage: &[
-        Access::Read,
-        Access::Read,
-        Access::Read,
-        Access::Read,
-        Access::ReadWrite,
-        Access::Read,
-        Access::Read,
-    ],
-    source: Source::Generated(gen_box),
-};
-static COMBINE: KernelDef = KernelDef {
-    name: "det_combine",
-    storage: &[Access::Read, Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::ReadWrite],
-    source: Source::Generated(gen_combine),
-};
+static BOX: KernelDef =
+    KernelDef { name: "det_box", storage: &[R, R, R, R, RW, R, R], source: Source::Generated(gen_box) };
+static COMBINE: KernelDef =
+    KernelDef { name: "det_combine", storage: &[R, R, R, R, RW, RW], source: Source::Generated(gen_combine) };
 static CANDIDATES: KernelDef = KernelDef {
     name: "det_candidates",
-    storage: &[Access::Read, Access::ReadWrite],
+    storage: &[R, RW],
     source: Source::Static(include_str!("../shaders/det_candidates.wgsl")),
 };
 detect_kernel!(DFL_STATS, "det_dfl_stats", "dfl_stats.wgsl", [Read, ReadWrite]);
@@ -265,6 +245,37 @@ pub struct DetectDesc {
 }
 
 impl DetectDesc {
+    pub(crate) const fn base(b: usize, a: usize, nc: usize) -> Self {
+        Self {
+            b,
+            a,
+            nc,
+            g: 0,
+            k: 0,
+            k2: 0,
+            reg_max: 16,
+            alpha: 0.5,
+            beta: 6.0,
+            eps: 1e-9,
+            min_box_size: 0.0,
+            eps_free: false,
+            tal_nwd_weight: 0.0,
+            mal_gamma: 0.0,
+            cls_loss_kind: 0,
+            cls_param0: 1.0,
+            cls_param1: 1.0,
+            box_nwd_weight: 0.0,
+            box_loss_kind: 0,
+            rpiou_beta: 0.5,
+            rpiou_kappa: 2.0,
+            rpiou_delta: 0.5,
+            dfl_ot_weight: 0.0,
+            dfl_crps_weight: 0.0,
+            box_gain: 0.0,
+            dfl_gain: 0.0,
+        }
+    }
+
     /// Word offset of the gt boxes in `meta`.
     pub fn gt_box_offset(&self) -> usize {
         3 * self.a
@@ -397,8 +408,8 @@ pub fn assign(
         &[d.eps, d.min_box_size, d.alpha, d.beta, d.tal_nwd_weight],
     );
     ctx.dispatch(&k, &[pd, cls_raw, meta, pick], &p, [d.g as u32, d.b as u32, 1])?;
-    let p = push_uz(Params::new(), &[d.slots(), d.a, d.g, ba])?;
-    let sgrid = ctx.grid_1d(d.slots() as u64, 256)?;
+    let (p, sgrid) =
+        (push_uz(Params::new(), &[d.slots(), d.a, d.g, ba])?, ctx.grid_1d(d.slots() as u64, 256)?);
     for mode in 0..2 {
         let k = ctx.kernel(&OWNER, Spec::new().u32("MODE", mode).u32("K", d.k as u32))?;
         ctx.dispatch(&k, &[pick, own], &p, sgrid)?;
@@ -486,7 +497,7 @@ pub fn box_terms(
     )?;
     let p = push_f(
         push_uz(Params::new(), &[d.slots(), d.a, d.g, d.gt_box_offset()])?
-            .f(d.reg_max as f32 - 1.0 - 0.01)
+            .f(d.reg_max as f32 - 1.01)
             .f(d.box_nwd_weight)
             .u(d.box_loss_kind),
         &[
@@ -610,32 +621,12 @@ mod tests {
 
     fn desc(k: usize) -> DetectDesc {
         DetectDesc {
-            b: 1,
-            a: 100,
-            nc: 2,
             g: 1,
             k,
-            k2: 0,
-            reg_max: 16,
-            alpha: 0.5,
-            beta: 6.0,
-            eps: 1e-9,
             min_box_size: 16.0,
-            eps_free: false,
-            tal_nwd_weight: 0.0,
-            mal_gamma: 0.0,
-            cls_loss_kind: 0,
-            cls_param0: 1.0,
-            cls_param1: 1.0,
-            box_nwd_weight: 0.0,
-            box_loss_kind: 0,
-            rpiou_beta: 0.5,
-            rpiou_kappa: 2.0,
-            rpiou_delta: 0.5,
-            dfl_ot_weight: 0.0,
-            dfl_crps_weight: 0.0,
             box_gain: 7.5,
             dfl_gain: 1.5,
+            ..DetectDesc::base(1, 100, 2)
         }
     }
 
@@ -648,83 +639,39 @@ mod tests {
             assert_eq!(wg, want, "k {k}, {storage} bytes");
             assert!(wg * k * 12 + wg * 12 <= storage as usize);
         }
-        for k in 1..=MAX_TOPK {
-            assert!(desc(k).topk_spec(16 * 1024).is_ok(), "k {k}");
-        }
+        (1..=MAX_TOPK).for_each(|k| assert!(desc(k).topk_spec(16 * 1024).is_ok(), "k {k}"));
     }
 
     #[test]
     fn gen_box_specializes_all_combinations_without_4r_arrays() {
-        for mode in [0u32, 1] {
-            for box_kind in [0u32, 1, 2] {
-                for has_nwd in [false, true] {
-                    for has_ot in [false, true] {
-                        for has_crps in [false, true] {
-                            for safe_split in [false, true] {
-                                let spec = Spec::new()
-                                    .u32("R", 16)
-                                    .u32("K", 10)
-                                    .u32("MODE", mode)
-                                    .u32("BOX_KIND", box_kind)
-                                    .bool("HAS_NWD", has_nwd)
-                                    .bool("HAS_OT", has_ot)
-                                    .bool("HAS_CRPS", has_crps)
-                                    .bool("SAFE_SPLIT", safe_split);
-                                let src = gen_box(&spec);
-                                assert!(
-                                    !src.contains("// @if")
-                                        && !src.contains("// @else")
-                                        && !src.contains("// @endif"),
-                                    "unprocessed directive"
-                                );
-                                assert!(!src.contains("4u * R>"), "must not allocate 4*R local arrays");
-                                if !has_ot {
-                                    assert!(
-                                        !src.contains("ot_softplus_split")
-                                            && !src.contains("ot_sigmoid_split")
-                                    );
-                                }
-                                if !has_crps {
-                                    assert!(!src.contains("crps_g"));
-                                }
-                                if !has_ot && !has_crps {
-                                    assert!(!src.contains("p_side"));
-                                }
-                                if box_kind == 1 && !safe_split {
-                                    assert!(!src.contains("rpiou_edge_split"));
-                                }
-                            }
-                        }
-                    }
+        let no_dirs = |s: &str| !s.contains("// @if") && !s.contains("// @else") && !s.contains("// @endif");
+        let base = |r, mode, bk| Spec::new().u32("R", r).u32("K", 10).u32("MODE", mode).u32("BOX_KIND", bk);
+        for mode in 0u32..2 {
+            for box_kind in 0u32..3 {
+                for mask in 0u8..16 {
+                    let (nwd, ot, crps, ss) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0);
+                    let src = gen_box(
+                        &base(16, mode, box_kind)
+                            .bool("HAS_NWD", nwd)
+                            .bool("HAS_OT", ot)
+                            .bool("HAS_CRPS", crps)
+                            .bool("SAFE_SPLIT", ss),
+                    );
+                    assert!(no_dirs(&src) && !src.contains("4u * R>"));
+                    assert!(ot || (!src.contains("ot_softplus_split") && !src.contains("ot_sigmoid_split")));
+                    assert!((crps || !src.contains("crps_g")) && (ot || crps || !src.contains("p_side")));
+                    assert!(box_kind != 1 || ss || !src.contains("rpiou_edge_split"));
                 }
             }
-        }
-        // R = 2 suppresses OT even when HAS_OT is requested, stripping OT helpers and per-side OT arrays.
-        for mode in [0u32, 1] {
-            let r2_ot = gen_box(
-                &Spec::new()
-                    .u32("R", 2)
-                    .u32("K", 10)
-                    .u32("MODE", mode)
-                    .u32("BOX_KIND", 0)
-                    .bool("HAS_OT", true),
-            );
-            assert!(!r2_ot.contains("// @if") && !r2_ot.contains("// @else") && !r2_ot.contains("// @endif"));
+            let r2 = gen_box(&base(2, mode, 0).bool("HAS_OT", true));
             assert!(
-                !r2_ot.contains("ot_softplus_split")
-                    && !r2_ot.contains("ot_sigmoid_split")
-                    && !r2_ot.contains("ot_tmp")
-                    && !r2_ot.contains("ot_r")
-                    && !r2_ot.contains("p_side")
+                no_dirs(&r2)
+                    && ["ot_softplus_split", "ot_sigmoid_split", "ot_tmp", "ot_r", "p_side"]
+                        .iter()
+                        .all(|t| !r2.contains(t))
             );
         }
-        // Legacy precompile spec with only R/K/MODE still generates cleanly.
         let legacy = gen_box(&Spec::new().u32("R", 16).u32("K", 10).u32("MODE", 0));
-        assert!(
-            legacy.contains("fn main(")
-                && !legacy.contains("// @if")
-                && !legacy.contains("// @else")
-                && !legacy.contains("// @endif")
-        );
+        assert!(legacy.contains("fn main(") && no_dirs(&legacy));
     }
 }
