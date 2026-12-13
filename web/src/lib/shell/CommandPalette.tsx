@@ -3,6 +3,7 @@ import Search from '$icons/search';
 import X from '$icons/x';
 import { bindable, computed, css, Dynamic, effect, For, Index, onCleanup, signal, untrack, type Signal } from 'fw';
 import { ApiError, hub } from '$lib/api/index';
+import { runPool } from '$lib/api/share';
 import type { Bench, BenchLoop, Dataset, LabelJob, Model, Run } from '$lib/api/types';
 import { hasCloud } from '$lib/cloud';
 import { LABEL_FEATURE } from '$lib/label';
@@ -82,14 +83,11 @@ function createPaletteData(opts: { open: () => boolean; isDialogOpen: () => bool
     untrack(() => {
       markPending('loops');
       const perBench: BenchLoop[][] = Array.from({ length: list.length }, () => []);
-      let anyFailed = false, idx = 0;
-      Promise.all(Array.from({ length: Math.min(6, list.length) }, async () => {
-        while (idx < list.length && !ctrl.signal.aborted && opts.isDialogOpen()) {
-          const myIdx = idx++;
-          try { const res = await api.benchLoops(list[myIdx]!.id, ctrl.signal); if (!ctrl.signal.aborted) perBench[myIdx] = res; }
-          catch (err) { if (!ctrl.signal.aborted && !isUnsupported(err)) anyFailed = true; }
-        }
-      })).then(() => {
+      let anyFailed = false;
+      void runPool(list, 6, async (b, i) => {
+        try { const res = await api.benchLoops(b.id, ctrl.signal); if (!ctrl.signal.aborted) perBench[i] = res; }
+        catch (err) { if (!ctrl.signal.aborted && !isUnsupported(err)) anyFailed = true; }
+      }, () => ctrl.signal.aborted || !opts.isDialogOpen()).then(() => {
         if (opts.isDialogOpen() && hub.epoch === epoch && openSeq === seq && !ctrl.signal.aborted) (loops.set(perBench.flat()), settlePending('loops', anyFailed));
       });
     });

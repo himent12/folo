@@ -211,5 +211,13 @@ function same(prev: unknown, next: unknown): unknown {
   return next;
 }
 
+/** Runs `task` over `items` with at most `concurrency` in flight, stopping early when `stop()` returns true. */
+export async function runPool<T>(items: readonly T[], concurrency: number, task: (item: T, index: number) => Promise<void>, stop?: () => boolean): Promise<void> {
+  let idx = 0;
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (idx < items.length && !stop?.()) { const i = idx++; await task(items[i]!, i); }
+  }));
+}
+
 /** Structurally reuses equal plain-object/array subtrees from `prev` (returns `prev` if deeply equal). */
 export const reuse = <T>(prev: T, next: T): T => same(prev, next) as T;

@@ -48,7 +48,7 @@ export function detectorInfoBadge(info: DetectorInfo | null | undefined): string
   return parts.length ? parts.join(' · ') : null;
 }
 
-const BUILD_WASM_HINT = 'scripts/build-wasm.sh (or scripts\\build-wasm.ps1)';
+export const BUILD_WASM_HINT = 'scripts/build-wasm.sh (or scripts\\build-wasm.ps1)';
 export const NO_WASM = 'This build of Studio does not include the in-browser runtime.';
 export const hasWebGpu = (): boolean => typeof navigator !== 'undefined' && 'gpu' in navigator;
 export const PHASE_TEXT: Record<Phase, string> = {
@@ -57,7 +57,7 @@ export const PHASE_TEXT: Record<Phase, string> = {
 };
 
 let wasm: Promise<WasmModule> | null = null;
-function loadWasm(): Promise<WasmModule> {
+export function loadFoloWasm(): Promise<WasmModule> {
   if (!wasm) {
     const p = (async () => {
       let m: WasmModule;
@@ -139,7 +139,7 @@ export class BrowserEngine {
     if (meta) (predMetaMap.set(to, meta), predInfoVersion.set((v) => v + 1));
   }
 
-  constructor(readonly load: () => Promise<WasmModule> = loadWasm, readonly decode: (image: Blob) => Promise<ImageData> = toImageData) {}
+  constructor(readonly load: () => Promise<WasmModule> = loadFoloWasm, readonly decode: (image: Blob) => Promise<ImageData> = toImageData) {}
 
   #setPhase(phase: Phase, seq: number, signal?: AbortSignal) { if (seq === this.#requestSeq && !signal?.aborted) this.phase = phase; }
   clearImageCache() { this.#lastImage = null; resetDecodeCanvas(); }

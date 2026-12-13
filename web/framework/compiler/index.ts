@@ -59,7 +59,7 @@ export function fw(options: FwOptions = {}): Plugin {
       if (id.startsWith(ICON)) {
         const name = id.slice(ICON.length);
         icons ??= JSON.parse(read(fileURLToPath(new URL('../icons/lucide.json', import.meta.url)), 'utf8')) as Record<string, unknown>;
-        if (icons[name] === undefined) throw new Error(`fw: the lucide icon "${name}" is not vendored: run \`node framework/tools/icons.mjs --add\``);
+        if (!Object.hasOwn(icons, name)) throw new Error(`fw: the lucide icon "${name}" is not vendored: run \`node framework/tools/icons.mjs --add\``);
         return `import { createIcon } from 'fw/icon';\nexport default /*#__PURE__*/ createIcon(${JSON.stringify(icons[name])});\n`;
       }
       if (!id.endsWith(CSS_QUERY)) return undefined;

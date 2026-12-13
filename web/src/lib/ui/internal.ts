@@ -30,6 +30,12 @@ export function isOccludedByDialog(el: Node | null | undefined): boolean {
   return !!top && (!el || !top.contains(el));
 }
 
+export function hasOpenPopover(excludeTooltip = false): boolean {
+  if (document.querySelector('.info-pop.open')) return true;
+  try { return !!document.querySelector(excludeTooltip ? '[popover]:not([role="tooltip"]):popover-open' : '[popover]:popover-open'); }
+  catch { return false; }
+}
+
 export function rafResize(node: HTMLElement, onUpdate: () => void) {
   let raf = 0, destroyed = false;
   const schedule = () => {

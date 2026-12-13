@@ -2,9 +2,9 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { flush } from 'fw';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api/client';
-import { fireFocus, fireKey, firePointer, hostEl, makeRect, mountUi, onTeardown, teardownUi } from './testHelpers.testing';
+import { createTestScope, fireFocus, fireKey, firePointer, makeRect } from '../../../framework/testing';
 import Toaster from './Toaster';
 import { boundsFor, placeTip, tooltip, type TooltipOptions } from './tooltip';
 
@@ -12,7 +12,10 @@ const flyState = vi.hoisted(() => ({ duration: 0 }));
 vi.mock('fw', async (orig) => ({ ...(await orig<typeof import('fw')>()), fly: () => (flyState.duration ? { duration: flyState.duration } : {}) }));
 import { errorDetail, humanHint, toast, TOAST_MS } from './toast';
 
-afterEach(() => { flyState.duration = 0; teardownUi(); });
+const { defer: onTeardown, hostEl, mount: mountUi, reset: teardownUi, stubAnimate } = createTestScope({
+  autoAfterEach: true, autoFlush: true, restoreMocks: true,
+  afterMocks: () => { flyState.duration = 0; for (const t of [...toast.items]) toast.dismiss(t.id); toast.hold(false); },
+});
 
 describe('tooltip', () => {
   const attach = (el: HTMLElement, opts: TooltipOptions) => { const t = tooltip(el, opts); onTeardown(() => t.destroy()); return t; };
@@ -72,11 +75,6 @@ describe('toast & Toaster', () => {
   const focusClose = (sel = '.toast .close', from: EventTarget | null = null) => {
     const close = document.querySelector<HTMLButtonElement>(sel)!; close.focus(); fireFocus(close, 'focusin', from); return close;
   };
-  const stubOutro = (row: HTMLElement) => {
-    const anims: { onfinish: (() => void) | null; cancel(): void; finished: Promise<void>; currentTime: number }[] = [];
-    row.animate = (() => { const a = { onfinish: null as (() => void) | null, cancel() {}, finished: Promise.resolve(), currentTime: 0 }; anims.push(a); return a; }) as unknown as typeof row.animate;
-    return anims;
-  };
 
   it('strips agent hints, preserves focus across dismissal/outro, expires by tone, deduplicates, pauses on hover, and syncs --toast-h', async () => {
     expect([
@@ -108,7 +106,7 @@ describe('toast & Toaster', () => {
     toast.error(new Error('boom'), 'Err'); flush();
     expect([...document.querySelectorAll('.toast')].map((t) => t.getAttribute('role'))).toEqual(['status', 'alert']);
     expect(toastH()).toBe('86px');
-    const row = document.querySelector<HTMLLIElement>(`[data-toast="${id}"]`)!, anims = stubOutro(row);
+    const row = document.querySelector<HTMLLIElement>(`[data-toast="${id}"]`)!, anims = stubAnimate(row);
     focusClose(`[data-toast="${id}"] .close`, field);
     toast.clear('op'); flush();
     expect([row.isConnected, document.activeElement === field]).toEqual([true, true]);

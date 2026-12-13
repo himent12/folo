@@ -26,7 +26,7 @@ import { image, splitOffset, type MockDatasetSpec } from './datasets';
 import { resolveAvailableAgent } from './label';
 import { conditionBoxes, renderCondition, renderImage } from './render';
 import { hash, rng } from './rng';
-import { badBody, badConfig, conflict, EventHub, hex, iso, matchDetections, MIN, mustFind, pageSlice, r4, SEC, UrlCache } from './util';
+import { badBody, badConfig, checkInt, conflict, EventHub, hex, iso, matchDetections, MIN, mustFind, pageSlice, r4, SEC, UrlCache } from './util';
 
 export { OPEN_BOXES_MAX, setOpenBoxesMax } from './benchData';
 export type { MBench, MEntry, MLoop } from './benchData';
@@ -206,11 +206,11 @@ export class MockBench {
     return this.#state.entries.find((x) => x.id === s.entryId)?.end?.at ?? null;
   }
 
+  #end = (l: MLoop, status: MEnd['status'], at: number, error: string | null = null, hint: string | null = null) => { l.end = { status, at, error, hint }; l.step = null; };
   #advanceLoop(l: MLoop, b: MBench, now: number) {
     if (l.end) return;
-    const end = (status: MEnd['status'], at: number, error: string | null = null, hint: string | null = null) => { l.end = { status, at, error, hint }; l.step = null; };
     const tell = () => { this.#emitLoop(b, l); };
-    if (l.stopAt !== null && l.stopAt <= now) { end('stopped', l.stopAt); return tell(); }
+    if (l.stopAt !== null && l.stopAt <= now) { this.#end(l, 'stopped', l.stopAt); return tell(); }
     const s = l.step;
     if (!s) {
       const fp = fingerprintOf(b);
@@ -226,42 +226,37 @@ export class MockBench {
     if (at === null || at > now) return;
     if (s.phase === 'benchmarking') {
       const e = this.#state.entries.find((x) => x.id === s.entryId);
-      if (e?.end?.status !== 'done') { end('failed', at, `The benchmark entry of ${l.generations[s.gen]?.model_name ?? 'the model'} did not finish (${e?.end?.status ?? 'gone'}).`, 'Start the loop again.'); return tell(); }
+      if (e?.end?.status !== 'done') { this.#end(l, 'failed', at, `The benchmark entry of ${l.generations[s.gen]?.model_name ?? 'the model'} did not finish (${e?.end?.status ?? 'gone'}).`, 'Start the loop again.'); return tell(); }
       this.#fillGen(l, s.gen, e);
       this.#afterBenchmark(l, at);
     } else if (s.phase === 'labeling') {
-      const teacher = l.generations[s.gen - 1]!;
-      const te = this.#state.entries.find((x) => x.id === teacher.entry_id);
+      const teacher = l.generations[s.gen - 1]!, te = this.#state.entries.find((x) => x.id === teacher.entry_id);
       const threshold = l.config.min_confidence ?? te?.result?.self_labeling.threshold ?? null;
-      if (threshold === null) { const why = noThresholdError(teacher.model_name ?? l.teacher.name); end('failed', at, why.error, why.hint); return tell(); }
-      const imgs = l.pool.images - l.pool.excluded;
-      const kept = poolLabels(imgs, te?.result ? labelsPerImage(te.result, te.images, threshold) : 0, `${l.id}:${s.gen}`);
-      if (kept.labeled < MIN_LABELED_IMAGES) { const why = starvedError(teacher.model_name ?? l.teacher.name, kept.boxes, kept.labeled, imgs, threshold); end('failed', at, why.error, why.hint); return tell(); }
+      if (threshold === null) { const why = noThresholdError(teacher.model_name ?? l.teacher.name); this.#end(l, 'failed', at, why.error, why.hint); return tell(); }
+      const imgs = l.pool.images - l.pool.excluded, kept = poolLabels(imgs, te?.result ? labelsPerImage(te.result, te.images, threshold) : 0, `${l.id}:${s.gen}`);
+      if (kept.labeled < MIN_LABELED_IMAGES) { const why = starvedError(teacher.model_name ?? l.teacher.name, kept.boxes, kept.labeled, imgs, threshold); this.#end(l, 'failed', at, why.error, why.hint); return tell(); }
       l.generations[s.gen]!.labels = { threshold, images: imgs, labeled_images: kept.labeled, boxes: kept.boxes, excluded: l.pool.excluded, dataset_id: `ds_${hex(hash(`${l.id}:${s.gen}:ds`))}` };
       l.generations[s.gen]!.run_id = `run_${hex(hash(`${l.id}:${s.gen}:run`))}`;
       l.step = { gen: s.gen, phase: 'training', at, entryId: null };
     } else {
       const [g, prev] = [l.generations[s.gen]!, l.generations[s.gen - 1]!];
-      g.model_id = `m_${hex(hash(`${l.id}:${s.gen}:model`))}`;
-      g.model_name = studentName(l.name, s.gen);
+      g.model_id = `m_${hex(hash(`${l.id}:${s.gen}:model`))}`; g.model_name = studentName(l.name, s.gen);
       const skill: Skill = { ...(this.#state.entries.find((x) => x.id === prev.entry_id)?.skill ?? l.teacher.skill), map: (prev.map50_95 ?? l.teacher.skill.map) + (l.gains[s.gen - 1] ?? 0.01) };
       const e = this.#loopEntry(l, b, g.model_name, g.model_id, l.student, skill, at);
-      g.entry_id = e.id;
-      l.step = { gen: s.gen, phase: 'benchmarking', at, entryId: e.id };
+      g.entry_id = e.id; l.step = { gen: s.gen, phase: 'benchmarking', at, entryId: e.id };
     }
     tell();
   }
 
   #afterBenchmark(l: MLoop, at: number) {
     const s = l.step!;
-    if (s.gen >= (l.config.generations ?? 1)) { l.end = { status: 'done', at, error: null, hint: null }; l.step = null; return; }
+    if (s.gen >= (l.config.generations ?? 1)) return this.#end(l, 'done', at);
     l.generations.push(emptyGen(s.gen + 1));
     l.step = { gen: s.gen + 1, phase: 'labeling', at, entryId: null };
     const te = this.#state.entries.find((x) => x.id === l.generations[s.gen]?.entry_id);
     if (l.config.min_confidence == null && te?.result && te.result.self_labeling.threshold === null) {
       const why = noThresholdError(l.generations[s.gen]?.model_name ?? l.teacher.name);
-      l.end = { status: 'failed', at, error: why.error, hint: why.hint };
-      l.step = null;
+      this.#end(l, 'failed', at, why.error, why.hint);
     }
   }
 
@@ -292,9 +287,7 @@ export class MockBench {
   }
   #checkPlan(plan: BenchPlan) { const e = planError(plan, CONDITIONS); if (e) throw badBody(`field \`plan\`: ${e}`); }
   #checkSeed(seed: number, field = 'seed') { if (!Number.isSafeInteger(seed) || seed < 0) throw badBody(`field \`${field}\`: a whole number from 0 to ${SEED_MAX}`); }
-  #checkInt(val: number, lo: number, hi: number, field: string, suffix = '') {
-    if (!Number.isInteger(val) || val < lo || val > hi) throw badBody(`field \`${field}\`: ${lo} to ${hi}${suffix}`);
-  }
+  #checkInt = (val: number, lo: number, hi: number, field: string, suffix = '') => checkInt(val, lo, hi, `field \`${field}\`: ${lo} to ${hi}${suffix}`);
   #checkCondition(condition: string | undefined, severity: number | undefined) {
     if (condition === undefined && severity === undefined) return;
     if (condition === undefined || severity === undefined) throw new ApiError(400, 'invalid_query', '`condition` and `severity` go together');

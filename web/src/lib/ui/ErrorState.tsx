@@ -31,7 +31,7 @@ const GONE: Record<string, { noun: string; list?: { label: string; path: string 
 };
 
 export const goneOf = (error: unknown): (typeof GONE)[string] | null =>
-  error instanceof ApiError && error.status === 404 ? (GONE[error.code] ?? null) : null;
+  error instanceof ApiError && error.status === 404 && Object.hasOwn(GONE, error.code) ? GONE[error.code]! : null;
 
 const LISTS: Record<string, [all: string, one: string]> = {
   runs: ['runs', 'this run'], models: ['models', 'this model'], datasets: ['datasets', 'this dataset'],
@@ -55,7 +55,10 @@ export function readOf(request: string | undefined): string | null {
   const m = /^GET \/api\/(.+)$/.exec(request ?? '');
   if (!m) return null;
   const parts = m[1]!.split('/'), last = parts[parts.length - 1]!, before = parts[parts.length - 2];
-  return LISTS[last]?.[0] ?? (before ? LISTS[before]?.[1] : undefined) ?? PARTS[last] ?? `the ${last.replace(/[-_]/g, ' ')}`;
+  return (Object.hasOwn(LISTS, last) ? LISTS[last]![0] : undefined)
+    ?? (before && Object.hasOwn(LISTS, before) ? LISTS[before]![1] : undefined)
+    ?? (Object.hasOwn(PARTS, last) ? PARTS[last] : undefined)
+    ?? `the ${last.replace(/[-_]/g, ' ')}`;
 }
 
 export interface ErrorStateProps { error: unknown; retry?: () => void; title?: string; compact?: boolean; featured?: boolean; actions?: JSX.Element; hint?: string; }

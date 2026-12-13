@@ -1,7 +1,7 @@
 // In-browser mock of the Studio API (`?mock=1`): training runs, agent labeling, vision benchmarks, and inference.
 // Extends `./server` (scenarios, throughput, shared state, system, datasets, models, cloud compute).
 
-import { ApiError, type Api, type BenchEventHandlers, type LabelEventHandlers, type RunEventHandlers, type WorldEventHandlers } from '../client';
+import { ApiError, type Api, type BenchEventHandlers, type LabelEventHandlers, type RunEventHandlers, type WeightsFormat, type WorldEventHandlers } from '../client';
 import type {
   Bench, BenchCatalog, BenchDesign, BenchEntry, BenchEntryImagePage, BenchEntryImagesQuery, BenchImageOptions,
   BenchImagePage, BenchImagesQuery, BenchLoop, BenchPrediction, BenchResult, Box, CliCommand, CloudConnection,
@@ -25,7 +25,7 @@ import { cloudLog, PROVIDERS, trainAt, type CloudTimeline } from './cloud';
 import { image, imageIndex, specs, toDataset, total, type MockDatasetSpec } from './datasets';
 import { mockAgents } from './label';
 import { hash, rng } from './rng';
-import { EventHub, hex, imageSize, inventBoxes, iso, predictBoxes, r2, round, shortId, sleep, sliceLogs, withDuplicates, type Scored } from './util';
+import { badBody, badConfig, byCreatedDesc, checkInt, conflict, EventHub, hex, imageSize, inventBoxes, iso, mustFind, notImpl, predictBoxes, r2, round, shortId, sleep, sliceLogs, withDuplicates, type Scored } from './util';
 import {
   archInfo, cloudFinish, cloudOf, DEVICE, epochAt, epochLog, history, loopStart, optimizerSteps, progressAt,
   startLogs, stepAt, toRun, trainEnd, withResolved, type RunProfile,
@@ -64,34 +64,28 @@ export class MockApi extends MockServer implements Api {
     this.#hub.emit(id, (h) => h.log?.(line));
   }
 
-  #profile(id: string): RunProfile {
-    const p = this.state.runs.find((r) => r.id === id);
-    if (!p) throw new ApiError(404, 'run_not_found', `No run with id ${id}.`);
-    return p;
-  }
-
-  #withWeights(c: TrainConfig): TrainConfig {
-    return c.weights ? { ...c, arch: this.findModel(c.weights).arch } : c;
-  }
+  #profile = (id: string): RunProfile => mustFind(this.state.runs, (r) => r.id === id, 'run_not_found', `No run with id ${id}.`);
+  #withWeights = (c: TrainConfig): TrainConfig => (c.weights ? { ...c, arch: this.findModel(c.weights).arch } : c);
 
   #refuseAmp(c: TrainConfig) {
     if (!c.amp) return;
     const caps = this.capabilities();
     if (c.device !== 'cpu' && caps.amp.available) return;
-    const reason =
-      c.device === 'cpu'
-        ? 'mixed-precision training (amp) needs a GPU with tensor cores (f16 cooperative matrices): the run is on the CPU; train without amp (f32), or on such a GPU'
-        : (caps.amp.reason ?? 'mixed-precision training (amp) is not available on this server');
+    const reason = c.device === 'cpu'
+      ? 'mixed-precision training (amp) needs a GPU with tensor cores (f16 cooperative matrices): the run is on the CPU; train without amp (f32), or on such a GPU'
+      : (caps.amp.reason ?? 'mixed-precision training (amp) is not available on this server');
     throw new ApiError(501, 'not_supported', reason, AMP_HINT);
   }
 
-  #noDevice(device: string): ApiError {
-    const gpus = this.gpus();
-    return new ApiError(
-      404, 'device_not_found',
-      `device ${device} is not available: this machine has no such GPU; FOLO can use ${['cpu', ...gpus.map((g) => `gpu:${g.ordinal}`)].join(', ')}`,
-      `this machine has ${gpus.map((g) => `gpu:${g.ordinal} (${g.name}, ${g.backend})`).join(', ')}, cpu; use device \`auto\` (the GPU when there is one) or \`cpu\``,
-    );
+  #checkGpu(device: string) {
+    const gpu = /^gpu:(\d+)$/.exec(device), gpus = gpu ? this.gpus() : null;
+    if (gpu && !gpus!.some((g) => g.ordinal === Number(gpu[1]))) {
+      throw new ApiError(
+        404, 'device_not_found',
+        `device ${device} is not available: this machine has no such GPU; FOLO can use ${['cpu', ...gpus!.map((g) => `gpu:${g.ordinal}`)].join(', ')}`,
+        `this machine has ${gpus!.map((g) => `gpu:${g.ordinal} (${g.name}, ${g.backend})`).join(', ')}, cpu; use device \`auto\` (the GPU when there is one) or \`cpu\``,
+      );
+    }
   }
 
   #cli(c: TrainConfig): CliCommand {
@@ -158,15 +152,8 @@ export class MockApi extends MockServer implements Api {
 
   // ---------- runs ----------
 
-  runs(): Promise<Run[]> {
-    return this.call(() => {
-      const now = Date.now();
-      return this.state.runs.map((p) => this.#toRun(p, now)).sort((a, b) => b.created.localeCompare(a.created));
-    });
-  }
-
+  runs(): Promise<Run[]> { return this.call(() => { const now = Date.now(); return this.state.runs.map((p) => this.#toRun(p, now)).sort(byCreatedDesc); }); }
   run(id: string): Promise<Run> { return this.call(() => this.#toRun(this.#profile(id), Date.now())); }
-
   runCli(id: string): Promise<CliCommand> {
     return this.call(() => {
       if (this.scenario === 'no-throughput') throw this.noRoute(`GET /api/runs/${id}/cli`);
@@ -177,30 +164,23 @@ export class MockApi extends MockServer implements Api {
   createRun(body: TrainConfig, opts?: CreateRunOptions): Promise<Run> {
     return this.call(() => {
       const ds = this.spec(body.dataset_id);
-      if ([...body.name].length > 64) throw new ApiError(400, 'invalid_config', 'name: must be at most 64 characters');
+      if ([...body.name].length > 64) throw badConfig('name: must be at most 64 characters');
       const maxPreemptRetries = opts?.max_preempt_retries;
       if (maxPreemptRetries !== undefined) {
-        if (!body.compute) throw new ApiError(400, 'invalid_config', 'max_preempt_retries is only valid for cloud runs (set `compute` alongside it)');
-        if (!Number.isInteger(maxPreemptRetries) || maxPreemptRetries < 0 || maxPreemptRetries > MAX_PREEMPT_RETRIES)
-          throw new ApiError(400, 'invalid_config', `max_preempt_retries must be in 0..=${MAX_PREEMPT_RETRIES}, got ${maxPreemptRetries}`);
+        if (!body.compute) throw badConfig('max_preempt_retries is only valid for cloud runs (set `compute` alongside it)');
+        checkInt(maxPreemptRetries, 0, MAX_PREEMPT_RETRIES, `max_preempt_retries must be in 0..=${MAX_PREEMPT_RETRIES}, got ${maxPreemptRetries}`, badConfig);
       }
-      const c = this.#withWeights(body);
-      const cloud = this.#compute(c);
+      const c = this.#withWeights(body), cloud = this.#compute(c);
       if (cloud) return this.#createCloudRun(c, ds, cloud, maxPreemptRetries);
       if (this.scenario === 'gpu-unplugged' && c.device === 'gpu:1') this.state.unplugged = true;
-      const gpu = /^gpu:(\d+)$/.exec(c.device);
-      if (gpu && !this.gpus().some((g) => g.ordinal === Number(gpu[1]))) throw this.#noDevice(c.device);
+      this.#checkGpu(c.device);
       if (c.head !== undefined && c.head !== 'o2m' && c.head !== 'o2o')
-        throw new ApiError(400, 'invalid_body', `field \`head\`: unknown variant \`${String(c.head)}\`, expected \`o2m\` or \`o2o\``);
+        throw badBody(`field \`head\`: unknown variant \`${String(c.head)}\`, expected \`o2m\` or \`o2o\``);
       if (c.amp && this.scenario === 'amp-refused') this.state.ampRefused = true;
       this.#refuseAmp(c);
-      const now = Date.now();
-      const id = shortId('run', c.name + now + this.state.nextId++);
+      const now = Date.now(), id = shortId('run', c.name + now + this.state.nextId++);
       const p = this.#makeProfile(c, ds, id, now, { startedAt: null, device: c.device === 'cpu' ? 'cpu (AMD Ryzen 9 7950X)' : DEVICE });
-      this.state.runs.unshift(p);
-      this.state.created.add(p.id);
-      this.state.queue.push(p.id);
-      this.schedule(now);
+      this.state.runs.unshift(p); this.state.created.add(p.id); this.state.queue.push(p.id); this.schedule(now);
       return this.#toRun(p, now);
     }, 300);
   }
@@ -209,8 +189,7 @@ export class MockApi extends MockServer implements Api {
     return this.call(() => {
       if (this.scenario === 'no-throughput') throw this.noRoute('POST /api/runs/estimate');
       const ds = this.spec(body.dataset_id);
-      const gpu = /^gpu:(\d+)$/.exec(body.device);
-      if (gpu && !this.gpus().some((g) => g.ordinal === Number(gpu[1]))) throw this.#noDevice(body.device);
+      this.#checkGpu(body.device);
       const c = this.#withWeights(body);
       if (!c.compute) this.#refuseAmp(c);
       const cloud = this.#compute(c, false);
@@ -222,35 +201,22 @@ export class MockApi extends MockServer implements Api {
     }, 120);
   }
 
-  resumeRun(id: string): Promise<Run> {
-    return this.call(() => {
-      this.#profile(id);
-      throw new ApiError(501, 'not_implemented', 'Resuming runs needs a real server.', 'Start folo serve without --mock to resume from checkpoints.');
-    }, 200);
-  }
+  resumeRun(id: string): Promise<Run> { return this.call(() => { this.#profile(id); throw notImpl('Resuming runs needs a real server.', 'Start folo serve without --mock to resume from checkpoints.'); }, 200); }
 
   stopRun(id: string): Promise<Run> {
     return this.call(() => {
-      const p = this.#profile(id);
-      const now = Date.now();
-      const { done, status } = progressAt(p, now);
-      if (status !== 'running' && status !== 'queued')
-        throw new ApiError(409, 'run_not_running', `Run ${p.name} is ${status}; only queued or running runs can be stopped.`);
+      const p = this.#profile(id), now = Date.now(), { done, status } = progressAt(p, now);
+      if (status !== 'running' && status !== 'queued') throw conflict('run_not_running', `Run ${p.name} is ${status}; only queued or running runs can be stopped.`);
       if (p.cloud) {
         p.cloud.endAt = Math.min(now, trainEnd(p));
         const end = cloudFinish({ ...p, cloud: p.cloud });
-        if (status === 'queued') {
-          p.startedAt = null;
-          p.neverStarted = true;
-        }
+        if (status === 'queued') { p.startedAt = null; p.neverStarted = true; }
         p.terminal = { status: 'stopped', atEpoch: done, at: end, stoppingUntil: end };
         return this.#toRun(p, now);
       }
       const waiting = status === 'queued';
       this.state.queue = this.state.queue.filter((x) => x !== p.id);
-      p.startedAt = loopStart(p, now);
-      p.loop = false;
-      p.neverStarted = waiting;
+      p.startedAt = loopStart(p, now); p.loop = false; p.neverStarted = waiting;
       p.terminal = waiting ? { status: 'stopped', atEpoch: 0, at: now } : { status: 'stopped', atEpoch: done, at: now + 1200, stoppingUntil: now + 1200 };
       return this.#toRun(p, now);
     });
@@ -258,10 +224,9 @@ export class MockApi extends MockServer implements Api {
 
   deleteRun(id: string): Promise<void> {
     return this.call(() => {
-      const p = this.#profile(id);
-      const status = progressAt(p, Date.now()).status;
+      const p = this.#profile(id), status = progressAt(p, Date.now()).status;
       if (!(status === 'queued' && !p.cloud) && ['queued', 'running', 'stopping'].includes(status))
-        throw new ApiError(409, 'run_active', `Run ${p.name} is ${status}.`, 'Stop it first.');
+        throw conflict('run_active', `Run ${p.name} is ${status}.`, 'Stop it first.');
       this.state.queue = this.state.queue.filter((x) => x !== id);
       this.state.runs = this.state.runs.filter((r) => r.id !== id);
     });
@@ -345,27 +310,13 @@ export class MockApi extends MockServer implements Api {
   }
 
   /** Shared SSE poll-loop setup for runs, labeling, and benchmark streams. */
-  #pollStream(
-    enabled: boolean,
-    intervalMs: number,
-    onConn: ((s: 'open' | 'reconnecting') => void) | undefined,
-    subscribe: () => () => void,
-    initial: () => void,
-    tick: (now: number) => void,
-  ): () => void {
+  #pollStream(enabled: boolean, intervalMs: number, onConn: ((s: 'open' | 'reconnecting') => void) | undefined, subscribe: () => () => void, initial: () => void, tick: (now: number) => void): () => void {
     if (this.scenario === 'loading' || this.scenario === 'error' || !enabled) {
       if (this.scenario === 'error') setTimeout(() => onConn?.('reconnecting'), 500);
       return () => {};
     }
     const unsub = subscribe();
-    const t0 = setTimeout(() => {
-      onConn?.('open');
-      try {
-        initial();
-      } catch {
-        // Deleted meanwhile.
-      }
-    }, 30);
+    const t0 = setTimeout(() => { onConn?.('open'); try { initial(); } catch { /* Deleted meanwhile. */ } }, 30);
     let dropped = false;
     const timer = setInterval(() => {
       if (this.scenario === 'stale' && Date.now() - this.state.t0 > STALE_AFTER) {
@@ -375,128 +326,81 @@ export class MockApi extends MockServer implements Api {
       }
       tick(Date.now());
     }, intervalMs);
-    return () => {
-      clearTimeout(t0);
-      clearInterval(timer);
-      unsub();
-    };
+    return () => { clearTimeout(t0); clearInterval(timer); unsub(); };
   }
 
   runEvents(id: string, h: RunEventHandlers): () => void {
     const p = this.state.runs.find((r) => r.id === id);
     if (!p && this.scenario !== 'loading' && this.scenario !== 'error') return () => {};
     const ds = p ? specs.find((s) => s.id === p.config.dataset_id) : undefined;
-    const place = () => {
-      const i = this.state.queue.indexOf(id);
-      return i < 0 ? null : { position: i + 1, waiting: this.state.queue.length };
-    };
+    const place = () => { const i = this.state.queue.indexOf(id); return i < 0 ? null : { position: i + 1, waiting: this.state.queue.length }; };
     const cloudKey = (c: RunCloud) => JSON.stringify([c.phase, c.instance_id, c.deadline, c.synced]);
-    let lastPlace = JSON.stringify(place());
-    let last = p ? progressAt(p, Date.now()) : { done: 0, status: 'queued' as const };
-    let lastStart = p ? loopStart(p, Date.now()) : 0;
-    let lastStep = p ? Math.floor(last.done * p.stepsPerEpoch) : 0;
-    let lastEpoch = Math.floor(last.done);
-    let lastCloud = p?.cloud ? cloudOf({ ...p, cloud: p.cloud }, Date.now()) : null;
-    let cloudSent = Date.now();
-    return this.#pollStream(
-      !!p,
-      100,
-      (s) => h.connection?.(s),
-      () => this.#hub.subscribe(id, h),
-      () => h.status?.({ status: last.status, error: p!.terminal?.error ?? null }),
-      (now) => {
-        this.schedule(now);
-        const q = place();
-        if (JSON.stringify(q) !== lastPlace) {
-          lastPlace = JSON.stringify(q);
-          if (q) h.queue?.(q);
-        }
-        const cur = progressAt(p!, now);
-        const start = loopStart(p!, now);
-        if (p!.loop && p!.startedAt !== null && start !== lastStart) {
-          lastStart = start;
-          lastStep = -1;
-          lastEpoch = 0;
-          h.status?.({ status: 'running', error: null });
-          for (const l of startLogs(p!, start, ds?.name ?? p!.config.dataset_id, ds?.splits.train ?? 0)) h.log?.(l);
-          h.reconnect?.();
-        }
-        if (cur.status === 'running') {
-          const step = Math.floor(cur.done * p!.stepsPerEpoch);
-          if (step !== lastStep) {
-            lastStep = step;
-            h.step?.(stepAt(p!, step));
-          }
-        }
-        if (cur.status !== 'queued') {
-          const ep = Math.floor(cur.done);
-          while (lastEpoch < ep) {
-            const e = epochAt(p!, lastEpoch++);
-            h.epoch?.(e);
-            for (const l of epochLog(p!, e, start)) h.log?.(l);
-          }
-        }
-        if (p!.cloud && lastCloud) {
-          const c = cloudOf({ ...p!, cloud: p!.cloud }, now);
-          const moved = c.progress?.done_bytes !== lastCloud.progress?.done_bytes && now - cloudSent >= 1000;
-          const billed = c.cost_usd !== lastCloud.cost_usd && now - cloudSent >= 60_000;
-          if (cloudKey(c) !== cloudKey(lastCloud) || moved || billed) {
-            lastCloud = c;
-            cloudSent = now;
-            h.cloud?.(c);
-          }
-        }
-        if (cur.status !== last.status)
-          h.status?.({ status: cur.status, error: p!.terminal?.error ?? null, ...(p!.terminal?.errorCode ? { error_code: p!.terminal.errorCode } : {}) });
-        if (cur.status === 'stopped' && last.status !== 'stopped')
-          h.log?.({ t: iso(now), level: 'warn', message: `stopped by user at epoch ${Math.floor(cur.done) + 1}; last checkpoint kept` });
-        last = cur;
-      },
-    );
+    const now0 = Date.now();
+    let last = p ? progressAt(p, now0) : { done: 0, status: 'queued' as const };
+    let [lastPlace, lastStart, lastStep, lastEpoch, lastCloud, cloudSent] = [
+      JSON.stringify(place()), p ? loopStart(p, now0) : 0, p ? Math.floor(last.done * p.stepsPerEpoch) : 0,
+      Math.floor(last.done), p?.cloud ? cloudOf({ ...p, cloud: p.cloud }, now0) : null, now0,
+    ];
+    return this.#pollStream(!!p, 100, (s) => h.connection?.(s), () => this.#hub.subscribe(id, h), () => h.status?.({ status: last.status, error: p!.terminal?.error ?? null }), (now) => {
+      this.schedule(now);
+      const q = place(), qk = JSON.stringify(q);
+      if (qk !== lastPlace) { lastPlace = qk; if (q) h.queue?.(q); }
+      const cur = progressAt(p!, now), start = loopStart(p!, now);
+      if (p!.loop && p!.startedAt !== null && start !== lastStart) {
+        [lastStart, lastStep, lastEpoch] = [start, -1, 0];
+        h.status?.({ status: 'running', error: null });
+        for (const l of startLogs(p!, start, ds?.name ?? p!.config.dataset_id, ds?.splits.train ?? 0)) h.log?.(l);
+        h.reconnect?.();
+      }
+      if (cur.status === 'running') { const step = Math.floor(cur.done * p!.stepsPerEpoch); if (step !== lastStep) { lastStep = step; h.step?.(stepAt(p!, step)); } }
+      if (cur.status !== 'queued') {
+        const ep = Math.floor(cur.done);
+        while (lastEpoch < ep) { const e = epochAt(p!, lastEpoch++); h.epoch?.(e); for (const l of epochLog(p!, e, start)) h.log?.(l); }
+      }
+      if (p!.cloud && lastCloud) {
+        const c = cloudOf({ ...p!, cloud: p!.cloud }, now);
+        const moved = c.progress?.done_bytes !== lastCloud.progress?.done_bytes && now - cloudSent >= 1000;
+        const billed = c.cost_usd !== lastCloud.cost_usd && now - cloudSent >= 60_000;
+        if (cloudKey(c) !== cloudKey(lastCloud) || moved || billed) { lastCloud = c; cloudSent = now; h.cloud?.(c); }
+      }
+      if (cur.status !== last.status) h.status?.({ status: cur.status, error: p!.terminal?.error ?? null, ...(p!.terminal?.errorCode ? { error_code: p!.terminal.errorCode } : {}) });
+      if (cur.status === 'stopped' && last.status !== 'stopped') h.log?.({ t: iso(now), level: 'warn', message: `stopped by user at epoch ${Math.floor(cur.done) + 1}; last checkpoint kept` });
+      last = cur;
+    });
   }
 
   // ---------- agent labeling ----------
+  #lbl = <T>(path: string, fn: (l: typeof this.state.label, now: number) => T | Promise<T>, latency?: number): Promise<T> =>
+    this.featureCall(this.labeling(), path, 'Agent labeling needs a real server.', 'Start folo serve without --mock to label images.', () => fn(this.state.label, Date.now()), latency);
 
-  async #labelCall<T>(path: string, fn: () => T | Promise<T>, latency?: number): Promise<T> {
-    return this.call(() => {
-      if (this.scenario === 'no-throughput') throw this.noRoute(path);
-      if (!this.labeling()) throw new ApiError(501, 'not_implemented', 'Agent labeling needs a real server.', 'Start folo serve without --mock to label images.');
-      return fn();
-    }, latency);
-  }
-
-  labelAgents(): Promise<LabelAgent[]> { return this.#labelCall('GET /api/label/agents', () => mockAgents(this.scenario === 'all-agents'), 80); }
-  labelJobs(): Promise<LabelJob[]> { return this.#labelCall('GET /api/label/jobs', () => this.state.label.jobs(Date.now())); }
-  labelJob(id: string): Promise<LabelJob> { return this.#labelCall(`GET /api/label/jobs/${id}`, () => this.state.label.job(id, Date.now())); }
-  createLabelJob(body: CreateLabelJob): Promise<LabelJob> { return this.#labelCall('POST /api/label/jobs', () => this.state.label.create(body, Date.now()), 300); }
-  updateLabelJob(id: string, body: UpdateLabelJob): Promise<LabelJob> { return this.#labelCall(`PUT /api/label/jobs/${id}`, () => this.state.label.update(id, body, Date.now())); }
-  deleteLabelJob(id: string): Promise<void> { return this.#labelCall(`DELETE /api/label/jobs/${id}`, () => this.state.label.delete(id, Date.now())); }
-  labelImages(jobId: string, q: LabelImagesQuery = {}): Promise<LabelImagePage> { return this.#labelCall(`GET /api/label/jobs/${jobId}/images`, () => this.state.label.images(jobId, q, Date.now()), 90); }
-  importLabelImages(jobId: string, path: string): Promise<LabelImagesAdded> { return this.#labelCall(`POST /api/label/jobs/${jobId}/images`, () => this.state.label.importPath(jobId, path, Date.now()), 500); }
-  updateLabelImage(jobId: string, imageId: string, boxes: Box[], expect?: string): Promise<LabelImage> { return this.#labelCall(`PUT /api/label/jobs/${jobId}/images/${imageId}`, () => this.state.label.updateImage(jobId, imageId, boxes, Date.now(), expect)); }
-  reviewLabelImage(jobId: string, imageId: string, reviewed: boolean, expect?: string): Promise<LabelImage> { return this.#labelCall(`PUT /api/label/jobs/${jobId}/images/${imageId}`, () => this.state.label.reviewImage(jobId, imageId, reviewed, Date.now(), expect)); }
-  deleteLabelImage(jobId: string, imageId: string): Promise<void> { return this.#labelCall(`DELETE /api/label/jobs/${jobId}/images/${imageId}`, () => this.state.label.deleteImage(jobId, imageId, Date.now())); }
-  startLabeling(jobId: string, body: StartLabeling): Promise<LabelJob> { return this.#labelCall(`POST /api/label/jobs/${jobId}/start`, () => this.state.label.start(jobId, body, Date.now()), 200); }
-  stopLabeling(jobId: string): Promise<LabelJob> { return this.#labelCall(`POST /api/label/jobs/${jobId}/stop`, () => this.state.label.stop(jobId, Date.now())); }
-  labelLogs(jobId: string, limit = 500): Promise<{ lines: LogLine[] }> { return this.#labelCall(`GET /api/label/jobs/${jobId}/logs`, () => this.state.label.logs(jobId, limit, Date.now()), 120); }
+  labelAgents(): Promise<LabelAgent[]> { return this.#lbl('GET /api/label/agents', () => mockAgents(this.scenario === 'all-agents'), 80); }
+  labelJobs(): Promise<LabelJob[]> { return this.#lbl('GET /api/label/jobs', (l, t) => l.jobs(t)); }
+  labelJob(id: string): Promise<LabelJob> { return this.#lbl(`GET /api/label/jobs/${id}`, (l, t) => l.job(id, t)); }
+  createLabelJob(body: CreateLabelJob): Promise<LabelJob> { return this.#lbl('POST /api/label/jobs', (l, t) => l.create(body, t), 300); }
+  updateLabelJob(id: string, body: UpdateLabelJob): Promise<LabelJob> { return this.#lbl(`PUT /api/label/jobs/${id}`, (l, t) => l.update(id, body, t)); }
+  deleteLabelJob(id: string): Promise<void> { return this.#lbl(`DELETE /api/label/jobs/${id}`, (l, t) => l.delete(id, t)); }
+  labelImages(jobId: string, q: LabelImagesQuery = {}): Promise<LabelImagePage> { return this.#lbl(`GET /api/label/jobs/${jobId}/images`, (l, t) => l.images(jobId, q, t), 90); }
+  importLabelImages(jobId: string, path: string): Promise<LabelImagesAdded> { return this.#lbl(`POST /api/label/jobs/${jobId}/images`, (l, t) => l.importPath(jobId, path, t), 500); }
+  updateLabelImage(jobId: string, imageId: string, boxes: Box[], expect?: string): Promise<LabelImage> { return this.#lbl(`PUT /api/label/jobs/${jobId}/images/${imageId}`, (l, t) => l.updateImage(jobId, imageId, boxes, t, expect)); }
+  reviewLabelImage(jobId: string, imageId: string, reviewed: boolean, expect?: string): Promise<LabelImage> { return this.#lbl(`PUT /api/label/jobs/${jobId}/images/${imageId}`, (l, t) => l.reviewImage(jobId, imageId, reviewed, t, expect)); }
+  deleteLabelImage(jobId: string, imageId: string): Promise<void> { return this.#lbl(`DELETE /api/label/jobs/${jobId}/images/${imageId}`, (l, t) => l.deleteImage(jobId, imageId, t)); }
+  startLabeling(jobId: string, body: StartLabeling): Promise<LabelJob> { return this.#lbl(`POST /api/label/jobs/${jobId}/start`, (l, t) => l.start(jobId, body, t), 200); }
+  stopLabeling(jobId: string): Promise<LabelJob> { return this.#lbl(`POST /api/label/jobs/${jobId}/stop`, (l, t) => l.stop(jobId, t)); }
+  labelLogs(jobId: string, limit = 500): Promise<{ lines: LogLine[] }> { return this.#lbl(`GET /api/label/jobs/${jobId}/logs`, (l, t) => l.logs(jobId, limit, t), 120); }
   async labelImageUrl(jobId: string, imageId: string, thumb?: number): Promise<string> { return this.state.label.imageUrl(jobId, imageId, thumb); }
 
   addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void): Promise<LabelImagesAdded> {
-    return this.#labelCall(`POST /api/label/jobs/${jobId}/images`, async () => {
-      const send = async (chunk: File[]) => {
-        const part = await this.state.label.upload(jobId, chunk, Date.now());
-        if (this.latency > 0) await sleep(this.latency * 2);
-        return part;
-      };
-      return (await uploadInChunks(files, send, onprogress)) ?? { added: [], skipped: [], job: this.state.label.job(jobId, Date.now()) };
+    return this.#lbl(`POST /api/label/jobs/${jobId}/images`, async (l) => {
+      const send = async (chunk: File[]) => { const part = await l.upload(jobId, chunk, Date.now()); if (this.latency > 0) await sleep(this.latency * 2); return part; };
+      return (await uploadInChunks(files, send, onprogress)) ?? { added: [], skipped: [], job: l.job(jobId, Date.now()) };
     });
   }
 
   createLabelDataset(jobId: string, body: LabelDatasetRequest): Promise<Dataset> {
-    return this.#labelCall(`POST /api/label/jobs/${jobId}/dataset`, () => {
-      const spec = this.state.label.dataset(jobId, body, this.state.datasets.map((d) => d.name), Date.now());
+    return this.#lbl(`POST /api/label/jobs/${jobId}/dataset`, (l, t) => {
+      const spec = l.dataset(jobId, body, this.state.datasets.map((d) => d.name), t);
       this.state.datasets.unshift(spec);
-      this.state.label.announce(jobId, Date.now());
+      l.announce(jobId, t);
       return toDataset(spec, this.state.t0, true);
     }, 700);
   }
@@ -506,7 +410,6 @@ export class MockApi extends MockServer implements Api {
   }
 
   // ---------- vision benchmarks ----------
-
   #benchState(): MockBench {
     if (!this.#benchSeeded) {
       this.#benchSeeded = true;
@@ -514,75 +417,59 @@ export class MockApi extends MockServer implements Api {
     }
     return this.state.bench;
   }
+  #bn = <T>(path: string, fn: (b: MockBench, now: number) => T | Promise<T>, latency?: number): Promise<T> =>
+    this.featureCall(this.benching(), path, 'Vision benchmarks need a real server.', 'Start folo serve without --mock to make benchmarks.', () => fn(this.#benchState(), Date.now()), latency);
 
-  async #benchCall<T>(path: string, fn: (b: MockBench) => T | Promise<T>, latency?: number): Promise<T> {
-    return this.call(() => {
-      if (this.scenario === 'no-throughput') throw this.noRoute(path);
-      if (!this.benching()) throw new ApiError(501, 'not_implemented', 'Vision benchmarks need a real server.', 'Start folo serve without --mock to make benchmarks.');
-      return fn(this.#benchState());
-    }, latency);
-  }
-
-  benchCatalog(): Promise<BenchCatalog> { return this.#benchCall('GET /api/bench/catalog', (b) => b.catalog(), 60); }
-  benches(): Promise<Bench[]> { return this.#benchCall('GET /api/bench/benchmarks', (b) => b.list(Date.now())); }
-  bench(id: string): Promise<Bench> { return this.#benchCall(`GET /api/bench/benchmarks/${id}`, (b) => b.get(id, Date.now())); }
-  createBench(body: CreateBench): Promise<Bench> { return this.#benchCall('POST /api/bench/benchmarks', (b) => b.create(body, Date.now()), 600); }
-  updateBench(id: string, body: UpdateBench): Promise<Bench> { return this.#benchCall(`PUT /api/bench/benchmarks/${id}`, (b) => b.update(id, body, Date.now())); }
-  deleteBench(id: string): Promise<void> { return this.#benchCall(`DELETE /api/bench/benchmarks/${id}`, (b) => b.delete(id, Date.now())); }
-  benchImages(id: string, q: BenchImagesQuery = {}): Promise<BenchImagePage> { return this.#benchCall(`GET /api/bench/benchmarks/${id}/images`, (b) => b.images(id, q, Date.now()), 90); }
+  benchCatalog(): Promise<BenchCatalog> { return this.#bn('GET /api/bench/catalog', (b) => b.catalog(), 60); }
+  benches(): Promise<Bench[]> { return this.#bn('GET /api/bench/benchmarks', (b, t) => b.list(t)); }
+  bench(id: string): Promise<Bench> { return this.#bn(`GET /api/bench/benchmarks/${id}`, (b, t) => b.get(id, t)); }
+  createBench(body: CreateBench): Promise<Bench> { return this.#bn('POST /api/bench/benchmarks', (b, t) => b.create(body, t), 600); }
+  updateBench(id: string, body: UpdateBench): Promise<Bench> { return this.#bn(`PUT /api/bench/benchmarks/${id}`, (b, t) => b.update(id, body, t)); }
+  deleteBench(id: string): Promise<void> { return this.#bn(`DELETE /api/bench/benchmarks/${id}`, (b, t) => b.delete(id, t)); }
+  benchImages(id: string, q: BenchImagesQuery = {}): Promise<BenchImagePage> { return this.#bn(`GET /api/bench/benchmarks/${id}/images`, (b, t) => b.images(id, q, t), 90); }
   async benchImageUrl(id: string, imageId: string, opts: BenchImageOptions = {}): Promise<string> { return this.#benchState().imageUrl(id, imageId, opts); }
-  benchEntries(id: string): Promise<BenchEntry[]> { return this.#benchCall(`GET /api/bench/benchmarks/${id}/entries`, (b) => b.entries(id, Date.now())); }
-  startBenchEntry(id: string, body: StartBenchEntry): Promise<BenchEntry> { return this.#benchCall(`POST /api/bench/benchmarks/${id}/entries`, (b) => b.start(id, body, Date.now()), body.contestant.kind === 'external' ? 900 : 250); }
-  benchEntry(id: string, entryId: string): Promise<BenchEntry> { return this.#benchCall(`GET /api/bench/benchmarks/${id}/entries/${entryId}`, (b) => b.entry(id, entryId, Date.now())); }
-  benchResult(id: string, entryId: string): Promise<BenchResult> { return this.#benchCall(`GET /api/bench/benchmarks/${id}/entries/${entryId}/result`, (b) => b.result(id, entryId, Date.now()), 160); }
-  benchEntryImages(id: string, entryId: string, q: BenchEntryImagesQuery = {}): Promise<BenchEntryImagePage> { return this.#benchCall(`GET /api/bench/benchmarks/${id}/entries/${entryId}/images`, (b) => b.entryImages(id, entryId, q, Date.now()), 160); }
-  stopBenchEntry(id: string, entryId: string): Promise<BenchEntry> { return this.#benchCall(`POST /api/bench/benchmarks/${id}/entries/${entryId}/stop`, (b) => b.stopEntry(id, entryId, Date.now())); }
-  sendBenchPredictions(id: string, entryId: string, predictions: BenchPrediction[]): Promise<BenchEntry> { return this.#benchCall(`POST /api/bench/benchmarks/${id}/entries/${entryId}/predictions`, (b) => b.sendPredictions(id, entryId, predictions, Date.now()), 300); }
-  finishBenchEntry(id: string, entryId: string): Promise<BenchEntry> { return this.#benchCall(`POST /api/bench/benchmarks/${id}/entries/${entryId}/finish`, (b) => b.finishEntry(id, entryId, Date.now()), 600); }
-  deleteBenchEntry(id: string, entryId: string): Promise<void> { return this.#benchCall(`DELETE /api/bench/benchmarks/${id}/entries/${entryId}`, (b) => b.deleteEntry(id, entryId, Date.now())); }
-  benchLoops(id: string): Promise<BenchLoop[]> { return this.#benchCall(`GET /api/bench/benchmarks/${id}/loops`, (b) => b.loops(id, Date.now())); }
-  startBenchLoop(id: string, body: StartBenchLoop): Promise<BenchLoop> { return this.#benchCall(`POST /api/bench/benchmarks/${id}/loops`, (b) => b.startLoop(id, body, Date.now()), 300); }
-  benchLoop(id: string, loopId: string): Promise<BenchLoop> { return this.#benchCall(`GET /api/bench/benchmarks/${id}/loops/${loopId}`, (b) => b.loop(id, loopId, Date.now())); }
-  stopBenchLoop(id: string, loopId: string): Promise<BenchLoop> { return this.#benchCall(`POST /api/bench/benchmarks/${id}/loops/${loopId}/stop`, (b) => b.stopLoop(id, loopId, Date.now())); }
-  deleteBenchLoop(id: string, loopId: string): Promise<void> { return this.#benchCall(`DELETE /api/bench/benchmarks/${id}/loops/${loopId}`, (b) => b.deleteLoop(id, loopId, Date.now())); }
-
+  benchEntries(id: string): Promise<BenchEntry[]> { return this.#bn(`GET /api/bench/benchmarks/${id}/entries`, (b, t) => b.entries(id, t)); }
+  startBenchEntry(id: string, body: StartBenchEntry): Promise<BenchEntry> { return this.#bn(`POST /api/bench/benchmarks/${id}/entries`, (b, t) => b.start(id, body, t), body.contestant.kind === 'external' ? 900 : 250); }
+  benchEntry(id: string, entryId: string): Promise<BenchEntry> { return this.#bn(`GET /api/bench/benchmarks/${id}/entries/${entryId}`, (b, t) => b.entry(id, entryId, t)); }
+  benchResult(id: string, entryId: string): Promise<BenchResult> { return this.#bn(`GET /api/bench/benchmarks/${id}/entries/${entryId}/result`, (b, t) => b.result(id, entryId, t), 160); }
+  benchEntryImages(id: string, entryId: string, q: BenchEntryImagesQuery = {}): Promise<BenchEntryImagePage> { return this.#bn(`GET /api/bench/benchmarks/${id}/entries/${entryId}/images`, (b, t) => b.entryImages(id, entryId, q, t), 160); }
+  stopBenchEntry(id: string, entryId: string): Promise<BenchEntry> { return this.#bn(`POST /api/bench/benchmarks/${id}/entries/${entryId}/stop`, (b, t) => b.stopEntry(id, entryId, t)); }
+  sendBenchPredictions(id: string, entryId: string, predictions: BenchPrediction[]): Promise<BenchEntry> { return this.#bn(`POST /api/bench/benchmarks/${id}/entries/${entryId}/predictions`, (b, t) => b.sendPredictions(id, entryId, predictions, t), 300); }
+  finishBenchEntry(id: string, entryId: string): Promise<BenchEntry> { return this.#bn(`POST /api/bench/benchmarks/${id}/entries/${entryId}/finish`, (b, t) => b.finishEntry(id, entryId, t), 600); }
+  deleteBenchEntry(id: string, entryId: string): Promise<void> { return this.#bn(`DELETE /api/bench/benchmarks/${id}/entries/${entryId}`, (b, t) => b.deleteEntry(id, entryId, t)); }
+  benchLoops(id: string): Promise<BenchLoop[]> { return this.#bn(`GET /api/bench/benchmarks/${id}/loops`, (b, t) => b.loops(id, t)); }
+  startBenchLoop(id: string, body: StartBenchLoop): Promise<BenchLoop> { return this.#bn(`POST /api/bench/benchmarks/${id}/loops`, (b, t) => b.startLoop(id, body, t), 300); }
+  benchLoop(id: string, loopId: string): Promise<BenchLoop> { return this.#bn(`GET /api/bench/benchmarks/${id}/loops/${loopId}`, (b, t) => b.loop(id, loopId, t)); }
+  stopBenchLoop(id: string, loopId: string): Promise<BenchLoop> { return this.#bn(`POST /api/bench/benchmarks/${id}/loops/${loopId}/stop`, (b, t) => b.stopLoop(id, loopId, t)); }
+  deleteBenchLoop(id: string, loopId: string): Promise<void> { return this.#bn(`DELETE /api/bench/benchmarks/${id}/loops/${loopId}`, (b, t) => b.deleteLoop(id, loopId, t)); }
   designBench(id: string, body: DesignBench): Promise<BenchDesign> {
-    return this.#benchCall(`POST /api/bench/benchmarks/${id}/design`, async (b) => {
-      b.design(id, body, Date.now());
+    return this.#bn(`POST /api/bench/benchmarks/${id}/design`, async (b, t) => {
+      b.design(id, body, t);
       if (this.latency > 0) await sleep(this.scenario === 'bench-agent-fails' ? 2200 : 3800);
       return b.design(id, body, Date.now());
     }, 80);
   }
-
   benchEvents(id: string, h: BenchEventHandlers): () => void {
-    const enabled = this.benching() && this.scenario !== 'no-throughput';
-    return this.#pollStream(enabled, 250, (s) => h.connection?.(s), () => this.#benchState().subscribe(id, h), () => h.bench?.(this.#benchState().get(id, Date.now())), (now) => this.#benchState().tick(id, now));
+    return this.#pollStream(this.benching() && this.scenario !== 'no-throughput', 250, (s) => h.connection?.(s), () => this.#benchState().subscribe(id, h), () => h.bench?.(this.#benchState().get(id, Date.now())), (now) => this.#benchState().tick(id, now));
   }
 
   // ---------- world models ----------
+  #w = <T>(path: string, fn: (w: typeof this.state.world, now: number) => T, latency?: number): Promise<T> =>
+    this.featureCall(this.worldOn(), path, 'World models are not enabled on this server.', 'Upgrade folo serve to a build with world_models support.', () => fn(this.state.world, Date.now()), latency);
 
-  async #worldCall<T>(path: string, fn: () => T, latency?: number): Promise<T> {
-    return this.call(() => {
-      if (this.scenario === 'no-throughput') throw this.noRoute(path);
-      if (!this.worldOn()) throw new ApiError(501, 'not_implemented', 'World models are not enabled on this server.', 'Upgrade folo serve to a build with world_models support.');
-      return fn();
-    }, latency);
-  }
-
-  worldEnvs(): Promise<WorldEnvInfo[]> { return this.#worldCall('GET /api/world/envs', () => this.state.world.envs(), 50); }
-  worldDatasets(): Promise<WorldDataset[]> { return this.#worldCall('GET /api/world/datasets', () => this.state.world.datasets()); }
-  worldDataset(id: string): Promise<WorldDataset> { return this.#worldCall(`GET /api/world/datasets/${id}`, () => this.state.world.dataset(id)); }
-  registerWorldDataset(body: RegisterWorldDataset): Promise<WorldDataset> { return this.#worldCall('POST /api/world/datasets', () => this.state.world.registerDataset(body), 240); }
-  createSyntheticWorldDataset(body: SyntheticWorldDataset): Promise<WorldDataset> { return this.#worldCall('POST /api/world/datasets/synthetic', () => this.state.world.createSyntheticDataset(body), 350); }
-  deleteWorldDataset(id: string): Promise<void> { return this.#worldCall(`DELETE /api/world/datasets/${id}`, () => this.state.world.deleteDataset(id)); }
-  worldDatasetEpisodes(id: string, q: WorldEpisodesQuery = {}): Promise<WorldEpisodePage> { return this.#worldCall(`GET /api/world/datasets/${id}/episodes`, () => this.state.world.datasetEpisodes(id, q), 70); }
-  worldEpisode(datasetId: string, episodeId: string): Promise<WorldEpisodeDetail> { return this.#worldCall(`GET /api/world/datasets/${datasetId}/episodes/${episodeId}`, () => this.state.world.episode(datasetId, episodeId), 70); }
+  worldEnvs(): Promise<WorldEnvInfo[]> { return this.#w('GET /api/world/envs', (w) => w.envs(), 50); }
+  worldDatasets(): Promise<WorldDataset[]> { return this.#w('GET /api/world/datasets', (w) => w.datasets()); }
+  worldDataset(id: string): Promise<WorldDataset> { return this.#w(`GET /api/world/datasets/${id}`, (w) => w.dataset(id)); }
+  registerWorldDataset(body: RegisterWorldDataset): Promise<WorldDataset> { return this.#w('POST /api/world/datasets', (w) => w.registerDataset(body), 240); }
+  createSyntheticWorldDataset(body: SyntheticWorldDataset): Promise<WorldDataset> { return this.#w('POST /api/world/datasets/synthetic', (w) => w.createSyntheticDataset(body), 350); }
+  deleteWorldDataset(id: string): Promise<void> { return this.#w(`DELETE /api/world/datasets/${id}`, (w) => w.deleteDataset(id)); }
+  worldDatasetEpisodes(id: string, q: WorldEpisodesQuery = {}): Promise<WorldEpisodePage> { return this.#w(`GET /api/world/datasets/${id}/episodes`, (w) => w.datasetEpisodes(id, q), 70); }
+  worldEpisode(datasetId: string, episodeId: string): Promise<WorldEpisodeDetail> { return this.#w(`GET /api/world/datasets/${datasetId}/episodes/${episodeId}`, (w) => w.episode(datasetId, episodeId), 70); }
   async worldFrameUrl(url: string): Promise<string> { return this.state.world.frameUrl(url); }
-  worldRuns(): Promise<WorldRun[]> { return this.#worldCall('GET /api/world/runs', () => this.state.world.runs(Date.now())); }
-  worldRun(id: string): Promise<WorldRun> { return this.#worldCall(`GET /api/world/runs/${id}`, () => this.state.world.run(id, Date.now())); }
+  worldRuns(): Promise<WorldRun[]> { return this.#w('GET /api/world/runs', (w, t) => w.runs(t)); }
+  worldRun(id: string): Promise<WorldRun> { return this.#w(`GET /api/world/runs/${id}`, (w, t) => w.run(id, t)); }
   createWorldRun(body: CreateWorldRun): Promise<WorldRun> {
-    return this.#worldCall('POST /api/world/runs', () => {
-      const now = Date.now();
+    return this.#w('POST /api/world/runs', (w, now) => {
       let cloud: RunCloud | null = null;
       if (body.compute && this.state.cloudOn) {
         const { conn, offer, hours } = this.#cloudTarget(body.compute, body.device?.trim() || 'auto', true, 'world run');
@@ -593,42 +480,37 @@ export class MockApi extends MockServer implements Api {
           max_hours: hours, deadline: iso(now + hours * 3_600_000), cost_usd: offer.price_per_hour === null ? null : 0, synced: iso(now),
         };
       }
-      return this.state.world.createRun(body, now, cloud);
+      return w.createRun(body, now, cloud);
     }, 260);
   }
-  stopWorldRun(id: string): Promise<WorldRun> { return this.#worldCall(`POST /api/world/runs/${id}/stop`, () => this.state.world.stopRun(id, Date.now())); }
-  deleteWorldRun(id: string): Promise<void> { return this.#worldCall(`DELETE /api/world/runs/${id}`, () => this.state.world.deleteRun(id, Date.now())); }
-  worldRunMetrics(id: string): Promise<WorldRunMetrics> { return this.#worldCall(`GET /api/world/runs/${id}/metrics`, () => this.state.world.runMetrics(id, Date.now()), 120); }
-  worldRunSamples(id: string): Promise<WorldRunSamples> { return this.#worldCall(`GET /api/world/runs/${id}/samples`, () => this.state.world.runSamples(id, Date.now()), 120); }
+  stopWorldRun(id: string): Promise<WorldRun> { return this.#w(`POST /api/world/runs/${id}/stop`, (w, t) => w.stopRun(id, t)); }
+  deleteWorldRun(id: string): Promise<void> { return this.#w(`DELETE /api/world/runs/${id}`, (w, t) => w.deleteRun(id, t)); }
+  worldRunMetrics(id: string): Promise<WorldRunMetrics> { return this.#w(`GET /api/world/runs/${id}/metrics`, (w, t) => w.runMetrics(id, t), 120); }
+  worldRunSamples(id: string): Promise<WorldRunSamples> { return this.#w(`GET /api/world/runs/${id}/samples`, (w, t) => w.runSamples(id, t), 120); }
   worldRunEvents(id: string, h: WorldEventHandlers): () => void {
-    const enabled = this.worldOn() && this.scenario !== 'no-throughput';
     return this.#pollStream(
-      enabled,
-      300,
-      (s) => h.connection?.(s),
-      () => this.state.world.subscribeRun(id, h),
+      this.worldOn() && this.scenario !== 'no-throughput', 300, (s) => h.connection?.(s), () => this.state.world.subscribeRun(id, h),
       () => { const r = this.state.world.run(id, Date.now()); h.status?.({ status: r.status, error: r.error, steps_per_epoch: r.steps_per_epoch, epochs: r.epochs }); },
       (now) => this.state.world.tickRun(id, now),
     );
   }
-  worldModels(): Promise<WorldModel[]> { return this.#worldCall('GET /api/world/models', () => this.state.world.models(Date.now())); }
-  worldModel(id: string): Promise<WorldModel> { return this.#worldCall(`GET /api/world/models/${id}`, () => this.state.world.model(id, Date.now())); }
-  evalWorldModel(id: string, body: WorldEvalRequest = {}): Promise<WorldEvalReport> { return this.#worldCall(`POST /api/world/models/${id}/eval`, () => this.state.world.evalModel(id, body), 260); }
-  exportWorldModel(id: string, body: WorldExportSpec): Promise<WorldExportResult> { return this.#worldCall(`POST /api/world/models/${id}/export`, () => this.state.world.exportModel(id, body), 300); }
-  worldModelWeights(id: string): Promise<ArrayBuffer> { return Promise.reject(new ApiError(501, 'not_implemented', `Demo world model ${id} has no binary weights file.`, 'Connect to a live folo serve instance to run world models in the browser.')); }
+  worldModels(): Promise<WorldModel[]> { return this.#w('GET /api/world/models', (w, t) => w.models(t)); }
+  worldModel(id: string): Promise<WorldModel> { return this.#w(`GET /api/world/models/${id}`, (w, t) => w.model(id, t)); }
+  evalWorldModel(id: string, body: WorldEvalRequest = {}): Promise<WorldEvalReport> { return this.#w(`POST /api/world/models/${id}/eval`, (w) => w.evalModel(id, body), 260); }
+  exportWorldModel(id: string, body: WorldExportSpec): Promise<WorldExportResult> { return this.#w(`POST /api/world/models/${id}/export`, (w) => w.exportModel(id, body), 300); }
+  worldModelWeights(id: string): Promise<ArrayBuffer> { return Promise.reject(notImpl(`Demo world model ${id} has no binary weights file.`, 'Connect to a live folo serve instance to run world models in the browser.')); }
   worldModelWeightsUrl(id: string): string { return `/api/world/models/${encodeURIComponent(id)}/weights`; }
-  deleteWorldModel(id: string): Promise<void> { return this.#worldCall(`DELETE /api/world/models/${id}`, () => this.state.world.deleteModel(id, Date.now())); }
-  createWorldSession(body: CreateWorldSession): Promise<WorldSession> { return this.#worldCall('POST /api/world/sessions', () => this.state.world.createSession(body, Date.now()), 120); }
-  worldSession(id: string): Promise<WorldSession> { return this.#worldCall(`GET /api/world/sessions/${id}`, () => this.state.world.session(id)); }
-  stepWorldSession(id: string, body: WorldStepRequest): Promise<WorldStepResponse> { return this.#worldCall(`POST /api/world/sessions/${id}/step`, () => this.state.world.stepSession(id, body), 35); }
-  resetWorldSession(id: string, body: WorldResetRequest = {}): Promise<WorldSession> { return this.#worldCall(`POST /api/world/sessions/${id}/reset`, () => this.state.world.resetSession(id, body), 80); }
-  rolloutWorldSession(id: string, body: WorldRolloutRequest): Promise<WorldRolloutResponse> { return this.#worldCall(`POST /api/world/sessions/${id}/rollout`, () => this.state.world.rolloutSession(id, body), 120); }
-  deleteWorldSession(id: string): Promise<void> { return this.#worldCall(`DELETE /api/world/sessions/${id}`, () => this.state.world.deleteSession(id)); }
+  deleteWorldModel(id: string): Promise<void> { return this.#w(`DELETE /api/world/models/${id}`, (w, t) => w.deleteModel(id, t)); }
+  createWorldSession(body: CreateWorldSession): Promise<WorldSession> { return this.#w('POST /api/world/sessions', (w, t) => w.createSession(body, t), 120); }
+  worldSession(id: string): Promise<WorldSession> { return this.#w(`GET /api/world/sessions/${id}`, (w) => w.session(id)); }
+  stepWorldSession(id: string, body: WorldStepRequest): Promise<WorldStepResponse> { return this.#w(`POST /api/world/sessions/${id}/step`, (w) => w.stepSession(id, body), 35); }
+  resetWorldSession(id: string, body: WorldResetRequest = {}): Promise<WorldSession> { return this.#w(`POST /api/world/sessions/${id}/reset`, (w) => w.resetSession(id, body), 80); }
+  rolloutWorldSession(id: string, body: WorldRolloutRequest): Promise<WorldRolloutResponse> { return this.#w(`POST /api/world/sessions/${id}/rollout`, (w) => w.rolloutSession(id, body), 120); }
+  deleteWorldSession(id: string): Promise<void> { return this.#w(`DELETE /api/world/sessions/${id}`, (w) => w.deleteSession(id)); }
 
   // ---------- inference ----------
-
-  modelWeightsTag(_id?: string, _signal?: AbortSignal, _format?: 'f16' | 'stored'): Promise<string | null> { return Promise.resolve(null); }
-  modelWeights(id: string, _signal?: AbortSignal, _format?: 'f16' | 'stored'): Promise<ArrayBuffer> { return Promise.reject(new ApiError(501, 'not_implemented', `Demo model ${id} has no weights file.`)); }
+  modelWeightsTag(_id: string, _signal?: AbortSignal, _format?: WeightsFormat): Promise<string | null> { return Promise.resolve(null); }
+  modelWeights(id: string, _signal?: AbortSignal, _format?: WeightsFormat): Promise<ArrayBuffer> { return Promise.reject(notImpl(`Demo model ${id} has no weights file.`)); }
   predict(input: PredictInput, opts: PredictOptions): Promise<Prediction> { return this.#predict(input, opts, true); }
   predictInPage(input: PredictInput, opts: PredictOptions): Promise<Prediction> { return this.#predict(input, opts, false); }
 

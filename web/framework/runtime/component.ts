@@ -178,7 +178,7 @@ export function bindable(props: AnyProps, key: string, fallback?: unknown): Sign
 
 function propStore<T>(holder: object, sym: symbol): Record<string, T | undefined> {
   let map = (holder as Record<symbol, Record<string, T | undefined> | undefined>)[sym];
-  if (map === undefined) Object.defineProperty(holder, sym, { value: (map = {}) });
+  if (map === undefined) { map = Object.create(null) as Record<string, T | undefined>; Object.defineProperty(holder, sym, { value: map }); }
   return map;
 }
 

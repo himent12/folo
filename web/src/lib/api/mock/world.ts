@@ -9,8 +9,9 @@ import type {
   WorldRun, WorldRunMetrics, WorldRunSamples, WorldSample, WorldSession, WorldSessionInit, WorldStep,
   WorldStepFormat, WorldStepFrame, WorldStepRequest, WorldStepResponse, WorldTrainConfig,
 } from '../worldTypes';
+import { isActiveRunStatus } from '../progress';
 import { hash, rng } from './rng';
-import { clamp, DAY, EventHub, HOUR, iso, MIN, pageSlice, r1, r2, r3, r4, shortId } from './util';
+import { badBody, badConfig, byCreatedDesc, checkInt, clamp, conflict, DAY, EventHub, HOUR, iso, MIN, mustFind, notImpl, pageSlice, r1, r2, r3, r4, shortId } from './util';
 import { initSim, renderFilmstripDataUrl, renderSimFrameDataUrl, stepSim, WORLD_ENVS, type SimState } from './worldRender';
 
 export { WORLD_ENVS };
@@ -41,6 +42,10 @@ interface MockWorldSession {
 
 const envById = (id: string) => WORLD_ENVS.find((e) => e.id === id);
 const dims = (x: { imgsz: number; width?: number | null; height?: number | null }): [number, number] => [x.width ?? x.imgsz, x.height ?? x.imgsz];
+const stepMsOf = (arch: WorldArch, solver: WorldOdeSolver, denoiseSteps: number) => ARCH_SPECS[arch].stepMs * SOLVER_COST[solver] * (denoiseSteps / 4);
+const modelBytes = (params: number, f16: boolean) => Math.round(params * (f16 ? 2.04 : 4.02));
+const epFrameUrl = (dsId: string, epId: string, frame: number) => `/api/world/datasets/${encodeURIComponent(dsId)}/episodes/${encodeURIComponent(epId)}/frames/${frame}`;
+const sessFrameUrl = (id: string, idx: number) => `/api/world/sessions/${encodeURIComponent(id)}/frames/${idx}`;
 const GPU_DEV = 'NVIDIA GeForce RTX 4080 SUPER (vulkan)';
 
 function makeRolloutMetrics(basePsnr: number, horizon: number): WorldHorizonMetric[] {
@@ -56,7 +61,7 @@ function makeEvalReport(arch: WorldArch, solver: WorldOdeSolver, denoiseSteps: n
   const jitter = ((hash(`eval:${arch}:${solver}:${denoiseSteps}:${seed}`) % 17) - 8) * 0.08;
   const solverBonus = solver === 'euler' ? 0 : solver === 'midpoint' ? 0.55 : 0.72;
   const psnr = r2(spec.psnrBase + solverBonus + Math.min(1.1, Math.log2(Math.max(1, denoiseSteps)) * 0.45) + jitter);
-  const stepMs = r2(spec.stepMs * SOLVER_COST[solver] * (denoiseSteps / 4));
+  const stepMs = r2(stepMsOf(arch, solver, denoiseSteps));
   return {
     psnr_1step: psnr, ssim_1step: r3(clamp(0.84 + (psnr - 24) * 0.018, 0.7, 0.985)),
     copy_last_delta_psnr: r2(3.4 + (psnr - 26) * 0.35), acs_acc: r3(clamp(0.82 + (psnr - 25) * 0.024, 0.65, 0.99)),
@@ -145,7 +150,7 @@ export class MockWorld {
       return {
         id, name, arch, imgsz: 64, width: 64, height: 64, memory_channels: 0, latent_space: false, context_frames: 4, denoise_steps: 4,
         solver, action_space: WORLD_ENVS[envIdx]!.action_space, predict_reward: true, predict_done: predictDone, params,
-        bytes: Math.round(params * (precision === 'f16' ? 2.04 : 4.02)), created: iso(createdMs), run_id: null, dataset_id: null, precision,
+        bytes: modelBytes(params, precision === 'f16'), created: iso(createdMs), run_id: null, dataset_id: null, precision,
         eval: makeEvalReport(arch, solver, 4, true, predictDone, seed, 16), ...o,
       };
     };
@@ -195,7 +200,7 @@ export class MockWorld {
       memory_channels: r.config.memory_channels ?? 0, latent_space: Boolean(r.config.vae_id), context_frames: r.config.context_frames,
       denoise_steps: r.config.denoise_steps, solver: r.config.solver, action_space: structuredClone(actionSpace),
       predict_reward: r.config.predict_reward, predict_done: r.config.predict_done, params: spec.params,
-      bytes: Math.round(spec.params * 4.02), created: iso(r.terminal?.at ?? now), run_id: r.id, dataset_id: r.config.dataset_id, precision: 'f32',
+      bytes: modelBytes(spec.params, false), created: iso(r.terminal?.at ?? now), run_id: r.id, dataset_id: r.config.dataset_id, precision: 'f32',
       eval: makeEvalReport(r.config.arch, r.config.solver, r.config.denoise_steps, r.config.predict_reward, r.config.predict_done, r.config.seed + done, r.config.rollout_horizon),
     };
   }
@@ -235,21 +240,19 @@ export class MockWorld {
     };
   }
 
-  #findDataset(id: string) { const ds = this.#datasets.find((d) => d.record.id === id); if (!ds) throw new ApiError(404, 'world_dataset_not_found', `No world dataset '${id}'.`); return ds; }
-  #findRun(id: string) { const r = this.#runs.find((x) => x.id === id); if (!r) throw new ApiError(404, 'world_run_not_found', `No world run '${id}'.`); return r; }
-  #findModel(id: string) { const m = this.#models.find((x) => x.id === id); if (!m) throw new ApiError(404, 'world_model_not_found', `No world model '${id}'.`); return m; }
-  #findSession(id: string) { const s = this.#sessions.get(id); if (!s) throw new ApiError(404, 'world_session_not_found', `No world session '${id}'.`); return s; }
+  #findDataset = (id: string) => mustFind(this.#datasets, (d) => d.record.id === id, 'world_dataset_not_found', `No world dataset '${id}'.`);
+  #findRun = (id: string) => mustFind(this.#runs, (x) => x.id === id, 'world_run_not_found', `No world run '${id}'.`);
+  #findModel = (id: string) => mustFind(this.#models, (x) => x.id === id, 'world_model_not_found', `No world model '${id}'.`);
+  #findSession = (id: string) => { const s = this.#sessions.get(id); if (!s) throw new ApiError(404, 'world_session_not_found', `No world session '${id}'.`); return s; };
+  #syncAll = (now: number) => { for (const r of this.#runs) this.#syncCompletion(r, now); };
 
-  envs(): WorldEnvInfo[] { return structuredClone([...WORLD_ENVS]); }
-
-  datasets(): WorldDataset[] {
-    return this.#datasets.map(({ record }) => { const { stats: _s, ...rest } = record; return structuredClone(rest); });
-  }
-  dataset(id: string): WorldDataset { return structuredClone(this.#findDataset(id).record); }
+  envs = (): WorldEnvInfo[] => structuredClone([...WORLD_ENVS]);
+  datasets = (): WorldDataset[] => this.#datasets.map(({ record: { stats: _s, ...rest } }) => structuredClone(rest));
+  dataset = (id: string): WorldDataset => structuredClone(this.#findDataset(id).record);
 
   registerDataset(body: RegisterWorldDataset): WorldDataset {
     const path = body.path.trim();
-    if (!path) throw new ApiError(400, 'invalid_body', 'Dataset path is required.');
+    if (!path) throw badBody('Dataset path is required.');
     const existing = this.#datasets.find((d) => d.record.path === path);
     if (existing) return structuredClone(existing.record);
     throw new ApiError(400, 'world_dataset_not_found_on_disk', `No world dataset found at ${path}.`, 'In demo mode, generate a synthetic world dataset instead.');
@@ -257,13 +260,11 @@ export class MockWorld {
 
   createSyntheticDataset(body: SyntheticWorldDataset): WorldDataset {
     const name = body.name.trim();
-    if (!name) throw new ApiError(400, 'invalid_body', 'Dataset name is required.');
-    const id = shortId('wds', `${name}:${body.env}:${this.#nextId++}`);
-    const ds = this.#makeDataset(id, name, body.env, body.episodes ?? 100, body.steps ?? 64, body.resolution ?? 64, body.val_fraction ?? 0.2, body.seed ?? 0, Date.now());
+    if (!name) throw badBody('Dataset name is required.');
+    const ds = this.#makeDataset(shortId('wds', `${name}:${body.env}:${this.#nextId++}`), name, body.env, body.episodes ?? 100, body.steps ?? 64, body.resolution ?? 64, body.val_fraction ?? 0.2, body.seed ?? 0, Date.now());
     this.#datasets.push(ds);
     return structuredClone(ds.record);
   }
-
   deleteDataset(id: string): void { this.#findDataset(id); this.#datasets = this.#datasets.filter((d) => d.record.id !== id); }
 
   #episodeInfo(ds: MockWorldDataset, idx: number) {
@@ -293,26 +294,16 @@ export class MockWorld {
       const split: Split = i < ds.record.splits.train ? 'train' : 'val';
       if (q.split && split !== q.split) continue;
       const ep = this.#episodeInfo(ds, i);
-      all.push({
-        id: ep.id, split, frames: ep.frames.length, total_reward: r2(ep.rewards.reduce((a, b) => a + b, 0)),
-        terminated: ep.dones.some(Boolean),
-        thumb_url: `/api/world/datasets/${encodeURIComponent(id)}/episodes/${encodeURIComponent(ep.id)}/frames/0`,
-      });
+      all.push({ id: ep.id, split, frames: ep.frames.length, total_reward: r2(ep.rewards.reduce((a, b) => a + b, 0)), terminated: ep.dones.some(Boolean), thumb_url: epFrameUrl(id, ep.id, 0) });
     }
     return { total: all.length, episodes: pageSlice(all, q.offset, q.limit, 100) };
   }
 
   episode(datasetId: string, episodeId: string): WorldEpisodeDetail {
-    const ds = this.#findDataset(datasetId);
-    const m = /^ep_(\d+)$/.exec(episodeId);
-    const idx = m ? Number(m[1]) : -1;
+    const ds = this.#findDataset(datasetId), m = /^ep_(\d+)$/.exec(episodeId), idx = m ? Number(m[1]) : -1;
     if (idx < 0 || idx >= ds.record.episodes) throw new ApiError(404, 'world_episode_not_found', `No episode '${episodeId}'.`);
     const ep = this.#episodeInfo(ds, idx);
-    return {
-      id: ep.id, dataset_id: datasetId, split: ep.split, frames: ep.frames.length, resolution: ds.record.resolution,
-      actions: ep.actions, rewards: ep.rewards, dones: ep.dones,
-      frame_urls: ep.frames.map((_, i) => `/api/world/datasets/${encodeURIComponent(datasetId)}/episodes/${encodeURIComponent(ep.id)}/frames/${i}`),
-    };
+    return { id: ep.id, dataset_id: datasetId, split: ep.split, frames: ep.frames.length, resolution: ds.record.resolution, actions: ep.actions, rewards: ep.rewards, dones: ep.dones, frame_urls: ep.frames.map((_, i) => epFrameUrl(datasetId, ep.id, i)) };
   }
 
   frameUrl(url: string): string {
@@ -344,55 +335,33 @@ export class MockWorld {
     return renderSimFrameDataUrl(initSim('arena', hash(url)), 64);
   }
 
-  runs(now: number): WorldRun[] { return this.#runs.map((r) => this.#toRun(r, now)).sort((a, b) => b.created.localeCompare(a.created)); }
-  run(id: string, now: number): WorldRun { return this.#toRun(this.#findRun(id), now); }
+  runs = (now: number): WorldRun[] => this.#runs.map((r) => this.#toRun(r, now)).sort(byCreatedDesc);
+  run = (id: string, now: number): WorldRun => this.#toRun(this.#findRun(id), now);
 
   createRun(body: CreateWorldRun, now: number, cloud?: RunCloud | null): WorldRun {
-    const ds = this.#findDataset(body.dataset_id);
-    const arch: WorldArch = body.arch ?? 'folo-world-n';
+    const ds = this.#findDataset(body.dataset_id), arch: WorldArch = body.arch ?? 'folo-world-n';
     const name = body.name?.trim() || `${ds.record.name}-${arch.replace('folo-world-', '')}`;
-    const baseImgsz = body.imgsz ?? ds.record.resolution;
-    const width = body.width ?? baseImgsz;
-    const height = body.height ?? baseImgsz;
+    const baseImgsz = body.imgsz ?? ds.record.resolution, width = body.width ?? baseImgsz, height = body.height ?? baseImgsz;
     for (const [k, v] of [['width', width], ['height', height]] as const) {
-      if (!Number.isInteger(v) || v < 8 || v > 512 || v % 8 !== 0) {
-        throw new ApiError(400, 'invalid_config', `${k}: must be a multiple of 8 in 8..=512.`);
-      }
+      checkInt(v, 8, 512, `${k}: must be a multiple of 8 in 8..=512.`, badConfig);
+      if (v % 8 !== 0) throw badConfig(`${k}: must be a multiple of 8 in 8..=512.`);
     }
-    const memoryChannels = body.memory_channels ?? 0;
-    if (!Number.isInteger(memoryChannels) || memoryChannels < 0 || memoryChannels > 512 || (memoryChannels > 0 && memoryChannels % 4 !== 0)) {
-      throw new ApiError(400, 'invalid_config', 'memory_channels: must be 0 or a multiple of 4 in 4..=512.');
-    }
-    const bpttSteps = body.bptt_steps ?? 1;
-    if (!Number.isInteger(bpttSteps) || bpttSteps < 1 || bpttSteps > 64) {
-      throw new ApiError(400, 'invalid_config', 'bptt_steps: must be in 1..=64.');
-    }
-    if (body.self_forcing_prob !== undefined && body.self_forcing_prob !== null) {
-      if (!Number.isFinite(body.self_forcing_prob) || body.self_forcing_prob < 0 || body.self_forcing_prob > 1) {
-        throw new ApiError(400, 'invalid_config', 'self_forcing_prob: must be finite and in [0, 1].');
-      }
-    }
-    if (body.terminal_oversample !== undefined && body.terminal_oversample !== null) {
-      if (!Number.isInteger(body.terminal_oversample) || body.terminal_oversample < 1 || body.terminal_oversample > 64) {
-        throw new ApiError(400, 'invalid_config', 'terminal_oversample: must be in 1..=64.');
-      }
-    }
+    const memoryChannels = body.memory_channels ?? 0, bpttSteps = body.bptt_steps ?? 1;
+    checkInt(memoryChannels, 0, 512, 'memory_channels: must be 0 or a multiple of 4 in 4..=512.', badConfig);
+    if (memoryChannels > 0 && memoryChannels % 4 !== 0) throw badConfig('memory_channels: must be 0 or a multiple of 4 in 4..=512.');
+    checkInt(bpttSteps, 1, 64, 'bptt_steps: must be in 1..=64.', badConfig);
+    if (body.self_forcing_prob != null && (!Number.isFinite(body.self_forcing_prob) || body.self_forcing_prob < 0 || body.self_forcing_prob > 1))
+      throw badConfig('self_forcing_prob: must be finite and in [0, 1].');
+    if (body.terminal_oversample != null) checkInt(body.terminal_oversample, 1, 64, 'terminal_oversample: must be in 1..=64.', badConfig);
     const vaeId = body.vae_id?.trim() || null;
     const config: WorldTrainConfig = {
-      name, dataset_id: ds.record.id, arch, epochs: body.epochs ?? 50, batch: body.batch ?? 16,
-      imgsz: Math.max(width, height),
-      width,
-      height,
-      ...(memoryChannels > 0 ? { memory_channels: memoryChannels } : {}),
-      ...(bpttSteps > 1 ? { bptt_steps: bpttSteps } : {}),
-      ...(body.self_forcing_prob !== undefined && body.self_forcing_prob !== null ? { self_forcing_prob: body.self_forcing_prob } : {}),
-      ...(body.terminal_oversample !== undefined && body.terminal_oversample !== null ? { terminal_oversample: body.terminal_oversample } : {}),
-      ...(body.cache_ram ? { cache_ram: true } : {}),
-      ...(body.flip_augment ? { flip_augment: true } : {}),
-      ...(vaeId ? { vae_id: vaeId } : {}),
-      ...(body.compute ? { compute: structuredClone(body.compute) } : {}),
-      context_frames: body.context_frames ?? 4,
-      rollout_horizon: body.rollout_horizon ?? 8, denoise_steps: body.denoise_steps ?? 4,
+      name, dataset_id: ds.record.id, arch, epochs: body.epochs ?? 50, batch: body.batch ?? 16, imgsz: Math.max(width, height), width, height,
+      ...(memoryChannels > 0 ? { memory_channels: memoryChannels } : {}), ...(bpttSteps > 1 ? { bptt_steps: bpttSteps } : {}),
+      ...(body.self_forcing_prob != null ? { self_forcing_prob: body.self_forcing_prob } : {}),
+      ...(body.terminal_oversample != null ? { terminal_oversample: body.terminal_oversample } : {}),
+      ...(body.cache_ram ? { cache_ram: true } : {}), ...(body.flip_augment ? { flip_augment: true } : {}),
+      ...(vaeId ? { vae_id: vaeId } : {}), ...(body.compute ? { compute: structuredClone(body.compute) } : {}),
+      context_frames: body.context_frames ?? 4, rollout_horizon: body.rollout_horizon ?? 8, denoise_steps: body.denoise_steps ?? 4,
       solver: body.solver ?? 'euler', lr0: body.lr0 ?? 0.0003, optimizer: body.optimizer ?? 'adamw',
       device: body.compute ? 'auto' : (body.device ?? 'auto'), amp: body.amp ?? false, seed: body.seed ?? 0,
       predict_reward: body.predict_reward ?? true, predict_done: body.predict_done ?? false,
@@ -401,7 +370,7 @@ export class MockWorld {
     const run: MockWorldRun = {
       id, name, config, datasetName: ds.record.name, env: ds.env, createdAt: now, startedAt: now,
       epochMs: 8_000, stepsPerEpoch: 16, modelId: `wm_${id.slice(5)}`,
-      device: cloud ? `${cloud.offer.gpu} (${cloud.provider})` : config.device === 'cpu' ? 'cpu (AMD Ryzen 9 7950X)' : 'NVIDIA GeForce RTX 4080 SUPER (vulkan)',
+      device: cloud ? `${cloud.offer.gpu} (${cloud.provider})` : config.device === 'cpu' ? 'cpu (AMD Ryzen 9 7950X)' : GPU_DEV,
       ...(cloud ? { cloud: structuredClone(cloud) } : {}),
       liveSeedEpoch: 1, lastEmittedStep: 16, lastEmittedEpoch: 1,
     };
@@ -411,15 +380,15 @@ export class MockWorld {
 
   stopRun(id: string, now: number): WorldRun {
     const r = this.#findRun(id), p = this.#progress(r, now);
-    if (p.status !== 'running' && p.status !== 'queued') throw new ApiError(409, 'world_run_not_active', `World run '${r.name}' is already ${p.status}.`);
+    if (p.status !== 'running' && p.status !== 'queued') throw conflict('world_run_not_active', `World run '${r.name}' is already ${p.status}.`);
     r.terminal = { status: 'stopped', atEpoch: p.epoch, at: now };
     this.#hub.emit(id, (h) => h.status?.({ status: 'stopped', error: null }));
     return this.#toRun(r, now);
   }
 
   deleteRun(id: string, now: number): void {
-    const r = this.#findRun(id), p = this.#progress(r, now);
-    if (p.status === 'running' || p.status === 'queued' || p.status === 'stopping') throw new ApiError(409, 'world_run_active', `World run '${r.name}' is ${p.status}.`, 'Stop it first.');
+    const r = this.#findRun(id), st = this.#progress(r, now).status;
+    if (isActiveRunStatus(st)) throw conflict('world_run_active', `World run '${r.name}' is ${st}.`, 'Stop it first.');
     this.#runs = this.#runs.filter((x) => x.id !== id);
   }
 
@@ -472,36 +441,23 @@ export class MockWorld {
     }
   }
 
-  models(now = Date.now()): WorldModel[] {
-    for (const r of this.#runs) this.#syncCompletion(r, now);
-    return structuredClone(this.#models).sort((a, b) => b.created.localeCompare(a.created));
-  }
-  model(id: string, now = Date.now()): WorldModel {
-    for (const r of this.#runs) this.#syncCompletion(r, now);
-    return structuredClone(this.#findModel(id));
-  }
+  models = (now = Date.now()): WorldModel[] => (this.#syncAll(now), structuredClone(this.#models).sort(byCreatedDesc));
+  model = (id: string, now = Date.now()): WorldModel => (this.#syncAll(now), structuredClone(this.#findModel(id)));
 
   evalModel(id: string, body: WorldEvalRequest = {}): WorldEvalReport {
     const m = this.#findModel(id);
-    const report = makeEvalReport(m.arch, body.solver ?? m.solver, body.denoise_steps ?? m.denoise_steps, m.predict_reward, m.predict_done, body.seed ?? 0, body.rollout_horizon ?? 16);
-    m.eval = report;
-    return structuredClone(report);
+    return structuredClone((m.eval = makeEvalReport(m.arch, body.solver ?? m.solver, body.denoise_steps ?? m.denoise_steps, m.predict_reward, m.predict_done, body.seed ?? 0, body.rollout_horizon ?? 16)));
   }
 
   exportModel(id: string, body: WorldExportSpec): WorldExportResult {
-    const m = this.#findModel(id);
-    const format = body.format ?? 'folo-f16';
-    if (format === 'onnx') throw new ApiError(501, 'not_implemented', 'ONNX export for world models is not implemented yet.', 'Use folo-f16 or folo-f32.');
-    return { path: `D:/folo/exports/${m.name}-${format}.folo`, bytes: Math.round(m.params * (format === 'folo-f16' ? 2.04 : 4.02)), format };
+    const m = this.#findModel(id), format = body.format ?? 'folo-f16';
+    if (format === 'onnx') throw notImpl('ONNX export for world models is not implemented yet.', 'Use folo-f16 or folo-f32.');
+    return { path: `D:/folo/exports/${m.name}-${format}.folo`, bytes: modelBytes(m.params, format === 'folo-f16'), format };
   }
 
   deleteModel(id: string, now: number): void {
-    const m = this.#findModel(id);
-    const r = m.run_id ? this.#runs.find((x) => x.id === m.run_id) : undefined;
-    if (r) {
-      const st = this.#progress(r, now).status;
-      if (st === 'running' || st === 'queued' || st === 'stopping') throw new ApiError(409, 'world_run_active', `Owning world run '${r.name}' is still ${st}.`, 'Stop the run before deleting its model.');
-    }
+    const m = this.#findModel(id), r = m.run_id ? this.#runs.find((x) => x.id === m.run_id) : undefined;
+    if (r) { const st = this.#progress(r, now).status; if (isActiveRunStatus(st)) throw conflict('world_run_active', `Owning world run '${r.name}' is still ${st}.`, 'Stop the run before deleting its model.'); }
     this.#models = this.#models.filter((x) => x.id !== id);
   }
 
@@ -541,19 +497,14 @@ export class MockWorld {
     const base: WorldStepFrame = { index: idx, width, height };
     if (format === 'none') return base;
     if (format === 'base64') { const c = dataUrl.indexOf(','); return { ...base, png_base64: c >= 0 ? dataUrl.slice(c + 1) : dataUrl }; }
-    return { ...base, url: `/api/world/sessions/${encodeURIComponent(sess.id)}/frames/${idx}` };
+    return { ...base, url: sessFrameUrl(sess.id, idx) };
   }
 
   #validateAction(space: WorldActionSpace, action: WorldAction): void {
-    if (space.kind === 'discrete') {
-      if (typeof action !== 'number' || !Number.isInteger(action) || action < 0 || action >= space.names.length) {
-        throw new ApiError(400, 'invalid_action', `Discrete action must be an integer in 0..${space.names.length - 1}.`);
-      }
-    } else if (space.kind === 'continuous') {
-      if (!Array.isArray(action) || action.length !== space.dim || action.some((v) => !Number.isFinite(v))) {
-        throw new ApiError(400, 'invalid_action', `Continuous action must be ${space.dim} finite floats.`);
-      }
-    }
+    if (space.kind === 'discrete' && (typeof action !== 'number' || !Number.isInteger(action) || action < 0 || action >= space.names.length))
+      throw new ApiError(400, 'invalid_action', `Discrete action must be an integer in 0..${space.names.length - 1}.`);
+    if (space.kind === 'continuous' && (!Array.isArray(action) || action.length !== space.dim || action.some((v) => !Number.isFinite(v))))
+      throw new ApiError(400, 'invalid_action', `Continuous action must be ${space.dim} finite floats.`);
   }
 
   #sessionToApi(s: MockWorldSession, frame: WorldStepFrame): WorldSession {
@@ -567,20 +518,18 @@ export class MockWorld {
 
   createSession(body: CreateWorldSession, now: number): WorldSession {
     const modelId = body.model_id?.trim() ?? '', runId = body.run_id?.trim() ?? '';
-    if (!modelId && !runId) throw new ApiError(400, 'invalid_body', 'Specify either `model_id` or `run_id`.');
-    if (modelId && runId) throw new ApiError(400, 'invalid_body', 'Specify either `model_id` or `run_id`, not both.');
-    if (!runId && body.checkpoint != null) throw new ApiError(400, 'invalid_body', '`checkpoint` is only valid when `run_id` is specified.');
+    if (!modelId && !runId) throw badBody('Specify either `model_id` or `run_id`.');
+    if (modelId && runId) throw badBody('Specify either `model_id` or `run_id`, not both.');
+    if (!runId && body.checkpoint != null) throw badBody('`checkpoint` is only valid when `run_id` is specified.');
     if (body.checkpoint != null && body.checkpoint !== 'best' && body.checkpoint !== 'last')
-      throw new ApiError(400, 'invalid_config', `checkpoint must be 'best' or 'last', got '${String(body.checkpoint)}'.`);
+      throw badConfig(`checkpoint must be 'best' or 'last', got '${String(body.checkpoint)}'.`);
     let m: WorldModel;
     if (runId) {
       const r = this.#findRun(runId), wr = this.#toRun(r, now), ckpt = body.checkpoint ?? (wr.has_best ? 'best' : 'last');
-      if ((ckpt === 'best' && !wr.has_best) || !wr.has_checkpoint)
-        throw new ApiError(404, 'world_model_not_found', `World run '${runId}' has no ${ckpt} checkpoint saved yet.`);
+      if ((ckpt === 'best' && !wr.has_best) || !wr.has_checkpoint) throw new ApiError(404, 'world_model_not_found', `World run '${runId}' has no ${ckpt} checkpoint saved yet.`);
       m = this.#modelFromRun(r, now, ckpt === 'last' ? `${r.modelId}-last` : r.modelId, ckpt);
     } else m = this.#findModel(modelId);
-    const { env, state } = this.#envForModel(m, body.init);
-    const id = shortId('ws', `${m.id}:${env}:${now}:${this.#nextId++}`);
+    const { env, state } = this.#envForModel(m, body.init), id = shortId('ws', `${m.id}:${env}:${now}:${this.#nextId++}`);
     const sess: MockWorldSession = {
       id, model: m, env, init: structuredClone(body.init), denoiseSteps: body.denoise_steps ?? m.denoise_steps,
       solver: body.solver ?? m.solver, seed: body.seed ?? 0, created: iso(now), state, step: 0, frameIndex: 0,
@@ -592,41 +541,36 @@ export class MockWorld {
 
   session(id: string): WorldSession {
     const s = this.#findSession(id), [width, height] = dims(s.model);
-    return this.#sessionToApi(s, { index: s.currentFrameIndex, width, height, url: `/api/world/sessions/${encodeURIComponent(s.id)}/frames/${s.currentFrameIndex}` });
+    return this.#sessionToApi(s, { index: s.currentFrameIndex, width, height, url: sessFrameUrl(s.id, s.currentFrameIndex) });
   }
 
   stepSession(id: string, body: WorldStepRequest): WorldStepResponse {
     const s = this.#findSession(id);
     this.#validateAction(s.model.action_space, body.action);
-    const steps = Math.max(1, Math.min(32, body.steps ?? 1));
+    const steps = clamp(body.steps ?? 1, 1, 32);
     s.solver = body.solver ?? s.solver;
     s.denoiseSteps = body.denoise_steps ?? s.denoiseSteps;
     let reward = 0, done = false;
-    for (let i = 0; i < steps; i++) {
-      const res = stepSim(s.state, body.action);
-      s.state = res.next; s.step++; reward = res.reward; done = res.done;
-    }
-    const baseMs = ARCH_SPECS[s.model.arch].stepMs * SOLVER_COST[s.solver] * (s.denoiseSteps / 4);
+    for (let i = 0; i < steps; i++) { const res = stepSim(s.state, body.action); s.state = res.next; s.step++; reward = res.reward; done = res.done; }
     const jitter = 0.92 + ((hash(`${id}:${s.step}`) % 17) / 100);
     return {
       session_id: s.id, step: s.step, frame: this.#buildFrame(s, s.state, body.format ?? 'url', true),
       reward: s.model.predict_reward ? reward : null, done: s.model.predict_done ? done : null,
-      latency_ms: r2(baseMs * steps * jitter),
+      latency_ms: r2(stepMsOf(s.model.arch, s.solver, s.denoiseSteps) * steps * jitter),
     };
   }
 
   resetSession(id: string, body: WorldResetRequest = {}): WorldSession {
     const s = this.#findSession(id);
-    const nextInit = body.init ?? (body.seed !== undefined && body.seed !== null && s.init.kind === 'env_seed' ? { ...s.init, seed: body.seed } : s.init);
+    const nextInit = body.init ?? (body.seed != null && s.init.kind === 'env_seed' ? { ...s.init, seed: body.seed } : s.init);
     const { env, state } = this.#envForModel(s.model, nextInit);
     s.env = env; s.init = structuredClone(nextInit); s.state = state; s.step = 0;
-    if (body.seed !== undefined && body.seed !== null) s.seed = body.seed;
+    if (body.seed != null) s.seed = body.seed;
     return this.#sessionToApi(s, this.#buildFrame(s, state, body.format ?? 'url', true));
   }
 
   rolloutSession(id: string, body: WorldRolloutRequest): WorldRolloutResponse {
-    const s = this.#findSession(id);
-    const solver = body.solver ?? s.solver, denoiseSteps = body.denoise_steps ?? s.denoiseSteps, format = body.format ?? 'url';
+    const s = this.#findSession(id), solver = body.solver ?? s.solver, denoiseSteps = body.denoise_steps ?? s.denoiseSteps, format = body.format ?? 'url';
     let totalActions = 0;
     const branches: WorldRolloutBranch[] = body.branches.map((actions, idx) => {
       let branchState: SimState = { ...s.state };
@@ -634,14 +578,11 @@ export class MockWorld {
       for (const act of actions) {
         this.#validateAction(s.model.action_space, act);
         const res = stepSim(branchState, act);
-        branchState = res.next;
-        frames.push(this.#buildFrame(s, branchState, format, false));
-        rewards.push(res.reward); dones.push(res.done); totalActions++;
+        branchState = res.next; frames.push(this.#buildFrame(s, branchState, format, false)); rewards.push(res.reward); dones.push(res.done); totalActions++;
       }
       return { index: idx, frames, ...(s.model.predict_reward ? { rewards } : {}), ...(s.model.predict_done ? { dones } : {}) };
     });
-    const perStep = ARCH_SPECS[s.model.arch].stepMs * SOLVER_COST[solver] * (denoiseSteps / 4);
-    return { session_id: s.id, start_step: s.step, branches, latency_ms: r2(Math.max(1, totalActions) * perStep) };
+    return { session_id: s.id, start_step: s.step, branches, latency_ms: r2(Math.max(1, totalActions) * stepMsOf(s.model.arch, solver, denoiseSteps)) };
   }
 
   deleteSession(id: string): void { this.#findSession(id); this.#sessions.delete(id); }

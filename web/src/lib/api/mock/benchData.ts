@@ -126,7 +126,8 @@ const AGENT_QUALITY: Record<string, number> = {
 };
 export function agentSkill(agent: LabelAgentId, model: string | null, effort: string, salt: string): Skill {
   const r = rng(hash(`agent:${salt}`));
-  const q = agent === 'claude' ? (AGENT_QUALITY[model ?? 'haiku'] ?? 0.66) : agent === 'antigravity' ? (AGENT_QUALITY[model ?? 'gemini-4-neon'] ?? 0.72) : 0.6;
+  const key = model ?? (agent === 'claude' ? 'haiku' : 'gemini-4-neon');
+  const q = agent === 'claude' ? (Object.hasOwn(AGENT_QUALITY, key) ? AGENT_QUALITY[key]! : 0.66) : agent === 'antigravity' ? (Object.hasOwn(AGENT_QUALITY, key) ? AGENT_QUALITY[key]! : 0.72) : 0.6;
   const lift = effort === 'high' ? 0.04 : effort === 'medium' ? 0.02 : 0;
   return {
     map: 0.22 + (q + lift) * 0.22 + r() * 0.02, fragility: 0.55, fragile: { color_cast: 0.4, low_contrast: 0.6 },
@@ -180,7 +181,7 @@ export function generateResult(input: ResultInput): GeneratedResult {
   const ran = input.conditions ? input.plan.conditions.filter((c) => !input.conditionsRun || input.conditionsRun.includes(c.condition)) : [];
   if (ran.length) {
     const conditions: BenchConditionResult[] = ran.map((c) => {
-      const hard = (HARDNESS[c.condition] ?? 0.4) * s.fragility * (s.fragile?.[c.condition] ?? 1);
+      const hard = (Object.hasOwn(HARDNESS, c.condition) ? HARDNESS[c.condition]! : 0.4) * s.fragility * (s.fragile && Object.hasOwn(s.fragile, c.condition) ? s.fragile[c.condition]! : 1);
       const points = c.severities.map((sev) => {
         const keep = clamp(1 - hard * (sev / 5) ** 1.35 + jitter(0.015), 0.02, 1.03);
         const m = r4(map50_95 * keep);

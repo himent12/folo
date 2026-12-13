@@ -8,7 +8,7 @@ import {
   escapeText, evaluatesJsx, hasCall, IDENT, isComponentTag, isDynamic, isFunctionExpr, isJsx,
   jsxWithin, literal, memberName, needsDerived, propKey, RAW_TEXT, SVG, tagName, VOID, type Knowledge, type Node,
 } from './ast.ts';
-import { eventOf } from '../runtime/names.ts';
+import { DELEGATED, eventOf } from '../runtime/names.ts';
 
 type Range = { s: number; e: number };
 type Chunk = string | Range;
@@ -23,7 +23,6 @@ export interface JsxOptions { scope?: string; runtime?: string }
 class CompileError extends Error {}
 
 const set = (s: string) => new Set(s.split(' ')), J = JSON.stringify;
-const DELEGATED = set('beforeinput click change dblclick contextmenu focusin focusout input keydown keyup mousedown mousemove mouseout mouseover mouseup pointerdown pointermove pointerout pointerover pointerup touchend touchmove touchstart');
 const PROPS = new Map('allowFullscreen async autofocus autoplay checked controls default disabled formNoValidate indeterminate inert isMap loop multiple muted noModule noValidate open playsInline readOnly required reversed selected value volume defaultValue defaultChecked srcObject innerHTML textContent innerText'.split(' ').map((p) => [p.toLowerCase(), p] as const));
 const TEMPLATE_CANNOT_SET = set('indeterminate muted volume defaultValue defaultChecked srcObject innerHTML textContent innerText');
 const BOOLEAN_ATTRS = set('allowfullscreen async autofocus autoplay checked controls default disabled formnovalidate indeterminate inert ismap loop multiple muted nomodule novalidate open playsinline readonly required reversed seamless selected webkitdirectory defer disablepictureinpicture disableremoteplayback');

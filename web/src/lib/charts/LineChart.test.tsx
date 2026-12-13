@@ -2,10 +2,10 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { deep, field, flush as flushSync, signal, tick } from 'fw';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { gChord } from '$lib/shell/shortcuts';
 import { memoPathsOf, pathsOf, seriesSummary, type Series } from './lineAxes';
-import { createChartEnv, makeRect, sendKey, sendKeyAsync, sendPtr, tapAt } from './testHelpers.testing';
+import { createTestScope, firePointer, makeRect, pressKey as sendKey, pressKeyAsync as sendKeyAsync, tapAt, withBlocker } from '../../../framework/testing';
 
 const placed = vi.hoisted(() => ({ n: 0 }));
 vi.mock('./endLabels', async (load) => {
@@ -27,15 +27,15 @@ vi.mock('./endLabels', async (load) => {
 
 const { default: LineChart } = await import('./LineChart');
 type LineChartProps = Parameters<typeof LineChart>[0];
-const env = createChartEnv();
-afterEach(() => env.teardown());
+const env = createTestScope({ autoAfterEach: true, restoreMocks: true });
+const sendPtr = (el: EventTarget, type: string, init: PointerEventInit = {}) => firePointer(el, type, init, true);
 
 function mountAt(props: Record<string, unknown>, w = 640) {
   const live = new Proxy({} as LineChartProps, {
     get: (_, k) => props[k as string], has: (_, k) => k in props, ownKeys: () => Reflect.ownKeys(props),
     getOwnPropertyDescriptor: (_, k) => (k in props ? { configurable: true, enumerable: true, get: () => props[k as string] } : undefined),
   });
-  return env.mount(() => <LineChart {...live} bind:picked={field(props as unknown as LineChartProps, 'picked')} />, { width: w });
+  return env.mountChart(() => <LineChart {...live} bind:picked={field(props as unknown as LineChartProps, 'picked')} />, { width: w });
 }
 
 const pts = (f: (x: number) => number, n = 30) => Array.from({ length: n }, (_, x) => ({ x, y: f(x) }));
@@ -46,7 +46,7 @@ const lineA = (n = 4, label = 'mAP') => [{ id: 'a', label, color: 'red', points:
 describe('LineChart keyboard and touch', () => {
   it('speaks keyboard-scrubbed values, shows focus-visible hints, syncs bound cursor, and pins/releases touch with blockers', async () => {
     const cursor = signal<number | null>(null);
-    const s = env.mount(() => <LineChart series={lineA(4)} label="synced" xTitle={(x) => `Epoch ${x}`} legendNote="Last" bind:cursor={cursor} />, { width: 400 });
+    const s = env.mountChart(() => <LineChart series={lineA(4)} label="synced" xTitle={(x) => `Epoch ${x}`} legendNote="Last" bind:cursor={cursor} />, { width: 400 });
     const live = s.target.querySelector('[aria-live]')!, note = () => s.target.querySelector('.legend .note')!.textContent;
     expect(s.svg.getAttribute('role')).toBe('group');
     s.svg.matches = ((sel: string) => sel === ':focus-visible') as unknown as typeof s.svg.matches;
@@ -55,7 +55,7 @@ describe('LineChart keyboard and touch', () => {
     await sendKeyAsync(s.svg, 'End'); expect(live.textContent).toContain('Epoch 3');
     sendPtr(s.svg, 'pointermove', { clientX: 10 }); expect(live.textContent).toBe('');
     await sendKeyAsync(s.svg, 'End'); cursor.set(null); flushSync(); expect(live.textContent).toBe('');
-    env.teardown();
+    env.reset();
 
     const props = deep({ series: lineA(5, 'long'), label: 'touch', xTitle: (x: number) => `Epoch ${x}`, picked: null as string | null });
     const t = mountAt(props, 400);
@@ -64,7 +64,7 @@ describe('LineChart keyboard and touch', () => {
     expect([!!t.target.querySelector('.cursor.pinned'), t.target.querySelector('.pill text')!.textContent]).toEqual([true, expect.stringMatching(/^Epoch \d$/)]);
     const tip = Object.assign(document.createElement('div'), { id: 'folo-tooltip' }); tip.setAttribute('data-show', '');
     for (const el of [Object.assign(document.createElement('dialog'), { open: true }), Object.assign(document.createElement('div'), { className: 'info-pop open' }), tip]) {
-      env.withBlocker(el, () => { expect(sendKey(document, 'Escape', { bubbles: false }).defaultPrevented).toBe(false); });
+      withBlocker(el, () => { expect(sendKey(document, 'Escape', { bubbles: false }).defaultPrevented).toBe(false); });
     }
     gChord.set(true); env.defer(() => gChord.set(false));
     expect(sendKey(document, 'Escape', { bubbles: false }).defaultPrevented).toBe(false);
@@ -87,7 +87,7 @@ describe('LineChart pick, ticks, annotations, end labels, marks, and perf', () =
     sendPtr(svg, 'pointermove', { clientX: 200, clientY: 47 });
     sendPtr(svg, 'pointerup', { clientX: 200, clientY: 47, button: 0 });
     expect([pickProps.picked, picks]).toEqual(['c1', ['c1']]);
-    env.teardown();
+    env.reset();
 
     expect(yTicks(mountAt({ series: [{ id: 'a', label: 'a', color: 'red', points: pts((x) => x / 30) }], label: 't', yDomain: [0, 1] }).target)).toEqual(['0.00', '0.25', '0.50', '0.75', '1.00']);
     const lb = mountAt({ series: [{ id: 'a', label: 'a', color: 'red', points: pts((x) => 0.3 + x / 3) }], label: 't', yLog: true, yDomain: [0.01, 10] });
@@ -95,7 +95,7 @@ describe('LineChart pick, ticks, annotations, end labels, marks, and perf', () =
     const ann = mountAt({ series: [{ id: 'a', label: 'a', color: 'red', points: pts((x) => x), end: 'failed' }], label: 't', xDomain: [0, 29], xMark: { x: 26, label: 'mosaic off' }, xEvent: { x: 29, label: 'failed during epoch 30' } });
     const ys = [...ann.target.querySelectorAll('text.mark-label')].map((l) => Number(l.getAttribute('y')));
     expect(ys[1]!).toBeGreaterThan(ys[0]!);
-    env.teardown();
+    env.reset();
 
     const endSeries = [
       { id: 'a', label: 'fasteners-s', color: 'red', end: 'live' as const, points: pts((x) => x / 30).slice(0, 12) },
@@ -120,7 +120,7 @@ describe('LineChart pick, ticks, annotations, end labels, marks, and perf', () =
     const raf = vi.spyOn(window, 'requestAnimationFrame');
     const s2 = [{ id: 'a', label: 'box', color: 'red', points: pts((x) => 2 - x / 40, 40) }, { id: 'b', label: 'cls', color: 'blue', points: pts((x) => 1.5 - x / 60, 40) }];
     const p1 = deep({ series: s2, yDomain: [0, 2] as [number, number] });
-    const elView = env.mount(() => <LineChart series={p1.series} label="perf" endDots endLabels yDomain={p1.yDomain} />, { width: 900 });
+    const elView = env.mountChart(() => <LineChart series={p1.series} label="perf" endDots endLabels yDomain={p1.yDomain} />, { width: 900 });
     raf.mockClear();
     const before = placed.n;
     for (let i = 0; i < 4; i++) { p1.series = copy(s2); flushSync(); vi.advanceTimersByTime(250); }
@@ -128,9 +128,9 @@ describe('LineChart pick, ticks, annotations, end labels, marks, and perf', () =
     p1.yDomain = [0, 4]; flushSync();
     for (let t = 0; t < 400; t += 16) { vi.advanceTimersByTime(16); flushSync(); }
     expect([raf.mock.calls.length > 5, placed.n - before]).toEqual([true, 1]);
-    env.teardown();
+    env.reset();
 
-    const h = env.mount(() => <LineChart series={[{ id: 'a', label: 'box', color: 'red', area: true, end: 'live', points: pts((x) => 2 - x / 40, 40) }]} label="perf" endDots />, { width: 640 });
+    const h = env.mountChart(() => <LineChart series={[{ id: 'a', label: 'box', color: 'red', area: true, end: 'live', points: pts((x) => 2 - x / 40, 40) }]} label="perf" endDots />, { width: 640 });
     const data = h.target.querySelector('g[clip-path]')!, seen: MutationRecord[] = [], watch = new MutationObserver((m) => seen.push(...m));
     env.defer(() => watch.disconnect());
     watch.observe(data, { subtree: true, childList: true, attributes: true, characterData: true });

@@ -1,15 +1,13 @@
 // Reactive data structures: `deep`, `snapshot`, `ReactiveMap`, `ReactiveSet`, `MediaQuery`, and `createSubscriber`.
-
 import { isTracking, signal, untrack, watchedSignal, type Signal } from './core';
 
 const STATE = Symbol.for('fw.deep'), MISSING = Symbol('fw.missing'), hasOwn = Object.prototype.hasOwnProperty;
 const bump = (s: Signal<number>) => s.set((n) => n + 1);
-
-function isPlain(v: unknown): v is object {
+const isPlain = (v: unknown): v is object => {
   if (typeof v !== 'object' || v === null) return false;
   const proto = Object.getPrototypeOf(v);
   return proto === Object.prototype || proto === Array.prototype || proto === null;
-}
+};
 
 /** A deeply reactive proxy of a plain object or array (port of `$state({...})` / `$state([...])`). */
 export function deep<T>(value: T): T {
@@ -31,25 +29,16 @@ export function deep<T>(value: T): T {
       if (isArray && prop === 'length') {
         const arr = t as unknown as unknown[], oldLen = arr.length;
         arr.length = v as number;
-        if (oldLen !== arr.length) {
-          for (let i = arr.length; i < oldLen; i++) bumpProp(String(i));
-          bumpProp('length');
-          bump(version);
-        }
+        if (oldLen !== arr.length) { for (let i = arr.length; i < oldLen; i++) bumpProp(String(i)); bumpProp('length'); bump(version); }
         return true;
       }
       const next = (t[prop] = deep(v));
-      if (!had || !Object.is(old, next)) {
-        bumpProp(prop);
-        if (!had) { bump(version); if (isArray) bumpProp('length'); }
-      }
+      if (!had || !Object.is(old, next)) { bumpProp(prop); if (!had) { bump(version); if (isArray) bumpProp('length'); } }
       return true;
     },
     deleteProperty(t, prop) {
       if (!hasOwn.call(t, prop)) return true;
-      delete t[prop];
-      bumpProp(prop);
-      bump(version);
+      delete t[prop]; bumpProp(prop); bump(version);
       return true;
     },
     ownKeys(t) { version.get(); return Reflect.ownKeys(t); },
@@ -69,46 +58,32 @@ export function snapshot<T>(value: T): T {
 }
 
 type KeySlot = Signal<number> | Set<Signal<number>>;
-
-function bumpSlot(slot: KeySlot | undefined): void {
-  if (slot instanceof Set) for (const s of slot) bump(s);
-  else if (slot !== undefined) bump(slot);
-}
+const bumpSlot = (slot: KeySlot | undefined) => { if (slot instanceof Set) for (const s of slot) bump(s); else if (slot !== undefined) bump(slot); };
 
 function trackKey<K>(keys: Map<K, KeySlot>, version: Signal<number>, k: K, read: () => unknown): void {
   const existing = keys.get(k);
-  if (existing !== undefined) { (existing instanceof Set ? existing.values().next().value! : existing).get(); return; }
+  if (existing !== undefined) return void (existing instanceof Set ? existing.values().next().value! : existing).get();
   let stamp = version.peek(), snap = read();
-  const unchanged = () => {
-    const v = version.peek();
-    if (v === stamp) return true;
-    if (Object.is(read(), snap)) { stamp = v; return true; }
-    return false;
-  };
+  const unchanged = () => { const v = version.peek(); if (v === stamp) return true; if (Object.is(read(), snap)) { stamp = v; return true; } return false; };
   const s = watchedSignal(0, (on) => {
     const cur = keys.get(k);
     if (on) {
-      const same = unchanged();
-      snap = MISSING;
-      stamp = version.peek();
+      const same = unchanged(); snap = MISSING; stamp = version.peek();
       if (cur === undefined) keys.set(k, s);
       else if (cur instanceof Set) cur.add(s);
       else if (cur !== s) keys.set(k, new Set([cur, s]));
       if (!same) bump(s);
     } else {
-      stamp = version.peek();
-      snap = read();
+      stamp = version.peek(); snap = read();
       if (cur === s) keys.delete(k);
       else if (cur instanceof Set) {
         cur.delete(s);
-        if (cur.size === 0) keys.delete(k);
-        else if (cur.size === 1) keys.set(k, cur.values().next().value!);
+        if (cur.size === 0) keys.delete(k); else if (cur.size === 1) keys.set(k, cur.values().next().value!);
       }
     }
   }, unchanged);
   s.get();
 }
-
 const notifyKey = <K>(keys: Map<K, KeySlot>, version: Signal<number>, k: K) => { bumpSlot(keys.get(k)); bump(version); };
 const notifyAll = <K>(keys: Map<K, KeySlot>, version: Signal<number>) => { for (const slot of keys.values()) bumpSlot(slot); bump(version); };
 
@@ -116,10 +91,7 @@ const notifyAll = <K>(keys: Map<K, KeySlot>, version: Signal<number>) => { for (
 export class ReactiveMap<K, V> extends Map<K, V> {
   #keys = new Map<K, KeySlot>();
   #version = signal(0);
-  constructor(entries?: Iterable<readonly [K, V]> | null) {
-    super();
-    if (entries) for (const [k, v] of entries) super.set(k, v);
-  }
+  constructor(entries?: Iterable<readonly [K, V]> | null) { super(); if (entries) for (const [k, v] of entries) super.set(k, v); }
   #track(k: K) { if (isTracking()) trackKey(this.#keys, this.#version, k, () => (super.has(k) ? super.get(k) : MISSING)); }
   override get(k: K): V | undefined { this.#track(k); return super.get(k); }
   override has(k: K): boolean { this.#track(k); return super.has(k); }
@@ -143,10 +115,7 @@ export class ReactiveMap<K, V> extends Map<K, V> {
 export class ReactiveSet<T> extends Set<T> {
   #keys = new Map<T, KeySlot>();
   #version = signal(0);
-  constructor(values?: Iterable<T> | null) {
-    super();
-    if (values) for (const v of values) super.add(v);
-  }
+  constructor(values?: Iterable<T> | null) { super(); if (values) for (const v of values) super.add(v); }
   override has(v: T): boolean { if (isTracking()) trackKey(this.#keys, this.#version, v, () => super.has(v)); return super.has(v); }
   override add(v: T): this { if (!super.has(v)) { super.add(v); notifyKey(this.#keys, this.#version, v); } return this; }
   override delete(v: T): boolean { const had = super.delete(v); if (had) notifyKey(this.#keys, this.#version, v); return had; }
@@ -179,12 +148,7 @@ export class MediaQuery {
         mql?.addEventListener('change', onChange);
         stop = () => mql?.removeEventListener('change', onChange);
         if (mql && mql.matches !== this.#last) onChange();
-      } else {
-        this.#subscribed = false;
-        const s = stop;
-        stop = undefined;
-        s?.();
-      }
+      } else { this.#subscribed = false; const s = stop; stop = undefined; s?.(); }
     }));
   }
   get current(): boolean {
@@ -196,10 +160,8 @@ export class MediaQuery {
   get(): boolean { return this.current; }
   peek(): boolean { return this.#mql?.matches ?? false; }
 }
-
 /** `new MediaQuery(query)` as a function. */
-export function mediaQuery(query: string): MediaQuery { return new MediaQuery(query); }
-
+export const mediaQuery = (query: string) => new MediaQuery(query);
 /** Port of svelte/reactivity `createSubscriber`: starts `start(update)` once while tracked, stops when unwatched. */
 export function createSubscriber(start: (update: () => void) => (() => void) | void): () => void {
   let stop: (() => void) | void;
