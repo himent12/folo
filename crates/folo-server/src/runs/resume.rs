@@ -13,7 +13,7 @@ use crate::store::AutoBatchOptions;
 use crate::util::{parse_rfc3339, unix_now};
 
 use super::entry::status_event;
-use super::{RunEntry, RunState, Runs, add_paused, best_from_ckpt, mark_resume};
+use super::{RunEntry, RunState, Runs, add_paused, best_from_ckpt, mark_resume, merge_best};
 
 fn invalid_body(msg: impl Into<String>) -> Error {
     Error::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_body", msg)
@@ -76,12 +76,7 @@ pub(crate) fn validate_checkpoint(
         )));
     }
     let resume_epoch = done.min(u32::MAX as u64) as u32;
-    let best = ckpt.best.fitness.map(|f| f as f32).filter(|f| f.is_finite()).and_then(|map50_95| {
-        u32::try_from(ckpt.best.epoch + 1)
-            .ok()
-            .filter(|&ep| ep <= resume_epoch)
-            .map(|epoch| BestEpoch { epoch, map50_95 })
-    });
+    let best = best_from_ckpt(ckpt.best, Some(resume_epoch));
     let auto_batch = ckpt_cfg
         .as_ref()
         .filter(|c| c.auto_batch)
@@ -172,19 +167,11 @@ impl Runs {
             extra_differ.push("compute.swarm_size");
         }
         let (a, b) = (serde_json::to_value(&stored).unwrap(), serde_json::to_value(&wanted).unwrap());
-        let mut differ: Vec<&str> = a
-            .as_object()
-            .unwrap()
-            .iter()
-            .filter(|(k, v)| !matches!(k.as_str(), "device" | "compute") && b.get(k.as_str()) != Some(v))
-            .map(|(k, _)| k.as_str())
-            .collect();
-        for (k, v) in b.as_object().unwrap() {
-            if !matches!(k.as_str(), "device" | "compute")
-                && a.get(k.as_str()) != Some(v)
-                && !differ.contains(&k.as_str())
-            {
-                differ.push(k.as_str());
+        let (ao, bo) = (a.as_object().unwrap(), b.as_object().unwrap());
+        let mut differ: Vec<&str> = Vec::new();
+        for k in ao.keys().chain(bo.keys()).map(String::as_str) {
+            if !matches!(k, "device" | "compute") && ao.get(k) != bo.get(k) && !differ.contains(&k) {
+                differ.push(k);
             }
         }
         for k in extra_differ {
@@ -366,22 +353,9 @@ impl RunEntry {
                 .map(|s| s.step)
                 .unwrap_or_else(|| u64::from(resume_epoch).saturating_mul(r.steps_per_epoch))
         };
-        r.best = if resume_epoch == 0 {
-            None
-        } else {
-            let mut best = r.best.filter(|b| b.epoch <= resume_epoch);
-            for ep in &retained.epochs {
-                if best.is_none_or(|b| ep.val.map50_95 > b.map50_95) {
-                    best = Some(BestEpoch { epoch: ep.epoch, map50_95: ep.val.map50_95 });
-                }
-            }
-            if let Some(cb) = ckpt_best
-                && best.is_none_or(|b| cb.map50_95 > b.map50_95)
-            {
-                best = Some(cb);
-            }
-            best
-        };
+        r.best = (resume_epoch > 0)
+            .then(|| merge_best(r.best.filter(|b| b.epoch <= resume_epoch), &retained.epochs, ckpt_best))
+            .flatten();
         r.eta_s = None;
         st.tail.clear();
         st.attempt += 1;
@@ -538,39 +512,11 @@ mod tests {
 
     #[test]
     fn validate_checkpoint_ignores_f32_overflowing_fitness() {
-        use folo_core::rng::Rng;
-        use folo_nn::io::{
-            BestState, CheckpointParts, FileKind, Metadata, ModelConfig, RngState, save_checkpoint,
-        };
-        use folo_nn::optim::{Sgd, StandardGroups};
-        use folo_nn::{DecayKind, Linear, LrSchedule};
-
         let dir = TestDir::new("resume-validate-f32-overflow");
         let path = dir.join("last.folo");
-        let mut rng = Rng::seed(0);
-        let model = Linear::new(2, 2, true, &mut rng);
-        let optim = Sgd::new(StandardGroups::from_module(&model).into_groups(0.01, 0.9, 5e-4)).unwrap();
-        let sched = LrSchedule::new(DecayKind::Cosine, 5, 2, 0.01, 0.0, 0.1, 0.8).unwrap();
-        let meta =
-            Metadata::new(FileKind::Checkpoint, ModelConfig::new("n", 1).unwrap(), vec!["box".into()], 64)
-                .unwrap();
-        let rng_state = RngState { seed: 0, streams: [("data".to_string(), Rng::seed(0))].into() };
-        let train_cfg = serde_json::json!({ "epochs": 5 });
-        let parts = CheckpointParts {
-            model: &model,
-            ema: None,
-            optimizer: &optim,
-            schedule: &sched,
-            rng: &rng_state,
-            epoch: 2,
-            best: BestState { fitness: Some(1e100), epoch: 0 },
-            train_config: &train_cfg,
-        };
-        save_checkpoint(&path, &meta, &parts).unwrap();
-
+        crate::runs::tests::write_valid_checkpoint(&path, 2, 0, 1e100);
         let file = crate::engine::read_model_file(&path).unwrap();
         let validated = super::validate_checkpoint(&file, "m_1", "last", Some(5)).unwrap();
-        assert_eq!(validated.resume_epoch, 2);
-        assert_eq!(validated.best, None);
+        assert_eq!((validated.resume_epoch, validated.best), (2, None));
     }
 }

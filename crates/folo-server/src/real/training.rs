@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use folo_api::{
-    BBox, CloudOffer, Compute, DatasetFormat, LogLevel, Run, RunCloud, RunSamples, RunStatus, Sample,
-    ScoredBox, TrainConfig,
+    BBox, CloudOffer, Compute, DatasetFormat, LogLevel, Run, RunSamples, RunStatus, Sample, ScoredBox,
+    TrainConfig,
 };
 use folo_core::Device;
 use serde::Deserialize;
@@ -100,7 +100,7 @@ impl RealStore {
                     checkpoint,
                     val_offset,
                     device,
-                    run_cloud(&compute, &connected, offer),
+                    cloud::run_cloud(&compute, &connected, offer),
                     options,
                 )?;
                 self.start_cloud(entry, connected, Some(fingerprint))
@@ -281,8 +281,4 @@ pub(super) fn upload_fingerprint(format: DatasetFormat, idx: &Index) -> String {
     let format =
         serde_json::to_value(format).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
     format!("dataset-{format}-{}", idx.fingerprint.hash)
-}
-
-pub(super) fn run_cloud(compute: &Compute, connected: &cloud::Connected, offer: CloudOffer) -> RunCloud {
-    cloud::run_cloud(compute, connected, offer)
 }

@@ -48,7 +48,7 @@ fn new_rollback_token() -> String {
 
 impl RealStore {
     pub(super) fn entry(&self, id: &str) -> Result<Arc<Entry>> {
-        self.entries.read().unwrap().get(id).ok_or_else(|| Error::not_found("dataset", id))
+        read_rw(&self.entries).get(id).ok_or_else(|| Error::not_found("dataset", id))
     }
 
     pub(super) fn read_registry_cached(&self) -> Result<RegistryFile> {
@@ -58,7 +58,7 @@ impl RealStore {
     pub(super) fn fresh_index(&self, e: &Entry) -> Result<Arc<Index>> {
         let current = e.current();
         {
-            let mut slot = e.slot.lock().unwrap();
+            let mut slot = lock_m(&e.slot);
             if slot.checking || slot.checked.elapsed() < self.recheck_every {
                 return current;
             }
@@ -68,7 +68,7 @@ impl RealStore {
         if let Ok(cur) = &current
             && Fingerprint::of(&cur.watched, &cur.excluded) == cur.fingerprint
         {
-            let mut slot = e.slot.lock().unwrap();
+            let mut slot = lock_m(&e.slot);
             (slot.checked, slot.checking, guard.1) = (Instant::now(), false, false);
             return current;
         }
@@ -80,9 +80,9 @@ impl RealStore {
     }
 
     fn snapshot(&self, e: &Entry, idx: &Index) {
-        let _list = self.entries.write().unwrap();
+        let _list = write_rw(&self.entries);
         let changed = {
-            let mut r = e.reg.lock().unwrap();
+            let mut r = lock_m(&e.reg);
             let changed = r.classes != idx.classes || r.splits != idx.splits;
             (r.classes, r.splits) = (idx.classes.clone(), idx.splits);
             changed
@@ -142,42 +142,34 @@ impl RealStore {
         self.registry_loaded()?;
         let path = crate::index::resolve_input_path(&path).to_string_lossy().into_owned();
         let want = std::fs::canonicalize(&path).ok();
-        let same = |table: &EntryTable| {
+        let share_existing = |table: &EntryTable| {
             let want = want.as_ref()?;
-            table.iter().find_map(|e| {
-                let r_path = {
-                    let r = e.reg.lock().unwrap();
-                    if format != DatasetFormat::Auto && format != r.format {
-                        return None;
-                    }
-                    r.path.clone()
+            let e = table.list.iter().find(|e| {
+                let (e_format, e_path) = {
+                    let r = lock_m(&e.reg);
+                    (r.format, r.path.clone())
                 };
-                (std::fs::canonicalize(&r_path).ok().as_ref() == Some(want)).then(|| e.clone())
-            })
+                (format == DatasetFormat::Auto || format == e_format)
+                    && std::fs::canonicalize(&e_path).ok().as_ref() == Some(want)
+            })?;
+            e.shared.store(true, Ordering::SeqCst);
+            Some(e.id.clone())
         };
-        let existing = {
-            let table = self.entries.read().unwrap();
-            same(&table).map(|e| {
-                e.shared.store(true, Ordering::SeqCst);
-                e.id().to_string()
-            })
-        };
+        let existing = share_existing(&read_rw(&self.entries));
         if let Some(id) = existing {
             return self.get_dataset(&id).map(|ds| (ds, None));
         }
         crate::index::preflight(&path, format)?;
         let _files = read_rw(&self.files);
         let idx = Arc::new(Index::build(&path, format, &own_state(&self.data_dir))?);
-        let mut table = self.entries.write().unwrap();
-        if let Some(e) = same(&table) {
-            e.shared.store(true, Ordering::SeqCst);
-            let id = e.id().to_string();
+        let mut table = write_rw(&self.entries);
+        if let Some(id) = share_existing(&table) {
             drop(table);
             return self.get_dataset(&id).map(|ds| (ds, None));
         }
         let mut file = self.read_registry_cached()?;
         let used = self.run_dataset_ids();
-        let live = |id: &str| table.contains(id);
+        let live = |id: &str| table.by_id.contains_key(id);
         let back = want
             .as_deref()
             .and_then(|w| file.tombstones.iter().position(|t| t.is(w, idx.format) && !live(&t.id)));
@@ -189,7 +181,7 @@ impl RealStore {
         };
         let taken = |n: &str| {
             let lo = n.to_lowercase();
-            table.iter().any(|e| e.reg.lock().unwrap().name.to_lowercase() == lo)
+            table.list.iter().any(|e| lock_m(&e.reg).name.to_lowercase() == lo)
                 || file.datasets.iter().any(|r| r.name.to_lowercase() == lo)
         };
         let name = match name {
@@ -228,13 +220,13 @@ impl RealStore {
 
     pub(super) fn unregister(&self, id: &str) -> Result<()> {
         self.registry_loaded()?;
-        self.unregister_locked(id, self.entries.write().unwrap())
+        self.unregister_locked(id, write_rw(&self.entries))
     }
 
     pub(super) fn unregister_if_unused(&self, id: &str, token: &str) -> Result<()> {
         let _files = write_rw(&self.files);
         self.registry_loaded()?;
-        let table = self.entries.write().unwrap();
+        let table = write_rw(&self.entries);
         let entry = table.get(id).ok_or_else(|| Error::not_found("dataset", id))?;
         let in_use = |msg: &str| Error::conflict("dataset_in_use", format!("dataset '{id}' {msg}"));
         if entry.rollback_token.as_deref() != Some(token) {
@@ -270,7 +262,7 @@ impl RealStore {
         self.save_registry(&mut file, Gains::Tombstone)?;
         table.remove(id);
         let _deleted = entry.as_ref().map(|e| {
-            let mut d = e.deleted.lock().unwrap();
+            let mut d = lock_m(&e.deleted);
             *d = true;
             d
         });
@@ -325,7 +317,7 @@ fn save_index(dir: &Path, e: &Entry, idx: &Index) {
     if folo_data::guard::installed() {
         return;
     }
-    let (id, path) = (e.id(), index_path(dir, e.id()));
+    let (id, path) = (&e.id, index_path(dir, &e.id));
     let bytes = serde_json::to_vec(idx).expect("indexes serialize");
     e.write_cache(|| {
         if let Err(err) = write_atomic(&path, &bytes) {

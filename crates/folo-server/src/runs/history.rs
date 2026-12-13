@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use folo_api::{BestEpoch, Epoch, LogLevel, LogLine, RunEvent, RunLogs, RunMetrics, Step};
+use folo_api::{Epoch, LogLevel, LogLine, RunEvent, RunLogs, RunMetrics, Step};
 use serde::Deserialize;
 
 use crate::error::Result;
@@ -18,7 +18,7 @@ use crate::store::{
 use crate::util::{fnv1a, parse_rfc3339, rfc3339, unix_now};
 
 use super::entry::{model_metrics, status_event};
-use super::{RunFile, Runs, best_from_ckpt};
+use super::{RunFile, Runs, best_from_ckpt, merge_best};
 
 const HASH_WINDOW: u64 = 512;
 
@@ -60,34 +60,14 @@ struct ResumeTag {
     epoch: Option<u32>,
 }
 
-struct StrCheck;
-impl<'de> Deserialize<'de> for StrCheck {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        struct V;
-        impl serde::de::Visitor<'_> for V {
-            type Value = StrCheck;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a string")
-            }
-            fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
-                Ok(StrCheck)
-            }
-            fn visit_string<E: serde::de::Error>(self, _: String) -> std::result::Result<Self::Value, E> {
-                Ok(StrCheck)
-            }
-        }
-        d.deserialize_str(V)
-    }
-}
-
 #[derive(Deserialize)]
-struct LogLineCheck {
-    #[serde(rename = "t")]
-    _t: StrCheck,
+struct LogLineCheck<'a> {
+    #[serde(borrow, rename = "t")]
+    _t: Cow<'a, str>,
     #[serde(rename = "level")]
     _level: LogLevel,
-    #[serde(rename = "message")]
-    _message: StrCheck,
+    #[serde(borrow, rename = "message")]
+    _message: Cow<'a, str>,
 }
 
 impl ParsedMetrics {
@@ -197,11 +177,7 @@ impl MetricsCache {
         tail: &[Step],
         q: &MetricsQuery,
     ) -> RunMetrics {
-        let Ok(mut file) = File::open(path) else {
-            self.reset();
-            return self.parsed.select_with_tail(epochs_done, waiting_resume, tail, q);
-        };
-        let Ok(meta) = file.metadata() else {
+        let Ok((mut file, meta)) = File::open(path).and_then(|f| f.metadata().map(|m| (f, m))) else {
             self.reset();
             return self.parsed.select_with_tail(epochs_done, waiting_resume, tail, q);
         };
@@ -392,19 +368,7 @@ pub(super) fn reconcile(file: &mut RunFile, dir: &Path) {
     if done == file.epochs_done {
         return;
     }
-    let mut best = file.run.best;
-    for e in &m.epochs {
-        if best.is_none_or(|b| e.val.map50_95 > b.map50_95) {
-            best = Some(BestEpoch { epoch: e.epoch, map50_95: e.val.map50_95 });
-        }
-    }
-    if let Some((_, b)) = ckpt
-        && let Some(cb) = best_from_ckpt(b, None)
-        && best.is_none_or(|x| cb.map50_95 > x.map50_95)
-    {
-        best = Some(cb);
-    }
-    file.run.best = best;
+    file.run.best = merge_best(file.run.best, &m.epochs, ckpt.and_then(|(_, b)| best_from_ckpt(b, None)));
     file.last_metrics = m.epochs.last().filter(|e| e.epoch == done).map(|e| model_metrics(&e.val));
     file.epochs_done = done;
 }
@@ -431,53 +395,25 @@ pub(super) fn read_metrics(path: &Path) -> RunMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runs::tests::{make_epoch, make_epoch_map, make_step, record_ev, sample_run, test_runs};
+    use crate::runs::tests::{
+        epoch_ev, make_epoch_map, sample_run, status_ev, step_ev, test_runs, write_valid_checkpoint,
+    };
     use crate::runs::{RunEntry, Runs, append_line, mark_resume, now};
     use crate::throughput::Throughput;
-    use folo_api::{RunStatus, StatusEvent};
+    use folo_api::{BestEpoch, RunStatus};
     use folo_test_support::TestDir;
-
-    fn write_valid_checkpoint(path: &Path, epoch: u64, best_epoch_zero_based: i64, best_fitness: f64) {
-        use folo_core::rng::Rng;
-        use folo_nn::io::{
-            BestState, CheckpointParts, FileKind, Metadata, ModelConfig, RngState, save_checkpoint,
-        };
-        use folo_nn::optim::{Sgd, StandardGroups};
-        use folo_nn::{DecayKind, Linear, LrSchedule};
-        let mut rng = Rng::seed(0);
-        let model = Linear::new(2, 2, true, &mut rng);
-        let optim = Sgd::new(StandardGroups::from_module(&model).into_groups(0.01, 0.9, 5e-4)).unwrap();
-        let sched = LrSchedule::new(DecayKind::Cosine, 5, 2, 0.01, 0.0, 0.1, 0.8).unwrap();
-        let meta =
-            Metadata::new(FileKind::Checkpoint, ModelConfig::new("n", 1).unwrap(), vec!["box".into()], 64)
-                .unwrap();
-        let rng_state = RngState { seed: 0, streams: [("data".to_string(), Rng::seed(0))].into() };
-        let train_cfg = serde_json::json!({ "epochs": 5 });
-        let parts = CheckpointParts {
-            model: &model,
-            ema: None,
-            optimizer: &optim,
-            schedule: &sched,
-            rng: &rng_state,
-            epoch,
-            best: BestState { fitness: Some(best_fitness), epoch: best_epoch_zero_based },
-            train_config: &train_cfg,
-        };
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        save_checkpoint(path, &meta, &parts).unwrap();
-    }
 
     #[test]
     fn resume_boundary_never_leaks_discarded_steps_when_first_resumed_step_is_skipped() {
         let dir = TestDir::new("history-resume-boundary");
         let path = dir.join("metrics.jsonl");
         let lines = [
-            record_ev(RunEvent::Status(StatusEvent::new(RunStatus::Running, None))),
-            record_ev(RunEvent::Step(make_step(1, 1, 3.0))),
-            record_ev(RunEvent::Step(make_step(1, 2, 2.5))),
-            record_ev(RunEvent::Epoch(make_epoch(1))),
-            record_ev(RunEvent::Step(make_step(2, 3, 9.0))),
-            record_ev(RunEvent::Step(make_step(2, 4, 8.0))),
+            status_ev(RunStatus::Running),
+            step_ev(1, 1, 3.0),
+            step_ev(1, 2, 2.5),
+            epoch_ev(1),
+            step_ev(2, 3, 9.0),
+            step_ev(2, 4, 8.0),
         ];
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
         mark_resume(&path, 1);
@@ -486,9 +422,9 @@ mod tests {
         assert_eq!(m.steps.iter().map(|s| s.step).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(m.epochs.iter().map(|e| e.epoch).collect::<Vec<_>>(), [1]);
 
-        append_line(&path, &record_ev(RunEvent::Status(StatusEvent::new(RunStatus::Running, None))));
-        append_line(&path, &record_ev(RunEvent::Step(make_step(2, 4, 1.2))));
-        append_line(&path, &record_ev(RunEvent::Epoch(make_epoch(2))));
+        for l in [status_ev(RunStatus::Running), step_ev(2, 4, 1.2), epoch_ev(2)] {
+            append_line(&path, &l);
+        }
         let after = read_metrics(&path);
         assert_eq!(after.steps.iter().map(|s| s.step).collect::<Vec<_>>(), [1, 2, 4]);
         assert_eq!(after.steps[2].loss.total, 1.2);
@@ -506,77 +442,61 @@ mod tests {
             st.file.run.started = Some(now());
             e.finish(&mut st, RunStatus::Failed, Some("instance lost".into()));
         };
-        let steps_of = |id: &str| {
-            runs.metrics(id, &MetricsQuery::default())
-                .unwrap()
-                .steps
-                .into_iter()
-                .map(|s| s.step)
-                .collect::<Vec<_>>()
+        let ids = |id: &str| {
+            let m = runs.metrics(id, &MetricsQuery::default()).unwrap();
+            (
+                m.steps.into_iter().map(|s| s.step).collect::<Vec<_>>(),
+                m.epochs.into_iter().map(|e| e.epoch).collect::<Vec<_>>(),
+            )
         };
-        let epochs_of = |id: &str| {
-            runs.metrics(id, &MetricsQuery::default())
-                .unwrap()
-                .epochs
-                .into_iter()
-                .map(|e| e.epoch)
-                .collect::<Vec<_>>()
-        };
+        let ep_ev = |ep, map| crate::runs::tests::record_ev(RunEvent::Epoch(make_epoch_map(ep, map)));
 
         let e = sample_run(&runs, "cloud");
         let cfg = e.run().config.clone();
-        let lines = [
-            record_ev(RunEvent::Step(make_step(1, 1, 3.0))),
-            record_ev(RunEvent::Epoch(make_epoch_map(1, 0.40))),
-            record_ev(RunEvent::Step(make_step(2, 2, 2.0))),
-            record_ev(RunEvent::Epoch(make_epoch_map(2, 0.85))),
-            record_ev(RunEvent::Step(make_step(3, 3, 1.5))),
-        ];
-        std::fs::write(e.metrics_path(), lines.join("\n") + "\n").unwrap();
+        std::fs::write(
+            e.metrics_path(),
+            [step_ev(1, 1, 3.0), ep_ev(1, 0.40), step_ev(2, 2, 2.0), ep_ev(2, 0.85), step_ev(3, 3, 1.5)]
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
         fail_run(&e, 2, 3, 0, (2, 0.85));
-        let (resumed, _) = runs.restart(&e, cfg.clone(), None, None).unwrap();
-        assert_eq!((resumed.epoch, resumed.step, resumed.best), (0, 0, None));
-        assert!(steps_of(e.id()).is_empty() && epochs_of(e.id()).is_empty());
+        let (r1, _) = runs.restart(&e, cfg.clone(), None, None).unwrap();
+        assert_eq!((r1.epoch, r1.step, r1.best), (0, 0, None));
+        assert_eq!(ids(e.id()), (vec![], vec![]));
 
         let e2 = sample_run(&runs, "cloud2");
         let lines2 = [
-            record_ev(RunEvent::Step(make_step(1, 1, 3.0))),
-            record_ev(RunEvent::Step(make_step(1, 2, 2.6))),
-            record_ev(RunEvent::Epoch(make_epoch_map(1, 0.40))),
-            record_ev(RunEvent::Step(make_step(2, 3, 2.0))),
-            record_ev(RunEvent::Step(make_step(2, 4, 1.8))),
-            record_ev(RunEvent::Epoch(make_epoch_map(2, 0.85))),
-            record_ev(RunEvent::Step(make_step(3, 5, 1.6))),
-            record_ev(RunEvent::Step(make_step(3, 6, 1.5))),
-            record_ev(RunEvent::Epoch(make_epoch_map(3, 0.60))),
-            record_ev(RunEvent::Step(make_step(4, 7, 1.4))),
+            step_ev(1, 1, 3.0),
+            step_ev(1, 2, 2.6),
+            ep_ev(1, 0.40),
+            step_ev(2, 3, 2.0),
+            step_ev(2, 4, 1.8),
+            ep_ev(2, 0.85),
+            step_ev(3, 5, 1.6),
+            step_ev(3, 6, 1.5),
+            ep_ev(3, 0.60),
+            step_ev(4, 7, 1.4),
         ];
         std::fs::write(e2.metrics_path(), lines2.join("\n") + "\n").unwrap();
         write_valid_checkpoint(&e2.dir.join("weights/last.folo"), 1, 0, 0.40);
         fail_run(&e2, 3, 7, 0, (2, 0.85));
-        let (resumed2, _) = runs.restart(&e2, cfg.clone(), None, None).unwrap();
-        assert_eq!(
-            (resumed2.epoch, resumed2.step, resumed2.best),
-            (1, 2, Some(BestEpoch { epoch: 1, map50_95: 0.40 }))
-        );
-        assert_eq!((steps_of(e2.id()), epochs_of(e2.id())), (vec![1, 2], vec![1]));
+        let (r2, _) = runs.restart(&e2, cfg.clone(), None, None).unwrap();
+        assert_eq!((r2.epoch, r2.step, r2.best), (1, 2, Some(BestEpoch { epoch: 1, map50_95: 0.40 })));
+        assert_eq!(ids(e2.id()), (vec![1, 2], vec![1]));
         e2.on_event(&RunEvent::Epoch(make_epoch_map(2, 0.55)));
         assert_eq!(e2.run().best, Some(BestEpoch { epoch: 2, map50_95: 0.55 }));
 
         let e3 = sample_run(&runs, "cloud3");
-        let lines3 = [
-            record_ev(RunEvent::Step(make_step(1, 1, 3.0))),
-            record_ev(RunEvent::Step(make_step(1, 10, 2.2))),
-            record_ev(RunEvent::Epoch(make_epoch_map(1, 0.40))),
-        ];
-        std::fs::write(e3.metrics_path(), lines3.join("\n") + "\n").unwrap();
+        std::fs::write(
+            e3.metrics_path(),
+            [step_ev(1, 1, 3.0), step_ev(1, 10, 2.2), ep_ev(1, 0.40)].join("\n") + "\n",
+        )
+        .unwrap();
         write_valid_checkpoint(&e3.dir.join("weights/last.folo"), 2, 1, 0.80);
         fail_run(&e3, 1, 10, 10, (1, 0.40));
-        let (resumed3, _) = runs.restart(&e3, cfg, None, None).unwrap();
-        assert_eq!(
-            (resumed3.epoch, resumed3.step, resumed3.best),
-            (2, 20, Some(BestEpoch { epoch: 2, map50_95: 0.80 }))
-        );
+        let (r3, _) = runs.restart(&e3, cfg, None, None).unwrap();
+        assert_eq!((r3.epoch, r3.step, r3.best), (2, 20, Some(BestEpoch { epoch: 2, map50_95: 0.80 })));
         assert_eq!(e3.state.lock().unwrap().file.epochs_done, 2);
         runs.shutdown(None);
     }
@@ -585,11 +505,8 @@ mod tests {
     fn reconcile_and_cloud_recovery_heal_torn_trailing_lines_before_appends() {
         let (dir, runs) = test_runs("history-torn-reconcile");
         let e = sample_run(&runs, "torn");
-        let torn = format!(
-            "{}\n{}\n{{\"event\":\"step\",\"epoch\":2,\"step\":2",
-            record_ev(RunEvent::Step(make_step(1, 1, 3.0))),
-            record_ev(RunEvent::Epoch(make_epoch(1))),
-        );
+        let torn =
+            format!("{}\n{}\n{{\"event\":\"step\",\"epoch\":2,\"step\":2", step_ev(1, 1, 3.0), epoch_ev(1));
         std::fs::write(e.metrics_path(), torn).unwrap();
         std::fs::write(
             e.dir.join("log.jsonl"),
@@ -606,10 +523,12 @@ mod tests {
         let reopened = Runs::open(dir.to_path_buf(), Arc::new(Throughput::in_memory(Default::default())));
         let e2: Arc<RunEntry> = reopened.get(e.id()).unwrap();
         assert_eq!(e2.run().epoch, 1);
-        append_line(&e2.metrics_path(), &record_ev(RunEvent::Step(make_step(2, 2, 1.9))));
+        append_line(&e2.metrics_path(), &step_ev(2, 2, 1.9));
         let m = reopened.metrics(e2.id(), &MetricsQuery::default()).unwrap();
-        assert_eq!(m.steps.iter().map(|s| s.step).collect::<Vec<_>>(), [1, 2]);
-        assert_eq!(m.steps[1].loss.total, 1.9);
+        assert_eq!(
+            (m.steps.iter().map(|s| s.step).collect::<Vec<_>>(), m.steps[1].loss.total),
+            (vec![1, 2], 1.9)
+        );
         let logs = reopened.logs(e2.id(), &LogsQuery::last(10)).unwrap();
         let msgs: Vec<&str> = logs.lines.iter().map(|l| l.message.as_str()).collect();
         assert!(
@@ -618,11 +537,7 @@ mod tests {
         );
 
         let (cloud_metrics, cloud_log) = (dir.join("cloud_metrics.jsonl"), dir.join("cloud_log.jsonl"));
-        std::fs::write(
-            &cloud_metrics,
-            format!("{}\n{{\"event\":\"step\"", record_ev(RunEvent::Step(make_step(1, 1, 3.0)))),
-        )
-        .unwrap();
+        std::fs::write(&cloud_metrics, format!("{}\n{{\"event\":\"step\"", step_ev(1, 1, 3.0))).unwrap();
         std::fs::write(
             &cloud_log,
             "{\"t\":\"2026-01-01T00:00:00Z\",\"level\":\"info\",\"message\":\"ok\"}\n{\"t\":\"torn",
@@ -630,7 +545,7 @@ mod tests {
         .unwrap();
         crate::runs::ensure_trailing_newline(&cloud_metrics);
         crate::runs::ensure_trailing_newline(&cloud_log);
-        append_line(&cloud_metrics, &record_ev(RunEvent::Step(make_step(1, 2, 2.2))));
+        append_line(&cloud_metrics, &step_ev(1, 2, 2.2));
         append_line(&cloud_log, r#"{"t":"2026-01-01T00:00:01Z","level":"info","message":"recovered"}"#);
         assert_eq!(read_metrics(&cloud_metrics).steps.iter().map(|s| s.step).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(

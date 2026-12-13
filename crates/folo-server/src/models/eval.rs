@@ -22,7 +22,7 @@ use crate::store::{
 };
 use crate::util::Flight;
 
-use super::{BoundedCache, ModelRef, Models, lock_m};
+use super::{BoundedCache, ModelRef, Models, file_mtime_nanos, lock_m};
 
 /// Validation batch size for `/eval` and `POST /api/val`.
 pub const EVAL_BATCH: usize = 16;
@@ -81,12 +81,13 @@ impl Models {
     ) -> Result<ModelEval> {
         let Some(ds_key) = ds_key else { return evaluate(&m.path, dataset, device) };
         let fk = FileKey::of(&m.path).map_err(|e| Error::internal(format!("{}: {e}", m.path.display())))?;
-        let mtime = fk
-            .modified
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-        let key =
-            format!("{EVAL_CACHE_VERSION}|{}|{}|{mtime}|{}|{ds_key}", fk.path.display(), fk.len, dataset.id);
+        let key = format!(
+            "{EVAL_CACHE_VERSION}|{}|{}|{}|{}|{ds_key}",
+            fk.path.display(),
+            fk.len,
+            file_mtime_nanos(&fk),
+            dataset.id
+        );
         self.eval_cached_with(&m.model.id, &key, || evaluate(&m.path, dataset, device))
     }
 

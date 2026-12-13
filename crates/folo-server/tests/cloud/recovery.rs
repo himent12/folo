@@ -135,13 +135,36 @@ fn an_instance_that_gives_up_before_its_worker_answers_fails_the_boot_at_once() 
 }
 
 #[test]
-fn a_stop_that_finds_the_worker_gone_loses_the_run_instead_of_collecting() {
-    let e = Env::tuning("cloud-stop-lost", |t| t.max_preemption_retries = 0);
-    let run = e.start_synced(2);
+fn lost_worker_on_stop_or_checkpoint_copy_keeps_synced_weights() {
+    let e = Env::tuning("cloud-stop-copy-lost", |t| t.max_preemption_retries = 0);
+    // 1. Stop finding worker already gone fails as cloud_instance_lost while keeping synced last.folo.
+    let r1 = e.start_synced(2);
     e.cloud.kill(0);
-    e.store.stop_run(&run.id).unwrap();
-    e.assert_lost(&run.id, 1, "resume the run");
-    assert!(e.weights(&run.id).join("last.folo").is_file());
+    e.store.stop_run(&r1.id).unwrap();
+    e.assert_lost(&r1.id, 1, "resume the run");
+    assert!(e.weights(&r1.id).join("last.folo").is_file());
+
+    // 2. Worker goes silent right after checkpoint download, recovers, then dies; copied checkpoint stays.
+    e.cloud.hold_epochs(true);
+    e.cloud.gates.cut_after_weights.store(true, Ordering::SeqCst);
+    let r2 = e.start(2);
+    let weights = e.weights(&r2.id);
+    until("checkpoint fetched", || {
+        dir_names_opt(&weights)
+            .into_iter()
+            .any(|n| n.starts_with(".last.folo.copy.") || n == "last.folo")
+            .then_some(())
+    });
+    let silent = || e.run(&r2.id).cloud.and_then(|c| c.unanswered_since);
+    until("silence on run", silent);
+    e.cloud.gates.cut_after_weights.store(false, Ordering::SeqCst);
+    e.cloud.gates.cut.store(false, Ordering::SeqCst);
+    until("worker answers again", || silent().is_none().then_some(()));
+    e.cloud.kill(1);
+    let lost = e.assert_lost(&r2.id, 2, "");
+    assert!(weights.join("last.folo").is_file());
+    let cloud = lost.cloud.unwrap();
+    assert!(cloud.synced.is_some() && cloud.unanswered_since.is_none());
 }
 
 #[test]
@@ -161,33 +184,8 @@ fn an_instance_lost_while_its_weights_are_collected_loses_the_run() {
 }
 
 #[test]
-fn a_checkpoint_fetched_just_before_the_worker_is_lost_is_kept() {
-    let e = Env::tuning("cloud-copy-lost", |t| t.max_preemption_retries = 0);
-    e.cloud.hold_epochs(true);
-    e.cloud.gates.cut_after_weights.store(true, Ordering::SeqCst);
-    let run = e.start(2);
-    let weights = e.weights(&run.id);
-    until("checkpoint fetched", || {
-        dir_names_opt(&weights)
-            .into_iter()
-            .any(|n| n.starts_with(".last.folo.copy.") || n == "last.folo")
-            .then_some(())
-    });
-    let silent = || e.run(&run.id).cloud.and_then(|c| c.unanswered_since);
-    until("silence on run", silent);
-    e.cloud.gates.cut_after_weights.store(false, Ordering::SeqCst);
-    e.cloud.gates.cut.store(false, Ordering::SeqCst);
-    until("worker answers again", || silent().is_none().then_some(()));
-    e.cloud.kill(0);
-    let lost = e.assert_lost(&run.id, 1, "");
-    assert!(weights.join("last.folo").is_file());
-    let cloud = lost.cloud.unwrap();
-    assert!(cloud.synced.is_some() && cloud.unanswered_since.is_none());
-}
-
-#[test]
-fn a_panic_still_releases_the_instance() {
-    let e = Env::new("cloud-panic");
+fn panic_and_refused_termination_still_release_instances() {
+    let e = Env::new("cloud-panic-term");
     e.cloud.fail(Call::State, Fault::Panic, 1);
     let done = e.finish(&e.start(1).id);
     assert_eq!(
@@ -195,26 +193,22 @@ fn a_panic_still_releases_the_instance() {
         (RunStatus::Failed, Some("internal"), 0, CloudPhase::Released)
     );
     assert!(done.error.as_deref().unwrap().contains("panicked"));
-}
 
-#[test]
-fn a_refused_termination_is_retried_until_it_succeeds() {
-    let e = Env::new("cloud-terminate");
     e.cloud.fail(Call::Terminate, Fault::Fail(ErrorKind::Unavailable), usize::MAX);
     let run = e.start(1);
     assert_eq!(e.finish(&run.id).status, RunStatus::Completed);
     assert!(e.logged(&run.id, "the instance is not terminated yet"));
-    let i = e.instances().remove(0);
-    assert!(i.status == CloudInstanceStatus::Terminating && i.error.unwrap().contains("refuses Terminate"));
+    let i = e.instances().into_iter().find(|i| i.status == CloudInstanceStatus::Terminating).unwrap();
+    assert!(i.error.unwrap().contains("refuses Terminate"));
     assert!(
         e.cloud.live() == 1
             && e.store.disconnect_cloud(&e.conn.id).unwrap_err().body.code == "connection_in_use"
     );
     e.cloud.clear(Call::Terminate);
     until("reaper's termination", || {
-        (e.instances()[0].status == CloudInstanceStatus::Terminated).then_some(())
+        e.instance(&i.id).filter(|x| x.status == CloudInstanceStatus::Terminated)
     });
-    assert!(e.cloud.live() == 0 && e.instances()[0].error.is_none());
+    assert!(e.cloud.live() == 0 && e.instance(&i.id).unwrap().error.is_none());
 }
 
 #[test]
@@ -414,37 +408,34 @@ fn an_instance_never_listed_ends_at_no_cost_and_is_still_looked_for_after_its_wa
 }
 
 #[test]
-fn a_failed_look_for_a_never_found_instance_is_made_again_at_the_next_sweep() {
-    let e = Env::new("cloud-look-failed");
-    let name = "folo-run_flaky-a1b2";
-    e.cloud.script_find(name, &[2], &[]);
-    lost_launch(&e.home, &e.conn.id, "ci_flaky", name, 360.0, 3600.0);
-    until("third look", || (e.cloud.calls_with(Call::Find, name) >= 3).then_some(()));
-    let i = until("error cleared", || e.instance("ci_flaky").filter(|i| i.error.is_none()));
-    assert_eq!((i.status, i.cost_usd), (CloudInstanceStatus::Terminated, Some(0.0)));
-}
+fn unseen_watchdog_retries_failed_looks_terminates_late_and_prunes_on_final_look() {
+    let e = Env::new("cloud-unseen-sweeps");
+    // 1. Failed look is retried at next sweep and clears error.
+    let flaky = "folo-run_flaky-a1b2";
+    e.cloud.script_find(flaky, &[2], &[]);
+    lost_launch(&e.home, &e.conn.id, "ci_flaky", flaky, 360.0, 3600.0);
+    // 2. Instance listed after its watchdog was due is still found and terminated.
+    let later = "folo-run_later-a1b2";
+    e.cloud.launch_raw(later, 3600);
+    e.cloud.script_find(later, &[], &[1]);
+    lost_launch(&e.home, &e.conn.id, "ci_later", later, 7200.0, -60.0 - WATCHDOG_AFTER_DEADLINE);
+    // 3. Old watch ends and prunes only after a last look succeeds.
+    let old = "folo-run_old-a1b2";
+    e.cloud.script_find(old, &[2], &[]);
+    lost_launch(&e.home, &e.conn.id, "ci_old", old, 8.0 * 86_400.0, -8.0 * 86_400.0);
 
-#[test]
-fn an_instance_listed_after_its_watchdog_was_due_is_still_found_and_terminated() {
-    let e = Env::new("cloud-listed-later");
-    let name = "folo-run_later-a1b2";
-    e.cloud.launch_raw(name, 3600);
-    e.cloud.script_find(name, &[], &[1]);
-    lost_launch(&e.home, &e.conn.id, "ci_later", name, 7200.0, -60.0 - WATCHDOG_AFTER_DEADLINE);
-    until("instance terminated", || (e.cloud.live() == 0).then_some(()));
-    let i =
-        until("record", || e.instance("ci_later").filter(|i| i.status == CloudInstanceStatus::Terminated));
-    assert!(i.cost_usd.unwrap() >= 2.0 * 0.36 - 1e-3, "{i:?}");
-}
+    until("flaky third look", || (e.cloud.calls_with(Call::Find, flaky) >= 3).then_some(()));
+    let fi = until("flaky error cleared", || e.instance("ci_flaky").filter(|i| i.error.is_none()));
+    assert_eq!((fi.status, fi.cost_usd), (CloudInstanceStatus::Terminated, Some(0.0)));
 
-#[test]
-fn the_watch_ends_only_with_a_last_look_that_succeeds() {
-    let e = Env::new("cloud-last-look");
-    let name = "folo-run_old-a1b2";
-    e.cloud.script_find(name, &[2], &[]);
-    lost_launch(&e.home, &e.conn.id, "ci_old", name, 8.0 * 86_400.0, -8.0 * 86_400.0);
-    until("record pruned", || e.instance("ci_old").is_none().then_some(()));
-    assert_eq!(e.cloud.calls_with(Call::Find, name), 3);
+    until("later instance terminated", || (e.cloud.live() == 0).then_some(()));
+    let li = until("later record", || {
+        e.instance("ci_later").filter(|i| i.status == CloudInstanceStatus::Terminated)
+    });
+    assert!(li.cost_usd.unwrap() >= 2.0 * 0.36 - 1e-3, "{li:?}");
+
+    until("old record pruned", || e.instance("ci_old").is_none().then_some(()));
+    assert_eq!(e.cloud.calls_with(Call::Find, old), 3);
 }
 
 #[test]

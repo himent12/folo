@@ -72,6 +72,59 @@ struct RunFile {
 }
 
 impl RunFile {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn queued(
+        id: String,
+        config: folo_api::TrainConfig,
+        dataset: DatasetRef,
+        weights: Option<PathBuf>,
+        from_checkpoint: bool,
+        epochs: u32,
+        best: Option<BestEpoch>,
+        val_offset: u64,
+        device: String,
+        cloud: Option<folo_api::RunCloud>,
+        options: crate::store::RunOptions,
+    ) -> RunFile {
+        RunFile {
+            run: Run {
+                id,
+                name: config.name.clone(),
+                status: RunStatus::Queued,
+                epochs,
+                config,
+                created: now(),
+                started: None,
+                finished: None,
+                paused_s: None,
+                epoch: 0,
+                step: 0,
+                steps_per_epoch: 0,
+                eta_s: None,
+                best,
+                device,
+                model_id: None,
+                error: None,
+                error_code: None,
+                resolved: None,
+                queue_position: None,
+                cloud,
+                dataset: None,
+            },
+            dataset,
+            weights,
+            from_checkpoint,
+            val_offset,
+            epochs_done: 0,
+            last_metrics: None,
+            resumed_at: None,
+            alive_at: None,
+            auto_batch: options.auto_batch,
+            arch_override: options.arch,
+            max_preempt_retries: options.max_preempt_retries,
+        }
+    }
+
     fn shown(&self) -> Run {
         let mut r = self.run.clone();
         if let Some(at) = self.resumed_at {
@@ -88,8 +141,26 @@ fn add_paused(r: &mut Run, secs: f64) {
 
 pub(super) fn best_from_ckpt(best: folo_nn::io::BestState, max_epoch: Option<u32>) -> Option<BestEpoch> {
     let f = best.fitness.map(|v| v as f32).filter(|f| f.is_finite())?;
-    let ep = best.epoch.saturating_add(1).clamp(1, i64::from(u32::MAX)) as u32;
+    let ep = u32::try_from(best.epoch.checked_add(1)?).ok().filter(|&e| e > 0)?;
     max_epoch.is_none_or(|max| ep <= max).then_some(BestEpoch { epoch: ep, map50_95: f })
+}
+
+pub(super) fn merge_best(
+    mut best: Option<BestEpoch>,
+    epochs: &[folo_api::Epoch],
+    ckpt: Option<BestEpoch>,
+) -> Option<BestEpoch> {
+    for e in epochs {
+        if best.is_none_or(|b| e.val.map50_95 > b.map50_95) {
+            best = Some(BestEpoch { epoch: e.epoch, map50_95: e.val.map50_95 });
+        }
+    }
+    if let Some(cb) = ckpt
+        && best.is_none_or(|b| cb.map50_95 > b.map50_95)
+    {
+        best = Some(cb);
+    }
+    best
 }
 
 struct RunState {
@@ -145,38 +216,29 @@ pub(crate) fn append_line(path: &Path, line: &str) {
 }
 
 fn append_after_newline(path: &Path, what: &str, record: Option<&str>) {
-    let mut f = match std::fs::OpenOptions::new().read(true).append(true).open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-        Err(e) => {
-            tracing::warn!("opening {} {what}: {e}", path.display());
-            return;
+    let res: std::io::Result<()> = (|| {
+        let mut f = match std::fs::OpenOptions::new().read(true).append(true).open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let len = f.seek(SeekFrom::End(0))?;
+        if len == 0 {
+            return Ok(());
         }
-    };
-    let len = match f.seek(SeekFrom::End(0)) {
-        Ok(0) => return,
-        Ok(n) => n,
-        Err(e) => {
-            tracing::warn!("seeking {} {what}: {e}", path.display());
-            return;
+        let mut last = [0u8; 1];
+        f.seek(SeekFrom::Start(len - 1))?;
+        f.read_exact(&mut last)?;
+        let needs_nl = last[0] != b'\n';
+        match (needs_nl, record) {
+            (false, None) => Ok(()),
+            (true, None) => f.write_all(b"\n"),
+            (false, Some(rec)) => f.write_all(rec.as_bytes()),
+            (true, Some(rec)) => f.write_all(format!("\n{rec}").as_bytes()),
         }
-    };
-    let mut last = [0u8; 1];
-    let needs_nl = match f.seek(SeekFrom::Start(len - 1)).and_then(|_| f.read_exact(&mut last)) {
-        Ok(()) => last[0] != b'\n',
-        Err(e) => {
-            tracing::warn!("reading {} tail {what}: {e}", path.display());
-            return;
-        }
-    };
-    let bytes = match (needs_nl, record) {
-        (false, None) => return,
-        (true, None) => "\n".to_string(),
-        (false, Some(rec)) => rec.to_string(),
-        (true, Some(rec)) => format!("\n{rec}"),
-    };
-    if let Err(e) = f.write_all(bytes.as_bytes()) {
-        tracing::warn!("writing {} {what}: {e}", path.display());
+    })();
+    if let Err(e) = res {
+        tracing::warn!("updating {} {what}: {e}", path.display());
     }
 }
 

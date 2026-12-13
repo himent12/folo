@@ -23,8 +23,12 @@ use crate::index::{data_error, decode_image, read_image_with, requested_path, wr
 use crate::label::Labeler;
 use crate::runs::{CheckpointSnapshot, run_model_id};
 use crate::store::{
-    ImageData, ImageQuery, IssueQuery, LogsQuery, MetricsQuery, PredictInput, PredictSource, QueueMove,
-    RunOptions, Store, Subscription, Weights, WeightsFormat, weights_file_name,
+    AutoBatchOptions, CloudPreemptionStatus, DynamicAxes, ImageData, ImageQuery, IssueQuery, LogsQuery,
+    MAX_PREDICT_MATRIX_NMS_CANDIDATES, MetricsQuery, NmsKind, PredictInput, PredictPostproc, PredictSource,
+    QueueMove, RunOptions, RunSseSubscription, Store, Subscription, ValDiagConfig, ValDiagnostics,
+    ValExtended, Weights, WeightsFormat, check_export, check_export_axes, check_max_preempt_retries,
+    check_per_class_conf, check_predict_options, check_predict_postproc, check_predict_workload,
+    check_val_diag_config, weights_file_name,
 };
 use crate::throughput::{EstimateInput, InferKey, InferSample};
 use crate::uploads::Uploads;
@@ -32,7 +36,7 @@ use crate::util::slug;
 
 use super::datasets::Naming;
 use super::models::cli_weights;
-use super::training::{RunTarget, check_run_options, check_trainable, run_cloud, upload_fingerprint};
+use super::training::{RunTarget, check_run_options, check_trainable, upload_fingerprint};
 use super::{MAX_SYNTHETIC_IMAGES, RealStore, SHUTDOWN_WAIT, State, lock_m, read_rw, write_rw};
 
 impl Store for RealStore {
@@ -87,7 +91,7 @@ impl Store for RealStore {
     fn estimate_run_with_auto_batch(
         &self,
         config: TrainConfig,
-        auto_batch: crate::store::AutoBatchOptions,
+        auto_batch: AutoBatchOptions,
     ) -> Result<RunEstimate> {
         self.estimate_run_with_options(config, RunOptions { auto_batch, ..Default::default() })
     }
@@ -211,11 +215,11 @@ impl Store for RealStore {
 
     fn list_datasets(&self) -> Result<Vec<Dataset>> {
         self.registry_loaded()?;
-        let list = self.entries.read().unwrap().snapshot_vec();
+        let list = read_rw(&self.entries).list.clone();
         Ok(list
             .iter()
             .map(|e| {
-                let idx = match &e.slot.lock().unwrap().state {
+                let idx = match &lock_m(&e.slot).state {
                     State::Ready(i) => Some(i.clone()),
                     _ => None,
                 };
@@ -376,17 +380,12 @@ impl Store for RealStore {
     }
 
     fn export_model(&self, id: &str, spec: ExportSpec) -> Result<ExportResult> {
-        crate::store::check_export(&spec)?;
+        check_export(&spec)?;
         self.models.export(&self.model(id)?, spec)
     }
 
-    fn export_model_with_axes(
-        &self,
-        id: &str,
-        spec: ExportSpec,
-        axes: crate::store::DynamicAxes,
-    ) -> Result<ExportResult> {
-        crate::store::check_export_axes(&spec, axes)?;
+    fn export_model_with_axes(&self, id: &str, spec: ExportSpec, axes: DynamicAxes) -> Result<ExportResult> {
+        check_export_axes(&spec, axes)?;
         self.models.export_with_axes(&self.model(id)?, spec, axes)
     }
 
@@ -408,11 +407,7 @@ impl Store for RealStore {
     fn create_run(&self, config: TrainConfig) -> Result<Run> {
         self.start_run_with_options(config, None, RunOptions::default())
     }
-    fn create_run_with_auto_batch(
-        &self,
-        config: TrainConfig,
-        auto_batch: crate::store::AutoBatchOptions,
-    ) -> Result<Run> {
+    fn create_run_with_auto_batch(&self, config: TrainConfig, auto_batch: AutoBatchOptions) -> Result<Run> {
         self.start_run_with_options(config, None, RunOptions { auto_batch, ..Default::default() })
     }
     fn create_run_with_options(&self, config: TrainConfig, options: RunOptions) -> Result<Run> {
@@ -428,7 +423,7 @@ impl Store for RealStore {
         config: TrainConfig,
         options: RunOptions,
     ) -> Result<Run> {
-        crate::store::check_max_preempt_retries(options.max_preempt_retries, config.compute.is_some())?;
+        check_max_preempt_retries(options.max_preempt_retries, config.compute.is_some())?;
         if config.weights.is_some() {
             return Err(Error::new(
                 StatusCode::BAD_REQUEST,
@@ -438,7 +433,7 @@ impl Store for RealStore {
         }
         let m = self.model(checkpoint)?;
         let staged = stage_checkpoint(&self.data_dir, &m.path)?;
-        let file = engine::read_model_file(staged.path())?;
+        let file = engine::read_model_file(&staged.0)?;
         let ckpt = crate::runs::validate_checkpoint(&file, checkpoint, &m.model.name, None)?;
         let size = self
             .swarm_worker()
@@ -446,12 +441,8 @@ impl Store for RealStore {
             .unwrap_or_else(|| config.compute.as_ref().map_or(1, |c| c.swarm_size as usize));
         folo_vision::train::swarm::check_resume(&file.checkpoint().expect("validated").train, size)
             .map_err(engine_error)?;
-        let snapshot = CheckpointSnapshot {
-            staged: staged.path(),
-            origin: &m.path,
-            epochs: ckpt.epochs,
-            best: ckpt.best,
-        };
+        let snapshot =
+            CheckpointSnapshot { staged: &staged.0, origin: &m.path, epochs: ckpt.epochs, best: ckpt.best };
         self.start_run_with_options(
             config,
             Some(snapshot),
@@ -485,7 +476,7 @@ impl Store for RealStore {
         self.runs.resume_cloud(
             &entry,
             wanted,
-            run_cloud(&compute, &connected, offer),
+            cloud::run_cloud(&compute, &connected, offer),
             max_preempt_retries,
         )?;
         self.start_cloud(entry, connected, fingerprint)
@@ -494,10 +485,7 @@ impl Store for RealStore {
     fn get_run(&self, id: &str) -> Result<Run> {
         self.runs.snapshot(id)
     }
-    fn get_run_with_preemption(
-        &self,
-        id: &str,
-    ) -> Result<(Run, Option<crate::store::CloudPreemptionStatus>)> {
+    fn get_run_with_preemption(&self, id: &str) -> Result<(Run, Option<CloudPreemptionStatus>)> {
         let entry = self.runs.get(id)?;
         Ok((self.runs.snapshot(id)?, self.cloud.preemption_status(&entry)))
     }
@@ -531,23 +519,23 @@ impl Store for RealStore {
     fn subscribe(&self, id: &str) -> Result<Subscription> {
         self.runs.subscribe(id)
     }
-    fn subscribe_sse(&self, id: &str) -> Result<crate::store::RunSseSubscription> {
+    fn subscribe_sse(&self, id: &str) -> Result<RunSseSubscription> {
         self.runs.subscribe_sse(id)
     }
 
     fn predict(&self, input: PredictInput) -> Result<PredictResponse> {
-        self.predict_with_postproc(input, crate::store::PredictPostproc::default())
+        self.predict_with_postproc(input, PredictPostproc::default())
     }
 
     fn predict_with_postproc(
         &self,
         input: PredictInput,
-        postproc: crate::store::PredictPostproc,
+        postproc: PredictPostproc,
     ) -> Result<PredictResponse> {
-        crate::store::check_predict_options(&input.options)?;
-        crate::store::check_predict_postproc(&postproc)?;
+        check_predict_options(&input.options)?;
+        check_predict_postproc(&postproc)?;
         if let Some(map) = &input.per_class_conf {
-            crate::store::check_per_class_conf(map, None)?;
+            check_per_class_conf(map, None)?;
         }
         let _gpu = self.idle.using();
         let path = match &input.source {
@@ -558,9 +546,9 @@ impl Store for RealStore {
         };
         let m = self.model(&input.model_id)?;
         if let Some(map) = &input.per_class_conf {
-            crate::store::check_per_class_conf(map, Some(m.model.classes.len()))?;
+            check_per_class_conf(map, Some(m.model.classes.len()))?;
         }
-        crate::store::check_predict_workload(&input.options, m.model.imgsz, None)?;
+        check_predict_workload(&input.options, m.model.imgsz, None)?;
         let device = engine::resolve(&self.device)?;
         _gpu.on(device);
         let (activity, idle, t0) = (self.runs.activity(), !self.runs.busy(), Instant::now());
@@ -581,11 +569,7 @@ impl Store for RealStore {
             _ => unreachable!("dataset sources have a path"),
         };
         let decode_ms = t0.elapsed().as_secs_f64() * 1e3;
-        crate::store::check_predict_workload(
-            &input.options,
-            m.model.imgsz,
-            Some((decoded.width, decoded.height)),
-        )?;
+        check_predict_workload(&input.options, m.model.imgsz, Some((decoded.width, decoded.height)))?;
         let mut options = input.options;
         if let Some(tile) = &mut options.tile {
             tile.max_det = tile.max_det.min(input.max_det as usize);
@@ -613,12 +597,9 @@ impl Store for RealStore {
         .map_err(engine_error)?;
         p.set_per_class_conf(input.per_class_conf).map_err(engine_error)?;
         p.set_conf_inclusive(input.conf_inclusive);
-        let is_matrix = matches!(
-            postproc.nms_kind,
-            crate::store::NmsKind::MatrixLinear | crate::store::NmsKind::MatrixGaussian { .. }
-        );
-        p.set_max_nms(is_matrix.then_some(crate::store::MAX_PREDICT_MATRIX_NMS_CANDIDATES));
-        crate::store::check_predict_workload(&options, p.imgsz(), Some((decoded.width, decoded.height)))?;
+        let is_matrix = matches!(postproc.nms_kind, NmsKind::MatrixLinear | NmsKind::MatrixGaussian { .. });
+        p.set_max_nms(is_matrix.then_some(MAX_PREDICT_MATRIX_NMS_CANDIDATES));
+        check_predict_workload(&options, p.imgsz(), Some((decoded.width, decoded.height)))?;
         let mut pred = p.predict_with_options(&decoded, &options).map_err(engine_error)?;
         guard.warm = true;
         pred.detections.truncate(input.max_det as usize);
@@ -665,19 +646,15 @@ impl Store for RealStore {
     fn val_with_diagnostics(
         &self,
         req: ValRequest,
-        diag: Option<crate::store::ValDiagConfig>,
-    ) -> Result<(ValReport, Option<crate::store::ValDiagnostics>)> {
+        diag: Option<ValDiagConfig>,
+    ) -> Result<(ValReport, Option<ValDiagnostics>)> {
         self.val_extended(req, diag).map(|v| (v.report, v.diagnostics))
     }
 
-    fn val_extended(
-        &self,
-        req: ValRequest,
-        diag: Option<crate::store::ValDiagConfig>,
-    ) -> Result<crate::store::ValExtended> {
+    fn val_extended(&self, req: ValRequest, diag: Option<ValDiagConfig>) -> Result<ValExtended> {
         crate::models::check_val_params(req.imgsz, req.conf, req.iou)?;
         if let Some(d) = &diag {
-            crate::store::check_val_diag_config(d)?;
+            check_val_diag_config(d)?;
         }
         let _gpu = self.idle.using();
         let m = self.model(&req.model_id)?;
@@ -801,11 +778,6 @@ impl Store for RealStore {
 }
 
 struct StagedCheckpoint(PathBuf);
-impl StagedCheckpoint {
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
 impl Drop for StagedCheckpoint {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);

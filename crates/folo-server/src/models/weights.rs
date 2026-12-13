@@ -11,7 +11,7 @@ use crate::store::{WeightsFormat, weights_io};
 use crate::util::fnv1a;
 
 use super::export::{export_folo_f16, onnx_export};
-use super::{ModelRef, Models, lock_m};
+use super::{ModelRef, Models, file_mtime_nanos, lock_m};
 
 #[derive(Default)]
 pub(super) struct DerivedLocks {
@@ -64,11 +64,7 @@ impl Models {
         let (id, variant, dir) = (m.model.id.as_str(), cache_variant(format), self.weights_cache());
         for attempt in 0..3 {
             let fk = FileKey::of(&m.path).map_err(|e| weights_io(e, &m.path, id))?;
-            let mtime = fk
-                .modified
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
-            let key = fnv1a(format!("{}|{}|{mtime}", fk.path.display(), fk.len).as_bytes());
+            let key = fnv1a(format!("{}|{}|{}", fk.path.display(), fk.len, file_mtime_nanos(&fk)).as_bytes());
             let version = format!("{id}.{key:016x}.");
             let out = dir.join(format!("{version}{variant}"));
             let open = || match std::fs::File::open(&out) {

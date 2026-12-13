@@ -6,33 +6,35 @@ use std::time::Duration;
 
 use folo_api::{Dataset, DatasetFormat, RegisterDataset, SyntheticDataset, TrainConfig};
 use folo_test_support::TestDir;
+use serde_json::{Value, json};
 
 use super::RealStore;
+use crate::error::Error;
 use crate::store::Store;
 
+fn reg_req(path: &Path) -> RegisterDataset {
+    RegisterDataset { name: None, path: path.to_string_lossy().into_owned(), format: DatasetFormat::Auto }
+}
+
 fn register(store: &RealStore, path: &Path) -> Dataset {
-    store
-        .register_dataset(RegisterDataset {
-            name: None,
-            path: path.to_string_lossy().into_owned(),
-            format: DatasetFormat::Auto,
-        })
-        .unwrap()
+    store.register_dataset(reg_req(path)).unwrap()
 }
 
 fn synthetic(store: &RealStore, name: &str) -> Dataset {
-    let req: SyntheticDataset =
-        serde_json::from_value(serde_json::json!({ "name": name, "images": 6, "imgsz": 64 })).unwrap();
-    store.create_synthetic(req).unwrap()
+    store
+        .create_synthetic(
+            serde_json::from_value::<SyntheticDataset>(json!({ "name": name, "images": 6, "imgsz": 64 }))
+                .unwrap(),
+        )
+        .unwrap()
 }
 
 fn run_on(store: &RealStore, id: &str, name: &str) -> String {
     let e = store.entry(id).unwrap();
-    let config: TrainConfig =
-        serde_json::from_value(serde_json::json!({ "dataset_id": id, "name": name })).unwrap();
+    let cfg: TrainConfig = serde_json::from_value(json!({ "dataset_id": id, "name": name })).unwrap();
     store
         .runs
-        .register(config, store.dataset_ref(&e), None, None, 0, "cpu".into(), None)
+        .register(cfg, store.dataset_ref(&e), None, None, 0, "cpu".into(), None)
         .unwrap()
         .id()
         .to_string()
@@ -50,6 +52,34 @@ fn write_single_yolo(data: &Path) {
         .save(data.join("images/train/a.png"))
         .unwrap();
     std::fs::write(data.join("labels/train/a.txt"), "0 0.5 0.5 0.4 0.4\n").unwrap();
+}
+
+fn assert_err(err: Error, status: u16, code: &str) -> Error {
+    assert_eq!((err.status.as_u16(), err.body.code.as_str()), (status, code), "{err}");
+    err
+}
+
+fn read_ids(path: &Path) -> Vec<String> {
+    let v: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap_or_default()).unwrap_or_default();
+    v.into_iter().map(|x| x["id"].as_str().unwrap().to_string()).collect()
+}
+
+fn dir_link(target: &Path, link: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let win = |p: &Path| folo_data::paths::shown(p).replace('/', "\\");
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &win(link), &win(target)])
+            .output()
+            .map_err(|e| e.to_string())?;
+        out.status
+            .success()
+            .then_some(())
+            .ok_or_else(|| String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+    #[cfg(not(windows))]
+    std::os::unix::fs::symlink(target, link).map_err(|e| e.to_string())
 }
 
 #[test]
@@ -91,9 +121,9 @@ fn an_unregistered_dataset_gets_its_id_back_and_never_another_ones() {
     let (run_a, _) = (run_on(&store, &a.id, "on-a"), run_on(&store, &b.id, "on-b"));
     store.delete_dataset(&a.id).unwrap();
     store.delete_dataset(&b.id).unwrap();
-    let path = |d: &Dataset| Path::new(&d.path).join("..").join(Path::new(&d.path).file_name().unwrap());
+    let via_dotdot = Path::new(&b.path).join("..").join(Path::new(&b.path).file_name().unwrap());
     assert_eq!(
-        (register(&store, &path(&b)).id, register(&store, Path::new(&a.path)).id),
+        (register(&store, &via_dotdot).id, register(&store, Path::new(&a.path)).id),
         (b.id.clone(), a.id.clone())
     );
 
@@ -118,127 +148,98 @@ fn an_unregistered_dataset_gets_its_id_back_and_never_another_ones() {
 }
 
 #[test]
-fn files_are_not_deleted_while_something_reads_them() {
-    let t = TestDir::new("real-delete-readers");
+fn delete_dataset_files_guards_readers_runs_dynamic_edits_and_gone_datasets() {
+    let t = TestDir::new("real-delete-guards");
     let store = RealStore::open(t.join("home"));
     let a = synthetic(&store, "a");
     let folder = Path::new(&a.path).to_path_buf();
     let yaml = std::fs::read_to_string(folder.join("data.yaml")).unwrap();
+
+    // Another dataset pointing into `a`'s folder blocks deletion.
     let outside = t.join("elsewhere");
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("data.yaml"), format!("path: '{}'\n{yaml}", a.path)).unwrap();
     let b = register(&store, &outside.join("data.yaml"));
     assert_ne!(a.id, b.id);
-    let e = store.delete_dataset_files(&a.id).unwrap_err();
-    assert_eq!((e.status.as_u16(), e.body.code.as_str()), (409, "dataset_in_use"));
+    assert_err(store.delete_dataset_files(&a.id).unwrap_err(), 409, "dataset_in_use");
     assert!(folder.join("images").is_dir() && store.entry(&a.id).is_ok());
     store.delete_dataset(&b.id).unwrap();
 
+    // Active run blocks with `run_active`; stopped run on tombstoned dataset blocks with `dataset_in_use`.
     let run = run_on(&store, &a.id, "queued");
     store.delete_dataset(&a.id).unwrap();
     let again = register(&store, &folder.join("data.yaml"));
     assert_ne!(again.id, a.id);
-    let e = store.delete_dataset_files(&again.id).unwrap_err();
-    assert_eq!((e.status.as_u16(), e.body.code.as_str()), (409, "run_active"));
+    assert_err(store.delete_dataset_files(&again.id).unwrap_err(), 409, "run_active");
     store.runs.stop(&run).unwrap();
-    assert_eq!(store.delete_dataset_files(&again.id).unwrap_err().body.code, "dataset_in_use");
+    assert_err(store.delete_dataset_files(&again.id).unwrap_err(), 409, "dataset_in_use");
     assert!(folder.join("images").is_dir());
     store.runs.delete(&run).unwrap();
     store.delete_dataset_files(&again.id).unwrap();
     assert!(!folder.exists());
-}
 
-#[test]
-fn files_are_judged_by_descriptions_as_they_read_now() {
-    let t = TestDir::new("real-delete-changed");
-    let store = RealStore::open(t.join("home"));
-    let a = synthetic(&store, "a");
-    let yaml = std::fs::read_to_string(Path::new(&a.path).join("data.yaml")).unwrap();
-    let (c, b) = (t.join("c"), t.join("b"));
+    // Re-evaluating descriptions live on disk (dynamic edit + unrelated active run + gone dataset).
+    let a2 = synthetic(&store, "a2");
+    let yaml2 = std::fs::read_to_string(Path::new(&a2.path).join("data.yaml")).unwrap();
+    let (c, d) = (t.join("c"), t.join("d"));
     write_synth_yolo(&c, 3);
-    std::fs::create_dir_all(&b).unwrap();
+    std::fs::create_dir_all(&d).unwrap();
     let points_to = |p: &Path| {
-        std::fs::write(b.join("data.yaml"), format!("path: '{}'\n{yaml}", p.display())).unwrap();
+        std::fs::write(d.join("data.yaml"), format!("path: '{}'\n{yaml2}", p.display())).unwrap();
     };
     points_to(&c);
-    let on_c = register(&store, &b.join("data.yaml"));
-    points_to(Path::new(&a.path));
-    let e = store.delete_dataset_files(&a.id).unwrap_err();
-    assert_eq!((e.status.as_u16(), e.body.code.as_str()), (409, "dataset_in_use"));
+    let on_c = register(&store, &d.join("data.yaml"));
+    points_to(Path::new(&a2.path));
+    let e = assert_err(store.delete_dataset_files(&a2.id).unwrap_err(), 409, "dataset_in_use");
     assert!(e.body.message.contains(&on_c.name));
     points_to(&c);
 
-    let run = run_on(&store, &on_c.id, "elsewhere");
-    let e = store.delete_dataset_files(&a.id).unwrap_err();
-    assert_eq!((e.status.as_u16(), e.body.code.as_str()), (409, "run_active"));
-    assert!(Path::new(&a.path).join("images").is_dir() && store.entry(&a.id).is_ok());
-    store.runs.stop(&run).unwrap();
-    store.delete_dataset_files(&a.id).unwrap();
-    assert!(!Path::new(&a.path).exists());
+    let run2 = run_on(&store, &on_c.id, "elsewhere");
+    assert_err(store.delete_dataset_files(&a2.id).unwrap_err(), 409, "run_active");
+    assert!(Path::new(&a2.path).join("images").is_dir() && store.entry(&a2.id).is_ok());
+    store.runs.stop(&run2).unwrap();
+    store.delete_dataset_files(&a2.id).unwrap();
+    assert!(!Path::new(&a2.path).exists());
+
+    // A dataset whose folder was moved away does not block deleting another dataset, and stopped run keeps tombstone.
+    let a3 = synthetic(&store, "a3");
+    let run3 = run_on(&store, &a3.id, "on-a3");
+    store.runs.stop(&run3).unwrap();
+    store.delete_dataset_files(&a3.id).unwrap();
+    assert!(!Path::new(&a3.path).exists());
+    let tombs: Vec<_> = super::registry::read_registry(&store.data_dir)
+        .unwrap()
+        .tombstones
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert!(tombs.contains(&a3.id));
+
+    let e_dir = t.join("e");
+    write_synth_yolo(&e_dir, 4);
+    let moved = register(&store, &e_dir);
+    std::fs::rename(&e_dir, t.join("e-moved")).unwrap();
+    let b3 = synthetic(&store, "b3");
+    store.delete_dataset_files(&b3.id).unwrap();
+    assert!(!Path::new(&b3.path).exists() && store.entry(&moved.id).is_ok());
 }
 
 #[test]
-fn files_are_kept_while_a_link_in_another_dataset_leads_into_them() {
-    let t = TestDir::new("real-delete-link");
+fn delete_dataset_files_guards_linked_and_unreadable_datasets() {
+    let t = TestDir::new("real-delete-link-unchecked");
     let store = RealStore::open(t.join("home"));
     let a = synthetic(&store, "a");
     let folder = Path::new(&a.path).to_path_buf();
-    let b = t.join("b");
-    std::fs::create_dir_all(b.join("labels")).unwrap();
-    std::fs::copy(folder.join("data.yaml"), b.join("data.yaml")).unwrap();
-    for split in std::fs::read_dir(folder.join("labels")).unwrap() {
-        let split = split.unwrap().path();
-        let to = b.join("labels").join(split.file_name().unwrap());
-        std::fs::create_dir_all(&to).unwrap();
-        for f in std::fs::read_dir(&split).unwrap() {
-            let f = f.unwrap().path();
-            std::fs::copy(&f, to.join(f.file_name().unwrap())).unwrap();
-        }
-    }
-    if let Err(why) = dir_link(&folder.join("images"), &b.join("images")) {
-        eprintln!("skipped: could not link a folder ({why})");
-        return;
-    }
-    let on_a = register(&store, &b.join("data.yaml"));
-    assert!(on_a.splits.train > 0);
-    let e = store.delete_dataset_files(&a.id).unwrap_err();
-    assert_eq!((e.status.as_u16(), e.body.code.as_str()), (409, "dataset_in_use"));
-    assert!(
-        e.body.message.contains(&on_a.name) && folder.join("images").is_dir() && store.entry(&a.id).is_ok()
-    );
-}
 
-fn dir_link(target: &Path, link: &Path) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let win = |p: &Path| folo_data::paths::shown(p).replace('/', "\\");
-        let out = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J", &win(link), &win(target)])
-            .output()
-            .map_err(|e| e.to_string())?;
-        out.status
-            .success()
-            .then_some(())
-            .ok_or_else(|| String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
-    #[cfg(not(windows))]
-    std::os::unix::fs::symlink(target, link).map_err(|e| e.to_string())
-}
-
-#[test]
-fn files_are_kept_while_another_dataset_cannot_be_checked() {
-    let t = TestDir::new("real-delete-unchecked");
-    let store = RealStore::open(t.join("home"));
-    let a = synthetic(&store, "a");
+    // Unreadable / malformed other dataset refuses deletion.
     let c = t.join("c");
     write_synth_yolo(&c, 4);
     let yaml = c.join("data.yaml");
     let other = register(&store, &yaml);
     let refused = || {
-        let e = store.delete_dataset_files(&a.id).unwrap_err();
-        assert_eq!((e.status.as_u16(), e.body.code.as_str()), (409, "dataset_in_use"));
+        let e = assert_err(store.delete_dataset_files(&a.id).unwrap_err(), 409, "dataset_in_use");
         assert!(e.body.message.contains(&other.name) && e.body.message.contains("could not be checked"));
-        assert!(Path::new(&a.path).join("images").is_dir() && store.entry(&a.id).is_ok());
+        assert!(folder.join("images").is_dir() && store.entry(&a.id).is_ok());
     };
     #[cfg(windows)]
     let good = std::fs::read_to_string(&yaml).unwrap();
@@ -253,44 +254,48 @@ fn files_are_kept_while_another_dataset_cannot_be_checked() {
         drop(held);
     }
     store.delete_dataset(&other.id).unwrap();
+
+    // Symlink / junction into `a/images` also blocks deletion.
+    let b = t.join("b");
+    std::fs::create_dir_all(b.join("labels")).unwrap();
+    std::fs::copy(folder.join("data.yaml"), b.join("data.yaml")).unwrap();
+    for split in std::fs::read_dir(folder.join("labels")).unwrap() {
+        let split = split.unwrap().path();
+        let to = b.join("labels").join(split.file_name().unwrap());
+        std::fs::create_dir_all(&to).unwrap();
+        for f in std::fs::read_dir(&split).unwrap() {
+            let f = f.unwrap().path();
+            std::fs::copy(&f, to.join(f.file_name().unwrap())).unwrap();
+        }
+    }
+    if let Ok(()) = dir_link(&folder.join("images"), &b.join("images")) {
+        let on_a = register(&store, &b.join("data.yaml"));
+        assert!(on_a.splits.train > 0);
+        let e = assert_err(store.delete_dataset_files(&a.id).unwrap_err(), 409, "dataset_in_use");
+        assert!(
+            e.body.message.contains(&on_a.name)
+                && folder.join("images").is_dir()
+                && store.entry(&a.id).is_ok()
+        );
+        store.delete_dataset(&on_a.id).unwrap();
+    }
     store.delete_dataset_files(&a.id).unwrap();
-    assert!(!Path::new(&a.path).exists());
+    assert!(!folder.exists());
 }
 
 #[test]
-fn a_dataset_that_is_gone_does_not_keep_other_files() {
-    let t = TestDir::new("real-delete-gone");
-    let store = RealStore::open(t.join("home"));
-    let a = synthetic(&store, "a");
-    let run = run_on(&store, &a.id, "on-a");
-    store.runs.stop(&run).unwrap();
-    store.delete_dataset_files(&a.id).unwrap();
-    assert!(!Path::new(&a.path).exists());
-    let reg = super::registry::read_registry(&store.data_dir).unwrap();
-    assert_eq!(reg.tombstones.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), [a.id.as_str()]);
-
-    let c = t.join("c");
-    write_synth_yolo(&c, 4);
-    let moved = register(&store, &c);
-    std::fs::rename(&c, t.join("c-moved")).unwrap();
-
-    let b = synthetic(&store, "b");
-    store.delete_dataset_files(&b.id).unwrap();
-    assert!(!Path::new(&b.path).exists() && store.entry(&moved.id).is_ok());
-}
-
-#[test]
-fn registering_and_creating_runs_wait_for_a_deletion() {
-    let t = TestDir::new("real-delete-lease");
+fn files_lock_serializes_deletion_registration_and_run_admission() {
+    let t = TestDir::new("real-files-lock");
     let store = Arc::new(RealStore::open(t.join("home")));
     let data = t.join("shapes");
     write_synth_yolo(&data, 5);
+
+    // Registration and run creation wait while a deletion write lock is held.
     let lease = store.files.write().unwrap();
     let (s1, s2) = (store.clone(), store.clone());
     let registering = std::thread::spawn(move || register(&s1, &data).id);
     let creating = std::thread::spawn(move || {
-        let cfg: TrainConfig =
-            serde_json::from_value(serde_json::json!({ "dataset_id": "ds_none" })).unwrap();
+        let cfg: TrainConfig = serde_json::from_value(json!({ "dataset_id": "ds_none" })).unwrap();
         s2.create_run(cfg).unwrap_err().body.code
     });
     std::thread::sleep(Duration::from_millis(200));
@@ -298,12 +303,8 @@ fn registering_and_creating_runs_wait_for_a_deletion() {
     drop(lease);
     assert!(registering.join().unwrap().starts_with("ds_"));
     assert_eq!(creating.join().unwrap(), "dataset_not_found");
-}
 
-#[test]
-fn unregistering_waits_for_a_run_being_admitted() {
-    let t = TestDir::new("real-unregister-admission");
-    let store = Arc::new(RealStore::open(t.join("home")));
+    // Unregistering waits while a run admission read lock is held.
     let a = synthetic(&store, "a");
     let admitting = store.files.read().unwrap();
     let e = store.entry(&a.id).unwrap();
@@ -316,8 +317,7 @@ fn unregistering_waits_for_a_run_being_admitted() {
     started.wait();
     std::thread::sleep(Duration::from_millis(200));
     assert!(!unregistering.is_finished());
-    let cfg: TrainConfig =
-        serde_json::from_value(serde_json::json!({ "dataset_id": a.id, "name": "admitted" })).unwrap();
+    let cfg: TrainConfig = serde_json::from_value(json!({ "dataset_id": a.id, "name": "admitted" })).unwrap();
     store.runs.register(cfg, store.dataset_ref(&e), None, None, 0, "cpu".into(), None).unwrap();
     drop(admitting);
     unregistering.join().unwrap();
@@ -325,71 +325,40 @@ fn unregistering_waits_for_a_run_being_admitted() {
 }
 
 #[test]
-fn the_registry_stays_the_list_older_builds_read() {
+fn registry_format_migration_and_write_ordering() {
+    use super::registry::{Gains, read_registry, write_with};
     let t = TestDir::new("real-registry-format");
     let (home, data) = (t.join("home"), t.join("shapes"));
     write_synth_yolo(&data, 9);
     std::fs::create_dir_all(&home).unwrap();
-    let old = serde_json::json!([{
+    let old = json!([{
         "id": "ds_main", "name": "shapes", "path": data, "format": "yolo", "created": "2026-11-01T00:00:00Z"
     }]);
     let (list_path, removed_path) = (home.join("datasets.json"), home.join("datasets.removed.json"));
     std::fs::write(&list_path, old.to_string()).unwrap();
     let ids = |s: &RealStore| s.list_datasets().unwrap().into_iter().map(|d| d.id).collect::<Vec<_>>();
+
     let store = RealStore::open(home.clone());
     assert_eq!(ids(&store), ["ds_main"]);
     let b = synthetic(&store, "b");
     run_on(&store, &b.id, "on-b");
     store.delete_dataset(&b.id).unwrap();
-    let as_older: Vec<super::Registration> =
+    let list_regs: Vec<super::Registration> =
         serde_json::from_str(&std::fs::read_to_string(&list_path).unwrap()).unwrap();
-    assert_eq!(as_older.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["ds_main"]);
-    let removed: Vec<serde_json::Value> =
-        serde_json::from_str(&std::fs::read_to_string(&removed_path).unwrap()).unwrap();
-    assert_eq!(removed.iter().map(|t| t["id"].as_str().unwrap()).collect::<Vec<_>>(), [b.id.as_str()]);
+    assert_eq!(
+        (list_regs.iter().map(|r| r.id.clone()).collect::<Vec<_>>(), read_ids(&removed_path)),
+        (vec!["ds_main".into()], vec![b.id.clone()])
+    );
+    let removed: Value = serde_json::from_str(&std::fs::read_to_string(&removed_path).unwrap()).unwrap();
     drop(store);
 
+    // Object-format migration writes tombstones before list so a failed list write preserves them.
+    let object = json!({ "datasets": [], "tombstones": removed }).to_string();
+    std::fs::write(&list_path, &object).unwrap();
     std::fs::remove_file(&removed_path).unwrap();
-    std::fs::write(&list_path, serde_json::json!({ "datasets": old, "tombstones": removed }).to_string())
-        .unwrap();
-    let store = RealStore::open(home);
-    assert_eq!(ids(&store), ["ds_main"]);
-    assert_eq!(register(&store, Path::new(&b.path)).id, b.id);
-    let as_older: Vec<super::Registration> =
-        serde_json::from_str(&std::fs::read_to_string(&list_path).unwrap()).unwrap();
-    assert_eq!(as_older.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["ds_main", b.id.as_str()]);
-    assert_eq!(std::fs::read_to_string(&removed_path).unwrap().trim(), "[]");
-}
-
-#[test]
-fn the_object_registrys_tombstones_are_saved_before_its_list() {
-    use super::registry::{Gains, read_registry, write_with};
-    let t = TestDir::new("real-registry-object");
-    let home = t.join("home");
-    let store = RealStore::open(home.clone());
-    let b = synthetic(&store, "b");
-    run_on(&store, &b.id, "on-b");
-    store.delete_dataset(&b.id).unwrap();
-    drop(store);
-    let (list_path, removed_path) = (home.join("datasets.json"), home.join("datasets.removed.json"));
-    let removed: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&removed_path).unwrap()).unwrap();
-    let object = serde_json::json!({ "datasets": [], "tombstones": removed }).to_string();
-    let write_object = || {
-        std::fs::write(&list_path, &object).unwrap();
-        let _ = std::fs::remove_file(&removed_path);
-    };
-    let kept = || {
-        let removed: Vec<serde_json::Value> =
-            serde_json::from_str(&std::fs::read_to_string(&removed_path).unwrap_or_default())
-                .unwrap_or_default();
-        removed.iter().map(|t| t["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
-    };
-
-    write_object();
     let mut file = read_registry(&home).unwrap();
     file.datasets.push(
-        serde_json::from_value(serde_json::json!({
+        serde_json::from_value(json!({
             "id": "ds_c", "name": "c", "path": t.join("c"), "format": "yolo", "created": "2026-11-11T00:00:00Z"
         }))
         .unwrap(),
@@ -402,16 +371,23 @@ fn the_object_registrys_tombstones_are_saved_before_its_list() {
         }
     };
     write_with(&home, &file, Gains::Registration, &mut write).unwrap_err();
-    assert_eq!((kept(), std::fs::read_to_string(&list_path).unwrap()), (vec![b.id.clone()], object.clone()));
+    assert_eq!(
+        (read_ids(&removed_path), std::fs::read_to_string(&list_path).unwrap()),
+        (vec![b.id.clone()], object)
+    );
 
-    write_object();
+    // Reopen object-format registry with datasets + tombstones and verify split back to array + removed file.
+    std::fs::remove_file(&removed_path).unwrap();
+    std::fs::write(&list_path, json!({ "datasets": old, "tombstones": removed }).to_string()).unwrap();
     let store = RealStore::open(home);
+    assert_eq!(ids(&store), ["ds_main"]);
     let c = synthetic(&store, "c");
-    assert_eq!(kept(), [b.id.as_str()]);
-    let list: Vec<super::Registration> =
-        serde_json::from_str(&std::fs::read_to_string(&list_path).unwrap()).unwrap();
-    assert_eq!(list.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [c.id.as_str()]);
+    assert_eq!(
+        (read_ids(&removed_path), read_ids(&list_path)),
+        (vec![b.id.clone()], vec!["ds_main".into(), c.id])
+    );
     assert_eq!(register(&store, Path::new(&b.path)).id, b.id);
+    assert_eq!(std::fs::read_to_string(&removed_path).unwrap().trim(), "[]");
 }
 
 #[test]
@@ -422,11 +398,11 @@ fn a_damaged_run_checkpoint_is_warned_about_once() {
     let ds = synthetic(&store, "ckpt");
     let id = run_on(&store, &ds.id, "ckpt");
     let entry = store.runs.entries().into_iter().find(|e| e.id() == id).unwrap();
-    let weights = entry.dir().join("weights");
-    std::fs::create_dir_all(&weights).unwrap();
-    let path = weights.join("best.folo");
+    let path = entry.dir().join("weights/best.folo");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, b"not weights").unwrap();
     assert!(store.stop_run(&id).unwrap().model_id.is_some());
+
     #[derive(Clone, Default)]
     struct Captured(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Captured {
@@ -460,8 +436,9 @@ fn a_damaged_run_checkpoint_is_warned_about_once() {
 }
 
 #[test]
-fn a_file_in_place_of_a_store_folder_is_said() {
-    let t = TestDir::new("real-layout");
+fn layout_claim_generated_and_unread_registry_checks() {
+    use folo_data::unfinished::MARKER;
+    let t = TestDir::new("real-layout-claim-unread");
     assert_eq!(RealStore::check_layout(&t.join("fresh")), Ok(()));
     for name in ["runs", "label", "bench"] {
         let home = t.join(name);
@@ -470,18 +447,11 @@ fn a_file_in_place_of_a_store_folder_is_said() {
         std::fs::write(home.join(name), b"junk").unwrap();
         assert!(RealStore::check_layout(&home).unwrap_err().contains(&format!("keeps the folder {name}/")));
     }
-}
-
-#[test]
-fn a_sample_set_folder_another_writer_took_is_refused_and_kept() {
-    use folo_data::unfinished::MARKER;
-    let t = TestDir::new("real-generate-taken");
     for (name, theirs) in [("marked", MARKER), ("filled", "data.yaml")] {
         let dir = t.join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(theirs), "theirs").unwrap();
-        let e = super::store::claim_generated(&dir).unwrap_err();
-        assert_eq!((e.status.as_u16(), e.body.code.as_str()), (409, "output_exists"), "{name}");
+        let e = assert_err(super::store::claim_generated(&dir).unwrap_err(), 409, "output_exists");
         assert!(
             e.body.message.contains("exists and is not an empty folder")
                 && e.body.hint.is_some() == (theirs == MARKER)
@@ -492,10 +462,16 @@ fn a_sample_set_folder_another_writer_took_is_refused_and_kept() {
             (vec![theirs.into()], "theirs".into())
         );
     }
+    let broken = t.join("unread");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(broken.join("datasets.json"), "{broken json").unwrap();
+    let store = RealStore::open(broken);
+    assert_eq!(store.delete_dataset_files("ds_any").unwrap_err().body.code, "internal");
+    store.shutdown();
 }
 
 #[test]
-fn startup_rebuilds_multiple_stale_dataset_indexes_in_parallel() {
+fn startup_rebuilds_stale_indexes_in_parallel_and_bumps_old_version() {
     let dir = TestDir::new("real-parallel-index");
     let home = dir.join("home");
     let store = RealStore::open(home.clone());
@@ -523,29 +499,61 @@ fn startup_rebuilds_multiple_stale_dataset_indexes_in_parallel() {
     drop(store);
 
     let cache_dir = home.join("cache/datasets");
-    for id in &ids {
+    // Delete caches 0..3 and downgrade cache 3 to v7.
+    for id in &ids[..3] {
         let _ = std::fs::remove_file(cache_dir.join(format!("{id}.json")));
     }
+    let v7_path = cache_dir.join(format!("{}.json", ids[3]));
+    let mut cached: Value = serde_json::from_str(&std::fs::read_to_string(&v7_path).unwrap()).unwrap();
+    assert_eq!(cached["version"], crate::index::INDEX_VERSION);
+    (cached["version"], cached["watched"]) = (json!(7), json!([]));
+    std::fs::write(&v7_path, serde_json::to_vec(&cached).unwrap()).unwrap();
+
     let reopened = RealStore::open(home);
     for id in &ids {
         let ds = reopened.get_dataset(id).unwrap();
         assert_eq!(ds.splits.train + ds.splits.val + ds.splits.test, 4);
         assert!(cache_dir.join(format!("{id}.json")).is_file());
     }
+    let rebuilt: Value = serde_json::from_str(&std::fs::read_to_string(&v7_path).unwrap()).unwrap();
+    assert_eq!(rebuilt["version"], crate::index::INDEX_VERSION);
+    assert!(!rebuilt["watched"].as_array().unwrap().is_empty());
     reopened.shutdown();
 }
 
 #[test]
-fn registry_cache_avoids_redundant_disk_reads_and_detects_external_edits() {
-    let t = TestDir::new("real-registry-cache");
+fn registry_and_thumbnail_caches_serve_hits_and_invalidate() {
+    let t = TestDir::new("real-caches");
     let home = t.join("home");
     let store = RealStore::open(home.clone());
     let (a, b) = (synthetic(&store, "alpha"), synthetic(&store, "beta"));
+    let img = store
+        .list_images(&b.id, &crate::store::ImageQuery { limit: 10, ..Default::default() })
+        .unwrap()
+        .images
+        .remove(0);
+
+    // Thumbnail hit from memory after removing disk cache, invalidation on edit, eviction on unregister.
+    let first = store.image(&b.id, &img.id, Some(32)).unwrap();
+    assert_eq!(store.thumbs.lock().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(store.thumbs_dir(&b.id));
+    assert_eq!(store.image(&b.id, &img.id, Some(32)).unwrap().bytes, first.bytes);
+    assert!(!store.thumbs_dir(&b.id).exists());
+    image::RgbImage::from_pixel(64, 64, image::Rgb([10, 200, 30]))
+        .save(Path::new(&b.path).join(&img.file))
+        .unwrap();
+    assert_ne!(store.image(&b.id, &img.id, Some(32)).unwrap().bytes, first.bytes);
+
     store.delete_dataset_files(&a.id).unwrap();
     store.delete_dataset(&b.id).unwrap();
+    {
+        let thumbs = store.thumbs.lock().unwrap();
+        assert_eq!((thumbs.len(), thumbs.total_bytes()), (0, 0));
+    }
     assert_eq!(store.registry.lock().unwrap().disk_reads, 0);
 
-    let external = serde_json::json!([{
+    // External edit to datasets.json invalidates registry cache; malformed JSON surfaces error.
+    let external = json!([{
         "id": "ds_ext", "name": "external", "path": t.join("ext"), "format": "yolo", "created": "2026-11-25T00:00:00Z"
     }]);
     std::fs::write(home.join("datasets.json"), external.to_string()).unwrap();
@@ -561,49 +569,8 @@ fn registry_cache_avoids_redundant_disk_reads_and_detects_external_edits() {
         ),
         ("ds_ext", 1)
     );
-
     std::fs::write(home.join("datasets.json"), "{broken json").unwrap();
     assert!(store.read_registry_cached().is_err() && store.registry.lock().unwrap().disk_reads == 2);
-    store.shutdown();
-}
-
-#[test]
-fn dataset_thumbnail_cache_serves_hits_invalidates_on_edit_and_evicts_on_unregister() {
-    let t = TestDir::new("real-thumb-cache");
-    let store = RealStore::open(t.join("home"));
-    let ds = synthetic(&store, "thumbs");
-    let img = &store
-        .list_images(&ds.id, &crate::store::ImageQuery { limit: 10, ..Default::default() })
-        .unwrap()
-        .images[0];
-
-    let first = store.image(&ds.id, &img.id, Some(32)).unwrap();
-    assert_eq!(store.thumbs.lock().unwrap().len(), 1);
-    let _ = std::fs::remove_dir_all(store.thumbs_dir(&ds.id));
-    assert_eq!(store.image(&ds.id, &img.id, Some(32)).unwrap().bytes, first.bytes);
-    assert!(!store.thumbs_dir(&ds.id).exists());
-
-    image::RgbImage::from_pixel(64, 64, image::Rgb([10, 200, 30]))
-        .save(Path::new(&ds.path).join(&img.file))
-        .unwrap();
-    assert_ne!(store.image(&ds.id, &img.id, Some(32)).unwrap().bytes, first.bytes);
-
-    store.delete_dataset(&ds.id).unwrap();
-    {
-        let thumbs = store.thumbs.lock().unwrap();
-        assert_eq!((thumbs.len(), thumbs.total_bytes()), (0, 0));
-    }
-    store.shutdown();
-}
-
-#[test]
-fn delete_dataset_files_checks_registry_loaded_before_lookup() {
-    let t = TestDir::new("real-delete-unread-registry");
-    let home = t.join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("datasets.json"), "{broken json").unwrap();
-    let store = RealStore::open(home);
-    assert_eq!(store.delete_dataset_files("ds_any").unwrap_err().body.code, "internal");
     store.shutdown();
 }
 
@@ -612,19 +579,14 @@ fn delete_dataset_if_unused_protects_shared_and_referenced_datasets() {
     let t = TestDir::new("real-delete-if-unused");
     let (home, data) = (t.join("home"), t.join("yolo"));
     write_single_yolo(&data);
-    let req = || RegisterDataset {
-        name: None,
-        path: data.to_string_lossy().into_owned(),
-        format: DatasetFormat::Auto,
-    };
 
     let store = RealStore::open(home.clone());
-    let (ds1, tok1) = store.register_dataset_tracked(req()).unwrap();
+    let (ds1, tok1) = store.register_dataset_tracked(reg_req(&data)).unwrap();
     store.delete_dataset_if_unused(&ds1.id, &tok1.unwrap()).unwrap();
     assert!(store.list_datasets().unwrap().is_empty());
 
-    let (ds2, tok2) = store.register_dataset_tracked(req()).unwrap();
-    let (ds2_again, tok2_again) = store.register_dataset_tracked(req()).unwrap();
+    let (ds2, tok2) = store.register_dataset_tracked(reg_req(&data)).unwrap();
+    let (ds2_again, tok2_again) = store.register_dataset_tracked(reg_req(&data)).unwrap();
     assert!(tok2_again.is_none() && ds2_again.id == ds2.id);
     assert_eq!(
         store.delete_dataset_if_unused(&ds2.id, &tok2.unwrap()).unwrap_err().body.code,
@@ -633,11 +595,12 @@ fn delete_dataset_if_unused_protects_shared_and_referenced_datasets() {
     assert!(store.get_dataset(&ds2.id).is_ok());
     store.delete_dataset(&ds2.id).unwrap();
 
-    let (ds_aba, tok_old) = store.register_dataset_tracked(req()).unwrap();
+    // ABA rollback token mismatch protection.
+    let (ds_aba, tok_old) = store.register_dataset_tracked(reg_req(&data)).unwrap();
     let tok_old = tok_old.unwrap();
     let run_id = run_on(&store, &ds_aba.id, "keep-tombstone");
     store.delete_dataset(&ds_aba.id).unwrap();
-    let (ds_rep, tok_new) = store.register_dataset_tracked(req()).unwrap();
+    let (ds_rep, tok_new) = store.register_dataset_tracked(reg_req(&data)).unwrap();
     let tok_new = tok_new.unwrap();
     assert!(ds_rep.id == ds_aba.id && tok_new != tok_old);
     store.delete_run(&run_id).unwrap();
@@ -645,7 +608,8 @@ fn delete_dataset_if_unused_protects_shared_and_referenced_datasets() {
     assert!(store.get_dataset(&ds_rep.id).is_ok());
     store.delete_dataset_if_unused(&ds_rep.id, &tok_new).unwrap();
 
-    let (ds3, tok3) = store.register_dataset_tracked(req()).unwrap();
+    // Benchmark reference and post-restart token invalidation.
+    let (ds3, tok3) = store.register_dataset_tracked(reg_req(&data)).unwrap();
     let tok3 = tok3.unwrap();
     let _bench = store
         .benches()
@@ -675,33 +639,6 @@ fn delete_dataset_if_unused_protects_shared_and_referenced_datasets() {
     reopened.shutdown();
 }
 
-#[test]
-fn stale_v7_index_cache_is_rebuilt_on_reopen() {
-    let t = TestDir::new("real-index-version-bump");
-    let (home, data) = (t.join("home"), t.join("yolo"));
-    write_single_yolo(&data);
-
-    let store = RealStore::open(home.clone());
-    let ds = register(&store, &data);
-    store.shutdown();
-    drop(store);
-
-    let cache_path = home.join("cache/datasets").join(format!("{}.json", ds.id));
-    let mut cached: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&cache_path).unwrap()).unwrap();
-    assert_eq!(cached["version"], crate::index::INDEX_VERSION);
-    (cached["version"], cached["watched"]) = (serde_json::json!(7), serde_json::json!([]));
-    std::fs::write(&cache_path, serde_json::to_vec(&cached).unwrap()).unwrap();
-
-    let reopened = RealStore::open(home);
-    assert_eq!(reopened.get_dataset(&ds.id).unwrap().splits.train, 1);
-    let rebuilt: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&cache_path).unwrap()).unwrap();
-    assert_eq!(rebuilt["version"], crate::index::INDEX_VERSION);
-    assert!(!rebuilt["watched"].as_array().unwrap().is_empty());
-    reopened.shutdown();
-}
-
 #[cfg(unix)]
 #[test]
 fn register_dataset_resolves_symlink_before_dotdot() {
@@ -717,7 +654,6 @@ fn register_dataset_resolves_symlink_before_dotdot() {
     std::fs::write(release.join("meta/data.yaml"), "path: ../images/birds\ntrain: train\nnames: [bird]\n")
         .unwrap();
     std::os::unix::fs::symlink(release.join("meta"), t.join("work/current")).unwrap();
-
     let store = RealStore::open(home);
     assert_eq!(register(&store, &t.join("work/current/../meta/data.yaml")).splits.train, 1);
     store.shutdown();

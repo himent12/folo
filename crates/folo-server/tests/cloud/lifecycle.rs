@@ -309,20 +309,21 @@ fn refused_and_lost_launches() {
     e.cloud.fail(Call::Find, Fault::Fail(ErrorKind::Unavailable), 1);
     assert_eq!(e.finish(&e.start(1).id).error_code.as_deref(), Some("cloud_unavailable"));
     until("lost launch released", || (e.cloud.live() == 0).then_some(()));
-}
 
-#[test]
-fn a_lost_launch_that_the_provider_lists_late_is_still_terminated() {
-    let e = Env::new("cloud-late-listing");
+    // A lost launch hidden from initial Find calls stays Terminating until Find reveals it.
     e.cloud.fail(Call::Launch, Fault::LostAnswer, 1);
     e.cloud.fail(Call::Find, Fault::Hidden, usize::MAX);
     assert_eq!(e.finish(&e.start(1).id).error_code.as_deref(), Some("cloud_unavailable"));
     assert_eq!(e.cloud.live(), 1);
-    let all = e.instances();
-    assert_eq!((all.len(), all[0].status), (1, CloudInstanceStatus::Terminating));
+    let late_id = e
+        .instances()
+        .into_iter()
+        .find(|i| i.status == CloudInstanceStatus::Terminating)
+        .expect("terminating instance")
+        .id;
     e.cloud.clear(Call::Find);
-    let i = until("instance terminated", || {
-        e.instances().into_iter().find(|i| i.status == CloudInstanceStatus::Terminated)
+    let i = until("late instance terminated", || {
+        e.instance(&late_id).filter(|i| i.status == CloudInstanceStatus::Terminated)
     });
     assert_eq!((e.cloud.live(), i.error), (0, None));
 }
@@ -397,23 +398,68 @@ impl RemoteEnv {
 }
 
 #[test]
-fn a_remote_server_is_used_as_it_is_and_keeps_the_dataset() {
+fn remote_server_reuses_and_reuploads_datasets_long_names_and_folo2() {
     let r = RemoteEnv::new("cloud-remote");
     assert_eq!(r.conn.values["token"], "••••6789");
     let offers = r.store.cloud_offers(&r.conn.id, false).unwrap().offers;
     assert_eq!((offers.len(), offers[0].id.as_str(), offers[0].price_per_hour), (1, "cpu", None));
-    let cfg = r.config(1, 4, None);
-    for n in 0..2 {
-        let run = r.store.create_run(cfg.clone()).unwrap();
-        assert_eq!(phase(&run), CloudPhase::Booting);
-        let done = finished(&r.store, &run.id);
-        assert_eq!(done.status, RunStatus::Completed, "{:?}", log_of(&r.store, &run.id));
-        let c = done.cloud.unwrap();
-        assert!(c.instance_id.is_none() && c.cost_usd.is_none());
-        assert_eq!(logged(&r.store, &run.id, "the worker already has this dataset"), n == 1);
-    }
+
+    // Run 1 uploads dataset; run 2 reuses it with a 64-char name + folo2 + schedule overrides.
+    let run1 = r.store.create_run(r.config(1, 4, None)).unwrap();
+    assert_eq!(phase(&run1), CloudPhase::Booting);
+    let done1 = finished(&r.store, &run1.id);
+    assert_eq!(done1.status, RunStatus::Completed, "{:?}", log_of(&r.store, &run1.id));
+    let c1 = done1.cloud.unwrap();
+    assert!(c1.instance_id.is_none() && c1.cost_usd.is_none());
+    assert!(!logged(&r.store, &run1.id, "the worker already has this dataset"));
+
+    let mut cfg2 = r.config(1, 2, None);
+    cfg2.name = "x".repeat(folo_server::store::MAX_RUN_NAME_CHARS);
+    (cfg2.cos_lr, cfg2.patience, cfg2.lrf, cfg2.warmup_epochs) =
+        (Some(true), Some(25), Some(0.05), Some(1.0));
+    let opts = folo_server::store::RunOptions { arch: Some("folo2-n".into()), ..Default::default() };
+    let run2 = r.store.create_run_with_options(cfg2, opts).unwrap();
+    assert_eq!(phase(&run2), CloudPhase::Booting);
+    let done2 = finished(&r.store, &run2.id);
+    assert_eq!(done2.status, RunStatus::Completed, "{done2:?}");
+    let c2 = done2.cloud.as_ref().unwrap();
+    assert!(c2.instance_id.is_none() && c2.cost_usd.is_none());
+    assert!(logged(&r.store, &run2.id, "the worker already has this dataset"));
+    let mid2 = done2.model_id.expect("cloud folo2 model_id");
+    assert_eq!(r.store.model_arch(&mid2).unwrap(), "folo2-n");
+    let res2 = done2.resolved.as_ref().expect("resolved mirrored from worker");
+    assert!(res2.cos_lr && (res2.lrf - 0.05).abs() < 1e-9 && (res2.warmup_epochs - 1.0).abs() < 1e-9);
+    let wr2 = r
+        .worker
+        .list_runs()
+        .unwrap()
+        .into_iter()
+        .find(|w| w.name.ends_with(&format!(" ({})", run2.id)))
+        .expect("worker run2");
+    assert!(wr2.name.chars().count() <= folo_server::store::MAX_RUN_NAME_CHARS);
+    assert_eq!(r.worker.model_arch(wr2.model_id.as_ref().unwrap()).unwrap(), "folo2-n");
+    assert_eq!(
+        (wr2.config.cos_lr, wr2.config.patience, wr2.config.lrf, wr2.config.warmup_epochs),
+        (Some(true), Some(25), Some(0.05), Some(1.0))
+    );
     assert!(r.store.cloud_instances().unwrap().is_empty());
     assert_eq!((r.worker.list_datasets().unwrap().len(), r.worker.list_runs().unwrap().len()), (1, 2));
+
+    // Mutating the worker's dataset invalidates its fingerprint and forces a fresh upload on run 3.
+    let worker_ds = r.worker.list_datasets().unwrap();
+    for entry in std::fs::read_dir(Path::new(&worker_ds[0].path).join("labels/val")).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_file() {
+            std::fs::write(p, "").unwrap();
+        }
+    }
+    let run3 = r.store.create_run(r.config(1, 2, None)).unwrap();
+    assert_eq!(finished(&r.store, &run3.id).status, RunStatus::Completed);
+    assert!(!logged(&r.store, &run3.id, "the worker already has this dataset; nothing to send"));
+    assert_eq!(r.worker.list_datasets().unwrap().len(), 2);
+    let ds_ids: HashSet<String> =
+        r.worker.list_runs().unwrap().into_iter().map(|x| x.config.dataset_id).collect();
+    assert_eq!(ds_ids.len(), 2);
 }
 
 #[test]
@@ -435,22 +481,18 @@ fn a_run_resumed_on_a_remote_server_does_not_take_its_old_worker_run_for_the_new
 }
 
 #[test]
-fn a_worker_run_that_completed_before_its_lost_answer_was_found_is_not_trained_again() {
+fn remote_lost_start_answer_deduplicates_completed_and_failed_worker_runs() {
     let r = RemoteEnv::new("cloud-lost-start");
+    // 1. Worker run completed before the lost POST /api/runs answer was retried.
     r.lose.store(true, Ordering::SeqCst);
-    let run = r.store.create_run(r.config(1, 2, None)).unwrap();
-    assert_eq!(finished(&r.store, &run.id).status, RunStatus::Completed);
+    let run1 = r.store.create_run(r.config(1, 2, None)).unwrap();
+    assert_eq!(finished(&r.store, &run1.id).status, RunStatus::Completed);
     assert!(!r.lose.load(Ordering::SeqCst));
     assert_eq!(r.worker.list_runs().unwrap().len(), 1);
-    assert_eq!(epochs(&r.store.run_metrics(&run.id, &MetricsQuery::default()).unwrap()), [1]);
-}
+    assert_eq!(epochs(&r.store.run_metrics(&run1.id, &MetricsQuery::default()).unwrap()), [1]);
 
-#[test]
-fn a_worker_run_that_failed_before_its_lost_answer_was_found_is_not_posted_again() {
-    let r = RemoteEnv::new("cloud-lost-failed");
-    let run = r.store.create_run(r.config(1, 2, None)).unwrap();
-    assert_eq!(finished(&r.store, &run.id).status, RunStatus::Completed);
-    let best = std::fs::read(r.home.join("runs").join(&run.id).join("weights/best.folo")).unwrap();
+    // 2. Worker run failed before the lost POST /api/runs answer was retried.
+    let best = std::fs::read(r.home.join("runs").join(&run1.id).join("weights/best.folo")).unwrap();
     let n = u64::from_le_bytes(best[..8].try_into().unwrap()) as usize;
     let header = std::str::from_utf8(&best[8..8 + n]).unwrap();
     let tensors: Value = serde_json::from_str(header.trim_end()).unwrap();
@@ -466,73 +508,13 @@ fn a_worker_run_that_failed_before_its_lost_answer_was_found_is_not_posted_again
     let broken = r.store.list_models().unwrap().into_iter().find(|m| m.name == "broken").unwrap().id;
 
     r.lose.store(true, Ordering::SeqCst);
-    let run = r.store.create_run(r.config(1, 2, Some(&broken))).unwrap();
-    let done = finished(&r.store, &run.id);
+    let run2 = r.store.create_run(r.config(1, 2, Some(&broken))).unwrap();
+    let done2 = finished(&r.store, &run2.id);
     assert!(!r.lose.load(Ordering::SeqCst));
     let w = r.worker.list_runs().unwrap();
     let failed: Vec<&Run> = w.iter().filter(|x| x.status == RunStatus::Failed).collect();
     assert_eq!(
-        (w.len(), failed.len(), done.status, &done.error_code),
+        (w.len(), failed.len(), done2.status, &done2.error_code),
         (2, 1, RunStatus::Failed, &failed[0].error_code)
-    );
-}
-
-#[test]
-fn a_64_char_run_name_succeeds_on_a_remote_worker() {
-    let r = RemoteEnv::new("cloud-remote-long-name");
-    let mut cfg = r.config(1, 2, None);
-    cfg.name = "x".repeat(folo_server::store::MAX_RUN_NAME_CHARS);
-    let run = r.store.create_run(cfg).unwrap();
-    assert_eq!(finished(&r.store, &run.id).status, RunStatus::Completed);
-    let wr = r.worker.list_runs().unwrap();
-    assert!(wr.len() == 1 && wr[0].name.chars().count() <= folo_server::store::MAX_RUN_NAME_CHARS);
-    assert!(wr[0].name.ends_with(&format!(" ({})", run.id)));
-}
-
-#[test]
-fn a_modified_worker_dataset_is_reuploaded_instead_of_reused() {
-    let r = RemoteEnv::new("cloud-remote-modified-ds");
-    let run1 = r.store.create_run(r.config(1, 2, None)).unwrap();
-    assert_eq!(finished(&r.store, &run1.id).status, RunStatus::Completed);
-    let worker_ds = r.worker.list_datasets().unwrap();
-    assert_eq!(worker_ds.len(), 1);
-    for entry in std::fs::read_dir(Path::new(&worker_ds[0].path).join("labels/val")).unwrap() {
-        let p = entry.unwrap().path();
-        if p.is_file() {
-            std::fs::write(p, "").unwrap();
-        }
-    }
-    let run2 = r.store.create_run(r.config(1, 2, None)).unwrap();
-    assert_eq!(finished(&r.store, &run2.id).status, RunStatus::Completed);
-    assert!(!logged(&r.store, &run2.id, "the worker already has this dataset; nothing to send"));
-    assert_eq!(r.worker.list_datasets().unwrap().len(), 2);
-    let ds_ids: HashSet<String> =
-        r.worker.list_runs().unwrap().into_iter().map(|x| x.config.dataset_id).collect();
-    assert_eq!(ds_ids.len(), 2);
-}
-
-#[test]
-fn folo2_and_schedule_overrides_forward_to_cloud_worker() {
-    let r = RemoteEnv::new("cloud-remote-folo2");
-    let mut cfg = r.config(1, 2, None);
-    cfg.cos_lr = Some(true);
-    cfg.patience = Some(25);
-    cfg.lrf = Some(0.05);
-    cfg.warmup_epochs = Some(1.0);
-    let opts = folo_server::store::RunOptions { arch: Some("folo2-n".into()), ..Default::default() };
-    let run = r.store.create_run_with_options(cfg, opts).unwrap();
-    let done = finished(&r.store, &run.id);
-    assert_eq!(done.status, RunStatus::Completed, "{done:?}");
-    let mid = done.model_id.expect("cloud folo2 model_id");
-    assert_eq!(r.store.model_arch(&mid).unwrap(), "folo2-n");
-    let res = done.resolved.as_ref().expect("resolved mirrored from worker");
-    assert!(res.cos_lr && (res.lrf - 0.05).abs() < 1e-9 && (res.warmup_epochs - 1.0).abs() < 1e-9);
-    let wr = r.worker.list_runs().unwrap();
-    assert_eq!(wr.len(), 1);
-    let wmid = wr[0].model_id.as_ref().expect("worker model_id");
-    assert_eq!(r.worker.model_arch(wmid).unwrap(), "folo2-n");
-    assert_eq!(
-        (wr[0].config.cos_lr, wr[0].config.patience, wr[0].config.lrf, wr[0].config.warmup_epochs),
-        (Some(true), Some(25), Some(0.05), Some(1.0))
     );
 }

@@ -4,6 +4,7 @@ use super::*;
 use axum::http::StatusCode;
 use folo_api::{Epoch, LogLevel, LogLine, StatusEvent, TrainConfig};
 use folo_test_support::TestDir;
+use serde_json::json;
 
 use super::history::read_metrics;
 use crate::store::{LogsQuery, MetricsQuery, QueueMove};
@@ -25,8 +26,7 @@ pub(super) fn sample_dataset() -> DatasetRef {
 }
 
 pub(super) fn sample_run(runs: &Runs, name: &str) -> Arc<RunEntry> {
-    let config: TrainConfig =
-        serde_json::from_value(serde_json::json!({ "dataset_id": "ds_1", "name": name })).unwrap();
+    let config: TrainConfig = serde_json::from_value(json!({ "dataset_id": "ds_1", "name": name })).unwrap();
     runs.register(config, sample_dataset(), None, None, 0, "cpu".into(), None).unwrap()
 }
 
@@ -52,123 +52,197 @@ pub(super) fn record_ev(ev: RunEvent) -> String {
     folo_vision::train::event_record(&ev).to_string()
 }
 
+pub(super) fn step_ev(epoch: u32, step: u64, total: f32) -> String {
+    record_ev(RunEvent::Step(make_step(epoch, step, total)))
+}
+
+pub(super) fn epoch_ev(epoch: u32) -> String {
+    record_ev(RunEvent::Epoch(make_epoch(epoch)))
+}
+
+pub(super) fn status_ev(status: RunStatus) -> String {
+    record_ev(RunEvent::Status(StatusEvent::new(status, None)))
+}
+
+pub(super) fn write_valid_checkpoint(path: &Path, epoch: u64, best_epoch_zero_based: i64, best_fitness: f64) {
+    use folo_core::rng::Rng;
+    use folo_nn::io::{
+        BestState, CheckpointParts, FileKind, Metadata, ModelConfig, RngState, save_checkpoint,
+    };
+    use folo_nn::optim::{Sgd, StandardGroups};
+    use folo_nn::{DecayKind, Linear, LrSchedule};
+    let mut rng = Rng::seed(0);
+    let model = Linear::new(2, 2, true, &mut rng);
+    let optim = Sgd::new(StandardGroups::from_module(&model).into_groups(0.01, 0.9, 5e-4)).unwrap();
+    let sched = LrSchedule::new(DecayKind::Cosine, 5, 2, 0.01, 0.0, 0.1, 0.8).unwrap();
+    let meta = Metadata::new(FileKind::Checkpoint, ModelConfig::new("n", 1).unwrap(), vec!["box".into()], 64)
+        .unwrap();
+    let rng_state = RngState { seed: 0, streams: [("data".to_string(), Rng::seed(0))].into() };
+    let train_cfg = json!({ "epochs": 5 });
+    let parts = CheckpointParts {
+        model: &model,
+        ema: None,
+        optimizer: &optim,
+        schedule: &sched,
+        rng: &rng_state,
+        epoch,
+        best: BestState { fitness: Some(best_fitness), epoch: best_epoch_zero_based },
+        train_config: &train_cfg,
+    };
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    save_checkpoint(path, &meta, &parts).unwrap();
+}
+
 fn queued_file(id: &str, config: TrainConfig) -> RunFile {
-    RunFile {
-        run: Run {
-            id: id.into(),
-            name: config.name.clone(),
-            status: RunStatus::Queued,
-            epochs: config.epochs,
-            config,
-            created: now(),
-            started: None,
-            finished: None,
-            paused_s: None,
-            epoch: 0,
-            step: 0,
-            steps_per_epoch: 0,
-            eta_s: None,
-            best: None,
-            device: "cpu".into(),
-            model_id: None,
-            error: None,
-            error_code: None,
-            resolved: None,
-            queue_position: None,
-            cloud: None,
-            dataset: None,
-        },
-        dataset: sample_dataset(),
-        weights: None,
-        val_offset: 0,
-        epochs_done: 0,
-        last_metrics: None,
-        resumed_at: None,
-        alive_at: None,
-        auto_batch: Default::default(),
-        arch_override: None,
-        max_preempt_retries: None,
-        from_checkpoint: false,
-    }
+    let epochs = config.epochs;
+    RunFile::queued(
+        id.into(),
+        config,
+        sample_dataset(),
+        None,
+        false,
+        epochs,
+        None,
+        0,
+        "cpu".into(),
+        None,
+        Default::default(),
+    )
+}
+
+fn step_ids(runs: &Runs, id: &str, q: MetricsQuery) -> Vec<u64> {
+    runs.metrics(id, &q).unwrap().steps.into_iter().map(|s| s.step).collect()
+}
+
+fn stop_after_epoch(e: &RunEntry, epochs_done: u32) {
+    std::fs::create_dir_all(e.dir.join("weights")).unwrap();
+    std::fs::write(e.dir.join("weights/last.folo"), b"stub").unwrap();
+    let mut st = e.state.lock().unwrap();
+    (st.file.epochs_done, st.file.run.started) = (epochs_done, Some(now()));
+    e.finish(&mut st, RunStatus::Stopped, None);
 }
 
 #[test]
-fn resumed_metrics_replace_repeated_steps() {
-    let dir = TestDir::new("runs-metrics");
-    let p = dir.join("metrics.jsonl");
-    let lines = [
-        record_ev(RunEvent::Step(make_step(1, 1, 3.0))),
-        record_ev(RunEvent::Step(make_step(1, 2, 3.0))),
-        record_ev(RunEvent::Epoch(make_epoch(1))),
-        record_ev(RunEvent::Step(make_step(2, 3, 3.0))),
-        record_ev(RunEvent::Step(make_step(2, 3, 3.0))),
-        record_ev(RunEvent::Step(make_step(2, 4, 3.0))),
-        record_ev(RunEvent::Epoch(make_epoch(2))),
-    ];
-    std::fs::write(&p, lines.join("\n")).unwrap();
-    let m = read_metrics(&p);
-    assert_eq!(m.steps.iter().map(|s| s.step).collect::<Vec<_>>(), [1, 2, 3, 4]);
-    assert_eq!(m.epochs.iter().map(|e| e.epoch).collect::<Vec<_>>(), [1, 2]);
-}
+fn metrics_dedup_cursors_cache_and_streaming_logs() {
+    let (_dir, runs) = test_runs("runs-metrics-logs");
+    let e = sample_run(&runs, "m");
 
-#[test]
-fn a_step_cursor_never_skips_a_step() {
-    let (_dir, runs) = test_runs("runs-cursor");
-    let e = sample_run(&runs, "c");
-    let step = |s: u64| make_step(1, s, 3.0);
+    // Repeated steps on resume are replaced, and cursors never skip gaps in live tail.
     std::fs::write(
         e.metrics_path(),
-        [record_ev(RunEvent::Step(step(1))), record_ev(RunEvent::Step(step(2)))].join("\n"),
+        [
+            step_ev(1, 1, 3.0),
+            step_ev(1, 2, 3.0),
+            epoch_ev(1),
+            step_ev(2, 3, 3.0),
+            step_ev(2, 3, 3.0),
+            step_ev(2, 4, 3.0),
+            epoch_ev(2),
+        ]
+        .join("\n"),
     )
     .unwrap();
+    let m = read_metrics(&e.metrics_path());
+    assert_eq!(m.steps.iter().map(|s| s.step).collect::<Vec<_>>(), [1, 2, 3, 4]);
+    assert_eq!(m.epochs.iter().map(|ep| ep.epoch).collect::<Vec<_>>(), [1, 2]);
+
+    // Incremental cache parse + reset on rewrite + cursor gap handling.
+    let e2 = sample_run(&runs, "c");
+    std::fs::write(e2.metrics_path(), format!("{}\n{}", step_ev(1, 1, 3.0), step_ev(1, 2, 2.5))).unwrap();
+    assert_eq!(
+        (step_ids(&runs, e2.id(), MetricsQuery::default()), e2.metrics_cache.lock().unwrap().full_parses),
+        (vec![1, 2], 1)
+    );
+    append_line(&e2.metrics_path(), "");
+    append_line(&e2.metrics_path(), &step_ev(1, 3, 2.0));
+    assert_eq!(
+        (
+            step_ids(&runs, e2.id(), MetricsQuery { after_step: Some(1), ..Default::default() }),
+            e2.metrics_cache.lock().unwrap().full_parses
+        ),
+        (vec![2, 3], 1)
+    );
+    std::fs::write(e2.metrics_path(), format!("{}\n{}\n", step_ev(1, 1, 7.5), step_ev(1, 2, 2.5))).unwrap();
+    let m3 = runs.metrics(e2.id(), &MetricsQuery::default()).unwrap();
+    assert_eq!(
+        (m3.steps.len(), m3.steps[0].loss.total, e2.metrics_cache.lock().unwrap().full_parses),
+        (2, 7.5, 2)
+    );
     for s in [2, 3, 5] {
-        e.on_event(&RunEvent::Step(step(s)));
+        e2.on_event(&RunEvent::Step(make_step(1, s, 3.0)));
     }
-    let steps =
-        |q: MetricsQuery| runs.metrics(e.id(), &q).unwrap().steps.iter().map(|s| s.step).collect::<Vec<_>>();
-    assert_eq!(steps(MetricsQuery::default()), [1, 2, 3, 5]);
-    assert_eq!(steps(MetricsQuery { after_step: Some(0), ..Default::default() }), [1, 2, 3]);
-    assert_eq!(steps(MetricsQuery { after_step: Some(2), ..Default::default() }), [3]);
+    assert_eq!(step_ids(&runs, e2.id(), MetricsQuery::default()), [1, 2, 3, 5]);
+    assert_eq!(
+        step_ids(&runs, e2.id(), MetricsQuery { after_step: Some(0), ..Default::default() }),
+        [1, 2, 3]
+    );
+    assert_eq!(step_ids(&runs, e2.id(), MetricsQuery { after_step: Some(2), ..Default::default() }), [3]);
+
+    // Streaming logs skip corrupt lines and handle cursors, tails, and empty ranges.
+    let lj = |i: usize| {
+        serde_json::to_string(&LogLine {
+            t: format!("2026-01-01T00:00:{i:02}Z"),
+            level: LogLevel::Info,
+            message: format!("msg \"quoted\" #{i}"),
+        })
+        .unwrap()
+    };
+    let content = format!(
+        "{}\n\nnot-json\n{}\r\n{{\"t\":123,\"level\":\"info\",\"message\":\"bad\"}}\n{}\n{}\n{}",
+        lj(0),
+        lj(1),
+        lj(2),
+        lj(3),
+        lj(4)
+    );
+    std::fs::write(e.dir.join("log.jsonl"), content).unwrap();
+    let tail = runs.logs(e.id(), &LogsQuery::last(2)).unwrap();
+    assert_eq!(
+        (tail.total, tail.lines.iter().map(|l| l.message.as_str()).collect::<Vec<_>>()),
+        (5, vec!["msg \"quoted\" #3", "msg \"quoted\" #4"])
+    );
+    let page = runs.logs(e.id(), &LogsQuery { limit: 2, after: Some(1) }).unwrap();
+    assert_eq!(
+        (page.total, page.lines.iter().map(|l| l.message.as_str()).collect::<Vec<_>>()),
+        (5, vec!["msg \"quoted\" #1", "msg \"quoted\" #2"])
+    );
+    assert_eq!(
+        (
+            runs.logs(e.id(), &LogsQuery::last(0)).unwrap().total,
+            runs.logs(e.id(), &LogsQuery::last(0)).unwrap().lines.len()
+        ),
+        (5, 0)
+    );
+    let past = runs.logs(e.id(), &LogsQuery { limit: 10, after: Some(99) }).unwrap();
+    assert_eq!((past.total, past.lines.len()), (5, 0));
 }
 
 #[test]
-fn resumed_mid_epoch_metrics_prefer_live_tail_over_discarded_steps() {
+fn resumed_mid_epoch_metrics_prefer_live_tail_and_handle_torn_lines() {
     let (_dir, runs) = test_runs("runs-resumed-tail");
     let e = sample_run(&runs, "r");
     let config = e.run().config.clone();
     let initial = [
-        record_ev(RunEvent::Status(StatusEvent::new(RunStatus::Running, None))),
-        record_ev(RunEvent::Step(make_step(1, 1, 3.0))),
-        record_ev(RunEvent::Step(make_step(1, 2, 2.5))),
-        record_ev(RunEvent::Epoch(make_epoch(1))),
-        record_ev(RunEvent::Step(make_step(2, 3, 9.0))),
-        record_ev(RunEvent::Step(make_step(2, 4, 8.0))),
-        record_ev(RunEvent::Status(StatusEvent::new(RunStatus::Stopped, None))),
+        status_ev(RunStatus::Running),
+        step_ev(1, 1, 3.0),
+        step_ev(1, 2, 2.5),
+        epoch_ev(1),
+        step_ev(2, 3, 9.0),
+        step_ev(2, 4, 8.0),
+        status_ev(RunStatus::Stopped),
     ];
     std::fs::write(e.metrics_path(), initial.join("\n") + "\n").unwrap();
-    std::fs::create_dir_all(e.dir.join("weights")).unwrap();
-    std::fs::write(e.dir.join("weights/last.folo"), b"stub").unwrap();
-    {
-        let mut st = e.state.lock().unwrap();
-        (st.file.epochs_done, st.file.run.started) = (1, Some(now()));
-        e.finish(&mut st, RunStatus::Stopped, None);
-    }
+    stop_after_epoch(&e, 1);
     let stopped = runs.metrics(e.id(), &MetricsQuery::default()).unwrap();
-    assert_eq!(stopped.steps.iter().map(|s| s.step).collect::<Vec<_>>(), [1, 2, 3, 4]);
-    assert_eq!(stopped.steps[2].loss.total, 9.0);
-
-    runs.restart(&e, config, None, None).unwrap();
     assert_eq!(
-        runs.metrics(e.id(), &MetricsQuery::default())
-            .unwrap()
-            .steps
-            .iter()
-            .map(|s| s.step)
-            .collect::<Vec<_>>(),
-        [1, 2]
+        (stopped.steps.iter().map(|s| s.step).collect::<Vec<_>>(), stopped.steps[2].loss.total),
+        (vec![1, 2, 3, 4], 9.0)
     );
 
-    append_line(&e.metrics_path(), &record_ev(RunEvent::Status(StatusEvent::new(RunStatus::Running, None))));
+    runs.restart(&e, config.clone(), None, None).unwrap();
+    assert_eq!(step_ids(&runs, e.id(), MetricsQuery::default()), [1, 2]);
+
+    append_line(&e.metrics_path(), &status_ev(RunStatus::Running));
     e.on_event(&RunEvent::Status(StatusEvent::new(RunStatus::Running, None)));
     e.on_event(&RunEvent::Step(make_step(2, 3, 2.0)));
     let full = runs.metrics(e.id(), &MetricsQuery::default()).unwrap();
@@ -188,22 +262,10 @@ fn resumed_mid_epoch_metrics_prefer_live_tail_over_discarded_steps() {
         (full.steps.iter().map(|s| s.step).collect::<Vec<_>>(), full.steps[2].loss.total),
         (vec![1, 2, 3, 5], 2.0)
     );
-    assert_eq!(
-        runs.metrics(e.id(), &MetricsQuery { after_step: Some(2), ..Default::default() })
-            .unwrap()
-            .steps
-            .iter()
-            .map(|s| s.step)
-            .collect::<Vec<_>>(),
-        [3]
-    );
+    assert_eq!(step_ids(&runs, e.id(), MetricsQuery { after_step: Some(2), ..Default::default() }), [3]);
 
-    for ev in [
-        RunEvent::Step(make_step(2, 3, 2.0)),
-        RunEvent::Step(make_step(2, 4, 1.8)),
-        RunEvent::Epoch(make_epoch(2)),
-    ] {
-        append_line(&e.metrics_path(), &record_ev(ev));
+    for line in [step_ev(2, 3, 2.0), step_ev(2, 4, 1.8), epoch_ev(2)] {
+        append_line(&e.metrics_path(), &line);
     }
     e.on_event(&RunEvent::Epoch(make_epoch(2)));
     let done = runs.metrics(e.id(), &MetricsQuery::default()).unwrap();
@@ -212,42 +274,34 @@ fn resumed_mid_epoch_metrics_prefer_live_tail_over_discarded_steps() {
         (vec![1, 2, 3, 4], 2.0)
     );
     assert_eq!(done.epochs.iter().map(|ep| ep.epoch).collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(step_ids(&runs, e.id(), MetricsQuery { after_step: Some(2), ..Default::default() }), [3, 4]);
+
+    // Torn last line before resume marker is newline-safe.
+    let e2 = sample_run(&runs, "torn");
+    let torn = format!(
+        "{}\n{}\n{}\n{}\n{{\"event\":\"step\",\"epoch\":2,\"step\":3",
+        status_ev(RunStatus::Running),
+        step_ev(1, 1, 3.0),
+        epoch_ev(1),
+        step_ev(2, 2, 9.0)
+    );
+    std::fs::write(e2.metrics_path(), torn).unwrap();
+    stop_after_epoch(&e2, 1);
+    runs.restart(&e2, config, None, None).unwrap();
+    assert_eq!(step_ids(&runs, e2.id(), MetricsQuery::default()), [1]);
+    append_line(&e2.metrics_path(), &status_ev(RunStatus::Running));
+    e2.on_event(&RunEvent::Status(StatusEvent::new(RunStatus::Running, None)));
+    e2.on_event(&RunEvent::Step(make_step(2, 2, 2.0)));
+    let live = runs.metrics(e2.id(), &MetricsQuery::default()).unwrap();
     assert_eq!(
-        runs.metrics(e.id(), &MetricsQuery { after_step: Some(2), ..Default::default() })
-            .unwrap()
-            .steps
-            .iter()
-            .map(|s| s.step)
-            .collect::<Vec<_>>(),
-        [3, 4]
+        (live.steps.iter().map(|s| s.step).collect::<Vec<_>>(), live.steps[1].loss.total),
+        (vec![1, 2], 2.0)
     );
 }
 
 #[test]
-fn enqueue_after_shutdown_refuses_and_stops_the_run() {
-    let (dir, runs) = test_runs("runs-late");
-    let config: TrainConfig = serde_json::from_str(r#"{"dataset_id":"ds_1","name":"late"}"#).unwrap();
-    std::fs::create_dir_all(dir.join("run_late")).unwrap();
-    let entry =
-        Arc::new(RunEntry::new("run_late".into(), dir.join("run_late"), queued_file("run_late", config)));
-    runs.list.write().unwrap().push(entry.clone());
-
-    runs.shutdown(None);
-    let e = runs.enqueue(&entry, 0).unwrap_err();
-    assert_eq!((e.status, e.body.code.as_str()), (StatusCode::SERVICE_UNAVAILABLE, "shutting_down"));
-    assert_eq!(entry.run().status, RunStatus::Stopped);
-    assert!(runs.queue.lock().unwrap().runs.is_empty() && !*runs.worker.lock().unwrap());
-    assert!(
-        runs.logs("run_late", &LogsQuery::last(10))
-            .unwrap()
-            .lines
-            .iter()
-            .any(|l| l.message.contains("not queued"))
-    );
-}
-
-#[test]
-fn lines_appended_at_once_stay_whole() {
+fn enqueue_stop_lifecycle_and_concurrent_append_and_queue_snapshot() {
+    // Concurrent appends stay whole JSON lines.
     let dir = TestDir::new("runs-append");
     let path = dir.join("log.jsonl");
     let hs: Vec<_> = (0..4)
@@ -264,12 +318,10 @@ fn lines_appended_at_once_stay_whole() {
     let text = std::fs::read_to_string(&path).unwrap();
     let whole = text.lines().filter(|l| serde_json::from_str::<serde_json::Value>(l).is_ok()).count();
     assert_eq!((whole, text.lines().count()), (2000, 2000));
-}
 
-#[test]
-fn a_stop_after_the_trainers_last_look_completes_the_run() {
-    let (_dir, runs) = test_runs("runs-stop-late");
-    let e = sample_run(&runs, "r");
+    // Late stop completes cleanly; stop before enqueue stays out of queue; enqueue after shutdown refuses.
+    let (rdir, runs) = test_runs("runs-lifecycle");
+    let e = sample_run(&runs, "late-stop");
     assert!(e.claim(0));
     e.on_event(&RunEvent::Status(StatusEvent::new(RunStatus::Running, None)));
     e.execute(|| {
@@ -282,23 +334,18 @@ fn a_stop_after_the_trainers_last_look_completes_the_run() {
         runs.logs(e.id(), &LogsQuery::last(10)).unwrap().lines.last().unwrap().message,
         STOP_REQUESTED
     );
-    runs.shutdown(None);
-}
 
-#[test]
-fn a_run_stopped_before_it_is_queued_stays_out_of_the_queue() {
-    let (_dir, runs) = test_runs("runs-stop-resume");
-    let e = sample_run(&runs, "r");
-    let config = e.run().config.clone();
-    runs.stop(e.id()).unwrap();
-    let (_, attempt) = runs.restart(&e, config, None, None).unwrap();
-    assert_eq!(runs.stop(e.id()).unwrap().status, RunStatus::Stopped);
-    runs.enqueue(&e, attempt).unwrap();
-    let run = runs.snapshot(e.id()).unwrap();
-    assert_eq!((run.status, run.queue_position), (RunStatus::Stopped, None));
+    let e2 = sample_run(&runs, "stop-before-enqueue");
+    let cfg = e2.run().config.clone();
+    runs.stop(e2.id()).unwrap();
+    let (_, attempt) = runs.restart(&e2, cfg, None, None).unwrap();
+    assert_eq!(runs.stop(e2.id()).unwrap().status, RunStatus::Stopped);
+    runs.enqueue(&e2, attempt).unwrap();
+    let run2 = runs.snapshot(e2.id()).unwrap();
+    assert_eq!((run2.status, run2.queue_position), (RunStatus::Stopped, None));
     assert!(!runs.busy() && !*runs.worker.lock().unwrap());
     assert!(
-        runs.logs(e.id(), &LogsQuery::last(10))
+        runs.logs(e2.id(), &LogsQuery::last(10))
             .unwrap()
             .lines
             .last()
@@ -306,23 +353,38 @@ fn a_run_stopped_before_it_is_queued_stays_out_of_the_queue() {
             .message
             .contains("stopped before it started")
     );
-    runs.shutdown(None);
-}
 
-#[test]
-fn listed_queue_positions_are_one_snapshot() {
-    let (dir, runs) = test_runs("runs-list");
-    let config: TrainConfig = serde_json::from_str(r#"{"dataset_id":"ds_1","name":"q"}"#).unwrap();
+    let late_cfg: TrainConfig = serde_json::from_str(r#"{"dataset_id":"ds_1","name":"late"}"#).unwrap();
+    std::fs::create_dir_all(rdir.join("run_late")).unwrap();
+    let late =
+        Arc::new(RunEntry::new("run_late".into(), rdir.join("run_late"), queued_file("run_late", late_cfg)));
+    runs.list.write().unwrap().push(late.clone());
+    runs.shutdown(None);
+    let err = runs.enqueue(&late, 0).unwrap_err();
+    assert_eq!((err.status, err.body.code.as_str()), (StatusCode::SERVICE_UNAVAILABLE, "shutting_down"));
+    assert_eq!(late.run().status, RunStatus::Stopped);
+    assert!(runs.queue.lock().unwrap().runs.is_empty() && !*runs.worker.lock().unwrap());
+    assert!(
+        runs.logs("run_late", &LogsQuery::last(10))
+            .unwrap()
+            .lines
+            .iter()
+            .any(|l| l.message.contains("not queued"))
+    );
+
+    // Listed queue positions are a single consistent snapshot under concurrent moves.
+    let (qdir, qruns) = test_runs("runs-list");
+    let qcfg: TrainConfig = serde_json::from_str(r#"{"dataset_id":"ds_1","name":"q"}"#).unwrap();
     let ids: Vec<String> = (0..4).map(|i| format!("run_q{i}")).collect();
     for id in &ids {
-        std::fs::create_dir_all(dir.join(id)).unwrap();
-        let entry = Arc::new(RunEntry::new(id.clone(), dir.join(id), queued_file(id, config.clone())));
-        runs.list.write().unwrap().push(entry.clone());
-        runs.queue.lock().unwrap().runs.push_back(QueuedRun { entry, attempt: 0 });
+        std::fs::create_dir_all(qdir.join(id)).unwrap();
+        let entry = Arc::new(RunEntry::new(id.clone(), qdir.join(id), queued_file(id, qcfg.clone())));
+        qruns.list.write().unwrap().push(entry.clone());
+        qruns.queue.lock().unwrap().runs.push_back(QueuedRun { entry, attempt: 0 });
     }
     let stop = Arc::new(AtomicBool::new(false));
     let mover = {
-        let (runs, ids, stop) = (runs.clone(), ids.clone(), stop.clone());
+        let (runs, ids, stop) = (qruns.clone(), ids.clone(), stop.clone());
         std::thread::spawn(move || {
             for i in 0usize.. {
                 if stop.load(Ordering::Relaxed) {
@@ -337,7 +399,7 @@ fn listed_queue_positions_are_one_snapshot() {
         })
     };
     for _ in 0..300 {
-        let mut places: Vec<u32> = runs.list().iter().filter_map(|r| r.queue_position).collect();
+        let mut places: Vec<u32> = qruns.list().iter().filter_map(|r| r.queue_position).collect();
         places.sort_unstable();
         assert_eq!(places, [1, 2, 3, 4]);
     }
@@ -346,7 +408,7 @@ fn listed_queue_positions_are_one_snapshot() {
 }
 
 #[test]
-fn only_complete_epochs_after_the_first_are_samples() {
+fn throughput_sampling_formatting_model_ids_and_failed_epoch() {
     let tp = Arc::new(Throughput::in_memory(Default::default()));
     let mut m = Measure {
         throughput: tp.clone(),
@@ -374,20 +436,20 @@ fn only_complete_epochs_after_the_first_are_samples() {
     assert_eq!(rows.len(), 1);
     let r = &rows[0];
     assert_eq!((r.mosaic.values.as_slice(), r.close_mosaic.values.as_slice()), (&[10.0][..], &[20.0][..]));
-    assert!(r.val.values.len() == 2 && r.val.values.iter().all(|v| (v - 10.0).abs() < 1e-6));
-    assert!(r.startup.is_empty());
-}
+    assert!(
+        r.val.values.len() == 2
+            && r.val.values.iter().all(|v| (v - 10.0).abs() < 1e-6)
+            && r.startup.is_empty()
+    );
 
-#[test]
-fn run_model_ids() {
     assert_eq!(
         (run_model_id("run_7d1e", false), run_model_id("run_7d1e", true)),
         ("m_7d1e".into(), "m_7d1e-last".into())
     );
-}
+    let mut ep = make_epoch_map(3, 0.0734);
+    (ep.train_loss.total, ep.duration_s) = (3.21449, 15.24);
+    assert_eq!(super::entry::epoch_line(&ep, 5), "epoch 3/5: loss 3.214, mAP50-95 0.073, 15.2 s");
 
-#[test]
-fn a_failed_run_names_the_epoch_it_failed_in() {
     let (_dir, runs) = test_runs("runs-failed-epoch");
     let e = sample_run(&runs, "f");
     e.on_event(&RunEvent::Step(make_step(2, 25, 3.0)));
@@ -397,14 +459,6 @@ fn a_failed_run_names_the_epoch_it_failed_in() {
         e.finish(&mut st, status, None);
         assert_eq!(st.file.run.epoch, epoch, "{status:?}");
     }
-}
-
-#[test]
-fn an_epoch_is_one_log_line() {
-    let mut e = make_epoch_map(3, 0.0734);
-    e.train_loss.total = 3.21449;
-    e.duration_s = 15.24;
-    assert_eq!(super::entry::epoch_line(&e, 5), "epoch 3/5: loss 3.214, mAP50-95 0.073, 15.2 s");
 }
 
 #[test]
@@ -471,17 +525,21 @@ fn a_resumed_run_records_the_time_it_was_not_training() {
 }
 
 #[test]
-fn a_cloud_run_followed_elsewhere_is_not_deleted() {
+fn open_reloads_cloud_guard_dedups_copies_backfills_ema_and_resumes_legacy_long_name() {
+    let open =
+        |dir: &Path| Runs::open(dir.to_path_buf(), Arc::new(Throughput::in_memory(Default::default())));
+
+    // Cloud run followed elsewhere cannot be deleted.
     let dir = TestDir::new("runs-delete-cloud");
-    let config: TrainConfig = serde_json::from_str(
+    let c_cfg: TrainConfig = serde_json::from_str(
         r#"{"dataset_id":"ds_1","name":"c","compute":{"connection_id":"cc_1","offer_id":"o"}}"#,
     )
     .unwrap();
     let run_dir = dir.join("run_c");
     std::fs::create_dir_all(&run_dir).unwrap();
-    std::fs::write(run_dir.join("run.json"), serde_json::to_vec(&queued_file("run_c", config)).unwrap())
+    std::fs::write(run_dir.join("run.json"), serde_json::to_vec(&queued_file("run_c", c_cfg)).unwrap())
         .unwrap();
-    let runs = Runs::open(dir.to_path_buf(), Arc::new(Throughput::in_memory(Default::default())));
+    let runs = open(dir.path());
     let e = runs.delete("run_c").unwrap_err();
     assert_eq!((e.status, e.body.code.as_str()), (StatusCode::CONFLICT, "run_active"));
     assert!(
@@ -490,46 +548,62 @@ fn a_cloud_run_followed_elsewhere_is_not_deleted() {
             && runs.get("run_c").is_ok()
     );
     runs.shutdown(None);
-}
 
-#[test]
-fn a_copied_run_folder_is_loaded_once() {
+    // Copied run folders load only the canonical folder.
     let dir = TestDir::new("runs-copied");
-    let config: TrainConfig = serde_json::from_str(r#"{"dataset_id":"ds_1","name":"orig"}"#).unwrap();
-    let bytes = serde_json::to_vec(&queued_file("run_a", config)).unwrap();
+    let cfg: TrainConfig = serde_json::from_str(r#"{"dataset_id":"ds_1","name":"orig"}"#).unwrap();
+    let bytes = serde_json::to_vec(&queued_file("run_a", cfg)).unwrap();
     for folder in ["run_0", "run_a", "run_a - Copy"] {
         std::fs::create_dir_all(dir.join(folder)).unwrap();
         std::fs::write(dir.join(folder).join("run.json"), &bytes).unwrap();
     }
-    let runs = Runs::open(dir.to_path_buf(), Arc::new(Throughput::in_memory(Default::default())));
+    let runs = open(dir.path());
     let list = runs.entries();
     assert_eq!((list.len(), list[0].dir()), (1, dir.join("run_a").as_path()));
     assert_eq!(std::fs::read(dir.join("run_0/run.json")).unwrap(), bytes);
     runs.shutdown(None);
-}
 
-#[test]
-fn an_older_resolved_gets_its_ema_pair_from_config_json() {
-    let dir = TestDir::new("runs-resolved-ema");
+    // Legacy resolved EMA backfill from config.json + exact f64 preservation + legacy 80-char name resume.
+    let dir = TestDir::new("runs-resolved-ema-long");
     let tuned = folo_vision::TrainConfig { transfer: true, epochs: 100, ..Default::default() };
     let mut old_resolved = serde_json::to_value(tuned.resolved_train(205, 3)).unwrap();
     old_resolved.as_object_mut().unwrap().retain(|k, _| !k.starts_with("ema_"));
     let mut old_train = serde_json::to_value(&tuned).unwrap();
     old_train.as_object_mut().unwrap().remove("ema_run_fraction");
-    let config: TrainConfig = serde_json::from_str(r#"{"dataset_id":"ds_1"}"#).unwrap();
+    let cfg: TrainConfig = serde_json::from_str(r#"{"dataset_id":"ds_1"}"#).unwrap();
     for (id, close_mosaic) in [("run_cm", Some(7)), ("run_nocm", None)] {
-        let mut file = queued_file(id, config.clone());
+        let mut file = queued_file(id, cfg.clone());
         let mut resolved = old_resolved.clone();
-        resolved["close_mosaic"] = serde_json::json!(close_mosaic);
+        resolved["close_mosaic"] = json!(close_mosaic);
         file.run.resolved = Some(serde_json::from_value(resolved).unwrap());
-        let run_dir = dir.join(id);
-        std::fs::create_dir_all(&run_dir).unwrap();
-        std::fs::write(run_dir.join("run.json"), serde_json::to_vec(&file).unwrap()).unwrap();
-        let cfg =
-            serde_json::json!({ "resolved": old_resolved, "train": old_train, "close_mosaic_epochs": 10 });
-        std::fs::write(run_dir.join("config.json"), cfg.to_string()).unwrap();
+        let rd = dir.join(id);
+        std::fs::create_dir_all(&rd).unwrap();
+        std::fs::write(rd.join("run.json"), serde_json::to_vec(&file).unwrap()).unwrap();
+        std::fs::write(
+            rd.join("config.json"),
+            json!({ "resolved": old_resolved, "train": old_train, "close_mosaic_epochs": 10 }).to_string(),
+        )
+        .unwrap();
     }
-    let runs = Runs::open(dir.to_path_buf(), Arc::new(Throughput::in_memory(Default::default())));
+    let exact_resolved = folo_api::ResolvedTrain {
+        ema_decay: Some(1.0 - 1.0 / 11.0),
+        ema_tau: Some(2.2),
+        ..folo_vision::TrainConfig { transfer: true, epochs: 11, ..Default::default() }.resolved_train(64, 3)
+    };
+    let mut short = queued_file("run_short", cfg);
+    short.run.resolved = Some(exact_resolved.clone());
+    std::fs::create_dir_all(dir.join("run_short")).unwrap();
+    std::fs::write(dir.join("run_short/run.json"), serde_json::to_vec(&short).unwrap()).unwrap();
+
+    let long_name = "n".repeat(80);
+    let long_cfg: TrainConfig =
+        serde_json::from_value(json!({ "dataset_id": "ds_1", "name": long_name })).unwrap();
+    let mut long_file = queued_file("run_long", long_cfg.clone());
+    long_file.dataset.path = dir.to_string_lossy().into_owned();
+    std::fs::create_dir_all(dir.join("run_long")).unwrap();
+    std::fs::write(dir.join("run_long/run.json"), serde_json::to_vec(&long_file).unwrap()).unwrap();
+
+    let runs = open(dir.path());
     for (id, close_mosaic) in [("run_cm", 7), ("run_nocm", 10)] {
         let r = runs.get(id).unwrap().run().resolved.unwrap();
         assert_eq!(
@@ -537,41 +611,14 @@ fn an_older_resolved_gets_its_ema_pair_from_config_json() {
             (Some(folo_nn::EMA_DECAY), Some(folo_nn::EMA_TAU), Some(close_mosaic))
         );
     }
-    runs.shutdown(None);
-
-    let dir = TestDir::new("runs-resolved-ema-bits");
-    let resolved = folo_api::ResolvedTrain {
-        ema_decay: Some(1.0 - 1.0 / 11.0),
-        ema_tau: Some(2.2),
-        ..folo_vision::TrainConfig { transfer: true, epochs: 11, ..Default::default() }.resolved_train(64, 3)
-    };
-    let mut file = queued_file("run_short", config);
-    file.run.resolved = Some(resolved.clone());
-    std::fs::create_dir_all(dir.join("run_short")).unwrap();
-    std::fs::write(dir.join("run_short/run.json"), serde_json::to_vec(&file).unwrap()).unwrap();
-    let runs = Runs::open(dir.to_path_buf(), Arc::new(Throughput::in_memory(Default::default())));
     assert_eq!(
         runs.get("run_short").unwrap().run().resolved.unwrap().ema_decay.map(f64::to_bits),
-        resolved.ema_decay.map(f64::to_bits)
+        exact_resolved.ema_decay.map(f64::to_bits)
     );
-    runs.shutdown(None);
-}
-
-#[test]
-fn a_run_with_a_legacy_long_name_resumes() {
-    let dir = TestDir::new("runs-long-name");
-    let name = "n".repeat(80);
-    let config: TrainConfig =
-        serde_json::from_value(serde_json::json!({ "dataset_id": "ds_1", "name": name })).unwrap();
-    let mut file = queued_file("run_long", config.clone());
-    file.dataset.path = dir.to_string_lossy().into_owned();
-    std::fs::create_dir_all(dir.join("run_long")).unwrap();
-    std::fs::write(dir.join("run_long/run.json"), serde_json::to_vec(&file).unwrap()).unwrap();
-    let runs = Runs::open(dir.to_path_buf(), Arc::new(Throughput::in_memory(Default::default())));
-    let fields = serde_json::to_value(&config).unwrap().as_object().unwrap().clone();
+    let fields = serde_json::to_value(&long_cfg).unwrap().as_object().unwrap().clone();
     let (e, wanted, max_retries) = runs.resume_config("run_long", &fields).unwrap();
-    assert_eq!(wanted.name, name);
-    assert_eq!(runs.restart(&e, wanted, None, max_retries).unwrap().0.name, name);
+    assert_eq!(wanted.name, long_name);
+    assert_eq!(runs.restart(&e, wanted, None, max_retries).unwrap().0.name, long_name);
     runs.shutdown(None);
 }
 
@@ -651,113 +698,4 @@ fn a_run_left_training_ends_when_it_last_trained() {
     runs.restart(&e2, config, None, None).unwrap();
     let paused = e2.run().paused_s.unwrap();
     assert!((400.0..=400.0 + (unix_now().floor() - t)).contains(&paused));
-}
-
-#[test]
-fn metrics_cache_parses_incrementally_and_resets_on_rewrite() {
-    let (_dir, runs) = test_runs("runs-metrics-cache");
-    let e = sample_run(&runs, "m");
-    let step_line = |ep, s, tot| record_ev(RunEvent::Step(make_step(ep, s, tot)));
-
-    std::fs::write(e.metrics_path(), format!("{}\n{}", step_line(1, 1, 3.0), step_line(1, 2, 2.5))).unwrap();
-    let m1 = runs.metrics(e.id(), &MetricsQuery::default()).unwrap();
-    assert_eq!(
-        (m1.steps.iter().map(|s| s.step).collect::<Vec<_>>(), e.metrics_cache.lock().unwrap().full_parses),
-        (vec![1, 2], 1)
-    );
-
-    append_line(&e.metrics_path(), "");
-    append_line(&e.metrics_path(), &step_line(1, 3, 2.0));
-    let m2 = runs.metrics(e.id(), &MetricsQuery { after_step: Some(1), ..Default::default() }).unwrap();
-    assert_eq!(
-        (m2.steps.iter().map(|s| s.step).collect::<Vec<_>>(), e.metrics_cache.lock().unwrap().full_parses),
-        (vec![2, 3], 1)
-    );
-
-    std::fs::write(e.metrics_path(), format!("{}\n", step_line(1, 1, 7.5))).unwrap();
-    let m3 = runs.metrics(e.id(), &MetricsQuery::default()).unwrap();
-    assert_eq!(
-        (m3.steps.len(), m3.steps[0].loss.total, e.metrics_cache.lock().unwrap().full_parses),
-        (1, 7.5, 2)
-    );
-}
-
-#[test]
-fn resume_marker_is_newline_safe_after_torn_last_line() {
-    let (_dir, runs) = test_runs("runs-resume-torn");
-    let e = sample_run(&runs, "r");
-    let config = e.run().config.clone();
-    let torn = format!(
-        "{}\n{}\n{}\n{}\n{{\"event\":\"step\",\"epoch\":2,\"step\":3",
-        record_ev(RunEvent::Status(StatusEvent::new(RunStatus::Running, None))),
-        record_ev(RunEvent::Step(make_step(1, 1, 3.0))),
-        record_ev(RunEvent::Epoch(make_epoch(1))),
-        record_ev(RunEvent::Step(make_step(2, 2, 9.0))),
-    );
-    std::fs::write(e.metrics_path(), torn).unwrap();
-    std::fs::create_dir_all(e.dir.join("weights")).unwrap();
-    std::fs::write(e.dir.join("weights/last.folo"), b"stub").unwrap();
-    {
-        let mut st = e.state.lock().unwrap();
-        (st.file.epochs_done, st.file.run.started) = (1, Some(now()));
-        e.finish(&mut st, RunStatus::Stopped, None);
-    }
-
-    runs.restart(&e, config, None, None).unwrap();
-    assert_eq!(
-        runs.metrics(e.id(), &MetricsQuery::default())
-            .unwrap()
-            .steps
-            .iter()
-            .map(|s| s.step)
-            .collect::<Vec<_>>(),
-        [1]
-    );
-
-    append_line(&e.metrics_path(), &record_ev(RunEvent::Status(StatusEvent::new(RunStatus::Running, None))));
-    e.on_event(&RunEvent::Status(StatusEvent::new(RunStatus::Running, None)));
-    e.on_event(&RunEvent::Step(make_step(2, 2, 2.0)));
-    let live = runs.metrics(e.id(), &MetricsQuery::default()).unwrap();
-    assert_eq!(
-        (live.steps.iter().map(|s| s.step).collect::<Vec<_>>(), live.steps[1].loss.total),
-        (vec![1, 2], 2.0)
-    );
-}
-
-#[test]
-fn streaming_logs_skips_corrupt_lines_and_handles_cursors_and_tails() {
-    let (_dir, runs) = test_runs("runs-logs-stream");
-    let e = sample_run(&runs, "l");
-    let lj = |i: usize| {
-        serde_json::to_string(&LogLine {
-            t: format!("2026-01-01T00:00:{i:02}Z"),
-            level: LogLevel::Info,
-            message: format!("msg \"quoted\" #{i}"),
-        })
-        .unwrap()
-    };
-    let content = format!(
-        "{}\n\nnot-json\n{}\r\n{{\"t\":123,\"level\":\"info\",\"message\":\"bad\"}}\n{}\n{}\n{}",
-        lj(0),
-        lj(1),
-        lj(2),
-        lj(3),
-        lj(4),
-    );
-    std::fs::write(e.dir.join("log.jsonl"), content).unwrap();
-
-    let tail = runs.logs(e.id(), &LogsQuery::last(2)).unwrap();
-    assert_eq!(
-        (tail.total, tail.lines.iter().map(|l| l.message.as_str()).collect::<Vec<_>>()),
-        (5, vec!["msg \"quoted\" #3", "msg \"quoted\" #4"])
-    );
-    let page = runs.logs(e.id(), &LogsQuery { limit: 2, after: Some(1) }).unwrap();
-    assert_eq!(
-        (page.total, page.lines.iter().map(|l| l.message.as_str()).collect::<Vec<_>>()),
-        (5, vec!["msg \"quoted\" #1", "msg \"quoted\" #2"])
-    );
-    let empty = runs.logs(e.id(), &LogsQuery::last(0)).unwrap();
-    assert_eq!((empty.total, empty.lines.len()), (5, 0));
-    let past = runs.logs(e.id(), &LogsQuery { limit: 10, after: Some(99) }).unwrap();
-    assert_eq!((past.total, past.lines.len()), (5, 0));
 }

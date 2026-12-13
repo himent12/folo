@@ -244,7 +244,7 @@ async fn a_stream_completed_inside_a_file_can_still_be_finished() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn hostile_archives_are_refused_and_leave_nothing() {
+async fn hostile_colliding_clashing_and_wrapped_archives_are_refused() {
     let t = TestDir::new("uploads-hostile");
     let up = Up::open(t.join("home"));
     let outside = t.join("outside.txt");
@@ -267,13 +267,8 @@ async fn hostile_archives_are_refused_and_leave_nothing() {
     assert!(!outside.exists() && !t.join("hard").exists());
     let noise: Vec<u8> = (0..2048u32).map(|i| (i * 7 + 3) as u8).collect();
     assert!(up.reject_ds_part("noise", noise).await.message.contains("not a readable tar archive"));
-    assert!(dir_names_opt(&up.home.join("datasets")).is_empty());
-}
 
-#[tokio::test(flavor = "multi_thread")]
-async fn entries_that_would_overwrite_each_other_are_refused() {
-    let t = TestDir::new("uploads-collide");
-    let up = Up::open(t.join("home"));
+    // Case-folding / trailing dot-or-space collisions.
     for (first, second) in [
         ("images/train/A.jpg", "images/train/a.jpg"),
         ("images/train/b.jpg", "images/train/b.jpg."),
@@ -285,13 +280,9 @@ async fn entries_that_would_overwrite_each_other_are_refused() {
         let e = up.reject_ds_part("collide", bytes).await;
         assert!(e.message.contains(first) && e.message.contains(second.trim_end()), "{}", e.message);
     }
-}
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_file_and_a_folder_of_one_name_are_refused() {
-    let t = TestDir::new("uploads-file-folder");
-    let up = Up::open(t.join("home"));
-    let (dir, file) = (tar::EntryType::Directory, tar::EntryType::Regular);
+    // File/folder name clashes.
+    let (dir, file) = (ET::Directory, ET::Regular);
     for (entries, clash) in [
         ([("images/", dir), ("images", file)], "images"),
         ([("x", file), ("x/y.txt", file)], "x"),
@@ -309,15 +300,11 @@ async fn a_file_and_a_folder_of_one_name_are_refused() {
         let e = up.reject_ds_part("clash", b.into_inner().unwrap()).await;
         assert!(e.message.starts_with(&format!("{clash} is both a file and a folder")), "{}", e.message);
     }
-}
 
-#[tokio::test(flavor = "multi_thread")]
-async fn an_archive_wrapping_the_dataset_in_a_folder_says_how_to_pack_it() {
-    let t = TestDir::new("uploads-wrapped");
-    let up = Up::open(t.join("home"));
-    let bytes = tar_files(&[("my-set/data.yaml", b"names: [x]\n"), ("my-set/images/train/a.jpg", b"jpg")]);
+    // Archive wrapping dataset inside a subfolder explains how to pack it.
+    let wrapped = tar_files(&[("my-set/data.yaml", b"names: [x]\n"), ("my-set/images/train/a.jpg", b"jpg")]);
     let u = up.start(json!({ "kind": "dataset", "name": "wrapped" })).await;
-    up.part(&u.id, 0, &bytes).await;
+    up.part(&u.id, 0, &wrapped).await;
     let e = up.err_complete(&u.id, 400, "unknown_format").await;
     let hint = e.hint.unwrap();
     assert!(
@@ -357,19 +344,14 @@ async fn models_upload_into_the_models_folder() {
     assert!(std::fs::read_dir(&models).unwrap().all(|e| e.unwrap().metadata().unwrap().len() > 0));
     std::fs::remove_file(models.join("pets_n_v2-3.folo")).unwrap();
 
+    let long = up.upload_model(&"pets".repeat(80), &bytes, 32 << 20).await;
+    assert!(long.name.starts_with("petspets") && long.name.len() < 255);
+
     let u = up.start(json!({ "kind": "model", "name": "junk" })).await;
     up.parts(&u.id, b"definitely not safetensors", 1024, 0).await;
     let e = up.err_complete(&u.id, 422, "invalid_weights").await;
     assert!(e.message.contains("not a readable .folo file") && !models.join("junk.folo").exists());
     assert!(up.staging().is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_model_with_a_long_name_uploads() {
-    let t = TestDir::new("uploads-model-long");
-    let up = Up::open(t.join("home"));
-    let m = up.upload_model(&"pets".repeat(80), &model_bytes(&t), 32 << 20).await;
-    assert!(m.name.starts_with("petspets") && m.name.len() < 255 && up.staging().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

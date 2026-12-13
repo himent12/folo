@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::models::{ModelRef, Models, model_of};
 use crate::runs::{DatasetRef, RunEntry, run_model_id};
 
-use super::RealStore;
+use super::{RealStore, read_rw};
 
 pub(super) fn cli_weights(m: &ModelRef) -> String {
     match m.model.source {
@@ -85,7 +85,7 @@ impl RealStore {
                 Err(_) => Ok((d.clone(), None)),
             };
         }
-        let list = self.entries.read().unwrap().snapshot_vec();
+        let list = read_rw(&self.entries).list.clone();
         for e in list {
             if let Ok(idx) = self.fresh_index(&e)
                 && idx.classes == m.model.classes

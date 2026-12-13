@@ -71,45 +71,15 @@ pub(crate) fn gflops_640(arch: Arch) -> f64 {
 }
 
 pub(crate) fn gflops_640_for(arch_name: &str, spec: u32, fallback: Arch) -> f64 {
-    let legacy = spec == folo_nn::io::FOLO2_SPEC_LEGACY;
-    match arch_name {
-        "folo2-n" => {
-            if legacy {
-                6.57
-            } else {
-                5.43
-            }
-        }
-        "folo2-s" => {
-            if legacy {
-                21.67
-            } else {
-                18.20
-            }
-        }
-        "folo2-m" => {
-            if legacy {
-                56.52
-            } else {
-                48.46
-            }
-        }
-        "folo2-l" => {
-            if legacy {
-                103.00
-            } else {
-                83.32
-            }
-        }
-        "folo2-x" => {
-            if legacy {
-                180.32
-            } else {
-                135.57
-            }
-        }
-        _ => gflops_640(fallback),
-    }
+    let (legacy, compact) = match arch_name {
+        "folo2-n" => (6.57, 5.43),
+        "folo2-s" => (21.67, 18.20),
+        "folo2-m" => (56.52, 48.46),
+        "folo2-l" => (103.00, 83.32),
+        "folo2-x" => (180.32, 135.57),
+        _ => return gflops_640(fallback),
+    };
+    if spec == folo_nn::io::FOLO2_SPEC_LEGACY { legacy } else { compact }
 }
 
 /// GFLOPs per image at `imgsz` for a canonical architecture name (`folo-*` or `folo2-*`) and `spec`.

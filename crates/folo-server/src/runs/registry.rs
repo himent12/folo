@@ -282,29 +282,11 @@ mod tests {
             let mut st = e.state.lock().unwrap();
             (st.claimed, st.file.run.status) = (false, RunStatus::Stopped);
         }
-        let cloud = folo_api::RunCloud {
-            connection_id: "c_1".into(),
-            provider: "runpod".into(),
-            offer: folo_api::CloudOffer {
-                id: "a100".into(),
-                gpu: "A100".into(),
-                gpu_count: 1,
-                vram_bytes: 80 << 30,
-                price_per_hour: Some(1.0),
-                region: None,
-                detail: None,
-                availability: folo_api::CloudAvailability::High,
-            },
-            instance_id: None,
-            phase: folo_api::CloudPhase::Provisioning,
-            progress: None,
-            max_hours: 1.0,
-            deadline: None,
-            cost_usd: None,
-            synced: None,
-            ended_in: None,
-            unanswered_since: None,
-        };
+        let cloud: folo_api::RunCloud = serde_json::from_value(serde_json::json!({
+            "connection_id": "c_1", "provider": "runpod", "phase": "provisioning", "max_hours": 1.0,
+            "offer": { "id": "a100", "gpu": "A100", "gpu_count": 1, "vram_bytes": 80u64 << 30, "price_per_hour": 1.0, "availability": "high" }
+        }))
+        .unwrap();
         let (_, attempt2) = runs.restart(&e, cfg, Some(cloud), None).unwrap();
         runs.enqueue(&e, attempt1).unwrap();
         runs.enqueue(&e, attempt2).unwrap();

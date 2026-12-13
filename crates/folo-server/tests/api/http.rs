@@ -138,34 +138,27 @@ async fn web_dir_cache_headers() {
         c.bytes("/api/health").await.0.get(header::CACHE_CONTROL).map(|v| v.to_str().unwrap()),
         Some(IMMUTABLE)
     );
-}
 
-#[tokio::test]
-async fn web_dir_keeps_only_a_vite_builds_hashed_files() {
-    let html = r#"<!doctype html><script src="/assets/app.js"></script>"#;
-    let (dir, c) = web_dir(
+    // Non-Vite HTML disables immutable caching until replaced with Vite HTML, and head inspection is bounded.
+    let plain_html = r#"<!doctype html><script src="/assets/app.js"></script>"#;
+    let (pdir, pc) = web_dir(
         "web-plain",
-        html,
+        plain_html,
         &[("assets/app.js", "x"), ("assets/hero-Banner01.png", "x"), ("assets/logo.svg", "x")],
     );
     for p in ["/assets/app.js", "/assets/hero-Banner01.png", "/assets/logo.svg"] {
-        assert_eq!(cache_of(&c.bytes(p).await.0), "no-cache", "{p}");
+        assert_eq!(cache_of(&pc.bytes(p).await.0), "no-cache", "{p}");
     }
-    std::fs::write(dir.join("index.html"), VITE_PAGE).unwrap();
-    std::fs::write(dir.join("assets/app-1a2b3c4d.js"), "x").unwrap();
+    std::fs::write(pdir.join("index.html"), VITE_PAGE).unwrap();
+    std::fs::write(pdir.join("assets/app-1a2b3c4d.js"), "x").unwrap();
     for (p, want) in [("/assets/app-1a2b3c4d.js", IMMUTABLE), ("/assets/logo.svg", "no-cache")] {
-        assert_eq!(cache_of(&c.bytes(p).await.0), want, "{p}");
+        assert_eq!(cache_of(&pc.bytes(p).await.0), want, "{p}");
     }
-}
-
-#[tokio::test]
-async fn web_dir_reads_a_bounded_head_of_the_page() {
-    let (dir, c) = web_dir("web-head", VITE_PAGE, &[("assets/app-1a2b3c4d.js", "x")]);
     let tag = r#"<script type="module" crossorigin src="/assets/app-1a2b3c4d.js">"#;
     let at_bound = folo_server::web::VITE_HEAD_BYTES - tag.len();
     for (pad, want) in [(at_bound, IMMUTABLE), (at_bound + 1, "no-cache")] {
-        std::fs::write(dir.join("index.html"), format!("{}{tag}</script>", " ".repeat(pad))).unwrap();
-        assert_eq!(cache_of(&c.bytes("/assets/app-1a2b3c4d.js").await.0), want, "pad {pad}");
+        std::fs::write(pdir.join("index.html"), format!("{}{tag}</script>", " ".repeat(pad))).unwrap();
+        assert_eq!(cache_of(&pc.bytes("/assets/app-1a2b3c4d.js").await.0), want, "pad {pad}");
     }
 }
 
@@ -295,14 +288,15 @@ async fn foreign_host_is_refused_on_a_loopback_server() {
         "127.0.0.1.evil.example:7878",
         "[::2]:7878",
         "0.0.0.0:7878",
+        "localhost:x",
+        "[::1",
+        "[::1]x",
+        ":7878",
+        "localhost..",
+        "127.0.0.1:99999",
     ] {
         c.err(get_h("/api/health", header::HOST, h), 403, "forbidden_host").await;
     }
-}
-
-#[tokio::test]
-async fn loopback_and_allowed_hosts_are_served() {
-    let c = Http::mock_app();
     for h in [
         "localhost",
         "localhost:7878",
@@ -319,9 +313,6 @@ async fn loopback_and_allowed_hosts_are_served() {
         assert_eq!(c.send(get_h("/api/health", header::HOST, h)).await.0, StatusCode::OK, "{h}");
     }
     assert_eq!(c.send(get_req("/api/health")).await.0, StatusCode::OK);
-    for h in ["localhost:x", "[::1", "[::1]x", ":7878", "localhost..", "127.0.0.1:99999"] {
-        c.err(get_h("/api/health", header::HOST, h), 403, "forbidden_host").await;
-    }
     for b in ["127.0.0.1", "::1", "127.0.0.2"] {
         let r = Http::mock_opts(Options { bind: Some(b.parse().unwrap()), ..Options::default() });
         r.err(get_h("/api/health", header::HOST, "evil.example"), 403, "forbidden_host").await;
@@ -362,10 +353,25 @@ async fn loopback_and_allowed_hosts_are_served() {
 }
 
 #[tokio::test]
-async fn malformed_paths_and_oversized_uploads_use_the_envelope() {
+async fn system_fallbacks_and_envelope_rejections() {
     let c = Http::mock_app();
-    c.err_gets(&[("/api/datasets/%FF", 400, "invalid_path"), ("/api/runs/%FF/metrics", 400, "invalid_path")])
-        .await;
+    let h: Health = c.get("/api/health").await;
+    assert_eq!((&*h.status, h.mock, &*h.api), ("ok", true, "v1"));
+    let s: SystemInfo = c.get("/api/system").await;
+    assert!(s.cpu.threads >= 1 && s.memory.total_bytes > 0 && s.gpus.len() == 1);
+    assert_eq!(c.err_get("/api/nope", 404, "route_not_found").await.message, "no route for GET /api/nope");
+    assert_eq!(
+        c.err(empty_req("PUT", "/api/health"), 405, "method_not_allowed").await.message,
+        "PUT is not allowed on /api/health"
+    );
+    c.err_gets(&[
+        ("/api/datasets/%FF", 400, "invalid_path"),
+        ("/api/runs/%FF/metrics", 400, "invalid_path"),
+        ("/api/bench/benchmarks/bn_1/images?severity=1", 400, "invalid_query"),
+        ("/api/bench/benchmarks/bn_1/images/000001?severity=1", 400, "invalid_query"),
+        ("/api/bench/benchmarks/bn_1/images", 501, "not_implemented"),
+    ])
+    .await;
     let big = vec![0u8; 65 * 1024 * 1024];
     c.err(
         multipart(
@@ -422,20 +428,6 @@ async fn mock_system_capabilities_in_every_state() {
             && c.amp.reason.unwrap().contains("tensor cores")
     );
     assert_eq!(s.system.gpus[0].backend, GpuBackend::Dx12);
-}
-
-#[tokio::test]
-async fn system_endpoints() {
-    let c = Http::mock_app();
-    let h: Health = c.get("/api/health").await;
-    assert_eq!((&*h.status, h.mock, &*h.api), ("ok", true, "v1"));
-    let s: SystemInfo = c.get("/api/system").await;
-    assert!(s.cpu.threads >= 1 && s.memory.total_bytes > 0 && s.gpus.len() == 1);
-    assert_eq!(c.err_get("/api/nope", 404, "route_not_found").await.message, "no route for GET /api/nope");
-    assert_eq!(
-        c.err(empty_req("PUT", "/api/health"), 405, "method_not_allowed").await.message,
-        "PUT is not allowed on /api/health"
-    );
 }
 
 // --- Bearer token auth (`--token`) ---
@@ -674,12 +666,4 @@ async fn serve_tls_handles_https_auth_plaintext_clients_sse_and_graceful_shutdow
     .await;
     assert!(eof.is_ok(), "SSE stream over HTTPS did not close on shutdown");
     tokio::time::timeout(TIMEOUT, serve_task).await.expect("serve_tls shut down promptly").unwrap().unwrap();
-}
-
-#[tokio::test]
-async fn bench_image_variant_query_validates_before_store_capability() {
-    let c = Http::mock_app();
-    c.err_get("/api/bench/benchmarks/bn_1/images?severity=1", 400, "invalid_query").await;
-    c.err_get("/api/bench/benchmarks/bn_1/images/000001?severity=1", 400, "invalid_query").await;
-    c.err_get("/api/bench/benchmarks/bn_1/images", 501, "not_implemented").await;
 }

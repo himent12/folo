@@ -76,14 +76,11 @@ fn estimate_matches_a_hand_computed_case() {
         (e.est_peak_vram_bytes, e.vram_source),
         (Some(3_000_000_000), Some(ThroughputSource::Measured))
     );
-}
 
-#[test]
-fn no_mosaic_trains_every_epoch_at_the_close_mosaic_rate() {
-    let rec = record(Arch::N, 640, false, &[200.0; 3], &[250.0; 3], &[500.0; 3]);
-    let e = estimate(&[rec], &EstimateInput { mosaic: false, ..input(Arch::N, 640, false) });
+    let rec2 = record(Arch::N, 640, false, &[200.0; 3], &[250.0; 3], &[500.0; 3]);
+    let e2 = estimate(&[rec2], &EstimateInput { mosaic: false, ..input(Arch::N, 640, false) });
     assert_eq!(
-        (e.phases.len(), e.phases[0].phase, e.phases[0].epochs, e.est_total_s),
+        (e2.phases.len(), e2.phases[0].phase, e2.phases[0].epochs, e2.est_total_s),
         (1, PhaseKind::CloseMosaic, 100, 4.0 + 100.0 * 34.0)
     );
 }
@@ -201,24 +198,6 @@ fn table_labels_references_and_lets_measured_rows_shadow_them() {
 }
 
 #[test]
-fn a_row_with_more_probes_than_samples_still_estimates() {
-    let dir = TestDir::new("throughput-probes");
-    let path = dir.join(FILE);
-    let mut rec = record(Arch::N, 640, false, &[400.0; 3], &[], &[]);
-    rec.probes = 5;
-    std::fs::write(
-        &path,
-        serde_json::to_vec(&TableFile { training: vec![rec], ..Default::default() }).unwrap(),
-    )
-    .unwrap();
-    let t = Throughput::open(path);
-    assert_eq!(t.file().training[0].probes, 5);
-    let e = t.estimate(&input(Arch::N, 640, false));
-    assert_eq!(e.source, ThroughputSource::Measured);
-    assert!(e.basis.note.contains("3 benchmark probes") && !e.basis.note.contains("epochs"));
-}
-
-#[test]
 fn the_table_round_trips_through_its_file() {
     let dir = TestDir::new("throughput");
     let path = dir.join(FILE);
@@ -267,6 +246,20 @@ fn the_table_round_trips_through_its_file() {
     );
     let irow = infer_row(&back.inference[0]);
     assert_eq!((irow.latency_ms, irow.samples, irow.inference_ms, irow.batch), (7.0, 2, Some(3.5), 1));
+
+    // A row with more probes than samples still estimates cleanly.
+    let mut rec = record(Arch::N, 640, false, &[400.0; 3], &[], &[]);
+    rec.probes = 5;
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&TableFile { training: vec![rec], ..Default::default() }).unwrap(),
+    )
+    .unwrap();
+    let tp = Throughput::open(path.clone());
+    let pe = tp.estimate(&input(Arch::N, 640, false));
+    assert_eq!((tp.file().training[0].probes, pe.source), (5, ThroughputSource::Measured));
+    assert!(pe.basis.note.contains("3 benchmark probes") && !pe.basis.note.contains("epochs"));
+
     std::fs::write(&path, b"{ not json").unwrap();
     assert_eq!(Throughput::open(path).file(), TableFile::default());
 }

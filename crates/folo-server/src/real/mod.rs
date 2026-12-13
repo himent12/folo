@@ -107,10 +107,6 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(reg: Registration, state: State) -> Entry {
-        Self::with_rollback(reg, state, None)
-    }
-
     fn with_rollback(reg: Registration, state: State, rollback_token: Option<String>) -> Entry {
         Entry {
             id: reg.id.clone(),
@@ -123,32 +119,28 @@ impl Entry {
         }
     }
 
-    fn id(&self) -> &str {
-        &self.id
-    }
-
     fn write_cache(&self, write: impl FnOnce()) {
-        let deleted = self.deleted.lock().unwrap();
+        let deleted = lock_m(&self.deleted);
         if !*deleted {
             write();
         }
     }
 
     fn reg(&self) -> Registration {
-        self.reg.lock().unwrap().clone()
+        lock_m(&self.reg).clone()
     }
 
     fn set(&self, state: State) {
-        let mut slot = self.slot.lock().unwrap();
+        let mut slot = lock_m(&self.slot);
         (slot.state, slot.checked, slot.checking) = (state, Instant::now(), false);
         self.ready.notify_all();
     }
 
     fn current(&self) -> Result<Arc<Index>> {
-        let mut slot = self.slot.lock().unwrap();
+        let mut slot = lock_m(&self.slot);
         loop {
             match &slot.state {
-                State::Pending => slot = self.ready.wait(slot).unwrap(),
+                State::Pending => slot = self.ready.wait(slot).unwrap_or_else(|p| p.into_inner()),
                 State::Ready(i) => return Ok(i.clone()),
                 State::Failed(e) => return Err(e.clone()),
             }
@@ -164,28 +156,19 @@ struct EntryTable {
 
 impl EntryTable {
     fn from_entries(list: Vec<Arc<Entry>>) -> Self {
-        let by_id = list.iter().map(|e| (e.id().to_string(), e.clone())).collect();
+        let by_id = list.iter().map(|e| (e.id.clone(), e.clone())).collect();
         Self { list, by_id }
     }
     fn get(&self, id: &str) -> Option<Arc<Entry>> {
         self.by_id.get(id).cloned()
     }
-    fn contains(&self, id: &str) -> bool {
-        self.by_id.contains_key(id)
-    }
-    fn iter(&self) -> std::slice::Iter<'_, Arc<Entry>> {
-        self.list.iter()
-    }
-    fn snapshot_vec(&self) -> Vec<Arc<Entry>> {
-        self.list.clone()
-    }
     fn insert(&mut self, entry: Arc<Entry>) {
-        self.by_id.insert(entry.id().to_string(), entry.clone());
+        self.by_id.insert(entry.id.clone(), entry.clone());
         self.list.push(entry);
     }
     fn remove(&mut self, id: &str) -> Option<Arc<Entry>> {
         let removed = self.by_id.remove(id)?;
-        self.list.retain(|e| e.id() != id);
+        self.list.retain(|e| e.id != id);
         Some(removed)
     }
 }
@@ -279,7 +262,8 @@ impl RealStore {
                 Vec::new()
             }
         };
-        let entries: Vec<_> = regs.into_iter().map(|r| Arc::new(Entry::new(r, State::Pending))).collect();
+        let entries: Vec<_> =
+            regs.into_iter().map(|r| Arc::new(Entry::with_rollback(r, State::Pending, None))).collect();
         if !entries.is_empty() {
             let (todo, dir) = (entries.clone(), data_dir.clone());
             if let Err(err) = std::thread::Builder::new().name("folo-index".into()).spawn(move || {

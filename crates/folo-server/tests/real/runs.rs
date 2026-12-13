@@ -526,58 +526,35 @@ async fn published_weights_list_as_models_and_fine_tune_by_name() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn old_runs_repeat_with_their_recipe() {
-    let t = TestDir::new("runs-cli-recipe");
+async fn cli_reproduction_recipes_for_legacy_transfer_and_folo2() {
+    let t = TestDir::new("runs-cli-recipes");
     let (home, data) = (t.join("home"), t.join("data"));
     std::fs::create_dir_all(&data).unwrap();
-    let tr = json!({ "dataset_id": "ds_legacy", "epochs": 3, "auto_rule": 3 });
-    write_run(&home, "run_legacy", &data, None, Some(&tr));
+    let v2_seed = t.join("seed_folo2n.folo");
+    write_checkpoint(&v2_seed, &json!({ "arch": "folo2-n" }));
+
+    // Legacy scratch + cloud checkpoint.
+    write_run(
+        &home,
+        "run_legacy",
+        &data,
+        None,
+        Some(&json!({ "dataset_id": "ds_legacy", "epochs": 3, "auto_rule": 3 })),
+    );
     let cloud = write_run(&home, "run_cloud", &data, None, None);
     write_checkpoint(&cloud.join("weights/last.folo"), &json!({ "epochs": 3, "warmup_floor": 0 }));
 
-    let (app, _) = Http::real_cpu(&home);
-    let legacy_recipe = [
-        "musgd.geo=legacy",
-        "loss.tal.eps_free=false",
-        "loss.box_loss=ciou",
-        "loss.box_gain=7.5",
-        "loss.dfl_ot_weight=0",
-        "decoupled_wd=false",
-        "cautious_wd=false",
-        "weight_decay=0.0005",
-    ];
-    let mut want_legacy: Vec<&str> = legacy_recipe.to_vec();
-    want_legacy.extend(["auto_rule=3", "warmup_floor=100"]);
-    assert_eq!(sets(&cli(&app, "run_legacy").await), want_legacy);
-    let mut want_cloud: Vec<&str> = legacy_recipe.to_vec();
-    want_cloud.push("auto_rule=1");
-    assert_eq!(sets(&cli(&app, "run_cloud").await), want_cloud);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn old_fine_tunes_repeat_with_the_default_ema() {
-    let t = TestDir::new("runs-cli-ema");
-    let (home, data) = (t.join("home"), t.join("data"));
-    std::fs::create_dir_all(&data).unwrap();
+    // Legacy vs current fine-tune EMA default.
     let mut new_ft = folo_vision::TrainConfig::for_arch("folo-n");
     (new_ft.epochs, new_ft.transfer, new_ft.ema_run_fraction) = (3, true, 0.25);
     for (id, train) in [
-        ("run_old", json!({ "dataset_id": "ds_legacy", "epochs": 3, "auto_rule": 5, "warmup_floor": 0 })),
-        ("run_new", serde_json::to_value(&new_ft).unwrap()),
+        ("run_old_ft", json!({ "dataset_id": "ds_legacy", "epochs": 3, "auto_rule": 5, "warmup_floor": 0 })),
+        ("run_new_ft", serde_json::to_value(&new_ft).unwrap()),
     ] {
         write_run(&home, id, &data, Some("folo-n-coco-v5"), Some(&train));
     }
-    let (app, _) = Http::real_cpu(&home);
-    let c = cli(&app, "run_old").await;
-    assert!(c.argv.iter().any(|a| a == "--weights") && sets(&c).iter().any(|s| s == "ema_run_fraction=0"));
-    assert!(sets(&cli(&app, "run_new").await).is_empty());
-}
 
-#[tokio::test(flavor = "multi_thread")]
-async fn transfer_runs_without_weights_keep_their_musgd_weights() {
-    let t = TestDir::new("runs-cli-transfer");
-    let (home, data) = (t.join("home"), t.join("data"));
-    std::fs::create_dir_all(&data).unwrap();
+    // Transfer runs without weights preserving custom musgd weights.
     let custom = json!({ "muon": 0.3, "sgd": 0.7, "cls_lr": 3.0, "geo": "geo" });
     let default = json!({ "muon": 0.2, "sgd": 1.0, "cls_lr": 3.0, "geo": "geo" });
     for (id, transfer, musgd) in
@@ -585,29 +562,20 @@ async fn transfer_runs_without_weights_keep_their_musgd_weights() {
     {
         let mut train = serde_json::to_value(folo_vision::TrainConfig::for_arch("folo-n")).unwrap();
         let obj = train.as_object_mut().unwrap();
-        obj.insert("epochs".into(), json!(3));
-        obj.insert("auto_rule".into(), json!(5));
-        obj.insert("transfer".into(), json!(transfer));
-        obj.insert("musgd".into(), musgd.clone());
+        for (k, v) in [
+            ("epochs", json!(3)),
+            ("auto_rule", json!(5)),
+            ("transfer", json!(transfer)),
+            ("musgd", musgd.clone()),
+        ] {
+            obj.insert(k.into(), v);
+        }
         write_run(&home, id, &data, None, Some(&train));
     }
-    let (app, _) = Http::real_cpu(&home);
-    assert_eq!(sets(&cli(&app, "run_tuned").await), ["auto_rule=4"]);
-    assert_eq!(sets(&cli(&app, "run_custom").await), ["auto_rule=4", "musgd.muon=0.3", "musgd.sgd=0.7"]);
-    assert!(sets(&cli(&app, "run_scratch").await).is_empty());
-}
 
-#[tokio::test(flavor = "multi_thread")]
-async fn folo2_runs_repeat_with_recorded_recipe_optimizer_and_wd_eff() {
-    let t = TestDir::new("runs-cli-folo2");
-    let (home, data) = (t.join("home"), t.join("data"));
-    std::fs::create_dir_all(&data).unwrap();
-    let v2_seed = t.join("seed_folo2n.folo");
-    write_checkpoint(&v2_seed, &json!({ "arch": "folo2-n" }));
-
+    // folo2 legacy, transfer, current, optimizer mismatch, wd_eff, and named lr.
     let base_cfg = json!({ "dataset_id": "ds_legacy", "epochs": 3, "imgsz": 64 });
-    let mut legacy =
-        folo_vision::TrainConfig { arch: "folo2-n".into(), ..folo_vision::TrainConfig::default() };
+    let mut legacy = folo_vision::TrainConfig { arch: "folo2-n".into(), ..Default::default() };
     legacy.auto_rule = 5;
     let mut legacy_ft = legacy.clone();
     legacy_ft.transfer = true;
@@ -619,7 +587,6 @@ async fn folo2_runs_repeat_with_recorded_recipe_optimizer_and_wd_eff() {
         folo_vision::train::OptimizerChoice::Adamw,
     );
     named_adam.lr0 = 0.001;
-
     for (id, cfg, wp, train) in [
         ("run_v2_legacy_scratch", base_cfg.clone(), None, &legacy),
         (
@@ -651,9 +618,36 @@ async fn folo2_runs_repeat_with_recorded_recipe_optimizer_and_wd_eff() {
     }
 
     let (app, _) = Http::real_cpu(&home);
+    let legacy_recipe = [
+        "musgd.geo=legacy",
+        "loss.tal.eps_free=false",
+        "loss.box_loss=ciou",
+        "loss.box_gain=7.5",
+        "loss.dfl_ot_weight=0",
+        "decoupled_wd=false",
+        "cautious_wd=false",
+        "weight_decay=0.0005",
+    ];
+    let mut want_legacy = legacy_recipe.to_vec();
+    want_legacy.extend(["auto_rule=3", "warmup_floor=100"]);
+    assert_eq!(sets(&cli(&app, "run_legacy").await), want_legacy);
+    let mut want_cloud = legacy_recipe.to_vec();
+    want_cloud.push("auto_rule=1");
+    assert_eq!(sets(&cli(&app, "run_cloud").await), want_cloud);
+
+    let c_old = cli(&app, "run_old_ft").await;
+    assert!(
+        c_old.argv.iter().any(|a| a == "--weights") && sets(&c_old).iter().any(|s| s == "ema_run_fraction=0")
+    );
+    assert!(sets(&cli(&app, "run_new_ft").await).is_empty());
+
+    assert_eq!(sets(&cli(&app, "run_tuned").await), ["auto_rule=4"]);
+    assert_eq!(sets(&cli(&app, "run_custom").await), ["auto_rule=4", "musgd.muon=0.3", "musgd.sgd=0.7"]);
+    assert!(sets(&cli(&app, "run_scratch").await).is_empty());
+
     let c1 = cli(&app, "run_v2_legacy_scratch").await;
-    assert!(c1.cli.contains("--model folo2-n"));
     let s1 = sets(&c1);
+    assert!(c1.cli.contains("--model folo2-n"));
     for needle in [
         "musgd.geo=legacy",
         "loss.tal.eps_free=false",
@@ -666,26 +660,20 @@ async fn folo2_runs_repeat_with_recorded_recipe_optimizer_and_wd_eff() {
     ] {
         assert!(s1.iter().any(|x| x == needle), "missing {needle} in {s1:?}");
     }
-
     let c2 = cli(&app, "run_v2_legacy_ft").await;
-    assert!(c2.argv.iter().any(|a| a == "--weights") && !c2.argv.iter().any(|a| a == "--model"));
     let s2 = sets(&c2);
+    assert!(c2.argv.iter().any(|a| a == "--weights") && !c2.argv.iter().any(|a| a == "--model"));
     assert!(!s2.iter().any(|x| x.starts_with("auto_rule=")) && s2.iter().any(|x| x == "loss.box_loss=ciou"));
-
     let s3 = sets(&cli(&app, "run_v2_legacy_transfer").await);
     assert!(
         s3.iter().filter(|x| x.starts_with("auto_rule=")).count() == 1
             && s3.iter().any(|x| x == "auto_rule=4")
     );
-
     let c4 = cli(&app, "run_v2_new").await;
     assert!(c4.cli.contains("--model folo2-n") && sets(&c4).is_empty());
-
     let c5 = cli(&app, "run_v2_cont_opt_mismatch").await;
     assert!(!c5.cli.contains("--optimizer adamw") && sets(&c5).is_empty());
-
     assert_eq!(sets(&cli(&app, "run_v2_wd_eff").await), ["weight_decay=0.0005", "wd_eff=0.006"]);
-
     let c7 = cli(&app, "run_v2_cont_named_lr").await;
     assert!(c7.cli.contains("--optimizer adamw") && c7.cli.contains("--lr0 0.001") && sets(&c7).is_empty());
 }

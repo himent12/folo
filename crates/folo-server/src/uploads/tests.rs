@@ -63,7 +63,7 @@ fn fingerprints_cache_reads_uploads_json_once() {
 }
 
 #[test]
-fn open_cleans_leftover_sessions_and_stale_temp_files() {
+fn open_cleanup_sweeper_shutdown_and_part_size_limit() {
     let dir = TestDir::new("uploads-open-cleanup");
     std::fs::create_dir_all(dir.join("uploads/up_leftover")).unwrap();
     std::fs::write(dir.join("uploads/up_leftover/partial.bin"), b"abc").unwrap();
@@ -80,33 +80,19 @@ fn open_cleans_leftover_sessions_and_stale_temp_files() {
             && backup_tmp.exists()
             && unrelated.exists()
     );
-    uploads.shutdown();
-}
 
-#[test]
-fn upload_sweeper_wakes_and_shuts_down_promptly() {
-    let dir = TestDir::new("uploads-sweeper-wake");
-    let uploads = Uploads::open(dir.path());
-    let t0 = Instant::now();
-    uploads.shutdown();
-    assert!(t0.elapsed() < Duration::from_secs(2) && uploads.sweeper_thread.lock().unwrap().is_none());
-}
-
-#[test]
-fn put_over_max_part_bytes_returns_413_with_hint_and_preserves_session() {
-    let dir = TestDir::new("uploads-size-limit");
-    let uploads = Uploads::open(dir.path());
     let u = uploads.create(&create_req(UploadKind::Model, "weights")).unwrap();
-
     let err = uploads.put(&u.id, 0, Bytes::from(vec![0u8; MAX_PART_BYTES + 1])).unwrap_err();
     assert_eq!((err.status, err.body.code.as_str()), (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"));
     assert!(err.body.hint.as_deref().is_some_and(|h| h.contains("max_part_bytes")));
-
     let updated = uploads.put(&u.id, 0, Bytes::from_static(b"hello")).unwrap();
     assert_eq!((updated.part, updated.received_bytes), (1, 5));
     uploads.delete(&u.id).unwrap();
     assert!(staging_entries(dir.path()).is_empty());
+
+    let t0 = Instant::now();
     uploads.shutdown();
+    assert!(t0.elapsed() < Duration::from_secs(2) && uploads.sweeper_thread.lock().unwrap().is_none());
 }
 
 #[test]
