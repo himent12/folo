@@ -244,6 +244,10 @@ folo serve                      # http://127.0.0.1:7878
   settings before interpreting a difference. A blank metric means the value is unavailable.
   Compare scores only within the same dataset.
 - **Continue from Overview.** Select a labeling job, benchmark or loop below the chart to open it.
+  Desktop refreshes the instance list every five seconds while Overview is open. If termination is
+  unconfirmed, use the warning to check the instance in Cloud settings. A failed refresh leaves a warning
+  until the server responds. After a connection error, Desktop checks the retry budget again while the run
+  is open and when you reopen it.
   On larger screens, **Open image** takes a local image into the Playground. It uses the current
   inference settings, so a server model receives the selected image.
 - **Review sample errors.** In **Samples**, choose **FP** for extra detections, **FN** for missed objects or

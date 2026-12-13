@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use folo_ui::{AppContext, Context, Entity, Focusable, Window};
 
 use crate::api::*;
-use crate::app::FoloApp;
+use crate::app::{FoloApp, Route};
 use crate::input::TextInput;
 use crate::store::Load;
 use crate::ui::Tone;
@@ -37,6 +37,7 @@ pub struct CloudState {
     pub instances_seq: u64,
     pub instances_shown: u64,
     pub instances_failed: bool,
+    instances_pending: bool,
     /// Instance requested by a Run link, while Settings refreshes its ledger.
     pub reveal_instance: Option<String>,
 }
@@ -271,14 +272,38 @@ impl FoloApp {
         cx.notify();
     }
 
+    /// An empty ledger can gain an unconfirmed charge from another client between polls.
+    /// Keep Overview current without queueing requests behind a slow server.
+    pub(crate) fn poll_cloud_status(&mut self, retry_background: bool, cx: &mut Context<Self>) {
+        if self.hold_loading || self.store.unreachable() || !self.cloud_on() {
+            return;
+        }
+        if !self.cloud.instances_pending
+            && (self.route == Route::Overview
+                || self.instance_alive()
+                || self.instances_missing()
+                || (retry_background && self.cloud.instances.error().is_some()))
+        {
+            self.refresh_instances(cx);
+        }
+        if matches!(self.route, Route::Run(_)) && self.cloud.preemption.error().is_some() {
+            self.cloud.preemption = Load::Idle;
+            cx.notify();
+        }
+    }
+
     pub fn refresh_instances(&mut self, cx: &mut Context<Self>) {
         let covered = self.run_instance_ids();
+        self.cloud.instances_pending = true;
         self.cloud.instances_seq += 1;
         let seq = self.cloud.instances_seq;
         self.fetch(
             cx,
             |api| api.cloud_instances(),
             move |this, r, _| {
+                if seq == this.cloud.instances_seq {
+                    this.cloud.instances_pending = false;
+                }
                 if seq <= this.cloud.instances_shown {
                     return;
                 }

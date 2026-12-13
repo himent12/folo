@@ -199,7 +199,7 @@ impl FoloApp {
         {
             stale.push("benchmarks");
         }
-        if self.cloud.instances_failed && self.cloud.instances.ready().is_some() {
+        if self.cloud_on() && (self.cloud.instances_failed || self.cloud.instances.error().is_some()) {
             stale.push("cloud instances");
         }
         if items.is_empty() && stale.is_empty() {
@@ -212,6 +212,14 @@ impl FoloApp {
             let tiles = items.into_iter().map(|item| {
                 let color = if item.alert { t.warning_text } else { t.accent_text };
                 let link = vstack(4.)
+                    .accessible(
+                        if item.alert {
+                            "Cloud termination unconfirmed. Charges may continue."
+                        } else {
+                            item.kind
+                        },
+                        folo_ui::AccessibleRole::Link { current: false },
+                    )
                     .id(SharedString::from(item.key.clone()))
                     .click_bg(&t)
                     .rounded(px(radius::MD))

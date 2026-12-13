@@ -647,3 +647,35 @@ fn run_charts_keyboard_cursor_loss_toggles_narrow_header_and_per_class_painting(
     h.press("right");
     h.check(|t| !t.run_chart_opts.loss_smooth);
 }
+
+#[test]
+fn overview_rediscovers_cloud_charges_and_retries_failed_run_details() {
+    let api = Arc::new(MockBackend::with_cloud_runs(4200, true).cloud_trouble());
+    let mut h = AppHarness::open_with(api.clone());
+    h.settle();
+    h.mutate_settle(|t| {
+        t.store.runs = Load::Ready(Vec::new());
+        t.cloud.instances = Load::Ready(Vec::new());
+        assert!(!t.instance_alive() && !t.instances_missing());
+    });
+    h.act_settle(|t, cx| t.poll_cloud_status(false, cx));
+    h.check(|t| t.instance_alive());
+    h.mutate_settle(|t| t.cloud.instances = err_load("unavailable", "could not refresh"));
+    h.act_settle(|t, cx| t.poll_cloud_status(false, cx));
+    h.check(|t| t.instance_alive());
+
+    let api = Arc::new(MockBackend::with_cloud_runs(4180, true).cloud_preempted());
+    let mut h = AppHarness::open_with(api);
+    h.settle();
+    let run = Route::Run("run_c2e1".into());
+    h.nav(run.clone());
+    h.check(|t| t.cloud.preemption.ready().is_some());
+    h.mutate_settle(|t| t.cloud.preemption = err_load("unavailable", "detail timed out"));
+    h.check(|t| t.cloud.preemption.error().is_some());
+    h.act_settle(|t, cx| t.poll_cloud_status(false, cx));
+    h.check(|t| t.cloud.preemption.ready().is_some());
+    h.nav(Route::Runs);
+    h.mutate_settle(|t| t.cloud.preemption = err_load("unavailable", "detail timed out"));
+    h.nav(run);
+    h.check(|t| t.cloud.preemption.ready().is_some());
+}

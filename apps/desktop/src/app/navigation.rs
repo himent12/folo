@@ -292,6 +292,9 @@ impl FoloApp {
 
     fn after_navigate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cloud.reveal_instance = None;
+        if matches!(self.route, Route::Run(_)) && self.cloud.preemption.error().is_some() {
+            self.cloud.preemption = Load::Idle;
+        }
         self.reveal_shortcuts = false;
         if self.route == Route::Settings {
             if !self.throughput.is_loading() {

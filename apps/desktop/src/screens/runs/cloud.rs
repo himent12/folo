@@ -416,8 +416,7 @@ impl FoloApp {
             self.cloud.instances.ready().map(Vec::as_slice),
             detail,
         );
-        if supported
-            && detail.is_none()
+        if detail.is_none()
             && matches!(
                 status.state,
                 SpotRecoveryState::Armed
@@ -425,7 +424,9 @@ impl FoloApp {
                     | SpotRecoveryState::NotUsed
             )
         {
-            status.state = if self.cloud.preemption.is_loading() {
+            status.state = if !supported {
+                SpotRecoveryState::Unsupported
+            } else if self.cloud.preemption.is_loading() {
                 SpotRecoveryState::Loading
             } else {
                 SpotRecoveryState::Unavailable
@@ -665,6 +666,17 @@ mod tests {
             cost_usd: Some(0.50),
             error: None,
         }
+    }
+
+    #[test]
+    fn no_recovery_claim_on_a_server_without_the_feature() {
+        let (r, mut c) = fixture();
+        c.synced = Some("2026-11-08T07:20:00Z".into());
+        let mut h = crate::app::test_helpers::AppHarness::open();
+        h.upd(|app| {
+            app.store.features.retain(|feature| feature != crate::cloud::SPOT_RESUME);
+            assert_eq!(app.run_spot_recovery(&r, &c).state, S::Unsupported);
+        });
     }
 
     #[test]

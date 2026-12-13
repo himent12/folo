@@ -272,7 +272,7 @@ pub fn hyperparam_rows_with_arch(
             } else {
                 format!("{lr0} (requested {requested})")
             };
-            (format!("{lr0:.6e}"), value)
+            (value.clone(), value)
         }),
         make("Warmup", &|r| {
             let Some(s) = &r.resolved else { return (String::new(), "—".into()) };
@@ -391,6 +391,17 @@ mod tests {
                 && best_map_winners(&[r_s.clone(), r_other]) == [false, false]
                 && best_map_winners(&pair).iter().any(|&w| w)
         );
+
+        // Automatic optimization can produce the same effective rate for distinct requests.
+        let mut different_request = r_s.clone();
+        different_request.config.lr0 += 0.01;
+        let rates = hyperparam_rows(
+            &[r_s.clone(), different_request],
+            |r| r.config.dataset_id.clone(),
+            str::to_string,
+        );
+        let rate = rates.iter().find(|row| row.label == "LR").unwrap();
+        assert!(rate.differs && rate.off_base == [false, true] && rate.values[0] != rate.values[1]);
 
         let mut unresolved = r_s.clone();
         unresolved.resolved = None;
