@@ -9,8 +9,7 @@ use super::*;
 
 #[cfg(target_arch = "x86_64")]
 #[track_caller]
-fn assert_bits_eq(a: &[f32], b: &[f32], msg: &str) {
-    assert_eq!(a.len(), b.len(), "{msg}: len");
+fn bits_eq(a: &[f32], b: &[f32], msg: &str) {
     assert_eq!(
         a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -20,7 +19,7 @@ fn assert_bits_eq(a: &[f32], b: &[f32], msg: &str) {
 
 #[cfg(target_arch = "x86_64")]
 #[track_caller]
-fn assert_f64_rel(a: f64, b: f64, msg: &str) {
+fn rel_eq(a: f64, b: f64, msg: &str) {
     assert!((a - b).abs() <= 1e-12 * (1.0 + a.abs()), "{msg}: {a} vs {b}");
 }
 
@@ -31,54 +30,40 @@ fn avx2_kernels_match_scalar_bitwise() {
         return;
     }
     for n in [0, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 257] {
-        let p0: Vec<f32> = (0..n).map(|i| (i as f32) * 0.13 - 4.5).collect();
-        let g0: Vec<f32> = (0..n).map(|i| (i as f32) * -0.07 + 1.25).collect();
-        let b0: Vec<f32> = (0..n).map(|i| (i as f32) * 0.03 - 0.5).collect();
-        let v0: Vec<f32> = (0..n).map(|i| (i as f32) * 0.02 + 0.01).collect();
+        let p0: Vec<f32> = (0..n).map(|i| i as f32 * 0.13 - 4.5).collect();
+        let g0: Vec<f32> = (0..n).map(|i| i as f32 * -0.07 + 1.25).collect();
+        let b0: Vec<f32> = (0..n).map(|i| i as f32 * 0.03 - 0.5).collect();
+        let v0: Vec<f32> = (0..n).map(|i| i as f32 * 0.02 + 0.01).collect();
 
-        for (wd, nesterov) in [(0.0, false), (0.0, true), (5e-4, false), (5e-4, true)] {
-            let c = SgdParams { lr: 0.01, mu: 0.9, wd, nesterov, cautious_wd: false };
-            let ((mut ps, mut bs), (mut pv, mut bv)) = ((p0.clone(), b0.clone()), (p0.clone(), b0.clone()));
-            sgd_coupled_mom_scalar(&mut ps, &g0, &mut bs, c, wd != 0.0);
-            sgd_coupled_slice(&mut pv, &g0, Some(&mut bv), c);
-            assert_bits_eq(&ps, &pv, &format!("sgd coupled p n={n} wd={wd} nesterov={nesterov}"));
-            assert_bits_eq(&bs, &bv, &format!("sgd coupled b n={n} wd={wd} nesterov={nesterov}"));
-
-            let (mut ps, mut pv) = (p0.clone(), p0.clone());
-            let c0 = SgdParams { mu: 0.0, ..c };
-            sgd_coupled_nomom_scalar(&mut ps, &g0, c0, wd != 0.0);
-            sgd_coupled_slice(&mut pv, &g0, None, c0);
-            assert_bits_eq(&ps, &pv, &format!("sgd coupled nomom n={n} wd={wd}"));
-        }
-
-        for (wd, cautious_wd, nesterov) in [
-            (0.0, false, false),
-            (0.0, false, true),
-            (1e-4, false, false),
-            (1e-4, false, true),
-            (1e-4, true, false),
-            (1e-4, true, true),
+        for (dec, wd, cwd, nest) in [
+            (false, 0.0, false, false),
+            (false, 0.0, false, true),
+            (false, 5e-4, false, false),
+            (false, 5e-4, false, true),
+            (true, 0.0, false, false),
+            (true, 0.0, false, true),
+            (true, 1e-4, false, false),
+            (true, 1e-4, false, true),
+            (true, 1e-4, true, false),
+            (true, 1e-4, true, true),
         ] {
-            let c = SgdParams { lr: 0.01, mu: 0.9, wd, nesterov, cautious_wd };
+            let c = SgdParams { lr: 0.01, mu: 0.9, wd, nesterov: nest, cautious_wd: cwd };
             let ((mut ps, mut bs), (mut pv, mut bv)) = ((p0.clone(), b0.clone()), (p0.clone(), b0.clone()));
-            sgd_decoupled_mom_scalar(&mut ps, &g0, &mut bs, c, wd != 0.0);
-            sgd_decoupled_slice(&mut pv, &g0, Some(&mut bv), c);
-            assert_bits_eq(
-                &ps,
-                &pv,
-                &format!("sgd decoupled p n={n} wd={wd} c={cautious_wd} nest={nesterov}"),
-            );
-            assert_bits_eq(
-                &bs,
-                &bv,
-                &format!("sgd decoupled b n={n} wd={wd} c={cautious_wd} nest={nesterov}"),
-            );
-
-            let (mut ps, mut pv) = (p0.clone(), p0.clone());
-            let c0 = SgdParams { mu: 0.0, ..c };
-            sgd_decoupled_nomom_scalar(&mut ps, &g0, c0, wd != 0.0);
-            sgd_decoupled_slice(&mut pv, &g0, None, c0);
-            assert_bits_eq(&ps, &pv, &format!("sgd decoupled nomom n={n} wd={wd} c={cautious_wd}"));
+            let (mut ns, mut nv, c0) = (p0.clone(), p0.clone(), SgdParams { mu: 0.0, ..c });
+            if dec {
+                sgd_decoupled_mom_scalar(&mut ps, &g0, &mut bs, c, wd != 0.0);
+                sgd_decoupled_slice(&mut pv, &g0, Some(&mut bv), c);
+                sgd_decoupled_nomom_scalar(&mut ns, &g0, c0, wd != 0.0);
+                sgd_decoupled_slice(&mut nv, &g0, None, c0);
+            } else {
+                sgd_coupled_mom_scalar(&mut ps, &g0, &mut bs, c, wd != 0.0);
+                sgd_coupled_slice(&mut pv, &g0, Some(&mut bv), c);
+                sgd_coupled_nomom_scalar(&mut ns, &g0, c0, wd != 0.0);
+                sgd_coupled_slice(&mut nv, &g0, None, c0);
+            }
+            bits_eq(&ps, &pv, &format!("sgd p n={n} dec={dec} wd={wd}"));
+            bits_eq(&bs, &bv, &format!("sgd b n={n} dec={dec} wd={wd}"));
+            bits_eq(&ns, &nv, &format!("sgd nomom n={n} dec={dec} wd={wd}"));
         }
 
         for decay in [None, Some(0.999)] {
@@ -92,81 +77,73 @@ fn avx2_kernels_match_scalar_bitwise() {
                 bc2_sqrt: 0.5,
                 eps: 1e-8,
             };
-            let (mut ps, mut ms, mut vs) = (p0.clone(), b0.clone(), v0.clone());
-            let (mut pv, mut mv, mut vv) = (p0.clone(), b0.clone(), v0.clone());
+            let ((mut ps, mut ms, mut vs), (mut pv, mut mv, mut vv)) =
+                ((p0.clone(), b0.clone(), v0.clone()), (p0.clone(), b0.clone(), v0.clone()));
             adamw_scalar(&mut ps, &g0, &mut ms, &mut vs, c);
             adamw_slice(&mut pv, &g0, &mut mv, &mut vv, c);
-            assert_bits_eq(&ps, &pv, &format!("adamw p n={n} decay={decay:?}"));
-            assert_bits_eq(&ms, &mv, &format!("adamw m n={n}"));
-            assert_bits_eq(&vs, &vv, &format!("adamw v n={n}"));
+            bits_eq(&ps, &pv, &format!("adamw p n={n}"));
+            bits_eq(&ms, &mv, &format!("adamw m n={n}"));
+            bits_eq(&vs, &vv, &format!("adamw v n={n}"));
         }
 
         for (a, b) in [(1.0, 1.0), (1.0, -0.02), (0.9, 1.0), (0.9, 0.1)] {
             let (mut ds, mut dv) = (p0.clone(), p0.clone());
             axpby_scalar(&mut ds, &g0, a, b);
             axpby_slice(&mut dv, &g0, a, b);
-            assert_bits_eq(&ds, &dv, &format!("axpby n={n} a={a} b={b}"));
+            bits_eq(&ds, &dv, &format!("axpby n={n}"));
         }
         let ((mut bs, mut us), (mut bv, mut uv)) = ((b0.clone(), vec![0.0; n]), (b0.clone(), vec![0.0; n]));
         muon_momentum_nesterov_scalar(&mut bs, &g0, &mut us, 0.937, 1.0 - 0.937);
         muon_momentum_nesterov_slice(&mut bv, &g0, &mut uv, 0.937);
-        assert_bits_eq(&bs, &bv, &format!("muon b n={n}"));
-        assert_bits_eq(&us, &uv, &format!("muon u n={n}"));
+        bits_eq(&bs, &bv, &format!("muon b n={n}"));
+        bits_eq(&us, &uv, &format!("muon u n={n}"));
 
-        let (mut as_, mut av) = (p0.clone(), p0.clone());
+        let ((mut as_, mut av), (mut qs, mut qv)) = ((p0.clone(), p0.clone()), (p0.clone(), p0.clone()));
         assert_eq!(unscale_check_scalar(&mut as_, 0.25), unscale_check_slice(&mut av, 0.25));
-        assert_bits_eq(&as_, &av, &format!("unscale n={n}"));
-
-        let (mut as_, mut av) = (p0.clone(), p0.clone());
+        bits_eq(&as_, &av, &format!("unscale n={n}"));
         let ((fs, sqs), (fv, sqv)) =
-            (unscale_check_sum_sq_scalar(&mut as_, 0.25), unscale_check_sum_sq_slice(&mut av, 0.25));
+            (unscale_check_sum_sq_scalar(&mut qs, 0.25), unscale_check_sum_sq_slice(&mut qv, 0.25));
         assert_eq!(fs, fv);
-        assert_bits_eq(&as_, &av, &format!("unscale_sum_sq buf n={n}"));
-        assert_f64_rel(sqs, sqv, &format!("unscale_sum_sq n={n}"));
-        assert_f64_rel(sqs, sum_sq_f64_slice(&av), &format!("sum_sq_f64 n={n}"));
+        bits_eq(&qs, &qv, &format!("unscale_sum_sq buf n={n}"));
+        rel_eq(sqs, sqv, &format!("unscale_sum_sq n={n}"));
+        rel_eq(sqs, sum_sq_f64_slice(&qv), &format!("sum_sq_f64 n={n}"));
 
         let (mut s2s, mut s2v) = (p0.clone(), p0.clone());
         scale2_scalar(&mut s2s, 1e-19, 2.5e-20);
         scale2_slice(&mut s2v, 1e-19, 2.5e-20);
-        assert_bits_eq(&s2s, &s2v, &format!("scale2 n={n}"));
+        bits_eq(&s2s, &s2v, &format!("scale2 n={n}"));
 
-        assert_eq!(check_finite_scalar(&p0), check_finite_slice(&p0), "check_finite n={n}");
+        assert_eq!(check_finite_scalar(&p0), check_finite_slice(&p0));
         let ((cfs, csqs), (cfv, csqv)) = (check_sum_sq_f64_scalar(&p0), check_sum_sq_f64_slice(&p0));
-        assert_eq!(cfs, cfv, "check_sum_sq finite n={n}");
-        assert_f64_rel(csqs, csqv, &format!("check_sum_sq n={n}"));
+        assert_eq!(cfs, cfv);
+        rel_eq(csqs, csqv, &format!("check_sum_sq n={n}"));
     }
 
     for pos in [0usize, 7, 8, 15, 31, 32, 34] {
         for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
             let mut v = vec![1.0f32; 35];
             v[pos] = bad;
-            assert!(!check_finite_slice(&v), "check_finite pos={pos} bad={bad}");
-            assert!(!check_sum_sq_f64_slice(&v).0, "check_sum_sq pos={pos} bad={bad}");
+            assert!(!check_finite_slice(&v) && !check_sum_sq_f64_slice(&v).0);
             let mut v2 = v.clone();
-            assert!(!unscale_check_slice(&mut v, 0.5), "unscale pos={pos} bad={bad}");
-            assert!(!unscale_check_sum_sq_slice(&mut v2, 0.5).0, "unscale_sum_sq pos={pos} bad={bad}");
+            assert!(!unscale_check_slice(&mut v, 0.5) && !unscale_check_sum_sq_slice(&mut v2, 0.5).0);
         }
     }
     let (mut ov, mut ov2) = (vec![1.0f32; 35], vec![1.0f32; 35]);
     (ov[17], ov2[17]) = (f32::MAX, f32::MAX);
-    assert!(!unscale_check_slice(&mut ov, 2.0));
-    assert!(!unscale_check_sum_sq_slice(&mut ov2, 2.0).0);
+    assert!(!unscale_check_slice(&mut ov, 2.0) && !unscale_check_sum_sq_slice(&mut ov2, 2.0).0);
 }
 
 #[test]
 fn scaled_sum_sq_extreme_and_nonfinite() {
-    let assert_rel = |got: f64, want: f64| assert!((got - want).abs() <= 1e-12 * want, "{got} vs {want}");
+    let rel = |got: f64, want: f64| assert!((got - want).abs() <= 1e-12 * want, "{got} vs {want}");
     let big = ScaledSumSq::from_sq_f64(sum_sq_f64_slice(&[f32::MAX; 4]));
-    assert_rel(big.norm(), 2.0 * (f32::MAX as f64));
-    let tiny_val = f32::from_bits(1);
-    assert_rel(ScaledSumSq::from_sq_f64(sum_sq_f64_slice(&[tiny_val; 4])).norm(), 2.0 * (tiny_val as f64));
+    rel(big.norm(), 2.0 * f32::MAX as f64);
+    let tiny = f32::from_bits(1);
+    rel(ScaledSumSq::from_sq_f64(sum_sq_f64_slice(&[tiny; 4])).norm(), 2.0 * tiny as f64);
     let huge = ScaledSumSq { scale: f64::MAX / 4.0, ssq: 1.0 };
-    assert_rel(huge.merge(huge).merge(huge).merge(huge).norm(), f64::MAX / 2.0);
+    rel(huge.merge(huge).merge(huge).merge(huge).norm(), f64::MAX / 2.0);
     let small = ScaledSumSq { scale: f64::MIN_POSITIVE, ssq: 1.0 };
-    assert!(
-        (small.merge(small).merge(small).merge(small).norm() - 2.0 * f64::MIN_POSITIVE).abs()
-            <= 1e-12 * f64::MIN_POSITIVE
-    );
+    rel(small.merge(small).merge(small).merge(small).norm(), 2.0 * f64::MIN_POSITIVE);
     assert_eq!(
         (ScaledSumSq::ZERO.merge(big).norm(), big.merge(ScaledSumSq::ZERO).norm()),
         (big.norm(), big.norm())

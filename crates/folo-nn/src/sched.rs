@@ -469,44 +469,32 @@ mod tests {
     fn mk_group(name: &str, lr: f64, mom: f64) -> ParamGroup {
         ParamGroup::new(name, vec![("w".into(), Tensor::zeros([1]))]).lr(lr).momentum(mom)
     }
-
     fn sched(kind: DecayKind, epochs: u64, spe: u64, lrf: f64, w: u64) -> LrSchedule {
         LrSchedule::with_warmup_iters(kind, epochs, spe, lrf, w, 0.0, 0.8).unwrap()
     }
-
     fn assert_round_trip(s: &LrSchedule, must_contain: &[&str]) {
         let json = serde_json::to_string(s.contract()).unwrap();
-        for needle in must_contain {
-            assert!(json.contains(needle), "missing {needle} in {json}");
-        }
+        assert!(must_contain.iter().all(|n| json.contains(n)), "{json}");
         assert_eq!(LrSchedule::from_contract(serde_json::from_str(&json).unwrap()).unwrap(), *s);
     }
 
     #[test]
-    fn the_factor_ends_at_lrf() {
-        let (lrf, group) = (0.01, mk_group("decay", 0.01, 0.9));
+    fn linear_cosine_warmup_effective_lf_and_validation() {
+        let (lrf, lr0) = (0.01, 0.01);
+        let (decay, bias) = (mk_group("decay", lr0, 0.937), mk_group("bias", lr0, 0.937));
         for kind in [DecayKind::Linear, DecayKind::Cosine, DecayKind::Wsd] {
-            for (epochs, spe) in [(2, 1), (1, 3), (10, 13)] {
-                let s = LrSchedule::new(kind, epochs, spe, lrf, 0.0, 0.0, 0.8).unwrap();
+            for (e, spe) in [(2, 1), (1, 3), (10, 13)] {
+                let s = LrSchedule::new(kind, e, spe, lrf, 0.0, 0.0, 0.8).unwrap();
                 let total = s.total_iters();
-                assert!(
-                    (s.lf(total - 1) - lrf).abs() < 1e-15 && s.lf(total) == s.lf(total - 1),
-                    "{kind:?} T={total}"
-                );
+                assert!((s.lf(total - 1) - lrf).abs() < 1e-15 && s.lf(total) == s.lf(total - 1));
                 let mut c = s.contract().clone();
                 c.step = total;
-                assert!(LrSchedule::from_contract(c).unwrap().lr_at(total, &group) >= 0.01 * lrf - 1e-18);
+                assert!(LrSchedule::from_contract(c).unwrap().lr_at(total, &decay) >= lr0 * lrf - 1e-18);
             }
         }
-    }
-
-    #[test]
-    fn docs_model_10_4() {
-        let nb = 800usize.div_ceil(16);
-        let acc = crate::optim::accumulate_steps(64, 16);
-        let spe = nb.div_ceil(acc) as u64;
-        assert_eq!((nb, acc, spe), (50, 4, 13));
-        let s = LrSchedule::new(DecayKind::Linear, 30, spe, 0.01, 3.0, 0.1, 0.8).unwrap();
+        let spe = 800usize.div_ceil(16).div_ceil(crate::optim::accumulate_steps(64, 16)) as u64;
+        assert_eq!(spe, 13);
+        let s = LrSchedule::new(DecayKind::Linear, 30, spe, lrf, 3.0, 0.1, 0.8).unwrap();
         assert_eq!((s.total_iters(), s.warmup_iters()), (390, 100));
         for ((we, e, s_pe), want) in [
             ((0.0, 30, 13), 0),
@@ -527,12 +515,8 @@ mod tests {
             ),
             (12, warmup_iters(3.0, 100, 4), 0)
         );
-
-        let lr0 = 0.01;
-        let (decay, bias) = (mk_group("decay", lr0, 0.937), mk_group("bias", lr0, 0.937));
-        let lf = |t: f64| (1.0 - t / 389.0) * (1.0 - 0.01) + 0.01;
         for t in [0u64, 50, 99, 100, 389] {
-            let target = lr0 * lf(t as f64);
+            let target = lr0 * ((1.0 - t as f64 / 389.0) * 0.99 + 0.01);
             let (wd, wb, wm) = if t < 100 {
                 let f = t as f64 / 100.0;
                 (target * f, 0.1 + (target - 0.1) * f, 0.8 + (0.937 - 0.8) * f)
@@ -542,33 +526,28 @@ mod tests {
             assert!(
                 (s.lr_at(t, &decay) - wd).abs() < 1e-15
                     && (s.lr_at(t, &bias) - wb).abs() < 1e-15
-                    && (s.momentum_at(t, &decay) - wm).abs() < 1e-15,
-                "t={t}"
+                    && (s.momentum_at(t, &decay) - wm).abs() < 1e-15
             );
         }
         assert_eq!((s.lr_at(0, &decay), s.lr_at(0, &bias), s.lf(0)), (0.0, 0.1, 1.0));
-        assert!((s.lf(389) - 0.01).abs() < 1e-15);
-
-        let c = sched(DecayKind::Cosine, 10, 13, 0.01, 0);
+        let c = sched(DecayKind::Cosine, 10, 13, lrf, 0);
         assert_eq!((c.lf(0), c.lr_at(0, &decay)), (1.0, lr0));
         assert!(
-            (c.lf(129) - 0.01).abs() < 1e-15
+            (c.lf(129) - lrf).abs() < 1e-15
                 && (c.lf(64) - (0.01 + 0.99 * cos_decay(64.0 / 129.0))).abs() < 1e-15
         );
-        let one = LrSchedule::new(DecayKind::Linear, 1, 1, 0.01, 3.0, 0.1, 0.8).unwrap();
+        let one = LrSchedule::new(DecayKind::Linear, 1, 1, lrf, 3.0, 0.1, 0.8).unwrap();
         assert_eq!((one.warmup_iters(), one.lr_at(0, &decay)), (0, lr0));
-    }
 
-    #[test]
-    fn malformed_contracts_are_errors() {
-        let good =
-            LrSchedule::new(DecayKind::Linear, 10, 13, 0.01, 3.0, 0.1, 0.8).unwrap().contract().clone();
-        let bad = |f: &dyn Fn(&mut SchedContract)| {
-            let mut c = good.clone();
-            f(&mut c);
-            LrSchedule::from_contract(c).unwrap_err().to_string()
-        };
-        for (f, needle) in [
+        for kind in [DecayKind::Linear, DecayKind::Cosine, DecayKind::Wsd, DecayKind::Polynomial] {
+            let es = LrSchedule::with_warmup_iters(kind, 10, 10, lrf, 20, 0.1, 0.8).unwrap();
+            assert_eq!(es.effective_lf(0), 0.0);
+            assert!((0..100).all(|t| (es.effective_lf(t) - es.lr_at(t, &decay) / lr0).abs() < 1e-14));
+            assert!((20..100).all(|t| es.effective_lf(t) == es.lf(t)));
+        }
+
+        let good = LrSchedule::new(DecayKind::Linear, 10, 13, lrf, 3.0, 0.1, 0.8).unwrap().contract().clone();
+        for (mut_fn, needle) in [
             (
                 &(|c: &mut SchedContract| (c.epochs, c.steps_per_epoch) = (u64::MAX, 2))
                     as &dyn Fn(&mut SchedContract),
@@ -583,17 +562,21 @@ mod tests {
             (&|c| c.restart_period = Some(10), "cosine_restarts"),
             (&|c| c.restart_mult = Some(2), "cosine_restarts"),
         ] {
-            assert!(bad(f).contains(needle), "missing `{needle}`");
+            let mut bad = good.clone();
+            mut_fn(&mut bad);
+            assert!(
+                LrSchedule::from_contract(bad).unwrap_err().to_string().contains(needle),
+                "missing `{needle}`"
+            );
         }
         assert_eq!(warmup_iters(3.0, u64::MAX, u64::MAX), u64::MAX);
-        assert!(LrSchedule::new(DecayKind::Linear, u64::MAX, 2, 0.01, 3.0, 0.1, 0.8).is_err());
-
-        let wsd = sched(DecayKind::Wsd, 10, 10, 0.01, 0);
+        assert!(LrSchedule::new(DecayKind::Linear, u64::MAX, 2, lrf, 3.0, 0.1, 0.8).is_err());
+        let wsd = sched(DecayKind::Wsd, 10, 10, lrf, 0);
         for df in [0.0, -0.1, 1.1, f64::NAN, f64::INFINITY] {
             assert!(wsd.clone().with_wsd(df, WsdTail::Linear).is_err());
         }
         assert!(wsd.with_restarts(10, 2).is_err());
-        let sgdr = sched(DecayKind::CosineRestarts, 10, 10, 0.01, 0);
+        let sgdr = sched(DecayKind::CosineRestarts, 10, 10, lrf, 0);
         assert!(
             sgdr.clone().with_restarts(0, 1).is_err()
                 && sgdr.clone().with_restarts(10, 0).is_err()
@@ -602,36 +585,37 @@ mod tests {
     }
 
     #[test]
-    fn wsd_plateau_tails_and_contract_round_trip() {
+    fn wsd_and_cosine_restarts_schedules() {
         let lrf = 0.01;
         let s = LrSchedule::with_warmup_iters(DecayKind::Wsd, 101, 1, lrf, 10, 0.1, 0.8).unwrap();
         let decay_g = mk_group("decay", 0.01, 0.9);
         assert!(s.lr_at(0, &decay_g) == 0.0 && (s.lr_at(5, &decay_g) - 0.005).abs() < 1e-15);
-        for t in 10..=80 {
-            assert!(s.lf(t) == 1.0 && (s.lr_at(t, &decay_g) - 0.01).abs() < 1e-15, "plateau t={t}");
-        }
+        assert!((10..=80).all(|t| s.lf(t) == 1.0 && (s.lr_at(t, &decay_g) - 0.01).abs() < 1e-15));
         assert!((s.lf(90) - 0.505).abs() < 1e-14 && (s.lf(100) - lrf).abs() < 1e-15 && s.lf(101) == lrf);
-
         for (tail, mid) in
             [(WsdTail::Linear, 0.5), (WsdTail::Cosine, 0.5), (WsdTail::Sqrt, 1.0 - 0.5f64.sqrt())]
         {
             let st = s.clone().with_wsd(0.2, tail).unwrap();
-            assert!((1..=101).all(|t| st.lf(t) <= st.lf(t - 1) + 1e-15), "{tail:?} non-monotonic");
-            assert!(st.lf(80) == 1.0 && (st.lf(100) - lrf).abs() < 1e-15);
-            assert!((st.lf(90) - (lrf + (1.0 - lrf) * mid)).abs() < 1e-14, "{tail:?} mid");
-        }
-
-        let lin = sched(DecayKind::Linear, 10, 13, lrf, 0);
-        let wsd_lin = sched(DecayKind::Wsd, 10, 13, lrf, 0).with_wsd(1.0, WsdTail::Linear).unwrap();
-        let cos = sched(DecayKind::Cosine, 10, 13, lrf, 0);
-        let wsd_cos = sched(DecayKind::Wsd, 10, 13, lrf, 0).with_wsd(1.0, WsdTail::Cosine).unwrap();
-        for t in 0..=130 {
+            assert!((1..=101).all(|t| st.lf(t) <= st.lf(t - 1) + 1e-15));
             assert!(
-                (wsd_lin.lf(t) - lin.lf(t)).abs() < 1e-15 && (wsd_cos.lf(t) - cos.lf(t)).abs() < 1e-15,
-                "t={t}"
+                st.lf(80) == 1.0
+                    && (st.lf(100) - lrf).abs() < 1e-15
+                    && (st.lf(90) - (lrf + (1.0 - lrf) * mid)).abs() < 1e-14
             );
         }
-
+        let (lin, wsd_lin) = (
+            sched(DecayKind::Linear, 10, 13, lrf, 0),
+            sched(DecayKind::Wsd, 10, 13, lrf, 0).with_wsd(1.0, WsdTail::Linear).unwrap(),
+        );
+        let (cos, wsd_cos) = (
+            sched(DecayKind::Cosine, 10, 13, lrf, 0),
+            sched(DecayKind::Wsd, 10, 13, lrf, 0).with_wsd(1.0, WsdTail::Cosine).unwrap(),
+        );
+        assert!(
+            (0..=130)
+                .all(|t| (wsd_lin.lf(t) - lin.lf(t)).abs() < 1e-15
+                    && (wsd_cos.lf(t) - cos.lf(t)).abs() < 1e-15)
+        );
         let tiny = sched(DecayKind::Wsd, 10, 1, lrf, 0).with_wsd(1e-17, WsdTail::Linear).unwrap();
         assert_eq!((tiny.lf(8), tiny.lf(9), sched(DecayKind::Wsd, 1, 1, lrf, 0).lf(0)), (1.0, lrf, 1.0));
         let long_w = sched(DecayKind::Wsd, 101, 1, lrf, 90);
@@ -643,65 +627,45 @@ mod tests {
         );
         let all_w = sched(DecayKind::Wsd, 10, 1, lrf, 10);
         assert_eq!((all_w.lf(9), all_w.lf(10)), (1.0, 1.0));
-
         let legacy = r#"{"type":"linear","unit":"iteration","epochs":10,"steps_per_epoch":13,"lrf":0.01,"warmup_iters":0,"warmup_bias_lr":0.0,"warmup_momentum":0.8,"step":0}"#;
         assert_eq!(LrSchedule::from_contract(serde_json::from_str(legacy).unwrap()).unwrap(), lin);
         let lin_json = serde_json::to_string(lin.contract()).unwrap();
         assert!(!lin_json.contains("decay_fraction") && !lin_json.contains("restart_period"));
         assert_round_trip(&wsd_cos, &[r#""type":"wsd""#, r#""wsd_tail":"cosine""#]);
-    }
 
-    #[test]
-    fn cosine_restarts_cycles_mult_warmup_and_json() {
-        let lrf = 0.01;
-        let cos = sched(DecayKind::Cosine, 10, 10, lrf, 0);
         let sgdr1 = sched(DecayKind::CosineRestarts, 10, 10, lrf, 0).with_restarts(100, 1).unwrap();
-        assert!((0..=100).all(|t| (sgdr1.lf(t) - cos.lf(t)).abs() < 1e-15));
-
+        let cos10 = sched(DecayKind::Cosine, 10, 10, lrf, 0);
+        assert!((0..=100).all(|t| (sgdr1.lf(t) - cos10.lf(t)).abs() < 1e-15));
         let def = sched(DecayKind::CosineRestarts, 9, 10, lrf, 0);
         assert!([0u64, 30, 60].iter().all(|&s| def.lf(s) == 1.0 && (def.lf(s + 29) - lrf).abs() < 1e-15));
-
         let p1 = sched(DecayKind::CosineRestarts, 10, 1, 2.0, 0).with_restarts(1, 2).unwrap();
         assert!(p1.lf(0) == 1.0 && p1.lf(1) == 1.0 && (p1.lf(2) - 2.0).abs() < 1e-15);
         let max_lrf = sched(DecayKind::CosineRestarts, 10, 1, f64::MAX, 0).with_restarts(5, 1).unwrap();
         assert_eq!((max_lrf.lf(0), max_lrf.lf(4)), (1.0, f64::MAX));
-
         let eq = LrSchedule::with_warmup_iters(DecayKind::CosineRestarts, 10, 10, lrf, 10, 0.1, 0.8)
             .unwrap()
             .with_restarts(30, 1)
             .unwrap();
         assert!((0..10).all(|t| eq.lf(t) == 1.0) && eq.lf(100) == eq.lf(99));
         assert!([10u64, 40, 70].iter().all(|&s| eq.lf(s) == 1.0 && (eq.lf(s + 29) - lrf).abs() < 1e-15));
-
         let geo = sched(DecayKind::CosineRestarts, 7, 10, lrf, 0).with_restarts(10, 2).unwrap();
         assert!(
             [(0, 9), (10, 29), (30, 69)]
                 .iter()
                 .all(|&(a, b)| geo.lf(a) == 1.0 && (geo.lf(b) - lrf).abs() < 1e-15)
+                && geo.lf(70) == geo.lf(69)
         );
-        assert_eq!(geo.lf(70), geo.lf(69));
-
-        let huge = sched(DecayKind::CosineRestarts, 1 << 40, 1, lrf, 0).with_restarts(10, 2).unwrap();
-        let v = huge.lf((1 << 40) - 1);
+        let v = sched(DecayKind::CosineRestarts, 1 << 40, 1, lrf, 0)
+            .with_restarts(10, 2)
+            .unwrap()
+            .lf((1 << 40) - 1);
         assert!(v.is_finite() && (lrf..=1.0).contains(&v));
-
-        let (all_w, one) =
+        let (aw, o1) =
             (sched(DecayKind::CosineRestarts, 5, 1, lrf, 5), sched(DecayKind::CosineRestarts, 1, 1, lrf, 0));
-        assert_eq!((all_w.lf(0), all_w.lf(5), one.lf(0), one.lf(1)), (1.0, 1.0, 1.0, 1.0));
+        assert_eq!((aw.lf(0), aw.lf(5), o1.lf(0), o1.lf(1)), (1.0, 1.0, 1.0, 1.0));
         assert_round_trip(
             &geo,
             &[r#""type":"cosine_restarts""#, r#""restart_period":10"#, r#""restart_mult":2"#],
         );
-    }
-
-    #[test]
-    fn effective_lf_ramps_during_warmup_and_matches_lf_after() {
-        let (lr0, decay) = (0.01, mk_group("decay", 0.01, 0.937));
-        for kind in [DecayKind::Linear, DecayKind::Cosine, DecayKind::Wsd, DecayKind::Polynomial] {
-            let s = LrSchedule::with_warmup_iters(kind, 10, 10, 0.01, 20, 0.1, 0.8).unwrap();
-            assert_eq!(s.effective_lf(0), 0.0, "{kind:?} t=0");
-            assert!((0..100).all(|t| (s.effective_lf(t) - s.lr_at(t, &decay) / lr0).abs() < 1e-14));
-            assert!((20..100).all(|t| s.effective_lf(t) == s.lf(t)));
-        }
     }
 }

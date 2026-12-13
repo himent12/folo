@@ -305,6 +305,26 @@ pub(crate) fn depthwise_mask(params: &[(String, Tensor)], pred: impl Fn(&str) ->
     if mask.iter().any(|&b| b) { mask } else { Vec::new() }
 }
 
+pub(crate) fn check_optim_contract_fields(c: &OptimContract, err: impl Fn(String) -> Error) -> Result<()> {
+    for (field, present, allowed) in [
+        ("musgd", c.musgd.is_some(), OptimKind::MuSgd),
+        ("muon_ortho", c.muon_ortho.is_some(), OptimKind::MuSgd),
+        ("muon_geo", c.muon_geo.is_some(), OptimKind::MuSgd),
+        ("param_steps", !c.param_steps.is_empty(), OptimKind::AdamW),
+    ] {
+        if present && c.kind != allowed {
+            return Err(err(format!("folo.optim: a `{}` contract cannot have `{field}`", c.kind.as_str())));
+        }
+    }
+    if !c.muon_depthwise.is_empty() && (c.kind != OptimKind::MuSgd || c.muon_geo != Some(MuonGeoMode::Geo)) {
+        return Err(err(
+            "folo.optim: `muon_depthwise` is only valid on a `musgd` contract with `muon_geo: \"geo\"`"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 fn apply_group_contract<O: Optimizer + ?Sized>(o: &mut O, c: &OptimContract) -> Result<()> {
     let kind = o.kind();
     if c.kind != kind {
@@ -314,25 +334,7 @@ fn apply_group_contract<O: Optimizer + ?Sized>(o: &mut O, c: &OptimContract) -> 
             kind.as_str()
         )));
     }
-    for (field, present, allowed) in [
-        ("musgd", c.musgd.is_some(), OptimKind::MuSgd),
-        ("muon_ortho", c.muon_ortho.is_some(), OptimKind::MuSgd),
-        ("muon_geo", c.muon_geo.is_some(), OptimKind::MuSgd),
-        ("param_steps", !c.param_steps.is_empty(), OptimKind::AdamW),
-    ] {
-        if present && kind != allowed {
-            return Err(Error::Load(format!(
-                "folo.optim: a `{}` contract cannot have `{field}`",
-                kind.as_str()
-            )));
-        }
-    }
-    if !c.muon_depthwise.is_empty() && (kind != OptimKind::MuSgd || c.muon_geo != Some(MuonGeoMode::Geo)) {
-        return Err(Error::Load(
-            "folo.optim: `muon_depthwise` is only valid on a `musgd` contract with `muon_geo: \"geo\"`"
-                .into(),
-        ));
-    }
+    check_optim_contract_fields(c, Error::Load)?;
     check_param_sets(o.groups(), &c.groups)?;
     if !c.muon_depthwise.is_empty() {
         let mut seen = HashSet::with_capacity(c.muon_depthwise.len());
@@ -602,20 +604,14 @@ impl StandardGroups {
         let (mut bn_ids, mut dw_ids) = (HashSet::new(), HashSet::new());
         let mut note = |m: &dyn Module| {
             let any = m as &dyn std::any::Any;
-            if let Some(bn) = any.downcast_ref::<BatchNorm2d>() {
-                bn_ids.insert(bn.weight.id());
-            } else if let Some(gn) = any.downcast_ref::<crate::GroupNorm>() {
-                if let Some(w) = &gn.weight {
-                    bn_ids.insert(w.id());
-                }
-            } else if let Some(ln) = any.downcast_ref::<crate::LayerNorm>() {
-                if let Some(w) = &ln.weight {
-                    bn_ids.insert(w.id());
-                }
-            } else if let Some(rn) = any.downcast_ref::<crate::RmsNorm>() {
-                if let Some(w) = &rn.weight {
-                    bn_ids.insert(w.id());
-                }
+            let norm_w = any
+                .downcast_ref::<BatchNorm2d>()
+                .map(|m| &m.weight)
+                .or_else(|| any.downcast_ref::<crate::GroupNorm>().and_then(|m| m.weight.as_ref()))
+                .or_else(|| any.downcast_ref::<crate::LayerNorm>().and_then(|m| m.weight.as_ref()))
+                .or_else(|| any.downcast_ref::<crate::RmsNorm>().and_then(|m| m.weight.as_ref()));
+            if let Some(w) = norm_w {
+                bn_ids.insert(w.id());
             } else if let Some(conv) = any.downcast_ref::<crate::Conv2d>() {
                 let c = conv.config();
                 if c.groups > 1 && c.groups == c.in_channels && c.groups == c.out_channels {

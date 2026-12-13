@@ -9,8 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ortho::{MuonGeoMode, MuonOrtho, NS_EPS, muon_scale, muon_scale_geo, orthogonalize_many_geo};
 use super::simd::{
-    BIG_THRESH, DOWN_SCALE, axpby_slice, muon_dw_polar_fused_slice, muon_dw_polar_step_slice,
-    muon_momentum_nesterov_slice,
+    axpby_slice, muon_dw_polar_fused_slice, muon_dw_polar_step_slice, muon_momentum_nesterov_slice,
 };
 use super::{
     GradRef, GradSource, OptimContract, OptimKind, Optimizer, PAR_THRESHOLD, ParamGroup, Sgd,
@@ -251,59 +250,72 @@ impl MuSgd {
                 dws.extend_from_slice(&a.dws);
                 gr.extend(a.gs.iter().map(GradRef::as_tensor));
             }
-            let (mu, nesterov) = (active[0].mu, active[0].nesterov);
-            axpby_many(&bs, &gr, mu, 1.0 - mu)?;
-            if muon_fused_with_scales(&ps, &bs, &gr, &scales, &dws, mu, nesterov, step_lr, self.ortho)? {
+            let cfg = MuonStepCfg {
+                mu: active[0].mu,
+                nesterov: active[0].nesterov,
+                lr: step_lr,
+                ortho: self.ortho,
+                geo: self.geo,
+            };
+            axpby_many(&bs, &gr, cfg.mu, 1.0 - cfg.mu)?;
+            if muon_fused_with_scales(&ps, &bs, &gr, &scales, &dws, cfg)? {
                 return Ok(());
             }
             for a in &active {
-                muon_step_tensor_ops(
-                    &a.ps, &a.bs, &a.gs, &a.dws, a.mu, a.nesterov, a.lr, self.ortho, self.geo,
-                )?;
+                let c = MuonStepCfg {
+                    mu: a.mu,
+                    nesterov: a.nesterov,
+                    lr: a.lr,
+                    ortho: self.ortho,
+                    geo: self.geo,
+                };
+                muon_step_tensor_ops(&a.ps, &a.bs, &a.gs, &a.dws, c)?;
             }
             return Ok(());
         }
         for a in &active {
+            let c =
+                MuonStepCfg { mu: a.mu, nesterov: a.nesterov, lr: a.lr, ortho: self.ortho, geo: self.geo };
             if a.ps.iter().all(|p| p.device().is_cpu()) {
-                muon_step_cpu(&a.ps, &a.bs, &a.gs, &a.dws, a.mu, a.nesterov, a.lr, self.ortho, self.geo)?;
+                muon_step_cpu(&a.ps, &a.bs, &a.gs, &a.dws, c)?;
                 continue;
             }
             let gr: Vec<&Tensor> = a.gs.iter().map(GradRef::as_tensor).collect();
-            axpby_many(&a.bs, &gr, a.mu, 1.0 - a.mu)?;
+            axpby_many(&a.bs, &gr, c.mu, 1.0 - c.mu)?;
             let scales: Vec<f32> = a.ps.iter().zip(&a.dws).map(|(p, &dw)| scale_of(p, dw)).collect();
-            if !muon_fused_with_scales(
-                &a.ps, &a.bs, &gr, &scales, &a.dws, a.mu, a.nesterov, a.lr, self.ortho,
-            )? {
-                muon_step_tensor_ops(
-                    &a.ps, &a.bs, &a.gs, &a.dws, a.mu, a.nesterov, a.lr, self.ortho, self.geo,
-                )?;
+            if !muon_fused_with_scales(&a.ps, &a.bs, &gr, &scales, &a.dws, c)? {
+                muon_step_tensor_ops(&a.ps, &a.bs, &a.gs, &a.dws, c)?;
             }
         }
         Ok(())
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn muon_step_cpu(
-    ps: &[&Tensor],
-    bs: &[&Tensor],
-    gs: &[GradRef<'_>],
-    dws: &[bool],
+#[derive(Clone, Copy)]
+struct MuonStepCfg {
     mu: f32,
     nesterov: bool,
     lr: f32,
     ortho: MuonOrtho,
     geo: MuonGeoMode,
+}
+
+fn muon_step_cpu(
+    ps: &[&Tensor],
+    bs: &[&Tensor],
+    gs: &[GradRef<'_>],
+    dws: &[bool],
+    c: MuonStepCfg,
 ) -> Result<()> {
     use rayon::prelude::*;
 
-    let one_minus_mu = 1.0 - mu;
+    let one_minus_mu = 1.0 - c.mu;
     let (all_written_unique, grad_clean) =
         check_aliasing(ps.iter().copied().chain(bs.iter().copied()), gs.iter().map(GradRef::as_tensor));
     if !grad_clean {
         let gr: Vec<&Tensor> = gs.iter().map(GradRef::as_tensor).collect();
-        axpby_many(bs, &gr, mu, one_minus_mu)?;
-        return muon_step_tensor_ops(ps, bs, gs, dws, mu, nesterov, lr, ortho, geo);
+        axpby_many(bs, &gr, c.mu, one_minus_mu)?;
+        return muon_step_tensor_ops(ps, bs, gs, dws, c);
     }
     let is_fast = |i: usize| cpu_fast_disjoint(&[ps[i], bs[i]], gs[i].as_tensor());
     let total_numel: usize = ps.iter().map(|p| p.numel()).sum();
@@ -317,18 +329,20 @@ fn muon_step_cpu(
             g.with_f32_slice(|gs| {
                 b.update_f32(|bs| {
                     p.update_f32(|ps| {
-                        muon_dw_polar_fused_slice(ps, bs, gs, rows, cols, mu, nesterov, lr, NS_EPS)
+                        muon_dw_polar_fused_slice(ps, bs, gs, rows, cols, c.mu, c.nesterov, c.lr, NS_EPS)
                     })
                 })
             })???;
             return Ok(None);
         }
-        if nesterov {
+        if c.nesterov {
             let mut u_vec = vec![0.0f32; p.numel()];
-            g.with_f32_slice(|gs| b.update_f32(|bs| muon_momentum_nesterov_slice(bs, gs, &mut u_vec, mu)))??;
+            g.with_f32_slice(|gs| {
+                b.update_f32(|bs| muon_momentum_nesterov_slice(bs, gs, &mut u_vec, c.mu))
+            })??;
             Ok(Some((p, Tensor::from_vec(u_vec, p.shape().clone())?)))
         } else {
-            g.with_f32_slice(|gs| b.update_f32(|bs| axpby_slice(bs, gs, mu, one_minus_mu)))??;
+            g.with_f32_slice(|gs| b.update_f32(|bs| axpby_slice(bs, gs, c.mu, one_minus_mu)))??;
             Ok(Some((p, b.clone())))
         }
     };
@@ -356,26 +370,16 @@ fn muon_step_cpu(
                     mat_us.push(u);
                 }
             } else {
-                axpby_many(&[bs[i]], &[gs[i].as_tensor()], mu, one_minus_mu)?;
-                muon_step_tensor_ops(
-                    &[ps[i]],
-                    &[bs[i]],
-                    std::slice::from_ref(&gs[i]),
-                    &[dws[i]],
-                    mu,
-                    nesterov,
-                    lr,
-                    ortho,
-                    geo,
-                )?;
+                axpby_many(&[bs[i]], &[gs[i].as_tensor()], c.mu, one_minus_mu)?;
+                muon_step_tensor_ops(&[ps[i]], &[bs[i]], std::slice::from_ref(&gs[i]), &[dws[i]], c)?;
             }
         }
     }
     if mat_ps.is_empty() {
         return Ok(());
     }
-    let os = orthogonalize_many_geo(&mat_us, ortho, geo)?;
-    axpby_many(&mat_ps, &os.iter().collect::<Vec<_>>(), 1.0, -lr)
+    let os = orthogonalize_many_geo(&mat_us, c.ortho, c.geo)?;
+    axpby_many(&mat_ps, &os.iter().collect::<Vec<_>>(), 1.0, -c.lr)
 }
 
 fn muon_dw_step_tensor(p: &Tensor, u: &Tensor, lr: f32) -> Result<()> {
@@ -388,8 +392,11 @@ fn muon_dw_step_tensor(p: &Tensor, u: &Tensor, lr: f32) -> Result<()> {
     let mut o_cpu = vec![0.0f32; u_cpu.len()];
     for r in 0..rows {
         let row = &u_cpu[r * cols..(r + 1) * cols];
-        let sc_big =
-            if row.iter().fold(0.0f32, |m, &v| m.max(v.abs())) > BIG_THRESH { DOWN_SCALE } else { 1.0 };
+        let sc_big = if row.iter().fold(0.0f32, |m, &v| m.max(v.abs())) > crate::optim::simd::BIG_THRESH {
+            crate::optim::simd::DOWN_SCALE
+        } else {
+            1.0
+        };
         let sq = row.iter().fold(0.0f32, |acc, &v| {
             let vs = if sc_big != 1.0 { v * sc_big } else { v };
             acc + vs * vs
@@ -403,22 +410,17 @@ fn muon_dw_step_tensor(p: &Tensor, u: &Tensor, lr: f32) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn muon_step_tensor_ops(
     ps: &[&Tensor],
     bs: &[&Tensor],
     gs: &[GradRef<'_>],
     dws: &[bool],
-    mu: f32,
-    nesterov: bool,
-    lr: f32,
-    ortho: MuonOrtho,
-    geo: MuonGeoMode,
+    c: MuonStepCfg,
 ) -> Result<()> {
-    let us = if nesterov {
+    let us = if c.nesterov {
         let us =
-            gs.iter().map(|x| x.as_tensor().mul_scalar(1.0 - mu)).collect::<folo_core::Result<Vec<_>>>()?;
-        axpby_many(&us.iter().collect::<Vec<_>>(), bs, 1.0, mu)?;
+            gs.iter().map(|x| x.as_tensor().mul_scalar(1.0 - c.mu)).collect::<folo_core::Result<Vec<_>>>()?;
+        axpby_many(&us.iter().collect::<Vec<_>>(), bs, 1.0, c.mu)?;
         us
     } else {
         bs.iter().map(|b| b.mul_scalar(1.0)).collect::<folo_core::Result<Vec<_>>>()?
@@ -426,7 +428,7 @@ fn muon_step_tensor_ops(
     let (mut mat_ps, mut mat_us) = (Vec::new(), Vec::new());
     for ((&p, u), &dw) in ps.iter().zip(us).zip(dws) {
         if dw {
-            muon_dw_step_tensor(p, &u, lr)?;
+            muon_dw_step_tensor(p, &u, c.lr)?;
         } else {
             mat_ps.push(p);
             mat_us.push(u);
@@ -435,29 +437,25 @@ fn muon_step_tensor_ops(
     if mat_ps.is_empty() {
         return Ok(());
     }
-    let os = orthogonalize_many_geo(&mat_us, ortho, geo)?;
-    axpby_many(&mat_ps, &os.iter().collect::<Vec<_>>(), 1.0, -lr)
+    let os = orthogonalize_many_geo(&mat_us, c.ortho, c.geo)?;
+    axpby_many(&mat_ps, &os.iter().collect::<Vec<_>>(), 1.0, -c.lr)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn muon_fused_with_scales(
     ps: &[&Tensor],
     bs: &[&Tensor],
     gs: &[&Tensor],
     scales: &[f32],
     dws: &[bool],
-    mu: f32,
-    nesterov: bool,
-    lr: f32,
-    ortho: MuonOrtho,
+    c: MuonStepCfg,
 ) -> Result<bool> {
     if ps.iter().all(|p| p.device().is_cpu()) {
         return Ok(false);
     }
-    let settings = if let Some(cs9) = ortho.cs9_schedule() {
-        MuonSettings::from_cs9(mu, nesterov, cs9, NS_EPS, lr)
+    let settings = if let Some(cs9) = c.ortho.cs9_schedule() {
+        MuonSettings::from_cs9(c.mu, c.nesterov, cs9, NS_EPS, c.lr)
     } else {
-        MuonSettings::from_schedule(mu, nesterov, ortho.schedule(), ortho.schatten4(), NS_EPS, lr)
+        MuonSettings::from_schedule(c.mu, c.nesterov, c.ortho.schedule(), c.ortho.schatten4(), NS_EPS, c.lr)
     };
     Ok(Tensor::muon_step_many_geo_(ps, bs, gs, scales, dws, &settings)?)
 }
@@ -612,5 +610,21 @@ impl Optimizer for MuSgd {
             b.copy_from(&t.to_device(b.device())?)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dw_fallback_preserves_scalar_left_to_right_reduction_bits() {
+        // Non-contiguous [1, 1, 3, 3] view forces the fallback path in muon_dw_step_tensor.
+        let p = Tensor::zeros([1, 1, 3, 3]).transpose(2, 3).unwrap();
+        let mut row = [2.0f32.powi(-12); 9];
+        row[0] = 1.0;
+        let u = Tensor::from_slice(&row, [1, 1, 3, 3]).unwrap();
+        muon_dw_step_tensor(&p, &u, 1.0).unwrap();
+        assert_eq!(p.to_vec::<f32>().unwrap()[0].to_bits(), 0xbf7f_fffe);
     }
 }

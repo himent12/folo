@@ -27,3 +27,10 @@ pub use norm::{GROUP_NORM_EPS, GroupNorm, LAYER_NORM_EPS, LayerNorm, RMS_NORM_EP
 pub use rnn::{DEFAULT_NORM_GRU_UPDATE_BIAS, GRUCell, NormGRUCell};
 pub use rope::{ROPE_DEFAULT_BASE, RoPE, RoPE2d};
 pub use simple::{Activation, Concat, Identity, Linear, MaxPool2d, PixelShuffle, PixelUnshuffle, Upsample};
+
+pub(crate) fn match_dtype(
+    t: &folo_core::Tensor,
+    target: folo_core::DType,
+) -> crate::Result<folo_core::Tensor> {
+    if t.dtype() == target { Ok(t.clone()) } else { Ok(t.to_dtype(target)?) }
+}

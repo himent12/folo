@@ -23,8 +23,7 @@ fn writer_output_parses_as_plain_safetensors() {
     save_weights(&path, &meta(FileKind::Weights, 3), &model).unwrap();
     let p = parse_independently(&std::fs::read(&path).unwrap());
 
-    assert_eq!((8 + p.header_len) % 8, 0, "data section is 8-aligned");
-    assert_eq!(p.raw_header[0], b'{');
+    assert_eq!(((8 + p.header_len) % 8, p.raw_header[0]), (0, b'{'));
     let trimmed = p.raw_header.iter().rposition(|&b| b != b' ').unwrap();
     assert_eq!(p.raw_header[trimmed], b'}');
 
@@ -46,7 +45,7 @@ fn writer_output_parses_as_plain_safetensors() {
     let names: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
     let mut sorted = names.clone();
     sorted.sort();
-    assert_eq!(names, sorted, "all F32, so name order");
+    assert_eq!(names, sorted);
     let mut cursor = 0;
     let by_name: BTreeMap<String, Tensor> =
         model.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
@@ -55,13 +54,11 @@ fn writer_output_parses_as_plain_safetensors() {
         assert_eq!(e["dtype"], "F32");
         let off: Vec<usize> =
             e["data_offsets"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
-        assert_eq!(off[0], cursor);
-        cursor = off[1];
         let shape: Vec<usize> =
             e["shape"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
-        let t = &by_name[name];
-        assert_eq!(shape, t.dims());
-        assert_eq!(le_f32(&p.data[off[0]..off[1]]), t.to_vec::<f32>().unwrap(), "{name}");
+        assert_eq!((off[0], shape), (cursor, by_name[name].dims().to_vec()));
+        assert_eq!(le_f32(&p.data[off[0]..off[1]]), by_name[name].to_vec::<f32>().unwrap(), "{name}");
+        cursor = off[1];
     }
     assert_eq!(cursor, p.data.len());
 
@@ -70,15 +67,14 @@ fn writer_output_parses_as_plain_safetensors() {
         .unwrap()
         .load(&back, &LoadOptions::strict(Purpose::Training).with_classes(classes(3)))
         .unwrap();
-    assert_eq!(r.loaded.len(), by_name.len());
-    assert!(r.skipped.is_empty() && r.missing.is_empty());
+    assert!(r.loaded.len() == by_name.len() && r.skipped.is_empty() && r.missing.is_empty());
     assert_eq!(state_bits(&back), state_bits(&model));
 }
 
 fn hand_built(with_meta: bool) -> Vec<u8> {
     let mut data = vec![7u8, 8, 9];
-    for v in [f16::from_f32(2.0), f16::from_f32(0.5), f16::from_f32(-1.25)] {
-        data.extend(v.to_bits().to_le_bytes());
+    for v in [2.0f32, 0.5, -1.25] {
+        data.extend(f16::from_f32(v).to_bits().to_le_bytes());
     }
     let mut md = meta(FileKind::Weights, 1).to_map();
     md.extend([
@@ -86,10 +82,13 @@ fn hand_built(with_meta: bool) -> Vec<u8> {
         ("folo.future_key".into(), "kept".into()),
         ("other.tool".into(), "ignored".into()),
     ]);
-    let md_json = serde_json::to_string(&md).unwrap();
     let header = format!(
         r#"{{"c.weight":{{"dtype":"F16","shape":[1,2,1,1],"data_offsets":[5,9]}},{}"__note":{{"dtype":"U8","shape":[3],"data_offsets":[0,3]}},"c.bias":{{"dtype":"F16","shape":[1],"data_offsets":[3,5]}}}}"#,
-        if with_meta { format!(r#""__metadata__":{md_json},"#) } else { String::new() }
+        if with_meta {
+            format!(r#""__metadata__":{},"#, serde_json::to_string(&md).unwrap())
+        } else {
+            String::new()
+        }
     );
     let mut out = (header.len() as u64).to_le_bytes().to_vec();
     out.extend_from_slice(header.as_bytes());
@@ -102,15 +101,22 @@ fn reads_a_hand_built_safetensors_blob() {
     let tiny =
         || Sequential::new().push_named("c", Conv2d::new(Conv2dConfig::new(2, 1, 1), &mut Rng::seed(1)));
     let f = ModelFile::from_bytes(hand_built(true)).unwrap();
-    assert_eq!(f.metadata().dtype, FloatDType::F16);
-    assert_eq!(f.metadata().extra.get("folo.future_key").map(String::as_str), Some("kept"));
-    assert_eq!(f.warnings().len(), 1, "{:?}", f.warnings());
+    assert_eq!(
+        (
+            f.metadata().dtype,
+            f.metadata().extra.get("folo.future_key").map(String::as_str),
+            f.warnings().len()
+        ),
+        (FloatDType::F16, Some("kept"), 1)
+    );
     let m = tiny();
     let r = f.load_for_inference(&m).unwrap();
     assert_eq!((r.source, r.loaded.as_slice()), (Source::Model, &["c.weight".into(), "c.bias".into()][..]));
     let c = m.named_parameters();
-    assert_eq!(c[0].1.to_vec::<f32>().unwrap(), [0.5, -1.25]);
-    assert_eq!(c[1].1.to_vec::<f32>().unwrap(), [2.0]);
+    assert_eq!(
+        (c[0].1.to_vec::<f32>().unwrap(), c[1].1.to_vec::<f32>().unwrap()),
+        (vec![0.5, -1.25], vec![2.0])
+    );
 
     let plain = hand_built(false);
     assert!(safetensors::Container::parse(&plain).is_ok());
@@ -138,11 +144,12 @@ fn strict_and_partial_loading() {
     let mut swapped = classes(3);
     swapped.swap(0, 1);
     let same = net(3, &mut Rng::seed(4));
-    let e = f
-        .load(&same, &LoadOptions::strict(Purpose::Training).with_classes(swapped.clone()))
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("partial"), "{e}");
+    assert!(
+        f.load(&same, &LoadOptions::strict(Purpose::Training).with_classes(swapped.clone()))
+            .unwrap_err()
+            .to_string()
+            .contains("partial")
+    );
     assert_ne!(state_bits(&same), state_bits(&src));
 
     let out_w = |m: &Sequential| {
@@ -150,21 +157,27 @@ fn strict_and_partial_loading() {
     };
     let before = out_w(&same);
     let r = f.load(&same, &LoadOptions::partial(Purpose::Training).with_classes(swapped)).unwrap();
-    let skipped: Vec<_> = r.skipped.iter().map(|s| (s.name.as_str(), &s.reason)).collect();
     assert_eq!(
-        skipped,
+        r.skipped.iter().map(|s| (s.name.as_str(), &s.reason)).collect::<Vec<_>>(),
         [
             ("head.cls.p3.out.bias", &SkipReason::ClassMismatch),
             ("head.cls.p3.out.weight", &SkipReason::ClassMismatch)
         ]
     );
-    assert_eq!(r.missing, ["head.cls.p3.out.weight", "head.cls.p3.out.bias"]);
-    assert_eq!(before, out_w(&same));
-    assert_eq!(r.loaded.len(), src.named_tensors().len() - 2);
+    assert_eq!(
+        (r.missing.as_slice(), before, r.loaded.len()),
+        (
+            &["head.cls.p3.out.weight".into(), "head.cls.p3.out.bias".into()][..],
+            out_w(&same),
+            src.named_tensors().len() - 2
+        )
+    );
 
     let r = f.load(&other, &LoadOptions::partial(Purpose::Training)).unwrap();
-    assert!(r.skipped.iter().all(|s| matches!(s.reason, SkipReason::ShapeMismatch { .. })));
-    assert_eq!(r.skipped.len(), 2);
+    assert!(
+        r.skipped.len() == 2
+            && r.skipped.iter().all(|s| matches!(s.reason, SkipReason::ShapeMismatch { .. }))
+    );
 
     let bigger = Sequential::new()
         .push_named(
@@ -200,8 +213,10 @@ fn export_fuses_and_matches_unfused_eval() {
         src.export(&out, dtype).unwrap();
         let f = ModelFile::open(&out).unwrap();
         assert!(f.metadata().fused && f.metadata().dtype == dtype && f.metadata().kind == FileKind::Weights);
-        assert!(f.names(Namespace::Model).iter().all(|n| !n.contains(".bn.")));
-        assert!(f.info("backbone.stem.conv.bias").is_some());
+        assert!(
+            f.names(Namespace::Model).iter().all(|n| !n.contains(".bn."))
+                && f.info("backbone.stem.conv.bias").is_some()
+        );
         let fused = net_fused(3, &mut Rng::seed(6));
         fused.eval();
         assert!(
@@ -220,28 +235,30 @@ fn export_fuses_and_matches_unfused_eval() {
     for (n, t) in fused_t {
         assert_eq!(bits(&t), bits(&f.tensor(&n).unwrap()), "{n}");
     }
-}
 
-#[test]
-fn root_block_export_fuses_and_loads_into_new_fused() {
-    let mut rng = Rng::seed(8);
+    // Root ConvBnAct block export + stray BN error.
     let blk = ConvBnAct::new(3, 4, 3, 1, 1, Activation::Silu, &mut rng);
     for _ in 0..2 {
         blk.forward(&Tensor::randn([2, 3, 6, 6], 0.5, 2.0, &mut rng)).unwrap();
     }
     blk.eval();
-    let x = Tensor::randn([1, 3, 6, 6], 0.0, 1.0, &mut rng);
-    let want = blk.forward(&x).unwrap().to_vec::<f32>().unwrap();
-    let path = tmp("root-block.folo");
-    export_module(&path, &meta(FileKind::Weights, 3), &blk, FloatDType::F32).unwrap();
-    let f = ModelFile::open(&path).unwrap();
-    assert_eq!(f.names(Namespace::Model), ["conv.bias", "conv.weight"]);
-    let fused = ConvBnAct::new_fused(3, 4, 3, 1, 1, Activation::Silu, &mut Rng::seed(9));
-    f.load_for_inference(&fused).unwrap();
-    assert_max_diff(&fused.forward(&x).unwrap().to_vec::<f32>().unwrap(), &want, 1e-5, "root block");
-    let stray = vec![
-        ("conv.weight".to_string(), Tensor::ones([1, 1, 1, 1])),
-        ("bn.running_mean".to_string(), Tensor::zeros([1])),
-    ];
-    assert!(fuse_bn_tensors(stray, BN_EPS).is_err());
+    let bx = Tensor::randn([1, 3, 6, 6], 0.0, 1.0, &mut rng);
+    let bwant = blk.forward(&bx).unwrap().to_vec::<f32>().unwrap();
+    let rpath = dir.join("root-block.folo");
+    export_module(&rpath, &meta(FileKind::Weights, 3), &blk, FloatDType::F32).unwrap();
+    let rf = ModelFile::open(&rpath).unwrap();
+    assert_eq!(rf.names(Namespace::Model), ["conv.bias", "conv.weight"]);
+    let bfused = ConvBnAct::new_fused(3, 4, 3, 1, 1, Activation::Silu, &mut Rng::seed(9));
+    rf.load_for_inference(&bfused).unwrap();
+    assert_max_diff(&bfused.forward(&bx).unwrap().to_vec::<f32>().unwrap(), &bwant, 1e-5, "root block");
+    assert!(
+        fuse_bn_tensors(
+            vec![
+                ("conv.weight".into(), Tensor::ones([1, 1, 1, 1])),
+                ("bn.running_mean".into(), Tensor::zeros([1]))
+            ],
+            BN_EPS
+        )
+        .is_err()
+    );
 }

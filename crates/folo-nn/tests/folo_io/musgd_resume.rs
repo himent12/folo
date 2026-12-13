@@ -15,7 +15,7 @@ use crate::{
 };
 
 #[test]
-fn musgd_weights_resume_through_the_checkpoint() {
+fn musgd_weights_and_polar_geo_resume_through_checkpoint() {
     let w = MuSgdWeights { muon: 0.5, sgd: 0.5 };
     let path = tmp("resume-musgd-weights.folo");
     let ((map, tensors), _) = assert_resume_exact(
@@ -26,7 +26,6 @@ fn musgd_weights_resume_through_the_checkpoint() {
         |_| assert_eq!(optim_json(&path)["musgd"], serde_json::json!({ "muon": 0.5, "sgd": 0.5 })),
         |b, _| assert_eq!(b.opt.contract().musgd, Some(w)),
     );
-
     let dpath = tmp("resume-musgd-default.folo");
     save(&new_run(OptimKind::MuSgd, 11), &dpath);
     assert!(optim_json(&dpath).get("musgd").is_none());
@@ -41,7 +40,6 @@ fn musgd_weights_resume_through_the_checkpoint() {
         legacy.resume(&c.model, c.opt.as_mut(), Some(&mut c.ema), Some(classes(3))).unwrap();
         assert_eq!(c.opt.contract().musgd, want);
     }
-
     assert_optim_err(
         &map,
         &tensors,
@@ -57,58 +55,23 @@ fn musgd_weights_resume_through_the_checkpoint() {
         |o| o["musgd"] = serde_json::json!({ "muon": -1.0, "sgd": 0.5 }),
         "weights",
     );
-}
 
-#[test]
-fn musgd_polar_ortho_resumes_through_the_checkpoint() {
+    // Polar4, Polar5, and legacy Ns5 resume.
     let new_ortho = |seed: u64, ortho: MuonOrtho| -> Run {
         let mut r = new_run(OptimKind::MuSgd, seed);
         r.opt =
             Box::new(MuSgd::with_ortho(boosted_groups(&r.model), MuSgdWeights::default(), ortho).unwrap());
         r
     };
-
-    let path = tmp("resume-musgd-polar4.folo");
-    let ((map, tensors), _) = assert_resume_exact(
+    let p4path = tmp("resume-musgd-polar4.folo");
+    let ((p4map, p4tensors), _) = assert_resume_exact(
         &mut new_run(OptimKind::MuSgd, 21),
         &mut new_ortho(88, MuonOrtho::Ns5),
-        &path,
+        &p4path,
         "Polar4",
-        |_| assert_eq!(optim_json(&path)["muon_ortho"], "polar4"),
+        |_| assert_eq!(optim_json(&p4path)["muon_ortho"], "polar4"),
         |b, _| assert_eq!(b.opt.contract().muon_ortho, Some(MuonOrtho::Polar4)),
     );
-
-    // Legacy Ns5 + synthetic pre-Polar `folo.train` variants.
-    let mut leg = new_ortho(22, MuonOrtho::Ns5);
-    train_steps(&mut leg, 3);
-    let dpath = tmp("resume-musgd-ns5.folo");
-    save(&leg, &dpath);
-    let (leg_map, leg_tensors) =
-        with_parts(&leg, |p| checkpoint_contents(&meta(FileKind::Checkpoint, 3), p).unwrap());
-    assert!(optim_json(&dpath).get("muon_ortho").is_none());
-    let mut cases: Vec<(&str, ModelFile)> = vec![("saved ns5", ModelFile::open(&dpath).unwrap())];
-    for (label, tj) in [
-        (
-            "pre-polar train with musgd without ortho",
-            serde_json::json!({ "epochs": 2, "batch": 2, "musgd": { "muon": 0.2, "sgd": 1.0, "cls_lr": 3.0 } }),
-        ),
-        ("pre-polar train without musgd", serde_json::json!({ "epochs": 2, "batch": 2 })),
-    ] {
-        let mut m = leg_map.clone();
-        m.insert("folo.train".into(), tj.to_string());
-        cases.push((label, rewrite(&m, &leg_tensors).unwrap()));
-    }
-    train_steps(&mut leg, 3);
-    let want_ns5 = snapshot(&leg);
-    for (label, f) in cases {
-        let mut b_leg = new_run(OptimKind::MuSgd, 89);
-        assert_eq!(f.checkpoint().unwrap().optim.muon_ortho, None, "{label}");
-        resume_run(f, &mut b_leg);
-        assert_eq!(b_leg.opt.contract().muon_ortho, None, "{label}");
-        train_steps(&mut b_leg, 3);
-        assert_snapshots_eq(&snapshot(&b_leg), &want_ns5, label);
-    }
-
     let p5path = tmp("resume-musgd-polar5.folo");
     assert_resume_exact(
         &mut new_ortho(23, MuonOrtho::Polar5),
@@ -116,9 +79,39 @@ fn musgd_polar_ortho_resumes_through_the_checkpoint() {
         &p5path,
         "Polar5",
         |_| assert_eq!(optim_json(&p5path)["muon_ortho"], "polar5"),
-        |b5, _| assert_eq!(b5.opt.contract().muon_ortho, Some(MuonOrtho::Polar5)),
+        |b, _| assert_eq!(b.opt.contract().muon_ortho, Some(MuonOrtho::Polar5)),
     );
-    assert_optim_err(&map, &tensors, |o| o["type"] = "sgd".into(), "muon_ortho");
+    assert_optim_err(&p4map, &p4tensors, |o| o["type"] = "sgd".into(), "muon_ortho");
+
+    let mut leg = new_ortho(22, MuonOrtho::Ns5);
+    train_steps(&mut leg, 3);
+    let npath = tmp("resume-musgd-ns5.folo");
+    save(&leg, &npath);
+    let (lmap, ltensors) =
+        with_parts(&leg, |p| checkpoint_contents(&meta(FileKind::Checkpoint, 3), p).unwrap());
+    assert!(optim_json(&npath).get("muon_ortho").is_none());
+    let mut cases = vec![("saved ns5", ModelFile::open(&npath).unwrap())];
+    for (lbl, tj) in [
+        (
+            "pre-polar with musgd",
+            serde_json::json!({ "epochs": 2, "batch": 2, "musgd": { "muon": 0.2, "sgd": 1.0, "cls_lr": 3.0 } }),
+        ),
+        ("pre-polar plain", serde_json::json!({ "epochs": 2, "batch": 2 })),
+    ] {
+        let mut m = lmap.clone();
+        m.insert("folo.train".into(), tj.to_string());
+        cases.push((lbl, rewrite(&m, &ltensors).unwrap()));
+    }
+    train_steps(&mut leg, 3);
+    let want_ns5 = snapshot(&leg);
+    for (lbl, f) in cases {
+        let mut b = new_run(OptimKind::MuSgd, 89);
+        assert_eq!(f.checkpoint().unwrap().optim.muon_ortho, None, "{lbl}");
+        resume_run(f, &mut b);
+        assert_eq!(b.opt.contract().muon_ortho, None, "{lbl}");
+        train_steps(&mut b, 3);
+        assert_snapshots_eq(&snapshot(&b), &want_ns5, lbl);
+    }
 
     // Conv-GeoMuon (`muon_geo: "geo"` + `muon_depthwise`).
     let net_geo = |rng: &mut Rng| -> Sequential {
@@ -133,46 +126,46 @@ fn musgd_polar_ortho_resumes_through_the_checkpoint() {
             )
             .push_named("head", Sequential::new().push_named("cls", Sequential::new().push_named("p3", p3)))
     };
-    let build_geo_run = |seed: u64, geo: MuonGeoMode, plain_groups: bool| -> Run {
+    let mk_geo = |seed: u64, geo: MuonGeoMode, plain: bool| -> Run {
         let mut init = Rng::seed(seed);
         let model = net_geo(&mut init);
         perturb(&model, &mut init);
         let ema = ModelEma::new(net_geo(&mut Rng::seed(seed + 100)), &model).unwrap();
-        let mut groups = boosted_groups(&model);
-        if plain_groups {
-            groups = groups
-                .into_iter()
-                .map(|g| {
-                    ParamGroup::new(g.name, g.params)
-                        .lr(g.lr)
-                        .momentum(g.momentum)
-                        .weight_decay(g.weight_decay)
-                })
-                .collect();
+        let mut gs = boosted_groups(&model);
+        if plain {
+            gs.iter_mut().for_each(|g| g.depthwise.clear());
         }
-        let opt = Box::new(
-            MuSgd::with_ortho_and_geo(groups, MuSgdWeights::default(), MuonOrtho::Polar4, geo).unwrap(),
-        );
-        let acc = GradAccumulator::new(&model.parameters());
-        let rng = RngState { seed, streams: [("data".to_string(), Rng::seed(seed ^ 0xda7a))].into() };
-        Run { model, opt, sched: default_sched(), ema, acc, rng }
+        let opt =
+            Box::new(MuSgd::with_ortho_and_geo(gs, MuSgdWeights::default(), MuonOrtho::Polar4, geo).unwrap());
+        Run {
+            acc: GradAccumulator::new(&model.parameters()),
+            model,
+            opt,
+            sched: default_sched(),
+            ema,
+            rng: RngState { seed, streams: [("data".into(), Rng::seed(seed ^ 0xda7a))].into() },
+        }
     };
 
-    let bad_g = ParamGroup::new(
-        "decay",
-        vec![(
-            "dw.weight".into(),
-            Tensor::randn([4, 1, 3, 3], 0.0, 0.1, &mut Rng::seed(25)).requires_grad_(),
-        )],
-    )
-    .with_depthwise(vec![true, false]);
-    assert!(MuSgd::new(vec![bad_g]).is_err());
+    assert!(
+        MuSgd::new(vec![
+            ParamGroup::new(
+                "decay",
+                vec![(
+                    "dw.weight".into(),
+                    Tensor::randn([4, 1, 3, 3], 0.0, 0.1, &mut Rng::seed(25)).requires_grad_()
+                )]
+            )
+            .with_depthwise(vec![true, false])
+        ])
+        .is_err()
+    );
 
-    let mut geo_run = build_geo_run(24, MuonGeoMode::Geo, false);
+    let mut geo_run = mk_geo(24, MuonGeoMode::Geo, false);
     let gpath = tmp("resume-musgd-geo.folo");
     let ((gmap, gtensors), want_geo) = assert_resume_exact(
         &mut geo_run,
-        &mut build_geo_run(91, MuonGeoMode::Legacy, true),
+        &mut mk_geo(91, MuonGeoMode::Legacy, true),
         &gpath,
         "Conv-GeoMuon",
         |_| {
@@ -182,26 +175,21 @@ fn musgd_polar_ortho_resumes_through_the_checkpoint() {
                 (&serde_json::json!("geo"), &serde_json::json!(["head.cls.p3.dw0.weight"]))
             );
             assert!(
-                optim_json(&path).get("muon_geo").is_none()
-                    && optim_json(&path).get("muon_depthwise").is_none()
+                optim_json(&p4path).get("muon_geo").is_none()
+                    && optim_json(&p4path).get("muon_depthwise").is_none()
             );
         },
         |bg, _| {
-            assert_eq!(bg.opt.contract().muon_geo, Some(MuonGeoMode::Geo));
-            assert_eq!(bg.opt.contract().muon_depthwise, vec!["head.cls.p3.dw0.weight".to_string()]);
+            assert_eq!(
+                (bg.opt.contract().muon_geo, bg.opt.contract().muon_depthwise),
+                (Some(MuonGeoMode::Geo), vec!["head.cls.p3.dw0.weight".into()])
+            )
         },
     );
 
-    // Non-depthwise / rank-2 weights in `muon_depthwise` rejected everywhere.
     let mut bad_c = geo_run.opt.contract();
     bad_c.muon_depthwise = vec!["head.cls.p3.tall.conv.weight".into()];
     assert!(geo_run.opt.apply_contract(&bad_c).is_err());
-    assert_optim_err(
-        &gmap,
-        &gtensors,
-        |o| o["muon_depthwise"] = serde_json::json!(["head.cls.p3.tall.conv.weight"]),
-        "depthwise conv weight",
-    );
 
     let lin = Tensor::randn([8, 4], 0.0, 0.1, &mut Rng::seed(26)).requires_grad_();
     let mut opt = MuSgd::with_ortho_and_geo(
@@ -211,9 +199,9 @@ fn musgd_polar_ortho_resumes_through_the_checkpoint() {
         MuonGeoMode::Geo,
     )
     .unwrap();
-    let mut bad_c = opt.contract();
-    bad_c.muon_depthwise = vec!["fc.weight".into()];
-    assert!(opt.apply_contract(&bad_c).is_err());
+    let mut bc = opt.contract();
+    bc.muon_depthwise = vec!["fc.weight".into()];
+    assert!(opt.apply_contract(&bc).is_err());
     let bad_dw = ParamGroup::new("decay", vec![("fc.weight".into(), lin)]).with_depthwise(vec![true]);
     assert!(
         MuSgd::with_ortho_and_geo(
@@ -234,13 +222,13 @@ fn musgd_polar_ortho_resumes_through_the_checkpoint() {
     assert!(leg_opt.set_geo_mode(MuonGeoMode::Geo).is_err() && leg_opt.geo_mode() == MuonGeoMode::Legacy);
 
     for (geo, plain) in [(MuonGeoMode::Legacy, false), (MuonGeoMode::Geo, true)] {
-        let mut alt = build_geo_run(24, geo, plain);
+        let mut alt = mk_geo(24, geo, plain);
         train_steps(&mut alt, 6);
         assert_ne!(snapshot(&alt), want_geo);
     }
 
     // Legacy checkpoint resume preserves model-derived depthwise masks when switching to Geo.
-    let mut leg_src = build_geo_run(24, MuonGeoMode::Legacy, false);
+    let mut leg_src = mk_geo(24, MuonGeoMode::Legacy, false);
     train_steps(&mut leg_src, 3);
     let lpath = tmp("resume-musgd-legacy-dw.folo");
     save(&leg_src, &lpath);
@@ -257,34 +245,35 @@ fn musgd_polar_ortho_resumes_through_the_checkpoint() {
     opt.set_geo_mode(MuonGeoMode::Geo).unwrap();
     assert_eq!(opt.contract().muon_depthwise, vec!["head.cls.p3.dw0.weight".to_string()]);
 
-    assert_optim_err(
-        &gmap,
-        &gtensors,
-        |o| {
-            o["type"] = "sgd".into();
-            o.as_object_mut().unwrap().remove("muon_ortho");
-            o.as_object_mut().unwrap().remove("muon_depthwise");
-        },
-        "muon_geo",
-    );
-    assert_optim_err(
-        &gmap,
-        &gtensors,
-        |o| {
-            o.as_object_mut().unwrap().remove("muon_geo");
-        },
-        "muon_depthwise",
-    );
-    assert_optim_err(
-        &gmap,
-        &gtensors,
-        |o| o["muon_depthwise"] = serde_json::json!(["head.cls.p3.dw0.weight", "head.cls.p3.dw0.weight"]),
-        "duplicate",
-    );
-    assert_optim_err(
-        &gmap,
-        &gtensors,
-        |o| o["muon_depthwise"] = serde_json::json!(["head.cls.p3.dw0.bias"]),
-        "muon_depthwise",
-    );
+    for (patch, needle) in [
+        (
+            &(|o: &mut serde_json::Value| {
+                o["muon_depthwise"] = serde_json::json!(["head.cls.p3.tall.conv.weight"])
+            }) as &dyn Fn(&mut serde_json::Value),
+            "depthwise conv weight",
+        ),
+        (
+            &|o| {
+                o["type"] = "sgd".into();
+                o.as_object_mut().unwrap().remove("muon_ortho");
+                o.as_object_mut().unwrap().remove("muon_depthwise");
+            },
+            "muon_geo",
+        ),
+        (
+            &|o| {
+                o.as_object_mut().unwrap().remove("muon_geo");
+            },
+            "muon_depthwise",
+        ),
+        (
+            &|o| {
+                o["muon_depthwise"] = serde_json::json!(["head.cls.p3.dw0.weight", "head.cls.p3.dw0.weight"])
+            },
+            "duplicate",
+        ),
+        (&|o| o["muon_depthwise"] = serde_json::json!(["head.cls.p3.dw0.bias"]), "muon_depthwise"),
+    ] {
+        assert_optim_err(&gmap, &gtensors, patch, needle);
+    }
 }

@@ -303,7 +303,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn overflow_skips_and_backs_off() {
+    fn grad_scaler_backoff_growth_bounds_and_serde() {
         let mut s = GradScaler::new();
         assert!((0..5).all(|_| s.update(false) == ScaleUpdate::Kept) && s.growth_tracker() == 5);
         assert_eq!(
@@ -315,66 +315,63 @@ mod tests {
             (ScaleUpdate::BackedOff, 16384.0, 2, 2)
         );
         assert_eq!((s.update(false), s.skipped_steps(), s.skip_streak()), (ScaleUpdate::Kept, 2, 0));
-    }
 
-    #[test]
-    fn grows_after_the_interval_of_finite_steps() {
-        let mut s = GradScaler::with_options(8.0, 2.0, 0.5, 3).unwrap();
+        let mut g = GradScaler::with_options(8.0, 2.0, 0.5, 3).unwrap();
         assert_eq!(
-            [s.update(false), s.update(false), s.update(false)],
+            [g.update(false), g.update(false), g.update(false)],
             [ScaleUpdate::Kept, ScaleUpdate::Kept, ScaleUpdate::Grew]
         );
-        assert_eq!((s.scale(), s.growth_tracker(), s.update(true)), (16.0, 0, ScaleUpdate::BackedOff));
-        assert_eq!([s.update(false), s.update(false)], [ScaleUpdate::Kept; 2]);
-        assert_eq!((s.scale(), s.update(false), s.scale()), (8.0, ScaleUpdate::Grew, 16.0));
+        assert_eq!((g.scale(), g.growth_tracker(), g.update(true)), (16.0, 0, ScaleUpdate::BackedOff));
+        assert_eq!([g.update(false), g.update(false)], [ScaleUpdate::Kept; 2]);
+        assert_eq!((g.scale(), g.update(false), g.scale()), (8.0, ScaleUpdate::Grew, 16.0));
         let mut d = GradScaler::new();
-        let grew = (0..2000).filter(|_| d.update(false) == ScaleUpdate::Grew).count();
-        assert_eq!((grew, d.scale(), d.growth_tracker()), (1, 131072.0, 0));
-    }
+        assert_eq!(
+            (
+                (0..2000).filter(|_| d.update(false) == ScaleUpdate::Grew).count(),
+                d.scale(),
+                d.growth_tracker()
+            ),
+            (1, 131072.0, 0)
+        );
 
-    #[test]
-    fn the_scale_stays_a_usable_f32() {
         let p = |e: i32| 2f64.powi(e);
         assert_eq!((MAX_SCALE, MIN_SCALE), (p(126), p(-126)));
         assert!(usable_scale(p(126)) && usable_scale(p(-126)) && usable_scale(1.0));
         assert!(
             !usable_scale(p(127)) && !usable_scale(p(128)) && !usable_scale(p(-127)) && !usable_scale(0.0)
         );
-        let mut s = GradScaler::with_options(p(125), 2.0, 0.5, 1).unwrap();
+        let mut hi = GradScaler::with_options(p(125), 2.0, 0.5, 1).unwrap();
         assert_eq!(
-            (s.update(false), s.scale(), s.update(false), s.scale()),
+            (hi.update(false), hi.scale(), hi.update(false), hi.scale()),
             (ScaleUpdate::Grew, p(126), ScaleUpdate::Kept, p(126))
         );
-        assert!(((s.scale() as f32) * s.inv_scale() - 1.0).abs() < 1e-6 && s.inv_scale().is_normal());
-        let mut s = GradScaler::with_options(p(-126), 2.0, 0.5, 1).unwrap();
-        assert_eq!((s.update(true), s.scale(), s.skipped_steps()), (ScaleUpdate::BackedOff, p(-126), 1));
+        assert!(((hi.scale() as f32) * hi.inv_scale() - 1.0).abs() < 1e-6 && hi.inv_scale().is_normal());
+        let mut lo = GradScaler::with_options(p(-126), 2.0, 0.5, 1).unwrap();
+        assert_eq!((lo.update(true), lo.scale(), lo.skipped_steps()), (ScaleUpdate::BackedOff, p(-126), 1));
         for bad in [p(127), p(128), f64::MAX, f64::INFINITY, p(-127)] {
-            assert!(GradScaler::with_options(bad, 2.0, 0.5, 1).is_err(), "{bad:e}");
+            assert!(GradScaler::with_options(bad, 2.0, 0.5, 1).is_err());
             assert!(
                 GradScaler::from_contract(&AmpContract { scale: bad, ..GradScaler::new().contract() })
                     .is_err()
             );
         }
-    }
 
-    #[test]
-    fn contract_round_trips_exactly() {
-        let mut s = GradScaler::new();
+        let mut rt = GradScaler::new();
         for i in 0..37 {
-            s.update(i % 11 == 3);
+            rt.update(i % 11 == 3);
         }
-        let back = GradScaler::from_json(&s.to_json()).unwrap();
+        let back = GradScaler::from_json(&rt.to_json()).unwrap();
         assert_eq!(
             (&back, back.scale().to_bits(), back.skip_streak()),
-            (&s, s.scale().to_bits(), s.skip_streak())
+            (&rt, rt.scale().to_bits(), rt.skip_streak())
         );
         assert!(GradScaler::from_json("{\"scale\": 1.0}").is_err());
         assert!(
-            GradScaler::from_contract(&AmpContract { growth_tracker: s.growth_interval(), ..s.contract() })
+            GradScaler::from_contract(&AmpContract { growth_tracker: rt.growth_interval(), ..rt.contract() })
                 .is_err()
         );
         assert!(
-            GradScaler::from_contract(&AmpContract { skip_streak: s.skipped_steps() + 1, ..s.contract() })
+            GradScaler::from_contract(&AmpContract { skip_streak: rt.skipped_steps() + 1, ..rt.contract() })
                 .is_err()
         );
         for (sc, gf, bf, gi) in

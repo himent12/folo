@@ -4,6 +4,7 @@
 use folo_core::rng::Rng;
 use folo_core::{DType, Tensor};
 
+use crate::layers::match_dtype;
 use crate::layers::norm::RmsNorm;
 use crate::layers::rope::{RoPE, RoPE2d};
 use crate::layers::simple::Linear;
@@ -348,32 +349,8 @@ impl MultiHeadAttention {
         }
         let rope2d_tabs = match rope2d {
             Some((r2, gh, gw)) => {
-                if hd != r2.head_dim() {
-                    return Err(Error::Invalid(format!(
-                        "RoPE2d::apply: head_dim mismatch (input {hd}, table {})",
-                        r2.head_dim()
-                    )));
-                }
-                if gh > r2.max_h() || gw > r2.max_w() {
-                    return Err(Error::Invalid(format!(
-                        "RoPE2d::apply: spatial grid {gh}x{gw} exceeds max {}x{}",
-                        r2.max_h(),
-                        r2.max_w()
-                    )));
-                }
-                if gh.checked_mul(gw) != Some(n) {
-                    return Err(Error::Invalid(format!(
-                        "RoPE2d::apply: sequence length {n} != h * w ({gh} * {gw})"
-                    )));
-                }
-                Some((
-                    r2.cos_h.narrow(0, 0, gh)?,
-                    r2.sin_h.narrow(0, 0, gh)?,
-                    r2.cos_w.narrow(0, 0, gw)?,
-                    r2.sin_w.narrow(0, 0, gw)?,
-                    gh,
-                    gw,
-                ))
+                let (ch, sh, cw, sw) = r2.slice_tables(hd, n, gh, gw)?;
+                Some((ch, sh, cw, sw, gh, gw))
             }
             None => None,
         };
@@ -422,14 +399,10 @@ impl MultiHeadAttention {
             {
                 q.matmul_scaled_as(&k_full.transpose(-2, -1)?, scale, DType::F32)?
             } else {
-                folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
-                    let q32 = if q.dtype() == DType::F32 { q.clone() } else { q.to_dtype(DType::F32)? };
-                    let k32 = if k_full.dtype() == DType::F32 {
-                        k_full.clone()
-                    } else {
-                        k_full.to_dtype(DType::F32)?
-                    };
-                    q32.mul_scalar(scale)?.matmul(&k32.transpose(-2, -1)?)
+                folo_core::with_autocast(false, || -> Result<Tensor> {
+                    Ok(match_dtype(&q, DType::F32)?
+                        .mul_scalar(scale)?
+                        .matmul(&match_dtype(&k_full, DType::F32)?.transpose(-2, -1)?)?)
                 })?
             };
             if self.config.causal && n > 1 {
@@ -437,15 +410,13 @@ impl MultiHeadAttention {
                 let neg_inf = Tensor::full_with([1], f32::NEG_INFINITY as f64, DType::F32, scores.device())?;
                 scores = future.where_cond(&neg_inf, &scores)?;
             }
-            let mask32 = if mask.dtype() == DType::F32 { mask.clone() } else { mask.to_dtype(DType::F32)? };
-            scores = scores.add(&mask32)?;
+            scores = scores.add(&match_dtype(mask, DType::F32)?)?;
             // Protect fully `-inf` query rows (e.g. padded queries) from producing NaN in softmax.
             let valid = scores.gt_scalar(f32::NEG_INFINITY)?;
             let has_valid = valid.sum(-1, true)?.gt_scalar(0.0)?;
             let zero = Tensor::zeros_with([1], DType::F32, scores.device())?;
             let safe_scores = has_valid.where_cond(&scores, &zero)?;
-            let attn = has_valid.where_cond(&safe_scores.softmax(-1)?, &zero)?;
-            let attn = if attn.dtype() == v_full.dtype() { attn } else { attn.to_dtype(v_full.dtype())? };
+            let attn = match_dtype(&has_valid.where_cond(&safe_scores.softmax(-1)?, &zero)?, v_full.dtype())?;
             attn.matmul(&v_full)?.transpose(1, 2)?.reshape([b, n, d])?
         } else {
             Tensor::flash_attn_with(&q, &k_full, &v_full, scale, self.config.causal, past_len, true)?

@@ -146,28 +146,10 @@ pub(crate) fn validate(file: &FoloFile) -> Result<CheckpointMeta> {
     );
     LrSchedule::from_contract(sched.clone()).map_err(|e| Error::Metadata(format!("folo.sched: {e}")))?;
 
-    for (present, field, want) in [
-        (optim.musgd.is_some(), "musgd", OptimKind::MuSgd),
-        (optim.muon_ortho.is_some(), "muon_ortho", OptimKind::MuSgd),
-        (optim.muon_geo.is_some(), "muon_geo", OptimKind::MuSgd),
-        (!optim.param_steps.is_empty(), "param_steps", OptimKind::AdamW),
-    ] {
-        ensure_err!(
-            !present || optim.kind == want,
-            Metadata,
-            "folo.optim: `{field}` on a `{}` contract",
-            optim.kind.as_str()
-        );
-    }
+    crate::optim::check_optim_contract_fields(&optim, Error::Metadata)?;
     if let Some(w) = &optim.musgd {
         w.validate().map_err(|e| Error::Metadata(format!("folo.optim: {e}")))?;
     }
-    ensure_err!(
-        optim.muon_depthwise.is_empty()
-            || (optim.kind == OptimKind::MuSgd && optim.muon_geo == Some(crate::optim::MuonGeoMode::Geo)),
-        Metadata,
-        "folo.optim: `muon_depthwise` is only valid on a `musgd` contract with `muon_geo: \"geo\"`"
-    );
 
     let model: BTreeSet<&str> = file.names(Namespace::Model).into_iter().collect();
     let (mut seen, mut muon_params) = (BTreeSet::new(), BTreeSet::new());

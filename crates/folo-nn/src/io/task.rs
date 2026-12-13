@@ -10,8 +10,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::meta::{
-    CHECKPOINT_KEYS, FORMAT_VERSION, FileKind, FloatDType, Metadata, parse_dtype, parse_format, parse_fused,
-    parse_kind,
+    FORMAT_VERSION, FileKind, FloatDType, Metadata, drop_checkpoint_keys, parse_dtype, parse_format,
+    parse_fused, parse_kind, write_optional_meta,
 };
 use super::{ensure_err, parse_json, to_json};
 use crate::{Error, Result};
@@ -267,16 +267,13 @@ impl CustomMetadata {
             ("folo.config".into(), to_json(&self.config)),
             ("folo.dtype".into(), self.dtype.as_str().into()),
         ]);
-        for (k, v) in [
-            ("folo.fused", self.fused.then(|| "true".into())),
-            ("folo.metrics", self.metrics.as_ref().map(to_json)),
-            ("folo.created", self.created.clone()),
-            ("folo.version", self.version.clone()),
-        ] {
-            if let Some(v) = v {
-                m.insert(k.into(), v);
-            }
-        }
+        write_optional_meta(
+            &mut m,
+            self.fused,
+            self.metrics.as_ref().map(to_json),
+            &self.created,
+            &self.version,
+        );
         m
     }
 
@@ -285,7 +282,7 @@ impl CustomMetadata {
         let mut m = self.clone();
         m.kind = FileKind::Weights;
         m.version = Some(env!("CARGO_PKG_VERSION").to_string());
-        m.extra.retain(|k, _| !CHECKPOINT_KEYS.contains(&k.as_str()));
+        drop_checkpoint_keys(&mut m.extra);
         m
     }
 }
@@ -299,28 +296,39 @@ pub enum FileMetadata {
     Custom(CustomMetadata),
 }
 
+macro_rules! delegate_meta {
+    ($( $(#[$attr:meta])* $vis:vis fn $name:ident(&self) -> $ret:ty { |$m:ident| $body:expr } )*) => {
+        $(
+            $(#[$attr])*
+            $vis fn $name(&self) -> $ret {
+                match self {
+                    Self::Detect($m) => $body,
+                    Self::Custom($m) => $body,
+                }
+            }
+        )*
+    };
+}
+
+macro_rules! delegate_meta_mut {
+    ($( $vis:vis fn $name:ident(&mut self, $arg:ident: $ty:ty) { |$m:ident| $body:expr } )*) => {
+        $(
+            $vis fn $name(&mut self, $arg: $ty) {
+                match self {
+                    Self::Detect($m) => $body,
+                    Self::Custom($m) => $body,
+                }
+            }
+        )*
+    };
+}
+
 impl FileMetadata {
     /// Parse and validate any `.folo` v1 `__metadata__` map, dispatching on `folo.task`.
     pub fn from_map(map: &BTreeMap<String, String>) -> Result<Self> {
         match map.get("folo.task").map(String::as_str) {
             None | Some("detect") => Metadata::from_map(map).map(Self::Detect),
             Some(_) => CustomMetadata::from_map(map).map(Self::Custom),
-        }
-    }
-
-    /// The `__metadata__` map to write.
-    pub fn to_map(&self) -> BTreeMap<String, String> {
-        match self {
-            Self::Detect(m) => m.to_map(),
-            Self::Custom(m) => m.to_map(),
-        }
-    }
-
-    /// Validate all invariants of the underlying metadata variant.
-    pub fn validate(&self) -> Result<()> {
-        match self {
-            Self::Detect(m) => m.validate(),
-            Self::Custom(m) => m.validate(),
         }
     }
 
@@ -340,46 +348,6 @@ impl FileMetadata {
         }
     }
 
-    /// `folo.kind`.
-    pub fn kind(&self) -> FileKind {
-        match self {
-            Self::Detect(m) => m.kind,
-            Self::Custom(m) => m.kind,
-        }
-    }
-
-    /// `folo.arch`.
-    pub fn arch(&self) -> &str {
-        match self {
-            Self::Detect(m) => &m.arch,
-            Self::Custom(m) => &m.arch,
-        }
-    }
-
-    /// `folo.fused`.
-    pub fn fused(&self) -> bool {
-        match self {
-            Self::Detect(m) => m.fused,
-            Self::Custom(m) => m.fused,
-        }
-    }
-
-    /// `folo.dtype`.
-    pub fn dtype(&self) -> FloatDType {
-        match self {
-            Self::Detect(m) => m.dtype,
-            Self::Custom(m) => m.dtype,
-        }
-    }
-
-    /// Unmodelled metadata keys (including checkpoint contracts and unknown `folo.*` keys).
-    pub fn extra(&self) -> &BTreeMap<String, String> {
-        match self {
-            Self::Detect(m) => &m.extra,
-            Self::Custom(m) => &m.extra,
-        }
-    }
-
     /// Detection metadata, if this file is a detection model.
     pub fn as_detect(&self) -> Option<&Metadata> {
         match self {
@@ -396,25 +364,27 @@ impl FileMetadata {
         }
     }
 
-    pub(crate) fn set_kind(&mut self, kind: FileKind) {
-        match self {
-            Self::Detect(m) => m.kind = kind,
-            Self::Custom(m) => m.kind = kind,
-        }
+    delegate_meta! {
+        /// The `__metadata__` map to write.
+        pub fn to_map(&self) -> BTreeMap<String, String> { |m| m.to_map() }
+        /// Validate all invariants of the underlying metadata variant.
+        pub fn validate(&self) -> Result<()> { |m| m.validate() }
+        /// `folo.kind`.
+        pub fn kind(&self) -> FileKind { |m| m.kind }
+        /// `folo.arch`.
+        pub fn arch(&self) -> &str { |m| &m.arch }
+        /// `folo.fused`.
+        pub fn fused(&self) -> bool { |m| m.fused }
+        /// `folo.dtype`.
+        pub fn dtype(&self) -> FloatDType { |m| m.dtype }
+        /// Unmodelled metadata keys (including checkpoint contracts and unknown `folo.*` keys).
+        pub fn extra(&self) -> &BTreeMap<String, String> { |m| &m.extra }
     }
 
-    pub(crate) fn set_fused(&mut self, fused: bool) {
-        match self {
-            Self::Detect(m) => m.fused = fused,
-            Self::Custom(m) => m.fused = fused,
-        }
-    }
-
-    pub(crate) fn set_dtype(&mut self, dtype: FloatDType) {
-        match self {
-            Self::Detect(m) => m.dtype = dtype,
-            Self::Custom(m) => m.dtype = dtype,
-        }
+    delegate_meta_mut! {
+        pub(crate) fn set_kind(&mut self, kind: FileKind) { |m| m.kind = kind }
+        pub(crate) fn set_fused(&mut self, fused: bool) { |m| m.fused = fused }
+        pub(crate) fn set_dtype(&mut self, dtype: FloatDType) { |m| m.dtype = dtype }
     }
 }
 

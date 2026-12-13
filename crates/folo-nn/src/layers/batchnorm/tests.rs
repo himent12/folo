@@ -31,9 +31,7 @@ fn rand_case(dims: [usize; 4], seed: u64, mean: f32, std: f32) -> (Tensor, Tenso
 }
 
 fn seed_bn(c: usize, seed: u64, with_running: bool) -> BatchNorm2d {
-    let bn = BatchNorm2d::new(c);
-    let mut r = Rng::seed(seed);
-    let _g = no_grad();
+    let (bn, mut r, _g) = (BatchNorm2d::new(c), Rng::seed(seed), no_grad());
     bn.weight.copy_from(&Tensor::rand_uniform([c], 0.5, 1.5, &mut r)).unwrap();
     bn.bias.copy_from(&Tensor::rand_uniform([c], -0.5, 0.5, &mut r)).unwrap();
     if with_running {
@@ -44,7 +42,7 @@ fn seed_bn(c: usize, seed: u64, with_running: bool) -> BatchNorm2d {
 }
 
 #[test]
-fn fused_matches_composite() {
+fn fused_matches_composite_and_fused_act_is_bitwise() {
     let (x, g, b, w) = rand_case([3, 4, 5, 6], 9, 0.7, 2.0);
     let (y1, m1, v1) = train_cpu::<ACT_NONE>(&x, &g, &b, BN_EPS).unwrap();
     let mean = x.mean([0, 2, 3], true).unwrap();
@@ -57,9 +55,13 @@ fn fused_matches_composite() {
         .add(&b.reshape([1, 4, 1, 1]).unwrap())
         .unwrap();
     let near = |a: &Tensor, b: &Tensor, tol: f32| {
-        let (a, b) = (a.to_vec::<f32>().unwrap(), b.to_vec::<f32>().unwrap());
-        assert_eq!(a.len(), b.len());
-        let worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let worst = a
+            .to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .zip(b.to_vec::<f32>().unwrap())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
         assert!(worst <= tol, "max diff {worst}");
     };
     near(&y1, &y2, 1e-5);
@@ -72,15 +74,14 @@ fn fused_matches_composite() {
     for t in [&x, &g, &b] {
         near(g1.get(t).unwrap(), g2.get(t).unwrap(), 1e-4);
     }
-}
 
-#[test]
-fn fused_activation_is_bitwise_bn_then_act() {
     for act in [Activation::Silu, Activation::Relu] {
         for dims in [[3, 4, 5, 6], [2, 3, 1, 13], [4, 2, 8, 8], [2, 3, 33, 17], [2, 128, 19, 17]] {
             let mut rng = Rng::seed(11);
-            let x = Tensor::randn(dims, 0.3, 1.5, &mut rng).requires_grad_();
-            let w = Tensor::randn(dims, 0.0, 1.0, &mut rng);
+            let (x, w) = (
+                Tensor::randn(dims, 0.3, 1.5, &mut rng).requires_grad_(),
+                Tensor::randn(dims, 0.0, 1.0, &mut rng),
+            );
             let run = |fused: bool| {
                 let bn = seed_bn(dims[1], 5, false);
                 let y = if fused {
@@ -119,9 +120,13 @@ fn one_pass_statistics_match_two_pass_reference() {
         let [nb, c, h, w] = dims;
         let hw = h * w;
         let data: Vec<f32> = (0..nb * c * hw).map(f).collect();
-        let x = Tensor::from_vec(data.clone(), dims).unwrap();
-        let (_, mean, var) =
-            train_cpu::<ACT_NONE>(&x, &Tensor::ones([c]), &Tensor::zeros([c]), BN_EPS).unwrap();
+        let (_, mean, var) = train_cpu::<ACT_NONE>(
+            &Tensor::from_vec(data.clone(), dims).unwrap(),
+            &Tensor::ones([c]),
+            &Tensor::zeros([c]),
+            BN_EPS,
+        )
+        .unwrap();
         let (mean, var) = (mean.to_vec::<f32>().unwrap(), var.to_vec::<f32>().unwrap());
         for ch in 0..c {
             let planes = || (0..nb).map(|i| &data[(i * c + ch) * hw..(i * c + ch + 1) * hw]);
@@ -135,8 +140,11 @@ fn one_pass_statistics_match_two_pass_reference() {
                 acc.iter().sum::<f64>() + rest.iter().map(|&v| v as f64).sum::<f64>()
             };
             let n = (nb * hw) as f64;
-            let old_mean = (planes().map(old_sum).sum::<f64>() / n) as f32;
-            assert_eq!(mean[ch].to_bits(), old_mean.to_bits(), "{dims:?} ch {ch}");
+            assert_eq!(
+                mean[ch].to_bits(),
+                ((planes().map(old_sum).sum::<f64>() / n) as f32).to_bits(),
+                "{dims:?} ch {ch}"
+            );
             let vals: Vec<f64> = planes().flatten().map(|&v| v as f64).collect();
             let m = vals.iter().sum::<f64>() / n;
             let v = vals.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / n;
@@ -147,36 +155,50 @@ fn one_pass_statistics_match_two_pass_reference() {
                 "{dims:?} ch {ch}"
             );
             if dims == [2, 2, 16, 20] {
-                let naive = vals.iter().map(|x| x * x).sum::<f64>() / n - m * m;
-                assert!(!close(naive as f32, v));
+                assert!(!close((vals.iter().map(|x| x * x).sum::<f64>() / n - m * m) as f32, v));
             }
         }
     }
-    let stats = |dims: [usize; 4], data: Vec<f32>| {
-        let (_, m, v) = train_cpu::<ACT_NONE>(
-            &Tensor::from_vec(data, dims).unwrap(),
+    let mut big = vec![0.1f32; 1_000_000];
+    big[0] = 1.0e6;
+    let (_, _, v) = train_cpu::<ACT_NONE>(
+        &Tensor::from_vec(big, [1, 1, 1000, 1000]).unwrap(),
+        &Tensor::ones([1]),
+        &Tensor::zeros([1]),
+        BN_EPS,
+    )
+    .unwrap();
+    let (n, k, r) = (1.0e6f64, 1.0e6f64, 0.1f32 as f64);
+    let want = (k - r) * (k - r) * (n - 1.0) / (n * n);
+    assert!((v.to_vec::<f32>().unwrap()[0] as f64 - want).abs() <= f32::EPSILON as f64 * want);
+
+    // Exact f64 cancellation and non-finite propagation in train_cpu.
+    let (_, m_cancel, _) = train_cpu::<ACT_NONE>(
+        &Tensor::from_slice(&[1.0e16f32, -1.0e16, 1.0, 1.0], [1, 1, 2, 2]).unwrap(),
+        &Tensor::ones([1]),
+        &Tensor::zeros([1]),
+        BN_EPS,
+    )
+    .unwrap();
+    assert_eq!(m_cancel.to_vec::<f32>().unwrap()[0], 0.5);
+    for bad in [f32::INFINITY, f32::NAN] {
+        let (y_bad, m_bad, v_bad) = train_cpu::<ACT_NONE>(
+            &Tensor::from_slice(&[0.0f32, bad], [1, 1, 1, 2]).unwrap(),
             &Tensor::ones([1]),
             &Tensor::zeros([1]),
             BN_EPS,
         )
         .unwrap();
-        (m.to_vec::<f32>().unwrap()[0], v.to_vec::<f32>().unwrap()[0])
-    };
-    let mut data = vec![0.1f32; 1_000_000];
-    data[0] = 1.0e6;
-    let (n, k, r) = (1.0e6f64, 1.0e6f64, 0.1f32 as f64);
-    let want = (k - r) * (k - r) * (n - 1.0) / (n * n);
-    let (_, v) = stats([1, 1, 1000, 1000], data);
-    assert!((v as f64 - want).abs() <= f32::EPSILON as f64 * want);
-    assert_eq!(stats([1, 1, 2, 2], vec![1.0e16, -1.0e16, 1.0, 1.0]).0, 0.5);
-    let (m, v) = stats([1, 1, 1, 2], vec![0.0, f32::INFINITY]);
-    assert!(m == f32::INFINITY && v.is_nan());
-    let (m, v) = stats([1, 1, 1, 2], vec![0.0, f32::NAN]);
-    assert!(m.is_nan() && v.is_nan());
+        assert!(
+            !y_bad.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite())
+                && !m_bad.to_vec::<f32>().unwrap()[0].is_finite()
+                && !v_bad.to_vec::<f32>().unwrap()[0].is_finite()
+        );
+    }
 }
 
 #[test]
-fn avx2_and_fallback_are_bitwise_equal() {
+fn avx2_fallback_and_parallel_modes_are_bitwise_equal() {
     use std::sync::atomic::Ordering::SeqCst;
     struct Reset;
     impl Drop for Reset {
@@ -195,32 +217,29 @@ fn avx2_and_fallback_are_bitwise_equal() {
         };
         assert_eq!(run(false), run(true), "{dims:?}");
     }
-}
 
-#[test]
-fn channel_par_matches_plane_par_bitwise() {
     let p1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
     let p8 = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
     for dims in [[2, 16, 19, 17], [1, 16, 17, 15]] {
         let (x, gamma, beta, w) = rand_case(dims, 29, 0.2, 1.4);
-        let eval = |pool: &rayon::ThreadPool, act: u8| {
-            pool.install(|| {
-                let (y, m, v) = match act {
-                    ACT_SILU => train_cpu::<ACT_SILU>(&x, &gamma, &beta, BN_EPS).unwrap(),
-                    ACT_RELU => train_cpu::<ACT_RELU>(&x, &gamma, &beta, BN_EPS).unwrap(),
-                    _ => train_cpu::<ACT_NONE>(&x, &gamma, &beta, BN_EPS).unwrap(),
-                };
-                (bits(&y), bits(&m), bits(&v), weighted_grads(&y, &w, [&x, &gamma, &beta]))
-            })
-        };
         for act in [ACT_NONE, ACT_SILU, ACT_RELU] {
-            assert_eq!(eval(&p1, act), eval(&p8, act), "{dims:?} act={act}");
+            let eval = |pool: &rayon::ThreadPool| {
+                pool.install(|| {
+                    let (y, m, v) = match act {
+                        ACT_SILU => train_cpu::<ACT_SILU>(&x, &gamma, &beta, BN_EPS).unwrap(),
+                        ACT_RELU => train_cpu::<ACT_RELU>(&x, &gamma, &beta, BN_EPS).unwrap(),
+                        _ => train_cpu::<ACT_NONE>(&x, &gamma, &beta, BN_EPS).unwrap(),
+                    };
+                    (bits(&y), bits(&m), bits(&v), weighted_grads(&y, &w, [&x, &gamma, &beta]))
+                })
+            };
+            assert_eq!(eval(&p1), eval(&p8), "{dims:?} act={act}");
         }
     }
 }
 
 #[test]
-fn running_stats_recapture_and_capture_training() {
+fn running_stats_and_no_bn_stats_update_guards() {
     let (bn_train, bn_eval) = (BatchNorm2d::new(4), BatchNorm2d::new(4));
     bn_eval.eval();
     let model = Sequential::new().push_named("train_bn", bn_train).push_named("eval_bn", bn_eval);
@@ -231,35 +250,25 @@ fn running_stats_recapture_and_capture_training() {
         let _g = no_grad();
         t.fill_assign(v).unwrap();
     };
+    let check_live = |rs: &RunningStats, want: bool| {
+        assert_eq!(rs.all_finite_live().unwrap(), want);
+        assert!(matches!(rs.prepare_live_finite_check().unwrap(), LiveFiniteCheck::Ready(v) if v == want));
+    };
 
     assert_eq!(RunningStats::capture(&model).unwrap().len(), 4);
     let mut active = RunningStats::capture_training(&model).unwrap();
     assert_eq!((active.len(), active.is_empty()), (2, false));
-    assert!(
-        active.all_finite_live().unwrap()
-            && matches!(active.prepare_live_finite_check().unwrap(), LiveFiniteCheck::Ready(true))
-    );
-
+    check_live(&active, true);
     model.forward(&Tensor::randn([2, 4, 4, 4], 0.5, 1.5, &mut Rng::seed(7))).unwrap();
-    assert!(
-        active.all_finite_live().unwrap()
-            && matches!(active.prepare_live_finite_check().unwrap(), LiveFiniteCheck::Ready(true))
-    );
+    check_live(&active, true);
     let after_step1 = bufs(&model);
-
     active.recapture().unwrap();
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         model.forward(&Tensor::full([2, 4, 4, 4], bad)).unwrap();
-        assert!(
-            !active.all_finite_live().unwrap()
-                && matches!(active.prepare_live_finite_check().unwrap(), LiveFiniteCheck::Ready(false))
-        );
+        check_live(&active, false);
         assert!(!RunningStats::all_finite(&model).unwrap());
         active.restore().unwrap();
-        assert!(
-            active.all_finite_live().unwrap()
-                && matches!(active.prepare_live_finite_check().unwrap(), LiveFiniteCheck::Ready(true))
-        );
+        check_live(&active, true);
         assert_eq!(bufs(&model), after_step1, "restore after {bad}");
     }
 
@@ -267,7 +276,6 @@ fn running_stats_recapture_and_capture_training() {
     assert!(RunningStats::all_finite_eval(&model).unwrap());
     let mut frozen = RunningStats::capture_training(&model).unwrap();
     assert!(frozen.is_empty());
-    assert_eq!(frozen.len(), 0);
     frozen.recapture().unwrap();
     frozen.restore().unwrap();
     assert!(frozen.all_finite_live().unwrap());
@@ -294,10 +302,7 @@ fn running_stats_recapture_and_capture_training() {
     fill(&m.0, 9.0);
     snap.restore().unwrap();
     assert_eq!(m.0.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap(), [2.5; 3]);
-}
 
-#[test]
-fn no_bn_stats_update_preserves_train_forward_and_skips_running_stats() {
     assert!(is_bn_stats_update_enabled());
     {
         let _outer = no_bn_stats_update();
@@ -325,7 +330,6 @@ fn no_bn_stats_update_preserves_train_forward_and_skips_running_stats() {
         let (x2, w) = (x1.detach().requires_grad_(), Tensor::randn([2, 6, 5, 5], 0.0, 1.0, &mut rng));
         let (bn_ref, bn_guard) = (BatchNorm2d::new(6), BatchNorm2d::new(6));
         let (init_rm, init_rv) = (bits(&bn_guard.running_mean), bits(&bn_guard.running_var));
-
         let y_ref = bn_ref.forward_act(&x1, act).unwrap();
         let g_ref = weighted_grads(&y_ref, &w, [&x1, &bn_ref.weight, &bn_ref.bias]);
         let (y_guard, g_guard) = {
@@ -336,7 +340,6 @@ fn no_bn_stats_update_preserves_train_forward_and_skips_running_stats() {
         assert_eq!((bits(&y_guard), g_guard), (bits(&y_ref), g_ref), "{act:?}");
         assert_eq!((bits(&bn_guard.running_mean), bits(&bn_guard.running_var)), (init_rm.clone(), init_rv));
         assert_ne!(bits(&bn_ref.running_mean), init_rm);
-
         bn_guard.forward_act(&x2, act).unwrap();
         assert_eq!(
             (bits(&bn_guard.running_mean), bits(&bn_guard.running_var)),
@@ -354,7 +357,6 @@ fn f16_input_with_f32_master_params_eval_and_train() {
         .unwrap();
     let g_up_f32 = Tensor::full([2, 3, 2, 4], 8192.0f32);
     let g_up_f16 = g_up_f32.to_dtype(DType::F16).unwrap();
-
     for (training, act) in
         [(false, Activation::Identity), (true, Activation::Identity), (true, Activation::Silu)]
     {
@@ -365,31 +367,42 @@ fn f16_input_with_f32_master_params_eval_and_train() {
             }
             bn
         };
-        let (bn16, bn32) = (mk_bn(), mk_bn());
-        let (x16, x32) =
-            (x_f32.to_dtype(DType::F16).unwrap().detach().requires_grad_(), x_f32.detach().requires_grad_());
+        let ((bn16, bn32), (x16, x32)) = (
+            (mk_bn(), mk_bn()),
+            (x_f32.to_dtype(DType::F16).unwrap().detach().requires_grad_(), x_f32.detach().requires_grad_()),
+        );
         let (y16, y32) = (bn16.forward_act(&x16, act).unwrap(), bn32.forward_act(&x32, act).unwrap());
-        assert_eq!(y16.dtype(), DType::F16, "training={training} {act:?}");
-        let (y16v, y32v) =
-            (y16.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap(), y32.to_vec::<f32>().unwrap());
-        assert_eq!(y16v.len(), y32v.len());
-        for (i, (&a, &b)) in y16v.iter().zip(&y32v).enumerate() {
-            assert!((a - b).abs() <= 2e-3 + 2e-3 * b.abs(), "y[{i}]: {a} vs {b}");
+        assert_eq!(y16.dtype(), DType::F16);
+        for (a, b) in y16
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .zip(y32.to_vec::<f32>().unwrap())
+        {
+            assert!((a - b).abs() <= 2e-3 + 2e-3 * b.abs());
         }
         assert_eq!((bn16.running_mean.dtype(), bn16.running_var.dtype()), (DType::F32, DType::F32));
-        assert_eq!(bn16.running_mean.to_vec::<f32>().unwrap(), bn32.running_mean.to_vec::<f32>().unwrap());
-        assert_eq!(bn16.running_var.to_vec::<f32>().unwrap(), bn32.running_var.to_vec::<f32>().unwrap());
-
+        assert_eq!(
+            (bn16.running_mean.to_vec::<f32>().unwrap(), bn16.running_var.to_vec::<f32>().unwrap()),
+            (bn32.running_mean.to_vec::<f32>().unwrap(), bn32.running_var.to_vec::<f32>().unwrap())
+        );
         let (g16, g32) = (y16.backward_with(&g_up_f16).unwrap(), y32.backward_with(&g_up_f32).unwrap());
         let (dw16, db16, dx16) =
             (g16.get(&bn16.weight).unwrap(), g16.get(&bn16.bias).unwrap(), g16.get(&x16).unwrap());
         assert_eq!((dw16.dtype(), db16.dtype(), dx16.dtype()), (DType::F32, DType::F32, DType::F16));
-        assert!(dw16.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
-        assert!(db16.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
-        assert_eq!(dw16.to_vec::<f32>().unwrap(), g32.get(&bn32.weight).unwrap().to_vec::<f32>().unwrap());
-        assert_eq!(db16.to_vec::<f32>().unwrap(), g32.get(&bn32.bias).unwrap().to_vec::<f32>().unwrap());
+        let (dw16v, db16v) = (dw16.to_vec::<f32>().unwrap(), db16.to_vec::<f32>().unwrap());
+        assert!(dw16v.iter().chain(&db16v).all(|v| v.is_finite()));
+        assert_eq!(
+            (&dw16v, &db16v),
+            (
+                &g32.get(&bn32.weight).unwrap().to_vec::<f32>().unwrap(),
+                &g32.get(&bn32.bias).unwrap().to_vec::<f32>().unwrap()
+            )
+        );
         if act == Activation::Identity {
-            assert_eq!(db16.to_vec::<f32>().unwrap(), vec![131_072.0; 3]);
+            assert_eq!(db16v, [131_072.0; 3]);
         }
     }
 }

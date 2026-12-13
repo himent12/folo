@@ -1,8 +1,9 @@
 //! Recurrent cells for RSSM / state-space world models ([`GRUCell`], [`NormGRUCell`]).
 
+use folo_core::Tensor;
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor};
 
+use crate::layers::match_dtype;
 use crate::layers::norm::LayerNorm;
 use crate::layers::simple::Linear;
 use crate::module::{Forward, Module};
@@ -11,19 +12,36 @@ use crate::{Error, Result};
 /// Default update-gate bias for [`NormGRUCell`] (`-1.0`, DreamerV3 convention favouring state retention).
 pub const DEFAULT_NORM_GRU_UPDATE_BIAS: f32 = -1.0;
 
-fn match_dtype(t: &Tensor, target: DType) -> Result<Tensor> {
-    if t.dtype() == target { Ok(t.clone()) } else { Ok(t.to_dtype(target)?) }
+fn check_gru_dims(op: &str, input_size: usize, hidden_size: usize) -> Result<usize> {
+    if input_size == 0 || hidden_size == 0 {
+        return Err(Error::Invalid(format!(
+            "{op}: input_size ({input_size}) and hidden_size ({hidden_size}) must be > 0"
+        )));
+    }
+    hidden_size.checked_mul(3).ok_or_else(|| Error::Invalid(format!("{op}: 3 * hidden_size overflow")))
 }
 
-fn resolve_hidden(op: &str, x: &Tensor, h: Option<&Tensor>, batch: usize, hidden: usize) -> Result<Tensor> {
+fn prepare_step(
+    op: &str,
+    x: &Tensor,
+    h: Option<&Tensor>,
+    input_size: usize,
+    hidden_size: usize,
+) -> Result<Tensor> {
+    let (batch, inp) = x
+        .dims2()
+        .map_err(|_| Error::Invalid(format!("{op}: input must be [B, input_size], got {:?}", x.dims())))?;
+    if inp != input_size {
+        return Err(Error::Invalid(format!("{op}: input has dim {inp}, expected {input_size}")));
+    }
     match h {
         Some(h) => {
             let (bh, dh) = h.dims2().map_err(|_| {
                 Error::Invalid(format!("{op}: hidden state must be [B, hidden_size], got {:?}", h.dims()))
             })?;
-            if bh != batch || dh != hidden {
+            if bh != batch || dh != hidden_size {
                 return Err(Error::Invalid(format!(
-                    "{op}: hidden state {:?} does not match [{batch}, {hidden}]",
+                    "{op}: hidden state {:?} does not match [{batch}, {hidden_size}]",
                     h.dims()
                 )));
             }
@@ -36,8 +54,12 @@ fn resolve_hidden(op: &str, x: &Tensor, h: Option<&Tensor>, batch: usize, hidden
             }
             Ok(h.clone())
         }
-        None => Ok(Tensor::zeros_with([batch, hidden], x.dtype(), x.device())?),
+        None => Ok(Tensor::zeros_with([batch, hidden_size], x.dtype(), x.device())?),
     }
+}
+
+fn split3(t: &Tensor, hs: usize) -> Result<(Tensor, Tensor, Tensor)> {
+    Ok((t.narrow(1, 0, hs)?, t.narrow(1, hs, hs)?, t.narrow(1, 2 * hs, hs)?))
 }
 
 /// Standard Gated Recurrent Unit cell (`step(&x, h) -> h_next`).
@@ -59,27 +81,20 @@ pub struct GRUCell {
 impl GRUCell {
     /// Create a [`GRUCell`] with input dimension `input_size` and state dimension `hidden_size`.
     pub fn new(input_size: usize, hidden_size: usize, rng: &mut Rng) -> Result<Self> {
-        if input_size == 0 || hidden_size == 0 {
-            return Err(Error::Invalid(format!(
-                "GRUCell: input_size ({input_size}) and hidden_size ({hidden_size}) must be > 0"
-            )));
-        }
-        let gates = hidden_size
-            .checked_mul(3)
-            .ok_or_else(|| Error::Invalid("GRUCell: 3 * hidden_size overflow".into()))?;
-        let ih = Linear::new(input_size, gates, true, rng);
-        let hh = Linear::new(hidden_size, gates, true, rng);
-        Ok(Self { ih, hh, input_size, hidden_size })
+        let gates = check_gru_dims("GRUCell", input_size, hidden_size)?;
+        Ok(Self {
+            ih: Linear::new(input_size, gates, true, rng),
+            hh: Linear::new(hidden_size, gates, true, rng),
+            input_size,
+            hidden_size,
+        })
     }
 
     /// Construct from explicit `ih` and `hh` linear projections.
     pub fn from_linears(ih: Linear, hh: Linear) -> Result<Self> {
-        let (ih_out, input_size) = ih.weight.dims2()?;
-        let (hh_out, hidden_size) = hh.weight.dims2()?;
-        let gates = hidden_size
-            .checked_mul(3)
-            .ok_or_else(|| Error::Invalid("GRUCell: 3 * hidden_size overflow".into()))?;
-        if input_size == 0 || hidden_size == 0 || ih_out != gates || hh_out != gates {
+        let ((ih_out, input_size), (hh_out, hidden_size)) = (ih.weight.dims2()?, hh.weight.dims2()?);
+        let gates = check_gru_dims("GRUCell", input_size, hidden_size)?;
+        if ih_out != gates || hh_out != gates {
             return Err(Error::Invalid(format!(
                 "GRUCell: incompatible linear shapes ih={:?}, hh={:?}",
                 ih.weight.dims(),
@@ -102,38 +117,15 @@ impl GRUCell {
     /// Advance the GRU cell by one step for `x` (`[B, input_size]`) and optional `h` (`[B, hidden_size]`).
     /// When `h` is `None`, the initial state defaults to zeros matching `x`'s dtype and device.
     pub fn step(&self, x: &Tensor, h: Option<&Tensor>) -> Result<Tensor> {
-        let (b, inp) = x.dims2().map_err(|_| {
-            Error::Invalid(format!("GRUCell::step: input must be [B, input_size], got {:?}", x.dims()))
-        })?;
-        if inp != self.input_size {
-            return Err(Error::Invalid(format!(
-                "GRUCell::step: input has dim {inp}, expected {}",
-                self.input_size
-            )));
-        }
-        let h_cur = resolve_hidden("GRUCell::step", x, h, b, self.hidden_size)?;
-        let hs = self.hidden_size;
-
+        let h_cur = prepare_step("GRUCell::step", x, h, self.input_size, self.hidden_size)?;
         let gi = self.ih.forward(x)?;
-        let h_in = match_dtype(&h_cur, x.dtype())?;
-        let gh = self.hh.forward(&h_in)?;
         let dt = gi.dtype();
-        let gh = match_dtype(&gh, dt)?;
-
-        let ir = gi.narrow(1, 0, hs)?;
-        let iz = gi.narrow(1, hs, hs)?;
-        let in_ = gi.narrow(1, 2 * hs, hs)?;
-
-        let hr = gh.narrow(1, 0, hs)?;
-        let hz = gh.narrow(1, hs, hs)?;
-        let hn = gh.narrow(1, 2 * hs, hs)?;
-
+        let gh = match_dtype(&self.hh.forward(&match_dtype(&h_cur, x.dtype())?)?, dt)?;
+        let ((ir, iz, in_), (hr, hz, hn)) = (split3(&gi, self.hidden_size)?, split3(&gh, self.hidden_size)?);
         let r = ir.add(&hr)?.sigmoid()?;
         let z = iz.add(&hz)?.sigmoid()?;
         let n = in_.add(&r.mul(&hn)?)?.tanh()?;
-
-        let h_matched = match_dtype(&h_cur, dt)?;
-        Ok(z.rsub_scalar(1.0)?.mul(&n)?.add(&z.mul(&h_matched)?)?)
+        Ok(z.rsub_scalar(1.0)?.mul(&n)?.add(&z.mul(&match_dtype(&h_cur, dt)?)?)?)
     }
 }
 
@@ -164,22 +156,24 @@ pub struct NormGRUCell {
 }
 
 impl NormGRUCell {
-    /// Create a [`NormGRUCell`] with DreamerV3's default `update_bias = -1.0`.
-    pub fn new(input_size: usize, hidden_size: usize, rng: &mut Rng) -> Result<Self> {
-        if input_size == 0 || hidden_size == 0 {
-            return Err(Error::Invalid(format!(
-                "NormGRUCell: input_size ({input_size}) and hidden_size ({hidden_size}) must be > 0"
-            )));
-        }
+    fn check_dims(input_size: usize, hidden_size: usize) -> Result<(usize, usize)> {
+        let gates = check_gru_dims("NormGRUCell", input_size, hidden_size)?;
         let in_total = input_size
             .checked_add(hidden_size)
             .ok_or_else(|| Error::Invalid("NormGRUCell: input_size + hidden_size overflow".into()))?;
-        let gates = hidden_size
-            .checked_mul(3)
-            .ok_or_else(|| Error::Invalid("NormGRUCell: 3 * hidden_size overflow".into()))?;
-        let proj = Linear::new(in_total, gates, false, rng);
-        let norm = LayerNorm::new(gates)?;
-        Ok(Self { proj, norm, update_bias: DEFAULT_NORM_GRU_UPDATE_BIAS, input_size, hidden_size })
+        Ok((in_total, gates))
+    }
+
+    /// Create a [`NormGRUCell`] with DreamerV3's default `update_bias = -1.0`.
+    pub fn new(input_size: usize, hidden_size: usize, rng: &mut Rng) -> Result<Self> {
+        let (in_total, gates) = Self::check_dims(input_size, hidden_size)?;
+        Ok(Self {
+            proj: Linear::new(in_total, gates, false, rng),
+            norm: LayerNorm::new(gates)?,
+            update_bias: DEFAULT_NORM_GRU_UPDATE_BIAS,
+            input_size,
+            hidden_size,
+        })
     }
 
     /// Set the update-gate additive bias (must be finite).
@@ -199,22 +193,12 @@ impl NormGRUCell {
         norm: LayerNorm,
         update_bias: f32,
     ) -> Result<Self> {
-        if input_size == 0 || hidden_size == 0 {
-            return Err(Error::Invalid(format!(
-                "NormGRUCell: input_size ({input_size}) and hidden_size ({hidden_size}) must be > 0"
-            )));
-        }
+        let (in_total, gates) = Self::check_dims(input_size, hidden_size)?;
         if !update_bias.is_finite() {
             return Err(Error::Invalid(format!(
                 "NormGRUCell: update_bias must be finite, got {update_bias}"
             )));
         }
-        let in_total = input_size
-            .checked_add(hidden_size)
-            .ok_or_else(|| Error::Invalid("NormGRUCell: input_size + hidden_size overflow".into()))?;
-        let gates = hidden_size
-            .checked_mul(3)
-            .ok_or_else(|| Error::Invalid("NormGRUCell: 3 * hidden_size overflow".into()))?;
         if proj.weight.dims() != [gates, in_total] {
             return Err(Error::Invalid(format!(
                 "NormGRUCell: proj weight {:?} does not match [{gates}, {in_total}]",
@@ -240,27 +224,10 @@ impl NormGRUCell {
     /// Advance the normalised GRU cell by one step for `x` (`[B, input_size]`) and optional `h`
     /// (`[B, hidden_size]`).
     pub fn step(&self, x: &Tensor, h: Option<&Tensor>) -> Result<Tensor> {
-        let (b, inp) = x.dims2().map_err(|_| {
-            Error::Invalid(format!("NormGRUCell::step: input must be [B, input_size], got {:?}", x.dims()))
-        })?;
-        if inp != self.input_size {
-            return Err(Error::Invalid(format!(
-                "NormGRUCell::step: input has dim {inp}, expected {}",
-                self.input_size
-            )));
-        }
-        let h_cur = resolve_hidden("NormGRUCell::step", x, h, b, self.hidden_size)?;
-        let hs = self.hidden_size;
-
-        let h_for_cat = match_dtype(&h_cur, x.dtype())?;
-        let xh = Tensor::cat(&[x, &h_for_cat], 1)?;
+        let h_cur = prepare_step("NormGRUCell::step", x, h, self.input_size, self.hidden_size)?;
+        let xh = Tensor::cat(&[x, &match_dtype(&h_cur, x.dtype())?], 1)?;
         let gates = self.norm.forward(&self.proj.forward(&xh)?)?;
-        let dt = gates.dtype();
-
-        let r_pre = gates.narrow(1, 0, hs)?;
-        let c_pre = gates.narrow(1, hs, hs)?;
-        let u_pre = gates.narrow(1, 2 * hs, hs)?;
-
+        let (r_pre, c_pre, u_pre) = split3(&gates, self.hidden_size)?;
         let r = r_pre.sigmoid()?;
         let c = r.mul(&c_pre)?.tanh()?;
         let u = if self.update_bias == 0.0 {
@@ -268,9 +235,7 @@ impl NormGRUCell {
         } else {
             u_pre.add_scalar(self.update_bias)?.sigmoid()?
         };
-
-        let h_matched = match_dtype(&h_cur, dt)?;
-        Ok(u.mul(&c)?.add(&u.rsub_scalar(1.0)?.mul(&h_matched)?)?)
+        Ok(u.mul(&c)?.add(&u.rsub_scalar(1.0)?.mul(&match_dtype(&h_cur, gates.dtype())?)?)?)
     }
 }
 
