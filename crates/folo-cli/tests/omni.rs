@@ -26,7 +26,7 @@ fn describe_omni_covers_every_subcommand_and_flag() {
     assert_describe_has(
         &["omni"],
         "subcommands",
-        &["synth", "train", "rl-train", "detect", "rollout", "plan", "bench", "export"],
+        &["synth", "train", "rl-train", "rl-fit", "detect", "rollout", "plan", "bench", "export"],
     );
     let train = assert_describe_has(
         &["omni", "train"],
@@ -93,6 +93,11 @@ fn describe_omni_covers_every_subcommand_and_flag() {
             "image",
             "device",
         ],
+    );
+    assert_describe_has(
+        &["omni", "rl-fit"],
+        "args",
+        &["weights", "vae", "dataset", "output", "device", "tensor_cores"],
     );
     assert_describe_has(
         &["omni", "rl-train"],

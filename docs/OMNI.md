@@ -562,6 +562,16 @@ example, a paddle can miss the ball and still travel in the direction requested.
 and which actions move objects toward those positions. It fits a greedy policy in one pass through
 replay. It needs neither a reward head nor a hand-written object objective.
 
+With a trained world and a replay dataset that includes rewards, fit and save a policy directly.
+
+```sh
+folo omni rl-fit --weights ./runs/arena-omni/weights/best.folo --dataset ./arena-omni \
+  --output ./runs/arena-omni/motion.folo --device auto --json
+```
+
+For a latent world, include the matching `--vae`. The final record describes the input data,
+the saved policy and the elapsed fit time. In Rust, use the following calls instead.
+
 ```rust
 world.eval();
 let policy = OmniActorCritic::fit_from_motion(&world, &dataset.train)?;
