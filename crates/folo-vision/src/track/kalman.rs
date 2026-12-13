@@ -82,8 +82,7 @@ impl KalmanBox {
         self.cy.predict(qp, qv);
         self.a.predict(1e-2, 1e-5);
         self.h.predict(qp, qv);
-        self.h.pos = self.h.pos.max(1e-3);
-        self.a.pos = self.a.pos.max(1e-3);
+        (self.h.pos, self.a.pos) = (self.h.pos.max(1e-3), self.a.pos.max(1e-3));
     }
 
     pub(crate) fn update(&mut self, b: Xyxy) {
@@ -93,8 +92,7 @@ impl KalmanBox {
         self.cy.update(cy, r);
         self.a.update(a, 1e-1);
         self.h.update(h, r);
-        self.h.pos = self.h.pos.max(1e-3);
-        self.a.pos = self.a.pos.max(1e-3);
+        (self.h.pos, self.a.pos) = (self.h.pos.max(1e-3), self.a.pos.max(1e-3));
     }
 
     pub(crate) fn bbox(&self) -> Xyxy {

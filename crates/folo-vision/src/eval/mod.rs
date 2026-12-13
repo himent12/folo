@@ -54,26 +54,24 @@ impl ImageDiagnostics {
     /// Per-image precision (`1.0` when `tp + fp == 0 && fn_count == 0`, else `0.0`).
     #[inline]
     pub fn precision(&self) -> f32 {
-        let denom = self.tp as u64 + self.fp as u64;
-        if denom > 0 {
-            (self.tp as f64 / denom as f64) as f32
-        } else if self.fn_count == 0 {
-            1.0
-        } else {
-            0.0
-        }
+        ratio_or_unit(self.tp, self.tp as u64 + self.fp as u64, self.fn_count == 0)
     }
 
     /// Per-image recall (`1.0` when `num_truths == 0 && fp == 0`, else `0.0`).
     #[inline]
     pub fn recall(&self) -> f32 {
-        if self.num_truths > 0 {
-            (self.tp as f64 / self.num_truths as f64) as f32
-        } else if self.fp == 0 {
-            1.0
-        } else {
-            0.0
-        }
+        ratio_or_unit(self.tp, self.num_truths as u64, self.fp == 0)
+    }
+}
+
+#[inline]
+fn ratio_or_unit(num: u32, denom: u64, empty_ok: bool) -> f32 {
+    if denom > 0 {
+        (num as f64 / denom as f64) as f32
+    } else if empty_ok {
+        1.0
+    } else {
+        0.0
     }
 }
 

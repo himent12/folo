@@ -49,26 +49,40 @@ fn map_xs(out: &mut [f32], xs: &[f32], g: f32, f: impl Fn(f32) -> f32) {
     out.iter_mut().zip(xs).for_each(|(o, &x)| *o = g * f(x));
 }
 
+#[inline(always)]
+fn focal_neg_loss_with(s: &mut f32, xs: &[f32], scale: f32, pow: impl Fn(f32) -> f32) {
+    fold_xs(s, xs, |x| {
+        let p = sigmoid_fast(x);
+        if p <= 0.0 { 0.0 } else { scale * pow(p) * softplus(x) }
+    });
+}
+
 #[inline]
 fn focal_neg_loss_add(s: &mut f32, xs: &[f32], scale: f32, gamma: f32) {
     if gamma == 0.0 {
         fold_xs(s, xs, |x| scale * softplus(x));
     } else if gamma == 2.0 {
-        fold_xs(s, xs, |x| {
-            let p = sigmoid_fast(x);
-            if p <= 0.0 { 0.0 } else { scale * (p * p) * softplus(x) }
-        });
+        focal_neg_loss_with(s, xs, scale, |p| p * p);
     } else if gamma == 1.0 {
-        fold_xs(s, xs, |x| {
-            let p = sigmoid_fast(x);
-            if p <= 0.0 { 0.0 } else { scale * p * softplus(x) }
-        });
+        focal_neg_loss_with(s, xs, scale, |p| p);
     } else {
-        fold_xs(s, xs, |x| {
-            let p = sigmoid_fast(x);
-            if p <= 0.0 { 0.0 } else { scale * p.powf(gamma) * softplus(x) }
-        });
+        focal_neg_loss_with(s, xs, scale, |p| p.powf(gamma));
     }
+}
+
+#[inline(always)]
+fn focal_neg_grad_with(
+    out: &mut [f32],
+    xs: &[f32],
+    g: f32,
+    scale: f32,
+    gamma: f32,
+    pow: impl Fn(f32) -> f32,
+) {
+    map_xs(out, xs, g, |x| {
+        let p = sigmoid_fast(x);
+        if p <= 0.0 { 0.0 } else { scale * pow(p) * (gamma * sigmoid_fast(-x) * softplus(x) + p) }
+    });
 }
 
 #[inline]
@@ -76,20 +90,11 @@ fn focal_neg_grad_slice(out: &mut [f32], xs: &[f32], g: f32, scale: f32, gamma: 
     if gamma == 0.0 {
         map_xs(out, xs, g, |x| scale * sigmoid_fast(x));
     } else if gamma == 2.0 {
-        map_xs(out, xs, g, |x| {
-            let p = sigmoid_fast(x);
-            if p <= 0.0 { 0.0 } else { scale * (p * p) * (2.0 * sigmoid_fast(-x) * softplus(x) + p) }
-        });
+        focal_neg_grad_with(out, xs, g, scale, gamma, |p| p * p);
     } else if gamma == 1.0 {
-        map_xs(out, xs, g, |x| {
-            let p = sigmoid_fast(x);
-            if p <= 0.0 { 0.0 } else { scale * p * (sigmoid_fast(-x) * softplus(x) + p) }
-        });
+        focal_neg_grad_with(out, xs, g, scale, gamma, |p| p);
     } else {
-        map_xs(out, xs, g, |x| {
-            let p = sigmoid_fast(x);
-            if p <= 0.0 { 0.0 } else { scale * p.powf(gamma) * (gamma * sigmoid_fast(-x) * softplus(x) + p) }
-        });
+        focal_neg_grad_with(out, xs, g, scale, gamma, |p| p.powf(gamma));
     }
 }
 

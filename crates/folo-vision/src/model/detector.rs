@@ -111,6 +111,18 @@ macro_rules! delegate {
     };
 }
 
+macro_rules! load_det {
+    ($file:expr, |$M:ident| $call:expr) => {
+        if $file.metadata().config.is_v2() {
+            type $M = FoloV2Model;
+            $call
+        } else {
+            type $M = FoloModel;
+            $call
+        }
+    };
+}
+
 impl Detector {
     /// Construct a `V1` or `V2` detector from a validated `.folo` [`ModelConfig`] and RNG.
     pub fn from_model_config(mc: &ModelConfig, rng: &mut Rng) -> Result<Self> {
@@ -129,13 +141,7 @@ impl Detector {
 
     /// Load a `.folo` file (auto-dispatching `folo-*` vs `folo2-*` from `folo.config.family`).
     pub fn from_file(file: &ModelFile, purpose: Purpose) -> Result<(Self, LoadReport)> {
-        if file.metadata().config.is_v2() {
-            let (m, r) = FoloV2Model::from_file(file, purpose)?;
-            Ok((m.into(), r))
-        } else {
-            let (m, r) = FoloModel::from_file(file, purpose)?;
-            Ok((m.into(), r))
-        }
+        load_det!(file, |M| M::from_file(file, purpose).map(|(m, r)| (m.into(), r)))
     }
 
     /// Open a `.folo` file for inference (auto-dispatching v1 vs v2).
@@ -145,21 +151,13 @@ impl Detector {
 
     /// Load a fused, eval-mode detector onto `device` at `dtype` (`F32` or `F16`).
     pub fn from_file_for_inference(file: &ModelFile, device: Device, dtype: DType) -> Result<Self> {
-        if file.metadata().config.is_v2() {
-            Ok(FoloV2Model::from_file_for_inference(file, device, dtype)?.into())
-        } else {
-            Ok(FoloModel::from_file_for_inference(file, device, dtype)?.into())
-        }
+        load_det!(file, |M| Ok(M::from_file_for_inference(file, device, dtype)?.into()))
     }
 
     /// Load a fused CPU `F32` detector (`folo-*` or `folo2-*`) from `file` and attach its stored `folo.quant`
     /// int8 calibration plan.
     pub fn from_file_int8(file: &ModelFile) -> Result<Self> {
-        if file.metadata().config.is_v2() {
-            Ok(FoloV2Model::from_file_int8(file)?.into())
-        } else {
-            Ok(FoloModel::from_file_int8(file)?.into())
-        }
+        load_det!(file, |M| Ok(M::from_file_int8(file)?.into()))
     }
 
     /// Open a quantized `.folo` file (`folo-*` or `folo2-*`) for CPU int8 inference.

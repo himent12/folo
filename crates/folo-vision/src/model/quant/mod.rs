@@ -64,18 +64,22 @@ impl<'a> ConvView<'a> {
     }
 }
 
-/// Whether `view`'s own static structure (fused, dense, undilated, SiLU/identity, matching weight/bias dims,
-/// supported by `QConv`) allows int8 execution, independent of dynamic spatial/residual shapes.
-pub(crate) fn static_int8_able_view(view: ConvView<'_>) -> bool {
+fn base_conv_able(view: ConvView<'_>, o: usize, c: usize, k: usize) -> bool {
     let cfg = view.conv.config();
-    let (o, c, k) = (cfg.out_channels, cfg.in_channels, cfg.kernel);
     view.fused
         && cfg.groups == 1
         && cfg.dilation == 1
         && matches!(view.act, Activation::Silu | Activation::Identity)
         && view.conv.weight.dims() == [o, c, k, k]
         && view.conv.bias.as_ref().is_none_or(|b| b.dims() == [o])
-        && folo_core::cpu::q8::QConv::supports((o, c, k), cfg.stride, cfg.padding)
+}
+
+/// Whether `view`'s own static structure (fused, dense, undilated, SiLU/identity, matching weight/bias dims,
+/// supported by `QConv`) allows int8 execution, independent of dynamic spatial/residual shapes.
+pub(crate) fn static_int8_able_view(view: ConvView<'_>) -> bool {
+    let cfg = view.conv.config();
+    let (o, c, k) = (cfg.out_channels, cfg.in_channels, cfg.kernel);
+    base_conv_able(view, o, c, k) && folo_core::cpu::q8::QConv::supports((o, c, k), cfg.stride, cfg.padding)
 }
 
 /// Whether `conv`'s own static structure allows int8 execution.
@@ -123,19 +127,12 @@ pub(crate) fn int8_able(
 pub(crate) fn stem_int8_able(conv: &ConvBnAct, [n, c, h, w]: [usize; 4]) -> Option<(usize, usize)> {
     let cfg = conv.conv.config();
     let (o, k) = (cfg.out_channels, cfg.kernel);
-    let fits = conv.bn.is_none()
-        && cfg.groups == 1
-        && cfg.dilation == 1
-        && matches!(conv.act, Activation::Silu | Activation::Identity)
+    let fits = n > 0
         && cfg.in_channels == 3
         && c == 3
-        && conv.conv.weight.dims() == [o, 3, k, k]
-        && conv.conv.bias.as_ref().is_none_or(|b| b.dims() == [o])
+        && base_conv_able(ConvView::from_cba(conv), o, 3, k)
         && folo_core::cpu::q8::QStem::supports((o, 3, k), cfg.stride, cfg.padding);
-    if !fits || n == 0 {
-        return None;
-    }
-    folo_core::cpu::q8::out_size(h, w, k, cfg.stride, cfg.padding)
+    fits.then(|| folo_core::cpu::q8::out_size(h, w, k, cfg.stride, cfg.padding)).flatten()
 }
 
 /// The output size of a `folo2` `SPD(2×2) + Conv(12 → c0, 1×1)` stem when it runs directly on `u8` pixels

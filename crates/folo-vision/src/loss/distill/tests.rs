@@ -206,15 +206,12 @@ fn config_is_validated() {
     assert_eq!((c.cls_gain, c.dfl_gain, c.temperature, c.cross_kd_gain), (0.5, 1.5, 4.0, 0.0));
     let json = serde_json::to_string(&c).unwrap();
     assert!(!json.contains("cross_kd_gain"), "default 0.0 must be omitted from serde: {json}");
-    let mut with_cross = c.clone();
-    with_cross.cross_kd_gain = 0.75;
+    let with_cross = DistillConfig { cross_kd_gain: 0.75, ..c.clone() };
     assert!(with_cross.validate().is_ok());
     let rt: DistillConfig = serde_json::from_str(&serde_json::to_string(&with_cross).unwrap()).unwrap();
     assert_eq!(rt.cross_kd_gain, 0.75);
     for bad in [-0.1, f32::NAN, f32::INFINITY, 1.1e6] {
-        let mut b = c.clone();
-        b.cross_kd_gain = bad;
-        assert!(b.validate().is_err(), "expected invalid cross_kd_gain={bad}");
+        assert!(DistillConfig { cross_kd_gain: bad, ..c.clone() }.validate().is_err(), "cross_kd_gain={bad}");
     }
 }
 
@@ -242,10 +239,8 @@ fn cross_kd_loss_matches_scaled_distill_zero_and_gpu_parity() {
 
     // 2. Non-zero `cross_kd_gain` scales both value and gradients identically to `distill_loss`,
     //    including BCKD + GT-verify, and passes finite-difference gradient check.
-    let mut c_cross = cfg(0.5, 1.5, 4.0);
-    c_cross.cross_kd_gain = 0.6;
-    c_cross.bckd_gamma = 1.0;
-    c_cross.gt_verify = true;
+    let c_cross =
+        DistillConfig { cross_kd_gain: 0.6, bckd_gamma: 1.0, gt_verify: true, ..cfg(0.5, 1.5, 4.0) };
     let vw = gt_verify_weights_cpu(&sb, &tb, &anchors, &asg, R).unwrap();
     let (bx1, cx1) = (sb.detach().requires_grad_(), sc.detach().requires_grad_());
     let got = cross_kd_loss_with_context(&bx1, &cx1, &targets, tss, &c_cross, Some(&asg), Some(&vw)).unwrap();
@@ -263,8 +258,7 @@ fn cross_kd_loss_matches_scaled_distill_zero_and_gpu_parity() {
 
     let ((sb_s, sc_s), (tb_s, tc_s)) = (raw(33, 2, 3, 5), raw(34, 2, 3, 5));
     let t_s = targets_of(&tb_s, &tc_s, 3.0);
-    let mut gc_cfg = cfg(0.5, 1.5, 3.0);
-    gc_cfg.cross_kd_gain = 0.75;
+    let gc_cfg = DistillConfig { cross_kd_gain: 0.75, ..cfg(0.5, 1.5, 3.0) };
     grad_check_with(
         |v| Ok(cross_kd_loss(&v[0], &v[1], &t_s, 1.0, &gc_cfg)?.total),
         &[sb_s, sc_s],

@@ -282,11 +282,13 @@ impl ByteTracker {
         pool.sort_unstable_by_key(|t| t.id);
         let (matched1, unmatched_pool, unmatched_high_idx) = run_stage(pool, &high_dets, self.cfg.match_iou);
         let (mut next_tracked, mut next_lost, mut remain_active) = (Vec::new(), Vec::new(), Vec::new());
-
-        for (mut tr, di) in matched1 {
-            tr.apply_match(high_dets[di], self.cfg.class_aware);
+        let mut accept = |mut tr: Track, det: &Detection| {
+            tr.apply_match(det, self.cfg.class_aware);
             tr.state = TrackState::Tracked;
             next_tracked.push(tr);
+        };
+        for (tr, di) in matched1 {
+            accept(tr, high_dets[di]);
         }
         for mut tr in unmatched_pool {
             match tr.state {
@@ -303,10 +305,8 @@ impl ByteTracker {
 
         // Stage 2: unmatched active tracks vs low-conf detections.
         let (matched2, unmatched_active, _) = run_stage(remain_active, &low_dets, self.cfg.second_match_iou);
-        for (mut tr, di) in matched2 {
-            tr.apply_match(low_dets[di], self.cfg.class_aware);
-            tr.state = TrackState::Tracked;
-            next_tracked.push(tr);
+        for (tr, di) in matched2 {
+            accept(tr, low_dets[di]);
         }
         for mut tr in unmatched_active {
             (tr.state, tr.time_since_update) = (TrackState::Lost, 1);
@@ -355,9 +355,9 @@ impl ByteTracker {
             }
         }
 
-        next_tracked.sort_unstable_by_key(|t| t.id);
-        next_tentative.sort_unstable_by_key(|t| t.id);
-        next_lost.sort_unstable_by_key(|t| t.id);
+        [&mut next_tracked, &mut next_tentative, &mut next_lost]
+            .into_iter()
+            .for_each(|v| v.sort_unstable_by_key(|t| t.id));
 
         let out = next_tracked.iter().map(Track::to_detection).collect();
         (self.tracked, self.tentative, self.lost) = (next_tracked, next_tentative, next_lost);

@@ -221,21 +221,22 @@ impl NameBuf {
     }
 
     #[inline]
-    pub(super) fn with_block<R>(&mut self, idx: usize, f: impl FnOnce(&mut Self) -> R) -> R {
+    fn with_indexed<R>(&mut self, prefix: &str, idx: usize, f: impl FnOnce(&mut Self) -> R) -> R {
         let len = self.0.len();
-        let _ = write!(self.0, ".block{idx}");
+        let _ = write!(self.0, "{prefix}{idx}");
         let r = f(self);
         self.0.truncate(len);
         r
     }
 
     #[inline]
+    pub(super) fn with_block<R>(&mut self, idx: usize, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.with_indexed(".block", idx, f)
+    }
+
+    #[inline]
     pub(super) fn with_rep<R>(&mut self, idx: usize, f: impl FnOnce(&mut Self) -> R) -> R {
-        let len = self.0.len();
-        let _ = write!(self.0, ".rep{idx}");
-        let r = f(self);
-        self.0.truncate(len);
-        r
+        self.with_indexed(".rep", idx, f)
     }
 
     #[inline]

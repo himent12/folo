@@ -13,10 +13,9 @@ use folo_core::{DType, Tensor, no_grad};
 use folo_data::{DataLoader, Dataset, LoaderConfig};
 use folo_nn::{BatchNorm2d, Module, RunningStats};
 
-use super::{BatchSource, feed};
+use super::feed;
 use crate::error::{Error, Result};
 use crate::model::Detector;
-use crate::val::batch_tensor;
 
 /// Summary of an EMA BatchNorm recalibration pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,10 +134,7 @@ pub fn recalibrate_bn_stats(
     let _no_grad = no_grad();
 
     let run_res = (|| -> Result<(usize, usize)> {
-        let mut source: BatchSource = match ctx.clone() {
-            Some(c) => Box::new(feed::Feeder::new(loader.epoch(0), c)?.map(|r| r.map(|(b, s)| (b, Some(s))))),
-            None => Box::new(loader.epoch(0).map(|r| r.map(|b| (b, None)).map_err(Error::from))),
-        };
+        let mut source = feed::batch_source(loader.epoch(0), device)?;
         let (mut batches, mut images) = (0usize, 0usize);
         for item in source.by_ref().take(max_batches) {
             let (mut batch, staged) = item?;
@@ -146,10 +142,7 @@ pub fn recalibrate_bn_stats(
             if n == 0 {
                 continue;
             }
-            let x = match (&ctx, staged) {
-                (Some(c), Some(st)) => feed::staged_tensor_as(c, device, &st, batch.shape, DType::F32)?,
-                _ => batch_tensor(&mut batch, device, DType::F32)?,
-            };
+            let x = feed::load_batch_tensor(ctx.as_ref(), device, &mut batch, staged, DType::F32)?;
             // Starting from 0, one BN training step writes `momentum * batch_mean` and
             // `momentum * batch_unbiased_var` on both CPU and GPU without mutating `bn.momentum`.
             for s in &slots {
@@ -178,35 +171,16 @@ pub fn recalibrate_bn_stats(
         Ok((batches, images))
     })();
 
-    let (batches, images) = match run_res {
-        Ok(counts) => counts,
-        Err(e) => {
-            snapshot.restore()?;
-            return Err(e);
-        }
-    };
-
-    if images == 0 {
+    let (batches, images, finite) =
+        match run_res.and_then(|(b, i)| Ok((b, i, i > 0 && RunningStats::all_finite(model)?))) {
+            Ok(v) => v,
+            Err(e) => {
+                snapshot.restore()?;
+                return Err(e);
+            }
+        };
+    if images == 0 || !finite {
         snapshot.restore()?;
-        return Ok(BnRecalReport {
-            layers: slots.len(),
-            batches: 0,
-            images: 0,
-            restored_on_nonfinite: false,
-        });
     }
-
-    let finite = match RunningStats::all_finite(model) {
-        Ok(f) => f,
-        Err(e) => {
-            snapshot.restore()?;
-            return Err(e.into());
-        }
-    };
-    if !finite {
-        snapshot.restore()?;
-        return Ok(BnRecalReport { layers: slots.len(), batches, images, restored_on_nonfinite: true });
-    }
-
-    Ok(BnRecalReport { layers: slots.len(), batches, images, restored_on_nonfinite: false })
+    Ok(BnRecalReport { layers: slots.len(), batches, images, restored_on_nonfinite: images > 0 && !finite })
 }

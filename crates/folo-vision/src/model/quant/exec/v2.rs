@@ -310,10 +310,7 @@ impl<'a> Int8<'a> {
         let conv = &stem.conv;
         let o = conv.conv.config().out_channels;
         let (bg, is_f32) = self.boundary_for(name, o)?;
-        let (n, c, h, w) = match self.rgb0_input {
-            Some((_, [n, h, w])) => (n, 3, h, w),
-            None => x.dims4()?,
-        };
+        let (n, c, h, w) = self.input_dims(x)?;
         if self.plan.cal.u8_stem
             && !is_f32
             && let Some((oh, ow)) = spd_stem_int8_able(conv, [n, c, h, w])
@@ -379,12 +376,7 @@ impl<'a> Int8<'a> {
         }
         let handle = super::SlotHandle::new(&self.pool, out);
         let dims = [n, c, oh, ow];
-        Ok([
-            u.with_handle(handle.clone(), 0, img_stride, dims),
-            u.with_handle(handle.clone(), part_words, img_stride, dims),
-            u.with_handle(handle.clone(), 2 * part_words, img_stride, dims),
-            u.with_handle(handle, 3 * part_words, img_stride, dims),
-        ])
+        Ok(std::array::from_fn(|p| u.with_handle(handle.clone(), p * part_words, img_stride, dims)))
     }
 
     pub(super) fn space_to_depth2_parts_impl(

@@ -388,13 +388,7 @@ impl HeadOutput {
                     .map(|cands| {
                         let st =
                             want_strides.then(|| cands.iter().map(|c| strides[c.anchor as usize]).collect());
-                        ImageCandidates {
-                            cands,
-                            precisions: wants.side.then(Vec::new),
-                            bin_precisions: wants.bin.then(Vec::new),
-                            entropies: wants.ent.then(Vec::new),
-                            strides: st,
-                        }
+                        ImageCandidates { cands, strides: st, ..ImageCandidates::empty(wants, false) }
                     })
                     .collect(),
             ));
@@ -508,13 +502,18 @@ impl FoloModel {
         self.predict_raw_as(x, nms, self.head_mode())
     }
 
+    fn check_eval(&self, op: &str) -> Result<()> {
+        if self.is_training() {
+            return Err(Error::Invalid(format!(
+                "FoloModel::{op}: the model is in training mode; call eval() or fuse() first"
+            )));
+        }
+        Ok(())
+    }
+
     /// [`FoloModel::predict_raw`] with the `mode` branch and its post-processing ([`FoloModel::forward_head`]).
     pub fn predict_raw_as(&self, x: &Tensor, nms: &NmsConfig, mode: HeadMode) -> Result<RawPrediction> {
-        if self.is_training() {
-            return Err(Error::Invalid(
-                "FoloModel::predict_raw: the model is in training mode; call eval() or fuse() first".into(),
-            ));
-        }
+        self.check_eval("predict_raw")?;
         let _g = no_grad();
         let output = self.forward_head(x, mode)?;
         let (nc, mode) = (output.num_classes, output.mode);
@@ -538,12 +537,7 @@ impl FoloModel {
     /// for bit, with the box branch run only at the candidates. Boxes are in network-input pixels. Fails in
     /// training mode.
     pub fn predict_detections(&self, x: &Tensor, nms: &NmsConfig) -> Result<Vec<Vec<Detection>>> {
-        if self.is_training() {
-            return Err(Error::Invalid(
-                "FoloModel::predict_detections: the model is in training mode; call eval() or fuse() first"
-                    .into(),
-            ));
-        }
+        self.check_eval("predict_detections")?;
         if self.candidates_first_applies(x.device(), nms) {
             let cands = self.predict_candidates(x, nms)?;
             return Ok(cands.into_par_iter().map(|c| self.finish_candidates(&c, nms)).collect());

@@ -46,7 +46,16 @@ impl Iterator for Feeder {
     type Item = Result<(Batch, Staged)>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.rx.as_ref()?.recv().ok()
+        match self.rx.as_ref()?.recv() {
+            Ok(item) => Some(item),
+            Err(_) => {
+                self.rx = None;
+                match self.thread.take()?.join() {
+                    Ok(()) => None,
+                    Err(_) => Some(Err(Error::Failed("batch feeder thread panicked".into()))),
+                }
+            }
+        }
     }
 }
 
@@ -76,6 +85,28 @@ pub(crate) fn staged_tensor_as(
     let buf = ctx.upload_staged(staged).map_err(|e| Error::Core(e.into()))?;
     let x = folo_gpu::tensor_from_buffer(device, DType::U8, shape, buf)?;
     Ok(x.u8_to_float_scale(1.0 / 255.0, dtype)?)
+}
+
+/// Stream `iter` directly or through a background [`Feeder`] when `device` has a `folo-gpu` context.
+pub(crate) fn batch_source(iter: EpochIter, device: Device) -> Result<super::BatchSource> {
+    Ok(match folo_gpu::context_for(device) {
+        Some(c) => Box::new(Feeder::new(iter, c)?.map(|r| r.map(|(b, s)| (b, Some(s))))),
+        None => Box::new(iter.map(|r| r.map(|b| (b, None)).map_err(Error::from))),
+    })
+}
+
+/// Upload a batch (from a pre-staged GPU buffer if present, else via `batch_tensor`) as `dtype`.
+pub(crate) fn load_batch_tensor(
+    ctx: Option<&GpuContext>,
+    device: Device,
+    batch: &mut Batch,
+    staged: Option<Staged>,
+    dtype: DType,
+) -> Result<Tensor> {
+    match (ctx, staged) {
+        (Some(c), Some(st)) => staged_tensor_as(c, device, &st, batch.shape, dtype),
+        _ => crate::val::batch_tensor(batch, device, dtype),
+    }
 }
 
 #[cfg(test)]

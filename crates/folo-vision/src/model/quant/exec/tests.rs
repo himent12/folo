@@ -32,6 +32,18 @@ fn test_exec<'a>(plan: &'a Int8Plan, pool: &Rc<RefCell<ScratchPool>>) -> Int8<'a
     }
 }
 
+fn fused_conv(rng: &mut Rng, ci: usize, co: usize, k: usize, s: usize) -> ConvBnAct {
+    let mut conv = Init::new(rng).conv(ci, co, k, s);
+    conv.fuse_().unwrap();
+    conv
+}
+
+fn test_act<'a>(pool: &Rc<RefCell<ScratchPool>>, c: usize) -> QActU8<'a> {
+    let bg = Arc::new(BoundaryGrids::new(vec![Grid::from_range(-1.0, 1.0); c]));
+    let buf = pool.borrow_mut().take_buf(1, c, 16);
+    QActU8::new(pool, buf, [1, c, 4, 4], GridOwner::Owned(bg))
+}
+
 /// Weight and bias views sharing the same underlying storage `RwLock` must never deadlock during `qconv` or
 /// `qstem` packing (cache miss) or lookup (cache hit).
 #[test]
@@ -42,24 +54,17 @@ fn aliased_weight_and_bias_storage_does_not_deadlock() {
     let exec = test_exec(&plan, &pool);
 
     // Aliased conv (`bias` is a view into `weight`'s own storage).
-    let mut conv = Init::new(&mut rng).conv(8, 8, 3, 1);
-    conv.fuse_().unwrap();
+    let mut conv = fused_conv(&mut rng, 8, 8, 3, 1);
     conv.conv.bias = Some(conv.conv.weight.reshape([8 * 8 * 9]).unwrap().narrow(0, 0, 8).unwrap());
-    let bg = Arc::new(BoundaryGrids::new(vec![Grid::from_range(-1.0, 1.0); 8]));
-    let buf = pool.borrow_mut().take_buf(1, 8, 16);
-    let act = QActU8::new(&pool, buf, [1, 8, 4, 4], GridOwner::Owned(bg));
-    let first = exec.qconv(&conv, &[&act]).unwrap();
-    let second = exec.qconv(&conv, &[&act]).unwrap();
+    let act = test_act(&pool, 8);
+    let (first, second) = (exec.qconv(&conv, &[&act]).unwrap(), exec.qconv(&conv, &[&act]).unwrap());
     assert!(Arc::ptr_eq(&first, &second), "second qconv call must hit cache");
 
     // Aliased stem (`bias` is a view into `weight`'s own storage).
-    let mut stem = Init::new(&mut rng).conv(3, 16, 3, 2);
-    stem.fuse_().unwrap();
+    let mut stem = fused_conv(&mut rng, 3, 16, 3, 2);
     stem.conv.bias = Some(stem.conv.weight.reshape([16 * 3 * 9]).unwrap().narrow(0, 0, 16).unwrap());
-    let (s1, l1) = exec.qstem(&stem).unwrap();
-    let (s2, l2) = exec.qstem(&stem).unwrap();
-    assert!(Arc::ptr_eq(&s1, &s2), "second qstem call must hit cache");
-    assert!(l1.is_some() && l2.is_some());
+    let ((s1, l1), (s2, l2)) = (load_qstem(&stem).unwrap(), load_qstem(&stem).unwrap());
+    assert!(Arc::ptr_eq(&s1, &s2) && l1.is_some() && l2.is_some(), "second qstem call must hit cache");
 }
 
 /// Simulates an overlapping write completing between weight packing and `ScratchPool` step-cache insertion:
@@ -73,55 +78,34 @@ fn scratch_pool_step_cache_rejects_overlapping_write_race() {
     let exec = test_exec(&plan, &pool);
 
     // 1. Overlapping weight write and overlapping bias write for a conv entry.
-    let mut conv = Init::new(&mut rng).conv(8, 8, 1, 1);
-    conv.fuse_().unwrap();
-    let bg = Arc::new(BoundaryGrids::new(vec![Grid::from_range(-1.0, 1.0); 8]));
-    let buf = pool.borrow_mut().take_buf(1, 8, 16);
-    let act = QActU8::new(&pool, buf, [1, 8, 4, 4], GridOwner::Owned(bg));
-    let cv = ConvView::from_cba(&conv);
-    let parts = [&act];
+    let conv = fused_conv(&mut rng, 8, 8, 1, 1);
+    let act = test_act(&pool, 8);
+    let (cv, parts) = (ConvView::from_cba(&conv), [&act]);
     let part_specs = [(&act.m.bg.as_ref().grids, act.m.grid_offset, act.m.dims[1])];
 
     let (qc_old, live_old) = exec.qconv_view(cv, &parts).unwrap();
-    let live_old = live_old.expect("fresh conv pack yields liveness");
-    // Overlapping write mutates weight AFTER pack but BEFORE store_conv.
     conv.conv.weight.copy_from(&Tensor::full([8, 8, 1, 1], 0.25)).unwrap();
-    pool.borrow_mut().store_conv(0, cv, &part_specs, true, live_old, qc_old);
-    assert!(
-        !pool.borrow().conv_hit(0, cv, &part_specs, true),
-        "stale conv packed before overlapping weight write must not hit"
-    );
+    pool.borrow_mut().store_conv(0, cv, &part_specs, true, live_old.unwrap(), qc_old);
+    assert!(!pool.borrow().conv_hit(0, cv, &part_specs, true));
 
     let (qc_mid, live_mid) = exec.qconv_view(cv, &parts).unwrap();
-    let live_mid = live_mid.expect("re-pack after weight write yields liveness");
-    if let Some(bias) = &conv.conv.bias {
-        bias.copy_from(&Tensor::full([8], 1.5)).unwrap();
-        pool.borrow_mut().store_conv(0, cv, &part_specs, true, live_mid, qc_mid);
-        assert!(
-            !pool.borrow().conv_hit(0, cv, &part_specs, true),
-            "stale conv packed before overlapping bias write must not hit"
-        );
-    }
+    let live_mid = live_mid.expect("conv liveness token");
+    conv.conv.bias.as_ref().expect("fused conv bias").copy_from(&Tensor::full([8], 1.5)).unwrap();
+    pool.borrow_mut().store_conv(0, cv, &part_specs, true, live_mid, qc_mid);
+    assert!(!pool.borrow().conv_hit(0, cv, &part_specs, true));
 
     // 2. Overlapping weight write and overlapping bias write for a stem entry.
-    let mut stem = Init::new(&mut rng).conv(3, 16, 3, 2);
-    stem.fuse_().unwrap();
-    let (qs_old, slive_old) = exec.qstem(&stem).unwrap();
-    let slive_old = slive_old.expect("fresh stem pack yields liveness");
+    let stem = fused_conv(&mut rng, 3, 16, 3, 2);
+    let (qs_old, slive_old) = load_qstem(&stem).unwrap();
     stem.conv.weight.copy_from(&Tensor::full([16, 3, 3, 3], 0.125)).unwrap();
-    pool.borrow_mut().store_stem(&stem, slive_old, qs_old);
-    assert!(!pool.borrow().stem_hit(&stem), "stale stem packed before overlapping weight write must not hit");
+    pool.borrow_mut().store_stem(&stem, slive_old.unwrap(), qs_old);
+    assert!(!pool.borrow().stem_hit(&stem));
 
-    let (qs_mid, slive_mid) = exec.qstem(&stem).unwrap();
-    let slive_mid = slive_mid.expect("re-pack after weight write yields liveness");
-    if let Some(bias) = &stem.conv.bias {
-        bias.copy_from(&Tensor::full([16], -0.5)).unwrap();
-        pool.borrow_mut().store_stem(&stem, slive_mid, qs_mid);
-        assert!(
-            !pool.borrow().stem_hit(&stem),
-            "stale stem packed before overlapping bias write must not hit"
-        );
-    }
+    let (qs_mid, slive_mid) = load_qstem(&stem).unwrap();
+    let slive_mid = slive_mid.expect("stem liveness token");
+    stem.conv.bias.as_ref().expect("fused stem bias").copy_from(&Tensor::full([16], -0.5)).unwrap();
+    pool.borrow_mut().store_stem(&stem, slive_mid, qs_mid);
+    assert!(!pool.borrow().stem_hit(&stem));
 }
 
 /// Per-step `ScratchPool` conv and stem caches must invalidate immediately when a weight or bias tensor is
@@ -131,8 +115,7 @@ fn scratch_pool_step_cache_invalidates_on_in_place_weight_mutation() {
     let mut rng = Rng::seed(123);
     let plan = test_plan(BTreeMap::new(), BTreeMap::new());
     let pool = Rc::new(RefCell::new(ScratchPool::default()));
-    let mut conv = Init::new(&mut rng).conv(8, 8, 1, 1);
-    conv.fuse_().unwrap();
+    let conv = fused_conv(&mut rng, 8, 8, 1, 1);
     let bg = Arc::new(BoundaryGrids::new(vec![Grid::from_range(-1.0, 1.0); 8]));
 
     let run_once = || -> Vec<f32> {

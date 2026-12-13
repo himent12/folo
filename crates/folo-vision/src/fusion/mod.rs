@@ -325,57 +325,42 @@ pub fn dfl_consensus_scores(
         .collect()
 }
 
-/// Power-weighted ELC with DFL Shannon entropy, cross-stride agreement, and log-survival soft repulsion.
-#[allow(clippy::too_many_arguments)]
-pub fn dfl_repulse_scores(
-    kept: &[usize],
-    boxes: &[Xyxy],
-    repulse_boxes: &[Xyxy],
-    scores: &[f32],
-    classes: &[u32],
-    owner: Option<&[u32]>,
-    nms_iou: f32,
-    entropy: Option<&dyn Fn(usize) -> f32>,
-    stride: Option<&dyn Fn(usize) -> f32>,
-) -> Vec<f32> {
-    let args = (kept, boxes, repulse_boxes, scores, classes, owner, nms_iou, entropy, stride);
-    dfl_repulse_scores_impl(args, DFL_REPULSE_GAMMA, 0.0, false)
+macro_rules! def_repulse_scores {
+    ($($(#[$meta:meta])* pub fn $name:ident => ($gamma:expr, $psi:expr, $diou:expr);)*) => {
+        $(
+            $(#[$meta])*
+            #[allow(clippy::too_many_arguments)]
+            pub fn $name(
+                kept: &[usize],
+                boxes: &[Xyxy],
+                repulse_boxes: &[Xyxy],
+                scores: &[f32],
+                classes: &[u32],
+                owner: Option<&[u32]>,
+                nms_iou: f32,
+                entropy: Option<&dyn Fn(usize) -> f32>,
+                stride: Option<&dyn Fn(usize) -> f32>,
+            ) -> Vec<f32> {
+                dfl_repulse_scores_impl(
+                    (kept, boxes, repulse_boxes, scores, classes, owner, nms_iou, entropy, stride),
+                    $gamma,
+                    $psi,
+                    $diou,
+                )
+            }
+        )*
+    };
 }
 
-/// Confidence-Gated DFL Repulsion (`ScoreRule::DflCgr`, docs/MODEL.md §9.4).
-#[allow(clippy::too_many_arguments)]
-pub fn dfl_cgr_scores(
-    kept: &[usize],
-    boxes: &[Xyxy],
-    repulse_boxes: &[Xyxy],
-    scores: &[f32],
-    classes: &[u32],
-    owner: Option<&[u32]>,
-    nms_iou: f32,
-    entropy: Option<&dyn Fn(usize) -> f32>,
-    stride: Option<&dyn Fn(usize) -> f32>,
-) -> Vec<f32> {
-    let args = (kept, boxes, repulse_boxes, scores, classes, owner, nms_iou, entropy, stride);
-    dfl_repulse_scores_impl(args, DFL_CGR_GAMMA, DFL_CGR_PSI, false)
-}
-
-/// Center-distance-aware Confidence-Gated DFL Repulsion (`ScoreRule::DflCgrDiou`): identical to
-/// [`dfl_cgr_scores`] for concentric duplicate boxes, while replacing raw `IoU` with `max(0, DIoU)` in the
-/// sequential repulsion term to preserve adjacent overlapping objects in dense same-class clusters.
-#[allow(clippy::too_many_arguments)]
-pub fn dfl_cgr_diou_scores(
-    kept: &[usize],
-    boxes: &[Xyxy],
-    repulse_boxes: &[Xyxy],
-    scores: &[f32],
-    classes: &[u32],
-    owner: Option<&[u32]>,
-    nms_iou: f32,
-    entropy: Option<&dyn Fn(usize) -> f32>,
-    stride: Option<&dyn Fn(usize) -> f32>,
-) -> Vec<f32> {
-    let args = (kept, boxes, repulse_boxes, scores, classes, owner, nms_iou, entropy, stride);
-    dfl_repulse_scores_impl(args, DFL_CGR_GAMMA, DFL_CGR_PSI, true)
+def_repulse_scores! {
+    /// Power-weighted ELC with DFL Shannon entropy, cross-stride agreement, and log-survival soft repulsion.
+    pub fn dfl_repulse_scores => (DFL_REPULSE_GAMMA, 0.0, false);
+    /// Confidence-Gated DFL Repulsion (`ScoreRule::DflCgr`, docs/MODEL.md §9.4).
+    pub fn dfl_cgr_scores => (DFL_CGR_GAMMA, DFL_CGR_PSI, false);
+    /// Center-distance-aware Confidence-Gated DFL Repulsion (`ScoreRule::DflCgrDiou`): identical to
+    /// [`dfl_cgr_scores`] for concentric duplicate boxes, while replacing raw `IoU` with `max(0, DIoU)` in the
+    /// sequential repulsion term to preserve adjacent overlapping objects in dense same-class clusters.
+    pub fn dfl_cgr_diou_scores => (DFL_CGR_GAMMA, DFL_CGR_PSI, true);
 }
 
 type RepulseArgs<'a> = (
@@ -628,7 +613,7 @@ pub fn fuse_boxes_sebf(
             if !(b1[2] >= b1[0] && b1[3] >= b1[1]) {
                 return b;
             }
-            let b1_xyxy = Xyxy::new(b1[0] as f32, b1[1] as f32, b1[2] as f32, b1[3] as f32);
+            let b1_xyxy = Xyxy::from_array(b1.map(|v| v as f32));
             let b1_area = b1_xyxy.area();
             let (cw, ch) = (SEBF_C_REL * (b1[2] - b1[0]).max(1.0), SEBF_C_REL * (b1[3] - b1[1]).max(1.0));
             let c2 = [cw * cw, ch * ch, cw * cw, ch * ch];
@@ -646,11 +631,7 @@ pub fn fuse_boxes_sebf(
                     base * pe * ((SEBF_NU + 1.0) / (SEBF_NU + (diff * diff) / v_tilde))
                 })
             });
-            if b2[2] >= b2[0] && b2[3] >= b2[1] {
-                Xyxy::new(b2[0] as f32, b2[1] as f32, b2[2] as f32, b2[3] as f32)
-            } else {
-                b1_xyxy
-            }
+            if b2[2] >= b2[0] && b2[3] >= b2[1] { Xyxy::from_array(b2.map(|v| v as f32)) } else { b1_xyxy }
         })
         .collect()
 }

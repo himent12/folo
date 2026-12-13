@@ -16,6 +16,7 @@ use folo_data::{Image, Letterbox, LetterboxOptions};
 use folo_nn::io::ModelFile;
 use rayon::prelude::*;
 
+pub(crate) use config::validate_nms_rules;
 pub use config::{Precision, PredictConfig, Prediction, Timing, f16_unavailable};
 pub use letterbox::{letterbox_on_device, letterbox_on_device_as, letterbox_on_host};
 use letterbox::{letterbox_on_device_as_refs, letterbox_on_host_refs, letterbox_on_host_rgb0};
@@ -51,6 +52,10 @@ pub struct Predictor {
     fallback: Option<String>,
 }
 
+fn rect_opts(rect: bool) -> LetterboxOptions {
+    LetterboxOptions { stride: rect.then_some(32), ..LetterboxOptions::default() }
+}
+
 fn compute_letterboxes(imgs: &[&Image], rect: bool, s: u32) -> Result<Vec<Letterbox>> {
     if imgs.is_empty() {
         return Err(Error::Config("cannot predict an empty batch".into()));
@@ -60,8 +65,7 @@ fn compute_letterboxes(imgs: &[&Image], rect: bool, s: u32) -> Result<Vec<Letter
             return Err(Error::Config("cannot predict an empty image".into()));
         }
     }
-    let rect = rect && one_canvas_iter(imgs.iter().copied(), s);
-    let opts = LetterboxOptions { stride: rect.then_some(32), ..LetterboxOptions::default() };
+    let opts = rect_opts(rect && one_canvas_iter(imgs.iter().copied(), s));
     Ok(imgs.iter().map(|i| Letterbox::compute(i.width, i.height, s, s, &opts)).collect())
 }
 
@@ -621,16 +625,11 @@ impl PreparedBatch {
 
 #[inline]
 pub(crate) fn rect_canvas(w: u32, h: u32, s: u32, rect: bool) -> [u32; 2] {
-    if rect {
-        Letterbox::compute(w, h, s, s, &LetterboxOptions { stride: Some(32), ..LetterboxOptions::default() })
-            .out
-    } else {
-        [s, s]
-    }
+    if rect { Letterbox::compute(w, h, s, s, &rect_opts(true)).out } else { [s, s] }
 }
 
 fn one_canvas_iter<'a>(mut imgs: impl Iterator<Item = &'a Image>, s: u32) -> bool {
-    let opts = LetterboxOptions { stride: Some(32), ..LetterboxOptions::default() };
+    let opts = rect_opts(true);
     let canvas = |i: &Image| {
         (i.width > 0 && i.height > 0).then(|| Letterbox::compute(i.width, i.height, s, s, &opts).out)
     };
@@ -732,32 +731,20 @@ mod tests {
                 }
             }
         }
-        let img = Image::new(64, 64, [110, 90, 70]);
-        let mut pred = Predictor::new_v2(
-            model,
-            PredictConfig { imgsz: 64, conf: 0.0, max_det: 5, iou_alpha: 0.0, ..def.clone() },
-        )
-        .unwrap();
-        let d0 = pred.predict(&img).unwrap().detections;
-        pred.set_config(PredictConfig {
+        let opts = |alpha: f32, nms_kind| PredictConfig {
             imgsz: 64,
             conf: 0.0,
             max_det: 5,
-            iou_alpha: 0.5,
-            nms_kind: NmsKind::Diou,
+            iou_alpha: alpha,
+            nms_kind,
             ..def.clone()
-        })
-        .unwrap();
+        };
+        let img = Image::new(64, 64, [110, 90, 70]);
+        let mut pred = Predictor::new_v2(model, opts(0.0, NmsKind::Standard)).unwrap();
+        let d0 = pred.predict(&img).unwrap().detections;
+        pred.set_config(opts(0.5, NmsKind::Diou)).unwrap();
         let d5 = pred.predict(&img).unwrap().detections;
-        pred.set_config(PredictConfig {
-            imgsz: 64,
-            conf: 0.0,
-            max_det: 5,
-            iou_alpha: 0.9,
-            nms_kind: NmsKind::SoftLinear,
-            ..def
-        })
-        .unwrap();
+        pred.set_config(opts(0.9, NmsKind::SoftLinear)).unwrap();
         let d9 = pred.predict(&img).unwrap().detections;
         assert!(!d0.is_empty() && !d5.is_empty() && !d9.is_empty());
         assert!(

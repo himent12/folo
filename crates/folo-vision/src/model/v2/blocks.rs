@@ -262,13 +262,11 @@ impl WsQARepConv3x3 {
             .bn
             .as_ref()
             .ok_or_else(|| Error::Invalid("WsQARepConv3x3::forward_explicit_branches: missing bn".into()))?;
-        let p13 = Conv2dParams { stride: [1, 1], padding: [0, 1], dilation: [1, 1], groups: 1 };
-        let p31 = Conv2dParams { stride: [1, 1], padding: [1, 0], dilation: [1, 1], groups: 1 };
-        let p11 = Conv2dParams { stride: [1, 1], padding: [0, 0], dilation: [1, 1], groups: 1 };
         let mut z = x.conv2d_with(&b.w3x3, None, &CONV3X3_S1_P1)?;
-        z = z.add(&x.conv2d_with(&b.w1x3, None, &p13)?)?;
-        z = z.add(&x.conv2d_with(&b.w3x1, None, &p31)?)?;
-        z = z.add(&x.conv2d_with(&b.w1x1, None, &p11)?)?;
+        for (w, padding) in [(&b.w1x3, [0, 1]), (&b.w3x1, [1, 0]), (&b.w1x1, [0, 0])] {
+            let p = Conv2dParams { stride: [1, 1], padding, dilation: [1, 1], groups: 1 };
+            z = z.add(&x.conv2d_with(w, None, &p)?)?;
+        }
         if let Some(gamma_id) = &b.gamma_id {
             let scale = gamma_id.reshape([1, self.out_channels, 1, 1])?;
             z = z.add(&x.mul(&scale)?)?;

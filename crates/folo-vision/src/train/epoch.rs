@@ -16,7 +16,6 @@ use crate::loss::{
     device_loss_supported, encode_detection_loss_device, o2m_weight, step_loss, targets_from_normalized,
 };
 use crate::model::HeadOutput;
-use crate::val::batch_tensor;
 
 struct RestoreGrad(Vec<(Tensor, bool)>);
 impl Drop for RestoreGrad {
@@ -46,6 +45,12 @@ struct StepOutcome {
     kd: Option<[f32; 2]>,
     wiou_means: (Option<f32>, Option<f32>),
     grads: Option<Grads>,
+}
+
+impl StepOutcome {
+    fn pipelined(finite: bool, items: LossItems, grads: Option<Grads>) -> Self {
+        Self { finite, items, kd: None, wiou_means: (None, None), grads }
+    }
 }
 
 fn backward_with_scaler(total: &Tensor, scaler: Option<&GradScaler>) -> folo_core::Result<Grads> {
@@ -181,10 +186,7 @@ impl Trainer {
             }
             prev_hw = Some((bh, bw));
             let targets = targets_from_normalized(&batch.targets, n, bw, bh)?;
-            let x = match (&ctx, staged) {
-                (Some(c), Some(st)) => feed::staged_tensor_as(c, self.device, &st, batch.shape, in_dt)?,
-                _ => batch_tensor(&mut batch, self.device, in_dt)?,
-            };
+            let x = feed::load_batch_tensor(ctx.as_ref(), self.device, &mut batch, staged, in_dt)?;
             let lr = self.sched.lr_at(self.sched.step(), &self.opt.groups()[decay]);
             if snapshot_dirty {
                 snapshot.recapture()?;
@@ -260,9 +262,9 @@ impl Trainer {
                 }
                 self.acc.add_owned(step.grads.expect("finite batch produced gradients"))?;
                 (window_finite, self.consecutive_bad, finite_batches) = (true, 0, finite_batches + 1);
-                sum[0] += step.items.box_ as f64;
-                sum[1] += step.items.cls as f64;
-                sum[2] += step.items.dfl as f64;
+                for (s, v) in sum.iter_mut().zip([step.items.box_, step.items.cls, step.items.dfl]) {
+                    *s += v as f64;
+                }
             } else {
                 drop(step.grads);
                 snapshot.restore()?;
@@ -364,8 +366,7 @@ impl Trainer {
         if !kd_items.is_empty() {
             self.emitter.log(LogLevel::Info, distill_line(e, &kd_items));
         }
-        let f = finite_batches as f64;
-        let (b, c, d) = ((sum[0] / f) as f32, (sum[1] / f) as f32, (sum[2] / f) as f32);
+        let [b, c, d] = sum.map(|s| (s / finite_batches as f64) as f32);
         Ok(Some(folo_api::Loss { box_: b, cls: c, dfl: d, total: b + c + d }))
     }
 
@@ -407,13 +408,7 @@ impl Trainer {
             let (picks, slots) =
                 (dls.next().expect("picks").to_vec::<u32>()?, dls.next().expect("slots").to_vec::<u32>()?);
             if !(ok && items.is_finite() && total_val.is_finite()) {
-                return Ok(StepOutcome {
-                    finite: false,
-                    items,
-                    kd: None,
-                    wiou_means: (None, None),
-                    grads: None,
-                });
+                return Ok(StepOutcome::pipelined(false, items, None));
             }
             let host_asg = assignment_from_device_slices(
                 inp.n,
@@ -465,13 +460,7 @@ impl Trainer {
             let (tv, items, _) = unpack_loss_stats(&mut dls, has_o2o, w_m)?;
             (items, items.is_finite() && tv.is_finite() && bn_ok, gr)
         };
-        Ok(StepOutcome {
-            finite,
-            items,
-            kd: None,
-            wiou_means: (None, None),
-            grads: if finite { Some(grads_res?) } else { None },
-        })
+        Ok(StepOutcome::pipelined(finite, items, finite.then_some(grads_res).transpose()?))
     }
 
     fn run_standard_step(
@@ -614,10 +603,7 @@ impl Trainer {
             Some(s) => self.loader.epoch_shard(e, s.rank(), s.size())?,
             None => self.loader.epoch(e),
         };
-        Ok(match folo_gpu::context_for(self.device) {
-            Some(c) => Box::new(feed::Feeder::new(iter, c)?.map(|r| r.map(|(b, s)| (b, Some(s))))),
-            None => Box::new(iter.map(|r| r.map(|b| (b, None)).map_err(Error::from))),
-        })
+        feed::batch_source(iter, self.device)
     }
     fn is_mosaic_closed(&self, e: u32) -> bool {
         let a = &self.cfg.augment;

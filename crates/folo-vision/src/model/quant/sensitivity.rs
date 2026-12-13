@@ -136,13 +136,12 @@ impl Analyzer<'_> {
         let Some((oh, ow)) = able else {
             let wd = conv.conv.weight.dims();
             let (kh, kw) = if wd.len() == 4 { (wd[2], wd[3]) } else { (cfg.kernel, cfg.kernel) };
-            let oh = (h + 2 * cfg.padding)
-                .checked_sub(cfg.dilation * kh.saturating_sub(1) + 1)
-                .map(|v| v / cfg.stride.max(1) + 1);
-            let ow = (w + 2 * cfg.padding)
-                .checked_sub(cfg.dilation * kw.saturating_sub(1) + 1)
-                .map(|v| v / cfg.stride.max(1) + 1);
-            return Ok(oh.zip(ow));
+            let out_dim = |s: usize, k: usize| {
+                (s + 2 * cfg.padding)
+                    .checked_sub(cfg.dilation * k.saturating_sub(1) + 1)
+                    .map(|v| v / cfg.stride.max(1) + 1)
+            };
+            return Ok(out_dim(h, kh).zip(out_dim(w, kw)));
         };
 
         let taps = cfg.kernel * cfg.kernel;
@@ -386,10 +385,7 @@ fn finish_sensitivity_entries(
     mut entries: Vec<ConvSensitivity>,
     input_hw: (usize, usize),
 ) -> Vec<ConvSensitivity> {
-    let mut total_macs = 0u64;
-    for e in &entries {
-        total_macs = total_macs.saturating_add(e.macs);
-    }
+    let total_macs = entries.iter().fold(0u64, |acc, e| acc.saturating_add(e.macs));
     let total_f = (total_macs.max(1)) as f64;
     let input_area = (input_hw.0.saturating_mul(input_hw.1)).max(1) as f64;
     for e in &mut entries {

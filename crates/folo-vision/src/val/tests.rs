@@ -97,14 +97,7 @@ fn clipping_pair_capacity_and_config_validation() {
 
     let (model, ds) = untrained(Device::Cpu);
     let most = AtomicUsize::new(0);
-    let mut post = Post {
-        ev: Evaluator::new(1),
-        samples: Vec::new(),
-        kept: Vec::new(),
-        index: 0,
-        most: &most,
-        from_pairs: 0,
-    };
+    let mut post = Post::new(Evaluator::new(1), &most);
     post.add(
         Decoded {
             images: Outputs::Host(vec![(vec![Xyxy::new(0., 60., 100., 200.)], vec![0.9])]),
@@ -166,36 +159,29 @@ fn clipping_pair_capacity_and_config_validation() {
 
 #[test]
 fn validate_matches_serial_cpu_and_gpu() {
+    use crate::fusion::ScoreRule;
+    const CASES: [(BoxFusion, ScoreRule); 3] = [
+        (BoxFusion::None, ScoreRule::None),
+        (BoxFusion::Dfl, ScoreRule::None),
+        (BoxFusion::Dfl, ScoreRule::DflRepulse),
+    ];
     let (model, ds) = untrained(Device::Cpu);
-    for (fusion, score) in [
-        (BoxFusion::None, crate::fusion::ScoreRule::None),
-        (BoxFusion::Dfl, crate::fusion::ScoreRule::None),
-        (BoxFusion::Dfl, crate::fusion::ScoreRule::DflRepulse),
-    ] {
+    for (fusion, score) in CASES {
         check_against_serial(&model, &ds, 0.0, fusion, score);
     }
 
     let Some(device) = gpu() else { return };
     let (mut gmodel, gds) = untrained(device);
     let conf = NmsConfig::val().conf;
-    for (fusion, score) in [
-        (BoxFusion::None, crate::fusion::ScoreRule::None),
-        (BoxFusion::Dfl, crate::fusion::ScoreRule::None),
-        (BoxFusion::Dfl, crate::fusion::ScoreRule::DflRepulse),
-    ] {
+    for (fusion, score) in CASES {
         assert_eq!(check_against_serial(&gmodel, &gds, 0.0, fusion, score), 0);
         assert_eq!(check_against_serial(&gmodel, &gds, conf, fusion, score), 10);
     }
     if folo_core::backend::computes_f16(device) {
         gmodel.to_dtype(DType::F16).unwrap();
-        assert_eq!(
-            check_against_serial(&gmodel, &gds, conf, BoxFusion::None, crate::fusion::ScoreRule::None),
-            10
-        );
-        assert_eq!(
-            check_against_serial(&gmodel, &gds, conf, BoxFusion::Dfl, crate::fusion::ScoreRule::DflRepulse),
-            10
-        );
+        for (fusion, score) in [CASES[0], CASES[2]] {
+            assert_eq!(check_against_serial(&gmodel, &gds, conf, fusion, score), 10);
+        }
     }
 }
 
@@ -254,14 +240,7 @@ fn device_pairs_match_full_rows_nms() {
     let (most, boxes) = (AtomicUsize::new(0), decoded.narrow(1, 0, 4).unwrap());
     let (empty_aux, dfl_aux) = (DflAux::default(), DflAux { precision: Some(prec), ..DflAux::default() });
     for (cap, served) in [(a * nc, 3), (1024, 1), (200, 0)] {
-        let mut post = Post {
-            ev: Evaluator::new(nc),
-            samples: Vec::new(),
-            kept: Vec::new(),
-            index: 0,
-            most: &most,
-            from_pairs: 0,
-        };
+        let mut post = Post::new(Evaluator::new(nc), &most);
         let pairs = folo_gpu::detect::multi_label_candidates(&decoded, conf, cap).unwrap();
         let (words, region) = (pairs.to_vec::<u32>().unwrap(), folo_gpu::detect::candidate_region_words(cap));
         assert_eq!((0..b).map(|i| words[i * region] as usize).collect::<Vec<_>>(), counts);

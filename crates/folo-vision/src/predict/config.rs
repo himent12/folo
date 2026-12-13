@@ -56,6 +56,23 @@ impl Default for PredictConfig {
     }
 }
 
+/// Validate NMS suppression kind against score rescoring and box fusion rules (shared by `PredictConfig` and `ValConfig`).
+pub(crate) fn validate_nms_rules(nms_kind: NmsKind, score: ScoreRule, fusion: BoxFusion) -> Result<()> {
+    if let Some(sigma) = nms_kind.gaussian_sigma()
+        && (!sigma.is_finite() || sigma <= 0.0)
+    {
+        return Err(Error::Config(format!("Gaussian NMS sigma must be finite and > 0; got {sigma}")));
+    }
+    if nms_kind.is_soft() && (score != ScoreRule::None || fusion == BoxFusion::Sebf) {
+        return Err(Error::Config(
+            "cannot combine Soft-NMS or Matrix-NMS with ScoreRule rescoring or BoxFusion::Sebf \
+             (score-decaying NMS has no hard suppression clusters)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 impl PredictConfig {
     pub(super) fn validate(&self) -> Result<()> {
         if self.imgsz == 0 || !self.imgsz.is_multiple_of(32) || self.imgsz > 8192 {
@@ -79,19 +96,7 @@ impl PredictConfig {
         if self.max_det == 0 {
             return Err(Error::Config("max_det must be at least 1".into()));
         }
-        if let Some(sigma) = self.nms_kind.gaussian_sigma()
-            && (!sigma.is_finite() || sigma <= 0.0)
-        {
-            return Err(Error::Config(format!("Gaussian NMS sigma must be finite and > 0; got {sigma}")));
-        }
-        if self.nms_kind.is_soft() && (self.score != ScoreRule::None || self.fusion == BoxFusion::Sebf) {
-            return Err(Error::Config(
-                "cannot combine Soft-NMS or Matrix-NMS with ScoreRule rescoring or BoxFusion::Sebf \
-                 (score-decaying NMS has no hard suppression clusters)"
-                    .into(),
-            ));
-        }
-        Ok(())
+        validate_nms_rules(self.nms_kind, self.score, self.fusion)
     }
 
     pub(super) fn nms(&self) -> NmsConfig {

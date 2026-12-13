@@ -69,6 +69,12 @@ pub struct FoloV2Config {
     pub bn_momentum: f64,
 }
 
+macro_rules! v2_builders {
+    ($($(#[$meta:meta])* pub fn $name:ident($field:ident: $ty:ty);)*) => {
+        $($(#[$meta])* pub fn $name(mut self, $field: $ty) -> Self { self.$field = $field; self })*
+    };
+}
+
 impl FoloV2Config {
     /// Build a default `FOLO v2-Iso` config for `scale` (`"n" | "s" | "m" | "l" | "x"`) and `num_classes`.
     pub fn new(scale: &str, num_classes: usize) -> Result<Self> {
@@ -92,51 +98,26 @@ impl FoloV2Config {
         Ok(cfg)
     }
 
-    /// Select an explicit architecture spec (`2` = legacy pre-compaction layout, `3` = current compact layout).
-    pub fn with_spec(mut self, spec: u32) -> Self {
-        self.spec = spec;
-        self
-    }
-
     /// Whether this config selects the legacy pre-compaction `spec: 2` layout.
     pub fn is_legacy_spec(&self) -> bool {
         self.spec == FOLO2_SPEC_LEGACY
     }
 
-    /// Enable or disable the one-to-one (`PeakSuppress`) head branch.
-    pub fn with_head(mut self, head: HeadMode) -> Self {
-        self.head = head;
-        self
-    }
-
-    /// Enable or disable the separate `iou_out: Conv1×1(c_box → 1)` branch.
-    pub fn with_iou_head(mut self, on: bool) -> Self {
-        self.iou_head = on;
-        self
-    }
-
-    /// Select `SPD-Stem` (`true`) or standard `Conv3×3 s=2` stem (`false`).
-    pub fn with_spd_stem(mut self, on: bool) -> Self {
-        self.spd_stem = on;
-        self
-    }
-
-    /// Select `v2-Plus` (`true`) or `v2-Iso` (`false`).
-    pub fn with_plus(mut self, on: bool) -> Self {
-        self.plus = on;
-        self
-    }
-
-    /// Enable or disable relocated `FullPAD-Lite` FiLM gates on `P3`/`P4` head inputs.
-    pub fn with_fullpad(mut self, on: bool) -> Self {
-        self.fullpad = on;
-        self
-    }
-
-    /// Use MAL focal bias prior (`-4.595`) instead of the plain-BCE prior.
-    pub fn with_mal_bias_prior(mut self, on: bool) -> Self {
-        self.mal_bias_prior = on;
-        self
+    v2_builders! {
+        /// Select an explicit architecture spec (`2` = legacy pre-compaction layout, `3` = current compact layout).
+        pub fn with_spec(spec: u32);
+        /// Enable or disable the one-to-one (`PeakSuppress`) head branch.
+        pub fn with_head(head: HeadMode);
+        /// Enable or disable the separate `iou_out: Conv1×1(c_box → 1)` branch.
+        pub fn with_iou_head(iou_head: bool);
+        /// Select `SPD-Stem` (`true`) or standard `Conv3×3 s=2` stem (`false`).
+        pub fn with_spd_stem(spd_stem: bool);
+        /// Select `v2-Plus` (`true`) or `v2-Iso` (`false`).
+        pub fn with_plus(plus: bool);
+        /// Enable or disable relocated `FullPAD-Lite` FiLM gates on `P3`/`P4` head inputs.
+        pub fn with_fullpad(fullpad: bool);
+        /// Use MAL focal bias prior (`-4.595`) instead of the plain-BCE prior.
+        pub fn with_mal_bias_prior(mal_bias_prior: bool);
     }
 
     /// Whether the config builds the dual `o2m + o2o` head.
@@ -267,7 +248,7 @@ pub struct ScalingV2 {
 impl ScalingV2 {
     /// Resolve scale parameters for a validated [`FoloV2Config`].
     pub fn of(cfg: &FoloV2Config) -> Self {
-        // `(width, max_channels, stage2_m, bb_m, stage5_m, neck_m, out3_m, out5_m, hyper_edges, c_box, c_cls)`
+        let legacy = cfg.is_legacy_spec();
         let (
             width,
             max_channels,
@@ -280,27 +261,20 @@ impl ScalingV2 {
             hyper_edges,
             c_box,
             c_cls,
-        ) = if cfg.is_legacy_spec() {
-            match cfg.scale.as_str() {
-                "n" => (0.25, 1024, 1, 2, 2, 1, 1, 2, 16, 48, 64),
-                "s" => (0.50, 1024, 1, 2, 2, 1, 1, 2, 32, 48, 64),
-                "m" => (0.75, 768, 2, 3, 3, 2, 2, 3, 32, 64, 128),
-                "l" => (1.00, 768, 2, 4, 4, 2, 2, 3, 48, 64, 160),
-                "x" => (1.25, 1024, 2, 4, 4, 2, 2, 4, 64, 80, 192),
-                other => panic!("FoloV2Config::validate must be called first (got `{other}`)"),
-            }
-        } else {
-            match cfg.scale.as_str() {
-                "n" => (0.25, 768, 1, 2, 3, 1, 1, 1, 16, 32, 64),
-                "s" => (0.50, 768, 1, 2, 3, 1, 1, 1, 32, 32, 64),
-                "m" => (0.75, 768, 2, 3, 3, 2, 2, 2, 32, 48, 96),
-                "l" => (1.00, 512, 2, 4, 4, 2, 2, 2, 48, 64, 128),
-                "x" => (1.25, 640, 2, 4, 4, 2, 2, 3, 64, 64, 160),
-                other => panic!("FoloV2Config::validate must be called first (got `{other}`)"),
-            }
+        ) = match (legacy, cfg.scale.as_str()) {
+            (true, "n") => (0.25, 1024, 1, 2, 2, 1, 1, 2, 16, 48, 64),
+            (true, "s") => (0.50, 1024, 1, 2, 2, 1, 1, 2, 32, 48, 64),
+            (true, "m") => (0.75, 768, 2, 3, 3, 2, 2, 3, 32, 64, 128),
+            (true, "l") => (1.00, 768, 2, 4, 4, 2, 2, 3, 48, 64, 160),
+            (true, "x") => (1.25, 1024, 2, 4, 4, 2, 2, 4, 64, 80, 192),
+            (false, "n") => (0.25, 768, 1, 2, 3, 1, 1, 1, 16, 32, 64),
+            (false, "s") => (0.50, 768, 1, 2, 3, 1, 1, 1, 32, 32, 64),
+            (false, "m") => (0.75, 768, 2, 3, 3, 2, 2, 2, 32, 48, 96),
+            (false, "l") => (1.00, 512, 2, 4, 4, 2, 2, 2, 48, 64, 128),
+            (false, "x") => (1.25, 640, 2, 4, 4, 2, 2, 3, 64, 64, 160),
+            (_, other) => panic!("FoloV2Config::validate must be called first (got `{other}`)"),
         };
         let plus = usize::from(cfg.plus);
-        let out5_plus = if cfg.is_legacy_spec() { 0 } else { plus };
         ScalingV2 {
             width,
             max_channels,
@@ -309,7 +283,7 @@ impl ScalingV2 {
             stage5_m: stage5_m + plus,
             neck_m,
             out3_m: out3_m + plus,
-            out5_m: out5_m + out5_plus,
+            out5_m: out5_m + if legacy { 0 } else { plus },
             hyper_edges,
             c_box,
             c_cls,

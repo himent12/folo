@@ -207,30 +207,30 @@ pub enum C3k2Block {
     C3k(C3k),
 }
 
+macro_rules! match_c3k2 {
+    ($self:expr, |$b:ident| $body:expr) => {
+        match $self {
+            Self::Bottleneck($b) => $body,
+            Self::C3k($b) => $body,
+        }
+    };
+}
+
 impl Module for C3k2Block {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        match self {
-            Self::Bottleneck(b) => b.visit_children(f),
-            Self::C3k(b) => b.visit_children(f),
-        }
+        match_c3k2!(self, |b| b.visit_children(f))
     }
 }
 
 impl Forward for C3k2Block {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        match self {
-            Self::Bottleneck(b) => b.forward(x),
-            Self::C3k(b) => b.forward(x),
-        }
+        match_c3k2!(self, |b| b.forward(x))
     }
 }
 
 impl Fuse for C3k2Block {
     fn fuse_(&mut self) -> Result<()> {
-        match self {
-            Self::Bottleneck(b) => b.fuse_(),
-            Self::C3k(b) => b.fuse_(),
-        }
+        match_c3k2!(self, |b| b.fuse_())
     }
 }
 
