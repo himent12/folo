@@ -341,10 +341,45 @@ impl FoloApp {
                 .child(div().w(px(120.)).flex_none().child(pick))
                 .child(help_wrap(&t, help).flex_1().min_w_0())
         });
+        let recovery = self.preemption_retries().map(|count| {
+            let label = |n| match n {
+                0 => "Off".to_owned(),
+                1 => "1 retry".to_owned(),
+                _ => format!("{n} retries"),
+            };
+            let pick = self.select(
+                "nr-preempt",
+                label(count).into(),
+                (0..=crate::cloud::MAX_RETRIES).map(|n| (label(n).into(), None)).collect(),
+                count as usize,
+                window,
+                cx,
+                Rc::new(|this, i, _, _| {
+                    if let Some(f) = this.new_run.as_mut() {
+                        f.preempt_retries = i as u32;
+                        f.compute_error.take_if(|(c, _)| *c == ComputeField::Retries);
+                    }
+                }),
+            );
+            let help = match (count, width) {
+                (0, _) => "If the provider removes a GPU, the run ends.",
+                (_, 1) => "If the GPU is reclaimed, resume from the last synced checkpoint within the time limit.",
+                _ => "If a GPU is reclaimed, restart the group from the last synced checkpoint within the time limit.",
+            };
+            let name = if width > 1 { "Swarm retries" } else { "Spot auto-resume" };
+            hstack(12.)
+                .child(field_label(&t, name).flex_none())
+                .child(div().w(px(120.)).flex_none().child(pick))
+                .child(match error_on(ComputeField::Retries) {
+                    Some(e) => danger_wrap(&t, e).flex_1().min_w_0(),
+                    None => help_wrap(&t, help).flex_1().min_w_0(),
+                })
+        });
         vstack(if window.viewport_size().height < px(760.) { 8. } else { 12. })
             .child(two_col(left, right))
             .children(swarm)
             .child(stop_after)
+            .children(recovery)
             .into_any_element()
     }
 

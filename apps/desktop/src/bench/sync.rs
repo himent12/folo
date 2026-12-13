@@ -255,7 +255,12 @@ impl FoloApp {
         }
         self.bench.reloading.insert(key.clone(), false);
         let (since, b, b_req) = (self.bench.ev_seq, bench.to_string(), bench.to_string());
-        let finish = move |this: &mut Self, differs: bool, cx: &mut Context<Self>| {
+        let finish = move |this: &mut Self, differs: bool, failed: bool, cx: &mut Context<Self>| {
+            if failed {
+                this.bench.refresh_failures.insert(key.clone());
+            } else {
+                this.bench.refresh_failures.remove(&key);
+            }
             if this.bench.reloading.remove(&key).unwrap_or(false) || differs {
                 this.reload(&key.0, key.1, cx);
             }
@@ -265,6 +270,7 @@ impl FoloApp {
                 cx,
                 move |api| api.bench_entries(&b_req),
                 move |this, r, cx| {
+                    let failed = r.is_err();
                     let s = &mut this.bench;
                     let differs = apply_map_reload(
                         &mut s.entries,
@@ -278,13 +284,14 @@ impl FoloApp {
                         |e| !e.status.is_active(),
                         upsert_entry,
                     );
-                    finish(this, differs, cx);
+                    finish(this, differs, failed, cx);
                 },
             ),
             Reload::Loops => self.fetch(
                 cx,
                 move |api| api.bench_loops(&b_req),
                 move |this, r, cx| {
+                    let failed = r.is_err();
                     let s = &mut this.bench;
                     apply_map_reload(
                         &mut s.loops,
@@ -298,13 +305,14 @@ impl FoloApp {
                         |l| !l.status.is_active(),
                         upsert_loop,
                     );
-                    finish(this, false, cx);
+                    finish(this, false, failed, cx);
                 },
             ),
             Reload::List => self.fetch(
                 cx,
                 |api| api.benches(),
                 move |this, r, cx| {
+                    let failed = r.is_err();
                     match r {
                         Ok(fresh) => {
                             let s = &this.bench;
@@ -324,7 +332,7 @@ impl FoloApp {
                         Err(e) if this.bench.list.ready().is_none() => this.bench.list = Load::Failed(e),
                         Err(_) => {}
                     }
-                    finish(this, false, cx);
+                    finish(this, false, failed, cx);
                 },
             ),
         }
@@ -333,6 +341,7 @@ impl FoloApp {
     pub(super) fn forget(&mut self, id: &str) {
         self.touch(id);
         self.bench.removed.insert(id.to_string(), self.bench.ev_seq);
+        self.bench.refresh_failures.retain(|(b, _)| b != id);
     }
 
     pub(super) fn touch(&mut self, id: &str) {

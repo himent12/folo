@@ -7,6 +7,7 @@ import { inferenceMetaKey, type InferenceConfig } from '$lib/inference/browser';
 import { router } from '$lib/router';
 import { toast } from '$lib/ui/toast';
 import { formatConfThreshold, isFiniteUnit, normalizePerClassConf, parseClassId, roundConf, sortedClassIds, type PerClassConfMap } from './perClassConf';
+import { takePlaygroundImage } from './openImage';
 import { DEFAULTS, type Source } from './predict';
 import type { CompareViewMode } from './useCompare';
 
@@ -128,6 +129,7 @@ export interface Kept {
   classes?: () => string[]; onRestorePerClassOrigin?: (origin: { modelId: string | null; classes: string[] }) => void;
   labels: Signal<boolean>; scores: Signal<boolean>; truth: Signal<boolean>; hidden: Signal<Set<number>>;
   compare?: Signal<boolean>; modelB?: () => string | null; pickModelB?: (id: string) => void; compareView?: Signal<CompareViewMode>;
+  setFiles: (files: readonly File[]) => void;
   setSource: (s: Source) => void; choose: () => () => boolean; model: () => string | null; pickModel: (id: string) => void;
   onModelUrl?: (write: (id: string) => void) => void;
 }
@@ -208,8 +210,10 @@ export function keepSession(k: Kept): (model: string, s: Source, runOn: string, 
   onCleanup(() => lookup?.abort());
 
   let reuse: string | null = null;
+  const incoming = takePlaygroundImage();
   const keptSrc = saved?.source ?? null;
-  if (keptSrc && (!url.image || (keptSrc.kind === 'dataset' && keptSrc.ds.id === url.image.dataset && keptSrc.img.id === url.image.image))) {
+  if (incoming) k.setFiles([incoming]);
+  else if (keptSrc && (!url.image || (keptSrc.kind === 'dataset' && keptSrc.ds.id === url.image.dataset && keptSrc.img.id === url.image.image))) {
     const s = restore(keptSrc);
     k.setSource(s);
     if (saved?.pred) { k.pred.set(saved.pred); k.hidden.set(new Set(saved.hidden)); reuse = `${saved.pred.model_id}|${sourceKey(s)}|${saved.runOn}|${inferenceMetaKey(saved.pred.inference)}`; }

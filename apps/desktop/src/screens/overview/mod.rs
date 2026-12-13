@@ -1,5 +1,6 @@
 //! Overview: the live run, the machine, recent runs, best models and datasets at a glance.
 
+mod activity;
 mod datasets;
 mod getting_started;
 mod idle;

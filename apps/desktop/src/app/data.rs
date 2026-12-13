@@ -719,12 +719,8 @@ impl FoloApp {
                         }
                         if tick.is_multiple_of(50) {
                             this.poll_lists(cx);
-                            if this.instance_alive() || this.instances_missing() {
-                                this.refresh_instances(cx);
-                            }
-                        }
-                        if tick.is_multiple_of(300) && this.cloud.instances.error().is_some() {
-                            this.refresh_instances(cx);
+                            this.ensure_overview_work(true, cx);
+                            this.poll_cloud_status(tick.is_multiple_of(300), cx);
                         }
                         if changed {
                             cx.notify();

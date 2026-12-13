@@ -239,6 +239,23 @@ folo serve                      # http://127.0.0.1:7878
 - **Train and inspect.** Open a dataset and choose **Train on this dataset**. Follow validation scores on Overview.
   **So far** focuses on measured epochs. **All** shows the planned run. Open the run for validation samples,
   per-class mAP and logs, then try a saved model on a new image in the Playground.
+- **Compare runs.** Select two to four runs and choose a baseline. Export a CSV or copy the comparison
+  as Markdown. The baseline comes first. Check the effective batch size, warmup, seed and other
+  settings before interpreting a difference. A blank metric means the value is unavailable.
+  Compare scores only within the same dataset.
+- **Continue from Overview.** Select a labeling job, benchmark or loop below the chart to open it.
+  Desktop refreshes the instance list every five seconds while Overview is open. If termination is
+  unconfirmed, use the warning to check the instance in Cloud settings. A failed refresh leaves a warning
+  until the server responds. After a connection error, Desktop checks the retry budget again while the run
+  is open and when you reopen it.
+  On larger screens, **Open image** takes a local image into the Playground. It uses the current
+  inference settings, so a server model receives the selected image.
+- **Review sample errors.** In **Samples**, choose **FP** for extra detections, **FN** for missed objects or
+  **TP** for matches. Each count is the number of images with at least one such box. One image can appear
+  in several filters. Both apps match boxes of the same class at an overlap (IoU) of at least 0.50.
+  Sort by **Worst** to see the most errors first, then open an image and use the arrow keys to move through
+  the filtered set. The server saves predictions with confidence of at least 0.25. Raise the slider to filter
+  out lower scores. Hiding a box layer only changes the drawing.
 - **Inspect an image.** In the Playground, use **Replace** beside the image to switch inputs. Open **Export**
   on a phone to save an annotated PNG or the detections as JSON. In **Compare A/B**, open **Models** to
   change either model or its compute location. After zooming in, focus the image and use the arrow keys to

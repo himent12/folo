@@ -139,11 +139,15 @@ stopped run shows exactly where it stopped):
   `provisioning`, waits with bounded exponential backoff (`preemption_backoff`, default `10 s`, scaling `1× / 2× / 4×`
   across retries), launches a replacement worker under the run's remaining `max_hours` deadline, and continues training
   from `weights/last.folo`. Up to 3 automatic recoveries (`max_preemption_retries`) are attempted per run by default,
-  and callers can override the per-run limit in `0..=20` (`0` disables automatic spot recovery) via
+  and callers can override the per-run limit in `0..=20` (`0` disables automatic spot recovery). In Studio and Desktop,
+  open **New run**, select a provisioned connection and choose **Spot auto-resume** or **Swarm retries**. Set
+  the value to zero (**Off** in Desktop) to disable recovery. These settings also apply through
   `folo train --cloud <CONNECTION_ID> --max-preempt-retries N`, MCP `train` (`max_preempt_retries`), or
   `POST /api/runs` (`max_preempt_retries`, advertised by `cloud_spot_resume` in `/api/health` `features`; rejected on
   local runs with `invalid_config`). Recovery state (`retries`, `max_retries`, `recovering`, `preempted_instances`) is
-  persisted in `runs/<id>/cloud.json` across restarts and surfaced as `cloud_preemption` on `GET /api/runs/{id}`, in
+  persisted in `runs/<id>/cloud.json` across restarts. Desktop reads the saved limit from run detail,
+  shows **Off** for zero, and updates when a replacement worker starts. The same recovery state is
+  available as `cloud_preemption` on `GET /api/runs/{id}`, in
   MCP `run_status`, and in `folo train --cloud` progress output; a server crash during preemption recovery backoff
   resumes automatically on restart. Automatic resume never runs after a manual termination (`DELETE /api/cloud/instances/{id}` / `folo cloud
   terminate`), a user stop request (`POST /api/runs/{id}/stop` — a stop requested during recovery backoff cancels

@@ -539,7 +539,10 @@ fn folo2_new_run_colab_swarm_list_filters_int8_cli_arch_caches_and_models_compar
         t.nr_mut().run_on = Some(colab.id.clone());
         t.sync_compute(cx);
     });
-    h.assert_keys(&["nr-run-on", "nr-gpu", "nr-swarm"]);
+    h.assert_keys(&["nr-run-on", "nr-gpu", "nr-swarm", "nr-preempt"]);
+    h.check_eq(|t| t.preemption_retries(), Some(3));
+    h.click_option("nr-preempt", 0);
+    h.check_eq(|t| t.preemption_retries(), Some(0));
     h.check_eq(|t| t.colab_swarm_size(), 1);
     h.click_option("nr-swarm", 1);
     h.act(|t, cx| {
@@ -548,9 +551,17 @@ fn folo2_new_run_colab_swarm_list_filters_int8_cli_arch_caches_and_models_compar
         t.store.features.retain(|s| s != folo_api::FEATURE_COLAB_SWARM);
         assert!(t.compute_blocked().is_some());
         t.store.features.push(folo_api::FEATURE_COLAB_SWARM.into());
+        assert_eq!(t.preemption_retries(), Some(0));
+        t.store.features.retain(|s| s != crate::cloud::SPOT_RESUME);
+        assert_eq!(t.preemption_retries(), None);
+        t.store.features.push(crate::cloud::SPOT_RESUME.into());
+        let provider = t.cloud.providers.ready_mut().unwrap().iter_mut().find(|p| p.id == "colab").unwrap();
+        provider.provisions = false;
+        assert_eq!(t.preemption_retries(), None);
     });
     h.click_option("nr-run-on", 0);
-    h.check(|t| t.nr().run_on.is_none() && t.nr().swarm_size == 1);
+    h.check(|t| t.nr().run_on.is_none() && t.nr().swarm_size == 1 && t.preemption_retries().is_none());
+    h.assert_unmounted(&["nr-preempt"]);
 
     let mut h = AppHarness::open();
     h.check(|t| t.store.supports_folo2());

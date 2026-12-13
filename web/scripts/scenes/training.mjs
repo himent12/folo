@@ -54,6 +54,12 @@ export const runScenes = [
   { name: 'run-live-phone-classes', path: '/runs/run_7d1e', advance: 4000, viewports: VP_M, fullPage: true, setup: async (page) => (await tabClick(page, 'Classes'), park(page)) },
   { name: 'run-failed', path: '/runs/run_a2f0', viewports: VP_ALL },
   { name: 'run-failed-report', path: '/runs/run_a2f0', fullPage: false, viewports: VP_DLM, setup: clickPark('button.c-more') },
+  { name: 'run-samples', path: '/runs/run_c19a', fullPage: false, viewports: VP_ALL, setup: async (page) => {
+    await until(page, '#samples .cell');
+    await page.getByLabel('Sort samples', { exact: true }).selectOption('worst');
+    await page.locator('#samples').scrollIntoViewIfNeeded();
+    await park(page);
+  } },
   { name: 'run-completed', path: '/runs/run_c19a', viewports: VP_DLM },
   { name: 'run-train-split', path: '/runs/run_m1n1', search: 'scenario=train-split', viewports: VP_DLM },
   { name: 'run-queued', path: '/runs/run_q4n2', viewports: VP_ALL },

@@ -17,18 +17,22 @@ import Segmented from '$lib/ui/Segmented';
 import Select from '$lib/ui/Select.tsx';
 import Skeleton from '$lib/ui/Skeleton';
 import Slider from '$lib/ui/Slider';
+import { reviewSample, sampleOrders, selectSamples, type ReviewedSample, type SampleFilter, type SampleSort } from './sampleErrors';
 
 interface SamplesProps {
   runId: string; classes: string[]; epochsDone: number; title?: string;
   unavailable?: boolean; datasetGone?: boolean; ended?: boolean; pending?: boolean;
 }
-interface SampleInspectorProps {
-  samples: Sample[]; index: number | null; onindex: (i: number | null) => void;
-  epoch: number | undefined; classes: string[]; preds: (s: Sample) => ScoredBox[];
-  truth: (s: Sample) => Box[]; describe: (s: Sample) => string; datasetGone?: boolean;
+interface SampleInspectorProps<T extends Sample> {
+  samples: T[]; index: number | null; onindex: (i: number | null) => void;
+  epoch: number | undefined; classes: string[]; preds: (s: T) => ScoredBox[];
+  truth: (s: T) => Box[]; describe: (s: T) => string; datasetGone?: boolean;
 }
 
 const fileCaches = new WeakMap<object, Map<string, Promise<string | null>>>();
+const compactOrders = sampleOrders.map((o) => ({
+  ...o, short: { order: 'Order', worst: 'Worst', fp: 'Most FP', fn: 'Most FN' }[o.value],
+}));
 const SHOW_OPTIONS = [{ value: 'both' as const, label: 'Both' }, { value: 'pred' as const, label: 'Predicted' }, { value: 'truth' as const, label: 'Truth' }];
 
 /** Resolves a dataset image's base file name once per API instance, or null when unavailable. */
@@ -53,7 +57,7 @@ export function imageFileName(datasetId: string, imageId: string): Promise<strin
 }
 
 /** Modal inspector for stepping through evaluation samples with buttons or Left/Right arrow keys. */
-export function SampleInspector(props: SampleInspectorProps) {
+export function SampleInspector<T extends Sample>(props: SampleInspectorProps<T>) {
   const sample = computed(() => (props.index === null ? null : (props.samples[props.index] ?? null))), file = signal<string | null>(null);
   effect(() => {
     const s = sample.get();
@@ -112,8 +116,11 @@ export function SampleInspector(props: SampleInspectorProps) {
 }
 
 export default function Samples(props: SamplesProps) {
-  const pick = signal('latest'), show = signal<'both' | 'pred' | 'truth'>('both'), conf = signal(0.25);
-  const open = signal<number | null>(null), cols = signal(4), showAll = signal(false), gridEl = signal<HTMLElement>();
+  // Run samples only retain predictions at 0.25 and above (GET /runs/{id}/samples).
+  const minConfidence = 0.25;
+  const pick = signal('latest'), show = signal<'both' | 'pred' | 'truth'>('both'), conf = signal(minConfidence);
+  const filter = signal<SampleFilter>('all'), order = signal<SampleSort>('order');
+  const selected = signal<string | null>(null), cols = signal(4), showAll = signal(false), gridEl = signal<HTMLElement>();
   const FIRST = computed(() => cols.get() * Math.max(1, Math.round(8 / cols.get())));
   effect(() => {
     const el = gridEl.get();
@@ -131,7 +138,6 @@ export default function Samples(props: SamplesProps) {
   const samples = new Resource((s) => (done.get() > 0 ? hub.api.runSamples(rid.get(), epoch.get(), s) : Promise.resolve(null)));
 
   effect(() => { const n = done.get(), p = pick.peek(); if (p !== 'latest' && Number(p) > n) pick.set('latest'); });
-  effect(() => { const cur = open.get(); if (cur !== null && cur >= (samples.data?.samples.length ?? 0)) open.set(null); });
 
   const options = computed(() => {
     const n = props.epochsDone;
@@ -140,12 +146,28 @@ export default function Samples(props: SamplesProps) {
       ...Array.from({ length: n }, (_, i) => n - i).filter((e) => e === 1 || e % 5 === 0).map((e) => ({ value: String(e), label: `Epoch ${e}` })),
     ];
   });
-  const keepPreds = (s: Sample) => s.pred.filter((p) => p.score >= conf.get());
-  const preds = (s: Sample) => (show.get() === 'truth' ? [] : keepPreds(s));
-  const truth = (s: Sample) => (show.get() === 'pred' ? [] : s.truth);
-  const hits = (s: Sample) => keepPreds(s).length;
-  const shown = computed(() => { const all = samples.data?.samples ?? []; return showAll.get() ? all : all.slice(0, FIRST.get()); });
-  const confSlider = () => <div class="conf"><Slider label="Min confidence" bind:value={conf} min={0.05} max={0.95} step={0.05} inline /></div>;
+  const reviewed = computed(() => (samples.data?.samples ?? []).map((s) => reviewSample(s, conf.get())));
+  const filtered = computed(() => selectSamples(reviewed.get(), filter.get(), order.get()));
+  const shown = computed(() => showAll.get() ? filtered.get() : filtered.get().slice(0, FIRST.get()));
+  const filters = computed(() => {
+    const all = reviewed.get();
+    const opt = (value: SampleFilter, label: string) => ({
+      value, label, meta: String(value === 'all' ? all.length : all.filter((s) => s[value] > 0).length),
+    });
+    return [opt('all', 'All'), opt('fp', 'FP'), opt('fn', 'FN'), opt('tp', 'TP')];
+  });
+  const open = computed(() => {
+    const id = selected.get();
+    if (id === null) return null;
+    const i = filtered.get().findIndex((s) => s.image_id === id);
+    return i < 0 ? null : i;
+  });
+  effect(() => { if (open.get() === null && selected.get() !== null) selected.set(null); });
+  const preds = (s: ReviewedSample) => show.get() === 'truth' ? [] : s.pred;
+  const truth = (s: ReviewedSample) => show.get() === 'pred' ? [] : s.truth;
+  const describe = (s: ReviewedSample) =>
+    `${s.tp} matched · ${s.fp} false positives · ${s.fn} missed · confidence ≥ ${conf.get().toFixed(2)}${s.meanIou === null ? '' : ' · mean IoU ' + s.meanIou.toFixed(2)}`;
+  const confSlider = () => <div class="conf"><Slider label="Min confidence" bind:value={conf} min={minConfidence} max={0.95} step={0.05} inline /></div>;
 
   return (
     <>
@@ -156,7 +178,7 @@ export default function Samples(props: SamplesProps) {
           <>
             {props.epochsDone > 0 ? (
               <div class="ctl">
-                <Segmented size="sm" label="Show boxes" bind:value={show} options={SHOW_OPTIONS} />
+                {!phone.current ? <Segmented size="sm" label="Show boxes" bind:value={show} options={SHOW_OPTIONS} /> : null}
                 <Select size="sm" label="Epoch" bind:value={pick} options={options.get()} />
                 {wide.current ? confSlider() : null}
               </div>
@@ -170,7 +192,7 @@ export default function Samples(props: SamplesProps) {
               <div class="legend" aria-hidden="true">
                 <span><i class="solid" />prediction</span>
                 <span><i class="dashed" /><span class="long">ground truth</span><span class="short">truth</span></span>
-                <span class="count-key"><span class="long">n/m = predictions / true boxes</span><span class="short">n/m = predicted / true</span></span>
+                <span>IoU ≥ 0.50</span>
               </div>
               {!wide.current ? confSlider() : null}
             </div>
@@ -188,29 +210,53 @@ export default function Samples(props: SamplesProps) {
           <div class="grid" ref={gridEl}><Index each={Array.from({ length: FIRST.get() })}>{() => <Skeleton h="auto" class="cell-sk" r="var(--radius-md)" />}</Index></div>
         ) : (
           <>
+            {reviewed.get().length ? (
+              <div class="triage">
+                <div class="filters">
+                  <Segmented<SampleFilter> size="sm" label="Filter samples" bind:value={filter} options={filters.get()} describedby="sample-matches" wrap />
+                  <Select<SampleSort> size="sm" label="Sort samples" bind:value={order} options={phone.current ? compactOrders : sampleOrders} />
+                  {phone.current ? <Select size="sm" label="Show boxes" bind:value={show} options={SHOW_OPTIONS} /> : null}
+                </div>
+                <p class="hint" id="sample-matches">FP = false positives · FN = missed objects · TP = matches</p>
+              </div>
+            ) : null}
+            {!filtered.get().length ? (
+              <div class="empty-samples" role="status">
+                {reviewed.get().length ? <>
+                  <span>No samples match at this confidence.</span>
+                  <Button size="sm" onclick={() => filter.set('all')}>Show all</Button>
+                </> : <span>No sample images were saved for this epoch.</span>}
+              </div>
+            ) : null}
             <div class="grid" ref={gridEl}>
               <For each={shown.get()} key={(s) => s.image_id}>
                 {(s) => (
-                  <button class="cell" style:aspect-ratio={`${s().width} / ${s().height}`} onclick={() => open.set(samples.data?.samples.indexOf(s()) ?? null)} aria-label={`${props.datasetGone ? 'The dataset was removed ' : ''}${hits(s())}/${s().truth.length} predictions / ground-truth boxes. Open sample ${s().image_id}`}>
-                    {props.datasetGone ? <span class="gone"><ImageOff size={16} strokeWidth={1.75} aria-hidden="true" />The dataset was removed</span>
-                      : <DatasetImage datasetId={s().dataset_id} imageId={s().image_id} width={s().width} height={s().height} thumb={384} boxes={preds(s())} truth={truth(s())} classes={props.classes} compact />}
-                    <span class="count num">{hits(s())}<span class="faint">/{s().truth.length}</span></span>
+                  <button class="cell" onclick={() => selected.set(s().image_id)} aria-label={`${props.datasetGone ? 'The dataset was removed ' : ''}Open sample ${s().image_id}. ${describe(s())}`}>
+                    <span class="sample-image" style:aspect-ratio={`${s().width} / ${s().height}`}>
+                      {props.datasetGone ? <span class="gone"><ImageOff size={16} strokeWidth={1.75} aria-hidden="true" />The dataset was removed</span>
+                        : <DatasetImage datasetId={s().dataset_id} imageId={s().image_id} width={s().width} height={s().height} thumb={384} boxes={preds(s())} truth={truth(s())} classes={props.classes} compact />}
+                    </span>
+                    <span class="count num" aria-hidden="true">
+                      <span class:matched={s().tp > 0}>{s().tp} TP</span>
+                      {s().fp ? <span class="false">{s().fp} FP</span> : null}
+                      {s().fn ? <span class="missed">{s().fn} FN</span> : null}
+                    </span>
                   </button>
                 )}
               </For>
             </div>
-            {samples.data!.samples.length > FIRST.get() ? (
+            {filtered.get().length > FIRST.get() ? (
               <button type="button" class="more" aria-expanded={showAll.get()} onclick={() => showAll.set(!showAll.peek())}>
-                {showAll.get() ? 'Show fewer' : `Show all ${samples.data!.samples.length} samples`}
+                {showAll.get() ? 'Show fewer' : `Show all ${filtered.get().length} samples`}
               </button>
             ) : null}
           </>
         )}
       </Panel>
       <SampleInspector
-        samples={samples.data?.samples ?? []} index={open.get()} onindex={(i) => open.set(i)} epoch={samples.data?.epoch}
+        samples={filtered.get()} index={open.get()} onindex={(i) => selected.set(i === null ? null : filtered.get()[i]?.image_id ?? null)} epoch={samples.data?.epoch}
         classes={props.classes} preds={preds} truth={truth}
-        describe={(x) => `${hits(x)} predictions ≥ ${conf.get().toFixed(2)} · ${x.truth.length} ground-truth boxes`} datasetGone={props.datasetGone}
+        describe={describe} datasetGone={props.datasetGone}
       />
     </>
   );
@@ -234,14 +280,27 @@ css`
   .more:hover { color: var(--text-primary); }
   @media (pointer: coarse) { .more { height: 44px; } }
   .grid :global(.cell-sk) { aspect-ratio: 4 / 3; }
-  .cell { position: relative; display: block; border-radius: var(--radius-md); overflow: hidden; box-shadow: 0 0 0 1px var(--line-subtle); transition: box-shadow var(--dur-fast) var(--ease-standard); }
+  .sample-image { position: relative; display: block; width: 100%; overflow: hidden; }
+  .cell { position: relative; display: flex; flex-direction: column; justify-content: space-between; min-width: 0; border-radius: var(--radius-md); overflow: hidden; box-shadow: 0 0 0 1px var(--line-subtle); transition: box-shadow var(--dur-fast) var(--ease-standard); }
   .cell:hover { box-shadow: 0 0 0 1px var(--line-strong); }
   .cell:focus-visible { outline-offset: 2px; }
-  .count { position: absolute; right: 4px; bottom: 4px; padding: 1px 6px; border-radius: var(--radius-xs); background: #000000b3; color: #fff; font-size: var(--type-micro-size); /* small: image chip */ line-height: 14px; }
-  .count .faint { color: #ffffff99; }
+  .triage { display: grid; gap: var(--space-2); margin-bottom: var(--space-3); }
+  .filters, .empty-samples { display: flex; gap: var(--space-2); flex-wrap: wrap; align-items: center; }
+  .filters { justify-content: space-between; }
+  .hint, .empty-samples { color: var(--text-secondary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); }
+  .empty-samples { padding: var(--space-3) 0; }
+  .count { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: var(--space-2); width: 100%; padding: var(--space-1); background: var(--bg-panel); color: var(--text-secondary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); font-weight: var(--weight-medium); }
+  .count .matched { color: var(--success-text); }
+  .count .false { color: var(--danger-text); }
+  .count .missed { color: var(--warning-text); }
+  .count > span { white-space: nowrap; }
   .none, .gone, .pos { color: var(--text-tertiary); }
   .gone { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-1); width: 100%; height: 100%; padding: var(--space-2); font-size: var(--type-sm-size); text-align: center; background: var(--bg-inset); }
   .big { margin-inline: auto; border-radius: var(--radius-md); overflow: hidden; }
   .pos { margin-right: auto; align-self: center; font-size: var(--type-sm-size); }
-  @media (max-width: 767px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .ctl :global(.seg) { display: none; } }
+  @media (max-width: 767px) {
+    .grid, .filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .filters :global(.seg) { grid-column: 1 / -1; width: 100%; }
+    .filters :global(.seg button) { flex: 1; padding-inline: var(--space-1); }
+  }
 `;

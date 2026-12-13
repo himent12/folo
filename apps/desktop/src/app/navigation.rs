@@ -323,6 +323,9 @@ impl FoloApp {
 
     fn after_navigate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cloud.reveal_instance = None;
+        if matches!(self.route, Route::Run(_)) && self.cloud.preemption.error().is_some() {
+            self.cloud.preemption = Load::Idle;
+        }
         self.reveal_shortcuts = false;
         if self.route == Route::Settings {
             if !self.throughput.is_loading() {
@@ -366,6 +369,7 @@ impl FoloApp {
         (self.palette, self.overlay_return, self.verify_focus, self.run_x_fit) = (None, None, None, None);
         self.sample_error_filter = crate::screens::runs::SampleErrorFilter::All;
         self.sample_sort = crate::screens::runs::SampleSort::Default;
+        self.sample_show_all = false;
         self.log_filter = super::LogFilter::All;
         set_input(&self.log_search.clone(), "", cx);
         if self.sample_epoch.take().is_some() {

@@ -33,6 +33,7 @@ pub(super) struct CloudSim {
     pub(super) release_error: Option<String>,
     pub(super) silent_since: Option<f64>,
     pub(super) preempted: bool,
+    pub(super) max_retries: u32,
     pub(super) read: (usize, u32),
 }
 
@@ -59,6 +60,7 @@ impl CloudSim {
             release_error: None,
             silent_since: None,
             preempted: false,
+            max_retries: crate::cloud::DEFAULT_RETRIES,
             read: (0, 0),
         }
     }

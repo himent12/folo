@@ -15,12 +15,28 @@ use crate::charts::{End, LineChart, Series, line_chart};
 use crate::theme::{theme, ty};
 use crate::ui::*;
 
+// Match Studio's liveHorizon: step the right edge through 5, 10, 20, 50, … so the
+// chart stays legible without rescaling after every point.
+fn live_extent(observed: u32, planned: u32) -> u32 {
+    let need = observed.max(5);
+    let mut unit = 1u32;
+    loop {
+        for step in [1, 2, 5] {
+            let edge = unit.saturating_mul(step);
+            if edge >= need {
+                return edge.min(planned.max(1));
+            }
+        }
+        unit = unit.saturating_mul(10);
+    }
+}
+
 impl FoloApp {
     pub(super) fn live_panel(&mut self, r: &Run, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let stale = self.store.run_is_stale(r);
         let eta = if stale { None } else { r.eta_s };
         let hero_h = hero_height(window);
-        let (card_pad, card_pad_y) = (16., if hero_h < 120. { 12. } else { 16. });
+        let (card_pad, card_pad_y) = (16., if hero_h < 140. { 12. } else { 16. });
         let t = theme(cx);
         self.ensure_run_data(&r.id, cx);
         let id = r.id.clone();
@@ -33,6 +49,13 @@ impl FoloApp {
         );
         let run_ready = self.store.run_data.get(&r.id).and_then(|l| l.ready());
         let data = run_ready.map(|d| (d.derived(), d.last_step().cloned(), d.last_epoch().cloned()));
+        let observed = run_ready.map_or(0, |d| {
+            let epoch = d.last_epoch().map_or(0, |e| e.epoch);
+            epoch.max(d.last_step().map_or(0, |s| s.epoch))
+        });
+        let extent = live_extent(observed, r.epochs);
+        let fit = self.run_x_fit.unwrap_or(true);
+        let total = if fit { extent } else { r.epochs.max(1) } as f32;
         let recent_ips = run_ready.map(|d| d.recent_ips(120)).unwrap_or_default();
         let best = r.best;
         let ips_avg =
@@ -61,7 +84,7 @@ impl FoloApp {
                 None,
             ),
             Some((d, step, epoch)) => {
-                let (hover, view, total) = (self.chart_hover, cx.entity().downgrade(), r.epochs as f32);
+                let (hover, view) = (self.chart_hover, cx.entity().downgrade());
                 let on_hover: crate::charts::HoverFn = Rc::new(move |f, _, cx| {
                     view.update(cx, |this, cx| {
                         if this.chart_hover != f {
@@ -86,14 +109,14 @@ impl FoloApp {
                     x_fmt: |v| format!("{v:.0}"),
                     unit_max: Some(unit_max),
                     min_lanes: 1,
-                    height: hero_h + 16. + if hero_h < 120. { 0. } else { 16. },
+                    height: hero_h + 16. + if hero_h < 140. { 0. } else { 16. },
                     hover,
                     on_hover: Some(on_hover),
                     x_name: "epoch",
                     readout: false,
                     future: (!stale).then(|| {
                         (
-                            r.epoch as f32,
+                            (r.epoch as f32).min(total),
                             eta.map_or(SharedString::default(), |s| {
                                 format!("ETA {}", time::duration(s)).into()
                             }),
@@ -117,6 +140,9 @@ impl FoloApp {
                 let sv = |x: f32| fmt_score_on(x, top);
                 let v = |pts: &[(f32, f32)]| crate::charts::value_at(pts, hover, 0., total).map(sv);
                 let legend_el = hstack(12.)
+                    .when_some(epoch.as_ref().filter(|_| hover.is_none()), |d, e| {
+                        d.child(sm_tnum(t.text_tertiary, format!("Latest · ep {}", e.epoch)))
+                    })
                     .child(legend_value(&t, "mAP50-95", t.chart_series[0], false, v(&d.map50_95)))
                     .child(legend_value(&t, "mAP50", t.chart_series[1], true, v(&d.map50)))
                     .children(
@@ -150,6 +176,8 @@ impl FoloApp {
         let best_line =
             best.map(|b| format!("best {} @ {}", fmt_score(b.map50_95), b.epoch)).unwrap_or_default();
         let block = two_columns(window);
+        let value_size = if block { KPI_HEADLINE } else { KPI_VALUE };
+        let icons = ["icons/repeat.svg", "icons/target.svg", "icons/gauge.svg", "icons/clock.svg"];
         let tile = |i: usize, label: &str, value: AnyElement, detail: Option<String>| {
             div()
                 .min_w_0()
@@ -166,9 +194,13 @@ impl FoloApp {
                 })
                 .when(!block && i > 0, |d| d.rule_l(&t))
                 .child(
-                    vstack(4.)
+                    vstack(if block { 8. } else { 4. })
                         .min_w_0()
-                        .child(kpi_label(&t, label))
+                        .child(
+                            hstack(6.)
+                                .child(icon(icons[i], 14., t.text_secondary))
+                                .child(kpi_label(&t, label)),
+                        )
                         .child(value)
                         .when_some(detail, |d, s| d.child(kpi_note(&t).child(s))),
                 )
@@ -181,36 +213,45 @@ impl FoloApp {
             .child(tile(
                 0,
                 "Epoch",
-                metric(&t, r.epoch.to_string(), &format!("/ {}", r.epochs), KPI_VALUE, KPI_UNIT)
+                metric(&t, r.epoch.to_string(), &format!("/ {}", r.epochs), value_size, KPI_UNIT)
                     .into_any_element(),
                 Some(format!("{}% complete", r.progress_percent())),
             ))
             .child(tile(
                 1,
                 if stale { "mAP50-95 · last" } else { "mAP50-95 · latest" },
-                text(KPI_VALUE, t.text_primary).tnum().child(latest_score(map_now)).into_any_element(),
+                text(value_size, t.text_primary).tnum().child(latest_score(map_now)).into_any_element(),
                 Some(best_line),
             ))
             .child(tile(
                 2,
                 if stale { "Last throughput" } else { "Throughput" },
-                metric(&t, ips.map_or("–".into(), |v| format!("{v:.0}")), "img/s", KPI_VALUE, KPI_UNIT)
+                metric(&t, ips.map_or("–".into(), |v| format!("{v:.0}")), "img/s", value_size, KPI_UNIT)
                     .into_any_element(),
                 ips_avg.map(|a| format!("avg {a:.0}")),
             ))
             .child(tile(
                 3,
                 "Time left",
-                duration_metric(&t, eta, KPI_VALUE, KPI_UNIT).into_any_element(),
+                duration_metric(&t, eta, value_size, KPI_UNIT).into_any_element(),
                 elapsed,
             ));
         let footer = if stale { None } else { self.system_footer(cx) };
-        let section = chart_section(&t, self.map_title(r), "per epoch", legend_el, chart, hero_h < 120.);
+        let range = (observed > 0 && extent < r.epochs).then(|| {
+            let all = format!("All {}", r.epochs);
+            self.kit(window, cx)
+                .seg_bool("ov-x-fit", ["So far", &all], fit, |this, fit| {
+                    this.run_x_fit = Some(fit);
+                    this.chart_hover = None;
+                })
+                .into_any_element()
+        });
+        let section =
+            chart_section(&t, self.map_title(r), "by epoch", range, legend_el, chart, hero_h < 140.);
         ov_panel(&t)
             .child(
                 hstack(10.)
                     .h(px(52.))
-                    .bg(t.bg_hover)
                     .px(px(16.))
                     .child(
                         text(ty::LG, t.text_primary)
@@ -230,7 +271,7 @@ impl FoloApp {
                     )))
                     .child(open),
             )
-            .child(div().h(px(3.)).bg(t.bg_active).child(
+            .child(div().h(px(4.)).bg(t.bg_active).child(
                 div().h_full().w(folo_ui::relative(r.progress().clamp(0., 1.))).bg(if stale {
                     t.text_tertiary
                 } else {
@@ -268,12 +309,12 @@ impl FoloApp {
         };
         let mut row = div()
             .min_h(px(40.))
-            .bg(t.bg_hover)
             .pad_xy(16., 8.)
             .flex()
             .flex_wrap()
             .items_center()
             .gap_x(px(24.))
+            .justify_between()
             .gap_y(px(6.))
             .rule_t(&t);
         if let Some(g) = s.gpus.first() {
@@ -305,4 +346,27 @@ impl FoloApp {
 
 fn latest_score(v: Option<f32>) -> String {
     v.map_or("–".into(), fmt_score)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::live_extent;
+
+    #[test]
+    fn overview_range_is_stable_and_stops_at_the_training_budget() {
+        for (observed, planned, expected) in [
+            (0, 100, 5),
+            (5, 100, 5),
+            (6, 100, 10),
+            (16, 100, 20),
+            (38, 100, 50),
+            (51, 74, 74),
+            (2, 3, 3),
+            (301, 10_000, 500),
+            (0, 0, 1),
+            (u32::MAX, u32::MAX, u32::MAX),
+        ] {
+            assert_eq!(live_extent(observed, planned), expected);
+        }
+    }
 }

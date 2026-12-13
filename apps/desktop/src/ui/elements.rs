@@ -343,6 +343,7 @@ pub fn chart_section(
     t: &Theme,
     title: &str,
     sub: &str,
+    action: Option<AnyElement>,
     legend: impl IntoElement,
     plot: impl IntoElement,
     short: bool,
@@ -354,6 +355,7 @@ pub fn chart_section(
         .child(
             panel_header(t, title)
                 .child(sci(ty::SM, t.text_tertiary, sub.to_string()).font_weight(FontWeight::MEDIUM))
+                .when_some(action, |d, control| d.child(div().flex_1()).child(control))
                 .when(short, |d| d.h(px(32.))),
         )
         .child(

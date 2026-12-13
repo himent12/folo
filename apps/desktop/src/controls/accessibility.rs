@@ -35,6 +35,8 @@ pub(super) fn dropdown(
         "nr-weights" => "Start from",
         "nr-run-on" => "Training location",
         "nr-gpu" => "Cloud GPU",
+        "nr-swarm" => "GPU swarm",
+        "nr-preempt" => "Preemption retries",
         "play-model" => "Model",
         "play-model-b" => "Model B",
         "samples-epoch" => "Sample epoch",
@@ -83,7 +85,7 @@ pub(super) fn choice(
         "reg-format" => "Dataset format",
         "run-loss-smooth" => "Loss smoothing",
         "run-loss-scale" => "Loss scale",
-        "run-x-fit" => "Epoch range",
+        "run-x-fit" | "ov-x-fit" => "Epoch range",
         _ => return None,
     };
     let value = match selected {
@@ -141,6 +143,11 @@ impl FoloApp {
                 _ => "Cloud connection",
             }
             .into(),
+            "nr-swarm" if i == 0 => "1 GPU".into(),
+            "nr-swarm" => format!("{} GPUs", i + 1),
+            "nr-preempt" if i == 0 => "Off".into(),
+            "nr-preempt" if i == 1 => "1 retry".into(),
+            "nr-preempt" => format!("{i} retries"),
             "nr-gpu" => {
                 let id = self.new_run.as_ref()?.run_on.as_ref()?;
                 let list = self.cloud.offers.get(id)?.ready()?;

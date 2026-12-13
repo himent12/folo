@@ -541,8 +541,15 @@ impl MockBackend {
         &self,
         config: TrainConfig,
         arch_override: Option<&str>,
+        retries: Option<u32>,
     ) -> ApiResult<Run> {
         self.check()?;
+        if let Some(n) = retries {
+            ensure!(
+                config.compute.is_some() && n <= crate::cloud::MAX_RETRIES,
+                err("invalid_config", "max_preempt_retries requires cloud compute and a value from 0 to 20")
+            );
+        }
         let model_arch = self.check_arch_cloud(&config, arch_override)?;
         let ds = self.fixture(&config.dataset_id)?;
         let target = match &config.compute {
@@ -577,6 +584,7 @@ impl MockBackend {
                 super::cloud::launch_state(&id, &compute, &conn.provider, offer, conn.provider != "remote");
             let mut sim = CloudSim::new(base, self.clock, self.clock.now(), f.run.epochs as u64 * spe);
             sim.upload_bytes = ds.ds.splits.total() * 180_000;
+            sim.max_retries = retries.unwrap_or(crate::cloud::DEFAULT_RETRIES);
             f.cloud = Some(sim);
         } else if !self.frozen {
             f.live = Some((0, Instant::now()));

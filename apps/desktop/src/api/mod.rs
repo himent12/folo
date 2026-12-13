@@ -24,6 +24,14 @@ pub const FEATURE_THRESHOLD_CALIBRATION: &str = "threshold_calibration";
 /// Synthetic `dataset_id` persisted for generated benchmarks.
 pub const GENERATED_BENCH_SOURCE_ID: &str = "generated";
 
+/// Recovery limits are included only on the run detail response, outside the shared Run type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct RunPreemption {
+    pub max_retries: u32,
+    pub retries: u32,
+    pub recovering: bool,
+}
+
 /// A failed call, shaped like the API's error body.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApiError {
@@ -187,8 +195,16 @@ pub trait Backend: Send + Sync + 'static {
     fn runs(&self) -> ApiResult<Vec<Run>>;
     #[allow(dead_code)]
     fn run(&self, id: &str) -> ApiResult<Run>;
+    fn run_preemption(&self, _id: &str) -> ApiResult<Option<RunPreemption>> {
+        Ok(None)
+    }
     fn create_run(&self, config: TrainConfig) -> ApiResult<Run>;
-    fn create_run_with_arch(&self, config: TrainConfig, _arch_override: Option<&str>) -> ApiResult<Run> {
+    fn create_run_with_options(
+        &self,
+        config: TrainConfig,
+        _arch_override: Option<&str>,
+        _max_preempt_retries: Option<u32>,
+    ) -> ApiResult<Run> {
         self.create_run(config)
     }
     fn stop_run(&self, id: &str) -> ApiResult<Run>;

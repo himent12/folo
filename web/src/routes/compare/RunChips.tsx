@@ -61,6 +61,7 @@ export function ManageSheet(props: {
 
 /** Legend chip strip for Compare runs with hover/pin highlighting, metric retry, and add/remove controls. */
 export default function RunChips(props: {
+  baselineId?: string;
   hint: string | null; readoutAt: string; managing?: boolean; chosen: Run[]; valueOf: (id: string) => number | null;
   startOf: (r: Run) => string | null; pinned?: string | null; hovered?: string | null; fill: (id: string) => string;
   slotOf: (id: string) => number; ids: string[]; setIds: (next: string[]) => void; narrow: boolean; candidates: Run[];
@@ -78,12 +79,12 @@ export default function RunChips(props: {
           const v = () => props.valueOf(r().id), from = () => props.startOf(r()), end = () => runEnd(r().status);
           const failed = () => props.metricErrorOf?.(r().id) !== undefined, retrying = () => !!props.retryingOf?.(r().id);
           return (
-            <span class="chip" class:pinned={pinned.get() === r().id} style={{ '--c': props.fill(r().id) }} onpointerenter={() => hovered.set(r().id)} onpointerleave={() => hovered.set(null)} onfocusin={() => hovered.set(r().id)} onfocusout={() => hovered.set(null)}>
+            <span class="chip" class:baseline={props.chosen.length > 1 && props.baselineId === r().id} class:pinned={pinned.get() === r().id} style={{ '--c': props.fill(r().id) }} onpointerenter={() => hovered.set(r().id)} onpointerleave={() => hovered.set(null)} onfocusin={() => hovered.set(r().id)} onfocusout={() => hovered.set(null)}>
               <button type="button" class="key" aria-pressed={pinned.get() === r().id} aria-keyshortcuts={keyPrefs.singleKeys && props.chosen.length >= 2 ? String(i() + 1) : undefined} title={pinned.get() === r().id ? 'Let the line fall back' : 'Keep this line in front'} onclick={() => pinned.set(pinned.peek() === r().id ? null : r().id)}>
                 <i aria-hidden="true" data-pattern={SLOT_PATTERN[props.slotOf(r().id)]}></i><span class="nm">{r().name}</span>
               </button>{' '}
               <span class="v num">{v() === null ? '—' : metric(v())}{failed() || end() ? <span class="st"><span class="sep">{' · '}</span>{failed() ? 'metrics failed' : end()}</span> : null}</span>{' '}
-              <span class="from" class:tuned={!!from()} title={from() ? `Fine-tuned from ${from()}` : FROM_SCRATCH} data-fact>{from() ? <>From <Ident value={from()!} class="src" /></> : FROM_SCRATCH}</span>{' '}
+              <span class="from" class:tuned={!!from()} title={from() ? `Fine-tuned from ${from()}` : FROM_SCRATCH} data-fact>{props.chosen.length > 1 && props.baselineId === r().id ? <span class="tag">Baseline · </span> : null}{from() ? <>From <Ident value={from()!} class="src" /></> : FROM_SCRATCH}</span>{' '}
               <span class="acts">
                 <a class="open" href={href(`/runs/${r().id}`)} aria-label={`Open ${r().name}`} title="Open run"><ArrowUpRight size={12} /></a>{' '}
                 {failed() && props.onRetryMetric ? <><button type="button" class="rm" aria-label={`Retry metrics for ${r().name}`} title="Retry metrics" disabled={retrying()} onclick={() => props.onRetryMetric?.(r().id)}><RotateCw size={12} /></button>{' '}</> : null}
@@ -124,6 +125,8 @@ css`
   .at { font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .chip { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto auto; grid-template-rows: auto auto; column-gap: var(--space-1); min-width: 0; padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3); border-radius: var(--radius-md); background: var(--bg-panel); border: 1px solid var(--line-default); transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard); }
   .chip:hover { border-color: var(--line-strong); }
+  .chip.baseline { border-color: var(--line-strong); }
+  .tag { color: var(--text-primary); font-weight: var(--weight-medium); }
   .chip.pinned { background: var(--bg-active); }
   .chip.pinned::before { content: ''; position: absolute; left: -1px; top: -1px; bottom: -1px; width: 2px; border-radius: var(--radius-md) 0 0 var(--radius-md); background: var(--text-primary); }
   .key { grid-column: 1; grid-row: 1 / 3; position: relative; display: flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-1); margin-left: calc(-1 * var(--space-1)); border-radius: var(--radius-sm); min-width: 0; text-align: left; }

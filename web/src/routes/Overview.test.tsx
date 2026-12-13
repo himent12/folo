@@ -19,6 +19,7 @@ import { activeRuns, effectiveRuns, noteRunEnded, watched } from '$lib/shell/run
 import Overview from './Overview';
 import { AlsoRunning, MachineFoot } from './overview/LiveRunCard';
 import { bestNote, datasetPresence, runGpu, slotRun, unrankedKinds, type DatasetPresence } from './overview/newDatasets';
+import { openPlaygroundImage, takePlaygroundImage } from './playground/openImage';
 import RunPage from './Run';
 import { makeCloud } from './run/testHelpers';
 import {
@@ -35,6 +36,30 @@ const training = (t: HTMLElement, ready: (text: string) => boolean, what: string
 const txt = (sel: string, t: HTMLElement) => q(sel, t)?.textContent ?? '';
 
 describe('Overview page', () => {
+  it('hands an image to one Playground visit on the same server, without putting it in history', async () => {
+    const { target } = open();
+    const picker = await until(() => q<HTMLInputElement>('input[type="file"]', target), 'image picker');
+    const action = qa<HTMLButtonElement>('button', target).find((b) => b.textContent?.trim() === 'Open image')!;
+    const file = new File(['example'], 'inspection.png', { type: 'image/png' });
+    const browse = vi.spyOn(picker, 'click').mockImplementation(() => {});
+    action.click();
+    expect(browse).toHaveBeenCalledOnce();
+    Object.defineProperty(picker, 'files', { value: [file] });
+    picker.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(router.route.name).toBe('playground');
+    expect(location.hash).toBe('#/playground');
+    expect(takePlaygroundImage()).toBe(file);
+    expect(takePlaygroundImage()).toBeNull();
+    router.go('/');
+    openPlaygroundImage(file);
+    hub.epoch++;
+    expect(takePlaygroundImage()).toBeNull();
+    router.go('/');
+    openPlaygroundImage(file);
+    router.route = parse('#/playground');
+    expect(takePlaygroundImage()).toBeNull();
+  });
+
   it('handles onboarding/demo/offline, watched running/starting/only-run states, dataset names, run-list errors, R4 switch, and #309 dedup', async () => {
     const { target } = open('empty'), toggle = await until(() => q<HTMLInputElement>('figure input[role=switch]', target), 'example');
     expect([toggle.disabled, Boolean(q('figure .placeholder', target)), q('figure .box', target)]).toEqual([true, true, null]);

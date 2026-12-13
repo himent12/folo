@@ -190,6 +190,7 @@ impl FoloApp {
     }
 
     pub(super) fn clear_unreachable_dialogs(&mut self) {
+        reset_if_unreachable(&mut self.cloud.preemption);
         if matches!(&self.nr_estimate, Some((_, Load::Failed(e))) if e.code == "server_unreachable") {
             self.nr_estimate = None;
         }

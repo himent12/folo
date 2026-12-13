@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::{fmt_optimizer_name, head_label, mosaic_label, precision_label};
+use super::fmt_optimizer_name;
 use crate::api::{Optimizer, Run, RunStatus};
 use crate::store::RunData;
 
@@ -228,16 +228,31 @@ pub fn hyperparam_rows_with_arch(
     };
     vec![
         make("Dataset", &|r| (r.config.dataset_id.clone(), dataset_name(r))),
-        make("Architecture", &|r| {
+        make("Model", &|r| {
             let a = arch_of(r).as_str().to_string();
             (a.clone(), a)
         }),
-        make("Image size", &|r| (r.config.imgsz.to_string(), format!("{} px", r.config.imgsz))),
-        make("Batch", &|r| (r.config.batch.to_string(), r.config.batch.to_string())),
-        make("Learning rate", &|r| {
-            let lr0 = r.resolved.as_ref().map_or(r.config.lr0 as f64, |s| s.lr0);
-            (format!("{lr0:.6e}"), crate::ui::fmt_lr(lr0))
+        make("Start from", &|r| {
+            (
+                r.config.weights.clone().unwrap_or_default(),
+                r.config.weights.as_deref().map_or_else(|| "From scratch".into(), &model_name),
+            )
         }),
+        make("Batch", &|r| {
+            let batch = r.resolved.as_ref().map_or(r.config.batch, |s| s.batch).to_string();
+            (batch.clone(), batch)
+        }),
+        make("Effective batch", &|r| {
+            let Some(s) = &r.resolved else { return (String::new(), "—".into()) };
+            let batch = u64::from(s.batch) * u64::from(s.accumulate);
+            let text = if s.accumulate > 1 {
+                format!("{batch} ({} × {})", s.accumulate, s.batch)
+            } else {
+                batch.to_string()
+            };
+            (text.clone(), text)
+        }),
+        make("Image size", &|r| (r.config.imgsz.to_string(), format!("{} px", r.config.imgsz))),
         make("Optimizer", &|r| {
             let key = match (r.config.optimizer, r.resolved.as_ref().map(|s| s.optimizer)) {
                 (Optimizer::Auto, None) => "Auto:pending".into(),
@@ -249,25 +264,82 @@ pub fn hyperparam_rows_with_arch(
             };
             (key, fmt_optimizer_name(r))
         }),
-        make("Precision", &|r| (r.config.amp.to_string(), precision_label(r.config.amp).into())),
-        make("Head", &|r| (format!("{:?}", r.config.head), head_label(r.config.head).into())),
-        make("Pretrained weights", &|r| {
-            (
-                r.config.weights.clone().unwrap_or_default(),
-                r.config.weights.as_deref().map_or_else(|| "none".into(), &model_name),
-            )
+        make("LR", &|r| {
+            let lr0 = r.resolved.as_ref().map_or(r.config.lr0 as f64, |s| s.lr0);
+            let requested = r.config.lr0;
+            let value = if lr0 as f32 == requested {
+                requested.to_string()
+            } else {
+                format!("{lr0} (requested {requested})")
+            };
+            (value.clone(), value)
+        }),
+        make("Warmup", &|r| {
+            let Some(s) = &r.resolved else { return (String::new(), "—".into()) };
+            let steps = s.warmup_iters;
+            let text = if steps == 0 {
+                "None".into()
+            } else {
+                let epochs = steps as f64 / s.optimizer_steps_per_epoch.max(1) as f64;
+                let rounded = if epochs < 10. { (epochs * 10.).round() / 10. } else { epochs.round() };
+                let step = if steps == 1 { "step" } else { "steps" };
+                let epoch = if rounded == 1. { "epoch" } else { "epochs" };
+                format!("{steps} optimizer {step} ({rounded} {epoch})")
+            };
+            (text.clone(), text)
+        }),
+        make("EMA", &|r| {
+            let text = crate::ui::fmt_ema_window(r.resolved.as_ref().and_then(|s| s.ema_decay))
+                .unwrap_or_else(|| "—".into());
+            (text.clone(), text)
         }),
         make("Mosaic / mixup", &|r| {
             let a = &r.config.augment;
+            (format!("{}:{}", a.mosaic.to_bits(), a.mixup.to_bits()), format!("{} / {}", a.mosaic, a.mixup))
+        }),
+        make("Close mosaic", &|r| {
+            let requested = r.config.augment.close_mosaic;
+            let actual = r
+                .resolved
+                .as_ref()
+                .and_then(|s| s.close_mosaic)
+                .unwrap_or_else(|| crate::api::capped_close_mosaic(requested, r.config.epochs));
+            let mut text = match actual {
+                0 => "never".to_string(),
+                1 => "last 1 epoch".to_string(),
+                n => format!("last {n} epochs"),
+            };
+            if actual != requested {
+                text.push_str(&format!(" (requested {requested})"));
+            }
+            (text.clone(), text)
+        }),
+        make("Precision", &|r| {
+            (r.config.amp.to_string(), if r.config.amp { "Mixed precision (f16)" } else { "f32" }.into())
+        }),
+        make("Head", &|r| {
             (
-                format!("{}:{}", a.mosaic.to_bits(), a.mixup.to_bits()),
-                format!("{} / {}", mosaic_label(a.mosaic), crate::ui::fmt_aug(a.mixup)),
+                format!("{:?}", r.config.head),
+                if r.config.head == crate::api::Head::O2o {
+                    "End-to-end (no NMS)"
+                } else {
+                    "NMS (one-to-many)"
+                }
+                .into(),
             )
         }),
         make("Seed", &|r| (r.config.seed.to_string(), r.config.seed.to_string())),
         make("Device", &|r| {
             let d = if r.device.is_empty() { r.config.device.clone() } else { r.device.clone() };
-            (d.clone(), d)
+            let display = if let Some(name) = d.strip_suffix(" (cpu)") {
+                format!(
+                    "{} (CPU)",
+                    name.strip_prefix("Intel(R) ").or_else(|| name.strip_prefix("AMD ")).unwrap_or(name)
+                )
+            } else {
+                crate::ui::device_label(&d)
+            };
+            (d, display)
         }),
     ]
 }
@@ -310,15 +382,52 @@ mod tests {
         assert!(
             same_dataset(&pair)
                 && !find("Dataset").differs
-                && find("Architecture").differs
-                && find("Architecture").off_base == [false, true]
-                && find("Precision").values == ["mixed (f16)", "f32"]
+                && find("Model").differs
+                && find("Model").off_base == [false, true]
+                && find("Precision").values == ["Mixed precision (f16)", "f32"]
         );
         assert!(
             !same_dataset(&[r_s.clone(), r_other.clone()])
                 && best_map_winners(&[r_s.clone(), r_other]) == [false, false]
                 && best_map_winners(&pair).iter().any(|&w| w)
         );
+
+        // Automatic optimization can produce the same effective rate for distinct requests.
+        let mut different_request = r_s.clone();
+        different_request.config.lr0 += 0.01;
+        let rates = hyperparam_rows(
+            &[r_s.clone(), different_request],
+            |r| r.config.dataset_id.clone(),
+            str::to_string,
+        );
+        let rate = rates.iter().find(|row| row.label == "LR").unwrap();
+        assert!(rate.differs && rate.off_base == [false, true] && rate.values[0] != rate.values[1]);
+
+        let mut unresolved = r_s.clone();
+        unresolved.resolved = None;
+        let mut resolved = r_s.clone();
+        let s = resolved.resolved.as_mut().expect("mock training settings");
+        s.batch = 8;
+        s.accumulate = 4;
+        s.warmup_iters = 3;
+        s.optimizer_steps_per_epoch = 2;
+        s.ema_decay = Some(0.9999);
+        s.close_mosaic = Some(1);
+        resolved.config.augment.close_mosaic = 10;
+        let settings =
+            hyperparam_rows(&[unresolved, resolved], |r| r.config.dataset_id.clone(), str::to_string);
+        for (label, expected) in [
+            ("Effective batch", "32 (4 × 8)"),
+            ("Warmup", "3 optimizer steps (1.5 epochs)"),
+            ("EMA", "window 10000 steps"),
+            ("Close mosaic", "last 1 epoch (requested 10)"),
+        ] {
+            let values = &settings.iter().find(|row| row.label == label).unwrap().values;
+            assert_eq!(values[1], expected);
+            if label != "Close mosaic" {
+                assert_eq!(values[0], "—");
+            }
+        }
 
         let data = RunData::new(api.metrics(&r_s.id).unwrap(), r_s.steps_per_epoch);
         let (ep, pct) = (

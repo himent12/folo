@@ -108,8 +108,11 @@ impl FoloApp {
             );
             return self.page_frame(&t, header, body, cx);
         }
+        self.ensure_overview_work(false, cx);
+        let activity = self.overview_work(window, cx);
         if nothing_yet {
-            let body = self.getting_started(window, cx);
+            // A cloud instance can still be billing after the final run is removed.
+            let body = vstack(16.).children(activity).child(self.getting_started(window, cx));
             return self.page_frame(&t, header, body, cx);
         }
         let live = self.store.live_run().cloned();
@@ -124,6 +127,7 @@ impl FoloApp {
         let body = vstack(16.)
             .child(div().flex().child(hero))
             .when_some(strip, |d, s| d.child(s))
+            .children(activity)
             .map(|d| {
                 if !self.tables_beside(window) {
                     d.child(div().flex().child(recent)).child(div().flex().child(models))
@@ -175,10 +179,10 @@ pub(super) fn two_columns(window: &Window) -> bool {
 pub(super) fn hero_height(window: &Window) -> f32 {
     let v = window.viewport_size();
     if v.height < px(700.) {
-        108.
+        136.
     } else if v.width >= px(1600.) && v.height >= px(960.) {
-        180.
+        216.
     } else {
-        132.
+        180.
     }
 }

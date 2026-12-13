@@ -208,6 +208,8 @@ pub enum PendingImageEvent {
 pub struct LabelState {
     pub epoch: u64,
     pub jobs: Load<Vec<LabelJob>>,
+    pub jobs_refreshing: Option<u64>,
+    pub jobs_refresh_failed: bool,
     pub agents: Load<Vec<LabelAgent>>,
     pub images: HashMap<String, Load<Vec<LabelImage>>>,
     pub logs: HashMap<String, Load<Vec<LogLine>>>,
@@ -275,6 +277,8 @@ impl Default for LabelState {
             sub_for: None,
             list_filter: LabelJobFilter::All,
             list_stale: false,
+            jobs_refreshing: None,
+            jobs_refresh_failed: false,
             img_filter: LabelImageFilter::All,
             class_filter: None,
             selected_image: None,

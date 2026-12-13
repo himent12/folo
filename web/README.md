@@ -116,6 +116,10 @@ Screens (`src/routes/`):
 | Settings | `#/settings` | `Settings.tsx` | section links in a sticky rail on desktop and a scrollable strip on tablets and a section picker on phones, `settings/` (including theme swatches in `Appearance.tsx`, `hubReset.ts` connection-reset observer, `capabilities.ts` & `DiagnosticsPanel.tsx` surfacing `/api/system` GPU capabilities and `cpu_simd` int8 SIMD kernel tier) |
 | (any other) | | `NotFound.tsx`, rendered by `App` | |
 
+Overview uses `src/routes/playground/openImage.ts` to pass a local image to the next Playground visit on the
+same connection. On a run, `src/routes/run/Samples.tsx` uses `sampleErrors.ts` for the validation sample filters,
+worst-first sorting and the sequence of images in the inspector.
+
 Tests sit next to what they test (`*.test.ts`, `*.test.tsx`); tests of a whole screen are `src/routes/*.test.tsx` (sharing `src/routes/routeTestHarness.testing.tsx`).
 
 ## Routing

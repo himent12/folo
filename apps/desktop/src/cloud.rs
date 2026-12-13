@@ -8,16 +8,25 @@ use std::collections::{HashMap, HashSet};
 use folo_ui::{AppContext, Context, Entity, Focusable, Window};
 
 use crate::api::*;
-use crate::app::FoloApp;
+use crate::app::{FoloApp, Route};
 use crate::input::TextInput;
 use crate::store::Load;
 use crate::ui::Tone;
+
+/// Per-run recovery limits advertised by the server (docs/CLOUD.md).
+pub const SPOT_RESUME: &str = "cloud_spot_resume";
+pub const DEFAULT_RETRIES: u32 = 3;
+pub const MAX_RETRIES: u32 = 20;
 
 #[derive(Default)]
 pub struct CloudState {
     pub providers: Load<Vec<CloudProvider>>,
     pub connections: Load<Vec<CloudConnection>>,
     pub instances: Load<Vec<CloudInstance>>,
+    /// Keep just the visible cloud run. A replacement worker or a new phase can change its retry count.
+    preemption_key: Option<(String, RunStatus, CloudPhase, Option<String>)>,
+    preemption_seq: u64,
+    pub preemption: Load<Option<RunPreemption>>,
     pub offers: HashMap<String, Load<CloudOfferList>>,
     pub checking: HashSet<String>,
     pub connect: Option<ConnectForm>,
@@ -28,6 +37,7 @@ pub struct CloudState {
     pub instances_seq: u64,
     pub instances_shown: u64,
     pub instances_failed: bool,
+    instances_pending: bool,
     /// Instance requested by a Run link, while Settings refreshes its ledger.
     pub reveal_instance: Option<String>,
 }
@@ -60,6 +70,7 @@ pub enum ComputeField {
     RunOn,
     Gpu,
     StopAfter,
+    Retries,
 }
 
 /// Preselected offer: cheapest startable offer meeting `need` VRAM, else cheapest startable with max VRAM.
@@ -127,6 +138,7 @@ pub fn compute_error_field(e: &ApiError) -> Option<ComputeField> {
         "offer_not_found" | "cloud_refused" => Some(ComputeField::Gpu),
         "connection_not_found" => Some(ComputeField::RunOn),
         "invalid_config" if e.message.contains("max_hours") => Some(ComputeField::StopAfter),
+        "invalid_config" if e.message.contains("max_preempt_retries") => Some(ComputeField::Retries),
         _ => None,
     }
 }
@@ -168,6 +180,46 @@ fn reset_if_failed<T>(load: &mut Load<T>) {
 impl FoloApp {
     pub fn cloud_on(&self) -> bool {
         self.store.features.iter().any(|f| f == folo_api::FEATURE_CLOUD)
+    }
+
+    pub fn cloud_provisions(&self, c: &CloudConnection) -> bool {
+        self.cloud.providers.ready().is_some_and(|ps| ps.iter().any(|p| p.id == c.provider && p.provisions))
+    }
+
+    /// Use the same gate when rendering the field and creating the run. Zero is an explicit opt-out.
+    pub fn preemption_retries(&self) -> Option<u32> {
+        let form = self.new_run.as_ref()?;
+        let connection = self.connection(form.run_on.as_deref()?)?;
+        (self.cloud_on()
+            && self.store.features.iter().any(|f| f == SPOT_RESUME)
+            && self.cloud_provisions(connection))
+        .then_some(form.preempt_retries)
+    }
+
+    /// List and SSE summaries omit the configured retry budget. Refresh from detail on transitions.
+    pub fn ensure_run_preemption(&mut self, r: &Run, cx: &mut Context<Self>) {
+        let Some(c) = &r.cloud else { return };
+        if c.provider == "remote" || !self.store.features.iter().any(|f| f == SPOT_RESUME) {
+            return;
+        }
+        let key = (r.id.clone(), r.status, c.phase, c.instance_id.clone());
+        if self.cloud.preemption_key.as_ref() == Some(&key) && !self.cloud.preemption.needs_fetch() {
+            return;
+        }
+        let id = r.id.clone();
+        self.cloud.preemption_key = Some(key);
+        self.cloud.preemption_seq += 1;
+        let seq = self.cloud.preemption_seq;
+        self.cloud.preemption = Load::Loading;
+        self.fetch(
+            cx,
+            move |api| api.run_preemption(&id),
+            move |this, result, _| {
+                if this.cloud.preemption_seq == seq {
+                    this.cloud.preemption = result.into();
+                }
+            },
+        );
     }
 
     pub fn colab_swarm_available(&self) -> bool {
@@ -220,14 +272,38 @@ impl FoloApp {
         cx.notify();
     }
 
+    /// An empty ledger can gain an unconfirmed charge from another client between polls.
+    /// Keep Overview current without queueing requests behind a slow server.
+    pub(crate) fn poll_cloud_status(&mut self, retry_background: bool, cx: &mut Context<Self>) {
+        if self.hold_loading || self.store.unreachable() || !self.cloud_on() {
+            return;
+        }
+        if !self.cloud.instances_pending
+            && (self.route == Route::Overview
+                || self.instance_alive()
+                || self.instances_missing()
+                || (retry_background && self.cloud.instances.error().is_some()))
+        {
+            self.refresh_instances(cx);
+        }
+        if matches!(self.route, Route::Run(_)) && self.cloud.preemption.error().is_some() {
+            self.cloud.preemption = Load::Idle;
+            cx.notify();
+        }
+    }
+
     pub fn refresh_instances(&mut self, cx: &mut Context<Self>) {
         let covered = self.run_instance_ids();
+        self.cloud.instances_pending = true;
         self.cloud.instances_seq += 1;
         let seq = self.cloud.instances_seq;
         self.fetch(
             cx,
             |api| api.cloud_instances(),
             move |this, r, _| {
+                if seq == this.cloud.instances_seq {
+                    this.cloud.instances_pending = false;
+                }
                 if seq <= this.cloud.instances_shown {
                     return;
                 }
@@ -836,6 +912,7 @@ mod tests {
             ("cloud_refused", "no capacity", Some(ComputeField::Gpu)),
             ("connection_not_found", "gone", Some(ComputeField::RunOn)),
             ("invalid_config", "max_hours must be from 0.25 to 720", Some(ComputeField::StopAfter)),
+            ("invalid_config", "max_preempt_retries must be in 0..=20", Some(ComputeField::Retries)),
             ("invalid_config", "epochs must be 1..=10000", None),
         ] {
             assert_eq!(compute_error_field(&ApiError::new(code, msg)), want);

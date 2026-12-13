@@ -235,7 +235,7 @@ describe('Run route lifecycle, failures, and dataset removal', () => {
 });
 
 describe('Run layout, reading order, and queued expectations', () => {
-  it('orders completed actions, preserves CSS reading order, adapts phone/tablet layouts, and formats queued Later copy', async () => {
+  it('orders completed actions and preserves CSS reading order', async () => {
     const src = readSource('src/routes/Run.tsx'), css = src.slice(src.lastIndexOf('css`'));
     for (const rule of css.matchAll(/\[data-part='(\w+)'\]\s*\{([^}]*)\}/g)) expect(rule[2]).not.toMatch(/(^|[\s;])order\s*:|grid-(area|column|row-start)\s*:/);
     expect(css).toMatch(/@media \(min-width: 1024px\) \{\s*\.detail \{\s*grid-template-columns: minmax\(0, 2fr\) minmax\(0, 1fr\);/);
@@ -261,8 +261,9 @@ describe('Run layout, reading order, and queued expectations', () => {
     expect([headerButtons(t0).includes('Open model'), headerButtons(t0).includes('Try in Playground')]).toEqual([true, false]);
     click(q<HTMLButtonElement>('header button[aria-label="More run actions"]', t0)!);
     expect(qa('[role="menuitem"]').map((e) => e.textContent?.trim())).toContain('Try in Playground');
+  });
 
-    // Phone & tablet layouts
+  it('keeps sample and metric sections accessible on phones and tablets', async () => {
     const { target: tP } = await openRun((rs) => rs.find((r) => r.status === 'completed')!, { tier: 'phone', ready: '#chart-map .legend' });
     const tabs = qa('.phone-pick [role=tab]', tP).map((t) => t.textContent?.trim());
     expect([tabs.slice(0, 4), tabs.includes('Logs'), tabs.includes('Config'), qa('.metrics .run-chart', tP).map((p) => p.id), Boolean(q('[data-part="pr"] #chart-pr', tP)), Boolean(q('[data-part="lr"] #chart-lr', tP)), q('.detail', tP)?.getAttribute('data-show')])
@@ -274,8 +275,9 @@ describe('Run layout, reading order, and queued expectations', () => {
     const detail = q('.detail', tT)!;
     expect([detail.getAttribute('role'), detail.getAttribute('aria-labelledby'), qa('[data-part]', detail).map((p) => p.getAttribute('data-part')), qa('.metrics .run-chart', tT).map((p) => p.id)])
       .toEqual([null, null, ['samples', 'classes', 'logs', 'config'], ['chart-map', 'chart-loss', 'chart-pr', 'chart-lr']]);
+  });
 
-    // Queued Config & Later wording
+  it('explains which samples and per-class metrics will be available for queued runs', async () => {
     const { run: qRun, target: tQ } = await openRun((rs) => rs.find((r) => r.status === 'queued' && !r.cloud)!, { tier: 'wide', ready: '.waiting #config' });
     expect(q('.waiting #config .run-id', tQ)?.textContent).toBe(qRun.id);
     for (const [splits, hasVal] of [[{ train: 10, val: 2, test: 0 }, true], [{ train: 10 }, false], [null, false]] as const) {

@@ -8,7 +8,7 @@ use crate::arch::ModelArch;
 use crate::screens::models::groups::{eval_set, eval_set_with_report, group_models};
 use crate::screens::models::{class_name, fmt_pair};
 use crate::store::Store;
-use crate::ui::push_csv_safe_text;
+use crate::ui::{escape_md_cell, push_csv_safe_text};
 
 /// Maximum number of models compared side by side.
 pub const MODEL_COMPARE_MAX: usize = 4;
@@ -243,23 +243,6 @@ fn csv_row(out: &mut String, cols: &[String], numeric_from: usize) {
         if i >= numeric_from { out.push_str(col) } else { push_csv_safe_text(out, col) }
     }
     out.push_str("\r\n");
-}
-
-/// Escapes Markdown syntax characters and collapses newlines so arbitrary model, dataset, or class
-/// names render literally in GitHub-Flavored Markdown prose and tables.
-pub fn escape_md_cell(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\r' | '\n' => out.push(' '),
-            '\\' | '|' | '[' | ']' | '(' | ')' | '`' | '*' | '_' | '<' | '>' | '~' | '!' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 fn md_row(out: &mut String, cols: &[String]) {
