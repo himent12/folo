@@ -148,6 +148,7 @@ batched rollouts, and Object-Aware GPU MPC planning inside a single pure GroupNo
 | [src/rl/model/motion.rs](src/rl/model/motion.rs) | Native replay fit from action effects on detected centers and the return associated with relative positions |
 | [src/rl/model/motion/progress.rs](src/rl/model/motion/progress.rs) | Identify four directional controls and signed rewards for a change in relative position |
 | [src/rl/model/motion/response.rs](src/rl/model/motion/response.rs) | Measure whether movement toward another object reverses an action’s usual effect |
+| [src/rl/model/motion/detector.rs](src/rl/model/motion/detector.rs) | `DetectorMotionPolicy` uses centers from a frozen FOLO or FOLO2 detector and the same replay fit |
 | [src/rl/steering/mod.rs](src/rl/steering/mod.rs), [search.rs](src/rl/steering/search.rs), [rollout.rs](src/rl/steering/rollout.rs), [turn.rs](src/rl/steering/turn.rs) | Native continuous policy search, seeded simulator comparisons, and a visual steering controller fitted from opposite commands |
 | [src/rl/model/offline.rs](src/rl/model/offline.rs) | Distill fully scored action tables into the actor and Q critics, fold fixed input normalization into an independent checkpoint |
 | [src/rl/returns.rs](src/rl/returns.rs) | Survival-weighted `compute_imagination_lambda_returns`, `compute_survival_weights`, and DreamerV3 `ReturnNormalizer` |

@@ -726,6 +726,60 @@ for each start before resampling starts 5,000 times. This interval treats the th
 worlds as fixed. Runs with no apples fell from 10.7% to 3.1% and wall collisions fell
 from 19.7% to 17.0%. Body collisions rose from 18.9% to 20.1%.
 
+### Control directly from a FOLO detector
+
+A trained FOLO or FOLO2 detector can also supply the positions for the
+[motion fit](#fit-an-actor-from-recorded-motion-and-rewards). On native builds,
+`DetectorMotionPolicy` keeps both the class and box heads and fits a small greedy policy.
+It needs frames, actions and rewards. No world model, box annotations on replay, critic
+or optimizer steps are required.
+
+```rust
+use folo_nn::Module;
+use folo_omni::DetectorMotionPolicy;
+use folo_vision::model::Detector;
+
+let model = Detector::open("arena.folo")?;
+model.eval();
+let policy = DetectorMotionPolicy::fit(&model, &dataset.train, &[0, 1, 2])?;
+let bytes = serde_json::to_vec(&policy)?;
+let saved: DetectorMotionPolicy = serde_json::from_slice(&bytes)?;
+let actions = saved.actions(&model, &frames)?;
+```
+
+Select 2–12 distinct detector class indices. Keep the exact same detector weights alongside
+the JSON. The policy checks image size, DFL margin, and the selected class indices and names,
+but two compatible files can still produce different predictions. Use `action_space()` to
+check the order and bounds against the live environment. Each RGB image can have its own size.
+The detector sees the usual letterboxed input and the controller works in its coordinates.
+
+Every one-to-many anchor votes at its **decoded center** with weight equal to the squared
+class score, including IoU fusion when enabled. A class with peak score `p` gets confidence
+`p / (p + 0.1)`. For a pair, measure each class from the other's centroid, weighting its
+votes by `1 / (distance² + 0.08)²`. Blend the two estimates in the same direction, giving
+more weight to the reference class with lower spatial variance. The result tracks nearby
+instances and preserves motion within one grid cell. Both confidences gate the pair.
+The replay fit uses the same action effects, return slopes and discrete movement
+corrections as above. A discrete policy evaluates the scores and any reversal penalty
+directly from the offsets and radii, then takes the highest score. A continuous policy
+scales its scores by the
+root mean square of the contributions before cancellation and maps them through `tanh`
+to the recorded bounds.
+
+Use this when relative position is informative and action effects have consistent directions.
+Occlusion, changing camera geometry, strong action correlations or a turn constraint can
+break those assumptions. Only the current frame is available at inference. A fit with
+missing action coverage or no usable reward signal returns an error.
+
+```sh
+cargo bench -p folo-omni --bench detector_control -- arena arena.folo 42 4
+cargo bench -p folo-omni --bench detector_control -- pong pong.folo 42 16 continuous
+```
+
+The CPU benchmark uses every class, collects random actions held for three steps and
+reloads the serialized policy. It reports fit and evaluation time, policy bytes and
+returns from 64 held-out starts with one warm-up action and 48 scored decisions each.
+
 ### Learning which objects matter from replay
 
 With sparse rewards a short rollout often ends before any action pays off. Use

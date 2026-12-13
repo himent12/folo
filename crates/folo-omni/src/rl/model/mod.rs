@@ -8,6 +8,8 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod motion;
+#[cfg(not(target_arch = "wasm32"))]
+pub use motion::DetectorMotionPolicy;
 mod nets;
 mod offline;
 

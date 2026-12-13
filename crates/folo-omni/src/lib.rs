@@ -54,6 +54,12 @@ pub use objective::{
     corrupt_target_frames_with_boxes_in_space, jepa_future_feat_loss,
 };
 pub use planner::{ObjectAwareBranchScorer, OmniPlanner, OmniPlannerConfig};
+#[cfg(not(target_arch = "wasm32"))]
+pub use rl::{
+    DetectorMotionPolicy, OmniCollectReport, OmniRlEpisode, OmniRlTrainConfig, OmniRlTrainReport,
+    OmniRlTrainer, OmniSteeringPolicy, OmniSteeringState, inspect_omni_actor_critic_meta,
+    load_omni_actor_critic, save_omni_actor_critic,
+};
 pub use rl::{
     OMNI_RL_FAMILY, OMNI_RL_FORMAT_SPEC, OMNI_RL_TASK, OmniActorCritic, OmniActorCriticConfig,
     OmniActorCriticMeta, OmniCriticAgg, OmniCriticEnsemble, OmniCriticNet, OmniPolicyDist, OmniPolicyHead,
@@ -64,12 +70,6 @@ pub use rl::{
     extract_rl_features_from_future_mode, extract_rl_features_from_state,
     extract_rl_features_from_state_mode, load_omni_actor_critic_from_bytes, omni_rl_task_kind, simnorm,
     write_omni_actor_critic_to_bytes,
-};
-#[cfg(not(target_arch = "wasm32"))]
-pub use rl::{
-    OmniCollectReport, OmniRlEpisode, OmniRlTrainConfig, OmniRlTrainReport, OmniRlTrainer,
-    OmniSteeringPolicy, OmniSteeringState, inspect_omni_actor_critic_meta, load_omni_actor_critic,
-    save_omni_actor_critic,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use train::{

@@ -40,3 +40,7 @@ harness = false
 [[bench]]
 name = "omni_rl"
 harness = false
+
+[[bench]]
+name = "detector_control"
+harness = false

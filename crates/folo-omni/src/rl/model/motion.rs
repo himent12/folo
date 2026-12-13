@@ -13,9 +13,43 @@ use crate::rl::episodes::{CachedRlEpisode, build_cached_episode, map_encoded_epi
 
 use super::{OmniActorCritic, validate_action_space_compat};
 
+mod detector;
 mod progress;
 mod response;
+
+pub use detector::DetectorMotionPolicy;
 pub(super) use response::{BASIS, Reversal};
+
+/// The common part of an Omni replay and a stream of detector outputs.
+/// Positions lead each row, and pairwise offsets and distances end it.
+#[derive(Clone, Copy)]
+struct MotionTrace<'a> {
+    features: &'a [f32],
+    feature_dim: usize,
+    discrete: &'a [u32],
+    continuous: &'a [f32],
+    rewards: &'a [f32],
+    dones: &'a [folo_data::world::DoneFlag],
+}
+
+impl<'a> From<&'a CachedRlEpisode> for MotionTrace<'a> {
+    fn from(ep: &'a CachedRlEpisode) -> Self {
+        Self {
+            features: &ep.features,
+            feature_dim: ep.feature_dim,
+            discrete: &ep.episode.actions_discrete,
+            continuous: &ep.episode.actions_continuous,
+            rewards: ep.episode.rewards.as_deref().expect("validated rewards"),
+            dones: &ep.episode.dones,
+        }
+    }
+}
+
+impl MotionTrace<'_> {
+    fn row(&self, t: usize) -> &[f32] {
+        &self.features[t * self.feature_dim..(t + 1) * self.feature_dim]
+    }
+}
 
 impl OmniActorCritic {
     /// Fit a greedy actor using only the logged rewards, actions and detected objects
@@ -64,8 +98,9 @@ impl OmniActorCritic {
             ensure_omni!(ep.rewards.is_some(), "fitting motion needs logged rewards for every episode");
             let cached =
                 build_cached_episode(world, ep, actor.feature_dim, actor.feature_mode, &scorer, &opts, 1.)?;
-            motion.observe(&cached, cfg.num_classes, actions);
-            Ok(EpisodeMoments::new(&cached, 3 * p))
+            let trace = MotionTrace::from(&cached);
+            motion.observe(trace, cfg.num_classes, actions);
+            Ok(EpisodeMoments::new(trace, 3 * p))
         })?;
         let (weights, reversal) = motion.scores(&moments, k, actions)?;
         let actor = if reversal.is_some() { actor.with_hidden_dim(4 * p + 2 * BASIS) } else { actor };
@@ -87,12 +122,12 @@ struct EpisodeMoments {
 }
 
 impl EpisodeMoments {
-    fn new(ep: &CachedRlEpisode, dim: usize) -> Self {
-        let rewards = ep.episode.rewards.as_ref().expect("validated rewards");
+    fn new(ep: MotionTrace<'_>, dim: usize) -> Self {
+        let rewards = ep.rewards;
         let mut sums = vec![[0.; 3]; dim];
         let (mut n, mut g, mut mean_return, mut return_squares) = (0., 0., 0., 0.);
         for t in (0..rewards.len()).rev() {
-            if ep.episode.dones[t].is_done() {
+            if ep.dones[t].is_done() {
                 g = 0.;
             }
             g = f64::from(rewards[t]) + 0.84 * g;
@@ -104,7 +139,7 @@ impl EpisodeMoments {
             mean_return += dg * inv;
             return_squares += dg * (g - mean_return);
             // Reward t follows action t. Measure the relation *before* that action.
-            let row = &ep.feature_slice(t)[ep.feature_dim - dim..];
+            let row = &ep.row(t)[ep.feature_dim - dim..];
             for ([mean, squares, cross], &v) in sums.iter_mut().zip(row) {
                 let x = f64::from(v.abs());
                 let dx = x - *mean;
@@ -188,27 +223,27 @@ impl Motion {
         }
     }
 
-    fn observe(&mut self, ep: &CachedRlEpisode, nc: usize, actions: &ActionSpace) {
+    fn observe(&mut self, ep: MotionTrace<'_>, nc: usize, actions: &ActionSpace) {
         let dim = self.actions.len();
         let k = self.shifts.len() / 2;
         let mut controls = vec![0.; dim];
-        for (t, done) in ep.episode.dones.iter().enumerate() {
+        for (t, done) in ep.dones.iter().enumerate() {
             // A reset or an episode boundary is not evidence of an action's motion.
             if done.is_done() {
                 continue;
             }
             self.n += 1.;
             let inv = 1. / self.n;
-            let (before, after) = (ep.feature_slice(t), ep.feature_slice(t + 1));
+            let (before, after) = (ep.row(t), ep.row(t + 1));
             let action = match actions {
                 ActionSpace::Discrete { .. } => {
-                    let a = ep.episode.actions_discrete[t] as usize;
+                    let a = ep.discrete[t] as usize;
                     self.actions[a][0] += 1.;
                     Some(a)
                 }
                 ActionSpace::Continuous { low, high, .. } => {
                     for (a, u) in controls.iter_mut().enumerate() {
-                        let x = f64::from(ep.episode.actions_continuous[t * dim + a]);
+                        let x = f64::from(ep.continuous[t * dim + a]);
                         let (lo, hi) = (f64::from(low[a]), f64::from(high[a]));
                         let control = 2. * (x - lo) / (hi - lo) - 1.;
                         *u = observe_sample(&mut self.actions[a], control, inv);
@@ -237,8 +272,7 @@ impl Motion {
                 let relations = &before[before.len() - 3 * p..];
                 self.responses.observe(self.n as u64, a, change, relations);
                 if let Some(progress) = &mut self.progress {
-                    let reward = ep.episode.rewards.as_ref().expect("validated rewards")[t];
-                    progress.observe(a, &change[..k], relations, reward);
+                    progress.observe(a, &change[..k], relations, ep.rewards[t]);
                 }
             }
         }
@@ -352,8 +386,8 @@ mod tests {
                     dones: vec![DoneFlag::Running],
                 };
                 let cached = CachedRlEpisode::new(ep, row, 19, config.feature_mode, None, 1.);
-                motion.observe(&cached, 2, &space);
-                moments.push(EpisodeMoments::new(&cached, 3));
+                motion.observe((&cached).into(), 2, &space);
+                moments.push(EpisodeMoments::new((&cached).into(), 3));
             }
         }
         let (weights, reversal) = motion.scores(&moments, 2, &space).unwrap();
@@ -447,7 +481,7 @@ mod tests {
                     None,
                     1.,
                 );
-                EpisodeMoments::new(&cached, 1)
+                EpisodeMoments::new((&cached).into(), 1)
             })
             .collect();
         assert_eq!(EpisodeMoments::slopes(&episodes), [0.]);
@@ -474,7 +508,7 @@ mod tests {
             let cached =
                 CachedRlEpisode::new(episode, features, 4, OmniRlFeatureMode::ObjectRelations, None, 1.);
             for _ in 0..count {
-                motion.observe(&cached, 2, &space);
+                motion.observe((&cached).into(), 2, &space);
             }
         }
         assert_eq!(motion.cross[0], 0.);

@@ -28,6 +28,7 @@ struct Sample {
 }
 
 /// The pair index and the projection of each action onto that pair's axes.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(in crate::rl::model) struct Reversal {
     pub pair: usize,
     pub factors: Vec<[f32; BASIS]>,
