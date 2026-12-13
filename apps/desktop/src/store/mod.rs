@@ -187,7 +187,7 @@ impl Store {
 
     /// Server accepts tiled inference and test-time augmentation on both prediction endpoints.
     pub fn supports_predict_options(&self) -> bool {
-        self.has_feature(folo_api::FEATURE_PREDICT_OPTIONS)
+        self.has_feature("predict_options")
     }
 
     pub fn supports_threshold_calibration(&self) -> bool {

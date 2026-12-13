@@ -29,7 +29,7 @@ enum Mode {
 /// Remember each mode's tuning when switching back to it. Only active settings go on the wire.
 #[derive(Clone, Copy)]
 pub(crate) struct PlayInference {
-    expanded: bool,
+    pub(super) expanded: bool,
     mode: Mode,
     size: usize,
     overlap: usize,
@@ -390,5 +390,41 @@ mod tests {
         h.focus("play-method");
         h.press_settle("home");
         assert!(h.read(report).get("inference").is_none());
+
+        // Exercise file uploads and multiple tiles as well as small validation images.
+        h.act_settle(|t, cx| t.set_play_target(None, cx));
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../design/fasteners.webp");
+        h.pick_paths(vec![fixture]);
+        h.check(|t| t.play_image.as_ref().is_some_and(|img| img.width > 320));
+        let save = |scene: &str, result: &serde_json::Value| {
+            if let Some(dir) = std::env::var_os("FOLO_DESKTOP_QA_DIR") {
+                let path = std::path::PathBuf::from(dir).join(format!("{scene}.json"));
+                std::fs::write(path, serde_json::to_vec_pretty(result).unwrap()).unwrap();
+            }
+        };
+        let standard = h.read(report);
+        assert_eq!(standard["image"], "fasteners.webp");
+        save("upload-standard", &standard);
+        h.focus("play-method");
+        h.press_settle("right");
+        let tiled = h.read(report);
+        assert_eq!(tiled["inference"], sahi["inference"]);
+        save("upload-sahi", &tiled);
+        h.capture_live("upload-sahi");
+        h.focus("play-method");
+        h.press_settle("end");
+        let augmented = h.read(report);
+        assert_eq!(augmented["inference"], tta["inference"]);
+        save("upload-tta", &augmented);
+        h.capture_live("upload-tta");
+        h.act_settle(|t, cx| t.toggle_theme(cx));
+        h.resize(960., 620.);
+        h.focus("play-method");
+        h.settle();
+        h.capture_live("upload-compact");
+        h.activate_settle("play-jump-results");
+        h.capture_live("upload-compact-results");
+        h.activate_settle("play-jump-setup");
+        h.assert_mounted(&["play-model", "play-method"]);
     }
 }
